@@ -1,4 +1,7 @@
 //! The Water compiler: text -> reader tree -> core grammar -> QBE IR -> native code.
-pub mod reader;
 pub mod ast;
+pub mod driver;
+pub mod gen;
 pub mod parser;
+pub mod reader;
+pub mod types;

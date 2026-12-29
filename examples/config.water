@@ -1,0 +1,43 @@
+# Reads `key=value` lines from the file named on the command line.
+struct Config:
+  name: Str = "unnamed"
+  port: Int = 80
+
+fn parse_line(cfg: inout Config, line: Str) -> () | ParseError:
+  let kv = line.split("=")
+  if kv.len() != 2:
+    return ParseError(msg: "expected key=value: " + line)
+  match kv[0].trim():
+    "name":
+      cfg.name = kv[1].trim()
+    "port":
+      cfg.port = kv[1].trim().parse_int()?
+    other: _:
+      return ParseError(msg: "unknown key: " + other)
+  ()
+
+fn load_config(path: Str, fs: cap Fs) -> Config | IoError | ParseError:
+  arena scratch:
+    let raw = fs.read(path, in: scratch)?
+    var cfg = Config()
+    for line in raw.lines():
+      parse_line(&cfg, line)?
+    cfg
+
+fn main(fs: cap Fs, env: cap Env) -> () | IoError | ParseError:
+  match env.args().get(0):
+    path: Str -> print(load_config(path, fs)?)
+    None -> print("usage: config <file>")
+
+test "reads a config from a fake file system":
+  with fs: Fs:
+    fn read(path: Str) -> Str | IoError:
+      "name = pond\nport = 8080\n"
+    fn write(path: Str, data: Str) -> () | IoError:
+      IoError(msg: "read-only")
+  assert(load_config("any", fs) == Config(name: "pond", port: 8080))
+
+test "any port survives" (port: Int):
+  var cfg = Config()
+  assert(parse_line(&cfg, "port=" + str(port)) == ())
+  assert(cfg.port == port)

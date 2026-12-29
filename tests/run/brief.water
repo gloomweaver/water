@@ -1,0 +1,64 @@
+# load_config and unless from the brief, completed so that they run.
+struct Config:
+  name: Str = "none"
+  port: Int = 80
+  fn default() -> Config:
+    Config()
+
+macro unless(cond, body):
+  quote:
+    if not $cond:
+      $body
+
+macro swap(a, b):
+  quote:
+    let tmp = $a
+    $a = $b
+    $b = tmp
+
+macro square(x):
+  quote:
+    let v = $x
+    v * v
+
+fn parse_line(cfg: inout Config, line: Str) -> () | ParseError:
+  let kv = line.split("=")
+  unless kv.len() == 2:
+    return ParseError(msg: "bad line: " + line)
+  match kv[0]:
+    "name" -> set_name(&cfg, kv[1])
+    "port":
+      cfg.port = kv[1].parse_int()?
+    _ -> return_error()?
+  ()
+
+fn return_error() -> () | ParseError:
+  ParseError(msg: "unknown key")
+
+fn set_name(cfg: inout Config, name: Str):
+  cfg.name = name
+
+fn load_config(path: Str, fs: cap Fs) -> Config | IoError | ParseError:
+  arena scratch:
+    let raw = fs.read(path, in: scratch)?
+    var cfg = Config.default()
+    for line in raw.lines():
+      parse_line(&cfg, line)?
+    cfg
+
+fn main(fs: cap Fs) -> () | IoError:
+  print(load_config("/nonexistent", fs))
+  fs.write("/tmp/water-test.conf", "name=pond\nport=8080\n")?
+  print(load_config("/tmp/water-test.conf", fs))
+  with fake: Fs:
+    fn read(path: Str) -> Str | IoError:
+      "port=x" + path
+    fn write(path: Str, data: Str) -> () | IoError:
+      ()
+  print(load_config("1", fake))
+  # Hygiene: the macro's `tmp` and `v` are not the caller's.
+  var tmp = 1
+  var other = 2
+  swap(tmp, other)
+  let v = 5
+  print(tmp, other, square(v + 1), v)

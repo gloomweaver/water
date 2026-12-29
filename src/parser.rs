@@ -483,6 +483,7 @@ impl<'a> P<'a> {
     }
     fn more(&mut self, mut a: Expr) -> Res<Expr> {
         while let Some(t) = self.peek() {
+            let pos = a.pos;
             let b = Box::new(a);
             let kind = match t.kind {
                 Kind::Parens => { self.p += 1; ExprKind::Call(b, t.kids.iter().map(|g| self.arg(g)).collect::<Res<_>>()?) }
@@ -499,7 +500,7 @@ impl<'a> P<'a> {
                 }
                 _ => return Ok(*b),
             };
-            a = Expr { pos: t.pos, kind };
+            a = Expr { pos, kind };
         }
         Ok(a)
     }

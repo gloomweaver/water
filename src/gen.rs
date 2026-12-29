@@ -1,0 +1,2366 @@
+//! Type checking and code generation in one pass: the core grammar to QBE IR.
+//!
+//! Memory rules this file enforces:
+//! * A value's `reg` (region) says what memory it may point to: 0 is the heap or static data, 1 is memory a
+//!   parameter lends, and n + 1 is the arena or nursery at nesting depth n.
+//! * Results of functions, and anything stored through `inout`, only ever point to region 0. Values from
+//!   region 1 are copied on the way out. Values from an arena are rejected (E103).
+//! * Two variables never share a list buffer: storing a value read from a mutable variable clones its lists.
+use crate::ast::*;
+use crate::reader::{err, unescape, Pos, Res};
+use crate::types::*;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write;
+use std::rc::Rc;
+
+type Map = HashMap<String, T>;
+macro_rules! o { ($s:expr, $($a:tt)*) => {{ let l = format!($($a)*); let f = $s.fx(); f.body.push_str("\t"); f.body.push_str(&l); f.body.push('\n'); }}; }
+
+#[derive(Clone)]
+pub enum Decl {
+    Fun(Rc<Fun>),
+    Struct(Rc<(Vec<Name>, Vec<Field>, HashMap<String, Rc<Fun>>)>),
+    Cap(Rc<(Vec<Name>, Vec<Fun>)>),
+    Alias(Rc<(Vec<Name>, Ty)>),
+    Const(Rc<(Option<Ty>, Expr)>),
+}
+#[derive(Default)]
+pub struct Module { pub name: String, pub decls: HashMap<String, Decl>, pub imports: HashMap<String, usize>, pub tests: Vec<(Pos, String, Vec<Param>, Vec<Stmt>)> }
+
+/// Names in scope for types: the module, type parameters and `Self`.
+#[derive(Clone, Default)]
+struct Env { module: usize, tvars: Rc<Map>, own: Option<T> }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Root { No, Var(usize, u32), Ext }
+
+#[derive(Clone)]
+struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32 }
+
+/// Whether a value's list buffers also belong to a variable: no (a fresh value), to one that cannot change,
+/// or to one that can.
+#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+enum Share { No, Fixed, Var }
+
+/// A value. `r` is a register or constant, or the address of the value when `t.agg()`.
+#[derive(Clone)]
+struct V { t: T, r: String, reg: u32, shared: Share }
+
+/// A place in memory. `row` is set for a whole element of an SoA, which has no single address.
+struct Loc { t: T, addr: String, reg: u32, root: Root, mutable: bool, share: Share, row: Option<(String, String)> }
+
+#[derive(Clone, Copy, PartialEq)]
+enum Outer { None, ByRef, ByVal }
+#[derive(Clone)]
+struct Capture { local: Local, from: Local, off: usize }
+enum Cleanup { Arena(String), Nursery(String) }
+struct Loop { brk: String, cont: String, cleanups: usize, broke: bool }
+
+struct Fx {
+    body: String, allocs: String, locals: Vec<Local>, cleanups: Vec<Cleanup>, loops: Vec<Loop>, ret: T, dead: bool, depth: u32,
+    outer: Outer, captures: Vec<Capture>, cap_size: usize, env: Env, in_test: bool,
+}
+/// What the surrounding code wants from an expression.
+#[derive(Clone)]
+enum W { Any, Ty(T), Drop }
+
+#[derive(Clone)]
+struct FnRef { module: usize, own: Option<T>, own_vars: Vec<(String, T)>, fun: Rc<Fun> }
+
+pub struct Gen {
+    mods: Vec<Module>, out: String, fs: Vec<Fx>, n: usize, tags: HashMap<String, usize>,
+    insts: HashMap<String, String>, queue: VecDeque<(String, FnRef, Rc<Map>)>,
+    helpers: HashMap<String, String>, helper_queue: VecDeque<(String, &'static str, T)>,
+    checked: HashSet<String>, vregs: Vec<u32>, vnext: usize, changed: bool, files: Vec<String>,
+}
+
+fn has_ptr(g: &Gen, t: &T) -> bool {
+    match t {
+        T::Str | T::List(_) | T::Soa(_) | T::Fn(..) | T::Task(_) | T::Cap(..) | T::Arena => true,
+        T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_ptr(g, t)),
+        T::Union(ts) => ts.iter().any(|t| has_ptr(g, t)),
+        _ => false,
+    }
+}
+fn has_list(g: &Gen, t: &T) -> bool {
+    match t {
+        T::List(_) | T::Soa(_) => true,
+        T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_list(g, t)),
+        T::Union(ts) => ts.iter().any(|t| has_list(g, t)),
+        _ => false,
+    }
+}
+/// Capabilities, tasks and arenas are bound to a scope, so they cannot be stored or returned.
+fn scoped(g: &Gen, t: &T) -> bool {
+    match t {
+        T::Cap(..) | T::Task(_) | T::Arena => true,
+        T::List(t) | T::Soa(t) => !matches!(**t, T::Struct(..)) && scoped(g, t),
+        T::Union(ts) => ts.iter().any(|t| scoped(g, t)),
+        _ => false,
+    }
+}
+fn data_str(s: &[u8]) -> String {
+    let mut o = String::new();
+    for b in s { write!(o, "b {b}, ").unwrap(); }
+    o + "b 0"
+}
+fn root_name(e: &Expr) -> Option<&Name> {
+    match &e.kind { ExprKind::Id(n) => Some(n), ExprKind::Field(a, _) | ExprKind::Index(a, _) => root_name(a), _ => None }
+}
+fn is_lit(e: &Expr) -> bool { match &e.kind { ExprKind::Num(_) => true, ExprKind::Un("neg", a) => is_lit(a), _ => false } }
+
+/// True when `e` reads the variable `n`. Used to keep `&x` and `x` out of the same call.
+fn mentions(e: &Expr, n: &Name) -> bool {
+    let m = |e: &Expr| mentions(e, n);
+    match &e.kind {
+        ExprKind::Id(k) => k.s == n.s && k.mark == n.mark,
+        ExprKind::List(xs) => xs.iter().any(m),
+        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => m(a) || m(b),
+        ExprKind::Un(_, a) | ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) | ExprKind::Comptime(a) => m(a),
+        ExprKind::Call(f, xs) => m(f) || xs.iter().any(|a| m(&a.value)),
+        _ => false,
+    }
+}
+
+/// The variables that evaluating `e` changes.
+fn changes<'a>(e: &'a Expr, out: &mut Vec<&'a Name>) {
+    match &e.kind {
+        ExprKind::Un("&", a) => { out.extend(match &a.kind { ExprKind::Call(f, _) => if let ExprKind::Field(b, _) = &f.kind { root_name(b) } else { None }, _ => root_name(a) }); changes(a, out); }
+        ExprKind::List(xs) => xs.iter().for_each(|x| changes(x, out)),
+        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => { changes(a, out); changes(b, out); }
+        ExprKind::Un(_, a) | ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) => changes(a, out),
+        ExprKind::Call(f, xs) => { changes(f, out); xs.iter().for_each(|x| changes(&x.value, out)); }
+        _ => {}
+    }
+}
+
+impl Gen {
+    pub fn new(mods: Vec<Module>, files: Vec<String>) -> Gen {
+        Gen { mods, files, out: String::new(), fs: vec![], n: 0, tags: HashMap::new(), insts: HashMap::new(), queue: VecDeque::new(), helpers: HashMap::new(),
+            helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false }
+    }
+    fn fx(&mut self) -> &mut Fx { self.fs.last_mut().unwrap() }
+    fn env(&self) -> Env { self.fs.last().unwrap().env.clone() }
+    fn id(&mut self) -> usize { self.n += 1; self.n }
+    fn tmp(&mut self) -> String { format!("%t{}", self.id()) }
+    fn label(&mut self) -> String { format!("@l{}", self.id()) }
+    fn place_label(&mut self, l: &str) { let f = self.fx(); f.body.push_str(l); f.body.push('\n'); }
+    fn op(&mut self, class: char, rest: String) -> String { let t = self.tmp(); o!(self, "{t} ={class} {rest}"); t }
+    fn flag(&mut self, cmp: String) -> String { let c = self.op('w', cmp); self.op('l', format!("extuw {c}")) }
+    fn slot(&mut self, size: usize) -> String {
+        let t = self.tmp();
+        writeln!(self.fx().allocs, "\t{t} =l alloc8 {}", size.max(8).next_multiple_of(8)).unwrap();
+        t
+    }
+    fn jmp(&mut self, l: &str) { o!(self, "jmp {l}"); }
+    fn jnz(&mut self, c: &str, a: &str, b: &str) { o!(self, "jnz {c}, {a}, {b}"); }
+    /// After a jump out: code that follows is unreachable, but still needs a block to live in.
+    fn die(&mut self) { let l = self.label(); self.place_label(&l); self.fx().dead = true; }
+    fn text(&mut self, s: &[u8]) -> String { let d = format!("$d{}", self.id()); writeln!(self.out, "data {d} = {{ {} }}", data_str(s)).unwrap(); d }
+    fn str_const(&mut self, s: &str) -> String {
+        let (d, h) = (self.text(s.as_bytes()), format!("$d{}", self.id()));
+        writeln!(self.out, "data {h} = align 8 {{ l {d}, l {} }}", s.len()).unwrap();
+        h
+    }
+    fn at(&mut self, p: Pos) -> String { let s = format!("{}:{}:{}", self.files[p.file as usize], p.line, p.col); self.text(s.as_bytes()) }
+    fn tag(&mut self, t: &T) -> usize { let n = self.tags.len() + 1; *self.tags.entry(t.key()).or_insert(n) }
+
+    // -------------------------------------------------------- layout
+
+    pub fn fields(&self, t: &T) -> Vec<(String, T, Option<Expr>)> {
+        let T::Struct(id, args) = t else { return vec![] };
+        if t.is_none() { return vec![]; }
+        let (m, d) = self.decl(id);
+        let Decl::Struct(s) = d else { unreachable!() };
+        let env = Env { module: m, tvars: Rc::new(s.0.iter().map(|n| n.s.clone()).zip(args.iter().cloned()).collect()), own: Some(t.clone()) };
+        s.1.iter().map(|f| (f.name.s.clone(), self.resolve(&f.ty, &env).expect("checked when the type was first used"), f.default.clone())).collect()
+    }
+    fn decl(&self, id: &str) -> (usize, Decl) {
+        let (m, n) = id.split_once("::").unwrap();
+        let m = self.mods.iter().position(|x| x.name == m).unwrap();
+        (m, self.mods[m].decls[n].clone())
+    }
+    fn size_align(&self, t: &T) -> (usize, usize) {
+        match t {
+            T::Int(b, _) => (*b as usize / 8, *b as usize / 8),
+            T::Bool => (1, 1), T::Char | T::F32 => (4, 4), T::Unit | T::Never => (0, 1),
+            T::Str | T::Fn(..) => (16, 8), T::List(_) | T::Soa(_) => (24, 8),
+            T::Struct(..) => {
+                let (mut s, mut a) = (0usize, 1);
+                for (_, f, _) in self.fields(t) { let (fs, fa) = self.size_align(&f); s = s.next_multiple_of(fa) + fs; a = a.max(fa); }
+                (s.next_multiple_of(a), a)
+            }
+            // The tag, then the payload at offset 8. Tags are the same in every union, so widening keeps them.
+            T::Union(ts) => (8 + ts.iter().map(|t| self.size(t)).max().unwrap().next_multiple_of(8), 8),
+            _ => (8, 8),
+        }
+    }
+    fn size(&self, t: &T) -> usize { self.size_align(t).0 }
+    fn field(&self, t: &T, name: &str) -> Option<(usize, T)> {
+        let mut s = 0usize;
+        for (n, f, _) in self.fields(t) { let (fs, fa) = self.size_align(&f); s = s.next_multiple_of(fa); if n == name { return Some((s, f)); } s += fs; }
+        None
+    }
+    fn offsets(&self, t: &T) -> Vec<(String, T, usize)> { self.fields(t).into_iter().map(|(n, f, _)| { let o = self.field(t, &n).unwrap().0; (n, f, o) }).collect() }
+    /// Offset of a column in an SoA, in bytes for each unit of capacity.
+    fn column(&self, t: &T, name: &str) -> Option<(usize, T)> {
+        let mut s = 0;
+        for (n, f, _) in self.fields(t) { if n == name { return Some((s, f)); } s += self.size(&f); }
+        None
+    }
+    fn check_finite(&self, t: &T, seen: &mut Vec<String>, pos: Pos) -> Res<()> {
+        match t {
+            T::Struct(..) => {
+                let k = t.key();
+                if seen.contains(&k) { return err("E110", pos, format!("`{t}` contains itself, so it has no finite size; hold it in a list")); }
+                seen.push(k);
+                for (_, f, _) in self.fields(t) { self.check_finite(&f, seen, pos)?; }
+                seen.pop();
+            }
+            T::Union(ts) => for t in ts { self.check_finite(t, seen, pos)?; },
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------- types
+
+    fn lookup_decl(&self, module: usize, name: &str) -> Option<(usize, String, Decl)> {
+        let (m, n) = match name.split_once('.') {
+            Some((a, n)) => (*self.mods[module].imports.get(a)?, n),
+            None => (module, name),
+        };
+        // The system's side of each capability must stay out of reach: calling it would need no token.
+        if module != 0 && n.starts_with("native_") { return self.mods[m].decls.get(n).filter(|_| m != 0).map(|d| (m, n.to_string(), d.clone())); }
+        for m in [m, 0] { if let Some(d) = self.mods[m].decls.get(n) { return Some((m, n.to_string(), d.clone())); } }
+        None
+    }
+    fn resolve(&self, ty: &Ty, env: &Env) -> Res<T> {
+        let zero = Pos::default();
+        Ok(match ty {
+            Ty::Unit => T::Unit,
+            Ty::Num(n) => return err("E111", zero, format!("a number (`{n}`) is not a type argument here")),
+            Ty::Slice(t) => T::List(Rc::new(self.resolve(t, env)?)),
+            Ty::Union(ts) => T::union(ts.iter().map(|t| self.resolve(t, env)).collect::<Res<Vec<_>>>()?),
+            Ty::Fn(ps, r) => T::Fn(ps.iter().map(|(m, t)| Ok((m.unwrap_or(Mode::Let), self.resolve(t, env)?))).collect::<Res<_>>()?, Rc::new(self.resolve(r, env)?)),
+            Ty::Cap(t) => {
+                let Ty::Path(pos, n, a) = &**t else { unreachable!() };
+                match self.lookup_decl(env.module, n) {
+                    Some((m, n, Decl::Cap(c))) => {
+                        if c.0.len() != a.len() { return err("E111", *pos, format!("`{n}` takes {} type argument(s)", c.0.len())); }
+                        T::Cap(format!("{}::{n}", self.mods[m].name).into(), a.iter().map(|t| self.resolve(t, env)).collect::<Res<_>>()?)
+                    }
+                    _ => return err("E101", *pos, format!("no capability named `{n}`")),
+                }
+            }
+            Ty::Path(pos, n, a) => {
+                let args = a.iter().map(|t| self.resolve(t, env)).collect::<Res<Vec<_>>>()?;
+                if args.is_empty() {
+                    if let Some(t) = env.tvars.get(n) { return Ok(t.clone()); }
+                    if let Some(t) = prim(n) { return Ok(t); }
+                    if n == "Self" { if let Some(t) = &env.own { return Ok(t.clone()); } }
+                }
+                if let ("SoA", [t]) = (n.as_str(), &args[..]) {
+                    if !matches!(t, T::Struct(..)) { return err("E111", *pos, "`SoA<T>` needs a struct"); }
+                    return Ok(T::Soa(Rc::new(t.clone())));
+                }
+                if let ("Task", [t]) = (n.as_str(), &args[..]) { return Ok(T::Task(Rc::new(t.clone()))); }
+                let Some((m, n, d)) = self.lookup_decl(env.module, n) else { return err("E101", *pos, format!("no type named `{n}`")); };
+                let arity = |k: usize| if k != args.len() { err("E111", *pos, format!("`{n}` takes {k} type argument(s)")) } else { Ok(()) };
+                match d {
+                    Decl::Struct(s) => { arity(s.0.len())?; T::Struct(format!("{}::{n}", self.mods[m].name).into(), args) }
+                    Decl::Alias(al) => {
+                        arity(al.0.len())?;
+                        let tvars = al.0.iter().map(|n| n.s.clone()).zip(args).collect();
+                        self.resolve(&al.1, &Env { module: m, tvars: Rc::new(tvars), own: None })?
+                    }
+                    Decl::Cap(_) => return err("E105", *pos, format!("`{n}` is a capability; write `cap {n}`")),
+                    _ => return err("E101", *pos, format!("`{n}` is not a type")),
+                }
+            }
+        })
+    }
+    /// Resolves a type written in the program and checks it once.
+    fn ty(&mut self, ty: &Ty, pos: Pos) -> Res<T> { let env = self.env(); self.ty_in(ty, &env, pos) }
+    fn ty_in(&mut self, ty: &Ty, env: &Env, pos: Pos) -> Res<T> {
+        let t = self.resolve(ty, env).map_err(|mut e| { if e.pos.line == 0 { e.pos = pos; } e })?;
+        self.check_type(&t, pos)?;
+        Ok(t)
+    }
+    fn check_type(&mut self, t: &T, pos: Pos) -> Res<()> {
+        if !self.checked.insert(t.key()) { return Ok(()); }
+        match t {
+            T::Struct(id, args) => {
+                if !t.is_none() {
+                    let (m, Decl::Struct(s)) = self.decl(id) else { unreachable!() };
+                    let env = Env { module: m, tvars: Rc::new(s.0.iter().map(|n| n.s.clone()).zip(args.iter().cloned()).collect()), own: Some(t.clone()) };
+                    for f in &s.1 {
+                        let ft = self.ty_in(&f.ty, &env, f.name.pos)?;
+                        if scoped(self, &ft) { return err("E105", f.name.pos, format!("a struct cannot hold `{ft}`")); }
+                    }
+                }
+                self.check_finite(t, &mut vec![], pos)?;
+            }
+            T::List(e) | T::Soa(e) => { self.check_type(e, pos)?; if scoped(self, e) { return err("E105", pos, format!("a list cannot hold `{e}`")); } }
+            T::Union(ts) => for t in ts { self.check_type(t, pos)?; },
+            T::Task(t) => self.check_type(t, pos)?,
+            T::Fn(ps, r) => { for (_, t) in ps { self.check_type(t, pos)?; } self.check_type(r, pos)?; }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------- values
+
+    fn unit(&self) -> V { V { t: T::Unit, r: "0".into(), reg: 0, shared: Share::No } }
+    fn never(&self) -> V { V { t: T::Never, r: "0".into(), reg: 0, shared: Share::No } }
+    fn val(&self, t: T, r: impl Into<String>, reg: u32) -> V { let reg = if has_ptr(self, &t) { reg } else { 0 }; V { t, r: r.into(), reg, shared: Share::No } }
+
+    fn load(&mut self, t: &T, addr: &str) -> String {
+        if t.agg() { return addr.into(); }
+        let op = match t {
+            T::Unit | T::Never => return "0".into(),
+            T::Int(8, true) => "loadsb", T::Int(8, _) | T::Bool => "loadub", T::Int(16, true) => "loadsh", T::Int(16, _) => "loaduh",
+            T::Int(32, true) => "loadsw", T::Int(32, _) | T::Char => "loaduw", T::F32 => "loads", T::F64 => "loadd", _ => "loadl",
+        };
+        self.op(t.class(), format!("{op} {addr}"))
+    }
+    /// Copies the bytes of a value to an address.
+    fn store(&mut self, t: &T, r: &str, addr: &str) {
+        let op = match t {
+            T::Unit | T::Never => return,
+            t if t.agg() => { let n = self.size(t); if n > 0 { o!(self, "blit {r}, {addr}, {n}"); } return; }
+            T::Int(8, _) | T::Bool => "storeb", T::Int(16, _) => "storeh", T::Int(32, _) | T::Char => "storew", T::F32 => "stores", T::F64 => "stored", _ => "storel",
+        };
+        o!(self, "{op} {r}, {addr}");
+    }
+    fn add(&mut self, a: &str, off: usize) -> String { if off == 0 { a.into() } else { self.op('l', format!("add {a}, {off}")) } }
+    fn helper(&mut self, kind: &'static str, t: &T) -> String {
+        let k = format!("{kind} {}", t.key());
+        if let Some(s) = self.helpers.get(&k) { return s.clone(); }
+        let s = format!("$h_{kind}{}", self.id());
+        self.helpers.insert(k, s.clone());
+        self.helper_queue.push_back((s.clone(), kind, t.clone()));
+        s
+    }
+    /// Gives a value its own list buffers, so that it can be stored where it may change.
+    fn own(&mut self, v: V) -> V {
+        if v.shared != Share::No && has_list(self, &v.t) { let mut v = self.copy_with("clone", v); v.shared = Share::No; v } else { v }
+    }
+    fn copy_with(&mut self, kind: &'static str, v: V) -> V {
+        let n = self.size(&v.t);
+        let (s, h) = (self.slot(n), self.helper(kind, &v.t));
+        o!(self, "call {h}(l {s}, l {})", v.r);
+        V { r: s, ..v }
+    }
+    /// Makes a value safe to hand to the caller: borrowed memory is copied, arena memory is an error.
+    fn outlive(&mut self, v: V, pos: Pos, what: &str) -> Res<V> {
+        if v.reg == 0 || !has_ptr(self, &v.t) { return Ok(v); }
+        if v.reg >= 2 { return err("E103", pos, format!("this value lives in an arena or nursery that ends before {what}")); }
+        if !self.can_copy(&v.t) { return err("E103", pos, format!("`{}` may use a parameter's memory, so it cannot outlive this function", v.t)); }
+        let mut v = self.copy_with("copy", v);
+        v.reg = 0;
+        v.shared = Share::No;
+        Ok(v)
+    }
+    fn can_copy(&self, t: &T) -> bool {
+        match t {
+            T::Fn(..) | T::Task(_) | T::Cap(..) | T::Arena => false,
+            T::List(e) => matches!(**e, T::Struct(..)) || self.can_copy(e),
+            T::Soa(_) => true,
+            T::Struct(..) => self.fields(t).iter().all(|(_, t, _)| self.can_copy(t)),
+            T::Union(ts) => ts.iter().all(|t| self.can_copy(t)),
+            _ => true,
+        }
+    }
+    /// Converts to a wider union, or checks that the types agree.
+    fn conv(&mut self, v: V, t: &T, pos: Pos) -> Res<V> {
+        if matches!(v.t, T::Never) { return Ok(V { t: t.clone(), ..v }); }
+        if v.t.same(t) { return Ok(V { t: t.clone(), ..v }); }
+        if let T::Union(ts) = t {
+            if v.t.members().iter().all(|m| ts.iter().any(|t| t.same(m))) {
+                let n = self.size(t);
+                let s = self.slot(n);
+                if matches!(v.t, T::Union(_)) { self.store(&v.t, &v.r, &s); }
+                else {
+                    let tag = self.tag(&v.t);
+                    o!(self, "storel {tag}, {s}");
+                    let p = self.add(&s, 8);
+                    self.store(&v.t, &v.r, &p);
+                }
+                return Ok(V { t: t.clone(), r: s, ..v });
+            }
+        }
+        err("E100", pos, format!("expected `{t}`, found `{}`", v.t))
+    }
+    fn as_want(&mut self, v: V, w: &W, pos: Pos) -> Res<V> {
+        match w { W::Any => Ok(v), W::Drop | W::Ty(T::Unit) if !matches!(v.t, T::Never) && matches!(w, W::Drop) => Ok(self.unit()), W::Drop => Ok(v), W::Ty(t) => { let t = t.clone(); self.conv(v, &t, pos) } }
+    }
+    fn expr_ty(&mut self, e: &Expr, t: &T) -> Res<V> { let v = self.expr(e, &W::Ty(t.clone()))?; self.conv(v, t, e.pos) }
+
+    // -------------------------------------------------------- names and places
+
+    fn lookup(&mut self, level: usize, name: &str, mark: u32) -> Res<Option<Local>> {
+        let f = &self.fs[level];
+        let hit = |l: &&Local| l.name == name && l.mark == mark;
+        if let Some(l) = f.locals.iter().rev().find(hit) { return Ok(Some(l.clone())); }
+        if let Some(c) = f.captures.iter().find(|c| c.local.name == name && c.local.mark == mark) { return Ok(Some(c.local.clone())); }
+        let outer = f.outer;
+        if outer == Outer::None { return Ok(None); }
+        let Some(from) = self.lookup(level - 1, name, mark)? else { return Ok(None) };
+        let (sz, by_ref) = (self.size(&from.t), outer == Outer::ByRef);
+        if !by_ref && scoped(self, &from.t) {
+            return err("E105", Pos::default(), format!("a function value cannot use `{name}`: its type would not show that it needs `{}`", from.t));
+        }
+        let f = &mut self.fs[level];
+        let off = f.cap_size;
+        f.cap_size += if by_ref { 8 } else { sz.max(8).next_multiple_of(8) };
+        self.n += 1;
+        let a = format!("%c{}", self.n);
+        let f = &mut self.fs[level];
+        writeln!(f.allocs, "\t{a} =l add %env, {off}").unwrap();
+        let mut addr = a.clone();
+        if by_ref { addr = format!("{a}p"); writeln!(f.allocs, "\t{addr} =l loadl {a}").unwrap(); }
+        let local = Local { addr, mutable: by_ref && from.mutable, root: Root::Ext, reg: 1, ..from.clone() };
+        f.captures.push(Capture { local: local.clone(), from, off });
+        Ok(Some(local))
+    }
+    fn local(&mut self, n: &Name) -> Res<Option<Local>> {
+        let level = self.fs.len() - 1;
+        self.lookup(level, &n.s, n.mark).map_err(|mut e| { if e.pos.line == 0 { e.pos = n.pos; } e })
+    }
+    fn bind(&mut self, n: &Name, t: T, addr: String, mutable: bool, root: Root, reg: u32) {
+        let reg = if has_ptr(self, &t) { reg } else { 0 };
+        self.fx().locals.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg });
+    }
+    /// Binds a value to a new immutable name. Copies the bytes, so the slot is stable.
+    fn bind_value(&mut self, n: &Name, v: V) {
+        if n.s == "_" { return; }
+        // Two names that never change can share a buffer.
+        let v = if v.shared == Share::Var { self.own(v) } else { v };
+        let sz = self.size(&v.t);
+        let s = self.slot(sz);
+        self.store(&v.t, &v.r, &s);
+        self.bind(n, v.t, s, false, Root::No, v.reg);
+    }
+    fn is_module(&mut self, e: &Expr) -> Res<Option<usize>> {
+        if let ExprKind::Id(n) = &e.kind { if self.local(n)?.is_none() { let m = self.env().module; return Ok(self.mods[m].imports.get(&n.s).copied()); } }
+        Ok(None)
+    }
+
+    fn loc(&mut self, e: &Expr) -> Res<Loc> {
+        match &e.kind {
+            ExprKind::Id(n) => if let Some(l) = self.local(n)? {
+                let reg = if let Root::Var(id, _) = l.root { if has_ptr(self, &l.t) { self.vregs[id] } else { 0 } } else { l.reg };
+                return Ok(Loc { t: l.t, addr: l.addr, reg, root: l.root, mutable: l.mutable, share: if l.mutable { Share::Var } else { Share::Fixed }, row: None });
+            },
+            ExprKind::Field(b, n) if self.is_module(b)?.is_none() => {
+                let b = self.loc(b)?;
+                let missing = || err("E101", e.pos, format!("`{}` has no field `{n}`", b.t));
+                if !matches!(b.t, T::Struct(..)) { return missing(); }
+                if let Some((l, i)) = &b.row {
+                    let Some((col, t)) = self.column(&b.t, n) else { return missing() };
+                    let p = self.op('l', format!("loadl {l}"));
+                    let capp = self.add(l, 16);
+                    let cap = self.op('l', format!("loadl {capp}"));
+                    let c = self.op('l', format!("mul {cap}, {col}"));
+                    let k = self.op('l', format!("mul {i}, {}", self.size(&t)));
+                    let p = self.op('l', format!("add {p}, {c}"));
+                    let addr = self.op('l', format!("add {p}, {k}"));
+                    return Ok(Loc { t, addr, row: None, ..b });
+                }
+                let Some((off, t)) = self.field(&b.t, n) else { return missing() };
+                let addr = self.add(&b.addr, off);
+                return Ok(Loc { t, addr, ..b });
+            }
+            ExprKind::Index(b, i) if !matches!(&i.kind, ExprKind::Bin(o, ..) if o.starts_with("..")) => {
+                let b = self.loc(b)?;
+                let i = self.expr_ty(i, &INT)?;
+                let lenp = self.add(&b.addr, 8);
+                let len = self.op('l', format!("loadl {lenp}"));
+                let c = self.op('w', format!("cultl {}, {len}", i.r));
+                let (ok, bad) = (self.label(), self.label());
+                self.jnz(&c, &ok, &bad);
+                self.place_label(&bad);
+                let at = self.at(e.pos);
+                o!(self, "call $rt_oob(l {at}, l {}, l {len})", i.r);
+                o!(self, "hlt");
+                self.place_label(&ok);
+                let t = match &b.t {
+                    T::Str => T::Int(8, false),
+                    T::List(t) => (**t).clone(),
+                    T::Soa(t) => return Ok(Loc { t: (**t).clone(), addr: String::new(), row: Some((b.addr.clone(), i.r)), ..b }),
+                    t => return err("E100", e.pos, format!("`{t}` cannot be indexed")),
+                };
+                let p = self.op('l', format!("loadl {}", b.addr));
+                let k = self.op('l', format!("mul {}, {}", i.r, self.size(&t)));
+                let addr = self.op('l', format!("add {p}, {k}"));
+                return Ok(Loc { mutable: b.mutable && !matches!(b.t, T::Str), t, addr, ..b });
+            }
+            _ => {}
+        }
+        let v = self.value(e, &W::Any)?;
+        let addr = if v.t.agg() { v.r.clone() } else { let s = self.slot(8); self.store(&v.t, &v.r, &s); s };
+        Ok(Loc { t: v.t, addr, reg: v.reg, root: Root::No, mutable: false, share: v.shared, row: None })
+    }
+    fn read(&mut self, l: &Loc) -> V {
+        let r = if l.row.is_some() {
+            let s = self.slot(self.size(&l.t));
+            for (_, t, a, off) in self.row_cells(l) { let v = self.load(&t, &a); let d = self.add(&s, off); self.store(&t, &v, &d); }
+            s
+        } else { self.load(&l.t, &l.addr) };
+        let mut v = self.val(l.t.clone(), r, l.reg);
+        v.shared = l.share;
+        v
+    }
+    fn row_cells(&mut self, l: &Loc) -> Vec<(String, T, String, usize)> {
+        let (list, i) = l.row.clone().unwrap();
+        let p = self.op('l', format!("loadl {list}"));
+        let capp = self.add(&list, 16);
+        let cap = self.op('l', format!("loadl {capp}"));
+        self.offsets(&l.t).into_iter().map(|(n, t, off)| {
+            let col = self.column(&l.t, &n).unwrap().0;
+            let c = self.op('l', format!("mul {cap}, {col}"));
+            let k = self.op('l', format!("mul {i}, {}", self.size(&t)));
+            let q = self.op('l', format!("add {p}, {c}"));
+            (n, t, self.op('l', format!("add {q}, {k}")), off)
+        }).collect()
+    }
+    /// Checks that memory in `reg` may be stored under `root`, and records it there.
+    fn join(&mut self, root: Root, reg: u32, pos: Pos) -> Res<()> {
+        match root {
+            Root::Var(id, depth) => {
+                if reg >= 2 && reg - 1 > depth { return err("E103", pos, "this value lives in an arena or nursery that ends before the variable it is stored in"); }
+                if reg > self.vregs[id] { self.vregs[id] = reg; self.changed = true; }
+                Ok(())
+            }
+            _ if reg >= 2 => err("E103", pos, "this value lives in an arena or nursery, and would escape to the caller"),
+            _ => Ok(()),
+        }
+    }
+    /// Prepares a value for storage inside a variable: checks regions and unshares lists.
+    fn keep(&mut self, v: V, root: Root, pos: Pos) -> Res<V> {
+        let v = if root == Root::Ext { self.outlive(v, pos, "the caller's variable does")? } else { v };
+        self.join(root, v.reg, pos)?;
+        Ok(self.own(v))
+    }
+    fn write(&mut self, l: &Loc, v: V, pos: Pos) -> Res<()> {
+        let v = self.conv(v, &l.t.clone(), pos)?;
+        let v = self.keep(v, l.root, pos)?;
+        if l.row.is_some() {
+            for (_, t, a, off) in self.row_cells(l) { let s = self.add(&v.r, off); let x = self.load(&t, &s); self.store(&t, &x, &a); }
+        } else { self.store(&l.t, &v.r, &l.addr); }
+        Ok(())
+    }
+
+    // -------------------------------------------------------- statements
+
+    fn block(&mut self, b: &[Stmt], w: &W) -> Res<V> {
+        let n = self.fx().locals.len();
+        let v = self.stmts(b, w);
+        self.fx().locals.truncate(n);
+        v
+    }
+    fn stmts(&mut self, b: &[Stmt], w: &W) -> Res<V> {
+        for (i, s) in b.iter().enumerate() {
+            let last = i + 1 == b.len();
+            let v = self.stmt(s, if last { w } else { &W::Drop })?;
+            if last { return if self.fx().dead { Ok(self.never()) } else { self.as_want(v, w, s.pos) }; }
+        }
+        Ok(self.unit())
+    }
+    fn cleanup(&mut self, from: usize) {
+        for i in (from..self.fx().cleanups.len()).rev() {
+            let c = match &self.fx().cleanups[i] { Cleanup::Arena(s) => ("rt_arena_free", s.clone()), Cleanup::Nursery(s) => ("rt_nursery_end", s.clone()) };
+            let p = self.op('l', format!("loadl {}", c.1));
+            o!(self, "call ${}(l {p})", c.0);
+        }
+    }
+    fn ret(&mut self, v: V, pos: Pos) -> Res<()> {
+        let t = self.fx().ret.clone();
+        let v = self.conv(v, &t, pos)?;
+        let v = self.outlive(v, pos, "the function returns")?;
+        self.cleanup(0);
+        if t.agg() { self.store(&t, &v.r, "%ret"); o!(self, "ret"); }
+        else if matches!(t, T::Unit | T::Never) { o!(self, "ret"); }
+        else { o!(self, "ret {}", v.r); }
+        self.die();
+        Ok(())
+    }
+    fn new_var(&mut self, reg: u32) -> usize {
+        let id = self.vnext;
+        self.vnext += 1;
+        if self.vregs.len() <= id { self.vregs.push(0); }
+        self.vregs[id] = self.vregs[id].max(reg);
+        id
+    }
+
+    fn stmt(&mut self, s: &Stmt, w: &W) -> Res<V> {
+        match &s.kind {
+            StmtKind::Expr(e) => return self.expr(e, w),
+            StmtKind::Let { var, name, ty, value } => {
+                let v = match ty {
+                    Some(t) => { let t = self.ty(t, name.pos)?; self.expr_ty(value, &t)? }
+                    None => self.expr(value, &W::Any)?,
+                };
+                if matches!(v.t, T::Never) { return Ok(self.never()); }
+                if matches!(v.t, T::Arena) { return err("E105", value.pos, "an arena cannot be stored"); }
+                if !*var { self.bind_value(name, v); return Ok(self.unit()); }
+                if scoped(self, &v.t) { return err("E105", value.pos, format!("`{}` cannot be stored in a `var`", v.t)); }
+                let (v, n) = (self.own(v), self.id());
+                let _ = n;
+                let slot = self.slot(self.size(&v.t));
+                self.store(&v.t, &v.r, &slot);
+                let (id, depth) = (self.new_var(v.reg), self.fx().depth);
+                self.bind(name, v.t, slot, true, Root::Var(id, depth), 0);
+            }
+            StmtKind::Assign(op, target, value) => {
+                let (v, l);
+                if op == "=" {
+                    // The value comes first, but its type may come from the target.
+                    let t = self.type_of_place(target)?;
+                    v = self.expr_ty(value, &t)?;
+                    l = self.loc(target)?;
+                } else {
+                    let t = self.type_of_place(target)?;
+                    let rhs = self.expr_ty(value, &t)?;
+                    l = self.loc(target)?;
+                    let old = self.read(&l);
+                    v = self.arith(&op[..op.len() - 1], old, rhs, s.pos)?;
+                }
+                if !l.mutable { return err("E104", s.pos, match root_name(target) { Some(n) => format!("`{}` cannot change; declare it with `var`, or take it as `inout`", n.s), None => "this cannot change".into() }); }
+                self.write(&l, v, value.pos)?;
+            }
+            StmtKind::Return(e) => {
+                let t = self.fx().ret.clone();
+                if self.fx().in_test { return err("E112", s.pos, "a test cannot return"); }
+                let v = match e { Some(e) => self.expr_ty(e, &t)?, None => self.unit() };
+                self.ret(v, e.as_ref().map_or(s.pos, |e| e.pos))?;
+                return Ok(self.never());
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                let brk = matches!(s.kind, StmtKind::Break);
+                let Some(l) = self.fx().loops.last_mut() else { return err("E112", s.pos, "this is not inside a loop") };
+                l.broke |= brk;
+                let (to, c) = (if brk { l.brk.clone() } else { l.cont.clone() }, l.cleanups);
+                self.cleanup(c);
+                self.jmp(&to);
+                self.die();
+                return Ok(self.never());
+            }
+            StmtKind::While(c, b) => {
+                let (top, body, end) = (self.label(), self.label(), self.label());
+                self.jmp(&top);
+                self.place_label(&top);
+                let cv = self.expr_ty(c, &T::Bool)?;
+                self.jnz(&cv.r, &body, &end);
+                self.place_label(&body);
+                let broke = self.loop_body(&end, &top, |g| g.block(b, &W::Drop))?;
+                self.jmp(&top);
+                self.place_label(&end);
+                self.fx().dead = matches!(c.kind, ExprKind::Bool(true)) && !broke;
+                if self.fx().dead { return Ok(self.never()); }
+            }
+            StmtKind::For(n, e, b) => self.for_loop(n, e, b)?,
+            StmtKind::Arena(n, b) => {
+                let slot = self.slot(8);
+                let a = self.op('l', "call $rt_arena_new()".into());
+                o!(self, "storel {a}, {slot}");
+                self.fx().cleanups.push(Cleanup::Arena(slot.clone()));
+                self.fx().depth += 1;
+                let (k, depth) = (self.fx().locals.len(), self.fx().depth);
+                self.fx().locals.push(Local { name: n.s.clone(), mark: n.mark, addr: slot, t: T::Arena, mutable: false, root: Root::No, reg: depth + 1 });
+                let v = self.scope_end(b, w, s.pos)?;
+                self.fx().locals.truncate(k);
+                return Ok(v);
+            }
+            StmtKind::Nursery(b) => {
+                let slot = self.slot(8);
+                let a = self.op('l', "call $rt_nursery_new()".into());
+                o!(self, "storel {a}, {slot}");
+                self.fx().cleanups.push(Cleanup::Nursery(slot));
+                self.fx().depth += 1;
+                return self.scope_end(b, w, s.pos);
+            }
+            StmtKind::With(n, c, fs) => self.handler(n, c, fs)?,
+            StmtKind::MacroCall(_) => unreachable!("expanded by the parser"),
+        }
+        Ok(self.unit())
+    }
+    /// Runs the body of an arena or nursery, then its cleanup.
+    fn scope_end(&mut self, b: &[Stmt], w: &W, pos: Pos) -> Res<V> {
+        let v = self.block(b, w)?;
+        let depth = self.fx().depth;
+        if v.reg > depth && !matches!(v.t, T::Never) { return err("E103", b.last().map_or(pos, |s| s.pos), "this value lives in the arena or nursery that ends here"); }
+        let k = self.fx().cleanups.len() - 1;
+        // Lists read from a variable may point into memory that is about to go away only if the check above missed it.
+        self.cleanup(k);
+        self.fx().cleanups.pop();
+        self.fx().depth -= 1;
+        Ok(v)
+    }
+    fn loop_body(&mut self, brk: &str, cont: &str, f: impl FnOnce(&mut Gen) -> Res<V>) -> Res<bool> {
+        let cleanups = self.fx().cleanups.len();
+        self.fx().loops.push(Loop { brk: brk.into(), cont: cont.into(), cleanups, broke: false });
+        f(self)?;
+        self.fx().dead = false;
+        Ok(self.fx().loops.pop().unwrap().broke)
+    }
+    fn for_loop(&mut self, n: &Name, e: &Expr, b: &[Stmt]) -> Res<()> {
+        let (top, body, next, end) = (self.label(), self.label(), self.label(), self.label());
+        let k = self.slot(8);
+        let mark = self.fx().locals.len();
+        if let ExprKind::Bin(o, lo, hi) = &e.kind { if o.starts_with("..") {
+            let (lo, hi) = if is_lit(lo) && !is_lit(hi) { let h = self.expr(hi, &W::Any)?; (self.expr_ty(lo, &h.t.clone())?, h) }
+                else { let l = self.expr(lo, &W::Any)?; let t = l.t.clone(); (l, self.expr_ty(hi, &t)?) };
+            let T::Int(_, signed) = lo.t else { return err("E100", e.pos, "a range needs integers") };
+            let c = if signed { 's' } else { 'u' };
+            // Test before the first round and step only when another round follows, so the last value cannot overflow.
+            let cmp = if o == ".." { "lt" } else { "le" };
+            o!(self, "storel {}, {k}", lo.r);
+            let x = self.op('w', format!("c{c}{cmp}l {}, {}", lo.r, hi.r));
+            self.jnz(&x, &body, &end);
+            self.place_label(&body);
+            let i = self.op('l', format!("loadl {k}"));
+            let v = self.val(lo.t.clone(), i, 0);
+            self.bind_value(n, v);
+            self.loop_body(&end, &next, |g| g.block(b, &W::Drop))?;
+            self.jmp(&next);
+            self.place_label(&next);
+            let i = self.op('l', format!("loadl {k}"));
+            let last = if o == ".." { self.op('l', format!("sub {}, 1", hi.r)) } else { hi.r.clone() };
+            let i2 = self.op('l', format!("add {i}, 1"));
+            o!(self, "storel {i2}, {k}");
+            let x = self.op('w', format!("c{c}ltl {i}, {last}"));
+            self.jnz(&x, &body, &end);
+            self.place_label(&end);
+            self.fx().locals.truncate(mark);
+            return Ok(());
+        } }
+        let l = self.loc(e)?;
+        let head = self.slot(24);
+        match &l.t { T::List(_) | T::Soa(_) => {} T::Str => return err("E100", e.pos, "loop over `s.lines()`, or over `0..s.len()` for bytes"), t => return err("E100", e.pos, format!("cannot loop over `{t}`")) }
+        self.store(&l.t, &l.addr, &head);
+        let et = match &l.t { T::List(t) | T::Soa(t) => (**t).clone(), _ => unreachable!() };
+        o!(self, "storel 0, {k}");
+        self.jmp(&top);
+        self.place_label(&top);
+        let i = self.op('l', format!("loadl {k}"));
+        let lenp = self.add(&head, 8);
+        let len = self.op('l', format!("loadl {lenp}"));
+        let c = self.op('w', format!("cultl {i}, {len}"));
+        self.jnz(&c, &body, &end);
+        self.place_label(&body);
+        let el = if matches!(l.t, T::Soa(_)) { Loc { t: et, addr: String::new(), row: Some((head.clone(), i)), ..l } } else {
+            let p = self.op('l', format!("loadl {head}"));
+            let off = self.op('l', format!("mul {i}, {}", self.size(&et)));
+            let addr = self.op('l', format!("add {p}, {off}"));
+            Loc { t: et, addr, row: None, ..l }
+        };
+        let v = self.read(&el);
+        self.bind_value(n, v);
+        self.loop_body(&end, &next, |g| g.block(b, &W::Drop))?;
+        self.jmp(&next);
+        self.place_label(&next);
+        let i = self.op('l', format!("loadl {k}"));
+        let i = self.op('l', format!("add {i}, 1"));
+        o!(self, "storel {i}, {k}");
+        self.jmp(&top);
+        self.place_label(&end);
+        self.fx().locals.truncate(mark);
+        Ok(())
+    }
+    /// The type of an assignment target, without running it.
+    fn type_of_place(&mut self, e: &Expr) -> Res<T> {
+        match &e.kind {
+            ExprKind::Id(n) => match self.local(n)? { Some(l) => Ok(l.t), None => err("E101", e.pos, format!("no variable named `{}`", n.s)) },
+            ExprKind::Field(b, n) => {
+                let t = self.type_of_place(b)?;
+                match self.field(&t, n) { Some((_, t)) => Ok(t), None => err("E101", e.pos, format!("`{t}` has no field `{n}`")) }
+            }
+            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) => Ok((*t).clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
+            _ => err("G013", e.pos, "this cannot be assigned to"),
+        }
+    }
+
+    // -------------------------------------------------------- expressions
+
+    fn expr(&mut self, e: &Expr, w: &W) -> Res<V> { let v = self.value(e, w)?; if self.fx().dead { return Ok(self.never()); } Ok(v) }
+
+    fn value(&mut self, e: &Expr, w: &W) -> Res<V> {
+        let want = if let W::Ty(t) = w { Some(t.clone()) } else { None };
+        match &e.kind {
+            ExprKind::Unit => Ok(self.unit()),
+            ExprKind::Bool(b) => Ok(self.val(T::Bool, if *b { "1" } else { "0" }, 0)),
+            ExprKind::Num(n) => self.number(n, &want, e.pos),
+            ExprKind::Char(c) => { let c = unescape(c).chars().next().unwrap() as u32; Ok(self.val(T::Char, c.to_string(), 0)) }
+            ExprKind::Str(s) => { let r = self.str_const(&unescape(s)); Ok(self.val(T::Str, r, 0)) }
+            ExprKind::Id(n) => self.name(n),
+            ExprKind::Field(b, n) => {
+                if let Some(m) = self.is_module(b)? {
+                    if let Some(Decl::Const(c)) = self.mods[m].decls.get(n).cloned() { return self.constant(m, &c); }
+                    return err("E101", e.pos, format!("no value named `{n}` in that module"));
+                }
+                let l = self.loc(e)?;
+                Ok(self.read(&l))
+            }
+            ExprKind::Index(b, i) => {
+                if let ExprKind::Bin(o, lo, hi) = &i.kind { if o.starts_with("..") { return self.slice(b, lo, hi, o == "..=", e.pos); } }
+                let l = self.loc(e)?;
+                Ok(self.read(&l))
+            }
+            ExprKind::List(xs) => {
+                let mut et = match want.as_ref().map(|t| t.members()) { Some(ms) => ms.iter().find_map(|m| if let T::List(t) = m { Some((**t).clone()) } else { None }), None => None };
+                self.exclusive(None, &xs.iter().map(|x| Arg { label: None, value: x.clone() }).collect::<Vec<_>>())?;
+                let mut vs = vec![];
+                for x in xs {
+                    let v = match &et { Some(t) => self.expr_ty(x, &t.clone())?, None => { let v = self.expr(x, &W::Any)?; et = Some(v.t.clone()); v } };
+                    vs.push(self.own(v));
+                }
+                let Some(et) = et else { return err("E113", e.pos, "the element type of `[]` is not clear here; give the variable a type") };
+                self.check_type(&T::List(Rc::new(et.clone())), e.pos)?;
+                let (n, sz) = (xs.len(), self.size(&et));
+                let l = self.slot(24);
+                let p = if n > 0 { self.op('l', format!("call $rt_alloc(l {})", n * sz)) } else { "0".into() };
+                let mut reg = 0;
+                for (i, v) in vs.iter().enumerate() { let a = self.add(&p, i * sz); self.store(&et, &v.r, &a); reg = reg.max(v.reg); }
+                self.list_head(&l, &p, &n.to_string(), &n.to_string());
+                Ok(self.val(T::List(Rc::new(et)), l, reg))
+            }
+            ExprKind::Un(o, a) => match *o {
+                "not" => { let v = self.expr_ty(a, &T::Bool)?; let r = self.op('l', format!("xor {}, 1", v.r)); Ok(self.val(T::Bool, r, 0)) }
+                "neg" => {
+                    if let ExprKind::Num(n) = &a.kind { return self.number(&format!("-{n}"), &want, e.pos); }
+                    let v = self.expr(a, w)?;
+                    if !v.t.int() && !v.t.float() { return err("E100", e.pos, format!("`-` needs a number, not `{}`", v.t)); }
+                    let r = self.op(v.t.class(), format!("neg {}", v.r));
+                    let r = self.wrap(&v.t, r);
+                    Ok(self.val(v.t, r, 0))
+                }
+                "~" => {
+                    let v = self.expr(a, w)?;
+                    if !v.t.int() { return err("E100", e.pos, format!("`~` needs an integer, not `{}`", v.t)); }
+                    let r = self.op('l', format!("xor {}, -1", v.r));
+                    let r = self.wrap(&v.t, r);
+                    Ok(self.val(v.t, r, 0))
+                }
+                "&" => match &a.kind {
+                    ExprKind::Call(f, args) => self.call(f, args, true, &want, a.pos),
+                    _ => err("E104", e.pos, "`&` marks an argument or a receiver that a call changes"),
+                },
+                "spawn" => self.spawn(a, e.pos),
+                _ => unreachable!(),
+            },
+            ExprKind::Bin(o, a, b) => self.binary(o, a, b, &want, e.pos),
+            ExprKind::Call(f, args) => self.call(f, args, false, &want, e.pos),
+            ExprKind::Inst(..) => err("E100", e.pos, "type arguments need a call after them"),
+            ExprKind::Try(a) => self.try_(a, e.pos),
+            ExprKind::If(c, b, els) => {
+                let c = self.expr_ty(c, &T::Bool)?;
+                if els.is_none() { if let W::Ty(t) = w { if !matches!(t, T::Unit) { return err("E100", e.pos, format!("this `if` needs an `else` to give a `{t}`")); } } }
+                let w = if els.is_none() { &W::Drop } else { w };
+                let (yes, no, end) = (self.label(), self.label(), self.label());
+                self.jnz(&c.r, &yes, &no);
+                self.place_label(&yes);
+                self.branches(vec![(Some(no), Box::new(|g: &mut Gen| g.block(b, w))), (None, Box::new(|g: &mut Gen| match els.as_deref() {
+                    None => Ok(g.unit()), Some(Else::Block(b)) => g.block(b, w), Some(Else::If(e)) => g.expr(e, w),
+                }))], &end, w, e.pos)
+            }
+            ExprKind::Match(s, arms) => self.match_(s, arms, w, e.pos),
+            ExprKind::Lambda(f) => self.lambda(f),
+            ExprKind::Do(b) => self.block(b, w),
+            ExprKind::Quote(_) => err("E114", e.pos, "`quote:` only works in a macro"),
+            ExprKind::Comptime(_) => err("E199", e.pos, "`comptime` is not implemented yet"),
+        }
+    }
+
+    /// Runs alternatives that end at the same point, and merges their values. Each entry holds the label to
+    /// place after it.
+    #[allow(clippy::type_complexity)]
+    fn branches<'b>(&mut self, bs: Vec<(Option<String>, Box<dyn FnOnce(&mut Gen) -> Res<V> + 'b>)>, end: &str, w: &W, pos: Pos) -> Res<V> {
+        let pre = std::mem::take(&mut self.fx().body);
+        let mut done = vec![];
+        for (after, f) in bs {
+            self.fx().dead = false;
+            let v = f(self)?;
+            let dead = self.fx().dead || matches!(v.t, T::Never);
+            done.push((std::mem::take(&mut self.fx().body), v, dead, after));
+        }
+        let t = match w {
+            W::Ty(t) => t.clone(),
+            W::Drop => T::Unit,
+            W::Any => T::union(done.iter().filter(|d| !d.2).map(|d| d.1.t.clone())),
+        };
+        let all_dead = done.iter().all(|d| d.2);
+        let slot = if matches!(t, T::Unit | T::Never) { "0".into() } else { let n = self.size(&t); self.slot(n) };
+        self.fx().body = pre;
+        let mut reg = 0;
+        for (body, v, dead, after) in done {
+            self.fx().body.push_str(&body);
+            if !dead && !matches!(t, T::Unit | T::Never) {
+                let v = self.conv(v, &t, pos)?;
+                let v = self.own(v);
+                reg = reg.max(v.reg);
+                self.store(&t, &v.r, &slot);
+            }
+            self.jmp(end);
+            if let Some(l) = after { self.place_label(&l); }
+        }
+        self.place_label(end);
+        self.fx().dead = all_dead;
+        if all_dead { return Ok(self.never()); }
+        let r = if matches!(t, T::Unit) { "0".into() } else { self.load(&t, &slot) };
+        Ok(self.val(t, r, reg))
+    }
+
+    fn number(&mut self, n: &str, want: &Option<T>, pos: Pos) -> Res<V> {
+        let text = n.replace('_', "");
+        let (neg, digits) = match text.strip_prefix('-') { Some(d) => (true, d), None => (false, &text[..]) };
+        let float = !digits.starts_with("0x") && digits.contains(['.', 'e', 'E']);
+        let ms = want.as_ref().map_or(vec![], |t| t.members());
+        let t = ms.iter().find(|t| if float { t.float() } else { t.int() }).or(ms.iter().find(|t| t.float())).cloned().unwrap_or(if float { T::F64 } else { INT });
+        if t.float() {
+            let v: f64 = match digits.parse() { Ok(v) if f64::is_finite(v) => v, _ => return err("E115", pos, "this number does not fit") };
+            let v = if neg { -v } else { v };
+            let r = if matches!(t, T::F32) { format!("s_{:e}", v as f32) } else { format!("d_{v:e}") };
+            // A constant cannot always be an operand, so give it a register.
+            let r = self.op(t.class(), format!("copy {r}"));
+            return Ok(self.val(t, r, 0));
+        }
+        let radix = match digits.get(..2) { Some("0x") => 16, Some("0o") => 8, Some("0b") => 2, _ => 10 };
+        let v = i128::from_str_radix(if radix == 10 { digits } else { &digits[2..] }, radix).unwrap_or(i128::MAX / 2);
+        let v = if neg { -v } else { v };
+        let T::Int(b, signed) = t else { unreachable!() };
+        let (lo, hi) = if signed { (-(1i128 << (b - 1)), (1i128 << (b - 1)) - 1) } else { (0, (1i128 << b) - 1) };
+        if v < lo || v > hi { return err("E115", pos, format!("{text} does not fit in `{t}`")); }
+        Ok(self.val(t, (v as i64).to_string(), 0))
+    }
+    /// Brings a 64-bit result back into range for a smaller integer.
+    fn wrap(&mut self, t: &T, r: String) -> String {
+        match t { T::Int(64, _) => r, T::Int(b, s) => { let op = format!("ext{}{}", if *s { 's' } else { 'u' }, match b { 8 => 'b', 16 => 'h', _ => 'w' }); self.op('l', format!("{op} {r}")) } _ => r }
+    }
+
+    fn name(&mut self, n: &Name) -> Res<V> {
+        if let Some(l) = self.local(n)? {
+            if matches!(l.t, T::Arena) { return err("E105", n.pos, format!("the arena `{}` only works as `in: {}`", n.s, n.s)); }
+            let e = Expr { pos: n.pos, kind: ExprKind::Id(n.clone()) };
+            let l = self.loc(&e)?;
+            return Ok(self.read(&l));
+        }
+        if n.s == "None" { return Ok(self.val(prim("None").unwrap(), "0", 0)); }
+        let m = self.env().module;
+        match self.lookup_decl(m, &n.s) {
+            Some((m, _, Decl::Const(c))) => self.constant(m, &c),
+            Some((m, _, Decl::Fun(f))) if f.generics.is_empty() => {
+                let env = Env { module: m, ..Default::default() };
+                let ps = f.params.iter().map(|p| Ok((p.mode.unwrap_or(Mode::Let), self.ty_in(p.ty.as_ref().unwrap(), &env, p.name.pos)?))).collect::<Res<_>>()?;
+                let r = self.ty_in(&f.ret, &env, f.name.pos)?;
+                let sym = self.instance(FnRef { module: m, own: None, own_vars: vec![], fun: f }, Map::new());
+                let s = self.slot(16);
+                o!(self, "storel {sym}, {s}");
+                let e = self.add(&s, 8);
+                o!(self, "storel 0, {e}");
+                Ok(self.val(T::Fn(ps, Rc::new(r)), s, 0))
+            }
+            Some((_, _, Decl::Fun(_))) => err("E113", n.pos, format!("`{}` is generic, so it cannot be used as a value", n.s)),
+            Some(_) => err("E101", n.pos, format!("`{}` is a type, not a value", n.s)),
+            None => err("E101", n.pos, format!("no variable or function named `{}`", n.s)),
+        }
+    }
+    fn constant(&mut self, m: usize, c: &Rc<(Option<Ty>, Expr)>) -> Res<V> {
+        // Constants are evaluated where they are used, seeing only their own module.
+        let env = std::mem::replace(&mut self.fx().env, Env { module: m, ..Default::default() });
+        let (locals, outer) = (std::mem::take(&mut self.fx().locals), std::mem::replace(&mut self.fx().outer, Outer::None));
+        let caps = std::mem::take(&mut self.fx().captures);
+        if self.fs.len() > 100 { return err("E116", c.1.pos, "this constant depends on itself"); }
+        let r = match &c.0 { Some(t) => { let t = self.ty(t, c.1.pos)?; self.const_guard(c, |g| g.expr_ty(&c.1, &t)) } None => self.const_guard(c, |g| g.expr(&c.1, &W::Any)) };
+        let f = self.fx();
+        f.env = env; f.locals = locals; f.outer = outer; f.captures = caps;
+        r
+    }
+    fn const_guard(&mut self, c: &Rc<(Option<Ty>, Expr)>, f: impl FnOnce(&mut Gen) -> Res<V>) -> Res<V> {
+        let k = format!("const {:p}", Rc::as_ptr(c));
+        if !self.checked.insert(k.clone()) { return err("E116", c.1.pos, "this constant depends on itself"); }
+        let r = f(self);
+        self.checked.remove(&k);
+        r
+    }
+
+    fn list_head(&mut self, l: &str, p: &str, n: &str, cap: &str) {
+        o!(self, "storel {p}, {l}");
+        let a = self.add(l, 8);
+        o!(self, "storel {n}, {a}");
+        let a = self.add(l, 16);
+        o!(self, "storel {cap}, {a}");
+    }
+    fn slice(&mut self, b: &Expr, lo: &Expr, hi: &Expr, incl: bool, pos: Pos) -> Res<V> {
+        let l = self.loc(b)?;
+        let (lo, mut hi) = (self.expr_ty(lo, &INT)?, self.expr_ty(hi, &INT)?);
+        if incl { hi.r = self.op('l', format!("add {}, 1", hi.r)); }
+        let sz = match &l.t { T::Str => 1, T::List(t) => self.size(t), t => return err("E100", pos, format!("`{t}` cannot be sliced")) };
+        let lenp = self.add(&l.addr, 8);
+        let len = self.op('l', format!("loadl {lenp}"));
+        let c1 = self.op('w', format!("culel {}, {}", lo.r, hi.r));
+        let c2 = self.op('w', format!("culel {}, {len}", hi.r));
+        let c = self.op('w', format!("and {c1}, {c2}"));
+        let (ok, bad) = (self.label(), self.label());
+        self.jnz(&c, &ok, &bad);
+        self.place_label(&bad);
+        let at = self.at(pos);
+        o!(self, "call $rt_bad_slice(l {at}, l {}, l {}, l {len})", lo.r, hi.r);
+        o!(self, "hlt");
+        self.place_label(&ok);
+        let p = self.op('l', format!("loadl {}", l.addr));
+        let off = self.op('l', format!("mul {}, {sz}", lo.r));
+        let p = self.op('l', format!("add {p}, {off}"));
+        let n = self.op('l', format!("sub {}, {}", hi.r, lo.r));
+        let s = self.slot(24);
+        o!(self, "storel {p}, {s}");
+        let a = self.add(&s, 8);
+        o!(self, "storel {n}, {a}");
+        if sz != 1 || !matches!(l.t, T::Str) { let a = self.add(&s, 16); o!(self, "storel {n}, {a}"); }
+        let mut v = self.val(l.t.clone(), s, l.reg);
+        // A list slice shares its buffer, so storing it anywhere must clone it.
+        v.shared = if matches!(l.t, T::List(_)) && l.share == Share::No { Share::Fixed } else { l.share };
+        Ok(v)
+    }
+
+    fn binary(&mut self, o: &str, a: &Expr, b: &Expr, want: &Option<T>, pos: Pos) -> Res<V> {
+        if o == "and" || o == "or" {
+            let s = self.slot(8);
+            let x = self.expr_ty(a, &T::Bool)?;
+            o!(self, "storel {}, {s}", x.r);
+            let (more, end) = (self.label(), self.label());
+            if o == "and" { self.jnz(&x.r, &more, &end) } else { self.jnz(&x.r, &end, &more) }
+            self.place_label(&more);
+            let y = self.expr_ty(b, &T::Bool)?;
+            o!(self, "storel {}, {s}", y.r);
+            self.jmp(&end);
+            self.place_label(&end);
+            self.fx().dead = false;
+            let r = self.op('l', format!("loadl {s}"));
+            return Ok(self.val(T::Bool, r, 0));
+        }
+        if o.starts_with("..") { return err("E100", pos, "a range only works in `for` and in an index"); }
+        let arg = |e: &Expr| Arg { label: None, value: e.clone() };
+        self.exclusive(None, &[arg(a), arg(b)])?;
+        let cmp = matches!(o, "==" | "!=" | "<" | "<=" | ">" | ">=");
+        let w = match want { Some(t) if !cmp && (t.int() || t.float()) => W::Ty(t.clone()), _ => W::Any };
+        // A bare number takes its type from the other side.
+        let (x, y) = if is_lit(a) && !is_lit(b) { let y = self.expr(b, &w)?; let x = self.expr(a, &W::Ty(y.t.clone()))?; (x, y) }
+            else { let x = self.expr(a, &w)?; let y = self.expr(b, &W::Ty(x.t.clone()))?; (x, y) };
+        if matches!(x.t, T::Never) || matches!(y.t, T::Never) { return Ok(self.never()); }
+        if !cmp { return self.arith(o, x, y, pos); }
+        let (x, y) = if matches!(x.t, T::Union(_)) { let t = x.t.clone(); (x, self.conv(y, &t, pos)?) } else { let t = y.t.clone(); (self.conv(x, &t, pos)?, y) };
+        self.compare(o, &x, &y, pos)
+    }
+    fn compare(&mut self, o: &str, x: &V, y: &V, pos: Pos) -> Res<V> {
+        let (eq, t) = (o == "==" || o == "!=", x.t.clone());
+        let name = match o { "==" => "eq", "!=" => "ne", "<" => "lt", "<=" => "le", ">" => "gt", _ => "ge" };
+        let r = match &t {
+            T::F32 | T::F64 => self.flag(format!("c{name}{} {}, {}", t.class(), x.r, y.r)),
+            T::Int(..) | T::Char | T::Bool => {
+                let s = if eq { "" } else if matches!(t, T::Int(_, true)) { "s" } else { "u" };
+                self.flag(format!("c{s}{name}l {}, {}", x.r, y.r))
+            }
+            T::Str if !eq => { let c = self.op('l', format!("call $rt_str_cmp(l {}, l {})", x.r, y.r)); self.flag(format!("cs{name}l {c}, 0")) }
+            _ if eq && self.can_copy(&t) => {
+                let r = if matches!(t, T::Unit) { "1".into() } else { let h = self.helper("eq", &t); self.op('l', format!("call {h}(l {}, l {})", x.r, y.r)) };
+                if o == "!=" { self.op('l', format!("xor {r}, 1")) } else { r }
+            }
+            _ => return err("E100", pos, format!("`{o}` does not work on `{t}`")),
+        };
+        Ok(self.val(T::Bool, r, 0))
+    }
+    fn arith(&mut self, o: &str, x: V, y: V, pos: Pos) -> Res<V> {
+        if !x.t.same(&y.t) { return err("E100", pos, format!("`{o}` needs two values of one type, not `{}` and `{}`", x.t, y.t)); }
+        let t = x.t.clone();
+        if matches!(t, T::Str) && o == "+" {
+            let s = self.slot(16);
+            o!(self, "call $rt_str_concat(l {s}, l {}, l {})", x.r, y.r);
+            return Ok(self.val(T::Str, s, 0));
+        }
+        let bits = matches!(o, "&" | "|" | "^" | "<<" | ">>" | "%");
+        if !(t.int() || t.float() && !bits || matches!(t, T::Bool) && matches!(o, "&" | "|" | "^")) { return err("E100", pos, format!("`{o}` does not work on `{t}`")); }
+        let signed = matches!(t, T::Int(_, true));
+        if t.int() && matches!(o, "/" | "%") {
+            let (ok, bad) = (self.label(), self.label());
+            self.jnz(&y.r.clone(), &ok, &bad);
+            // jnz looks at 32 bits, so the zero test needs all 64.
+            let c = self.tmp();
+            let f = self.fx();
+            let cut = f.body.trim_end().rfind('\n').unwrap() + 1;
+            f.body.truncate(cut);
+            o!(self, "{c} =w cnel {}, 0", y.r);
+            self.jnz(&c, &ok, &bad);
+            self.place_label(&bad);
+            let at = self.at(pos);
+            o!(self, "call $rt_div_zero(l {at})");
+            o!(self, "hlt");
+            self.place_label(&ok);
+        }
+        let op = match o {
+            "+" => "add", "-" => "sub", "*" => "mul", "/" => if signed || t.float() { "div" } else { "udiv" }, "%" => if signed { "rem" } else { "urem" },
+            "&" => "and", "|" => "or", "^" => "xor", "<<" => "shl", ">>" => if signed { "sar" } else { "shr" },
+            _ => unreachable!(),
+        };
+        let r = self.op(t.class(), format!("{op} {}, {}", x.r, y.r));
+        let r = self.wrap(&t, r);
+        Ok(self.val(t, r, 0))
+    }
+
+    fn try_(&mut self, a: &Expr, pos: Pos) -> Res<V> {
+        let v = self.expr(a, &W::Any)?;
+        if matches!(v.t, T::Never) { return Ok(v); }
+        let T::Union(ts) = v.t.clone() else { return err("E100", pos, format!("`?` needs a union such as `T | IoError`, not `{}`", v.t)) };
+        let ret = self.fx().ret.clone();
+        let rest = T::union(ts[1..].iter().cloned());
+        if self.fx().in_test { return err("E112", pos, "`?` does not work in a test; use `match`"); }
+        if !rest.members().iter().all(|m| ret.members().iter().any(|r| r.same(m))) {
+            return err("E100", pos, format!("`?` can return `{rest}` here, but the function returns `{ret}`"));
+        }
+        let ok_tag = self.tag(&ts[0]);
+        let tag = self.op('l', format!("loadl {}", v.r));
+        let c = self.op('w', format!("ceql {tag}, {ok_tag}"));
+        let (ok, bad) = (self.label(), self.label());
+        self.jnz(&c, &ok, &bad);
+        self.place_label(&bad);
+        // Unions of any shape keep the tag first and the payload at 8, so the bytes can be reread as `rest`.
+        let bad_v = if let T::Union(_) = rest { V { t: rest, ..v.clone() } } else { let p = self.add(&v.r, 8); let r = self.load(&rest, &p); let mut b = self.val(rest, r, v.reg); b.shared = v.shared; b };
+        // `fs.read(path, in: scratch)?` may build its error in the arena, so `?` copies the error out.
+        let bad_v = if bad_v.reg >= 2 && self.can_copy(&bad_v.t) { let mut b = self.copy_with("copy", bad_v); b.reg = 0; b.shared = Share::No; b } else { bad_v };
+        self.ret(bad_v, pos)?;
+        self.fx().dead = false;
+        self.place_label(&ok);
+        let p = self.add(&v.r, 8);
+        let r = self.load(&ts[0], &p);
+        let mut out = self.val(ts[0].clone(), r, v.reg);
+        out.shared = v.shared;
+        Ok(out)
+    }
+
+    fn match_(&mut self, s: &Expr, arms: &[Arm], w: &W, pos: Pos) -> Res<V> {
+        let v = self.expr(s, &W::Any)?;
+        if matches!(v.t, T::Never) { return Ok(v); }
+        let ms = v.t.members();
+        let tag = if matches!(v.t, T::Union(_)) { Some(self.op('l', format!("loadl {}", v.r))) } else { None };
+        // Check every pattern and coverage first, so that errors point at the match.
+        let mut left: Vec<T> = ms.clone();
+        let (mut open, mut seen_true, mut seen_false) = (true, false, false);
+        let mut pats = vec![];
+        for a in arms {
+            if !open || left.is_empty() { return err("E102", a.pos, "this arm can never run: the arms above cover everything"); }
+            let t = match &a.pat {
+                Pat::Any | Pat::Bind(_, None) => { if a.guard.is_none() { open = false; } None }
+                Pat::Bind(n, Some(t)) => Some(self.ty(t, n.pos)?),
+                Pat::Is(t) => Some(self.ty(t, a.pos)?),
+                Pat::Lits(ls) => {
+                    for l in ls { if let ExprKind::Bool(b) = l.kind { if a.guard.is_none() { if b { seen_true = true } else { seen_false = true } } } }
+                    None
+                }
+            };
+            if let Some(t) = &t {
+                for m in t.members() { if !ms.iter().any(|x| x.same(&m)) { return err("E100", a.pos, format!("the value is `{}`, which is never `{m}`", v.t)); } }
+                if a.guard.is_none() { left.retain(|x| !t.members().iter().any(|m| m.same(x))); }
+            }
+            if seen_true && seen_false { left.retain(|x| !matches!(x, T::Bool)); }
+            pats.push(t);
+        }
+        if open && !left.is_empty() { return err("E102", pos, format!("`match` does not cover `{}`", T::union(left))); }
+
+        let end = self.label();
+        let mut bs: Vec<(Option<String>, Box<dyn FnOnce(&mut Gen) -> Res<V> + '_>)> = vec![];
+        for (a, t) in arms.iter().zip(pats) {
+            let (next, v, ms, tag) = (self.label(), v.clone(), ms.clone(), tag.clone());
+            let nx = next.clone();
+            bs.push((Some(next), Box::new(move |g: &mut Gen| {
+                let mark = g.fx().locals.len();
+                let as_type = |g: &mut Gen, t: &T| -> V {
+                    if tag.is_none() || matches!(t, T::Union(_)) { return V { t: t.clone(), ..v.clone() }; }
+                    let p = g.add(&v.r, 8);
+                    let r = g.load(t, &p);
+                    let mut x = g.val(t.clone(), r, v.reg);
+                    x.shared = v.shared;
+                    x
+                };
+                if let Some(t) = &t {
+                    if let (Some(tag), true) = (&tag, t.members().len() < ms.len()) {
+                        let yes = g.label();
+                        for m in t.members() {
+                            let (k, more) = (g.tag(&m), g.label());
+                            let c = g.op('w', format!("ceql {tag}, {k}"));
+                            g.jnz(&c, &yes, &more);
+                            g.place_label(&more);
+                        }
+                        g.jmp(&nx);
+                        g.place_label(&yes);
+                    }
+                }
+                match &a.pat {
+                    Pat::Bind(n, _) => { let x = match &t { Some(t) => as_type(g, t), None => v.clone() }; g.bind_value(n, x); }
+                    Pat::Lits(ls) => {
+                        let yes = g.label();
+                        for l in ls {
+                            let more = g.label();
+                            let hit = |m: &&T| match &l.kind { ExprKind::Num(n) => if n.contains(['.', 'e']) && !n.contains('x') { m.float() } else { m.int() || m.float() }, ExprKind::Str(_) => matches!(m, T::Str), ExprKind::Char(_) => matches!(m, T::Char), _ => matches!(m, T::Bool) };
+                            let Some(m) = ms.iter().find(hit).cloned() else { return err("E100", l.pos, format!("the value is `{}`, which never equals this", v.t)) };
+                            if let Some(tag) = &tag {
+                                let (k, same) = (g.tag(&m), g.label());
+                                let c = g.op('w', format!("ceql {tag}, {k}"));
+                                g.jnz(&c, &same, &more);
+                                g.place_label(&same);
+                            }
+                            let (x, y) = (as_type(g, &m), g.expr_ty(l, &m)?);
+                            let c = g.compare("==", &x, &y, l.pos)?;
+                            g.jnz(&c.r, &yes, &more);
+                            g.place_label(&more);
+                        }
+                        g.jmp(&nx);
+                        g.place_label(&yes);
+                    }
+                    _ => {}
+                }
+                if let Some(c) = &a.guard {
+                    let (c, yes) = (g.expr_ty(c, &T::Bool)?, g.label());
+                    g.jnz(&c.r, &yes, &nx);
+                    g.place_label(&yes);
+                }
+                let r = match &a.body { ArmBody::Expr(e) => { let v = g.expr(e, w)?; g.as_want(v, w, e.pos) } ArmBody::Block(b) => g.block(b, w) };
+                g.fx().locals.truncate(mark);
+                r
+            })));
+        }
+        // Coverage was checked, so falling past the last arm cannot happen.
+        bs.push((None, Box::new(|g: &mut Gen| { o!(g, "hlt"); g.die(); Ok(g.never()) })));
+        self.branches(bs, &end, w, pos)
+    }
+
+    // -------------------------------------------------------- functions as values, handlers, tasks
+
+    fn new_fx(&self, ret: T, env: Env, outer: Outer) -> Fx {
+        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: 0, env, in_test: false }
+    }
+    /// Compiles parameters and body into the current Fx, and returns the QBE parameter list.
+    fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool) -> Res<String> {
+        let mut sig = vec![];
+        if with_env { sig.push("env %env".to_string()); }
+        if ret.agg() { sig.push("l %ret".into()); }
+        for (n, m, t) in ps {
+            if matches!(t, T::Unit) { self.bind(n, T::Unit, "0".into(), false, Root::No, 0); continue; }
+            let p = format!("%p{}", self.id());
+            if *m == Mode::Inout { sig.push(format!("l {p}")); self.bind(n, t.clone(), p, true, Root::Ext, 1); continue; }
+            sig.push(format!("{} {p}", t.class()));
+            let addr = if t.agg() { p } else { let s = self.slot(8); self.store(t, &p, &s); s };
+            self.bind(n, t.clone(), addr, false, Root::No, 1);
+        }
+        let v = self.block(body, &if matches!(ret, T::Unit) { W::Drop } else { W::Ty(ret.clone()) })?;
+        if !self.fx().dead {
+            let pos = body.last().unwrap().pos;
+            if matches!(ret, T::Never) { return err("E100", pos, "this function must not return"); }
+            self.ret(v, pos)?;
+        }
+        o!(self, "hlt");
+        Ok(sig.join(", "))
+    }
+    fn finish(&mut self, sym: &str, sig: &str, ret: &T) -> Fx {
+        let f = self.fs.pop().unwrap();
+        let r = if ret.agg() || matches!(ret, T::Unit | T::Never) { String::new() } else { format!("{} ", ret.class()) };
+        write!(self.out, "function {r}{sym}({sig}) {{\n@start\n{}{}}}\n", f.allocs, f.body).unwrap();
+        f
+    }
+    fn param_types(&mut self, f: &Fun, env: &Env) -> Res<Vec<(Name, Mode, T)>> {
+        f.params.iter().map(|p| {
+            let t = match &p.ty { Some(t) => self.ty_in(t, env, p.name.pos)?, None => match &env.own { Some(t) => t.clone(), None => return err("E101", p.name.pos, "`self` only works in a method") } };
+            Ok((p.name.clone(), p.mode.unwrap_or(Mode::Let), t))
+        }).collect()
+    }
+    fn ret_type(&mut self, f: &Fun, env: &Env) -> Res<T> {
+        let t = self.ty_in(&f.ret, env, f.name.pos)?;
+        if scoped(self, &t) { return err("E105", f.name.pos, format!("a function cannot return `{t}`")); }
+        Ok(t)
+    }
+
+    fn lambda(&mut self, f: &Fun) -> Res<V> {
+        let env = self.env();
+        let (ps, ret) = (self.param_types(f, &env)?, self.ret_type(f, &env)?);
+        let sym = format!("$lambda{}", self.id());
+        let fx = self.new_fx(ret.clone(), env, Outer::ByVal);
+        self.fs.push(fx);
+        let sig = self.fun_body(&ps, &ret, &f.body, true)?;
+        let fx = self.finish(&sym, &sig, &ret);
+        let s = self.slot(16);
+        o!(self, "storel {sym}, {s}");
+        let e = self.add(&s, 8);
+        let mut reg = 0;
+        if fx.captures.is_empty() { o!(self, "storel 0, {e}"); } else {
+            let p = self.op('l', format!("call $rt_alloc(l {})", fx.cap_size));
+            for c in &fx.captures {
+                let l = Expr { pos: f.name.pos, kind: ExprKind::Id(Name { s: c.from.name.clone(), mark: c.from.mark, pos: f.name.pos }) };
+                let v = self.expr(&l, &W::Any)?;
+                let v = self.own(v);
+                reg = reg.max(v.reg);
+                let a = self.add(&p, c.off);
+                self.store(&v.t, &v.r, &a);
+            }
+            o!(self, "storel {p}, {e}");
+        }
+        Ok(self.val(T::Fn(ps.into_iter().map(|p| (p.1, p.2)).collect(), Rc::new(ret)), s, reg))
+    }
+
+    fn cap_ops(&mut self, t: &T, pos: Pos) -> Res<Vec<(String, Vec<(Name, Mode, T)>, T)>> {
+        let T::Cap(id, args) = t else { unreachable!() };
+        let (m, Decl::Cap(c)) = self.decl(id) else { unreachable!() };
+        let env = Env { module: m, tvars: Rc::new(c.0.iter().map(|n| n.s.clone()).zip(args.iter().cloned()).collect()), own: None };
+        let _ = pos;
+        c.1.iter().map(|f| Ok((f.name.s.clone(), self.param_types(f, &env)?, self.ret_type(f, &env)?))).collect()
+    }
+    /// `with name: Cap:`. The handler's functions reach the enclosing variables by reference, which is safe
+    /// because the handler cannot leave this block.
+    fn handler(&mut self, n: &Name, c: &Ty, fs: &[Fun]) -> Res<()> {
+        let t = self.ty(&Ty::Cap(Box::new(c.clone())), n.pos)?;
+        let ops = self.cap_ops(&t, n.pos)?;
+        if let Some(f) = fs.iter().find(|f| !ops.iter().any(|o| o.0 == f.name.s)) { return err("E105", f.name.pos, format!("`{t}` has no function `{}`", f.name.s)); }
+        let rec = self.slot(8 + 8 * ops.len());
+        let (mut captures, mut size) = (vec![], 0);
+        for (k, (name, want_ps, want_ret)) in ops.iter().enumerate() {
+            let fs: Vec<&Fun> = fs.iter().filter(|f| f.name.s == *name).collect();
+            let [f] = fs[..] else { return err("E105", n.pos, format!("this handler needs exactly one `fn {name}`")) };
+            let env = self.env();
+            let (ps, ret) = (self.param_types(f, &env)?, self.ret_type(f, &env)?);
+            let show = |ps: &[(Name, Mode, T)], r: &T| T::Fn(ps.iter().map(|p| (p.1, p.2.clone())).collect(), Rc::new(r.clone()));
+            if !show(&ps, &ret).same(&show(want_ps, want_ret)) { return err("E100", f.name.pos, format!("`{name}` must have the type `{}`", show(want_ps, want_ret))); }
+            let sym = format!("$handler{}", self.id());
+            let mut fx = self.new_fx(ret.clone(), env, Outer::ByRef);
+            // The handler's functions share one environment, so later ones reuse earlier captures.
+            fx.captures = std::mem::take(&mut captures);
+            fx.cap_size = size;
+            for c in &fx.captures { let a = c.local.addr.trim_end_matches('p').to_string(); writeln!(fx.allocs, "\t{a} =l add %env, {}\n\t{a}p =l loadl {a}", c.off).unwrap(); }
+            self.fs.push(fx);
+            // A handler may store into variables that outlive the caller's `in:` arena.
+            let old = self.op('l', "call $rt_arena_set(l 0)".into());
+            let slot = self.slot(8);
+            o!(self, "storel {old}, {slot}");
+            let sig = self.fun_body(&ps, &ret, &f.body, true)?;
+            let body = std::mem::take(&mut self.fx().body);
+            self.fx().body = restore_before_ret(&body, &slot, &mut self.n);
+            let fx = self.finish(&sym, &sig, &ret);
+            captures = fx.captures;
+            size = fx.cap_size;
+            let a = self.add(&rec, 8 + 8 * k);
+            o!(self, "storel {sym}, {a}");
+        }
+        let env = self.slot(size);
+        for c in &captures { let a = self.add(&env, c.off); o!(self, "storel {}, {a}", c.from.addr); }
+        o!(self, "storel {env}, {rec}");
+        let v = self.val(t, rec, 0);
+        self.bind_value(n, v);
+        Ok(())
+    }
+
+    fn spawn(&mut self, a: &Expr, pos: Pos) -> Res<V> {
+        let Some(nursery) = self.fx().cleanups.iter().rev().find_map(|c| if let Cleanup::Nursery(s) = c { Some(s.clone()) } else { None }) else {
+            return err("E117", pos, "`spawn` needs an enclosing `nursery:`");
+        };
+        let depth = self.fx().cleanups.iter().rposition(|c| matches!(c, Cleanup::Nursery(_))).unwrap() as u32 + 1;
+        let plain = || err("E117", pos, "`spawn` needs a call to a function, such as `spawn work(x)`");
+        let ExprKind::Call(f, args) = &a.kind else { return plain() };
+        let m = self.env().module;
+        let (fm, name) = match &f.kind {
+            ExprKind::Id(n) if self.local(n)?.is_none() => (m, n.s.clone()),
+            ExprKind::Field(b, n) => match self.is_module(b)? { Some(k) => (k, n.clone()), None => return plain() },
+            _ => return plain(),
+        };
+        let Some((fm, _, Decl::Fun(fun))) = self.lookup_decl(fm, &name) else { return plain() };
+        if fun.params.iter().any(|p| p.mode == Some(Mode::Inout)) { return err("E117", pos, "a task cannot change the caller's variables, so it cannot take `inout` parameters"); }
+        let (sym, vs, ret) = self.prepare(&FnRef { module: fm, own: None, own_vars: vec![], fun }, &[], None, args, pos)?;
+        // The task gets its own copy of everything, because the caller may change its variables meanwhile.
+        let mut size = self.size(&ret).next_multiple_of(8);
+        let mut cells = vec![];
+        for v in vs {
+            if matches!(v.t, T::Fn(..)) && v.reg >= 1 { return err("E117", pos, "this function value may use memory that the task does not own"); }
+            let v = if self.can_copy(&v.t) && has_ptr(self, &v.t) { self.copy_with("copy", v) } else { v };
+            cells.push((v.t.clone(), v.r, size));
+            size += self.size(&v.t).next_multiple_of(8);
+        }
+        let p = self.op('l', format!("call $malloc(l {})", size.max(8)));
+        for (t, r, off) in &cells { let d = self.add(&p, *off); self.store(t, r, &d); }
+        let th = format!("$task{}", self.id());
+        let fx = self.new_fx(T::Unit, Env::default(), Outer::None);
+        self.fs.push(fx);
+        let mut rs = vec![];
+        for (t, _, off) in &cells { let d = self.add("%p", *off); let r = self.load(t, &d); rs.push((t.clone(), r)); }
+        let r = self.emit_call(&sym, None, &rs, &ret);
+        self.store(&ret, &r, "%p");
+        o!(self, "ret");
+        self.finish(&th, "l %p", &T::Unit);
+        let n = self.op('l', format!("loadl {nursery}"));
+        let r = self.op('l', format!("call $rt_spawn(l {n}, l {th}, l {p})"));
+        Ok(self.val(T::Task(Rc::new(ret)), r, depth + 1))
+    }
+
+    // -------------------------------------------------------- calls
+
+    fn emit_call(&mut self, sym: &str, env: Option<&str>, args: &[(T, String)], ret: &T) -> String {
+        let mut a = vec![];
+        if let Some(e) = env { a.push(format!("env {e}")); }
+        let slot = if ret.agg() { let s = self.slot(self.size(ret)); a.push(format!("l {s}")); Some(s) } else { None };
+        for (t, r) in args { if !matches!(t, T::Unit) { a.push(format!("{} {r}", t.class())); } }
+        let a = a.join(", ");
+        if let Some(s) = slot { o!(self, "call {sym}({a})"); s }
+        else if matches!(ret, T::Unit | T::Never) { o!(self, "call {sym}({a})"); "0".into() }
+        else { self.op(ret.class(), format!("call {sym}({a})")) }
+    }
+    fn after_call(&mut self, r: String, ret: T, arena: &Option<Local>) -> V {
+        if matches!(ret, T::Never) { o!(self, "hlt"); self.die(); return self.never(); }
+        self.val(ret, r, arena.as_ref().map_or(0, |a| a.reg))
+    }
+    fn arena_on(&mut self, a: &Option<Local>) -> Option<String> {
+        let a = a.as_ref()?;
+        let p = self.op('l', format!("loadl {}", a.addr));
+        Some(self.op('l', format!("call $rt_arena_set(l {p})")))
+    }
+    fn arena_off(&mut self, old: Option<String>) { if let Some(o) = old { o!(self, "call $rt_arena_set(l {o})"); } }
+
+    fn instance(&mut self, f: FnRef, tvars: Map) -> String {
+        let mut k: Vec<String> = tvars.iter().map(|(k, v)| format!("{k}={}", v.key())).collect();
+        k.sort();
+        let key = format!("{:p} {} {}", Rc::as_ptr(&f.fun), f.own.as_ref().map_or(String::new(), |t| t.key()), k.join(","));
+        if let Some(s) = self.insts.get(&key) { return s.clone(); }
+        let s = format!("$w_{}_{}", f.fun.name.s, self.id());
+        self.insts.insert(key, s.clone());
+        self.queue.push_back((s.clone(), f, Rc::new(tvars)));
+        s
+    }
+
+    /// Binds type parameters in `ty` so that it matches `t`.
+    fn unify(&self, ty: &Ty, t: &T, names: &[String], map: &mut Map) {
+        match (ty, t) {
+            (Ty::Path(_, n, a), _) if a.is_empty() && names.contains(n) => { map.entry(n.clone()).or_insert(t.clone()); }
+            (Ty::Slice(a), T::List(b)) => self.unify(a, b, names, map),
+            (Ty::Path(_, n, a), T::Soa(b)) if n == "SoA" && a.len() == 1 => self.unify(&a[0], b, names, map),
+            (Ty::Path(_, n, a), T::Struct(id, b)) if id.ends_with(&format!("::{}", n.rsplit('.').next().unwrap())) => for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) },
+            (Ty::Cap(a), T::Cap(_, b)) => if let Ty::Path(_, _, a) = &**a { for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) } },
+            (Ty::Fn(ps, r), T::Fn(qs, s)) => { for ((_, a), (_, b)) in ps.iter().zip(qs) { self.unify(a, b, names, map) } self.unify(r, s, names, map); }
+            (Ty::Union(ts), _) => {
+                // Concrete members match themselves; one type parameter takes the rest.
+                let is_var = |t: &&Ty| matches!(t, Ty::Path(_, n, a) if a.is_empty() && names.contains(n));
+                let fixed: Vec<T> = ts.iter().filter(|t| !is_var(t)).filter_map(|t| self.resolve(t, &Env::default()).ok()).collect();
+                let rest = T::union(t.members().into_iter().filter(|m| !fixed.iter().any(|f| f.same(m))));
+                if let (Some(v), false) = (ts.iter().find(is_var), matches!(rest, T::Never)) { self.unify(v, &rest, names, map); }
+            }
+            _ => {}
+        }
+    }
+
+    /// Checks arguments and returns the symbol, the evaluated arguments and the result type.
+    fn prepare(&mut self, f: &FnRef, tyargs: &[T], recv: Option<V>, args: &[Arg], pos: Pos) -> Res<(String, Vec<V>, T)> {
+        let fun = f.fun.clone();
+        let mut map: Map = f.own_vars.iter().cloned().collect();
+        let names: Vec<String> = fun.generics.iter().map(|g| g.s.clone()).collect();
+        if !tyargs.is_empty() {
+            if tyargs.len() != names.len() { return err("E111", pos, format!("`{}` takes {} type argument(s)", fun.name.s, names.len())); }
+            for (n, t) in names.iter().zip(tyargs) { map.insert(n.clone(), t.clone()); }
+        }
+        let env = |map: &Map| Env { module: f.module, tvars: Rc::new(map.clone()), own: f.own.clone() };
+        let ps = &fun.params[..];
+        let skip = recv.is_some() as usize;
+        // Put labelled arguments in parameter order.
+        let mut slots: Vec<Option<&Arg>> = vec![None; ps.len() - skip.min(ps.len())];
+        let mut labelled = false;
+        for (i, a) in args.iter().enumerate() {
+            let k = match &a.label {
+                None if labelled => return err("E118", a.value.pos, "an argument without a label cannot follow one with a label"),
+                None => i,
+                Some(l) => { labelled = true; match ps[skip..].iter().position(|p| p.name.s == *l) { Some(k) => k, None => return err("E118", a.value.pos, format!("`{}` has no parameter `{l}`", fun.name.s)) } }
+            };
+            if k >= slots.len() { return err("E118", a.value.pos, format!("`{}` takes {} argument(s)", fun.name.s, slots.len())); }
+            if slots[k].is_some() { return err("E118", a.value.pos, "this argument is given twice"); }
+            slots[k] = Some(a);
+        }
+        if let Some(k) = slots.iter().position(|s| s.is_none()) { return err("E118", pos, format!("missing argument `{}`", ps[skip + k].name.s)); }
+        let mut vs = vec![];
+        if let Some(v) = recv { if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map); } vs.push(v); }
+        for (p, a) in ps[skip..].iter().zip(slots) {
+            let a = &a.unwrap().value;
+            let Some(ty) = &p.ty else { return err("E118", a.pos, format!("call `{}` as a method", fun.name.s)) };
+            let e = env(&map);
+            let known = names.iter().all(|n| map.contains_key(n)) || !mentions_var(ty, &names, &map);
+            let want = if known { Some(self.ty_in(ty, &e, a.pos)?) } else { None };
+            let v = self.argument(a, p.mode.unwrap_or(Mode::Let), want.as_ref())?;
+            self.unify(ty, &v.t, &names, &mut map);
+            vs.push(v);
+        }
+        if let Some(n) = names.iter().find(|n| !map.contains_key(*n)) { return err("E113", pos, format!("cannot tell what `{n}` is; write `{}<...>(...)`", fun.name.s)); }
+        let e = env(&map);
+        let types = self.param_types(&fun, &e)?;
+        let ret = self.ret_type(&fun, &e)?;
+        for (i, (_, m, t)) in types.iter().enumerate() {
+            let p = if i >= skip { args.get(i - skip).map_or(pos, |a| a.value.pos) } else { pos };
+            let v = vs[i].clone();
+            if *m == Mode::Inout { if !v.t.same(t) { return err("E100", p, format!("expected `{t}`, found `{}`", v.t)); } continue; }
+            let v = self.conv(v, t, p)?;
+            vs[i] = if *m == Mode::Sink { self.own(v) } else { v };
+        }
+        let sym = self.instance(f.clone(), map);
+        Ok((sym, vs, ret))
+    }
+    /// One argument. For `inout`, the value's `r` is the address of the variable.
+    fn argument(&mut self, a: &Expr, m: Mode, want: Option<&T>) -> Res<V> {
+        if m == Mode::Inout {
+            let ExprKind::Un("&", p) = &a.kind else { return err("E104", a.pos, "this parameter is `inout`; mark the argument with `&`") };
+            let l = self.place_for_change(p)?;
+            return Ok(V { t: l.t, r: l.addr, reg: 0, shared: Share::No });
+        }
+        if let ExprKind::Un("&", p) = &a.kind { if !matches!(p.kind, ExprKind::Call(..)) { return err("E104", a.pos, "this parameter is not `inout`; remove the `&`"); } }
+        match want { Some(t) => self.expr_ty(a, t), None => self.expr(a, &W::Any) }
+    }
+    fn place_for_change(&mut self, p: &Expr) -> Res<Loc> {
+        if root_name(p).is_none() { return err("E104", p.pos, "`&` needs a variable, field or element"); }
+        let l = self.loc(p)?;
+        if !l.mutable { return err("E104", p.pos, format!("`{}` cannot change; declare it with `var`, or take it as `inout`", root_name(p).unwrap().s)); }
+        if l.row.is_some() { return err("E104", p.pos, "an element of an `SoA` has no single place in memory; pass one of its fields"); }
+        Ok(l)
+    }
+    /// Rejects `f(&x, x)` and `f(x, g(&x))`: when one part of an expression changes a variable, the other
+    /// parts cannot use it, so their order never matters.
+    fn exclusive(&mut self, recv: Option<&Expr>, args: &[Arg]) -> Res<()> {
+        let all: Vec<&Expr> = recv.into_iter().chain(args.iter().map(|a| &a.value)).collect();
+        for (i, a) in all.iter().enumerate() {
+            let mut ns = vec![];
+            changes(a, &mut ns);
+            if recv.is_some() && i == 0 { ns.extend(root_name(a)); }
+            for n in ns { for (j, b) in all.iter().enumerate() {
+                if i != j && mentions(b, n) { return err("E106", b.pos, format!("`{}` is being changed by this expression, so it cannot be used in it again", n.s)); }
+            } }
+        }
+        Ok(())
+    }
+
+    fn call(&mut self, f: &Expr, args: &[Arg], amp: bool, want: &Option<T>, pos: Pos) -> Res<V> {
+        let mut arena = None;
+        let mut rest = vec![];
+        for a in args {
+            if a.label.as_deref() == Some("in") {
+                let l = if let ExprKind::Id(n) = &a.value.kind { self.local(n)? } else { None };
+                arena = Some(l.filter(|l| matches!(l.t, T::Arena)).ok_or(()).or_else(|_| err("E105", a.value.pos, "`in:` needs the name of an arena"))?);
+            } else { rest.push(a.clone()); }
+        }
+        let args = &rest[..];
+        // Memory that the callee allocates may end up in any variable it changes.
+        if let Some(a) = &arena { for x in args { if let ExprKind::Un("&", p) = &x.value.kind { let l = self.loc(p)?; if has_ptr(self, &l.t) { self.join(l.root, a.reg, x.value.pos)?; } } } }
+        let no_amp = |g: &Gen| { let _ = g; if amp { err("E104", pos, "this call changes nothing; remove the `&`") } else { Ok(()) } };
+        let (base, tyargs) = match &f.kind { ExprKind::Inst(b, ts) => (&**b, ts.iter().map(|t| self.ty(t, f.pos)).collect::<Res<Vec<_>>>()?), _ => (f, vec![]) };
+        let module = self.env().module;
+        match &base.kind {
+            ExprKind::Id(n) if self.local(n)?.is_none() => { no_amp(self)?; self.exclusive(None, args)?; self.global(module, n, tyargs, args, want, arena, pos) }
+            ExprKind::Field(b, m) => {
+                if let Some(k) = self.is_module(b)? {
+                    no_amp(self)?;
+                    self.exclusive(None, args)?;
+                    let n = Name { s: m.clone(), mark: 0, pos: base.pos };
+                    if !self.mods[k].decls.contains_key(m) || k == 0 && module != 0 && m.starts_with("native_") { return err("E101", base.pos, format!("no function named `{m}` in that module")); }
+                    return self.global(k, &n, tyargs, args, want, arena, pos);
+                }
+                if let Some(t) = self.type_name(b)? {
+                    no_amp(self)?;
+                    self.exclusive(None, args)?;
+                    return self.static_call(t, m, tyargs, args, arena, pos);
+                }
+                if amp { self.exclusive(Some(b), args)?; } else { self.exclusive(None, args)?; }
+                self.method(b, m, tyargs, args, amp, arena, pos)
+            }
+            _ => {
+                no_amp(self)?;
+                self.exclusive(None, args)?;
+                let v = self.expr(f, &W::Any)?;
+                self.call_value(v, args, arena, pos)
+            }
+        }
+    }
+    fn call_value(&mut self, v: V, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
+        let T::Fn(ps, ret) = v.t.clone() else { return err("E100", pos, format!("`{}` cannot be called", v.t)) };
+        if ps.len() != args.len() { return err("E118", pos, format!("this function takes {} argument(s)", ps.len())); }
+        let mut xs = vec![];
+        for (a, (m, t)) in args.iter().zip(&ps) { xs.push(self.indirect_arg(a, *m, t)?); }
+        let code = self.op('l', format!("loadl {}", v.r));
+        let e = self.add(&v.r, 8);
+        let e = self.op('l', format!("loadl {e}"));
+        let old = self.arena_on(&arena);
+        let r = self.emit_call(&code, Some(&e), &xs, &ret);
+        self.arena_off(old);
+        Ok(self.after_call(r, (*ret).clone(), &arena))
+    }
+    /// An argument for a function value or capability. Scalars passed `inout` go by address.
+    fn indirect_arg(&mut self, a: &Arg, m: Mode, t: &T) -> Res<(T, String)> {
+        let v = self.argument(&a.value, m, Some(t))?;
+        if m == Mode::Inout { if !v.t.same(t) { return err("E100", a.value.pos, format!("expected `{t}`, found `{}`", v.t)); } return Ok((T::Arena, v.r)); }
+        let v = if m == Mode::Sink { self.own(v) } else { v };
+        Ok((v.t, v.r))
+    }
+    /// `Config` or `SoA<Entity>` in front of a dot.
+    fn type_name(&mut self, b: &Expr) -> Res<Option<T>> {
+        let (n, args) = match &b.kind {
+            ExprKind::Id(n) => (n, vec![]),
+            ExprKind::Inst(b, a) => match &b.kind { ExprKind::Id(n) => (n, a.clone()), _ => return Ok(None) },
+            _ => return Ok(None),
+        };
+        if self.local(n)?.is_some() { return Ok(None); }
+        let m = self.env().module;
+        if let Some((_, _, Decl::Const(_))) = self.lookup_decl(m, &n.s) { return Ok(None); }
+        if n.s == "None" { return Ok(None); }
+        Ok(Some(self.ty(&Ty::Path(n.pos, n.s.clone(), args), n.pos)?))
+    }
+    fn run(&mut self, f: FnRef, tyargs: &[T], recv: Option<V>, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
+        let (sym, vs, ret) = self.prepare(&f, tyargs, recv, args, pos)?;
+        let xs: Vec<(T, String)> = vs.into_iter().zip(&f.fun.params).map(|(v, p)| if p.mode == Some(Mode::Inout) { (T::Arena, v.r) } else { (v.t, v.r) }).collect();
+        let old = self.arena_on(&arena);
+        let r = self.emit_call(&sym, None, &xs, &ret);
+        self.arena_off(old);
+        Ok(self.after_call(r, ret, &arena))
+    }
+    fn struct_fn(&self, t: &T, m: &str) -> Option<FnRef> {
+        let T::Struct(id, targs) = t else { return None };
+        if t.is_none() { return None; }
+        let (module, Decl::Struct(s)) = self.decl(id) else { return None };
+        let fun = s.2.get(m)?.clone();
+        Some(FnRef { module, own: Some(t.clone()), own_vars: s.0.iter().map(|n| n.s.clone()).zip(targs.iter().cloned()).collect(), fun })
+    }
+    fn static_call(&mut self, t: T, m: &str, tyargs: Vec<T>, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
+        if let (T::Soa(_), "new", 0) = (&t, m, args.len()) {
+            let s = self.slot(24);
+            self.list_head(&s, "0", "0", "0");
+            return Ok(self.val(t, s, 0));
+        }
+        let Some(f) = self.struct_fn(&t, m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
+        self.run(f, &tyargs, None, args, arena, pos)
+    }
+
+    fn method(&mut self, b: &Expr, m: &str, tyargs: Vec<T>, args: &[Arg], amp: bool, arena: Option<Local>, pos: Pos) -> Res<V> {
+        let l = self.loc(b)?;
+        let mark = |change: bool| -> Res<()> {
+            if change && !amp { return err("E104", pos, format!("`{m}` changes its receiver; write `&` in front")); }
+            if !change && amp { return err("E104", pos, format!("`{m}` does not change its receiver; remove the `&`")); }
+            Ok(())
+        };
+        let t = l.t.clone();
+        if let Some(f) = self.struct_fn(&t, m) {
+            let Some(p) = f.fun.params.first().filter(|p| p.name.s == "self") else { return err("E118", pos, format!("`{m}` has no `self`; call it as `{t}.{m}(...)`")) };
+            let inout = p.mode == Some(Mode::Inout);
+            mark(inout)?;
+            let recv = if inout {
+                let l = self.place_for_change(b)?;
+                if let Some(a) = &arena { if has_ptr(self, &l.t) { self.join(l.root, a.reg, pos)?; } }
+                V { t: l.t, r: l.addr, reg: 0, shared: Share::No }
+            } else { self.read(&l) };
+            return self.run(f, &tyargs, Some(recv), args, arena, pos);
+        }
+        if let T::Cap(..) = &t {
+            mark(false)?;
+            let ops = self.cap_ops(&t, pos)?;
+            let Some(k) = ops.iter().position(|o| o.0 == m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
+            let (_, ps, ret) = ops[k].clone();
+            if ps.len() != args.len() { return err("E118", pos, format!("`{m}` takes {} argument(s)", ps.len())); }
+            let mut xs = vec![];
+            for (a, (_, mode, t)) in args.iter().zip(&ps) { xs.push(self.indirect_arg(a, *mode, t)?); }
+            let rec = self.load(&t, &l.addr);
+            let env = self.op('l', format!("loadl {rec}"));
+            let c = self.add(&rec, 8 + 8 * k);
+            let code = self.op('l', format!("loadl {c}"));
+            let old = self.arena_on(&arena);
+            let r = self.emit_call(&code, Some(&env), &xs, &ret);
+            self.arena_off(old);
+            return Ok(self.after_call(r, ret, &arena));
+        }
+        if let Some((_, T::Fn(..))) = self.field(&t, m) {
+            mark(false)?;
+            let e = Expr { pos, kind: ExprKind::Field(Box::new(b.clone()), m.into()) };
+            let v = self.expr(&e, &W::Any)?;
+            return self.call_value(v, args, arena, pos);
+        }
+        let argc = |n: usize| if args.len() == n { Ok(()) } else { err("E118", pos, format!("`{m}` takes {n} argument(s)")) };
+        let old = |g: &mut Gen| g.arena_on(&arena);
+        let areg = arena.as_ref().map_or(0, |a| a.reg);
+        match (&t, m) {
+            (T::Str | T::List(_) | T::Soa(_), "len") => {
+                mark(false)?;
+                argc(0)?;
+                let p = self.add(&l.addr, 8);
+                let r = self.op('l', format!("loadl {p}"));
+                return Ok(self.val(INT, r, 0));
+            }
+            (T::List(e) | T::Soa(e), "push") => {
+                mark(true)?;
+                argc(1)?;
+                let v = self.expr_ty(&args[0].value, e)?;
+                let l = self.place_for_change(b)?;
+                let v = self.keep(v, l.root, args[0].value.pos)?;
+                if areg > 0 { self.join(l.root, areg, pos)?; }
+                let o = old(self);
+                if matches!(t, T::Soa(_)) {
+                    let fs = self.fields(e);
+                    let d = format!("$d{}", self.id());
+                    let sizes: Vec<String> = fs.iter().map(|f| format!("l {}", self.size(&f.1))).collect();
+                    writeln!(self.out, "data {d} = align 8 {{ {} }}", sizes.join(", ")).unwrap();
+                    o!(self, "call $rt_soa_grow(l {}, l {d}, l {})", l.addr, fs.len());
+                } else { let n = self.size(e); o!(self, "call $rt_grow(l {}, l {n})", l.addr); }
+                self.arena_off(o);
+                let np = self.add(&l.addr, 8);
+                let n = self.op('l', format!("loadl {np}"));
+                if matches!(t, T::Soa(_)) {
+                    let row = Loc { t: (**e).clone(), addr: String::new(), reg: 0, root: Root::No, mutable: true, share: Share::No, row: Some((l.addr.clone(), n.clone())) };
+                    for (_, t, a, off) in self.row_cells(&row) { let s = self.add(&v.r, off); let x = self.load(&t, &s); self.store(&t, &x, &a); }
+                } else {
+                    let p = self.op('l', format!("loadl {}", l.addr));
+                    let off = self.op('l', format!("mul {n}, {}", self.size(e)));
+                    let d = self.op('l', format!("add {p}, {off}"));
+                    self.store(e, &v.r, &d);
+                }
+                let n = self.op('l', format!("add {n}, 1"));
+                o!(self, "storel {n}, {np}");
+                return Ok(self.unit());
+            }
+            (T::List(e), "pop" | "get") => {
+                mark(m == "pop")?;
+                let l = if m == "pop" { argc(0)?; self.place_for_change(b)? } else { argc(1)?; l };
+                let np = self.add(&l.addr, 8);
+                let n = self.op('l', format!("loadl {np}"));
+                let i = if m == "pop" { self.op('l', format!("sub {n}, 1")) } else { self.expr_ty(&args[0].value, &INT)?.r };
+                let c = if m == "pop" { self.op('w', format!("cnel {n}, 0")) } else { self.op('w', format!("cultl {i}, {n}")) };
+                let (yes, no, end) = (self.label(), self.label(), self.label());
+                self.jnz(&c, &yes, &no);
+                self.place_label(&yes);
+                let (e, none) = ((**e).clone(), prim("None").unwrap());
+                let ut = T::union([e.clone(), none]);
+                let v = self.branches(vec![
+                    (Some(no), Box::new(|g: &mut Gen| {
+                        if m == "pop" { o!(g, "storel {i}, {np}"); }
+                        let p = g.op('l', format!("loadl {}", l.addr));
+                        let off = g.op('l', format!("mul {i}, {}", g.size(&e)));
+                        let addr = g.op('l', format!("add {p}, {off}"));
+                        let el = Loc { t: e.clone(), addr, ..l };
+                        let mut v = g.read(&el);
+                        // The popped value left the list, so nothing else can reach its buffers.
+                        if m == "pop" { v.shared = Share::No; }
+                        Ok(v)
+                    })),
+                    (None, Box::new(|g: &mut Gen| Ok(g.val(prim("None").unwrap(), "0", 0)))),
+                ], &end, &W::Ty(ut), pos)?;
+                return Ok(v);
+            }
+            (T::List(_) | T::Soa(_), "clear") => {
+                mark(true)?;
+                argc(0)?;
+                let l = self.place_for_change(b)?;
+                self.list_head(&l.addr, "0", "0", "0");
+                return Ok(self.unit());
+            }
+            (T::Task(r), "join") => {
+                mark(false)?;
+                argc(0)?;
+                let r = (**r).clone();
+                let h = self.load(&t, &l.addr);
+                let p = self.op('l', format!("call $rt_join(l {h})"));
+                let x = self.load(&r, &p);
+                // The result's strings and lists are on the heap, but its own bytes go with the nursery.
+                let v = self.val(r, x, 0);
+                if v.t.agg() { let s = self.slot(self.size(&v.t)); self.store(&v.t, &v.r, &s); return Ok(V { r: s, shared: Share::Fixed, ..v }); }
+                return Ok(v);
+            }
+            _ => {}
+        }
+        let prefix = match &t { T::Str => "str", T::List(_) => "list", _ => return err("E101", pos, format!("`{t}` has no function `{m}`")) };
+        let Some(Decl::Fun(f)) = self.mods[0].decls.get(&format!("{prefix}_{m}")).cloned() else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
+        mark(false)?;
+        let v = self.read(&l);
+        self.run(FnRef { module: 0, own: None, own_vars: vec![], fun: f }, &tyargs, Some(v), args, arena, pos)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn global(&mut self, module: usize, n: &Name, tyargs: Vec<T>, args: &[Arg], want: &Option<T>, arena: Option<Local>, pos: Pos) -> Res<V> {
+        if module == 0 && n.s.starts_with("__") { return self.intrinsic(&n.s[2..], tyargs, args, pos); }
+        match self.lookup_decl(module, &n.s) {
+            Some((m, _, Decl::Fun(f))) => return self.run(FnRef { module: m, own: None, own_vars: vec![], fun: f }, &tyargs, None, args, arena, pos),
+            Some((m, name, Decl::Struct(s))) => return self.construct(m, &name, &s, tyargs, args, want, pos),
+            Some((_, _, Decl::Alias(a))) => {
+                let t = self.ty(&Ty::Path(n.pos, n.s.clone(), vec![]), n.pos)?;
+                let _ = a;
+                let T::Struct(id, targs) = &t else { return err("E100", pos, format!("`{t}` cannot be built with a call")) };
+                let (m, Decl::Struct(s)) = self.decl(id) else { unreachable!() };
+                return self.construct(m, id.rsplit("::").next().unwrap(), &s, targs.clone(), args, want, pos);
+            }
+            Some(_) => return err("E100", pos, format!("`{}` cannot be called", n.s)),
+            None => {}
+        }
+        if n.s == "Self" {
+            if let Some(t @ T::Struct(..)) = self.env().own { let T::Struct(id, targs) = &t else { unreachable!() }; let (m, Decl::Struct(s)) = self.decl(id) else { unreachable!() }; return self.construct(m, id.rsplit("::").next().unwrap(), &s, targs.clone(), args, want, pos); }
+        }
+        self.builtin(n, args, arena, pos)
+    }
+    fn intrinsic(&mut self, name: &str, tyargs: Vec<T>, args: &[Arg], _pos: Pos) -> Res<V> {
+        let ret = tyargs[0].clone();
+        let mut xs = vec![];
+        for a in args { let v = self.expr(&a.value, &W::Any)?; xs.push((v.t, v.r)); }
+        let r = self.emit_call(&format!("$rt_{name}"), None, &xs, &ret);
+        Ok(self.val(ret, r, 0))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn construct(&mut self, m: usize, name: &str, s: &Rc<(Vec<Name>, Vec<Field>, HashMap<String, Rc<Fun>>)>, tyargs: Vec<T>, args: &[Arg], want: &Option<T>, pos: Pos) -> Res<V> {
+        let id: Rc<str> = format!("{}::{name}", self.mods[m].name).into();
+        let names: Vec<String> = s.0.iter().map(|n| n.s.clone()).collect();
+        let mut map = Map::new();
+        if !tyargs.is_empty() { map = names.iter().cloned().zip(tyargs).collect(); }
+        else if let Some(T::Struct(_, a)) = want.as_ref().and_then(|t| t.members().into_iter().find(|t| matches!(t, T::Struct(i, _) if *i == id))) { map = names.iter().cloned().zip(a).collect(); }
+        for a in args {
+            let Some(l) = &a.label else { return err("E118", a.value.pos, format!("`{name}` is a struct; label its values, as in `{name}({}: ...)`", s.1.first().map_or("field", |f| &f.name.s))) };
+            if !s.1.iter().any(|f| f.name.s == *l) { return err("E101", a.value.pos, format!("`{name}` has no field `{l}`")); }
+            if args.iter().filter(|b| b.label == a.label).count() > 1 { return err("E118", a.value.pos, format!("`{l}` is given twice")); }
+        }
+        // Evaluate in written order, then lay out in field order.
+        let mut vals: HashMap<String, V> = HashMap::new();
+        for a in args {
+            let f = s.1.iter().find(|f| Some(&f.name.s) == a.label.as_ref()).unwrap();
+            let env = Env { module: m, tvars: Rc::new(map.clone()), own: None };
+            let v = if mentions_var(&f.ty, &names, &map) { self.expr(&a.value, &W::Any)? } else { let t = self.ty_in(&f.ty, &env, a.value.pos)?; self.expr_ty(&a.value, &t)? };
+            self.unify(&f.ty, &v.t, &names, &mut map);
+            vals.insert(f.name.s.clone(), v);
+        }
+        if let Some(n) = names.iter().find(|n| !map.contains_key(*n)) { return err("E113", pos, format!("cannot tell what `{n}` is; write `{name}<...>(...)`")); }
+        let t = T::Struct(id, names.iter().map(|n| map[n].clone()).collect());
+        self.check_type(&t, pos)?;
+        let slot = self.slot(self.size(&t));
+        let mut reg = 0;
+        for (fname, ft, default) in self.fields(&t) {
+            let v = match (vals.remove(&fname), default) {
+                (Some(v), _) => v,
+                (None, Some(d)) => self.constant(m, &Rc::new((None, d)))?,
+                (None, None) => return err("E118", pos, format!("missing field `{fname}`")),
+            };
+            let v = self.conv(v, &ft, pos)?;
+            let v = self.own(v);
+            reg = reg.max(v.reg);
+            let a = self.add(&slot, self.field(&t, &fname).unwrap().0);
+            self.store(&ft, &v.r, &a);
+        }
+        Ok(self.val(t, slot, reg))
+    }
+
+    fn show(&mut self, v: &V, quoted: bool) {
+        match &v.t {
+            T::Str if !quoted => o!(self, "call $rt_show_str(l {})", v.r),
+            T::Char if !quoted => o!(self, "call $rt_show_char(l {})", v.r),
+            _ => self.show_inner(&v.t, &v.r),
+        }
+    }
+    fn show_inner(&mut self, t: &T, r: &str) {
+        let f = match t {
+            T::Int(_, true) => "int", T::Int(..) => "uint", T::Bool => "bool", T::Char => "charq", T::Str => "strq",
+            T::F64 => { o!(self, "call $rt_show_f64(d {r})"); return; }
+            T::F32 => { let d = self.op('d', format!("exts {r}")); o!(self, "call $rt_show_f64(d {d})"); return; }
+            T::Unit | T::Never => return self.show_lit("()"),
+            T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena => return self.show_lit(&format!("<{t}>")),
+            _ => { let h = self.helper("show", t); o!(self, "call {h}(l {r})"); return; }
+        };
+        o!(self, "call $rt_show_{f}(l {r})");
+    }
+    fn show_lit(&mut self, s: &str) { let d = self.text(s.as_bytes()); o!(self, "call $rt_show_lit(l {d})"); }
+
+    fn builtin(&mut self, n: &Name, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
+        let argc = |k: usize| if args.len() == k { Ok(()) } else { err("E118", pos, format!("`{}` takes {k} argument(s)", n.s)) };
+        match n.s.as_str() {
+            "print" | "eprint" | "str" => {
+                if n.s == "str" { argc(1)?; }
+                let vs = args.iter().map(|a| self.expr(&a.value, &W::Any)).collect::<Res<Vec<_>>>()?;
+                o!(self, "call $rt_show_begin()");
+                for (i, v) in vs.iter().enumerate() { if i > 0 { self.show_lit(" "); } self.show(v, false); }
+                if n.s != "str" { o!(self, "call $rt_show_{n}()", n = n.s); return Ok(self.unit()); }
+                let s = self.slot(16);
+                let old = self.arena_on(&arena);
+                o!(self, "call $rt_show_end(l {s})");
+                self.arena_off(old);
+                Ok(self.val(T::Str, s, arena.map_or(0, |a| a.reg)))
+            }
+            "panic" => {
+                argc(1)?;
+                let v = self.expr_ty(&args[0].value, &T::Str)?;
+                let at = self.at(pos);
+                o!(self, "call $rt_panic(l {at}, l {})", v.r);
+                o!(self, "hlt");
+                self.die();
+                Ok(self.never())
+            }
+            "assert" => {
+                argc(1)?;
+                let a = &args[0].value;
+                let (ok, bad) = (self.label(), self.label());
+                // Show both sides when a comparison fails.
+                let sides = if let ExprKind::Bin(o, x, y) = &a.kind { if matches!(o.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    let (vx, vy) = if is_lit(x) && !is_lit(y) { let vy = self.expr(y, &W::Any)?; (self.expr(x, &W::Ty(vy.t.clone()))?, vy) } else { let vx = self.expr(x, &W::Any)?; let t = vx.t.clone(); (vx, self.expr(y, &W::Ty(t))?) };
+                    let (vx, vy) = if matches!(vx.t, T::Union(_)) { let t = vx.t.clone(); (vx, self.conv(vy, &t, a.pos)?) } else { let t = vy.t.clone(); (self.conv(vx, &t, a.pos)?, vy) };
+                    let c = self.compare(o, &vx, &vy, a.pos)?;
+                    self.jnz(&c.r, &ok, &bad);
+                    Some((o.clone(), vx, vy))
+                } else { None } } else { None };
+                if sides.is_none() { let c = self.expr_ty(a, &T::Bool)?; self.jnz(&c.r, &ok, &bad); }
+                self.place_label(&bad);
+                o!(self, "call $rt_show_begin()");
+                self.show_lit("assertion failed");
+                if let Some((o, x, y)) = sides { self.show_lit(": "); self.show(&x, true); self.show_lit(&format!(" {o} ")); self.show(&y, true); }
+                let at = self.at(pos);
+                o!(self, "call $rt_show_fail(l {at})");
+                o!(self, "hlt");
+                self.place_label(&ok);
+                Ok(self.unit())
+            }
+            name => {
+                let Some(t) = prim(name).filter(|t| t.int() || t.float() || matches!(t, T::Char)) else { return err("E101", n.pos, format!("no function named `{name}`")) };
+                argc(1)?;
+                let v = self.expr(&args[0].value, &W::Any)?;
+                let r = match (&v.t, &t) {
+                    (T::Int(..) | T::Bool | T::Char, T::Int(..)) => self.wrap(&t, v.r),
+                    (T::Int(..), T::Char) => self.op('l', format!("extuw {}", v.r)),
+                    (T::Int(_, s), f) if f.float() => self.op(t.class(), format!("{}ltof {}", if *s { "s" } else { "u" }, v.r)),
+                    (f, T::Int(..)) if f.float() => { let r = self.op('l', format!("{}tosi {}", f.class(), v.r)); self.wrap(&t, r) }
+                    (T::F32, T::F64) => self.op('d', format!("exts {}", v.r)),
+                    (T::F64, T::F32) => self.op('s', format!("truncd {}", v.r)),
+                    (a, b) if a.same(b) => v.r,
+                    (a, _) => return err("E100", pos, format!("cannot turn `{a}` into `{t}`")),
+                };
+                Ok(self.val(t, r, 0))
+            }
+        }
+    }
+
+    // -------------------------------------------------------- generated helpers
+
+    /// For each element of the list at `l`: runs `f` with the index.
+    fn each(&mut self, l: &str, f: impl FnOnce(&mut Gen, &str)) {
+        let k = self.slot(8);
+        o!(self, "storel 0, {k}");
+        let (top, body, end) = (self.label(), self.label(), self.label());
+        self.jmp(&top);
+        self.place_label(&top);
+        let i = self.op('l', format!("loadl {k}"));
+        let np = self.add(l, 8);
+        let n = self.op('l', format!("loadl {np}"));
+        let c = self.op('w', format!("cultl {i}, {n}"));
+        self.jnz(&c, &body, &end);
+        self.place_label(&body);
+        f(self, &i);
+        let i = self.op('l', format!("add {i}, 1"));
+        o!(self, "storel {i}, {k}");
+        self.jmp(&top);
+        self.place_label(&end);
+    }
+    fn element(&mut self, l: &str, i: &str, sz: usize) -> String {
+        let p = self.op('l', format!("loadl {l}"));
+        let off = self.op('l', format!("mul {i}, {sz}"));
+        self.op('l', format!("add {p}, {off}"))
+    }
+    fn row(&mut self, t: &T, l: &str, i: &str) -> V {
+        let loc = Loc { t: t.clone(), addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: Some((l.into(), i.into())) };
+        self.read(&loc)
+    }
+    fn copy_part(&mut self, kind: &'static str, t: &T, d: &str, s: &str) {
+        let need = if kind == "clone" { has_list(self, t) } else { has_ptr(self, t) };
+        if need { let h = self.helper(kind, t); o!(self, "call {h}(l {d}, l {s})"); }
+        else { let v = self.load(t, s); self.store(t, &v, d); }
+    }
+    fn helper_body(&mut self, sym: &str, kind: &'static str, t: &T) {
+        let fx = self.new_fx(T::Unit, Env::default(), Outer::None);
+        self.fs.push(fx);
+        match kind {
+            "clone" | "copy" => {
+                match t {
+                    T::Str => o!(self, "call $rt_str_copy(l %d, l %s)"),
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let (d, s) = (self.add("%d", off), self.add("%s", off)); self.copy_part(kind, &f, &d, &s); },
+                    T::Union(ts) => self.per_member(ts, "%s", |g, m| {
+                        o!(g, "storel {}, %d", g.tag(m));
+                        let (d, s) = (g.add("%d", 8), g.add("%s", 8));
+                        g.copy_part(kind, m, &d, &s);
+                    }),
+                    T::List(e) => {
+                        let sz = self.size(e);
+                        let np = self.add("%s", 8);
+                        let n = self.op('l', format!("loadl {np}"));
+                        let bytes = self.op('l', format!("mul {n}, {sz}"));
+                        let p = self.op('l', format!("loadl %s"));
+                        let q = self.op('l', format!("call $rt_dup(l {p}, l {bytes}, l {bytes})"));
+                        self.list_head("%d", &q, &n, &n);
+                        if if kind == "clone" { has_list(self, e) } else { has_ptr(self, e) } {
+                            self.each("%d", |g, i| { let (d, s) = (g.element("%d", i, sz), g.element("%s", i, sz)); g.copy_part(kind, e, &d, &s); });
+                        }
+                    }
+                    T::Soa(e) => {
+                        let total: usize = self.fields(e).iter().map(|f| self.size(&f.1)).sum();
+                        let (np, cp) = (self.add("%s", 8), self.add("%s", 16));
+                        let (n, c) = (self.op('l', format!("loadl {np}")), self.op('l', format!("loadl {cp}")));
+                        let bytes = self.op('l', format!("mul {c}, {total}"));
+                        let p = self.op('l', format!("loadl %s"));
+                        let q = self.op('l', format!("call $rt_dup(l {p}, l {bytes}, l {bytes})"));
+                        self.list_head("%d", &q, &n, &c);
+                        if if kind == "clone" { has_list(self, e) } else { has_ptr(self, e) } {
+                            self.each("%d", |g, i| {
+                                let cells = |g: &mut Gen, l: &str| { let loc = Loc { t: (**e).clone(), addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: Some((l.into(), i.into())) }; g.row_cells(&loc) };
+                                let (d, s) = (cells(g, "%d"), cells(g, "%s"));
+                                for (d, s) in d.iter().zip(&s) { g.copy_part(kind, &d.1, &d.2, &s.2); }
+                            });
+                        }
+                    }
+                    _ => unreachable!("{t} is never copied"),
+                }
+                o!(self, "ret");
+                self.finish(sym, "l %d, l %s", &T::Unit);
+            }
+            "eq" => {
+                let no = self.label();
+                match t {
+                    T::Str => { let r = self.op('l', "call $rt_str_eq(l %a, l %b)".into()); o!(self, "ret {r}"); self.die(); }
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let (a, b) = (self.add("%a", off), self.add("%b", off)); self.eq_part(&f, &a, &b, &no); },
+                    T::Union(ts) => {
+                        let (x, y) = (self.op('l', "loadl %a".into()), self.op('l', "loadl %b".into()));
+                        let c = self.op('w', format!("ceql {x}, {y}"));
+                        let ok = self.label();
+                        self.jnz(&c, &ok, &no);
+                        self.place_label(&ok);
+                        self.per_member(ts, "%a", |g, m| { let (a, b) = (g.add("%a", 8), g.add("%b", 8)); g.eq_part(m, &a, &b, &no); });
+                    }
+                    T::List(e) | T::Soa(e) => {
+                        let (np, mp) = (self.add("%a", 8), self.add("%b", 8));
+                        let (n, m) = (self.op('l', format!("loadl {np}")), self.op('l', format!("loadl {mp}")));
+                        let c = self.op('w', format!("ceql {n}, {m}"));
+                        let ok = self.label();
+                        self.jnz(&c, &ok, &no);
+                        self.place_label(&ok);
+                        let sz = self.size(e);
+                        self.each("%a", |g, i| {
+                            let (a, b) = if matches!(t, T::Soa(_)) { (g.row(e, "%a", i).r, g.row(e, "%b", i).r) } else { (g.element("%a", i, sz), g.element("%b", i, sz)) };
+                            g.eq_part(e, &a, &b, &no);
+                        });
+                    }
+                    _ => {}
+                }
+                o!(self, "ret 1");
+                self.place_label(&no);
+                o!(self, "ret 0");
+                self.finish(sym, "l %a, l %b", &T::Bool);
+            }
+            "show" => {
+                match t {
+                    T::Struct(..) => {
+                        let fs = self.offsets(t);
+                        self.show_lit(&t.to_string());
+                        if !fs.is_empty() { self.show_lit("("); }
+                        for (i, (n, f, off)) in fs.iter().enumerate() {
+                            self.show_lit(&format!("{}{n}: ", if i > 0 { ", " } else { "" }));
+                            let a = self.add("%a", *off);
+                            let r = self.load(f, &a);
+                            self.show_inner(f, &r);
+                        }
+                        if !fs.is_empty() { self.show_lit(")"); }
+                    }
+                    T::Union(ts) => self.per_member(ts, "%a", |g, m| { let p = g.add("%a", 8); let r = g.load(m, &p); g.show_inner(m, &r); }),
+                    T::List(e) | T::Soa(e) => {
+                        self.show_lit("[");
+                        let sz = self.size(e);
+                        self.each("%a", |g, i| {
+                            let (first, more) = (g.label(), g.label());
+                            let c = g.op('w', format!("ceql {i}, 0"));
+                            g.jnz(&c, &first, &more);
+                            g.place_label(&more);
+                            g.show_lit(", ");
+                            g.jmp(&first);
+                            g.place_label(&first);
+                            let r = if matches!(t, T::Soa(_)) { g.row(e, "%a", i).r } else { let a = g.element("%a", i, sz); g.load(e, &a) };
+                            g.show_inner(e, &r);
+                        });
+                        self.show_lit("]");
+                    }
+                    _ => unreachable!(),
+                }
+                o!(self, "ret");
+                self.finish(sym, "l %a", &T::Unit);
+            }
+            _ => {
+                // "gen": writes a random value to %d.
+                match t {
+                    T::Str => o!(self, "call $rt_gen_str(l %d)"),
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let d = self.add("%d", off); self.gen_part(&f, &d); },
+                    T::Union(ts) => {
+                        let k = self.op('l', format!("call $rt_gen_below(l {})", ts.len()));
+                        let end = self.label();
+                        for (i, m) in ts.iter().enumerate() {
+                            let (yes, no) = (self.label(), self.label());
+                            let c = self.op('w', format!("ceql {k}, {i}"));
+                            self.jnz(&c, &yes, &no);
+                            self.place_label(&yes);
+                            let tag = self.tag(m);
+                            o!(self, "storel {tag}, %d");
+                            let d = self.add("%d", 8);
+                            self.gen_part(m, &d);
+                            self.jmp(&end);
+                            self.place_label(&no);
+                        }
+                        self.jmp(&end);
+                        self.place_label(&end);
+                    }
+                    T::List(e) => {
+                        self.list_head("%d", "0", "0", "0");
+                        let (top, body, end) = (self.label(), self.label(), self.label());
+                        self.jmp(&top);
+                        self.place_label(&top);
+                        let c = self.op('l', "call $rt_gen_more()".into());
+                        self.jnz(&c, &body, &end);
+                        self.place_label(&body);
+                        let sz = self.size(e);
+                        o!(self, "call $rt_grow(l %d, l {sz})");
+                        let np = self.add("%d", 8);
+                        let n = self.op('l', format!("loadl {np}"));
+                        let d = self.element("%d", &n, sz);
+                        self.gen_part(e, &d);
+                        let n = self.op('l', format!("add {n}, 1"));
+                        o!(self, "storel {n}, {np}");
+                        self.jmp(&top);
+                        self.place_label(&end);
+                    }
+                    _ => unreachable!(),
+                }
+                o!(self, "ret");
+                self.finish(sym, "l %d", &T::Unit);
+            }
+        }
+    }
+    fn per_member(&mut self, ts: &[T], at: &str, mut f: impl FnMut(&mut Gen, &T)) {
+        let tag = self.op('l', format!("loadl {at}"));
+        let end = self.label();
+        for m in ts {
+            let (yes, no, k) = (self.label(), self.label(), self.tag(m));
+            let c = self.op('w', format!("ceql {tag}, {k}"));
+            self.jnz(&c, &yes, &no);
+            self.place_label(&yes);
+            f(self, m);
+            self.jmp(&end);
+            self.place_label(&no);
+        }
+        self.jmp(&end);
+        self.place_label(&end);
+    }
+    fn eq_part(&mut self, t: &T, a: &str, b: &str, no: &str) {
+        if matches!(t, T::Unit) { return; }
+        let (x, y) = (self.load(t, a), self.load(t, b));
+        let c = if t.agg() { let h = self.helper("eq", t); self.op('l', format!("call {h}(l {x}, l {y})")) } else { self.op('w', format!("ceq{} {x}, {y}", t.class())) };
+        let ok = self.label();
+        self.jnz(&c, &ok, no);
+        self.place_label(&ok);
+    }
+    fn gen_part(&mut self, t: &T, d: &str) {
+        let r = match t {
+            T::Int(b, s) => {
+                let r = self.op('l', "call $rt_gen_int()".into());
+                let _ = (b, s);
+                self.wrap(t, r)
+            }
+            T::Bool => self.op('l', "call $rt_gen_below(l 2)".into()),
+            T::Char => self.op('l', "call $rt_gen_char()".into()),
+            T::F64 => self.op('d', "call $rt_gen_f64()".into()),
+            T::F32 => { let x = self.op('d', "call $rt_gen_f64()".into()); self.op('s', format!("truncd {x}")) }
+            T::Unit => return,
+            _ => { let h = self.helper("gen", t); o!(self, "call {h}(l {d})"); return; }
+        };
+        self.store(t, &r, d);
+    }
+    fn can_gen(&self, t: &T) -> bool {
+        match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_gen(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_gen(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_gen(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena => false, _ => true }
+    }
+
+    // -------------------------------------------------------- whole program
+
+    /// Compiles one top-level function. Repeats it while variables turn out to hold shorter-lived memory
+    /// than an earlier read assumed.
+    fn top(&mut self, f: impl Fn(&mut Gen) -> Res<()>) -> Res<()> {
+        self.vregs.clear();
+        loop {
+            let cut = self.out.len();
+            self.vnext = 0;
+            self.changed = false;
+            f(self)?;
+            if !self.changed { return Ok(()); }
+            self.out.truncate(cut);
+        }
+    }
+    fn drain(&mut self) -> Res<()> {
+        loop {
+            if let Some((sym, f, tvars)) = self.queue.pop_front() {
+                if self.insts.len() > 20000 { return err("E119", f.fun.name.pos, "too many versions of a generic function"); }
+                let env = Env { module: f.module, tvars, own: f.own.clone() };
+                self.top(|g| {
+                    let ps = g.param_types(&f.fun, &env)?;
+                    let ret = g.ret_type(&f.fun, &env)?;
+                    let fx = g.new_fx(ret.clone(), env.clone(), Outer::None);
+                    g.fs.push(fx);
+                    let sig = g.fun_body(&ps, &ret, &f.fun.body, false)?;
+                    g.finish(&sym, &sig, &ret);
+                    Ok(())
+                })?;
+            } else if let Some((s, k, t)) = self.helper_queue.pop_front() { self.helper_body(&s, k, &t); }
+            else { return Ok(()); }
+        }
+    }
+    /// Checks every function that has no type parameters, whether or not anything calls it.
+    fn check_all(&mut self) -> Res<()> {
+        for m in 0..self.mods.len() {
+            let mut ds: Vec<(String, Decl)> = self.mods[m].decls.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            ds.sort_by(|a, b| a.0.cmp(&b.0));
+            for (n, d) in ds {
+                match d {
+                    Decl::Fun(f) if f.generics.is_empty() => { self.instance(FnRef { module: m, own: None, own_vars: vec![], fun: f }, Map::new()); }
+                    Decl::Struct(s) if s.0.is_empty() && n != "None" => {
+                        let t = T::Struct(format!("{}::{n}", self.mods[m].name).into(), vec![]);
+                        self.check_type(&t, s.1.first().map_or(Pos::default(), |f| f.name.pos))?;
+                        let mut fs: Vec<_> = s.2.values().filter(|f| f.generics.is_empty()).cloned().collect();
+                        fs.sort_by(|a, b| a.name.s.cmp(&b.name.s));
+                        for f in fs { self.instance(FnRef { module: m, own: Some(t.clone()), own_vars: vec![], fun: f }, Map::new()); }
+                    }
+                    Decl::Cap(c) if c.0.is_empty() => { let t = T::Cap(format!("{}::{n}", self.mods[m].name).into(), vec![]); self.cap_ops(&t, Pos::default())?; }
+                    _ => {}
+                }
+            }
+        }
+        self.drain()
+    }
+
+    fn native_cap(&mut self, t: &T, pos: Pos) -> Res<String> {
+        let T::Cap(id, _) = t else { return err("E105", pos, "`main` takes only capabilities") };
+        let name = id.strip_prefix("::").map(|s| s.to_string());
+        let ops = self.cap_ops(t, pos)?;
+        let mut rec = String::from("l 0");
+        for (op, ..) in ops {
+            let f = name.as_ref().and_then(|n| self.mods[0].decls.get(&format!("native_{n}_{op}")).cloned());
+            let Some(Decl::Fun(f)) = f else { return err("E105", pos, format!("the system has no `{t}` to give to `main`; bind it with `with`")) };
+            write!(rec, ", l {}", self.instance(FnRef { module: 0, own: None, own_vars: vec![], fun: f }, Map::new())).unwrap();
+        }
+        let d = format!("$d{}", self.id());
+        writeln!(self.out, "data {d} = align 8 {{ {rec} }}").unwrap();
+        Ok(d)
+    }
+
+    /// The program's IR. With `tests`, the entry point runs the tests of the last module instead of `main`.
+    pub fn program(mut self, tests: bool, check_only: bool) -> Res<String> {
+        self.check_all()?;
+        let main_mod = self.mods.len() - 1;
+        if tests || check_only {
+            let ts = std::mem::take(&mut self.mods[main_mod].tests);
+            let mut table = String::new();
+            for (pos, name, ps, body) in &ts {
+                let sym = format!("$test{}", self.id());
+                self.top(|g| {
+                    let fx = g.new_fx(T::Unit, Env { module: main_mod, ..Default::default() }, Outer::None);
+                    g.fs.push(fx);
+                    g.fx().in_test = true;
+                    let mut vs = vec![];
+                    for p in ps {
+                        let Some(ty) = &p.ty else { return err("E101", p.name.pos, "`self` only works in a method") };
+                        let t = g.ty(ty, p.name.pos)?;
+                        if p.mode.is_some() || !g.can_gen(&t) { return err("E120", p.name.pos, format!("a property test cannot make up a `{t}`")); }
+                        let s = g.slot(g.size(&t));
+                        g.gen_part(&t, &s);
+                        g.bind(&p.name, t.clone(), s.clone(), false, Root::No, 0);
+                        vs.push((p.name.s.clone(), t, s));
+                    }
+                    if !vs.is_empty() {
+                        let (yes, no) = (g.label(), g.label());
+                        let c = g.op('l', "call $rt_gen_verbose()".into());
+                        g.jnz(&c, &yes, &no);
+                        g.place_label(&yes);
+                        for (n, t, s) in &vs {
+                            o!(g, "call $rt_show_begin()");
+                            g.show_lit(&format!("      {n} = "));
+                            let r = g.load(t, s);
+                            g.show_inner(t, &r);
+                            o!(g, "call $rt_show_print()");
+                        }
+                        g.jmp(&no);
+                        g.place_label(&no);
+                    }
+                    g.block(body, &W::Drop)?;
+                    o!(g, "ret");
+                    g.finish(&sym, "", &T::Unit);
+                    Ok(())
+                })?;
+                let _ = pos;
+                let d = self.text(unescape(name).as_bytes());
+                write!(table, "l {d}, l {sym}, l {}, ", !ps.is_empty() as u8).unwrap();
+            }
+            self.drain()?;
+            if tests {
+                write!(self.out, "data $tests = align 8 {{ {table}l 0 }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_run_tests(l $tests, l {})\n\tret %r\n}}\n", ts.len()).unwrap();
+                return Ok(self.finish_types());
+            }
+        }
+        let main = match self.mods[main_mod].decls.get("main") { Some(Decl::Fun(f)) => f.clone(), _ if check_only => return Ok(String::new()), _ => return err("E121", Pos { file: main_mod as u32, line: 1, col: 1 }, "there is no `fn main`") };
+        let env = Env { module: main_mod, ..Default::default() };
+        let ps = self.param_types(&main, &env)?;
+        let mut caps = vec![];
+        for (n, _, t) in &ps { let d = self.native_cap(t, n.pos)?; caps.push((t.clone(), d)); }
+        let sym = self.instance(FnRef { module: main_mod, own: None, own_vars: vec![], fun: main.clone() }, Map::new());
+        let ret = self.ret_type(&main, &env)?;
+        let fx = self.new_fx(T::Unit, env, Outer::None);
+        self.fs.push(fx);
+        let r = self.emit_call(&sym, None, &caps, &ret);
+        match &ret {
+            T::Int(..) => o!(self, "ret {r}"),
+            T::Union(ts) => {
+                let (tag, k) = (self.op('l', format!("loadl {r}")), self.tag(&ts[0]));
+                let c = self.op('w', format!("ceql {tag}, {k}"));
+                let (ok, bad) = (self.label(), self.label());
+                self.jnz(&c, &ok, &bad);
+                self.place_label(&bad);
+                o!(self, "call $rt_show_begin()");
+                self.show_lit("error: ");
+                self.show_inner(&ret, &r);
+                o!(self, "call $rt_show_eprint()");
+                o!(self, "ret 1");
+                self.place_label(&ok);
+                if ts[0].int() { let p = self.add(&r, 8); let v = self.load(&ts[0], &p); o!(self, "ret {v}"); } else { o!(self, "ret 0"); }
+            }
+            _ => o!(self, "ret 0"),
+        }
+        let f = self.fs.pop().unwrap();
+        write!(self.out, "export function w $water_main() {{\n@start\n{}{}}}\n", f.allocs, f.body).unwrap();
+        self.drain()?;
+        Ok(self.finish_types())
+    }
+    fn finish_types(self) -> String { self.out }
+}
+
+/// True when `ty` uses a type parameter that is not known yet.
+fn mentions_var(ty: &Ty, names: &[String], map: &Map) -> bool {
+    let m = |t: &Ty| mentions_var(t, names, map);
+    match ty {
+        Ty::Path(_, n, a) => a.is_empty() && names.contains(n) && !map.contains_key(n) || a.iter().any(m),
+        Ty::Cap(t) | Ty::Slice(t) => m(t),
+        Ty::Fn(ps, r) => ps.iter().any(|(_, t)| m(t)) || m(r),
+        Ty::Union(ts) => ts.iter().any(m),
+        _ => false,
+    }
+}
+
+/// Puts the previous arena back at every return of a handler.
+fn restore_before_ret(body: &str, slot: &str, n: &mut usize) -> String {
+    let mut o = String::new();
+    for l in body.lines() {
+        if l == "\tret" || l.starts_with("\tret ") { *n += 1; writeln!(o, "\t%o{n} =l loadl {slot}\n\tcall $rt_arena_set(l %o{n})").unwrap(); }
+        o.push_str(l);
+        o.push('\n');
+    }
+    o
+}
+
+pub fn prim(n: &str) -> Option<T> {
+    Some(match n {
+        "Int" | "I64" => INT, "I8" => T::Int(8, true), "I16" => T::Int(16, true), "I32" => T::Int(32, true),
+        "U8" => T::Int(8, false), "U16" => T::Int(16, false), "U32" => T::Int(32, false), "U64" => T::Int(64, false),
+        "F32" => T::F32, "F64" => T::F64, "Bool" => T::Bool, "Char" => T::Char, "Str" => T::Str,
+        "None" => T::Struct("::None".into(), vec![]),
+        _ => return None,
+    })
+}

@@ -1,0 +1,67 @@
+//! Types after resolution, and their memory layout.
+use crate::ast::Mode;
+use std::rc::Rc;
+
+#[derive(Clone, Debug)]
+pub enum T {
+    /// bits, signed
+    Int(u8, bool),
+    F32, F64, Bool, Char, Str, Unit,
+    /// The type of code that never finishes, such as `return`.
+    Never,
+    List(Rc<T>),
+    Soa(Rc<T>),
+    /// id is `module::Name`
+    Struct(Rc<str>, Vec<T>),
+    /// In written order. The first member is the success value for `?`.
+    Union(Vec<T>),
+    Fn(Vec<(Mode, T)>, Rc<T>),
+    Cap(Rc<str>, Vec<T>),
+    Task(Rc<T>),
+    Arena,
+}
+pub const INT: T = T::Int(64, true);
+
+fn args(ts: &[T], f: &dyn Fn(&T) -> String) -> String {
+    if ts.is_empty() { String::new() } else { format!("<{}>", ts.iter().map(f).collect::<Vec<_>>().join(", ")) }
+}
+fn short(id: &str) -> &str { id.rsplit("::").next().unwrap() }
+
+impl T {
+    /// Equal keys mean equal types. Union members are sorted, because their order has no meaning for identity.
+    pub fn key(&self) -> String { self.write(true) }
+    fn write(&self, key: bool) -> String {
+        let w = |t: &T| t.write(key);
+        match self {
+            T::Int(64, true) => "Int".into(),
+            T::Int(b, s) => format!("{}{b}", if *s { "I" } else { "U" }),
+            T::F32 => "F32".into(), T::F64 => "F64".into(), T::Bool => "Bool".into(), T::Char => "Char".into(),
+            T::Str => "Str".into(), T::Unit => "()".into(), T::Never => "Never".into(), T::Arena => "Arena".into(),
+            T::List(t) => format!("[{}]", w(t)),
+            T::Soa(t) => format!("SoA<{}>", w(t)),
+            T::Task(t) => format!("Task<{}>", w(t)),
+            T::Struct(n, a) => format!("{}{}", if key { n } else { short(n) }, args(a, &w)),
+            T::Cap(n, a) => format!("cap {}{}", if key { n } else { short(n) }, args(a, &w)),
+            T::Union(ts) => {
+                let mut k: Vec<String> = ts.iter().map(w).collect();
+                if key { k.sort(); }
+                k.join(" | ")
+            }
+            T::Fn(ps, r) => format!("(fn({}) -> {})", ps.iter().map(|(m, t)| match m { Mode::Let => w(t), Mode::Inout => format!("inout {}", w(t)), Mode::Sink => format!("sink {}", w(t)) }).collect::<Vec<_>>().join(", "), w(r)),
+        }
+    }
+    pub fn same(&self, o: &T) -> bool { self.key() == o.key() }
+    pub fn is_none(&self) -> bool { matches!(self, T::Struct(n, _) if &**n == "::None") }
+    pub fn members(&self) -> Vec<T> { match self { T::Union(ts) => ts.clone(), t => vec![t.clone()] } }
+    pub fn union(ts: impl IntoIterator<Item = T>) -> T {
+        let mut out: Vec<T> = vec![];
+        for t in ts { for m in t.members() { if !matches!(m, T::Never) && !out.iter().any(|o| o.same(&m)) { out.push(m); } } }
+        match out.len() { 0 => T::Never, 1 => out.pop().unwrap(), _ => T::Union(out) }
+    }
+    /// Held in memory and passed by address, instead of in a register.
+    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Struct(..) | T::Union(_) | T::Fn(..)) }
+    pub fn class(&self) -> char { match self { T::F32 => 's', T::F64 => 'd', _ => 'l' } }
+    pub fn float(&self) -> bool { matches!(self, T::F32 | T::F64) }
+    pub fn int(&self) -> bool { matches!(self, T::Int(..)) }
+}
+impl std::fmt::Display for T { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.write(false)) } }

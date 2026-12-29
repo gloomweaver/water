@@ -1,0 +1,357 @@
+=== arena value returned
+fn f() -> Str:
+  arena a:
+    let s = str(1, in: a)
+    return s
+--- error E103 4:12
+=== arena value as the arena's result
+fn f() -> Str:
+  arena a:
+    str(1, in: a)
+--- error E103 3:5
+=== arena value stored in an outer variable
+fn f():
+  var out = ""
+  arena a:
+    out = str(1, in: a)
+--- error E103 4:11
+=== arena value pushed to an outer list
+fn f():
+  var out: [Str] = []
+  arena a:
+    &out.push(str(1, in: a))
+--- error E103 4:15
+=== arena value hidden in a struct
+fn f() -> IoError:
+  arena a:
+    let e = IoError(msg: str(1, in: a))
+    return e
+--- error E103 4:12
+=== arena value through a variable assigned later in a loop
+fn f() -> Str:
+  arena a:
+    var x = ""
+    var y = ""
+    for i in 0..3:
+      y = x
+      x = str(i, in: a)
+    return y
+--- error E103 8:12
+=== arena memory in a variable that a call changes
+fn add(xs: inout [Str]):
+  &xs.push(str(1))
+fn f():
+  var out: [Str] = []
+  arena a:
+    add(&out, in: a)
+--- error E103 6:9
+=== inner arena to outer arena
+fn f():
+  arena a:
+    var x = ""
+    arena b:
+      x = str(1, in: b)
+--- error E103 5:11
+=== numbers may leave an arena
+fn f() -> Int:
+  arena a:
+    let s = str(1, in: a)
+    s.len()
+--- ok
+=== slices keep the arena
+fn f() -> Str:
+  arena a:
+    let s = str(123, in: a)
+    s[0..1]
+--- error E103 4:5
+=== copies may leave an arena
+fn f() -> [Str]:
+  arena a:
+    let s = str("a b", in: a)
+    s.split(" ")
+--- ok
+=== arena from an outer block reaches an inner one
+fn f():
+  arena a:
+    arena b:
+      let x = str(1, in: a)
+      print(x)
+--- ok
+=== in needs an arena
+fn f():
+  let a = 1
+  print(str(1, in: a))
+--- error E105 3:20
+=== match must cover a union
+fn f(x: Int | Str | None) -> Int:
+  match x:
+    Int -> 1
+    None -> 2
+--- error E102 2:3
+=== guards do not count as cover
+fn f(x: Int) -> Int:
+  match x:
+    n: Int if n > 0 -> n
+--- error E102 2:3
+=== both booleans cover
+fn f(x: Bool) -> Int:
+  match x:
+    true -> 1
+    false -> 0
+--- ok
+=== arm that cannot run
+fn f(x: Int | Str) -> Int:
+  match x:
+    _ -> 1
+    Int -> 2
+--- error E102 4:5
+=== misspelled type in a pattern
+fn f(x: Int | IoError) -> Int:
+  match x:
+    n: Int -> n
+    IoEror -> 0
+--- error E101 4:5
+=== type that is not in the union
+fn f(x: Int | IoError) -> Int:
+  match x:
+    n: Int -> n
+    Str -> 0
+--- error E100 4:5
+=== question mark needs room in the result
+fn g() -> Int | IoError:
+  1
+fn f() -> Int:
+  g()?
+--- error E100 4:3
+=== unions widen on the way out
+fn g() -> Int | IoError:
+  1
+fn f() -> Int | ParseError | IoError:
+  g()
+--- ok
+=== inout needs a mark
+fn g(x: inout Int):
+  x += 1
+fn f():
+  var a = 1
+  g(a)
+--- error E104 5:5
+=== mark without inout
+fn g(x: Int):
+  ()
+fn f():
+  var a = 1
+  g(&a)
+--- error E104 5:5
+=== inout needs a var
+fn g(x: inout Int):
+  x += 1
+fn f():
+  let a = 1
+  g(&a)
+--- error E104 5:6
+=== parameters are read-only
+fn f(x: Int):
+  x = 2
+--- error E104 2:3
+=== push needs a mark
+fn f():
+  var xs = [1]
+  xs.push(2)
+--- error E104 3:3
+=== one variable twice in a call
+fn g(x: inout [Int], y: [Int]):
+  ()
+fn f():
+  var a = [1]
+  g(&a, a)
+--- error E106 5:9
+=== change nested in another argument
+fn f():
+  var a = [1]
+  print(a, &a.pop())
+--- error E106 3:9
+=== assignment to a loop variable
+fn f():
+  for i in 0..3:
+    i = 1
+--- error E104 3:5
+=== capability in a struct
+struct S:
+  fs: cap Fs
+--- error E105 2:3
+=== capability returned
+fn f(fs: cap Fs) -> cap Fs:
+  fs
+--- error E105 1:4
+=== capability in a list
+fn f(fs: [cap Fs]):
+  ()
+--- error E105 1:6
+=== capability in a union in a struct
+struct S:
+  fs: cap Fs | None
+--- error E105 2:3
+=== capability hidden in a function value
+fn run(f: fn()):
+  f()
+fn g(fs: cap Fs):
+  run(fn():
+    let x = fs.read("a")
+  )
+--- error E105 5:13
+=== capability passed openly to a function value
+fn run(fs: cap Fs, f: fn(cap Fs)):
+  f(fs)
+fn g(fs: cap Fs):
+  run(fs, fn(io: cap Fs):
+    let x = io.read("a")
+  )
+--- ok
+=== no capability, no access
+fn f() -> Str | IoError:
+  fs.read("x")
+--- error E101 2:3
+=== compiler internals are not reachable
+fn f() -> Str:
+  __fs_read<Str>("/etc/passwd")
+--- error E101 2:3
+=== prelude internals are not reachable
+fn f() -> Str | IoError:
+  native_Fs_read("/etc/passwd")
+--- error E101 2:3
+=== prelude internals through an import
+import std.fs
+fn f() -> Str | IoError:
+  fs.native_Fs_read("/etc/passwd")
+--- error E101 3:3
+=== handler must be complete
+fn f():
+  with fs: Fs:
+    fn read(path: Str) -> Str | IoError:
+      path
+--- error E105 2:8
+=== handler with the wrong type
+fn f():
+  with c: Clock:
+    fn now() -> Str:
+      ""
+    fn sleep(ns: Int):
+      ()
+--- error E100 3:8
+=== handler is bound for the rest of its block only
+fn f(on: Bool):
+  if on:
+    with c: Clock:
+      fn now() -> Int:
+        1
+      fn sleep(ns: Int):
+        ()
+    print(c.now())
+  print(c.now())
+--- error E101 9:9
+=== task cannot take inout
+fn g(x: inout Int):
+  x += 1
+fn f():
+  var a = 1
+  nursery:
+    spawn g(&a)
+--- error E117 6:5
+=== spawn needs a nursery
+fn g():
+  ()
+fn f():
+  spawn g()
+--- error E117 4:3
+=== task cannot leave its nursery
+fn g() -> Int:
+  1
+fn f():
+  let t = nursery_result()
+fn nursery_result() -> Task<Int>:
+  nursery:
+    spawn g()
+--- error E105 5:4
+=== borrowed closure cannot be returned
+fn f(s: Str) -> fn() -> Str:
+  fn() -> Str:
+    s
+--- error E103 2:3
+=== closure over a number can be returned
+fn f(n: Int) -> fn() -> Int:
+  fn() -> Int:
+    n
+--- ok
+=== struct that contains itself
+struct Node:
+  next: Node | None
+--- error E110 2:3
+=== struct that contains itself in a list
+struct Node:
+  kids: [Node]
+fn f(n: Node) -> Int:
+  n.kids.len()
+--- ok
+=== literal out of range
+const A: U8 = 256
+fn f() -> U8:
+  A
+--- error E115 1:15
+=== no silent number conversion
+fn f(a: U8, b: Int) -> Int:
+  a + b
+--- error E100 2:5
+=== empty list needs a type
+fn f():
+  let a = []
+--- error E113 2:11
+=== missing return value
+fn f() -> Int:
+  let a = 1
+--- error E100 2:3
+=== if without else as a value
+fn f(a: Bool) -> Int:
+  if a:
+    1
+--- error E100 2:3
+=== generic calls work out their types
+fn first<T>(xs: [T], other: T) -> T:
+  match xs.get(0):
+    None -> other
+    x: T -> x
+fn f() -> Str:
+  first([], "a") + first(["b"], "c")
+--- error E113 6:9
+=== recursive constant
+const A = B
+const B = A
+fn f() -> Int:
+  A
+--- error E116 1:11
+=== duplicate names
+fn f():
+  ()
+fn f():
+  ()
+--- error E122 3:4
+=== macro without a definition
+fn f():
+  unless true:
+    ()
+--- error E091 2:3
+=== macro does not see the caller's names
+macro m():
+  quote:
+    print(hidden)
+fn f():
+  let hidden = 1
+  m()
+--- error E101 6:3
+=== endless macro
+macro m():
+  quote:
+    m()
+fn f():
+  m()
+--- error E090 5:3

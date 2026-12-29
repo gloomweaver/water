@@ -1,0 +1,212 @@
+# Names that every Water module can use without an import.
+
+struct IoError:
+  msg: Str
+
+struct ParseError:
+  msg: Str
+
+cap Fs:
+  fn read(path: Str) -> Str | IoError
+  fn write(path: Str, data: Str) -> () | IoError
+
+cap Clock:
+  # Nanoseconds since 1970.
+  fn now() -> Int
+  fn sleep(ns: Int)
+
+cap Env:
+  fn args() -> [Str]
+  fn get(name: Str) -> Str | None
+
+# The compiler gives `main` these implementations.
+
+fn native_Fs_read(path: Str) -> Str | IoError:
+  let text = __fs_read<Str>(path)
+  if __failed<Bool>():
+    return IoError(msg: path + ": " + __last_error<Str>())
+  text
+
+fn native_Fs_write(path: Str, data: Str) -> () | IoError:
+  __fs_write<()>(path, data)
+  if __failed<Bool>():
+    return IoError(msg: path + ": " + __last_error<Str>())
+  ()
+
+fn native_Clock_now() -> Int:
+  __clock_now<Int>()
+
+fn native_Clock_sleep(ns: Int):
+  __clock_sleep<()>(ns)
+
+fn native_Env_args() -> [Str]:
+  var out: [Str] = []
+  for i in 1..__env_argc<Int>():
+    &out.push(__env_arg<Str>(i))
+  out
+
+fn native_Env_get(name: Str) -> Str | None:
+  if __env_has<Bool>(name):
+    return __env_get<Str>(name)
+  None
+
+# Methods of Str. `s.lines()` calls `str_lines(s)`.
+
+fn str_is_empty(s: Str) -> Bool:
+  s.len() == 0
+
+fn str_starts_with(s: Str, prefix: Str) -> Bool:
+  s.len() >= prefix.len() and s[0..prefix.len()] == prefix
+
+fn str_ends_with(s: Str, suffix: Str) -> Bool:
+  s.len() >= suffix.len() and s[s.len() - suffix.len()..s.len()] == suffix
+
+fn str_find(s: Str, part: Str) -> Int | None:
+  for i in 0..s.len() - part.len() + 1:
+    if s[i..i + part.len()] == part:
+      return i
+  None
+
+fn str_contains(s: Str, part: Str) -> Bool:
+  match s.find(part):
+    Int -> true
+    None -> false
+
+fn str_split(s: Str, sep: Str) -> [Str]:
+  var out: [Str] = []
+  if sep.len() == 0:
+    panic("split needs a separator")
+  var start = 0
+  var i = 0
+  while i + sep.len() <= s.len():
+    if s[i..i + sep.len()] == sep:
+      &out.push(s[start..i])
+      i += sep.len()
+      start = i
+    else:
+      i += 1
+  &out.push(s[start..s.len()])
+  out
+
+fn str_lines(s: Str) -> [Str]:
+  var out = s.split("\n")
+  if out[out.len() - 1] == "":
+    &out.pop()
+  for i in 0..out.len():
+    if out[i].ends_with("\r"):
+      out[i] = out[i][0..out[i].len() - 1]
+  out
+
+fn str_trim(s: Str) -> Str:
+  var a = 0
+  var b = s.len()
+  while a < b and is_space(s[a]):
+    a += 1
+  while b > a and is_space(s[b - 1]):
+    b -= 1
+  s[a..b]
+
+fn is_space(c: U8) -> Bool:
+  c == 32 or c >= 9 and c <= 13
+
+fn str_repeat(s: Str, n: Int) -> Str:
+  var out = ""
+  for _ in 0..n:
+    out += s
+  out
+
+fn str_parse_int(s: Str) -> Int | ParseError:
+  let neg = s.starts_with("-")
+  let start = if neg:
+    1
+  else:
+    0
+  if start == s.len():
+    return ParseError(msg: "not an integer: " + str([s]))
+  # Count down from zero, because the smallest Int has no positive twin.
+  var n = 0
+  for i in start..s.len():
+    let d = Int(s[i]) - 48
+    if d < 0 or d > 9:
+      return ParseError(msg: "not an integer: " + str([s]))
+    if n < (-9223372036854775808 + d) / 10:
+      return ParseError(msg: "integer out of range: " + s)
+    n = n * 10 - d
+  if neg:
+    return n
+  if n == -9223372036854775808:
+    return ParseError(msg: "integer out of range: " + s)
+  -n
+
+fn str_parse_float(s: Str) -> F64 | ParseError:
+  let x = __parse_f64<F64>(s)
+  if __failed<Bool>():
+    return ParseError(msg: "not a number: " + str([s]))
+  x
+
+# Methods of lists. `xs.map(f)` calls `list_map(xs, f)`.
+
+fn list_is_empty<T>(xs: [T]) -> Bool:
+  xs.len() == 0
+
+fn list_each<T>(xs: [T], f: fn(T)):
+  for x in xs:
+    f(x)
+
+fn list_map<T, U>(xs: [T], f: fn(T) -> U) -> [U]:
+  var out: [U] = []
+  for x in xs:
+    &out.push(f(x))
+  out
+
+fn list_filter<T>(xs: [T], keep: fn(T) -> Bool) -> [T]:
+  var out: [T] = []
+  for x in xs:
+    if keep(x):
+      &out.push(x)
+  out
+
+fn list_fold<T, A>(xs: [T], start: A, f: fn(A, T) -> A) -> A:
+  var acc = start
+  for x in xs:
+    acc = f(acc, x)
+  acc
+
+fn list_contains<T>(xs: [T], x: T) -> Bool:
+  for y in xs:
+    if x == y:
+      return true
+  false
+
+fn list_reverse<T>(xs: [T]) -> [T]:
+  var out: [T] = []
+  for i in 0..xs.len():
+    &out.push(xs[xs.len() - 1 - i])
+  out
+
+fn list_join(xs: [Str], sep: Str) -> Str:
+  var out = ""
+  for i in 0..xs.len():
+    if i > 0:
+      out += sep
+    out += xs[i]
+  out
+
+# Merge sort. Keeps the order of equal items.
+fn list_sort<T>(xs: [T]) -> [T]:
+  if xs.len() < 2:
+    return xs
+  let mid = xs.len() / 2
+  let a = xs[0..mid].sort()
+  let b = xs[mid..xs.len()].sort()
+  var out: [T] = []
+  var i = 0
+  var j = 0
+  while i < a.len() or j < b.len():
+    if j == b.len() or i < a.len() and not b[j] < a[i]:
+      &out.push(a[i])
+      i += 1
+    else:
+      &out.push(b[j])
+      j += 1
+  out
