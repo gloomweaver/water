@@ -1,0 +1,87 @@
+=== capability declarations
+cap Clock:
+  fn now() -> Timestamp
+cap Log:
+  fn info(msg: Str)
+  fn warn(msg: Str)
+--- tree
+(file
+  (capdecl Clock (sigs (fn now (params) Timestamp)))
+  (capdecl Log (sigs (fn info (params (msg Str)) ()) (fn warn (params (msg Str)) ()))))
+=== generic capability
+cap Store<K, V>:
+  fn get(key: K) -> V | None
+fn f(s: cap Store<Str, Int>):
+  ()
+--- tree
+(file
+  (capdecl Store (generics K V) (sigs (fn get (params (key K)) (union V None))))
+  (fn f (params (s (cap (inst Store Str Int)))) () (do ())))
+=== requiring and forwarding capabilities
+fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
+  let cutoff = clock.now() - Duration.hours(24)
+  let removed = &store.purge_before(cutoff)
+  log.info("purged expired sessions")
+  removed
+--- tree
+(file (fn expire_sessions (params (store (inout Store)) (clock (cap Clock)) (log (cap Log))) Int (do
+  (let cutoff (- (call (. clock now)) (call (. Duration hours) 24)))
+  (let removed (& (call (. store purge_before) cutoff)))
+  (call (. log info) "purged expired sessions")
+  removed)))
+=== handlers from the spec
+test "expires old sessions":
+  var store = Store.with_sample_data()
+  with clk: Clock:
+    fn now() -> Timestamp:
+      Timestamp.from_unix(1_700_000_000)
+  with log: Log:
+    fn info(msg: Str):
+      ()
+    fn warn(msg: Str):
+      ()
+  let n = expire_sessions(&store, clk, log)
+  assert(n == 2)
+--- tree
+(file (test "expires old sessions" (params) (do
+  (var store (call (. Store with_sample_data)))
+  (with clk Clock (fn now (params) Timestamp (do (call (. Timestamp from_unix) 1_700_000_000))))
+  (with log Log
+    (fn info (params (msg Str)) () (do ()))
+    (fn warn (params (msg Str)) () (do ())))
+  (let n (call expire_sessions (& store) clk log))
+  (call assert (== n 2)))))
+=== handler members are functions
+fn f():
+  with log: Log:
+    g()
+--- error G007 3:5
+=== handler needs functions
+fn f():
+  with log: Log
+--- error G006 2:3
+=== handler cannot be an expression
+fn f():
+  with log = other
+--- error G005 2:12
+=== capability without operations
+cap Clock
+--- error G006 1:1
+=== operation with a body
+cap Clock:
+  fn now():
+    1
+--- error G005 2:11
+=== capability members are functions
+cap Clock:
+  now: Int
+--- error G007 2:3
+=== with is reserved
+fn with():
+  ()
+--- error G011 1:4
+=== handler without a value
+fn f():
+  with log:
+    g()
+--- error G005 2:11

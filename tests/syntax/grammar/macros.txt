@@ -1,0 +1,89 @@
+=== load_config from the brief
+fn load_config(path: Str, fs: cap Fs) -> Config | IoError | ParseError:
+  arena scratch:
+    let raw = fs.read(path, in: scratch)?
+    var cfg = Config.default()
+    for line in raw.lines():
+      parse_line(&cfg, line)?
+    cfg
+--- tree
+(file (fn load_config (params (path Str) (fs (cap Fs))) (union Config IoError ParseError)
+  (do (arena scratch (do
+    (let raw (? (call (. fs read) path (: in scratch))))
+    (var cfg (call (. Config default)))
+    (for line (call (. raw lines)) (do (? (call parse_line (& cfg) line))))
+    cfg)))))
+=== unless from the brief
+macro unless(cond, body):
+  quote:
+    if not $cond:
+      $body
+--- tree
+(file (macro unless (cond body)
+  (do (quote (block (group if not $ cond (block (group $ body))))))))
+=== block macro call
+fn f():
+  unless x > 3:
+    g()
+--- tree
+(file (fn f (params) () (do (macrocall unless (group x > 3) (block (group g (parens)))))))
+=== block macro call with an empty header
+fn f():
+  forever:
+    g()
+--- tree
+(file (fn f (params) () (do (macrocall forever (group) (block (group g (parens)))))))
+=== macro call as an item
+routes api:
+  get "/" -> index
+--- tree
+(file (macrocall routes (group api) (block (group get "/" -> index))))
+=== macro body is not checked before expansion
+fn f():
+  sql:
+    select * from users
+--- tree
+(file (fn f (params) () (do (macrocall sql (group) (block (group select * from users))))))
+=== macro parameters have no types
+macro m(a: Int):
+  a
+--- error G007 1:9
+=== splice in a plain function
+fn f():
+  $x
+--- error G009 2:3
+=== assigning a block expression is not a macro call
+fn f():
+  x = match a:
+    _ -> 1
+  y.z[0] = if b:
+    2
+  else:
+    3
+--- tree
+(file (fn f (params) () (do (= x (match a (arm _ 1))) (= (index (. y z) 0) (if b (do 2) (do 3))))))
+=== macro header may contain an equals sign
+fn f():
+  using g = open(p):
+    use(g)
+--- tree
+(file (fn f (params) () (do (macrocall using (group g = open (parens (group p))) (block (group use (parens (group g))))))))
+=== list splice is ordinary syntax inside a quote
+macro m(xs):
+  quote:
+    f($..xs, $(g(xs)))
+--- tree
+(file (macro m (xs) (do (quote (block (group f (parens (group $ .. xs) (group $ (parens (group g (parens (group xs)))))))))))) 
+=== quote as an argument
+macro m(name):
+  var out: [Ast] = []
+  &out.push(quote:
+    struct $(name):
+      _private: ()
+  )
+  Ast.block(out)
+--- tree
+(file (macro m (name) (do
+  (var out (: (slice Ast)) (list))
+  (& (call (. out push) (quote (block (group struct $ (parens (group name)) (block (group _private : (parens))))))))
+  (call (. Ast block) out))))
