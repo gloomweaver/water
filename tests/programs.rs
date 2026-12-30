@@ -44,3 +44,19 @@ fn check() {
     fs::remove_dir_all(dir).unwrap();
     assert_eq!(bad, 0, "{bad} cases failed");
 }
+
+#[test]
+fn macro_timeout() {
+    let p = std::env::temp_dir().join(format!("water-slow-{}.water", std::process::id()));
+    let spin = "macro spin(x):\n  while true:\n    ()\n  x\nfn main():\n  let _ = spin(1)\n";
+    let value = "fn spin() -> Int:\n  while true:\n    ()\nfn main():\n  let _ = comptime(spin())\n";
+    for (src, code) in [(spin, "E094"), (value, "E130")] {
+        fs::write(&p, src).unwrap();
+        for cmd in ["check", "run"] {
+            let (_, e, status) = water(&[cmd, "--macro-timeout=1", p.to_str().unwrap()]);
+            assert!(status == 1 && e.contains(code) && e.contains("within 1 second;"), "{e}");
+        }
+    }
+    for bad in ["--macro-timeout=0", "--macro-timeout=x", "--macro-timeout="] { assert_eq!(water(&["check", bad, p.to_str().unwrap()]).2, 1); }
+    fs::remove_file(p).unwrap();
+}

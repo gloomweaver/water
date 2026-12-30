@@ -17,6 +17,9 @@ Building programs needs `qbe` and a C compiler on the PATH. Developed on Ubuntu 
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
 
+`--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The
+default is 10 seconds.
+
 Options for C libraries go before the file: `water run -lsqlite3 examples/sqlite.water` (also `-L` and `-I`; that example
 needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 
@@ -30,7 +33,7 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
 
 - `nursery` and `spawn`: tasks run on threads and are joined at the end of the block. Failure and cancellation do not
   pass between tasks. A handler that changes a captured variable is not protected when several tasks use it.
-- Macros that compute run as separate native processes with no capabilities and a 10-second limit. There is no OS-level
+- Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
   sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
 - C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water

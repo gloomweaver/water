@@ -20,7 +20,7 @@ const RUNTIME: &str = include_str!("../runtime/rt.c");
 const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.mem", "std.test"];
 
 /// How long one macro call or one `comptime` value may take.
-const LIMIT: Duration = Duration::from_secs(10);
+pub const LIMIT: Duration = Duration::from_secs(10);
 
 pub struct Source { pub path: String, pub text: String }
 type Log = Rc<RefCell<Vec<(u32, Pos, String, Macro)>>>;
@@ -28,7 +28,7 @@ type Procs = Rc<RefCell<HashMap<(usize, String), Proc>>>;
 #[derive(Default)]
 pub struct Loader {
     pub files: Vec<Source>, mods: Vec<Module>, macros: Vec<HashMap<String, Macro>>, done: HashMap<String, usize>, root: PathBuf, loading: Vec<String>,
-    marks: Rc<Cell<u32>>, log: Log, procs: Procs, flags: Vec<String>,
+    marks: Rc<Cell<u32>>, log: Log, procs: Procs, flags: Vec<String>, limit: Duration,
 }
 
 impl Loader {
@@ -69,7 +69,7 @@ impl Loader {
         let mut own = HashMap::new();
         collect_macros(&top, me, &mut own);
         macros.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
-        let host = Rc::new(Host { mods: self.mods.clone(), me: m.clone(), top: top.clone(), macros: macros.clone(), marks: self.marks.clone(), log: self.log.clone(), procs: self.procs.clone(), files: self.names() });
+        let host = Rc::new(Host { mods: self.mods.clone(), me: m.clone(), top: top.clone(), macros: macros.clone(), marks: self.marks.clone(), log: self.log.clone(), procs: self.procs.clone(), files: self.names(), limit: self.limit });
         let cx = Cx { macros: Some(macros), host: Some(Box::new(move |n, mac, args, mark| host.call(n, mac, args, mark))), marks: self.marks.clone(), log: self.log.clone(), ..Default::default() };
         for it in parse(&top, &cx)? { add_item(&mut m, it)?; }
         self.mods.push(m);
@@ -146,8 +146,8 @@ fn add_item(m: &mut Module, it: Item) -> Res<()> {
 }
 
 /// Runs the macros that one module can call. Each such macro becomes a program that stays alive to answer calls.
-struct Host { mods: Vec<Module>, me: Module, top: Node, macros: HashMap<String, Macro>, marks: Rc<Cell<u32>>, log: Log, procs: Procs, files: Vec<String> }
-struct Proc { child: Child, out: Receiver<Vec<u8>> }
+struct Host { mods: Vec<Module>, me: Module, top: Node, macros: HashMap<String, Macro>, marks: Rc<Cell<u32>>, log: Log, procs: Procs, files: Vec<String>, limit: Duration }
+struct Proc { limit: Duration, child: Child, out: Receiver<Vec<u8>> }
 impl Drop for Proc { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
 
 impl Host {
@@ -186,7 +186,7 @@ impl Host {
             let why = e.msg.split('`').nth(1).and_then(|n| skipped.remove(n));
             match (e.code, why) { ("E101", Some(w)) => w, _ => e }
         })?.ir;
-        Proc::start(&ir).or_else(|e| err("E094", name.pos, e))
+        Proc::start(&ir, self.limit).or_else(|e| err("E094", name.pos, e))
     }
 }
 
@@ -195,7 +195,7 @@ fn mark_mods(log: &Log) -> HashMap<u32, usize> { log.borrow().iter().map(|(k, _,
 
 impl Proc {
     /// Builds a compile-time program, or finds it in the cache, and starts it.
-    fn start(ir: &str) -> Result<Proc, String> {
+    fn start(ir: &str, limit: Duration) -> Result<Proc, String> {
         let dir = cache()?;
         let exe = dir.join(format!("ct-{:x}-{:x}", fnv(ir.as_bytes()), fnv(RUNTIME.as_bytes())));
         if !exe.exists() {
@@ -216,15 +216,15 @@ impl Proc {
                 if o.read_exact(&mut b).is_err() || tx.send(b).is_err() { break; }
             }
         });
-        Ok(Proc { child, out })
+        Ok(Proc { limit, child, out })
     }
     fn ask(&mut self, b: Option<&[u8]>) -> Result<Vec<u8>, String> {
         if let Some(b) = b {
             let i = self.child.stdin.as_mut().unwrap();
             let _ = i.write_all(&(b.len() as u32).to_le_bytes()).and_then(|_| i.write_all(b)).and_then(|_| i.flush());
         }
-        self.out.recv_timeout(LIMIT).map_err(|e| match e {
-            RecvTimeoutError::Timeout => format!("did not finish within {} seconds", LIMIT.as_secs()),
+        self.out.recv_timeout(self.limit).map_err(|e| match e {
+            RecvTimeoutError::Timeout => { let n = self.limit.as_secs(); format!("did not finish within {n} second{}; `--macro-timeout=SECONDS` changes the limit", if n == 1 { "" } else { "s" }) },
             RecvTimeoutError::Disconnected => "crashed, perhaps because it recursed too deeply".to_string(),
         })
     }
@@ -249,16 +249,17 @@ fn decode(b: &mut &[u8]) -> Node {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Mode { Main, Tests, Check }
 
-/// The program's IR, or a printed error. `flags` are `-I` options for C headers.
-pub fn compile(main: &Path, mode: Mode, release: bool, flags: &[String]) -> Result<String, String> {
-    let mut l = Loader { flags: flags.to_vec(), ..Default::default() };
+/// The program's IR, or a printed error. `flags` are `-I` options for C headers. `limit` is how long one macro call or
+/// one piece of `comptime` code may run.
+pub fn compile(main: &Path, mode: Mode, release: bool, flags: &[String], limit: Duration) -> Result<String, String> {
+    let mut l = Loader { flags: flags.to_vec(), limit, ..Default::default() };
     let r = l.load(main).and_then(|mods| {
         let marks = mark_mods(&l.log);
         let gen = |rs| Gen::new(mods.clone(), l.names(), marks.clone(), rs, release).program(match mode { Mode::Main => Entry::Main, Mode::Tests => Entry::Tests, Mode::Check => Entry::Check });
         let first = gen(None)?;
         if first.sites.is_empty() { return Ok(first.ir); }
         // Run the `comptime` code, then compile again with its results as data.
-        let mut p = Proc::start(&first.ir).or_else(|e| err("E130", first.sites[0].pos, e))?;
+        let mut p = Proc::start(&first.ir, limit).or_else(|e| err("E130", first.sites[0].pos, e))?;
         let mut rs = HashMap::new();
         for s in first.sites {
             match p.ask(None).map(|b| answer(&b)) {
