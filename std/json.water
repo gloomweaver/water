@@ -108,18 +108,25 @@ fn build(r: inout Reader, text: Str, t: Token, depth: Int) -> Json | JsonErr:
         xs.push!(build(&r, text, v, depth + 1)?)
       Json(value: xs)
     's' -> Json(value: unescape(part))
-    'i' | 'f' -> number(part, t.kind)
+    'i' | 'f':
+      number(part, t.kind) else:
+        return error_at(text, t.start, "this number is too large")
     't' -> Json(value: true)
     'x' -> Json(value: false)
     _ -> Json()
 
-fn number(s: Str, kind: Char) -> Json:
+# None for a number that is too large for an `F64`
+fn number(s: Str, kind: Char) -> Json?:
   if kind == 'i':
     match s.parse_int():
       n: Int:
         return Json(value: n)
       ParseError -> ()
-  Json(value: s.parse_float().expect("the reader accepted a bad number"))
+  Json(value: finite(s)?)
+# The reader accepts only what `parse_float` can read. It gives infinity for a number that is too large, which JSON cannot write.
+fn finite(s: Str) -> F64?:
+  let x = s.parse_float().expect("the reader accepted a bad number")
+  if x - x == 0.0 then x else None
 
 # `kind` says what the token is:
 #   '{' '}' '[' ']'  the start or end of an object or array
@@ -292,7 +299,9 @@ struct Stream:
           xs.push!(value)
         Json(value: xs)
       's' -> Json(value: t.text)
-      'i' | 'f' -> number(t.text, t.kind)
+      'i' | 'f':
+        number(t.text, t.kind) else:
+          return self.error(max(self.reader.pos - t.text.len(), 0), "this number is too large")
       't' -> Json(value: true)
       'x' -> Json(value: false)
       '0' -> Json()
@@ -835,7 +844,7 @@ fn read_int(t: Token, text: Str, what: Str) -> Int | JsonErr:
     return error_at(text, t.start, what + " is too large")
 fn read_float(t: Token, text: Str, what: Str) -> F64 | JsonErr:
   return error_at(text, t.start, what + " must be a number") if t.kind != 'i' and t.kind != 'f'
-  text[t.start..t.end].parse_float() else:
+  finite(text[t.start..t.end]) else:
     return error_at(text, t.start, what + " is too large")
 fn read_items<T>(t: Token, r: inout Reader, text: Str, what: Str, f: fn(Token, inout Reader, Str) -> T | JsonErr) -> [T] | JsonErr:
   return error_at(text, t.start, what + " must be a list") if t.kind != '['
