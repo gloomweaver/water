@@ -1,0 +1,1014 @@
+# Section 2 of docs/syntax.md: reader trees to the core grammar, with macro expansion.
+import reader
+import ast
+
+type Pos = reader.Pos
+type Error = reader.Error
+type Node = reader.Node
+type Name = ast.Name
+type Ty = ast.Ty
+type Expr = ast.Expr
+type Stmt = ast.Stmt
+type Item = ast.Item
+type Fun = ast.Fun
+
+# `module` is the index of the module that defines the macro. `template` is set when the body is one `quote:` that uses only
+# `$param`. Such macros expand right here, and the rest run as compiled Water code.
+struct Macro:
+  params: [Str]
+  pos: Pos
+  module: Int
+  template: Node | None
+
+# What parsing needs from outside. A mark belongs to one expansion in the whole program.
+cap Expansion:
+  fn mark() -> Int
+  # Remembers that `mark` belongs to this call.
+  fn note(mark: Int, call: Pos, name: Str, m: Macro)
+  # Runs a macro that has no template.
+  fn compute(call: Node, m: Macro, args: [Node], mark: Int) -> Node | Error
+
+# Without `expands`, macro calls stay in the tree.
+fn parse(top: Node, macros: sink Map<Str, Macro>, expands: Bool, out: cap Expansion) -> [Item] | Error:
+  var p = Parser(macros: macros, expands: expands)
+  var items: [Item] = []
+  &p.items(top.kids, &items)?
+  items
+
+fn parse_plain(top: Node) -> [Item] | Error:
+  with out: Expansion:
+    fn mark() -> Int:
+      0
+    fn note(mark: Int, call: Pos, name: Str, m: Macro):
+      ()
+    fn compute(call: Node, m: Macro, args: [Node], mark: Int) -> Node | Error:
+      call
+  parse(top, Map<Str, Macro>(), false)
+
+# Finds macro definitions before parsing, so that uses may come first.
+fn collect_macros(top: Node, module: Int) -> Map<Str, Macro>:
+  var out = Map<Str, Macro>()
+  for g in top.kids:
+    let ks = g.kids
+    if ks.len() != 4 or ks[0].text != "macro" or ks[2].kind != reader.PARENS or ks[3].kind != reader.BLOCK:
+      continue
+    let params = ks[2].kids.map(fn(p: Node) -> Str:
+      p.kids[0].text
+    )
+    var m = Macro(params: params, pos: ks[1].pos, module: module, template: None)
+    if ks[3].kids.len() == 1:
+      let q = ks[3].kids[0].kids
+      if q.len() == 2 and q[0].text == "quote" and q[1].kind == reader.BLOCK and is_simple(q[1], params):
+        m.template = q[1]
+    &out.set(ks[1].text, m)
+  out
+
+fn is_simple(n: Node, params: [Str]) -> Bool:
+  for i in 0..n.kids.len():
+    if n.kids[i].is_op("$"):
+      if i + 1 >= n.kids.len() or n.kids[i + 1].kind != reader.ID or not params.contains(n.kids[i + 1].text):
+        return false
+    else if not is_simple(n.kids[i], params):
+      return false
+  true
+
+fn is_reserved(s: Str) -> Bool:
+  match s:
+    "and" | "arena" | "as" | "break" | "cap" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
+    "import" | "in" | "inout" | "let" | "macro" | "match" | "not" | "or" | "quote" | "return" | "sink" | "struct" -> true
+    "test" | "true" | "type" | "var" | "while" | "with" -> true
+    _ -> false
+
+fn is_assignment(n: Node) -> Bool:
+  if n.kind != reader.OP:
+    return false
+  match n.text:
+    "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" -> true
+    _ -> false
+
+# How tightly a binary operator binds. `not` has level 2, and prefix operators have level 11.
+const NOT = 2
+const COMPARE = 3
+const RANGE = 4
+const PREFIX = 11
+fn level(n: Node) -> Int:
+  if n.kind != reader.OP and n.kind != reader.ID:
+    return -1
+  match n.text:
+    "or" -> 0
+    "and" -> 1
+    "==" | "!=" | "<" | "<=" | ">" | ">=" -> COMPARE
+    ".." | "..=" -> RANGE
+    "|" -> 5
+    "^" -> 6
+    "&" -> 7
+    "<<" | ">>" -> 8
+    "+" | "-" -> 9
+    "*" | "/" | "%" -> 10
+    _ -> -1
+
+# ------------------------------------------------------------- templates
+
+# `fill` in runtime/rt.c does the same for compiled macros.
+fn fill(n: Node, params: [Str], args: [Node], mark: Int, pos: Pos) -> Node:
+  var kids: [Node] = []
+  var i = 0
+  while i < n.kids.len():
+    let k = n.kids[i]
+    i += 1
+    if k.kind == reader.GROUP and k.kids.len() == 2 and k.kids[0].is_op("$"):
+      # Alone on a line, or alone between commas
+      let a = args[index_of(params, k.kids[1].text)]
+      if n.kind == reader.BLOCK and a.kind == reader.BLOCK:
+        for x in a.kids:
+          &kids.push(x)
+      else:
+        &kids.push(as_group(a))
+    else if k.is_op("$"):
+      &kids.push(in_line(args[index_of(params, n.kids[i].text)]))
+      i += 1
+    else:
+      &kids.push(fill(k, params, args, mark, pos))
+  Node(kind: n.kind, pos: pos, text: n.text, kids: kids, mark: mark)
+
+# The last one of several equal names counts.
+fn index_of(xs: [Str], x: Str) -> Int:
+  var at = xs.len() - 1
+  while xs[at] != x:
+    at -= 1
+  at
+
+fn as_group(a: Node) -> Node:
+  if a.kind == reader.BLOCK and a.kids.len() == 1:
+    return as_group(a.kids[0])
+  if a.kind == reader.GROUP:
+    return a
+  Node(kind: reader.GROUP, pos: a.pos, kids: [a])
+
+# A tree in the middle of a line. Several nodes act as if they were in parentheses.
+fn in_line(a: Node) -> Node:
+  if a.kind != reader.BLOCK and a.kind != reader.GROUP:
+    return a
+  if a.kids.len() == 1:
+    return in_line(a.kids[0])
+  if a.kind == reader.GROUP:
+    return Node(kind: reader.PARENS, pos: a.pos, kids: [a])
+  Node(kind: reader.PARENS, pos: a.pos, kids: a.kids)
+
+# --------------------------------------------------------------- cursors
+
+# A place in a list of groups: node `p` of group `i`, which counts as ending at `end`. `joins` allows an `else` in the next
+# group. The groups travel next to the cursor, because a struct would have to copy them.
+struct At:
+  i: Int
+  p: Int = 0
+  end: Int
+  joins: Bool = false
+
+fn at_group(gs: [Node], i: Int) -> At:
+  At(i: i, end: gs[i].kids.len())
+
+fn more(at: At) -> Bool:
+  at.p < at.end
+
+fn kind_at(gs: [Node], at: At, k: Int, kind: Int) -> Bool:
+  at.p + k < at.end and gs[at.i].kids[at.p + k].kind == kind
+
+fn is_kind(gs: [Node], at: At, kind: Int) -> Bool:
+  kind_at(gs, at, 0, kind)
+
+fn is_at(gs: [Node], at: At, k: Int, text: Str) -> Bool:
+  if at.p + k >= at.end:
+    return false
+  let n = gs[at.i].kids[at.p + k]
+  (n.kind == reader.ID or n.kind == reader.OP or n.kind == reader.DIR) and n.text == text
+
+fn sees(gs: [Node], at: At, text: Str) -> Bool:
+  is_at(gs, at, 0, text)
+
+fn eat(gs: [Node], at: inout At, text: Str) -> Bool:
+  let yes = is_at(gs, at, 0, text)
+  if yes:
+    at.p += 1
+  yes
+
+# The next node, or the last one when the group has ended.
+fn here(gs: [Node], at: At) -> Pos:
+  if at.end == 0:
+    return gs[at.i].pos
+  gs[at.i].kids[min(at.p, at.end - 1)].pos
+
+fn mark_here(gs: [Node], at: At) -> Int:
+  if more(at):
+    return gs[at.i].kids[at.p].mark
+  0
+
+fn wrong(gs: [Node], at: At, code: Str, msg: Str) -> Error:
+  reader.fail(code, here(gs, at), msg)
+
+fn done(gs: [Node], at: At) -> () | Error:
+  if more(at):
+    let n = gs[at.i].kids[at.p]
+    return reader.fail("G005", n.pos, reader.either(n.is_atom(), "unexpected `" + n.text + "`", "unexpected token"))
+  ()
+
+fn not_reserved(gs: [Node], at: At) -> () | Error:
+  if is_kind(gs, at, reader.ID):
+    let n = gs[at.i].kids[at.p]
+    if is_reserved(n.text):
+      return reader.fail("G011", n.pos, "`" + n.text + "` is a reserved word")
+  ()
+
+fn name(gs: [Node], at: inout At) -> Name | Error:
+  if not is_kind(gs, at, reader.ID):
+    return wrong(gs, at, "G012", "expected a name")
+  not_reserved(gs, at)?
+  let n = gs[at.i].kids[at.p]
+  at.p += 1
+  Name(s: n.text, mark: n.mark, pos: n.pos)
+
+# `a.b.c`, with the mark and the position of the first name
+fn dotted(gs: [Node], at: inout At) -> Name | Error:
+  let pos = here(gs, at)
+  let mark = mark_here(gs, at)
+  var s = name(gs, &at)?.s
+  while sees(gs, at, ".") and kind_at(gs, at, 1, reader.ID):
+    s += "." + gs[at.i].kids[at.p + 1].text
+    at.p += 2
+  Name(s: s, mark: mark, pos: pos)
+
+# Moves past a block. Its groups are the kids of the node before the cursor.
+fn block(gs: [Node], at: inout At) -> () | Error:
+  if is_kind(gs, at, reader.BLOCK):
+    at.p += 1
+    return ()
+  if not more(at):
+    return reader.fail("G006", gs[at.i].pos, "expected `:` and an indented block")
+  wrong(gs, at, "G006", reader.either(sees(gs, at, ":"), "the body goes on its own indented lines below the `:`", "expected `:` and an indented block"))
+
+fn generics(gs: [Node], at: inout At) -> [Name] | Error:
+  var out: [Name] = []
+  if is_kind(gs, at, reader.ANGLES):
+    let inner = gs[at.i].kids[at.p].kids
+    at.p += 1
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      &out.push(name(inner, &q)?)
+      done(inner, q)?
+  out
+
+# `as name`, or nothing
+fn alias_name(gs: [Node], at: inout At, into: inout Name | None) -> () | Error:
+  if eat(gs, &at, "as"):
+    into = name(gs, &at)?
+  ()
+
+# `name header: block`, which is a macro call unless the header starts an assignment
+fn is_macro_shaped(ns: [Node]) -> Bool:
+  if ns[0].kind != reader.ID or is_reserved(ns[0].text) or ns[ns.len() - 1].kind != reader.BLOCK:
+    return false
+  var k = 1
+  while k < ns.len():
+    if ns[k].kind == reader.BRACKETS:
+      k += 1
+    else if ns[k].is_op(".") and k + 1 < ns.len() and ns[k + 1].kind == reader.ID:
+      k += 2
+    else:
+      return not is_assignment(ns[k])
+  true
+
+fn whole(g: Node) -> ast.MacroUse:
+  ast.MacroUse(call: Node(kind: reader.GROUP, pos: g.pos, kids: g.kids))
+
+# Whether an assignment may have the first `end` nodes as its target.
+fn is_place(ns: [Node], end: Int) -> Bool:
+  if ns[0].kind != reader.ID or is_reserved(ns[0].text):
+    return false
+  var k = 1
+  while k < end:
+    if ns[k].kind == reader.BRACKETS:
+      k += 1
+    else if ns[k].text == "." and k + 1 < end and ns[k + 1].kind == reader.ID:
+      k += 2
+    else:
+      return false
+  true
+
+# What a `$` in a quote stands before.
+struct HoleAt:
+  used: Int  # nodes, with the `$`
+  many: Bool  # `$..`
+
+# For a `$` at `i`. The name or the parentheses are the last of the nodes it takes.
+fn hole_at(ns: [Node], i: Int) -> HoleAt | None:
+  let many = i + 1 < ns.len() and ns[i + 1].is_op("..")
+  let k = i + reader.either(many, 2, 1)
+  if k >= ns.len() or ns[k].kind != reader.ID and ns[k].kind != reader.PARENS:
+    return None
+  HoleAt(used: k + 1 - i, many: many)
+
+# ---------------------------------------------------------------- grammar
+
+struct Parser:
+  macros: Map<Str, Macro>
+  expands: Bool
+  depth: Int = 0
+
+  fn items(self: inout Self, gs: [Node], into: inout [Item], out: cap Expansion) -> () | Error:
+    for i in 0..gs.len():
+      if self.expands and is_macro_shaped(gs[i].kids):
+        let b = &self.expand_block_call(gs[i])?
+        &self.items(b.kids, &into)?
+        self.depth -= 1
+      else:
+        var at = at_group(gs, i)
+        &into.push(&self.item(gs, &at)?)
+    ()
+
+  fn stmts(self: inout Self, gs: [Node], out: cap Expansion) -> [Stmt] | Error:
+    var into: [Stmt] = []
+    &self.add_stmts(gs, &into)?
+    into
+
+  fn add_stmts(self: inout Self, gs: [Node], into: inout [Stmt], out: cap Expansion) -> () | Error:
+    var i = 0
+    while i < gs.len():
+      if self.expands and is_macro_shaped(gs[i].kids):
+        let b = &self.expand_block_call(gs[i])?
+        &self.add_stmts(b.kids, &into)?
+        self.depth -= 1
+      else:
+        var at = At(i: i, end: gs[i].kids.len(), joins: true)
+        &into.push(&self.stmt(gs, &at)?)
+        i = at.i
+      i += 1
+    ()
+
+  # ---- expansion
+
+  # Expands `name header: block`. The caller parses the result and then lowers `depth`.
+  fn expand_block_call(self: inout Self, g: Node, out: cap Expansion) -> Node | Error:
+    let name = g.kids[0]
+    if not self.macros.has(name.text):
+      return reader.fail("E091", name.pos, "no macro named `" + name.text + "`")
+    let want = self.macros[name.text].params.len()
+    if want == 0:
+      return reader.fail("E092", name.pos, "macro `" + name.text + "` takes no block")
+    let end = g.kids.len() - 1
+    var args: [Node] = []
+    if want == 2 and end > 1:
+      args = [Node(kind: reader.GROUP, pos: g.kids[1].pos, kids: g.kids[1..end])]
+    else if want > 2 and end == 2 and g.kids[1].kind == reader.PARENS and g.kids[1].kids.len() == want - 1:
+      args = g.kids[1].kids
+    else if want != 1 or end > 1:
+      return reader.fail("E092", name.pos, "macro `" + name.text + "` takes " + str(want - 1) + " argument(s) before the block")
+    &args.push(g.kids[end])
+    &self.expand(name, args)
+
+  fn expand(self: inout Self, name: Node, args: [Node], out: cap Expansion) -> Node | Error:
+    self.depth += 1
+    let m = self.macros[name.text]
+    if args.len() != m.params.len():
+      return reader.fail("E092", name.pos, "macro `" + name.text + "` takes " + str(m.params.len()) + " argument(s)")
+    if self.depth > 200:
+      return reader.fail("E090", name.pos, "macro expansion does not end")
+    let mark = out.mark()
+    out.note(mark, name.pos, name.text, m)
+    match m.template:
+      t: Node -> fill(t, m.params, args, mark, name.pos)
+      None -> out.compute(name, m, args, mark)
+
+  # ---- items
+
+  fn body(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Stmt] | Error:
+    block(gs, &at)?
+    &self.stmts(gs[at.i].kids[at.p - 1].kids)
+
+  fn params(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [ast.Param] | Error:
+    if not is_kind(gs, at, reader.PARENS):
+      return wrong(gs, at, "G007", "expected a parameter list")
+    let inner = gs[at.i].kids[at.p].kids
+    at.p += 1
+    var ps: [ast.Param] = []
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      if q.end == 1 and sees(inner, q, "self"):
+        &ps.push(ast.Param(name: name(inner, &q)?))
+        continue
+      not_reserved(inner, q)?
+      if not (is_kind(inner, q, reader.ID) and is_at(inner, q, 1, ":")):
+        return reader.fail("G007", inner[i].pos, "a parameter is written `name: Type`")
+      let n = name(inner, &q)?
+      q.p += 1
+      let t = &self.moded(inner, &q)?
+      done(inner, q)?
+      &ps.push(ast.Param(name: n, mode: t.mode, ty: t.ty))
+    ps
+
+  fn moded(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.ParamType | Error:
+    var mode = ast.UNSAID
+    if eat(gs, &at, "let"):
+      mode = ast.LET
+    else if eat(gs, &at, "inout"):
+      mode = ast.INOUT
+    else if eat(gs, &at, "sink"):
+      mode = ast.SINK
+    ast.ParamType(mode: mode, ty: &self.ty(gs, &at)?)
+
+  fn result(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+    if eat(gs, &at, "->"):
+      return &self.ty(gs, &at)
+    Ty(kind: ())
+
+  fn fun(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Fun | Error:
+    let n = name(gs, &at)?
+    let g = generics(gs, &at)?
+    let ps = &self.params(gs, &at)?
+    let ret = &self.result(gs, &at)?
+    let body = &self.body(gs, &at)?
+    done(gs, at)?
+    Fun(name: n, generics: g, params: ps, ret: ret, body: body)
+
+  fn item(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Item | Error:
+    let t = gs[at.i].kids[0]
+    if t.kind == reader.DIR:
+      if t.text != "#import":
+        return reader.fail("G001", t.pos, "unknown directive `" + t.text + "`; a comment needs a space after `#`")
+      at.p += 1
+      if not is_kind(gs, at, reader.STR):
+        return wrong(gs, at, "G007", "expected a header name in quotes")
+      let path = gs[at.i].kids[1].text
+      at.p += 1
+      var alias: Name | None = None
+      alias_name(gs, &at, &alias)?
+      done(gs, at)?
+      return Item(kind: ast.Import(pos: t.pos, path: path, alias: alias, c: true))
+    if t.kind != reader.ID:
+      return reader.fail("G001", t.pos, "expected a top-level item")
+    at.p = 1
+    if t.text == "fn":
+      return Item(kind: &self.fun(gs, &at)?)
+    if not is_reserved(t.text) and is_macro_shaped(gs[at.i].kids):
+      return Item(kind: whole(gs[at.i]))
+    let it = Item(kind: match t.text:
+      "import":
+        let path = dotted(gs, &at)?.s
+        var alias: Name | None = None
+        alias_name(gs, &at, &alias)?
+        ast.Import(pos: t.pos, path: path, alias: alias, c: false)
+      "struct" -> &self.struct_decl(gs, &at)?
+      "cap":
+        let n = name(gs, &at)?
+        let g = generics(gs, &at)?
+        if g.is_empty() and eat(gs, &at, "="):
+          var ms = [dotted(gs, &at)?]
+          while eat(gs, &at, "+"):
+            &ms.push(dotted(gs, &at)?)
+          ast.Bundle(name: n, members: ms)
+        else:
+          ast.CapDecl(name: n, generics: g, funs: &self.cap_funs(gs, &at)?)
+      "type":
+        let n = name(gs, &at)?
+        let g = generics(gs, &at)?
+        if not eat(gs, &at, "="):
+          return wrong(gs, at, "G005", "expected `=`")
+        ast.Alias(name: n, generics: g, ty: &self.ty(gs, &at)?)
+      "const":
+        let d = &self.decl(gs, &at, false)?
+        ast.Const(name: d.name, ty: d.ty, value: d.value)
+      "macro" -> &self.macro_decl(gs, &at)?
+      "test":
+        if not is_kind(gs, at, reader.STR):
+          return wrong(gs, at, "G012", "expected a test name in quotes")
+        at.p += 1
+        var ps: [ast.Param] = []
+        if is_kind(gs, at, reader.PARENS):
+          ps = &self.params(gs, &at)?
+        let title = gs[at.i].kids[1].text
+        ast.Test(pos: t.pos, name: title, params: ps, body: &self.body(gs, &at)?)
+      _:
+        return reader.fail("G001", t.pos, "expected a top-level item")
+    )
+    done(gs, at)?
+    it
+
+  fn struct_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.StructDecl | Error:
+    let n = name(gs, &at)?
+    let g = generics(gs, &at)?
+    block(gs, &at)?
+    let inner = gs[at.i].kids[at.p - 1].kids
+    var ms: [ast.Field | Fun] = []
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      if eat(inner, &q, "fn"):
+        &ms.push(&self.fun(inner, &q)?)
+      else:
+        &ms.push(&self.field(inner, &q)?)
+    ast.StructDecl(name: n, generics: g, members: ms)
+
+  fn field(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Field | Error:
+    not_reserved(gs, at)?
+    if not (is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":")):
+      return wrong(gs, at, "G007", "a field is written `name: Type`")
+    let n = name(gs, &at)?
+    at.p += 1
+    let t = &self.ty(gs, &at)?
+    var default: Expr | None = None
+    if eat(gs, &at, "="):
+      default = &self.expr(gs, &at, 0)?
+    done(gs, at)?
+    ast.Field(name: n, ty: t, default: default)
+
+  fn cap_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
+    block(gs, &at)?
+    let inner = gs[at.i].kids[at.p - 1].kids
+    var fs: [Fun] = []
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      if not eat(inner, &q, "fn"):
+        return wrong(inner, q, "G007", "a capability holds only functions")
+      let f = name(inner, &q)?
+      let ps = &self.params(inner, &q)?
+      &fs.push(Fun(name: f, params: ps, ret: &self.result(inner, &q)?))
+      done(inner, q)?
+    fs
+
+  fn macro_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.MacroDecl | Error:
+    let n = name(gs, &at)?
+    if not is_kind(gs, at, reader.PARENS):
+      return wrong(gs, at, "G007", "expected macro parameters")
+    let inner = gs[at.i].kids[at.p].kids
+    at.p += 1
+    var ps: [Name] = []
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      if q.end != 1:
+        return reader.fail("G007", inner[i].pos, "macro parameters have no types")
+      &ps.push(name(inner, &q)?)
+    ast.MacroDecl(name: n, params: ps, body: &self.body(gs, &at)?)
+
+  # `name: Type = value`
+  fn decl(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
+    let n = name(gs, &at)?
+    var t: Ty | None = None
+    if eat(gs, &at, ":"):
+      t = &self.ty(gs, &at)?
+    if not eat(gs, &at, "="):
+      return wrong(gs, at, "G002", "expected `=` and a value")
+    ast.Let(changes: changes, name: n, ty: t, value: &self.expr(gs, &at, 0)?)
+
+  # ---- types
+
+  # Group `i` as a whole
+  fn ty_of(self: inout Self, gs: [Node], i: Int, out: cap Expansion) -> Ty | Error:
+    var at = at_group(gs, i)
+    let t = &self.ty(gs, &at)?
+    done(gs, at)?
+    t
+
+  fn ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+    let first = &self.member_ty(gs, &at)?
+    if not sees(gs, at, "|"):
+      return first
+    var ts = [first]
+    while eat(gs, &at, "|"):
+      &ts.push(&self.member_ty(gs, &at)?)
+    Ty(kind: ast.Union(members: ts))
+
+  # A type that is not a union
+  fn member_ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+    if not more(at):
+      return wrong(gs, at, "G003", "expected a type")
+    let t = gs[at.i].kids[at.p]
+    if t.kind == reader.PARENS:
+      at.p += 1
+      if t.kids.is_empty():
+        return Ty(kind: ())
+      if t.kids.len() > 1:
+        return reader.fail("G003", t.pos, "there are no tuple types")
+      return &self.ty_of(t.kids, 0)
+    if t.kind == reader.BRACKETS and t.kids.len() == 1:
+      at.p += 1
+      return Ty(kind: ast.Slice(of: [&self.ty_of(t.kids, 0)?]))
+    if eat(gs, &at, "cap"):
+      return Ty(kind: ast.CapOf(path: &self.path(gs, &at)?))
+    if eat(gs, &at, "fn"):
+      if not is_kind(gs, at, reader.PARENS):
+        return wrong(gs, at, "G003", "expected parameter types")
+      let inner = gs[at.i].kids[at.p].kids
+      at.p += 1
+      var ps: [ast.ParamType] = []
+      for i in 0..inner.len():
+        var q = at_group(inner, i)
+        &ps.push(&self.moded(inner, &q)?)
+        done(inner, q)?
+      return Ty(kind: ast.FnType(params: ps, ret: [&self.result(gs, &at)?]))
+    if t.kind != reader.ID or is_reserved(t.text):
+      return wrong(gs, at, "G003", "expected a type")
+    if not kind_at(gs, at, 1, reader.PARENS):
+      return Ty(kind: &self.path(gs, &at)?)
+    let n = name(gs, &at)?
+    let call = gs[at.i].kids[at.p]
+    at.p += 1
+    if not self.expands:
+      return Ty(kind: ast.TyMacro(name: n, args: call))
+    if not self.macros.has(t.text):
+      return reader.fail("E091", t.pos, "no macro named `" + t.text + "`")
+    let b = &self.expand(t, call.kids)?
+    if b.kids.len() != 1:
+      return reader.fail("G003", t.pos, "macro `" + t.text + "` must give one type here")
+    let ty = &self.ty_of(b.kids, 0)?
+    self.depth -= 1
+    ty
+
+  # A name and its type arguments
+  fn path(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Path | Error:
+    let n = dotted(gs, &at)?
+    ast.Path(pos: n.pos, name: n.s, args: &self.ty_args(gs, &at)?, mark: n.mark)
+
+  # Empty if there are none
+  fn ty_args(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Ty] | Error:
+    var ts: [Ty] = []
+    if is_kind(gs, at, reader.ANGLES):
+      let inner = gs[at.i].kids[at.p].kids
+      at.p += 1
+      for i in 0..inner.len():
+        let ks = inner[i].kids
+        if ks.len() == 1 and ks[0].kind == reader.NUM:
+          &ts.push(Ty(kind: ast.Number(text: ks[0].text)))
+        else:
+          &ts.push(&self.ty_of(inner, i)?)
+    ts
+
+  # ---- statements
+
+  fn stmt(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Stmt | Error:
+    let t = gs[at.i].kids[0]
+    if is_macro_shaped(gs[at.i].kids):
+      return Stmt(pos: t.pos, kind: whole(gs[at.i]))
+    at.p = 1
+    let s = Stmt(pos: t.pos, kind: match reader.either(t.kind == reader.ID, t.text, ""):
+      "let" | "var" -> &self.decl(gs, &at, t.text == "var")?
+      "return":
+        var value: Expr | None = None
+        if more(at):
+          value = &self.expr(gs, &at, 0)?
+        ast.Return(value: value)
+      "break" -> ast.Jump(out: true)
+      "continue" -> ast.Jump(out: false)
+      "while":
+        let cond = &self.expr(gs, &at, 0)?
+        ast.While(cond: cond, body: &self.body(gs, &at)?)
+      "for":
+        let n = name(gs, &at)?
+        if not eat(gs, &at, "in"):
+          return wrong(gs, at, "G005", "expected `in`")
+        let items = &self.expr(gs, &at, 0)?
+        ast.For(name: n, items: items, body: &self.body(gs, &at)?)
+      "arena":
+        if not is_kind(gs, at, reader.ID):
+          return reader.fail("G012", t.pos, "an arena needs a name")
+        let n = name(gs, &at)?
+        ast.Arena(name: n, body: &self.body(gs, &at)?)
+      "with":
+        let n = name(gs, &at)?
+        if not eat(gs, &at, ":"):
+          return wrong(gs, at, "G005", "a handler is written `with name: Capability:`")
+        let c = &self.path(gs, &at)?
+        if eat(gs, &at, "="):
+          ast.WithValue(name: n, of: c, value: &self.expr(gs, &at, 0)?)
+        else:
+          ast.With(name: n, of: c, funs: &self.handler_funs(gs, &at)?)
+      "else":
+        return reader.fail("G008", t.pos, "`else` without an `if` just before it")
+      _:
+        at.p = 0
+        let e = &self.expr(gs, &at, 0)?
+        if more(at) and is_assignment(gs[at.i].kids[at.p]):
+          let ns = gs[at.i].kids
+          if not is_place(ns, at.p):
+            return reader.fail("G013", t.pos, "this cannot be assigned to")
+          let op = ns[at.p].text
+          at.p += 1
+          ast.Assign(op: op, target: e, value: &self.expr(gs, &at, 0)?)
+        else:
+          e
+    )
+    done(gs, at)?
+    s
+
+  fn handler_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
+    block(gs, &at)?
+    let inner = gs[at.i].kids[at.p - 1].kids
+    var fs: [Fun] = []
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      if not eat(inner, &q, "fn"):
+        return wrong(inner, q, "G007", "a handler holds only functions")
+      &fs.push(&self.fun(inner, &q)?)
+    fs
+
+  # ---- expressions
+
+  # Group `i` as a whole
+  fn expr_of(self: inout Self, gs: [Node], i: Int, out: cap Expansion) -> Expr | Error:
+    var at = at_group(gs, i)
+    let e = &self.expr(gs, &at, 0)?
+    done(gs, at)?
+    e
+
+  # Operators of level `lv` and above
+  fn expr(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
+    if lv <= NOT and sees(gs, at, "not"):
+      let pos = here(gs, at)
+      at.p += 1
+      let e = &self.expr(gs, &at, NOT)?
+      return &self.binary(gs, &at, lv, NOT, Expr(pos: pos, kind: ast.Un(op: "not", of: [e])))
+    let e = &self.prefix(gs, &at)?
+    &self.binary(gs, &at, lv, PREFIX, e)
+
+  # Goes on after `a`, which is an operand of level `have`, while there are operators of level `lv` and above.
+  fn binary(self: inout Self, gs: [Node], at: inout At, lv: Int, have: Int, a: sink Expr, out: cap Expansion) -> Expr | Error:
+    if not more(at):
+      return a
+    let o = gs[at.i].kids[at.p]
+    let l = level(o)
+    if l < lv or l < 0 or l > have:
+      return a
+    if l == have and (l == COMPARE or l == RANGE):
+      return wrong(gs, at, "G010", "`" + o.text + "` cannot be chained; add parentheses")
+    at.p += 1
+    let b = &self.expr(gs, &at, l + 1)?
+    &self.binary(gs, &at, lv, l, Expr(pos: o.pos, kind: ast.Bin(op: o.text, sides: [a, b])))
+
+  fn prefix(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+    let pos = here(gs, at)
+    var op = ""
+    if eat(gs, &at, "-"):
+      op = "neg"
+    else if eat(gs, &at, "~"):
+      op = "~"
+    else if eat(gs, &at, "&"):
+      op = "&"
+    if op != "":
+      return Expr(pos: pos, kind: ast.Un(op: op, of: [&self.prefix(gs, &at)?]))
+    if self.expands and is_kind(gs, at, reader.ID) and kind_at(gs, at, 1, reader.PARENS):
+      let n = gs[at.i].kids[at.p]
+      if self.macros.has(n.text):
+        let b = &self.expand(n, gs[at.i].kids[at.p + 1].kids)?
+        let body = &self.stmts(b.kids)?
+        self.depth -= 1
+        at.p += 2
+        return &self.postfix(gs, &at, Expr(pos: n.pos, kind: ast.Do(body: body)))
+    let e = &self.primary(gs, &at)?
+    &self.postfix(gs, &at, e)
+
+  # Calls, indexes, members and `?` after `a`
+  fn postfix(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:
+    if not more(at):
+      return a
+    let t = gs[at.i].kids[at.p]
+    let pos = a.pos
+    if t.kind == reader.PARENS:
+      at.p += 1
+      let args = &self.args(t.kids)?
+      return &self.postfix(gs, &at, Expr(pos: pos, kind: ast.Call(of: [a], args: args)))
+    if t.kind == reader.BRACKETS:
+      if t.kids.len() != 1:
+        return wrong(gs, at, "G007", "an index is one expression")
+      at.p += 1
+      let i = &self.expr_of(t.kids, 0)?
+      return &self.postfix(gs, &at, Expr(pos: pos, kind: ast.Index(sides: [a, i])))
+    if t.kind == reader.ANGLES:
+      let ts = &self.ty_args(gs, &at)?
+      return &self.postfix(gs, &at, Expr(pos: pos, kind: ast.Inst(of: [a], types: ts)))
+    if eat(gs, &at, "?"):
+      return &self.postfix(gs, &at, Expr(pos: pos, kind: ast.Try(of: [a])))
+    if eat(gs, &at, "."):
+      if not is_kind(gs, at, reader.ID):
+        return wrong(gs, at, "G012", "expected a member name")
+      let member = gs[at.i].kids[at.p].text
+      at.p += 1
+      return &self.postfix(gs, &at, Expr(pos: pos, kind: ast.Member(of: [a], name: member)))
+    a
+
+  fn args(self: inout Self, gs: [Node], out: cap Expansion) -> [ast.Arg] | Error:
+    var out_: [ast.Arg] = []
+    for i in 0..gs.len():
+      var at = at_group(gs, i)
+      var label = ""
+      if is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":"):
+        label = gs[i].kids[0].text
+        at.p = 2
+      &out_.push(ast.Arg(label: label, value: &self.expr(gs, &at, 0)?))
+      done(gs, at)?
+    out_
+
+  fn primary(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+    if not more(at):
+      return wrong(gs, at, "G002", "expected an expression")
+    let t = gs[at.i].kids[at.p]
+    if t.is_op("$"):
+      return wrong(gs, at, "G009", "`$` only works inside `quote:`")
+    if t.is_op("!"):
+      return wrong(gs, at, "G002", "write `not` instead of `!`")
+    if t.kind == reader.OP or t.kind == reader.DIR or t.kind > reader.BRACKETS:
+      return wrong(gs, at, "G002", "expected an expression")
+    at.p += 1
+    if t.kind == reader.ID:
+      return &self.word(gs, &at, t)
+    if t.kind == reader.PARENS and t.kids.len() == 1:
+      return &self.expr_of(t.kids, 0)
+    if t.kind == reader.PARENS and t.kids.len() > 1:
+      return reader.fail("G002", t.pos, "there are no tuples")
+    if t.kind == reader.BRACKETS:
+      var items: [Expr] = []
+      for i in 0..t.kids.len():
+        &items.push(&self.expr_of(t.kids, i)?)
+      return Expr(pos: t.pos, kind: ast.ListOf(items: items))
+    literal(t, "")
+
+  # A name, or an expression that starts with a reserved word. The cursor is behind the word.
+  fn word(self: inout Self, gs: [Node], at: inout At, t: Node, out: cap Expansion) -> Expr | Error:
+    if not is_reserved(t.text):
+      return Expr(pos: t.pos, kind: Name(s: t.text, mark: t.mark, pos: t.pos))
+    Expr(pos: t.pos, kind: match t.text:
+      "true" -> true
+      "false" -> false
+      "if" -> &self.if_else(gs, &at)?
+      "match":
+        let e = &self.expr(gs, &at, 0)?
+        block(gs, &at)?
+        ast.Match(of: [e], arms: &self.arms(gs[at.i].kids[at.p - 1].kids)?)
+      "fn":
+        let ps = &self.params(gs, &at)?
+        let ret = &self.result(gs, &at)?
+        let body = &self.body(gs, &at)?
+        ast.Lambda(fun: [Fun(name: Name(s: "fn", pos: t.pos), params: ps, ret: ret, body: body)])
+      "comptime":
+        if is_kind(gs, at, reader.PARENS):
+          let a = gs[at.i].kids[at.p]
+          at.p += 1
+          if a.kids.len() != 1:
+            return reader.fail("G002", a.pos, "`comptime(...)` takes one expression")
+          let id = out.mark()
+          ast.Comptime(id: id, of: [&self.expr_of(a.kids, 0)?])
+        else:
+          let body = &self.body(gs, &at)?
+          ast.Comptime(id: out.mark(), of: [Expr(pos: t.pos, kind: ast.Do(body: body))])
+      "quote":
+        block(gs, &at)?
+        let b = Node(kind: reader.BLOCK, pos: t.pos, kids: gs[at.i].kids[at.p - 1].kids)
+        var holes: [ast.Hole] = []
+        if self.expands:
+          &self.holes(b.kids, &holes)?
+        ast.Quote(tree: [b], holes: holes)
+      _:
+        at.p -= 1
+        return wrong(gs, at, "G002", "expected an expression, found `" + t.text + "`")
+    )
+
+  # Parses the `$` expressions of a quote. `hole_at` finds them again in the same order.
+  fn holes(self: inout Self, ns: [Node], into: inout [ast.Hole], out: cap Expansion) -> () | Error:
+    var i = 0
+    while i < ns.len():
+      if not ns[i].is_op("$"):
+        &self.holes(ns[i].kids, &into)?
+        i += 1
+        continue
+      match hole_at(ns, i):
+        None:
+          return reader.fail("G009", ns[i].pos, "write `$name`, `$(expression)` or `$..list`")
+        h: HoleAt:
+          let v = ns[i + h.used - 1]
+          if v.kind == reader.ID:
+            if is_reserved(v.text):
+              return reader.fail("G011", v.pos, "`" + v.text + "` is a reserved word")
+            &into.push(ast.Hole(many: h.many, value: Expr(pos: v.pos, kind: Name(s: v.text, mark: v.mark, pos: v.pos))))
+          else:
+            if v.kids.len() != 1:
+              return reader.fail("G002", v.pos, "`$(...)` takes one expression")
+            &into.push(ast.Hole(many: h.many, value: &self.expr_of(v.kids, 0)?))
+          i += h.used
+    ()
+
+  # After `if`. An `else` in the next group belongs to it, and moves the cursor there.
+  fn if_else(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.If | Error:
+    let cond = &self.expr(gs, &at, 0)?
+    let body = &self.body(gs, &at)?
+    var other: [Expr] = []
+    if at.joins and not more(at) and at.i + 1 < gs.len():
+      var q = At(i: at.i + 1, end: gs[at.i + 1].kids.len(), joins: true)
+      if eat(gs, &q, "else"):
+        let pos = here(gs, q)
+        if eat(gs, &q, "if"):
+          other = [Expr(pos: pos, kind: &self.if_else(gs, &q)?)]
+        else:
+          other = [Expr(pos: pos, kind: ast.Do(body: &self.body(gs, &q)?))]
+        done(gs, q)?
+        at = q
+    ast.If(cond: [cond], body: body, other: other)
+
+  # ---- match arms
+
+  fn arms(self: inout Self, gs: [Node], out: cap Expansion) -> [ast.Arm] | Error:
+    var as_: [ast.Arm] = []
+    var i = 0
+    while i < gs.len():
+      var at = At(i: i, end: gs[i].kids.len(), joins: true)
+      &as_.push(&self.arm(gs, &at)?)
+      i = at.i + 1
+    as_
+
+  fn arm(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Arm | Error:
+    let g = gs[at.i]
+    let last = g.kids.len() - 1
+    var arrow = 0
+    while arrow <= last and not g.kids[arrow].is_op("->"):
+      arrow += 1
+    if arrow > last and g.kids[last].kind != reader.BLOCK:
+      return reader.fail("G004", g.pos, "an arm is `pattern -> value`, or `pattern:` and a block")
+    var head = At(i: at.i, end: min(arrow, last))
+    if arrow <= last:
+      head.end = arrow
+    let pat = &self.pattern(gs, &head)?
+    var guard: Expr | None = None
+    if eat(gs, &head, "if"):
+      guard = &self.expr(gs, &head, 0)?
+    done(gs, head)?
+    if arrow <= last:
+      at.p = arrow + 1
+      let e = &self.expr(gs, &at, 0)?
+      done(gs, at)?
+      return ast.Arm(pos: g.pos, pat: pat, guard: guard, body: e, block: false)
+    at.p = last
+    let body = &self.body(gs, &at)?
+    done(gs, at)?
+    ast.Arm(pos: g.pos, pat: pat, guard: guard, body: Expr(pos: g.pos, kind: ast.Do(body: body)), block: true)
+
+  fn pattern(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Pat | Error:
+    if eat(gs, &at, "_"):
+      return ast.Pat(kind: ())
+    match lit(gs, &at):
+      None -> ()
+      l: Expr:
+        var ls = [l]
+        while eat(gs, &at, "|"):
+          match lit(gs, &at):
+            None:
+              return wrong(gs, at, "G004", "expected a literal")
+            l: Expr:
+              &ls.push(l)
+        return ast.Pat(kind: ast.Lits(items: ls))
+    if is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":"):
+      let n = name(gs, &at)?
+      at.p += 1
+      if eat(gs, &at, "_"):
+        return ast.Pat(kind: ast.Bind(name: n, ty: None))
+      return ast.Pat(kind: ast.Bind(name: n, ty: &self.ty(gs, &at)?))
+    if more(at):
+      let t = gs[at.i].kids[at.p]
+      let word = t.kind == reader.ID and is_reserved(t.text) and t.text != "cap" and t.text != "fn"
+      if not word and t.kind != reader.OP and t.kind != reader.DIR and t.kind != reader.BRACES:
+        return ast.Pat(kind: ast.Is(ty: &self.ty(gs, &at)?))
+    wrong(gs, at, "G004", "expected a pattern")
+
+# A number, string, character or `()`
+fn literal(t: Node, sign: Str) -> Expr:
+  Expr(pos: t.pos, kind: match t.kind:
+    1 -> ast.Num(text: sign + t.text)
+    2 -> ast.Text(text: t.text)
+    3 -> ast.Chr(text: t.text)
+    _ -> ()
+  )
+
+# A literal in a pattern
+fn lit(gs: [Node], at: inout At) -> Expr | None:
+  if not more(at):
+    return None
+  let t = gs[at.i].kids[at.p]
+  if t.is_op("-") and kind_at(gs, at, 1, reader.NUM):
+    let n = gs[at.i].kids[at.p + 1]
+    at.p += 2
+    var e = literal(n, "-")
+    e.pos = t.pos
+    return e
+  let word = t.kind == reader.ID and (t.text == "true" or t.text == "false")
+  if not word and t.kind != reader.NUM and t.kind != reader.STR and t.kind != reader.CHAR:
+    return None
+  at.p += 1
+  if word:
+    return Expr(pos: t.pos, kind: t.text == "true")
+  literal(t, "")
+
+# One line for the test suites: the tree, or the error code and position.
+fn outcome(layer: Str, src: Str) -> Str:
+  match tree_text(layer, src):
+    s: Str -> "tree " + s
+    e: Error -> "error " + e.code + " " + str(e.pos.line) + ":" + str(e.pos.col)
+
+fn tree_text(layer: Str, src: Str) -> Str | Error:
+  let top = reader.read(src, 0)?
+  if layer == "reader":
+    return top.show()
+  ast.form("file", parse_plain(top)?.map(ast.show_item))

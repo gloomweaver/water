@@ -1,0 +1,576 @@
+# Section 1 of docs/syntax.md: text to a tree of atoms, groups, brackets and blocks.
+
+# `col` counts characters from 1.
+struct Pos:
+  file: Int = 0
+  line: Int = 0
+  col: Int = 0
+
+struct Error:
+  code: Str
+  pos: Pos
+  msg: Str
+
+# A short `if` with a value. Both sides are computed.
+fn either<T>(c: Bool, yes: T, no: T) -> T:
+  if c:
+    return yes
+  no
+
+fn fail(code: Str, pos: Pos, msg: Str) -> Error:
+  Error(code: code, pos: pos, msg: msg)
+
+# Kinds of nodes. The runtime knows these numbers, because running macros get and send trees.
+const ID = 0
+const NUM = 1
+const STR = 2
+const CHAR = 3
+const OP = 4
+const DIR = 5
+const PARENS = 6
+const BRACKETS = 7
+const BRACES = 8
+const ANGLES = 9
+const BLOCK = 10
+const GROUP = 11
+const TOP = 12
+
+# Atoms have a text, and the others have kids. `mark` is for hygiene: 0 for source text, otherwise the macro expansion that
+# introduced the node.
+struct Node:
+  kind: Int
+  pos: Pos
+  text: Str = ""
+  kids: [Node] = []
+  mark: Int = 0
+
+  fn is_atom(self) -> Bool:
+    self.kind <= DIR
+  fn is_op(self, text: Str) -> Bool:
+    self.kind == OP and self.text == text
+  fn show(self) -> Str:
+    var out = ""
+    self.add_to(&out)
+    out
+  fn add_to(self, out: inout Str):
+    if self.is_atom():
+      out += self.text
+      return ()
+    out += "(" + match self.kind:
+      6 -> "parens"
+      7 -> "brackets"
+      8 -> "braces"
+      9 -> "angles"
+      10 -> "block"
+      11 -> "group"
+      _ -> "top"
+    for k in self.kids:
+      out += " "
+      k.add_to(&out)
+    out += ")"
+
+# What the reader saw, in the order of the text, for the formatter.
+type Event = Atom | Open | Close | Comment | BlockStart | Mark
+struct Atom:
+  kind: Int
+  text: Str
+struct Open:
+  kind: Int
+struct Close:
+  kind: Int
+struct Comment:
+  text: Str
+struct BlockStart:
+  col: Int
+# `,`, `:` before a block, `group`, `end group` or `end block`
+struct Mark:
+  what: Str
+
+struct Seen:
+  pos: Pos
+  event: Event
+
+struct Reading:
+  top: Node
+  log: [Seen]
+
+fn read(text: Str, file: Int) -> Node | Error:
+  run(text, file, false)?.top
+
+# The tree, and everything that the reader saw.
+fn read_events(text: Str, file: Int) -> Reading | Error:
+  run(text, file, true)
+
+fn run(text: Str, file: Int, logs: Bool) -> Reading | Error:
+  var r = Reader(s: text, file: file, ascii: is_ascii(text), logs: logs)
+  var kids: [Node] = []
+  if &r.next_line()?:
+    if r.indent != 1:
+      return fail("R006", r.pos(), "the first line must not be indented")
+    kids = &r.lines(1, [], false)?
+  Reading(top: Node(kind: TOP, pos: Pos(file: file, line: 1, col: 1), kids: kids), log: r.log)
+
+fn is_ascii(s: Str) -> Bool:
+  for i in 0..s.len():
+    if s[i] >= 128:
+      return false
+  true
+
+fn id_start(c: U8) -> Bool:
+  c >= 97 and c <= 122 or c >= 65 and c <= 90 or c == 95
+
+fn id_char(c: U8) -> Bool:
+  id_start(c) or is_digit(c)
+
+fn is_digit(c: U8) -> Bool:
+  c >= 48 and c <= 57
+
+fn is_hex(c: U8) -> Bool:
+  is_digit(c) or c >= 97 and c <= 102 or c >= 65 and c <= 70
+
+fn is_octal(c: U8) -> Bool:
+  c >= 48 and c <= 55
+
+fn is_binary(c: U8) -> Bool:
+  c == 48 or c == 49
+
+# `)`, `]` or `}`
+fn closes(c: U8) -> Bool:
+  c == 41 or c == 93 or c == 125
+
+# The number of bytes of the operator at `i`, or 0. The longest one wins.
+fn operator(s: Str, i: Int) -> Int:
+  let left = s.len() - i
+  if left >= 3:
+    match s[i..i + 3]:
+      "<<=" | ">>=" | "..=":
+        return 3
+      _ -> ()
+  if left >= 2:
+    match s[i..i + 2]:
+      "->" | "==" | "!=" | "<=" | ">=" | "<<" | ">>" | ".." | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=":
+        return 2
+      _ -> ()
+  if left >= 1 and "+-*/%=<>!&|^~.?$:".contains(s[i..i + 1]):
+    return 1
+  0
+
+# `i` is the position in the text, and `start` the beginning of the current line. `indent` is the column of the first token on
+# that line.
+struct Reader:
+  s: Str
+  file: Int
+  ascii: Bool
+  logs: Bool
+  i: Int = 0
+  line: Int = 1
+  start: Int = 0
+  indent: Int = 0
+  log: [Seen] = []
+
+  fn pos(self) -> Pos:
+    self.pos_at(self.i)
+  fn pos_at(self, at: Int) -> Pos:
+    var col = at - self.start + 1
+    if not self.ascii:
+      for k in self.start..at:
+        if self.s[k] >= 128 and self.s[k] < 192:
+          col -= 1
+    Pos(file: self.file, line: self.line, col: col)
+  fn saw(self: inout Self, pos: Pos, e: Event):
+    if self.logs:
+      &self.log.push(Seen(pos: pos, event: e))
+  # The byte at offset `k`. 1 stands for the end of the text; it is never valid source.
+  fn at(self, k: Int) -> U8:
+    if self.i + k < self.s.len():
+      return self.s[self.i + k]
+    1
+  fn eof(self) -> Bool:
+    self.i >= self.s.len()
+  # At the end of a line, or of the text.
+  fn eol(self) -> Bool:
+    if self.i >= self.s.len():
+      return true
+    let c = self.s[self.i]
+    c == 10 or c == 13 and self.at(1) == 10
+  # NUL, a carriage return, or a byte order mark
+  fn bad(self) -> Bool:
+    let c = self.at(0)
+    c == 0 or c == 13 or c == 239 and self.at(1) == 187 and self.at(2) == 191
+  fn at_closer(self) -> Bool:
+    closes(self.at(0))
+  # The whole character here, for messages
+  fn char(self) -> Str:
+    var end = self.i + 1
+    while end < self.s.len() and self.s[end] >= 128 and self.s[end] < 192:
+      end += 1
+    self.s[self.i..end]
+
+  fn skip_space(self: inout Self) -> () | Error:
+    while self.at(0) == 32 or self.at(0) == 9:
+      self.i += 1
+    if self.at(0) == 35 and not id_start(self.at(1)):
+      let from = self.i
+      while not self.eol():
+        if self.bad():
+          return fail("R001", self.pos(), "character not allowed in a comment")
+        self.i += 1
+      let pos = self.pos_at(from)
+      let text = self.s[from..self.i]
+      &self.saw(pos, Comment(text: text))
+    ()
+
+  # Moves to the next line that holds a token. False at the end of the file.
+  fn next_line(self: inout Self) -> Bool | Error:
+    while true:
+      &self.skip_space()?
+      if not self.eol():
+        var tab = -1
+        for k in self.start..self.i:
+          let c = self.s[k]
+          if c == 9 and tab < 0:
+            tab = k
+          else if c != 9 and c != 32:
+            tab = -1
+            break
+        if tab >= 0:
+          return fail("R002", self.pos_at(tab), "indent with spaces, not tabs")
+        self.indent = self.pos().col
+        return true
+      if self.eof():
+        return false
+      self.i += either(self.at(0) == 13, 2, 1)
+      self.line += 1
+      self.start = self.i
+    false
+
+  # Line groups that start in the column `col`. `outer` holds the columns of the blocks around them, and `inside` is set within
+  # brackets.
+  fn lines(self: inout Self, col: Int, outer: [Int], inside: Bool) -> [Node] | Error:
+    let start = self.pos()
+    &self.saw(start, BlockStart(col: col))
+    var open = outer
+    &open.push(col)
+    var out: [Node] = []
+    while true:
+      let closer = &self.line_group(&out, col, open, inside)?
+      if closer or self.eof() or inside and self.at_closer():
+        break
+      if self.indent < col:
+        if not inside and not outer.contains(self.indent):
+          return fail("R007", self.pos(), "this indentation matches no open block")
+        break
+      if self.indent > col:
+        return fail("R006", self.pos(), "unexpected indent")
+    &self.saw(start, Mark(what: "end block"))
+    out
+
+  # Adds one group to `out`. True if a closing bracket ended it.
+  fn line_group(self: inout Self, out: inout [Node], col: Int, open: [Int], inside: Bool) -> Bool | Error:
+    let pos = self.pos()
+    let base = self.indent
+    var closer = false
+    &self.saw(pos, Mark(what: "group"))
+    var nodes: [Node] = []
+    while true:
+      &self.skip_space()?
+      if self.eol():
+        let more = &self.next_line()?
+        if not more or self.indent <= col:
+          break
+        if inside and self.at_closer():
+          closer = true
+          break
+        if operator(self.s, self.i) == 0:
+          return fail("R006", self.pos(), "unexpected indent; a continuation line starts with an operator")
+      if inside and self.at_closer():
+        closer = true
+        break
+      if self.at(0) == 44:
+        return fail("R011", self.pos(), "a comma is only allowed inside brackets")
+      if &self.term(&nodes, base, open, inside)?:
+        closer = inside and self.at_closer()
+        break
+    &self.saw(pos, Mark(what: "end group"))
+    &out.push(Node(kind: GROUP, pos: pos, kids: nodes))
+    closer
+
+  # Reads one node into `nodes`. True when it was a block, which ends the group.
+  fn term(self: inout Self, nodes: inout [Node], base: Int, open: [Int], inside: Bool) -> Bool | Error:
+    let c = self.at(0)
+    let pos = self.pos()
+    if self.bad():
+      return fail("R001", pos, "character not allowed here")
+    if id_start(c):
+      let w = &self.word()
+      &self.atom(&nodes, ID, pos, w)
+      return false
+    if is_digit(c):
+      let from = self.i
+      &self.number()?
+      let text = self.s[from..self.i]
+      &self.atom(&nodes, NUM, pos, text)
+      return false
+    match c:
+      40:
+        &nodes.push(&self.bracket(PARENS, 41)?)
+        return false
+      91:
+        &nodes.push(&self.bracket(BRACKETS, 93)?)
+        return false
+      123:
+        &nodes.push(&self.bracket(BRACES, 125)?)
+        return false
+      41 | 93 | 125:
+        return fail("R010", pos, "`" + self.char() + "` closes nothing")
+      64 | 59 | 96 | 92:
+        return fail("R015", pos, "`" + self.char() + "` is reserved")
+      34 | 39:
+        let from = self.i
+        &self.quoted(c)?
+        let text = self.s[from..self.i]
+        &self.atom(&nodes, either(c == 34, STR, CHAR), pos, text)
+        return false
+      35:
+        self.i += 1
+        let w = &self.word()
+        &self.atom(&nodes, DIR, pos, "#" + w)
+        return false
+      _ -> ()
+    if c == 60 and self.i > 0 and nodes.len() > 0 and nodes[nodes.len() - 1].kind == ID and id_char(self.s[self.i - 1]):
+      let next = self.at(1)
+      if id_start(next) or next == 40 or next == 91 or next == 36:
+        &nodes.push(&self.bracket(ANGLES, 62)?)
+        return false
+    let n = operator(self.s, self.i)
+    if n == 0:
+      return fail("R001", pos, "character '" + self.char() + "' is not allowed here")
+    let op = self.s[self.i..self.i + n]
+    self.i += n
+    if op == ":":
+      let k = self.log.len()
+      &self.skip_space()?
+      if self.eol():
+        if self.logs:
+          # Before a comment on the same line
+          let comment = self.log[k..self.log.len()]
+          while self.log.len() > k:
+            &self.log.pop()
+          &self.log.push(Seen(pos: pos, event: Mark(what: ":")))
+          for s in comment:
+            &self.log.push(s)
+        let more = &self.next_line()?
+        if not more or self.indent <= base or inside and self.at_closer():
+          return fail("R008", pos, "`:` at the end of a line needs an indented block below it")
+        let col = self.indent
+        let kids = &self.lines(col, open, inside)?
+        &nodes.push(Node(kind: BLOCK, pos: pos, kids: kids))
+        return true
+    &self.atom(&nodes, OP, pos, op)
+    false
+  fn atom(self: inout Self, nodes: inout [Node], kind: Int, pos: Pos, text: Str):
+    if self.logs:
+      &self.log.push(Seen(pos: pos, event: Atom(kind: kind, text: text)))
+    &nodes.push(Node(kind: kind, pos: pos, text: text))
+
+  fn bracket(self: inout Self, kind: Int, closer: U8) -> Node | Error:
+    let pos = self.pos()
+    let angle = kind == ANGLES
+    let why = if angle:
+      "`<` after a name opens type arguments, which must close on this line; for a comparison, put spaces around `<`"
+    else:
+      "this bracket is never closed"
+    let unclosed = fail("R009", pos, why)
+    self.i += 1
+    &self.saw(pos, Open(kind: kind))
+    var groups: [Node] = []
+    var nodes: [Node] = []
+    var gpos = pos
+    var base = 0
+    var ended = false
+    while true:
+      &self.skip_space()?
+      if self.eol():
+        if angle or not &self.next_line()?:
+          return unclosed
+      let c = self.at(0)
+      if c == closer:
+        let at = self.pos()
+        if nodes.len() > 0:
+          &self.saw(at, Mark(what: "end group"))
+          &groups.push(Node(kind: GROUP, pos: gpos, kids: nodes))
+        &self.saw(at, Close(kind: kind))
+        self.i += 1
+        break
+      if c == 44:
+        let at = self.pos()
+        if nodes.is_empty():
+          return fail("R012", at, "nothing before this comma")
+        &groups.push(Node(kind: GROUP, pos: gpos, kids: replace(&nodes, [])))
+        &self.saw(at, Mark(what: "end group"))
+        &self.saw(at, Mark(what: ","))
+        ended = false
+        self.i += 1
+        continue
+      if closes(c):
+        if angle:
+          return unclosed
+        return fail("R010", self.pos(), "expected `" + str(Char(closer)) + "`, found `" + str(Char(c)) + "`")
+      if ended:
+        return fail("R013", self.pos(), "after a block inside brackets, only `,` or the closing bracket may follow")
+      if nodes.is_empty():
+        gpos = self.pos()
+        base = self.indent
+        &self.saw(gpos, Mark(what: "group"))
+      if angle and c == 58:
+        let back = self.i
+        self.i += 1
+        &self.skip_space()?
+        if self.eol():
+          return unclosed
+        self.i = back
+      ended = &self.term(&nodes, base, [], true)?
+    Node(kind: kind, pos: pos, kids: groups)
+
+  fn word(self: inout Self) -> Str:
+    let from = self.i
+    while id_char(self.at(0)):
+      self.i += 1
+    self.s[from..self.i]
+
+  # Digits with single separators between them. False if there are none.
+  fn digits(self: inout Self, ok: fn(U8) -> Bool) -> Bool:
+    if not ok(self.at(0)):
+      return false
+    while true:
+      while ok(self.at(0)):
+        self.i += 1
+      if self.at(0) != 95 or not ok(self.at(1)):
+        break
+      self.i += 1
+    true
+
+  fn number(self: inout Self) -> () | Error:
+    let bad = fail("R005", self.pos(), "malformed number")
+    let next = self.at(1)
+    if self.at(0) == 48 and (next == 120 or next == 111 or next == 98):
+      self.i += 2
+      let fine = match next:
+        120 -> &self.digits(is_hex)
+        111 -> &self.digits(is_octal)
+        _ -> &self.digits(is_binary)
+      if not fine:
+        return bad
+    else:
+      if self.at(0) == 48:
+        self.i += 1
+      else:
+        &self.digits(is_digit)
+      if self.at(0) == 46 and is_digit(self.at(1)):
+        self.i += 1
+        &self.digits(is_digit)
+      if self.at(0) == 101 or self.at(0) == 69:
+        self.i += either(self.at(1) == 43 or self.at(1) == 45, 2, 1)
+        if not &self.digits(is_digit):
+          return bad
+    if id_char(self.at(0)):
+      return bad
+    ()
+
+  fn quoted(self: inout Self, quote_: U8) -> () | Error:
+    let pos = self.pos()
+    if self.at(0) == 34 and self.at(1) == 34 and self.at(2) == 34:
+      return fail("R015", pos, "`\"\"\"` is reserved")
+    self.i += 1
+    var n = 0
+    while self.at(0) != quote_:
+      if self.eol():
+        return fail("R003", pos, "this literal does not end on its line")
+      if self.bad():
+        return fail("R001", self.pos(), "character not allowed here")
+      let c = self.at(0)
+      if c == 92:
+        let k = self.escape()
+        if k == 0:
+          return fail("R004", self.pos(), "invalid escape")
+        self.i += k
+      else:
+        self.i += 1
+      # The first byte of each character counts.
+      if c < 128 or c >= 192:
+        n += 1
+    self.i += 1
+    if quote_ == 39 and n != 1:
+      return fail("R014", pos, "a character literal holds exactly one character")
+    ()
+
+  # The length of the escape here, or 0 if it is not valid.
+  fn escape(self) -> Int:
+    match self.at(1):
+      110 | 114 | 116 | 48 | 92 | 34 | 39 -> 2
+      120:
+        if is_octal(self.at(2)) and is_hex(self.at(3)):
+          return 4
+        0
+      117:
+        if self.at(2) != 123:
+          return 0
+        var k = 3
+        while is_hex(self.at(k)):
+          k += 1
+        if k == 3 or k > 9 or self.at(k) != 125:
+          return 0
+        let c = hex(self.s[self.i + 3..self.i + k])
+        if c > 0x10ffff or c >= 0xd800 and c < 0xe000:
+          return 0
+        k + 1
+      _ -> 0
+
+# The value of hexadecimal digits.
+fn hex(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    let c = Int(s[i])
+    n = n * 16 + if c >= 97:
+      c - 87
+    else if c >= 65:
+      c - 55
+    else:
+      c - 48
+  n
+
+# The value of a string or character literal.
+fn unescape(lit: Str) -> Str:
+  let s = lit[1..lit.len() - 1]
+  var out = ""
+  var from = 0
+  var i = 0
+  while i < s.len():
+    if s[i] != 92:
+      i += 1
+      continue
+    out += s[from..i]
+    let c = s[i + 1]
+    i += 2
+    match c:
+      110:
+        out += "\n"
+      114:
+        out += "\r"
+      116:
+        out += "\t"
+      48:
+        out += "\0"
+      120:
+        out += str(Char(hex(s[i..i + 2])))
+        i += 2
+      117:
+        var end = i
+        while s[end] != 125:
+          end += 1
+        out += str(Char(hex(s[i + 1..end])))
+        i = end + 1
+      _:
+        out += s[i - 1..i]
+    from = i
+  out + s[from..s.len()]

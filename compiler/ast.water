@@ -1,0 +1,402 @@
+# The core grammar's tree, and the notation from section 3 of docs/syntax.md.
+#
+# Water stores a struct in place, so a part that can hold the whole again sits in a list. The names in the plural hold any
+# number, and `of`, `sides`, `ret` and `other` say how many next to them.
+import reader
+
+type Pos = reader.Pos
+type Node = reader.Node
+
+# How a parameter is passed. UNSAID stands for a `let` that nobody wrote.
+const UNSAID = 0
+const LET = 1
+const INOUT = 2
+const SINK = 3
+
+# `mark` is the hygiene mark.
+struct Name:
+  s: Str
+  mark: Int = 0
+  pos: Pos = Pos()
+
+struct Ty:
+  kind: Path | Number | TyMacro | CapOf | Slice | FnType | Union | ()
+struct Path:
+  pos: Pos
+  name: Str
+  args: [Ty] = []
+  mark: Int = 0
+struct Number:
+  text: Str
+# A macro call: the name and its parentheses.
+struct TyMacro:
+  name: Name
+  args: Node
+struct CapOf:
+  path: Path
+struct Slice:
+  of: [Ty]  # one
+struct FnType:
+  params: [ParamType]
+  ret: [Ty]  # one
+struct ParamType:
+  mode: Int
+  ty: Ty
+struct Union:
+  members: [Ty]
+
+# `ty` is None for a bare `self`.
+struct Param:
+  name: Name
+  mode: Int = UNSAID
+  ty: Ty | None = None
+struct Fun:
+  name: Name
+  generics: [Name] = []
+  params: [Param] = []
+  ret: Ty = Ty(kind: ())
+  body: [Stmt] = []
+
+struct Item:
+  kind: Import | Fun | StructDecl | CapDecl | Bundle | Alias | Const | MacroDecl | Test | MacroUse
+# `c` marks `#import`, whose path is a string literal.
+struct Import:
+  pos: Pos
+  path: Str
+  alias: Name | None
+  c: Bool
+struct StructDecl:
+  name: Name
+  generics: [Name]
+  members: [Field | Fun]
+struct Field:
+  name: Name
+  ty: Ty
+  default: Expr | None = None
+# The functions of a capability have empty bodies.
+struct CapDecl:
+  name: Name
+  generics: [Name]
+  funs: [Fun]
+# `cap Service = Clock + Log`: a name for several capabilities.
+struct Bundle:
+  name: Name
+  members: [Name]
+struct Alias:
+  name: Name
+  generics: [Name]
+  ty: Ty
+struct Const:
+  name: Name
+  ty: Ty | None
+  value: Expr
+struct MacroDecl:
+  name: Name
+  params: [Name]
+  body: [Stmt]
+struct Test:
+  pos: Pos
+  name: Str
+  params: [Param]
+  body: [Stmt]
+struct MacroUse:
+  call: Node
+
+struct Stmt:
+  pos: Pos
+  kind: Let | Assign | Return | Jump | While | For | Arena | With | WithValue | MacroUse | Expr
+struct Let:
+  changes: Bool  # `var`
+  name: Name
+  ty: Ty | None
+  value: Expr
+# `op` is `=`, or an operator followed by `=`.
+struct Assign:
+  op: Str
+  target: Expr
+  value: Expr
+struct Return:
+  value: Expr | None
+# `break` or `continue`
+struct Jump:
+  out: Bool
+struct While:
+  cond: Expr
+  body: [Stmt]
+struct For:
+  name: Name
+  items: Expr
+  body: [Stmt]
+struct Arena:
+  name: Name
+  body: [Stmt]
+struct With:
+  name: Name
+  of: Path
+  funs: [Fun]
+# `with name: Cap = value`
+struct WithValue:
+  name: Name
+  of: Path
+  value: Expr
+
+struct Expr:
+  pos: Pos
+  kind: Name | Num | Text | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | If | Match | Lambda | Quote | Comptime | Do
+# These three hold literals as they stand in the source.
+struct Num:
+  text: Str
+struct Text:
+  text: Str
+struct Chr:
+  text: Str
+struct ListOf:
+  items: [Expr]
+struct Bin:
+  op: Str
+  sides: [Expr]  # two
+# `op` is `not`, `neg`, `~` or `&`.
+struct Un:
+  op: Str
+  of: [Expr]  # one
+struct Member:
+  of: [Expr]  # one
+  name: Str
+struct Call:
+  of: [Expr]  # one
+  args: [Arg]
+struct Arg:
+  label: Str = ""
+  value: Expr
+struct Index:
+  sides: [Expr]  # two
+struct Inst:
+  of: [Expr]  # one
+  types: [Ty]
+struct Try:
+  of: [Expr]  # one
+struct If:
+  cond: [Expr]  # one
+  body: [Stmt]
+  other: [Expr]  # none, a `Do`, or another `If`
+struct Match:
+  of: [Expr]  # one
+  arms: [Arm]
+struct Lambda:
+  fun: [Fun]  # one
+# The quoted tree, and the `$` expressions in it in reading order.
+struct Quote:
+  tree: [Node]  # one
+  holes: [Hole]
+# `many` marks `$..`.
+struct Hole:
+  many: Bool
+  value: Expr
+# `id` is unique to this place in the program.
+struct Comptime:
+  id: Int
+  of: [Expr]  # one
+# A block used as a value.
+struct Do:
+  body: [Stmt]
+
+# `block` marks an arm without `->`, whose body is a `Do`.
+struct Arm:
+  pos: Pos
+  pat: Pat
+  guard: Expr | None
+  body: Expr
+  block: Bool
+# `()` is `_`, which fits anything.
+struct Pat:
+  kind: Lits | Bind | Is | ()
+struct Lits:
+  items: [Expr]
+struct Bind:
+  name: Name
+  ty: Ty | None
+struct Is:
+  ty: Ty
+
+# ------------------------------------------------------------- test notation
+
+# Empty parts are left out.
+fn form(head: Str, parts: [Str]) -> Str:
+  var out = "(" + head
+  for p in parts:
+    if p != "":
+      out += " " + p
+  out + ")"
+
+fn names(ns: [Name]) -> Str:
+  if ns.is_empty():
+    return ""
+  form("generics", ns.map(fn(n: Name) -> Str:
+    n.s
+  ))
+
+fn show_block(b: [Stmt]) -> Str:
+  form("do", b.map(show_stmt))
+
+fn show_types(ts: [Ty]) -> [Str]:
+  ts.map(show_ty)
+
+fn show_exprs(es: [Expr]) -> [Str]:
+  es.map(show_expr)
+
+# `head` and then `rest`
+fn with_first(first: Str, rest: [Str]) -> [Str]:
+  var out = [first]
+  for r in rest:
+    &out.push(r)
+  out
+
+fn show_ty(t: Ty) -> Str:
+  match t.kind:
+    p: Path -> show_path(p)
+    n: Number -> n.text
+    m: TyMacro -> "(typecall " + m.name.s + " " + m.args.show() + ")"
+    c: CapOf -> form("cap", [show_path(c.path)])
+    s: Slice -> form("slice", show_types(s.of))
+    () -> "()"
+    f: FnType:
+      let ps = f.params.map(fn(p: ParamType) -> Str:
+        moded(p.mode, p.ty)
+      )
+      "(fntype (" + ps.join(" ") + ") " + show_ty(f.ret[0]) + ")"
+    u: Union -> form("union", show_types(u.members))
+
+fn show_path(p: Path) -> Str:
+  if p.args.is_empty():
+    return p.name
+  form("inst", with_first(p.name, show_types(p.args)))
+
+fn moded(mode: Int, t: Ty) -> Str:
+  match mode:
+    1 -> form("let", [show_ty(t)])
+    2 -> form("inout", [show_ty(t)])
+    3 -> form("sink", [show_ty(t)])
+    _ -> show_ty(t)
+
+fn show_params(ps: [Param]) -> Str:
+  form("params", ps.map(fn(p: Param) -> Str:
+    match p.ty:
+      None -> "(self)"
+      t: Ty -> "(" + p.name.s + " " + moded(p.mode, t) + ")"
+  ))
+
+fn show_sig(f: Fun) -> Str:
+  form("fn", [f.name.s, names(f.generics), show_params(f.params), show_ty(f.ret)])
+
+fn show_fun(f: Fun) -> Str:
+  form("fn", [f.name.s, names(f.generics), show_params(f.params), show_ty(f.ret), show_block(f.body)])
+
+fn show_decl(head: Str, name: Name, ty: Ty | None, value: Expr) -> Str:
+  let t = match ty:
+    None -> ""
+    t: Ty -> form(":", [show_ty(t)])
+  form(head, [name.s, t, show_expr(value)])
+
+fn show_use(m: MacroUse) -> Str:
+  let ks = m.call.kids
+  let head = Node(kind: m.call.kind, pos: m.call.pos, kids: ks[1..ks.len() - 1])
+  "(macrocall " + ks[0].show() + " " + head.show() + " " + ks[ks.len() - 1].show() + ")"
+
+fn show_item(it: Item) -> Str:
+  match it.kind:
+    i: Import:
+      let alias = match i.alias:
+        None -> ""
+        n: Name -> "as " + n.s
+      form(reader.either(i.c, "cimport", "import"), [i.path, alias])
+    f: Fun -> show_fun(f)
+    s: StructDecl:
+      var parts = [s.name.s, names(s.generics)]
+      for m in s.members:
+        match m:
+          f: Fun:
+            &parts.push(show_fun(f))
+          f: Field:
+            let d = match f.default:
+              None -> ""
+              e: Expr -> show_expr(e)
+            &parts.push(form("field", [f.name.s, show_ty(f.ty), d]))
+      form("struct", parts)
+    c: CapDecl -> form("capdecl", [c.name.s, names(c.generics), form("sigs", c.funs.map(show_sig))])
+    b: Bundle:
+      form("capbundle", with_first(b.name.s, b.members.map(fn(m: Name) -> Str:
+        m.s
+      )))
+    a: Alias -> form("type", [a.name.s, names(a.generics), show_ty(a.ty)])
+    c: Const -> show_decl("const", c.name, c.ty, c.value)
+    m: MacroDecl:
+      let ps = m.params.map(fn(p: Name) -> Str:
+        p.s
+      )
+      "(macro " + m.name.s + " (" + ps.join(" ") + ") " + show_block(m.body) + ")"
+    t: Test -> form("test", [t.name, show_params(t.params), show_block(t.body)])
+    m: MacroUse -> show_use(m)
+
+fn show_stmt(s: Stmt) -> Str:
+  match s.kind:
+    l: Let -> show_decl(reader.either(l.changes, "var", "let"), l.name, l.ty, l.value)
+    a: Assign -> form(a.op, [show_expr(a.target), show_expr(a.value)])
+    r: Return:
+      match r.value:
+        None -> "(return)"
+        e: Expr -> form("return", [show_expr(e)])
+    j: Jump -> reader.either(j.out, "(break)", "(continue)")
+    w: While -> form("while", [show_expr(w.cond), show_block(w.body)])
+    f: For -> form("for", [f.name.s, show_expr(f.items), show_block(f.body)])
+    a: Arena -> form("arena", [a.name.s, show_block(a.body)])
+    w: With -> form("with", with_first(w.name.s, with_first(show_path(w.of), w.funs.map(show_fun))))
+    w: WithValue -> form("with", [w.name.s, show_path(w.of), show_expr(w.value)])
+    m: MacroUse -> show_use(m)
+    e: Expr -> show_expr(e)
+
+fn show_expr(e: Expr) -> Str:
+  match e.kind:
+    n: Name -> n.s
+    n: Num -> n.text
+    t: Text -> t.text
+    c: Chr -> c.text
+    b: Bool -> str(b)
+    () -> "()"
+    l: ListOf -> form("list", show_exprs(l.items))
+    b: Bin -> form(b.op, show_exprs(b.sides))
+    u: Un -> form(u.op, show_exprs(u.of))
+    m: Member -> form(".", [show_expr(m.of[0]), m.name])
+    c: Call:
+      form("call", with_first(show_expr(c.of[0]), c.args.map(fn(a: Arg) -> Str:
+        if a.label == "":
+          return show_expr(a.value)
+        form(":", [a.label, show_expr(a.value)])
+      )))
+    i: Index -> form("index", show_exprs(i.sides))
+    i: Inst -> form("inst", with_first(show_expr(i.of[0]), show_types(i.types)))
+    t: Try -> form("?", show_exprs(t.of))
+    i: If -> form("if", with_first(show_expr(i.cond[0]), with_first(show_block(i.body), show_exprs(i.other))))
+    m: Match -> form("match", with_first(show_expr(m.of[0]), m.arms.map(show_arm)))
+    l: Lambda -> form("lambda", [show_params(l.fun[0].params), show_ty(l.fun[0].ret), show_block(l.fun[0].body)])
+    q: Quote -> form("quote", [q.tree[0].show()])
+    c: Comptime -> form("comptime", show_exprs(c.of))
+    d: Do -> show_block(d.body)
+
+fn show_arm(a: Arm) -> Str:
+  let pat = match a.pat.kind:
+    () -> "_"
+    l: Lits:
+      if l.items.len() == 1:
+        show_expr(l.items[0])
+      else:
+        form("alt", show_exprs(l.items))
+    b: Bind:
+      let t = match b.ty:
+        None -> "_"
+        t: Ty -> show_ty(t)
+      form("bind", [b.name.s, t])
+    i: Is -> form("is", [show_ty(i.ty)])
+  let guard = match a.guard:
+    None -> ""
+    g: Expr -> form("when", [show_expr(g)])
+  form("arm", [pat, guard, show_expr(a.body)])

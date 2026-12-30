@@ -1326,6 +1326,7 @@ impl Gen {
             ExprKind::Field(b, n) => {
                 if let Some(m) = self.is_module(b)? {
                     if let Some(Decl::Const(c)) = self.mods[m].decls.get(n).cloned() { return self.const_value(m, &c); }
+                    if let Some(Decl::Fun(f)) = self.mods[m].decls.get(n).filter(|_| m != 0 || !n.starts_with("native_")).cloned() { return self.fun_value(m, f, n, e.pos); }
                     return err("E101", e.pos, format!("no value named `{n}` in that module"));
                 }
                 let l = self.loc(e)?;
@@ -1510,24 +1511,26 @@ impl Gen {
         let m = self.env().module;
         match self.lookup_decl(m, &n.s, n.mark) {
             Some((m, _, Decl::Const(c))) => self.const_value(m, &c),
-            Some((m, _, Decl::Fun(f))) if f.generics.is_empty() => {
-                let env = Env { module: m, ..Default::default() };
-                let ps = f.params.iter().map(|p| Ok((p.mode.unwrap_or(Mode::Let), self.ty_in(p.ty.as_ref().unwrap(), &env, p.name.pos)?))).collect::<Res<_>>()?;
-                let r = self.ty_in(&f.ret, &env, f.name.pos)?;
-                let sym = self.by_address(FnRef { module: m, own: None, own_vars: vec![], fun: f });
-                self.valued.entry(sym.clone()).or_insert(n.pos);
-                let s = self.slot(16);
-                o!(self, "storel {sym}, {s}");
-                let e = self.add(&s, 8);
-                o!(self, "storel 0, {e}");
-                self.code.insert(s.clone(), sym);
-                Ok(self.val(T::Fn(ps, Rc::new(r)), s, 0))
-            }
-            Some((_, _, Decl::Fun(_))) => err("E113", n.pos, format!("`{}` is generic, so it cannot be used as a value", n.s)),
+            Some((m, _, Decl::Fun(f))) => self.fun_value(m, f, &n.s, n.pos),
             Some((_, _, Decl::C(_))) => err("E132", n.pos, format!("the C function `{}` can only be called, not used as a value", n.s)),
             Some(_) => err("E101", n.pos, format!("`{}` is a type, not a value", n.s)),
             None => err("E101", n.pos, format!("no variable or function named `{}`", n.s)),
         }
+    }
+    /// The function `f` of module `m` as a value.
+    fn fun_value(&mut self, m: usize, f: Rc<Fun>, name: &str, pos: Pos) -> Res<V> {
+        if !f.generics.is_empty() { return err("E113", pos, format!("`{name}` is generic, so it cannot be used as a value")); }
+        let env = Env { module: m, ..Default::default() };
+        let ps = f.params.iter().map(|p| Ok((p.mode.unwrap_or(Mode::Let), self.ty_in(p.ty.as_ref().unwrap(), &env, p.name.pos)?))).collect::<Res<_>>()?;
+        let r = self.ty_in(&f.ret, &env, f.name.pos)?;
+        let sym = self.by_address(FnRef { module: m, own: None, own_vars: vec![], fun: f });
+        self.valued.entry(sym.clone()).or_insert(pos);
+        let s = self.slot(16);
+        o!(self, "storel {sym}, {s}");
+        let e = self.add(&s, 8);
+        o!(self, "storel 0, {e}");
+        self.code.insert(s.clone(), sym);
+        Ok(self.val(T::Fn(ps, Rc::new(r)), s, 0))
     }
     fn constant(&mut self, m: usize, c: &Rc<(Option<Ty>, Expr)>, want: Option<&T>) -> Res<V> {
         // Constants are evaluated where they are used, seeing only their own module.
@@ -2952,6 +2955,7 @@ impl Gen {
                         // The popped value left the list, so its memory belongs to nothing else.
                         let r = g.load(&e, &addr);
                         let r = if e.agg() { let s = g.slot(g.size(&e)); g.store(&e, &r, &s); s } else { r };
+                        g.bring_home(&e, &r, l.root);
                         let v = g.val(e.clone(), r, l.reg);
                         Ok(g.temp(v))
                     })),
@@ -3340,6 +3344,19 @@ impl Gen {
             let v = self.val(ret, r, 0);
             return Ok(self.temp(v));
         }
+        if let ("replace", [place, new]) = (name, args) {
+            let ExprKind::Un("&", p) = &place.value.kind else { unreachable!() };
+            let v = self.expr_ty(&new.value, &ret)?;
+            let v = self.consume(v, &new.value)?;
+            self.take(&v);
+            let l = self.place_for_change(p)?;
+            let old = self.load(&ret, &l.addr);
+            let old = if ret.agg() { let s = self.slot(self.size(&ret)); self.store(&ret, &old, &s); s } else { old };
+            self.store(&ret, &v.r, &l.addr);
+            self.bring_home(&ret, &old, l.root);
+            let v = self.val(ret, old, 0);
+            return Ok(self.temp(v));
+        }
         if let ("hash", [h, x]) = (name, args) {
             let (h, x) = (self.expr(&h.value, &W::Any)?, self.expr(&x.value, &W::Any)?);
             let r = self.hash_part(&x.t, &x.r, &h.r);
@@ -3540,6 +3557,14 @@ impl Gen {
         if !has_heap(self, t) || matches!(t, T::Chan(_)) { return; }
         let f = match t { T::Str => "$rt_str_leave".into(), T::Fn(..) => "$rt_fn_leave".into(), _ => self.helper("leave", t) };
         o!(self, "call {f}(l {a})");
+    }
+    /// A value at `a` left a place that belongs to `root`. The function that owns the place may keep it in an arena, which this
+    /// function knows nothing about, so the value must not stay there.
+    fn bring_home(&mut self, t: &T, a: &str, root: Root) {
+        if root != Root::Ext || !has_heap(self, t) || matches!(t, T::Chan(_)) { return; }
+        let old = self.op('l', "call $rt_arena_set(l 0)".into());
+        self.leave_arena(t, a);
+        o!(self, "call $rt_arena_set(l {old})");
     }
     /// Visits every cell of an SoA row that may own heap memory.
     fn heap_cells(&mut self, e: &T, l: &str, i: &str) -> Vec<(T, String)> {
