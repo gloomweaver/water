@@ -11,8 +11,6 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-#[allow(dead_code)]
-#[path = "../../../src/ir.rs"]
 mod water;
 use water::{Bin, Class, Cmp, Data, End, Fun, Ins, Item, Lane, Mem, Module, Un, Val, Vop};
 
@@ -356,6 +354,21 @@ impl<'a> Tr<'a, '_> {
                     let vec = |g: &mut Self, v: &Val<'a>| { let v = g.val(v, types::I8X16); if t == types::I8X16 { v } else { g.b.ins().bitcast(t, bytes, v) } };
                     let a = vec(self, x);
                     let b = y.as_ref().map_or(a, |y| vec(self, y));
+                    // x86-64 cannot multiply lanes of 8 bits. The low half of a product of 16 bits is right for the even lanes, and
+                    // for the odd ones after a shift.
+                    if *op == Vop::Mul && t == types::I8X16 && cfg!(target_arch = "x86_64") {
+                        let (a, b) = (self.b.ins().bitcast(types::I16X8, bytes, a), self.b.ins().bitcast(types::I16X8, bytes, b));
+                        let even = self.b.ins().imul(a, b);
+                        let even = self.b.ins().ishl_imm(even, 8);
+                        let even = self.b.ins().ushr_imm(even, 8);
+                        let (a, b) = (self.b.ins().ushr_imm(a, 8), self.b.ins().ushr_imm(b, 8));
+                        let odd = self.b.ins().imul(a, b);
+                        let odd = self.b.ins().ishl_imm(odd, 8);
+                        let v = self.b.ins().bor(even, odd);
+                        let v = self.b.ins().bitcast(types::I8X16, bytes, v);
+                        self.set(*r, v);
+                        return Ok(());
+                    }
                     let (i, float) = (self.b.ins(), t.lane_type().is_float());
                     match op {
                         Vop::Add => if float { i.fadd(a, b) } else { i.iadd(a, b) }, Vop::Sub => if float { i.fsub(a, b) } else { i.isub(a, b) }, Vop::Mul => if float { i.fmul(a, b) } else { i.imul(a, b) }, Vop::Div => i.fdiv(a, b),

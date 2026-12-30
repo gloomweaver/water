@@ -14,7 +14,7 @@ cd "$(dirname "$0")"
 out=target/bootstrap
 mkdir -p "$out"
 
-cargo build --quiet --release --workspace
+cargo build --quiet --release --locked --manifest-path backend/cranelift/Cargo.toml --target-dir target
 cp target/release/water-cranelift "$out/"
 export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
