@@ -51,62 +51,29 @@ const K512: Array<U64, 80> = [
   0x4cc5d4becb3e42b6, 0x597f299cfc657e2a, 0x5fcb6fab3ad6faec, 0x6c44198c4a475817,
 ]
 
-fn rotr32(x: U32, n: U32) -> U32:
-  x >> n | x << 32 - n
-fn rotr64(x: U64, n: U64) -> U64:
-  x >> n | x << 64 - n
-
 fn word32(s: Str, i: Int) -> U32:
   U32(s[i]) << 24 | U32(s[i + 1]) << 16 | U32(s[i + 2]) << 8 | U32(s[i + 3])
 fn word64(s: Str, i: Int) -> U64:
   U64(word32(s, i)) << 32 | U64(word32(s, i + 4))
 
 fn block256(h: inout Array<U32, 8>, s: Str):
-  let table = K256
   var w = Array<U32, 64>.new(0)
   for i in 0..16:
     w[i] = word32(s, 4 * i)
-  for i in 16..64:
-    let x = w[i - 15]
-    let y = w[i - 2]
-    w[i] = w[i - 16] +% (rotr32(x, 7) ^ rotr32(x, 18) ^ x >> 3) +% w[i - 7] +% (rotr32(y, 17) ^ rotr32(y, 19) ^ y >> 10)
-  var a = h[0]
-  var b = h[1]
-  var c = h[2]
-  var d = h[3]
-  var e = h[4]
-  var f = h[5]
-  var g = h[6]
-  var k = h[7]
-  for i in 0..64:
-    let t1 = k +% (rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)) +% (g ^ e & (f ^ g)) +% table[i] +% w[i]
-    let t2 = (rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)) +% (a & b | c & (a | b))
-    k = g
-    g = f
-    f = e
-    e = d +% t1
-    d = c
-    c = b
-    b = a
-    a = t1 +% t2
-  h[0] = h[0] +% a
-  h[1] = h[1] +% b
-  h[2] = h[2] +% c
-  h[3] = h[3] +% d
-  h[4] = h[4] +% e
-  h[5] = h[5] +% f
-  h[6] = h[6] +% g
-  h[7] = h[7] +% k
-
+  rounds(&h, &w, K256, 64, 32, 7, 18, 3, 17, 19, 10, 6, 11, 25, 2, 13, 22)
 fn block512(h: inout Array<U64, 8>, s: Str):
-  let table = K512
   var w = Array<U64, 80>.new(0)
   for i in 0..16:
     w[i] = word64(s, 8 * i)
-  for i in 16..80:
+  rounds(&h, &w, K512, 80, 64, 1, 8, 7, 19, 61, 6, 14, 18, 41, 28, 34, 39)
+
+# Adds a block, which is the first 16 of the `n` words in `w`, to the hash. What a word goes through depends on its size, `bits`:
+# `p`, `q`, `r` and `s` say how far the functions named sigma turn it, or shift it in the case of `p3` and `q3`.
+fn rounds<T, W>(h: inout Array<T, 8>, w: inout W, table: W, n: Int, bits: T, p1: T, p2: T, p3: T, q1: T, q2: T, q3: T, r1: T, r2: T, r3: T, s1: T, s2: T, s3: T):
+  for i in 16..n:
     let x = w[i - 15]
     let y = w[i - 2]
-    w[i] = w[i - 16] +% (rotr64(x, 1) ^ rotr64(x, 8) ^ x >> 7) +% w[i - 7] +% (rotr64(y, 19) ^ rotr64(y, 61) ^ y >> 6)
+    w[i] = w[i - 16] +% (rotr(x, p1, bits) ^ rotr(x, p2, bits) ^ x >> p3) +% w[i - 7] +% (rotr(y, q1, bits) ^ rotr(y, q2, bits) ^ y >> q3)
   var a = h[0]
   var b = h[1]
   var c = h[2]
@@ -115,9 +82,9 @@ fn block512(h: inout Array<U64, 8>, s: Str):
   var f = h[5]
   var g = h[6]
   var k = h[7]
-  for i in 0..80:
-    let t1 = k +% (rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41)) +% (g ^ e & (f ^ g)) +% table[i] +% w[i]
-    let t2 = (rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39)) +% (a & b | c & (a | b))
+  for i in 0..n:
+    let t1 = k +% (rotr(e, r1, bits) ^ rotr(e, r2, bits) ^ rotr(e, r3, bits)) +% (g ^ e & (f ^ g)) +% table[i] +% w[i]
+    let t2 = (rotr(a, s1, bits) ^ rotr(a, s2, bits) ^ rotr(a, s3, bits)) +% (a & b | c & (a | b))
     k = g
     g = f
     f = e
@@ -134,6 +101,41 @@ fn block512(h: inout Array<U64, 8>, s: Str):
   h[5] = h[5] +% f
   h[6] = h[6] +% g
   h[7] = h[7] +% k
+fn rotr<T>(x: T, n: T, bits: T) -> T:
+  x >> n | x << bits - n
+fn rotr64(x: U64, n: U64) -> U64:
+  rotr(x, n, 64)
+
+# What the two hashes have in common. `block` adds `size` bytes to `h`.
+struct Sha2<H>:
+  h: H
+  # What does not fill a block yet
+  rest: Str = ""
+  len: Int = 0
+
+  fn add(self: inout Self, data: Str, size: Int, block: fn(inout H, Str)):
+    self.len += data.len()
+    var i = 0
+    if self.rest.len() > 0:
+      i = min(size - self.rest.len(), data.len())
+      self.rest += data[0..i]
+      return if self.rest.len() < size
+      let full = replace(&self.rest, "")
+      block(&self.h, full)
+    while i + size <= data.len():
+      block(&self.h, data[i..i + size])
+      i += size
+    if i < data.len():
+      self.rest = data[i..data.len()] + ""
+  # The hash with the end of the data: a one, zeros, and the number of bits, which takes an eighth of a block
+  fn end(self, size: Int, block: fn(inout H, Str)) -> H:
+    let used = self.rest.len() + 1 + size / 8
+    var bits = []
+    for k in 0..8:
+      bits.push!(U8.wrap(self.len * 8 >> 56 - 8 * k))
+    var all = self
+    all.add!("\u{80}"[1..2] + "\0".repeat((size - used % size) % size + size / 8 - 8) + bits.text(), size, block)
+    all.h
 
 # For data that comes in parts:
 #
@@ -141,84 +143,34 @@ fn block512(h: inout Array<U64, 8>, s: Str):
 #   hash.add!(part)
 #   hash.done()
 struct Sha256:
-  private h: Array<U32, 8>
-  # What does not fill a block yet
-  private rest: Str = ""
-  private len: Int = 0
+  private state: Sha2<Array<U32, 8>>
 
   fn new() -> Sha256:
-    Sha256(h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+    Sha256(state: Sha2<Array<U32, 8>>(h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]))
   fn add(self: inout Self, data: Str):
-    self.len += data.len()
-    var i = 0
-    if self.rest.len() > 0:
-      i = min(64 - self.rest.len(), data.len())
-      self.rest += data[0..i]
-      return if self.rest.len() < 64
-      let full = replace(&self.rest, "")
-      block256(&self.h, full)
-    while i + 64 <= data.len():
-      block256(&self.h, data[i..i + 64])
-      i += 64
-    if i < data.len():
-      self.rest = data[i..data.len()] + ""
+    self.state.add!(data, 64, block256)
   # The 32 bytes of the hash. More can be added afterwards, as if this had not been called.
   fn done(self) -> Str:
-    var h = self.h
-    let end = padding(self.rest, self.len, 64)
-    var i = 0
-    while i < end.len():
-      block256(&h, end[i..i + 64])
-      i += 64
     var out = []
-    for x in h.list():
+    for x in self.state.end(64, block256).list():
       for k in 0..4:
         out.push!(U8.wrap(x >> U32(24 - 8 * k)))
     out.text()
 
 struct Sha512:
-  private h: Array<U64, 8>
-  private rest: Str = ""
-  private len: Int = 0
+  private state: Sha2<Array<U64, 8>>
 
   fn new() -> Sha512:
-    Sha512(h: [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179])
+    Sha512(state: Sha2<Array<U64, 8>>(h: [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179]))
   fn add(self: inout Self, data: Str):
-    self.len += data.len()
-    var i = 0
-    if self.rest.len() > 0:
-      i = min(128 - self.rest.len(), data.len())
-      self.rest += data[0..i]
-      return if self.rest.len() < 128
-      let full = replace(&self.rest, "")
-      block512(&self.h, full)
-    while i + 128 <= data.len():
-      block512(&self.h, data[i..i + 128])
-      i += 128
-    if i < data.len():
-      self.rest = data[i..data.len()] + ""
+    self.state.add!(data, 128, block512)
   # The 64 bytes of the hash
   fn done(self) -> Str:
-    var h = self.h
-    let end = padding(self.rest, self.len, 128)
-    var i = 0
-    while i < end.len():
-      block512(&h, end[i..i + 128])
-      i += 128
     var out = []
-    for x in h.list():
+    for x in self.state.end(128, block512).list():
       for k in 0..8:
         out.push!(U8.wrap(x >> U64(56 - 8 * k)))
     out.text()
-
-# The end of the data, a one, zeros, and the number of bits, which takes an eighth of a block
-fn padding(rest: Str, len: Int, block: Int) -> Str:
-  let used = rest.len() + 1 + block / 8
-  var out = rest + "\u{80}"[1..2] + "\0".repeat((block - used % block) % block + block / 8 - 8)
-  var bits = []
-  for k in 0..8:
-    bits.push!(U8.wrap(len * 8 >> 56 - 8 * k))
-  out + bits.text()
 
 fn sha256(data: Str) -> Str:
   var h = Sha256.new()
@@ -397,9 +349,8 @@ fn read_stored(stored: Str) -> Stored | BadHash:
     None -> Stored(cost: argon, salt: salt, hash: hash)
 fn setting(text: Str, name: Str) -> Int?:
   return None if not text.starts_with(name) or text.len() > name.len() + 9
-  let n = text[name.len()..text.len()].parse_int() else:
+  text[name.len()..text.len()].parse_int() else:
     return None
-  n
 
 # `size` bytes made of a password, with a salt of at least 8 bytes that is different for each. For a key that comes from a password; to store
 # one, use `hash_password`.
@@ -563,7 +514,7 @@ fn push64(out: inout [U8], x: U64):
 # Which of the 16 words each round takes, as hex digits
 const SIGMA = "0123456789abcdefea489fd61c02b753b8c052fdae3671947931dcbe265a40f8905724afe1bc683d2c6a0b834d75fe19c51fed4a0763928bdb7ec13950f4862a6fe9b308c2d714a5a2847615fb9e3cd0"
 fn blake2b(data: Str, size: Int) -> Str:
-  let iv = Sha512.new().h
+  let iv = Sha512.new().state.h
   var h = iv
   h[0] = h[0] ^ 0x01010000 ^ U64(size)
   var i = 0
