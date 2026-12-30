@@ -2,12 +2,12 @@
 #import "string.h" as c
 fn f() -> U64:
   c.strlen("a")
---- error E105 3:3
+--- error E108 3:3
 === C function with another capability
 #import "string.h" as c
-fn f(io: cap Io) -> U64:
+fn f(io: cap Stdio) -> U64:
   c.strlen(io, "a")
---- error E105 3:3
+--- error E108 3:3
 === missing header
 #import "no/such.h" as c
 fn f():
@@ -15,8 +15,8 @@ fn f():
 --- error E123 1:1
 === unsupported C types
 #import "stdlib.h" as c
-fn f(ffi: cap Ffi):
-  c.strtold(ffi, "1", None)
+fn f(ffi: cap Ffi.Unsafe):
+  c.strtold("1", None, ffi)
 --- error E132 3:3
 === C function is not a value
 #import "string.h" as c
@@ -27,84 +27,84 @@ fn f():
 #import "stdlib.h" as c
 fn done():
   ()
-fn f(ffi: cap Ffi):
-  c.atexit(ffi, done)
+fn f(ffi: cap Ffi.Unsafe):
+  c.atexit(done, ffi)
 --- ok
 === callback with the wrong type
 #import "stdlib.h" as c
 fn less(a: Int, b: Int) -> Int:
   a - b
-fn f(ffi: cap Ffi):
-  c.qsort(ffi, None, 0, 1, less)
---- error E100 5:28
+fn f(ffi: cap Ffi.Unsafe):
+  c.qsort(None, 0, 1, less, ffi)
+--- error E100 5:23
 === callback with a capability other than Ffi
 #import "stdlib.h" as c
-fn done(io: cap Io):
+fn done(io: cap Stdio):
   io.print("done")
-fn f(ffi: cap Ffi):
-  c.atexit(ffi, done)
---- error E100 5:17
+fn f(ffi: cap Ffi.Unsafe):
+  c.atexit(done, ffi)
+--- error E100 5:12
 === callback for a parameter that takes no function
 #import "stdlib.h" as c
 fn done():
   ()
-fn f(ffi: cap Ffi):
-  c.free(ffi, done)
---- error E132 5:15
+fn f(ffi: cap Ffi.Unsafe):
+  c.free(done, ffi)
+--- error E132 5:10
 === callback whose handler changes a variable that C has
 #import "stdlib.h" as c
 cap Log:
   fn add(n: I32) -> ()
-fn f(ffi: cap Ffi):
+fn f(ffi: cap Ffi.Unsafe):
   var xs: [I32] = [2, 1]
   with log: Log:
     fn add(n: I32) -> ():
       xs.push!(n)
-  c.qsort(ffi, &xs, 2, 4, fn(a: CPtr, b: CPtr) -> Int:
+  c.qsort(&xs, 2, 4, fn(a: CPtr, b: CPtr) -> Int:
     log.add(1)
     0
-  )
---- error E106 9:17
+  , ffi)
+--- error E106 9:12
 === C pointer to a type that C does not have
-fn f(ffi: cap Ffi) -> Str:
+fn f(ffi: cap Ffi.Unsafe) -> Str:
   ffi.load<Str>(CPtr.null())
 --- error E100 2:3
 === store of a type that C does not have
-fn f(ffi: cap Ffi):
+fn f(ffi: cap Ffi.Unsafe):
   ffi.store(CPtr.null(), [1])
 --- error E100 2:3
 === load without a type
-fn f(ffi: cap Ffi):
+fn f(ffi: cap Ffi.Unsafe):
   ffi.load(CPtr.null())
 --- error E118 2:3
 === load needs Ffi
-fn f(io: cap Io) -> Int:
+fn f(io: cap Stdio) -> Int:
   io.load<Int>(CPtr.null())
 --- error E101 2:3
 === list for a pointer that C may write through
 #import "string.h" as c
-fn f(ffi: cap Ffi, xs: [U8]):
-  c.memset(ffi, xs, 0, 1)
---- error E104 3:17
+fn f(xs: [U8], ffi: cap Ffi.Unsafe):
+  c.memset(xs, 0, 1, ffi)
+--- error E104 3:12
 === wrong element type
 #import "math.h" as c
-fn f(ffi: cap Ffi):
+fn f(ffi: cap Ffi.Unsafe):
   var e = 0
-  c.frexp(ffi, 1.0, &e)
---- error E100 4:21
+  c.frexp(1.0, &e, ffi)
+--- error E100 4:16
 === wrong argument count
 #import "string.h" as c
-fn f(ffi: cap Ffi):
+fn f(ffi: cap Ffi.Unsafe):
   c.strlen(ffi)
 --- error E118 3:3
 === no such C function
 #import "string.h" as c
-fn f(ffi: cap Ffi):
-  c.strlength(ffi, "a")
+fn f(ffi: cap Ffi.Unsafe):
+  c.strlength("a", ffi)
 --- error E101 3:3
 === handler for Ffi
 fn f():
-  with x: Ffi:
+  with x: Ffi.Unsafe:
     fn text(p: CPtr) -> Str | None:
       None
     fn bytes(p: CPtr, n: Int) -> [U8]:
@@ -112,8 +112,8 @@ fn f():
 --- error E105 2:8
 === comptime cannot reach C
 #import "string.h" as c
-const N: U64 = comptime(c.strlen(ffi, "a"))
---- error E101 2:34
+const N: U64 = comptime(c.strlen("a", ffi))
+--- error E101 2:39
 === if without else gives () in a union
 fn f(x: Int) -> () | ParseError:
   if x > 3:
@@ -134,3 +134,13 @@ fn f():
 fn f() -> Int:
   dbg(1 + 2)
 --- ok
+=== the token can be left out
+#import "string.h" as c
+fn f(ffi: cap Ffi.Unsafe) -> U64:
+  c.strlen("a") + c.strlen("b", ffi)
+--- ok
+=== the token does not come first
+#import "string.h" as c
+fn f(ffi: cap Ffi.Unsafe) -> U64:
+  c.strlen(ffi, "a")
+--- error E118 3:3

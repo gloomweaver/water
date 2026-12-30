@@ -539,7 +539,9 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
   let from = g.fs[g.top].cleanups.len()
   match s.kind:
     e: Expr -> expr(&g, p, e, w)
-    l: ast.Let -> let_stmt(&g, p, l, b, k, from)
+    l: ast.Let:
+      # At the end of a block, `x else: ...` is the value of the block.
+      if l.name.mark == ast.BARE and k == b.len() - 1 and w != UNIT then with_else(&g, p, l, w)? else let_stmt(&g, p, l, b, k, from)?
     a: ast.Assign:
       assign(&g, p, a, s.pos)?
       unit()
@@ -2272,6 +2274,9 @@ fn at_call<T>(x: T | Error, pos: Pos) -> T | Error:
     e: Error if e.code == "E126" -> fail(e.code, pos, e.msg)
     _ -> x
 fn ret_type(g: inout Gen, p: Prog, f: ast.Fun, env: Env) -> Int | Error:
+  # `-> Never` is for functions that do not return, and no type anywhere else.
+  let r = f.ret.kind
+  return NEVER if r is ast.Path and r.name == "Never" and not p.find(env.module, r.name, r.mark).has_value()
   let t = g.ts.ty_in!(p, f.ret, env, f.name.pos)?
   return fail("E105", f.name.pos, "a function cannot return `" + g.ts.show(t) + "`") if g.ts.scoped(t)
   t
@@ -2371,6 +2376,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
     ps = x.params
     ret = x.ret
   else:
+    prog.in_order(f)?
     ps = param_types(&g, p, f, env)?
     ret = ret_type(&g, p, f, env)?
   let sym = "$lambda" + str(g.id!())
@@ -2444,6 +2450,11 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   let v = g.val(t, s, reg)
   g.temp!(v)
 
+# A body that only stops the program
+fn stops(why: Str, pos: Pos) -> [Stmt]:
+  let e = ast.Call(of: [Expr(pos: pos, kind: Name(s: "panic", pos: pos))], args: [ast.Arg(value: Expr(pos: pos, kind: ast.Text(text: str([why])[1..why.len() + 3])))])
+  [Stmt(pos: pos, kind: Expr(pos: pos, kind: e))]
+
 fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
   let c = p.caps[g.ts.all[t].decl]
   let env = Env(module: g.ts.all[t].module, names: c.generics, types: g.ts.all[t].parts)
@@ -2459,7 +2470,7 @@ fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
 fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
   let pos = x.name.pos
   let t = g.ty!(p, ast.Ty(kind: ast.CapOf(path: x.of)), pos)?
-  return fail("E105", pos, "`Ffi` has no handler: a made-up token would open the door to C") if g.is_id(t, "::Ffi")
+  return fail("E105", pos, "`Ffi.Unsafe` has no handler: a made-up token would open the door to C") if g.is_id(t, prog.FFI_ID)
   if g.ts.kind(t) == CAPS:
     return fail("E105", pos, "`" + g.ts.show(t) + "` is a bundle; bind a handler for each of " + g.list_of(g.ts.all[t].parts))
   let ops = cap_ops(&g, p, t)?
@@ -2483,14 +2494,17 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
       if x.funs[i].name.s == op.name:
         at = i
         count += 1
-    return fail("E105", pos, "this handler needs exactly one `fn " + op.name + "`") if count != 1
+    # The system's capabilities are wide, so a handler for one can leave functions out. They stop the program.
+    let absent = count == 0 and g.ts.all[t].module == 0
+    return fail("E105", pos, "this handler needs exactly one `fn " + op.name + "`") if count != 1 and not absent
     let env = g.env()
-    let ps = param_types(&g, p, x.funs[at], env)?
-    let ret = ret_type(&g, p, x.funs[at], env)?
+    let ps = if absent then op.params else param_types(&g, p, x.funs[at], env)?
+    let ret = if absent then op.ret else ret_type(&g, p, x.funs[at], env)?
     let have = fn_type(&g, ps, ret)
     let want = fn_type(&g, op.params, op.ret)
     if not g.ts.same(have, want):
       return fail("E100", x.funs[at].name.pos, "`" + op.name + "` must have the type `" + g.ts.show(want) + "`")
+    let does = if absent then stops("this handler for `{g.ts.show(t)}` has no `fn {op.name}`", pos) else x.funs[at].body
     let sym = "$handler" + str(g.id!())
     var fx = g.fx(ret, env, emit.BY_REF)
     # The handler's functions share one environment, so later ones reuse earlier captures.
@@ -2505,7 +2519,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     let old = g.l!("call $rt_arena_set(l 0)")
     let slot = g.slot!(8)
     g.store_int!(old, slot)
-    let sig = fun_body(&g, p, ps, ret, x.funs[at].body, true, "")?
+    let sig = fun_body(&g, p, ps, ret, does, true, "")?
     let body = replace(&g.fs[g.top].body, "")
     let restored = restore_before_ret(&g, body, slot)
     g.fs[g.top].body = restored
@@ -3509,7 +3523,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
 
 fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
   let t = l.t
-  return c_memory(&g, p, m, types, args, pos) if g.is_id(t, "::Ffi") and (m == "load" or m == "store")
+  return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
   let ops = cap_ops(&g, p, t)?
   var k = 0
   while k < ops.len() and ops[k].name != m:
@@ -4179,16 +4193,17 @@ fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem:
   for c in f.params:
     c_known(c, name, "a parameter", pos)?
   c_known(f.ret, name, "its result", pos)?
-  var token = false
-  if not given.is_empty():
-    let v = expr(&g, p, given[0].value, ANY)?
-    token = g.is_id(v.t, "::Ffi")
-  if not token:
-    return fail("E105", pos, "C code can do anything, so `{name}` takes `ffi: cap Ffi` as its first argument")
-  let args = given[1..given.len()]
   let n = f.params.len()
+  # The token comes last. Like any capability, it can be left out.
+  var args = given
+  if not given.is_empty() and is_token(&g, p, given[given.len() - 1].value)?:
+    args = given[0..given.len() - 1]
+  else:
+    let ffi = g.ts.cap_of!(p, 0, prog.FFI, [])
+    g.ts.finish!(p)
+    thread(&g, p, ffi, name, pos)?
   if args.len() < n or args.len() > n and not f.variadic:
-    return fail("E118", pos, "`" + name + "` takes " + (if f.variadic then "at least " else "") + str(n) + " argument(s) after `ffi`")
+    return fail("E118", pos, "`" + name + "` takes " + (if f.variadic then "at least " else "") + str(n) + " argument(s), and then `ffi`")
   let outer = replace(&g.lent_fns, [])
   var xs = []
   var capable = false
@@ -4225,6 +4240,12 @@ fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem:
   for x in lent.reverse():
     g.o!("call $rt_cb_pop(l {x.slot})")
   v
+
+fn is_token(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
+  let n = e.kind
+  return false if not (n is Name and n.s != "None" or n is ast.Member)
+  let v = expr(&g, p, e, ANY)?
+  g.is_id(v.t, prog.FFI_ID)
 
 fn call_direct(g: inout Gen, f: prog.CFun, xs: [CArg]) -> V:
   let args = xs.map(x => x.class + " " + x.r).join(", ")
@@ -4341,22 +4362,20 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   cs = cs[1..cs.len()]
   if sig.flag or cret < 0 or cs.contains(-1):
     return fail("E132", pos, "this C function pointer has a type that Water cannot offer")
-  let skip = if parts.len() > 1 and g.is_id(parts[0], "::Ffi") then 1 else 0
+  let skip = if parts.len() > 1 and g.is_id(parts[parts.len() - 2], prog.FFI_ID) then 1 else 0
   # An `Int` can hold every C integer up to 32 bits.
   var ok = parts.len() - 1 - skip == n and (g.ts.same(cret, ret) or g.ts.is_int(cret) and g.ts.is_int(ret))
   if ok:
     for i in 0..n:
-      let w = parts[skip + i]
+      let w = parts[i]
       let wide = w == INT and g.ts.is_int(cs[i]) and g.ts.size(cs[i]) < 8
-      ok = ok and modes[skip + i] == ast.LET and (g.ts.same(cs[i], w) or wide)
+      ok = ok and modes[i] == ast.LET and (g.ts.same(cs[i], w) or wide)
   if not ok:
     var want = cs
     want.push!(cret)
     let t = g.ts.function!(cs.map(c => ast.LET), want)
-    return fail("E100", pos, "C needs `" + g.ts.show(t) + "` here, found `" + g.ts.show(v.t) + "`; the function may also take `cap Ffi` first")
+    return fail("E100", pos, "C needs `" + g.ts.show(t) + "` here, found `" + g.ts.show(v.t) + "`; the function may also take `cap Ffi.Unsafe` last")
   var xs = []
-  if skip == 1:
-    xs.push!(emit.Pass(t: parts[0], r: native_cap(&g, p, parts[0], pos)?))
   let site = g.id!()
   let id = str(site)
   g.begin!()
@@ -4364,7 +4383,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   var params = []
   let direct = c_direct(sig.inner[1..sig.inner.len()], sig.inner[0], false)
   for i in 0..n:
-    let w = parts[skip + i]
+    let w = parts[i]
     var r = ""
     if direct:
       r = "%p" + str(g.id!())
@@ -4379,6 +4398,8 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
       let a = g.add!("%a", 8 * i)
       r = if g.ts.agg(cs[i]) then g.l!("loadl " + a) else g.load!(cs[i], a)
     xs.push!(emit.Pass(t: w, r: r))
+  if skip == 1:
+    xs.push!(emit.Pass(t: parts[n], r: native_cap(&g, p, parts[n], pos)?))
   let known = g.code.has(v.r)
   var code = ""
   var env = "0"
@@ -4699,8 +4720,8 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
           let c = g.ts.ty_in!(p, ast.Ty(kind: ast.CapOf(path: x.of)), env, x.of.pos)?
           return fail("E105", x.of.pos, "a struct implements one capability at a time, and `" + g.ts.show(c) + "` is a bundle") if g.ts.kind(c) != CAP
           let ops = cap_ops(&g, p, c)?
-          let root = g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id) + "_" + ops[0].name).has_value()
-          return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or g.is_id(c, "::Ffi")
+          let root = g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
+          return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or g.is_id(c, prog.FFI_ID)
           impl_of(&g, p, t, c, ops, pos)?
         for f in s.funs.keys().sort():
           if p.funs[s.funs[f]].generics.is_empty():
@@ -4734,7 +4755,7 @@ fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Str | Error:
   else if i.kind == CAP:
     cells.push!("l 0")
     for op in cap_ops(&g, p, t)?:
-      let name = if i.id.starts_with("::") then "native_" + i.id[2..i.id.len()] + "_" + op.name else ""
+      let name = if i.id.starts_with("::") then "native_" + i.id[2..i.id.len()].replace(".", "") + "_" + op.name else ""
       let f = std_fn(p, name) else:
         return fail("E105", pos, "the system has no `" + g.ts.show(t) + "` to give to `main`; bind it with `with`")
       cells.push!("l " + g.version!(p, f, true))

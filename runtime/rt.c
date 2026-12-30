@@ -316,12 +316,6 @@ void rt_show_end(Str *o) { Str r = new_str(sn); if (sn) memcpy(r.p, sb, sn); *o 
 void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
 void rt_io_print(Str *s) { flockfile(stdout); fwrite(s->p, 1, s->n, stdout); putchar('\n'); funlockfile(stdout); }
 void rt_io_eprint(Str *s) { fflush(stdout); flockfile(stderr); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); funlockfile(stderr); }
-int64_t rt_io_read_line(Str *o) {
-  char *b = 0; size_t cap = 0; fflush(stdout); ssize_t n = getline(&b, &cap, stdin);
-  if (n > 0 && b[n - 1] == '\n') n--;
-  if (n >= 0) { Str s = {b, n, 0}; rt_str_copy(o, &s); } else *o = (Str){"", 0, 0};
-  free(b); return n >= 0;
-}
 void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
 void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 
@@ -330,6 +324,45 @@ void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 static __thread int last_errno;
 static __thread const char *last_msg;  // instead of the text for last_errno
 static char *cstr(Str *s) { char *c = malloc(s->n + 1); if (!c) die_oom(); memcpy(c, s->p, s->n); c[s->n] = 0; return c; }
+// The standard input has one buffer, so lines and pieces of it can be read in turn.
+static pthread_mutex_t in_lock = PTHREAD_MUTEX_INITIALIZER;
+static char in_buf[1 << 16];
+static ssize_t in_at, in_end;
+static int in_fill(void) {
+  if (in_at < in_end) return 1;
+  fflush(stdout); in_at = in_end = 0;
+  do in_end = read(0, in_buf, sizeof in_buf); while (in_end < 0 && errno == EINTR);
+  if (in_end < 0) { last_errno = errno; in_end = 0; }
+  return in_end > 0;
+}
+int64_t rt_io_read_line(Str *o) {
+  char *b = 0; size_t n = 0; int any = 0, done = 0;
+  *o = (Str){"", 0, 0}; pthread_mutex_lock(&in_lock);
+  while (!done && in_fill()) {
+    char *p = in_buf + in_at, *e = memchr(p, '\n', in_end - in_at); size_t k = e ? (size_t)(e - p) : (size_t)(in_end - in_at);
+    any = 1; done = e != 0; in_at += k + done;
+    if (!(b = realloc(b, n + k + 1))) die_oom();
+    memcpy(b + n, p, k); n += k;
+  }
+  pthread_mutex_unlock(&in_lock);
+  if (any) { Str s = {b, n, 0}; rt_str_copy(o, &s); }
+  free(b); return any;
+}
+void rt_io_read(Str *o, int64_t max) {
+  *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
+  if (max < 1) { last_errno = EINVAL; last_msg = "the size of a read must be at least 1"; return; }
+  pthread_mutex_lock(&in_lock);
+  if (in_fill()) {
+    Str s = {in_buf + in_at, in_end - in_at < max ? in_end - in_at : max, 0};
+    rt_str_copy(o, &s); in_at += s.n;
+  }
+  pthread_mutex_unlock(&in_lock);
+}
+void rt_io_write(Str *s) {
+  last_errno = 0; last_msg = 0;
+  if (fwrite(s->p, 1, s->n, stdout) < (size_t)s->n) last_errno = errno;
+}
+void rt_exit(int64_t code) { fflush(stdout); exit((int)code); }
 void rt_panic_at(Str *at, Str *s) { rt_panic(cstr(at), s); }
 void rt_last_error(Str *o) {
   if (!last_errno) { *o = (Str){"", 0, 0}; return; }
@@ -392,6 +425,18 @@ int64_t rt_env_has(Str *k) { char *c = cstr(k); int64_t r = getenv(c) != 0; free
 void rt_env_get(Str *o, Str *k) { char *c = cstr(k), *v = getenv(c); free(c); Str s = {v ? v : "", v ? strlen(v) : 0, 0}; rt_str_copy(o, &s); }
 double rt_parse_f64(Str *s) { char *c = cstr(s), *e; double d = strtod(c, &e); last_errno = (*e || e == c) ? EINVAL : 0; free(c); return d; }
 int64_t rt_failed(void) { return last_errno != 0; }
+/* What went wrong, in the order of `KINDS` in the prelude */
+int64_t rt_error_kind(void) {
+  switch (last_errno) {
+    case EACCES: case EPERM: case EROFS: return 1;
+    case ENOENT: return 2;
+    case EEXIST: case ENOTEMPTY: return 3;
+    case ETIMEDOUT: return 4;
+    case ECONNREFUSED: return 5;
+    case EPIPE: case ECONNRESET: case ENOTCONN: case EBADF: return 6;
+    default: return 0;
+  }
+}
 
 // ---- sockets
 // Open files are here, too. A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
@@ -470,7 +515,7 @@ static struct addrinfo *resolve(Str *host, int64_t port, int flags) {
   struct addrinfo want = {0}, *r = 0; char p[8], *h = cstr(host);
   want.ai_socktype = SOCK_STREAM; want.ai_flags = flags; snprintf(p, sizeof p, "%d", (int)port);
   int e = getaddrinfo(h, p, &want, &r); free(h);
-  if (e) { fail_with(e == EAI_SYSTEM && errno ? errno : EIO, e == EAI_SYSTEM ? 0 : gai_strerror(e)); return 0; }
+  if (e) { fail_with(e == EAI_SYSTEM && errno ? errno : e == EAI_NONAME ? ENOENT : EIO, e == EAI_SYSTEM ? 0 : gai_strerror(e)); return 0; }
   return r;
 }
 int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) {

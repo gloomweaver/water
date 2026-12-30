@@ -16,14 +16,14 @@ not mean that somebody tried to break it.
 | Memory: arenas, freeing, moves, bounds checks | Tested with generated programs under AddressSanitizer. |
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
 | Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
-| `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Files` | Experimental. Tested with fixed cases. |
-| `cap Net`, `cap Udp`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
+| `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Fs` | Experimental. Tested with fixed cases. |
+| `cap Net`, `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, and **not a sandbox**. See below. |
 | C interop | Experimental, and unsafe by nature. See below. |
 
 ## What Water protects
 
-- **Memory:** Code without `cap Ffi` cannot read or write outside its own values, use freed memory, or use a value from an
+- **Memory:** Code without `cap Ffi.Unsafe` cannot read or write outside its own values, use freed memory, or use a value from an
   arena after the arena ended. Indexes are checked at run time, also with `--release`. A bug in the compiler can break this.
 - **Side effects:** A function can only use files, the network, the environment, the clock or C code if it receives the capability.
   Nothing in the library goes around this. A module that you import cannot do any of it with functions that you do not hand
@@ -35,10 +35,10 @@ not mean that somebody tried to break it.
   language gives them no capabilities, and a time limit stops them, but the operating system does not confine them. A bug in
   the compiler is enough to get out. This holds for `water check`, too. Do not build or check code that you do not trust,
   except in a container or a virtual machine. `water fmt` runs nothing.
-- **`cap Ffi` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi`
+- **`cap Ffi.Unsafe` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi.Unsafe`
   holds every other capability. Water checks the types of a call against the C header, but not lengths, lifetimes, or
   whether the library may be called from several threads.
-- **`cap Fs` and `cap Files` are all files.** They are not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
+- **`cap Fs` and `cap Fs` are all files.** They are not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
   and note that the check and the use of a path are two steps.
 - **UDP senders can be forged.** The address in a `Packet` proves nothing, so an answer may go to someone who never asked.
 - **`cap Net` is the whole network,** including services that only this computer can reach. Check addresses that come from
@@ -53,7 +53,7 @@ not mean that somebody tried to break it.
 
 ## Cryptography and TLS
 
-Water has none of its own. Use OpenSSL or BoringSSL through `#import`, with the limits of `cap Ffi`
+Water has none of its own. Use OpenSSL or BoringSSL through `#import`, with the limits of `cap Ffi.Unsafe`
 above. `cap Net` and `std.http` do not encrypt anything, and `https:` addresses are an error.
 
 ## The compiler's own files

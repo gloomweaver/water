@@ -10,20 +10,20 @@ It is an experiment, and nobody has audited it. The compiler is written in Water
 error Unnamed:
   file: Str
 
-fn read_name(path: Str, fs: cap Fs) -> Str | IoError | Unnamed:
+fn read_name(path: Str, fs: cap Fs) -> Str | FsError | Unnamed:
   let name = fs.read(path)?.trim()
   if name == "":
     return Unnamed(file: path)
   name
 
-fn main(io: cap Io, fs: cap Fs):
+fn main(io: cap Stdio, fs: cap Fs):
   let name = read_name("name.txt", fs) else(err):
     io.print("no name: {err}")
     return
   io.print("Hello, {name}!")
 ```
 
-* `read_name` can read files because it asks for `cap Fs`. It cannot print, because it does not ask for `cap Io`.
+* `read_name` can read files because it asks for `cap Fs`. It cannot print, because it does not ask for `cap Stdio`.
 * It returns a `Str`, or one of two errors. `?` passes an error on to the caller.
 * `else(err)` handles whatever went wrong. Its block has to leave the function, so `name` is always a real name after it.
 
@@ -55,7 +55,7 @@ export PATH="$PWD/$name:$PATH"
 Then:
 
 ```sh
-echo 'fn main(io: cap Io):
+echo 'fn main(io: cap Stdio):
   io.print("Hello, world!")' > hello.water
 water run hello.water
 ```
@@ -94,15 +94,15 @@ fn port(text: Str?) -> Int:
 **Capabilities.** Access to the outside is a value that `main` receives and passes on. A test can hand in a fake.
 
 ```water
-fn load(fs: cap Fs) -> Str | IoError:
+fn load(fs: cap Fs) -> Str | FsError:
   fs.read("settings.txt")
 
 test "works without a disk":
   with fs: Fs:
-    fn read(path: Str) -> Str | IoError:
+    fn read(path: Str) -> Str | FsError:
       "dark mode"
-    fn write(path: Str, data: Str) -> () | IoError:
-      IoError(msg: "read-only")
+    fn write(path: Str, data: Str) -> () | FsError:
+      FsError.Denied(path: path, msg: "read-only")
   assert(load(fs) == "dark mode")
 ```
 
@@ -131,7 +131,7 @@ fn longest(text: Str) -> Int:
 **Tasks.** They belong to a scope, and the scope waits for all of them.
 
 ```water
-fn both(io: cap Io):
+fn both(io: cap Stdio):
   with scope: Scope = Scope.default()
   scope.spawn(() => io.print("one"))
   scope.spawn(() => io.print("two"))
@@ -145,7 +145,7 @@ macro twice(body):
     $body
     $body
 
-fn cheer(io: cap Io):
+fn cheer(io: cap Stdio):
   twice:
     io.print("hip hip hooray")
 ```
@@ -155,8 +155,8 @@ fn cheer(io: cap Io):
 ```water
 #import "string.h" as c
 
-fn c_length(ffi: cap Ffi) -> Int:
-  Int(c.strlen(ffi, "water"))
+fn c_length(ffi: cap Ffi.Unsafe) -> Int:
+  Int(c.strlen("water", ffi))
 ```
 
 There is more in [examples/](examples): a config reader, a web server, checked HTML, and SQLite.

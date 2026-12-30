@@ -1,46 +1,46 @@
 import std.net
 
-fn wait(udp: cap Udp, s: UdpSocket, done: Chan<Str>):
-  match udp.receive(s, 0):
+fn wait(s: UdpSocket, done: Chan<Str>, net: cap Net):
+  match net.receive(s, 0):
     p: Packet -> done.send(p.data)
     None -> done.send("?")
-    e: IoError -> done.send(e.msg)
+    e: NetError -> done.send(e.msg)
   ()
 
-fn close_waiting(udp: cap Udp, clock: cap Clock) -> Str | IoError:
-  let s = udp.open("127.0.0.1", 0)?
+fn close_waiting(net: cap Net, clock: cap Clock) -> Str | NetError:
+  let s = net.open_udp("127.0.0.1", 0)?
   let done = Chan.new<Str>(1)
   with scope: Scope = Scope.default()
   scope.spawn(fn():
-    wait(udp, s, done)
+    wait(s, done, net)
   )
   clock.sleep(20_000_000)
-  udp.close(s)
+  net.close_udp(s)
   match done.recv():
     t: Str -> t
     _ -> "?"
 
-fn next(s: UdpSocket, udp: cap Udp) -> Packet | IoError:
-  match udp.receive(s, 5_000_000_000):
+fn next(s: UdpSocket, net: cap Net) -> Packet | NetError:
+  match net.receive(s, 5_000_000_000):
     p: Packet -> p
-    None -> IoError(msg: "nothing came")
-    e: IoError -> e
+    None -> NetError.Timeout(addr: "", msg: "nothing came")
+    e: NetError -> e
 
-fn main(io: cap Io, udp: cap Udp, clock: cap Clock) -> () | IoError:
-  let a = udp.open("127.0.0.1", 0)?
-  let b = udp.open("127.0.0.1", 0)?
-  udp.send(a, "localhost", b.port, "one\0two")?
-  udp.send(a, "127.0.0.1", b.port, "")?
+fn main(io: cap Stdio, net: cap Net, clock: cap Clock) -> () | NetError:
+  let a = net.open_udp("127.0.0.1", 0)?
+  let b = net.open_udp("127.0.0.1", 0)?
+  net.send_to(a, "localhost", b.port, "one\0two")?
+  net.send_to(a, "127.0.0.1", b.port, "")?
   let p = next(b)?
   io.print(str(p.data, p.host, p.port == a.port))
-  udp.send(b, p.host, p.port, "back")?
+  net.send_to(b, p.host, p.port, "back")?
   io.print(str(next(b)?.data.len()))
   io.print(next(a)?.data)
-  io.print(str(udp.receive(a, 20_000_000)))
-  match udp.send(a, "127.0.0.1", b.port, "x".repeat(70000)):
+  io.print(str(net.receive(a, 20_000_000)))
+  match net.send_to(a, "127.0.0.1", b.port, "x".repeat(70000)):
     () -> io.print("?")
-    IoError -> io.print("too long")
-  io.print(str(udp.send(a, "127.0.0.1", 70000, "x")))
-  udp.close(a)
-  io.print(str(udp.receive(a, 1)))
+    NetError -> io.print("too long")
+  io.print(str(net.send_to(a, "127.0.0.1", 70000, "x")))
+  net.close_udp(a)
+  io.print(str(net.receive(a, 1)))
   io.print(close_waiting()?)

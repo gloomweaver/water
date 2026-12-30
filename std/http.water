@@ -74,14 +74,14 @@ cap App:
 fn reply(body: Str, kind: Str) -> Response:
   Response(headers: [Header(name: "Content-Type", value: kind)], body: body)
 
-fn get(url: Str, net: cap Net) -> Response | HttpErr | IoError:
+fn get(url: Str, net: cap Net) -> Response | HttpErr | NetError:
   send(Request(url: url), Limits(), net)
 
-fn post(url: Str, body: Str, kind: Str, net: cap Net) -> Response | HttpErr | IoError:
+fn post(url: Str, body: Str, kind: Str, net: cap Net) -> Response | HttpErr | NetError:
   send(Request(method: "POST", url: url, headers: [Header(name: "Content-Type", value: kind)], body: body), Limits(), net)
 
 # Any status is a success here, also 404 and 500.
-fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | IoError:
+fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   let to = parse_url(req.url)?
   return HttpErr(msg: "not a method: `" + req.method + "`") if not is_token(req.method)
   var headers = [Header(name: "Host", value: to.authority)]
@@ -98,24 +98,24 @@ fn if_some(yes: Bool, n: Int) -> Int?:
   return n if yes
   None
 
-fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | IoError:
+fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   # A server may answer and close before it has read everything. Its answer counts then.
   let sent = send_all(conn, head, req.body, net)
   var from = Input(conn: conn)
   match read_response(&from, req.method, limits, net):
     res: Response -> res
     e: HttpErr -> e
-    e: IoError:
+    e: NetError:
       sent?
       e
 
-fn send_all(conn: Conn, head: Str, body: Str, net: cap Net) -> () | IoError:
+fn send_all(conn: Conn, head: Str, body: Str, net: cap Net) -> () | NetError:
   # Small messages go out in one piece.
   return net.write(conn, head + body) if body.len() < 65536
   net.write(conn, head)?
   net.write(conn, body)
 
-fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -> Response | HttpErr | IoError:
+fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   while true:
     let head = match read_head(&from, net):
       h: Head -> h
@@ -123,7 +123,7 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
         return HttpErr(msg: "the server closed the connection without an answer")
       e: HttpErr:
         return e
-      e: IoError:
+      e: NetError:
         return e
     let l = head.line
     if l.len() < 12 or version(l[0..8]) == None or l[8] != 32 or l.len() > 12 and l[12] != 32:
@@ -142,7 +142,7 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
   HttpErr(msg: "unreachable")
 
 # Answers requests until `net.stop(l)`, and then waits for the ones that are running. A panic in the handler ends the program.
-fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | IoError:
+fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | NetError:
   let slots = Chan.new<Bool>(limits.tasks)
   with scope: Scope = Scope.default()
   while true:
@@ -156,11 +156,11 @@ fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | IoErro
         )
       None:
         return ()
-      e: IoError:
+      e: NetError:
         return e
   ()
 
-fn answer(conn: Conn, limits: Limits, app: cap App, net: cap Net) -> () | IoError:
+fn answer(conn: Conn, limits: Limits, app: cap App, net: cap Net) -> () | NetError:
   var from = Input(conn: conn)
   match read_request(&from, limits, net):
     req: Request -> write_response(conn, app.handle(req), req.method == "HEAD", net)
@@ -175,9 +175,9 @@ fn answer(conn: Conn, limits: Limits, app: cap App, net: cap Net) -> () | IoErro
         left -= s.len()
       ()
     None -> ()
-    e: IoError -> e
+    e: NetError -> e
 
-fn write_response(conn: Conn, res: Response, head_only: Bool, net: cap Net) -> () | IoError:
+fn write_response(conn: Conn, res: Response, head_only: Bool, net: cap Net) -> () | NetError:
   let empty = res.status == 204 or res.status == 304 or res.status < 200
   let bad = res.status < 200 or res.status > 999
   let line = "HTTP/1.1 " + str(res.status) + " " + reason(res.status)
@@ -189,14 +189,14 @@ fn write_response(conn: Conn, res: Response, head_only: Bool, net: cap Net) -> (
     HttpErr -> ()
   net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 
-fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | IoError:
+fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | NetError:
   let head = match read_head(&from, net):
     h: Head -> h
     None:
       return None
     e: HttpErr:
       return e
-    e: IoError:
+    e: NetError:
       return e
   let parts = head.line.split(" ")
   return HttpErr(msg: "bad request line") if parts.len() != 3 or not is_token(parts[0]) or parts[1].is_empty()
@@ -216,14 +216,14 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
           return e
         _ -> ()
       match net.write(from.conn, "HTTP/1.1 100 Continue\r\n\r\n"):
-        e: IoError:
+        e: NetError:
           return e
         _ -> ()
     None -> ()
   match read_body(&from, head.headers, false, limits.body, net):
     body: Str -> Request(method: parts[0], url: parts[1], headers: head.headers, body: body)
     e: HttpErr -> e
-    e: IoError -> e
+    e: NetError -> e
 
 # What was read from a connection, from `at` on not used yet.
 struct Input:
@@ -238,7 +238,7 @@ struct Head:
 const MAX_HEAD: Int = 65536
 
 # Reads some more bytes. False at the end.
-fn more(from: inout Input, net: cap Net) -> Bool | IoError:
+fn more(from: inout Input, net: cap Net) -> Bool | NetError:
   let s = net.read(from.conn, 65536)?
   if from.at > 0:
     from.buf = from.buf[from.at..from.buf.len()]
@@ -247,7 +247,7 @@ fn more(from: inout Input, net: cap Net) -> Bool | IoError:
   not s.is_empty()
 
 # Everything up to the next `end`, which is skipped. None at the end of the input.
-fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str? | HttpErr | IoError:
+fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str? | HttpErr | NetError:
   var seen = 0
   while true:
     let rest = from.buf[from.at..from.buf.len()]
@@ -268,18 +268,18 @@ fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str? | HttpErr 
         if not go:
           return None if seen == 0
           return HttpErr(msg: "the message is cut off")
-      e: IoError:
+      e: NetError:
         return e
   None
 
-fn read_head(from: inout Input, net: cap Net) -> Head? | HttpErr | IoError:
+fn read_head(from: inout Input, net: cap Net) -> Head? | HttpErr | NetError:
   let text = match until(&from, "\r\n\r\n", MAX_HEAD, net):
     s: Str -> s
     None:
       return None
     e: HttpErr:
       return e
-    e: IoError:
+    e: NetError:
       return e
   let lines = text.split("\r\n")
   var headers = []
@@ -316,7 +316,7 @@ fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
         None -> HttpErr(msg: "bad Content-Length")
     None -> None
 
-fn read_body(from: inout Input, headers: [Header], to_end: Bool, max: Int, net: cap Net) -> Str | HttpErr | IoError:
+fn read_body(from: inout Input, headers: [Header], to_end: Bool, max: Int, net: cap Net) -> Str | HttpErr | NetError:
   match body_length(headers, max):
     e: HttpErr -> e
     n: Int:
@@ -328,13 +328,13 @@ fn read_body(from: inout Input, headers: [Header], to_end: Bool, max: Int, net: 
         return HttpErr(msg: "the body is too long", status: 413) if from.buf.len() - from.at > max
       from.buf[from.at..from.buf.len()]
 
-fn take(from: inout Input, n: Int, net: cap Net) -> Str | HttpErr | IoError:
+fn take(from: inout Input, n: Int, net: cap Net) -> Str | HttpErr | NetError:
   while from.buf.len() - from.at < n:
     return HttpErr(msg: "the message is cut off") if not more(&from, net)?
   from.at += n
   from.buf[from.at - n..from.at]
 
-fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | IoError:
+fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | NetError:
   var out = ""
   while true:
     let l = line(&from, net)?
@@ -358,12 +358,12 @@ fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | IoE
     break if l.is_empty()
   out
 
-fn line(from: inout Input, net: cap Net) -> Str | HttpErr | IoError:
+fn line(from: inout Input, net: cap Net) -> Str | HttpErr | NetError:
   match until(&from, "\r\n", 4096, net):
     s: Str -> s
     None -> HttpErr(msg: "the message is cut off")
     e: HttpErr -> e
-    e: IoError -> e
+    e: NetError -> e
 
 # Only digits, and at most 15 of them.
 fn number(s: Str, base: Int) -> Int?:

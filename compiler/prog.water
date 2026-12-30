@@ -1,5 +1,6 @@
 # The modules of a program, as the driver loads them. Nothing here changes while code is generated.
 import ast
+import reader
 
 # Where a declaration is: `at` counts in the table for its kind.
 struct Decl:
@@ -19,12 +20,32 @@ struct Module:
   imports: Map<Str, Int> = Map()
   tests: [ast.Test] = []
 
+# The token for C code. The prelude declares it as `FfiUnsafe`, because a declaration has no dots.
+const FFI = "Ffi.Unsafe"
+const FFI_ID = "::Ffi.Unsafe"
+
+# Capabilities come after the other parameters, because calls can leave out only the last ones.
+fn in_order(f: ast.Fun) -> () | reader.Error:
+  let caps = f.params.filter(x => is_cap(x))
+  let from = f.params.len() - caps.len()
+  for x in f.params[from..f.params.len()]:
+    if not is_cap(x):
+      var all = f.params.filter(x => not is_cap(x))
+      for c in caps:
+        all.push!(c)
+      return reader.fail("E129", x.name.pos, "capabilities come after the other parameters: `{f.name.s}({all.map(x => x.name.s).join(", ")})`")
+fn is_cap(x: ast.Param) -> Bool:
+  match x.ty:
+    t: ast.Ty -> t.kind is ast.CapOf
+    None -> false
+
 struct Struct:
   generics: [Str]
   fields: [ast.Field]
   funs: Map<Str, Int>  # their places in `Prog.funs`
   fails: Bool = false  # declared with `error`
   impls: [Impl] = []
+  group: Int = 0  # how many errors its group has
 # The capability that a struct implements, and the names of the functions that were written for it
 struct Impl:
   of: ast.Path
@@ -104,6 +125,8 @@ struct Prog:
     return Found(module: m, name: n, decl: self.mods[m].decls[n]) if self.mods[m].decls.has(n)
     return None if home != 0 and n.starts_with("native_")
     return Found(module: 0, name: n, decl: self.mods[0].decls[n]) if self.mods[0].decls.has(n)
+    # The old name of the token, for one release
+    return Found(module: 0, name: FFI, decl: self.mods[0].decls[FFI]) if n == "Ffi" and self.mods[0].decls.has(FFI)
     None
 
   # The module that an imported name stands for
