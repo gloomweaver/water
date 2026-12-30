@@ -107,6 +107,8 @@ cap Fs:
   # What is in a folder, in no order. This is quicker than `list` and `info`.
   fn entries(path: Str) -> [DirEntry] | FsError
   fn info(path: Str) -> FileInfo | FsError
+  # Where a path leads, from the root and without links.
+  fn real_path(path: Str) -> Str | FsError
   fn make_dir(path: Str) -> () | FsError
   # A file or an empty folder.
   fn remove(path: Str) -> () | FsError
@@ -310,6 +312,8 @@ cap Env:
   fn program() -> Str?
   # What it was built for, such as `linux-aarch64` or `macos-x86_64`
   fn platform() -> Str
+  # How many tasks can run at the same moment
+  fn cores() -> Int
   fn get(name: Str) -> Str | EnvError
 
 # Starts tasks. `with scope: Scope = Scope.default()` runs each on a thread of its own, and waits for all of them when
@@ -521,6 +525,9 @@ fn native_Env_args() -> [Str]:
     out.push!(__env_arg<Str>(i))
   out
 
+fn native_Env_cores() -> Int:
+  __env_cores<Int>()
+
 fn native_Env_program() -> Str?:
   let path = __env_program<Str>()
   return None if path == ""
@@ -575,6 +582,11 @@ fn native_Fs_info(path: Str) -> FileInfo | FsError:
   __path_stat<()>(path)
   fs_error(path)?
   FileInfo(size: __path_size<Int>(), is_dir: __path_kind<Int>() == 100, modified: __path_time<Int>(0), is_file: __path_kind<Int>() == 102, accessed: __path_time<Int>(1), created: __path_time<Int>(2), device: __path_device<Int>(), inode: __path_inode<Int>())
+
+fn native_Fs_real_path(path: Str) -> Str | FsError:
+  let real = __path_real<Str>(path)
+  fs_error(path)?
+  real
 
 fn native_Fs_make_dir(path: Str) -> () | FsError:
   __path_make_dir<()>(path)
@@ -806,6 +818,11 @@ impl Fs for FsLimit:
     let r = self.inner.entries(rule_clean(path))
     limit_leave(e)
     r
+  fn real_path(self, path: Str) -> Str | FsError:
+    let e = limit_enter(path, self.reads, self.writes, false, self.inner)?
+    let r = self.inner.real_path(rule_clean(path))
+    limit_leave(e)
+    r
   fn info(self, path: Str) -> FileInfo | FsError:
     let e = limit_enter(path, self.reads, self.writes, false, self.inner)?
     let r = self.inner.info(rule_clean(path))
@@ -900,6 +917,8 @@ impl Env for EnvLimit:
     self.inner.program()
   fn platform(self) -> Str:
     self.inner.platform()
+  fn cores(self) -> Int:
+    self.inner.cores()
   fn get(self, name: Str) -> Str | EnvError:
     if limit_find(RULE_NAME, self.reads, name) == "":
       return EnvError.Denied(name: name, msg: name + ": the limit of this capability does not allow it")

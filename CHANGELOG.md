@@ -18,7 +18,7 @@ fixes things.
 * `project.water`: the name and main file of a project, what the program may do, its libraries and macros, and what each of them may do. A library
   that asks for more is an error, whatever the program has. `water init` makes one. See [docs/permissions.md](docs/permissions.md).
 * Lists have `any`, `all` and `position`, which take a function.
-* `fs.entries` lists a folder with the kind of each entry, `fs.info` also has the times, the device and the inode, and `io.stream` tells whether
+* `fs.entries` lists a folder with the kind of each entry, `fs.info` also has the times, the device and the inode, `fs.real_path` tells where a path leads, `env.cores` how many tasks can run at the same moment, and `io.stream` tells whether
   the input or output is a terminal, a file or a pipe.
 * `water test` without a file runs every test of the project. Tests run several at once, each with the same random numbers every time, and one that
   crashes no longer stops the others.

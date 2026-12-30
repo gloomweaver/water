@@ -3,6 +3,14 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __APPLE__
+#include <malloc/malloc.h>
+#define SIZE_OF malloc_size
+#else
+#include <malloc.h>
+#include <sched.h>
+#define SIZE_OF malloc_usable_size
+#endif
 #include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
@@ -51,13 +59,6 @@ enum { MAX_SPARE = 1 << 18 };
 
 #ifdef WORKER
 // A run of code for `eval` may use only so much memory.
-#ifdef __APPLE__
-#include <malloc/malloc.h>
-#define SIZE_OF malloc_size
-#else
-#include <malloc.h>
-#define SIZE_OF malloc_usable_size
-#endif
 static int64_t memory_left = INT64_MAX; static void out_of_room(void);
 static void *counted(void *p) { if (p && (memory_left -= SIZE_OF(p)) < 0) out_of_room(); return p; }
 static void *counted_malloc(size_t n) { if ((int64_t)n < 0 || (int64_t)n > memory_left) out_of_room(); return counted(malloc(n)); }
@@ -164,7 +165,15 @@ void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   if (!b->n) return;
   if (!s->own || s->p != s->own) { Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; return; }
   int inside = b->p >= s->p && b->p < s->p + s->n; int64_t at = inside ? b->p - s->p : 0, n = b->n;
-  char *p = realloc(s->own, s->n + n); if (!p) die_oom();
+  // A text that grows gets room for more, so that adding to it again and again stays quick.
+  char *p = s->own; size_t need = s->n + n;
+  if (SIZE_OF(p) < need) {
+    size_t more = need / 2;
+#ifdef WORKER
+    if ((int64_t)(need + more) > memory_left) more = 0;
+#endif
+    p = realloc(p, need + more); if (!p) die_oom();
+  }
   memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;
 }
 int64_t rt_str_find(Str *a, Str *b) { if (!b->n) return 0; char *r = a->n ? memmem(a->p, a->n, b->p, b->n) : 0; return r ? r - a->p : -1; }
@@ -506,7 +515,17 @@ static int at_open(Str *path, int flags) {
 void rt_fs_read(Str *o, Str *path) {
   *o = (Str){"", 0, 0};
   int fd = at_open(path, O_RDONLY); if (fd < 0) return;
-  size_t n = 0, cap = 0; char *b = 0;
+  size_t n = 0, cap = 0; char *b = 0; struct stat st;
+  if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {  // the usual case, with nothing to copy
+    Str r = new_str(st.st_size);
+    while ((int64_t)n < r.n) {
+      ssize_t k = read(fd, r.p + n, r.n - n);
+      if (k > 0) n += k; else if (!k) break; else if (errno != EINTR) { last_errno = errno; break; }
+    }
+    close(fd); r.n = n;
+    if (last_errno || !n) rt_str_drop(&r); else *o = r;
+    return;
+  }
   for (;;) {
     if (cap - n < 65536) { cap = cap * 2 + 65536; b = realloc(b, cap); if (!b) die_oom(); }
     ssize_t k = read(fd, b + n, cap - n);
@@ -528,6 +547,12 @@ int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, 
 int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0); } }
 static int g_argc; static char **g_argv;
+int64_t rt_env_cores(void) {
+#ifdef __linux__
+  cpu_set_t set; if (!sched_getaffinity(0, sizeof set, &set)) return CPU_COUNT(&set);
+#endif
+  long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 1 ? 1 : n;
+}
 int64_t rt_env_argc(void) { return g_argc; }
 void rt_env_arg(Str *o, int64_t i) { Str s = {g_argv[i], strlen(g_argv[i]), 0}; rt_str_copy(o, &s); }
 void rt_env_program(Str *o) {
@@ -890,6 +915,27 @@ void rt_path_stat(Str *path) {
   At a; if (!at_path(path, 0, 1, &a)) return;
   if (fstatat(a.fd, a.name, &stat_, a.flags ? AT_SYMLINK_NOFOLLOW : 0)) last_errno = errno;
   at_end(&a);
+}
+// Where a path leads, from the root and without links
+void rt_path_real(Str *o, Str *path) {
+  *o = (Str){"", 0, 0};
+  At a; if (!at_path(path, 0, 1, &a)) return;
+#ifdef __APPLE__
+  int fd = openat(a.fd, a.name, O_EVTONLY | O_CLOEXEC | (a.flags ? O_NOFOLLOW : 0));
+#else
+  int fd = openat(a.fd, a.name, O_PATH | O_CLOEXEC | (a.flags ? O_NOFOLLOW : 0));
+#endif
+  if (fd < 0) last_errno = errno;
+  at_end(&a); if (fd < 0) return;
+  char to[4097];
+#ifdef __APPLE__
+  ssize_t n = fcntl(fd, F_GETPATH, to) < 0 ? -1 : (ssize_t)strlen(to);
+#else
+  char name[40]; snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
+  ssize_t n = readlink(name, to, sizeof to - 1);
+#endif
+  if (n < 0) last_errno = errno; else { Str r = {to, n, 0}; rt_str_copy(o, &r); }
+  close(fd);
 }
 int64_t rt_stream(int64_t n) { if (fstat((int)n, &stat_)) memset(&stat_, 0, sizeof stat_); return isatty((int)n); }
 int64_t rt_path_size(void) { return stat_.st_size; }
