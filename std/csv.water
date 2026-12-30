@@ -1,0 +1,178 @@
+# SPDX-License-Identifier: MIT-0
+
+# Tables as text with commas (RFC 4180).
+#
+#   let rows = csv.parse(text)?                   a list of rows, which are lists of texts
+#   csv.write(rows)                               the other way round
+#   csv.Format(sep: ';').parse(text)?             with another separator, which `write` takes too
+#
+# The first row is a row like the others, even if it has the names of the columns: `rows[0].position(x => x == "price")` finds one.
+# A file that is too big for the memory goes through a `Reader`.
+
+import std.bytes
+import std.io
+
+error CsvErr:
+  msg: Str
+  line: Int
+
+fn parse(text: Str) -> [[Str]] | CsvErr:
+  Format().parse(text)
+fn write(rows: [[Str]]) -> Str:
+  Format().write(rows)
+
+# Every row has as many cells as the first one, unless `uneven` allows others.
+struct Format:
+  sep: Char = ','
+  uneven: Bool = false
+
+  fn parse(self, text: Str) -> [[Str]] | CsvErr:
+    let sep = separator(self.sep)
+    var rows: [[Str]] = []
+    var at = after_mark(text)
+    var line = 1
+    while at < text.len():
+      let row = read_row(text, at, sep, line)?
+      if not row.blank:
+        if not self.uneven and rows.len() > 0:
+          same_length(row.cells.len(), rows[0].len(), line)?
+        rows.push!(row.cells)
+      line += row.lines
+      at = row.end
+    rows
+  # Lines end with `\n`. Cells have quotes only where they need them.
+  fn write(self, rows: [[Str]]) -> Str:
+    var out = ""
+    for row in rows:
+      out += self.line(row)
+    out
+  # One row, with its line end
+  fn line(self, cells: [Str]) -> Str:
+    let sep = separator(self.sep)
+    var out = ""
+    for i in 0..cells.len():
+      if i > 0:
+        out += str(self.sep)
+      let cell = cells[i]
+      # A row with one empty cell would look like an empty line.
+      if needs_quotes(cell, sep) or cell == "" and cells.len() == 1:
+        out += "\"" + cell.replace("\"", "\"\"") + "\""
+      else:
+        out += cell
+    out + "\n"
+
+# Reads row by row and holds only one of them:
+#
+#   with from: io.Source = io.FileSource(file: f, fs: fs)
+#   var rows = csv.Reader()
+#   while true:
+#     match rows.next!(from)?:
+#       row: [Str] -> use(row)
+#       ...
+#
+# After an error it cannot be used any more. `max` limits the length of one row.
+struct Reader:
+  format: Format = Format()
+  max: Int = 16777216
+  input: io.Reader = io.Reader()
+  line: Int = 1
+  # The number of cells in the first row
+  width: Int? = None
+
+  # The next row, or None at the end
+  fn next(self: inout Self, from: cap io.Source) -> [Str]? | CsvErr | IoError:
+    let sep = separator(self.format.sep)
+    while true:
+      var text = ""
+      var quotes = 0
+      # A line end inside of quotes belongs to a cell, so a row ends where the quotes so far come in pairs.
+      while true:
+        let more = self.input.until!("\n", from) else(e):
+          return e if e is IoError or text == ""
+          # `read_row` says which quote has no end.
+          break
+        text += more + "\n"
+        quotes += quotes_in(more)
+        break if quotes % 2 == 0
+        return CsvErr(msg: "a row is longer than {self.max} bytes", line: self.line) if text.len() > self.max
+      let row = read_row(text, if self.line == 1 then after_mark(text) else 0, sep, self.line)?
+      let line = self.line
+      self.line += row.lines
+      continue if row.blank
+      if not self.format.uneven:
+        same_length(row.cells.len(), self.width ?? row.cells.len(), line)?
+        self.width = row.cells.len()
+      return row.cells
+    None
+
+struct Row:
+  cells: [Str]
+  # Where the next one starts
+  end: Int
+  lines: Int
+  blank: Bool = false
+
+const QUOTE: U8 = 34
+const NEWLINE: U8 = 10
+const RETURN: U8 = 13
+
+fn separator(c: Char) -> U8:
+  if Int(c) > 127 or c == '"' or c == '\n' or c == '\r':
+    panic("this cannot separate the cells of a table: {c}")
+  U8(c)
+# Some programs for tables start their files with a mark for UTF-8.
+fn after_mark(text: Str) -> Int:
+  if text.starts_with("\u{feff}") then 3 else 0
+fn same_length(got: Int, want: Int, line: Int) -> () | CsvErr:
+  return if got == want
+  CsvErr(msg: "line {line} has {got} {if got == 1 then "cell" else "cells"} instead of {want}", line: line)
+fn quotes_in(s: Str) -> Int:
+  bytes.count(s, QUOTE)
+fn needs_quotes(cell: Str, sep: U8) -> Bool:
+  for i in 0..cell.len():
+    let c = cell[i]
+    return true if c == sep or c == QUOTE or c == NEWLINE or c == RETURN
+  # Some readers drop spaces at the ends.
+  cell != cell.trim() or cell.starts_with("\u{feff}")
+
+# Where the line ends, if it does so at `i`: behind `\n` or `\r\n`, or a `\r` at the very end. 0 otherwise.
+fn line_end(text: Str, i: Int) -> Int:
+  return i + 1 if text[i] == NEWLINE
+  return 0 if text[i] != RETURN
+  return i + 1 if i + 1 == text.len()
+  if text[i + 1] == NEWLINE then i + 2 else 0
+
+fn read_row(text: Str, start: Int, sep: U8, first: Int) -> Row | CsvErr:
+  var cells = []
+  var i = start
+  var line = first
+  return Row(cells: [], end: line_end(text, i), lines: 1, blank: true) if i < text.len() and line_end(text, i) > 0
+  while true:
+    var cell = ""
+    if i < text.len() and text[i] == QUOTE:
+      let opened = line
+      i += 1
+      while true:
+        let n = bytes.find(text[i..text.len()], QUOTE) else:
+          return CsvErr(msg: "the quote in line {opened} has no end", line: opened)
+        cell += text[i..i + n]
+        line += bytes.count(text[i..i + n], NEWLINE)
+        i += n + 1
+        break if i >= text.len() or text[i] != QUOTE
+        cell += "\""
+        i += 1
+      if i < text.len() and text[i] != sep and line_end(text, i) == 0:
+        return CsvErr(msg: "line {line} goes on after a closing quote; a quote inside of quotes is written twice", line: line)
+    else:
+      let from = i
+      while i < text.len() and text[i] != sep and line_end(text, i) == 0:
+        if text[i] == QUOTE:
+          return CsvErr(msg: "line {line} has a quote inside of a cell that does not start with one", line: line)
+        i += 1
+      cell = text[from..i] + ""
+    cells.push!(cell)
+    return Row(cells: cells, end: i, lines: line - first + 1) if i >= text.len()
+    let end = line_end(text, i)
+    return Row(cells: cells, end: end, lines: line - first + 1) if end > 0
+    i += 1
+  panic("still here")

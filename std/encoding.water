@@ -1,0 +1,132 @@
+# SPDX-License-Identifier: MIT-0
+
+# Bytes as text, as in RFC 4648.
+#
+#   encoding.hex(data)              48656c6c6f
+#   encoding.base64(data)           SGVsbG8=
+#   encoding.base64_url(data)       SGVsbG8, for addresses, cookies and names of files
+#
+# `from_hex`, `from_base64` and `from_base64_url` go back. They take nothing that these functions would not write, except capital letters
+# in hex and `=` at the end of the URL form. So spaces and line ends are errors: take them out first, `text.replace("\n", "")`.
+
+# `at` is the byte that does not belong there.
+error EncodingErr:
+  msg: Str
+  at: Int
+
+# No tables and no branches that depend on the data, because it may be a key: how long this takes says only how long the data is. That is why
+# the digits are computed, and with `+%`, which has no check.
+
+# 0 to 15 as `0` to `9` and `a` to `f`
+fn hex_digit(n: Int) -> U8:
+  U8.wrap(n +% 48 +% ((9 -% n) >> 8 & 39))
+# The value of a digit, or a number below 0
+fn hex_value(c: U8) -> Int:
+  let n = Int(c)
+  # `- 1` is there for bytes that are no digit.
+  let digit = between(n, 48, 57) & n -% 48 +% 1
+  let letter = between(n | 32, 97, 102) & (n | 32) -% 87 +% 1
+  (digit | letter) -% 1
+# All bits if `low <= n <= high`, and none otherwise
+fn between(n: Int, low: Int, high: Int) -> Int:
+  -1 ^ (n -% low | high -% n) >> 63
+
+fn hex(data: Str) -> Str:
+  var out = []
+  for i in 0..data.len():
+    let n = Int(data[i])
+    out.push!(hex_digit(n >> 4))
+    out.push!(hex_digit(n & 15))
+  out.text()
+
+fn from_hex(text: Str) -> Str | EncodingErr:
+  return EncodingErr(msg: "hex needs two digits for each byte", at: text.len()) if text.len() % 2 != 0
+  var out = []
+  var bad = 0
+  for i in 0..text.len() / 2:
+    let n = hex_value(text[2 * i]) << 4 | hex_value(text[2 * i + 1])
+    bad = bad | n
+    out.push!(U8.wrap(n))
+  return misplaced(text, c => hex_value(c) >= 0, "a hex digit") if bad < 0
+  out.text()
+
+# 0 to 63 as a letter, a digit, or one of the last two
+fn base64_digit(n: Int, c62: Int, c63: Int) -> U8:
+  let upper = between(n, 0, 25) & n +% 65
+  let lower = between(n, 26, 51) & n +% 71
+  let digit = between(n, 52, 61) & n -% 4
+  U8.wrap(upper | lower | digit | between(n, 62, 62) & c62 | between(n, 63, 63) & c63)
+fn base64_value(c: U8, c62: Int, c63: Int) -> Int:
+  let n = Int(c)
+  let upper = between(n, 65, 90) & n -% 64
+  let lower = between(n, 97, 122) & n -% 70
+  let digit = between(n, 48, 57) & n +% 5
+  (upper | lower | digit | between(n, c62, c62) & 63 | between(n, c63, c63) & 64) -% 1
+
+fn base64(data: Str) -> Str:
+  write64(data, 43, 47, true)
+fn base64_url(data: Str) -> Str:
+  write64(data, 45, 95, false)
+fn write64(data: Str, c62: Int, c63: Int, pad: Bool) -> Str:
+  var out = []
+  var i = 0
+  while i + 3 <= data.len():
+    let n = Int(data[i]) << 16 | Int(data[i + 1]) << 8 | Int(data[i + 2])
+    out.push!(base64_digit(n >> 18, c62, c63))
+    out.push!(base64_digit(n >> 12 & 63, c62, c63))
+    out.push!(base64_digit(n >> 6 & 63, c62, c63))
+    out.push!(base64_digit(n & 63, c62, c63))
+    i += 3
+  let left = data.len() - i
+  if left > 0:
+    let n = Int(data[i]) << 16 | (if left == 2 then Int(data[i + 1]) << 8 else 0)
+    out.push!(base64_digit(n >> 18, c62, c63))
+    out.push!(base64_digit(n >> 12 & 63, c62, c63))
+    if left == 2:
+      out.push!(base64_digit(n >> 6 & 63, c62, c63))
+    if pad:
+      for _ in left..3:
+        out.push!(U8('='))
+  out.text()
+
+fn from_base64(text: Str) -> Str | EncodingErr:
+  return EncodingErr(msg: "base64 comes in groups of four, with `=` at the end", at: text.len()) if text.len() % 4 != 0
+  read64(text, 43, 47)
+fn from_base64_url(text: Str) -> Str | EncodingErr:
+  if text.ends_with("=") and text.len() % 4 != 0:
+    return EncodingErr(msg: "`=` only fills a group of four", at: text.len() - 1)
+  read64(text, 45, 95)
+fn read64(whole: Str, c62: Int, c63: Int) -> Str | EncodingErr:
+  var end = whole.len()
+  while end > 0 and whole.len() - end < 2 and whole[end - 1] == U8('='):
+    end -= 1
+  let text = whole[0..end]
+  return EncodingErr(msg: "one digit of base64 is not a whole byte", at: end - 1) if end % 4 == 1
+  var out = []
+  var bad = 0
+  var i = 0
+  while i + 4 <= end:
+    let n = base64_value(text[i], c62, c63) << 18 | base64_value(text[i + 1], c62, c63) << 12 | base64_value(text[i + 2], c62, c63) << 6 | base64_value(text[i + 3], c62, c63)
+    bad = bad | n
+    out.push!(U8.wrap(n >> 16))
+    out.push!(U8.wrap(n >> 8))
+    out.push!(U8.wrap(n))
+    i += 4
+  if i < end:
+    let three = i + 3 == end
+    let n = base64_value(text[i], c62, c63) << 18 | base64_value(text[i + 1], c62, c63) << 12 | (if three then base64_value(text[i + 2], c62, c63) << 6 else 0)
+    bad = bad | n
+    out.push!(U8.wrap(n >> 16))
+    if three:
+      out.push!(U8.wrap(n >> 8))
+    # Bits that belong to no byte
+    if bad >= 0 and n & (if three then 255 else 65535) != 0:
+      return EncodingErr(msg: "the last digit of base64 has bits that belong to nothing", at: end - 1)
+  return misplaced(text, c => base64_value(c, c62, c63) >= 0, "a digit of base64") if bad < 0
+  out.text()
+
+fn misplaced(text: Str, good: fn(U8) -> Bool, what: Str) -> EncodingErr:
+  var i = 0
+  while i < text.len() and good(text[i]):
+    i += 1
+  EncodingErr(msg: "byte {i} is not {what}", at: i)

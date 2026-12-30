@@ -1,0 +1,134 @@
+import std.crypto
+import std.encoding
+import std.test
+
+fn same_hex(got: Str, want: Str):
+  assert encoding.hex(got) == want
+
+# `n` bytes: 0, 1, 2 and so on
+fn counted(n: Int) -> Str:
+  var out = []
+  for i in 0..n:
+    out.push!(U8.wrap(i))
+  out.text()
+
+fn hashes():
+  # FIPS 180-4
+  same_hex(crypto.sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  same_hex(crypto.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  same_hex(crypto.sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+  same_hex(crypto.sha512(""), "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+  same_hex(crypto.sha512("abc"), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+  same_hex(crypto.sha512("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"), "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909")
+  # A hash of the hashes of all lengths around the ends of blocks, compared with OpenSSL
+  var small = crypto.Sha256.new()
+  var large = crypto.Sha512.new()
+  for n in 0..300:
+    let s = counted(n)
+    small.add!(crypto.sha256(s))
+    large.add!(crypto.sha512(s))
+    # In parts
+    for cut in [0, 1, 63, 64, 65, 127, 128, 129]:
+      continue if cut > n or n % 7 != 0
+      var a = crypto.Sha256.new()
+      var b = crypto.Sha512.new()
+      a.add!(s[0..cut])
+      b.add!(s[0..cut])
+      # `done` changes nothing.
+      a.done()
+      a.add!(s[cut..n])
+      b.add!(s[cut..n])
+      assert a.done() == crypto.sha256(s)
+      assert b.done() == crypto.sha512(s)
+  same_hex(small.done(), "df90175783c44235cf6aefd935a2c2747f42399416d16789ece339f1fd26d835")
+  same_hex(large.done(), "97248248ab8e9324b9577e93acd92914d32bb25edcacbb91edb75576dea14781b5b477c027835c43a08ddc16cbbcd6d067d159897e5c18aa43aeeb2e49811bb3")
+
+fn proofs():
+  # RFC 4231, test cases 1, 2 and 6
+  same_hex(crypto.hmac_sha256("\u{b}".repeat(20), "Hi There"), "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7")
+  same_hex(crypto.hmac_sha256("Jefe", "what do ya want for nothing?"), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+  same_hex(crypto.hmac_sha512("\u{b}".repeat(20), "Hi There"), "87aa7cdea5ef619d4ff0b4241a1d6cb02379f4e2ce4ec2787ad0b30545e17cdedaa833b7d6b8a702038b274eaea3f4e4be9d914eeb61f1702e696c203a126854")
+  same_hex(crypto.hmac_sha512("Jefe", "what do ya want for nothing?"), "164b7a7bfcf819e2e395fbe73b56e0a387bd64222e831fd610270cd7ea2505549758bf75c05a994a6d034f65f8f0e6fdcaeab1a34d4a6b4b636e070a38bce737")
+  let long = encoding.from_hex("aa".repeat(131)) ?? ""
+  let text = "Test Using Larger Than Block-Size Key - Hash Key First"
+  same_hex(crypto.hmac_sha256(long, text), "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54")
+  same_hex(crypto.hmac_sha512(long, text), "80b24263c7c1a3ebb71493c1dd7be8b49b46d1f41b4aeec1121b013783f8f3526b56d037e05f2598bd0fd2215d6a1e5295e64f73f63f0aec8b915a985d786598")
+  assert crypto.same("", "") and crypto.same("abc", "abc")
+  assert not crypto.same("abc", "abd") and not crypto.same("abc", "bbc") and not crypto.same("abc", "abcd") and not crypto.same("", "a")
+
+fn passwords(rand: cap Rand) -> () | crypto.BadHash:
+  # RFC 7693
+  same_hex(crypto.blake2b("abc", 64), "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d17d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923")
+  # RFC 9106
+  let four = crypto.Argon2(memory: 32.kb, passes: 3, lanes: 4)
+  same_hex(crypto.argon2id_with("\u{1}".repeat(32), "\u{2}".repeat(16), "\u{3}".repeat(8), "\u{4}".repeat(12), four, 32), "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659")
+  # From the tests of the C library
+  for stored in ["$argon2id$v=19$m=256,t=2,p=1$c29tZXNhbHQ$nf65EOgLrQMR/uIPnA4rEsF5h7TKyQwu9U1bMCHGi/4", "$argon2id$v=19$m=256,t=2,p=2$c29tZXNhbHQ$bQk8UB/VmZZF4Oo79iDXuL5/0ttZwg2f/5U52iv1cDc"]:
+    assert crypto.check_password("password", stored)?
+    assert not crypto.check_password("Password", stored)?
+    assert not crypto.check_password("", stored)?
+
+  let quick = crypto.Argon2(memory: 64.kb, passes: 1)
+  let a = quick.hash("correct horse")
+  let b = quick.hash("correct horse")
+  assert a != b and a.starts_with("$argon2id$v=19$m=64,t=1,p=1$") and a.len() == 94
+  assert crypto.check_password("correct horse", a)? and crypto.check_password("correct horse", b)?
+  assert not crypto.check_password("correct horse ", a)?
+  assert quick.made(a) and not crypto.Argon2().made(a) and not quick.made("")
+  let odd = quick.hash("\0é" + "x".repeat(1000))
+  assert crypto.check_password("\0é" + "x".repeat(1000), odd)? and not crypto.check_password("", odd)?
+  for bad in ["", "secret", a + "=", a[0..60], a.replace("argon2id", "argon2i"), a.replace("v=19", "v=16"), a.replace("m=64", "m=7"), a.replace("m=64", "m=999999999"), a.replace("t=1", "t=0"), a.replace("t=1", "t=-1"), a.replace("p=1", "p=65"), a.replace("p=1", "p=1,x=2"), a + "$"]:
+    assert crypto.check_password("correct horse", bad) is crypto.BadHash
+
+fn signed() -> () | crypto.BadKey | crypto.SignedErr:
+  let clock = test.FakeClock.new(1_800_000_000.s)
+  let rand = test.FakeRand.new(1)
+  let key = crypto.Key.new(rand)
+  let other = crypto.Key.new(rand)
+  let s = key.sign("session", "user 17", 60.s, clock)
+  assert key.open("session", s, clock)? == "user 17"
+  assert crypto.Key.from_text(key.text())?.open("session", s, clock)? == "user 17"
+  assert other.open("session", s, clock) is crypto.SignedErr.Forged
+  assert key.open("cart", s, clock) is crypto.SignedErr.Forged
+  # Any changed byte, and any missing one
+  for i in 0..s.len():
+    let c = if s[i] == U8('A') then "B" else "A"
+    assert key.open("session", s[0..i] + c + s[i + 1..s.len()], clock) is crypto.SignedErr.Forged
+    assert key.open("session", s[0..i], clock) is crypto.SignedErr.Forged
+  for bad in ["", ".", "..", "...", s + ".", s + "=", "." + s]:
+    assert key.open("session", bad, clock) is crypto.SignedErr.Forged
+  # Every byte can be in the value and in the name.
+  let all = counted(256)
+  assert key.open(all, key.sign(all, all, 1.s, clock), clock)? == all
+  assert key.open("", key.sign("", "", 1.s, clock), clock)? == ""
+  # The end
+  clock.sleep(59.s)
+  assert key.open("session", s, clock)? == "user 17"
+  clock.sleep(2.s)
+  assert key.open("session", s, clock) is crypto.SignedErr.Expired
+  assert key.open("cart", s, clock) is crypto.SignedErr.Forged
+  # Keys
+  assert crypto.Key.from_text("") is crypto.BadKey
+  assert crypto.Key.from_text("changeme") is crypto.BadKey
+  assert crypto.Key.from_text("not base64!") is crypto.BadKey
+  assert crypto.Key.from_text(encoding.base64(counted(31))) is crypto.BadKey
+  assert crypto.Key.from_text(encoding.base64(counted(32))).has_value()
+  assert crypto.Key.from_text(crypto.token(rand)).has_value()
+  assert "{key}" == "Key(..)"
+
+type Fail = crypto.BadHash | crypto.BadKey | crypto.SignedErr
+
+fn main(io: cap Stdio, rand: cap Rand) -> () | Fail:
+  hashes()
+  proofs()
+  passwords()?
+  signed()?
+  # From the system
+  let a = crypto.token()
+  assert a.len() == 43 and a != crypto.token()
+  for n in 0..20:
+    assert crypto.random(n).len() == n
+  # The same in each run with a stand-in, and only then
+  let fake = test.FakeRand.new(7)
+  io.print("{crypto.token(fake)} {encoding.hex(crypto.random(3, fake))}")
+  io.print(crypto.Argon2(memory: 64.kb).hash("secret", fake))

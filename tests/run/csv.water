@@ -1,0 +1,87 @@
+import std.csv
+import std.io
+
+fn shown(r: [[Str]] | csv.CsvErr) -> Str:
+  match r:
+    rows: [[Str]] -> str(rows)
+    e: csv.CsvErr -> "line {e.line}: {e.msg}"
+
+# The same through a `Reader`, which gets `step` bytes at a time
+fn read_all(text: Str, step: Int, format: csv.Format) -> [[Str]] | csv.CsvErr | IoError:
+  var at = 0
+  with from: io.Source:
+    fn read(max: Int) -> Str | IoError:
+      let start = at
+      at = min(text.len(), at + step)
+      text[start..at] + ""
+  var r = csv.Reader(format: format)
+  var rows: [[Str]] = []
+  while true:
+    match r.next!(from):
+      row: [Str] -> rows.push!(row)
+      None:
+        break
+      e: csv.CsvErr:
+        return e
+      e: IoError:
+        return e
+  rows
+
+fn main(io: cap Stdio) -> () | csv.CsvErr | IoError:
+  let texts = [
+    "",
+    "\n\n",
+    "a",
+    "a,b\n1,2\n",
+    "a,b\r\n1,2\r\n",
+    "a,b\r\n1,2\r",
+    "a,\n,\n",
+    "\"a\",\"b,c\"\n\"say \"\"hi\"\"\",\"two\nlines\"\n",
+    "\"\"\n\na\n",
+    "\u{feff}name\nx\n",
+    "\u{feff}\"name\"\nx",
+    " a , b \n",
+    "a\rb,c\n",
+    # Errors
+    "a,b\n1\n",
+    "a\n1,2\n",
+    "a,b\n\n\n1,\"2\n3\"\n4,5,6\n",
+    "a\"b\n",
+    "x\n\"a\"b\n",
+    "x\n\"a\nb\"c\n",
+    "x\n\"open\nand\non",
+    "\"",
+  ]
+  for t in texts:
+    let whole = shown(csv.parse(t))
+    io.print("{str([t])} {whole}")
+    for step in [1, 3, 1000]:
+      match read_all(t, step, csv.Format()):
+        rows: [[Str]]:
+          assert str(rows) == whole
+        e: csv.CsvErr:
+          assert "line {e.line}: {e.msg}" == whole
+        e: IoError:
+          return e
+
+  let odd = csv.Format(sep: ';', uneven: true)
+  io.print(shown(odd.parse("a;b,c\n1\n\"x;y\";2;3\n")))
+  io.print(shown(read_all("a;b,c\n1\n\"x;y\";2;3\n", 2, odd)?))
+
+  let rows = [["name", "price"], ["a, b", "1.5"], ["say \"hi\"", ""], ["two\nlines", " x"], ["\r", "é"]]
+  io.print(csv.write(rows))
+  assert csv.parse(csv.write(rows))? == rows
+  assert odd.parse(odd.write(rows))? == rows
+  # An empty line would be no row.
+  assert csv.parse(csv.write([[""], ["x"]]))? == [[""], ["x"]]
+  io.print(odd.line(["a;b", "a,b"]).trim())
+
+  # A row that never ends
+  var r = csv.Reader(max: 100)
+  var start = "\""
+  with endless: io.Source:
+    fn read(max: Int) -> Str | IoError:
+      replace(&start, "") + "x\n"
+  match r.next!(endless):
+    e: csv.CsvErr -> io.print(e.msg)
+    _ -> io.print("it ended")

@@ -31,6 +31,8 @@ fixes things.
 * `http.serve` keeps connections open for more requests, which makes small ones several times faster. Clients that wait for the end of the connection have to
   send `Connection: close`, or use the `Content-Length`.
 * `std.time`: moments, dates, spans, formats such as `[day].[month].[year]`, RFC 3339, the dates of HTTP, and time zones.
+* `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies.
+* `std.encoding` has hex and base64, and `std.csv` reads and writes tables.
 
 ## 0.4.0
 

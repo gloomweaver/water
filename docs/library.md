@@ -119,6 +119,10 @@ Each needs an `import`, such as `import std.json`.
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
 | `std.time` | moments, dates, spans and time zones, and texts of them, see [below](#dates-and-times-stdtime) |
 | `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords |
+| `std.encoding` | `hex`, `base64` and `base64_url`, and `from_hex` and so on for the way back |
+| `std.csv` | `parse(text)` gives a list of rows, `write(rows)` a text. `Reader` reads a large file row by row |
+| `std.crypto` | hashes, HMAC, random bytes, passwords and signed values, [see below](#keys-and-passwords-stdcrypto) |
+| `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords, which `std.crypto` is for |
 | `std.mem` | `Pool<T>`, for values that refer to each other by keys |
 | `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv`, `FakeStdio` and `FakeLog`, for tests |
 
@@ -446,3 +450,66 @@ fn shown(at: time.Moment, name: Str, fs: cap Fs.limit(read: "/usr/share/zoneinfo
 **Limits.** Years go from 0 to 9999, and a `Moment` from 1677 to 2262, which is what an `Int` of nanoseconds has room for. Numbers and texts from outside give a `TimeError` if they do not fit:
 `time.date(y, m, d)`, `time.from_unix(seconds)` and everything that reads. Calculating beyond the limits, or with a `Date` that does not exist, stops the program, like an `Int` that does not
 fit. Leap seconds are read as the second after them. Dates before 1582 go by today's calendar, not by the one of their time. Names of months and weekdays are English.
+## Tables: `std.csv`
+
+```water
+import std.csv
+
+fn total(text: Str) -> F64 | csv.CsvErr | ParseError:
+  let rows = csv.parse(text)?
+  let price = rows[0].position(name => name == "price") ?? 0
+  var sum = 0.0
+  for row in rows[1..rows.len()]:
+    sum += row[price].parse_float()?
+  sum
+```
+
+Every row has to have as many cells as the first one, so `row[price]` is always there. `csv.Format(sep: ';', uneven: true)` changes the separator and this
+rule, and has the same `parse` and `write`. A cell that starts with `=` is a formula for some programs that open such files, so be careful with cells that
+strangers wrote.
+
+## Keys and passwords: `std.crypto`
+
+| Function | Does |
+| --- | --- |
+| `sha256(data)`, `sha512(data)` | a hash of 32 or 64 bytes. `Sha256.new()`, `add!(part)` and `done()` do it in parts |
+| `hmac_sha256(key, data)`, `hmac_sha512(key, data)` | proves that `data` comes from somebody with the key |
+| `same(a, b)` | whether two secrets are equal, without showing by the time it takes where they differ. Use it instead of `==` |
+| `random(n)`, `token()` | `n` random bytes, or a random text of 43 characters. Both need `cap Rand` |
+| `hash_password(password)` | what to store instead of a password. Needs `cap Rand` |
+| `check_password(password, stored)` | `Bool`, or `BadHash` if `stored` is damaged |
+| `Key.new()`, `Key.from_text(text)`, `key.text()` | a key for signed values, to store as text |
+| `key.sign(name, value, lasts)`, `key.open(name, signed)` | a value that others keep but cannot change, such as a cookie. Both need `cap Clock` |
+
+Hashes and random bytes are bytes, so `encoding.hex(crypto.sha256(data))` is the way to print one.
+
+```water
+import std.crypto
+
+fn sign_up(password: Str, rand: cap Rand) -> Str:
+  crypto.hash_password(password)
+
+fn log_in(user: Int, password: Str, stored: Str, key: crypto.Key, clock: cap Clock) -> Str? | crypto.BadHash:
+  return None if not crypto.check_password(password, stored)?
+  key.sign("session", "{user}", 7 * 24 * 3600.s)
+
+fn user_of(cookie: Str, key: crypto.Key, clock: cap Clock) -> Str | crypto.SignedErr:
+  key.open("session", cookie)
+```
+
+* **Passwords** are hashed with Argon2id, 19 MB of memory and 2 passes, which takes about 40 ms in a program built with `--release` and five times that
+  without. Each call takes that memory, so limit how many run at once. `crypto.Argon2(memory: 64.mb, passes: 3).hash(password)` costs more, and `made(stored)` says
+  whether a stored text has these settings. The text is the usual `$argon2id$v=19$m=19456,t=2,p=1$...`, which other languages read, too.
+* **Signed values** can be read by everybody; they are not encrypted. `open` gives `SignedErr.Forged` or `SignedErr.Expired` if something is wrong, also if the value was
+  signed under another name. A key has 32 bytes at least. A value counts until its time is over: to end a session early, the program has to remember that itself. To
+  change keys, sign with the new one and try both for a while: `new.open("session", cookie) ?? old.open("session", cookie)?`.
+* **Randomness** comes from the system through `cap Rand`. No limit and no setting makes it predictable. Only a stand-in in a test does, and that has to be passed on purpose.
+
+**What this does not protect against**
+
+* Nobody has audited it. It is written in Water and gives the same results as the official examples of each algorithm.
+* The code compares, signs and encodes without branches or places in memory that depend on a secret, but the compiler does not promise to keep it so. As the algorithm wants it, the second half of
+  Argon2id reads places that depend on the password, which another program on the same processor may notice through the cache.
+* Secrets stay in memory after their use, until something else is written there. A `Str` with a key can also be printed, unlike a `Key`, whose text is `Key(..)`.
+* If a login answers sooner for a name that does not exist, it shows which names do. Check the password against some stored text in that case, too.
+* There is no encryption, SHA-1 or MD5.
