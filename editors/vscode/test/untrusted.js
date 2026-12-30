@@ -34,8 +34,11 @@ exports.run = async () => {
       const [to] = await run('vscode.executeDefinitionProvider', doc.uri, at)
       assert.equal(path.basename((to.uri || to.targetUri).fsPath), 'shapes.water')
       await vscode.window.activeTextEditor.edit(e => e.insert(new vscode.Position(0, 0), 'const   N=1\n'))
-      await run('editor.action.formatDocument')
-      await until('the formatted text', () => doc.getText().startsWith('const N = 1\n'))
+      // VS Code drops this command if it still has to do with the change before it.
+      await until('the formatted text', async () => {
+        await run('editor.action.formatDocument')
+        return doc.getText().startsWith('const N = 1\n')
+      })
     },
     async 'a macro does not run, and a note says so'() {
       const doc = await open('macros.water')
