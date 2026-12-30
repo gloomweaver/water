@@ -1,0 +1,190 @@
+# Every function of a capability with a limit: what it lets through, and what it does not. What cannot return an error stops the
+# program, so this one starts itself again for each of those. `limits.water` has the rules themselves.
+type Fail = FsError | NetError | ProcError | IoError
+
+fn no(x: Str, denied: Bool) -> Str:
+  if denied then "" else x + " was not denied; "
+# Nothing but "none got through" if all were denied
+fn all(what: Str, texts: [Str]) -> Str:
+  let got = texts.join("")
+  what + ": " + if got == "" then "none got through" else got
+
+fn files(fs: cap Fs, io: cap Stdio, proc: cap Proc, rand: cap Rand) -> () | Fail:
+  let at = "/tmp/water-limits-all-{rand.bits()}"
+  for d in [at, "{at}/in", "{at}/out"]:
+    fs.make_dir(d)?
+  fs.write("{at}/in/a", "abcdef")?
+  fs.write("{at}/out/s", "secret")?
+  proc.run(["ln", "-s", "../out", "{at}/in/link"])?
+  let r = fs.limit(read: "{at}/in/**")
+  let w = fs.limit(write: "{at}/in/**")
+
+  let f = r.open("{at}/in/a")?
+  var text = "x"
+  let n = r.read_next(f, &text, 1, 2)?
+  io.print("open: {n} {text} {r.read_part(f, 100)}")
+  r.close(f)
+  io.print("entries: {r.entries("{at}/in")?.map(e => e.name).sort()}")
+  io.print("real_path: {r.real_path("{at}/in/../in/a")? == fs.real_path("{at}/in/a")?}")
+  io.print("info: {r.info("{at}/in/a")?.size}, map: {mapped("{at}/in/a", r)}, list: {r.list("{at}/in")}")
+  let c = w.create("{at}/in/new")?
+  w.write_part(c, "1")?
+  w.close(c)
+  let a = w.append("{at}/in/new")?
+  w.write_part(a, "2")?
+  w.close(a)
+  io.print("create and append: {fs.read("{at}/in/new")}")
+
+  let s = "{at}/out/s"
+  io.print(all("reading elsewhere", [
+    no("read", r.read(s) is FsError.Denied),
+    no("map", mapped(s, r) == "denied"),
+    no("open", r.open(s) is FsError.Denied),
+    no("list", r.list("{at}/out") is FsError.Denied),
+    no("entries", r.entries("{at}/out") is FsError.Denied),
+    no("info", r.info(s) is FsError.Denied),
+    no("real_path", r.real_path(s) is FsError.Denied),
+  ]))
+  let l = "{at}/in/link/s"
+  io.print(all("reading through a link", [
+    no("read", r.read(l) is FsError.Denied),
+    no("map", mapped(l, r) == "denied"),
+    no("open", r.open(l) is FsError.Denied),
+    no("list", r.list("{at}/in/link") is FsError.Denied),
+    no("entries", r.entries("{at}/in/link") is FsError.Denied),
+    no("info", r.info(l) is FsError.Denied),
+    no("real_path", r.real_path(l) is FsError.Denied),
+  ]))
+  io.print(all("writing with a limit for reading", writes("{at}/in", "{at}/in/a", "{at}/in", r)))
+  io.print(all("writing elsewhere", writes("{at}/out", s, "{at}/in", w)))
+  io.print(all("writing through a link", writes("{at}/in/link", l, "{at}/in", w)))
+  io.print(all("reading with a limit for writing", [
+    no("read", w.read("{at}/in/a") is FsError.Denied),
+    no("map", mapped("{at}/in/a", w) == "denied"),
+    no("open", w.open("{at}/in/a") is FsError.Denied),
+    no("list", w.list("{at}/in") is FsError.Denied),
+    no("entries", w.entries("{at}/in") is FsError.Denied),
+  ]))
+  io.print("still there: {fs.list("{at}/in")} {fs.list("{at}/out")} {fs.read("{at}/in/a")} {fs.read(s)}")
+  proc.run(["rm", "-r", at])?
+  ()
+fn mapped(path: Str, fs: cap Fs) -> Str:
+  arena scratch:
+    let s = fs.map(path, in: scratch) else(e):
+      return if e is FsError.Denied then "denied" else e.msg
+    return s + ""
+# Everything that changes files, in the folder `dir` and with its file `old`. `from` is a folder that the limit may allow.
+fn writes(dir: Str, old: Str, from: Str, fs: cap Fs) -> [Str]:
+  [
+    no("write", fs.write(old, "") is FsError.Denied),
+    no("create", fs.create(old) is FsError.Denied),
+    no("create a new one", fs.create("{dir}/n") is FsError.Denied),
+    no("append", fs.append(old) is FsError.Denied),
+    no("make_dir", fs.make_dir("{dir}/d") is FsError.Denied),
+    no("remove", fs.remove(old) is FsError.Denied),
+    no("rename from", fs.rename(old, "{from}/r") is FsError.Denied),
+    no("rename to", fs.rename("{from}/a", "{dir}/r") is FsError.Denied),
+  ]
+
+fn network(net: cap Net, io: cap Stdio) -> () | Fail:
+  let n = net.limit(connect: "127.0.0.1:*", listen: "127.0.0.1:0")
+  let l = n.listen("127.0.0.1", 0)?
+  let c = n.connect("127.0.0.1", l.port, 5.s)?
+  let s = n.accept(l, 5.s).expect("a connection")
+  n.write(c, "hello")?
+  n.finish(c)
+  io.print("accept: {n.read(s, 100)} [{n.read(s, 100)}]")
+  n.close(s)
+  n.close(c)
+  n.stop(l)
+  let a = n.open_udp("127.0.0.1", 0)?
+  let b = n.open_udp("127.0.0.1", 0)?
+  n.send_to(a, "127.0.0.1", b.port, "packet")?
+  let p = n.receive(b, 5.s).expect("a packet")
+  io.print("udp: {p.data} {p.port == a.port}")
+
+  let one = net.limit(connect: "127.0.0.1:{b.port}", listen: "127.0.0.1:0")
+  let only = net.limit(connect: "127.0.0.1:{b.port}")
+  let server = net.limit(listen: "127.0.0.1:0")
+  let other = if b.port == 7 then 8 else 7
+  io.print(all("other addresses", [
+    no("connect", one.connect("127.0.0.1", other, 1) is NetError.Denied),
+    no("connect_tls", one.connect_tls("127.0.0.1", other, 1) is NetError.Denied),
+    no("connect to a name", one.connect("localhost", b.port, 1) is NetError.Denied),
+    no("listen", one.listen("0.0.0.0", 0) is NetError.Denied),
+    no("listen on another port", one.listen("127.0.0.1", 47111) is NetError.Denied),
+    no("open_udp", one.open_udp("127.0.0.1", 47111) is NetError.Denied),
+    no("send_to", one.send_to(a, "127.0.0.1", other, "x") is NetError.Denied),
+    no("send_to another host", one.send_to(a, "127.0.0.2", b.port, "x") is NetError.Denied),
+    no("listen with only connect", only.listen("127.0.0.1", 0) is NetError.Denied),
+    no("open_udp with only connect", only.open_udp("127.0.0.1", 47111) is NetError.Denied),
+    no("open_udp with only listen", server.open_udp("0.0.0.0", 0) is NetError.Denied),
+    no("connect with only listen", server.connect("127.0.0.1", b.port, 1) is NetError.Denied),
+    no("send_to with only listen", server.send_to(a, "127.0.0.1", b.port, "x") is NetError.Denied),
+  ]))
+  # Nothing of that arrived, so the next packet is this one.
+  only.send_to(a, "127.0.0.1", b.port, "last")?
+  io.print("after that: {n.receive(b, 5.s).expect("a packet").data}")
+  n.close_udp(a)
+  n.close_udp(b)
+
+fn programs(proc: cap Proc, io: cap Stdio, clock: cap Clock) -> () | Fail:
+  let p = proc.limit(exec: "cat")
+  let c = p.start(["cat"])?
+  p.send(c, "through")?
+  io.print("start: {p.receive(c, 100, 5.s)}")
+  # It waits for more input, so this stops it.
+  io.print("stopped: {p.stop(c) != 0}, capture: {p.capture(["cat"], "in")?.out}")
+  io.print(all("other programs", [
+    no("run", p.run(["true"]) is ProcError.Denied),
+    no("capture", p.capture(["true"], "") is ProcError.Denied),
+    no("start", p.start(["true"]) is ProcError.Denied),
+    no("a path", p.start(["/bin/cat"]) is ProcError.Denied),
+    no("nothing", p.start([]) is ProcError.Denied),
+    no("run with only exit", proc.limit(exit: true).run(["cat"]) is ProcError.Denied),
+  ]))
+  let t = clock.limit(monotonic_only: true)
+  let from = t.monotonic()
+  t.sleep(1.ms)
+  io.print("sleep: {t.monotonic() - from >= 1.ms}")
+
+fn about(env: cap Env, io: cap Stdio):
+  let e = env.limit(read: "HOME")
+  io.print("env: {e.program() == env.program()} {e.platform() == env.platform()} {e.cores() == env.cores()}")
+
+# With a number, for a program of its own
+fn one(k: Int, io: cap Stdio, env: cap Env, proc: cap Proc, clock: cap Clock) -> () | Fail:
+  let in_ = io.limit(stdin: true)
+  let out = io.limit(stdout: true)
+  let err = io.limit(stderr: true)
+  match k:
+    0:
+      out.print("print")
+      out.write("write\n")?
+    1 -> err.eprint("eprint")
+    2 -> io.print("{in_.read_line()} {in_.read(100)} {in_.read(100)}")
+    3 -> io.print("{env.limit(args: true).args()}")
+    4 -> proc.limit(exit: true).exit(4)
+    5 -> io.print("{in_.write("x")}; {err.write("x")}; {out.read(1)}; {err.read(1)}")
+    6 -> io.print("{in_.stream(0) == io.stream(0)} {out.stream(1) == io.stream(1)}")
+    7 -> in_.print("x")
+    8 -> err.print("x")
+    9 -> in_.eprint("x")
+    10 -> out.eprint("x")
+    11 -> io.print("{out.read_line()}")
+    12 -> io.print("{env.limit(read: "HOME").args()}")
+    13 -> proc.limit(exec: "cat").exit(0)
+    _ -> io.print("{clock.limit(monotonic_only: true).now()}")
+
+fn main(fs: cap Fs, io: cap Stdio, env: cap Env, proc: cap Proc, net: cap Net, clock: cap Clock, rand: cap Rand) -> () | Fail:
+  let args = env.args()
+  return one((args[0].parse_int()).expect("a number")) if args.len() == 1
+  files()?
+  network()?
+  programs()?
+  about()
+  for k in 0..15:
+    let o = proc.capture([env.program().expect("a path"), str(k)], "line\nrest")?
+    # Without the place in the library
+    let why = o.err.trim()
+    io.print("{o.code} {[o.out]} {why[why.find("panic: ") ?? 0..why.len()]}")
