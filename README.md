@@ -42,6 +42,10 @@ bundles and auto-threading, tasks with
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps.
 - Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
+- `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
+  a text without building or copying anything, but the text must be in memory as a whole.
+- `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
+  start of `std/cli.water`.
 
 ## Rules the syntax specification does not cover
 

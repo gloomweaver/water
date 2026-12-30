@@ -1,0 +1,48 @@
+import std.json
+
+fn show(text: Str) -> Str:
+  match json.parse(text):
+    v: json.Json -> v.write()
+    e: json.JsonErr -> str(e.line, e.col, e.msg)
+
+# Every token of a text, without building a tree
+fn tokens(text: Str) -> Str | json.JsonErr:
+  var r = json.Reader()
+  var out = ""
+  while true:
+    let t = &r.next(text)?
+    if t.kind == '.':
+      break
+    out += str(t.kind) + "<" + text[t.start..t.end] + "> "
+  out
+
+fn main(io: cap Io):
+  let text = "{\"name\": \"pond\", \"ports\": [80, 443, -1],\n \"deep\": {\"a\": [], \"b\": {}, \"c\": [[1.5e3]]}, \"on\": true, \"off\": false, \"none\": null, \"name\": \"lake\"}"
+  let doc = match json.parse(text):
+    v: json.Json -> v
+    e: json.JsonErr -> panic(e.msg)
+  io.print(doc.write())
+  io.print(doc.pretty())
+  match doc.get("name"):
+    v: json.Json -> io.print(str(v.text(), v.int()))
+    None -> ()
+  match doc.get("ports"):
+    v: json.Json -> io.print(str(v.items().len(), v.at(1), v.at(9), v.get("x")))
+    None -> ()
+  io.print(str(tokens(text)))
+
+  for t in ["1", "-0", "0.5", "1E+2", "12345678901234567890", " [ ] ", "\"a\\u00e9\\ud83d\\udca7\\n\\/\\\"\"", "\"\\u0001\\u001f\"", "1e999"]:
+    io.print(show(t))
+  for t in ["", "[", "[1", "[1,", "[1,]", "[,1]", "{", "{\"a\"", "{\"a\":", "{\"a\" 1}", "{\"a\":1,}", "{1:2}", "[1}", "}", "01", "-", "1.", "1e", ".5", "+1", "tru", "nul", "\"", "\"\\", "\"\\x\"", "\"\\u12g4\"", "\"\\ud800\"", "\"\\udc00\"", "\"\\ud800\\u0041\"", "\"a\tb\"", "1 2", "[1]\n é", "'a'", "NaN"]:
+    io.print(show(t))
+  io.print(show("[".repeat(600) + "]".repeat(600)))
+  assert(show("[".repeat(400) + "]".repeat(400)) == "[".repeat(400) + "]".repeat(400))
+
+test "numbers survive" (n: Int):
+  assert(json.Json(value: n).write() == str(n))
+  assert(show(str(n)) == str(n))
+
+test "strings survive" (s: Str):
+  match json.parse(json.Json(value: s).write()):
+    v: json.Json -> assert(v.text() == s)
+    e: json.JsonErr -> panic(e.msg)

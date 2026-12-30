@@ -15,6 +15,8 @@ use std::time::Duration;
 use std::{env, fs};
 
 const PRELUDE: &str = include_str!("../std/prelude.water");
+/// Library modules that programs import.
+const STD: &[(&str, &str)] = &[("std.json", include_str!("../std/json.water")), ("std.cli", include_str!("../std/cli.water"))];
 const RUNTIME: &str = include_str!("../runtime/rt.c");
 /// Modules whose contents are in the prelude.
 const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.mem", "std.test"];
@@ -89,8 +91,13 @@ impl Loader {
     }
     fn import(&mut self, p: &str, pos: Pos) -> Res<usize> {
         if IN_PRELUDE.contains(&p) { return Ok(0); }
-        if p.starts_with("std.") { return err("E199", pos, format!("`{p}` is not written yet")); }
         if let Some(k) = self.done.get(p) { return Ok(*k); }
+        if let Some((_, text)) = STD.iter().find(|m| m.0 == p) {
+            let k = self.module(p, p.replace('.', "/") + ".water", (*text).into())?;
+            self.done.insert(p.into(), k);
+            return Ok(k);
+        }
+        if p.starts_with("std.") { return err("E199", pos, format!("`{p}` is not written yet")); }
         if self.loading.iter().any(|x| x == p) { return err("E123", pos, format!("`{p}` imports itself, directly or through another module")); }
         let path = self.root.join(p.replace('.', "/")).with_extension("water");
         let text = fs::read_to_string(&path).or_else(|e| err("E123", pos, format!("cannot read module `{p}` from {}: {e}", path.display())))?;

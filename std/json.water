@@ -1,0 +1,455 @@
+# JSON as in RFC 8259.
+#
+# `parse` turns a text into a tree. `Reader` walks through a text without building or copying anything: its tokens are
+# positions, and `text[t.start..t.end]` is a view of the text.
+
+struct JsonErr:
+  msg: Str
+  line: Int
+  col: Int
+
+type Value = None | Bool | Int | F64 | Str | [Json] | [Member]
+
+struct Member:
+  key: Str
+  value: Json
+
+# A number is an `Int` if it is written without `.` and exponent and fits, and an `F64` otherwise.
+struct Json:
+  value: Value = None
+
+  fn is_null(self) -> Bool:
+    match self.value:
+      None -> true
+      _ -> false
+  fn bool(self) -> Bool | None:
+    match self.value:
+      b: Bool -> b
+      _ -> None
+  fn int(self) -> Int | None:
+    match self.value:
+      n: Int -> n
+      _ -> None
+  fn float(self) -> F64 | None:
+    match self.value:
+      x: F64 -> x
+      n: Int -> F64(n)
+      _ -> None
+  fn text(self) -> Str | None:
+    match self.value:
+      s: Str -> s
+      _ -> None
+  # The elements of an array. Anything else has none.
+  fn items(self) -> [Json]:
+    match self.value:
+      xs: [Json] -> xs
+      _ -> []
+  # The members of an object, in the order of the text. Anything else has none.
+  fn members(self) -> [Member]:
+    match self.value:
+      ms: [Member] -> ms
+      _ -> []
+  # A member of an object. If a key is there twice, the last one counts.
+  fn get(self, key: Str) -> Json | None:
+    match self.value:
+      ms: [Member]:
+        for i in 0..ms.len():
+          let k = ms.len() - 1 - i
+          if ms[k].key == key:
+            return ms[k].value
+      _ -> ()
+    None
+  fn at(self, i: Int) -> Json | None:
+    match self.value:
+      xs: [Json] -> xs.get(i)
+      _ -> None
+  fn write(self) -> Str:
+    var out = ""
+    put(&out, self, -1)
+    out
+  # With line ends and an indent of two spaces.
+  fn pretty(self) -> Str:
+    var out = ""
+    put(&out, self, 0)
+    out
+
+# Deeper nesting is an error in `parse`, so that no input can exhaust the stack.
+const MAX_DEPTH: Int = 500
+
+fn parse(text: Str) -> Json | JsonErr:
+  var r = Reader()
+  let t = &r.next(text)?
+  let v = build(&r, text, t, 0)?
+  &r.next(text)?
+  v
+
+fn build(r: inout Reader, text: Str, t: Token, depth: Int) -> Json | JsonErr:
+  if depth > MAX_DEPTH:
+    return error_at(text, t.start, "nested too deeply")
+  let part = text[t.start..t.end]
+  match t.kind:
+    '{':
+      var ms: [Member] = []
+      while true:
+        let k = &r.next(text)?
+        if k.kind == '}':
+          break
+        let v = &r.next(text)?
+        let value = build(&r, text, v, depth + 1)?
+        &ms.push(Member(key: unescape(text[k.start..k.end]), value: value))
+      Json(value: ms)
+    '[':
+      var xs: [Json] = []
+      while true:
+        let v = &r.next(text)?
+        if v.kind == ']':
+          break
+        &xs.push(build(&r, text, v, depth + 1)?)
+      Json(value: xs)
+    's' -> Json(value: unescape(part))
+    'i':
+      match part.parse_int():
+        n: Int -> Json(value: n)
+        ParseError -> Json(value: float_of(part))
+    'f' -> Json(value: float_of(part))
+    't' -> Json(value: true)
+    'x' -> Json(value: false)
+    _ -> Json()
+
+fn float_of(s: Str) -> F64:
+  match s.parse_float():
+    x: F64 -> x
+    ParseError -> panic("the reader accepted a bad number")
+
+# `kind` says what the token is:
+#   '{' '}' '[' ']'  the start or end of an object or array
+#   'k'              a key, and 's' a string; the position leaves out the quotes, and `unescape` gives the value
+#   'i'              a number without `.` and exponent, and 'f' any other number
+#   't' 'x' '0'      true, false and null
+#   '.'              the end of the text
+struct Token:
+  kind: Char
+  start: Int
+  end: Int
+
+# What may come next
+const VALUE: Int = 0
+const VALUE_OR_END: Int = 1
+const KEY: Int = 2
+const KEY_OR_END: Int = 3
+const COMMA_OR_END: Int = 4
+const NOTHING: Int = 5
+
+# Every call of `next` must get the same text.
+struct Reader:
+  pos: Int = 0
+  want: Int = 0
+  # Whether each array or object around the position is an object
+  open: [Bool] = []
+
+  fn next(self: inout Self, text: Str) -> Token | JsonErr:
+    self.pos = skip_space(text, self.pos)
+    if self.want == COMMA_OR_END and has(text, self.pos, ','):
+      self.pos = skip_space(text, self.pos + 1)
+      self.want = if self.open[self.open.len() - 1]:
+        KEY
+      else:
+        VALUE
+    let start = self.pos
+    if start == text.len():
+      if self.want == NOTHING:
+        return Token(kind: '.', start: start, end: start)
+      return error_at(text, start, "the text ends too early")
+    let c = Char(text[start])
+    if self.want == NOTHING:
+      return error_at(text, start, "text after the end of the document")
+    if c == '}' or c == ']':
+      let object = self.open.len() > 0 and self.open[self.open.len() - 1]
+      let may_end = self.want == VALUE_OR_END or self.want == KEY_OR_END or self.want == COMMA_OR_END
+      if may_end and object == (c == '}'):
+        &self.open.pop()
+        return &self.finish(c, start, start + 1)
+      return error_at(text, start, "unexpected `" + str(c) + "`")
+    if self.want == COMMA_OR_END:
+      return error_at(text, start, "expected `,` or the end of this array or object")
+    if self.want == KEY or self.want == KEY_OR_END:
+      if c != '"':
+        return error_at(text, start, "expected a key in quotes")
+      let end = string_end(text, start)?
+      let colon = skip_space(text, end)
+      if not has(text, colon, ':'):
+        return error_at(text, colon, "expected `:` after the key")
+      self.pos = colon + 1
+      self.want = VALUE
+      return Token(kind: 'k', start: start + 1, end: end - 1)
+    match c:
+      '{' | '[':
+        self.pos += 1
+        &self.open.push(c == '{')
+        self.want = if c == '{':
+          KEY_OR_END
+        else:
+          VALUE_OR_END
+        Token(kind: c, start: start, end: start + 1)
+      '"':
+        let end = string_end(text, start)?
+        self.pos = end
+        &self.finish('s', start, end)
+      't' -> &self.word(text, "true", 't')
+      'f' -> &self.word(text, "false", 'x')
+      'n' -> &self.word(text, "null", '0')
+      _:
+        if c != '-' and not is_digit(text[start]):
+          return error_at(text, start, "expected a value")
+        let end = number_end(text, start)?
+        self.pos = end
+        let kind = if is_int(text[start..end]):
+          'i'
+        else:
+          'f'
+        &self.finish(kind, start, end)
+
+  fn word(self: inout Self, text: Str, word: Str, kind: Char) -> Token | JsonErr:
+    if not text[self.pos..text.len()].starts_with(word):
+      return error_at(text, self.pos, "expected a value")
+    let start = self.pos
+    &self.finish(kind, start, start + word.len())
+
+  # Ends a value.
+  fn finish(self: inout Self, kind: Char, start: Int, end: Int) -> Token:
+    self.pos = end
+    self.want = if self.open.is_empty():
+      NOTHING
+    else:
+      COMMA_OR_END
+    if kind == 's':
+      return Token(kind: kind, start: start + 1, end: end - 1)
+    Token(kind: kind, start: start, end: end)
+
+fn has(text: Str, i: Int, c: Char) -> Bool:
+  i < text.len() and Char(text[i]) == c
+
+fn skip_space(text: Str, from: Int) -> Int:
+  var i = from
+  while i < text.len() and (text[i] == 32 or text[i] == 10 or text[i] == 13 or text[i] == 9):
+    i += 1
+  i
+
+fn is_digit(c: U8) -> Bool:
+  c >= 48 and c <= 57
+
+fn is_int(s: Str) -> Bool:
+  for i in 0..s.len():
+    if s[i] != 45 and not is_digit(s[i]):
+      return false
+  true
+
+fn digits(text: Str, from: Int) -> Int | JsonErr:
+  var i = from
+  while i < text.len() and is_digit(text[i]):
+    i += 1
+  if i == from:
+    return error_at(text, i, "expected a digit")
+  i
+
+fn number_end(text: Str, start: Int) -> Int | JsonErr:
+  var i = start
+  if has(text, i, '-'):
+    i += 1
+  if has(text, i, '0'):
+    i += 1
+    if i < text.len() and is_digit(text[i]):
+      return error_at(text, i, "a number cannot start with 0")
+  else:
+    i = digits(text, i)?
+  if has(text, i, '.'):
+    i = digits(text, i + 1)?
+  if has(text, i, 'e') or has(text, i, 'E'):
+    i += 1
+    if has(text, i, '+') or has(text, i, '-'):
+      i += 1
+    i = digits(text, i)?
+  i
+
+# Checks a string that starts at the quote at `start`, and returns the position after its last quote.
+fn string_end(text: Str, start: Int) -> Int | JsonErr:
+  var i = start + 1
+  while i < text.len():
+    match Char(text[i]):
+      '"':
+        return i + 1
+      '\\':
+        if i + 1 == text.len():
+          break
+        match Char(text[i + 1]):
+          '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't':
+            i += 2
+          'u':
+            let c = hex(text, i + 2)?
+            i += 6
+            if c >= 0xDC00 and c <= 0xDFFF:
+              return error_at(text, i - 6, "half of a surrogate pair")
+            if c >= 0xD800 and c <= 0xDBFF:
+              if not (has(text, i, '\\') and has(text, i + 1, 'u')):
+                return error_at(text, i - 6, "half of a surrogate pair")
+              let low = hex(text, i + 2)?
+              if low < 0xDC00 or low > 0xDFFF:
+                return error_at(text, i - 6, "half of a surrogate pair")
+              i += 6
+          _:
+            return error_at(text, i, "unknown escape")
+      _:
+        if text[i] < 32:
+          return error_at(text, i, "a control character must be escaped")
+        i += 1
+  error_at(text, start, "this string does not end")
+
+fn hex(text: Str, from: Int) -> Int | JsonErr:
+  var n = 0
+  for i in from..from + 4:
+    if i >= text.len():
+      return error_at(text, i, "expected 4 hexadecimal digits")
+    let d = hex_digit(Int(text[i]))
+    if d < 0:
+      return error_at(text, i, "expected 4 hexadecimal digits")
+    n = n * 16 + d
+  n
+
+fn hex_digit(c: Int) -> Int:
+  if c >= 48 and c <= 57:
+    return c - 48
+  if c >= 97 and c <= 102:
+    return c - 87
+  if c >= 65 and c <= 70:
+    return c - 55
+  -1
+
+# The value of a string token.
+fn unescape(s: Str) -> Str:
+  var out = ""
+  var from = 0
+  var i = 0
+  while i < s.len():
+    if s[i] != 92:
+      i += 1
+      continue
+    out += s[from..i]
+    let c = Char(s[i + 1])
+    i += 2
+    match c:
+      'b':
+        out += "\x08"
+      'f':
+        out += "\x0c"
+      'n':
+        out += "\n"
+      'r':
+        out += "\r"
+      't':
+        out += "\t"
+      'u':
+        var n = hex_at(s, i)
+        i += 4
+        if n >= 0xD800 and n <= 0xDBFF:
+          n = 0x10000 + (n - 0xD800) * 1024 + hex_at(s, i + 2) - 0xDC00
+          i += 6
+        out += str(Char(n))
+      _:
+        out += str(c)
+    from = i
+  out + s[from..s.len()]
+
+fn hex_at(s: Str, from: Int) -> Int:
+  match hex(s, from):
+    n: Int -> n
+    JsonErr -> panic("not a string token")
+
+fn error_at(text: Str, pos: Int, msg: Str) -> JsonErr:
+  var line = 1
+  var col = 1
+  for i in 0..pos:
+    if text[i] == 10:
+      line += 1
+      col = 1
+    else if text[i] < 128 or text[i] >= 192:
+      # The later bytes of a character do not count.
+      col += 1
+  JsonErr(msg: msg, line: line, col: col)
+
+# A text as a JSON string, with its quotes.
+fn quoted(s: Str) -> Str:
+  var out = "\""
+  var from = 0
+  for i in 0..s.len():
+    let c = s[i]
+    if c >= 32 and c != 34 and c != 92:
+      continue
+    out += s[from..i]
+    from = i + 1
+    match Char(c):
+      '"':
+        out += "\\\""
+      '\\':
+        out += "\\\\"
+      '\n':
+        out += "\\n"
+      '\r':
+        out += "\\r"
+      '\t':
+        out += "\\t"
+      _:
+        let digits = "0123456789abcdef"
+        let low = Int(c) % 16
+        out += "\\u00" + str(Int(c) / 16) + digits[low..low + 1]
+  out + s[from..s.len()] + "\""
+
+# `depth` is negative for output on one line.
+fn put(out: inout Str, v: Json, depth: Int):
+  match v.value:
+    None:
+      out += "null"
+    b: Bool:
+      out += str(b)
+    n: Int:
+      out += str(n)
+    x: F64:
+      # JSON has no infinity and no NaN.
+      out += if x - x == 0.0:
+        str(x)
+      else:
+        "null"
+    s: Str:
+      out += quoted(s)
+    xs: [Json]:
+      out += "["
+      for i in 0..xs.len():
+        separate(&out, i, depth)
+        put(&out, xs[i], deeper(depth))
+      close(&out, xs.len(), depth, "]")
+    ms: [Member]:
+      out += "{"
+      for i in 0..ms.len():
+        separate(&out, i, depth)
+        out += quoted(ms[i].key)
+        out += if depth < 0:
+          ":"
+        else:
+          ": "
+        put(&out, ms[i].value, deeper(depth))
+      close(&out, ms.len(), depth, "}")
+
+fn deeper(depth: Int) -> Int:
+  if depth < 0:
+    return depth
+  depth + 1
+
+fn separate(out: inout Str, i: Int, depth: Int):
+  if i > 0:
+    out += ","
+  if depth >= 0:
+    out += "\n" + "  ".repeat(depth + 1)
+
+fn close(out: inout Str, n: Int, depth: Int, end: Str):
+  if n > 0 and depth >= 0:
+    out += "\n" + "  ".repeat(depth)
+  out += end

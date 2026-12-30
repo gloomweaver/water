@@ -1,0 +1,314 @@
+# Command lines from a declaration:
+#
+#   command Serve "serve" "Serves a folder over HTTP.":
+#     arg root "the folder to serve": Str
+#     arg extra "more folders": [Str]
+#     flag port 'p' "the port to listen on": Int = 8080
+#     flag verbose 'v' "print every request": Bool
+#     flag log_file "where to write the log": Str | None
+#
+# This makes `struct Serve` with these fields and `Serve.parse(args: [Str]) -> Serve | Help | UsageErr`.
+#
+# - `arg` is found by its position, `flag` by its name: `--port 80`, `--port=80`, `-p 80` or `-p80`; `-vp80` is `-v -p80`.
+# - The letter, the help text and the default can be left out. The types are `Str`, `Int`, `F64`, `Bool` (flags only),
+#   a list of one of these, or one of these `| None`.
+# - What has no default must be given, except `Bool` (false), a list (empty) and `| None` (None).
+# - A list as `arg` takes everything that is left, so it comes last. A list as `flag` can be given several times. For any
+#   other flag that is given several times the last one counts.
+# - After `--` everything is an `arg`. `-h` and `--help` give `Help`.
+
+# The user asked for help. `msg` is the help text.
+struct Help:
+  msg: Str
+
+struct UsageErr:
+  msg: Str
+
+struct Spec:
+  flag: Bool
+  name: Str
+  short: Str
+  help: Str
+  type_name: Str
+  many: Bool
+  required: Bool
+  default: Str
+
+macro command(head, body):
+  if head.len() != 3 or head.at(1).kind() != "string" or head.at(2).kind() != "string":
+    Ast.error(head, "write `command Name \"program\" \"what it does\":`")
+  let name = head.at(0)
+  var fields: [Ast] = []
+  var specs: [Ast] = []
+  var lets: [Ast] = []
+  var values: [Ast] = []
+  var shorts = ["h"]
+  var open = true
+  for line in body.groups():
+    let i = specs.len()
+    let word = line.at(0).text()
+    if line.len() < 4 or word != "flag" and word != "arg":
+      Ast.error(line, "write `flag name: Type` or `arg name: Type`")
+    let is_flag = word == "flag"
+    let field = line.at(1)
+    let long = field.text().replace("_", "-")
+    if is_flag and long == "help":
+      Ast.error(field, "`--help` is always there")
+    var at = 2
+    var short = ""
+    if line.at(at).kind() == "char":
+      short = line.at(at).text()
+      if not is_flag or short.len() != 1 or short == "-" or shorts.contains(short):
+        Ast.error(line.at(at), "a flag's letter must be a single ASCII letter that is still free")
+      &shorts.push(short)
+      at += 1
+    var help = ""
+    if line.at(at).kind() == "string":
+      help = line.at(at).text()
+      at += 1
+    if at + 1 >= line.len() or line.at(at).kind() == "string" or line.at(at).text() != ":":
+      Ast.error(line, "expected `: Type` after the name, the letter and the help text")
+    var ty: [Ast] = []
+    var default: [Ast] = []
+    var in_type = true
+    for k in at + 1..line.len():
+      if in_type and line.at(k).kind() == "operator" and line.at(k).text() == "=":
+        in_type = false
+      else if in_type:
+        &ty.push(line.at(k))
+      else:
+        &default.push(line.at(k))
+    if ty.is_empty() or not in_type and default.is_empty():
+      Ast.error(line, "write `flag name: Type` or `flag name: Type = default`")
+    let many = ty.len() == 1 and ty[0].kind() == "brackets"
+    let optional = ty.len() == 3 and ty[1].kind() == "operator" and ty[2].kind() == "ident" and ty[2].text() == "None"
+    let base = if many and ty[0].len() == 1:
+      ty[0].at(0).at(0)
+    else:
+      ty[0]
+    if base.kind() != "ident" or not ["Str", "Int", "F64", "Bool"].contains(base.text()) or ty.len() != 1 and not optional:
+      Ast.error(ty[0], "the type must be `Str`, `Int`, `F64`, `Bool`, a list of these, or one of these `| None`")
+    let t = base.text()
+    if t == "Bool" and (many or optional or not is_flag):
+      Ast.error(base, "`Bool` is only for flags, without a list and without `None`")
+    if not is_flag:
+      if not open:
+        Ast.error(line, "nothing can follow an `arg` that takes everything that is left")
+      open = not many
+    let has_default = default.len() > 0
+    let whole = Ast.group(ty)
+    let start = if has_default:
+      Ast.group(default)
+    else if many:
+      quote:
+        []
+    else if optional:
+      quote:
+        None
+    else:
+      quote:
+        false
+    let required = not has_default and not many and not optional and t != "Bool"
+    let shown = if has_default:
+      quote:
+        str($start)
+    else:
+      quote:
+        ""
+    let decl = if required:
+      quote:
+        $field: $whole
+    else:
+      quote:
+        $field: $whole = $start
+    &fields.push(decl)
+    &specs.push(quote:
+      Spec(flag: $is_flag, name: $long, short: $short, help: $help, type_name: $t, many: $many, required: $required, default: $shown)
+    )
+    let read = Ast.ident("read_" + t)
+    let value = if many:
+      quote:
+        read_all(specs[$i], given[$i], $read)?
+    else:
+      quote:
+        $read(specs[$i], given[$i][given[$i].len() - 1])?
+    let binding = if required:
+      quote:
+        let $field: $whole = $value
+    else:
+      quote:
+        let $field: $whole = if given[$i].is_empty():
+          $start
+        else:
+          $value
+    &lets.push(binding)
+    &values.push(quote:
+      $field: $field
+    )
+  quote:
+    struct $name:
+      $..fields
+      fn parse(args: [Str]) -> Self | Help | UsageErr:
+        let specs: [Spec] = [$..specs]
+        let given = scan($(head.at(1)), $(head.at(2)), specs, args)?
+        $..lets
+        $name($..values)
+
+# The texts given for each entry of `specs`.
+fn scan(program: Str, about: Str, specs: [Spec], args: [Str]) -> [[Str]] | Help | UsageErr:
+  var out: [[Str]] = specs.map(fn(s: Spec) -> [Str]:
+    []
+  )
+  var i = 0
+  var flags = true
+  while i < args.len():
+    let a = args[i]
+    i += 1
+    if flags and a == "--":
+      flags = false
+    else if flags and a.starts_with("--"):
+      let eq = match a.find("="):
+        n: Int -> n
+        None -> a.len()
+      let name = a[2..eq]
+      if name == "help":
+        return Help(msg: help(program, about, specs))
+      let k = match index(specs, fn(s: Spec) -> Bool:
+        s.flag and s.name == name
+      ):
+        n: Int -> n
+        None:
+          return UsageErr(msg: "there is no `--" + name + "`")
+      if specs[k].type_name == "Bool":
+        if eq < a.len():
+          return UsageErr(msg: "`--" + name + "` takes no value")
+        &out[k].push("true")
+      else if eq < a.len():
+        &out[k].push(a[eq + 1..a.len()])
+      else if i < args.len():
+        &out[k].push(args[i])
+        i += 1
+      else:
+        return UsageErr(msg: "`--" + name + "` needs a value")
+    else if flags and a.len() > 1 and a.starts_with("-") and not (a[1] >= 48 and a[1] <= 57):
+      var at = 1
+      while at < a.len():
+        # Whole characters, so that the message stays readable
+        var end = at + 1
+        while end < a.len() and a[end] >= 128 and a[end] < 192:
+          end += 1
+        let short = a[at..end]
+        at = end
+        let k = match index(specs, fn(s: Spec) -> Bool:
+          s.short == short
+        ):
+          n: Int -> n
+          None:
+            if short == "h":
+              return Help(msg: help(program, about, specs))
+            return UsageErr(msg: "there is no `-" + short + "`")
+        if specs[k].type_name == "Bool":
+          &out[k].push("true")
+        else if at < a.len():
+          &out[k].push(a[at..a.len()])
+          break
+        else if i < args.len():
+          &out[k].push(args[i])
+          i += 1
+        else:
+          return UsageErr(msg: "`-" + short + "` needs a value")
+    else:
+      var k = 0
+      while k < specs.len() and (specs[k].flag or not specs[k].many and out[k].len() > 0):
+        k += 1
+      if k == specs.len():
+        return UsageErr(msg: "unexpected `" + a + "`")
+      &out[k].push(a)
+  for k in 0..specs.len():
+    if specs[k].required and out[k].is_empty():
+      return UsageErr(msg: "missing " + title(specs[k]))
+  out
+
+fn index(specs: [Spec], f: fn(Spec) -> Bool) -> Int | None:
+  for i in 0..specs.len():
+    if f(specs[i]):
+      return i
+  None
+
+fn title(s: Spec) -> Str:
+  if s.flag:
+    return "`--" + s.name + "`"
+  "<" + s.name + ">"
+
+fn read_Str(s: Spec, text: Str) -> Str | UsageErr:
+  text
+
+fn read_Bool(s: Spec, text: Str) -> Bool | UsageErr:
+  true
+
+fn read_Int(s: Spec, text: Str) -> Int | UsageErr:
+  match text.parse_int():
+    n: Int -> n
+    e: ParseError -> UsageErr(msg: title(s) + ": " + e.msg)
+
+fn read_F64(s: Spec, text: Str) -> F64 | UsageErr:
+  match text.parse_float():
+    x: F64 -> x
+    e: ParseError -> UsageErr(msg: title(s) + ": " + e.msg)
+
+fn read_all<T>(s: Spec, given: [Str], f: fn(Spec, Str) -> T | UsageErr) -> [T] | UsageErr:
+  var out: [T] = []
+  for text in given:
+    &out.push(f(s, text)?)
+  out
+
+fn help(program: Str, about: Str, specs: [Spec]) -> Str:
+  var usage = "usage: " + program + " [options]"
+  var left: [Str] = []
+  var right: [Str] = []
+  for round in 0..2:
+    for s in specs:
+      if s.flag != (round == 1):
+        continue
+      var l = title(s)
+      if s.flag:
+        l = if s.short == "":
+          "    --"
+        else:
+          "-" + s.short + ", --"
+        l += s.name
+        if s.type_name != "Bool":
+          l += " <" + s.type_name.lower() + ">"
+      else:
+        usage += if s.required:
+          " " + l
+        else if s.many:
+          " [" + l + "...]"
+        else:
+          " [" + l + "]"
+      var r = s.help
+      let note = if s.flag and s.required:
+        "required"
+      else if s.default != "" and s.default != "false":
+        "default: " + s.default
+      else:
+        ""
+      if note != "":
+        r += if r == "":
+          "(" + note + ")"
+        else:
+          " (" + note + ")"
+      &left.push(l)
+      &right.push(r)
+  &left.push("-h, --help")
+  &right.push("show this text")
+  var width = 0
+  for l in left:
+    if l.len() > width:
+      width = l.len()
+  var out = usage + "\n\n" + about + "\n"
+  for i in 0..left.len():
+    out += "\n  " + left[i]
+    if right[i] != "":
+      out += " ".repeat(width - left[i].len() + 2) + right[i]
+  out

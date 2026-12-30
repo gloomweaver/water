@@ -241,7 +241,7 @@ quote     = 'quote' BLOCK(any)
 ```
 
 * **`else` attachment:** `else` is a separate `Group` immediately following a `Group` that ends in an `if` (including `let x = if ready:` or `return if ready:`). Inside brackets there is no following `Group`, so an `if` inside brackets cannot have an `else`.
-* **In-place mutation `[choice]`:** `&` marks in-place mutation at call sites (`parse_line(&cfg, line)`). For mutating methods (`self: inout Self`), `&` precedes the receiver (`&items.push(3)`). Because prefix `&` binds looser than postfix `.` and `()`, `&items.push(3)` parses as `(& (call (. items push) 3))`, which the typechecker recognizes as a mutating method call.
+* **In-place mutation `[choice]`:** `&` marks in-place mutation at call sites (`parse_line(&cfg, line)`). For mutating methods (`self: inout Self`), `&` precedes the receiver (`&items.push(3)`). Because prefix `&` binds looser than postfix `.` and `()`, `&items.push(3)` parses as `(& (call (. items push) 3))`, which the typechecker recognizes as a mutating method call. The mark reaches through `?`: `&r.next(text)?` is `(&r.next(text))?`.
 * **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
 
 ### 2.6 Match

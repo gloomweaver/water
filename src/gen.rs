@@ -183,7 +183,9 @@ impl<'a> Walk<'a, '_> {
             ExprKind::List(xs) => self.exprs(xs),
             ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => { self.expr(a); self.expr(b); }
             ExprKind::Un(o, a) => {
-                let place = match &a.kind { ExprKind::Call(f, _) => if let ExprKind::Field(b, _) = &f.kind { root_name(b) } else { None }, _ => root_name(a) };
+                let mut call = a;
+                while let ExprKind::Try(x) = &call.kind { call = x; }
+                let place = match &call.kind { ExprKind::Call(f, _) => if let ExprKind::Field(b, _) = &f.kind { root_name(b) } else { None }, _ => root_name(a) };
                 if let (Some(n), "&") = (place, *o) { self.name(n, true); }
                 self.expr(a);
             }
@@ -1158,6 +1160,11 @@ impl Gen {
                 }
                 "&" => match &a.kind {
                     ExprKind::Call(f, args) => self.call(f, args, true, &want, a.pos),
+                    // `&r.next()?` is `(&r.next())?`.
+                    ExprKind::Try(x) => {
+                        let inner = Expr { kind: ExprKind::Un("&", x.clone()), ..e.clone() };
+                        self.expr(&Expr { kind: ExprKind::Try(Box::new(inner)), ..(**a).clone() }, w)
+                    }
                     _ => err("E104", e.pos, "`&` marks an argument or a receiver that a call changes"),
                 },
                 _ => unreachable!(),
@@ -1298,20 +1305,20 @@ impl Gen {
             None => err("E101", n.pos, format!("no variable or function named `{}`", n.s)),
         }
     }
-    fn constant(&mut self, m: usize, c: &Rc<(Option<Ty>, Expr)>) -> Res<V> {
+    fn constant(&mut self, m: usize, c: &Rc<(Option<Ty>, Expr)>, want: Option<&T>) -> Res<V> {
         // Constants are evaluated where they are used, seeing only their own module.
         let env = std::mem::replace(&mut self.fx().env, Env { module: m, ..Default::default() });
         let (locals, outer) = (std::mem::take(&mut self.fx().locals), std::mem::replace(&mut self.fx().outer, Outer::None));
         let blocks = std::mem::take(&mut self.fx().blocks);
         let caps = std::mem::take(&mut self.fx().captures);
         if self.fs.len() > 100 { return err("E116", c.1.pos, "this constant depends on itself"); }
-        let r = match &c.0 { Some(t) => { let t = self.ty(t, c.1.pos)?; self.const_guard(c, |g| g.expr_ty(&c.1, &t)) } None => self.const_guard(c, |g| g.expr(&c.1, &W::Any)) };
+        let r = match &c.0 { None if want.is_some() => self.const_guard(c, |g| g.expr_ty(&c.1, want.unwrap())), Some(t) => { let t = self.ty(t, c.1.pos)?; self.const_guard(c, |g| g.expr_ty(&c.1, &t)) } None => self.const_guard(c, |g| g.expr(&c.1, &W::Any)) };
         let f = self.fx();
         f.env = env; f.blocks = blocks; f.locals = locals; f.outer = outer; f.captures = caps;
         r
     }
     fn const_value(&mut self, m: usize, c: &Rc<(Option<Ty>, Expr)>) -> Res<V> {
-        let v = self.constant(m, c)?;
+        let v = self.constant(m, c, None)?;
         if holds_chan(self, &v.t) { return err("E116", c.1.pos, "a constant is computed again at every use, so it cannot hold a channel"); }
         Ok(v)
     }
@@ -1985,21 +1992,21 @@ impl Gen {
     }
 
     /// Binds type parameters in `ty` so that it matches `t`.
-    fn unify(&self, ty: &Ty, t: &T, names: &[String], map: &mut Map) {
+    fn unify(&self, ty: &Ty, t: &T, names: &[String], map: &mut Map, m: usize) {
         match (ty, t) {
             (Ty::Path(_, n, a, _), _) if a.is_empty() && names.contains(n) => { map.entry(n.clone()).or_insert(t.clone()); }
-            (Ty::Slice(a), T::List(b)) => self.unify(a, b, names, map),
-            (Ty::Path(_, n, a, _), T::Chan(b)) if n == "Chan" && a.len() == 1 => self.unify(&a[0], b, names, map),
-            (Ty::Path(_, n, a, _), T::Soa(b)) if n == "SoA" && a.len() == 1 => self.unify(&a[0], b, names, map),
-            (Ty::Path(_, n, a, _), T::Struct(id, b)) if id.rsplit("::").next().unwrap().split('\'').next() == n.rsplit('.').next() => for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) },
-            (Ty::Cap(a), T::Cap(_, b)) => if let Ty::Path(_, _, a, _) = &**a { for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) } },
-            (Ty::Fn(ps, r), T::Fn(qs, s)) => { for ((_, a), (_, b)) in ps.iter().zip(qs) { self.unify(a, b, names, map) } self.unify(r, s, names, map); }
+            (Ty::Slice(a), T::List(b)) => self.unify(a, b, names, map, m),
+            (Ty::Path(_, n, a, _), T::Chan(b)) if n == "Chan" && a.len() == 1 => self.unify(&a[0], b, names, map, m),
+            (Ty::Path(_, n, a, _), T::Soa(b)) if n == "SoA" && a.len() == 1 => self.unify(&a[0], b, names, map, m),
+            (Ty::Path(_, n, a, _), T::Struct(id, b)) if id.rsplit("::").next().unwrap().split('\'').next() == n.rsplit('.').next() => for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map, m) },
+            (Ty::Cap(a), T::Cap(_, b)) => if let Ty::Path(_, _, a, _) = &**a { for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map, m) } },
+            (Ty::Fn(ps, r), T::Fn(qs, s)) => { for ((_, a), (_, b)) in ps.iter().zip(qs) { self.unify(a, b, names, map, m) } self.unify(r, s, names, map, m); }
             (Ty::Union(ts), _) => {
                 // Concrete members match themselves; one type parameter takes the rest.
                 let is_var = |t: &&Ty| matches!(t, Ty::Path(_, n, a, _) if a.is_empty() && names.contains(n));
-                let fixed: Vec<T> = ts.iter().filter(|t| !is_var(t)).filter_map(|t| self.resolve(t, &Env::default()).ok()).collect();
-                let rest = T::union(t.members().into_iter().filter(|m| !fixed.iter().any(|f| f.same(m))));
-                if let (Some(v), false) = (ts.iter().find(is_var), matches!(rest, T::Never)) { self.unify(v, &rest, names, map); }
+                let fixed: Vec<T> = ts.iter().filter(|t| !is_var(t)).filter_map(|t| self.resolve(t, &Env { module: m, ..Default::default() }).ok()).collect();
+                let rest = T::union(t.members().into_iter().filter(|t| !fixed.iter().any(|f| f.same(t))));
+                if let (Some(v), false) = (ts.iter().find(is_var), matches!(rest, T::Never)) { self.unify(v, &rest, names, map, m); }
             }
             _ => {}
         }
@@ -2034,7 +2041,7 @@ impl Gen {
         let ends = ps.len() - ps.iter().rev().take_while(|p| p.mode != Some(Mode::Inout) && p.ty.as_ref().is_some_and(|t| matches!(t, Ty::Cap(_)) || self.resolve(t, &env(&map)).is_ok_and(|t| t.is_cap()))).count();
         if let Some(k) = slots.iter().enumerate().position(|(k, s)| s.is_none() && skip + k < ends) { return err("E118", pos, format!("missing argument `{}`", ps[skip + k].name.s)); }
         let (mut vs, mut es) = (vec![], vec![]);
-        if let Some((v, e)) = recv { es.push(Some(e)); if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map); } vs.push(v); }
+        if let Some((v, e)) = recv { es.push(Some(e)); if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map, f.module); } vs.push(v); }
         for (p, a) in ps[skip..].iter().zip(&slots) {
             let Some(a) = a else { vs.push(self.unit()); es.push(None); continue };
             let a = &a.value;
@@ -2044,7 +2051,7 @@ impl Gen {
             let want = if known { Some(self.ty_in(ty, &e, a.pos)?) } else { None };
             let v = self.argument(a, p.mode.unwrap_or(Mode::Let), want.as_ref())?;
             es.push(Some(a));
-            self.unify(ty, &v.t, &names, &mut map);
+            self.unify(ty, &v.t, &names, &mut map, f.module);
             vs.push(v);
         }
         if let Some(n) = names.iter().find(|n| !map.contains_key(*n)) { return err("E113", pos, format!("cannot tell what `{n}` is; write `{}<...>(...)`", fun.name.s)); }
@@ -2097,7 +2104,7 @@ impl Gen {
             let l = self.place_for_change(p)?;
             return Ok(self.val(l.t, l.addr, 0));
         }
-        if let ExprKind::Un("&", p) = &a.kind { if !matches!(p.kind, ExprKind::Call(..)) { return err("E104", a.pos, "this parameter is not `inout`; remove the `&`"); } }
+        if let ExprKind::Un("&", p) = &a.kind { if !matches!(p.kind, ExprKind::Call(..) | ExprKind::Try(..)) { return err("E104", a.pos, "this parameter is not `inout`; remove the `&`"); } }
         match want { Some(t) => self.expr_ty(a, t), None => self.expr(a, &W::Any) }
     }
     fn place_for_change(&mut self, p: &Expr) -> Res<Loc> {
@@ -2676,7 +2683,7 @@ impl Gen {
             let f = s.1.iter().find(|f| Some(&f.name.s) == a.label.as_ref()).unwrap();
             let env = Env { module: m, tvars: Rc::new(map.clone()), own: None };
             let v = if mentions_var(&f.ty, &names, &map) { self.expr(&a.value, &W::Any)? } else { let t = self.ty_in(&f.ty, &env, a.value.pos)?; self.expr_ty(&a.value, &t)? };
-            self.unify(&f.ty, &v.t, &names, &mut map);
+            self.unify(&f.ty, &v.t, &names, &mut map, m);
             vals.insert(f.name.s.clone(), v);
         }
         if let Some(n) = names.iter().find(|n| !map.contains_key(*n)) { return err("E113", pos, format!("cannot tell what `{n}` is; write `{name}<...>(...)`")); }
@@ -2687,7 +2694,7 @@ impl Gen {
         for (fname, ft, default) in self.fields(&t) {
             let v = match (vals.remove(&fname), default) {
                 (Some(v), _) => v,
-                (None, Some(d)) => self.constant(m, &Rc::new((None, d)))?,
+                (None, Some(d)) => self.constant(m, &Rc::new((None, d)), Some(&ft))?,
                 (None, None) => return err("E118", pos, format!("missing field `{fname}`")),
             };
             let v = self.conv(v, &ft, pos)?;
