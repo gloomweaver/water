@@ -1,0 +1,253 @@
+# Turns a pattern's tree into an automaton that reads bytes.
+import ranges
+import syntax
+
+const STEP = 0  # by one byte: `count` of the steps from `first`
+const SPLIT = 1  # to `first`, or else to `count`
+const PLACE = 2  # to `first` if the place `count` is here
+const SAVE = 3  # to `first`, and remember this position as number `count`
+const MATCH = 4  # of the pattern `first`
+
+error TooBig:
+  msg: Str = "the compiled pattern is too big"
+
+struct State:
+  kind: Int
+  first: Int = 0
+  count: Int = 0
+struct Step:
+  lo: Int
+  hi: Int
+  to: Int
+
+struct Nfa:
+  states: [State] = []
+  steps: [Step] = []
+  start: Int = 0
+  loop: Int = 0  # the start of a search that may skip bytes first
+  groups: Int = 1
+  places: Bool = false
+  unicode_words: Bool = false
+  words: [ranges.Range] = []
+
+  fn add(self: inout Self, s: State) -> Int:
+    self.states.push!(s)
+    self.states.len() - 1
+
+  # Whether the place `n` is at `i`
+  fn holds(self, n: Int, text: Str, i: Int) -> Bool:
+    match n:
+      syntax.START -> i == 0
+      syntax.END -> i == text.len()
+      syntax.LINE_START -> i == 0 or text[i - 1] == U8(10)
+      syntax.LINE_END -> i == text.len() or text[i] == U8(10)
+      syntax.CRLF_START -> i == 0 or text[i - 1] == U8(10) or text[i - 1] == U8(13) and (i == text.len() or text[i] != U8(10))
+      syntax.CRLF_END -> i == text.len() or text[i] == U8(13) or text[i] == U8(10) and (i == 0 or text[i - 1] != U8(13))
+      _:
+        if n < syntax.WORD + syntax.UNICODE:
+          return fits(n, i > 0 and is_word(Int(text[i - 1])), i < text.len() and is_word(Int(text[i])))
+        let k = n - syntax.UNICODE
+        let before = self.before(text, i)
+        let after = self.after(text, i)
+        # Between the bytes of a character, or next to what is not UTF-8, there is no such place.
+        return false if k == syntax.NOT_WORD and (before == BROKEN or after == BROKEN)
+        return false if k == syntax.WORD_START_HALF and before == BROKEN or k == syntax.WORD_END_HALF and after == BROKEN
+        fits(k, before == YES, after == YES)
+
+  # Whether a word's character comes next
+  fn after(self, text: Str, i: Int) -> Int:
+    return NO if i >= text.len()
+    let c = Int(text[i])
+    return yes(is_word(c)) if c < 128
+    let n = if c >= 0xf0 then 4 else if c >= 0xe0 then 3 else 2
+    let cs = syntax.chars(text[i..min(i + n, text.len())]) else:
+      return BROKEN
+    yes(ranges.has(self.words, cs[0]))
+  # Whether one is before `i`
+  fn before(self, text: Str, i: Int) -> Int:
+    return NO if i == 0
+    let c = Int(text[i - 1])
+    return yes(is_word(c)) if c < 128
+    var from = i - 1
+    while from > 0 and from > i - 4 and Int(text[from]) & 0xc0 == 0x80:
+      from -= 1
+    let cs = syntax.chars(text[from..i]) else:
+      return BROKEN
+    yes(ranges.has(self.words, cs[cs.len() - 1]))
+
+const NO = 0
+const YES = 1
+const BROKEN = 2
+fn yes(b: Bool) -> Int:
+  if b then YES else NO
+fn is_word(c: Int) -> Bool:
+  c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95
+fn fits(place: Int, before: Bool, after: Bool) -> Bool:
+  match place:
+    syntax.WORD -> before != after
+    syntax.NOT_WORD -> before == after
+    syntax.WORD_START -> not before and after
+    syntax.WORD_END -> before and not after
+    syntax.WORD_START_HALF -> not before
+    _ -> not after
+
+# ---- from the tree. Each part is made after what follows it, so that it knows where to go.
+
+struct Builder:
+  nfa: Nfa = Nfa()
+  most: Int
+  shared: Map<Str, Int> = Map()
+
+  fn part(self: inout Self, n: syntax.Node, next: Int) -> Int | TooBig:
+    return TooBig() if self.nfa.states.len() > self.most
+    match n.kind:
+      syntax.EMPTY -> next
+      syntax.TEXT:
+        var to = next
+        var i = n.text.len()
+        while i > 0:
+          i -= 1
+          let c = Int(n.text[i])
+          to = self.step!([Step(lo: c, hi: c, to: to)])
+        to
+      syntax.SET -> if n.bytes then self.step!(n.set.map(r => Step(lo: r.lo, hi: r.hi, to: next))) else self.characters!(n.set, next)
+      syntax.LOOK:
+        self.nfa.places = true
+        if n.n >= syntax.WORD + syntax.UNICODE:
+          self.nfa.unicode_words = true
+        self.nfa.add!(State(kind: PLACE, first: next, count: n.n))
+      syntax.GROUP:
+        let end = self.nfa.add!(State(kind: SAVE, first: next, count: n.n * 2 + 1))
+        let inner = self.part!(n.kids[0], end)?
+        self.nfa.add!(State(kind: SAVE, first: inner, count: n.n * 2))
+      syntax.ALL:
+        var to = next
+        for i in 0..n.kids.len():
+          to = self.part!(n.kids[n.kids.len() - 1 - i], to)?
+        to
+      syntax.ANY:
+        var to = self.part!(n.kids[n.kids.len() - 1], next)?
+        for i in 1..n.kids.len():
+          let one = self.part!(n.kids[n.kids.len() - 1 - i], next)?
+          to = self.nfa.add!(State(kind: SPLIT, first: one, count: to))
+        to
+      _ -> self.repeat!(n, next)?
+  fn repeat(self: inout Self, n: syntax.Node, next: Int) -> Int | TooBig:
+    let kid = n.kids[0]
+    var to = next
+    if n.most < 0:
+      let split = self.nfa.add!(State(kind: SPLIT))
+      let body = self.part!(kid, split)?
+      self.nfa.states[split] = choice(body, next, n.greedy)
+      # Of `x+`, the first round is the loop itself. What may be empty needs one round to remember its groups: `(x+)?`.
+      to = if n.least > 0 then body else if not may_be_empty(kid) then split else self.nfa.add!(choice(body, next, n.greedy))
+    else:
+      for _ in n.least..n.most:
+        let body = self.part!(kid, to)?
+        to = self.nfa.add!(choice(body, next, n.greedy))
+    for _ in 0..(if n.most < 0 then n.least - 1 else n.least):
+      to = self.part!(kid, to)?
+    to
+
+  # Equal states become one, which keeps large sets of characters small.
+  fn step(self: inout Self, steps: [Step]) -> Int:
+    var key = ""
+    for s in steps:
+      key += "{s.lo},{s.hi},{s.to} "
+    let old = self.shared.get(key)
+    return old if old is Int
+    let first = self.nfa.steps.len()
+    for s in steps:
+      self.nfa.steps.push!(s)
+    let id = self.nfa.add!(State(kind: STEP, first: first, count: steps.len()))
+    self.shared.set!(key, id)
+    id
+  fn characters(self: inout Self, set: [ranges.Range], next: Int) -> Int:
+    var all: [[Step]] = []
+    for r in set:
+      sequences(r.lo, r.hi, &all)
+    self.level!(all, 0, all.len(), 0, next)
+  # The sequences from `from` to `to`, which have the same bytes before `at`
+  fn level(self: inout Self, all: [[Step]], from: Int, to: Int, at: Int, next: Int) -> Int:
+    var out: [Step] = []
+    var i = from
+    while i < to:
+      let s = all[i][at]
+      var end = i + 1
+      while end < to and all[end][at].lo == s.lo:
+        end += 1
+      let after = if at + 1 == all[i].len() then next else self.level!(all, i, end, at + 1, next)
+      let n = out.len()
+      if n > 0 and out[n - 1].to == after and out[n - 1].hi + 1 == s.lo:
+        out[n - 1].hi = s.hi
+      else:
+        out.push!(Step(lo: s.lo, hi: s.hi, to: after))
+      i = end
+    self.step!(out)
+
+fn may_be_empty(n: syntax.Node) -> Bool:
+  match n.kind:
+    syntax.TEXT | syntax.SET -> false
+    syntax.ALL -> n.kids.all(k => may_be_empty(k))
+    syntax.ANY -> n.kids.any(k => may_be_empty(k))
+    syntax.GROUP -> may_be_empty(n.kids[0])
+    syntax.REPEAT -> n.least == 0 or may_be_empty(n.kids[0])
+    _ -> true
+fn choice(body: Int, next: Int, greedy: Bool) -> State:
+  if greedy then State(kind: SPLIT, first: body, count: next) else State(kind: SPLIT, first: next, count: body)
+
+# The characters from `lo` to `hi` in UTF-8, as sequences of ranges of bytes
+fn sequences(lo: Int, hi: Int, out: inout [[Step]]):
+  return if lo > hi
+  # What is a surrogate has no UTF-8.
+  if lo < 0xe000 and hi >= 0xd800:
+    sequences(lo, 0xd7ff, &out)
+    sequences(0xe000, hi, &out)
+    return
+  for most in [0x7f, 0x7ff, 0xffff]:
+    if lo <= most and hi > most:
+      sequences(lo, most, &out)
+      sequences(most + 1, hi, &out)
+      return
+  if hi > 0x7f:
+    for k in 1..4:
+      let low = (1 << 6 * k) - 1
+      if lo >> 6 * k != hi >> 6 * k:
+        if lo & low != 0:
+          sequences(lo, lo | low, &out)
+          sequences((lo | low) + 1, hi, &out)
+          return
+        if hi & low != low:
+          sequences(lo, (hi >> 6 * k << 6 * k) - 1, &out)
+          sequences(hi >> 6 * k << 6 * k, hi, &out)
+          return
+  let a = syntax.utf8(lo)
+  let b = syntax.utf8(hi)
+  var s: [Step] = []
+  for i in 0..a.len():
+    s.push!(Step(lo: Int(a[i]), hi: Int(b[i]), to: 0))
+  out.push!(s)
+
+fn build(tree: syntax.Node, groups: Int, most: Int) -> Nfa | TooBig:
+  var b = Builder(most: most)
+  let end = b.nfa.add!(State(kind: MATCH))
+  let last = b.nfa.add!(State(kind: SAVE, first: end, count: 1))
+  let body = b.part!(tree, last)?
+  let start = b.nfa.add!(State(kind: SAVE, first: body, count: 0))
+  let loop = b.nfa.add!(State(kind: SPLIT, first: start))
+  b.nfa.states[loop].count = b.step!([Step(lo: 0, hi: 255, to: loop)])
+  var nfa = b.nfa
+  nfa.start = start
+  nfa.loop = loop
+  nfa.groups = groups
+  if nfa.unicode_words:
+    nfa.words = ranges.table("word") ?? []
+  nfa
+
+test "characters in UTF-8":
+  var all: [[Step]] = []
+  sequences(0, ranges.MAX, &all)
+  let shown = all.map(s => s.map(x => "{x.lo}-{x.hi}").join(" "))
+  assert(shown[0] == "0-127" and shown[1] == "194-223 128-191")
+  assert(shown[shown.len() - 1] == "244-244 128-143 128-191 128-191")
+  assert(shown.len() == 9)

@@ -1,0 +1,112 @@
+# From the command line, the environment and what the program is connected to: the plan for the search.
+import args
+import plan
+
+const NEEDS_PATTERN = "wgrep requires at least one pattern to execute a search"
+
+# The arguments, after the ones in the file that `RIPGREP_CONFIG_PATH` names
+fn read_args(io: cap Stdio, fs: cap Fs, env: cap Env) -> args.Args | args.Wrong:
+  let given = env.args()
+  let a = args.parse(given)?
+  let file = env.get("RIPGREP_CONFIG_PATH").value_or("")
+  return a if a.no_config or file == "" or a.mode == args.HELP or a.mode == args.VERSION
+  let text = fs.read(file) else(e):
+    if not a.no_messages:
+      io.eprint("wgrep: failed to read the file specified in RIPGREP_CONFIG_PATH: {e.msg}")
+    return a
+  var all = text.lines().map(l => l.trim()).filter(l => l != "" and not l.starts_with("#"))
+  for g in given:
+    all.push!(g)
+  args.parse(all)
+
+fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env) -> plan.Plan | args.Wrong:
+  var a = a_
+  if a.mode == args.COUNT_MATCHES and a.invert:
+    a.mode = args.COUNT
+  else if a.mode == args.COUNT and a.only_matching:
+    a.mode = args.COUNT_MATCHES
+  let searches = a.mode < args.LIST_FILES
+  var patterns: [Str] = []
+  var used_input = false
+  if searches:
+    if a.patterns.is_empty():
+      return args.Wrong(msg: NEEDS_PATTERN) if a.rest.is_empty()
+      patterns = [a.rest[0]]
+      a.rest = a.rest[1..a.rest.len()]
+    var seen = Map<Str, Bool>()
+    for s in a.patterns:
+      var lines = [s.text]
+      if s.file:
+        var text = ""
+        if s.text == "-":
+          return args.Wrong(msg: "error reading -f/--file from stdin: stdin has already been consumed") if used_input
+          used_input = true
+          text = read_input(io)
+        else:
+          let all = fs.read(s.text) else(e):
+            return args.Wrong(msg: e.msg)
+          text = all
+        lines = text.lines()
+      for l in lines:
+        if not seen.has(l):
+          seen.set!(l, true)
+          patterns.push!(l)
+  if used_input and a.rest.contains("-"):
+    return args.Wrong(msg: "error: attempted to read patterns from stdin while also searching stdin")
+  let made = plan.pattern(a, patterns)?
+  let out = io.stream(1)
+  let input = io.stream(0)
+  var p = plan.Plan(a: a, mode: a.mode, re: made.re, multi: made.multi, paths: a.rest)
+  if p.paths.is_empty():
+    p.bare = true
+    p.paths = [if (input.is_file or input.is_pipe) and not used_input and searches then "-" else "./"]
+  p.one = p.paths.len() == 1 and (p.paths[0] == "-" or not is_dir(p.paths[0], fs))
+  p.before = if a.all_lines then 0 else if a.before > 0 then a.before - 1 else max(a.around, 0)
+  p.after = if a.all_lines then 0 else if a.after > 0 then a.after - 1 else max(a.around, 0)
+  p.heading = not a.vimgrep and (a.heading ?? out.is_terminal)
+  p.column = a.column ?? a.vimgrep
+  p.names = a.with_filename ?? (a.vimgrep or not p.one)
+  p.numbers = a.line_number ?? (not a.quiet and (a.mode == args.JSON or a.mode == args.STANDARD and (out.is_terminal and p.paths != ["-"] or p.column or a.vimgrep)))
+  let term = env.get("TERM").value_or("dumb")
+  p.color = a.color == args.ALWAYS or a.color == args.AUTO and out.is_terminal and term != "dumb" and env.get("NO_COLOR") is EnvError
+  plan.set_colors(&p, a.colors)?
+  let link = plan.link(a.hyperlink)?
+  if link != "" and p.color:
+    p.link = link.replace("{{host}}", host(fs, env)).replace("{{wslprefix}}", "")
+    p.link_line = link.contains("{{line}}")
+  if a.mode == args.STANDARD:
+    p.between = if p.heading then "" else if p.before > 0 or p.after > 0 then a.separator else None
+  p.term = if a.null_data then 0 else 10
+  p.eol = if a.null_data then "\0" else if a.crlf then "\r\n" else "\n"
+  p.slow = a.all_lines or a.null_data
+  p.spans = p.match_color != "" or p.column or a.only_matching or a.vimgrep or a.replace is Str or p.stats() or a.mode == args.COUNT_MATCHES or p.multi and a.mode == args.COUNT
+  p.simple = not (p.spans or p.multi or p.color or a.null or a.byte_offset or a.trim or a.max_columns > 0)
+  p.map = not env.platform().starts_with("macos") and (a.mmap == args.ALWAYS or a.mmap == args.AUTO and p.paths.len() <= 10 and p.paths.all(f => f != "-"))
+  if a.mmap == args.AUTO and p.map:
+    for f in p.paths:
+      p.map = p.map and is_file(f, fs)
+  p.mapped = p.multi or p.map
+  p.tally = a.mode == args.COUNT and not (p.multi or p.stats() or a.quiet or a.invert or a.stop_on_nonmatch or p.before + p.after > 0 or a.max_count >= 0)
+  p.possible = not searches or a.max_count != 0 and (patterns.len() > 0 or a.invert)
+  p.quit_early = a.quiet and not p.stats()
+  p
+
+fn is_dir(path: Str, fs: cap Fs) -> Bool:
+  match fs.info(path):
+    i: FileInfo -> i.is_dir
+    FsError -> false
+fn is_file(path: Str, fs: cap Fs) -> Bool:
+  match fs.info(path):
+    i: FileInfo -> i.is_file
+    FsError -> false
+fn host(fs: cap Fs, env: cap Env) -> Str:
+  let name = fs.read("/proc/sys/kernel/hostname").value_or("").trim()
+  if name != "" then name else env.get("HOSTNAME").value_or("")
+
+fn read_input(io: cap Stdio) -> Str:
+  var text = ""
+  while true:
+    let part = io.read(65536).value_or("")
+    break if part == ""
+    text += part
+  text

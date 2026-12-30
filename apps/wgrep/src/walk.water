@@ -1,0 +1,324 @@
+# Which files are searched: those in the folders that were given, without what ignore files, globs and types leave out.
+#
+#   let o = walk.options(a, io, fs, env)?
+#   for job in walk.roots(o, ...)           what to begin with
+#   walk.visit(o, &chain, job, ...)         what is in one folder. `chain` keeps the ignore files that were read.
+import std.path
+import args
+import glob
+import types
+
+struct Options:
+  a: args.Args
+  cwd: Str
+  globs: glob.Rules  # -g
+  types: types.Types
+  user: glob.Rules  # the file with ignore rules for all of somebody's repositories
+  more: [glob.Rules]  # --ignore-file
+  out: Stream  # where the output goes, which is not searched
+
+# The ignore files of a folder
+struct Level:
+  dir: Str  # from the root, without a `/` at the end
+  above: Bool  # above the folder that was given
+  top: Bool  # the top of a repository
+  lists: [glob.Rules]  # as in LISTS, and then `.git/info/exclude`
+
+const LISTS = [".rgignore", ".ignore", ".gitignore"]
+const DOT_GIT = 8
+const GIT_FILE = 16
+const JJ = 32
+
+struct Job:
+  shown: Str  # the path to print. Empty for the current folder if nobody named it
+  full: Str  # from the root
+  depth: Int = 0
+  above: Int = 0  # how many of the folders of `full` are above the one that was given
+  marks: [Int] = []  # for each folder of `full`, which ignore files it has
+  ids: [Int] = []  # device and inode of each folder since the one that was given, if links are followed
+
+struct Item:
+  shown: Str
+  full: Str = ""  # only for a folder
+  is_dir: Bool = false
+  device: Int = 0
+  inode: Int = 0
+
+# ---- options
+
+fn options(a: args.Args, cwd: Str, out: Stream, fs: cap Fs, env: cap Env, io: cap Stdio) -> Options | args.Wrong:
+  var globs = glob.Rules()
+  for g in a.globs:
+    add_glob(&globs, g, a.globs_no_case)?
+  for g in a.iglobs:
+    add_glob(&globs, g, true)?
+  var more: [glob.Rules] = []
+  if not a.no_files:
+    for f in a.ignore_files:
+      more.push!(read_rules(f, a, true, true, fs, io))
+  let user = if a.no_vcs or a.no_global then glob.Rules() else read_rules(user_file(fs, env), a, true, false, fs, io)
+  Options(a: a, cwd: cwd, globs: globs, types: if a.types.is_empty() then types.Types() else types.new(a.types)?, user: user, more: more, out: out)
+
+fn add_glob(rs: inout glob.Rules, g: Str, no_case: Bool) -> () | args.Wrong:
+  let r = rs.add!(g, no_case, false)
+  return args.Wrong(msg: "error parsing glob '{g}': {r.msg}") if r is glob.BadGlob
+
+# Where git's settings say that the rules for all repositories are
+fn user_file(fs: cap Fs, env: cap Env) -> Str:
+  let home = env.get("HOME").value_or("")
+  let xdg = env.get("XDG_CONFIG_HOME").value_or("")
+  let config = if xdg != "" then xdg else home + "/.config"
+  for file in [home + "/.gitconfig", config + "/git/config"]:
+    let text = fs.read(file) else:
+      continue
+    let named = excludes_file(text)
+    if named is Str:
+      return if named == "~" or named.starts_with("~/") then home + named[1..named.len()] else named
+  config + "/git/ignore"
+fn excludes_file(text: Str) -> Str?:
+  for line in text.lines():
+    let eq = line.find("=") else:
+      continue
+    continue if line[0..eq].trim().lower() != "excludesfile"
+    var v = line[eq + 1..line.len()].trim()
+    if v.starts_with("\""):
+      v = v[1..v.len()].trim()
+    if v.ends_with("\""):
+      v = v[0..v.len() - 1].trim()
+    return v if v != "" and not v.contains(" ")
+  None
+
+fn read_rules(file: Str, a: args.Args, tell: Bool, must: Bool, fs: cap Fs, io: cap Stdio) -> glob.Rules:
+  var rs = glob.Rules()
+  let say = tell and not a.no_ignore_messages and not a.no_messages
+  let text = fs.read(file) else(e):
+    if must and say:
+      io.eprint("wgrep: {e.msg}")
+    return rs
+  var n = 0
+  for line in (if text.starts_with("\u{feff}") then text[3..text.len()] else text).lines():
+    n += 1
+    let r = rs.add!(line, a.ignore_no_case, true)
+    if r is glob.BadGlob:
+      if say:
+        io.eprint("wgrep: {file}: line {n}: error parsing glob '{line}': {r.msg}")
+  rs
+
+# ---- ignore files
+
+# One of the `lists` of a level
+struct Used:
+  level: Int
+  list: Int
+
+struct Chain:
+  levels: [Level] = []
+  used: [Used] = []  # the lists with rules, in the order in which they are asked
+  git: Bool = false  # whether we are in a repository
+
+  # Makes the levels fit a folder. Only what changed since the last one is read.
+  fn go(self: inout Self, o: Options, job: Job, marks: [Int], tell: Bool, fs: cap Fs, io: cap Stdio):
+    var ends = [0]
+    for i in 1..job.full.len():
+      if job.full[i] == U8(47):
+        ends.push!(i)
+    if job.full.len() > 0:
+      ends.push!(job.full.len())
+    var same = 0
+    while same < self.levels.len() and same < ends.len() and self.levels[same].dir == job.full[0..ends[same]] and self.levels[same].above == (same < job.above):
+      same += 1
+    while self.levels.len() > same:
+      self.levels.pop!()
+    for i in same..ends.len():
+      self.levels.push!(level(o, job.full[0..ends[i]], marks[i], i < job.above, tell and i == ends.len() - 1, fs, io))
+    self.git = o.a.no_git or self.levels.any(l => l.top)
+    self.used.clear!()
+    for k in 0..if self.git then 4 else 2:
+      var i = self.levels.len()
+      while i > 0:
+        i -= 1
+        break if self.levels[i].above and o.a.no_parent
+        if not self.levels[i].lists[k].all.is_empty():
+          self.used.push!(Used(level: i, list: k))
+        break if k >= 2 and self.levels[i].top
+
+fn level(o: Options, dir: Str, marks: Int, above: Bool, tell: Bool, fs: cap Fs, io: cap Stdio) -> Level:
+  var l = Level(dir: dir, above: above, top: marks & (DOT_GIT | GIT_FILE | JJ) != 0, lists: [])
+  for k in 0..3:
+    let wanted = marks >> k & 1 == 1 and not (if k < 2 then o.a.no_dot else o.a.no_vcs)
+    l.lists.push!(if wanted then read_rules(dir + "/" + LISTS[k], o.a, tell, false, fs, io) else glob.Rules())
+  let git = if marks & DOT_GIT != 0 then dir + "/.git" else if marks & GIT_FILE != 0 then common_dir(dir + "/.git", fs) else ""
+  l.lists.push!(if git == "" or o.a.no_vcs or o.a.no_exclude then glob.Rules() else read_rules(git + "/info/exclude", o.a, tell, false, fs, io))
+  l
+# `.git` is a file in a worktree, which says where the rest is.
+fn common_dir(file: Str, fs: cap Fs) -> Str:
+  let text = fs.read(file).value_or("")
+  return "" if not text.starts_with("gitdir: ")
+  let dir = text.lines()[0][8..text.lines()[0].len()]
+  let common = fs.read(dir + "/commondir").value_or("")
+  return "" if common == ""
+  let name = common.lines()[0]
+  if name.starts_with(".") then dir + "/" + name else name
+
+fn mark_of(name: Str, is_dir: Bool) -> Int:
+  match name:
+    ".rgignore" -> 1
+    ".ignore" -> 2
+    ".gitignore" -> 4
+    ".git" -> if is_dir then DOT_GIT else GIT_FILE
+    ".jj" -> JJ
+    _ -> 0
+
+fn relative(o: Options, shown: Str) -> Str:
+  return shown[2..shown.len()] if shown.starts_with("./")
+  let n = o.cwd.len()
+  if shown.starts_with("/") and shown.starts_with(o.cwd) and shown.len() > n and shown[n] == U8(47) then shown[n + 1..shown.len()] else shown
+
+# `dir` is the folder from the root.
+fn decide(o: Options, c: Chain, dir: Str, shown: Str, name: Str, is_dir: Bool) -> Int:
+  if not o.globs.all.is_empty():
+    # These are the other way round: `-g x` is about what to keep.
+    let d = o.globs.decide(relative(o, shown), name, is_dir)
+    return if d == glob.KEEP then glob.IGNORE else glob.KEEP if d != glob.NONE
+    return glob.IGNORE if o.globs.all.len() > o.globs.keeps and not is_dir
+  let by_file = by_files(o, c, dir, shown, name, is_dir)
+  return by_file if by_file == glob.IGNORE or is_dir or o.types.picks.is_empty()
+  let by_type = o.types.decide(name)
+  if by_type == glob.NONE then by_file else by_type
+
+fn by_files(o: Options, c: Chain, dir: Str, shown: Str, name: Str, is_dir: Bool) -> Int:
+  for u in c.used:
+    let top = c.levels[u.level].dir.len()
+    # The path that is relative to that folder. Below the folder that was given, it is the end of what is shown.
+    let n = dir.len() + name.len() - top
+    let rules = c.levels[u.level].lists[u.list]
+    let d = if c.levels[u.level].above then rules.decide((dir + "/" + name)[top + 1..top + 1 + n], name, is_dir) else rules.decide(shown[shown.len() - n..shown.len()], name, is_dir)
+    return d if d != glob.NONE
+  if c.git and not o.user.all.is_empty():
+    let d = o.user.decide(relative(o, shown), name, is_dir)
+    return d if d != glob.NONE
+  var i = o.more.len()
+  while i > 0:
+    i -= 1
+    let d = o.more[i].decide(relative(o, shown), name, is_dir)
+    return d if d != glob.NONE
+  glob.NONE
+
+# ---- folders
+
+fn join(dir: Str, name: Str) -> Str:
+  if dir == "" then name else if dir.ends_with("/") then dir + name else dir + "/" + name
+
+# A folder to begin with
+fn root(o: Options, shown: Str, info: FileInfo, fs: cap Fs) -> Job:
+  let real = fs.real_path(if shown == "" then "." else shown).value_or("/")
+  var job = Job(shown: shown, full: if real == "/" then "" else real)
+  if o.a.follow:
+    job.ids = [info.device, info.inode]
+  # The folders above it
+  var dir = ""
+  let parts = job.full.split("/")
+  if job.full != "":
+    for i in 0..parts.len() - 1:
+      if i > 0:
+        dir += "/" + parts[i]
+      var marks = 0
+      for name in [".rgignore", ".ignore", ".gitignore", ".git", ".jj"]:
+        let there = fs.info(dir + "/" + name)
+        if there is FileInfo:
+          marks |= mark_of(name, there.is_dir)
+      job.marks.push!(marks)
+  job.above = job.marks.len()
+  job
+
+struct Visit:
+  entries: [DirEntry] = []
+  items: [Item] = []
+  marks: [Int] = []  # for `deeper`
+  failed: Bool = false
+
+# What is in a folder: first `open`, then `chain.go!`, and then `choose` leaves out what is not wanted. These are three steps, so that
+# the first and the last can use an arena that ends with the folder, while the ignore files stay for the folders in it.
+fn open(o: Options, job: Job, fs: cap Fs, io: cap Stdio) -> Visit:
+  var out = Visit()
+  return out if o.a.max_depth >= 0 and job.depth >= o.a.max_depth
+  var entries = fs.entries(if job.shown == "" then "." else job.shown) else(e):
+    if not o.a.no_messages:
+      io.eprint("wgrep: {e.msg}")
+    out.failed = true
+    return out
+  if o.a.sort == "path":
+    entries = entries.sort_by((a, b) => a.name < b.name)
+  var marks = 0
+  for e in entries:
+    if e.name.starts_with("."):
+      marks |= mark_of(e.name, e.is_dir)
+  out.marks = job.marks
+  out.marks.push!(marks)
+  out.entries = entries
+  out
+fn choose(o: Options, chain: Chain, job: Job, v: Visit, fs: cap Fs, io: cap Stdio) -> Visit:
+  var out = Visit(marks: v.marks, failed: v.failed)
+  for e in v.entries:
+    let shown = join(job.shown, e.name)
+    var is_dir = e.is_dir
+    var is_file = e.is_file
+    var device = 0
+    var inode = 0
+    if e.is_link:
+      continue if not o.a.follow
+      let to = fs.info(shown) else(x):
+        if not o.a.no_messages:
+          io.eprint("wgrep: {x.msg}")
+        out.failed = true
+        continue
+      is_dir = to.is_dir
+      is_file = to.is_file
+      device = to.device
+      inode = to.inode
+    let d = decide(o, chain, job.full, shown, e.name, is_dir)
+    continue if d == glob.IGNORE or d == glob.NONE and not o.a.hidden and e.name.starts_with(".")
+    if is_dir:
+      if o.a.follow and e.is_link:
+        let up = above(job.ids, device, inode)
+        if up >= 0:
+          if not o.a.no_messages:
+            io.eprint("wgrep: File system loop found: {shown} points to an ancestor {ancestor(job, up)}")
+          out.failed = true
+          continue
+      if (o.a.follow or o.a.one_file_system) and inode == 0:
+        let i = fs.info(shown) else:
+          continue
+        device = i.device
+        inode = i.inode
+      continue if o.a.one_file_system and device != job.ids[0]
+      out.items.push!(Item(shown: shown, full: job.full + "/" + e.name, is_dir: true, device: device, inode: inode))
+    else if is_file:
+      if o.a.max_filesize >= 0 or o.out.is_file:
+        let i = fs.info(shown) else:
+          continue
+        continue if o.a.max_filesize >= 0 and i.size > o.a.max_filesize or o.out.is_file and i.device == o.out.device and i.inode == o.out.inode
+      out.items.push!(Item(shown: shown))
+  out
+
+fn above(ids: [Int], device: Int, inode: Int) -> Int:
+  for i in 0..ids.len() / 2:
+    return i if ids[i * 2] == device and ids[i * 2 + 1] == inode
+  -1
+fn ancestor(job: Job, up: Int) -> Str:
+  var p = job.shown
+  for _ in 0..job.ids.len() / 2 - 1 - up:
+    p = path.parent(p)
+  p
+
+# The job for a folder that `visit` found
+fn deeper(o: Options, job: Job, marks: [Int], item: Item) -> Job:
+  var ids = job.ids
+  if o.a.follow:
+    ids.push!(item.device)
+    ids.push!(item.inode)
+  Job(shown: item.shown, full: item.full, depth: job.depth + 1, above: job.above, marks: marks, ids: ids)
+
+test "git's settings":
+  assert excludes_file("[core]\n\texcludesFile = \"~/x\"\n") == "~/x"
+  assert excludes_file("[core]\nexcludeFile = /foo/bar") is None

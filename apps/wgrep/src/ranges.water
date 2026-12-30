@@ -1,0 +1,174 @@
+# Sets of characters or bytes, as sorted ranges that neither touch nor overlap, and the tables of Unicode, see `THIRD-PARTY.md`.
+import std.embed
+
+struct Range:
+  lo: Int
+  hi: Int
+
+const MAX = 0x10ffff
+const TABLES = embed("src/unicode.txt")
+
+fn one(c: Int) -> [Range]:
+  [Range(lo: c, hi: c)]
+
+fn tidy(xs: [Range]) -> [Range]:
+  var out: [Range] = []
+  for r in xs.sort_by((a, b) => a.lo < b.lo):
+    let n = out.len()
+    if n > 0 and r.lo <= out[n - 1].hi + 1:
+      out[n - 1].hi = max(out[n - 1].hi, r.hi)
+    else:
+      out.push!(r)
+  out
+
+# Everything up to `most` that is not in the set
+fn negate(xs: [Range], most: Int) -> [Range]:
+  var out: [Range] = []
+  var from = 0
+  for r in xs:
+    if r.lo > from:
+      out.push!(Range(lo: from, hi: r.lo - 1))
+    from = r.hi + 1
+  if from <= most:
+    out.push!(Range(lo: from, hi: most))
+  out
+
+fn both(a: [Range], b: [Range]) -> [Range]:
+  var out: [Range] = []
+  var i = 0
+  var k = 0
+  while i < a.len() and k < b.len():
+    let lo = max(a[i].lo, b[k].lo)
+    let hi = min(a[i].hi, b[k].hi)
+    if lo <= hi:
+      out.push!(Range(lo: lo, hi: hi))
+    if a[i].hi < b[k].hi:
+      i += 1
+    else:
+      k += 1
+  out
+
+fn without(a: [Range], b: [Range]) -> [Range]:
+  both(a, negate(b, MAX))
+
+fn has(xs: [Range], c: Int) -> Bool:
+  var lo = 0
+  var hi = xs.len()
+  while lo < hi:
+    let mid = (lo + hi) / 2
+    if xs[mid].hi < c:
+      lo = mid + 1
+    else:
+      hi = mid
+  lo < xs.len() and xs[lo].lo <= c
+
+# ---- the tables. A line is a name, a tab, and `gap,length` for each range, in base 36. `=name` is another name for one.
+
+fn line_of(name: Str) -> Str?:
+  let start = if TABLES.starts_with(name + "\t") then 0 else (TABLES.find("\n" + name + "\t")? + 1)
+  let rest = TABLES[start + name.len() + 1..TABLES.len()]
+  let line = rest[0..rest.find("\n")?]
+  if line.starts_with("=") then line_of(line[1..line.len()]) else line
+
+fn digit(c: U8) -> Int:
+  Int(c) - (if c >= U8(97) then 87 else 48)
+
+# The set with this name, such as `gc=letter`
+fn table(name: Str) -> [Range]?:
+  let line = line_of(name)?
+  var out: [Range] = []
+  var at = 0
+  var lo = 0
+  var n = 0
+  for i in 0..line.len() + 1:
+    let c = if i < line.len() then line[i] else U8(32)
+    if c == U8(44):
+      lo = at + n
+      n = 0
+    else if c == U8(32):
+      out.push!(Range(lo: lo, hi: lo + n))
+      at = lo + n
+      n = 0
+    else:
+      n = n * 36 + digit(c)
+  out
+
+# The set and everything that differs from something in it only by case
+fn fold(xs: [Range], unicode: Bool) -> [Range]:
+  var out = xs
+  for r in both(xs, [Range(lo: 65, hi: 90)]):
+    out.push!(Range(lo: r.lo + 32, hi: r.hi + 32))
+  for r in both(xs, [Range(lo: 97, hi: 122)]):
+    out.push!(Range(lo: r.lo - 32, hi: r.hi - 32))
+  return tidy(out) if not unicode
+  # Only K, S and their relatives lead out of ASCII.
+  if xs.is_empty() or xs[xs.len() - 1].hi < 128:
+    if has(out.sort_by((a, b) => a.lo < b.lo), 107):
+      out.push!(Range(lo: 0x212a, hi: 0x212a))
+    if has(xs, 115) or has(xs, 83):
+      out.push!(Range(lo: 0x17f, hi: 0x17f))
+    return tidy(out)
+  let line = line_of("fold") ?? ""
+  var group: [Int] = []
+  var n = 0
+  for i in 0..line.len() + 1:
+    let c = if i < line.len() then line[i] else U8(32)
+    if c != U8(44) and c != U8(32):
+      n = n * 36 + digit(c)
+      continue
+    group.push!(n)
+    n = 0
+    continue if c == U8(44)
+    if group.any(x => has(xs, x)):
+      for x in group:
+        out.push!(Range(lo: x, hi: x))
+    group.clear!()
+  tidy(out)
+
+# The set for `\\p{{name}}`
+fn property(name: Str) -> [Range]?:
+  let low = name.lower()
+  var key = ""
+  var value = ""
+  for i in 0..low.len():
+    let c = low[i]
+    if c == U8(61) or c == U8(58):
+      key = value
+      value = ""
+    else if c != U8(32) and c != U8(95) and c != U8(45):
+      value += low[i..i + 1]
+  match key:
+    "gc" | "generalcategory" -> table("gc=" + value)
+    "sc" | "script" -> table("sc=" + value)
+    "scx" | "scriptextensions" -> table("scx=" + value)
+    "":
+      match value:
+        "any":
+          return [Range(lo: 0, hi: MAX)]
+        "ascii":
+          return [Range(lo: 0, hi: 127)]
+        "assigned":
+          return negate(table("gc=unassigned")?, MAX)
+        # These three are categories here, although properties have the same short names.
+        "cf" | "sc" | "lc":
+          return table("gc=" + value)
+        _ -> ()
+      let found = table("gc=" + value) ?? table("p=" + value) ?? table("sc=" + value)
+      found
+    _ -> None
+
+test "sets":
+  let az = [Range(lo: 97, hi: 122)]
+  assert(negate(negate(az, MAX), MAX) == az)
+  assert(both(az, one(100)) == one(100))
+  assert(without(az, one(97)) == [Range(lo: 98, hi: 122)])
+  assert(tidy([Range(lo: 5, hi: 9), Range(lo: 1, hi: 4)]) == [Range(lo: 1, hi: 9)])
+test "tables":
+  assert(has(table("word").expect("a table"), 0xe9))
+  assert(has(property("Greek").expect("a script"), 0x3b1))
+  assert(has(property("Lu").expect("a category"), 65))
+  assert(property("nothing") == None)
+test "case":
+  assert(fold(one(107), true).len() == 3)
+  assert(fold(one(107), false).len() == 2)
+  assert(has(fold(one(0x3c3), true), 0x3c2))

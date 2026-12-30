@@ -1,0 +1,283 @@
+# Everything that is decided before the search: what the flags mean together, the pattern, colors and links.
+import args
+import ranges
+import regex
+import syntax
+
+struct Plan:
+  a: args.Args
+  mode: Int = args.STANDARD
+  paths: [Str] = []
+  bare: Bool = false  # nobody named a path, so they are printed without `./`
+  one: Bool = false  # one file
+  re: regex.Regex
+  possible: Bool = true  # whether anything can match at all
+  before: Int = 0
+  after: Int = 0
+  heading: Bool = false
+  column: Bool = false
+  numbers: Bool = false
+  names: Bool = false  # whether to print paths
+  color: Bool = false
+  # Before the text of a kind. Empty means no color.
+  path_color: Str = ""
+  line_color: Str = ""
+  column_color: Str = ""
+  match_color: Str = ""
+  highlight: Str = ""
+  link: Str = ""
+  link_line: Bool = false  # whether the link is different for each line
+  between: Str? = None  # what stands between two files
+  term: U8 = 10  # what ends a line
+  eol: Str = "\n"  # what the output has there
+  multi: Bool = false  # a match can go over several lines
+  slow: Bool = false  # each line has to be looked at
+  spans: Bool = false  # whether it matters where in a line the matches are
+  simple: Bool = false  # a line is printed as it is, behind the path and its number
+  tally: Bool = false  # only the number of lines is wanted
+  map: Bool = false  # files become a part of the memory
+  mapped: Bool = false  # files are searched as a whole, which changes where zeros are looked for
+  quit_early: Bool = false
+
+  fn stats(self) -> Bool:
+    self.a.stats and self.mode < args.LIST_FILES or self.mode == args.JSON
+
+fn escape(p: Str) -> Str:
+  var out = ""
+  for i in 0..p.len():
+    if syntax.is_mark(Int(p[i])):
+      out += "\\"
+    out += p[i..i + 1]
+  out
+
+# Whether a pattern has a capital letter that stands for itself
+fn has_capital(p: Str) -> Bool:
+  let all = syntax.chars(p) ?? []
+  let capitals = ranges.property("uppercase") ?? []
+  var i = 0
+  while i < all.len():
+    let c = all[i]
+    i += 1
+    if c == 92 and i < all.len():
+      let e = all[i]
+      i += 1
+      if (e == 112 or e == 80) and i < all.len():
+        if all[i] == 123:
+          while i < all.len() and all[i] != 125:
+            i += 1
+        i += 1
+      else if e == 120 or e == 117 or e == 85:
+        var n = 0
+        let braces = i < all.len() and all[i] == 123
+        i += Int(braces)
+        while i < all.len() and syntax.hex_digit(all[i]) >= 0:
+          n = n * 16 + syntax.hex_digit(all[i])
+          i += 1
+        return true if ranges.has(capitals, n)
+    else if c == 40 and i < all.len() and all[i] == 63:
+      while i < all.len() and all[i] != 58 and all[i] != 41 and all[i] != 62:
+        i += 1
+    else if ranges.has(capitals, c):
+      return true
+  false
+
+fn has_zero(n: syntax.Node) -> Bool:
+  match n.kind:
+    syntax.TEXT -> n.text.contains("\0")
+    syntax.SET -> n.set.len() == 1 and n.set[0].lo == 0 and n.set[0].hi == 0
+    _ -> n.kids.any(k => has_zero(k))
+fn may_have(n: syntax.Node, c: Int) -> Bool:
+  match n.kind:
+    syntax.TEXT -> n.text.contains([U8(c)].text())
+    syntax.SET -> ranges.has(n.set, c)
+    _ -> n.kids.any(k => may_have(k, c))
+
+# Whether it asks for the start or the end of a line or of the text, which depends on what is around
+fn has_edge(n: syntax.Node) -> Bool:
+  n.kind == syntax.LOOK and n.n <= syntax.CRLF_END or n.kids.any(k => has_edge(k))
+
+# Where each line is a text of its own, its start is the start of the text.
+fn by_line(n: syntax.Node, start: Int) -> syntax.Node:
+  var out = n
+  if n.kind == syntax.LOOK and (n.n == syntax.START or n.n == syntax.END):
+    out.n = start + n.n
+  out.kids = n.kids.map(k => by_line(k, start))
+  out
+
+struct Made:
+  re: regex.Regex
+  multi: Bool
+
+fn pattern(a: args.Args, patterns: [Str]) -> Made | args.Wrong:
+  let smart = a.case == args.SMART and not patterns.any(p => has_capital(p))
+  let flags = syntax.Flags(case: a.case == args.NO_CASE or smart, lines: true, dot_all: a.multiline and a.dot_all, unicode: a.unicode, crlf: a.crlf)
+  var tree = syntax.set([], false)
+  var names = [""]
+  if patterns.len() > 0:
+    let one = patterns.map(p => "(?:" + (if a.fixed then escape(p) else p) + ")").join("|")
+    let p = syntax.read(one, flags) else(e):
+      return args.Wrong(msg: "regex parse error:\n    {one}\n    {" ".repeat(e.at)}^\nerror: {e.msg}")
+    tree = p.tree
+    names = p.names
+  if not a.as_text and not a.null_data and has_zero(tree):
+    return args.Wrong(msg: "pattern contains \"\\0\" but it is impossible to match\n\nConsider enabling text mode with the --text flag (or -a for short). Otherwise,\nbinary detection is enabled and matching a NUL byte is impossible.")
+  var multi = false
+  if not a.multiline:
+    tree = by_line(tree, if a.crlf then syntax.CRLF_START else syntax.LINE_START)
+  if a.multiline:
+    multi = if a.null_data then may_have(tree, 0) else may_have(tree, 10) or has_edge(tree)
+  else:
+    for c in if a.null_data then [0] else if a.crlf then [13, 10] else [10]:
+      let rest = syntax.never(tree, c) else(e):
+        return args.Wrong(msg: e.msg + "\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched.")
+      tree = rest
+  if a.whole_line:
+    let k = if a.crlf then syntax.CRLF_START else syntax.LINE_START
+    tree = syntax.all_of([syntax.look(k), tree, syntax.look(k + 1)])
+  else if a.whole_word:
+    let k = if a.unicode then syntax.UNICODE else 0
+    tree = syntax.all_of([syntax.look(syntax.WORD_START_HALF + k), tree, syntax.look(syntax.WORD_END_HALF + k)])
+  var re = regex.Regex.from_tree(tree, names, if a.size_limit < 0 then 2000000 else a.size_limit / 50) else:
+    return args.Wrong(msg: "compiled regex exceeds size limit of {if a.size_limit < 0 then 104857600 else a.size_limit}")
+  re.crlf = a.crlf
+  Made(re: re, multi: multi)
+
+# ---- colors
+
+const ESC = "\x1b"
+struct Color:
+  fg: Str = ""
+  bg: Str = ""
+  bold: Bool = false
+  intense: Bool = false
+  underline: Bool = false
+  italic: Bool = false
+
+  fn code(self) -> Str:
+    return "" if self.fg == "" and self.bg == "" and not self.bold and not self.underline and not self.italic
+    var s = ESC + "[0m"
+    if self.bold:
+      s += ESC + "[1m"
+    if self.italic:
+      s += ESC + "[3m"
+    if self.underline:
+      s += ESC + "[4m"
+    s + paint(self.fg, 3, self.intense) + paint(self.bg, 4, self.intense)
+fn paint(c: Str, kind: Int, intense: Bool) -> Str:
+  return "" if c == ""
+  if c.starts_with("#"):
+    return "{ESC}[{kind}8;2;{c[1..c.len()]}m"
+  return "{ESC}[{kind}8;5;{c[1..c.len()]}m" if c.starts_with("=")
+  if intense then "{ESC}[{kind}8;5;{(c.parse_int() ?? 0) + 8}m" else "{ESC}[{kind}{c}m"
+
+fn number(s: Str) -> Int:
+  let n = if s.starts_with("0x") then args.hex(s[2..s.len()]) else s.parse_int() ?? -1
+  if n > 255 then -1 else n
+fn color(s: Str) -> Str | args.Wrong:
+  let known = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"].position(c => c == s.lower())
+  return str(known) if known is Int
+  let parts = s.split(",").map(p => number(p))
+  if parts.any(n => n < 0) or parts.len() != 1 and parts.len() != 3:
+    let plain = not s.contains(",") and s.parse_int() is ParseError and not s.starts_with("0x")
+    return args.Wrong(msg: if plain then "unrecognized color name '{s}'. Choose from: black, blue, green, red, cyan, magenta, yellow, white" else if parts.len() == 1 then "unrecognized ansi256 color number, should be '[0-255]' (or a hex number), but is '{s}'" else "unrecognized RGB color triple, should be '[0-255],[0-255],[0-255]' (or a hex triple), but is '{s}'")
+  if parts.len() == 1 then "={parts[0]}" else "#{parts[0]};{parts[1]};{parts[2]}"
+
+fn set_colors(p: inout Plan, specs: [Str]) -> () | args.Wrong:
+  let kinds = ["path", "line", "column", "match", "highlight"]
+  var all = [Color(fg: "5"), Color(fg: "2"), Color(), Color(fg: "1", bold: true), Color()]
+  for s in specs:
+    let parts = s.split(":")
+    let bad = args.Wrong(msg: "error parsing flag --colors: invalid color spec format: '{s}'. Valid format is '(path|line|column|match|highlight):(fg|bg|style):(value)'.")
+    return bad if parts.len() < 2 or parts.len() > 3
+    let k = kinds.position(x => x == parts[0].lower()) else:
+      return args.Wrong(msg: "error parsing flag --colors: unrecognized output type '{parts[0]}'. Choose from: path, line, column, match, highlight.")
+    match parts[1].lower():
+      "none":
+        all[k] = Color()
+      "fg" | "bg":
+        return bad if parts.len() < 3
+        let c = color(parts[2]) else(e):
+          return args.Wrong(msg: "error parsing flag --colors: {e.msg}")
+        if parts[1].lower() == "fg":
+          all[k].fg = c
+        else:
+          all[k].bg = c
+      "style":
+        return bad if parts.len() < 3
+        let style = parts[2].lower()
+        let on = not style.starts_with("no")
+        match if on then style else style[2..style.len()]:
+          "bold":
+            all[k].bold = on
+          "intense":
+            all[k].intense = on
+          "underline":
+            all[k].underline = on
+          "italic":
+            all[k].italic = on
+          _:
+            return args.Wrong(msg: "error parsing flag --colors: unrecognized style attribute '{parts[2]}'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic.")
+      _:
+        return args.Wrong(msg: "error parsing flag --colors: unrecognized spec type '{parts[1]}'. Choose from: fg, bg, style, none.")
+  if p.color:
+    p.path_color = all[0].code()
+    p.line_color = all[1].code()
+    p.column_color = all[2].code()
+    p.match_color = all[3].code()
+    p.highlight = all[4].code()
+
+# ---- links
+
+fn link(format: Str) -> Str | args.Wrong:
+  let f = match format:
+    "default" | "file" -> "file://{{host}}{{path}}"
+    "none" -> ""
+    "cursor" | "vscode" | "vscode-insiders" | "vscodium" -> format + "://file{{path}}:{{line}}:{{column}}"
+    "grep+" -> "grep+://{{path}}:{{line}}"
+    "kitty" -> "file://{{host}}{{path}}#{{line}}"
+    "macvim" -> "mvim://open?url=file://{{path}}&line={{line}}&column={{column}}"
+    "textmate" -> "txmt://open?url=file://{{path}}&line={{line}}&column={{column}}"
+    _ -> format
+  return "" if f == ""
+  let start = "error parsing flag --hyperlink-format: invalid hyperlink format: "
+  var names: [Str] = []
+  var i = 0
+  while i < f.len():
+    if f[i] == U8('}'):
+      return args.Wrong(msg: start + "unopened variable: found '}}' without a corresponding '{{' preceding it")
+    if f[i] == U8('{'):
+      let end = f[i..f.len()].find("}}") else:
+        return args.Wrong(msg: start + "unclosed variable: found '{{' without a corresponding '}}' following it")
+      let name = f[i + 1..i + end]
+      if not ["path", "line", "column", "host", "wslprefix"].contains(name):
+        return args.Wrong(msg: start + "invalid hyperlink format variable: '{name}', choose from: path, line, column, host, wslprefix")
+      names.push!(name)
+      i += end
+    i += 1
+  if names.is_empty():
+    return args.Wrong(msg: start + "at least a {{path}} variable is required in a hyperlink format, or otherwise use a valid alias: default, none, file, vscode, vscode-insiders, vscodium, cursor, macvim, textmate, grep+, kitty")
+  return args.Wrong(msg: start + "the {{path}} variable is required in a hyperlink format") if not names.contains("path")
+  if names.contains("column") and not names.contains("line"):
+    return args.Wrong(msg: start + "the hyperlink format contains a {{column}} variable, but no {{line}} variable is present")
+  let colon = f.find(":") ?? 0
+  var ok = colon > 0
+  for k in 0..colon:
+    let c = Int(f[k]) | 32
+    ok = ok and (c >= 97 and c <= 122 or f[k] >= U8('0') and f[k] <= U8('9') or f[k] == U8('+') or f[k] == U8('-') or f[k] == U8('.'))
+  return args.Wrong(msg: start + "the hyperlink format must start with a valid URL scheme, i.e., [0-9A-Za-z+-.]+:") if not ok
+  f
+
+test "capitals":
+  assert has_capital("fooBar")
+  assert not has_capital("\\Wfoo\\pL\\p{{Lu}}(?P<Name>a)")
+  assert has_capital("\\x41")
+test "colors":
+  assert color("red")? == "1"
+  assert color("0xff")? == "=255"
+  assert color("1,2,3")? == "#1;2;3"
+  assert color("nope") is args.Wrong
+  assert Color(fg: "1", bold: true).code() == "\x1b[0m\x1b[1m\x1b[31m"
+test "links":
+  assert link("vscode")? == "vscode://file{{path}}:{{line}}:{{column}}"
+  assert link("foo") is args.Wrong
+  assert link("a://{{x}}") is args.Wrong

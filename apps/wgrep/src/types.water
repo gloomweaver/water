@@ -1,0 +1,101 @@
+# File types, such as `rust` for `*.rs`. The list in `types.txt` is the one of ripgrep, see `THIRD-PARTY.md`.
+import std.embed
+import args
+import glob
+
+const DEFAULT = embed("src/types.txt")
+
+struct Type:
+  name: Str
+  globs: [Str]
+
+struct Pick:
+  glob: glob.Glob
+  keep: Bool
+
+struct Types:
+  all: [Type] = []
+  picks: [Pick] = []
+  keeps: Bool = false  # whether files of no type at all are left out
+
+  fn find(self, name: Str) -> Int?:
+    self.all.position(t => t.name == name)
+  fn add(self: inout Self, name: Str, globs: [Str]):
+    if self.find(name) is None:
+      self.all.push!(Type(name: name, globs: []))
+    let i = self.find(name) else:
+      return
+    for g in globs:
+      self.all[i].globs.push!(g)
+  fn pick(self: inout Self, name: Str, keep: Bool) -> () | args.Wrong:
+    var globs: [Str] = []
+    if name == "all":
+      for t in self.all:
+        for g in t.globs:
+          globs.push!(g)
+    else:
+      let i = self.find(name) else:
+        return args.Wrong(msg: "unrecognized file type: {name}")
+      globs = self.all[i].globs
+    for g in globs:
+      let made = glob.new(g, false, true, false) else(e):
+        return args.Wrong(msg: "error parsing glob '{g}': {e.msg}")
+      self.picks.push!(Pick(glob: made, keep: keep))
+    self.keeps = self.keeps or keep
+  # `name:*.x` or `name:include:other,types`
+  fn define(self: inout Self, text: Str) -> () | args.Wrong:
+    let parts = text.split(":")
+    let bad = args.Wrong(msg: "invalid definition (format is type:glob, e.g., html:*.html)")
+    return bad if parts.any(p => p == "") or parts[0] == "all" or not letters(parts[0])
+    return self.add!(parts[0], [parts[1]]) if parts.len() == 2
+    return bad if parts.len() != 3 or parts[1] != "include"
+    var globs: [Str] = []
+    for other in parts[2].split(","):
+      let i = self.find(other) else:
+        return bad
+      for g in self.all[i].globs:
+        globs.push!(g)
+    self.add!(parts[0], globs)
+
+  fn decide(self, name: Str) -> Int:
+    var i = self.picks.len()
+    while i > 0:
+      i -= 1
+      return if self.picks[i].keep then glob.KEEP else glob.IGNORE if self.picks[i].glob.fits(name)
+    if self.keeps then glob.IGNORE else glob.NONE
+
+  fn show(self) -> Str:
+    self.all.sort_by((a, b) => a.name < b.name).map(t => t.name + ": " + t.globs.sort().join(", ") + "\n").join("")
+
+fn letters(s: Str) -> Bool:
+  for i in 0..s.len():
+    let c = Int(s[i])
+    return false if not (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c > 127)
+  true
+
+fn new(changes: [args.Change]) -> Types | args.Wrong:
+  var t = defaults()
+  for c in changes:
+    match c.how:
+      args.CLEAR:
+        t.all = t.all.filter(x => x.name != c.text)
+      args.ADD -> t.define!(c.text)?
+      args.SELECT -> t.pick!(c.text, true)?
+      _ -> t.pick!(c.text, false)?
+  t
+fn defaults() -> Types:
+  var t = Types()
+  for line in DEFAULT.lines():
+    let words = line.split(" ")
+    t.all.push!(Type(name: words[0], globs: words[1..words.len()]))
+  t
+
+test "types":
+  let t = new([args.Change(how: args.SELECT, text: "rust")])?
+  assert t.decide("a.rs") == glob.KEEP
+  assert t.decide("a.c") == glob.IGNORE
+  let n = new([args.Change(how: args.NEGATE, text: "rust")])?
+  assert n.decide("a.rs") == glob.IGNORE
+  assert n.decide("a.c") == glob.NONE
+  assert new([args.Change(how: args.ADD, text: "x:include:c,py"), args.Change(how: args.SELECT, text: "x")])?.decide("b.py") == glob.KEEP
+  assert new([args.Change(how: args.SELECT, text: "nope")]) is args.Wrong

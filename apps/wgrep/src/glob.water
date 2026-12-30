@@ -1,0 +1,318 @@
+# File name patterns: `*.rs`, `src/**/*.[ch]`, `{a,b}?`.
+import std.path
+
+const BYTE = 0
+const ONE = 1  # `?`: any byte but `/`
+const STAR = 2  # any number of them
+const DIRS_BEFORE = 3  # `**/` at the start
+const DIRS_BETWEEN = 4  # `/**/`
+const DIRS_AFTER = 5  # `/**` at the end
+const CLASS = 6
+const CHOICE = 7
+
+struct Token:
+  kind: Int
+  c: Int = 0
+  pairs: [Int] = []  # from, to, from, to
+  not_: Bool = false
+  options: [[Token]] = []
+
+error BadGlob:
+  msg: Str
+
+# How to compare, the quick ways first
+const NAME = 0  # the whole text
+const ENDING = 1  # what the name ends with
+const PART = 2  # what the name has somewhere
+const TOKENS = 3
+
+struct Glob:
+  how: Int
+  text: Str = ""  # for TOKENS, what it starts with
+  tokens: [Token] = []
+  case: Bool = false
+  slash: Bool = false  # whether `*` and `?` may be a `/`
+
+  fn fits(self, s: Str) -> Bool:
+    let t = if self.case then s.lower() else s
+    match self.how:
+      NAME -> t == self.text
+      ENDING -> t.ends_with(self.text)
+      PART -> t.contains(self.text)
+      _ -> t.starts_with(self.text) and fit(self.tokens, self.text.len(), t, self.text.len(), self.slash)
+
+fn fit(ts: [Token], from: Int, s: Str, at: Int, slash: Bool) -> Bool:
+  var t = from
+  var i = at
+  while t < ts.len():
+    let x = ts[t]
+    let more = i < s.len()
+    match x.kind:
+      BYTE:
+        return false if not more or Int(s[i]) != x.c
+        i += 1
+      ONE:
+        return false if not more or s[i] == U8(47) and not slash
+        i += 1
+      CLASS:
+        return false if not more or s[i] == U8(47) and not slash
+        let c = Int(s[i])
+        var hit = false
+        for k in 0..x.pairs.len() / 2:
+          hit = hit or x.pairs[k * 2] <= c and c <= x.pairs[k * 2 + 1]
+        return false if hit == x.not_
+        i += 1
+      STAR:
+        while true:
+          return true if fit(ts, t + 1, s, i, slash)
+          return false if i >= s.len() or s[i] == U8(47) and not slash
+          i += 1
+      DIRS_BEFORE:
+        return true if fit(ts, t + 1, s, i, slash)
+        while i < s.len():
+          i += 1
+          return true if s[i - 1] == U8(47) and fit(ts, t + 1, s, i, slash)
+        return false
+      DIRS_BETWEEN:
+        return false if not more or s[i] != U8(47)
+        while i < s.len():
+          i += 1
+          return true if s[i - 1] == U8(47) and fit(ts, t + 1, s, i, slash)
+        return false
+      DIRS_AFTER:
+        return more and s[i] == U8(47)
+      _:
+        for o in x.options:
+          var all = o
+          for k in t + 1..ts.len():
+            all.push!(ts[k])
+          return true if fit(all, 0, s, i, slash)
+        return false
+    t += 1
+  i == s.len()
+
+struct Reader:
+  s: Str
+  i: Int = 0
+  loose: Bool  # whether a `[` without its `]` stands for itself
+
+  fn peek(self) -> Int:
+    if self.i < self.s.len() then Int(self.s[self.i]) else -1
+  # Until the end, or `,` or a closing brace inside of `{ }`
+  fn tokens(self: inout Self, depth: Int) -> [Token] | BadGlob:
+    var out: [Token] = []
+    while true:
+      let c = self.peek()
+      break if c < 0 or depth > 0 and (c == 44 or c == 125)
+      let start = self.i
+      self.i += 1
+      match c:
+        63 -> out.push!(Token(kind: ONE))
+        42:
+          self.star!(&out, start, depth)
+        91:
+          let x = self.class!()?
+          out.push!(x)
+        123:
+          out.push!(self.choice!(depth)?)
+        125:
+          return BadGlob(msg: "unopened alternate group; missing '{{' (maybe escape '}}' with '[}}]'?)")
+        92:
+          return BadGlob(msg: "dangling '\\'") if self.peek() < 0
+          out.push!(Token(kind: BYTE, c: self.peek()))
+          self.i += 1
+        _ -> out.push!(Token(kind: BYTE, c: c))
+    out
+  fn star(self: inout Self, out: inout [Token], start: Int, depth: Int):
+    if self.peek() != 42:
+      return out.push!(Token(kind: STAR))
+    self.i += 1
+    let next = self.peek()
+    let ends = next < 0 or depth > 0 and (next == 44 or next == 125)
+    if out.is_empty():
+      if next < 0 or next == 47:
+        self.i += Int(next == 47)
+        return out.push!(Token(kind: DIRS_BEFORE))
+    else if self.s[start - 1] == U8(47) and (ends or next == 47):
+      let last = out[out.len() - 1]
+      self.i += Int(next == 47)
+      return if last.kind == DIRS_BEFORE or last.kind == DIRS_BETWEEN and next == 47
+      let _ = out.pop!()
+      return out.push!(Token(kind: if ends then DIRS_AFTER else DIRS_BETWEEN))
+    out.push!(Token(kind: STAR))
+  fn class(self: inout Self) -> Token | BadGlob:
+    let start = self.i
+    var x = Token(kind: CLASS)
+    if self.peek() == 33 or self.peek() == 94:
+      x.not_ = true
+      self.i += 1
+    var first = true
+    var open = false
+    while true:
+      let c = self.peek()
+      if c < 0:
+        if self.loose:
+          self.i = start
+          return Token(kind: BYTE, c: 91)
+        return BadGlob(msg: "unclosed character class; missing ']'")
+      self.i += 1
+      let n = x.pairs.len()
+      if c == 93 and not first:
+        break
+      else if c == 45 and not first and not open:
+        open = true
+      else if open:
+        return BadGlob(msg: "invalid range; '{byte_text(x.pairs[n - 2])}' > '{byte_text(c)}'") if c < x.pairs[n - 2]
+        x.pairs[n - 1] = c
+        open = false
+      else:
+        x.pairs.push!(c)
+        x.pairs.push!(c)
+      first = false
+    if open:
+      x.pairs.push!(45)
+      x.pairs.push!(45)
+    x
+  fn choice(self: inout Self, depth: Int) -> Token | BadGlob:
+    var x = Token(kind: CHOICE)
+    while true:
+      x.options.push!(self.tokens!(depth + 1)?)
+      let c = self.peek()
+      return BadGlob(msg: "unclosed alternate group; missing '}}' (maybe escape '{{' with '[{{]'?)") if c < 0
+      self.i += 1
+      break if c == 125
+    x
+
+fn byte_text(c: Int) -> Str:
+  [U8(c)].text()
+fn plain(ts: [Token]) -> Str?:
+  var b: [U8] = []
+  for t in ts:
+    return None if t.kind != BYTE
+    b.push!(U8(t.c))
+  b.text()
+
+fn new(pattern: Str, case: Bool, slash: Bool, loose: Bool) -> Glob | BadGlob:
+  let p = if case then pattern.lower() else pattern
+  var r = Reader(s: p, loose: loose)
+  let ts = r.tokens!(0)?
+  let all = plain(ts)
+  return Glob(how: NAME, text: all, case: case) if all is Str
+  if ts[0].kind == STAR and slash:
+    let rest = plain(ts[1..ts.len()])
+    return Glob(how: ENDING, text: rest, case: case) if rest is Str
+    let middle = if ts[ts.len() - 1].kind == STAR and ts.len() > 2 then plain(ts[1..ts.len() - 1]) else None
+    return Glob(how: PART, text: middle, case: case) if middle is Str
+  var n = 0
+  while ts[n].kind == BYTE:
+    n += 1
+  Glob(how: TOKENS, text: plain(ts[0..n]) ?? "", tokens: ts, case: case, slash: slash)
+
+# ---- a list of globs as in `.gitignore`, where the last one that fits decides
+
+const NONE = 0
+const IGNORE = 1
+const KEEP = 2
+
+struct Rule:
+  glob: Glob
+  keep: Bool  # it began with `!`
+  only_dirs: Bool
+  name: Bool  # it is only about the last part of a path
+
+struct Rules:
+  root: Str = ""  # the folder that paths are relative to
+  all: [Rule] = []
+  keeps: Int = 0
+  # Which rules are about texts with a certain last byte, and the others. So a name is only compared with a few.
+  by_last: [[Int]] = []
+  others: [Int] = []
+
+  fn add(self: inout Self, text: Str, case: Bool, loose: Bool) -> () | BadGlob:
+    return if text.starts_with("#")
+    var line = if text.ends_with("\\ ") then text else trim_end(text)
+    return if line == ""
+    var keep = false
+    var whole = false
+    if line.starts_with("\\!") or line.starts_with("\\#"):
+      line = line[1..line.len()]
+    else:
+      if line.starts_with("!"):
+        keep = true
+        line = line[1..line.len()]
+      if line.starts_with("/"):
+        line = line[1..line.len()]
+        whole = true
+    let dirs = line.ends_with("/")
+    if dirs:
+      line = line[0..line.len() - 1]
+      if line.ends_with("\\"):
+        line = line[0..line.len() - 1]
+    let name = not whole and not line.contains("/")
+    if line.ends_with("/**") or name and line == "**":
+      line += "/*"
+    let g = new(line, case, name, loose)?
+    let n = g.text.len()
+    if n > 0 and not case and (g.how == NAME or g.how == ENDING):
+      if self.by_last.is_empty():
+        for _ in 0..256:
+          self.by_last.push!([])
+      self.by_last[Int(g.text[n - 1])].push!(self.all.len())
+    else:
+      self.others.push!(self.all.len())
+    self.all.push!(Rule(glob: g, keep: keep, only_dirs: dirs, name: name and not line.contains("/")))
+    self.keeps += Int(keep)
+  # `path` is relative to the root.
+  fn decide(self, path: Str, name: Str, is_dir: Bool) -> Int:
+    var best = -1
+    if name != "" and not self.by_last.is_empty():
+      best = self.last_fit(self.by_last[Int(name[name.len() - 1])], -1, path, name, is_dir)
+    best = self.last_fit(self.others, best, path, name, is_dir)
+    if best < 0 then NONE else if self.all[best].keep then KEEP else IGNORE
+  # The last of these rules that fits, if it comes after `best`
+  fn last_fit(self, rules: [Int], best: Int, path: Str, name: Str, is_dir: Bool) -> Int:
+    var k = rules.len()
+    while k > 0:
+      k -= 1
+      let i = rules[k]
+      break if i <= best
+      let r = self.all[i]
+      return i if (is_dir or not r.only_dirs) and r.glob.fits(if r.name then name else path)
+    best
+
+fn trim_end(s: Str) -> Str:
+  var n = s.len()
+  while n > 0 and (s[n - 1] == U8(32) or s[n - 1] >= U8(9) and s[n - 1] <= U8(13)):
+    n -= 1
+  s[0..n]
+
+fn says(rule: Str, p: Str, is_dir: Bool) -> Int:
+  var r = Rules()
+  for line in rule.split("|"):
+    r.add!(line, false, true).expect("a rule")
+  r.decide(p, path.name(p), is_dir)
+
+test "globs":
+  assert new("*.rs", false, true, false)?.fits("a.rs")
+  assert not new("*.rs", false, true, false)?.fits("a.rsx")
+  assert new("*.HTML", true, true, false)?.fits("a.html")
+  assert new("*.[ch]{{,.in}}", false, true, false)?.fits("a.c.in")
+  assert new("a?[!b-d]", false, true, false)?.fits("axe")
+  assert not new("a?[!b-d]", false, true, false)?.fits("axc")
+  assert new("[a", false, true, false) is BadGlob
+test "rules":
+  assert says("*.o", "x/y.o", false) == IGNORE
+  assert says("*.o|!y.o", "x/y.o", false) == KEEP
+  assert says("/a", "a", false) == IGNORE
+  assert says("/a", "b/a", false) == NONE
+  assert says("a/b", "x/a/b", false) == NONE
+  assert says("**/a/b", "x/a/b", false) == IGNORE
+  assert says("a/**/b", "a/b", false) == IGNORE
+  assert says("a/**/b", "a/x/y/b", false) == IGNORE
+  assert says("vendor/**", "vendor", true) == NONE
+  assert says("vendor/**", "vendor/x", false) == IGNORE
+  assert says("a/*", "a/b/c", false) == NONE
+  assert says("build/", "x/build", true) == IGNORE
+  assert says("build/", "x/build", false) == NONE
+  assert says("\\!x", "!x", false) == IGNORE
+  assert says("**", "a/b", false) == IGNORE

@@ -1,0 +1,114 @@
+# Texts that are not UTF-8. The tables come from the codecs of Python 3: a line has how many bytes a character needs at most, the names, and then what the
+# bytes from 128 on stand for, or for two bytes those from 0x81 followed by those from 0x40. `\x01` and a character are a gap.
+import std.embed
+
+const TABLES = embed("src/encodings.txt")
+
+fn line_of(name: Str) -> Str?:
+  for line in TABLES.split("\n"):
+    let eq = line.find(" = ") else:
+      continue
+    return line if (line[1..eq] + " ").contains(" {name} ")
+  None
+
+# The name that `decoded` knows it by
+fn known(name: Str) -> Str?:
+  let n = name.trim().lower()
+  match n:
+    "auto" | "none" -> n
+    "utf-8" | "utf8" | "unicode-1-1-utf-8" -> "utf-8"
+    "utf-16" | "utf-16le" | "ucs-2" | "unicode" | "csunicode" -> "utf-16le"
+    "utf-16be" -> "utf-16be"
+    _:
+      return None if n == "" or n == "=" or n.contains(" ")
+      let line = line_of(n) else:
+        return None
+      line.split(" ")[1]
+
+const UTF8_MARK = [U8(0xef), U8(0xbb), U8(0xbf)].text()
+const LITTLE = [U8(0xff), U8(0xfe)].text()
+const BIG = [U8(0xfe), U8(0xff)].text()
+
+fn is_coded(encoding: Str, s: Str) -> Bool:
+  encoding != "none" and (s.starts_with(UTF8_MARK) or s.starts_with(LITTLE) or s.starts_with(BIG) or encoding != "auto" and encoding != "utf-8")
+# As UTF-8. A mark at the start of the text says more than the flag.
+fn decoded(encoding: Str, s: Str) -> Str:
+  return s[3..s.len()] if s.starts_with(UTF8_MARK)
+  return from_utf16(s, 2, 0) if s.starts_with(LITTLE)
+  return from_utf16(s, 2, 1) if s.starts_with(BIG)
+  match encoding:
+    "utf-16le" -> from_utf16(s, 0, 0)
+    "utf-16be" -> from_utf16(s, 0, 1)
+    _ -> by_table(s, encoding)
+
+fn by_table(s: Str, name: Str) -> Str:
+  let line = line_of(name) ?? "1  = "
+  let packed = line[(line.find(" = ") ?? 0) + 3..line.len()]
+  var table: [Int] = []
+  var i = 0
+  while i < packed.len():
+    let c = Int(packed[i])
+    if c == 1:
+      for _ in 0..Int(packed[i + 1]) - 32:
+        table.push!(-1)
+      i += 2
+      continue
+    let n = if c < 0xe0 then 2 else 3
+    table.push!(if n == 2 then (c & 31) << 6 | Int(packed[i + 1]) & 63 else (c & 15) << 12 | (Int(packed[i + 1]) & 63) << 6 | Int(packed[i + 2]) & 63)
+    i += n
+  let two = line.starts_with("2")
+  let kana = name == "shift_jis"
+  var out: [U8] = []
+  i = 0
+  while i < s.len():
+    let c = Int(s[i])
+    i += 1
+    if c < 128:
+      out.push!(U8(c))
+    else if kana and c > 0xa0 and c < 0xe0:
+      put(&out, 0xff61 + c - 0xa1)
+    else:
+      let k = if not two then c - 128 else if i < s.len() and c > 0x80 and s[i] >= U8(0x40) then (c - 0x81) * 191 + Int(s[i]) - 0x40 else -1
+      let to = if k >= 0 and k < table.len() then table[k] else -1
+      put(&out, if to < 0 then 0xfffd else to)
+      i += Int(two and to >= 0)
+  out.text()
+fn from_utf16(s: Str, from: Int, high: Int) -> Str:
+  var out: [U8] = []
+  var i = from
+  while i + 1 < s.len():
+    var c = Int(s[i + 1 - high]) << 8 | Int(s[i + high])
+    i += 2
+    if c >= 0xd800 and c < 0xe000:
+      let d = if c < 0xdc00 and i + 1 < s.len() then Int(s[i + 1 - high]) << 8 | Int(s[i + high]) else 0
+      if d >= 0xdc00 and d < 0xe000:
+        c = 0x10000 + ((c - 0xd800) << 10) + (d - 0xdc00)
+        i += 2
+      else:
+        c = 0xfffd
+    put(&out, c)
+  if i < s.len():
+    put(&out, 0xfffd)
+  out.text()
+fn put(out: inout [U8], c: Int):
+  if c < 0x80:
+    out.push!(U8(c))
+  else if c < 0x800:
+    out.push!(U8(0xc0 | c >> 6))
+    out.push!(U8(0x80 | c & 63))
+  else if c < 0x10000:
+    out.push!(U8(0xe0 | c >> 12))
+    out.push!(U8(0x80 | c >> 6 & 63))
+    out.push!(U8(0x80 | c & 63))
+  else:
+    out.push!(U8(0xf0 | c >> 18))
+    out.push!(U8(0x80 | c >> 12 & 63))
+    out.push!(U8(0x80 | c >> 6 & 63))
+    out.push!(U8(0x80 | c & 63))
+
+test "tables":
+  assert decoded(known("cp1251") ?? "", [U8(0xd8), U8(33)].text()) == "Ш!"
+  assert decoded(known("SJIS") ?? "", [U8(0x93), U8(0xfa), U8(0xb1)].text()) == "日ｱ"
+  assert decoded(known("latin1") ?? "", [U8(0x80), U8(0xe9)].text()) == "€é"
+  assert known("x") is None
+  assert decoded("auto", [U8(0xff), U8(0xfe), U8(97), U8(0), U8(0x3d), U8(0xd8), U8(0), U8(0xde)].text()) == "a😀"

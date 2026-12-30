@@ -1,0 +1,511 @@
+# What is printed for the lines that were found. One `Output` belongs to one task, and holds the text for some files.
+import std.bytes
+import plan
+import regex
+
+struct Stats:
+  matches: Int = 0
+  lines: Int = 0
+  found: Int = 0  # files with a match
+  files: Int = 0
+  printed: Int = 0
+  searched: Int = 0
+  time: Int = 0
+
+  fn add(self: inout Self, o: Stats):
+    self.matches += o.matches
+    self.lines += o.lines
+    self.found += o.found
+    self.files += o.files
+    self.printed += o.printed
+    self.searched += o.searched
+    self.time += o.time
+
+struct Output:
+  alone: Bool = false  # whether files come one after the other
+  leads: Bool = false  # whether something has to stand between this text and an earlier one
+  text: Str = ""
+  start: Int = 0  # where the text for this file starts
+  fresh: Bool = true  # nothing was printed for this file
+  gone: Int = 0  # how much of its text was printed already
+  path: Str = ""
+  url: Str = ""  # the path in links, or nothing if there are none
+  marks: Int = 0  # how many bytes of the text are only for colors and links
+  count: Int = 0
+  zero: Int = -1  # where a zero was found that makes this a binary file
+  begun: Bool = false  # JSON
+  stats: Stats = Stats()  # of this file
+  # The matches in the current line, each with where it starts and ends
+  found: [Int] = []
+  # With `--replace`: the line afterwards, and what was put in
+  new: Str = ""
+  put: [Int] = []
+
+  fn begin(self: inout Self, p: plan.Plan, path: Str, url: Str):
+    self.start = self.text.len()
+    self.fresh = true
+    self.gone = 0
+    self.path = path
+    self.url = url
+    self.count = 0
+    self.marks = 0
+    self.zero = -1
+    self.begun = false
+    self.stats = Stats()
+
+  # ---- matches
+
+  # Finds the matches that start between `from` and `to`. They are remembered from `from` on.
+  fn find(self: inout Self, p: plan.Plan, w: inout regex.Work, text: Str, from: Int, to: Int):
+    self.found = []
+    self.new = ""
+    self.put = []
+    return if not p.spans
+    let end = if p.multi then min(text.len(), to + 128) else trimmed(p, text, from, to)
+    let with_groups = p.a.replace is Str
+    var at = from
+    var last = -1  # where the last match ended
+    var copied = from
+    while at <= end:
+      let g = if with_groups then p.re.groups(&w, text[0..end], at) else p.re.span(&w, text[0..end], at)
+      break if g.is_empty() or g[0] >= to and not (g[0] == from and from == to)
+      at = if g[0] == g[1] then g[1] + 1 else g[1]
+      continue if g[0] == g[1] and g[1] == last
+      last = g[1]
+      self.found.push!(g[0] - from)
+      self.found.push!(g[1] - from)
+      if with_groups:
+        self.new += text[copied..g[0]]
+        let a = self.new.len()
+        self.replace!(p, text, g)
+        self.put.push!(a)
+        self.put.push!(self.new.len())
+        copied = g[1]
+    if with_groups and self.found.len() > 0:
+      let rest = if copied > to then end else min(end, to)
+      if rest > copied:
+        self.new += text[copied..rest]
+      if not p.multi:
+        self.new += text[end..to]
+
+  # `$1`, `${{name}}` and `$$` in the replacement
+  fn replace(self: inout Self, p: plan.Plan, text: Str, g: [Int]):
+    let r = p.a.replace ?? ""
+    var i = 0
+    while i < r.len():
+      let c = r[i]
+      if c != U8('$') or i + 1 >= r.len():
+        self.new += r[i..i + 1]
+        i += 1
+        continue
+      if r[i + 1] == U8('$'):
+        self.new += "$"
+        i += 2
+        continue
+      var a = i + 1
+      var b = a
+      var next = a
+      if r[a] == U8('{'):
+        a += 1
+        let close = r[a..r.len()].find("}}")
+        b = if close is Int then a + close else a
+        next = b + 1
+      else:
+        while b < r.len() and is_name(r[b]):
+          b += 1
+        next = b
+      if b == a:
+        self.new += "$"
+        i += 1
+        continue
+      let n = group_number(p.re.names, r[a..b])
+      if n >= 0 and n * 2 + 1 < g.len() and g[n * 2] >= 0:
+        self.new += text[g[n * 2]..g[n * 2 + 1]]
+      i = next
+
+  # ---- lines
+
+  # What comes before the first line of a file
+  fn first(self: inout Self, p: plan.Plan):
+    return if not self.fresh
+    self.fresh = false
+    if self.start == 0:
+      self.leads = true
+    else if p.between is Str:
+      self.text += p.between ?? ""
+      self.text += p.eol
+      if not self.alone:
+        self.marks += self.text.len() - self.start
+    if p.heading and p.names:
+      self.link!(p, 1, 1)
+      self.name!(p)
+      self.unlink!()
+      self.text += if p.a.null then "\0" else p.eol
+
+  # `line` is a whole line, or several if matches can be that long. `offset` is where it starts and `n` its number.
+  fn show(self: inout Self, p: plan.Plan, line: Str, offset: Int, n: Int, context: Bool):
+    self.first!(p)
+    if p.simple:
+      let sep = if context then p.a.field_context else p.a.field_match
+      if not p.names or p.heading:
+        if p.numbers:
+          self.text += "{n}{sep}{line}"
+        else:
+          self.text += line
+      else if p.numbers:
+        self.text += "{self.path}{sep}{n}{sep}{line}"
+      else:
+        self.text += "{self.path}{sep}{line}"
+      if line == "" or line[line.len() - 1] != p.term:
+        self.text += p.eol
+      return
+    if self.found.is_empty():
+      return self.several!(p, line, offset, n) if p.multi and not context
+      self.before!(p, offset, n, -1, context)
+      return self.plain!(p, line, [], context)
+    # Without a replacement these are the line and its matches again.
+    let new = self.put.len() > 0
+    let text = if new then self.new else line
+    let ms = if new then self.put else self.found
+    return self.several_found!(p, text, ms, offset, n) if p.multi and not context
+    if p.a.only_matching:
+      for k in 0..ms.len() / 2:
+        self.before!(p, offset + ms[k * 2], n, ms[k * 2] + 1, context)
+        self.marked!(p, text[ms[k * 2]..ms[k * 2 + 1]], [0, ms[k * 2 + 1] - ms[k * 2]], context)
+    else if p.a.vimgrep:
+      for k in 0..ms.len() / 2:
+        self.before!(p, offset + ms[k * 2], n, ms[k * 2] + 1, context)
+        self.marked!(p, text, [ms[k * 2], ms[k * 2 + 1]], context)
+    else:
+      self.before!(p, offset, n, ms[0] + 1, context)
+      self.marked!(p, text, ms, context)
+
+  # The path, the number of the line, the column and the offset
+  fn before(self: inout Self, p: plan.Plan, offset: Int, n: Int, column: Int, context: Bool):
+    let linked = self.url != "" and (p.link_line or not p.heading)
+    if linked:
+      self.link!(p, n, column)
+    var sep = 0  # 1: a separator is due, 2: a zero
+    if p.names and not p.heading:
+      self.name!(p)
+      sep = if p.a.null then 2 else 1
+    if p.numbers:
+      self.due!(p, sep, context)
+      self.field!(p.color, p.line_color, n)
+      sep = 1
+    if p.column and column >= 0:
+      self.due!(p, sep, context)
+      self.field!(p.color, p.column_color, column)
+      sep = 1
+    if p.a.byte_offset:
+      self.due!(p, sep, context)
+      self.field!(p.color, p.column_color, offset)
+      sep = 1
+    if linked:
+      self.unlink!()
+    self.due!(p, sep, context)
+  fn due(self: inout Self, p: plan.Plan, sep: Int, context: Bool):
+    if sep == 1:
+      self.text += if context then p.a.field_context else p.a.field_match
+    else if sep == 2:
+      self.text += "\0"
+  fn field(self: inout Self, color: Bool, code: Str, n: Int):
+    if color:
+      self.painted_text!(code, str(n))
+    else:
+      self.text += str(n)
+
+  # What only changes how the text looks
+  fn mark(self: inout Self, s: Str):
+    self.text += s
+    self.marks += s.len()
+  fn painted_text(self: inout Self, code: Str, s: Str):
+    self.mark!(if code == "" then RESET else code)
+    self.text += s
+    self.mark!(RESET)
+  fn name(self: inout Self, p: plan.Plan):
+    if p.color:
+      let path = self.path
+      self.painted_text!(p.path_color, path)
+    else:
+      self.text += self.path
+
+  fn link(self: inout Self, p: plan.Plan, n: Int, column: Int):
+    return if self.url == ""
+    self.mark!("\x1b]8;;" + self.url.replace("{{line}}", str(max(n, 1))).replace("{{column}}", str(max(column, 1))) + "\x1b\\")
+  fn unlink(self: inout Self):
+    if self.url != "":
+      self.mark!("\x1b]8;;\x1b\\")
+
+  fn plain(self: inout Self, p: plan.Plan, line: Str, ms: [Int], context: Bool):
+    let a = indent(p, line, 0)
+    if p.a.max_columns > 0 and line.len() - a > p.a.max_columns:
+      return self.long!(p, line, a, line.len(), ms, context)
+    self.text += line[a..line.len()]
+    if line.len() == a or line[line.len() - 1] != p.term:
+      self.text += p.eol
+  fn marked(self: inout Self, p: plan.Plan, line: Str, ms: [Int], context: Bool):
+    return self.plain!(p, line, ms, context) if p.match_color == ""
+    let a = indent(p, line, 0)
+    if p.a.max_columns > 0 and line.len() > p.a.max_columns:
+      return self.long!(p, line, a, line.len(), ms, context)
+    self.painted!(p, line, a, line.len(), ms, context)
+    self.text += p.eol
+  # A part of a line with its matches in color
+  fn painted(self: inout Self, p: plan.Plan, line: Str, from: Int, to_: Int, ms: [Int], context: Bool):
+    let to = trimmed(p, line, from, to_)
+    let high = p.highlight != "" and not context
+    if p.match_color == "" or ms.is_empty():
+      self.text += line[from..max(from, to)]
+      return
+    if high:
+      self.mark!(p.highlight)
+    var at = from
+    var on = false
+    var k = 0
+    while at < to:
+      while k < ms.len() and ms[k + 1] <= at:
+        k += 2
+      let inside = k < ms.len() and ms[k] <= at
+      let end = if inside then min(to, ms[k + 1]) else if k < ms.len() then min(to, ms[k]) else to
+      if inside != on:
+        self.mark!(if inside then p.match_color else if high then p.highlight else RESET)
+        on = inside
+      self.text += line[at..end]
+      at = end
+    if on:
+      self.mark!(if high then p.highlight else RESET)
+    if high:
+      self.mark!(RESET)
+
+  # A line that is longer than `--max-columns`
+  fn long(self: inout Self, p: plan.Plan, line: Str, from: Int, to_: Int, ms: [Int], context: Bool):
+    let to = trimmed(p, line, from, to_)
+    if p.a.max_columns_preview:
+      var end = from
+      var n = 0
+      while end < to and n < p.a.max_columns:
+        end += 1
+        while end < to and line[end] >= U8(128) and line[end] < U8(192):
+          end += 1
+        n += 1
+      self.painted!(p, line, from, end, ms, context)
+      if ms.is_empty():
+        self.text += " [... omitted end of long line]"
+      else:
+        # With `--vimgrep`, `ms` is only one of them.
+        let all = if not p.a.vimgrep then ms else if self.put.len() > 0 then self.put else self.found
+        var more = 0
+        for k in 0..all.len() / 2:
+          more += Int(all[k * 2] >= end and all[k * 2] < to)
+        self.text += " [... {more} more {if more == 1 then "match" else "matches"}]"
+    else if self.found.is_empty() or p.a.only_matching:
+      self.text += if context then "[Omitted long context line]" else "[Omitted long matching line]"
+    else:
+      self.text += "[Omitted long line with {self.found.len() / 2} matches]"
+    self.text += p.eol
+
+  # ---- matches over several lines
+
+  fn several(self: inout Self, p: plan.Plan, text: Str, offset: Int, n: Int):
+    var a = 0
+    var i = 0
+    while a < text.len():
+      let b = line_end(p, text, a)
+      self.before!(p, offset + a, n + i, -1, false)
+      self.plain!(p, text[a..b], [], false)
+      a = b
+      i += 1
+  fn several_found(self: inout Self, p: plan.Plan, text: Str, ms: [Int], offset: Int, n: Int):
+    var a = 0
+    var i = 0
+    if p.a.only_matching:
+      var k = 0
+      while a < text.len():
+        let next = line_end(p, text, a)
+        let b = trimmed(p, text, a, next)
+        var at = indent(p, text[0..b], a)
+        while at < b:
+          while k + 2 < ms.len() and ms[k + 1] <= at:
+            k += 2
+          break if ms[k + 1] <= at
+          if at < ms[k]:
+            at = min(b, ms[k])
+          else:
+            let to = min(b, ms[k + 1])
+            self.before!(p, offset + ms[k], n + i, ms[k] + 1, false)
+            if p.a.max_columns > 0 and to - at > p.a.max_columns:
+              self.long!(p, text, at, to, ms, false)
+            else:
+              if p.color:
+                self.painted_text!(p.match_color, text[at..to])
+              else:
+                self.text += text[at..to]
+              self.text += p.eol
+            at = to
+        a = next
+        i += 1
+    else if p.a.vimgrep:
+      for k in 0..ms.len() / 2:
+        a = 0
+        i = 0
+        while a < text.len() and a < ms[k * 2 + 1]:
+          let b = line_end(p, text, a)
+          if b <= ms[k * 2]:
+            a = b
+            i += 1
+            continue
+          self.before!(p, offset + a, n + i, max(0, ms[k * 2] - a) + 1, false)
+          let from = indent(p, text[0..b], a)
+          let to = trimmed(p, text, a, b)
+          let one = [ms[k * 2], ms[k * 2 + 1]]
+          if p.a.max_columns > 0 and to - from > p.a.max_columns:
+            self.long!(p, text, from, to, one, false)
+          else:
+            self.painted!(p, text, from, to, one, false)
+            self.text += p.eol
+          break
+    else:
+      while a < text.len():
+        let b = line_end(p, text, a)
+        self.before!(p, offset + a, n + i, ms[0] + 1, false)
+        let from = indent(p, text[0..b], a)
+        if p.a.max_columns > 0 and b - from > p.a.max_columns:
+          self.long!(p, text, from, b, ms, false)
+        else:
+          self.painted!(p, text, from, b, ms, false)
+          self.text += p.eol
+        a = b
+        i += 1
+
+  # ---- the end of a file, and files as a whole
+
+  fn binary(self: inout Self, p: plan.Plan, quit: Bool):
+    return if self.count == 0
+    if self.fresh and self.text == "":
+      self.leads = not self.alone
+    if p.names:
+      self.link!(p, 1, 1)
+      self.name!(p)
+      self.unlink!()
+      self.text += ": "
+    self.text += if quit then "WARNING: stopped searching binary file after match (found \"\\0\" byte around offset {self.zero})\n" else "binary file matches (found \"\\0\" byte around offset {self.zero})\n"
+  # The path and, unless it is negative, a number
+  fn line_for(self: inout Self, p: plan.Plan, n: Int):
+    if p.names or n < 0:
+      self.link!(p, 1, 1)
+      self.name!(p)
+      self.unlink!()
+      self.text += if p.a.null then "\0" else if n < 0 then p.eol else ":"
+    if n >= 0:
+      self.text += str(n)
+      self.text += p.eol
+
+  # ---- JSON
+
+  fn json_begin(self: inout Self):
+    return if self.begun
+    self.begun = true
+    self.text += "{{\"type\":\"begin\",\"data\":{{\"path\":{data(self.path)}}}}}\n"
+  fn json_line(self: inout Self, p: plan.Plan, line: Str, offset: Int, n: Int, context: Bool):
+    self.json_begin!()
+    self.text += "{{\"type\":\"{if context then "context" else "match"}\",\"data\":{{\"path\":{data(self.path)},\"lines\":{data(line)},\"line_number\":{if p.numbers then str(n) else "null"},\"absolute_offset\":{offset},\"submatches\":["
+    for k in 0..self.found.len() / 2:
+      if k > 0:
+        self.text += ","
+      let a = self.found[k * 2]
+      let b = self.found[k * 2 + 1]
+      self.text += "{{\"match\":{data(line[a..min(b, line.len())])}"
+      if self.put.len() > 0:
+        self.text += ",\"replacement\":{data(self.new[self.put[k * 2]..self.put[k * 2 + 1]])}"
+      self.text += ",\"start\":{a},\"end\":{b}}}"
+    self.text += "]}}}}\n"
+  fn json_end(self: inout Self, zero: Int):
+    return if not self.begun
+    let s = self.stats
+    self.text += "{{\"type\":\"end\",\"data\":{{\"path\":{data(self.path)},\"binary_offset\":{if zero < 0 then "null" else str(zero)},\"stats\":{{\"elapsed\":{{\"secs\":{s.time / 1000000000},\"nanos\":{s.time % 1000000000},\"human\":\"{seconds(s.time)}s\"}},\"searches\":{s.files},\"searches_with_match\":{s.found},\"bytes_searched\":{s.searched},\"bytes_printed\":{s.printed},\"matched_lines\":{s.lines},\"matches\":{s.matches}}}}}}}\n"
+
+const RESET = "\x1b[0m"
+
+fn is_name(c: U8) -> Bool:
+  c >= U8('0') and c <= U8('9') or c == U8('_') or (c | U8(32)) >= U8('a') and (c | U8(32)) <= U8('z')
+fn group_number(names: [Str], name: Str) -> Int:
+  let n = name.parse_int()
+  return n if n is Int
+  names.position(x => x == name) ?? -1
+
+# Where a line ends without what ends it
+fn trimmed(p: plan.Plan, text: Str, from: Int, to: Int) -> Int:
+  return to if to <= from or text[to - 1] != p.term
+  if p.a.crlf and to - 1 > from and text[to - 2] == U8(13) then to - 2 else to - 1
+fn line_end(p: plan.Plan, text: Str, from: Int) -> Int:
+  let i = bytes.find(text[from..text.len()], p.term)
+  if i is Int then from + i + 1 else text.len()
+fn indent(p: plan.Plan, text: Str, from: Int) -> Int:
+  return from if not p.a.trim
+  var a = from
+  while a < text.len() and (text[a] == U8(32) or text[a] >= U8(9) and text[a] <= U8(13)) and text[a] != p.term and not (p.a.crlf and text[a] == U8(13)):
+    a += 1
+  a
+
+# Six digits after the point
+fn seconds(ns: Int) -> Str:
+  let us = (ns + 500) / 1000
+  let part = str(us % 1000000)
+  "{us / 1000000}." + "0".repeat(6 - part.len()) + part
+
+fn is_text(s: Str) -> Bool:
+  var i = 0
+  while i < s.len():
+    let c = Int(s[i])
+    if c < 128:
+      i += 1
+      continue
+    let n = if c >= 0xc2 and c < 0xe0 then 1 else if c >= 0xe0 and c < 0xf0 then 2 else if c >= 0xf0 and c < 0xf5 then 3 else 0
+    return false if n == 0 or i + n >= s.len()
+    let d = Int(s[i + 1])
+    return false if c == 0xe0 and d < 0xa0 or c == 0xed and d >= 0xa0 or c == 0xf0 and d < 0x90 or c == 0xf4 and d >= 0x90
+    for k in 1..n + 1:
+      return false if Int(s[i + k]) & 0xc0 != 0x80
+    i += n + 1
+  true
+fn data(s: Str) -> Str:
+  return "{{\"bytes\":\"{base64(s)}\"}}" if not is_text(s)
+  var out = "{{\"text\":\""
+  var a = 0
+  for i in 0..s.len():
+    let c = Int(s[i])
+    continue if c >= 32 and c != 34 and c != 92
+    out += s[a..i]
+    a = i + 1
+    out += match c:
+      34 -> "\\\""
+      92 -> "\\\\"
+      10 -> "\\n"
+      13 -> "\\r"
+      9 -> "\\t"
+      8 -> "\\b"
+      12 -> "\\f"
+      _ -> "\\u00" + HEX[c / 16..c / 16 + 1] + HEX[c % 16..c % 16 + 1]
+  out += s[a..s.len()]
+  out + "\"}}"
+const HEX = "0123456789abcdef"
+const BASE64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+fn base64(s: Str) -> Str:
+  var out: [U8] = []
+  var i = 0
+  while i < s.len():
+    let left = s.len() - i
+    let n = Int(s[i]) << 16 | (if left > 1 then Int(s[i + 1]) << 8 else 0) | (if left > 2 then Int(s[i + 2]) else 0)
+    out.push!(BASE64[n >> 18])
+    out.push!(BASE64[n >> 12 & 63])
+    out.push!(if left > 1 then BASE64[n >> 6 & 63] else U8('='))
+    out.push!(if left > 2 then BASE64[n & 63] else U8('='))
+    i += 3
+  out.text()
+
+test "text as JSON":
+  assert data("a\"\n\x01é") == "{{\"text\":\"a\\\"\\n\\u0001é\"}}"
+  assert data([U8(97), U8(255)].text()) == "{{\"bytes\":\"Yf8=\"}}"
+  assert base64("foob") == "Zm9vYg=="
+  assert seconds(1234567890) == "1.234568"
