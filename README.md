@@ -114,3 +114,8 @@ bundles and auto-threading, tasks with
 `tests/run` (programs and their output). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.
+
+## Benchmarks
+
+`cargo build --release && python3 bench/run.py` measures build times, sizes, memory, and four programs against the same work in C.
+Run it again after a change to a backend, on the same idle machine, and compare.
