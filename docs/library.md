@@ -69,8 +69,8 @@ fn folders(path: Str, fs: cap Fs) -> [Str] | FsError:
 ```
 
 `map` is quicker than `read` for a large file, because nothing is copied and the system only loads what the program looks at. The text stays until the
-arena ends, and without an arena `map` is an error (`E138`). If somebody changes the file in the meantime, the program sees the changes, and if somebody
-makes it shorter, looking at what is gone stops the program. Pipes and other things that are not ordinary files are read as with `read`.
+arena ends, and without an arena `map` is an error (`E138`). If somebody changes the file in the meantime, the program sees the changes. If somebody
+makes it shorter, looking at what is gone stops the program, except on macOS, which can still show the old text. Pipes and other things that are not ordinary files are read as with `read`.
 
 ```water
 fn count(path: Str, fs: cap Fs) -> Int | FsError:
