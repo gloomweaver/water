@@ -101,6 +101,7 @@ void water_eval_main(int control) {
     if (k <= 0) _exit(0);
     struct cmsghdr *c = CMSG_FIRSTHDR(&m); if (!c || c->cmsg_type != SCM_RIGHTS) continue;
     memcpy(&client, CMSG_DATA(c), sizeof client);
+    if (write(client, "", 1) != 1) { close(client); continue; }
     pid_t p = fork();
     if (p) { close(client); continue; }
     close(control); signal(SIGCHLD, SIG_DFL);

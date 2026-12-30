@@ -60,6 +60,12 @@ static int new_worker(void) {
   struct cmsghdr *c = CMSG_FIRSTHDR(&m); c->cmsg_level = SOL_SOCKET; c->cmsg_type = SCM_RIGHTS; c->cmsg_len = CMSG_LEN(sizeof(int));
   memcpy(CMSG_DATA(c), &s[1], sizeof(int));
   ssize_t k; while ((k = sendmsg(control, &m, MSG_NOSIGNAL)) < 0 && errno == EINTR) {}
+  // macOS can close a socket that is still on its way if nobody else has it open. So this one stays open until the other side
+  // says that it has it.
+  if (k == 1) {
+    struct pollfd p = {s[0], POLLIN, 0}; int r; while ((r = poll(&p, 1, 10000)) < 0 && errno == EINTR) {}
+    k = r == 1 && recv(s[0], &byte, 1, 0) == 1;
+  }
   close(s[1]);
   if (k == 1) return s[0];
   close(s[0]); return -1;

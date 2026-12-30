@@ -35,6 +35,10 @@ fixes things.
 * `water lsp --no-macros` runs no macros and no C compiler. The VS Code extension uses it in folders that you do not trust, where it showed only
   colors before. Now errors, formatting and definitions work there as well, and a note says which macro did not run.
 
+**Fixed:**
+
+* `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
+
 ## 0.4.0
 
 **This version can stop programs that worked before:** integers no longer wrap around, and an error cannot be dropped any more.
