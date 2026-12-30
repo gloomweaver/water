@@ -19,6 +19,12 @@ define:
 
 # Arrays live on the stack, which often has only 8 MiB, and 512 KiB in a thread on macOS.
 const MAX_ARRAY = 65536
+# How deep types may stand in each other, and how long the key of one may get. Only code that makes ever larger types gets there.
+const MAX_NESTED = 64
+# After one such type, the others stop here, because there can be a great many.
+const NESTED_AFTER = 8
+const MAX_SIZE = 1 << 40
+const MAX_KEY = 50000
 
 struct Field:
   name: Str
@@ -46,10 +52,13 @@ struct Info:
   name: Str = ""  # how a bundle's member is reached
   key: Str = ""
   canon: Int = 0  # the first type with this key
+  nested: Int = 0  # how deep its parts go
   tag: Int = 0
   checked: Bool = false
   known: Bool = false  # whether `fields` is filled
   holds: Bool = false  # whether a field holds a capability
+  searched: Bool = false  # whether `holds` is known
+  finite: Bool = false  # whether `finite` has looked at it
   fields: [Field] = []
   size: Int = -1
   late: Bool = false  # whether a later use settled it
@@ -154,6 +163,9 @@ struct Types:
   has_later: Bool = false
   # An editor goes on after errors in fields, and finds them here. Such a field has the type NEVER.
   loose: Bool = false
+  # Whether there was an endless type, and whether an error said so
+  grows: Bool = false
+  told: Bool = false
   errors: [reader.Error] = []
 
   fn scalar(self: inout Self, name: Str, size: Int, heap: Bool, ptr: Bool):
@@ -189,6 +201,8 @@ struct Types:
     s += limits.show(i.id, i.limits)
     return self.spelled[s] if self.spelled.has(s)
     i.key = self.write(i, true)
+    for m in i.parts:
+      i.nested = max(i.nested, self.all[m].nested + 1)
     self.enter!(s, i)
 
   fn list(self: inout Self, of: Int) -> Int:
@@ -245,6 +259,11 @@ struct Types:
   fn members(self, t: Int) -> [Int]:
     return self.all[t].parts if self.all[t].kind == UNION
     [t]
+  # Whether a generic function or struct that uses itself with a larger type each time has led here
+  fn endless(self, t: Int) -> Bool:
+    t >= 0 and (self.all[t].nested > MAX_NESTED or self.all[t].key.len() > MAX_KEY)
+  fn stops(self, t: Int) -> Bool:
+    self.endless(t) or self.grows and self.all[t].nested > NESTED_AFTER
   # Whether `?` returns a value of this type instead of going on with it
   fn fails(self, t: Int) -> Bool:
     t == NONE or self.all[t].kind == STRUCT and self.all[t].flag
@@ -369,10 +388,11 @@ struct Types:
   # Fills in `holds` for a struct, which `finite` has checked.
   fn find_holds(self: inout Self, t: Int) -> Bool:
     let i = self.all[t]
-    return self.holds(t) if i.kind != STRUCT
+    return self.holds(t) if i.kind != STRUCT or self.all[i.canon].searched
     for f in i.fields:
       if self.find_holds!(f.ty):
         self.all[i.canon].holds = true
+    self.all[i.canon].searched = true
     self.all[i.canon].holds
   # What no struct can have in a field: arenas and scopes end with their block, and a bundle is a list on the stack.
   fn no_field(self, t: Int) -> Bool:
@@ -588,6 +608,8 @@ struct Types:
         n.fields = []
         n.tag = 0
         n.checked = false
+        n.finite = false
+        n.searched = false
         if n.kind == STRUCT:
           n.size = -1
         to.push!(Pair(from: i, to: self.make!(n)))
@@ -609,6 +631,9 @@ struct Types:
   fn find_fields(self: inout Self, p: Prog, t: Int):
     return if self.all[t].kind != STRUCT or self.all[t].known
     self.all[t].known = true
+    # `check` reports it.
+    self.grows = self.grows or self.endless(t)
+    return if self.stops(t)
     let env = self.env_of(p, t)
     let d = self.all[t].decl
     for f in p.structs[d].fields:
@@ -663,7 +688,7 @@ struct Types:
         align = 8
       else:
         size *= self.all[t].n
-    self.all[t].size = size
+    self.all[t].size = min(size, MAX_SIZE)
     self.all[t].align = align
     self.all[t].heap = heap
     self.all[t].ptr = ptr
@@ -862,6 +887,9 @@ struct Types:
     self.depth -= 1
   fn check_parts(self: inout Self, p: Prog, t: Int, pos: Pos) -> () | Error:
     let kind = self.all[t].kind
+    if self.stops(t):
+      return () if replace(&self.told, true)
+      return endless_error(pos)
     if kind == STRUCT:
       if self.is_map(t):
         let k = self.part(t, 0)
@@ -909,12 +937,17 @@ struct Types:
     ()
   fn finite(self: inout Self, p: Prog, t: Int, seen: [Int], pos: Pos) -> () | Error:
     let kind = self.all[t].kind
+    let c = self.canon(t)
+    return if self.all[c].finite
+    if self.stops(t):
+      return () if replace(&self.told, true)
+      return endless_error(pos)
     if kind == STRUCT:
-      if seen.contains(self.canon(t)):
+      if seen.contains(c):
         return reader.fail("E110", pos, "`" + self.show(t) + "` contains itself, so it has no finite size; hold it in a list")
       self.find_fields!(p, t)
       var around = seen
-      around.push!(self.canon(t))
+      around.push!(c)
       for i in 0..self.all[t].fields.len():
         let f = self.all[t].fields[i].ty
         self.finite!(p, f, around, pos)?
@@ -922,7 +955,10 @@ struct Types:
       for i in 0..self.all[t].parts.len():
         let m = self.part(t, i)
         self.finite!(p, m, seen, pos)?
-    ()
+    self.all[c].finite = true
+
+fn endless_error(pos: Pos) -> Error:
+  reader.fail("E119", pos, "this type never ends, because something generic uses itself with a larger type each time")
 
 fn plain(ns: [ast.Name]) -> [Str]:
   ns.map(n => n.s)

@@ -49,6 +49,8 @@ fixes things.
 * Writing to a pipe that nobody reads any more, such as `/dev/stdout` or a named pipe, is an error that the program can handle. It ended the program.
 * Several compilers that started at once with an empty cache could stop with "File exists". `path.make_dirs` accepts a folder that another program just made.
 * `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
+* The compiler and the language server crashed on a generic function or struct that uses itself with a larger type each time, such as
+  `fn f<T>(x: T)` with `f([x])` in it. Now this is the error `E119`.
 
 ## 0.4.0
 
