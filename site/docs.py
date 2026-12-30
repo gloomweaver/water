@@ -49,7 +49,8 @@ body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 syste
 h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
 h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
 code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
-pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+pre{overflow-x:auto;padding:.8em 1em;color:light-dark(#2f353b,#e3e1dd);background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+pre .k{color:light-dark(#1761ab,#53a9f7)}pre .s{color:light-dark(#76580a,#d3c48f)}pre .c{color:light-dark(#626a72,#979ca1);font-style:italic}pre .f{color:light-dark(#000,#fff);font-weight:600}
 :not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
 table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
 nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}"""
@@ -124,6 +125,88 @@ def made_of(slug, sources):
     return parts
 
 
+# ---- colors for code, the same as on the page: k keywords, s strings and numbers, c comments, f names of functions and macros
+
+ANYWHERE = "fn let var if else then for in while return match with cap arena inout sink quote is or and not true false break continue comptime as impl private".split()
+AT_THE_START = "struct error type const macro import test".split()  # of a line, elsewhere they are names
+RAW = r"\b(?:html|svg|xml|sql|pixels)!:[ ]*$"  # the block under it is text with holes
+WORDS = re.compile(r"""(?P<c>\#(?![A-Za-z_]).*) | (?P<k>\#[A-Za-z]\w*) | (?P<open>") | (?P<s>'(?:\\.[^']*|[^'\\])'|\b\d[\w]*(?:\.\d[\w]*)?)
+  | (?P<f>@\w+|\b[A-Za-z_]\w*!(?=[(:])) | (?P<word>[A-Za-z_]\w*) | (?P<brace>[{}])""", re.X)
+
+
+def span(kind, text):
+    return f'<span class="{kind}">{html.escape(text)}</span>' if text else ""
+
+
+def quoted(text, at, end):  # text with holes, from `at` to a character of `end`, or to the end of the text. Gives where that is, too
+    out, start = "", at
+    while at < len(text) and not (end and text[at] == end):
+        if text[at] == "\\":
+            at += 2
+        elif text[at:at + 2] in ("{{", "}}"):
+            at += 2
+        elif text[at] == "{":
+            inner, after = water(text, at + 1, True)
+            out += (span("s", text[start:at]) if end else html.escape(text[start:at])) + "{" + inner
+            start = at = after
+        else:
+            at += 1
+    at = min(at + len(end), len(text))
+    return out + (span("s", text[start:at]) if end else html.escape(text[start:at])), at
+
+
+def water(text, at=0, hole=False):  # to the end, or to the `}` of a hole
+    out, deep = [], 0
+    while at < len(text):
+        m = WORDS.search(text, at)
+        if not m:
+            break
+        out.append(html.escape(text[at:m.start()]))
+        at, kind, word = m.end(), m.lastgroup, m[0]
+        if kind == "open":
+            inner, at = quoted(text, at, '"')
+            # The quote belongs to what follows it
+            out.append(inner.replace('<span class="s">', '<span class="s">&quot;', 1) if inner.startswith("<span") else span("s", word) + inner)
+        elif kind == "brace":
+            deep += 1 if word == "{" else -1
+            out.append(word)
+            if hole and deep < 0:
+                return "".join(out), at
+        elif kind == "word":
+            line = text[text.rfind("\n", 0, m.start()) + 1:m.start()]
+            member = line.endswith(".") and not line.endswith("..")
+            label = re.match(r":[ ]+\S", text[at:]) and word not in ("true", "false")
+            key = not member and not label and (word in ANYWHERE or word in AT_THE_START and not line.strip() and re.match(r"[ ]+[A-Za-z_\"$]", text[at:]))
+            name = re.search(r"\bfn[ ]+$|^[ ]*macro[ ]+$", line) or re.match(r"\(|<[\w\[(][^()\s=]*>\(", text[at:])
+            out.append(span("k", word) if key else span("f", word) if name else html.escape(word))
+        else:
+            out.append(span(kind, word))
+        first = text[text.rfind("\n", 0, at) + 1:at]
+        if kind == "f" and re.search(RAW, (first + text[at:].split("\n", 1)[0])):
+            end = text.find("\n", at)
+            indent = len(first) - len(first.lstrip())
+            if end > 0:
+                block = re.match(rf"(?:\n[ ]{{{indent + 1},}}\S.*|\n[ ]*(?=\n))+", text[end:])
+                if block:
+                    out.append(html.escape(text[at:end]) + quoted(block[0], 0, "")[0])
+                    at = end + block.end()
+    out.append(html.escape(text[at:]))
+    return "".join(out), len(text)
+
+
+def lightly(text, comment):  # C and commands
+    return re.sub(rf"(?P<s>\"(?:[^\"\\\n]|\\.)*\")|(?P<c>{comment})|[^\"/#]+|.", lambda m: span(m.lastgroup, m[0]) if m.lastgroup else html.escape(m[0]), text, flags=re.M)
+
+
+def colored(page, plain):  # `plain` is the language of blocks that do not name one
+    def block(m):
+        text, name = html.unescape(m[2]), m[1] or plain
+        new = {"water": lambda: water(text)[0], "c": lambda: lightly(text, r"//.*"), "sh": lambda: lightly(text, r"(?<!\S)#.*")}.get(name, lambda: html.escape(text))()
+        assert html.unescape(re.sub(r"<[^>]*>", "", new)) == text, text
+        return f"<pre><code>{new}</code></pre>"
+    return re.sub(r'<pre><code(?: class="language-(\w+)")?>(.*?)</code></pre>', block, page, flags=re.S)
+
+
 def markdown(texts):
     script = "const {marked}=require('marked');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(JSON.parse(s).map(t=>marked.parse(t)))))"
     r = subprocess.run(["node", "-e", script], input=json.dumps(texts), capture_output=True, text=True, check=True, cwd=ROOT / "target")
@@ -190,7 +273,7 @@ def write(folder, home, version, end=""):  # `end` is what addresses end with wh
                 body.append(f'<h{n} id="{at}"><a href="#{at}">{label}</a></h{n}>')
                 if n == 2:
                     contents.append(f'<li><a href="#{at}">{label}</a></li>')
-            body.append(text.replace(' align="left"', ""))
+            body.append(colored(text.replace(' align="left"', ""), "water" if name.startswith("std.") else ""))
         i = order.index(slug)
         around = " · ".join(f'{word}: <a href="{order[j]}{end}">{TITLES[order[j]]}</a>' for word, j in [("before", i - 1), ("next", i + 1)] if 0 <= j < len(order))
         start = f"index{end}" if end else "./"
