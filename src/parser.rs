@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 const RESERVED: &[&str] = &[
     "and", "arena", "as", "break", "cap", "comptime", "const", "continue", "else", "false", "fn", "for", "if", "import",
-    "in", "inout", "let", "macro", "match", "not", "nursery", "or", "quote", "return", "sink", "spawn", "struct", "test",
+    "in", "inout", "let", "macro", "match", "not", "or", "quote", "return", "sink", "struct", "test",
     "true", "type", "var", "while", "with",
 ];
 const ASSIGN: &[&str] = &["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
@@ -437,16 +437,13 @@ impl<'a> P<'a> {
                 if !self.kind(Kind::Id) { return err("G012", pos, "an arena needs a name"); }
                 StmtKind::Arena(self.name()?, self.body()?)
             }
-            "nursery" => {
-                if self.peek().is_some() && !self.kind(Kind::Block) { return self.fail("G005", "`nursery:` takes nothing before the `:`"); }
-                StmtKind::Nursery(self.body()?)
-            }
             "with" => {
                 let n = self.name()?;
                 if !self.eat(":") { return self.fail("G005", "a handler is written `with name: Capability:`"); }
                 let cpos = self.here();
                 let mark = self.peek().map_or(0, |n| n.mark);
                 let c = Ty::Path(cpos, self.path()?, if self.kind(Kind::Angles) { self.ty_args()? } else { vec![] }, mark);
+                if self.eat("=") { let v = self.expr(0)?; self.done()?; return Ok(Stmt { pos, kind: StmtKind::WithValue(n, c, v) }); }
                 let mut fs = vec![];
                 for x in self.block()? {
                     let mut q = P::of(x, self.cx);
@@ -496,7 +493,7 @@ impl<'a> P<'a> {
     }
     fn prefix(&mut self) -> Res<Expr> {
         let pos = self.here();
-        for (o, d) in [("-", "neg"), ("~", "~"), ("&", "&"), ("spawn", "spawn")] {
+        for (o, d) in [("-", "neg"), ("~", "~"), ("&", "&")] {
             if self.eat(o) { let e = self.prefix()?; return Ok(self.mk(pos, ExprKind::Un(d, Box::new(e)))); }
         }
         self.postfix()

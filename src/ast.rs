@@ -65,8 +65,9 @@ pub enum StmtKind {
     While(Expr, Vec<Stmt>),
     For(Name, Expr, Vec<Stmt>),
     Arena(Name, Vec<Stmt>),
-    Nursery(Vec<Stmt>),
     With(Name, Ty, Vec<Fun>),
+    /// `with name: Cap = value`
+    WithValue(Name, Ty, Expr),
     MacroCall(Node),
     Expr(Expr),
 }
@@ -87,7 +88,7 @@ pub enum ExprKind {
     Unit,
     List(Vec<Expr>),
     Bin(String, Box<Expr>, Box<Expr>),
-    /// `not`, `neg`, `~`, `&` or `spawn`
+    /// `not`, `neg`, `~` or `&`
     Un(&'static str, Box<Expr>),
     Field(Box<Expr>, String),
     Call(Box<Expr>, Vec<Arg>),
@@ -197,8 +198,8 @@ impl Stmt {
             While(c, b) => s("while", vec![c.show(), block(b)]),
             For(n, e, b) => s("for", vec![n.s.clone(), e.show(), block(b)]),
             Arena(n, b) => s("arena", vec![n.s.clone(), block(b)]),
-            Nursery(b) => s("nursery", vec![block(b)]),
             With(n, c, fs) => s("with", [n.s.clone(), c.show()].into_iter().chain(fs.iter().map(|f| f.show(false))).collect()),
+            WithValue(n, c, e) => s("with", vec![n.s.clone(), c.show(), e.show()]),
             MacroCall(g) => macrocall(g),
             Expr(e) => e.show(),
         }

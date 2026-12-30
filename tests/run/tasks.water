@@ -1,0 +1,232 @@
+# Scopes, tasks and channels. The first six parts follow section 2.9 of the specification.
+struct Job:
+  id: Int
+  name: Str
+  parts: [Str]
+
+struct Failure:
+  err: ClosedErr
+
+cap Log:
+  fn add(s: Str)
+
+fn job(n: Int) -> Job:
+  Job(id: n, name: "job " + str(n), parts: [str(n), str(n * n)])
+
+# 1. Values arrive in the order they were sent.
+fn order(io: cap Io):
+  let ch = Chan.new<Int>(3)
+  var got: [Int] = []
+  for round in 0..4:
+    for i in 0..3:
+      ch.send(round * 10 + i)
+    for i in 0..3:
+      match ch.recv():
+        n: Int:
+          &got.push(n)
+        ClosedErr -> ()
+  io.print(str("order", got))
+
+# 2. A producer waits while the buffer is full. `made` counts what it finished sending.
+fn backpressure(io: cap Io, clock: cap Clock):
+  let ch = Chan.new<Int>(capacity: 2)
+  let made = Chan.new<Int>(10)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    for i in 1..=5:
+      ch.send(i)
+      made.send(i)
+    made.close()
+  )
+  # The third `send` cannot finish yet, however long this waits.
+  io.print(str("made", made.recv(), made.recv()))
+  clock.sleep(30_000_000)
+  io.print(str("full", made.try_recv(), ch.try_send(9)))
+  io.print(str("took", ch.recv()))
+  io.print(str("made", made.recv()))
+  io.print(str("rest", ch.recv(), ch.recv(), ch.recv(), ch.recv(), made.recv(), made.recv(), made.recv()))
+
+# 3. What is in a closed channel can still be received.
+fn drain(io: cap Io):
+  let ch = Chan.new<Str>(4)
+  ch.send("a")
+  ch.send("b")
+  ch.close()
+  ch.close()
+  io.print(str("drain", ch.send("c"), ch.recv(), ch.recv(), ch.recv(), ch.recv()))
+
+# Closing wakes both kinds of waiting task.
+fn wake(io: cap Io, clock: cap Clock):
+  let full = Chan.new<Str>(1)
+  let empty = Chan.new<Int>(1)
+  let out = Chan.new<Str>(2)
+  full.send("first")
+  if true:
+    with scope: Scope = Scope.default()
+    scope.spawn(fn():
+      match full.send(str("sec", "ond")):
+        ClosedErr -> out.send("send woke")
+        () -> out.send("sent")
+    )
+    clock.sleep(10_000_000)
+    full.close()
+    scope.spawn(fn():
+      match empty.recv():
+        ClosedErr -> out.send("recv woke")
+        n: Int -> out.send("got " + str(n))
+    )
+    clock.sleep(10_000_000)
+    empty.close()
+  io.print(str(out.recv(), out.recv(), full.recv(), full.recv()))
+
+# 4. Operations that never wait.
+fn trying(io: cap Io):
+  let ch = Chan.new<[Str]>(1)
+  let value = [str("only", 1)]
+  io.print(str("try", ch.try_recv(), ch.try_send(value), ch.try_send(value), value))
+  io.print(str(ch.try_recv(), ch.try_recv()))
+  ch.send(value)
+  ch.close()
+  io.print(str(ch.try_send([]), ch.try_recv(), ch.try_recv()))
+
+# 5. Several producers and consumers.
+fn many(io: cap Io):
+  let jobs = Chan.new<Job>(4)
+  let sums = Chan.new<Int>(3)
+  if true:
+    with workers: Scope = Scope.default()
+    for w in 0..3:
+      workers.spawn(fn():
+        var sum = 0
+        while true:
+          match jobs.recv():
+            j: Job:
+              sum += j.id + j.parts.len()
+            ClosedErr:
+              break
+        sums.send(sum)
+      )
+    if true:
+      with makers: Scope = Scope.default()
+      for m in 0..4:
+        makers.spawn(fn():
+          for i in 0..250:
+            jobs.send(job(m * 250 + i))
+        )
+    # Every producer has finished here.
+    jobs.close()
+  var total = 0
+  for w in 0..3:
+    match sums.recv():
+      n: Int:
+        total += n
+      ClosedErr -> ()
+  io.print(str("many", total))
+
+# 6. Channels that are dropped with values in them. The leak checker looks at this.
+fn unread(io: cap Io):
+  let open = Chan.new<Job>(5)
+  let shut = Chan.new<Job | None | Str>(9)
+  for i in 0..3:
+    open.send(job(i))
+    shut.send(job(i))
+    shut.send(str("text", i))
+  shut.close()
+  let nested = Chan.new<Chan<Job>>(2)
+  let same = open
+  nested.send(open)
+  let one = nested.recv()
+  nested.send(same)
+  io.print(str("unread", match one:
+    c: Chan<Job>:
+      match c.recv():
+        j: Job -> j.name
+        ClosedErr -> "closed"
+    ClosedErr -> "closed"
+  ))
+
+# The arena ends before the channel is read.
+fn from_arena() -> Chan<Job>:
+  let ch = Chan.new<Job>(4)
+  arena a:
+    let j = Job(id: 1, name: str("arena", 1, in: a), parts: "x y z".split(" ", in: a))
+    ch.send(j)
+    ch.try_send(Job(id: 2, name: str("arena", 2, in: a), parts: []))
+    fill(ch, in: a)
+  ch
+
+fn fill(ch: Chan<Job>):
+  ch.send(job(3))
+
+fn functions(io: cap Io):
+  let calls = Chan.new<fn(Int) -> Str>(2)
+  arena a:
+    let prefix = str("pre", "fix", in: a)
+    calls.send(fn(n: Int) -> Str:
+      prefix + str(n)
+    )
+  match calls.recv():
+    f: (fn(Int) -> Str) -> io.print(f(7))
+    ClosedErr -> ()
+  let errors: Chan<Failure> = Chan.new(1)
+  errors.send(Failure(err: ClosedErr(msg: "mine")))
+  io.print(str(errors.recv()))
+
+fn start(n: Int, out: Chan<Int>, scope: cap Scope):
+  if n > 0:
+    scope.spawn(fn():
+      out.send(n)
+    )
+    start(n - 1, out)
+
+fn early(n: Int) -> Str | ClosedErr:
+  let ch = Chan.new<Str>(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    ch.send(str("early", n))
+    if n > 1:
+      ch.close()
+  )
+  let first = ch.recv()?
+  if n == 1:
+    return first
+  ch.recv()?
+  "never"
+
+fn main(io: cap Io, clock: cap Clock):
+  order()
+  backpressure()
+  drain()
+  wake()
+  trying()
+  many()
+  unread()
+  let ch = from_arena()
+  ch.close()
+  io.print(str(ch.recv(), ch.recv(), ch.recv(), ch.recv()))
+  functions()
+  io.print(str(early(1), early(2)))
+  let out = Chan.new<Int>(20)
+  if true:
+    with scope: Scope = Scope.default()
+    start(10, out)
+  var sum = 0
+  for i in 0..10:
+    match out.recv():
+      n: Int:
+        sum += n
+      ClosedErr -> ()
+  io.print(str("sum", sum))
+  # A scope with a handler of its own runs tasks at once, which makes tests repeatable.
+  with now: Scope:
+    fn spawn(task: fn()):
+      task()
+  start(3, out)
+  io.print(str(out.recv(), out.recv(), out.recv(), out.try_recv(), out))
+  var log: [Str] = []
+  with a: Log:
+    fn add(s: Str):
+      &log.push(s)
+  with b: Log = a
+  b.add("same handler")
+  io.print(str(log))

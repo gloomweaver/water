@@ -27,12 +27,13 @@ needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 
 **Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
 `sink`, lists, strings, `SoA<T>`, function values, `arena` with escape checks, capabilities with `with` handlers,
-bundles and auto-threading, modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
+bundles and auto-threading, tasks with
+`cap Scope` and `Chan<T>`, modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
 
 **Partial**
 
-- `nursery` and `spawn`: tasks run on threads and are joined at the end of the block. Failure and cancellation do not
-  pass between tasks. A handler that changes a captured variable is not protected when several tasks use it.
+- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
+  cancels a task, so a scope that is left while a task waits on an open channel never ends. Tasks cannot use capabilities.
 - Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
   sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
@@ -49,7 +50,7 @@ bundles and auto-threading, modules, tests with generated inputs, hygienic macro
 - `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
 - A function value cannot use a capability from the scope around it, because its type would hide that.
 - Memory outside an arena is freed when the variable or temporary that owns it goes away, or when its value is replaced.
-  Nothing is counted or scanned at run time. A program stopped by a failed assertion or another panic frees nothing.
+  Nothing is scanned at run time, and only channels count their handles. A program stopped by a failed assertion or another panic frees nothing.
 - Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
   new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
 - If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.

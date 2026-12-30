@@ -39,6 +39,52 @@ cap Env:
   fn args() -> [Str]
   fn get(name: Str) -> Str | None
 
+# Starts tasks. `with scope: Scope = Scope.default()` runs each on a thread of its own, and waits for all of them when
+# the block around the `with` ends.
+cap Scope:
+  fn spawn(task: fn())
+
+# The states of a channel (`Chan<T>`) that stop an operation.
+struct ClosedErr:
+  msg: Str
+
+struct FullErr:
+  msg: Str
+
+struct EmptyErr:
+  msg: Str
+
+fn chan_closed() -> ClosedErr:
+  ClosedErr(msg: "the channel is closed")
+
+fn chan_send<T>(ch: Chan<T>, val: sink T) -> () | ClosedErr:
+  if __chan_send<T>(ch, val, true) == 0:
+    return ()
+  chan_closed()
+
+# `val` is not a `sink`, so that the caller still has it when the channel is full.
+fn chan_try_send<T>(ch: Chan<T>, val: T) -> () | FullErr | ClosedErr:
+  match __chan_send<T>(ch, val, false):
+    0 -> ()
+    1 -> chan_closed()
+    _ -> FullErr(msg: "the channel is full")
+
+fn chan_recv<T>(ch: Chan<T>) -> T | ClosedErr:
+  let x = __chan_recv<T>(ch, true)
+  if __chan_state<Int>() == 0:
+    return x
+  chan_closed()
+
+fn chan_try_recv<T>(ch: Chan<T>) -> T | EmptyErr | ClosedErr:
+  let x = __chan_recv<T>(ch, false)
+  match __chan_state<Int>():
+    0 -> x
+    1 -> chan_closed()
+    _ -> EmptyErr(msg: "the channel is empty")
+
+fn chan_close<T>(ch: Chan<T>):
+  __chan_close<()>(ch)
+
 # The compiler gives `main` these implementations.
 
 fn native_Fs_read(path: Str) -> Str | IoError:

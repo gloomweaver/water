@@ -94,6 +94,8 @@ void rt_str_concat(Str *o, Str *a, Str *b) {
 }
 void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
 void rt_str_drop(Str *s) { if (s->own) free(s->own); }
+// The `leave` functions move what is in an arena to the heap. They run with no arena selected.
+void rt_str_leave(Str *s) { if (!s->own) rt_str_copy(s, s); }
 void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   if (!b->n) return;
   if (!s->own || s->p != s->own) { Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; return; }
@@ -140,6 +142,9 @@ void rt_soa_dup(List *o, List *l, int64_t total) {
   *o = r;
 }
 
+void rt_list_leave(List *l, int64_t size) { if (!(l->cap & 1)) rt_list_dup(l, l, size); }
+void rt_soa_leave(List *l, int64_t total) { if (!(l->cap & 1)) rt_soa_dup(l, l, total); }
+
 // ---- function values: code and captured variables
 
 typedef struct Env { struct { void (*drop)(struct Env *); void (*copy)(struct Env *, struct Env *); int64_t size; } *type; int64_t heap; } Env;
@@ -151,6 +156,7 @@ void rt_fn_copy(Fn *o, Fn *f) {
   if (f->env) { r.env = rt_env_new(f->env->type, f->env->type->size); f->env->type->copy(r.env, f->env); }
   *o = r;
 }
+void rt_fn_leave(Fn *f) { Fn r; rt_fn_copy(&r, f); rt_fn_drop(f); *f = r; }
 
 // ---- formatting
 
@@ -193,7 +199,7 @@ void rt_io_eprint(Str *s) { fflush(stdout); fwrite(s->p, 1, s->n, stderr); fputc
 int64_t rt_io_read_line(Str *o) {
   char *b = 0; size_t cap = 0; fflush(stdout); ssize_t n = getline(&b, &cap, stdin);
   if (n > 0 && b[n - 1] == '\n') n--;
-  if (n >= 0) { Str s = {b, n}; rt_str_copy(o, &s); } else *o = (Str){"", 0, 0};
+  if (n >= 0) { Str s = {b, n, 0}; rt_str_copy(o, &s); } else *o = (Str){"", 0, 0};
   free(b); return n >= 0;
 }
 void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
@@ -205,7 +211,7 @@ static __thread int last_errno;
 static char *cstr(Str *s) { char *c = malloc(s->n + 1); if (!c) die_oom(); memcpy(c, s->p, s->n); c[s->n] = 0; return c; }
 void rt_last_error(Str *o) {
   if (!last_errno) { *o = (Str){"", 0, 0}; return; }
-  Str e = {strerror(last_errno), 0}; e.n = strlen(e.p); rt_str_copy(o, &e);
+  Str e = {strerror(last_errno), 0, 0}; e.n = strlen(e.p); rt_str_copy(o, &e);
 }
 void rt_fs_read(Str *o, Str *path) {
   *o = (Str){"", 0, 0}; last_errno = 0;
@@ -219,7 +225,7 @@ void rt_fs_read(Str *o, Str *path) {
   }
   if (ferror(f)) last_errno = errno ? errno : EIO;
   fclose(f);
-  if (!last_errno) { Str r = {b, n}; rt_str_copy(o, &r); }
+  if (!last_errno) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
   free(b);
 }
 void rt_fs_write(Str *path, Str *data) {
@@ -234,31 +240,83 @@ int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t
 void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0); } }
 static int g_argc; static char **g_argv;
 int64_t rt_env_argc(void) { return g_argc; }
-void rt_env_arg(Str *o, int64_t i) { Str s = {g_argv[i], strlen(g_argv[i])}; rt_str_copy(o, &s); }
+void rt_env_arg(Str *o, int64_t i) { Str s = {g_argv[i], strlen(g_argv[i]), 0}; rt_str_copy(o, &s); }
 int64_t rt_env_has(Str *k) { char *c = cstr(k); int64_t r = getenv(c) != 0; free(c); return r; }
-void rt_env_get(Str *o, Str *k) { char *c = cstr(k), *v = getenv(c); free(c); Str s = {v ? v : "", v ? strlen(v) : 0}; rt_str_copy(o, &s); }
+void rt_env_get(Str *o, Str *k) { char *c = cstr(k), *v = getenv(c); free(c); Str s = {v ? v : "", v ? strlen(v) : 0, 0}; rt_str_copy(o, &s); }
 double rt_parse_f64(Str *s) { char *c = cstr(s), *e; double d = strtod(c, &e); last_errno = (*e || e == c) ? EINVAL : 0; free(c); return d; }
 int64_t rt_failed(void) { return last_errno != 0; }
 
-// ---- nurseries: one thread per task
+// ---- tasks: one thread each
 
-typedef struct Task { struct Task *next; pthread_t th; void (*fn)(void *); void *arg; void (*drop)(void *); int joined; } Task;
-typedef struct { Task *tasks; } Nursery;
-static void *task_main(void *t) { ((Task *)t)->fn(((Task *)t)->arg); free(sb); return 0; }
-Nursery *rt_nursery_new(void) { Nursery *n = calloc(1, sizeof *n); if (!n) die_oom(); return n; }
-// `arg` holds the result first and then the arguments. `drop` frees what the result owns.
-Task *rt_spawn(Nursery *n, void (*fn)(void *), void *arg, void (*drop)(void *)) {
+typedef struct Task { struct Task *next; pthread_t th; void (*run)(Fn *); Fn f; } Task;
+typedef struct { Task *tasks; } Scope;
+static void *task_main(void *p) { Task *t = p; t->run(&t->f); rt_fn_drop(&t->f); free(sb); return 0; }
+Scope *rt_scope_new(void) { Scope *s = calloc(1, sizeof *s); if (!s) die_oom(); return s; }
+// The task gets its own copy of everything the function captured.
+void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   Task *t = calloc(1, sizeof *t); if (!t) die_oom();
-  t->fn = fn; t->arg = arg; t->drop = drop; t->next = n->tasks; n->tasks = t;
+  Arena *old = rt_arena_set(0); rt_fn_copy(&t->f, f); rt_arena_set(old);
+  t->run = run; t->next = s->tasks; s->tasks = t;
   int e = pthread_create(&t->th, 0, task_main, t);
   if (e) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
-  return t;
 }
-void *rt_join(Task *t) { if (!t->joined) { pthread_join(t->th, 0); t->joined = 1; } return t->arg; }
-void rt_nursery_end(Nursery *n) {
-  for (Task *t = n->tasks; t; t = t->next) rt_join(t);
-  for (Task *t = n->tasks; t;) { Task *k = t->next; if (t->drop) t->drop(t->arg); free(t->arg); free(t); t = k; }
-  free(n);
+void rt_scope_end(Scope *s) {
+  for (Task *t = s->tasks; t;) { Task *k = t->next; pthread_join(t->th, 0); free(t); t = k; }
+  free(s);
+}
+
+// ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
+
+typedef struct {
+  _Atomic int64_t handles; pthread_mutex_t lock; pthread_cond_t not_full, not_empty;
+  int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
+} Chan;
+enum { CHAN_OK, CHAN_CLOSED, CHAN_FULL, CHAN_EMPTY = CHAN_FULL };
+static __thread int chan_state;  // of the last recv
+void rt_chan_new(Chan **o, const char *pos, int64_t cap, int64_t size, void (*drop)(void *)) {
+  if (cap < 1) { char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "a channel needs a capacity of at least 1, not %lld", (long long)cap)); }
+  int64_t bytes; Chan *c = calloc(1, sizeof *c);
+  if (!c || __builtin_mul_overflow(cap, size, &bytes) || !(c->slots = malloc(bytes ? bytes : 1))) die_oom();
+  c->handles = 1; c->cap = cap; c->size = size; c->drop = drop;
+  pthread_mutex_init(&c->lock, 0); pthread_cond_init(&c->not_full, 0); pthread_cond_init(&c->not_empty, 0);
+  *o = c;
+}
+void rt_chan_copy(Chan **o, Chan **a) { Chan *c = *a; if (c) c->handles++; *o = c; }
+void rt_chan_drop(Chan **a) {
+  Chan *c = *a;
+  if (!c || --c->handles) return;
+  if (c->drop) for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size);
+  pthread_mutex_destroy(&c->lock); pthread_cond_destroy(&c->not_full); pthread_cond_destroy(&c->not_empty);
+  free(c->slots); free(c);
+}
+// Moves the value at `v` into the channel, unless the result is not CHAN_OK.
+int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
+  Chan *c = *a; int r = CHAN_OK;
+  pthread_mutex_lock(&c->lock);
+  while (wait && !c->closed && c->n == c->cap) pthread_cond_wait(&c->not_full, &c->lock);
+  if (c->closed) r = CHAN_CLOSED;
+  else if (c->n == c->cap) r = CHAN_FULL;
+  else { memcpy(c->slots + (c->head + c->n++) % c->cap * c->size, v, c->size); pthread_cond_signal(&c->not_empty); }
+  pthread_mutex_unlock(&c->lock);
+  return r;
+}
+// Leaves zeros when there is no value.
+void rt_chan_recv(Chan **a, void *o, int64_t wait) {
+  Chan *c = *a;
+  pthread_mutex_lock(&c->lock);
+  while (wait && !c->closed && !c->n) pthread_cond_wait(&c->not_empty, &c->lock);
+  if (c->n) {
+    memcpy(o, c->slots + c->head * c->size, c->size); c->head = (c->head + 1) % c->cap; c->n--;
+    chan_state = CHAN_OK; pthread_cond_signal(&c->not_full);
+  } else { memset(o, 0, c->size); chan_state = c->closed ? CHAN_CLOSED : CHAN_EMPTY; }
+  pthread_mutex_unlock(&c->lock);
+}
+int64_t rt_chan_state(void) { return chan_state; }
+void rt_chan_close(Chan **a) {
+  Chan *c = *a;
+  pthread_mutex_lock(&c->lock);
+  c->closed = 1; pthread_cond_broadcast(&c->not_full); pthread_cond_broadcast(&c->not_empty);
+  pthread_mutex_unlock(&c->lock);
 }
 
 // ---- tests: property inputs come from a recorded sequence of choices, and shrinking edits that sequence
@@ -283,7 +341,7 @@ int64_t rt_gen_char(void) { static const char s[] = "abcxyz019 _-.,\"\n"; int64_
 void rt_gen_str(Str *o) {
   char b[4096]; int n = 0;
   while (n < 4000 && rt_gen_more()) n += utf8(rt_gen_char(), b + n);
-  Str s = {b, n}; rt_str_copy(o, &s);
+  Str s = {b, n, 0}; rt_str_copy(o, &s);
 }
 int64_t rt_gen_verbose(void) { return verbose_args; }
 
@@ -507,7 +565,7 @@ void rt_fits(const char *pos, int64_t v, int64_t w, int64_t signs) {
   if (v == w && !(signs && v < 0)) return;
   char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "%lld does not fit in this C parameter", (long long)v));
 }
-void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p)}; rt_str_copy(o, &s); }
+void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
 void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup(o, &l, 1); }
 
 void rt_dump(void *p, int64_t n) { put(p, n); }

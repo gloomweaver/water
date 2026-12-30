@@ -19,7 +19,8 @@ pub enum T {
     Cap(Rc<str>, Vec<T>),
     /// A bundle of capabilities, sorted by key. The name has no meaning for identity.
     Caps(Rc<str>, Rc<Vec<T>>),
-    Task(Rc<T>),
+    /// Tasks share a channel, so copying the value copies a handle.
+    Chan(Rc<T>),
     Arena,
     /// A syntax tree, in macros.
     Ast,
@@ -46,7 +47,7 @@ impl T {
             T::Str => "Str".into(), T::Unit => "()".into(), T::Never => "Never".into(), T::Arena => "Arena".into(), T::Ast => "Ast".into(), T::Ptr => "CPtr".into(),
             T::List(t) => format!("[{}]", w(t)),
             T::Soa(t) => format!("SoA<{}>", w(t)),
-            T::Task(t) => format!("Task<{}>", w(t)),
+            T::Chan(t) => format!("Chan<{}>", w(t)),
             T::Struct(n, a) => format!("{}{}", if key { n } else { short(n) }, args(a, &w)),
             T::Cap(n, a) => format!("cap {}{}", if key { n } else { short(n) }, args(a, &w)),
             T::Caps(n, _) if !key => format!("cap {}", short(n)),
@@ -73,7 +74,7 @@ impl T {
         match out.len() { 0 => T::Never, 1 => out.pop().unwrap(), _ => T::Union(out) }
     }
     /// Held in memory and passed by address, instead of in a register.
-    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Struct(..) | T::Union(_) | T::Fn(..)) }
+    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Struct(..) | T::Union(_) | T::Fn(..) | T::Chan(_)) }
     pub fn class(&self) -> char { match self { T::F32 => 's', T::F64 => 'd', _ => 'l' } }
     pub fn float(&self) -> bool { matches!(self, T::F32 | T::F64) }
     pub fn int(&self) -> bool { matches!(self, T::Int(..)) }

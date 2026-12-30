@@ -189,7 +189,8 @@ def line(g, ind):
         if k.kind == "block":
             out += ":\n" + show(k.kids, ind + 2).rstrip("\n")
         elif k.kind == "angles":
-            out += "<" + ", ".join(line(x, ind) for x in k.kids) + ">"
+            body = ", ".join(line(x, ind) for x in k.kids)
+            out += "<" + body + (" >" if body.endswith("-") else ">")   # `->` would be one atom
         elif k.kids is not None:
             o = {v: a for a, v in OPEN.items()}[k.kind]
             parts, body = [line(x, ind) for x in k.kids], ""
@@ -203,7 +204,7 @@ def line(g, ind):
 # ---------------------------------------------------------------- core grammar
 
 RESERVED = set("""and arena as break cap comptime const continue else false fn for if import in inout let
-macro match not nursery or quote return sink spawn struct test true type var while with""".split())
+macro match not or quote return sink struct test true type var while with""".split())
 MODES = {"let", "inout", "sink"}
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 BIN = [["or"], ["and"], None, ["==", "!=", "<", "<=", ">", ">="], ["..", "..="], ["|"], ["^"],
@@ -392,15 +393,11 @@ class P:
             self.p += 1
             if not self.kind("id"): self.fail("G012", t.pos)
             r = S(w, self.name(), self.body())
-        elif w == "nursery":
-            self.p += 1
-            if self.peek() and not self.kind("block"): self.fail("G005")
-            r = S(w, self.body())
         elif w == "with":
             self.p += 1; nm = self.name()
             if not self.eat(":"): self.fail("G005")
             c = self.inst()
-            r = S(w, nm, c, self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
+            r = S(w, nm, c, self.expr()) if self.eat("=") else S(w, nm, c, self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
         elif w == "else": self.fail("G008")
         else:
             b = self.p; r = self.expr()
@@ -428,7 +425,7 @@ class P:
             o = self.take().text; a = S(o, a, self.expr(lv + 1)); n += 1
         return a
     def prefix(self):
-        for o, d in (("-", "neg"), ("~", "~"), ("&", "&"), ("spawn", "spawn")):
+        for o, d in (("-", "neg"), ("~", "~"), ("&", "&")):
             if self.eat(o): return S(d, self.prefix())
         return self.postfix()
     def postfix(self):

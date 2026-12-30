@@ -26,11 +26,14 @@ fn sum(xs: [Int]) -> Int:
 fn early(io: cap Io, n: Int) -> Str:
   arena a:
     let s = str(n, in: a)
-    nursery:
-      let t = spawn slow_square(n)
-      if n > 3:
-        return "big"
-      io.print(str("task", t.join()))
+    let out = Chan.new<Int>(1)
+    with scope: Scope = Scope.default()
+    scope.spawn(fn():
+      out.send(slow_square(n))
+    )
+    if n > 3:
+      return "big"
+    io.print(str("task", out.recv()))
     io.print(str("small", s))
   "done"
 
@@ -64,13 +67,22 @@ fn main(io: cap Io):
 
   # Tasks
   var parts: [Int] = []
-  nursery:
-    let x = spawn sum([1, 2, 3])
-    let y = spawn sum([10, 20])
-    let z = spawn slow_square(9)
-    &parts.push(x.join())
-    &parts.push(y.join())
-    &parts.push(z.join())
+  let sums = Chan.new<Int>(3)
+  if true:
+    with scope: Scope = Scope.default()
+    for xs in [[1, 2, 3], [10, 20]]:
+      scope.spawn(fn():
+        sums.send(sum(xs))
+      )
+  sums.send(slow_square(9))
+  sums.close()
+  while true:
+    match sums.recv():
+      n: Int:
+        &parts.push(n)
+      ClosedErr:
+        break
+  parts = parts.sort()
   io.print(str(parts, early(io, 2), early(io, 9)))
 
   # Modules

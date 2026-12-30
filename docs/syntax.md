@@ -136,8 +136,8 @@ The core grammar operates on reader trees, not raw text. Notation: `'x'` is an a
 ```text
 and      arena    as       break    cap      comptime const    continue else
 false    fn       for      if       import   in       inout    let      macro
-match    not      nursery  or       quote    return   sink     spawn    struct
-test     true     type     var      while    with
+match    not      or       quote    return   sink     struct   test     true
+type     var      while    with
 
 ```
 
@@ -194,8 +194,7 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr
           | 'while' expr BLOCK(stmt)
           | 'for' NAME 'in' expr BLOCK(stmt)
           | 'arena' NAME BLOCK(stmt)
-          | 'nursery' BLOCK(stmt)
-          | 'with' NAME ':' path ['<' {typearg} '>'] BLOCK(fn)
+          | 'with' NAME ':' path ['<' {typearg} '>'] (BLOCK(fn) | '=' expr)
           | 'comptime' BLOCK(stmt)
           | macrocall
           | expr
@@ -223,7 +222,7 @@ Precedence from loosest (1) to tightest (13):
 | 9 | `<<` `>>` | left |
 | 10 | `+` `-` | left |
 | 11 | `*` `/` `%` | left |
-| 12 | `-` `~` `&` `spawn` | prefix |
+| 12 | `-` `~` `&` | prefix |
 | 13 | `.name` `(args)` `[index]` `<types>` `?` | postfix |
 
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
@@ -244,7 +243,6 @@ quote     = 'quote' BLOCK(any)
 * **`else` attachment:** `else` is a separate `Group` immediately following a `Group` that ends in an `if` (including `let x = if ready:` or `return if ready:`). Inside brackets there is no following `Group`, so an `if` inside brackets cannot have an `else`.
 * **In-place mutation `[choice]`:** `&` marks in-place mutation at call sites (`parse_line(&cfg, line)`). For mutating methods (`self: inout Self`), `&` precedes the receiver (`&items.push(3)`). Because prefix `&` binds looser than postfix `.` and `()`, `&items.push(3)` parses as `(& (call (. items push) 3))`, which the typechecker recognizes as a mutating method call.
 * **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
-* **Concurrency `[choice]`:** `spawn f(x)` launches a task in the nearest enclosing `nursery:`.
 
 ### 2.6 Match
 
@@ -370,6 +368,8 @@ test "expires old sessions":
 
 A handler for a generic capability names its type arguments: `with s: Store<Int>:`.
 
+`with NAME: Cap = value` binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. The value may be a parameter, a bundle's member (`with clock: Clock = svc.clock`), or `Scope.default()` (section 2.9).
+
 #### Guarantees Provided
 
 * **Explicit effect boundaries:** Looking at a function signature tells you every external effect it can trigger.
@@ -467,7 +467,91 @@ For type-aware metaprogramming (serialization, reflection, lookup tables, static
 
 ---
 
-### 2.9 Grammar Errors
+### 2.9 Structured Concurrency (`cap Scope` and `Chan<T>`)
+
+Starting concurrent work is an effect like any other, so it is a capability. There is no `async`, no `await` and no keyword for tasks.
+
+#### Scopes and Tasks
+
+```water
+cap Scope:
+  fn spawn(task: fn())
+
+```
+
+`Scope.default()` is the system's handler. It is only allowed as the value of a `with`:
+
+```water
+fn fetch_all(urls: [Str], out: Chan<Str>):
+  with scope: Scope = Scope.default()
+  for url in urls:
+    scope.spawn(fn():
+      out.send(render(url))
+    )
+
+```
+
+* **Lifetime:** Leaving the block around the `with` waits until every task of the scope has finished, whether the block ends normally, through `return`, `break` or `continue`, or through `?`. A task never outlives its scope.
+* **Signatures:** A function that starts tasks in its caller's scope takes `scope: cap Scope`, which can be auto-threaded. A function that binds `Scope.default()` itself needs no parameter, because all of its tasks end before it returns.
+* **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. A channel is the one exception (below).
+* **Capabilities:** A function value cannot use capabilities from outside (section 2.7), so a task has no effects except on channels. It may bind handlers and a scope of its own.
+* **Results:** `spawn` returns `()`. Results travel through channels.
+* **Other handlers:** `Scope` can be handled like any capability. A handler whose `spawn` calls `task()` runs the tasks one after the other, which makes tests repeatable.
+
+#### Channels
+
+A `Chan<T>` is a bounded queue of values of type `T`:
+
+```water
+let ch = Chan.new<Int>(capacity: 8)
+
+```
+
+| Operation | Result | When it cannot go on at once |
+| --- | --- | --- |
+| `ch.send(val)` | `() \| ClosedErr` | waits while the buffer is full |
+| `ch.recv()` | `T \| ClosedErr` | waits while the buffer is empty |
+| `ch.try_send(val)` | `() \| FullErr \| ClosedErr` | returns `FullErr` |
+| `ch.try_recv()` | `T \| EmptyErr \| ClosedErr` | returns `EmptyErr` |
+| `ch.close()` | `()` | never waits |
+
+* **Capacity:** It must be at least 1; otherwise creating the channel stops the program. The type argument can be left out where the expected type gives it: `let ch: Chan<Int> = Chan.new(8)`.
+* **Order:** Values come out in the order in which they went in.
+* **Closing:** Closing again does nothing. After it, `send` and `try_send` return `ClosedErr`, also in tasks that are already waiting. `recv` and `try_recv` first hand out the values still in the buffer, then return `ClosedErr`.
+* **Ownership:** `send` takes its value like a `sink` parameter, and drops it if the channel is closed. `recv` gives the value to the receiver. `try_send` leaves the variable with the caller, so that it can be sent again after `FullErr`. `[choice]`
+* **Shared handles:** Water's variables are otherwise independent of each other, but a `Chan<T>` is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no `&`.
+* **Memory:** The channel is freed with its last handle, together with the values nobody received. Two channels that hold each other are never freed.
+* **Element types:** `T` cannot be `ClosedErr` or `EmptyErr`, or a union with one of them, because the result of `recv` would be ambiguous. Such an error can be sent inside a struct. Capabilities and arenas cannot be sent.
+
+#### Waiting and Cancellation
+
+Nothing cancels a task. A task that waits on a channel goes on when another task uses or closes that channel, and leaving a scope waits for it. So a scope that is left while one of its tasks waits on an open channel **never ends**. Close the channel on every way out:
+
+```water
+fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
+  let lines = Chan.new<Str>(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    produce(lines)
+  )
+  let first = lines.recv()
+  lines.close()  # `produce` may be waiting in `send`; it now gets ClosedErr
+  let line = first?
+  if line.len() == 0:
+    return EmptyErr(msg: "no text")
+  line
+
+```
+
+A task that fails an assertion or panics stops the whole program.
+
+#### Backends
+
+* **Native:** Each task is an operating system thread. A channel is a ring buffer with a mutex and two condition variables, `not_full` and `not_empty`.
+
+---
+
+### 2.10 Grammar Errors
 
 | Code | Meaning |
 | --- | --- |
@@ -530,6 +614,7 @@ Grammar test tree notation:
 | `(arm pattern [(when e)] body)` | Match arm |
 | `(is T)`, `(bind x T)`, `(alt 1 2)`, `_` | Patterns |
 | `(macrocall name (group ...) (block ...))` | Unexpanded macro call |
+| `(with NAME path value)` | `with` that binds an existing capability |
 | `(comptime (do s ...))` | Compile-time block |
 
 ---
@@ -542,11 +627,12 @@ Grammar test tree notation:
 4. Parameter modes follow the colon (`cfg: inout Config`).
 5. Mutating methods require `&` before the receiver (`&items.push(3)`).
 6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` free for macros.
-7. `spawn` launches tasks inside `nursery:`.
+7. Tasks are started with `scope.spawn(...)`, where `scope: Scope`. `with scope: Scope = Scope.default()` waits for them at the end of its block.
 8. Match arms use `pattern -> expr` or a block, and bare names are always type tests.
 9. Property tests use `test "name" (xs: [Int]):`.
 10. Scoped capabilities (`cap` + `with`) are parameters, never ambient dynamic scope, so every signature shows its effects. A call may leave out trailing capabilities, which are then found by lexical scope (2.7). Call sites therefore do not always show them.
 11. Bundle members are named by the capability's name in lower case (`HttpClient` is `svc.httpclient`).
 12. When a capability is threaded into a bundle parameter, an inner handler replaces that one member of an outer bundle.
+13. `try_send` leaves the variable with the caller; `send` takes it.
 
-**Not in the language:** string interpolation, multi-line strings, tuples, attributes, variadic macros, multi-shot continuations, and non-ASCII identifiers.
+**Not in the language:** string interpolation, multi-line strings, tuples, attributes, variadic macros, multi-shot continuations, task cancellation, unbuffered channels, and non-ASCII identifiers.
