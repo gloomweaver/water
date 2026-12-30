@@ -1,0 +1,67 @@
+# `fs.map`: a file as a part of the memory
+import std.bytes as bytes
+import std.path as path
+import std.test as test
+
+fn lines(name: Str, fs: cap Fs) -> Int | FsError:
+  arena scratch:
+    fs.map(name, in: scratch)?.split("\n").len()
+
+fn first(name: Str, fs: cap Fs) -> Str | FsError:
+  # What leaves the arena is a copy.
+  var out = ""
+  arena scratch:
+    let text = fs.map(name, in: scratch)?
+    out = str(text[0..min(5, text.len())])
+  out
+
+fn shown(r: Str | FsError) -> Str:
+  match r:
+    s: Str -> s
+    e: FsError -> "error"
+
+# Many at once, from several tasks
+fn many(name: Str, fs: cap Fs):
+  with scope: Scope = Scope.default()
+  for i in 0..8:
+    scope.spawn(fn():
+      for k in 0..50:
+        assert(shown(first(name, fs)) == "line "))
+
+fn main(io: cap Stdio, env: cap Env, fs: cap Fs, proc: cap Proc, rng: cap Rand) -> () | FsError | ProcError:
+  let args = env.args()
+  if args.len() == 2 and args[0] == "shorter":
+    io.print("before")
+    arena scratch:
+      let text = fs.map(args[1], in: scratch)?
+      fs.write(args[1], "x")?
+      io.print(str(bytes.count(text, 97)))
+    return ()
+  let dir = "/tmp/water-mapped-" + str(rng.bits())
+  path.make_dirs(dir)?
+  let big = path.join(dir, "big")
+  var data = ""
+  for i in 0..20_000:
+    data += "line {i} aaaa\n"
+  fs.write(big, data)?
+  io.print(str(lines(big, fs)?, first(big, fs)?))
+  arena scratch:
+    let a = fs.map(big, in: scratch)?
+    let b = fs.map(big, in: scratch)?
+    io.print(str(a == data, a == b, a.len() == data.len()))
+  many(big, fs)
+  # Nothing to map
+  let empty = path.join(dir, "empty")
+  fs.write(empty, "")?
+  io.print(str(lines(empty, fs)?, shown(first(dir + "/none", fs)), shown(first(dir, fs))))
+  # A limit holds
+  let some = fs.limit(read: "{dir}/e*")
+  io.print(shown(first(empty, some)) + "|" + shown(first(big, some)))
+  # The one for tests
+  let fake = test.MemFs.new()
+  fake.put("a", "one\ntwo")
+  io.print(str(lines("a", fake)?))
+  let o = proc.capture([env.program().expect("a path"), "shorter", big], "")?
+  io.print("{o.code} {o.out.trim()} {o.err.replace(dir, "").trim()}")
+  proc.run(["rm", "-r", dir])?
+  ()

@@ -52,6 +52,7 @@ Everything here can fail with an `FsError`, except `close`.
 | Function | Does |
 | --- | --- |
 | `read(path)`, `write(path, data)` | a whole file |
+| `map(path, in: arena)` | a whole file as a part of the memory, without a copy of it |
 | `open(path)`, `create(path)`, `append(path)` | give a `File` for the functions below |
 | `read_part(file, max)` | the next bytes. An empty text means the end |
 | `read_next(file, &text, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
@@ -65,6 +66,17 @@ Everything here can fail with an `FsError`, except `close`.
 ```water
 fn folders(path: Str, fs: cap Fs) -> [Str] | FsError:
   fs.entries(path)?.filter(e => e.is_dir).map(e => e.name)
+```
+
+`map` is quicker than `read` for a large file, because nothing is copied and the system only loads what the program looks at. The text stays until the
+arena ends, and without an arena `map` is an error (`E138`). If somebody changes the file in the meantime, the program sees the changes, and if somebody
+makes it shorter, looking at what is gone stops the program. Pipes and other things that are not ordinary files are read as with `read`.
+
+```water
+fn count(path: Str, fs: cap Fs) -> Int | FsError:
+  arena scratch:
+    let text = fs.map(path, in: scratch)?
+    text.split("\n", in: scratch).len()
 ```
 
 ## The rest of the system

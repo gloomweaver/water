@@ -7,6 +7,7 @@ fixes things.
 
 **New:**
 
+* `fs.map(path, in: arena)` makes a file a part of the memory until the arena ends, which is quicker than `read` for large files.
 * Floats and vectors of floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, which are one instruction each on most computers.
 * `Str` has `upper()`, for the letters A to Z.
 * `bytes.count` takes about a fifth fewer instructions.

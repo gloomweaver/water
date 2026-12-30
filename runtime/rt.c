@@ -46,7 +46,9 @@ typedef struct { char *p; int64_t n, cap; } List;
 // ---- memory: a bump arena, or malloc when no arena is selected
 
 typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
-typedef struct { Chunk *head; pthread_mutex_t lock; } Arena;
+// A file that is part of the memory until its arena ends
+typedef struct Mapping { struct Mapping *next, *all; char *p; size_t n; char *name; } Mapping;
+typedef struct { Chunk *head; pthread_mutex_t lock; Mapping *maps; } Arena;
 static __thread Arena *current;
 
 // One block of an arena that ended, so that an arena in a loop or a busy function does not ask the system each time.
@@ -104,7 +106,9 @@ Arena *rt_arena_new(void) {
   pthread_mutex_init(&a->lock, 0);
   return a;
 }
+static void unmap(Mapping *m);
 void rt_arena_free(Arena *a) {
+  if (a->maps) unmap(a->maps);
   for (Chunk *c = a->head; c;) {
     Chunk *n = c->next;
     if (c->size <= MAX_SPARE && (!spare || spare->size < c->size)) { free(spare); spare = c; } else free(c);
@@ -563,6 +567,40 @@ void rt_fs_read(Str *o, Str *path) {
   close(fd);
   if (!last_errno) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
   free(b);
+}
+// All files that are mapped at the moment, for the signal handler. `all` links them.
+static Mapping *_Atomic mapped; static pthread_mutex_t mapped_lock = PTHREAD_MUTEX_INITIALIZER;
+static void lost(int sig, siginfo_t *i, void *u) {
+  char *p = i->si_addr; (void)u;
+  for (Mapping *m = mapped; m; m = m->all) if (p >= m->p && p < m->p + m->n) {
+    if (!ftrylockfile(stdout)) fflush(stdout);  // what was printed before
+    static const char a[] = "panic: ", b[] = " became shorter while it was mapped\n";
+    ssize_t k = write(2, a, sizeof a - 1); k = write(2, m->name, strlen(m->name)); k = write(2, b, sizeof b - 1); (void)k;
+    _exit(101);
+  }
+  signal(sig, SIG_DFL);  // something else, which happens again now
+}
+static void unmap(Mapping *m) {
+  pthread_mutex_lock(&mapped_lock);
+  for (Mapping *k = m; k; k = k->next) for (Mapping *_Atomic *q = &mapped; *q; q = (Mapping *_Atomic *)&(*q)->all) if (*q == k) { *q = k->all; break; }
+  pthread_mutex_unlock(&mapped_lock);
+  while (m) { Mapping *n = m->next; munmap(m->p, m->n); free(m->name); free(m); m = n; }
+}
+void rt_fs_map(Str *o, Str *path) {
+  *o = (Str){"", 0, 0};
+  struct stat st; int fd = current ? at_open(path, O_RDONLY) : -1;
+  if (current && fd < 0) return;
+  if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size <= 0) { if (fd >= 0) close(fd); rt_fs_read(o, path); return; }
+  void *p = mmap(0, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0); close(fd);
+  if (p == MAP_FAILED) { rt_fs_read(o, path); return; }
+  Mapping *m = calloc(1, sizeof *m); if (!m) die_oom();
+  m->p = p; m->n = st.st_size; m->name = cstr(path);
+  pthread_mutex_lock(&mapped_lock);
+  static int ready; if (!ready) { ready = 1; struct sigaction s = {0}; s.sa_sigaction = lost; s.sa_flags = SA_SIGINFO; sigemptyset(&s.sa_mask); sigaction(SIGBUS, &s, 0); }
+  m->all = mapped; mapped = m;
+  pthread_mutex_unlock(&mapped_lock);
+  pthread_mutex_lock(&current->lock); m->next = current->maps; current->maps = m; pthread_mutex_unlock(&current->lock);
+  *o = (Str){p, st.st_size, 0};
 }
 void rt_fs_write(Str *path, Str *data) {
   int fd = at_open(path, O_WRONLY | O_CREAT | O_TRUNC); if (fd < 0) return;
