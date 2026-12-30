@@ -73,8 +73,20 @@ class Adapter {
       const body = { exceptionId: 'panic', description: why, breakMode: 'always' }
       return this.heard.fire({ type: 'response', seq: 0, request_seq: message.seq, command: message.command, success: true, body })
     }
-    if (message.command === 'pause') this.pausing = true
+    if (message.command === 'pause') this.pause(message.arguments)
+    else if (/^(continue|next|step|disconnect|terminate)/.test(message.command)) this.pausing = false
     this.write(message)
+  }
+
+  // LLDB forgets a pause that comes while the program is only about to go on, for example just after attaching.
+  async pause(args) {
+    this.pausing = true
+    for (let i = 0; i < 10; i++) {
+      await new Promise(done => setTimeout(done, 300))
+      if (!this.pausing || this.ended) return
+      await this.ask('pause', args)
+    }
+    this.pausing = false
   }
 
   fromLldb(message) {
@@ -90,8 +102,8 @@ class Adapter {
     // LLDB would restart the old program. Without its help, VS Code starts anew, which builds.
     const able = message.command === 'initialize' ? message.body : message.event === 'capabilities' ? message.body.capabilities : undefined
     if (able) Object.assign(able, { exceptionBreakpointFilters: [], supportsRestartRequest: false })
-    // The console repeats what `stopped` asks for.
-    if (message.event === 'output' && message.body.output.startsWith(MARK)) return
+    // The console repeats what `stopped` asks for, and older versions repeat the question too, also in the answer.
+    if (message.event === 'output' && message.body.output.includes(MARK)) return
     // LLDB offers assembly as a source, and files of the C library that are not on this computer.
     if (message.type === 'response' && message.command === 'stackTrace') for (const f of message.body?.stackFrames || []) if (f.source && !this.here(f.source)) delete f.source
     // The program may have ended since the question.
@@ -117,7 +129,7 @@ class Adapter {
       const frame = top?.stackFrames[0]
       if (/^rt_fail\b/.test(frame?.name)) {
         const answer = await this.ask('evaluate', { expression: `\`script print("${MARK}" + water_lldb.why)`, frameId: frame.id, context: 'repl' })
-        const why = answer?.result.replace(MARK, '').trim() || 'panic'
+        const why = answer?.result.split(MARK).pop().trim() || 'panic'
         this.panics.set(threadId, why)
         message.body = { ...message.body, reason: 'exception', description: 'Panic', text: why }
       }
