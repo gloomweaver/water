@@ -8,6 +8,8 @@ cargo build --release
 target/release/water run examples/config.water app.conf
 ```
 
+**Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
+
 Building programs needs `qbe` and a C compiler on the PATH. Developed on Ubuntu 26.04, arm64.
 
 | Command | Does |
@@ -42,7 +44,7 @@ bundles and auto-threading, tasks with
 - C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water
   functions as callbacks, struct fields and global variables do not work.
 - Every capability call goes through a table of function pointers.
-- Integer overflow wraps.
+- Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
 - Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
 - `water fmt` rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
   blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.

@@ -1657,13 +1657,7 @@ impl Gen {
         let signed = matches!(t, T::Int(_, true));
         if t.int() && matches!(o, "/" | "%") {
             let (ok, bad) = (self.label(), self.label());
-            self.jnz(&y.r.clone(), &ok, &bad);
-            // jnz looks at 32 bits, so the zero test needs all 64.
-            let c = self.tmp();
-            let f = self.fx();
-            let cut = f.body.trim_end().rfind('\n').unwrap() + 1;
-            f.body.truncate(cut);
-            o!(self, "{c} =w cnel {}, 0", y.r);
+            let c = self.op('w', format!("cnel {}, 0", y.r));
             self.jnz(&c, &ok, &bad);
             self.place_label(&bad);
             let at = self.at(pos);
@@ -1671,12 +1665,22 @@ impl Gen {
             o!(self, "hlt");
             self.place_label(&ok);
         }
+        let mut y = y;
+        let mut minus = None;
+        if signed && matches!(o, "/" | "%") && y.r.parse::<i64>().map_or(true, |n| n == -1) {
+            // Some processors trap when they divide the smallest integer by -1. Divide by 1 and negate instead.
+            let c = self.op('l', format!("ceql {}, -1", y.r));
+            let two = self.op('l', format!("shl {c}, 1"));
+            y.r = self.op('l', format!("add {}, {two}", y.r));
+            if o == "/" { minus = Some(self.op('l', format!("neg {c}"))); }
+        }
         let op = match o {
             "+" => "add", "-" => "sub", "*" => "mul", "/" => if signed || t.float() { "div" } else { "udiv" }, "%" => if signed { "rem" } else { "urem" },
             "&" => "and", "|" => "or", "^" => "xor", "<<" => "shl", ">>" => if signed { "sar" } else { "shr" },
             _ => unreachable!(),
         };
-        let r = self.op(t.class(), format!("{op} {}, {}", x.r, y.r));
+        let mut r = self.op(t.class(), format!("{op} {}, {}", x.r, y.r));
+        if let Some(m) = minus { let f = self.op('l', format!("xor {r}, {m}")); r = self.op('l', format!("sub {f}, {m}")); }
         let r = self.wrap(&t, r);
         Ok(self.val(t, r, 0))
     }

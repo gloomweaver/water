@@ -289,8 +289,9 @@ pub fn format(name: &str, text: &str) -> Result<String, String> {
 
 /// FNV-1a.
 fn fnv(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)) }
-fn cache() -> Result<PathBuf, String> {
-    let d = env::var("XDG_CACHE_HOME").map(PathBuf::from).or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or(env::temp_dir()).join("water");
+/// Where the compiler keeps programs that it runs. Nobody else may write there.
+pub fn cache() -> Result<PathBuf, String> {
+    let d = env::var("XDG_CACHE_HOME").map(PathBuf::from).or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".cache"))).map_err(|_| "set HOME or XDG_CACHE_HOME; the compiler runs programs from its cache, so it does not use a shared folder")?.join("water");
     fs::create_dir_all(&d).map_err(|e| e.to_string())?;
     Ok(d)
 }
@@ -298,7 +299,8 @@ fn cache() -> Result<PathBuf, String> {
 fn prune(dir: &Path) {
     for f in fs::read_dir(dir).into_iter().flatten().flatten() {
         let old = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86400)));
-        if old && f.file_name().to_string_lossy().starts_with("ct-") { let _ = fs::remove_file(f.path()); }
+        let name = f.file_name().to_string_lossy().to_string();
+        if old && (name.starts_with("ct-") || name.starts_with("run-")) { let _ = fs::remove_file(f.path()); }
     }
 }
 

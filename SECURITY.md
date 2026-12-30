@@ -1,0 +1,60 @@
+# Security
+
+**Nothing in Water has been audited.** No outside person has reviewed the compiler, the runtime or the library. Do not use
+Water 0.1 where a mistake in it would hurt someone.
+
+This page says what Water tries to protect, how well each part has been tested, and what it does not protect at all.
+
+## What is tested, and what is experimental
+
+"Tested" means that the test suite and random testing cover it, with a checker for memory errors where that applies. It does
+not mean that somebody tried to break it.
+
+| Part | State |
+| --- | --- |
+| Reader and grammar | Tested. A second implementation, `tests/syntax/check.py`, agrees with it on damaged inputs. |
+| Memory: arenas, freeing, moves, bounds checks | Tested with generated programs under AddressSanitizer. |
+| Capability checks | Tested with cases that must be rejected. The rules are not proven. |
+| Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
+| `std.json`, `std.cli` | Experimental. Tested with fixed cases. |
+| Macros and `comptime` | Experimental, and **not a sandbox**. See below. |
+| C interop | Experimental, and unsafe by nature. See below. |
+
+## What Water protects
+
+- **Memory:** Code without `cap Ffi` cannot read or write outside its own values, use freed memory, or use a value from an
+  arena after the arena ended. Indexes are checked at run time, also with `--release`. A bug in the compiler can break this.
+- **Side effects:** A function can only use files, the environment, the clock or C code if it receives the capability.
+  Nothing in the library goes around this. A module that you import cannot do any of it with functions that you do not hand
+  a capability. The limits are in the next section.
+
+## What Water does not protect
+
+- **Building runs code.** Macros that compute and `comptime` run as separate native processes with **all your rights**. The
+  language gives them no capabilities, and a time limit stops them, but the operating system does not confine them. A bug in
+  the compiler is enough to get out. This holds for `water check`, too. Do not build or check code that you do not trust,
+  except in a container or a virtual machine. `water fmt` runs nothing.
+- **`cap Ffi` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi`
+  holds every other capability. Water checks the types of a call against the C header, but not lengths, lifetimes, or
+  whether the library may be called from several threads.
+- **`cap Fs` is all files.** It is not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
+  and note that the check and the use of a path are two steps.
+- **Resource use.** Nothing limits memory, threads or time. Every `scope.spawn` starts a thread. Deep recursion ends the
+  program with a segmentation fault. A task that waits forever keeps its scope waiting forever.
+- **Integer overflow** wraps silently. Check sizes and amounts that come from outside.
+- **Secrets.** Freed memory is not cleared, and comparing strings takes longer the more of them is equal. Do not compare
+  passwords or keys with `==`.
+
+## Cryptography and TLS
+
+Water has none of its own. Use OpenSSL or BoringSSL through `#import`, with the limits of `cap Ffi`
+above. `std.net` and `std.http`, when they exist, will not encrypt anything.
+
+## The compiler's own files
+
+The compiler runs `qbe` and `cc` (or `$CC`) from your `PATH`. It keeps compiled macros in `$XDG_CACHE_HOME/water` or
+`~/.cache/water` and runs them from there, so nobody else may be able to write to that folder.
+
+## Reporting a problem
+
+There is no private address for reports, and only the latest commit is maintained.

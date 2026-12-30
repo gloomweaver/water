@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::time::Duration;
-use water::driver::{build, compile, format, Mode, LIMIT};
+use water::driver::{build, cache, compile, format, Mode, LIMIT};
 
 const USAGE: &str = "usage: water <command> [options] file.water
 
@@ -46,7 +46,7 @@ fn main() {
             build(&ir, &out, &flags).unwrap_or_else(|e| fail(e));
         }
         _ => {
-            let exe = std::env::temp_dir().join(format!("water-run-{}", std::process::id()));
+            let exe = cache().unwrap_or_else(|e| fail(e)).join(format!("run-{}", std::process::id()));
             build(&ir, &exe, &flags).unwrap_or_else(|e| fail(e));
             let st = Command::new(&exe).args(a.iter().skip(2)).status();
             let _ = std::fs::remove_file(&exe);
