@@ -379,7 +379,7 @@ class P:
         if w == "error" and self.kind("id", 1) and len(self.n) > 1: w = "error item"
         if w in ("struct", "error item"):
             self.p += 1; nm = self.name(); g = self.generics()
-            r = S(w.split()[0], nm, g, None if w != "struct" and not self.peek() else self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).member() for i, x in enumerate(gs))))
+            r = S(w.split()[0], nm, g, None if w != "struct" and not self.peek() else self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).member(w != "struct") for i, x in enumerate(gs))))
             self.done(); return r
         if w == "cap":
             self.p += 1; nm = self.name(); g = self.generics()
@@ -418,9 +418,15 @@ class P:
     def handler_fn(self):
         if not self.eat("fn"): self.fail("G007")
         return self.fn()
-    def member(self):
+    def member(self, fails=False):
         if self.is_("@"): return self.attribute()
         if self.eat("fn"): return self.fn()
+        if fails and self.kind("id") and (len(self.n) == 1 or self.kind("block", 1)):
+            nm = self.name(); fs = []
+            if self.peek(): fs = [self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).field() for i, x in enumerate(gs)))]
+            self.done(); return S("case", nm, *fs)
+        return self.field()
+    def field(self):
         if self.kind("id") and self.peek().text in RESERVED: self.fail("G011")
         if not (self.kind("id") and self.is_(":", 1)): self.fail("G007")
         nm = self.name(); self.p += 1; t = self.type()
@@ -473,6 +479,7 @@ class P:
         if n[0].kind != "id" or n[0].text in RESERVED: return False
         if n[-1].kind == "text" and n[0].text != "text": return len(n) == 2 or len(n) == 3 and n[1].kind == "parens"
         if n[-1].kind != "block": return False
+        if any(x.kind == "id" and x.text == "else" for x in (n[-2:-1] if n[-2].kind != "parens" else n[-3:-2])) and len(n) > 2: return False
         # A call of a method or of an element, with a block as its last argument
         if len(n) > 2 and n[-2].kind == "parens" and (n[1].kind in ("brackets", "angles") or n[1].text == "."): return False
         k = 1                      # skip a place; an assignment is not a macro call
@@ -487,14 +494,7 @@ class P:
         if self.macro_shaped(): return self.macrocall()
         t = self.peek(); w = t.text if t.kind == "id" else None
         if w in ("let", "var"):
-            self.p += 1; d = self.decl(); e = None
-            if self.eat("else"):
-                nm = None
-                if self.kind("parens"):
-                    if len(self.peek().kids) != 1: self.fail("G007")
-                    nm = self.sub(self.take().kids[0], P.name)
-                e = S("else", nm, self.body())
-            r = S(w, *d, e)
+            self.p += 1; d = self.decl(); r = S(w, *d, self.otherwise())
         elif w in ("return", "break", "continue"):
             self.p += 1; n = self.n
             value = w == "return" and self.peek() and not (self.is_("if") and n[-1].kind != "block" and not any(x.kind == "id" and x.text == "then" for x in n))
@@ -523,7 +523,15 @@ class P:
             if self.kind("op") and self.peek().text in ASSIGN:
                 if not self.place(self.n[b:self.p]): self.fail("G013", t.pos)
                 r = S(self.take().text, r, self.expr())
+            elif self.is_("else"): r = S("let", "_", None, r, self.otherwise())
         self.done(); return r
+    def otherwise(self):
+        if not self.eat("else"): return None
+        nm = None
+        if self.kind("parens"):
+            if len(self.peek().kids) != 1: self.fail("G007")
+            nm = self.sub(self.take().kids[0], P.name)
+        return S("else", nm, self.body())
     def place(self, ns):
         if ns[0].kind != "id" or ns[0].text in RESERVED: return False
         k = 1

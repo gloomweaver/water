@@ -286,6 +286,8 @@ fn is_macro_shaped(ns: [Node]) -> Bool:
   if ns[last].kind == reader.TEXT and ns[0].text != "text":
     return last == 1 or last == 2 and ns[1].kind == reader.PARENS
   return false if ns[last].kind != reader.BLOCK
+  # `send(x) else(err):`
+  return false if last > 1 and (is_else(ns[last - 1]) or last > 2 and is_else(ns[last - 2]) and ns[last - 1].kind == reader.PARENS)
   if last > 1 and ns[last - 1].kind == reader.PARENS and (ns[1].is_op(".") or ns[1].kind == reader.BRACKETS or ns[1].kind == reader.ANGLES):
     return false
   var k = 1
@@ -297,6 +299,9 @@ fn is_macro_shaped(ns: [Node]) -> Bool:
     else:
       return not is_assignment(ns[k])
   true
+
+fn is_else(n: Node) -> Bool:
+  n.kind == reader.ID and n.text == "else"
 
 # Whether an item declares an error type. The word is not reserved, so `log.error(...)` and the like still work.
 fn is_error(ns: [Node]) -> Bool:
@@ -668,20 +673,32 @@ struct Parser:
     block(gs, &at)?
     let inner = gs[at.i].kids[at.p - 1].kids
     var ms = []
-    self.members!(inner, &ms)?
+    self.members!(inner, fails, &ms)?
     ast.StructDecl(name: n, generics: g, members: ms, fails: fails)
-  fn members(self: inout Self, gs: [Node], into: inout [ast.Field | Fun | ast.Attribute], out: cap Expansion) -> () | Error:
+  fn members(self: inout Self, gs: [Node], fails: Bool, into: inout [ast.Field | Fun | ast.Attribute | ast.Case], out: cap Expansion) -> () | Error:
     for i in 0..gs.len():
       var q = at_group(gs, i)
       if gs[i].kids[0].is_op("@"):
         let a = attribute(gs, i)?
         if self.expands:
-          self.members!(self.expand_attribute!(gs, i)?, &into)?
+          self.members!(self.expand_attribute!(gs, i)?, fails, &into)?
           self.depth -= 1
           return ()
         into.push!(a)
       else if eat(gs, &q, "fn"):
         into.push!(self.fun!(gs, &q)?)
+      else if fails and is_kind(gs, q, reader.ID) and (gs[i].kids.len() == 1 or kind_at(gs, q, 1, reader.BLOCK)):
+        # One error of a group, such as `Denied` or `Other:` with fields of its own
+        let n = name(gs, &q)?
+        var fs = []
+        if more(q):
+          block(gs, &q)?
+          let own = gs[i].kids[1].kids
+          for k in 0..own.len():
+            var f = at_group(own, k)
+            fs.push!(self.field!(own, &f)?)
+        done(gs, q)?
+        into.push!(ast.Case(name: n, fields: fs))
       else:
         into.push!(self.field!(gs, &q)?)
 
@@ -733,7 +750,11 @@ struct Parser:
     ast.Let(changes: changes, name: n, ty: t, value: self.expr!(gs, &at, 0)?)
   # The same, perhaps with `else(err): ...`
   fn decl_else(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
-    var d = self.decl!(gs, &at, changes)?
+    let d = self.decl!(gs, &at, changes)?
+    self.otherwise!(gs, &at, d)
+  # `else:` or `else(err):` after a value that may be a failure
+  fn otherwise(self: inout Self, gs: [Node], at: inout At, let_: ast.Let, out: cap Expansion) -> ast.Let | Error:
+    var d = let_
     let pos = here(gs, at)
     return d if not eat(gs, &at, "else")
     var why: Name? = None
@@ -867,6 +888,9 @@ struct Parser:
           let op = ns[at.p].text
           at.p += 1
           ast.Assign(op: op, target: e, value: self.expr!(gs, &at, 0)?)
+        else if more(at) and is_at(gs, at, 0, "else"):
+          # The value itself is not needed.
+          self.otherwise!(gs, &at, ast.Let(changes: false, name: Name(s: "_", mark: 0, pos: t.pos), ty: None, value: e))?
         else:
           e
     )

@@ -190,8 +190,10 @@ generics  = '<' NAME {NAME} '>'
 param     = 'self' | NAME ':' [mode] type
 mode      = 'let' | 'inout' | 'sink'
 struct    = 'struct' NAME [generics] BLOCK(member)
-error     = 'error' NAME [generics] [BLOCK(member)]
-member    = NAME ':' type ['=' expr] | fn | attribute
+error     = 'error' NAME [generics] [BLOCK(member | case)]
+case      = NAME [BLOCK(field)]
+member    = field | fn | attribute
+field     = NAME ':' type ['=' expr]
 capdecl   = 'cap' NAME [generics] BLOCK(capsig)
 capbundle = 'cap' NAME '=' path {'+' path}
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
@@ -208,6 +210,7 @@ path      = NAME {'.' NAME}
 * Bare `self` desugars to `self: Self`. Mutating or consuming receivers are written `self: inout Self` and `self: sink Self`.
 * A `test` with parameters is a property test; the runner generates arguments and shrinks failures. `[choice]`
 * An `error` is a struct that `?`, `??` and `else` treat as a failure (2.6). Without a `Block` it has no fields, and its name alone is its value: `return NotFound`.
+* An `error` with a `case` is a group of errors (2.6).
 * An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
 ### 2.3 Types
@@ -237,7 +240,7 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | 'with' NAME ':' path ['<' {typearg} '>'] (BLOCK(fn) | '=' expr)
           | 'comptime' BLOCK(stmt)
           | macrocall
-          | expr
+          | expr ['else' ['(' NAME ')'] BLOCK(stmt)]
 assignop  = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>='
 place     = NAME | place '.' NAME | place '[' expr ']'
 
@@ -426,6 +429,36 @@ fn load(path: Str, fs: cap Fs) -> Config | NotFound | BadLine:
 * **`else(err)`:** `err` exists only in the `Block`. Its type is the union of all failures, or the single one there is. If that is only `None`, naming it is an error (`E127`).
 * A failure that was allocated in an arena is copied out when `?` returns it, and before the `Block` of an `else(err)` runs.
 * `x.value_or(b)`, `x.has_value()` and `x.expect(msg)` divide a union in the same way.
+
+The same `else` can follow an expression on its own, if its value is not needed: `log.write(line) else(err):`.
+
+#### Groups of Errors
+
+```water
+error FsError:
+  path: Str       # every member has this
+  Denied
+  NotFound
+  Other:
+    msg: Str      # only this one has it
+
+fn load(path: Str) -> Str | FsError:
+  return FsError.Denied(path: path) if path.starts_with("/etc")
+  read(path)?
+
+fn title(path: Str) -> Str | FsError:
+  match load(path):
+    text: Str -> text
+    FsError.NotFound -> "untitled"
+    e: FsError -> e
+
+```
+
+* **Members:** A line with a type is a field that all members have. A bare name, or a name with a `Block` of fields, is a member. Each member is an error type of its own with the shared fields first, and is always written with the name of the group.
+* **The group** is the union of its members. So `?`, `else`, `is` and `match` work on it as on any union, and a function can promise less with `-> Str | FsError.NotFound`. There is no value that is only an `FsError`.
+* **Shared fields** can be used without knowing the member: `e.path`. This works for every union whose members are structs that have a field with the same name and type at the same place.
+* A member with a single field can be made without its name: `MailError.Transport(err)`.
+* A group has no type parameters and no functions, and its members are not groups.
 
 `x is T` tests whether a union holds a `T`, which may itself be a union: `result is NotFound | BadLine`. A test that is always true (`E102`) or never true (`E100`) is an error. Where the answer is known, a variable has the type that was found:
 
