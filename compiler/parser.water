@@ -20,7 +20,7 @@ struct Macro:
   many: Bool = false  # `..rest` takes all further arguments
   pos: Pos
   module: Int
-  template: Node | None
+  template: Node?
 
 # What parsing needs from outside. A mark belongs to one expansion in the whole program.
 cap Expansion:
@@ -42,9 +42,9 @@ fn no_call(e: Expr, pos: Pos) -> () | Error:
   match e.kind:
     t: ast.Try -> no_call(t.of[0], pos)
     c: ast.Call:
-      match c.of[0].kind:
-        m: ast.Member -> reader.fail("G014", pos, "a call that changes its receiver is written `x.{m.name}!(...)`; `water fmt` rewrites the old form")
-        _ -> ()
+      let m = c.of[0].kind
+      if m is ast.Member:
+        return reader.fail("G014", pos, "a call that changes its receiver is written `x.{m.name}!(...)`; `water fmt` rewrites the old form")
     _ -> ()
 
 # `Ast.expand`: the tree with all macro calls expanded, from the outside in. `depth` counts the expansions around it.
@@ -285,7 +285,7 @@ fn generics(gs: [Node], at: inout At) -> [Name] | Error:
   out
 
 # `as name`, or nothing
-fn alias_name(gs: [Node], at: inout At, into: inout Name | None) -> () | Error:
+fn alias_name(gs: [Node], at: inout At, into: inout Name?) -> () | Error:
   if eat(gs, &at, "as"):
     into = name(gs, &at)?
   ()
@@ -343,7 +343,7 @@ struct HoleAt:
   many: Bool  # `$..`
 
 # For a `$` at `i`. The name or the parentheses are the last of the nodes it takes.
-fn hole_at(ns: [Node], i: Int) -> HoleAt | None:
+fn hole_at(ns: [Node], i: Int) -> HoleAt?:
   let many = i + 1 < ns.len() and ns[i + 1].is_op("..")
   let k = i + (if many then 2 else 1)
   if k >= ns.len() or ns[k].kind != reader.ID and ns[k].kind != reader.PARENS:
@@ -471,7 +471,7 @@ struct Parser:
 
   # Expands the macro call at the cursor, if there is one, to statements: `name(args)`, `name: block`, `name(args): block` and the
   # same with raw text.
-  fn macro_value(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | None | Error:
+  fn macro_value(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr? | Error:
     if not is_kind(gs, at, reader.ID):
       return None
     let n = gs[at.i].kids[at.p]
@@ -641,7 +641,7 @@ struct Parser:
         return wrong(gs, at, "G007", "expected a header name in quotes")
       let path = gs[at.i].kids[1].text
       at.p += 1
-      var alias: Name | None = None
+      var alias: Name? = None
       alias_name(gs, &at, &alias)?
       done(gs, at)?
       return Item(kind: ast.Import(pos: t.pos, path: path, alias: alias, c: true))
@@ -659,7 +659,7 @@ struct Parser:
     let it = Item(kind: match t.text:
       "import":
         let path = dotted(gs, &at)?.s
-        var alias: Name | None = None
+        var alias: Name? = None
         alias_name(gs, &at, &alias)?
         ast.Import(pos: t.pos, path: path, alias: alias, c: false)
       "struct" -> self.struct_decl!(gs, &at, false)?
@@ -732,7 +732,7 @@ struct Parser:
     let n = name(gs, &at)?
     at.p += 1
     let t = self.ty!(gs, &at)?
-    let default: Expr | None = if eat(gs, &at, "=") then self.expr!(gs, &at, 0)? else None
+    let default: Expr? = if eat(gs, &at, "=") then self.expr!(gs, &at, 0)? else None
     done(gs, at)?
     ast.Field(name: n, ty: t, default: default)
 
@@ -771,7 +771,7 @@ struct Parser:
   # `name: Type = value`
   fn decl(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
     let n = name(gs, &at)?
-    var t: Ty | None = if eat(gs, &at, ":") then self.ty!(gs, &at)? else None
+    var t: Ty? = if eat(gs, &at, ":") then self.ty!(gs, &at)? else None
     if not eat(gs, &at, "="):
       return wrong(gs, at, "G002", "expected `=` and a value")
     ast.Let(changes: changes, name: n, ty: t, value: self.expr!(gs, &at, 0)?)
@@ -781,7 +781,7 @@ struct Parser:
     let pos = here(gs, at)
     if not eat(gs, &at, "else"):
       return d
-    var why: Name | None = None
+    var why: Name? = None
     if is_kind(gs, at, reader.PARENS):
       let inner = gs[at.i].kids[at.p].kids
       if inner.len() != 1:
@@ -890,7 +890,7 @@ struct Parser:
     let s = Stmt(pos: t.pos, kind: match (if t.kind == reader.ID then t.text else ""):
       "let" | "var" -> self.decl_else!(gs, &at, t.text == "var")?
       "return":
-        let value: Expr | None = if more(at) then self.expr!(gs, &at, 0)? else None
+        let value: Expr? = if more(at) then self.expr!(gs, &at, 0)? else None
         ast.Return(value: value)
       "break" -> ast.Jump(out: true)
       "continue" -> ast.Jump(out: false)
@@ -963,7 +963,7 @@ struct Parser:
     e
 
   # The names in `x => value` and `(x, y) => value`, or None if this is neither
-  fn short_params(self, gs: [Node], at: inout At) -> [ast.Param] | None | Error:
+  fn short_params(self, gs: [Node], at: inout At) -> [ast.Param]? | Error:
     if not (is_at(gs, at, 1, "=>") and (is_kind(gs, at, reader.ID) or is_kind(gs, at, reader.PARENS))):
       return None
     var ps: [ast.Param] = []
@@ -1174,20 +1174,18 @@ struct Parser:
         self.holes!(ns[i].kids, &into)?
         i += 1
         continue
-      match hole_at(ns, i):
-        None:
-          return reader.fail("G009", ns[i].pos, "write `$name`, `$(expression)` or `$..list`")
-        h: HoleAt:
-          let v = ns[i + h.used - 1]
-          if v.kind == reader.ID:
-            if is_reserved(v.text):
-              return reader.fail("G011", v.pos, "`" + v.text + "` is a reserved word")
-            into.push!(ast.Hole(many: h.many, value: Expr(pos: v.pos, kind: Name(s: v.text, mark: v.mark, pos: v.pos))))
-          else:
-            if v.kids.len() != 1:
-              return reader.fail("G002", v.pos, "`$(...)` takes one expression")
-            into.push!(ast.Hole(many: h.many, value: self.expr_of!(v.kids, 0)?))
-          i += h.used
+      let h = hole_at(ns, i) else:
+        return reader.fail("G009", ns[i].pos, "write `$name`, `$(expression)` or `$..list`")
+      let v = ns[i + h.used - 1]
+      if v.kind == reader.ID:
+        if is_reserved(v.text):
+          return reader.fail("G011", v.pos, "`" + v.text + "` is a reserved word")
+        into.push!(ast.Hole(many: h.many, value: Expr(pos: v.pos, kind: Name(s: v.text, mark: v.mark, pos: v.pos))))
+      else:
+        if v.kids.len() != 1:
+          return reader.fail("G002", v.pos, "`$(...)` takes one expression")
+        into.push!(ast.Hole(many: h.many, value: self.expr_of!(v.kids, 0)?))
+      i += h.used
     ()
 
   # After `if`. An `else` in the next group belongs to it, and moves the cursor there.
@@ -1237,7 +1235,7 @@ struct Parser:
     if arrow <= last:
       head.end = arrow
     let pat = self.pattern!(gs, &head)?
-    let guard: Expr | None = if eat(gs, &head, "if") then self.expr!(gs, &head, 0)? else None
+    let guard: Expr? = if eat(gs, &head, "if") then self.expr!(gs, &head, 0)? else None
     done(gs, head)?
     if arrow <= last:
       at.p = arrow + 1
@@ -1255,11 +1253,9 @@ struct Parser:
     if has_literal(gs, at):
       var ls: [Expr] = []
       while true:
-        match value(gs, &at):
-          None:
-            return wrong(gs, at, "G004", "expected a literal or a constant")
-          l: Expr:
-            ls.push!(l)
+        let l = value(gs, &at) else:
+          return wrong(gs, at, "G004", "expected a literal or a constant")
+        ls.push!(l)
         if not eat(gs, &at, "|"):
           return ast.Pat(kind: ast.Lits(items: ls))
     if is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":"):
@@ -1330,24 +1326,21 @@ fn literal(t: Node, sign: Str) -> Expr:
 fn has_literal(gs: [Node], from: At) -> Bool:
   var at = from
   while true:
-    match value(gs, &at):
-      None:
-        return false
-      e: Expr:
-        match e.kind:
-          Name -> ()
-          _:
-            return true
+    let e = value(gs, &at) else:
+      return false
+    match e.kind:
+      Name -> ()
+      _:
+        return true
     if not eat(gs, &at, "|"):
       return false
   false
 
 # A literal or the name of a constant
-fn value(gs: [Node], at: inout At) -> Expr | None:
-  match lit(gs, &at):
-    e: Expr:
-      return e
-    None -> ()
+fn value(gs: [Node], at: inout At) -> Expr?:
+  let e = lit(gs, &at)
+  if e is Expr:
+    return e
   if not is_kind(gs, at, reader.ID) or is_reserved(gs[at.i].kids[at.p].text):
     return None
   match dotted(gs, &at):
@@ -1355,7 +1348,7 @@ fn value(gs: [Node], at: inout At) -> Expr | None:
     Error -> None
 
 # A literal in a pattern
-fn lit(gs: [Node], at: inout At) -> Expr | None:
+fn lit(gs: [Node], at: inout At) -> Expr?:
   if not more(at):
     return None
   let t = gs[at.i].kids[at.p]

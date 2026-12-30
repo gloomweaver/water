@@ -51,7 +51,7 @@ struct Rule:
 type Rules = Map<Str, Rule>
 
 # What the arguments of `@fmt` say, or None if they are wrong
-fn rule(args: [reader.Node]) -> Rule | None:
+fn rule(args: [reader.Node]) -> Rule?:
   if args.len() != 1:
     return None
   let ks = args[0].kids
@@ -74,7 +74,7 @@ fn rules(gs: [reader.Node], into: inout Rules):
     let ks = gs[i].kids
     if ks[0].is_op("@"):
       if ks.len() == 3 and is_rule(gs, i):
-        found = rule(ks[2].kids).value_or(found)
+        found = rule(ks[2].kids) ?? found
       continue
     if (found.raw or found.align != "") and ks.len() > 1:
       into.set!(ks[1].text, found)
@@ -90,9 +90,9 @@ fn blocks(n: reader.Node, all: Rules, into: inout Rules):
       # As a value, the macro stands right before its arguments and its block.
       let at = last - if n.kids[last - 1].kind == reader.PARENS then 2 else 1
       name = if at > 0 and n.kids[at].kind == reader.ID and not n.kids[at - 1].is_op(".") then n.kids[at].text else ""
-    match all.get(name):
-      r: Rule -> into.set!(place(n.kids[last].pos.line, n.kids[last].pos.col), r)
-      None -> ()
+    let r = all.get(name)
+    if r is Rule:
+      into.set!(place(n.kids[last].pos.line, n.kids[last].pos.col), r)
   for k in n.kids:
     blocks(k, all, &into)
 
@@ -112,11 +112,9 @@ fn format(source: Str, others: Rules) -> Str | Error:
   if o.text != "":
     o.text += "\n"
   # The formatter must never change what a program means.
-  match reader.read_events(o.text, 0):
-    now: reader.Reading:
-      if now.top.show() == was.top.show() and comments(now) == comments(was):
-        return o.text
-    Error -> ()
+  let now = reader.read_events(o.text, 0)
+  if now is reader.Reading and now.top.show() == was.top.show() and comments(now) == comments(was):
+    return o.text
   reader.fail("F001", Pos(file: 0, line: 1, col: 1), "the formatter would change what this file means, so it left the file alone; please report this")
 
 # Rewrites `&x.f()`, the old form of `x.f!()`.
@@ -185,9 +183,9 @@ fn chain_end(ns: [reader.Node], from: Int) -> Int:
 fn comments(r: reader.Reading) -> [Str]:
   var out: [Str] = []
   for e in r.log:
-    match e.event:
-      c: reader.Comment -> out.push!(trim_end(c.text))
-      _ -> ()
+    let c = e.event
+    if c is reader.Comment:
+      out.push!(trim_end(c.text))
   out
 fn trim_end(s: Str) -> Str:
   let t = ("|" + s).trim()

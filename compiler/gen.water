@@ -192,18 +192,17 @@ fn module_of(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
     n: Name:
       if is_local(&g, n)?:
         return -1
-      p.imported(g.fs[g.top].env.module, n).value_or(-1)
+      p.imported(g.fs[g.top].env.module, n) ?? -1
     _ -> -1
 
 # Finds a place. Its indexes are computed first, because they may run code that moves the place.
 fn loc(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   var ixs: [V] = []
   # Only variables can move. Constants are computed where they are used.
-  match walk.root(e):
-    n: Name:
-      if is_local(&g, n)?:
-        indexes(&g, p, e, &ixs)?
-    None -> ()
+  let n = walk.root(e)
+  if n is Name:
+    if is_local(&g, n)?:
+      indexes(&g, p, e, &ixs)?
   var next = 0
   loc_at(&g, p, e, ixs, &next)
 
@@ -215,11 +214,9 @@ fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [V]) -> () | Error:
         return ()
       indexes(&g, p, i.sides[0], &out)?
       var key = INT
-      match place_type(&g, p, i.sides[0]):
-        t: Int:
-          if g.ts.is_map(t):
-            key = g.ts.part(t, 0)
-        Error -> ()
+      let t = place_type(&g, p, i.sides[0])
+      if t is Int and g.ts.is_map(t):
+        key = g.ts.part(t, 0)
       out.push!(expr_ty(&g, p, i.sides[1], key)?)
       ()
     _ -> ()
@@ -386,11 +383,9 @@ fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
 # `Gen.own` for the value of `e`. A variable that nothing uses afterwards gives its value away instead of copying it.
 fn own_of(g: inout Gen, v: sink V, e: Expr) -> V:
   if v.shared != OWN and v.whole:
-    match e.kind:
-      n: Name:
-        if g.last_use(n.s, n.mark, v):
-          return g.move_out!(v, n.s, n.mark)
-      _ -> ()
+    let n = e.kind
+    if n is Name and g.last_use(n.s, n.mark, v):
+      return g.move_out!(v, n.s, n.mark)
   g.own!(v)
 
 # Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has to store it right
@@ -423,13 +418,11 @@ fn write(g: inout Gen, l: Loc, value: sink V, e: Expr) -> () | Error:
 # Turns a borrow of something changeable into a safe one. `place` is the borrowed expression, and `us` is what the code that runs
 # while the borrow lasts uses.
 fn settle(g: inout Gen, v: sink V, place: Expr, us: [Use]) -> V:
-  match walk.root(place):
-    n: Name:
-      if not walk.changes(us, n):
-        var x = v
-        x.shared = FIXED
-        return x
-    None -> ()
+  let n = walk.root(place)
+  if n is Name and not walk.changes(us, n):
+    var x = v
+    x.shared = FIXED
+    return x
   g.own!(v)
 
 # ------------------------------------------------------------- statements
@@ -630,9 +623,7 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
 fn with_else(g: inout Gen, p: Prog, l: ast.Let, want: Int) -> V | Error:
   let e = l.other[0]
   let x = Name(s: "value", mark: -1, pos: l.value.pos)
-  let why = match e.name:
-    n: Name -> n
-    None -> Name(s: "_", pos: e.pos)
+  let why = e.name ?? Name(s: "_", pos: e.pos)
   let good = ast.Arm(pos: e.pos, pat: side(x, true, "else"), guard: None, body: Expr(pos: x.pos, kind: x), block: false)
   let body = Expr(pos: e.pos, kind: ast.Do(body: e.body))
   let bad = ast.Arm(pos: e.pos, pat: side(why, false, "else"), guard: None, body: body, block: true, role: ast.LEAVES)
@@ -666,15 +657,14 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
   # The value comes first, but its type may come from the target.
   var v = expr_ty(&g, p, a.value, t)?
   if a.op == "=":
-    match a.target.kind:
-      n: Name:
-        let x = local_of(&g, n)?
-        let i = emit.moved_at(g.fs[g.top].moved, x.id)
-        if x.found() and i >= 0:
-          let n = g.fs[g.top].moved.len()
-          g.fs[g.top].moved.swap!(i, n - 1)
-          g.fs[g.top].moved.pop!()
-      _ -> ()
+    let n = a.target.kind
+    if n is Name:
+      let x = local_of(&g, n)?
+      let i = emit.moved_at(g.fs[g.top].moved, x.id)
+      if x.found() and i >= 0:
+        let n = g.fs[g.top].moved.len()
+        g.fs[g.top].moved.swap!(i, n - 1)
+        g.fs[g.top].moved.pop!()
   let l = loc(&g, p, a.target)?
   if not l.mutable:
     return match walk.root(a.target):
@@ -737,10 +727,9 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   let k = g.slot!(8)
   let mark = g.fs[g.top].locals.len()
   if walk.is_range(x.items):
-    match x.items.kind:
-      b: ast.Bin:
-        return count_loop(&g, p, x, b, k, body, next, end)
-      _ -> ()
+    let b = x.items.kind
+    if b is ast.Bin:
+      return count_loop(&g, p, x, b, k, body, next, end)
   var l = loc(&g, p, x.items)?
   if l.share == VAR:
     # Loop over a copy when something may change the list meanwhile.
@@ -868,11 +857,9 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     n: Name -> name(&g, p, n, e)
     m: ast.Member -> member(&g, p, m, e)
     i: ast.Index:
-      match i.sides[1].kind:
-        b: ast.Bin:
-          if b.op.starts_with(".."):
-            return slice(&g, p, i.sides[0], b, e.pos)
-        _ -> ()
+      let b = i.sides[1].kind
+      if b is ast.Bin and b.op.starts_with(".."):
+        return slice(&g, p, i.sides[0], b, e.pos)
       let l = loc(&g, p, e)?
       g.read!(l)
     l: ast.ListOf -> list(&g, p, l.items, w, e.pos)
@@ -929,10 +916,9 @@ fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> V | Error:
       let r = g.l!("xor {v.r}, 1")
       V(t: BOOL, r: r)
     "neg":
-      match a.kind:
-        n: ast.Num:
-          return number(&g, "-" + n.text, w, pos)
-        _ -> ()
+      let n = a.kind
+      if n is ast.Num:
+        return number(&g, "-" + n.text, w, pos)
       let v = expr(&g, p, a, w)?
       if not g.ts.is_int(v.t) and not g.float(v.t):
         return fail("E100", pos, "`-` needs a number, not `" + g.ts.show(v.t) + "`")
@@ -1149,25 +1135,24 @@ fn narrow(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Error
       narrow(&g, p, b.sides[0], yes, us)?
       narrow(&g, p, b.sides[1], yes, us)
     t: ast.TypeTest:
-      match t.of[0].kind:
-        n: Name:
-          if not is_local(&g, n)? or walk.changes(us, n):
-            return ()
-          let l = local_of(&g, n)?
-          let want = g.ty!(p, t.ty[0], cond.pos)?
-          let found = g.ts.members(want)
-          let rest = without(g, g.ts.members(l.t), found)
-          let ms = if yes then found else rest
-          if l.lent == CHANGES or g.ts.kind(l.t) != UNION or rest.is_empty() or ms.is_empty():
-            return ()
-          let v = variable(&g, p, n)?
-          let t = g.union!(p, ms)
-          var x = if g.ts.kind(t) == UNION then v else payload(&g, v, t)
-          x.t = t
-          x.whole = false
-          bind_value(&g, n, x)
-          ()
-        _ -> ()
+      let n = t.of[0].kind
+      if n is Name:
+        if not is_local(&g, n)? or walk.changes(us, n):
+          return ()
+        let l = local_of(&g, n)?
+        let want = g.ty!(p, t.ty[0], cond.pos)?
+        let found = g.ts.members(want)
+        let rest = without(g, g.ts.members(l.t), found)
+        let ms = if yes then found else rest
+        if l.lent == CHANGES or g.ts.kind(l.t) != UNION or rest.is_empty() or ms.is_empty():
+          return ()
+        let v = variable(&g, p, n)?
+        let t = g.union!(p, ms)
+        var x = if g.ts.kind(t) == UNION then v else payload(&g, v, t)
+        x.t = t
+        x.whole = false
+        bind_value(&g, n, x)
+        ()
     _ -> ()
 
 # The digits as a number, and whether they fit into 64 bits
@@ -1266,15 +1251,14 @@ fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> V | Error:
     return g.read!(place)
   if n.s == "None":
     return V(t: NONE, r: "0")
-  match p.find(g.fs[g.top].env.module, n.s, n.mark):
-    None -> fail("E101", n.pos, "no variable or function named `{n.s}`")
-    x: prog.Found:
-      match x.decl.kind:
-        prog.CONST -> const_value(&g, p, x.module, x.decl.at)
-        prog.FUN -> fun_value(&g, p, x.module, x.decl.at, n.s, n.pos)
-        prog.C_FUN -> fail("E132", n.pos, "the C function `{n.s}` can only be called, not used as a value")
-        prog.STRUCT -> bare_error(&g, p, x.module, x.decl.at, n.s, n.pos)
-        _ -> fail("E101", n.pos, "`{n.s}` is a type, not a value")
+  let x = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
+    return fail("E101", n.pos, "no variable or function named `{n.s}`")
+  match x.decl.kind:
+    prog.CONST -> const_value(&g, p, x.module, x.decl.at)
+    prog.FUN -> fun_value(&g, p, x.module, x.decl.at, n.s, n.pos)
+    prog.C_FUN -> fail("E132", n.pos, "the C function `{n.s}` can only be called, not used as a value")
+    prog.STRUCT -> bare_error(&g, p, x.module, x.decl.at, n.s, n.pos)
+    _ -> fail("E101", n.pos, "`{n.s}` is a type, not a value")
 
 # An error without fields is written like a constant.
 fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V | Error:
@@ -1308,9 +1292,9 @@ fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V |
   var parts: [Int] = []
   for x in fun.params:
     modes.push!(max(x.mode, ast.LET))
-    match x.ty:
-      t: ast.Ty -> parts.push!(g.ts.ty_in!(p, t, env, x.name.pos)?)
-      None -> ()
+    let t = x.ty
+    if t is ast.Ty:
+      parts.push!(g.ts.ty_in!(p, t, env, x.name.pos)?)
   parts.push!(g.ts.ty_in!(p, fun.ret, env, fun.name.pos)?)
   let sym = g.version!(p, emit.FnRef(module: m, fun: at), true)
   if not g.valued.has(sym):
@@ -1324,7 +1308,7 @@ fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V |
   V(t: t, r: s)
 
 # Constants are evaluated where they are used, seeing only their own module. `want` is a type or -1, and `key` names the constant.
-fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty | None, e: Expr, want: Int, key: Str) -> V | Error:
+fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key: Str) -> V | Error:
   if g.busy.contains(key):
     return fail("E116", e.pos, "this constant depends on itself")
   g.busy.push!(key)
@@ -1338,10 +1322,8 @@ fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty | None, e: Expr, want: Int
   g.fs[top].outer = emit.NO_OUTER
   var t = want
   if t < 0:
-    match ty:
-      x: ast.Ty:
-        t = g.ty!(p, x, e.pos)?
-      None -> ()
+    if ty is ast.Ty:
+      t = g.ty!(p, ty, e.pos)?
   let v = if t >= 0 then expr_ty(&g, p, e, t)? else expr(&g, p, e, ANY)?
   g.fs[top].env = env
   g.fs[top].locals = locals
@@ -1449,11 +1431,9 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
     "ident":
       var at_call = "0"
       if args.len() == 2 and args[1].label == "ctx":
-        match args[1].value.kind:
-          n: Name:
-            if n.s == "call_site":
-              at_call = "1"
-          _ -> ()
+        let n = args[1].value.kind
+        if n is Name and n.s == "call_site":
+          at_call = "1"
       if args.len() != 1 and at_call == "0":
         return fail("E118", pos, "write `Ast.ident(name)` or `Ast.ident(name, ctx: call_site)`")
       let v = expr_ty(&g, p, args[0].value, STR)?
@@ -1757,8 +1737,7 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   let fails = g.ts.side(v.t, false)
   let kept = g.union!(p, ts)
   let ret = g.fs[g.top].ret
-  let out = if fails.is_empty() then without(g, g.ts.members(v.t), ts) else fails
-  let rest = g.union!(p, out)
+  let rest = g.union!(p, fails)
   if g.fs[g.top].closed != "":
     return fail("E112", pos, "`?` does not work in " + g.fs[g.top].closed + "; use `match`")
   if not g.fits_in(rest, ret):
@@ -1986,11 +1965,9 @@ fn pattern(g: inout Gen, p: Prog, x: ast.Pat, of: Int, ms: [Int], pos: Pos) -> T
     i: ast.Is:
       out.values = constants(&g, p, i.ty)?
       if out.values.is_empty():
-        match g.ty!(p, i.ty, pos):
-          t: Int:
-            out.t = t
-          e: Error:
-            return if e.code == "E101" then fail(e.code, e.pos, e.msg + "; a variable is written `name: _`") else e
+        let t = g.ty!(p, i.ty, pos) else(e):
+          return if e.code == "E101" then fail(e.code, e.pos, e.msg + "; a variable is written `name: _`") else e
+        out.t = t
     l: ast.Lits:
       for e in l.items:
         out.values.push!(pattern_value(&g, p, e)?)
@@ -2028,13 +2005,11 @@ fn constants(g: inout Gen, p: Prog, ty: ast.Ty) -> [Value] | Error:
     _ -> [ty]
   var out: [Value] = []
   for t in parts:
-    match t.kind:
-      x: ast.Path:
-        if x.args.is_empty() and is_const(p, env.module, x):
-          if env.names.contains(x.name):
-            return fail("E122", x.pos, "`{x.name}` is both a type and a constant here")
-          out.push!(pattern_value(&g, p, Expr(pos: x.pos, kind: Name(s: x.name, mark: x.mark, pos: x.pos)))?)
-      _ -> ()
+    let x = t.kind
+    if x is ast.Path and x.args.is_empty() and is_const(p, env.module, x):
+      if env.names.contains(x.name):
+        return fail("E122", x.pos, "`{x.name}` is both a type and a constant here")
+      out.push!(pattern_value(&g, p, Expr(pos: x.pos, kind: Name(s: x.name, mark: x.mark, pos: x.pos)))?)
   if not out.is_empty() and out.len() < parts.len():
     return fail("E100", out[0].lit.pos, "a pattern lists either types or values, not both")
   out
@@ -2075,20 +2050,16 @@ fn pattern_value(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
       _:
         return refused
     if name.s != "":
-      match p.find(at, name.s, name.mark):
-        d: prog.Found:
-          if d.decl.kind != prog.CONST:
-            return refused
-          let c = p.consts[d.decl.at]
-          match c.ty:
-            ty: ast.Ty:
-              if t < 0:
-                t = g.ts.ty_in!(p, ty, Env(module: d.module), c.value.pos)?
-            None -> ()
-          at = d.module
-          lit = c.value
-        None:
-          return if i == 0 then fail("E101", e.pos, "no constant named `" + name.s + "`") else refused
+      let d = p.find(at, name.s, name.mark) else:
+        return if i == 0 then fail("E101", e.pos, "no constant named `" + name.s + "`") else refused
+      if d.decl.kind != prog.CONST:
+        return refused
+      let c = p.consts[d.decl.at]
+      let ty = c.ty
+      if ty is ast.Ty and t < 0:
+        t = g.ts.ty_in!(p, ty, Env(module: d.module), c.value.pos)?
+      at = d.module
+      lit = c.value
   refused
 fn literal_type(e: Expr) -> Int:
   match e.kind:
@@ -2176,16 +2147,14 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
     g.jmp!(next)
     g.place!(yes)
   ()
-fn test_guard(g: inout Gen, p: Prog, guard: Expr | None, next: Str) -> () | Error:
-  match guard:
-    None -> ()
-    e: Expr:
-      let from = g.fs[g.top].cleanups.len()
-      let x = expr_ty(&g, p, e, BOOL)?
-      let yes = g.label!()
-      let c = g.close!(from, x)
-      g.jnz!(c.r, yes, next)
-      g.place!(yes)
+fn test_guard(g: inout Gen, p: Prog, guard: Expr?, next: Str) -> () | Error:
+  if guard is Expr:
+    let from = g.fs[g.top].cleanups.len()
+    let x = expr_ty(&g, p, guard, BOOL)?
+    let yes = g.label!()
+    let c = g.close!(from, x)
+    g.jnz!(c.r, yes, next)
+    g.place!(yes)
   ()
 
 # ------------------------------------------------------------- functions as values, handlers, tasks
@@ -2503,18 +2472,14 @@ fn restore_before_ret(g: inout Gen, body: Str, slot: Str) -> Str:
 
 # Whether an expression is `Scope.default()`, the system's handler for `Scope`.
 fn default_scope(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
-  match e.kind:
-    c: ast.Call:
-      match c.of[0].kind:
-        m: ast.Member:
-          match m.of[0].kind:
-            n: Name:
-              if c.args.is_empty() and m.name == "default" and n.s == "Scope":
-                let here = is_local(&g, n)?
-                return not here and is_system_cap(g, p, n)
-            _ -> ()
-        _ -> ()
-    _ -> ()
+  let c = e.kind
+  if c is ast.Call:
+    let m = c.of[0].kind
+    if m is ast.Member:
+      let n = m.of[0].kind
+      if n is Name and c.args.is_empty() and m.name == "default" and n.s == "Scope":
+        let here = is_local(&g, n)?
+        return not here and is_system_cap(g, p, n)
   false
 fn is_system_cap(g: Gen, p: Prog, n: Name) -> Bool:
   match p.find(g.fs[g.top].env.module, n.s, n.mark):
@@ -2708,19 +2673,18 @@ struct Ready:
 fn takes_cap(g: inout Gen, p: Prog, x: ast.Param, env: Env) -> Bool:
   if x.mode == ast.INOUT:
     return false
-  match x.ty:
-    None -> false
-    ty: ast.Ty:
-      match ty.kind:
-        ast.CapOf -> true
-        _:
-          match g.ts.resolve!(p, ty, env):
-            t: Int -> g.ts.is_cap(t)
-            Error -> false
+  let ty = x.ty else:
+    return false
+  match ty.kind:
+    ast.CapOf -> true
+    _:
+      match g.ts.resolve!(p, ty, env):
+        t: Int -> g.ts.is_cap(t)
+        Error -> false
 
 # Checks arguments, and gives the symbol, the evaluated arguments and the result type. `recv` is the value of the receiver `re`, if
 # there is one.
-fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, re: Expr, args: [ast.Arg], pos: Pos) -> Ready | Error:
+fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, args: [ast.Arg], pos: Pos) -> Ready | Error:
   let fun = p.funs[f.fun]
   let names = fun.generics.map(n => n.s)
   let own = Vars(names: f.names, types: f.types)
@@ -2783,31 +2747,27 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, r
       if slots[k] < 0 and skip + k < ends:
         return fail("E118", pos, "missing argument `" + ps[skip + k].name.s + "`")
   var vs: [V] = []
-  match recv:
-    None -> ()
-    v: V:
-      match ps[0].ty:
-        t: ast.Ty -> unify(&g, p, t, v.t, &vars, f.module)
-        None -> ()
-      vs.push!(v)
+  if recv is V:
+    let t = ps[0].ty
+    if t is ast.Ty:
+      unify(&g, p, t, recv.t, &vars, f.module)
+    vs.push!(recv)
   for k in 0..slots.len():
     if slots[k] < 0:
       vs.push!(unit())
     else:
       let x = ps[skip + k]
       let a = args[slots[k]].value
-      match x.ty:
-        None:
-          return fail("E118", a.pos, "call `" + fun.name.s + "` as a method")
-        ty: ast.Ty:
-          var want = ANY
-          if vars.missing() == "" or not vars.unknown(ty):
-            want = g.ts.ty_in!(p, ty, vars.env(f.module, f.own), a.pos)?
-          else:
-            hint(&g, p, a, ty, vars, f)?
-          let v = argument(&g, p, a, x.mode, want)?
-          unify(&g, p, ty, v.t, &vars, f.module)
-          vs.push!(v)
+      let ty = x.ty else:
+        return fail("E118", a.pos, "call `" + fun.name.s + "` as a method")
+      var want = ANY
+      if vars.missing() == "" or not vars.unknown(ty):
+        want = g.ts.ty_in!(p, ty, vars.env(f.module, f.own), a.pos)?
+      else:
+        hint(&g, p, a, ty, vars, f)?
+      let v = argument(&g, p, a, x.mode, want)?
+      unify(&g, p, ty, v.t, &vars, f.module)
+      vs.push!(v)
   if vars.missing() != "":
     return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
   let env = vars.env(f.module, f.own)
@@ -2941,15 +2901,14 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
     return expr_ty(&g, p, a, want)
   expr(&g, p, a, ANY)
 fn place_for_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
-  match walk.root(e):
-    None -> fail("E104", e.pos, "`&` needs a variable, field or element")
-    n: Name:
-      let l = loc(&g, p, e)?
-      if not l.mutable:
-        return fail("E104", e.pos, "`" + n.s + "` cannot change; declare it with `var`, or take it as `inout`")
-      if l.row != "":
-        return fail("E104", e.pos, "an element of an `SoA` has no single place in memory; pass one of its fields")
-      l
+  let n = walk.root(e) else:
+    return fail("E104", e.pos, "`&` needs a variable, field or element")
+  let l = loc(&g, p, e)?
+  if not l.mutable:
+    return fail("E104", e.pos, "`" + n.s + "` cannot change; declare it with `var`, or take it as `inout`")
+  if l.row != "":
+    return fail("E104", e.pos, "an element of an `SoA` has no single place in memory; pass one of its fields")
+  l
 
 # Rejects `f(&x, x)` and `f(x, g(&x))`: when one part of an expression changes a variable, the other parts cannot use it, so their
 # order never matters. The caller pops `multi` afterwards.
@@ -2960,7 +2919,7 @@ fn exclusive(g: inout Gen, parts: [[Use]]) -> () | Error:
     for i in 0..parts.len():
       for u in parts[i]:
         let k = u.key()
-        let at = seen.get(k).value_or(-1)
+        let at = seen.get(k) ?? -1
         if at < 0:
           seen.set!(k, i)
         else if at != i and not multi.contains(k):
@@ -2990,13 +2949,11 @@ fn unshared(g: inout Gen, recv: Bool, re: Expr, args: [ast.Arg]) -> () | Error:
   let first = if recv then -1 else 0
   for i in first..args.len():
     let n = if i < 0 then walk.root(re) else walk.changed_arg(args[i].value)
-    match n:
-      None -> ()
-      n: Name:
-        if handler_changes(&g, n)?:
-          for j in first..args.len():
-            if i != j and part_reaches(&g, j, re, args):
-              return shared_error(n)
+    if n is Name:
+      if handler_changes(&g, n)?:
+        for j in first..args.len():
+          if i != j and part_reaches(&g, j, re, args):
+            return shared_error(n)
   ()
 fn part_reaches(g: inout Gen, j: Int, re: Expr, args: [ast.Arg]) -> Bool:
   if j < 0:
@@ -3007,11 +2964,9 @@ fn reaches(g: inout Gen, e: Expr) -> Bool:
   if walk.calls(e):
     return true
   for u in walk.of(e):
-    match local_of(&g, u.name):
-      l: Local:
-        if l.found() and g.ts.is_cap(l.t):
-          return true
-      Error -> ()
+    let l = local_of(&g, u.name)
+    if l is Local and l.found() and g.ts.is_cap(l.t):
+      return true
   false
 fn handler_changes(g: inout Gen, n: Name) -> Bool | Error:
   let l = local_of(&g, n)?
@@ -3019,13 +2974,12 @@ fn handler_changes(g: inout Gen, n: Name) -> Bool | Error:
 fn shared_error(n: Name) -> Error:
   fail("E106", n.pos, "a `with` handler changes `" + n.s + "`, so a call cannot change it and use a capability at the same time")
 # The rule of `unshared`, for a call that changes a variable and gets capabilities it does not name.
-fn no_handler_changes(g: inout Gen, n: Name | None) -> () | Error:
-  match n:
-    None -> ()
-    n: Name:
-      if handler_changes(&g, n)?:
-        return shared_error(n)
-      ()
+fn no_handler_changes(g: inout Gen, n: Name?) -> () | Error:
+  let n = n else:
+    return ()
+  if handler_changes(&g, n)?:
+    return shared_error(n)
+  ()
 
 # `amp` is set when the call has a `&` in front.
 fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> V | Error:
@@ -3038,21 +2992,18 @@ fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> V | 
   var rest: [ast.Arg] = []
   for a in c.args:
     if a.label == "in":
-      match a.value.kind:
-        n: Name:
-          mem = local_of(&g, n)?
-        _ -> ()
+      let n = a.value.kind
+      if n is Name:
+        mem = local_of(&g, n)?
       if mem.t != ARENA:
         return fail("E105", a.value.pos, "`in:` needs the name of an arena")
     else:
       rest.push!(a)
   # Memory that the callee allocates may end up in any variable it changes.
   for x in rest:
-    match x.value.kind:
-      u: ast.Un:
-        if u.op == "&":
-          join_place(&g, p, u.of[0], mem.reg, x.value.pos)?
-      _ -> ()
+    let u = x.value.kind
+    if u is ast.Un and u.op == "&":
+      join_place(&g, p, u.of[0], mem.reg, x.value.pos)?
   call_in(&g, p, c.of[0], rest, mem, amp, w, pos)
 
 fn no_amp(amp: Bool, pos: Pos) -> () | Error:
@@ -3064,16 +3015,14 @@ fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Boo
   match f.kind:
     i: ast.Inst:
       # `Simd.splat<U8, 16>(x)` is `Simd<U8, 16>.splat(x)`.
-      match i.of[0].kind:
-        m: ast.Member:
-          match m.of[0].kind:
-            n: Name:
-              if n.s == "Simd" and not is_local(&g, n)?:
-                let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: f.pos, name: n.s, args: i.types, mark: n.mark)), f.pos)?
-                no_amp(amp, pos)?
-                return simd_static(&g, p, t, m.name, args, pos)
-            _ -> ()
-        _ -> ()
+      let m = i.of[0].kind
+      if m is ast.Member:
+        let n = m.of[0].kind
+        if n is Name:
+          if n.s == "Simd" and not is_local(&g, n)?:
+            let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: f.pos, name: n.s, args: i.types, mark: n.mark)), f.pos)?
+            no_amp(amp, pos)?
+            return simd_static(&g, p, t, m.name, args, pos)
       var ts: [Int] = []
       for t in i.types:
         ts.push!(g.ty!(p, t, f.pos)?)
@@ -3093,17 +3042,16 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
         exclusive(&g, uses_of(args))?
         v = global(&g, p, module, n, types, args, w, mem, pos)?
     m: ast.Member:
-      match m.of[0].kind:
-        n: Name:
-          if not is_local(&g, n)?:
-            let known = p.find(module, n.s, n.mark)
-            if n.s == "Chan" and m.name == "new" and not known.has_value():
-              no_amp(amp, pos)?
-              g.call_mark = mark
-              return new_chan(&g, p, types, args, w, pos)
-            if n.s == "Scope" and m.name == "default" and is_system_cap(g, p, n):
-              return fail("E117", pos, "`Scope.default()` ends with a block, so it can only be the value of a `with`: `with scope: Scope = Scope.default()`")
-        _ -> ()
+      let n = m.of[0].kind
+      if n is Name:
+        if not is_local(&g, n)?:
+          let known = p.find(module, n.s, n.mark)
+          if n.s == "Chan" and m.name == "new" and not known.has_value():
+            no_amp(amp, pos)?
+            g.call_mark = mark
+            return new_chan(&g, p, types, args, w, pos)
+          if n.s == "Scope" and m.name == "default" and is_system_cap(g, p, n):
+            return fail("E117", pos, "`Scope.default()` ends with a block, so it can only be the value of a `with`: `with scope: Scope = Scope.default()`")
       v = call_member(&g, p, base, m, types, args, mem, amp, w, pos)?
     _:
       v = call_function(&g, p, f, args, mem, amp, pos)?
@@ -3126,9 +3074,9 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
     return static_call(&g, p, t, m.name, types, args, mem, pos)
   var parts = [walk.of(m.of[0])]
   if amp:
-    match walk.root(m.of[0]):
-      n: Name -> parts[0].push!(Use(name: n, change: true))
-      None -> ()
+    let n = walk.root(m.of[0])
+    if n is Name:
+      parts[0].push!(Use(name: n, change: true))
   for a in args:
     parts.push!(walk.of(a.value))
   exclusive(&g, parts)?
@@ -3142,11 +3090,10 @@ fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, am
     parts.push!(walk.of(a.value))
   exclusive(&g, parts)?
   g.task_ok = false
-  match f.kind:
-    n: Name:
-      let l = local_of(&g, n)?
-      g.task_ok = l.found() and l.task
-    _ -> ()
+  let n = f.kind
+  if n is Name:
+    let l = local_of(&g, n)?
+    g.task_ok = l.found() and l.task
   let v = expr(&g, p, f, ANY)?
   call_value(&g, p, v, args, mem, pos)
 
@@ -3177,7 +3124,7 @@ fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
 # that one; otherwise its bindings give one capability each. Like a name, a binding is seen only by calls with the same hygiene mark.
 fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
   let need = g.ts.caps(t)
-  var from: [Name | None] = []
+  var from: [Name?] = []
   for _ in need:
     from.push!(None)
   var hidden: [Str] = []
@@ -3232,7 +3179,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
       origins.push!(o)
   g.origin.set!(s, origins)
   g.val(t, s, 0)
-fn still_missing(need: [Int], from: [Name | None]) -> [Int]:
+fn still_missing(need: [Int], from: [Name?]) -> [Int]:
   var out: [Int] = []
   for i in 0..need.len():
     if not from[i].has_value():
@@ -3241,14 +3188,13 @@ fn still_missing(need: [Int], from: [Name | None]) -> [Int]:
 
 # Records that memory from an arena may end up in a place.
 fn join_place(g: inout Gen, p: Prog, e: Expr, reg: Int, pos: Pos) -> () | Error:
-  match walk.root(e):
-    None -> ()
-    n: Name:
-      let t = place_type(&g, p, e)?
-      let l = local_of(&g, n)?
-      if l.found() and g.ts.ptr(t):
-        join(&g, l.root, reg, pos)?
-      ()
+  let n = walk.root(e) else:
+    return ()
+  let t = place_type(&g, p, e)?
+  let l = local_of(&g, n)?
+  if l.found() and g.ts.ptr(t):
+    join(&g, l.root, reg, pos)?
+  ()
 
 fn call_value(g: inout Gen, p: Prog, v: V, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
   if g.ts.kind(v.t) != FN:
@@ -3311,14 +3257,12 @@ fn type_name(g: inout Gen, p: Prog, b: Expr) -> Int | Error:
 fn named_type(g: inout Gen, p: Prog, n: Name, args: [ast.Ty]) -> Int | Error:
   if is_local(&g, n)? or n.s == "None":
     return -1
-  match p.find(g.fs[g.top].env.module, n.s, n.mark):
-    d: prog.Found:
-      if d.decl.kind == prog.CONST:
-        return -1
-    None -> ()
+  let d = p.find(g.fs[g.top].env.module, n.s, n.mark)
+  if d is prog.Found and d.decl.kind == prog.CONST:
+    return -1
   g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: args, mark: n.mark)), n.pos)
 
-fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, re: Expr, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
   let x = prepare(&g, p, f, types, recv, re, args, pos)?
   let old = arena_on(&g, mem)
   let r = g.emit_call!(x.sym, "", x.args, x.ret)
@@ -3328,7 +3272,7 @@ fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, re: E
 fn no_function(g: Gen, t: Int, m: Str, pos: Pos) -> Error:
   fail("E101", pos, "`{g.ts.show(t)}` has no function `{m}`")
 # A function in the prelude, or nothing
-fn std_fn(p: Prog, name: Str) -> emit.FnRef | None:
+fn std_fn(p: Prog, name: Str) -> emit.FnRef?:
   if p.mods[0].decls.has(name):
     let d = p.mods[0].decls[name]
     if d.kind == prog.FUN:
@@ -3366,11 +3310,10 @@ fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.A
     return V(t: PTR, r: v.r)
   if t == PTR and m == "null" and args.is_empty():
     return V(t: PTR, r: "0")
-  match g.struct_fn(p, t, m):
-    None -> no_function(g, t, m, pos)
-    f: emit.FnRef:
-      unshared(&g, false, NO_EXPR, args)?
-      run(&g, p, f, types, None, NO_EXPR, args, mem, pos)
+  let f = g.struct_fn(p, t, m) else:
+    return no_function(g, t, m, pos)
+  unshared(&g, false, NO_EXPR, args)?
+  run(&g, p, f, types, None, NO_EXPR, args, mem, pos)
 
 fn marked(m: Str, change: Bool, amp: Bool, pos: Pos) -> () | Error:
   if change and not amp:
@@ -3390,10 +3333,9 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     l = loc(&g, p, b)?
   let t = l.t
   let kind = g.ts.kind(t)
-  match g.struct_fn(p, t, m):
-    None -> ()
-    f: emit.FnRef:
-      return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos)
+  let f = g.struct_fn(p, t, m)
+  if f is emit.FnRef:
+    return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos)
   if kind == CAP:
     marked(m, false, amp, pos)?
     return cap_method(&g, p, l, m, types, args, mem, pos)
@@ -3427,13 +3369,12 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     _ -> if t == STR then "str_" else ""
   if prefix == "":
     return no_function(g, t, m, pos)
-  match std_fn(p, prefix + m):
-    None -> no_function(g, t, m, pos)
-    f: emit.FnRef:
-      marked(m, false, amp, pos)?
-      unshared(&g, false, b, args)?
-      let v = g.read!(l)
-      run(&g, p, f, ts, v, b, all, mem, pos)
+  let f = std_fn(p, prefix + m) else:
+    return no_function(g, t, m, pos)
+  marked(m, false, amp, pos)?
+  unshared(&g, false, b, args)?
+  let v = g.read!(l)
+  run(&g, p, f, ts, v, b, all, mem, pos)
 
 fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
   let ps = p.funs[f.fun].params
@@ -3683,24 +3624,23 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
   if module == 0 and n.s.starts_with("__"):
     return intrinsic(&g, p, n.s[2..n.s.len()], types, args)
-  match p.find(module, n.s, n.mark):
-    d: prog.Found:
-      match d.decl.kind:
-        prog.FUN:
-          unshared(&g, false, NO_EXPR, args)?
-          return run(&g, p, emit.FnRef(module: d.module, fun: d.decl.at), types, None, NO_EXPR, args, mem, pos)
-        prog.C_FUN:
-          return c_call(&g, p, n.s, p.c_funs[d.decl.at], args, mem, pos)
-        prog.STRUCT:
-          return construct(&g, p, d.module, d.decl.at, d.name, types, args, want, pos)
-        prog.ALIAS:
-          let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: [], mark: n.mark)), n.pos)?
-          if g.ts.kind(t) != STRUCT:
-            return fail("E100", pos, "`" + g.ts.show(t) + "` cannot be built with a call")
-          return construct_type(&g, p, t, args, want, pos)
-        _:
-          return fail("E100", pos, "`" + n.s + "` cannot be called")
-    None -> ()
+  let d = p.find(module, n.s, n.mark)
+  if d is prog.Found:
+    match d.decl.kind:
+      prog.FUN:
+        unshared(&g, false, NO_EXPR, args)?
+        return run(&g, p, emit.FnRef(module: d.module, fun: d.decl.at), types, None, NO_EXPR, args, mem, pos)
+      prog.C_FUN:
+        return c_call(&g, p, n.s, p.c_funs[d.decl.at], args, mem, pos)
+      prog.STRUCT:
+        return construct(&g, p, d.module, d.decl.at, d.name, types, args, want, pos)
+      prog.ALIAS:
+        let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: [], mark: n.mark)), n.pos)?
+        if g.ts.kind(t) != STRUCT:
+          return fail("E100", pos, "`" + g.ts.show(t) + "` cannot be built with a call")
+        return construct_type(&g, p, t, args, want, pos)
+      _:
+        return fail("E100", pos, "`" + n.s + "` cannot be called")
   let own = g.fs[g.top].env.own
   if n.s == "Self" and own >= 0 and g.ts.kind(own) == STRUCT:
     return construct_type(&g, p, own, args, want, pos)
@@ -3773,11 +3713,9 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
       let c = g.conv!(vs[i], x.ty, pos)?
       v = own_of(&g, c, args[i].value)
     else:
-      match s.fields[k].default:
-        None:
-          return fail("E118", pos, "missing field `" + x.name + "`")
-        d: Expr:
-          v = constant(&g, p, m, None, d, x.ty, "field {name}.{x.name}")?
+      let d = s.fields[k].default else:
+        return fail("E118", pos, "missing field `" + x.name + "`")
+      v = constant(&g, p, m, None, d, x.ty, "field {name}.{x.name}")?
     v = g.conv!(v, x.ty, pos)?
     v = g.own!(v)
     g.take!(v)
@@ -3911,20 +3849,18 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
   # Show both sides when a comparison fails.
   var op = ""
   var sides: [V] = []
-  match a.kind:
-    b: ast.Bin:
-      if is_comparison(b.op):
-        op = b.op
-        exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])])?
-        sides = both(&g, p, b.sides[0], b.sides[1], ANY, false)?
-        if g.ts.kind(sides[0].t) == UNION:
-          sides[1] = g.conv!(sides[1], sides[0].t, a.pos)?
-        else:
-          sides[0] = g.conv!(sides[0], sides[1].t, a.pos)?
-        let c = compare(&g, op, sides[0], sides[1], a.pos)?
-        g.jnz!(c.r, ok, bad)
-        g.fs[g.top].multi.pop!()
-    _ -> ()
+  let b = a.kind
+  if b is ast.Bin and is_comparison(b.op):
+    op = b.op
+    exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])])?
+    sides = both(&g, p, b.sides[0], b.sides[1], ANY, false)?
+    if g.ts.kind(sides[0].t) == UNION:
+      sides[1] = g.conv!(sides[1], sides[0].t, a.pos)?
+    else:
+      sides[0] = g.conv!(sides[0], sides[1].t, a.pos)?
+    let c = compare(&g, op, sides[0], sides[1], a.pos)?
+    g.jnz!(c.r, ok, bad)
+    g.fs[g.top].multi.pop!()
   if op == "":
     let c = expr_ty(&g, p, a, BOOL)?
     g.jnz!(c.r, ok, bad)
@@ -3981,9 +3917,7 @@ fn simd_static(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], pos: Pos)
     let r = g.op!("v", "splat.{k} {x.r}")
     return g.vec_value!(t, r)
   if m == "load" and args.len() == 2 and (args[1].label == "" or args[1].label == "at"):
-    let written = match args[0].value.kind:
-      ast.ListOf -> true
-      _ -> false
+    let written = args[0].value.kind is ast.ListOf
     let list = g.ts.list!(e)
     let xs = expr(&g, p, args[0].value, if written then list else ANY)?
     let bytes = e == types.UINT8
@@ -4421,11 +4355,9 @@ fn close_export(g: inout Gen, head: Str):
 # An argument for the `...` part of a C function
 fn c_extra(g: inout Gen, p: Prog, e: Expr, home: Str) -> CArg | Error:
   let any = prog.CTy(kind: prog.C_PTR, flag: true, inner: [prog.CTy(kind: prog.C_VOID)])
-  match e.kind:
-    u: ast.Un:
-      if u.op == "&":
-        return c_arg(&g, p, e, any, home)
-    _ -> ()
+  let u = e.kind
+  if u is ast.Un and u.op == "&":
+    return c_arg(&g, p, e, any, home)
   let v = expr(&g, p, e, ANY)?
   if g.ts.is_int(v.t) or v.t == BOOL or v.t == CHAR:
     return CArg(class: "l", r: v.r)
@@ -4483,13 +4415,12 @@ fn c_pointer(g: inout Gen, p: Prog, v: V, e: Expr, to: prog.CTy, fixed: Bool, ho
   if v.t == NONE:
     return CArg(class: "l", r: "0")
   if v.t == STR and (to.kind == prog.C_VOID or to.kind == prog.C_INT and to.bits == 8):
-    match e.kind:
-      s: ast.Text:
-        let text = reader.unescape(s.text)
-        if fixed and not text.contains("\0"):
-          let d = g.text!(text + "\0")
-          return CArg(class: "l", r: d)
-      _ -> ()
+    let s = e.kind
+    if s is ast.Text:
+      let text = reader.unescape(s.text)
+      if fixed and not text.contains("\0"):
+        let d = g.text!(text + "\0")
+        return CArg(class: "l", r: d)
     let at = g.at!(p, e.pos)
     let slot = g.text_pool!()
     let r = g.l!("call $rt_c_str(l {slot}, l {at}, l {v.r})")
@@ -4627,20 +4558,18 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
   g.push_fx!(fx)
   var vs: [emit.Pass] = []
   for x in t.params:
-    match x.ty:
-      None:
-        return fail("E101", x.name.pos, "`self` only works in a method")
-      ty: ast.Ty:
-        let a = g.ty!(p, ty, x.name.pos)?
-        if x.mode != ast.UNSAID or not can_gen(g, a):
-          return fail("E120", x.name.pos, "a property test cannot make up a `" + g.ts.show(a) + "`")
-        let s = g.slot_for!(a)
-        g.gen_part!(a, s)
-        var l = Local(name: x.name.s, mark: x.name.mark, addr: s, t: a)
-        if g.ts.heap(a):
-          l.life = g.hold_value!(a, s)
-        bind(&g, l)
-        vs.push!(emit.Pass(t: a, r: s))
+    let ty = x.ty else:
+      return fail("E101", x.name.pos, "`self` only works in a method")
+    let a = g.ty!(p, ty, x.name.pos)?
+    if x.mode != ast.UNSAID or not can_gen(g, a):
+      return fail("E120", x.name.pos, "a property test cannot make up a `" + g.ts.show(a) + "`")
+    let s = g.slot_for!(a)
+    g.gen_part!(a, s)
+    var l = Local(name: x.name.s, mark: x.name.mark, addr: s, t: a)
+    if g.ts.heap(a):
+      l.life = g.hold_value!(a, s)
+    bind(&g, l)
+    vs.push!(emit.Pass(t: a, r: s))
   if not vs.is_empty():
     let yes = g.label!()
     let no = g.label!()
@@ -4709,11 +4638,10 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
     prog.CONST:
       let sym = "$const" + str(g.id!())
       var name = Name(s: n, mark: 0, pos: Pos())
-      match n.find("'"):
-        i: Int:
-          name.s = n[0..i]
-          name.mark = n[i + 1..n.len()].parse_int().value_or(0)
-        None -> ()
+      let i = n.find("'")
+      if i is Int:
+        name.s = n[0..i]
+        name.mark = n[i + 1..n.len()].parse_int() ?? 0
       top(&g, p, ConstUse(module: m, name: name), sym)?
     prog.BUNDLE:
       var open: [types.Open] = []
@@ -4737,10 +4665,9 @@ fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Str | Error:
     cells.push!("l 0")
     for op in cap_ops(&g, p, t)?:
       let name = if i.id.starts_with("::") then "native_" + i.id[2..i.id.len()] + "_" + op.name else ""
-      match std_fn(p, name):
-        None:
-          return fail("E105", pos, "the system has no `" + g.ts.show(t) + "` to give to `main`; bind it with `with`")
-        f: emit.FnRef -> cells.push!("l " + g.version!(p, f, true))
+      let f = std_fn(p, name) else:
+        return fail("E105", pos, "the system has no `" + g.ts.show(t) + "` to give to `main`; bind it with `with`")
+      cells.push!("l " + g.version!(p, f, true))
   else:
     return fail("E105", pos, "`main` takes only capabilities")
   let d = g.data!()

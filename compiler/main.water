@@ -22,7 +22,7 @@ fn bad(msg: Str) -> IoError:
   IoError(msg: msg)
 
 fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
-  let command = all.get(0).value_or("")
+  let command = all.get(0) ?? ""
   if command == "fmt":
     return format(all[1..all.len()])
   if command == "syntax-outcomes":
@@ -112,10 +112,8 @@ fn format(a: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
 # Whether the file is as it should be now
 fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool | IoError:
   let old = sys.fs.read(if f == "-" then "/dev/stdin" else f)?
-  let new = match fmt.format(old, known_rules(f, old)):
-    s: Str -> s
-    e: reader.Error:
-      return bad(driver.show(f, old, e))
+  let new = fmt.format(old, known_rules(f, old)) else(e):
+    return bad(driver.show(f, old, e))
   if check:
     if new != old:
       io.print(f)
@@ -138,26 +136,24 @@ fn known_rules(path_: Str, text: Str, fs: cap Fs) -> fmt.Rules:
       if k.text == "as":
         break
       name += k.text
-    match module_text(path_, name):
-      s: Str -> fmt.rules(groups(s), &out)
-      None -> ()
+    let s = module_text(path_, name)
+    if s is Str:
+      fmt.rules(groups(s), &out)
   out
 fn groups(text: Str) -> [reader.Node]:
   match reader.read(text, 0):
     n: reader.Node -> n.kids
     reader.Error -> []
 # Paths start at the folder of the main file, which can be the one of this file or any around it.
-fn module_text(from: Str, name: Str, fs: cap Fs) -> Str | None:
-  match files.library(name):
-    s: Str:
-      return s
-    None -> ()
+fn module_text(from: Str, name: Str, fs: cap Fs) -> Str?:
+  let s = files.library(name)
+  if s is Str:
+    return s
   var dir = driver.folder(from)
   while true:
-    match fs.read(path.join(dir, name.replace(".", "/") + ".water")):
-      s: Str:
-        return s
-      IoError -> ()
+    let s = fs.read(path.join(dir, name.replace(".", "/") + ".water"))
+    if s is Str:
+      return s
     if dir == "" or dir == "/":
       return None
     dir = driver.folder(dir[0..dir.len() - 1])

@@ -113,7 +113,7 @@ fn less(a: Num, b: Num) -> Bool:
   if a.neg != b.neg:
     return a.neg
   if a.neg then b.n < a.n else a.n < b.n
-fn plus(a: Num, b: Num) -> Num | None:
+fn plus(a: Num, b: Num) -> Num?:
   if a.neg == b.neg:
     let sum = a.n + b.n
     if sum < a.n:
@@ -122,7 +122,7 @@ fn plus(a: Num, b: Num) -> Num | None:
   if a.n >= b.n:
     return signed(a.neg, a.n - b.n)
   signed(b.neg, b.n - a.n)
-fn times(a: Num, b: Num) -> Num | None:
+fn times(a: Num, b: Num) -> Num?:
   if a.n != 0 and a.n * b.n / a.n != b.n:
     return None
   signed(a.neg != b.neg, a.n * b.n)
@@ -132,7 +132,7 @@ fn minus(a: Num) -> Num:
 fn from_bits(n: U64, neg: Bool) -> Num:
   signed(neg, if neg then 0 - n else n)
 
-fn apply(op: Str, a: Num, b: Num) -> Num | None:
+fn apply(op: Str, a: Num, b: Num) -> Num?:
   match op:
     "||" -> truth(a.n != 0 or b.n != 0)
     "&&" -> truth(a.n != 0 and b.n != 0)
@@ -197,7 +197,7 @@ struct Declarator:
   name: Str  # may be empty
   ty: CTy
 # A name is missing, or something else that this version does not read.
-struct Unread:
+error Unread:
   msg: Str = ""
 
 struct Parser:
@@ -267,7 +267,7 @@ struct Parser:
 
   # Declaration specifiers
   fn specs(self: inout Self) -> Specs | Unread:
-    var ty: CTy | None = None
+    var ty: CTy? = None
     var constant = false
     var typedef = false
     var words: [Str] = []
@@ -383,7 +383,7 @@ struct Parser:
       t = of.ty
     if not self.eat!("{{"):
       return t
-    var next: Num | None = num(0)
+    var next: Num? = num(0)
     while not self.eat!("}}"):
       let n = self.id()
       if n == "":
@@ -551,13 +551,13 @@ struct Parser:
   # ---- constants
 
   # The value of an integer constant expression
-  fn eval(self, t: [Tok], depth: Int) -> Num | None:
+  fn eval(self, t: [Tok], depth: Int) -> Num?:
     var i = 0
     let v = self.binary(t, &i, 0, depth)?
     if i == t.len():
       return v
     None
-  fn binary(self, t: [Tok], i: inout Int, lv: Int, depth: Int) -> Num | None:
+  fn binary(self, t: [Tok], i: inout Int, lv: Int, depth: Int) -> Num?:
     if depth > 60:
       return None
     if lv == 10:
@@ -569,7 +569,7 @@ struct Parser:
       let b = self.binary(t, &i, lv + 1, depth)?
       a = apply(op, a, b)?
     a
-  fn unary(self, t: [Tok], i: inout Int, depth: Int) -> Num | None:
+  fn unary(self, t: [Tok], i: inout Int, depth: Int) -> Num?:
     if i >= t.len():
       return None
     let x = t[i]
@@ -604,13 +604,12 @@ struct Parser:
       _ -> None
 
   # The value of a `#define`
-  fn constant(self, t: [Tok], depth: Int) -> Value | None:
+  fn constant(self, t: [Tok], depth: Int) -> Value?:
     if t.is_empty() or depth > 20:
       return None
-    match self.eval(t, 0):
-      v: Num:
-        return integer(v)
-      None -> ()
+    let v = self.eval(t, 0)
+    if v is Num:
+      return integer(v)
     let n = t.len()
     if n == 1 and t[0].kind == ID:
       if not self.defines.has(t[0].s):
@@ -683,7 +682,7 @@ fn strip(s: Str, ends: Str) -> Str:
     n -= 1
   s[0..n]
 # An integer literal
-fn whole(s: Str) -> Num | None:
+fn whole(s: Str) -> Num?:
   let d = strip(s, "uUlL").lower()
   var base: U64 = 10
   var from = 0
@@ -706,21 +705,21 @@ fn whole(s: Str) -> Num | None:
       return None
     n = n * base + x
   Num(neg: false, n: n)
-fn decimal(s: Str) -> Value | None:
+fn decimal(s: Str) -> Value?:
   match strip(s, "fFlL").parse_float():
     v: F64:
       if v - v != 0.0:
         return None
       Value(ty: "F64", kind: ast.Num(text: str(v)))
     ParseError -> None
-fn integer(v: Num) -> Value | None:
+fn integer(v: Num) -> Value?:
   let max = U64(1) << 63
   if v.neg and v.n > max:
     return None
   if v.neg:
     return Value(ty: "", kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: ast.Num(text: str(v.n)))]))
   Value(ty: if v.n >= max then "U64" else "", kind: ast.Num(text: str(v.n)))
-fn literal(b: [U8]) -> Value | None:
+fn literal(b: [U8]) -> Value?:
   if not is_utf8(b):
     return None
   var q = ""
@@ -812,10 +811,8 @@ fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos:
     if x.starts_with("-I"):
       command.push!(x)
   command.push!("-")
-  let out = match process.capture(command, "#include \"{header}\"\n"):
-    o: Output -> o
-    e: IoError:
-      return IoError(msg: "cannot run " + e.msg)
+  let out = process.capture(command, "#include \"{header}\"\n") else(e):
+    return IoError(msg: "cannot run " + e.msg)
   if out.code != 0:
     let errors = out.err.lines().filter(l => l.contains("error"))
     return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
@@ -865,9 +862,9 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
       p.aliases.push!(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
       out.set!(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
   for e in c.consts.entries:
-    match integer(e.value):
-      v: Value -> add_const(&p, &out, e.key, v, pos)
-      None -> ()
+    let v = integer(e.value)
+    if v is Value:
+      add_const(&p, &out, e.key, v, pos)
   # A `#define` may give a function another name.
   for n in order:
     if c.defines.has(n):
@@ -898,7 +895,7 @@ fn name_structs(c: Parser, types: [Str]) -> Map<Str, Str>:
 fn named(n: Str, pos: Pos) -> ast.Ty:
   ast.Ty(kind: ast.Path(pos: pos, name: n, args: [], mark: 0))
 fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Value, pos: Pos):
-  let ty: ast.Ty | None = if v.ty != "" then named(v.ty, pos) else None
+  let ty: ast.Ty? = if v.ty != "" then named(v.ty, pos) else None
   p.consts.push!(ast.Const(name: ast.Name(s: n, mark: 0, pos: pos), ty: ty, value: Expr(pos: pos, kind: v.kind)))
   out.set!(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
 fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):

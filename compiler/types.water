@@ -217,11 +217,7 @@ struct Types:
     t == NONE or self.all[t].kind == STRUCT and self.all[t].flag
   # The members of `t` that do or do not fail
   fn side(self, t: Int, kept: Bool) -> [Int]:
-    let ms = self.members(t)
-    if not kept or reader.any(ms, m => self.fails(m)):
-      return ms.filter(m => self.fails(m) != kept)
-    # TODO(seed-3): older code counts on the first member
-    ms[0..1]
+    self.members(t).filter(m => self.fails(m) != kept)
   # The capabilities in a capability or bundle
   fn caps(self, t: Int) -> [Int]:
     match self.all[t].kind:
@@ -385,11 +381,9 @@ struct Types:
     let env = self.env_of(p, t)
     let d = self.all[t].decl
     for f in p.structs[d].fields:
-      match self.resolve!(p, f.ty, env):
-        x: Int:
-          self.all[t].fields.push!(Field(name: f.name.s, ty: x))
-        e: Error:
-          break
+      let x = self.resolve!(p, f.ty, env) else(e):
+        break
+      self.all[t].fields.push!(Field(name: f.name.s, ty: x))
   # What the types in a struct's declaration mean
   fn env_of(self, p: Prog, t: Int) -> Env:
     let i = self.all[t]
@@ -464,30 +458,28 @@ struct Types:
     open.push!(Open(module: m, name: n))
     for path in p.bundles[p.mods[m].decls[n].at]:
       let missing = reader.fail("E101", path.pos, "no capability named `" + path.s + "`")
-      match p.find(m, path.s, path.mark):
-        None:
-          return missing
-        f: prog.Found:
-          var inner: [Int] = []
-          if f.decl.kind == prog.CAP:
-            if p.caps[f.decl.at].generics.len() > 0:
-              return reader.fail("E111", path.pos, "`" + path.s + "` takes type arguments, so it cannot be in a bundle")
-            inner.push!(self.cap_of!(p, f.module, f.name, []))
-          else if f.decl.kind == prog.BUNDLE:
-            for o in open:
-              if o.module == f.module and o.name == f.name:
-                return reader.fail("E110", path.pos, "the bundle `" + f.name + "` contains itself")
-            # An error inside the other bundle is reported there. A clash between the two is reported here.
-            self.bundle!(p, f.module, f.name, &open, &inner)?
-          else:
-            return missing
-          for t in inner:
-            if self.any_same(out, t):
-              return reader.fail("E122", path.pos, "this puts `" + self.show(t) + "` into the bundle twice")
-            for o in out:
-              if self.all[o].name == self.all[t].name:
-                return reader.fail("E122", path.pos, "two members of the bundle would be called `" + self.all[t].name + "`")
-            out.push!(t)
+      let f = p.find(m, path.s, path.mark) else:
+        return missing
+      var inner: [Int] = []
+      if f.decl.kind == prog.CAP:
+        if p.caps[f.decl.at].generics.len() > 0:
+          return reader.fail("E111", path.pos, "`" + path.s + "` takes type arguments, so it cannot be in a bundle")
+        inner.push!(self.cap_of!(p, f.module, f.name, []))
+      else if f.decl.kind == prog.BUNDLE:
+        for o in open:
+          if o.module == f.module and o.name == f.name:
+            return reader.fail("E110", path.pos, "the bundle `" + f.name + "` contains itself")
+        # An error inside the other bundle is reported there. A clash between the two is reported here.
+        self.bundle!(p, f.module, f.name, &open, &inner)?
+      else:
+        return missing
+      for t in inner:
+        if self.any_same(out, t):
+          return reader.fail("E122", path.pos, "this puts `" + self.show(t) + "` into the bundle twice")
+        for o in out:
+          if self.all[o].name == self.all[t].name:
+            return reader.fail("E122", path.pos, "two members of the bundle would be called `" + self.all[t].name + "`")
+        out.push!(t)
     open.pop!()
     ()
 
@@ -529,38 +521,36 @@ struct Types:
       t: ast.Path -> self.resolve_path!(p, t, env)
 
   fn resolve_cap(self: inout Self, p: Prog, c: ast.Path, env: Env) -> Int | Error:
-    match p.find(env.module, c.name, c.mark):
-      None -> ()
-      f: prog.Found:
-        let need = if f.decl.kind == prog.CAP then f.decl.at else -1
-        if need >= 0 and p.caps[need].generics.len() != c.args.len():
-          return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
-        if need >= 0:
-          let args = self.resolve_all!(p, c.args, env)?
-          return self.cap_of!(p, f.module, f.name, args)
-        if f.decl.kind == prog.BUNDLE:
-          if c.args.len() > 0:
-            return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)")
-          var ts: [Int] = []
-          var open: [Open] = []
-          self.bundle!(p, f.module, f.name, &open, &ts)?
-          # Few enough for a simple sort
-          for i in 1..ts.len():
-            var k = i
-            while k > 0 and self.all[ts[k]].key < self.all[ts[k - 1]].key:
-              ts.swap!(k, k - 1)
-              k -= 1
-          let id = p.mods[f.module].name + "::" + f.name
-          return self.make!(Info(kind: CAPS, id: id, parts: ts, size: 8, ptr: true))
+    let f = p.find(env.module, c.name, c.mark)
+    if f is prog.Found:
+      let need = if f.decl.kind == prog.CAP then f.decl.at else -1
+      if need >= 0 and p.caps[need].generics.len() != c.args.len():
+        return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
+      if need >= 0:
+        let args = self.resolve_all!(p, c.args, env)?
+        return self.cap_of!(p, f.module, f.name, args)
+      if f.decl.kind == prog.BUNDLE:
+        if c.args.len() > 0:
+          return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)")
+        var ts: [Int] = []
+        var open: [Open] = []
+        self.bundle!(p, f.module, f.name, &open, &ts)?
+        # Few enough for a simple sort
+        for i in 1..ts.len():
+          var k = i
+          while k > 0 and self.all[ts[k]].key < self.all[ts[k - 1]].key:
+            ts.swap!(k, k - 1)
+            k -= 1
+        let id = p.mods[f.module].name + "::" + f.name
+        return self.make!(Info(kind: CAPS, id: id, parts: ts, size: 8, ptr: true))
     reader.fail("E101", c.pos, "no capability named `" + c.name + "`")
 
   fn resolve_path(self: inout Self, p: Prog, t: ast.Path, env: Env) -> Int | Error:
     if t.name == "Array" or t.name == "Simd" or t.name == "Mask":
       if t.args.len() == 2:
-        match t.args[1].kind:
-          n: ast.Number:
-            return self.fixed!(p, t, n.text, env)
-          _ -> ()
+        let n = t.args[1].kind
+        if n is ast.Number:
+          return self.fixed!(p, t, n.text, env)
       let sample = if t.name == "Array" then "write `Array<Type, 16>`, with a number" else "write `" + t.name + "<Type, 16>`, with a number"
       return reader.fail("E111", t.pos, sample)
     let args = self.resolve_all!(p, t.args, env)?
@@ -579,25 +569,24 @@ struct Types:
       return self.soa!(args[0])
     if t.name == "Chan" and args.len() == 1:
       return self.chan_of!(args[0], t.pos)
-    match p.find(env.module, t.name, t.mark):
-      None -> reader.fail("E101", t.pos, "no type named `" + t.name + "`")
-      f: prog.Found:
-        var want = 0
-        match f.decl.kind:
-          prog.STRUCT:
-            want = p.structs[f.decl.at].generics.len()
-          prog.ALIAS:
-            want = p.aliases[f.decl.at].generics.len()
-          prog.CAP | prog.BUNDLE:
-            return reader.fail("E105", t.pos, "`" + f.name + "` is a capability; write `cap " + f.name + "`")
-          _:
-            return reader.fail("E101", t.pos, "`" + f.name + "` is not a type")
-        if want != args.len():
-          return reader.fail("E111", t.pos, "`" + f.name + "` takes " + str(want) + " type argument(s)")
-        if f.decl.kind == prog.STRUCT:
-          return self.struct_of!(p, f.module, f.name, args)
-        let a = p.aliases[f.decl.at]
-        self.resolve!(p, a.ty, Env(module: f.module, names: plain(a.generics), types: args))
+    let f = p.find(env.module, t.name, t.mark) else:
+      return reader.fail("E101", t.pos, "no type named `" + t.name + "`")
+    var want = 0
+    match f.decl.kind:
+      prog.STRUCT:
+        want = p.structs[f.decl.at].generics.len()
+      prog.ALIAS:
+        want = p.aliases[f.decl.at].generics.len()
+      prog.CAP | prog.BUNDLE:
+        return reader.fail("E105", t.pos, "`" + f.name + "` is a capability; write `cap " + f.name + "`")
+      _:
+        return reader.fail("E101", t.pos, "`" + f.name + "` is not a type")
+    if want != args.len():
+      return reader.fail("E111", t.pos, "`" + f.name + "` takes " + str(want) + " type argument(s)")
+    if f.decl.kind == prog.STRUCT:
+      return self.struct_of!(p, f.module, f.name, args)
+    let a = p.aliases[f.decl.at]
+    self.resolve!(p, a.ty, Env(module: f.module, names: plain(a.generics), types: args))
 
   # `Array<T, n>`, `Simd<T, n>` or `Mask<T, n>`
   fn fixed(self: inout Self, p: Prog, t: ast.Path, n: Str, env: Env) -> Int | Error:

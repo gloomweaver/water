@@ -39,41 +39,40 @@ fn qbe(ir: Str, platform: Str) -> Str:
 fn qbe_line(l: Str, x86: Bool, vectors: inout Str) -> Str:
   if l.starts_with("\tstorev "):
     return "\tblit " + l[8..l.len()] + ", 16"
-  match l.find(" ="):
-    None -> l
-    i: Int:
-      let to = l[1..i]
-      let class = l[i + 2..i + 3]
-      let rest = l[i + 4..l.len()]
-      let end = rest.find(" ").value_or(rest.len())
-      let op = rest[0..end]
-      let args = rest[min(end + 1, rest.len())..rest.len()]
-      let name = op.replace(".", "_")
-      if class == "v":
-        vectors += "\t{to} =l alloc8 16\n"
-        if op == "loadv":
-          return "\tblit {args}, {to}, 16"
-        let from = match op:
-          "splat.s" -> "s"
-          "splat.d" -> "d"
-          "splat.b" | "splat.h" | "splat.w" -> "w"
-          _ -> "l"
-        let list = args.replace(", ", ", l ")
-        return "\tcall $rt_{name}(l {to}, {from} {list})"
-      var from = ""
-      match op:
-        "ctz" | "clz" | "popcnt" | "vany":
-          from = "l"
-        "stosi" | "stoui" if x86:
-          from = "s"
-        "dtosi" | "dtoui" if x86:
-          from = "d"
-        _:
-          if op.starts_with("vbits."):
-            from = "l"
-      if from == "":
-        return l
-      "\t{to} ={class} call $rt_{name}({from} {args})"
+  let i = l.find(" =") else:
+    return l
+  let to = l[1..i]
+  let class = l[i + 2..i + 3]
+  let rest = l[i + 4..l.len()]
+  let end = rest.find(" ") ?? rest.len()
+  let op = rest[0..end]
+  let args = rest[min(end + 1, rest.len())..rest.len()]
+  let name = op.replace(".", "_")
+  if class == "v":
+    vectors += "\t{to} =l alloc8 16\n"
+    if op == "loadv":
+      return "\tblit {args}, {to}, 16"
+    let from = match op:
+      "splat.s" -> "s"
+      "splat.d" -> "d"
+      "splat.b" | "splat.h" | "splat.w" -> "w"
+      _ -> "l"
+    let list = args.replace(", ", ", l ")
+    return "\tcall $rt_{name}(l {to}, {from} {list})"
+  var from = ""
+  match op:
+    "ctz" | "clz" | "popcnt" | "vany":
+      from = "l"
+    "stosi" | "stoui" if x86:
+      from = "s"
+    "dtosi" | "dtoui" if x86:
+      from = "d"
+    _:
+      if op.starts_with("vbits."):
+        from = "l"
+  if from == "":
+    return l
+  "\t{to} ={class} call $rt_{name}({from} {args})"
 
 # ------------------------------------------------------------- reading
 
@@ -133,10 +132,10 @@ struct Line:
   i: Int = 0
 
   fn peek(self) -> Str:
-    self.ws.get(self.i).value_or("")
+    self.ws.get(self.i) ?? ""
   fn next(self: inout Self) -> Str:
     self.i += 1
-    self.ws.get(self.i - 1).value_or("")
+    self.ws.get(self.i - 1) ?? ""
   fn eat(self: inout Self, w: Str) -> Bool:
     if self.peek() != w:
       return false
@@ -302,7 +301,7 @@ fn close(fun: Fun, line: Int) -> () | IoError:
 struct Shape:
   args: Str
   gives: Str
-fn shape(op: Str) -> Shape | None:
+fn shape(op: Str) -> Shape?:
   match op:
     "add" | "sub" | "mul" | "div" -> Shape(args: "==", gives: "wlsd")
     "rem" | "udiv" | "urem" | "and" | "or" | "xor" -> Shape(args: "==", gives: "wl")
@@ -329,7 +328,7 @@ fn shape(op: Str) -> Shape | None:
     "vnot" -> Shape(args: "v", gives: "v")
     "vany" -> Shape(args: "v", gives: "w")
     _ -> shape_of_lanes(op)
-fn shape_of_lanes(op: Str) -> Shape | None:
+fn shape_of_lanes(op: Str) -> Shape?:
   if op.len() < 4:
     return None
   let last = op[op.len() - 1..op.len()]
@@ -408,8 +407,8 @@ fn verify_fun(fun: Fun, signatures: inout Map<Str, Signature>) -> () | IoError:
   ()
 
 # The registers that are set at the start of each block, on every way there
-fn ways(fun: Fun, classes: Map<Str, Str>, labels: Map<Str, Int>) -> [Map<Str, Bool> | None] | IoError:
-  var set: [Map<Str, Bool> | None] = []
+fn ways(fun: Fun, classes: Map<Str, Str>, labels: Map<Str, Int>) -> [Map<Str, Bool>?] | IoError:
+  var set: [Map<Str, Bool>?] = []
   for _ in fun.blocks:
     set.push!(None)
   var start = Map<Str, Bool>()
@@ -454,10 +453,8 @@ fn verify_ins(fun: Fun, i: Ins, block: Int, now: Map<Str, Bool>, classes: Map<St
   else if i.op == "ret":
     want = fun.ret
   else:
-    let s = match shape(i.op):
-      s: Shape -> s
-      None:
-        return wrong(i.line, "unknown instruction `{i.op}`")
+    let s = shape(i.op) else:
+      return wrong(i.line, "unknown instruction `{i.op}`")
     if (i.to == "") != (s.gives == "") or not s.gives.contains(i.class):
       return wrong(i.line, "`{i.op}` cannot give a `{i.class}`")
     want = s.args.replace("=", i.class)
