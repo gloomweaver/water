@@ -233,7 +233,7 @@ The language gives the code no way to reach anything. Nobody has audited the com
 ### What it costs
 
 * **A program carries it only if `main` takes `cap Eval`.** Then it is about 6 MB larger, and has the front half of the compiler and Cranelift in it. It needs no compiler, linker or temporary files where it runs.
-* **Time:** about 15 ms for the first call, 1 to 3 ms for new code after that, and 0.2 ms for code that ran before, also with other values (measured on Linux).
+* **Time:** about 11 ms for the first call, 7 ms for new code after that, and 0.2 ms for code that ran before, also with other values (measured on Linux).
 * `eval` blocks the task that calls it. Several tasks can call it at once; there is at most one process for each core. Each run is a copy of its process that ends with it, so no run sees anything of another.
 
 ## Tests
