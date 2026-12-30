@@ -88,7 +88,8 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
 * **`cap Proc`:** `run(command)`, and `capture(command, input)` for the output. `start`, `send`, `receive` and `stop` are for a program that runs next to
   this one. A command is a list such as `["git", "status"]`, and there is no shell in between. `exit(code)` ends this program.
 * **`cap Net`:** TCP with `connect`, `listen`, `accept`, `read`, `write` and `close`, and UDP with `open_udp`, `send_to`, `receive` and `close_udp`. `connect_tls` is
-  a `connect` that encrypts, see [below](#https).
+  a `connect` that encrypts, see [below](#https). `read(conn, max)` gives at most 1 MiB at once. A task that waits in it holds no buffer, except for an encrypted
+  connection, where it holds one of `max` bytes.
 * **`cap Rand`:** `bits()` gives 64 unpredictable bits.
 * **`cap Eval`:** `eval(code, env: {name: value}, caps: [])`, see [permissions.md](permissions.md#eval-code-from-outside).
 * **`cap Scope`:** tasks, and `Chan<T>` between them, see [syntax.md](syntax.md) 2.9. `AtomicInt` is a number that tasks share.
@@ -380,6 +381,10 @@ request is an `App` around an `App`, as `web.Logged` is.
 
 * `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256)` limits the size of a body, each wait for a client, and how many connections are open at once. There is no limit for
   the time that a handler takes.
+* **Memory:** a connection that waits for its next request takes the stack of its task ([syntax.md](syntax.md#29-structured-concurrency-cap-scope-and-chant)) and well under 1 KiB
+  besides. It has no buffer, and the text of the last request is gone. While the handler runs, the request is in memory once. While a body arrives, it can take more than its size for
+  a moment, so with large bodies `body` times `tasks` is what the server has to have room for at least. The operating system has buffers of its own for each connection, which
+  do not count as memory of the program.
 * `net.stop(l)` ends `serve` after the answers that are being made. Nothing calls it when the system stops the program.
 * **A panic in a handler ends the whole server**, such as an index out of range or a number that does not fit. Check what comes from outside.
 * There is no TLS and nothing against forged requests except the `SameSite` of cookies. Uploads of files (`multipart/form-data`) are not taken apart.

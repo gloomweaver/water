@@ -69,7 +69,7 @@ typedef struct { Chunk *head; pthread_mutex_t lock; Mapping *maps; } Arena;
 // A task may go on in another thread after it waited. The first part of this goes with it, and the rest belongs to the thread.
 typedef struct Here {
   Arena *current_; jmp_buf *catcher_; struct Callback *callbacks_; struct Frame *frames_; int last_errno_; const char *last_msg_;
-  struct Runner *runner_; Chunk *spare_; char *sb_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
+  struct Runner *runner_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
 } Here;
 __attribute__((used, visibility("hidden"))) __thread Here rt_here;
@@ -95,6 +95,7 @@ static NOINLINE Here *here(void) { Here *p = &rt_here; __asm__ volatile("" : "+r
 #define last_errno (here()->last_errno_)
 #define last_msg (here()->last_msg_)
 #define sb (here()->sb_)
+#define io (here()->io_)
 #define sn (here()->sn_)
 #define sc (here()->sc_)
 #define chan_state (here()->chan_state_)
@@ -905,14 +906,19 @@ static NOINLINE Task *parkable(void) { Here *h = here(); return h->runner_ && !h
 
 // ---- stacks
 
-static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot, *cold; static int hot_count, hot_least;
+static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot; static int hot_count, hot_least;
+static char **cold; static int64_t cold_count, cold_room;  // the lower ends of stacks without memory
 static Task *top_of(char *low) { return (Task *)(((uintptr_t)low + STACK - sizeof(Task)) & ~(uintptr_t)63); }
+static void stack_cold(char *low) {  // under `stack_lock`
+  if (cold_count == cold_room) { cold_room = cold_room ? 2 * cold_room : 64; cold = realloc(cold, cold_room * sizeof *cold); if (!cold) die_oom(); }
+  cold[cold_count++] = low;
+}
 static Task *stack_new(void) {
   pthread_mutex_lock(&stack_lock);
   Task *t = hot;
   if (t) { hot = t->next; if (--hot_count < hot_least) hot_least = hot_count; }
   else {
-    if (!cold) {
+    if (!cold_count) {
       int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
 #ifdef MAP_STACK
       flags |= MAP_STACK;
@@ -928,10 +934,10 @@ static Task *stack_new(void) {
         e = madvise(low, page, 102);  // MADV_GUARD_INSTALL, which does not split the mapping
 #endif
         if (e && mprotect(low, page, PROT_NONE)) { fprintf(stderr, "cannot start a task: %s\n", strerror(errno)); exit(1); }
-        Task *k = top_of(low); k->low = low; k->next = cold; cold = k;
+        stack_cold(low);
       }
     }
-    t = cold; cold = t->next;
+    char *low = cold[--cold_count]; t = top_of(low); t->low = low;
   }
   pthread_mutex_unlock(&stack_lock);
   return t;
@@ -948,16 +954,16 @@ static void stacks_cool(void) {
   hot_count -= n; hot_least = hot_count;
   pthread_mutex_unlock(&stack_lock);
   while (t) {
-    Task *next = t->next; char *top = (char *)((uintptr_t)t & ~(uintptr_t)(page - 1));
+    // All of it, also the page with the `Task`
+    Task *next = t->next; char *low = t->low;
 #ifdef __APPLE__
-    madvise(t->low + page, top - t->low - page, MADV_FREE);
+    madvise(low + page, STACK - page, MADV_FREE);
 #else
-    madvise(t->low + page, top - t->low - page, MADV_DONTNEED);
+    madvise(low + page, STACK - page, MADV_DONTNEED);
 #endif
-    pthread_mutex_lock(&stack_lock); t->next = cold; cold = t; pthread_mutex_unlock(&stack_lock);
+    pthread_mutex_lock(&stack_lock); stack_cold(low); pthread_mutex_unlock(&stack_lock);
     t = next;
   }
-
 }
 
 // ---- who runs where
@@ -1436,14 +1442,18 @@ static Sock sock_get(int64_t id, char kind) {
 }
 // Takes it out of the table. The caller closes the copy after it gave back the lock, because that can take a while.
 static Sock sock_take(struct Socks *t, Sock *s) { Sock r = *s; s->kind = -1; s->users = t->free; t->free = s - t->all; return r; }
+// What arrives is read into a buffer that belongs to the thread and is copied from there. A task must not keep it while it waits, so that
+// a connection that waits has no buffer.
+enum { IO_ROOM = 1 << 16 };
+static char *io_room(void) { if (!io && !(io = malloc(IO_ROOM))) die_oom(); return io; }
 static void sock_close(Sock s) {
   if (s.fd < 0) return;
   if (s.tls) s.how->end(s.tls);
   if (s.wake[0] >= 0) { close(s.wake[0]); close(s.wake[1]); }
   else if (s.kind == CONN) {
     // Closing with unread input would reset the connection, and the other side could lose the last answer.
-    char b[4096]; shutdown(s.fd, SHUT_WR);
-    for (int i = 0; i < 256 && recv(s.fd, b, sizeof b, MSG_DONTWAIT) > 0; i++) {}
+    char *b = io_room(); shutdown(s.fd, SHUT_WR);
+    for (int i = 0; i < 16 && recv(s.fd, b, IO_ROOM, MSG_DONTWAIT) > 0; i++) {}
   }
   close(s.fd); desc_free(s.desc);
 }
@@ -1621,12 +1631,17 @@ void rt_net_read(Str *o, int64_t id, int64_t max) {
   Sock s = sock_get(id, CONN);
   if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
   if (max > 1 << 20) max = 1 << 20;
-  char *b = malloc(max); if (!b) die_oom();
-  ssize_t n;
-  if (s.tls) n = s.how->read(s.tls, b, max);
-  else { int64_t end = 0; while ((n = recv(s.fd, b, max, MSG_DONTWAIT)) < 0 && sock_again(&s, 0, &end)) {} }
+  char *own = 0, *b; ssize_t n; int64_t end = 0;
+  if (s.tls) { b = own = malloc(max); if (!b) die_oom(); n = s.how->read(s.tls, b, max); }
+  else for (;;) {
+    // After a wait the task may be in another thread.
+    b = max <= IO_ROOM ? io_room() : (own = malloc(max)); if (!b) die_oom();
+    n = recv(s.fd, b, max, MSG_DONTWAIT); if (n >= 0) break;
+    int e = errno; free(own); own = 0; errno = e;
+    if (!sock_again(&s, 0, &end)) break;
+  }
   if (n >= 0) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
-  free(b); sock_put(id);
+  free(own); sock_put(id);
 }
 void rt_net_write(int64_t id, Str *data) {
   last_errno = 0; last_msg = 0;
@@ -1696,10 +1711,9 @@ void rt_udp_recv(Str *o, int64_t id, int64_t ns) {
   Sock s = sock_get(id, UDP);
   if (s.fd < 0) { fail_with(EBADF, "the socket is closed"); return; }
   int64_t end = rt_clock_mono() + ns;
-  char *b = malloc(65536); if (!b) die_oom();
   for (;;) {
     struct sockaddr_storage a; socklen_t m = sizeof a; char port[8];
-    ssize_t n = recvfrom(s.fd, b, 65536, MSG_DONTWAIT, (struct sockaddr *)&a, &m);
+    char *b = io_room(); ssize_t n = recvfrom(s.fd, b, IO_ROOM, MSG_DONTWAIT, (struct sockaddr *)&a, &m);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
       int k = sock_wait(s.fd, s.wake[0], s.desc, 0, ns > 0 ? end : 0);
       if (k < 0) fail_with(EBADF, "the socket is closed");
@@ -1711,7 +1725,7 @@ void rt_udp_recv(Str *o, int64_t id, int64_t ns) {
     from_port = atoi(port);
     Str r = {b, n, 0}; rt_str_copy(o, &r); break;
   }
-  free(b); sock_put(id);
+  sock_put(id);
 }
 void rt_udp_host(Str *o) { Str r = {from_host, strlen(from_host), 0}; rt_str_copy(o, &r); }
 int64_t rt_udp_port(void) { return from_port; }
@@ -2121,7 +2135,7 @@ static NOINLINE void run_fn(void (*run)(Fn *), Fn *f) { run(f); rt_fn_drop(f); }
 static void *thread_main(void *p) {
   Thread *t = p; Scope *s = t->in;
   if (rt_thread_begins) rt_thread_begins();
-  run_fn(t->run, &t->f); free(sb); free(spare);
+  run_fn(t->run, &t->f); free(sb); free(io); free(spare);
   if (rt_thread_ends) rt_thread_ends();
   pthread_mutex_lock(&s->lock);
   t->next = s->done; s->done = t; if (!--s->running) line_wake_all(&s->ended);
