@@ -111,7 +111,6 @@ Each needs an `import`, such as `import std.json`.
 | `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection. `@json` is for structs, see [below](#json-for-structs-json) |
 | `std.http` | an HTTP/1.1 client, also for `https:`, and a server without TLS. `get`, `post`, `send` and `serve` |
 | `std.log` | a log with levels and named values, for people or as JSON, see [below](#logging) |
-| `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |
 | `std.web` | routes, replies, files from a folder and a log for a web backend, see [below](#web-backends-stdweb) |
 | `std.html` | `html!:` makes a page and checks it while the program is compiled, see [below](#pages-stdhtml) |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
@@ -119,7 +118,6 @@ Each needs an `import`, such as `import std.json`.
 | `std.gzip` | `pack` and `unpack` for gzip, zlib and deflate, `Writer` and `Reader` for data of any size. See [below](#packed-data-stdgzip) |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
 | `std.time` | moments, dates, spans and time zones, and texts of them, see [below](#dates-and-times-stdtime) |
-| `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords |
 | `std.encoding` | `hex`, `base64` and `base64_url`, and `from_hex` and so on for the way back |
 | `std.csv` | `parse(text)` gives a list of rows, `write(rows)` a text. `Reader` reads a large file row by row |
 | `std.crypto` | hashes, HMAC, random bytes, passwords and signed values, [see below](#keys-and-passwords-stdcrypto) |
@@ -172,6 +170,7 @@ fn zen(net: cap GitHub) -> Str | http.HttpErr | NetError:
 * `http.get` does not follow redirects, and does not use a proxy.
 * `net.connect_tls(host, port, timeout)` is the same for other protocols. Its `Conn` works like any other. A connection that begins without encryption
   cannot change to it.
+
 ## Pages: `std.html`
 
 ```water
@@ -228,6 +227,7 @@ What a `{...}` takes depends on where it stands:
   undoes. Never call it with text from outside.
 * `{{` and `}}` stand for braces, also in styles and scripts.
 * An address may lead to any server. Check it yourself before it goes into the `src` of a `<script>`.
+
 ## Logging
 
 `std.log` writes entries with a level, a message and values that have names. The log is a capability: a function that logs has `cap log.Log` in
@@ -381,6 +381,7 @@ request is an `App` around an `App`, as `web.Logged` is.
 * `net.stop(l)` ends `serve` after the answers that are being made. Nothing calls it when the system stops the program.
 * **A panic in a handler ends the whole server**, such as an index out of range or a number that does not fit. Check what comes from outside.
 * There is no TLS and nothing against forged requests except the `SameSite` of cookies. Uploads of files (`multipart/form-data`) are not taken apart.
+
 ## Dates and times: `std.time`
 
 | Type | Is |
@@ -451,6 +452,7 @@ fn shown(at: time.Moment, name: Str, fs: cap Fs.limit(read: "/usr/share/zoneinfo
 **Limits.** Years go from 0 to 9999, and a `Moment` from 1677 to 2262, which is what an `Int` of nanoseconds has room for. Numbers and texts from outside give a `TimeError` if they do not fit:
 `time.date(y, m, d)`, `time.from_unix(seconds)` and everything that reads. Calculating beyond the limits, or with a `Date` that does not exist, stops the program, like an `Int` that does not
 fit. Leap seconds are read as the second after them. Dates before 1582 go by today's calendar, not by the one of their time. Names of months and weekdays are English.
+
 ## Tables: `std.csv`
 
 ```water
@@ -514,6 +516,7 @@ fn user_of(cookie: Str, key: crypto.Key, clock: cap Clock) -> Str | crypto.Signe
 * Secrets stay in memory after their use, until something else is written there. A `Str` with a key can also be printed, unlike a `Key`, whose text is `Key(..)`.
 * If a login answers sooner for a name that does not exist, it shows which names do. Check the password against some stored text in that case, too.
 * There is no encryption, SHA-1 or MD5.
+
 ## Packed data: `std.gzip`
 
 `pack(text)` makes a text shorter, in the format of `.gz` files, and `unpack(data)` is the way back:
