@@ -365,7 +365,8 @@ void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
 void rt_io_print(Str *s) { flockfile(stdout); fwrite(s->p, 1, s->n, stdout); putchar('\n'); funlockfile(stdout); }
 void rt_io_eprint(Str *s) { fflush(stdout); flockfile(stderr); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); funlockfile(stderr); }
 void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
-void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
+void rt_show_crash(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
+void rt_show_fail(const char *pos) { rt_show_crash(pos); }
 
 
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
