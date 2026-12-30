@@ -1,7 +1,7 @@
 # Water IR
 
 The compiler turns a program into this language, and every backend reads it. A backend only translates: whatever an operation means is
-fixed here, so a program behaves the same with each of them. `water ir file.water` prints it, `compiler/ir.water` and `src/ir.rs` read and check it.
+fixed here, so a program behaves the same with each of them. `water ir file.water` prints it, `compiler/ir.water` and `backend/cranelift/src/water.rs` read and check it.
 
 It looks like the input of [QBE](https://c9x.me/compile/), the first backend, but it is smaller, and it does not leave results to the processor.
 
