@@ -50,14 +50,12 @@ What ignore files such as `.gitignore` name, hidden files and binary files are l
 | `main`, `args`, `settings`, `plan` | the flags, and what they mean together |
 | `walk`, `glob`, `types` | which files to search |
 | `search`, `output`, `encodings` | one file: reading, finding lines and printing them |
-| `regex` | picks the quickest way that gives the right answer: |
-| `needle` | a word that each match must have |
-| `dfa` | a table that is made while searching, with one lookup for each byte |
-| `groups` | all ways through the pattern at once, for groups and for words outside of ASCII |
-| `syntax`, `ranges`, `nfa` | the pattern as a tree, and as an automaton |
+| `regex` | picks the quickest way that gives the right answer, from what `std.regex` is made of |
+
+The regular expressions are those of the standard library. `wgrep` uses the parts of `std.regex` directly, because it looks for lines and not for matches.
 
 Folders are searched by several threads, and one file always by one.
 
 ## License
 
-[MIT](../../LICENSE), like the rest of the repository. The list of file types is from ripgrep, and the tables of Unicode have a license of their own: see [THIRD-PARTY.md](THIRD-PARTY.md).
+[MIT](../../LICENSE), like the rest of the repository. The list of file types is from ripgrep, and the tables of Unicode in the standard library have a license of their own: see [THIRD-PARTY.md](THIRD-PARTY.md).

@@ -33,7 +33,7 @@ THE SOFTWARE.
 
 ## The tables of Unicode
 
-`src/unicode.txt` has data of Unicode 16, taken from the tables of the Rust crate [regex-syntax](https://github.com/rust-lang/regex) 0.8.8, which is under the MIT license or the
+`std.regex`, which is a part of the program, has data of Unicode 16, taken from the tables of the Rust crate [regex-syntax](https://github.com/rust-lang/regex) 0.8.8, which is under the MIT license or the
 Apache License 2.0. The license of the crate:
 
 ```text

@@ -1,15 +1,14 @@
-# Searches for a pattern, with the quickest way that gives the right answer.
+# Searches for a pattern, with the quickest way that gives the right answer. The pattern itself is the work of `std.regex`, whose parts this uses
+# because it looks for lines, and not for matches.
 #
 #   let re = regex.build("fn \\w+", regex.Options())?
 #   var work = re.work()                 what a search keeps between calls. Each task needs its own.
 #   re.line(&work, text, 0)              the first line with a match, as a Span
 #   re.groups(&work, text[a..b], 0)      where the match in it is, and its groups
 import std.bytes
-import dfa
-import groups
-import needle
-import nfa
-import syntax
+import std.regex_engine as engine
+import std.regex_needle as needle
+import std.regex_syntax as syntax
 
 # With more needles than this, one look at each byte is quicker.
 const MANY = 12
@@ -19,7 +18,7 @@ const YES = 1
 const MAYBE = 2
 
 struct Options:
-  flags: syntax.Flags = syntax.Flags(lines: true)
+  flags: syntax.Flags = syntax.Flags(lines: true, wide: true)
   size: Int = 200000
 
 struct Span:
@@ -28,11 +27,11 @@ struct Span:
 
 struct Work:
   next: [Int] = []  # where each needle is next in the text that `line` goes through. Empty for a new text.
-  dfa: dfa.Dfa
-  matcher: groups.Matcher
+  dfa: engine.Dfa
+  matcher: engine.Matcher
 
 struct Regex:
-  nfa: nfa.Nfa
+  nfa: engine.Nfa
   crlf: Bool = false
   names: [Str]
   needle: [needle.Needle] = []  # a line with a match has one of them
@@ -42,8 +41,8 @@ struct Regex:
   unicode: Bool = false  # and words can have other letters than those of ASCII
   tree: syntax.Node
 
-  fn from_tree(tree: syntax.Node, names: [Str], size: Int) -> Regex | nfa.TooBig:
-    let n = nfa.build(tree, names.len(), size)?
+  fn from_tree(tree: syntax.Node, names: [Str], size: Int) -> Regex | engine.TooBig:
+    let n = engine.build(tree, names.len(), size)?
     let r = needle.required(tree)
     let found: [needle.Needle] = if r.len() <= MANY then r.map(x => needle.Needle.new(x)) else []
     let exact = tree.kind == syntax.TEXT or r.len() == 1 and names.len() == 1 and needle.fixed(tree) == r[0]
@@ -55,7 +54,7 @@ struct Regex:
     let whole = edges and found.len() == 1 and names.len() == 1 and needle.fixed(syntax.all_of(k[1..last])) == r[0]
     Regex(nfa: n, names: names, needle: found, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
   fn work(self) -> Work:
-    Work(dfa: dfa.Dfa.new(self.nfa), matcher: groups.Matcher.new(self.nfa))
+    Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa))
 
   # The first line from `from` on, which is the start of a line, that has a match. It has no newline at its end.
   fn line(self, w: inout Work, text: Str, from: Int) -> Span?:
@@ -71,8 +70,8 @@ struct Regex:
       return None
     while at < text.len():
       var e = w.dfa.find!(self.nfa, text, at, true, false)
-      return None if e == dfa.NONE
-      let sure = e != dfa.UNSURE
+      return None if e == engine.NONE
+      let sure = e != engine.UNSURE
       if not sure:
         e = w.dfa.stop
       # After the last newline there is no line.
@@ -85,7 +84,7 @@ struct Regex:
   # How many lines from `from` on, which is the start of a line, have a match
   fn count(self, w: inout Work, text: Str, from: Int) -> Int:
     if self.sure and self.needle.len() == 1 and self.needle[0].bytes.len() == 1 and self.needle[0].bytes[0] < needle.WIDE:
-      return needle.lines_with(text[from..text.len()], self.needle[0].bytes[0])
+      return lines_with(text[from..text.len()], self.needle[0].bytes[0])
     var at = from
     var n = 0
     while at < text.len():
@@ -115,7 +114,7 @@ struct Regex:
     let end = i + self.needle[0].bytes.len()
     let before = if i > 0 then Int(text[i - 1]) else 10
     let after = if end < text.len() then Int(text[end]) else 10
-    return NO if nfa.is_word(before) or nfa.is_word(after)
+    return NO if engine.is_word(before) or engine.is_word(after)
     if self.unicode and (before > 127 or after > 127) then MAYBE else YES
 
   # Where a line ends for the pattern: `\r` can belong to its end.
@@ -136,8 +135,8 @@ struct Regex:
 
   fn matches(self, w: inout Work, text: Str) -> Bool:
     let e = w.dfa.find!(self.nfa, text, 0, true, false)
-    return e != dfa.NONE if e != dfa.UNSURE
-    w.matcher.find!(self.nfa, text, 0, false).len() > 0
+    return e != engine.NONE if e != engine.UNSURE
+    w.matcher.find!(self.nfa, text, 0, text.len(), false).len() > 0
 
   # Where the first match from `from` on and its groups start and end. Empty if there is none.
   fn groups(self, w: inout Work, text: Str, from: Int) -> [Int]:
@@ -152,8 +151,8 @@ struct Regex:
       return [i, i + self.needle[0].bytes.len()] if c == YES
       break if c == MAYBE
       at = i + 1
-    return [] if w.dfa.find!(self.nfa, text, from, true, false) == dfa.NONE
-    w.matcher.find!(self.nfa, text, from, false)
+    return [] if w.dfa.find!(self.nfa, text, from, true, false) == engine.NONE
+    w.matcher.find!(self.nfa, text, from, text.len(), false)
 
   # Only where it starts and ends
   fn span(self, w: inout Work, text: Str, from: Int) -> [Int]:
@@ -166,7 +165,37 @@ fn line_around(text: Str, i: Int, least: Int) -> Span:
   let after = bytes.find(text[i..text.len()], 10)
   Span(from: if before is Int then least + before + 1 else least, to: if after is Int then i + after else text.len())
 
-fn build(pattern: Str, o: Options) -> Regex | syntax.Bad | nfa.TooBig:
+# How many lines have a byte like `b`, which is one unit of a needle, in them. Lines end with `\n`.
+fn lines_with(text: Str, b: Int) -> Int:
+  let want = Simd.splat<U8, 16>(U8(needle.low(b)))
+  let fold = Simd.splat<U8, 16>(U8(b >> 3 & 32))
+  let end = Simd.splat<U8, 16>(10)
+  let last = text.len() / 64 * 64
+  let rest = text[last..text.len()] + "\n".repeat(64)
+  var n = 0
+  var first = U64(1)  # whether a line starts with the block
+  var k = 0
+  while k <= last:
+    let part = if k < last then text[k..k + 64] else rest[0..64]
+    let hits = U64.wrap(marks(part, want, fold))
+    let ends = U64.wrap(marks(part, end, Simd.splat<U8, 16>(0)))
+    let any = hits | ends
+    # A one is added where each line starts. It moves through everything that is neither, and stops at the first hit or end.
+    let gaps = any ^ U64.wrap(-1)
+    let sum = gaps +% (ends << 1 | first)
+    n += (sum & hits & any).count_ones()
+    first = ends >> 63 | U64(Int(sum < gaps))
+    k += 64
+  n
+# One bit for each of 64 bytes
+fn marks(x: Str, want: Simd<U8, 16>, fold: Simd<U8, 16>) -> Int:
+  let a = (Simd.load<U8, 16>(x, at: 0) | fold).eq(want).bits()
+  let b = (Simd.load<U8, 16>(x, at: 16) | fold).eq(want).bits()
+  let c = (Simd.load<U8, 16>(x, at: 32) | fold).eq(want).bits()
+  let d = (Simd.load<U8, 16>(x, at: 48) | fold).eq(want).bits()
+  a | b << 16 | c << 32 | d << 48
+
+fn build(pattern: Str, o: Options) -> Regex | syntax.Bad | engine.TooBig:
   let p = syntax.read(pattern, o.flags)?
   Regex.from_tree(syntax.never(p.tree, 10)?, p.names, o.size)?
 
@@ -195,3 +224,10 @@ test "lines":
   assert lines("two|ee|four", text) == "one two|three|four one"
   assert lines("(tw|fi)\\w+$|r.e", text) == "one two|three"
   assert lines("", "a\n\nb\n") == "a||b"
+test "lines with a letter" (places: [Int]):
+  var text = ""
+  for p in places:
+    text += "x".repeat((p % 40 + 40) % 40) + (if p % 3 == 0 then "e" else if p % 3 == 1 then "\n" else "E")
+  let lines = text.split("\n")
+  assert lines_with(text, 101) == lines.filter(l => l.contains("e")).len()
+  assert lines_with(text, 101 | needle.FOLD) == lines.filter(l => l.lower().contains("e")).len()
