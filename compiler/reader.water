@@ -141,36 +141,41 @@ fn too_deep(pos: Pos) -> Error:
 fn depth_of(groups: [Node]) -> Int | Error:
   var most = 0
   var chain = 0
-  for g in groups:
+  for i in 0..groups.len():
+    let g = groups[i]
     # Each `else if` is in the `else` of the one before.
     chain = if g.kids.len() > 0 and g.kids[0].kind == ID and g.kids[0].text == "else" then chain + 1 else 0
-    # `ops` counts what stands between operands. `own` is for the operand here, with its calls and members, and `inner` for what is
-    # in its brackets.
-    var ops = chain
-    var own = 0
-    var inner = 0
-    var deepest = 0
-    for n in if g.kind == GROUP then g.kids else [g]:
-      match n.kind:
-        OP:
-          if n.text == "." or n.text == "?":
-            own += 1
-          else:
-            ops += 1
-            deepest = max(deepest, own + inner)
-            own = 0
-            inner = 0
-        ID:
-          if n.text == "if" or n.text == "not":
-            ops += 1
-        NUM | STR | CHAR | DIR -> ()
-        _:
-          own += if n.kind == BLOCK then BLOCK_DEPTH else BRACKET_DEPTH
-          inner = max(inner, depth_of(if n.kind == GROUP then [n] else n.kids)?)
-    let depth = ops + max(deepest, own + inner)
+    let depth = chain + (if g.kind == GROUP then depth_in(g.kids)? else depth_in(groups[i..i + 1])?)
     return too_deep(g.pos) if depth > MAX_DEPTH
     most = max(most, depth)
   most
+# The same for the parts of one group
+fn depth_in(nodes: [Node]) -> Int | Error:
+  # `ops` counts what stands between operands. `own` is for the operand here, with its calls and members, and `inner` for what is
+  # in its brackets.
+  var ops = 0
+  var own = 0
+  var inner = 0
+  var deepest = 0
+  for i in 0..nodes.len():
+    let n = nodes[i]
+    match n.kind:
+      OP:
+        if n.text == "." or n.text == "?":
+          own += 1
+        else:
+          ops += 1
+          deepest = max(deepest, own + inner)
+          own = 0
+          inner = 0
+      ID:
+        if n.text == "if" or n.text == "not":
+          ops += 1
+      NUM | STR | CHAR | DIR -> ()
+      _:
+        own += if n.kind == BLOCK then BLOCK_DEPTH else BRACKET_DEPTH
+        inner = max(inner, if n.kind == GROUP then depth_of(nodes[i..i + 1])? else depth_of(n.kids)?)
+  ops + max(deepest, own + inner)
 
 fn is_ascii(s: Str) -> Bool:
   for i in 0..s.len():
