@@ -44,6 +44,13 @@ NOT_YET = [
     ("std/csv.water", r".*?(?=import std\.bytes)", ""),
     ("std/crypto.water", r".*?(?=import std\.encoding)", ""),
     ("std/random.water", r"need `std\.crypto`\.", "need `cap Rand` itself."),
+    (SYNTAX, r"\| 'with' NAME '=' path \['<' \{typearg\} '>'\] BLOCK\(fn\)\n +\| 'with' NAME \[':' path \['<' \{typearg\} '>'\]\] '=' expr", "| 'with' NAME ':' path ['<' {typearg} '>'] (BLOCK(fn) | '=' expr)"),
+    (SYNTAX, r"  with out = fs\.limit", "  with out: Fs = fs.limit"),
+    (SYNTAX, r"`with NAME = value` binds", "`with NAME: Cap = value` binds"),
+    (SYNTAX, r" With a type, `with NAME: Cap = value`, it becomes.*?FakeMailer\.new\(\)`\.", ""),
+    (SYNTAX, r"`with clock = svc\.clock`", "`with clock: Clock = svc.clock`"),
+    (SYNTAX, r"bundles, `with name = value` and", "bundles, `with name: Cap = value` and"),
+    (RULES, r"`with local = net\.limit", "`with local: Net = net.limit"),
     (LIBRARY, r"\| `std\.regex` .*?\n", ""),
     (LIBRARY, r"\n## Regular expressions: `std\.regex`\n.*?(?=\n## |\Z)", ""),
     ("std/regex.water", r".*?(?=import std\.regex_engine)", ""),
@@ -117,6 +124,9 @@ def read(path):
         if file == path:
             text, found = re.subn(old, new, text, count=1, flags=re.S)
             assert found, f"{path} has changed: {old}"
+    # 0.4.0 has the older form of `with`.
+    text = re.sub(r"\b(with [a-z_]+) = ([A-Z][A-Za-z_.]*(?:<.*?>)?|[a-z]+\.[A-Z][A-Za-z]*):(?=\n|`)", r"\1: \2:", text)
+    text = re.sub(r"\b(with [a-z_]+) = (Scope\.|sched\.scope)", r"\1: Scope = \2", text)
     if path == README:  # its short examples become sections, too
         text = re.sub(r"^\*\*([^*\n]+)\.\*\* ", r"### \1\n\n", text, flags=re.M)
     return text

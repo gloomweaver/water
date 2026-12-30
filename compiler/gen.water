@@ -788,18 +788,23 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       handler(&g, p, x)?
       unit()
     x: ast.WithValue:
-      let t = g.ty!(p, ast.Ty(kind: ast.CapOf(path: x.of)), x.name.pos)?
+      let t = match x.of:
+        c: ast.Path -> g.ty!(p, ast.Ty(kind: ast.CapOf(path: c)), x.name.pos)?
+        None -> -1
       var v = unit()
       let kind = system_scope(&g, p, x.value)?
       if kind != "":
         let made = new_scope(&g, p, x.name.s, "call $rt_scope_{kind}()")
-        v = g.conv!(p, made, t, x.value.pos)?
+        v = if t < 0 then made else g.conv!(p, made, t, x.value.pos)?
       else if own_scheduler(&g, p, x.value)?:
         let made = scheduled(&g, p, b, x)?
-        v = g.conv!(p, made, t, x.value.pos)?
+        v = if t < 0 then made else g.conv!(p, made, t, x.value.pos)?
       else:
         # As what it is: a block would end the struct that it gives as a capability.
         var given = expr(&g, p, x.value, ANY)?
+        if t < 0 and given.t != NEVER and g.ts.kind(given.t) != CAP and g.ts.kind(given.t) != CAPS:
+          let shown = g.ts.show(given.t)
+          return fail("E100", x.value.pos, if g.ts.kind(given.t) == STRUCT then "say which capability this `{shown}` stands in for, as in `with {x.name.s}: Capability = ...`" else "`with` needs a capability, not `{shown}`")
         if g.ts.kind(given.t) == STRUCT:
           # The struct lasts as long as the binding.
           lasts(g, given, x.value.pos)?
@@ -808,7 +813,8 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
           given = g.lent(l.t, l.addr, l.reg, FIXED, l.life, false)
           v = implemented(&g, p, given, t, x.value.pos)?
         else:
-          given = g.conv!(p, given, t, x.value.pos)?
+          if t >= 0:
+            given = g.conv!(p, given, t, x.value.pos)?
           v = g.close!(from, given)
       bind_value(&g, x.name, v)
       give_out(&g, x.name)
@@ -3126,7 +3132,7 @@ fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
     out.push!(Op(name: f.name.s, params: ps, ret: ret))
   out
 
-# `with name: Cap:`. The handler's functions reach the enclosing variables by reference, which is safe because the handler cannot
+# `with name = Cap:`. The handler's functions reach the enclosing variables by reference, which is safe because the handler cannot
 # leave this block.
 fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
   let pos = x.name.pos
@@ -3248,7 +3254,7 @@ fn own_scheduler(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
         let from = p.imported(g.fs[g.top].env.module, n)
         return not here and from is Int and p.mods[from].name == "std.sched"
   false
-# `with scope: Scope = sched.scope(s, workers)`. This is short for a binding of the scheduler, a scope with threads, `sched.begin(workers, s, threads)`, which
+# `with scope = sched.scope(s, workers)`. This is short for a binding of the scheduler, a scope with threads, `sched.begin(workers, s, threads)`, which
 # starts the workers in it, and the scope for the tasks. The end of the block takes them away in the other order.
 fn scheduled(g: inout Gen, p: Prog, b: [Stmt], x: ast.WithValue) -> V | Error:
   let pos = x.value.pos
@@ -3900,9 +3906,9 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
             g.call_mark = mark
             return new_chan(&g, p, types, args, w, pos)
           if n.s == "Scope" and (m.name == "default" or m.name == "threads") and is_system_cap(g, p, n):
-            return fail("E117", pos, "`Scope.{m.name}()` ends with a block, so it can only be the value of a `with`: `with scope: Scope = Scope.{m.name}()`")
+            return fail("E117", pos, "`Scope.{m.name}()` ends with a block, so it can only be the value of a `with`: `with scope = Scope.{m.name}()`")
           if own_scheduler(&g, p, Expr(pos: pos, kind: ast.Call(of: [base], args: args)))?:
-            return fail("E117", pos, "`sched.scope(...)` ends with a block, so it can only be the value of a `with`: `with scope: Scope = sched.scope(s, 1)`")
+            return fail("E117", pos, "`sched.scope(...)` ends with a block, so it can only be the value of a `with`: `with scope = sched.scope(s, 1)`")
       v = call_member(&g, p, base, m, types, args, mem, amp, w, pos)?
     _:
       v = call_function(&g, p, f, args, mem, amp, pos)?

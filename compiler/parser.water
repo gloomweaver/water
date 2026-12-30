@@ -61,7 +61,7 @@ fn expand_tree(n: Node, macros: sink Map<Str, Macro>, depth: Int, out: cap Expan
   Node(kind: reader.BLOCK, pos: n.pos, kids: list)
 
 fn parse_plain(top: Node) -> [Item] | Error:
-  with out: Expansion:
+  with out = Expansion:
     fn mark() -> Int:
       0
     fn note(mark: Int, call: Pos, name: Str, m: Macro):
@@ -1003,12 +1003,19 @@ struct Parser:
         ast.Arena(name: n, body: self.body!(gs, &at)?)
       "with":
         let n = name(gs, &at)?
-        return wrong(gs, at, "G005", "a handler is written `with name: Capability:`") if not eat(gs, &at, ":")
-        let c = self.cap_path!(gs, &at)?
         if eat(gs, &at, "="):
-          ast.WithValue(name: n, of: c, value: self.expr!(gs, &at, 0)?)
+          if self.is_stand_in(gs, at):
+            let c = self.cap_path!(gs, &at)?
+            ast.With(name: n, of: c, funs: self.handler_funs!(gs, &at)?)
+          else:
+            ast.WithValue(name: n, of: None, value: self.expr!(gs, &at, 0)?)
         else:
-          ast.With(name: n, of: c, funs: self.handler_funs!(gs, &at)?)
+          return wrong(gs, at, "G005", "a stand-in for a capability is written `with {n.s} = Capability:`") if not eat(gs, &at, ":")
+          let from = at
+          return wrong(gs, at, "G005", "a stand-in for a capability is written `with {n.s} = Capability:`") if not is_kind(gs, at, reader.ID)
+          let c = self.cap_path!(gs, &at)?
+          return wrong(gs, from, "G005", "a stand-in for a capability is written `with {n.s} = {c.name}:`") if not eat(gs, &at, "=")
+          ast.WithValue(name: n, of: c, value: self.expr!(gs, &at, 0)?)
       "else":
         return reader.fail("G008", t.pos, "`else` without an `if` just before it")
       "assert" if is_bare_assert(gs[at.i].kids):
@@ -1040,6 +1047,19 @@ struct Parser:
     if more(at) and is_at(gs, at, 0, "else"):
       return wrong(gs, at, "G008", "this `if` has no `else`; for one of two values, write `return if ... then ... else ...`")
     Stmt(pos: s.pos, kind: Expr(pos: from, kind: ast.If(cond: [cond], body: [s], other: [])))
+
+  # Whether the name of a capability and a block come next, as in `with fs = Fs:`. A macro of that name wins.
+  fn is_stand_in(self, gs: [Node], at: At) -> Bool:
+    let ks = gs[at.i].kids
+    var k = at.p
+    return false if ks[ks.len() - 1].kind != reader.BLOCK or k >= at.end or ks[k].kind != reader.ID or is_reserved(ks[k].text)
+    return false if k + 2 == at.end and self.macros.has(ks[k].text)
+    while k + 2 < at.end and ks[k + 1].is_op(".") and ks[k + 2].kind == reader.ID:
+      k += 2
+    k += 1
+    if ks[k].kind == reader.ANGLES or ks[k].kind == reader.PARENS and k > at.p + 1:
+      k += 1
+    k + 1 == at.end
 
   fn handler_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
     block(gs, &at)?

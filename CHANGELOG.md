@@ -37,6 +37,8 @@ fixes things.
 * `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies.
 * `std.encoding` has hex and base64, and `std.csv` reads and writes tables.
 * `std.gzip` packs and unpacks gzip, zlib and deflate, whole texts and step by step. See [docs/library.md](docs/library.md#packed-data-stdgzip).
+* **`with fs = Fs:`** is the new form of `with fs: Fs:`, with the functions of a stand-in below it. The old one is an error that shows the new one. A capability that exists already
+  needs no type any more: `with scope = Scope.default()`, `with api = net.limit(connect: "example.com:443")`.
 * `std.regex`: regular expressions. `re"\d{4}"` is checked while the program is compiled, `@re"..."` before a struct fills its fields from groups, and `regex.compile` is for
   patterns from outside, which cannot make a search take forever. See [docs/library.md](docs/library.md#regular-expressions-stdregex).
 * In raw text, `{2,3}` and `{2,}` stand for themselves and need no doubled braces. An attribute can take raw text: `@name"..."`.

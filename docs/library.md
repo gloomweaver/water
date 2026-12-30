@@ -651,7 +651,7 @@ impl sched.Scheduler for RoundRobin:
       _ -> None
 
 fn main(io: cap Stdio):
-  with scope: Scope = sched.scope(RoundRobin.new(), 1)
+  with scope = sched.scope(RoundRobin.new(), 1)
   for name in ["a", "b", "c"]:
     scope.spawn(fn():
       io.print(name)

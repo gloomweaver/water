@@ -209,7 +209,7 @@ fn remind(names: [Str], mail: cap Mail):
 
 test "one mail for each":
   var sent = []
-  with mail: Mail:
+  with mail = Mail:
     fn send(to: Str, text: Str):
       sent.push!(to)
   remind(["Ada", "Bo"])
@@ -222,7 +222,7 @@ ok    one mail for each
 ```
 
 * What is bound by `with` is passed on by itself, so `remind` needs no second argument here.
-* A stand-in for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. If the code calls another one, the test fails and says which.
+* A stand-in for a capability of the system can leave functions out: `with fs = Fs:` with only `fn read`. If the code calls another one, the test fails and says which.
   For your own capabilities, all functions have to be there.
 
 ## Live tests

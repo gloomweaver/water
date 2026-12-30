@@ -55,8 +55,15 @@ export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
 # The library and the runtime become part of the compiler.
 "$release/water" run compiler/embed.water
+# 0.4.0 has `with a: B:` for `with a = B:`, and wants the type of a scope. The next release will not need this.
+rm -rf "$out/source"
+mkdir "$out/source"
+for f in compiler/*.water; do
+  sed -E 's/^( *with [a-z_]+) = ([A-Za-z_.]+):$/\1: \2:/; s/^( *with [a-z_]+) = Scope\./\1: Scope = Scope./' "$f" >"$out/source/${f#compiler/}"
+done
 # Quick to make, and only used once
-"$release/water" build compiler/main.water -o "$out/first"
+"$release/water" build "$out/source/main.water" -o "$out/first"
+rm -r "$out/source"
 "$out/first" build --release compiler/main.water -o "$out/water"
 rm "$out/first"
 # The other half of programs that use `eval`

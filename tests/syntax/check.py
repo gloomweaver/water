@@ -576,10 +576,21 @@ class P:
             r = S(w, self.name(), self.body())
         elif w == "with":
             self.p += 1; nm = self.name()
-            if not self.eat(":"): self.fail("G005")
-            c = self.inst()
-            if not c.startswith("("): c = self.limits(c)
-            r = S(w, nm, c, self.expr()) if self.eat("=") else S(w, nm, c, self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
+            def cap():
+                c = self.inst()
+                return c if c.startswith("(") else self.limits(c)
+            if self.eat("="):
+                # `Name.Name<...>:` or `Name.limit(...):` with a block is a stand-in, all else a value
+                k = "".join({"id": "i", "angles": "a", "parens": "p", "block": "b"}.get(x.kind, "." if x.text == "." else "?") for x in self.n[self.p:])
+                if re.fullmatch(r"i(\.i)*a?b|i(\.i)+pb", k) and self.peek().text not in RESERVED: r = S(w, nm, cap(), self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
+                else: r = S(w, nm, self.expr())
+            else:
+                if not self.eat(":"): self.fail("G005")
+                at = self.p
+                if not self.kind("id"): self.fail("G005")
+                c = cap()
+                if not self.eat("="): self.p = at; self.fail("G005")
+                r = S(w, nm, c, self.expr())
         elif w == "else": self.fail("G008")
         else:
             b = self.p

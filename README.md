@@ -108,7 +108,7 @@ fn load(fs: cap Fs) -> Str | FsError:
   fs.read("settings.txt")
 
 test "works without a disk":
-  with fs: Fs:
+  with fs = Fs:
     fn read(path: Str) -> Str | FsError:
       "dark mode"
     fn write(path: Str, data: Str) -> () | FsError:
@@ -157,7 +157,7 @@ fn longest(text: Str) -> Int:
 
 ```water
 fn both(io: cap Stdio):
-  with scope: Scope = Scope.default()
+  with scope = Scope.default()
   scope.spawn(() => io.print("one"))
   scope.spawn(() => io.print("two"))
 ```

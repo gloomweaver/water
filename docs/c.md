@@ -332,7 +332,7 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
   io.print("{cost(3, 4, shapes)}")
 
 test "five for each":
-  with shapes: Shapes:
+  with shapes = Shapes:
     fn area(width: Int, height: Int) -> Int:
       10
   assert cost(1, 1) == 50

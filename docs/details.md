@@ -139,7 +139,7 @@ bundles and auto-threading, tasks with
 - The library is small. [library.md](library.md) lists what there is.
 - The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:
   `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
-- A handler for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. Calling one that is
+- A handler for a capability of the system can leave functions out: `with fs = Fs:` with only `fn read`. Calling one that is
   missing stops the program. A handler for any other capability needs all of its functions.
 - `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
   `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.

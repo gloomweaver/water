@@ -51,7 +51,7 @@ fn fetch_config(path: Str, fs: cap Fs.limit(read: "config/**"), net: cap Net.lim
 ```
 
 * A limit stands directly in the type, or has a name: `cap GithubApi = Net.limit(connect: "api.github.com:443")`. Both are the same type. The rules in a type are constants.
-* `with local: Net = net.limit(connect: "{host}:443")` narrows for the rest of the block, with values known at run time.
+* `with local = net.limit(connect: "{host}:443")` narrows for the rest of the block, with values known at run time.
 * Bundles (`+`), auto-threading and `with` handlers work with limits too. Two limits of one capability are two members of a bundle, so they need names.
 * `get` and the like are functions of `std.http` on top of `Net`.
 

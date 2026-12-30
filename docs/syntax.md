@@ -252,7 +252,8 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | 'while' expr BLOCK(stmt)
           | 'for' NAME 'in' expr BLOCK(stmt)
           | 'arena' NAME BLOCK(stmt)
-          | 'with' NAME ':' path ['<' {typearg} '>'] (BLOCK(fn) | '=' expr)
+          | 'with' NAME '=' path ['<' {typearg} '>'] BLOCK(fn)
+          | 'with' NAME [':' path ['<' {typearg} '>']] '=' expr
           | 'comptime' BLOCK(stmt)
           | macrocall
           | 'assert' expr
@@ -544,7 +545,7 @@ fn settings(name: Str, fs: cap Fs.limit(read: "config/**")) -> Str | FsError:
   fs.read("config/{name}.txt")
 
 fn export(dir: Str, fs: cap Fs) -> () | FsError:
-  with out: Fs = fs.limit(write: "{dir}/**")
+  with out = fs.limit(write: "{dir}/**")
   save_all()
 
 ```
@@ -606,7 +607,7 @@ fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
 
 * **Sources:** The sources are `with` bindings and the enclosing function's `cap` parameters. A variable made with `let` is not one, and neither is a binding whose name is hidden by a later one. The functions of a handler also see the sources around the `with`. A function literal sees only its own parameters.
 * **Search:** Blocks are searched from the innermost outwards, and the parameters come last. The first block with a source for the parameter's type decides. A bundle that contains the capability is a source for it.
-* **Bundle parameters:** If one source has every member still missing, it gives them all. Otherwise the block's sources give single members, and the search goes on outwards for the rest. So a `with clk: Clock:` inside a function that has `svc: cap Service` replaces the clock, and `svc` still gives the rest. `[choice]`
+* **Bundle parameters:** If one source has every member still missing, it gives them all. Otherwise the block's sources give single members, and the search goes on outwards for the rest. So a `with clk = Clock:` inside a function that has `svc: cap Service` replaces the clock, and `svc` still gives the rest. `[choice]`
 * **Explicit arguments:** An argument that is written always wins. With labels, any of the trailing capabilities can be given and the others left out.
 * **Ambiguity:** If two sources in the deciding block fit, the call is an error and must name one.
 * **Missing capability:** If no source fits, the error names the missing capability.
@@ -621,10 +622,10 @@ Auto-threading only fills in arguments. The callee's signature still shows every
 ```water
 test "expires old sessions":
   var store = Store.with_sample_data()
-  with clk: Clock:
+  with clk = Clock:
     fn now() -> Timestamp:
       Timestamp.from_unix(1_700_000_000)
-  with log: Log:
+  with log = Log:
     fn info(msg: Str):
       ()
     fn warn(msg: Str):
@@ -636,9 +637,9 @@ test "expires old sessions":
 
 A handler for a capability of the system (`Fs`, `Net` and so on) can leave functions out. Calling one of them stops the program. Every other handler needs all functions of its capability.
 
-A handler for a generic capability names its type arguments: `with s: Store<Int>:`.
+A handler for a generic capability names its type arguments: `with s = Store<Int>:`.
 
-`with NAME: Cap = value` binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. The value may be a parameter, a bundle's member (`with clock: Clock = svc.clock`), or `Scope.default()` (section 2.9).
+`with NAME = value` binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. With a type, `with NAME: Cap = value`, it becomes that capability. A struct needs the type, because it can implement several: `with mailer: Mailer = FakeMailer.new()`. The value may be a parameter, a bundle's member (`with clock = svc.clock`), or `Scope.default()` (section 2.9).
 
 #### Guarantees Provided
 
@@ -792,7 +793,7 @@ cap Scope:
 
 ```water
 fn fetch_all(urls: [Str], out: Chan<Str>):
-  with scope: Scope = Scope.default()
+  with scope = Scope.default()
   for url in urls:
     scope.spawn(fn():
       out.send(render(url))
@@ -816,7 +817,7 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 
 ```water
 fn serve(jobs: [Job], io: cap Stdio):
-  with scope: Scope = Scope.default()
+  with scope = Scope.default()
   for job in jobs:
     scope.spawn(fn():
       io.print(run(job))
@@ -824,7 +825,7 @@ fn serve(jobs: [Job], io: cap Stdio):
 
 ```
 
-Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, `with name: Cap = value` and other handlers:
+Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, `with name = value` and other handlers:
 
 * **No changing variables:** A task can use the system's capabilities, which work from several tasks at once, and handlers that use no `var`, `inout` parameter or arena from outside, not even to read it. A handler that uses such a handler is rejected too. To collect something from tasks, let the handler send it through a channel.
 * **Lifetime:** A capability that a task uses must be bound before the task's scope, so that it is still there when the scope waits.
@@ -898,7 +899,7 @@ Nothing cancels a task. A task that waits on a channel goes on when another task
 ```water
 fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
   let lines = Chan.new<Str>(1)
-  with scope: Scope = Scope.default()
+  with scope = Scope.default()
   scope.spawn(fn():
     produce(lines)
   )
@@ -993,7 +994,7 @@ Grammar test tree notation:
 | `(apart [whole] T a (: b pattern))` | Pattern that takes a struct apart (`[whole]` omitted without a name) |
 | `(attribute NAME (parens ...))` | Attribute |
 | `(macrocall name (group ...) (block ...))` | Unexpanded macro call |
-| `(with NAME path value)` | `with` that binds an existing capability |
+| `(with NAME path value)`, `(with NAME value)` | `with` that binds an existing capability, with and without a type |
 | `(comptime (do s ...))` | Compile-time block |
 
 ---
@@ -1006,7 +1007,7 @@ Grammar test tree notation:
 4. Parameter modes follow the colon (`cfg: inout Config`).
 5. Calls of mutating methods are marked with `!` (`items.push!(3)`), and changed arguments with `&`.
 6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` to macros and to holes in text.
-7. Tasks are started with `scope.spawn(...)`, where `scope: Scope`. `with scope: Scope = Scope.default()` waits for them at the end of its block.
+7. Tasks are started with `scope.spawn(...)`, where `scope: Scope`. `with scope = Scope.default()` waits for them at the end of its block.
 8. Match arms use `pattern -> expr` or a block, and a bare name is a declared type or constant, never a binding.
 9. Property tests use `test "name" (xs: [Int]):`.
 10. Scoped capabilities (`cap` + `with`) are parameters, never ambient dynamic scope, so every signature shows its effects. A call may leave out trailing capabilities, which are then found by lexical scope (2.7). Call sites therefore do not always show them.
