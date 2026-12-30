@@ -265,7 +265,7 @@ void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) { (void)s; (void)run; (void)f;
 #endif
 // Nothing here can leave the functions that crashed, so a crash ends the program in a `catch`, too. `rt_fail` says so.
 typedef struct { int64_t (*run)(void *, void *, void *); void *env, *out, *back; void (*drop_out)(void *), (*drop_back)(void *), *why; } Caught;
-void rt_scope_open(void *s) { (void)s; }
+void rt_scope_open(void *s) { (void)s; may_wait("a scope waits for its tasks"); }
 void rt_scope_group(void *s) { (void)s; }
 void rt_scope_cancel(void *s) { (void)s; fflush(stdout); fputs("`scope.cancel()` does not work in the browser yet\n", stderr); exit(101); }
 void rt_cancels(void) {}

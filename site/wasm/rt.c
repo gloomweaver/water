@@ -397,8 +397,16 @@ void rt_chan_drop(Chan **a) {
 #ifdef ALONE
 static void make_room(Chan *c);
 #endif
+// Where the program opened the lock whose function runs. Such a function never waits.
+static Str *held;
+static void may_wait(const char *what) {
+  if (!held) return;
+  char b[160], at[600]; snprintf(at, sizeof at, "%.*s", (int)held->n, held->p); held = 0;
+  rt_fail(at, b, snprintf(b, sizeof b, "%s, and the function that opens this lock must not: take what you need out of the lock first", what));
+}
 // Moves the value at `v` into the channel, unless the result is not CHAN_OK.
 int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
+  if (wait) may_wait("`send` can wait");
   Chan *c = *a; int r = CHAN_OK;
   pthread_mutex_lock(&c->lock);
 #ifdef ALONE
@@ -413,6 +421,7 @@ int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
 }
 // Leaves zeros when there is no value.
 void rt_chan_recv(Chan **a, void *o, int64_t wait) {
+  if (wait) may_wait("`recv` can wait");
   Chan *c = *a;
   pthread_mutex_lock(&c->lock);
   while (wait && !c->closed && !c->n) pthread_cond_wait(&c->not_empty, &c->lock);
@@ -428,6 +437,21 @@ void rt_chan_close(Chan **a) {
   pthread_mutex_lock(&c->lock);
   c->closed = 1; pthread_cond_broadcast(&c->not_full); pthread_cond_broadcast(&c->not_empty);
   pthread_mutex_unlock(&c->lock);
+}
+
+// ---- locks: a channel with one slot, which has the value. Only one task runs at a time and none waits with a lock, so every lock is free. A crash ends
+// the program, so none is ever broken.
+
+void rt_lock_new(Chan **o, void *v, int64_t size, void (*drop)(void *)) { rt_chan_new(o, "", 1, size, drop); memcpy((*o)->slots, v, size); (*o)->n = 1; }
+// What a changing function makes stays in the lock, so its memory comes from no arena.
+void *rt_lock_enter(Arena **around, Chan **a, int64_t changes, Str *at) {
+  may_wait("taking another lock can wait"); held = at; *around = changes ? rt_arena_set(0) : current; return (*a)->slots;
+}
+void rt_lock_leave(Arena **around, void *out, void (*drop)(void *)) { (void)out; (void)drop; held = 0; rt_arena_set(*around); }
+void rt_lock_set(Chan **a, void *v) {
+  may_wait("taking another lock can wait"); Chan *c = *a; Arena *around = rt_arena_set(0);
+  if (c->drop) c->drop(c->slots);
+  rt_arena_set(around); memcpy(c->slots, v, c->size);
 }
 
 int64_t rt_atomic_load(Chan **a) { return (*a)->word; }
