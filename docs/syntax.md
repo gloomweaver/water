@@ -89,7 +89,7 @@ let total = subtotal
 ```
 
 
-* **Blocks inside brackets:** The same `:` rule applies inside `( )`, `[ ]`, and `{ }`, allowing function literals as arguments. The `Block` ends at a line indented less than its column or at the closing bracket, wherever that stands. After the `Block`, only `,` or the closing bracket may follow (`R013`). A `Block` cannot be empty, so the closing bracket cannot come first (`R008`):
+* **Blocks inside brackets:** The same `:` rule applies inside `( )`, `[ ]`, and `{ }`, allowing function literals as arguments. The `Block` ends at a line indented less than its column or at the closing bracket, wherever that stands. After the `Block`, only `,` or the closing bracket may follow (`R013`), and in a hole also an `else` (1.7). A `Block` cannot be empty, so the closing bracket cannot come first (`R008`):
 ```water
 xs.each(fn(x: Int):
   dbg(x)
@@ -130,7 +130,16 @@ let rows = db.query(sql"select * from users where id = {id}")
 
 * **Raw means raw:** Backslashes, quotes and `#` are plain text. Only `{`, `{{`, `}` and `}}` are special.
 * **Indentation:** The smallest indentation of the block's text lines is removed from each line; lines that begin inside a hole do not count. Blank lines stay as empty lines, except at the end. Every line ends with `\n`.
-* **Holes** in a raw block may span lines and hold `Block`s, so `if` and `for` fit, and so does another raw block.
+* **Holes** in a raw block may span lines and hold `Block`s, so `if` and `for` fit, and so does another raw block. After a `Block`, a line that starts with `else` goes on in the same hole, as a `Group` of its own like in a `Block`. The word must stand in the hole itself, not in brackets inside it:
+```water
+let page = html!:
+  {if items.is_empty():
+    html"<p>Nothing here</p>"
+  else:
+    list(items)
+  }
+
+```
 * **Tree:** The same `text` node, after the name: `(group let page = html (text ...))`. Each line starts a new string, so every string has an exact source position. The short form is always a `text` node, even without holes, which keeps text and code apart: a `sql` macro can pass every hole as a parameter.
 
 ### 1.8 Round-Trip Guarantee

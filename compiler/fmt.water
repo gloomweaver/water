@@ -31,6 +31,8 @@ struct Frame:
   thens: Int = 0  # how many wait for their `else`
   col: Int = 0  # of a block in the source
   begun: Bool = false  # whether a group has a token already
+  other: Bool = false  # of a group: whether it is an `else` in a hole, which stands below its `if`
+  text: Int = 0  # of a group with a raw text: how far the line of its `!:` is indented
   align: Str = ""  # of a block
   marks: [Mark] = []  # where the first of these tokens is in each line of the block
 # A place in the output that moves right to stand below others. A new `run` begins after a line without the token.
@@ -191,6 +193,7 @@ struct Out:
   text: Str = ""
   stack: [Frame] = []
   indent: Int = 0
+  ended: Int = 0  # the indentation of the last group that ended
   line: Int = 0  # in the source
   last: Int = TIGHT
   opener: Bool = true  # whether a block or bracket has just begun
@@ -237,7 +240,7 @@ struct Out:
         self.line = pos.line
         self.text += "\n"
         if l.indent >= 0:
-          self.indent = self.around(1).indent + 2 + l.indent
+          self.indent = self.around(1).text + 2 + l.indent
           self.text += " ".repeat(self.indent)
           self.opener = false
         self.last = TIGHT
@@ -343,6 +346,9 @@ struct Out:
   fn mark(self: inout Self, pos: Pos, what: Str):
     match what:
       "group" -> self.stack.push!(Frame(kind: GROUP))
+      "else":
+        let to = self.ended
+        self.stack.push!(Frame(kind: GROUP, indent: to, other: true))
       ",":
         let f = self.around(1)
         self.token!(pos, false, f.indent, false)
@@ -353,6 +359,9 @@ struct Out:
         let apart = what == ":" and self.op == "!"
         self.inner!(pos, apart)
         self.text += what
+        if what == "!:":
+          # Blocks in its holes have to be deeper than this line, also if it continues another one.
+          self.stack[self.stack.len() - 1].text = max(self.around(1).indent, self.indent)
         self.last = LOOSE
         self.opener = true
         if self.lines.len() > 0:
@@ -360,7 +369,7 @@ struct Out:
       "end raw":
         self.most = self.around(1).indent
       "end group":
-        self.stack.pop!()
+        self.ended = self.stack.pop!().expect("an open group").indent
       "end block":
         let f = self.stack.pop!().expect("an open block")
         self.line_up!(f.marks)
@@ -418,7 +427,9 @@ struct Out:
     let f = self.stack[n]
     let around = self.around(2)
     var indent = f.indent + 4
-    if not f.begun:
+    if f.other and not f.begun:
+      indent = f.indent
+    else if not f.begun:
       indent = around.indent + (if around.kind == BRACKET then 2 else 0)
     self.token!(pos, false, indent, space)
     if not f.begun:

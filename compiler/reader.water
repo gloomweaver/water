@@ -100,7 +100,7 @@ struct Piece:
 # The start of a line in a raw block, with its spaces before the text, or -1 for an empty one
 struct RawLine:
   indent: Int
-# `,`, `:` or `!:` before a block, `group`, `end group`, `end block`, `raw` or `end raw`
+# `,`, `:` or `!:` before a block, `group`, `else` for the group of one in a hole, `end group`, `end block`, `raw` or `end raw`
 struct Mark:
   what: Str
 
@@ -213,6 +213,9 @@ struct Reader:
     c == 0 or c == 13 or c == 239 and self.at(1) == 187 and self.at(2) == 191
   fn at_closer(self) -> Bool:
     closes(self.at(0))
+  fn at_else(self) -> Bool:
+    let end = min(self.i + 4, self.s.len())
+    self.s[self.i..end] == "else" and not id_char(self.at(4))
   # The whole character here, for messages
   fn char(self) -> Str:
     var end = self.i + 1
@@ -318,13 +321,13 @@ struct Reader:
       return false
     match c:
       40:
-        nodes.push!(self.bracket!(PARENS, 41)?)
+        nodes.push!(self.bracket!(PARENS, 41, false)?)
         return false
       91:
-        nodes.push!(self.bracket!(BRACKETS, 93)?)
+        nodes.push!(self.bracket!(BRACKETS, 93, false)?)
         return false
       123:
-        nodes.push!(self.bracket!(BRACES, 125)?)
+        nodes.push!(self.bracket!(BRACES, 125, false)?)
         return false
       41 | 93 | 125:
         return fail("R010", pos, "`" + self.char() + "` closes nothing")
@@ -348,7 +351,7 @@ struct Reader:
     if c == 60 and self.i > 0 and nodes.len() > 0 and nodes[nodes.len() - 1].kind == ID and id_char(self.s[self.i - 1]):
       let next = self.at(1)
       if id_start(next) or next == 40 or next == 91 or next == 36:
-        nodes.push!(self.bracket!(ANGLES, 62)?)
+        nodes.push!(self.bracket!(ANGLES, 62, false)?)
         return false
     if c == 33 and self.at(1) == 58:
       let back = self.i
@@ -392,7 +395,8 @@ struct Reader:
       self.log.push!(Seen(pos: pos, event: Atom(kind: kind, text: text)))
     nodes.push!(Node(kind: kind, pos: pos, text: text))
 
-  fn bracket(self: inout Self, kind: Int, closer: U8) -> Node | Error:
+  # `hole` is set for the braces in a text. They hold one expression, whose `else` is a group of its own, as in a block.
+  fn bracket(self: inout Self, kind: Int, closer: U8, hole: Bool) -> Node | Error:
     let pos = self.pos()
     let angle = kind == ANGLES
     let why = if angle:
@@ -407,6 +411,7 @@ struct Reader:
     var gpos = pos
     var base = 0
     var ended = false
+    var commas = false
     while true:
       self.skip_space!()?
       if self.eol():
@@ -420,6 +425,8 @@ struct Reader:
           groups.push!(Node(kind: GROUP, pos: gpos, kids: nodes))
         self.saw!(at, Close(kind: kind))
         self.i += 1
+        if hole and (groups.is_empty() or commas and groups.len() > 1):
+          return fail("R016", pos, "`{{ }}` in a text holds one expression; write `{{{{` for a brace")
         break
       if c == 44:
         let at = self.pos()
@@ -428,17 +435,23 @@ struct Reader:
         self.saw!(at, Mark(what: "end group"))
         self.saw!(at, Mark(what: ","))
         ended = false
+        commas = true
         self.i += 1
         continue
       if closes(c):
         return unclosed if angle
         return fail("R010", self.pos(), "expected `" + str(Char(closer)) + "`, found `" + str(Char(c)) + "`")
-      if ended:
-        return fail("R013", self.pos(), "after a block inside brackets, only `,` or the closing bracket may follow")
+      let other = ended and hole and self.at_else()
+      if other:
+        self.saw!(self.pos(), Mark(what: "end group"))
+        groups.push!(Node(kind: GROUP, pos: gpos, kids: replace(&nodes, [])))
+      else if ended:
+        let also = if hole then ", `else`" else ""
+        return fail("R013", self.pos(), "after a block inside brackets, only `,`{also} or the closing bracket may follow")
       if nodes.is_empty():
         gpos = self.pos()
         base = self.indent
-        self.saw!(gpos, Mark(what: "group"))
+        self.saw!(gpos, Mark(what: if other then "else" else "group"))
       if (angle or self.flat) and (c == 58 or c == 33 and self.at(1) == 58):
         let back = self.i
         self.i += if c == 58 then 1 else 2
@@ -542,8 +555,7 @@ struct Reader:
   # `{expression}` in a text
   fn hole(self: inout Self) -> Node | Error:
     let pos = self.pos()
-    let b = self.bracket!(BRACES, 125)?
-    return fail("R016", pos, "`{{ }}` in a text holds one expression; write `{{{{` for a brace") if b.kids.len() != 1
+    let b = self.bracket!(BRACES, 125, true)?
     Node(kind: GROUP, pos: pos, kids: [b])
 
   # The lines after `!:`. They end at the first line that is not deeper than `base`, the column of the group around.

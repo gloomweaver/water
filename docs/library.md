@@ -220,7 +220,7 @@ What a `{...}` takes depends on where it stands:
 | `onclick="{x}"`, `<script>`, and attributes with code such as `x-data` | only `html.raw` |
 
 * **Loops and conditions:** `for`, `while`, `if` and `match` give what their blocks give. A block can have other statements before that, and `continue` and `?` work.
-  An `if` needs no `else`. After a block, a hole has to end, so write `if a then b else c` or `match` where both cases give something.
+  An `if` needs no `else`.
 * **Components** are functions that return `Html`. One that has something inside takes it as a parameter of the type `Html`.
 * **Scripts:** Escaping does not make a value safe in code. Put it into an attribute, `<main data-posts="{doc.write()}">`, and let the script read that.
 * **`html.raw(text)`** is the way around all of this: it goes everywhere, and nothing is encoded or left out. In an attribute, its quotes are still escaped, which the browser

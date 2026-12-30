@@ -134,10 +134,10 @@ class Reader:
         nodes.append(N("op", pos, o))
         return False
 
-    def bracket(self, kind):
+    def bracket(self, kind, hole=False):
         pos, closer, groups = self.pos(), CLOSE[kind], []
         self.i += 1
-        nodes, gpos, base, ended = [], None, 0, False
+        nodes, gpos, base, ended, commas = [], None, 0, False, False
         angle = kind == "angles"
         while True:
             self.inline_space()
@@ -147,13 +147,16 @@ class Reader:
             if c == closer:
                 self.i += 1
                 if nodes: groups.append(N("group", gpos, kids=nodes))
+                if hole and (not groups or commas and len(groups) > 1): raise Err("R016", pos)
                 return N(kind, pos, kids=groups)
             if c == ",":
                 if not nodes: raise Err("R012", self.pos())
-                groups.append(N("group", gpos, kids=nodes)); nodes, ended = [], False
+                groups.append(N("group", gpos, kids=nodes)); nodes, ended, commas = [], False, True
                 self.i += 1; continue
             if c in ")]}": raise Err("R009", pos) if angle else Err("R010", self.pos())
-            if ended: raise Err("R013", self.pos())
+            if ended:
+                if not hole or not re.match(r"else(?![A-Za-z0-9_])", self.s[self.i:]): raise Err("R013", self.pos())
+                groups.append(N("group", gpos, kids=nodes)); nodes = []
             if not nodes: gpos, base = self.pos(), self.indent
             if (angle or self.flat) and c in ":!" and re.match(r"!?:[ \t]*(#[^A-Za-z_]|#?\r?\n|#?$)", self.s[self.i:]):
                 raise Err("R009", pos)
@@ -193,9 +196,7 @@ class Reader:
         if c == "}": raise Err("R016", self.pos())
         return True
     def hole(self):
-        pos = self.pos(); h = self.bracket("braces")
-        if len(h.kids) != 1: raise Err("R016", pos)
-        return N("group", pos, kids=[h])
+        return N("group", self.pos(), kids=[self.bracket("braces", True)])
 
     def raw(self, pos, base):
         """The lines below `!:`, up to one that is not deeper than column `base`."""
@@ -260,13 +261,14 @@ def line(g, ind):
         elif k.kind == "text": out += (" " if out and not k.raw else "") + text_line(k, ind)
         elif k.kind == "angles":
             body = ", ".join(line(x, ind) for x in k.kids)
-            out += "<" + body + (" >" if body.endswith("-") else ">")   # `->` would be one atom
+            out += "<" + body + (" >" if body.endswith(("-", "=")) else ">")   # `->` and `=>` would be one atom
         elif k.kids is not None:
             o = {v: a for a, v in OPEN.items()}[k.kind]
             parts, body = [line(x, ind) for x in k.kids], ""
             for p, x in zip(parts, k.kids):
-                body += p + ("\n" + " " * ind if ends_raw(x) else "")
-                if x is not k.kids[-1]: body += ("\n" + " " * ind if x.kids[-1].kind == "block" and not ends_raw(x) else "") + ","
+                # What follows a block starts a line, from which the next block is measured. A `:` must not end a line.
+                body += p + ("\n" + " " * ind if x.kids[-1].kind == "block" and not p.endswith(":") or ends_raw(x) else "")
+                if x is not k.kids[-1]: body += ","
             out += (" " if out else "") + o + body + CLOSE[k.kind]
         else: out += (" " if out else "") + k.text
     return out
@@ -286,8 +288,8 @@ def text_line(t, ind):
     return out.rstrip("\n") + "\n"
 def body(p, ind, raw):
     if p.kind == "braces":
-        code = line(p.kids[0], ind)
-        return "{" + " " * code.startswith("{") + code + ("\n" + " " * ind if ends_raw(p.kids[0]) else "") + "}"
+        code = ("\n" + " " * ind).join(line(g, ind) for g in p.kids)   # each `else` is a group
+        return "{" + " " * code.startswith("{") + code + ("\n" + " " * ind if ends_raw(p.kids[-1]) else "") + "}"
     return re.sub(r"\\(.)", lambda m: "\n" if m[1] == "n" else m[1], p.text[1:-1]) if raw else p.text[1:-1]
 
 # ---------------------------------------------------------------- core grammar

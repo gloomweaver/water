@@ -159,7 +159,8 @@ bundles and auto-threading, tasks with
 - `cap Stdio` has `print`, `eprint` and `read_line`, and `write` and `read` for exact bytes. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
   `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`
-  node are its parts: a `string` or `braces` each. `examples/html.water` is a macro that checks HTML.
+  node are its parts: a `string` or `braces` each. The braces hold one group, or several for an `if` with an `else`. With
+  `let body = Ast.block(hole.groups())`, the line `let value = $body` in a quote takes both. `examples/html.water` is a macro that checks HTML.
 - Importing a module makes its macros available by their plain names.
 - `comptime` code sees constants, functions and type parameters, but no variables. Functions, capabilities, `SoA` and
   addresses cannot be its result.
