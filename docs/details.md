@@ -21,8 +21,8 @@ Commit 7ada098 also passed all tests on macOS 27.3, arm64.
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
 commands. Cranelift is the default except for `build --release`, because it is the quickest at building. LLVM makes the fastest programs
-and is the default for `build --release`. It optimizes the C runtime together with the program. QBE takes the place of either one that is
-missing: Cranelift if cargo built without `--workspace`, LLVM if there is no `clang`. All three read the language in [ir.md](ir.md), and the
+and is the default for `build --release`. It optimizes the C runtime together with the program. If there is no `clang`,
+`build --release` uses QBE, and if there is no `qbe` either, Cranelift. All three read the language in [ir.md](ir.md), and the
 test suite, which needs all of them, runs every program with each.
 
 `--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The

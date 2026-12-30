@@ -51,7 +51,9 @@ seed="$out/seed-5"
 build() { # number, compiler
   echo "stage $1"
   "$2" ir compiler/main.water > "$out/stage$1.ir"
-  "$2" build --release compiler/main.water -o "$out/stage$1"
+  # On macOS a program contains its own name, so each stage gets the same one first.
+  "$2" build --release compiler/main.water -o "$out/stage"
+  mv "$out/stage" "$out/stage$1"
 }
 # The library and the runtime become part of the compiler.
 "$seed" run compiler/embed.water
@@ -61,7 +63,7 @@ build 3 "$out/stage2"
 
 # Stages 1 and 2 are the same compiler, made by different ones. So they must write the same IR and build the same program.
 cmp "$out/stage2.ir" "$out/stage3.ir"
-cmp "$out/stage2" "$out/stage3"
+cmp "$out/stage2" "$out/stage3" || { cmp -l "$out/stage2" "$out/stage3" | head -100; exit 1; }
 echo "stages 2 and 3 are identical"
 
 if [ "${1:-}" != "--no-test" ]; then

@@ -27,23 +27,25 @@ fn main(io: cap Io, fs: cap Fs):
 * It returns a `Str`, or one of two errors. `?` passes an error on to the caller.
 * `else(err)` handles whatever went wrong. Its block has to leave the function, so `name` is always a real name after it.
 
-## Try it
+## Install
 
-You need git, Rust, a C compiler and [QBE](https://c9x.me/compile/). On Ubuntu that is `sudo apt install git cargo build-essential qbe clang`.
-Clang is optional: with it, `--release` makes faster programs.
+There are programs for Linux (arm64 and x86-64, with glibc 2.39 or newer) and macOS 14 or newer (arm64) with each
+[release](https://github.com/gloomweaver/water/releases). You also need a C compiler, which Water uses to link: `sudo apt install gcc` on Ubuntu,
+`xcode-select --install` on macOS. With `clang`, `--release` makes faster programs.
 
 ```sh
-git clone https://github.com/gloomweaver/water
-cd water
-./bootstrap.sh --no-test
+name=water-0.1.0-linux-arm64    # or water-0.1.0-linux-x86-64, or water-0.1.0-macos-arm64
+curl -LO https://github.com/gloomweaver/water/releases/download/v0.1.0/$name.tar.gz
+tar -xzf $name.tar.gz
+export PATH="$PWD/$name:$PATH"
 ```
 
-The script builds Water from its older versions up to the current one, which took about a minute on the machine below. Then:
+Then:
 
 ```sh
 echo 'fn main(io: cap Io):
   io.print("Hello, world!")' > hello.water
-target/bootstrap/water run hello.water
+water run hello.water
 ```
 
 | Command | Does |
@@ -151,8 +153,7 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 
 ## What works, and what does not
 
-* **Tested:** Linux on arm64, where the whole bootstrap and all tests pass. An earlier version also passed its tests on macOS, arm64.
-* **Untested:** x86-64. The code for it exists, but nobody has run it.
+* **Tested:** Linux on arm64 and x86-64, and macOS on arm64. Every change builds the compiler and runs all tests on the three.
 * **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
   and command lines.
 * **Limits:** There is no TLS, no HTTP/2, no package manager and no editor support, and the syntax can change. Every task is a whole thread, and integers wrap around when they overflow.
