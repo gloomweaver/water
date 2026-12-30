@@ -80,6 +80,13 @@ bundles and auto-threading, tasks with
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
   the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
   list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.
+- `Map<K, V>()` is a hash map with value semantics, like a list. `&m.set(key, value)`, `m.get(key)` (the value or `None`), `m.has(key)`,
+  `&m.remove(key)`, `len`, `keys`, `values` and `clear` do what they say, and `Map<K, V>.from(entries)` builds one from a list.
+  `m[key]` is the value of a key that must exist, so `m[key] += 1` and `&m[key].push(x)` work, and a missing key stops the program.
+  `for e in m` gives entries with `e.key` and `e.value`, in the order they were added until the first `remove`, which moves the
+  last entry into the gap. `==` ignores the order. A key can be anything that `==` compares, except floats, `SoA` and other maps.
+- `xs.sort_by(before)` sorts with a function, `&xs.swap(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
+- Storing a variable copies its value, unless the variable is never used again.
 - Every union has `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   the first type of the union is the value. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.

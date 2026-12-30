@@ -152,6 +152,12 @@ void rt_grow(List *l, int64_t size) {
   if (l->n) memcpy(p, l->p, l->n * size);
   list_free(l); list_set(l, p, cap);
 }
+void rt_list_swap(const char *pos, List *l, int64_t i, int64_t j, int64_t size) {
+  if ((uint64_t)i >= (uint64_t)l->n) rt_oob(pos, i, l->n);
+  if ((uint64_t)j >= (uint64_t)l->n) rt_oob(pos, j, l->n);
+  char *a = l->p + i * size, *b = l->p + j * size, t[64];
+  while (size > 0) { int64_t k = size < 64 ? size : 64; memcpy(t, a, k); memmove(a, b, k); memcpy(b, t, k); a += k; b += k; size -= k; }
+}
 // Struct of arrays: column k starts at capacity * offs[k]. The capacity is a multiple of 8, so columns stay aligned.
 void rt_soa_grow(List *l, int64_t *sizes, int64_t cols) {
   int64_t old = l->cap >> 1;
@@ -171,6 +177,34 @@ void rt_soa_dup(List *o, List *l, int64_t total) {
 
 void rt_list_leave(List *l, int64_t size) { if (!(l->cap & 1)) rt_list_dup(l, l, size); }
 void rt_soa_leave(List *l, int64_t total) { if (!(l->cap & 1)) rt_soa_dup(l, l, total); }
+
+// ---- hashes for maps. A map's seed differs in each run, so that nobody can choose keys that collide.
+
+static inline uint64_t mix(uint64_t a, uint64_t b) { __uint128_t r = (__uint128_t)a * b; return (uint64_t)r ^ (uint64_t)(r >> 64); }
+static inline uint64_t load64(const char *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+static inline uint64_t load32(const char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
+static const uint64_t K0 = 0xa0761d6478bd642fu, K1 = 0xe7037ed1a0b428dbu, K2 = 0x8ebc6af09c88c6e3u;
+uint64_t rt_hash_int(uint64_t h, uint64_t x) { return mix(h ^ K0, x ^ K1) ^ K2; }
+uint64_t rt_hash_str(uint64_t h, Str *s) {
+  const char *p = s->p; int64_t n = s->n; uint64_t a = 0, b = 0;
+  for (h ^= K0; n > 16; p += 16, n -= 16) h = mix(load64(p) ^ K1, load64(p + 8) ^ h);
+  if (n >= 8) { a = load64(p); b = load64(p + n - 8); }
+  else if (n >= 4) { a = load32(p); b = load32(p + n - 4); }
+  else if (n > 0) a = (uint64_t)(unsigned char)p[0] << 16 | (uint64_t)(unsigned char)p[n / 2] << 8 | (unsigned char)p[n - 1];
+  return mix(K1 ^ (uint64_t)s->n, mix(a ^ K1, b ^ h) ^ K2);
+}
+// Zero at compile time, where the same source must give the same program.
+int64_t rt_map_seed(void) {
+  static _Atomic uint64_t seed;
+  if (ct_fd) return 0;
+  uint64_t s = seed;
+  if (s) return s;
+  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0 || read(fd, &s, 8) != 8) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); s = mix(t.tv_nsec ^ K0, (uintptr_t)&s ^ t.tv_sec); }
+  if (fd >= 0) close(fd);
+  uint64_t none = 0; s |= 1;
+  return atomic_compare_exchange_strong(&seed, &none, s) ? s : none;
+}
 
 // ---- function values: code and captured variables
 

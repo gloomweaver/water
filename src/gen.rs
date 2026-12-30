@@ -102,7 +102,12 @@ struct Fx {
     pins: Vec<usize>,
     /// Where the variables of each open block start in `locals`.
     blocks: Vec<usize>,
+    /// How the open blocks use variables.
+    uses: Vec<Uses>,
 }
+/// For one open block: the last statement that mentions each name, and how often it does. `at` is the statement being
+/// compiled. `tail` is set when nothing in that statement runs after the blocks in it, and none of them runs twice.
+struct Uses { last: HashMap<(String, u32), (usize, usize)>, at: usize, tail: bool, start: usize }
 /// What the surrounding code wants from an expression.
 #[derive(Clone)]
 enum W { Any, Ty(T), Drop }
@@ -202,6 +207,8 @@ fn scoped(g: &Gen, t: &T) -> bool {
         _ => false,
     }
 }
+/// The key and value types of a `Map`.
+fn map_types(t: &T) -> Option<(&T, &T)> { match t { T::Struct(id, a) if &**id == "::Map" => Some((&a[0], &a[1])), _ => None } }
 fn data_str(s: &[u8]) -> String {
     let mut o = String::new();
     for b in s { write!(o, "b {b}, ").unwrap(); }
@@ -529,6 +536,7 @@ impl Gen {
         if !self.checked.insert(t.key()) { return Ok(()); }
         match t {
             T::Struct(id, args) => {
+                if let Some((k, _)) = map_types(t) { self.check_type(k, pos)?; if let Some(why) = self.no_key(k, &mut vec![]) { return err("E111", pos, format!("`{k}` cannot be the key of a map, because {why}")); } }
                 if !t.is_none() {
                     let (m, Decl::Struct(s)) = self.decl(id) else { unreachable!() };
                     let env = Env { module: m, tvars: Rc::new(s.0.iter().map(|n| n.s.clone()).zip(args.iter().cloned()).collect()), own: Some(t.clone()) };
@@ -578,6 +586,34 @@ impl Gen {
     fn take(&mut self, v: &V) { if v.shared == Share::No && v.life > 0 { self.fx().cleanups.retain(|c| c.id != v.life); } }
     /// Makes a value own its memory, so that it can be stored.
     fn own(&mut self, v: V) -> V { if v.shared == Share::No { v } else { let v = self.copy(v); self.temp(v) } }
+    /// `own` for the value of `e`. A variable that nothing uses afterwards gives its value away instead of copying it.
+    fn own_of(&mut self, v: V, e: &Expr) -> V {
+        if v.shared != Share::No && v.whole { if let ExprKind::Id(n) = &e.kind { if self.last_use(n, &v) { return self.move_out(v, n); } } }
+        self.own(v)
+    }
+    fn last_use(&mut self, n: &Name, v: &V) -> bool {
+        let f = self.fx();
+        let Some(i) = f.locals.iter().rposition(|l| l.name == n.s && l.mark == n.mark) else { return false };
+        let l = &f.locals[i];
+        if !l.own || l.id == 0 || l.life != v.life || l.lent != Lent::No || f.pins.contains(&l.life) || f.locals.iter().any(|x| x.life == l.life && x.id != l.id) { return false; }
+        let k = (n.s.clone(), n.mark);
+        for (depth, u) in f.uses.iter().rev().enumerate() {
+            let Some((at, count)) = u.last.get(&k) else { return false };
+            if *at != u.at || depth == 0 && *count != 1 || depth > 0 && !u.tail { return false; }
+            if u.start <= i { return true; }
+        }
+        // A parameter
+        true
+    }
+    /// Takes the value out of a variable. Its cleanup still runs, and must find nothing to free.
+    fn move_out(&mut self, v: V, n: &Name) -> V {
+        let l = self.fx().locals.iter().rev().find(|l| l.name == n.s && l.mark == n.mark).cloned().unwrap();
+        let s = self.slot(self.size(&v.t));
+        self.store(&v.t, &v.r, &s);
+        let n = self.size(&l.t);
+        o!(self, "call $memset(l {}, w 0, l {n})", l.addr);
+        self.temp(V { r: s, ..v })
+    }
     fn copy(&mut self, v: V) -> V {
         if !has_heap(self, &v.t) { return V { shared: Share::No, life: 0, whole: false, ..v }; }
         let s = self.slot(self.size(&v.t));
@@ -657,15 +693,37 @@ impl Gen {
         if v.reg == 1 { let v = self.copy(v); return Ok(V { reg: 0, ..v }); }
         Ok(v)
     }
-    fn can_compare(&self, t: &T) -> bool {
+    /// Whether every part of a type passes `ok`. `ok` decides about types without parts.
+    fn all_parts(&self, t: &T, seen: &mut Vec<String>, ok: &dyn Fn(&T) -> bool) -> bool {
         match t {
-            T::Fn(..) | T::Chan(_) | T::Cap(..) | T::Caps(..) | T::Arena => false,
-            T::List(e) => matches!(**e, T::Struct(..)) || self.can_compare(e),
-            T::Array(e, _) => self.can_compare(e),
-            T::Soa(_) => true,
-            T::Struct(..) => self.fields(t).iter().all(|(_, t, _)| self.can_compare(t)),
-            T::Union(ts) => ts.iter().all(|t| self.can_compare(t)),
-            _ => true,
+            T::List(e) | T::Array(e, _) => ok(t) && self.all_parts(e, seen, ok),
+            T::Struct(..) => {
+                let k = t.key();
+                // A struct that contains itself in a list is as good as its other parts.
+                if seen.contains(&k) { return true; }
+                seen.push(k);
+                self.fields(t).iter().all(|f| self.all_parts(&f.1, seen, ok))
+            }
+            T::Union(ts) => ts.iter().all(|t| self.all_parts(t, seen, ok)),
+            T::Soa(e) => ok(t) && self.all_parts(e, seen, ok),
+            _ => ok(t),
+        }
+    }
+    fn can_compare(&self, t: &T) -> bool { self.all_parts(t, &mut vec![], &|t| !matches!(t, T::Fn(..) | T::Chan(_) | T::Cap(..) | T::Caps(..) | T::Arena)) }
+    /// Why a type cannot be the key of a map.
+    fn no_key(&self, t: &T, seen: &mut Vec<String>) -> Option<String> {
+        match t {
+            T::F32 | T::F64 => Some("a float can be unequal to itself".into()),
+            T::Fn(..) | T::Chan(_) | T::Cap(..) | T::Caps(..) | T::Arena | T::Ast | T::Soa(_) => Some(format!("a `{t}` has no hash")),
+            T::List(e) | T::Array(e, _) => self.no_key(e, seen),
+            T::Union(ts) => ts.iter().find_map(|t| self.no_key(t, seen)),
+            T::Struct(..) => {
+                if map_types(t).is_some() { return Some(format!("a `{t}` has no hash")); }
+                if seen.contains(&t.key()) { return None; }
+                seen.push(t.key());
+                self.fields(t).iter().find_map(|f| self.no_key(&f.1, seen))
+            }
+            _ => None,
         }
     }
     /// Converts to a wider union, or checks that the types agree.
@@ -790,17 +848,24 @@ impl Gen {
     /// Finds a place. Its indexes are computed first, because they may run code that moves the place.
     fn loc(&mut self, e: &Expr) -> Res<Loc> {
         let mut ixs = vec![];
-        if root_name(e).is_some() { self.indexes(e, &mut ixs)?; }
+        // Only variables can move. Constants are computed where they are used.
+        if let Some(n) = root_name(e) { if self.local(n)?.is_some() { self.indexes(e, &mut ixs)?; } }
         self.loc_at(e, &mut ixs.into_iter())
     }
-    fn indexes(&mut self, e: &Expr, out: &mut Vec<String>) -> Res<()> {
+    fn indexes(&mut self, e: &Expr, out: &mut Vec<V>) -> Res<()> {
         match &e.kind {
             ExprKind::Field(b, _) => self.indexes(b, out),
-            ExprKind::Index(b, i) if !is_range(i) => { self.indexes(b, out)?; let v = self.expr_ty(i, &INT)?; out.push(v.r); Ok(()) }
+            ExprKind::Index(b, i) if !is_range(i) => {
+                self.indexes(b, out)?;
+                let key = self.type_of_place(b).ok().and_then(|t| map_types(&t).map(|m| m.0.clone())).unwrap_or(INT);
+                let v = self.expr_ty(i, &key)?;
+                out.push(v);
+                Ok(())
+            }
             _ => Ok(()),
         }
     }
-    fn loc_at(&mut self, e: &Expr, ixs: &mut std::vec::IntoIter<String>) -> Res<Loc> {
+    fn loc_at(&mut self, e: &Expr, ixs: &mut std::vec::IntoIter<V>) -> Res<Loc> {
         match &e.kind {
             ExprKind::Id(n) => if let Some(l) = self.local(n)? {
                 self.still_here(self.fs.len() - 1, &l, n.pos)?;
@@ -838,7 +903,10 @@ impl Gen {
             }
             ExprKind::Index(b, i) if !is_range(i) => {
                 let b = self.loc_at(b, ixs)?;
-                let i = match ixs.next() { Some(r) => r, None => self.expr_ty(i, &INT)?.r };
+                let key = map_types(&b.t).map_or(INT, |m| m.0.clone());
+                let i = match ixs.next() { Some(v) => v, None => self.expr_ty(i, &key)? };
+                if map_types(&b.t).is_some() { return self.map_place(b, i, e.pos); }
+                let i = i.r;
                 let b = if let T::Array(_, n) = &b.t { let n = *n; Loc { addr: self.view(&b.addr, n), ..b } } else { b };
                 let lenp = self.add(&b.addr, 8);
                 let len = self.op('l', format!("loadl {lenp}"));
@@ -867,6 +935,36 @@ impl Gen {
         let v = self.value(e, &W::Any)?;
         let addr = if v.t.agg() { v.r.clone() } else { let s = self.slot(8); self.store(&v.t, &v.r, &s); s };
         Ok(Loc { t: v.t, addr, reg: v.reg, root: Root::No, mutable: false, share: v.shared, row: None, life: v.life, whole: v.whole, lent: Lent::No })
+    }
+    /// `m[key]`: the value of a key that the map has.
+    fn map_place(&mut self, m: Loc, key: V, pos: Pos) -> Res<Loc> {
+        let k = self.map_call(&m.t, "find", &[m.addr.clone(), key.r.clone()]);
+        let c = self.op('w', format!("csgel {k}, 0"));
+        let (ok, bad) = (self.label(), self.label());
+        self.jnz(&c, &ok, &bad);
+        self.place_label(&bad);
+        o!(self, "call $rt_show_begin()");
+        self.show_lit("the map has no key ");
+        self.show(&key, true);
+        let at = self.at(pos);
+        o!(self, "call $rt_show_fail(l {at})");
+        o!(self, "hlt");
+        self.place_label(&ok);
+        let T::List(entry) = self.field(&m.t, "entries").unwrap().1 else { unreachable!() };
+        let (off, t) = self.field(&entry, "value").unwrap();
+        let addr = self.element(&m.addr, &k, self.size(&entry));
+        let addr = self.add(&addr, off);
+        Ok(m.part(t, addr, None))
+    }
+    /// Calls a function of `Map` in the prelude that returns a number.
+    fn map_call(&mut self, t: &T, name: &str, args: &[String]) -> String {
+        let f = self.struct_fn(t, name).unwrap();
+        let ps = &f.fun.params;
+        let (kt, _) = map_types(t).unwrap();
+        let xs: Vec<(T, String)> = ps.iter().zip(args).map(|(p, a)| (if p.ty.is_none() || p.name.s == "other" { t.clone() } else { kt.clone() }, a.clone())).collect();
+        let vars = f.own_vars.iter().cloned().collect();
+        let sym = self.instance(f, vars);
+        self.emit_call(&sym, None, &xs, &INT)
     }
     fn read(&mut self, l: &Loc) -> V {
         let r = if l.row.is_some() {
@@ -906,16 +1004,17 @@ impl Gen {
     }
     /// Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has
     /// to store it right away.
-    fn keep(&mut self, v: V, root: Root, pos: Pos) -> Res<V> {
+    fn keep(&mut self, v: V, root: Root, e: &Expr) -> Res<V> {
+        let pos = e.pos;
         let v = if root == Root::Ext { self.outlive(v, pos, "the caller's variable does")? } else { v };
         self.join(root, v.reg, pos)?;
-        let v = self.own(v);
+        let v = self.own_of(v, e);
         self.take(&v);
         Ok(v)
     }
-    fn write(&mut self, l: &Loc, v: V, pos: Pos) -> Res<()> {
-        let v = self.conv(v, &l.t.clone(), pos)?;
-        let v = self.keep(v, l.root, pos)?;
+    fn write(&mut self, l: &Loc, v: V, e: &Expr) -> Res<()> {
+        let v = self.conv(v, &l.t.clone(), e.pos)?;
+        let v = self.keep(v, l.root, e)?;
         if l.row.is_some() {
             for (_, t, a, off) in self.row_cells(l) { self.drop_at(&t, &a); let s = self.add(&v.r, off); let x = self.load(&t, &s); self.store(&t, &x, &a); }
         } else { self.drop_at(&l.t, &l.addr); self.store(&l.t, &v.r, &l.addr); }
@@ -936,7 +1035,21 @@ impl Gen {
         Ok(v)
     }
     fn stmts(&mut self, b: &[Stmt], w: &W) -> Res<V> {
+        let mut last: HashMap<(String, u32), (usize, usize)> = HashMap::new();
         for (i, s) in b.iter().enumerate() {
+            Walk { bound: vec![], f: &mut |n, _| { let e = last.entry((n.s.clone(), n.mark)).or_default(); *e = (i, if e.0 == i { e.1 + 1 } else { 1 }); } }.block(std::slice::from_ref(s));
+        }
+        let start = self.fx().blocks.last().copied().unwrap_or(0);
+        self.fx().uses.push(Uses { last, at: 0, tail: false, start });
+        let v = self.stmts_in(b, w);
+        self.fx().uses.pop();
+        v
+    }
+    fn stmts_in(&mut self, b: &[Stmt], w: &W) -> Res<V> {
+        for (i, s) in b.iter().enumerate() {
+            let u = self.fx().uses.last_mut().unwrap();
+            u.at = i;
+            u.tail = match &s.kind { StmtKind::Expr(e) | StmtKind::Return(Some(e)) | StmtKind::Let { value: e, .. } => matches!(e.kind, ExprKind::If(..) | ExprKind::Match(..)), _ => false };
             let last = i + 1 == b.len();
             let from = self.fx().cleanups.len();
             let w = if last { w } else { &W::Drop };
@@ -995,7 +1108,7 @@ impl Gen {
                 if matches!(v.t, T::Never) { return Ok(self.never()); }
                 if matches!(v.t, T::Arena) { return err("E105", value.pos, "an arena cannot be stored"); }
                 if *var && scoped(self, &v.t) { return err("E105", value.pos, format!("`{}` cannot be stored in a `var`", v.t)); }
-                let v = if *var { self.own(v) } else { self.settle(v, value, |w| w.block(rest)) };
+                let v = if *var { self.own_of(v, value) } else { self.settle(v, value, |w| w.block(rest)) };
                 self.declare(name, v, from, *var);
             }
             StmtKind::Assign(op, target, value) => {
@@ -1010,7 +1123,7 @@ impl Gen {
                     let old = self.read(&l);
                     v = self.arith(&op[..op.len() - 1], old, v, s.pos)?;
                 }
-                self.write(&l, v, value.pos)?;
+                self.write(&l, v, value)?;
             }
             StmtKind::Return(e) => {
                 let t = self.fx().ret.clone();
@@ -1136,6 +1249,7 @@ impl Gen {
             let v = self.settle(v, e, |w| w.block(b));
             l = Loc { addr: v.r, share: v.shared, life: v.life, whole: v.whole, lent: Lent::No, ..l };
         }
+        if map_types(&l.t).is_some() { let (addr, t) = (l.addr.clone(), self.field(&l.t, "entries").unwrap().1); l = l.part(t, addr, None); }
         self.fx().pins.push(l.life);
         let head = self.slot(24);
         match &l.t { T::List(_) | T::Soa(_) | T::Array(..) => {} T::Str => return err("E100", e.pos, "loop over `s.lines()`, or over `0..s.len()` for bytes"), t => return err("E100", e.pos, format!("cannot loop over `{t}`")) }
@@ -1179,7 +1293,7 @@ impl Gen {
                 let t = self.type_of_place(b)?;
                 match self.field(&t, n).or_else(|| member(&t, n)) { Some((_, t)) => Ok(t), None => err("E101", e.pos, format!("`{t}` has no field `{n}`")) }
             }
-            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) | T::Array(t, _) => Ok((*t).clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
+            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) | T::Array(t, _) => Ok((*t).clone()), t if map_types(&t).is_some() => Ok(map_types(&t).unwrap().1.clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
             _ => err("G013", e.pos, "this cannot be assigned to"),
         }
     }
@@ -1223,7 +1337,7 @@ impl Gen {
                         let t = lists.iter().find(|t| t.same(&v.t)).or(lists.iter().find(|t| t.members().iter().any(|m| m.same(&v.t)))).or(lists.first()).cloned();
                         match t { Some(t) => { et = Some(t.clone()); self.conv(v, &t, x.pos)? } None => { et = Some(v.t.clone()); v } }
                     } };
-                    vs.push(self.own(v));
+                    vs.push(self.own_of(v, x));
                 }
                 let Some(et) = et else { return err("E113", e.pos, "the element type of `[]` is not clear here; give the variable a type") };
                 self.check_type(&T::List(Rc::new(et.clone())), e.pos)?;
@@ -1407,12 +1521,12 @@ impl Gen {
         // Constants are evaluated where they are used, seeing only their own module.
         let env = std::mem::replace(&mut self.fx().env, Env { module: m, ..Default::default() });
         let (locals, outer) = (std::mem::take(&mut self.fx().locals), std::mem::replace(&mut self.fx().outer, Outer::None));
-        let blocks = std::mem::take(&mut self.fx().blocks);
+        let (blocks, uses) = (std::mem::take(&mut self.fx().blocks), std::mem::take(&mut self.fx().uses));
         let caps = std::mem::take(&mut self.fx().captures);
         if self.fs.len() > 100 { return err("E116", c.1.pos, "this constant depends on itself"); }
         let r = match &c.0 { None if want.is_some() => self.const_guard(c, |g| g.expr_ty(&c.1, want.unwrap())), Some(t) => { let t = self.ty(t, c.1.pos)?; self.const_guard(c, |g| g.expr_ty(&c.1, &t)) } None => self.const_guard(c, |g| g.expr(&c.1, &W::Any)) };
         let f = self.fx();
-        f.env = env; f.blocks = blocks; f.locals = locals; f.outer = outer; f.captures = caps;
+        f.env = env; f.blocks = blocks; f.uses = uses; f.locals = locals; f.outer = outer; f.captures = caps;
         r
     }
     fn const_value(&mut self, m: usize, c: &Rc<(Option<Ty>, Expr)>) -> Res<V> {
@@ -1544,7 +1658,7 @@ impl Gen {
         if xs.len() != *n { return err("E100", pos, format!("`{t}` needs {n} value(s), found {}; `{t}.new(x)` repeats one", xs.len())); }
         self.parts(xs.iter())?;
         let mut vs = vec![];
-        for x in xs { let v = self.expr_ty(x, e)?; vs.push(self.own(v)); }
+        for x in xs { let v = self.expr_ty(x, e)?; vs.push(self.own_of(v, x)); }
         let (s, sz) = (self.slot(self.size(t)), self.size(e));
         let mut reg = 0;
         for (i, v) in vs.iter().enumerate() { self.take(v); let a = self.add(&s, i * sz); self.store(e, &v.r, &a); reg = reg.max(v.reg); }
@@ -1555,7 +1669,7 @@ impl Gen {
     /// The head of a list that shows the values of an array.
     fn view(&mut self, addr: &str, n: usize) -> String { let s = self.slot(24); self.list_head(&s, addr, &n.to_string()); s }
     fn can_dump(&self, t: &T) -> bool {
-        match t { T::Array(e, _) => self.can_dump(e), T::List(e) => matches!(**e, T::Struct(..)) || self.can_dump(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_dump(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_dump(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
+        self.all_parts(t, &mut vec![], &|t| !matches!(t, T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr))
     }
     fn dump_part(&mut self, t: &T, a: &str) {
         if t.agg() { let h = self.helper("dump", t); o!(self, "call {h}(l {a})"); }
@@ -1883,7 +1997,7 @@ impl Gen {
     // -------------------------------------------------------- functions as values, handlers, tasks
 
     fn new_fx(&self, ret: T, env: Env, outer: Outer) -> Fx {
-        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if matches!(outer, Outer::ByVal | Outer::Task) { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![], blocks: vec![] }
+        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if matches!(outer, Outer::ByVal | Outer::Task) { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![], blocks: vec![], uses: vec![] }
     }
     /// Compiles parameters and body into the current Fx, and returns the QBE parameter list.
     fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool, frame: &str) -> Res<String> {
@@ -2202,7 +2316,12 @@ impl Gen {
             let v = vs[i].clone();
             if *m == Mode::Inout { if !v.t.same(t) { return err("E100", p, format!("expected `{t}`, found `{}`", v.t)); } continue; }
             let v = self.conv(v, t, p)?;
-            vs[i] = match es[i] { Some(e) if *m == Mode::Sink => self.consume(v, e)?, _ => v };
+            vs[i] = match es[i] { 
+                // Like `push`: a map copies a variable that is still used later.
+                Some(e) if *m == Mode::Sink && f.own.as_ref().is_some_and(|t| map_types(t).is_some()) => { let v = self.own_of(v, e); self.detach(v) }
+                Some(e) if *m == Mode::Sink => self.consume(v, e)?,
+                _ => v,
+            };
         }
         // Nothing can leave this function between here and the call.
         for (v, p) in vs.iter().zip(&types) { if p.1 == Mode::Sink { self.take(v); } }
@@ -2215,10 +2334,13 @@ impl Gen {
     /// it is a temporary.
     fn consume(&mut self, v: V, e: &Expr) -> Res<V> {
         let v = self.give(v, e)?;
-        // The callee may return what it gets, and knows nothing about the caller's arenas.
-        if v.reg == 0 { return Ok(v); }
+        Ok(self.detach(v))
+    }
+    /// The callee may return what it gets, and knows nothing about the caller's arenas.
+    fn detach(&mut self, v: V) -> V {
+        if v.reg == 0 { return v; }
         let c = self.copy(v);
-        Ok(self.temp(V { reg: 0, ..c }))
+        self.temp(V { reg: 0, ..c })
     }
     fn give(&mut self, v: V, e: &Expr) -> Res<V> {
         let ExprKind::Id(n) = &e.kind else { return Ok(self.own(v)) };
@@ -2229,12 +2351,7 @@ impl Gen {
         let borrowed = f.pins.contains(&l.life) || f.locals.iter().any(|x| x.life == l.life && x.id != l.id);
         f.moved.insert(l.id, e.pos);
         if !l.own || borrowed { return Ok(self.own(v)); }
-        let s = self.slot(self.size(&v.t));
-        self.store(&v.t, &v.r, &s);
-        // The variable's cleanup still runs, and must find nothing to free.
-        let n = self.size(&l.t);
-        o!(self, "call $memset(l {}, w 0, l {n})", l.addr);
-        Ok(self.temp(V { r: s, ..v }))
+        Ok(self.move_out(v, n))
     }
     /// One argument. For `inout`, the value's `r` is the address of the variable.
     fn argument(&mut self, a: &Expr, m: Mode, want: Option<&T>) -> Res<V> {
@@ -2606,7 +2723,7 @@ impl Gen {
                 let v = self.expr_ty(&args[0].value, e)?;
                 let l = self.place_for_change(b)?;
                 let o = old(self);
-                let v = self.keep(v, l.root, args[0].value.pos)?;
+                let v = self.keep(v, l.root, &args[0].value)?;
                 if areg > 0 { self.join(l.root, areg, pos)?; }
                 if matches!(t, T::Soa(_)) {
                     let fs = self.fields(e);
@@ -2659,6 +2776,15 @@ impl Gen {
                     (None, Box::new(|g: &mut Gen| Ok(g.val(prim("None").unwrap(), "0", 0)))),
                 ], &end, &W::Ty(ut), pos)?;
                 return Ok(v);
+            }
+            (T::List(e), "swap") => {
+                mark(true)?;
+                argc(2)?;
+                let (i, j) = (self.expr_ty(&args[0].value, &INT)?, self.expr_ty(&args[1].value, &INT)?);
+                let l = self.place_for_change(b)?;
+                let (at, n) = (self.at(pos), self.size(e));
+                o!(self, "call $rt_list_swap(l {at}, l {}, l {}, l {}, l {n})", l.addr, i.r, j.r);
+                return Ok(self.unit());
             }
             (T::List(_) | T::Soa(_), "clear") => {
                 mark(true)?;
@@ -3001,6 +3127,11 @@ impl Gen {
             let v = self.val(ret, r, 0);
             return Ok(self.temp(v));
         }
+        if let ("hash", [h, x]) = (name, args) {
+            let (h, x) = (self.expr(&h.value, &W::Any)?, self.expr(&x.value, &W::Any)?);
+            let r = self.hash_part(&x.t, &x.r, &h.r);
+            return Ok(self.val(ret, r, 0));
+        }
         let mut xs = vec![];
         for a in args {
             if let ExprKind::Un("&", p) = &a.value.kind { let l = self.place_for_change(p)?; xs.push((T::Arena, l.addr)); continue; } let v = self.expr(&a.value, &W::Any)?; xs.push((v.t, v.r)); }
@@ -3021,13 +3152,13 @@ impl Gen {
             if args.iter().filter(|b| b.label == a.label).count() > 1 { return err("E118", a.value.pos, format!("`{l}` is given twice")); }
         }
         // Evaluate in written order, then lay out in field order.
-        let mut vals: HashMap<String, V> = HashMap::new();
+        let mut vals: HashMap<String, (V, &Expr)> = HashMap::new();
         for a in args {
             let f = s.1.iter().find(|f| Some(&f.name.s) == a.label.as_ref()).unwrap();
             let env = Env { module: m, tvars: Rc::new(map.clone()), own: None };
             let v = if mentions_var(&f.ty, &names, &map) { self.expr(&a.value, &W::Any)? } else { let t = self.ty_in(&f.ty, &env, a.value.pos)?; self.expr_ty(&a.value, &t)? };
             self.unify(&f.ty, &v.t, &names, &mut map, m);
-            vals.insert(f.name.s.clone(), v);
+            vals.insert(f.name.s.clone(), (v, &a.value));
         }
         if let Some(n) = names.iter().find(|n| !map.contains_key(*n)) { return err("E113", pos, format!("cannot tell what `{n}` is; write `{name}<...>(...)`")); }
         let t = T::Struct(id, names.iter().map(|n| map[n].clone()).collect());
@@ -3036,7 +3167,7 @@ impl Gen {
         let mut reg = 0;
         for (fname, ft, default) in self.fields(&t) {
             let v = match (vals.remove(&fname), default) {
-                (Some(v), _) => v,
+                (Some((v, e)), _) => { let v = self.conv(v, &ft, pos)?; self.own_of(v, e) }
                 (None, Some(d)) => self.constant(m, &Rc::new((None, d)), Some(&ft))?,
                 (None, None) => return err("E118", pos, format!("missing field `{fname}`")),
             };
@@ -3280,6 +3411,7 @@ impl Gen {
                 let no = self.label();
                 match t {
                     T::Str => { let r = self.op('l', "call $rt_str_eq(l %a, l %b)".into()); o!(self, "ret {r}"); self.die(); }
+                    T::Struct(..) if map_types(t).is_some() => { let r = self.map_call(t, "same", &["%a".into(), "%b".into()]); o!(self, "ret {r}"); self.die(); }
                     T::Struct(..) => for (_, f, off) in self.offsets(t) { let (a, b) = (self.add("%a", off), self.add("%b", off)); self.eq_part(&f, &a, &b, &no); },
                     T::Union(ts) => {
                         let (x, y) = (self.op('l', "loadl %a".into()), self.op('l', "loadl %b".into()));
@@ -3310,8 +3442,58 @@ impl Gen {
                 o!(self, "ret 0");
                 self.finish(sym, "l %a, l %b", &T::Bool);
             }
+            "hash" => {
+                let h = self.slot(8);
+                o!(self, "storel %h, {h}");
+                let part = |g: &mut Gen, t: &T, a: &str| { let (x, old) = (g.load(t, a), g.op('l', format!("loadl {h}"))); let r = g.hash_part(t, &x, &old); o!(g, "storel {r}, {h}"); };
+                match t {
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let a = self.add("%a", off); part(self, &f, &a); },
+                    // Tags differ between a program and the `comptime` code that ran for it, so hash the name of the type.
+                    T::Union(ts) => self.per_member(ts, "%a", |g, m| {
+                        let id = m.key().bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3)) as i64;
+                        let s = g.slot(8);
+                        o!(g, "storel {id}, {s}");
+                        part(g, &INT, &s);
+                        let a = g.add("%a", 8);
+                        part(g, m, &a);
+                    }),
+                    T::List(e) | T::Array(e, _) => {
+                        let sz = self.size(e);
+                        let l = if let T::Array(_, n) = t { self.view("%a", *n) } else { "%a".into() };
+                        let n = self.add(&l, 8);
+                        part(self, &INT, &n);
+                        self.each(&l, |g, i| { let a = g.element(&l, i, sz); part(g, e, &a); });
+                    }
+                    _ => unreachable!("{t} is never a key"),
+                }
+                let r = self.op('l', format!("loadl {h}"));
+                o!(self, "ret {r}");
+                self.finish(sym, "l %h, l %a", &INT);
+            }
             "show" => {
                 match t {
+                    T::Struct(..) if map_types(t).is_some() => {
+                        self.show_lit("{");
+                        let T::List(e) = self.field(t, "entries").unwrap().1 else { unreachable!() };
+                        let sz = self.size(&e);
+                        self.each("%a", |g, i| {
+                            let (first, more) = (g.label(), g.label());
+                            let c = g.op('w', format!("ceql {i}, 0"));
+                            g.jnz(&c, &first, &more);
+                            g.place_label(&more);
+                            g.show_lit(", ");
+                            g.jmp(&first);
+                            g.place_label(&first);
+                            let a = g.element("%a", i, sz);
+                            for (k, (_, f, off)) in g.offsets(&e).into_iter().enumerate() {
+                                if k > 0 { g.show_lit(": "); }
+                                let a = g.add(&a, off);
+                                let r = g.load(&f, &a);
+                                g.show_inner(&f, &r);
+                            }
+                        });
+                        self.show_lit("}");
+                    }
                     T::Struct(..) => {
                         let fs = self.offsets(t);
                         self.show_lit(&t.to_string());
@@ -3372,6 +3554,16 @@ impl Gen {
                 // "gen": writes a random value to %d.
                 match t {
                     T::Str => o!(self, "call $rt_gen_str(l %d)"),
+                    T::Struct(..) if map_types(t).is_some() => {
+                        let (et, s) = (self.field(t, "entries").unwrap().1, self.slot(24));
+                        self.gen_part(&et, &s);
+                        let f = self.struct_fn(t, "from").unwrap();
+                        let vars = f.own_vars.iter().cloned().collect();
+                        let sym = self.instance(f, vars);
+                        let r = self.emit_call(&sym, None, &[(et.clone(), s.clone())], t);
+                        self.store(t, &r, "%d");
+                        self.drop_at(&et, &s);
+                    }
                     T::Struct(..) => for (_, f, off) in self.offsets(t) { let d = self.add("%d", off); self.gen_part(&f, &d); },
                     T::Union(ts) => {
                         let k = self.op('l', format!("call $rt_gen_below(l {})", ts.len()));
@@ -3441,6 +3633,12 @@ impl Gen {
         self.jnz(&c, &ok, no);
         self.place_label(&ok);
     }
+    /// Mixes a value into the hash `h`.
+    fn hash_part(&mut self, t: &T, r: &str, h: &str) -> String {
+        if matches!(t, T::Unit) { return h.into(); }
+        let f = if matches!(t, T::Str) { "$rt_hash_str".into() } else if t.agg() { self.helper("hash", t) } else { "$rt_hash_int".into() };
+        self.op('l', format!("call {f}(l {h}, l {r})"))
+    }
     fn gen_part(&mut self, t: &T, d: &str) {
         let r = match t {
             T::Int(b, s) => {
@@ -3458,7 +3656,7 @@ impl Gen {
         self.store(t, &r, d);
     }
     fn can_gen(&self, t: &T) -> bool {
-        match t { T::Array(e, _) => self.can_gen(e), T::List(e) => matches!(**e, T::Struct(..)) || self.can_gen(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_gen(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_gen(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
+        self.all_parts(t, &mut vec![], &|t| !matches!(t, T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr))
     }
 
     // -------------------------------------------------------- whole program
