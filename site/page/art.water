@@ -1,0 +1,452 @@
+# Every picture on the page. A picture is a function from a point to a dot: how light it is, and how blue. `dither` turns the dots
+# into ink on black. The page only says which picture it wants, how large, when, and a few numbers about what is going on in it.
+#import "art.h" as c
+
+struct Dot:
+  light: F64
+  blue: F64
+
+const TAU = 6.283185307
+const NOTHING = Dot(light: 0.0, blue: 0.0)
+
+# ---- numbers
+
+fn floor(v: F64) -> F64:
+  let whole = F64(Int(v))
+  if whole > v then whole - 1.0 else whole
+
+fn wrap(v: F64, size: F64) -> F64:
+  v - size * floor(v / size)
+
+fn abs(v: F64) -> F64:
+  if v < 0.0 then 0.0 - v else v
+
+fn clamp(v: F64) -> F64:
+  if v < 0.0 then 0.0 else if v > 1.0 then 1.0 else v
+
+fn mix(a: F64, b: F64, t: F64) -> F64:
+  a + (b - a) * t
+
+fn smooth(from: F64, to: F64, v: F64) -> F64:
+  let k = clamp((v - from) / (to - from))
+  k * k * (3.0 - 2.0 * k)
+
+# A parabola with a correction, wrong by 0.001 at most
+fn sin(v: F64) -> F64:
+  let turn = v / TAU
+  let q = (turn - floor(turn)) * 2.0 - 1.0
+  let p = 4.0 * q * (1.0 - abs(q))
+  0.0 - (0.225 * (p * abs(p) - p) + p)
+
+fn cos(v: F64) -> F64:
+  sin(v + TAU / 4.0)
+
+fn sqrt(v: F64) -> F64:
+  return 0.0 if v <= 0.0
+  let big = v * 1048576.0
+  var root = F64(1 << (64 - Int(big).leading_zeros()) / 2)
+  for _ in 0..4:
+    root = (root + big / root) * 0.5
+  root / 1024.0
+
+fn hypot(a: F64, b: F64) -> F64:
+  sqrt(a * a + b * b)
+
+# e to the power of -v
+fn fade(v: F64) -> F64:
+  return 0.0 if v > 40.0
+  var k = 1.0 / (1.0 + v / 256.0)
+  for _ in 0..8:
+    k *= k
+  k
+
+fn hash(x: Int, y: Int) -> F64:
+  let n = x * 374761393 + y * 668265263
+  let m = (n ^ n >> 13) * 1274126177
+  F64((m ^ m >> 16) & 65535) / 65536.0
+
+fn noise(x: F64, y: F64) -> F64:
+  let left = floor(x)
+  let top = floor(y)
+  let u = x - left
+  let v = y - top
+  let a = u * u * (3.0 - 2.0 * u)
+  let i = Int(left)
+  let j = Int(top)
+  mix(mix(hash(i, j), hash(i + 1, j), a), mix(hash(i, j + 1), hash(i + 1, j + 1), a), v * v * (3.0 - 2.0 * v))
+
+# How far a point is outside of a rectangle with round corners
+fn box(x: F64, y: F64, cx: F64, cy: F64, a: F64, b: F64, r: F64) -> F64:
+  let u = abs(x - cx) - a + r
+  let v = abs(y - cy) - b + r
+  hypot(max(u, 0.0), max(v, 0.0)) + min(max(u, v), 0.0) - r
+
+# A few specks of dust where nothing else is
+fn dust(x: F64, y: F64) -> Dot:
+  Dot(light: if hash(Int(x), Int(y) * 7 + 3) > 0.9985 then 0.55 else 0.0, blue: 0.0)
+
+fn dashes(x: F64, y: F64, d: F64) -> Dot:
+  Dot(light: if abs(d) < 0.8 and wrap(x + y, 6.0) < 4.0 then 0.9 else 0.0, blue: 1.0)
+
+# ---- ink on black
+
+const BAYER = [0, 32, 8, 40, 2, 34, 10, 42, 48, 16, 56, 24, 50, 18, 58, 26, 12, 44, 4, 36, 14, 46, 6, 38, 60, 28, 52, 20, 62, 30, 54, 22, 3, 35, 11, 43, 1, 33, 9, 41, 51, 19, 59, 27, 49, 17, 57, 25, 15, 47, 7, 39, 13, 45, 5, 37, 63, 31, 55, 23, 61, 29, 53, 21]
+
+fn dither(pixels: inout [U32], w: F64, h: F64, dot: fn(F64, F64) -> Dot):
+  for y in 0..Int(h):
+    for x in 0..Int(w):
+      let d = dot(F64(x), F64(y))
+      let limit = (F64(BAYER[(y & 7) * 8 + (x & 7)]) + 0.5) / 64.0 * 0.86 + hash(x, y) * 0.12
+      if d.light > 0.004 and d.light > limit:
+        let b = 0.42 + 0.58 * min(1.0, d.light * 1.15)
+        let red = Int(mix(236.0, 62.0, d.blue) * b)
+        let green = Int(mix(236.0, 160.0, d.blue) * b)
+        let blue = Int(mix(230.0, 250.0, d.blue) * b)
+        pixels.push!(U32(255 << 24 | blue << 16 | green << 8 | red))
+      else:
+        pixels.push!(U32(0))
+
+# ---- the pictures. `s` holds the numbers about what is going on
+
+# s: whether each of the three glasses is full
+fn glasses(s: [F64], w: F64, h: F64, t: F64, x: F64, y: F64) -> Dot:
+  let cw = w / 3.0
+  let top = h * 0.14
+  let bottom = h * 0.84
+  let high = bottom - top
+  let k = min(2, Int(x / cw))
+  let full = s[k] > 0.5
+  let cx = (F64(k) + 0.5) * cw
+  let f = (y - top) / high
+  let half = min(cw * 0.36, high * 0.36) * mix(1.0, 0.76, clamp(f))
+  let d = (x - cx) / half
+  let a = abs(d)
+  if y > bottom + 2.0:
+    let shine = clamp(0.3 * (1.0 - hypot(d * 0.76 / 1.5, (y - bottom - 3.0) / 5.0)))
+    return Dot(light: shine, blue: if full then 0.7 else 0.0)
+  if f < 0.0 or a > 1.03:
+    if k == 2 and f < 0.0 and full and a < 0.9 and hash(Int(x), 2) > 0.93 and wrap(y - t * 70.0 + hash(Int(x), 1) * 90.0, 46.0) < 5.0:
+      return Dot(light: 0.8, blue: 1.0)
+    return dust(x, y)
+  if a > 0.93 or f > 0.955:
+    return Dot(light: 0.62 + 0.38 * smooth(0.2, -0.6, d), blue: 0.0)
+  let swing = if full then 0.012 * sin(d * 5.0 + t * 2.4 + F64(k)) else 0.0
+  let depth = f - 0.3 - swing
+  if depth < 0.0:
+    return Dot(light: if a > 0.6 and a < 0.66 and d < 0.0 then 0.35 else 0.035, blue: 0.0)
+  if not full:
+    return Dot(light: 0.05 + 0.05 * noise(x * 0.2, y * 0.2), blue: 0.0)
+  if k == 1:
+    let column = floor(x / 5.0)
+    let i = Int(column)
+    let q = wrap(y + t * (26.0 + 22.0 * hash(i, 5)) + hash(i, 9) * 200.0, 34.0)
+    if hypot(x - column * 5.0 - 2.0 - sin(q * 0.3 + column), q - 8.0) < 1.7:
+      return Dot(light: 1.0, blue: 0.1)
+  if k == 2:
+    for cube in 0..3:
+      let o = [-0.3, 0.35, 0.02][cube]
+      let angle = [0.25, 0.3, 0.4][cube] + sin(t + o * 9.0) * 0.12
+      let u = x - cx - o * half
+      let v = y - top - [0.42, 0.47, 0.66][cube] * high - sin(t * 1.4 + o * 8.0) * 1.4
+      let edge = max(abs(u * cos(angle) + v * sin(angle)), abs(v * cos(angle) - u * sin(angle)))
+      let size = half * 0.24
+      if edge < size:
+        return Dot(light: if edge > size - 1.6 then 0.95 else if u < 0.0 then 0.72 else 0.42, blue: 0.25)
+  var light = 0.3 + 0.35 * (1.0 - a * a) - 0.25 * depth + 0.22 * noise(x * 0.09 + t * 0.3, y * 0.13 - t * 0.2)
+  if depth < 0.03:
+    light += 0.5
+  if d < -0.55 and d > -0.72:
+    light += 0.35
+  Dot(light: light, blue: 1.0)
+
+# s: where the water leaves (0 at the end, or valve 1 or 2), and how far it is
+fn pipe(s: [F64], w: F64, h: F64, t: F64, x: F64, y: F64) -> Dot:
+  let way = Int(s[0])
+  let cy = h * 0.36
+  let r = h * 0.135
+  let floor_at = h * 0.86
+  let dy = (y - cy) / r
+  let off = abs(dy)
+  for i in 0..2:
+    let open = way == i + 1
+    let dx = (x - w * [0.3, 0.62][i]) / (r * 0.8)
+    let a = abs(dx)
+    if y > cy + r * 0.9 and y < floor_at:
+      if a < 0.8:
+        let flow = if open then (s[1] - [0.32, 0.62][i] - 0.02) * 6.0 - (y - cy) / h else 0.0
+        let n = noise(x * 0.45, (y - t * 95.0) * 0.13)
+        return if flow > 0.0 then Dot(light: 0.4 + 0.75 * n * n, blue: 1.0) else Dot(light: 0.03, blue: 0.0)
+      return Dot(light: 0.5 - 0.35 * dx, blue: 0.0) if a < 1.05
+    return Dot(light: 0.75 - 0.3 * dx, blue: 0.0) if abs(y - cy - r * 1.35) < 3.0 and a < 1.35
+    return Dot(light: 0.6 - 0.4 * dx, blue: 0.0) if off > 1.02 and off < 1.5 and a < 0.45 and dy < 0.0
+    if off > 1.5 and off < 1.75 and a < 1.2 and dy < 0.0:
+      return if open then Dot(light: 0.95, blue: 1.0) else Dot(light: 0.65, blue: 0.0)
+  if off < 1.18 and off > 0.92:
+    let seam = if wrap(x, 46.0) < 2.0 then -0.2 else 0.0
+    return Dot(light: (if dy < 0.0 then 0.75 else 0.4) + seam + 0.08 * noise(x * 0.3, y), blue: 0.0)
+  if off <= 0.92:
+    let end = if way == 0 then w else w * [0.3, 0.62][way - 1] + r * 0.6
+    return Dot(light: 0.03, blue: 0.0) if x > min(s[1] * w * 1.05, end) + 3.0 * sin(y * 0.5 + t * 5.0)
+    let n = noise((x - t * 120.0) * 0.055, y * 0.42)
+    let m = noise((x - t * 170.0) * 0.16, y * 0.8)
+    return Dot(light: 1.0, blue: 0.2) if m > 0.8 and n > 0.5
+    return Dot(light: 0.12 + 0.75 * n * n + 0.35 * m * m + 0.25 * (1.0 - off), blue: 1.0)
+  if y > floor_at - 3.0 and way > 0 and s[1] > 0.7:
+    let a = abs(x - w * [0.3, 0.62][way - 1]) / (r * 2.4)
+    return Dot(light: if y < floor_at + 7.0 then (1.0 - a) * 0.9 else 0.0, blue: 1.0) if a < 1.0
+  dust(x, y)
+
+# s: the step it is at, how much fits, the most that is drawn, and the level after each step
+fn tank(s: [F64], w: F64, h: F64, t: F64, x: F64, y: F64) -> Dot:
+  let steps = F64(s.len() - 3)
+  let left = w * 0.045
+  let right = w * 0.94
+  let bottom = h * 0.8
+  let tall = h * 0.7
+  let cw = (right - left) / steps
+  let brim = bottom - tall * s[1] / s[2]
+  return Dot(light: if wrap(x, 8.0) < 5.0 then 0.9 else 0.0, blue: 0.0) if abs(y - brim) < 1.0 and x > left and x < right
+  return Dot(light: 0.45, blue: 0.0) if y >= bottom and y < bottom + 1.5 and x > left - 4.0 and x < right
+  return dust(x, y) if x < left or x >= right or y > bottom
+  let i = Int((x - left) / cw)
+  return dust(x, y) if F64(i) >= s[0] or i + 3 >= s.len()
+  let before = if i > 0 then s[i + 2] else 0.0
+  let level = mix(before, s[i + 3], smooth(0.0, 1.0, s[0] - F64(i)))
+  let surface = bottom - tall * level / s[2] + 0.9 * sin(x * 0.12 + t * 3.0)
+  return dust(x, y) if y < surface
+  return Dot(light: 1.0, blue: if level > s[1] and y < brim then 1.0 else 0.0) if y < surface + 1.6
+  let n = noise(x * 0.05 + t * 0.25, y * 0.24)
+  return Dot(light: 0.35 + 0.6 * n, blue: 1.0) if y < brim
+  let edge = if x - left - F64(i) * cw < 1.0 then 0.4 else 1.0
+  Dot(light: (0.62 - 0.42 * (y - surface) / (tall + 1.0)) * (0.55 + 0.75 * n) * edge, blue: 1.0)
+
+fn bowl(x: F64, y: F64, cx: F64, top: F64, r: F64, level: F64, t: F64) -> Dot | None:
+  let u = (x - cx) / r
+  let v = (y - top) / (r * 0.78)
+  return None if v < -0.02 or v > 1.0
+  let e = hypot(u, v)
+  return None if e > 1.0
+  return Dot(light: 0.78 - 0.5 * u, blue: 0.0) if e > 0.86 or v < 0.05
+  return Dot(light: 0.12, blue: 0.0) if v <= level
+  let rim = if v < level + 0.08 then 0.4 else 0.0
+  Dot(light: 0.35 + 0.5 * noise(x * 0.2 + t, y * 0.3) + rim, blue: 1.0)
+
+# A water clock: one bowl drips into the next. s: whether it is only an outline
+fn clock(s: [F64], w: F64, h: F64, t: F64, x: F64, y: F64) -> Dot:
+  let cx = w * 0.5
+  return dashes(x, y, box(x, y, cx, h * 0.5, w * 0.36, h * 0.3, 3.0)) if s[0] > 0.5
+  let q = wrap(t * 0.8, 1.0)
+  match bowl(x, y, cx - 8.0, h * 0.12, w * 0.23, 0.24 + 0.04 * sin(t * 3.0), t):
+    d: Dot:
+      return d
+    None -> ()
+  match bowl(x, y, cx + 6.0, h * 0.5, w * 0.3, 0.55 - 0.03 * sin(t * 3.0), t):
+    d: Dot:
+      return d
+    None -> ()
+  return Dot(light: 1.0, blue: 1.0) if q < 0.75 and hypot(x - cx + 8.0, y - h * 0.36 - q * q * h * 0.32) < 1.7
+  return Dot(light: 0.7 - 0.012 * (x - cx), blue: 0.0) if box(x, y, cx + 6.0, h * 0.9, w * 0.13, 3.0, 1.0) < 0.0 or box(x, y, cx + 6.0, h * 0.8, 2.5, 8.0, 0.0) < 0.0
+  return Dot(light: 0.62, blue: 0.0) if box(x, y, cx + 36.0, h * 0.5, 1.6, h * 0.42, 1.0) < 0.0 or box(x, y, cx + 15.0, h * 0.115, 22.0, 1.4, 1.0) < 0.0
+  return Dot(light: 0.5, blue: 0.0) if box(x, y, cx + 26.0, h * 0.94, 20.0, 2.4, 1.0) < 0.0
+  dust(x, y)
+
+# s: 0 a disk, 1 only its outline, 2 a full one
+fn disk(s: [F64], w: F64, h: F64, x: F64, y: F64) -> Dot:
+  let kind = Int(s[0])
+  let a = h * 0.42
+  let d = box(x, y, w * 0.5, h * 0.5, a, a, 3.0)
+  let u = (x - w * 0.5) / a
+  let v = (y - h * 0.5) / a
+  return dashes(x, y, d) if kind == 1
+  return dust(x, y) if d > 0.0 or u - v > 1.82
+  return Dot(light: 0.85 - 0.3 * u, blue: 0.0) if d > -1.6
+  if v < -0.3 and abs(u) < 0.55:
+    return Dot(light: if u > 0.14 and u < 0.36 and v > -0.86 then 0.06 else 0.55 + 0.3 * (1.0 - abs(u + 0.2)), blue: 0.0)
+  if v > 0.02 and abs(u) < 0.74:
+    return Dot(light: 0.2, blue: 0.0) if v < 0.08 or abs(u) > 0.7
+    if kind == 2:
+      let cross = min(abs(u - v + 0.5), abs(u + v - 0.5))
+      return Dot(light: if cross < 0.07 and abs(v - 0.5) < 0.32 then 0.95 else 0.14, blue: 1.0)
+    let long = if v > 0.6 then 0.15 else 0.55
+    return Dot(light: if wrap(v * 100.0, 16.0) < 4.0 and u < long and u > -0.6 then 0.1 else 0.88, blue: 0.0)
+  Dot(light: 0.26 + 0.14 * noise(x * 0.4, y * 0.4) - 0.1 * u, blue: 0.0)
+
+# s: whether a drop falls, where it is, and the heights of the water from -1 to 1
+fn pond(s: [F64], surface: [F64], w: F64, h: F64, t: F64, x: F64, y: F64) -> Dot:
+  if s[0] > 0.5:
+    let u = (x - s[1]) / 7.0
+    let v = (y - s[2]) / 8.0
+    let wide = max(0.0, 1.0 + v * 0.56)
+    if v > -1.8 and (if v < 0.0 then abs(u) < wide * sqrt(wide) else hypot(u, v) < 1.0):
+      return Dot(light: if u < -0.2 and v < 0.4 then 1.0 else 0.55 + 0.2 * v, blue: 1.0)
+  let i = Int(x)
+  let depth = y - surface[i]
+  return dust(x, y) if depth < 0.0
+  return Dot(light: 1.0, blue: 0.15) if depth < 1.5
+  let slope = (surface[min(surface.len() - 1, i + 9)] - surface[max(0, i - 9)]) / 18.0
+  let z = depth / (h * 0.58)
+  let a = noise(x * 0.028 + slope * 2.5 + t * 0.12, (depth + t * 4.0) * 0.085)
+  let b = noise(x * 0.07 - t * 0.2 + slope * 3.0, depth * 0.16 - t * 0.3)
+  let shine = clamp(slope * 1.5) * fade(depth * (0.05 + 0.05 * a)) * (0.35 + 0.9 * a)
+  let ray = max(0.0, 1.0 - abs(a - b) * 6.0) * (1.0 - z) * 0.55
+  let light = (0.62 - 0.5 * z) * (0.5 + 0.75 * a) + shine + ray * 0.6 + 0.1 * fade(depth * 0.2)
+  Dot(light: light * smooth(1.02, 0.75, z), blue: if shine > 0.55 then 0.25 else 1.0)
+
+fn surface_of(s: [F64], w: F64, h: F64) -> [F64]:
+  let last = s.len() - 4
+  var line = []
+  for x in 0..Int(w):
+    let at = F64(x) / w * F64(last)
+    let i = min(last - 1, Int(at))
+    let f = at - F64(i)
+    line.push!(h * 0.42 * (1.0 - mix(s[3 + i], s[4 + i], f * f * (3.0 - 2.0 * f))))
+  line
+
+# s: x, y, radius and how far it has burst, for each bubble
+fn bubbles(s: [F64], w: F64, h: F64, x: F64, y: F64) -> Dot:
+  for i in 0..s.len() / 4:
+    let dx = x - s[i * 4]
+    let dy = y - s[i * 4 + 1]
+    let r = s[i * 4 + 2]
+    let burst = s[i * 4 + 3]
+    let reach = r * (1.0 + burst * 1.1) + 2.0
+    let far = dx * dx + dy * dy
+    if far < reach * reach:
+      let d = sqrt(far)
+      if burst > 0.0:
+        # What is left of the skin: pieces of a ring, fewer and fewer
+        let piece = Int(dx / reach * 5.0 + 20.0) * 64 + Int(dy / reach * 5.0 + 20.0)
+        return Dot(light: 1.0 - burst * 0.6, blue: 1.0) if burst < 1.0 and abs(d - reach + 2.0) < 1.5 and hash(piece, i) > burst * 0.9
+      else if d < r:
+        let e = d / r
+        let shine = clamp((0.0 - dx - dy) / (r * 1.25))
+        return Dot(light: 0.55 + 0.4 * shine, blue: 0.35) if e > 0.88
+        return Dot(light: 0.1 + 0.55 * e * e * e + (if e > 0.55 then 0.5 * shine * shine else 0.0), blue: 1.0)
+  let wall = box(x, y, w * 0.5, h * 0.5, w * 0.492, h * 0.47, 4.0)
+  return Dot(light: 0.9, blue: 1.0) if abs(wall) < 0.9 and wrap(x + y, 9.0) < 5.0
+  dust(x, y)
+
+# s: where the lanes start and end, the time now, which one is first, and when each ends, from 0 to 1
+fn lanes(s: [F64], h: F64, t: F64, x: F64, y: F64) -> Dot:
+  let count = s.len() - 4
+  let high = h / (F64(count) + 0.7)
+  let lane = floor((y - high * 0.75) / high)
+  let i = Int(lane)
+  let along = (x - s[0]) / (s[1] - s[0])
+  return dust(x, y) if i < 0 or i >= count or along < 0.0
+  let dy = y - high * (lane + 1.25)
+  let done = min(s[2], s[4 + i])
+  let head = s[0] + done * (s[1] - s[0])
+  if s[2] >= s[4 + i]:
+    let star = 1.0 - abs(x - head) * abs(dy) * 0.5 - hypot(x - head, dy) / 13.0
+    return Dot(light: star * 1.6, blue: if i == Int(s[3]) then 0.7 else 0.2) if star > 0.0
+  if abs(dy) < 5.0 and x < head:
+    let n = noise((x - t * 60.0) * 0.1, dy / 5.0 * 2.5 + lane * 9.0)
+    let light = 0.15 + 0.75 * along / max(done, 0.01) * n + 0.2 * n
+    return Dot(light: light * (1.0 - dy * dy / 25.0 * 0.7) * 1.2, blue: 1.0)
+  return Dot(light: 0.4, blue: 0.0) if abs(dy) < 0.6 and along < s[4 + i] and wrap(x, 7.0) < 2.0
+  dust(x, y)
+
+# A strip of bytes under a lens of water. s: how wide a byte is, how many there are, where they start, where the lens is
+fn tape(s: [F64], h: F64, t: F64, x: F64, y: F64) -> Dot:
+  let start = s[2]
+  let a = start + s[3] * s[0]
+  let b = a + 16.0 * s[0]
+  let end = start + s[1] * s[0]
+  let over = s[3] + 16.0 > s[1]
+  let v = abs(y - h * 0.5) / (h * 0.5)
+  return Dot(light: if v < 0.8 then 0.8 else 0.0, blue: if over then 1.0 else 0.0) if x > end and x < end + 3.0
+  return Dot(light: if wrap(x + y, 6.0) < 2.0 then 1.0 else 0.05, blue: 1.0) if x > end and over and x < b and v < 0.46
+  if x > a and x < b and x < end:
+    let u = (x - (a + b) / 2.0) / ((b - a) / 2.0)
+    let lens = 0.49 - 0.07 * u * u
+    if v > lens - 0.17 and v < lens:
+      let n = noise(x * 0.06 + t * 0.5, y * 0.3)
+      return Dot(light: (0.25 + 0.9 * smooth(lens - 0.17, lens, v)) * (0.45 + 0.8 * n) * (if y < h * 0.5 then 1.0 else 0.6), blue: 1.0)
+    return Dot(light: 0.05 + 0.07 * noise(x * 0.1 - t, y * 0.2), blue: 1.0) if v < 0.32
+  return dust(x, y) if x < start - 1.0 or x > end
+  return Dot(light: if wrap(x - start, s[0]) < 1.0 then 0.75 else 0.16, blue: 0.0) if v > 0.24 and v < 0.31
+  return Dot(light: 0.04 + 0.05 * hash(Int(x) >> 2, Int(y) >> 2), blue: 0.0) if v < 0.24
+  dust(x, y)
+
+# The slow light behind the title, not in dots but soft. s: x, y and the age of each ripple
+fn sea(pixels: inout [U32], s: [F64], w: F64, h: F64, t: F64):
+  for j in 0..Int(h):
+    for i in 0..Int(w):
+      let x = F64(i)
+      let y = F64(j)
+      var u = x / w * 2.2
+      var v = y / h * 1.3
+      for k in 0..s.len() / 3:
+        let age = s[k * 3 + 2]
+        let off = hypot(x - s[k * 3], (y - s[k * 3 + 1]) * 1.1) - age * 26.0
+        let push = fade(off * off / 22.0) * max(0.0, 1.0 - age / 2.2)
+        u += push * 0.09
+        v += push * 0.07
+      let q = t * 0.13
+      var a = u * 3.1
+      var b = v * 2.3
+      a += 0.8 * sin(b * 1.4 + q * 2.0) + 0.3 * sin(b * 3.7 - q * 3.0)
+      b += 0.7 * cos(a * 1.1 - q) + 0.25 * sin(a * 3.1 + q * 2.2)
+      let c = 1.0 - abs(sin(a * 1.3 + b * 1.9) * 0.6 + sin(b * 2.3 - a * 0.7 + q) * 0.4)
+      let near = fade((x / w - 0.06) * (x / w - 0.06) * 5.0 + (y / h - 0.12) * (y / h - 0.12) * 4.0)
+      let far = fade((x / w - 0.95) * (x / w - 0.95) * 9.0 + (y / h - 0.3) * (y / h - 0.3) * 3.0)
+      let light = (c * c * c * c * 0.5 + 0.16) * (near * 0.85 + far * 0.4 + 0.08)
+      pixels.push!(U32(Int(min(light, 1.0) * 150.0) << 24 | 225 << 16 | 120 << 8 | 30))
+
+# ---- the page asks, the program draws
+
+struct Picture:
+  which: Int
+  w: F64
+  h: F64
+  t: F64
+  s: [F64]
+
+cap Page:
+  # Waits until the page wants a picture.
+  fn next() -> Picture
+  fn show(pixels: [U32], w: F64, h: F64)
+
+struct Browser:
+  private ffi: cap Ffi.Unsafe
+
+  fn new(ffi: cap Ffi.Unsafe) -> Browser:
+    Browser(ffi: ffi)
+
+impl Page for Browser:
+  fn next(self) -> Picture:
+    with ffi: Ffi.Unsafe = self.ffi
+    let which = c.art_next()
+    var s = []
+    for i in 0..Int(c.art_number(3)):
+      s.push!(c.art_number(4 + i))
+    Picture(which: which, w: c.art_number(0), h: c.art_number(1), t: c.art_number(2), s: s)
+  fn show(self, pixels: [U32], w: F64, h: F64):
+    c.art_show(pixels, Int(w), Int(h), self.ffi)
+
+fn main(ffi: cap Ffi.Unsafe):
+  with page: Page = Browser.new()
+  while true:
+    let p = page.next()
+    let w = p.w
+    let h = p.h
+    let t = p.t
+    let s = p.s
+    var pixels: [U32] = []
+    match p.which:
+      0 -> sea(&pixels, s, w, h, t)
+      1 -> dither(&pixels, w, h, (x, y) => glasses(s, w, h, t, x, y))
+      2 -> dither(&pixels, w, h, (x, y) => pipe(s, w, h, t, x, y))
+      3 -> dither(&pixels, w, h, (x, y) => tank(s, w, h, t, x, y))
+      4 -> dither(&pixels, w, h, (x, y) => clock(s, w, h, t, x, y))
+      5 -> dither(&pixels, w, h, (x, y) => disk(s, w, h, x, y))
+      6:
+        let surface = surface_of(s, w, h)
+        dither(&pixels, w, h, (x, y) => pond(s, surface, w, h, t, x, y))
+      7 -> dither(&pixels, w, h, (x, y) => bubbles(s, w, h, x, y))
+      8 -> dither(&pixels, w, h, (x, y) => lanes(s, h, t, x, y))
+      9 -> dither(&pixels, w, h, (x, y) => tape(s, h, t, x, y))
+      # The ink in the bars of the first chart
+      _ -> dither(&pixels, w, h, (x, y) => Dot(light: 0.3 + 0.75 * noise(x * 0.06, y * 0.3 + s[0] * 9.0), blue: s[0]))
+    page.show(pixels, w, h)

@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+"""Makes the page: target/site/index.html, one file with everything in it. README.md says what it needs."""
+import base64, html, json, os, re, shutil, subprocess, sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+VERSION = "0.2.0"  # the release that the page is about
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
+OUT = ROOT / "target/site"
+GITHUB = "https://github.com/gloomweaver/water"
+LIVE = "menu pond search longest tank tank_fixed errs cap".split()  # the programs that run in the page
+TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
+
+
+def sh(*args, **how):
+    return subprocess.run([str(a) for a in args], capture_output=True, text=True, **how)
+
+
+def must(*args, **how):
+    r = sh(*args, **how)
+    if r.returncode:
+        sys.exit(f"{' '.join(map(str, args))}\n{r.stdout}{r.stderr}")
+    return r.stdout
+
+
+def find_water():
+    if "WATER" in os.environ:
+        return Path(os.environ["WATER"]).resolve()
+    return ROOT / f"target/bootstrap/water-{VERSION}-{must(ROOT / 'platform.sh').strip()}/water"
+
+
+WATER = find_water()
+if not WATER.exists():
+    sys.exit(f"no Water {VERSION} at {WATER}: run ./bootstrap.sh, which downloads it, or set WATER")
+OPT = os.environ.get("WASM_OPT", "wasm-opt")
+CLANG, LD = os.environ.get("CLANG", "clang"), os.environ.get("WASM_LD", "wasm-ld")
+
+# ---- WebAssembly
+# `water` gives LLVM text, and clang makes wasm64 of it, because Water's addresses have 64 bits. Binaryen turns that into wasm32.
+
+TARGET = "--target=wasm64-unknown-unknown -mbulk-memory -msimd128 -mnontrapping-fptoint -msign-ext -O2".split()
+FEATURES = """--enable-memory64 --enable-bulk-memory --enable-bulk-memory-opt --enable-simd --enable-nontrapping-float-to-int
+  --enable-sign-ext --enable-mutable-globals --memory64-lowering""".split()
+
+
+def wasm(source, runtime, *opt):
+    d = OUT / "wasm" / source.stem
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    # The native program is not needed, and the one of the pictures cannot be linked. The LLVM text stays in the cache folder.
+    log = sh(WATER, "build", "--release", "--backend=llvm", source, "-o", d / "native", env={**os.environ, "WATER_KEEP": "1", "XDG_CACHE_HOME": str(d)})
+    text = next(d.rglob("out.ll"), None)
+    if not text:
+        sys.exit(log.stdout + log.stderr)
+    must(CLANG, *TARGET, "-ffreestanding", "-Wall", "-Wno-unused-function", "-emit-llvm", "-c", runtime, "-o", d / "rt.bc")
+    must(CLANG, *TARGET, "-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", d / "rt.bc", "-c", "-o", d / "p.o", text)
+    must(LD, "-mwasm64", "--no-entry", "--gc-sections", "--strip-all", "--fatal-warnings", "--stack-first", "-z", "stack-size=1048576", "-o", d / "p.wasm", d / "p.o")
+    must(OPT, d / "p.wasm", *FEATURES, *opt, "-o", d / "out.wasm")
+    return base64.b64encode((d / "out.wasm").read_bytes()).decode()
+
+
+# ---- what the programs print, from the native ones
+
+def native(name):
+    (OUT / "bin").mkdir(parents=True, exist_ok=True)
+    must(WATER, "build", "--release", PROGRAMS / f"{name}.water", "-o", OUT / "bin" / name)
+
+
+def run(name, *args, files={}):
+    d = OUT / "run"
+    shutil.rmtree(d, ignore_errors=True)
+    d.mkdir(parents=True)
+    for path, text in files.items():
+        (d / path).write_text(text)
+    r = sh(OUT / "bin" / name, *args, cwd=d)
+    return (r.stdout + r.stderr).rstrip("\n").replace(f"{PROGRAMS}/", "")
+
+
+def record():
+    drinks = [["tap", "0"], ["<fizz>", "3"], ["rain & ice", "2"]]
+    first = "-1818393969145124894 1 435 -18 508874107201110095".split()  # from the failing test
+    lines = ["still waters run deep", "a drop in the ocean", "come hell or high water"]
+    return {
+        "text": TEXT,
+        "count": {c: run("search", TEXT, c) for c in sorted(set(TEXT))},
+        "trap": {i: run("search", TEXT, "e", str(i)) for i in range(len(TEXT) - 15, len(TEXT) + 1)},
+        "menu": {m: run("menu", *[x for i, d in enumerate(drinks) if m >> i & 1 for x in d]) for m in range(8)},
+        "tank": {
+            "fail": run("tank", *first).split(),
+            "min": run("tank", "41", "60").split(),
+            "fix": run("tank_fixed", "41", "60").split(),
+        },
+        "longest": {s: run("longest", s) for s in lines},
+        "tasks": run("tasks").split("\n"),
+        "errs": {
+            "ok": run("errs", files={"name.txt": "Ada\n"}),
+            "missing": run("errs"),
+            "empty": run("errs", files={"name.txt": "\n"}),
+        },
+        "save": run("cap"),
+        "captest": compiler("test", "cap"),
+    }
+
+
+# ---- what the compiler says
+
+def compiler(command, name, shown=None):
+    r = sh(WATER, command, f"{name}.water", cwd=PROGRAMS)
+    text = (r.stdout + r.stderr).rstrip()
+    if shown:  # a line number counts from the start of the excerpt on the page
+        lines = (PROGRAMS / f"{name}.water").read_text().split("\n")
+        skip = next(i for i, l in enumerate(lines) if l.startswith("# @")) + 1
+        text = re.sub(re.escape(name) + r"\.water:(\d+)", lambda m: f"{shown}.water:{int(m[1]) - skip}", text)
+    return text
+
+
+def formatted():
+    path = OUT / "ugly.water"
+    path.write_text(region("ugly", "ugly") + "\n")
+    must(WATER, "fmt", path)
+    return path.read_text().rstrip()
+
+
+def messages():
+    return {
+        "menu_b": compiler("check", "menu_b", "menu"),
+        "menu_h": compiler("check", "menu_h", "menu"),
+        "arena_bad": compiler("check", "arena_bad", "words"),
+        "tool0": compiler("run", "hello"),
+        "tool1": compiler("check", "hello_bad", "hello"),
+        "tool2": compiler("test", "hello"),
+        "tool3": compiler("lint", "lint_demo", "depth"),
+        "tool4": formatted(),
+    }
+
+
+# ---- the page
+
+def region(name, part):  # the lines between `# @part` and `# @end`
+    text = (PROGRAMS / f"{name}.water").read_text()
+    return re.search(rf"^# @{part}\n(.*?)^# @end", text, re.S | re.M)[1].rstrip("\n")
+
+
+def code(m):  # %%code:program:part:id=..|mark=..|note=..%%
+    name, part, *rest = m[1].split(":", 2)
+    options = dict(x.split("=", 1) for x in rest[0].split("|")) if rest else {}
+    attrs = "".join(f' id="{v}"' if k == "id" else f' data-{k}="{html.escape(v)}"' for k, v in options.items())
+    return f'<pre class="src" data-code tabindex="0"{attrs}>{html.escape(region(name, part))}</pre>'
+
+
+# The loop of `count` in search.water, as `--release` makes it on x86-64
+ASM = [
+    (".loop:",), ("test", "rsi, rsi"), ("js", ".panic"), ("cmp", "rsi, rcx", "bounds check"), ("jg", ".panic"),
+    ("movdqu", "xmm1, [r15+rsi]", "16 bytes"), ("pcmpeqb", "xmm1, xmm0", "compared at once"), ("pmovmskb", "eax, xmm1"),
+    ("...", "", "17 instructions count the bits in eax"), ("add", "rdi, rax"), ("lea", "rax, [rsi+16]"), ("add", "rsi, 32"),
+    ("cmp", "rsi, r14", "loop condition"), ("mov", "rsi, rax"), ("jle", ".loop"),
+]
+
+
+def asm_line(op, args=None, note=None):
+    if args is None:
+        return op
+    return f'  <span class="f">{op:<9}</span>{args}' + (f'<i class="note">{note}</i>' if note else "")
+
+
+def face(name, file, weight):
+    data = base64.b64encode((HERE / "fonts" / file).read_bytes()).decode()
+    return f'@font-face{{font-family:"{name}";font-weight:{weight};font-display:swap;src:url(data:font/woff2;base64,{data})format("woff2")}}'
+
+
+def js(value):
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+
+
+ICON = (
+    "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-9 0 58 58'%3E%3Cpath fill='%232f8fe3' d='M20 1.5C22 1.5 23.2 4 "
+    "24.6 6.8 29.6 16.6 40 26.4 40 38.2A20 19.8 0 0 1 0 38.2C0 26.4 10.4 16.6 15.4 6.8 16.8 4 18 1.5 20 1.5Z'/%3E%3C/svg%3E"
+)
+
+
+def page(rec, err, programs):
+    read = lambda path: (HERE / path).read_text()
+    body = re.sub(r"%%code:(.*?)%%", code, read("page/body.html"))
+    body = body.replace("%%ASM%%", "\n".join(asm_line(*a) for a in ASM)).replace("%%GH%%", GITHUB)
+    fonts = "\n".join([
+        face("OpenMono Kinky", "openmono-kinky-400.woff2", 400), face("OpenMono Kinky", "openmono-brand-700.woff2", 700),
+        face("OpenMono Cond", "openmono-cond-500.woff2", 500), face("Anton", "anton.woff2", 400),
+    ])
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Water language</title>
+<meta name="description" content="Water is a small programming language that compiles to native programs, without a garbage collector and without lifetimes to write down.">
+<meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="{ICON}">
+<!-- Fonts: OpenMono (c) Renzhi Li, Ahmed Hatem, Anomaly. Anton (c) The Anton Project Authors. Both under the SIL Open Font License 1.1, https://openfontlicense.org -->
+<style>{fonts}
+{read("page/style.css")}</style></head><body>
+{body}
+<script>
+// What the programs and the compiler print
+const REC = {js(rec)};
+const ERR = {js(err)};
+// Water programs, compiled to WebAssembly
+const WASM = {js(programs)};
+{read("wasm/water.js")}
+{read("page/art.js")}
+{read("page/page.js")}
+</script></body></html>
+"""
+
+
+OUT.mkdir(parents=True, exist_ok=True)
+PROGRAMS = OUT / "programs"  # with the library for HTML from the examples next to them
+shutil.copytree(HERE / "programs", PROGRAMS, dirs_exist_ok=True)
+shutil.copy(ROOT / "examples/html.water", PROGRAMS)
+with ThreadPoolExecutor() as pool:
+    jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
+    asyncify = ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]
+    jobs["art"] = pool.submit(wasm, HERE / "page/art.water", HERE / "page/art.c", *asyncify)
+    list(pool.map(native, [*LIVE, "tasks"]))
+    text = page(record(), messages(), {n: j.result() for n, j in jobs.items()})
+(OUT / "index.html").write_text(text)
+print(f"{(OUT / 'index.html').relative_to(ROOT)}: {len(text) // 1024} KB")

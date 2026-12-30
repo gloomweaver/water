@@ -1,0 +1,739 @@
+// The page itself: tabs, text and canvases. Output shown anywhere comes from REC, which holds what the real programs printed.
+const $ = (q, e = document) => e.querySelector(q),
+  $$ = (q, e = document) => [...e.querySelectorAll(q)],
+  esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
+const calm = matchMedia("(prefers-reduced-motion:reduce)"),
+  now = () => performance.now() / 1000,
+  stamp = (s) => `<span class="stamp">${s}</span>`;
+// What a program of the page prints. Without WebAssembly this is null, and the recording is shown.
+const live = async (name, args, files) => {
+  const r = await run(name, args, files);
+  return r ? (r.out + r.err).replace(/\n$/, "") : null;
+};
+
+// Code
+const KEY =
+  /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|const|macro|import|arena|inout|quote|is|or|and|not|true|false|break|continue)$/;
+const paint = (s) =>
+  /^\s*<h\d>/.test(s)
+    ? esc(s)
+    : s.replace(/(#[^\w].*)|("(?:[^"\\]|\\.)*")|(\d[\d_]*)|([A-Za-z_]\w*)(?=(!?\()?)|([^\sA-Za-z_0-9"]+)/g, (m, c, q, n, w, call, p) =>
+        c
+          ? `<i class="c">${esc(m)}</i>`
+          : q
+            ? `<i class="s" style="font-style:normal">${esc(m)}</i>`
+            : n
+              ? `<i class="n" style="font-style:normal">${m}</i>`
+              : w
+                ? KEY.test(w)
+                  ? `<i class="k" style="font-style:normal">${w}</i>`
+                  : call
+                    ? `<i class="f" style="font-style:normal">${w}</i>`
+                    : w
+                : `<i class="p" style="font-style:normal">${esc(p)}</i>`,
+      );
+for (const e of $$(".src[data-code]")) {
+  const mk = e.dataset.mark,
+    note = e.dataset.note;
+  const rows = e.textContent.split("\n"),
+    at = e.dataset.last ? rows.findLastIndex((l) => l.includes(mk)) : -1;
+  let done = false;
+  e.innerHTML = rows
+    .map((l, r) => {
+      const i = mk && !done && (at < 0 || at == r) ? l.lastIndexOf(mk) : -1;
+      if (i < 0) return `<span>${paint(l)}</span>`;
+      done = true;
+      return `<span>${paint(l.slice(0, i))}<mark>${paint(mk)}</mark>${paint(l.slice(i + mk.length))}${note ? `<i class="note">${note}</i>` : ""}</span>`;
+    })
+    .join("\n");
+}
+
+// Tabs
+const on = {},
+  cur = {};
+for (const list of $$("[data-tabs]")) {
+  const k = list.dataset.tabs,
+    tabs = $$("[role=tab]", list);
+  const pick = (i, focus) => {
+    cur[k] = i;
+    tabs.forEach((b, j) => {
+      b.setAttribute("aria-selected", j == i);
+      b.tabIndex = j == i ? 0 : -1;
+    });
+    if (focus) tabs[i].focus();
+    for (const p of $$(`[data-${k}]`))
+      p.classList.contains("cmd") ? p.toggleAttribute("inert", +p.dataset[k] != i) : (p.hidden = !p.dataset[k].split(" ").includes("" + i));
+    on[k]?.(i);
+  };
+  tabs.forEach((b, i) => (b.onclick = () => pick(i)));
+  list.onkeydown = (e) => {
+    const d = { ArrowRight: 1, ArrowLeft: -1 }[e.key],
+      n = tabs.length;
+    if (d) {
+      e.preventDefault();
+      pick((cur[k] + d + n) % n, 1);
+    } else if (e.key == "Home" || e.key == "End") {
+      e.preventDefault();
+      pick(e.key == "Home" ? 0 : n - 1, 1);
+    }
+  };
+  list.pick = pick;
+}
+const again = {};
+for (const b of $$("[data-again]")) b.onclick = () => again[b.dataset.again]();
+
+// Canvases. They run only while they can be seen
+const stages = [];
+function stage(sel, pic, make, cell = 2) {
+  const box = $(sel),
+    cv = box.tagName == "CANVAS" ? box : $("canvas", box),
+    cx = cv.getContext("2d"),
+    s = { box, cv, seen: false, dirty: true, w: 0, h: 0 };
+  let img, px;
+  s.size = () => {
+    const r = box == cv ? { width: cv.width, height: cv.height } : box.getBoundingClientRect(),
+      z = box == cv ? 1 : cell;
+    s.w = Math.max(8, Math.round(r.width / z));
+    s.h = Math.max(8, Math.round(r.height / z));
+    if (box != cv || !img) {
+      cv.width = s.w;
+      cv.height = s.h;
+    }
+    img = cx.createImageData(s.w, s.h);
+    px = new Uint32Array(img.data.buffer);
+    s.dirty = true;
+    s.fit?.();
+  };
+  s.draw = (t) => {
+    if (art.draw(pic, px, s.w, s.h, t, make(s, t))) cx.putImageData(img, 0, 0);
+  };
+  s.size();
+  new ResizeObserver(() => s.size()).observe(box);
+  new IntersectionObserver(
+    (e) => {
+      s.seen = e[0].isIntersecting;
+      s.dirty = true;
+      if (s.seen && !s.met && s.first) {
+        s.met = true;
+        s.first();
+      }
+    },
+    { rootMargin: "40px" },
+  ).observe(box);
+  stages.push(s);
+  return s;
+}
+let last = 0;
+function frame(ms) {
+  requestAnimationFrame(frame);
+  if (ms - last < 31) return;
+  last = ms;
+  const t = calm.matches ? 2 : ms / 1000;
+  for (const s of stages)
+    if (s.seen && (!calm.matches || s.dirty)) {
+      s.dirty = false;
+      s.draw(t);
+    }
+}
+const touch = () => stages.forEach((s) => (s.dirty = true));
+// progress of something that started at `a` and takes `d` seconds
+const prog = (a, d) => (calm.matches ? 1 : clamp((now() - a) / d));
+
+const ready = art.start().catch((e) => console.error(e));
+ready.then(touch);
+
+// Top
+{
+  const cv = $("#sea"),
+    c = cv.getContext("2d"),
+    W = 160,
+    H = 90;
+  cv.width = W;
+  cv.height = H;
+  const im = c.createImageData(W, H),
+    px = new Uint32Array(im.data.buffer);
+  let rip = [],
+    seen = true;
+  const draw = (t) => {
+    if (
+      art.draw(
+        "sea",
+        px,
+        W,
+        H,
+        t,
+        rip.flatMap((r) => [r.x, r.y, t - r.t]),
+      )
+    )
+      c.putImageData(im, 0, 0);
+  };
+  new IntersectionObserver((e) => (seen = e[0].isIntersecting)).observe(cv);
+  $("#top").addEventListener("pointerdown", (e) => {
+    const r = cv.getBoundingClientRect();
+    rip = rip.slice(-4);
+    rip.push({ x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H, t: now() });
+  });
+  let l = 0;
+  const loop = (ms) => {
+    if (!calm.matches) requestAnimationFrame(loop);
+    if (!seen || ms - l < 45) return;
+    l = ms;
+    draw(ms / 1000);
+  };
+  ready.then(() => {
+    draw(3);
+    requestAnimationFrame(loop);
+  });
+}
+for (const b of $$(".cmd"))
+  b.onclick = async () => {
+    const e = $("em", b);
+    let ok = true;
+    const text = b.dataset.start == "0" ? $("#brew").textContent.replace("\n", " && ") : "read the code";
+    try {
+      await navigator.clipboard.writeText(text);
+    } catch {
+      ok = false;
+      const r = document.createRange();
+      r.selectNodeContents($("span", b));
+      getSelection().removeAllRanges();
+      getSelection().addRange(r);
+    }
+    e.textContent = ok ? "copied" : "selected";
+    setTimeout(() => (e.textContent = "copy"), 1600);
+  };
+
+// Numbers, from the README of v0.2.0
+ready.then(() => {
+  for (const blue of [1, 0]) {
+    const c = document.createElement("canvas");
+    c.width = 240;
+    c.height = 6;
+    const x = c.getContext("2d"),
+      im = x.createImageData(240, 6);
+    if (art.draw("ink", new Uint32Array(im.data.buffer), 240, 6, 0, [blue])) {
+      x.putImageData(im, 0, 0);
+      $("#bench").style.setProperty("--ink" + blue, `url(${c.toDataURL()})`);
+    }
+  }
+});
+const BENCH = [
+  [
+    "program",
+    [
+      ["fib, small calls", 0.44, 0.22],
+      ["sieve, checked lists", 0.4, 0.23],
+      ["nbody, floats", 0.24, 0.21],
+      ["words, strings", 0.41, 0.19],
+    ],
+    (v) => v.toFixed(2) + " s",
+  ],
+  ["program", [["words, strings", 124, 47]], (v) => v + " MiB"],
+  [
+    "what is built",
+    [
+      ["hello world", 12],
+      ["the compiler itself", 220],
+    ],
+    (v) => v + " ms",
+  ],
+];
+on.bench = (i) => {
+  const [h, rows, f] = BENCH[i],
+    top = Math.max(...rows.map((r) => r[1])),
+    c = rows[0].length > 2;
+  $("#bench").innerHTML =
+    `<div class="rowh"><span>${h}</span><span><i>Water</i>${c ? ", C below it" : ", debug build"}</span><span></span><span>Water</span><span>${c ? "C" : ""}</span></div>` +
+    rows
+      .map(
+        (r) =>
+          `<div class="row"><span>${r[0]}</span><span class="t"><i><u style="--w:${(r[1] / top) * 100}%;background-image:var(--ink1)"></u></i>${c ? `<i><u style="--w:${(r[2] / top) * 100}%;background-image:var(--ink0)"></u></i>` : ""}</span><span>${c ? (r[1] / r[2]).toFixed(1) + "× of C" : ""}</span><span>${f(r[1])}</span><span>${c ? f(r[2]) : ""}</span></div>`,
+      )
+      .join("");
+};
+
+// Macros
+{
+  const g = [1, 1, 0],
+    lv = [1, 1, 0],
+    bt = $$("#glasses button");
+  stage("#glasses", "glasses", (s, t) => {
+    let mv = false;
+    for (let i = 0; i < 3; i++) {
+      lv[i] = calm.matches ? g[i] : lv[i] + (g[i] - lv[i]) * 0.3;
+    }
+    return lv.map((v) => (v > 0.5 ? 1 : 0));
+  });
+  const N = [
+    ["tap", "0"],
+    ["<fizz>", "3"],
+    ["rain & ice", "2"],
+  ];
+  const show = async () => {
+    const m = g[0] | (g[1] << 1) | (g[2] << 2);
+    const txt = (await live("menu", N.filter((_, i) => g[i]).flat())) ?? REC.menu[m];
+    $("#menuout").innerHTML = esc(txt.replace(/\n\s*\n/g, "\n")).replace(
+      /(tap|&lt;fizz>|&amp;lt;fizz&amp;gt;|rain &amp;amp; ice)/g,
+      "<i>$1</i>",
+    );
+  };
+  bt.forEach(
+    (b, i) =>
+      (b.onclick = () => {
+        g[i] ^= 1;
+        b.setAttribute("aria-pressed", !!g[i]);
+        show();
+        touch();
+      }),
+  );
+  show();
+  on.macro = (i) => {
+    const e = $("#menuerr");
+    $(".two").hidden = i > 0;
+    $("#macros .try").hidden = i > 0;
+    e.hidden = !i;
+    if (i) {
+      e.innerHTML = errhtml(ERR[i == 1 ? "menu_b" : "menu_h"]);
+      e.style.marginTop = "1.6em";
+    }
+  };
+}
+function errhtml(s) {
+  return esc(s)
+    .replace(/(error|warning)\[\w+\]/g, "<b>$&</b>")
+    .replace(/\^/g, "<b>^</b>");
+}
+
+// Errors
+{
+  let at = now();
+  const WAY = ["ok", "missing", "empty"],
+    src = $("#errsrc"),
+    L = $$("#errsrc>span");
+  stage("#pipe", "pipe", () => [cur.err, prog(at, 1.7) * 1.02]).first = () => again.err();
+  on.err = (i) => {
+    at = now();
+    live("errs", [], [{ "name.txt": "Ada\n" }, {}, { "name.txt": "\n" }][i]).then((o) => {
+      if (cur.err == i) $("#errsay").innerHTML = stamp("prints") + esc(o ?? REC.errs[WAY[i]]);
+    });
+    L.forEach((l) => (l.style.opacity = ""));
+    const hot = i == 1 ? "fs.read(path)?" : i == 2 ? "return Unnamed" : "Hello";
+    L.forEach((l) => {
+      const h = l.textContent.includes(hot);
+      l.style.background = h ? "linear-gradient(90deg,#2f8fe33d,#2f8fe30d)" : "";
+    });
+    touch();
+  };
+  again.err = () => on.err(cur.err);
+}
+
+// One command
+{
+  const T = [
+    ["water run hello.water", "a small program. <b>run it.</b>"],
+    ["water check hello.water", "the same one with a typo. <b>see what the compiler says.</b>"],
+    ["water test hello.water", "tests sit next to the code. <b>run them.</b>"],
+    ["water lint depth.water", "it compiles, but it could be better. <b>ask for advice.</b>"],
+    ["water fmt ugly.water", "an unhappy file. <b>format it.</b>"],
+  ];
+  on.tool = (i) => {
+    $("#tooltry").innerHTML = T[i][1];
+    $("#term").innerHTML = `<b>$</b> <s>${T[i][0]}</s>\n` + (i == 4 ? `<b>$</b> <s>cat ugly.water</s>\n` : "") + errhtml(ERR["tool" + i]);
+  };
+}
+
+// Property tests
+{
+  let at = -99;
+  const RUN = [
+    {
+      a: ["−18183939…", "1", "435", "−18", "50887410…"],
+      lv: REC.tank.fail,
+      run: ["tank", "-1818393969145124894", "1", "435", "-18", "508874107201110095"],
+      h: "the first five of a random list",
+    },
+    { a: ["41", "60"], lv: REC.tank.min, run: ["tank", "41", "60"], h: "after shrinking" },
+    { a: ["41", "60"], lv: REC.tank.fix, run: ["tank_fixed", "41", "60"], h: "the same two buckets" },
+  ];
+  const st = stage("#tank", "tank", (s, t) => {
+    const r = RUN[cur.tank],
+      n = r.lv.length,
+      p = prog(at, n * 0.55) * n;
+    $$("#tank .steps [data-i]").forEach((e) => (e.style.opacity = +e.dataset.i < p - 0.4 || e.dataset.k == "a" ? 1 : 0));
+    return [p, 100, 128, ...r.lv.map(Number)];
+  });
+  on.tank = async (i) => {
+    const [prog0, ...args] = RUN[i].run,
+      o = await live(prog0, args);
+    if (cur.tank != i) return;
+    if (o) RUN[i].lv = o.split("\n");
+    at = calm.matches ? 0 : now();
+    const r = RUN[i],
+      n = r.lv.length,
+      x = (k) => 4.5 + ((k + 0.5) * (94 - 4.5)) / n;
+    $("#tank .steps").innerHTML =
+      `<span style="left:0;top:${80 - (70 * 100) / 128}%;transform:translateY(-50%)">100</span><span class="idle" style="right:0;top:0;transform:none">${r.h}</span>` +
+      r.a
+        .map(
+          (a, k) =>
+            `<span data-i="${k}" data-k="a" style="left:${x(k)}%;top:84%" class="${+r.lv[k] > 100 ? "bad" : ""}">pour<br>${a}</span><span data-i="${k}" style="left:${x(k)}%;top:calc(${80 - (70 * r.lv[k]) / 128}% - 1.6em)" class="${+r.lv[k] > 100 ? "bad" : ""}">${r.lv[k]}</span>`,
+        )
+        .join("");
+    $("#tanksay").innerHTML = [
+      stamp("fails") + "the fifth bucket takes the level to 103. five numbers are more than anyone wants to debug.",
+      stamp("fails") + "amounts = [41, 60]. assertion failed: 101 &lt;= 100",
+      stamp("passes") + "the tank stops at 100, and so do the random ones.",
+    ][i];
+    touch();
+  };
+  st.first = again.tank = () => on.tank(cur.tank);
+}
+
+// Capabilities
+{
+  const D = $$(".dev span"),
+    S = $$(".dev small"),
+    svg = $(".wire>svg"),
+    src = $("#savesrc");
+  stage("#clock", "clock", () => [+(cur.cap > 0)]);
+  stage("#disk", "disk", () => [cur.cap]);
+  const wires = () => {
+    const o = svg.getBoundingClientRect(),
+      L = $$("span", src).filter((l) => /clock\.now|fs\.write/.test(l.textContent));
+    if (!o.width) return;
+    svg.innerHTML = ["#clock", "#disk"]
+      .map((d, i) => {
+        const r = document.createRange();
+        r.selectNodeContents(L[i]);
+        const a = r.getBoundingClientRect(),
+          b = $(d).getBoundingClientRect(),
+          x = a.right - o.left + 10,
+          y = a.top + a.height / 2 - o.top,
+          X = b.left - o.left + (i ? 18 : 20),
+          Y = b.top + b.height / 2 - o.top,
+          k = (X - x) * 0.55;
+        return `<path d="M${x} ${y}C${x + k} ${y + (i ? 0 : -6)} ${X - k * (i ? 0.75 : 1)} ${Y + (i ? 0 : 5)} ${X} ${Y}" fill="none" stroke="#2f8fe3" stroke-width="2.2" ${cur.cap ? 'stroke-dasharray="7 5"' : ""} filter="url(#ink)"/><circle cx="${x}" cy="${y}" r="3" fill="#53a9f7"/><circle cx="${X}" cy="${Y}" r="5" fill="#090909" stroke="#e2e6ea" stroke-width="1.4"/><circle cx="${X}" cy="${Y}" r="2" fill="#53a9f7"/>`;
+      })
+      .join("");
+  };
+  const CAP = ["Clock", "Fs"];
+  on.cap = (i) => {
+    D[0].textContent = i ? "1234" : "system clock";
+    D[1].textContent = ["disk", "says yes, saves nothing", "says it is full"][i];
+    S.forEach((s, k) => (s.textContent = i ? `with ${CAP[k].toLowerCase()}: ${CAP[k]}` : `cap ${CAP[k]}`));
+    $("#capsay").innerHTML = i ? stamp("ok") + esc(REC.captest.split("\n")[i - 1].slice(6)) : stamp("prints") + REC.save;
+    if (!i)
+      live("cap", [], {}).then((o) => {
+        if (o && !cur.cap) $("#capsay").innerHTML = stamp("prints") + esc(o);
+      });
+    wires();
+    touch();
+  };
+  new ResizeObserver(wires).observe($(".wire"));
+  document.fonts?.ready.then(wires);
+}
+
+// Pond
+{
+  const M = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+    flat = Array(72).fill(0),
+    box = $("#pond");
+  let fall = null;
+  const read = (l) => [...l].map((c) => (M.indexOf(c) - 31) / 31),
+    rest = (lines) => {
+      const z = read(lines.at(-1));
+      return z.reduce((a, b) => a + b, 0) / z.length;
+    };
+  const FALL = 0.42;
+  const st = stage(
+    "#pond",
+    "pond",
+    (s, t) => {
+      let row = flat,
+        drop = null;
+      if (fall) {
+        const a = calm.matches ? FALL + 1.1 : now() - fall.t;
+        if (a < FALL) drop = { x: (fall.col / 71) * s.w, y: mix(fall.y, s.h * 0.42, (a / FALL) ** 2) };
+        else {
+          const f = (a - FALL) * 30,
+            i = f | 0;
+          if (i < fall.rows.length - 1) {
+            const fade = 1 - step(fall.rows.length * 0.6, fall.rows.length - 1, f);
+            row = fall.rows[i].map((v, k) => (mix(v, fall.rows[i + 1][k], f - i) - fall.rest * Math.min(1, f / 40)) * fade);
+          } else fall = null;
+        }
+      }
+      return [+!!drop, drop?.x ?? 0, drop?.y ?? 0, ...row];
+    },
+    2.5,
+  );
+  const go = async (x, y) => {
+    const c = clamp(Math.round(x * 71), 0, 71),
+      o = await live("pond", ["" + c]);
+    if (!o) return;
+    const lines = o.split("\n");
+    fall = { col: c, t: now(), y: Math.min(y, 0.3) * st.h, rows: lines.map(read), rest: rest(lines) };
+    touch();
+  };
+  box.onclick = (e) => {
+    const r = box.getBoundingClientRect();
+    go((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+  };
+  box.onkeydown = (e) => {
+    if (e.key == "Enter" || e.key == " ") {
+      e.preventDefault();
+      go(Math.random(), 0);
+    }
+  };
+  st.first = () => go(0.42, 0);
+}
+
+// Arena
+{
+  const TX = Object.keys(REC.longest);
+  let k = 0,
+    at = now(),
+    letters = [];
+  const box = $("#bub");
+  let st;
+  const lay = () => {
+    $$("i", box).forEach((e) => e.remove());
+    letters = [];
+    if (!st) return;
+    const words = TX[k].split(" "),
+      W = box.clientWidth,
+      H = box.clientHeight,
+      two = W < 620,
+      rows = two
+        ? words.reduce(
+            (a, w) => {
+              const l = a.at(-1);
+              if (l.join("").length + w.length > 9) a.push([w]);
+              else l.push(w);
+              return a;
+            },
+            [[]],
+          )
+        : [words];
+    const lens = rows.map((r) => r.join("").length + (r.length - 1) * 0.9),
+      r = Math.min(27, (W - 40) / Math.max(...lens) / 2.12, (H - 24) / rows.length / 2.3);
+    let n = 0;
+    rows.forEach((row, j) => {
+      let x = (W - lens[j] * r * 2.12) / 2 + r,
+        y = H / 2 + (j - (rows.length - 1) / 2) * r * 2.35;
+      row.forEach((w) => {
+        for (const c of w) {
+          const e = document.createElement("i");
+          e.textContent = c;
+          box.append(e);
+          letters.push({ x, y, r, e, n: n++ });
+          x += r * 2.12;
+        }
+        x += r * 2.12 * 0.9;
+      });
+    });
+  };
+  st = stage("#bub", "bubbles", (s, t) => {
+    const esc = cur.arena == 1,
+      a = calm.matches ? 1.5 : now() - at,
+      T = 2.6;
+    return letters.flatMap((l) => {
+      const up = clamp((a - l.n * 0.035) / 0.5),
+        y = l.y + (1 - step(0, 1, up)) * 70 + Math.sin(t * 1.6 + l.n) * 2.4,
+        pop = esc || calm.matches ? 0 : clamp((a - T - 0.25 * ((l.n * 0.618) % 1)) / 0.45);
+      l.e.style.left = l.x + "px";
+      l.e.style.top = y + "px";
+      l.e.style.opacity = pop > 0 || up <= 0 ? 0 : up;
+      return [l.x / 2, y / 2, up <= 0 ? 0 : l.r / 2, pop];
+    });
+  });
+  st.fit = lay;
+  lay();
+  on.arena = async (i) => {
+    at = now();
+    const e = $("#buberr");
+    e.hidden = !i;
+    e.innerHTML = errhtml(ERR.arena_bad);
+    $("#lifetimes .again").hidden = i == 1;
+    $("#lifetimes .try").innerHTML = i
+      ? "<code>words</code> tries to return them."
+      : "<code>longest</code> splits a text into words. <b>watch where they go.</b>";
+    $("#bubsay").innerHTML = i
+      ? stamp("does not compile") + "the words would be gone before anyone read them."
+      : stamp("returns " + ((await live("longest", [TX[k]])) ?? REC.longest[TX[k]])) + "the number leaves. the words are freed together.";
+    touch();
+  };
+  again.arena = () => {
+    k = (k + 1) % TX.length;
+    lay();
+    on.arena(0);
+  };
+  st.first = () => on.arena(cur.arena);
+}
+
+// Tasks. The times are the ones in tasks.water: 300, 900 and 1500 ms
+{
+  let at = now();
+  const N = ["kettle", "bath", "pool"],
+    E = [300, 900, 1500],
+    MAX = 1700,
+    box = $("#lanes"),
+    G = () => (box.clientWidth < 560 ? [74, 84] : [100, 150]);
+  const st = stage("#lanes", "lanes", (s, t) => {
+    const [a, b] = G(),
+      ms = calm.matches ? MAX : Math.min(MAX, (now() - at) * 1000 * 0.8);
+    $$("#lanes [data-ms]").forEach((e) => (e.style.opacity = ms >= +e.dataset.ms ? 1 : 0));
+    return [a / 2, s.w - b / 2, ms / MAX, cur.task ? 0 : 2, ...E.map((e) => e / MAX)];
+  });
+  const lay = () => {
+    const [a, b] = G(),
+      W = box.clientWidth,
+      x = (ms) => a + (ms / MAX) * (W - a - b),
+      H = 100 / 3.7,
+      line = (ms, l, s = "") =>
+        `<span data-ms="${ms}" style="left:${x(ms)}px;top:0;${s}">${l}</span><span data-ms="${ms}" style="left:${x(ms)}px;top:1.6em;bottom:0;border-left:1px dashed #6b7680"></span>`;
+    $("#lanes .steps").innerHTML =
+      N.map(
+        (n, i) =>
+          `<span style="left:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)">${n}</span><span data-ms="${E[i]}" style="right:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)" class="${cur.task == 1 && !i ? "bad" : ""}">${cur.task == 1 ? (i ? "too late" : "first") : E[i] + " ms"}</span>`,
+      ).join("") + (cur.task == 1 ? line(300, "recv") + line(1500, "return") : line(1500, "return"));
+  };
+  on.task = (i) => {
+    at = now();
+    lay();
+    $("#tasksay").innerHTML = i
+      ? stamp('returns "kettle"') + "recv takes the first result. nothing cancels a task, so the scope still waits for the pool."
+      : stamp("prints") + esc(REC.tasks.slice(0, 4).join(", "));
+    touch();
+  };
+  again.task = () => on.task(cur.task);
+  st.first = again.task;
+  new ResizeObserver(lay).observe(box);
+}
+
+// 16 bytes at once
+{
+  const T = REC.text,
+    n = T.length,
+    box = $("#tape"),
+    win = $(".win", box),
+    end = $(".end", box);
+  let byte = "e",
+    pos = 0,
+    auto = now(),
+    c = 10,
+    x0 = 4,
+    drag = null,
+    bs;
+  for (const [i, ch] of [...T].entries()) {
+    const e = document.createElement("span");
+    e.className = "by";
+    e.textContent = ch == " " ? "·" : ch;
+    e.dataset.i = i;
+    box.append(e);
+  }
+  bs = $$(".by", box);
+  const st = stage("#tape", "tape", (s, t) => {
+    if (auto != null) {
+      const p = calm.matches ? 1 : clamp((now() - auto) / 3.4),
+        k = Math.min(3, (p * 4) | 0);
+      pos = [0, 16, 32, 48][k];
+      if (p >= 1) auto = null;
+      place();
+    }
+    return [c / 2, n, x0 / 2, pos];
+  });
+  const place = () => {
+    const trap = pos + 16 > n,
+      W = box.clientWidth;
+    x0 = 4 - clamp((pos + 8) * c - W / 2, 0, Math.max(0, (n + 3) * c + 6 - W));
+    bs.forEach((e, i) => (e.style.left = x0 + (i + 0.5) * c + "px"));
+    end.style.left = x0 + n * c + "px";
+    box.classList.toggle("trap", trap);
+    win.style.transform = `translateX(${x0 + pos * c}px)`;
+    $("span", win).style.cssText = pos > 30 ? "left:auto;right:0" : "";
+    bs.forEach((e, i) => e.classList.toggle("hit", T[i] == byte && (auto == null || i < pos + 16)));
+    box.setAttribute("aria-valuenow", pos);
+    box.setAttribute("aria-valuetext", `bytes ${pos} to ${pos + 15}` + (trap ? ", past the end" : ""));
+  };
+  const say = async () => {
+    const trap = pos + 16 > n && auto == null;
+    const o = trap
+      ? ((await live("search", [T, byte, "" + pos])) ?? REC.trap[pos])
+      : ((await live("search", [T, byte])) ?? REC.count[byte]);
+    $("#simdsay").innerHTML = trap
+      ? stamp("stopped") + esc(o.replace(/^.*?panic: /, "panic: "))
+      : stamp("count = " + o) + "four loads of 16 bytes, then the last four one by one.";
+  };
+  st.fit = () => {
+    if (!bs) return;
+    c = Math.max(9.5, (box.clientWidth - 14) / (n + 3));
+    box.style.setProperty("--c", c + "px");
+    end.style.transform = "translateX(-50%)";
+    place();
+  };
+  st.fit();
+  box.setAttribute("aria-valuemax", n);
+  const move = (p) => {
+    auto = null;
+    const q = clamp(p, 0, n);
+    if (q != pos) {
+      pos = q;
+      place();
+      say();
+      touch();
+    }
+  };
+  box.onpointerdown = (e) => {
+    drag = { x: e.clientX, p: pos, m: false };
+    box.setPointerCapture(e.pointerId);
+  };
+  box.onpointermove = (e) => {
+    if (!drag) return;
+    if (Math.abs(e.clientX - drag.x) > 4) drag.m = true;
+    if (drag.m) move(drag.p + Math.round((e.clientX - drag.x) / c));
+  };
+  box.onpointerup = (e) => {
+    if (drag && !drag.m) {
+      const i = Math.floor((e.clientX - box.getBoundingClientRect().left - x0) / c);
+      if (i >= 0 && i < n) {
+        byte = T[i];
+        $("#key").textContent = byte == " " ? "·" : byte;
+        place();
+        say();
+        touch();
+      }
+    }
+    drag = null;
+  };
+  box.onpointercancel = () => (drag = null);
+  box.onkeydown = (e) => {
+    const d = { ArrowRight: 1, ArrowLeft: -1, PageDown: 16, PageUp: -16, Home: -999, End: 999 }[e.key];
+    if (d) {
+      e.preventDefault();
+      move(pos + d);
+    } else if (e.key.length == 1 && T.includes(e.key) && !e.metaKey && !e.ctrlKey) {
+      e.preventDefault();
+      byte = e.key;
+      $("#key").textContent = byte == " " ? "·" : byte;
+      place();
+      say();
+      touch();
+    }
+  };
+  again.simd = () => {
+    auto = now();
+    pos = 0;
+    say();
+    touch();
+  };
+  st.first = again.simd;
+  say();
+  on.asm = (i) =>
+    ($("#asmtry").innerHTML = i
+      ? "the loop of <code>count</code> on x86-64. the bounds check is in there, once for every 16 bytes."
+      : "<code>load</code> gives 16 bytes or stops the program. there is no third way.");
+}
+
+for (const l of $$("[data-tabs]")) l.pick(0);
+requestAnimationFrame(frame);
