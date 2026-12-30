@@ -83,8 +83,8 @@ impl Loader {
         let dir = Path::new(from).parent().unwrap_or(Path::new(""));
         let key = format!("#{} {h}", dir.display());
         if let Some(k) = self.done.get(&key) { return Ok(*k); }
-        let decls = cimport::import(h, dir, &self.flags, pos).or_else(|e| err("E123", pos, e))?;
-        self.mods.push(Module { name: format!("#{h}"), decls, ..Default::default() });
+        let decls = cimport::import(h, dir, &self.flags, &format!("#{h}#{}", self.mods.len()), pos).or_else(|e| err("E123", pos, e))?;
+        self.mods.push(Module { name: format!("#{h}#{}", self.mods.len()), decls, ..Default::default() });
         self.macros.push(HashMap::new());
         self.done.insert(key, self.mods.len() - 1);
         Ok(self.mods.len() - 1)

@@ -1,6 +1,6 @@
 //! `#import`: runs the C preprocessor and reads declarations out of its output.
-//! Functions, enum values, simple `#define` constants and names of scalar types come through. Everything else is
-//! skipped, and a function that needs something unsupported says so when it is called.
+//! Functions, structs of plain members, enum values, simple `#define` constants and names of scalar types come through.
+//! Everything else is skipped, and a function that needs something unsupported says so when it is called.
 use crate::ast::*;
 use crate::gen::Decl;
 use crate::reader::Pos;
@@ -18,10 +18,13 @@ pub enum CTy {
     /// What it points to, and whether that is `const`.
     Ptr(Box<CTy>, bool),
     Fun(Box<(Vec<CTy>, CTy, bool)>),
-    /// Something that Water has no type for: a description.
-    Other(String),
+    /// While reading, `struct tag`. Afterwards, the name of a struct in the same module.
+    Struct(String),
+    /// Something that Water has no type for: a description, and perhaps `, which ...`.
+    Other(String, String),
 }
-pub struct CFun { pub sym: String, pub params: Vec<CTy>, pub ret: CTy, pub variadic: bool }
+/// `home` is the module that has the structs.
+pub struct CFun { pub home: String, pub sym: String, pub params: Vec<CTy>, pub ret: CTy, pub variadic: bool }
 
 #[derive(Clone, Debug, PartialEq)]
 enum Tok { Id(String), Num(String), Str(String), Chr(String), Op(String) }
@@ -73,6 +76,10 @@ fn c_bytes(s: &str) -> Vec<u8> {
 #[derive(Default)]
 struct P {
     t: Vec<Tok>, p: usize,
+    /// Members by `struct tag`, or why Water cannot use the struct.
+    structs: HashMap<String, Result<Vec<(String, CTy)>, String>>,
+    /// Whether the last declarator had `[`, and whether `#pragma pack` is on.
+    array: bool, packed: bool,
     types: HashMap<String, CTy>, consts: HashMap<String, i128>, defines: HashMap<String, Vec<Tok>>, funs: HashMap<String, Rc<CFun>>,
 }
 type Try<T> = Option<T>;
@@ -123,12 +130,21 @@ impl P {
                 "extern" | "static" | "inline" | "__inline" | "__inline__" | "_Noreturn" | "register" | "volatile" | "__volatile__" | "_Thread_local" | "__thread" | "noreturn" | "auto" => {}
                 "void" | "char" | "short" | "int" | "long" | "signed" | "__signed__" | "__signed" | "unsigned" | "float" | "double" | "_Bool" | "bool" | "_Complex" | "__int128" => words.push(w),
                 "struct" | "union" => {
+                    let from = self.p;
                     self.p += 1;
                     self.extras();
                     let name = self.id();
                     if name.is_some() { self.p += 1; }
-                    if self.is("{") { self.skip_group(); }
-                    ty = Some(CTy::Other(format!("{w} {}", name.unwrap_or("without a name".into()))));
+                    let key = format!("{w} {}", name.unwrap_or_else(|| format!("#{from}")));
+                    if self.is("{") {
+                        let mut ms = self.members();
+                        self.extras();
+                        let odd = |t: &Tok| matches!(t, Tok::Id(s) if ["packed", "align", "Align", "vector_size"].iter().any(|w| s.contains(w)));
+                        if w == "union" { ms = Err(", which is a union".into()); }
+                        else if self.packed || self.t[from..self.p].iter().any(odd) { ms = Err(", which has an unusual layout".into()); }
+                        self.structs.insert(key.clone(), ms);
+                    }
+                    ty = Some(CTy::Struct(key));
                     continue;
                 }
                 "enum" => {
@@ -141,10 +157,10 @@ impl P {
                     ty = Some(t);
                     continue;
                 }
-                "typeof" | "__typeof__" | "__typeof" | "_Atomic" => { self.p += 1; if self.is("(") { self.skip_group(); } ty = Some(CTy::Other(w)); continue; }
+                "typeof" | "__typeof__" | "__typeof" | "_Atomic" => { self.p += 1; if self.is("(") { self.skip_group(); } ty = Some(CTy::Other(w, String::new())); continue; }
                 _ => {
                     if ty.is_some() || !words.is_empty() { break; }
-                    let t = match self.types.get(&w) { Some(t) => t.clone(), None if w.starts_with("__builtin") || w.starts_with("_Float") || w.starts_with("__SV") || w.starts_with("__ev") => CTy::Other(w), None => return None };
+                    let t = match self.types.get(&w) { Some(t) => t.clone(), None if w.starts_with("__builtin") || w.starts_with("_Float") || w.starts_with("__SV") || w.starts_with("__ev") => CTy::Other(w, String::new()), None => return None };
                     ty = Some(t);
                 }
             }
@@ -153,12 +169,39 @@ impl P {
         let has = |s: &str| words.iter().any(|w| w == s);
         if !words.is_empty() {
             let signed = !has("unsigned");
-            ty = Some(if has("_Complex") || has("__int128") || has("double") && has("long") { CTy::Other(words.join(" ")) }
+            ty = Some(if has("_Complex") || has("__int128") || has("double") && has("long") { CTy::Other(words.join(" "), String::new()) }
                 else if has("void") { CTy::Void } else if has("_Bool") || has("bool") { CTy::Bool } else if has("float") { CTy::F32 } else if has("double") { CTy::F64 }
                 // Plain `char` counts as signed, which matters only when it is returned.
                 else if has("char") { CTy::Int(8, signed) } else if has("short") { CTy::Int(16, signed) } else if has("long") { CTy::Int(64, signed) } else { CTy::Int(32, signed) });
         }
         ty.map(|t| (t, konst, typedef))
+    }
+    /// The members between `{` and `}`.
+    fn members(&mut self) -> Result<Vec<(String, CTy)>, String> {
+        let from = self.p + 1;
+        self.skip_group();
+        let end = std::mem::replace(&mut self.p, from);
+        let mut out = vec![];
+        let r = self.member_list(end - 1, &mut out);
+        self.p = end;
+        match r { None => Err(", which has a member that this version cannot read".into()), Some(Err(e)) => Err(format!(", which has {e}")), Some(Ok(())) if out.is_empty() => Err(", which has no members".into()), _ => Ok(out) }
+    }
+    fn member_list(&mut self, end: usize, out: &mut Vec<(String, CTy)>) -> Try<Result<(), &'static str>> {
+        while self.p < end {
+            let (base, konst, _) = self.specs()?;
+            if self.is(";") { return Some(Err("a member without a name")); }
+            loop {
+                self.array = false;
+                let (name, ty) = self.declarator(base.clone(), konst, 0)?;
+                if self.array { return Some(Err("an array")); }
+                if self.is(":") { return Some(Err("a bit field")); }
+                self.extras();
+                out.push((name?, ty));
+                if self.eat(";") { break; }
+                if !self.eat(",") { return None; }
+            }
+        }
+        Some(Ok(()))
     }
     fn enumerators(&mut self) -> Try<()> {
         let mut next = Some(0);
@@ -188,7 +231,7 @@ impl P {
         loop {
             self.extras();
             if self.eat("*") { ty = CTy::Ptr(Box::new(ty), konst); konst = false; }
-            else if self.is("^") { self.p += 1; ty = CTy::Other("block".into()); }
+            else if self.is("^") { self.p += 1; ty = CTy::Other("block".into(), String::new()); }
             else if ["const", "__const", "volatile", "_Nullable", "_Nonnull", "_Null_unspecified", "__volatile__"].iter().any(|w| self.is(w)) { konst |= self.is("const") || self.is("__const"); self.p += 1; }
             else { break; }
         }
@@ -209,6 +252,7 @@ impl P {
     }
     fn suffix(&mut self, ty: CTy, konst: bool, depth: u32) -> Try<CTy> {
         if self.is("[") {
+            self.array = true;
             self.skip_group();
             // Arrays appear only as parameters or behind pointers, where they act as pointers to the element.
             let e = self.suffix(ty, konst, depth)?;
@@ -240,7 +284,7 @@ impl P {
                 let (params, ret, variadic) = *f;
                 // An `asm` name is the linker's name, which has an extra `_` on macOS. qbe adds that one itself.
                 let sym = sym.map_or(name.clone(), |s| if cfg!(target_os = "macos") { s.strip_prefix('_').unwrap_or(&s).into() } else { s });
-                self.funs.insert(name, Rc::new(CFun { sym, params, ret, variadic }));
+                self.funs.insert(name, Rc::new(CFun { home: String::new(), sym, params, ret, variadic }));
             }
             if self.is("{") { self.skip_group(); return Some(()); }
             if self.is("=") { return None; }
@@ -253,6 +297,7 @@ impl P {
         while self.p < self.t.len() {
             let from = self.p;
             if self.eat(";") { continue; }
+            if self.eat("__water_pack") { self.packed = self.is("on"); self.p += 1; continue; }
             if self.declaration().is_none() {
                 self.p = from;
                 while self.p < self.t.len() {
@@ -335,6 +380,33 @@ fn integer(v: i128) -> Option<(Option<&'static str>, ExprKind)> {
     else { Some(((v > i64::MAX as i128).then_some("U64"), num(v))) }
 }
 
+/// Gives structs their Water names, and explains those that Water cannot use.
+struct Names<'a> { structs: &'a HashMap<String, Result<Vec<(String, CTy)>, String>>, names: HashMap<String, String> }
+impl Names<'_> {
+    fn fix(&self, t: &CTy) -> CTy {
+        match t {
+            CTy::Struct(k) => match self.problem(k, 0) {
+                Some(why) => CTy::Other(if k.contains('#') { "struct".into() } else { k.clone() }, why),
+                None => CTy::Struct(self.names[k].clone()),
+            },
+            CTy::Ptr(t, k) => CTy::Ptr(Box::new(self.fix(t)), *k),
+            CTy::Fun(f) => CTy::Fun(Box::new((f.0.iter().map(|t| self.fix(t)).collect(), self.fix(&f.1), f.2))),
+            t => t.clone(),
+        }
+    }
+    fn problem(&self, k: &str, depth: u32) -> Option<String> {
+        match self.structs.get(k) {
+            None => Some(", whose members the header does not show".into()),
+            Some(Err(e)) => Some(e.clone()),
+            Some(Ok(ms)) => ms.iter().find_map(|(n, t)| match t {
+                CTy::Struct(k) if depth < 50 => self.problem(k, depth + 1).map(|_| format!(", whose member `{n}` has no Water type")),
+                t if t.water().is_some() => None,
+                _ => Some(format!(", whose member `{n}` has no Water type")),
+            }).or_else(|| (!self.names.contains_key(k)).then(|| ", which has no name".into())),
+        }
+    }
+}
+
 impl CTy {
     /// The Water name for a scalar C type.
     pub fn water(&self) -> Option<&'static str> {
@@ -348,7 +420,7 @@ impl CTy {
 }
 
 /// The declarations in a header. `flags` may hold `-I` directories.
-pub fn import(header: &str, dir: &Path, flags: &[String], pos: Pos) -> Result<HashMap<String, Decl>, String> {
+pub fn import(header: &str, dir: &Path, flags: &[String], home: &str, pos: Pos) -> Result<HashMap<String, Decl>, String> {
     let cc = std::env::var("CC").unwrap_or("cc".into());
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     let mut c = Command::new(&cc).args(["-E", "-dD", "-x", "c"]).arg("-I").arg(dir).args(flags.iter().filter(|f| f.starts_with("-I"))).arg("-")
@@ -364,6 +436,9 @@ pub fn import(header: &str, dir: &Path, flags: &[String], pos: Pos) -> Result<Ha
             let n = d.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).unwrap_or(d.len());
             if !d[n..].starts_with('(') { p.defines.insert(d[..n].into(), lex(&d[n..])); order.push(d[..n].to_string()); }
         } else if let Some(n) = l.strip_prefix("#undef ") { p.defines.remove(n.trim()); }
+        else if let Some(a) = l.strip_prefix("#pragma pack").map(|a| a.trim().trim_start_matches('(').trim_end_matches(')')) {
+            code.push_str(if a.is_empty() || a.starts_with("pop") { "__water_pack off\n" } else { "__water_pack on\n" });
+        }
         else if !l.starts_with('#') { code.push_str(l); code.push('\n'); }
     }
     p.t = lex(&code);
@@ -371,13 +446,38 @@ pub fn import(header: &str, dir: &Path, flags: &[String], pos: Pos) -> Result<Ha
     let mut out = HashMap::new();
     let at = |kind| Expr { pos, kind };
     let ty = |n: &str| Ty::Path(pos, n.into(), vec![], 0);
-    for (n, t) in &p.types { if let Some(w) = t.water() { out.insert(n.clone(), Decl::Alias(Rc::new((vec![], ty(w))))); } }
+    let mut names: HashMap<String, String> = HashMap::new();
+    let mut types: Vec<_> = p.types.iter().collect();
+    types.sort_by_key(|t| t.0);
+    for k in p.structs.keys() {
+        let tag = k.split(' ').nth(1).unwrap();
+        // `typedef struct { ... } name;` gives an anonymous struct its name. Struct tags may equal other names in C.
+        if tag.starts_with('#') { if let Some((n, _)) = types.iter().find(|(_, t)| **t == CTy::Struct(k.clone())) { names.insert(k.clone(), n.to_string()); } }
+        else {
+            let taken = p.funs.contains_key(tag) || p.consts.contains_key(tag) || p.types.get(tag).is_some_and(|t| *t != CTy::Struct(k.clone()));
+            names.insert(k.clone(), if taken { format!("struct_{tag}") } else { tag.into() });
+        }
+    }
+    let names = Names { structs: &p.structs, names };
+    for (k, ms) in &p.structs {
+        let (Ok(ms), CTy::Struct(n)) = (ms, names.fix(&CTy::Struct(k.clone()))) else { continue };
+        let fields = ms.iter().map(|(f, t)| {
+            let t = match names.fix(t) { CTy::Struct(s) => ty(&s), t => ty(t.water().unwrap()) };
+            Field { name: Name { s: f.clone(), mark: 0, pos }, ty: t, default: None }
+        }).collect();
+        out.insert(n, Decl::Struct(Rc::new((vec![], fields, HashMap::new()))));
+    }
+    for (n, t) in &types {
+        let w = match names.fix(t) { CTy::Struct(s) if s == **n => continue, CTy::Struct(s) => s, t => match t.water() { Some(w) => w.into(), None => continue } };
+        out.insert(n.to_string(), Decl::Alias(Rc::new((vec![], ty(&w)))));
+    }
+    let funs: HashMap<String, Rc<CFun>> = p.funs.iter().map(|(n, f)| (n.clone(), Rc::new(CFun { home: home.into(), sym: f.sym.clone(), params: f.params.iter().map(|t| names.fix(t)).collect(), ret: names.fix(&f.ret), variadic: f.variadic }))).collect();
     for (n, v) in &p.consts { if let Some((t, e)) = integer(*v) { out.insert(n.clone(), Decl::Const(Rc::new((t.map(ty), at(e))))); } }
     for n in &order {
         let Some(d) = p.defines.get(n) else { continue };
         if let Some((t, e)) = p.constant(d, 0) { out.insert(n.clone(), Decl::Const(Rc::new((t.map(ty), at(e))))); }
-        else if let [Tok::Id(f)] = &d[..] { if let Some(f) = p.funs.get(f) { out.insert(n.clone(), Decl::C(f.clone())); } }
+        else if let [Tok::Id(f)] = &d[..] { if let Some(f) = funs.get(f) { out.insert(n.clone(), Decl::C(f.clone())); } }
     }
-    for (n, f) in p.funs { out.insert(n, Decl::C(f)); }
+    for (n, f) in funs { out.insert(n, Decl::C(f)); }
     Ok(out)
 }

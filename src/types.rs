@@ -33,7 +33,7 @@ fn args(ts: &[T], f: &dyn Fn(&T) -> String) -> String {
     if ts.is_empty() { String::new() } else { format!("<{}>", ts.iter().map(f).collect::<Vec<_>>().join(", ")) }
 }
 /// Drops the module, and the mark of a name that a macro introduced.
-fn short(id: &str) -> &str { id.rsplit("::").next().unwrap().split('\'').next().unwrap() }
+pub fn short(id: &str) -> &str { id.rsplit("::").next().unwrap().split('\'').next().unwrap() }
 
 impl T {
     /// Equal keys mean equal types. Union members are sorted, because their order has no meaning for identity.
@@ -65,6 +65,7 @@ impl T {
     pub fn caps(&self) -> &[T] { match self { T::Cap(..) => std::slice::from_ref(self), T::Caps(_, ts) => ts, _ => &[] } }
     pub fn is_cap(&self) -> bool { matches!(self, T::Cap(..) | T::Caps(..)) }
     /// How a bundle's member is reached: the capability's name in lower case.
+    pub fn caps_id(&self) -> &str { match self { T::Cap(n, _) => n, _ => "" } }
     pub fn cap_name(&self) -> String { match self { T::Cap(n, _) => snake(short(n)), _ => String::new() } }
     pub fn is_none(&self) -> bool { matches!(self, T::Struct(n, _) if &**n == "::None") }
     pub fn members(&self) -> Vec<T> { match self { T::Union(ts) => ts.clone(), t => vec![t.clone()] } }

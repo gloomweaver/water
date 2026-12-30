@@ -50,7 +50,7 @@ fn main() {
             build(&ir, &exe, &flags).unwrap_or_else(|e| fail(e));
             let st = Command::new(&exe).args(a.iter().skip(2)).status();
             let _ = std::fs::remove_file(&exe);
-            match st { Ok(s) => exit(s.code().unwrap_or(1)), Err(e) => fail(e) }
+            match st { Ok(s) => exit(s.code().unwrap_or_else(|| { eprintln!("the program crashed: {s}"); 1 })), Err(e) => fail(e) }
         }
     }
 }

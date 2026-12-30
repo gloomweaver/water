@@ -41,8 +41,9 @@ bundles and auto-threading, tasks with
 - Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
   sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
-- C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water
-  functions as callbacks, struct fields and global variables do not work.
+- C interop: `#import` reads a header. Functions, constants, enums, structs by value and callbacks work. Global variables,
+  function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not. On 64-bit ARM, neither
+  do structs of three or four `double`s by value, which QBE 1.2 passes wrongly.
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
 - Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
@@ -75,6 +76,14 @@ bundles and auto-threading, tasks with
 - A C function takes the `cap Ffi` token first: `c.strlen(ffi, "abc")`. No handler can stand in for `Ffi`.
 - C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
   `&` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
+- A C struct is a Water struct with the same field names: `c.point(x: 1, y: 2)`. `&p` passes its address. If its tag is also
+  the name of a function, it is called `struct_name`.
+- A Water function can be passed where C wants a function pointer. Pointers arrive as `CPtr`, integers of up to 32 bits may be
+  `Int`, and it may take `ffi: cap Ffi` first. A function that captures something can only be called until the C function that
+  got it returns, on the same thread; a later call stops the program. A function literal written directly in the call may use
+  capabilities from outside. A panic in a callback ends the program.
+- `ffi.load<T>(p)` and `ffi.store(p, value)` read and write C memory, and `p.add(bytes)` moves a pointer. `T` is a number,
+  `Bool`, `CPtr` or a struct of these. Only null is checked.
 - C integers of up to 32 bits come back as `Int`. An argument that does not fit its parameter stops the program.
 
 ## Layout

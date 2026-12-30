@@ -60,6 +60,9 @@ Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 
 static __thread jmp_buf *catcher;
 static __thread char failure[4096];
+// Water functions that C may call until the current calls of C functions return, innermost first
+typedef struct Callback { struct Callback *next; int64_t site; void *f; } Callback;
+static __thread Callback *callbacks;
 
 static void ct_fail(const char *pos, const char *msg, int64_t n);
 static int ct_fd;  // set while the compiler runs this program at compile time
@@ -371,7 +374,7 @@ int64_t rt_gen_verbose(void) { return verbose_args; }
 typedef struct { const char *name; void (*fn)(void); int64_t property; } Test;
 static int run_once(Test *t) {
   jmp_buf j; pos_ = 0;
-  if (setjmp(j)) { catcher = 0; current = 0; return 1; }
+  if (setjmp(j)) { catcher = 0; current = 0; callbacks = 0; return 1; }
   catcher = &j; t->fn(); catcher = 0; return 0;
 }
 static int try_choices(Test *t, uint64_t *c, int n) {
@@ -588,6 +591,14 @@ void rt_fits(const char *pos, int64_t v, int64_t w, int64_t signs) {
   if (v == w && !(signs && v < 0)) return;
   char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "%lld does not fit in this C parameter", (long long)v));
 }
+void rt_cb_push(Callback *c, int64_t site, void *f) { *c = (Callback){callbacks, site, f}; callbacks = c; }
+void rt_cb_pop(Callback *c) { callbacks = c->next; }
+void *rt_cb_find(int64_t site, const char *pos) {
+  for (Callback *c = callbacks; c; c = c->next) if (c->site == site) return c->f;
+  const char *m = "C called this function after the call that passed it had ended, or from another thread. Only a function that captures nothing can be called then";
+  rt_fail(pos, m, strlen(m)); return 0;
+}
+void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is null", 22); }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
 void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup(o, &l, 1); }
 

@@ -7,24 +7,36 @@ fn water(args: &[&str]) -> (String, String, i32) {
     (String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap(), o.status.code().unwrap_or(-1))
 }
 
+/// Builds the C code that some programs call, and returns the options for it.
+fn clib(name: &str) -> (PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("water-{name}-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let ok = |c: &mut Command| assert!(c.status().unwrap().success());
+    ok(Command::new("cc").args(["-g", "-c", "-o"]).arg(dir.join("calls.o")).arg(root().join("run/util/calls.c")));
+    ok(Command::new("ar").arg("rcs").arg(dir.join("libcalls.a")).arg(dir.join("calls.o")));
+    let l = format!("-L{}", dir.display());
+    (dir, l)
+}
+
 #[test]
 fn run() {
+    let (dir, lib) = clib("run");
     for f in fs::read_dir(root().join("run")).unwrap() {
         let f = f.unwrap().path();
         if f.extension().is_none_or(|e| e != "water") { continue; }
         let test = f.file_stem().unwrap() == "proptest";
-        let (out, e, code) = water(&[if test { "test" } else { "run" }, f.to_str().unwrap()]);
+        let (out, e, code) = water(&[if test { "test" } else { "run" }, &lib, "-lcalls", f.to_str().unwrap()]);
         let out = out.replace(root().parent().unwrap().to_str().unwrap(), "");
         assert_eq!(out, fs::read_to_string(f.with_extension("out")).unwrap(), "{}\n{e}", f.display());
         assert_eq!(code, test as i32, "{}\n{e}", f.display());
     }
+    fs::remove_dir_all(dir).unwrap();
 }
 
 /// Runs the programs with a runtime and allocator that report leaks and uses of freed memory.
 #[test]
 fn memory() {
-    let dir = std::env::temp_dir().join(format!("water-memory-{}", std::process::id()));
-    fs::create_dir_all(&dir).unwrap();
+    let (dir, lib) = clib("memory");
     let cc = dir.join("cc");
     fs::write(&cc, "#!/bin/sh\nexec cc -fsanitize=address -g \"$@\"\n").unwrap();
     assert!(Command::new("chmod").arg("+x").arg(&cc).status().unwrap().success());
@@ -32,7 +44,7 @@ fn memory() {
         let f = f.unwrap().path();
         // Failing property tests stop in the middle of a function, which leaves its memory behind.
         if f.extension().is_none_or(|e| e != "water") || f.file_stem().unwrap() == "proptest" { continue; }
-        let o = Command::new(env!("CARGO_BIN_EXE_water")).arg("run").arg(&f).env("CC", &cc).env("XDG_CACHE_HOME", &dir)
+        let o = Command::new(env!("CARGO_BIN_EXE_water")).args(["run", &lib, "-lcalls"]).arg(&f).env("CC", &cc).env("XDG_CACHE_HOME", &dir)
             .env("ASAN_OPTIONS", "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90").output().unwrap();
         assert!(o.status.success(), "{}\n{}", f.display(), String::from_utf8_lossy(&o.stderr));
         assert_eq!(String::from_utf8_lossy(&o.stdout), fs::read_to_string(f.with_extension("out")).unwrap(), "{}", f.display());

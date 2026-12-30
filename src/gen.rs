@@ -150,6 +150,12 @@ pub struct Gen {
     needs: Vec<(Need, String, Pos)>,
     /// The function literal that `Scope.spawn` is about to get, and what the last one used.
     task: Option<*const Fun>, task_uses: Vec<(String, From)>,
+    /// The function behind a function value that captures nothing, by the value's address.
+    code: HashMap<String, String>,
+    /// Definitions of C structs for QBE, and their names by type.
+    ctypes: String, cnames: HashMap<String, String>,
+    /// Function values that the C call being compiled lends: a slot, a number and the value.
+    lent_fns: Vec<(String, usize, String)>,
     /// Whether the next read of a `Local.task` is allowed.
     task_ok: bool,
 }
@@ -306,7 +312,8 @@ impl Gen {
     pub fn new(mods: Vec<Module>, files: Vec<String>, mark_mods: HashMap<u32, usize>, results: Option<HashMap<String, (T, Vec<u8>)>>, release: bool) -> Gen {
         Gen { mods, files, mark_mods, results, release, sites: vec![], made: HashMap::new(), out: String::new(), fs: vec![], n: 0, tags: HashMap::new(), insts: HashMap::new(), queue: VecDeque::new(), helpers: HashMap::new(),
             helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false, call_mark: 0,
-            origins: vec![], origin: HashMap::new(), passed: HashMap::new(), valued: HashMap::new(), needs: vec![], task: None, task_uses: vec![], task_ok: false }
+            origins: vec![], origin: HashMap::new(), passed: HashMap::new(), valued: HashMap::new(), needs: vec![], task: None, task_uses: vec![], task_ok: false,
+            code: HashMap::new(), ctypes: String::new(), cnames: HashMap::new(), lent_fns: vec![] }
     }
     fn fx(&mut self) -> &mut Fx { self.fs.last_mut().unwrap() }
     fn env(&self) -> Env { self.fs.last().unwrap().env.clone() }
@@ -1356,6 +1363,7 @@ impl Gen {
                 o!(self, "storel {sym}, {s}");
                 let e = self.add(&s, 8);
                 o!(self, "storel 0, {e}");
+                self.code.insert(s.clone(), sym);
                 Ok(self.val(T::Fn(ps, Rc::new(r)), s, 0))
             }
             Some((_, _, Decl::Fun(_))) => err("E113", n.pos, format!("`{}` is generic, so it cannot be used as a value", n.s)),
@@ -1893,7 +1901,7 @@ impl Gen {
         o!(self, "storel {sym}, {s}");
         let e = self.add(&s, 8);
         let mut reg = 0;
-        if fx.captures.is_empty() { o!(self, "storel 0, {e}"); } else {
+        if fx.captures.is_empty() { o!(self, "storel 0, {e}"); self.code.insert(s.clone(), sym.clone()); } else {
             // The captured variables live in a block that starts with how to free and copy them.
             let caps: Vec<(T, usize)> = fx.captures.iter().map(|c| (c.from.t.clone(), c.off)).collect();
             for (what, sig) in [("d", "l %e"), ("c", "l %d, l %e")] {
@@ -2465,6 +2473,7 @@ impl Gen {
         }
         if let T::Cap(..) = &t {
             mark(false)?;
+            if let ("load" | "store", "::Ffi") = (m, t.caps_id()) { return self.c_memory(m, tyargs, args, pos); }
             let ops = self.cap_ops(&t, pos)?;
             let Some(k) = ops.iter().position(|o| o.0 == m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
             let (_, ps, ret) = ops[k].clone();
@@ -2505,6 +2514,7 @@ impl Gen {
             let v = self.expr(&e, &W::Any)?;
             return self.call_value(v, args, arena, pos);
         }
+        if let (T::Ptr, "add", [n]) = (&t, m, args) { mark(false)?; let a = self.load(&t, &l.addr); let n = self.expr_ty(&n.value, &INT)?; let r = self.op('l', format!("add {a}, {}", n.r)); return Ok(self.val(T::Ptr, r, 0)); }
         if let (T::Ptr, "is_null", 0) = (&t, m, args.len()) { mark(false)?; let a = self.load(&t, &l.addr); let r = self.flag(format!("ceql {a}, 0")); return Ok(self.val(T::Bool, r, 0)); }
         if matches!(t, T::Ast) { mark(false)?; let a = self.load(&t, &l.addr); return self.ast_method(&a, m, args, pos); }
         let argc = |n: usize| if args.len() == n { Ok(()) } else { err("E118", pos, format!("`{m}` takes {n} argument(s)")) };
@@ -2623,19 +2633,28 @@ impl Gen {
 
     fn c_call(&mut self, name: &str, f: &CFun, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         if let Some(a) = arena { return err("E105", pos, format!("C code allocates its own memory, so `in: {}` has no effect here", a.name)); }
-        let no = |t: &CTy, what: &str| if let CTy::Other(d) = t { err("E132", pos, format!("`{name}` cannot be called from Water: {what} is a `{d}`")) } else { Ok(()) };
+        let no = |t: &CTy, what: &str| if let CTy::Other(d, why) = t { err("E132", pos, format!("`{name}` cannot be called from Water: {what} is a `{d}`{why}")) } else { Ok(()) };
         for p in &f.params { no(p, "a parameter")?; }
         no(&f.ret, "its result")?;
+        for c in f.params.iter().chain([&f.ret]) { self.c_passable(c, &f.home, pos)?; }
         let token = match args.first() { Some(a) => Some(self.expr(&a.value, &W::Any)?.t), None => None };
         if !matches!(&token, Some(T::Cap(id, _)) if &**id == "::Ffi") { return err("E105", pos, format!("C code can do anything, so `{name}` takes `ffi: cap Ffi` as its first argument")); }
         let (args, n) = (&args[1..], f.params.len());
         if args.len() < n || args.len() > n && !f.variadic { return err("E118", pos, format!("`{name}` takes {}{n} argument(s) after `ffi`", if f.variadic { "at least " } else { "" })); }
         let mut xs = vec![];
+        let outer = std::mem::take(&mut self.lent_fns);
+        let mut capable = false;
         for (i, a) in args.iter().enumerate() {
             if let Some(l) = &a.label { return err("E118", a.value.pos, format!("C parameters have no names in Water; remove `{l}:`")); }
             if i == n && f.variadic { xs.push("...".into()); }
-            xs.push(self.c_arg(&a.value, f.params.get(i))?);
+            self.task_uses.clear();
+            xs.push(self.c_arg(&a.value, f.params.get(i), &f.home)?);
+            capable |= matches!(a.value.kind, ExprKind::Lambda(_)) && !self.task_uses.is_empty();
         }
+        // A handler that C can reach must not change a variable that C has the address of.
+        if capable { self.unthreadable(args.iter().map(|a| &a.value).filter(|a| matches!(a.kind, ExprKind::Un("&", _))))?; }
+        let lent = std::mem::replace(&mut self.lent_fns, outer);
+        for (s, site, f) in &lent { o!(self, "call $rt_cb_push(l {s}, l {site}, l {f})"); }
         if args.len() == n && f.variadic { xs.push("...".into()); }
         let call = format!("call ${}({})", f.sym, xs.join(", "));
         let v = match &f.ret {
@@ -2647,12 +2666,113 @@ impl Gen {
             CTy::Int(64, s) => { let r = self.op('l', call); self.val(T::Int(64, *s), r, 0) }
             // Every smaller integer fits in an Int.
             CTy::Int(b, s) => { let w = self.op('w', call); let r = self.op('l', format!("ext{}{} {w}", if *s { "s" } else { "u" }, match b { 8 => "b", 16 => "h", _ => "w" })); self.val(INT, r, 0) }
-            CTy::Fun(_) | CTy::Other(_) => unreachable!(),
+            CTy::Struct(n) => {
+                let t = T::Struct(format!("{}::{n}", f.home).into(), vec![]);
+                let c = self.c_struct(&t);
+                let r = self.tmp();
+                o!(self, "{r} ={c} {call}");
+                let s = self.slot(self.size(&t));
+                self.store(&t, &r, &s);
+                self.val(t, s, 0)
+            }
+            CTy::Fun(_) | CTy::Other(..) => unreachable!(),
         };
+        for (s, ..) in lent.iter().rev() { o!(self, "call $rt_cb_pop(l {s})"); }
         Ok(v)
     }
+    /// 64-bit ARM passes a struct of three or four `double`s in registers, but QBE 1.2 passes its address.
+    fn c_passable(&self, c: &CTy, home: &str, pos: Pos) -> Res<()> {
+        fn doubles(g: &Gen, t: &T) -> Option<usize> { match t { T::F64 => Some(1), T::Struct(..) => g.fields(t).iter().map(|f| doubles(g, &f.1)).sum(), _ => None } }
+        let CTy::Struct(n) = c else { return Ok(()) };
+        let t = T::Struct(format!("{home}::{n}").into(), vec![]);
+        if cfg!(target_arch = "aarch64") && matches!(doubles(self, &t), Some(3 | 4)) { return err("E132", pos, format!("`{n}` is a struct of three or four `double`s, which this version cannot pass by value on 64-bit ARM; write a C function that takes a pointer")); }
+        Ok(())
+    }
+    /// The QBE name of a C struct, which tells QBE how C passes it.
+    fn c_struct(&mut self, t: &T) -> String {
+        if let Some(n) = self.cnames.get(&t.key()) { return n.clone(); }
+        let ms: Vec<String> = self.fields(t).iter().map(|(_, t, _)| match t {
+            T::Struct(..) => self.c_struct(t), T::Int(8, _) | T::Bool => "b".into(), T::Int(16, _) => "h".into(), T::Int(32, _) => "w".into(), t => t.class().to_string(),
+        }).collect();
+        let n = format!(":c{}", self.id());
+        writeln!(self.ctypes, "type {n} = {{ {} }}", ms.join(", ")).unwrap();
+        self.cnames.insert(t.key(), n.clone());
+        n
+    }
+    /// Whether a value has the same bytes in C: numbers, addresses and structs of these.
+    fn c_plain(&self, t: &T) -> bool {
+        match t { T::Int(..) | T::F32 | T::F64 | T::Bool | T::Ptr => true, T::Struct(..) if !t.is_none() => { let f = self.fields(t); !f.is_empty() && f.iter().all(|f| self.c_plain(&f.1)) } _ => false }
+    }
+    /// Makes sure that an integer fits a C type, and returns its QBE type for a call.
+    fn c_int(&mut self, v: &V, to: &T, pos: Pos) -> Res<&'static str> {
+        if !v.t.int() { return err("E100", pos, format!("expected an integer, found `{}`", v.t)); }
+        if !v.t.same(to) {
+            let r = self.wrap(to, v.r.clone());
+            let at = self.at(pos);
+            let signs = matches!(v.t, T::Int(64, false)) != matches!(to, T::Int(64, false));
+            o!(self, "call $rt_fits(l {at}, l {}, l {r}, l {})", v.r, signs as u8);
+        }
+        Ok(match to { T::Int(8, true) => "sb", T::Int(8, _) => "ub", T::Int(16, true) => "sh", T::Int(16, _) => "uh", T::Int(32, _) => "w", _ => "l" })
+    }
+    /// The Water type of something in a C signature.
+    fn c_type(&self, c: &CTy, home: &str) -> Option<T> {
+        match c { CTy::Void => Some(T::Unit), CTy::Struct(n) => Some(T::Struct(format!("{home}::{n}").into(), vec![])), c => c.water().and_then(prim) }
+    }
+    /// The address of a C function that calls a Water function. A function that captures something is only there while
+    /// the C function that gets it runs.
+    fn callback(&mut self, v: &V, sig: &(Vec<CTy>, CTy, bool), home: &str, pos: Pos) -> Res<String> {
+        let T::Fn(ps, ret) = v.t.clone() else { unreachable!() };
+        let (cs, cret) = (sig.0.iter().map(|c| self.c_type(c, home)).collect::<Option<Vec<T>>>(), self.c_type(&sig.1, home));
+        let (Some(cs), Some(cret), false) = (cs, cret, sig.2) else { return err("E132", pos, "this C function pointer has a type that Water cannot offer") };
+        for c in sig.0.iter().chain([&sig.1]) { self.c_passable(c, home, pos)?; }
+        let token = matches!(ps.first(), Some((_, T::Cap(id, _))) if &**id == "::Ffi");
+        // An `Int` can hold every C integer up to 32 bits.
+        let fits = |c: &T, w: &T| c.same(w) || matches!((c, w), (T::Int(b, _), T::Int(64, true)) if *b < 64);
+        let own = &ps[token as usize..];
+        let ok = own.len() == cs.len() && own.iter().zip(&cs).all(|((m, w), c)| *m == Mode::Let && fits(c, w)) && (cret.same(&ret) || cret.int() && ret.int());
+        if !ok { let want = T::Fn(cs.iter().map(|t| (Mode::Let, t.clone())).collect(), Rc::new(cret)); return err("E100", pos, format!("C needs `{want}` here, found `{}`; the function may also take `cap Ffi` first", v.t)); }
+        let ffi = if token { Some(self.native_cap(&ps[0].1, pos)?) } else { None };
+        let (site, code) = (self.id(), self.code.get(&v.r).cloned());
+        let fx = self.new_fx(T::Unit, Env::default(), Outer::None);
+        self.fs.push(fx);
+        let at = self.at(pos);
+        let (mut params, mut xs) = (vec![], vec![]);
+        if let Some(f) = ffi { xs.push((ps[0].1.clone(), f)); }
+        for (c, (_, w)) in cs.iter().zip(own) {
+            let p = format!("%p{}", self.id());
+            let (class, ext) = match c {
+                T::Struct(..) => (self.c_struct(c), ""),
+                T::Int(8, true) => ("sb".into(), "extsb"), T::Int(8, _) | T::Bool => ("ub".into(), "extub"), T::Int(16, true) => ("sh".into(), "extsh"), T::Int(16, _) => ("uh".into(), "extuh"),
+                T::Int(32, true) => ("w".into(), "extsw"), T::Int(32, _) => ("w".into(), "extuw"), c => (c.class().to_string(), ""),
+            };
+            params.push(format!("{class} {p}"));
+            xs.push((w.clone(), if ext.is_empty() { p } else { self.op('l', format!("{ext} {p}")) }));
+        }
+        let (f, env) = match code {
+            Some(f) => (f, "0".into()),
+            None => {
+                let v = self.op('l', format!("call $rt_cb_find(l {site}, l {at})"));
+                let f = self.op('l', format!("loadl {v}"));
+                let e = self.add(&v, 8);
+                (f, self.op('l', format!("loadl {e}")))
+            }
+        };
+        let old = self.op('l', "call $rt_arena_set(l 0)".into());
+        let r = self.emit_call(&f, Some(&env), &xs, &ret);
+        o!(self, "call $rt_arena_set(l {old})");
+        let mut class = String::new();
+        if matches!(*ret, T::Unit) { o!(self, "ret"); } else {
+            if ret.int() { let v = self.val((*ret).clone(), r.clone(), 0); self.c_int(&v, &cret, pos)?; }
+            class = match &cret { T::Struct(..) => self.c_struct(&cret), T::Int(64, _) | T::Ptr => "l".into(), T::Int(..) | T::Bool => "w".into(), t => t.class().to_string() } + " ";
+            o!(self, "ret {r}");
+        }
+        let fx = self.fs.pop().unwrap();
+        write!(self.out, "function {class}$callback{site}({}) {{\n@start\n{}{}}}\n", params.join(", "), fx.allocs, fx.body).unwrap();
+        if !self.code.contains_key(&v.r) { let s = self.slot(24); self.lent_fns.push((s, site, v.r.clone())); }
+        Ok(format!("l $callback{site}"))
+    }
     /// One argument, with its QBE type. Without `t` it belongs to the `...` part.
-    fn c_arg(&mut self, e: &Expr, t: Option<&CTy>) -> Res<String> {
+    fn c_arg(&mut self, e: &Expr, t: Option<&CTy>, home: &str) -> Res<String> {
         let any = CTy::Ptr(Box::new(CTy::Void), true);
         let t = match t {
             Some(t) => t,
@@ -2663,7 +2783,7 @@ impl Gen {
                         T::Int(..) | T::Bool | T::Char => return Ok(format!("l {}", v.r)),
                         T::F64 => return Ok(format!("d {}", v.r)),
                         T::F32 => { let r = self.op('d', format!("exts {}", v.r)); return Ok(format!("d {r}")); }
-                        _ => return self.c_pointer(v, e, &CTy::Void, true),
+                        _ => return self.c_pointer(v, e, &CTy::Void, true, home),
                     }
                 }
                 &any
@@ -2671,24 +2791,29 @@ impl Gen {
         };
         match t {
             CTy::Ptr(to, konst) => {
-                let ExprKind::Un("&", p) = &e.kind else { let v = self.expr(e, &W::Any)?; return self.c_pointer(v, e, to, *konst) };
+                let ExprKind::Un("&", p) = &e.kind else {
+                    // C can only call a function that captures something during this call, so it may use capabilities from outside.
+                    if let (ExprKind::Lambda(f), CTy::Fun(_)) = (&e.kind, &**to) { self.task = Some(&**f); }
+                    let v = self.expr(e, &W::Any)?;
+                    return match (&v.t, &**to) { (T::Fn(..), CTy::Fun(sig)) => self.callback(&v, sig, home, e.pos), _ => self.c_pointer(v, e, to, *konst, home) };
+                };
                 let l = self.place_for_change(p)?;
                 let (item, list) = if let T::List(i) = &l.t { ((**i).clone(), true) } else { (l.t.clone(), false) };
-                if !self.c_same(&item, to) { return err("E100", e.pos, format!("this C pointer needs {}, not `{}`", self.c_wants(to), l.t)); }
+                if !self.c_same(&item, to, home) { return err("E100", e.pos, format!("this C pointer needs {}, not `{}`", self.c_wants(to), l.t)); }
                 let r = if list { self.op('l', format!("loadl {}", l.addr)) } else { l.addr };
                 Ok(format!("l {r}"))
             }
             CTy::Int(b, s) => {
                 let to = T::Int(*b, *s);
                 let v = self.expr(e, &if is_lit(e) { W::Ty(to.clone()) } else { W::Any })?;
-                if !v.t.int() { return err("E100", e.pos, format!("expected an integer, found `{}`", v.t)); }
-                if !v.t.same(&to) {
-                    let r = self.wrap(&to, v.r.clone());
-                    let at = self.at(e.pos);
-                    let signs = matches!(v.t, T::Int(64, false)) != matches!(to, T::Int(64, false));
-                    o!(self, "call $rt_fits(l {at}, l {}, l {r}, l {})", v.r, signs as u8);
-                }
-                Ok(format!("{} {}", match (b, s) { (8, true) => "sb", (8, _) => "ub", (16, true) => "sh", (16, _) => "uh", (32, _) => "w", _ => "l" }, v.r))
+                let class = self.c_int(&v, &to, e.pos)?;
+                Ok(format!("{class} {}", v.r))
+            }
+            CTy::Struct(n) => {
+                let to = T::Struct(format!("{home}::{n}").into(), vec![]);
+                let v = self.expr(e, &W::Any)?;
+                if !self.c_twin(&v.t, &to) { return err("E100", e.pos, format!("expected `{to}`, found `{}`", v.t)); }
+                Ok(format!("{} {}", self.c_struct(&to), v.r))
             }
             _ => {
                 let (to, class) = match t { CTy::Bool => (T::Bool, "ub"), CTy::F32 => (T::F32, "s"), _ => (T::F64, "d") };
@@ -2699,7 +2824,7 @@ impl Gen {
     }
     /// A value for a pointer parameter. C gets a copy of a string, with a zero at the end. The
     /// copy lives until the block around the call ends, because C may keep it or return an address inside it.
-    fn c_pointer(&mut self, v: V, e: &Expr, to: &CTy, konst: bool) -> Res<String> {
+    fn c_pointer(&mut self, v: V, e: &Expr, to: &CTy, konst: bool, home: &str) -> Res<String> {
         let text = matches!(to, CTy::Void | CTy::Int(8, _));
         let r = match &v.t {
             T::Ptr => v.r,
@@ -2714,27 +2839,53 @@ impl Gen {
                     self.op('l', format!("call $rt_c_str(l {slot}, l {at}, l {})", v.r))
                 }
             },
-            T::List(i) if self.c_same(i, to) => {
+            T::List(i) if self.c_same(i, to, home) => {
                 if !konst { return err("E104", e.pos, "this C function may change the list; pass a variable with `&`"); }
                 self.op('l', format!("loadl {}", v.r))
             }
-            T::Fn(..) => return err("E132", e.pos, "C code cannot call Water functions yet"),
+            T::Fn(..) => return err("E132", e.pos, "this parameter is not a function pointer in the C header"),
             t => return err("E100", e.pos, format!("this C pointer needs {}, not `{t}`", self.c_wants(to))),
         };
         Ok(format!("l {r}"))
     }
     /// Whether `t` has the memory layout of what a C pointer points to.
-    fn c_same(&self, t: &T, to: &CTy) -> bool {
+    fn c_same(&self, t: &T, to: &CTy, home: &str) -> bool {
         match (t, to) {
+            (T::Struct(..), CTy::Struct(n)) => self.c_twin(t, &T::Struct(format!("{home}::{n}").into(), vec![])),
+            (T::Struct(id, _), CTy::Void) => id.starts_with('#'),
             (T::Int(8, _), CTy::Int(8, _)) => true,
             (T::Int(..) | T::F32 | T::F64 | T::Bool | T::Ptr, CTy::Void) => true,
             _ => to.water().and_then(prim).is_some_and(|w| w.same(t)),
         }
     }
+    /// The same struct, perhaps from another header that includes the same declaration.
+    fn c_twin(&self, a: &T, b: &T) -> bool {
+        let (T::Struct(x, _), T::Struct(y, _)) = (a, b) else { return a.same(b) };
+        if a.same(b) { return true; }
+        let (f, g) = (self.fields(a), self.fields(b));
+        x.starts_with('#') && y.starts_with('#') && short(x) == short(y) && f.len() == g.len() && f.iter().zip(&g).all(|(f, g)| f.0 == g.0 && self.c_twin(&f.1, &g.1))
+    }
     fn c_wants(&self, to: &CTy) -> String {
-        match to { CTy::Void => "a `CPtr`, `None`, a `Str`, or `&` of a number or list of numbers".into(), CTy::Int(8, _) => "a `CPtr`, `None`, a `Str`, or `&` of a list of bytes".into(), t => match t.water() { Some(w) => format!("a `CPtr`, `None`, or `&` of a `{w}` or `[{w}]`"), None => "a `CPtr` or `None`".into() } }
+        match to { CTy::Void => "a `CPtr`, `None`, a `Str`, or `&` of a number or list of numbers".into(), CTy::Int(8, _) => "a `CPtr`, `None`, a `Str`, or `&` of a list of bytes".into(), CTy::Fun(_) => "a function, a `CPtr` or `None`".into(), CTy::Struct(w) => format!("a `CPtr`, `None`, or `&` of a `{w}` or `[{w}]`"), t => match t.water() { Some(w) => format!("a `CPtr`, `None`, or `&` of a `{w}` or `[{w}]`"), None => "a `CPtr` or `None`".into() } }
     }
 
+    /// `ffi.load<T>(p)` and `ffi.store(p, value)`
+    fn c_memory(&mut self, m: &str, tyargs: Vec<T>, args: &[Arg], pos: Pos) -> Res<V> {
+        let (p, v) = match (m, &tyargs[..], args) {
+            ("load", [_], [p]) => (p, None),
+            ("load", ..) => return err("E118", pos, "write `ffi.load<Type>(pointer)`"),
+            (_, [], [p, v]) => (p, Some(self.expr(&v.value, &W::Any)?)),
+            _ => return err("E118", pos, "write `ffi.store(pointer, value)`"),
+        };
+        let t = v.as_ref().map_or_else(|| tyargs[0].clone(), |v| v.t.clone());
+        if !self.c_plain(&t) { return err("E100", pos, format!("only numbers, `Bool`, `CPtr` and structs of these have the same form in C, not `{t}`")); }
+        let (p, at) = (self.expr_ty(&p.value, &T::Ptr)?, self.at(pos));
+        o!(self, "call $rt_null(l {at}, l {})", p.r);
+        if let Some(v) = v { self.store(&t, &v.r, &p.r); return Ok(self.unit()); }
+        let r = self.load(&t, &p.r);
+        let r = if t.agg() { let s = self.slot(self.size(&t)); self.store(&t, &r, &s); s } else { r };
+        Ok(self.val(t, r, 0))
+    }
     fn intrinsic(&mut self, name: &str, tyargs: Vec<T>, args: &[Arg], _pos: Pos) -> Res<V> {
         let ret = tyargs[0].clone();
         if let ("chan_send", [ch, x, wait]) = (name, args) {
@@ -3445,7 +3596,7 @@ impl Gen {
             let t: String = self.sites.iter().map(|s| format!("l {}, ", s.sym)).collect();
             write!(self.out, "data $sites = align 8 {{ {t}l 0 }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_comptime_serve(l $sites, l {})\n\tret %r\n}}\n", self.sites.len()).unwrap();
         }
-        Output { ir: self.out, sites: self.sites }
+        Output { ir: self.ctypes + &self.out, sites: self.sites }
     }
     /// A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
     fn macro_program(mut self, m: usize, name: &str) -> Res<Output> {
