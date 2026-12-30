@@ -1614,7 +1614,7 @@ void rt_show_ast(Ast *a) {
 
 // What is left of the environment while building, for this program and those it starts. The rest may be secret, such as the token of a
 // service, and a macro may come from somebody else.
-static const char *const HARMLESS[] = {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "LANGUAGE", "CC", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH",
+static const char *const HARMLESS[] = {"PATH", "HOME", "USER", "LOGNAME", "PWD", "TMPDIR", "TZ", "LANG", "LANGUAGE", "CC", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH",
   "PKG_CONFIG_PATH", "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", 0};
 static void keep_little(void) {
   char **to = environ;
