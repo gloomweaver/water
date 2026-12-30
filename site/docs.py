@@ -44,6 +44,13 @@ NOT_YET = [
     ("std/csv.water", r".*?(?=import std\.bytes)", ""),
     ("std/crypto.water", r".*?(?=import std\.encoding)", ""),
     ("std/random.water", r"need `std\.crypto`\.", "need `cap Rand` itself."),
+    (LIBRARY, r"\| `std\.regex` .*?\n", ""),
+    (LIBRARY, r"\n## Regular expressions: `std\.regex`\n.*?(?=\n## |\Z)", ""),
+    ("std/regex.water", r".*?(?=import std\.regex_engine)", ""),
+    (SYNTAX, r" `\{2,3\}` and `\{2,\}`, with nothing but digits.*?for them\.", ""),
+    (SYNTAX, r"`@name`, `@name\(args\)` or `@name\"raw text\"` on a line", "`@name` or `@name(args)` on a line"),
+    (SYNTAX, r"arguments, or its raw text as one, then", "arguments, then"),
+    (SYNTAX, r"\['\(' \{any\} '\)' \| text\]", "['(' {any} ')']"),
     (LIBRARY, r"\| `std\.gzip` .*?\n", ""),
     (LIBRARY, r"\n## Packed data: `std\.gzip`\n.*?(?=\n## |\Z)", ""),
     ("std/gzip.water", r".*?(?=import std\.io)", ""),
@@ -152,7 +159,7 @@ def sections(path, wanted):
 
 def modules():  # the comments at the start of the files in std/, which show how to use them
     text = lambda comment: "\n".join("  " + l if l.startswith("  ") else l for l in (l[2:] for l in comment.strip().split("\n")))
-    heads = [(Path(p).stem, re.match(r"(?:# SPDX.*\n|# .*MIT-0.*\n|\n)*((?:#.*\n)+)", read(p))) for p in sorted(str(p.relative_to(ROOT)) for p in (ROOT / "std").glob("*.water")) if p != "std/prelude.water"]
+    heads = [(Path(p).stem, re.match(r"(?:# SPDX.*\n|# .*MIT-0.*\n|\n)*((?:#.*\n)+)", read(p))) for p in sorted(str(p.relative_to(ROOT)) for p in (ROOT / "std").glob("*.water")) if p != "std/prelude.water" and "_" not in p]  # `regex_sets` and so on are parts of `std.regex`
     return [[2, f"std.{name}", text(head[1]) + "\n"] for name, head in heads if head]
 
 

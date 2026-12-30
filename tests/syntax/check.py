@@ -207,7 +207,7 @@ class Reader:
         while self.ch() != '"':
             if self.at_eol(): raise Err("R003", pos)
             if self.ch() == "\\" and not tag: self.i += self.escape()
-            elif self.hole_here():
+            elif self.hole_here(tag):
                 piece(); was, self.flat = self.flat, True
                 kids.append(self.hole()); self.flat = was; at, b = self.pos(), self.i
         piece(); self.i += 1
@@ -216,12 +216,14 @@ class Reader:
     def piece(self, pos, t, raw):
         if raw: t = t.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
         return N("group", pos, kids=[N("str", pos, '"' + t + '"')])
-    def hole_here(self):
+    def hole_here(self, raw):
         """Moves past one character, or stays at the `{` of a hole and returns True."""
         c = self.ch()
         if c in "\0\r\ufeff": raise Err("R001", self.pos())
         if c not in "{}": self.i += 1; return False
         if self.ch(1) == c: self.i += 2; return False
+        m = re.compile(r"\{[0-9]+,[0-9]*\}").match(self.s, self.i) if raw else None
+        if m: self.i = m.end(); return False
         if c == "}": raise Err("R016", self.pos())
         return True
     def hole(self):
@@ -242,7 +244,7 @@ class Reader:
             self.i = b
             while True:
                 eol = self.at_eol()
-                if not eol and not self.hole_here(): continue
+                if not eol and not self.hole_here(True): continue
                 t = self.s[b:self.i] + ("\n" if eol else "")
                 if head is None: head = (at, t)
                 elif t: kids.append(self.piece(at, t, True))
@@ -395,7 +397,7 @@ class P:
 
     def attribute(self):
         if self.idx + 1 == len(self.sibs): self.fail("G001", self.gpos)
-        self.p += 1; nm = self.name(); a = self.take().dump() if self.kind("parens") else None
+        self.p += 1; nm = self.name(); a = self.take().dump() if self.kind("parens") or self.kind("text") else None
         self.done(); return S("attribute", nm, a)
     def item(self):
         t = self.peek()

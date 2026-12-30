@@ -37,6 +37,9 @@ fixes things.
 * `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies.
 * `std.encoding` has hex and base64, and `std.csv` reads and writes tables.
 * `std.gzip` packs and unpacks gzip, zlib and deflate, whole texts and step by step. See [docs/library.md](docs/library.md#packed-data-stdgzip).
+* `std.regex`: regular expressions. `re"\d{4}"` is checked while the program is compiled, `@re"..."` before a struct fills its fields from groups, and `regex.compile` is for
+  patterns from outside, which cannot make a search take forever. See [docs/library.md](docs/library.md#regular-expressions-stdregex).
+* In raw text, `{2,3}` and `{2,}` stand for themselves and need no doubled braces. An attribute can take raw text: `@name"..."`.
 * In a hole of a raw text, such as `html!:`, an `if` with a block can have an `else`. A macro sees each `else` as a further group in the braces of the hole.
 * `water fmt` formats raw text on a line that continues another one, also with blocks in its holes. It left such files alone.
 * `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files

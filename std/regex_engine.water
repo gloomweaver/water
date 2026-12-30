@@ -1,0 +1,791 @@
+# SPDX-License-Identifier: MIT-0
+
+# What `std.regex` searches with: a pattern's tree becomes an automaton that reads bytes (`Nfa`). `Dfa` finds where a match ends or
+# starts with one table lookup for each byte, and `Matcher` finds its groups.
+import std.regex_sets as ranges
+import std.regex_syntax as syntax
+
+const STEP = 0  # by one byte: `count` of the steps from `first`
+const SPLIT = 1  # to `first`, or else to `count`
+const PLACE = 2  # to `first` if the place `count` is here
+const SAVE = 3  # to `first`, and remember this position as number `count`
+const MATCH = 4  # of the pattern `first`
+
+error TooBig:
+  msg: Str = "the compiled pattern is too big"
+
+struct State:
+  kind: Int
+  first: Int = 0
+  count: Int = 0
+struct Step:
+  lo: Int
+  hi: Int
+  to: Int
+
+struct Nfa:
+  states: [State] = []
+  steps: [Step] = []
+  start: Int = 0
+  loop: Int = 0  # the start of a search that may skip bytes first
+  groups: Int = 1
+  places: Bool = false
+  unicode_words: Bool = false
+  words: [ranges.Range] = []
+
+  fn add(self: inout Self, s: State) -> Int:
+    self.states.push!(s)
+    self.states.len() - 1
+
+  # Whether the place `n` is at `i`
+  fn holds(self, n: Int, text: Str, i: Int) -> Bool:
+    match n:
+      syntax.START -> i == 0
+      syntax.END -> i == text.len()
+      syntax.LINE_START -> i == 0 or text[i - 1] == U8(10)
+      syntax.LINE_END -> i == text.len() or text[i] == U8(10)
+      syntax.CRLF_START -> i == 0 or text[i - 1] == U8(10) or text[i - 1] == U8(13) and (i == text.len() or text[i] != U8(10))
+      syntax.CRLF_END -> i == text.len() or text[i] == U8(13) or text[i] == U8(10) and (i == 0 or text[i - 1] != U8(13))
+      _:
+        if n < syntax.WORD + syntax.UNICODE:
+          return fits(n, i > 0 and is_word(Int(text[i - 1])), i < text.len() and is_word(Int(text[i])))
+        let k = n - syntax.UNICODE
+        let before = self.before(text, i)
+        let after = self.after(text, i)
+        # Between the bytes of a character, or next to what is not UTF-8, there is no such place.
+        return false if k == syntax.NOT_WORD and (before == BROKEN or after == BROKEN)
+        return false if k == syntax.WORD_START_HALF and before == BROKEN or k == syntax.WORD_END_HALF and after == BROKEN
+        fits(k, before == YES, after == YES)
+
+  # Whether a word's character comes next
+  fn after(self, text: Str, i: Int) -> Int:
+    return NO if i >= text.len()
+    let c = Int(text[i])
+    return yes(is_word(c)) if c < 128
+    let n = if c >= 0xf0 then 4 else if c >= 0xe0 then 3 else 2
+    let cs = syntax.chars(text[i..min(i + n, text.len())]) else:
+      return BROKEN
+    yes(ranges.has(self.words, cs[0]))
+  # Whether one is before `i`
+  fn before(self, text: Str, i: Int) -> Int:
+    return NO if i == 0
+    let c = Int(text[i - 1])
+    return yes(is_word(c)) if c < 128
+    var from = i - 1
+    while from > 0 and from > i - 4 and Int(text[from]) & 0xc0 == 0x80:
+      from -= 1
+    let cs = syntax.chars(text[from..i]) else:
+      return BROKEN
+    yes(ranges.has(self.words, cs[cs.len() - 1]))
+
+const NO = 0
+const YES = 1
+const BROKEN = 2
+fn yes(b: Bool) -> Int:
+  if b then YES else NO
+fn is_word(c: Int) -> Bool:
+  c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95
+fn fits(place: Int, before: Bool, after: Bool) -> Bool:
+  match place:
+    syntax.WORD -> before != after
+    syntax.NOT_WORD -> before == after
+    syntax.WORD_START -> not before and after
+    syntax.WORD_END -> before and not after
+    syntax.WORD_START_HALF -> not before
+    _ -> not after
+
+# ---- from the tree. Each part is made after what follows it, so that it knows where to go.
+
+struct Builder:
+  nfa: Nfa = Nfa()
+  most: Int
+  back: Bool = false  # reads the text from its end
+  work: Int = 0
+  shared: Map<Str, Int> = Map()
+
+  fn part(self: inout Self, n: syntax.Node, next: Int) -> Int | TooBig:
+    # The second one is for a lot of nothing: `((){{9999}}){{9999}}`.
+    self.work += 1
+    return TooBig() if self.nfa.states.len() > self.most or self.work > self.most * 20 or self.nfa.steps.len() > 60000
+    match n.kind:
+      syntax.EMPTY -> next
+      syntax.TEXT:
+        var to = next
+        let last = n.text.len() - 1
+        for i in 0..last + 1:
+          let c = Int(n.text[if self.back then i else last - i])
+          to = self.step!([Step(lo: c, hi: c, to: to)])
+        to
+      syntax.SET -> if n.bytes then self.step!(n.set.map(r => Step(lo: r.lo, hi: r.hi, to: next))) else self.characters!(n.set, next)
+      syntax.LOOK:
+        self.nfa.places = true
+        if n.n >= syntax.WORD + syntax.UNICODE:
+          self.nfa.unicode_words = true
+        self.nfa.add!(State(kind: PLACE, first: next, count: n.n))
+      syntax.GROUP:
+        return self.part!(n.kids[0], next) if self.back
+        let end = self.nfa.add!(State(kind: SAVE, first: next, count: n.n * 2 + 1))
+        let inner = self.part!(n.kids[0], end)?
+        self.nfa.add!(State(kind: SAVE, first: inner, count: n.n * 2))
+      syntax.ALL:
+        var to = next
+        let last = n.kids.len() - 1
+        for i in 0..last + 1:
+          let k = if self.back then i else last - i
+          to = self.part!(n.kids[k], to)?
+        to
+      syntax.ANY:
+        var to = self.part!(n.kids[n.kids.len() - 1], next)?
+        for i in 1..n.kids.len():
+          let one = self.part!(n.kids[n.kids.len() - 1 - i], next)?
+          to = self.nfa.add!(State(kind: SPLIT, first: one, count: to))
+        to
+      _ -> self.repeat!(n, next)?
+  fn repeat(self: inout Self, n: syntax.Node, next: Int) -> Int | TooBig:
+    let kid = n.kids[0]
+    var to = next
+    if n.most < 0:
+      let split = self.nfa.add!(State(kind: SPLIT))
+      let body = self.part!(kid, split)?
+      self.nfa.states[split] = choice(body, next, n.greedy)
+      # Of `x+`, the first round is the loop itself. What may be empty needs one round to remember its groups: `(x+)?`.
+      to = if n.least > 0 then body else if not may_be_empty(kid) then split else self.nfa.add!(choice(body, next, n.greedy))
+    else:
+      for _ in n.least..n.most:
+        let body = self.part!(kid, to)?
+        to = self.nfa.add!(choice(body, next, n.greedy))
+    for _ in 0..(if n.most < 0 then n.least - 1 else n.least):
+      to = self.part!(kid, to)?
+    to
+
+  # Equal states become one, which keeps large sets of characters small.
+  fn step(self: inout Self, steps: [Step]) -> Int:
+    var key = ""
+    for s in steps:
+      key += "{s.lo},{s.hi},{s.to} "
+    let old = self.shared.get(key)
+    return old if old is Int
+    let first = self.nfa.steps.len()
+    for s in steps:
+      self.nfa.steps.push!(s)
+    let id = self.nfa.add!(State(kind: STEP, first: first, count: steps.len()))
+    self.shared.set!(key, id)
+    id
+  fn characters(self: inout Self, set: [ranges.Range], next: Int) -> Int:
+    var all: [[Step]] = []
+    for r in set:
+      sequences(r.lo, r.hi, &all)
+    return self.chains!(all, next) if self.back
+    self.level!(all, 0, all.len(), 0, next)
+  # Backwards the sequences do not share what comes first, so each is a way of its own.
+  fn chains(self: inout Self, all: [[Step]], next: Int) -> Int:
+    var single: [Step] = []
+    var out = -1
+    for s in all:
+      if s.len() == 1:
+        single.push!(Step(lo: s[0].lo, hi: s[0].hi, to: next))
+        continue
+      var to = next
+      for x in s:
+        to = self.step!([Step(lo: x.lo, hi: x.hi, to: to)])
+      out = if out < 0 then to else self.nfa.add!(State(kind: SPLIT, first: to, count: out))
+    if out >= 0 and single.is_empty():
+      return out
+    let one = self.step!(single)
+    if out < 0 then one else self.nfa.add!(State(kind: SPLIT, first: one, count: out))
+  # The sequences from `from` to `to`, which have the same bytes before `at`
+  fn level(self: inout Self, all: [[Step]], from: Int, to: Int, at: Int, next: Int) -> Int:
+    var out: [Step] = []
+    var i = from
+    while i < to:
+      let s = all[i][at]
+      var end = i + 1
+      while end < to and all[end][at].lo == s.lo:
+        end += 1
+      let after = if at + 1 == all[i].len() then next else self.level!(all, i, end, at + 1, next)
+      let n = out.len()
+      if n > 0 and out[n - 1].to == after and out[n - 1].hi + 1 == s.lo:
+        out[n - 1].hi = s.hi
+      else:
+        out.push!(Step(lo: s.lo, hi: s.hi, to: after))
+      i = end
+    self.step!(out)
+
+fn may_be_empty(n: syntax.Node) -> Bool:
+  match n.kind:
+    syntax.TEXT | syntax.SET -> false
+    syntax.ALL -> n.kids.all(k => may_be_empty(k))
+    syntax.ANY -> n.kids.any(k => may_be_empty(k))
+    syntax.GROUP -> may_be_empty(n.kids[0])
+    syntax.REPEAT -> n.least == 0 or may_be_empty(n.kids[0])
+    _ -> true
+fn choice(body: Int, next: Int, greedy: Bool) -> State:
+  if greedy then State(kind: SPLIT, first: body, count: next) else State(kind: SPLIT, first: next, count: body)
+
+# The characters from `lo` to `hi` in UTF-8, as sequences of ranges of bytes
+fn sequences(lo: Int, hi: Int, out: inout [[Step]]):
+  return if lo > hi
+  # What is a surrogate has no UTF-8.
+  if lo < 0xe000 and hi >= 0xd800:
+    sequences(lo, 0xd7ff, &out)
+    sequences(0xe000, hi, &out)
+    return
+  for most in [0x7f, 0x7ff, 0xffff]:
+    if lo <= most and hi > most:
+      sequences(lo, most, &out)
+      sequences(most + 1, hi, &out)
+      return
+  if hi > 0x7f:
+    for k in 1..4:
+      let low = (1 << 6 * k) - 1
+      if lo >> 6 * k != hi >> 6 * k:
+        if lo & low != 0:
+          sequences(lo, lo | low, &out)
+          sequences((lo | low) + 1, hi, &out)
+          return
+        if hi & low != low:
+          sequences(lo, (hi >> 6 * k << 6 * k) - 1, &out)
+          sequences(hi >> 6 * k << 6 * k, hi, &out)
+          return
+  let a = syntax.utf8(lo)
+  let b = syntax.utf8(hi)
+  var s: [Step] = []
+  for i in 0..a.len():
+    s.push!(Step(lo: Int(a[i]), hi: Int(b[i]), to: 0))
+  out.push!(s)
+
+fn build(tree: syntax.Node, groups: Int, most: Int) -> Nfa | TooBig:
+  var b = Builder(most: most)
+  let end = b.nfa.add!(State(kind: MATCH))
+  let last = b.nfa.add!(State(kind: SAVE, first: end, count: 1))
+  let body = b.part!(tree, last)?
+  let start = b.nfa.add!(State(kind: SAVE, first: body, count: 0))
+  let loop = b.nfa.add!(State(kind: SPLIT, first: start))
+  b.nfa.states[loop].count = b.step!([Step(lo: 0, hi: 255, to: loop)])
+  var nfa = b.nfa
+  nfa.start = start
+  nfa.loop = loop
+  nfa.groups = groups
+  if nfa.unicode_words:
+    nfa.words = ranges.table("word") ?? []
+  # Each state has room for the places of all groups while `Matcher` runs.
+  return TooBig() if nfa.states.len() * groups > 1000000
+  nfa
+
+fn word_range(lo: Int, hi: Int) -> ranges.Range:
+  ranges.Range(lo: lo, hi: hi)
+
+# The same pattern for a search that begins at the end of a match and looks for its start
+fn build_back(tree: syntax.Node, most: Int) -> Nfa | TooBig:
+  var b = Builder(most: most, back: true)
+  let end = b.nfa.add!(State(kind: MATCH))
+  let start = b.part!(tree, end)?
+  var nfa = b.nfa
+  nfa.start = start
+  nfa.loop = start
+  nfa
+
+# ---- where a match ends or starts, with one table lookup for each byte. The table is made while searching, one entry when it is
+# first needed.
+
+# What an entry of the table says, besides the next state
+const UNKNOWN = -1
+const DEAD = -2
+const QUIT = -3  # only `groups` can decide here, because Unicode's words are more than bytes
+const MATCHED = -4  # a match ended before this byte. The next state is `MATCHED - entry`.
+
+# The byte before, or behind for a search that goes backwards
+const FIRST = 0
+const NEWLINE = 1
+const RETURN = 2
+const WORD = 3
+const OTHER = 4
+const FOREIGN = 5  # not ASCII
+const OPEN = 8  # is added in a state that is not followed up yet, see `settled`
+
+const NONE = -1
+const UNSURE = -2
+
+# Places in a text, all multiples of `apart`, and the states of the automaton from which no match ends behind them. A search that found
+# a match goes on for a longer one, and often in vain: for `.*;|a`, each `a` would take it through all of `aaaa`. Here it can stop where
+# another search was before.
+struct Dead:
+  apart: Int = 64  # a power of two
+  width: Int = 0  # one bit for each state, in so many numbers
+  rows: Map<Int, Int> = Map()
+  bits: [Int] = []
+  all: Bool = false  # there is a row for each place, from the end of the text on, and it says all
+  # Where this search went by. That counts only when it ends without another match.
+  at: [Int] = []
+  new: [Int] = []
+
+  # The first of the places that is not before `i`
+  fn next(self, i: Int) -> Int:
+    (i - 1 | self.apart - 1) + 1
+  # Whether no match can follow for any of `set`. If that is not known, they are noted.
+  fn has(self: inout Self, at: Int, set: [Int], states: Int) -> Bool:
+    self.width = states / 64 + 1
+    let row = if self.all then self.bits.len() - at / self.apart * self.width else self.rows.get(at) ?? -1
+    if row >= 0:
+      return true if set.all(s => self.bits[row + s / 64] >> (s & 63) & 1 != 0)
+    return false if self.all
+    let first = self.new.len()
+    self.at.push!(at)
+    for _ in 0..self.width:
+      self.new.push!(0)
+    for s in set:
+      self.new[first + s / 64] |= 1 << (s & 63)
+    false
+  fn forget(self: inout Self):
+    if self.at.len() > 0:
+      self.at.clear!()
+      self.new.clear!()
+  fn keep(self: inout Self):
+    for k in 0..self.at.len():
+      let at = self.at[k]
+      var row = self.rows.get(at) ?? -1
+      if row < 0:
+        row = self.bits.len()
+        self.rows.set!(at, row)
+        for _ in 0..self.width:
+          self.bits.push!(0)
+      for i in 0..self.width:
+        self.bits[row + i] |= self.new[k * self.width + i]
+    self.forget!()
+
+# Finds out everything about a text at once, from its end to its start. For patterns with so many states that asking for one after the
+# other takes too long, this keeps the time at text x pattern.
+fn all_dead(n: Nfa, text: Str) -> Dead:
+  let count = n.states.len()
+  var d = Dead(all: true, width: count / 64 + 1)
+  # Up to 32 MB
+  while text.len() / d.apart * d.width > 4000000:
+    d.apart *= 2
+  # What leads to a state: `-1 - s` for the state `s` that needs no byte for it, or a step
+  let none: [Int] = []
+  var from = n.states.map(_ => none)
+  var owner = n.steps.map(_ => 0)
+  for s in 0..count:
+    let x = n.states[s]
+    match x.kind:
+      STEP:
+        for k in x.first..x.first + x.count:
+          owner[k] = s
+          from[n.steps[k].to].push!(k)
+      SPLIT:
+        from[x.first].push!(-1 - s)
+        from[x.count].push!(-1 - s)
+      MATCH -> ()
+      _ -> from[x.first].push!(-1 - s)
+  var alive = n.states.map(_ => -1)  # the last place where a match can follow
+  var later: [Int] = []  # the states that are alive at the next place
+  var i = text.len()
+  while i > 0:
+    # The state 0 is the match.
+    var now = [0]
+    alive[0] = i
+    if i < text.len():
+      let c = Int(text[i])
+      for t in later:
+        for k in from[t]:
+          if k >= 0 and n.steps[k].lo <= c and c <= n.steps[k].hi and alive[owner[k]] != i:
+            alive[owner[k]] = i
+            now.push!(owner[k])
+    var k = 0
+    while k < now.len():
+      for e in from[now[k]]:
+        let s = -1 - e
+        if s >= 0 and alive[s] != i and (n.states[s].kind != PLACE or n.holds(n.states[s].count, text, i)):
+          alive[s] = i
+          now.push!(s)
+      k += 1
+    if i % d.apart == 0:
+      let row = d.bits.len()
+      for _ in 0..d.width:
+        d.bits.push!(-1)
+      for s in now:
+        d.bits[row + s / 64] ^= 1 << (s & 63)
+    later = now
+    i -= 1
+  d
+
+struct Dfa:
+  classes: [U8]  # of each byte. Bytes of a class do the same everywhere.
+  samples: [Int]  # one byte of each class, and -1 for the end of the text
+  width: Int
+  table: [I32] = []
+  sets: [[Int]] = []
+  before: [Int] = []
+  ids: Map<Str, Int> = Map()
+  starts: [Int] = [-1, -1, -1, -1, -1, -1]
+  seen: [Int]  # by state of the `Nfa`: the round in which it was added
+  round: Int = 0
+  foreign: Bool = false  # whether `follow` came to a place that depends on a character outside of ASCII
+  most: Int = 4000
+  held: Int = 0  # how many numbers are in `sets`
+  resets: Int = -1
+  back: Bool = false  # goes backwards, and looks for the longest match
+  remember: Bool = false  # for many searches in one text
+  dead: Dead = Dead()
+  stop: Int = -1  # the byte at which `find` gave up
+
+  fn new(n: Nfa, back: Bool) -> Dfa:
+    var edge: [Bool] = []
+    for _ in 0..257:
+      edge.push!(false)
+    for s in n.steps:
+      edge[s.lo] = true
+      edge[s.hi + 1] = true
+    if n.places:
+      for c in [10, 11, 13, 14, 48, 58, 65, 91, 95, 96, 97, 123, 128]:
+        edge[c] = true
+    var classes: [U8] = []
+    var samples = [0]
+    for c in 0..256:
+      if c > 0 and edge[c]:
+        samples.push!(c)
+      classes.push!(U8(samples.len() - 1))
+    samples.push!(-1)
+    var d = Dfa(classes: classes, samples: samples, width: samples.len(), seen: n.states.map(_ => 0), back: back)
+    d.reset!()
+    d
+
+  fn reset(self: inout Self):
+    self.table.clear!()
+    self.sets.clear!()
+    self.held = 0
+    self.resets += 1
+    self.before.clear!()
+    self.ids = Map()
+    for i in 0..6:
+      self.starts[i] = -1
+    # The state 0 is the one that leads nowhere.
+    let _ = self.state!([], OTHER)
+    for i in 0..self.width:
+      self.table[i] = I32(DEAD)
+
+  fn state(self: inout Self, set: [Int], before: Int) -> Int:
+    var key = [U8(before)]
+    for s in set:
+      key.push!(U8(s & 255))
+      key.push!(U8(s >> 8 & 255))
+      key.push!(U8(s >> 16))
+    let name = key.text()
+    let old = self.ids.get(name)
+    return old if old is Int
+    let id = self.sets.len()
+    self.held += set.len()
+    self.sets.push!(set)
+    self.before.push!(before)
+    for _ in 0..self.width:
+      self.table.push!(I32(UNKNOWN))
+    self.ids.set!(name, id)
+    id
+
+  # Adds what `from` leads to without a byte. Places stay in the list, or are decided now if `decide`.
+  fn follow(self: inout Self, n: Nfa, from: Int, out: inout [Int], decide: Bool, before: Int, next: Int):
+    var todo = [from]
+    while todo.len() > 0:
+      var s = todo.pop!() ?? 0
+      while self.seen[s] != self.round:
+        self.seen[s] = self.round
+        let x = n.states[s]
+        match x.kind:
+          SPLIT:
+            todo.push!(x.count)
+            s = x.first
+          SAVE:
+            s = x.first
+          PLACE:
+            if not decide:
+              out.push!(s)
+              break
+            if x.count >= syntax.WORD + syntax.UNICODE and (next > 127 or before == FOREIGN):
+              self.foreign = true
+            break if not (if self.back then holds_back(x.count, before, next) else holds(x.count, before, next))
+            s = x.first
+          _:
+            out.push!(s)
+            break
+
+  fn start(self: inout Self, n: Nfa, before: Int, anchored: Bool) -> Int:
+    return self.starts[before] if self.starts[before] >= 0
+    let id = self.settled!(n, [if anchored then n.start else n.loop], before)
+    self.starts[before] = id
+    id
+  # The state for `todo`, where a search is after the byte `before`. If a place comes next, the state is `todo` itself: what follows is
+  # looked up when the next byte is known, all in one go, because the order says which match comes first.
+  fn settled(self: inout Self, n: Nfa, todo: [Int], before: Int) -> Int:
+    var set: [Int] = []
+    self.round += 1
+    for s in todo:
+      self.follow!(n, s, &set, false, 0, 0)
+    if n.places and set.any(s => n.states[s].kind == PLACE):
+      return self.state!(todo, before + OPEN)
+    self.state!(set, OTHER)
+
+  # Finds out what one entry is.
+  fn entry(self: inout Self, n: Nfa, id: Int, class: Int) -> Int:
+    let next = self.samples[class]
+    let before = self.before[id]
+    var set = self.sets[id]
+    if before >= OPEN:
+      self.foreign = false
+      var decided: [Int] = []
+      self.round += 1
+      for s in set:
+        self.follow!(n, s, &decided, true, before - OPEN, next)
+      if self.foreign:
+        self.table[id * self.width + class] = I32(QUIT)
+        return QUIT
+      set = decided
+    var out: [Int] = []
+    var matched = false
+    self.round += 1
+    for s in set:
+      let x = n.states[s]
+      if x.kind == MATCH:
+        matched = true
+        break if not self.back
+        continue
+      for k in x.first..x.first + x.count:
+        let step = n.steps[k]
+        if step.lo <= next and next <= step.hi:
+          if self.seen[step.to] != self.round:
+            self.seen[step.to] = self.round
+            out.push!(step.to)
+          break
+    let to = if out.is_empty() then 0 else self.settled!(n, out, kind_of(next))
+    let v = if matched then MATCHED - to else if to == 0 then DEAD else to * self.width
+    self.table[id * self.width + class] = I32(v)
+    v
+
+  # A few states can be as large as many small ones.
+  fn is_full(self) -> Bool:
+    self.sets.len() > self.most or self.held > 1000000
+
+  # Where the first match from `from` on ends: the shortest one if `early`, and the one that `groups` would find otherwise. NONE if there
+  # is none, and UNSURE if only `groups` can tell: then `stop` says how far it is certain that nothing matched.
+  fn find(self: inout Self, n: Nfa, text: Str, from: Int, early: Bool, anchored: Bool) -> Int:
+    if self.is_full():
+      self.reset!()
+    let width = self.width
+    var s = self.start!(n, if from == 0 then FIRST else kind_of(Int(text[from - 1])), anchored) * width
+    var last = NONE
+    var asked = -1  # the last place for which it looked into `dead`
+    var i = from
+    let len = text.len()
+    if self.remember and self.resets > 0 and not self.dead.all:
+      self.dead = all_dead(n, text)
+    self.dead.forget!()
+    while true:
+      let stop = if self.remember and last >= 0 then min(len, if i == asked then i + self.dead.apart else self.dead.next(i)) else len
+      while i < stop:
+        let v = Int(self.table[s + Int(self.classes[Int(text[i])])])
+        break if v < 0
+        s = v
+        i += 1
+      if i == stop and i < len:
+        asked = i
+        let set = self.sets[s / width]
+        break if self.dead.has!(i, set, n.states.len())
+        continue
+      let class = if i < len then Int(self.classes[Int(text[i])]) else self.width - 1
+      var v = Int(self.table[s + class])
+      if v == UNKNOWN:
+        if self.is_full():
+          # Too many states: start again with an empty table, at the same place.
+          let id = s / self.width
+          let set = self.sets[id]
+          let before = self.before[id]
+          self.reset!()
+          s = self.state!(set, before) * width
+        v = self.entry!(n, s / self.width, class)
+      if v == QUIT:
+        self.stop = i
+        return UNSURE
+      if v <= MATCHED:
+        last = i
+        return i if early
+        self.dead.forget!()
+        v = (MATCHED - v) * self.width
+      break if v == 0 or v == DEAD or i >= len
+      s = v
+      i += 1
+    self.dead.keep!()
+    last
+
+  # Where the longest match that ends at `end` starts, but not before `least`. NONE and UNSURE are as for `find`.
+  fn find_back(self: inout Self, n: Nfa, text: Str, end: Int, least: Int) -> Int:
+    if self.is_full():
+      self.reset!()
+    var id = self.start!(n, if end == text.len() then FIRST else kind_of(Int(text[end])), true)
+    var last = NONE
+    var i = end
+    while true:
+      let class = if i > 0 then Int(self.classes[Int(text[i - 1])]) else self.width - 1
+      var v = Int(self.table[id * self.width + class])
+      if v == UNKNOWN:
+        if self.is_full():
+          let set = self.sets[id]
+          let before = self.before[id]
+          self.reset!()
+          id = self.state!(set, before)
+        v = self.entry!(n, id, class)
+      return UNSURE if v == QUIT
+      if v <= MATCHED:
+        last = i
+        v = (MATCHED - v) * self.width
+      break if v <= 0 or i <= least
+      id = v / self.width
+      i -= 1
+    last
+
+fn kind_of(c: Int) -> Int:
+  if c == 10 then NEWLINE else if c == 13 then RETURN else if c > 127 then FOREIGN else if is_word(c) then WORD else OTHER
+
+# Whether a place is between these two. `next` is a byte, or -1 at the end.
+fn holds(place: Int, before: Int, next: Int) -> Bool:
+  match place:
+    syntax.START -> before == FIRST
+    syntax.END -> next < 0
+    syntax.LINE_START -> before == FIRST or before == NEWLINE
+    syntax.LINE_END -> next < 0 or next == 10
+    syntax.CRLF_START -> before == FIRST or before == NEWLINE or before == RETURN and next != 10
+    syntax.CRLF_END -> next < 0 or next == 13 or next == 10 and before != RETURN
+    _ -> fits(if place >= syntax.WORD + syntax.UNICODE then place - syntax.UNICODE else place, before == WORD, next >= 0 and is_word(next))
+
+# The same for a search that goes backwards: `after` is what `before` is there, and `next` is the byte in front.
+fn holds_back(place: Int, after: Int, next: Int) -> Bool:
+  match place:
+    syntax.START -> next < 0
+    syntax.END -> after == FIRST
+    syntax.LINE_START -> next < 0 or next == 10
+    syntax.LINE_END -> after == FIRST or after == NEWLINE
+    syntax.CRLF_START -> next < 0 or next == 10 or next == 13 and after != NEWLINE
+    syntax.CRLF_END -> after == FIRST or after == RETURN or after == NEWLINE and next != 13
+    _ -> fits(if place >= syntax.WORD + syntax.UNICODE then place - syntax.UNICODE else place, next >= 0 and is_word(next), after == WORD)
+
+# ---- a match with all its groups. This follows every way through the automaton at once, which takes long but never blows up.
+
+# The threads at one position, the ones that come first in the pattern first. `slots` has `width` numbers for each state.
+struct Threads:
+  order: [Int] = []
+  place: [Int]  # of each state in `order`
+  slots: [Int]
+
+  fn new(states: Int, width: Int) -> Threads:
+    var place: [Int] = []
+    var slots: [Int] = []
+    for _ in 0..states:
+      place.push!(0)
+    for _ in 0..states * width:
+      slots.push!(-1)
+    Threads(place: place, slots: slots)
+  fn has(self, s: Int) -> Bool:
+    let p = self.place[s]
+    p < self.order.len() and self.order[p] == s
+  fn add(self: inout Self, s: Int):
+    self.place[s] = self.order.len()
+    self.order.push!(s)
+
+struct Matcher:
+  now: Threads
+  next: Threads
+  width: Int
+  slots: [Int] = []
+  remember: Bool = false  # as in `Dfa`
+  dead: Dead = Dead()
+  behind: Int = 0  # how many bytes it went on after matches
+  todo: [Int] = []  # states to visit, or pairs that put a slot back: its old value and then -1 - its number
+
+  fn new(n: Nfa) -> Matcher:
+    let width = n.groups * 2
+    Matcher(now: Threads.new(n.states.len(), width), next: Threads.new(n.states.len(), width), width: width)
+
+  # The slots of the first match from `from` on that ends at `end` or before: where each group starts and ends, or -1. Empty if there is
+  # no match.
+  fn find(self: inout Self, n: Nfa, text: Str, from: Int, end: Int, anchored: Bool) -> [Int]:
+    var found: [Int] = []
+    if self.remember and self.behind > 10000 and not self.dead.all:
+      self.dead = all_dead(n, text)
+    self.dead.forget!()
+    let width = self.width
+    self.now.order.clear!()
+    var i = from
+    while true:
+      if self.now.order.is_empty():
+        break if found.len() > 0 or anchored and i > from
+      if self.remember and found.len() > 0:
+        self.behind += 1
+        if i % self.dead.apart == 0:
+          let set = self.now.order
+          break if self.dead.has!(i, set, n.states.len())
+      if found.is_empty() and (not anchored or i == from):
+        self.slots.clear!()
+        for _ in 0..width:
+          self.slots.push!(-1)
+        self.follow!(n, text, i, n.start, false)
+      self.next.order.clear!()
+      for s in self.now.order:
+        let state = n.states[s]
+        if state.kind == MATCH:
+          found.clear!()
+          for k in 0..width:
+            found.push!(self.now.slots[s * width + k])
+          self.dead.forget!()
+          break
+        continue if state.kind != STEP or i >= end
+        let c = Int(text[i])
+        for k in state.first..state.first + state.count:
+          let step = n.steps[k]
+          if step.lo <= c and c <= step.hi:
+            self.slots.clear!()
+            for x in 0..width:
+              self.slots.push!(self.now.slots[s * width + x])
+            self.follow!(n, text, i + 1, step.to, true)
+            break
+      break if i >= end
+      let old = replace(&self.now, Threads(place: [], slots: []))
+      self.now = replace(&self.next, old)
+      i += 1
+    self.dead.keep!()
+    found
+
+  # Adds what can be reached from `start` without a byte, with the slots that are in `self.slots`.
+  fn follow(self: inout Self, n: Nfa, text: Str, i: Int, start: Int, later: Bool):
+    self.todo.clear!()
+    self.todo.push!(start)
+    while self.todo.len() > 0:
+      var s = self.todo.pop!() ?? 0
+      if s < 0:
+        self.slots[-1 - s] = self.todo.pop!() ?? -1
+        continue
+      while true:
+        break if if later then self.next.has(s) else self.now.has(s)
+        if later:
+          self.next.add!(s)
+        else:
+          self.now.add!(s)
+        let state = n.states[s]
+        match state.kind:
+          SPLIT:
+            self.todo.push!(state.count)
+            s = state.first
+          PLACE:
+            break if not n.holds(state.count, text, i)
+            s = state.first
+          SAVE:
+            if state.count < self.width:
+              self.todo.push!(self.slots[state.count])
+              self.todo.push!(-1 - state.count)
+              self.slots[state.count] = i
+            s = state.first
+          _:
+            for k in 0..self.width:
+              let x = self.slots[k]
+              if later:
+                self.next.slots[s * self.width + k] = x
+              else:
+                self.now.slots[s * self.width + k] = x
+            break

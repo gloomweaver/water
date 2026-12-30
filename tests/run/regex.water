@@ -1,0 +1,107 @@
+# std.regex: patterns in the source and from outside, and searches that must not take long
+import std.regex
+
+@re"(?<hour>\d\d):(?<minute>\d\d)( (?<zone>[A-Z]{3,4}))?"
+struct Time:
+  hour: Str
+  minute: Str
+  zone: Str?
+  source: Str = "a clock"
+  fn minutes(self) -> Int | ParseError:
+    self.hour.parse_int()? * 60 + self.minute.parse_int()?
+
+const WORDS = re!:
+  \w+  # a word
+  (?: - \w+ ){1,2}
+
+fn shown(m: regex.Match, groups: Int) -> Str:
+  var out = "{m.from}-{m.to}"
+  for k in 1..groups + 1:
+    out += "," + (m.group(k) ?? "~")
+  out
+# All matches with their groups, or the error
+fn found(pattern: Str, groups: Int, text: Str) -> Str:
+  let re = regex.compile(pattern) else(e):
+    return "{e.at}: {e.msg}"
+  let all = re.all(text)
+  assert re.matches(text) == (all.len() > 0)
+  assert re.find(text).has_value() == re.matches(text)
+  all.map(m => shown(m, groups)).join(" ")
+
+fn main(io: cap Stdio) -> () | regex.RegexError | ParseError:
+  io.print(str(re"b{2,3}".find("abbbbc")))
+  let t = Time.find("at 09:30 CET") else:
+    return
+  io.print("{t} {t.minutes()?}")
+  io.print(str(Time.all("01:02, 03:04 XYZ").map(x => x.zone ?? "none")))
+  io.print(str(Time.find("nine") is None))
+  io.print(str(WORDS.all("a b-c d-e-f-g").map(m => m.text)))
+  let link = re"\[(?<name>[^\]]+)\]\((?<to>[^)]+)\)".find("see [docs](/docs)") else:
+    return
+  io.print("{link.group("name")} {link.group("to")} {link.group(0)}")
+
+  io.print(re"\s+".replace(" a \t b\n", "$1"))
+  io.print(re"\w+".replace_with("one two", m => "<{m.text}>"))
+  io.print(str(re"\s*[,;]\s*".split("tea, milk ;sugar,")))
+  io.print(str(re"".split("héy")))
+  io.print(str(re",".split("")))
+  io.print(re"x*".replace("abxé", "-"))
+
+  # Of several ways, the first one counts.
+  for c in [
+    ["(sam)|(samwise)", "samwise sam"],
+    ["(a+?)(a*)", "aaa"],
+    ["(a*)*|b", "b"],
+    ["(a)|(b)|c", "abc"],
+    ["(?i)(straße|K)", "STRASSE Straße k \u{212a}"],
+    ["(?m)^(\\w*)$", "ab\n\ncd\r\nef"],
+    ["\\bé|(\\B.)", "é aé"],
+    ["\\w+(\\d)", "één2 a12"],
+    ["(?u)(\\w)\\w*", "één twee"],
+    ["(?u)\\b(\\w+)\\b", "aé é1-"],
+    ["(\\p{{Greek}}+)", "abc αβγ"],
+    ["([^\\p{{L}}\\s]+)", "a1 ü22"],
+    ["((\\B)\\W*?|\\s)+", "世-Kb"],
+    ["(?x) (a) \\  b # c", "a b"],
+    ["(?s)a(.)b", "a\nb a.b"],
+    ["[[:digit:]&&[^3-5]]+()", "123456"],
+    ["(?-u)\\xa9()", "é"],
+  ]:
+    io.print("{c[0]}: {found(c[0], if c[0].contains(")|(") then 2 else 1, c[1])}")
+
+  for p in ["(a", "a)", "*", "[a", "é(?=a)", "(a)\\1", "a{{3,2}}", "a{{,2}}", "\\p{{nothing}}", "(?<a>x)(?<a>y)", "((a{{1000}}){{1000}}){{1000}}", "((){{100000}}){{100000}}"]:
+    io.print("{p}: {found(p, 0, "")}")
+
+  let hard = "a.b*c[1]{{2}}$^|\\é-#"
+  assert regex.compile("^" + regex.escape(hard) + "$")?.matches(hard)
+  let wide = regex.Options(unicode: true, ignore_case: true).compile("^é\\w$")?
+  io.print(str(wide.matches("ÉÉ"), re"^É\w$".matches("ÉÉ")))
+
+  # Longer than what is searched one byte after the other, and with matches at the end
+  let long = "-".repeat(1000) + "zebra7 zebra" + "-".repeat(1000) + "zebra42"
+  io.print(str(re"zebra\d+".all(long).map(m => m.from)))
+  io.print(str(re"zebra".all(long).len(), re"(z)\w+(\d)".all(long).len(), re"\w+7".find(long)))
+
+  # Each of these goes far behind a match before it knows that there is no longer one. Without care, the time would grow with the square of
+  # the text, or worse.
+  let many = "A".repeat(30000)
+  for p in [".*;|A", "(.*;)|(A)", "\\b.*;|A", "(?u)\\b.*;|A", "(?u)\\w*;|A", "(A*)*;|A", "(?:A{{1,50}}){{1,50}};|A"]:
+    io.print("{p}: {regex.compile(p)?.all(many).len()}")
+  io.print(str(regex.compile("(?u)\\b.*;|A")?.all(many + "é").len()))
+  io.print(str(regex.compile("(a|b)*a(a|b){{14}}")?.find("ab".repeat(20))))
+
+  # Nested as deeply as a pattern may be, on the small stack of a task
+  with scope: Scope = Scope.default()
+  let done = Chan.new<Str>(1)
+  for p in [
+    "(".repeat(249) + "a" + ")".repeat(249),
+    "[".repeat(249) + "a" + "]".repeat(249),
+    "(?:b|".repeat(249) + "a" + ")".repeat(249),
+    "(".repeat(120) + "a" + "*)".repeat(120),
+    "a" + "*".repeat(250),
+    "(".repeat(100000),
+    "a" + "*".repeat(100000),
+    "(".repeat(200) + "a" + "*)*".repeat(200),
+  ]:
+    scope.spawn(() => done.send(found(p, 0, "aab")).expect("open"))
+    io.print(done.recv().expect("a result"))

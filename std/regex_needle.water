@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: MIT-0
+
+# For `std.regex`: texts that every match has to contain, and a quick search for one of them. A text is a list of units, one for each byte.
+import std.regex_syntax as syntax
+
+# A unit is the byte that fits, plus FOLD where either case fits, plus WIDE for each byte after it that fits, too.
+const FOLD = 256
+const WIDE = 512
+
+# How often each of the most common bytes is in text and code. The others are rare.
+const COMMON = " etaoinsrhldcumfpgwybv_.,()\"k-;:=/'0x1*{{}}2>#S\n<jTAIECqz[]R3P4NDLM5OF6BU8G79H+W&|!VK@Y$X%J?Q^Z\\~`\t"
+fn commonness(b: Int) -> Int:
+  for i in 0..COMMON.len():
+    return 200000 / ((i + 8) * (i + 8)) if Int(COMMON[i]) == b
+  if b == 0 then 1000 else if b > 127 then 60 else 5
+
+fn low(b: Int) -> Int:
+  b & 255
+fn weight(b: Int) -> Int:
+  let c = low(b)
+  var sum = commonness(c)
+  for k in 1..b / WIDE + 1:
+    sum += commonness(c + k)
+  if b & FOLD != 0 then sum + commonness(c - 32) else sum
+
+struct Needle:
+  bytes: [Int]
+  word: Str  # the same as a text, if each unit is only a byte
+  padded: Str  # with zeros at the end, so that there are always 16 bytes
+  mask: Int  # one bit for each byte of a word up to 16 bytes
+  a: Int  # the two places to look at first
+  b: Int
+  c: Int  # and one more to look at before the rest
+  rare: Bool  # whether the first byte alone says much
+
+  fn new(bytes: [Int]) -> Needle:
+    var a = 0
+    for i in 1..bytes.len():
+      if weight(bytes[i]) < weight(bytes[a]):
+        a = i
+    var b = a
+    var least = 0
+    for i in 0..bytes.len():
+      # Neighbours often come together: where there is a `k`, a `c` before it says little.
+      let w = weight(bytes[i]) * (if i - a == 1 or a - i == 1 then 4 else 1)
+      if i != a and (b == a or w < least):
+        b = i
+        least = w
+    var c = a
+    for i in 0..bytes.len():
+      if i != a and i != b and (c == a or weight(bytes[i]) < weight(bytes[c])):
+        c = i
+    let plain = bytes.all(b => b < FOLD)
+    let word = if plain then bytes.map(b => syntax.byte(b)).join("") else ""
+    Needle(bytes: bytes, word: word, padded: word + "\0".repeat(16), mask: (1 << min(16, word.len())) - 1, a: a, b: b, c: c, rare: bytes[a] < WIDE and weight(bytes[a]) <= 120)
+
+  fn at(self, text: Str, i: Int) -> Bool:
+    for k in 0..self.bytes.len():
+      let b = self.bytes[k]
+      return false if (Int(text[i + k]) | b >> 3 & 32) - low(b) & 255 > b >> 9
+    true
+
+  # `find` for a plain word
+  fn find_word(self, text: Str, from: Int) -> Int:
+    let last = text.len() - self.word.len()  # the last place where it can start
+    let n = last + 1 - from
+    return -1 if n <= 0
+    return self.slowly(text, from) if last < 63
+    # What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
+    let ta = text[from + self.a..from + self.a + n]
+    let tb = text[from + self.b..from + self.b + n]
+    let want_a = Simd.splat<U8, 16>(self.word[self.a])
+    let want_b = Simd.splat<U8, 16>(self.word[self.b])
+    var k = 0
+    var tries = 0
+    while k + 64 <= n:
+      # The rarer byte alone is enough while it really is rare.
+      if self.rare and k > 0 and tries <= k / 768:
+        tries += 1
+        while k + 128 <= n and not one(ta[k..k + 128], want_a):
+          k += 128
+      let stop = if self.rare and tries <= k / 768 then min(n, k + (if k > 0 then 128 else 256)) else n
+      let pa = ta[k..stop]
+      let pb = tb[k..stop]
+      var j = 0
+      while j + 64 <= pa.len():
+        if pairs(pa[j..j + 64], pb[j..j + 64], want_a, want_b):
+          let p = self.in_block(text, from + k + j, want_a, want_b)
+          return p if p >= 0
+        j += 64
+      break if j == 0
+      k += j
+    return -1 if k == n
+    # The last places, together with some before them that were looked at already or do not count
+    let p = self.in_block(text, last - 63, want_a, want_b)
+    if p < 0 then -1 else self.slowly(text, max(p, from + k))
+
+  # Where it starts among the 64 places from `i` on, or -1
+  fn in_block(self, text: Str, i: Int, want_a: Simd<U8, 16>, want_b: Simd<U8, 16>) -> Int:
+    let ta = text[i + self.a..i + self.a + 64]
+    let tb = text[i + self.b..i + self.b + 64]
+    # One bit for each place where both bytes fit
+    var bits = both(ta, tb, 0, want_a, want_b) | both(ta, tb, 16, want_a, want_b) << 16 | both(ta, tb, 32, want_a, want_b) << 32 | both(ta, tb, 48, want_a, want_b) << 48
+    while bits != 0:
+      let p = i + bits.trailing_zeros()
+      return p if self.is_at(text, p)
+      bits &= bits -% 1
+    -1
+  # Whether the word is at this place
+  fn is_at(self, text: Str, p: Int) -> Bool:
+    if self.word.len() <= 16 and p + 16 <= text.len():
+      return Simd.load<U8, 16>(text, at: p).eq(Simd.load<U8, 16>(self.padded, at: 0)).bits() & self.mask == self.mask
+    text[p..p + self.word.len()] == self.word
+  # One place after the other
+  fn slowly(self, text: Str, from: Int) -> Int:
+    for i in from..text.len() - self.bytes.len() + 1:
+      return i if self.at(text, i)
+    -1
+
+  # Where it is first, from `from` on, or -1
+  fn find(self, text: Str, from: Int) -> Int:
+    return self.find_word(text, from) if self.word != ""
+    let x = self.bytes[self.a]
+    let y = self.bytes[self.b]
+    let z = self.bytes[self.c]
+    let want_a = Simd.splat<U8, 16>(U8(low(x)))
+    let want_b = Simd.splat<U8, 16>(U8(low(y)))
+    let want_c = Simd.splat<U8, 16>(U8(low(z)))
+    let fold_a = Simd.splat<U8, 16>(U8(x >> 3 & 32))
+    let fold_b = Simd.splat<U8, 16>(U8(y >> 3 & 32))
+    let fold_c = Simd.splat<U8, 16>(U8(z >> 3 & 32))
+    let wide_a = Simd.splat<U8, 16>(U8(x >> 9))
+    let wide_b = Simd.splat<U8, 16>(U8(y >> 9))
+    let wide_c = Simd.splat<U8, 16>(U8(z >> 9))
+    let last = text.len() - self.bytes.len()  # the last place where it can start
+    let narrow = x < WIDE and y < WIDE
+    var i = from
+    var tries = 0
+    while i + 15 <= last:
+      # What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
+      let n = last + 1 - i
+      let ta = text[i + self.a..i + self.a + n]
+      let tb = text[i + self.b..i + self.b + n]
+      let tc = text[i + self.c..i + self.c + n]
+      var k = 0
+      # More at once, as long as nothing is there. The rarer byte alone is enough while it really is rare.
+      if self.rare and i > from and tries <= (i - from) / 768:
+        tries += 1
+        if x < FOLD:
+          while k + 128 <= n and not one(ta[k..k + 128], want_a):
+            k += 128
+        else:
+          while k + 128 <= n and not one_fold(ta[k..k + 128], want_a, fold_a):
+            k += 128
+      let stop = if self.rare and tries <= (i + k - from) / 768 then min(n, k + (if i > from then 128 else 256)) else n
+      let pa = ta[k..stop]
+      let pb = tb[k..stop]
+      var j = 0
+      if narrow:
+        while j + 64 <= pa.len() and not fold_pairs(pa[j..j + 64], pb[j..j + 64], want_a, want_b, fold_a, fold_b):
+          j += 64
+      else:
+        while j + 64 <= pa.len() and not wide_pairs(pa[j..j + 64], pb[j..j + 64], want_a, want_b, fold_a, fold_b, wide_a, wide_b):
+          j += 64
+      k += j
+      if stop < n and k + 64 > stop:
+        i += k
+        continue
+      let end = min(n, k + 64)
+      while k + 16 <= end:
+        let m = ((Simd.load<U8, 16>(ta, at: k) | fold_a) - want_a).le(wide_a) & ((Simd.load<U8, 16>(tb, at: k) | fold_b) - want_b).le(wide_b)
+        if m.any():
+          var bits = (m & ((Simd.load<U8, 16>(tc, at: k) | fold_c) - want_c).le(wide_c)).bits()
+          while bits != 0:
+            let p = i + k + bits.trailing_zeros()
+            return p if self.at(text, p)
+            bits &= bits -% 1
+        k += 16
+      i += k
+    while i <= last:
+      return i if self.at(text, i)
+      i += 1
+    -1
+
+# One bit for each of 16 places where both bytes are
+fn both(x: Str, y: Str, at: Int, a: Simd<U8, 16>, b: Simd<U8, 16>) -> Int:
+  (Simd.load<U8, 16>(x, at: at).eq(a) & Simd.load<U8, 16>(y, at: at).eq(b)).bits()
+# Whether a byte is somewhere in 128 bytes
+fn one(x: Str, a: Simd<U8, 16>) -> Bool:
+  let k = Simd.load<U8, 16>(x, at: 0).eq(a) | Simd.load<U8, 16>(x, at: 16).eq(a)
+  let l = Simd.load<U8, 16>(x, at: 32).eq(a) | Simd.load<U8, 16>(x, at: 48).eq(a)
+  let m = Simd.load<U8, 16>(x, at: 64).eq(a) | Simd.load<U8, 16>(x, at: 80).eq(a)
+  let n = Simd.load<U8, 16>(x, at: 96).eq(a) | Simd.load<U8, 16>(x, at: 112).eq(a)
+  (k | l | m | n).any()
+fn one_fold(x: Str, a: Simd<U8, 16>, f: Simd<U8, 16>) -> Bool:
+  let k = (Simd.load<U8, 16>(x, at: 0) | f).eq(a) | (Simd.load<U8, 16>(x, at: 16) | f).eq(a)
+  let l = (Simd.load<U8, 16>(x, at: 32) | f).eq(a) | (Simd.load<U8, 16>(x, at: 48) | f).eq(a)
+  let m = (Simd.load<U8, 16>(x, at: 64) | f).eq(a) | (Simd.load<U8, 16>(x, at: 80) | f).eq(a)
+  let n = (Simd.load<U8, 16>(x, at: 96) | f).eq(a) | (Simd.load<U8, 16>(x, at: 112) | f).eq(a)
+  (k | l | m | n).any()
+# Whether both bytes are at the same place somewhere in 64 bytes each
+fn pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>) -> Bool:
+  let m = Simd.load<U8, 16>(x, at: 0).eq(a) & Simd.load<U8, 16>(y, at: 0).eq(b) | Simd.load<U8, 16>(x, at: 16).eq(a) & Simd.load<U8, 16>(y, at: 16).eq(b)
+  let n = Simd.load<U8, 16>(x, at: 32).eq(a) & Simd.load<U8, 16>(y, at: 32).eq(b) | Simd.load<U8, 16>(x, at: 48).eq(a) & Simd.load<U8, 16>(y, at: 48).eq(b)
+  (m | n).any()
+# In both cases
+fn fold_pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>, f: Simd<U8, 16>, g: Simd<U8, 16>) -> Bool:
+  let m = (Simd.load<U8, 16>(x, at: 0) | f).eq(a) & (Simd.load<U8, 16>(y, at: 0) | g).eq(b) | (Simd.load<U8, 16>(x, at: 16) | f).eq(a) & (Simd.load<U8, 16>(y, at: 16) | g).eq(b)
+  let n = (Simd.load<U8, 16>(x, at: 32) | f).eq(a) & (Simd.load<U8, 16>(y, at: 32) | g).eq(b) | (Simd.load<U8, 16>(x, at: 48) | f).eq(a) & (Simd.load<U8, 16>(y, at: 48) | g).eq(b)
+  (m | n).any()
+# The same for ranges of bytes
+fn wide_pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>, f: Simd<U8, 16>, g: Simd<U8, 16>, v: Simd<U8, 16>, w: Simd<U8, 16>) -> Bool:
+  let k = ((Simd.load<U8, 16>(x, at: 0) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 0) | g) - b).le(w)
+  let l = ((Simd.load<U8, 16>(x, at: 16) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 16) | g) - b).le(w)
+  let m = ((Simd.load<U8, 16>(x, at: 32) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 32) | g) - b).le(w)
+  let n = ((Simd.load<U8, 16>(x, at: 48) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 48) | g) - b).le(w)
+  (k | l | m | n).any()
+
+# ---- from the tree
+
+# The bytes of something that is always the same, apart from its case. Empty if it is not.
+fn fixed(n: syntax.Node) -> [Int]:
+  match n.kind:
+    syntax.TEXT -> bytes_of(n.text)
+    syntax.SET:
+      let s = n.set
+      return bytes_of(if n.bytes then syntax.byte(s[0].lo) else syntax.utf8(s[0].lo)) if s.len() == 1 and s[0].lo == s[0].hi
+      return [s[0].lo + (s[0].hi - s[0].lo) * WIDE] if s.len() == 1 and s[0].hi < 128
+      let pair = s.len() == 2 and s[0].lo == s[0].hi and s[1].lo == s[1].hi and s[0].lo + 32 == s[1].lo and s[1].lo < 128
+      if pair and s[0].lo & 32 == 0 then [s[1].lo + FOLD] else []
+    syntax.GROUP -> fixed(n.kids[0])
+    syntax.ALL:
+      var out: [Int] = []
+      for k in n.kids:
+        let f = fixed(k)
+        return [] if f.is_empty()
+        for b in f:
+          out.push!(b)
+      out
+    _ -> []
+fn bytes_of(s: Str) -> [Int]:
+  var out: [Int] = []
+  for i in 0..s.len():
+    out.push!(Int(s[i]))
+  out
+
+# How often a search for one of these stops for nothing: the lower, the better
+fn cost(all: [[Int]]) -> Int:
+  var sum = 0
+  for one in all:
+    let n = Needle.new(one)
+    sum += weight(one[n.a]) * (if n.a == n.b then 10000 else min(weight(one[n.b]), 10000)) / 1000 + 1000 / one.len()
+  sum
+
+# Texts of which every match contains at least one. Empty if there are none.
+fn required(n: syntax.Node) -> [[Int]]:
+  match n.kind:
+    syntax.TEXT | syntax.SET:
+      let f = fixed(n)
+      if f.is_empty() then [] else [f]
+    syntax.GROUP -> required(n.kids[0])
+    syntax.REPEAT -> if n.least > 0 then required(n.kids[0]) else []
+    syntax.ANY:
+      var out: [[Int]] = []
+      for k in n.kids:
+        let r = required(k)
+        return [] if r.is_empty() or out.len() + r.len() > 64
+        for x in r:
+          out.push!(x)
+      out
+    syntax.ALL:
+      var best: [[Int]] = []
+      var run: [Int] = []
+      for i in 0..n.kids.len() + 1:
+        # Of something that repeats, the first one belongs to what is before it, and the last one to what follows.
+        let again = i < n.kids.len() and n.kids[i].kind == syntax.REPEAT and n.kids[i].least > 0
+        let f: [Int] = if again then fixed(n.kids[i].kids[0]) else if i < n.kids.len() then fixed(n.kids[i]) else []
+        for b in f:
+          run.push!(b)
+        continue if not f.is_empty() and not again
+        if run.len() > 0:
+          best = better(best, [run])
+          run.clear!()
+        for b in f:
+          run.push!(b)
+        if i < n.kids.len():
+          best = better(best, required(n.kids[i]))
+      best
+    _ -> []
+fn better(a: [[Int]], b: [[Int]]) -> [[Int]]:
+  if a.is_empty() or b.len() > 0 and cost(b) < cost(a) then b else a

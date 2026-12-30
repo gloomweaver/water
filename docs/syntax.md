@@ -129,7 +129,7 @@ let rows = db.query(sql"select * from users where id = {id}")
 
 ```
 
-* **Raw means raw:** Backslashes, quotes and `#` are plain text. Only `{`, `{{`, `}` and `}}` are special.
+* **Raw means raw:** Backslashes, quotes and `#` are plain text. Only `{`, `{{`, `}` and `}}` are special. `{2,3}` and `{2,}`, with nothing but digits and a comma, stand for themselves, so a pattern of `std.regex` needs no doubled braces for them.
 * **Indentation:** The smallest indentation of the block's text lines is removed from each line; lines that begin inside a hole do not count. Blank lines stay as empty lines, except at the end. Every line ends with `\n`.
 * **Holes** in a raw block may span lines and hold `Block`s, so `if` and `for` fit, and so does another raw block. After a `Block`, a line that starts with `else` goes on in the same hole, as a `Group` of its own like in a `Block`. The word must stand in the hole itself, not in brackets inside it:
 ```water
@@ -214,7 +214,7 @@ capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
 macro     = 'macro' NAME '(' {NAME} ['..' NAME] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
-attribute = '@' NAME ['(' {any} ')']
+attribute = '@' NAME ['(' {any} ')' | text]
 test      = 'test' STRING ['(' {param} ')'] BLOCK(stmt)
 path      = NAME {'.' NAME}
 
@@ -678,7 +678,7 @@ In block form, the last macro parameter receives the `Block`. For the remaining 
 
 #### Attributes
 
-`@name` or `@name(args)` on a line before an item hands that item to a macro, which returns what takes its place:
+`@name`, `@name(args)` or `@name"raw text"` on a line before an item hands that item to a macro, which returns what takes its place:
 
 ```water
 @json(rename: "camel")
@@ -692,7 +692,7 @@ macro json(options, item):
 
 ```
 
-* **Arguments:** The attribute's arguments, then the item's `Group`. The macro returns one item or several.
+* **Arguments:** The attribute's arguments, or its raw text as one, then the item's `Group`. The macro returns one item or several.
 * **Order:** From top to bottom, as outer macros run before inner ones. The next attribute gets the first item that the one above returned. `[choice]`
 * **Members:** Attributes also stand before fields and functions in a struct. The struct's own attributes run first and see them in the tree, so `json` can read `@skip` and take it out. Those that remain are then macro calls that get the member and return members.
 * **Generated methods** go into the struct: the macro returns the struct with one more `fn` in its `Block`. A method that a quote adds belongs to the struct under its plain name, because member names have no scope.

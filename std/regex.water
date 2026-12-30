@@ -1,0 +1,688 @@
+# SPDX-License-Identifier: MIT-0
+
+# Regular expressions, whose search takes no longer than text x pattern:
+#
+#   let year = re"\b\d{4}\b".find(text)?.text       a pattern that is checked while the program is compiled
+#   let re = regex.compile(pattern)?                one from outside
+#
+#   re.matches(text)                 whether there is a match somewhere in the text
+#   re.find(text)                    the first one, as a `Match`, or None
+#   re.all(text)                     a list of all, from left to right
+#   re.replace(text, " ")            the text with something else in place of each match
+#   re.replace_with(text, m => m.text.upper())
+#   re.split(text)                   the parts between them
+#
+# Above a struct, a pattern fills the fields, and adds `find` and `all`:
+#
+#   @re"(?<hour>\d\d):(?<minute>\d\d)"
+#   struct Time:
+#     hour: Str
+#     minute: Str
+#
+#   for t in Time.all(text): ...
+#
+# How a search goes: `regex_syntax` reads a pattern into a tree, and `regex_engine` makes two automata of it. The first finds where a match
+# ends, and the second goes back from there to its start. Mostly their tables are small, and made before the program runs.
+# If not, they are made while searching. Groups are looked for only inside of a match.
+
+import std.regex_engine as engine
+import std.regex_needle as needle
+import std.regex_syntax as syntax
+
+# `at` counts the characters of the pattern before the mistake.
+error RegexError:
+  msg: Str
+  at: Int
+
+struct Match:
+  text: Str
+  from: Int  # where it is in the text that was searched
+  to: Int
+  private slots: [Int] = []
+  private names: Str = ""
+
+  # What a group matched, by its name or its number, or None if the match does without it. 0 is the whole match.
+  # A group that the pattern does not have stops the program.
+  fn group(self, which: Str | Int) -> Str?:
+    let k = match which:
+      n: Int -> n
+      s: Str -> number(self.names, s).expect("the pattern has a group `{s}`")
+    return self.text if k == 0
+    let from = self.slots[k * 2]
+    return None if from < 0
+    self.text[from - self.from..self.slots[k * 2 + 1] - self.from]
+
+# The number of a group. Each name in `names` ends with a new line, and stands for the groups from 1 on.
+fn number(names: Str, name: Str) -> Int?:
+  var k = 1
+  var from = 0
+  for i in 0..names.len():
+    if names[i] == 10:
+      return k if i > from and names[from..i] == name
+      from = i + 1
+      k += 1
+  None
+
+# `code` is what `compile` makes, see `write`.
+struct Regex:
+  code: Str
+
+  fn matches(self, text: Str) -> Bool:
+    let p = plan(self.code, false, text.len())
+    var w = Work()
+    p.any(self.code, &w, text)
+
+  fn find(self, text: Str) -> Match?:
+    let p = plan(self.code, true, text.len())
+    var w = Work()
+    return None if not p.next(self.code, &w, text, 0)
+    p.found(self.code, w, text)
+
+  # A match that is empty and stands right behind another one does not count.
+  fn all(self, text: Str) -> [Match]:
+    let p = plan(self.code, true, text.len())
+    var w = Work(remember: true)
+    var out: [Match] = []
+    var at = 0
+    while p.following(self.code, &w, text, &at):
+      out.push!(p.found(self.code, w, text))
+    out
+
+  # `new` is plain text.
+  fn replace(self, text: Str, new: Str) -> Str:
+    let p = plan(self.code, false, text.len())
+    var w = Work(remember: true)
+    var out = ""
+    var at = 0
+    var done = 0
+    while p.following(self.code, &w, text, &at):
+      out += text[done..w.from]
+      out += new
+      done = w.to
+    out += text[done..text.len()]
+    out
+
+  fn replace_with(self, text: Str, new: fn(Match) -> Str) -> Str:
+    let p = plan(self.code, true, text.len())
+    var w = Work(remember: true)
+    var out = ""
+    var at = 0
+    var done = 0
+    while p.following(self.code, &w, text, &at):
+      out += text[done..w.from]
+      done = w.to
+      out += new(p.found(self.code, w, text))
+    out += text[done..text.len()]
+    out
+
+  # A pattern that also matches nothing splits between characters, but not before the first and after the last one.
+  fn split(self, text: Str) -> [Str]:
+    let p = plan(self.code, false, text.len())
+    var w = Work(remember: true)
+    var out: [Str] = []
+    var at = 0
+    var done = 0
+    var last = -1
+    while p.following(self.code, &w, text, &at):
+      if w.to > 0:
+        out.push!(text[done..w.from])
+      done = w.to
+      last = w.from
+    if last != text.len() or last == 0:
+      out.push!(text[done..text.len()])
+    out
+
+struct Options:
+  unicode: Bool = false  # `\\w`, `\\d`, `\\s` and `\\b` mean all of Unicode, and not only ASCII. In a pattern: `(?u)`
+  ignore_case: Bool = false  # in a pattern: `(?i)`
+
+  fn compile(self, pattern: Str) -> Regex | RegexError:
+    built(read(pattern, syntax.Flags(wide: self.unicode, case: self.ignore_case))?)
+
+fn compile(pattern: Str) -> Regex | RegexError:
+  Options().compile(pattern)
+
+# A pattern that matches exactly this text
+fn escape(text: Str) -> Str:
+  var out = ""
+  for i in 0..text.len():
+    let c = text[i]
+    if syntax.is_mark(Int(c)) and c != 95:
+      out += "\\"
+    out += text[i..i + 1]
+  out
+
+# ------------------------------------------------------------- from a pattern to `code`
+
+fn read(pattern: Str, flags: syntax.Flags) -> syntax.Pattern | RegexError:
+  syntax.read(pattern, flags) else(e):
+    return RegexError(msg: e.msg, at: e.at)
+
+const STATES = 20000  # of an automaton, at most
+const TABLED = 1000  # the most for which a table is tried
+const ENTRIES = 8192  # of a table, at most. They have to stay below `HIT`.
+
+fn built(p: syntax.Pattern) -> Regex | RegexError:
+  let code = write(p) else:
+    return RegexError(msg: "the pattern is too large", at: 0)
+  Regex(code: code)
+
+const EXACT = 1  # the needle is the whole pattern
+const LEADS = 2  # each match begins with the needle
+const ODD = 4  # it may match nothing between the bytes of a character
+const HEADER = 28  # numbers at the start
+
+# In a table, an entry is 0 if no match can follow, and else where the next state's row begins, plus HIT if a match ends (or starts)
+# before this byte.
+const HIT = 0x8000
+
+fn write(p: syntax.Pattern) -> Str | engine.TooBig:
+  let n = engine.build(p.tree, p.names.len(), STATES)?
+  # Without this one, `Matcher` looks for the start, which is slower.
+  let back = engine.build_back(p.tree, STATES) ?? engine.Nfa()
+  let small = n.states.len() <= TABLED and back.states.len() <= TABLED and back.states.len() > 0 and not n.unicode_words
+  let ahead = if small then table(n, false) else None
+  let behind = if ahead is engine.Dfa then table(back, true) else None
+  let need = needle.required(p.tree)
+  let only: [Int] = if need.len() == 1 then need[0] else []
+  let lead = leading(p.tree)
+  var flags = 0
+  if p.names.len() == 1 and only.len() > 0 and needle.fixed(p.tree) == only:
+    flags |= EXACT
+  if only.len() > 0 and lead.len() >= only.len() and lead[0..only.len()] == only:
+    flags |= LEADS
+  if n.places and engine.may_be_empty(p.tree):
+    flags |= ODD
+  var names = ""
+  for k in 1..p.names.len():
+    names += p.names[k] + "\n"
+
+  var head = [p.names.len(), flags, names.len(), only.len()]
+  var out: [U8] = []
+  for x in only:
+    put(&out, x, 4)
+  if ahead is engine.Dfa and behind is engine.Dfa:
+    for d in [ahead, behind]:
+      head.push!(d.width)
+      head.push!(d.table.len())
+      for s in d.starts:
+        head.push!(s * d.width)
+      for c in d.classes:
+        out.push!(c)
+      for x in d.table:
+        let v = Int(x)
+        put(&out, if v == engine.DEAD then 0 else if v <= engine.MATCHED then HIT + (engine.MATCHED - v) * d.width else v, 2)
+    # Only groups need the automaton now.
+    if p.names.len() > 1:
+      put_nfa(&out, &head, n)
+  else:
+    for _ in 0..16:
+      head.push!(0)
+    put_nfa(&out, &head, n)
+    put_nfa(&out, &head, back)
+    for r in n.words:
+      put(&out, r.lo, 4)
+      put(&out, r.hi, 4)
+  while head.len() < HEADER - 1:
+    head.push!(0)
+  head.push!(n.words.len())
+  var start: [U8] = []
+  for x in head:
+    put(&start, x, 4)
+  start.text() + names + out.text()
+
+# The whole table, or None if it is too large
+fn table(n: engine.Nfa, back: Bool) -> engine.Dfa?:
+  var d = engine.Dfa.new(n, back)
+  for before in 0..6:
+    let _ = d.start!(n, before, back)
+  var i = 0
+  while i < d.sets.len():
+    return None if d.sets.len() * d.width > ENTRIES
+    for class in 0..d.width:
+      if Int(d.table[i * d.width + class]) == engine.UNKNOWN:
+        let _ = d.entry!(n, i, class)
+    i += 1
+  d
+
+# The bytes that each match begins with, as a needle has them
+fn leading(n: syntax.Node) -> [Int]:
+  return leading(n.kids[0]) if n.kind == syntax.GROUP
+  return needle.fixed(n) if n.kind != syntax.ALL
+  var out: [Int] = []
+  for k in n.kids:
+    let f = needle.fixed(k)
+    break if f.is_empty()
+    for b in f:
+      out.push!(b)
+  out
+
+fn put(out: inout [U8], n: Int, bytes: Int):
+  for k in 0..bytes:
+    out.push!(U8(n >> 8 * k & 255))
+fn put_nfa(out: inout [U8], head: inout [Int], n: engine.Nfa):
+  head.push!(n.states.len())
+  head.push!(n.steps.len())
+  head.push!(n.start)
+  if head.len() < 24:
+    head.push!(n.loop)
+  for s in n.states:
+    put(&out, s.kind, 1)
+    put(&out, s.first, 2)
+    put(&out, s.count, 2)
+  for s in n.steps:
+    put(&out, s.lo, 1)
+    put(&out, s.hi, 1)
+    put(&out, s.to, 2)
+
+# ------------------------------------------------------------- searching
+
+fn get2(s: Str, at: Int) -> Int:
+  Int(s[at]) | Int(s[at + 1]) << 8
+fn get4(s: Str, at: Int) -> Int:
+  get2(s, at) | get2(s, at + 2) << 16
+
+# A table and its classes, as places in `code`
+struct Table:
+  width: Int
+  size: Int
+  starts: Int  # in the header
+  classes: Int
+
+fn table_at(code: Str, head: Int, classes: Int) -> Table:
+  Table(width: get4(code, head * 4), size: get4(code, head * 4 + 4), starts: head * 4 + 8, classes: classes)
+
+# What `code` says, as far as this search needs it
+struct Plan:
+  groups: Int
+  flags: Int
+  names: Int  # how long they are
+  ahead: Table
+  behind: Table
+  needle: [needle.Needle] = []  # one or none
+  states: Int = 0  # of the automaton for groups, which begins at `at`, if there are tables
+  at: Int = 0
+  nfa: engine.Nfa = engine.Nfa()
+  back: engine.Nfa = engine.Nfa()
+
+  # The next match from `at` on, but no empty one right behind the last. Moves `at` behind it.
+  fn following(self, code: Str, w: inout Work, text: Str, at: inout Int) -> Bool:
+    while at <= text.len():
+      let last = w.to
+      return false if not self.next(code, &w, text, at)
+      at = if w.to > w.from then w.to else after(text, w.to)
+      return true if w.to > w.from or w.from != last
+      w.to = -1
+    false
+
+  # Puts the first match from `from` on into `w`.
+  fn next(self, code: Str, w: inout Work, text: Str, from: Int) -> Bool:
+    var at = from
+    while at <= text.len() and self.one(code, &w, text, at):
+      let inside = self.flags & ODD != 0 and w.from == w.to and w.from < text.len() and text[w.from] & 0xc0 == 0x80
+      return true if not inside
+      at = w.from + 1
+    false
+  fn one(self, code: Str, w: inout Work, text: Str, start: Int) -> Bool:
+    var from = start
+    if self.needle.len() > 0:
+      return false if not self.has_needle(&w, text, from)
+      if self.flags & EXACT != 0:
+        w.from = w.needle
+        w.to = w.needle + self.needle[0].bytes.len()
+        return true
+      if self.flags & LEADS != 0:
+        from = w.needle
+    if self.ahead.width > 0:
+      let end = ends(code, self.ahead, &w, text, from, false)
+      return false if end < 0
+      w.to = end
+      w.from = starts(code, self.behind, text, end, from)
+    else:
+      w.prepare!(self)
+      let end = if from < w.unsure then engine.UNSURE else w.ahead[0].find!(self.nfa, text, from, false, false)
+      return false if end == engine.NONE
+      if end == engine.UNSURE and from >= w.unsure:
+        w.unsure = max(w.unsure, w.ahead[0].stop)
+      let begin = if end >= 0 and self.back.states.len() > 0 then w.behind[0].find_back!(self.back, text, end, from) else engine.UNSURE
+      # Only following all ways at once can tell where words of all alphabets begin and end.
+      if begin < 0:
+        w.with_matcher!(self)
+        w.slots = w.matcher[0].find!(self.nfa, text, from, text.len(), false)
+        return false if w.slots.is_empty()
+        w.from = w.slots[0]
+        w.to = w.slots[1]
+        return true
+      w.from = begin
+      w.to = end
+    return true if self.groups == 1
+    if self.ahead.width > 0:
+      if self.states * (w.to - w.from + 1) <= SMALL:
+        self.follow(code, &w, text)
+        return true
+      var n = replace(&w.nfa, engine.Nfa())
+      if n.states.is_empty():
+        n = automaton(code, 20, self.at)
+        w.matcher.push!(engine.Matcher.new(n))
+      w.slots = w.matcher[0].find!(n, text, w.from, w.to, true)
+      w.nfa = n
+    else:
+      w.with_matcher!(self)
+      w.slots = w.matcher[0].find!(self.nfa, text, w.from, w.to, true)
+    true
+
+  # The groups of a short match, one way after the other. No state is visited twice at the same place. This reads the automaton where it
+  # is, in `code`, and so is several times faster than `Matcher` for a single match.
+  fn follow(self, code: Str, w: inout Work, text: Str):
+    let steps = self.at + self.states * 5
+    let from = w.from
+    let end = w.to
+    var seen: [Int] = []
+    for _ in 0..self.states * (end - from + 1) / 64 + 1:
+      seen.push!(0)
+    var slots: [Int] = []
+    for _ in 0..self.groups * 2:
+      slots.push!(-1)
+    # What is still to try: a state and its place in one number, or a slot to put back, as its old value and then -1 - its number
+    var todo = [from << 16 | get4(code, 22 * 4)]
+    while todo.len() > 0:
+      let next = todo.pop!() ?? 0
+      if next < 0:
+        slots[-1 - next] = todo.pop!() ?? -1
+        continue
+      var s = next & 0xffff
+      var i = next >> 16
+      while true:
+        let bit = s * (end - from + 1) + i - from
+        break if seen[bit / 64] >> (bit & 63) & 1 != 0
+        seen[bit / 64] |= 1 << (bit & 63)
+        let at = self.at + s * 5
+        let first = get2(code, at + 1)
+        let count = get2(code, at + 3)
+        match Int(code[at]):
+          engine.STEP:
+            break if i == end
+            let c = text[i]
+            var k = steps + first * 4
+            let last = k + count * 4
+            while k < last and (c < code[k] or c > code[k + 1]):
+              k += 4
+            break if k == last
+            s = get2(code, k + 2)
+            i += 1
+          engine.SPLIT:
+            todo.push!(i << 16 | count)
+            s = first
+          engine.PLACE:
+            break if not self.nfa.holds(count, text, i)
+            s = first
+          engine.SAVE:
+            todo.push!(slots[count])
+            todo.push!(-1 - count)
+            slots[count] = i
+            s = first
+          _:
+            w.slots = slots
+            return
+
+  # Whether the text that each match contains comes from `from` on. It is looked for only once.
+  fn has_needle(self, w: inout Work, text: Str, from: Int) -> Bool:
+    if w.needle < from:
+      let i = self.needle[0].find(text, from)
+      w.needle = if i < 0 then text.len() + 1 else i
+    w.needle <= text.len()
+
+  # Whether there is a match
+  fn any(self, code: Str, w: inout Work, text: Str) -> Bool:
+    return self.next(code, &w, text, 0) if self.flags & ODD != 0
+    if self.needle.len() > 0:
+      return false if not self.has_needle(&w, text, 0)
+      return true if self.flags & EXACT != 0
+    let from = if self.flags & LEADS != 0 and self.needle.len() > 0 then w.needle else 0
+    return ends(code, self.ahead, &w, text, from, true) >= 0 if self.ahead.width > 0
+    w.prepare!(self)
+    let end = w.ahead[0].find!(self.nfa, text, from, true, false)
+    return end >= 0 if end != engine.UNSURE
+    w.with_matcher!(self)
+    not w.matcher[0].find!(self.nfa, text, from, text.len(), false).is_empty()
+
+  # What `next` found
+  fn found(self, code: Str, w: Work, text: Str) -> Match:
+    return Match(text: text[w.from..w.to], from: w.from, to: w.to) if self.groups == 1
+    Match(text: text[w.from..w.to], from: w.from, to: w.to, slots: w.slots, names: code[HEADER * 4..HEADER * 4 + self.names])
+
+# What changes during a search
+struct Work:
+  from: Int = -1  # the match
+  to: Int = -1
+  slots: [Int] = []
+  needle: Int = -1  # where it is next, or behind the text
+  remember: Bool = false  # for more than one match, see `engine.Dead`
+  unsure: Int = 0  # up to here, only following all ways at once tells where a match ends
+  dead: Map<Int, Bool> = Map()
+  nfa: engine.Nfa = engine.Nfa()  # for `matcher`, if there are tables
+  # One or none
+  ahead: [engine.Dfa] = []
+  behind: [engine.Dfa] = []
+  matcher: [engine.Matcher] = []
+
+  fn prepare(self: inout Self, p: Plan):
+    if self.ahead.is_empty():
+      self.ahead.push!(engine.Dfa.new(p.nfa, false))
+      self.ahead[0].remember = self.remember
+      if p.back.states.len() > 0:
+        self.behind.push!(engine.Dfa.new(p.back, true))
+  fn with_matcher(self: inout Self, p: Plan):
+    if self.matcher.is_empty():
+      self.matcher.push!(engine.Matcher.new(p.nfa))
+      self.matcher[0].remember = self.remember
+
+# How many pairs of a state and a place `follow` may have to keep apart
+const SMALL = 16384
+# In a short text, looking for a needle first takes longer than it saves.
+const SHORT = 256
+
+fn plan(code: Str, groups: Bool, len: Int) -> Plan:
+  let names = get4(code, 8)
+  let needles = get4(code, 12)
+  let tabled = get4(code, 16) > 0
+  let first = HEADER * 4 + names + needles * 4
+  let ahead = table_at(code, 4, first)
+  let behind = table_at(code, 12, first + 256 + ahead.size * 2)
+  var p = Plan(groups: if groups then get4(code, 0) else 1, flags: get4(code, 4), names: names, ahead: ahead, behind: behind)
+  if len >= SHORT and needles > 0:
+    var units: [Int] = []
+    for i in 0..needles:
+      units.push!(get4(code, HEADER * 4 + names + i * 4))
+    p.needle.push!(needle.Needle.new(units))
+  if tabled:
+    p.states = get4(code, 20 * 4)
+    p.at = behind.classes + 256 + behind.size * 2
+  else:
+    p.nfa = automaton(code, 20, first)
+    let next = first + p.nfa.states.len() * 5 + p.nfa.steps.len() * 4
+    p.back = automaton(code, 24, next)
+    let words = next + p.back.states.len() * 5 + p.back.steps.len() * 4
+    for i in 0..get4(code, HEADER * 4 - 4):
+      p.nfa.words.push!(engine.word_range(get4(code, words + i * 8), get4(code, words + i * 8 + 4)))
+  p
+
+fn automaton(code: Str, head: Int, from: Int) -> engine.Nfa:
+  let states = get4(code, head * 4)
+  let steps = get4(code, head * 4 + 4)
+  var n = engine.Nfa(start: get4(code, head * 4 + 8), groups: get4(code, 0))
+  n.loop = if head == 20 then get4(code, head * 4 + 12) else n.start
+  var at = from
+  for _ in 0..states:
+    let kind = Int(code[at])
+    n.states.push!(engine.State(kind: kind, first: get2(code, at + 1), count: get2(code, at + 3)))
+    n.places = n.places or kind == engine.PLACE
+    at += 5
+  for _ in 0..steps:
+    n.steps.push!(engine.Step(lo: Int(code[at]), hi: Int(code[at + 1]), to: get2(code, at + 2)))
+    at += 4
+  n
+
+fn start_state(code: Str, t: Table, text: Str, at: Int, none: Int) -> Int:
+  get4(code, t.starts + 4 * (if at == none then engine.FIRST else engine.kind_of(Int(text[at]))))
+
+# Where the first match from `from` on ends, or -1. Any end will do if `early`. This is `Dfa.find` with a table that is there already.
+fn ends(code: Str, t: Table, w: inout Work, text: Str, from: Int, early: Bool) -> Int:
+  let classes = code[t.classes..t.classes + 256]
+  let table = code[t.classes + 256..t.classes + 256 + t.size * 2]
+  let len = text.len()
+  var s = start_state(code, t, text, from - 1, -1)
+  var i = from
+  var last = -1
+  var passed: [Int] = []
+  while true:
+    let stop = if w.remember and last >= 0 then min(len, (i | 63) + 1) else len
+    var v = 0
+    while i < stop:
+      v = get2(table, (s + Int(classes[Int(text[i])])) * 2)
+      break if v - 1 >= HIT - 1 or v == 0
+      s = v
+      i += 1
+    if i == stop:
+      if i < len:
+        let key = i * HIT + s
+        break if w.dead.has(key)
+        passed.push!(key)
+        continue
+      v = get2(table, (s + t.width - 1) * 2)
+    if v >= HIT:
+      last = i
+      return i if early
+      passed.clear!()
+      v -= HIT
+    break if v == 0 or i == len
+    s = v
+    i += 1
+  for key in passed:
+    w.dead.set!(key, true)
+  last
+
+# Where the longest match that ends at `end` starts, but not before `least`
+fn starts(code: Str, t: Table, text: Str, end: Int, least: Int) -> Int:
+  let classes = code[t.classes..t.classes + 256]
+  let table = code[t.classes + 256..t.classes + 256 + t.size * 2]
+  var s = start_state(code, t, text, end, text.len())
+  var i = end
+  var last = end
+  while true:
+    var v = get2(table, (s + (if i > 0 then Int(classes[Int(text[i - 1])]) else t.width - 1)) * 2)
+    if v >= HIT:
+      last = i
+      v -= HIT
+    break if v == 0 or i <= least
+    s = v
+    i -= 1
+  last
+
+# The next place for a match behind an empty one: after a whole character
+fn after(text: Str, at: Int) -> Int:
+  var i = at + 1
+  while i < text.len() and text[i] & 0xc0 == 0x80:
+    i += 1
+  i
+
+# ------------------------------------------------------------- while the program is compiled
+
+# `re"..."` is a `Regex`. `@re"..."` before a struct fills its fields from the groups with their names, and adds `find(text)` and
+# `all(text)`. In the form `re!:`, with lines, spaces and `#` comments do not count, as with `(?x)`.
+macro re(pattern, ..rest):
+  var source = ""
+  if pattern.kind() != "text":
+    Ast.error(pattern, "write the pattern as `re\"...\"`")
+  var pieces: [Str] = []
+  for part in pattern.groups():
+    if part.kind() == "string":
+      pieces.push!(part.text())
+    else:
+      let n = part.at(0)
+      if part.len() != 1 or n.kind() != "number":
+        Ast.error(part, "a pattern takes no values; `regex.compile` and `regex.escape` make one while the program runs")
+      pieces.push!("{{{n.text()}}}")
+    source += pieces[pieces.len() - 1]
+  let p = read(source, syntax.Flags(spaced: source.ends_with("\n"))) else(e):
+    # Its place in one of the pieces
+    var at = bytes_before(source, e.at)
+    var k = 0
+    while k + 1 < pieces.len() and at >= pieces[k].len():
+      at -= pieces[k].len()
+      k += 1
+    let part = pattern.groups()[k]
+    if part.kind() == "string":
+      Ast.error(part, e.msg, at: at)
+    Ast.error(part, e.msg)
+  let made = built(p) else(e):
+    Ast.error(pattern, e.msg)
+  let code = made.code
+  let regex = quote:
+    Regex(code: $code)
+  return regex if rest.is_empty()
+  let item = rest[0]
+  if item.len() < 3 or item.at(0).text() != "struct":
+    Ast.error(item, "`@re` stands before a struct with fields")
+  let name = item.at(1)
+  if item.len() > 3:
+    Ast.error(name, "`@re` cannot stand before a struct with type parameters")
+  var members = item.block().groups()
+  var fields = []
+  var used: [Str] = []
+  for m in members:
+    continue if m.at(0).kind() != "ident" or m.at(0).text() == "fn"
+    let label = m.at(if m.at(1).kind() == "ident" then 1 else 0)
+    let which = label.text()
+    let first = if m.at(1).kind() == "ident" then 3 else 2
+    var default = false
+    for i in first..m.len():
+      default = default or m.at(i).kind() == "operator" and m.at(i).text() == "="
+    let k = p.names.position(x => x == which) else:
+      continue if default
+      Ast.error(label, "the pattern has no group `{which}`")
+    used.push!(which)
+    let maybe = m.len() == first + 2 and m.at(first + 1).text() == "?"
+    if m.at(first).kind() != "ident" or m.at(first).text() != "Str" or m.len() > first + 1 and not maybe:
+      Ast.error(m.at(first), "a group is a text, so the type of `{which}` is `Str` or `Str?`")
+    if maybe:
+      fields.push!(quote:
+        $label: m.group($k)
+      )
+    else:
+      if not always(p.tree, k):
+        Ast.error(label, "a match can do without the group `{which}`, so its type is `Str?`")
+      fields.push!(quote:
+        $label: m.group($k) ?? ""
+      )
+  for n in p.names:
+    if n != "" and not used.contains(n):
+      Ast.error(name, "the struct has no field for the group `{n}`")
+  members.push!(quote:
+    fn find(text: Str) -> $name?:
+      let m = $regex.find(text) else:
+        return None
+      $name($..fields)
+  )
+  members.push!(quote:
+    fn all(text: Str) -> [$name]:
+      $regex.all(text).map(m => $name($..fields))
+  )
+  Ast.group([item.at(0), name, Ast.block(members)])
+
+fn bytes_before(s: Str, chars: Int) -> Int:
+  var n = -1
+  for i in 0..s.len():
+    if s[i] & 0xc0 != 0x80:
+      n += 1
+      return i if n == chars
+  s.len()
+
+# Whether each match has the group
+fn always(n: syntax.Node, group: Int) -> Bool:
+  match n.kind:
+    syntax.GROUP -> n.n == group or always(n.kids[0], group)
+    syntax.ALL -> n.kids.any(k => always(k, group))
+    syntax.ANY -> n.kids.all(k => always(k, group))
+    syntax.REPEAT -> n.least > 0 and always(n.kids[0], group)
+    _ -> false

@@ -115,6 +115,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.html` | `html!:` makes a page and checks it while the program is compiled, see [below](#pages-stdhtml) |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
 | `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
+| `std.regex` | regular expressions, which the compiler checks if they stand in the source, see [below](#regular-expressions-stdregex) |
 | `std.gzip` | `pack` and `unpack` for gzip, zlib and deflate, `Writer` and `Reader` for data of any size. See [below](#packed-data-stdgzip) |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
 | `std.time` | moments, dates, spans and time zones, and texts of them, see [below](#dates-and-times-stdtime) |
@@ -453,6 +454,61 @@ fn shown(at: time.Moment, name: Str, fs: cap Fs.limit(read: "/usr/share/zoneinfo
 **Limits.** Years go from 0 to 9999, and a `Moment` from 1677 to 2262, which is what an `Int` of nanoseconds has room for. Numbers and texts from outside give a `TimeError` if they do not fit:
 `time.date(y, m, d)`, `time.from_unix(seconds)` and everything that reads. Calculating beyond the limits, or with a `Date` that does not exist, stops the program, like an `Int` that does not
 fit. Leap seconds are read as the second after them. Dates before 1582 go by today's calendar, not by the one of their time. Names of months and weekdays are English.
+
+## Regular expressions: `std.regex`
+
+```water
+import std.regex
+
+@re"(?<hour>\d\d):(?<minute>\d\d)( (?<zone>[A-Z]{3,4}))?"
+struct Time:
+  hour: Str
+  minute: Str
+  zone: Str?
+
+fn tidy(text: Str) -> Str:
+  re"\s+".replace(text, " ")
+
+fn hide(text: Str) -> Str:
+  re"(\w)\w*@(\S+)".replace_with(text, m => "{m.group(1) ?? ""}***@{m.group(2) ?? ""}")
+
+fn count(pattern: Str, text: Str) -> Int | regex.RegexError:
+  regex.compile(pattern)?.all(text).len()
+
+test "times and mails":
+  assert Time.all("09:30 CET, then 14:05").map(t => t.hour) == ["09", "14"]
+  assert hide("mail ann@example.com") == "mail a***@example.com"
+  assert count("t[eo]a", "tea toa tia")? == 2
+```
+
+* **`re"..."`** is a pattern that is checked while the program is compiled, with errors at their place in it. The table for the search is made then, too. Backslashes
+  are not doubled. A value cannot stand in it. With `re!:` a pattern goes over several lines, where spaces do not count and `#` starts a comment.
+* **`@re"..."`** before a struct fills its fields with the groups of the same name, and adds `find(text)` and `all(text)`. A group that a match can do without
+  needs a `Str?`. A field without a group needs a default.
+* **`regex.compile(pattern)`** is for patterns from outside. A `RegexError` has a `msg`, and `at` counts the characters before the mistake. `regex.escape(text)` makes a pattern
+  that matches just this text.
+
+| Function of a pattern | Result |
+| --- | --- |
+| `matches(text)` | whether there is a match somewhere in the text. For the whole text, write `^...$` |
+| `find(text)` | the first match, or `None` |
+| `all(text)` | a list of all matches, which do not overlap |
+| `replace(text, new)`, `replace_with(text, m => ...)` | the text with something else in place of each match. `new` is plain text, without a meaning for `$1` |
+| `split(text)` | the parts between the matches |
+
+A `Match` has `text`, and `from` and `to`, its place in bytes. `group("name")` and `group(1)` are a `Str?`. Asking for a group that the pattern does not have stops the program.
+
+* **The syntax** is the usual one: `[a-z]`, `(?:...)`, `(?<name>...)`, `*`, `+?`, `{2,3}`, `^`, `$`, `\b`, `\p{L}`, `\x{1F600}` and so on. Of several ways to match from the same place,
+  the first one in the pattern counts. `.` is any character but a new line.
+* **Flags** stand in the pattern: `(?i)` ignores case, in all alphabets. With `(?m)`, `^` and `$` stand for each line, with `(?s)` `.` is also a new line, and `(?x)` skips spaces and comments.
+  `(?i:...)` is only for a part.
+* **`\w`, `\d`, `\s` and `\b` mean ASCII**, so `\w+` finds `n` in `één`. `(?u)` makes them mean all of Unicode, and so does `regex.Options(unicode: true, ignore_case: true).compile(pattern)`.
+  `(?-u)` reads single bytes, for data that is not UTF-8.
+* **Time and memory have limits**, also if a stranger wrote the pattern: a search takes no longer than the length of the text times the size of the pattern allows. A pattern that would get too large is a `RegexError`.
+  Reading a pattern takes longer the longer it is, so limit its length. For this reason there is no `(?=...)`, `(?<!...)` or `\1`.
+
+A program with `regex.compile` contains the tables of Unicode, about 120 KB, whose license asks for its notice. It stands before the tables in
+[std/regex_sets.water](../std/regex_sets.water). With only `re"..."` they are not in the program.
 
 ## Tables: `std.csv`
 
