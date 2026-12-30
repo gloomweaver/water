@@ -96,7 +96,8 @@ bundles and auto-threading, tasks with
 - `+`, `-`, `*`, `/`, `-x` and conversions such as `U8(n)` stop the program if the result does not fit in the type of the integers, also with
   `--release`. With constants that is a compile error. `+%`, `-%`, `*%` and `U8.wrap(n)` keep the lowest bits. `a.add(b)`, `a.sub(b)` and
   `a.mul(b)` return an `OverflowError` if the result does not fit. `AtomicInt` and the lanes of a `Simd` wrap around.
-- `<<` drops the bits that leave the type. The right side of `<<` and `>>` counts modulo 64. To clear the lowest one of `bits`, write
+- `<<` drops the bits that leave the type. The right side of `<<` and `>>` is from 0 to one less than the number of bits of the type. Anything
+  else stops the program, or is a compile error for a constant. To clear the lowest one of `bits`, write
   `bits & bits -% 1`, because `bits - 1` does not fit if only the highest bit is set.
 - The library is small. [library.md](library.md) lists what there is.
 - The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:

@@ -20,6 +20,7 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
   hashes, write `a +% b`, `a -% b`, `a *% b` or `U8.wrap(n)`. `a.add(b)`, `a.sub(b)` and `a.mul(b)` return an error instead. Look for
   `bits & bits - 1`, which has to be `bits & bits -% 1`. Most programs are as fast as before, but one that does little except add can be slower:
   `bench/fib.water` takes about 60% longer.
+* `<<` and `>>` with a count below 0, or as large as the number of bits of the type, stop the program, too. They used to count modulo 64.
 
 **New:**
 

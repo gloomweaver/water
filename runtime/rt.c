@@ -162,6 +162,11 @@ void rt_overflow(const char *pos, int64_t op, int64_t kind, int64_t x, int64_t y
                     : snprintf(b, sizeof b, "%s %c %s does not fit in `%s`", p, (int)op, q, INT_NAMES[kind]);
   rt_fail(pos, b, k);
 }
+void rt_bad_shift(const char *pos, int64_t kind, int64_t n) {
+  static const int BITS[] = {8, 16, 32, 64, 8, 16, 32, 64};
+  char b[96], p[24]; show_int(p, n, kind); int k = snprintf(b, sizeof b, "`%s` has %d bits, so it cannot be shifted by %s", INT_NAMES[kind], BITS[kind], p);
+  rt_fail(pos, b, k);
+}
 // Before the message about a place that a list does not have: whether the sum that gave the place fits at all
 void rt_sum_fits(const char *pos, int64_t op, int64_t x, int64_t y) {
   int64_t r; if (op == '-' ? __builtin_sub_overflow(x, y, &r) : __builtin_add_overflow(x, y, &r)) rt_overflow(pos, op, 3, x, y);
