@@ -4598,7 +4598,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
       r = if g.ts.agg(cs[i]) then g.l!("loadl " + a) else g.load!(cs[i], a)
     xs.push!(emit.Pass(t: w, r: r))
   if skip == 1:
-    xs.push!(emit.Pass(t: parts[n], r: native_cap(&g, p, parts[n], pos)?))
+    xs.push!(emit.Pass(t: parts[n], r: native_cap(&g, p, parts[n], pos, "")?))
   let known = g.code.has(v.r)
   var code = ""
   var env = "0"
@@ -4830,6 +4830,8 @@ fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
 fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   let f = p.funs[j.f.fun]
   let env = Env(module: j.f.module, names: j.f.names, types: j.f.types, own: j.f.own)
+  let why = over_ceiling(&g, p, j.f, env)?
+  return fail("E135", f.name.pos, why) if why != ""
   let ps = param_types(&g, p, f, env)?
   let ret = ret_type(&g, p, f, env)?
   let fx = g.fx(ret, env, emit.NO_OUTER)
@@ -4959,7 +4961,10 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
   match d.kind:
     prog.FUN:
       if p.funs[d.at].generics.is_empty():
-        g.instance!(p, emit.FnRef(module: m, fun: d.at))
+        let f = emit.FnRef(module: m, fun: d.at)
+        # A library may offer more than this project lets it use.
+        if over_ceiling(&g, p, f, Env(module: m))? == "":
+          g.instance!(p, f)
     prog.STRUCT:
       let s = p.structs[d.at]
       if s.generics.is_empty() and n != "None":
@@ -4975,7 +4980,10 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
             g.go_on!(p, done, emit.Start())?
         for f in s.funs.keys().sort():
           if p.funs[s.funs[f]].generics.is_empty():
-            g.instance!(p, emit.FnRef(module: m, own: t, fun: s.funs[f]))
+            let r = emit.FnRef(module: m, own: t, fun: s.funs[f])
+            let env = g.ts.env_of(p, t)
+            if over_ceiling(&g, p, r, env)? == "":
+              g.instance!(p, r)
     prog.CONST:
       let sym = "$const" + str(g.id!())
       var name = Name(s: n, mark: 0, pos: Pos())
@@ -4995,15 +5003,128 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
     _ -> ()
   ()
 
+# ---- what `project.water` allows
+
+# The capabilities that a part of the project may use. Several entries for one capability add up.
+fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
+  return g.granted[whom] if g.granted.has(whom)
+  var out = emit.Granted()
+  var grants = p.grants
+  if whom == "app" and not p.deny.is_empty() and not reader.any(grants, x => x.whom == whom):
+    # Without a list, `main` may use everything that `WATER_DENY` does not take away.
+    let all = ["Fs", "Net", "Stdio", "Env", "Proc", "Clock", "Rand", prog.FFI].map(n => ast.Path(pos: Pos(), name: n, mark: prog.SYSTEM))
+    grants = [prog.Grant(whom: whom, pos: Pos(), caps: all)]
+  for x in grants:
+    if x.whom == whom:
+      out.listed = true
+      for path in x.caps:
+        let whole = g.ts.resolve!(p, ast.Ty(kind: ast.CapOf(path: path)), Env(module: max(p.project, 0)))?
+        for t in g.ts.caps(whole):
+          let i = g.ts.all[t]
+          return fail("E136", path.pos, "`{g.ts.show(t)}` belongs to the program and needs no entry") if i.module != 0 or i.id == "::Scope"
+          var k = 0
+          while k < out.caps.len() and g.ts.all[out.caps[k]].id != i.id:
+            k += 1
+          if k == out.caps.len():
+            out.caps.push!(t)
+          else:
+            out.caps[k] = g.ts.with_limits!(t, limits.both(i.id, i.limits, g.ts.all[out.caps[k]].limits))
+  if whom.starts_with("macro "):
+    for t in out.caps:
+      let i = g.ts.all[t]
+      let fine = i.id == "::Fs" and i.limits.len() == 1 and i.limits[0].key == "read" or i.id == "::Proc" and i.limits.len() == 1 and i.limits[0].key == "exec"
+      let at = (p.grants.filter(x => x.whom == whom))[0].pos
+      return fail("E136", at, "a macro can only have `Fs` with `read` and `Proc` with `exec`, not `{g.ts.show(t)}`") if not fine
+      for r in i.limits[0].rules:
+        return fail("E136", at, "a macro reads only in the folder of the project, so \"{r}\" cannot start with `/`") if i.id == "::Fs" and r.starts_with("/")
+  for d in p.deny:
+    let name = "::" + d
+    var kept = []
+    for t in out.caps:
+      let i = g.ts.all[t]
+      if i.id != name:
+        if name.starts_with(i.id + "."):
+          let left = limits.without(i.id, i.limits, d[i.id.len() - 1..d.len()])?
+          if not left.is_empty():
+            kept.push!(g.ts.with_limits!(t, left))
+        else:
+          kept.push!(t)
+    out.caps = kept
+  g.granted.set!(whom, out)
+  out
+# Finds mistakes in `project.water` that nothing uses yet.
+fn check_grants(g: inout Gen, p: Prog) -> () | Error:
+  for x in p.grants:
+    let _ = granted(&g, p, x.whom)?
+  ()
+# The same as texts, for `water config`
+fn allowed(g: inout Gen, p: Prog, whom: Str) -> [Str] | Error:
+  let all = granted(&g, p, whom)?.caps
+  all.map(t => g.ts.show(t)).map(s => s[4..s.len()])
+# Why a part of the project may not use the capability `t`, or an empty text
+fn refused(g: inout Gen, p: Prog, whom: Str, t: Int) -> Str | Error:
+  let i = g.ts.all[t]
+  return "" if i.kind != CAP or i.module != 0 or i.id == "::Scope"
+  let have = granted(&g, p, whom)?
+  return "" if whom == "app" and not have.listed
+  for d in p.deny:
+    return "`WATER_DENY` takes it away" if "::" + d == i.id
+  let name = g.ts.show(t)
+  var short = name[4..name.len()]
+  if whom.starts_with("macro ") and short == "Fs":
+    short = "Fs.limit(read: \"folder/**\")"
+  else if whom.starts_with("macro ") and short == "Proc":
+    short = "Proc.limit(exec: \"name\")"
+  for h in have.caps:
+    if g.ts.all[h].id == i.id:
+      let hs = g.ts.all[h].limits
+      let more = if i.limits.is_empty() and not hs.is_empty() and whom.starts_with("lib ") then "all of `" + short + "`" else limits.excess(i.id, i.limits, hs)
+      return if more == "" then "" else "project.water allows only `{g.ts.show(h)[4..g.ts.show(h).len()]}`, not {more}"
+  "add `{short}` to the `caps` of `" + (if whom == "app" then whom else whom.split(" ")[1]) + "` in project.water"
+# The system's capabilities that a type of a library mentions. What its caller puts into a type parameter stays out of reach for it.
+fn asks(g: Gen, p: Prog, t: Int, lib: Str, seen: inout [Int], out: inout [Int]):
+  return if t < 0 or seen.contains(t)
+  seen.push!(t)
+  let i = g.ts.all[t]
+  if i.kind == CAP:
+    out.push!(t)
+  else if i.kind == STRUCT:
+    return if i.module != 0 and p.mods[i.module].lib != lib
+    for f in i.fields:
+      asks(g, p, f.ty, lib, &seen, &out)
+  else:
+    for x in i.parts:
+      asks(g, p, x, lib, &seen, &out)
+# Why a function of a library may not be used, or an empty text
+fn over_ceiling(g: inout Gen, p: Prog, f: emit.FnRef, env: Env) -> Str | Error:
+  let lib = p.mods[f.module].lib
+  return "" if lib == "" or g.for_macro
+  var seen = []
+  var all = []
+  for x in param_types(&g, p, p.funs[f.fun], env)?:
+    asks(g, p, x.t, lib, &seen, &all)
+  for t in all:
+    let why = refused(&g, p, "lib " + lib, t)?
+    return "the library `{lib}` may not use `{g.ts.show(t)}`, which `{p.funs[f.fun].name.s}` asks for; {why}" if why != ""
+  ""
+
 # The system's capability of the type `t`, as data.
-fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Str | Error:
+fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
+  let i = g.ts.all[t]
+  if i.kind == CAP and i.limits.is_empty():
+    # What `project.water` limits stays limited, although the type does not say so.
+    let given = granted(&g, p, whom)?
+    for h in given.caps:
+      return native_of(&g, p, h, pos, whom) if g.ts.all[h].id == i.id
+  native_of(&g, p, t, pos, whom)
+fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var cells = []
   var i = g.ts.all[t]
   if i.kind == CAP and not i.limits.is_empty():
     let ls = replace(&i.limits, [])
     let name = i.id[2..i.id.len()]
     g.uses_limit!(name)
-    var state = "l " + native_cap(&g, p, g.ts.cap_of!(p, 0, name, []), pos)?
+    var state = "l " + native_of(&g, p, g.ts.cap_of!(p, 0, name, []), pos, whom)?
     for s in limits.slots(i.id):
       let rs = limits.at(ls, s.key).join("\0")
       state += ", l " + g.text!(rs) + ", l " + str(rs.len()) + ", l 0"
@@ -5014,7 +5135,7 @@ fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Str | Error:
       cells.push!("l " + limit_fn(name, op.name))
   else if i.kind == CAPS:
     for c in i.parts:
-      cells.push!("l " + native_cap(&g, p, c, pos)?)
+      cells.push!("l " + native_cap(&g, p, c, pos, whom)?)
   else if i.kind == CAP:
     cells.push!("l 0")
     for op in cap_ops(&g, p, t)?:
@@ -5039,6 +5160,10 @@ struct Output:
   sites: [emit.Site]
 
 fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
+  let settled = check_grants(&g, p)
+  if settled is Error:
+    return settled if not g.notes.on
+    g.notes.error!(settled)
   check_all(&g, p)?
   let m = p.mods.len() - 1
   if entry != MAIN:
@@ -5073,7 +5198,11 @@ fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
   let fun = p.funs[f.fun]
   var caps = []
   for x in param_types(&g, p, fun, env)?:
-    caps.push!(emit.Pass(t: x.t, r: native_cap(&g, p, x.t, x.name.pos)?))
+    if g.ts.is_cap(x.t):
+      for t in g.ts.caps(x.t):
+        let why = refused(&g, p, "app", t)?
+        return fail("E135", x.name.pos, "this program may not use `{g.ts.show(t)}`; {why}") if why != ""
+    caps.push!(emit.Pass(t: x.t, r: native_cap(&g, p, x.t, x.name.pos, "app")?))
   let sym = g.instance!(p, f)
   let ret = ret_type(&g, p, fun, env)?
   g.begin!()
@@ -5119,10 +5248,31 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
   Output(ir: g.cdefs + g.out, sites: g.sites)
 
 # A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
-fn macro_program(g: inout Gen, p: Prog, m: Int, name: Str) -> Output | Error:
+fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Error:
+  g.for_macro = true
+  let name = call.text
   let at = p.mods[m].decls["macro!" + name].at
-  return fail("E092", p.funs[at].name.pos, "a macro takes at most 8 parameters") if p.funs[at].params.len() > 8
-  let sym = g.instance!(p, emit.FnRef(module: m, fun: at))
+  let ps = param_types(&g, p, p.funs[at], Env(module: m))?
+  let trees = ps.filter(x => x.t == AST).len()
+  return fail("E092", p.funs[at].name.pos, "a macro takes at most 8 parameters") if trees > 8
+  var sym = g.instance!(p, emit.FnRef(module: m, fun: at))
+  if trees < ps.len():
+    # Its capabilities follow the trees. Paths start at the folder of the project.
+    let lib = p.mods[m].lib
+    let whole = if lib == "" then name else lib + "." + name
+    var args: [Str] = []
+    for i in 0..trees:
+      args.push!("l %a" + str(i))
+    for x in ps[trees..ps.len()]:
+      for t in g.ts.caps(x.t):
+        let why = refused(&g, p, "macro " + whole, t)?
+        return fail("E135", call.pos, "the macro `{whole}` may not use `{g.ts.show(t)}`; {why}") if why != ""
+      args.push!("l " + native_cap(&g, p, x.t, x.name.pos, "macro " + whole)?)
+    let first = args[0..trees].join(", ")
+    let dir = g.str_const!(p.dir)
+    let list = args.join(", ")
+    g.out += "function l $with_caps({first}) {{\n@start\n\tcall $rt_start_in(l {dir})\n\t%r =l call {sym}({list})\n\tret %r\n}}\n"
+    sym = "$with_caps"
   drain(&g, p)?
   if not g.sites.is_empty():
     return fail("E130", g.sites[0].pos, "code that macros run cannot use `comptime`; it already runs at compile time")

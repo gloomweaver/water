@@ -87,6 +87,8 @@ bundles and auto-threading, tasks with
 - `cap Proc` runs other programs, with `run(command)` or `capture(command, input)`, or with `start`, `send`,
   `receive` and `stop` for one that runs next to this one. There is no shell in between. `exit(code)` ends this program.
 - `std.bytes`: `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time.
+- `std.embed`: `embed("assets/logo.png")` puts a file into the program, and `embed_dir("assets")` all files of a folder. `project.water` says
+  which files they may read.
 - `std.path`: parts of paths, walks through folders, and `make_dirs`.
 - `cap Rand` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the

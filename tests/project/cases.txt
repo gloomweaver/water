@@ -1,0 +1,512 @@
+Projects. After the main file, `--- file PATH` starts another file. `--- [NAME=VALUE...] COMMAND` runs the compiler in the folder of the
+project, and what follows is its output, and the first line of its errors if it fails.
+
+=== main comes from project.water, and gets the limits of `app`
+import project
+import helper
+
+fn load(fs: cap project.AppData) -> Str:
+  fs.read("data/a.txt") ?? "nothing"
+
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print(load())
+  io.print(helper.name())
+  io.print(str(fs.read("extra/b.txt")))
+  io.print(str(fs.read("src/main.water") is FsError.Denied, fs.write("extra/b.txt", "") is FsError.Denied))
+--- file src/helper.water
+fn name() -> Str:
+  "helper"
+--- file data/a.txt
+some data
+--- file extra/b.txt
+more
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+let where = "data"
+cap AppData = Fs.limit(read: "{where}/**", write: "{where}/**")
+app:
+  caps: [Stdio, AppData, Fs.limit(read: "extra/**")]
+--- run
+some data
+helper
+"more"
+true true
+=== without `app`, main gets what it asks for
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print(str(fs.read("project.water").has_value()))
+--- file project.water
+project:
+  main: "src/main.water"
+--- run
+true
+=== main asks for a capability that `app` does not have
+fn main(io: cap Stdio, net: cap Net):
+  ()
+--- file project.water
+app:
+  caps: [Stdio]
+--- check src/main.water
+src/main.water:1:24: error[E135]: this program may not use `cap Net`; add `Net` to the `caps` of `app` in project.water
+=== main asks for more than `app` has
+fn main(fs: cap Fs.limit(read: "**")):
+  ()
+--- file project.water
+app:
+  caps: [Fs.limit(read: "a/**")]
+--- check src/main.water
+src/main.water:1:9: error[E135]: this program may not use `cap Fs.limit(read: "**")`; project.water allows only `Fs.limit(read: "a/**")`, not `read: "**"`
+=== a bundle that `app` does not cover
+cap System = Stdio + Proc
+fn main(sys: cap System):
+  ()
+--- file project.water
+app:
+  caps: [Stdio]
+--- check src/main.water
+src/main.water:2:9: error[E135]: this program may not use `cap Proc`; add `Proc` to the `caps` of `app` in project.water
+=== capabilities of the program itself need no entry
+cap Log:
+  fn log(s: Str)
+fn say(log: cap Log):
+  log.log("x")
+fn main(io: cap Stdio):
+  with log: Log:
+    fn log(s: Str):
+      io.print(s)
+  say()
+--- file project.water
+app:
+  caps: [Stdio]
+--- run src/main.water
+x
+=== a library with modules of its own, and one that it uses
+import greet
+import greet.words as w
+import words
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print(greet.hello("ab"))
+  io.print(w.join("a", words.mine()))
+--- file src/words.water
+fn mine() -> Str:
+  "mine"
+--- file hello.txt
+Hello
+--- file libs/greet/project.water
+project:
+  name: "greet"
+  version: "1.2.5"
+  main: "src/greet.water"
+libs:
+  pure:
+    version: "0"
+--- file libs/greet/src/greet.water
+import words
+import pure
+fn hello(name: Str, fs: cap Fs.limit(read: "hello.txt")) -> Str:
+  words.join(fs.read("hello.txt") ?? "?", pure.loud(name))
+# The project does not allow this one, but nothing uses it.
+fn send(net: cap Net) -> Int:
+  1
+--- file libs/greet/src/words.water
+fn join(a: Str, b: Str) -> Str:
+  "{a}, {b}!"
+--- file libs/pure/project.water
+project:
+  version: "0.9"
+  main: "pure.water"
+--- file libs/pure/pure.water
+fn loud(s: Str) -> Str:
+  s + s
+--- file project.water
+project:
+  main: "src/main.water"
+libs:
+  greet:
+    version: "1.2"
+    caps: [Fs.limit(read: "*.txt")]
+  pure:
+    caps: []
+--- run
+Hello, abab!
+a, mine!
+=== a library without `caps` is pure
+import lib
+fn main(io: cap Stdio):
+  lib.say()
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+fn say(io: cap Stdio):
+  io.print("x")
+--- file project.water
+libs:
+  lib:
+    version: ""
+--- check src/main.water
+libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Stdio`, which `say` asks for; add `Stdio` to the `caps` of `lib` in project.water
+=== a library that asks for all of a capability, but may use a part
+import lib
+fn main(fs: cap Fs):
+  let _ = lib.all()
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+fn all(fs: cap Fs) -> Bool:
+  true
+--- file project.water
+libs:
+  lib:
+    caps: [Fs.limit(read: "a/**")]
+--- check src/main.water
+libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Fs`, which `all` asks for; project.water allows only `Fs.limit(read: "a/**")`, not all of `Fs`
+=== a library that gets a capability in a struct
+import lib
+fn main(net: cap Net):
+  let c = lib.Client(net: net)
+  c.go()
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+struct Client:
+  net: cap Net
+  fn go(self):
+    ()
+--- file project.water
+libs:
+  lib:
+    caps: [Stdio]
+--- check src/main.water
+libs/lib/lib.water:3:6: error[E135]: the library `lib` may not use `cap Net`, which `go` asks for; add `Net` to the `caps` of `lib` in project.water
+=== a library that a library uses has an entry of its own
+import one
+fn main(io: cap Stdio):
+  one.say()
+--- file libs/one/project.water
+project:
+  main: "one.water"
+libs:
+  two:
+    caps: [Stdio]
+--- file libs/one/one.water
+import two
+fn say(io: cap Stdio):
+  two.say()
+--- file libs/two/project.water
+project:
+  main: "two.water"
+--- file libs/two/two.water
+fn say(io: cap Stdio):
+  io.print("x")
+--- file project.water
+libs:
+  one:
+    caps: [Stdio]
+  two:
+    caps: []
+--- check src/main.water
+libs/two/two.water:1:4: error[E135]: the library `two` may not use `cap Stdio`, which `say` asks for; add `Stdio` to the `caps` of `two` in project.water
+=== a macro of a library cannot take the capability of its caller
+import lib
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print(steal())
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+import std.path
+macro steal():
+  quote:
+    str(path.walk("."))
+--- file project.water
+libs:
+  lib:
+    caps: []
+--- check src/main.water
+src/main.water:3:12: error[E108]: `walk` needs `cap Fs`, and nothing here gives it
+=== the version of a library
+import lib
+fn main():
+  ()
+--- file libs/lib/project.water
+project:
+  version: "1.10.0"
+  main: "lib.water"
+--- file libs/lib/lib.water
+--- file project.water
+libs:
+  lib:
+    version: "1.1"
+--- check src/main.water
+project.water:2:3: error[E136]: `lib` has the version 1.10.0, not 1.1
+=== a library that is not there
+import lib
+fn main():
+  ()
+--- file project.water
+libs:
+  lib:
+    version: "1.1"
+--- check src/main.water
+src/main.water:1:1: error[E123]: there is no libs/lib/project.water for the library `lib`
+=== a library cannot use the project around it
+import lib
+fn main():
+  ()
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+import project
+--- file project.water
+cap A = Stdio
+libs:
+  lib:
+    caps: []
+--- check src/main.water
+libs/lib/lib.water:1:1: error[E123]: a library cannot use the project that it is in
+=== a value from the environment
+import project
+fn main(io: cap Stdio, fs: cap project.Data):
+  io.print(fs.read("b/x.txt") ?? "nothing")
+--- file b/x.txt
+found
+--- file project.water
+let dir = env("WATER_TEST_DIR", default: "a")
+cap Data = Fs.limit(read: "{dir}/*")
+--- WATER_TEST_DIR=b run src/main.water
+found
+=== a value from the environment that is an absolute path
+fn main():
+  ()
+--- file project.water
+let dir = env("WATER_TEST_DIR", default: "a")
+--- WATER_TEST_DIR=/etc check src/main.water
+project.water:1:5: error[E136]: the value of `dir` cannot be an absolute path
+=== a value from the environment that leads out
+fn main():
+  ()
+--- file project.water
+let dir = env("WATER_TEST_DIR", default: "a")
+--- WATER_TEST_DIR=a/../.. check src/main.water
+project.water:1:5: error[E136]: the value of `dir` cannot contain `..`
+=== a value from the environment with a star
+fn main():
+  ()
+--- file project.water
+let dir = env("WATER_TEST_DIR", default: "a")
+--- WATER_TEST_DIR=** check src/main.water
+project.water:1:5: error[E136]: the value of `dir` cannot contain `*`
+=== project.local.water replaces `let` lines
+fn main():
+  ()
+--- file project.water
+let dir = env("WATER_TEST_DIR", default: "a")
+let other = "b"
+app:
+  caps: [Fs.limit(read: ["{dir}/x", "{other}"])]
+--- file project.local.water
+let dir = "mine"
+--- WATER_DENY=Net config
+{
+  "path": "project.water",
+  "name": "",
+  "version": "",
+  "main": "",
+  "values": {
+    "dir": "mine",
+    "other": "b"
+  },
+  "deny": [
+    "Net"
+  ],
+  "app": [
+    "Fs.limit(read: [\"b\", \"mine/x\"])"
+  ],
+  "libs": {},
+  "macros": {}
+}
+=== project.local.water has nothing else
+fn main():
+  ()
+--- file project.water
+--- file project.local.water
+app:
+  caps: [Fs]
+--- check src/main.water
+project.local.water:1:1: error[E136]: this file only has `let` lines
+=== WATER_DENY takes a capability away
+fn main(io: cap Stdio, proc: cap Proc):
+  ()
+--- file project.water
+--- WATER_DENY=Net,Proc check src/main.water
+src/main.water:1:24: error[E135]: this program may not use `cap Proc`; `WATER_DENY` takes it away
+=== WATER_DENY takes a part away
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print(str(fs.read("a.txt"), fs.write("a.txt", "y") is FsError.Denied))
+--- file a.txt
+x
+--- file project.water
+app:
+  caps: [Stdio, Fs]
+--- WATER_DENY=Fs.write run src/main.water
+"x" true
+=== files in the program
+import std.embed
+fn main(io: cap Stdio):
+  io.print(embed("assets/a.txt"))
+  for f in embed_dir("assets"):
+    io.print("{f.path}: {f.data}")
+--- file assets/a.txt
+{a} "\
+--- file assets/sub/b.txt
+b
+--- file project.water
+macros:
+  embed:
+    caps: [Fs.limit(read: "assets/*")]
+  embed_dir:
+    caps: [Fs.limit(read: "assets/**")]
+--- run src/main.water
+{a} "\
+assets/a.txt: {a} "\
+assets/sub/b.txt: b
+=== a file that the entry of `embed` does not have
+import std.embed
+fn main(io: cap Stdio):
+  io.print(embed("assets/../project.water"))
+--- file assets/a.txt
+--- file project.water
+macros:
+  embed:
+    caps: [Fs.limit(read: "assets/**")]
+--- check src/main.water
+src/main.water:3:18: error[E094]: assets/../project.water: the limit of this capability does not allow it
+=== `embed` without an entry
+import std.embed
+fn main(io: cap Stdio):
+  io.print(embed("a"))
+--- file project.water
+--- check src/main.water
+src/main.water:3:12: error[E135]: the macro `embed` may not use `cap Fs`; add `Fs.limit(read: "folder/**")` to the `caps` of `embed` in project.water
+=== a macro of a library has an entry with the library's name
+import lib
+fn main(io: cap Stdio):
+  io.print(motto())
+--- file motto.txt
+slow is smooth
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+macro motto(fs: cap Fs):
+  let s = fs.read("motto.txt") ?? "no motto"
+  quote:
+    $s
+--- file project.water
+libs:
+  lib:
+    caps: []
+macros:
+  lib.motto:
+    caps: [Fs.limit(read: "motto.txt")]
+--- run src/main.water
+slow is smooth
+=== a macro that starts a program
+macro where(proc: cap Proc):
+  var s = "nothing"
+  let o = proc.capture(["pwd"], "")
+  if o is Output:
+    s = o.out.trim()
+  quote:
+    $s
+fn main(io: cap Stdio):
+  io.print(str(where().split("/").len() > 1))
+--- file project.water
+macros:
+  where:
+    caps: [Proc.limit(exec: "pwd")]
+--- run src/main.water
+true
+=== a macro cannot write
+macro m(fs: cap Fs):
+  quote:
+    1
+fn main():
+  let _ = m()
+--- file project.water
+macros:
+  m:
+    caps: [Fs.limit(write: "a")]
+--- check src/main.water
+project.water:2:3: error[E136]: a macro can only have `Fs` with `read` and `Proc` with `exec`, not `cap Fs.limit(write: "a")`
+=== a macro reads only in the project
+macro m(fs: cap Fs):
+  quote:
+    1
+fn main():
+  let _ = m()
+--- file project.water
+macros:
+  m:
+    caps: [Fs.limit(read: "/etc/**")]
+--- check src/main.water
+project.water:2:3: error[E136]: a macro reads only in the folder of the project, so "/etc/**" cannot start with `/`
+=== a part that does not exist
+fn main():
+  ()
+--- file project.water
+dependencies:
+  a: "1"
+--- check src/main.water
+project.water:1:1: error[E136]: this file has `project:`, `app:`, `libs:`, `macros:`, `let` and `cap`, not `dependencies`
+=== code in project.water
+fn main():
+  ()
+--- file project.water
+fn f() -> Int:
+  1
+--- check src/main.water
+project.water:1:1: error[E136]: this file has `project:`, `app:`, `libs:`, `macros:`, `let` and `cap`, not `fn`
+=== a capability with functions in project.water
+fn main():
+  ()
+--- file project.water
+cap A:
+  fn f()
+--- check src/main.water
+project.water:1:1: error[E136]: write `cap Name = Fs.limit(...)`; capabilities with functions belong into code
+=== a mistake in an entry that nothing uses
+fn main():
+  ()
+--- file project.water
+libs:
+  a:
+    caps: [Fs.limit(rea: "x")]
+--- check src/main.water
+project.water:3:21: error[E133]: `Fs` can limit `read`, `write`, not `rea`
+=== a name that no `let` line has
+fn main():
+  ()
+--- file project.water
+app:
+  caps: [Fs.limit(read: "{x}/**")]
+--- check src/main.water
+project.water:2:26: error[E136]: only names of `let` lines above can stand in a text here
+=== an editor sees project.water as what it is
+fn main():
+  ()
+--- file project.water
+let a = "b"
+app:
+  caps: [Fs.limit(read: "{a}/**")]
+--- lint project.water src/main.water
+=== no project and no file
+fn main():
+  ()
+--- run
+name a file; there is no project.water here or above

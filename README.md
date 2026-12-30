@@ -154,6 +154,24 @@ fn cheer(io: cap Stdio):
     io.print("hip hip hooray")
 ```
 
+**Projects.** `project.water` says what the program, each library and each macro may do. A library that asks for more does not
+compile. Files can become a part of the program. (Newer than 0.2.0.)
+
+```water
+project:
+  name: "shop"
+  main: "main.water"
+app:
+  caps: [Stdio, Fs.limit(read: "data/**")]
+libs:
+  stripe:
+    version: "1.2"
+    caps: [Net.limit(connect: "api.stripe.com:443")]
+macros:
+  embed:
+    caps: [Fs.limit(read: "assets/**")]
+```
+
 **C libraries.** Import the header and call it.
 
 ```water
@@ -184,7 +202,7 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 * **Tested:** Linux on arm64 and x86-64, and macOS on arm64. Every change builds the compiler and runs all tests on the three.
 * **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
   and command lines.
-* **Limits:** There is no TLS, no HTTP/2, no package manager and no editor support, and the syntax can change. Every task is a whole thread, and integers wrap around when they overflow.
+* **Limits:** There is no TLS, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread, and integers wrap around when they overflow.
 * **Be careful:** building a program runs its macros with your rights. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
 
 ## More

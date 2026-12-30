@@ -202,7 +202,7 @@ rule      = STRING
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
-macro     = 'macro' NAME '(' {NAME} ['..' NAME] ')' BLOCK(stmt)
+macro     = 'macro' NAME '(' {NAME} ['..' NAME] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
 attribute = '@' NAME ['(' {any} ')']
 test      = 'test' STRING ['(' {param} ')'] BLOCK(stmt)
 path      = NAME {'.' NAME}
@@ -709,10 +709,10 @@ Macros are **hygienic by default** using lexical scope sets (Racket-style):
 
 #### Inspecting & Transforming Reader Trees (`std.ast`)
 
-Macros are ordinary Water functions with zero capabilities—macros cannot touch `Fs` or `Net`, so a macro that finishes always gives the same result:
+Macros are ordinary Water functions. Without an entry in `project.water` they have no capabilities, so they cannot touch `Fs` or `Net`, and a macro that finishes always gives the same result:
 
 * **Execution model:** Macros compile and run at compile time as separate native processes.
-* **Capabilities:** Macro code is compiled with no Water capabilities (language-level purity).
+* **Capabilities:** A macro can ask for some after its other parameters, `macro embed(path, fs: cap Fs):`. Calls do not mention them. The project has to allow them under `macros:` in `project.water`, and the limits there apply. Only `Fs` with `read`, and `Proc` with `exec`, are possible. Paths start at the folder of `project.water`.
 * **Resource limit:** Macro processes are terminated if execution exceeds a timeout, 10 seconds by default. The build option `--macro-timeout=SECONDS` changes it, and `run`, `check` and `test` accept it too. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.
 * **Security note:** Macros run as native binaries, and nothing isolates them from the system. Do not build code whose macros you do not trust.
 
@@ -721,7 +721,7 @@ Macros are ordinary Water functions with zero capabilities—macros cannot touch
 * A name that is no macro stays as it is where a function call could stand. A block call that can only be a macro is the usual error.
 * Macros that expand without end stop at a depth of 200, which counts from the outermost call in the program.
 * The result can be returned: expanding it again changes nothing. Code in a `quote:` is not expanded before it is used.
-* Expansion runs in the compiler, so a macro still has no capabilities. The time it takes counts for the time limit of the macros that run, not of the one that waits.
+* Expansion runs in the compiler, so it needs no capability. The time it takes counts for the time limit of the macros that run, not of the one that waits.
 
 They pattern-match directly on the 4 reader node types:
 

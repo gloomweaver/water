@@ -9,6 +9,10 @@ fixes things.
 
 * Limits: `cap Fs.limit(read: "config/**")` in types and `fs.limit(read: "{dir}/**")` in code, also for `Net`, `Env`, `Proc`, `Stdio` and `Clock`.
   The compiler rejects what it can see, and the program checks the rest before each operation. Links cannot lead out of a limited `Fs`.
+* `project.water`: the name and main file of a project, what the program may do, its libraries and macros, and what each of them may do. A library
+  that asks for more is an error, whatever the program has. `water init` makes one. See [docs/permissions.md](docs/permissions.md).
+* `water build`, `run`, `check`, `test` and `ir` need no file name in a project. `water config` prints what the project and the environment allow.
+* Macros can ask for `Fs` and `Proc`, if `project.water` allows it. `std.embed` puts files into the program.
 * `Clock.monotonic`, for measuring time.
 
 **Changed:**
@@ -17,6 +21,7 @@ fixes things.
 
 **Fixed:**
 
+* `water lint` said that an import with the name of a hidden helper, such as `words`, is never used.
 * `water fmt` refused a file in which a line of an aligned table began with the token that lines it up.
 
 ## 0.2.0

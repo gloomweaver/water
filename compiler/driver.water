@@ -1,11 +1,13 @@
 # Loads modules, runs macros and `comptime` code, and turns IR into a program with a backend and the C compiler.
 import std.path
+import std.json
 import reader
 import ast
 import parser
 import fmt
 import repair
 import prog
+import manifest
 import types
 import emit
 import gen
@@ -70,6 +72,8 @@ struct Loader:
   # The items and the file of each module, for an editor
   items: [[ast.Item]] = []
   homes: [Int] = []
+  project: manifest.Project = manifest.Project()
+  parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
 
   # `path:line:col: error[code]: message`, with the source line
   fn show(self, e: Error) -> Str:
@@ -102,21 +106,158 @@ fn folder(p: Str) -> Str:
 
 # Reads `main` and everything it imports. The prelude is first and the main module is last.
 fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
-  module(&l, "", "std/prelude.water", files.library("").expect("the prelude"))?
+  let core = files.library("").expect("the prelude")
+  let first = add_source(&l, "std/prelude.water", core)
+  module(&l, "", "", first, "std/prelude.water", core)?
   if l.root == "":
     l.root = folder(main)
   let s = read_open(l.host.open, main) else(e):
     add_source(&l, main, "")
     return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
-  module(&l, "main", main, s)?
+  let file = add_source(&l, main, s)
+  load_project(&l, folder(main))?
+  module(&l, "main", "", file, main, s)?
   ()
+
+# ------------------------------------------------------------- project.water
+
+const PROJECT = "project.water"
+# The folder of the project around a folder, looking upwards, or None. The top folder of a git repository is the last one.
+fn project_dir(from: Str, sys: cap System) -> Str?:
+  var dir = from
+  for _ in 0..40:
+    return dir if exists(dir + PROJECT, sys.files)
+    return None if dir == "/" or exists(dir + ".git", sys.files)
+    dir = if dir == "" or dir.ends_with("../") then dir + "../" else folder(dir[0..dir.len() - 1])
+  None
+fn load_project(l: inout Loader, from: Str, sys: cap System) -> () | Error:
+  let deny = match sys.env.get("WATER_DENY"):
+    s: Str -> s
+    _ -> ""
+  for x in deny.split(","):
+    if x.trim() != "":
+      l.p.deny.push!(x.trim())
+  let dir = project_dir(from) else:
+    return ()
+  var values: [manifest.Value] = []
+  if exists(dir + "project.local.water", sys.files):
+    let s = read_open(l.host.open, dir + "project.local.water") ?? ""
+    let file = add_source(&l, dir + "project.local.water", s)
+    values = manifest.local(s, file, sys.env)?
+  l.project = read_project(&l, dir, values)?
+  l.p.dir = dir
+  # The names of its capabilities are a module.
+  var m = prog.Module(name: "project")
+  for b in l.project.names:
+    add_item(&l.p, &m, ast.Item(kind: b))?
+  l.p.project = l.p.mods.len()
+  l.done.set!("project", l.p.project)
+  add_module(&l, m, [], l.sources.len() - 1, Macros())
+  let app = l.project.app
+  if app is manifest.Entry:
+    l.p.grants.push!(prog.Grant(whom: "app", pos: app.pos, caps: app.caps))
+  for x in l.project.libs:
+    l.p.grants.push!(prog.Grant(whom: "lib " + x.name, pos: x.pos, caps: x.caps))
+  for x in l.project.macros:
+    l.p.grants.push!(prog.Grant(whom: "macro " + x.name, pos: x.pos, caps: x.caps))
+fn read_project(l: inout Loader, dir: Str, values: [manifest.Value], sys: cap System) -> manifest.Project | Error:
+  let s = read_open(l.host.open, dir + PROJECT) else(e):
+    let file = add_source(&l, dir + PROJECT, "")
+    return fail("E136", Pos(file: file, line: 1, col: 1), e.msg)
+  let file = add_source(&l, dir + PROJECT, s)
+  manifest.read(dir + PROJECT, dir, s, file, values, sys.env)
+fn add_module(l: inout Loader, m: prog.Module, items: [ast.Item], file: Int, own: Macros):
+  l.p.mods.push!(m)
+  if l.host.loose:
+    l.items.push!(items)
+    l.homes.push!(file)
+  l.macros.push!(own)
+
+# The project around a folder, for tools that need no more than the file. None without one, or if it has an error.
+fn project_of(from: Str, open: Map<Str, Str>, sys: cap System) -> manifest.Project?:
+  let dir = project_dir(from) else:
+    return None
+  let s = read_open(open, dir + PROJECT) ?? ""
+  match manifest.read(dir + PROJECT, dir, s, 0, [], sys.env):
+    x: manifest.Project -> x
+    Error -> None
+# The main file of the project around this folder, and the name of the program that it makes
+struct Main:
+  file: Str
+  out: Str
+fn in_project(sys: cap System) -> Bool:
+  project_dir("").has_value()
+fn main_file(sys: cap System) -> Main | IoError:
+  let dir = project_dir("") else:
+    return IoError(msg: "name a file; there is no {PROJECT} here or above")
+  var l = Loader(flags: [], limit: 0)
+  let its = read_project(&l, dir, []) else(e):
+    return IoError(msg: l.show(e))
+  return IoError(msg: "{its.path} does not say what `main` is") if its.main == ""
+  Main(file: path.join(dir, its.main), out: dir + (if its.name == "" then path.stem(its.main) else its.name))
+# What `water config` prints: the project as this build sees it, with the environment, `project.local.water` and `WATER_DENY`
+fn config(sys: cap System) -> json.Json | IoError:
+  var l = Loader(flags: [], limit: 0)
+  let done = config_of(&l) else(e):
+    return IoError(msg: l.show(e))
+  json.Json(value: done)
+fn config_of(l: inout Loader, sys: cap System) -> [json.Member] | Error:
+  let core = files.library("").expect("the prelude")
+  let first = add_source(&l, "std/prelude.water", core)
+  module(&l, "", "", first, "std/prelude.water", core)?
+  load_project(&l, "")?
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
+  let its = l.project
+  var app = json.Json()
+  if its.app.has_value() or not l.p.deny.is_empty():
+    app = texts(gen.allowed(&g, l.p, "app")?)
+  var libs: [json.Member] = []
+  for x in its.libs:
+    let caps = texts(gen.allowed(&g, l.p, "lib " + x.name)?)
+    libs.push!(json.Member(key: x.name, value: json.Json(value: [member("version", x.version), json.Member(key: "caps", value: caps)])))
+  var macros: [json.Member] = []
+  for x in its.macros:
+    macros.push!(json.Member(key: x.name, value: texts(gen.allowed(&g, l.p, "macro " + x.name)?)))
+  var out = [member("path", its.path), member("name", its.name), member("version", its.version), member("main", its.main)]
+  out.push!(json.Member(key: "values", value: json.Json(value: its.values.map(v => member(v.name, v.text)))))
+  out.push!(json.Member(key: "deny", value: texts(l.p.deny)))
+  out.push!(json.Member(key: "app", value: app))
+  out.push!(json.Member(key: "libs", value: json.Json(value: libs)))
+  out.push!(json.Member(key: "macros", value: json.Json(value: macros)))
+  out
+fn member(key: Str, text: Str) -> json.Member:
+  json.Member(key: key, value: json.Json(value: text))
+fn texts(xs: [Str]) -> json.Json:
+  json.Json(value: xs.map(x => json.Json(value: x)))
+
+# The file of a module in a library, and its name in the whole program. `rest` is empty for the main module of the library.
+struct Place:
+  name: Str
+  file: Str
+  lib: Str
+fn in_library(l: inout Loader, lib: Str, rest: Str, pos: Pos, sys: cap System) -> Place | Error:
+  if not l.parts.has(lib):
+    var dir = path.join(l.project.dir, "libs/" + lib) + "/"
+    # Somebody works on a library by itself, and those that it uses stand next to it.
+    if not exists(dir + PROJECT, sys.files) and exists("{l.project.dir}../{lib}/{PROJECT}", sys.files):
+      dir = "{l.project.dir}../{lib}/"
+    return fail("E123", pos, "there is no {dir}{PROJECT} for the library `{lib}`") if not exists(dir + PROJECT, sys.files)
+    let made = read_project(&l, dir, [])?
+    let want = l.project.lib(lib) else:
+      return fail("E136", pos, "`{lib}` is not among the `libs` of {l.project.path}")
+    return fail("E136", want.pos, "`{lib}` has the version {made.version}, not {want.version}") if not manifest.is_version(made.version, want.version)
+    return fail("E136", want.pos, "{made.path} does not say what `main` is") if made.main == ""
+    l.parts.set!(lib, made)
+  let its = l.parts[lib]
+  let main = path.join(its.dir, its.main)
+  let name = if rest == "" then lib else lib + "." + rest
+  Place(name: name, file: if rest == "" then main else path.join(folder(main), rest.replace(".", "/") + ".water"), lib: lib)
 fn add_source(l: inout Loader, path: Str, s: Str) -> Int:
   l.sources.push!(Source(path: path, text: s))
   l.p.files.push!(path)
   l.sources.len() - 1
 
-fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int | Error:
-  let file = add_source(&l, path, s)
+fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys: cap System) -> Int | Error:
   var top = Node(kind: reader.TOP, pos: Pos())
   if l.host.loose:
     let r = repair.read(s, file)
@@ -127,7 +268,7 @@ fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int
     top = reader.read(s, file)?
   # Imports come first, because macros from other modules decide how the rest parses.
   let imports = top.kids.filter(g => not g.kids.is_empty() and (g.kids[0].text == "import" or g.kids[0].text == "#import"))
-  var m = prog.Module(name: name)
+  var m = prog.Module(name: name, lib: lib)
   var macros = Macros()
   for g in imports:
     let done = import_group(&l, g, path, &m, &macros)
@@ -152,11 +293,7 @@ fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int
           l.host.errors.push!(done)
   else:
     add_items(&l.p, &m, items)?
-  l.p.mods.push!(m)
-  if l.host.loose:
-    l.items.push!(items)
-    l.homes.push!(file)
-  l.macros.push!(own)
+  add_module(&l, m, items, file, own)
   me
 
 fn import_group(l: inout Loader, g: Node, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
@@ -172,7 +309,7 @@ fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, m
     k = c_import(&l, header, folder(path), i.pos)?
     name = path_stem(header)
   else:
-    k = import_module(&l, i.path, i.pos)?
+    k = import_module(&l, i.path, m.lib, i.pos)?
     let parts = i.path.split(".")
     name = parts[parts.len() - 1]
   for e in l.macros[k].entries:
@@ -196,22 +333,28 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   let flags = l.flags
   let decls = cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.process) else(e):
     return fail("E123", pos, e.msg)
-  l.p.mods.push!(prog.Module(name: home, decls: decls))
-  if l.host.loose:
-    l.items.push!([])
-    l.homes.push!(-1)
-  l.macros.push!(Macros())
+  add_module(&l, prog.Module(name: home, decls: decls), [], -1, Macros())
   l.done.set!(key, k)
   k
 
-fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int | Error:
-  match name:
+fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap System) -> Int | Error:
+  match given:
     # Their contents are in the prelude.
     "std.core" | "std.fs" | "std.sync" | "std.net" | "std.test":
       return 0
     _ -> ()
+  let head = given[0..given.find(".") ?? given.len()]
+  let rest = if head == given then "" else given[head.len() + 1..given.len()]
+  if given == "project" and l.p.project >= 0:
+    return fail("E123", pos, "a library cannot use the project that it is in") if from != ""
+    return l.p.project
+  var at = Place(name: given, file: given.replace(".", "/") + ".water", lib: "")
+  if head != "std":
+    let its = if from == "" then l.project else l.parts[from]
+    at = if its.lib(head).has_value() then in_library(&l, head, rest, pos)? else if from != "" then in_library(&l, from, given, pos)? else Place(name: given, file: path.join(l.root, at.file), lib: "")
+  let name = at.name
   return l.done[name] if l.done.has(name)
-  var file = name.replace(".", "/") + ".water"
+  let file = at.file
   var source = ""
   match files.library(name):
     s: Str:
@@ -220,12 +363,12 @@ fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int |
       return fail("E199", pos, "`{name}` is not written yet") if name.starts_with("std.")
       if l.loading.contains(name):
         return fail("E123", pos, "`{name}` imports itself, directly or through another module")
-      file = path.join(l.root, file)
       let s = read_open(l.host.open, file) else(e):
         return fail("E123", pos, "cannot read module `{name}` from {e.msg}")
       source = s
   l.loading.push!(name)
-  let k = module(&l, name, file, source)?
+  let where = add_source(&l, file, source)
+  let k = module(&l, name, at.lib, where, file, source)?
   l.loading.pop!()
   l.done.set!(name, k)
   k
@@ -262,7 +405,9 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
       return fail("E091", a.call.pos, "no such macro")
     x: ast.MacroDecl:
       let tree = ast.Ty(kind: ast.Path(pos: x.name.pos, name: "Ast", args: [], mark: 0))
-      let params = x.params.map(n => ast.Param(name: n, ty: tree))
+      var params = x.params.map(n => ast.Param(name: n, ty: tree))
+      for c in x.caps:
+        params.push!(c)
       var body = x.body
       if x.many:
         # The rest comes as one block.
@@ -471,7 +616,7 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
     return skipped[call.text] if skipped.has(call.text)
     p.mods.push!(mine)
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
-  let made = gen.macro_program(&g, p, m.module, call.text)
+  let made = gen.macro_program(&g, p, m.module, call)
   truncate(&p, before)
   match made:
     o: gen.Output:
@@ -536,12 +681,27 @@ fn module_text(from: Str, name: Str, open: Map<Str, Str>, fs: cap Fs) -> Str?:
   let s = files.library(name)
   return s if s is Str
   var dir = folder(from)
+  let head = name[0..name.find(".") ?? name.len()]
   while true:
     let s = read_open(open, path.join(dir, name.replace(".", "/") + ".water"))
     return s if s is Str
+    let lib = path.join(dir, "libs/" + head)
+    let its = read_open(open, "{lib}/{PROJECT}")
+    if its is Str:
+      let main = main_in(its)
+      let file = if head == name then main else path.join(folder(main), name[head.len() + 1..name.len()].replace(".", "/") + ".water")
+      return read_open(open, path.join(lib, file)) ?? "" if main != ""
     return None if dir == "" or dir == "/"
     dir = folder(dir[0..dir.len() - 1])
   None
+
+# `main` in the text of a `project.water`, or an empty text
+fn main_in(text: Str) -> Str:
+  for g in groups(text):
+    if g.kids.len() == 2 and g.kids[0].text == "project":
+      for x in g.kids[1].kids:
+        return reader.unescape(x.kids[2].text) if x.kids.len() == 3 and x.kids[0].text == "main" and x.kids[2].kind == reader.STR
+  ""
 
 # ------------------------------------------------------------- programs that run while the compiler works
 
@@ -628,9 +788,16 @@ struct Look:
 # `root` is the folder that imports start from, or empty for the one of `main`.
 fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sys: cap System) -> Look:
   var l = Loader(flags: flags, limit: limit, root: root, host: Host(loose: true, open: open))
-  let loaded = load(&l, main)
-  if loaded is Error:
-    l.host.errors.push!(loaded)
+  let file = path.name(main)
+  let settings = file == PROJECT or file == "project.local.water"
+  if settings:
+    let checked = check_project(&l, folder(main))
+    if checked is Error:
+      l.host.errors.push!(checked)
+  else:
+    let loaded = load(&l, main)
+    if loaded is Error:
+      l.host.errors.push!(loaded)
   for r in l.host.running.values():
     sys.process.stop(r.child)
   l.host.running = Map()
@@ -642,13 +809,22 @@ fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sys
     g.notes.error!(e)
   for n in l.host.broken:
     g.notes.broken.set!(n, true)
-  if l.p.mods.len() > 0:
+  if l.p.mods.len() > 0 and not settings:
     let done = gen.program(&g, l.p, gen.CHECK)
     if done is Error:
       g.notes.error!(done)
   for e in g.ts.errors:
     g.notes.error!(e)
   Look(l: l, g: g)
+
+# Reads a `project.water` by itself, as an editor shows it.
+fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
+  let core = files.library("").expect("the prelude")
+  let first = add_source(&l, "std/prelude.water", core)
+  module(&l, "", "", first, "std/prelude.water", core)?
+  load_project(&l, dir)?
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
+  gen.check_grants(&g, l.p)
 
 fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, old: inout Map<Str, types.Old>, sys: cap System) -> Str | Error:
   load(&l, main)?

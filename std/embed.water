@@ -1,0 +1,44 @@
+# Files that become a part of the program. `project.water` says which ones:
+#
+#   macros:
+#     embed:
+#       caps: [Fs.limit(read: "assets/**")]
+#
+# Paths start at the folder of `project.water`.
+
+struct Embedded:
+  path: Str
+  data: Str
+
+# `embed("assets/logo.png")` is the content of the file when the program was built.
+macro embed(path, fs: cap Fs):
+  let data = fs.read(literal(path)) else(e):
+    Ast.error(path, e.msg)
+  quote:
+    $data
+
+# `embed_dir("assets")` is a list with all files in the folder and the folders in it, as `Embedded`. Their paths start with the given one.
+macro embed_dir(path, fs: cap Fs):
+  var out = []
+  collect(literal(path), &out, fs) else(e):
+    Ast.error(path, e.msg)
+  let all = out.map(fn(f: Embedded) -> Ast:
+    let name = f.path
+    let data = f.data
+    quote:
+      Embedded(path: $name, data: $data)
+  )
+  quote:
+    [$..all]
+
+fn literal(path: Ast) -> Str:
+  if path.kind() != "string":
+    Ast.error(path, "write the path as a plain text")
+  path.text()
+fn collect(dir: Str, out: inout [Embedded], fs: cap Fs) -> () | FsError:
+  for name in fs.list(dir)?.sort():
+    let path = "{dir}/{name}"
+    if fs.info(path)?.is_dir:
+      collect(path, &out)?
+    else:
+      out.push!(Embedded(path: path, data: fs.read(path)?))

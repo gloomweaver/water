@@ -75,11 +75,13 @@ fn collect_macros(top: Node, module: Int) -> Map<Str, Macro>:
   for g in top.kids:
     let ks = g.kids
     continue if ks.len() != 4 or ks[0].text != "macro" or ks[2].kind != reader.PARENS or ks[3].kind != reader.BLOCK
-    let params = ks[2].kids.map(p => p.kids[p.kids.len() - 1].text)
+    # Capabilities have a type, and calls do not mention them.
+    let plain = ks[2].kids.filter(p => p.kids.len() < 3)
+    let params = plain.map(p => p.kids[p.kids.len() - 1].text)
     var m = Macro(params: params, pos: ks[1].pos, module: module, template: None)
-    for p in ks[2].kids:
+    for p in plain:
       m.many = p.kids[0].is_op("..")
-    if ks[3].kids.len() == 1 and not m.many:
+    if ks[3].kids.len() == 1 and not m.many and plain.len() == ks[2].kids.len():
       let q = ks[3].kids[0].kids
       if q.len() == 2 and q[0].text == "quote" and q[1].kind == reader.BLOCK and is_simple(q[1], params):
         m.template = q[1]
@@ -819,15 +821,23 @@ struct Parser:
     let inner = gs[at.i].kids[at.p].kids
     at.p += 1
     var ps = []
+    var caps: [ast.Param] = []
     var many = false
     for i in 0..inner.len():
       var q = at_group(inner, i)
+      if is_kind(inner, q, reader.ID) and is_at(inner, q, 1, ":") and is_at(inner, q, 2, "cap"):
+        let c = name(inner, &q)?
+        q.p += 1
+        caps.push!(ast.Param(name: c, ty: self.ty!(inner, &q)?))
+        done(inner, q)?
+        continue
+      return reader.fail("G007", inner[i].pos, "capabilities come after the other parameters") if not caps.is_empty()
+      if many:
+        return reader.fail("G007", inner[i - 1].pos, "only the last parameter can take the rest of the arguments")
       many = eat(inner, &q, "..")
-      if many and i + 1 < inner.len():
-        return reader.fail("G007", inner[i].pos, "only the last parameter can take the rest of the arguments")
-      return reader.fail("G007", inner[i].pos, "macro parameters have no types") if q.end != q.p + 1
+      return reader.fail("G007", inner[i].pos, "macro parameters have no types, except for capabilities, as in `fs: cap Fs`") if q.end != q.p + 1
       ps.push!(name(inner, &q)?)
-    ast.MacroDecl(name: n, params: ps, many: many, body: self.body!(gs, &at)?)
+    ast.MacroDecl(name: n, params: ps, caps: caps, many: many, body: self.body!(gs, &at)?)
 
   # `name: Type = value`
   fn decl(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:

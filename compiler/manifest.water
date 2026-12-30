@@ -1,0 +1,192 @@
+# `project.water`: what a project is called, which libraries it has, and what each part of it may do. It has the syntax of a program
+# but is data: nothing in it runs.
+import ast
+import parser
+import prog
+import reader
+
+type Node = reader.Node
+type Pos = reader.Pos
+type Error = reader.Error
+
+# A library or a macro
+struct Entry:
+  name: Str
+  pos: Pos
+  version: Str = ""
+  caps: [ast.Path] = []
+# A name for text: `let NAME = "..."`, or what `env` found
+struct Value:
+  name: Str
+  text: Str
+struct Project:
+  path: Str = ""  # empty if there is no such file
+  dir: Str = ""  # its folder, with a slash at the end unless it is empty
+  name: Str = ""
+  version: Str = ""
+  main: Str = ""
+  values: [Value] = []
+  names: [ast.Bundle] = []
+  app: Entry? = None
+  libs: [Entry] = []
+  macros: [Entry] = []
+
+  fn lib(self, name: Str) -> Entry?:
+    for x in self.libs:
+      return x if x.name == name
+    None
+
+fn bad(pos: Pos, msg: Str) -> Error:
+  reader.fail("E136", pos, msg)
+
+# `local` has other values for some of the `let` lines.
+fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env) -> Project | Error:
+  let top = reader.read(text, file)?
+  var out = Project(path: path, dir: dir)
+  for g in top.kids:
+    let ks = g.kids
+    let pos = ks[0].pos
+    match ks[0].text:
+      "let":
+        let v = value(g)?
+        return bad(pos, "`{v.name}` is declared twice") if found(out.values, v.name).has_value()
+        out.values.push!(Value(name: v.name, text: found(local, v.name) ?? v.text))
+      "cap":
+        let line = filled(g, out.values)?
+        for it in parser.parse_plain(Node(kind: reader.TOP, pos: pos, kids: [line]))?:
+          match it.kind:
+            b: ast.Bundle -> out.names.push!(b)
+            _:
+              return bad(pos, "write `cap Name = Fs.limit(...)`; capabilities with functions belong into code")
+      "project":
+        for x in section(g)?:
+          let s = text_of(x)?
+          match x.name.text:
+            "name":
+              return bad(x.name.pos, "a name has only letters, digits, `_` and `-`") if not is_name(s)
+              out.name = s
+            "version":
+              out.version = s
+            "main":
+              out.main = s
+            _:
+              return bad(x.name.pos, "a project has `name`, `version` and `main`, not `{x.name.text}`")
+      "app":
+        return bad(pos, "`app` stands here twice") if out.app.has_value()
+        out.app = entry("app", pos, section(g)?, false, out.values)?
+      "libs" | "macros":
+        for x in section(g)?:
+          return bad(x.name.pos, "a name is followed by `:` and an indented block with `caps`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
+          let e = entry(dotted(x), x.name.pos, lines(x.value[0])?, ks[0].text == "libs", out.values)?
+          let all = if ks[0].text == "libs" then out.libs else out.macros
+          return bad(e.pos, "`{e.name}` stands here twice") if all.map(y => y.name).contains(e.name)
+          if ks[0].text == "libs" then out.libs.push!(e) else out.macros.push!(e)
+      _:
+        return bad(pos, "this file has `project:`, `app:`, `libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
+  out
+
+fn found(all: [Value], name: Str) -> Str?:
+  for v in all:
+    return v.text if v.name == name
+  None
+
+# `name: value` in a section. The name of a macro in a library has dots.
+struct Line:
+  name: Node
+  more: [Node] = []
+  value: [Node] = []
+fn dotted(x: Line) -> Str:
+  x.name.text + x.more.map(n => n.text).join("")
+fn section(g: Node) -> [Line] | Error:
+  let ks = g.kids
+  # The reader puts the block of `name:` behind the name.
+  if ks.len() == 2 and ks[1].kind == reader.BLOCK then lines(ks[1]) else bad(ks[0].pos, "`{ks[0].text}:` needs an indented block")
+fn lines(block: Node) -> [Line] | Error:
+  var out: [Line] = []
+  for g in block.kids:
+    let ks = g.kids
+    var i = 1
+    while i + 1 < ks.len() and ks[i].is_op(".") and ks[i + 1].kind == reader.ID:
+      i += 2
+    let block_ = i < ks.len() and ks[i].kind == reader.BLOCK
+    return bad(ks[0].pos, "expected `name: value`") if ks[0].kind != reader.ID or i >= ks.len() or not (block_ or ks[i].is_op(":"))
+    out.push!(Line(name: ks[0], more: ks[1..i], value: ks[(if block_ then i else i + 1)..ks.len()]))
+  out
+fn text_of(x: Line) -> Str | Error:
+  return bad(x.name.pos, "`{x.name.text}` needs a text") if x.value.len() != 1 or x.value[0].kind != reader.STR
+  reader.unescape(x.value[0].text)
+
+fn entry(name: Str, pos: Pos, all: [Line], version: Bool, values: [Value]) -> Entry | Error:
+  var out = Entry(name: name, pos: pos)
+  for x in all:
+    match x.name.text:
+      "version" if version:
+        out.version = text_of(x)?
+      "caps":
+        return bad(x.name.pos, "`caps` needs a list, such as `[Stdio, Fs.limit(read: \"data/**\")]`") if x.value.len() != 1 or x.value[0].kind != reader.BRACKETS
+        let list = filled(x.value[0], values)?
+        for i in 0..list.kids.len():
+          var at = parser.at_group(list.kids, i)
+          out.caps.push!(parser.cap_member(list.kids, &at)?)
+          parser.done(list.kids, at)?
+      _:
+        return bad(x.name.pos, "`{name}` has " + (if version then "`version` and `caps`" else "`caps`") + ", not `{x.name.text}`")
+  out
+
+# `let NAME = "text"` or `let NAME = env("VAR", default: "text")`
+fn value(g: Node, env: cap Env) -> Value | Error:
+  let ks = g.kids
+  let form = bad(ks[0].pos, "write `let name = \"text\"` or `let name = env(\"NAME\", default: \"text\")`")
+  return form if ks.len() < 4 or ks[1].kind != reader.ID or not ks[2].is_op("=")
+  var text = ""
+  if ks.len() == 4 and ks[3].kind == reader.STR:
+    text = reader.unescape(ks[3].text)
+  else:
+    return form if ks.len() != 5 or ks[3].text != "env" or ks[4].kind != reader.PARENS or ks[4].kids.len() != 2
+    let a = ks[4].kids[0].kids
+    let b = ks[4].kids[1].kids
+    return form if a.len() != 1 or a[0].kind != reader.STR or b.len() != 3 or b[0].text != "default" or b[2].kind != reader.STR
+    text = match env.get(reader.unescape(a[0].text)):
+      s: Str -> s
+      _ -> reader.unescape(b[2].text)
+  # It stands inside of rules, and must not change what they mean.
+  for c in ["*", "..", "\"", "\\", "{{", "}}", "\n", "\0"]:
+    return bad(ks[1].pos, "the value of `{ks[1].text}` cannot contain " + (if c == "\n" or c == "\0" then "control characters" else "`{c}`")) if text.contains(c)
+  return bad(ks[1].pos, "the value of `{ks[1].text}` cannot be an absolute path") if text.starts_with("/")
+  return bad(ks[1].pos, "the value of `{ks[1].text}` is empty") if text == ""
+  Value(name: ks[1].text, text: text)
+
+# The tree with `{name}` in texts replaced by its value
+fn filled(n: Node, values: [Value]) -> Node | Error:
+  return n if n.is_atom()
+  var out = n
+  if n.kind == reader.TEXT:
+    var text = ""
+    for g in n.kids:
+      let k = g.kids[0]
+      if k.kind == reader.STR:
+        text += k.text[1..k.text.len() - 1]
+      else:
+        let name = if k.kids.len() == 1 and k.kids[0].kids.len() == 1 then k.kids[0].kids[0].text else ""
+        let v = found(values, name) else:
+          return bad(k.pos, "only names of `let` lines above can stand in a text here")
+        text += v
+    return Node(kind: reader.STR, pos: n.pos, text: "\"" + text + "\"")
+  for i in 0..n.kids.len():
+    out.kids[i] = filled(n.kids[i], values)?
+  out
+
+# The `let` lines of `project.local.water`
+fn local(text: Str, file: Int, env: cap Env) -> [Value] | Error:
+  var out: [Value] = []
+  for g in reader.read(text, file)?.kids:
+    return bad(g.pos, "this file only has `let` lines") if g.kids[0].text != "let"
+    out.push!(value(g)?)
+  out
+fn is_name(s: Str) -> Bool:
+  for i in 0..s.len():
+    return false if not reader.id_char(s[i]) and s[i] != U8('-')
+  s != "" and s[0] != U8('-')
+# Whether the version of a library is the one that the project wants, or a later one with the same beginning
+fn is_version(have: Str, want: Str) -> Bool:
+  want == "" or have == want or have.starts_with(want + ".")

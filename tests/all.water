@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -79,6 +79,11 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for f in tests_in("tests/check", ".txt")?:
       for c in cases(sys.fs.read(f)?):
         jobs.push!(Job(kind: "same", name: f + ": " + c.name, src: c.src, want: c.want))
+  if wanted(parts, "project"):
+    let parts = sys.fs.read("tests/project/cases.txt")?.split("\n=== ")
+    for part in parts[1..parts.len()]:
+      let line = part.find("\n") ?? 0
+      jobs.push!(Job(kind: "project", name: part[0..line], src: part[line + 1..part.len()]))
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -160,6 +165,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
     "option" -> option(j, set, w)
+    "project" -> in_project(j, set, w)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
     _ -> syntax(j, set)
@@ -255,13 +261,16 @@ fn init(set: Setup, sys: cap System) -> Str | Fail:
   let file = dir + "/main.water"
   let made = water(set, [], ["init", dir], "")?
   return "  code {made.code}\n{made.err}" if made.code != 0
-  return "  does not say `cd '{dir}'`\n{made.out}" if not made.out.contains("  cd '{dir}'\n  water run main.water\n  water test main.water\n")
+  return "  does not say `cd '{dir}'`\n{made.out}" if not made.out.contains("  cd '{dir}'\n  water run\n  water test\n")
   for command in ["lint", "check", "fmt --check", "test", "run"]:
     var args = command.split(" ")
     args.push!(file)
     let o = water(set, [], args, "")?
     return "  {command}: code {o.code}\n{o.out}{o.err}" if o.code != 0
     return "  {command} says\n{o.out}{o.err}" if command != "test" and (o.err != "" or o.out != (if command == "run" then "Hello, world!\n" else ""))
+  let settings = water(set, [], ["lint", dir + "/project.water"], "")?
+  return "  project.water:\n{settings.out}{settings.err}" if settings.code != 0 or settings.out != ""
+  return "  project.water has no name" if not sys.fs.read(dir + "/project.water")?.contains("name: \"app\"")
   sys.fs.write(file, "mine")?
   let again = water(set, [], ["init", dir], "")?
   return "  a second time: code {again.code}" if again.code != 1 or not again.err.contains("already there")
@@ -284,6 +293,37 @@ fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let slow = j.want.starts_with("E")
   let fine = o.code == 1 and o.err.contains(j.want) and (not slow or o.err.contains("within 1 second;"))
   if fine then "" else "  want {j.want}, got {o.code}\n{o.err}"
+
+# ------------------------------------------------------------- projects
+
+# Writes the files of a case into a folder, and runs the compiler there.
+fn in_project(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/p{w}"
+  if sys.fs.info(dir).has_value():
+    remove(dir)?
+  # The compiler looks no further for a project than a repository goes.
+  path.make_dirs(dir + "/.git")?
+  let parts = ("\n--- file src/main.water\n" + j.src).split("\n--- ")
+  for part in parts[1..parts.len() - 1]:
+    let line = part.find("\n") ?? part.len()
+    let file = path.join(dir, part["file ".len()..line])
+    path.make_dirs(path.parent(file))?
+    sys.fs.write(file, part[min(line + 1, part.len())..part.len()])?
+  let last = parts[parts.len() - 1]
+  let line = last.find("\n") ?? last.len()
+  let here = sys.env.get("PWD") ?? "."
+  let full = if set.water.starts_with("/") then set.water else path.join(here, set.water)
+  var command = ["sh", "-c", "cd \"$0\" && exec env \"$@\"", dir, "WATER_VERIFY=1"]
+  let words = last[0..line].split(" ")
+  let vars = words.filter(x => x.contains("="))
+  for x in vars:
+    command.push!(x)
+  command.push!(full)
+  for x in words[vars.len()..words.len()]:
+    command.push!(x)
+  let o = sys.proc.capture(command, "")?
+  let got = o.out + (if o.code == 0 then "" else o.err.lines().get(0) ?? "")
+  differs(last[line..last.len()].trim(), got.trim(), o.err)
 
 # ------------------------------------------------------------- editors
 

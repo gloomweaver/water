@@ -401,11 +401,16 @@ class P:
         if w == "macro":
             self.p += 1; nm = self.name(); ps = []
             if not self.kind("parens"): self.fail("G007")
-            groups = self.take().kids
-            for g in groups:
-                q = P(g.kids, g.pos); rest = q.eat("..")
-                if rest and g is not groups[-1] or len(g.kids) != 1 + rest: raise Err("G007", g.pos)
-                ps.append(".." * rest + q.name())
+            rest, caps = None, False
+            for g in self.take().kids:
+                q = P(g.kids, g.pos)
+                if q.kind("id") and q.is_(":", 1) and q.is_("cap", 2):
+                    n = q.name(); q.p += 1; ps.append(S(n, q.type())); q.done(); caps = True; continue
+                if caps: raise Err("G007", g.pos)
+                if rest: raise Err("G007", rest)
+                rest = g.pos if q.eat("..") else None
+                if len(g.kids) != 1 + bool(rest): raise Err("G007", g.pos)
+                ps.append(".." * bool(rest) + q.name())
             r = S("macro", nm, S(*ps), self.body()); self.done(); return r
         if w == "test":
             self.p += 1

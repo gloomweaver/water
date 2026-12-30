@@ -123,3 +123,46 @@ impl Mailer for SmtpMailer:
 * **A struct as a capability** has to last as long as what keeps it. `App(mail: SmtpMailer.new(...))` in a `let` is an error if the mailer would end with the statement; give it a `let` of its own first.
 * **Domain limits** are ordinary functions: `fn limit(self, repo: Str) -> RepoCap`.
 * **Bundling:** A plain struct with `cap` fields works like any other. `+` stays the short form that also fills in arguments.
+
+## `project.water`
+
+```water
+project:
+  name: "my_app"
+  version: "0.1.0"
+  main: "src/main.water"
+
+let assets = env("ASSETS_DIR", default: "assets")
+cap AppData = Fs.limit(read: "data/**", write: "data/**")
+
+app:
+  caps: [Stdio, AppData, Net.limit(connect: "api.stripe.com:443")]
+
+libs:
+  stripe:
+    version: "1.2"
+    caps: [Net.limit(connect: "api.stripe.com:443")]
+  json:
+    version: "2.0"
+    caps: [] # strictly pure (default if omitted)
+  sqlite:
+    version: "0.9"
+    caps: [Ffi.Unsafe, AppData]
+
+macros:
+  sql_check:
+    caps: [Fs.limit(read: "schema/**")]
+  embed:
+    caps: [Fs.limit(read: "{assets}/**")]
+```
+
+The file is optional, stands in the project's top folder, and **is data that never runs**. Anything but the above is an error. The compiler looks for it from the main file upwards.
+
+* **`app`:** what the program may do. Without it, `main` gets what it asks for. With it, everything `main` asks for has to be in the list, and gets the limits from there.
+* **`libs`:** A library is a folder `libs/NAME/` with a `project.water` of its own; nothing is downloaded. Its version has to begin with the one that is written here. `import stripe` loads its `main`, and `import stripe.schema` the file `schema.water` next to that. The libraries of a library are in `libs/` of the project too.
+* **Ceiling of a library:** No function of it that the program uses may ask for more than `caps`, whatever the caller holds. A plain `cap Net` asks for all of `Net`. Without `caps` the library is pure. The error names the function, what it asks for and the line to add. Only the project's own file decides, also for a library that a library uses. `std`, and capabilities that programs declare themselves, need no entry.
+* **`macros`:** A macro asks for a capability at the end of its parameters, `macro sql_check(query, fs: cap Fs):`, and gets it with the limits from here. A macro of a library is `stripe.schema:`. Only `Fs` with `read`, and `Proc` with `exec`, are possible, and no rule can lead out of the project's folder, where its paths start. `std.embed` has macros that put files into the program. `[choice]`
+* **`env("NAME", default: "text")`** is read when building, and its value is plain text in a rule. `..` and absolute paths are errors.
+* `project.local.water`, which git should ignore, may replace `let` lines. `WATER_DENY="Proc, Fs.write"` takes away for one build. `water config` prints the result as JSON.
+* **Without a file name**, `water build`, `run`, `check`, `test` and `ir` take `main` from here, and the program gets the name of the project.
+* `import project` gives code the `cap` names of the file: `api: cap project.AppData`.

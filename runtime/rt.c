@@ -1347,6 +1347,13 @@ Ast *rt_ast_expand(Ast *a) {
   if (!read_all(b, len)) exit(1);
   a = decode(&p); free(b); return a;
 }
+// The folder where the paths of a macro start
+void rt_start_in(Str *dir) {
+  static int done; if (done) return;
+  done = 1; if (!dir->n) return;
+  char *c = cstr(dir); if (chdir(c)) { fprintf(stderr, "cannot enter %s\n", c); exit(1); }
+  free(c);
+}
 int rt_macro_serve(void **fns) {
   ct_start(); uint32_t len;
   while (read_all((char *)&len, 4)) {

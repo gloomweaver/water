@@ -32,7 +32,7 @@ not mean that somebody tried to break it.
 ## What Water does not protect
 
 - **Building runs code.** Macros that compute and `comptime` run as separate native processes with **all your rights**. The
-  language gives them no capabilities, and a time limit stops them, but the operating system does not confine them. A bug in
+  language gives them only what `macros:` in `project.water` lists, and a time limit stops them, but the operating system does not confine them. A bug in
   the compiler is enough to get out. This holds for `water check`, `water lint` and `water lsp`, too, so
   opening a file in an editor can run its macros. The VS Code extension waits until you trust the folder. Do not build or check code that you do not trust,
   except in a container or a virtual machine. `water fmt` runs nothing.
