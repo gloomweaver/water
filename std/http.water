@@ -1,11 +1,15 @@
 # SPDX-License-Identifier: MIT-0
 
-# HTTP/1.1 over `cap Net`. There is no TLS, so `https:` addresses are an error. Use this inside a trusted network, or behind
-# a server that handles TLS and slow clients.
+# HTTP/1.1 over `cap Net`.
 #
-# A client:
+# A client, for `https:` and `http:` addresses:
 #
-#   let res = http.get("http://example.com/", net)?
+#   let res = http.get("https://example.com/", net)?
+#
+# With `https:`, the server has to prove its name with a certificate that the system trusts. If it cannot, nothing is sent, and
+# the error is `NetError.Untrusted`.
+#
+# The server has no TLS. Use it inside a trusted network, or behind another one that handles TLS and slow clients.
 #
 # A server answers with a handler for `App`, which may use any capability. Requests run at the same time, each in its own
 # task, so the handler cannot change variables:
@@ -87,11 +91,14 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   let to = parse_url(req.url)?
   return HttpErr(msg: "not a method: `" + req.method + "`") if not is_token(req.method)
   var headers = [Header(name: "Host", value: to.authority)]
+  # Some servers, such as api.github.com, refuse requests that do not name a program.
+  if req.header("User-Agent") is None:
+    headers.push!(Header(name: "User-Agent", value: "water"))
   for h in req.headers:
     headers.push!(h)
   let length = req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
   let head = head_text(req.method + " " + to.target + " HTTP/1.1", headers, if_some(length, req.body.len()))?
-  let conn = net.connect(to.host, to.port, limits.timeout)?
+  let conn = if to.secure then net.connect_tls(to.host, to.port, limits.timeout)? else net.connect(to.host, to.port, limits.timeout)?
   let res = exchange(conn, head, req, limits, net)
   net.close(conn)
   res
@@ -436,7 +443,8 @@ fn is_clean(s: Str) -> Bool:
   true
 
 struct Url:
-  # As in the Host header: with `[]` around an IPv6 address, and the port unless it is 80.
+  secure: Bool
+  # As in the Host header: with `[]` around an IPv6 address, and the port as it was written.
   authority: Str
   host: Str
   port: Int
@@ -444,12 +452,12 @@ struct Url:
 
 fn parse_url(url: Str) -> Url | HttpErr:
   let low = url.lower()
-  return HttpErr(msg: "std.http has no TLS, so it cannot open `" + url + "`") if low.starts_with("https://")
-  return HttpErr(msg: "an address starts with `http://`, unlike `" + url + "`") if not low.starts_with("http://")
+  let secure = low.starts_with("https://")
+  return HttpErr(msg: "an address starts with `https://` or `http://`, unlike `" + url + "`") if not secure and not low.starts_with("http://")
   for i in 0..url.len():
     if url[i] <= 32 or url[i] >= 127:
       return HttpErr(msg: "an address has only printable ASCII characters; encode others with `http.encode`")
-  let whole = url[7..url.len()].split("#")[0]
+  let whole = url[(if secure then 8 else 7)..url.len()].split("#")[0]
   var end = 0
   while end < whole.len() and whole[end] != 47 and whole[end] != 63:
     end += 1
@@ -460,7 +468,7 @@ fn parse_url(url: Str) -> Url | HttpErr:
   if authority.contains("@") or authority.contains("\\"):
     return HttpErr(msg: "a name or password in an address is not supported")
   var host = authority
-  var port = 80
+  var port = if secure then 443 else 80
   # The `:` of a port comes after the `]` of an IPv6 address.
   let from = match authority.find("]"):
     i: Int -> i + 1
@@ -476,7 +484,7 @@ fn parse_url(url: Str) -> Url | HttpErr:
     host = host[1..host.len() - 1]
   if host.is_empty() or host.contains("[") or host.contains("]") or port < 1 or port > 65535:
     return HttpErr(msg: "bad host or port in `" + url + "`")
-  Url(authority: authority, host: host, port: port, target: target)
+  Url(secure: secure, authority: authority, host: host, port: port, target: target)
 
 # Replaces `%41` by `A`. A `%` without two digits stays as it is.
 fn decode(s: Str) -> Str:

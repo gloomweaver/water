@@ -751,6 +751,7 @@ int64_t rt_error_kind(void) {
     case ETIMEDOUT: return 4;
     case ECONNREFUSED: return 5;
     case EPIPE: case ECONNRESET: case ENOTCONN: case EBADF: return 6;
+    case -1: return 7;  // only from `tls.c`
     default: return 0;
   }
 }
@@ -759,7 +760,9 @@ int64_t rt_error_kind(void) {
 // Open files are here, too. A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
 
 enum { CONN, LISTENER, FILE_, UDP };
-typedef struct { int64_t id; int fd, wake[2], users; signed char kind; char closing; } Sock;
+// What `tls.c` does for an encrypted connection, in place of `recv` and `send`. The functions that can fail return -1 and call `rt_net_failed`.
+typedef struct { ssize_t (*read)(void *, char *, size_t); int (*write)(void *, const char *, size_t); void (*finish)(void *), (*stop)(void *), (*end)(void *); const char *(*peer)(void *); } Tls;
+typedef struct { int64_t id; int fd, wake[2], users; signed char kind; char closing; void *tls; const Tls *how; } Sock;
 // There are 16 tables, each with a lock of its own, so that tasks do not wait for each other: a task puts all it opens into one of them.
 // The lowest 4 bits of a number say which table, the next 28 the place in it, and the upper half counts how often that place was used. Free
 // places have the kind -1 and hold the next free one in `users`.
@@ -780,7 +783,7 @@ static int64_t sock_add(int fd, int *wake, char kind) {
     if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 16; t->all = realloc(t->all, t->cap * sizeof *t->all); if (!t->all) die_oom(); }
     i = t->n++; id = i << 4 | mine | 1LL << 32;
   }
-  t->all[i] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, kind, 0};
+  t->all[i] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, kind, 0, 0, 0};
   pthread_mutex_unlock(&t->lock);
   return id;
 }
@@ -797,6 +800,7 @@ static Sock sock_get(int64_t id, char kind) {
 static Sock sock_take(struct Socks *t, Sock *s) { Sock r = *s; s->kind = -1; s->users = t->free; t->free = s - t->all; return r; }
 static void sock_close(Sock s) {
   if (s.fd < 0) return;
+  if (s.tls) s.how->end(s.tls);
   if (s.wake[0] >= 0) { close(s.wake[0]); close(s.wake[1]); }
   else if (s.kind == CONN) {
     // Closing with unread input would reset the connection, and the other side could lose the last answer.
@@ -822,7 +826,7 @@ void rt_net_close(int64_t id, int64_t kind) {
     s->closing = 1;
     if (!s->users) old = sock_take(t, s);
     else if (s->wake[1] >= 0) { if (write(s->wake[1], "", 1) < 0) {} }
-    else if (kind == CONN) shutdown(s->fd, SHUT_RDWR);
+    else if (kind == CONN) { if (s->tls) s->how->stop(s->tls); shutdown(s->fd, SHUT_RDWR); }
   }
   pthread_mutex_unlock(&t->lock);
   sock_close(old);
@@ -852,13 +856,14 @@ static struct addrinfo *resolve(Str *host, int64_t port, int flags) {
   if (e) { fail_with(e == EAI_SYSTEM && errno ? errno : e == EAI_NONAME ? ENOENT : EIO, e == EAI_SYSTEM ? 0 : gai_strerror(e)); return 0; }
   return r;
 }
-int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) {
+// An open socket, or -1
+int rt_net_dial(Str *host, int64_t port, int64_t ns) {
   last_errno = 0; last_msg = 0;
   struct addrinfo *all = resolve(host, port, 0);
-  if (!all) return 0;
-  int64_t id = 0, end = rt_clock_mono() + ns;
-  for (struct addrinfo *a = all; a && !id; a = a->ai_next) {
-    int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+  if (!all) return -1;
+  int64_t end = rt_clock_mono() + ns; int fd = -1;
+  for (struct addrinfo *a = all; a && fd < 0; a = a->ai_next) {
+    fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
     if (fd < 0) { last_errno = errno; continue; }
     sock_block(fd, 0);
     int e = connect(fd, a->ai_addr, a->ai_addrlen) ? errno : 0;
@@ -871,11 +876,19 @@ int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) {
       socklen_t k = sizeof e;
       if (n == 0) e = ETIMEDOUT; else if (n < 0) e = errno; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
     }
-    if (e) { close(fd); last_errno = e; continue; }
-    sock_ready(fd, ns); last_errno = 0; id = sock_add(fd, 0, CONN);
+    if (e) { close(fd); fd = -1; last_errno = e; continue; }
+    sock_ready(fd, ns); last_errno = 0;
   }
   freeaddrinfo(all);
-  return id;
+  return fd;
+}
+int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { int fd = rt_net_dial(host, port, ns); return fd < 0 ? 0 : sock_add(fd, 0, CONN); }
+// For `tls.c`
+void rt_net_failed(int e, const char *msg) { fail_with(e, msg); }
+int64_t rt_net_add(int fd, const Tls *how, void *tls) {
+  int64_t id = sock_add(fd, 0, CONN);
+  struct Socks *t = sock_lock(id); Sock *s = sock_at(t, id); s->tls = tls; s->how = how;
+  pthread_mutex_unlock(&t->lock); return id;
 }
 int64_t rt_net_listen(Str *host, int64_t port) {
   last_errno = 0; last_msg = 0;
@@ -924,14 +937,16 @@ void rt_net_read(Str *o, int64_t id, int64_t max) {
   if (max > 1 << 20) max = 1 << 20;
   char *b = malloc(max); if (!b) die_oom();
   ssize_t n;
-  do n = recv(s.fd, b, max, 0); while (n < 0 && errno == EINTR);
-  if (n < 0) sock_failed(); else { Str r = {b, n, 0}; rt_str_copy(o, &r); }
+  if (s.tls) n = s.how->read(s.tls, b, max);
+  else { do n = recv(s.fd, b, max, 0); while (n < 0 && errno == EINTR); if (n < 0) sock_failed(); }
+  if (n >= 0) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
   free(b); sock_put(id);
 }
 void rt_net_write(int64_t id, Str *data) {
   last_errno = 0; last_msg = 0;
   Sock s = sock_get(id, CONN);
   if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
+  if (s.tls) { s.how->write(s.tls, data->p, data->n); sock_put(id); return; }
 #ifdef MSG_NOSIGNAL
   int flags = MSG_NOSIGNAL;
 #else
@@ -943,7 +958,7 @@ void rt_net_write(int64_t id, Str *data) {
   }
   sock_put(id);
 }
-void rt_net_finish(int64_t id) { Sock s = sock_get(id, CONN); if (s.fd >= 0) { shutdown(s.fd, SHUT_WR); sock_put(id); } }
+void rt_net_finish(int64_t id) { Sock s = sock_get(id, CONN); if (s.fd >= 0) { if (s.tls) s.how->finish(s.tls); shutdown(s.fd, SHUT_WR); sock_put(id); } }
 int64_t rt_net_port(int64_t id, int64_t kind) {
   Sock s = sock_get(id, kind); if (s.fd < 0) return 0;
   struct sockaddr_storage a; socklen_t n = sizeof a; char p[8] = "0";
@@ -953,6 +968,7 @@ int64_t rt_net_port(int64_t id, int64_t kind) {
 void rt_net_peer(Str *o, int64_t id) {
   *o = (Str){"", 0, 0};
   Sock s = sock_get(id, CONN); if (s.fd < 0) return;
+  if (s.tls && s.how->peer) { const char *c = s.how->peer(s.tls); Str r = {(char *)c, strlen(c), 0}; rt_str_copy(o, &r); sock_put(id); return; }
   struct sockaddr_storage a; socklen_t n = sizeof a; char h[128], p[8], b[150];
   if (!getpeername(s.fd, (struct sockaddr *)&a, &n) && !getnameinfo((struct sockaddr *)&a, n, h, sizeof h, p, sizeof p, NI_NUMERICHOST | NI_NUMERICSERV)) {
     Str r = {b, snprintf(b, sizeof b, strchr(h, ':') ? "[%s]:%s" : "%s:%s", h, p), 0}; rt_str_copy(o, &r);
@@ -1899,7 +1915,9 @@ static void lock_files(const char *rules) {
     if (all_r) lock_path("/", LL_READ | LL_EXEC);
     if (all_w) lock_path("/", LL_WRITE | LL_IOCTL);
     // The two files may be links to somewhere else.
-    if (net || some_net) lock_paths((const char *const[]){"/etc", "/etc/resolv.conf", "/etc/hosts", "/run/systemd/resolve", "/usr/share/ca-certificates", 0}, LL_READ);
+    if (net || some_net) lock_paths((const char *const[]){"/etc", "/etc/resolv.conf", "/etc/hosts", "/run/systemd/resolve", "/usr/share/ca-certificates", "/usr/local/share/ca-certificates", "/var/lib/ca-certificates", 0}, LL_READ);
+    // Where whoever starts the program says that the certificates are
+    if (net || some_net) for (int i = 0; i < 2; i++) { const char *p = getenv(i ? "SSL_CERT_DIR" : "SSL_CERT_FILE"); if (p) lock_path(p, LL_READ); }
     // The name service and C libraries load more libraries while they work.
     if (net || some_net || run || allows(rules, 'C')) lock_paths((const char *const[]){"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/etc/ld.so.cache", 0}, LL_READ | LL_EXEC);
     if (run) {
@@ -2045,6 +2063,8 @@ void rt_lock(const char *rules) {
     sb_add("(deny file-write*)", 0, ""); sb_paths(SB_WRITE, DEVICES);
     if (run) sb_add(SB_WRITE, "/dev", "\"))");
   }
+  // Where whoever starts the program says that the certificates are
+  if (!all_r && (net || some_net) && getenv("SSL_CERT_FILE")) sb_add(SB_READ, getenv("SSL_CERT_FILE"), "\"))");
   if (!net) sb_add("(deny network*)", 0, some_net ? "(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (remote udp \"*:53\") (remote tcp \"*:53\"))" : "");
   if (!run) sb_add("(deny process-exec*)(deny process-fork)(deny signal)(allow signal (target self))", 0, "");
   for (const char *r = rules; *r; r += strlen(r) + 1) {

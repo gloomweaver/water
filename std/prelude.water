@@ -34,6 +34,8 @@ error NetError:
   Timeout
   # The other side went away, or `close` was called.
   Closed
+  # The other side of an encrypted connection cannot prove that it is this host.
+  Untrusted
   Other
 
 error ProcError:
@@ -196,11 +198,14 @@ struct Packet:
   port: Int
   data: Str
 
-# TCP and UDP. Nothing here is encrypted. A connection stays open until `close`, also when nothing refers to it any more.
+# TCP and UDP. Only what goes through `connect_tls` is encrypted. A connection stays open until `close`, also when nothing refers to it any more.
 cap Net:
   # Tries every address of the host. `timeout` in nanoseconds limits connecting, and later each `read` and `write`. With 0
   # they wait forever. Looking up the name has no limit.
   fn connect(host: Str, port: Int, timeout: Int) -> Conn | NetError
+  # The same, and encrypted: reads and writes give and take the plain text. The host has to prove its name with a certificate that
+  # the system trusts, or nothing is sent and the error is `Untrusted`.
+  fn connect_tls(host: Str, port: Int, timeout: Int) -> Conn | NetError
   # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere. With port 0 the system picks one.
   fn listen(host: Str, port: Int) -> Listener | NetError
   # Waits for the next connection. `timeout` limits its reads and writes. None after `stop`.
@@ -209,7 +214,8 @@ cap Net:
   fn read(c: Conn, max: Int) -> Str | NetError
   # Sends everything.
   fn write(c: Conn, data: Str) -> () | NetError
-  # Tells the other side that nothing more will be written. Reading still works.
+  # Tells the other side that nothing more will be written. Reading still works. On macOS, an encrypted connection only tells it
+  # with `close`.
   fn finish(c: Conn)
   # These also wake tasks that wait in `read`, `write` or `accept`.
   fn close(c: Conn)
@@ -450,6 +456,7 @@ const EXISTS = 3
 const TIMEOUT = 4
 const REFUSED = 5
 const CLOSED = 6
+const UNTRUSTED = 7
 
 fn fs_error(path: Str) -> () | FsError:
   return if not __failed<Bool>()
@@ -471,6 +478,7 @@ fn net_error(addr: Str, what: Str) -> () | NetError:
     TIMEOUT -> NetError.Timeout(addr: addr, msg: msg)
     REFUSED -> NetError.Refused(addr: addr, msg: msg)
     CLOSED -> NetError.Closed(addr: addr, msg: msg)
+    UNTRUSTED -> NetError.Untrusted(addr: addr, msg: msg)
     _ -> NetError.Other(addr: addr, msg: msg)
 
 fn proc_error(program: Str) -> () | ProcError:
@@ -526,6 +534,11 @@ fn net_conn(id: Int) -> Conn:
 
 fn native_Net_connect(host: Str, port: Int, timeout: Int) -> Conn | NetError:
   let id = __net_connect<Int>(host, port, timeout)
+  net_error(host + ":" + str(port), host + ":" + str(port))?
+  net_conn(id)
+
+fn native_Net_connect_tls(host: Str, port: Int, timeout: Int) -> Conn | NetError:
+  let id = __tls_connect<Int>(host, port, timeout)
   net_error(host + ":" + str(port), host + ":" + str(port))?
   net_conn(id)
 
@@ -908,6 +921,9 @@ impl Net for NetLimit:
   fn connect(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
     limit_address(host, port, self.connects)?
     self.inner.connect(host, port, timeout)
+  fn connect_tls(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+    limit_address(host, port, self.connects)?
+    self.inner.connect_tls(host, port, timeout)
   fn listen(self, host: Str, port: Int) -> Listener | NetError:
     limit_address(host, port, self.listens)?
     self.inner.listen(host, port)

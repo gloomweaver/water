@@ -1,0 +1,77 @@
+# Talks to the servers of server.py. Its arguments are their names and ports: page 5000 cut 5001 ...
+import std.http
+
+fn port(name: Str, args: [Str]) -> Int:
+  let at = args.position(a => a == name).expect("a server called " + name)
+  args[at + 1].parse_int().expect("a port")
+
+# The messages come from the system, so only the kind of an error is the same everywhere.
+fn show(r: http.Response | http.HttpErr | NetError) -> Str:
+  match r:
+    r: http.Response -> "{r.status}, {r.body.len()} bytes"
+    e: http.HttpErr -> "http: {e.msg}"
+    e: NetError.Untrusted -> "not trusted"
+    e: NetError.Closed -> "closed"
+    e: NetError.Timeout -> "too late"
+    e: NetError.Refused -> "refused"
+    e: NetError.Denied -> "denied"
+    e: NetError -> "other: {e.msg}"
+
+# One task writes while another one reads the same connection.
+fn both_ways(port: Int, io: cap Stdio, net: cap Net, clock: cap Clock) -> () | NetError:
+  let c = net.connect_tls("localhost", port, 10.s)?
+  let size = 3_000_000
+  let done = Chan.new<Str>(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    var got = ""
+    while got.len() < size:
+      let s = net.read(c, 100_000) else(e):
+        io.print(e.msg)
+        break
+      break if s.is_empty()
+      got += s
+    done.send(got)
+  )
+  let part = "0123456789".repeat(size / 100)
+  for _ in 0..10:
+    net.write(c, part)?
+  io.print("the same back: {done.recv() == part.repeat(10)}")
+  net.close(c)
+
+  # Closing wakes a task that reads.
+  let slow = net.connect_tls("localhost", port, 0)?
+  scope.spawn(fn():
+    let r = net.read(slow, 10)
+    done.send(str(r == ""))
+  )
+  clock.sleep(50.ms)
+  net.close(slow)
+  io.print("closed while reading: {done.recv() ?? ""}")
+  io.print("write after close: {net.write(slow, "x") is NetError.Closed}")
+
+fn main(io: cap Stdio, env: cap Env, net: cap Net, clock: cap Clock) -> () | NetError:
+  let args = env.args()
+  for name in ["page", "page12", "whole", "elsewhere", "unknown"]:
+    io.print("{name}: {show(http.get("https://localhost:{port(name, args)}/", net))}")
+  io.print("address: {show(http.get("https://127.0.0.1:{port("page", args)}/", net))}")
+  io.print("wrong address: {show(http.get("https://127.0.0.1:{port("elsewhere", args)}/", net))}")
+  io.print("silent: {show(http.send(http.Request(url: "https://localhost:{port("silent", args)}/"), http.Limits(timeout: 300.ms), net))}")
+  io.print("nobody: {show(http.get("https://localhost:1/", net))}")
+  let here = net.limit(connect: "localhost:{port("page", args)}")
+  io.print("allowed: {show(http.get("https://localhost:{port("page", args)}/", here))}")
+  io.print("not allowed: {show(http.get("https://localhost:{port("page12", args)}/", here))}")
+  both_ways(port("echo", args))?
+  # macOS does not tell a program about these two.
+  if not env.platform().starts_with("macos"):
+    io.print("cut: {show(http.get("https://localhost:{port("cut", args)}/", net))}")
+    let c = net.connect_tls("localhost", port("echo", args), 10.s)?
+    net.write(c, "all of it")?
+    net.finish(c)
+    var got = ""
+    while true:
+      let s = net.read(c, 100)?
+      break if s.is_empty()
+      got += s
+    io.print("after finish: {got}")
+    net.close(c)

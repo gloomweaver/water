@@ -11,6 +11,16 @@ fixes things.
   registered first. It gives a `Cleanup`, whose `cancel()` takes the function out again. A struct with a `Cleanup` cannot be used any more after
   a `sink` parameter took it, so nothing is closed twice.
 * `path.temp_dir("/tmp")` makes a folder that is removed at the end of the scope, and `path.remove_all` removes a folder with everything in it.
+**Can stop existing programs from compiling:**
+
+* `NetError` has a new member, `Untrusted`. A `match` that names every member needs it too.
+
+**New:**
+
+* HTTPS: `http.get("https://...")`, `post` and `send` check the server's certificate and name. `net.connect_tls` is an encrypted connection for other protocols.
+  Both use the system's own TLS, so programs contain none: the Network framework on macOS, and OpenSSL 3 or 4 on Linux, which has to be installed there. See
+  [docs/library.md](docs/library.md#https).
+* `std.http` sends `User-Agent: water`, unless the request has a header of that name.
 
 ## 0.4.0
 

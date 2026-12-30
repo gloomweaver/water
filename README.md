@@ -87,7 +87,7 @@ cd water
 
 This downloads the last release, checks it against a checksum in the script, and builds the current compiler with it, which then builds itself.
 The result is `target/bootstrap/water`, and `target/bootstrap/water run tests/all.water` tests it. You need Rust too if
-`backend/` has changed since that release. The tests also need `clang`, `python3` and [QBE](https://c9x.me/compile/).
+`backend/` has changed since that release. The tests also need `clang`, `python3`, `openssl` and [QBE](https://c9x.me/compile/).
 
 ## What is in it
 
@@ -246,9 +246,9 @@ quick: hello world takes 13 ms and makes a program of 157 KiB, and the compiler,
 ## What works, and what does not
 
 * **Tested:** Linux on arm64 and x86-64, and macOS on arm64. Every change builds the compiler and runs all tests on the three.
-* **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
-  and command lines.
-* **Limits:** There is no TLS, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread.
+* **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1,
+  HTTPS for clients, and command lines.
+* **Limits:** There is no TLS for servers, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread.
 * **Be careful:** building a program runs its macros. They run in a sandbox, but that is new. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
 
 ## More

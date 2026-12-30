@@ -87,7 +87,8 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
 * **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(ns)`. All are nanoseconds, so `clock.sleep(50.ms)` works.
 * **`cap Proc`:** `run(command)`, and `capture(command, input)` for the output. `start`, `send`, `receive` and `stop` are for a program that runs next to
   this one. A command is a list such as `["git", "status"]`, and there is no shell in between. `exit(code)` ends this program.
-* **`cap Net`:** TCP with `connect`, `listen`, `accept`, `read`, `write` and `close`, and UDP with `open_udp`, `send_to`, `receive` and `close_udp`. No TLS.
+* **`cap Net`:** TCP with `connect`, `listen`, `accept`, `read`, `write` and `close`, and UDP with `open_udp`, `send_to`, `receive` and `close_udp`. `connect_tls` is
+  a `connect` that encrypts, see [below](#https).
 * **`cap Rand`:** `bits()` gives 64 unpredictable bits.
 * **`cap Eval`:** `eval(code, env: {name: value}, caps: [])`, see [permissions.md](permissions.md#eval-code-from-outside).
 * **`cap Scope`:** tasks, and `Chan<T>` between them, see [syntax.md](syntax.md) 2.9. `AtomicInt` is a number that tasks share.
@@ -108,7 +109,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.path` | `join`, `name`, `parent`, `ext`, `stem`, `clean`, `walk` for all files below a folder, `make_dirs`, `remove_all`. `temp_dir` makes a folder that is removed at the end of the scope |
 | `std.io` | `Reader`, for lines and parts, and `Writer`, which collects small writes. `flush!` it at the end |
 | `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection |
-| `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |
+| `std.http` | an HTTP/1.1 client, also for `https:`, and a server without TLS. `get`, `post`, `send` and `serve` |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
 | `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
@@ -139,3 +140,25 @@ test "loads the settings":
   fs.put("conf/app.txt", "dark mode")
   assert load(fs)? == "dark mode"
 ```
+
+## HTTPS
+
+```water
+import std.http
+
+cap GitHub = Net.limit(connect: "api.github.com:443")
+
+fn zen(net: cap GitHub) -> Str | http.HttpErr | NetError:
+  http.get("https://api.github.com/zen", net)?.body
+```
+
+* The server has to prove its name with a certificate that the system trusts. If it cannot, the program sends nothing, and the error is `NetError.Untrusted`.
+* **On Linux** a program needs OpenSSL 3 or 4 (`libssl3` on Debian and Ubuntu, `openssl-libs` on Fedora) and the certificates (`ca-certificates`) where it runs.
+  It looks for them when it opens the first encrypted connection, and without OpenSSL that is an error. Building needs neither.
+* **On macOS** both are part of the system. Two things do not work there: an answer without `Content-Length` or chunks that is cut off on the way looks
+  complete, where Linux gives `NetError.Closed`, and `net.finish` on an encrypted connection reaches the other side only with `close`.
+* `SSL_CERT_FILE=company.pem ./program` trusts the certificates in that file as well, for servers with a certificate of your own.
+* Requests name the program as `User-Agent: water`, unless the request has a header of that name. GitHub, for one, refuses requests without it.
+* `http.get` does not follow redirects, and does not use a proxy.
+* `net.connect_tls(host, port, timeout)` is the same for other protocols. Its `Conn` works like any other. A connection that begins without encryption
+  cannot change to it.

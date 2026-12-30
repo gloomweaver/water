@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [debug]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [debug] [tls]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -99,6 +99,9 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         jobs.push!(Job(kind: "look", name: "asks.water in LLDB: expressions", src: l))
         jobs.push!(Job(kind: "look", name: "holds.water in LLDB: capabilities", src: l))
       _ -> sys.stdio.print("no lldb here, so nothing looks into a program built with --debug")
+  if wanted(parts, "tls"):
+    for b in set.backends:
+      jobs.push!(Job(kind: "tls", name: "HTTPS with a server on this computer", src: b, want: sys.fs.read("tests/tls/client.out")?))
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -189,6 +192,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "shown" -> shown(j, set)
     "steps" -> steps(j, set)
     "look" -> look(j, set)
+    "tls" -> encrypted(j, set)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
     _ -> syntax(j, set)
@@ -235,6 +239,34 @@ fn program(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, ["WATER_BACKEND=" + j.src], [if is_tests(j.name) then "test" else "run", "-L" + set.dir, "-lcalls", j.name], "")?
   return "  with {j.src}: code {o.code}\n{o.err}{o.out[max(0, o.out.len() - 1500)..o.out.len()]}" if o.code != Int(fails)
   differs(j.want, o.out, "with {j.src}\n{o.err}")
+
+# The certificates of the servers come from a root that only this client is told about.
+fn encrypted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/tls-{j.src}"
+  sys.fs.make_dir(dir)?
+  let exe = dir + "/client"
+  let built = water(set, ["WATER_BACKEND=" + j.src], ["build", "tests/tls/client.water", "-o", exe], "")?
+  return "  with {j.src}: code {built.code}\n{built.err}" if built.code != 0
+  let servers = sys.proc.start(["python3", "tests/tls/server.py", dir])?
+  var ports = ""
+  while not ports.contains("ready 0\n"):
+    let more = sys.proc.receive(servers, 1000, 60.s) else:
+      return "  the servers do not answer"
+    if more == "":
+      sys.proc.stop(servers)
+      return "  the servers do not start"
+    ports += more
+  var command = ["env", "SSL_CERT_FILE={dir}/ca.pem", exe]
+  for l in ports.lines():
+    for word in l.split(" "):
+      command.push!(word)
+  let o = sys.proc.capture(command, "")
+  sys.proc.stop(servers)
+  let done = o?
+  return "  with {j.src}: code {done.code}\n{done.err}{done.out}" if done.code != 0
+  # What macOS cannot do comes last.
+  let want = if set.mac then j.want[0..j.want.find("cut: ") ?? j.want.len()] else j.want
+  differs(want, done.out, "with {j.src}\n{done.err}")
 
 # With a runtime and an allocator that report leaks and uses of freed memory
 fn memory(j: Job, set: Setup, sys: cap System) -> Str | Fail:

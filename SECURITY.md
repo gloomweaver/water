@@ -58,8 +58,15 @@ not mean that somebody tried to break it.
 
 ## Cryptography and TLS
 
-Water has none of its own. Use OpenSSL or BoringSSL through `#import`, with the limits of `cap Ffi.Unsafe`
-above. `cap Net` and `std.http` do not encrypt anything, and `https:` addresses are an error.
+Water has none of its own. `net.connect_tls`, and `std.http` for `https:` addresses, use what the system has: OpenSSL 3 or 4 on Linux, and
+the Network framework on macOS. So updates of the system also reach programs that are built already.
+
+- The other side has to prove its name with a certificate that the system trusts, and TLS 1.2 is the oldest version that is accepted. There is no
+  way to turn that off.
+- Whoever starts a program can name more certificates to trust, with `SSL_CERT_FILE`, and on Linux also `SSL_CERT_DIR`.
+- On macOS, nobody notices if an attacker cuts off an answer that does not say how long it is. On Linux that is an error.
+- `connect`, `listen` and UDP do not encrypt anything, and neither does the server in `std.http`.
+- For anything else, use a C library through `#import`, with the limits of `cap Ffi.Unsafe` above.
 
 ## The compiler's own files
 
