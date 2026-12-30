@@ -19,6 +19,12 @@ struct Shared<T>:
     self.cell.recv().expect("a value")
   fn put(self, x: sink T):
     let _ = self.cell.send(x)
+  # What `f` gives, which may change the value.
+  fn use<R>(self, f: fn(inout T) -> R) -> R:
+    var x = self.take()
+    let r = f(&x)
+    self.put(x)
+    r
 
 fn shared<T>(x: sink T) -> Shared<T>:
   let c = Chan.new<T>(1)
@@ -58,15 +64,11 @@ struct MemFs:
     self.state.put(s)
   # What is in a file, or None if there is none
   fn text(self, name: Str) -> Str?:
-    let s = self.state.take()
-    let x = s.all.get(path.clean(name))
-    self.state.put(s)
+    let x = self.state.use(s => s.all.get(path.clean(name)))
     if x is MemNode and not x.is_dir then x.data else None
   # From now on, everything with this path fails with `Denied`.
   fn deny(self, name: Str):
-    var s = self.state.take()
-    s.denied.push!(path.clean(name))
-    self.state.put(s)
+    self.state.use(s => s.denied.push!(path.clean(name)))
 
 fn is_top(dir: Str) -> Bool:
   dir == "." or dir == "/" or dir == ""
@@ -159,88 +161,53 @@ fn move(s: inout MemFiles, from: Str, to: Str) -> () | FsError:
 
 impl Fs for MemFs:
   fn read(self, name: Str) -> Str | FsError:
-    let s = self.state.take()
-    let r = read_all(s, name)
-    self.state.put(s)
-    r
+    self.state.use(s => read_all(s, name))
   fn map(self, name: Str) -> Str | FsError:
     self.read(name)
   fn write(self, name: Str, data: Str) -> () | FsError:
-    var s = self.state.take()
-    let r = write_all(&s, name, data)
-    self.state.put(s)
-    r
+    self.state.use(s => write_all(&s, name, data))
   fn open(self, name: Str) -> File | FsError:
-    var s = self.state.take()
-    let x = read_all(s, name)
-    let r = if x is FsError then x else opened(&s, name, 0)
-    self.state.put(s)
-    r
+    self.state.use(fn(s: inout MemFiles) -> File | FsError:
+      let _ = read_all(s, name)?
+      opened(&s, name, 0)
+    )
   fn create(self, name: Str) -> File | FsError:
-    var s = self.state.take()
-    let x = write_all(&s, name, "")
-    let r = if x is FsError then x else opened(&s, name, 0)
-    self.state.put(s)
-    r
+    self.state.use(fn(s: inout MemFiles) -> File | FsError:
+      write_all(&s, name, "")?
+      opened(&s, name, 0)
+    )
   fn append(self, name: Str) -> File | FsError:
-    var s = self.state.take()
-    let data = (s.all.get(path.clean(name)) ?? MemNode()).data
-    let x = write_all(&s, name, data)
-    let r = if x is FsError then x else opened(&s, name, data.len())
-    self.state.put(s)
-    r
+    self.state.use(fn(s: inout MemFiles) -> File | FsError:
+      let data = (s.all.get(path.clean(name)) ?? MemNode()).data
+      write_all(&s, name, data)?
+      opened(&s, name, data.len())
+    )
   fn read_part(self, f: File, max: Int) -> Str | FsError:
-    var s = self.state.take()
-    let r = part(&s, f, max)
-    self.state.put(s)
-    r
+    self.state.use(s => part(&s, f, max))
   fn read_next(self, f: File, text: inout Str, keep: Int, max: Int) -> Int | FsError:
     let more = self.read_part(f, max)?
     text = text[keep..text.len()] + more
     more.len()
   fn write_part(self, f: File, data: Str) -> () | FsError:
-    var s = self.state.take()
-    let r = add_part(&s, f, data)
-    self.state.put(s)
-    r
+    self.state.use(s => add_part(&s, f, data))
   fn close(self, f: File):
-    var s = self.state.take()
-    s.open.remove!(f.number())
-    self.state.put(s)
+    self.state.use(s => s.open.remove!(f.number()))
   fn list(self, name: Str) -> [Str] | FsError:
-    let s = self.state.take()
-    let r = names_in(s, name)
-    self.state.put(s)
-    r
+    self.state.use(s => names_in(s, name))
   fn entries(self, name: Str) -> [DirEntry] | FsError:
-    let s = self.state.take()
-    let r = entries_in(s, name)
-    self.state.put(s)
-    r
+    self.state.use(s => entries_in(s, name))
   # There are no links here.
   fn real_path(self, name: Str) -> Str | FsError:
     let _ = self.info(name)?
     "/" + path.clean(name)
   fn info(self, name: Str) -> FileInfo | FsError:
-    let s = self.state.take()
-    let r = about(s, name)
-    self.state.put(s)
-    r
+    self.state.use(s => about(s, name))
   fn make_dir(self, name: Str) -> () | FsError:
-    var s = self.state.take()
-    let r = make(&s, name)
-    self.state.put(s)
-    r
+    self.state.use(s => make(&s, name))
   fn remove(self, name: Str) -> () | FsError:
-    var s = self.state.take()
-    let r = drop(&s, name)
-    self.state.put(s)
-    r
+    self.state.use(s => drop(&s, name))
   fn rename(self, from: Str, to: Str) -> () | FsError:
-    var s = self.state.take()
-    let r = move(&s, from, to)
-    self.state.put(s)
-    r
+    self.state.use(s => move(&s, from, to))
 fn make(s: inout MemFiles, name: Str) -> () | FsError:
   let p = makes(s, name)?
   return FsError.Exists(msg: "{name}: File exists", path: name) if has(s, p)
@@ -273,9 +240,7 @@ struct FakeNet:
   # Something listens at `address`, such as `example.com:80`, and gives this answer to each connection. A UDP message to it gets the
   # answer back as a message.
   fn on(self, address: Str, reply: Str):
-    var s = self.state.take()
-    s.replies.set!(address, reply)
-    self.state.put(s)
+    self.state.use(s => s.replies.set!(address, reply))
   # Somebody connects to a port of the program and sends this.
   fn visit(self, port: Int, data: Str):
     var s = self.state.take()
@@ -286,10 +251,7 @@ struct FakeNet:
     self.state.put(s)
   # What the program has written to `address`, one text for each connection or message. `visitor:80` is for those of `visit(80, ...)`.
   fn sent(self, address: Str) -> [Str]:
-    let s = self.state.take()
-    let all = s.talks.filter(t => t.address == address).map(t => t.sent)
-    self.state.put(s)
-    all
+    self.state.use(s => s.talks.filter(t => t.address == address).map(t => t.sent))
 
 fn closed(addr: Str) -> NetError:
   NetError.Closed(msg: "{addr}: the connection is closed", addr: addr)
@@ -322,10 +284,7 @@ fn hang_up(s: inout Wire, k: Int):
 
 impl Net for FakeNet:
   fn connect(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
-    var s = self.state.take()
-    let r = dial(&s, host, port)
-    self.state.put(s)
-    r
+    self.state.use(s => dial(&s, host, port))
   # Nothing is encrypted here, and `on` answers in the same way.
   fn connect_tls(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
     self.connect(host, port, timeout)
@@ -337,30 +296,19 @@ impl Net for FakeNet:
     Listener.fake(p, p)
   # The next visitor. None when all have come, so that a server ends.
   fn accept(self, l: Listener, timeout: Int) -> Conn? | NetError:
-    var s = self.state.take()
-    let r = welcome(&s, l.port)
-    self.state.put(s)
-    r
+    self.state.use(s => welcome(&s, l.port))
   fn read(self, c: Conn, max: Int) -> Str | NetError:
-    var s = self.state.take()
-    let r = hear(&s, c, max)
-    self.state.put(s)
-    r
+    self.state.use(s => hear(&s, c, max))
   fn write(self, c: Conn, data: Str) -> () | NetError:
-    var s = self.state.take()
-    let r = say(&s, c, data)
-    self.state.put(s)
-    r
+    self.state.use(s => say(&s, c, data))
   fn finish(self, c: Conn):
     ()
   fn close(self, c: Conn):
-    var s = self.state.take()
-    hang_up(&s, c.number())
-    self.state.put(s)
+    self.state.use(s => hang_up(&s, c.number()))
   fn stop(self, l: Listener):
-    var s = self.state.take()
-    s.ports = s.ports.filter(p => p != l.port)
-    self.state.put(s)
+    self.state.use(fn(s: inout Wire):
+      s.ports = s.ports.filter(p => p != l.port)
+    )
   fn open_udp(self, host: Str, port: Int) -> UdpSocket | NetError:
     UdpSocket.fake(port, port)
   fn send_to(self, u: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError:
@@ -422,9 +370,7 @@ struct FakeEnv:
   fn new(args: [Str]) -> FakeEnv:
     FakeEnv(vars: shared(Map<Str, Str>()), words: args)
   fn set(self, name: Str, value: Str):
-    var s = self.vars.take()
-    s.set!(name, value)
-    self.vars.put(s)
+    self.vars.use(s => s.set!(name, value))
 impl Env for FakeEnv:
   fn args(self) -> [Str]:
     self.words
@@ -435,10 +381,7 @@ impl Env for FakeEnv:
   fn cores(self) -> Int:
     4
   fn get(self, name: Str) -> Str | EnvError:
-    let s = self.vars.take()
-    let x = s.get(name)
-    self.vars.put(s)
-    if x is Str then x else EnvError.Missing(msg: "{name} is not set", name: name)
+    self.vars.use(s => s.get(name)) ?? EnvError.Missing(msg: "{name} is not set", name: name)
 
 struct Screen:
   input: Str
@@ -451,15 +394,9 @@ struct FakeStdio:
   fn new(input: Str) -> FakeStdio:
     FakeStdio(state: shared(Screen(input: input)))
   fn out(self) -> Str:
-    let s = self.state.take()
-    let x = s.out
-    self.state.put(s)
-    x
+    self.state.use(s => s.out)
   fn err(self) -> Str:
-    let s = self.state.take()
-    let x = s.err
-    self.state.put(s)
-    x
+    self.state.use(s => s.err)
 fn typed(s: inout Screen, max: Int) -> Str:
   let all = s.input
   let n = min(max, all.len())
@@ -469,13 +406,13 @@ impl Stdio for FakeStdio:
   fn print(self, text: Str):
     let _ = self.write(text + "\n")
   fn eprint(self, text: Str):
-    var s = self.state.take()
-    s.err += text + "\n"
-    self.state.put(s)
+    self.state.use(fn(s: inout Screen):
+      s.err += text + "\n"
+    )
   fn write(self, data: Str) -> () | IoError:
-    var s = self.state.take()
-    s.out += data
-    self.state.put(s)
+    self.state.use(fn(s: inout Screen):
+      s.out += data
+    )
   fn read_line(self) -> Str?:
     var s = self.state.take()
     let end = s.input.find("\n")
@@ -484,10 +421,7 @@ impl Stdio for FakeStdio:
     return None if line == ""
     if line.ends_with("\n") then line[0..line.len() - 1] else line
   fn read(self, max: Int) -> Str | IoError:
-    var s = self.state.take()
-    let x = typed(&s, max)
-    self.state.put(s)
-    x
+    self.state.use(s => typed(&s, max))
   fn stream(self, number: Int) -> Stream:
     Stream(is_pipe: true)
 
@@ -498,16 +432,11 @@ struct FakeLog:
   fn new() -> FakeLog:
     FakeLog(state: shared<[log.Entry]>([]))
   fn entries(self) -> [log.Entry]:
-    let s = self.state.take()
-    let all = s
-    self.state.put(s)
-    all
+    self.state.use(s => s)
   fn lines(self) -> [Str]:
     self.entries().map(e => e.line())
 impl log.Log for FakeLog:
   fn wants(self, level: Int) -> Bool:
     true
   fn write(self, e: log.Entry):
-    var s = self.state.take()
-    s.push!(e)
-    self.state.put(s)
+    self.state.use(s => s.push!(e))
