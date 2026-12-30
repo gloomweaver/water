@@ -3,7 +3,10 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
-## Unreleased
+## 0.3.0
+
+**Please update:** two mistakes in 0.2.0 let ordinary programs use memory after it was freed, so they could crash or print garbage. They are the
+first two under "Fixed".
 
 **Programs may need changes for this:**
 
@@ -56,12 +59,12 @@ fixes things.
 
 * After `let t = if c then a else b`, passing `a` to a `sink` parameter could free the text or list that `t` stood for. The same went for `match` and `for`
   over such a value.
+* A struct without texts or lists in it, taken out of a list that was needed no longer, as in `let p = points()[0].at`, was read after its memory had
+  been freed.
 * `let x = a ?? b ?? c` was an error if `c` could fail as well.
 * `water fmt` refused a file with a comment between a text block and the `)` after it.
 * `water lint` said that an import with the name of a hidden helper, such as `words`, is never used.
 * `water fmt` refused a file in which a line of an aligned table began with the token that lines it up.
-* A struct without texts or lists in it, taken out of a list that was needed no longer, as in `let p = points()[0].at`, was read after its memory had
-  been freed.
 * Programs built with QBE on macOS could crash, because QBE uses a register that the system keeps for itself.
 * Hints in the editor named the same capabilities twice, as in `post(svc + svc; body)`. Now they stand where they would be written: `post(body, svc)`.
 * `water fmt` removed empty lines after a `text!:` block.

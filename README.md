@@ -46,8 +46,8 @@ There are programs for Linux (arm64 and x86-64, with glibc 2.39 or newer) and ma
 `xcode-select --install` on macOS. With `clang`, `--release` makes faster programs.
 
 ```sh
-name=water-0.2.0-linux-arm64    # or water-0.2.0-linux-x86-64, or water-0.2.0-macos-arm64
-curl -LO https://github.com/gloomweaver/water/releases/download/v0.2.0/$name.tar.gz
+name=water-0.3.0-linux-arm64    # or water-0.3.0-linux-x86-64, or water-0.3.0-macos-arm64
+curl -LO https://github.com/gloomweaver/water/releases/download/v0.3.0/$name.tar.gz
 tar -xzf $name.tar.gz
 export PATH="$PWD/$name:$PATH"
 ```
@@ -60,7 +60,7 @@ cd hello
 water run main.water
 ```
 
-In a project with a `project.water`, `build`, `run`, `check` and `test` need no file name. `water init` writes one, but only after 0.2.0.
+In a project with a `project.water`, `build`, `run`, `check` and `test` need no file name. `water init` writes one.
 It can list more programs, and `water run --bin worker` starts one of them.
 
 | Command | Does |
@@ -158,7 +158,7 @@ fn cheer(io: cap Stdio):
 ```
 
 **Projects.** `project.water` says what the program, each library and each macro may do. A library that asks for more does not
-compile. Files can become a part of the program. (Newer than 0.2.0.)
+compile. Files can become a part of the program.
 
 ```water
 project:
@@ -176,7 +176,7 @@ macros:
 ```
 
 **Code from outside.** `eval` compiles a text and runs it in a locked process of its own, with limits on time and memory. It can use the
-values that you give it, and nothing else. (Newer than 0.2.0.)
+values that you give it, and nothing else.
 
 ```water
 fn matches(rule: Str, cpu: Int, eval: cap Eval) -> Bool | EvalError:
