@@ -1581,7 +1581,8 @@ static void sb_add(const char *before, const char *path, const char *after) {
   w = stpcpy(w, after); sb_len = w - sb_text; free(real);
 }
 static void sb_paths(const char *before, const char *const *ps) { for (; *ps; ps++) sb_add(before, *ps, "\"))"); }
-#define SB_READ "(allow file-read* (subpath \""
+// The system takes the rule for the narrower operation, wherever it stands. So this has to name the same one as `deny`.
+#define SB_READ "(allow file-read-data (subpath \""
 #define SB_WRITE "(allow file-write* (subpath \""
 void rt_lock(const char *rules) {
   lock_building = allows(rules, 'B');
@@ -1590,6 +1591,8 @@ void rt_lock(const char *rules) {
   if (all_r && all_w && net && run) return;
   // macOS does not put a sandbox into another one. The one around this program stays in force.
   if (sandbox_check(getpid(), 0, 0)) return;
+  // Afterwards the system may not tell where the program started.
+  pthread_once(&start_once, find_start);
   sb_add("(version 1)(allow default)", 0, "");
   if (!all_r) {
     sb_add("(deny file-read-data)", 0, "");

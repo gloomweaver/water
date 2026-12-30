@@ -34,6 +34,11 @@ fixes things.
 
 * `water lint` said that an import with the name of a hidden helper, such as `words`, is never used.
 * `water fmt` refused a file in which a line of an aligned table began with the token that lines it up.
+* A struct without texts or lists in it, taken out of a list that was needed no longer, as in `let p = points()[0].at`, was read after its memory had
+  been freed.
+* Programs built with QBE on macOS could crash, because QBE uses a register that the system keeps for itself.
+* `water fmt` removed empty lines after a `text!:` block.
+* The message for `fs.read(...)` without an `fs` says which parameter is missing.
 
 ## 0.2.0
 

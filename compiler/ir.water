@@ -36,6 +36,34 @@ fn qbe(ir: Str, platform: Str) -> Str:
         out += "section \".data.rel.ro\" \"aw\"\n"
       out += l + "\n"
   out
+# macOS keeps the register x18 for itself and may clear it at any time, but QBE 1.2 uses it. It never holds a value during a call, so
+# any register of that kind can take its place, if the function has one left.
+fn without_x18(assembly: Str) -> Str | ParseError:
+  let mark = "/* end function"
+  var out = []
+  for part in assembly.split(mark):
+    # Data may stand in front of the function.
+    let pieces = part.split("\n.text\n")
+    let code = pieces[pieces.len() - 1]
+    if uses(code, 18):
+      var n = 15
+      while n >= 0 and uses(code, n):
+        n -= 1
+      return ParseError(msg: "a function needs too many registers for QBE on macOS; use another backend") if n < 0
+      out.push!(part[0..part.len() - code.len()] + register(code, 18, "{n}"))
+    else:
+      out.push!(part)
+  out.join(mark)
+fn uses(code: Str, n: Int) -> Bool:
+  register(code, n, "") != code
+# The code with another number for the register `n`
+fn register(code: Str, n: Int, new: Str) -> Str:
+  var out = code
+  for kind in ["x", "w"]:
+    for before in ["\t", " ", "["]:
+      for after in [",", "]", "\n"]:
+        out = out.replace(before + kind + str(n) + after, before + kind + new + after)
+  out
 fn qbe_line(l: Str, x86: Bool, vectors: inout Str) -> Str:
   return "\tblit " + l[8..l.len()] + ", 16" if l.starts_with("\tstorev ")
   let i = l.find(" =") else:

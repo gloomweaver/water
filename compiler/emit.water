@@ -66,6 +66,11 @@ struct V:
   shared: Int = OWN
   life: Int = 0
   whole: Bool = false
+  near: Int = 0  # the cleanup that frees the memory around a value which has none of its own, such as a struct of numbers in a list
+
+  # The cleanup after which the value is gone
+  fn tied(self) -> Int:
+    max(self.life, self.near)
 
 # `life` and `whole` are as in `V`. `own` is set when the variable itself is the owner, and `gives` when it is a capability that
 # calls may use without naming it. `task` marks what a handler for `Scope` was asked to run. A type of -1 means that there is no
@@ -565,6 +570,8 @@ struct Gen:
       v.shared = shared
       v.life = life
       v.whole = whole
+    else if self.ts.agg(t):
+      v.near = life
     v
 
   # ---- owners
@@ -691,11 +698,21 @@ struct Gen:
       f = self.helper!("drop", t)
     self.o!("call {f}(l {addr})")
   # Leaves the cleanups from index `from` on. `v` is a value that must outlive them.
-  fn close(self: inout Self, from: Int, v: sink V) -> V:
+  fn close(self: inout Self, from: Int, value: sink V) -> V:
+    var v = value
     if self.fs[self.top].dead or self.fs[self.top].cleanups.len() <= from:
       cut(&self.fs[self.top].cleanups, from)
       return v
-    let inside = v.life >= self.fs[self.top].cleanups[from].id
+    let first = self.fs[self.top].cleanups[from].id
+    let in_arena = reader.any(self.fs[self.top].cleanups[from..self.fs[self.top].cleanups.len()], c => c.kind == IN_ARENA)
+    if v.near >= first or in_arena and self.ts.agg(v.t) and not self.ts.heap(v.t):
+      var x = v
+      x.r = self.slot_for!(v.t)
+      self.store!(v.t, v.r, x.r)
+      self.inherit!(v.t, x.r, v.t, v.r)
+      x.near = 0
+      v = x
+    let inside = v.life >= first
     if not inside:
       self.cleanup!(from, 0)
       cut(&self.fs[self.top].cleanups, from)

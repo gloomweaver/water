@@ -146,7 +146,7 @@ fn bind_value(g: inout Gen, n: Name, v: V):
   g.notes.type_at!(n.pos, n.mark, v.t)
   let s = g.spill!(v.t, v.r)
   let id = g.id!()
-  bind(&g, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.life, whole: v.whole))
+  bind(&g, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.tied(), whole: v.whole))
 # Makes the newest variable usable for calls that leave out a capability.
 fn give_out(g: inout Gen, n: Name):
   if n.s != "_":
@@ -254,7 +254,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
     _ -> ()
   let v = value(&g, p, e, ANY)?
   let addr = g.at_home!(v.t, v.r)
-  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.life, whole: v.whole)
+  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole)
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
   let kind = g.ts.kind(b.t)
@@ -558,9 +558,14 @@ fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
   # Returning a whole variable moves it.
   if x.shared != OWN and not x.whole:
     x = g.copy!(x)
+  # A value without memory of its own may stand in memory that the cleanups free.
+  let early = g.ts.agg(t) and not g.ts.heap(t)
+  if early:
+    g.store!(t, x.r, "%ret")
   g.cleanup!(0, x.life)
   if g.ts.agg(t):
-    g.store!(t, x.r, "%ret")
+    if not early:
+      g.store!(t, x.r, "%ret")
     g.o!("ret")
   else if t == UNIT or t == NEVER:
     g.o!("ret")
@@ -811,7 +816,7 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
       v = settle(&g, v, x.items, walk.of_block(x.body))
     l.addr = v.r
     l.share = v.shared
-    l.life = v.life
+    l.life = v.tied()
     l.whole = v.whole
     l.lent = emit.NOTHING
   return unsettled(g, l.t, x.items.pos) if g.ts.open(l.t)
@@ -1504,13 +1509,26 @@ fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> V | Error:
   return V(t: NONE, r: "0") if n.s == "None"
   let x = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
     # An editor has a name without letters where something could not be read.
-    return fail(if n.s == "" then "" else "E101", n.pos, "no variable or function named `{n.s}`")
+    return fail(if n.s == "" then "" else "E101", n.pos, no_name(n.s))
   match x.decl.kind:
     prog.CONST -> const_value(&g, p, x.module, x.decl.at)
     prog.FUN -> fun_value(&g, p, x.module, x.decl.at, n.s, n.pos)
     prog.C_FUN -> fail("E132", n.pos, "the C function `{n.s}` can only be called, not used as a value")
     prog.STRUCT -> bare_error(&g, p, x.module, x.decl.at, n.s, n.pos)
     _ -> fail("E101", n.pos, "`{n.s}` is a type, not a value")
+
+fn no_name(s: Str) -> Str:
+  let of = match s:
+    "fs" -> "Fs"
+    "net" -> "Net"
+    "io" | "stdio" -> "Stdio"
+    "env" -> "Env"
+    "proc" -> "Proc"
+    "clock" -> "Clock"
+    "rand" | "rng" -> "Rand"
+    _ -> ""
+  let hint = if of == "" then "" else "; for the capability, add `{s}: cap {of}` to the parameters"
+  "no variable or function named `{s}`" + hint
 
 # An error without fields is written like a constant.
 fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V | Error:
@@ -1766,8 +1784,11 @@ fn comptime_value(g: inout Gen, p: Prog, c: ast.Comptime, want: Int, pos: Pos) -
   return fail("E131", pos, "a `" + g.ts.show(v.t) + "` cannot be the result of `comptime`") if not g.can_dump(v.t)
   if not g.fs[g.top].dead:
     let x = g.own!(v)
+    let early = g.ts.size(x.t) > 0 and not g.ts.heap(x.t)
+    if early:
+      g.store!(x.t, x.r, "%out")
     g.cleanup!(0, x.life)
-    if g.ts.size(x.t) > 0:
+    if g.ts.size(x.t) > 0 and not early:
       g.store!(x.t, x.r, "%out")
     g.o!("ret")
   g.finish!(sym, "l %out", UNIT)
@@ -2035,7 +2056,7 @@ fn kept_part(g: inout Gen, v: V, ts: [Int], kept: Int) -> V:
   let q = g.add!(v.r, 8)
   let r = g.load!(kept, q)
   g.inherit!(kept, r, v.t, v.r)
-  let out = g.lent(kept, r, v.reg, v.shared, v.life, v.whole)
+  let out = g.lent(kept, r, v.reg, v.shared, v.tied(), v.whole)
   if v.shared == OWN and v.life > 0:
     # From here on, the temporary is the payload.
     if g.ts.heap(out.t) then g.rehold!(v.life, out.t, q) else g.take!(v)
@@ -2060,7 +2081,7 @@ fn has_tag(g: inout Gen, tag: Str, ts: [Int]) -> Str:
 fn payload(g: inout Gen, v: V, t: Int) -> V:
   let r = g.load!(t, g.add!(v.r, 8))
   g.inherit!(t, r, v.t, v.r)
-  g.lent(t, r, v.reg, v.shared, v.life, v.whole)
+  g.lent(t, r, v.reg, v.shared, v.tied(), v.whole)
 
 fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Error:
   var v = expr(&g, p, m.of[0], ANY)?
@@ -2374,7 +2395,7 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
         let off = g.ts.all[t].fields[at].off
         let r = g.load!(part, g.add!(base, off))
         g.inherit!(part, r, t, base)
-        let y = g.lent(part, r, whole.reg, max(whole.shared, FIXED), whole.life, false)
+        let y = g.lent(part, r, whole.reg, max(whole.shared, FIXED), whole.tied(), false)
         if x.fields[i].inner.is_empty():
           bind_value(&g, a.fields[i].name, y)
         else:
@@ -3596,7 +3617,11 @@ fn named_type(g: inout Gen, p: Prog, n: Name, args: [ast.Ty]) -> Int | Error:
   return -1 if is_local(&g, n)? or n.s == "None"
   let d = p.find(g.fs[g.top].env.module, n.s, n.mark)
   return -1 if d is prog.Found and d.decl.kind == prog.CONST
-  g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: args, mark: n.mark)), n.pos)
+  let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: args, mark: n.mark)), n.pos) else(e):
+    # `fs.read(x)` without `fs`. Types start with a capital letter.
+    return fail("E101", n.pos, no_name(n.s)) if d is None and n.s != "" and n.s[0..1] == n.s[0..1].lower() and e.code == "E101"
+    return e
+  t
 
 fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
   let x = prepare(&g, p, f, types, recv, re, args, pos)?
