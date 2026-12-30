@@ -47,13 +47,13 @@ fn lex(s: Str) -> [Tok]:
     else if c == 34 or c == 39:
       i += 1
       while i < n and s[i] != c:
-        i += reader.either(s[i] == 92, 2, 1)
-      out.push!(Tok(kind: reader.either(c == 34, STR, CHR), s: s[from + 1..min(i, n)]))
+        i += if s[i] == 92 then 2 else 1
+      out.push!(Tok(kind: if c == 34 then STR else CHR, s: s[from + 1..min(i, n)]))
       i += 1
     else:
       let len = match s[i..min(i + 2, n)]:
         "<<" | ">>" | "<=" | ">=" | "==" | "!=" | "&&" | "||" | "->" -> 2
-        ".." -> reader.either(s[i..min(i + 3, n)] == "...", 3, 1)
+        ".." -> if s[i..min(i + 3, n)] == "..." then 3 else 1
         _ -> 1
       i += len
       out.push!(Tok(kind: OP, s: s[from..i]))
@@ -101,18 +101,18 @@ struct Num:
   neg: Bool
   n: U64
 fn num(n: Int) -> Num:
-  Num(neg: n < 0, n: U64(reader.either(n < 0, 0 - n, n)))
+  Num(neg: n < 0, n: U64(if n < 0 then 0 - n else n))
 fn truth(b: Bool) -> Num:
-  num(reader.either(b, 1, 0))
+  num(if b then 1 else 0)
 fn signed(neg: Bool, n: U64) -> Num:
   Num(neg: neg and n != 0, n: n)
 # The lower 64 bits
 fn bits(a: Num) -> U64:
-  reader.either(a.neg, 0 - a.n, a.n)
+  if a.neg then 0 - a.n else a.n
 fn less(a: Num, b: Num) -> Bool:
   if a.neg != b.neg:
     return a.neg
-  reader.either(a.neg, b.n < a.n, a.n < b.n)
+  if a.neg then b.n < a.n else a.n < b.n
 fn plus(a: Num, b: Num) -> Num | None:
   if a.neg == b.neg:
     let sum = a.n + b.n
@@ -130,7 +130,7 @@ fn minus(a: Num) -> Num:
   signed(not a.neg, a.n)
 # From bits, which are negative if both sides or one of them say so
 fn from_bits(n: U64, neg: Bool) -> Num:
-  signed(neg, reader.either(neg, 0 - n, n))
+  signed(neg, if neg then 0 - n else n)
 
 fn apply(op: Str, a: Num, b: Num) -> Num | None:
   match op:
@@ -154,7 +154,7 @@ fn apply(op: Str, a: Num, b: Num) -> Num | None:
         return None
       # Rounds down
       let part = a.n >> b.n
-      signed(a.neg, reader.either(a.neg and part << b.n != a.n, part + 1, part))
+      signed(a.neg, if a.neg and part << b.n != a.n then part + 1 else part)
     "+" -> plus(a, b)
     "-" -> plus(a, minus(b))
     "*" -> times(a, b)
@@ -348,8 +348,8 @@ struct Parser:
     let r = self.member_list!(end - 1, &out)
     self.p = end
     match r:
-      () -> Record(members: out, why: reader.either(out.is_empty(), ", which has no members", ""))
-      u: Unread -> Record(members: [], why: ", which has " + reader.either(u.msg == "", "a member that this version cannot read", u.msg))
+      () -> Record(members: out, why: if out.is_empty() then ", which has no members" else "")
+      u: Unread -> Record(members: [], why: ", which has " + (if u.msg == "" then "a member that this version cannot read" else u.msg))
   fn member_list(self: inout Self, end: Int, out: inout [Member]) -> () | Unread:
     while self.p < end:
       let base = self.specs!()?
@@ -482,10 +482,7 @@ struct Parser:
       let s = self.specs!()?
       let d = self.declarator!(s.ty, s.constant, depth + 1)?
       self.extras!()
-      if d.ty.kind == prog.C_FN:
-        all.push!(pointer(d.ty, false))
-      else:
-        all.push!(d.ty)
+      if d.ty.kind == prog.C_FN then all.push!(pointer(d.ty, false)) else all.push!(d.ty)
       if self.is(")"):
         continue
       if not self.eat!(","):
@@ -722,7 +719,7 @@ fn integer(v: Num) -> Value | None:
     return None
   if v.neg:
     return Value(ty: "", kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: ast.Num(text: str(v.n)))]))
-  Value(ty: reader.either(v.n >= max, "U64", ""), kind: ast.Num(text: str(v.n)))
+  Value(ty: if v.n >= max then "U64" else "", kind: ast.Num(text: str(v.n)))
 fn literal(b: [U8]) -> Value | None:
   if not is_utf8(b):
     return None
@@ -731,10 +728,7 @@ fn literal(b: [U8]) -> Value | None:
   for i in 0..b.len():
     if b[i] == 34 or b[i] == 92:
       q += "\\"
-    if b[i] >= 32 and b[i] != 127:
-      q += s[i..i + 1]
-    else:
-      q += "\\u{{" + hex(Int(b[i])) + "}}"
+    q += if b[i] >= 32 and b[i] != 127 then s[i..i + 1] else "\\u{{" + hex(Int(b[i])) + "}}"
   Value(ty: "", kind: ast.Text(text: "\"" + q + "\""))
 fn hex(n: Int) -> Str:
   let digits = "0123456789abcdef"
@@ -775,7 +769,7 @@ struct Names:
         out.name = self.names[t.name]
       else:
         out.kind = prog.C_OTHER
-        out.name = reader.either(t.name.contains("#"), "struct", t.name)
+        out.name = if t.name.contains("#") then "struct" else t.name
         out.why = why
     for i in 0..out.inner.len():
       out.inner[i] = self.fix(out.inner[i])
@@ -787,16 +781,14 @@ struct Names:
     if r.why != "":
       return r.why
     for m in r.members:
-      var bad = scalar(m.ty) == ""
-      if m.ty.kind == prog.C_STRUCT and depth < 50:
-        bad = self.problem(m.ty.name, depth + 1) != ""
+      let bad = if m.ty.kind == prog.C_STRUCT and depth < 50 then self.problem(m.ty.name, depth + 1) != "" else scalar(m.ty) == ""
       if bad:
         return ", whose member `{m.name}` has no Water type"
-    reader.either(self.names.has(key), "", ", which has no name")
+    if self.names.has(key) then "" else ", which has no name"
   # The Water name of a type, or nothing
   fn water(self, t: CTy) -> Str:
     let x = self.fix(t)
-    reader.either(x.kind == prog.C_STRUCT, x.name, scalar(x))
+    if x.kind == prog.C_STRUCT then x.name else scalar(x)
 
 # The Water name for a scalar C type, or nothing
 fn scalar(t: CTy) -> Str:
@@ -807,15 +799,15 @@ fn scalar(t: CTy) -> Str:
     prog.C_PTR -> "CPtr"
     prog.C_INT:
       if t.bits == 64:
-        return reader.either(t.flag, "Int", "U64")
-      reader.either(t.flag, "I", "U") + str(t.bits)
+        return if t.flag then "Int" else "U64"
+      (if t.flag then "I" else "U") + str(t.bits)
     _ -> ""
 
 # ------------------------------------------------------------- headers
 
 # Adds the declarations in a header to the tables of the program. `flags` may hold `-I` folders.
 fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: Pos, env: cap Env, process: cap Process) -> Map<Str, prog.Decl> | IoError:
-  var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c", "-I", reader.either(dir == "", ".", dir)]
+  var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c", "-I", (if dir == "" then "." else dir)]
   for x in flags:
     if x.starts_with("-I"):
       command.push!(x)
@@ -825,9 +817,7 @@ fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos:
     e: IoError:
       return IoError(msg: "cannot run " + e.msg)
   if out.code != 0:
-    let errors = out.err.lines().filter(fn(l: Str) -> Bool:
-      l.contains("error")
-    )
+    let errors = out.err.lines().filter(l => l.contains("error"))
     return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
   var c = Parser(t: [])
   let order = read_lines(&c, out.out)
@@ -853,7 +843,7 @@ fn read_lines(c: inout Parser, s: Str) -> [Str]:
       c.defines.remove!(l[7..l.len()].trim())
     else if l.starts_with("#pragma pack"):
       let a = l[12..l.len()].replace("(", "").replace(")", "").trim()
-      code += reader.either(a == "" or a.starts_with("pop"), "__water_pack off\n", "__water_pack on\n")
+      code += if a == "" or a.starts_with("pop") then "__water_pack off\n" else "__water_pack on\n"
   c.t = lex(code)
   order
 
@@ -903,19 +893,15 @@ fn name_structs(c: Parser, types: [Str]) -> Map<Str, Str>:
     else:
       # Struct tags may equal other names in C.
       let taken = c.funs.has(tag) or c.consts.has(tag) or c.types.has(tag) and c.types[tag] != own
-      out.set!(key, reader.either(taken, "struct_" + tag, tag))
+      out.set!(key, if taken then "struct_" + tag else tag)
   out
 fn named(n: Str, pos: Pos) -> ast.Ty:
   ast.Ty(kind: ast.Path(pos: pos, name: n, args: [], mark: 0))
 fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Value, pos: Pos):
-  var ty: ast.Ty | None = None
-  if v.ty != "":
-    ty = named(v.ty, pos)
+  let ty: ast.Ty | None = if v.ty != "" then named(v.ty, pos) else None
   p.consts.push!(ast.Const(name: ast.Name(s: n, mark: 0, pos: pos), ty: ty, value: Expr(pos: pos, kind: v.kind)))
   out.set!(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
 fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):
-  let params = f.params.map(fn(t: CTy) -> CTy:
-    names.fix(t)
-  )
+  let params = f.params.map(t => names.fix(t))
   p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic))
   out.set!(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))

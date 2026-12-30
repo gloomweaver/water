@@ -190,10 +190,7 @@ struct Types:
   fn same(self, a: Int, b: Int) -> Bool:
     a == b or self.all[a].canon == self.all[b].canon
   fn any_same(self, ts: [Int], t: Int) -> Bool:
-    for x in ts:
-      if self.same(x, t):
-        return true
-    false
+    reader.any(ts, x => self.same(x, t))
   fn size(self, t: Int) -> Int:
     assert(self.all[t].size >= 0)
     self.all[t].size
@@ -250,10 +247,7 @@ struct Types:
     if not self.is_cap(need):
       return false
     let hs = self.caps(have)
-    for n in self.caps(need):
-      if not self.any_same(hs, n):
-        return false
-    true
+    not reader.any(self.caps(need), n => not self.any_same(hs, n))
 
   # Capabilities and arenas are bound to a scope, so they cannot be stored or returned.
   fn scoped(self, t: Int) -> Bool:
@@ -265,10 +259,7 @@ struct Types:
       LIST | SOA -> self.kind(i.parts[0]) != STRUCT and self.scoped(i.parts[0])
       ARRAY -> self.scoped(i.parts[0])
       UNION:
-        for m in i.parts:
-          if self.scoped(m):
-            return true
-        false
+        reader.any(i.parts, m => self.scoped(m))
       _ -> false
   fn holds_chan(self, t: Int) -> Bool:
     let i = self.all[t]
@@ -277,15 +268,9 @@ struct Types:
       LIST -> self.kind(i.parts[0]) != STRUCT and self.holds_chan(i.parts[0])
       ARRAY -> self.holds_chan(i.parts[0])
       UNION:
-        for m in i.parts:
-          if self.holds_chan(m):
-            return true
-        false
+        reader.any(i.parts, m => self.holds_chan(m))
       STRUCT:
-        for f in i.fields:
-          if self.holds_chan(f.ty):
-            return true
-        false
+        reader.any(i.fields, f => self.holds_chan(f.ty))
       _ -> false
   # Whether `ok` holds for every part of a type. It decides about types without parts.
   fn all_parts(self, t: Int, seen: inout [Int], ok: fn(Info, Int) -> Bool) -> Bool:
@@ -341,23 +326,20 @@ struct Types:
   fn texts(self, ts: [Int], key: Bool) -> [Str]:
     var out: [Str] = []
     for t in ts:
-      if key:
-        out.push!(self.all[t].key)
-      else:
-        out.push!(self.show(t))
+      if key then out.push!(self.all[t].key) else out.push!(self.show(t))
     out
   # Equal keys mean equal types. Union members are sorted, because their order has no meaning for identity.
   fn write(self, i: Info, key: Bool) -> Str:
     if i.kind == SCALAR or i.kind == INTEGER:
       return i.key
     var ps = self.texts(i.parts, key)
-    let args = reader.either(ps.is_empty(), "", "<" + ps.join(", ") + ">")
-    let name = reader.either(key, i.id, short(i.id))
+    let args = if ps.is_empty() then "" else "<" + ps.join(", ") + ">"
+    let name = if key then i.id else short(i.id)
     match i.kind:
       LIST -> "[" + ps[0] + "]"
       SOA -> "SoA" + args
       ARRAY -> "Array<" + ps[0] + ", " + str(i.n) + ">"
-      SIMD -> reader.either(i.flag, "Mask<", "Simd<") + ps[0] + ", " + str(16 / self.size(i.parts[0])) + ">"
+      SIMD -> (if i.flag then "Mask<" else "Simd<") + ps[0] + ", " + str(16 / self.size(i.parts[0])) + ">"
       STRUCT -> name + args
       UNION:
         if key:
@@ -372,7 +354,7 @@ struct Types:
             ps[k] = "sink " + ps[k]
         "(fn(" + ps.join(", ") + ") -> " + ret + ")"
       CAP -> "cap " + name + args
-      CAPS -> reader.either(key, "cap {{" + ps.join(" + ") + "}}", "cap " + name)
+      CAPS -> if key then "cap {{" + ps.join(" + ") + "}}" else "cap " + name
       _ -> "Chan" + args
 
   # ---- layout
@@ -524,7 +506,7 @@ struct Types:
     match p.find(env.module, c.name, c.mark):
       None -> ()
       f: prog.Found:
-        let need = reader.either(f.decl.kind == prog.CAP, f.decl.at, -1)
+        let need = if f.decl.kind == prog.CAP then f.decl.at else -1
         if need >= 0 and p.caps[need].generics.len() != c.args.len():
           return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
         if need >= 0:
@@ -553,7 +535,7 @@ struct Types:
           n: ast.Number:
             return self.fixed!(p, t, n.text, env)
           _ -> ()
-      let sample = reader.either(t.name == "Array", "write `Array<Type, 16>`, with a number", "write `" + t.name + "<Type, 16>`, with a number")
+      let sample = if t.name == "Array" then "write `Array<Type, 16>`, with a number" else "write `" + t.name + "<Type, 16>`, with a number"
       return reader.fail("E111", t.pos, sample)
     let args = self.resolve_all!(p, t.args, env)?
     if args.is_empty():
@@ -689,9 +671,7 @@ struct Types:
     ()
 
 fn plain(ns: [ast.Name]) -> [Str]:
-  ns.map(fn(n: ast.Name) -> Str:
-    n.s
-  )
+  ns.map(n => n.s)
 
 fn log2(n: Int) -> Int:
   U64(n).trailing_zeros()
@@ -705,7 +685,7 @@ fn count(text: Str) -> Int:
     "0o" -> 8
     _ -> 10
   var n = 0
-  for i in reader.either(base == 10, 0, 2)..s.len():
+  for i in (if base == 10 then 0 else 2)..s.len():
     if not reader.is_hex(s[i]):
       return MAX_ARRAY + 1
     n = n * base + reader.hex(s[i..i + 1])

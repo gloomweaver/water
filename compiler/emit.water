@@ -351,6 +351,7 @@ struct Gen:
   task_uses: [TaskUse] = []
   # Whether the next read of a `Local.task` is allowed.
   task_ok: Bool = false
+  borrows: Bool = false  # whether the next function literal only has to live as long as the call it is an argument of
   # The function behind a function value that captures nothing, by the value's address.
   code: Map<Str, Str> = Map<Str, Str>()
   # Lines of C that go with the program, and the names of what they define.
@@ -406,6 +407,20 @@ struct Gen:
     self.o!("jmp " + to)
   fn jnz(self: inout Self, c: Str, yes: Str, no: Str):
     self.o!("jnz {c}, {yes}, {no}")
+  # What follows runs only if `c` is 0. Code for both cases goes on at the label that this gives.
+  fn unless(self: inout Self, c: Str) -> Str:
+    let ok = self.label!()
+    let bad = self.label!()
+    self.jnz!(c, ok, bad)
+    self.place!(bad)
+    ok
+  # Stops the program with a message of the runtime if `c` is 0.
+  fn demand(self: inout Self, p: Prog, pos: Pos, c: Str, stop: Str, args: Str):
+    let ok = self.unless!(c)
+    let at = self.at!(p, pos)
+    self.o!("call {stop}(l {at}{args})")
+    self.o!("hlt")
+    self.place!(ok)
   fn store_int(self: inout Self, r: Str, addr: Str):
     self.o!("storel {r}, {addr}")
   # After a jump out: code that follows is unreachable, but still needs a block to live in.
@@ -493,9 +508,7 @@ struct Gen:
     self.fs[self.top].cleanups.push!(Cleanup(id: id, kind: TEXTS, pool: n))
   # The slot for copies of strings that end with the innermost block that has one
   fn text_pool(self: inout Self) -> Str:
-    let cs = self.fs[self.top].cleanups.filter(fn(c: Cleanup) -> Bool:
-      c.kind == TEXTS
-    )
+    let cs = self.fs[self.top].cleanups.filter(c => c.kind == TEXTS)
     let n = cs[cs.len() - 1].pool
     if self.fs[self.top].pools[n] == "":
       let s = self.slot!(8)
@@ -643,7 +656,7 @@ struct Gen:
       match c.kind:
         IN_ARENA | IN_SCOPE:
           let p = self.l!("loadl " + c.addr)
-          self.o!(reader.either(c.kind == IN_ARENA, "call $rt_arena_free(l ", "call $rt_scope_end(l ") + p + ")")
+          self.o!((if c.kind == IN_ARENA then "call $rt_arena_free(l " else "call $rt_scope_end(l ") + p + ")")
         VALUE:
           if c.id != skip:
             self.drop_at!(c.t, c.addr)
@@ -659,8 +672,7 @@ struct Gen:
       return "0"
     if self.ts.agg(t):
       return addr
-    let op = load_op(t)
-    let r = self.op!(class_of(t), "{op} {addr}")
+    let r = self.op!(class_of(t), "{load_op(t)} {addr}")
     if self.ts.is_cap(t):
       let from = self.origin_of!(t, addr)
       self.origin.set!(r, from)
@@ -680,8 +692,7 @@ struct Gen:
       else if n > 0:
         self.o!("blit " + r + ", " + addr + ", " + str(n))
       return ()
-    let op = store_op(t)
-    self.o!("{op} {r}, {addr}")
+    self.o!("{store_op(t)} {r}, {addr}")
     if self.ts.is_cap(t):
       let new = self.origin_of!(t, r)
       if not self.origin.has(addr):
@@ -755,10 +766,7 @@ struct Gen:
   # Whether every member of `a` is one of `b`
   fn fits_in(self, a: Int, b: Int) -> Bool:
     let bs = self.ts.members(b)
-    for m in self.ts.members(a):
-      if not self.ts.any_same(bs, m):
-        return false
-    true
+    not reader.any(self.ts.members(a), m => not self.ts.any_same(bs, m))
   # `w` is a type, ANY or DROP.
   fn as_want(self: inout Self, v: sink V, w: Int, pos: Pos) -> V | Error:
     if w >= 0:
@@ -782,10 +790,7 @@ struct Gen:
       while not self.ts.same(have[i], c):
         i += 1
       from.push!(origins[i])
-      if self.ts.kind(v.t) == CAPS:
-        cells.push!(self.cell!(v.r, 8 * i))
-      else:
-        cells.push!(v.r)
+      if self.ts.kind(v.t) == CAPS then cells.push!(self.cell!(v.r, 8 * i)) else cells.push!(v.r)
     if self.ts.kind(t) == CAP:
       self.origin.set!(cells[0], from)
       return self.val(t, cells[0], 0)
@@ -987,7 +992,7 @@ struct Gen:
   fn show_inner(self: inout Self, t: Int, r: Str):
     let i = self.ts.all[t]
     if i.kind == INTEGER:
-      self.o!(reader.either(i.flag, "call $rt_show_int(l ", "call $rt_show_uint(l ") + r + ")")
+      self.o!((if i.flag then "call $rt_show_int(l " else "call $rt_show_uint(l ") + r + ")")
       return ()
     if i.kind == FN or i.kind == CAP or i.kind == CAPS or i.kind == CHAN or t == ARENA:
       let name = self.ts.show(t)
@@ -1042,7 +1047,7 @@ struct Gen:
       a = b
       b = c
     let float = self.float(e)
-    let lt = reader.either(float, "vclt.", reader.either(self.ts.all[e].flag, "vcslt.", "vcult.")) + k + " "
+    let lt = (if float then "vclt." else (if self.ts.all[e].flag then "vcslt." else "vcult.")) + k + " "
     match o:
       "eq" -> self.op!("v", "vceq.{k} {a}, {b}")
       "ne":
@@ -1071,14 +1076,14 @@ struct Gen:
   # ---- functions
 
   fn fx(self, ret: Int, env: Env, outer: Int) -> Fx:
-    Fx(ret: ret, env: env, outer: outer, cap_size: reader.either(outer == BY_VAL or outer == TASK, 16, 0))
+    Fx(ret: ret, env: env, outer: outer, cap_size: if outer == BY_VAL or outer == TASK then 16 else 0)
   # Starts a function without type parameters that only the compiler calls.
   fn begin(self: inout Self):
     let f = self.fx(UNIT, Env(), NO_OUTER)
     self.push_fx!(f)
   fn finish(self: inout Self, sym: Str, sig: Str, ret: Int) -> Fx:
     let f = self.pop_fx!()
-    let r = reader.either(self.ts.agg(ret) or ret == UNIT or ret == NEVER, "", class_of(ret) + " ")
+    let r = if self.ts.agg(ret) or ret == UNIT or ret == NEVER then "" else class_of(ret) + " "
     self.out += "function " + r + sym + "(" + sig + ") {{\n@start\n"
     self.out += f.allocs
     self.out += f.body
@@ -1089,7 +1094,7 @@ struct Gen:
     self.finish!(sym, sig, UNIT)
 
   fn version(self: inout Self, p: Prog, f: FnRef, by_address: Bool) -> Str:
-    var key = reader.either(by_address, "v", "f") + str(f.fun)
+    var key = (if by_address then "v" else "f") + str(f.fun)
     if f.own >= 0:
       key += " " + str(self.ts.canon(f.own))
     for t in f.types:
@@ -1435,9 +1440,7 @@ struct Gen:
         self.done!(end)
       _:
         let e = i.parts[0]
-        var l = "%a"
-        if i.kind == ARRAY:
-          l = self.view!("%a", i.n)
+        let l = if i.kind == ARRAY then self.view!("%a", i.n) else "%a"
         let n = self.add!(l, 8)
         self.hash_at!(INT, n, h)
         let k = self.each!(l)
@@ -1486,7 +1489,7 @@ struct Gen:
           self.show_lit!("(")
         for j in 0..i.fields.len():
           let f = i.fields[j]
-          self.show_lit!(reader.either(j > 0, ", ", "") + f.name + ": ")
+          self.show_lit!((if j > 0 then ", " else "") + f.name + ": ")
           let a = self.add!("%a", f.off)
           self.show_at!(f.ty, a)
         if i.fields.len() > 0:
@@ -1501,7 +1504,7 @@ struct Gen:
           self.otherwise!(end, no)
         self.done!(end)
       SIMD:
-        self.show_lit!(reader.either(i.flag, "Mask(", "Simd("))
+        self.show_lit!(if i.flag then "Mask(" else "Simd(")
         let size = self.ts.size(i.parts[0])
         for j in 0..self.ts.lanes(t):
           if j > 0:
@@ -1518,9 +1521,7 @@ struct Gen:
       _:
         let e = i.parts[0]
         self.show_lit!("[")
-        var l = "%a"
-        if i.kind == ARRAY:
-          l = self.view!("%a", i.n)
+        let l = if i.kind == ARRAY then self.view!("%a", i.n) else "%a"
         let k = self.each!(l)
         self.comma!(k.i)
         if i.kind == SOA:

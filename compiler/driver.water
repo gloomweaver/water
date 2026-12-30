@@ -50,8 +50,7 @@ struct Loader:
 
   # `path:line:col: error[code]: message`, with the source line
   fn show(self, e: Error) -> Str:
-    let lines = self.sources[e.pos.file].text.lines()
-    let line = lines.get(e.pos.line - 1).value_or("")
+    let line = self.sources[e.pos.file].text.lines().get(e.pos.line - 1).value_or("")
     var note = ""
     # Code from a macro carries the position of the macro call.
     for x in self.host.log:
@@ -94,9 +93,7 @@ fn add_source(l: inout Loader, path: Str, s: Str) -> Int:
 fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int | Error:
   let top = reader.read(s, add_source(&l, path, s))?
   # Imports come first, because macros from other modules decide how the rest parses.
-  let imports = top.kids.filter(fn(g: Node) -> Bool:
-    not g.kids.is_empty() and (g.kids[0].text == "import" or g.kids[0].text == "#import")
-  )
+  let imports = top.kids.filter(g => not g.kids.is_empty() and (g.kids[0].text == "import" or g.kids[0].text == "#import"))
   var m = prog.Module(name: name)
   var macros = Macros()
   for it in parser.parse_plain(Node(kind: reader.TOP, pos: top.pos, kids: imports))?:
@@ -197,9 +194,7 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
       return fail("E091", a.call.pos, "no such macro")
     x: ast.MacroDecl:
       let tree = ast.Ty(kind: ast.Path(pos: x.name.pos, name: "Ast", args: [], mark: 0))
-      let params = x.params.map(fn(n: ast.Name) -> ast.Param:
-        ast.Param(name: n, ty: tree)
-      )
+      let params = x.params.map(n => ast.Param(name: n, ty: tree))
       var body = x.body
       if x.many:
         # The rest comes as one block.
@@ -427,7 +422,7 @@ fn start(code: Str, sys: cap System) -> Running | IoError:
     prune(dir)
     let tmp = path.join(dir, "ct-new-" + unique())
     # `comptime` code cannot call C, but the rest of the program may mention C libraries.
-    let lazy = reader.either(sys.env.platform().starts_with("macos"), "-Wl,-undefined,dynamic_lookup", "-Wl,--unresolved-symbols=ignore-all")
+    let lazy = if sys.env.platform().starts_with("macos") then "-Wl,-undefined,dynamic_lookup" else "-Wl,--unresolved-symbols=ignore-all"
     build(code, tmp, [lazy], quick())?
     sys.files.rename(tmp, exe)?
   Running(child: sys.process.start([exe])?)
@@ -448,7 +443,7 @@ fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -
         return IoError(msg: "crashed, perhaps because it recursed too deeply")
       None:
         let n = limit / 1000000000
-        let s = reader.either(n == 1, "", "s")
+        let s = if n == 1 then "" else "s"
         return IoError(msg: "did not finish within " + str(n) + " second{s}; `--macro-timeout=SECONDS` changes the limit")
   let n = 4 + number_at(r.got, 0)
   let out = r.got[4..n]
@@ -603,7 +598,7 @@ fn quick(sys: cap System) -> Int:
   let named = backend(sys.env.get("WATER_BACKEND").value_or(""))
   if named >= 0:
     return named
-  reader.either(exists(helper(sys.env), sys.files), CRANELIFT, QBE)
+  if exists(helper(sys.env), sys.files) then CRANELIFT else QBE
 
 # `flags` go to the linker.
 fn build(code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:

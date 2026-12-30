@@ -238,7 +238,7 @@ struct Out:
           let it = not p.tight and self.last != TIGHT
           self.inner!(pos, it)
         self.text += p.text
-        self.last = reader.either(p.last, TEXT, TIGHT)
+        self.last = if p.last then TEXT else TIGHT
       l: reader.RawLine:
         self.line = pos.line
         self.text += "\n"
@@ -251,9 +251,7 @@ struct Out:
         if pos.line == self.line:
           self.text += "  " + c
           return ()
-        let blocks = self.stack.filter(fn(f: Frame) -> Bool:
-          f.kind == BLOCK
-        )
+        let blocks = self.stack.filter(f => f.kind == BLOCK)
         self.comments.push!(Comment(pos: pos, text: c, blocks: blocks))
       c: reader.Close:
         let f = (self.stack.pop!()).expect("an open bracket")
@@ -379,7 +377,7 @@ struct Out:
     self.text += t
     self.note!(t)
     self.last = match a.kind:
-      reader.ID -> reader.either(not member and takes_operand(t), LOOSE, NAME)
+      reader.ID -> if not member and takes_operand(t) then LOOSE else NAME
       reader.NUM -> NUMBER
       reader.DIR -> LOOSE
       _ -> TEXT
@@ -401,7 +399,7 @@ struct Out:
     else if prefix or t == "." or t == ".." or t == "..=":
       self.last = TIGHT
     else:
-      self.last = reader.either(t == "?", CLOSER, LOOSE)
+      self.last = if t == "?" then CLOSER else LOOSE
     self.dot = t == "."
     self.op = t
 
@@ -412,7 +410,7 @@ struct Out:
     let around = self.around(2)
     var indent = f.indent + 4
     if not f.begun:
-      indent = around.indent + reader.either(around.kind == BRACKET, 2, 0)
+      indent = around.indent + (if around.kind == BRACKET then 2 else 0)
     self.token!(pos, false, indent, space)
     if not f.begun:
       self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true)
@@ -431,7 +429,7 @@ struct Out:
     # At most one blank line, and none at the start or the end of a block or bracket
     if self.text != "":
       let blank = line > self.line + 1 and not self.opener and not closer
-      self.text += reader.either(blank, "\n\n", "\n")
+      self.text += if blank then "\n\n" else "\n"
     self.text += " ".repeat(indent)
     self.line = line
     self.opener = false
@@ -440,11 +438,9 @@ struct Out:
   fn flush(self: inout Self, more: Bool, col: Int, indent: Int, closer: Bool):
     if self.comments.is_empty():
       return ()
-    let open = self.stack.filter(fn(f: Frame) -> Bool:
-      f.kind == BLOCK
-    ).len()
+    let open = self.stack.filter(f => f.kind == BLOCK).len()
     for c in replace(&self.comments, []):
-      var to = reader.either(closer, indent + 2, indent)
+      var to = if closer then indent + 2 else indent
       for b in c.blocks[min(open, c.blocks.len())..c.blocks.len()]:
         if b.col <= c.pos.col and b.col > col:
           to = b.indent
