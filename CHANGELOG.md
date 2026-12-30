@@ -9,6 +9,7 @@ fixes things.
 
 * Floats and vectors of floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, which are one instruction each on most computers.
 * `Str` has `upper()`, for the letters A to Z.
+* `bytes.count` takes about a fifth fewer instructions.
 
 **Fixed:**
 
