@@ -85,10 +85,7 @@ macro command(head, body):
     let many = ty.len() == 1 and ty[0].kind() == "brackets"
     let long_form = ty.len() == 3 and ty[1].kind() == "operator" and ty[2].kind() == "ident" and ty[2].text() == "None"
     let optional = long_form or ty.len() == 2 and ty[1].kind() == "operator" and ty[1].text() == "?"
-    let base = if many and ty[0].len() == 1:
-      ty[0].at(0).at(0)
-    else:
-      ty[0]
+    let base = if many and ty[0].len() == 1 then ty[0].at(0).at(0) else ty[0]
     if base.kind() != "ident" or not ["Str", "Int", "F64", "Bool"].contains(base.text()) or ty.len() != 1 and not optional:
       Ast.error(ty[0], "the type must be `Str`, `Int`, `F64`, `Bool`, a list of these, or one of these with `?`")
     let t = base.text()
@@ -140,10 +137,7 @@ macro command(head, body):
         let $field: $whole = $value
     else:
       quote:
-        let $field: $whole = if given[$i].is_empty():
-          $start
-        else:
-          $value
+        let $field: $whole = if given[$i].is_empty() then $start else $value
     lets.push!(binding)
     values.push!(quote:
       $field: $field
@@ -170,17 +164,11 @@ fn scan(program: Str, about: Str, specs: [Spec], args: [Str]) -> [[Str]] | Help 
     if flags and a == "--":
       flags = false
     else if flags and a.starts_with("--"):
-      let eq = match a.find("="):
-        n: Int -> n
-        None -> a.len()
+      let eq = a.find("=") ?? a.len()
       let name = a[2..eq]
       return Help(msg: help(program, about, specs)) if name == "help"
-      let k = match index(specs, fn(s: Spec) -> Bool:
-        s.flag and s.name == name
-      ):
-        n: Int -> n
-        None:
-          return UsageErr(msg: "there is no `--" + name + "`")
+      let k = specs.position(s => s.flag and s.name == name) else:
+        return UsageErr(msg: "there is no `--" + name + "`")
       if specs[k].type_name == "Bool":
         return UsageErr(msg: "`--" + name + "` takes no value") if eq < a.len()
         out[k].push!("true")
@@ -200,13 +188,9 @@ fn scan(program: Str, about: Str, specs: [Spec], args: [Str]) -> [[Str]] | Help 
           end += 1
         let short = a[at..end]
         at = end
-        let k = match index(specs, fn(s: Spec) -> Bool:
-          s.short == short
-        ):
-          n: Int -> n
-          None:
-            return Help(msg: help(program, about, specs)) if short == "h"
-            return UsageErr(msg: "there is no `-" + short + "`")
+        let k = specs.position(s => s.short == short) else:
+          return Help(msg: help(program, about, specs)) if short == "h"
+          return UsageErr(msg: "there is no `-" + short + "`")
         if specs[k].type_name == "Bool":
           out[k].push!("true")
         else if at < a.len():
@@ -227,14 +211,8 @@ fn scan(program: Str, about: Str, specs: [Spec], args: [Str]) -> [[Str]] | Help 
     return UsageErr(msg: "missing " + title(specs[k])) if specs[k].required and out[k].is_empty()
   out
 
-fn index(specs: [Spec], f: fn(Spec) -> Bool) -> Int?:
-  for i in 0..specs.len():
-    return i if f(specs[i])
-  None
-
 fn title(s: Spec) -> Str:
-  return "`--" + s.name + "`" if s.flag
-  "<" + s.name + ">"
+  if s.flag then "`--" + s.name + "`" else "<" + s.name + ">"
 
 fn read_Str(s: Spec, text: Str) -> Str | UsageErr:
   text
@@ -243,14 +221,12 @@ fn read_Bool(s: Spec, text: Str) -> Bool | UsageErr:
   true
 
 fn read_Int(s: Spec, text: Str) -> Int | UsageErr:
-  match text.parse_int():
-    n: Int -> n
-    e: ParseError -> UsageErr(msg: title(s) + ": " + e.msg)
+  text.parse_int() else(e):
+    return UsageErr(msg: title(s) + ": " + e.msg)
 
 fn read_F64(s: Spec, text: Str) -> F64 | UsageErr:
-  match text.parse_float():
-    x: F64 -> x
-    e: ParseError -> UsageErr(msg: title(s) + ": " + e.msg)
+  text.parse_float() else(e):
+    return UsageErr(msg: title(s) + ": " + e.msg)
 
 fn read_all<T>(s: Spec, given: [Str], f: fn(Spec, Str) -> T | UsageErr) -> [T] | UsageErr:
   var out = []
@@ -267,20 +243,12 @@ fn help(program: Str, about: Str, specs: [Spec]) -> Str:
       continue if s.flag != (round == 1)
       var l = title(s)
       if s.flag:
-        l = if s.short == "":
-          "    --"
-        else:
-          "-" + s.short + ", --"
+        l = if s.short == "" then "    --" else "-" + s.short + ", --"
         l += s.name
         if s.type_name != "Bool":
           l += " <" + s.type_name.lower() + ">"
       else:
-        usage += if s.required:
-          " " + l
-        else if s.many:
-          " [" + l + "...]"
-        else:
-          " [" + l + "]"
+        usage += if s.required then " " + l else if s.many then " [" + l + "...]" else " [" + l + "]"
       var r = s.help
       let note = if s.flag and s.required:
         "required"
@@ -289,18 +257,12 @@ fn help(program: Str, about: Str, specs: [Spec]) -> Str:
       else:
         ""
       if note != "":
-        r += if r == "":
-          "(" + note + ")"
-        else:
-          " (" + note + ")"
+        r += if r == "" then "(" + note + ")" else " (" + note + ")"
       left.push!(l)
       right.push!(r)
   left.push!("-h, --help")
   right.push!("show this text")
-  var width = 0
-  for l in left:
-    if l.len() > width:
-      width = l.len()
+  let width = left.fold(0, (w, l) => max(w, l.len()))
   var out = usage + "\n\n" + about + "\n"
   for i in 0..left.len():
     out += "\n  " + left[i]

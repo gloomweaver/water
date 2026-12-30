@@ -33,6 +33,7 @@ fixes things.
 * Small values come from a heap of Water's own in place of the system's `malloc`. Programs that make many of them are faster, most need less memory, and more of it goes back to
   the system after a peak. See [docs/details.md](docs/details.md#how-memory-works).
 * `replace`, and `pop!()` on an `inout` parameter, take the same short time for a value of any size, unless an arena is open.
+* `text.replace` is more than twice as fast, `upper` and `lower` even more on long texts, and a `Map` grows faster.
 * `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
 * `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
 * `Mutex<T>` and `RwLock<T>` hold values that tasks share and change. The new `cap Sync` opens them for the time of a function: `sync.lock(m, f)`, `sync.read(m, f)`,

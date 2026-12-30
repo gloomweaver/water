@@ -63,14 +63,11 @@ struct Request:
     find_header(self.headers, name)
   # The part before `?`, decoded.
   fn path(self) -> Str:
-    match self.url.find("?"):
-      i: Int -> decode(self.url[0..i])
-      None -> decode(self.url)
+    decode(self.url[0..self.url.find("?") ?? self.url.len()])
   # A value after `?`, decoded. `/find?q=x+y` has `x y` for `q`.
   fn query(self, name: Str) -> Str?:
-    match self.url.find("?"):
-      i: Int -> find_value(self.url[i + 1..self.url.len()], name)
-      None -> None
+    let i = self.url.find("?")?
+    find_value(self.url[i + 1..self.url.len()], name)
   # A value of a form that a page has sent with `method="post"`, decoded. Not for forms with files (`multipart/form-data`).
   fn form(self, name: Str) -> Str?:
     find_value(self.body, name)
@@ -110,10 +107,8 @@ struct Response:
   # The same response, which also sets a cookie. Any text can be the value: it is encoded, and `Request.cookie` decodes it.
   fn with_cookie(self, c: Cookie) -> Response:
     var text = "{c.name}={encode(c.value)}; Path={c.path}; SameSite={c.same_site}"
-    match c.max_age:
-      n: Int:
-        text += "; Max-Age={n}"
-      None -> ()
+    if c.max_age is Int:
+      text += "; Max-Age={c.max_age}"
     if c.http_only:
       text += "; HttpOnly"
     if c.secure:
@@ -144,16 +139,12 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
     headers.push!(h)
   let length = req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
   var head = "{req.method} {to.target} HTTP/1.1\r\n"
-  put_headers(&head, headers, if_some(length, req.body.len()), false)?
+  put_headers(&head, headers, if length then req.body.len() else None, false)?
   let conn = if to.secure then net.connect_tls(to.host, to.port, limits.timeout)? else net.connect(to.host, to.port, limits.timeout)?
   # Closes it also if this task is ended.
   with scope = Scope.default()
   scope.on_exit(() => net.close(conn))
   exchange(conn, head, req, limits, net)
-
-fn if_some(yes: Bool, n: Int) -> Int?:
-  return n if yes
-  None
 
 fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   # A server may answer and close before it has read everything. Its answer counts then.
@@ -190,9 +181,7 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
     let l = from.buf[from.at - head.size..from.at - head.size + head.line]
     if l.len() < 12 or version(l[0..8]) == None or l[8] != 32 or l.len() > 12 and l[12] != 32:
       return HttpErr(msg: "not an HTTP answer")
-    let status = match l[9..12].parse_int():
-      n: Int -> n
-      ParseError -> 0
+    let status = l[9..12].parse_int() ?? 0
     return HttpErr(msg: "not an HTTP answer") if status < 100
     return HttpErr(msg: "the server changed the protocol") if status == 101
     # Other answers below 200 only announce the real one.
@@ -342,7 +331,7 @@ fn write_response(conn: Conn, res: Response, head_only: Bool, keep: Bool, net: c
   if res.status >= 200 and res.status <= 999:
     var out = ""
     out += "HTTP/1.1 {res.status} {reason(res.status)}\r\n"
-    let fine = put_headers(&out, res.headers, if_some(not empty, res.body.len()), keep)
+    let fine = put_headers(&out, res.headers, if empty then None else res.body.len(), keep)
     if not (fine is HttpErr):
       send_all(conn, &out, if head_only or empty then "" else res.body, net)?
       return keep
@@ -353,42 +342,25 @@ fn write_response(conn: Conn, res: Response, head_only: Bool, keep: Bool, net: c
 # What a handler keeps of it is a copy, as always.
 fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | NetError:
   var headers = []
-  let head = match read_head(&from, &headers, net):
-    h: Head -> h
-    None:
-      return None
-    e: HttpErr:
-      return e
-    e: NetError:
-      return e
+  let head = read_head(&from, &headers, net)?
   let start = from.at - head.size
-  let first = match request_line(from.buf[start..start + head.line]):
-    f: First -> f
-    e: HttpErr:
-      return e
+  let first = request_line(from.buf[start..start + head.line])?
   let minor = first.minor
   from.more = minor == 1 and not headers.any(h => same_name(h.name, "connection") and h.value.lower().contains("close"))
   let hosts = count(headers, "host")
   return HttpErr(msg: "a request needs one Host header") if hosts > 1 or hosts == 0 and minor == 1
   if minor == 0 and count(headers, "transfer-encoding") > 0:
     return HttpErr(msg: "HTTP/1.0 has no Transfer-Encoding")
-  match find_header(headers, "expect"):
-    e: Str:
-      return HttpErr(msg: "unknown Expect header", status: 417) if e.lower() != "100-continue"
-      match body_length(headers, limits.body):
-        e: HttpErr:
-          return e
-        _ -> ()
-      match net.write(from.conn, "HTTP/1.1 100 Continue\r\n\r\n"):
-        e: NetError:
-          return e
-        _ -> ()
-    None -> ()
+  let expect = find_header(headers, "expect")
+  if expect is Str and expect.lower() != "100-continue":
+    return HttpErr(msg: "unknown Expect header", status: 417)
   let length = match body_length(headers, limits.body):
     e: HttpErr:
       return e
     n: Int -> n
     None -> 0
+  if expect is Str:
+    net.write(from.conn, "HTTP/1.1 100 Continue\r\n\r\n")?
   if length >= 0 and from.buf.len() - from.at >= length:
     from.at += length
     return Request(
@@ -400,29 +372,15 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
   # Reading on can move what is in `buf`, so the head gets a place of its own.
   from.head = from.buf[start..from.at]
   var again = []
-  match parse_head(from.head[0..head.size - 4], &again):
-    e: HttpErr:
-      return e
-    _ -> ()
+  let _ = parse_head(from.head[0..head.size - 4], &again)?
   var body = ""
   if length < 0:
-    match read_chunks(&from, limits.body, net):
-      s: Str:
-        body = s
-      e: HttpErr:
-        return e
-      e: NetError:
-        return e
+    body = read_chunks(&from, limits.body, net)?
     if from.at == from.buf.len():
       from.buf = ""
       from.at = 0
   else:
-    match wait_for(&from, length, net):
-      e: HttpErr:
-        return e
-      e: NetError:
-        return e
-      _ -> ()
+    wait_for(&from, length, net)?
     from.at += length
     body = __view<Str>(from.buf[from.at - length..from.at])
   Request(method: __view<Str>(from.head[0..first.method]), url: __view<Str>(from.head[first.method + 1..first.url]), headers: again, body: body)
@@ -479,32 +437,20 @@ fn before(from: inout Input, end: Str, max: Int, net: cap Net) -> Int? | HttpErr
   var seen = 0
   while true:
     let skip = if seen > end.len() then seen - end.len() else 0
-    match from.buf[from.at + skip..from.buf.len()].find(end):
-      i: Int:
-        return HttpErr(msg: "the header is too long", status: 431) if skip + i > max
-        return skip + i
-      None -> ()
+    let i = from.buf[from.at + skip..from.buf.len()].find(end)
+    if i is Int:
+      return HttpErr(msg: "the header is too long", status: 431) if skip + i > max
+      return skip + i
     seen = from.buf.len() - from.at
     return HttpErr(msg: "the header is too long", status: 431) if seen > max
-    match more(&from, net):
-      go: Bool:
-        if not go:
-          return None if seen == 0
-          return HttpErr(msg: "the message is cut off")
-      e: NetError:
-        return e
+    if not more(&from, net)?:
+      return None if seen == 0
+      return HttpErr(msg: "the message is cut off")
   None
 
 # Adds the headers to `headers`. Their texts point into `buf` of `from`.
 fn read_head(from: inout Input, headers: inout [Header], net: cap Net) -> Head? | HttpErr | NetError:
-  let n = match before(&from, "\r\n\r\n", MAX_HEAD, net):
-    n: Int -> n
-    None:
-      return None
-    e: HttpErr:
-      return e
-    e: NetError:
-      return e
+  let n = before(&from, "\r\n\r\n", MAX_HEAD, net)?
   let head = parse_head(from.buf[from.at..from.at + n], &headers)
   from.at += n + 4
   head
@@ -553,20 +499,13 @@ fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
   # A message with both could be read in two ways.
   return HttpErr(msg: "the length of the body is not clear") if chunked > 0 and lengths > 0 or lengths > 1
   if chunked > 0:
-    match find_header(headers, "transfer-encoding"):
-      v: Str:
-        if chunked > 1 or v.lower() != "chunked":
-          return HttpErr(msg: "only the chunked Transfer-Encoding is supported", status: 501)
-      None -> ()
+    if chunked > 1 or find_header(headers, "transfer-encoding")?.lower() != "chunked":
+      return HttpErr(msg: "only the chunked Transfer-Encoding is supported", status: 501)
     return -1
-  match find_header(headers, "content-length"):
-    v: Str:
-      match number(v, 10):
-        n: Int:
-          return HttpErr(msg: "the body is too long", status: 413) if n > max
-          n
-        None -> HttpErr(msg: "bad Content-Length")
-    None -> None
+  let n = number(find_header(headers, "content-length")?, 10) else:
+    return HttpErr(msg: "bad Content-Length")
+  return HttpErr(msg: "the body is too long", status: 413) if n > max
+  n
 
 # Everything until the end.
 fn read_rest(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | NetError:
@@ -588,13 +527,8 @@ fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | Net
   var out = ""
   while true:
     let l = line(&from, net)?
-    let end = match l.find(";"):
-      i: Int -> i
-      None -> l.len()
-    let n = match number(l[0..end].trim(), 16):
-      n: Int -> n
-      None:
-        return HttpErr(msg: "bad chunk size")
+    let n = number(l[0..l.find(";") ?? l.len()].trim(), 16) else:
+      return HttpErr(msg: "bad chunk size")
     return HttpErr(msg: "the body is too long", status: 413) if n > max or out.len() + n > max
     break if n == 0
     out += take(&from, n, net)?
@@ -623,12 +557,9 @@ fn number(s: Str, base: Int) -> Int?:
   return None if s.is_empty() or s.len() > 15
   var n = 0
   for i in 0..s.len():
-    match digit(s[i]):
-      d: Int:
-        return None if d >= base
-        n = n * base + d
-      None:
-        return None
+    let d = digit(s[i])?
+    return None if d >= base
+    n = n * base + d
   n
 
 fn digit(c: U8) -> Int?:
@@ -731,16 +662,11 @@ fn parse_url(url: Str) -> Url | HttpErr:
   var host = authority
   var port = if secure then 443 else 80
   # The `:` of a port comes after the `]` of an IPv6 address.
-  let from = match authority.find("]"):
-    i: Int -> i + 1
-    None -> 0
-  match authority[from..authority.len()].find(":"):
-    i: Int:
-      host = authority[0..from + i]
-      port = match number(authority[from + i + 1..authority.len()], 10):
-        n: Int -> n
-        None -> -1
-    None -> ()
+  let from = (authority.find("]") ?? -1) + 1
+  let colon = authority[from..authority.len()].find(":")
+  if colon is Int:
+    host = authority[0..from + colon]
+    port = number(authority[from + colon + 1..authority.len()], 10) ?? -1
   if host.starts_with("[") and host.ends_with("]"):
     host = host[1..host.len() - 1]
   if host.is_empty() or host.contains("[") or host.contains("]") or port < 1 or port > 65535:
@@ -755,11 +681,10 @@ fn decode(s: Str) -> Str:
   while i < s.len():
     var c = s[i]
     if c == 37 and i + 2 < s.len():
-      match number(s[i + 1..i + 3], 16):
-        n: Int:
-          c = U8(n)
-          i += 2
-        None -> ()
+      let n = number(s[i + 1..i + 3], 16)
+      if n is Int:
+        c = U8(n)
+        i += 2
     out.push!(c)
     i += 1
   out.text()

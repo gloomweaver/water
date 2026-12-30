@@ -59,12 +59,8 @@ struct Reader:
     not s.is_empty()
   # The next line, without its `\n` or `\r\n`. None at the end.
   fn line(self: inout Self, from: cap Source) -> Str? | IoError:
-    match self.until!("\n", from):
-      s: Str:
-        return s[0..s.len() - 1] if s.ends_with("\r")
-        s
-      None -> None
-      e: IoError -> e
+    let s = self.until!("\n", from)?
+    if s.ends_with("\r") then s[0..s.len() - 1] else s
   # Everything up to `end`, which is skipped, or up to the end of the input. None if nothing is left.
   fn until(self: inout Self, end: Str, from: cap Source) -> Str? | IoError:
     if end.is_empty():
@@ -72,36 +68,25 @@ struct Reader:
     var seen = 0
     while true:
       let n = self.buf.len() - self.at
-      let skip = if seen >= end.len():
-        seen - end.len() + 1
-      else:
-        0
-      match self.buf[self.at + skip..self.buf.len()].find(end):
-        i: Int:
-          let s = self.buf[self.at..self.at + skip + i]
-          self.at += skip + i + end.len()
-          return s
-        None -> ()
+      let skip = if seen >= end.len() then seen - end.len() + 1 else 0
+      let i = self.buf[self.at + skip..self.buf.len()].find(end)
+      if i is Int:
+        let s = self.buf[self.at..self.at + skip + i]
+        self.at += skip + i + end.len()
+        return s
       seen = n
       return IoError(msg: "a line is longer than " + str(self.max) + " bytes") if n > self.max
-      match self.more!(from):
-        go: Bool:
-          if not go:
-            return None if n == 0
-            let s = self.buf[self.at..self.buf.len()]
-            self.at = self.buf.len()
-            return s
-        e: IoError:
-          return e
+      if not self.more!(from)?:
+        return None if n == 0
+        let s = self.buf[self.at..self.buf.len()]
+        self.at = self.buf.len()
+        return s
     None
   # The next `n` bytes, or fewer at the end of the input.
   fn take(self: inout Self, n: Int, from: cap Source) -> Str | IoError:
     while self.buf.len() - self.at < n:
       break if not self.more!(from)?
-    let end = if self.buf.len() - self.at < n:
-      self.buf.len()
-    else:
-      self.at + n
+    let end = if self.buf.len() - self.at < n then self.buf.len() else self.at + n
     let s = self.buf[self.at..end]
     self.at = end
     s

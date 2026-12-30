@@ -24,9 +24,7 @@ struct Json:
   value: Value = None
 
   fn is_null(self) -> Bool:
-    match self.value:
-      None -> true
-      _ -> false
+    self.value is None
   fn bool(self) -> Bool?:
     match self.value:
       b: Bool -> b
@@ -118,10 +116,8 @@ fn build(r: inout Reader, text: Str, t: Token, depth: Int) -> Json | JsonErr:
 # None for a number that is too large for an `F64`
 fn number(s: Str, kind: Char) -> Json?:
   if kind == 'i':
-    match s.parse_int():
-      n: Int:
-        return Json(value: n)
-      ParseError -> ()
+    let n = s.parse_int()
+    return Json(value: n) if n is Int
   Json(value: finite(s)?)
 # The reader accepts only what `parse_float` can read. It gives infinity for a number that is too large, which JSON cannot write.
 fn finite(s: Str) -> F64?:
@@ -158,10 +154,7 @@ struct Reader:
     self.pos = skip_space(text, self.pos)
     if self.want == COMMA_OR_END and has(text, self.pos, ','):
       self.pos = skip_space(text, self.pos + 1)
-      self.want = if self.open[self.open.len() - 1]:
-        KEY
-      else:
-        VALUE
+      self.want = if self.open[self.open.len() - 1] then KEY else VALUE
     let start = self.pos
     if start == text.len():
       return Token(kind: '.', start: start, end: start) if self.want == NOTHING
@@ -188,10 +181,7 @@ struct Reader:
       '{' | '[':
         self.pos += 1
         self.open.push!(c == '{')
-        self.want = if c == '{':
-          KEY_OR_END
-        else:
-          VALUE_OR_END
+        self.want = if c == '{' then KEY_OR_END else VALUE_OR_END
         Token(kind: c, start: start, end: start + 1)
       '"':
         let end = string_end(text, start)?
@@ -204,10 +194,7 @@ struct Reader:
         return error_at(text, start, "expected a value") if c != '-' and not is_digit(text[start])
         let end = number_end(text, start)?
         self.pos = end
-        let kind = if is_int(text[start..end]):
-          'i'
-        else:
-          'f'
+        let kind = if is_int(text[start..end]) then 'i' else 'f'
         self.finish!(kind, start, end)
 
   fn word(self: inout Self, text: Str, word: Str, kind: Char) -> Token | JsonErr:
@@ -218,10 +205,7 @@ struct Reader:
   # Ends a value.
   fn finish(self: inout Self, kind: Char, start: Int, end: Int) -> Token:
     self.pos = end
-    self.want = if self.open.is_empty():
-      NOTHING
-    else:
-      COMMA_OR_END
+    self.want = if self.open.is_empty() then NOTHING else COMMA_OR_END
     return Token(kind: kind, start: start + 1, end: end - 1) if kind == 's'
     Token(kind: kind, start: start, end: end)
 
@@ -316,18 +300,12 @@ struct Stream:
       self.col = e.col - 1
       self.buf = self.buf[at..self.buf.len()]
       self.reader.pos = 0
-      self.seen = if self.seen > at:
-        self.seen - at
-      else:
-        0
+      self.seen = if self.seen > at then self.seen - at else 0
 
   fn error(self, pos: Int, msg: Str) -> JsonErr:
     self.moved(error_at(self.buf, pos, msg))
   fn moved(self, e: JsonErr) -> JsonErr:
-    let col = if e.line == 1:
-      e.col + self.col
-    else:
-      e.col
+    let col = if e.line == 1 then e.col + self.col else e.col
     JsonErr(msg: e.msg, line: e.line + self.line, col: col)
 
 # Negative if `text` holds all of the next token, or enough to see that it is wrong. Otherwise the position in a string from
@@ -343,10 +321,7 @@ fn search(text: Str, r: Reader, seen: Int) -> Int:
     # A number or a word ends where something else starts.
     while i < text.len() and is_word(text[i]):
       i += 1
-    return if i == text.len():
-      0
-    else:
-      -1
+    return if i == text.len() then 0 else -1
   i += 1
   if seen > i:
     i = seen
@@ -484,9 +459,7 @@ fn unescape(s: Str) -> Str:
   out + s[from..s.len()]
 
 fn hex_at(s: Str, from: Int) -> Int:
-  match hex(s, from):
-    n: Int -> n
-    JsonErr -> panic("not a string token")
+  hex(s, from).expect("not a string token")
 
 fn error_at(text: Str, pos: Int, msg: Str) -> JsonErr:
   var line = 1
@@ -585,16 +558,12 @@ fn put(out: inout Str, v: Json, depth: Int):
       for i in 0..ms.len():
         separate(&out, i, depth)
         put_text(&out, ms[i].key)
-        out += if depth < 0:
-          ":"
-        else:
-          ": "
+        out += if depth < 0 then ":" else ": "
         put(&out, ms[i].value, deeper(depth))
       close(&out, ms.len(), depth, "\x7d")
 
 fn deeper(depth: Int) -> Int:
-  return depth if depth < 0
-  depth + 1
+  if depth < 0 then depth else depth + 1
 
 fn separate(out: inout Str, i: Int, depth: Int):
   if i > 0:
