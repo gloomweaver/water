@@ -67,11 +67,12 @@ try:
     if sys.platform == "linux": print(f"server, 2000 requests{rss():6.1f}")
 finally: p.kill(); p.wait()
 
-print("\nseconds, MiB    Water, QBE  Water, Cranelift    C -O0          C -O2")
+print("\nseconds, MiB    Water, QBE     Cranelift       LLVM           C -O0          C -O2          clang -O2")
 for name in ["fib", "sieve", "nbody", "words"]:
     cmds = []
-    for b in BACKENDS: cmds.append([f"{TMP}/{name}-{b}"]); once([WATER, "build", f"--backend={b}", f"bench/{name}.water", "-o", cmds[-1][0]])
+    for b in [*BACKENDS, "llvm"]: cmds.append([f"{TMP}/{name}-{b}"]); once([WATER, "build", f"--backend={b}", f"bench/{name}.water", "-o", cmds[-1][0]])
     for o in ("-O0", "-O2"): cmds.append([f"{TMP}/{name}{o}"]); subprocess.run(["cc", o, "-o", cmds[-1][0], f"bench/{name}.c"], check=True, cwd=ROOT)
+    cmds.append([f"{TMP}/{name}-clang"]); subprocess.run(["clang", "-O2", "-o", cmds[-1][0], f"bench/{name}.c"], check=True, cwd=ROOT)
     if len({output(c) for c in cmds}) != 1: sys.exit(f"{name}: the programs do not agree")
     print(f"{name:10}" + "".join(f"{t:9.3f} {m:5.1f}M" for t, m in (best(c, 7) for c in cmds)))
 shutil.rmtree(TMP)

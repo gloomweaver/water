@@ -29,7 +29,8 @@ fn main(io: cap Io, fs: cap Fs):
 
 ## Try it
 
-You need git, Rust, a C compiler and [QBE](https://c9x.me/compile/). On Ubuntu that is `sudo apt install git cargo build-essential qbe`.
+You need git, Rust, a C compiler and [QBE](https://c9x.me/compile/). On Ubuntu that is `sudo apt install git cargo build-essential qbe clang`.
+Clang is optional: with it, `--release` makes faster programs.
 
 ```sh
 git clone https://github.com/gloomweaver/water
@@ -140,12 +141,12 @@ Best of several runs, in a Linux arm64 virtual machine. `python3 bench/run.py` r
 
 | Program | Water, `--release` | C, `gcc -O2` |
 | --- | --- | --- |
-| `fib`: many small calls | 0.64 s | 0.22 s |
-| `sieve`: loops over a list, every index checked | 0.57 s | 0.31 s |
-| `nbody`: floating point | 0.29 s | 0.19 s |
-| `words`: a million small strings, sorted | 0.51 s, 124 MiB | 0.20 s, 47 MiB |
+| `fib`: many small calls | 0.44 s | 0.22 s |
+| `sieve`: loops over a list, every index checked | 0.40 s | 0.23 s |
+| `nbody`: floating point | 0.24 s | 0.21 s |
+| `words`: a million small strings, sorted | 0.41 s, 124 MiB | 0.19 s, 47 MiB |
 
-So C is still 1.5 to 3 times as fast. Compiling is quick: hello world takes 12 ms and makes a program of 156 KiB, and the
+So C is still 1.1 to 2.2 times as fast. Compiling is quick: hello world takes 12 ms and makes a program of 156 KiB, and the
 compiler, about 12,000 lines of Water, compiles itself in 0.26 s without `--release`.
 
 ## What works, and what does not

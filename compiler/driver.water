@@ -9,6 +9,7 @@ import emit
 import gen
 import cimport
 import ir
+import llvm
 import files
 
 type Pos = reader.Pos
@@ -557,11 +558,13 @@ fn tool(command: [Str], process: cap Process) -> () | IoError:
 # What turns the IR into machine code. Programs behave the same with each of them.
 const QBE = 0
 const CRANELIFT = 1
+const LLVM = 2
 # -1 if there is no such backend
 fn backend(name: Str) -> Int:
   match name:
     "qbe" -> QBE
     "cranelift" -> CRANELIFT
+    "llvm" -> LLVM
     _ -> -1
 # The Cranelift backend is a program of its own, next to the compiler. Without it, QBE does the work.
 fn helper(env: cap Env) -> Str:
@@ -575,6 +578,13 @@ fn quick(sys: cap System) -> Int:
   if named >= 0:
     return named
   if exists(helper(sys.env), sys.files) then CRANELIFT else QBE
+
+# The backend for programs that are built to run fast
+fn thorough(sys: cap System) -> Int:
+  for dir in (sys.env.get("PATH") ?? "").split(":"):
+    if dir != "" and exists(path.join(dir, "clang"), sys.files):
+      return LLVM
+  QBE
 
 # `flags` go to the linker.
 fn build(code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:
@@ -591,12 +601,14 @@ fn build(code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> ()
 fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   # The runtime is compiled again only when it changes.
-  let rt = object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"])?
+  # LLVM gets it as part of the program, and can then improve both together.
+  let whole = backend == LLVM
+  let rt = if whole then object(dir, "rt-llvm-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2", "-emit-llvm"], "clang")? else object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"], cc)?
   var parts = []
   # Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
   let c = ir.c_part(code)
   if c != "":
-    parts.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"])?)
+    parts.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"], cc)?)
   let source = path.join(dir, "out.ir")
   let made = path.join(dir, "out.o")
   if backend == QBE:
@@ -605,26 +617,31 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
     tool(["qbe", "-o", assembly, source])?
     # A step of its own, because the linker would write a random name into the program.
     tool([cc, "-c", "-o", made, assembly])?
+  else if backend == LLVM:
+    let text = path.join(dir, "out.ll")
+    sys.fs.write(text, llvm.translate(code)?)?
+    tool(["clang", "-O2", "-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text])?
   else:
     sys.fs.write(source, code)?
     tool([helper(), source, made])?
   var command = [cc, "-o", exe, made]
   for x in parts:
     command.push!(x)
-  command.push!(rt)
+  if not whole:
+    command.push!(rt)
   for x in flags:
     command.push!(x)
   command.push!("-lpthread")
   command.push!("-lm")
   tool(command)
 # Compiles C, or finds the result in the cache.
-fn object(dir: Str, name: Str, c: Str, options: [Str], sys: cap System) -> Str | IoError:
+fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System) -> Str | IoError:
   let out = path.join(cache()?, name + ".o")
   if not exists(out):
     let source = path.join(dir, name + ".c")
     let made = path.join(dir, name + ".o")
     sys.fs.write(source, c)?
-    var command = [sys.env.get("CC").value_or("cc")]
+    var command = [cc]
     for x in options:
       command.push!(x)
     for x in ["-c", "-o", made, source]:

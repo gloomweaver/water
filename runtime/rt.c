@@ -155,15 +155,16 @@ static void list_free(List *l) { if (l->cap & 1) free(l->p); }
 void rt_list_drop(List *l) { list_free(l); }
 void rt_list_new(List *l, int64_t n, int64_t size) { l->n = n; if (n) list_set(l, rt_alloc(n * size), n); else { l->p = 0; l->cap = 0; } }
 void rt_list_dup(List *o, List *l, int64_t size) { List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
-void rt_grow(List *l, int64_t size) {
+static __attribute__((noinline, cold)) void grow(List *l, int64_t size) {
   int64_t cap = l->cap >> 1;
-  if (l->n < cap) return;
   cap = cap < 4 ? 4 : cap * 2;
   if (!current && l->cap & 1) { char *p = realloc(l->p, cap * size); if (!p) die_oom(); list_set(l, p, cap); return; }
   char *p = rt_alloc(cap * size);
   if (l->n) memcpy(p, l->p, l->n * size);
   list_free(l); list_set(l, p, cap);
 }
+// Small enough to become part of the loop that calls it.
+void rt_grow(List *l, int64_t size) { if (l->n >= l->cap >> 1) grow(l, size); }
 void rt_list_swap(const char *pos, List *l, int64_t i, int64_t j, int64_t size) {
   if ((uint64_t)i >= (uint64_t)l->n) rt_oob(pos, i, l->n);
   if ((uint64_t)j >= (uint64_t)l->n) rt_oob(pos, j, l->n);

@@ -8,21 +8,22 @@ What the [README](../README.md) leaves out. The language itself is in [syntax.md
 five links: Rust builds the version called `seed-2`, that one builds `seed-3`, which knows optional types and `error`, `seed-3` builds
 `seed-4`, which infers the types of empty lists, `seed-4` builds the current compiler, and the current one builds itself twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
 
-Building programs needs a C compiler and, for QBE, `qbe` on the PATH. Developed on Ubuntu 26.04, arm64.
+Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` for QBE. Developed on Ubuntu 26.04, arm64.
 Commit 7ada098 also passed all tests on macOS 27.3, arm64.
 
 | Command | Does |
 | --- | --- |
-| `water build file.water [-o out]` | compile to a native program; `--release` uses QBE and rejects `dbg` |
+| `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg` |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 
-`--backend=cranelift` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
-commands. Cranelift is the default except for `build --release`. It builds small programs about five times as fast as QBE, which makes
-faster code for some of them. Without `--workspace` cargo does not build it, and the compiler uses QBE for everything. Both read
-the language in [docs/ir.md](ir.md), and the test suite runs every program with both.
+`--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
+commands. Cranelift is the default except for `build --release`, because it is the quickest at building. LLVM makes the fastest programs
+and is the default for `build --release`. It optimizes the C runtime together with the program. QBE takes the place of either one that is
+missing: Cranelift if cargo built without `--workspace`, LLVM if there is no `clang`. All three read the language in [ir.md](ir.md), and the
+test suite, which needs all of them, runs every program with each.
 
 `--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The
 default is 10 seconds.
@@ -132,7 +133,7 @@ bundles and auto-threading, tasks with
 cannot read what `compiler/`, `std/` and the tests look like now; only `src/ir.rs` is still in use, by the Cranelift backend. The modules have the same names, except that `compiler/` splits `gen.rs` into `prog` (declarations), `types`, `walk` (which
 variables code uses), `emit` (memory and IR), `gen` (expressions and calls) and `tasks` (what tasks may use), and that `embed.water`
 writes the library and the runtime into the compiler.
-`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
+`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `compiler/llvm.water` the LLVM backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
 `src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
 `runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
 

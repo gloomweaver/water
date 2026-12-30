@@ -4,7 +4,7 @@ use std::{fs, path::{Path, PathBuf}, process::Command};
 mod common;
 
 fn root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests") }
-const BACKENDS: [&str; 2] = ["qbe", "cranelift"];
+const BACKENDS: [&str; 3] = ["qbe", "cranelift", "llvm"];
 /// The compiler, with a backend that is known to be there.
 fn compiler(backend: &str) -> Command {
     static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();

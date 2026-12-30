@@ -1,0 +1,611 @@
+# Turns Water IR into the text of LLVM IR, for programs that are built for speed.
+#
+# In Water IR an address is an `l` like any other number. LLVM knows less about memory when addresses are numbers, so this file
+# finds out which registers hold addresses, and gives those the type `ptr`. Two registers belong together if one is computed
+# from the other by adding or copying, or if one becomes the other in a call. A guess that is wrong costs speed and no more,
+# because every use converts what it gets.
+import ir
+
+type Ins = ir.Ins
+type Fun = ir.Fun
+
+struct Reg:
+  id: Int
+  class: Str
+
+# `at` is the number of its first parameter, and the result comes after the last one.
+struct Sig:
+  classes: Str
+  ret: Str
+  at: Int
+  # Functions that are called by address get every address as a number.
+  plain: Bool
+  here: Bool
+  called: Bool = true
+
+# A register that a function of C gets for a parameter
+struct Given:
+  id: Int
+  to: Int
+
+struct Llvm:
+  sigs: Map<Str, Sig> = Map()
+  regs: Map<Str, Reg> = Map()  # of the function that is being read or written
+  up: [Int] = []  # leads from a register to the one that stands for its group
+  ptr: [Bool] = []  # whether a group holds addresses
+  given: [Given] = []
+  out: Str = ""
+  temps: Int = 0
+
+  # ---- groups
+
+  fn fresh(self: inout Self) -> Int:
+    let id = self.up.len()
+    self.up.push!(id)
+    self.ptr.push!(false)
+    id
+  fn root(self, i: Int) -> Int:
+    var at = i
+    while self.up[at] != at:
+      at = self.up[at]
+    at
+  fn join(self: inout Self, a: Int, b: Int):
+    let x = self.root(a)
+    let y = self.root(b)
+    if self.ptr[x]:
+      self.ptr[y] = true
+    self.up[x] = y
+    # Keeps the ways short.
+    self.up[a] = y
+  fn address(self: inout Self, a: Str):
+    if a.starts_with("%"):
+      let r = self.root(self.regs[a].id)
+      self.ptr[r] = true
+  fn is_ptr(self, id: Int) -> Bool:
+    self.ptr[self.root(id)]
+
+  # Gives numbers to the registers of a function, from `first` on.
+  fn enter(self: inout Self, fun: Fun, first: Int):
+    self.regs = Map()
+    var id = first
+    for i in 0..fun.params.len():
+      self.regs.set!(fun.params[i], Reg(id: id, class: fun.classes[i..i + 1]))
+      id += 1
+    for b in fun.blocks:
+      for i in b.ins:
+        if i.to != "":
+          self.regs.set!(i.to, Reg(id: id, class: i.class))
+          id += 1
+  fn study(self: inout Self, fun: Fun):
+    let s = self.sigs[fun.name]
+    if not s.plain:
+      for k in 0..fun.params.len():
+        let one = self.regs[fun.params[k]].id
+        self.join!(one, s.at + k)
+    for b in fun.blocks:
+      for i in b.ins:
+        self.study_ins!(i, s)
+  fn study_ins(self: inout Self, i: Ins, s: Sig):
+    match i.op:
+      "alloc8" -> self.address!(i.to)
+      "copy" if i.class == "l" -> self.follow!(i.to, i.args[0])
+      "add" if i.class == "l" -> self.follow!(i.to, i.args[base(i)])
+      "blit":
+        self.address!(i.args[0])
+        self.address!(i.args[1])
+      "ret" if i.args.len() == 1 and s.ret == "l" and not s.plain and i.args[0].starts_with("%"):
+        let one = self.regs[i.args[0]].id
+        self.join!(one, s.at + s.classes.len())
+      "call":
+        self.address!(i.args[0])
+        if i.args[0].starts_with("$"):
+          let t = self.sigs[i.args[0]]
+          if not t.plain:
+            for k in 1..i.args.len():
+              if i.args[k].starts_with("%") and t.classes[k - 1] == 108:
+                let one = self.regs[i.args[k]].id
+                self.join!(one, t.at + k - 1)
+          if not t.here:
+            for k in 1..i.args.len():
+              if i.args[k].starts_with("%") and t.classes[k - 1] == 108:
+                let id = self.regs[i.args[k]].id
+                self.given.push!(Given(id: id, to: t.at + k - 1))
+              else if i.args[k].starts_with("$"):
+                let p = t.at + k - 1
+                self.ptr[p] = true
+          if i.class == "l" and (not t.plain or not t.here):
+            let one = self.regs[i.to].id
+            self.join!(one, t.at + t.classes.len())
+      _:
+        if i.op.starts_with("load"):
+          self.address!(i.args[0])
+        else if i.op.starts_with("store"):
+          self.address!(i.args[1])
+  fn follow(self: inout Self, to: Str, from: Str):
+    if from.starts_with("%"):
+      let r = self.regs[from]
+      if r.class == "l":
+        let one = self.regs[to].id
+        self.join!(one, r.id)
+    else if from.starts_with("$"):
+      self.address!(to)
+
+  # A function or data whose address is used as a value
+  fn by_address(self: inout Self, n: Str):
+    if self.sigs.has(n):
+      self.sigs[n].plain = true
+    else:
+      let at = self.fresh!()
+      self.sigs.set!(n, Sig(classes: "", ret: "", at: at, plain: true, here: false, called: false))
+  # Notes the functions of C, and those that something else than a call mentions.
+  fn outside(self: inout Self, i: Ins):
+    let from = Int(i.op == "call")
+    for k in from..i.args.len():
+      if i.args[k].starts_with("$"):
+        self.by_address!(i.args[k])
+    if from == 0 or not i.args[0].starts_with("$"):
+      return ()
+    let n = i.args[0]
+    if not self.sigs.has(n) or not self.sigs[n].called:
+      let at = self.up.len()
+      for _ in 0..i.classes.len() + 1:
+        self.fresh!()
+      self.sigs.set!(n, Sig(classes: i.classes, ret: i.class, at: at, plain: true, here: false))
+    else if not self.sigs[n].here and self.sigs[n].ret == "":
+      self.sigs[n].ret = i.class
+
+  # ---- operands. `p` stands next to the classes for an address.
+
+  fn kind(self, r: Str) -> Str:
+    let x = self.regs[r]
+    if x.class == "l" and self.is_ptr(x.id) then "p" else x.class
+  fn line(self: inout Self, s: Str):
+    self.out += "  " + s + "\n"
+  # A new register with the result of `s`
+  fn temp(self: inout Self, s: Str) -> Str:
+    self.temps += 1
+    let r = "%.{self.temps}"
+    self.out += "  {r} = {s}\n"
+    r
+  # An operand as the class `want`
+  fn val(self: inout Self, a: Str, want: Str) -> Str:
+    if a.starts_with("$"):
+      return if want == "p" then global(a) else "ptrtoint (ptr {global(a)} to i64)"
+    if not a.starts_with("%"):
+      return number(a, want)
+    let have = self.kind(a)
+    if have == want:
+      return a
+    if want == "p":
+      return self.temp!("inttoptr i64 {a} to ptr")
+    if have == "p":
+      return self.temp!("ptrtoint ptr {a} to " + name(want))
+    self.temp!("trunc i64 {a} to i32")
+  # The same with its type in front
+  fn typed(self: inout Self, a: Str, want: Str) -> Str:
+    let v = self.val!(a, want)
+    name(want) + " " + v
+  # The class of parameter `k` of a function, or of its result for `k` behind the last one
+  fn passes(self, s: Sig, k: Int) -> Str:
+    let c = if k < s.classes.len() then s.classes[k..k + 1] else s.ret
+    let known = not s.plain or not s.here
+    if c == "l" and known and self.is_ptr(s.at + k) then "p" else c
+
+  # ---- functions
+
+  fn function(self: inout Self, fun: Fun):
+    let s = self.sigs[fun.name]
+    var params = ""
+    var first = ""
+    for k in 0..fun.params.len():
+      let p = fun.params[k]
+      let given = self.passes(s, k)
+      params += (if k > 0 then ", " else "") + name(given) + " " + p
+      if given != self.kind(p):
+        params += ".in"
+        first += "  {p} = inttoptr i64 {p}.in to ptr\n"
+    let linkage = if fun.export then "" else "internal "
+    let gives = name(self.passes(s, s.classes.len()))
+    self.out += "define {linkage}{gives} {global(fun.name)}({params}) #0 {{\n"
+    self.temps = 0
+    for b in fun.blocks:
+      self.out += label(b.label) + ":\n" + first
+      first = ""
+      for i in b.ins:
+        self.ins!(i, s)
+    self.out += "}}\n"
+
+  fn ins(self: inout Self, i: Ins, s: Sig):
+    let to = i.to
+    let t = name(i.class)
+    let last = i.op[i.op.len() - 1..i.op.len()]
+    match i.op:
+      "alloc8" -> self.line!("{to} = alloca [{i.args[0]} x i8], align 8")
+      "add" if i.class == "l":
+        if self.kind(to) == "p":
+          let k = base(i)
+          let p = self.val!(i.args[k], "p")
+          let n = self.val!(i.args[1 - k], "l")
+          self.line!("{to} = getelementptr i8, ptr {p}, i64 {n}")
+        else:
+          self.two!(i, "add")
+      "add" | "sub" | "mul" -> self.two!(i, if is_float(i.class) then "f" + i.op else i.op)
+      "div" -> self.two!(i, if is_float(i.class) then "fdiv" else "sdiv")
+      "rem" -> self.two!(i, "srem")
+      "udiv" | "urem" | "and" | "or" | "xor" -> self.two!(i, i.op)
+      "shl" -> self.shift!(i, "shl")
+      "shr" -> self.shift!(i, "lshr")
+      "sar" -> self.shift!(i, "ashr")
+      "neg":
+        let x = self.val!(i.args[0], i.class)
+        self.line!(if is_float(i.class) then "{to} = fneg {t} {x}" else "{to} = sub {t} 0, {x}")
+      "copy":
+        let k = self.kind(to)
+        let x = self.typed!(i.args[0], k)
+        self.line!("{to} = bitcast {x} to " + name(k))
+      "extsb" | "extub" | "extsh" | "extuh":
+        let x = self.typed!(i.args[0], "w")
+        let small = if last == "b" then "i8" else "i16"
+        let low = self.temp!("trunc {x} to " + small)
+        self.line!("{to} = " + extend(i.op[3] == 115) + " {small} {low} to {t}")
+      "extsw" | "extuw":
+        let x = self.typed!(i.args[0], "w")
+        # `extuw` can give an address only by a wrong guess.
+        let r = self.temp!(extend(i.op == "extsw") + " {x} to i64")
+        self.give!(to, r)
+      "ctz" | "clz":
+        let x = self.typed!(i.args[0], "l")
+        let f = if i.op == "ctz" then "cttz" else "ctlz"
+        let r = self.temp!("call i64 @llvm.{f}.i64({x}, i1 false)")
+        self.give!(to, r)
+      "popcnt":
+        let x = self.typed!(i.args[0], "l")
+        let r = self.temp!("call i64 @llvm.ctpop.i64({x})")
+        self.give!(to, r)
+      "exts":
+        let x = self.typed!(i.args[0], "s")
+        self.line!("{to} = fpext {x} to double")
+      "truncd":
+        let x = self.typed!(i.args[0], "d")
+        self.line!("{to} = fptrunc {x} to float")
+      "sltof" | "ultof":
+        let x = self.typed!(i.args[0], "l")
+        let f = if i.op == "sltof" then "sitofp" else "uitofp"
+        self.line!("{to} = {f} {x} to {t}")
+      "stosi" | "stoui" | "dtosi" | "dtoui":
+        let c = i.op[0..1]
+        let x = self.typed!(i.args[0], c)
+        let sign = if i.op[3] == 115 then "s" else "u"
+        let bits = if c == "s" then "f32" else "f64"
+        let r = self.temp!("call i64 @llvm.fpto{sign}i.sat.i64.{bits}({x})")
+        self.give!(to, r)
+      "blit":
+        let from = self.val!(i.args[0], "p")
+        let into = self.val!(i.args[1], "p")
+        self.line!("call void @llvm.memcpy.p0.p0.i64(ptr {into}, ptr {from}, i64 {i.args[2]}, i1 false)")
+      "ret":
+        if i.args.is_empty():
+          self.line!("ret void")
+        else:
+          let c = self.passes(s, s.classes.len())
+          let x = self.typed!(i.args[0], c)
+          self.line!("ret " + x)
+      "jmp" -> self.line!("br label %" + label(i.args[0]))
+      "jnz":
+        let x = self.val!(i.args[0], "w")
+        let c = self.temp!("icmp ne i32 {x}, 0")
+        self.line!("br i1 {c}, label %{label(i.args[1])}, label %{label(i.args[2])}")
+      "hlt":
+        self.line!("call void @llvm.trap()")
+        self.line!("unreachable")
+      "call" -> self.call!(i)
+      "loadl":
+        let a = self.val!(i.args[0], "p")
+        let k = name(self.kind(to))
+        self.line!("{to} = load {k}, ptr {a}, align 1")
+      "loads" | "loadd" | "loadv":
+        let a = self.val!(i.args[0], "p")
+        self.line!("{to} = load {t}, ptr {a}, align 1")
+      "storel":
+        let k = if i.args[0].starts_with("%") then self.kind(i.args[0]) else if i.args[0].starts_with("$") then "p" else "l"
+        self.store!(i, k)
+      "stores" | "stored" | "storev" | "storew" -> self.store!(i, last)
+      "storeb" | "storeh":
+        let v = self.typed!(i.args[0], "w")
+        let small = if last == "b" then "i8" else "i16"
+        let low = self.temp!("trunc {v} to " + small)
+        let a = self.val!(i.args[1], "p")
+        self.line!("store {small} {low}, ptr {a}, align 1")
+      _:
+        if i.op.starts_with("load"):
+          self.load_small!(i)
+        else if i.op.starts_with("v") or i.op.starts_with("splat"):
+          self.vector!(i)
+        else:
+          self.compare!(i, last)
+
+  # Puts an `i64` into a register, whatever its type is.
+  fn give(self: inout Self, to: Str, r: Str):
+    if self.kind(to) == "p":
+      self.line!("{to} = inttoptr i64 {r} to ptr")
+    else:
+      self.line!("{to} = add i64 {r}, 0")
+  fn two(self: inout Self, i: Ins, op: Str):
+    let a = self.val!(i.args[0], i.class)
+    let b = self.val!(i.args[1], i.class)
+    let s = "{op} {name(i.class)} {a}, {b}"
+    if i.class == "l" and self.kind(i.to) == "p":
+      let r = self.temp!(s)
+      self.give!(i.to, r)
+    else:
+      self.line!("{i.to} = " + s)
+  # Only the lowest bits of the count matter. LLVM leaves larger counts open.
+  fn shift(self: inout Self, i: Ins, op: Str):
+    let a = self.val!(i.args[0], i.class)
+    let n = self.val!(i.args[1], "w")
+    var by = self.temp!("and i32 {n}, " + (if i.class == "l" then "63" else "31"))
+    if i.class == "l":
+      by = self.temp!("zext i32 {by} to i64")
+    let r = self.temp!("{op} {name(i.class)} {a}, {by}")
+    if i.class == "l":
+      self.give!(i.to, r)
+    else:
+      self.line!("{i.to} = add i32 {r}, 0")
+  fn store(self: inout Self, i: Ins, k: Str):
+    let v = self.typed!(i.args[0], k)
+    let a = self.val!(i.args[1], "p")
+    self.line!("store {v}, ptr {a}, align 1")
+  fn load_small(self: inout Self, i: Ins):
+    let a = self.val!(i.args[0], "p")
+    let small = match i.op[5]:
+      98 -> "i8"
+      104 -> "i16"
+      _ -> "i32"
+    if small == "i32" and i.class == "w":
+      self.line!("{i.to} = load i32, ptr {a}, align 1")
+      return ()
+    let v = self.temp!("load {small}, ptr {a}, align 1")
+    let how = extend(i.op[4] == 115)
+    if i.class == "w":
+      self.line!("{i.to} = {how} {small} {v} to i32")
+    else:
+      let r = self.temp!("{how} {small} {v} to i64")
+      self.give!(i.to, r)
+  fn compare(self: inout Self, i: Ins, last: Str):
+    let what = i.op[1..i.op.len() - 1]
+    var c = last
+    # Two addresses are compared as such.
+    if c == "l" and i.args[0].starts_with("%") and i.args[1].starts_with("%") and self.kind(i.args[0]) == "p" and self.kind(i.args[1]) == "p":
+      c = "p"
+    let a = self.val!(i.args[0], c)
+    let b = self.val!(i.args[1], c)
+    let how = if is_float(c) then "fcmp " + (if what == "ne" then "une" else "o" + what) else "icmp " + what
+    let r = self.temp!("{how} {name(c)} {a}, {b}")
+    self.line!("{i.to} = zext i1 {r} to " + name(i.class))
+  fn call(self: inout Self, i: Ins):
+    let f = i.args[0]
+    var s = Sig(classes: i.classes, ret: i.class, at: 0, plain: true, here: true)
+    if f.starts_with("$"):
+      s = self.sigs[f]
+    var args = ""
+    for k in 1..i.args.len():
+      let c = self.passes(s, k - 1)
+      let x = self.typed!(i.args[k], c)
+      args += (if k > 1 then ", " else "") + x
+    let gives = self.passes(s, s.classes.len())
+    let to = self.val!(f, "p")
+    let code = "call {name(gives)} {to}({args})"
+    if i.to == "":
+      self.line!(code)
+    else if gives == "l" and self.kind(i.to) == "p":
+      let r = self.temp!(code)
+      self.give!(i.to, r)
+    else:
+      self.line!("{i.to} = " + code)
+
+  # ---- vectors, which are `<16 x i8>` between operations
+
+  fn lanes(self: inout Self, a: Str, t: Str) -> Str:
+    if t == "<16 x i8>" then a else self.temp!("bitcast <16 x i8> {a} to {t}")
+  fn give_lanes(self: inout Self, to: Str, r: Str, t: Str):
+    self.line!("{to} = bitcast {t} {r} to <16 x i8>")
+  fn vector(self: inout Self, i: Ins):
+    let k = i.op[i.op.len() - 1..i.op.len()]
+    let what = i.op[0..i.op.find(".") ?? i.op.len()]
+    let float = is_float(k)
+    match what:
+      "vand" | "vor" | "vxor":
+        self.line!("{i.to} = {what[1..what.len()]} <16 x i8> {i.args[0]}, {i.args[1]}")
+        return ()
+      "vnot":
+        self.line!("{i.to} = xor <16 x i8> {i.args[0]}, splat (i8 -1)")
+        return ()
+      "vany":
+        let all = self.temp!("bitcast <16 x i8> {i.args[0]} to i128")
+        let r = self.temp!("icmp ne i128 {all}, 0")
+        self.line!("{i.to} = zext i1 {r} to i32")
+        return ()
+      _ -> ()
+    let one = lane(k)
+    let n = count(k)
+    let t = "<{n} x {one}>"
+    if what == "splat":
+      let small = k == "b" or k == "h"
+      var x = self.val!(i.args[0], if small then "w" else k)
+      if small:
+        x = self.temp!("trunc i32 {x} to {one}")
+      let v = self.temp!("insertelement {t} poison, {one} {x}, i64 0")
+      let r = self.temp!("shufflevector {t} {v}, {t} poison, <{n} x i32> zeroinitializer")
+      self.give_lanes!(i.to, r, t)
+      return ()
+    let a = self.lanes!(i.args[0], t)
+    if what == "vbits":
+      let m = self.temp!("icmp slt {t} {a}, zeroinitializer")
+      let bits = self.temp!("bitcast <{n} x i1> {m} to i{n}")
+      self.line!("{i.to} = zext i{n} {bits} to i32")
+      return ()
+    let b = self.lanes!(i.args[1], t)
+    let op = match what:
+      "vadd" | "vsub" | "vmul" | "vdiv" -> (if float then "f" else "") + what[1..4]
+      "vceq" -> if float then "fcmp oeq" else "icmp eq"
+      "vcslt" -> "icmp slt"
+      "vcult" -> "icmp ult"
+      "vclt" -> "fcmp olt"
+      _ -> "fcmp ole"
+    let r = self.temp!("{op} {t} {a}, {b}")
+    if op.contains("cmp"):
+      let bits = match k:
+        "s" -> "i32"
+        "d" -> "i64"
+        _ -> one
+      let wide = "<{n} x {bits}>"
+      let m = self.temp!("sext <{n} x i1> {r} to {wide}")
+      self.give_lanes!(i.to, m, wide)
+    else:
+      self.give_lanes!(i.to, r, t)
+
+# The operand of an `add` that would be the address
+fn base(i: Ins) -> Int:
+  Int(not i.args[0].starts_with("%") and not i.args[0].starts_with("$"))
+fn is_float(c: Str) -> Bool:
+  c == "s" or c == "d"
+fn extend(signed: Bool) -> Str:
+  if signed then "sext" else "zext"
+fn global(n: Str) -> Str:
+  "@" + n[1..n.len()]
+# Registers and blocks share their names in LLVM.
+fn label(n: Str) -> Str:
+  "at." + n[1..n.len()]
+fn name(c: Str) -> Str:
+  match c:
+    "w" -> "i32"
+    "l" -> "i64"
+    "s" -> "float"
+    "d" -> "double"
+    "v" -> "<16 x i8>"
+    "p" -> "ptr"
+    _ -> "void"
+fn lane(k: Str) -> Str:
+  match k:
+    "b" -> "i8"
+    "h" -> "i16"
+    _ -> name(k)
+fn count(k: Str) -> Int:
+  match k:
+    "b" -> 16
+    "h" -> 8
+    "w" | "s" -> 4
+    _ -> 2
+# A number stands for its lowest bits, also where a float belongs.
+fn number(n: Str, want: Str) -> Str:
+  match want:
+    "l" -> n
+    "p" -> if n == "0" then "null" else "inttoptr (i64 {n} to ptr)"
+    "d" -> "bitcast (i64 {n} to double)"
+    "s" -> "bitcast (i32 {number(n, "w")} to float)"
+    _ -> if n.len() < 10 then n else "trunc (i64 {n} to i32)"
+
+# One `data` line
+fn data(l: Str) -> Str | IoError:
+  let ws = ir.words(l, 0)?
+  var i = 3
+  var align = "1"
+  if ws[i] == "align":
+    align = ws[i + 1]
+    i += 2
+  var types = ""
+  var values = ""
+  while ws[i] != "}}":
+    # `{{` or `,`, then a letter and a value
+    let v = ws[i + 2]
+    var t = "i64"
+    var x = v
+    match ws[i + 1]:
+      "b":
+        t = "i8"
+        if v.starts_with("\""):
+          let s = text(v)
+          t = "[{s.n} x i8]"
+          x = "c\"" + s.s + "\""
+      "z":
+        t = "[{v} x i8]"
+        x = "zeroinitializer"
+      _:
+        if v.starts_with("$"):
+          t = "ptr"
+          x = global(v)
+    let comma = if types == "" then "" else ", "
+    types += comma + t
+    values += comma + t + " " + x
+    i += 3
+  "{global(ws[1])} = internal constant <{{ {types} }}> <{{ {values} }}>, align {align}\n"
+
+struct Text:
+  s: Str
+  n: Int
+# Three octal digits become two of base 16.
+fn text(quoted: Str) -> Text:
+  var out = Text(s: "", n: 0)
+  var i = 1
+  let end = quoted.len() - 1
+  let digits = "0123456789ABCDEF"
+  while i < end:
+    if quoted[i] == 92:
+      let b = (Int(quoted[i + 1]) - 48) * 64 + (Int(quoted[i + 2]) - 48) * 8 + Int(quoted[i + 3]) - 48
+      out.s += "\\" + digits[b / 16..b / 16 + 1] + digits[b % 16..b % 16 + 1]
+      i += 4
+    else:
+      out.s += quoted[i..i + 1]
+      i += 1
+    out.n += 1
+  out
+
+fn translate(code: Str) -> Str | IoError:
+  let m = ir.parse(code)?
+  var g = Llvm()
+  for f in m.funs:
+    let at = g.up.len()
+    g.sigs.set!(f.name, Sig(classes: f.classes, ret: f.ret, at: at, plain: f.export, here: true))
+    for _ in 0..f.params.len() + 1:
+      g.fresh!()
+  var out = ""
+  for l in code.lines():
+    if l.starts_with("data "):
+      out += data(l)?
+      for w in ir.words(l, 0)?:
+        if w.starts_with("$"):
+          g.by_address!(w)
+  for f in m.funs:
+    for b in f.blocks:
+      for i in b.ins:
+        g.outside!(i)
+  # Now every function has its signature.
+  var firsts = []
+  for f in m.funs:
+    let first = g.up.len()
+    firsts.push!(first)
+    g.enter!(f, first)
+    for _ in 0..g.regs.len():
+      g.fresh!()
+    g.study!(f)
+  # C gets an address if one call passes one.
+  for x in g.given:
+    if g.is_ptr(x.id):
+      g.ptr[x.to] = true
+  g.out = out
+  var known = Map()
+  for d in m.data:
+    known.set!(d, true)
+  for k in 0..m.funs.len():
+    g.enter!(m.funs[k], firsts[k])
+    g.function!(m.funs[k])
+  for n in g.sigs.keys():
+    let s = g.sigs[n]
+    if not s.here and not known.has(n):
+      var params = ""
+      for k in 0..s.classes.len():
+        params += (if k > 0 then ", " else "") + name(g.passes(s, k))
+      g.out += "declare {name(g.passes(s, s.classes.len()))} {global(n)}({params}) #0\n"
+  g.out + ENDING
+
+const ENDING = "declare void @llvm.trap()\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\nattributes #0 = {{ nounwind }}\n"
