@@ -17,7 +17,7 @@ use std::{env, fs};
 const PRELUDE: &str = include_str!("../std/prelude.water");
 /// Library modules that programs import.
 const STD: &[(&str, &str)] = &[("std.json", include_str!("../std/json.water")), ("std.cli", include_str!("../std/cli.water")), ("std.http", include_str!("../std/http.water")),
-    ("std.io", include_str!("../std/io.water")), ("std.mem", include_str!("../std/mem.water"))];
+    ("std.io", include_str!("../std/io.water")), ("std.mem", include_str!("../std/mem.water")), ("std.path", include_str!("../std/path.water")), ("std.random", include_str!("../std/random.water"))];
 const RUNTIME: &str = include_str!("../runtime/rt.c");
 /// Modules whose contents are in the prelude.
 const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.net", "std.test"];

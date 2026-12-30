@@ -62,6 +62,9 @@ bundles and auto-threading, tasks with
 - `cap Udp`: UDP sockets, without broadcast and multicast.
 - `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
   or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
+- `cap Process` runs other programs, with `run(command)` or `capture(command, input)`. There is no shell in between.
+- `std.path`: parts of paths, walks through folders, and `make_dirs`.
+- `cap Random` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
   start of `std/cli.water`.
 

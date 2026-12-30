@@ -7,6 +7,8 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdatomic.h>
@@ -17,8 +19,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#endif
 
 // Heap memory has one owner, which frees it. `own` is the block to free, or 0 for text that lives in the
 // program, in an arena or inside another string. A list's `cap` is twice its capacity, plus 1 when it owns its
@@ -193,15 +199,14 @@ uint64_t rt_hash_str(uint64_t h, Str *s) {
   else if (n > 0) a = (uint64_t)(unsigned char)p[0] << 16 | (uint64_t)(unsigned char)p[n / 2] << 8 | (unsigned char)p[n - 1];
   return mix(K1 ^ (uint64_t)s->n, mix(a ^ K1, b ^ h) ^ K2);
 }
+uint64_t rt_random(void);
 // Zero at compile time, where the same source must give the same program.
 int64_t rt_map_seed(void) {
   static _Atomic uint64_t seed;
   if (ct_fd) return 0;
   uint64_t s = seed;
   if (s) return s;
-  int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
-  if (fd < 0 || read(fd, &s, 8) != 8) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); s = mix(t.tv_nsec ^ K0, (uintptr_t)&s ^ t.tv_sec); }
-  if (fd >= 0) close(fd);
+  s = rt_random();
   uint64_t none = 0; s |= 1;
   return atomic_compare_exchange_strong(&seed, &none, s) ? s : none;
 }
@@ -622,6 +627,80 @@ void rt_path_rename(Str *from, Str *to) {
   char *b = path_of(to);
   if (b && rename(a, b)) last_errno = errno;
   free(a); free(b);
+}
+
+// ---- other programs
+
+typedef struct { char *p; size_t n, cap; } Buf;
+static int buf_read(Buf *b, int fd) {
+  if (b->cap - b->n < 65536) { b->cap = b->cap * 2 + 65536; b->p = realloc(b->p, b->cap); if (!b->p) die_oom(); }
+  ssize_t n = read(fd, b->p + b->n, b->cap - b->n);
+  if (n > 0) b->n += n;
+  return n > 0 || (n < 0 && (errno == EINTR || errno == EAGAIN));
+}
+static int pipe_new(int p[2]) {
+#ifdef __APPLE__
+  // Another thread may start a program between these calls, which then holds the pipe open until it ends.
+  if (pipe(p)) return -1;
+  fcntl(p[0], F_SETFD, FD_CLOEXEC); fcntl(p[1], F_SETFD, FD_CLOEXEC); return 0;
+#else
+  return pipe2(p, O_CLOEXEC);
+#endif
+}
+// A pipe that nobody reads any more is an error here, and does not stop the program.
+static ssize_t write_quiet(int fd, const char *p, size_t n) {
+  sigset_t pipe_, old, waiting; sigemptyset(&pipe_); sigaddset(&pipe_, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipe_, &old);
+  ssize_t r = write(fd, p, n); int e = errno, sig;
+  if (r < 0 && e == EPIPE) { sigpending(&waiting); if (sigismember(&waiting, SIGPIPE)) sigwait(&pipe_, &sig); }
+  pthread_sigmask(SIG_SETMASK, &old, 0);
+  errno = e; return r;
+}
+extern char **environ;
+// `words` has a zero after each word.
+int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *out, Str *err) {
+  last_errno = 0; last_msg = 0; fflush(stdout);
+  char **argv = calloc(count + 1, sizeof *argv); if (!argv) die_oom();
+  char *w = words->p;
+  for (int64_t i = 0; i < count; i++) { argv[i] = w; w += strlen(w) + 1; }
+  int fds[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}}; pid_t pid = 0;
+  posix_spawn_file_actions_t a; posix_spawn_file_actions_init(&a);
+  if (capture) for (int i = 0; i < 3; i++) {
+    if (pipe_new(fds[i])) { last_errno = errno; break; }
+    posix_spawn_file_actions_adddup2(&a, fds[i][i ? 1 : 0], i);
+  }
+  if (!last_errno) last_errno = posix_spawnp(&pid, argv[0], &a, 0, argv, environ);
+  posix_spawn_file_actions_destroy(&a); free(argv);
+  if (capture) { for (int i = 0; i < 3; i++) if (fds[i][i ? 1 : 0] >= 0) close(fds[i][i ? 1 : 0]); }
+  int in = fds[0][1], o = fds[1][0], e = fds[2][0];
+  if (last_errno) { if (in >= 0) close(in); if (o >= 0) close(o); if (e >= 0) close(e); return 0; }
+  if (capture) {
+    // All three at once, because the program may wait for any of them.
+    Buf bo = {0}, be = {0}; int64_t sent = 0;
+    fcntl(in, F_SETFL, O_NONBLOCK);
+    while (in >= 0 || o >= 0 || e >= 0) {
+      if (in >= 0 && sent == input->n) { close(in); in = -1; continue; }
+      struct pollfd ps[3] = {{in, POLLOUT, 0}, {o, POLLIN, 0}, {e, POLLIN, 0}};
+      if (poll(ps, 3, -1) < 0) { if (errno == EINTR) continue; break; }
+      if (ps[0].revents) {
+        ssize_t n = write_quiet(in, input->p + sent, input->n - sent);
+        if (n > 0) sent += n; else if (n < 0 && errno != EINTR && errno != EAGAIN) { close(in); in = -1; }
+      }
+      if (ps[1].revents && !buf_read(&bo, o)) { close(o); o = -1; }
+      if (ps[2].revents && !buf_read(&be, e)) { close(e); e = -1; }
+    }
+    Str r = {bo.p ? bo.p : "", bo.n, 0}; rt_str_copy(out, &r);
+    r = (Str){be.p ? be.p : "", be.n, 0}; rt_str_copy(err, &r);
+    free(bo.p); free(be.p);
+  }
+  int st;
+  while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) { last_errno = errno; return 0; }
+  return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
+}
+uint64_t rt_random(void) {
+  uint64_t r;
+  if (getentropy(&r, 8)) { fputs("the system has no random numbers\n", stderr); exit(1); }
+  return r;
 }
 
 // ---- tasks: one thread each

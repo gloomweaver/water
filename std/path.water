@@ -1,0 +1,116 @@
+# Paths as text, with `/` between their parts, and walks through folders.
+#
+#   path.join("src", "main.water")      src/main.water
+#   path.name("src/main.water")         main.water
+#   path.parent("src/main.water")       src
+#   path.ext("src/main.water")          water
+#   path.stem("src/main.water")         main
+
+# `b` inside `a`. If `b` starts at the root, it is the result.
+fn join(a: Str, b: Str) -> Str:
+  if a == "" or b.starts_with("/"):
+    return b
+  if a.ends_with("/"):
+    return a + b
+  a + "/" + b
+
+# Without slashes at the end, unless it is the root.
+fn trim(p: Str) -> Str:
+  var n = p.len()
+  while n > 1 and p[n - 1] == 47:
+    n -= 1
+  p[0..n]
+
+# Where the last part starts.
+fn last(p: Str) -> Int:
+  var i = p.len()
+  while i > 0 and p[i - 1] != 47:
+    i -= 1
+  i
+
+# The last part.
+fn name(p: Str) -> Str:
+  let t = trim(p)
+  t[last(t)..t.len()]
+
+# Everything before the last part: `.` for a name alone, and `/` for the root.
+fn parent(p: Str) -> Str:
+  let t = trim(p)
+  let i = last(t)
+  if i == 0:
+    return "."
+  trim(t[0..i])
+
+# Where the dot of the extension is in a name. A dot at the start is part of the name.
+fn dot(n: Str) -> Int | None:
+  var i = n.len() - 1
+  while i > 0:
+    if n[i] == 46:
+      if n == "..":
+        return None
+      return i
+    i -= 1
+  None
+
+# What follows the last dot of the name, or an empty text.
+fn ext(p: Str) -> Str:
+  let n = name(p)
+  match dot(n):
+    i: Int -> n[i + 1..n.len()]
+    None -> ""
+
+# The name without its extension.
+fn stem(p: Str) -> Str:
+  let n = name(p)
+  match dot(n):
+    i: Int -> n[0..i]
+    None -> n
+
+# Removes `.` and empty parts, and `..` together with the part before it. Links are not looked up.
+fn clean(p: Str) -> Str:
+  var out: [Str] = []
+  let root = p.starts_with("/")
+  for part in p.split("/"):
+    if part == "" or part == ".":
+      continue
+    if part != "..":
+      &out.push(part)
+    else:
+      if out.len() > 0 and out[out.len() - 1] != "..":
+        &out.pop()
+      else:
+        if not root:
+          &out.push(part)
+  if root:
+    return "/" + out.join("/")
+  if out.len() == 0:
+    return "."
+  out.join("/")
+
+# Every file below a folder, in order. Names that start with a dot count, too. A link that leads back to a folder above it
+# ends with an error of the system, because the path gets too long.
+fn walk(dir: Str, files: cap Files) -> [Str] | IoError:
+  var out: [Str] = []
+  add_files(dir, &out, files)?
+  out
+
+fn add_files(dir: Str, out: inout [Str], files: cap Files) -> () | IoError:
+  for n in files.list(dir)?:
+    let p = join(dir, n)
+    if files.info(p)?.is_dir:
+      add_files(p, &out, files)?
+    else:
+      &out.push(p)
+
+# Makes a folder and those above it, unless they exist.
+fn make_dirs(dir: Str, files: cap Files) -> () | IoError:
+  match files.info(dir):
+    i: FileInfo:
+      if i.is_dir:
+        return ()
+      return IoError(msg: dir + ": this is a file, not a folder")
+    IoError -> ()
+  let above = parent(dir)
+  if above != trim(dir):
+    make_dirs(above, files)?
+  files.make_dir(dir)

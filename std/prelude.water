@@ -118,6 +118,24 @@ cap Udp:
   # Also wakes tasks that wait in `receive`, with an error.
   fn close(s: UdpSocket)
 
+# What a finished program left behind. A program that was stopped by signal N has the code 128 + N.
+struct Output:
+  code: Int
+  out: Str
+  err: Str
+
+# Other programs. The first word of a command is its name, looked up in PATH, or its path. There is no shell in between, so
+# no word needs quotes. A command that cannot start is an error; one that fails has a code other than 0.
+cap Process:
+  # Shares the input and the output of this program.
+  fn run(command: [Str]) -> Int | IoError
+  # Gives it `input`, and returns what it writes.
+  fn capture(command: [Str], input: Str) -> Output | IoError
+
+# Unpredictable numbers from the system. See `std.random` for what to do with them.
+cap Random:
+  fn bits() -> U64
+
 cap Env:
   fn args() -> [Str]
   fn get(name: Str) -> Str | None
@@ -374,6 +392,27 @@ fn native_Udp_receive(s: UdpSocket, timeout: Int) -> Packet | None | IoError:
 fn native_Udp_close(s: UdpSocket):
   __net_close<()>(s.id, 3)
 
+fn native_Process_run(command: [Str]) -> Int | IoError:
+  process(command, "", false)?.code
+
+fn native_Process_capture(command: [Str], input: Str) -> Output | IoError:
+  process(command, input, true)
+
+fn process(command: [Str], input: Str, capture: Bool) -> Output | IoError:
+  if command.len() == 0:
+    return IoError(msg: "a command needs at least the name of a program")
+  for word in command:
+    if word.contains("\0"):
+      return IoError(msg: command[0] + ": a word of a command cannot contain a zero byte")
+  var out = ""
+  var err = ""
+  let code = __process<Int>(command.join("\0") + "\0", command.len(), input, capture, &out, &err)
+  path_error(command[0])?
+  Output(code: code, out: out, err: err)
+
+fn native_Random_bits() -> U64:
+  __random<U64>()
+
 fn native_Env_args() -> [Str]:
   var out: [Str] = []
   for i in 1..__env_argc<Int>():
@@ -412,14 +451,12 @@ fn str_split(s: Str, sep: Str) -> [Str]:
   if sep.len() == 0:
     panic("split needs a separator")
   var start = 0
-  var i = 0
-  while i + sep.len() <= s.len():
-    if s[i..i + sep.len()] == sep:
-      &out.push(s[start..i])
-      i += sep.len()
-      start = i
-    else:
-      i += 1
+  while true:
+    let n = __str_find<Int>(s[start..s.len()], sep)
+    if n < 0:
+      break
+    &out.push(s[start..start + n])
+    start += n + sep.len()
   &out.push(s[start..s.len()])
   out
 
