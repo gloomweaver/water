@@ -775,16 +775,61 @@ fn hints(st: State, v: View, r: Json) -> Json:
       let g = e.value
       continue if g.pos.file != 1 or g.pos.line < from or g.pos.line > to
       let l = v.i.line(g.pos)
-      # Behind the opening bracket of the call
+      # Capabilities come last, so this stands where the argument would.
       var k = look.byte_at(l, g.pos.col)
       while k < l.len() and l[k] != 40:
         k += 1
       continue if k == l.len()
-      let empty = k + 1 < l.len() and l[k + 1] == 41
-      let label = given_names(v, g, false) + (if empty then "" else ";")
-      let at = Pos(file: 1, line: g.pos.line, col: look.width(l[0..k + 1]) + 1)
-      out.push!(obj([m("position", place(v.i, at)), m("label", s(label)), m("kind", n(2)), m("paddingRight", b(not empty)), m("tooltip", obj([m("kind", s("markdown")), m("value", s("This call gets " + given_names(v, g, true) + " without naming it."))]))]))
+      let end = last_argument(v.i.lines[1], g.pos.line, k)
+      let c = v.i.lines[1][end.line - 1][end.at]
+      let label = (if c == 40 then "" else if c == 44 then " " else ", ") + given_names(v, g, false)
+      let at = Pos(file: 1, line: end.line, col: look.width(v.i.lines[1][end.line - 1][0..end.at + 1]) + 1)
+      out.push!(obj([m("position", place(v.i, at)), m("label", s(label)), m("kind", n(2)), m("tooltip", obj([m("kind", s("markdown")), m("value", s("This call gets " + given_names(v, g, true) + " without naming it."))]))]))
   list(out)
+# Where the last argument of a call ends, or its opening bracket if there is none. The bracket is at `from` in the line `line`.
+struct Spot:
+  line: Int
+  at: Int
+fn last_argument(lines: [Str], line: Int, from: Int) -> Spot:
+  var end = Spot(line: line, at: from)
+  # What is open: brackets, texts, and the holes in texts
+  var open: [U8] = []
+  var n = line
+  var i = from
+  while n <= lines.len():
+    let l = lines[n - 1]
+    while i < l.len():
+      let c = l[i]
+      let top = if open.is_empty() then U8(0) else open[open.len() - 1]
+      if top == 34:
+        if c == 92:
+          i += 1
+        else if c == 34:
+          open.pop!()
+        else if c == 123 and i + 1 < l.len() and l[i + 1] == 123:
+          i += 1
+        else if c == 123:
+          open.push!(c)
+      else if c == 35:
+        break
+      else if c == 39:
+        # A character, which can be a quote or a bracket
+        i += if i + 1 < l.len() and l[i + 1] == 92 then 2 else 1
+        while i + 1 < l.len() and l[i + 1] != 39:
+          i += 1
+        i += 1
+      else if c == 34 or c == 40 or c == 91 or c == 123:
+        open.push!(c)
+      else if c == 41 or c == 93 or c == 125:
+        open.pop!()
+        return end if open.is_empty()
+      if c != 32:
+        end = Spot(line: n, at: min(i, l.len() - 1))
+      i += 1
+    n += 1
+    i = 0
+  # The bracket has no end yet.
+  Spot(line: line, at: from)
 fn cut_text(t: Str, most: Int) -> Str:
   var k = min(most, t.len())
   while k > 0 and k < t.len() and t[k] >= 128 and t[k] < 192:

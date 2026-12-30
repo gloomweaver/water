@@ -61,7 +61,7 @@ exports.run = async () => {
     async 'type hints and passed capabilities'() {
       const hints = await run('vscode.executeInlayHintProvider', uri, new vscode.Range(0, 0, doc.lineCount, 0))
       const labels = hints.map(h => typeof h.label === 'string' ? h.label : h.label.map(p => p.value).join(''))
-      assert(labels.includes(': [Int]') && labels.includes('io;'), labels.join(' | '))
+      assert(labels.includes(': [Int]') && labels.includes(', io'), labels.join(' | '))
     },
     async 'completion'() {
       await change('b.grow!(3)', 'b.grow!(b.)')
