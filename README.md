@@ -243,7 +243,7 @@ Best of several runs, in a Linux arm64 virtual machine. `python3 bench/run.py` r
 | `words`: a million small strings, sorted | 0.15 s, 44 MiB | 0.17 s, 47 MiB |
 
 So C is up to 3 times as fast. `fib` is the worst case, because it does little except add, and Water checks that every sum fits. Compiling is
-quick: hello world takes 15 ms and makes a program of 232 KiB, and the compiler, about 24,000 lines of Water, compiles itself in 0.3 s without
+quick: hello world takes 15 ms and makes a program of 91 KiB, and the compiler, about 24,000 lines of Water, compiles itself in 0.3 s without
 `--release`.
 
 ## What works, and what does not

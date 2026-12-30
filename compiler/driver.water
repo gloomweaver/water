@@ -1429,6 +1429,9 @@ const NO_INFO = 0
 const DEBUG = 1  # everything, and it runs as it is written
 const PROFILE = 2  # lines, in a fast program that notes where its time goes
 
+# One section for each function and variable, so that the linker can leave out what a program does not use
+const APART = ["-ffunction-sections", "-fdata-sections"]
+
 # `flags` go to the linker.
 # `lazy` lets the program mention C functions that no library has.
 fn build(code: Str, exe: Str, flags: [Str], backend: Int, info: Int, lazy: Bool, sys: cap System) -> () | IoError:
@@ -1474,7 +1477,12 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
   else if backend == LLVM:
     let text = path.join(dir, "out.ll")
     write(text, llvm.translate(code, info == PROFILE)?)?
-    tool(["clang", "-O2", "-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text])?
+    var command = ["clang", "-O2"]
+    for x in APART:
+      command.push!(x)
+    for x in ["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text]:
+      command.push!(x)
+    tool(command)?
   else:
     write(source, code)?
     tool([helper(), source, made])?
@@ -1498,6 +1506,9 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     command.push!(x)
   if not whole:
     command.push!(rt)
+  # A debugger can call any function of the runtime, so there it stays whole.
+  if info != DEBUG:
+    command.push!(if sys.env.platform().starts_with("macos") then "-Wl,-dead_strip" else "-Wl,--gc-sections")
   # `flags` may come from outside, so only the harmless ones count.
   for x in flags.filter(is_c_flag):
     command.push!(x)
@@ -1515,12 +1526,14 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
   ()
 # Compiles C, or finds the result in the cache.
 fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System) -> Str | IoError:
-  let out = path.join(cache()?, name + ".o")
+  let out = path.join(cache()?, name + "-" + fnv(APART.join(" ") + " " + options.join(" ")) + ".o")
   if not exists(out):
     let source = path.join(dir, name + ".c")
     let made = path.join(dir, name + ".o")
     write(source, c)?
     var command = [cc]
+    for x in APART:
+      command.push!(x)
     for x in options:
       command.push!(x)
     for x in ["-c", "-o", made, source]:

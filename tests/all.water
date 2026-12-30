@@ -56,7 +56,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       for c in cases(sys.fs.read(f)?):
         jobs.push!(Job(kind: "check", name: f + ": " + c.name, src: c.src, want: c.want))
   if wanted(parts, "options"):
-    options(&jobs)
+    options(&jobs, set)
   if wanted(parts, "stop"):
     stops(&jobs, set)?
   if wanted(parts, "syntax"):
@@ -215,6 +215,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "init" -> init(set)
     "usage" -> usage(set)
     "size" -> size(set, w)
+    "small" -> small(j, set)
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
     "still" -> still(j, set)
@@ -391,7 +392,7 @@ fn verdict(o: Output) -> Str:
   return "error {line[k + 8..k + 12]} {line[i + 7..k]}" if i >= 0 and k > i
   if o.code == 0 then "ok" else "crash {o.code}"
 
-fn options(jobs: inout [Job]):
+fn options(jobs: inout [Job], set: Setup):
   let spin = "macro spin(x):\n  while true:\n    ()\n  x\nfn main():\n  let _ = spin(1)\n"
   let value = "fn spin() -> Int:\n  while true:\n    ()\nfn main():\n  let _ = comptime(spin())\n"
   for command in ["check", "run"]:
@@ -404,6 +405,8 @@ fn options(jobs: inout [Job]):
       jobs.push!(Job(kind: "deep", name: command, src: name))
   jobs.push!(Job(kind: "init", name: "water init"))
   jobs.push!(Job(kind: "size", name: "programs without `eval`"))
+  for b in set.backends:
+    jobs.push!(Job(kind: "small", name: "hello world is small", src: b))
   jobs.push!(Job(kind: "usage", name: "water without a command"))
 # The extension for VS Code looks for `lsp` in this text. It has to come without a project too.
 fn usage(set: Setup, sys: cap System) -> Str | Fail:
@@ -420,6 +423,18 @@ fn size(set: Setup, w: Int, sys: cap System) -> Str | Fail:
     return o.err if o.code != 0
     sizes.push!((sys.fs.info(file)?).size)
   if sizes[0] == sizes[1] and sizes[0] < 1.mb and sizes[2] > 1.mb then "" else "  sizes {sizes}"
+# The linker leaves out what a program does not use of the runtime. LLVM also sees which methods of a capability nothing calls, so there
+# a program that only prints is without the scheduler.
+fn small(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let exe = set.dir + "/small-" + j.src
+  sys.fs.write(exe + ".water", "fn main(io: cap Stdio):\n  io.print(\"Hello, world!\")\n")?
+  let o = water(set, [], ["build", "--backend=" + j.src, exe + ".water", "-o", exe], "")?
+  return o.err if o.code != 0
+  let size = (sys.fs.info(exe)?).size
+  return "  {size} bytes" if size > 120_000
+  let names = sys.proc.capture(["nm", exe], "")?
+  return "  {names.err}" if names.code != 0
+  if j.src == "llvm" and names.out.contains("runner_main") then "  has the scheduler" else ""
 # Starts projects in a new folder and in one with files, and looks at what they got.
 fn init(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/new/my app"
