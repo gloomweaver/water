@@ -222,6 +222,41 @@ void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   }
   memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;
 }
+// Short pieces are the usual case, and a call for each of them would take longer than the copying.
+static inline char *put_piece(char *w, const char *p, size_t n) {
+  if (n > 16) memcpy(w, p, n);
+  else if (n >= 8) { uint64_t a, b; memcpy(&a, p, 8); memcpy(&b, p + n - 8, 8); memcpy(w, &a, 8); memcpy(w + n - 8, &b, 8); }
+  else if (n >= 4) { uint32_t a, b; memcpy(&a, p, 4); memcpy(&b, p + n - 4, 4); memcpy(w, &a, 4); memcpy(w + n - 4, &b, 4); }
+  else if (n) { char a = p[0], b = p[n / 2], c = p[n - 1]; w[0] = a; w[n / 2] = b; w[n - 1] = c; }
+  return w + n;
+}
+typedef struct { union { const char *p; int64_t i; }; int64_t n; } Piece;  // `n` is -1 for a number
+static int within(Str *s, Piece *a, int64_t k) {
+  for (int64_t i = 0; i < k; i++) if (a[i].n > 0 && a[i].p >= s->p && a[i].p < s->p + s->n) return 1;
+  return 0;
+}
+// Adds texts and numbers at the end of `s`. They may be parts of `s`.
+void rt_str_add(Str *s, Piece *a, int64_t k) {
+  size_t need = s->n; char *old = 0, *p = s->own;
+  for (int64_t i = 0; i < k; i++) need += a[i].n < 0 ? 20 : a[i].n;
+  if (!p || p != s->p || SIZE_OF(p) < need) {
+    size_t more = need / 2;
+#ifdef WORKER
+    if ((int64_t)(need + more) > memory_left) more = 0;
+#endif
+    if (p && p == s->p && !within(s, a, k)) { p = realloc(p, need + more); if (!p) die_oom(); }
+    else { old = p; p = malloc(need + more + 1); if (!p) die_oom(); memcpy(p, s->p, s->n); }
+  }
+  char *w = p + s->n;
+  for (int64_t i = 0; i < k; i++) {
+    if (a[i].n >= 0) { w = put_piece(w, a[i].p, a[i].n); continue; }
+    char b[20], *d = b + 20; int64_t v = a[i].i; uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v;
+    do *--d = '0' + u % 10; while (u /= 10);
+    if (v < 0) *--d = '-';
+    w = put_piece(w, d, b + 20 - d);
+  }
+  s->p = s->own = p; s->n = w - p; free(old);
+}
 int64_t rt_str_find(Str *a, Str *b) {
   if (!b->n) return 0;
   char *r = !a->n ? 0 : b->n == 1 ? memchr(a->p, b->p[0], a->n) : memmem(a->p, a->n, b->p, b->n);

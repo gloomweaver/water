@@ -794,7 +794,8 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
         let made = new_scope(&g, p)
         v = g.conv!(p, made, t, x.value.pos)?
       else:
-        var given = expr(&g, p, x.value, t)?
+        # As what it is: a block would end the struct that it gives as a capability.
+        var given = expr(&g, p, x.value, ANY)?
         if g.ts.kind(given.t) == STRUCT:
           # The struct lasts as long as the binding.
           lasts(g, given, x.value.pos)?
@@ -904,6 +905,22 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
     let vs = parts_of(&g, p, text.parts)?
     return () if vs.len() < text.parts.len()
     let l = loc(&g, p, a.target)?
+    if l.mutable and vs.all(v => v.t == STR or v.t == INT):
+      # One text or number after the other: where its bytes are and how many, or the number and -1
+      let all = g.slot!(16 * vs.len())
+      for i in 0..vs.len():
+        let at = g.add!(all, 16 * i)
+        let n = g.add!(all, 16 * i + 8)
+        if vs[i].t == INT:
+          g.store_int!(vs[i].r, at)
+          g.store_int!("-1", n)
+        else:
+          let from = g.l!("loadl " + vs[i].r)
+          let count = g.length!(vs[i].r)
+          g.store_int!(from, at)
+          g.store_int!(count, n)
+      g.o!("call $rt_str_add(l {l.addr}, l {all}, l {vs.len()})")
+      return ()
     if l.mutable:
       g.show_begin!()
       for v in vs:
