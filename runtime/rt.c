@@ -518,6 +518,10 @@ void rt_fs_read(Str *o, Str *path) {
   size_t n = 0, cap = 0; char *b = 0; struct stat st;
   if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {  // the usual case, with nothing to copy
     Str r = new_str(st.st_size);
+#ifdef MADV_HUGEPAGE
+    // Large pages: otherwise the system interrupts the copy at every 4 KB of new memory.
+    if (r.n >= 8 << 20) { uintptr_t a = ((uintptr_t)r.p + 4095) & ~4095UL; madvise((void *)a, ((uintptr_t)r.p + r.n - a) & ~4095UL, MADV_HUGEPAGE); }
+#endif
     while ((int64_t)n < r.n) {
       ssize_t k = read(fd, r.p + n, r.n - n);
       if (k > 0) n += k; else if (!k) break; else if (errno != EINTR) { last_errno = errno; break; }
@@ -547,9 +551,31 @@ int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, 
 int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0); } }
 static int g_argc; static char **g_argv;
+#ifdef __linux__
+// Containers are often limited to a share of the time instead of to some cores. Every folder above the program's own can have such a limit.
+// The lockdown asks first, because later the program may not be able to read these files.
+static _Atomic int64_t known_limit;
+static int64_t read_limit(void) {
+  int64_t cores = 1 << 20;
+  char line[4096], path[4200]; FILE *f = fopen("/proc/self/cgroup", "r");
+  if (!f) return cores;
+  char *at = 0; while (!at && fgets(line, sizeof line, f)) if (!strncmp(line, "0::/", 4)) at = line + 3;
+  fclose(f);
+  if (!at) return cores;
+  at[strcspn(at, "\n")] = 0;
+  for (;;) {
+    long long quota, period; snprintf(path, sizeof path, "/sys/fs/cgroup%s/cpu.max", at);
+    if ((f = fopen(path, "r"))) { if (fscanf(f, "%lld %lld", &quota, &period) == 2 && period > 0 && quota / period < cores) cores = quota / period; fclose(f); }
+    char *cut = strrchr(at, '/'); if (!cut) break;
+    *cut = 0;
+  }
+  return cores < 1 ? 1 : cores;
+}
+static int64_t time_limit(void) { if (!known_limit) known_limit = read_limit(); return known_limit; }
+#endif
 int64_t rt_env_cores(void) {
 #ifdef __linux__
-  cpu_set_t set; if (!sched_getaffinity(0, sizeof set, &set)) return CPU_COUNT(&set);
+  cpu_set_t set; if (!sched_getaffinity(0, sizeof set, &set)) { int64_t n = CPU_COUNT(&set), most = time_limit(); return n < most ? n : most; }
 #endif
   long n = sysconf(_SC_NPROCESSORS_ONLN); return n < 1 ? 1 : n;
 }
@@ -601,35 +627,41 @@ int64_t rt_error_kind(void) {
 
 enum { CONN, LISTENER, FILE_, UDP };
 typedef struct { int64_t id; int fd, wake[2], users; signed char kind; char closing; } Sock;
-static pthread_mutex_t sock_lock = PTHREAD_MUTEX_INITIALIZER;
-// The lower half of a number is a place in `socks` and the upper half counts how often that place was used. Free places have the kind -1 and
-// hold the next free one in `users`.
-static Sock *socks; static int64_t nsock, capsock; static int free_sock = -1;
-
-static Sock *sock_at(int64_t id) { int64_t i = id & 0xffffffff; return i < nsock && socks[i].id == id && socks[i].kind >= 0 ? &socks[i] : 0; }
+// There are 16 tables, each with a lock of its own, so that tasks do not wait for each other: a task puts all it opens into one of them.
+// The lowest 4 bits of a number say which table, the next 28 the place in it, and the upper half counts how often that place was used. Free
+// places have the kind -1 and hold the next free one in `users`.
+static struct Socks { _Alignas(128) pthread_mutex_t lock; Sock *all; int64_t n, cap; int free; } socks[16] = {
+#define S {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, -1}
+  S, S, S, S, S, S, S, S, S, S, S, S, S, S, S, S
+#undef S
+};
+static struct Socks *sock_lock(int64_t id) { struct Socks *t = &socks[id & 15]; pthread_mutex_lock(&t->lock); return t; }
+static Sock *sock_at(struct Socks *t, int64_t id) { int64_t i = (id & 0xffffffff) >> 4; return i < t->n && t->all[i].id == id && t->all[i].kind >= 0 ? &t->all[i] : 0; }
 static int64_t sock_add(int fd, int *wake, char kind) {
-  pthread_mutex_lock(&sock_lock);
-  int64_t i = free_sock, id;
-  if (i >= 0) { free_sock = socks[i].users; id = socks[i].id + (1LL << 32); }
+  static _Atomic int tasks; static __thread int mine = -1;
+  if (mine < 0) mine = tasks++ & 15;
+  struct Socks *t = sock_lock(mine);
+  int64_t i = t->free, id;
+  if (i >= 0) { t->free = t->all[i].users; id = t->all[i].id + (1LL << 32); }
   else {
-    if (nsock == capsock) { capsock = capsock ? capsock * 2 : 16; socks = realloc(socks, capsock * sizeof *socks); if (!socks) die_oom(); }
-    i = nsock++; id = i + (1LL << 32);
+    if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 16; t->all = realloc(t->all, t->cap * sizeof *t->all); if (!t->all) die_oom(); }
+    i = t->n++; id = i << 4 | mine | 1LL << 32;
   }
-  socks[i] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, kind, 0};
-  pthread_mutex_unlock(&sock_lock);
+  t->all[i] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, kind, 0};
+  pthread_mutex_unlock(&t->lock);
   return id;
 }
 // Returns a copy that stays usable until `sock_put`, or one with `fd` -1.
 static Sock sock_get(int64_t id, char kind) {
   Sock r = {0}; r.fd = -1;
-  pthread_mutex_lock(&sock_lock);
-  Sock *s = sock_at(id);
+  struct Socks *t = sock_lock(id);
+  Sock *s = sock_at(t, id);
   if (s && s->kind == kind && !s->closing) { s->users++; r = *s; }
-  pthread_mutex_unlock(&sock_lock);
+  pthread_mutex_unlock(&t->lock);
   return r;
 }
 // Takes it out of the table. The caller closes the copy after it gave back the lock, because that can take a while.
-static Sock sock_take(Sock *s) { Sock r = *s; s->kind = -1; s->users = free_sock; free_sock = s - socks; return r; }
+static Sock sock_take(struct Socks *t, Sock *s) { Sock r = *s; s->kind = -1; s->users = t->free; t->free = s - t->all; return r; }
 static void sock_close(Sock s) {
   if (s.fd < 0) return;
   if (s.wake[0] >= 0) { close(s.wake[0]); close(s.wake[1]); }
@@ -642,24 +674,24 @@ static void sock_close(Sock s) {
 }
 static void sock_put(int64_t id) {
   int e = errno; Sock old = {0}; old.fd = -1;
-  pthread_mutex_lock(&sock_lock);
-  Sock *s = sock_at(id);
-  if (!--s->users && s->closing) old = sock_take(s);
-  pthread_mutex_unlock(&sock_lock);
+  struct Socks *t = sock_lock(id);
+  Sock *s = sock_at(t, id);
+  if (!--s->users && s->closing) old = sock_take(t, s);
+  pthread_mutex_unlock(&t->lock);
   sock_close(old);
   errno = e;
 }
 void rt_net_close(int64_t id, int64_t kind) {
   Sock old = {0}; old.fd = -1;
-  pthread_mutex_lock(&sock_lock);
-  Sock *s = sock_at(id);
+  struct Socks *t = sock_lock(id);
+  Sock *s = sock_at(t, id);
   if (s && s->kind == kind && !s->closing) {
     s->closing = 1;
-    if (!s->users) old = sock_take(s);
+    if (!s->users) old = sock_take(t, s);
     else if (s->wake[1] >= 0) { if (write(s->wake[1], "", 1) < 0) {} }
     else if (kind == CONN) shutdown(s->fd, SHUT_RDWR);
   }
-  pthread_mutex_unlock(&sock_lock);
+  pthread_mutex_unlock(&t->lock);
   sock_close(old);
 }
 static void sock_block(int fd, int on) { int f = fcntl(fd, F_GETFL); fcntl(fd, F_SETFL, on ? f & ~O_NONBLOCK : f | O_NONBLOCK); }
@@ -868,11 +900,13 @@ void rt_file_read(Str *o, int64_t id, int64_t max) {
   Sock s = sock_get(id, FILE_);
   if (s.fd < 0) { fail_with(EBADF, "the file is closed"); return; }
   if (max > 1 << 20) max = 1 << 20;
-  char *b = malloc(max); if (!b) die_oom();
+  Str r = new_str(max);
   ssize_t n;
-  do n = read(s.fd, b, max); while (n < 0 && errno == EINTR);
-  if (n < 0) last_errno = errno; else { Str r = {b, n, 0}; rt_str_copy(o, &r); }
-  free(b); sock_put(id);
+  do n = read(s.fd, r.p, max); while (n < 0 && errno == EINTR);
+  if (n < 0) last_errno = errno;
+  if (n < max / 2) { if (n > 0) { Str part = {r.p, n, 0}; rt_str_copy(o, &part); } rt_str_drop(&r); }  // a short one keeps no memory it does not need
+  else { r.n = n; *o = r; }
+  sock_put(id);
 }
 void rt_file_write(int64_t id, Str *data) {
   last_errno = 0; last_msg = 0;
@@ -1703,6 +1737,7 @@ static void lock_calls(const char *rules) {
 void rt_lock(const char *rules) {
   lock_building = allows(rules, 'B');
   if (allows(rules, 'R') && allows(rules, 'W') && allows(rules, 'N') && allows(rules, 'X')) return;
+  time_limit();
   if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) lock_failed("no_new_privs");
   lock_files(rules); lock_calls(rules);
 }
