@@ -1819,9 +1819,15 @@ int rt_net_dial(Str *host, int64_t port, int64_t ns) {
     sock_block(fd, 0);
     int e = connect(fd, a->ai_addr, a->ai_addrlen) ? errno : 0;
     if (e == EINPROGRESS || e == EINTR) {
-      Desc *d = desc_new(); int n = sock_wait(fd, -1, d, 1, ns > 0 ? end : 0); desc_gone(fd, d);
-      socklen_t k = sizeof e;
-      if (n == 0) e = ETIMEDOUT; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
+      Desc *d = desc_new();
+      for (;;) {
+        int n = sock_wait(fd, -1, d, 1, ns > 0 ? end : 0); socklen_t k = sizeof e;
+        if (n == 0) e = ETIMEDOUT; else if (n < 0) e = ECANCELED; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
+        // A late event for the socket that had `d` before says nothing about this one.
+        struct sockaddr_storage to; socklen_t m = sizeof to;
+        if (e || !getpeername(fd, (struct sockaddr *)&to, &m) || errno != ENOTCONN) break;
+      }
+      desc_gone(fd, d);
     }
     if (e) { close(fd); fd = -1; last_errno = e; continue; }
     sock_ready(fd); last_errno = 0;
@@ -1829,7 +1835,7 @@ int rt_net_dial(Str *host, int64_t port, int64_t ns) {
   freeaddrinfo(all);
   return fd;
 }
-int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { int fd = rt_net_dial(host, port, ns); return fd < 0 ? 0 : sock_limit(sock_add(fd, 0, CONN), ns); }
+int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { int fd = rt_net_dial(host, port, ns); if (fd < 0) { end_here(); return 0; } return sock_limit(sock_add(fd, 0, CONN), ns); }
 // For `tls.c`
 void *rt_net_desc(void) { return desc_new(); }
 void rt_net_undesc(void *d) { desc_free(d); }
