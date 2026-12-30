@@ -559,7 +559,8 @@ struct Parser:
       if raw and not known and not parens and n.text == "text":
         # Without a macro, `text!:` and `text"..."` are the text itself.
         let t = whole_.kids[1]
-        return Expr(pos: t.pos, kind: ast.Joined(parts: self.text_parts!(t.kids)?))
+        let parts = self.text_parts!(t.kids)?
+        return Expr(pos: t.pos, kind: if parts.len() == 1 and parts[0].kind is ast.Text then parts[0].kind else ast.Joined(parts: parts))
       let b = self.expand_block_call!(whole_)?
       return self.value_of!(n, b.kids)
     return None if not self.expands or not parens or not known
@@ -1261,8 +1262,17 @@ struct Parser:
 
   fn text_parts(self: inout Self, gs: [Node], out: cap Expansion) -> [Expr] | Error:
     var parts = []
-    for g in gs:
-      let n = g.kids[0]
+    for i in 0..gs.len():
+      let n = gs[i].kids[0]
+      if n.kind == reader.STR:
+        # The lines of a block become one text, and so a constant of the program.
+        continue if i > 0 and gs[i - 1].kids[0].kind == reader.STR
+        var end = i + 1
+        while end < gs.len() and gs[end].kids[0].kind == reader.STR:
+          end += 1
+        let all = gs[i..end].map(g => g.kids[0].text[1..g.kids[0].text.len() - 1]).join("")
+        parts.push!(Expr(pos: n.pos, kind: ast.Text(text: "\"" + all + "\"")))
+        continue
       if n.kind != reader.BRACES:
         parts.push!(literal(n, ""))
         continue
