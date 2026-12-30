@@ -710,7 +710,12 @@ class P:
             return S("quote", self.body(lambda gs: N("block", t.pos, kids=gs).dump()))
         self.fail("G002")
     def text(self, t):
-        return S("text", *[self.sub(g.kids[0].kids[0], P.expr) if g.kids[0].kids else g.kids[0].text for g in t.kids])
+        return S("text", *[self.hole(g.kids[0].kids) if g.kids[0].kids else g.kids[0].text for g in t.kids])
+    def hole(self, gs):
+        """One expression, whose `else` groups come after it."""
+        q = P(gs[0].kids, gs[0].pos, gs); r = q.expr(); q.done()
+        if q.idx + 1 < len(gs): raise Err("G008", gs[q.idx + 1].pos)
+        return r
     def if_(self):
         c = self.header()
         if self.eat("then"):
