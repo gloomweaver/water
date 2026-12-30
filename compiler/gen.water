@@ -3994,6 +3994,12 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
 
 const NO_METHOD = V(t: -1, r: "")
 
+# What floats can do with one instruction
+fn rounds(m: Str) -> Bool:
+  match m:
+    "sqrt" | "floor" | "ceil" | "trunc" | "abs" -> true
+    _ -> false
+
 # The methods that no Water code could have, for types without functions of their own. NO_METHOD if this is none of them.
 fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
   let t = l.t
@@ -4024,6 +4030,12 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
       takes(0, args, m, pos)?
       let r = g.l!(op + g.read!(l).r)
       return V(t: INT, r: r)
+  if g.float(t) and rounds(m):
+    marked(m, false, amp, pos)?
+    takes(0, args, m, pos)?
+    let v = g.read!(l)
+    let r = g.op!(emit.class_of(t), m + " " + v.r)
+    return V(t: t, r: r)
   if i.kind == SIMD:
     marked(m, false, amp, pos)?
     if i.flag and m == "first":
@@ -4646,6 +4658,10 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
         v = g.op!("v", "vxor {v}, " + g.op!("v", "splat.{k} {half}"))
       let r = g.l!("vsum.{k} {v}")
       V(t: INT, r: if signed then g.l!("sub {r}, {half * g.ts.lanes(t)}") else r)
+    "sqrt" | "floor" | "ceil" | "trunc" | "abs" if not g.ts.is_int(e):
+      takes(0, args, m, pos)?
+      let v = g.vec!(x.r)
+      g.vec_value!(t, g.op!("v", "v{m}.{g.ts.lane(t)} {v}"))
     "store":
       takes(2, args, m, pos)?
       return fail("E118", pos, "write `v.store(&list, at: i)`") if args[1].label != "" and args[1].label != "at"

@@ -127,6 +127,10 @@ In functions:
 
 `ctz`, `clz` and `popcnt` count the zeros at the low end of an `l`, the zeros at its high end, and its ones. For 0 the first two give 64.
 
+## Floats
+
+`sqrt`, `floor`, `ceil`, `trunc` and `abs` take an `s` or a `d` and give the same class.
+
 ## Vectors
 
 A `v` holds 16 lanes of 8 bits, 8 of 16, 4 of 32 or 2 of 64, and the operation says which: `.b`, `.h`, `.w`, `.l`,
@@ -135,6 +139,7 @@ or `.s` and `.d` for floats. Lane 0 is at the lowest address. Each lane follows 
 - `%v =v splat.b W`: the same value in each lane. The operand has class `w` for `.b`, `.h` and `.w`, and only its lowest bits count.
 - `%v =v loadv ADDRESS`, `storev V, ADDRESS`: 16 bytes at any address.
 - `vadd` `vsub` `vmul` with any lanes, `vdiv` with floats.
+- `vsqrt` `vfloor` `vceil` `vtrunc` `vabs` with floats, each with one operand.
 - `vand` `vor` `vxor` `vnot`: all 128 bits, without lanes.
 - `vceq` with any lanes, `vcslt` and `vcult` with integers, `vclt` and `vcle` with floats: a lane gets all ones for true, and zeros for false.
 - `%m =w vbits.b V`: the highest bit of each lane, with lane 0 in bit 0. For `.b`, `.h`, `.w` and `.l`.

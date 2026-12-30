@@ -3,6 +3,12 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+**New:**
+
+* Floats and vectors of floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, which are one instruction each on most computers.
+
 ## 0.3.0
 
 **Please update:** two mistakes in 0.2.0 let ordinary programs use memory after it was freed, so they could crash or print garbage. They are the

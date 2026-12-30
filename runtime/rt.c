@@ -262,12 +262,18 @@ int64_t rt_popcnt(uint64_t x) { return __builtin_popcountll(x); }
   void rt_vcslt_##k(M##k *r, M##k *a, M##k *b) { *r = (M##k)(*a < *b); } \
   int64_t rt_vsum_##k(V##k *a) { int64_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r += (*a)[i]; return r; } \
   int32_t rt_vbits_##k(M##k *a) { int32_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r |= ((*a)[i] < 0) << i; return r; }
+#define ROUND(k, elem, f, how) elem rt_##f##_##k(elem x) { return how(x); } \
+  void rt_v##f##_##k(V##k *r, V##k *a) { for (int i = 0; i < (int)(16 / sizeof(elem)); i++) (*r)[i] = how((*a)[i]); }
 #define FLOATS(k, elem, mask) LANES(k, elem, elem, mask) \
   void rt_vdiv_##k(V##k *r, V##k *a, V##k *b) { *r = *a / *b; } \
   void rt_vclt_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a < *b); } \
   void rt_vcle_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a <= *b); }
 INTS(b, uint8_t, uint32_t, int8_t) INTS(h, uint16_t, uint32_t, int16_t) INTS(w, uint32_t, uint32_t, int32_t) INTS(l, uint64_t, uint64_t, int64_t)
 FLOATS(s, float, int32_t) FLOATS(d, double, int64_t)
+ROUND(s, float, sqrt, __builtin_sqrtf) ROUND(s, float, floor, __builtin_floorf) ROUND(s, float, ceil, __builtin_ceilf)
+ROUND(s, float, trunc, __builtin_truncf) ROUND(s, float, abs, __builtin_fabsf)
+ROUND(d, double, sqrt, __builtin_sqrt) ROUND(d, double, floor, __builtin_floor) ROUND(d, double, ceil, __builtin_ceil)
+ROUND(d, double, trunc, __builtin_trunc) ROUND(d, double, abs, __builtin_fabs)
 void rt_vand(Vl *r, Vl *a, Vl *b) { *r = *a & *b; }
 void rt_vor(Vl *r, Vl *a, Vl *b) { *r = *a | *b; }
 void rt_vxor(Vl *r, Vl *a, Vl *b) { *r = *a ^ *b; }

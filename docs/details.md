@@ -130,6 +130,7 @@ bundles and auto-threading, tasks with
   floats, `& | ^` and `not()` for integers; there are no shifts. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
   `& | ^`, `not()` and `pick(a, b)`. `sum()` adds the lanes of integers up to an `Int`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
   operation is a call into the runtime, which is slow, so use it for correctness only.
+- Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, and so do vectors of floats, for each lane. The square root of a number below 0 is NaN.
 - `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
   the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a

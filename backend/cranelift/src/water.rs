@@ -15,13 +15,13 @@ pub enum Cmp { Eq, Ne, Slt, Sle, Sgt, Sge, Ult, Ule, Ugt, Uge }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bin { Add, Sub, Mul, Div, Rem, Udiv, Urem, And, Or, Xor, Shl, Shr, Sar, Cmp(Cmp, Class) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd, Sltof, Ultof, Stosi, Stoui, Dtosi, Dtoui, Ctz, Clz, Popcnt }
+pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd, Sltof, Ultof, Stosi, Stoui, Dtosi, Dtoui, Ctz, Clz, Popcnt, Sqrt, Floor, Ceil, Trunc, Abs }
 /// How many bytes to read or write, and for reads whether to repeat the sign.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mem { B(bool), H(bool), W(bool), L, S, D, V }
 /// Operations on vectors, and the lanes they work with. Those that work on all bits at once have `Lane::B`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Vop { Splat, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Sum, Any }
+pub enum Vop { Splat, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Sum, Any, Sqrt, Floor, Ceil, Trunc, Abs }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane { B, H, W, L, S, D }
 #[derive(Debug)]
@@ -234,7 +234,7 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
         }
         if let Some((v, k)) = vector(op) {
             let b = if p.eat(b',') { Some(f.val(p)?) } else { None };
-            if b.is_some() == matches!(v, Vop::Splat | Vop::Not | Vop::Bits | Vop::Sum | Vop::Any) { return p.err(format!("`{op}` has another number of operands")); }
+            if b.is_some() == matches!(v, Vop::Splat | Vop::Not | Vop::Bits | Vop::Sum | Vop::Any | Vop::Sqrt | Vop::Floor | Vop::Ceil | Vop::Trunc | Vop::Abs) { return p.err(format!("`{op}` has another number of operands")); }
             let r = f.def(p, n, c)?;
             ins.push(Ins::Vec(r, c, v, k, a, b));
             return Ok(None);
@@ -242,7 +242,7 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
         let un = match op {
             "copy" => Un::Copy, "neg" => Un::Neg, "extsb" => Un::Extsb, "extub" => Un::Extub, "extsh" => Un::Extsh, "extuh" => Un::Extuh, "extsw" => Un::Extsw, "extuw" => Un::Extuw,
             "exts" => Un::Exts, "truncd" => Un::Truncd, "sltof" => Un::Sltof, "ultof" => Un::Ultof,
-            "stosi" => Un::Stosi, "stoui" => Un::Stoui, "dtosi" => Un::Dtosi, "dtoui" => Un::Dtoui, "ctz" => Un::Ctz, "clz" => Un::Clz, "popcnt" => Un::Popcnt,
+            "stosi" => Un::Stosi, "stoui" => Un::Stoui, "dtosi" => Un::Dtosi, "dtoui" => Un::Dtoui, "ctz" => Un::Ctz, "clz" => Un::Clz, "popcnt" => Un::Popcnt, "sqrt" => Un::Sqrt, "floor" => Un::Floor, "ceil" => Un::Ceil, "trunc" => Un::Trunc, "abs" => Un::Abs,
             _ => {
                 let bin = match op {
                     "add" => Bin::Add, "sub" => Bin::Sub, "mul" => Bin::Mul, "div" => Bin::Div, "rem" => Bin::Rem, "udiv" => Bin::Udiv, "urem" => Bin::Urem, "and" => Bin::And, "or" => Bin::Or,
@@ -293,7 +293,8 @@ fn vector(op: &str) -> Option<(Vop, Lane)> {
     let float = matches!(k, Lane::S | Lane::D);
     Some((match (op, float) {
         ("splat", _) => Vop::Splat, ("vadd", _) => Vop::Add, ("vsub", _) => Vop::Sub, ("vmul", _) => Vop::Mul, ("vdiv", true) => Vop::Div, ("vceq", _) => Vop::Eq,
-        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, ("vsum", false) => Vop::Sum, _ => return None,
+        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, ("vsum", false) => Vop::Sum,
+        ("vsqrt", true) => Vop::Sqrt, ("vfloor", true) => Vop::Floor, ("vceil", true) => Vop::Ceil, ("vtrunc", true) => Vop::Trunc, ("vabs", true) => Vop::Abs, _ => return None,
     }, k))
 }
 fn compare(op: &str) -> Option<Bin> {

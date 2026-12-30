@@ -347,12 +347,13 @@ impl<'a> Tr<'a, '_> {
             }
             Ins::Un(r, c, op, x) => {
                 let t = class(*c);
-                let from = match op { Un::Copy | Un::Neg | Un::Ctz | Un::Clz | Un::Popcnt => t, Un::Exts | Un::Stosi | Un::Stoui => types::F32, Un::Truncd | Un::Dtosi | Un::Dtoui => types::F64, Un::Sltof | Un::Ultof => types::I64, _ => types::I32 };
+                let from = match op { Un::Copy | Un::Neg | Un::Sqrt | Un::Floor | Un::Ceil | Un::Trunc | Un::Abs | Un::Ctz | Un::Clz | Un::Popcnt => t, Un::Exts | Un::Stosi | Un::Stoui => types::F32, Un::Truncd | Un::Dtosi | Un::Dtoui => types::F64, Un::Sltof | Un::Ultof => types::I64, _ => types::I32 };
                 // A comparison is 0 or 1 in every size.
                 if let (Un::Extuw | Un::Extub, Val::Reg(a)) = (op, x) { if let Held::Flag(v) = self.held[*a as usize] { self.held[*r as usize] = Held::Flag(v); return Ok(()); } }
                 let x = self.val(x, from);
                 let small = |g: &mut Self, s: Type, signed: bool| { let v = g.b.ins().ireduce(s, x); if signed { g.b.ins().sextend(t, v) } else { g.b.ins().uextend(t, v) } };
                 let v = match op {
+                    Un::Sqrt => self.b.ins().sqrt(x), Un::Floor => self.b.ins().floor(x), Un::Ceil => self.b.ins().ceil(x), Un::Trunc => self.b.ins().trunc(x), Un::Abs => self.b.ins().fabs(x),
                     Un::Copy => x, Un::Ctz => self.b.ins().ctz(x), Un::Clz => self.b.ins().clz(x), Un::Popcnt => self.b.ins().popcnt(x), Un::Neg => if t.is_float() { self.b.ins().fneg(x) } else { self.b.ins().ineg(x) },
                     Un::Extsb => small(self, types::I8, true), Un::Extub => small(self, types::I8, false), Un::Extsh => small(self, types::I16, true), Un::Extuh => small(self, types::I16, false),
                     Un::Extsw => self.b.ins().sextend(t, x), Un::Extuw => self.b.ins().uextend(t, x), Un::Exts => self.b.ins().fpromote(t, x), Un::Truncd => self.b.ins().fdemote(t, x),
@@ -391,6 +392,7 @@ impl<'a> Tr<'a, '_> {
                     match op {
                         Vop::Add => if float { i.fadd(a, b) } else { i.iadd(a, b) }, Vop::Sub => if float { i.fsub(a, b) } else { i.isub(a, b) }, Vop::Mul => if float { i.fmul(a, b) } else { i.imul(a, b) }, Vop::Div => i.fdiv(a, b),
                         Vop::And => i.band(a, b), Vop::Or => i.bor(a, b), Vop::Xor => i.bxor(a, b), Vop::Not => i.bnot(a),
+                        Vop::Sqrt => i.sqrt(a), Vop::Floor => i.floor(a), Vop::Ceil => i.ceil(a), Vop::Trunc => i.trunc(a), Vop::Abs => i.fabs(a),
                         Vop::Eq => if float { i.fcmp(FloatCC::Equal, a, b) } else { i.icmp(IntCC::Equal, a, b) }, Vop::Lt => if float { i.fcmp(FloatCC::LessThan, a, b) } else { i.icmp(IntCC::SignedLessThan, a, b) },
                         Vop::Ult => i.icmp(IntCC::UnsignedLessThan, a, b), Vop::Le => i.fcmp(FloatCC::LessThanOrEqual, a, b),
                         Vop::Bits => { let v = i.vhigh_bits(types::I32, a); self.set(*r, v); return Ok(()); }
