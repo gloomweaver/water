@@ -630,7 +630,7 @@ fn is_branch(e: Expr) -> Bool:
     _ -> false
 fn declares(s: Stmt) -> Bool:
   match s.kind:
-    ast.Let | ast.WithValue -> true
+    ast.Let | ast.With | ast.WithValue -> true
     _ -> false
 
 fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
@@ -791,7 +791,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       let t = g.ty!(p, ast.Ty(kind: ast.CapOf(path: x.of)), x.name.pos)?
       var v = unit()
       if default_scope(&g, p, x.value)?:
-        let made = new_scope(&g, p)
+        let made = new_scope(&g, p, x.name.s)
         v = g.conv!(p, made, t, x.value.pos)?
       else:
         # As what it is: a block would end the struct that it gives as a capability.
@@ -2975,7 +2975,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
           l.life = g.hold_value!(x.t, l.addr)
           l.whole = true
           l.own = true
-        else:
+        else if x.mode != ast.SINK or not g.ts.closes(x.t):
           l.id = 0
         l.gives = g.ts.is_cap(x.t)
         l.task = task
@@ -3136,7 +3136,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     for o in ops:
       known = known or o.name == f.name.s
     return fail("E105", f.name.pos, "`" + g.ts.show(t) + "` has no function `" + f.name.s + "`") if not known
-  let rec = g.slot!(8 + 8 * ops.len())
+  let rec = g.slot!(8 + 8 * ops.len() + (if g.is_scope(t) then 8 else 0))
   for u in walk.of_funs(x.funs):
     if u.change and is_local(&g, u.name)?:
       let top = g.top
@@ -3200,6 +3200,9 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
           uses.push!(o)
   g.store_int!(env, rec)
   let scope = g.is_scope(t)
+  if scope:
+    let state = scope_state(&g, "0")
+    g.store_int!(state, g.add!(rec, 8 + 8 * ops.len()))
   let o = g.new_origin!(emit.Origin(kind: emit.FROM_HANDLER, scope: scope, name: x.name.s, uses: uses, changing: changing))
   g.origin.set!(rec, [[o]])
   let v = g.val(t, rec, 0)
@@ -3234,21 +3237,36 @@ fn is_system_cap(g: Gen, p: Prog, n: Name) -> Bool:
     d: prog.Found -> d.module == 0 and d.decl.kind == prog.CAP
     None -> false
 
-const SPAWN = "function $scope_spawn(l %env, l %task) {{\n@start\n\tcall $rt_spawn(l %env, l $task_run, l %task)\n\tret\n}}\nfunction $task_run(l %f) {{\n@start\n\t%c =l loadl %f\n\t%p =l add %f, 8\n\t%e =l loadl %p\n\tcall %c(l %e)\n\tret\n}}\n"
+const SPAWN = "function $scope_spawn(l %env, l %task) {{\n@start\n\tcall $rt_spawn(l %env, l $task_run, l %task)\n\tret\n}}\n"
+# Calls a function value without parameters and without a result.
+const TASK_RUN = "function $task_run(l %f) {{\n@start\n\t%c =l loadl %f\n\t%p =l add %f, 8\n\t%e =l loadl %p\n\tcall %c(l %e)\n\tret\n}}\n"
 
-# Starts a scope for tasks. Leaving the block around it waits for them.
-fn new_scope(g: inout Gen, p: Prog) -> V:
+fn task_run(g: inout Gen):
+  if not g.helpers.has("task_run"):
+    g.helpers.set!("task_run", "$task_run")
+    g.out += TASK_RUN
+# What the runtime knows about a `Scope`: its tasks, or 0 for a handler, and its cleanups. The end of the block waits for the tasks, and then
+# runs the cleanups. Every `Scope` has the address of this behind its functions.
+fn scope_state(g: inout Gen, tasks: Str) -> Str:
+  let s = g.slot!(24)
+  g.store_int!(tasks, s)
+  g.store_int!("0", g.add!(s, 8))
+  g.store_int!("0", g.add!(s, 16))
+  g.hold!(emit.IN_SCOPE, UNIT, s)
+  s
+# `Scope.default()`
+fn new_scope(g: inout Gen, p: Prog, name: Str) -> V:
+  task_run(&g)
   if not g.helpers.has("scope"):
     g.helpers.set!("scope", "$scope_spawn")
     g.out += SPAWN
-  let slot = g.slot!(8)
-  let rec = g.slot!(16)
+  let rec = g.slot!(24)
   let a = g.l!("call $rt_scope_new()")
-  g.store_int!(a, slot)
-  g.hold!(emit.IN_SCOPE, UNIT, slot)
   g.store_int!(a, rec)
   g.store_int!("$scope_spawn", g.add!(rec, 8))
-  g.origin.set!(rec, [[g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: true))]])
+  let state = scope_state(&g, a)
+  g.store_int!(state, g.add!(rec, 16))
+  g.origin.set!(rec, [[g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: true, name: name))]])
   let t = g.ts.cap_of!(p, 0, "Scope", [])
   g.val(t, rec, 0)
 
@@ -3606,6 +3624,12 @@ fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
       let i = g.find_local(n.s, n.mark)
       return g.own!(v) if i < 0
       let l = g.fs[g.top].locals[i]
+      if g.ts.closes(l.t):
+        # Something that was opened: whoever gets it may close it, so nobody uses it after that.
+        if l.id == 0:
+          return fail("E107", e.pos, "`{n.s}` belongs to the caller, who may still use it after this closes it; take it as a `sink` parameter")
+        emit.add_moved(&g.fs[g.top].moved, [emit.Moved(id: l.id, pos: e.pos)])
+        return g.own!(v)
       return g.own!(v) if l.id == 0 or l.lent != emit.NOTHING or not g.ts.heap(l.t)
       let key = prog.marked(n.s, n.mark)
       for m in g.fs[g.top].multi:
@@ -4224,6 +4248,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
   let t = l.t
   return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
   let ops = cap_ops(&g, p, t)?
+  return on_exit(&g, p, l, ops[0].params, args, pos) if m == "on_exit" and g.is_scope(t)
   var k = 0
   while k < ops.len() and ops[k].name != m:
     k += 1
@@ -4254,9 +4279,9 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
     for u in replace(&g.task_uses, []):
       for from in u.from:
         for c in from:
-          g.needs.push!(emit.Need(what: c, scope: -1, name: u.name, pos: pos))
+          g.needs.push!(emit.Need(by: "a task", what: c, scope: -1, name: u.name, pos: pos))
           for s in to:
-            g.needs.push!(emit.Need(what: c, scope: s, name: u.name, pos: pos))
+            g.needs.push!(emit.Need(by: "a task", what: c, scope: s, name: u.name, pos: pos))
   let env = g.l!("loadl " + rec)
   let code = g.cell!(rec, 8 + 8 * k)
   let old = arena_on(&g, mem)
@@ -4269,6 +4294,32 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
     g.origin.set!(r, [all])
   arena_off(&g, old)
   after_call(&g, r, ret, mem)
+
+# `scope.on_exit(cleanup)`. The function takes what the one of `spawn` does, and may use capabilities in the same way. It runs where the block of
+# the scope ends, so it only needs those that are still there then.
+fn on_exit(g: inout Gen, p: Prog, l: Loc, takes: [Param], args: [ast.Arg], pos: Pos) -> V | Error:
+  return fail("E118", pos, "`on_exit` takes 1 argument(s)") if args.len() != 1
+  if args[0].value.kind is ast.Lambda:
+    g.task = true
+  g.task_uses = []
+  let xs = indirect_args(&g, p, args, [ast.LET], [takes[0].t], "on_exit", pos)?
+  let rec = g.load!(l.t, l.addr)
+  let to = (g.origin_of!(l.t, rec))[0]
+  for u in replace(&g.task_uses, []):
+    for from in u.from:
+      for c in from:
+        for s in to:
+          g.needs.push!(emit.Need(by: "a cleanup", what: c, scope: s, name: u.name, pos: pos))
+  task_run(&g)
+  let state = g.cell!(rec, 16)
+  let id = g.l!("call $rt_on_exit(l {state}, l $task_run, l {xs[0].r})")
+  let t = g.ts.struct_of!(p, 0, "Cleanup", [])
+  g.ts.finish!(p)
+  let s = g.slot_for!(t)
+  g.store_int!(rec, s)
+  g.store_int!(id, g.add!(s, 8))
+  g.origin.set!(s, [to])
+  g.val(t, s, 0)
 
 const NO_METHOD = V(t: -1, r: "")
 
@@ -4588,6 +4639,12 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let b = expr_ty(&g, p, args[1].value, a.t)?
       let e = exact(&g, a.t, name[10..13], a.r, b.r)
       let r = g.l!("extuw " + e.bad)
+      return V(t: BOOL, r: r)
+    "exit_cancel":
+      let scope = expr(&g, p, args[0].value, ANY)?
+      let id = expr_ty(&g, p, args[1].value, INT)?
+      let state = g.cell!(scope.r, 16)
+      let r = g.l!("call $rt_exit_cancel(l {state}, l {id.r})")
       return V(t: BOOL, r: r)
     "chan_send":
       let ch = expr(&g, p, args[0].value, ANY)?

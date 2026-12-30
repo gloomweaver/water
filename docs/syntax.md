@@ -792,7 +792,7 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 * **Lifetime:** Leaving the block around the `with` waits until every task of the scope has finished, whether the block ends normally, through `return`, `break` or `continue`, or through `?`. A task never outlives its scope.
 * **Signatures:** A function that starts tasks in its caller's scope takes `scope: cap Scope`, which can be auto-threaded. A function that binds `Scope.default()` itself needs no parameter, because all of its tasks end before it returns.
 * **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. A channel is the one exception (below).
-* **Capabilities:** The function literal written directly in `scope.spawn(...)` may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7). The rules are below.
+* **Capabilities:** The function literal written directly in `scope.spawn(...)` may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7), except the one in `scope.on_exit(...)`. The rules are below.
 * **Results:** `spawn` returns `()`. Results travel through channels.
 * **Other handlers:** `Scope` can be handled like any capability. A handler whose `spawn` calls `task()` runs the tasks one after the other, which makes tests repeatable.
 
@@ -818,6 +818,37 @@ A function shows neither fact in its signature. If `fn work(log: cap Log)` uses 
 The compiler has to see every call for this. It rejects a function whose capability parameter reaches a task if that function is used as a value, and it rejects capability parameters of function literals and of a capability's own operations in tasks.
 
 A handler for `Scope` can only call the `task` it gets or pass it to another `spawn`. It cannot store it.
+
+#### Cleanups
+
+What a function opens is closed by the scope. `scope.on_exit(cleanup)` registers a function that runs when the block of the scope ends:
+
+```water
+struct Db:
+  private raw: CPtr
+  private ffi: cap Ffi.Unsafe
+  private cleanup: Cleanup
+
+  fn open(path: Str, ffi: cap Ffi.Unsafe, scope: cap Scope) -> Db | DbError:
+    let raw = connect(path)?
+    let cleanup = scope.on_exit(fn():
+      let _ = c.sqlite3_close(raw, ffi)
+    )
+    Db(raw: raw, ffi: ffi, cleanup: cleanup)
+
+  fn close(self: sink Self) -> () | DbError:
+    return if not self.cleanup.cancel()
+    check(c.sqlite3_close(self.raw, self.ffi))
+
+```
+
+* **When:** Cleanups run after all tasks of the scope have ended, the last one that was registered first. It does not matter how the block ends: normally, through `return`, `break` or `continue`, or through `?`. Tasks may register cleanups too, and so may cleanups.
+* **Not when the program stops:** After `panic`, an overflow or Ctrl-C the program ends at once, and no cleanup runs. The system closes files and connections then, but a temporary folder stays.
+* **`Cleanup`:** `on_exit` returns one. `cancel()` takes the function out of the scope again, and says whether it was still there. This is how `close` above works only once.
+* **Lifetime:** A struct with a `Cleanup` belongs to the scope, so it cannot leave the block, and cannot go into a list or a `var` (error `E105`). After it was passed to a `sink` parameter, such as `self` of `close`, it cannot be used any more (`E107`). A function that only borrows it cannot pass it to a `sink` parameter.
+* **Captures:** as in tasks. The function has its own copy of the variables, and a function literal written directly in `scope.on_exit(...)` may use capabilities that were bound before the scope. All cleanups of a scope run one after the other, so a handler that changes a variable is fine.
+* **Errors:** Nobody is there to take an error, so the function has no result. `let _ = ` drops an error visibly.
+* **Other handlers:** A handler for `Scope` only has `spawn`. Its cleanups run when the block around that `with` ends.
 
 #### Channels
 

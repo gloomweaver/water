@@ -1,0 +1,132 @@
+# Functions that run when a scope ends
+import std.path
+
+struct Db:
+  private name: Str
+  private log: Chan<Str>
+  private cleanup: Cleanup
+  fn open(name: Str, log: Chan<Str>, scope: cap Scope) -> Db | FsError:
+    return FsError.NotFound(msg: "no " + name, path: name) if name == "bad"
+    let cleanup = scope.on_exit(fn():
+      log.send("exit " + name)
+      ()
+    )
+    Db(name: name, log: log, cleanup: cleanup)
+  fn query(self) -> Str:
+    "rows of " + self.name
+  fn close(self: sink Self):
+    return if not self.cleanup.cancel()
+    self.log.send("closed " + self.name)
+    ()
+fn early(log: Chan<Str>) -> Int | FsError:
+  with scope: Scope = Scope.default()
+  let a = Db.open("a", log)?
+  let b = Db.open("b", log)?
+  let c = Db.open("bad", log)?
+  c.query().len()
+fn normal(log: Chan<Str>) -> Str:
+  with scope: Scope = Scope.default()
+  let a = Db.open("a", log) else:
+    return "no"
+  let b = Db.open("b", log) else:
+    return "no"
+  b.close()
+  if true:
+    with scope: Scope = Scope.default()
+    let c = Db.open("inner", log) else:
+      return "no"
+    log.send(c.query())
+  scope.spawn(fn():
+    log.send("task")
+    ()
+  )
+  a.query()
+cap Log:
+  fn say(s: Str)
+struct A:
+  cleanup: Cleanup
+struct B:
+  a: A
+  n: Int
+fn open(n: Int, io: cap Stdio, scope: cap Scope) -> A:
+  A(cleanup: scope.on_exit(() => io.print("exit {n}")))
+fn eat(a: sink A) -> Bool:
+  a.cleanup.cancel()
+fn eats(b: sink B) -> Bool:
+  eat(b.a)
+fn again(n: Int, io: cap Stdio, scope: cap Scope):
+  return if n == 0
+  let text = "text {n}"
+  scope.on_exit(fn():
+    io.print(text)
+    again(n - 1)
+  )
+fn folder(fs: cap Fs, rand: cap Rand, io: cap Stdio) -> Str | FsError:
+  with scope: Scope = Scope.default()
+  let dir = path.temp_dir("/tmp")?
+  path.make_dirs(path.join(dir, "a/b"))?
+  fs.write(path.join(dir, "a/b/c.txt"), "text")?
+  io.print("{(path.walk(dir)?).len()} file")
+  dir
+fn main(io: cap Stdio, fs: cap Fs, rand: cap Rand):
+  let log = Chan.new<Str>(100)
+  let r = normal(log)
+  log.send("result " + r)
+  let _ = early(log)
+  if true:
+    var n = 0
+    with scope: Scope:
+      fn spawn(task: fn()):
+        n += 1
+        task()
+    let d = Db.open("fake", log)
+    scope.spawn(fn():
+      log.send("fake task")
+      ()
+    )
+  log.close()
+  while true:
+    let s = log.recv() else:
+      break
+    io.print(s)
+  if true:
+    with scope: Scope = Scope.default()
+    let b = B(a: open(1), n: 2)
+    io.print("{b.n} {eats(b)}")
+    let c = open(2)
+    let c2 = c
+    io.print("{eat(c)} {eat(c2)}")
+    var k = 0
+    for i in 0..5:
+      let x = open(i)
+      k += Int(eat(x))
+    io.print("{k}")
+    again(3)
+    for i in 0..4:
+      scope.spawn(fn():
+        let y = open(100 + i)
+        if i > 0:
+          let _ = eat(y)
+        ()
+      )
+  arena a:
+    with scope: Scope = Scope.default()
+    let s = str("in the arena", 1, in: a)
+    scope.on_exit(() => io.print(s))
+  let m = match 3:
+    3:
+      with scope: Scope = Scope.default()
+      scope.on_exit(() => io.print("arm"))
+      "value"
+    _ -> "x"
+  io.print(m)
+  if true:
+    # The cleanups of a handler for `Scope` run at the end of its own block.
+    with scope: Scope:
+      fn spawn(task: fn()):
+        task()
+    scope.on_exit(() => io.print("last"))
+    scope.spawn(() => io.print("first"))
+  match folder():
+    dir: Str -> io.print("{fs.info(dir).has_value()}")
+    e: FsError -> io.print(e.msg)

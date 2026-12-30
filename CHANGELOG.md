@@ -3,6 +3,15 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+**New:**
+
+* `scope.on_exit(cleanup)` runs a function when the block of the scope ends, also after `return` and `?`: after all tasks, and the last one that was
+  registered first. It gives a `Cleanup`, whose `cancel()` takes the function out again. A struct with a `Cleanup` cannot be used any more after
+  a `sink` parameter took it, so nothing is closed twice.
+* `path.temp_dir("/tmp")` makes a folder that is removed at the end of the scope, and `path.remove_all` removes a folder with everything in it.
+
 ## 0.4.0
 
 **This version can stop programs that worked before:** integers no longer wrap around, and an error cannot be dropped any more.

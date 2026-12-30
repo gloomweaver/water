@@ -105,7 +105,7 @@ Each needs an `import`, such as `import std.json`.
 
 | Module | Has |
 | --- | --- |
-| `std.path` | `join`, `name`, `parent`, `ext`, `stem`, `clean`, `walk` for all files below a folder, `make_dirs` |
+| `std.path` | `join`, `name`, `parent`, `ext`, `stem`, `clean`, `walk` for all files below a folder, `make_dirs`, `remove_all`. `temp_dir` makes a folder that is removed at the end of the scope |
 | `std.io` | `Reader`, for lines and parts, and `Writer`, which collects small writes. `flush!` it at the end |
 | `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection |
 | `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |

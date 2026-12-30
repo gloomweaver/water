@@ -1344,14 +1344,49 @@ void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   pthread_mutex_unlock(&s->lock);
   join_all(done);
 }
-void rt_scope_end(Scope *s) {
+static void wait_for_tasks(Scope *s) {
   pthread_mutex_lock(&s->lock);
   while (s->running || s->done) {
     if (!s->done) { pthread_cond_wait(&s->ended, &s->lock); continue; }
     Task *done = s->done; s->done = 0;
     pthread_mutex_unlock(&s->lock); join_all(done); pthread_mutex_lock(&s->lock);
   }
-  pthread_mutex_unlock(&s->lock); pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->ended); free(s);
+  pthread_mutex_unlock(&s->lock);
+}
+// What `scope.on_exit` keeps until the block of the scope ends. `Exits` is on the stack of the function with that block. `tasks` is 0 for a handler.
+typedef struct Exit { struct Exit *next; int64_t id; void (*run)(Fn *); Fn f; } Exit;
+typedef struct { Scope *tasks; Exit *last; int64_t ids; } Exits;
+static pthread_mutex_t exit_lock = PTHREAD_MUTEX_INITIALIZER;
+int64_t rt_on_exit(Exits *s, void (*run)(Fn *), Fn *f) {
+  Exit *e = malloc(sizeof *e); if (!e) die_oom();
+  Arena *old = rt_arena_set(0); rt_fn_copy(&e->f, f); rt_arena_set(old);
+  e->run = run;
+  pthread_mutex_lock(&exit_lock);
+  int64_t id = e->id = ++s->ids; e->next = s->last; s->last = e;
+  pthread_mutex_unlock(&exit_lock);
+  return id;
+}
+// Whether the cleanup was still waiting. Then it never runs.
+int64_t rt_exit_cancel(Exits *s, int64_t id) {
+  pthread_mutex_lock(&exit_lock);
+  Exit **at = &s->last; while (*at && (*at)->id > id) at = &(*at)->next;
+  Exit *e = *at; if (e && e->id == id) *at = e->next; else e = 0;
+  pthread_mutex_unlock(&exit_lock);
+  if (!e) return 0;
+  rt_fn_drop(&e->f); free(e); return 1;
+}
+void rt_scope_end(Exits *s) {
+  Scope *t = s->tasks;
+  for (;;) {
+    // A cleanup may start tasks and register more cleanups.
+    if (t) wait_for_tasks(t);
+    pthread_mutex_lock(&exit_lock);
+    Exit *e = s->last; if (e) s->last = e->next;
+    pthread_mutex_unlock(&exit_lock);
+    if (!e) break;
+    Arena *old = rt_arena_set(0); e->run(&e->f); rt_fn_drop(&e->f); rt_arena_set(old); free(e);
+  }
+  if (t) { pthread_mutex_destroy(&t->lock); pthread_cond_destroy(&t->ended); free(t); }
 }
 
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
