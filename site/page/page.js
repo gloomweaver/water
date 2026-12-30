@@ -351,28 +351,7 @@ for (const b of $$(".cmd"))
     setTimeout(() => (e.textContent = "copy"), 1600);
   };
 
-// Numbers, from the README of v0.4.0
-const BENCH = [
-  [
-    "program",
-    [
-      ["fib, small calls", 0.59, 0.2],
-      ["sieve, checked lists", 0.32, 0.18],
-      ["nbody, floats", 0.18, 0.17],
-      ["words, strings", 0.3, 0.16],
-    ],
-    (v) => v.toFixed(2) + " s",
-  ],
-  ["program", [["words, strings", 124, 47]], (v) => v + " MiB"],
-  [
-    "what is built",
-    [
-      ["hello world", 13],
-      ["the compiler itself", 300],
-    ],
-    (v) => v + " ms",
-  ],
-];
+// Numbers, from bench.json. Each program is drawn with what its language is named after
 {
   const list = $("#bench .list");
   let bars = [],
@@ -385,7 +364,7 @@ const BENCH = [
       const come = calm.matches ? 1 : Math.max(0, now() - at) / 1.4;
       return bars.flatMap((b) => {
         const full = b.x + b.w * b.part;
-        return [b.x, b.x + b.w, b.y, b.r, Math.min(full, b.x + b.w * come), come < b.part ? 190 : 26, b.bone];
+        return [b.x, b.x + b.w, b.y, b.r, Math.min(full, b.x + b.w * come), come < b.part ? 190 : 26, b.what];
       });
     },
     2400,
@@ -394,21 +373,23 @@ const BENCH = [
     const o = list.getBoundingClientRect();
     bars = $$(".t i", list).map((e) => {
       const r = e.getBoundingClientRect();
-      return { x: r.left - o.left, y: r.top - o.top + r.height / 2, w: r.width, r: r.height / 2, part: +e.dataset.part, bone: +e.dataset.bone };
+      return { x: r.left - o.left, y: r.top - o.top + r.height / 2, w: r.width, r: r.height / 2, part: +e.dataset.part, what: +e.dataset.what };
     });
   };
   s.first = () => (at = now());
   on.bench = (i) => {
-    const [h, rows, f] = BENCH[i],
-      top = Math.max(...rows.map((r) => r[1])),
-      c = rows[0].length > 2,
-      tube = (v, bone) => `<i data-part="${v / top}" data-bone="${bone}"></i>`;
-    const row = (kind, name, bars, times, water, other) =>
-      `<div class="${kind}${c ? " vs" : ""}"><span>${name}</span><span${kind == "row" ? ' class="t"' : ""}>${bars}</span>` +
-      (c ? `<span>${times}</span><span>${water}</span><span>${other}</span></div>` : `<span>${water}</span></div>`);
+    const { what, note, rows } = REC.bench.tabs[i];
     list.innerHTML =
-      row("rowh", h, `<i>Water</i>${c ? ", C below it" : ", debug build"}`, "", "Water", "C") +
-      rows.map((r) => row("row", r[0], tube(r[1], 0) + (c ? tube(r[2], 1) : ""), (r[1] / r[2]).toFixed(1) + "× of C", f(r[1]), f(r[2]))).join("");
+      `<p class="rowh">${what}</p>` +
+      rows
+        .map(([name, values, digits, unit]) => {
+          const top = Math.max(...values);
+          return `<div class="row"><h3>${name}</h3><dl>${values
+            .map((v, k) => `<dt>${REC.bench.programs[k]}</dt><dd class="t"><i data-part="${v / top}" data-what="${k}"></i></dd><dd>${v.toLocaleString("en", { minimumFractionDigits: digits, maximumFractionDigits: digits }) + unit}</dd>`)
+            .join("")}</dl></div>`;
+        })
+        .join("");
+    [...$("#notes").children].forEach((p, k) => p.classList.toggle("on", k == note));
     at = now();
     s.fit();
     touch();

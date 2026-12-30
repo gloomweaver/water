@@ -80,6 +80,9 @@ def alone():
     return d / "out.wasm"
 
 
+BENCH = json.loads((HERE / "bench.json").read_text())  # the numbers of the first section
+
+
 # ---- what the programs print, from the native ones
 
 def native(name, *options):
@@ -118,6 +121,7 @@ def record():
     first = "-1818393969145124894 1 435 -18 508874107201110095".split()  # from the failing test
     lines = ["still waters run deep", "a drop in the ocean", "come hell or high water"]
     return {
+        "bench": BENCH,
         "text": TEXT,
         "count": {c: run("search", TEXT, c) for c in sorted(set(TEXT))},
         "trap": {i: run("search", TEXT, "e", str(i)) for i in range(len(TEXT) - 15, len(TEXT) + 1)},
@@ -283,6 +287,10 @@ def page(rec, err, programs):
     notice = liquid[liquid.index("# MIT License"):liquid.index("\n\n", liquid.index("# MIT License"))].replace("\n# ", "\n").replace("\n#", "\n")[2:]
     body = re.sub(r"%%code:(.*?)%%", code, read("page/body.html"))
     body = body.replace("%%ASM%%", "\n".join(asm_line(*a) for a in ASM)).replace("%%GH%%", GITHUB)
+    # The address is there as soon as the program is
+    port = f'<a href="{GITHUB}/tree/main/apps/wgrep">wgrep</a>' if (ROOT / "apps/wgrep").exists() else "wgrep"
+    tabs = "".join(f'<button role="tab"{"" if i else " aria-selected=\"true\""}>{t["name"]}</button>' for i, t in enumerate(BENCH["tabs"]))
+    body = body.replace("%%WGREP%%", port).replace("%%BENCH%%", tabs).replace("%%NOTES%%", "".join(f'<p class="live">{n}</p>' for n in BENCH["notes"])).replace("%%TIME%%", str(BENCH["tabs"][0]["rows"][0][1][0]))
     fonts = "\n".join([
         face("OpenMono Kinky", "openmono-kinky-400.woff2", 400), face("OpenMono Kinky", "openmono-brand-700.woff2", 700),
         face("OpenMono Cond", "openmono-cond-500.woff2", 500), face("Anton", "anton.woff2", 400),

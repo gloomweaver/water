@@ -274,9 +274,30 @@ fn runs(q: F64, v: F64) -> F64:
   let slow = maths.wave(q * 0.034 - v)
   maths.wave(q * 0.09 + v * 1.7 + 1.4 * slow)
 
-# A glass tube from x0 to x1, with water in it that has come as far as `to` and flows with `speed`
+# Iron after some years: brown and orange patches, and black dots where it is eaten away
 @shader
-fn pipe(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, x1: F64, y0: F64, r: F64, to: F64, speed: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+fn rust(x: F64, v: F64, r: F64, end: F64, k: F64, i: Int, j: Int, bone: shader.Table, grain: shader.Table) -> shader.Color:
+  let y = v * r
+  let patch = maths.wave(x * 0.071 + 1.7 * maths.wave(y * 0.19 + x * 0.023)) + 0.6 * maths.wave(x * 0.19 - y * 0.31 + 1.3 * maths.wave(x * 0.053))
+  # Each square has one dot or none. The grain says where in it and how large
+  let row = Int((y + 64.0) / 4.6)
+  let along = x + 64.0 + 2.3 * F64(row % 2)
+  let col = Int(along / 4.6)
+  let a = grain.at((col * 37 + row * 91) % 256, (col * 53 + row * 29) % 256)
+  let b = grain.at((col * 71 + row * 17 + 90) % 256, (col * 19 + row * 83 + 40) % 256)
+  let c = grain.at((col * 43 + row * 61 + 7) % 256, (col * 97 + row * 11 + 171) % 256)
+  let dx = along - (F64(col) + 0.5 + 0.34 * a.r) * 4.6
+  let dy = y + 64.0 - (F64(row) + 0.5 + 0.34 * b.r) * 4.6
+  let size = 0.95 + 0.75 * c.r
+  let hole = maths.hold(size - maths.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0)
+  let light: shader.Color = face(end * 0.9, v * 0.95, k, i, j, bone, grain)
+  let warm = maths.smooth(-1.1, 1.3, patch)
+  let left = 1.0 - 0.9 * hole
+  shader.Color(r: light.r * maths.mix(0.46, 0.93, warm) * left, g: light.g * maths.mix(0.2, 0.42, warm) * left, b: light.b * maths.mix(0.1, 0.15, warm) * left, a: light.a)
+
+# A glass tube from x0 to x1, with water, blood or iron in it that has come as far as `to`. What is liquid flows with `speed`
+@shader
+fn pipe(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, x1: F64, y0: F64, r: F64, to: F64, speed: F64, what: F64, tint: shader.Table, bone: shader.Table, grain: shader.Table) -> shader.Color:
   let v = (y - y0) / r
   let end = max(0.0, max(x0 + r - x, x - x1 + r) / r)
   let far = maths.sqrt(end * end + v * v)
@@ -288,8 +309,13 @@ fn pipe(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, x1: F64, y0: F6
   let front = max(0.0, max(x - to + inner, x0 + r - x) / inner)
   let edge = 1.0 - front * front - w * w
   return glass if edge <= 0.0 or x >= to
+  if what > 1.5:
+    let iron: shader.Color = rust(x - to + 1200.0 + y0 * 2.3, w, inner, if x > to - inner then front else -front, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, bone, grain)
+    return onto(glass, iron)
   let a = runs(x + y0 * 3.0 - speed * t, v) * height(w)
   let water: shader.Color = face((if x > to - inner then front else -front) + 0.26 * a, w * 0.95 + 0.16 * a, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain)
+  # Blood takes the light as water does, only in red
+  return onto(glass, shader.Color(r: water.b * 0.9, g: water.r * 0.92, b: water.r, a: water.a)) if what > 0.5
   onto(glass, water)
 
 # The water in a tank between x0 and x1. What is above the brim holds together like a drop
@@ -617,7 +643,7 @@ fn paint(sort: Int, i: Int, j: Int, z: F64, t: F64, a: F64, b: F64, c: F64, d: F
   return puddle(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain) if sort == A_PUDDLE
   return liquid((F64(i) + 0.5) * a, (F64(j) + 0.5) * b, a, c, i, j, tint, grain, field) if sort == A_LIQUID
   return sea(x * a + b, y * a + b, i, j, grain, field) if sort == A_SEA
-  return pipe(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain) if sort == A_PIPE
+  return pipe(x, y, z, t, i, j, a, b, c, d, e, f, g, tint, bone, grain) if sort == A_PIPE
   return level(x, y, z, t, i, j, a, b, c, d, e, f, g, tint, grain) if sort == A_LEVEL
   return pour(x, y, z, t, i, j, a, b, c, d, e, tint, grain) if sort == A_POUR
   return gleam(b - 0.6 * maths.abs((x - a) / 1.5 - 1.0), 1.0, i, j, grain) if sort == A_WALL

@@ -22,6 +22,7 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
   * The liquid has a worker of its own, which moves it and sends back the shapes. So with many particles the liquid gets slower, and the page does not.
   * The page uses WebGL. `?gpu=webgpu` and `?gpu=cpu` in the address change that, and the shader tab has a switch for its own picture.
   * `pixels.water` and `numbers.water` are two more macros: for pictures in the source, and for structs that are filled from the page's numbers.
+* `bench.json` has the numbers of the comparison with ripgrep. The page draws and writes what is there.
 * `docs.py` makes the plain pages in `public/docs` from the README, `docs/` and the comments in `std/`. They are for the release that the page is about,
   so `NOT_YET` at its start takes out what these describe and the release does not have.
 * `editor.py` makes `public/try.html`, where visitors write, check and run Water, from what is in `editor/`. The compiler is

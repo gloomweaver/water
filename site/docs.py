@@ -8,6 +8,10 @@ SYNTAX, DETAILS, RULES, LIBRARY, README, CODE = "docs/syntax.md", "docs/details.
 GUIDE, TESTS, C = "docs/guide.md", "docs/tests.md", "docs/c.md"
 
 # What the docs next to this file say and the release does not have. After the next release: nothing
+# What the site says in another way than the files
+ON_THE_SITE = [
+    (README, r"\| Program \| Water, `--release` \|.*?without\n`--release`\.\n", "Compiling is quick: hello world takes 13 ms and makes a program of 157 KiB, and the compiler, about 18,000 lines of Water, compiles itself in 0.3 s\nwithout `--release`. How fast programs are is on the [first page](https://water-lang.org/#numbers), and the benchmarks will be published soon.\n"),
+]
 NOT_YET = [
     (LIBRARY, r"\n## JSON for structs: `@json`\n.*?(?=\n## |\Z)", ""),
     (LIBRARY, r"\n## Web backends: `std\.web`\n.*?(?=\n## |\Z)", ""),
@@ -163,7 +167,7 @@ def slug_of(title):  # as GitHub names a heading
 
 def read(path):
     text = (ROOT / path).read_text()
-    for file, old, new in NOT_YET:
+    for file, old, new in ON_THE_SITE + NOT_YET:
         if file == path:
             text, found = re.subn(old, new, text, count=1, flags=re.S)
             assert found, f"{path} has changed: {old}"
