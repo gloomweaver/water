@@ -1612,7 +1612,21 @@ void rt_show_ast(Ast *a) {
 
 // ---- compile-time programs: the compiler talks to them over stdin and the original stdout
 
-static void ct_start(void) { ct_fd = dup(1); dup2(2, 1); }
+// What is left of the environment while building, for this program and those it starts. The rest may be secret, such as the token of a
+// service, and a macro may come from somebody else.
+static const char *const HARMLESS[] = {"PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "TZ", "LANG", "LANGUAGE", "CC", "CPATH", "C_INCLUDE_PATH", "LIBRARY_PATH", "LD_LIBRARY_PATH",
+  "PKG_CONFIG_PATH", "SDKROOT", "DEVELOPER_DIR", "MACOSX_DEPLOYMENT_TARGET", 0};
+static void keep_little(void) {
+  char **to = environ;
+  for (char **v = environ; *v; v++) {
+    size_t n = strcspn(*v, "="); int keep = !strncmp(*v, "LC_", 3);
+    for (const char *const *k = HARMLESS; *k && !keep; k++) keep = strlen(*k) == n && !strncmp(*v, *k, n);
+    // The system shows other programs the bytes where they are, so these have to go, too.
+    if (keep) *to++ = *v; else for (volatile char *c = *v; *c; c++) *c = 0;
+  }
+  *to = 0;
+}
+static void ct_start(void) { keep_little(); ct_fd = dup(1); dup2(2, 1); }
 static void ct_send(void) {
   uint32_t n = sn; size_t k = 0;
   if (write(ct_fd, &n, 4) != 4) exit(1);
@@ -1804,6 +1818,7 @@ static char *lock_read(const char *rules, const char *rule) {
   free(folder); char *p = strdup(rule); if (!p) die_oom();
   return p;
 }
+// `/proc/self` is only this program. Those that it starts do not see theirs, because then they would see those of all others.
 static const char *const BASIC[] = {"/etc/localtime", "/usr/share/zoneinfo", "/usr/lib/locale", "/usr/share/locale", "/proc/self", "/sys/devices/system/cpu", 0};
 static const char *const DEVICES[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", 0};
 #ifdef __linux__
@@ -1854,7 +1869,8 @@ static void lock_files(const char *rules) {
     if (net || some_net || run || allows(rules, 'C')) lock_paths((const char *const[]){"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/etc/ld.so.cache", 0}, LL_READ | LL_EXEC);
     if (run) {
       lock_paths((const char *const[]){"/usr", "/bin", "/sbin", "/opt", "/nix", "/snap", 0}, LL_READ | LL_EXEC);
-      lock_paths((const char *const[]){"/etc", "/proc", "/sys", "/run", 0}, LL_READ);
+      lock_paths((const char *const[]){"/etc", "/sys", "/run", 0}, LL_READ);
+      lock_paths((const char *const[]){"/proc/cpuinfo", "/proc/filesystems", "/proc/loadavg", "/proc/meminfo", "/proc/stat", "/proc/sys", "/proc/uptime", "/proc/version", 0}, LL_READ);
       lock_path("/dev", LL_READ | LL_WRITE | LL_IOCTL);
       if (allows(rules, 'X')) lock_path("/", LL_EXEC);
       char *dirs = strdup(getenv("PATH") ? getenv("PATH") : ""), *save = 0; if (!dirs) die_oom();

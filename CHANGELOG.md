@@ -3,7 +3,9 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
-## Unreleased
+## 0.4.0
+
+**This version can stop programs that worked before:** integers no longer wrap around, and an error cannot be dropped any more.
 
 Water has a license now: MIT for the compiler and the tools, and MIT-0 for the runtime and the library, so programs built with Water need
 no notice. A program that uses `eval` also contains the packages in `licenses.txt`.
@@ -21,6 +23,8 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
   `bits & bits - 1`, which has to be `bits & bits -% 1`. Most programs are as fast as before, but one that does little except add can be slower:
   `bench/fib.water` takes about 60% longer.
 * `<<` and `>>` with a count below 0, or as large as the number of bits of the type, stop the program, too. They used to count modulo 64.
+* On Linux, programs that a program starts no longer see other processes in `/proc`, unless `main` takes `Fs` for all files. `ps` does
+  not work there any more.
 
 **New:**
 
@@ -29,6 +33,7 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
 * `Str` has `upper()`, for the letters A to Z.
 * `bytes.count` takes about a fifth fewer instructions.
 * `fs.entries`, `fs.list` and searching text for one letter need fewer steps.
+* Adding several pieces to a text at once, as in `out += "{path}:{line}\n"`, is quicker.
 * VS Code: "Water: Expand Macro" shows the code that a macro call stands for, with the macros in it expanded as well. Hovering over the call
   shows the start of it. Other editors can ask `water lsp` with `water/expandMacro`.
 * Debugging takes expressions of Water: conditions of breakpoints, Watch, hovering, log messages and the debug console in VS Code, and `water` and `water-when` in LLDB.
@@ -38,6 +43,7 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
 
 **Fixed:**
 
+* `with log: Log = ...` takes a struct that comes from a macro, or from an arm of `match`.
 * After a `{...}` over several lines in a text block, a block in a later `{...}` could be refused with "needs an indented block below it".
 * A block at the end of `Ast.group([...])` was taken for a value, so a macro could not put a function together from its parts.
 * With `--debug`, a breakpoint in the body of a loop could stop once before the loop.
@@ -48,6 +54,8 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
 
 **Safer:**
 
+* A macro and the programs that it starts no longer get the environment of the build, which may hold secrets such as `GITHUB_TOKEN`. Until now, a macro
+  with `Proc` could read it, also when an editor opened the project. They still get `PATH`, `HOME` and [a few more](docs/permissions.md#the-sandbox-while-building).
 * A limit for one file, such as `Fs.limit(read: "conf/app.conf")`, no longer opens the whole folder to C code and to programs that the program
   starts. If the file is replaced by a new one meanwhile, such a program cannot read it until it starts again.
   [docs/permissions.md](docs/permissions.md) says when it is still the folder.

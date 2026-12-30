@@ -34,7 +34,8 @@ not mean that somebody tried to break it.
 
 - **Building runs code.** Macros that compute and `comptime` run as separate native processes, also for `water check`, `water lint` and
   `water lsp`, so opening a file in an editor can run its macros. The language gives them only what `macros:` in `project.water` lists, the
-  operating system holds them to that, and a time limit stops them. All of this is young. `project.water` belongs to the project, so
+  operating system holds them to that, and a time limit stops them. They get a few harmless variables of your environment, such as `PATH`, and no
+  tokens. On macOS, a program that a macro starts can still ask the system for the environment of your other programs. All of this is young. `project.water` belongs to the project, so
   look at its `macros:` before you build something that you do not trust, or use a container or a virtual machine. The VS Code extension waits until
   you trust the folder. `water fmt` runs nothing. The C compiler, which reads headers and links programs, is not in a sandbox.
 - **`cap Ffi.Unsafe` is everything that the program has.** C code can read and write all memory, so it can use each capability that `main`
