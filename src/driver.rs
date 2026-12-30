@@ -281,6 +281,12 @@ pub fn compile(main: &Path, mode: Mode, release: bool, flags: &[String], limit: 
     r.map_err(|e| l.show(&e))
 }
 
+/// The text of a file as `water fmt` writes it.
+pub fn format(name: &str, text: &str) -> Result<String, String> {
+    let l = Loader { files: vec![Source { path: name.into(), text: text.into() }], ..Default::default() };
+    crate::fmt::format(text, 0).map_err(|e| l.show(&e))
+}
+
 /// FNV-1a.
 fn fnv(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)) }
 fn cache() -> Result<PathBuf, String> {

@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::time::Duration;
-use water::driver::{build, compile, Mode, LIMIT};
+use water::driver::{build, compile, format, Mode, LIMIT};
 
 const USAGE: &str = "usage: water <command> [options] file.water
 
@@ -11,6 +11,7 @@ const USAGE: &str = "usage: water <command> [options] file.water
   check file.water            report errors without building
   test file.water             run the file's tests
   ir file.water               print the QBE IR
+  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input
 
   --release, with build or check, rejects `dbg`.
   Before the file name:
@@ -21,6 +22,7 @@ fn fail(m: impl std::fmt::Display) -> ! { eprintln!("{m}"); exit(1) }
 
 fn main() {
     let mut a: Vec<String> = std::env::args().skip(1).collect();
+    if a.first().is_some_and(|c| c == "fmt") { return fmt(&a[1..]); }
     let release = a.first().is_some_and(|c| c == "build" || c == "check") && a.iter().position(|x| x == "--release").map(|i| a.remove(i)).is_some();
     // Options for the C compiler go before the file name, so that `run` can pass on everything after it.
     let mut flags = vec![];
@@ -51,6 +53,24 @@ fn main() {
             match st { Ok(s) => exit(s.code().unwrap_or(1)), Err(e) => fail(e) }
         }
     }
+}
+
+fn fmt(a: &[String]) {
+    let (check, files) = match a.split_first() { Some((f, rest)) if f == "--check" => (true, rest), _ => (false, a) };
+    if files.is_empty() || files.iter().any(|f| f.starts_with("--")) { fail(USAGE); }
+    let mut ok = true;
+    for f in files {
+        let old = if f == "-" { let mut s = String::new(); std::io::stdin().read_to_string(&mut s).map(|_| s) } else { std::fs::read_to_string(f) };
+        let new = old.map_err(|e| format!("{f}: {e}")).and_then(|old| format(f, &old).map(|new| (new != old, new)));
+        match new {
+            Err(e) => { eprintln!("{e}"); ok = false; }
+            Ok((changed, _)) if check => if changed { println!("{f}"); ok = false; },
+            Ok((_, new)) if f == "-" => print!("{new}"),
+            Ok((false, _)) => {}
+            Ok((_, new)) => if let Err(e) = std::fs::write(f, new) { eprintln!("{f}: {e}"); ok = false; },
+        }
+    }
+    if !ok { exit(1); }
 }
 
 /// Hidden command for tests/syntax/differential.py: sources in, one outcome per line out.

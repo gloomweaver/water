@@ -43,7 +43,7 @@ impl fmt::Display for Node {
     }
 }
 
-const OPS: &[&str] = &[
+pub const OPS: &[&str] = &[
     "<<=", ">>=", "..=", "->", "==", "!=", "<=", ">=", "<<", ">>", "..", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
     "+", "-", "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "~", ".", "?", "$", ":",
 ];
@@ -52,23 +52,32 @@ fn id_start(c: char) -> bool { c.is_ascii_alphabetic() || c == '_' }
 fn id_char(c: char) -> bool { c.is_ascii_alphanumeric() || c == '_' }
 fn bad_char(c: char) -> bool { matches!(c, '\0' | '\r' | '\u{feff}') }
 
-struct Reader { s: Vec<char>, i: usize, file: u32, line: u32, start: usize, indent: u32 }
+/// What the reader saw, in the order of the text, for the formatter. `Colon` opens a block.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Event { Atom(Kind, String), Open(Kind), Close(Kind), Comma, Colon, Comment(String), GroupStart, GroupEnd, BlockStart(u32), BlockEnd }
+
+struct Reader { s: Vec<char>, i: usize, file: u32, line: u32, start: usize, indent: u32, log: Option<Vec<(Pos, Event)>> }
 
 /// How a line group ended.
 #[derive(PartialEq)]
 enum End { Line, Closer }
 
-pub fn read(src: &str, file: u32) -> Res<Node> {
-    let mut r = Reader { s: src.chars().collect(), i: 0, file, line: 1, start: 0, indent: 0 };
+pub fn read(src: &str, file: u32) -> Res<Node> { read_log(src, file, None).map(|r| r.0) }
+/// The tree, and everything that the reader saw.
+pub fn read_events(src: &str, file: u32) -> Res<(Node, Vec<(Pos, Event)>)> { read_log(src, file, Some(vec![])).map(|(n, l)| (n, l.unwrap())) }
+#[allow(clippy::type_complexity)]
+fn read_log(src: &str, file: u32, log: Option<Vec<(Pos, Event)>>) -> Res<(Node, Option<Vec<(Pos, Event)>>)> {
+    let mut r = Reader { s: src.chars().collect(), i: 0, file, line: 1, start: 0, indent: 0, log };
     let top = Pos { file, line: 1, col: 1 };
-    if !r.next_line()? { return Ok(Node::tree(Kind::Top, top, vec![])); }
+    if !r.next_line()? { return Ok((Node::tree(Kind::Top, top, vec![]), r.log)); }
     if r.indent != 1 { return err("R006", r.pos(), "the first line must not be indented"); }
     let kids = r.lines(1, &[], false)?;
-    Ok(Node::tree(Kind::Top, top, kids))
+    Ok((Node::tree(Kind::Top, top, kids), r.log))
 }
 
 impl Reader {
     fn pos(&self) -> Pos { Pos { file: self.file, line: self.line, col: (self.i - self.start) as u32 + 1 } }
+    fn saw(&mut self, pos: Pos, e: impl FnOnce() -> Event) { if let Some(l) = &mut self.log { l.push((pos, e())); } }
     /// Character at offset k. '\u{1}' stands for end of input; it is never valid source.
     fn at(&self, k: usize) -> char { self.s.get(self.i + k).copied().unwrap_or('\u{1}') }
     fn eof(&self) -> bool { self.i >= self.s.len() }
@@ -78,10 +87,13 @@ impl Reader {
     fn skip_space(&mut self) -> Res<()> {
         while matches!(self.at(0), ' ' | '\t') { self.i += 1; }
         if self.at(0) == '#' && !id_start(self.at(1)) {
+            let (pos, b) = (self.pos(), self.i);
             while !self.eol() {
                 if bad_char(self.at(0)) { return err("R001", self.pos(), "character not allowed in a comment"); }
                 self.i += 1;
             }
+            let t = if self.log.is_some() { self.s[b..self.i].iter().collect() } else { String::new() };
+            self.saw(pos, || Event::Comment(t));
         }
         Ok(())
     }
@@ -108,6 +120,13 @@ impl Reader {
     }
 
     fn lines(&mut self, col: u32, outer: &[u32], inside: bool) -> Res<Vec<Node>> {
+        let start = self.pos();
+        self.saw(start, || Event::BlockStart(col));
+        let out = self.line_groups(col, outer, inside)?;
+        self.saw(start, || Event::BlockEnd);
+        Ok(out)
+    }
+    fn line_groups(&mut self, col: u32, outer: &[u32], inside: bool) -> Res<Vec<Node>> {
         let mut out = vec![];
         let mut open = outer.to_vec();
         open.push(col);
@@ -115,6 +134,7 @@ impl Reader {
             let (g, end) = self.line_group(col, &open, inside)?;
             out.push(g);
             if end == End::Closer || self.eof() { return Ok(out); }
+            if inside && matches!(self.at(0), ')' | ']' | '}') { return Ok(out); }
             if self.indent < col {
                 if !inside && !outer.contains(&self.indent) {
                     return err("R007", self.pos(), "this indentation matches no open block");
@@ -127,11 +147,13 @@ impl Reader {
 
     fn line_group(&mut self, col: u32, open: &[u32], inside: bool) -> Res<(Node, End)> {
         let (pos, base) = (self.pos(), self.indent);
+        self.saw(pos, || Event::GroupStart);
         let mut nodes = vec![];
         let end = loop {
             self.skip_space()?;
             if self.eol() {
                 if !self.next_line()? || self.indent <= col { break End::Line; }
+                if inside && matches!(self.at(0), ')' | ']' | '}') { break End::Closer; }
                 if !OPS.iter().any(|o| self.starts(o)) {
                     return err("R006", self.pos(), "unexpected indent; a continuation line starts with an operator");
                 }
@@ -142,6 +164,7 @@ impl Reader {
                 break if inside && matches!(self.at(0), ')' | ']' | '}') { End::Closer } else { End::Line };
             }
         };
+        self.saw(pos, || Event::GroupEnd);
         Ok((Node::tree(Kind::Group, pos, nodes), end))
     }
 
@@ -167,9 +190,12 @@ impl Reader {
                 };
                 self.i += op.len();
                 if *op == ":" {
+                    let k = self.log.as_ref().map_or(0, |l| l.len());
                     self.skip_space()?;
                     if self.eol() {
-                        if !self.next_line()? || self.indent <= base {
+                        // Before a comment on the same line
+                        if let Some(l) = &mut self.log { l.insert(k, (pos, Event::Colon)); }
+                        if !self.next_line()? || self.indent <= base || inside && matches!(self.at(0), ')' | ']' | '}') {
                             return err("R008", pos, "`:` at the end of a line needs an indented block below it");
                         }
                         let kids = self.lines(self.indent, open, inside)?;
@@ -180,6 +206,7 @@ impl Reader {
                 Node::atom(Kind::Op, pos, op)
             }
         };
+        if node.is_atom() { self.saw(pos, || Event::Atom(node.kind, node.text.clone())); }
         nodes.push(node);
         Ok(false)
     }
@@ -191,12 +218,16 @@ impl Reader {
             "`<` after a name opens type arguments, which must close on this line; for a comparison, put spaces around `<`"
         } else { "this bracket is never closed" });
         self.i += 1;
+        self.saw(pos, || Event::Open(kind));
         let (mut groups, mut nodes, mut gpos, mut base, mut ended) = (vec![], vec![], pos, 0, false);
         loop {
             self.skip_space()?;
             if self.eol() && (angle || !self.next_line()?) { return unclosed(); }
             let c = self.at(0);
             if c == closer {
+                let at = self.pos();
+                if !nodes.is_empty() { self.saw(at, || Event::GroupEnd); }
+                self.saw(at, || Event::Close(kind));
                 self.i += 1;
                 if !nodes.is_empty() { groups.push(Node::tree(Kind::Group, gpos, nodes)); }
                 return Ok(Node::tree(kind, pos, groups));
@@ -204,6 +235,9 @@ impl Reader {
             if c == ',' {
                 if nodes.is_empty() { return err("R012", self.pos(), "nothing before this comma"); }
                 groups.push(Node::tree(Kind::Group, gpos, std::mem::take(&mut nodes)));
+                let at = self.pos();
+                self.saw(at, || Event::GroupEnd);
+                self.saw(at, || Event::Comma);
                 ended = false;
                 self.i += 1;
                 continue;
@@ -212,7 +246,7 @@ impl Reader {
                 return if angle { unclosed() } else { err("R010", self.pos(), format!("expected `{closer}`, found `{c}`")) };
             }
             if ended { return err("R013", self.pos(), "after a block inside brackets, only `,` or the closing bracket may follow"); }
-            if nodes.is_empty() { gpos = self.pos(); base = self.indent; }
+            if nodes.is_empty() { gpos = self.pos(); base = self.indent; self.saw(gpos, || Event::GroupStart); }
             if angle && c == ':' {
                 let (i, col) = (self.i, self.start);
                 self.i += 1;

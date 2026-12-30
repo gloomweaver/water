@@ -75,6 +75,7 @@ class Reader:
             g, end = self.line_group(col, outer, inside)
             out.append(g)
             if end == "closer" or not self.ch(): return out
+            if inside and self.ch() in ")]}": return out
             if self.indent < col:
                 if not inside and self.indent not in outer: raise Err("R007", self.pos())
                 return out
@@ -87,6 +88,7 @@ class Reader:
             if self.at_eol():
                 if not self.next_line(): return N("group", pos, kids=nodes), "eof"
                 if self.indent <= col: return N("group", pos, kids=nodes), "line"
+                if inside and self.ch() in ")]}": return N("group", pos, kids=nodes), "closer"
                 if not self.op_here(): raise Err("R006", self.pos())
             if inside and self.ch() in ")]}": return N("group", pos, kids=nodes), "closer"
             if self.ch() == ",": raise Err("R011", self.pos())
@@ -121,7 +123,7 @@ class Reader:
         if o == ":":
             self.inline_space()
             if self.at_eol():
-                if not self.next_line() or self.indent <= base: raise Err("R008", pos)
+                if not self.next_line() or self.indent <= base or inside and self.s[self.i] in ")]}": raise Err("R008", pos)
                 nodes.append(N("block", pos, kids=self.lines(self.indent, outer, inside)))
                 return True
         nodes.append(N("op", pos, o))

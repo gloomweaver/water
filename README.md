@@ -16,6 +16,7 @@ Building programs needs `qbe` and a C compiler on the PATH. Developed on Ubuntu 
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
+| `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 
 `--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The
 default is 10 seconds.
@@ -43,6 +44,8 @@ bundles and auto-threading, tasks with
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps.
 - Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
+- `water fmt` rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
+  blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
   a text without building or copying anything, but the text must be in memory as a whole.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the

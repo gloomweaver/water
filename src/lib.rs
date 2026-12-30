@@ -2,6 +2,7 @@
 pub mod ast;
 pub mod cimport;
 pub mod driver;
+pub mod fmt;
 pub mod gen;
 pub mod parser;
 pub mod reader;

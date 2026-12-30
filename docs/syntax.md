@@ -89,7 +89,7 @@ let total = subtotal
 ```
 
 
-* **Blocks inside brackets:** The same `:` rule applies inside `( )`, `[ ]`, and `{ }`, allowing function literals as arguments. The `Block` ends at a line indented less than its column or at the closing bracket. After the `Block`, only `,` or the closing bracket may follow (`R013`):
+* **Blocks inside brackets:** The same `:` rule applies inside `( )`, `[ ]`, and `{ }`, allowing function literals as arguments. The `Block` ends at a line indented less than its column or at the closing bracket, wherever that stands. After the `Block`, only `,` or the closing bracket may follow (`R013`). A `Block` cannot be empty, so the closing bracket cannot come first (`R008`):
 ```water
 xs.each(fn(x: Int):
   dbg(x)
