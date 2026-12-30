@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tools and debugging - Water</title><meta name="description" content="commands, options, VS Code and LLDB"><style>
+:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}
+</style></head><body>
+<nav><a href="/">Water</a> / <a href="./">docs</a></nav>
+<h1>Tools and debugging</h1>
+<nav aria-label="On this page"><ul><li><a href="#building-and-options">Building and options</a></li><li><a href="#water-for-vs-code">Water for VS Code</a></li></ul></nav>
+<main>
+<h2 id="building-and-options"><a href="#building-and-options">Building and options</a></h2><p><code>bootstrap.sh</code> downloads the compiler of the last release and compares it with the checksum at the top of the script. That one builds
+the current compiler, which then builds itself, so the result does not depend on how the release makes code. Rust is only needed after a change to
+<code>backend/</code>, the one part that is not written in Water: the release brings what is made from it.</p>
+<p>On GitHub, the result builds the compiler once more. Both have to be the same file, byte for byte, and pass all tests. A release needs that too.</p>
+<p>The first compiler was written in Rust, and is only in the history now (tag <code>rust-compiler</code>).</p>
+<p>Building programs needs a C compiler, <code>clang</code> on the PATH for LLVM, and <code>qbe</code> for QBE.</p>
+<h3 id="releases"><a href="#releases">Releases</a></h3><ul>
+<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.3.0/CHANGELOG.md">CHANGELOG.md</a> says how. A new patch version only fixes things.</li>
+<li>The version is in <code>compiler/main.water</code>. A tag with the same version, such as <code>v0.1.0</code>, starts <code>.github/workflows/release.yml</code>. It builds and tests on
+every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. <code>editors/vscode/package.json</code> has the same version.</li>
+<li>After a release, its version and the checksums of its archives go to the top of <code>bootstrap.sh</code>. <strong>Until then, <code>compiler/</code> cannot use anything new in the language.</strong> A new feature
+is released first, and the compiler uses it afterwards.</li>
+</ul>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Does</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>water init folder</code></td>
+<td>start a project with a <code>project.water</code>, a <code>main.water</code> and a <code>.gitignore</code>; <code>.</code> is the current folder. It never changes a file that is there</td>
+</tr>
+<tr>
+<td><code>water build file.water [-o out]</code></td>
+<td>compile to a native program; <code>--release</code> uses LLVM and rejects <code>dbg</code>. <code>--debug</code> is for a debugger, see below. <code>--test</code> makes a program that runs the file&#39;s tests</td>
+</tr>
+<tr>
+<td><code>water run file.water [args...]</code></td>
+<td>compile and run</td>
+</tr>
+<tr>
+<td><code>water check file.water</code></td>
+<td>report errors only</td>
+</tr>
+<tr>
+<td><code>water test file.water [name...]</code></td>
+<td>run the file&#39;s tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. <code>--live</code> also runs tests that take capabilities</td>
+</tr>
+<tr>
+<td><code>water fmt [--check] file.water...</code></td>
+<td>format files, or name those that are not formatted</td>
+</tr>
+<tr>
+<td><code>water lint file.water...</code></td>
+<td>report every error instead of the first, and warnings: unused variables and imports, a <code>var</code> that never changes, code that never runs</td>
+</tr>
+<tr>
+<td><code>--bin NAME</code></td>
+<td>with <code>build</code>, <code>run</code>, <code>check</code>, <code>test</code> and <code>ir</code>: take another program of the project, from <code>bins</code> in <a href="permissions#projectwater"><code>project.water</code></a></td>
+</tr>
+<tr>
+<td><code>water lsp</code></td>
+<td>answer the questions of an editor, over standard input and output</td>
+</tr>
+<tr>
+<td><code>water lldb</code></td>
+<td>print where the script is with which LLDB shows Water values</td>
+</tr>
+</tbody></table>
+<p><code>water build --debug</code> needs <code>clang</code>. It optimizes nothing and describes the program in DWARF, so that <code>lldb</code> knows lines, functions and variables. On
+macOS that part goes into a folder <code>NAME.dSYM</code> next to the program. The <a href="tools#debugging">extension for VS Code</a> does all of this by itself. In a terminal:</p>
+<pre><code>water build --debug app.water -o app
+lldb -o &quot;command script import $(water lldb)&quot; ./app
+(lldb) breakpoint set -f app.water -l 12
+(lldb) run
+(lldb) frame variable
+</code></pre>
+<p>The script makes <code>names</code> read <code>[&quot;one&quot;, &quot;two&quot;]</code> in place of an address, a length and a capacity. A line <code>command script import</code> with the path that
+<code>water lldb</code> prints loads it every time, if it is in <code>~/.lldbinit</code>. <code>breakpoint set --name rt_fail</code> stops at every panic. The lockdown stays on, and does not disturb a debugger. </p>
+<p><code>--backend=cranelift</code>, <code>--backend=llvm</code> or <code>--backend=qbe</code>, before the file name, chooses what makes the machine code; <code>WATER_BACKEND</code> does the same for all
+commands. Cranelift is the default except for <code>build --release</code>, because it is the quickest at building. LLVM makes the fastest programs
+and is the default for <code>build --release</code>. It optimizes the C runtime together with the program. If there is no <code>clang</code>,
+<code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.3.0/docs/ir.md">ir.md</a>, and the
+test suite, which needs all of them, runs every program with each.</p>
+<p><code>--macro-timeout=SECONDS</code>, before the file name, changes how long one macro call or one piece of <code>comptime</code> code may run. The
+default is 10 seconds.</p>
+<p>Options for C libraries go before the file: <code>water run -lsqlite3 examples/sqlite.water</code> (also <code>-L</code> and <code>-I</code>; that example
+needs the SQLite headers, <code>libsqlite3-dev</code> on Ubuntu).</p>
+<h2 id="water-for-vs-code"><a href="#water-for-vs-code">Water for VS Code</a></h2><p>Everything except the colors comes from the compiler itself, which the extension starts as <code>water lsp</code>.</p>
+<ul>
+<li>Errors and warnings while you type, with repairs for some of them</li>
+<li>Go to definition, also into the standard library; references and rename</li>
+<li>The type of every variable that does not say it, and the capabilities that a call gets by itself: <code>total(items, log)</code></li>
+<li>Hover, completion, the parameters of a call, the outline</li>
+<li><code>water fmt</code> as the formatter</li>
+<li>Debugging: breakpoints, steps, and values as Water writes them</li>
+<li>Syntax highlighting</li>
+</ul>
+<h3 id="install"><a href="#install">Install</a></h3><ol>
+<li><a href="start">Install Water</a>, 0.3.0 or newer.</li>
+<li>Download <a href="https://github.com/gloomweaver/water/releases/latest/download/water.vsix">water.vsix</a> from the latest release.</li>
+<li><code>code --install-extension water.vsix</code>, or &quot;Extensions: Install from VSIX...&quot; in the command palette (⇧⌘P or Ctrl+Shift+P).</li>
+</ol>
+<p>If VS Code does not find <code>water</code>, put its path into the setting <code>water.path</code>. The extension is not in the marketplace, so it does not
+update by itself.</p>
+<p>To build it instead, with Node.js 22 or newer: <code>cd editors/vscode &amp;&amp; npm ci &amp;&amp; npm run package</code>.</p>
+<h3 id="debugging"><a href="#debugging">Debugging</a></h3><p>Click left of a line number for a breakpoint, and press F5. Above <code>main</code> and each test there are also &quot;Run&quot; and &quot;Debug&quot;. No <code>launch.json</code> is needed.</p>
+<p>It needs <code>clang</code> and <code>lldb-dap</code>, both from LLVM:</p>
+<ul>
+<li><strong>macOS:</strong> <code>xcode-select --install</code> has both.</li>
+<li><strong>Ubuntu, Debian:</strong> <code>sudo apt install clang lldb</code>. The setting <code>water.lldbDap</code> takes a path, if yours has an unusual name.</li>
+</ul>
+<p>The program stops where it panics, or where a test fails, and says why at that line. A restart builds the program again. For arguments, or to attach to a program that runs, add a <code>launch.json</code>:</p>
+<pre><code class="language-json">{
+  &quot;version&quot;: &quot;0.2.0&quot;,
+  &quot;configurations&quot;: [
+    { &quot;type&quot;: &quot;water&quot;, &quot;request&quot;: &quot;launch&quot;, &quot;name&quot;: &quot;Import&quot;, &quot;program&quot;: &quot;${workspaceFolder}/main.water&quot;, &quot;args&quot;: [&quot;data.csv&quot;] },
+    { &quot;type&quot;: &quot;water&quot;, &quot;request&quot;: &quot;attach&quot;, &quot;name&quot;: &quot;Attach&quot;, &quot;pid&quot;: &quot;${command:pickProcess}&quot; }
+  ]
+}
+</code></pre>
+<ul>
+<li>A program that reads what you type needs <code>&quot;runInTerminal&quot;: true</code>.</li>
+<li>To attach, build with <code>water build --debug</code>. Other programs have no lines and no variables.</li>
+<li>Ubuntu lets a debugger attach only to programs that it started itself. <code>sudo sysctl kernel.yama.ptrace_scope=0</code> changes that until the next start.</li>
+<li>Conditions of breakpoints and the debug console read C expressions, not Water.</li>
+</ul>
+<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.3.0/SECURITY.md">SECURITY.md</a>). So the extension starts the compiler only in folders
+that you trust. In others there is only highlighting.</p>
+<h3 id="other-editors"><a href="#other-editors">Other editors</a></h3><p>Any editor with support for language servers can run <code>water lsp</code>, which speaks over standard input and output.</p>
+</main>
+<nav><p>before: <a href="library">The library</a> · next: <a href="status">What works, and what does not</a></p></nav>
+<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+</body></html>

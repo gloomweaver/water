@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>From text to a tree - Water</title><meta name="description" content="lines, blocks, names, numbers and text, for whoever writes macros or tools"><style>
+:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}
+</style></head><body>
+<nav><a href="/">Water</a> / <a href="./">docs</a></nav>
+<h1>From text to a tree</h1>
+<nav aria-label="On this page"><ul><li><a href="#nodes">Nodes</a></li><li><a href="#source-text">Source Text</a></li><li><a href="#comments-and-directives">Comments and Directives</a></li><li><a href="#atoms">Atoms</a></li><li><a href="#brackets">Brackets</a></li><li><a href="#lines-blocks-and-continuation">Lines, Blocks, and Continuation</a></li><li><a href="#text-with-values-inside">Text with Values Inside</a></li><li><a href="#round-trip-guarantee">Round-Trip Guarantee</a></li><li><a href="#reader-errors">Reader Errors</a></li><li><a href="#grammar-errors">Grammar Errors</a></li></ul></nav>
+<main>
+<h2 id="nodes"><a href="#nodes">Nodes</a></h2><table>
+<thead>
+<tr>
+<th>Node</th>
+<th>Contents</th>
+<th>Written in tests as</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><strong>Atom</strong></td>
+<td>One identifier, literal, operator, or directive</td>
+<td>its source text</td>
+</tr>
+<tr>
+<td><strong>Group</strong></td>
+<td>One or more nodes; a <code>Block</code> may only come last</td>
+<td><code>(group n ...)</code></td>
+</tr>
+<tr>
+<td><strong>Brackets</strong></td>
+<td>Zero or more <code>Group</code>s, plus delimiter kind</td>
+<td><code>(parens g ...)</code>, <code>(brackets g ...)</code>, <code>(braces g ...)</code>, <code>(angles g ...)</code>, <code>(text g ...)</code></td>
+</tr>
+<tr>
+<td><strong>Block</strong></td>
+<td>One or more <code>Group</code>s</td>
+<td><code>(block g ...)</code></td>
+</tr>
+</tbody></table>
+<p>A file is a sequence of <code>Group</code>s, written <code>(top g ...)</code>.
+Every node carries its source position. Comments, blank lines, and spacing are not in the tree.</p>
+<h2 id="source-text"><a href="#source-text">Source Text</a></h2><ul>
+<li>Source is UTF-8. NUL (<code>\0</code>) and a UTF-8 BOM are errors (<code>R001</code>).</li>
+<li>Lines end in LF or CRLF. A bare CR is an error (<code>R001</code>).</li>
+<li>Indentation uses spaces only. A tab in the leading indentation of a line containing a token is an error (<code>R002</code>). Any other tab is plain whitespace.</li>
+<li>Outside strings, character literals, and comments, only printable ASCII (plus whitespace) is allowed (<code>R001</code>).</li>
+</ul>
+<h2 id="comments-and-directives"><a href="#comments-and-directives">Comments and Directives</a></h2><p><code>#</code> starts a comment running to the end of the line, unless the immediately following character is an ASCII letter or <code>_</code>. In that case <code>#name</code> is a single directive atom, as in <code>#import &quot;sqlite3.h&quot;</code>.</p>
+<p>Comments therefore require a space or punctuation after <code>#</code> (<code># like this</code>, <code>#!</code>, <code>##</code>, <code>#---</code>, or <code>#</code> at end of line). A mistaken <code>#like this</code> is never silently dropped; it reaches the core grammar, which rejects unknown directives.</p>
+<h2 id="atoms"><a href="#atoms">Atoms</a></h2><ul>
+<li><strong>Identifiers:</strong> <code>[A-Za-z_][A-Za-z0-9_]*</code>. The reader treats all identifiers identically.</li>
+<li><strong>Integers:</strong> Decimal, <code>0x</code>, <code>0o</code>, or <code>0b</code>. <code>_</code> may separate digits, but may not appear first, last, twice in a row, or immediately after a base prefix. A multi-digit decimal integer may not start with <code>0</code> (<code>0</code> is valid; <code>00</code> and <code>01</code> are <code>R005</code>).</li>
+<li><strong>Floats:</strong> Require a digit on both sides of <code>.</code> (<code>1.5</code>, <code>1e9</code>, <code>2.5e-3</code>). <code>1..5</code> is a range and <code>1.max</code> is a member access.</li>
+<li><strong>Malformed numbers:</strong> A number touching a letter or containing invalid digits is <code>R005</code> (<code>12ab</code>, <code>0x</code>, <code>0b12</code>, <code>1__0</code>, <code>1e</code>). There are no signed literals; <code>-1</code> is two atoms.</li>
+<li><strong>Strings:</strong> <code>&quot;...&quot;</code> on a single line, possibly with holes (<a href="reader">From text to a tree</a>). Escapes: <code>\n</code>, <code>\r</code>, <code>\t</code>, <code>\0</code>, <code>\\</code>, <code>\&quot;</code>, <code>\&#39;</code>, <code>\xNN</code> (<code>00</code>–<code>7F</code>), and <code>\u{...}</code> (1–6 hex digits, valid Unicode scalar value). Invalid escape is <code>R004</code>; reaching end of line is <code>R003</code>. <code>&quot;&quot;&quot;</code> is reserved (<code>R015</code>).</li>
+<li><strong>Characters:</strong> <code>&#39;a&#39;</code> with the same escapes and no holes (<code>&#39;{&#39;</code> is a brace); must hold exactly one Unicode scalar value (<code>R014</code> otherwise).</li>
+<li><strong>Operators:</strong> Fixed table, longest match (except <code>&gt;</code> inside angle brackets; see 1.5):</li>
+</ul>
+<pre><code class="language-text">&lt;&lt;=  &gt;&gt;=  ..=
+-&gt;   =&gt;   ==   !=   &lt;=   &gt;=   &lt;&lt;   &gt;&gt;   ??   ..   +=   -=   *=   /=   %=   &amp;=   |=   ^=
++    -    *    /    %    =    &lt;    &gt;    !    &amp;    |    ^    ~    .    ?    $    :    @
+
+</code></pre>
+<ul>
+<li><strong>Reserved tokens:</strong> <code>;</code>, <code>`</code>, <code>\</code>, and <code>&quot;&quot;&quot;</code> are errors (<code>R015</code>).</li>
+</ul>
+<h2 id="brackets"><a href="#brackets">Brackets</a></h2><p><code>( )</code>, <code>[ ]</code>, and <code>{ }</code> hold <code>Group</code>s separated by commas. One trailing comma is allowed. An empty <code>Group</code>, such as <code>(a,,b)</code> or <code>(,)</code>, is an error (<code>R012</code>).</p>
+<p>Newlines and indentation inside these brackets are whitespace, except where a <code>Block</code> opens (<a href="reader">From text to a tree</a>).
+An unclosed bracket is reported at its opener (<code>R009</code>). A mismatched closer is reported at the closer (<code>R010</code>). A comma not directly inside brackets is an error (<code>R011</code>).</p>
+<p><strong>Angle brackets:</strong> <code>&lt;</code> opens an <code>(angles ...)</code> bracket when both hold:</p>
+<ol>
+<li>It immediately follows an identifier (no whitespace), and</li>
+<li>It is immediately followed by an ASCII letter, <code>_</code>, <code>(</code>, <code>[</code>, or <code>$</code>.</li>
+</ol>
+<p>Otherwise <code>&lt;</code> is an operator atom. Thus <code>Map&lt;Str, Int&gt;</code> and <code>Array&lt;u8, 16&gt;</code> are bracket nodes, while <code>a &lt; b</code> and <code>a&lt;3</code> are comparisons. (Because digits do not trigger <code>&lt;</code>, a type-level integer argument cannot be the <em>first</em> argument in <code>&lt;...&gt;</code>; e.g. <code>Array&lt;u8, 16&gt;</code> is valid, whereas <code>Vec&lt;4&gt;</code> is not.)</p>
+<p>Directly inside angle brackets, <code>&gt;</code> always closes one angle bracket—overriding longest-match for <code>&gt;&gt;</code> and <code>&gt;&gt;=</code>—so <code>List&lt;List&lt;Int&gt;&gt;</code> works. Angle brackets must close on the same line they open (<code>R009</code> otherwise). <code>if a&lt;b:</code> therefore fails with <code>R009</code> at <code>&lt;</code>, with a diagnostic suggesting spaces around <code>&lt;</code>.</p>
+<h2 id="lines-blocks-and-continuation"><a href="#lines-blocks-and-continuation">Lines, Blocks, and Continuation</a></h2><p>The indentation of a <code>Group</code> is the column of the first token on the line where that <code>Group</code> starts.</p>
+<ul>
+<li><strong>Lines:</strong> Outside brackets, each line starts a <code>Group</code>. All <code>Group</code>s in a <code>Block</code> start in the same column. Top-level <code>Group</code>s start in column 1.</li>
+<li><strong>Blocks:</strong> A <code>:</code> that is the last token on its line opens a <code>Block</code>. The next non-blank line must be indented deeper than the <code>Group</code> holding the <code>:</code> (<code>R008</code> otherwise), and establishes the column for that <code>Block</code>. A <code>:</code> anywhere else is an ordinary operator atom; there are no one-line blocks. The <code>Block</code> ends at the first line indented less than its column; that line must align with an enclosing <code>Block</code> (<code>R007</code> otherwise).</li>
+<li><strong>Continuation:</strong> A line indented deeper than the preceding <code>Group</code>, when no <code>Block</code> was opened, continues that <code>Group</code> if its first token is an operator atom. Otherwise, and for <code>@</code>, it is an error (<code>R006</code>). If a continued <code>Group</code> ends with <code>:</code>, the resulting <code>Block</code> only needs to be indented deeper than the <code>Group</code>&#39;s starting line:</li>
+</ul>
+<pre><code class="language-water">let total = subtotal
+    + tax
+    - discount
+
+</code></pre>
+<ul>
+<li><strong>Blocks inside brackets:</strong> The same <code>:</code> rule applies inside <code>( )</code>, <code>[ ]</code>, and <code>{ }</code>, allowing function literals as arguments. The <code>Block</code> ends at a line indented less than its column or at the closing bracket, wherever that stands. After the <code>Block</code>, only <code>,</code> or the closing bracket may follow (<code>R013</code>). A <code>Block</code> cannot be empty, so the closing bracket cannot come first (<code>R008</code>):</li>
+</ul>
+<pre><code class="language-water">xs.each(fn(x: Int):
+  dbg(x)
+)
+
+</code></pre>
+<h2 id="text-with-values-inside"><a href="#text-with-values-inside">Text with Values Inside</a></h2><p><code>{</code> in a string opens a <strong>hole</strong>, which holds one expression and ends at its <code>}</code>:</p>
+<pre><code class="language-water">&quot;  {dst} = add {left}, {self.name(right)}&quot;
+
+</code></pre>
+<ul>
+<li><strong>Escape:</strong> <code>{{</code> and <code>}}</code> stand for <code>{</code> and <code>}</code>, everywhere text can have holes. A lone <code>}</code>, an empty <code>{}</code> and a hole with a comma are errors (<code>R016</code>), so a forgotten escape never changes a program silently.</li>
+<li><strong>Inside a hole</strong> the reader reads ordinary code, so quotes need no escape: <code>&quot;{names.join(&quot;, &quot;)}&quot;</code>. In a string, a hole and every bracket in it close on the same line (<code>R009</code>).</li>
+<li><strong>Tree:</strong> Text with holes is a <code>Brackets</code> node of the kind <code>text</code>. Each of its <code>Group</code>s holds one string or one <code>{ }</code>: <code>&quot;a {b}&quot;</code> is <code>(text (group &quot;a &quot;) (group (braces (group b))))</code>. A string without holes is an <code>Atom</code>.</li>
+</ul>
+<p><strong>Raw text</strong> follows a name. <code>!:</code> at the end of a line opens a block of it, which ends at the first line that is not indented deeper than the <code>Group</code> around, like other <code>Block</code>s. A quote directly after a name opens a short form that ends at the next <code>&quot;</code> outside a hole:</p>
+<pre><code class="language-water">let page = html!:
+  &lt;h1&gt;{title}&lt;/h1&gt;
+  &lt;ul&gt;
+    {for item in items:
+      html!:
+        &lt;li class=&quot;{item.kind}&quot;&gt;{item.name}&lt;/li&gt;
+    }
+  &lt;/ul&gt;
+
+let rows = db.query(sql&quot;select * from users where id = {id}&quot;)
+
+</code></pre>
+<ul>
+<li><strong>Raw means raw:</strong> Backslashes, quotes and <code>#</code> are plain text. Only <code>{</code>, <code>{{</code>, <code>}</code> and <code>}}</code> are special.</li>
+<li><strong>Indentation:</strong> The smallest indentation of the block&#39;s text lines is removed from each line; lines that begin inside a hole do not count. Blank lines stay as empty lines, except at the end. Every line ends with <code>\n</code>.</li>
+<li><strong>Holes</strong> in a raw block may span lines and hold <code>Block</code>s, so <code>if</code> and <code>for</code> fit, and so does another raw block.</li>
+<li><strong>Tree:</strong> The same <code>text</code> node, after the name: <code>(group let page = html (text ...))</code>. Each line starts a new string, so every string has an exact source position. The short form is always a <code>text</code> node, even without holes, which keeps text and code apart: a <code>sql</code> macro can pass every hole as a parameter.</li>
+</ul>
+<h2 id="round-trip-guarantee"><a href="#round-trip-guarantee">Round-Trip Guarantee</a></h2><p>Printing a reader tree and reading it back produces an identical tree. To preserve this invariant, the printer emits whitespace around operator <code>&lt;</code> and no whitespace between an identifier and <code>(angles ...)</code>, separates <code>#</code> comments from directives, writes <code>! :</code> when a <code>Block</code> follows the operator <code>!</code>, and puts the closing bracket on a line of its own after a raw block. The test runner verifies round-tripping on every passing reader test.</p>
+<h2 id="reader-errors"><a href="#reader-errors">Reader Errors</a></h2><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>R001</code></td>
+<td>Character not allowed here</td>
+</tr>
+<tr>
+<td><code>R002</code></td>
+<td>Tab in leading indentation</td>
+</tr>
+<tr>
+<td><code>R003</code></td>
+<td>Unterminated string or character literal</td>
+</tr>
+<tr>
+<td><code>R004</code></td>
+<td>Invalid escape sequence</td>
+</tr>
+<tr>
+<td><code>R005</code></td>
+<td>Malformed number</td>
+</tr>
+<tr>
+<td><code>R006</code></td>
+<td>Unexpected indent</td>
+</tr>
+<tr>
+<td><code>R007</code></td>
+<td>Dedent does not match any open block</td>
+</tr>
+<tr>
+<td><code>R008</code></td>
+<td><code>:</code> or <code>!:</code> at end of line without an indented body</td>
+</tr>
+<tr>
+<td><code>R009</code></td>
+<td>Unclosed bracket</td>
+</tr>
+<tr>
+<td><code>R010</code></td>
+<td>Unmatched closing bracket</td>
+</tr>
+<tr>
+<td><code>R011</code></td>
+<td>Comma outside brackets</td>
+</tr>
+<tr>
+<td><code>R012</code></td>
+<td>Empty item between commas</td>
+</tr>
+<tr>
+<td><code>R013</code></td>
+<td>Unexpected token following a block inside brackets</td>
+</tr>
+<tr>
+<td><code>R014</code></td>
+<td>Character literal does not hold exactly one character</td>
+</tr>
+<tr>
+<td><code>R015</code></td>
+<td>Reserved token</td>
+</tr>
+<tr>
+<td><code>R016</code></td>
+<td>A hole in a text is empty, holds more than one expression, or is not open</td>
+</tr>
+</tbody></table>
+<p>The reader stops at the first error. Positions are 1-based <code>line:column</code>, with columns counted in Unicode scalar values.</p>
+<h2 id="grammar-errors"><a href="#grammar-errors">Grammar Errors</a></h2><table>
+<thead>
+<tr>
+<th>Code</th>
+<th>Meaning</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>G001</code></td>
+<td>Expected a top-level item</td>
+</tr>
+<tr>
+<td><code>G002</code></td>
+<td>Expected an expression</td>
+</tr>
+<tr>
+<td><code>G003</code></td>
+<td>Expected a type</td>
+</tr>
+<tr>
+<td><code>G004</code></td>
+<td>Expected a pattern or match arm</td>
+</tr>
+<tr>
+<td><code>G005</code></td>
+<td>Unexpected token after a complete construct</td>
+</tr>
+<tr>
+<td><code>G006</code></td>
+<td>Expected an indented block</td>
+</tr>
+<tr>
+<td><code>G007</code></td>
+<td>Malformed parameter, field, or argument</td>
+</tr>
+<tr>
+<td><code>G008</code></td>
+<td><code>else</code> without a matching <code>if</code></td>
+</tr>
+<tr>
+<td><code>G009</code></td>
+<td><code>$</code> outside <code>quote:</code></td>
+</tr>
+<tr>
+<td><code>G010</code></td>
+<td>Operator cannot be chained</td>
+</tr>
+<tr>
+<td><code>G011</code></td>
+<td>Reserved word used as a name</td>
+</tr>
+<tr>
+<td><code>G012</code></td>
+<td>Expected a name</td>
+</tr>
+<tr>
+<td><code>G013</code></td>
+<td>Left side cannot be assigned to</td>
+</tr>
+<tr>
+<td><code>G014</code></td>
+<td><code>&amp;x.f()</code>, the old form of <code>x.f!()</code></td>
+</tr>
+<tr>
+<td><code>G015</code></td>
+<td>A limit that is not <code>name: &quot;rule&quot;</code>, a list of rules, or <code>name: true</code></td>
+</tr>
+</tbody></table>
+<p>Errors point at the first offending node. If a <code>Group</code> ends prematurely, the error points at the last node of the <code>Group</code>. A missing body (<code>G006</code>) or invalid arm (<code>G004</code>) points at the start of the <code>Group</code>.</p>
+</main>
+<nav><p>before: <a href="status">What works, and what does not</a></p></nav>
+<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+</body></html>

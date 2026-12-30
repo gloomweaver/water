@@ -4,6 +4,8 @@ import base64, html, json, os, re, shutil, subprocess, sys, textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import docs
+
 VERSION = "0.3.0"  # the release that the page is about
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -262,4 +264,5 @@ shutil.rmtree(PUBLIC, ignore_errors=True)
 PUBLIC.mkdir()
 (PUBLIC / "index.html").write_text(text)
 shutil.copy(HERE / "page/preview.jpg", PUBLIC)
+docs.write(PUBLIC / "docs", "/", VERSION)
 print(f"{(PUBLIC / 'index.html').relative_to(ROOT)}: {len(text) // 1024} KB")

@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Limits and permissions - Water</title><meta name="description" content="project.water, the sandbox, the lockdown, and eval"><style>
+:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}
+</style></head><body>
+<nav><a href="/">Water</a> / <a href="./">docs</a></nav>
+<h1>Limits and permissions</h1>
+<nav aria-label="On this page"><ul><li><a href="#principles">Principles</a></li><li><a href="#root-capabilities">Root capabilities</a></li><li><a href="#in-code">In code</a></li><li><a href="#error-groups">Error groups</a></li><li><a href="#capabilities-inside-structs">Capabilities inside structs</a></li><li><a href="#projectwater"><code>project.water</code></a></li><li><a href="#the-sandbox-while-building">The sandbox while building</a></li><li><a href="#the-lockdown-of-the-finished-program">The lockdown of the finished program</a></li><li><a href="#eval-code-from-outside"><code>eval</code>: code from outside</a></li><li><a href="#tests">Tests</a></li><li><a href="#what-this-does-not-protect-against">What this does not protect against</a></li></ul></nav>
+<main>
+<p>What a program, a library and a macro may do, and what holds them to it. The syntax is in <a href="language">The language</a>.
+<code>[choice]</code> marks decisions that could have gone another way.</p>
+<h2 id="principles"><a href="#principles">Principles</a></h2><ul>
+<li><strong>No ambient authority:</strong> A function is pure unless its signature has a <code>cap</code> parameter.</li>
+<li><strong>Unforgeable roots:</strong> Only <code>main</code> and live tests receive root capabilities. Nothing can make one.</li>
+<li><strong>Only narrower:</strong> <code>limit</code> takes away. Nothing gives back.</li>
+<li><strong>Failures are values:</strong> Every operation that can fail returns <code>T | SomeError</code>. A refusal is the error&#39;s <code>Denied</code> member. It never panics and is never silent.</li>
+<li><strong>No hidden cost:</strong> A capability is a plain parameter. A call through it is direct, or goes through one table of functions.</li>
+</ul>
+<h2 id="root-capabilities"><a href="#root-capabilities">Root capabilities</a></h2><table>
+<thead>
+<tr>
+<th>Capability</th>
+<th>Gives</th>
+<th>Narrowing</th>
+<th>Errors</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>Fs</code></td>
+<td>files and folders</td>
+<td><code>Fs.limit(read: RULES, write: RULES)</code></td>
+<td><code>FsError</code></td>
+</tr>
+<tr>
+<td><code>Net</code></td>
+<td>TCP, UDP and DNS</td>
+<td><code>Net.limit(connect: RULES, listen: RULES)</code></td>
+<td><code>NetError</code></td>
+</tr>
+<tr>
+<td><code>Stdio</code></td>
+<td>the terminal</td>
+<td><code>Stdio.stdin()</code>, <code>Stdio.stdout()</code>, <code>Stdio.stderr()</code></td>
+<td><code>IoError</code></td>
+</tr>
+<tr>
+<td><code>Env</code></td>
+<td>environment variables and arguments</td>
+<td><code>Env.limit(read: NAMES, args: true)</code></td>
+<td><code>EnvError</code></td>
+</tr>
+<tr>
+<td><code>Proc</code></td>
+<td>other programs, <code>exit</code></td>
+<td><code>Proc.limit(exec: PROGRAMS)</code></td>
+<td><code>ProcError</code></td>
+</tr>
+<tr>
+<td><code>Clock</code></td>
+<td>the time, <code>sleep</code></td>
+<td><code>Clock.limit(monotonic_only: true)</code></td>
+<td>none</td>
+</tr>
+<tr>
+<td><code>Rand</code></td>
+<td>random numbers of the system</td>
+<td>none</td>
+<td>none</td>
+</tr>
+<tr>
+<td><code>Ffi.Unsafe</code></td>
+<td>C code inside the program</td>
+<td>none</td>
+<td>those of the C code</td>
+</tr>
+<tr>
+<td><code>Eval</code></td>
+<td><code>eval</code>, code from outside</td>
+<td>none</td>
+<td><code>EvalError</code></td>
+</tr>
+<tr>
+<td><code>Scope</code></td>
+<td>tasks, <a href="concurrency">Concurrency</a></td>
+<td>none</td>
+<td>none</td>
+</tr>
+</tbody></table>
+<ul>
+<li>What a limit does not mention is not allowed: <code>Fs.limit(read: &quot;data/**&quot;)</code> cannot write, and <code>Proc.limit(exec: &quot;git&quot;)</code> cannot call <code>exit</code> unless it also has <code>exit: true</code>.</li>
+</ul>
+<h3 id="rules"><a href="#rules">Rules</a></h3><p>A rule is a string, or a list of strings of which any may match.</p>
+<ul>
+<li><strong>Paths:</strong> The parts between slashes are compared one by one. A part is plain text with at most one <code>*</code>, which stands for any characters in that part. <code>**</code> can only be the last part, and stands for the folder and everything below it. A relative path starts at the folder in which the program was started; for a macro, at the project&#39;s folder.</li>
+<li><strong>Hosts:</strong> <code>host:port</code>. <code>*.example.com</code> is every name below <code>example.com</code>. <code>*</code> as the port is every port. The name is compared as the program wrote it, in lower case, before it is looked up; a raw address needs a rule of its own.</li>
+<li><strong>Variables and programs:</strong> the exact name.</li>
+<li><strong>Values:</strong> <code>limit</code> on a capability at run time may put values into a rule, <code>fs.limit(read: &quot;{dir}/**&quot;)</code>. A value is plain text. If it contains <code>*</code>, or <code>/</code>, <code>:</code> or <code>..</code> where it is only a part, the rule matches nothing.</li>
+</ul>
+<p>One rule is <strong>narrower</strong> than another if everything it matches is matched by the other. With these forms that can always be decided. A list is narrower than a list if each of its rules is narrower than one rule of the other. So <code>[&quot;a/*&quot;, &quot;b/*&quot;]</code> fits into <code>&quot;**&quot;</code>, but <code>&quot;*&quot;</code> is not found to fit into a list that only covers it together.</p>
+<h2 id="in-code"><a href="#in-code">In code</a></h2><h3 id="signatures"><a href="#signatures">Signatures</a></h3><pre><code class="language-water">fn fetch_config(path: Str, fs: cap Fs.limit(read: &quot;config/**&quot;), net: cap Net.limit(connect: &quot;api.example.com:80&quot;)) -&gt; Config | FsError | HttpErr | NetError:
+  let raw = fs.read(path)?
+  let res = http.get(&quot;http://api.example.com/validate&quot;, net)?
+  parse(raw, res)
+</code></pre>
+<ul>
+<li>A limit stands directly in the type, or has a name: <code>cap GithubApi = Net.limit(connect: &quot;api.github.com:443&quot;)</code>. Both are the same type. The rules in a type are constants.</li>
+<li><code>with local: Net = net.limit(connect: &quot;{host}:443&quot;)</code> narrows for the rest of the block, with values known at run time.</li>
+<li>Bundles (<code>+</code>), auto-threading and <code>with</code> handlers work with limits too. Two limits of one capability are two members of a bundle, so they need names.</li>
+<li><code>get</code> and the like are functions of <code>std.http</code> on top of <code>Net</code>.</li>
+</ul>
+<h3 id="passing"><a href="#passing">Passing</a></h3><p>When a capability with the limit H is passed to a parameter with the limit W:</p>
+<ul>
+<li>W has no limit: allowed. The function takes whatever it gets, and H stays in force.</li>
+<li>W is narrower than H, or equal: allowed. The function gets W.</li>
+<li>Otherwise the call is an error, because the function asks for more than the caller has.</li>
+</ul>
+<h3 id="checked-when-compiling"><a href="#checked-when-compiling">Checked when compiling</a></h3><ul>
+<li>passing, as above</li>
+<li>a path, host, variable or program that is written as a constant in a call: <code>fs.read(&quot;/etc/passwd&quot;)</code> with <code>read: &quot;config/**&quot;</code> is an error</li>
+<li>that private fields stay private, and that errors are handled (<code>?</code>, <code>else</code>, <code>match</code>) where their value is used</li>
+</ul>
+<h3 id="checked-when-running"><a href="#checked-when-running">Checked when running</a></h3><ul>
+<li><strong>Before each operation</strong>, for everything that the program computes. A refusal is <code>FsError.Denied</code>, <code>NetError.Denied</code>, <code>EnvError.Denied</code> or <code>ProcError.Denied</code>.</li>
+<li><strong>Files:</strong> The program goes from folder to open folder, one part of the path at a time and through links by hand, so neither <code>..</code> nor a link leaves the folder in front of the first <code>*</code>, or the folders that a <code>*</code> in the middle stands for. That also holds when somebody swaps a link at that very moment. A link that leads out is <code>FsError.Denied</code>. A handler, or a struct that implements <code>Fs</code>, gets the path as it is, and no links are checked for it.</li>
+<li><strong>Network:</strong> host and port are compared before <code>connect</code>, <code>bind</code> and each <code>send</code>. A redirect is a new connection and is checked again.</li>
+</ul>
+<h2 id="error-groups"><a href="#error-groups">Error groups</a></h2><pre><code class="language-water">error FsError:
+  path: Str       # every member has this
+  Denied
+  NotFound
+  Other:
+    msg: Str      # only this one has it
+
+let text = fs.read(path) else(err):
+  return &quot;&quot; if err is FsError.NotFound
+  io.eprint(&quot;cannot read {err.path}&quot;)
+  return err
+</code></pre>
+<ul>
+<li><strong>Form:</strong> A line with a type is a field that every member has. A bare name, or a name with a block of fields, is a member. An <code>error</code> with only fields stays what it is. Groups are one level deep, and only a member can be made: <code>FsError.Denied(path: path)</code>.</li>
+<li><strong>Meaning:</strong> Each member is an error type of its own, and <code>FsError</code> is the name for all of them. So <code>?</code>, <code>else(err)</code>, <code>is</code> and <code>match</code> need no rules of their own: <code>x is FsError</code> matches any member, <code>match</code> can take single ones and then the rest, and a function may promise less with <code>-&gt; Str | FsError.NotFound</code>.</li>
+<li><strong>In memory</strong> it is the same as any union. The fields that all have stand in the same place, so <code>err.path</code> reads them directly.</li>
+<li>A member with one field can be made without its name: <code>MailError.Transport(err)</code>.</li>
+</ul>
+<h2 id="capabilities-inside-structs"><a href="#capabilities-inside-structs">Capabilities inside structs</a></h2><pre><code class="language-water">cap Mailer:
+  fn send(to: Str, body: Str) -&gt; () | MailError
+
+struct SmtpMailer:
+  private net: cap Net.limit(connect: &quot;smtp.postmarkapp.com:587&quot;)
+  private log: cap Log
+
+  fn new(net: cap Net.limit(connect: &quot;smtp.postmarkapp.com:587&quot;), log: cap Log) -&gt; SmtpMailer:
+    SmtpMailer(net: net, log: log)
+
+impl Mailer for SmtpMailer:
+  fn send(self, to: Str, body: Str) -&gt; () | MailError:
+    self.log.info(&quot;sending to {to}&quot;)
+    smtp.send(self.net, to, body) else(err):
+      return MailError.Transport(err)
+</code></pre>
+<ul>
+<li><strong><code>private</code></strong> fields can be read, taken apart and set only in the module that declares the struct (<code>E128</code>). So other modules need a function such as <code>new</code>. <code>fields_of</code> is an error there. The code of a macro counts as part of the module that uses the macro. <code>==</code> still compares every field, and <code>str</code> leaves private ones out: <code>SmtpMailer(tag: 3, ..)</code>.</li>
+<li><strong><code>impl CAP for STRUCT:</code></strong> gives the operations of a capability. It has to have all of them, and each takes <code>self</code> first. Then a value of the struct can be passed where <code>cap CAP</code> is wanted, and can be given to <code>with</code>. An implementation stands in the module of the struct. There cannot be one for a root capability; <code>std.test</code> has stand-ins for tests.</li>
+<li><strong>A struct that holds a capability is held to the rules of a capability.</strong> It cannot go into a list, a map or a channel, cannot be a <code>var</code> or <code>inout</code>, and cannot be captured by a function value, except directly in <code>scope.spawn</code>. It can be a <code>let</code>, a parameter, a field, a member of a union, and a result. A field cannot hold a <code>Scope</code>, and gets one capability, not a bundle.</li>
+<li><strong>Returning one:</strong> It may only hold capabilities that came in through the parameters, because these are still there after the return. If it holds a handler from a <code>with</code> in the function itself, it is an error (<code>E105</code>). A result counts as holding every capability that was passed to its call. The same rule applies to the value of a block or an arm.</li>
+<li><strong>A struct as a capability</strong> has to last as long as what keeps it. <code>App(mail: SmtpMailer.new(...))</code> in a <code>let</code> is an error if the mailer would end with the statement; give it a <code>let</code> of its own first.</li>
+<li><strong>Domain limits</strong> are ordinary functions: <code>fn limit(self, repo: Str) -&gt; RepoCap</code>.</li>
+<li><strong>Bundling:</strong> A plain struct with <code>cap</code> fields works like any other. <code>+</code> stays the short form that also fills in arguments.</li>
+</ul>
+<h2 id="projectwater"><a href="#projectwater"><code>project.water</code></a></h2><pre><code class="language-water">project:
+  name: &quot;my_app&quot;
+  version: &quot;0.1.0&quot;
+  main: &quot;src/main.water&quot;
+
+let assets = env(&quot;ASSETS_DIR&quot;, default: &quot;assets&quot;)
+cap AppData = Fs.limit(read: &quot;data/**&quot;, write: &quot;data/**&quot;)
+
+app:
+  caps: [Stdio, AppData, Net.limit(connect: &quot;api.stripe.com:443&quot;)]
+
+bins:
+  worker:
+    main: &quot;src/worker.water&quot;
+    caps: [Stdio, Net]
+
+libs:
+  stripe:
+    version: &quot;1.2&quot;
+    caps: [Net.limit(connect: &quot;api.stripe.com:443&quot;)]
+  json:
+    version: &quot;2.0&quot;
+    caps: [] # strictly pure (default if omitted)
+  sqlite:
+    version: &quot;0.9&quot;
+    caps: [Ffi.Unsafe, AppData]
+
+macros:
+  sql_check:
+    caps: [Fs.limit(read: &quot;schema/**&quot;)]
+  embed:
+    caps: [Fs.limit(read: &quot;{assets}/**&quot;)]
+</code></pre>
+<p>The file is optional, stands in the project&#39;s top folder, and <strong>is data that never runs</strong>. Anything but the above is an error. The compiler looks for it from the main file upwards.</p>
+<ul>
+<li><strong><code>app</code>:</strong> what the program may do. Without it, <code>main</code> gets what it asks for. With it, everything <code>main</code> asks for has to be in the list, and gets the limits from there.</li>
+<li><strong><code>bins</code>:</strong> more programs of the project. <code>water run --bin worker</code> starts this one, and <code>build</code>, <code>check</code>, <code>test</code> and <code>ir</code> take <code>--bin</code> too. Each has a <code>main</code> and <code>caps</code> of its own; without <code>caps</code>, those of <code>app</code> hold. They belong to the file, so <code>water run src/worker.water</code> has them as well. The program gets the name of its entry. What stands after <code>--</code> goes to the program: <code>water run --bin worker -- --verbose</code>.</li>
+<li><strong><code>libs</code>:</strong> A library is a folder <code>libs/NAME/</code> with a <code>project.water</code> of its own; nothing is downloaded. Its version has to begin with the one that is written here. <code>import stripe</code> loads its <code>main</code>, and <code>import stripe.schema</code> the file <code>schema.water</code> next to that. The libraries of a library are in <code>libs/</code> of the project too.</li>
+<li><strong>Ceiling of a library:</strong> No function of it that the program uses may ask for more than <code>caps</code>, whatever the caller holds. A plain <code>cap Net</code> asks for all of <code>Net</code>. Without <code>caps</code> the library is pure. The error names the function, what it asks for and the line to add. Only the project&#39;s own file decides, also for a library that a library uses. <code>std</code>, and capabilities that programs declare themselves, need no entry.</li>
+<li><strong><code>macros</code>:</strong> A macro asks for a capability at the end of its parameters, <code>macro sql_check(query, fs: cap Fs):</code>, and gets it with the limits from here. A macro of a library is <code>stripe.schema:</code>. Only <code>Fs</code> with <code>read</code>, and <code>Proc</code> with <code>exec</code>, are possible, and no rule can lead out of the project&#39;s folder, where its paths start. <code>std.embed</code> has macros that put files into the program.</li>
+<li><strong><code>env(&quot;NAME&quot;, default: &quot;text&quot;)</code></strong> is read when building, and its value is plain text in a rule. <code>..</code> and absolute paths are errors.</li>
+<li><code>project.local.water</code>, which git should ignore, may replace <code>let</code> lines. <code>WATER_DENY=&quot;Proc, Fs.write&quot;</code> takes away for one build. <code>water config</code> prints the result as JSON.</li>
+<li><strong>Without a file name</strong>, <code>water build</code>, <code>run</code>, <code>check</code>, <code>test</code> and <code>ir</code> take <code>main</code> from here, and the program gets the name of the project. <code>water test</code> runs the tests of all files, and <code>water test --bin worker</code> those in the files that <code>worker</code> uses.</li>
+<li><code>import project</code> gives code the <code>cap</code> names of the file: <code>api: cap project.AppData</code>.</li>
+</ul>
+<h2 id="the-sandbox-while-building"><a href="#the-sandbox-while-building">The sandbox while building</a></h2><p>Programs that run <strong>while building</strong> run in a sandbox of the operating system: macros and <code>comptime</code> code. That is Landlock and seccomp on Linux, and the sandbox that <code>sandbox-exec</code> uses on macOS.</p>
+<ul>
+<li>A macro can read what its entry says, and has no network. The system only knows whole folders. So the sandbox opens the folder in front of the first <code>*</code>, and the capability itself checks the rest.</li>
+<li>A program that a macro starts is in the same sandbox. It can also read what programs need to work: <code>/usr</code>, <code>/etc</code> and the like, and the folders in <code>PATH</code>.</li>
+<li><strong>If the system has no sandbox, the build stops</strong> and says so. <code>--no-sandbox</code> goes on without one. Nothing else turns it off.</li>
+<li>The C compiler, which reads headers and links programs, is not in the sandbox.</li>
+</ul>
+<h2 id="the-lockdown-of-the-finished-program"><a href="#the-lockdown-of-the-finished-program">The lockdown of the finished program</a></h2><p>The compiler holds Water code to its capabilities. The operating system holds the whole program to them, C code included, with the same means as the sandbox above.</p>
+<ul>
+<li><strong>Always on</strong>, also for a program in one file and for <code>water run</code> and <code>water test</code>. The rules are the capabilities that <code>main</code> takes, with their limits. <code>app: caps:</code> makes them tighter. They apply before <code>main</code> starts, but after the constructors of C libraries. For <code>water test</code>, they are what all tests of the file take together.</li>
+<li>So C code gets what <code>main</code> has: a program that keeps an SQLite file needs <code>Fs</code> next to <code>Ffi.Unsafe</code>.</li>
+<li><strong>Programs that it starts</strong> through <code>Proc</code> are held to the same rules. So a program that runs <code>make</code> needs <code>Fs</code> too, and one that runs <code>curl</code> needs <code>Net</code>. They can always read what the sandbox above lists. <code>sudo</code> works only if <code>main</code> takes <code>Fs</code>, <code>Net</code> and <code>Proc</code> without limits: then there is nothing to hold, and no lockdown.</li>
+<li><strong>Folders, not files:</strong> A rule opens the folder with the file, or the one in front of the first <code>*</code>. If that does not exist when the program starts, it opens the nearest folder around it.</li>
+<li><strong>Which program</strong> <code>Proc.limit(exec: &quot;git&quot;)</code> allows is only checked for Water code. C code could start another one, with the same rules.</li>
+<li>The system cannot check the names of hosts. <code>Net.limit(connect: &quot;api.example.com:443&quot;)</code> binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with <code>Net</code> can also read <code>/etc</code>, which the name service needs.</li>
+<li><code>Env</code>, <code>Stdio</code>, <code>Clock</code> and <code>Rand</code> bind Water code only.</li>
+<li>On macOS a sandbox cannot stand in another one. A program that already runs in one stays in that and gets none of its own.</li>
+<li><strong>If the system cannot do it, the program does not start</strong> and says so. <code>water build --no-lockdown</code> makes a program without one. Linux needs Landlock, which came with 5.13.</li>
+<li><strong>Cost:</strong> about 0.1 ms when a program starts (measured on Linux), and nothing if there is nothing to hold.</li>
+</ul>
+<h2 id="eval-code-from-outside"><a href="#eval-code-from-outside"><code>eval</code>: code from outside</a></h2><pre><code class="language-water">fn check(rule: Str, cpu: Int, eval: cap Eval) -&gt; Bool | EvalError:
+  eval&lt;Bool&gt;(rule, env: {cpu: cpu, stage: &quot;prod&quot;}, caps: [])
+
+fn main(io: cap Stdio, eval: cap Eval):
+  io.print(str(check(&quot;cpu &gt; 90 and stage == \&quot;prod\&quot;&quot;, 95)))  # true
+</code></pre>
+<ul>
+<li><strong>The code</strong> is a <code>Str</code>: an expression, a block whose last line is the result, or a module with a <code>main</code>. Such a <code>main</code> takes the values of <code>env</code> that it needs by their names: <code>fn main(cpu: Int) -&gt; Bool:</code>.</li>
+<li><strong>The type of the result</strong> is a rule for the code, checked before anything runs. It can be left out where it is expected anyway.</li>
+<li><strong><code>env</code></strong> gives names to values. The code sees them with the types they have at the call, and nothing else of the caller. Values and result are copied, and must be plain data: numbers, <code>Bool</code>, <code>Str</code>, and lists, maps, structs and unions of these (<code>E137</code>). The code can use the struct types that appear there by name. Structs with private fields cannot be given.</li>
+<li><strong><code>caps: []</code></strong> has to be written and has to be empty. The code cannot use C, <code>comptime</code>, or macros that compute, and <code>import</code> finds only <code>std</code>.</li>
+<li><strong><code>cap Eval</code></strong> is needed for the call and can be left out like any other. So no library can run code unnoticed, and <code>project.water</code> can forbid it.</li>
+</ul>
+<h3 id="limits"><a href="#limits">Limits</a></h3><p><code>eval&lt;Int&gt;(code, caps: [], arena: Arena.limit(max_bytes: 16.mb), fuel: 1_000_000, timeout: 50.ms)</code></p>
+<table>
+<thead>
+<tr>
+<th>Setting</th>
+<th>Without it</th>
+<th>Counts</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>fuel</code></td>
+<td>1,000,000</td>
+<td>one for each call and each round of a loop, so the same code with the same values always stops at the same point</td>
+</tr>
+<tr>
+<td><code>arena: Arena.limit(max_bytes: N)</code></td>
+<td>16 MiB</td>
+<td>all memory that the code takes</td>
+</tr>
+<tr>
+<td><code>timeout</code></td>
+<td>1 s</td>
+<td>time on the clock in nanoseconds, for compiling and for running, each on its own</td>
+</tr>
+</tbody></table>
+<p>A limit that is reached gives <code>EvalError.OutOfFuel</code>, <code>OutOfMemory</code> or <code>TimedOut</code>. <code>Invalid</code> has <code>msg</code> and <code>line</code> for code that does not compile or has another type, and <code>Crashed</code> a <code>msg</code> for a failed assertion, an index out of range and the like.</p>
+<h3 id="how-it-is-kept-in"><a href="#how-it-is-kept-in">How it is kept in</a></h3><p>The language gives the code no way to reach anything. Nobody has audited the compiler, so there is a second wall:</p>
+<ul>
+<li>The code is compiled and runs in <strong>another process</strong>, which the operating system locks before it reads anything: no files, no network, no other programs, and no signals to them. On Linux a run can use about 15 system calls.</li>
+<li>Memory is never writable and executable at the same moment, and a run cannot make any executable. Bounds, the depth of calls and fuel are checked in the code.</li>
+<li>The answer is read as untrusted. A broken one is <code>Crashed</code>.</li>
+<li><strong>Without a sandbox <code>eval</code> returns <code>EvalError.NoSandbox</code></strong> and runs nothing. <code>--no-sandbox</code> and <code>--no-lockdown</code> change nothing here.</li>
+<li>Both walls can have holes, and so can the kernel. This is protection, not a proof.</li>
+</ul>
+<h3 id="what-it-costs"><a href="#what-it-costs">What it costs</a></h3><ul>
+<li><strong>A program carries it only if <code>main</code> takes <code>cap Eval</code>.</strong> Then it is about 6 MB larger, and has the front half of the compiler and Cranelift in it. It needs no compiler, linker or temporary files where it runs.</li>
+<li><strong>Time:</strong> about 11 ms for the first call, 7 ms for new code after that, and 0.2 ms for code that ran before, also with other values (measured on Linux).</li>
+<li><code>eval</code> blocks the task that calls it. Several tasks can call it at once; there is at most one process for each core. Each run is a copy of its process that ends with it, so no run sees anything of another.</li>
+</ul>
+<h2 id="tests"><a href="#tests">Tests</a></h2><ul>
+<li><strong>Pure:</strong> A <code>test</code> without <code>cap</code> parameters. <code>water test</code> runs these, several at once, and the same way each time. Other parameters make it a property test, as before.</li>
+<li><strong>Fakes</strong> in <code>std.test</code> stand in for the roots, in memory: <code>MemFs</code>, <code>FakeNet</code>, <code>FakeClock</code>, <code>FakeRand</code>, <code>FakeEnv</code> and <code>FakeStdio</code>. Each is a handle, like a channel, so <code>let net = test.FakeNet.new()</code> and <code>net.on(...)</code> work after it has been passed on. They can be passed where the root capability is wanted, limits included. Only <code>std.test</code> has such structs; <code>with fs: Fs:</code> makes any other stand-in.</li>
+<li><strong>Live:</strong> A <code>test</code> with a <code>cap</code> parameter, and with no others. <code>water test</code> counts it as skipped, and <code>water test --live</code> runs it, one after the other and after the pure ones. <code>test &quot;live github&quot;(net: cap Net.limit(connect: &quot;api.github.com:443&quot;)):</code>. It does not have to fit into the <code>caps</code> of <code>app</code>, because it is not part of the program, but <code>WATER_DENY</code> holds for it.</li>
+<li><strong>Lockdown:</strong> Pure tests run with nothing allowed, and live ones with what the live tests of the file take together.</li>
+<li><strong>A test that crashes</strong> or ends its process has failed, and the others go on.</li>
+<li><code>?</code> in a test makes it fail with the error. <code>assert COND</code> may leave out the parentheses.</li>
+<li><strong><code>water test</code> without a file</strong> runs the tests of every file of the project, from the folder of <code>project.water</code> down. Folders of libraries (<code>libs/</code>) and hidden ones are left out. A file in another folder than <code>main</code> can import from both.</li>
+</ul>
+<h2 id="what-this-does-not-protect-against"><a href="#what-this-does-not-protect-against">What this does not protect against</a></h2><ul>
+<li><strong>C code:</strong> With <code>Ffi.Unsafe</code> it can read and change all memory of the program, and use everything that <code>main</code> was given.</li>
+<li><strong>Macros of a library</strong> write code into your functions. They cannot use your capabilities by themselves, but a macro that makes the name of one of
+your variables on purpose, with <code>Ast.ident</code>, can. Look at the macros of a library before you use them.</li>
+<li><strong>Speed as a signal:</strong> Code in <code>eval</code> can take longer or shorter, and whoever measures that learns something about its values.</li>
+<li><strong>Names of hosts:</strong> Whoever controls the DNS of an allowed name decides which machine it is.</li>
+<li><strong>Mistakes</strong> in the compiler, the runtime or the sandbox. See <a href="https://github.com/gloomweaver/water/blob/v0.3.0/SECURITY.md">SECURITY.md</a>.</li>
+</ul>
+</main>
+<nav><p>before: <a href="capabilities">Capabilities</a> · next: <a href="macros">Macros</a></p></nav>
+<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+</body></html>

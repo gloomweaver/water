@@ -1,0 +1,210 @@
+"""Makes the plain pages in site/public/docs from the README, docs/ and the comments in std/: HTML and a little style, no scripts."""
+import html, json, re, subprocess
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GITHUB = "https://github.com/gloomweaver/water"
+SYNTAX, DETAILS, RULES, LIBRARY, README, CODE = "docs/syntax.md", "docs/details.md", "docs/permissions.md", "docs/library.md", "README.md", "editors/vscode/README.md"
+GUIDE, TESTS, C = "docs/guide.md", "docs/tests.md", "docs/c.md"
+
+# What the docs next to this file say and the release does not have. After the next release: nothing
+NOT_YET = [
+    (LIBRARY, r"\| `lower\(\)`, `upper\(\)` \| changes only the letters A to Z \|", "| `lower()` | changes only the letters A to Z |"),
+    (LIBRARY, r" Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`\.", ""),
+    (LIBRARY, r"\| `map\(path, in: arena\)` .*?\n", ""),
+    (LIBRARY, r"`map` is quicker than `read` for.*?\n```\n.*?\n```\n\n", ""),
+    (GUIDE, r"\* An error cannot be forgotten: .*?does not matter\.\n", "* A call on a line of its own, such as `fs.write(path, text)`, drops its error, and nothing warns you. Write `fs.write(path, text)?`.\n"),
+    (SYNTAX, r"\* \*\*No error is dropped:\*\*.*?\n", "* **An error can be dropped by mistake:** A statement whose value may be an error, such as `fs.write(a, b)` alone, compiles, and nobody hears of the error. `?`, `else` or `match` handle it.\n"),
+    (RULES, r"that no error is dropped \(`E139`\): .*?\n", "that errors are handled (`?`, `else`, `match`) where their value is used\n"),
+    (DETAILS, r"- Floats have `sqrt`.*?\n(?=- )", ""),
+    (DETAILS, r"The script has two commands of its own\..*?`Log, handler at main\.water:12`\.\n\n", ""),
+    (CODE, r"\* What a macro stands for:.*?\n(?=\* )", ""),
+    (CODE, r"\* Debugging: breakpoints with.*?\n(?=\* |\n)", "* Debugging: breakpoints, steps, and values as Water writes them\n"),
+    (CODE, r"\* The condition of a breakpoint is.*?a command for LLDB\.\n", "* Conditions of breakpoints and the debug console read C expressions, not Water.\n"),
+    (CODE, r" The request `water/expandMacro` takes.*?macro is called\.", ""),
+]
+
+# Address, title, what it is about, and what it is made of: files, each with the sections to take, or none for the whole file
+PAGES = [
+    ("guide", "Guide", "learn the language, up to a small program with tests", [(GUIDE, [])]),
+    ("start", "Getting started", "install Water, and run a first program", [(README, ["Install"])]),
+    ("tour", "A tour", "the language in short examples", [(README, ["Water", "What is in it"])]),
+    ("language", "The language", "declarations, types, statements, expressions and match", [(SYNTAX, ["2.1 ", "2.2", "2.3", "2.4", "2.5", "2.6"]), (DETAILS, ["Rules the"])]),
+    ("errors", "Errors and optional values", "<code>None</code>, <code>error</code>, <code>?</code>, <code>??</code> and <code>else</code>", [(SYNTAX, ["Optional Values", "Groups of Errors"])]),
+    ("capabilities", "Capabilities", "what a function may touch, and how a test replaces it", [(SYNTAX, ["2.7"])]),
+    ("permissions", "Limits and permissions", "<code>project.water</code>, the sandbox, the lockdown, and <code>eval</code>", [(RULES, [])]),
+    ("macros", "Macros", "code that makes code, and values computed while compiling", [(SYNTAX, ["2.8"])]),
+    ("concurrency", "Concurrency", "scopes, tasks and channels", [(SYNTAX, ["2.9"])]),
+    ("tests", "Tests", "tests, random values, and stand-ins for the system", [(TESTS, [])]),
+    ("c", "C libraries", "import a header, call it, and what C code can reach", [(C, [])]),
+    ("library", "The library", "the capabilities of the system, and the modules of <code>std</code>", [(LIBRARY, [])]),
+    ("tools", "Tools and debugging", "commands, options, VS Code and LLDB", [(DETAILS, ["Building and"]), (CODE, ["Water for", "Install", "Debugging", "Safety", "Other editors"])]),
+    ("status", "What works, and what does not", "platforms, limits and numbers", [(README, ["What works", "Numbers"]), (DETAILS, ["State"])]),
+    ("reader", "From text to a tree", "lines, blocks, names, numbers and text, for whoever writes macros or tools", [(SYNTAX, ["1. ", "2.10"])]),
+]
+TITLES = {slug: title for slug, title, *_ in PAGES}
+
+STYLE = """:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}"""
+
+
+def slug_of(title):  # as GitHub names a heading
+    return re.sub(r"[^\w\- ]", "", title.lower()).replace(" ", "-")
+
+
+def read(path):
+    text = (ROOT / path).read_text()
+    for file, old, new in NOT_YET:
+        if file == path:
+            text, found = re.subn(old, new, text, count=1, flags=re.S)
+            assert found, f"{path} has changed: {old}"
+    if path == README:  # its short examples become sections, too
+        text = re.sub(r"^\*\*([^*\n]+)\.\*\* ", r"### \1\n\n", text, flags=re.M)
+    return text
+
+
+def outline(path):  # the headings of a file: level, title, and the text from there to the next one
+    parts = [[0, "", ""]]
+    fenced = False
+    for line in read(path).split("\n"):
+        fenced ^= line.lstrip().startswith("```")
+        head = None if fenced else re.match(r"(#+) (.+)", line)
+        if head:
+            parts.append([len(head[1]), head[2], ""])
+        elif fenced or line != "---":
+            parts[-1][2] += line + "\n"
+    return parts
+
+
+def sections(path, wanted):
+    parts = outline(path)
+    if not wanted:
+        return [p for p in parts if p[1] or p[2].strip()]
+    found = []
+    for want in wanted:
+        at = next(i for i, p in enumerate(parts) if p[1].startswith(want))
+        end = next((i for i in range(at + 1, len(parts)) if parts[i][0] <= parts[at][0]), len(parts))
+        if parts[at][0] == 1:  # only what is in front of the first section
+            end = at + 1
+        others = [w for *_, sources in PAGES for p, ws in sources if p == path for w in ws if w not in wanted]
+        inner = None  # a section that has a page of its own
+        for p in parts[at:end]:
+            if inner and p[0] <= inner:
+                inner = None
+            if not inner and any(p[1].startswith(o) for o in others):
+                inner = p[0]
+            if not inner:
+                found.append(p)
+    return found
+
+
+def modules():  # the comments at the start of the files in std/, which show how to use them
+    text = lambda comment: "\n".join("  " + l if l.startswith("  ") else l for l in (l[2:] for l in comment.strip().split("\n")))
+    heads = [(Path(p).stem, re.match(r"(?:# SPDX.*\n|# .*MIT-0.*\n|\n)*((?:#.*\n)+)", read(p))) for p in sorted(str(p.relative_to(ROOT)) for p in (ROOT / "std").glob("*.water")) if p != "std/prelude.water"]
+    return [[2, f"std.{name}", text(head[1]) + "\n"] for name, head in heads if head]
+
+
+def made_of(slug, sources):
+    more = modules() if slug == "library" else []
+    parts = [(path, p) for path, wanted in sources for p in sections(path, wanted)] + [(README, p) for p in more]
+    parts = [(path, [p[0] + 1 if path == CODE else p[0], p[1], p[2]]) for path, p in parts if p[1] != TITLES[slug] or p[2].strip()]
+    parts = [(path, [1, "", p[2]] if p[1] == TITLES[slug] else p) for path, p in parts]
+    # The sections of each file start at level 2. One that is alone says what the title of the page says, so it has no heading: level 1
+    tops = {path: min((p[0] for f, p in parts if f == path and p[0] > 1), default=2) for path, _ in parts}
+    parts = [(path, [level - tops[path] + 2 if level > 1 else level, name, text]) for path, (level, name, text) in parts]
+    if len([1 for _, p in parts if p[0] == 2]) == 1:
+        parts = [(path, [max(1, p[0] - 1), p[1], p[2]]) for path, p in parts]
+    return parts
+
+
+def markdown(texts):
+    script = "const {marked}=require('marked');let s='';process.stdin.on('data',d=>s+=d).on('end',()=>console.log(JSON.stringify(JSON.parse(s).map(t=>marked.parse(t)))))"
+    r = subprocess.run(["node", "-e", script], input=json.dumps(texts), capture_output=True, text=True, check=True, cwd=ROOT / "target")
+    return json.loads(r.stdout)
+
+
+def write(folder, home, version, end=""):  # `end` is what addresses end with where no server adds it
+    folder.mkdir(parents=True, exist_ok=True)
+    pages = {slug: made_of(slug, sources) for slug, _, _, sources in PAGES}
+    place = {}  # where each heading went
+    for slug, parts in pages.items():
+        for path, (_, title, _) in parts:
+            place.setdefault((path, slug_of(title)), slug)
+            if number := re.match(r"\d+\.\d+", title):
+                place[number[0]] = slug
+    shown = lambda title: {"Rules the syntax specification does not cover": "More rules", "State": "In detail"}.get(title) or re.sub(r"^[\d.]+ | \(.*", "", title)
+    whole = {README: "tour", SYNTAX: "language", DETAILS: "status", RULES: "permissions", LIBRARY: "library", CODE: "tools", GUIDE: "guide", TESTS: "tests", C: "c"}
+
+    def link(m, path):
+        to, _, part = m[2].partition("#")
+        file = str(((ROOT / path).parent / to).resolve().relative_to(ROOT)) if to else path
+        if (file, part) in place:
+            level, title, _ = next(p for f, p in pages[place[file, part]] if f == file and slug_of(p[1]) == part)
+            return f"{m[1]}({place[file, part]}{end}{'#' + slug_of(shown(title)) if level > 1 else ''})"
+        return f"{m[1]}({whole[file]}{end})" if file in whole else f"{m[1]}({GITHUB}/blob/v{version}/{file})"
+
+    def prepared(text, path):
+        out = []
+        for i, piece in enumerate(re.split(r"(^ *```.*?^ *```)", text, flags=re.S | re.M)):
+            if i % 2 == 0:
+                piece = re.sub(r" `\[choice\]`( marks decisions .*?\.)?", "", piece)
+                piece = re.sub(r"\[syntax\.md\]\(syntax\.md\) (\d+\.\d+)|\bsection (\d+\.\d+)|(?<=\()(\d+\.\d+)(?=\))", lambda m: f"[{TITLES[place[m[1] or m[2] or m[3]]]}](@{place[m[1] or m[2] or m[3]]})", piece)
+                piece = re.sub(r"(\[[^\]\n]*\])\((?!https?:|@)([^)\s]+)\)", lambda m: link(m, path), piece)
+                piece = re.sub(r"\(@(\w+)\)", rf"(\1{end})", piece)
+                piece = re.sub(r"\[(syntax|permissions|details|library|guide|tests|c)\.md\]\((\w+)", lambda m: f"[{TITLES[m[2]]}]({m[2]}", piece)
+            out.append(piece)
+        return "".join(out)
+
+    def page(title, body, about, name):
+        text = f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title} - Water</title><meta name="description" content="{re.sub('<[^>]*>', '', about)}"><style>
+{STYLE}
+</style></head><body>
+{body}
+<footer><p>Water {version}. Made from the <a href="{GITHUB}/tree/v{version}/docs">docs in the repository</a>.</p></footer>
+</body></html>
+"""
+        (folder / f"{name}.html").write_text(text)
+
+    order = list(pages)
+    for slug, title, about, _ in PAGES:
+        parts = [(path, level, name, prepared(text, path)) for path, (level, name, text) in pages[slug]]
+        done = markdown([p[3] for p in parts])
+        body, contents, used = [], [], set()
+        for (_, level, name, _), text in zip(parts, done):
+            if name and level > 1:
+                at = slug_of(shown(name))
+                while at in used:
+                    at += "-more"
+                used.add(at)
+                n = min(4, level)
+                label = re.sub(r"`(.*?)`", r"<code>\1</code>", html.escape(shown(name)))
+                body.append(f'<h{n} id="{at}"><a href="#{at}">{label}</a></h{n}>')
+                if n == 2:
+                    contents.append(f'<li><a href="#{at}">{label}</a></li>')
+            body.append(text.replace(' align="left"', ""))
+        i = order.index(slug)
+        around = " · ".join(f'{word}: <a href="{order[j]}{end}">{TITLES[order[j]]}</a>' for word, j in [("before", i - 1), ("next", i + 1)] if 0 <= j < len(order))
+        start = f"index{end}" if end else "./"
+        page(title, f"""<nav><a href="{home}">Water</a> / <a href="{start}">docs</a></nav>
+<h1>{title}</h1>
+<nav aria-label="On this page"><ul>{"".join(contents)}</ul></nav>
+<main>
+{"".join(body)}</main>
+<nav><p>{around}</p></nav>""".replace('<nav aria-label="On this page"><ul></ul></nav>\n', ""), about, slug)
+    lines = "\n".join(f'<li><a href="{slug}{end}">{title}</a><br>{about}</li>' for slug, title, about, _ in PAGES)
+    page("Docs", f"""<nav><a href="{home}">Water</a></nav>
+<h1>Water, the plain version</h1>
+<p>A small language that compiles to native programs. No garbage collector, no borrow checker, and no lifetimes to write down. It is an experiment, and nobody has audited it.</p>
+<p>These pages describe Water {version}.</p>
+<main><ul>
+{lines}
+</ul></main>""", "The docs of the Water programming language", "index")

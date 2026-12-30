@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Macros - Water</title><meta name="description" content="code that makes code, and values computed while compiling"><style>
+:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}
+</style></head><body>
+<nav><a href="/">Water</a> / <a href="./">docs</a></nav>
+<h1>Macros</h1>
+<nav aria-label="On this page"><ul><li><a href="#macro-invocation-forms">Macro Invocation Forms</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#quasiquoting--splicing">Quasiquoting &amp; Splicing</a></li><li><a href="#hygiene--controlled-capture">Hygiene &amp; Controlled Capture</a></li><li><a href="#inspecting--transforming-reader-trees">Inspecting &amp; Transforming Reader Trees</a></li><li><a href="#expansion-order--error-reporting">Expansion Order &amp; Error Reporting</a></li><li><a href="#comptime-evaluation"><code>comptime</code> Evaluation</a></li></ul></nav>
+<main>
+<p>Water&#39;s metaprogramming has two complementary layers: <strong>hygienic reader-tree macros</strong> (operating on syntax before typechecking) and <strong><code>comptime</code> evaluation</strong> (operating on typed values and types during compilation).</p>
+<h2 id="macro-invocation-forms"><a href="#macro-invocation-forms">Macro Invocation Forms</a></h2><pre><code class="language-ebnf">macrocall  = NAME {any} BLOCK(any) | NAME [&#39;(&#39; {any} &#39;)&#39;] text
+macrovalue = NAME BLOCK(any) | NAME &#39;(&#39; {any} &#39;)&#39; BLOCK(any) | NAME [&#39;(&#39; {any} &#39;)&#39;] text
+
+</code></pre>
+<p>A statement or item starting with an unreserved name and ending in a <code>Block</code> is a macro call, unless it begins with <code>place assignop</code> (so <code>x = match a:</code> is an assignment, while <code>with_lock(mu):</code> or <code>unless ready:</code> is a macro call). The compiler also expands <code>name(args)</code> in expression, type, or statement position when <code>name</code> resolves to a macro.</p>
+<p>Two forms look like a macro call and may be function calls: <code>name(args):</code>, if no macro has that name, and <code>ui.name(args):</code>, always. The unexpanded tree shows the first as a <code>macrocall</code>.</p>
+<p><strong>As a value</strong>, a macro call stands wherever an expression can: <code>let config = table:</code>, <code>return html!:</code>, <code>db.query(sql&quot;...&quot;)</code>. The value is the last expression that the macro returns. Its other arguments stand in parentheses; the free form (<code>unless x &gt; 3:</code>) is for statements.</p>
+<p><strong>Raw text</strong> (<a href="reader">From text to a tree</a>) is a macro call too: the macro gets the <code>text</code> node in place of the <code>Block</code>. The reader knows nothing about HTML or SQL, and what a statement in a hole means is up to the macro. <code>text!:</code> and <code>text&quot;...&quot;</code> need no macro: they give the text itself as a <code>Str</code>.</p>
+<p>In block form, the last macro parameter receives the <code>Block</code>. For the remaining tokens on the header line:</p>
+<ul>
+<li><strong>0 other parameters:</strong> Nothing else may appear before <code>:</code>.</li>
+<li><strong>1 other parameter:</strong> Receives all tokens before <code>:</code> as a <code>Group</code> (e.g., <code>unless x &gt; 3:</code> binds <code>cond</code> to <code>x &gt; 3</code>).</li>
+<li><strong>2+ other parameters:</strong> The line must hold a single <code>( )</code> containing one <code>Group</code> per parameter.</li>
+</ul>
+<p><code>macro list_of(first, ..rest):</code> takes any number of arguments. <code>rest</code> can only come last and holds the remaining arguments as <code>[Ast]</code>, possibly none. A <code>Block</code> is the last argument, so it ends up in <code>rest</code>.</p>
+<h2 id="attributes"><a href="#attributes">Attributes</a></h2><p><code>@name</code> or <code>@name(args)</code> on a line before an item hands that item to a macro, which returns what takes its place:</p>
+<pre><code class="language-water">@json(rename: &quot;camel&quot;)
+struct User:
+  @skip
+  password: Str
+  name: Str
+
+macro json(options, item):
+  ...
+
+</code></pre>
+<ul>
+<li><strong>Arguments:</strong> The attribute&#39;s arguments, then the item&#39;s <code>Group</code>. The macro returns one item or several.</li>
+<li><strong>Order:</strong> From top to bottom, as outer macros run before inner ones. The next attribute gets the first item that the one above returned.</li>
+<li><strong>Members:</strong> Attributes also stand before fields and functions in a struct. The struct&#39;s own attributes run first and see them in the tree, so <code>json</code> can read <code>@skip</code> and take it out. Those that remain are then macro calls that get the member and return members.</li>
+<li><strong>Generated methods</strong> go into the struct: the macro returns the struct with one more <code>fn</code> in its <code>Block</code>. A method that a quote adds belongs to the struct under its plain name, because member names have no scope.</li>
+</ul>
+<p>One attribute is built in. Before a <code>macro</code>, <code>@fmt</code> tells <code>water fmt</code> how to treat the blocks of its calls: <code>@fmt(raw)</code> moves a block as a whole and changes nothing inside, and <code>@fmt(align: &quot;-&gt;&quot;)</code> puts the first <code>-&gt;</code> of neighbouring lines below each other. Raw text is always <code>raw</code>. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.</p>
+<h2 id="quasiquoting--splicing"><a href="#quasiquoting--splicing">Quasiquoting &amp; Splicing</a></h2><p>Inside <code>quote:</code>, code is written in normal Water surface syntax and evaluates to a reader tree (<code>Ast</code>):</p>
+<ul>
+<li><code>$name</code> splices a single <code>Ast</code> node (<code>Atom</code>, <code>Group</code>, <code>Brackets</code>, or <code>Block</code>).</li>
+<li><code>$(expr)</code> evaluates <code>expr</code> at macro-expansion time and splices the resulting <code>Ast</code>.</li>
+<li><code>$..list</code> splices a slice of <code>Group</code>s (into a <code>Block</code> or bracket list) or a slice of nodes (into a <code>Group</code>).</li>
+<li>A spliced <code>Group</code> with multiple nodes behaves as if parenthesized, so <code>not $cond</code> negates the full condition without operator-precedence capture.</li>
+<li>When <code>$body</code> occupies a full line and holds a <code>Block</code>, its <code>Group</code>s are spliced in place.</li>
+<li><code>$</code> outside <code>quote:</code> is an error (<code>G009</code>).</li>
+</ul>
+<pre><code class="language-water">macro unless(cond, body):
+  quote:
+    if not $cond:
+      $body
+
+</code></pre>
+<h2 id="hygiene--controlled-capture"><a href="#hygiene--controlled-capture">Hygiene &amp; Controlled Capture</a></h2><p>Macros are <strong>hygienic by default</strong> using lexical scope sets (Racket-style):</p>
+<ul>
+<li>Identifiers introduced inside <code>quote:</code> resolve in the macro&#39;s definition scope and cannot capture, or be captured by, identifiers at the call site.</li>
+<li>To intentionally introduce a binding visible to the caller (e.g., an anaphoric macro or DSL variable), a macro constructs an identifier with the caller&#39;s lexical context via <code>Ast.ident(name, ctx: call_site)</code>. <code>call_site</code> is the only context there is; it cannot be a node.</li>
+</ul>
+<h2 id="inspecting--transforming-reader-trees"><a href="#inspecting--transforming-reader-trees">Inspecting &amp; Transforming Reader Trees</a></h2><p>Macros are ordinary Water functions. Without an entry in <code>project.water</code> they have no capabilities, so they cannot touch <code>Fs</code> or <code>Net</code>, and a macro that finishes always gives the same result:</p>
+<ul>
+<li><strong>Execution model:</strong> Macros compile and run at compile time as separate native processes.</li>
+<li><strong>Capabilities:</strong> A macro can ask for some after its other parameters, <code>macro embed(path, fs: cap Fs):</code>. Calls do not mention them. The project has to allow them under <code>macros:</code> in <code>project.water</code>, and the limits there apply. Only <code>Fs</code> with <code>read</code>, and <code>Proc</code> with <code>exec</code>, are possible. Paths start at the folder of <code>project.water</code>.</li>
+<li><strong>Resource limit:</strong> Macro processes are terminated if execution exceeds a timeout, 10 seconds by default. The build option <code>--macro-timeout=SECONDS</code> changes it, and <code>run</code>, <code>check</code> and <code>test</code> accept it too. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.</li>
+<li><strong>Sandbox:</strong> The operating system holds these processes to the same capabilities, so they have no network and see no files but what <code>project.water</code> allows. <a href="permissions">Limits and permissions</a> has the details.</li>
+</ul>
+<p><code>Ast.expand(node)</code> gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. <code>node</code> can be an expression, statements or items.</p>
+<ul>
+<li>A name that is no macro stays as it is where a function call could stand. A block call that can only be a macro is the usual error.</li>
+<li>Macros that expand without end stop at a depth of 200, which counts from the outermost call in the program.</li>
+<li>The result can be returned: expanding it again changes nothing. Code in a <code>quote:</code> is not expanded before it is used.</li>
+<li>Expansion runs in the compiler, so it needs no capability. The time it takes counts for the time limit of the macros that run, not of the one that waits.</li>
+</ul>
+<p>They pattern-match directly on the 4 reader node types:</p>
+<pre><code class="language-water"># Example: compile-time state machine macro
+macro protocol(name, body):
+  var out: [Ast] = []
+  for state_group in body.groups():
+    # Match `state Name: &lt;transitions&gt;`
+    let state_name = state_group.at(1)
+    let transitions = state_group.block()
+    out.push!(quote:
+      struct $(state_name):
+        _private: ()
+    )
+    for tr in transitions.groups():
+      out.push!(build_transition(state_name, tr))
+  Ast.block(out)
+
+</code></pre>
+<h2 id="expansion-order--error-reporting"><a href="#expansion-order--error-reporting">Expansion Order &amp; Error Reporting</a></h2><ul>
+<li><strong>Outside-in expansion:</strong> Outer macros expand before inner macros, allowing an outer DSL macro (like <code>router</code> or <code>packet</code>) to inspect or rewrite its entire body before inner macros run.</li>
+<li><strong>Source span preservation:</strong> Every <code>Ast</code> node spliced from a caller retains its original <code>file:line:col</code> span. Type errors inside macro-generated code point back to the caller&#39;s offending expression, with a secondary note showing the macro definition.</li>
+<li><strong>Macro-defined diagnostics:</strong> Macros can emit custom compile errors anchored to any input node via <code>Ast.error(node, &quot;duplicate route&quot;)</code>. With <code>at: n</code>, the error points at byte <code>n</code> of <code>node.text()</code>, such as a place inside a row of raw text.</li>
+</ul>
+<h2 id="comptime-evaluation"><a href="#comptime-evaluation"><code>comptime</code> Evaluation</a></h2><p>For type-aware metaprogramming (serialization, reflection, lookup tables, static assertions), <code>comptime</code> runs pure Water code after typechecking:</p>
+<ul>
+<li><code>comptime:</code> blocks and <code>comptime(expr)</code> expressions evaluate at compile time and fold to constants.</li>
+<li><code>comptime</code> functions can inspect struct fields via <code>TypeInfo</code> (<code>fields_of&lt;T&gt;()</code>) to generate zero-overhead serializers, hashers, or <code>SoA&lt;T&gt;</code> layouts without writing string-based code generators.</li>
+</ul>
+</main>
+<nav><p>before: <a href="permissions">Limits and permissions</a> · next: <a href="concurrency">Concurrency</a></p></nav>
+<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+</body></html>

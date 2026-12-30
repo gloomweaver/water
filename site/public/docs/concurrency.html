@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Concurrency - Water</title><meta name="description" content="scopes, tasks and channels"><style>
+:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}
+</style></head><body>
+<nav><a href="/">Water</a> / <a href="./">docs</a></nav>
+<h1>Concurrency</h1>
+<nav aria-label="On this page"><ul><li><a href="#scopes-and-tasks">Scopes and Tasks</a></li><li><a href="#capabilities-in-tasks">Capabilities in Tasks</a></li><li><a href="#channels">Channels</a></li><li><a href="#waiting-and-cancellation">Waiting and Cancellation</a></li><li><a href="#backends">Backends</a></li></ul></nav>
+<main>
+<p>Starting concurrent work is an effect like any other, so it is a capability. There is no <code>async</code>, no <code>await</code> and no keyword for tasks.</p>
+<h2 id="scopes-and-tasks"><a href="#scopes-and-tasks">Scopes and Tasks</a></h2><pre><code class="language-water">cap Scope:
+  fn spawn(task: fn())
+
+</code></pre>
+<p><code>Scope.default()</code> is the system&#39;s handler. It is only allowed as the value of a <code>with</code>:</p>
+<pre><code class="language-water">fn fetch_all(urls: [Str], out: Chan&lt;Str&gt;):
+  with scope: Scope = Scope.default()
+  for url in urls:
+    scope.spawn(fn():
+      out.send(render(url))
+    )
+
+</code></pre>
+<ul>
+<li><strong>Lifetime:</strong> Leaving the block around the <code>with</code> waits until every task of the scope has finished, whether the block ends normally, through <code>return</code>, <code>break</code> or <code>continue</code>, or through <code>?</code>. A task never outlives its scope.</li>
+<li><strong>Signatures:</strong> A function that starts tasks in its caller&#39;s scope takes <code>scope: cap Scope</code>, which can be auto-threaded. A function that binds <code>Scope.default()</code> itself needs no parameter, because all of its tasks end before it returns.</li>
+<li><strong>Captures:</strong> A task is an ordinary function value. It gets its own copy of every variable it uses, <code>var</code> or not, so tasks never share a variable. A channel is the one exception (below).</li>
+<li><strong>Capabilities:</strong> The function literal written directly in <code>scope.spawn(...)</code> may use capabilities from outside, by name or through auto-threading. No other function value may (<a href="capabilities">Capabilities</a>). The rules are below.</li>
+<li><strong>Results:</strong> <code>spawn</code> returns <code>()</code>. Results travel through channels.</li>
+<li><strong>Other handlers:</strong> <code>Scope</code> can be handled like any capability. A handler whose <code>spawn</code> calls <code>task()</code> runs the tasks one after the other, which makes tests repeatable.</li>
+</ul>
+<h2 id="capabilities-in-tasks"><a href="#capabilities-in-tasks">Capabilities in Tasks</a></h2><pre><code class="language-water">fn serve(jobs: [Job], io: cap Stdio):
+  with scope: Scope = Scope.default()
+  for job in jobs:
+    scope.spawn(fn():
+      io.print(run(job))
+    )
+
+</code></pre>
+<p>Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, <code>with name: Cap = value</code> and other handlers:</p>
+<ul>
+<li><strong>No changing variables:</strong> A task can use the system&#39;s capabilities, which work from several tasks at once, and handlers that use no <code>var</code>, <code>inout</code> parameter or arena from outside, not even to read it. A handler that uses such a handler is rejected too. To collect something from tasks, let the handler send it through a channel.</li>
+<li><strong>Lifetime:</strong> A capability that a task uses must be bound before the task&#39;s scope, so that it is still there when the scope waits.</li>
+</ul>
+<p>A function shows neither fact in its signature. If <code>fn work(log: cap Log)</code> uses <code>log</code> in a task, the error appears at the call that passes a handler with a changing variable, even if there are other functions in between.</p>
+<p>The compiler has to see every call for this. It rejects a function whose capability parameter reaches a task if that function is used as a value, and it rejects capability parameters of function literals and of a capability&#39;s own operations in tasks.</p>
+<p>A handler for <code>Scope</code> can only call the <code>task</code> it gets or pass it to another <code>spawn</code>. It cannot store it.</p>
+<h2 id="channels"><a href="#channels">Channels</a></h2><p>A <code>Chan&lt;T&gt;</code> is a bounded queue of values of type <code>T</code>:</p>
+<pre><code class="language-water">let ch = Chan.new&lt;Int&gt;(capacity: 8)
+
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Operation</th>
+<th>Result</th>
+<th>When it cannot go on at once</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>ch.send(val)</code></td>
+<td><code>() | ClosedErr</code></td>
+<td>waits while the buffer is full</td>
+</tr>
+<tr>
+<td><code>ch.recv()</code></td>
+<td><code>T | ClosedErr</code></td>
+<td>waits while the buffer is empty</td>
+</tr>
+<tr>
+<td><code>ch.try_send(val)</code></td>
+<td><code>() | FullErr | ClosedErr</code></td>
+<td>returns <code>FullErr</code></td>
+</tr>
+<tr>
+<td><code>ch.try_recv()</code></td>
+<td><code>T | EmptyErr | ClosedErr</code></td>
+<td>returns <code>EmptyErr</code></td>
+</tr>
+<tr>
+<td><code>ch.close()</code></td>
+<td><code>()</code></td>
+<td>never waits</td>
+</tr>
+</tbody></table>
+<ul>
+<li><strong>Capacity:</strong> It must be at least 1; otherwise creating the channel stops the program. The type argument can be left out where the expected type gives it: <code>let ch: Chan&lt;Int&gt; = Chan.new(8)</code>.</li>
+<li><strong>Order:</strong> Values come out in the order in which they went in.</li>
+<li><strong>Closing:</strong> Closing again does nothing. After it, <code>send</code> and <code>try_send</code> return <code>ClosedErr</code>, also in tasks that are already waiting. <code>recv</code> and <code>try_recv</code> first hand out the values still in the buffer, then return <code>ClosedErr</code>.</li>
+<li><strong>Ownership:</strong> <code>send</code> takes its value like a <code>sink</code> parameter, and drops it if the channel is closed. <code>recv</code> gives the value to the receiver. <code>try_send</code> leaves the variable with the caller, so that it can be sent again after <code>FullErr</code>.</li>
+<li><strong>Shared handles:</strong> Water&#39;s variables are otherwise independent of each other, but a <code>Chan&lt;T&gt;</code> is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no <code>&amp;</code>.</li>
+<li><strong>Memory:</strong> The channel is freed with its last handle, together with the values nobody received. Two channels that hold each other are never freed.</li>
+<li><strong>Element types:</strong> <code>T</code> cannot be <code>ClosedErr</code> or <code>EmptyErr</code>, or a union with one of them, because the result of <code>recv</code> would be ambiguous. Such an error can be sent inside a struct, such as <code>Some&lt;T&gt;</code>. Capabilities and arenas cannot be sent.</li>
+</ul>
+<h2 id="waiting-and-cancellation"><a href="#waiting-and-cancellation">Waiting and Cancellation</a></h2><p>Nothing cancels a task. A task that waits on a channel goes on when another task uses or closes that channel, and leaving a scope waits for it. So a scope that is left while one of its tasks waits on an open channel <strong>never ends</strong>. Close the channel on every way out:</p>
+<pre><code class="language-water">fn first_line(path: Str) -&gt; Str | ClosedErr | EmptyErr:
+  let lines = Chan.new&lt;Str&gt;(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    produce(lines)
+  )
+  let first = lines.recv()
+  lines.close()  # `produce` may be waiting in `send`; it now gets ClosedErr
+  let line = first?
+  if line.len() == 0:
+    return EmptyErr(msg: &quot;no text&quot;)
+  line
+
+</code></pre>
+<p>A task that fails an assertion or panics stops the whole program.</p>
+<h2 id="backends"><a href="#backends">Backends</a></h2><ul>
+<li><strong>Native:</strong> Each task is an operating system thread. A channel is a ring buffer with a mutex and two condition variables, <code>not_full</code> and <code>not_empty</code>.</li>
+</ul>
+</main>
+<nav><p>before: <a href="macros">Macros</a> · next: <a href="tests">Tests</a></p></nav>
+<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+</body></html>

@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Errors and optional values - Water</title><meta name="description" content="None, error, ?, ?? and else"><style>
+:root{color-scheme:light dark}
+body{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}
+h1{line-height:1.2}h2{margin-top:2.6em}h3{margin-top:2em}h1,h2,h3,h4{text-wrap:balance}
+h2>a,h3>a,h4>a{color:inherit;text-decoration:none}h2>a:hover,h3>a:hover,h4>a:hover{text-decoration:underline}
+code,pre{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}
+pre{overflow-x:auto;padding:.8em 1em;background:light-dark(#f3f5f7,#1b1e21)}pre code{font-size:inherit}
+:not(pre)>code{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}
+table{display:block;overflow-x:auto;border-collapse:collapse}td,th{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}
+nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}
+</style></head><body>
+<nav><a href="/">Water</a> / <a href="./">docs</a></nav>
+<h1>Errors and optional values</h1>
+<nav aria-label="On this page"><ul><li><a href="#optional-values-and-errors">Optional Values and Errors</a></li><li><a href="#groups-of-errors">Groups of Errors</a></li></ul></nav>
+<main>
+<h2 id="optional-values-and-errors"><a href="#optional-values-and-errors">Optional Values and Errors</a></h2><p><code>None</code> and the types declared with <code>error</code> are the <em>failures</em> of a union, in whatever order it lists its members. All other members are its <em>value</em>. If several are left, the value is their union.</p>
+<pre><code class="language-water">error NotFound
+error BadLine:
+  line: Int
+
+fn load(path: Str, fs: cap Fs) -&gt; Config | NotFound | BadLine:
+  let text = read(path, fs) else:
+    return NotFound
+  let name = field(text, &quot;name&quot;) ?? &quot;unnamed&quot;
+  let port = number(field(text, &quot;port&quot;) ?? &quot;80&quot;) else(err):
+    log(&quot;bad port: {err}&quot;)
+    return BadLine(line: err.line)
+  Config(name: name, port: port, limits: limits(text)?)
+
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>Form</th>
+<th>On a value</th>
+<th>On a failure</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>x?</code></td>
+<td>the value</td>
+<td>returns the failure from the function, whose result type must have room for it</td>
+</tr>
+<tr>
+<td><code>a ?? b</code></td>
+<td>the value</td>
+<td><code>b</code>, which is evaluated only then</td>
+</tr>
+<tr>
+<td><code>let x = a else:</code></td>
+<td><code>x</code> is the value</td>
+<td>runs the <code>Block</code></td>
+</tr>
+<tr>
+<td><code>let x = a else(err):</code></td>
+<td><code>x</code> is the value</td>
+<td>runs the <code>Block</code>, where <code>err</code> is the failure</td>
+</tr>
+</tbody></table>
+<ul>
+<li>All four need a union with at least one failure and at least one value (<code>E100</code>).</li>
+<li><strong>An error can be dropped by mistake:</strong> A statement whose value may be an error, such as <code>fs.write(a, b)</code> alone, compiles, and nobody hears of the error. <code>?</code>, <code>else</code> or <code>match</code> handle it.</li>
+<li><strong><code>??</code></strong> gives the value&#39;s type, and <code>b</code> must fit it. If <code>b</code> can fail as well, so can the result: <code>find(a) ?? find(b)</code> is optional, and <code>find(a) ?? find(b) ?? 0</code> is not. It binds looser than arithmetic and tighter than comparisons: <code>n ?? 0 &gt; 3</code> is <code>(n ?? 0) &gt; 3</code>, and <code>n ?? 1 + 2</code> is <code>n ?? (1 + 2)</code>.</li>
+<li><strong><code>else</code> of a <code>let</code></strong> stands in the same <code>Group</code> as the <code>let</code> or <code>var</code>. Its <code>Block</code> must not reach its end (<code>E127</code>): it ends with <code>return</code>, <code>break</code>, <code>continue</code>, or a call that never returns. The variable does not exist in it. The type can be left out; if it is written, it is the type of the variable, without the failures.</li>
+<li><strong><code>else(err)</code>:</strong> <code>err</code> exists only in the <code>Block</code>. Its type is the union of all failures, or the single one there is. If that is only <code>None</code>, naming it is an error (<code>E127</code>).</li>
+<li>A failure that was allocated in an arena is copied out when <code>?</code> returns it, and before the <code>Block</code> of an <code>else(err)</code> runs.</li>
+<li><code>x.value_or(b)</code>, <code>x.has_value()</code> and <code>x.expect(msg)</code> divide a union in the same way.</li>
+</ul>
+<p>The same <code>else</code> can follow an expression on its own: <code>log.write(line) else(err):</code>. At the end of a function or block, the value of the expression is the value of the whole.</p>
+<h2 id="groups-of-errors"><a href="#groups-of-errors">Groups of Errors</a></h2><pre><code class="language-water">error FsError:
+  path: Str       # every member has this
+  Denied
+  NotFound
+  Other:
+    msg: Str      # only this one has it
+
+fn load(path: Str) -&gt; Str | FsError:
+  return FsError.Denied(path: path) if path.starts_with(&quot;/etc&quot;)
+  read(path)?
+
+fn title(path: Str) -&gt; Str | FsError:
+  match load(path):
+    text: Str -&gt; text
+    FsError.NotFound -&gt; &quot;untitled&quot;
+    e: FsError -&gt; e
+
+</code></pre>
+<ul>
+<li><strong>Members:</strong> A line with a type is a field that all members have. A bare name, or a name with a <code>Block</code> of fields, is a member. Each member is an error type of its own with the shared fields first, and is always written with the name of the group.</li>
+<li><strong>The group</strong> is the union of its members. So <code>?</code>, <code>else</code>, <code>is</code> and <code>match</code> work on it as on any union, and a function can promise less with <code>-&gt; Str | FsError.NotFound</code>. There is no value that is only an <code>FsError</code>.</li>
+<li><strong>Shared fields</strong> can be used without knowing the member: <code>e.path</code>. This works for every union whose members are structs that have a field with the same name and type at the same place.</li>
+<li>A member with a single field can be made without its name: <code>MailError.Transport(err)</code>.</li>
+<li>A group has no type parameters and no functions, and its members are not groups.</li>
+</ul>
+<p><code>x is T</code> tests whether a union holds a <code>T</code>, which may itself be a union: <code>result is NotFound | BadLine</code>. A test that is always true (<code>E102</code>) or never true (<code>E100</code>) is an error. Where the answer is known, a variable has the type that was found:</p>
+<pre><code class="language-water">if size is Int and size &gt; 0:
+  allocate(size)
+if name is None:
+  return
+else:
+  greet(name)
+
+</code></pre>
+<ul>
+<li>This holds in the <code>Block</code>, in the <code>else</code>, and in the rest of an <code>and</code> or <code>or</code>, also with <code>not</code>. It applies to variables, not to fields or other expressions, and not to a variable that the code there changes.</li>
+</ul>
+<p>A union cannot tell equal types apart. If a type parameter makes two of its members the same, that is an error (<code>E126</code>): <code>fn first&lt;T&gt;(xs: [T]) -&gt; T?</code> cannot be called with a <code>[Int?]</code>. <code>Some&lt;T&gt;</code>, a struct with one field <code>value</code>, keeps them apart: <code>Some&lt;Int?&gt;?</code>.</p>
+</main>
+<nav><p>before: <a href="language">The language</a> · next: <a href="capabilities">Capabilities</a></p></nav>
+<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+</body></html>

@@ -4,7 +4,7 @@
 
 ```sh
 ./bootstrap.sh                                # downloads the release that the page is about
-npm install --prefix target binaryen
+npm install --prefix target binaryen marked
 WASM_OPT=target/node_modules/.bin/wasm-opt site/build.py
 ```
 
@@ -20,5 +20,7 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
   * `cap Paint` in `paint.water` has two handlers: one sends the shapes to the GPU, the other calls the same functions for each pixel.
   * With a GPU all pictures that can be seen are on one canvas behind the text, drawn in the page's own frame. Without one, `painter.js` runs in workers, so that the page scrolls while they work.
   * `pixels.water` and `numbers.water` are two more macros: for pictures in the source, and for structs that are filled from the page's numbers.
+* `docs.py` makes the plain pages in `public/docs` from the README, `docs/` and the comments in `std/`. They are for the release that the page is about,
+  so `NOT_YET` at its start takes out what these describe and the release does not have.
 * `wasm/` runs programs as WebAssembly. `wasm.c` is the runtime without an operating system, and `water.js` is what a program reaches of the page.
 * `fonts/` has OpenMono and Anton with their license, the SIL Open Font License 1.1.
