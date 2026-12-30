@@ -112,7 +112,7 @@ async function webgpu(cv) {
   const cx = cv.getContext("webgpu"),
     format = navigator.gpu.getPreferredCanvasFormat(),
     size = 13, // numbers for each shape
-    most = 4096, // shapes in a frame
+    most = 40960, // shapes in a frame. A dot for each particle is one
     slot = 64, // numbers between what two pictures are told, since the GPU wants 256 bytes
     room = new Float32Array(most * size),
     told = new Float32Array(16 * slot),
@@ -172,7 +172,7 @@ return w_paint(i32(s.a.x),p.x,p.y,place.z,place.t,s.a.y,s.a.z,s.a.w,s.b.x,s.b.y,
   const fill = (old, wide, numbers) => {
     const high = numbers.length / 4 / wide;
     if (old?.wide != wide || old.high != high || old.device != device) {
-      old?.on.destroy();
+      old?.on?.destroy();
       const on = device.createTexture({ size: [wide, high], format: "rgba32float", usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST });
       old = { on, wide, high, device, view: on.createView() };
     }
@@ -213,7 +213,7 @@ return w_paint(i32(s.a.x),p.x,p.y,place.z,place.t,s.a.y,s.a.z,s.a.w,s.b.x,s.b.y,
       room.set(all, list.count * size);
       told.set([cv.width, cv.height, x, y, w / wide, t], list.length * slot);
       const old = fields[pic],
-        now = field ? fill(old, field.wide, field.numbers) : (old ?? fixed[0]);
+        now = field ? fill(old, field.wide, field.numbers) : (old ?? { view: fixed[0].view });
       field = null;
       if (now != old || !now.group) {
         now.group = device.createBindGroup({
@@ -386,7 +386,7 @@ function serve() {
     else if (cv) my.hang(who, cv);
     else {
       const done = await (job.keep ? my.keep(job) : my.draw(who, job));
-      postMessage({ id, done }, done.field ? [done.shapes.buffer, done.field.numbers.buffer] : []);
+      postMessage({ id, done }, [done.shapes, done.field?.numbers].flatMap((it) => it?.buffer ?? []));
     }
   };
 }

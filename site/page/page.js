@@ -207,7 +207,7 @@ function film(cv, pic, make, most) {
   const ahead = async (job, dt) => {
     late += dt;
     if (kept) {
-      art.glass.table(4, kept.field.wide, kept.field.numbers);
+      if (kept.field) art.glass.table(4, kept.field.wide, kept.field.numbers);
       art.glass.draw(kept.shapes, job.t, job);
     }
     if (busy || !s.helper) return;
@@ -681,6 +681,7 @@ addEventListener("load", async () => {
     slider = $("#many"),
     hand = { x: 448, y: 208, dx: 0, dy: 0, since: 0, splash: 0 };
   let many = usual,
+    dots = 0,
     said;
   // How many there are. After a turn of the slider that takes a few seconds, because they come and go one by one
   const say = (n) => n && n != said && ($("#parts").textContent = (said = n).toLocaleString("en"));
@@ -697,12 +698,17 @@ addEventListener("load", async () => {
     touch();
   };
   slider.oninput();
+  $("#dots").onclick = (e) => {
+    dots = 1 - dots;
+    e.currentTarget.setAttribute("aria-pressed", !!dots);
+    touch();
+  };
   const s = film(
     cv,
     "liquid",
     (dt) => {
       const pull = hand.since && now() - hand.since > 0.2 ? 1 : 0,
-        s = [many, Math.min(0.7, dt * 33), hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash, usual];
+        s = [many, Math.min(0.7, dt * 33), hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash, usual, dots];
       hand.dx = hand.dy = hand.splash = 0;
       return s;
     },
