@@ -90,11 +90,18 @@ struct Local:
   lent: Int = NOTHING
   gives: Bool = false
   task: Bool = false
+  mixed: Bool = false  # see `Mixed`
 
   fn named(self, name: Str, mark: Int) -> Bool:
     self.mark == mark and self.name == name
   fn found(self) -> Bool:
     self.t >= 0
+
+# In `let t = if low then s.lower() else s`, the text is new in one branch and borrowed in the other. `own` of the text says which at
+# run time. `lives` are the cleanups that the borrowed ones count on.
+struct Mixed:
+  on: Bool = false
+  lives: [Int] = []
 
 # A place in memory. A whole element of an SoA has no single address, but a list and an index: `row` and `at`.
 struct Loc:
@@ -187,6 +194,11 @@ struct Fx:
   busy: [[Str]] = []  # of those, the variables that the call itself changes
   # Cleanups that a `match` or `for` around the current code still needs.
   pins: [Int] = []
+  # Cleanups that a value from one of several branches may count on, besides its own.
+  tied: [Int] = []
+  # The first cleanup of a `let` whose branches may give a `Mixed` text, or -1.
+  mix: Int = -1
+  mixed: Mixed = Mixed()
   # Where the variables of each open block start in `locals`.
   blocks: [Int] = []
   # How the open blocks use variables.
@@ -687,7 +699,7 @@ struct Gen:
     true
   # Whether other code still counts on what the variable `id` owns.
   fn borrowed(self, life: Int, id: Int) -> Bool:
-    return true if self.fs[self.top].pins.contains(life)
+    return true if self.fs[self.top].pins.contains(life) or self.fs[self.top].tied.contains(life)
     for i in 0..self.fs[self.top].locals.len():
       return true if self.fs[self.top].locals[i].life == life and self.fs[self.top].locals[i].id != id
     false
@@ -708,6 +720,8 @@ struct Gen:
     # A constant stays: it owns nothing, and the next call of this function needs it.
     if not addr.starts_with("$"):
       self.o!("call $memset(l " + addr + ", w 0, l " + str(n) + ")")
+    if self.fs[self.top].locals[i].mixed:
+      self.o!("call $rt_str_leave(l {s})")
     var x = v
     x.r = s
     self.temp!(x)

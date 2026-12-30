@@ -52,6 +52,8 @@ fixes things.
 
 **Fixed:**
 
+* After `let t = if c then a else b`, passing `a` to a `sink` parameter could free the text or list that `t` stood for. The same went for `match` and `for`
+  over such a value.
 * `let x = a ?? b ?? c` was an error if `c` could fail as well.
 * `water fmt` refused a file with a comment between a text block and the `)` after it.
 * `water lint` said that an import with the name of a hidden helper, such as `words`, is never used.

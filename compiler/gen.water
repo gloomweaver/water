@@ -391,10 +391,17 @@ fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
 
 # `Gen.own` for the value of `e`. A variable that nothing uses afterwards gives its value away instead of copying it.
 fn own_of(g: inout Gen, v: sink V, e: Expr) -> V:
-  if v.shared != OWN and v.whole:
-    let n = e.kind
-    return g.move_out!(v, n.s, n.mark) if n is Name and g.last_use(n.s, n.mark, v)
+  let n = e.kind
+  if v.shared != OWN and n is Name:
+    return g.move_out!(v, n.s, n.mark) if (v.whole or is_mixed(g, n)) and g.last_use(n.s, n.mark, v)
   g.own!(v)
+fn is_mixed(g: Gen, n: Name) -> Bool:
+  let i = g.find_local(n.s, n.mark)
+  i >= 0 and g.fs[g.top].locals[i].mixed
+# The same for the value of a block or function: other borrows are copied when their owner ends.
+fn leaving(g: inout Gen, v: sink V, e: Expr) -> V:
+  let n = e.kind
+  if v.t == STR and n is Name and is_mixed(g, n) then own_of(&g, v, e) else v
 
 # Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has to store it right
 # away.
@@ -542,6 +549,9 @@ fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V 
   if dead:
     v = never()
   else if i + 1 == b.len():
+    let e = b[i].kind
+    if e is Expr:
+      v = leaving(&g, v, e)
     v = g.as_want!(p, v, want, b[i].pos)?
   # Declarations have ended their statement already, and their cleanups last as long as the block.
   if dead or not declares(b[i]):
@@ -602,7 +612,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       match r.value:
         e: Expr:
           let v = expr_ty(&g, p, e, t)?
-          give_back(&g, p, v, e.pos)?
+          give_back(&g, p, leaving(&g, v, e), e.pos)?
         None:
           give_back(&g, p, unit(), s.pos)?
       never()
@@ -678,11 +688,19 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
     ast.MacroUse -> panic("the parser expands macros")
 
 fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> V | Error:
+  let mixes = match l.value.kind:
+    ast.If | ast.Match -> true
+    b: ast.Bin -> b.op == "??"
+    _ -> false
+  let around = replace(&g.fs[g.top].mixed, emit.Mixed())
+  g.fs[g.top].mix = if mixes and not l.changes and l.other.is_empty() then from else -1
   var v = match l.ty:
     t: ast.Ty:
       let want = g.ty!(p, t, l.name.pos)?
       if l.other.is_empty() then expr_ty(&g, p, l.value, want)? else with_else(&g, p, l, want)?
     None -> if l.other.is_empty() then untyped(&g, p, l.value)? else with_else(&g, p, l, ANY)?
+  g.fs[g.top].mix = -1
+  let mixed = replace(&g.fs[g.top].mixed, around)
   return never() if v.t == NEVER
   return fail("E105", l.value.pos, "an arena cannot be stored") if v.t == ARENA
   lasts(g, v, l.value.pos)?
@@ -694,7 +712,16 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     v = settle(&g, v, l.value, walk.of_block(b[k + 1..b.len()]))
   if g.ts.open(v.t):
     g.opens.push!(emit.Opened(name: l.name.s, t: v.t, pos: l.value.pos))
+  let n = g.fs[g.top].locals.len()
+  let life = v.life
   declare(&g, l.name, v, from, l.changes)
+  if mixed.on and g.fs[g.top].locals.len() > n:
+    g.fs[g.top].locals[n].whole = false
+    g.fs[g.top].locals[n].mixed = true
+    # What it may borrow from has to stay as long.
+    for x in mixed.lives:
+      let id = g.id!()
+      g.fs[g.top].locals.push!(Local(mark: -2, t: STR, id: id, life: x))
   unit()
 
 # The value of a variable without a type. What `[]` and `Map()` hold may become clear later.
@@ -1340,6 +1367,7 @@ struct Fork:
   cleanups: [emit.Cleanup]
   moved: [emit.Moved]
   after: [emit.Moved]
+  mix: Int = -1  # as in `emit.Gen`
   done: [Branch] = []
 
 fn fork(g: inout Gen) -> Fork:
@@ -1380,6 +1408,10 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
     t = UNIT
   else if w == ANY:
     t = g.union!(p, ts)
+  if not fresh:
+    for d in x.done:
+      if not d.dead and d.v.life > 0 and d.v.life != life:
+        g.fs[g.top].tied.push!(d.v.life)
   let empty = t == UNIT or t == NEVER
   let slot = if not empty then g.slot_for!(t) else "0"
   g.fs[g.top].body = x.pre
@@ -1387,11 +1419,22 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
   for d in x.done:
     g.fs[g.top].body += d.body
     if not d.dead and not empty:
+      if g.fs[g.top].mixed.on and d.v.t == STR and t != STR and d.v.shared == OWN and d.v.life > 0:
+        g.o!("call $rt_str_leave(l {d.v.r})")
       var v = g.conv!(p, d.v, t, pos)?
+      var borrows = false
       if fresh and v.shared != OWN:
-        v = g.copy!(v)
+        if x.mix >= 0 and t == STR and v.shared == FIXED and v.reg == 0 and (v.life == 0 or g.cleanup_at(v.life) < x.mix):
+          borrows = true
+          g.fs[g.top].mixed.on = true
+          if v.life > 0:
+            g.fs[g.top].mixed.lives.push!(v.life)
+        else:
+          v = g.copy!(v)
       reg = max(reg, v.reg)
       g.store!(t, v.r, slot)
+      if borrows:
+        g.store_int!("0", g.add!(slot, 16))
     g.jmp!(end)
     if d.after != "":
       g.place!(d.after)
@@ -1405,7 +1448,12 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
     return g.temp!(v)
   g.lent(t, r, reg, shared, life, false)
 
+# What a `let` around this said about `Mixed`, for its own branches only
+fn takes_mix(g: inout Gen, want: Int) -> Int:
+  let mix = replace(&g.fs[g.top].mix, -1)
+  if want == ANY or want == STR then mix else -1
 fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
+  let mix = takes_mix(&g, want)
   let from = g.fs[g.top].cleanups.len()
   let cond = expr_ty(&g, p, i.cond[0], BOOL)?
   let c = g.close!(from, cond)
@@ -1420,6 +1468,7 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   g.jnz!(c.r, yes, no)
   g.place!(yes)
   var x = fork(&g)
+  x.mix = mix
   let mark = g.fs[g.top].locals.len()
   debug.open(&g)
   narrow(&g, p, i.cond[0], true, walk.of_block(i.body))?
@@ -1434,7 +1483,9 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
     narrow(&g, p, i.cond[0], false, walk.of(i.other[0]))?
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
-      _ -> expr(&g, p, i.other[0], w)?
+      _:
+        g.fs[g.top].mix = if i.other[0].kind is ast.If | ast.Match then mix else -1
+        expr(&g, p, i.other[0], w)?
   emit.cut(&g.fs[g.top].locals, mark)
   debug.close(&g)
   end_branch(&g, &x, b, w, "")
@@ -2191,6 +2242,7 @@ fn payload(g: inout Gen, v: V, t: Int) -> V:
   g.lent(t, r, v.reg, v.shared, v.tied(), v.whole)
 
 fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Error:
+  let mix = takes_mix(&g, w)
   var v = expr(&g, p, m.of[0], ANY)?
   return v if v.t == NEVER
   if v.shared == VAR:
@@ -2209,6 +2261,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
   for _ in m.arms:
     nexts.push!(g.label!())
   var x = fork(&g)
+  x.mix = mix
   for i in 0..m.arms.len():
     let a = m.arms[i]
     let mark = g.fs[g.top].locals.len()
@@ -2240,6 +2293,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       if not without(g, g.ts.side(r.t, true), kept).is_empty() and r.t != NEVER and not g.ts.fails(r.t):
         r = g.conv!(p, r, want, a.body.pos)?
     else:
+      g.fs[g.top].mix = if a.body.kind is ast.If | ast.Match then mix else -1
       let y = expr(&g, p, a.body, w)?
       r = g.as_want!(p, y, w, a.body.pos)?
     emit.cut(&g.fs[g.top].locals, mark)
