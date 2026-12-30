@@ -1,5 +1,6 @@
 # Every picture on the page. A picture is a function from a point to a dot: how light it is, and how blue. `dither` turns the dots
 # into ink on black. The page only says which picture it wants, how large, when, and a few numbers about what is going on in it.
+import liquid
 #import "art.h" as c
 
 struct Dot:
@@ -271,37 +272,6 @@ fn disk(s: [F64], w: F64, h: F64, x: F64, y: F64) -> Dot:
     return Dot(light: if wrap(v * 100.0, 16.0) < 4.0 and u < long and u > -0.6 then 0.1 else 0.88, blue: 0.0)
   Dot(light: 0.26 + 0.14 * noise(x * 0.4, y * 0.4) - 0.1 * u, blue: 0.0)
 
-# s: whether a drop falls, where it is, and the heights of the water from -1 to 1
-fn pond(s: [F64], surface: [F64], w: F64, h: F64, t: F64, x: F64, y: F64) -> Dot:
-  if s[0] > 0.5:
-    let u = (x - s[1]) / 7.0
-    let v = (y - s[2]) / 8.0
-    let wide = max(0.0, 1.0 + v * 0.56)
-    if v > -1.8 and (if v < 0.0 then abs(u) < wide * sqrt(wide) else hypot(u, v) < 1.0):
-      return Dot(light: if u < -0.2 and v < 0.4 then 1.0 else 0.55 + 0.2 * v, blue: 1.0)
-  let i = Int(x)
-  let depth = y - surface[i]
-  return dust(x, y) if depth < 0.0
-  return Dot(light: 1.0, blue: 0.15) if depth < 1.5
-  let slope = (surface[min(surface.len() - 1, i + 9)] - surface[max(0, i - 9)]) / 18.0
-  let z = depth / (h * 0.58)
-  let a = noise(x * 0.028 + slope * 2.5 + t * 0.12, (depth + t * 4.0) * 0.085)
-  let b = noise(x * 0.07 - t * 0.2 + slope * 3.0, depth * 0.16 - t * 0.3)
-  let shine = clamp(slope * 1.5) * fade(depth * (0.05 + 0.05 * a)) * (0.35 + 0.9 * a)
-  let ray = max(0.0, 1.0 - abs(a - b) * 6.0) * (1.0 - z) * 0.55
-  let light = (0.62 - 0.5 * z) * (0.5 + 0.75 * a) + shine + ray * 0.6 + 0.1 * fade(depth * 0.2)
-  Dot(light: light * smooth(1.02, 0.75, z), blue: if shine > 0.55 then 0.25 else 1.0)
-
-fn surface_of(s: [F64], w: F64, h: F64) -> [F64]:
-  let last = s.len() - 4
-  var line = []
-  for x in 0..Int(w):
-    let at = F64(x) / w * F64(last)
-    let i = min(last - 1, Int(at))
-    let f = at - F64(i)
-    line.push!(h * 0.42 * (1.0 - mix(s[3 + i], s[4 + i], f * f * (3.0 - 2.0 * f))))
-  line
-
 # s: x, y, radius and how far it has burst, for each bubble
 fn bubbles(s: [F64], w: F64, h: F64, x: F64, y: F64) -> Dot:
   for i in 0..s.len() / 4:
@@ -369,6 +339,127 @@ fn tape(s: [F64], h: F64, t: F64, x: F64, y: F64) -> Dot:
   return Dot(light: 0.04 + 0.05 * hash(Int(x) >> 2, Int(y) >> 2), blue: 0.0) if v < 0.24
   dust(x, y)
 
+# How far a point is outside of a stroke that starts at x0, y0 with one radius and ends at x1, y1 with another
+fn limb(x: F64, y: F64, x0: F64, y0: F64, r0: F64, x1: F64, y1: F64, r1: F64) -> F64:
+  let dx = x1 - x0
+  let dy = y1 - y0
+  let k = clamp(((x - x0) * dx + (y - y0) * dy) / (dx * dx + dy * dy))
+  hypot(x - x0 - dx * k, y - y0 - dy * k) - mix(r0, r1, k)
+
+# Four letters of 5 by 7 dots, one number for each row
+const LETTERS = [16, 16, 16, 16, 16, 16, 31, 16, 16, 16, 16, 16, 16, 31, 17, 17, 17, 17, 17, 10, 4, 17, 27, 21, 21, 17, 17, 17]
+
+# The one who does the work. `shown` is how much light falls on it
+fn dragon(shown: F64, t: F64, x: F64, y: F64) -> Dot | None:
+  return None if x < 48.0 or shown <= 0.0
+  let breath = sin(t * 1.6) * 0.8
+  let hy = y - breath
+  let eye = hypot(x - 99.0, hy + 48.0)
+  if eye < 4.6:
+    let shut = wrap(t, 3.7) < 0.16
+    return Dot(light: shown * 0.95, blue: 0.0) if eye > 3.5 or abs(hy + 48.4) < 0.7
+    return Dot(light: shown * 0.3, blue: 0.0) if hy < -48.0 or shut
+    return Dot(light: if hypot(x - 97.2, hy + 46.4) < 1.5 then 0.0 else shown, blue: 0.0)
+  return Dot(light: 0.0, blue: 0.0) if hypot(x - 82.0, hy + 43.5) < 1.1 or limb(x, hy, 80.0, -36.5, 0.5, 93.0, -37.5, 0.5) < 0.0
+  if x >= 99.0 and x < 123.0 and y >= 17.0 and y < 24.0:
+    let i = Int((x - 99.0) / 6.0)
+    let bit = Int(x - 99.0) - i * 6
+    return Dot(light: shown, blue: 1.0) if bit < 5 and LETTERS[i * 7 + Int(y - 17.0)] >> (4 - bit) & 1 == 1
+    return NOTHING
+  return Dot(light: 0.0, blue: 0.0) if box(x, y, 111.0, 20.5, 15.0, 6.5, 2.0) < 0.0
+  let head = min(limb(x, hy, 104.0, -46.0, 10.0, 84.0, -41.0, 6.5), limb(x, hy, 108.0, -40.0, 9.0, 116.0, -10.0, 11.0))
+  let horns = min(limb(x, hy, 106.0, -54.0, 2.6, 118.0, -63.0, 0.6), limb(x, hy, 111.0, -49.0, 2.6, 125.0, -55.0, 0.6))
+  let arm = min(limb(x, y, 100.0, 4.0, 6.5, 74.0, 6.0, 5.0), limb(x, y, 74.0, 6.0, 5.0, 64.0, -22.0, 4.0))
+  let palm = min(box(x, y, 63.0, -25.5, 10.0, 3.0, 2.5), min(limb(x, y, 54.0, -26.0, 2.2, 52.0, -33.0, 1.0), limb(x, y, 73.0, -26.0, 2.2, 75.0, -33.0, 1.0)))
+  let body = min(limb(x, y, 114.0, -8.0, 13.0, 112.0, 27.0, 25.0), min(limb(x, y, 100.0, 48.0, 6.0, 84.0, 49.5, 4.5), limb(x, y, 124.0, 48.0, 6.0, 108.0, 49.5, 4.5)))
+  let tail = min(limb(x, y, 126.0, 42.0, 11.0, 146.0, 47.0, 6.0), limb(x, y, 146.0, 47.0, 6.0, 157.0, 34.0 + 3.0 * sin(t * 1.3), 1.5))
+  let d = min(min(min(head, horns), min(arm, palm)), min(body, tail))
+  if d < 0.0:
+    let scale = if wrap(x + floor(y / 4.0) * 3.0, 6.0) < 1.0 or wrap(y, 4.0) < 0.8 then 0.12 else 0.0
+    let light = if d > -1.3 then 0.95 else 0.2 + scale + 0.16 * noise(x * 0.1, y * 0.1) + 0.2 * clamp(1.0 + d / 6.0)
+    return Dot(light: light * shown, blue: 0.0)
+  # A wing: a bone, and skin with three folds
+  let bone = min(limb(x, y, 120.0, -8.0, 2.4, 138.0, -46.0, 1.6), limb(x, y, 138.0, -46.0, 1.6, 158.0, 12.0, 0.8))
+  return Dot(light: 0.9 * shown, blue: 0.0) if bone < 0.0
+  let u = (y + 46.0) / 58.0
+  let v = (x - 138.0 + 18.0 * u) / (38.0 * u + 0.01)
+  if u > 0.0 and v > 0.0 and v < 1.0 and u < 0.82 + 0.18 * abs(cos(v * TAU * 0.75)):
+    return Dot(light: shown * (0.2 + 0.35 * abs(sin(v * TAU * 0.75))), blue: 0.55)
+  for i in 0..3:
+    let age = wrap(t * 0.35 + F64(i) / 3.0, 1.0)
+    let r = 1.0 + age * 4.5
+    let puff = hypot(x - 78.0 + age * 9.0 + sin(age * 9.0) * 2.0, y + 45.0 + age * 20.0) - r
+    return Dot(light: shown * 0.6 * (1.0 - age), blue: 0.0) if puff < 0.0
+  None
+
+# A drop lifts sixteen bytes. s: how close we are, how much light falls on the dragon, how high the arms are, where the drop looks,
+# and whether it whistles
+fn lift(s: [F64], w: F64, h: F64, t: F64, px: F64, py: F64) -> Dot:
+  let size = min(w / 330.0, h / 130.0) * s[0]
+  let near = (s[0] - 1.0) / 0.5
+  let x = (px + 0.5 - w * 0.5) / size + mix(0.0, -28.0, near)
+  let y = (py + 0.5 - h * 0.5) / size + mix(0.0, -3.0, near)
+  let shown = s[1]
+  let up = s[2]
+  let strain = up * (1.0 - shown)
+  let shake = strain * sin(t * 31.0) * 0.7
+  # The drop
+  let dx = x + 28.0 - shake * 0.5
+  let bob = strain * abs(sin(t * 5.0)) * 1.5
+  let dy = y - 24.0 - bob
+  for side in 0..if abs(dx) < 32.0 then 2 else 0:
+    let k = if side == 0 then -1.0 else 1.0
+    let eye = hypot((dx - k * 5.5) * 1.15, dy + 1.0)
+    if eye < 4.0:
+      let squint = strain > 0.5 and abs(dy + 1.0) > 1.7
+      return Dot(light: if squint then 0.5 else if hypot(dx - k * 5.5 - s[3] * 2.0, dy + 1.0 - 0.5 * up) < 1.7 then 0.0 else 1.0, blue: if squint then 1.0 else 0.0)
+    # An arm goes from the side to the blocks, or hangs down
+    let hand_x = k * mix(19.0, 21.0, up)
+    let hand_y = mix(17.0, -51.0 - bob, up)
+    let elbow = k * mix(22.0, 25.0, up)
+    let arm = min(limb(dx, dy, k * 13.0, 2.0, 2.0, elbow, mix(9.0, -20.0, up), 1.7), limb(dx, dy, elbow, mix(9.0, -20.0, up), 1.7, hand_x, hand_y, 2.4))
+    return Dot(light: 0.95, blue: 1.0) if arm < 0.0
+    return Dot(light: 0.8, blue: 1.0) if limb(x + 28.0, y, k * 6.0, 40.0, 2.0, k * 7.5, 50.5, 2.0) < 0.0 or limb(x + 28.0, y, k * 7.5, 50.5, 2.0, k * 11.5, 51.0, 1.6) < 0.0
+  if s[4] > 0.5:
+    let mouth = hypot(dx - s[3] * 3.0, dy - 7.5)
+    return Dot(light: if mouth < 1.4 then 0.0 else 1.0, blue: 0.3) if mouth < 2.7
+    # The tune
+    for i in 0..2:
+      let age = wrap(t * 0.5 + F64(i) * 0.5, 1.0)
+      let nx = dx + 24.0 + age * 20.0
+      let ny = dy - 2.0 + age * 22.0 + 2.5 * sin(age * 9.0)
+      return Dot(light: 1.2 * (1.0 - age), blue: 0.2) if hypot(nx * 0.8, ny) < 2.3 or abs(nx - 2.0) < 0.7 and ny < 0.0 and ny > -9.0 or abs(ny + 8.0 - (nx - 2.0) * 0.5) < 1.1 and nx > 1.5 and nx < 6.0
+  else if up > 0.5:
+    let smile = dy - 7.0 + dx * dx * 0.05
+    return Dot(light: 0.0, blue: 0.0) if abs(dx) < 5.0 and abs(smile) < 0.9
+  else:
+    return Dot(light: 0.0, blue: 0.0) if abs(dx) < 3.0 and abs(dy - 8.0) < 0.8
+  let tip = max(0.0, 1.0 + dy / 34.0)
+  if dy > -34.0 and (if dy < 0.0 then abs(dx) < 16.0 * tip * sqrt(tip) else hypot(dx, dy) < 16.0):
+    let shine = hypot((dx + 8.5) * 1.6, dy - 1.0 + dx * 0.3) < 4.5 and dx < -9.0
+    return Dot(light: if shine then 1.0 else 0.62 - 0.02 * dx + 0.12 * noise(x * 0.2, y * 0.2 - t), blue: if shine then 0.1 else 1.0)
+  if strain > 0.5:
+    for i in 0..4:
+      let age = wrap(t * 1.3 + F64(i) * 0.25, 1.0)
+      let k = if i % 2 == 0 then -1.0 else 1.0
+      return Dot(light: 1.0 - age * 0.5, blue: 0.5) if hypot(dx - k * (11.0 + age * 17.0), dy + 18.0 + 22.0 * age * (1.0 - age * 1.7)) < 1.6
+  # The bytes, and who holds them
+  let front = dragon(shown, t, x, y)
+  let by = y + 36.0 - shake - bob * up
+  let along = (x + 100.0) / 11.0
+  if along >= 0.0 and along < 16.0 and abs(by) < 6.0:
+    let i = Int(along)
+    let bx = (along - F64(i)) * 11.0
+    return Dot(light: 0.95, blue: 0.0) if bx < 1.0 or bx > 10.0 or abs(by) > 5.0
+    let bit = hash(i * 9 + Int((bx - 1.0) / 2.25), Int((by + 6.0) / 3.0)) > 0.45
+    return Dot(light: if bit then 0.75 else 0.1, blue: 1.0)
+  match front:
+    d: Dot:
+      return d
+    None -> ()
+  return Dot(light: 0.45, blue: 0.0) if y > 53.0 and y < 54.0 and wrap(x, 9.0) < 6.0
+  if y > 53.0 then NOTHING else dust(px, py)
+
 # The slow light behind the title, not in dots but soft. s: x, y and the age of each ripple
 fn sea(pixels: inout [U32], s: [F64], w: F64, h: F64, t: F64):
   for j in 0..Int(h):
@@ -427,6 +518,8 @@ impl Page for Browser:
 
 fn main(ffi: cap Ffi.Unsafe):
   with page: Page = Browser.new()
+  # The liquid is the only picture that remembers something. It is made when it is wanted first
+  var water: [liquid.Liquid] = []
   while true:
     let p = page.next()
     let w = p.w
@@ -441,12 +534,21 @@ fn main(ffi: cap Ffi.Unsafe):
       3 -> dither(&pixels, w, h, (x, y) => tank(s, w, h, t, x, y))
       4 -> dither(&pixels, w, h, (x, y) => clock(s, w, h, t, x, y))
       5 -> dither(&pixels, w, h, (x, y) => disk(s, w, h, x, y))
+      # s: how many particles, the time since the last picture, where the pointer is, how it moved, whether it pulls, and how hard it splashes
       6:
-        let surface = surface_of(s, w, h)
-        dither(&pixels, w, h, (x, y) => pond(s, surface, w, h, t, x, y))
+        if water.len() == 0 or water[0].x.len() != Int(s[0]):
+          water = [liquid.Liquid.new(Int(s[0]))]
+        if s[7] > 0.0:
+          water[0].splash!(s[2], s[3], s[7])
+        if s[1] > 0.0:
+          water[0].move!(liquid.Hand(x: liquid.hold(s[2], 108.0, 788.0), y: liquid.hold(s[3], 100.0, 316.0), dx: s[4], dy: s[5], pull: s[6]), s[1])
+        water[0].paint!(w, h)
+        page.show(water[0].pixels, w, h)
+        continue
       7 -> dither(&pixels, w, h, (x, y) => bubbles(s, w, h, x, y))
       8 -> dither(&pixels, w, h, (x, y) => lanes(s, h, t, x, y))
       9 -> dither(&pixels, w, h, (x, y) => tape(s, h, t, x, y))
+      11 -> dither(&pixels, w, h, (x, y) => lift(s, w, h, t, x, y))
       # The ink in the bars of the first chart
       _ -> dither(&pixels, w, h, (x, y) => Dot(light: 0.3 + 0.75 * noise(x * 0.06, y * 0.3 + s[0] * 9.0), blue: s[0]))
     page.show(pixels, w, h)

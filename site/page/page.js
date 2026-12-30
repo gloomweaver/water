@@ -433,59 +433,100 @@ function errhtml(s) {
   document.fonts?.ready.then(wires);
 }
 
-// Pond
+// The liquid. liquid.water moves and draws it; this part says how much time went by and where the pointer is
 {
-  const M = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
-    flat = Array(72).fill(0),
-    box = $("#pond");
-  let fall = null;
-  const read = (l) => [...l].map((c) => (M.indexOf(c) - 31) / 31),
-    rest = (lines) => {
-      const z = read(lines.at(-1));
-      return z.reduce((a, b) => a + b, 0) / z.length;
-    };
-  const FALL = 0.42;
-  const st = stage(
-    "#pond",
-    "pond",
-    (s, t) => {
-      let row = flat,
-        drop = null;
-      if (fall) {
-        const a = calm.matches ? FALL + 1.1 : now() - fall.t;
-        if (a < FALL) drop = { x: (fall.col / 71) * s.w, y: mix(fall.y, s.h * 0.42, (a / FALL) ** 2) };
-        else {
-          const f = (a - FALL) * 30,
-            i = f | 0;
-          if (i < fall.rows.length - 1) {
-            const fade = 1 - step(fall.rows.length * 0.6, fall.rows.length - 1, f);
-            row = fall.rows[i].map((v, k) => (mix(v, fall.rows[i + 1][k], f - i) - fall.rest * Math.min(1, f / 40)) * fade);
-          } else fall = null;
-        }
-      }
-      return [+!!drop, drop?.x ?? 0, drop?.y ?? 0, ...row];
-    },
-    2.5,
-  );
-  const go = async (x, y) => {
-    const c = clamp(Math.round(x * 71), 0, 71),
-      o = await live("pond", ["" + c]);
-    if (!o) return;
-    const lines = o.split("\n");
-    fall = { col: c, t: now(), y: Math.min(y, 0.3) * st.h, rows: lines.map(read), rest: rest(lines) };
-    touch();
+  const cv = $("#liquid"),
+    cx = cv.getContext("2d"),
+    many = innerWidth < 640 ? 1024 : 2048,
+    hand = { x: 448, y: 208, dx: 0, dy: 0, since: 0, splash: 0 };
+  let img,
+    px,
+    seen = false,
+    fine = 1, // less than 1 on computers that are too slow for every pixel
+    cost = 0,
+    last = 0;
+  $("#parts").textContent = many.toLocaleString("en");
+  const size = () => {
+    const r = cv.getBoundingClientRect(),
+      z = Math.min(devicePixelRatio, 2, 1600 / r.width) * fine;
+    cv.width = Math.max(16, Math.round(r.width * z));
+    cv.height = Math.max(8, Math.round(r.height * z));
+    img = cx.createImageData(cv.width, cv.height);
+    px = new Uint32Array(img.data.buffer);
   };
-  box.onclick = (e) => {
-    const r = box.getBoundingClientRect();
-    go((e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height);
+  const draw = (dt) => {
+    const pull = hand.since && now() - hand.since > 0.2 ? 1 : 0;
+    if (art.draw("liquid", px, cv.width, cv.height, 0, [many, dt, hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash])) cx.putImageData(img, 0, 0);
+    hand.dx = hand.dy = hand.splash = 0;
   };
-  box.onkeydown = (e) => {
-    if (e.key == "Enter" || e.key == " ") {
-      e.preventDefault();
-      go(Math.random(), 0);
+  const loop = (ms) => {
+    if (!seen || calm.matches) return;
+    requestAnimationFrame(loop);
+    if (ms - last < 14) return;
+    const passed = clamp(ms - last, 0, 100),
+      a = performance.now();
+    last = ms;
+    draw(Math.min(0.7, passed * 0.033));
+    cost = mix(cost, performance.now() - a, 0.05);
+    if (cost > 11 && fine > 0.4) {
+      fine *= 0.8;
+      cost = 0;
+      size();
     }
   };
-  st.first = () => go(0.42, 0);
+  const show = () => {
+    if (!seen) return;
+    draw(0);
+    requestAnimationFrame(loop);
+  };
+  const at = (e) => {
+    const r = cv.getBoundingClientRect(),
+      x = ((e.clientX - r.left) / r.width) * 896,
+      y = ((e.clientY - r.top) / r.height) * 416;
+    if (e.type == "pointermove") {
+      hand.dx = clamp(hand.dx + x - hand.x, -40, 40);
+      hand.dy = clamp(hand.dy + y - hand.y, -40, 40);
+    }
+    hand.x = x;
+    hand.y = y;
+  };
+  const free = () => (hand.since = 0);
+  cv.onpointerenter = cv.onpointermove = at;
+  cv.onpointerdown = (e) => {
+    if (e.button) return;
+    at(e);
+    cv.setPointerCapture(e.pointerId);
+    hand.since = now();
+    hand.splash = 18;
+  };
+  cv.onpointerup = cv.onpointercancel = cv.onlostpointercapture = cv.onblur = free;
+  cv.onkeydown = (e) => {
+    const way = { ArrowLeft: [-36, 0], ArrowRight: [36, 0], ArrowUp: [0, -36], ArrowDown: [0, 36] }[e.key];
+    if (way) {
+      hand.x = clamp(hand.x + (hand.dx = way[0]), 0, 896);
+      hand.y = clamp(hand.y + (hand.dy = way[1]), 0, 416);
+    } else if (e.key == " " || e.key == "Enter") {
+      if (!e.repeat) {
+        hand.since = now();
+        hand.splash = 18;
+      }
+    } else return;
+    e.preventDefault();
+  };
+  cv.onkeyup = free;
+  size();
+  ready.then(() => {
+    new ResizeObserver(() => {
+      size();
+      if (seen) draw(0);
+    }).observe(cv);
+    new IntersectionObserver((e) => {
+      const was = seen;
+      seen = e[0].isIntersecting;
+      if (!was) show();
+    }).observe(cv);
+    calm.addEventListener("change", show);
+  });
 }
 
 // Arena
@@ -737,3 +778,25 @@ function errhtml(s) {
 
 for (const l of $$("[data-tabs]")) l.pick(0);
 requestAnimationFrame(frame);
+
+// Who really lifts the bytes. It starts when it is seen, and again every 13 seconds
+{
+  const pun = $("#pun");
+  let from = 0;
+  const s = stage(
+    "#lift",
+    "lift",
+    () => {
+      const t = calm.matches ? 9 : (now() - from) % 13,
+        back = 1 - step(12.2, 12.9, t),
+        shown = step(3, 4.6, t) * back;
+      if (t > 7) pun.classList.remove("wait");
+      return [mix(1.5, 1, shown), shown, 1 - step(6.2, 6.8, t) * back, (step(4.8, 5.1, t) - 2 * step(6.9, 7.2, t)) * back + step(12.2, 12.9, t), t > 7.2 && t < 12.2 ? 1 : 0];
+    },
+    innerWidth < 640 ? 1 : 2,
+  );
+  s.first = () => {
+    from = now();
+    if (!calm.matches) pun.classList.add("wait");
+  };
+}

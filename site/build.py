@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Makes the page: target/site/index.html, one file with everything in it. README.md says what it needs."""
-import base64, html, json, os, re, shutil, subprocess, sys
+import base64, html, json, os, re, shutil, subprocess, sys, textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / "target/site"
 GITHUB = "https://github.com/gloomweaver/water"
-LIVE = "menu pond search longest tank tank_fixed errs cap".split()  # the programs that run in the page
+LIVE = "menu search longest tank tank_fixed errs cap".split()  # the programs that run in the page
 TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
 
 
@@ -139,7 +139,7 @@ def messages():
 
 def region(name, part):  # the lines between `# @part` and `# @end`
     text = (PROGRAMS / f"{name}.water").read_text()
-    return re.search(rf"^# @{part}\n(.*?)^# @end", text, re.S | re.M)[1].rstrip("\n")
+    return textwrap.dedent(re.search(rf"^ *# @{part}\n(.*?)^ *# @end", text, re.S | re.M)[1]).rstrip("\n")
 
 
 def code(m):  # %%code:program:part:id=..|mark=..|note=..%%
@@ -181,6 +181,8 @@ ICON = (
 
 def page(rec, err, programs):
     read = lambda path: (HERE / path).read_text()
+    liquid = read("page/liquid.water")  # its license goes into the page too
+    notice = liquid[liquid.index("# MIT License"):liquid.index("\n\n", liquid.index("# MIT License"))].replace("\n# ", "\n").replace("\n#", "\n")[2:]
     body = re.sub(r"%%code:(.*?)%%", code, read("page/body.html"))
     body = body.replace("%%ASM%%", "\n".join(asm_line(*a) for a in ASM)).replace("%%GH%%", GITHUB)
     fonts = "\n".join([
@@ -192,6 +194,8 @@ def page(rec, err, programs):
 <meta name="description" content="Water is a small programming language that compiles to native programs, without a garbage collector and without lifetimes to write down.">
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="{ICON}">
 <!-- Fonts: OpenMono (c) Renzhi Li, Ahmed Hatem, Anomaly. Anton (c) The Anton Project Authors. Both under the SIL Open Font License 1.1, https://openfontlicense.org -->
+<!-- The liquid follows a program under this license:
+{notice} -->
 <style>{fonts}
 {read("page/style.css")}</style></head><body>
 {body}
@@ -212,6 +216,7 @@ OUT.mkdir(parents=True, exist_ok=True)
 PROGRAMS = OUT / "programs"  # with the library for HTML from the examples next to them
 shutil.copytree(HERE / "programs", PROGRAMS, dirs_exist_ok=True)
 shutil.copy(ROOT / "examples/html.water", PROGRAMS)
+shutil.copy(HERE / "page/liquid.water", PROGRAMS)
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
     asyncify = ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]

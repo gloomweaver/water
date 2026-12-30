@@ -6,7 +6,7 @@ const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v),
     return v * v * (3 - 2 * v);
   };
 const compile = async (s) => WebAssembly.compile(Uint8Array.from(atob(s), (c) => c.charCodeAt(0)));
-const PIC = { sea: 0, glasses: 1, pipe: 2, tank: 3, clock: 4, disk: 5, pond: 6, bubbles: 7, lanes: 8, tape: 9, ink: 10 };
+const PIC = { sea: 0, glasses: 1, pipe: 2, tank: 3, clock: 4, disk: 5, liquid: 6, bubbles: 7, lanes: 8, tape: 9, ink: 10, lift: 11 };
 const art = {
   ex: null,
   ask: null,
