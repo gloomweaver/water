@@ -194,6 +194,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "answer" -> answer(j, set)
     "still" -> still(j, set)
     "option" -> option(j, set, w)
+    "deep" -> deep(j, set, w)
     "project" -> in_project(j, set, w)
     "archive" -> fetched(j, set)
     "c library" -> with_c(set)
@@ -324,6 +325,9 @@ fn options(jobs: inout [Job]):
     jobs.push!(Job(kind: "option", name: command + " --macro-timeout=1", src: value, want: "E130"))
   for bad in ["0", "x", ""]:
     jobs.push!(Job(kind: "option", name: "check --macro-timeout=" + bad, src: spin, want: "--macro-timeout needs"))
+  for command in ["check", "lint", "fmt"]:
+    for name in ["sum", "if", "brackets", "calls", "functions", "blocks", "else if"]:
+      jobs.push!(Job(kind: "deep", name: command, src: name))
   jobs.push!(Job(kind: "init", name: "water init"))
   jobs.push!(Job(kind: "size", name: "programs without `eval`"))
   jobs.push!(Job(kind: "usage", name: "water without a command"))
@@ -380,6 +384,43 @@ fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let slow = j.want.starts_with("E")
   let fine = o.code == 1 and o.err.contains(j.want) and (not slow or o.err.contains("within 1 second;"))
   if fine then "" else "  want {j.want}, got {o.code}\n{o.err}"
+
+# Nested code: a program at the limit is fine, and one far above it is an error and not a crash.
+fn deep(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let file = "{set.dir}/d{w}.water"
+  # `check` and `lint` say something about the file that they get, and `fmt -` reads its input.
+  for n in [nested(j.src, true), nested(j.src, false)]:
+    sys.fs.write(file, n)?
+    let o = if j.name == "fmt" then water(set, [], ["fmt", "-"], n)? else water(set, [], [j.name, file], "")?
+    let good = n == nested(j.src, true)
+    return "  got {o.code} for {n.len()} bytes\n{o.err}" if good and o.code != 0 or not good and (o.code != 1 or not (o.out + o.err).contains("R017"))
+  ""
+fn nested(what: Str, good: Bool) -> Str:
+  # Blocks cost as much as their indentation, squared.
+  let n = if not good:
+    if what == "blocks" then 1000 else 20000
+  else:
+    match what:
+      "sum" | "else if" -> 480
+      "if" -> 240
+      "brackets" | "calls" -> 160
+      "functions" -> 120
+      _ -> 65
+  let head = "fn f(n: Int) -> Int:\n  n\nfn g(h: fn() -> Int) -> Int:\n  h()\nfn main():\n  let x = 1\n"
+  let value = match what:
+    "sum" -> "x + ".repeat(n) + "x"
+    "if" -> "if x == 0 then 0 else ".repeat(n) + "0"
+    "brackets" -> "(".repeat(n) + "x" + ")".repeat(n)
+    "calls" -> "f(".repeat(n) + "x" + ")".repeat(n)
+    "functions" -> "g(() => ".repeat(n) + "x" + ")".repeat(n)
+    "else if":
+      return head + "  if x == 0:\n    ()\n" + "  else if x == 1:\n    ()\n".repeat(n)
+    _:
+      var out = head
+      for i in 1..n:
+        out += "  ".repeat(i) + "if x == 1:\n"
+      return out + "  ".repeat(n) + "()\n"
+  head + "  let _ = " + value + "\n"
 
 # ------------------------------------------------------------- debugging
 

@@ -8,6 +8,7 @@ fixes things.
 **Can stop existing programs from compiling:**
 
 * `NetError` has a new member, `Untrusted`. A `match` that names every member needs it too.
+* An expression can have at most 500 operators. More than about 900 crashed the compiler.
 
 **New:**
 
@@ -51,6 +52,8 @@ fixes things.
 * `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
 * The compiler and the language server crashed on a generic function or struct that uses itself with a larger type each time, such as
   `fn f<T>(x: T)` with `f([x])` in it. Now this is the error `E119`.
+* The compiler and the language server crashed on code that is nested very deeply, and on expressions with about 1,000 operators. Now the limit is 500 levels,
+  and the error `R017` says so. [docs/syntax.md](docs/syntax.md) has what counts.
 
 ## 0.4.0
 

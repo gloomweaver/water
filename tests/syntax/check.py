@@ -4,6 +4,7 @@
 This is a test oracle, not the compiler front end. Run: python3 check.py
 """
 import pathlib, random, re, sys
+sys.setrecursionlimit(10000)
 
 HERE = pathlib.Path(__file__).parent
 
@@ -28,10 +29,35 @@ NUM = re.compile(r"0x[0-9A-Fa-f]+(_[0-9A-Fa-f]+)*|0o[0-7]+(_[0-7]+)*|0b[01]+(_[0
                  r"|(0|[1-9][0-9]*(_[0-9]+)*)(\.[0-9]+(_[0-9]+)*)?([eE][+-]?[0-9]+(_[0-9]+)*)?")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
+# How much of the 500 levels each bracket and block takes
+MAX, BRACKET, BLOCK = 500, 3, 5
+
+def depth(groups):
+    most = chain = 0
+    for g in groups:
+        chain = chain + 1 if g.kids and g.kids[0].text == "else" else 0
+        ops, best, own, inner = chain, 0, 0, 0
+        for k in g.kids:
+            if k.kind == "op" and k.text not in ".?": ops, best, own, inner = ops + 1, max(best, own + inner), 0, 0
+            elif k.kind == "op": own += 1
+            elif k.kids is None: ops += k.text in ("if", "not")
+            else: own += BLOCK if k.kind == "block" else BRACKET; inner = max(inner, depth(k.kids))
+        here = ops + max(best, own + inner)
+        if here > MAX: raise Err("R017", g.pos)
+        most = max(most, here)
+    return most
+
 class Reader:
     def __init__(self, src):
         self.s, self.i, self.line, self.start = src, 0, 1, 0
+        self.level = 0
         self.indent, self.flat = 0, False   # flat: in a hole of a string, which ends on its line
+
+    def deeper(self, by, pos, read):
+        self.level += by
+        if self.level > MAX: raise Err("R017", pos)
+        got = read(); self.level -= by
+        return got
 
     def pos(self, i=None): return (self.line, (self.i if i is None else i) - self.start + 1)
     def ch(self, k=0): return self.s[self.i + k] if self.i + k < len(self.s) else ""
@@ -66,9 +92,11 @@ class Reader:
     def top(self):
         if not self.next_line(): return N("top", (1, 1), kids=[])
         if self.indent != 1: raise Err("R006", self.pos())
-        return N("top", (1, 1), kids=self.lines(1, [], False))
+        kids = self.lines(1, [], False); depth(kids)
+        return N("top", (1, 1), kids=kids)
 
-    def lines(self, col, outer, inside):
+    def lines(self, *how): return self.deeper(BLOCK, self.pos(), lambda: self.lines_in(*how))
+    def lines_in(self, col, outer, inside):
         """Groups that start in column col. Ends at a dedent, end of file or, inside brackets, a closer."""
         out = []
         while True:
@@ -134,7 +162,8 @@ class Reader:
         nodes.append(N("op", pos, o))
         return False
 
-    def bracket(self, kind, hole=False):
+    def bracket(self, *how): return self.deeper(BRACKET, self.pos(), lambda: self.bracket_in(*how))
+    def bracket_in(self, kind, hole=False):
         pos, closer, groups = self.pos(), CLOSE[kind], []
         self.i += 1
         nodes, gpos, base, ended, commas = [], None, 0, False, False

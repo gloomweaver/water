@@ -89,6 +89,7 @@ let total = subtotal
 ```
 
 
+* **Depth `[choice]`:** Code can be nested up to 500 levels (`R017`), so that no input exhausts the stack. A bracket, or a text with holes, takes 3 levels, and a `Block` 5. In a `Group`, each operator atom, `if` and `not` takes 1, because `a + b + c` is `(a + b) + c`; `.`, `?` and brackets only count for the operand that they belong to, and only the deepest operand counts. A `Group` that starts with `else` is one level below the one before it, if that starts with `else` too.
 * **Blocks inside brackets:** The same `:` rule applies inside `( )`, `[ ]`, and `{ }`, allowing function literals as arguments. The `Block` ends at a line indented less than its column or at the closing bracket, wherever that stands. After the `Block`, only `,` or the closing bracket may follow (`R013`), and in a hole also an `else` (1.7). A `Block` cannot be empty, so the closing bracket cannot come first (`R008`):
 ```water
 xs.each(fn(x: Int):
@@ -166,6 +167,7 @@ Printing a reader tree and reading it back produces an identical tree. To preser
 | `R014` | Character literal does not hold exactly one character |
 | `R015` | Reserved token |
 | `R016` | A hole in a text is empty, holds more than one expression, or is not open |
+| `R017` | Nested too deeply, or too many operators in one expression |
 
 The reader stops at the first error. Positions are 1-based `line:column`, with columns counted in Unicode scalar values.
 

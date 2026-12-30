@@ -42,6 +42,12 @@ const TOP = 12
 # Text with holes. Its groups hold one string or one `(braces ...)` each.
 const TEXT = 13
 
+# The compiler walks through nested code with functions that call themselves, so it has to stop before the stack ends. Each operator
+# counts 1, because `a + b + c` is `(a + b) + c`. Brackets and blocks count more, because they take more of the stack.
+const MAX_DEPTH = 500
+const BRACKET_DEPTH = 3
+const BLOCK_DEPTH = 5
+
 # Atoms have a text, and the others have kids. `mark` is for hygiene: 0 for source text, otherwise the macro expansion that
 # introduced the node.
 struct Node:
@@ -125,7 +131,46 @@ fn run(text: Str, file: Int, logs: Bool) -> Reading | Error:
   if r.next_line!()?:
     return fail("R006", r.pos(), "the first line must not be indented") if r.indent != 1
     kids = r.lines!(1, [], false)?
+    let _ = depth_of(kids)?
   Reading(top: Node(kind: TOP, pos: Pos(file: file, line: 1, col: 1), kids: kids), log: r.log)
+
+fn too_deep(pos: Pos) -> Error:
+  fail("R017", pos, "this is nested too deeply, or has too many operators in one expression; split it up")
+
+# The most that groups which stand next to each other are nested
+fn depth_of(groups: [Node]) -> Int | Error:
+  var most = 0
+  var chain = 0
+  for g in groups:
+    # Each `else if` is in the `else` of the one before.
+    chain = if g.kids.len() > 0 and g.kids[0].kind == ID and g.kids[0].text == "else" then chain + 1 else 0
+    # `ops` counts what stands between operands. `own` is for the operand here, with its calls and members, and `inner` for what is
+    # in its brackets.
+    var ops = chain
+    var own = 0
+    var inner = 0
+    var deepest = 0
+    for n in g.kids:
+      match n.kind:
+        OP:
+          if n.text == "." or n.text == "?":
+            own += 1
+          else:
+            ops += 1
+            deepest = max(deepest, own + inner)
+            own = 0
+            inner = 0
+        ID:
+          if n.text == "if" or n.text == "not":
+            ops += 1
+        NUM | STR | CHAR | DIR -> ()
+        _:
+          own += if n.kind == BLOCK then BLOCK_DEPTH else BRACKET_DEPTH
+          inner = max(inner, depth_of(n.kids)?)
+    let depth = ops + max(deepest, own + inner)
+    return too_deep(g.pos) if depth > MAX_DEPTH
+    most = max(most, depth)
+  most
 
 fn is_ascii(s: Str) -> Bool:
   for i in 0..s.len():
@@ -181,6 +226,7 @@ struct Reader:
   line: Int = 1
   start: Int = 0
   indent: Int = 0
+  depth: Int = 0  # of the brackets and blocks around this place
   flat: Bool = false  # in a hole that has to end on this line
   log: [Seen] = []
 
@@ -262,6 +308,8 @@ struct Reader:
   # brackets.
   fn lines(self: inout Self, col: Int, outer: [Int], inside: Bool) -> [Node] | Error:
     let start = self.pos()
+    self.depth += BLOCK_DEPTH
+    return too_deep(start) if self.depth > MAX_DEPTH
     self.saw!(start, BlockStart(col: col))
     var open = outer
     open.push!(col)
@@ -275,6 +323,7 @@ struct Reader:
         break
       return fail("R006", self.pos(), "unexpected indent") if self.indent > col
     self.saw!(start, Mark(what: "end block"))
+    self.depth -= BLOCK_DEPTH
     out
 
   # Adds one group to `out`. True if a closing bracket ended it.
@@ -405,6 +454,8 @@ struct Reader:
       "this bracket is never closed"
     let unclosed = fail("R009", pos, why)
     self.i += 1
+    self.depth += BRACKET_DEPTH
+    return too_deep(pos) if self.depth > MAX_DEPTH
     self.saw!(pos, Open(kind: kind))
     var groups = []
     var nodes = []
@@ -459,6 +510,7 @@ struct Reader:
         return unclosed if self.eol()
         self.i = back
       ended = self.term!(&nodes, base, [], true)?
+    self.depth -= BRACKET_DEPTH
     Node(kind: kind, pos: pos, kids: groups)
 
   fn word(self: inout Self) -> Str:
