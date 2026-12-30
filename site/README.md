@@ -25,9 +25,10 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
 * `docs.py` makes the plain pages in `public/docs` from the README, `docs/` and the comments in `std/`. They are for the release that the page is about,
   so `NOT_YET` at its start takes out what these describe and the release does not have.
 * `editor.py` makes `public/try.html`, where visitors write, check and run Water, from what is in `editor/`. The compiler is
-  the one of the release, which `build.py` takes from its tag, with `editor/live.water` around it, as WebAssembly in `public/compiler.wasm`.
-  A worker loads it when somebody reaches for the code. `../compiler/wasm.water` turns programs into WebAssembly there, and `wasm/alone.c` is their runtime.
-  Each run has a worker of its own. A program reaches only the functions in `wasm/water.js`: output, input, clock, random numbers, and files
-  in memory.
+  the one of this repository, with `editor/live.water` around it, as WebAssembly in `public/compiler.wasm`.
+  A worker loads it when somebody reaches for the code. `../compiler/wasm.water` turns programs into WebAssembly there, and `wasm/alone.c` is their runtime, with `alone.js`.
+  Each run has a worker of its own. A program reaches only the functions in `wasm/water.js`: output, input, clock, random numbers, files in
+  memory, and the network of `editor/net.js`, which is made up and starts with the addresses of `table.json`. Macros run there, too: `live.water` gives the compiler a `Proc` that builds
+  them with `wasm.water`.
 * `wasm/` runs programs as WebAssembly. `wasm.c` is the runtime without an operating system, and `water.js` is what a program reaches of the page.
 * `fonts/` has OpenMono and Anton with their license, the SIL Open Font License 1.1.

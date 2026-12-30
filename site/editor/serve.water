@@ -1,0 +1,43 @@
+import std.html
+import std.http
+import std.web
+
+cap Wall = Fs.limit(read: "wall.txt", write: "wall.txt")
+
+routes app(req: http.Request, wall: cap Wall) -> http.Response | FsError | http.HttpErr:
+  GET "/" -> web.html(page((wall.read("wall.txt") ?? "").lines()))
+  POST "/" -> sign(req)
+  GET "/hello/{name}" -> web.text("hello {name}\n")
+
+fn sign(req: http.Request, wall: cap Wall) -> http.Response | FsError:
+  let text = (req.form("text") ?? "").replace("\n", " ").trim()
+  if text != "":
+    wall.write("wall.txt", (wall.read("wall.txt") ?? "") + text + "\n")?
+  web.redirect("/")
+
+fn page(lines: [Str]) -> html.Html:
+  html!:
+    <body style="font: 16px system-ui; margin: 12px 16px">
+      <form method="post">
+        <input name="text" placeholder="write on the wall">
+        <button>sign</button>
+      </form>
+      <ul>
+        {for line in lines:
+          html"<li>{line}</li>"
+        }
+      </ul>
+      <a href="/hello/wall">say hello</a>
+    </body>
+
+# Each request gets a task of its own. `Net` and `Fs` are
+# from this page, and the program cannot tell.
+fn main(io: cap Stdio, net: cap Net.limit(listen: "127.0.0.1:8080"), wall: cap Wall) -> () | NetError:
+  with site: http.App:
+    fn handle(req: http.Request) -> http.Response:
+      io.print("{req.method} {req.url}")
+      match app(req):
+        res: http.Response -> res
+        e: http.HttpErr -> web.failed(e)
+        e: FsError -> web.text("{e}\n").with_status(500)
+  http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), site, net)

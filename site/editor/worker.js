@@ -1,8 +1,10 @@
 // The compiler, in a worker, so that typing never waits for it. After its first message, which says where the compiler is, each one has a
 // source text and arguments, and the answer is what live.water prints for them, and the program if it wrote one.
-let module;
+let module, runtime;
+const kept = new Map(); // programs of macros
 onmessage = async ({ data }) => {
   if (data.from) {
+    runtime = WebAssembly.compile(Uint8Array.from(atob(data.runtime), (c) => c.charCodeAt(0)));
     module = (async () => {
       const get = async () => {
         const r = await fetch(data.from);
@@ -15,7 +17,5 @@ onmessage = async ({ data }) => {
     module.then(() => postMessage({ ready: true }), (e) => postMessage({ failed: String(e.message ?? e) }));
     return;
   }
-  const files = new WaterFiles({ "/main.water": data.text });
-  const r = runWater(await module, { args: data.args, env: { HOME: "/" }, files });
-  postMessage({ out: r.out, program: files.files.get("/main.wasm"), stopped: r.code ? r.err || "exit" : "" });
+  postMessage(compile(await module, await runtime, data.text, data.args, kept));
 };

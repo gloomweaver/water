@@ -77,7 +77,7 @@ def alone():
     must(LD, "-mwasm64", "--no-entry", "--gc-sections", "--strip-all", "--fatal-warnings", "--stack-first", "-z", f"stack-size={4 << 20}", f"--max-memory={512 << 20}",
          "--export-table", "--growable-table", "--export=__stack_pointer", *(f"--export={n}" for n in names), "-o", d / "a.wasm", d / "a.o")
     must(OPT, d / "a.wasm", *FEATURES, "-O2", "-o", d / "out.wasm")
-    return (d / "out.wasm").read_bytes()
+    return d / "out.wasm"
 
 
 # ---- what the programs print, from the native ones
@@ -322,17 +322,15 @@ shutil.copytree(HERE / "programs", PROGRAMS, dirs_exist_ok=True)
 shutil.copy(ROOT / "examples/html.water", PROGRAMS)
 for name in ["liquid", "pixels", "duck", "maths", "shader", "shapes"]:
     shutil.copy(HERE / f"page/{name}.water", PROGRAMS)
-# For the editor: the compiler of the release, with the two files that are for the page. The C code that it adds to native programs stays
-# out: 600 of 2400 KB.
-RELEASE = OUT / "release"
-shutil.rmtree(RELEASE, ignore_errors=True)
-RELEASE.mkdir(parents=True)
-must("git", "-C", ROOT, "archive", "-o", RELEASE / "all.tar", f"v{VERSION}", "compiler", "std", "runtime")
-shutil.unpack_archive(RELEASE / "all.tar", RELEASE, filter="data")
-must(WATER, "run", "compiler/embed.water", cwd=RELEASE)
-COMPILER = RELEASE / "compiler"
+# For the editor: the compiler of this repository, which has `std.web`, and the page says so. The C code that it adds to native programs
+# stays out: 600 of 2600 KB.
+EDITOR = OUT / "editor"
+shutil.rmtree(EDITOR, ignore_errors=True)
+for name in ["compiler", "std", "runtime"]:
+    shutil.copytree(ROOT / name, EDITOR / name)
+must(WATER, "run", "compiler/embed.water", cwd=EDITOR)
+COMPILER = EDITOR / "compiler"
 shutil.copy(HERE / "editor/live.water", COMPILER)
-shutil.copy(ROOT / "compiler/wasm.water", COMPILER)
 (COMPILER / "files.water").write_text(re.sub(r'(?m)^const (RUNTIME|EVAL|TLS|PROBE|LLDB) = ".*"$', r'const \1 = ""', (COMPILER / "files.water").read_text()))
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
@@ -348,5 +346,5 @@ PUBLIC.mkdir()
 shutil.copy(HERE / "page/preview.jpg", PUBLIC)
 docs.write(PUBLIC / "docs", "/", VERSION)
 fonts = "\n".join([face("OpenMono Kinky", "openmono-kinky-400.woff2", 400), face("OpenMono Cond", "openmono-cond-500.woff2", 500), face("Anton", "anton.woff2", 400)])
-editor.write(PUBLIC, base64.b64decode(live.result()), alone(), fonts, ICON, ADDRESS, VERSION)
+editor.write(PUBLIC, base64.b64decode(live.result()), alone(), fonts, ICON, ADDRESS, f"from the main branch, after {VERSION}")
 print(f"{(PUBLIC / 'index.html').relative_to(ROOT)}: {len(text) // 1024} KB")

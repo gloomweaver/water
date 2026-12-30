@@ -1,5 +1,5 @@
 // Runs one program, in a worker of its own, so that it can be stopped at any time. It reaches the files that came with the message, the
-// clock and random numbers, and nothing else.
+// clock, random numbers and the network of net.js, and nothing else.
 const MOST = 1 << 20, TIMES = 100000; // bytes of output, and in how many pieces
 const ROOM = 1 << 22, FILES = 1000, NAME = 1000; // for its folder. Its memory has a limit in alone.c's module
 const FULL = -28;
@@ -23,17 +23,37 @@ class Watched extends WaterFiles {
     return r;
   }
 }
-onmessage = async ({ data }) => {
-  const files = new Watched(data.files);
+let net, now; // its network and its files
+onmessage = ({ data }) => {
+  if (data.program) run(data);
+  else if (data.table) net.table = data.table;
+  else {
+    let got = [], begun = performance.now(), over = false;
+    net.visit(data.port, data.bytes, (bytes, end) => {
+      if (over) return;
+      got.push(bytes);
+      over = end;
+      if (end) postMessage({ files: now.files, seen: now.seen });
+      if (end) postMessage({ answer: data.id, bytes: joined(got), ms: performance.now() - begun });
+    });
+    more();
+  }
+};
+// Where tasks take turns, a program that waits for a request goes on when it is there. Elsewhere it has ended, and runs again with one more
+// request. Until it is as far as before, the clock and the random numbers repeat, and nothing is printed twice.
+let more = () => {};
+async function run(data) {
   // The first pieces go to the page at once. After that they are collected, so that a program that prints all the time cannot keep the page
   // from hearing a click on Stop.
-  let sent = 0, times = 0, last = 0, held = [];
+  let sent = 0, times = 0, last = 0, held = [], skip = 0, written = 0, files;
   const send = () => {
     if (held.length) postMessage({ held });
     held = [];
     last = performance.now();
   };
   const write = (fd, bytes) => {
+    if (skip > 0) return void skip--;
+    written++;
     if (!bytes.length || sent > MOST || times > TIMES) return;
     sent += bytes.length;
     times++;
@@ -43,14 +63,26 @@ onmessage = async ({ data }) => {
     if (times > TIMES) throw new Error("it printed more than 100,000 times");
   };
   const timer = setInterval(send, 50); // for programs that wait
-  const begun = performance.now();
+  const begun = performance.now(), tape = { all: [], at: 0 };
+  net = new WaterNet(data.table, (what) => postMessage(what));
   let r;
   try {
-    r = await runAlone(await WebAssembly.compile(Uint8Array.from(atob(data.runtime), (c) => c.charCodeAt(0))), data.program, { files, stdin: data.input, write });
+    const runtime = await WebAssembly.compile(Uint8Array.from(atob(data.runtime), (c) => c.charCodeAt(0)));
+    for (;;) {
+      now = files = new Watched(data.files);
+      const waits = new Promise((go) => (more = go));
+      r = await runAlone(runtime, data.program, { files, stdin: data.input, write, net, tape: "Suspending" in WebAssembly ? null : tape });
+      if (!r.paused) break;
+      send();
+      if (net.played === net.history.length) await waits;
+      tape.at = 0;
+      skip = written;
+      net = net.again();
+    }
   } catch (e) {
     r = { code: 134, stopped: String(e.message ?? e) };
   }
   clearInterval(timer);
   send();
   postMessage({ done: true, code: r.code, stopped: r.stopped, ms: performance.now() - begun, files: files.files, seen: files.seen });
-};
+}

@@ -55,7 +55,30 @@ static void make_room(Chan *c) {
   free(c->slots); c->slots = p; c->head = 0; c->cap *= 2;
 }
 Scope *rt_scope_new(void) { Scope *s = calloc(1, sizeof *s); if (!s) die_oom(); return s; }
-void rt_scope_end(Scope *s) { while (s->running) park(); free(s); }
+// What `scope.on_exit` keeps until the block of the scope ends. `tasks` is 0 for a handler.
+typedef struct Exit { struct Exit *next; int64_t id; void (*run)(Fn *); Fn f; } Exit;
+typedef struct { Scope *tasks; Exit *last; int64_t ids; } Exits;
+int64_t rt_on_exit(Exits *s, void (*run)(Fn *), Fn *f) {
+  Exit *e = malloc(sizeof *e); if (!e) die_oom();
+  Arena *old = rt_arena_set(0); rt_fn_copy(&e->f, f); rt_arena_set(old);
+  e->run = run; e->next = s->last; s->last = e; return e->id = ++s->ids;
+}
+int64_t rt_exit_cancel(Exits *s, int64_t id) {
+  Exit **at = &s->last; while (*at && (*at)->id > id) at = &(*at)->next;
+  Exit *e = *at; if (!e || e->id != id) return 0;
+  *at = e->next; rt_fn_drop(&e->f); free(e); return 1;
+}
+void rt_scope_end(Exits *s) {
+  Scope *t = s->tasks;
+  for (;;) {
+    // A cleanup may start tasks and register more cleanups.
+    while (t && t->running) park();
+    Exit *e = s->last; if (!e) break;
+    s->last = e->next;
+    Arena *old = rt_arena_set(0); e->run(&e->f); rt_fn_drop(&e->f); rt_arena_set(old); free(e);
+  }
+  free(t);
+}
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   Task *t = calloc(1, sizeof *t); if (!t) die_oom();
   Arena *old = rt_arena_set(0); rt_fn_copy(&t->f, f); rt_arena_set(old);

@@ -435,8 +435,10 @@ int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_
 
 // ---- syntax trees, for macros. Nodes never change, so they are shared freely and never freed.
 
-enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, HOLE = 100, SPLICE = 101 };
-typedef struct Ast { uint32_t kind, file, line, col, mark; int64_t n; char *text; struct Ast **kids; } Ast;
+enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, TEXT, HOLE = 100, SPLICE = 101 };
+// `from` says where the text of an atom stands: MADE by a macro, in the source AS_IS, or as a PIECE of a longer text, without quotes and escapes.
+enum { MADE, AS_IS, PIECE };
+typedef struct Ast { uint32_t kind, file, line, col, mark, from; int64_t n; char *text; struct Ast **kids; } Ast;
 static uint32_t mark_, call_mark, call_file, call_line, call_col;
 
 static Ast *node(uint32_t kind, int64_t n) {
@@ -454,7 +456,8 @@ static Ast *decode(char **p) {
   uint32_t k = u32(p), f = u32(p), l = u32(p), c = u32(p), m = u32(p), n = u32(p); Ast *a;
   if (k < PARENS) { a = atom(k, *p, n); *p += n; }
   else { a = node(k, k >= HOLE ? 0 : n); if (k >= HOLE) a->n = n; else for (uint32_t i = 0; i < n; i++) a->kids[i] = decode(p); }
-  a->file = f; a->line = l; a->col = c; a->mark = m; return a;
+  if (k == TEXT) for (uint32_t i = 0; i < n; i++) if (a->kids[i]->n == 1 && a->kids[i]->kind == GROUP && a->kids[i]->kids[0]->from) a->kids[i]->kids[0]->from = PIECE;
+  a->file = f; a->line = l; a->col = c; a->mark = m; a->from = m ? MADE : AS_IS; return a;
 }
 static void w32(uint32_t v) { put((char *)&v, 4); }
 static void encode(Ast *a) {
@@ -508,7 +511,12 @@ Ast *rt_ast_ident(const char *pos, Str *v, int64_t at_call) {
 }
 Ast *rt_ast_list(int64_t kind, List *l) {
   Kids k = {0};
-  for (int64_t i = 0; i < l->n; i++) { Ast *a = ((Ast **)l->p)[i]; if (kind == BLOCK) add_lines(&k, a); else if (kind == GROUP) add(&k, in_line(a)); else add(&k, as_group(a)); }
+  for (int64_t i = 0; i < l->n; i++) {
+    Ast *a = ((Ast **)l->p)[i];
+    if (kind == BLOCK) add_lines(&k, a);
+    else if (kind != GROUP) add(&k, as_group(a));
+    else add(&k, a->kind == BLOCK && i && i == l->n - 1 ? a : in_line(a));  // a line can end in a block
+  }
   Ast *a = node(kind, 0); a->n = k.n; if (k.n) a->kids = k.v; return a;
 }
 int64_t rt_ast_len(Ast *a) { while (a->kind == GROUP && a->n == 1 && a->kids[0]->kind >= PARENS) a = a->kids[0]; return a->kind < PARENS ? 0 : a->n; }
@@ -558,7 +566,6 @@ void rt_show_ast(Ast *a) {
   for (int64_t i = 0; i < a->n; i++) { put(" ", 1); rt_show_ast(a->kids[i]); }
   put(")", 1);
 }
-
 
 // ---- C interop
 

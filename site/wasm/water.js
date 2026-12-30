@@ -1,7 +1,7 @@
 // Runs programs that `water` compiled to WebAssembly. `runWater(module, options)` gives {out, err, code}; it runs to the end in one go.
 // A program reaches nothing but what is passed here: args, env, stdin, files (an object of path -> text, which it changes).
 (function (global) {
-  const ERR = { NO_FILE: 2, BAD_FILE: 9, EXISTS: 17, NOT_DIR: 20, IS_DIR: 21, NOT_EMPTY: 39 };
+  const ERR = { NO_FILE: 2, BAD_FILE: 9, EXISTS: 17, NOT_DIR: 20, IS_DIR: 21, MISSING: 38, NOT_EMPTY: 39 };
   const enc = new TextEncoder(), dec = new TextDecoder("utf-8", { ignoreBOM: true });
   class Exit { constructor(code) { this.code = code; } }
 
@@ -51,10 +51,11 @@
     }
   }
 
+  const NOTHING = new Proxy({}, { get: () => () => -ERR.MISSING });
   function host(o) {
     let mem, text = new Uint8Array(0);
-    const files = o.files instanceof Files ? o.files : new Files(o.files ?? {}), args = o.args ?? [], env = o.env ?? {};
-    let stdin = enc.encode(o.stdin ?? "");
+    const net = o.net ?? NOTHING, files = o.files instanceof Files ? o.files : new Files(o.files ?? {}), args = o.args ?? [], env = o.env ?? {};
+    let stdin = typeof o.stdin === "object" ? o.stdin : enc.encode(o.stdin ?? "");
     const bytes = (p, n) => new Uint8Array(mem.buffer, p, n), str = (p, n) => dec.decode(bytes(p, n));
     const give = t => { if (typeof t === "number") return t; text = typeof t === "string" ? enc.encode(t) : t; return text.length; };
     const join = (a, b) => { const r = new Uint8Array(a.length + b.length); r.set(a); r.set(b, a.length); return r; };
@@ -84,7 +85,25 @@
       a => files.remove(files.path(a())),
       (a, b) => files.rename(files.path(a()), files.path(b())),
       () => args.length,
+      // A network, in the order of CONNECT and what follows it. `net` is not real either: ../editor/net.js is one.
+      (a, b, n) => net.connect(a(), Number(n), false),
+      (a, b, n) => net.connect(a(), Number(n), true),
+      (a, b, n) => net.listen(a(), Number(n)),
+      (a, b, n) => net.accept(n),
+      (a, b, n) => give(net.read(Math.floor(n / 2 ** 24), n % 2 ** 24)),
+      (a, b, n) => net.write(n, a(true).slice()),
+      (a, b, n) => net.finish(n),
+      (a, b, n) => net.close(n),
+      (a, b, n) => net.port(n),
+      (a, b, n) => give(net.peer(n)),
+      // Other programs, for the compiler
+      (a) => o.programs?.start(files.path(a().split("\0")[0])) ?? -ERR.MISSING,
+      (a, b, n) => o.programs?.tell(n, a(true).slice()) ?? -ERR.MISSING,
+      (a, b, n) => give(o.programs?.hear(Math.floor(n / 2 ** 24), n % 2 ** 24) ?? -ERR.MISSING),
+      (a, b, n) => o.programs?.halt(n) ?? -ERR.MISSING,
     ];
+    // `tape` has what the clock and the random numbers gave when the same program ran before, so that it does the same again.
+    const tape = o.tape, once = f => { if (!tape) return f(); if (tape.at === tape.all.length) tape.all.push(f()); return tape.all[tape.at++]; };
     const bits = new BigInt64Array(1), bad = new DataView(new ArrayBuffer(8));
     bad.setBigUint64(0, 0x7ff8000000000001n);
     return {
@@ -94,8 +113,8 @@
         exit: code => { throw new Exit(code); },
         call: (what, a, an, b, bn, n) => BigInt(calls[what](raw => raw ? bytes(a, an) : str(a, an), raw => raw ? bytes(b, bn) : str(b, bn), Number(n))),
         take: p => bytes(p, text.length).set(text),
-        clock: mono => mono ? BigInt(Math.round(performance.now() * 1e6)) : BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e3)) * 1000n,
-        random: () => crypto.getRandomValues(bits)[0],
+        clock: mono => once(() => mono ? BigInt(Math.round(performance.now() * 1e6)) : BigInt(Math.round((performance.timeOrigin + performance.now()) * 1e3)) * 1000n),
+        random: () => once(() => crypto.getRandomValues(bits)[0]),
         digits: (v, k, p) => { const s = v.toExponential(k); bytes(p, s.length).set(enc.encode(s)); return s.length; },
         // What `strtod` of C reads, apart from hexadecimal numbers
         parse: (p, n) => {
@@ -120,52 +139,5 @@
     const all = fd => { const n = parts[fd].reduce((n, p) => n + p.length, 0), r = new Uint8Array(n); let at = 0; for (const p of parts[fd]) { r.set(p, at); at += p.length; } return dec.decode(r); };
     return { out: all(1), err: all(2), code, ok: code === 0 };
   }
-  // Runs a program that ../../compiler/wasm.water translated. `runtime` is the module of alone.c. The promise gives {code, stopped}, and
-  // `o.write` gets the output while it runs. Tasks take turns if the browser can put a call aside, else they run one after the other.
-  async function runAlone(runtime, code, o) {
-    const h = host(o), program = new WebAssembly.Module(code), needs = WebAssembly.Module.imports(program);
-    const tasks = needs.some((i) => i.name === "rt_spawn"), turns = tasks && "Suspending" in WebAssembly;
-    let rt, live = 1, asleep = 0, waiting = [], stop;
-    const end = new Promise((_, no) => { stop = no; });
-    end.catch(() => {});
-    const stuck = (text) => { rt.flush(); o.write(2, enc.encode(text + "\n")); return new Exit(101); };
-    const water = h.imports.water, later = (f) => (turns ? new WebAssembly.Suspending(f) : f);
-    water.wake = () => { const all = waiting; waiting = []; for (const go of all) go(); };
-    water.park = later(() => {
-      if (!tasks) throw stuck("this waits for a channel, and no task is there that could use it");
-      if (!turns) throw stuck("two tasks wait for each other in turn here, and this browser cannot switch between them");
-      if (waiting.length + 1 === live && !asleep) throw stuck("all tasks wait for each other, so none can go on");
-      return new Promise((go) => waiting.push(go));
-    });
-    water.sleep = later((ns) => {
-      const ms = Number(ns) / 1e6;
-      if (turns) { asleep++; return new Promise((go) => setTimeout(() => { asleep--; go(); }, ms)); }
-      for (const until = performance.now() + ms; performance.now() < until;);
-    });
-    water.turns = () => +turns;
-    water.start = (at) => {
-      live++;
-      WebAssembly.promising(rt.task)(at).then(() => { live--; }, stop);
-    };
-    rt = new WebAssembly.Instance(runtime, h.imports).exports;
-    h.attach(rt.memory);
-    const from = { memory: rt.memory, table: rt.__indirect_function_table, stack: rt.__stack_pointer };
-    for (const { name, kind } of needs) if (kind === "function") from[name] = rt[name] ?? (() => { throw stuck(`\`${name}\` is a function of C, and there is none here`); });
-    const own = WebAssembly.Module.customSections(program, "water")[0], [memory, functions] = new Uint32Array(own);
-    if (memory > rt.memory.buffer.byteLength) rt.memory.grow((memory - rt.memory.buffer.byteLength + 65535) >> 16);
-    if (functions > from.table.length) from.table.grow(functions - from.table.length);
-    let result;
-    try {
-      const main = new WebAssembly.Instance(program, { rt: from }).exports.water_main;
-      rt.heap(memory);
-      const code = await (turns ? Promise.race([WebAssembly.promising(main)(), end]) : main());
-      rt.flush();
-      result = { code, stopped: "" };
-    } catch (e) {
-      if (e instanceof Exit) result = { code: e.code, stopped: "" };
-      else { try { rt?.flush(); } catch {} result = { code: 134, stopped: String(e.message ?? e) }; }
-    }
-    return result;
-  }
-  global.runAlone = runAlone; global.runWater = runWater; global.waterHost = host; global.WaterFiles = Files;
+  global.runWater = runWater; global.waterHost = host; global.WaterFiles = Files; global.waterParts = { ERR, Exit, enc };
 })(globalThis);

@@ -19,6 +19,7 @@ function halt(clear) {
 function quiet() {
   runner?.terminate();
   runner = null;
+  closed();
   to("");
 }
 function press() {
@@ -33,7 +34,8 @@ function press() {
   halt(true);
   to("building");
   waiting.delete("check"); // building checks as well
-  ask("build", ["build"], built);
+  waiting.delete("net");
+  ask("build", ["build", ...table().keys()], built);
   state.textContent = ready ? "building ..." : "the compiler is loading ...";
 }
 run.addEventListener("click", press);
@@ -58,10 +60,12 @@ function built(r) {
   mine.onmessage = ({ data }) => {
     if (mine !== runner) return;
     if (data.done) return ended(data);
-    print(data.held);
+    if (data.held) return print(data.held);
+    if (data.files) return left(data);
+    happened(data);
   };
   mine.onerror = (e) => mine === runner && ended({ code: 134, stopped: e.message, ms: 0 });
-  mine.postMessage({ runtime: RUNTIME, program: r.program, files: Object.fromEntries(folder), input: input_text });
+  mine.postMessage({ runtime: RUNTIME, program: r.program, files: Object.fromEntries(folder), input: input_text, table: table() });
 }
 function print(pieces) {
   const down = said.scrollTop + said.clientHeight > said.scrollHeight - 8;
@@ -75,15 +79,17 @@ function print(pieces) {
   }
   if (down) said.scrollTop = said.scrollHeight;
 }
+// The files as the program left them
+function left(r) {
+  folder = new Map([...r.files].map(([p, b]) => [p.slice(1), b]));
+  marked = new Map([...r.seen].map(([p, what]) => [p.slice(1), what]));
+  tidy();
+}
 const PANIC = /^main\.water:(\d+):(\d+): panic: (.*)$/m;
 function ended(r) {
   quiet();
   const time = r.ms < 10 ? r.ms.toFixed(1) : Math.round(r.ms), last = out.lastChild;
-  if (r.files) {
-    folder = new Map([...r.files].map(([p, b]) => [p.slice(1), b]));
-    marked = new Map([...r.seen].map(([p, what]) => [p.slice(1), what]));
-    tidy();
-  }
+  if (r.files) left(r);
   const m = last?.nodeName === "B" && PANIC.exec(last.textContent);
   if (m) {
     // Shown at its line, like what the compiler finds
@@ -104,7 +110,7 @@ const HERE = {
   Clock: ["the clock of your machine", "your machine", true],
   Rand: ["random numbers from your browser", "your browser", true],
   Env: ["empty: no arguments, no variables", "empty", true],
-  Net: ["a page has no network for programs", "none in a page", false],
+  Net: ["the made-up network below, nothing real", "made up, below", true],
   Proc: ["a page cannot start programs", "none in a page", false],
   Eval: ["needs a compiler of its own", "none in a page", false],
   Ffi: ["there is no C here", "none in a page", false],
@@ -112,16 +118,27 @@ const HERE = {
 const ALWAYS = ["Stdio", "Fs", "Clock", "Rand", "Env", "Net", "Proc"];
 let caps = [];
 const kind = (type) => /^cap (\w+)/.exec(type)[1];
-function reach(all) {
-  caps = all;
+let known = []; // for each tab, what the compiler said last about `main`
+const has_net = () => caps.some(([, type]) => kind(type) === "Net");
+function reach(r, turned) {
+  if (!r.caps) return; // the text has errors and does not say it
+  const had = has_net(), heard = listens;
+  ({ caps, listens } = known[at] = r);
+  refused = new Set(r.refused);
   $("#caps dl").innerHTML = [...new Set([...ALWAYS, ...caps.map(([, type]) => kind(type)).filter((k) => HERE[k])])].map((k) => {
     const mine = caps.filter(([, type]) => kind(type) === k);
     const types = [...new Set(mine.map(([, type]) => type.slice(4)))];
     const [long, short, there] = mine.length ? HERE[k] : ["not asked for", "", true];
     return `<div class="${mine.length ? (there ? "on" : "no") : ""}"><dt title="${esc(types.join(", ")).replace(/"/g, "&quot;")}">${k}</dt><dd>${long}</dd><dd class="short">${short}</dd></div>`;
   }).join("");
-  const fs = caps.filter(([, type]) => kind(type) === "Fs").map(([, type]) => type.slice(6));
-  $("#folder h2 span").innerHTML = !fs.length ? "main did not ask for it" : fs.map((l) => (l ? water(l.slice(1))[0] : "without a limit")).join(", ");
+  for (const [name, what] of [["Fs", "#folder"], ["Net", "#network"]]) {
+    const all = caps.filter(([, type]) => kind(type) === name).map(([, type]) => type.slice(5 + name.length - 1));
+    limits[what] = !all.length ? "main did not ask for it" : all.map((l) => (l ? water(l.slice(1))[0] : "without a limit")).join(", ");
+  }
+  if (turned || had !== has_net()) view(has_net() ? "#network" : "#folder");
+  else view($("#folder").hidden ? "#network" : "#folder");
+  if (turned || listens !== heard) picked = listens ? CLIENT : replies[0];
+  names();
 }
 
 // ---- the files
@@ -136,6 +153,7 @@ function fresh() {
   input_text = "one\ntwo\n";
   shown = "notes/today.md";
   tidy();
+  forget();
 }
 function tidy() {
   if (shown !== INPUT && !folder.has(shown)) shown = INPUT;

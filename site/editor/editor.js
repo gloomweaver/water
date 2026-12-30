@@ -40,16 +40,15 @@ function read(out) {
   }
   return found;
 }
-// What a page cannot check: macros and `#import` start programs, and there is no other file. Errors about names and types may only
+// What a page cannot check: `#import` needs a C compiler, and there is no other file. Errors about names and types may only
 // follow from that, so they are left out. Those about how the text is written stay.
 function split(found) {
-  const outside = found.filter((p) => / a program in WebAssembly cannot start others$/.test(p.text) || /^cannot read module `/.test(p.text));
+  const outside = found.filter((p) => /there is no C in a page$/.test(p.text) || /^cannot read module `/.test(p.text));
   if (!outside.length) return { shown: found, notes: [] };
   const notes = outside.map((p) => {
-    const macro = /macro `([^`]+)` is defined here/.exec(p.rest.join("\n")), module = /^cannot read module `([^`]+)`/.exec(p.text);
+    const module = /^cannot read module `([^`]+)`/.exec(p.text);
     const what = module ? `\`${module[1]}\` is another file, and there is only this one here`
-      : macro ? `\`${macro[1]}\` is a macro. it runs as a program of its own, which a page cannot start`
-      : `this needs a program on your machine, which a page cannot start`;
+      : "this needs a C compiler, and a page has none";
     return { ...p, warning: true, note: what };
   });
   return { shown: found.filter((p) => /^[RG]/.test(p.code)), notes };
@@ -115,7 +114,7 @@ function say(n, how) {
 
 // ---- the compiler
 
-const ORDER = ["build", "complete", "sign", "check", "hover"]; // what goes first when several wait
+const ORDER = ["build", "complete", "sign", "check", "net", "hover"]; // what goes first when several wait
 const waiting = new Map(); // the newest question of each kind
 let worker, ready = false, broken = false, busy = null, timer;
 const made = (name) => new Worker(URL.createObjectURL(new Blob([$("#host").textContent, $(`#${name}`).textContent], { type: "text/javascript" })));
@@ -135,7 +134,7 @@ function start() {
     send();
   };
   worker.onerror = (e) => fail(e.message);
-  worker.postMessage({ from: new URL(COMPILER, location.href).href });
+  worker.postMessage({ from: new URL(COMPILER, location.href).href, runtime: RUNTIME });
 }
 function ask(kind, args, then) {
   waiting.set(kind, { kind, args, then, text: input.value });
@@ -180,13 +179,14 @@ function unchecked() {
 const DEEP = "the compiler gave up on this text, perhaps because it goes too deep.";
 function checked(r) {
   if (r.stopped) return empty(DEEP);
-  const { said, caps } = JSON.parse(r.out);
-  reach(caps);
-  say(show(read(said)), `, checked in ${r.ms} ms`);
+  const now = JSON.parse(r.out);
+  reach(now);
+  say(show(read(now.said)), `, checked in ${r.ms} ms`);
 }
 function check() {
   if (broken) return unchecked();
-  ask("check", ["check"], checked);
+  waiting.delete("net"); // this one answers it as well
+  ask("check", ["check", ...table().keys()], checked);
   if (!ready) state.textContent = "the compiler is loading ...";
 }
 
@@ -205,12 +205,10 @@ function open(i) {
   shut();
   halt(true);
   draw();
+  // Until the compiler is there: what it said about this text when the page was made
+  reach(known[i] ?? EXAMPLES[i], true);
   if (worker || broken) check();
-  else {
-    // Until the compiler is there: what it said about this text when the page was made
-    reach(EXAMPLES[i].caps);
-    say(show(read(EXAMPLES[i].said)), "");
-  }
+  else say(show(read(EXAMPLES[i].said)), "");
 }
 tabs.forEach((t, i) => {
   t.addEventListener("click", () => open(i));
@@ -225,8 +223,9 @@ tabs.forEach((t, i) => {
 });
 $("#again").addEventListener("click", () => {
   mine[at] = EXAMPLES[at].code;
-  open(at);
+  known[at] = undefined;
   fresh();
+  open(at);
 });
 const changed = () => {
   halt();

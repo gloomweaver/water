@@ -1,29 +1,66 @@
 import std.json
+import std.path
 import driver
 import emit
 import gen
+import limits
 import look
 import lsp
 import prog
 import reader
+import rules
 import types
 import wasm
 
 # The compiler in a web page, for `main.water`. Without arguments it prints every error and warning, as `water lint` does. With `check` it
-# prints them as JSON, with what `main` takes, and `build` also writes the program to `main.wasm` if there are no errors. With `complete`,
-# `sign` or `hover` and a place, a line and a column in UTF-16 from 0, it prints as JSON what `water lsp` answers there.
+# prints them as JSON, with what `main` takes and which of the addresses after it are out of its reach, and `build` also writes the program to
+# `main.wasm` if there are no errors. With `complete`, `sign` or `hover` and a place, a line and a column in UTF-16 from 0, it prints as JSON
+# what `water lsp` answers there.
 const MAIN = "main.water"
 const PROGRAM = "main.wasm"
-fn main(io: cap Stdio, sys: cap driver.System) -> Int:
+const SECOND = 1000000000
+fn main(io: cap Stdio, fs: cap Fs, env: cap Env, inner: cap Proc, rand: cap Rand, clock: cap Clock) -> Int:
+  # The compiler builds and starts the programs of macros with the tools of a computer. Here the backend for pages takes their place, and the
+  # worker around this program runs the result, which reaches nothing but its input and output.
+  with proc: Proc:
+    fn capture(command: [Str], input: Str) -> Output | ProcError:
+      match make(command, fs):
+        e: IoError -> Output(code: 1, out: "", err: e.msg)
+        _ -> Output(code: 0, out: "", err: "")
+    fn run(command: [Str]) -> Int | ProcError:
+      inner.run(command)
+    fn start(command: [Str]) -> Child | ProcError:
+      inner.start(command)
+    fn send(c: Child, data: Str) -> () | ProcError:
+      inner.send(c, data)
+    fn receive(c: Child, max: Int, ns: Int) -> Str? | ProcError:
+      inner.receive(c, max, ns)
+    fn stop(c: Child) -> Int:
+      inner.stop(c)
+    fn exit(code: Int) -> Never:
+      inner.exit(code)
+  run()
+
+# What `driver.build` asks for: `ir SOURCE OBJECT` for the program, `cc -c -o OBJECT SOURCE` for the runtime, which is in the page already, and
+# `cc -o PROGRAM OBJECT ...` at the end.
+fn make(command: [Str], fs: cap Fs) -> () | IoError:
+  if command[0] == "ir":
+    return driver.write(command[2], wasm.translate(driver.read(command[1])?)?.text())
+  let made = command[max(command.len() - 2, 0)]
+  return driver.write(made, "") if command.contains("-c") and path.name(made).starts_with("rt-")
+  return driver.write(command[2], driver.read(command[3])?) if command.len() > 3 and command[1] == "-o"
+  IoError(msg: "there is no C in a page")
+
+fn run(io: cap Stdio, sys: cap driver.System) -> Int:
   let args = sys.env.args()
-  if args.len() == 3:
+  if args.len() == 3 and args[0] != "check" and args[0] != "build":
     let row = args[1].parse_int() ?? 0
     let unit = args[2].parse_int() ?? 0
     var st = lsp.State()
     st.docs.set!(MAIN, lsp.Doc(uri: "", text: sys.fs.read(MAIN) ?? "", version: 0))
     io.print(answer(st, args[0], row, unit).write())
     return 0
-  let x = driver.look(MAIN, "", [], 1, Map())
+  let x = driver.look(MAIN, "", [], SECOND, Map(), false)
   var said = ""
   for e in x.g.notes.errors:
     said += x.l.show(e) + "\n"
@@ -40,11 +77,28 @@ fn main(io: cap Stdio, sys: cap driver.System) -> Int:
       e: IoError:
         said += e.msg + "\n"
       _ -> ()
-  io.print(json.Json(value: [
-    json.Member(key: "said", value: json.Json(value: said)),
-    json.Member(key: "caps", value: json.Json(value: asked(&g, x.l.p) ?? []))
-  ]).write())
+  var out = [json.Member(key: "said", value: json.Json(value: said))]
+  # A text with errors may not say what `main` takes. Then the page keeps what it knew.
+  let ts = asked(&g, x.l.p)
+  if ts is[Asked]:
+    out.push!(json.Member(key: "caps", value: json.Json(value: ts.map(a => json.Json(value: [json.Json(value: a.name), json.Json(value: g.ts.show(a.t))])))))
+    let nets = ts.filter(a => g.ts.all[a.t].id == "::Net").map(a => g.ts.all[a.t].limits)
+    out.push!(json.Member(key: "listens", value: json.Json(value: may(nets, "listen", []))))
+    out.push!(json.Member(key: "refused", value: json.Json(value: args[1..args.len()].filter(a => not reaches(nets, a)).map(a => json.Json(value: a)))))
+  io.print(json.Json(value: out).write())
   0
+
+# Whether one of the capabilities allows an operation of `Net`, as the compiler decides it for a call
+fn may(nets: [[limits.Limit]], op: Str, known: [Str?]) -> Bool:
+  for ls in nets:
+    return true if limits.refuses("::Net", ls, op, known) == ""
+  false
+# An address of the page is `host/path` or `host:port/path`. Without a port, it answers on those of HTTPS and HTTP.
+fn reaches(nets: [[limits.Limit]], address: Str) -> Bool:
+  let host = address.split("/")[0]
+  let at = rules.rule_colon(host)
+  return may(nets, "connect", [host[0..at], host[at + 1..host.len()]]) if at >= 0
+  may(nets, "connect", [host, "443"]) or may(nets, "connect", [host, "80"])
 
 fn answer(st: lsp.State, what: Str, row: Int, unit: Int, sys: cap driver.System) -> json.Json:
   let text = st.docs[MAIN].text
@@ -54,16 +108,21 @@ fn answer(st: lsp.State, what: Str, row: Int, unit: Int, sys: cap driver.System)
   if what == "sign" then lsp.signature(v, p) else lsp.hover(st, v, p)
 
 fn translate(sys: cap driver.System) -> () | IoError:
-  let code = driver.compile(MAIN, gen.MAIN, true, false, [], 1)?
+  let code = driver.compile(MAIN, gen.MAIN, true, false, [], SECOND)?
   let _ = sys.fs.write(PROGRAM, wasm.translate(code)?.text())
   ()
-# The capabilities that `main` takes: the name of each, and its type with the limits
-fn asked(g: inout emit.Gen, p: prog.Prog) -> [json.Json] | reader.Error:
+# The capabilities that `main` takes: the name of each, and its type with the limits. None if the text has no `main` that says so.
+struct Asked:
+  name: Str
+  t: Int
+fn asked(g: inout emit.Gen, p: prog.Prog) -> [Asked]?:
   let m = p.mods.len() - 1
-  var out = []
-  if m >= 0 and p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN:
-    let f = p.funs[p.mods[m].decls["main"].at]
-    for x in gen.param_types(&g, p, f, types.Env(module: m))?:
-      for t in g.ts.caps(x.t):
-        out.push!(json.Json(value: [json.Json(value: x.name.s), json.Json(value: g.ts.show(t))]))
+  return None if m < 0 or not p.mods[m].decls.has("main") or p.mods[m].decls["main"].kind != prog.FUN
+  let f = p.funs[p.mods[m].decls["main"].at]
+  let ps = gen.param_types(&g, p, f, types.Env(module: m)) else(_):
+    return None
+  var out: [Asked] = []
+  for x in ps:
+    for t in g.ts.caps(x.t):
+      out.push!(Asked(name: x.name.s, t: t))
   out

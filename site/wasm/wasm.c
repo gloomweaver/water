@@ -3,9 +3,9 @@
 #include "wasm.h"
 #include "rt.c"
 
-enum { ARG, ENV, STDIN, READ, WRITE, OPEN, READ_PART, WRITE_PART, CLOSE, LIST, INFO, MAKE_DIR, REMOVE, RENAME, ARGC };
-enum { NO_FILE = 2, IO = 5, BAD_FILE = 9, DENIED = 13, EXISTS = 17, NOT_DIR = 20, IS_DIR = 21, INVALID = 22, FULL = 28, MISSING = 38, NOT_EMPTY = 39 };
-static void ct_fail(const char *pos, const char *msg, int64_t n) { (void)pos; (void)msg; (void)n; }  // there is no compile time here
+enum { ARG, ENV, STDIN, READ, WRITE, OPEN, READ_PART, WRITE_PART, CLOSE, LIST, INFO, MAKE_DIR, REMOVE, RENAME, ARGC,
+  CONNECT, CONNECT_TLS, LISTEN, ACCEPT, RECEIVE, SEND, FINISH, HANG_UP, PORT, PEER, START, TELL, HEAR, HALT };
+enum { NO_FILE = 2, IO = 5, BAD_FILE = 9, LATER = 11, DENIED = 13, EXISTS = 17, NOT_DIR = 20, IS_DIR = 21, INVALID = 22, FULL = 28, MISSING = 38, NOT_EMPTY = 39, IN_USE = 98, REFUSED = 111 };
 static int last_errno; static const char *last_msg;
 static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; }
 static int64_t ask(int what, Str *a, Str *b, int64_t n) {
@@ -25,7 +25,7 @@ void rt_exit(int64_t code) { exit((int)code); }
 void rt_panic_at(Str *at, Str *s) { char *c = malloc(at->n + 1); if (!c) die_oom(); memcpy(c, at->p, at->n); c[at->n] = 0; rt_panic(c, s); }
 int64_t rt_failed(void) { return last_errno != 0; }
 int64_t rt_error_kind(void) {  // in the order of `KINDS` in the prelude
-  switch (last_errno) { case DENIED: return 1; case NO_FILE: return 2; case EXISTS: case NOT_EMPTY: return 3; case BAD_FILE: return 6; default: return 0; }
+  switch (last_errno) { case DENIED: return 1; case NO_FILE: return 2; case EXISTS: case NOT_EMPTY: return 3; case REFUSED: return 5; case BAD_FILE: return 6; default: return 0; }
 }
 void rt_last_error(Str *o) {
   const char *m = last_msg; last_msg = 0;
@@ -39,6 +39,8 @@ void rt_last_error(Str *o) {
     case IS_DIR: m = "Is a directory"; break;
     case INVALID: m = "Invalid argument"; break;
     case FULL: m = "No space left on device"; break;
+    case IN_USE: m = "Address already in use"; break;
+    case REFUSED: m = "Connection refused"; break;
     case NOT_EMPTY: m = "Directory not empty"; break;
     default: m = "Input/output error";
   }
@@ -87,7 +89,8 @@ int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {  // keeps 
   int64_t n = more.n; rt_str_concat(&all, &rest, &more); rt_str_drop(&more); rt_str_drop(s); *s = all; return n;
 }
 void rt_file_write(int64_t id, Str *data) { if (ask(WRITE_PART, data, 0, id) == -BAD_FILE) last_msg = "the file is closed"; }
-void rt_net_close(int64_t id, int64_t kind) { (void)kind; ask(CLOSE, 0, 0, id); }
+enum { FILE_ = 2 };
+void rt_net_close(int64_t id, int64_t kind) { ask(kind == FILE_ ? CLOSE : HANG_UP, 0, 0, id); }
 void rt_dir_list(Str *o, Str *path) { ask_text(o, LIST, path, 0); }
 // Names with a zero after each, and a letter before it for what it is
 void rt_dir_entries(Str *o, Str *path) {
@@ -118,6 +121,29 @@ void rt_path_rename(Str *from, Str *to) { ask(RENAME, from, to, 0); }
 static void missing(const char *msg) { fail_with(MISSING, msg); }
 #define NO_NET missing("there is no network for programs in WebAssembly yet")
 #define NO_PROC missing("a program in WebAssembly cannot start others")
+#ifdef ALONE
+// The host stands for the network, too. What has nothing to give yet says LATER, and then other tasks run until something has changed.
+static void park(void);
+static int64_t address(int what, Str *host, int64_t port) {
+  int64_t r = ask(what, host, 0, port); if (r == -NO_FILE) last_msg = "Name or service not known"; return r < 0 ? 0 : r;
+}
+int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { (void)ns; return address(CONNECT, host, port); }
+int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) { (void)ns; return address(CONNECT_TLS, host, port); }
+int64_t rt_net_listen(Str *host, int64_t port) { return address(LISTEN, host, port); }
+int64_t rt_net_accept(int64_t id, int64_t ns) {
+  (void)ns; int64_t r; fflush(stdout); while ((r = ask(ACCEPT, 0, 0, id)) == -LATER) park(); return r < 0 ? 0 : r;
+}
+void rt_net_read(Str *o, int64_t id, int64_t max) {
+  if (bad_max(o, max)) return;
+  int64_t r, n = id << 24 | (max > 1 << 20 ? 1 << 20 : max);
+  while ((r = ask_text(o, RECEIVE, 0, n)) == -LATER) park();
+  if (r == -BAD_FILE) last_msg = "the connection is closed";
+}
+void rt_net_write(int64_t id, Str *data) { if (ask(SEND, data, 0, id) == -BAD_FILE) last_msg = "the connection is closed"; }
+void rt_net_finish(int64_t id) { ask(FINISH, 0, 0, id); }
+int64_t rt_net_port(int64_t id, int64_t kind) { (void)kind; int64_t r = ask(PORT, 0, 0, id); return r < 0 ? 0 : r; }
+void rt_net_peer(Str *o, int64_t id) { ask_text(o, PEER, 0, id); }
+#else
 int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { (void)host; (void)port; (void)ns; NO_NET; return 0; }
 int64_t rt_net_listen(Str *host, int64_t port) { (void)host; (void)port; NO_NET; return 0; }
 int64_t rt_net_accept(int64_t id, int64_t ns) { (void)id; (void)ns; NO_NET; return 0; }
@@ -126,6 +152,7 @@ void rt_net_write(int64_t id, Str *data) { (void)id; (void)data; NO_NET; }
 void rt_net_finish(int64_t id) { (void)id; }
 int64_t rt_net_port(int64_t id, int64_t kind) { (void)id; (void)kind; return 0; }
 void rt_net_peer(Str *o, int64_t id) { (void)id; *o = (Str){"", 0, 0}; }
+#endif
 int64_t rt_udp_open(Str *host, int64_t port) { (void)host; (void)port; NO_NET; return 0; }
 void rt_udp_send(int64_t id, Str *host, int64_t port, Str *data) { (void)id; (void)host; (void)port; (void)data; NO_NET; }
 void rt_udp_recv(Str *o, int64_t id, int64_t ns) { (void)id; (void)ns; *o = (Str){"", 0, 0}; NO_NET; }
@@ -136,10 +163,100 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
   if (capture) { *out = (Str){"", 0, 0}; *err = (Str){"", 0, 0}; }
   NO_PROC; return 0;
 }
-int64_t rt_child_start(Str *words, int64_t count) { (void)words; (void)count; NO_PROC; return 0; }
-void rt_child_send(int64_t id, Str *data) { (void)id; (void)data; NO_PROC; }
-int64_t rt_child_receive(int64_t id, int64_t max, int64_t ns, Str *out) { (void)id; (void)max; (void)ns; (void)out; NO_PROC; return 0; }
-int64_t rt_child_stop(int64_t id) { (void)id; return 0; }
+// The compiler in the page starts the programs of macros. For anybody else the host has none.
+static void no_child(int64_t r) { if (r == -MISSING) NO_PROC; }
+int64_t rt_child_start(Str *words, int64_t count) { (void)count; int64_t r = ask(START, words, 0, 0); no_child(r); return r < 0 ? 0 : r; }
+void rt_child_send(int64_t id, Str *data) { no_child(ask(TELL, data, 0, id)); }
+int64_t rt_child_receive(int64_t id, int64_t max, int64_t ns, Str *out) {
+  (void)ns; int64_t r = ask_text(out, HEAR, 0, id << 24 | (max > 1 << 20 ? 1 << 20 : max)); no_child(r); return r >= 0;
+}
+int64_t rt_child_stop(int64_t id) { int64_t r = ask(HALT, 0, 0, id); return r < 0 ? 0 : r; }
+#ifdef ALONE
+// ---- programs that the compiler runs: macros and compile-time code. Its messages come as input, and the answers go to a stream of their own.
+
+enum { ANSWERS = 3 };
+static void ct_start(void) { ct_fd = ANSWERS; }
+static void ct_send(void) { uint32_t n = sn; host_write(ANSWERS, ADDR(&n), 4); host_write(ANSWERS, ADDR(sb), sn); }
+static void ct_error(uint32_t f, uint32_t l, uint32_t c, const char *a, const char *b, int64_t n) {
+  static char m[4200]; int k = snprintf(m, sizeof m, "%s%.*s", a, (int)(n > 4000 ? 4000 : n), b);
+  sn = 0; w32(1); w32(f); w32(l); w32(c); put(m, k); ct_send(); fflush(stdout); exit(0);
+}
+static void ct_fail(const char *pos, const char *msg, int64_t n) {
+  char b[600]; snprintf(b, sizeof b, "%s: ", pos); ct_error(call_file, call_line, call_col, b, msg, n);
+}
+void rt_ast_error(Ast *a, Str *msg) { if (!ct_fd) rt_fail("macro", msg->p, msg->n); ct_error(a->file, a->line, a->col, "", msg->p, msg->n); }
+// At a byte of the text that `rt_ast_text` gives. Columns count characters.
+void rt_ast_error_at(const char *pos, Ast *a, Str *msg, int64_t at) {
+  a = one(a); if (a->kind >= PARENS) ast_fail(pos, "`at` needs a tree with a text");
+  Str t; rt_ast_text(&t, pos, a); if (at < 0 || at > t.n) rt_oob(pos, at, t.n);
+  if (!ct_fd || a->from == MADE) rt_ast_error(a, msg);
+  int lit = a->kind == STR || a->kind == CHR; uint32_t col = a->col + (lit && a->from == AS_IS);
+  const char *p = a->text + lit;
+  for (int64_t i = 0; i < at;) {
+    if (!lit || *p != '\\') {
+      if (a->kind == STR && (*p == '{' || *p == '}') && p[1] == *p) { p++; col++; }
+      col += (*p++ & 0xc0) != 0x80; i++; continue;
+    }
+    // An escape stands for one byte, or for the bytes of one character.
+    const char *from = p++; char c = *p++;
+    if (c == 'x') hexval(&p, 2), i++; else if (c == 'u') { char b[8]; p++; i += utf8(hexval(&p, 6), b); p++; } else i++;
+    col += a->from == PIECE ? 1 : p - from;
+  }
+  ct_error(a->file, a->line, col, "", msg->p, msg->n);
+}
+static int read_all(char *p, size_t n) {
+  while (n) { Str s; ask_text(&s, STDIN, 0, n); if (!s.n) return 0; memcpy(p, s.p, s.n); p += s.n; n -= s.n; rt_str_drop(&s); }
+  return 1;
+}
+// The compiler expands the tree and sends it back. If that fails, it stops this program.
+Ast *rt_ast_expand(Ast *a) {
+  if (!ct_fd) rt_fail("macro", "`Ast.expand` only works in a macro", 34);
+  sn = 0; w32(2); encode(a); ct_send(); uint32_t len;
+  if (!read_all((char *)&len, 4)) exit(1);
+  char *b = malloc(len), *p = b; if (!b) die_oom();
+  if (!read_all(b, len)) exit(1);
+  a = decode(&p); free(b); return a;
+}
+void rt_start_in(Str *dir) { (void)dir; }
+int rt_macro_serve(void **fns) {
+  ct_start(); uint32_t len;
+  while (read_all((char *)&len, 4)) {
+    char *b = malloc(len), *p = b; if (!b) die_oom();
+    if (!read_all(b, len)) return 1;
+    uint32_t k = u32(&p); mark_ = u32(&p); call_mark = u32(&p); call_file = u32(&p); call_line = u32(&p); call_col = u32(&p);
+    uint32_t n = u32(&p); Ast *a[8] = {0};
+    for (uint32_t i = 0; i < n; i++) a[i] = decode(&p);
+    // Here a call has to have as many arguments as the function.
+    void *f = fns[k]; Ast *r;
+#define A Ast *
+    switch (n) {
+      case 0: r = ((A (*)(void))f)(); break;
+      case 1: r = ((A (*)(A))f)(a[0]); break;
+      case 2: r = ((A (*)(A, A))f)(a[0], a[1]); break;
+      case 3: r = ((A (*)(A, A, A))f)(a[0], a[1], a[2]); break;
+      case 4: r = ((A (*)(A, A, A, A))f)(a[0], a[1], a[2], a[3]); break;
+      case 5: r = ((A (*)(A, A, A, A, A))f)(a[0], a[1], a[2], a[3], a[4]); break;
+      case 6: r = ((A (*)(A, A, A, A, A, A))f)(a[0], a[1], a[2], a[3], a[4], a[5]); break;
+      case 7: r = ((A (*)(A, A, A, A, A, A, A))f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6]); break;
+      default: r = ((A (*)(A, A, A, A, A, A, A, A))f)(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    }
+#undef A
+    if (r->kind != BLOCK) { Ast *g = as_group(r); r = wrap(BLOCK, g); }
+    sn = 0; w32(0); encode(r); ct_send(); free(b);
+  }
+  return 0;
+}
+void rt_ct_begin(void) { sn = 0; w32(0); }
+void rt_ct_end(void) { ct_send(); }
+int rt_comptime_serve(void (**fns)(void), int64_t n) {
+  ct_start();
+  for (int64_t i = 0; i < n; i++) { call_line = i; fns[i](); }
+  return 0;
+}
+#else
+static void ct_fail(const char *pos, const char *msg, int64_t n) { (void)pos; (void)msg; (void)n; }
+#endif
+
 #ifndef ALONE
 typedef struct Scope Scope;
 Scope *rt_scope_new(void) { return 0; }
