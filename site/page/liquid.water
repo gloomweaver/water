@@ -1,4 +1,4 @@
-# The liquid: 2,048 particles that push, pull and drag each other (double density relaxation), and a surface over
+# The liquid: particles that push, pull and drag each other (double density relaxation), and a surface over
 # them.
 #
 # The constants, the forces and the light follow a program under this license:
@@ -40,9 +40,6 @@ const EDGE = 1.2
 # The first particles belong to the drops that circle around the rest
 const SPRAY = 64
 const DROPS = 12
-# How many squared distances the table of roots knows
-const ROOTS = 4096
-
 struct Star:
   x: F64
   y: F64
@@ -57,55 +54,36 @@ struct Hand:
   dy: F64
   pull: F64
 
-# Where it is, how it moves, what pulls it, how crowded it is there, and the next one in the same square, plus 1
-struct Particle:
-  x: F64 = 0.0
-  y: F64 = 0.0
-  vx: F64 = 0.0
-  vy: F64 = 0.0
-  ax: F64 = 0.0
-  ay: F64 = 0.0
-  push: F64 = 0.0
-  near: F64 = 0.0
-  next: Int = 0
+# Particles that feel each other: where each is, how it moves, what pulls it, and how crowded it is there. Before every step they are put in
+# the order of the squares they are in, which are as large as the distance they feel. So the neighbours of a particle are in three
+# pieces of these lists, one for each row of squares, and `Simd` takes four particles at once. After the last one there are four more
+# that are far away, so that nobody has to ask where the end is
+struct Crowd:
+  count: Int
+  x: [F32]
+  y: [F32]
+  vx: [F32]
+  vy: [F32]
+  ax: [F32]
+  ay: [F32]
+  push: [F32]
+  near: [F32]
+  # The square of each particle, and then its new place. And for each square the first particle in it
+  place: [Int]
+  first: [Int]
 
-struct Liquid:
-  t: F64
-  reach: F64
-  all: SoA<Particle>
-  roots: [F64]
-  # How crowded the particles are at each point. The liquid ends where this falls below `EDGE`
-  dense: [F32]
-  # Three layers: how much liquid there is, how high its surface is, and room for the next step
-  field: [F32]
-  stars: [Star]
-
-  fn new(count: Int) -> Liquid:
-    var all = SoA<Particle>.new()
-    for _ in 0..count:
-      all.push!(Particle())
-    var roots = []
-    for i in 0..ROOTS + 1:
-      roots.push!(maths.sqrt((F64(i) + 0.5) / F64(ROOTS)))
-    var stars = []
-    for j in 0..208:
-      for i in 0..448:
-        let size = maths.smooth(0.9965, 1.0, maths.hash(i, j * 7 + 3))
-        let edge = min(min(F64(i), F64(447 - i)) / 448.0, min(F64(j), F64(207 - j)) / 208.0)
-        if size > 0.0:
-          stars.push!(Star(x: F64(i) * 2.0 + 1.0, y: F64(j) * 2.0 + 1.0, size: 2.0 * size * maths.smooth(0.0, 0.1, edge), light: 0.22 + 0.65 * maths.hash(j, i)))
-    var it = Liquid(t: 0.0, reach: maths.sqrt(270000.0 / F64(count)), all: all, roots: roots, dense: maths.many(CELLS, F32(0.0)), field: maths.many(3 * CELLS, F32(0.0)), stars: stars)
-    for j in 0..DROPS:
-      let d = drop(j, 0.0)
-      let r = maths.sqrt(F64(d.to - d.from)) * it.reach * 0.25
-      it.pour!(d.from, d.to, d.x, d.y, r, r, 0.0)
-    it.pour!(SPRAY, count * 55 / 100, 431.0, 210.0, 107.0, 81.0, -0.33)
-    it.pour!(count * 55 / 100, count * 76 / 100, 570.0, 151.0, 59.0, 53.0, 0.14)
-    it.pour!(count * 76 / 100, count * 87 / 100, 296.0, 249.0, 48.0, 36.0, -0.11)
-    it.pour!(count * 87 / 100, count * 92 / 100, 217.0, 230.0, 28.0, 28.0, 0.0)
-    it.pour!(count * 92 / 100, count * 96 / 100, 679.0, 194.0, 25.0, 25.0, 0.4)
-    it.pour!(count * 96 / 100, count, 534.0, 291.0, 24.0, 24.0, 0.0)
+  fn new(count: Int, most: Int) -> Crowd:
+    let none = F32(0.0)
+    var it = Crowd(count: count, x: maths.many(most + 4, none), y: maths.many(most + 4, none), vx: maths.many(most + 4, none), vy: maths.many(most + 4, none), ax: maths.many(most + 4, none), ay: maths.many(most + 4, none), push: maths.many(most + 4, none), near: maths.many(most + 4, none), place: maths.many(most, 0), first: [])
+    it.close!()
     it
+
+  fn close(self: inout Self):
+    for i in self.count..self.count + 4:
+      self.x[i] = F32(-1000000.0)
+      self.y[i] = F32(-1000000.0)
+      self.vx[i] = F32(0.0)
+      self.vy[i] = F32(0.0)
 
   # Fills an ellipse with particles
   fn pour(self: inout Self, from: Int, to: Int, x: F64, y: F64, w: F64, h: F64, tilt: F64):
@@ -114,139 +92,245 @@ struct Liquid:
       let r = maths.sqrt((F64(i - from) + 0.5) / F64(to - from))
       let u = w * r * maths.wave(angle)
       let v = h * r * maths.wave(angle + 1.570796)
-      self.all[i].x = x + u
-      self.all[i].y = y + v + tilt * u
-      self.all[i].vx = v * 0.006
-      self.all[i].vy = u * -0.005
+      self.x[i] = F32(x + u)
+      self.y[i] = F32(y + v + tilt * u)
+      self.vx[i] = F32(v * 0.006)
+      self.vy[i] = F32(u * -0.005)
 
   # What each particle feels from its neighbours: too few of them pull, too many push, and all want the same speed
-  fn crowd_in(self: inout Self, from: Int, to: Int):
-    var heads = maths.many(3200, 0)
-    let radius = self.reach
-    let r2 = radius * radius
-    let scale = F64(ROOTS) / r2
-    # Every particle is inside of the tank, so the numbers of the squares are small. `+%` and `*%` leave out a check for that
-    for i in from..to:
-      let at = 81 +% Int(self.all[i].x / radius) +% 80 *% Int(self.all[i].y / radius)
-      self.all[i].next = heads[at]
-      heads[at] = i + 1
-    for i in from..to:
-      let x = self.all[i].x
-      let y = self.all[i].y
-      let start = Int(x / radius) +% 80 *% Int(y / radius)
-      var density = 0.0
-      var near = 0.0
-      for row in 0..3:
-        for col in 0..3:
-          var slot = heads[start +% 80 *% row +% col]
-          while slot != 0:
-            let j = slot - 1
-            let dx = x - self.all[j].x
-            let dy = y - self.all[j].y
-            let d2 = dx * dx + dy * dy
-            if d2 < r2 and j != i:
-              let q = 1.0 - self.roots[Int(d2 * scale)]
-              density += q * q
-              near += q * q * q
-            slot = self.all[j].next
-      self.all[i].push = (density - 2.68) * 0.35
-      self.all[i].near = near * 0.46
-    for i in from..to:
-      let x = self.all[i].x
-      let y = self.all[i].y
-      let vx = self.all[i].vx
-      let vy = self.all[i].vy
-      let push = self.all[i].push
-      let near = self.all[i].near
-      let start = Int(x / radius) +% 80 *% Int(y / radius)
-      var ax = 0.0
-      var ay = 0.0
-      for row in 0..3:
-        for col in 0..3:
-          var slot = heads[start +% 80 *% row +% col]
-          while slot != 0:
-            let j = slot - 1
-            let dx = x - self.all[j].x
-            let dy = y - self.all[j].y
-            let d2 = dx * dx + dy * dy
-            if d2 < r2 and j != i:
-              let far = self.roots[Int(d2 * scale)]
-              let q = 1.0 - far
-              let away = q * (push + self.all[j].push + q * (near + self.all[j].near)) / (far * radius)
-              let drag = 0.16 * q * q
-              ax += dx * away + (self.all[j].vx - vx) * drag
-              ay += dy * away + (self.all[j].vy - vy) * drag
-            slot = self.all[j].next
-      self.all[i].ax = ax
-      self.all[i].ay = ay
+  fn feel(self: inout Self, reach: F64):
+    # One more square on each side, so that all of them have neighbours
+    let cols = Int(WIDE / reach) + 3
+    let rows = Int(HIGH / reach) + 3
+    self.sort!(cols, rows, 1.0 / reach)
+    for cell in cols + 1..cols * (rows - 1) - 1:
+      var i = self.first[cell]
+      while i < self.first[cell + 1]:
+        self.press!(i, cell, cols, F32(1.0 / reach))
+        i += 4
+    for cell in cols + 1..cols * (rows - 1) - 1:
+      var i = self.first[cell]
+      while i < self.first[cell + 1]:
+        self.pull!(i, cell, cols, F32(1.0 / reach))
+        i += 4
+
+  fn sort(self: inout Self, cols: Int, rows: Int, scale: F64):
+    self.first = maths.many(cols * rows + 1, 0)
+    for i in 0..self.count:
+      # Every particle is inside of the tank, so these numbers are small. `+%` and `*%` leave out a check for that
+      let cell = cols +% 1 +% Int(F64(self.x[i]) * scale) +% cols *% Int(F64(self.y[i]) * scale)
+      self.place[i] = cell
+      self.first[cell] += 1
+    var sum = 0
+    for cell in 0..cols * rows + 1:
+      sum += self.first[cell]
+      self.first[cell] = sum
+    # From the last one to the first, which leaves in `first` where each square begins
+    for back in 1..self.count + 1:
+      let i = self.count - back
+      let cell = self.place[i]
+      let to = self.first[cell] - 1
+      self.first[cell] = to
+      self.place[i] = to
+    self.x = in_order(self.x, self.place, self.count)
+    self.y = in_order(self.y, self.place, self.count)
+    self.vx = in_order(self.vx, self.place, self.count)
+    self.vy = in_order(self.vy, self.place, self.count)
+
+  # How crowded it is at four particles from `i` on. If the square has fewer, the numbers of the others come right after this
+  fn press(self: inout Self, i: Int, cell: Int, cols: Int, scale: F32):
+    let one = four(1.0)
+    let none = four(0.0)
+    let inv = Simd.splat<F32, 4>(scale)
+    let x = Simd.load<F32, 4>(self.x, at: i)
+    let y = Simd.load<F32, 4>(self.y, at: i)
+    var density = four(-1.0)  # because each one also meets itself
+    var near = four(-1.0)
+    for row in 0..3:
+      let from = cell + (row - 1) * cols
+      for j in self.first[from - 1]..self.first[from + 2]:
+        let dx = x - Simd.splat<F32, 4>(self.x[j])
+        let dy = y - Simd.splat<F32, 4>(self.y[j])
+        let q = (one - (dx * dx + dy * dy).sqrt() * inv).max(none)
+        density += q * q
+        near += q * q * q
+    let push = (density - four(2.68)) * four(0.35)
+    push.store(&self.push, at: i)
+    let close = near * four(0.46)
+    close.store(&self.near, at: i)
+
+  fn pull(self: inout Self, i: Int, cell: Int, cols: Int, scale: F32):
+    let one = four(1.0)
+    let none = four(0.0)
+    let least = four(0.01)
+    let sticky = four(0.16)
+    let inv = Simd.splat<F32, 4>(scale)
+    let x = Simd.load<F32, 4>(self.x, at: i)
+    let y = Simd.load<F32, 4>(self.y, at: i)
+    let vx = Simd.load<F32, 4>(self.vx, at: i)
+    let vy = Simd.load<F32, 4>(self.vy, at: i)
+    let push = Simd.load<F32, 4>(self.push, at: i)
+    let near = Simd.load<F32, 4>(self.near, at: i)
+    var ax = none
+    var ay = none
+    for row in 0..3:
+      let from = cell + (row - 1) * cols
+      for j in self.first[from - 1]..self.first[from + 2]:
+        let dx = x - Simd.splat<F32, 4>(self.x[j])
+        let dy = y - Simd.splat<F32, 4>(self.y[j])
+        let far = (dx * dx + dy * dy).sqrt().max(least)
+        let q = (one - far * inv).max(none)
+        let away = q * (push + Simd.splat<F32, 4>(self.push[j]) + q * (near + Simd.splat<F32, 4>(self.near[j]))) / far
+        let drag = sticky * q * q
+        ax += dx * away + (Simd.splat<F32, 4>(self.vx[j]) - vx) * drag
+        ay += dy * away + (Simd.splat<F32, 4>(self.vy[j]) - vy) * drag
+    ax.store(&self.ax, at: i)
+    ay.store(&self.ay, at: i)
+
+  fn follow(self: inout Self, d: Drop):
+    for i in 0..self.count:
+      self.ax[i] += (F32(d.x) - self.x[i]) * F32(0.0038)
+      self.ay[i] += (F32(d.y) - self.y[i]) * F32(0.0038)
 
   # Slow tides stretch the liquid and fold it again
-  fn drift(self: inout Self, hand: Hand, dt: F64):
-    let t = self.t
+  fn drift(self: inout Self, t: F64, hand: Hand, dt: F64):
     let width = 134.0 + 71.0 * maths.wave(1.1 * t) + 55.0 * maths.wave(t * 0.471)
     let tilt = 61.0 * maths.wave(t * 0.87 - 1.4)
     let center = 448.0 + 48.0 * maths.wave(0.53 * t)
     let spin = maths.wave(t * 1.27)
-    for i in 0..self.all.len():
-      let px = self.all[i].x
-      let py = self.all[i].y
-      let x = px - center
-      let y = py - 208.0
-      let side = x / maths.sqrt(x * x + 1600.0)
-      let u = x - width * side
-      let v = y - tilt * side
-      let tide = maths.wave(0.018 * y + t * 1.18 + x * 0.007)
-      let eddy = maths.wave(0.027 * x - t * 1.63 + y * 0.011)
-      let dx = hand.x - px
-      let dy = hand.y - py
+    let one = four(1.0)
+    let none = four(0.0)
+    let time = four(dt)
+    var i = 0
+    while i < self.count:
+      let px = Simd.load<F32, 4>(self.x, at: i)
+      let py = Simd.load<F32, 4>(self.y, at: i)
+      let x = px - four(center)
+      let y = py - four(208.0)
+      let side = x / (x * x + four(1600.0)).sqrt()
+      let u = x - four(width) * side
+      let v = y - four(tilt) * side
+      let tide = waves(four(0.018) * y + four(t * 1.18) + x * four(0.007))
+      let eddy = waves(four(0.027) * x - four(t * 1.63) + y * four(0.011))
+      let dx = four(hand.x) - px
+      let dy = four(hand.y) - py
       let d2 = dx * dx + dy * dy
-      let wake = maths.hold(1.0 - d2 / 24500.0, 0.0, 1.0)
-      let pull = hand.pull * 0.007 / (1.0 + d2 / 34000.0)
-      let ax = self.all[i].ax - u * 0.00022 - v * 0.00032 * spin + dx * pull + 0.037 * tide - 0.013 * eddy - x * x * x * 0.0000000018 + (maths.hold(px, 87.0, 809.0) - px) * 0.022
-      let ay = self.all[i].ay - v * 0.00036 + u * 0.00026 * spin + dy * pull + 0.041 * eddy - 0.014 * tide - y * y * y * 0.000000021 + (maths.hold(py, 68.0, 348.0) - py) * 0.025
-      let flick = wake * wake * 0.085
-      let vx = self.all[i].vx + (ax - self.all[i].vx * 0.023) * dt + hand.dx * flick
-      let vy = self.all[i].vy + (ay - self.all[i].vy * 0.023) * dt + hand.dy * flick
-      let slow = 1.0 / maths.sqrt(1.0 + (vx * vx + vy * vy) * 0.006 * dt)
-      self.all[i].vx = vx * slow
-      self.all[i].vy = vy * slow
-      self.all[i].x = maths.hold(px + vx * slow * dt, 30.0, WIDE - 30.0)
-      self.all[i].y = maths.hold(py + vy * slow * dt, 30.0, HIGH - 30.0)
+      let wake = (one - d2 * four(1.0 / 24500.0)).max(none)
+      let pull = four(hand.pull * 0.007) / (one + d2 * four(1.0 / 34000.0))
+      let ax = Simd.load<F32, 4>(self.ax, at: i) - u * four(0.00022) - v * four(0.00032 * spin) + dx * pull + four(0.037) * tide - four(0.013) * eddy - x * x * x * four(0.0000000018) + (px.max(four(87.0)).min(four(809.0)) - px) * four(0.022)
+      let ay = Simd.load<F32, 4>(self.ay, at: i) - v * four(0.00036) + u * four(0.00026 * spin) + dy * pull + four(0.041) * eddy - four(0.014) * tide - y * y * y * four(0.000000021) + (py.max(four(68.0)).min(four(348.0)) - py) * four(0.025)
+      let flick = wake * wake * four(0.085)
+      let oldx = Simd.load<F32, 4>(self.vx, at: i)
+      let oldy = Simd.load<F32, 4>(self.vy, at: i)
+      let vx = oldx + (ax - oldx * four(0.023)) * time + four(hand.dx) * flick
+      let vy = oldy + (ay - oldy * four(0.023)) * time + four(hand.dy) * flick
+      let slow = one / (one + (vx * vx + vy * vy) * four(0.006 * dt)).sqrt()
+      let newx = vx * slow
+      let newy = vy * slow
+      newx.store(&self.vx, at: i)
+      newy.store(&self.vy, at: i)
+      let tox = (px + newx * time).max(four(30.0)).min(four(WIDE - 30.0))
+      let toy = (py + newy * time).max(four(30.0)).min(four(HIGH - 30.0))
+      tox.store(&self.x, at: i)
+      toy.store(&self.y, at: i)
+      i += 4
+    self.close!()
 
   fn splash(self: inout Self, x: F64, y: F64, force: F64):
-    for i in 0..self.all.len():
-      let dx = self.all[i].x - x
-      let dy = self.all[i].y - y
+    for i in 0..self.count:
+      let dx = F64(self.x[i]) - x
+      let dy = F64(self.y[i]) - y
       let d2 = dx * dx + dy * dy
       let near = maths.hold(1.0 - d2 / 22500.0, 0.0, 1.0)
       let push = force * near * near / maths.sqrt(d2 + 120.0)
-      self.all[i].vx += dx * push
-      self.all[i].vy += dy * push
+      self.vx[i] += F32(dx * push)
+      self.vy[i] += F32(dy * push)
+
+  # A new one comes up beside another one and moves with it
+  fn add(self: inout Self, i: Int, x: F64, y: F64):
+    let new = self.count
+    self.x[new] = self.x[i] + F32(x)
+    self.y[new] = self.y[i] + F32(y)
+    self.vx[new] = self.vx[i]
+    self.vy[new] = self.vy[i]
+    self.count += 1
+
+  # Where one goes the others close the gap
+  fn drop(self: inout Self, i: Int):
+    self.count -= 1
+    self.x[i] = self.x[self.count]
+    self.y[i] = self.y[self.count]
+    self.vx[i] = self.vx[self.count]
+    self.vy[i] = self.vy[self.count]
+
+struct Liquid:
+  t: F64
+  reach: F64
+  # The drops that circle around the rest, each on its own
+  spray: [Crowd]
+  body: Crowd
+  # How crowded the particles are at each point. The liquid ends where this falls below `EDGE`
+  dense: [F32]
+  # Three layers: how much liquid there is, how high its surface is, and room for the next step
+  field: [F32]
+  stars: [Star]
+
+  # `usual` particles fill the liquid that the page begins with. More of them are more liquid
+  fn new(count: Int, usual: Int) -> Liquid:
+    var stars = []
+    for j in 0..208:
+      for i in 0..448:
+        let size = maths.smooth(0.9965, 1.0, maths.hash(i, j * 7 + 3))
+        let edge = min(min(F64(i), F64(447 - i)) / 448.0, min(F64(j), F64(207 - j)) / 208.0)
+        if size > 0.0:
+          stars.push!(Star(x: F64(i) * 2.0 + 1.0, y: F64(j) * 2.0 + 1.0, size: 2.0 * size * maths.smooth(0.0, 0.1, edge), light: 0.22 + 0.65 * maths.hash(j, i)))
+    let reach = maths.sqrt(270000.0 / F64(usual))
+    var spray = []
+    for j in 0..DROPS:
+      let d = drop(j, 0.0)
+      let r = maths.sqrt(F64(d.count)) * reach * 0.25
+      var some = Crowd.new(d.count, d.count)
+      some.pour!(0, d.count, d.x, d.y, r, r, 0.0)
+      spray.push!(some)
+    var body = Crowd.new(count - SPRAY, max(count, 3 * usual) - SPRAY)
+    let k = maths.sqrt(F64(count) / F64(usual))
+    var from = 0
+    for p in PUDDLES:
+      let to = max(0, Int(p.to * F64(count)) - SPRAY)
+      body.pour!(from, to, p.x, p.y, p.w * k, p.h * k, p.tilt)
+      from = to
+    Liquid(t: 0.0, reach: reach, spray: spray, body: body, dense: maths.many(CELLS, F32(0.0)), field: maths.many(3 * CELLS, F32(0.0)), stars: stars)
+
+  fn count(self) -> Int:
+    self.body.count + SPRAY
+
+  # A few particles more or fewer with every step, until there are `count`
+  fn turn_to(self: inout Self, count: Int, dt: F64):
+    let now = self.body.count
+    let goal = min(count - SPRAY, self.body.place.len())
+    let most = Int(F64(now) * 0.03 * dt) + 1
+    for k in 0..min(most, max(goal - now, now - goal)):
+      let i = Int(maths.hash(k, Int(self.t * 60.0) + now) * F64(self.body.count))
+      if goal > now:
+        let angle = maths.hash(k, now) * 6.2831853
+        self.body.add!(i, self.reach * 0.4 * maths.wave(angle), self.reach * 0.4 * maths.wave(angle + 1.570796))
+      else:
+        self.body.drop!(i)
+
+  fn splash(self: inout Self, x: F64, y: F64, force: F64):
+    self.body.splash!(x, y, force)
+    for j in 0..DROPS:
+      self.spray[j].splash!(x, y, force)
 
   # A smooth surface: thick where particles are, and rounder with every step
   fn cover(self: inout Self, spare: inout [F32]):
     for i in 0..3 * CELLS:
       self.field[i] = F32(0.0)
-    for i in 0..CELLS:
-      self.dense[i] = 0.0
-    let radius = self.reach * 0.31
-    let inv = 1.0 / (radius * radius)
-    let none = Simd.splat<F32, 4>(0.0)
-    let wide = Simd.splat<F32, 4>(F32(inv))
-    let steps = Simd.load<F32, 4>([0.0, 1.0, 2.0, 3.0], at: 0)
-    for k in 0..self.all.len():
-      let x = self.all[k].x * 0.25
-      let y = self.all[k].y * 0.25
-      for j in Int(y - radius)..Int(y + radius) + 1:
-        let row = Simd.splat<F32, 4>(F32(1.0 - (F64(j) - y) * (F64(j) - y) * inv))
-        var i = Int(x - radius)
-        while i <= Int(x + radius):
-          let far = Simd.splat<F32, 4>(F32(F64(i) - x)) + steps
-          let q = (row - far * far * wide).max(none)
-          let at = j *% COLS +% i
-          let new = Simd.load<F32, 4>(self.dense, at: at) + q * q * q
-          new.store(&self.dense, at: at)
-          i += 4
+    var dense = maths.many(CELLS, F32(0.0))
+    spread(self.body, &dense, self.reach)
+    for some in self.spray:
+      spread(some, &dense, self.reach)
+    self.dense = dense
     soften(&self.dense, &spare)
     for i in 0..CELLS:
       self.field[i] = min(max((self.dense[i] - 0.5) * 0.25, 0.0), 1.0)
@@ -256,15 +340,13 @@ struct Liquid:
 
   # @move
   fn move(self: inout Self, hand: Hand, dt: F64):
-    # The drops around the liquid only feel each other
-    self.crowd_in!(0, SPRAY)
-    self.crowd_in!(SPRAY, self.all.len())
+    self.body.feel!(self.reach)
+    self.body.drift!(self.t, hand, dt)
+    # Each drop around the liquid only feels itself
     for j in 0..DROPS:
-      let d = drop(j, self.t)
-      for i in d.from..d.to:
-        self.all[i].ax += (d.x - self.all[i].x) * 0.0038
-        self.all[i].ay += (d.y - self.all[i].y) * 0.0038
-    self.drift!(hand, dt)
+      self.spray[j].feel!(self.reach)
+      self.spray[j].follow!(drop(j, self.t))
+      self.spray[j].drift!(self.t, hand, dt)
     self.t += dt / 60.0
   # @end
 
@@ -312,15 +394,70 @@ struct Liquid:
 struct Drop:
   x: F64
   y: F64
-  from: Int
-  to: Int
+  count: Int
 
 fn drop(j: Int, t: F64) -> Drop:
   let k = F64(j)
   let phase = k * 2.4 + t * (0.16 + 0.08 * maths.wave(k * 7.92))
   let x = 448.0 + (245.0 + 110.0 * maths.wave(k * 4.05 + t * 0.51)) * maths.wave(phase)
   let y = 208.0 + (122.0 + 38.0 * maths.wave(k * 1.33 + t * 0.72)) * maths.wave(phase + 1.57)
-  Drop(x: x, y: y, from: SPRAY * j * j / 144, to: SPRAY * (j + 1) * (j + 1) / 144)
+  Drop(x: x, y: y, count: SPRAY * (j + 1) * (j + 1) / 144 - SPRAY * j * j / 144)
+
+# What the liquid begins with: six ellipses, each up to a part of the particles
+struct Puddle:
+  to: F64
+  x: F64
+  y: F64
+  w: F64
+  h: F64
+  tilt: F64
+
+const PUDDLES = [
+  Puddle(to: 0.55, x: 431.0, y: 210.0, w: 107.0, h: 81.0, tilt: -0.33),
+  Puddle(to: 0.76, x: 570.0, y: 151.0, w: 59.0, h: 53.0, tilt: 0.14),
+  Puddle(to: 0.87, x: 296.0, y: 249.0, w: 48.0, h: 36.0, tilt: -0.11),
+  Puddle(to: 0.92, x: 217.0, y: 230.0, w: 28.0, h: 28.0, tilt: 0.0),
+  Puddle(to: 0.96, x: 679.0, y: 194.0, w: 25.0, h: 25.0, tilt: 0.4),
+  Puddle(to: 1.0, x: 534.0, y: 291.0, w: 24.0, h: 24.0, tilt: 0.0),
+]
+
+fn four(v: F64) -> Simd<F32, 4>:
+  Simd.splat<F32, 4>(F32(v))
+
+# `maths.wave` for four numbers
+fn waves(a: Simd<F32, 4>) -> Simd<F32, 4>:
+  let t = a * four(0.15915494) + four(0.5)
+  let p = t - t.floor() - four(0.5)
+  let y = p * (four(8.0) - four(16.0) * p.abs())
+  y * (four(0.775) + four(0.225) * y.abs())
+
+# Each number at its new place. What is after them stays
+fn in_order(list: [F32], place: [Int], count: Int) -> [F32]:
+  var new = list
+  for i in 0..count:
+    new[place[i]] = list[i]
+  new
+
+# Every particle is a small hill
+fn spread(all: Crowd, dense: inout [F32], reach: F64):
+  let radius = reach * 0.31
+  let inv = 1.0 / (radius * radius)
+  let none = Simd.splat<F32, 4>(0.0)
+  let wide = Simd.splat<F32, 4>(F32(inv))
+  let steps = Simd.load<F32, 4>([0.0, 1.0, 2.0, 3.0], at: 0)
+  for k in 0..all.count:
+    let x = F64(all.x[k]) * 0.25
+    let y = F64(all.y[k]) * 0.25
+    for j in Int(y - radius)..Int(y + radius) + 1:
+      let row = Simd.splat<F32, 4>(F32(1.0 - (F64(j) - y) * (F64(j) - y) * inv))
+      var i = Int(x - radius)
+      while i <= Int(x + radius):
+        let far = Simd.splat<F32, 4>(F32(F64(i) - x)) + steps
+        let q = (row - far * far * wide).max(none)
+        let at = j *% COLS +% i
+        let new = Simd.load<F32, 4>(dense, at: at) + q * q * q
+        new.store(&dense, at: at)
+        i += 4
 
 # Mixes every point with its neighbours, first beside it, then above and below
 fn soften(field: inout [F32], spare: inout [F32]):

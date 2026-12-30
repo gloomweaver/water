@@ -94,14 +94,16 @@ const touch = () => calm.matches && (art.glass ? sweep(0) : films.forEach((s) =>
 
 // All pictures that can be seen, in one frame. Their canvas is a bit higher than the window and lies behind the text. It moves with the
 // page and is only put somewhere else together with new pictures, so they never come apart from the text
-const AROUND = 150;
+const AROUND = matchMedia("(pointer: coarse)").matches ? 300 : 150; // a finger can scroll quicker than pictures are drawn
 let sweeping = 0;
 function sweep(dt) {
   const cv = $("#glass"),
     seen = films.filter((s) => s.seen && s.place());
   if (!seen.length) return;
   const wide = document.documentElement.clientWidth,
-    high = innerHeight + 2 * AROUND,
+    // A phone's window grows and shrinks with the address bar, and a new size costs time
+    want = innerHeight + 2 * AROUND,
+    high = cv.wide == wide && cv.high > want && cv.high < want + 200 ? cv.high : want,
     z = Math.min(devicePixelRatio, 2),
     top = Math.round(clamp(scrollY - AROUND, 0, Math.max(0, document.documentElement.offsetHeight - high)));
   if (cv.wide != wide || cv.high != high) {
@@ -158,6 +160,7 @@ function film(cv, pic, make, most) {
     open--;
     if (!done) return;
     // The first pictures are slower. After them it finds out once how many pixels this computer can do
+    s.took = done.took;
     if (++count > 20) cost += done.took / 40;
     if (count == 60) {
       const room = clamp(beat, 8, 17) * 0.8;
@@ -178,7 +181,7 @@ function film(cv, pic, make, most) {
     s.w = box.width;
     s.h = box.height;
     if (s.own) return own(dt, z);
-    art.page({
+    const job = {
       pic,
       x: Math.round(box.left * z),
       y: Math.round((box.top - top) * z),
@@ -186,8 +189,28 @@ function film(cv, pic, make, most) {
       h: Math.round(s.h * z),
       wide: s.w,
       t: calm.matches ? 2 : now(),
-      numbers: make(dt),
-    });
+    };
+    if (s.helper != null && !calm.matches) return ahead(job, dt);
+    s.took = art.page({ ...job, numbers: make(dt) }).took;
+  };
+  // A helper thinks of the next picture while the page draws the last one. If that takes longer than a frame, the picture moves slower,
+  // and the page does not
+  let late = 0,
+    busy = false,
+    kept;
+  const ahead = async (job, dt) => {
+    late += dt;
+    if (kept) {
+      art.glass.table(4, kept.field.wide, kept.field.numbers);
+      art.glass.draw(kept.shapes, job.t, job);
+    }
+    if (busy || !s.helper) return;
+    busy = true;
+    const numbers = make(late);
+    late = 0;
+    kept = await s.helper.draw(0, { ...job, numbers, keep: true });
+    s.took = kept.took;
+    busy = false;
   };
   // On a canvas of its own, in the same frame: `s.own` has the canvas and, without a GPU, no `glass`. The processor begins with fewer
   // pixels, and gets as many as it can do in 4 milliseconds, so that the page still has time for the rest
@@ -475,6 +498,8 @@ const BENCH = [
     $("#by p").innerHTML = works ? `<b>${WAYS[way]}</b> draws this tube.` : `no ${WAYS[way]} here, <b>${WAYS[art.by]}</b> draws this.`;
     touch();
   };
+  // On top of each other, so that the tabs below stay where they are
+  $("#macrosay").innerHTML = SAY.map((s) => `<span>${s}</span>`).join("");
   on.macro = (i) => {
     const e = $("#menuerr"),
       t = $("#macros .try");
@@ -482,7 +507,7 @@ const BENCH = [
     $("#duck").hidden = i != 2;
     $("#tube").hidden = $("#by").hidden = i != 4;
     shown = now();
-    $("#macrosay").innerHTML = SAY[i >> 1];
+    $$("#macrosay span").forEach((e, n) => (e.style.visibility = n == i >> 1 ? "" : "hidden"));
     t.innerHTML = TRY[i];
     t.hidden = !TRY[i];
     e.hidden = !WRONG[i];
@@ -626,20 +651,53 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
 // The liquid. liquid.water moves and draws it; this part says how much time went by and where the pointer is
 {
   const cv = $("#liquid"),
-    many = innerWidth < 640 ? 1024 : 2048,
+    usual = innerWidth < 640 ? 1024 : 2048,
+    slider = $("#many"),
     hand = { x: 448, y: 208, dx: 0, dy: 0, since: 0, splash: 0 };
-  $("#parts").textContent = many.toLocaleString("en");
-  film(
+  let many = usual;
+  slider.max = 3 * usual; // more than that and the liquid is as wide as its room
+  slider.value = usual;
+  slider.oninput = () => {
+    many = +slider.value;
+    $("#parts").textContent = many.toLocaleString("en");
+    slider.style.setProperty("--at", (many - slider.min) / (slider.max - slider.min));
+    touch();
+  };
+  slider.oninput();
+  const s = film(
     cv,
     "liquid",
     (dt) => {
       const pull = hand.since && now() - hand.since > 0.2 ? 1 : 0,
-        s = [many, Math.min(0.7, dt * 33), hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash];
+        s = [many, Math.min(0.7, dt * 33), hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash, usual];
       hand.dx = hand.dy = hand.splash = 0;
       return s;
     },
     2200,
   );
+  if (!calm.matches) {
+    s.helper = false; // it is on its way, and until then there is no picture, so that the liquid begins only once
+    ready.then(async () => {
+      s.helper = art.glass ? await art.helper() : null;
+      $("#took").parentNode.hidden = !art.glass; // there it would be the time for the pixels, too
+    });
+  }
+  // Frames of this page, and how long Water worked on the last picture
+  let frames = 0,
+    since = 0,
+    took = 0;
+  const count = (ms) => {
+    requestAnimationFrame(count);
+    if (!s.seen || !since) return (since = s.seen ? ms : 0), (frames = took = 0);
+    frames++;
+    took += s.took || 0;
+    if (ms - since < 500) return;
+    $("#fps").textContent = Math.round((frames * 1000) / (ms - since));
+    $("#took").textContent = (took / frames).toFixed(1);
+    since = ms;
+    frames = took = 0;
+  };
+  if (!calm.matches) requestAnimationFrame(count);
   const at = (e) => {
     const r = cv.getBoundingClientRect(),
       x = ((e.clientX - r.left) / r.width) * 896,

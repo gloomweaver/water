@@ -19,6 +19,7 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
   * `shapes.water` has a function for each shape that gives the color of a pixel. `@shader`, a macro in `shader.water`, makes a program for the GPU of them, in GLSL for WebGL and in WGSL for WebGPU.
   * `cap Paint` in `paint.water` has two handlers: one sends the shapes to the GPU, the other calls the same functions for each pixel.
   * With a GPU all pictures that can be seen are on one canvas behind the text, drawn in the page's own frame. Without one, `painter.js` runs in workers, so that the page scrolls while they work.
+  * The liquid has a worker of its own, which moves it and sends back the shapes. So with many particles the liquid gets slower, and the page does not.
   * The page uses WebGL. `?gpu=webgpu` and `?gpu=cpu` in the address change that, and the shader tab has a switch for its own picture.
   * `pixels.water` and `numbers.water` are two more macros: for pictures in the source, and for structs that are filled from the page's numbers.
 * `docs.py` makes the plain pages in `public/docs` from the README, `docs/` and the comments in `std/`. They are for the release that the page is about,

@@ -13,7 +13,7 @@ const art = {
   glass: null,
   by: "cpu", // which of WAYS draws the page
   async start() {
-    const module = await compile(WASM.art);
+    const module = (art.module = await compile(WASM.art));
     art.page = await painter(module);
     // The address can ask for another one, with ?gpu=webgpu or ?gpu=cpu
     const want = new URLSearchParams(location.search).get("gpu");
@@ -45,14 +45,15 @@ const art = {
       return null;
     }
   },
+  // Another worker, for a picture that takes longer to think of than to draw
+  helper: () => hire(art.module).catch(() => null),
   // `who` is the number of a picture. Without a canvas for it, the pixels come back
   hang: (who, cv) => art.crew[Math.abs(who) % art.crew.length]?.hang(who, cv),
   draw: async (who, job) => (art.glass ? art.page(job) : art.crew[Math.abs(who) % art.crew.length]?.draw(who, job).catch((e) => console.error(e))),
 };
-// The workers. Without them the page does it itself
-async function staff(module) {
-  const hire = () =>
+const hire = (module) =>
     new Promise((ok, no) => {
+      if (!HTMLCanvasElement.prototype.transferControlToOffscreen) throw 0;
       const url = URL.createObjectURL(new Blob([$("#painter").textContent, "serve()"], { type: "text/javascript" })),
         w = new Worker(url),
         open = new Map();
@@ -80,9 +81,10 @@ async function staff(module) {
       my.draw(-1, { pic: "ring", w: 8, h: 8, wide: 8, t: 0, numbers: [1] }).then(() => ok(my));
       setTimeout(no, 4000);
     });
+// The workers. Without them the page does it itself
+async function staff(module) {
   try {
-    if (!HTMLCanvasElement.prototype.transferControlToOffscreen) throw 0;
-    return await Promise.all(Array.from({ length: clamp((navigator.hardwareConcurrency || 2) - 1, 1, 3) }, hire));
+    return await Promise.all(Array.from({ length: clamp((navigator.hardwareConcurrency || 2) - 1, 1, 3) }, () => hire(module)));
   } catch {
     return [studio(module)];
   }

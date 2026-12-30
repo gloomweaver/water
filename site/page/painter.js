@@ -6,12 +6,16 @@ const PICTURES = "sea liquid glasses pipe tubes tank lanes clock disk bubbles ta
 function webgl(cv) {
   const gl = cv.getContext("webgl2", { alpha: false, antialias: false, depth: false, powerPreference: "high-performance", failIfMajorPerformanceCaveat: true });
   if (!gl) return;
-  const later = gl.getExtension("KHR_parallel_shader_compile"),
-    size = 13, // numbers for each shape
+  const size = 13, // numbers for each shape
     at = {},
     tables = ["water", "bone", "sheen", "grain", "field"].map((name) => ({ name }));
-  let program, code;
+  let program,
+    code,
+    later,
+    works = false;
   const begin = () => {
+    // Safari forgets this one with a lost GPU
+    later = gl.getExtension("KHR_parallel_shader_compile");
   gl.enable(gl.BLEND);
   gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
   gl.clearColor(9 / 255, 9 / 255, 9 / 255, 1);
@@ -53,6 +57,7 @@ function webgl(cv) {
       gl.useProgram(program);
       for (const name of ["size", "from", "z", "t"]) at[name] = gl.getUniformLocation(program, name);
       tables.forEach(({ name }, i) => gl.uniform1i(gl.getUniformLocation(program, name), i));
+      works = true;
     },
     table(i, wide, numbers) {
       const it = tables[i],
@@ -75,6 +80,7 @@ function webgl(cv) {
     end() {},
     // With the left upper corner of the picture at x, y
     draw(shapes, t, { x, y, w, h, wide }) {
+      if (!works) return;
       gl.viewport(x, cv.height - y - h, w, h);
       gl.uniform2f(at.size, w, h);
       gl.uniform2f(at.from, x, cv.height - y);
@@ -85,11 +91,15 @@ function webgl(cv) {
     },
   };
   // A computer can lose its GPU for a moment, when it wakes up for example
-  cv.addEventListener("webglcontextlost", (e) => e.preventDefault());
+  cv.addEventListener("webglcontextlost", (e) => {
+    e.preventDefault();
+    works = false;
+  });
   cv.addEventListener("webglcontextrestored", async () => {
     begin();
     await my.ready();
     tables.forEach(({ numbers }, i) => numbers && my.table(i, numbers.wide, numbers));
+    dispatchEvent(new Event("resize")); // a page without motion has to draw once more
   });
   return my;
 }
@@ -182,6 +192,7 @@ return w_paint(i32(s.a.x),p.x,p.y,place.z,place.t,s.a.y,s.a.z,s.a.w,s.b.x,s.b.y,
         fields = {};
         adapter = await find();
         await my.ready();
+        dispatchEvent(new Event("resize"));
       });
     },
     table(i, wide, numbers) {
@@ -316,6 +327,16 @@ async function painter(module) {
   };
   return paint;
 }
+// Draws nothing, and keeps what a GPU would get. The page gives it to its own one later
+const keeper = () => ({
+  kind: 1,
+  table(i, wide, numbers) {
+    this.field = { wide, numbers: numbers.slice() };
+  },
+  draw(shapes) {
+    this.shapes = shapes.slice();
+  },
+});
 // Draws on the canvases that it was given, each with a number
 function studio(module) {
   const paint = painter(module),
@@ -323,6 +344,14 @@ function studio(module) {
   return {
     hang: (who, cv) => (on[who] = cv),
     draw: async (who, job) => (await paint)(job, on[who]),
+    async keep(job) {
+      const kept = keeper(),
+        p = await paint;
+      p.by(kept);
+      const { took } = p(job);
+      p.by(null);
+      return { shapes: kept.shapes, field: kept.field, took };
+    },
   };
 }
 // In a worker: first the program, then canvases and what to draw
@@ -331,6 +360,9 @@ function serve() {
   onmessage = async ({ data: { module, who, cv, job, id } }) => {
     if (module) my = studio(module);
     else if (cv) my.hang(who, cv);
-    else postMessage({ id, done: await my.draw(who, job) });
+    else {
+      const done = await (job.keep ? my.keep(job) : my.draw(who, job));
+      postMessage({ id, done }, done.field ? [done.shapes.buffer, done.field.numbers.buffer] : []);
+    }
   };
 }
