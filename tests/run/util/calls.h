@@ -51,6 +51,7 @@ int try_write(const char *path);
 int try_start(void);
 int try_connect(int port);
 int try_listen(int port);
+int try_netlink(void);
 int try_signal(void);
 int try_thread(void);
 #endif

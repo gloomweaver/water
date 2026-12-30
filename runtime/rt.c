@@ -1732,7 +1732,7 @@ static void lock_failed(const char *what) {
   _exit(1);
 }
 static int allows(const char *rules, char kind) { for (; *rules; rules += strlen(rules) + 1) if (*rules == kind) return 1; return 0; }
-// The system only knows whole folders here: the one in front of the first `*`, or the one with the file. If it is not there yet, the
+// The folder of a rule for the system, which knows no patterns: the one in front of the first `*`, or the one with the file. If it is not there yet, the
 // nearest one around it.
 static char *lock_folder(const char *rule) {
   char *p = strdup(rule), *star = strchr(p, '*'), *end; if (!p) die_oom();
@@ -1750,12 +1750,30 @@ static char *lock_folder(const char *rule) {
   }
   return p;
 }
+// What to open for reading for one rule. A file or folder that a rule without `*` names is opened alone, so C code and programs that it starts do
+// not see what is next to it. Linux keeps the file itself, and not its name: if another one takes its place, the program can no longer read it.
+// So this is only for programs with such code, and not for a file that the program may replace itself. A link needs its folder.
+static char *lock_read(const char *rules, const char *rule) {
+  char *folder = lock_folder(rule); struct stat st;
+  if (strchr(rule, '*') || lstat(rule, &st) || S_ISLNK(st.st_mode)) return folder;
+  if (allows(rules, 'W') || !(allows(rules, 'C') || allows(rules, 'x') || allows(rules, 'X'))) return folder;
+  char *real = realpath(folder, 0); int replaces = !real;
+  for (const char *r = rules; *r && !replaces; r += strlen(r) + 1) {
+    if (*r != 'w') continue;
+    char *w = lock_folder(r + 1), *to = realpath(w, 0); size_t n = to ? strlen(to) : 0;
+    replaces = !to || n == 1 || (!strncmp(real, to, n) && (!real[n] || real[n] == '/'));
+    free(w); free(to);
+  }
+  free(real);
+  if (replaces) return folder;
+  free(folder); char *p = strdup(rule); if (!p) die_oom();
+  return p;
+}
 static const char *const BASIC[] = {"/etc/localtime", "/usr/share/zoneinfo", "/usr/lib/locale", "/usr/share/locale", "/proc/self", "/sys/devices/system/cpu", 0};
 static const char *const DEVICES[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", 0};
 #ifdef __linux__
 #include <linux/audit.h>
 #include <linux/filter.h>
-#include <linux/netlink.h>
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <sys/prctl.h>
@@ -1795,7 +1813,8 @@ static void lock_files(const char *rules) {
     lock_paths(BASIC, LL_READ);
     if (all_r) lock_path("/", LL_READ | LL_EXEC);
     if (all_w) lock_path("/", LL_WRITE | LL_IOCTL);
-    if (net || some_net) lock_paths((const char *const[]){"/etc", "/run/systemd/resolve", "/usr/share/ca-certificates", 0}, LL_READ);
+    // The two files may be links to somewhere else.
+    if (net || some_net) lock_paths((const char *const[]){"/etc", "/etc/resolv.conf", "/etc/hosts", "/run/systemd/resolve", "/usr/share/ca-certificates", 0}, LL_READ);
     // The name service and C libraries load more libraries while they work.
     if (net || some_net || run || allows(rules, 'C')) lock_paths((const char *const[]){"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/etc/ld.so.cache", 0}, LL_READ | LL_EXEC);
     if (run) {
@@ -1810,7 +1829,7 @@ static void lock_files(const char *rules) {
   }
   if (set.net) { struct ll_port dns = {2 & set.net, 53}; if (dns.allowed && syscall(445, ll_fd, 2, &dns, 0)) lock_failed("Landlock"); }
   for (const char *r = rules; *r; r += strlen(r) + 1) {
-    if (set.fs && (*r == 'r' || *r == 'w')) { char *p = lock_folder(r + 1); lock_path(p, *r == 'r' ? LL_READ : LL_WRITE); free(p); }
+    if (set.fs && (*r == 'r' || *r == 'w')) { char *p = *r == 'r' ? lock_read(rules, r + 1) : lock_folder(r + 1); lock_path(p, *r == 'r' ? LL_READ : LL_WRITE); free(p); }
     if (set.fs && *r == 'x' && strchr(r, '/')) lock_path(r + 1, LL_READ | LL_EXEC);
     if (set.net && (*r == 'c' || *r == 'l') && r[1] != '*') {
       struct ll_port n = {(*r == 'l' ? 1 : 2) & set.net, atoi(r + 1)};
@@ -1850,7 +1869,7 @@ static void search(int from, int to) {
     if (act >= ONLY_THREADS) load(offsetof(struct seccomp_data, args));
     if (act == ONLY_THREADS) { op(BPF_JMP | BPF_JSET | BPF_K, 0x10000, 0, 1); ret(SECCOMP_RET_ALLOW); }
     if (act == ONLY_SELF) { op(BPF_JMP | BPF_JEQ | BPF_K, getpid(), 0, 1); ret(SECCOMP_RET_ALLOW); }
-    if (act == ONLY_INTERNET) { op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0); op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0); op(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 1); ret(SECCOMP_RET_ALLOW); }
+    if (act == ONLY_INTERNET) { op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0); op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 1); ret(SECCOMP_RET_ALLOW); }
     ret(SECCOMP_RET_ERRNO | (act >= ONLY_THREADS ? EACCES : act));
     bpf[at].jf = bpf_n - at - 1;
   }
@@ -1943,7 +1962,7 @@ void rt_lock(const char *rules) {
   if (!net) sb_add("(deny network*)", 0, some_net ? "(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (remote udp \"*:53\") (remote tcp \"*:53\"))" : "");
   if (!run) sb_add("(deny process-exec*)(deny process-fork)(deny signal)(allow signal (target self))", 0, "");
   for (const char *r = rules; *r; r += strlen(r) + 1) {
-    if (*r == 'r' || *r == 'w') { char *p = lock_folder(r + 1); sb_add(*r == 'r' ? SB_READ : SB_WRITE, p, "\"))"); free(p); }
+    if (*r == 'r' || *r == 'w') { char *p = *r == 'r' ? lock_read(rules, r + 1) : lock_folder(r + 1); sb_add(*r == 'r' ? SB_READ : SB_WRITE, p, "\"))"); free(p); }
     if (*r == 'x' && strchr(r, '/')) sb_add(SB_READ, r + 1, "\"))");
     if (*r == 'c' && !net) { sb_add("(allow network-outbound (remote tcp \"*:", 0, r + 1); sb_add("\") (remote udp \"*:", 0, r + 1); sb_add("\"))", 0, ""); }
     if (*r == 'l' && !net) { sb_add("(allow network-bind network-inbound (local tcp \"*:", 0, r + 1); sb_add("\") (local udp \"*:", 0, r + 1); sb_add("\"))", 0, ""); }

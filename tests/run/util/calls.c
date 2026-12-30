@@ -49,6 +49,15 @@ static int try_port(int port, int own) {
 }
 int try_connect(int port) { return try_port(port, 0); }
 int try_listen(int port) { return try_port(port, 1); }
+// The network's configuration of this computer, which only Linux tells through a socket
+int try_netlink(void) {
+#ifdef __linux__
+  int f = socket(AF_NETLINK, SOCK_RAW, 0); if (f < 0) return 0;
+  close(f); return 1;
+#else
+  return 0;
+#endif
+}
 int try_signal(void) { return kill(getppid(), 0) == 0; }
 static void *same(void *x) { return x; }
 int try_thread(void) { pthread_t t; return pthread_create(&t, 0, same, 0) == 0 && pthread_join(t, 0) == 0; }

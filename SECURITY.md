@@ -38,7 +38,7 @@ not mean that somebody tried to break it.
   look at its `macros:` before you build something that you do not trust, or use a container or a virtual machine. The VS Code extension waits until
   you trust the folder. `water fmt` runs nothing. The C compiler, which reads headers and links programs, is not in a sandbox.
 - **`cap Ffi.Unsafe` is everything that the program has.** C code can read and write all memory, so it can use each capability that `main`
-  takes. The operating system holds the program to those (Landlock and seccomp on Linux, the sandbox on macOS), but only to whole folders and to
+  takes. The operating system holds the program to those (Landlock and seccomp on Linux, the sandbox on macOS), but only to single files, whole folders and
   ports. [docs/permissions.md](docs/permissions.md) says what else it does not see. Water checks the types of a call against the C header,
   but not lengths, lifetimes, or whether the library may be called from several threads.
 - **`cap Fs` is all files.** `fs.limit(read: "data/**")` and `cap Fs.limit(...)` in a type limit it, and links cannot lead out. The

@@ -43,6 +43,15 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
 * With `--debug`, a breakpoint in the body of a loop could stop once before the loop.
 * Completion no longer offers variables of tests everywhere, or functions that only the library uses.
 * `Ast.expand` failed with "no macro named" for code with a `match` that names a value, such as `n: Int:`.
+* C code in a program with `Ffi.Unsafe` can load the system's libraries again while it runs, as the documentation says.
+* Names of hosts are found where `/etc/resolv.conf` is a link to a file outside of `/etc`, as in some containers and in WSL.
+
+**Safer:**
+
+* A limit for one file, such as `Fs.limit(read: "conf/app.conf")`, no longer opens the whole folder to C code and to programs that the program
+  starts. If the file is replaced by a new one meanwhile, such a program cannot read it until it starts again.
+  [docs/permissions.md](docs/permissions.md) says when it is still the folder.
+* C code and started programs can no longer read the network's configuration through a socket if `Net` has a limit.
 
 ## 0.3.0
 

@@ -177,7 +177,7 @@ The file is optional, stands in the project's top folder, and **is data that nev
 
 Programs that run **while building** run in a sandbox of the operating system: macros and `comptime` code. That is Landlock and seccomp on Linux, and the sandbox that `sandbox-exec` uses on macOS.
 
-* A macro can read what its entry says, and has no network. The system only knows whole folders. So the sandbox opens the folder in front of the first `*`, and the capability itself checks the rest.
+* A macro can read what its entry says, and has no network. The system knows files and folders, but no patterns. So the sandbox opens the folder in front of the first `*`, and the capability itself checks the rest.
 * A program that a macro starts is in the same sandbox. It can also read what programs need to work: `/usr`, `/etc` and the like, and the folders in `PATH`.
 * **If the system has no sandbox, the build stops** and says so. `--no-sandbox` goes on without one. Nothing else turns it off.
 * The C compiler, which reads headers and links programs, is not in the sandbox.
@@ -189,9 +189,10 @@ The compiler holds Water code to its capabilities. The operating system holds th
 * **Always on**, also for a program in one file and for `water run` and `water test`. The rules are the capabilities that `main` takes, with their limits. `app: caps:` makes them tighter. They apply before `main` starts, but after the constructors of C libraries. For `water test`, they are what all tests of the file take together.
 * So C code gets what `main` has: a program that keeps an SQLite file needs `Fs` next to `Ffi.Unsafe`.
 * **Programs that it starts** through `Proc` are held to the same rules. So a program that runs `make` needs `Fs` too, and one that runs `curl` needs `Net`. They can always read what the sandbox above lists. `sudo` works only if `main` takes `Fs`, `Net` and `Proc` without limits: then there is nothing to hold, and no lockdown.
-* **Folders, not files:** A rule opens the folder with the file, or the one in front of the first `*`. If that does not exist when the program starts, it opens the nearest folder around it.
+* **Folders, not patterns:** For C code and programs that it starts, a rule opens the whole folder in front of the first `*`: `read: "*.txt"` opens everything in the current folder to them. If that does not exist when the program starts, it opens the nearest folder around it.
+* **One file:** `read: "conf/app.conf"` opens only that file, if it exists when the program starts, is not a link, and no `write:` rule covers its folder. Otherwise it opens the folder. Linux holds on to the file itself: if an editor puts a new file in its place, a program with `Ffi.Unsafe` or `Proc` can no longer read it until it starts again. To read it again and again, allow the folder: `read: "conf/*"`. Rules for `write:` always open the folder.
 * **Which program** `Proc.limit(exec: "git")` allows is only checked for Water code. C code could start another one, with the same rules.
-* The system cannot check the names of hosts. `Net.limit(connect: "api.example.com:443")` binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with `Net` can also read `/etc`, which the name service needs.
+* The system cannot check the names of hosts. `Net.limit(connect: "api.example.com:443")` binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with `Net` can also read `/etc`, which the name service needs. With a limit, only sockets for IPv4 and IPv6 can be opened.
 * `Env`, `Stdio`, `Clock` and `Rand` bind Water code only.
 * On macOS a sandbox cannot stand in another one. A program that already runs in one stays in that and gets none of its own.
 * **If the system cannot do it, the program does not start** and says so. `water build --no-lockdown` makes a program without one. Linux needs Landlock, which came with 5.13.
