@@ -13,6 +13,8 @@ pub enum T {
     Soa(Rc<T>),
     /// A fixed number of values, stored in place.
     Array(Rc<T>, usize),
+    /// 128 bits of numbers, or with `true` the result of comparing them: a `Mask`.
+    Simd(Rc<T>, bool),
     /// id is `module::Name`
     Struct(Rc<str>, Vec<T>),
     /// In written order. The first member is the success value for `?`.
@@ -50,6 +52,7 @@ impl T {
             T::List(t) => format!("[{}]", w(t)),
             T::Soa(t) => format!("SoA<{}>", w(t)),
             T::Array(t, n) => format!("Array<{}, {n}>", w(t)),
+            T::Simd(t, mask) => format!("{}<{}, {}>", if *mask { "Mask" } else { "Simd" }, w(t), self.lanes().1),
             T::Chan(t) => format!("Chan<{}>", w(t)),
             T::Struct(n, a) => format!("{}{}", if key { n } else { short(n) }, args(a, &w)),
             T::Cap(n, a) => format!("cap {}{}", if key { n } else { short(n) }, args(a, &w)),
@@ -78,7 +81,12 @@ impl T {
         match out.len() { 0 => T::Never, 1 => out.pop().unwrap(), _ => T::Union(out) }
     }
     /// Held in memory and passed by address, instead of in a register.
-    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Array(..) | T::Struct(..) | T::Union(_) | T::Fn(..) | T::Chan(_)) }
+    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Array(..) | T::Simd(..) | T::Struct(..) | T::Union(_) | T::Fn(..) | T::Chan(_)) }
+    /// How the IR names the lanes of a vector, and how many there are.
+    pub fn lanes(&self) -> (char, usize) {
+        let T::Simd(t, _) = self else { unreachable!() };
+        match &**t { T::Int(8, _) => ('b', 16), T::Int(16, _) => ('h', 8), T::Int(32, _) => ('w', 4), T::F32 => ('s', 4), T::F64 => ('d', 2), _ => ('l', 2) }
+    }
     pub fn class(&self) -> char { match self { T::F32 => 's', T::F64 => 'd', _ => 'l' } }
     pub fn float(&self) -> bool { matches!(self, T::F32 | T::F64) }
     pub fn int(&self) -> bool { matches!(self, T::Int(..)) }

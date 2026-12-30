@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[allow(dead_code)]
 #[path = "../../../src/ir.rs"]
 mod water;
-use water::{Bin, Class, Cmp, Data, End, Fun, Ins, Item, Mem, Module, Un, Val};
+use water::{Bin, Class, Cmp, Data, End, Fun, Ins, Item, Lane, Mem, Module, Un, Val, Vop};
 
 type R<X> = Result<X, String>;
 fn text(e: impl std::fmt::Debug) -> String { format!("{e:?}") }
@@ -25,8 +25,9 @@ fn main() {
     if let Err(e) = std::fs::read_to_string(from).map_err(text).and_then(|s| object(&s)).and_then(|o| std::fs::write(to, o).map_err(text)) { eprintln!("{e}"); std::process::exit(1); }
 }
 
-fn class(c: Class) -> Type { match c { Class::W => types::I32, Class::L => types::I64, Class::S => types::F32, Class::D => types::F64 } }
-fn width(m: Mem) -> Type { match m { Mem::B(_) => types::I8, Mem::H(_) => types::I16, Mem::W(_) => types::I32, Mem::L => types::I64, Mem::S => types::F32, Mem::D => types::F64 } }
+fn class(c: Class) -> Type { match c { Class::W => types::I32, Class::L => types::I64, Class::S => types::F32, Class::D => types::F64, Class::V => types::I8X16 } }
+fn width(m: Mem) -> Type { match m { Mem::B(_) => types::I8, Mem::H(_) => types::I16, Mem::W(_) => types::I32, Mem::L => types::I64, Mem::S => types::F32, Mem::D => types::F64, Mem::V => types::I8X16 } }
+fn lanes(k: Lane) -> Type { match k { Lane::B => types::I8X16, Lane::H => types::I16X8, Lane::W => types::I32X4, Lane::L => types::I64X2, Lane::S => types::F32X4, Lane::D => types::F64X2 } }
 
 /// What a name stands for. All of them are known before the first function is compiled.
 #[derive(Clone)]
@@ -94,7 +95,7 @@ fn declare<'a>(m: &Module<'a>, o: &mut ObjectModule) -> R<HashMap<&'a str, Name>
                 let k = *at.entry(n).or_insert_with(|| { calls.push((n, signature(args.iter().map(|a| a.0), None, conv))); calls.len() - 1 });
                 if let (Some((_, c)), true) = (r, calls[k].1.returns.is_empty()) { calls[k].1.returns.push(AbiParam::new(class(*c))); }
             }
-            Ins::Store(_, v, _) | Ins::Un(_, _, _, v) => seen(v),
+            Ins::Store(_, v, _) | Ins::Un(_, _, _, v) | Ins::Vec(_, _, _, _, v, _) => seen(v),
             Ins::Bin(_, _, _, a, b) => { seen(a); seen(b); }
             _ => {}
         }
@@ -189,6 +190,7 @@ impl<'a> Tr<'a, '_> {
                     Ins::Alloc(..) => {}
                     Ins::Bin(r, _, _, x, y) => if at[*r as usize].is_none() { escape(x); escape(y); },
                     Ins::Un(_, _, _, x) => escape(x),
+                    Ins::Vec(_, _, _, _, x, y) => { escape(x); if let Some(y) = y { escape(y); } }
                     Ins::Load(_, _, m, a) => uses.push((a, *m)),
                     Ins::Store(m, v, a) => { escape(v); uses.push((a, *m)); }
                     Ins::Blit(a, b, _) => { escape(a); escape(b); }
@@ -329,18 +331,43 @@ impl<'a> Tr<'a, '_> {
             }
             Ins::Un(r, c, op, x) => {
                 let t = class(*c);
-                let from = match op { Un::Copy | Un::Neg => t, Un::Exts | Un::Stosi | Un::Stoui => types::F32, Un::Truncd | Un::Dtosi | Un::Dtoui => types::F64, Un::Sltof | Un::Ultof => types::I64, _ => types::I32 };
+                let from = match op { Un::Copy | Un::Neg | Un::Ctz | Un::Clz | Un::Popcnt => t, Un::Exts | Un::Stosi | Un::Stoui => types::F32, Un::Truncd | Un::Dtosi | Un::Dtoui => types::F64, Un::Sltof | Un::Ultof => types::I64, _ => types::I32 };
                 // A comparison is 0 or 1 in every size.
                 if let (Un::Extuw | Un::Extub, Val::Reg(a)) = (op, x) { if let Held::Flag(v) = self.held[*a as usize] { self.held[*r as usize] = Held::Flag(v); return Ok(()); } }
                 let x = self.val(x, from);
                 let small = |g: &mut Self, s: Type, signed: bool| { let v = g.b.ins().ireduce(s, x); if signed { g.b.ins().sextend(t, v) } else { g.b.ins().uextend(t, v) } };
                 let v = match op {
-                    Un::Copy => x, Un::Neg => if t.is_float() { self.b.ins().fneg(x) } else { self.b.ins().ineg(x) },
+                    Un::Copy => x, Un::Ctz => self.b.ins().ctz(x), Un::Clz => self.b.ins().clz(x), Un::Popcnt => self.b.ins().popcnt(x), Un::Neg => if t.is_float() { self.b.ins().fneg(x) } else { self.b.ins().ineg(x) },
                     Un::Extsb => small(self, types::I8, true), Un::Extub => small(self, types::I8, false), Un::Extsh => small(self, types::I16, true), Un::Extuh => small(self, types::I16, false),
                     Un::Extsw => self.b.ins().sextend(t, x), Un::Extuw => self.b.ins().uextend(t, x), Un::Exts => self.b.ins().fpromote(t, x), Un::Truncd => self.b.ins().fdemote(t, x),
                     Un::Sltof => self.b.ins().fcvt_from_sint(t, x), Un::Ultof => self.b.ins().fcvt_from_uint(t, x),
                     Un::Stosi | Un::Dtosi => self.b.ins().fcvt_to_sint_sat(t, x), Un::Stoui | Un::Dtoui => self.b.ins().fcvt_to_uint_sat(t, x),
                 };
+                self.set(*r, v);
+            }
+            Ins::Vec(r, _, op, k, x, y) => {
+                let t = lanes(*k);
+                let bytes = MemFlags::new().with_endianness(ir::Endianness::Little);
+                let v = if *op == Vop::Splat {
+                    let x = self.val(x, match k { Lane::B | Lane::H | Lane::W => types::I32, _ => t.lane_type() });
+                    let x = if matches!(k, Lane::B | Lane::H) { self.b.ins().ireduce(t.lane_type(), x) } else { x };
+                    self.b.ins().splat(t, x)
+                } else {
+                    let vec = |g: &mut Self, v: &Val<'a>| { let v = g.val(v, types::I8X16); if t == types::I8X16 { v } else { g.b.ins().bitcast(t, bytes, v) } };
+                    let a = vec(self, x);
+                    let b = y.as_ref().map_or(a, |y| vec(self, y));
+                    let (i, float) = (self.b.ins(), t.lane_type().is_float());
+                    match op {
+                        Vop::Add => if float { i.fadd(a, b) } else { i.iadd(a, b) }, Vop::Sub => if float { i.fsub(a, b) } else { i.isub(a, b) }, Vop::Mul => if float { i.fmul(a, b) } else { i.imul(a, b) }, Vop::Div => i.fdiv(a, b),
+                        Vop::And => i.band(a, b), Vop::Or => i.bor(a, b), Vop::Xor => i.bxor(a, b), Vop::Not => i.bnot(a),
+                        Vop::Eq => if float { i.fcmp(FloatCC::Equal, a, b) } else { i.icmp(IntCC::Equal, a, b) }, Vop::Lt => if float { i.fcmp(FloatCC::LessThan, a, b) } else { i.icmp(IntCC::SignedLessThan, a, b) },
+                        Vop::Ult => i.icmp(IntCC::UnsignedLessThan, a, b), Vop::Le => i.fcmp(FloatCC::LessThanOrEqual, a, b),
+                        Vop::Bits => { let v = i.vhigh_bits(types::I32, a); self.set(*r, v); return Ok(()); }
+                        Vop::Any => { let v = i.vany_true(a); self.held[*r as usize] = Held::Flag(v); return Ok(()); }
+                        Vop::Splat => unreachable!(),
+                    }
+                };
+                let v = if self.b.func.dfg.value_type(v) == types::I8X16 { v } else { self.b.ins().bitcast(types::I8X16, bytes, v) };
                 self.set(*r, v);
             }
             Ins::Load(r, c, m, a) => {

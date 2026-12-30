@@ -68,6 +68,7 @@ bundles and auto-threading, tasks with
 - `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
   or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
 - `cap Process` runs other programs, with `run(command)` or `capture(command, input)`. There is no shell in between.
+- `std.bytes`: `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time.
 - `std.path`: parts of paths, walks through folders, and `make_dirs`.
 - `cap Random` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
@@ -85,6 +86,13 @@ bundles and auto-threading, tasks with
 - Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
   new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
 - If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.
+- `Simd<T, N>` holds 128 bits of numbers: `Simd<U8, 16>`, `Simd<I16, 8>`, `Simd<F32, 4>`, `Simd<F64, 2>` and so on; no other N is
+  allowed. `Simd.splat<U8, 16>(x)` repeats a value, and `Simd.load<U8, 16>(list, at: i)` reads from a list, or bytes from a `Str`.
+  `v.store(&list, at: i)` writes. Both stop the program if the list ends too early. `+ - *` work on each lane and wrap around, `/` is for
+  floats, `& | ^` and `not()` for integers; there are no shifts. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
+  `& | ^`, `not()` and `pick(a, b)`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
+  operation is a call into the runtime, which is slow, so use it for correctness only.
+- `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
   the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
   list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.

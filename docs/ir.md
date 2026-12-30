@@ -104,17 +104,21 @@ values are multiples of their size, up to 8, except behind pointers that came fr
 and `z N` for `N` zero bytes. In a text, `\` and three octal digits stand for one byte, and `"`, `\` and everything outside the printable
 ASCII characters is written so.
 
+## Bits
+
+`ctz`, `clz` and `popcnt` count the zeros at the low end of an `l`, the zeros at its high end, and its ones. For 0 the first two give 64.
+
 ## Vectors
 
-Backends agree on this part, but the compiler does not write it. A `v` holds 16 lanes of 8 bits, 8 of 16, 4 of 32 or 2 of 64, and the operation says which: `.b`, `.h`, `.w`, `.l`,
-or `.s` and `.d` for floats. Lane 0 is at the lowest address.
+A `v` holds 16 lanes of 8 bits, 8 of 16, 4 of 32 or 2 of 64, and the operation says which: `.b`, `.h`, `.w`, `.l`,
+or `.s` and `.d` for floats. Lane 0 is at the lowest address. Each lane follows the rules above on its own, so integers wrap around.
 
-- `%v =v splat.b W`: the same value in each lane. The operand has class `w` for `.b`, `.h` and `.w`.
+- `%v =v splat.b W`: the same value in each lane. The operand has class `w` for `.b`, `.h` and `.w`, and only its lowest bits count.
 - `%v =v loadv ADDRESS`, `storev V, ADDRESS`: 16 bytes at any address.
-- `vadd.X` `vsub.X` `vmul.X`: lanes wrap around on their own. `vdiv.s` and `vdiv.d`.
-- `vand` `vor` `vxor` `vnot`: all 128 bits.
-- `vceq.X` `vcslt.X` `vcult.X` `vclt.s` `vclt.d` ...: a lane gets all ones for true, and zeros for false.
-- `%m =w vbits.X V`: the highest bit of each lane, with lane 0 in bit 0.
-- `%x =w vget.X V, N`: lane `N`, a number, with zeros above it.
+- `vadd` `vsub` `vmul` with any lanes, `vdiv` with floats.
+- `vand` `vor` `vxor` `vnot`: all 128 bits, without lanes.
+- `vceq` with any lanes, `vcslt` and `vcult` with integers, `vclt` and `vcle` with floats: a lane gets all ones for true, and zeros for false.
+- `%m =w vbits.b V`: the highest bit of each lane, with lane 0 in bit 0. For `.b`, `.h`, `.w` and `.l`.
+- `%m =w vany V`: 1 if any bit is set, otherwise 0.
 
-A `v` never crosses a call; the compiler stores it in memory and passes the address. A backend without vectors, such as QBE, calls functions of the runtime instead.
+A `v` never crosses a call; the compiler passes the address of 16 bytes instead. QBE has no vectors, so its programs call functions of the runtime for them, with the same results.

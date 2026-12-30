@@ -113,6 +113,10 @@ void rt_bad_slice(const char *pos, int64_t a, int64_t b_, int64_t n) {
   char b[96]; int k = snprintf(b, sizeof b, "range %lld..%lld is out of range for length %lld", (long long)a, (long long)b_, (long long)n);
   rt_fail(pos, b, k);
 }
+void rt_bad_lanes(const char *pos, int64_t i, int64_t n, int64_t len) {
+  char b[120]; int k = snprintf(b, sizeof b, "a vector of %lld items at position %lld does not fit into a length of %lld", (long long)n, (long long)i, (long long)len);
+  rt_fail(pos, b, k);
+}
 void rt_div_zero(const char *pos) { rt_fail(pos, "division by zero", 16); }
 
 // ---- strings
@@ -191,6 +195,35 @@ int64_t rt_dtosi(double x) { return x != x ? 0 : x >= 0x1p63 ? INT64_MAX : x < -
 uint64_t rt_dtoui(double x) { return !(x > 0) ? 0 : x >= 0x1p64 ? UINT64_MAX : (uint64_t)x; }
 int64_t rt_stosi(float x) { return rt_dtosi(x); }
 uint64_t rt_stoui(float x) { return rt_dtoui(x); }
+
+// ---- vectors and bits, for the backend that has neither
+
+int64_t rt_ctz(uint64_t x) { return x ? __builtin_ctzll(x) : 64; }
+int64_t rt_clz(uint64_t x) { return x ? __builtin_clzll(x) : 64; }
+int64_t rt_popcnt(uint64_t x) { return __builtin_popcountll(x); }
+#define LANES(k, elem, arg, mask) \
+  typedef elem V##k __attribute__((vector_size(16), aligned(1), may_alias)); \
+  typedef mask M##k __attribute__((vector_size(16), aligned(1), may_alias)); \
+  void rt_splat_##k(V##k *r, arg x) { for (int i = 0; i < (int)(16 / sizeof(elem)); i++) (*r)[i] = x; } \
+  void rt_vadd_##k(V##k *r, V##k *a, V##k *b) { *r = *a + *b; } \
+  void rt_vsub_##k(V##k *r, V##k *a, V##k *b) { *r = *a - *b; } \
+  void rt_vmul_##k(V##k *r, V##k *a, V##k *b) { *r = *a * *b; } \
+  void rt_vceq_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a == *b); }
+#define INTS(k, elem, arg, mask) LANES(k, elem, arg, mask) \
+  void rt_vcult_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a < *b); } \
+  void rt_vcslt_##k(M##k *r, M##k *a, M##k *b) { *r = (M##k)(*a < *b); } \
+  int32_t rt_vbits_##k(M##k *a) { int32_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r |= ((*a)[i] < 0) << i; return r; }
+#define FLOATS(k, elem, mask) LANES(k, elem, elem, mask) \
+  void rt_vdiv_##k(V##k *r, V##k *a, V##k *b) { *r = *a / *b; } \
+  void rt_vclt_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a < *b); } \
+  void rt_vcle_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a <= *b); }
+INTS(b, uint8_t, uint32_t, int8_t) INTS(h, uint16_t, uint32_t, int16_t) INTS(w, uint32_t, uint32_t, int32_t) INTS(l, uint64_t, uint64_t, int64_t)
+FLOATS(s, float, int32_t) FLOATS(d, double, int64_t)
+void rt_vand(Vl *r, Vl *a, Vl *b) { *r = *a & *b; }
+void rt_vor(Vl *r, Vl *a, Vl *b) { *r = *a | *b; }
+void rt_vxor(Vl *r, Vl *a, Vl *b) { *r = *a ^ *b; }
+void rt_vnot(Vl *r, Vl *a) { *r = ~*a; }
+int32_t rt_vany(Vl *a) { return ((*a)[0] | (*a)[1]) != 0; }
 
 // ---- hashes for maps. A map's seed differs in each run, so that nobody can choose keys that collide.
 

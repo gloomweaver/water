@@ -375,6 +375,7 @@ impl Gen {
             T::Int(b, _) => (*b as usize / 8, *b as usize / 8),
             T::Bool => (1, 1), T::Char | T::F32 => (4, 4), T::Unit | T::Never => (0, 1),
             T::Array(t, n) => { let (s, a) = self.size_align(t); (s * n, a) }
+            T::Simd(..) => (16, 8),
             T::Fn(..) => (16, 8), T::Str | T::List(_) | T::Soa(_) => (24, 8),
             T::Struct(..) => {
                 let (mut s, mut a) = (0usize, 1);
@@ -497,6 +498,14 @@ impl Gen {
                 let k = match k.get(..2) { Some("0x") => usize::from_str_radix(&k[2..], 16), Some("0b") => usize::from_str_radix(&k[2..], 2), Some("0o") => usize::from_str_radix(&k[2..], 8), _ => k.parse() }.unwrap_or(usize::MAX);
                 if k == 0 || k > MAX_ARRAY { return err("E111", *pos, format!("an array holds between 1 and {MAX_ARRAY} values")); }
                 T::Array(Rc::new(self.resolve(t, env)?), k)
+            }
+            Ty::Path(pos, n, a, _) if n == "Simd" || n == "Mask" => {
+                let [t, Ty::Num(k)] = &a[..] else { return err("E111", *pos, format!("write `{n}<Type, 16>`, with a number")) };
+                let t = self.resolve(t, env)?;
+                if !t.int() && !t.float() { return err("E111", *pos, format!("`{n}` holds integers or floats, not `{t}`")); }
+                let t = T::Simd(Rc::new(t), n == "Mask");
+                if *k != t.lanes().1.to_string() { let T::Simd(e, _) = &t else { unreachable!() }; return err("E111", *pos, format!("a vector has 128 bits, so `{n}` of `{e}` has {} values", t.lanes().1)); }
+                t
             }
             Ty::Path(pos, n, a, mark) => {
                 let args = a.iter().map(|t| self.resolve(t, env)).collect::<Res<Vec<_>>>()?;
@@ -659,6 +668,7 @@ impl Gen {
     fn store(&mut self, t: &T, r: &str, addr: &str) {
         let op = match t {
             T::Unit | T::Never => return,
+            T::Simd(..) => { let v = self.op('v', format!("loadv {r}")); o!(self, "storev {v}, {addr}"); return; }
             t if t.agg() => { let n = self.size(t); if n > 256 { o!(self, "call $memmove(l {addr}, l {r}, l {n})"); } else if n > 0 { o!(self, "blit {r}, {addr}, {n}"); } return; }
             T::Int(8, _) | T::Bool => "storeb", T::Int(16, _) => "storeh", T::Int(32, _) | T::Char => "storew", T::F32 => "stores", T::F64 => "stored", _ => "storel",
         };
@@ -715,7 +725,7 @@ impl Gen {
     fn no_key(&self, t: &T, seen: &mut Vec<String>) -> Option<String> {
         match t {
             T::F32 | T::F64 => Some("a float can be unequal to itself".into()),
-            T::Fn(..) | T::Chan(_) | T::Cap(..) | T::Caps(..) | T::Arena | T::Ast | T::Soa(_) => Some(format!("a `{t}` has no hash")),
+            T::Fn(..) | T::Chan(_) | T::Cap(..) | T::Caps(..) | T::Arena | T::Ast | T::Soa(_) | T::Simd(..) => Some(format!("a `{t}` has no hash")),
             T::List(e) | T::Array(e, _) => self.no_key(e, seen),
             T::Union(ts) => ts.iter().find_map(|t| self.no_key(t, seen)),
             T::Struct(..) => {
@@ -908,7 +918,8 @@ impl Gen {
                 let i = match ixs.next() { Some(v) => v, None => self.expr_ty(i, &key)? };
                 if map_types(&b.t).is_some() { return self.map_place(b, i, e.pos); }
                 let i = i.r;
-                let b = if let T::Array(_, n) = &b.t { let n = *n; Loc { addr: self.view(&b.addr, n), ..b } } else { b };
+                let n = match &b.t { T::Array(_, n) => *n, T::Simd(_, false) => b.t.lanes().1, _ => 0 };
+                let b = if n > 0 { Loc { addr: self.view(&b.addr, n), ..b } } else { b };
                 let lenp = self.add(&b.addr, 8);
                 let len = self.op('l', format!("loadl {lenp}"));
                 let c = self.op('w', format!("cultl {i}, {len}"));
@@ -921,7 +932,7 @@ impl Gen {
                 self.place_label(&ok);
                 let t = match &b.t {
                     T::Str => T::Int(8, false),
-                    T::List(t) | T::Array(t, _) => (**t).clone(),
+                    T::List(t) | T::Array(t, _) | T::Simd(t, false) => (**t).clone(),
                     T::Soa(t) => { let (t, row) = ((**t).clone(), Some((b.addr.clone(), i))); return Ok(b.part(t, String::new(), row)); }
                     t => return err("E100", e.pos, format!("`{t}` cannot be indexed")),
                 };
@@ -1294,7 +1305,7 @@ impl Gen {
                 let t = self.type_of_place(b)?;
                 match self.field(&t, n).or_else(|| member(&t, n)) { Some((_, t)) => Ok(t), None => err("E101", e.pos, format!("`{t}` has no field `{n}`")) }
             }
-            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) | T::Array(t, _) => Ok((*t).clone()), t if map_types(&t).is_some() => Ok(map_types(&t).unwrap().1.clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
+            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) | T::Array(t, _) | T::Simd(t, false) => Ok((*t).clone()), t if map_types(&t).is_some() => Ok(map_types(&t).unwrap().1.clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
             _ => err("G013", e.pos, "this cannot be assigned to"),
         }
     }
@@ -1673,7 +1684,7 @@ impl Gen {
         self.all_parts(t, &mut vec![], &|t| !matches!(t, T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr))
     }
     fn dump_part(&mut self, t: &T, a: &str) {
-        if t.agg() { let h = self.helper("dump", t); o!(self, "call {h}(l {a})"); }
+        if t.agg() && !matches!(t, T::Simd(..)) { let h = self.helper("dump", t); o!(self, "call {h}(l {a})"); }
         else { let n = self.size(t); if n > 0 { o!(self, "call $rt_dump(l {a}, l {n})"); } }
     }
     /// Turns the bytes that a `dump` helper wrote into static data.
@@ -1814,6 +1825,128 @@ impl Gen {
         };
         Ok(self.val(T::Bool, r, 0))
     }
+    /// The value of a vector as a register, and a register as a value.
+    fn vec(&mut self, v: &V) -> String { self.op('v', format!("loadv {}", v.r)) }
+    fn vec_value(&mut self, t: T, r: &str) -> V { let s = self.slot(16); o!(self, "storev {r}, {s}"); self.val(t, s, 0) }
+    /// Compares two vectors lane by lane.
+    fn lanes(&mut self, o: &str, x: &V, y: &V) -> String {
+        let (k, T::Simd(e, _)) = (x.t.lanes().0, x.t.clone()) else { unreachable!() };
+        let (mut a, mut b) = (self.vec(x), self.vec(y));
+        if matches!(o, "gt" | "ge") { std::mem::swap(&mut a, &mut b); }
+        let lt = if matches!(*e, T::Int(_, false)) { "vcult" } else if e.float() { "vclt" } else { "vcslt" };
+        let not = |g: &mut Self, r: String| g.op('v', format!("vnot {r}"));
+        match o {
+            "eq" => self.op('v', format!("vceq.{k} {a}, {b}")),
+            "ne" => { let r = self.op('v', format!("vceq.{k} {a}, {b}")); not(self, r) }
+            "lt" | "gt" => self.op('v', format!("{lt}.{k} {a}, {b}")),
+            _ if e.float() => self.op('v', format!("vcle.{k} {a}, {b}")),
+            _ => { let r = self.op('v', format!("{lt}.{k} {b}, {a}")); not(self, r) }
+        }
+    }
+    /// 1 if every lane of two vectors is equal.
+    fn all_equal(&mut self, x: &V, y: &V) -> String {
+        let r = self.lanes("ne", x, y);
+        let r = self.op('w', format!("vany {r}"));
+        self.flag(format!("ceqw {r}, 0"))
+    }
+    /// `Simd.splat` and `Simd.load`
+    fn simd_static(&mut self, t: T, m: &str, args: &[Arg], pos: Pos) -> Res<V> {
+        let (T::Simd(e, _), (k, n)) = (t.clone(), t.lanes()) else { unreachable!() };
+        match (m, args) {
+            ("splat", [x]) => {
+                let x = self.expr_ty(&x.value, &e)?;
+                let r = self.op('v', format!("splat.{k} {}", x.r));
+                Ok(self.vec_value(t, &r))
+            }
+            ("load", [xs, i]) if i.label.as_ref().is_none_or(|l| l == "at") => {
+                let xs = if matches!(xs.value.kind, ExprKind::List(..)) { self.expr_ty(&xs.value, &T::List(e.clone()))? } else { self.expr(&xs.value, &W::Any)? };
+                if !match &xs.t { T::Str => matches!(*e, T::Int(8, false)), T::List(x) => x.same(&e), _ => false } { return err("E100", pos, format!("`{t}` loads from `[{e}]`{}, not from `{}`", if matches!(*e, T::Int(8, false)) { " or `Str`" } else { "" }, xs.t)); }
+                let i = self.expr_ty(&i.value, &INT)?;
+                let p = self.lanes_at(&xs.r, &i.r, self.size(&e), n, pos);
+                let r = self.op('v', format!("loadv {p}"));
+                Ok(self.vec_value(t, &r))
+            }
+            _ => err("E101", pos, format!("write `{t}.splat(x)` or `{t}.load(list, at: i)`")),
+        }
+    }
+    /// The address of `n` items of a list from `i` on, after a check that the list has them.
+    fn lanes_at(&mut self, list: &str, i: &str, size: usize, n: usize, pos: Pos) -> String {
+        let lenp = self.add(list, 8);
+        let len = self.op('l', format!("loadl {lenp}"));
+        // The length is never negative, so without enough items `room` is below zero, and no position is.
+        let room = self.op('l', format!("sub {len}, {n}"));
+        let (a, b) = (self.op('w', format!("csgel {i}, 0")), self.op('w', format!("cslel {i}, {room}")));
+        let c = self.op('w', format!("and {a}, {b}"));
+        let (ok, bad) = (self.label(), self.label());
+        self.jnz(&c, &ok, &bad);
+        self.place_label(&bad);
+        let at = self.at(pos);
+        o!(self, "call $rt_bad_lanes(l {at}, l {i}, l {n}, l {len})");
+        o!(self, "hlt");
+        self.place_label(&ok);
+        let p = self.op('l', format!("loadl {list}"));
+        let off = self.op('l', format!("mul {i}, {size}"));
+        self.op('l', format!("add {p}, {off}"))
+    }
+    /// A method of a vector or mask. None if there is no such method.
+    fn simd_method(&mut self, x: V, m: &str, args: &[Arg], pos: Pos) -> Res<Option<V>> {
+        let (t, (k, n)) = (x.t.clone(), x.t.lanes());
+        let T::Simd(e, mask) = &t else { unreachable!() };
+        let argc = |n: usize| if args.len() != n { err("E118", pos, format!("`{m}` takes {n} argument(s)")) } else { Ok(()) };
+        let twin = T::Simd(e.clone(), true);
+        Ok(Some(match (m, mask) {
+            ("eq" | "ne" | "lt" | "le" | "gt" | "ge", false) => { argc(1)?; let y = self.expr_ty(&args[0].value, &t)?; let r = self.lanes(m, &x, &y); self.vec_value(twin, &r) }
+            ("min" | "max", false) => {
+                argc(1)?;
+                let y = self.expr_ty(&args[0].value, &t)?;
+                let c = self.lanes(if m == "min" { "lt" } else { "gt" }, &y, &x);
+                let r = self.pick(&c, &y, &x);
+                self.vec_value(t.clone(), &r)
+            }
+            ("store", false) => {
+                argc(2)?;
+                if args[1].label.as_ref().is_some_and(|l| l != "at") { return err("E118", pos, "write `v.store(&list, at: i)`"); }
+                let i = self.expr_ty(&args[1].value, &INT)?;
+                let l = self.argument(&args[0].value, Mode::Inout, None)?;
+                if !matches!(&l.t, T::List(y) if y.same(e)) { return err("E100", args[0].value.pos, format!("`{t}` stores into `[{e}]`, not into `{}`", l.t)); }
+                let p = self.lanes_at(&l.r, &i.r, self.size(e), n, pos);
+                let r = self.vec(&x);
+                o!(self, "storev {r}, {p}");
+                self.unit()
+            }
+            ("list", false) => { argc(0)?; let v = self.view(&x.r, n); let s = self.slot(24); let lt = T::List(e.clone()); self.copy_part(&lt, &s, &v); let v = self.val(lt, s, 0); self.temp(v) }
+            ("len", false) => { argc(0)?; self.val(INT, n.to_string(), 0) }
+            ("not", _) if *mask || e.int() => { argc(0)?; let r = self.vec(&x); let r = self.op('v', format!("vnot {r}")); self.vec_value(t.clone(), &r) }
+            ("pick", true) => {
+                argc(2)?;
+                let vt = T::Simd(e.clone(), false);
+                let (a, b) = (self.expr_ty(&args[0].value, &vt)?, self.expr_ty(&args[1].value, &vt)?);
+                let c = self.vec(&x);
+                let r = self.pick(&c, &a, &b);
+                self.vec_value(vt, &r)
+            }
+            ("any", true) => { argc(0)?; let r = self.vec(&x); let r = self.op('w', format!("vany {r}")); let r = self.op('l', format!("extuw {r}")); self.val(T::Bool, r, 0) }
+            ("all", true) => { argc(0)?; let r = self.vec(&x); let r = self.op('v', format!("vnot {r}")); let r = self.op('w', format!("vany {r}")); let r = self.flag(format!("ceqw {r}, 0")); self.val(T::Bool, r, 0) }
+            ("bits" | "count", true) => {
+                argc(0)?;
+                let r = self.vec(&x);
+                let r = self.op('w', format!("vbits.{} {r}", match k { 's' => 'w', 'd' => 'l', k => k }));
+                let r = self.op('l', format!("extuw {r}"));
+                let r = if m == "count" { self.op('l', format!("popcnt {r}")) } else { r };
+                self.val(INT, r, 0)
+            }
+            _ => return Ok(None),
+        }))
+    }
+    /// Lanes of `a` where the mask in the register `c` is set, and of `b` elsewhere.
+    fn pick(&mut self, c: &str, a: &V, b: &V) -> String {
+        let (a, b) = (self.vec(a), self.vec(b));
+        let x = self.op('v', format!("vand {a}, {c}"));
+        let n = self.op('v', format!("vnot {c}"));
+        let y = self.op('v', format!("vand {b}, {n}"));
+        self.op('v', format!("vor {x}, {y}"))
+    }
+
     fn arith(&mut self, o: &str, x: V, y: V, pos: Pos) -> Res<V> {
         if !x.t.same(&y.t) { return err("E100", pos, format!("`{o}` needs two values of one type, not `{}` and `{}`", x.t, y.t)); }
         let t = x.t.clone();
@@ -1822,6 +1955,17 @@ impl Gen {
             o!(self, "call $rt_str_concat(l {s}, l {}, l {})", x.r, y.r);
             let v = self.val(T::Str, s, 0);
             return Ok(self.temp(v));
+        }
+        if let T::Simd(e, mask) = &t {
+            let k = t.lanes().0;
+            let op = match o {
+                "&" if *mask || e.int() => "vand".into(), "|" if *mask || e.int() => "vor".into(), "^" if *mask || e.int() => "vxor".into(),
+                "+" if !mask => format!("vadd.{k}"), "-" if !mask => format!("vsub.{k}"), "*" if !mask => format!("vmul.{k}"), "/" if !mask && e.float() => format!("vdiv.{k}"),
+                _ => return err("E100", pos, format!("`{o}` does not work on `{t}`")),
+            };
+            let (a, b) = (self.vec(&x), self.vec(&y));
+            let r = self.op('v', format!("{op} {a}, {b}"));
+            return Ok(self.vec_value(t, &r));
         }
         let bits = matches!(o, "&" | "|" | "^" | "<<" | ">>" | "%");
         if !(t.int() || t.float() && !bits || matches!(t, T::Bool) && matches!(o, "&" | "|" | "^")) { return err("E100", pos, format!("`{o}` does not work on `{t}`")); }
@@ -2426,6 +2570,12 @@ impl Gen {
             } else { rest.push(a.clone()); }
         }
         let args = &rest[..];
+        // `Simd.splat<U8, 16>(x)` is `Simd<U8, 16>.splat(x)`.
+        if let ExprKind::Inst(b, ts) = &f.kind { if let ExprKind::Field(b, m) = &b.kind { if let ExprKind::Id(n) = &b.kind { if n.s == "Simd" && self.local(n)?.is_none() {
+            let t = self.ty(&Ty::Path(f.pos, n.s.clone(), ts.clone(), n.mark), f.pos)?;
+            if amp { return err("E104", pos, "this call changes nothing; remove the `&`"); }
+            return self.simd_static(t, m, args, pos);
+        } } } }
         // Memory that the callee allocates may end up in any variable it changes.
         if let Some(a) = &arena { for x in args { if let ExprKind::Un("&", p) = &x.value.kind { self.join_place(p, a.reg, x.value.pos)?; } } }
         let no_amp = |g: &Gen| { let _ = g; if amp { err("E104", pos, "this call changes nothing; remove the `&`") } else { Ok(()) } };
@@ -2623,6 +2773,7 @@ impl Gen {
             let v = self.val(t.clone(), s, 0);
             return Ok(self.temp(v));
         }
+        if matches!(t, T::Simd(_, false)) { return self.simd_static(t, m, args, pos); }
         if matches!(t, T::Ast) { return self.ast_static(m, args, pos); }
         if let (T::Ptr, "from_int", [a]) = (&t, m, args) { let v = self.expr_ty(&a.value, &INT)?; return Ok(self.val(T::Ptr, v.r, 0)); }
         if let (T::Ptr, "null", 0) = (&t, m, args.len()) { return Ok(self.val(T::Ptr, "0", 0)); }
@@ -2704,6 +2855,31 @@ impl Gen {
         let old = |g: &mut Gen| g.arena_on(&arena);
         let areg = arena.as_ref().map_or(0, |a| a.reg);
         match (&t, m) {
+            (T::Int(64, _), "count_ones" | "trailing_zeros" | "leading_zeros") => {
+                mark(false)?;
+                argc(0)?;
+                let v = self.read(&l);
+                let r = self.op('l', format!("{} {}", match m { "count_ones" => "popcnt", "trailing_zeros" => "ctz", _ => "clz" }, v.r));
+                return Ok(self.val(INT, r, 0));
+            }
+            (T::Simd(..), _) => {
+                mark(false)?;
+                if let T::Simd(e, true) = &t { if m == "first" {
+                    argc(0)?;
+                    // The std has the answer for a list of bits.
+                    let t = T::Simd(e.clone(), true);
+                    let v = self.read(&l);
+                    let b = self.simd_method(v, "bits", &[], pos)?.unwrap();
+                    let Some(Decl::Fun(f)) = self.mods[0].decls.get("first_bit").cloned() else { unreachable!("{t}") };
+                    let ret = T::union([INT, prim("None").unwrap()]);
+                    let sym = self.instance(FnRef { module: 0, own: None, own_vars: vec![], fun: f }, Map::new());
+                    let r = self.emit_call(&sym, None, &[(INT, b.r)], &ret);
+                    return Ok(self.val(ret, r, 0));
+                } }
+                let v = self.read(&l);
+                if let Some(v) = self.simd_method(v, m, args, pos)? { return Ok(v); }
+                return err("E101", pos, format!("`{t}` has no function `{m}`"));
+            }
             (T::Array(_, n), "len") => { mark(false)?; argc(0)?; return Ok(self.val(INT, n.to_string(), 0)); }
             (T::Array(e, n), "list") => {
                 mark(false)?;
@@ -3458,6 +3634,12 @@ impl Gen {
                         self.place_label(&ok);
                         self.per_member(ts, "%a", |g, m| { let (a, b) = (g.add("%a", 8), g.add("%b", 8)); g.eq_part(m, &a, &b, &no); });
                     }
+                    T::Simd(..) => {
+                        let (x, y) = (self.val(t.clone(), "%a", 0), self.val(t.clone(), "%b", 0));
+                        let (r, yes) = (self.all_equal(&x, &y), self.label());
+                        self.jnz(&r, &yes, &no);
+                        self.place_label(&yes);
+                    }
                     T::Array(e, n) => { let (sz, a, b) = (self.size(e), self.view("%a", *n), self.view("%b", *n)); self.each(&a, |g, i| { let (a, b) = (g.element(&a, i, sz), g.element(&b, i, sz)); g.eq_part(e, &a, &b, &no); }); }
                     T::List(e) | T::Soa(e) => {
                         let (np, mp) = (self.add("%a", 8), self.add("%b", 8));
@@ -3544,6 +3726,16 @@ impl Gen {
                         if !fs.is_empty() { self.show_lit(")"); }
                     }
                     T::Union(ts) => self.per_member(ts, "%a", |g, m| { let p = g.add("%a", 8); let r = g.load(m, &p); g.show_inner(m, &r); }),
+                    T::Simd(e, mask) => {
+                        self.show_lit(if *mask { "Mask(" } else { "Simd(" });
+                        for i in 0..t.lanes().1 {
+                            if i > 0 { self.show_lit(", "); }
+                            let a = self.add("%a", i * self.size(e));
+                            // A lane of a mask is all ones or all zeros, so its first byte tells.
+                            if *mask { let r = self.op('l', format!("loadub {a}")); let r = self.flag(format!("cnel {r}, 0")); self.show_inner(&T::Bool, &r); } else { let r = self.load(e, &a); self.show_inner(e, &r); }
+                        }
+                        self.show_lit(")");
+                    }
                     T::List(e) | T::Soa(e) | T::Array(e, _) => {
                         self.show_lit("[");
                         let sz = self.size(e);

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::fmt::Write;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Class { W, L, S, D }
+pub enum Class { W, L, S, D, V }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Val<'a> {
     Reg(u32),
@@ -16,15 +16,21 @@ pub enum Cmp { Eq, Ne, Slt, Sle, Sgt, Sge, Ult, Ule, Ugt, Uge }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Bin { Add, Sub, Mul, Div, Rem, Udiv, Urem, And, Or, Xor, Shl, Shr, Sar, Cmp(Cmp, Class) }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd, Sltof, Ultof, Stosi, Stoui, Dtosi, Dtoui }
+pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd, Sltof, Ultof, Stosi, Stoui, Dtosi, Dtoui, Ctz, Clz, Popcnt }
 /// How many bytes to read or write, and for reads whether to repeat the sign.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Mem { B(bool), H(bool), W(bool), L, S, D }
+pub enum Mem { B(bool), H(bool), W(bool), L, S, D, V }
+/// Operations on vectors, and the lanes they work with. Those that work on all bits at once have `Lane::B`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Vop { Splat, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Any }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Lane { B, H, W, L, S, D }
 #[derive(Debug)]
 pub enum Ins<'a> {
     Alloc(u32, u32),
     Bin(u32, Class, Bin, Val<'a>, Val<'a>),
     Un(u32, Class, Un, Val<'a>),
+    Vec(u32, Class, Vop, Lane, Val<'a>, Option<Val<'a>>),
     Load(u32, Class, Mem, Val<'a>),
     Store(Mem, Val<'a>, Val<'a>),
     /// From, to, bytes
@@ -51,19 +57,37 @@ pub struct Module<'a> { pub data: Vec<Data<'a>>, pub funs: Vec<Fun<'a>> }
 /// The lines of C that go with a program, without their mark.
 pub fn c_part(ir: &str) -> String { ir.lines().filter_map(|l| l.strip_prefix("c ")).fold(String::new(), |o, l| o + l + "\n") }
 
-/// The program for QBE. It has no lines of C, and on x86-64 it leaves open what a float gives that does not fit an integer.
+/// The program for QBE. It has no lines of C. QBE knows no vectors, so each of them lives on the stack, and the runtime works on
+/// them. On x86-64 QBE leaves open what a float gives that does not fit an integer.
 pub fn qbe(ir: &str) -> String {
-    let mut o = String::with_capacity(ir.len());
+    let mut o = String::with_capacity(ir.len() + ir.len() / 8);
+    let (mut start, mut vectors) = (0, String::new());
     for l in ir.split_inclusive('\n') {
         if l.starts_with("c ") { continue; }
-        if cfg!(target_arch = "x86_64") {
-            if let Some((to, op, x)) = ["stosi", "stoui", "dtosi", "dtoui"].iter().find_map(|op| l.split_once(&format!("=l {op} ")).map(|(to, x)| (to, op, x))) {
-                writeln!(o, "{to}=l call $rt_{op}({} {})", &op[..1], x.trim_end()).unwrap();
-                continue;
-            }
-        }
         // Nothing may write to it, as with the other backends.
         if cfg!(target_os = "linux") && l.starts_with("data ") { o.push_str("section \".data.rel.ro\" \"aw\"\n"); }
+        if l == "@start\n" { o.push_str(l); start = o.len(); continue; }
+        if l == "}\n" && !vectors.is_empty() { o.insert_str(start, &vectors); vectors.clear(); }
+        if !l.starts_with('\t') { o.push_str(l); continue; }
+        let t = l.trim();
+        if let Some((v, op)) = t.split_once(" =v ") {
+            writeln!(vectors, "\t{v} =l alloc8 16").unwrap();
+            let (op, xs) = op.split_once(' ').unwrap();
+            if op == "loadv" { writeln!(o, "\tblit {xs}, {v}, 16").unwrap(); continue; }
+            let c = match op { "splat.s" => 's', "splat.d" => 'd', "splat.l" => 'l', _ if op.starts_with("splat") => 'w', _ => 'l' };
+            writeln!(o, "\tcall $rt_{}(l {v}, {c} {})", op.replace('.', "_"), xs.replace(", ", ", l ")).unwrap();
+            continue;
+        }
+        if let Some(xs) = t.strip_prefix("storev ") { writeln!(o, "\tblit {xs}, 16").unwrap(); continue; }
+        if let Some((r, op)) = t.split_once(" =") {
+            let mut w = op.splitn(3, ' ');
+            let (c, op, x) = (w.next().unwrap(), w.next().unwrap_or(""), w.next().unwrap_or(""));
+            let from = match op {
+                "ctz" | "clz" | "popcnt" | "vany" => "l", "stosi" | "stoui" if cfg!(target_arch = "x86_64") => "s", "dtosi" | "dtoui" if cfg!(target_arch = "x86_64") => "d",
+                _ => if op.starts_with("vbits.") { "l" } else { "" },
+            };
+            if !from.is_empty() { writeln!(o, "\t{r} ={c} call $rt_{}({from} {x})", op.replace('.', "_")).unwrap(); continue; }
+        }
         o.push_str(l);
     }
     o
@@ -94,7 +118,7 @@ impl<'a> P<'a> {
     fn size(&mut self) -> R<u32> { let n = self.int()?; u32::try_from(n).or_else(|_| self.err("this size is out of range")) }
     fn class(&mut self) -> R<Class> { let w = self.word(); class(w).map_or_else(|| self.err(format!("`{w}` is not a class")), Ok) }
 }
-fn class(w: &str) -> Option<Class> { Some(match w { "w" => Class::W, "l" => Class::L, "s" => Class::S, "d" => Class::D, _ => return None }) }
+fn class(w: &str) -> Option<Class> { Some(match w { "w" => Class::W, "l" => Class::L, "s" => Class::S, "d" => Class::D, "v" => Class::V, _ => return None }) }
 
 struct F<'a> { regs: Vec<(&'a str, Class)>, known: HashMap<&'a str, u32>, defined: Vec<bool>, labels: HashMap<&'a str, u32>, placed: Vec<&'a str>, wanted: Vec<(&'a str, usize)> }
 impl<'a> F<'a> {
@@ -237,15 +261,22 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
         }
         let a = f.val(p)?;
         if let Some(m) = op.strip_prefix("load") {
-            let m = match m { "sb" => Mem::B(true), "ub" => Mem::B(false), "sh" => Mem::H(true), "uh" => Mem::H(false), "sw" => Mem::W(true), "uw" => Mem::W(false), "l" => Mem::L, "s" => Mem::S, "d" => Mem::D, _ => return p.err(format!("unknown instruction `{op}`")) };
+            let m = match m { "sb" => Mem::B(true), "ub" => Mem::B(false), "sh" => Mem::H(true), "uh" => Mem::H(false), "sw" => Mem::W(true), "uw" => Mem::W(false), "l" => Mem::L, "s" => Mem::S, "d" => Mem::D, "v" => Mem::V, _ => return p.err(format!("unknown instruction `{op}`")) };
             let r = f.def(p, n, c)?;
             ins.push(Ins::Load(r, c, m, a));
+            return Ok(None);
+        }
+        if let Some((v, k)) = vector(op) {
+            let b = if p.eat(b',') { Some(f.val(p)?) } else { None };
+            if b.is_some() == matches!(v, Vop::Splat | Vop::Not | Vop::Bits | Vop::Any) { return p.err(format!("`{op}` has another number of operands")); }
+            let r = f.def(p, n, c)?;
+            ins.push(Ins::Vec(r, c, v, k, a, b));
             return Ok(None);
         }
         let un = match op {
             "copy" => Un::Copy, "neg" => Un::Neg, "extsb" => Un::Extsb, "extub" => Un::Extub, "extsh" => Un::Extsh, "extuh" => Un::Extuh, "extsw" => Un::Extsw, "extuw" => Un::Extuw,
             "exts" => Un::Exts, "truncd" => Un::Truncd, "sltof" => Un::Sltof, "ultof" => Un::Ultof,
-            "stosi" => Un::Stosi, "stoui" => Un::Stoui, "dtosi" => Un::Dtosi, "dtoui" => Un::Dtoui,
+            "stosi" => Un::Stosi, "stoui" => Un::Stoui, "dtosi" => Un::Dtosi, "dtoui" => Un::Dtoui, "ctz" => Un::Ctz, "clz" => Un::Clz, "popcnt" => Un::Popcnt,
             _ => {
                 let bin = match op {
                     "add" => Bin::Add, "sub" => Bin::Sub, "mul" => Bin::Mul, "div" => Bin::Div, "rem" => Bin::Rem, "udiv" => Bin::Udiv, "urem" => Bin::Urem, "and" => Bin::And, "or" => Bin::Or,
@@ -270,7 +301,7 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
         "jmp" => End::Jmp(f.target(p)?),
         "jnz" => { let c = f.val(p)?; p.need(b',')?; let a = f.target(p)?; p.need(b',')?; End::Jnz(c, a, f.target(p)?) }
         op => {
-            let m = match op { "storeb" => Mem::B(false), "storeh" => Mem::H(false), "storew" => Mem::W(false), "storel" => Mem::L, "stores" => Mem::S, "stored" => Mem::D, _ => return p.err(format!("unknown instruction `{op}`")) };
+            let m = match op { "storeb" => Mem::B(false), "storeh" => Mem::H(false), "storew" => Mem::W(false), "storel" => Mem::L, "stores" => Mem::S, "stored" => Mem::D, "storev" => Mem::V, _ => return p.err(format!("unknown instruction `{op}`")) };
             let a = f.val(p)?;
             p.need(b',')?;
             let b = f.val(p)?;
@@ -290,10 +321,20 @@ fn call<'a>(p: &mut P<'a>, f: &mut F<'a>) -> R<(Val<'a>, Vec<(Class, Val<'a>)>)>
     }
     Ok((to, args))
 }
+fn vector(op: &str) -> Option<(Vop, Lane)> {
+    let Some((op, k)) = op.split_once('.') else { return Some((match op { "vand" => Vop::And, "vor" => Vop::Or, "vxor" => Vop::Xor, "vnot" => Vop::Not, "vany" => Vop::Any, _ => return None }, Lane::B)) };
+    let k = match k { "b" => Lane::B, "h" => Lane::H, "w" => Lane::W, "l" => Lane::L, "s" => Lane::S, "d" => Lane::D, _ => return None };
+    let float = matches!(k, Lane::S | Lane::D);
+    Some((match (op, float) {
+        ("splat", _) => Vop::Splat, ("vadd", _) => Vop::Add, ("vsub", _) => Vop::Sub, ("vmul", _) => Vop::Mul, ("vdiv", true) => Vop::Div, ("vceq", _) => Vop::Eq,
+        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, _ => return None,
+    }, k))
+}
 fn compare(op: &str) -> Option<Bin> {
     let op = op.strip_prefix('c')?;
     let (op, c) = op.split_at_checked(op.len().checked_sub(1)?)?;
     let c = class(c)?;
+    if c == Class::V { return None; }
     let float = matches!(c, Class::S | Class::D);
     let k = match (op, float) {
         ("eq", _) => Cmp::Eq, ("ne", _) => Cmp::Ne,
@@ -331,29 +372,39 @@ pub fn verify(m: &Module) -> R<()> {
                         Ins::Alloc(r, _) => Some(*r),
                         Ins::Bin(r, c, op, x, y) => {
                             let (want, second) = match op { Bin::Cmp(_, k) => { if !int(*c) { return Err("a comparison gives a `w` or `l`".into()); } (*k, *k) } Bin::Shl | Bin::Shr | Bin::Sar => (*c, Class::W), _ => (*c, *c) };
-                            if !int(*c) && !matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div) { return Err(format!("{op:?} needs integers")); }
+                            if *c == Class::V || !int(*c) && !matches!(op, Bin::Add | Bin::Sub | Bin::Mul | Bin::Div) { return Err(format!("{op:?} needs integers")); }
                             ok(&now, x, want)?; ok(&now, y, second)?;
                             Some(*r)
                         }
                         Ins::Un(r, c, op, x) => {
                             let (from, fine) = match op {
-                                Un::Copy | Un::Neg => (*c, true), Un::Exts => (Class::S, *c == Class::D), Un::Truncd => (Class::D, *c == Class::S), Un::Sltof | Un::Ultof => (Class::L, !int(*c)), Un::Stosi | Un::Stoui => (Class::S, *c == Class::L), Un::Dtosi | Un::Dtoui => (Class::D, *c == Class::L),
+                                Un::Copy | Un::Neg => (*c, *c != Class::V), Un::Ctz | Un::Clz | Un::Popcnt => (Class::L, *c == Class::L), Un::Exts => (Class::S, *c == Class::D), Un::Truncd => (Class::D, *c == Class::S), Un::Sltof | Un::Ultof => (Class::L, matches!(c, Class::S | Class::D)), Un::Stosi | Un::Stoui => (Class::S, *c == Class::L), Un::Dtosi | Un::Dtoui => (Class::D, *c == Class::L),
                                 Un::Extsw | Un::Extuw => (Class::W, *c == Class::L), _ => (Class::W, int(*c)),
                             };
                             if !fine { return Err(format!("{op:?} cannot give a {c:?}")); }
                             ok(&now, x, from)?;
                             Some(*r)
                         }
+                        Ins::Vec(r, c, op, k, x, y) => {
+                            let one = match k { Lane::B | Lane::H | Lane::W => Class::W, Lane::L => Class::L, Lane::S => Class::S, Lane::D => Class::D };
+                            let (from, to) = match op { Vop::Splat => (one, Class::V), Vop::Bits | Vop::Any => (Class::V, Class::W), _ => (Class::V, Class::V) };
+                            if *c != to { return Err(format!("{op:?} gives a {to:?}")); }
+                            ok(&now, x, from)?;
+                            if let Some(y) = y { ok(&now, y, Class::V)?; }
+                            if from == Class::V && [Some(x), y.as_ref()].iter().flatten().any(|v| matches!(v, Val::Num(_))) { return Err("a vector cannot be a number".into()); }
+                            Some(*r)
+                        }
                         Ins::Load(r, c, m, a) => {
-                            if !match m { Mem::B(_) | Mem::H(_) | Mem::W(_) => int(*c), Mem::L => *c == Class::L, Mem::S => *c == Class::S, Mem::D => *c == Class::D } { return Err(format!("{m:?} cannot give a {c:?}")); }
+                            if !match m { Mem::B(_) | Mem::H(_) | Mem::W(_) => int(*c), Mem::L => *c == Class::L, Mem::S => *c == Class::S, Mem::D => *c == Class::D, Mem::V => *c == Class::V } { return Err(format!("{m:?} cannot give a {c:?}")); }
                             ok(&now, a, Class::L)?;
                             Some(*r)
                         }
-                        Ins::Store(m, v, a) => { ok(&now, v, match m { Mem::B(_) | Mem::H(_) | Mem::W(_) => Class::W, Mem::L => Class::L, Mem::S => Class::S, Mem::D => Class::D })?; ok(&now, a, Class::L)?; None }
+                        Ins::Store(m, v, a) => { ok(&now, v, match m { Mem::B(_) | Mem::H(_) | Mem::W(_) => Class::W, Mem::L => Class::L, Mem::S => Class::S, Mem::D => Class::D, Mem::V => Class::V })?; ok(&now, a, Class::L)?; None }
                         Ins::Blit(a, b, _) => { ok(&now, a, Class::L)?; ok(&now, b, Class::L)?; None }
                         Ins::Call(r, to, args) => {
                             ok(&now, to, Class::L)?;
                             for (c, a) in args { ok(&now, a, *c)?; }
+                            if args.iter().any(|a| a.0 == Class::V) || r.is_some_and(|r| r.1 == Class::V) { return Err("a vector never crosses a call".into()); }
                             if let Val::Sym(s) = to {
                                 let have = (args.iter().map(|a| a.0).collect::<Vec<_>>(), r.map(|r| r.1));
                                 let want = sigs.entry(s).or_insert((have.0.clone(), have.1, false));
@@ -382,7 +433,7 @@ fn defined(f: &Fun) -> Vec<Option<Vec<bool>>> {
     let mut todo = vec![0u32];
     while let Some(b) = todo.pop() {
         let mut now = set[b as usize].clone().unwrap();
-        for i in &f.blocks[b as usize].ins { if let Ins::Alloc(r, _) | Ins::Bin(r, ..) | Ins::Un(r, ..) | Ins::Load(r, ..) | Ins::Call(Some((r, _)), ..) = i { now[*r as usize] = true; } }
+        for i in &f.blocks[b as usize].ins { if let Ins::Alloc(r, _) | Ins::Vec(r, ..) | Ins::Bin(r, ..) | Ins::Un(r, ..) | Ins::Load(r, ..) | Ins::Call(Some((r, _)), ..) = i { now[*r as usize] = true; } }
         let next = match f.blocks[b as usize].end { End::Jmp(a) => vec![a], End::Jnz(_, a, b) => vec![a, b], _ => vec![] };
         for n in next {
             match &mut set[n as usize] {
