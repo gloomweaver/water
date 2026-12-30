@@ -1,84 +1,61 @@
 #!/bin/sh
-# Builds the Water compiler with itself, in steps, and tests the result:
-#   seed     the compiler of the last release. It is downloaded, and has to have the checksum in bootstrap.sums.
-#   stage 1  compiler/ built by the seed
-#   stage 2  compiler/ built by stage 1
-#   stage 3  compiler/ built by stage 2, which has to be the same file as stage 2
-# So compiler/ can only use what the last release understands. The result is target/bootstrap/water.
+# Builds the Water compiler: the last release builds compiler/, and the result builds it again. So the one in
+# target/bootstrap/water was made by the current code, and compiler/ can only use what the last release understands.
 #
-#   --no-test         leaves out the tests
-#   --seed COMPILER   starts from this compiler instead of the release, for example the one that from-rust.sh makes
-#   --backend         builds the Cranelift backend with cargo, even if the one in the release has the same source
+#   --backend   builds the Cranelift backend with cargo, even if the one in the release has the same source
 set -eu
+version=0.2.0
+sums="
+698849873a28025e19a8256ffde413984979f8f27e98301ccc7fc3b47bab08d4  linux-arm64
+85a51d6d94037b1a9e0feb67e07cf8a49b7fdc9b3457877223b467f906279fa6  linux-x86-64
+0629e47a92e8a309ad72f449a0c38a768a97489f138375574d5fb946f9d84180  macos-arm64
+"
 cd "$(dirname "$0")"
+backend=
+case "$*" in
+  "") ;;
+  --backend) backend=yes ;;
+  *) echo "usage: ./bootstrap.sh [--backend]" >&2; exit 1 ;;
+esac
+need() { # program, what it is for
+  command -v "$1" >/dev/null || { echo "bootstrap.sh needs \`$1\` $2" >&2; exit 1; }
+}
+need "${CC:-cc}" "to link programs"
 out=target/bootstrap
 mkdir -p "$out"
-test=yes
-seed=
-backend=
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --no-test) test= ;;
-    --seed) seed=$2; shift ;;
-    --backend) backend=yes ;;
-    *) echo "unknown option $1" >&2; exit 1 ;;
-  esac
-  shift
-done
 
-release=
-if [ -z "$seed" ] || [ -z "$backend" ]; then
-  platform=$(./platform.sh)
-  line=$(grep -- "-$platform.tar.gz\$" bootstrap.sums) || { echo "no release for $platform; see from-rust.sh" >&2; exit 1; }
-  archive=${line#*  }
-  name=${archive%.tar.gz}
-  version=${name#water-}
-  version=${version%-"$platform"}
-  release="$out/$name"
-  if [ ! -d "$release" ]; then
-    echo "downloading $archive"
-    curl -fsSL --retry 5 -o "$out/$archive" "https://github.com/gloomweaver/water/releases/download/v$version/$archive"
-    if command -v sha256sum >/dev/null; then sum=$(sha256sum "$out/$archive"); else sum=$(shasum -a 256 "$out/$archive"); fi
-    if [ "${sum%% *}" != "${line%% *}" ]; then
-      rm "$out/$archive"
-      echo "$archive does not have the checksum in bootstrap.sums" >&2
-      exit 1
-    fi
-    tar -xzf "$out/$archive" -C "$out"
-    rm "$out/$archive"
+platform=$(./platform.sh)
+want=$(echo "$sums" | sed -n "s/  $platform\$//p")
+[ -n "$want" ] || { echo "there is no release for $platform" >&2; exit 1; }
+name=water-$version-$platform
+release=$out/$name
+if [ ! -d "$release" ]; then
+  need curl "to download the last release"
+  echo "downloading $name"
+  curl -fsSL --retry 5 -o "$release.tar.gz" "https://github.com/gloomweaver/water/releases/download/v$version/$name.tar.gz"
+  if command -v sha256sum >/dev/null; then sum=$(sha256sum "$release.tar.gz"); else sum=$(shasum -a 256 "$release.tar.gz"); fi
+  if [ "${sum%% *}" != "$want" ]; then
+    rm "$release.tar.gz"
+    echo "$name.tar.gz does not have the checksum in bootstrap.sh" >&2
+    exit 1
   fi
-  [ -n "$seed" ] || seed="$release/water"
+  tar -xzf "$release.tar.gz" -C "$out"
+  rm "$release.tar.gz"
 fi
 
 if [ -z "$backend" ] && [ "$(cat "$release/backend.id")" = "$(./backend/id.sh)" ]; then
   cp "$release/water-cranelift" "$out/"
 else
+  need cargo "to build backend/cranelift"
   cargo build --quiet --release --locked --manifest-path backend/cranelift/Cargo.toml --target-dir target
   cp target/release/water-cranelift "$out/"
 fi
 export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
-build() { # number, compiler
-  echo "stage $1"
-  "$2" ir compiler/main.water > "$out/stage$1.ir"
-  # On macOS a program contains its own name, so each stage gets the same one first.
-  "$2" build --release compiler/main.water -o "$out/stage"
-  mv "$out/stage" "$out/stage$1"
-}
 # The library and the runtime become part of the compiler.
-"$seed" run compiler/embed.water
-build 1 "$seed"
-build 2 "$out/stage1"
-build 3 "$out/stage2"
-
-# Stages 1 and 2 are the same compiler, made by different ones. So they must write the same IR and build the same program.
-cmp "$out/stage2.ir" "$out/stage3.ir"
-cmp "$out/stage2" "$out/stage3"
-echo "stages 2 and 3 are identical"
-
-if [ -n "$test" ]; then
-  WATER_BIN="$out/stage2" "$out/stage2" run tests/all.water
-fi
-mv "$out/stage2" "$out/water"
-rm "$out/stage1" "$out/stage3" "$out"/stage?.ir
+"$release/water" run compiler/embed.water
+# Quick to make, and only used once
+"$release/water" build compiler/main.water -o "$out/first"
+"$out/first" build --release compiler/main.water -o "$out/water"
+rm "$out/first"
 echo "built $out/water"

@@ -627,7 +627,7 @@ A handler for a generic capability names its type arguments: `with s: Store<Int>
 #### Guarantees Provided
 
 * **Explicit effect boundaries:** Looking at a function signature tells you every external effect it can trigger.
-* **Non-escaping handlers:** Because `cap` values cannot be stored in structs or returned from the block that binds the handler, a handler's captured state is always stack-allocated and safe without GC or lifetimes.
+* **Non-escaping handlers:** Because a handler, and a struct that holds it, cannot leave the block that binds it, a handler's captured state is always stack-allocated and safe without GC or lifetimes.
 * **Combined with anonymous unions:** Errors and early aborts are handled by `A | B` unions and `?`, while ambient dependencies and side effects are handled by `cap` + `with`. Together they cover ~95% of algebraic effect use cases without runtime continuation capture.
 
 ---

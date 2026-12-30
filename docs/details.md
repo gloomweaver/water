@@ -4,13 +4,13 @@ What the [README](../README.md) leaves out. The language itself is in [syntax.md
 
 ## Building and options
 
-`bootstrap.sh` builds the compiler with the compiler of the last release. It downloads that and compares it with the checksum in
-`bootstrap.sums`. Then the new compiler builds itself twice; the last two have to be the same file, byte for byte, and pass all tests.
-`--no-test` leaves out the tests, which also need `clang` and `qbe`. Rust is only needed after a change to `backend/cranelift`, the one part
-that is not written in Water: the release brings a finished program made from it.
+`bootstrap.sh` downloads the compiler of the last release and compares it with the checksum at the top of the script. That one builds
+the current compiler, which then builds itself, so the result does not depend on how the release makes code. Rust is only needed after a change to
+`backend/cranelift`, the one part that is not written in Water: the release brings a finished program made from it.
 
-Nobody has to trust the release. `from-rust.sh` starts from the first compiler, which was written in Rust and is only in the history
-now (tag `rust-compiler`), goes through each version that the next one needed, and ends with the same file as `bootstrap.sh`. A job on GitHub runs it every week.
+On GitHub, the result builds the compiler once more. Both have to be the same file, byte for byte, and pass all tests. A release needs that too.
+
+The first compiler was written in Rust, and is only in the history now (tag `rust-compiler`).
 
 Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` for QBE.
 
@@ -19,8 +19,8 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 * Versions are `0.MINOR.PATCH`. A new minor version may break programs, and [CHANGELOG.md](../CHANGELOG.md) says how. A new patch version only fixes things.
 * The version is in `compiler/main.water`. A tag with the same version, such as `v0.1.0`, starts `.github/workflows/release.yml`. It builds and tests on
   every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. `editors/vscode/package.json` has the same version.
-* After a release, the lines of its `SHA256SUMS` about archives become `bootstrap.sums`. **Until then, `compiler/` cannot use anything new in the language.** A new feature
- is released first, and the compiler uses it afterwards. If the release before can no longer read `compiler/`, `from-rust.sh` needs one more step.
+* After a release, its version and the checksums of its archives go to the top of `bootstrap.sh`. **Until then, `compiler/` cannot use anything new in the language.** A new feature
+  is released first, and the compiler uses it afterwards.
 
 | Command | Does |
 | --- | --- |

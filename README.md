@@ -77,12 +77,12 @@ There is an [extension for VS Code](editors/vscode/README.md) with each release.
 ```sh
 git clone https://github.com/gloomweaver/water
 cd water
-./bootstrap.sh --no-test
+./bootstrap.sh
 ```
 
-This downloads the last release, checks it against a checksum in the repository, and builds the current compiler with it. The result is
-`target/bootstrap/water`. Rust is only needed to change the Cranelift backend. If you do not want to trust a downloaded program,
-`./from-rust.sh` starts from the very first compiler instead and arrives at the same file. The tests also need `clang`, `python3` and [QBE](https://c9x.me/compile/).
+This downloads the last release, checks it against a checksum in the script, and builds the current compiler with it, which then builds itself.
+The result is `target/bootstrap/water`, and `target/bootstrap/water run tests/all.water` tests it. Rust is only needed to change the Cranelift
+backend. The tests also need `clang`, `python3` and [QBE](https://c9x.me/compile/).
 
 ## What is in it
 
