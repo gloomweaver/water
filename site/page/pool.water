@@ -1,0 +1,145 @@
+# The water at the top of the page, seen from above. The pointer and the rain make waves, the waves bend the light, and the light
+# draws lines on the ground, more where many rays meet.
+import ink
+
+struct Wave:
+  x: F64
+  y: F64
+  high: F64
+  speed: F64
+
+# The long waves that are always there, for a distance of one cell
+const SWELL = [
+  Wave(x: 0.21, y: 0.09, high: 0.62, speed: 1.1),
+  Wave(x: -0.12, y: 0.19, high: 0.66, speed: 0.9),
+  Wave(x: 0.07, y: -0.27, high: 0.42, speed: 1.35),
+  Wave(x: 0.33, y: -0.16, high: 0.26, speed: 1.6),
+  Wave(x: -0.29, y: -0.31, high: 0.19, speed: 1.9),
+  Wave(x: 0.16, y: 0.47, high: 0.15, speed: 2.2),
+]
+# How far light goes until it meets the ground
+const DEEP = 7.0
+
+struct Pool:
+  cols: Int
+  rows: Int
+  high: [F32]
+  speed: [F32]
+  sx: [F64]
+  sy: [F64]
+  rays: [F64]
+  # How white the light is
+  glint: [F64]
+
+  fn new(cols: Int, rows: Int) -> Pool:
+    let flat = ink.many(cols * rows, F32(0.0))
+    let none = ink.many(cols * rows, 0.0)
+    Pool(cols: cols, rows: rows, high: flat, speed: flat, sx: none, sy: none, rays: none, glint: none)
+
+  # Pushes the water down around a point
+  fn press(self: inout Self, x: F64, y: F64, r: F64, force: F64):
+    for j in max(1, Int(y - r * 2.0))..min(self.rows - 1, Int(y + r * 2.0) + 1):
+      for i in max(1, Int(x - r * 2.0))..min(self.cols - 1, Int(x + r * 2.0) + 1):
+        let dx = F64(i) - x
+        let dy = F64(j) - y
+        self.speed[j * self.cols + i] -= F32(force * ink.fade((dx * dx + dy * dy) / (r * r)))
+
+  # Every point is pulled toward the middle of its neighbours
+  fn move(self: inout Self):
+    let cols = self.cols
+    let quarter = Simd.splat<F32, 4>(0.125)
+    let half = Simd.splat<F32, 4>(0.5)
+    let calm = Simd.splat<F32, 4>(0.985)
+    for j in 1..self.rows - 1:
+      var i = j * cols
+      while i + 5 <= (j + 1) * cols:
+        let near = Simd.load<F32, 4>(self.high, at: i - 1) + Simd.load<F32, 4>(self.high, at: i + 1) + Simd.load<F32, 4>(self.high, at: i - cols) + Simd.load<F32, 4>(self.high, at: i + cols)
+        let new = (Simd.load<F32, 4>(self.speed, at: i) + near * quarter - Simd.load<F32, 4>(self.high, at: i) * half) * calm
+        new.store(&self.speed, at: i)
+        i += 4
+    var i = cols
+    while i + 4 <= cols * (self.rows - 1):
+      let new = Simd.load<F32, 4>(self.high, at: i) + Simd.load<F32, 4>(self.speed, at: i)
+      new.store(&self.high, at: i)
+      i += 4
+
+  # Sends the light through the surface
+  fn shine(self: inout Self, t: F64):
+    let cols = self.cols
+    let rows = self.rows
+    for i in 0..cols * rows:
+      self.rays[i] = 0.0
+      self.sx[i] = 0.0
+      self.sy[i] = 0.0
+    for wave in SWELL:
+      var cs = []
+      var sn = []
+      for i in 0..cols:
+        let at = wave.x * F64(i) - wave.speed * t
+        cs.push!(ink.wave(at + 1.5707963))
+        sn.push!(ink.wave(at))
+      for j in 0..rows:
+        let c = ink.wave(wave.y * F64(j) + 1.5707963) * wave.high
+        let s = ink.wave(wave.y * F64(j)) * wave.high
+        for i in 0..cols:
+          let slope = cs[i] * c - sn[i] * s
+          self.sx[j * cols + i] += slope * wave.x
+          self.sy[j * cols + i] += slope * wave.y
+    for j in 1..rows - 1:
+      for i in 1..cols - 1:
+        let o = j * cols + i
+        self.sx[o] += F64(self.high[o + 1] - self.high[o - 1]) * 0.5
+        self.sy[o] += F64(self.high[o + cols] - self.high[o - cols]) * 0.5
+    for j in 0..rows - 1:
+      for i in 0..cols - 1:
+        let o = j * cols + i
+        # Four rays through every cell
+        for k in 0..4:
+          let u = 0.25 + 0.5 * F64(k & 1)
+          let v = 0.25 + 0.5 * F64(k >> 1)
+          let x = F64(i) + u + DEEP * ink.mix(ink.mix(self.sx[o], self.sx[o + 1], u), ink.mix(self.sx[o + cols], self.sx[o + cols + 1], u), v)
+          let y = F64(j) + v + DEEP * ink.mix(ink.mix(self.sy[o], self.sy[o + 1], u), ink.mix(self.sy[o + cols], self.sy[o + cols + 1], u), v)
+          if x >= 0.0 and y >= 0.0 and x < F64(cols - 1) and y < F64(rows - 1):
+            let a = Int(x)
+            let b = Int(y)
+            let p = x - F64(a)
+            let q = y - F64(b)
+            let to = b * cols + a
+            self.rays[to] += (1.0 - p) * (1.0 - q)
+            self.rays[to + 1] += p * (1.0 - q)
+            self.rays[to + cols] += (1.0 - p) * q
+            self.rays[to + cols + 1] += p * q
+
+  # `quiet` is how far the text reaches, from 0 to 1. The light is weaker there
+  fn paint(self: inout Self, s: inout ink.Sheet, quiet: F64, px: F64, py: F64):
+    self.shine!(s.t)
+    let cols = self.cols
+    for b in 0..self.rows:
+      for a in 0..cols:
+        let o = b * cols + a
+        let sx = self.sx[o]
+        let sy = self.sy[o]
+        let side = ink.smooth(quiet - 0.3, quiet + 0.25, F64(a) / F64(cols))
+        let dx = F64(a) - px
+        let dy = F64(b) - py
+        let near = ink.fade((dx * dx + dy * dy) / 900.0)
+        let strong = ink.mix(0.17, 1.0, side) + 0.3 * near
+        let rays = self.rays[o] * 0.25
+        let glint = ink.smooth(0.3, 0.52, sx * -0.55 - sy * 0.83) * strong
+        self.rays[o] = (0.05 + 0.42 * max(0.0, rays - 0.72) + 0.12 * (sx * -0.6 - sy)) * strong + 0.4 * glint
+        self.glint[o] = ink.hold(glint * 0.8 + ink.smooth(1.6, 4.5, rays) * 0.75 * strong, 0.0, 1.0)
+    let step = s.w / F64(cols) * s.z
+    for j in 0..s.tall:
+      let y = min((F64(j) + 0.5) / step, F64(self.rows) - 1.001)
+      let b = Int(y)
+      let v = y - F64(b)
+      for i in 0..s.wide:
+        let x = min((F64(i) + 0.5) / step, F64(cols) - 1.001)
+        let a = Int(x)
+        let u = x - F64(a)
+        let o = b * cols + a
+        let light = ink.mix(ink.mix(self.rays[o], self.rays[o + 1], u), ink.mix(self.rays[o + cols], self.rays[o + cols + 1], u), v)
+        if light > 0.03:
+          let white = ink.mix(ink.mix(self.glint[o], self.glint[o + 1], u), ink.mix(self.glint[o + cols], self.glint[o + cols + 1], u), v)
+          let color = Int(ink.mix(255.0, 250.0, white)) << 16 | Int(ink.mix(118.0, 240.0, white)) << 8 | Int(ink.mix(24.0, 225.0, white))
+          s.ink!(i, j, color, light, 1.0)

@@ -15,7 +15,9 @@ const live = async (name, args, files) => {
 const KEY =
   /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|const|macro|import|arena|inout|quote|is|or|and|not|true|false|break|continue)$/;
 const paint = (s) =>
-  /^\s*<h\d>/.test(s)
+  /^\s*[.#]{9,}$/.test(s)
+    ? s.replace(/#+/g, '<i class="px">$&</i>')
+    : /^\s*<h\d>/.test(s)
     ? esc(s)
     : s.replace(/(#[^\w].*)|("(?:[^"\\]|\\.)*")|(\d[\d_]*)|([A-Za-z_]\w*)(?=(!?\()?)|([^\sA-Za-z_0-9"]+)/g, (m, c, q, n, w, call, p) =>
         c
@@ -82,107 +84,119 @@ for (const list of $$("[data-tabs]")) {
 const again = {};
 for (const b of $$("[data-again]")) b.onclick = () => again[b.dataset.again]();
 
-// Canvases. They run only while they can be seen
-const stages = [];
-function stage(sel, pic, make, cell = 2) {
-  const box = $(sel),
-    cv = box.tagName == "CANVAS" ? box : $("canvas", box),
-    cx = cv.getContext("2d"),
-    s = { box, cv, seen: false, dirty: true, w: 0, h: 0 };
-  let img, px;
-  s.size = () => {
-    const r = box == cv ? { width: cv.width, height: cv.height } : box.getBoundingClientRect(),
-      z = box == cv ? 1 : cell;
-    s.w = Math.max(8, Math.round(r.width / z));
-    s.h = Math.max(8, Math.round(r.height / z));
-    if (box != cv || !img) {
-      cv.width = s.w;
-      cv.height = s.h;
-    }
-    img = cx.createImageData(s.w, s.h);
-    px = new Uint32Array(img.data.buffer);
-    s.dirty = true;
-    s.fit?.();
-  };
-  s.draw = (t) => {
-    if (art.draw(pic, px, s.w, s.h, t, make(s, t))) cx.putImageData(img, 0, 0);
-  };
-  s.size();
-  new ResizeObserver(() => s.size()).observe(box);
-  new IntersectionObserver(
-    (e) => {
-      s.seen = e[0].isIntersecting;
-      s.dirty = true;
-      if (s.seen && !s.met && s.first) {
-        s.met = true;
-        s.first();
-      }
-    },
-    { rootMargin: "40px" },
-  ).observe(box);
-  stages.push(s);
-  return s;
-}
-let last = 0;
-function frame(ms) {
-  requestAnimationFrame(frame);
-  if (ms - last < 31) return;
-  last = ms;
-  const t = calm.matches ? 2 : ms / 1000;
-  for (const s of stages)
-    if (s.seen && (!calm.matches || s.dirty)) {
-      s.dirty = false;
-      s.draw(t);
-    }
-}
-const touch = () => stages.forEach((s) => (s.dirty = true));
 // progress of something that started at `a` and takes `d` seconds
 const prog = (a, d) => (calm.matches ? 1 : clamp((now() - a) / d));
 
 const ready = art.start().catch((e) => console.error(e));
-ready.then(touch);
+const films = [];
+// Without motion a picture is only drawn again when something in it changed
+const touch = () => calm.matches && films.forEach((s) => s.seen && s.draw(0));
 
-// Top
+// A picture with every pixel of the screen, as long as the computer keeps up. `make` gives the numbers for a picture, after `dt`
+// seconds, `most` is the largest width in pixels, and `pause` the shortest time between two pictures
+function film(cv, pic, make, most, pause = 14) {
+  const cx = cv.getContext("2d"),
+    s = { w: 0, h: 0, seen: false };
+  films.push(s);
+  let img,
+    px,
+    fine = 1, // less than 1 on computers that are too slow for every pixel
+    cost = 0,
+    last = 0;
+  const size = () => {
+    const r = cv.getBoundingClientRect(),
+      z = Math.min(devicePixelRatio, 2, most / Math.max(1, r.width)) * fine;
+    s.w = r.width;
+    s.h = r.height;
+    cv.width = Math.max(16, Math.round(r.width * z));
+    cv.height = Math.max(8, Math.round(r.height * z));
+    img = cx.createImageData(cv.width, cv.height);
+    px = new Uint32Array(img.data.buffer);
+    s.fit?.();
+  };
+  s.draw = (dt) => {
+    // On a tab that is not shown it has no size, and there is nothing to draw
+    if (!s.w || !s.h) return;
+    if (art.draw(pic, px, cv.width, cv.height, s.w, calm.matches ? 2 : now(), make(dt))) cx.putImageData(img, 0, 0);
+  };
+  const loop = (ms) => {
+    if (!s.seen || calm.matches) return;
+    requestAnimationFrame(loop);
+    if (ms - last < pause) return;
+    const passed = clamp(ms - last, 0, 100) / 1000,
+      a = performance.now();
+    last = ms;
+    s.draw(passed);
+    cost = mix(cost, performance.now() - a, 0.05);
+    if (cost > 12 && fine > 0.55) {
+      fine *= 0.8;
+      cost = 0;
+      size();
+    }
+  };
+  const show = () => {
+    if (!s.seen) return;
+    s.first?.();
+    s.first = null;
+    s.draw(0);
+    requestAnimationFrame(loop);
+  };
+  size();
+  ready.then(() => {
+    new ResizeObserver(() => {
+      size();
+      if (s.seen) s.draw(0);
+    }).observe(cv);
+    new IntersectionObserver((e) => {
+      const was = s.seen;
+      s.seen = e[0].isIntersecting;
+      if (!was) show();
+    }).observe(cv);
+    calm.addEventListener("change", show);
+  });
+  return s;
+}
+
+// Top. Water from above: the pointer pulls a wave behind it, a click is a stone, and sometimes it rains
 {
   const cv = $("#sea"),
-    c = cv.getContext("2d"),
-    W = 160,
-    H = 90;
-  cv.width = W;
-  cv.height = H;
-  const im = c.createImageData(W, H),
-    px = new Uint32Array(im.data.buffer);
-  let rip = [],
-    seen = true;
-  const draw = (t) => {
-    if (
-      art.draw(
-        "sea",
-        px,
-        W,
-        H,
-        t,
-        rip.flatMap((r) => [r.x, r.y, t - r.t]),
-      )
-    )
-      c.putImageData(im, 0, 0);
-  };
-  new IntersectionObserver((e) => (seen = e[0].isIntersecting)).observe(cv);
-  $("#top").addEventListener("pointerdown", (e) => {
+    top = $("#top");
+  let hits = [],
+    at = null,
+    rain = 0;
+  const s = film(
+    cv,
+    "sea",
+    (dt) => {
+      const text = $(".lead").getBoundingClientRect(),
+        t = now();
+      if (t > rain && dt) {
+        rain = t + 0.5 + Math.random() * 1.6;
+        hits.push(Math.random() * s.w, Math.random() * s.h * 0.8, 1.6, 1.4 + Math.random() * 1.6);
+      }
+      const all = hits;
+      hits = [];
+      return [dt, (text.right + 20) / s.w, at?.x ?? -999, at?.y ?? -999, ...all];
+    },
+    1000,
+    30,
+  );
+  const where = (e) => {
     const r = cv.getBoundingClientRect();
-    rip = rip.slice(-4);
-    rip.push({ x: ((e.clientX - r.left) / r.width) * W, y: ((e.clientY - r.top) / r.height) * H, t: now() });
-  });
-  let l = 0;
-  const loop = (ms) => {
-    if (!calm.matches) requestAnimationFrame(loop);
-    if (!seen || ms - l < 45) return;
-    l = ms;
-    draw(ms / 1000);
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
-  ready.then(() => {
-    draw(3);
-    requestAnimationFrame(loop);
+  top.addEventListener("pointermove", (e) => {
+    const p = where(e);
+    if (at && e.pointerType == "mouse") {
+      const far = Math.hypot(p.x - at.x, p.y - at.y);
+      if (hits.length < 40) hits.push(p.x, p.y, 2.2, Math.min(1.1, far * 0.03));
+    }
+    at = p;
+  });
+  top.addEventListener("pointerleave", () => (at = null));
+  top.addEventListener("pointerdown", (e) => {
+    const p = where(e);
+    hits.push(p.x, p.y, 2.4, 3.2);
   });
 }
 for (const b of $$(".cmd"))
@@ -204,19 +218,6 @@ for (const b of $$(".cmd"))
   };
 
 // Numbers, from the README of v0.2.0
-ready.then(() => {
-  for (const blue of [1, 0]) {
-    const c = document.createElement("canvas");
-    c.width = 240;
-    c.height = 6;
-    const x = c.getContext("2d"),
-      im = x.createImageData(240, 6);
-    if (art.draw("ink", new Uint32Array(im.data.buffer), 240, 6, 0, [blue])) {
-      x.putImageData(im, 0, 0);
-      $("#bench").style.setProperty("--ink" + blue, `url(${c.toDataURL()})`);
-    }
-  }
-});
 const BENCH = [
   [
     "program",
@@ -238,32 +239,79 @@ const BENCH = [
     (v) => v + " ms",
   ],
 ];
-on.bench = (i) => {
-  const [h, rows, f] = BENCH[i],
-    top = Math.max(...rows.map((r) => r[1])),
-    c = rows[0].length > 2;
-  $("#bench").innerHTML =
-    `<div class="rowh"><span>${h}</span><span><i>Water</i>${c ? ", C below it" : ", debug build"}</span><span></span><span>Water</span><span>${c ? "C" : ""}</span></div>` +
-    rows
-      .map(
-        (r) =>
-          `<div class="row"><span>${r[0]}</span><span class="t"><i><u style="--w:${(r[1] / top) * 100}%;background-image:var(--ink1)"></u></i>${c ? `<i><u style="--w:${(r[2] / top) * 100}%;background-image:var(--ink0)"></u></i>` : ""}</span><span>${c ? (r[1] / r[2]).toFixed(1) + "× of C" : ""}</span><span>${f(r[1])}</span><span>${c ? f(r[2]) : ""}</span></div>`,
-      )
-      .join("");
-};
+{
+  const list = $("#bench .list");
+  let bars = [],
+    at = 0;
+  // All tubes fill equally fast, so the shortest time is full first
+  const s = film(
+    $("#bench canvas"),
+    "tubes",
+    () => {
+      const come = calm.matches ? 1 : Math.max(0, now() - at) / 1.4;
+      return bars.flatMap((b) => {
+        const full = b.x + b.w * b.part;
+        return [b.x, b.x + b.w, b.y, b.r, Math.min(full, b.x + b.w * come), come < b.part ? 190 : 26, b.bone];
+      });
+    },
+    2000,
+  );
+  s.fit = () => {
+    const o = list.getBoundingClientRect();
+    bars = $$(".t i", list).map((e) => {
+      const r = e.getBoundingClientRect();
+      return { x: r.left - o.left, y: r.top - o.top + r.height / 2, w: r.width, r: r.height / 2, part: +e.dataset.part, bone: +e.dataset.bone };
+    });
+  };
+  s.first = () => (at = now());
+  on.bench = (i) => {
+    const [h, rows, f] = BENCH[i],
+      top = Math.max(...rows.map((r) => r[1])),
+      c = rows[0].length > 2,
+      tube = (v, bone) => `<i data-part="${v / top}" data-bone="${bone}"></i>`;
+    list.innerHTML =
+      `<div class="rowh"><span>${h}</span><span><i>Water</i>${c ? ", C below it" : ", debug build"}</span><span></span><span>Water</span><span>${c ? "C" : ""}</span></div>` +
+      rows
+        .map(
+          (r) =>
+            `<div class="row"><span>${r[0]}</span><span class="t">${tube(r[1], 0)}${c ? tube(r[2], 1) : ""}</span><span>${c ? (r[1] / r[2]).toFixed(1) + "× of C" : ""}</span><span>${f(r[1])}</span><span>${c ? f(r[2]) : ""}</span></div>`,
+        )
+        .join("");
+    at = now();
+    s.fit();
+    touch();
+  };
+}
 
 // Macros
 {
   const g = [1, 1, 0],
-    lv = [1, 1, 0],
-    bt = $$("#glasses button");
-  stage("#glasses", "glasses", (s, t) => {
-    let mv = false;
-    for (let i = 0; i < 3; i++) {
-      lv[i] = calm.matches ? g[i] : lv[i] + (g[i] - lv[i]) * 0.3;
-    }
-    return lv.map((v) => (v > 0.5 ? 1 : 0));
-  });
+    bt = $$("#glasses button"),
+    box = $("#glasses");
+  let under = -1,
+    moved = 0,
+    before = null;
+  const bar = film(
+    $("canvas", box),
+    "glasses",
+    (dt) => {
+      // Without motion the glasses are full at once
+      const s = [calm.matches ? 3 : dt, under, moved, ...g];
+      moved = 0;
+      return s;
+    },
+    1100,
+  );
+  box.onpointermove = (e) => {
+    const r = box.getBoundingClientRect();
+    if (before != null) moved = clamp(moved + e.clientX - before, -60, 60);
+    before = e.clientX;
+    under = Math.floor(((e.clientX - r.left) / r.width) * 3);
+  };
+  box.onpointerleave = () => {
+    under = -1;
+    before = null;
+  };
   const N = [
     ["tap", "0"],
     ["<fizz>", "3"],
@@ -283,19 +331,32 @@ on.bench = (i) => {
         g[i] ^= 1;
         b.setAttribute("aria-pressed", !!g[i]);
         show();
-        touch();
+        if (calm.matches) bar.draw(0);
       }),
   );
   show();
+  film($("#duck canvas"), "duck", () => [], 1600);
+  const TRY = [
+      "a drinks menu as HTML. <b>click a glass to add or remove it.</b>",
+      "",
+      "",
+      "a picture in the source, and the duck that this page draws from it.",
+      "",
+    ],
+    WRONG = [, "menu_b", "menu_h", , "duck_bad"];
   on.macro = (i) => {
-    const e = $("#menuerr");
-    $(".two").hidden = i > 0;
-    $("#macros .try").hidden = i > 0;
-    e.hidden = !i;
-    if (i) {
-      e.innerHTML = errhtml(ERR[i == 1 ? "menu_b" : "menu_h"]);
-      e.style.marginTop = "1.6em";
-    }
+    const e = $("#menuerr"),
+      t = $("#macros .try");
+    $("#macros .two").hidden = i != 0;
+    $("#duck").hidden = i != 3;
+    $("#macrosay").innerHTML =
+      i < 3
+        ? "<code>html!:</code> is an ordinary Water macro. it checks the tags while your program compiles, and escapes what you put in."
+        : "<code>pixels!:</code> reads a picture while your program compiles. the letters and bits in this page's pictures are made with it, too.";
+    t.innerHTML = TRY[i];
+    t.hidden = !TRY[i];
+    e.hidden = !WRONG[i];
+    if (WRONG[i]) e.innerHTML = errhtml(ERR[WRONG[i]]);
   };
 }
 function errhtml(s) {
@@ -310,7 +371,7 @@ function errhtml(s) {
   const WAY = ["ok", "missing", "empty"],
     src = $("#errsrc"),
     L = $$("#errsrc>span");
-  stage("#pipe", "pipe", () => [cur.err, prog(at, 1.7) * 1.02]).first = () => again.err();
+  film($("#pipe canvas"), "pipe", (dt) => [calm.matches ? 3 : dt, cur.err, prog(at, 1.7) * 1.02], 2000).first = () => again.err();
   on.err = (i) => {
     at = now();
     live("errs", [], [{ "name.txt": "Ada\n" }, {}, { "name.txt": "\n" }][i]).then((o) => {
@@ -318,10 +379,7 @@ function errhtml(s) {
     });
     L.forEach((l) => (l.style.opacity = ""));
     const hot = i == 1 ? "fs.read(path)?" : i == 2 ? "return Unnamed" : "Hello";
-    L.forEach((l) => {
-      const h = l.textContent.includes(hot);
-      l.style.background = h ? "linear-gradient(90deg,#2f8fe33d,#2f8fe30d)" : "";
-    });
+    L.forEach((l) => l.classList.toggle("wet", l.textContent.includes(hot)));
     touch();
   };
   again.err = () => on.err(cur.err);
@@ -355,13 +413,13 @@ function errhtml(s) {
     { a: ["41", "60"], lv: REC.tank.min, run: ["tank", "41", "60"], h: "after shrinking" },
     { a: ["41", "60"], lv: REC.tank.fix, run: ["tank_fixed", "41", "60"], h: "the same two buckets" },
   ];
-  const st = stage("#tank", "tank", (s, t) => {
+  const st = film($("#tank canvas"), "tank", () => {
     const r = RUN[cur.tank],
       n = r.lv.length,
       p = prog(at, n * 0.55) * n;
-    $$("#tank .steps [data-i]").forEach((e) => (e.style.opacity = +e.dataset.i < p - 0.4 || e.dataset.k == "a" ? 1 : 0));
+    $$("#tank .steps [data-i]").forEach((e) => (e.style.opacity = +e.dataset.i < p - 0.95 || e.dataset.k == "a" ? 1 : 0));
     return [p, 100, 128, ...r.lv.map(Number)];
-  });
+  }, 2000);
   on.tank = async (i) => {
     const [prog0, ...args] = RUN[i].run,
       o = await live(prog0, args);
@@ -395,8 +453,8 @@ function errhtml(s) {
     S = $$(".dev small"),
     svg = $(".wire>svg"),
     src = $("#savesrc");
-  stage("#clock", "clock", () => [+(cur.cap > 0)]);
-  stage("#disk", "disk", () => [cur.cap]);
+  film($("#clock"), "clock", () => [+(cur.cap > 0)], 800);
+  film($("#disk"), "disk", () => [cur.cap], 800);
   const wires = () => {
     const o = svg.getBoundingClientRect(),
       L = $$("span", src).filter((l) => /clock\.now|fs\.write/.test(l.textContent));
@@ -436,49 +494,20 @@ function errhtml(s) {
 // The liquid. liquid.water moves and draws it; this part says how much time went by and where the pointer is
 {
   const cv = $("#liquid"),
-    cx = cv.getContext("2d"),
     many = innerWidth < 640 ? 1024 : 2048,
     hand = { x: 448, y: 208, dx: 0, dy: 0, since: 0, splash: 0 };
-  let img,
-    px,
-    seen = false,
-    fine = 1, // less than 1 on computers that are too slow for every pixel
-    cost = 0,
-    last = 0;
   $("#parts").textContent = many.toLocaleString("en");
-  const size = () => {
-    const r = cv.getBoundingClientRect(),
-      z = Math.min(devicePixelRatio, 2, 1600 / r.width) * fine;
-    cv.width = Math.max(16, Math.round(r.width * z));
-    cv.height = Math.max(8, Math.round(r.height * z));
-    img = cx.createImageData(cv.width, cv.height);
-    px = new Uint32Array(img.data.buffer);
-  };
-  const draw = (dt) => {
-    const pull = hand.since && now() - hand.since > 0.2 ? 1 : 0;
-    if (art.draw("liquid", px, cv.width, cv.height, 0, [many, dt, hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash])) cx.putImageData(img, 0, 0);
-    hand.dx = hand.dy = hand.splash = 0;
-  };
-  const loop = (ms) => {
-    if (!seen || calm.matches) return;
-    requestAnimationFrame(loop);
-    if (ms - last < 14) return;
-    const passed = clamp(ms - last, 0, 100),
-      a = performance.now();
-    last = ms;
-    draw(Math.min(0.7, passed * 0.033));
-    cost = mix(cost, performance.now() - a, 0.05);
-    if (cost > 11 && fine > 0.4) {
-      fine *= 0.8;
-      cost = 0;
-      size();
-    }
-  };
-  const show = () => {
-    if (!seen) return;
-    draw(0);
-    requestAnimationFrame(loop);
-  };
+  film(
+    cv,
+    "liquid",
+    (dt) => {
+      const pull = hand.since && now() - hand.since > 0.2 ? 1 : 0,
+        s = [many, Math.min(0.7, dt * 33), hand.x, hand.y, hand.dx, hand.dy, pull, hand.splash];
+      hand.dx = hand.dy = hand.splash = 0;
+      return s;
+    },
+    1600,
+  );
   const at = (e) => {
     const r = cv.getBoundingClientRect(),
       x = ((e.clientX - r.left) / r.width) * 896,
@@ -514,19 +543,6 @@ function errhtml(s) {
     e.preventDefault();
   };
   cv.onkeyup = free;
-  size();
-  ready.then(() => {
-    new ResizeObserver(() => {
-      size();
-      if (seen) draw(0);
-    }).observe(cv);
-    new IntersectionObserver((e) => {
-      const was = seen;
-      seen = e[0].isIntersecting;
-      if (!was) show();
-    }).observe(cv);
-    calm.addEventListener("change", show);
-  });
 }
 
 // Arena
@@ -536,7 +552,8 @@ function errhtml(s) {
     at = now(),
     letters = [];
   const box = $("#bub");
-  let st;
+  let st,
+    hand = null;
   const lay = () => {
     $$("i", box).forEach((e) => e.remove());
     letters = [];
@@ -574,21 +591,45 @@ function errhtml(s) {
       });
     });
   };
-  st = stage("#bub", "bubbles", (s, t) => {
-    const esc = cur.arena == 1,
-      a = calm.matches ? 1.5 : now() - at,
-      T = 2.6;
-    return letters.flatMap((l) => {
-      const up = clamp((a - l.n * 0.035) / 0.5),
-        y = l.y + (1 - step(0, 1, up)) * 70 + Math.sin(t * 1.6 + l.n) * 2.4,
-        pop = esc || calm.matches ? 0 : clamp((a - T - 0.25 * ((l.n * 0.618) % 1)) / 0.45);
-      l.e.style.left = l.x + "px";
-      l.e.style.top = y + "px";
-      l.e.style.opacity = pop > 0 || up <= 0 ? 0 : up;
-      return [l.x / 2, y / 2, up <= 0 ? 0 : l.r / 2, pop];
-    });
-  });
-  st.fit = lay;
+  // The pointer pushes bubbles away, and they come back
+  box.onpointermove = (e) => {
+    const r = box.getBoundingClientRect();
+    hand = { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+  box.onpointerleave = () => (hand = null);
+  st = film(
+    $("canvas", box),
+    "bubbles",
+    () => {
+      const esc = cur.arena == 1,
+        a = calm.matches ? 1.5 : now() - at,
+        t = calm.matches ? 2 : now(),
+        T = 3.4;
+      // Then it starts again
+      if (a > T + 2.2 && !esc) at = now();
+      return [
+        ...letters.flatMap((l) => {
+          const up = clamp((a - l.n * 0.035) / 0.5),
+            pop = esc || calm.matches ? 0 : clamp((a - T - 0.25 * ((l.n * 0.618) % 1)) / 0.6),
+            dx = l.x - (hand?.x ?? 1e4),
+            dy = l.y - (hand?.y ?? 1e4),
+            far = Math.hypot(dx, dy) || 1,
+            push = Math.max(0, 1 - far / 95) * 34;
+          l.px = mix(l.px ?? 0, (dx / far) * push, 0.12);
+          l.py = mix(l.py ?? 0, (dy / far) * push, 0.12);
+          const x = l.x + l.px + Math.sin(t * 0.9 + l.n * 2.1) * 1.6,
+            y = l.y + l.py + (1 - step(0, 1, up)) * 70 + Math.sin(t * 1.6 + l.n) * 2.8;
+          l.e.style.left = x + "px";
+          l.e.style.top = y + "px";
+          l.e.style.opacity = pop > 0 || up <= 0 ? 0 : up;
+          return up <= 0 ? [] : [x, y, l.r, pop];
+        }),
+      ];
+    },
+    1800,
+  );
+  st.first = () => (at = now());
+  new ResizeObserver(lay).observe(box);
   lay();
   on.arena = async (i) => {
     at = now();
@@ -620,12 +661,12 @@ function errhtml(s) {
     MAX = 1700,
     box = $("#lanes"),
     G = () => (box.clientWidth < 560 ? [74, 84] : [100, 150]);
-  const st = stage("#lanes", "lanes", (s, t) => {
+  const st = film($("#lanes canvas"), "lanes", () => {
     const [a, b] = G(),
       ms = calm.matches ? MAX : Math.min(MAX, (now() - at) * 1000 * 0.8);
     $$("#lanes [data-ms]").forEach((e) => (e.style.opacity = ms >= +e.dataset.ms ? 1 : 0));
-    return [a / 2, s.w - b / 2, ms / MAX, cur.task ? 0 : 2, ...E.map((e) => e / MAX)];
-  });
+    return [a, st.w - b, ms / MAX, ...E.map((e) => e / MAX)];
+  }, 2000);
   const lay = () => {
     const [a, b] = G(),
       W = box.clientWidth,
@@ -665,6 +706,7 @@ function errhtml(s) {
     c = 10,
     x0 = 4,
     drag = null,
+    found = [],
     bs;
   for (const [i, ch] of [...T].entries()) {
     const e = document.createElement("span");
@@ -674,7 +716,7 @@ function errhtml(s) {
     box.append(e);
   }
   bs = $$(".by", box);
-  const st = stage("#tape", "tape", (s, t) => {
+  const st = film($("#tape canvas"), "tape", () => {
     if (auto != null) {
       const p = calm.matches ? 1 : clamp((now() - auto) / 3.4),
         k = Math.min(3, (p * 4) | 0);
@@ -682,8 +724,8 @@ function errhtml(s) {
       if (p >= 1) auto = null;
       place();
     }
-    return [c / 2, n, x0 / 2, pos];
-  });
+    return [c, n, x0, pos, ...found];
+  }, 2000);
   const place = () => {
     const trap = pos + 16 > n,
       W = box.clientWidth;
@@ -693,7 +735,12 @@ function errhtml(s) {
     box.classList.toggle("trap", trap);
     win.style.transform = `translateX(${x0 + pos * c}px)`;
     $("span", win).style.cssText = pos > 30 ? "left:auto;right:0" : "";
-    bs.forEach((e, i) => e.classList.toggle("hit", T[i] == byte && (auto == null || i < pos + 16)));
+    found = [];
+    bs.forEach((e, i) => {
+      const hit = T[i] == byte && (auto == null || i < pos + 16);
+      if (hit) found.push(i);
+      e.classList.toggle("hit", hit);
+    });
     box.setAttribute("aria-valuenow", pos);
     box.setAttribute("aria-valuetext", `bytes ${pos} to ${pos + 15}` + (trap ? ", past the end" : ""));
   };
@@ -777,14 +824,13 @@ function errhtml(s) {
 }
 
 for (const l of $$("[data-tabs]")) l.pick(0);
-requestAnimationFrame(frame);
 
 // Who really lifts the bytes. It starts when it is seen, and again every 13 seconds
 {
   const pun = $("#pun");
   let from = 0;
-  const s = stage(
-    "#lift",
+  const s = film(
+    $("#lift canvas"),
     "lift",
     () => {
       const t = calm.matches ? 9 : (now() - from) % 13,
@@ -793,10 +839,34 @@ requestAnimationFrame(frame);
       if (t > 7) pun.classList.remove("wait");
       return [mix(1.5, 1, shown), shown, 1 - step(6.2, 6.8, t) * back, (step(4.8, 5.1, t) - 2 * step(6.9, 7.2, t)) * back + step(12.2, 12.9, t), t > 7.2 && t < 12.2 ? 1 : 0];
     },
-    innerWidth < 640 ? 1 : 2,
+    1600,
   );
   s.first = () => {
     from = now();
     if (!calm.matches) pun.classList.add("wait");
   };
 }
+
+// The marked words lie under water. It is drawn once, as pictures below each other that the browser plays, and the same for a ring
+ready.then(() => {
+  const strip = (pic, w, h, count, name) => {
+    const cv = document.createElement("canvas"),
+      cx = cv.getContext("2d"),
+      im = cx.createImageData((cv.width = w * 2), (cv.height = h * 2 * count));
+    if (!art.draw(pic, new Uint32Array(im.data.buffer), cv.width, cv.height, w, 0, [count])) return;
+    cx.putImageData(im, 0, 0);
+    cv.toBlob((b) => document.documentElement.style.setProperty(name, `url(${URL.createObjectURL(b)})`));
+  };
+  strip("ripple", 320, 28, 48, "--ripple");
+  strip("ring", 88, 88, 20, "--ring");
+});
+document.addEventListener("pointerover", (e) => {
+  const m = e.target.closest?.(".stamp,mark,#key");
+  if (!m || calm.matches || m.contains(e.relatedTarget)) return;
+  const r = m.getBoundingClientRect();
+  m.style.setProperty("--x", e.clientX - r.left + "px");
+  m.style.setProperty("--y", e.clientY - r.top + "px");
+  m.classList.remove("hit");
+  m.offsetWidth;
+  m.classList.add("hit");
+});

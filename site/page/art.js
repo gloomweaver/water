@@ -6,7 +6,7 @@ const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v),
     return v * v * (3 - 2 * v);
   };
 const compile = async (s) => WebAssembly.compile(Uint8Array.from(atob(s), (c) => c.charCodeAt(0)));
-const PIC = { sea: 0, glasses: 1, pipe: 2, tank: 3, clock: 4, disk: 5, liquid: 6, bubbles: 7, lanes: 8, tape: 9, ink: 10, lift: 11 };
+const PIC = Object.fromEntries("sea liquid glasses pipe tubes tank lanes clock disk bubbles tape lift duck ripple ring".split(" ").map((n, i) => [n, i]));
 const art = {
   ex: null,
   ask: null,
@@ -47,10 +47,10 @@ const art = {
       go();
     };
   },
-  // Draws a picture of w by h dots at the time t into `to`, a list of w*h colors
-  draw(name, to, w, h, t, s) {
+  // Draws a picture of w by h pixels, for a place that is `wide` on the page, at the time t into `to`, a list of w*h colors
+  draw(name, to, w, h, wide, t, s) {
     if (!art.run) return false;
-    art.ask = [PIC[name], w, h, t, s.length, ...s];
+    art.ask = [PIC[name], w, h, wide, t, s.length, ...s];
     art.to = to;
     try {
       art.run();

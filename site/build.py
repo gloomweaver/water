@@ -9,7 +9,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / "target/site"
 GITHUB = "https://github.com/gloomweaver/water"
-ADDRESS = os.environ.get("ADDRESS", "")  # where the page is, such as https://example.org: some sites need it to find the picture for a link
+ADDRESS = "https://water-lang.org"  # some sites need it to find the picture for a link
 ABOUT = "Water is a small programming language that compiles to native programs, without a garbage collector and without lifetimes to write down."
 LIVE = "menu search longest tank tank_fixed errs cap".split()  # the programs that run in the page
 TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
@@ -129,6 +129,7 @@ def messages():
     return {
         "menu_b": compiler("check", "menu_b", "menu"),
         "menu_h": compiler("check", "menu_h", "menu"),
+        "duck_bad": compiler("check", "duck_bad", "duck"),
         "arena_bad": compiler("check", "arena_bad", "words"),
         "tool0": compiler("run", "hello"),
         "tool1": compiler("check", "hello_bad", "hello"),
@@ -194,8 +195,8 @@ def page(rec, err, programs):
     ])
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Water language</title>
-<meta name="description" content="{ABOUT}">
-<meta property="og:type" content="website"><meta property="og:title" content="Water language"><meta property="og:description" content="{ABOUT}">
+<meta name="description" content="{ABOUT}"><link rel="canonical" href="{ADDRESS}/">
+<meta property="og:type" content="website"><meta property="og:url" content="{ADDRESS}/"><meta property="og:title" content="Water language"><meta property="og:description" content="{ABOUT}">
 <meta property="og:image" content="{ADDRESS}/preview.jpg">
 <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="{ICON}">
@@ -222,7 +223,8 @@ OUT.mkdir(parents=True, exist_ok=True)
 PROGRAMS = OUT / "programs"  # with the library for HTML from the examples next to them
 shutil.copytree(HERE / "programs", PROGRAMS, dirs_exist_ok=True)
 shutil.copy(ROOT / "examples/html.water", PROGRAMS)
-shutil.copy(HERE / "page/liquid.water", PROGRAMS)
+for name in ["liquid", "pixels", "duck"]:
+    shutil.copy(HERE / f"page/{name}.water", PROGRAMS)
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
     asyncify = ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]

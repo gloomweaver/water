@@ -1,0 +1,77 @@
+# A strip of bytes under a lens of water that is sixteen of them wide.
+import ink
+import numbers
+
+@numbers
+struct Tape:
+  # How wide a byte is, how many there are, where they start, and which one is the first under the lens
+  byte: F64
+  count: Int
+  start: F64
+  at: F64
+  # The bytes that were found
+  found: [F64]
+
+  fn paint(self, s: inout ink.Sheet):
+    let z = s.z
+    let t = s.t
+    let c = self.byte
+    let y0 = s.h * 0.52
+    let end = self.start + F64(self.count) * c
+    let over = self.at + 16.0 > F64(self.count)
+    let half = s.h * 0.15
+    s.dust!()
+    # The strip is glass
+    for j in Int((y0 - half) * z)..Int((y0 + half) * z) + 1:
+      let v = ((F64(j) + 0.5) / z - y0) / half
+      let light = ink.glass_light(v)
+      for i in max(0, Int(self.start * z))..min(s.wide, Int(end * z)):
+        let along = ink.wrap((F64(i) + 0.5) / z - self.start, c)
+        s.glass!(i, j, light, 0.75)
+        if ink.abs(v) > 0.68 and along < 1.2:
+          s.dot!(i, j, ink.WHITE, 0.5)
+    let tall = s.h * 0.29
+    let a = self.start + self.at * c - 5.0
+    let b = a + 16.0 * c + 10.0
+    let r = min(30.0, tall)
+    for j in max(0, Int((y0 - tall - 6.0) * z))..min(s.tall, Int((y0 + tall + 6.0) * z)):
+      let y = (F64(j) + 0.5) / z
+      for i in max(0, Int((a - 6.0) * z))..min(s.wide, Int((b + 6.0) * z)):
+        let x = (F64(i) + 0.5) / z
+        # What is behind the end cannot be read, so the water there is wild
+        let wild = if over then ink.smooth(end - 14.0, end + 4.0, x) else 0.0
+        let wobble = (0.9 + 3.4 * wild) * ink.wave(x * 0.075 + t * 2.1 + wild * t * 4.0) + 0.7 * ink.wave(x * 0.031 - t * 1.4)
+        let d = 0.0 - ink.box(x, y, (a + b) * 0.5, y0, (b - a) * 0.5, tall + wobble, r)
+        if d > 0.0:
+          let edge = ink.smooth(17.0, 0.0, d)
+          # The rim looks away from the middle, and corners look both ways
+          let u = max(0.0, max(a + r - x, x - b + r)) / r * (if x < (a + b) * 0.5 then -1.0 else 1.0)
+          let v = (y - y0) / tall
+          let far = ink.sqrt(u * u + v * v) + 0.001
+          let swirl = ink.wave(x * 0.05 + 1.3 * ink.wave(y * 0.05 + t * 0.8) - t * 1.2)
+          let nx = u / far * edge * 0.97 + 0.16 * swirl
+          let ny = v / far * edge * 0.97 + 0.1 * swirl
+          let inside = ink.hold(d * z * 0.7, 0.0, 1.0)
+          if edge > 0.02 or wild > 0.0:
+            s.face!(i, j, nx, ny, inside * max(ink.smooth(0.0, 0.35, edge), wild), false)
+          # The middle stays clear, so that the letters can be read
+          let ray = 1.0 - ink.abs(ink.wave(x * 0.034 + y * 0.03 + 1.3 * ink.wave(y * 0.05 - t * 0.7) + t * 0.5))
+          s.ink!(i, j, ink.BLUE, 0.34 + 0.24 * ray * ray * ray, inside * (1.0 - ink.smooth(0.0, 0.35, edge)) * (1.0 - wild) * 0.8)
+    # A drop on each byte that was found
+    for n in self.found:
+      let x0 = self.start + (n + 0.5) * c
+      let w = max(5.0, c * 0.5)
+      let high = half * 0.78
+      for j in Int((y0 - high) * z)..Int((y0 + high) * z) + 1:
+        for i in max(0, Int((x0 - w) * z))..min(s.wide, Int((x0 + w) * z) + 1):
+          let u = ((F64(i) + 0.5) / z - x0) / w
+          let y = (F64(j) + 0.5) / z - y0
+          let v = max(0.0, ink.abs(y) - high + w) / w * (if y < 0.0 then -1.0 else 1.0)
+          let d2 = u * u + v * v
+          if d2 < 1.0:
+            s.dot!(i, j, 11813120, ink.hold((1.0 - d2) * w * z * 0.6, 0.0, 1.0))
+            s.face!(i, j, u * 0.97, v * 0.97 + 0.12 * ink.wave(y * 0.1 + t * 1.6 + n), ink.hold((1.0 - d2) * w * z * 0.6, 0.0, 1.0) * ink.smooth(0.25, 0.9, d2), false)
+    # Behind the last byte is a wall
+    s.rod!(end + 2.0, s.h * 0.12, end + 9.0, s.h * 0.86, true, not over)
+    if over:
+      s.splash!(end + 8.0, y0 - tall * 0.8, 44.0, 26.0, 16, 1.0)

@@ -1,0 +1,54 @@
+# Soap bubbles in a room with a dashed wall. A bubble that bursts leaves a ring of drops.
+import ink
+import numbers
+
+@numbers
+struct Foam:
+  # x, y, radius and how far it has burst, for each bubble
+  all: [F64]
+
+  fn paint(self, s: inout ink.Sheet):
+    let z = s.z
+    for j in 0..s.tall:
+      let y = (F64(j) + 0.5) / z
+      let level = min(y - 6.0, s.h - 6.0 - y)
+      var i = 0
+      while i < s.wide:
+        let x = (F64(i) + 0.5) / z
+        let side = min(x - 6.0, s.w - 6.0 - x)
+        let d = min(side, level)
+        if ink.abs(d) < 2.0 and ink.wave((x + y - s.t * 9.0) * 0.31) > -0.35:
+          s.ink!(i, j, ink.BLUE, 1.1, ink.hold((2.0 - ink.abs(d)) * z, 0.0, 1.0))
+        # Nothing is between the walls, so most of a row can be skipped
+        if d >= 2.0 and x < s.w * 0.5 and level >= 2.0:
+          i = Int((s.w - 10.0) * z)
+        i += 1
+    for n in 0..self.all.len() / 4:
+      let o = n * 4
+      bubble(&s, n, self.all[o], self.all[o + 1], self.all[o + 2], self.all[o + 3])
+
+fn bubble(s: inout ink.Sheet, n: Int, x: F64, y: F64, r: F64, burst: F64):
+  return if burst >= 1.0
+  let z = s.z
+  let t = s.t
+  let phase = F64(n) * 1.7
+  if burst > 0.0:
+    for k in 0..18:
+      let angle = (F64(k) + ink.hash(k, n)) * 0.349066
+      let far = r * (0.95 + (0.3 + 0.9 * ink.hash(n, k)) * burst * (2.0 - burst))
+      s.ball!(x + far * ink.wave(angle), y + far * ink.wave(angle + 1.5707963) + 32.0 * burst * burst, (1.4 + 2.4 * ink.hash(k, n + 5)) * (1.0 - burst * 0.6), 1.0 - burst * burst, false)
+    return
+  let wide_by = 1.0 + 0.045 * ink.wave(t * 2.6 + phase)
+  let high_by = 2.0 - wide_by
+  for j in max(0, Int((y - r * 1.05) * z))..min(s.tall, Int((y + r * 1.05) * z) + 1):
+    for i in max(0, Int((x - r * 1.05) * z))..min(s.wide, Int((x + r * 1.05) * z) + 1):
+      let u = ((F64(i) + 0.5) / z - x) / (r * wide_by)
+      let v = ((F64(j) + 0.5) / z - y) / (r * high_by)
+      let d2 = u * u + v * v
+      if d2 < 1.0:
+        let d = ink.sqrt(d2)
+        # The skin can only be seen where we look along it, and waves run over it
+        let run = ink.wave(v * 3.4 + u * 1.6 + 1.3 * ink.wave(u * 3.0 - t * 0.7 + phase) + t * 0.5 + phase)
+        let lit = s.sheen[ink.look(u + 0.1 * run, v + 0.1 * run)]
+        let skin = ink.smooth(0.45, 0.97, d)
+        s.ink!(i, j, lit.color, lit.ink * (0.26 + 0.82 * skin) + 0.1 * run * skin, ink.hold((1.0 - d) * r * z, 0.0, 1.0))
