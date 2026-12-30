@@ -1,7 +1,6 @@
 # `water fmt`: indentation, spaces and blank lines. It never joins or splits lines, because the tree does not say where a macro's
 # author wants them.
 import reader
-import text
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -31,18 +30,84 @@ struct Frame:
   indent: Int = 0
   col: Int = 0  # of a block in the source
   begun: Bool = false  # whether a group has a token already
+  align: Str = ""  # of a block
+  marks: [Mark] = []  # where the first of these tokens is in each line of the block
+# A place in the output that moves right to stand below others. A new `run` begins after a line without the token.
+struct Mark:
+  at: Int
+  col: Int
+  run: Int
 struct Comment:
   pos: Pos
   text: Str
   blocks: [Frame]  # those around it
 
-fn format(source: Str) -> Str | Error:
+# How `water fmt` treats the blocks of a macro: `@fmt(raw)` only moves them, and `@fmt(align: "->")` puts these tokens below each
+# other.
+struct Rule:
+  raw: Bool = false
+  align: Str = ""
+type Rules = Map<Str, Rule>
+
+# What the arguments of `@fmt` say, or None if they are wrong
+fn rule(args: [reader.Node]) -> Rule | None:
+  if args.len() != 1:
+    return None
+  let ks = args[0].kids
+  if ks.len() == 1 and ks[0].text == "raw":
+    return Rule(raw: true)
+  if ks.len() == 3 and ks[0].text == "align" and ks[1].is_op(":") and ks[2].kind == reader.STR and ks[2].text.len() > 2:
+    return Rule(align: reader.unescape(ks[2].text))
+  None
+# Whether the attribute at `i` is for the formatter, which is so if a macro follows.
+fn is_rule(gs: [reader.Node], i: Int) -> Bool:
+  var k = i + 1
+  while k < gs.len() and gs[k].kids[0].is_op("@"):
+    k += 1
+  let ks = gs[i].kids
+  ks.len() > 1 and ks[1].text == "fmt" and k < gs.len() and gs[k].kids[0].kind == reader.ID and gs[k].kids[0].text == "macro"
+# The rules for the macros that a module defines
+fn rules(gs: [reader.Node], into: inout Rules):
+  var found = Rule()
+  for i in 0..gs.len():
+    let ks = gs[i].kids
+    if ks[0].is_op("@"):
+      if ks.len() == 3 and is_rule(gs, i):
+        found = rule(ks[2].kids).value_or(found)
+      continue
+    if (found.raw or found.align != "") and ks.len() > 1:
+      into.set!(ks[1].text, found)
+    found = Rule()
+# The rule for each block of a macro, by the position of its `:`
+fn blocks(n: reader.Node, all: Rules, into: inout Rules):
+  let calls = n.kind == reader.GROUP and n.kids.len() > 1 and n.kids[0].text != "macro" and n.kids[0].text != "fn"
+  if calls and n.kids[n.kids.len() - 1].kind == reader.BLOCK:
+    let last = n.kids.len() - 1
+    let head = n.kids[0]
+    var name = head.text
+    if head.kind != reader.ID or not all.has(name):
+      # As a value, the macro stands right before its arguments and its block.
+      let at = last - if n.kids[last - 1].kind == reader.PARENS then 2 else 1
+      name = if at > 0 and n.kids[at].kind == reader.ID and not n.kids[at - 1].is_op(".") then n.kids[at].text else ""
+    match all.get(name):
+      r: Rule -> into.set!(place(n.kids[last].pos.line, n.kids[last].pos.col), r)
+      None -> ()
+  for k in n.kids:
+    blocks(k, all, &into)
+
+# `rules` are those of the macros from other modules.
+fn format(source: Str, others: Rules) -> Str | Error:
   let src = new_calls(source)?
   let was = reader.read_events(src, 0)?
+  var all = others
+  rules(was.top.kids, &all)
   var o = Out()
+  if all.len() > 0:
+    blocks(was.top, all, &o.rules)
+    o.lines = src.split("\n")
   for e in was.log:
-    &o.event(e.pos, e.event)
-  &o.flush(false, 1, 0, false)
+    o.event!(e.pos, e.event)
+  o.flush!(false, 1, 0, false)
   if o.text != "":
     o.text += "\n"
   # The formatter must never change what a program means.
@@ -87,8 +152,8 @@ fn old_calls(n: reader.Node, edits: inout Map<Str, Str>):
     if k.is_op("&") and is_prefix(n.kids, i):
       let end = chain_end(n.kids, i + 1)
       if end >= i + 4 and n.kids[end - 1].kind == reader.PARENS and n.kids[end - 2].kind == reader.ID and n.kids[end - 3].is_op("."):
-        &edits.set(place(k.pos.line, k.pos.col), "&")
-        &edits.set(place(n.kids[end - 1].pos.line, n.kids[end - 1].pos.col), "!")
+        edits.set!(place(k.pos.line, k.pos.col), "&")
+        edits.set!(place(n.kids[end - 1].pos.line, n.kids[end - 1].pos.col), "!")
     old_calls(k, &edits)
 fn is_prefix(ns: [reader.Node], i: Int) -> Bool:
   if i == 0:
@@ -120,7 +185,7 @@ fn comments(r: reader.Reading) -> [Str]:
   var out: [Str] = []
   for e in r.log:
     match e.event:
-      c: reader.Comment -> &out.push(trim_end(c.text))
+      c: reader.Comment -> out.push!(trim_end(c.text))
       _ -> ()
   out
 fn trim_end(s: Str) -> Str:
@@ -137,6 +202,14 @@ struct Out:
   dot: Bool = false  # whether the last token was `.`
   op: Str = ""  # the last token, if it was an operator
   comments: [Comment] = []
+  rules: Rules = Map<Str, Rule>()
+  lines: [Str] = []  # of the source, if there are rules
+  rule: Rule = Rule()  # for the next block
+  # While `skips` is not 0, a block that only moves is open: how many blocks are, the line of the first `:` and the last line.
+  skips: Int = 0
+  colon: Int = 0
+  end: Int = 0
+  width: Int = 0  # of the last line up to its last token, or 0 for all of it
 
   fn around(self, k: Int) -> Frame:
     let n = self.stack.len() - k
@@ -145,15 +218,25 @@ struct Out:
     self.stack[n]
 
   fn event(self: inout Self, pos: Pos, e: reader.Event):
+    if self.skips > 0:
+      return self.skip!(pos, e)
     match e:
       b: reader.BlockStart:
         let f = self.around(1)
-        &self.stack.push(Frame(kind: BLOCK, col: b.col, indent: reader.either(f.kind == GROUP, f.indent + 2, 0)))
-      m: reader.Mark -> &self.mark(pos, m.what)
+        let rule = replace(&self.rule, Rule())
+        self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + 2 else 0, align: rule.align))
+        if rule.raw:
+          self.skips = 1
+          self.colon = self.line
+          self.end = self.line
+          # Comments before the first line of the block are among the lines that move.
+          let line = self.line
+          self.comments = self.comments.filter(c => c.pos.line <= line)
+      m: reader.Mark -> self.mark!(pos, m.what)
       p: reader.Piece:
         if p.first:
           let it = not p.tight and self.last != TIGHT
-          &self.inner(pos, it)
+          self.inner!(pos, it)
         self.text += p.text
         self.last = reader.either(p.last, TEXT, TIGHT)
       l: reader.RawLine:
@@ -171,56 +254,130 @@ struct Out:
         let blocks = self.stack.filter(fn(f: Frame) -> Bool:
           f.kind == BLOCK
         )
-        &self.comments.push(Comment(pos: pos, text: c, blocks: blocks))
+        self.comments.push!(Comment(pos: pos, text: c, blocks: blocks))
       c: reader.Close:
-        let f = (&self.stack.pop()).expect("an open bracket")
-        &self.token(pos, true, f.indent, false)
+        let f = (self.stack.pop!()).expect("an open bracket")
+        self.token!(pos, true, f.indent, false)
         # `- >` must not become an arrow.
         if c.kind == reader.ANGLES and self.text.ends_with("-"):
           self.text += " "
-        self.text += bracket(c.kind, ")]}>")
+        self.text += bracket(c.kind, ")]}}>")
         self.last = CLOSER
       o: reader.Open:
-        let t = bracket(o.kind, "([{<")
+        let t = bracket(o.kind, "([{{<")
         let space = match self.last:
           NAME | CLOSER | TIGHT | NUM_DOT -> false
           TEXT -> t != "[" and t != "<"
           _ -> t != "<"
-        &self.inner(pos, space)
+        self.inner!(pos, space)
         self.text += t
         let indent2 = self.indent
-        &self.stack.push(Frame(kind: BRACKET, indent: indent2))
+        self.stack.push!(Frame(kind: BRACKET, indent: indent2))
         self.last = TIGHT
         self.opener = true
-      a: reader.Atom -> &self.atom(pos, a)
+      a: reader.Atom -> self.atom!(pos, a)
+
+  # Inside a block that only moves
+  fn skip(self: inout Self, pos: Pos, e: reader.Event):
+    if pos.line >= self.end:
+      self.end = pos.line
+      self.width = match e:
+        reader.Close -> pos.col
+        a: reader.Atom -> pos.col + width(a.text) - 1
+        p: reader.Piece if p.last -> pos.col + width(p.text) - 1
+        reader.Piece | reader.RawLine | reader.Comment -> 0
+        _ -> self.width
+    match e:
+      reader.BlockStart:
+        self.skips += 1
+      m: reader.Mark:
+        if m.what == "end block":
+          self.skips -= 1
+      _ -> ()
+    if self.skips > 0:
+      return ()
+    let f = self.stack.pop!().expect("an open block")
+    if self.width > 0:
+      self.lines[self.end - 1] = first_chars(self.lines[self.end - 1], self.width)
+    for line in self.lines[self.colon..self.end]:
+      var from = 0
+      while from < line.len() and line[from] == 32:
+        from += 1
+      self.text += "\n"
+      if from < line.len():
+        self.text += " ".repeat(f.indent + max(from - f.col + 1, 0)) + line[from..line.len()]
+    self.line = self.end
+    self.last = CLOSER
+    self.opener = false
+
+  # Adds spaces, so that all marks of a run are in one column.
+  fn line_up(self: inout Self, marks: [Mark]):
+    var i = marks.len()
+    while i > 0:
+      let run = marks[i - 1].run
+      let same = marks.filter(m => m.run == run)
+      let col = same.map(m => m.col).fold(0, (a, b) => max(a, b))
+      for k in 1..same.len() + 1:
+        let m = same[same.len() - k]
+        self.text = self.text[0..m.at] + " ".repeat(col - m.col) + self.text[m.at..self.text.len()]
+      i -= same.len()
+  # Remembers a token that a rule lines up. It has just been written.
+  fn note(self: inout Self, t: Str):
+    let n = self.stack.len()
+    if n < 2 or self.stack[n - 2].align != t or self.stack[n - 1].kind != GROUP:
+      return ()
+    let at = self.text.len() - t.len()
+    var start = at
+    while start > 0 and self.text[start - 1] != 10:
+      start -= 1
+    let col = width(self.text[start..at])
+    let marks = self.stack[n - 2].marks
+    var run = 0
+    if marks.len() > 0:
+      let last = marks[marks.len() - 1]
+      let between = self.text[last.at..at].split("\n").len() - 1
+      if between == 0:
+        # The second one in a line
+        return ()
+      run = if between == 1 then last.run else last.run + 1
+    self.stack[n - 2].marks.push!(Mark(at: at, col: col, run: run))
 
   fn mark(self: inout Self, pos: Pos, what: Str):
     match what:
-      "group" -> &self.stack.push(Frame(kind: GROUP))
+      "group" -> self.stack.push!(Frame(kind: GROUP))
       ",":
         let f = self.around(1)
-        &self.token(pos, false, f.indent, false)
+        self.token!(pos, false, f.indent, false)
         self.text += ","
         self.last = LOOSE
       ":" | "!:":
-        &self.inner(pos, false)
+        # `! :` must not become `!:`.
+        let apart = what == ":" and self.op == "!"
+        self.inner!(pos, apart)
         self.text += what
         self.last = LOOSE
         self.opener = true
-      "end group" | "end block" -> &self.stack.pop()
+        if self.lines.len() > 0:
+          self.rule = self.rules.get(place(pos.line, pos.col)).value_or(Rule())
+      "end group":
+        self.stack.pop!()
+      "end block":
+        let f = self.stack.pop!().expect("an open block")
+        self.line_up!(f.marks)
       _ -> ()
 
   fn atom(self: inout Self, pos: Pos, a: reader.Atom):
     let t = a.text
     if a.kind == reader.OP:
-      return &self.operator(pos, t)
+      return self.operator!(pos, t)
     let member = self.dot
     let space = match self.last:
       TIGHT -> false
       NUM_DOT -> a.kind == reader.NUM
       _ -> true
-    &self.inner(pos, space)
+    self.inner!(pos, space)
     self.text += t
+    self.note!(t)
     self.last = match a.kind:
       reader.ID -> reader.either(not member and takes_operand(t), LOOSE, NAME)
       reader.NUM -> NUMBER
@@ -236,8 +393,9 @@ struct Out:
     let tight = t == "." or t == "?" or t == ":" or operand and (t == "!" or t == ".." or t == "..=")
     # `.. =` must not become `..=`.
     let joins = self.op != "" and reader.operator(self.op + t, 0) > self.op.len()
-    &self.inner(pos, joins or before != TIGHT and before != NUM_DOT and not tight)
+    self.inner!(pos, joins or before != TIGHT and before != NUM_DOT and not tight)
     self.text += t
+    self.note!(t)
     if t == "." and operand and before == NUMBER:
       self.last = NUM_DOT
     else if prefix or t == "." or t == ".." or t == "..=":
@@ -255,14 +413,14 @@ struct Out:
     var indent = f.indent + 4
     if not f.begun:
       indent = around.indent + reader.either(around.kind == BRACKET, 2, 0)
-    &self.token(pos, false, indent, space)
+    self.token!(pos, false, indent, space)
     if not f.begun:
       self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true)
   fn token(self: inout Self, pos: Pos, closer: Bool, indent: Int, space: Bool):
     if pos.line > self.line:
-      &self.flush(true, pos.col, indent, closer)
+      self.flush!(true, pos.col, indent, closer)
       self.indent = indent
-      &self.new_line(pos.line, indent, closer)
+      self.new_line!(pos.line, indent, closer)
     else if space:
       self.text += " "
     self.line = pos.line
@@ -290,8 +448,20 @@ struct Out:
       for b in c.blocks[min(open, c.blocks.len())..c.blocks.len()]:
         if b.col <= c.pos.col and b.col > col:
           to = b.indent
-      &self.new_line(c.pos.line, to, false)
+      self.new_line!(c.pos.line, to, false)
       self.text += c.text
+
+# In characters: the first byte of each one counts.
+fn width(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    n += Int(Int(s[i]) & 0xc0 != 0x80)
+  n
+fn first_chars(s: Str, n: Int) -> Str:
+  var end = 0
+  while end < s.len() and width(s[0..end + 1]) <= n:
+    end += 1
+  s[0..end]
 
 fn bracket(kind: Int, all: Str) -> Str:
   let i = match kind:

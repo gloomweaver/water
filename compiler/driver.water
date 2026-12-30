@@ -10,7 +10,6 @@ import gen
 import cimport
 import ir
 import files
-import text
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -65,7 +64,7 @@ fn place(p: Prog, pos: Pos) -> Str:
 fn fail(code: Str, pos: Pos, msg: Str) -> Error:
   reader.fail(code, pos, msg)
 fn bug(name: Str, why: Str) -> IoError:
-  IoError(msg: f("{name} failed. This is a bug in the Water compiler.\n{why}"))
+  IoError(msg: "{name} failed. This is a bug in the Water compiler.\n{why}")
 
 # An error in a text that no program is made of
 fn show(path: Str, source: Str, e: Error) -> Str:
@@ -88,8 +87,8 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
       return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
   ()
 fn add_source(l: inout Loader, path: Str, s: Str) -> Int:
-  &l.sources.push(Source(path: path, text: s))
-  &l.p.files.push(path)
+  l.sources.push!(Source(path: path, text: s))
+  l.p.files.push!(path)
   l.sources.len() - 1
 
 fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int | Error:
@@ -107,12 +106,12 @@ fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int
   let me = l.p.mods.len()
   let own = parser.collect_macros(top, me)
   for e in own.entries:
-    &macros.set(e.key, e.value)
+    macros.set!(e.key, e.value)
   let items = expand(&l, top, m, macros)?
   for it in items:
     add_item(&l.p, &m, it)?
-  &l.p.mods.push(m)
-  &l.macros.push(own)
+  l.p.mods.push!(m)
+  l.macros.push!(own)
   me
 
 fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
@@ -128,33 +127,33 @@ fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, m
     name = parts[parts.len() - 1]
   for e in l.macros[k].entries:
     if macros.has(e.key) and macros[e.key].module != k:
-      return fail("E122", i.pos, f("macro `{e.key}` comes from two imported modules"))
-    &macros.set(e.key, e.value)
+      return fail("E122", i.pos, "macro `{e.key}` comes from two imported modules")
+    macros.set!(e.key, e.value)
   match i.alias:
     n: ast.Name:
       name = n.s
     None -> ()
   if m.imports.has(name) and m.imports[name] != k:
-    return fail("E122", i.pos, f("two modules are imported as `{name}`"))
-  &m.imports.set(name, k)
+    return fail("E122", i.pos, "two modules are imported as `{name}`")
+  m.imports.set!(name, k)
   ()
 fn path_stem(p: Str) -> Str:
   path.stem(p)
 
 fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -> Int | Error:
-  let key = f("#{dir} {header}")
+  let key = "#{dir} {header}"
   if l.done.has(key):
     return l.done[key]
   let k = l.p.mods.len()
-  let home = f("#{header}#") + str(k)
+  let home = "#{header}#" + str(k)
   let flags = l.flags
   let decls = match cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.process):
     ds: Map<Str, prog.Decl> -> ds
     e: IoError:
       return fail("E123", pos, e.msg)
-  &l.p.mods.push(prog.Module(name: home, decls: decls))
-  &l.macros.push(Macros())
-  &l.done.set(key, k)
+  l.p.mods.push!(prog.Module(name: home, decls: decls))
+  l.macros.push!(Macros())
+  l.done.set!(key, k)
   k
 
 fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int | Error:
@@ -172,26 +171,26 @@ fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int |
       source = s
     None:
       if name.starts_with("std."):
-        return fail("E199", pos, f("`{name}` is not written yet"))
+        return fail("E199", pos, "`{name}` is not written yet")
       if l.loading.contains(name):
-        return fail("E123", pos, f("`{name}` imports itself, directly or through another module"))
+        return fail("E123", pos, "`{name}` imports itself, directly or through another module")
       file = path.join(l.root, file)
       match sys.fs.read(file):
         s: Str:
           source = s
         e: IoError:
-          return fail("E123", pos, f("cannot read module `{name}` from {e.msg}"))
-  &l.loading.push(name)
+          return fail("E123", pos, "cannot read module `{name}` from {e.msg}")
+  l.loading.push!(name)
   let k = module(&l, name, file, source)?
-  &l.loading.pop()
-  &l.done.set(name, k)
+  l.loading.pop!()
+  l.done.set!(name, k)
   k
 
 # Adds one declaration to a module.
 fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
   match it.kind:
     ast.Import -> ()
-    t: ast.Test -> &m.tests.push(t)
+    t: ast.Test -> m.tests.push!(t)
     c: ast.MacroUse:
       return fail("E091", c.call.pos, "no such macro")
     a: ast.Attribute:
@@ -210,26 +209,26 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
         let list = ast.Let(changes: false, name: n, ty: None, value: ast.Expr(pos: n.pos, kind: call))
         body = [ast.Stmt(pos: n.pos, kind: list)]
         for s in x.body:
-          &body.push(s)
+          body.push!(s)
       let key = "macro!" + x.name.s
       if m.decls.has(key):
-        return fail("E122", x.name.pos, f("macro `{x.name.s}` is declared twice"))
-      &p.funs.push(ast.Fun(name: x.name, params: params, ret: tree, body: body))
-      &m.decls.set(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
+        return fail("E122", x.name.pos, "macro `{x.name.s}` is declared twice")
+      p.funs.push!(ast.Fun(name: x.name, params: params, ret: tree, body: body))
+      m.decls.set!(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
     x: ast.Fun:
-      &p.funs.push(x)
+      p.funs.push!(x)
       return declare(&m, x.name, prog.FUN, p.funs.len() - 1)
     c: ast.CapDecl:
-      &p.caps.push(prog.Cap(generics: c.generics.map(spelling), funs: c.funs))
+      p.caps.push!(prog.Cap(generics: c.generics.map(spelling), funs: c.funs))
       return declare(&m, c.name, prog.CAP, p.caps.len() - 1)
     b: ast.Bundle:
-      &p.bundles.push(b.members)
+      p.bundles.push!(b.members)
       return declare(&m, b.name, prog.BUNDLE, p.bundles.len() - 1)
     a: ast.Alias:
-      &p.aliases.push(a)
+      p.aliases.push!(a)
       return declare(&m, a.name, prog.ALIAS, p.aliases.len() - 1)
     c: ast.Const:
-      &p.consts.push(c)
+      p.consts.push!(c)
       return declare(&m, c.name, prog.CONST, p.consts.len() - 1)
     s: ast.StructDecl:
       var fields: [ast.Field] = []
@@ -239,16 +238,16 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
           y: ast.Field:
             for z in fields:
               if z.name.s == y.name.s:
-                return fail("E122", y.name.pos, f("field `{y.name.s}` is declared twice"))
-            &fields.push(y)
+                return fail("E122", y.name.pos, "field `{y.name.s}` is declared twice")
+            fields.push!(y)
           y: ast.Fun:
             if funs.has(y.name.s):
-              return fail("E122", y.name.pos, f("function `{y.name.s}` is declared twice"))
-            &p.funs.push(y)
-            &funs.set(y.name.s, p.funs.len() - 1)
+              return fail("E122", y.name.pos, "function `{y.name.s}` is declared twice")
+            p.funs.push!(y)
+            funs.set!(y.name.s, p.funs.len() - 1)
           y: ast.Attribute:
             return fail("E091", y.call.pos, "no such macro")
-      &p.structs.push(prog.Struct(generics: s.generics.map(spelling), fields: fields, funs: funs))
+      p.structs.push!(prog.Struct(generics: s.generics.map(spelling), fields: fields, funs: funs))
       return declare(&m, s.name, prog.STRUCT, p.structs.len() - 1)
   ()
 fn spelling(n: ast.Name) -> Str:
@@ -259,12 +258,12 @@ fn is_built_in(n: Str) -> Bool:
     _ -> types.prim(n) >= 0
 fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
   if is_built_in(n.s):
-    return fail("E122", n.pos, f("`{n.s}` is built in"))
+    return fail("E122", n.pos, "`{n.s}` is built in")
   # A name that a macro introduced is visible only to code from the same expansion.
   let key = prog.marked(n.s, n.mark)
   if m.decls.has(key):
-    return fail("E122", n.pos, f("`{n.s}` is declared twice"))
-  &m.decls.set(key, prog.Decl(kind: kind, at: at))
+    return fail("E122", n.pos, "`{n.s}` is declared twice")
+  m.decls.set!(key, prog.Decl(kind: kind, at: at))
   ()
 
 # ------------------------------------------------------------- macros
@@ -303,22 +302,22 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
     n: Node -> Made(tree: [parser.expand_tree(n, macros, depth)?])
     None -> Made(items: parser.parse(top, macros, true)?)
 fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m: parser.Macro):
-  &host.log.push(Expanded(mark: mark, call: call, name: name, m: m))
-  &p.marks.set(mark, m.module)
+  host.log.push!(Expanded(mark: mark, call: call, name: name, m: m))
+  p.marks.set!(mark, m.module)
 
 fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
   let key = str(m.module) + " " + call.text
   if not host.running.has(key):
     let r = start_macro(&host, &p, top, me, macros, call, m)?
-    &host.running.set(key, r)
+    host.running.set!(key, r)
   var b: [U8] = []
   for x in [0, mark, call.mark, call.pos.file, call.pos.line, call.pos.col, args.len()]:
     emit.put_int(&b, x, 4)
   for a in args:
     var hole = -1
     gen.encode(a, &hole, &b)
-  var r = (&host.running.remove(key)).expect("the macro")
+  var r = (host.running.remove!(key)).expect("the macro")
   var message = b.text()
   var left = limit
   while true:
@@ -328,7 +327,7 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
     left -= sys.clock.now() - from
     let done = match got:
       s: Str -> answer(s)
-      e: IoError -> fail("E094", call.pos, f("macro `{call.text}` {e.msg}"))
+      e: IoError -> fail("E094", call.pos, "macro `{call.text}` {e.msg}")
     var at = 0
     match done:
       s: Str:
@@ -336,7 +335,7 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
           if host.running.has(key):
             # `Ast.expand` needed the same macro again and started another one.
             sys.process.stop(host.running[key].child)
-          &host.running.set(key, r)
+          host.running.set!(key, r)
           return decode(s, &at)
         let tree = decode(s, &at)
         match expand_with(&host, &p, top, me, macros, limit, tree, depth):
@@ -360,7 +359,7 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
     var mine = me
     var one: [Node] = []
     for g in top.kids:
-      &one.push(g)
+      one.push!(g)
       if g.kids[0].is_op("@"):
         # Attributes go with the item below them.
         continue
@@ -369,10 +368,10 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
         () -> ()
         e: Error:
           if g.kids.len() > 1:
-            &skipped.set(g.kids[1].text, e)
+            skipped.set!(g.kids[1].text, e)
     if skipped.has(call.text):
       return skipped[call.text]
-    &p.mods.push(mine)
+    p.mods.push!(mine)
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   let made = gen.macro_program(&g, p, m.module, call.text)
   truncate(&p, before)
@@ -399,7 +398,7 @@ fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [a
     fn note(mark: Int, call: Pos, name: Str, m: parser.Macro):
       note_call(&host, &p, mark, call, name, m)
     fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
-      fail("E093", call.pos, f("code that macros run cannot use `{call.text}`, because that macro runs code itself"))
+      fail("E093", call.pos, "code that macros run cannot use `{call.text}`, because that macro runs code itself")
   parser.parse(top, macros, true)
 
 # How much is in each table, so that a module can be taken out again
@@ -450,7 +449,7 @@ fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -
       None:
         let n = limit / 1000000000
         let s = reader.either(n == 1, "", "s")
-        return IoError(msg: "did not finish within " + str(n) + f(" second{s}; `--macro-timeout=SECONDS` changes the limit"))
+        return IoError(msg: "did not finish within " + str(n) + " second{s}; `--macro-timeout=SECONDS` changes the limit")
   let n = 4 + number_at(r.got, 0)
   let out = r.got[4..n]
   r.got = r.got[n..r.got.len()]
@@ -476,7 +475,7 @@ fn decode(s: Str, at: inout Int) -> Node:
     at += n
   else:
     for i in 0..n:
-      &out.kids.push(decode(s, &at))
+      out.kids.push!(decode(s, &at))
   out
 
 # ------------------------------------------------------------- compiling
@@ -508,7 +507,7 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, sys: cap Syst
   sys.process.stop(r.child)
   failed?
   var ts = replace(&g.ts, types.Types())
-  &ts.restart()
+  ts.restart!()
   var again = emit.new(ts, results, release)
   gen.program(&again, l.p, entry)?.ir
 fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
@@ -516,7 +515,7 @@ fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<
     match ask(&r, "", limit, limit):
       b: Str:
         match answer(b):
-          b: Str -> &results.set(s.key, emit.Result(ty: s.ty, bytes: b))
+          b: Str -> results.set!(s.key, emit.Result(ty: s.ty, bytes: b))
           e: Error:
             return fail("E130", s.pos, e.msg)
       e: IoError:
@@ -626,7 +625,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
   # Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
   let c = ir.c_part(code)
   if c != "":
-    &parts.push(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"])?)
+    parts.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"])?)
   let source = path.join(dir, "out.ir")
   let made = path.join(dir, "out.o")
   if backend == QBE:
@@ -640,12 +639,12 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
     tool([helper(), source, made])?
   var command = [cc, "-o", exe, made]
   for x in parts:
-    &command.push(x)
-  &command.push(rt)
+    command.push!(x)
+  command.push!(rt)
   for x in flags:
-    &command.push(x)
-  &command.push("-lpthread")
-  &command.push("-lm")
+    command.push!(x)
+  command.push!("-lpthread")
+  command.push!("-lm")
   tool(command)
 # Compiles C, or finds the result in the cache.
 fn object(dir: Str, name: Str, c: Str, options: [Str], sys: cap System) -> Str | IoError:
@@ -656,9 +655,9 @@ fn object(dir: Str, name: Str, c: Str, options: [Str], sys: cap System) -> Str |
     sys.fs.write(source, c)?
     var command = [sys.env.get("CC").value_or("cc")]
     for x in options:
-      &command.push(x)
+      command.push!(x)
     for x in ["-c", "-o", made, source]:
-      &command.push(x)
+      command.push!(x)
     tool(command)?
     sys.files.rename(made, out)?
   out

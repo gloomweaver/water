@@ -1,0 +1,113 @@
+# Adds a method that writes the struct as JSON. `@skip` on a field leaves it out.
+macro json(item):
+  let body = item.block()
+  var members: [Ast] = []
+  var parts: [Ast] = []
+  var skip = false
+  for m in body.groups():
+    if m.at(0).text() == "@":
+      if m.at(1).text() == "skip":
+        skip = true
+      else:
+        members.push!(m)
+      continue
+    members.push!(m)
+    if m.at(0).text() != "fn" and not skip:
+      let name = m.at(0)
+      let key = "\"" + name.text() + "\": "
+      parts.push!(quote:
+        $key + str([self.$name])
+      )
+    skip = false
+  let name = item.at(1)
+  quote:
+    struct $name:
+      $..members
+      fn json(self) -> Str:
+        text"{{" + [$..parts].join(", ") + text"}}"
+
+# Two items from one, and an argument
+macro with_maker(prefix, item):
+  let name = item.at(1)
+  let make = Ast.ident(prefix.text() + "_user", ctx: call_site)
+  quote:
+    $item
+    fn $make(name: Str) -> $name:
+      $name(name: name, password: "secret")
+
+macro doubled(field):
+  let name = field.at(0)
+  let other = Ast.ident(name.text() + "_twice", ctx: call_site)
+  quote:
+    $field
+    fn $other(self) -> Str:
+      self.$name + self.$name
+
+@with_maker("new")
+@json
+struct User:
+  @doubled
+  name: Str
+  @skip
+  password: Str
+  age: Int = 30
+
+  fn greet(self) -> Str:
+    "hi {self.name}"
+
+macro list_of(first, ..rest):
+  let n = rest.len()
+  quote:
+    [$first, $..rest, $n]
+macro sum(..xs):
+  var out = quote:
+    0
+  for x in xs:
+    let before = out
+    out = quote:
+      $before + $x
+  out
+macro twice(x):
+  quote:
+    $x * 2
+# What the argument looks like after its macros ran
+macro shown(x):
+  let s = str(Ast.expand(x))
+  quote:
+    $s
+macro several(x):
+  quote:
+    let y = $x
+    y + 1
+macro through(x):
+  Ast.expand(x)
+macro block_sum(..xs):
+  quote:
+    $(xs[0]) + 1
+macro table(rows):
+  var out: [Ast] = []
+  for r in rows.groups():
+    out.push!(r.at(2))
+  Ast.brackets(out)
+
+fn run(body: fn()):
+  body()
+
+fn main(io: cap Io):
+  let u = new_user("Ann")
+  io.print(u.json())
+  io.print("{u.greet()} {u.name_twice()}")
+  io.print("{list_of(1, 2, 3)} {list_of(1)} {sum()} {sum(1, 2, 3)}")
+  io.print(shown(twice(sum(1, 2)) + several(4) + u.age))
+  io.print("{through(twice(sum(1, 2)) + several(4))}")
+  io.print("{through(through(several(several(1))))}")
+  let v = block_sum:
+    let a = 4
+    a * 10
+  io.print("{v}")
+  let t = table:
+    width = 80
+    height = 25
+  io.print("{t}")
+  let nested = twice(if v > 40 then 1 else 2)
+  io.print("{nested}")

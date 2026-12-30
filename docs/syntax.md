@@ -20,7 +20,7 @@ Macros run between the two. They take reader trees and return reader trees.
 | --- | --- | --- |
 | **Atom** | One identifier, literal, operator, or directive | its source text |
 | **Group** | One or more nodes; a `Block` may only come last | `(group n ...)` |
-| **Brackets** | Zero or more `Group`s, plus delimiter kind | `(parens g ...)`, `(brackets g ...)`, `(braces g ...)`, `(angles g ...)` |
+| **Brackets** | Zero or more `Group`s, plus delimiter kind | `(parens g ...)`, `(brackets g ...)`, `(braces g ...)`, `(angles g ...)`, `(text g ...)` |
 | **Block** | One or more `Group`s | `(block g ...)` |
 
 A file is a sequence of `Group`s, written `(top g ...)`.
@@ -45,18 +45,18 @@ Comments therefore require a space or punctuation after `#` (`# like this`, `#!`
 * **Integers:** Decimal, `0x`, `0o`, or `0b`. `_` may separate digits, but may not appear first, last, twice in a row, or immediately after a base prefix. A multi-digit decimal integer may not start with `0` (`0` is valid; `00` and `01` are `R005`).
 * **Floats:** Require a digit on both sides of `.` (`1.5`, `1e9`, `2.5e-3`). `1..5` is a range and `1.max` is a member access.
 * **Malformed numbers:** A number touching a letter or containing invalid digits is `R005` (`12ab`, `0x`, `0b12`, `1__0`, `1e`). There are no signed literals; `-1` is two atoms.
-* **Strings:** `"..."` on a single line. Escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\xNN` (`00`–`7F`), and `\u{...}` (1–6 hex digits, valid Unicode scalar value). Invalid escape is `R004`; reaching end of line is `R003`. `"""` is reserved (`R015`).
-* **Characters:** `'a'` with the same escapes; must hold exactly one Unicode scalar value (`R014` otherwise).
+* **Strings:** `"..."` on a single line, possibly with holes (1.7). Escapes: `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\xNN` (`00`–`7F`), and `\u{...}` (1–6 hex digits, valid Unicode scalar value). Invalid escape is `R004`; reaching end of line is `R003`. `"""` is reserved (`R015`).
+* **Characters:** `'a'` with the same escapes and no holes (`'{'` is a brace); must hold exactly one Unicode scalar value (`R014` otherwise).
 * **Operators:** Fixed table, longest match (except `>` inside angle brackets; see 1.5):
 ```text
 <<=  >>=  ..=
-->   ==   !=   <=   >=   <<   >>   ..   +=   -=   *=   /=   %=   &=   |=   ^=
-+    -    *    /    %    =    <    >    !    &    |    ^    ~    .    ?    $    :
+->   =>   ==   !=   <=   >=   <<   >>   ..   +=   -=   *=   /=   %=   &=   |=   ^=
++    -    *    /    %    =    <    >    !    &    |    ^    ~    .    ?    $    :    @
 
 ```
 
 
-* **Reserved tokens:** `@`, `;`, `` ` ``, `\`, and `"""` are errors (`R015`).
+* **Reserved tokens:** `;`, `` ` ``, `\`, and `"""` are errors (`R015`).
 
 ### 1.5 Brackets
 
@@ -80,7 +80,7 @@ The indentation of a `Group` is the column of the first token on the line where 
 
 * **Lines:** Outside brackets, each line starts a `Group`. All `Group`s in a `Block` start in the same column. Top-level `Group`s start in column 1.
 * **Blocks:** A `:` that is the last token on its line opens a `Block`. The next non-blank line must be indented deeper than the `Group` holding the `:` (`R008` otherwise), and establishes the column for that `Block`. A `:` anywhere else is an ordinary operator atom; there are no one-line blocks. The `Block` ends at the first line indented less than its column; that line must align with an enclosing `Block` (`R007` otherwise).
-* **Continuation `[choice]`:** A line indented deeper than the preceding `Group`, when no `Block` was opened, continues that `Group` if its first token is an operator atom. Otherwise it is an error (`R006`). If a continued `Group` ends with `:`, the resulting `Block` only needs to be indented deeper than the `Group`'s starting line:
+* **Continuation `[choice]`:** A line indented deeper than the preceding `Group`, when no `Block` was opened, continues that `Group` if its first token is an operator atom. Otherwise, and for `@`, it is an error (`R006`). If a continued `Group` ends with `:`, the resulting `Block` only needs to be indented deeper than the `Group`'s starting line:
 ```water
 let total = subtotal
     + tax
@@ -99,11 +99,45 @@ xs.each(fn(x: Int):
 
 
 
-### 1.7 Round-Trip Guarantee
+### 1.7 Text with Values Inside
 
-Printing a reader tree and reading it back produces an identical tree. To preserve this invariant, the printer emits whitespace around operator `<` and no whitespace between an identifier and `(angles ...)`, and separates `#` comments from directives. The test runner verifies round-tripping on every passing reader test.
+`{` in a string opens a **hole**, which holds one expression and ends at its `}`:
 
-### 1.8 Reader Errors
+```water
+"  {dst} = add {left}, {self.name(right)}"
+
+```
+
+* **Escape:** `{{` and `}}` stand for `{` and `}`, everywhere text can have holes. A lone `}`, an empty `{}` and a hole with a comma are errors (`R016`), so a forgotten escape never changes a program silently. `[choice]`
+* **Inside a hole** the reader reads ordinary code, so quotes need no escape: `"{names.join(", ")}"`. In a string, a hole and every bracket in it close on the same line (`R009`).
+* **Tree:** Text with holes is a `Brackets` node of the kind `text`. Each of its `Group`s holds one string or one `{ }`: `"a {b}"` is `(text (group "a ") (group (braces (group b))))`. A string without holes is an `Atom`.
+
+**Raw text** follows a name. `!:` at the end of a line opens a block of it, which ends at the first line that is not indented deeper than the `Group` around, like other `Block`s. A quote directly after a name opens a short form that ends at the next `"` outside a hole:
+
+```water
+let page = html!:
+  <h1>{title}</h1>
+  <ul>
+    {for item in items:
+      html!:
+        <li class="{item.kind}">{item.name}</li>
+    }
+  </ul>
+
+let rows = db.query(sql"select * from users where id = {id}")
+
+```
+
+* **Raw means raw:** Backslashes, quotes and `#` are plain text. Only `{`, `{{`, `}` and `}}` are special.
+* **Indentation:** The smallest indentation of the block's text lines is removed from each line; lines that begin inside a hole do not count. Blank lines stay as empty lines, except at the end. Every line ends with `\n`.
+* **Holes** in a raw block may span lines and hold `Block`s, so `if` and `for` fit, and so does another raw block.
+* **Tree:** The same `text` node, after the name: `(group let page = html (text ...))`. Each line starts a new string, so every string has an exact source position. The short form is always a `text` node, even without holes, which keeps text and code apart: a `sql` macro can pass every hole as a parameter.
+
+### 1.8 Round-Trip Guarantee
+
+Printing a reader tree and reading it back produces an identical tree. To preserve this invariant, the printer emits whitespace around operator `<` and no whitespace between an identifier and `(angles ...)`, separates `#` comments from directives, writes `! :` when a `Block` follows the operator `!`, and puts the closing bracket on a line of its own after a raw block. The test runner verifies round-tripping on every passing reader test.
+
+### 1.9 Reader Errors
 
 | Code | Meaning |
 | --- | --- |
@@ -114,7 +148,7 @@ Printing a reader tree and reading it back produces an identical tree. To preser
 | `R005` | Malformed number |
 | `R006` | Unexpected indent |
 | `R007` | Dedent does not match any open block |
-| `R008` | `:` at end of line without an indented body |
+| `R008` | `:` or `!:` at end of line without an indented body |
 | `R009` | Unclosed bracket |
 | `R010` | Unmatched closing bracket |
 | `R011` | Comma outside brackets |
@@ -122,6 +156,7 @@ Printing a reader tree and reading it back produces an identical tree. To preser
 | `R013` | Unexpected token following a block inside brackets |
 | `R014` | Character literal does not hold exactly one character |
 | `R015` | Reserved token |
+| `R016` | A hole in a text is empty, holds more than one expression, or is not open |
 
 The reader stops at the first error. Positions are 1-based `line:column`, with columns counted in Unicode scalar values.
 
@@ -136,8 +171,8 @@ The core grammar operates on reader trees, not raw text. Notation: `'x'` is an a
 ```text
 and      arena    as       break    cap      comptime const    continue else
 false    fn       for      if       import   in       inout    let      macro
-match    not      or       quote    return   sink     struct   test     true
-type     var      while    with
+match    not      or       quote    return   sink     struct   test     then
+true     type     var      while    with
 
 ```
 
@@ -147,7 +182,7 @@ Reserved words cannot name a variable, type, function, or field in a declaration
 
 ```ebnf
 file      = {item}
-item      = import | cimport | fn | struct | capdecl | capbundle | alias | const | macro | test | macrocall
+item      = import | cimport | fn | struct | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -155,13 +190,14 @@ generics  = '<' NAME {NAME} '>'
 param     = 'self' | NAME ':' [mode] type
 mode      = 'let' | 'inout' | 'sink'
 struct    = 'struct' NAME [generics] BLOCK(member)
-member    = NAME ':' type ['=' expr] | fn
+member    = NAME ':' type ['=' expr] | fn | attribute
 capdecl   = 'cap' NAME [generics] BLOCK(capsig)
 capbundle = 'cap' NAME '=' path {'+' path}
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
-macro     = 'macro' NAME '(' {NAME} ')' BLOCK(stmt)
+macro     = 'macro' NAME '(' {NAME} ['..' NAME] ')' BLOCK(stmt)
+attribute = '@' NAME ['(' {any} ')']
 test      = 'test' STRING ['(' {param} ')'] BLOCK(stmt)
 path      = NAME {'.' NAME}
 
@@ -170,6 +206,7 @@ path      = NAME {'.' NAME}
 * Parameter modes follow the colon, matching `cap`: `cfg: inout Config`. `[choice]`
 * Bare `self` desugars to `self: Self`. Mutating or consuming receivers are written `self: inout Self` and `self: sink Self`.
 * A `test` with parameters is a property test; the runner generates arguments and shrinks failures. `[choice]`
+* An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
 ### 2.3 Types
 
@@ -207,10 +244,11 @@ place     = NAME | place '.' NAME | place '[' expr ']'
 
 ### 2.5 Expressions
 
-Precedence from loosest (1) to tightest (13):
+Precedence from loosest (0) to tightest (13):
 
 | Level | Operators | Associativity / Fixity |
 | --- | --- | --- |
+| 0 | `=>` | takes everything to its right; not an operand |
 | 1 | `or` | left |
 | 2 | `and` | left |
 | 3 | `not` | prefix |
@@ -223,16 +261,19 @@ Precedence from loosest (1) to tightest (13):
 | 10 | `+` `-` | left |
 | 11 | `*` `/` `%` | left |
 | 12 | `-` `~` `&` | prefix |
-| 13 | `.name` `(args)` `[index]` `<types>` `?` | postfix |
+| 13 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
 
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
 ```ebnf
-primary   = NAME | literal | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {expr} ']'
-          | if | match | lambda | quote | comptime_expr
+primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {expr} ']'
+          | if | match | lambda | short | quote | comptime_expr | macrovalue
+text      = 'text' of {STRING | '{' expr '}'}
+short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
 comptime_expr = 'comptime' '(' expr ')' | 'comptime' BLOCK(stmt)
 arg       = [LABEL ':'] expr
-if        = 'if' expr BLOCK(stmt) [else]
+call      = expr '(' {arg} ')' [BLOCK(stmt)]
+if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
 else      = 'else' BLOCK(stmt) | 'else' if
 match     = 'match' expr BLOCK(arm)
 lambda    = 'fn' '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -241,7 +282,19 @@ quote     = 'quote' BLOCK(any)
 ```
 
 * **`else` attachment:** `else` is a separate `Group` immediately following a `Group` that ends in an `if` (including `let x = if ready:` or `return if ready:`). Inside brackets there is no following `Group`, so an `if` inside brackets cannot have an `else`.
-* **In-place mutation `[choice]`:** `&` marks in-place mutation at call sites (`parse_line(&cfg, line)`). For mutating methods (`self: inout Self`), `&` precedes the receiver (`&items.push(3)`). Because prefix `&` binds looser than postfix `.` and `()`, `&items.push(3)` parses as `(& (call (. items push) 3))`, which the typechecker recognizes as a mutating method call. The mark reaches through `?`: `&r.next(text)?` is `(&r.next(text))?`.
+* **One-line choice:** `if c then a else b` needs its `else`, which stands in the same `Group`. Only the chosen side runs. There are still no one-line blocks after `:`.
+* **Text:** The value of a `text` node is a `Str`. Each hole is converted as `str(value)` does it, from left to right. There are no format options; call a function for that. Test names, `#import` and patterns take strings without holes.
+* **Short functions:** `xs.map(x => x.name)`, `xs.fold(0, (sum, x) => sum + x)`, `run(() => tick(clock))`. The parameter types come from the function type that is expected there, and it is an error if there is none. The result type comes from there too, or from the body where a generic function leaves it open; such a body cannot use `?`. Everything else is as for `fn` literals, including what they may capture. A body with statements needs the `fn` form.
+* **In-place mutation `[choice]`:** `&` marks an argument that the call changes: `parse_line(&cfg, line)`. For mutating methods (`self: inout Self`), `!` stands between the name and the arguments: `items.push!(3)`, `reader.next!(buffer)?`. It is an error for other methods. The receiver is a variable or a part of one, or a temporary value, so that `builder().row!().cell!("a")` works. The old form `&items.push(3)` is an error (`G014`), and `water fmt` rewrites it.
+* **A block as the last argument:** A call that ends in `:` and a `Block` passes the block as a function without parameters. It goes to the last parameter that is not a capability, and captures variables like any function literal:
+```water
+column(gap: 8):
+  label("Name")
+  field.input!(name)
+
+```
+  `name(args):` is a macro call if there is a macro with that name (2.8), and a function call otherwise. A method call is always a function call.
+* **Blocks in headers:** After `if`, `while`, `for` and `match`, the `Block` belongs to that statement and never to a call or macro in the expression. Parentheses change that.
 * **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
 
 ### 2.6 Match
@@ -249,7 +302,8 @@ quote     = 'quote' BLOCK(any)
 ```ebnf
 arm       = pattern ['if' expr] '->' expr
           | pattern ['if' expr] BLOCK(stmt)
-pattern   = '_' | value {'|' value} | [NAME ':'] type | NAME ':' '_'
+pattern   = '_' | value {'|' value} | [NAME ':'] type | NAME ':' '_' | [NAME ':'] apart
+apart     = path ['<' {typearg} '>'] '(' {NAME [':' pattern]} ')'
 value     = literal | NAME {'.' NAME}
 literal   = INT | '-' INT | FLOAT | '-' FLOAT | STRING | CHAR | 'true' | 'false'
 
@@ -285,6 +339,24 @@ match byte:
 * A value that an earlier arm without a guard lists, or that one arm lists twice, is an error, however it is written: `16`, `0x10` and a constant for it are the same value.
 * Values cover a type only if they are all there is, as for `Bool`. Matching an `Int` still needs `_`.
 
+A pattern can take a struct apart:
+
+```water
+match instruction:
+  Add(dst, a, b) -> emit(dst, a, b)
+  Move(dst, from: Const(value)) -> load(dst, value)
+  Jump(to: 0) -> restart()
+  whole: Call(args) -> check(whole, args)
+  _ -> skip()
+
+```
+
+* A name inside the parentheses is a field, and it binds a variable with that name. The order does not matter, a name that is no field is an error, and fields that are not listed are ignored. `[choice]` Binding by position would let two fields of the same type swap without an error.
+* `field: pattern` tests the field with an ordinary pattern. A bare name there is a type or a constant, as everywhere: `op: ADD` compares, and `value: Int` tests a type. `from: source: _` binds the field `from` to another name.
+* An arm covers its type only if none of its field patterns can fail.
+* Alternatives with `|` cannot take anything apart. `[choice]`
+* A macro with that name wins over a struct, as in types.
+
 The first `->` in an arm terminates the pattern, so a function type inside a pattern must be parenthesized.
 
 ---
@@ -316,7 +388,7 @@ For debugging there is `dbg(x)`. It writes `x` with its source position to stand
 ```water
 fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
   let cutoff = clock.now() - Duration.hours(24)
-  let removed = &store.purge_before(cutoff)
+  let removed = store.purge_before!(cutoff)
   log.info("purged expired sessions")
   removed
 
@@ -412,17 +484,49 @@ Water's metaprogramming has two complementary layers: **hygienic reader-tree mac
 #### Macro Invocation Forms
 
 ```ebnf
-macrocall = NAME {any} BLOCK(any)
+macrocall  = NAME {any} BLOCK(any) | NAME ['(' {any} ')'] text
+macrovalue = NAME BLOCK(any) | NAME '(' {any} ')' BLOCK(any) | NAME ['(' {any} ')'] text
 
 ```
 
 A statement or item starting with an unreserved name and ending in a `Block` is a macro call, unless it begins with `place assignop` (so `x = match a:` is an assignment, while `with_lock(mu):` or `unless ready:` is a macro call). The compiler also expands `name(args)` in expression, type, or statement position when `name` resolves to a macro.
+
+Two forms look like a macro call and may be function calls: `name(args):`, if no macro has that name, and `ui.name(args):`, always. The unexpanded tree shows the first as a `macrocall`.
+
+**As a value**, a macro call stands wherever an expression can: `let config = table:`, `return html!:`, `db.query(sql"...")`. The value is the last expression that the macro returns. Its other arguments stand in parentheses; the free form (`unless x > 3:`) is for statements.
+
+**Raw text** (1.7) is a macro call too: the macro gets the `text` node in place of the `Block`. The reader knows nothing about HTML or SQL, and what a statement in a hole means is up to the macro. `text!:` and `text"..."` need no macro: they give the text itself as a `Str`.
 
 In block form, the last macro parameter receives the `Block`. For the remaining tokens on the header line:
 
 * **0 other parameters:** Nothing else may appear before `:`.
 * **1 other parameter:** Receives all tokens before `:` as a `Group` (e.g., `unless x > 3:` binds `cond` to `x > 3`).
 * **2+ other parameters:** The line must hold a single `( )` containing one `Group` per parameter.
+
+`macro list_of(first, ..rest):` takes any number of arguments. `rest` can only come last and holds the remaining arguments as `[Ast]`, possibly none. A `Block` is the last argument, so it ends up in `rest`.
+
+#### Attributes
+
+`@name` or `@name(args)` on a line before an item hands that item to a macro, which returns what takes its place:
+
+```water
+@json(rename: "camel")
+struct User:
+  @skip
+  password: Str
+  name: Str
+
+macro json(options, item):
+  ...
+
+```
+
+* **Arguments:** The attribute's arguments, then the item's `Group`. The macro returns one item or several.
+* **Order:** From top to bottom, as outer macros run before inner ones. The next attribute gets the first item that the one above returned. `[choice]`
+* **Members:** Attributes also stand before fields and functions in a struct. The struct's own attributes run first and see them in the tree, so `json` can read `@skip` and take it out. Those that remain are then macro calls that get the member and return members.
+* **Generated methods** go into the struct: the macro returns the struct with one more `fn` in its `Block`. A method that a quote adds belongs to the struct under its plain name, because member names have no scope.
+
+One attribute is built in. Before a `macro`, `@fmt` tells `water fmt` how to treat the blocks of its calls: `@fmt(raw)` moves a block as a whole and changes nothing inside, and `@fmt(align: "->")` puts the first `->` of neighbouring lines below each other. Raw text is always `raw`. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.
 
 #### Quasiquoting & Splicing (`quote:`)
 
@@ -459,6 +563,13 @@ Macros are ordinary Water functions with zero capabilities—macros cannot touch
 * **Resource limit:** Macro processes are terminated if execution exceeds a timeout, 10 seconds by default. The build option `--macro-timeout=SECONDS` changes it, and `run`, `check` and `test` accept it too. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.
 * **Security note:** Macros run as native binaries, and nothing isolates them from the system. Do not build code whose macros you do not trust.
 
+`Ast.expand(node)` gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. `node` can be an expression, statements or items.
+
+* A name that is no macro stays as it is where a function call could stand. A block call that can only be a macro is the usual error.
+* Macros that expand without end stop at a depth of 200, which counts from the outermost call in the program.
+* The result can be returned: expanding it again changes nothing. Code in a `quote:` is not expanded before it is used.
+* Expansion runs in the compiler, so a macro still has no capabilities. The time it takes counts for the time limit of the macros that run, not of the one that waits.
+
 They pattern-match directly on the 4 reader node types:
 
 ```water
@@ -469,12 +580,12 @@ macro protocol(name, body):
     # Match `state Name: <transitions>`
     let state_name = state_group.at(1)
     let transitions = state_group.block()
-    &out.push(quote:
+    out.push!(quote:
       struct $(state_name):
         _private: ()
     )
     for tr in transitions.groups():
-      &out.push(build_transition(state_name, tr))
+      out.push!(build_transition(state_name, tr))
   Ast.block(out)
 
 ```
@@ -618,6 +729,7 @@ A task that fails an assertion or panics stops the whole program.
 | `G011` | Reserved word used as a name |
 | `G012` | Expected a name |
 | `G013` | Left side cannot be assigned to |
+| `G014` | `&x.f()`, the old form of `x.f!()` |
 
 Errors point at the first offending node. If a `Group` ends prematurely, the error points at the last node of the `Group`. A missing body (`G006`) or invalid arm (`G004`) points at the start of the `Group`.
 
@@ -658,11 +770,17 @@ Grammar test tree notation:
 | `(NAME type)`, `(NAME (inout type))`, `(self)` | Parameters |
 | `(let x (: T) e)` | Declaration (`(: T)` omitted when untyped) |
 | `(call f a (: label b))` | Call |
+| `(call (! (. x f)) a)` | Call that changes its receiver |
+| `(call f a (block (do s ...)))` | Call with a block as its last argument |
+| `(=> (x ...) (do e))` | Short function |
+| `(text "a" e ...)` | Text with values |
 | `(inst F T ...)` | Type application |
 | `(union A B)`, `(slice T)`, `(cap P)`, `(fntype (T ...) R)` | Types |
 | `(neg a)`, `(list a ...)`, `(index a i)`, `(. a b)`, `(? a)` | Expressions |
 | `(arm pattern [(when e)] body)` | Match arm |
 | `(is T)`, `(bind x T)`, `(alt 1 2)`, `_` | Patterns |
+| `(apart [whole] T a (: b pattern))` | Pattern that takes a struct apart (`[whole]` omitted without a name) |
+| `(attribute NAME (parens ...))` | Attribute |
 | `(macrocall name (group ...) (block ...))` | Unexpanded macro call |
 | `(with NAME path value)` | `with` that binds an existing capability |
 | `(comptime (do s ...))` | Compile-time block |
@@ -675,8 +793,8 @@ Grammar test tree notation:
 2. Angle brackets as a fourth bracket shape (`Map<Str, Int>`; `a<b` without spaces is `R009`; integer `typearg` cannot be first).
 3. Continuation lines must start with an operator atom.
 4. Parameter modes follow the colon (`cfg: inout Config`).
-5. Mutating methods require `&` before the receiver (`&items.push(3)`).
-6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` free for macros.
+5. Calls of mutating methods are marked with `!` (`items.push!(3)`), and changed arguments with `&`.
+6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` to macros and to holes in text.
 7. Tasks are started with `scope.spawn(...)`, where `scope: Scope`. `with scope: Scope = Scope.default()` waits for them at the end of its block.
 8. Match arms use `pattern -> expr` or a block, and a bare name is a declared type or constant, never a binding.
 9. Property tests use `test "name" (xs: [Int]):`.
@@ -684,5 +802,8 @@ Grammar test tree notation:
 11. Bundle members are named by the capability's name in snake case (`HttpClient` is `svc.http_client`).
 12. When a capability is threaded into a bundle parameter, an inner handler replaces that one member of an outer bundle.
 13. `try_send` leaves the variable with the caller; `send` takes it.
+14. `{{` and `}}` are the escape for braces in all text, raw or not.
+15. A struct pattern binds fields by their names, and alternatives cannot bind.
+16. Of several attributes, the next one gets the first item that the one above returned.
 
-**Not in the language:** string interpolation, multi-line strings, tuples, attributes, variadic macros, multi-shot continuations, task cancellation, unbuffered channels, and non-ASCII identifiers.
+**Not in the language:** tuples, multi-shot continuations, task cancellation, unbuffered channels, and non-ASCII identifiers.

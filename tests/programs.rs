@@ -1,8 +1,9 @@
-//! Compiles and runs whole programs, and checks the rules that reject bad ones. `WATER_BIN` names another compiler to test.
+//! Compiles and runs whole programs, and checks the rules that reject bad ones.
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
+mod common;
+
 fn root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests") }
-fn option_bin() -> Option<String> { std::env::var("WATER_BIN").ok() }
 const BACKENDS: [&str; 2] = ["qbe", "cranelift"];
 /// The compiler, with a backend that is known to be there.
 fn compiler(backend: &str) -> Command {
@@ -12,7 +13,7 @@ fn compiler(backend: &str) -> Command {
         assert!(Command::new(env!("CARGO")).args(["build", "--quiet", "--release", "-p", "water-cranelift"]).current_dir(root).status().unwrap().success());
         root.join("target/release/water-cranelift")
     });
-    let mut c = Command::new(option_bin().unwrap_or(env!("CARGO_BIN_EXE_water").into()));
+    let mut c = Command::new(common::water());
     c.env("WATER_BACKEND", backend).env("WATER_CRANELIFT", helper).env("WATER_VERIFY", "1");
     c
 }

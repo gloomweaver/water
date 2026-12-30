@@ -21,136 +21,136 @@ struct Walk:
     for b in self.bound:
       if b.mark == n.mark and b.s == n.s:
         return ()
-    &self.out.push(Use(name: n, change: change))
+    self.out.push!(Use(name: n, change: change))
   fn change(self: inout Self, n: Name | None):
     match n:
-      n: Name -> &self.name(n, true)
+      n: Name -> self.name!(n, true)
       None -> ()
   fn exprs(self: inout Self, es: [Expr]):
     for e in es:
-      &self.expr(e)
+      self.expr!(e)
   fn args(self: inout Self, xs: [ast.Arg]):
     for x in xs:
-      &self.expr(x.value)
+      self.expr!(x.value)
 
   fn expr(self: inout Self, e: Expr):
     match e.kind:
-      n: Name -> &self.name(n, false)
-      l: ast.ListOf -> &self.exprs(l.items)
-      j: ast.Joined -> &self.exprs(j.parts)
-      b: ast.Bin -> &self.exprs(b.sides)
-      i: ast.Index -> &self.exprs(i.sides)
+      n: Name -> self.name!(n, false)
+      l: ast.ListOf -> self.exprs!(l.items)
+      j: ast.Joined -> self.exprs!(j.parts)
+      b: ast.Bin -> self.exprs!(b.sides)
+      i: ast.Index -> self.exprs!(i.sides)
       u: ast.Un:
         if u.op == "&":
-          &self.change(changed(u.of[0]))
-        &self.expr(u.of[0])
-      m: ast.Member -> &self.expr(m.of[0])
-      i: ast.Inst -> &self.expr(i.of[0])
-      t: ast.Try -> &self.expr(t.of[0])
-      c: ast.Comptime -> &self.expr(c.of[0])
+          self.change!(root(u.of[0]))
+        self.expr!(u.of[0])
+      m: ast.Member -> self.expr!(m.of[0])
+      i: ast.Inst -> self.expr!(i.of[0])
+      t: ast.Try -> self.expr!(t.of[0])
+      c: ast.Comptime -> self.expr!(c.of[0])
       c: ast.Call:
         if c.changes:
-          &self.change(changed(e))
-        &self.expr(c.of[0])
-        &self.args(c.args)
+          self.change!(changed(e))
+        self.expr!(c.of[0])
+        self.args!(c.args)
       i: ast.If:
-        &self.expr(i.cond[0])
-        &self.block(i.body)
-        &self.exprs(i.other)
+        self.expr!(i.cond[0])
+        self.block!(i.body)
+        self.exprs!(i.other)
       m: ast.Match:
-        &self.expr(m.of[0])
-        &self.arms(m.arms)
-      l: ast.Lambda -> &self.fun(l.fun[0])
+        self.expr!(m.of[0])
+        self.arms!(m.arms)
+      l: ast.Lambda -> self.fun!(l.fun[0])
       q: ast.Quote:
         for h in q.holes:
-          &self.expr(h.value)
-      d: ast.Do -> &self.block(d.body)
+          self.expr!(h.value)
+      d: ast.Do -> self.block!(d.body)
       _ -> ()
 
   fn leave(self: inout Self, n: Int):
     while self.bound.len() > n:
-      &self.bound.pop()
+      self.bound.pop!()
   fn arms(self: inout Self, arms: [ast.Arm]):
     for a in arms:
       let k = self.bound.len()
-      &self.pattern(a.pat)
+      self.pattern!(a.pat)
       match a.guard:
-        g: Expr -> &self.expr(g)
+        g: Expr -> self.expr!(g)
         None -> ()
-      &self.expr(a.body)
-      &self.leave(k)
+      self.expr!(a.body)
+      self.leave!(k)
   # The names that a pattern binds
   fn pattern(self: inout Self, p: ast.Pat):
     match p.kind:
-      b: ast.Bind -> &self.bound.push(b.name)
+      b: ast.Bind -> self.bound.push!(b.name)
       a: ast.Apart:
-        &self.bound.push(a.name)
+        self.bound.push!(a.name)
         for f in a.fields:
           if f.pat.is_empty():
-            &self.bound.push(f.name)
+            self.bound.push!(f.name)
           else:
-            &self.pattern(f.pat[0])
+            self.pattern!(f.pat[0])
       _ -> ()
   fn fun(self: inout Self, f: ast.Fun):
     let k = self.bound.len()
     for p in f.params:
-      &self.bound.push(p.name)
-    &self.block(f.body)
-    &self.leave(k)
+      self.bound.push!(p.name)
+    self.block!(f.body)
+    self.leave!(k)
   fn block(self: inout Self, b: [ast.Stmt]):
     let k = self.bound.len()
     for s in b:
-      &self.stmt(s)
-    &self.leave(k)
+      self.stmt!(s)
+    self.leave!(k)
   fn stmt(self: inout Self, s: ast.Stmt):
     match s.kind:
       l: ast.Let:
-        &self.expr(l.value)
-        &self.bound.push(l.name)
+        self.expr!(l.value)
+        self.bound.push!(l.name)
       a: ast.Assign:
-        &self.change(root(a.target))
-        &self.expr(a.target)
-        &self.expr(a.value)
+        self.change!(root(a.target))
+        self.expr!(a.target)
+        self.expr!(a.value)
       r: ast.Return:
         match r.value:
-          e: Expr -> &self.expr(e)
+          e: Expr -> self.expr!(e)
           None -> ()
       w: ast.While:
-        &self.expr(w.cond)
-        &self.block(w.body)
+        self.expr!(w.cond)
+        self.block!(w.body)
       f: ast.For:
-        &self.expr(f.items)
+        self.expr!(f.items)
         let k = self.bound.len()
-        &self.bound.push(f.name)
-        &self.block(f.body)
-        &self.leave(k)
-      a: ast.Arena -> &self.block(a.body)
+        self.bound.push!(f.name)
+        self.block!(f.body)
+        self.leave!(k)
+      a: ast.Arena -> self.block!(a.body)
       w: ast.WithValue:
-        &self.expr(w.value)
-        &self.bound.push(w.name)
+        self.expr!(w.value)
+        self.bound.push!(w.name)
       w: ast.With:
         for f in w.funs:
-          &self.fun(f)
-        &self.bound.push(w.name)
-      e: Expr -> &self.expr(e)
+          self.fun!(f)
+        self.bound.push!(w.name)
+      e: Expr -> self.expr!(e)
       _ -> ()
 
 fn of(e: Expr) -> [Use]:
   var w = Walk()
-  &w.expr(e)
+  w.expr!(e)
   w.out
 fn of_block(b: [ast.Stmt]) -> [Use]:
   var w = Walk()
-  &w.block(b)
+  w.block!(b)
   w.out
 fn of_arms(arms: [ast.Arm]) -> [Use]:
   var w = Walk()
-  &w.arms(arms)
+  w.arms!(arms)
   w.out
 fn of_funs(fs: [ast.Fun]) -> [Use]:
   var w = Walk()
   for f in fs:
-    &w.fun(f)
+    w.fun!(f)
   w.out
 
 # The variable that a place belongs to
@@ -161,15 +161,9 @@ fn root(e: Expr) -> Name | None:
     i: ast.Index -> root(i.sides[0])
     _ -> None
 
-# The variable that `&e` changes
+# The variable that the call `e` changes
 fn changed(e: Expr) -> Name | None:
   match e.kind:
-    t: ast.Try -> changed_by_call(t.of[0])
-    ast.Call -> changed_by_call(e)
-    _ -> root(e)
-fn changed_by_call(e: Expr) -> Name | None:
-  match e.kind:
-    t: ast.Try -> changed_by_call(t.of[0])
     c: ast.Call:
       match c.of[0].kind:
         m: ast.Member -> root(m.of[0])

@@ -1,6 +1,8 @@
 //! Runs tests/syntax against the compiler's own reader and parser.
 use std::{fs, io::Write, path::Path, process::{Command, Stdio}};
 
+mod common;
+
 fn tokens(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut it) = (vec![], String::new(), s.chars().peekable());
     while let Some(c) = it.next() {
@@ -21,10 +23,8 @@ fn tokens(s: &str) -> Vec<String> {
     out
 }
 
-/// `WATER_BIN` names another compiler to test.
 fn outcome(layer: &str, src: &str) -> String {
-    let Ok(bin) = std::env::var("WATER_BIN") else { return water::parser::outcome(layer, src) };
-    let mut c = Command::new(bin).args(["syntax-outcomes", layer]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    let mut c = Command::new(common::water()).args(["syntax-outcomes", layer]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
     c.stdin.take().unwrap().write_all(src.as_bytes()).unwrap();
     String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim_end_matches('\n').into()
 }

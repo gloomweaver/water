@@ -9,9 +9,9 @@ The compiler is written in Water and builds itself. The syntax is specified in [
 target/bootstrap/water run examples/config.water app.conf
 ```
 
-`bootstrap.sh` needs Rust, a C compiler and `qbe`. It builds the first compiler from the Rust source in `src/`, lets that one build the
-compiler in `compiler/`, and lets the result build itself twice. The last two have to be the same file, byte for byte, and pass all
-tests. `--no-test` leaves out the tests.
+`bootstrap.sh` needs git, Rust, a C compiler and `qbe`. The compiler in Rust reads only the first version of the syntax, so the chain has
+three links: Rust builds the version tagged `seed-2`, that one builds the current compiler, and the current one builds itself
+twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
 
 **Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
 
@@ -63,7 +63,7 @@ bundles and auto-threading, tasks with
 - `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
   does its job, and a thread keeps one block of the last arena for the next one.
 - `AtomicInt` is a number that tasks share. There are no other atomic types.
-- `water fmt` rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
+- `water fmt` also rewrites `&x.f()`, the old form of `x.f!()`. It rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
   blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
   a text without building or copying anything, but the text must be in memory as a whole. `json.Stream` reads from a file or connection
@@ -101,21 +101,22 @@ bundles and auto-threading, tasks with
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
   the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
   list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.
-- `Map<K, V>()` is a hash map with value semantics, like a list. `&m.set(key, value)`, `m.get(key)` (the value or `None`), `m.has(key)`,
-  `&m.remove(key)`, `len`, `keys`, `values` and `clear` do what they say, and `Map<K, V>.from(entries)` builds one from a list.
-  `m[key]` is the value of a key that must exist, so `m[key] += 1` and `&m[key].push(x)` work, and a missing key stops the program.
+- `Map<K, V>()` is a hash map with value semantics, like a list. `m.set!(key, value)`, `m.get(key)` (the value or `None`), `m.has(key)`,
+  `m.remove!(key)`, `len`, `keys`, `values` and `clear` do what they say, and `Map<K, V>.from(entries)` builds one from a list.
+  `m[key]` is the value of a key that must exist, so `m[key] += 1` and `m[key].push!(x)` work, and a missing key stops the program.
   `for e in m` gives entries with `e.key` and `e.value`, in the order they were added until the first `remove`, which moves the
   last entry into the gap. `==` ignores the order. A key can be anything that `==` compares, except floats, `SoA` and other maps.
-- `xs.sort_by(before)` sorts with a function, `&xs.swap(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
+- `xs.sort_by(before)` sorts with a function, `xs.swap!(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
 - A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
   Smaller integers then keep the lowest bits, as they do for other integers.
 - Storing a variable copies its value, unless the variable is never used again.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   the first type of the union is the value. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
-- `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `str(a, b)` makes one from any values.
+- `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
-  `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`.
+  `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`
+  node are its parts: a `string` or `braces` each. `examples/html.water` is a macro that checks HTML.
 - Importing a module makes its macros available by their plain names.
 - `comptime` code sees constants, functions and type parameters, but no variables. Functions, capabilities, `SoA` and
   addresses cannot be its result.
@@ -134,8 +135,8 @@ bundles and auto-threading, tasks with
 
 ## Layout
 
-`compiler/` is the compiler in Water, and `src/` the same compiler in Rust, which starts the bootstrap. Both print the same IR for every
-program. The modules have the same names, except that `compiler/` splits `gen.rs` into `prog` (declarations), `types`, `walk` (which
+`compiler/` is the compiler in Water. `src/` is the compiler in Rust as it was at `seed-2`. It starts the bootstrap from there, and
+cannot read what `compiler/`, `std/` and the tests look like now; only `src/ir.rs` is still in use, by the Cranelift backend. The modules have the same names, except that `compiler/` splits `gen.rs` into `prog` (declarations), `types`, `walk` (which
 variables code uses), `emit` (memory and IR), `gen` (expressions and calls) and `tasks` (what tasks may use), and that `embed.water`
 writes the library and the runtime into the compiler.
 `docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
@@ -144,7 +145,7 @@ writes the library and the runtime into the compiler.
 
 ## Tests
 
-`cargo test` runs everything with the Rust compiler, or with the one that `WATER_BIN` names: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
+`cargo test` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
 `tests/run` (programs and their output). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.

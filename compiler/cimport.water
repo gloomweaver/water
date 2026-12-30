@@ -5,7 +5,6 @@
 import reader
 import ast
 import prog
-import text
 
 type Pos = reader.Pos
 type Expr = ast.Expr
@@ -40,16 +39,16 @@ fn lex(s: Str) -> [Tok]:
       let hex = s[i..min(i + 2, n)] == "0x"
       while i < n and (is_word(s[i]) and s[i] < 128 or s[i] == 46 or (s[i] == 43 or s[i] == 45) and is_exponent(s[i - 1]) and not hex):
         i += 1
-      &out.push(Tok(kind: NUM, s: s[from..i]))
+      out.push!(Tok(kind: NUM, s: s[from..i]))
     else if is_word(c):
       while i < n and is_word(s[i]):
         i += 1
-      &out.push(Tok(kind: ID, s: s[from..i]))
+      out.push!(Tok(kind: ID, s: s[from..i]))
     else if c == 34 or c == 39:
       i += 1
       while i < n and s[i] != c:
         i += reader.either(s[i] == 92, 2, 1)
-      &out.push(Tok(kind: reader.either(c == 34, STR, CHR), s: s[from + 1..min(i, n)]))
+      out.push!(Tok(kind: reader.either(c == 34, STR, CHR), s: s[from + 1..min(i, n)]))
       i += 1
     else:
       let len = match s[i..min(i + 2, n)]:
@@ -57,7 +56,7 @@ fn lex(s: Str) -> [Tok]:
         ".." -> reader.either(s[i..min(i + 3, n)] == "...", 3, 1)
         _ -> 1
       i += len
-      &out.push(Tok(kind: OP, s: s[from..i]))
+      out.push!(Tok(kind: OP, s: s[from..i]))
   out
 
 # The bytes of a C string or character literal
@@ -66,33 +65,33 @@ fn c_bytes(s: Str) -> [U8]:
   var i = 0
   while i < s.len():
     if s[i] != 92 or i + 1 >= s.len():
-      &out.push(s[i])
+      out.push!(s[i])
       i += 1
       continue
     i += 2
     match s[i - 1..i]:
-      "n" -> &out.push(10)
-      "r" -> &out.push(13)
-      "t" -> &out.push(9)
-      "a" -> &out.push(7)
-      "b" -> &out.push(8)
-      "f" -> &out.push(12)
-      "v" -> &out.push(11)
-      "e" -> &out.push(27)
+      "n" -> out.push!(10)
+      "r" -> out.push!(13)
+      "t" -> out.push!(9)
+      "a" -> out.push!(7)
+      "b" -> out.push!(8)
+      "f" -> out.push!(12)
+      "v" -> out.push!(11)
+      "e" -> out.push!(27)
       "x":
         var v = 0
         while i < s.len() and reader.is_hex(s[i]):
           v = v * 16 + reader.hex(s[i..i + 1])
           i += 1
-        &out.push(U8(v))
+        out.push!(U8(v))
       "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7":
         var v = Int(s[i - 1]) - 48
         for _ in 0..2:
           if i < s.len() and reader.is_octal(s[i]):
             v = v * 8 + Int(s[i]) - 48
             i += 1
-        &out.push(U8(v))
-      _ -> &out.push(s[i - 1])
+        out.push!(U8(v))
+      _ -> out.push!(s[i - 1])
   out
 
 # ------------------------------------------------------------- numbers
@@ -233,9 +232,9 @@ struct Parser:
     while self.p < self.t.len():
       if self.t[self.p].kind == OP:
         match self.t[self.p].s:
-          "(" | "[" | "{":
+          "(" | "[" | "{{":
             depth += 1
-          ")" | "]" | "}":
+          ")" | "]" | "}}":
             depth -= 1
           _ -> ()
       self.p += 1
@@ -243,7 +242,7 @@ struct Parser:
         return ()
   fn skip_optional_group(self: inout Self):
     if self.is("("):
-      &self.skip_group()
+      self.skip_group!()
   # Attributes, `asm("name")` and similar. Returns the name.
   fn extras(self: inout Self) -> Str:
     var sym = ""
@@ -251,11 +250,11 @@ struct Parser:
       match self.id():
         "__attribute__" | "__attribute" | "__declspec" | "_Alignas" | "__nonnull":
           self.p += 1
-          &self.skip_optional_group()
+          self.skip_optional_group!()
         "asm" | "__asm__" | "__asm":
           self.p += 1
           let from = self.p
-          &self.skip_optional_group()
+          self.skip_optional_group!()
           sym = ""
           for i in from..self.p:
             if self.t[i].kind == STR:
@@ -273,7 +272,7 @@ struct Parser:
     var typedef = false
     var words: [Str] = []
     while true:
-      &self.extras()
+      self.extras!()
       let w = self.id()
       match w:
         "":
@@ -285,19 +284,19 @@ struct Parser:
         "extern" | "static" | "inline" | "__inline" | "__inline__" | "_Noreturn" | "register" | "volatile" | "__volatile__" -> ()
         "_Thread_local" | "__thread" | "noreturn" | "auto" -> ()
         "struct" | "union":
-          ty = &self.record(w)
+          ty = self.record!(w)
           continue
         "enum":
-          ty = &self.enumeration()?
+          ty = self.enumeration!()?
           continue
         "typeof" | "__typeof__" | "__typeof" | "_Atomic":
           self.p += 1
-          &self.skip_optional_group()
+          self.skip_optional_group!()
           ty = CTy(kind: prog.C_OTHER, name: w)
           continue
         _:
           if is_type_word(w):
-            &words.push(w)
+            words.push!(w)
           else if ty.has_value() or not words.is_empty():
             break
           else if self.types.has(w):
@@ -316,21 +315,21 @@ struct Parser:
   fn record(self: inout Self, word: Str) -> CTy:
     let from = self.p
     self.p += 1
-    &self.extras()
+    self.extras!()
     var name = self.id()
     if name == "":
       name = "#" + str(from)
     else:
       self.p += 1
     let key = word + " " + name
-    if self.is("{"):
-      var r = &self.members()
-      &self.extras()
+    if self.is("{{"):
+      var r = self.members!()
+      self.extras!()
       if word == "union":
         r.why = ", which is a union"
       else if self.packed or self.odd(from):
         r.why = ", which has an unusual layout"
-      &self.structs.set(key, r)
+      self.structs.set!(key, r)
     CTy(kind: prog.C_STRUCT, name: key)
   # Whether an attribute between `from` and the cursor changes the layout
   fn odd(self, from: Int) -> Bool:
@@ -342,59 +341,59 @@ struct Parser:
   # The members between `{` and `}`
   fn members(self: inout Self) -> Record:
     let from = self.p + 1
-    &self.skip_group()
+    self.skip_group!()
     let end = self.p
     self.p = from
     var out: [Member] = []
-    let r = &self.member_list(end - 1, &out)
+    let r = self.member_list!(end - 1, &out)
     self.p = end
     match r:
       () -> Record(members: out, why: reader.either(out.is_empty(), ", which has no members", ""))
       u: Unread -> Record(members: [], why: ", which has " + reader.either(u.msg == "", "a member that this version cannot read", u.msg))
   fn member_list(self: inout Self, end: Int, out: inout [Member]) -> () | Unread:
     while self.p < end:
-      let base = &self.specs()?
+      let base = self.specs!()?
       if self.is(";"):
         return Unread(msg: "a member without a name")
       while true:
         self.array = false
-        let d = &self.declarator(base.ty, base.constant, 0)?
+        let d = self.declarator!(base.ty, base.constant, 0)?
         if self.array:
           return Unread(msg: "an array")
         if self.is(":"):
           return Unread(msg: "a bit field")
-        &self.extras()
+        self.extras!()
         if d.name == "":
           return Unread()
-        &out.push(Member(name: d.name, ty: d.ty))
-        if &self.eat(";"):
+        out.push!(Member(name: d.name, ty: d.ty))
+        if self.eat!(";"):
           break
-        if not &self.eat(","):
+        if not self.eat!(","):
           return Unread()
     ()
 
   fn enumeration(self: inout Self) -> CTy | Unread:
     self.p += 1
-    &self.extras()
+    self.extras!()
     if self.id() != "":
       self.p += 1
     var t = CTy(kind: prog.C_INT, bits: 32, flag: true)
-    if &self.eat(":"):
-      let of = &self.specs()?
+    if self.eat!(":"):
+      let of = self.specs!()?
       t = of.ty
-    if not &self.eat("{"):
+    if not self.eat!("{{"):
       return t
     var next: Num | None = num(0)
-    while not &self.eat("}"):
+    while not self.eat!("}}"):
       let n = self.id()
       if n == "":
         return Unread()
       self.p += 1
-      &self.extras()
-      if &self.eat("="):
+      self.extras!()
+      if self.eat!("="):
         let from = self.p
         var depth = 0
-        while depth > 0 or not self.is(",") and not self.is("}"):
+        while depth > 0 or not self.is(",") and not self.is("}}"):
           if self.p >= self.t.len():
             return Unread()
           if self.is("("):
@@ -405,10 +404,10 @@ struct Parser:
         next = self.eval(self.t[from..self.p], 0)
       match next:
         v: Num:
-          &self.consts.set(n, v)
+          self.consts.set!(n, v)
           next = plus(v, num(1))
         None -> ()
-      &self.eat(",")
+      self.eat!(",")
     t
 
   # A name, if there is one, and the type around it
@@ -418,7 +417,7 @@ struct Parser:
     var ty = base
     var fixed = constant
     while true:
-      &self.extras()
+      self.extras!()
       match self.word():
         "*":
           ty = pointer(ty, fixed)
@@ -435,16 +434,16 @@ struct Parser:
     var name = ""
     if self.is_nested():
       inner = self.p + 1
-      &self.skip_group()
+      self.skip_group!()
     else if self.id() != "":
       name = self.id()
       self.p += 1
-    ty = &self.suffix(ty, fixed, depth)?
+    ty = self.suffix!(ty, fixed, depth)?
     if inner < 0:
       return Declarator(name: name, ty: ty)
     let end = self.p
     self.p = inner
-    let d = &self.declarator(ty, false, depth + 1)?
+    let d = self.declarator!(ty, false, depth + 1)?
     self.p = end
     d
   # The operator or name at the cursor
@@ -466,44 +465,44 @@ struct Parser:
   fn suffix(self: inout Self, ty: CTy, constant: Bool, depth: Int) -> CTy | Unread:
     if self.is("["):
       self.array = true
-      &self.skip_group()
+      self.skip_group!()
       # Arrays appear only as parameters or behind pointers, where they act as pointers to the element.
-      let e = &self.suffix(ty, constant, depth)?
+      let e = self.suffix!(ty, constant, depth)?
       return pointer(e, constant)
-    if not &self.eat("("):
+    if not self.eat!("("):
       return ty
     var all = [ty]
     var variadic = false
     if self.is("void") and self.is_at(")", 1):
       self.p += 1
-    while not &self.eat(")"):
-      if &self.eat("..."):
+    while not self.eat!(")"):
+      if self.eat!("..."):
         variadic = true
         continue
-      let s = &self.specs()?
-      let d = &self.declarator(s.ty, s.constant, depth + 1)?
-      &self.extras()
+      let s = self.specs!()?
+      let d = self.declarator!(s.ty, s.constant, depth + 1)?
+      self.extras!()
       if d.ty.kind == prog.C_FN:
-        &all.push(pointer(d.ty, false))
+        all.push!(pointer(d.ty, false))
       else:
-        &all.push(d.ty)
+        all.push!(d.ty)
       if self.is(")"):
         continue
-      if not &self.eat(","):
+      if not self.eat!(","):
         return Unread()
     CTy(kind: prog.C_FN, flag: variadic, inner: all)
 
   fn declaration(self: inout Self, mac: Bool) -> () | Unread:
     if self.is("_Static_assert") or self.is("static_assert"):
       return Unread()
-    let base = &self.specs()?
-    while not &self.eat(";"):
-      let d = &self.declarator(base.ty, base.constant, 0)?
-      var sym = &self.extras()
+    let base = self.specs!()?
+    while not self.eat!(";"):
+      let d = self.declarator!(base.ty, base.constant, 0)?
+      var sym = self.extras!()
       if d.name == "":
         return Unread()
       if base.typedef:
-        &self.types.set(d.name, d.ty)
+        self.types.set!(d.name, d.ty)
       else if d.ty.kind == prog.C_FN:
         # An `asm` name is the linker's name, which has an extra `_` on macOS. The backend adds that one itself.
         if sym == "":
@@ -511,39 +510,39 @@ struct Parser:
         else if mac and sym.starts_with("_"):
           sym = sym[1..sym.len()]
         let all = d.ty.inner
-        &self.funs.set(d.name, prog.CFun(home: "", sym: sym, params: all[1..all.len()], ret: all[0], variadic: d.ty.flag))
-      if self.is("{"):
-        &self.skip_group()
+        self.funs.set!(d.name, prog.CFun(home: "", sym: sym, params: all[1..all.len()], ret: all[0], variadic: d.ty.flag))
+      if self.is("{{"):
+        self.skip_group!()
         return ()
       if self.is("="):
         return Unread()
       if self.is(";"):
         continue
-      if not &self.eat(","):
+      if not self.eat!(","):
         return Unread()
     ()
   # Reads all declarations, and steps over the ones it does not understand.
   fn all(self: inout Self, mac: Bool):
     while self.p < self.t.len():
       let from = self.p
-      if &self.eat(";"):
+      if self.eat!(";"):
         continue
-      if &self.eat("__water_pack"):
+      if self.eat!("__water_pack"):
         self.packed = self.is("on")
         self.p += 1
         continue
-      match &self.declaration(mac):
+      match self.declaration!(mac):
         () -> ()
         Unread:
           self.p = from
-          &self.skip_declaration()
+          self.skip_declaration!()
   fn skip_declaration(self: inout Self):
-    while not &self.eat(";"):
+    while not self.eat!(";"):
       if self.p >= self.t.len():
         break
-      let body = self.is("{")
+      let body = self.is("{{")
       if body or self.is("(") or self.is("["):
-        &self.skip_group()
+        self.skip_group!()
       else:
         self.p += 1
       if body and not self.is(";") and not self.is("__attribute__"):
@@ -632,7 +631,7 @@ struct Parser:
       match x.kind:
         STR:
           for c in c_bytes(x.s):
-            &b.push(c)
+            b.push!(c)
         ID:
           if not self.defines.has(x.s):
             return None
@@ -640,7 +639,7 @@ struct Parser:
             s: ast.Text:
               let s = reader.unescape(s.text)
               for i in 0..s.len():
-                &b.push(s[i])
+                b.push!(s[i])
             _:
               return None
         _:
@@ -735,7 +734,7 @@ fn literal(b: [U8]) -> Value | None:
     if b[i] >= 32 and b[i] != 127:
       q += s[i..i + 1]
     else:
-      q += "\\u{" + hex(Int(b[i])) + "}"
+      q += "\\u{{" + hex(Int(b[i])) + "}}"
   Value(ty: "", kind: ast.Text(text: "\"" + q + "\""))
 fn hex(n: Int) -> Str:
   let digits = "0123456789abcdef"
@@ -792,7 +791,7 @@ struct Names:
       if m.ty.kind == prog.C_STRUCT and depth < 50:
         bad = self.problem(m.ty.name, depth + 1) != ""
       if bad:
-        return f(", whose member `{m.name}` has no Water type")
+        return ", whose member `{m.name}` has no Water type"
     reader.either(self.names.has(key), "", ", which has no name")
   # The Water name of a type, or nothing
   fn water(self, t: CTy) -> Str:
@@ -819,9 +818,9 @@ fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos:
   var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c", "-I", reader.either(dir == "", ".", dir)]
   for x in flags:
     if x.starts_with("-I"):
-      &command.push(x)
-  &command.push("-")
-  let out = match process.capture(command, f("#include \"{header}\"\n")):
+      command.push!(x)
+  command.push!("-")
+  let out = match process.capture(command, "#include \"{header}\"\n"):
     o: Output -> o
     e: IoError:
       return IoError(msg: "cannot run " + e.msg)
@@ -832,7 +831,7 @@ fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos:
     return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
   var c = Parser(t: [])
   let order = read_lines(&c, out.out)
-  &c.all(env.platform().starts_with("macos"))
+  c.all!(env.platform().starts_with("macos"))
   add_all(&p, c, order, home, pos)
 
 # Splits the output of the preprocessor into code and definitions, and returns the names of the latter in order.
@@ -848,10 +847,10 @@ fn read_lines(c: inout Parser, s: Str) -> [Str]:
       while n < d.len() and is_word(d[n]) and d[n] < 128 and d[n] != 36:
         n += 1
       if n == d.len() or d[n] != 40:
-        &c.defines.set(d[0..n], lex(d[n..d.len()]))
-        &order.push(d[0..n])
+        c.defines.set!(d[0..n], lex(d[n..d.len()]))
+        order.push!(d[0..n])
     else if l.starts_with("#undef "):
-      &c.defines.remove(l[7..l.len()].trim())
+      c.defines.remove!(l[7..l.len()].trim())
     else if l.starts_with("#pragma pack"):
       let a = l[12..l.len()].replace("(", "").replace(")", "").trim()
       code += reader.either(a == "" or a.starts_with("pop"), "__water_pack off\n", "__water_pack on\n")
@@ -868,13 +867,13 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
       let fields = e.value.members.map(fn(m: Member) -> ast.Field:
         ast.Field(name: ast.Name(s: m.name, mark: 0, pos: pos), ty: named(names.water(m.ty), pos))
       )
-      &p.structs.push(prog.Struct(generics: [], fields: fields, funs: Map<Str, Int>()))
-      &out.set(t.name, prog.Decl(kind: prog.STRUCT, at: p.structs.len() - 1))
+      p.structs.push!(prog.Struct(generics: [], fields: fields, funs: Map<Str, Int>()))
+      out.set!(t.name, prog.Decl(kind: prog.STRUCT, at: p.structs.len() - 1))
   for n in types:
     let to = names.water(c.types[n])
     if to != "" and to != n:
-      &p.aliases.push(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
-      &out.set(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
+      p.aliases.push!(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
+      out.set!(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
   for e in c.consts.entries:
     match integer(e.value):
       v: Value -> add_const(&p, &out, e.key, v, pos)
@@ -900,11 +899,11 @@ fn name_structs(c: Parser, types: [Str]) -> Map<Str, Str>:
       # `typedef struct { ... } name;` gives an anonymous struct its name.
       for n in types:
         if not out.has(key) and c.types[n] == own:
-          &out.set(key, n)
+          out.set!(key, n)
     else:
       # Struct tags may equal other names in C.
       let taken = c.funs.has(tag) or c.consts.has(tag) or c.types.has(tag) and c.types[tag] != own
-      &out.set(key, reader.either(taken, "struct_" + tag, tag))
+      out.set!(key, reader.either(taken, "struct_" + tag, tag))
   out
 fn named(n: Str, pos: Pos) -> ast.Ty:
   ast.Ty(kind: ast.Path(pos: pos, name: n, args: [], mark: 0))
@@ -912,11 +911,11 @@ fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Valu
   var ty: ast.Ty | None = None
   if v.ty != "":
     ty = named(v.ty, pos)
-  &p.consts.push(ast.Const(name: ast.Name(s: n, mark: 0, pos: pos), ty: ty, value: Expr(pos: pos, kind: v.kind)))
-  &out.set(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
+  p.consts.push!(ast.Const(name: ast.Name(s: n, mark: 0, pos: pos), ty: ty, value: Expr(pos: pos, kind: v.kind)))
+  out.set!(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
 fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):
   let params = f.params.map(fn(t: CTy) -> CTy:
     names.fix(t)
   )
-  &p.c_funs.push(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic))
-  &out.set(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))
+  p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic))
+  out.set!(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))

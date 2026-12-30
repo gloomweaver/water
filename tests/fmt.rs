@@ -1,14 +1,15 @@
 use std::{fs, io::Write, process::{Command, Stdio}};
-use water::reader::{read, Res};
 
-/// `WATER_BIN` names another compiler to test.
-fn format(s: &str, file: u32) -> Res<String> {
-    let Ok(bin) = std::env::var("WATER_BIN") else { return water::fmt::format(s, file) };
-    let mut c = Command::new(bin).args(["fmt", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+mod common;
+
+/// The formatted text, or None if the reader does not accept it.
+fn format(s: &str) -> Option<String> {
+    let mut c = Command::new(common::water()).args(["fmt", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     c.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
     let o = c.wait_with_output().unwrap();
-    assert!(o.status.success(), "{s}");
-    Ok(String::from_utf8(o.stdout).unwrap())
+    let e = String::from_utf8_lossy(&o.stderr);
+    assert!(o.status.success() || e.contains("error[R"), "{e}\n{s}");
+    o.status.success().then(|| String::from_utf8(o.stdout).unwrap())
 }
 
 fn texts(dir: &str, end: &str) -> Vec<(String, String)> {
@@ -25,16 +26,16 @@ fn texts(dir: &str, end: &str) -> Vec<(String, String)> {
 fn examples() {
     for (p, t) in texts("tests/fmt", ".in") {
         let want = fs::read_to_string(p.replace(".in", ".out")).unwrap();
-        assert_eq!(format(&t, 0).unwrap(), want, "{p}");
-        assert_eq!(format(&want, 0).unwrap(), want, "{p}, a second time");
+        assert_eq!(format(&t).unwrap(), want, "{p}");
+        assert_eq!(format(&want).unwrap(), want, "{p}, a second time");
     }
 }
 
 /// The repository's own Water code is formatted.
 #[test]
 fn own_code() {
-    for d in ["std", "examples", "tests/run"] {
-        for (p, t) in texts(d, ".water") { assert!(format(&t, 0).unwrap() == t, "run `water fmt {p}`"); }
+    for d in ["std", "examples", "tests/run", "compiler", "bench"] {
+        for (p, t) in texts(d, ".water") { assert!(format(&t).unwrap() == t, "run `water fmt {p}`"); }
     }
 }
 
@@ -43,12 +44,12 @@ fn own_code() {
 fn damaged() {
     let mut all: Vec<String> = texts("tests/syntax", ".txt").iter().flat_map(|(_, t)| t.split("\n=== ").map(|c| c.split_once('\n').map_or("", |c| c.1).split("\n---").next().unwrap().into()).collect::<Vec<String>>()).collect();
     all.extend(texts("tests/run", ".water").into_iter().chain(texts("tests/fmt", ".in")).map(|t| t.1));
-    let bits = ["", " ", "\n", "\n  ", "\n      ", ":", ":\n", "(", ")", "[", "]", ",", "<", ">", "$", "-", "&", ".", "..", "?", "|", "x", "1", " # c\n", "# c", "\n\n\n", "->", "if", "=", "'a'", "\"s\""];
+    let bits = ["", " ", "\n", "\n  ", "\n      ", ":", ":\n", "(", ")", "[", "]", ",", "<", ">", "$", "-", "&", ".", "..", "?", "|", "x", "1", " # c\n", "# c", "\n\n\n", "->", "if", "=", "'a'", "\"s\"", "{", "}", "\"{x}\"", "!:\n    ", "=>", "@", "!", "then"];
     let mut seed = 7u64;
     let mut below = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
     let mut read_ok = 0;
-    // Each case starts another compiler several times.
-    let cases = if std::env::var("WATER_BIN").is_ok() { 6_000 } else { 60_000 };
+    // Each case starts the compiler twice.
+    let cases = 12_000;
     for k in 0..cases {
         let mut s: Vec<char> = all[k % all.len()].chars().collect();
         for _ in 0..k / all.len() % 5 {
@@ -57,10 +58,9 @@ fn damaged() {
             s.splice(i..j, bits[below(bits.len())].chars());
         }
         let s: String = s.into_iter().collect();
-        if read(&s, 0).is_err() { continue; }
+        let Some(once) = format(&s) else { continue };
         read_ok += 1;
-        let once = format(&s, 0).unwrap_or_else(|e| panic!("{}: {}\n{s}", e.code, e.msg));
-        assert_eq!(format(&once, 0).unwrap(), once, "a second time, from:\n{s}");
+        assert_eq!(format(&once).unwrap(), once, "a second time, from:\n{s}");
     }
     assert!(read_ok > cases / 6, "{read_ok}");
 }

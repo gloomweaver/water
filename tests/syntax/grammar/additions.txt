@@ -1,0 +1,225 @@
+=== text with values
+fn f():
+  g("a {x + 1}", "{y}")
+--- tree (file (fn f (params) () (do (call g (text "a " (+ x 1)) (text y)))))
+=== a statement in a hole of a string
+fn f():
+  "{return 1}"
+--- error G002 2:5
+=== two expressions in a hole
+fn f():
+  "{a b}"
+--- error G005 2:7
+=== no holes in a test name
+test "a {b}":
+  c
+--- error G012 1:6
+=== no holes in patterns
+fn f():
+  match a:
+    "{b}" -> 1
+--- error G004 3:5
+=== short functions
+fn f():
+  xs.map(x => x.name)
+  xs.fold(0, (sum, x) => sum + x)
+  run(() => tick(clock))
+--- tree (file (fn f (params) () (do (call (. xs map) (=> (x) (do (. x name)))) (call (. xs fold) 0 (=> (sum x) (do (+ sum x)))) (call run (=> () (do (call tick clock)))))))
+=== the arrow binds loosest
+fn f():
+  g(x => not a or b, by: y => z => y < z)
+--- tree (file (fn f (params) () (do (call g (=> (x) (do (or (not a) b))) (: by (=> (y) (do (=> (z) (do (< y z))))))))))
+=== a short function as an operand
+fn f():
+  a + x => x
+--- error G005 2:9
+=== parameters of short functions have no types
+fn f():
+  g((x: Int) => x)
+--- error G005 2:7
+=== a reserved word as a parameter
+fn f():
+  g(if => 1)
+--- error G011 2:5
+=== a choice on one line
+fn f():
+  let i = if a or b then c + 1 else -1
+--- tree (file (fn f (params) () (do (let i (if (or a b) (do (+ c 1)) (do (neg 1)))))))
+=== choices in a row
+fn f():
+  if a then 1 else if b then 2 else 3 + 4
+--- tree (file (fn f (params) () (do (if a (do 1) (do (if b (do 2) (do (+ 3 4))))))))
+=== a choice needs `else`
+fn f():
+  if a then b
+--- error G005 2:13
+=== `else` stands on the same line
+fn f():
+  if a then b
+  else c
+--- error G005 2:13
+=== `then` is reserved
+fn f():
+  let then = 1
+--- error G011 2:7
+=== taking a struct apart
+fn f():
+  match i:
+    Add(dst, a, b) -> 1
+    Move(dst, from: Const(value)) if dst > 1 -> 2
+    ir.Jump(to: 0 | LAST) -> 3
+    whole: Call(args: rest: _) -> 4
+    Pair<Int>(a: x: Int, b: Int, c: _) -> 5
+    End() -> 6
+--- tree (file (fn f (params) () (do (match i (arm (apart Add dst a b) 1) (arm (apart Move dst (: from (apart Const value))) (when (> dst 1)) 2) (arm (apart ir.Jump (: to (alt 0 LAST))) 3) (arm (apart [whole] Call (: args (bind rest _))) 4) (arm (apart (inst Pair Int) (: a (bind x Int)) (: b (is Int)) (: c _)) 5) (arm (apart End) 6)))))
+=== a field pattern starts with a name
+fn f():
+  match i:
+    Add(1) -> 1
+--- error G012 3:9
+=== no alternatives that take apart
+fn f():
+  match i:
+    Add(a) | Sub(a) -> 1
+--- error G005 3:12
+=== calls that change their receiver
+fn f():
+  items.push!(3)
+  let l = r.next!(&b)?
+  b.row!().cell!("a")
+  xs[0].go!()
+--- tree (file (fn f (params) () (do (call (! (. items push)) 3) (let l (? (call (! (. r next)) (& b)))) (call (! (. (call (! (. b row))) cell)) "a") (call (! (. (index xs 0) go))))))
+=== the old form
+fn f():
+  &a.b.push(1)
+--- error G014 2:4
+=== the old form with `?`
+fn f():
+  let x = g(&a.next()?)
+--- error G014 2:14
+=== `&` still marks arguments
+fn f():
+  g(&a.b[0], c & d.e())
+--- tree (file (fn f (params) () (do (call g (& (index (. a b) 0)) (& c (call (. d e)))))))
+=== `!` without a call
+fn f():
+  a.b! + 1
+--- error G007 2:8
+=== `!` after a function
+fn f():
+  a!(1)
+--- error G005 2:4
+=== `!` is not `not`
+fn f():
+  if !a:
+    b
+--- error G002 2:6
+=== a block as the last argument
+fn f():
+  ui.column(gap: 8):
+    a
+    b
+  xs[0](1):
+    c
+  let x = column(8):
+    d
+--- tree (file (fn f (params) () (do (call (. ui column) (: gap 8) (block (do a b))) (call (index xs 0) 1 (block (do c))) (let x (call column 8 (block (do d)))))))
+=== a block after a name with arguments is a macro call until macros are known
+fn f():
+  column(8):
+    a
+--- tree (file (fn f (params) () (do (macrocall column (group (parens (group 8))) (block (group a))))))
+=== the block of a header
+fn f():
+  if g(1):
+    a
+  while xs.any(x => p(x)):
+    b
+  for x in ys(2):
+    c
+  match h(3):
+    _ -> d
+--- tree (file (fn f (params) () (do (if (call g 1) (do a)) (while (call (. xs any) (=> (x) (do (call p x)))) (do b)) (for x (call ys 2) (do c)) (match (call h 3) (arm _ d)))))
+=== parentheses give the block back
+fn f():
+  if (g(1):
+    a
+  ):
+    b
+--- tree (file (fn f (params) () (do (if (call g 1 (block (do a))) (do b)))))
+=== nothing after the block of a call
+fn f():
+  (g(1):
+    a
+  ).b()
+--- tree (file (fn f (params) () (do (call (. (call g 1 (block (do a))) b)))))
+=== block macros as values
+fn f():
+  let a = table:
+    w = 80
+  return html!:
+    <p>{x}</p>
+--- tree (file (fn f (params) () (do (let a (macrocall table (group) (block (group w = 80)))) (return (macrocall html (group) (text (group "<p>") (group (braces (group x))) (group "</p>\n")))))))
+=== tagged text as a value
+fn f():
+  db.query(sql"id = {id}", re"\d")
+--- tree (file (fn f (params) () (do (call (. db query) (macrocall sql (group) (text (group "id = ") (group (braces (group id))))) (macrocall re (group) (text (group "\\d")))))))
+=== tagged text in a header
+fn f():
+  if m(re"x"):
+    a
+  while re"y".has(b):
+    c
+--- tree (file (fn f (params) () (do (if (call m (macrocall re (group) (text (group "x")))) (do a)) (while (call (. (macrocall re (group) (text (group "y"))) has) b) (do c)))))
+=== a raw block with arguments
+fn f():
+  table(border: 1)!:
+    x
+--- tree (file (fn f (params) () (do (macrocall table (group (parens (group border : 1))) (text (group "x\n"))))))
+=== a choice as an argument of a header
+fn f():
+  if (if a then b else c):
+    d
+--- tree (file (fn f (params) () (do (if (if a (do b) (do c)) (do d)))))
+=== attributes
+@json(rename: "camel")
+@debug
+struct User:
+  @skip
+  password: Str
+  name: Str
+--- tree (file (attribute json (parens (group rename : "camel"))) (attribute debug) (struct User (attribute skip) (field password Str) (field name Str)))
+=== an attribute needs an item
+struct A:
+  a: Int
+@json
+--- error G001 3:1
+=== an attribute needs a member
+struct A:
+  a: Int
+  @skip
+--- error G001 3:3
+=== an attribute on the line of the item
+@json struct A:
+  a: Int
+fn f():
+  a
+--- error G005 1:7
+=== an attribute without a name
+@(1)
+fn f():
+  a
+--- error G012 1:2
+=== an attribute before a statement
+fn f():
+  @a
+  b
+--- error G002 2:3
+=== the rest of a macro's arguments
+macro list_of(first, ..rest):
+  a
+--- tree (file (macro list_of (first ..rest) (do a)))
+=== the rest comes last
+macro m(..rest, last):
+  a
+--- error G007 1:9

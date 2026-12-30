@@ -1,5 +1,4 @@
 # Water IR: what the compiler writes and every backend reads. `docs/ir.md` describes it.
-import text
 
 # The lines of C that go with a program, without their mark
 fn c_part(ir: Str) -> Str:
@@ -23,8 +22,8 @@ fn qbe(ir: Str, platform: Str) -> Str:
       out += l + "\n"
       body = ""
       vectors = ""
-    else if l == "}":
-      out += vectors + body + "}\n"
+    else if l == "}}":
+      out += vectors + body + "}}\n"
       body = ""
       vectors = ""
     else if l.starts_with("\t"):
@@ -51,16 +50,16 @@ fn qbe_line(l: Str, x86: Bool, vectors: inout Str) -> Str:
       let args = rest[min(end + 1, rest.len())..rest.len()]
       let name = op.replace(".", "_")
       if class == "v":
-        vectors += f("\t{to} =l alloc8 16\n")
+        vectors += "\t{to} =l alloc8 16\n"
         if op == "loadv":
-          return f("\tblit {args}, {to}, 16")
+          return "\tblit {args}, {to}, 16"
         let from = match op:
           "splat.s" -> "s"
           "splat.d" -> "d"
           "splat.b" | "splat.h" | "splat.w" -> "w"
           _ -> "l"
         let list = args.replace(", ", ", l ")
-        return f("\tcall $rt_{name}(l {to}, {from} {list})")
+        return "\tcall $rt_{name}(l {to}, {from} {list})"
       var from = ""
       match op:
         "ctz" | "clz" | "popcnt" | "vany":
@@ -74,7 +73,7 @@ fn qbe_line(l: Str, x86: Bool, vectors: inout Str) -> Str:
             from = "l"
       if from == "":
         return l
-      f("\t{to} ={class} call $rt_{name}({from} {args})")
+      "\t{to} ={class} call $rt_{name}({from} {args})"
 
 # ------------------------------------------------------------- reading
 
@@ -124,7 +123,7 @@ fn words(l: Str, line: Int) -> [Str] | IoError:
     else if c == 36 or c == 37 or c == 64 or c == 45 or is_name(c):
       while i < l.len() and is_name(l[i]):
         i += 1
-    &out.push(l[from..i])
+    out.push!(l[from..i])
   out
 
 # The words of one line, and how far they are read
@@ -144,22 +143,22 @@ struct Line:
     self.i += 1
     true
   fn need(self: inout Self, w: Str) -> () | IoError:
-    if &self.eat(w):
+    if self.eat!(w):
       return ()
-    wrong(self.n, f("expected `{w}`"))
+    wrong(self.n, "expected `{w}`")
   fn class(self: inout Self) -> Str | IoError:
-    let c = &self.next()
+    let c = self.next!()
     if c.len() == 1 and "wlsdv".contains(c):
       return c
-    wrong(self.n, f("`{c}` is not a class"))
+    wrong(self.n, "`{c}` is not a class")
   # A name with this mark in front
   fn name(self: inout Self, mark: Str) -> Str | IoError:
-    let w = &self.next()
+    let w = self.next!()
     if w.len() > 1 and w.starts_with(mark):
       return w
     wrong(self.n, "a name is missing")
   fn value(self: inout Self) -> Str | IoError:
-    let w = &self.next()
+    let w = self.next!()
     if w.starts_with("%") or w.starts_with("$"):
       return w
     self.number(w)
@@ -167,27 +166,27 @@ struct Line:
     let from = Int(w.starts_with("-"))
     for i in from..w.len():
       if w[i] < 48 or w[i] > 57:
-        return wrong(self.n, f("`{w}` is not a number"))
+        return wrong(self.n, "`{w}` is not a number")
     if w.len() == from or w.len() > 20:
-      return wrong(self.n, f("`{w}` is not a number"))
+      return wrong(self.n, "`{w}` is not a number")
     w
   # Values with their classes between parentheses, or registers for the parameters of a function
   fn list(self: inout Self, classes: inout Str, params: Bool) -> [Str] | IoError:
     var out: [Str] = []
-    &self.need("(")?
-    while not &self.eat(")"):
+    self.need!("(")?
+    while not self.eat!(")"):
       if not out.is_empty():
-        &self.need(",")?
-      classes += &self.class()?
+        self.need!(",")?
+      classes += self.class!()?
       if params:
-        &out.push(&self.name("%")?)
+        out.push!(self.name!("%")?)
       else:
-        &out.push(&self.value()?)
+        out.push!(self.value!()?)
     out
   fn end(self) -> () | IoError:
     if self.i < self.ws.len():
       let w = self.ws[self.i]
-      return wrong(self.n, f("unexpected `{w}`"))
+      return wrong(self.n, "unexpected `{w}`")
     ()
 
 fn parse(ir: Str) -> Module | IoError:
@@ -200,45 +199,45 @@ fn parse(ir: Str) -> Module | IoError:
       continue
     var x = Line(ws: words(l, n)?, n: n)
     if open:
-      if &x.eat("}"):
+      if x.eat!("}}"):
         open = false
         let last = m.funs.len() - 1
         close(m.funs[last], n)?
       else:
         let at = m.funs.len() - 1
         add_line(&m.funs[at], &x)?
-    else if &x.eat("data"):
-      &m.data.push(&x.name("$")?)
+    else if x.eat!("data"):
+      m.data.push!(x.name!("$")?)
       data(&x)?
     else:
-      let export = &x.eat("export")
-      &x.need("function")?
+      let export = x.eat!("export")
+      x.need!("function")?
       open = true
-      &m.funs.push(head(&x, export)?)
+      m.funs.push!(head(&x, export)?)
     x.end()?
   if open:
     return wrong(n, "a function has no end")
   m
 
 fn data(x: inout Line) -> () | IoError:
-  &x.need("=")?
-  if &x.eat("align"):
-    let n = &x.next()
+  x.need!("=")?
+  if x.eat!("align"):
+    let n = x.next!()
     x.number(n)?
-  &x.need("{")?
+  x.need!("{{")?
   while true:
-    let kind = &x.next()
-    let w = &x.next()
+    let kind = x.next!()
+    let w = x.next!()
     match kind:
       "b" if w.starts_with("\"") -> octal(w, x.n)?
       "l" if w.starts_with("$") -> ()
       "b" | "l" | "z":
         x.number(w)?
       _:
-        return wrong(x.n, f("`{kind}` cannot be in data"))
-    if not &x.eat(","):
+        return wrong(x.n, "`{kind}` cannot be in data")
+    if not x.eat!(","):
       break
-  &x.need("}")
+  x.need!("}}")
 fn octal(s: Str, line: Int) -> () | IoError:
   var i = 0
   while i < s.len():
@@ -253,11 +252,11 @@ fn octal(s: Str, line: Int) -> () | IoError:
 fn head(x: inout Line, export: Bool) -> Fun | IoError:
   var ret = ""
   if not x.peek().starts_with("$"):
-    ret = &x.class()?
-  let name = &x.name("$")?
+    ret = x.class!()?
+  let name = x.name!("$")?
   var classes = ""
-  let params = &x.list(&classes, true)?
-  &x.need("{")?
+  let params = x.list!(&classes, true)?
+  x.need!("{{")?
   Fun(name: name, export: export, ret: ret, params: params, classes: classes, blocks: [])
 
 fn is_end(op: Str) -> Bool:
@@ -269,35 +268,35 @@ fn add_line(fun: inout Fun, x: inout Line) -> () | IoError:
     let k = fun.blocks[n - 1].ins.len()
     ends = k > 0 and is_end(fun.blocks[n - 1].ins[k - 1].op)
   if x.peek().starts_with("@"):
-    let label = &x.name("@")?
+    let label = x.name!("@")?
     # A block without an end continues with the next.
     if not ends:
-      &fun.blocks[n - 1].ins.push(Ins(line: x.n, op: "jmp", args: [label]))
-    &fun.blocks.push(Block(label: label))
+      fun.blocks[n - 1].ins.push!(Ins(line: x.n, op: "jmp", args: [label]))
+    fun.blocks.push!(Block(label: label))
     return ()
   if ends:
     return wrong(x.n, "an instruction needs a label before it")
   var to = ""
   var class = ""
   if x.peek().starts_with("%"):
-    to = &x.name("%")?
-    &x.need("=")?
-    class = &x.class()?
-  let op = &x.next()
+    to = x.name!("%")?
+    x.need!("=")?
+    class = x.class!()?
+  let op = x.next!()
   var i = Ins(line: x.n, op: op, to: to, class: class)
   if op == "call":
-    &i.args.push(&x.value()?)
-    for a in &x.list(&i.classes, false)?:
-      &i.args.push(a)
+    i.args.push!(x.value!()?)
+    for a in x.list!(&i.classes, false)?:
+      i.args.push!(a)
   else:
     while x.i < x.ws.len():
       if not i.args.is_empty():
-        &x.need(",")?
+        x.need!(",")?
       if x.peek().starts_with("@"):
-        &i.args.push(&x.name("@")?)
+        i.args.push!(x.name!("@")?)
       else:
-        &i.args.push(&x.value()?)
-  &fun.blocks[n - 1].ins.push(i)
+        i.args.push!(x.value!()?)
+  fun.blocks[n - 1].ins.push!(i)
   ()
 fn close(fun: Fun, line: Int) -> () | IoError:
   let n = fun.blocks.len()
@@ -381,12 +380,12 @@ fn verify(ir: Str) -> () | IoError:
   for x in m.funs:
     if signatures.has(x.name):
       return IoError(msg: x.name + " is there twice")
-    &signatures.set(x.name, Signature(classes: x.classes, ret: x.ret, known: true))
+    signatures.set!(x.name, Signature(classes: x.classes, ret: x.ret, known: true))
   var names = Map<Str, Bool>()
   for d in m.data:
     if names.has(d) or signatures.has(d):
       return IoError(msg: d + " is there twice")
-    &names.set(d, true)
+    names.set!(d, true)
   for x in m.funs:
     verify_fun(x, &signatures)?
   ()
@@ -394,18 +393,18 @@ fn verify(ir: Str) -> () | IoError:
 fn verify_fun(fun: Fun, signatures: inout Map<Str, Signature>) -> () | IoError:
   var classes = Map<Str, Str>()
   for i in 0..fun.params.len():
-    &classes.set(fun.params[i], fun.classes[i..i + 1])
+    classes.set!(fun.params[i], fun.classes[i..i + 1])
   var labels = Map<Str, Int>()
   for b in 0..fun.blocks.len():
     let label = fun.blocks[b].label
     if labels.has(label):
       return IoError(msg: label + " is placed twice")
-    &labels.set(label, b)
+    labels.set!(label, b)
     for i in fun.blocks[b].ins:
       if i.to != "":
         if classes.has(i.to):
           return wrong(i.line, i.to + " is set twice")
-        &classes.set(i.to, i.class)
+        classes.set!(i.to, i.class)
   let set = ways(fun, classes, labels)?
   for b in 0..fun.blocks.len():
     match set[b]:
@@ -416,28 +415,28 @@ fn verify_fun(fun: Fun, signatures: inout Map<Str, Signature>) -> () | IoError:
         for i in fun.blocks[b].ins:
           verify_ins(fun, i, b, now, classes, &signatures)?
           if i.to != "":
-            &now.set(i.to, true)
+            now.set!(i.to, true)
   ()
 
 # The registers that are set at the start of each block, on every way there
 fn ways(fun: Fun, classes: Map<Str, Str>, labels: Map<Str, Int>) -> [Map<Str, Bool> | None] | IoError:
   var set: [Map<Str, Bool> | None] = []
   for _ in fun.blocks:
-    &set.push(None)
+    set.push!(None)
   var start = Map<Str, Bool>()
   for x in fun.params:
-    &start.set(x, true)
+    start.set!(x, true)
   set[0] = start
   var todo = [0]
   while not todo.is_empty():
-    let b = (&todo.pop()).expect("a block")
+    let b = (todo.pop!()).expect("a block")
     var now = set[b].expect("a way here")
     for i in fun.blocks[b].ins:
       if i.to != "":
-        &now.set(i.to, true)
+        now.set!(i.to, true)
       for a in i.args:
         if a.starts_with("%") and not classes.has(a):
-          return wrong(i.line, f("{fun.name} never sets {a}"))
+          return wrong(i.line, "{fun.name} never sets {a}")
         if not a.starts_with("@"):
           continue
         if not labels.has(a):
@@ -446,15 +445,15 @@ fn ways(fun: Fun, classes: Map<Str, Str>, labels: Map<Str, Int>) -> [Map<Str, Bo
         match set[to]:
           None:
             set[to] = now
-            &todo.push(to)
+            todo.push!(to)
           old: Map<Str, Bool>:
             var both = Map<Str, Bool>()
             for x in old.keys():
               if now.has(x):
-                &both.set(x, true)
+                both.set!(x, true)
             if both.len() < old.len():
               set[to] = both
-              &todo.push(to)
+              todo.push!(to)
   set
 
 fn verify_ins(fun: Fun, i: Ins, block: Int, now: Map<Str, Bool>, classes: Map<Str, Str>, signatures: inout Map<Str, Signature>) -> () | IoError:
@@ -469,9 +468,9 @@ fn verify_ins(fun: Fun, i: Ins, block: Int, now: Map<Str, Bool>, classes: Map<St
     let s = match shape(i.op):
       s: Shape -> s
       None:
-        return wrong(i.line, f("unknown instruction `{i.op}`"))
+        return wrong(i.line, "unknown instruction `{i.op}`")
     if (i.to == "") != (s.gives == "") or not s.gives.contains(i.class):
-      return wrong(i.line, f("`{i.op}` cannot give a `{i.class}`"))
+      return wrong(i.line, "`{i.op}` cannot give a `{i.class}`")
     want = s.args.replace("=", i.class)
     if i.op == "alloc8" and block > 0:
       return wrong(i.line, "`alloc8` belongs in the first block")
@@ -486,27 +485,27 @@ fn verify_ins(fun: Fun, i: Ins, block: Int, now: Map<Str, Bool>, classes: Map<St
         return wrong(i.line, a + " is not always set here")
       # A `w` may be the lower half of an `l`.
       if have != c and not (c == "w" and have == "l"):
-        return wrong(i.line, f("{a} has class {have}, not {c}"))
+        return wrong(i.line, "{a} has class {have}, not {c}")
     else if a.starts_with("$"):
       if c != "l":
         return wrong(i.line, a + " is an `l`")
     else if a.starts_with("@") != (c == "@") or c == "v":
-      return wrong(i.line, f("`{a}` cannot be here"))
+      return wrong(i.line, "`{a}` cannot be here")
   if i.op == "call" and i.args[0].starts_with("$"):
     return verify_call(i, &signatures)
   ()
 fn other_count(op: Str) -> Str:
   if op == "ret":
     return "this `ret` does not fit the function"
-  f("`{op}` has another number of operands")
+  "`{op}` has another number of operands"
 fn verify_call(i: Ins, signatures: inout Map<Str, Signature>) -> () | IoError:
   let name = i.args[0]
   if not signatures.has(name):
-    &signatures.set(name, Signature(classes: i.classes, ret: i.class, known: false))
+    signatures.set!(name, Signature(classes: i.classes, ret: i.class, known: false))
   let s = signatures[name]
   # A result may stay unused.
   if s.classes != i.classes or i.class != "" and s.ret != i.class and (s.known or s.ret != ""):
-    return wrong(i.line, f("this call of {name} passes `{i.classes}` for `{i.class}`, but another place has `{s.classes}` for `{s.ret}`"))
+    return wrong(i.line, "this call of {name} passes `{i.classes}` for `{i.class}`, but another place has `{s.classes}` for `{s.ret}`")
   if s.ret == "":
     signatures[name] = Signature(classes: s.classes, ret: i.class, known: s.known)
   ()

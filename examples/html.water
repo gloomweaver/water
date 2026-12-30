@@ -1,0 +1,90 @@
+# Checks and builds HTML at compile time.
+#
+#   html!:
+#     <p class="{kind}">{text}</p>
+#
+# Text and attribute values from holes are escaped. A hole can hold an `if` or a `for` whose blocks give HTML again, or a value that
+# is `Html` already.
+struct Html:
+  text: Str
+
+fn escape(s: Str) -> Str:
+  s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+
+# What a hole gives in the page
+fn show(v: Html | Str | Int) -> Str:
+  match v:
+    Html(text) -> text
+    s: Str -> escape(s)
+    n: Int -> str(n)
+
+const KNOWN = " a article b body br button code div em footer form h1 h2 h3 head header hr html i img input label li link main meta nav ol option p pre section select small span strong table tbody td th thead title tr u ul "
+const EMPTY = " br hr img input link meta "
+
+fn is_name(c: U8) -> Bool:
+  c >= 97 and c <= 122 or c >= 48 and c <= 57 or c == 45
+
+# Follows the tags through the pieces of text between the holes.
+struct Tags:
+  open: [Str] = []
+  inside: Bool = false  # between `<` and `>`
+
+  fn read(self: inout Self, part: Ast):
+    let s = part.text()
+    var i = 0
+    while i < s.len():
+      if self.inside:
+        self.inside = s[i] != 62
+        i += 1
+        continue
+      if s[i] != 60:
+        i += 1
+        continue
+      let close = i + 1 < s.len() and s[i + 1] == 47
+      let from = if close then i + 2 else i + 1
+      var end = from
+      while end < s.len() and is_name(s[end]):
+        end += 1
+      let tag = s[from..end]
+      if not KNOWN.contains(" {tag} "):
+        Ast.error(part, "`<{tag}>` is no HTML tag")
+      if close:
+        match self.open.pop!():
+          last: Str if last == tag -> ()
+          last: Str -> Ast.error(part, "`</{tag}>` closes `<{last}>`")
+          None -> Ast.error(part, "`</{tag}>` closes nothing")
+      else if not EMPTY.contains(" {tag} "):
+        self.open.push!(tag)
+      self.inside = true
+      i = end
+
+# A hole that is a statement collects what its blocks give.
+fn hole(line: Ast) -> Ast:
+  let first = line.at(0)
+  if first.kind() != "ident" or first.text() != "for":
+    return quote:
+      show($line)
+  var head: [Ast] = []
+  for i in 0..line.len() - 1:
+    head.push!(line.at(i))
+  let body = line.block()
+  quote:
+    var out = ""
+    $..head:
+      out += show($body)
+    out
+
+macro html(page):
+  var tags = Tags()
+  var parts: [Ast] = []
+  for part in page.groups():
+    if part.kind() == "string":
+      tags.read!(part)
+      parts.push!(part)
+    else:
+      parts.push!(hole(part.at(0)))
+  match tags.open.pop!():
+    tag: Str -> Ast.error(page, "`<{tag}>` is never closed")
+    None -> ()
+  quote:
+    Html(text: [$..parts].join(""))

@@ -41,7 +41,11 @@ for name, src, flags in [("hello", f"{TMP}/hello.water", []), ("sqlite", "exampl
     front = best([WATER, "ir", *flags, src], 15)
     ir = output([WATER, "ir", *flags, src]).decode()
     open(f"{x}.ir", "w").write(ir)
-    open(f"{x}.ssa", "w").write("".join(l + "\n" for l in ir.splitlines() if not l.startswith("c ")))
+    # What QBE gets: a stand-in keeps a copy.
+    os.makedirs(f"{TMP}/bin", exist_ok=True)
+    with open(f"{TMP}/bin/qbe", "w") as f: f.write(f'#!/bin/sh\nfor a in "$@"; do last="$a"; done\ncp "$last" {x}.ssa\nexec {shutil.which("qbe")} "$@"\n')
+    os.chmod(f"{TMP}/bin/qbe", 0o755)
+    subprocess.run([WATER, "build", "--backend=qbe", *flags, src, "-o", x], check=True, cwd=ROOT, env={**os.environ, "PATH": f"{TMP}/bin:" + os.environ["PATH"]})
     q = best(["qbe", "-o", f"{x}.s", f"{x}.ssa"], 15)[0] + best(["as", "-o", f"{x}.q.o", f"{x}.s"], 15)[0]
     c = best([CLIF, f"{x}.ir", f"{x}.o"], 15)[0]
     l = best(["cc", "-o", x, f"{x}.o", f"{TMP}/rt.o", *flags, "-lpthread", "-lm"], 15)[0]

@@ -11,17 +11,17 @@ class Err(Exception):
     def __init__(self, code, pos): self.code, self.pos = code, pos
 
 class N:
-    """kind: id num str char op dir | parens brackets braces angles | block | group"""
+    """kind: id num str char op dir | parens brackets braces angles text | block | group"""
     def __init__(self, kind, pos, text=None, kids=None):
-        self.kind, self.pos, self.text, self.kids = kind, pos, text, kids
+        self.kind, self.pos, self.text, self.kids, self.raw = kind, pos, text, kids, None
     def dump(self):
         if self.kids is None: return self.text
         return "(" + " ".join([self.kind] + [k.dump() for k in self.kids]) + ")"
 
 # ---------------------------------------------------------------- reader
 
-OPS = ("<<= >>= ..= -> == != <= >= << >> .. += -= *= /= %= &= |= ^= "
-       "+ - * / % = < > ! & | ^ ~ . ? $ :").split()
+OPS = ("<<= >>= ..= -> => == != <= >= << >> .. += -= *= /= %= &= |= ^= "
+       "+ - * / % = < > ! & | ^ ~ . ? $ : @").split()
 OPEN = {"(": "parens", "[": "brackets", "{": "braces"}
 CLOSE = {"parens": ")", "brackets": "]", "braces": "}", "angles": ">"}
 NUM = re.compile(r"0x[0-9A-Fa-f]+(_[0-9A-Fa-f]+)*|0o[0-7]+(_[0-7]+)*|0b[01]+(_[01]+)*"
@@ -31,7 +31,7 @@ IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 class Reader:
     def __init__(self, src):
         self.s, self.i, self.line, self.start = src, 0, 1, 0
-        self.indent = 0
+        self.indent, self.flat = 0, False   # flat: in a hole of a string, which ends on its line
 
     def pos(self, i=None): return (self.line, (self.i if i is None else i) - self.start + 1)
     def ch(self, k=0): return self.s[self.i + k] if self.i + k < len(self.s) else ""
@@ -97,7 +97,7 @@ class Reader:
                 if inside and self.ch() and self.ch() in ")]}": return N("group", pos, kids=nodes), "closer"
                 return N("group", pos, kids=nodes), "line"
 
-    def op_here(self): return any(self.s.startswith(o, self.i) for o in OPS)
+    def op_here(self): return self.ch() != "@" and any(self.s.startswith(o, self.i) for o in OPS)
 
     def term(self, nodes, base, outer, inside):
         """Reads one node. True when it was a block."""
@@ -105,8 +105,10 @@ class Reader:
         if c in "\0\r\ufeff": raise Err("R001", pos)
         if c in OPEN: nodes.append(self.bracket(OPEN[c])); return False
         if c in ")]}": raise Err("R010", pos)
-        if c in "@;`\\": raise Err("R015", pos)
-        if c in "\"'": nodes.append(self.quoted(c)); return False
+        if c in ";`\\": raise Err("R015", pos)
+        if c in "\"'":
+            tag = c == '"' and nodes and nodes[-1].kind == "id" and re.match(r"\w", self.s[self.i - 1])
+            nodes.append(self.text(tag) if c == '"' else self.quoted(c)); return False
         if c in "0123456789": nodes.append(self.number()); return False
         if c == "#":
             m = IDENT.match(self.s, self.i + 1); self.i = m.end()
@@ -116,6 +118,9 @@ class Reader:
         if c == "<" and self.i > 0 and nodes and nodes[-1].kind == "id" \
                 and re.match(r"\w", self.s[self.i - 1]) and re.match(r"[A-Za-z_(\[$]", self.ch(1)):
             nodes.append(self.bracket("angles")); return False
+        if re.match(r"!:[ \t]*(#[^A-Za-z_\n][^\n]*|#)?\r?(\n|$)", self.s[self.i:]):
+            self.i += 2; self.inline_space()
+            nodes.append(self.raw(pos, base)); return True
         for o in OPS:
             if self.s.startswith(o, self.i): break
         else: raise Err("R001", pos)
@@ -137,7 +142,7 @@ class Reader:
         while True:
             self.inline_space()
             if self.at_eol():
-                if angle or not self.next_line(): raise Err("R009", pos)
+                if angle or self.flat or not self.next_line(): raise Err("R009", pos)
             c = self.ch()
             if c == closer:
                 self.i += 1
@@ -150,7 +155,7 @@ class Reader:
             if c in ")]}": raise Err("R009", pos) if angle else Err("R010", self.pos())
             if ended: raise Err("R013", self.pos())
             if not nodes: gpos, base = self.pos(), self.indent
-            if angle and c == ":" and re.match(r":[ \t]*(#[^A-Za-z_]|#?\r?\n|#?$)", self.s[self.i:]):
+            if (angle or self.flat) and c in ":!" and re.match(r"!?:[ \t]*(#[^A-Za-z_]|#?\r?\n|#?$)", self.s[self.i:]):
                 raise Err("R009", pos)
             ended = self.term(nodes, base, [], True)
 
@@ -160,23 +165,85 @@ class Reader:
         if re.match(r"[A-Za-z0-9_]", self.ch()): raise Err("R005", pos)
         return N("num", pos, m[0])
 
+    def text(self, tag):
+        """A string. Its holes, or a name directly in front, make it a `text` node."""
+        pos, start, kids, end = self.pos(), self.i, [], None
+        if self.s.startswith('""', self.i + 1): raise Err("R015", pos)
+        self.i += 1; at, b = self.pos(), self.i
+        def piece():
+            if self.i > b: kids.append(self.piece(at, self.s[b:self.i], tag))
+        while self.ch() != '"':
+            if self.at_eol(): raise Err("R003", pos)
+            if self.ch() == "\\" and not tag: self.i += self.escape()
+            elif self.hole_here():
+                piece(); was, self.flat = self.flat, True
+                kids.append(self.hole()); self.flat = was; at, b = self.pos(), self.i
+        piece(); self.i += 1
+        if not tag and all(k.kids[0].kind == "str" for k in kids): return N("str", pos, self.s[start:self.i])
+        t = N("text", pos, kids=kids); t.raw = "tag" if tag else None; return t
+    def piece(self, pos, t, raw):
+        if raw: t = t.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+        return N("group", pos, kids=[N("str", pos, '"' + t + '"')])
+    def hole_here(self):
+        """Moves past one character, or stays at the `{` of a hole and returns True."""
+        c = self.ch()
+        if c in "\0\r\ufeff": raise Err("R001", self.pos())
+        if c not in "{}": self.i += 1; return False
+        if self.ch(1) == c: self.i += 2; return False
+        if c == "}": raise Err("R016", self.pos())
+        return True
+    def hole(self):
+        pos = self.pos(); h = self.bracket("braces")
+        if len(h.kids) != 1: raise Err("R016", pos)
+        return N("group", pos, kids=[h])
+
+    def raw(self, pos, base):
+        """The lines below `!:`, up to one that is not deeper than column `base`."""
+        was, self.flat = self.flat, False
+        lines, blank = [], 0   # a line is [column 1, spaces, kids]
+        while self.ch():
+            self.newline()
+            rest = re.compile(r"[^\n]*").match(self.s, self.i)[0].rstrip("\r")
+            if not rest.strip(" \t"): self.i += len(rest); blank += 1; continue
+            n = len(rest) - len(rest.lstrip(" "))
+            if n < base: break
+            for k in range(blank): lines.append((None, [self.piece((self.line - blank + k, 1), "\n", True)]))
+            blank, kids, at, b, head = 0, [], (self.line, n + 1), self.i + n, None
+            self.i = b
+            while True:
+                eol = self.at_eol()
+                if not eol and not self.hole_here(): continue
+                t = self.s[b:self.i] + ("\n" if eol else "")
+                if head is None: head = (at, t)
+                elif t: kids.append(self.piece(at, t, True))
+                if eol: break
+                kids.append(self.hole()); at, b = self.pos(), self.i
+            lines.append((head[0], n, head[1], kids))
+        if not lines: raise Err("R008", pos)
+        least, out = min(l[1] for l in lines if l[0]), []
+        for l in lines:
+            if l[0] is None: out += l[1]; continue
+            t = " " * (l[1] - least) + l[2]
+            out += ([self.piece((l[0][0], least + 1), t, True)] if t else []) + l[3]
+        self.flat = was
+        if self.ch(): self.next_line()
+        t = N("text", pos, kids=out); t.raw = "block"; return t
+
+    def escape(self):
+        m = re.compile(r"\\(?:[nrt0\\\"']|x[0-7][0-9A-Fa-f]|u\{([0-9A-Fa-f]{1,6})\})").match(self.s, self.i)
+        if not m or (m[1] and (int(m[1], 16) > 0x10FFFF or 0xD800 <= int(m[1], 16) < 0xE000)): raise Err("R004", self.pos())
+        return m.end() - self.i
     def quoted(self, q):
         pos, b = self.pos(), self.i
-        if self.s.startswith('"""', b): raise Err("R015", pos)
         self.i += 1; n = 0
         while self.ch() != q:
             if self.at_eol(): raise Err("R003", pos)
             if self.ch() in "\0\r\ufeff": raise Err("R001", self.pos())
-            if self.ch() == "\\":
-                m = re.compile(r"\\(?:[nrt0\\\"']|x[0-7][0-9A-Fa-f]|u\{([0-9A-Fa-f]{1,6})\})").match(self.s, self.i)
-                if not m or (m[1] and (int(m[1], 16) > 0x10FFFF or 0xD800 <= int(m[1], 16) < 0xE000)):
-                    raise Err("R004", self.pos())
-                self.i = m.end()
-            else: self.i += 1
+            self.i += self.escape() if self.ch() == "\\" else 1
             n += 1
         self.i += 1
-        if q == "'" and n != 1: raise Err("R014", pos)
-        return N("str" if q == '"' else "char", pos, self.s[b:self.i])
+        if n != 1: raise Err("R014", pos)
+        return N("char", pos, self.s[b:self.i])
 
 def read(src): return Reader(src).top()
 
@@ -189,7 +256,8 @@ def line(g, ind):
     out = ""
     for k in g.kids:
         if k.kind == "block":
-            out += ":\n" + show(k.kids, ind + 2).rstrip("\n")
+            out += (" " if out.endswith("!") else "") + ":\n" + show(k.kids, ind + 2).rstrip("\n")
+        elif k.kind == "text": out += (" " if out and not k.raw else "") + text_line(k, ind)
         elif k.kind == "angles":
             body = ", ".join(line(x, ind) for x in k.kids)
             out += "<" + body + (" >" if body.endswith("-") else ">")   # `->` would be one atom
@@ -197,16 +265,33 @@ def line(g, ind):
             o = {v: a for a, v in OPEN.items()}[k.kind]
             parts, body = [line(x, ind) for x in k.kids], ""
             for p, x in zip(parts, k.kids):
-                body += p
-                if x is not k.kids[-1]: body += ("\n" + " " * ind if x.kids[-1].kind == "block" else "") + ","
+                body += p + ("\n" + " " * ind if ends_raw(x) else "")
+                if x is not k.kids[-1]: body += ("\n" + " " * ind if x.kids[-1].kind == "block" and not ends_raw(x) else "") + ","
             out += (" " if out else "") + o + body + CLOSE[k.kind]
         else: out += (" " if out else "") + k.text
     return out
 
+def ends_raw(g):
+    """A raw block goes on until a line that is not indented."""
+    k = g.kids[-1]
+    return k.raw == "block" or k.kind == "block" and ends_raw(k.kids[-1])
+def text_line(t, ind):
+    parts = [k.kids[0] for k in t.kids]
+    if t.raw != "block": return '"' + "".join(body(p, ind, t.raw) for p in parts) + '"'
+    out, start = "!:\n", True
+    for p in parts:
+        b = body(p, ind + 2, True)
+        out += (" " * (ind + 2) if start and b != "\n" else "") + b
+        start = p.kind == "str" and b.endswith("\n")
+    return out.rstrip("\n") + "\n"
+def body(p, ind, raw):
+    if p.kind == "braces": return "{" + line(p.kids[0], ind) + ("\n" + " " * ind if ends_raw(p.kids[0]) else "") + "}"
+    return re.sub(r"\\(.)", lambda m: "\n" if m[1] == "n" else m[1], p.text[1:-1]) if raw else p.text[1:-1]
+
 # ---------------------------------------------------------------- core grammar
 
 RESERVED = set("""and arena as break cap comptime const continue else false fn for if import in inout let
-macro match not or quote return sink struct test true type var while with""".split())
+macro match not or quote return sink struct test then true type var while with""".split())
 MODES = {"let", "inout", "sink"}
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 BIN = [["or"], ["and"], None, ["==", "!=", "<", "<=", ">", ">="], ["..", "..="], ["|"], ["^"],
@@ -217,7 +302,7 @@ def S(*xs): return "(" + " ".join(x for x in xs if x is not None) + ")"
 class P:
     """Parses the nodes of one group. sibs/idx give access to a following `else` group."""
     def __init__(self, nodes, pos, sibs=None, idx=0):
-        self.n, self.p, self.gpos, self.sibs, self.idx = nodes, 0, pos, sibs, idx
+        self.n, self.p, self.gpos, self.sibs, self.idx, self.head = nodes, 0, pos, sibs, idx, False
 
     def peek(self, k=0): return self.n[self.p + k] if self.p + k < len(self.n) else None
     def here(self):
@@ -274,8 +359,13 @@ class P:
         b = self.body(); self.done()
         return S("fn", nm, g, ps, r, b)
 
+    def attribute(self):
+        if self.idx + 1 == len(self.sibs): self.fail("G001", self.gpos)
+        self.p += 1; nm = self.name(); a = self.take().dump() if self.kind("parens") else None
+        self.done(); return S("attribute", nm, a)
     def item(self):
         t = self.peek()
+        if self.is_("@"): return self.attribute()
         if t.kind == "dir" and t.text == "#import":
             self.p += 1
             if not self.kind("str"): self.fail("G007")
@@ -286,7 +376,7 @@ class P:
         if w == "fn": self.p += 1; return self.fn()
         if w == "struct":
             self.p += 1; nm = self.name(); g = self.generics()
-            r = S("struct", nm, g, self.body(lambda gs: " ".join(P(x.kids, x.pos).member() for x in gs)))
+            r = S("struct", nm, g, self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).member() for i, x in enumerate(gs))))
             self.done(); return r
         if w == "cap":
             self.p += 1; nm = self.name(); g = self.generics()
@@ -304,9 +394,11 @@ class P:
         if w == "macro":
             self.p += 1; nm = self.name(); ps = []
             if not self.kind("parens"): self.fail("G007")
-            for g in self.take().kids:
-                if len(g.kids) != 1: raise Err("G007", g.pos)
-                ps.append(P(g.kids, g.pos).name())
+            groups = self.take().kids
+            for g in groups:
+                q = P(g.kids, g.pos); rest = q.eat("..")
+                if rest and g is not groups[-1] or len(g.kids) != 1 + rest: raise Err("G007", g.pos)
+                ps.append(".." * rest + q.name())
             r = S("macro", nm, S(*ps), self.body()); self.done(); return r
         if w == "test":
             self.p += 1
@@ -324,6 +416,7 @@ class P:
         if not self.eat("fn"): self.fail("G007")
         return self.fn()
     def member(self):
+        if self.is_("@"): return self.attribute()
         if self.eat("fn"): return self.fn()
         if self.kind("id") and self.peek().text in RESERVED: self.fail("G011")
         if not (self.kind("id") and self.is_(":", 1)): self.fail("G007")
@@ -371,7 +464,12 @@ class P:
 
     # statements
     def macro_shaped(self):
-        if not (self.kind("id") and self.peek().text not in RESERVED and self.n[-1].kind == "block"): return False
+        n = self.n
+        if n[0].kind != "id" or n[0].text in RESERVED: return False
+        if n[-1].kind == "text" and n[0].text != "text": return len(n) == 2 or len(n) == 3 and n[1].kind == "parens"
+        if n[-1].kind != "block": return False
+        # A call of a method or of an element, with a block as its last argument
+        if len(n) > 2 and n[-2].kind == "parens" and (n[1].kind in ("brackets", "angles") or n[1].text == "."): return False
         k = 1                      # skip a place; an assignment is not a macro call
         while self.kind("brackets", k) or (self.is_(".", k) and self.kind("id", k + 1)):
             k += 1 if self.kind("brackets", k) else 2
@@ -386,11 +484,11 @@ class P:
         if w in ("let", "var"): self.p += 1; r = S(w, *self.decl())
         elif w == "return": self.p += 1; r = S(w, self.expr() if self.peek() else None)
         elif w in ("break", "continue"): self.p += 1; r = S(w)
-        elif w == "while": self.p += 1; r = S(w, self.expr(), self.body())
+        elif w == "while": self.p += 1; r = S(w, self.header(), self.body())
         elif w == "for":
             self.p += 1; nm = self.name()
             if not self.eat("in"): self.fail("G005")
-            r = S(w, nm, self.expr(), self.body())
+            r = S(w, nm, self.header(), self.body())
         elif w == "arena":
             self.p += 1
             if not self.kind("id"): self.fail("G012", t.pos)
@@ -417,7 +515,13 @@ class P:
         return True
 
     # expressions
+    def header(self):
+        """An expression in front of a block that is not its own"""
+        was, self.head = self.head, True; e = self.expr(); self.head = was; return e
     def expr(self, lv=0):
+        if lv == 0 and self.is_("=>", 1) and (self.kind("id") or self.kind("parens")):
+            ps = [self.name()] if self.kind("id") else [self.sub(g, P.name) for g in self.take().kids]
+            self.p += 1; return S("=>", S(*ps), S("do", self.expr()))
         if lv == len(BIN): return self.prefix()
         if BIN[lv] is None:
             return S("not", self.expr(lv)) if self.eat("not") else self.expr(lv + 1)
@@ -428,12 +532,33 @@ class P:
         return a
     def prefix(self):
         for o, d in (("-", "neg"), ("~", "~"), ("&", "&")):
-            if self.eat(o): return S(d, self.prefix())
+            if self.eat(o):
+                b = self.p; e = self.prefix()
+                if o == "&" and self.method_call(self.n[b:self.p]): self.fail("G014", self.n[b].pos)
+                return S(d, e)
         return self.postfix()
+    def method_call(self, ns):
+        if ns[0].kind == "op" or ns[0].text in RESERVED: return False
+        while ns[-1].text == "?": ns = ns[:-1]
+        while len(ns) > 1 and ns[-1].kind == "block": ns = ns[:-1]
+        if len(ns) < 4 or ns[-1].kind != "parens": return False
+        ns = ns[:-2] if ns[-2].text == "!" else ns[:-1]
+        return ns[-1].kind == "id" and ns[-2].text == "."
+    def macro_use(self):
+        """`name: block`, `name!: text`, `name(args)!: text` as a value"""
+        if not self.kind("id") or self.peek().text in RESERVED: return None
+        k = 2 if self.kind("parens", 1) else 1
+        if not (self.kind("text", k) or k == 1 and not self.head and self.kind("block", 1)): return None
+        ns = self.n[self.p:self.p + k + 1]; self.p += k + 1
+        return S("macrocall", ns[0].text, N("group", ns[0].pos, kids=ns[1:-1]).dump(), ns[-1].dump())
     def postfix(self):
-        a = self.primary()
+        a = self.macro_use() or self.primary()
         while t := self.peek():
-            if t.kind == "parens": self.p += 1; a = S("call", a, *[self.arg(g) for g in t.kids])
+            if t.kind == "parens":
+                bang = self.p > 0 and self.n[self.p - 1].text == "!"
+                self.p += 1; args = [self.arg(g) for g in t.kids]
+                if not self.head and self.kind("block"): args.append(S("block", self.body()))
+                a = S("call", S("!", a) if bang else a, *args)
             elif t.kind == "brackets":
                 if len(t.kids) != 1: self.fail("G007")
                 self.p += 1; a = S("index", a, self.sub(t.kids[0], P.expr))
@@ -442,6 +567,7 @@ class P:
             elif self.eat("."):
                 if not self.kind("id"): self.fail("G012")
                 a = S(".", a, self.take().text)
+                if self.eat("!") and not self.kind("parens"): self.fail("G007")
             else: break
         return a
     def arg(self, g):
@@ -460,11 +586,12 @@ class P:
             if len(t.kids) > 1: raise Err("G002", t.pos)
             return self.sub(t.kids[0], P.expr)
         if t.kind == "brackets": self.p += 1; return S("list", *[self.sub(g, P.expr) for g in t.kids])
+        if t.kind == "text": self.p += 1; return self.text(t)
         if self.is_("$"): self.fail("G009")
         if t.kind != "id": self.fail("G002")
         if t.text in ("true", "false") or t.text not in RESERVED: return self.take().text
         if self.eat("if"): return self.if_()
-        if self.eat("match"): return S("match", self.expr(), self.body(lambda gs: self.arms(gs)))
+        if self.eat("match"): return S("match", self.header(), self.body(lambda gs: self.arms(gs)))
         if self.eat("fn"): ps = self.params(); r = self.result(); return S("lambda", ps, r, self.body())
         if self.eat("comptime"):
             if self.kind("parens") and len(self.peek().kids) == 1:
@@ -474,8 +601,15 @@ class P:
         if self.eat("quote"):
             return S("quote", self.body(lambda gs: N("block", t.pos, kids=gs).dump()))
         self.fail("G002")
+    def text(self, t):
+        return S("text", *[self.sub(g.kids[0].kids[0], P.expr) if g.kids[0].kids else g.kids[0].text for g in t.kids])
     def if_(self):
-        c, b, e = self.expr(), self.body(), None
+        c = self.header()
+        if self.eat("then"):
+            a = self.expr()
+            if not self.eat("else"): self.fail("G005")
+            return S("if", c, S("do", a), S("do", self.expr()))
+        b, e = self.body(), None
         if self.sibs and not self.peek() and self.idx + 1 < len(self.sibs):
             g = self.sibs[self.idx + 1]; q = P(g.kids, g.pos, self.sibs, self.idx + 1)
             if q.eat("else"):
@@ -501,29 +635,53 @@ class P:
         t = self.peek()
         if self.is_("-") and self.kind("num", 1): self.p += 1; return "-" + self.take().text
         if t and (t.kind in ("num", "str", "char") or self.is_("true") or self.is_("false")): return self.take().text
+    def alts(self):
+        out, literal = [], False
+        while True:
+            a = self.lit()
+            if a: literal = True
+            elif self.kind("id") and self.peek().text not in RESERVED: a = self.path()
+            elif literal: self.fail("G004")
+            else: return out, False
+            out.append(a)
+            if not self.eat("|"): return out, literal
     def pattern(self):
         if self.eat("_"): return "_"
-        if a := self.lit():
-            alts = [a]
-            while self.eat("|"):
-                a = self.lit()
-                if not a: self.fail("G004")
-                alts.append(a)
+        b = self.p   # literals and names with at least one literal; the names are constants
+        try: literal = self.alts()[1]
+        except Err: literal = True
+        self.p = b
+        if literal:
+            alts = self.alts()[0]
             return alts[0] if len(alts) == 1 else S("alt", *alts)
         if self.kind("id") and self.is_(":", 1):
             nm = self.name(); self.p += 1
-            return S("bind", nm, "_" if self.eat("_") else self.type())
+            if self.eat("_"): return S("bind", nm, "_")
+            return self.apart(nm) or S("bind", nm, self.type())
+        if a := self.apart(None): return a
         t = self.peek()
-        if not t or t.kind in ("op", "dir", "braces") or (t.kind == "id" and t.text in RESERVED - {"cap", "fn"}):
+        if not t or t.kind in ("op", "dir", "braces", "text") or (t.kind == "id" and t.text in RESERVED - {"cap", "fn"}):
             self.fail("G004")
         return S("is", self.type())
+
+    def apart(self, nm):
+        k = self.p
+        if not self.kind("id") or self.peek().text in RESERVED: return None
+        t = self.inst()
+        if not self.kind("parens"): self.p = k; return None
+        fs = []
+        for g in self.take().kids:
+            q = P(g.kids, g.pos); f = q.name(); fs.append(S(":", f, q.pattern()) if q.eat(":") else f); q.done()
+        return S("apart", nm and "[" + nm + "]", t, *fs)
 
 def stmts(gs):
     out = []; i = 0
     while i < len(gs): q = P(gs[i].kids, gs[i].pos, gs, i); out.append(q.stmt()); i = q.idx + 1
     return out
 
-def parse(src): return S("file", *[P(g.kids, g.pos).item() for g in read(src).kids])
+def parse(src):
+    gs = read(src).kids
+    return S("file", *[P(g.kids, g.pos, gs, i).item() for i, g in enumerate(gs)])
 
 # ---------------------------------------------------------------- runner
 
@@ -563,7 +721,7 @@ def main():
     for _ in range(fuzz):
         s = list(rng.choice(sources))
         for _ in range(rng.randint(1, 4)):
-            k = rng.randint(0, len(s)); s[k:k + rng.randint(0, 2)] = rng.choice(["", " ", "\n", "\n  ", ":", ":\n", "(", ")", ",", "<", ">", "$", '"', "x", "1", "->", "if", "else"])
+            k = rng.randint(0, len(s)); s[k:k + rng.randint(0, 2)] = rng.choice(["", " ", "\n", "\n  ", ":", ":\n", "(", ")", ",", "<", ">", "$", '"', "x", "1", "->", "if", "else", "=>", "!", "!:\n  ", "@", "{", "}", "then"])
         s = "".join(s)
         try:
             first = outcome(lambda x: read(x).dump(), s); outcome(parse, s)

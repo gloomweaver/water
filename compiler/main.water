@@ -1,6 +1,7 @@
 # The command line
 import std.path
 import driver
+import files
 import fmt
 import gen
 import parser
@@ -52,7 +53,7 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       if backend < 0:
         return bad("--backend must be `qbe` or `cranelift`")
     else if is_c_flag(a[i]):
-      &flags.push(a[i])
+      flags.push!(a[i])
     else:
       break
     i += 1
@@ -87,7 +88,7 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       driver.build(code, exe, flags, backend)?
       var words = [exe]
       for w in rest:
-        &words.push(w)
+        words.push!(w)
       let status = sys.process.run(words)
       sys.files.remove(exe)?
       status
@@ -113,7 +114,7 @@ fn format(a: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
 # Whether the file is as it should be now
 fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool | IoError:
   let old = sys.fs.read(reader.either(f == "-", "/dev/stdin", f))?
-  let new = match fmt.format(old):
+  let new = match fmt.format(old, known_rules(f, old)):
     s: Str -> s
     e: reader.Error:
       return bad(driver.show(f, old, e))
@@ -127,6 +128,42 @@ fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool 
   else if new != old:
     sys.fs.write(f, new)?
   true
+
+# The rules of the macros that `path` imports. What cannot be found or read has none.
+fn known_rules(path_: Str, text: Str, fs: cap Fs) -> fmt.Rules:
+  var out = Map<Str, fmt.Rule>()
+  for g in groups(text):
+    if g.kids[0].text != "import" or g.kids.len() < 2:
+      continue
+    var name = ""
+    for k in g.kids[1..g.kids.len()]:
+      if k.text == "as":
+        break
+      name += k.text
+    match module_text(path_, name):
+      s: Str -> fmt.rules(groups(s), &out)
+      None -> ()
+  out
+fn groups(text: Str) -> [reader.Node]:
+  match reader.read(text, 0):
+    n: reader.Node -> n.kids
+    reader.Error -> []
+# Paths start at the folder of the main file, which can be the one of this file or any around it.
+fn module_text(from: Str, name: Str, fs: cap Fs) -> Str | None:
+  match files.library(name):
+    s: Str:
+      return s
+    None -> ()
+  var dir = driver.folder(from)
+  while true:
+    match fs.read(path.join(dir, name.replace(".", "/") + ".water")):
+      s: Str:
+        return s
+      IoError -> ()
+    if dir == "" or dir == "/":
+      return None
+    dir = driver.folder(dir[0..dir.len() - 1])
+  None
 
 # Hidden command for tests/syntax/differential.py: sources in, one outcome per line out
 fn outcomes(layer: Str, io: cap Io, fs: cap Fs) -> Int | IoError:
