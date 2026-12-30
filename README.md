@@ -11,6 +11,7 @@ target/release/water run examples/config.water app.conf
 **Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
 
 Building programs needs `qbe` and a C compiler on the PATH. Developed on Ubuntu 26.04, arm64.
+Commit 7ada098 also passed all tests on macOS 27.3, arm64.
 
 | Command | Does |
 | --- | --- |

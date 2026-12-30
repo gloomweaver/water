@@ -42,10 +42,11 @@ fn memory() {
     assert!(Command::new("chmod").arg("+x").arg(&cc).status().unwrap().success());
     for f in fs::read_dir(root().join("run")).unwrap() {
         let f = f.unwrap().path();
+        // The checker cannot find leaks on macOS.
         // Failing property tests stop in the middle of a function, which leaves its memory behind.
         if f.extension().is_none_or(|e| e != "water") || f.file_stem().unwrap() == "proptest" { continue; }
         let o = Command::new(env!("CARGO_BIN_EXE_water")).args(["run", &lib, "-lcalls"]).arg(&f).env("CC", &cc).env("XDG_CACHE_HOME", &dir)
-            .env("ASAN_OPTIONS", "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90").output().unwrap();
+            .env("ASAN_OPTIONS", if cfg!(target_os = "macos") { "detect_leaks=0" } else { "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90" }).output().unwrap();
         assert!(o.status.success(), "{}\n{}", f.display(), String::from_utf8_lossy(&o.stderr));
         assert_eq!(String::from_utf8_lossy(&o.stdout), fs::read_to_string(f.with_extension("out")).unwrap(), "{}", f.display());
     }
