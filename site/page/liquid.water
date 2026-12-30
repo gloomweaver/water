@@ -1,5 +1,5 @@
-# The liquid: 2,048 particles that push, pull and drag each other (double density relaxation), a surface over
-# them, and five grains of ink on each particle.
+# The liquid: 2,048 particles that push, pull and drag each other (double density relaxation), and a surface over
+# them.
 #
 # The constants, the forces and the light follow a program under this license:
 #
@@ -33,10 +33,10 @@ const HIGH = 416.0
 const COLS = 224
 const ROWS = 104
 const CELLS = 23296
+const EDGE = 1.2
 # The first particles belong to the drops that circle around the rest
 const SPRAY = 64
 const DROPS = 12
-const PER = 5
 # How many squared distances the table of roots knows
 const ROOTS = 4096
 # The color of dust
@@ -68,25 +68,15 @@ struct Liquid:
   push: [F64]
   near: [F64]
   next: [Int]
-  # The grains: where they are, seen from their particle, how they move, and how crowded they are
-  gu: [F64]
-  gv: [F64]
-  gx: [F64]
-  gy: [F64]
-  gvx: [F64]
-  gvy: [F64]
-  crowd: [F64]
-  gnext: [Int]
   roots: [F64]
+  # How crowded the particles are at each point. The liquid ends where this falls below `EDGE`
+  dense: [F64]
   # Three layers: how much liquid there is, how high its surface is, and room for the next step
   field: [F32]
-  sheen: [ink.Light]
   stars: [Star]
-  pixels: [U32]
 
   fn new(count: Int) -> Liquid:
     let none = ink.many(count, 0.0)
-    let grain = ink.many(count * PER, 0.0)
     var roots = []
     for i in 0..ROOTS + 1:
       roots.push!(ink.sqrt((F64(i) + 0.5) / F64(ROOTS)))
@@ -97,7 +87,7 @@ struct Liquid:
         let edge = min(min(F64(i), F64(447 - i)) / 448.0, min(F64(j), F64(207 - j)) / 208.0)
         if size > 0.0:
           stars.push!(Star(x: F64(i) * 2.0 + 1.0, y: F64(j) * 2.0 + 1.0, size: 2.0 * size * ink.smooth(0.0, 0.1, edge), light: 0.22 + 0.65 * ink.hash(j, i)))
-    var it = Liquid(t: 0.0, reach: ink.sqrt(270000.0 / F64(count)), x: none, y: none, vx: none, vy: none, ax: none, ay: none, push: none, near: none, next: ink.many(count, 0), gu: grain, gv: grain, gx: grain, gy: grain, gvx: grain, gvy: grain, crowd: grain, gnext: ink.many(count * PER, 0), roots: roots, field: ink.many(3 * CELLS, F32(0.0)), sheen: ink.sheen(), stars: stars, pixels: [])
+    var it = Liquid(t: 0.0, reach: ink.sqrt(270000.0 / F64(count)), x: none, y: none, vx: none, vy: none, ax: none, ay: none, push: none, near: none, next: ink.many(count, 0), roots: roots, dense: ink.many(CELLS, 0.0), field: ink.many(3 * CELLS, F32(0.0)), stars: stars)
     for j in 0..DROPS:
       let d = drop(j, 0.0)
       let r = ink.sqrt(F64(d.to - d.from)) * it.reach * 0.25
@@ -108,11 +98,6 @@ struct Liquid:
     it.pour!(count * 87 / 100, count * 92 / 100, 217.0, 230.0, 28.0, 28.0, 0.0)
     it.pour!(count * 92 / 100, count * 96 / 100, 679.0, 194.0, 25.0, 25.0, 0.4)
     it.pour!(count * 96 / 100, count, 534.0, 291.0, 24.0, 24.0, 0.0)
-    for i in 0..count * PER:
-      it.gu[i] = it.reach * 0.16 * ink.wave(F64(i) * 2.3999632)
-      it.gv[i] = it.reach * 0.16 * ink.wave(F64(i) * 2.3999632 + 1.570796)
-    for _ in 0..6:
-      it.carry!(0.7)
     it
 
   # Fills an ellipse with particles
@@ -230,57 +215,12 @@ struct Liquid:
       self.vx[i] += dx * push
       self.vy[i] += dy * push
 
-  # Moves the grains with their particles, and apart from each other
-  fn carry(self: inout Self, dt: F64):
-    let count = self.gx.len()
-    let radius = ink.sqrt(90000.0 / F64(count))
-    let inv = 1.0 / (radius * radius)
-    let stride = 3 + Int(WIDE / radius)
-    var heads = ink.many(stride * (3 + Int(HIGH / radius)), 0)
-    for i in 0..count:
-      let x = ink.hold(self.x[i / PER] + self.gu[i], 0.0, WIDE)
-      let y = ink.hold(self.y[i / PER] + self.gv[i], 0.0, HIGH)
-      let cell = Int(x / radius) + Int(y / radius) * stride
-      var vx = self.gu[i] * -0.07
-      var vy = self.gv[i] * -0.07
-      var crowd = 1.0
-      for row in 0..3:
-        for col in 0..3:
-          var slot = heads[cell + stride * row + col]
-          while slot != 0:
-            let j = slot - 1
-            let dx = x - self.gx[j]
-            let dy = y - self.gy[j]
-            let q = 1.0 - (dx * dx + dy * dy) * inv
-            if q > 0.0:
-              let k = q * q
-              vx += dx * k
-              vy += dy * k
-              crowd += k
-              self.gvx[j] -= dx * k
-              self.gvy[j] -= dy * k
-              self.crowd[j] += k
-            slot = self.gnext[j]
-      self.gx[i] = x
-      self.gy[i] = y
-      self.gvx[i] = vx
-      self.gvy[i] = vy
-      self.crowd[i] = crowd
-      let at = cell + stride + 1
-      self.gnext[i] = heads[at]
-      heads[at] = i + 1
-    for i in 0..count:
-      let k = 0.52 / (self.crowd[i] + 0.4) * dt
-      self.gu[i] += self.gvx[i] * k
-      self.gv[i] += self.gvy[i] * k
-      self.gx[i] = self.x[i / PER] + self.gu[i]
-      self.gy[i] = self.y[i / PER] + self.gv[i]
-      self.crowd[i] = self.crowd[i] * inv * 0.95492966
-
   # A smooth surface: thick where particles are, and rounder with every step
   fn cover(self: inout Self):
     for i in 0..3 * CELLS:
       self.field[i] = F32(0.0)
+    for i in 0..CELLS:
+      self.dense[i] = 0.0
     let radius = self.reach * 0.31
     let inv = 1.0 / (radius * radius)
     for k in 0..self.x.len():
@@ -291,9 +231,10 @@ struct Liquid:
         for i in Int(x - radius)..Int(x + radius) + 1:
           let q = row - (F64(i) - x) * (F64(i) - x) * inv
           if q > 0.0:
-            self.field[j * COLS + i] += F32(q * q * q)
+            self.dense[j * COLS + i] += q * q * q
+    soften(&self.dense)
     for i in 0..CELLS:
-      self.field[i] = F32(ink.hold((F64(self.field[i]) - 0.5) * 0.25, 0.0, 1.0))
+      self.field[i] = F32(ink.hold((self.dense[i] - 0.5) * 0.25, 0.0, 1.0))
     for stride in [8, 8, 8, 8, 8, 6, 5, 4, 3, 3, 2, 2, 1, 1]:
       relax(&self.field, CELLS, 2 * CELLS, stride)
       relax(&self.field, 2 * CELLS, CELLS, stride)
@@ -309,25 +250,18 @@ struct Liquid:
         self.ax[i] += (d.x - self.x[i]) * 0.0038
         self.ay[i] += (d.y - self.y[i]) * 0.0038
     self.drift!(hand, dt)
-    self.carry!(dt)
     self.t += dt / 60.0
   # @end
 
-  fn paint(self: inout Self, w: F64, h: F64):
+  fn paint(self: inout Self, s: inout ink.Sheet):
     self.cover!()
-    let zx = w / WIDE
-    let zy = h / HIGH
-    let wide = Int(w)
-    let tall = Int(h)
-    ink.clear(&self.pixels, wide * tall)
-    for s in self.stars:
-      let half = s.size * zx * 0.5
-      let i = Int(s.x * zx)
-      let j = Int(s.y * zy)
-      if half > 0.1 and i < wide and j < tall:
-        let light = s.light * min(1.0, half * 2.0)
-        self.pixels[j * wide + i] = ink.over(U32(ink.BLACK), PAPER, Int(256.0 * light))
-    # The film between the grains, and the light on it
+    let zx = F64(s.wide) / WIDE
+    let zy = F64(s.tall) / HIGH
+    for star in self.stars:
+      let half = star.size * zx * 0.5
+      if half > 0.1:
+        s.dot!(Int(star.x * zx), Int(star.y * zy), PAPER, star.light * min(1.0, half * 2.0))
+    # Which way the surface looks. Around the liquid it looks away from it, so that the light on the edge is right
     var nx = ink.many(CELLS, 0.0)
     var ny = ink.many(CELLS, 0.0)
     for i in COLS..CELLS - COLS:
@@ -338,49 +272,41 @@ struct Liquid:
         let k = 1.0 / ink.sqrt(x * x + y * y + z2 + 0.0001)
         nx[i] = x * k
         ny[i] = y * k
+      else if self.dense[i - 1] + self.dense[i + 1] + self.dense[i - COLS] + self.dense[i + COLS] > 0.0:
+        let x = self.dense[i - 1] - self.dense[i + 1]
+        let y = self.dense[i - COLS] - self.dense[i + COLS]
+        let k = 1.0 / ink.sqrt(x * x + y * y + 0.000001)
+        nx[i] = x * k
+        ny[i] = y * k
+    soften(&nx)
+    soften(&ny)
+    let step = 0.25 / zx
     for row in 0..ROWS - 1:
       for col in 0..COLS - 1:
         let o = row * COLS + col
-        let m0 = F64(self.field[o])
-        let m1 = F64(self.field[o + 1])
-        let m2 = F64(self.field[o + COLS])
-        let m3 = F64(self.field[o + COLS + 1])
-        if max(max(m0, m1), max(m2, m3)) > 0.035:
+        let d0 = self.dense[o]
+        let d1 = self.dense[o + 1]
+        let d2 = self.dense[o + COLS]
+        let d3 = self.dense[o + COLS + 1]
+        if max(max(d0, d1), max(d2, d3)) > EDGE - 0.4:
+          # How much the density changes from one pixel to the next
+          let gx = (d1 - d0 + d3 - d2) * 0.5
+          let gy = (d2 - d0 + d3 - d1) * 0.5
+          let sharp = 1.0 / (ink.sqrt(gx * gx + gy * gy + 0.0001) * step)
+          # From the left side of the cell to the right one, in even steps
+          let left = Int(F64(col) * 4.0 * zx + 0.5)
+          let first = (F64(left) + 0.5) * step - F64(col)
           for j in Int(F64(row) * 4.0 * zy + 0.5)..Int(F64(row + 1) * 4.0 * zy + 0.5):
             let v = (F64(j) + 0.5) / zy * 0.25 - F64(row)
-            for i in Int(F64(col) * 4.0 * zx + 0.5)..Int(F64(col + 1) * 4.0 * zx + 0.5):
-              let u = (F64(i) + 0.5) / zx * 0.25 - F64(col)
-              let a = (1.0 - u) * (1.0 - v)
-              let b = u * (1.0 - v)
-              let c = (1.0 - u) * v
-              let d = u * v
-              let m = m0 * a + m1 * b + m2 * c + m3 * d
-              let wet = ink.smooth(0.035, 0.32, m)
-              if wet > 0.0:
-                let lit = self.sheen[ink.look(nx[o] * a + nx[o + 1] * b + nx[o + COLS] * c + nx[o + COLS + 1] * d, ny[o] * a + ny[o + 1] * b + ny[o + COLS] * c + ny[o + COLS + 1] * d)]
-                let much = lit.ink
-                # At its edge the film is thin
-                let fill = wet * ink.mix(min(1.0, much * much), min(1.0, much * 1.04 - 0.03), ink.smooth(0.0, 0.6, m))
-                self.pixels[j * wide + i] = ink.over(self.pixels[j * wide + i], lit.color, Int(256.0 * fill))
-    # The grains
-    for i in 0..if ink.GRAIN > 0.0 then self.gx.len() else 0:
-      let x = self.gx[i] * 0.25
-      let y = self.gy[i] * 0.25
-      let col = Int(ink.hold(x, 0.0, 222.0))
-      let row = Int(ink.hold(y, 0.0, 102.0))
-      let u = x - F64(col)
-      let v = y - F64(row)
-      let o = row * COLS + col
-      let a = (1.0 - u) * (1.0 - v)
-      let b = u * (1.0 - v)
-      let c = (1.0 - u) * v
-      let d = u * v
-      let wet = ink.smooth(0.035, 0.32, F64(self.field[o]) * a + F64(self.field[o + 1]) * b + F64(self.field[o + COLS]) * c + F64(self.field[o + COLS + 1]) * d)
-      if wet > 0.0:
-        let lit = self.sheen[ink.look(nx[o] * a + nx[o + 1] * b + nx[o + COLS] * c + nx[o + COLS + 1] * d, ny[o] * a + ny[o + 1] * b + ny[o + COLS] * c + ny[o + COLS + 1] * d)]
-        let some = ink.hash(i, 11)
-        let half = 0.5 * zx / ink.sqrt(self.crowd[i]) * ink.hold(lit.ink + 0.46 * (some - 0.5), 0.13, 1.15)
-        ink.square(&self.pixels, wide, tall, x * 4.0 * zx, y * 4.0 * zy, half, lit, wet * ink.GRAIN)
+            let m = ink.mix(d0, d2, v)
+            let x = ink.mix(nx[o], nx[o + COLS], v)
+            let y = ink.mix(ny[o], ny[o + COLS], v)
+            let dm = ink.mix(d1, d3, v) - m
+            let dx = ink.mix(nx[o + 1], nx[o + COLS + 1], v) - x
+            let dy = ink.mix(ny[o + 1], ny[o + COLS + 1], v) - y
+            for i in left..Int(F64(col + 1) * 4.0 * zx + 0.5):
+              let u = first + F64(i - left) * step
+              s.face!(i, j, x + dx * u, y + dy * u, ink.hold((m + dm * u - EDGE) * sharp + 0.5, 0.0, 1.0), false)
 
 # ---- the liquid
 
@@ -396,6 +322,16 @@ fn drop(j: Int, t: F64) -> Drop:
   let x = 448.0 + (245.0 + 110.0 * ink.wave(k * 4.05 + t * 0.51)) * ink.wave(phase)
   let y = 208.0 + (122.0 + 38.0 * ink.wave(k * 1.33 + t * 0.72)) * ink.wave(phase + 1.57)
   Drop(x: x, y: y, from: SPRAY * j * j / 144, to: SPRAY * (j + 1) * (j + 1) / 144)
+
+# Mixes every point with its neighbours, first beside it, then above and below
+fn soften(field: inout [F64]):
+  for step in [1, COLS]:
+    # What each point was before this pass
+    var row = ink.many(step, 0.0)
+    for i in COLS..CELLS - COLS:
+      let old = field[i]
+      field[i] = old * 0.5 + (row[i % step] + field[i + step]) * 0.25
+      row[i % step] = old
 
 # Every point becomes the middle of its four neighbours, and a bit higher
 fn relax(field: inout [F32], from: Int, to: Int, stride: Int):

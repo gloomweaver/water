@@ -1,4 +1,3 @@
-// The pictures come from art.water, compiled to WebAssembly. This part only passes numbers in and pixels out.
 const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v),
   mix = (a, b, t) => a + (b - a) * t,
   step = (a, b, v) => {
@@ -6,61 +5,47 @@ const clamp = (v, a = 0, b = 1) => (v < a ? a : v > b ? b : v),
     return v * v * (3 - 2 * v);
   };
 const compile = async (s) => WebAssembly.compile(Uint8Array.from(atob(s), (c) => c.charCodeAt(0)));
-const PIC = Object.fromEntries("sea liquid glasses pipe tubes tank lanes clock disk bubbles tape lift duck ripple ring".split(" ").map((n, i) => [n, i]));
+// Draws the pictures in workers, so that the page scrolls while they work. Each picture stays with one of them, because the water in it
+// goes on from where it was. Without workers the page draws by itself.
 const art = {
-  ex: null,
-  ask: null,
-  to: null,
+  crew: [],
   async start() {
-    const host = waterHost({ write: (fd, b) => console.log(new TextDecoder().decode(b)) });
-    let state = 0,
-      room = 0;
-    // art.water waits inside of `next` until the page wants a picture. Leaving it and coming back is Binaryen's `asyncify`
-    const own = {
-      next: () => {
-        if (state == 2) {
-          art.ex.asyncify_stop_rewind();
-          state = 0;
-          return art.ask[0];
-        }
-        state = 1;
-        art.ex.asyncify_start_unwind((room = art.ex.waiting()));
-        return 0;
-      },
-      number: (i) => art.ask[i + 1] ?? 0,
-      show: (p, w, h) => art.to.set(new Uint32Array(art.ex.memory.buffer, p, w * h)),
+    const module = await compile(WASM.art);
+    const own = () => {
+      const paint = painter(module);
+      return async (job) => (await paint)(job);
     };
-    const i = await WebAssembly.instantiate(await compile(WASM.art), { water: { ...host.imports.water, ...own } });
-    const go = () => {
-      i.exports.main();
-      if (state == 1) {
-        state = 0;
-        i.exports.asyncify_stop_unwind();
-      }
-    };
-    art.ex = i.exports;
-    host.attach(art.ex.memory);
-    go();
-    art.run = () => {
-      state = 2;
-      art.ex.asyncify_start_rewind(room);
-      go();
-    };
-  },
-  // Draws a picture of w by h pixels, for a place that is `wide` on the page, at the time t into `to`, a list of w*h colors
-  draw(name, to, w, h, wide, t, s) {
-    if (!art.run) return false;
-    art.ask = [PIC[name], w, h, wide, t, s.length, ...s];
-    art.to = to;
+    const hire = () =>
+      new Promise((ok, no) => {
+        const url = URL.createObjectURL(new Blob([$("#painter").textContent, "serve()"], { type: "text/javascript" })),
+          w = new Worker(url),
+          open = new Map();
+        let n = 0;
+        w.onerror = (e) => {
+          e.preventDefault();
+          no(e);
+        };
+        w.onmessage = ({ data }) => {
+          open.get(data.id)(data.done);
+          open.delete(data.id);
+        };
+        const draw = (job) =>
+          new Promise((done) => {
+            open.set(++n, done);
+            w.postMessage({ id: n, job }, job.old ? [job.old] : []);
+          });
+        w.postMessage({ module });
+        draw({ pic: "ring", w: 8, h: 8, wide: 8, t: 0, numbers: [1] }).then(() => ok(draw));
+        setTimeout(no, 4000);
+      });
     try {
-      art.run();
-      return true;
-    } catch (e) {
-      console.error(e);
-      art.run = null;
-      return false;
+      art.crew = await Promise.all(Array.from({ length: clamp((navigator.hardwareConcurrency || 2) - 1, 1, 3) }, hire));
+    } catch {
+      art.crew = [own()];
     }
   },
+  // `who` picks the worker. Gives the pixels, or nothing if the browser can't
+  draw: async (who, job) => art.crew.length && art.crew[who % art.crew.length](job).catch((e) => console.error(e)),
 };
 // The programs whose code is on the page. They are compiled when they are needed first
 const mods = {};

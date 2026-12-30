@@ -87,29 +87,44 @@ struct Bar:
         if d < 1.0:
           let a = u * 6.0 + 1.6 * ink.wave(v * 2.6 + t * 1.1 + F64(k) * 2.0 + g.tilt * 9.0)
           let line = 1.0 - ink.abs(ink.wave(a + 0.9 * ink.wave(u * 9.0 - t * 0.8)))
-          s.ink!(i, j, if line > 0.9 then ink.PALE else ink.BLUE, (0.2 + 0.85 * line * line * line) * full, 1.0 - d)
+          let light = (0.2 + 0.85 * line * line * line) * full
+          s.ink!(i, j, ink.BLUE, light, 1.0 - d)
+          if line > 0.85:
+            s.ink!(i, j, ink.PALE, light, (1.0 - d) * ink.smooth(0.85, 0.95, line))
     if wet:
       for j in Int((surface - r0 * 0.5) * z)..Int((bottom + 1.0) * z):
         let y = (F64(j) + 0.5) / z
         let r = r0 * (1.0 - 0.2 * (y - top) / tall) - 3.0
-        for i in from..to:
-          let x = (F64(i) + 0.5) / z
-          let u = (x - cx) / r
+        let depth = ink.hold((y - surface) / (ground - surface + 1.0), 0.0, 1.0)
+        let shade = ink.mix(-0.05, 0.6, depth * depth * depth)
+        # Far below the surface nothing of it can be felt
+        let still = y - surface > 0.9 * rs + 17.0
+        let bend = 1.4 * ink.wave(y * 0.04 - t * 0.8) + y * 0.045 + t * 0.5
+        let left = Int((cx - r) * z)
+        # The water turns slowly, so every fourth pixel is enough to know how
+        var swirl = 0.0
+        var next = ink.wave(((F64(left) + 0.5) / z - cx) / r * 2.6 + bend)
+        for i in left..Int((cx + r) * z) + 1:
+          let u = ((F64(i) + 0.5) / z - cx) / r
+          if i - left & 3 == 0:
+            swirl = next
+            next = ink.wave((u + 4.0 / (z * r)) * 2.6 + bend)
+          let swirl = swirl + (next - swirl) * F64(i - left & 3) * 0.25
           if ink.abs(u) < 1.0:
-            let round = ink.sqrt(1.0 - u * u)
+            let round = ink.round(u)
+            # How much of the pixel is inside, for smooth edges
+            let side = ink.hold((1.0 - ink.abs(u)) * r * z, 0.0, 1.0)
+            let low = ink.hold((ground + (r * flat * 0.8) * round - y) * z, 0.0, 1.0)
+            if still:
+              s.face!(i, j, u * 0.95 + 0.16 * swirl * round, shade * round + 0.14 * swirl, side * low, false)
+              continue
             let swing = (g.tilt * u + g.bow * (2.0 * u * u - 1.0)) * rs + 0.7 * ink.wave(u * 9.0 + t * 5.0) * g.pour
             let away = y - surface - swing
             let front = rs * flat * round
-            # How much of the pixel is inside, for smooth edges
-            let side = ink.hold((1.0 - ink.abs(u)) * r * z, 0.0, 1.0)
-            if away > front - 1.0 / z:
-              let low = ink.hold((ground + (r * flat * 0.8) * round - y) * z, 0.0, 1.0)
-              if low > 0.0:
-                # The body, lit like a round thing
-                let deep = ink.smooth(0.0, 16.0, away - front)
-                let depth = ink.hold((y - surface) / (ground - surface + 1.0), 0.0, 1.0)
-                let swirl = ink.wave(u * 2.6 + y * 0.045 + 1.4 * ink.wave(y * 0.04 - t * 0.8) + t * 0.5)
-                s.face!(i, j, u * 0.95 + 0.16 * swirl * round, ink.mix(-0.86, ink.mix(-0.05, 0.6, depth * depth * depth), deep) * round + 0.14 * swirl * deep, side * low, false)
+            if away > front - 1.0 / z and low > 0.0:
+              # The body, lit like a round thing
+              let deep = ink.smooth(0.0, 16.0, away - front)
+              s.face!(i, j, u * 0.95 + 0.16 * swirl * round, ink.mix(-0.86, shade, deep) * round + 0.14 * swirl * deep, side * low, false)
             if away < front and away > 0.0 - front:
               # Its surface, seen from a bit above
               let v = away / (rs * flat)
@@ -178,23 +193,36 @@ struct Bar:
         let x = (F64(i) + 0.5) / z
         let u = (x - cx) / r
         let a = ink.abs(u)
-        if a < 1.02:
+        if a < 1.05:
           let rim = (y - top) / (r0 * flat)
           # Most of the middle is clear glass
           continue if a < 0.58 and rim > 1.2 and y < ground
-          let round = ink.sqrt(1.0 - u * u)
-          let ring = ink.abs(ink.sqrt((x - cx) * (x - cx) / (r0 * r0) + rim * rim) - 1.0)
+          let round = ink.round(u)
+          # How much of the pixel is glass: its walls are straight, and its ground is round
+          let v = (y - bottom) / (r * flat)
+          let walls = (1.0 - a) * r
+          let under = (1.0 - u * u - v * v) * 0.5 / (ink.sqrt(u * u + v * v / (flat * flat)) + 0.001) * r
+          let inside = ink.hold(0.5 + (if v > 0.0 then min(walls, under) else walls) * z, 0.0, 1.0) * ink.smooth(0.0, 0.6, rim)
           var light = 0.0
-          if y > top and y < bottom + r * flat * round:
-            light = 0.02 + 0.6 * ink.smooth(0.9, 0.985, a) * ink.smooth(1.02, 0.99, a) + 0.1 * ink.smooth(0.6, 1.0, a)
+          if inside > 0.0:
+            light = 0.02 + 0.6 * ink.smooth(0.9, 0.985, a) + 0.1 * ink.smooth(0.6, 1.0, a)
             let left = (u + 0.74 + 0.02 * f) * 17.0
             let right = (u - 0.83) * 30.0
             light += 0.62 * ink.fade(left * left) * ink.smooth(0.05, 0.14, f) * ink.smooth(0.93, 0.7, f) + 0.34 * ink.fade(right * right) * ink.smooth(0.2, 0.4, f)
             let low = y - ground - r * flat * 0.8 * round
             if low > 0.0:
               light += 0.12 + 0.75 * ink.fade((low - 6.0) * (low - 6.0) * 0.12) * (0.35 + 0.65 * ink.smooth(0.7, -0.5, u))
-          light += ink.smooth(0.075, 0.025, ring * (if rim > 0.0 then 0.75 else 1.0)) * (if rim > 0.0 then 0.85 else 0.5) * (0.6 + 0.4 * ink.smooth(0.6, -0.8, u))
-          s.glass!(i, j, light * 1.5, 1.0)
+            s.glass!(i, j, light * 1.5, inside)
+          # The rim, brighter in front than behind
+          if rim < 1.2:
+            let across = (x - cx) / r0
+            let ring = ink.sqrt(across * across + rim * rim) - 1.0
+            let near = ink.smooth(-0.5, 0.5, rim)
+            # Seen from the side, only its inner half shows
+            let thin = if ring > 0.0 then ink.mix(1.0, 3.5, across * across) else 1.0
+            let edge = ink.smooth(0.075, 0.025, ink.abs(ring) * thin * ink.mix(1.0, 0.75, near))
+            if edge > 0.0:
+              s.glass!(i, j, ink.mix(0.75, 1.27, near) * (0.6 + 0.4 * ink.smooth(0.6, -0.8, u)), edge)
 
 # A cube of ice: clear in the middle, with edges that look away from it
 fn ice(s: inout ink.Sheet, x: F64, y: F64, size: F64, angle: F64, water: F64):

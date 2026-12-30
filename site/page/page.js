@@ -92,15 +92,20 @@ const films = [];
 // Without motion a picture is only drawn again when something in it changed
 const touch = () => calm.matches && films.forEach((s) => s.seen && s.draw(0));
 
-// A picture with every pixel of the screen, as long as the computer keeps up. `make` gives the numbers for a picture, after `dt`
-// seconds, `most` is the largest width in pixels, and `pause` the shortest time between two pictures
-function film(cv, pic, make, most, pause = 14) {
+// A picture with every pixel of the screen. `make` gives the numbers for a picture, after `dt` seconds, and `most` is the largest
+// width in pixels
+let beat = 16; // milliseconds between two frames of the screen
+function film(cv, pic, make, most) {
   const cx = cv.getContext("2d"),
-    s = { w: 0, h: 0, seen: false };
-  films.push(s);
-  let img,
-    px,
+    s = { w: 0, h: 0, seen: false },
+    who = films.push(s) - 1;
+  let w,
+    h,
+    old, // the last pixels, to use their memory again
+    busy = false,
+    again = false,
     fine = 1, // less than 1 on computers that are too slow for every pixel
+    count = 0,
     cost = 0,
     last = 0;
   const size = () => {
@@ -108,31 +113,48 @@ function film(cv, pic, make, most, pause = 14) {
       z = Math.min(devicePixelRatio, 2, most / Math.max(1, r.width)) * fine;
     s.w = r.width;
     s.h = r.height;
-    cv.width = Math.max(16, Math.round(r.width * z));
-    cv.height = Math.max(8, Math.round(r.height * z));
-    img = cx.createImageData(cv.width, cv.height);
-    px = new Uint32Array(img.data.buffer);
+    w = Math.max(16, Math.round(r.width * z));
+    h = Math.max(8, Math.round(r.height * z));
     s.fit?.();
   };
-  s.draw = (dt) => {
+  s.draw = async (dt) => {
     // On a tab that is not shown it has no size, and there is nothing to draw
     if (!s.w || !s.h) return;
-    if (art.draw(pic, px, cv.width, cv.height, s.w, calm.matches ? 2 : now(), make(dt))) cx.putImageData(img, 0, 0);
+    if (busy) return (again = true);
+    busy = true;
+    const done = await art.draw(who, { pic, w, h, wide: s.w, t: calm.matches ? 2 : now(), numbers: make(dt), old });
+    busy = false;
+    if (!done) return;
+    if (cv.width != done.w || cv.height != done.h) {
+      cv.width = done.w;
+      cv.height = done.h;
+    }
+    old = done.pixels;
+    cx.putImageData(new ImageData(new Uint8ClampedArray(old), done.w, done.h), 0, 0);
+    // The first pictures are slower. After them it finds out once how many pixels this computer can do
+    if (++count > 20) cost += done.took / 40;
+    if (count == 60) {
+      const room = clamp(beat, 8, 17) * 0.8;
+      if (cost > room && fine == 1) {
+        fine = Math.max(0.55, Math.sqrt(room / cost));
+        size();
+      }
+    }
+    if (again) {
+      again = false;
+      if (calm.matches) s.draw(0);
+    }
   };
+  let before = 0;
   const loop = (ms) => {
     if (!s.seen || calm.matches) return;
     requestAnimationFrame(loop);
-    if (ms - last < pause) return;
-    const passed = clamp(ms - last, 0, 100) / 1000,
-      a = performance.now();
+    if (ms > before) beat = mix(beat, Math.min(ms - before, 34), 0.05);
+    before = ms;
+    if (busy) return;
+    const dt = clamp(ms - last, 0, 100) / 1000;
     last = ms;
-    s.draw(passed);
-    cost = mix(cost, performance.now() - a, 0.05);
-    if (cost > 12 && fine > 0.55) {
-      fine *= 0.8;
-      cost = 0;
-      size();
-    }
+    s.draw(dt);
   };
   const show = () => {
     if (!s.seen) return;
@@ -160,10 +182,12 @@ function film(cv, pic, make, most, pause = 14) {
 // Top. Water from above: the pointer pulls a wave behind it, a click is a stone, and sometimes it rains
 {
   const cv = $("#sea"),
-    top = $("#top");
+    // Everywhere above the water, also next to the text
+    over = (p) => p.x >= 0 && p.y >= 0 && p.x < s.w && p.y < s.h;
   let hits = [],
     at = null,
-    rain = 0;
+    rain = 0,
+    left = 0;
   const s = film(
     cv,
     "sea",
@@ -176,29 +200,38 @@ function film(cv, pic, make, most, pause = 14) {
       }
       const all = hits;
       hits = [];
-      return [dt, (text.right + 20) / s.w, at?.x ?? -999, at?.y ?? -999, ...all];
+      // The waves take 60 steps a second, however fast the screen is
+      left = Math.min(3.9, left + dt * 60);
+      const steps = Math.floor(left);
+      left -= steps;
+      return [steps, (text.right + 20) / s.w, at?.x ?? -999, at?.y ?? -999, ...all];
     },
     1000,
-    30,
   );
   const where = (e) => {
     const r = cv.getBoundingClientRect();
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
-  top.addEventListener("pointermove", (e) => {
+  addEventListener("pointermove", (e) => {
     const p = where(e);
+    if (!over(p)) return (at = null);
     if (at && e.pointerType == "mouse") {
       const far = Math.hypot(p.x - at.x, p.y - at.y);
       if (hits.length < 40) hits.push(p.x, p.y, 2.2, Math.min(1.1, far * 0.03));
     }
     at = p;
   });
-  top.addEventListener("pointerleave", () => (at = null));
-  top.addEventListener("pointerdown", (e) => {
+  document.documentElement.addEventListener("pointerleave", () => (at = null));
+  addEventListener("pointerdown", (e) => {
     const p = where(e);
-    hits.push(p.x, p.y, 2.4, 3.2);
+    if (over(p)) hits.push(p.x, p.y, 2.4, 3.2);
   });
 }
+// The frame around what has the focus is for those who move with the keyboard
+addEventListener("pointerdown", () => document.documentElement.classList.add("mouse"));
+addEventListener("keydown", (e) => {
+  if (/^(Tab|Arrow.*|Home|End)$/.test(e.key) && !e.metaKey) document.documentElement.classList.remove("mouse");
+});
 for (const b of $$(".cmd"))
   b.onclick = async () => {
     const e = $("em", b);
@@ -254,7 +287,7 @@ const BENCH = [
         return [b.x, b.x + b.w, b.y, b.r, Math.min(full, b.x + b.w * come), come < b.part ? 190 : 26, b.bone];
       });
     },
-    2000,
+    2400,
   );
   s.fit = () => {
     const o = list.getBoundingClientRect();
@@ -269,14 +302,12 @@ const BENCH = [
       top = Math.max(...rows.map((r) => r[1])),
       c = rows[0].length > 2,
       tube = (v, bone) => `<i data-part="${v / top}" data-bone="${bone}"></i>`;
+    const row = (kind, name, bars, times, water, other) =>
+      `<div class="${kind}${c ? " vs" : ""}"><span>${name}</span><span${kind == "row" ? ' class="t"' : ""}>${bars}</span>` +
+      (c ? `<span>${times}</span><span>${water}</span><span>${other}</span></div>` : `<span>${water}</span></div>`);
     list.innerHTML =
-      `<div class="rowh"><span>${h}</span><span><i>Water</i>${c ? ", C below it" : ", debug build"}</span><span></span><span>Water</span><span>${c ? "C" : ""}</span></div>` +
-      rows
-        .map(
-          (r) =>
-            `<div class="row"><span>${r[0]}</span><span class="t">${tube(r[1], 0)}${c ? tube(r[2], 1) : ""}</span><span>${c ? (r[1] / r[2]).toFixed(1) + "× of C" : ""}</span><span>${f(r[1])}</span><span>${c ? f(r[2]) : ""}</span></div>`,
-        )
-        .join("");
+      row("rowh", h, `<i>Water</i>${c ? ", C below it" : ", debug build"}`, "", "Water", "C") +
+      rows.map((r) => row("row", r[0], tube(r[1], 0) + (c ? tube(r[2], 1) : ""), (r[1] / r[2]).toFixed(1) + "× of C", f(r[1]), f(r[2]))).join("");
     at = now();
     s.fit();
     touch();
@@ -335,7 +366,7 @@ const BENCH = [
       }),
   );
   show();
-  film($("#duck canvas"), "duck", () => [], 1600);
+  film($("#duck canvas"), "duck", () => [], 2400);
   const TRY = [
       "a drinks menu as HTML. <b>click a glass to add or remove it.</b>",
       "",
@@ -371,7 +402,7 @@ function errhtml(s) {
   const WAY = ["ok", "missing", "empty"],
     src = $("#errsrc"),
     L = $$("#errsrc>span");
-  film($("#pipe canvas"), "pipe", (dt) => [calm.matches ? 3 : dt, cur.err, prog(at, 1.7) * 1.02], 2000).first = () => again.err();
+  film($("#pipe canvas"), "pipe", (dt) => [calm.matches ? 3 : dt, cur.err, prog(at, 1.7) * 1.02], 2400).first = () => again.err();
   on.err = (i) => {
     at = now();
     live("errs", [], [{ "name.txt": "Ada\n" }, {}, { "name.txt": "\n" }][i]).then((o) => {
@@ -419,7 +450,7 @@ function errhtml(s) {
       p = prog(at, n * 0.55) * n;
     $$("#tank .steps [data-i]").forEach((e) => (e.style.opacity = +e.dataset.i < p - 0.95 || e.dataset.k == "a" ? 1 : 0));
     return [p, 100, 128, ...r.lv.map(Number)];
-  }, 2000);
+  }, 2400);
   on.tank = async (i) => {
     const [prog0, ...args] = RUN[i].run,
       o = await live(prog0, args);
@@ -506,7 +537,7 @@ function errhtml(s) {
       hand.dx = hand.dy = hand.splash = 0;
       return s;
     },
-    1600,
+    2200,
   );
   const at = (e) => {
     const r = cv.getBoundingClientRect(),
@@ -600,11 +631,12 @@ function errhtml(s) {
   st = film(
     $("canvas", box),
     "bubbles",
-    () => {
+    (dt) => {
       const esc = cur.arena == 1,
         a = calm.matches ? 1.5 : now() - at,
         t = calm.matches ? 2 : now(),
-        T = 3.4;
+        T = 3.4,
+        soft = 1 - Math.exp(-7.7 * dt);
       // Then it starts again
       if (a > T + 2.2 && !esc) at = now();
       return [
@@ -615,8 +647,8 @@ function errhtml(s) {
             dy = l.y - (hand?.y ?? 1e4),
             far = Math.hypot(dx, dy) || 1,
             push = Math.max(0, 1 - far / 95) * 34;
-          l.px = mix(l.px ?? 0, (dx / far) * push, 0.12);
-          l.py = mix(l.py ?? 0, (dy / far) * push, 0.12);
+          l.px = mix(l.px ?? 0, (dx / far) * push, soft);
+          l.py = mix(l.py ?? 0, (dy / far) * push, soft);
           const x = l.x + l.px + Math.sin(t * 0.9 + l.n * 2.1) * 1.6,
             y = l.y + l.py + (1 - step(0, 1, up)) * 70 + Math.sin(t * 1.6 + l.n) * 2.8;
           l.e.style.left = x + "px";
@@ -626,7 +658,7 @@ function errhtml(s) {
         }),
       ];
     },
-    1800,
+    2400,
   );
   st.first = () => (at = now());
   new ResizeObserver(lay).observe(box);
@@ -666,7 +698,7 @@ function errhtml(s) {
       ms = calm.matches ? MAX : Math.min(MAX, (now() - at) * 1000 * 0.8);
     $$("#lanes [data-ms]").forEach((e) => (e.style.opacity = ms >= +e.dataset.ms ? 1 : 0));
     return [a, st.w - b, ms / MAX, ...E.map((e) => e / MAX)];
-  }, 2000);
+  }, 2400);
   const lay = () => {
     const [a, b] = G(),
       W = box.clientWidth,
@@ -725,7 +757,7 @@ function errhtml(s) {
       place();
     }
     return [c, n, x0, pos, ...found];
-  }, 2000);
+  }, 2400);
   const place = () => {
     const trap = pos + 16 > n,
       W = box.clientWidth;
@@ -839,7 +871,7 @@ for (const l of $$("[data-tabs]")) l.pick(0);
       if (t > 7) pun.classList.remove("wait");
       return [mix(1.5, 1, shown), shown, 1 - step(6.2, 6.8, t) * back, (step(4.8, 5.1, t) - 2 * step(6.9, 7.2, t)) * back + step(12.2, 12.9, t), t > 7.2 && t < 12.2 ? 1 : 0];
     },
-    1600,
+    2400,
   );
   s.first = () => {
     from = now();
@@ -849,12 +881,11 @@ for (const l of $$("[data-tabs]")) l.pick(0);
 
 // The marked words lie under water. It is drawn once, as pictures below each other that the browser plays, and the same for a ring
 ready.then(() => {
-  const strip = (pic, w, h, count, name) => {
+  const strip = async (pic, wide, h, count, name) => {
     const cv = document.createElement("canvas"),
-      cx = cv.getContext("2d"),
-      im = cx.createImageData((cv.width = w * 2), (cv.height = h * 2 * count));
-    if (!art.draw(pic, new Uint32Array(im.data.buffer), cv.width, cv.height, w, 0, [count])) return;
-    cx.putImageData(im, 0, 0);
+      done = await art.draw(1, { pic, w: (cv.width = wide * 2), h: (cv.height = h * 2 * count), wide, t: 0, numbers: [count] });
+    if (!done) return;
+    cv.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(done.pixels), cv.width, cv.height), 0, 0);
     cv.toBlob((b) => document.documentElement.style.setProperty(name, `url(${URL.createObjectURL(b)})`));
   };
   strip("ripple", 320, 28, 48, "--ripple");

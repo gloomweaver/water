@@ -20,24 +20,31 @@ const SWELL = [
 # How far light goes until it meets the ground
 const DEEP = 7.0
 
+# Light also comes in from the side, so there is more water on each side than can be seen. This many cells
+const MORE = 10
+
 struct Pool:
   cols: Int
   rows: Int
   high: [F32]
   speed: [F32]
-  sx: [F64]
-  sy: [F64]
-  rays: [F64]
+  sx: [F32]
+  sy: [F32]
+  rays: [F32]
   # How white the light is
-  glint: [F64]
+  glint: [F32]
 
-  fn new(cols: Int, rows: Int) -> Pool:
+  # For so many cells that can be seen
+  fn new(wide: Int, tall: Int) -> Pool:
+    let cols = wide + 2 * MORE
+    let rows = tall + 2 * MORE
     let flat = ink.many(cols * rows, F32(0.0))
-    let none = ink.many(cols * rows, 0.0)
-    Pool(cols: cols, rows: rows, high: flat, speed: flat, sx: none, sy: none, rays: none, glint: none)
+    Pool(cols: cols, rows: rows, high: flat, speed: flat, sx: flat, sy: flat, rays: flat, glint: flat)
 
   # Pushes the water down around a point
-  fn press(self: inout Self, x: F64, y: F64, r: F64, force: F64):
+  fn press(self: inout Self, left: F64, top: F64, r: F64, force: F64):
+    let x = left + F64(MORE)
+    let y = top + F64(MORE)
     for j in max(1, Int(y - r * 2.0))..min(self.rows - 1, Int(y + r * 2.0) + 1):
       for i in max(1, Int(x - r * 2.0))..min(self.cols - 1, Int(x + r * 2.0) + 1):
         let dx = F64(i) - x
@@ -75,71 +82,112 @@ struct Pool:
       var cs = []
       var sn = []
       for i in 0..cols:
-        let at = wave.x * F64(i) - wave.speed * t
-        cs.push!(ink.wave(at + 1.5707963))
-        sn.push!(ink.wave(at))
+        let at = wave.x * F64(i - MORE) - wave.speed * t
+        cs.push!(F32(ink.wave(at + 1.5707963)))
+        sn.push!(F32(ink.wave(at)))
       for j in 0..rows:
-        let c = ink.wave(wave.y * F64(j) + 1.5707963) * wave.high
-        let s = ink.wave(wave.y * F64(j)) * wave.high
-        for i in 0..cols:
-          let slope = cs[i] * c - sn[i] * s
-          self.sx[j * cols + i] += slope * wave.x
-          self.sy[j * cols + i] += slope * wave.y
-    for j in 1..rows - 1:
-      for i in 1..cols - 1:
-        let o = j * cols + i
-        self.sx[o] += F64(self.high[o + 1] - self.high[o - 1]) * 0.5
-        self.sy[o] += F64(self.high[o + cols] - self.high[o - cols]) * 0.5
+        let c = Simd.splat<F32, 4>(F32(ink.wave(wave.y * F64(j - MORE) + 1.5707963) * wave.high))
+        let s = Simd.splat<F32, 4>(F32(ink.wave(wave.y * F64(j - MORE)) * wave.high))
+        let x = Simd.splat<F32, 4>(F32(wave.x))
+        let y = Simd.splat<F32, 4>(F32(wave.y))
+        var i = 0
+        while i + 4 <= cols:
+          let o = j * cols + i
+          let slope = Simd.load<F32, 4>(cs, at: i) * c - Simd.load<F32, 4>(sn, at: i) * s
+          let sx = Simd.load<F32, 4>(self.sx, at: o) + slope * x
+          let sy = Simd.load<F32, 4>(self.sy, at: o) + slope * y
+          sx.store(&self.sx, at: o)
+          sy.store(&self.sy, at: o)
+          i += 4
+    let half = Simd.splat<F32, 4>(0.5)
+    var o = cols + 1
+    while o + 4 <= cols * (rows - 1) - 1:
+      let sx = Simd.load<F32, 4>(self.sx, at: o) + (Simd.load<F32, 4>(self.high, at: o + 1) - Simd.load<F32, 4>(self.high, at: o - 1)) * half
+      let sy = Simd.load<F32, 4>(self.sy, at: o) + (Simd.load<F32, 4>(self.high, at: o + cols) - Simd.load<F32, 4>(self.high, at: o - cols)) * half
+      sx.store(&self.sx, at: o)
+      sy.store(&self.sy, at: o)
+      o += 4
+    # Four rays through every cell, at once. Where they start, and how near each is to the corners of the cell
+    let deep = Simd.splat<F32, 4>(F32(DEEP))
+    let u = Simd.load<F32, 4>([0.25, 0.75, 0.25, 0.75], at: 0)
+    let v = Simd.load<F32, 4>([0.25, 0.25, 0.75, 0.75], at: 0)
+    let wa = Simd.load<F32, 4>([0.5625, 0.1875, 0.1875, 0.0625], at: 0) * deep
+    let wb = Simd.load<F32, 4>([0.1875, 0.5625, 0.0625, 0.1875], at: 0) * deep
+    let wc = Simd.load<F32, 4>([0.1875, 0.0625, 0.5625, 0.1875], at: 0) * deep
+    let wd = Simd.load<F32, 4>([0.0625, 0.1875, 0.1875, 0.5625], at: 0) * deep
+    var xs: [F32] = ink.many(4, F32(0.0))
+    var ys: [F32] = ink.many(4, F32(0.0))
     for j in 0..rows - 1:
       for i in 0..cols - 1:
         let o = j * cols + i
-        # Four rays through every cell
+        let x = Simd.splat<F32, 4>(F32(i)) + u + Simd.splat<F32, 4>(self.sx[o]) * wa + Simd.splat<F32, 4>(self.sx[o + 1]) * wb + Simd.splat<F32, 4>(self.sx[o + cols]) * wc + Simd.splat<F32, 4>(self.sx[o + cols + 1]) * wd
+        let y = Simd.splat<F32, 4>(F32(j)) + v + Simd.splat<F32, 4>(self.sy[o]) * wa + Simd.splat<F32, 4>(self.sy[o + 1]) * wb + Simd.splat<F32, 4>(self.sy[o + cols]) * wc + Simd.splat<F32, 4>(self.sy[o + cols + 1]) * wd
+        x.store(&xs, at: 0)
+        y.store(&ys, at: 0)
         for k in 0..4:
-          let u = 0.25 + 0.5 * F64(k & 1)
-          let v = 0.25 + 0.5 * F64(k >> 1)
-          let x = F64(i) + u + DEEP * ink.mix(ink.mix(self.sx[o], self.sx[o + 1], u), ink.mix(self.sx[o + cols], self.sx[o + cols + 1], u), v)
-          let y = F64(j) + v + DEEP * ink.mix(ink.mix(self.sy[o], self.sy[o + 1], u), ink.mix(self.sy[o + cols], self.sy[o + cols + 1], u), v)
-          if x >= 0.0 and y >= 0.0 and x < F64(cols - 1) and y < F64(rows - 1):
+          let x = xs[k]
+          let y = ys[k]
+          if x >= 0.0 and y >= 0.0 and x < F32(cols - 1) and y < F32(rows - 1):
             let a = Int(x)
             let b = Int(y)
-            let p = x - F64(a)
-            let q = y - F64(b)
+            let p = x - F32(a)
+            let q = y - F32(b)
             let to = b * cols + a
-            self.rays[to] += (1.0 - p) * (1.0 - q)
-            self.rays[to + 1] += p * (1.0 - q)
-            self.rays[to + cols] += (1.0 - p) * q
-            self.rays[to + cols + 1] += p * q
+            let pq = p * q
+            self.rays[to] += 1.0 - p - q + pq
+            self.rays[to + 1] += p - pq
+            self.rays[to + cols] += q - pq
+            self.rays[to + cols + 1] += pq
 
   # `quiet` is how far the text reaches, from 0 to 1. The light is weaker there
-  fn paint(self: inout Self, s: inout ink.Sheet, quiet: F64, px: F64, py: F64):
+  fn paint(self: inout Self, s: inout ink.Sheet, quiet: F64, left: F64, top: F64):
     self.shine!(s.t)
     let cols = self.cols
+    let px = left + F64(MORE)
+    let py = top + F64(MORE)
     for b in 0..self.rows:
       for a in 0..cols:
         let o = b * cols + a
-        let sx = self.sx[o]
-        let sy = self.sy[o]
-        let side = ink.smooth(quiet - 0.3, quiet + 0.25, F64(a) / F64(cols))
+        let sx = F64(self.sx[o])
+        let sy = F64(self.sy[o])
+        let side = ink.smooth(quiet - 0.3, quiet + 0.25, F64(a - MORE) / F64(cols - 2 * MORE))
         let dx = F64(a) - px
         let dy = F64(b) - py
         let near = ink.fade((dx * dx + dy * dy) / 900.0)
         let strong = ink.mix(0.17, 1.0, side) + 0.3 * near
-        let rays = self.rays[o] * 0.25
+        let rays = F64(self.rays[o]) * 0.25
         let glint = ink.smooth(0.3, 0.52, sx * -0.55 - sy * 0.83) * strong
-        self.rays[o] = (0.05 + 0.42 * max(0.0, rays - 0.72) + 0.12 * (sx * -0.6 - sy)) * strong + 0.4 * glint
-        self.glint[o] = ink.hold(glint * 0.8 + ink.smooth(1.6, 4.5, rays) * 0.75 * strong, 0.0, 1.0)
-    let step = s.w / F64(cols) * s.z
+        self.rays[o] = F32((0.05 + 0.42 * max(0.0, rays - 0.72) + 0.12 * (sx * -0.6 - sy)) * strong + 0.4 * glint)
+        self.glint[o] = F32(ink.hold(glint * 0.8 + ink.smooth(1.6, 4.5, rays) * 0.75 * strong, 0.0, 1.0))
+    # Where each pixel lies between two cells
+    let step = s.w / F64(cols - 2 * MORE) * s.z
+    var at = []
+    var part: [F32] = []
+    for i in 0..s.wide:
+      let x = (F64(i) + 0.5) / step + F64(MORE)
+      at.push!(Int(x))
+      part.push!(F32(x - F64(Int(x))))
+    var light = ink.many(cols, F32(0.0))
+    var white = ink.many(cols, F32(0.0))
     for j in 0..s.tall:
-      let y = min((F64(j) + 0.5) / step, F64(self.rows) - 1.001)
-      let b = Int(y)
-      let v = y - F64(b)
+      let y = (F64(j) + 0.5) / step + F64(MORE)
+      let b = min(Int(y), self.rows - 2)
+      let v = Simd.splat<F32, 4>(F32(y - F64(b)))
+      var i = 0
+      while i + 4 <= cols:
+        let o = b * cols + i
+        let l = Simd.load<F32, 4>(self.rays, at: o)
+        let w = Simd.load<F32, 4>(self.glint, at: o)
+        let l2 = l + (Simd.load<F32, 4>(self.rays, at: o + cols) - l) * v
+        let w2 = w + (Simd.load<F32, 4>(self.glint, at: o + cols) - w) * v
+        l2.store(&light, at: i)
+        w2.store(&white, at: i)
+        i += 4
       for i in 0..s.wide:
-        let x = min((F64(i) + 0.5) / step, F64(cols) - 1.001)
-        let a = Int(x)
-        let u = x - F64(a)
-        let o = b * cols + a
-        let light = ink.mix(ink.mix(self.rays[o], self.rays[o + 1], u), ink.mix(self.rays[o + cols], self.rays[o + cols + 1], u), v)
-        if light > 0.03:
-          let white = ink.mix(ink.mix(self.glint[o], self.glint[o + 1], u), ink.mix(self.glint[o + cols], self.glint[o + cols + 1], u), v)
-          let color = Int(ink.mix(255.0, 250.0, white)) << 16 | Int(ink.mix(118.0, 240.0, white)) << 8 | Int(ink.mix(24.0, 225.0, white))
-          s.ink!(i, j, color, light, 1.0)
+        let a = at[i]
+        let u = part[i]
+        let l = light[a] + (light[a + 1] - light[a]) * u
+        if l > 0.03:
+          let w = F64(white[a] + (white[a + 1] - white[a]) * u)
+          let color = if w < 0.004 then ink.BLUE else Int(ink.mix(255.0, 250.0, w)) << 16 | Int(ink.mix(118.0, 240.0, w)) << 8 | Int(ink.mix(24.0, 225.0, w))
+          s.ink!(i, j, color, F64(l), 1.0)

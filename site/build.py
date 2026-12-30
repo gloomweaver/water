@@ -10,7 +10,7 @@ ROOT = HERE.parent
 OUT = ROOT / "target/site"
 GITHUB = "https://github.com/gloomweaver/water"
 ADDRESS = "https://water-lang.org"  # some sites need it to find the picture for a link
-ABOUT = "Water is a small programming language that compiles to native programs, without a garbage collector and without lifetimes to write down."
+ABOUT = "Water is a small programming language that compiles to native programs, without a garbage collector, a borrow checker or lifetimes to write down."
 LIVE = "menu search longest tank tank_fixed errs cap".split()  # the programs that run in the page
 TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
 
@@ -206,13 +206,16 @@ def page(rec, err, programs):
 <style>{fonts}
 {read("page/style.css")}</style></head><body>
 {body}
+<script id="painter">
+{read("wasm/water.js")}
+{read("page/painter.js")}
+</script>
 <script>
 // What the programs and the compiler print
 const REC = {js(rec)};
 const ERR = {js(err)};
 // Water programs, compiled to WebAssembly
 const WASM = {js(programs)};
-{read("wasm/water.js")}
 {read("page/art.js")}
 {read("page/page.js")}
 </script></body></html>

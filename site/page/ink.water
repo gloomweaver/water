@@ -153,6 +153,22 @@ fn matte() -> [F64]:
       list.push!(0.1 + 0.68 * sun * (0.55 + 0.45 * sun) + 0.2 * back)
   list
 
+# A surface as it is put on the page: its color on black, and how much of the grain it takes
+struct Tint:
+  color: U32
+  rough: Int
+
+fn tint(color: Int, light: F64) -> Tint:
+  let tone = tone(light)
+  Tint(color: over(U32(BLACK), color, Int(256.0 * tone)), rough: rough(tone))
+
+# How much of a color this much light gives, from 0 to 1
+fn tone(light: F64) -> F64:
+  hold(light * 1.04 - 0.03, 0.0, 1.0)
+
+fn rough(tone: F64) -> Int:
+  Int(333.0 * GRAIN * min(1.0, tone * 5.0) * (1.0 - tone))
+
 fn look(x: F64, y: F64) -> Int:
   Int(hold(y * 127.5 + 128.0, 0.0, 255.0)) * SHEEN + Int(hold(x * 127.5 + 128.0, 0.0, 255.0))
 
@@ -205,6 +221,10 @@ fn glass_light(v: F64) -> F64:
   let b = (v - 0.72) * 13.0
   0.04 + 1.2 * smooth(0.84, 0.95, abs(v)) + 0.55 * fade(a * a) + 0.3 * fade(b * b)
 
+# The waves in a tube, for a point that moves with the water
+fn flows(q: F64, v: F64) -> F64:
+  wave(q * 0.09 + v * 1.7 + 1.4 * wave(q * 0.034 - v))
+
 # ---- the sheet
 
 const PITCH = 2.1
@@ -212,14 +232,15 @@ const PITCH = 2.1
 const GRAIN = 0.06
 const SIDE = 256
 
-# How much light each pixel needs to become a part of its dot, for a square of pixels that repeats. `count` dots fit in a row
+# How much brighter or darker each pixel is, from 0 to 255 with 128 for neither, for a square of pixels that repeats. `count` grains fit
+# in a row
 struct Grid:
   count: Int
-  need: [F32]
+  grain: [U8]
 
   fn new(count: Int) -> Grid:
     let cell = F64(SIDE) / F64(count)
-    var need = []
+    var grain = []
     for j in 0..SIDE:
       for i in 0..SIDE:
         let x = (F64(i) + 0.5) / cell
@@ -232,8 +253,8 @@ struct Grid:
             let dx = abs(x - F64(a) - 0.12 - 0.76 * hash(p, q))
             let dy = abs(y - F64(b) - 0.12 - 0.76 * hash(q + 71, p))
             least = min(least, 1.9 * max(dx, dy) - 0.4 * (hash(p + 7, q + 5) - 0.5))
-        need.push!(F32(least))
-    Grid(count: count, need: need)
+        grain.push!(U8(Int(hold(1.0 - least, 0.0, 1.0) * 255.0)))
+    Grid(count: count, grain: grain)
 
 struct Sheet:
   pixels: [U32]
@@ -245,12 +266,21 @@ struct Sheet:
   h: F64
   t: F64
   sheen: [Light]
-  matte: [F64]
+  # The same for pictures: water, and bone
+  water: [Tint]
+  bone: [Tint]
   grids: [Grid]
   grid: Int
 
   fn new() -> Sheet:
-    Sheet(pixels: [], wide: 0, tall: 0, z: 1.0, w: 0.0, h: 0.0, t: 0.0, sheen: sheen(), matte: matte(), grids: [], grid: 0)
+    let sheen = sheen()
+    var water = []
+    for lit in sheen:
+      water.push!(tint(lit.color, lit.ink))
+    var bone = []
+    for light in matte():
+      bone.push!(tint(WHITE, light))
+    Sheet(pixels: [], wide: 0, tall: 0, z: 1.0, w: 0.0, h: 0.0, t: 0.0, water: water, bone: bone, sheen: sheen, grids: [], grid: 0)
 
   fn start(self: inout Self, wide: Int, tall: Int, w: F64, t: F64):
     self.wide = wide
@@ -277,25 +307,24 @@ struct Sheet:
       let o = j * self.wide + i
       self.pixels[o] = over(self.pixels[o], color, Int(256.0 * min(1.0, k)))
 
-  # How much ink a pixel gets, up to 256
-  fn much(self, i: Int, j: Int, light: F64) -> Int:
-    let tone = hold(light * 1.04 - 0.03, 0.0, 1.0)
-    return Int(256.0 * tone) if GRAIN == 0.0 or tone >= 1.0
-    let need = F64(self.grids[self.grid].need[(j & SIDE - 1) * SIDE + (i & SIDE - 1)])
-    let dot = hold((light - need) * PITCH * 0.5 * self.z + 0.5, 0.0, 1.0)
-    Int(256.0 * (tone + GRAIN * (dot - tone) * min(1.0, tone * 5.0) * (1.3 - tone)))
+  fn grain(self, i: Int, j: Int) -> Int:
+    Int(self.grids[self.grid].grain[(j & SIDE - 1) * SIDE + (i & SIDE - 1)]) - 128
 
   fn ink(self: inout Self, i: Int, j: Int, color: Int, light: F64, k: F64):
-    if k > 0.004 and i >= 0 and j >= 0 and i < self.wide and j < self.tall:
+    if light > 0.03 and k > 0.004 and i >= 0 and j >= 0 and i < self.wide and j < self.tall:
+      let tone = tone(light)
+      let much = Int(256.0 * tone) + (rough(tone) * self.grain(i, j) >> 8)
       let o = j * self.wide + i
-      self.pixels[o] = over(self.pixels[o], color, Int(F64(self.much(i, j, light)) * min(1.0, k)))
+      self.pixels[o] = over(self.pixels[o], color, if k >= 1.0 then much else Int(F64(much) * k))
 
   # A surface that looks toward nx, ny. Nothing behind it can be seen
   fn face(self: inout Self, i: Int, j: Int, nx: F64, ny: F64, k: F64, bone: Bool):
     if k > 0.004 and i >= 0 and j >= 0 and i < self.wide and j < self.tall:
       let at = look(nx, ny)
+      let tint = if bone then self.bone[at] else self.water[at]
       let o = j * self.wide + i
-      let new = if bone then over(U32(BLACK), WHITE, self.much(i, j, self.matte[at])) else over(U32(BLACK), self.sheen[at].color, self.much(i, j, self.sheen[at].ink))
+      # The grain makes the color a bit weaker or stronger
+      let new = over(0, Int(tint.color), 256 + (tint.rough * self.grain(i, j) >> 7))
       self.pixels[o] = if k >= 1.0 then new else over(self.pixels[o], Int(new) & 16777215, Int(256.0 * k))
 
   # Specks of dust, always at the same places
@@ -370,8 +399,16 @@ struct Sheet:
       let high = round(w)
       let wall = hold((1.0 - abs(v)) * r * z, 0.0, 1.0)
       let light = glass_light(v)
-      for i in max(0, Int(x0 * z))..min(self.wide, Int(x1 * z) + 1):
+      # The waves are long, so every fourth pixel is enough to know them
+      let left = max(0, Int(x0 * z))
+      let past = y * 3.0 - speed * self.t
+      var a = 0.0
+      var next = flows((F64(left) + 0.5) / z + past, v)
+      for i in left..min(self.wide, Int(x1 * z) + 1):
         let x = (F64(i) + 0.5) / z
+        if i - left & 3 == 0:
+          a = next
+          next = flows(x + 4.0 / z + past, v)
         let end = max(x0 + r - x, x - x1 + r) / r
         let far = if end > 0.0 then sqrt(end * end + v * v) else abs(v)
         if far < 1.0:
@@ -379,8 +416,7 @@ struct Sheet:
           let front = max(x - to + inner, x0 + r - x) / inner
           let edge = if front > 0.0 then 1.0 - front * front - w * w else high
           if x < to and edge > 0.0:
-            let q = x - speed * self.t + y * 3.0
-            let a = wave(q * 0.09 + v * 1.7 + 1.4 * wave(q * 0.034 - v))
+            let a = a + (next - a) * F64(i - left & 3) * 0.25
             let side = if front > 0.0 then (if x > to - inner then front else 0.0 - front) else 0.0
             self.face!(i, j, side + 0.26 * a * high, w * 0.95 + 0.16 * a * high, hold(edge * inner * z * 0.6, 0.0, 1.0), bone)
           self.glass!(i, j, if end > 0.0 then glass_light(if v < 0.0 then 0.0 - far else far) else light, wall * hold((1.0 - far) * r * z, 0.0, 1.0))
