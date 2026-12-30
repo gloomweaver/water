@@ -7,7 +7,7 @@ use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module as _, ModuleReloc};
-use cranelift_object::{ObjectBuilder, ObjectModule};
+use cranelift_object::{object, ObjectBuilder, ObjectModule};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -61,7 +61,14 @@ fn object(s: &str) -> R<Vec<u8>> {
     // The order of the output must not depend on the threads.
     done.sort_by_key(|d| d.0);
     for (_, c) in done { o.define_function_bytes(c.id, c.align, &c.code, &c.relocs).map_err(text)?; }
-    o.finish().emit().map_err(text)
+    let mut done = o.finish();
+    // Cranelift calls the platform unknown when it runs on macOS, and Apple's linker rejects that.
+    if cfg!(target_os = "macos") {
+        let mut v = object::write::MachOBuildVersion::default();
+        (v.platform, v.minos) = (object::macho::PLATFORM_MACOS, 11 << 16);
+        done.object.set_macho_build_version(v);
+    }
+    done.emit().map_err(text)
 }
 
 fn signature(params: impl Iterator<Item = Class>, ret: Option<Class>, conv: CallConv) -> Signature {
