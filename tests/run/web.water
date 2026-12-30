@@ -36,6 +36,26 @@ routes inner(req: http.Request) -> http.Response | http.HttpErr:
   GET "/any/x" -> web.text("x")
   PUT "/any/{y}" -> web.text("{req.method} {y}")
 
+# Many texts in one place, and what fits none of them goes on to the routes with holes.
+routes many(req: http.Request) -> http.Response | http.HttpErr:
+  GET "/m/{x}/{y}" -> web.text("two {x} {y}")
+  POST "/m/{x: Int}/end" -> web.text("int {x}")
+  GET "/m/a" -> web.text("a")
+  GET "/m/b" -> web.text("b")
+  GET "/m/c/d" -> web.text("c d")
+  GET "/m/ü" -> web.text("ü")
+  GET "/m/" -> web.text("empty")
+  GET "/m/7" -> web.text("seven")
+  POST "/m/{x}" -> web.text("one {x}")
+  GET "/m/e" -> web.text("e")
+  GET "/m/{rest..}" -> web.text("rest {rest}")
+
+# The text goes before the hole, whatever the methods are.
+routes heads(req: http.Request) -> http.Response | http.HttpErr:
+  GET "/a" -> web.text("a")
+  GET "/a/b" -> web.text("a b")
+  HEAD "/a/{x}" -> web.text("head {x}")
+
 fn show(id: Int, notes: cap Notes) -> http.Response | Oops:
   web.text(notes.find(id)?)
 
@@ -69,6 +89,14 @@ fn main(io: cap Stdio, clock: cap Clock):
     io.print("{u} -> {line(app(http.Request(method: p[0], url: p[1])))}")
   for body in ["{{\"text\":\"new\"}}", "{{\"text\":\n1}}", ""]:
     io.print(line(app(http.Request(method: "POST", url: "/notes", body: body))))
+  for u in [
+    "GET /m/a", "GET /m/%61", "POST /m/a", "PUT /m/a", "GET /m/c/d", "GET /m/c/e", "POST /m/c/d", "POST /m/7/end", "POST /m/-7/end", "POST /m/07/end", "POST /m/-0/end",
+    "GET /m/%C3%BC", "GET /m/", "POST /m/", "GET /m/7", "GET /m/z", "GET /m/a%2Fb", "GET /m/a%2Fb/%25", "GET /m/%252F/%zz", "GET /m/a/b/c%2F/", "GET /m", "GET /", "GET ", "GET m/a",
+    "POST /m/9223372036854775807/end", "POST /m/9223372036854775808/end", "POST /m/-9223372036854775808/end",
+  ]:
+    let p = u.split(" ")
+    io.print("{u} -> {line(many(http.Request(method: p[0], url: p[1])))}")
+  io.print(line(heads(http.Request(method: "HEAD", url: "/a/b"))))
   let tag = http.Header(name: "if-none-match", value: "\"1\", W/\"0-4\"")
   io.print(line(app(http.Request(url: "/static/a.css", headers: [tag]))))
   # `//name/` would be another server.
@@ -98,4 +126,5 @@ test "texts survive" (s: Str):
   let set = web.text("").with_cookie(http.Cookie(name: "c", value: s)).header("set-cookie") ?? ""
   let back = http.Request(url: "/", headers: [http.Header(name: "Cookie", value: set.split(";")[0])])
   assert back.cookie("c") == s
-  assert web.split_path("/a/" + http.encode(s)) == ["a", s]
+  let url = "/m/" + http.encode(s) + "/" + http.encode(s) + "?q"
+  assert s == "" or line(many(http.Request(url: url))) == line(web.text("two {s} {s}"))

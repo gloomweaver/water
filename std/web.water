@@ -141,61 +141,57 @@ impl http.App for Logged:
 
 # ---- routes
 
-# In `parts`, `=a` is the text `a`, `#` a whole number, `:` any part, and `*` everything that is left.
-struct Route:
-  method: Str
-  parts: [Str]
+# The path of an address, as `routes` looks at it. Each part is decoded, but keeps `%2F` for a `/` and `%25` for a `%`, so that every `/` is one
+# between two parts, and a part without `%` can be compared as it stands. Empty if there is no path.
+fn plain(url: Str) -> Str:
+  let path = url[0..url.find("?") ?? url.len()]
+  return "" if not path.starts_with("/")
+  return path if not path.contains("%")
+  path.split("/").map(p => http.decode(p).replace("%", "%25").replace("/", "%2F")).join("/")
 
-# The parts of the path between slashes, decoded. `/a%2Fb/` has `a/b` and an empty one.
-fn split_path(url: Str) -> [Str]:
-  let path = url.split("?")[0]
-  return [] if not path.starts_with("/")
-  path[1..path.len()].split("/").map(p => http.decode(p))
+# Where the part that begins at `from` ends
+fn part_end(path: Str, from: Int) -> Int:
+  var i = from
+  while i < path.len() and path[i] != 47:
+    i += 1
+  i
 
-# The place of the first route that fits. The macro has sorted them, so it is the most specific one.
-fn pick(table: [Route], method: Str, parts: [Str]) -> Int | http.HttpErr:
-  var allow = []
-  for i in 0..table.len():
-    continue if not fits(table[i].parts, parts)
-    let m = table[i].method
-    return i if m == method or m == "ANY" or m == "GET" and method == "HEAD"
-    if not allow.contains(m):
-      allow.push!(m)
-    if m == "GET" and not allow.contains("HEAD"):
-      allow.push!("HEAD")
-  return http.HttpErr(msg: "not found", status: 404) if allow.is_empty()
-  http.HttpErr(msg: "the method {method} is not allowed here", status: 405, headers: [http.Header(name: "Allow", value: allow.join(", "))])
+# Everything from part `n` on
+fn rest(path: Str, n: Int) -> Str:
+  var from = 1
+  for _ in 0..n:
+    from = part_end(path, from) + 1
+  http.decode(path[from..path.len()])
 
-fn fits(want: [Str], parts: [Str]) -> Bool:
-  for i in 0..want.len():
-    let w = want[i]
-    return false if i >= parts.len()
-    return true if w == "*"
-    if w == "#":
-      return false if not is_whole(parts[i])
-    else if w == ":":
-      return false if parts[i] == ""
-    else:
-      return false if w.len() != parts[i].len() + 1 or not w.ends_with(parts[i])
-  want.len() == parts.len()
+fn part(path: Str, n: Int) -> Str:
+  var from = 1
+  for _ in 0..n:
+    from = part_end(path, from) + 1
+  http.decode(path[from..part_end(path, from)])
 
 # Written as `str` writes it, so that each number has one address.
 fn is_whole(s: Str) -> Bool:
-  match s.parse_int():
-    n: Int -> str(n) == s
-    _ -> false
+  let from = if s.starts_with("-") then 1 else 0
+  return false if s.len() == from or s[from] == 48 and s.len() > 1
+  for i in from..s.len():
+    return false if s[i] < 48 or s[i] > 57
+  s.len() < 19 or s.parse_int().has_value()
 fn whole(s: Str) -> Int:
   s.parse_int() ?? 0
 
-fn rest(parts: [Str], from: Int) -> Str:
-  var out = parts[from]
-  for i in from + 1..parts.len():
-    out += "/" + parts[i]
-  out
+# The error for a path that has no route for `method`. `allow` has the methods of the routes that fit the path, with a space before each.
+fn no_route(method: Str, allow: Str) -> http.HttpErr:
+  return http.HttpErr(msg: "not found", status: 404) if allow == ""
+  var names = []
+  for m in allow[1..allow.len()].split(" "):
+    if not names.contains(m):
+      names.push!(m)
+  http.HttpErr(msg: "the method {method} is not allowed here", status: 405, headers: [http.Header(name: "Allow", value: names.join(", "))])
 
 # One line of a `routes` block
 struct Line:
   method: Str
+  # `=a` is the text `a`, `#` a whole number, `:` any part, and `*` everything that is left.
   parts: [Str]
   pattern: Str
   lets: [Ast]
@@ -221,20 +217,11 @@ macro routes(head, body):
     lines.push!(new)
     for k in 0..lines.len() - 1 - at:
       lines.swap!(lines.len() - 1 - k, lines.len() - 2 - k)
-  var table = []
   var arms = []
   for i in 0..lines.len():
     let l = lines[i]
-    let method = l.method
     let lets = l.lets
     let value = l.value
-    let parts = l.parts.map(fn(p: Str) -> Ast:
-      quote:
-        $p
-    )
-    table.push!(quote:
-      Route(method: $method, parts: [$..parts])
-    )
     arms.push!(quote:
       $i:
         $..lets
@@ -243,13 +230,117 @@ macro routes(head, body):
   var top = []
   for i in 0..head.len():
     top.push!(head.at(i))
+  var at = []
+  for i in 0..lines.len():
+    at.push!(i)
+  let tests = checks(lines, 0, at)
   quote:
-    const TABLE: [Route] = [$..table]
+    # The number of the most specific route for this path and method
+    fn choose(path: Str, method: Str) -> Int | http.HttpErr:
+      var allow = ""
+      let end = 0
+      $..tests
+      no_route(method, allow)
     fn $..top:
-      let parts = split_path($req.url)
-      match pick(TABLE, $req.method, parts)?:
+      let path = plain($req.url)
+      match choose(path, $req.method)?:
         $..arms
         _ -> panic("a route is missing")
+
+# Statements that look at part `n` and those after it. All of `lines` have the same parts before that, and `end` is where these end. A check that
+# fails goes on to the next one, which is less specific, and that is why nothing here needs an `else`.
+fn checks(lines: [Line], n: Int, at: [Int]) -> [Ast]:
+  let ended = at.filter(i => lines[i].parts.len() == n)
+  let longer = at.filter(i => lines[i].parts.len() > n)
+  var out = []
+  if ended.len() > 0:
+    let here = methods(lines, ended)
+    out.push!(quote:
+      if end == path.len():
+        $..here
+    )
+  return out if longer.is_empty()
+  var inner = []
+  # The next texts, sorted, and the routes for each
+  var texts = []
+  for i in longer:
+    let p = lines[i].parts[n]
+    if p.starts_with("=") and not texts.contains(p):
+      texts.push!(p)
+  if texts.len() > 0:
+    inner = choice(lines, n, longer, texts.sort())
+  let whole = longer.filter(i => lines[i].parts[n] == "#")
+  if whole.len() > 0:
+    let next = checks(lines, n + 1, whole)
+    inner.push!(quote:
+      if is_whole(part):
+        $..next
+    )
+  let any = longer.filter(i => lines[i].parts[n] == ":")
+  if any.len() > 0:
+    let next = checks(lines, n + 1, any)
+    inner.push!(quote:
+      if not part.is_empty():
+        $..next
+    )
+  let all = longer.filter(i => lines[i].parts[n] == "*")
+  if all.len() > 0:
+    for x in methods(lines, all):
+      inner.push!(x)
+  out.push!(quote:
+    if end < path.len():
+      let from = end + 1
+      let end = part_end(path, from)
+      let part = path[from..end]
+      $..inner
+  )
+  out
+
+# Finds the part among `texts`. If there are many, half of them go with each comparison.
+fn choice(lines: [Line], n: Int, at: [Int], texts: [Str]) -> [Ast]:
+  if texts.len() > 4:
+    let half = texts.len() / 2
+    let low = choice(lines, n, at, texts[0..half])
+    let high = choice(lines, n, at, texts[half..texts.len()])
+    let first = texts[half][1..texts[half].len()]
+    return [quote:
+      if part < $first:
+        $..low
+      else:
+        $..high
+    ]
+  texts.map(fn(p: Str) -> Ast:
+    let text = p[1..p.len()]
+    let next = checks(lines, n + 1, at.filter(i => lines[i].parts[n] == p))
+    quote:
+      if part == $text:
+        $..next
+  )
+
+# The routes for one path. They are sorted, so `ANY` comes last.
+fn methods(lines: [Line], at: [Int]) -> [Ast]:
+  var out = []
+  var allow = ""
+  for i in at:
+    let m = lines[i].method
+    if m == "ANY":
+      out.push!(quote:
+        return $i
+      )
+      return out
+    if m == "GET":
+      out.push!(quote:
+        return $i if method == "GET" or method == "HEAD"
+      )
+    else:
+      out.push!(quote:
+        return $i if method == $m
+      )
+    allow += if m == "GET" then " GET HEAD" else " " + m
+  out.push!(quote:
+    allow += $allow
+  )
+  out
 
 fn is_op(x: Ast, s: Str) -> Bool:
   x.kind() == "operator" and x.text() == s
@@ -305,13 +396,13 @@ fn line(g: Ast) -> Line:
       lets.push!(match form:
         "*":
           quote:
-            let $name = rest(parts, $n)
+            let $name = rest(path, $n)
         "#":
           quote:
-            let $name = whole(parts[$n])
+            let $name = whole(part(path, $n))
         _:
           quote:
-            let $name = parts[$n]
+            let $name = part(path, $n)
       )
       shown += "{{" + name.text() + (if form == "*" then ".." else if form == "#" then ": Int" else "") + "}}"
       closed = true
@@ -339,6 +430,7 @@ fn before(a: Line, b: Line) -> Bool:
     let x = rank(a.parts[i])
     let y = rank(b.parts[i])
     return x < y if x != y
+  return a.parts.len() < b.parts.len() if a.parts.len() != b.parts.len()
   a.method != "ANY" and (b.method == "ANY" or a.method == "HEAD" and b.method == "GET")
 
 # Whether some path fits both, and each is more specific in another place.
