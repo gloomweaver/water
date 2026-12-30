@@ -1,16 +1,20 @@
 //! Type checking and code generation in one pass: the core grammar to QBE IR.
 //!
 //! Memory rules this file enforces:
-//! * A value's `reg` (region) says what memory it may point to: 0 is the heap or static data, 1 is memory a
-//!   parameter lends, and n + 1 is the arena or nursery at nesting depth n.
-//! * Results of functions, and anything stored through `inout`, only ever point to region 0. Values from
-//!   region 1 are copied on the way out. Values from an arena are rejected (E103).
-//! * Two variables never share a list buffer: storing a value read from a mutable variable clones its lists.
+//! * Every block of heap memory has one owner: a variable, a part of one, or a temporary. `Fx::cleanups` lists the
+//!   owners of the function being compiled, and every way out of a scope frees what the scope owns.
+//! * Reading a variable borrows its memory (`V::shared`). Storing a borrowed value copies it. A borrow ends before
+//!   its owner does, and before anything changes or frees the owner.
+//! * The owner frees only memory that is marked as heap memory at run time (see rt.c), so text in the program and
+//!   memory in arenas need no special care here.
+//! * A value's `reg` (region) says what else it may point to: n + 1 is the arena or nursery at nesting depth n, and
+//!   1 is an arena outside the handler being compiled. Values from an arena cannot leave it (E103).
 use crate::ast::*;
 use crate::cimport::{CFun, CTy};
 use crate::parser::hole_at;
 use crate::reader::{err, unescape, Kind, Node, Pos, Res};
 use crate::types::*;
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
 use std::rc::Rc;
@@ -38,31 +42,59 @@ struct Env { module: usize, tvars: Rc<Map>, own: Option<T> }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Root { No, Var(usize, u32), Ext }
 
+/// `life` and `whole` are as in `V`. `own` is set when the variable itself is the owner.
 #[derive(Clone)]
-struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32 }
+struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32, life: usize, whole: bool, own: bool, id: usize, lent: Lent }
 
-/// Whether a value's list buffers also belong to a variable: no (a fresh value), to one that cannot change,
-/// or to one that can.
-#[derive(Clone, Copy, PartialEq, PartialOrd, Debug)]
+/// What `with` handlers do with a variable around them.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Lent { No, Reads, Changes }
+
+/// Whose memory a value uses: its own (or none, or static data), that of something that cannot change, or that of
+/// something that can.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Share { No, Fixed, Var }
 
-/// A value. `r` is a register or constant, or the address of the value when `t.agg()`.
+/// A value. `r` is a register or constant, or the address of the value when `t.agg()`. `life` is the cleanup that
+/// frees its memory, or 0 if that is none of this function's business. `whole` is set when this value is all that
+/// the cleanup would free, so that skipping the cleanup moves the value.
 #[derive(Clone)]
-struct V { t: T, r: String, reg: u32, shared: Share }
+struct V { t: T, r: String, reg: u32, shared: Share, life: usize, whole: bool }
 
 /// A place in memory. `row` is set for a whole element of an SoA, which has no single address.
-struct Loc { t: T, addr: String, reg: u32, root: Root, mutable: bool, share: Share, row: Option<(String, String)> }
+struct Loc { t: T, addr: String, reg: u32, root: Root, mutable: bool, share: Share, row: Option<(String, String)>, life: usize, whole: bool, lent: Lent }
+impl Loc {
+    fn part(self, t: T, addr: String, row: Option<(String, String)>) -> Loc { Loc { t, addr, row, whole: false, share: self.share.max(Share::Fixed), ..self } }
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Outer { None, ByRef, ByVal }
 #[derive(Clone)]
 struct Capture { local: Local, from: Local, off: usize }
-enum Cleanup { Arena(String), Nursery(String) }
-struct Loop { brk: String, cont: String, cleanups: usize, broke: bool }
+#[derive(Clone)]
+enum Held {
+    Arena(String), Nursery(String),
+    /// Something at an address that owns heap memory.
+    Value(T, String),
+    /// Copies of strings that C code received. The slot exists once there are any.
+    CText(Rc<RefCell<Option<String>>>),
+}
+/// Ids grow along the list.
+#[derive(Clone)]
+struct Cleanup { id: usize, held: Held }
+/// Variables that were passed to `sink`, and where.
+type Moved = HashMap<usize, Pos>;
+/// `before` holds what was moved when the loop began, and `after` what `break` adds.
+struct Loop { brk: String, cont: String, cleanups: usize, broke: bool, before: Moved, after: Moved, locals: usize }
 
 struct Fx {
     body: String, allocs: String, locals: Vec<Local>, cleanups: Vec<Cleanup>, loops: Vec<Loop>, ret: T, dead: bool, depth: u32,
     outer: Outer, captures: Vec<Capture>, cap_size: usize, env: Env, closed: Option<&'static str>,
+    moved: Moved,
+    /// For each expression with several parts around the current one: the names that more than one part uses.
+    multi: Vec<HashSet<(String, u32)>>,
+    /// Cleanups that a `match` or `for` around the current code still needs.
+    pins: Vec<usize>,
 }
 /// What the surrounding code wants from an expression.
 #[derive(Clone)]
@@ -93,11 +125,12 @@ fn has_ptr(g: &Gen, t: &T) -> bool {
         _ => false,
     }
 }
-fn has_list(g: &Gen, t: &T) -> bool {
+/// Whether a value of this type may own heap memory.
+fn has_heap(g: &Gen, t: &T) -> bool {
     match t {
-        T::List(_) | T::Soa(_) => true,
-        T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_list(g, t)),
-        T::Union(ts) => ts.iter().any(|t| has_list(g, t)),
+        T::Str | T::List(_) | T::Soa(_) | T::Fn(..) => true,
+        T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_heap(g, t)),
+        T::Union(ts) => ts.iter().any(|t| has_heap(g, t)),
         _ => false,
     }
 }
@@ -118,30 +151,83 @@ fn data_str(s: &[u8]) -> String {
 fn root_name(e: &Expr) -> Option<&Name> {
     match &e.kind { ExprKind::Id(n) => Some(n), ExprKind::Field(a, _) | ExprKind::Index(a, _) => root_name(a), _ => None }
 }
+fn is_range(e: &Expr) -> bool { matches!(&e.kind, ExprKind::Bin(o, ..) if o.starts_with("..")) }
 fn is_lit(e: &Expr) -> bool { match &e.kind { ExprKind::Num(_) => true, ExprKind::Un("neg", a) => is_lit(a), _ => false } }
 
-/// True when `e` reads the variable `n`. Used to keep `&x` and `x` out of the same call.
-fn mentions(e: &Expr, n: &Name) -> bool {
-    let m = |e: &Expr| mentions(e, n);
-    match &e.kind {
-        ExprKind::Id(k) => k.s == n.s && k.mark == n.mark,
-        ExprKind::List(xs) => xs.iter().any(m),
-        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => m(a) || m(b),
-        ExprKind::Un(_, a) | ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) | ExprKind::Comptime(_, a) => m(a),
-        ExprKind::Call(f, xs) => m(f) || xs.iter().any(|a| m(&a.value)),
-        _ => false,
+/// Finds the variables from outside that a piece of code uses. `f` also learns whether the code changes them.
+struct Walk<'a, 'f> { bound: Vec<(&'a str, u32)>, f: &'f mut dyn FnMut(&Name, bool) }
+impl<'a> Walk<'a, '_> {
+    fn name(&mut self, n: &Name, change: bool) { if !self.bound.contains(&(n.s.as_str(), n.mark)) { (self.f)(n, change); } }
+    fn exprs(&mut self, xs: impl IntoIterator<Item = &'a Expr>) { for x in xs { self.expr(x); } }
+    fn expr(&mut self, e: &'a Expr) {
+        match &e.kind {
+            ExprKind::Id(n) => self.name(n, false),
+            ExprKind::List(xs) => self.exprs(xs),
+            ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => { self.expr(a); self.expr(b); }
+            ExprKind::Un(o, a) => {
+                let place = match &a.kind { ExprKind::Call(f, _) => if let ExprKind::Field(b, _) = &f.kind { root_name(b) } else { None }, _ => root_name(a) };
+                if let (Some(n), "&") = (place, *o) { self.name(n, true); }
+                self.expr(a);
+            }
+            ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) | ExprKind::Comptime(_, a) => self.expr(a),
+            ExprKind::Call(f, xs) => { self.expr(f); self.exprs(xs.iter().map(|x| &x.value)); }
+            ExprKind::If(c, b, els) => {
+                self.expr(c);
+                self.block(b);
+                match els.as_deref() { Some(Else::Block(b)) => self.block(b), Some(Else::If(e)) => self.expr(e), None => {} }
+            }
+            ExprKind::Match(s, arms) => { self.expr(s); for a in arms { self.arm(a); } }
+            ExprKind::Lambda(f) => self.fun(f),
+            ExprKind::Quote(_, hs) => self.exprs(hs.iter().map(|h| &h.1)),
+            ExprKind::Do(b) => self.block(b),
+            ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Bool(_) | ExprKind::Unit => {}
+        }
+    }
+    fn arm(&mut self, a: &'a Arm) {
+        let k = self.bound.len();
+        if let Pat::Bind(n, _) = &a.pat { self.bound.push((&n.s, n.mark)); }
+        self.exprs(&a.guard);
+        match &a.body { ArmBody::Expr(e) => self.expr(e), ArmBody::Block(b) => self.block(b) }
+        self.bound.truncate(k);
+    }
+    fn fun(&mut self, f: &'a Fun) {
+        let k = self.bound.len();
+        self.bound.extend(f.params.iter().map(|p| (p.name.s.as_str(), p.name.mark)));
+        self.block(&f.body);
+        self.bound.truncate(k);
+    }
+    fn block(&mut self, b: &'a [Stmt]) {
+        let k = self.bound.len();
+        for s in b {
+            match &s.kind {
+                StmtKind::Let { name, value, .. } => { self.expr(value); self.bound.push((&name.s, name.mark)); }
+                StmtKind::Assign(_, a, b) => { if let Some(n) = root_name(a) { self.name(n, true); } self.expr(a); self.expr(b); }
+                StmtKind::Return(e) => self.exprs(e),
+                StmtKind::While(c, b) => { self.expr(c); self.block(b); }
+                StmtKind::For(n, e, b) => { self.expr(e); let k = self.bound.len(); self.bound.push((&n.s, n.mark)); self.block(b); self.bound.truncate(k); }
+                StmtKind::Arena(_, b) | StmtKind::Nursery(b) => self.block(b),
+                StmtKind::With(n, _, fs) => { for f in fs { self.fun(f); } self.bound.push((&n.s, n.mark)); }
+                StmtKind::Expr(e) => self.expr(e),
+                StmtKind::Break | StmtKind::Continue | StmtKind::MacroCall(_) => {}
+            }
+        }
+        self.bound.truncate(k);
     }
 }
+/// Whether the code that `go` visits changes the variable `n`.
+fn changes<'a>(n: &Name, go: impl FnOnce(&mut Walk<'a, '_>)) -> bool {
+    let mut hit = false;
+    go(&mut Walk { bound: vec![], f: &mut |k, c| hit |= c && k.s == n.s && k.mark == n.mark });
+    hit
+}
 
-/// The variables that evaluating `e` changes.
-fn changes<'a>(e: &'a Expr, out: &mut Vec<&'a Name>) {
+/// Whether evaluating a simple expression calls anything.
+fn calls(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Un("&", a) => { out.extend(match &a.kind { ExprKind::Call(f, _) => if let ExprKind::Field(b, _) = &f.kind { root_name(b) } else { None }, _ => root_name(a) }); changes(a, out); }
-        ExprKind::List(xs) => xs.iter().for_each(|x| changes(x, out)),
-        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => { changes(a, out); changes(b, out); }
-        ExprKind::Un(_, a) | ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) => changes(a, out),
-        ExprKind::Call(f, xs) => { changes(f, out); xs.iter().for_each(|x| changes(&x.value, out)); }
-        _ => {}
+        ExprKind::Id(_) | ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Bool(_) | ExprKind::Unit => false,
+        ExprKind::Un(_, a) | ExprKind::Field(a, _) => calls(a),
+        ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => calls(a) || calls(b),
+        _ => true,
     }
 }
 
@@ -171,7 +257,7 @@ impl Gen {
     fn text(&mut self, s: &[u8]) -> String { let d = format!("$d{}", self.id()); writeln!(self.out, "data {d} = {{ {} }}", data_str(s)).unwrap(); d }
     fn str_const(&mut self, s: &str) -> String {
         let (d, h) = (self.text(s.as_bytes()), format!("$d{}", self.id()));
-        writeln!(self.out, "data {h} = align 8 {{ l {d}, l {} }}", s.len()).unwrap();
+        writeln!(self.out, "data {h} = align 8 {{ l {d}, l {}, l 0 }}", s.len()).unwrap();
         h
     }
     fn at(&mut self, p: Pos) -> String { let s = format!("{}:{}:{}", self.files[p.file as usize], p.line, p.col); self.text(s.as_bytes()) }
@@ -196,7 +282,7 @@ impl Gen {
         match t {
             T::Int(b, _) => (*b as usize / 8, *b as usize / 8),
             T::Bool => (1, 1), T::Char | T::F32 => (4, 4), T::Unit | T::Never => (0, 1),
-            T::Str | T::Fn(..) => (16, 8), T::List(_) | T::Soa(_) => (24, 8),
+            T::Fn(..) => (16, 8), T::Str | T::List(_) | T::Soa(_) => (24, 8),
             T::Struct(..) => {
                 let (mut s, mut a) = (0usize, 1);
                 for (_, f, _) in self.fields(t) { let (fs, fa) = self.size_align(&f); s = s.next_multiple_of(fa) + fs; a = a.max(fa); }
@@ -333,9 +419,56 @@ impl Gen {
 
     // -------------------------------------------------------- values
 
-    fn unit(&self) -> V { V { t: T::Unit, r: "0".into(), reg: 0, shared: Share::No } }
-    fn never(&self) -> V { V { t: T::Never, r: "0".into(), reg: 0, shared: Share::No } }
-    fn val(&self, t: T, r: impl Into<String>, reg: u32) -> V { let reg = if has_ptr(self, &t) { reg } else { 0 }; V { t, r: r.into(), reg, shared: Share::No } }
+    fn unit(&self) -> V { self.val(T::Unit, "0", 0) }
+    fn never(&self) -> V { self.val(T::Never, "0", 0) }
+    fn val(&self, t: T, r: impl Into<String>, reg: u32) -> V { let reg = if has_ptr(self, &t) { reg } else { 0 }; V { t, r: r.into(), reg, shared: Share::No, life: 0, whole: false } }
+    /// A value that uses memory of something else.
+    fn lent(&self, t: T, r: impl Into<String>, reg: u32, shared: Share, life: usize, whole: bool) -> V {
+        let v = self.val(t, r, reg);
+        if has_heap(self, &v.t) { V { shared, life, whole, ..v } } else { v }
+    }
+
+    // -------------------------------------------------------- owners
+
+    fn hold(&mut self, held: Held) -> usize { let id = self.id(); self.fx().cleanups.push(Cleanup { id, held }); id }
+    /// Registers a new value as a temporary, which is freed at the end of the statement unless something takes it.
+    fn temp(&mut self, v: V) -> V {
+        if !has_heap(self, &v.t) { return V { shared: Share::No, life: 0, whole: false, ..v }; }
+        let life = self.hold(Held::Value(v.t.clone(), v.r.clone()));
+        V { shared: Share::No, life, whole: true, ..v }
+    }
+    /// The caller of this now has to free the value.
+    fn take(&mut self, v: &V) { if v.shared == Share::No && v.life > 0 { self.fx().cleanups.retain(|c| c.id != v.life); } }
+    /// Makes a value own its memory, so that it can be stored.
+    fn own(&mut self, v: V) -> V { if v.shared == Share::No { v } else { let v = self.copy(v); self.temp(v) } }
+    fn copy(&mut self, v: V) -> V {
+        if !has_heap(self, &v.t) { return V { shared: Share::No, life: 0, whole: false, ..v }; }
+        let s = self.slot(self.size(&v.t));
+        self.copy_part(&v.t, &s, &v.r);
+        V { r: s, shared: Share::No, life: 0, whole: false, ..v }
+    }
+    /// Turns a borrow of something changeable into a safe one. `place` is the borrowed expression, and `go` visits
+    /// the code that runs while the borrow lasts.
+    fn settle<'a>(&mut self, v: V, place: &Expr, go: impl FnOnce(&mut Walk<'a, '_>)) -> V {
+        if v.shared != Share::Var { return v; }
+        if let Some(n) = root_name(place) { if !changes(n, go) { return V { shared: Share::Fixed, ..v }; } }
+        self.own(v)
+    }
+    fn drop_at(&mut self, t: &T, addr: &str) {
+        if !has_heap(self, t) { return; }
+        let f = match t { T::Str => "$rt_str_drop".into(), T::Fn(..) => "$rt_fn_drop".into(), _ => self.helper("drop", t) };
+        o!(self, "call {f}(l {addr})");
+    }
+    /// Leaves the cleanups from index `from` on. `v` is a value that must outlive them.
+    fn close(&mut self, from: usize, mut v: V) -> V {
+        if self.fx().dead { self.fx().cleanups.truncate(from); return v; }
+        let Some(first) = self.fx().cleanups.get(from).map(|c| c.id) else { return v };
+        let (inside, mut skip) = (v.life >= first, 0);
+        if inside { if v.whole { skip = v.life; } else { v = self.copy(v); } }
+        self.cleanup(from, skip);
+        self.fx().cleanups.truncate(from);
+        if inside { self.temp(v) } else { v }
+    }
 
     fn load(&mut self, t: &T, addr: &str) -> String {
         if t.agg() { return addr.into(); }
@@ -364,33 +497,20 @@ impl Gen {
         self.helper_queue.push_back((s.clone(), kind, t.clone()));
         s
     }
-    /// Gives a value its own list buffers, so that it can be stored where it may change.
-    fn own(&mut self, v: V) -> V {
-        if v.shared != Share::No && has_list(self, &v.t) { let mut v = self.copy_with("clone", v); v.shared = Share::No; v } else { v }
-    }
-    fn copy_with(&mut self, kind: &'static str, v: V) -> V {
-        let n = self.size(&v.t);
-        let (s, h) = (self.slot(n), self.helper(kind, &v.t));
-        o!(self, "call {h}(l {s}, l {})", v.r);
-        V { r: s, ..v }
-    }
-    /// Makes a value safe to hand to the caller: borrowed memory is copied, arena memory is an error.
+    /// Makes a value safe to hand to the caller, who will have to free it.
     fn outlive(&mut self, v: V, pos: Pos, what: &str) -> Res<V> {
-        if v.reg == 0 || !has_ptr(self, &v.t) { return Ok(v); }
         if v.reg >= 2 { return err("E103", pos, format!("this value lives in an arena or nursery that ends before {what}")); }
-        if !self.can_copy(&v.t) { return err("E103", pos, format!("`{}` may use a parameter's memory, so it cannot outlive this function", v.t)); }
-        let mut v = self.copy_with("copy", v);
-        v.reg = 0;
-        v.shared = Share::No;
+        // Memory in an arena outside a handler is copied even if this value is its only user.
+        if v.reg == 1 { let v = self.copy(v); return Ok(V { reg: 0, ..v }); }
         Ok(v)
     }
-    fn can_copy(&self, t: &T) -> bool {
+    fn can_compare(&self, t: &T) -> bool {
         match t {
             T::Fn(..) | T::Task(_) | T::Cap(..) | T::Arena => false,
-            T::List(e) => matches!(**e, T::Struct(..)) || self.can_copy(e),
+            T::List(e) => matches!(**e, T::Struct(..)) || self.can_compare(e),
             T::Soa(_) => true,
-            T::Struct(..) => self.fields(t).iter().all(|(_, t, _)| self.can_copy(t)),
-            T::Union(ts) => ts.iter().all(|t| self.can_copy(t)),
+            T::Struct(..) => self.fields(t).iter().all(|(_, t, _)| self.can_compare(t)),
+            T::Union(ts) => ts.iter().all(|t| self.can_compare(t)),
             _ => true,
         }
     }
@@ -408,6 +528,9 @@ impl Gen {
                     o!(self, "storel {tag}, {s}");
                     let p = self.add(&s, 8);
                     self.store(&v.t, &v.r, &p);
+                }
+                if v.shared == Share::No && v.life > 0 {
+                    if let Some(c) = self.fx().cleanups.iter_mut().find(|c| c.id == v.life) { c.held = Held::Value(t.clone(), s.clone()); }
                 }
                 return Ok(V { t: t.clone(), r: s, ..v });
             }
@@ -429,7 +552,9 @@ impl Gen {
         let outer = f.outer;
         if outer == Outer::None { return Ok(None); }
         let Some(from) = self.lookup(level - 1, name, mark)? else { return Ok(None) };
+        self.still_here(level - 1, &from, Pos::default())?;
         let (sz, by_ref) = (self.size(&from.t), outer == Outer::ByRef);
+        if by_ref { self.lend(level - 1, name, mark, Lent::Reads); }
         if !by_ref && scoped(self, &from.t) {
             return err("E105", Pos::default(), format!("a function value cannot use `{name}`: its type would not show that it needs `{}`", from.t));
         }
@@ -442,7 +567,8 @@ impl Gen {
         writeln!(f.allocs, "\t{a} =l add %env, {off}").unwrap();
         let mut addr = a.clone();
         if by_ref { addr = format!("{a}p"); writeln!(f.allocs, "\t{addr} =l loadl {a}").unwrap(); }
-        let local = Local { addr, mutable: by_ref && from.mutable, root: Root::Ext, reg: 1, ..from.clone() };
+        let reg = if matches!(from.t, T::Arena) || by_ref && matches!(from.t, T::Task(_)) { 1 } else { 0 };
+        let local = Local { addr, mutable: by_ref && from.mutable, root: Root::Ext, reg, life: 0, whole: false, own: false, id: 0, ..from.clone() };
         f.captures.push(Capture { local: local.clone(), from, off });
         Ok(Some(local))
     }
@@ -450,33 +576,74 @@ impl Gen {
         let level = self.fs.len() - 1;
         self.lookup(level, &n.s, n.mark).map_err(|mut e| { if e.pos.line == 0 { e.pos = n.pos; } e })
     }
-    fn bind(&mut self, n: &Name, t: T, addr: String, mutable: bool, root: Root, reg: u32) {
-        let reg = if has_ptr(self, &t) { reg } else { 0 };
-        self.fx().locals.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg });
+    /// Records what handlers do with a variable.
+    fn lend(&mut self, level: usize, name: &str, mark: u32, how: Lent) {
+        let f = &mut self.fs[level];
+        let hit = |l: &&mut Local| l.name == name && l.mark == mark;
+        if let Some(l) = f.locals.iter_mut().rev().find(hit).or_else(|| f.captures.iter_mut().map(|c| &mut c.local).find(|l| hit(&l))) { l.lent = l.lent.max(how); }
     }
-    /// Binds a value to a new immutable name. Copies the bytes, so the slot is stable.
+    fn still_here(&self, level: usize, l: &Local, pos: Pos) -> Res<()> {
+        match self.fs[level].moved.get(&l.id) {
+            Some(p) if l.id > 0 => err("E107", pos, format!("`{}` was passed to a `sink` parameter at {}:{}, so it has no value here", l.name, p.line, p.col)),
+            _ => Ok(()),
+        }
+    }
+    fn bind(&mut self, n: &Name, t: T, addr: String, mutable: bool, root: Root, reg: u32) -> &mut Local {
+        let reg = if has_ptr(self, &t) { reg } else { 0 };
+        let ls = &mut self.fx().locals;
+        ls.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg, life: 0, whole: false, own: false, id: 0, lent: Lent::No });
+        ls.last_mut().unwrap()
+    }
+    /// Binds a borrowed or simple value to a name that never changes.
     fn bind_value(&mut self, n: &Name, v: V) {
         if n.s == "_" { return; }
-        // Two names that never change can share a buffer.
-        let v = if v.shared == Share::Var { self.own(v) } else { v };
-        let sz = self.size(&v.t);
-        let s = self.slot(sz);
+        let s = self.slot(self.size(&v.t));
         self.store(&v.t, &v.r, &s);
-        self.bind(n, v.t, s, false, Root::No, v.reg);
+        let id = self.id();
+        let l = self.bind(n, v.t, s, false, Root::No, v.reg);
+        (l.id, l.life, l.whole) = (id, v.life, v.whole);
+    }
+    /// `let` and `var`: ends the statement that began at cleanup `from`, and gives its value to a variable.
+    fn declare(&mut self, n: &Name, v: V, from: usize, var: bool) {
+        let v = self.close(from, v);
+        if n.s == "_" { let unit = self.unit(); self.close(from, unit); return; }
+        if v.shared != Share::No { return self.bind_value(n, v); }
+        // A temporary already has a place of its own.
+        let addr = if v.life > 0 { self.take(&v); v.r.clone() } else { let s = self.slot(self.size(&v.t)); self.store(&v.t, &v.r, &s); s };
+        let own = has_heap(self, &v.t) && (var || v.life > 0);
+        let life = if own { self.hold(Held::Value(v.t.clone(), addr.clone())) } else { 0 };
+        let (root, reg) = if var { let id = self.new_var(v.reg); (Root::Var(id, self.fx().depth), 0) } else { (Root::No, v.reg) };
+        let id = self.id();
+        let l = self.bind(n, v.t, addr, var, root, reg);
+        (l.id, l.life, l.whole, l.own) = (id, life, own, own);
     }
     fn is_module(&mut self, e: &Expr) -> Res<Option<usize>> {
         if let ExprKind::Id(n) = &e.kind { if self.local(n)?.is_none() { let m = self.home(self.env().module, n.mark); return Ok(self.mods[m].imports.get(&n.s).copied()); } }
         Ok(None)
     }
 
+    /// Finds a place. Its indexes are computed first, because they may run code that moves the place.
     fn loc(&mut self, e: &Expr) -> Res<Loc> {
+        let mut ixs = vec![];
+        if root_name(e).is_some() { self.indexes(e, &mut ixs)?; }
+        self.loc_at(e, &mut ixs.into_iter())
+    }
+    fn indexes(&mut self, e: &Expr, out: &mut Vec<String>) -> Res<()> {
+        match &e.kind {
+            ExprKind::Field(b, _) => self.indexes(b, out),
+            ExprKind::Index(b, i) if !is_range(i) => { self.indexes(b, out)?; let v = self.expr_ty(i, &INT)?; out.push(v.r); Ok(()) }
+            _ => Ok(()),
+        }
+    }
+    fn loc_at(&mut self, e: &Expr, ixs: &mut std::vec::IntoIter<String>) -> Res<Loc> {
         match &e.kind {
             ExprKind::Id(n) => if let Some(l) = self.local(n)? {
+                self.still_here(self.fs.len() - 1, &l, n.pos)?;
                 let reg = if let Root::Var(id, _) = l.root { if has_ptr(self, &l.t) { self.vregs[id] } else { 0 } } else { l.reg };
-                return Ok(Loc { t: l.t, addr: l.addr, reg, root: l.root, mutable: l.mutable, share: if l.mutable { Share::Var } else { Share::Fixed }, row: None });
+                return Ok(Loc { t: l.t, addr: l.addr, reg, root: l.root, mutable: l.mutable, share: if l.mutable { Share::Var } else { Share::Fixed }, row: None, life: l.life, whole: l.whole, lent: l.lent });
             },
             ExprKind::Field(b, n) if self.is_module(b)?.is_none() => {
-                let b = self.loc(b)?;
+                let b = self.loc_at(b, ixs)?;
                 let missing = || err("E101", e.pos, format!("`{}` has no field `{n}`", b.t));
                 if !matches!(b.t, T::Struct(..)) { return missing(); }
                 if let Some((l, i)) = &b.row {
@@ -484,45 +651,47 @@ impl Gen {
                     let p = self.op('l', format!("loadl {l}"));
                     let capp = self.add(l, 16);
                     let cap = self.op('l', format!("loadl {capp}"));
+                    let cap = self.op('l', format!("shr {cap}, 1"));
                     let c = self.op('l', format!("mul {cap}, {col}"));
                     let k = self.op('l', format!("mul {i}, {}", self.size(&t)));
                     let p = self.op('l', format!("add {p}, {c}"));
                     let addr = self.op('l', format!("add {p}, {k}"));
-                    return Ok(Loc { t, addr, row: None, ..b });
+                    return Ok(b.part(t, addr, None));
                 }
                 let Some((off, t)) = self.field(&b.t, n) else { return missing() };
                 let addr = self.add(&b.addr, off);
-                return Ok(Loc { t, addr, ..b });
+                return Ok(b.part(t, addr, None));
             }
-            ExprKind::Index(b, i) if !matches!(&i.kind, ExprKind::Bin(o, ..) if o.starts_with("..")) => {
-                let b = self.loc(b)?;
-                let i = self.expr_ty(i, &INT)?;
+            ExprKind::Index(b, i) if !is_range(i) => {
+                let b = self.loc_at(b, ixs)?;
+                let i = match ixs.next() { Some(r) => r, None => self.expr_ty(i, &INT)?.r };
                 let lenp = self.add(&b.addr, 8);
                 let len = self.op('l', format!("loadl {lenp}"));
-                let c = self.op('w', format!("cultl {}, {len}", i.r));
+                let c = self.op('w', format!("cultl {i}, {len}"));
                 let (ok, bad) = (self.label(), self.label());
                 self.jnz(&c, &ok, &bad);
                 self.place_label(&bad);
                 let at = self.at(e.pos);
-                o!(self, "call $rt_oob(l {at}, l {}, l {len})", i.r);
+                o!(self, "call $rt_oob(l {at}, l {i}, l {len})");
                 o!(self, "hlt");
                 self.place_label(&ok);
                 let t = match &b.t {
                     T::Str => T::Int(8, false),
                     T::List(t) => (**t).clone(),
-                    T::Soa(t) => return Ok(Loc { t: (**t).clone(), addr: String::new(), row: Some((b.addr.clone(), i.r)), ..b }),
+                    T::Soa(t) => { let (t, row) = ((**t).clone(), Some((b.addr.clone(), i))); return Ok(b.part(t, String::new(), row)); }
                     t => return err("E100", e.pos, format!("`{t}` cannot be indexed")),
                 };
                 let p = self.op('l', format!("loadl {}", b.addr));
-                let k = self.op('l', format!("mul {}, {}", i.r, self.size(&t)));
+                let k = self.op('l', format!("mul {i}, {}", self.size(&t)));
                 let addr = self.op('l', format!("add {p}, {k}"));
-                return Ok(Loc { mutable: b.mutable && !matches!(b.t, T::Str), t, addr, ..b });
+                let mutable = b.mutable && !matches!(b.t, T::Str);
+                return Ok(Loc { mutable, ..b.part(t, addr, None) });
             }
             _ => {}
         }
         let v = self.value(e, &W::Any)?;
         let addr = if v.t.agg() { v.r.clone() } else { let s = self.slot(8); self.store(&v.t, &v.r, &s); s };
-        Ok(Loc { t: v.t, addr, reg: v.reg, root: Root::No, mutable: false, share: v.shared, row: None })
+        Ok(Loc { t: v.t, addr, reg: v.reg, root: Root::No, mutable: false, share: v.shared, row: None, life: v.life, whole: v.whole, lent: Lent::No })
     }
     fn read(&mut self, l: &Loc) -> V {
         let r = if l.row.is_some() {
@@ -530,15 +699,16 @@ impl Gen {
             for (_, t, a, off) in self.row_cells(l) { let v = self.load(&t, &a); let d = self.add(&s, off); self.store(&t, &v, &d); }
             s
         } else { self.load(&l.t, &l.addr) };
-        let mut v = self.val(l.t.clone(), r, l.reg);
-        v.shared = l.share;
-        v
+        let v = self.lent(l.t.clone(), r, l.reg, l.share, l.life, l.whole);
+        // Any call may run a handler that changes this variable, so a borrow could end at any time.
+        if l.lent == Lent::Changes { self.own(v) } else { v }
     }
     fn row_cells(&mut self, l: &Loc) -> Vec<(String, T, String, usize)> {
         let (list, i) = l.row.clone().unwrap();
         let p = self.op('l', format!("loadl {list}"));
         let capp = self.add(&list, 16);
         let cap = self.op('l', format!("loadl {capp}"));
+        let cap = self.op('l', format!("shr {cap}, 1"));
         self.offsets(&l.t).into_iter().map(|(n, t, off)| {
             let col = self.column(&l.t, &n).unwrap().0;
             let c = self.op('l', format!("mul {cap}, {col}"));
@@ -559,49 +729,67 @@ impl Gen {
             _ => Ok(()),
         }
     }
-    /// Prepares a value for storage inside a variable: checks regions and unshares lists.
+    /// Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has
+    /// to store it right away.
     fn keep(&mut self, v: V, root: Root, pos: Pos) -> Res<V> {
         let v = if root == Root::Ext { self.outlive(v, pos, "the caller's variable does")? } else { v };
         self.join(root, v.reg, pos)?;
-        Ok(self.own(v))
+        let v = self.own(v);
+        self.take(&v);
+        Ok(v)
     }
     fn write(&mut self, l: &Loc, v: V, pos: Pos) -> Res<()> {
         let v = self.conv(v, &l.t.clone(), pos)?;
         let v = self.keep(v, l.root, pos)?;
         if l.row.is_some() {
-            for (_, t, a, off) in self.row_cells(l) { let s = self.add(&v.r, off); let x = self.load(&t, &s); self.store(&t, &x, &a); }
-        } else { self.store(&l.t, &v.r, &l.addr); }
+            for (_, t, a, off) in self.row_cells(l) { self.drop_at(&t, &a); let s = self.add(&v.r, off); let x = self.load(&t, &s); self.store(&t, &x, &a); }
+        } else { self.drop_at(&l.t, &l.addr); self.store(&l.t, &v.r, &l.addr); }
         Ok(())
     }
 
     // -------------------------------------------------------- statements
 
     fn block(&mut self, b: &[Stmt], w: &W) -> Res<V> {
-        let n = self.fx().locals.len();
-        let v = self.stmts(b, w);
+        let (n, from) = (self.fx().locals.len(), self.fx().cleanups.len());
+        self.hold(Held::CText(Default::default()));
+        let v = self.stmts(b, w)?;
+        let v = self.close(from, v);
         self.fx().locals.truncate(n);
-        v
+        Ok(v)
     }
     fn stmts(&mut self, b: &[Stmt], w: &W) -> Res<V> {
         for (i, s) in b.iter().enumerate() {
             let last = i + 1 == b.len();
-            let v = self.stmt(s, if last { w } else { &W::Drop })?;
-            if last { return if self.fx().dead { Ok(self.never()) } else { self.as_want(v, w, s.pos) }; }
+            let from = self.fx().cleanups.len();
+            let w = if last { w } else { &W::Drop };
+            let v = self.stmt(s, w, &b[i + 1..])?;
+            let v = if self.fx().dead { self.never() } else if last { self.as_want(v, w, s.pos)? } else { v };
+            // Declarations have ended their statement already, and their cleanups last as long as the block.
+            let v = if matches!(s.kind, StmtKind::Let { .. }) && !self.fx().dead { v } else { self.close(from, v) };
+            if last { return Ok(v); }
         }
         Ok(self.unit())
     }
-    fn cleanup(&mut self, from: usize) {
-        for i in (from..self.fx().cleanups.len()).rev() {
-            let c = match &self.fx().cleanups[i] { Cleanup::Arena(s) => ("rt_arena_free", s.clone()), Cleanup::Nursery(s) => ("rt_nursery_end", s.clone()) };
-            let p = self.op('l', format!("loadl {}", c.1));
-            o!(self, "call ${}(l {p})", c.0);
+    /// Frees what the cleanups from index `from` on own, except for `skip`.
+    fn cleanup(&mut self, from: usize, skip: usize) {
+        for c in self.fx().cleanups[from..].iter().rev().cloned().collect::<Vec<_>>() {
+            let (f, s) = match c.held {
+                Held::Arena(s) => ("arena_free", s),
+                Held::Nursery(s) => ("nursery_end", s),
+                Held::Value(t, a) => { if c.id != skip { self.drop_at(&t, &a); } continue; }
+                Held::CText(s) => { if let Some(s) = &*s.borrow() { o!(self, "call $rt_c_free(l {s})"); } continue; }
+            };
+            let p = self.op('l', format!("loadl {s}"));
+            o!(self, "call $rt_{f}(l {p})");
         }
     }
     fn ret(&mut self, v: V, pos: Pos) -> Res<()> {
         let t = self.fx().ret.clone();
         let v = self.conv(v, &t, pos)?;
         let v = self.outlive(v, pos, "the function returns")?;
-        self.cleanup(0);
+        // Returning a whole variable moves it.
+        let v = if v.shared == Share::No || v.whole { v } else { self.copy(v) };
+        self.cleanup(0, v.life);
         if t.agg() { self.store(&t, &v.r, "%ret"); o!(self, "ret"); }
         else if matches!(t, T::Unit | T::Never) { o!(self, "ret"); }
         else { o!(self, "ret {}", v.r); }
@@ -616,7 +804,9 @@ impl Gen {
         id
     }
 
-    fn stmt(&mut self, s: &Stmt, w: &W) -> Res<V> {
+    /// `rest` is what follows in the same block.
+    fn stmt(&mut self, s: &Stmt, w: &W, rest: &[Stmt]) -> Res<V> {
+        let from = self.fx().cleanups.len();
         match &s.kind {
             StmtKind::Expr(e) => return self.expr(e, w),
             StmtKind::Let { var, name, ty, value } => {
@@ -626,30 +816,22 @@ impl Gen {
                 };
                 if matches!(v.t, T::Never) { return Ok(self.never()); }
                 if matches!(v.t, T::Arena) { return err("E105", value.pos, "an arena cannot be stored"); }
-                if !*var { self.bind_value(name, v); return Ok(self.unit()); }
-                if scoped(self, &v.t) { return err("E105", value.pos, format!("`{}` cannot be stored in a `var`", v.t)); }
-                let (v, n) = (self.own(v), self.id());
-                let _ = n;
-                let slot = self.slot(self.size(&v.t));
-                self.store(&v.t, &v.r, &slot);
-                let (id, depth) = (self.new_var(v.reg), self.fx().depth);
-                self.bind(name, v.t, slot, true, Root::Var(id, depth), 0);
+                if *var && scoped(self, &v.t) { return err("E105", value.pos, format!("`{}` cannot be stored in a `var`", v.t)); }
+                let v = if *var { self.own(v) } else { self.settle(v, value, |w| w.block(rest)) };
+                self.declare(name, v, from, *var);
             }
             StmtKind::Assign(op, target, value) => {
-                let (v, l);
-                if op == "=" {
-                    // The value comes first, but its type may come from the target.
-                    let t = self.type_of_place(target)?;
-                    v = self.expr_ty(value, &t)?;
-                    l = self.loc(target)?;
-                } else {
-                    let t = self.type_of_place(target)?;
-                    let rhs = self.expr_ty(value, &t)?;
-                    l = self.loc(target)?;
-                    let old = self.read(&l);
-                    v = self.arith(&op[..op.len() - 1], old, rhs, s.pos)?;
-                }
+                let t = self.type_of_place(target)?;
+                // The value comes first, but its type may come from the target.
+                let mut v = self.expr_ty(value, &t)?;
+                if let (ExprKind::Id(n), "=") = (&target.kind, op.as_str()) { if let Some(l) = self.local(n)? { self.fx().moved.remove(&l.id); } }
+                let l = self.loc(target)?;
                 if !l.mutable { return err("E104", s.pos, match root_name(target) { Some(n) => format!("`{}` cannot change; declare it with `var`, or take it as `inout`", n.s), None => "this cannot change".into() }); }
+                if op != "=" {
+                    if op == "+=" && matches!(t, T::Str) { o!(self, "call $rt_str_append(l {}, l {})", l.addr, v.r); return Ok(self.unit()); }
+                    let old = self.read(&l);
+                    v = self.arith(&op[..op.len() - 1], old, v, s.pos)?;
+                }
                 self.write(&l, v, value.pos)?;
             }
             StmtKind::Return(e) => {
@@ -664,7 +846,8 @@ impl Gen {
                 let Some(l) = self.fx().loops.last_mut() else { return err("E112", s.pos, "this is not inside a loop") };
                 l.broke |= brk;
                 let (to, c) = (if brk { l.brk.clone() } else { l.cont.clone() }, l.cleanups);
-                self.cleanup(c);
+                if brk { let m = self.fx().moved.clone(); self.fx().loops.last_mut().unwrap().after.extend(m); } else { self.next_round()?; }
+                self.cleanup(c, 0);
                 self.jmp(&to);
                 self.die();
                 return Ok(self.never());
@@ -673,10 +856,12 @@ impl Gen {
                 let (top, body, end) = (self.label(), self.label(), self.label());
                 self.jmp(&top);
                 self.place_label(&top);
+                let (before, locals) = (self.fx().moved.clone(), self.fx().locals.len());
                 let cv = self.expr_ty(c, &T::Bool)?;
+                self.close(from, cv.clone());
                 self.jnz(&cv.r, &body, &end);
                 self.place_label(&body);
-                let broke = self.loop_body(&end, &top, |g| g.block(b, &W::Drop))?;
+                let broke = self.loop_body(&end, &top, before, locals, |g| g.block(b, &W::Drop))?;
                 self.jmp(&top);
                 self.place_label(&end);
                 self.fx().dead = matches!(c.kind, ExprKind::Bool(true)) && !broke;
@@ -687,11 +872,11 @@ impl Gen {
                 let slot = self.slot(8);
                 let a = self.op('l', "call $rt_arena_new()".into());
                 o!(self, "storel {a}, {slot}");
-                self.fx().cleanups.push(Cleanup::Arena(slot.clone()));
+                self.hold(Held::Arena(slot.clone()));
                 self.fx().depth += 1;
                 let (k, depth) = (self.fx().locals.len(), self.fx().depth);
-                self.fx().locals.push(Local { name: n.s.clone(), mark: n.mark, addr: slot, t: T::Arena, mutable: false, root: Root::No, reg: depth + 1 });
-                let v = self.scope_end(b, w, s.pos)?;
+                self.bind(n, T::Arena, slot, false, Root::No, depth + 1);
+                let v = self.scope_end(from, b, w, s.pos)?;
                 self.fx().locals.truncate(k);
                 return Ok(v);
             }
@@ -699,9 +884,9 @@ impl Gen {
                 let slot = self.slot(8);
                 let a = self.op('l', "call $rt_nursery_new()".into());
                 o!(self, "storel {a}, {slot}");
-                self.fx().cleanups.push(Cleanup::Nursery(slot));
+                self.hold(Held::Nursery(slot));
                 self.fx().depth += 1;
-                return self.scope_end(b, w, s.pos);
+                return self.scope_end(from, b, w, s.pos);
             }
             StmtKind::With(n, c, fs) => self.handler(n, c, fs)?,
             StmtKind::MacroCall(_) => unreachable!("expanded by the parser"),
@@ -709,23 +894,32 @@ impl Gen {
         Ok(self.unit())
     }
     /// Runs the body of an arena or nursery, then its cleanup.
-    fn scope_end(&mut self, b: &[Stmt], w: &W, pos: Pos) -> Res<V> {
+    fn scope_end(&mut self, from: usize, b: &[Stmt], w: &W, pos: Pos) -> Res<V> {
         let v = self.block(b, w)?;
         let depth = self.fx().depth;
         if v.reg > depth && !matches!(v.t, T::Never) { return err("E103", b.last().map_or(pos, |s| s.pos), "this value lives in the arena or nursery that ends here"); }
-        let k = self.fx().cleanups.len() - 1;
-        // Lists read from a variable may point into memory that is about to go away only if the check above missed it.
-        self.cleanup(k);
-        self.fx().cleanups.pop();
+        let v = self.close(from, v);
         self.fx().depth -= 1;
         Ok(v)
     }
-    fn loop_body(&mut self, brk: &str, cont: &str, f: impl FnOnce(&mut Gen) -> Res<V>) -> Res<bool> {
-        let cleanups = self.fx().cleanups.len();
-        self.fx().loops.push(Loop { brk: brk.into(), cont: cont.into(), cleanups, broke: false });
+    fn loop_body(&mut self, brk: &str, cont: &str, before: Moved, locals: usize, f: impl FnOnce(&mut Gen) -> Res<V>) -> Res<bool> {
+        let (cleanups, after) = (self.fx().cleanups.len(), self.fx().moved.clone());
+        self.fx().loops.push(Loop { brk: brk.into(), cont: cont.into(), cleanups, broke: false, before, after, locals });
         f(self)?;
+        if !self.fx().dead { self.next_round()?; }
         self.fx().dead = false;
-        Ok(self.fx().loops.pop().unwrap().broke)
+        let l = self.fx().loops.pop().unwrap();
+        self.fx().moved = l.after;
+        Ok(l.broke)
+    }
+    /// Checks that the next round of the innermost loop finds every variable that this one found.
+    fn next_round(&mut self) -> Res<()> {
+        let f = self.fx();
+        let l = f.loops.last().unwrap();
+        for x in &f.locals[..l.locals] {
+            if let (Some(p), None) = (f.moved.get(&x.id), l.before.get(&x.id)) { return err("E107", *p, format!("`{}` is passed to a `sink` parameter in a loop, so the next round would find no value in it", x.name)); }
+        }
+        Ok(())
     }
     fn for_loop(&mut self, n: &Name, e: &Expr, b: &[Stmt]) -> Res<()> {
         let (top, body, next, end) = (self.label(), self.label(), self.label(), self.label());
@@ -745,7 +939,8 @@ impl Gen {
             let i = self.op('l', format!("loadl {k}"));
             let v = self.val(lo.t.clone(), i, 0);
             self.bind_value(n, v);
-            self.loop_body(&end, &next, |g| g.block(b, &W::Drop))?;
+            let before = self.fx().moved.clone();
+            self.loop_body(&end, &next, before, mark, |g| g.block(b, &W::Drop))?;
             self.jmp(&next);
             self.place_label(&next);
             let i = self.op('l', format!("loadl {k}"));
@@ -758,7 +953,14 @@ impl Gen {
             self.fx().locals.truncate(mark);
             return Ok(());
         } }
-        let l = self.loc(e)?;
+        let mut l = self.loc(e)?;
+        if l.share == Share::Var {
+            // Loop over a copy when something may change the list meanwhile.
+            let v = self.read(&l);
+            let v = self.settle(v, e, |w| w.block(b));
+            l = Loc { addr: v.r, share: v.shared, life: v.life, whole: v.whole, lent: Lent::No, ..l };
+        }
+        self.fx().pins.push(l.life);
         let head = self.slot(24);
         match &l.t { T::List(_) | T::Soa(_) => {} T::Str => return err("E100", e.pos, "loop over `s.lines()`, or over `0..s.len()` for bytes"), t => return err("E100", e.pos, format!("cannot loop over `{t}`")) }
         self.store(&l.t, &l.addr, &head);
@@ -772,15 +974,17 @@ impl Gen {
         let c = self.op('w', format!("cultl {i}, {len}"));
         self.jnz(&c, &body, &end);
         self.place_label(&body);
-        let el = if matches!(l.t, T::Soa(_)) { Loc { t: et, addr: String::new(), row: Some((head.clone(), i)), ..l } } else {
+        let el = if matches!(l.t, T::Soa(_)) { l.part(et, String::new(), Some((head.clone(), i))) } else {
             let p = self.op('l', format!("loadl {head}"));
             let off = self.op('l', format!("mul {i}, {}", self.size(&et)));
             let addr = self.op('l', format!("add {p}, {off}"));
-            Loc { t: et, addr, row: None, ..l }
+            l.part(et, addr, None)
         };
         let v = self.read(&el);
         self.bind_value(n, v);
-        self.loop_body(&end, &next, |g| g.block(b, &W::Drop))?;
+        let before = self.fx().moved.clone();
+        self.loop_body(&end, &next, before, mark, |g| g.block(b, &W::Drop))?;
+        self.fx().pins.pop();
         self.jmp(&next);
         self.place_label(&next);
         let i = self.op('l', format!("loadl {k}"));
@@ -832,7 +1036,7 @@ impl Gen {
             }
             ExprKind::List(xs) => {
                 let mut et = match want.as_ref().map(|t| t.members()) { Some(ms) => ms.iter().find_map(|m| if let T::List(t) = m { Some((**t).clone()) } else { None }), None => None };
-                self.exclusive(None, &xs.iter().map(|x| Arg { label: None, value: x.clone() }).collect::<Vec<_>>())?;
+                self.parts(xs.iter())?;
                 let mut vs = vec![];
                 for x in xs {
                     let v = match &et { Some(t) => self.expr_ty(x, &t.clone())?, None => { let v = self.expr(x, &W::Any)?; et = Some(v.t.clone()); v } };
@@ -842,11 +1046,13 @@ impl Gen {
                 self.check_type(&T::List(Rc::new(et.clone())), e.pos)?;
                 let (n, sz) = (xs.len(), self.size(&et));
                 let l = self.slot(24);
-                let p = if n > 0 { self.op('l', format!("call $rt_alloc(l {})", n * sz)) } else { "0".into() };
+                o!(self, "call $rt_list_new(l {l}, l {n}, l {sz})");
+                let p = self.op('l', format!("loadl {l}"));
                 let mut reg = 0;
-                for (i, v) in vs.iter().enumerate() { let a = self.add(&p, i * sz); self.store(&et, &v.r, &a); reg = reg.max(v.reg); }
-                self.list_head(&l, &p, &n.to_string(), &n.to_string());
-                Ok(self.val(T::List(Rc::new(et)), l, reg))
+                for (i, v) in vs.iter().enumerate() { self.take(v); let a = self.add(&p, i * sz); self.store(&et, &v.r, &a); reg = reg.max(v.reg); }
+                self.fx().multi.pop();
+                let v = self.val(T::List(Rc::new(et)), l, reg);
+                Ok(self.temp(v))
             }
             ExprKind::Un(o, a) => match *o {
                 "not" => { let v = self.expr_ty(a, &T::Bool)?; let r = self.op('l', format!("xor {}, 1", v.r)); Ok(self.val(T::Bool, r, 0)) }
@@ -872,12 +1078,19 @@ impl Gen {
                 "spawn" => self.spawn(a, e.pos),
                 _ => unreachable!(),
             },
-            ExprKind::Bin(o, a, b) => self.binary(o, a, b, &want, e.pos),
+            ExprKind::Bin(o, a, b) => {
+                self.parts([&**a, &**b])?;
+                let v = self.binary(o, a, b, &want, e.pos);
+                self.fx().multi.pop();
+                v
+            }
             ExprKind::Call(f, args) => self.call(f, args, false, &want, e.pos),
             ExprKind::Inst(..) => err("E100", e.pos, "type arguments need a call after them"),
             ExprKind::Try(a) => self.try_(a, e.pos),
             ExprKind::If(c, b, els) => {
+                let from = self.fx().cleanups.len();
                 let c = self.expr_ty(c, &T::Bool)?;
+                let c = self.close(from, c);
                 if els.is_none() { if let W::Ty(t) = w { if !t.members().iter().any(|m| matches!(m, T::Unit)) { return err("E100", e.pos, format!("this `if` needs an `else` to give a `{t}`")); } } }
                 let w = if els.is_none() { &W::Drop } else { w };
                 let (yes, no, end) = (self.label(), self.label(), self.label());
@@ -901,12 +1114,20 @@ impl Gen {
     fn branches<'b>(&mut self, bs: Vec<(Option<String>, Box<dyn FnOnce(&mut Gen) -> Res<V> + 'b>)>, end: &str, w: &W, pos: Pos) -> Res<V> {
         let pre = std::mem::take(&mut self.fx().body);
         let mut done = vec![];
+        let (cleanups, moved) = (self.fx().cleanups.clone(), self.fx().moved.clone());
+        let mut moved_after = moved.clone();
         for (after, f) in bs {
             self.fx().dead = false;
             let v = f(self)?;
             let dead = self.fx().dead || matches!(v.t, T::Never);
+            let v = if matches!(w, W::Drop) && !dead { self.unit() } else { v };
+            let v = self.close(cleanups.len(), v);
+            if !dead { let m = self.fx().moved.clone(); moved_after.extend(m); }
+            self.fx().cleanups = cleanups.clone();
+            self.fx().moved = moved.clone();
             done.push((std::mem::take(&mut self.fx().body), v, dead, after));
         }
+        self.fx().moved = moved_after;
         let t = match w {
             W::Ty(t) => t.clone(),
             W::Drop => T::Unit,
@@ -916,11 +1137,15 @@ impl Gen {
         let slot = if matches!(t, T::Unit | T::Never) { "0".into() } else { let n = self.size(&t); self.slot(n) };
         self.fx().body = pre;
         let mut reg = 0;
+        // The result is a borrow only if no branch has a value of its own.
+        let live = || done.iter().filter(|d| !d.2).map(|d| &d.1);
+        let fresh = live().any(|v| v.shared == Share::No && v.life > 0);
+        let (shared, life) = (live().fold(Share::No, |a, v| a.max(v.shared)), live().map(|v| v.life).max().unwrap_or(0));
         for (body, v, dead, after) in done {
             self.fx().body.push_str(&body);
             if !dead && !matches!(t, T::Unit | T::Never) {
                 let v = self.conv(v, &t, pos)?;
-                let v = self.own(v);
+                let v = if fresh && v.shared != Share::No { self.copy(v) } else { v };
                 reg = reg.max(v.reg);
                 self.store(&t, &v.r, &slot);
             }
@@ -931,7 +1156,7 @@ impl Gen {
         self.fx().dead = all_dead;
         if all_dead { return Ok(self.never()); }
         let r = if matches!(t, T::Unit) { "0".into() } else { self.load(&t, &slot) };
-        Ok(self.val(t, r, reg))
+        if fresh { let v = self.val(t, r, reg); Ok(self.temp(v)) } else { Ok(self.lent(t, r, reg, shared, life, false)) }
     }
 
     fn number(&mut self, n: &str, want: &Option<T>, pos: Pos) -> Res<V> {
@@ -1069,9 +1294,9 @@ impl Gen {
             "len" => { let r = self.op('l', format!("call $rt_ast_len(l {a})")); self.val(INT, r, 0) }
             "at" => { let i = self.expr_ty(&args[0].value, &INT)?; let r = self.op('l', format!("call $rt_ast_at(l {at}, l {a}, l {})", i.r)); self.val(T::Ast, r, 0) }
             "block" => { let r = self.op('l', format!("call $rt_ast_block(l {at}, l {a})")); self.val(T::Ast, r, 0) }
-            "groups" => { let s = self.slot(24); o!(self, "call $rt_ast_groups(l {s}, l {at}, l {a})"); let mut v = self.val(T::List(Rc::new(T::Ast)), s, 0); v.shared = Share::Fixed; v }
-            "kind" => { let s = self.slot(16); o!(self, "call $rt_ast_kind(l {s}, l {a})"); self.val(T::Str, s, 0) }
-            "text" => { let s = self.slot(16); o!(self, "call $rt_ast_text(l {s}, l {at}, l {a})"); self.val(T::Str, s, 0) }
+            "groups" => { let s = self.slot(24); o!(self, "call $rt_ast_groups(l {s}, l {at}, l {a})"); self.lent(T::List(Rc::new(T::Ast)), s, 0, Share::Fixed, 0, false) }
+            "kind" => { let s = self.slot(24); o!(self, "call $rt_ast_kind(l {s}, l {a})"); self.val(T::Str, s, 0) }
+            "text" => { let s = self.slot(24); o!(self, "call $rt_ast_text(l {s}, l {at}, l {a})"); let v = self.val(T::Str, s, 0); self.temp(v) }
             _ => return err("E101", pos, format!("`Ast` has no function `{m}`")),
         })
     }
@@ -1091,7 +1316,12 @@ impl Gen {
         let v = self.expr(e, &w)?;
         let v = if matches!(v.t, T::Never) { self.unit() } else { self.as_want(v, &w, pos)? };
         if !self.can_dump(&v.t) { return err("E131", pos, format!("a `{}` cannot be the result of `comptime`", v.t)); }
-        if !self.fx().dead { if self.size(&v.t) > 0 { self.store(&v.t, &v.r, "%out"); } o!(self, "ret"); }
+        if !self.fx().dead {
+            let v = self.own(v.clone());
+            self.cleanup(0, v.life);
+            if self.size(&v.t) > 0 { self.store(&v.t, &v.r, "%out"); }
+            o!(self, "ret");
+        }
         self.finish(&sym, "l %out", &T::Unit);
         let n = self.size(&v.t).max(8);
         if !self.sites.iter().any(|s| s.key == key) {
@@ -1110,7 +1340,8 @@ impl Gen {
         let s = self.slot(n);
         o!(self, "call {sym}(l {s})");
         let r = self.load(&v.t, &s);
-        Ok(self.val(v.t, r, 0))
+        let v = self.val(v.t, r, 0);
+        Ok(self.temp(v))
     }
     fn can_dump(&self, t: &T) -> bool {
         match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_dump(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_dump(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_dump(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
@@ -1130,9 +1361,7 @@ impl Gen {
             d
         } };
         let r = self.load(t, &d);
-        let mut v = self.val(t.clone(), r, 0);
-        v.shared = Share::Fixed;
-        v
+        self.lent(t.clone(), r, 0, Share::Fixed, 0, false)
     }
     /// Appends the memory image of one value: exactly `size(t)` bytes.
     fn cells(&mut self, t: &T, b: &mut &[u8], out: &mut Vec<String>) {
@@ -1140,7 +1369,7 @@ impl Gen {
         fn int(b: &mut &[u8]) -> usize { u64::from_le_bytes(take(b, 8).try_into().unwrap()) as usize }
         let raw = |x: &[u8]| x.iter().map(|b| format!("b {b}, ")).collect::<String>();
         match t {
-            T::Str => { let n = int(b); let d = self.text(take(b, n)); out.push(format!("l {d}, l {n}, ")); }
+            T::Str => { let n = int(b); let d = self.text(take(b, n)); out.push(format!("l {d}, l {n}, l 0, ")); }
             T::Struct(..) => {
                 let mut at = 0;
                 for (_, f, off) in self.offsets(t) { if off > at { out.push(format!("z {}, ", off - at)); } self.cells(&f, b, out); at = off + self.size(&f); }
@@ -1160,7 +1389,7 @@ impl Gen {
                 for _ in 0..n { self.cells(e, b, &mut xs); }
                 let d = format!("$d{}", self.id());
                 writeln!(self.out, "data {d} = align 8 {{ {}b 0 }}", xs.concat()).unwrap();
-                out.push(format!("l {d}, l {n}, l {n}, "));
+                out.push(format!("l {d}, l {n}, l 0, "));
             }
             _ => { let n = self.size(t); out.push(raw(take(b, n))); }
         }
@@ -1178,17 +1407,15 @@ impl Gen {
         Ok(self.materialize(&info, &b, &format!("fields {}", t.key())))
     }
 
-    fn list_head(&mut self, l: &str, p: &str, n: &str, cap: &str) {
-        o!(self, "storel {p}, {l}");
-        let a = self.add(l, 8);
-        o!(self, "storel {n}, {a}");
-        let a = self.add(l, 16);
-        o!(self, "storel {cap}, {a}");
+    /// The head of a list that owns nothing: an empty list, or a view of another list.
+    fn list_head(&mut self, l: &str, p: &str, n: &str) {
+        for (i, x) in [p, n, "0"].into_iter().enumerate() { let a = self.add(l, 8 * i); o!(self, "storel {x}, {a}"); }
     }
     fn slice(&mut self, b: &Expr, lo: &Expr, hi: &Expr, incl: bool, pos: Pos) -> Res<V> {
-        let l = self.loc(b)?;
+        // The bounds come first, because they may run code that moves the list.
         let (lo, mut hi) = (self.expr_ty(lo, &INT)?, self.expr_ty(hi, &INT)?);
         if incl { hi.r = self.op('l', format!("add {}, 1", hi.r)); }
+        let l = self.loc(b)?;
         let sz = match &l.t { T::Str => 1, T::List(t) => self.size(t), t => return err("E100", pos, format!("`{t}` cannot be sliced")) };
         let lenp = self.add(&l.addr, 8);
         let len = self.op('l', format!("loadl {lenp}"));
@@ -1207,25 +1434,22 @@ impl Gen {
         let p = self.op('l', format!("add {p}, {off}"));
         let n = self.op('l', format!("sub {}, {}", hi.r, lo.r));
         let s = self.slot(24);
-        o!(self, "storel {p}, {s}");
-        let a = self.add(&s, 8);
-        o!(self, "storel {n}, {a}");
-        if sz != 1 || !matches!(l.t, T::Str) { let a = self.add(&s, 16); o!(self, "storel {n}, {a}"); }
-        let mut v = self.val(l.t.clone(), s, l.reg);
-        // A list slice shares its buffer, so storing it anywhere must clone it.
-        v.shared = if matches!(l.t, T::List(_)) && l.share == Share::No { Share::Fixed } else { l.share };
-        Ok(v)
+        self.list_head(&s, &p, &n);
+        let v = self.lent(l.t.clone(), s, l.reg, l.share.max(Share::Fixed), l.life, false);
+        Ok(if l.lent == Lent::Changes { self.own(v) } else { v })
     }
 
     fn binary(&mut self, o: &str, a: &Expr, b: &Expr, want: &Option<T>, pos: Pos) -> Res<V> {
         if o == "and" || o == "or" {
             let s = self.slot(8);
             let x = self.expr_ty(a, &T::Bool)?;
+            let from = self.fx().cleanups.len();
             o!(self, "storel {}, {s}", x.r);
             let (more, end) = (self.label(), self.label());
             if o == "and" { self.jnz(&x.r, &more, &end) } else { self.jnz(&x.r, &end, &more) }
             self.place_label(&more);
             let y = self.expr_ty(b, &T::Bool)?;
+            let y = self.close(from, y);
             o!(self, "storel {}, {s}", y.r);
             self.jmp(&end);
             self.place_label(&end);
@@ -1234,8 +1458,6 @@ impl Gen {
             return Ok(self.val(T::Bool, r, 0));
         }
         if o.starts_with("..") { return err("E100", pos, "a range only works in `for` and in an index"); }
-        let arg = |e: &Expr| Arg { label: None, value: e.clone() };
-        self.exclusive(None, &[arg(a), arg(b)])?;
         let cmp = matches!(o, "==" | "!=" | "<" | "<=" | ">" | ">=");
         let w = match want { Some(t) if !cmp && (t.int() || t.float()) => W::Ty(t.clone()), _ => W::Any };
         // A bare number takes its type from the other side.
@@ -1257,7 +1479,7 @@ impl Gen {
             }
             T::Str if !eq => { let c = self.op('l', format!("call $rt_str_cmp(l {}, l {})", x.r, y.r)); self.flag(format!("cs{name}l {c}, 0")) }
             T::Ast if eq => { let r = self.op('l', format!("call $rt_ast_eq(l {}, l {})", x.r, y.r)); if o == "!=" { self.op('l', format!("xor {r}, 1")) } else { r } }
-            _ if eq && self.can_copy(&t) => {
+            _ if eq && self.can_compare(&t) => {
                 let r = if matches!(t, T::Unit) { "1".into() } else { let h = self.helper("eq", &t); self.op('l', format!("call {h}(l {}, l {})", x.r, y.r)) };
                 if o == "!=" { self.op('l', format!("xor {r}, 1")) } else { r }
             }
@@ -1269,9 +1491,10 @@ impl Gen {
         if !x.t.same(&y.t) { return err("E100", pos, format!("`{o}` needs two values of one type, not `{}` and `{}`", x.t, y.t)); }
         let t = x.t.clone();
         if matches!(t, T::Str) && o == "+" {
-            let s = self.slot(16);
+            let s = self.slot(24);
             o!(self, "call $rt_str_concat(l {s}, l {}, l {})", x.r, y.r);
-            return Ok(self.val(T::Str, s, 0));
+            let v = self.val(T::Str, s, 0);
+            return Ok(self.temp(v));
         }
         let bits = matches!(o, "&" | "|" | "^" | "<<" | ">>" | "%");
         if !(t.int() || t.float() && !bits || matches!(t, T::Bool) && matches!(o, "&" | "|" | "^")) { return err("E100", pos, format!("`{o}` does not work on `{t}`")); }
@@ -1319,22 +1542,32 @@ impl Gen {
         self.jnz(&c, &ok, &bad);
         self.place_label(&bad);
         // Unions of any shape keep the tag first and the payload at 8, so the bytes can be reread as `rest`.
-        let bad_v = if let T::Union(_) = rest { V { t: rest, ..v.clone() } } else { let p = self.add(&v.r, 8); let r = self.load(&rest, &p); let mut b = self.val(rest, r, v.reg); b.shared = v.shared; b };
+        let single = |g: &mut Gen, t: T| { let p = g.add(&v.r, 8); let r = g.load(&t, &p); (g.lent(t, r, v.reg, v.shared, v.life, v.whole), p) };
+        let bad_v = if let T::Union(_) = rest { V { t: rest, ..v.clone() } } else { single(self, rest).0 };
         // `fs.read(path, in: scratch)?` may build its error in the arena, so `?` copies the error out.
-        let bad_v = if bad_v.reg >= 2 && self.can_copy(&bad_v.t) { let mut b = self.copy_with("copy", bad_v); b.reg = 0; b.shared = Share::No; b } else { bad_v };
+        let bad_v = if bad_v.reg >= 2 { let b = self.copy(bad_v); V { reg: 0, ..b } } else { bad_v };
+        let cleanups = self.fx().cleanups.clone();
         self.ret(bad_v, pos)?;
+        self.fx().cleanups = cleanups;
         self.fx().dead = false;
         self.place_label(&ok);
-        let p = self.add(&v.r, 8);
-        let r = self.load(&ts[0], &p);
-        let mut out = self.val(ts[0].clone(), r, v.reg);
-        out.shared = v.shared;
+        let (out, p) = single(self, ts[0].clone());
+        if v.shared == Share::No && v.life > 0 {
+            // From here on, the temporary is the payload.
+            if has_heap(self, &out.t) { if let Some(c) = self.fx().cleanups.iter_mut().find(|c| c.id == v.life) { c.held = Held::Value(out.t.clone(), p); } } else { self.take(&v); }
+        }
         Ok(out)
     }
 
     fn match_(&mut self, s: &Expr, arms: &[Arm], w: &W, pos: Pos) -> Res<V> {
         let v = self.expr(s, &W::Any)?;
         if matches!(v.t, T::Never) { return Ok(v); }
+        let v = self.settle(v, s, |w| for a in arms { w.arm(a); });
+        // A temporary is freed at the end of each arm, unless the arm's value is the whole of it.
+        let last = self.fx().cleanups.len().wrapping_sub(1);
+        let owned = v.shared == Share::No && v.life > 0 && self.fx().cleanups.get(last).is_some_and(|c| c.id == v.life);
+        let v = if v.life > 0 { V { shared: Share::Fixed, ..v } } else { v };
+        self.fx().pins.push(v.life);
         let ms = v.t.members();
         let tag = if matches!(v.t, T::Union(_)) { Some(self.op('l', format!("loadl {}", v.r))) } else { None };
         // Check every pattern and coverage first, so that errors point at the match.
@@ -1372,9 +1605,7 @@ impl Gen {
                     if tag.is_none() || matches!(t, T::Union(_)) { return V { t: t.clone(), ..v.clone() }; }
                     let p = g.add(&v.r, 8);
                     let r = g.load(t, &p);
-                    let mut x = g.val(t.clone(), r, v.reg);
-                    x.shared = v.shared;
-                    x
+                    g.lent(t.clone(), r, v.reg, v.shared, v.life, v.whole)
                 };
                 if let Some(t) = &t {
                     if let (Some(tag), true) = (&tag, t.members().len() < ms.len()) {
@@ -1414,24 +1645,29 @@ impl Gen {
                     _ => {}
                 }
                 if let Some(c) = &a.guard {
+                    let from = g.fx().cleanups.len();
                     let (c, yes) = (g.expr_ty(c, &T::Bool)?, g.label());
+                    let c = g.close(from, c);
                     g.jnz(&c.r, &yes, &nx);
                     g.place_label(&yes);
                 }
-                let r = match &a.body { ArmBody::Expr(e) => { let v = g.expr(e, w)?; g.as_want(v, w, e.pos) } ArmBody::Block(b) => g.block(b, w) };
+                let r = match &a.body { ArmBody::Expr(e) => { let v = g.expr(e, w)?; g.as_want(v, w, e.pos) } ArmBody::Block(b) => g.block(b, w) }?;
                 g.fx().locals.truncate(mark);
-                r
+                Ok(if owned { g.close(last, r) } else { r })
             })));
         }
         // Coverage was checked, so falling past the last arm cannot happen.
         bs.push((None, Box::new(|g: &mut Gen| { o!(g, "hlt"); g.die(); Ok(g.never()) })));
-        self.branches(bs, &end, w, pos)
+        let r = self.branches(bs, &end, w, pos)?;
+        if owned { self.fx().cleanups.retain(|c| c.id != v.life); }
+        self.fx().pins.pop();
+        Ok(r)
     }
 
     // -------------------------------------------------------- functions as values, handlers, tasks
 
     fn new_fx(&self, ret: T, env: Env, outer: Outer) -> Fx {
-        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: 0, env, closed: None }
+        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if outer == Outer::ByVal { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![] }
     }
     /// Compiles parameters and body into the current Fx, and returns the QBE parameter list.
     fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool) -> Res<String> {
@@ -1440,11 +1676,15 @@ impl Gen {
         if ret.agg() { sig.push("l %ret".into()); }
         for (n, m, t) in ps {
             if matches!(t, T::Unit) { self.bind(n, T::Unit, "0".into(), false, Root::No, 0); continue; }
+            // Parameters do not own their memory, except for `sink`.
             let p = format!("%p{}", self.id());
-            if *m == Mode::Inout { sig.push(format!("l {p}")); self.bind(n, t.clone(), p, true, Root::Ext, 1); continue; }
+            if *m == Mode::Inout { sig.push(format!("l {p}")); self.bind(n, t.clone(), p, true, Root::Ext, 0); continue; }
             sig.push(format!("{} {p}", t.class()));
             let addr = if t.agg() { p } else { let s = self.slot(8); self.store(t, &p, &s); s };
-            self.bind(n, t.clone(), addr, false, Root::No, 1);
+            let own = *m == Mode::Sink && has_heap(self, t);
+            let (id, life) = (self.id(), if own { self.hold(Held::Value(t.clone(), addr.clone())) } else { 0 });
+            let l = self.bind(n, t.clone(), addr, false, Root::No, 0);
+            if own { (l.id, l.life, l.whole, l.own) = (id, life, true, true); }
         }
         let v = self.block(body, &if matches!(ret, T::Unit) { W::Drop } else { W::Ty(ret.clone()) })?;
         if !self.fx().dead {
@@ -1486,18 +1726,36 @@ impl Gen {
         let e = self.add(&s, 8);
         let mut reg = 0;
         if fx.captures.is_empty() { o!(self, "storel 0, {e}"); } else {
-            let p = self.op('l', format!("call $rt_alloc(l {})", fx.cap_size));
+            // The captured variables live in a block that starts with how to free and copy them.
+            let caps: Vec<(T, usize)> = fx.captures.iter().map(|c| (c.from.t.clone(), c.off)).collect();
+            for (what, sig) in [("d", "l %e"), ("c", "l %d, l %e")] {
+                let fx = self.new_fx(T::Unit, Env::default(), Outer::None);
+                self.fs.push(fx);
+                for (t, off) in &caps {
+                    let a = self.add("%e", *off);
+                    if what == "d" { self.drop_at(t, &a); } else { let d = self.add("%d", *off); self.copy_part(t, &d, &a); }
+                }
+                o!(self, "ret");
+                self.finish(&format!("{sym}{what}"), sig, &T::Unit);
+            }
+            writeln!(self.out, "data {sym}t = align 8 {{ l {sym}d, l {sym}c, l {} }}", fx.cap_size).unwrap();
+            let mut vs = vec![];
             for c in &fx.captures {
                 let l = Expr { pos: f.name.pos, kind: ExprKind::Id(Name { s: c.from.name.clone(), mark: c.from.mark, pos: f.name.pos }) };
                 let v = self.expr(&l, &W::Any)?;
-                let v = self.own(v);
+                vs.push((self.own(v), c.off));
+            }
+            let p = self.op('l', format!("call $rt_env_new(l {sym}t, l {})", fx.cap_size));
+            for (v, off) in vs {
+                self.take(&v);
                 reg = reg.max(v.reg);
-                let a = self.add(&p, c.off);
+                let a = self.add(&p, off);
                 self.store(&v.t, &v.r, &a);
             }
             o!(self, "storel {p}, {e}");
         }
-        Ok(self.val(T::Fn(ps.into_iter().map(|p| (p.1, p.2)).collect(), Rc::new(ret)), s, reg))
+        let v = self.val(T::Fn(ps.into_iter().map(|p| (p.1, p.2)).collect(), Rc::new(ret)), s, reg);
+        Ok(if fx.captures.is_empty() { v } else { self.temp(v) })
     }
 
     fn cap_ops(&mut self, t: &T, pos: Pos) -> Res<Vec<(String, Vec<(Name, Mode, T)>, T)>> {
@@ -1515,6 +1773,10 @@ impl Gen {
         let ops = self.cap_ops(&t, n.pos)?;
         if let Some(f) = fs.iter().find(|f| !ops.iter().any(|o| o.0 == f.name.s)) { return err("E105", f.name.pos, format!("`{t}` has no function `{}`", f.name.s)); }
         let rec = self.slot(8 + 8 * ops.len());
+        let mut names = vec![];
+        for f in fs { Walk { bound: vec![], f: &mut |n, change| if change { names.push(n.clone()) } }.fun(f); }
+        let level = self.fs.len() - 1;
+        for n in names { if self.local(&n)?.is_some() { self.lend(level, &n.s, n.mark, Lent::Changes); } }
         let (mut captures, mut size) = (vec![], 0);
         for (k, (name, want_ps, want_ret)) in ops.iter().enumerate() {
             let fs: Vec<&Fun> = fs.iter().filter(|f| f.name.s == *name).collect();
@@ -1552,10 +1814,9 @@ impl Gen {
     }
 
     fn spawn(&mut self, a: &Expr, pos: Pos) -> Res<V> {
-        let Some(nursery) = self.fx().cleanups.iter().rev().find_map(|c| if let Cleanup::Nursery(s) = c { Some(s.clone()) } else { None }) else {
-            return err("E117", pos, "`spawn` needs an enclosing `nursery:`");
-        };
-        let depth = self.fx().cleanups.iter().rposition(|c| matches!(c, Cleanup::Nursery(_))).unwrap() as u32 + 1;
+        let scopes = self.scopes();
+        let Some(k) = scopes.iter().rposition(|c| matches!(c.held, Held::Nursery(_))) else { return err("E117", pos, "`spawn` needs an enclosing `nursery:`") };
+        let (Held::Nursery(nursery), depth) = (scopes[k].held.clone(), k as u32 + 1) else { unreachable!() };
         let plain = || err("E117", pos, "`spawn` needs a call to a function, such as `spawn work(x)`");
         let ExprKind::Call(f, args) = &a.kind else { return plain() };
         let m = self.env().module;
@@ -1566,13 +1827,15 @@ impl Gen {
         };
         let Some((fm, _, Decl::Fun(fun))) = self.lookup_decl(fm, &name, mark) else { return plain() };
         if fun.params.iter().any(|p| p.mode == Some(Mode::Inout)) { return err("E117", pos, "a task cannot change the caller's variables, so it cannot take `inout` parameters"); }
-        let (sym, vs, ret) = self.prepare(&FnRef { module: fm, own: None, own_vars: vec![], fun }, &[], None, args, pos)?;
+        self.parts(args.iter().map(|a| &a.value))?;
+        let (sym, vs, ret) = self.prepare(&FnRef { module: fm, own: None, own_vars: vec![], fun: fun.clone() }, &[], None, args, pos)?;
+        self.fx().multi.pop();
         // The task gets its own copy of everything, because the caller may change its variables meanwhile.
         let mut size = self.size(&ret).next_multiple_of(8);
         let mut cells = vec![];
         for v in vs {
-            if matches!(v.t, T::Fn(..)) && v.reg >= 1 { return err("E117", pos, "this function value may use memory that the task does not own"); }
-            let v = if self.can_copy(&v.t) && has_ptr(self, &v.t) { self.copy_with("copy", v) } else { v };
+            let v = self.own(v);
+            self.take(&v);
             cells.push((v.t.clone(), v.r, size));
             size += self.size(&v.t).next_multiple_of(8);
         }
@@ -1585,12 +1848,17 @@ impl Gen {
         for (t, _, off) in &cells { let d = self.add("%p", *off); let r = self.load(t, &d); rs.push((t.clone(), r)); }
         let r = self.emit_call(&sym, None, &rs, &ret);
         self.store(&ret, &r, "%p");
+        for ((t, r), p) in rs.iter().zip(&fun.params) { if p.mode != Some(Mode::Sink) { self.drop_at(t, r); } }
         o!(self, "ret");
         self.finish(&th, "l %p", &T::Unit);
         let n = self.op('l', format!("loadl {nursery}"));
-        let r = self.op('l', format!("call $rt_spawn(l {n}, l {th}, l {p})"));
+        let drop = if has_heap(self, &ret) { self.helper("drop", &ret) } else { "0".into() };
+        let r = self.op('l', format!("call $rt_spawn(l {n}, l {th}, l {p}, l {drop})"));
         Ok(self.val(T::Task(Rc::new(ret)), r, depth + 1))
     }
+
+    /// The arenas and nurseries around the current code, outermost first.
+    fn scopes(&self) -> Vec<Cleanup> { self.fs.last().unwrap().cleanups.iter().filter(|c| matches!(c.held, Held::Arena(_) | Held::Nursery(_))).cloned().collect() }
 
     // -------------------------------------------------------- calls
 
@@ -1606,7 +1874,8 @@ impl Gen {
     }
     fn after_call(&mut self, r: String, ret: T, arena: &Option<Local>) -> V {
         if matches!(ret, T::Never) { o!(self, "hlt"); self.die(); return self.never(); }
-        self.val(ret, r, arena.as_ref().map_or(0, |a| a.reg))
+        let v = self.val(ret, r, arena.as_ref().map_or(0, |a| a.reg));
+        self.temp(v)
     }
     fn arena_on(&mut self, a: &Option<Local>) -> Option<String> {
         let a = a.as_ref()?;
@@ -1647,7 +1916,7 @@ impl Gen {
     }
 
     /// Checks arguments and returns the symbol, the evaluated arguments and the result type.
-    fn prepare(&mut self, f: &FnRef, tyargs: &[T], recv: Option<V>, args: &[Arg], pos: Pos) -> Res<(String, Vec<V>, T)> {
+    fn prepare(&mut self, f: &FnRef, tyargs: &[T], recv: Option<(V, &Expr)>, args: &[Arg], pos: Pos) -> Res<(String, Vec<V>, T)> {
         let fun = f.fun.clone();
         let mut map: Map = f.own_vars.iter().cloned().collect();
         let names: Vec<String> = fun.generics.iter().map(|g| g.s.clone()).collect();
@@ -1672,8 +1941,8 @@ impl Gen {
             slots[k] = Some(a);
         }
         if let Some(k) = slots.iter().position(|s| s.is_none()) { return err("E118", pos, format!("missing argument `{}`", ps[skip + k].name.s)); }
-        let mut vs = vec![];
-        if let Some(v) = recv { if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map); } vs.push(v); }
+        let (mut vs, mut es) = (vec![], vec![]);
+        if let Some((v, e)) = recv { es.push(e); if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map); } vs.push(v); }
         for (p, a) in ps[skip..].iter().zip(slots) {
             let a = &a.unwrap().value;
             let Some(ty) = &p.ty else { return err("E118", a.pos, format!("call `{}` as a method", fun.name.s)) };
@@ -1681,6 +1950,7 @@ impl Gen {
             let known = names.iter().all(|n| map.contains_key(n)) || !mentions_var(ty, &names, &map);
             let want = if known { Some(self.ty_in(ty, &e, a.pos)?) } else { None };
             let v = self.argument(a, p.mode.unwrap_or(Mode::Let), want.as_ref())?;
+            es.push(a);
             self.unify(ty, &v.t, &names, &mut map);
             vs.push(v);
         }
@@ -1693,17 +1963,37 @@ impl Gen {
             let v = vs[i].clone();
             if *m == Mode::Inout { if !v.t.same(t) { return err("E100", p, format!("expected `{t}`, found `{}`", v.t)); } continue; }
             let v = self.conv(v, t, p)?;
-            vs[i] = if *m == Mode::Sink { self.own(v) } else { v };
+            vs[i] = if *m == Mode::Sink { self.consume(v, es[i])? } else { v };
         }
+        // Nothing can leave this function between here and the call.
+        for (v, p) in vs.iter().zip(&types) { if p.1 == Mode::Sink { self.take(v); } }
         let sym = self.instance(f.clone(), map);
         Ok((sym, vs, ret))
+    }
+    /// An argument for a `sink` parameter. A plain variable gives its value away; everything else is copied unless
+    /// it is a temporary.
+    fn consume(&mut self, v: V, e: &Expr) -> Res<V> {
+        let ExprKind::Id(n) = &e.kind else { return Ok(self.own(v)) };
+        let l = self.fx().locals.iter().rev().find(|l| l.name == n.s && l.mark == n.mark).cloned();
+        let Some(l) = l.filter(|l| l.id > 0 && l.lent == Lent::No && has_heap(self, &l.t)) else { return Ok(self.own(v)) };
+        let f = self.fx();
+        if f.multi.iter().any(|m| m.contains(&(n.s.clone(), n.mark))) { return err("E106", e.pos, format!("`{}` is passed to a `sink` parameter by this expression, so it cannot be used in it again", n.s)); }
+        let borrowed = f.pins.contains(&l.life) || f.locals.iter().any(|x| x.life == l.life && x.id != l.id);
+        f.moved.insert(l.id, e.pos);
+        if !l.own || borrowed { return Ok(self.own(v)); }
+        let s = self.slot(self.size(&v.t));
+        self.store(&v.t, &v.r, &s);
+        // The variable's cleanup still runs, and must find nothing to free.
+        let n = self.size(&l.t);
+        o!(self, "call $memset(l {}, w 0, l {n})", l.addr);
+        Ok(self.temp(V { r: s, ..v }))
     }
     /// One argument. For `inout`, the value's `r` is the address of the variable.
     fn argument(&mut self, a: &Expr, m: Mode, want: Option<&T>) -> Res<V> {
         if m == Mode::Inout {
             let ExprKind::Un("&", p) = &a.kind else { return err("E104", a.pos, "this parameter is `inout`; mark the argument with `&`") };
             let l = self.place_for_change(p)?;
-            return Ok(V { t: l.t, r: l.addr, reg: 0, shared: Share::No });
+            return Ok(self.val(l.t, l.addr, 0));
         }
         if let ExprKind::Un("&", p) = &a.kind { if !matches!(p.kind, ExprKind::Call(..)) { return err("E104", a.pos, "this parameter is not `inout`; remove the `&`"); } }
         match want { Some(t) => self.expr_ty(a, t), None => self.expr(a, &W::Any) }
@@ -1717,15 +2007,40 @@ impl Gen {
     }
     /// Rejects `f(&x, x)` and `f(x, g(&x))`: when one part of an expression changes a variable, the other
     /// parts cannot use it, so their order never matters.
-    fn exclusive(&mut self, recv: Option<&Expr>, args: &[Arg]) -> Res<()> {
-        let all: Vec<&Expr> = recv.into_iter().chain(args.iter().map(|a| &a.value)).collect();
-        for (i, a) in all.iter().enumerate() {
+    fn exclusive(&mut self, parts: &[(&Expr, bool)]) -> Res<()> {
+        let mut used: Vec<Vec<(Name, bool)>> = vec![];
+        for (e, changed) in parts {
             let mut ns = vec![];
-            changes(a, &mut ns);
-            if recv.is_some() && i == 0 { ns.extend(root_name(a)); }
-            for n in ns { for (j, b) in all.iter().enumerate() {
-                if i != j && mentions(b, n) { return err("E106", b.pos, format!("`{}` is being changed by this expression, so it cannot be used in it again", n.s)); }
-            } }
+            Walk { bound: vec![], f: &mut |n, c| ns.push((n.clone(), c)) }.expr(e);
+            if *changed { ns.extend(root_name(e).map(|n| (n.clone(), true))); }
+            used.push(ns);
+        }
+        let mut multi = HashSet::new();
+        let mut seen: HashMap<(&str, u32), usize> = HashMap::new();
+        for (i, ns) in used.iter().enumerate() { for (n, _) in ns { if *seen.entry((&n.s, n.mark)).or_insert(i) != i { multi.insert((n.s.clone(), n.mark)); } } }
+        for (i, ns) in used.iter().enumerate() {
+            for (n, _) in ns.iter().filter(|n| n.1 && multi.contains(&(n.0.s.clone(), n.0.mark))) {
+                let other = used.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, ns)| ns).find(|(k, _)| k.s == n.s && k.mark == n.mark).unwrap();
+                if self.local(n)?.is_none() { continue; }
+                return err("E106", other.0.pos, format!("`{}` is being changed by this expression, so it cannot be used in it again", n.s));
+            }
+        }
+        self.fx().multi.push(multi);
+        Ok(())
+    }
+    /// `exclusive` for parts that are only read. The caller pops `multi` afterwards.
+    fn parts<'a>(&mut self, xs: impl IntoIterator<Item = &'a Expr>) -> Res<()> { let xs: Vec<_> = xs.into_iter().map(|x| (x, false)).collect(); self.exclusive(&xs) }
+    /// A handler may change a variable that a call with `&` already has. Such a call must not be able to reach the handler.
+    fn unshared(&mut self, recv: Option<&Expr>, args: &[Arg]) -> Res<()> {
+        let all: Vec<(&Expr, Option<&Expr>)> = recv.map(|r| (r, Some(r))).into_iter().chain(args.iter().map(|a| (&a.value, if let ExprKind::Un("&", p) = &a.value.kind { Some(&**p) } else { None }))).collect();
+        for (i, (_, p)) in all.iter().enumerate() {
+            let Some(n) = p.and_then(root_name) else { continue };
+            let Some(l) = self.local(n)?.filter(|l| l.lent == Lent::Changes && has_heap(self, &l.t)) else { continue };
+            for (j, (e, _)) in all.iter().enumerate() {
+                let mut cap = calls(e);
+                Walk { bound: vec![], f: &mut |n, _| cap |= matches!(self.local(n), Ok(Some(l)) if matches!(l.t, T::Cap(..))) }.expr(e);
+                if i != j && cap { return err("E106", n.pos, format!("a `with` handler changes `{}`, so a call cannot change it and use a capability at the same time", l.name)); }
+            }
         }
         Ok(())
     }
@@ -1741,41 +2056,51 @@ impl Gen {
         }
         let args = &rest[..];
         // Memory that the callee allocates may end up in any variable it changes.
-        if let Some(a) = &arena { for x in args { if let ExprKind::Un("&", p) = &x.value.kind { let l = self.loc(p)?; if has_ptr(self, &l.t) { self.join(l.root, a.reg, x.value.pos)?; } } } }
+        if let Some(a) = &arena { for x in args { if let ExprKind::Un("&", p) = &x.value.kind { self.join_place(p, a.reg, x.value.pos)?; } } }
         let no_amp = |g: &Gen| { let _ = g; if amp { err("E104", pos, "this call changes nothing; remove the `&`") } else { Ok(()) } };
         let (base, tyargs) = match &f.kind { ExprKind::Inst(b, ts) => (&**b, ts.iter().map(|t| self.ty(t, f.pos)).collect::<Res<Vec<_>>>()?), _ => (f, vec![]) };
         let module = self.env().module;
-        match &base.kind {
-            ExprKind::Id(n) if self.local(n)?.is_none() => { no_amp(self)?; self.exclusive(None, args)?; self.global(module, n, tyargs, args, want, arena, pos) }
+        let xs = args.iter().map(|a| &a.value);
+        let v = match &base.kind {
+            ExprKind::Id(n) if self.local(n)?.is_none() => { no_amp(self)?; self.parts(xs)?; self.global(module, n, tyargs, args, want, arena, pos)? }
             ExprKind::Field(b, m) => {
                 if let Some(k) = self.is_module(b)? {
                     no_amp(self)?;
-                    self.exclusive(None, args)?;
+                    self.parts(xs)?;
                     let n = Name { s: m.clone(), mark: 0, pos: base.pos };
                     if !self.mods[k].decls.contains_key(m) || k == 0 && module != 0 && m.starts_with("native_") { return err("E101", base.pos, format!("no function named `{m}` in that module")); }
-                    return self.global(k, &n, tyargs, args, want, arena, pos);
-                }
-                if let Some(t) = self.type_name(b)? {
+                    self.global(k, &n, tyargs, args, want, arena, pos)?
+                } else if let Some(t) = self.type_name(b)? {
                     no_amp(self)?;
-                    self.exclusive(None, args)?;
-                    return self.static_call(t, m, tyargs, args, arena, pos);
+                    self.parts(xs)?;
+                    self.static_call(t, m, tyargs, args, arena, pos)?
+                } else {
+                    let all: Vec<(&Expr, bool)> = std::iter::once((&**b, amp)).chain(xs.map(|x| (x, false))).collect();
+                    self.exclusive(&all)?;
+                    self.method(b, m, tyargs, args, amp, arena, pos)?
                 }
-                if amp { self.exclusive(Some(b), args)?; } else { self.exclusive(None, args)?; }
-                self.method(b, m, tyargs, args, amp, arena, pos)
             }
             _ => {
                 no_amp(self)?;
-                self.exclusive(None, args)?;
+                self.parts(std::iter::once(f).chain(xs))?;
                 let v = self.expr(f, &W::Any)?;
-                self.call_value(v, args, arena, pos)
+                self.call_value(v, args, arena, pos)?
             }
-        }
+        };
+        self.fx().multi.pop();
+        Ok(v)
+    }
+    /// Records that memory from an arena may end up in a place.
+    fn join_place(&mut self, p: &Expr, reg: u32, pos: Pos) -> Res<()> {
+        let (Some(n), t) = (root_name(p), self.type_of_place(p)?) else { return Ok(()) };
+        let Some(l) = self.local(n)? else { return Ok(()) };
+        if has_ptr(self, &t) { self.join(l.root, reg, pos)?; }
+        Ok(())
     }
     fn call_value(&mut self, v: V, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         let T::Fn(ps, ret) = v.t.clone() else { return err("E100", pos, format!("`{}` cannot be called", v.t)) };
         if ps.len() != args.len() { return err("E118", pos, format!("this function takes {} argument(s)", ps.len())); }
-        let mut xs = vec![];
-        for (a, (m, t)) in args.iter().zip(&ps) { xs.push(self.indirect_arg(a, *m, t)?); }
+        let xs = self.indirect_args(args, &ps)?;
         let code = self.op('l', format!("loadl {}", v.r));
         let e = self.add(&v.r, 8);
         let e = self.op('l', format!("loadl {e}"));
@@ -1784,12 +2109,18 @@ impl Gen {
         self.arena_off(old);
         Ok(self.after_call(r, (*ret).clone(), &arena))
     }
-    /// An argument for a function value or capability. Scalars passed `inout` go by address.
-    fn indirect_arg(&mut self, a: &Arg, m: Mode, t: &T) -> Res<(T, String)> {
-        let v = self.argument(&a.value, m, Some(t))?;
-        if m == Mode::Inout { if !v.t.same(t) { return err("E100", a.value.pos, format!("expected `{t}`, found `{}`", v.t)); } return Ok((T::Arena, v.r)); }
-        let v = if m == Mode::Sink { self.own(v) } else { v };
-        Ok((v.t, v.r))
+    /// Arguments for a function value or capability. Scalars passed `inout` go by address.
+    fn indirect_args(&mut self, args: &[Arg], ps: &[(Mode, T)]) -> Res<Vec<(T, String)>> {
+        self.unshared(None, args)?;
+        let mut vs = vec![];
+        for (a, (m, t)) in args.iter().zip(ps) {
+            let v = self.argument(&a.value, *m, Some(t))?;
+            if *m == Mode::Inout && !v.t.same(t) { return err("E100", a.value.pos, format!("expected `{t}`, found `{}`", v.t)); }
+            vs.push(v);
+        }
+        for ((v, a), (m, _)) in vs.iter_mut().zip(args).zip(ps) { if *m == Mode::Sink { *v = self.consume(v.clone(), &a.value)?; } }
+        for (v, (m, _)) in vs.iter().zip(ps) { if *m == Mode::Sink { self.take(v); } }
+        Ok(vs.into_iter().zip(ps).map(|(v, (m, _))| if *m == Mode::Inout { (T::Arena, v.r) } else { (v.t, v.r) }).collect())
     }
     /// `Config` or `SoA<Entity>` in front of a dot.
     fn type_name(&mut self, b: &Expr) -> Res<Option<T>> {
@@ -1804,7 +2135,7 @@ impl Gen {
         if n.s == "None" { return Ok(None); }
         Ok(Some(self.ty(&Ty::Path(n.pos, n.s.clone(), args, n.mark), n.pos)?))
     }
-    fn run(&mut self, f: FnRef, tyargs: &[T], recv: Option<V>, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
+    fn run(&mut self, f: FnRef, tyargs: &[T], recv: Option<(V, &Expr)>, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         let (sym, vs, ret) = self.prepare(&f, tyargs, recv, args, pos)?;
         let xs: Vec<(T, String)> = vs.into_iter().zip(&f.fun.params).map(|(v, p)| if p.mode == Some(Mode::Inout) { (T::Arena, v.r) } else { (v.t, v.r) }).collect();
         let old = self.arena_on(&arena);
@@ -1822,18 +2153,22 @@ impl Gen {
     fn static_call(&mut self, t: T, m: &str, tyargs: Vec<T>, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         if let (T::Soa(_), "new", 0) = (&t, m, args.len()) {
             let s = self.slot(24);
-            self.list_head(&s, "0", "0", "0");
+            self.list_head(&s, "0", "0");
             return Ok(self.val(t, s, 0));
         }
         if matches!(t, T::Ast) { return self.ast_static(m, args, pos); }
         if let (T::Ptr, "from_int", [a]) = (&t, m, args) { let v = self.expr_ty(&a.value, &INT)?; return Ok(self.val(T::Ptr, v.r, 0)); }
         if let (T::Ptr, "null", 0) = (&t, m, args.len()) { return Ok(self.val(T::Ptr, "0", 0)); }
         let Some(f) = self.struct_fn(&t, m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
+        self.unshared(None, args)?;
         self.run(f, &tyargs, None, args, arena, pos)
     }
 
     fn method(&mut self, b: &Expr, m: &str, tyargs: Vec<T>, args: &[Arg], amp: bool, arena: Option<Local>, pos: Pos) -> Res<V> {
-        let l = self.loc(b)?;
+        // With `&`, the place is computed after the arguments, because they may run code that moves it.
+        let l = if amp && root_name(b).is_some() {
+            Loc { t: self.type_of_place(b)?, addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: None, life: 0, whole: false, lent: Lent::No }
+        } else { self.loc(b)? };
         let mark = |change: bool| -> Res<()> {
             if change && !amp { return err("E104", pos, format!("`{m}` changes its receiver; write `&` in front")); }
             if !change && amp { return err("E104", pos, format!("`{m}` does not change its receiver; remove the `&`")); }
@@ -1845,11 +2180,12 @@ impl Gen {
             let inout = p.mode == Some(Mode::Inout);
             mark(inout)?;
             let recv = if inout {
+                self.unshared(Some(b), args)?;
                 let l = self.place_for_change(b)?;
                 if let Some(a) = &arena { if has_ptr(self, &l.t) { self.join(l.root, a.reg, pos)?; } }
-                V { t: l.t, r: l.addr, reg: 0, shared: Share::No }
-            } else { self.read(&l) };
-            return self.run(f, &tyargs, Some(recv), args, arena, pos);
+                self.val(l.t, l.addr, 0)
+            } else { self.unshared(None, args)?; self.read(&l) };
+            return self.run(f, &tyargs, Some((recv, b)), args, arena, pos);
         }
         if let T::Cap(..) = &t {
             mark(false)?;
@@ -1857,8 +2193,8 @@ impl Gen {
             let Some(k) = ops.iter().position(|o| o.0 == m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
             let (_, ps, ret) = ops[k].clone();
             if ps.len() != args.len() { return err("E118", pos, format!("`{m}` takes {} argument(s)", ps.len())); }
-            let mut xs = vec![];
-            for (a, (_, mode, t)) in args.iter().zip(&ps) { xs.push(self.indirect_arg(a, *mode, t)?); }
+            let ps: Vec<(Mode, T)> = ps.into_iter().map(|p| (p.1, p.2)).collect();
+            let xs = self.indirect_args(args, &ps)?;
             let rec = self.load(&t, &l.addr);
             let env = self.op('l', format!("loadl {rec}"));
             let c = self.add(&rec, 8 + 8 * k);
@@ -1892,9 +2228,9 @@ impl Gen {
                 argc(1)?;
                 let v = self.expr_ty(&args[0].value, e)?;
                 let l = self.place_for_change(b)?;
+                let o = old(self);
                 let v = self.keep(v, l.root, args[0].value.pos)?;
                 if areg > 0 { self.join(l.root, areg, pos)?; }
-                let o = old(self);
                 if matches!(t, T::Soa(_)) {
                     let fs = self.fields(e);
                     let d = format!("$d{}", self.id());
@@ -1906,7 +2242,7 @@ impl Gen {
                 let np = self.add(&l.addr, 8);
                 let n = self.op('l', format!("loadl {np}"));
                 if matches!(t, T::Soa(_)) {
-                    let row = Loc { t: (**e).clone(), addr: String::new(), reg: 0, root: Root::No, mutable: true, share: Share::No, row: Some((l.addr.clone(), n.clone())) };
+                    let row = Loc { t: (**e).clone(), addr: String::new(), reg: 0, root: Root::No, mutable: true, share: Share::No, row: Some((l.addr.clone(), n.clone())), life: 0, whole: false, lent: Lent::No };
                     for (_, t, a, off) in self.row_cells(&row) { let s = self.add(&v.r, off); let x = self.load(&t, &s); self.store(&t, &x, &a); }
                 } else {
                     let p = self.op('l', format!("loadl {}", l.addr));
@@ -1936,11 +2272,12 @@ impl Gen {
                         let p = g.op('l', format!("loadl {}", l.addr));
                         let off = g.op('l', format!("mul {i}, {}", g.size(&e)));
                         let addr = g.op('l', format!("add {p}, {off}"));
-                        let el = Loc { t: e.clone(), addr, ..l };
-                        let mut v = g.read(&el);
-                        // The popped value left the list, so nothing else can reach its buffers.
-                        if m == "pop" { v.shared = Share::No; }
-                        Ok(v)
+                        if m == "get" { let el = l.part(e.clone(), addr, None); return Ok(g.read(&el)); }
+                        // The popped value left the list, so its memory belongs to nothing else.
+                        let r = g.load(&e, &addr);
+                        let r = if e.agg() { let s = g.slot(g.size(&e)); g.store(&e, &r, &s); s } else { r };
+                        let v = g.val(e.clone(), r, l.reg);
+                        Ok(g.temp(v))
                     })),
                     (None, Box::new(|g: &mut Gen| Ok(g.val(prim("None").unwrap(), "0", 0)))),
                 ], &end, &W::Ty(ut), pos)?;
@@ -1950,7 +2287,8 @@ impl Gen {
                 mark(true)?;
                 argc(0)?;
                 let l = self.place_for_change(b)?;
-                self.list_head(&l.addr, "0", "0", "0");
+                self.drop_at(&l.t, &l.addr);
+                self.list_head(&l.addr, "0", "0");
                 return Ok(self.unit());
             }
             (T::Task(r), "join") => {
@@ -1960,25 +2298,25 @@ impl Gen {
                 let h = self.load(&t, &l.addr);
                 let p = self.op('l', format!("call $rt_join(l {h})"));
                 let x = self.load(&r, &p);
-                // The result's strings and lists are on the heap, but its own bytes go with the nursery.
-                let v = self.val(r, x, 0);
-                if v.t.agg() { let s = self.slot(self.size(&v.t)); self.store(&v.t, &v.r, &s); return Ok(V { r: s, shared: Share::Fixed, ..v }); }
-                return Ok(v);
+                // The nursery frees the result.
+                let life = if l.reg >= 2 { self.scopes()[l.reg as usize - 2].id } else { 0 };
+                return Ok(self.lent(r, x, 0, Share::Fixed, life, false));
             }
             _ => {}
         }
         let prefix = match &t { T::Str => "str", T::List(_) => "list", _ => return err("E101", pos, format!("`{t}` has no function `{m}`")) };
         let Some(Decl::Fun(f)) = self.mods[0].decls.get(&format!("{prefix}_{m}")).cloned() else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
         mark(false)?;
+        self.unshared(None, args)?;
         let v = self.read(&l);
-        self.run(FnRef { module: 0, own: None, own_vars: vec![], fun: f }, &tyargs, Some(v), args, arena, pos)
+        self.run(FnRef { module: 0, own: None, own_vars: vec![], fun: f }, &tyargs, Some((v, b)), args, arena, pos)
     }
 
     #[allow(clippy::too_many_arguments)]
     fn global(&mut self, module: usize, n: &Name, tyargs: Vec<T>, args: &[Arg], want: &Option<T>, arena: Option<Local>, pos: Pos) -> Res<V> {
         if module == 0 && n.s.starts_with("__") { return self.intrinsic(&n.s[2..], tyargs, args, pos); }
         match self.lookup_decl(module, &n.s, n.mark) {
-            Some((m, _, Decl::Fun(f))) => return self.run(FnRef { module: m, own: None, own_vars: vec![], fun: f }, &tyargs, None, args, arena, pos),
+            Some((m, _, Decl::Fun(f))) => { self.unshared(None, args)?; return self.run(FnRef { module: m, own: None, own_vars: vec![], fun: f }, &tyargs, None, args, arena, pos); }
             Some((_, _, Decl::C(f))) => return self.c_call(&n.s, &f, args, arena, pos),
             Some((m, name, Decl::Struct(s))) => return self.construct(m, &name, &s, tyargs, args, want, pos),
             Some((_, _, Decl::Alias(a))) => {
@@ -2076,7 +2414,7 @@ impl Gen {
         }
     }
     /// A value for a pointer parameter. C gets a copy of a string, with a zero at the end. The
-    /// copy lives as long as other heap memory, because C may keep it or return an address inside it.
+    /// copy lives until the block around the call ends, because C may keep it or return an address inside it.
     fn c_pointer(&mut self, v: V, e: &Expr, to: &CTy, konst: bool) -> Res<String> {
         let text = matches!(to, CTy::Void | CTy::Int(8, _));
         let r = match &v.t {
@@ -2084,7 +2422,13 @@ impl Gen {
             t if t.is_none() => "0".into(),
             T::Str if text => match &e.kind {
                 ExprKind::Str(s) if konst && !unescape(s).contains('\0') => { let s = format!("{}\0", unescape(s)); self.text(s.as_bytes()) }
-                _ => { let at = self.at(e.pos); self.op('l', format!("call $rt_c_str(l {at}, l {})", v.r)) }
+                _ => {
+                    let at = self.at(e.pos);
+                    let pool = self.fx().cleanups.iter().rev().find_map(|c| if let Held::CText(s) = &c.held { Some(s.clone()) } else { None }).unwrap();
+                    let known = pool.borrow().clone();
+                    let slot = match known { Some(s) => s, None => { let s = self.slot(8); writeln!(self.fx().allocs, "\tstorel 0, {s}").unwrap(); *pool.borrow_mut() = Some(s.clone()); s } };
+                    self.op('l', format!("call $rt_c_str(l {slot}, l {at}, l {})", v.r))
+                }
             },
             T::List(i) if self.c_same(i, to) => {
                 if !konst { return err("E104", e.pos, "this C function may change the list; pass a variable with `&`"); }
@@ -2113,7 +2457,8 @@ impl Gen {
         for a in args {
             if let ExprKind::Un("&", p) = &a.value.kind { let l = self.place_for_change(p)?; xs.push((T::Arena, l.addr)); continue; } let v = self.expr(&a.value, &W::Any)?; xs.push((v.t, v.r)); }
         let r = self.emit_call(&format!("$rt_{name}"), None, &xs, &ret);
-        Ok(self.val(ret, r, 0))
+        let v = self.val(ret, r, 0);
+        Ok(self.temp(v))
     }
     #[allow(clippy::too_many_arguments)]
     fn construct(&mut self, m: usize, name: &str, s: &Rc<(Vec<Name>, Vec<Field>, HashMap<String, Rc<Fun>>)>, tyargs: Vec<T>, args: &[Arg], want: &Option<T>, pos: Pos) -> Res<V> {
@@ -2149,11 +2494,13 @@ impl Gen {
             };
             let v = self.conv(v, &ft, pos)?;
             let v = self.own(v);
+            self.take(&v);
             reg = reg.max(v.reg);
             let a = self.add(&slot, self.field(&t, &fname).unwrap().0);
             self.store(&ft, &v.r, &a);
         }
-        Ok(self.val(t, slot, reg))
+        let v = self.val(t, slot, reg);
+        Ok(self.temp(v))
     }
 
     fn show(&mut self, v: &V, quoted: bool) {
@@ -2184,11 +2531,12 @@ impl Gen {
                 let vs = args.iter().map(|a| self.expr(&a.value, &W::Any)).collect::<Res<Vec<_>>>()?;
                 o!(self, "call $rt_show_begin()");
                 for (i, v) in vs.iter().enumerate() { if i > 0 { self.show_lit(" "); } self.show(v, false); }
-                let s = self.slot(16);
+                let s = self.slot(24);
                 let old = self.arena_on(&arena);
                 o!(self, "call $rt_show_end(l {s})");
                 self.arena_off(old);
-                Ok(self.val(T::Str, s, arena.map_or(0, |a| a.reg)))
+                let v = self.val(T::Str, s, arena.map_or(0, |a| a.reg));
+                Ok(self.temp(v))
             }
             // The one hole in "no `cap` means pure", so it must not reach a release build.
             "dbg" => {
@@ -2218,10 +2566,12 @@ impl Gen {
                 let (ok, bad) = (self.label(), self.label());
                 // Show both sides when a comparison fails.
                 let sides = if let ExprKind::Bin(o, x, y) = &a.kind { if matches!(o.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    self.parts([&**x, &**y])?;
                     let (vx, vy) = if is_lit(x) && !is_lit(y) { let vy = self.expr(y, &W::Any)?; (self.expr(x, &W::Ty(vy.t.clone()))?, vy) } else { let vx = self.expr(x, &W::Any)?; let t = vx.t.clone(); (vx, self.expr(y, &W::Ty(t))?) };
                     let (vx, vy) = if matches!(vx.t, T::Union(_)) { let t = vx.t.clone(); (vx, self.conv(vy, &t, a.pos)?) } else { let t = vy.t.clone(); (self.conv(vx, &t, a.pos)?, vy) };
                     let c = self.compare(o, &vx, &vy, a.pos)?;
                     self.jnz(&c.r, &ok, &bad);
+                    self.fx().multi.pop();
                     Some((o.clone(), vx, vy))
                 } else { None } } else { None };
                 if sides.is_none() { let c = self.expr_ty(a, &T::Bool)?; self.jnz(&c.r, &ok, &bad); }
@@ -2281,59 +2631,69 @@ impl Gen {
         self.op('l', format!("add {p}, {off}"))
     }
     fn row(&mut self, t: &T, l: &str, i: &str) -> V {
-        let loc = Loc { t: t.clone(), addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: Some((l.into(), i.into())) };
+        let loc = Loc { t: t.clone(), addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: Some((l.into(), i.into())), life: 0, whole: false, lent: Lent::No };
         self.read(&loc)
     }
-    fn copy_part(&mut self, kind: &'static str, t: &T, d: &str, s: &str) {
-        let need = if kind == "clone" { has_list(self, t) } else { has_ptr(self, t) };
-        if need { let h = self.helper(kind, t); o!(self, "call {h}(l {d}, l {s})"); }
-        else { let v = self.load(t, s); self.store(t, &v, d); }
+    /// Copies the value at `s` to `d`, with its own heap memory.
+    fn copy_part(&mut self, t: &T, d: &str, s: &str) {
+        match t {
+            T::Str => o!(self, "call $rt_str_copy(l {d}, l {s})"),
+            T::Fn(..) => o!(self, "call $rt_fn_copy(l {d}, l {s})"),
+            _ if has_heap(self, t) => { let h = self.helper("copy", t); o!(self, "call {h}(l {d}, l {s})"); }
+            _ => { let v = self.load(t, s); self.store(t, &v, d); }
+        }
+    }
+    /// Visits every cell of an SoA row that may own heap memory.
+    fn heap_cells(&mut self, e: &T, l: &str, i: &str) -> Vec<(T, String)> {
+        let loc = Loc { t: e.clone(), addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: Some((l.into(), i.into())), life: 0, whole: false, lent: Lent::No };
+        self.row_cells(&loc).into_iter().filter(|c| has_heap(self, &c.1)).map(|c| (c.1, c.2)).collect()
     }
     fn helper_body(&mut self, sym: &str, kind: &'static str, t: &T) {
         let fx = self.new_fx(T::Unit, Env::default(), Outer::None);
         self.fs.push(fx);
         match kind {
-            "clone" | "copy" => {
+            "copy" => {
                 match t {
-                    T::Str => o!(self, "call $rt_str_copy(l %d, l %s)"),
-                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let (d, s) = (self.add("%d", off), self.add("%s", off)); self.copy_part(kind, &f, &d, &s); },
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let (d, s) = (self.add("%d", off), self.add("%s", off)); self.copy_part(&f, &d, &s); },
                     T::Union(ts) => self.per_member(ts, "%s", |g, m| {
                         o!(g, "storel {}, %d", g.tag(m));
                         let (d, s) = (g.add("%d", 8), g.add("%s", 8));
-                        g.copy_part(kind, m, &d, &s);
+                        g.copy_part(m, &d, &s);
                     }),
                     T::List(e) => {
                         let sz = self.size(e);
-                        let np = self.add("%s", 8);
-                        let n = self.op('l', format!("loadl {np}"));
-                        let bytes = self.op('l', format!("mul {n}, {sz}"));
-                        let p = self.op('l', format!("loadl %s"));
-                        let q = self.op('l', format!("call $rt_dup(l {p}, l {bytes}, l {bytes})"));
-                        self.list_head("%d", &q, &n, &n);
-                        if if kind == "clone" { has_list(self, e) } else { has_ptr(self, e) } {
-                            self.each("%d", |g, i| { let (d, s) = (g.element("%d", i, sz), g.element("%s", i, sz)); g.copy_part(kind, e, &d, &s); });
-                        }
+                        o!(self, "call $rt_list_dup(l %d, l %s, l {sz})");
+                        if has_heap(self, e) { self.each("%d", |g, i| { let (d, s) = (g.element("%d", i, sz), g.element("%s", i, sz)); g.copy_part(e, &d, &s); }); }
                     }
                     T::Soa(e) => {
                         let total: usize = self.fields(e).iter().map(|f| self.size(&f.1)).sum();
-                        let (np, cp) = (self.add("%s", 8), self.add("%s", 16));
-                        let (n, c) = (self.op('l', format!("loadl {np}")), self.op('l', format!("loadl {cp}")));
-                        let bytes = self.op('l', format!("mul {c}, {total}"));
-                        let p = self.op('l', format!("loadl %s"));
-                        let q = self.op('l', format!("call $rt_dup(l {p}, l {bytes}, l {bytes})"));
-                        self.list_head("%d", &q, &n, &c);
-                        if if kind == "clone" { has_list(self, e) } else { has_ptr(self, e) } {
-                            self.each("%d", |g, i| {
-                                let cells = |g: &mut Gen, l: &str| { let loc = Loc { t: (**e).clone(), addr: String::new(), reg: 0, root: Root::No, mutable: false, share: Share::No, row: Some((l.into(), i.into())) }; g.row_cells(&loc) };
-                                let (d, s) = (cells(g, "%d"), cells(g, "%s"));
-                                for (d, s) in d.iter().zip(&s) { g.copy_part(kind, &d.1, &d.2, &s.2); }
-                            });
-                        }
+                        o!(self, "call $rt_soa_dup(l %d, l %s, l {total})");
+                        if has_heap(self, e) { self.each("%d", |g, i| {
+                            let (d, s) = (g.heap_cells(e, "%d", i), g.heap_cells(e, "%s", i));
+                            for (d, s) in d.iter().zip(&s) { g.copy_part(&d.0, &d.1, &s.1); }
+                        }); }
                     }
                     _ => unreachable!("{t} is never copied"),
                 }
                 o!(self, "ret");
                 self.finish(sym, "l %d, l %s", &T::Unit);
+            }
+            // Zeroed memory is a value of any type that owns nothing.
+            "drop" => {
+                match t {
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { if has_heap(self, &f) { let a = self.add("%a", off); self.drop_at(&f, &a); } },
+                    T::Union(ts) => { let ts: Vec<T> = ts.iter().filter(|t| has_heap(self, t)).cloned().collect(); self.per_member(&ts, "%a", |g, m| { let a = g.add("%a", 8); g.drop_at(m, &a); }); }
+                    T::List(e) | T::Soa(e) => {
+                        let sz = self.size(e);
+                        if has_heap(self, e) { self.each("%a", |g, i| if matches!(t, T::Soa(_)) { for (t, a) in g.heap_cells(e, "%a", i) { g.drop_at(&t, &a); } } else { let a = g.element("%a", i, sz); g.drop_at(e, &a); }); }
+                        o!(self, "call $rt_list_drop(l %a)");
+                    }
+                    T::Str => o!(self, "call $rt_str_drop(l %a)"),
+                    T::Fn(..) => o!(self, "call $rt_fn_drop(l %a)"),
+                    _ => unreachable!(),
+                }
+                o!(self, "ret");
+                self.finish(sym, "l %a", &T::Unit);
             }
             "eq" => {
                 let no = self.label();
@@ -2448,7 +2808,7 @@ impl Gen {
                         self.place_label(&end);
                     }
                     T::List(e) => {
-                        self.list_head("%d", "0", "0", "0");
+                        self.list_head("%d", "0", "0");
                         let (top, body, end) = (self.label(), self.label(), self.label());
                         self.jmp(&top);
                         self.place_label(&top);
@@ -2624,7 +2984,8 @@ impl Gen {
                         if p.mode.is_some() || !g.can_gen(&t) { return err("E120", p.name.pos, format!("a property test cannot make up a `{t}`")); }
                         let s = g.slot(g.size(&t));
                         g.gen_part(&t, &s);
-                        g.bind(&p.name, t.clone(), s.clone(), false, Root::No, 0);
+                        let life = if has_heap(g, &t) { g.hold(Held::Value(t.clone(), s.clone())) } else { 0 };
+                        g.bind(&p.name, t.clone(), s.clone(), false, Root::No, 0).life = life;
                         vs.push((p.name.s.clone(), t, s));
                     }
                     if !vs.is_empty() {
@@ -2643,6 +3004,7 @@ impl Gen {
                         g.place_label(&no);
                     }
                     g.block(body, &W::Drop)?;
+                    if !g.fx().dead { g.cleanup(0, 0); }
                     o!(g, "ret");
                     g.finish(&sym, "", &T::Unit);
                     Ok(())
@@ -2669,6 +3031,7 @@ impl Gen {
         let r = self.emit_call(&sym, None, &caps, &ret);
         match &ret {
             T::Int(..) => o!(self, "ret {r}"),
+            t if !matches!(t, T::Union(_)) => { self.drop_at(t, &r); o!(self, "ret 0"); }
             T::Union(ts) => {
                 let (tag, k) = (self.op('l', format!("loadl {r}")), self.tag(&ts[0]));
                 let c = self.op('w', format!("ceql {tag}, {k}"));
@@ -2679,11 +3042,12 @@ impl Gen {
                 self.show_lit("error: ");
                 self.show_inner(&ret, &r);
                 o!(self, "call $rt_show_eprint()");
+                self.drop_at(&ret, &r);
                 o!(self, "ret 1");
                 self.place_label(&ok);
-                if ts[0].int() { let p = self.add(&r, 8); let v = self.load(&ts[0], &p); o!(self, "ret {v}"); } else { o!(self, "ret 0"); }
+                if ts[0].int() { let p = self.add(&r, 8); let v = self.load(&ts[0], &p); o!(self, "ret {v}"); } else { self.drop_at(&ret, &r); o!(self, "ret 0"); }
             }
-            _ => o!(self, "ret 0"),
+            _ => unreachable!(),
         }
         let f = self.fs.pop().unwrap();
         write!(self.out, "export function w $water_main() {{\n@start\n{}{}}}\n", f.allocs, f.body).unwrap();

@@ -20,6 +20,26 @@ fn run() {
     }
 }
 
+/// Runs the programs with a runtime and allocator that report leaks and uses of freed memory.
+#[test]
+fn memory() {
+    let dir = std::env::temp_dir().join(format!("water-memory-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let cc = dir.join("cc");
+    fs::write(&cc, "#!/bin/sh\nexec cc -fsanitize=address -g \"$@\"\n").unwrap();
+    assert!(Command::new("chmod").arg("+x").arg(&cc).status().unwrap().success());
+    for f in fs::read_dir(root().join("run")).unwrap() {
+        let f = f.unwrap().path();
+        // Failing property tests stop in the middle of a function, which leaves its memory behind.
+        if f.extension().is_none_or(|e| e != "water") || f.file_stem().unwrap() == "proptest" { continue; }
+        let o = Command::new(env!("CARGO_BIN_EXE_water")).arg("run").arg(&f).env("CC", &cc).env("XDG_CACHE_HOME", &dir)
+            .env("ASAN_OPTIONS", "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90").output().unwrap();
+        assert!(o.status.success(), "{}\n{}", f.display(), String::from_utf8_lossy(&o.stderr));
+        assert_eq!(String::from_utf8_lossy(&o.stdout), fs::read_to_string(f.with_extension("out")).unwrap(), "{}", f.display());
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn check() {
     let mut bad = 0;

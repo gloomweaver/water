@@ -10,7 +10,10 @@
 #include <time.h>
 #include <unistd.h>
 
-typedef struct { char *p; int64_t n; } Str;
+// Heap memory has one owner, which frees it. `own` is the block to free, or 0 for text that lives in the
+// program, in an arena or inside another string. A list's `cap` is twice its capacity, plus 1 when it owns its
+// heap block.
+typedef struct { char *p; int64_t n; char *own; } Str;
 typedef struct { char *p; int64_t n, cap; } List;
 
 // ---- memory: a bump arena, or malloc when no arena is selected
@@ -81,11 +84,23 @@ void rt_div_zero(const char *pos) { rt_fail(pos, "division by zero", 16); }
 
 // ---- strings
 
+static Str new_str(int64_t n) {
+  if (!n) return (Str){"", 0, 0};
+  char *p = rt_alloc(n); return (Str){p, n, current ? 0 : p};
+}
 void rt_str_concat(Str *o, Str *a, Str *b) {
-  Str r; r.n = a->n + b->n; r.p = rt_alloc(r.n);
+  Str r = new_str(a->n + b->n);
   memcpy(r.p, a->p, a->n); memcpy(r.p + a->n, b->p, b->n); *o = r;
 }
-void rt_str_copy(Str *o, Str *a) { Str r = {rt_alloc(a->n), a->n}; memcpy(r.p, a->p, a->n); *o = r; }
+void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
+void rt_str_drop(Str *s) { if (s->own) free(s->own); }
+void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
+  if (!b->n) return;
+  if (!s->own || s->p != s->own) { Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; return; }
+  int inside = b->p >= s->p && b->p < s->p + s->n; int64_t at = inside ? b->p - s->p : 0, n = b->n;
+  char *p = realloc(s->own, s->n + n); if (!p) die_oom();
+  memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;
+}
 int64_t rt_str_eq(Str *a, Str *b) { return a->n == b->n && !memcmp(a->p, b->p, a->n); }
 int64_t rt_str_cmp(Str *a, Str *b) {
   int64_t n = a->n < b->n ? a->n : b->n; int c = memcmp(a->p, b->p, n);
@@ -94,24 +109,48 @@ int64_t rt_str_cmp(Str *a, Str *b) {
 
 // ---- lists
 
+static void list_set(List *l, char *p, int64_t cap) { l->p = p; l->cap = cap * 2 + !current; }
+static void list_free(List *l) { if (l->cap & 1) free(l->p); }
+void rt_list_drop(List *l) { list_free(l); }
+void rt_list_new(List *l, int64_t n, int64_t size) { l->n = n; if (n) list_set(l, rt_alloc(n * size), n); else { l->p = 0; l->cap = 0; } }
+void rt_list_dup(List *o, List *l, int64_t size) { List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
 void rt_grow(List *l, int64_t size) {
-  if (l->n < l->cap) return;
-  int64_t cap = l->cap < 4 ? 4 : l->cap * 2;
+  int64_t cap = l->cap >> 1;
+  if (l->n < cap) return;
+  cap = cap < 4 ? 4 : cap * 2;
+  if (!current && l->cap & 1) { char *p = realloc(l->p, cap * size); if (!p) die_oom(); list_set(l, p, cap); return; }
   char *p = rt_alloc(cap * size);
   if (l->n) memcpy(p, l->p, l->n * size);
-  l->p = p; l->cap = cap;
+  list_free(l); list_set(l, p, cap);
 }
-// Struct of arrays: column k starts at cap * offs[k]. cap is a multiple of 8, so columns stay aligned.
+// Struct of arrays: column k starts at capacity * offs[k]. The capacity is a multiple of 8, so columns stay aligned.
 void rt_soa_grow(List *l, int64_t *sizes, int64_t cols) {
-  if (l->n < l->cap) return;
-  int64_t cap = l->cap ? l->cap * 2 : 8, total = 0;
+  int64_t old = l->cap >> 1;
+  if (l->n < old) return;
+  int64_t cap = old ? old * 2 : 8, total = 0;
   for (int64_t k = 0; k < cols; k++) total += sizes[k];
   char *p = rt_alloc(cap * total);
   for (int64_t k = 0, o = 0; k < cols; o += sizes[k++])
-    if (l->n) memcpy(p + cap * o, l->p + l->cap * o, l->n * sizes[k]);
-  l->p = p; l->cap = cap;
+    if (l->n) memcpy(p + cap * o, l->p + old * o, l->n * sizes[k]);
+  list_free(l); list_set(l, p, cap);
 }
-void *rt_dup(void *p, int64_t used, int64_t size) { char *q = rt_alloc(size); if (used) memcpy(q, p, used); return q; }
+void rt_soa_dup(List *o, List *l, int64_t total) {
+  int64_t cap = l->cap >> 1; List r = {0, l->n, 0};
+  if (cap) { list_set(&r, rt_alloc(cap * total), cap); memcpy(r.p, l->p, cap * total); }
+  *o = r;
+}
+
+// ---- function values: code and captured variables
+
+typedef struct Env { struct { void (*drop)(struct Env *); void (*copy)(struct Env *, struct Env *); int64_t size; } *type; int64_t heap; } Env;
+typedef struct { void *code; Env *env; } Fn;
+Env *rt_env_new(void *type, int64_t size) { Env *e = rt_alloc(size); e->type = type; e->heap = !current; return e; }
+void rt_fn_drop(Fn *f) { Env *e = f->env; if (!e) return; e->type->drop(e); if (e->heap) free(e); }
+void rt_fn_copy(Fn *o, Fn *f) {
+  Fn r = *f;
+  if (f->env) { r.env = rt_env_new(f->env->type, f->env->type->size); f->env->type->copy(r.env, f->env); }
+  *o = r;
+}
 
 // ---- formatting
 
@@ -147,14 +186,14 @@ static void quote_byte(unsigned char c, char q) {
 }
 void rt_show_strq(Str *s) { put("\"", 1); for (int64_t i = 0; i < s->n; i++) quote_byte(s->p[i], '"'); put("\"", 1); }
 void rt_show_charq(int64_t c) { put("'", 1); if (c < 128) quote_byte(c, '\''); else rt_show_char(c); put("'", 1); }
-void rt_show_end(Str *o) { Str r = {rt_alloc(sn), sn}; if (sn) memcpy(r.p, sb, sn); *o = r; }
+void rt_show_end(Str *o) { Str r = new_str(sn); if (sn) memcpy(r.p, sb, sn); *o = r; }
 void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
 void rt_io_print(Str *s) { fwrite(s->p, 1, s->n, stdout); putchar('\n'); }
 void rt_io_eprint(Str *s) { fflush(stdout); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); }
 int64_t rt_io_read_line(Str *o) {
   char *b = 0; size_t cap = 0; fflush(stdout); ssize_t n = getline(&b, &cap, stdin);
   if (n > 0 && b[n - 1] == '\n') n--;
-  if (n >= 0) { Str s = {b, n}; rt_str_copy(o, &s); } else *o = (Str){"", 0};
+  if (n >= 0) { Str s = {b, n}; rt_str_copy(o, &s); } else *o = (Str){"", 0, 0};
   free(b); return n >= 0;
 }
 void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
@@ -165,11 +204,11 @@ void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 static __thread int last_errno;
 static char *cstr(Str *s) { char *c = malloc(s->n + 1); if (!c) die_oom(); memcpy(c, s->p, s->n); c[s->n] = 0; return c; }
 void rt_last_error(Str *o) {
-  if (!last_errno) { *o = (Str){"", 0}; return; }
+  if (!last_errno) { *o = (Str){"", 0, 0}; return; }
   Str e = {strerror(last_errno), 0}; e.n = strlen(e.p); rt_str_copy(o, &e);
 }
 void rt_fs_read(Str *o, Str *path) {
-  *o = (Str){"", 0}; last_errno = 0;
+  *o = (Str){"", 0, 0}; last_errno = 0;
   if (memchr(path->p, 0, path->n)) { last_errno = EINVAL; return; }
   char *c = cstr(path); FILE *f = fopen(c, "rb"); free(c);
   if (!f) { last_errno = errno; return; }
@@ -203,13 +242,14 @@ int64_t rt_failed(void) { return last_errno != 0; }
 
 // ---- nurseries: one thread per task
 
-typedef struct Task { struct Task *next; pthread_t th; void (*fn)(void *); void *arg; int joined; } Task;
+typedef struct Task { struct Task *next; pthread_t th; void (*fn)(void *); void *arg; void (*drop)(void *); int joined; } Task;
 typedef struct { Task *tasks; } Nursery;
 static void *task_main(void *t) { ((Task *)t)->fn(((Task *)t)->arg); free(sb); return 0; }
 Nursery *rt_nursery_new(void) { Nursery *n = calloc(1, sizeof *n); if (!n) die_oom(); return n; }
-Task *rt_spawn(Nursery *n, void (*fn)(void *), void *arg) {
+// `arg` holds the result first and then the arguments. `drop` frees what the result owns.
+Task *rt_spawn(Nursery *n, void (*fn)(void *), void *arg, void (*drop)(void *)) {
   Task *t = calloc(1, sizeof *t); if (!t) die_oom();
-  t->fn = fn; t->arg = arg; t->next = n->tasks; n->tasks = t;
+  t->fn = fn; t->arg = arg; t->drop = drop; t->next = n->tasks; n->tasks = t;
   int e = pthread_create(&t->th, 0, task_main, t);
   if (e) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
   return t;
@@ -217,7 +257,7 @@ Task *rt_spawn(Nursery *n, void (*fn)(void *), void *arg) {
 void *rt_join(Task *t) { if (!t->joined) { pthread_join(t->th, 0); t->joined = 1; } return t->arg; }
 void rt_nursery_end(Nursery *n) {
   for (Task *t = n->tasks; t; t = t->next) rt_join(t);
-  for (Task *t = n->tasks; t;) { Task *k = t->next; free(t->arg); free(t); t = k; }
+  for (Task *t = n->tasks; t;) { Task *k = t->next; if (t->drop) t->drop(t->arg); free(t->arg); free(t); t = k; }
   free(n);
 }
 
@@ -382,7 +422,7 @@ Ast *rt_ast_at(const char *pos, Ast *a, int64_t i) {
 void rt_ast_groups(List *o, const char *pos, Ast *a) {
   a = a->kind == GROUP ? one(a) : a;
   if (a->kind < PARENS || a->kind == GROUP) ast_fail(pos, "only a block or brackets hold groups");
-  o->n = o->cap = a->n; o->p = (char *)a->kids;
+  o->n = a->n; o->cap = 0; o->p = (char *)a->kids;
 }
 Ast *rt_ast_block(const char *pos, Ast *a) {
   if (a->kind == BLOCK) return a;
@@ -391,12 +431,12 @@ Ast *rt_ast_block(const char *pos, Ast *a) {
 }
 void rt_ast_kind(Str *o, Ast *a) {
   static char *const names[] = {"ident", "number", "string", "char", "operator", "directive", "parens", "brackets", "braces", "angles", "block", "group", "top"};
-  o->p = names[one(a)->kind]; o->n = strlen(o->p);
+  o->p = names[one(a)->kind]; o->n = strlen(o->p); o->own = 0;
 }
 static uint32_t hexval(const char **p, int max) { uint32_t v = 0; for (int i = 0; i < max; i++) { char c = **p; int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + d; ++*p; } return v; }
 void rt_ast_text(Str *o, const char *pos, Ast *a) {
   a = one(a); if (a->kind >= PARENS) ast_fail(pos, "only an atom has text");
-  if (a->kind != STR && a->kind != CHR) { o->p = a->text; o->n = a->n; return; }
+  if (a->kind != STR && a->kind != CHR) { o->p = a->text; o->n = a->n; o->own = 0; return; }
   char *b = malloc(a->n + 4), *w = b; if (!b) die_oom();
   for (const char *p = a->text + 1, *e = a->text + a->n - 1; p < e;) {
     if (*p != '\\') { *w++ = *p++; continue; }
@@ -404,7 +444,7 @@ void rt_ast_text(Str *o, const char *pos, Ast *a) {
     if (c == 'n') *w++ = '\n'; else if (c == 'r') *w++ = '\r'; else if (c == 't') *w++ = '\t'; else if (c == '0') *w++ = 0;
     else if (c == 'x') *w++ = hexval(&p, 2); else if (c == 'u') { p++; w += utf8(hexval(&p, 6), w); p++; } else *w++ = c;
   }
-  o->p = b; o->n = w - b;
+  o->p = o->own = b; o->n = w - b;
 }
 int64_t rt_ast_eq(Ast *a, Ast *b) {
   if (a->kind != b->kind || a->n != b->n) return 0;
@@ -454,18 +494,21 @@ int rt_macro_serve(void **fns) {
 // ---- C interop
 
 void rt_show_ptr(void *p) { char b[32]; put(b, p ? snprintf(b, sizeof b, "CPtr(%p)", p) : snprintf(b, sizeof b, "CPtr.null()")); }
-char *rt_c_str(const char *pos, Str *s) {
+typedef struct CText { struct CText *next; char s[]; } CText;
+char *rt_c_str(CText **pool, const char *pos, Str *s) {
   static const char m[] = "a string for C cannot contain \"\\0\"";
   if (memchr(s->p, 0, s->n)) rt_fail(pos, m, sizeof m - 1);
-  char *c = rt_alloc(s->n + 1); memcpy(c, s->p, s->n); c[s->n] = 0; return c;
+  CText *c = malloc(sizeof *c + s->n + 1); if (!c) die_oom();
+  memcpy(c->s, s->p, s->n); c->s[s->n] = 0; c->next = *pool; *pool = c; return c->s;
 }
+void rt_c_free(CText **pool) { for (CText *c = *pool; c;) { CText *n = c->next; free(c); c = n; } *pool = 0; }
 // `v` was cut down to `w` for a C parameter. With `signs`, a signed and an unsigned 64-bit type meet.
 void rt_fits(const char *pos, int64_t v, int64_t w, int64_t signs) {
   if (v == w && !(signs && v < 0)) return;
   char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "%lld does not fit in this C parameter", (long long)v));
 }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p)}; rt_str_copy(o, &s); }
-void rt_ffi_bytes(char *p, int64_t n, List *o) { Str s = {p, n}, c; rt_str_copy(&c, &s); o->p = c.p; o->n = o->cap = n; }
+void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup(o, &l, 1); }
 
 void rt_dump(void *p, int64_t n) { put(p, n); }
 void rt_dump_int(int64_t v) { put((char *)&v, 8); }

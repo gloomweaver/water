@@ -38,8 +38,6 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
   of the same module that computes.
 - C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water
   functions as callbacks, struct fields and global variables do not work.
-- `sink` copies instead of moving, and does not stop later use of the variable.
-- Memory outside an `arena` is not freed until the program ends.
 - Integer overflow wraps.
 - Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
 
@@ -49,6 +47,11 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
 - `?` copies an error out of any arena it leaves. Everything else in an arena must stay there.
 - `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
 - A function value cannot use a capability from the scope around it, because its type would hide that.
+- Memory outside an arena is freed when the variable or temporary that owns it goes away, or when its value is replaced.
+  Nothing is counted or scanned at run time. A program stopped by a failed assertion or another panic frees nothing.
+- Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
+  new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
+- If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
 - `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `str(a, b)` makes one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
@@ -58,7 +61,7 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
   addresses cannot be its result.
 - A C function takes the `cap Ffi` token first: `c.strlen(ffi, "abc")`. No handler can stand in for `Ffi`.
 - C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
-  `&` if C may write to it). `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
+  `&` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
 - C integers of up to 32 bits come back as `Int`. An argument that does not fit its parameter stops the program.
 
 ## Layout
@@ -70,5 +73,5 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
 ## Tests
 
 `cargo test` runs everything: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
-`tests/run` (programs and their output). `tests/syntax/check.py` checks the syntax suite independently of the compiler,
+`tests/run` (programs and their output). The programs also run with AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently of the compiler,
 and `tests/syntax/differential.py` compares the two on damaged input.

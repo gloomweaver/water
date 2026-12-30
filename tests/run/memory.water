@@ -1,0 +1,245 @@
+# Every way a value can be stored, moved, replaced or dropped. `cargo test` also runs this with a leak checker.
+struct Item:
+  name: Str
+  tags: [Str] = []
+
+struct Box:
+  item: Item
+  note: Str | None = None
+
+cap Log:
+  fn add(s: Str)
+  fn all() -> [Str]
+
+fn item(n: Int) -> Item:
+  Item(name: "item " + str(n), tags: [str(n), "t" + str(n)])
+
+fn eat(x: sink Item) -> Int:
+  x.tags.len()
+
+fn pass(x: sink Item) -> Item:
+  x
+
+fn keep(x: sink Str, out: inout [Str]):
+  &out.push(x)
+
+fn wide(x: sink Str | Int | None) -> Str:
+  match x:
+    s: Str -> s
+    n: Int -> str(n)
+    None -> "none"
+
+fn fail(n: Int) -> Item | ParseError:
+  let before = item(n)
+  if n > 1:
+    return ParseError(msg: "bad " + before.name)
+  before
+
+fn chain(n: Int) -> Int | ParseError:
+  let held = str("held", n)
+  let x = fail(n)?
+  let parts = [fail(0)?, fail(n)?, x]
+  parts.len() + held.len()
+
+fn loops() -> [Str]:
+  var out: [Str] = []
+  var i = 0
+  while true:
+    i += 1
+    let s = "round " + str(i)
+    if i == 2:
+      continue
+    let t = s + "!"
+    if i > 4:
+      break
+    for part in t.split(" "):
+      if part == "3!":
+        break
+      &out.push(part)
+  out
+
+fn early(n: Int) -> Str:
+  for x in [str(1), str(2), str(3)]:
+    let y = x + "y"
+    if x == str(n):
+      return y
+  "nothing"
+
+fn maybe_move(x: sink Item, take: Bool) -> Str:
+  if take:
+    return str("ate", eat(x))
+  x.name
+
+fn in_arena() -> Int:
+  var total = 0
+  arena a:
+    var names: [Str] = []
+    for i in 0..20:
+      &names.push(str("name", i, in: a), in: a)
+      &names.push(str("heap", i))
+    let it = pass(item(3), in: a)
+    total = names.len() + it.tags.len() + names.join(",", in: a).len()
+  total
+
+fn logged(log: cap Log, xs: [Item]) -> Int:
+  for x in xs:
+    log.add(x.name)
+  log.all().len()
+
+fn length(n: Int) -> [Str]:
+  [str("task", n), "x"]
+
+fn from_task() -> [Str]:
+  nursery:
+    let t = spawn length(3)
+    t.join()
+
+fn counter(start: Str) -> fn(Str) -> Str:
+  let more = [start, start + "+"]
+  fn(s: Str) -> Str:
+    more.join(s) + start
+
+fn soa() -> SoA<Item>:
+  var es = SoA<Item>.new()
+  for i in 0..10:
+    &es.push(item(i))
+  es[3] = item(33)
+  es[4].name = "four" + es[3].name
+  es[4].tags[0] += "?"
+  es
+
+fn main(io: cap Io):
+  # Moves.
+  let a = item(1)
+  let b = a
+  io.print(str(eat(a), b.name))
+  let c = pass(pass(b))
+  io.print(str(c))
+  var out: [Str] = []
+  let word = str("wo", "rd")
+  keep(word, &out)
+  keep("literal", &out)
+  let o = out[0]
+  keep(o, &out)
+  io.print(str(out, wide(str(1, 2)), wide(5), wide(None)))
+  var again = item(5)
+  io.print(str(eat(again)))
+  again = item(6)
+  io.print(maybe_move(again, true) + maybe_move(item(7), false))
+  if out.len() == 3:
+    let gone = item(8)
+    if eat(gone) == 2:
+      io.print("eaten")
+
+  # Replacing.
+  var bx = Box(item: c)
+  bx.note = str("note", 1)
+  bx.note = None
+  bx.note = "static"
+  bx.item.tags = ["new"]
+  bx.item = item(9)
+  bx.item.tags[1] = bx.item.name
+  bx.item.tags = [bx.item.tags[1], bx.item.tags[0]]
+  bx = Box(item: bx.item, note: bx.item.name)
+  io.print(str(bx))
+  var s = "ab"
+  s += s
+  s += s[1..3]
+  s = s + s
+  s = s[2..5]
+  s += ""
+  io.print(s)
+
+  # Parts of temporaries, and values from branches.
+  io.print(str(item(10).name, item(11).tags[1], item(12).tags.len(), [str(1), str(2)][0]))
+  let pick = if s.len() > 100:
+    item(13)
+  else if s.len() == 3:
+    c_or(&out)
+  else:
+    bx.item
+  let name = match fail(0):
+    x: Item -> x.name
+    e: ParseError -> e.msg
+  let whole = match fail(1):
+    x: Item -> x
+    _ -> bx.item
+  io.print(str(pick, name, whole.name, chain(1), chain(5)))
+  io.print(str(match str("a", "b"):
+    "a" -> "wrong"
+    "a b" if str(1) == "2" -> "wrong"
+    x: _ -> x + "!"
+  ))
+  io.print(str(loops(), early(2), early(9), in_arena()))
+
+  # Lists that change while something reads them.
+  var xs = [str(1), str(2), str(3)]
+  for x in xs:
+    xs = [x + "'"]
+    &xs.push(x)
+  io.print(str(xs))
+  let first = xs[0]
+  &xs.clear()
+  io.print(str(first, xs))
+  xs = "c,a,b".split(",").sort()
+  let last = &xs.pop()
+  let none = [str(1)].get(4)
+  match xs.get(0):
+    t: Str:
+      xs = []
+      io.print(str(t, last, none, xs))
+    None -> ()
+  var grid = [[str(1)], [str(2), str(3)]]
+  &grid[grid.len() - 1].push(grid_name([str(4)]))
+  let row = grid[1]
+  grid[1] = grid[0]
+  let popped = &grid.pop()
+  io.print(str(grid, row, popped))
+
+  # Handlers, function values, tasks and columns.
+  var seen: [Str] = []
+  with log: Log:
+    fn add(s: Str):
+      &seen.push(s + ".")
+      if seen.len() > 3:
+        seen = [s]
+    fn all() -> [Str]:
+      seen
+  io.print(str(logged(log, [item(20), item(21), item(22), item(23), item(24)])))
+  for q in seen:
+    log.add(q)
+    log.add(q + q)
+    log.add(seen[0])
+  io.print(str(seen))
+  let f = counter(str("s", 1))
+  var fs = [f, counter("lit"), f]
+  fs[0] = fs[1]
+  io.print(str(fs[0]("-"), fs[2]("/"), counter("t")(" ")))
+  nursery:
+    let t = spawn length(1)
+    let _ = spawn length(2)
+    let u = spawn call(f, item(30), str("x", 1))
+    io.print(str(t.join(), t.join()[0], u.join()))
+  let kept = from_task()
+  let es = soa()
+  var fs2 = es
+  fs2[0] = fs2[4]
+  io.print(str(kept, es[4], fs2[0].name, es[0].name))
+  for e in es:
+    if e.name == "item 5":
+      io.print(str(e))
+  let _ = item(40)
+  item(41)
+  io.print(str(comptime(["a", "b"]).len()))
+
+fn c_or(out: inout [Str]) -> Item:
+  &out.push("c")
+  Item(name: out.join(" "), tags: out)
+
+fn grid_name(xs: [Str]) -> Str:
+  xs[0] + xs[0]
+
+fn call(f: fn(Str) -> Str, x: sink Item, y: Str) -> Str | ParseError:
+  if y.len() > 100:
+    return ParseError(msg: y)
+  f(x.name) + y

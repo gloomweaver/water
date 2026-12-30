@@ -273,11 +273,11 @@ fn nursery_result() -> Task<Int>:
   nursery:
     spawn g()
 --- error E105 5:4
-=== borrowed closure cannot be returned
+=== closure over a parameter can be returned
 fn f(s: Str) -> fn() -> Str:
   fn() -> Str:
     s
---- error E103 2:3
+--- ok
 === closure over a number can be returned
 fn f(n: Int) -> fn() -> Int:
   fn() -> Int:
@@ -355,3 +355,162 @@ macro m():
 fn f():
   m()
 --- error E090 5:3
+=== use after a move
+fn eat(x: sink Str):
+  ()
+fn f():
+  let s = str(1)
+  eat(s)
+  dbg(s)
+--- error E107 6:7
+=== capture after a move
+fn eat(x: sink Str):
+  ()
+fn f():
+  let s = str(1)
+  eat(s)
+  let g = fn() -> Int:
+    s.len()
+--- error E107 7:5
+=== move in one branch
+fn eat(x: sink Str):
+  ()
+fn f(c: Bool):
+  let s = str(1)
+  if c:
+    eat(s)
+  dbg(s)
+--- error E107 7:7
+=== move in a branch that leaves
+fn eat(x: sink Str):
+  ()
+fn f(c: Bool):
+  let s = str(1)
+  if c:
+    eat(s)
+    return
+  dbg(s)
+--- ok
+=== move in a loop
+fn eat(x: sink Str):
+  ()
+fn f():
+  let s = str(1)
+  for i in 0..3:
+    eat(s)
+--- error E107 6:9
+=== move before continue
+fn eat(x: sink Str):
+  ()
+fn f(c: Bool):
+  let s = str(1)
+  while true:
+    if c:
+      eat(s)
+      continue
+    break
+--- error E107 7:11
+=== move before break
+fn eat(x: sink Str):
+  ()
+fn f():
+  let s = str(1)
+  while true:
+    eat(s)
+    break
+--- ok
+=== move before break, then use
+fn eat(x: sink Str):
+  ()
+fn f():
+  let s = str(1)
+  while true:
+    eat(s)
+    break
+  dbg(s)
+--- error E107 8:7
+=== loop variable moved each round
+fn eat(x: sink Str):
+  ()
+fn f():
+  for s in ["a", "b"]:
+    eat(s)
+--- ok
+=== new value after a move
+fn eat(x: sink Str):
+  ()
+fn f():
+  var s = str(1)
+  while true:
+    eat(s)
+    s = str(2)
+  dbg(s)
+--- ok
+=== move and use in one expression
+fn eat(x: sink Str) -> Int:
+  1
+fn f():
+  let s = str(1)
+  dbg(eat(s) + s.len())
+--- error E106 5:11
+=== numbers are not used up
+fn eat(x: sink Int):
+  ()
+fn f():
+  let n = 1
+  eat(n)
+  dbg(n)
+--- ok
+=== parameters and fields are copied into sink
+struct S:
+  a: Str
+fn eat(x: sink Str):
+  ()
+fn f(p: Str, q: inout Str, s: sink S):
+  eat(p)
+  eat(q)
+  eat(s.a)
+  dbg(str(p, q, s))
+--- ok
+=== sink self
+struct S:
+  a: Str
+  fn done(self: sink Self) -> Str:
+    self.a
+fn f():
+  let s = S(a: "x")
+  let a = s.done()
+  dbg(s)
+--- error E107 8:7
+=== change of a variable inside an argument's block
+fn g(a: Str, b: Int):
+  ()
+fn f():
+  var x = str(1)
+  g(x, if x.len() > 0:
+    x = ""
+    1
+  )
+--- error E106 5:5
+=== handler and call share a changing variable
+cap Log:
+  fn add(s: Str)
+fn g(x: inout [Str], log: cap Log):
+  log.add(x[0])
+fn f():
+  var xs = ["a"]
+  with log: Log:
+    fn add(s: Str):
+      xs = []
+  g(&xs, log)
+--- error E106 10:6
+=== arena value returned from a handler is copied
+cap Name:
+  fn get() -> Str
+fn f() -> Int:
+  arena a:
+    with n: Name:
+      fn get() -> Str:
+        str(1, in: a)
+    n.get().len()
+--- ok
