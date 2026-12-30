@@ -65,7 +65,7 @@ impl T {
     pub fn caps(&self) -> &[T] { match self { T::Cap(..) => std::slice::from_ref(self), T::Caps(_, ts) => ts, _ => &[] } }
     pub fn is_cap(&self) -> bool { matches!(self, T::Cap(..) | T::Caps(..)) }
     /// How a bundle's member is reached: the capability's name in lower case.
-    pub fn cap_name(&self) -> String { match self { T::Cap(n, _) => short(n).to_lowercase(), _ => String::new() } }
+    pub fn cap_name(&self) -> String { match self { T::Cap(n, _) => snake(short(n)), _ => String::new() } }
     pub fn is_none(&self) -> bool { matches!(self, T::Struct(n, _) if &**n == "::None") }
     pub fn members(&self) -> Vec<T> { match self { T::Union(ts) => ts.clone(), t => vec![t.clone()] } }
     pub fn union(ts: impl IntoIterator<Item = T>) -> T {
@@ -80,3 +80,17 @@ impl T {
     pub fn int(&self) -> bool { matches!(self, T::Int(..)) }
 }
 impl std::fmt::Display for T { fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.write(false)) } }
+
+/// `HttpClient` and `HTTPClient` become `http_client`. A word starts at an upper-case letter that follows a lower-case letter
+/// or a digit, or that ends a row of upper-case letters because a lower-case letter follows it.
+fn snake(s: &str) -> String {
+    let c: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    for i in 0..c.len() {
+        let starts = i > 0 && c[i].is_uppercase()
+            && (c[i - 1].is_lowercase() || c[i - 1].is_numeric() || c[i - 1].is_uppercase() && c.get(i + 1).is_some_and(|n| n.is_lowercase()));
+        if starts { out.push('_'); }
+        out.extend(c[i].to_lowercase());
+    }
+    out
+}

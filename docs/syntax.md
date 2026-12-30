@@ -318,7 +318,15 @@ fn send_event(url: Str, event: Str, svc: cap Service) -> () | NetErr:
 ```
 
 * **Meaning:** A bundle is a compile-time alias for the set of its members. It has no operations and no handler of its own. Bundles with the same members are the same type, whatever their names and order.
-* **Members:** A member is reached by its capability's name in lower case, without the module: `svc.clock.now()`. `HttpClient` becomes `svc.httpclient`. Two members whose names would be equal are an error in the declaration. `[choice]`
+* **Members:** A member is reached by its capability's name in snake case, without the module: `svc.clock.now()`, and `svc.http_client` for `HttpClient`. Two members whose names would be equal, such as `HttpClient` and `HTTPClient`, are an error in the declaration.
+* **Snake case:** All letters become lower case. An `_` goes before an upper-case letter that follows a lower-case letter or a digit, and before the last letter of a row of upper-case letters if a lower-case letter comes next. A digit never starts a word. `[choice]`
+
+| Capability | Member | Capability | Member |
+| --- | --- | --- | --- |
+| `HttpClient` | `http_client` | `Http2` | `http2` |
+| `HTTPServer` | `http_server` | `Http2Client` | `http2_client` |
+| `UserDB` | `user_db` | `S3Store` | `s3_store` |
+
 * **Composition:** A member may be another bundle, whose members then belong to this one directly (`svc.clock`, never `svc.infra.clock`). A bundle that contains itself, or that gets the same capability twice, is an error.
 * **Slicing:** Where `cap Clock` or a smaller bundle is expected, a bundle that has those members can be passed.
 * **Representation:** A bundle is a list of capability pointers on the stack. It follows the escape rules of a single capability and never uses the heap.
@@ -631,7 +639,7 @@ Grammar test tree notation:
 8. Match arms use `pattern -> expr` or a block, and bare names are always type tests.
 9. Property tests use `test "name" (xs: [Int]):`.
 10. Scoped capabilities (`cap` + `with`) are parameters, never ambient dynamic scope, so every signature shows its effects. A call may leave out trailing capabilities, which are then found by lexical scope (2.7). Call sites therefore do not always show them.
-11. Bundle members are named by the capability's name in lower case (`HttpClient` is `svc.httpclient`).
+11. Bundle members are named by the capability's name in snake case (`HttpClient` is `svc.http_client`).
 12. When a capability is threaded into a bundle parameter, an inner handler replaces that one member of an outer bundle.
 13. `try_send` leaves the variable with the caller; `send` takes it.
 
