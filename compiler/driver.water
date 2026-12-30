@@ -1,0 +1,614 @@
+# Loads modules, runs macros and `comptime` code, and turns IR into a program with a backend and the C compiler.
+import std.path
+import reader
+import ast
+import parser
+import prog
+import types
+import emit
+import gen
+import cimport
+import ir
+import files
+import text
+
+type Pos = reader.Pos
+type Error = reader.Error
+type Node = reader.Node
+type Prog = prog.Prog
+type Macros = Map<Str, parser.Macro>
+
+# What the compiler does outside itself
+cap System = Fs + Files + Env + Process + Random + Clock
+
+struct Source:
+  path: Str
+  text: Str
+struct Expanded:
+  mark: Int
+  call: Pos
+  name: Str
+  m: parser.Macro
+# A program that computes something for the compiler, and what it has written so far of its next answer
+struct Running:
+  child: Child
+  got: Str = ""
+# What macro calls change
+struct Host:
+  marks: Int = 0
+  log: [Expanded] = []
+  running: Map<Str, Running> = Map<Str, Running>()
+struct Loader:
+  flags: [Str]
+  limit: Int  # nanoseconds for one macro call or one `comptime` value
+  root: Str = ""
+  p: Prog = Prog()
+  sources: [Source] = []
+  macros: [Macros] = []  # those that each module defines
+  done: Map<Str, Int> = Map<Str, Int>()
+  loading: [Str] = []
+  host: Host = Host()
+
+  # `path:line:col: error[code]: message`, with the source line
+  fn show(self, e: Error) -> Str:
+    let lines = self.sources[e.pos.file].text.lines()
+    let line = lines.get(e.pos.line - 1).value_or("")
+    var note = ""
+    # Code from a macro carries the position of the macro call.
+    for x in self.host.log:
+      if x.call == e.pos:
+        note = "\n" + place(self.p, x.m.pos) + ": note: macro `" + x.name + "` is defined here"
+    place(self.p, e.pos) + ": error[" + e.code + "]: " + e.msg + "\n  " + line + "\n  " + " ".repeat(max(e.pos.col - 1, 0)) + "^" + note
+
+fn place(p: Prog, pos: Pos) -> Str:
+  emit.place_of(p, pos)
+fn fail(code: Str, pos: Pos, msg: Str) -> Error:
+  reader.fail(code, pos, msg)
+fn bug(name: Str, why: Str) -> IoError:
+  IoError(msg: f("{name} failed. This is a bug in the Water compiler.\n{why}"))
+
+# ------------------------------------------------------------- modules
+
+# The folder of a file, with a slash at its end, or nothing
+fn folder(p: Str) -> Str:
+  p[0..path.last(p)]
+
+# Reads `main` and everything it imports. The prelude is first and the main module is last.
+fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
+  module(&l, "", "std/prelude.water", files.library("").expect("the prelude"))?
+  l.root = folder(main)
+  match sys.fs.read(main):
+    s: Str -> module(&l, "main", main, s)?
+    e: IoError:
+      add_source(&l, main, "")
+      return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
+  ()
+fn add_source(l: inout Loader, path: Str, s: Str) -> Int:
+  &l.sources.push(Source(path: path, text: s))
+  &l.p.files.push(path)
+  l.sources.len() - 1
+
+fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int | Error:
+  let top = reader.read(s, add_source(&l, path, s))?
+  # Imports come first, because macros from other modules decide how the rest parses.
+  let imports = top.kids.filter(fn(g: Node) -> Bool:
+    not g.kids.is_empty() and (g.kids[0].text == "import" or g.kids[0].text == "#import")
+  )
+  var m = prog.Module(name: name)
+  var macros = Macros()
+  for it in parser.parse_plain(Node(kind: reader.TOP, pos: top.pos, kids: imports))?:
+    match it.kind:
+      i: ast.Import -> add_import(&l, i, path, &m, &macros)?
+      _ -> ()
+  let me = l.p.mods.len()
+  let own = parser.collect_macros(top, me)
+  for e in own.entries:
+    &macros.set(e.key, e.value)
+  let items = expand(&l, top, m, macros)?
+  for it in items:
+    add_item(&l.p, &m, it)?
+  &l.p.mods.push(m)
+  &l.macros.push(own)
+  me
+
+fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
+  var k = 0
+  var name = i.path
+  if i.c:
+    let header = i.path[1..i.path.len() - 1]
+    k = c_import(&l, header, folder(path), i.pos)?
+    name = path_stem(header)
+  else:
+    k = import_module(&l, i.path, i.pos)?
+    let parts = i.path.split(".")
+    name = parts[parts.len() - 1]
+  for e in l.macros[k].entries:
+    if macros.has(e.key) and macros[e.key].module != k:
+      return fail("E122", i.pos, f("macro `{e.key}` comes from two imported modules"))
+    &macros.set(e.key, e.value)
+  match i.alias:
+    n: ast.Name:
+      name = n.s
+    None -> ()
+  if m.imports.has(name) and m.imports[name] != k:
+    return fail("E122", i.pos, f("two modules are imported as `{name}`"))
+  &m.imports.set(name, k)
+  ()
+fn path_stem(p: Str) -> Str:
+  path.stem(p)
+
+fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -> Int | Error:
+  let key = f("#{dir} {header}")
+  if l.done.has(key):
+    return l.done[key]
+  let k = l.p.mods.len()
+  let home = f("#{header}#") + str(k)
+  let flags = l.flags
+  let decls = match cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.process):
+    ds: Map<Str, prog.Decl> -> ds
+    e: IoError:
+      return fail("E123", pos, e.msg)
+  &l.p.mods.push(prog.Module(name: home, decls: decls))
+  &l.macros.push(Macros())
+  &l.done.set(key, k)
+  k
+
+fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int | Error:
+  match name:
+    # Their contents are in the prelude.
+    "std.core" | "std.fs" | "std.sync" | "std.net" | "std.test":
+      return 0
+    _ -> ()
+  if l.done.has(name):
+    return l.done[name]
+  var file = name.replace(".", "/") + ".water"
+  var source = ""
+  match files.library(name):
+    s: Str:
+      source = s
+    None:
+      if name.starts_with("std."):
+        return fail("E199", pos, f("`{name}` is not written yet"))
+      if l.loading.contains(name):
+        return fail("E123", pos, f("`{name}` imports itself, directly or through another module"))
+      file = path.join(l.root, file)
+      match sys.fs.read(file):
+        s: Str:
+          source = s
+        e: IoError:
+          return fail("E123", pos, f("cannot read module `{name}` from {e.msg}"))
+  &l.loading.push(name)
+  let k = module(&l, name, file, source)?
+  &l.loading.pop()
+  &l.done.set(name, k)
+  k
+
+# Adds one declaration to a module.
+fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
+  match it.kind:
+    ast.Import -> ()
+    t: ast.Test -> &m.tests.push(t)
+    c: ast.MacroUse:
+      return fail("E091", c.call.pos, "no such macro")
+    x: ast.MacroDecl:
+      let tree = ast.Ty(kind: ast.Path(pos: x.name.pos, name: "Ast", args: [], mark: 0))
+      let params = x.params.map(fn(n: ast.Name) -> ast.Param:
+        ast.Param(name: n, ty: tree)
+      )
+      let key = "macro!" + x.name.s
+      if m.decls.has(key):
+        return fail("E122", x.name.pos, f("macro `{x.name.s}` is declared twice"))
+      &p.funs.push(ast.Fun(name: x.name, params: params, ret: tree, body: x.body))
+      &m.decls.set(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
+    x: ast.Fun:
+      &p.funs.push(x)
+      return declare(&m, x.name, prog.FUN, p.funs.len() - 1)
+    c: ast.CapDecl:
+      &p.caps.push(prog.Cap(generics: c.generics.map(spelling), funs: c.funs))
+      return declare(&m, c.name, prog.CAP, p.caps.len() - 1)
+    b: ast.Bundle:
+      &p.bundles.push(b.members)
+      return declare(&m, b.name, prog.BUNDLE, p.bundles.len() - 1)
+    a: ast.Alias:
+      &p.aliases.push(a)
+      return declare(&m, a.name, prog.ALIAS, p.aliases.len() - 1)
+    c: ast.Const:
+      &p.consts.push(c)
+      return declare(&m, c.name, prog.CONST, p.consts.len() - 1)
+    s: ast.StructDecl:
+      var fields: [ast.Field] = []
+      var funs = Map<Str, Int>()
+      for x in s.members:
+        match x:
+          y: ast.Field:
+            for z in fields:
+              if z.name.s == y.name.s:
+                return fail("E122", y.name.pos, f("field `{y.name.s}` is declared twice"))
+            &fields.push(y)
+          y: ast.Fun:
+            if funs.has(y.name.s):
+              return fail("E122", y.name.pos, f("function `{y.name.s}` is declared twice"))
+            &p.funs.push(y)
+            &funs.set(y.name.s, p.funs.len() - 1)
+      &p.structs.push(prog.Struct(generics: s.generics.map(spelling), fields: fields, funs: funs))
+      return declare(&m, s.name, prog.STRUCT, p.structs.len() - 1)
+  ()
+fn spelling(n: ast.Name) -> Str:
+  n.s
+fn is_built_in(n: Str) -> Bool:
+  match n:
+    "print" | "dbg" | "str" | "fields_of" | "assert" | "panic" | "SoA" | "Chan" | "Array" | "Simd" | "Mask" | "Self" -> true
+    _ -> types.prim(n) >= 0
+fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
+  if is_built_in(n.s):
+    return fail("E122", n.pos, f("`{n.s}` is built in"))
+  # A name that a macro introduced is visible only to code from the same expansion.
+  let key = prog.marked(n.s, n.mark)
+  if m.decls.has(key):
+    return fail("E122", n.pos, f("`{n.s}` is declared twice"))
+  &m.decls.set(key, prog.Decl(kind: kind, at: at))
+  ()
+
+# ------------------------------------------------------------- macros
+
+# Parses a module. Each macro that runs code becomes a program that stays alive to answer calls.
+fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap System) -> [ast.Item] | Error:
+  # The handler has these to itself while it is there.
+  var host = replace(&l.host, Host())
+  var p = replace(&l.p, Prog())
+  let items = expand_with(&host, &p, top, me, macros, l.limit)
+  l.host = host
+  l.p = p
+  items
+fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, sys: cap System) -> [ast.Item] | Error:
+  with out: parser.Expansion:
+    fn mark() -> Int:
+      host.marks += 1
+      host.marks
+    fn note(mark: Int, call: Pos, name: Str, m: parser.Macro):
+      note_call(&host, &p, mark, call, name, m)
+    fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int) -> Node | Error:
+      # A call that uses capabilities cannot also change what this handler changes, so it gets them as its own variables.
+      var h = Host()
+      h = replace(&host, h)
+      var q = Prog()
+      q = replace(&p, q)
+      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark)
+      host = h
+      p = q
+      out
+  parser.parse(top, macros, true)
+fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m: parser.Macro):
+  &host.log.push(Expanded(mark: mark, call: call, name: name, m: m))
+  &p.marks.set(mark, m.module)
+
+fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, sys: cap System) -> Node | Error:
+  # A module is parsed once, so its macros keep their meaning for the whole compilation.
+  let key = str(m.module) + " " + call.text
+  if not host.running.has(key):
+    let r = start_macro(&host, &p, top, me, macros, call, m)?
+    &host.running.set(key, r)
+  var b: [U8] = []
+  for x in [0, mark, call.mark, call.pos.file, call.pos.line, call.pos.col, args.len()]:
+    emit.put_int(&b, x, 4)
+  for a in args:
+    var hole = -1
+    gen.encode(a, &hole, &b)
+  var r = (&host.running.remove(key)).expect("the macro")
+  let got = ask(&r, b.text(), limit)
+  match got:
+    s: Str:
+      match answer(s):
+        s: Str:
+          &host.running.set(key, r)
+          var at = 0
+          return decode(s, &at)
+        e: Error:
+          sys.process.stop(r.child)
+          return e
+    e: IoError:
+      sys.process.stop(r.child)
+      return fail("E094", call.pos, f("macro `{call.text}` {e.msg}"))
+
+fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro, sys: cap System) -> Running | Error:
+  let before = sizes(p)
+  var skipped = Map<Str, Error>()
+  if m.module == p.mods.len():
+    # The macro's own module is not parsed yet. Items that need a compiled macro themselves are left out.
+    var mine = me
+    for g in top.kids:
+      match add_group(&host, &p, &mine, Node(kind: reader.TOP, pos: top.pos, kids: [g]), macros):
+        () -> ()
+        e: Error:
+          if g.kids.len() > 1:
+            &skipped.set(g.kids[1].text, e)
+    if skipped.has(call.text):
+      return skipped[call.text]
+    &p.mods.push(mine)
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
+  let made = gen.macro_program(&g, p, m.module, call.text)
+  truncate(&p, before)
+  match made:
+    o: gen.Output:
+      match start(o.ir):
+        r: Running -> r
+        e: IoError -> fail("E094", call.pos, e.msg)
+    e: Error:
+      # An unknown name may be one of the items left out above.
+      let words = e.msg.split("`")
+      if e.code == "E101" and words.len() > 1 and skipped.has(words[1]):
+        return skipped[words[1]]
+      e
+fn add_group(host: inout Host, p: inout Prog, m: inout prog.Module, top: Node, macros: Macros) -> () | Error:
+  for it in parse_group(&host, &p, top, macros)?:
+    add_item(&p, &m, it)?
+  ()
+fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [ast.Item] | Error:
+  with out: parser.Expansion:
+    fn mark() -> Int:
+      host.marks += 1
+      host.marks
+    fn note(mark: Int, call: Pos, name: Str, m: parser.Macro):
+      note_call(&host, &p, mark, call, name, m)
+    fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int) -> Node | Error:
+      fail("E093", call.pos, f("code that macros run cannot use `{call.text}`, because that macro runs code itself"))
+  parser.parse(top, macros, true)
+
+# How much is in each table, so that a module can be taken out again
+fn sizes(p: Prog) -> [Int]:
+  [p.mods.len(), p.funs.len(), p.c_funs.len(), p.structs.len(), p.caps.len(), p.bundles.len(), p.aliases.len(), p.consts.len()]
+fn truncate(p: inout Prog, n: [Int]):
+  emit.cut(&p.mods, n[0])
+  emit.cut(&p.funs, n[1])
+  emit.cut(&p.c_funs, n[2])
+  emit.cut(&p.structs, n[3])
+  emit.cut(&p.caps, n[4])
+  emit.cut(&p.bundles, n[5])
+  emit.cut(&p.aliases, n[6])
+  emit.cut(&p.consts, n[7])
+
+# ------------------------------------------------------------- programs that run while the compiler works
+
+fn exists(path: Str, files: cap Files) -> Bool:
+  files.info(path).has_value()
+
+# Builds a compile-time program, or finds it in the cache, and starts it.
+fn start(code: Str, sys: cap System) -> Running | IoError:
+  let dir = cache()?
+  let exe = path.join(dir, "ct-" + fnv(code) + "-" + fnv(files.RUNTIME))
+  if not exists(exe):
+    prune(dir)
+    let tmp = path.join(dir, "ct-new-" + unique())
+    # `comptime` code cannot call C, but the rest of the program may mention C libraries.
+    let lazy = reader.either(sys.env.platform().starts_with("macos"), "-Wl,-undefined,dynamic_lookup", "-Wl,--unresolved-symbols=ignore-all")
+    build(code, tmp, [lazy], quick())?
+    sys.files.rename(tmp, exe)?
+  Running(child: sys.process.start([exe])?)
+
+# Sends a message, unless it is empty, and waits for an answer.
+fn ask(r: inout Running, message: Str, limit: Int, sys: cap System) -> Str | IoError:
+  if message != "":
+    var size: [U8] = []
+    emit.put_int(&size, message.len(), 4)
+    # It may have crashed. Then there is no answer either.
+    let sent = sys.process.send(r.child, size.text() + message)
+  let end = sys.clock.now() + limit
+  while r.got.len() < 4 or r.got.len() < 4 + number_at(r.got, 0):
+    match sys.process.receive(r.child, 1 << 20, max(end - sys.clock.now(), 0)):
+      s: Str if s != "":
+        r.got += s
+      Str | IoError:
+        return IoError(msg: "crashed, perhaps because it recursed too deeply")
+      None:
+        let n = limit / 1000000000
+        let s = reader.either(n == 1, "", "s")
+        return IoError(msg: "did not finish within " + str(n) + f(" second{s}; `--macro-timeout=SECONDS` changes the limit"))
+  let n = 4 + number_at(r.got, 0)
+  let out = r.got[4..n]
+  r.got = r.got[n..r.got.len()]
+  out
+fn number_at(s: Str, at: Int) -> Int:
+  var n = 0
+  for i in 0..4:
+    n = n | Int(s[at + i]) << i * 8
+  n
+# The payload, or where and why the program stopped
+fn answer(s: Str) -> Str | Error:
+  if number_at(s, 0) == 0:
+    return s[4..s.len()]
+  fail("E094", Pos(file: number_at(s, 4), line: number_at(s, 8), col: number_at(s, 12)), s[16..s.len()])
+fn decode(s: Str, at: inout Int) -> Node:
+  let kind = number_at(s, at)
+  let pos = Pos(file: number_at(s, at + 4), line: number_at(s, at + 8), col: number_at(s, at + 12))
+  let n = number_at(s, at + 20)
+  var out = Node(kind: kind, pos: pos, mark: number_at(s, at + 16))
+  at += 24
+  if out.is_atom():
+    out.text = s[at..at + n]
+    at += n
+  else:
+    for i in 0..n:
+      &out.kids.push(decode(s, &at))
+  out
+
+# ------------------------------------------------------------- compiling
+
+# The program's IR, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
+fn compile(main: Str, entry: Int, release: Bool, flags: [Str], limit: Int, sys: cap System) -> Str | IoError:
+  var l = Loader(flags: flags, limit: limit)
+  let code = generate(&l, main, entry, release)
+  for r in l.host.running.values():
+    sys.process.stop(r.child)
+  match code:
+    s: Str -> s
+    e: Error -> IoError(msg: l.show(e))
+
+fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, sys: cap System) -> Str | Error:
+  load(&l, main)?
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
+  let first = gen.program(&g, l.p, entry)?
+  if first.sites.is_empty():
+    return first.ir
+  # Run the `comptime` code, then compile again with its results as data.
+  var results = Map<Str, emit.Result>()
+  let where = first.sites[0].pos
+  var r = match start(first.ir):
+    r: Running -> r
+    e: IoError:
+      return fail("E130", where, e.msg)
+  let failed = compute(&r, first.sites, l.limit, &results)
+  sys.process.stop(r.child)
+  failed?
+  var ts = replace(&g.ts, types.Types())
+  &ts.restart()
+  var again = emit.new(ts, results, release)
+  gen.program(&again, l.p, entry)?.ir
+fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
+  for s in sites:
+    match ask(&r, "", limit):
+      b: Str:
+        match answer(b):
+          b: Str -> &results.set(s.key, emit.Result(ty: s.ty, bytes: b))
+          e: Error:
+            return fail("E130", s.pos, e.msg)
+      e: IoError:
+        return fail("E130", s.pos, "this code " + e.msg)
+  ()
+
+# ------------------------------------------------------------- tools
+
+# FNV-1a, in hexadecimal digits
+fn fnv(s: Str) -> Str:
+  var h: U64 = 0xcbf29ce484222325
+  for i in 0..s.len():
+    h = (h ^ U64(s[i])) * 0x100000001b3
+  hex(h)
+fn hex(n: U64) -> Str:
+  let digits = "0123456789abcdef"
+  var out = ""
+  var at = 60
+  while at >= 0:
+    let d = Int(n >> U64(at) & 15)
+    if out != "" or d > 0 or at == 0:
+      out += digits[d..d + 1]
+    at -= 4
+  out
+# A name that no other compiler uses
+fn unique(random: cap Random) -> Str:
+  hex(random.bits())
+
+# Where the compiler keeps programs that it runs. Nobody else may write there.
+fn cache(sys: cap System) -> Str | IoError:
+  var base = ""
+  match sys.env.get("XDG_CACHE_HOME"):
+    d: Str:
+      base = d
+    None:
+      match sys.env.get("HOME"):
+        h: Str:
+          base = path.join(h, ".cache")
+        None:
+          return IoError(msg: "set HOME or XDG_CACHE_HOME; the compiler runs programs from its cache, so it does not use a shared folder")
+  let dir = path.join(base, "water")
+  path.make_dirs(dir, sys.files)?
+  dir
+# Deletes what is more than a week old.
+fn prune(dir: Str, sys: cap System):
+  let week = 7 * 86400 * 1000000000
+  let now = sys.clock.now()
+  for name in sys.files.list(dir).value_or([]):
+    if name.starts_with("ct-") or name.starts_with("run-"):
+      let file = path.join(dir, name)
+      match sys.files.info(file):
+        i: FileInfo:
+          if now - i.modified > week:
+            # Another compiler may have been quicker.
+            let gone = sys.files.remove(file)
+        IoError -> ()
+
+fn tool(command: [Str], process: cap Process) -> () | IoError:
+  let out = match process.capture(command, ""):
+    o: Output -> o
+    e: IoError:
+      return IoError(msg: "cannot run " + e.msg)
+  if out.code != 0:
+    return bug(command[0], out.err)
+  ()
+
+# What turns the IR into machine code. Programs behave the same with each of them.
+const QBE = 0
+const CRANELIFT = 1
+# -1 if there is no such backend
+fn backend(name: Str) -> Int:
+  match name:
+    "qbe" -> QBE
+    "cranelift" -> CRANELIFT
+    _ -> -1
+# The Cranelift backend is a program of its own, next to the compiler. Without it, QBE does the work.
+fn helper(env: cap Env) -> Str:
+  match env.get("WATER_CRANELIFT"):
+    p: Str:
+      return p
+    None -> ()
+  folder(env.program().value_or("")) + "water-cranelift"
+# The backend for programs that run while the compiler works
+fn quick(sys: cap System) -> Int:
+  let named = backend(sys.env.get("WATER_BACKEND").value_or(""))
+  if named >= 0:
+    return named
+  reader.either(exists(helper(sys.env), sys.files), CRANELIFT, QBE)
+
+# `flags` go to the linker.
+fn build(code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:
+  if sys.env.get("WATER_VERIFY").has_value():
+    ir.verify(code)?
+  let dir = path.join(cache()?, "build-" + unique())
+  sys.files.make_dir(dir)?
+  let done = build_in(dir, code, exe, flags, backend)
+  if not sys.env.get("WATER_KEEP").has_value():
+    for name in sys.files.list(dir)?:
+      sys.files.remove(path.join(dir, name))?
+    sys.files.remove(dir)?
+  done
+fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:
+  let cc = sys.env.get("CC").value_or("cc")
+  # The runtime is compiled again only when it changes.
+  let rt = object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"])?
+  var parts: [Str] = []
+  # Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
+  let c = ir.c_part(code)
+  if c != "":
+    &parts.push(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"])?)
+  let source = path.join(dir, "out.ir")
+  var made = path.join(dir, "out.o")
+  if backend == QBE:
+    made = path.join(dir, "out.s")
+    sys.fs.write(source, ir.qbe(code, sys.env.platform()))?
+    tool(["qbe", "-o", made, source])?
+  else:
+    sys.fs.write(source, code)?
+    tool([helper(), source, made])?
+  var command = [cc, "-o", exe, made]
+  for x in parts:
+    &command.push(x)
+  &command.push(rt)
+  for x in flags:
+    &command.push(x)
+  &command.push("-lpthread")
+  &command.push("-lm")
+  tool(command)
+# Compiles C, or finds the result in the cache.
+fn object(dir: Str, name: Str, c: Str, options: [Str], sys: cap System) -> Str | IoError:
+  let out = path.join(cache()?, name + ".o")
+  if not exists(out):
+    let source = path.join(dir, name + ".c")
+    let made = path.join(dir, name + ".o")
+    sys.fs.write(source, c)?
+    var command = [sys.env.get("CC").value_or("cc")]
+    for x in options:
+      &command.push(x)
+    for x in ["-c", "-o", made, source]:
+      &command.push(x)
+    tool(command)?
+    sys.files.rename(made, out)?
+  out

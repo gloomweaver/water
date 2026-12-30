@@ -24,6 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
+#include <mach-o/dyld.h>
 #include <sys/random.h>
 #endif
 
@@ -362,6 +363,30 @@ void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 100000
 static int g_argc; static char **g_argv;
 int64_t rt_env_argc(void) { return g_argc; }
 void rt_env_arg(Str *o, int64_t i) { Str s = {g_argv[i], strlen(g_argv[i]), 0}; rt_str_copy(o, &s); }
+void rt_env_program(Str *o) {
+  char *p = 0;
+#ifdef __APPLE__
+  uint32_t n = 0; _NSGetExecutablePath(0, &n); char *raw = malloc(n + 1); if (!raw) die_oom();
+  if (!_NSGetExecutablePath(raw, &n)) p = realpath(raw, 0);
+  free(raw);
+#else
+  p = realpath("/proc/self/exe", 0);
+#endif
+  Str s = {p ? p : "", p ? strlen(p) : 0, 0}; rt_str_copy(o, &s); free(p);
+}
+void rt_env_platform(Str *o) {
+#ifdef __APPLE__
+#define OS "macos-"
+#else
+#define OS "linux-"
+#endif
+#ifdef __x86_64__
+  static char p[] = OS "x86_64";
+#else
+  static char p[] = OS "aarch64";
+#endif
+  Str s = {p, sizeof p - 1, 0}; rt_str_copy(o, &s);
+}
 int64_t rt_env_has(Str *k) { char *c = cstr(k); int64_t r = getenv(c) != 0; free(c); return r; }
 void rt_env_get(Str *o, Str *k) { char *c = cstr(k), *v = getenv(c); free(c); Str s = {v ? v : "", v ? strlen(v) : 0, 0}; rt_str_copy(o, &s); }
 double rt_parse_f64(Str *s) { char *c = cstr(s), *e; double d = strtod(c, &e); last_errno = (*e || e == c) ? EINVAL : 0; free(c); return d; }
@@ -710,11 +735,15 @@ static ssize_t write_quiet(int fd, const char *p, size_t n) {
 }
 extern char **environ;
 // `words` has a zero after each word.
-int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *out, Str *err) {
-  last_errno = 0; last_msg = 0; fflush(stdout);
+static char **words_argv(Str *words, int64_t count) {
   char **argv = calloc(count + 1, sizeof *argv); if (!argv) die_oom();
   char *w = words->p;
   for (int64_t i = 0; i < count; i++) { argv[i] = w; w += strlen(w) + 1; }
+  return argv;
+}
+int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *out, Str *err) {
+  last_errno = 0; last_msg = 0; fflush(stdout);
+  char **argv = words_argv(words, count);
   int fds[3][2] = {{-1, -1}, {-1, -1}, {-1, -1}}; pid_t pid = 0;
   posix_spawn_file_actions_t a; posix_spawn_file_actions_init(&a);
   if (capture) for (int i = 0; i < 3; i++) {
@@ -747,6 +776,72 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
   }
   int st;
   while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) { last_errno = errno; return 0; }
+  return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
+}
+// Programs that run next to this one. An entry stays until `rt_child_stop`, so that its number never means another program.
+typedef struct Child { struct Child *next; int64_t id; pid_t pid; int in, out; } Child;
+static Child *children; static int64_t child_ids; static pthread_mutex_t child_lock = PTHREAD_MUTEX_INITIALIZER;
+static int child_at(int64_t id, Child *c) {
+  pthread_mutex_lock(&child_lock);
+  Child *x = children; while (x && x->id != id) x = x->next;
+  if (x) *c = *x;
+  pthread_mutex_unlock(&child_lock);
+  last_msg = 0; last_errno = x ? 0 : ESRCH; return x != 0;
+}
+int64_t rt_child_start(Str *words, int64_t count) {
+  last_errno = 0; last_msg = 0; fflush(stdout);
+  int in[2] = {-1, -1}, out[2] = {-1, -1}; pid_t pid = 0;
+  if (pipe_new(in) || pipe_new(out)) last_errno = errno;
+  else {
+    char **argv = words_argv(words, count);
+    posix_spawn_file_actions_t a; posix_spawn_file_actions_init(&a);
+    posix_spawn_file_actions_adddup2(&a, in[0], 0); posix_spawn_file_actions_adddup2(&a, out[1], 1);
+    last_errno = posix_spawnp(&pid, argv[0], &a, 0, argv, environ);
+    posix_spawn_file_actions_destroy(&a); free(argv);
+  }
+  if (in[0] >= 0) close(in[0]);
+  if (out[1] >= 0) close(out[1]);
+  if (last_errno) { if (in[1] >= 0) close(in[1]); if (out[0] >= 0) close(out[0]); return 0; }
+  Child *c = malloc(sizeof *c); if (!c) die_oom();
+  pthread_mutex_lock(&child_lock);
+  *c = (Child){children, ++child_ids, pid, in[1], out[0]}; children = c;
+  pthread_mutex_unlock(&child_lock);
+  return c->id;
+}
+void rt_child_send(int64_t id, Str *data) {
+  Child c; if (!child_at(id, &c)) return;
+  for (int64_t at = 0; at < data->n;) {
+    ssize_t n = write_quiet(c.in, data->p + at, data->n - at);
+    if (n > 0) at += n; else if (errno != EINTR) { last_errno = errno; return; }
+  }
+}
+int64_t rt_child_receive(int64_t id, int64_t max, int64_t ns, Str *out) {
+  Child c; if (!child_at(id, &c)) return 0;
+  struct pollfd p = {c.out, POLLIN, 0}; int64_t end = rt_clock_now() + ns;
+  for (;;) {
+    int64_t left = end - rt_clock_now(); if (left < 0) left = 0;
+    int64_t ms = left / 1000000 + (left % 1000000 != 0);
+    int r = poll(&p, 1, ms > 1000000000 ? 1000000000 : (int)ms);
+    if (r > 0) break;
+    if (r < 0 && errno != EINTR) { last_errno = errno; return 0; }
+    if (!r && !left) return 0;
+  }
+  if (max < 0) max = 0;
+  if (max > 1 << 20) max = 1 << 20;
+  char *b = malloc(max + 1); if (!b) die_oom();
+  ssize_t n; while ((n = read(c.out, b, max)) < 0 && errno == EINTR) {}
+  if (n < 0) last_errno = errno; else { Str r = {b, n, 0}; rt_str_drop(out); rt_str_copy(out, &r); }
+  free(b); return n >= 0;
+}
+int64_t rt_child_stop(int64_t id) {
+  pthread_mutex_lock(&child_lock);
+  Child **p = &children; while (*p && (*p)->id != id) p = &(*p)->next;
+  Child *c = *p; if (c) *p = c->next;
+  pthread_mutex_unlock(&child_lock);
+  if (!c) return 0;
+  close(c->in); close(c->out);
+  int st; pid_t pid = c->pid; free(c);
+  if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGKILL); while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
   return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 uint64_t rt_random(void) {

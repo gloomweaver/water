@@ -949,17 +949,16 @@ struct Parser:
   fn pattern(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Pat | Error:
     if eat(gs, &at, "_"):
       return ast.Pat(kind: ())
-    match lit(gs, &at):
-      None -> ()
-      l: Expr:
-        var ls = [l]
-        while eat(gs, &at, "|"):
-          match lit(gs, &at):
-            None:
-              return wrong(gs, at, "G004", "expected a literal")
-            l: Expr:
-              &ls.push(l)
-        return ast.Pat(kind: ast.Lits(items: ls))
+    if has_literal(gs, at):
+      var ls: [Expr] = []
+      while true:
+        match value(gs, &at):
+          None:
+            return wrong(gs, at, "G004", "expected a literal or a constant")
+          l: Expr:
+            &ls.push(l)
+        if not eat(gs, &at, "|"):
+          return ast.Pat(kind: ast.Lits(items: ls))
     if is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":"):
       let n = name(gs, &at)?
       at.p += 1
@@ -976,11 +975,40 @@ struct Parser:
 # A number, string, character or `()`
 fn literal(t: Node, sign: Str) -> Expr:
   Expr(pos: t.pos, kind: match t.kind:
-    1 -> ast.Num(text: sign + t.text)
-    2 -> ast.Text(text: t.text)
-    3 -> ast.Chr(text: t.text)
+    reader.NUM -> ast.Num(text: sign + t.text)
+    reader.STR -> ast.Text(text: t.text)
+    reader.CHAR -> ast.Chr(text: t.text)
     _ -> ()
   )
+
+# Whether a pattern is a list of literals and names with at least one literal. Without one, the checker finds out whether the names
+# are constants or types.
+fn has_literal(gs: [Node], from: At) -> Bool:
+  var at = from
+  while true:
+    match value(gs, &at):
+      None:
+        return false
+      e: Expr:
+        match e.kind:
+          Name -> ()
+          _:
+            return true
+    if not eat(gs, &at, "|"):
+      return false
+  false
+
+# A literal or the name of a constant
+fn value(gs: [Node], at: inout At) -> Expr | None:
+  match lit(gs, &at):
+    e: Expr:
+      return e
+    None -> ()
+  if not is_kind(gs, at, reader.ID) or is_reserved(gs[at.i].kids[at.p].text):
+    return None
+  match dotted(gs, &at):
+    n: Name -> Expr(pos: n.pos, kind: n)
+    Error -> None
 
 # A literal in a pattern
 fn lit(gs: [Node], at: inout At) -> Expr | None:

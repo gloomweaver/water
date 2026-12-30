@@ -1,0 +1,167 @@
+# The built-in types and the kinds of types, each in one table, and the code that has to agree with them.
+
+# Name in the compiler, name in programs, form and size in bytes. The place of a row is the number of the type.
+# Programs cannot write the name of a `void` or `inner` type.
+fn table() -> Ast:
+  quote:
+    NEVER "Never" void 0
+    UNIT "()" void 0
+    BOOL "Bool" bits 1
+    CHAR "Char" bits 4
+    STR "Str" text 24
+    SINGLE "F32" float 4
+    DOUBLE "F64" float 8
+    ARENA "Arena" inner 8
+    AST "Ast" word 8
+    PTR "CPtr" word 8
+    INT8 "I8" int 1
+    INT16 "I16" int 2
+    INT32 "I32" int 4
+    INT "Int" int 8
+    UINT8 "U8" uint 1
+    UINT16 "U16" uint 2
+    UINT32 "U32" uint 4
+    UINT64 "U64" uint 8
+    NONE "None" none 0
+
+fn kinds() -> Ast:
+  quote:
+    SCALAR INTEGER LIST SOA ARRAY SIMD STRUCT UNION FN CAP CAPS CHAN
+
+fn mine(name: Str) -> Ast:
+  Ast.ident(name, ctx: call_site)
+fn letter(size: Str) -> Str:
+  match size:
+    "1" -> "b"
+    "2" -> "h"
+    "4" -> "w"
+    _ -> "l"
+
+# The number behind a name from one of the tables, or -1
+fn number(name: Str) -> Int:
+  var i = 0
+  for row in table().groups():
+    if row.at(0).text() == name:
+      return i
+    i += 1
+  let ks = kinds().groups()[0]
+  for k in 0..ks.len():
+    if ks.at(k).text() == name:
+      return k
+  -1
+
+fn names() -> [Str]:
+  var out: [Str] = []
+  for row in table().groups():
+    &out.push(row.at(0).text())
+  let ks = kinds().groups()[0]
+  for k in 0..ks.len():
+    &out.push(ks.at(k).text())
+  out
+
+# Each line of the block names something to define from the tables.
+macro define(body):
+  var out: [Ast] = []
+  for line in body.groups():
+    match line.at(0).text():
+      # `const NEVER = 0` and so on, or with a module `const NEVER = types.NEVER`
+      "constants":
+        for name in names():
+          let n = mine(name)
+          if line.len() == 1:
+            &out.push(quote:
+              const $n = $(number(name))
+            )
+          else:
+            &out.push(quote:
+              const $n = $(line.at(1)).$n
+            )
+      # How the IR names the class of a type, and how it loads, stores and extends one
+      "class_of" -> &out.push(choose("class_of", "l", class))
+      "load_op" -> &out.push(choose("load_op", "loadl", load))
+      "store_op" -> &out.push(choose("store_op", "storel", store))
+      "extend_op" -> &out.push(choose("extend_op", "", extend))
+      "prim" -> &out.push(prim())
+      _ -> Ast.error(line, "the tables cannot define this")
+  Ast.block(out)
+
+# Puts the built-in types into the table of all types.
+macro enter_types(ts):
+  var out: [Ast] = []
+  for row in table().groups():
+    let name = row.at(1)
+    let form = row.at(2).text()
+    let size = row.at(3)
+    match form:
+      "none" -> ()
+      "int" | "uint" -> &out.push(quote_integer(ts, name, size, form == "int"))
+      _ -> &out.push(quote_scalar(ts, name, size, form))
+  Ast.block(out)
+fn quote_integer(ts: Ast, name: Ast, size: Ast, signed: Bool) -> Ast:
+  quote:
+    &$ts.integer($name, $size, $signed)
+fn quote_scalar(ts: Ast, name: Ast, size: Ast, form: Str) -> Ast:
+  quote:
+    &$ts.scalar($name, $size, $(form == "text"), $(form == "text" or form == "inner"))
+
+# A function from a type to the text that `f` gives for its form and size. Types with the text `other` share the last arm.
+fn choose(name: Str, other: Str, f: fn(Str, Str) -> Str) -> Ast:
+  var arms: [Ast] = []
+  var i = 0
+  for row in table().groups():
+    let s = f(row.at(2).text(), row.at(3).text())
+    if s != other:
+      &arms.push(quote:
+        $i -> $s
+      )
+    i += 1
+  quote:
+    fn $(mine(name))(t: Int) -> Str:
+      match t:
+        $..arms
+        _ -> $other
+
+fn class(form: Str, size: Str) -> Str:
+  if form != "float":
+    return "l"
+  if size == "4":
+    return "s"
+  "d"
+fn sized(form: Str, size: Str) -> Bool:
+  form == "bits" or form == "int" or form == "uint"
+fn load(form: Str, size: Str) -> Str:
+  if form == "float":
+    return "load" + class(form, size)
+  if not sized(form, size) or size == "8":
+    return "loadl"
+  if form == "int":
+    return "loads" + letter(size)
+  "loadu" + letter(size)
+fn store(form: Str, size: Str) -> Str:
+  if form == "float":
+    return "store" + class(form, size)
+  if sized(form, size):
+    return "store" + letter(size)
+  "storel"
+fn extend(form: Str, size: Str) -> Str:
+  if form == "bits" or not sized(form, size) or size == "8":
+    return ""
+  "ext" + load(form, size)[4..6]
+
+# The type behind a name in a program, or -1
+fn prim() -> Ast:
+  var arms: [Ast] = []
+  var i = 0
+  for row in table().groups():
+    let form = row.at(2).text()
+    if form != "void" and form != "inner":
+      &arms.push(quote:
+        $(row.at(1)) -> $i
+      )
+    i += 1
+  quote:
+    fn $(mine("prim"))(name: Str) -> Int:
+      match name:
+        $..arms
+        "I64" -> $(number("INT"))
+        _ -> -1

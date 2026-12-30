@@ -124,6 +124,11 @@ struct Output:
   out: Str
   err: Str
 
+# A program that `start` started
+struct Child:
+  id: Int
+  name: Str
+
 # Other programs. The first word of a command is its name, looked up in PATH, or its path. There is no shell in between, so
 # no word needs quotes. A command that cannot start is an error; one that fails has a code other than 0.
 cap Process:
@@ -131,6 +136,14 @@ cap Process:
   fn run(command: [Str]) -> Int | IoError
   # Gives it `input`, and returns what it writes.
   fn capture(command: [Str], input: Str) -> Output | IoError
+  # Starts a program to talk to while it runs. Its errors go where those of this program go. It runs until `stop`.
+  fn start(command: [Str]) -> Child | IoError
+  fn send(c: Child, data: Str) -> () | IoError
+  # At most `max` bytes of what it writes. An empty text means that it writes no more, and None that nothing came within
+  # `ns` nanoseconds.
+  fn receive(c: Child, max: Int, ns: Int) -> Str | None | IoError
+  # Stops the program if it still runs, and returns its code.
+  fn stop(c: Child) -> Int
 
 # Unpredictable numbers from the system. See `std.random` for what to do with them.
 cap Random:
@@ -138,6 +151,10 @@ cap Random:
 
 cap Env:
   fn args() -> [Str]
+  # The path of this program
+  fn program() -> Str | None
+  # What it was built for, such as `linux-aarch64` or `macos-x86_64`
+  fn platform() -> Str
   fn get(name: Str) -> Str | None
 
 # Starts tasks. `with scope: Scope = Scope.default()` runs each on a thread of its own, and waits for all of them when
@@ -155,7 +172,11 @@ struct FullErr:
 struct EmptyErr:
   msg: Str
 
-# Helpers for every union: `x.value_or(other)` and `x.expect(msg)`. As with `?`, the first type is the value.
+# Helpers for every union: `x.has_value()`, `x.value_or(other)` and `x.expect(msg)`. As with `?`, the first type is the value.
+fn union_has_value<T, E>(x: T | E) -> Bool:
+  match x:
+    T -> true
+    E -> false
 fn union_value_or<T, E>(x: T | E, other: T) -> T:
   match x:
     v: T -> v
@@ -398,15 +419,40 @@ fn native_Process_run(command: [Str]) -> Int | IoError:
 fn native_Process_capture(command: [Str], input: Str) -> Output | IoError:
   process(command, input, true)
 
-fn process(command: [Str], input: Str, capture: Bool) -> Output | IoError:
+fn native_Process_start(command: [Str]) -> Child | IoError:
+  let id = __child_start<Int>(words(command)?, command.len())
+  path_error(command[0])?
+  Child(id: id, name: command[0])
+
+fn native_Process_send(c: Child, data: Str) -> () | IoError:
+  __child_send<()>(c.id, data)
+  path_error(c.name)
+
+fn native_Process_receive(c: Child, max: Int, ns: Int) -> Str | None | IoError:
+  var out = ""
+  let came = __child_receive<Bool>(c.id, max, ns, &out)
+  if __failed<Bool>():
+    return IoError(msg: c.name + ": " + __last_error<Str>())
+  if came:
+    return out
+  None
+
+fn native_Process_stop(c: Child) -> Int:
+  __child_stop<Int>(c.id)
+
+# The words of a command, with a zero after each.
+fn words(command: [Str]) -> Str | IoError:
   if command.len() == 0:
     return IoError(msg: "a command needs at least the name of a program")
   for word in command:
     if word.contains("\0"):
       return IoError(msg: command[0] + ": a word of a command cannot contain a zero byte")
+  command.join("\0") + "\0"
+
+fn process(command: [Str], input: Str, capture: Bool) -> Output | IoError:
   var out = ""
   var err = ""
-  let code = __process<Int>(command.join("\0") + "\0", command.len(), input, capture, &out, &err)
+  let code = __process<Int>(words(command)?, command.len(), input, capture, &out, &err)
   path_error(command[0])?
   Output(code: code, out: out, err: err)
 
@@ -418,6 +464,15 @@ fn native_Env_args() -> [Str]:
   for i in 1..__env_argc<Int>():
     &out.push(__env_arg<Str>(i))
   out
+
+fn native_Env_program() -> Str | None:
+  let path = __env_program<Str>()
+  if path == "":
+    return None
+  path
+
+fn native_Env_platform() -> Str:
+  __env_platform<Str>()
 
 fn native_Env_get(name: Str) -> Str | None:
   if __env_has<Bool>(name):

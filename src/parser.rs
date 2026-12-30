@@ -655,15 +655,34 @@ impl<'a> P<'a> {
         self.p += 1;
         Some(self.mk(t.pos, k))
     }
+    /// Whether the pattern is a list of literals and names with at least one literal. Without one, the checker finds out
+    /// whether the names are constants or types.
+    fn has_literal(&mut self) -> bool {
+        let start = self.p;
+        let hit = loop {
+            if self.lit().is_some() { break true; }
+            if self.const_name().is_none() || !self.eat("|") { break false; }
+        };
+        self.p = start;
+        hit
+    }
+    /// `NAME` or `module.NAME`
+    fn const_name(&mut self) -> Option<Expr> {
+        let t = self.peek().filter(|t| t.kind == Kind::Id && !reserved(&t.text))?;
+        let mut n = Name { s: t.text.clone(), mark: t.mark, pos: t.pos };
+        self.p += 1;
+        while self.is(".") && self.kind_at(Kind::Id, 1) { self.p += 1; n.s += "."; n.s += &self.take().text; }
+        Some(self.mk(n.pos, ExprKind::Id(n)))
+    }
     fn pattern(&mut self) -> Res<Pat> {
         if self.eat("_") { return Ok(Pat::Any); }
-        if let Some(l) = self.lit() {
-            let mut ls = vec![l];
-            while self.eat("|") {
-                let Some(l) = self.lit() else { return self.fail("G004", "expected a literal"); };
+        if self.has_literal() {
+            let mut ls = vec![];
+            loop {
+                let Some(l) = self.lit().or_else(|| self.const_name()) else { return self.fail("G004", "expected a literal or a constant"); };
                 ls.push(l);
+                if !self.eat("|") { return Ok(Pat::Lits(ls)); }
             }
-            return Ok(Pat::Lits(ls));
         }
         if self.kind(Kind::Id) && self.is_at(":", 1) {
             let n = self.name()?;

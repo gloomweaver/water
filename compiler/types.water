@@ -1,0 +1,714 @@
+# Types after resolution, and their memory layout.
+#
+# A type is a number: its place in a table that never holds the same spelling twice. Two spellings of one type, such as
+# `A | B` and `B | A`, have different numbers, and `same` compares them.
+import reader
+import ast
+import prog
+import builtin
+
+type Pos = reader.Pos
+type Error = reader.Error
+type Prog = prog.Prog
+
+# The types and kinds with fixed numbers, and which type a name in a program means
+define:
+  constants
+  prim
+
+# Arrays live on the stack, which often has only 8 MiB, and 512 KiB in a thread on macOS.
+const MAX_ARRAY = 65536
+
+struct Field:
+  name: Str
+  ty: Int
+  off: Int = 0
+  column: Int = 0  # in an SoA, in bytes for each unit of capacity
+
+# `size` is -1 until the layout is known.
+struct Info:
+  kind: Int
+  n: Int = 0  # bits, or values in an array
+  flag: Bool = false  # signed, or a mask
+  id: Str = ""  # `module::Name`
+  module: Int = 0
+  decl: Int = 0
+  parts: [Int] = []
+  modes: [Int] = []  # of parameters
+  name: Str = ""  # how a bundle's member is reached
+  key: Str = ""
+  canon: Int = 0  # the first type with this key
+  tag: Int = 0
+  checked: Bool = false
+  known: Bool = false  # whether `fields` is filled
+  fields: [Field] = []
+  size: Int = -1
+  align: Int = 8
+  heap: Bool = false  # whether a value may own heap memory
+  ptr: Bool = false  # whether a value may point into an arena
+
+# Names in scope for types: the module, type parameters and `Self`.
+struct Env:
+  module: Int = 0
+  names: [Str] = []
+  types: [Int] = []
+  own: Int = -1
+
+  fn tvar(self, name: Str) -> Int:
+    var i = self.names.len() - 1
+    while i >= 0:
+      if self.names[i] == name:
+        return self.types[i]
+      i -= 1
+    -1
+
+struct Open:
+  module: Int
+  name: Str
+
+fn round_up(n: Int, to: Int) -> Int:
+  (n + to - 1) / to * to
+
+# Drops the module, and the mark of a name that a macro introduced.
+fn short(id: Str) -> Str:
+  var from = id.len()
+  while from > 0 and id[from - 1] != 58:
+    from -= 1
+  let s = id[from..id.len()]
+  match s.find("'"):
+    i: Int -> s[0..i]
+    None -> s
+
+fn upper(c: U8) -> Bool:
+  c >= 65 and c <= 90
+
+fn lower(c: U8) -> Bool:
+  c >= 97 and c <= 122
+
+# `HttpClient` and `HTTPClient` become `http_client`. A word starts at an upper-case letter that follows a lower-case letter
+# or a digit, or that ends a row of upper-case letters because a lower-case letter follows it.
+fn snake(s: Str) -> Str:
+  var out = ""
+  for i in 0..s.len():
+    if i > 0 and upper(s[i]):
+      let before = s[i - 1]
+      if lower(before) or reader.is_digit(before) or upper(before) and i + 1 < s.len() and lower(s[i + 1]):
+        out += "_"
+    out += s[i..i + 1].lower()
+  out
+
+fn new() -> Types:
+  var ts = Types()
+  enter_types(ts)
+  &ts.enter("::None", Info(kind: STRUCT, id: "::None", key: "::None", known: true, size: 0, align: 1))
+  ts
+
+struct Types:
+  all: [Info] = []
+  spelled: Map<Str, Int> = Map<Str, Int>()
+  keys: Map<Str, Int> = Map<Str, Int>()
+  tags: Int = 0
+  depth: Int = 0  # of `check`
+  pending: [Int] = []  # types without a layout
+
+  fn scalar(self: inout Self, name: Str, size: Int, heap: Bool, ptr: Bool):
+    &self.enter(name, Info(kind: SCALAR, key: name, size: size, align: min(max(size, 1), 8), heap: heap, ptr: ptr))
+
+  fn integer(self: inout Self, name: Str, size: Int, signed: Bool):
+    &self.enter(name, Info(kind: INTEGER, n: size * 8, flag: signed, key: name, size: size, align: size))
+
+  fn enter(self: inout Self, spelling: Str, info: sink Info) -> Int:
+    let t = self.all.len()
+    var i = info
+    if self.keys.has(i.key):
+      i.canon = self.keys[i.key]
+    else:
+      i.canon = t
+      &self.keys.set(i.key, t)
+    if i.size < 0:
+      &self.pending.push(t)
+    &self.all.push(i)
+    &self.spelled.set(spelling, t)
+    t
+
+  # A type that is built from others. `key` and `canon` are filled in here.
+  fn make(self: inout Self, info: sink Info) -> Int:
+    var i = info
+    var s = str(i.kind) + ":" + i.id + ":" + str(i.n)
+    if i.flag:
+      s += "!"
+    for k in 0..i.parts.len():
+      s += "," + str(i.parts[k])
+      if k < i.modes.len() and i.modes[k] != ast.LET:
+        s += "m" + str(i.modes[k])
+    if self.spelled.has(s):
+      return self.spelled[s]
+    i.key = self.write(i, true)
+    &self.enter(s, i)
+
+  fn list(self: inout Self, of: Int) -> Int:
+    &self.make(Info(kind: LIST, parts: [of], size: 24, heap: true, ptr: true))
+  fn soa(self: inout Self, of: Int) -> Int:
+    &self.make(Info(kind: SOA, parts: [of], size: 24, heap: true, ptr: true))
+  fn array(self: inout Self, of: Int, n: Int) -> Int:
+    &self.make(Info(kind: ARRAY, parts: [of], n: n))
+  fn simd(self: inout Self, of: Int, mask: Bool) -> Int:
+    &self.make(Info(kind: SIMD, parts: [of], flag: mask, size: 16))
+  fn chan(self: inout Self, of: Int) -> Int:
+    &self.make(Info(kind: CHAN, parts: [of], size: 8, heap: true))
+  fn function(self: inout Self, modes: [Int], parts: [Int]) -> Int:
+    &self.make(Info(kind: FN, parts: parts, modes: modes, size: 16, heap: true, ptr: true))
+  fn cap_of(self: inout Self, p: Prog, module: Int, name: Str, args: [Int]) -> Int:
+    let at = p.mods[module].decls[name].at
+    &self.make(Info(kind: CAP, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, name: snake(short(name)), size: 8, ptr: true))
+  fn struct_of(self: inout Self, p: Prog, module: Int, name: Str, args: [Int]) -> Int:
+    if module == 0 and name == "None":
+      return NONE
+    let at = p.mods[module].decls[name].at
+    &self.make(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args))
+  # Members that are unions themselves are taken apart.
+  fn union(self: inout Self, of: [Int]) -> Int:
+    var out: [Int] = []
+    for t in of:
+      for m in self.members(t):
+        if m != NEVER and not self.any_same(out, m):
+          &out.push(m)
+    if out.is_empty():
+      return NEVER
+    if out.len() == 1:
+      return out[0]
+    &self.make(Info(kind: UNION, parts: out))
+
+  # ---- questions
+
+  fn kind(self, t: Int) -> Int:
+    self.all[t].kind
+  fn part(self, t: Int, i: Int) -> Int:
+    self.all[t].parts[i]
+  fn canon(self, t: Int) -> Int:
+    self.all[t].canon
+  fn same(self, a: Int, b: Int) -> Bool:
+    a == b or self.all[a].canon == self.all[b].canon
+  fn any_same(self, ts: [Int], t: Int) -> Bool:
+    for x in ts:
+      if self.same(x, t):
+        return true
+    false
+  fn size(self, t: Int) -> Int:
+    assert(self.all[t].size >= 0)
+    self.all[t].size
+  fn heap(self, t: Int) -> Bool:
+    assert(self.all[t].size >= 0)
+    self.all[t].heap
+  fn ptr(self, t: Int) -> Bool:
+    assert(self.all[t].size >= 0)
+    self.all[t].ptr
+  fn members(self, t: Int) -> [Int]:
+    if self.all[t].kind == UNION:
+      return self.all[t].parts
+    [t]
+  # The capabilities in a capability or bundle
+  fn caps(self, t: Int) -> [Int]:
+    match self.all[t].kind:
+      CAP -> [t]
+      CAPS -> self.all[t].parts
+      _ -> []
+  fn is_cap(self, t: Int) -> Bool:
+    self.all[t].kind == CAP or self.all[t].kind == CAPS
+  fn is_int(self, t: Int) -> Bool:
+    self.all[t].kind == INTEGER
+  fn is_map(self, t: Int) -> Bool:
+    self.all[t].kind == STRUCT and self.all[t].id == "::Map"
+  # Held in memory and passed by address, instead of in a register
+  fn agg(self, t: Int) -> Bool:
+    let k = self.all[t].kind
+    t == STR or k != SCALAR and k != INTEGER and k != CAP and k != CAPS
+  # How the IR names the lanes of a vector
+  fn lane(self, t: Int) -> Str:
+    match self.part(t, 0):
+      SINGLE -> "s"
+      DOUBLE -> "d"
+      _ -> ["b", "h", "w", "l"][log2(self.size(self.part(t, 0)))]
+  fn lanes(self, t: Int) -> Int:
+    16 / self.size(self.part(t, 0))
+  # The place of a field, or -1
+  fn field(self, t: Int, name: Str) -> Int:
+    let fs = self.all[t].fields
+    for i in 0..fs.len():
+      if fs[i].name == name:
+        return i
+    -1
+  # A bundle's member with this name, or -1
+  fn member(self, t: Int, name: Str) -> Int:
+    if self.all[t].kind == CAPS:
+      let ts = self.all[t].parts
+      for i in 0..ts.len():
+        if self.all[ts[i]].name == name:
+          return i
+    -1
+  fn covers(self, have: Int, need: Int) -> Bool:
+    if not self.is_cap(need):
+      return false
+    let hs = self.caps(have)
+    for n in self.caps(need):
+      if not self.any_same(hs, n):
+        return false
+    true
+
+  # Capabilities and arenas are bound to a scope, so they cannot be stored or returned.
+  fn scoped(self, t: Int) -> Bool:
+    if t == ARENA:
+      return true
+    let i = self.all[t]
+    match i.kind:
+      CAP | CAPS -> true
+      LIST | SOA -> self.kind(i.parts[0]) != STRUCT and self.scoped(i.parts[0])
+      ARRAY -> self.scoped(i.parts[0])
+      UNION:
+        for m in i.parts:
+          if self.scoped(m):
+            return true
+        false
+      _ -> false
+  fn holds_chan(self, t: Int) -> Bool:
+    let i = self.all[t]
+    match i.kind:
+      CHAN -> true
+      LIST -> self.kind(i.parts[0]) != STRUCT and self.holds_chan(i.parts[0])
+      ARRAY -> self.holds_chan(i.parts[0])
+      UNION:
+        for m in i.parts:
+          if self.holds_chan(m):
+            return true
+        false
+      STRUCT:
+        for f in i.fields:
+          if self.holds_chan(f.ty):
+            return true
+        false
+      _ -> false
+  # Whether `ok` holds for every part of a type. It decides about types without parts.
+  fn all_parts(self, t: Int, seen: inout [Int], ok: fn(Info, Int) -> Bool) -> Bool:
+    let i = self.all[t]
+    match i.kind:
+      LIST | SOA | ARRAY -> ok(i, t) and self.all_parts(i.parts[0], &seen, ok)
+      UNION:
+        for m in i.parts:
+          if not self.all_parts(m, &seen, ok):
+            return false
+        true
+      STRUCT:
+        # A struct that contains itself in a list is as good as its other parts.
+        if seen.contains(i.canon):
+          return true
+        &seen.push(i.canon)
+        for f in i.fields:
+          if not self.all_parts(f.ty, &seen, ok):
+            return false
+        true
+      _ -> ok(i, t)
+  fn can_compare(self, t: Int) -> Bool:
+    var seen: [Int] = []
+    self.all_parts(t, &seen, fn(i: Info, t: Int) -> Bool:
+      t != ARENA and i.kind != FN and i.kind != CHAN and i.kind != CAP and i.kind != CAPS
+    )
+  # Why a type cannot be the key of a map, or nothing
+  fn no_key(self, t: Int, seen: inout [Int]) -> Str:
+    if t == SINGLE or t == DOUBLE:
+      return "a float can be unequal to itself"
+    let i = self.all[t]
+    if t == ARENA or t == AST or i.kind == FN or i.kind == CHAN or i.kind == CAP or i.kind == CAPS or i.kind == SOA or i.kind == SIMD or self.is_map(t):
+      return "a `" + self.show(t) + "` has no hash"
+    if i.kind == STRUCT:
+      if seen.contains(i.canon):
+        return ""
+      &seen.push(i.canon)
+      for f in i.fields:
+        let why = self.no_key(f.ty, &seen)
+        if why != "":
+          return why
+      return ""
+    for m in i.parts:
+      let why = self.no_key(m, &seen)
+      if why != "":
+        return why
+    ""
+
+  # ---- text
+
+  fn show(self, t: Int) -> Str:
+    self.write(self.all[t], false)
+  fn texts(self, ts: [Int], key: Bool) -> [Str]:
+    var out: [Str] = []
+    for t in ts:
+      if key:
+        &out.push(self.all[t].key)
+      else:
+        &out.push(self.show(t))
+    out
+  # Equal keys mean equal types. Union members are sorted, because their order has no meaning for identity.
+  fn write(self, i: Info, key: Bool) -> Str:
+    if i.kind == SCALAR or i.kind == INTEGER:
+      return i.key
+    var ps = self.texts(i.parts, key)
+    let args = reader.either(ps.is_empty(), "", "<" + ps.join(", ") + ">")
+    let name = reader.either(key, i.id, short(i.id))
+    match i.kind:
+      LIST -> "[" + ps[0] + "]"
+      SOA -> "SoA" + args
+      ARRAY -> "Array<" + ps[0] + ", " + str(i.n) + ">"
+      SIMD -> reader.either(i.flag, "Mask<", "Simd<") + ps[0] + ", " + str(16 / self.size(i.parts[0])) + ">"
+      STRUCT -> name + args
+      UNION:
+        if key:
+          ps = ps.sort()
+        ps.join(" | ")
+      FN:
+        let ret = (&ps.pop()).expect("a result")
+        for k in 0..ps.len():
+          if i.modes[k] == ast.INOUT:
+            ps[k] = "inout " + ps[k]
+          else if i.modes[k] == ast.SINK:
+            ps[k] = "sink " + ps[k]
+        "(fn(" + ps.join(", ") + ") -> " + ret + ")"
+      CAP -> "cap " + name + args
+      CAPS -> reader.either(key, "cap {" + ps.join(" + ") + "}", "cap " + name)
+      _ -> "Chan" + args
+
+  # ---- layout
+
+  # Fills in the fields of a struct as far as their types can be found.
+  fn find_fields(self: inout Self, p: Prog, t: Int):
+    if self.all[t].kind != STRUCT or self.all[t].known:
+      return ()
+    self.all[t].known = true
+    let env = self.env_of(p, t)
+    let d = self.all[t].decl
+    for f in p.structs[d].fields:
+      match &self.resolve(p, f.ty, env):
+        x: Int:
+          &self.all[t].fields.push(Field(name: f.name.s, ty: x))
+        e: Error:
+          break
+  # What the types in a struct's declaration mean
+  fn env_of(self, p: Prog, t: Int) -> Env:
+    let i = self.all[t]
+    Env(module: i.module, names: p.structs[i.decl].generics, types: i.parts, own: t)
+
+  fn finish(self: inout Self, p: Prog):
+    if self.depth == 0:
+      while self.pending.len() > 0:
+        let t = (&self.pending.pop()).expect("a type")
+        &self.lay_out(p, t)
+  fn lay_out(self: inout Self, p: Prog, t: Int):
+    if self.all[t].size != -1:
+      return ()
+    # A type that contains itself ends here. `check` reports it.
+    self.all[t].size = -2
+    let kind = self.all[t].kind
+    var size = 0
+    var align = 1
+    var heap = false
+    var ptr = false
+    if kind == STRUCT:
+      &self.find_fields(p, t)
+      var column = 0
+      for k in 0..self.all[t].fields.len():
+        let f = self.all[t].fields[k].ty
+        &self.lay_out(p, f)
+        size = round_up(size, self.all[f].align)
+        self.all[t].fields[k].off = size
+        self.all[t].fields[k].column = column
+        size += self.all[f].size
+        column += self.all[f].size
+        align = max(align, self.all[f].align)
+        heap = heap or self.all[f].heap
+        ptr = ptr or self.all[f].ptr
+      size = round_up(size, align)
+    else:
+      # The tag of a union, then the payload at offset 8. Tags are the same in every union, so widening keeps them.
+      for k in 0..self.all[t].parts.len():
+        let m = self.all[t].parts[k]
+        &self.lay_out(p, m)
+        size = max(size, self.all[m].size)
+        align = max(align, self.all[m].align)
+        heap = heap or self.all[m].heap
+        ptr = ptr or self.all[m].ptr
+      if kind == UNION:
+        size = 8 + round_up(size, 8)
+        align = 8
+      else:
+        size *= self.all[t].n
+    self.all[t].size = size
+    self.all[t].align = align
+    self.all[t].heap = heap
+    self.all[t].ptr = ptr
+
+  # Forgets what depends on the order of use, for compiling a program once more.
+  fn restart(self: inout Self):
+    self.tags = 0
+    for i in 0..self.all.len():
+      self.all[i].tag = 0
+      self.all[i].checked = false
+  fn tag(self: inout Self, t: Int) -> Int:
+    let c = self.all[t].canon
+    if self.all[c].tag == 0:
+      self.tags += 1
+      self.all[c].tag = self.tags
+    self.all[c].tag
+
+  # ---- from source
+
+  # Lists the capabilities in a bundle, including those of the bundles in it. `open` holds the bundles around it.
+  fn bundle(self: inout Self, p: Prog, m: Int, n: Str, open: inout [Open], out: inout [Int]) -> () | Error:
+    &open.push(Open(module: m, name: n))
+    for path in p.bundles[p.mods[m].decls[n].at]:
+      let missing = reader.fail("E101", path.pos, "no capability named `" + path.s + "`")
+      match p.find(m, path.s, path.mark):
+        None:
+          return missing
+        f: prog.Found:
+          var inner: [Int] = []
+          if f.decl.kind == prog.CAP:
+            if p.caps[f.decl.at].generics.len() > 0:
+              return reader.fail("E111", path.pos, "`" + path.s + "` takes type arguments, so it cannot be in a bundle")
+            &inner.push(&self.cap_of(p, f.module, f.name, []))
+          else if f.decl.kind == prog.BUNDLE:
+            for o in open:
+              if o.module == f.module and o.name == f.name:
+                return reader.fail("E110", path.pos, "the bundle `" + f.name + "` contains itself")
+            # An error inside the other bundle is reported there. A clash between the two is reported here.
+            &self.bundle(p, f.module, f.name, &open, &inner)?
+          else:
+            return missing
+          for t in inner:
+            if self.any_same(out, t):
+              return reader.fail("E122", path.pos, "this puts `" + self.show(t) + "` into the bundle twice")
+            for o in out:
+              if self.all[o].name == self.all[t].name:
+                return reader.fail("E122", path.pos, "two members of the bundle would be called `" + self.all[t].name + "`")
+            &out.push(t)
+    &open.pop()
+    ()
+
+  fn resolve_all(self: inout Self, p: Prog, tys: [ast.Ty], env: Env) -> [Int] | Error:
+    var out: [Int] = []
+    for t in tys:
+      &out.push(&self.resolve(p, t, env)?)
+    out
+
+  # Errors without a line get the position of whoever asked.
+  fn resolve(self: inout Self, p: Prog, ty: ast.Ty, env: Env) -> Int | Error:
+    match ty.kind:
+      () -> UNIT
+      n: ast.Number -> reader.fail("E111", Pos(), "a number (`" + n.text + "`) is not a type argument here")
+      m: ast.TyMacro -> reader.fail("E091", m.name.pos, "no macro named `" + m.name.s + "`")
+      s: ast.Slice:
+        let of = &self.resolve(p, s.of[0], env)?
+        &self.list(of)
+      u: ast.Union:
+        let ts = &self.resolve_all(p, u.members, env)?
+        &self.union(ts)
+      f: ast.FnType:
+        var modes: [Int] = []
+        var parts: [Int] = []
+        for x in f.params:
+          &modes.push(max(x.mode, ast.LET))
+          &parts.push(&self.resolve(p, x.ty, env)?)
+        &parts.push(&self.resolve(p, f.ret[0], env)?)
+        &self.function(modes, parts)
+      c: ast.CapOf -> &self.resolve_cap(p, c.path, env)
+      t: ast.Path -> &self.resolve_path(p, t, env)
+
+  fn resolve_cap(self: inout Self, p: Prog, c: ast.Path, env: Env) -> Int | Error:
+    match p.find(env.module, c.name, c.mark):
+      None -> ()
+      f: prog.Found:
+        let need = reader.either(f.decl.kind == prog.CAP, f.decl.at, -1)
+        if need >= 0 and p.caps[need].generics.len() != c.args.len():
+          return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
+        if need >= 0:
+          let args = &self.resolve_all(p, c.args, env)?
+          return &self.cap_of(p, f.module, f.name, args)
+        if f.decl.kind == prog.BUNDLE:
+          if c.args.len() > 0:
+            return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)")
+          var ts: [Int] = []
+          var open: [Open] = []
+          &self.bundle(p, f.module, f.name, &open, &ts)?
+          # Few enough for a simple sort
+          for i in 1..ts.len():
+            var k = i
+            while k > 0 and self.all[ts[k]].key < self.all[ts[k - 1]].key:
+              &ts.swap(k, k - 1)
+              k -= 1
+          let id = p.mods[f.module].name + "::" + f.name
+          return &self.make(Info(kind: CAPS, id: id, parts: ts, size: 8, ptr: true))
+    reader.fail("E101", c.pos, "no capability named `" + c.name + "`")
+
+  fn resolve_path(self: inout Self, p: Prog, t: ast.Path, env: Env) -> Int | Error:
+    if t.name == "Array" or t.name == "Simd" or t.name == "Mask":
+      if t.args.len() == 2:
+        match t.args[1].kind:
+          n: ast.Number:
+            return &self.fixed(p, t, n.text, env)
+          _ -> ()
+      let sample = reader.either(t.name == "Array", "write `Array<Type, 16>`, with a number", "write `" + t.name + "<Type, 16>`, with a number")
+      return reader.fail("E111", t.pos, sample)
+    let args = &self.resolve_all(p, t.args, env)?
+    if args.is_empty():
+      let v = env.tvar(t.name)
+      if v >= 0:
+        return v
+      let b = prim(t.name)
+      if b >= 0:
+        return b
+      if t.name == "Self" and env.own >= 0:
+        return env.own
+    if t.name == "SoA" and args.len() == 1:
+      if self.kind(args[0]) != STRUCT:
+        return reader.fail("E111", t.pos, "`SoA<T>` needs a struct")
+      return &self.soa(args[0])
+    if t.name == "Chan" and args.len() == 1:
+      return &self.chan_of(args[0], t.pos)
+    match p.find(env.module, t.name, t.mark):
+      None -> reader.fail("E101", t.pos, "no type named `" + t.name + "`")
+      f: prog.Found:
+        var want = 0
+        match f.decl.kind:
+          prog.STRUCT:
+            want = p.structs[f.decl.at].generics.len()
+          prog.ALIAS:
+            want = p.aliases[f.decl.at].generics.len()
+          prog.CAP | prog.BUNDLE:
+            return reader.fail("E105", t.pos, "`" + f.name + "` is a capability; write `cap " + f.name + "`")
+          _:
+            return reader.fail("E101", t.pos, "`" + f.name + "` is not a type")
+        if want != args.len():
+          return reader.fail("E111", t.pos, "`" + f.name + "` takes " + str(want) + " type argument(s)")
+        if f.decl.kind == prog.STRUCT:
+          return &self.struct_of(p, f.module, f.name, args)
+        let a = p.aliases[f.decl.at]
+        &self.resolve(p, a.ty, Env(module: f.module, names: plain(a.generics), types: args))
+
+  # `Array<T, n>`, `Simd<T, n>` or `Mask<T, n>`
+  fn fixed(self: inout Self, p: Prog, t: ast.Path, n: Str, env: Env) -> Int | Error:
+    if t.name == "Array":
+      let k = count(n)
+      if k == 0 or k > MAX_ARRAY:
+        return reader.fail("E111", t.pos, "an array holds between 1 and " + str(MAX_ARRAY) + " values")
+      let of = &self.resolve(p, t.args[0], env)?
+      return &self.array(of, k)
+    let e = &self.resolve(p, t.args[0], env)?
+    if not self.is_int(e) and e != SINGLE and e != DOUBLE:
+      return reader.fail("E111", t.pos, "`" + t.name + "` holds integers or floats, not `" + self.show(e) + "`")
+    let v = &self.simd(e, t.name == "Mask")
+    if n != str(self.lanes(v)):
+      return reader.fail("E111", t.pos, "a vector has 128 bits, so `" + t.name + "` of `" + self.show(e) + "` has " + str(self.lanes(v)) + " values")
+    v
+
+  # The errors of `recv` and `try_recv` could not be told from values of the same types.
+  fn chan_of(self: inout Self, t: Int, pos: Pos) -> Int | Error:
+    for m in self.members(t):
+      if self.all[m].id == "::ClosedErr" or self.all[m].id == "::EmptyErr":
+        return reader.fail("E114", pos, "a channel cannot carry `" + self.show(m) + "`, because `recv` and `try_recv` use it to report the state of the channel; put it in a struct")
+    &self.chan(t)
+
+  # Resolves a type written in the program and checks it once.
+  fn ty_in(self: inout Self, p: Prog, ty: ast.Ty, env: Env, pos: Pos) -> Int | Error:
+    match &self.resolve(p, ty, env):
+      e: Error:
+        if e.pos.line == 0:
+          return reader.fail(e.code, pos, e.msg)
+        e
+      t: Int:
+        &self.check(p, t, pos)?
+        &self.finish(p)
+        t
+
+  fn check(self: inout Self, p: Prog, t: Int, pos: Pos) -> () | Error:
+    let c = self.all[t].canon
+    if self.all[c].checked:
+      return ()
+    self.all[c].checked = true
+    self.depth += 1
+    &self.check_parts(p, t, pos)?
+    self.depth -= 1
+    ()
+  fn check_parts(self: inout Self, p: Prog, t: Int, pos: Pos) -> () | Error:
+    let kind = self.all[t].kind
+    if kind == STRUCT:
+      if self.is_map(t):
+        let k = self.part(t, 0)
+        &self.check(p, k, pos)?
+        var seen: [Int] = []
+        let why = self.no_key(k, &seen)
+        if why != "":
+          return reader.fail("E111", pos, "`" + self.show(k) + "` cannot be the key of a map, because " + why)
+      if t != NONE:
+        &self.find_fields(p, t)
+        let env = self.env_of(p, t)
+        let d = self.all[t].decl
+        for f in p.structs[d].fields:
+          let x = &self.ty_in(p, f.ty, env, f.name.pos)?
+          if self.scoped(x):
+            return reader.fail("E105", f.name.pos, "a struct cannot hold `" + self.show(x) + "`")
+      return &self.finite(p, t, [], pos)
+    let what = match kind:
+      LIST | SOA -> "a list"
+      ARRAY -> "an array"
+      CHAN -> "a channel"
+      _ -> ""
+    for i in 0..self.all[t].parts.len():
+      let m = self.part(t, i)
+      if kind != CAP and kind != CAPS and kind != SIMD:
+        &self.check(p, m, pos)?
+      if what != "" and self.scoped(m):
+        return reader.fail("E105", pos, what + " cannot hold `" + self.show(m) + "`")
+    if kind == ARRAY:
+      &self.finite(p, t, [], pos)?
+      &self.lay_out(p, t)
+      if self.all[t].size > MAX_ARRAY:
+        return reader.fail("E111", pos, "`" + self.show(t) + "` takes more than " + str(MAX_ARRAY) + " bytes; use a list, because arrays live on the stack")
+    ()
+  fn finite(self: inout Self, p: Prog, t: Int, seen: [Int], pos: Pos) -> () | Error:
+    let kind = self.all[t].kind
+    if kind == STRUCT:
+      if seen.contains(self.canon(t)):
+        return reader.fail("E110", pos, "`" + self.show(t) + "` contains itself, so it has no finite size; hold it in a list")
+      &self.find_fields(p, t)
+      var around = seen
+      &around.push(self.canon(t))
+      for i in 0..self.all[t].fields.len():
+        let f = self.all[t].fields[i].ty
+        &self.finite(p, f, around, pos)?
+    else if kind == ARRAY or kind == UNION:
+      for i in 0..self.all[t].parts.len():
+        let m = self.part(t, i)
+        &self.finite(p, m, seen, pos)?
+    ()
+
+fn plain(ns: [ast.Name]) -> [Str]:
+  ns.map(fn(n: ast.Name) -> Str:
+    n.s
+  )
+
+fn log2(n: Int) -> Int:
+  U64(n).trailing_zeros()
+
+# The value of an array's length. Anything too large is as bad as MAX_ARRAY + 1.
+fn count(text: Str) -> Int:
+  let s = text.replace("_", "")
+  let base = match s[0..min(2, s.len())]:
+    "0x" -> 16
+    "0b" -> 2
+    "0o" -> 8
+    _ -> 10
+  var n = 0
+  for i in reader.either(base == 10, 0, 2)..s.len():
+    if not reader.is_hex(s[i]):
+      return MAX_ARRAY + 1
+    n = n * base + reader.hex(s[i..i + 1])
+    if n > MAX_ARRAY:
+      return n
+  n

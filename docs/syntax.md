@@ -249,7 +249,8 @@ quote     = 'quote' BLOCK(any)
 ```ebnf
 arm       = pattern ['if' expr] '->' expr
           | pattern ['if' expr] BLOCK(stmt)
-pattern   = '_' | literal {'|' literal} | [NAME ':'] type | NAME ':' '_'
+pattern   = '_' | value {'|' value} | [NAME ':'] type | NAME ':' '_'
+value     = literal | NAME {'.' NAME}
 literal   = INT | '-' INT | FLOAT | '-' FLOAT | STRING | CHAR | 'true' | 'false'
 
 ```
@@ -264,7 +265,25 @@ match load_config(path, fs):
 
 ```
 
-A bare identifier in a pattern is always a type test, never a catch-all variable binding; to bind anything, write `other: _`. This prevents misspelled type names from silently matching everything. `[choice]`
+A bare name in a pattern is a type or a constant that is declared somewhere, never a catch-all variable binding; to bind anything, write `other: _`. Any other name is an error, and so is a variable, so a misspelled name never matches everything. `[choice]`
+
+```water
+const TAB = 9
+const NEWLINE = 10
+
+match byte:
+  TAB | NEWLINE | 32 -> skip()
+  ascii.QUOTE -> text()
+  _ -> word()
+
+```
+
+* Constants stand for their values. They combine with `|` and with literals, and one from another module is written `module.NAME`.
+* The constant must be a literal, or the name of another such constant. One that is computed cannot be a pattern.
+* The constant keeps its type: `const A: U8 = 1` never matches an `Int`.
+* A pattern lists either types or values, not both. A name that is both a type (a type parameter) and a constant is an error.
+* A value that an earlier arm without a guard lists, or that one arm lists twice, is an error, however it is written: `16`, `0x10` and a constant for it are the same value.
+* Values cover a type only if they are all there is, as for `Bool`. Matching an `Int` still needs `_`.
 
 The first `->` in an arm terminates the pattern, so a function type inside a pattern must be parenthesized.
 
@@ -659,7 +678,7 @@ Grammar test tree notation:
 5. Mutating methods require `&` before the receiver (`&items.push(3)`).
 6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` free for macros.
 7. Tasks are started with `scope.spawn(...)`, where `scope: Scope`. `with scope: Scope = Scope.default()` waits for them at the end of its block.
-8. Match arms use `pattern -> expr` or a block, and bare names are always type tests.
+8. Match arms use `pattern -> expr` or a block, and a bare name is a declared type or constant, never a binding.
 9. Property tests use `test "name" (xs: [Int]):`.
 10. Scoped capabilities (`cap` + `with`) are parameters, never ambient dynamic scope, so every signature shows its effects. A call may leave out trailing capabilities, which are then found by lexical scope (2.7). Call sites therefore do not always show them.
 11. Bundle members are named by the capability's name in snake case (`HttpClient` is `svc.http_client`).

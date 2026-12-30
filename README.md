@@ -67,7 +67,8 @@ bundles and auto-threading, tasks with
 - `cap Udp`: UDP sockets, without broadcast and multicast.
 - `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
   or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
-- `cap Process` runs other programs, with `run(command)` or `capture(command, input)`. There is no shell in between.
+- `cap Process` runs other programs, with `run(command)` or `capture(command, input)`, or with `start`, `send`,
+  `receive` and `stop` for one that runs next to this one. There is no shell in between.
 - `std.bytes`: `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time.
 - `std.path`: parts of paths, walks through folders, and `make_dirs`.
 - `cap Random` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
@@ -105,7 +106,7 @@ bundles and auto-threading, tasks with
 - A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
   Smaller integers then keep the lowest bits, as they do for other integers.
 - Storing a variable copies its value, unless the variable is never used again.
-- Every union has `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
+- Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   the first type of the union is the value. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
 - `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `str(a, b)` makes one from any values.

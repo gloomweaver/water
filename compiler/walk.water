@@ -1,0 +1,211 @@
+# Finds the variables from outside that a piece of code uses, and other questions about trees.
+import ast
+import prog
+
+type Expr = ast.Expr
+type Name = ast.Name
+
+# One mention of a variable. `change` is set where the code changes it.
+struct Use:
+  name: Name
+  change: Bool
+
+  fn key(self) -> Str:
+    prog.marked(self.name.s, self.name.mark)
+
+struct Walk:
+  bound: [Name] = []
+  out: [Use] = []
+
+  fn name(self: inout Self, n: Name, change: Bool):
+    for b in self.bound:
+      if b.mark == n.mark and b.s == n.s:
+        return ()
+    &self.out.push(Use(name: n, change: change))
+  fn change(self: inout Self, n: Name | None):
+    match n:
+      n: Name -> &self.name(n, true)
+      None -> ()
+  fn exprs(self: inout Self, es: [Expr]):
+    for e in es:
+      &self.expr(e)
+  fn args(self: inout Self, xs: [ast.Arg]):
+    for x in xs:
+      &self.expr(x.value)
+
+  fn expr(self: inout Self, e: Expr):
+    match e.kind:
+      n: Name -> &self.name(n, false)
+      l: ast.ListOf -> &self.exprs(l.items)
+      b: ast.Bin -> &self.exprs(b.sides)
+      i: ast.Index -> &self.exprs(i.sides)
+      u: ast.Un:
+        if u.op == "&":
+          &self.change(changed(u.of[0]))
+        &self.expr(u.of[0])
+      m: ast.Member -> &self.expr(m.of[0])
+      i: ast.Inst -> &self.expr(i.of[0])
+      t: ast.Try -> &self.expr(t.of[0])
+      c: ast.Comptime -> &self.expr(c.of[0])
+      c: ast.Call:
+        &self.expr(c.of[0])
+        &self.args(c.args)
+      i: ast.If:
+        &self.expr(i.cond[0])
+        &self.block(i.body)
+        &self.exprs(i.other)
+      m: ast.Match:
+        &self.expr(m.of[0])
+        &self.arms(m.arms)
+      l: ast.Lambda -> &self.fun(l.fun[0])
+      q: ast.Quote:
+        for h in q.holes:
+          &self.expr(h.value)
+      d: ast.Do -> &self.block(d.body)
+      _ -> ()
+
+  fn leave(self: inout Self, n: Int):
+    while self.bound.len() > n:
+      &self.bound.pop()
+  fn arms(self: inout Self, arms: [ast.Arm]):
+    for a in arms:
+      let k = self.bound.len()
+      match a.pat.kind:
+        b: ast.Bind -> &self.bound.push(b.name)
+        _ -> ()
+      match a.guard:
+        g: Expr -> &self.expr(g)
+        None -> ()
+      &self.expr(a.body)
+      &self.leave(k)
+  fn fun(self: inout Self, f: ast.Fun):
+    let k = self.bound.len()
+    for p in f.params:
+      &self.bound.push(p.name)
+    &self.block(f.body)
+    &self.leave(k)
+  fn block(self: inout Self, b: [ast.Stmt]):
+    let k = self.bound.len()
+    for s in b:
+      &self.stmt(s)
+    &self.leave(k)
+  fn stmt(self: inout Self, s: ast.Stmt):
+    match s.kind:
+      l: ast.Let:
+        &self.expr(l.value)
+        &self.bound.push(l.name)
+      a: ast.Assign:
+        &self.change(root(a.target))
+        &self.expr(a.target)
+        &self.expr(a.value)
+      r: ast.Return:
+        match r.value:
+          e: Expr -> &self.expr(e)
+          None -> ()
+      w: ast.While:
+        &self.expr(w.cond)
+        &self.block(w.body)
+      f: ast.For:
+        &self.expr(f.items)
+        let k = self.bound.len()
+        &self.bound.push(f.name)
+        &self.block(f.body)
+        &self.leave(k)
+      a: ast.Arena -> &self.block(a.body)
+      w: ast.WithValue:
+        &self.expr(w.value)
+        &self.bound.push(w.name)
+      w: ast.With:
+        for f in w.funs:
+          &self.fun(f)
+        &self.bound.push(w.name)
+      e: Expr -> &self.expr(e)
+      _ -> ()
+
+fn of(e: Expr) -> [Use]:
+  var w = Walk()
+  &w.expr(e)
+  w.out
+fn of_block(b: [ast.Stmt]) -> [Use]:
+  var w = Walk()
+  &w.block(b)
+  w.out
+fn of_arms(arms: [ast.Arm]) -> [Use]:
+  var w = Walk()
+  &w.arms(arms)
+  w.out
+fn of_funs(fs: [ast.Fun]) -> [Use]:
+  var w = Walk()
+  for f in fs:
+    &w.fun(f)
+  w.out
+
+# The variable that a place belongs to
+fn root(e: Expr) -> Name | None:
+  match e.kind:
+    n: Name -> n
+    m: ast.Member -> root(m.of[0])
+    i: ast.Index -> root(i.sides[0])
+    _ -> None
+
+# The variable that `&e` changes
+fn changed(e: Expr) -> Name | None:
+  match e.kind:
+    t: ast.Try -> changed_by_call(t.of[0])
+    ast.Call -> changed_by_call(e)
+    _ -> root(e)
+fn changed_by_call(e: Expr) -> Name | None:
+  match e.kind:
+    t: ast.Try -> changed_by_call(t.of[0])
+    c: ast.Call:
+      match c.of[0].kind:
+        m: ast.Member -> root(m.of[0])
+        _ -> None
+    _ -> root(e)
+
+# What an argument `&place` changes. Other arguments change nothing.
+fn changed_arg(e: Expr) -> Name | None:
+  match e.kind:
+    u: ast.Un:
+      if u.op == "&":
+        return root(u.of[0])
+      None
+    _ -> None
+
+fn changes(us: [Use], n: Name) -> Bool:
+  for u in us:
+    if u.change and u.name.mark == n.mark and u.name.s == n.s:
+      return true
+  false
+
+fn is_range(e: Expr) -> Bool:
+  match e.kind:
+    b: ast.Bin -> b.op.starts_with("..")
+    _ -> false
+fn is_lit(e: Expr) -> Bool:
+  match e.kind:
+    ast.Num -> true
+    u: ast.Un -> u.op == "neg" and is_lit(u.of[0])
+    _ -> false
+
+# The mark of the name that a call starts with.
+fn head_mark(e: Expr) -> Int:
+  match e.kind:
+    n: Name -> n.mark
+    m: ast.Member -> head_mark(m.of[0])
+    i: ast.Index -> head_mark(i.sides[0])
+    c: ast.Call -> head_mark(c.of[0])
+    i: ast.Inst -> head_mark(i.of[0])
+    t: ast.Try -> head_mark(t.of[0])
+    u: ast.Un -> head_mark(u.of[0])
+    _ -> 0
+
+# Whether evaluating a simple expression calls anything.
+fn calls(e: Expr) -> Bool:
+  match e.kind:
+    Name | ast.Num | ast.Text | ast.Chr | Bool | () -> false
+    u: ast.Un -> calls(u.of[0])
+    m: ast.Member -> calls(m.of[0])
+    b: ast.Bin -> calls(b.sides[0]) or calls(b.sides[1])
+    i: ast.Index -> calls(i.sides[0]) or calls(i.sides[1])
+    _ -> true

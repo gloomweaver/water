@@ -2051,30 +2051,36 @@ impl Gen {
         // Check every pattern and coverage first, so that errors point at the match.
         let mut left: Vec<T> = ms.clone();
         let (mut open, mut seen_true, mut seen_false) = (true, false, false);
-        let mut pats = vec![];
+        let (mut pats, mut covered) = (vec![], HashSet::new());
         for a in arms {
             if !open || left.is_empty() { return err("E102", a.pos, "this arm can never run: the arms above cover everything"); }
-            let t = match &a.pat {
-                Pat::Any | Pat::Bind(_, None) => { if a.guard.is_none() { open = false; } None }
-                Pat::Bind(n, Some(t)) => Some(self.ty(t, n.pos)?),
-                Pat::Is(t) => Some(self.ty(t, a.pos)?),
-                Pat::Lits(ls) => {
-                    for l in ls { if let ExprKind::Bool(b) = l.kind { if a.guard.is_none() { if b { seen_true = true } else { seen_false = true } } } }
-                    None
-                }
+            let (t, values) = match &a.pat {
+                Pat::Any | Pat::Bind(_, None) => { if a.guard.is_none() { open = false; } (None, None) }
+                Pat::Bind(n, Some(t)) => (Some(self.ty(t, n.pos)?), None),
+                Pat::Is(t) => match self.constants(t)? { Some(vs) => (None, Some(vs)), None => (Some(self.ty(t, a.pos)?), None) },
+                Pat::Lits(ls) => (None, Some(ls.iter().map(|l| self.pattern_value(l)).collect::<Res<Vec<_>>>()?)),
             };
+            let mut here = vec![];
+            for v in values.iter().flatten() {
+                let Some(m) = v.member(&ms) else { continue };
+                let key = (m.key(), v.key());
+                if covered.contains(&key) || here.contains(&key) { return err("E102", v.lit.pos, "an arm can never run for a value that is already listed above it"); }
+                here.push(key);
+                if let (ExprKind::Bool(b), None) = (&v.lit.kind, &a.guard) { if *b { seen_true = true } else { seen_false = true } }
+            }
+            if a.guard.is_none() { covered.extend(here); }
             if let Some(t) = &t {
                 for m in t.members() { if !ms.iter().any(|x| x.same(&m)) { return err("E100", a.pos, format!("the value is `{}`, which is never `{m}`", v.t)); } }
                 if a.guard.is_none() { left.retain(|x| !t.members().iter().any(|m| m.same(x))); }
             }
             if seen_true && seen_false { left.retain(|x| !matches!(x, T::Bool)); }
-            pats.push(t);
+            pats.push((t, values));
         }
         if open && !left.is_empty() { return err("E102", pos, format!("`match` does not cover `{}`", T::union(left))); }
 
         let end = self.label();
         let mut bs: Vec<(Option<String>, Box<dyn FnOnce(&mut Gen) -> Res<V> + '_>)> = vec![];
-        for (a, t) in arms.iter().zip(pats) {
+        for (a, (t, values)) in arms.iter().zip(pats) {
             let (next, v, ms, tag) = (self.label(), v.clone(), ms.clone(), tag.clone());
             let nx = next.clone();
             bs.push((Some(next), Box::new(move |g: &mut Gen| {
@@ -2098,14 +2104,13 @@ impl Gen {
                         g.place_label(&yes);
                     }
                 }
-                match &a.pat {
-                    Pat::Bind(n, _) => { let x = match &t { Some(t) => as_type(g, t), None => v.clone() }; g.bind_value(n, x); }
-                    Pat::Lits(ls) => {
+                match (&a.pat, values) {
+                    (Pat::Bind(n, _), _) => { let x = match &t { Some(t) => as_type(g, t), None => v.clone() }; g.bind_value(n, x); }
+                    (_, Some(values)) => {
                         let yes = g.label();
-                        for l in ls {
-                            let more = g.label();
-                            let hit = |m: &&T| match &l.kind { ExprKind::Num(n) => if n.contains(['.', 'e']) && !n.contains('x') { m.float() } else { m.int() || m.float() }, ExprKind::Str(_) => matches!(m, T::Str), ExprKind::Char(_) => matches!(m, T::Char), _ => matches!(m, T::Bool) };
-                            let Some(m) = ms.iter().find(hit).cloned() else { return err("E100", l.pos, format!("the value is `{}`, which never equals this", v.t)) };
+                        for value in values {
+                            let (l, more) = (&value.lit, g.label());
+                            let Some(m) = value.member(&ms) else { return err("E100", l.pos, format!("the value is `{}`, which never equals this", v.t)) };
                             if let Some(tag) = &tag {
                                 let (k, same) = (g.tag(&m), g.label());
                                 let c = g.op('w', format!("ceql {tag}, {k}"));
@@ -2140,6 +2145,50 @@ impl Gen {
         if owned { self.fx().cleanups.retain(|c| c.id != v.life); }
         self.fx().pins.pop();
         Ok(r)
+    }
+
+    /// The values that a pattern without literals stands for, or `None` if it names types.
+    fn constants(&mut self, t: &Ty) -> Res<Option<Vec<Value>>> {
+        let parts = if let Ty::Union(ts) = t { &ts[..] } else { std::slice::from_ref(t) };
+        let module = self.env().module;
+        let (mut out, mut other) = (vec![], None);
+        for t in parts {
+            match t {
+                Ty::Path(pos, n, args, mark) if args.is_empty() && matches!(self.lookup_decl(module, n, *mark), Some((_, _, Decl::Const(_)))) => {
+                    let e = Expr { pos: *pos, kind: ExprKind::Id(Name { s: n.clone(), mark: *mark, pos: *pos }) };
+                    if self.env().tvars.contains_key(n) { return err("E122", *pos, format!("`{n}` is both a type and a constant here")); }
+                    out.push(self.pattern_value(&e)?);
+                }
+                t => other = Some(t),
+            }
+        }
+        if out.is_empty() { return Ok(None); }
+        if other.is_some() { return err("E100", out[0].lit.pos, "a pattern lists either types or values, not both"); }
+        Ok(Some(out))
+    }
+    /// A literal, or the literal that a constant stands for.
+    fn pattern_value(&mut self, e: &Expr) -> Res<Value> {
+        let (mut at, mut lit, mut ty) = (self.env().module, e.clone(), None);
+        for _ in 0..100 {
+            let name = match &lit.kind {
+                ExprKind::Id(n) => n.clone(),
+                ExprKind::Field(b, m) => if let ExprKind::Id(n) = &b.kind { Name { s: format!("{}.{m}", n.s), ..n.clone() } } else { break },
+                ExprKind::Un("neg", a) => { let ExprKind::Num(n) = &a.kind else { break }; let k = ExprKind::Num(format!("-{n}")); lit = Expr { pos: e.pos, kind: k }; continue; }
+                ExprKind::Num(_) | ExprKind::Str(_) | ExprKind::Char(_) | ExprKind::Bool(_) => {
+                    let named = matches!(e.kind, ExprKind::Id(_));
+                    let own = match &lit.kind { ExprKind::Num(n) if is_float(n) => T::F64, ExprKind::Num(_) => INT, ExprKind::Str(_) => T::Str, ExprKind::Char(_) => T::Char, _ => T::Bool };
+                    return Ok(Value { lit: Expr { pos: e.pos, kind: lit.kind }, ty: ty.or(named.then_some(own)) });
+                }
+                _ => break,
+            };
+            let Some((m, _, Decl::Const(c))) = self.lookup_decl(at, &name.s, name.mark) else {
+                if at == self.env().module && matches!(e.kind, ExprKind::Id(_)) && ty.is_none() { return err("E101", e.pos, format!("no constant named `{}`", name.s)); }
+                break;
+            };
+            if let (Some(t), None) = (&c.0, &ty) { ty = Some(self.ty_in(t, &Env { module: m, ..Default::default() }, c.1.pos)?); }
+            (at, lit) = (m, c.1.clone());
+        }
+        err("E102", e.pos, "a constant in a pattern must stand for a literal")
     }
 
     // -------------------------------------------------------- functions as values, handlers, tasks
@@ -4152,6 +4201,39 @@ impl Gen {
         if let Some(s) = self.sites.first() { return err("E130", s.pos, "code that macros run cannot use `comptime`; it already runs at compile time"); }
         write!(self.out, "data $macros = align 8 {{ l {sym} }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_macro_serve(l $macros)\n\tret %r\n}}\n").unwrap();
         { self.check_tasks()?; Ok(self.output()) }
+    }
+}
+
+fn is_float(n: &str) -> bool { !n.contains('x') && n.contains(['.', 'e', 'E']) }
+
+/// A value in a pattern. `ty` is the type of the constant that it comes from.
+struct Value { lit: Expr, ty: Option<T> }
+impl Value {
+    /// The first of these types that the value belongs to
+    fn member(&self, ms: &[T]) -> Option<T> {
+        ms.iter().find(|m| match (&self.ty, &self.lit.kind) {
+            (Some(t), _) => t.same(m),
+            (_, ExprKind::Num(n)) => m.float() || m.int() && !is_float(n),
+            (_, ExprKind::Str(_)) => matches!(m, T::Str),
+            (_, ExprKind::Char(_)) => matches!(m, T::Char),
+            _ => matches!(m, T::Bool),
+        }).cloned()
+    }
+    /// The same text for every way to write one value
+    fn key(&self) -> String {
+        match &self.lit.kind {
+            ExprKind::Num(n) => {
+                let s = n.replace('_', "");
+                let (neg, d) = s.strip_prefix('-').map_or((false, &s[..]), |d| (true, d));
+                let base = match d.get(..2) { Some("0x") => 16, Some("0o") => 8, Some("0b") => 2, _ => 10 };
+                match i128::from_str_radix(if base == 10 { d } else { &d[2..] }, base) {
+                    Ok(i) => (if neg { -i } else { i }).to_string(),
+                    Err(_) => (s.parse::<f64>().unwrap_or(f64::INFINITY) + 0.0).to_string(),
+                }
+            }
+            ExprKind::Str(s) | ExprKind::Char(s) => unescape(s),
+            k => format!("{}", matches!(k, ExprKind::Bool(true))),
+        }
     }
 }
 

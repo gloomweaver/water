@@ -1,0 +1,115 @@
+# The modules of a program, as the driver loads them. Nothing here changes while code is generated.
+import ast
+
+# Where a declaration is: `at` counts in the table for its kind.
+struct Decl:
+  kind: Int
+  at: Int
+const FUN = 0
+const C_FUN = 1
+const STRUCT = 2
+const CAP = 3
+const BUNDLE = 4
+const ALIAS = 5
+const CONST = 6
+
+struct Module:
+  name: Str
+  decls: Map<Str, Decl> = Map<Str, Decl>()
+  imports: Map<Str, Int> = Map<Str, Int>()
+  tests: [ast.Test] = []
+
+struct Struct:
+  generics: [Str]
+  fields: [ast.Field]
+  funs: Map<Str, Int>  # their places in `Prog.funs`
+struct Cap:
+  generics: [Str]
+  funs: [ast.Fun]
+
+# A C type. `inner` is what a pointer points to, or the result and the parameters of a function.
+struct CTy:
+  kind: Int
+  bits: Int = 0
+  flag: Bool = false  # signed, `const` or variadic
+  name: Str = ""  # of a struct, or a description of something that Water has no type for
+  why: Str = ""  # perhaps `, which ...`
+  inner: [CTy] = []
+const C_VOID = 0
+const C_BOOL = 1
+const C_F32 = 2
+const C_F64 = 3
+const C_INT = 4
+const C_PTR = 5
+const C_FN = 6
+const C_STRUCT = 7
+const C_OTHER = 8
+
+# A function from a C header. `home` is the module that has the structs.
+struct CFun:
+  home: Str
+  sym: Str
+  params: [CTy]
+  ret: CTy
+  variadic: Bool
+
+# `name` is the key in `decls`: with a mark if a macro introduced the name.
+struct Found:
+  module: Int
+  name: Str
+  decl: Decl
+
+struct Prog:
+  mods: [Module] = []
+  files: [Str] = []
+  marks: Map<Int, Int> = Map<Int, Int>()  # the module that each expansion's macro comes from
+  funs: [ast.Fun] = []
+  c_funs: [CFun] = []
+  structs: [Struct] = []
+  caps: [Cap] = []
+  bundles: [[ast.Name]] = []
+  aliases: [ast.Alias] = []
+  consts: [ast.Const] = []
+
+  fn home(self, module: Int, mark: Int) -> Int:
+    if mark == 0:
+      return module
+    self.marks.get(mark).value_or(module)
+
+  # Finds a declaration. Names that a macro introduced belong to the macro's module, unless the same expansion declared them.
+  fn find(self, module: Int, name: Str, mark: Int) -> Found | None:
+    let home = self.home(module, mark)
+    if mark > 0:
+      let own = marked(name, mark)
+      for m in [module, home]:
+        if self.mods[m].decls.has(own):
+          return Found(module: m, name: own, decl: self.mods[m].decls[own])
+    var m = home
+    var n = name
+    match name.find("."):
+      None -> ()
+      i: Int:
+        let alias = name[0..i]
+        if not self.mods[home].imports.has(alias):
+          return None
+        m = self.mods[home].imports[alias]
+        n = name[i + 1..name.len()]
+    # The system's side of each capability must stay out of reach: calling it would need no token.
+    if m == 0 and home != 0 and n.starts_with("native_"):
+      return None
+    if self.mods[m].decls.has(n):
+      return Found(module: m, name: n, decl: self.mods[m].decls[n])
+    if home != 0 and n.starts_with("native_"):
+      return None
+    if self.mods[0].decls.has(n):
+      return Found(module: 0, name: n, decl: self.mods[0].decls[n])
+    None
+
+  # The module that an imported name stands for
+  fn imported(self, module: Int, n: ast.Name) -> Int | None:
+    self.mods[self.home(module, n.mark)].imports.get(n.s)
+
+fn marked(name: Str, mark: Int) -> Str:
+  if mark == 0:
+    return name
+  name + "'" + str(mark)

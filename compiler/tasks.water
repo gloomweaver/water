@@ -1,0 +1,75 @@
+# Checks what tasks need, following capabilities from each function to its callers.
+import reader
+import emit
+import text
+
+type Pos = reader.Pos
+type Error = reader.Error
+type Need = emit.Need
+
+fn unseen(name: Str, pos: Pos) -> Error:
+  reader.fail("E125", pos, f("a task uses `{name}`, but the calls that give it cannot all be seen here; take it as a parameter of a function that is called by name"))
+
+struct Pair:
+  what: Int
+  scope: Int
+
+fn check(g: inout emit.Gen) -> () | Error:
+  var todo = replace(&g.needs, [])
+  var seen = Map<Pair, Bool>()
+  while not todo.is_empty():
+    let n = (&todo.pop()).expect("a need")
+    let key = Pair(what: n.what, scope: n.scope)
+    if n.what != n.scope and not seen.has(key):
+      &seen.set(key, true)
+      if n.scope < 0:
+        shared(g, n, &todo)?
+      else:
+        outlives(g, n, &todo)?
+  ()
+
+# Several threads can use the capability only if nothing behind it changes a variable.
+fn shared(g: emit.Gen, n: Need, todo: inout [Need]) -> () | Error:
+  let o = g.origins[n.what]
+  match o.kind:
+    emit.FROM_HANDLER:
+      if o.changing != "":
+        return reader.fail("E125", n.pos, f("a task uses `{n.name}`, but the handler `{o.name}` uses the variable `{o.changing}`, which can change; tasks can send values through a `Chan` instead"))
+      for u in o.uses:
+        &todo.push(Need(what: u, scope: -1, name: n.name, pos: n.pos))
+    emit.FROM_PARAM:
+      for c in callers(g, o.name, n)?:
+        for from in c.caps[o.at]:
+          &todo.push(Need(what: from, scope: -1, name: n.name, pos: c.pos))
+    _ -> ()
+  ()
+
+# The capability must live longer than the scope.
+fn outlives(g: emit.Gen, n: Need, todo: inout [Need]) -> () | Error:
+  let o = g.origins[n.what]
+  let s = g.origins[n.scope]
+  # A handler for `Scope` may pass its tasks on to the scopes it uses.
+  if s.kind == emit.FROM_HANDLER:
+    for u in s.uses:
+      if g.origins[u].scope:
+        &todo.push(Need(what: n.what, scope: u, name: n.name, pos: n.pos))
+  if s.kind == emit.FROM_PARAM and s.name == "":
+    return unseen(n.name, n.pos)
+  if s.kind == emit.FROM_PARAM and o.kind == emit.FROM_PARAM and s.name == o.name:
+    for c in callers(g, o.name, n)?:
+      for what in c.caps[o.at]:
+        for scope in c.caps[s.at]:
+          &todo.push(Need(what: what, scope: scope, name: n.name, pos: c.pos))
+  else if n.what > n.scope:
+    return reader.fail("E125", n.pos, f("a task uses `{n.name}`, but its scope lasts longer than `{n.name}`; bind the scope after it"))
+  ()
+
+# The calls of the function `sym`, which has to be one that is only called by name.
+fn callers(g: emit.Gen, sym: Str, n: Need) -> [emit.Passed] | Error:
+  if sym == "":
+    return unseen(n.name, n.pos)
+  if g.valued.has(sym):
+    return unseen(n.name, g.valued[sym])
+  if g.passed.has(sym):
+    return g.passed[sym]
+  []
