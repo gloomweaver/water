@@ -57,8 +57,8 @@ bundles and auto-threading, tasks with
 - Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
   cancels a task, so a scope that is left while a task waits on an open channel never ends.
   C code reached through `cap Ffi.Unsafe` must be safe to call from several threads.
-- Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
-  sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
+- Macros that compute run as separate native processes with a time limit, in a sandbox of the operating system, and with only
+  the capabilities that `project.water` gives them. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
 - C interop: `#import` reads a header. Functions, constants, enums, structs by value and callbacks work. Global variables,
   function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not.

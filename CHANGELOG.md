@@ -5,8 +5,14 @@ fixes things.
 
 ## Unreleased
 
+**Programs may need changes for this:**
+
+* The operating system holds each program to the capabilities of its `main`: C code in it, and the programs that it starts. So a program that runs
+  `make` needs `cap Fs` next to `cap Proc`, and one with SQLite needs `cap Fs`. `water build --no-lockdown` turns it off.
+
 **New:**
 
+* Macros and `comptime` code run in a sandbox of the operating system. `--no-sandbox` turns it off.
 * Limits: `cap Fs.limit(read: "config/**")` in types and `fs.limit(read: "{dir}/**")` in code, also for `Net`, `Env`, `Proc`, `Stdio` and `Clock`.
   The compiler rejects what it can see, and the program checks the rest before each operation. Links cannot lead out of a limited `Fs`.
 * `project.water`: the name and main file of a project, what the program may do, its libraries and macros, and what each of them may do. A library

@@ -203,7 +203,7 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 * **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
   and command lines.
 * **Limits:** There is no TLS, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread, and integers wrap around when they overflow.
-* **Be careful:** building a program runs its macros with your rights. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
+* **Be careful:** building a program runs its macros. They run in a sandbox, but that is new. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
 
 ## More
 

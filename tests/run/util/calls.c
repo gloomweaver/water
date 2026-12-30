@@ -1,5 +1,14 @@
 #include "calls.h"
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 struct call_int call_int(struct call_int s) { s.a++; s.b = !s.b; return s; }
 point pt_swap(point p) { return (point){p.y, p.x}; }
 vec3 vec3_scale(vec3 v, double k) { return (vec3){v.a * k, v.b * k, v.c * k}; }
@@ -23,3 +32,23 @@ void call_kept(void) { kept(); }
 static void *run(void *f) { ((void (*)(void))f)(); return 0; }
 void on_thread(void (*f)(void)) { pthread_t t; pthread_create(&t, 0, run, (void *)f); pthread_join(t, 0); }
 int rows(int (*f)(void *, int, char **)) { char *r[] = {"id", "title", 0}; return f(0, 2, r); }
+static int opens(const char *path, int how) { int fd = open(path, how); if (fd >= 0) close(fd); return fd >= 0; }
+int try_read(const char *path) { return opens(path, O_RDONLY); }
+int try_write(const char *path) { return opens(path, O_WRONLY); }
+int try_start(void) {
+  pid_t p = fork(); int st = 0;
+  if (p == 0) { char *a[] = {"/usr/bin/true", 0}; execv(a[0], a); _exit(1); }
+  return p > 0 && waitpid(p, &st, 0) == p && st == 0;
+}
+static int try_port(int port, int own) {
+  int s = socket(AF_INET, SOCK_STREAM, 0); if (s < 0) return 0;
+  struct sockaddr_in a; memset(&a, 0, sizeof a); a.sin_family = AF_INET; a.sin_port = htons(port); a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int e = (own ? bind : connect)(s, (struct sockaddr *)&a, sizeof a) ? errno : 0; close(s);
+  // Nobody listens there, so being refused by the other side is the best that can happen.
+  return e == 0 || e == ECONNREFUSED || e == EADDRINUSE;
+}
+int try_connect(int port) { return try_port(port, 0); }
+int try_listen(int port) { return try_port(port, 1); }
+int try_signal(void) { return kill(getppid(), 0) == 0; }
+static void *same(void *x) { return x; }
+int try_thread(void) { pthread_t t; return pthread_create(&t, 0, same, 0) == 0 && pthread_join(t, 0) == 0; }

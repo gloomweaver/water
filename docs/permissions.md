@@ -166,3 +166,35 @@ The file is optional, stands in the project's top folder, and **is data that nev
 * `project.local.water`, which git should ignore, may replace `let` lines. `WATER_DENY="Proc, Fs.write"` takes away for one build. `water config` prints the result as JSON.
 * **Without a file name**, `water build`, `run`, `check`, `test` and `ir` take `main` from here, and the program gets the name of the project.
 * `import project` gives code the `cap` names of the file: `api: cap project.AppData`.
+
+## The sandbox while building
+
+Programs that run **while building** run in a sandbox of the operating system: macros and `comptime` code. That is Landlock and seccomp on Linux, and the sandbox that `sandbox-exec` uses on macOS.
+
+* A macro can read what its entry says, and has no network. The system only knows whole folders. So the sandbox opens the folder in front of the first `*`, and the capability itself checks the rest.
+* A program that a macro starts is in the same sandbox. It can also read what programs need to work: `/usr`, `/etc` and the like, and the folders in `PATH`.
+* **If the system has no sandbox, the build stops** and says so. `--no-sandbox` goes on without one. Nothing else turns it off.
+* The C compiler, which reads headers and links programs, is not in the sandbox.
+
+## The lockdown of the finished program
+
+The compiler holds Water code to its capabilities. The operating system holds the whole program to them, C code included, with the same means as the sandbox above.
+
+* **Always on**, also for a program in one file and for `water run` and `water test`. The rules are the capabilities that `main` takes, with their limits. `app: caps:` makes them tighter. They apply before `main` starts, but after the constructors of C libraries. For `water test`, they are what all tests of the file take together.
+* So C code gets what `main` has: a program that keeps an SQLite file needs `Fs` next to `Ffi.Unsafe`.
+* **Programs that it starts** through `Proc` are held to the same rules. So a program that runs `make` needs `Fs` too, and one that runs `curl` needs `Net`. They can always read what the sandbox above lists. `sudo` works only if `main` takes `Fs`, `Net` and `Proc` without limits: then there is nothing to hold, and no lockdown.
+* **Folders, not files:** A rule opens the folder with the file, or the one in front of the first `*`. If that does not exist when the program starts, it opens the nearest folder around it.
+* **Which program** `Proc.limit(exec: "git")` allows is only checked for Water code. C code could start another one, with the same rules.
+* The system cannot check the names of hosts. `Net.limit(connect: "api.example.com:443")` binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with `Net` can also read `/etc`, which the name service needs.
+* `Env`, `Stdio`, `Clock` and `Rand` bind Water code only.
+* On macOS a sandbox cannot stand in another one. A program that already runs in one stays in that and gets none of its own.
+* **If the system cannot do it, the program does not start** and says so. `water build --no-lockdown` makes a program without one. Linux needs Landlock, which came with 5.13.
+* **Cost:** about 0.1 ms when a program starts (measured on Linux), and nothing if there is nothing to hold.
+
+## What this does not protect against
+
+* **C code:** With `Ffi.Unsafe` it can read and change all memory of the program, and use everything that `main` was given.
+* **Macros of a library** write code into your functions. They cannot use your capabilities by themselves, but a macro that makes the name of one of
+  your variables on purpose, with `Ast.ident`, can. Look at the macros of a library before you use them.
+* **Names of hosts:** Whoever controls the DNS of an allowed name decides which machine it is.
+* **Mistakes** in the compiler, the runtime or the sandbox. See [SECURITY.md](../SECURITY.md).

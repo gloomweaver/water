@@ -22,7 +22,7 @@ To build it instead, with Node.js 22 or newer: `cd editors/vscode && npm ci && n
 
 ## Safety
 
-Checking a program runs its macros, with all your rights ([SECURITY.md](../../SECURITY.md)). So the extension starts the compiler only in folders
+Checking a program runs its macros, in a sandbox that is still new ([SECURITY.md](../../SECURITY.md)). So the extension starts the compiler only in folders
 that you trust. In others there is only highlighting.
 
 ## Other editors

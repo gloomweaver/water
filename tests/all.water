@@ -21,7 +21,8 @@ struct Setup:
 
 type Fail = FsError | ProcError | IoError
 
-cap System = Fs + Proc + Env + Stdio + Rand + Clock
+# `Net` is for the programs that it starts, which cannot have more than this one.
+cap System = Fs + Proc + Env + Stdio + Rand + Clock + Net
 
 fn main(sys: cap System) -> Int | Fail:
   let water = sys.env.get("WATER_BIN") ?? "target/bootstrap/water"
@@ -44,7 +45,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
   if wanted(parts, "memory"):
     for f in tests_in("tests/run", ".water")?:
       # Failing property tests stop in the middle of a function, which leaves its memory behind.
-      if path.stem(f) != "proptest":
+      # The tests of the lockdown need one.
+      if path.stem(f) != "proptest" and not f.contains("/lockdown/"):
         jobs.push!(Job(kind: "memory", name: f))
   if wanted(parts, "check"):
     for f in tests_in("tests/check", ".txt")?:
@@ -216,7 +218,8 @@ fn memory(j: Job, set: Setup, sys: cap System) -> Str | Fail:
     return ""
   let options = if set.mac then "detect_leaks=0" else "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90"
   let vars = ["WATER_BACKEND=qbe", "CC={set.dir}/cc", "XDG_CACHE_HOME={set.dir}/cache", "ASAN_OPTIONS=" + options]
-  let o = water(set, vars, ["run", "-L" + set.dir, "-lcalls", j.name], "")?
+  # The leak checker stops the program and looks at it from outside, which a program under a lockdown cannot do.
+  let o = water(set, vars, ["run", "--no-lockdown", "-L" + set.dir, "-lcalls", j.name], "")?
   return "  code {o.code}\n{o.err}" if o.code != 0
   differs(want, o.out, o.err)
 

@@ -18,7 +18,7 @@ not mean that somebody tried to break it.
 | Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
 | `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Fs` | Experimental. Tested with fixed cases. |
 | `cap Net`, `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
-| Macros and `comptime` | Experimental, and **not a sandbox**. See below. |
+| Macros and `comptime` | Experimental, in a sandbox of the operating system. See below. |
 | C interop | Experimental, and unsafe by nature. See below. |
 
 ## What Water protects
@@ -31,14 +31,15 @@ not mean that somebody tried to break it.
 
 ## What Water does not protect
 
-- **Building runs code.** Macros that compute and `comptime` run as separate native processes with **all your rights**. The
-  language gives them only what `macros:` in `project.water` lists, and a time limit stops them, but the operating system does not confine them. A bug in
-  the compiler is enough to get out. This holds for `water check`, `water lint` and `water lsp`, too, so
-  opening a file in an editor can run its macros. The VS Code extension waits until you trust the folder. Do not build or check code that you do not trust,
-  except in a container or a virtual machine. `water fmt` runs nothing.
-- **`cap Ffi.Unsafe` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi.Unsafe`
-  holds every other capability. Water checks the types of a call against the C header, but not lengths, lifetimes, or
-  whether the library may be called from several threads.
+- **Building runs code.** Macros that compute and `comptime` run as separate native processes, also for `water check`, `water lint` and
+  `water lsp`, so opening a file in an editor can run its macros. The language gives them only what `macros:` in `project.water` lists, the
+  operating system holds them to that, and a time limit stops them. All of this is young. `project.water` belongs to the project, so
+  look at its `macros:` before you build something that you do not trust, or use a container or a virtual machine. The VS Code extension waits until
+  you trust the folder. `water fmt` runs nothing. The C compiler, which reads headers and links programs, is not in a sandbox.
+- **`cap Ffi.Unsafe` is everything that the program has.** C code can read and write all memory, so it can use each capability that `main`
+  takes. The operating system holds the program to those (Landlock and seccomp on Linux, the sandbox on macOS), but only to whole folders and to
+  ports. [docs/permissions.md](docs/permissions.md) says what else it does not see. Water checks the types of a call against the C header,
+  but not lengths, lifetimes, or whether the library may be called from several threads.
 - **`cap Fs` is all files.** `fs.limit(read: "data/**")` and `cap Fs.limit(...)` in a type limit it, and links cannot lead out. The
   limits are checks inside the program, so they hold for Water code and not for C code.
 - **UDP senders can be forged.** The address in a `Packet` proves nothing, so an answer may go to someone who never asked.

@@ -714,7 +714,7 @@ Macros are ordinary Water functions. Without an entry in `project.water` they ha
 * **Execution model:** Macros compile and run at compile time as separate native processes.
 * **Capabilities:** A macro can ask for some after its other parameters, `macro embed(path, fs: cap Fs):`. Calls do not mention them. The project has to allow them under `macros:` in `project.water`, and the limits there apply. Only `Fs` with `read`, and `Proc` with `exec`, are possible. Paths start at the folder of `project.water`.
 * **Resource limit:** Macro processes are terminated if execution exceeds a timeout, 10 seconds by default. The build option `--macro-timeout=SECONDS` changes it, and `run`, `check` and `test` accept it too. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.
-* **Security note:** Macros run as native binaries, and nothing isolates them from the system. Do not build code whose macros you do not trust.
+* **Sandbox:** The operating system holds these processes to the same capabilities, so they have no network and see no files but what `project.water` allows. [permissions.md](permissions.md) has the details.
 
 `Ast.expand(node)` gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. `node` can be an expression, statements or items.
 

@@ -770,7 +770,7 @@ fn decode(s: Str, at: inout Int) -> Node:
 
 # The program's IR, or a printed error. `notes` gets what should change but still works. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
 fn compile(main: Str, entry: Int, release: Bool, flags: [Str], limit: Int, notes: inout [Str], sys: cap System) -> Str | IoError:
-  var l = Loader(flags: flags, limit: limit)
+  var l = loader(flags, limit)
   var old = Map()
   let code = generate(&l, main, entry, release, &old)
   for o in old.values():
@@ -781,13 +781,23 @@ fn compile(main: Str, entry: Int, release: Bool, flags: [Str], limit: Int, notes
     s: Str -> s
     e: Error -> IoError(msg: l.show(e))
 
+fn loader(flags: [Str], limit: Int) -> Loader:
+  var l = Loader(flags: flags.filter(is_c_flag), limit: limit)
+  l.p.unlocked = flags.contains("--no-lockdown")
+  l.p.unboxed = flags.contains("--no-sandbox")
+  l
+fn is_c_flag(a: Str) -> Bool:
+  a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
+
 # What an editor wants to know about a program: the checker with its notes, and all errors.
 struct Look:
   l: Loader
   g: emit.Gen
 # `root` is the folder that imports start from, or empty for the one of `main`.
 fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sys: cap System) -> Look:
-  var l = Loader(flags: flags, limit: limit, root: root, host: Host(loose: true, open: open))
+  var l = loader(flags, limit)
+  l.root = root
+  l.host = Host(loose: true, open: open)
   let file = path.name(main)
   let settings = file == PROJECT or file == "project.local.water"
   if settings:
@@ -994,7 +1004,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
     command.push!(x)
   if not whole:
     command.push!(rt)
-  for x in flags:
+  for x in flags.filter(is_c_flag):
     command.push!(x)
   command.push!("-lpthread")
   command.push!("-lm")

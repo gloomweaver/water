@@ -5110,13 +5110,16 @@ fn over_ceiling(g: inout Gen, p: Prog, f: emit.FnRef, env: Env) -> Str | Error:
 
 # The system's capability of the type `t`, as data.
 fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
+  native_of(&g, p, given_cap(&g, p, t, whom)?, pos, whom)
+# The capability as `whom` gets it
+fn given_cap(g: inout Gen, p: Prog, t: Int, whom: Str) -> Int | Error:
   let i = g.ts.all[t]
   if i.kind == CAP and i.limits.is_empty():
     # What `project.water` limits stays limited, although the type does not say so.
     let given = granted(&g, p, whom)?
     for h in given.caps:
-      return native_of(&g, p, h, pos, whom) if g.ts.all[h].id == i.id
-  native_of(&g, p, t, pos, whom)
+      return h if g.ts.all[h].id == i.id
+  t
 fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var cells = []
   var i = g.ts.all[t]
@@ -5169,8 +5172,16 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   if entry != MAIN:
     let tests = p.mods[m].tests
     var table = ""
+    var held = []
     for i in 0..tests.len():
       let sym = "$test" + str(g.id!())
+      for x in tests[i].params:
+        let ty = x.ty
+        if ty is ast.Ty:
+          let t = g.ts.resolve!(p, ty, Env(module: m))?
+          if g.ts.is_cap(t):
+            for c in g.ts.caps(t):
+              held.push!(c)
       attempt(&g, p, TestCase(module: m, at: i), sym)?
       let d = g.text!(reader.unescape(tests[i].name))
       let random = if tests[i].params.is_empty() then "0" else "1"
@@ -5179,7 +5190,8 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
     if entry == TESTS:
       let n = str(tests.len())
       g.out += "data $tests = align 8 {{ {table}l 0 }}\n"
-      serve(&g, "call $rt_run_tests(l $tests, l {n})")
+      let locked = lock(&g, p, held, "app")?
+      serve(&g, locked, "call $rt_run_tests(l $tests, l {n})")
       return output(&g, p)
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
   return output(&g, p) if at < 0 and entry == CHECK
@@ -5190,22 +5202,67 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   drain(&g, p)?
   output(&g, p)
 # The entry point for a program that the runtime drives.
-fn serve(g: inout Gen, call: Str):
-  g.out += "export function w $water_main() {{\n@start\n\t%r =w {call}\n\tret %r\n}}\n"
+fn serve(g: inout Gen, lock: Str, call: Str):
+  g.out += "export function w $water_main() {{\n@start\n{lock}\t%r =w {call}\n\tret %r\n}}\n"
+
+# The call that holds a program to these capabilities. `rt_lock` in `runtime/rt.c` says what the text means.
+fn lock(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
+  let building = whom.starts_with("macro ")
+  return "" if building and p.unboxed or not building and p.unlocked
+  var out = if building then "B\0" else ""
+  for t in caps:
+    let i = g.ts.all[given_cap(&g, p, t, whom)?]
+    let all = i.limits.is_empty()
+    match i.id:
+      "::FfiUnsafe":
+        out += "C\0"
+      "::Files":
+        out += "R\0W\0"
+      "::Udp":
+        out += "N\0"
+      "::Process":
+        out += "X\0"
+      "::Fs":
+        if all:
+          out += "R\0W\0"
+        for l in i.limits:
+          for r in l.rules:
+            out += l.key[0..1] + r + "\0"
+      "::Net":
+        if all:
+          out += "N\0"
+        for l in i.limits:
+          for r in l.rules:
+            out += l.key[0..1] + r[(rules.rule_colon(r)) + 1..r.len()] + "\0"
+      "::Proc":
+        if all:
+          out += "X\0"
+        for l in i.limits:
+          for r in l.rules:
+            if l.key == "exec":
+              out += "x" + r + "\0"
+      _ -> ()
+  let d = g.text!(out + "\0")
+  "\tcall $rt_lock(l {d})\n"
 
 fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
   let env = Env(module: f.module)
   let fun = p.funs[f.fun]
   var caps = []
+  var held = []
   for x in param_types(&g, p, fun, env)?:
     if g.ts.is_cap(x.t):
       for t in g.ts.caps(x.t):
+        held.push!(t)
         let why = refused(&g, p, "app", t)?
         return fail("E135", x.name.pos, "this program may not use `{g.ts.show(t)}`; {why}") if why != ""
     caps.push!(emit.Pass(t: x.t, r: native_cap(&g, p, x.t, x.name.pos, "app")?))
   let sym = g.instance!(p, f)
   let ret = ret_type(&g, p, fun, env)?
+  let locked = lock(&g, p, held, "app")?
   g.begin!()
+  if locked != "":
+    g.o!(locked.trim())
   let r = g.emit_call!(sym, "", caps, ret)
   if g.ts.is_int(ret):
     g.o!("ret " + r)
@@ -5244,7 +5301,8 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
       list += "l {s.sym}, "
     let n = str(g.sites.len())
     g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
-    serve(&g, "call $rt_comptime_serve(l $sites, l {n})")
+    let locked = lock(&g, p, [], "macro ")?
+    serve(&g, locked, "call $rt_comptime_serve(l $sites, l {n})")
   Output(ir: g.cdefs + g.out, sites: g.sites)
 
 # A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
@@ -5256,26 +5314,31 @@ fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Erro
   let trees = ps.filter(x => x.t == AST).len()
   return fail("E092", p.funs[at].name.pos, "a macro takes at most 8 parameters") if trees > 8
   var sym = g.instance!(p, emit.FnRef(module: m, fun: at))
+  var start = ""
+  var held = []
+  var whole = ""
   if trees < ps.len():
     # Its capabilities follow the trees. Paths start at the folder of the project.
     let lib = p.mods[m].lib
-    let whole = if lib == "" then name else lib + "." + name
+    whole = if lib == "" then name else lib + "." + name
     var args: [Str] = []
     for i in 0..trees:
       args.push!("l %a" + str(i))
     for x in ps[trees..ps.len()]:
       for t in g.ts.caps(x.t):
         let why = refused(&g, p, "macro " + whole, t)?
+        held.push!(t)
         return fail("E135", call.pos, "the macro `{whole}` may not use `{g.ts.show(t)}`; {why}") if why != ""
       args.push!("l " + native_cap(&g, p, x.t, x.name.pos, "macro " + whole)?)
     let first = args[0..trees].join(", ")
-    let dir = g.str_const!(p.dir)
     let list = args.join(", ")
-    g.out += "function l $with_caps({first}) {{\n@start\n\tcall $rt_start_in(l {dir})\n\t%r =l call {sym}({list})\n\tret %r\n}}\n"
+    start = "\tcall $rt_start_in(l {g.str_const!(p.dir)})\n"
+    g.out += "function l $with_caps({first}) {{\n@start\n\t%r =l call {sym}({list})\n\tret %r\n}}\n"
     sym = "$with_caps"
   drain(&g, p)?
   if not g.sites.is_empty():
     return fail("E130", g.sites[0].pos, "code that macros run cannot use `comptime`; it already runs at compile time")
   g.out += "data $macros = align 8 {{ l {sym} }}\n"
-  serve(&g, "call $rt_macro_serve(l $macros)")
+  let locked = lock(&g, p, held, "macro " + whole)?
+  serve(&g, start + locked, "call $rt_macro_serve(l $macros)")
   output(&g, p)

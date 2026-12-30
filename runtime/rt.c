@@ -1406,5 +1406,236 @@ int rt_comptime_serve(void (**fns)(void), int64_t n) {
   return 0;
 }
 
+// ---- the lockdown
+
+// Asks the system to hold the whole program, C code included, to what `main` takes. `rules` has entries that end in a zero byte, and an
+// empty one at the end. The first character says what is allowed: `R` reading all files, `W` changing all files, `N` all of the network,
+// `X` starting any program, `C` that there is C code, `B` that this is a part of a build, `r` and `w` the files of one rule, `x` one program, `c` and `l` connecting to
+// a port and listening on it, where `*` is every port.
+static int lock_building;
+static void lock_failed(const char *what) {
+  fflush(stdout);
+  fprintf(stderr, lock_building ? "this system has no sandbox for macros and `comptime` code: %s: %s\n`--no-sandbox` runs them without one\n"
+    : "this system cannot hold the program to its capabilities: %s: %s\n`water build --no-lockdown` makes a program that starts without that\n", what, strerror(errno));
+  _exit(1);
+}
+static int allows(const char *rules, char kind) { for (; *rules; rules += strlen(rules) + 1) if (*rules == kind) return 1; return 0; }
+// The system only knows whole folders here: the one in front of the first `*`, or the one with the file. If it is not there yet, the
+// nearest one around it.
+static char *lock_folder(const char *rule) {
+  char *p = strdup(rule), *star = strchr(p, '*'), *end; if (!p) die_oom();
+  if (star) *star = 0;
+  end = strrchr(p, '/');
+  // For a file in the top folder, all files would be too much.
+  if (end == p) { if (!star) return p; end[1] = 0; return p; }
+  if (end) *end = 0; else strcpy(p, ".");
+  struct stat st;
+  while (stat(p, &st) || !S_ISDIR(st.st_mode)) {
+    end = strrchr(p, '/');
+    if (!end) { strcpy(p, "."); break; }
+    if (end == p) { p[1] = 0; break; }
+    *end = 0;
+  }
+  return p;
+}
+static const char *const BASIC[] = {"/etc/localtime", "/usr/share/zoneinfo", "/usr/lib/locale", "/usr/share/locale", "/proc/self", "/sys/devices/system/cpu", 0};
+static const char *const DEVICES[] = {"/dev/null", "/dev/zero", "/dev/full", "/dev/random", "/dev/urandom", "/dev/tty", 0};
+#ifdef __linux__
+#include <linux/audit.h>
+#include <linux/filter.h>
+#include <linux/netlink.h>
+#include <linux/seccomp.h>
+#include <stddef.h>
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+// Old headers do not have these.
+struct ll_ruleset { uint64_t fs, net, scoped; };
+struct ll_path { uint64_t allowed; int32_t fd; } __attribute__((packed));
+struct ll_port { uint64_t allowed, port; };
+enum { LL_EXEC = 1, LL_READ = 4 | 8, LL_TRUNCATE = 1 << 14, LL_IOCTL = 1 << 15, LL_WRITE = 2 | 0x3ff0 | LL_TRUNCATE, LL_FILE = 1 | 2 | 4 | LL_TRUNCATE | LL_IOCTL };
+static uint64_t ll_known; static int ll_fd = -1;
+static void lock_path(const char *path, uint64_t rights) {
+  struct ll_path r = {rights & ll_known, open(path, O_PATH | O_CLOEXEC)}; struct stat st;
+  if (r.fd < 0) return;
+  if (!fstat(r.fd, &st) && !S_ISDIR(st.st_mode)) r.allowed &= LL_FILE;
+  if (r.allowed && syscall(445, ll_fd, 1, &r, 0)) lock_failed(path);
+  close(r.fd);
+}
+static void lock_paths(const char *const *ps, uint64_t rights) { for (; *ps; ps++) lock_path(*ps, rights); }
+static void lock_files(const char *rules) {
+  int all_r = allows(rules, 'R'), all_w = allows(rules, 'W'), net = allows(rules, 'N'), run = allows(rules, 'X') || allows(rules, 'x');
+  int some_net = allows(rules, 'c') || allows(rules, 'l');
+  long abi = syscall(444, 0, 0, 1);
+  if (abi < 1) { if (all_r && all_w) return; lock_failed("Landlock"); }
+  static const uint64_t known[] = {0, 0x1fff, 0x3fff, 0x7fff, 0x7fff, 0xffff};
+  ll_known = known[abi > 5 ? 5 : abi];
+  struct ll_ruleset set = {all_r && all_w ? 0 : ll_known, 0, abi >= 6 ? 3 : 0};
+  if (abi >= 4 && some_net && !net) {
+    // `*` allows every port, so there is nothing to hold.
+    set.net = 3;
+    for (const char *r = rules; *r; r += strlen(r) + 1) if ((*r == 'c' || *r == 'l') && r[1] == '*') set.net &= ~(uint64_t)(*r == 'l' ? 1 : 2);
+  }
+  if (net) set.scoped &= ~(uint64_t)1;
+  if (!set.fs && !set.net && !set.scoped) return;
+  ll_fd = syscall(444, &set, abi >= 6 ? 24 : abi >= 4 ? 16 : 8, 0);
+  if (ll_fd < 0) lock_failed("Landlock");
+  if (set.fs) {
+    lock_paths(DEVICES, LL_READ | LL_WRITE | LL_IOCTL);
+    lock_paths(BASIC, LL_READ);
+    if (all_r) lock_path("/", LL_READ | LL_EXEC);
+    if (all_w) lock_path("/", LL_WRITE | LL_IOCTL);
+    if (net || some_net) lock_paths((const char *const[]){"/etc", "/run/systemd/resolve", "/usr/share/ca-certificates", 0}, LL_READ);
+    // The name service and C libraries load more libraries while they work.
+    if (net || some_net || run || allows(rules, 'C')) lock_paths((const char *const[]){"/lib", "/lib64", "/usr/lib", "/usr/lib64", "/usr/local/lib", "/etc/ld.so.cache", 0}, LL_READ | LL_EXEC);
+    if (run) {
+      lock_paths((const char *const[]){"/usr", "/bin", "/sbin", "/opt", "/nix", "/snap", 0}, LL_READ | LL_EXEC);
+      lock_paths((const char *const[]){"/etc", "/proc", "/sys", "/run", 0}, LL_READ);
+      lock_path("/dev", LL_READ | LL_WRITE | LL_IOCTL);
+      if (allows(rules, 'X')) lock_path("/", LL_EXEC);
+      char *dirs = strdup(getenv("PATH") ? getenv("PATH") : ""), *save = 0; if (!dirs) die_oom();
+      for (char *d = strtok_r(dirs, ":", &save); d; d = strtok_r(0, ":", &save)) lock_path(d, LL_READ | LL_EXEC);
+      free(dirs);
+    }
+  }
+  if (set.net) { struct ll_port dns = {2 & set.net, 53}; if (dns.allowed && syscall(445, ll_fd, 2, &dns, 0)) lock_failed("Landlock"); }
+  for (const char *r = rules; *r; r += strlen(r) + 1) {
+    if (set.fs && (*r == 'r' || *r == 'w')) { char *p = lock_folder(r + 1); lock_path(p, *r == 'r' ? LL_READ : LL_WRITE); free(p); }
+    if (set.fs && *r == 'x' && strchr(r, '/')) lock_path(r + 1, LL_READ | LL_EXEC);
+    if (set.net && (*r == 'c' || *r == 'l') && r[1] != '*') {
+      struct ll_port n = {(*r == 'l' ? 1 : 2) & set.net, atoi(r + 1)};
+      if (n.allowed && syscall(445, ll_fd, 2, &n, 0)) lock_failed("Landlock");
+    }
+  }
+  if (syscall(446, ll_fd, 0)) lock_failed("Landlock");
+  close(ll_fd);
+}
+#if defined(__x86_64__)
+#define LOCK_ARCH AUDIT_ARCH_X86_64
+#elif defined(__aarch64__)
+#define LOCK_ARCH AUDIT_ARCH_AARCH64
+#endif
+// A call and what happens to it: an error, or one of the checks below
+struct lock_call { int nr, act; };
+enum { ONLY_THREADS = 1000, ONLY_SELF, ONLY_INTERNET };
+static struct lock_call locked[128]; static int locked_n;
+static struct sock_filter bpf[600]; static int bpf_n;
+static void op(int code, uint32_t k, int yes, int no) { bpf[bpf_n++] = (struct sock_filter)BPF_JUMP(code, k, yes, no); }
+static void ret(uint32_t k) { op(BPF_RET | BPF_K, k, 0, 0); }
+static void load(uint32_t at) { op(BPF_LD | BPF_W | BPF_ABS, at, 0, 0); }
+static void refuse(const int *calls, int act) { for (; *calls != -2; calls++) locked[locked_n++] = (struct lock_call){*calls, act}; }
+static int by_nr(const void *a, const void *b) { return ((const struct lock_call *)a)->nr - ((const struct lock_call *)b)->nr; }
+// The kernel tries the filter with every call when it is set, so a search makes programs start sooner than a list.
+static void search(int from, int to) {
+  if (to - from > 3) {
+    int mid = (from + to) / 2, at = bpf_n;
+    op(BPF_JMP | BPF_JGE | BPF_K, locked[mid].nr, 0, 0); search(from, mid);
+    if (bpf_n - at - 1 > 255) { errno = E2BIG; lock_failed("seccomp"); }
+    bpf[at].jt = bpf_n - at - 1; search(mid, to);
+    return;
+  }
+  for (; from < to; from++) {
+    int at = bpf_n, act = locked[from].act;
+    op(BPF_JMP | BPF_JEQ | BPF_K, locked[from].nr, 0, 0);
+    if (act >= ONLY_THREADS) load(offsetof(struct seccomp_data, args));
+    if (act == ONLY_THREADS) { op(BPF_JMP | BPF_JSET | BPF_K, 0x10000, 0, 1); ret(SECCOMP_RET_ALLOW); }
+    if (act == ONLY_SELF) { op(BPF_JMP | BPF_JEQ | BPF_K, getpid(), 0, 1); ret(SECCOMP_RET_ALLOW); }
+    if (act == ONLY_INTERNET) { op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 2, 0); op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 1, 0); op(BPF_JMP | BPF_JEQ | BPF_K, AF_NETLINK, 0, 1); ret(SECCOMP_RET_ALLOW); }
+    ret(SECCOMP_RET_ERRNO | (act >= ONLY_THREADS ? EACCES : act));
+    bpf[at].jf = bpf_n - at - 1;
+  }
+  ret(SECCOMP_RET_ALLOW);
+}
+static void lock_calls(const char *rules) {
+  int all_w = allows(rules, 'W'), some_w = all_w || allows(rules, 'w'), net = allows(rules, 'N'), run = allows(rules, 'X') || allows(rules, 'x');
+  int some_net = allows(rules, 'c') || allows(rules, 'l');
+  load(offsetof(struct seccomp_data, arch)); op(BPF_JMP | BPF_JEQ | BPF_K, LOCK_ARCH, 1, 0); ret(SECCOMP_RET_KILL_PROCESS);
+  load(offsetof(struct seccomp_data, nr));
+#ifdef __x86_64__
+  op(BPF_JMP | BPF_JGE | BPF_K, 0x40000000, 0, 1); ret(SECCOMP_RET_ERRNO | ENOSYS);  // the x32 calls
+#endif
+  // These go around the filter, or change the system. The numbers from 424 on are the same everywhere.
+  refuse((int[]){425, 426, 427, -2}, ENOSYS);  // io_uring
+  refuse((int[]){SYS_bpf, SYS_perf_event_open, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot, SYS_unshare, SYS_setns, SYS_kexec_load, SYS_init_module, SYS_finit_module, SYS_delete_module, SYS_add_key, SYS_request_key, SYS_keyctl, SYS_open_by_handle_at, SYS_swapon, SYS_swapoff, SYS_reboot, SYS_userfaultfd, 428, 429, 430, 431, 432, 433, 438, 442, -2}, EPERM);
+  if (!run) {
+    refuse((int[]){SYS_execve, SYS_execveat,
+#ifdef SYS_fork
+      SYS_fork, SYS_vfork,
+#endif
+      SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, 424, -2}, EACCES);
+    refuse((int[]){435, -2}, ENOSYS);  // clone3, whose flags a filter cannot see. The C library then uses clone.
+    refuse((int[]){SYS_clone, -2}, ONLY_THREADS);
+    refuse((int[]){SYS_kill, SYS_tgkill, SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo, -2}, ONLY_SELF);
+  }
+  if (!net) refuse((int[]){SYS_socket, -2}, some_net ? ONLY_INTERNET : EACCES);
+  // Landlock does not know these. For some files of all, a filter cannot tell which one is meant.
+  if (!all_w && !run) refuse((int[]){
+#ifdef SYS_chmod
+    SYS_chmod, SYS_chown, SYS_lchown, SYS_utime, SYS_utimes, SYS_futimesat,
+#endif
+    SYS_fchmodat, SYS_fchownat, 452, SYS_setxattr, SYS_lsetxattr, SYS_removexattr, SYS_lremovexattr, -2}, EACCES);
+  if (!some_w) refuse((int[]){SYS_fchmod, SYS_fchown, SYS_fsetxattr, SYS_fremovexattr, SYS_utimensat, SYS_truncate, -2}, EACCES);
+  qsort(locked, locked_n, sizeof *locked, by_nr);
+  search(0, locked_n);
+  struct sock_fprog all = {bpf_n, bpf};
+  if (prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &all)) lock_failed("seccomp");
+}
+void rt_lock(const char *rules) {
+  lock_building = allows(rules, 'B');
+  if (allows(rules, 'R') && allows(rules, 'W') && allows(rules, 'N') && allows(rules, 'X')) return;
+  if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) lock_failed("no_new_privs");
+  lock_files(rules); lock_calls(rules);
+}
+#else
+int sandbox_init(const char *profile, uint64_t flags, char **error);
+int sandbox_check(pid_t pid, const char *operation, int type, ...);
+static char *sb_text; static size_t sb_len;
+static void sb_add(const char *before, const char *path, const char *after) {
+  // The system compares paths without links in them.
+  char *real = path ? realpath(path, 0) : 0; const char *p = real ? real : path ? path : "";
+  sb_text = realloc(sb_text, sb_len + strlen(before) + 2 * strlen(p) + strlen(after) + 1); if (!sb_text) die_oom();
+  char *w = stpcpy(sb_text + sb_len, before);
+  for (; *p; p++) { if (*p == '"' || *p == '\\') *w++ = '\\'; *w++ = *p; }
+  w = stpcpy(w, after); sb_len = w - sb_text; free(real);
+}
+static void sb_paths(const char *before, const char *const *ps) { for (; *ps; ps++) sb_add(before, *ps, "\"))"); }
+#define SB_READ "(allow file-read* (subpath \""
+#define SB_WRITE "(allow file-write* (subpath \""
+void rt_lock(const char *rules) {
+  lock_building = allows(rules, 'B');
+  int all_r = allows(rules, 'R'), all_w = allows(rules, 'W'), net = allows(rules, 'N'), run = allows(rules, 'X') || allows(rules, 'x');
+  int some_net = allows(rules, 'c') || allows(rules, 'l');
+  if (all_r && all_w && net && run) return;
+  // macOS does not put a sandbox into another one. The one around this program stays in force.
+  if (sandbox_check(getpid(), 0, 0)) return;
+  sb_add("(version 1)(allow default)", 0, "");
+  if (!all_r) {
+    sb_add("(deny file-read-data)", 0, "");
+    sb_paths(SB_READ, BASIC); sb_paths(SB_READ, DEVICES);
+    sb_paths(SB_READ, (const char *const[]){"/System", "/usr/lib", "/usr/share", "/private/etc", "/private/var/db", "/private/var/run/resolv.conf", "/Library/Preferences", 0});
+    if (run) {
+      sb_paths(SB_READ, (const char *const[]){"/usr", "/bin", "/sbin", "/opt", "/nix", "/dev", "/Library", "/Applications/Xcode.app", "/private/var/select", 0});
+      char *dirs = strdup(getenv("PATH") ? getenv("PATH") : ""), *save = 0; if (!dirs) die_oom();
+      for (char *d = strtok_r(dirs, ":", &save); d; d = strtok_r(0, ":", &save)) sb_add(SB_READ, d, "\"))");
+      free(dirs);
+    }
+  }
+  if (!all_w) {
+    sb_add("(deny file-write*)", 0, ""); sb_paths(SB_WRITE, DEVICES);
+    if (run) sb_add(SB_WRITE, "/dev", "\"))");
+  }
+  if (!net) sb_add("(deny network*)", 0, some_net ? "(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (remote udp \"*:53\") (remote tcp \"*:53\"))" : "");
+  if (!run) sb_add("(deny process-exec*)(deny process-fork)(deny signal)(allow signal (target self))", 0, "");
+  for (const char *r = rules; *r; r += strlen(r) + 1) {
+    if (*r == 'r' || *r == 'w') { char *p = lock_folder(r + 1); sb_add(*r == 'r' ? SB_READ : SB_WRITE, p, "\"))"); free(p); }
+    if (*r == 'x' && strchr(r, '/')) sb_add(SB_READ, r + 1, "\"))");
+    if (*r == 'c' && !net) { sb_add("(allow network-outbound (remote tcp \"*:", 0, r + 1); sb_add("\") (remote udp \"*:", 0, r + 1); sb_add("\"))", 0, ""); }
+    if (*r == 'l' && !net) { sb_add("(allow network-bind network-inbound (local tcp \"*:", 0, r + 1); sb_add("\") (local udp \"*:", 0, r + 1); sb_add("\"))", 0, ""); }
+  }
+  char *why = 0;
+  if (sandbox_init(sb_text, 0, &why)) { if (!errno) errno = EPERM; lock_failed(why ? why : "sandbox_init"); }
+  free(sb_text);
+}
+#endif
+
 extern int water_main(void);
 int main(int argc, char **argv) { g_argc = argc; g_argv = argv; int r = water_main(); fflush(stdout); return r; }
