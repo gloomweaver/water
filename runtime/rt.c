@@ -1,5 +1,6 @@
 // Runtime for compiled Water programs. Linked into every binary.
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -8,11 +9,13 @@
 #include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -29,6 +32,14 @@ typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
 typedef struct { Chunk *head; pthread_mutex_t lock; } Arena;
 static __thread Arena *current;
 
+// One block of an arena that ended, so that an arena in a loop or a busy function does not ask the system each time.
+static __thread Chunk *spare;
+#if defined(__SANITIZE_ADDRESS__)
+enum { MAX_SPARE = 0 };  // reused memory would hide mistakes from the checker
+#else
+enum { MAX_SPARE = 1 << 18 };
+#endif
+
 static void die_oom(void) { fputs("out of memory\n", stderr); exit(1); }
 
 void *rt_alloc(int64_t n) {
@@ -41,8 +52,9 @@ void *rt_alloc(int64_t n) {
     size_t size = c ? c->size * 2 : 4096;
     if (size > 1 << 24) size = 1 << 24;
     if (size < (size_t)n) size = n;
-    Chunk *k = malloc(sizeof(Chunk) + 16 + size);
-    if (!k) die_oom();
+    Chunk *k = spare;
+    if (k && k->size >= size) { spare = 0; size = k->size; }
+    else if (!(k = malloc(sizeof(Chunk) + 16 + size))) die_oom();
     k->next = c; k->used = 0; k->size = size;
     current->head = c = k;
   }
@@ -58,7 +70,11 @@ Arena *rt_arena_new(void) {
   return a;
 }
 void rt_arena_free(Arena *a) {
-  for (Chunk *c = a->head; c;) { Chunk *n = c->next; free(c); c = n; }
+  for (Chunk *c = a->head; c;) {
+    Chunk *n = c->next;
+    if (c->size <= MAX_SPARE && (!spare || spare->size < c->size)) { free(spare); spare = c; } else free(c);
+    c = n;
+  }
   free(a);
 }
 Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
@@ -113,6 +129,7 @@ void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   char *p = realloc(s->own, s->n + n); if (!p) die_oom();
   memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;
 }
+int64_t rt_str_find(Str *a, Str *b) { if (!b->n) return 0; char *r = a->n ? memmem(a->p, a->n, b->p, b->n) : 0; return r ? r - a->p : -1; }
 int64_t rt_str_eq(Str *a, Str *b) { return a->n == b->n && !memcmp(a->p, b->p, a->n); }
 int64_t rt_str_cmp(Str *a, Str *b) {
   int64_t n = a->n < b->n ? a->n : b->n; int c = memcmp(a->p, b->p, n);
@@ -259,34 +276,35 @@ double rt_parse_f64(Str *s) { char *c = cstr(s), *e; double d = strtod(c, &e); l
 int64_t rt_failed(void) { return last_errno != 0; }
 
 // ---- sockets
-// A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
+// Open files are here, too. A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
 
-typedef struct { int64_t id; int fd, wake[2], users; char closing; } Sock;
+enum { CONN, LISTENER, FILE_ };
+typedef struct { int64_t id; int fd, wake[2], users; char closing, kind; } Sock;
 static pthread_mutex_t sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static Sock *socks; static int64_t nsock, capsock, next_sock = 1;
 
 static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; }
 static Sock *sock_at(int64_t id) { for (int64_t i = 0; i < nsock; i++) if (socks[i].id == id) return &socks[i]; return 0; }
-static int64_t sock_add(int fd, int *wake) {
+static int64_t sock_add(int fd, int *wake, char kind) {
   pthread_mutex_lock(&sock_lock);
   if (nsock == capsock) { capsock = capsock ? capsock * 2 : 16; socks = realloc(socks, capsock * sizeof *socks); if (!socks) die_oom(); }
   int64_t id = next_sock++;
-  socks[nsock++] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, 0};
+  socks[nsock++] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, 0, kind};
   pthread_mutex_unlock(&sock_lock);
   return id;
 }
 // Returns a copy that stays usable until `sock_put`, or one with `fd` -1.
-static Sock sock_get(int64_t id) {
+static Sock sock_get(int64_t id, char kind) {
   Sock r = {0}; r.fd = -1;
   pthread_mutex_lock(&sock_lock);
   Sock *s = sock_at(id);
-  if (s && !s->closing) { s->users++; r = *s; }
+  if (s && s->kind == kind && !s->closing) { s->users++; r = *s; }
   pthread_mutex_unlock(&sock_lock);
   return r;
 }
 static void sock_free(Sock *s) {
   if (s->wake[0] >= 0) { close(s->wake[0]); close(s->wake[1]); }
-  else {
+  else if (s->kind == CONN) {
     // Closing with unread input would reset the connection, and the other side could lose the last answer.
     char b[4096]; shutdown(s->fd, SHUT_WR);
     for (int i = 0; i < 256 && recv(s->fd, b, sizeof b, MSG_DONTWAIT) > 0; i++) {}
@@ -301,14 +319,14 @@ static void sock_put(int64_t id) {
   pthread_mutex_unlock(&sock_lock);
   errno = e;
 }
-void rt_net_close(int64_t id) {
+void rt_net_close(int64_t id, int64_t kind) {
   pthread_mutex_lock(&sock_lock);
   Sock *s = sock_at(id);
-  if (s && !s->closing) {
+  if (s && s->kind == kind && !s->closing) {
     s->closing = 1;
     if (!s->users) sock_free(s);
     else if (s->wake[1] >= 0) { if (write(s->wake[1], "", 1) < 0) {} }
-    else shutdown(s->fd, SHUT_RDWR);
+    else if (kind == CONN) shutdown(s->fd, SHUT_RDWR);
   }
   pthread_mutex_unlock(&sock_lock);
 }
@@ -357,7 +375,7 @@ int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) {
       if (n == 0) e = ETIMEDOUT; else if (n < 0) e = errno; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
     }
     if (e) { close(fd); last_errno = e; continue; }
-    sock_ready(fd, ns); last_errno = 0; id = sock_add(fd, 0);
+    sock_ready(fd, ns); last_errno = 0; id = sock_add(fd, 0, CONN);
   }
   freeaddrinfo(all);
   return id;
@@ -373,7 +391,7 @@ int64_t rt_net_listen(Str *host, int64_t port) {
     fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     if (bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 128) || pipe(wake)) { last_errno = errno; close(fd); continue; }
     fcntl(wake[0], F_SETFD, FD_CLOEXEC); fcntl(wake[1], F_SETFD, FD_CLOEXEC);
-    sock_block(fd, 0); last_errno = 0; id = sock_add(fd, wake);
+    sock_block(fd, 0); last_errno = 0; id = sock_add(fd, wake, LISTENER);
   }
   freeaddrinfo(all);
   return id;
@@ -381,16 +399,15 @@ int64_t rt_net_listen(Str *host, int64_t port) {
 // 0 when the listener was closed.
 int64_t rt_net_accept(int64_t id, int64_t ns) {
   last_errno = 0; last_msg = 0;
-  Sock s = sock_get(id);
+  Sock s = sock_get(id, LISTENER);
   if (s.fd < 0) return 0;
   int64_t r = 0;
-  if (s.wake[0] < 0) fail_with(EINVAL, "not a listener");
-  else for (;;) {
+  for (;;) {
     struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
     if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
     if (p[1].revents) break;
     int fd = accept(s.fd, 0, 0);
-    if (fd >= 0) { sock_ready(fd, ns); r = sock_add(fd, 0); break; }
+    if (fd >= 0) { sock_ready(fd, ns); r = sock_add(fd, 0, CONN); break; }
     // The other side gave up, or the system is short of something that other connections will give back.
     if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) rt_clock_sleep(20000000);
     else if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK || errno == EOPNOTSUPP) { last_errno = errno; break; }
@@ -402,7 +419,7 @@ static void sock_failed(void) { if (errno == EAGAIN || errno == EWOULDBLOCK || e
 void rt_net_read(Str *o, int64_t id, int64_t max) {
   *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
   if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return; }
-  Sock s = sock_get(id);
+  Sock s = sock_get(id, CONN);
   if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
   if (max > 1 << 20) max = 1 << 20;
   char *b = malloc(max); if (!b) die_oom();
@@ -413,7 +430,7 @@ void rt_net_read(Str *o, int64_t id, int64_t max) {
 }
 void rt_net_write(int64_t id, Str *data) {
   last_errno = 0; last_msg = 0;
-  Sock s = sock_get(id);
+  Sock s = sock_get(id, CONN);
   if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
 #ifdef MSG_NOSIGNAL
   int flags = MSG_NOSIGNAL;
@@ -426,21 +443,95 @@ void rt_net_write(int64_t id, Str *data) {
   }
   sock_put(id);
 }
-void rt_net_finish(int64_t id) { Sock s = sock_get(id); if (s.fd >= 0) { shutdown(s.fd, SHUT_WR); sock_put(id); } }
+void rt_net_finish(int64_t id) { Sock s = sock_get(id, CONN); if (s.fd >= 0) { shutdown(s.fd, SHUT_WR); sock_put(id); } }
 int64_t rt_net_port(int64_t id) {
-  Sock s = sock_get(id); if (s.fd < 0) return 0;
+  Sock s = sock_get(id, LISTENER); if (s.fd < 0) return 0;
   struct sockaddr_storage a; socklen_t n = sizeof a; char p[8] = "0";
   if (!getsockname(s.fd, (struct sockaddr *)&a, &n)) getnameinfo((struct sockaddr *)&a, n, 0, 0, p, sizeof p, NI_NUMERICSERV);
   sock_put(id); return atoi(p);
 }
 void rt_net_peer(Str *o, int64_t id) {
   *o = (Str){"", 0, 0};
-  Sock s = sock_get(id); if (s.fd < 0) return;
+  Sock s = sock_get(id, CONN); if (s.fd < 0) return;
   struct sockaddr_storage a; socklen_t n = sizeof a; char h[128], p[8], b[150];
   if (!getpeername(s.fd, (struct sockaddr *)&a, &n) && !getnameinfo((struct sockaddr *)&a, n, h, sizeof h, p, sizeof p, NI_NUMERICHOST | NI_NUMERICSERV)) {
     Str r = {b, snprintf(b, sizeof b, strchr(h, ':') ? "[%s]:%s" : "%s:%s", h, p), 0}; rt_str_copy(o, &r);
   }
   sock_put(id);
+}
+
+// ---- open files and folders
+
+static char *path_of(Str *p) {
+  last_errno = 0; last_msg = 0;
+  if (memchr(p->p, 0, p->n)) { last_errno = EINVAL; return 0; }
+  return cstr(p);
+}
+// `how`: 0 read, 1 create, 2 append
+int64_t rt_file_open(Str *path, int64_t how) {
+  char *c = path_of(path); if (!c) return 0;
+  int fd = open(c, (how == 0 ? O_RDONLY : how == 1 ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND) | O_CLOEXEC, 0666);
+  if (fd < 0) last_errno = errno;
+  free(c); return fd < 0 ? 0 : sock_add(fd, 0, FILE_);
+}
+void rt_file_read(Str *o, int64_t id, int64_t max) {
+  *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
+  if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return; }
+  Sock s = sock_get(id, FILE_);
+  if (s.fd < 0) { fail_with(EBADF, "the file is closed"); return; }
+  if (max > 1 << 20) max = 1 << 20;
+  char *b = malloc(max); if (!b) die_oom();
+  ssize_t n;
+  do n = read(s.fd, b, max); while (n < 0 && errno == EINTR);
+  if (n < 0) last_errno = errno; else { Str r = {b, n, 0}; rt_str_copy(o, &r); }
+  free(b); sock_put(id);
+}
+void rt_file_write(int64_t id, Str *data) {
+  last_errno = 0; last_msg = 0;
+  Sock s = sock_get(id, FILE_);
+  if (s.fd < 0) { fail_with(EBADF, "the file is closed"); return; }
+  for (int64_t at = 0; at < data->n;) {
+    ssize_t n = write(s.fd, data->p + at, data->n - at);
+    if (n >= 0) at += n; else if (errno != EINTR) { last_errno = errno; break; }
+  }
+  sock_put(id);
+}
+// Names with a zero after each.
+void rt_dir_list(Str *o, Str *path) {
+  *o = (Str){"", 0, 0};
+  char *c = path_of(path); if (!c) return;
+  DIR *d = opendir(c); free(c);
+  if (!d) { last_errno = errno; return; }
+  size_t n = 0, cap = 0; char *b = 0;
+  for (struct dirent *e; errno = 0, e = readdir(d);) {
+    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+    size_t k = strlen(e->d_name) + 1;
+    if (n + k > cap) { cap = (n + k) * 2; b = realloc(b, cap); if (!b) die_oom(); }
+    memcpy(b + n, e->d_name, k); n += k;
+  }
+  last_errno = errno; closedir(d);
+  if (!last_errno) { Str r = {b ? b : "", n, 0}; rt_str_copy(o, &r); }
+  free(b);
+}
+static __thread struct stat stat_;
+void rt_path_stat(Str *path) { char *c = path_of(path); if (!c) return; if (stat(c, &stat_)) last_errno = errno; free(c); }
+int64_t rt_path_size(void) { return stat_.st_size; }
+int64_t rt_path_is_dir(void) { return S_ISDIR(stat_.st_mode); }
+int64_t rt_path_time(void) {
+#ifdef __APPLE__
+  struct timespec t = stat_.st_mtimespec;
+#else
+  struct timespec t = stat_.st_mtim;
+#endif
+  return t.tv_sec * 1000000000LL + t.tv_nsec;
+}
+void rt_path_make_dir(Str *path) { char *c = path_of(path); if (!c) return; if (mkdir(c, 0777)) last_errno = errno; free(c); }
+void rt_path_remove(Str *path) { char *c = path_of(path); if (!c) return; if (remove(c)) last_errno = errno; free(c); }
+void rt_path_rename(Str *from, Str *to) {
+  char *a = path_of(from); if (!a) return;
+  char *b = path_of(to);
+  if (b && rename(a, b)) last_errno = errno;
+  free(a); free(b);
 }
 
 // ---- tasks: one thread each
@@ -450,7 +541,7 @@ typedef struct Task { struct Task *next; pthread_t th; struct Scope *in; void (*
 typedef struct Scope { pthread_mutex_t lock; pthread_cond_t ended; int64_t running; Task *done; } Scope;
 static void *task_main(void *p) {
   Task *t = p; Scope *s = t->in;
-  t->run(&t->f); rt_fn_drop(&t->f); free(sb);
+  t->run(&t->f); rt_fn_drop(&t->f); free(sb); free(spare);
   pthread_mutex_lock(&s->lock);
   t->next = s->done; s->done = t; s->running--; pthread_cond_signal(&s->ended);
   pthread_mutex_unlock(&s->lock);
@@ -489,6 +580,7 @@ void rt_scope_end(Scope *s) {
 
 typedef struct {
   _Atomic int64_t handles; pthread_mutex_t lock; pthread_cond_t not_full, not_empty;
+  _Atomic int64_t word;  // for AtomicInt
   int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
 } Chan;
 enum { CHAN_OK, CHAN_CLOSED, CHAN_FULL, CHAN_EMPTY = CHAN_FULL };
@@ -538,6 +630,11 @@ void rt_chan_close(Chan **a) {
   c->closed = 1; pthread_cond_broadcast(&c->not_full); pthread_cond_broadcast(&c->not_empty);
   pthread_mutex_unlock(&c->lock);
 }
+
+int64_t rt_atomic_load(Chan **a) { return (*a)->word; }
+int64_t rt_atomic_swap(Chan **a, int64_t v) { return atomic_exchange(&(*a)->word, v); }
+int64_t rt_atomic_add(Chan **a, int64_t v) { return atomic_fetch_add(&(*a)->word, v); }
+int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_exchange_strong(&(*a)->word, &old, v); }
 
 // ---- tests: property inputs come from a recorded sequence of choices, and shrinking edits that sequence
 
@@ -621,7 +718,7 @@ int rt_run_tests(Test *t, int64_t n) {
 
 // ---- syntax trees, for macros. Nodes never change, so they are shared freely and never freed.
 
-enum { ID, NUM, STR, CHR, OP, DIR, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, HOLE = 100, SPLICE = 101 };
+enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, HOLE = 100, SPLICE = 101 };
 typedef struct Ast { uint32_t kind, file, line, col, mark; int64_t n; char *text; struct Ast **kids; } Ast;
 static uint32_t mark_, call_mark, call_file, call_line, call_col;
 

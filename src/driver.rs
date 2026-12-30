@@ -16,10 +16,11 @@ use std::{env, fs};
 
 const PRELUDE: &str = include_str!("../std/prelude.water");
 /// Library modules that programs import.
-const STD: &[(&str, &str)] = &[("std.json", include_str!("../std/json.water")), ("std.cli", include_str!("../std/cli.water")), ("std.http", include_str!("../std/http.water"))];
+const STD: &[(&str, &str)] = &[("std.json", include_str!("../std/json.water")), ("std.cli", include_str!("../std/cli.water")), ("std.http", include_str!("../std/http.water")),
+    ("std.io", include_str!("../std/io.water")), ("std.mem", include_str!("../std/mem.water"))];
 const RUNTIME: &str = include_str!("../runtime/rt.c");
 /// Modules whose contents are in the prelude.
-const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.mem", "std.net", "std.test"];
+const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.net", "std.test"];
 
 /// How long one macro call or one `comptime` value may take.
 pub const LIMIT: Duration = Duration::from_secs(10);
@@ -146,7 +147,7 @@ fn add_item(m: &mut Module, it: Item) -> Res<()> {
             (n, Decl::Struct(Rc::new((g, fields, funs))))
         }
     };
-    if crate::gen::prim(&n.s).is_some() || ["print", "dbg", "str", "fields_of", "assert", "panic", "SoA", "Chan", "Self"].contains(&n.s.as_str()) { return err("E122", n.pos, format!("`{}` is built in", n.s)); }
+    if crate::gen::prim(&n.s).is_some() || ["print", "dbg", "str", "fields_of", "assert", "panic", "SoA", "Chan", "Array", "Self"].contains(&n.s.as_str()) { return err("E122", n.pos, format!("`{}` is built in", n.s)); }
     // A name that a macro introduced is visible only to code from the same expansion.
     let key = if n.mark > 0 { format!("{}'{}", n.s, n.mark) } else { n.s.clone() };
     if m.decls.insert(key, d).is_some() { return err("E122", n.pos, format!("`{}` is declared twice", n.s)); }

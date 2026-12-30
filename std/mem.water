@@ -1,0 +1,61 @@
+# Memory with a structure.
+#
+# `Pool` keeps values that refer to each other. Instead of references, which Water does not have, they hold a `Key`.
+#
+# For short-lived memory use `arena name:`. It is also the scratch space of a loop: each thread keeps one block of the last
+# arena that ended, up to 256 KiB, so the next one starts without asking the system for memory.
+
+# Names one value in one pool. After the value is gone, the key finds nothing, also when its place is used again.
+struct Key:
+  index: Int
+  version: Int
+
+struct Slot<T>:
+  version: Int
+  used: Bool
+  value: T | None
+
+# Adding, finding and removing take constant time. A key of another pool may find a wrong value.
+struct Pool<T>:
+  slots: [Slot<T>] = []
+  free: [Int] = []
+
+  fn add(self: inout Self, value: sink T) -> Key:
+    match &self.free.pop():
+      i: Int:
+        let version = self.slots[i].version + 1
+        self.slots[i] = Slot(version: version, used: true, value: value)
+        Key(index: i, version: version)
+      None:
+        &self.slots.push(Slot(version: 0, used: true, value: value))
+        Key(index: self.slots.len() - 1, version: 0)
+  fn has(self, k: Key) -> Bool:
+    k.index >= 0 and k.index < self.slots.len() and self.slots[k.index].used and self.slots[k.index].version == k.version
+  # A copy of the value.
+  fn get(self, k: Key) -> T | None:
+    if self.has(k):
+      return self.slots[k.index].value
+    None
+  # Replaces a value. False if it is gone.
+  fn set(self: inout Self, k: Key, value: sink T) -> Bool:
+    if not self.has(k):
+      return false
+    self.slots[k.index].value = value
+    true
+  fn remove(self: inout Self, k: Key) -> T | None:
+    if not self.has(k):
+      return None
+    let old = self.slots[k.index].value
+    self.slots[k.index].used = false
+    self.slots[k.index].value = None
+    &self.free.push(k.index)
+    old
+  fn len(self) -> Int:
+    self.slots.len() - self.free.len()
+  # The keys of all values, in no useful order.
+  fn keys(self) -> [Key]:
+    var out: [Key] = []
+    for i in 0..self.slots.len():
+      if self.slots[i].used:
+        &out.push(Key(index: i, version: self.slots[i].version))
+    out

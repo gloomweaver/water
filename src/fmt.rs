@@ -57,6 +57,8 @@ impl Out {
             Event::Close(_) => {
                 let Some(Frame::Bracket { indent }) = self.stack.pop() else { unreachable!() };
                 self.token(pos, ")", indent, false);
+                // `- >` must not become an arrow.
+                if matches!(e, Event::Close(Kind::Angles)) && self.text.ends_with('-') { self.text.push(' '); }
                 self.text.push_str(match e { Event::Close(Kind::Parens) => ")", Event::Close(Kind::Brackets) => "]", Event::Close(Kind::Braces) => "}", _ => ">" });
                 self.last = Last::Closer;
             }

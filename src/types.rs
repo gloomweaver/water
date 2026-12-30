@@ -11,6 +11,8 @@ pub enum T {
     Never,
     List(Rc<T>),
     Soa(Rc<T>),
+    /// A fixed number of values, stored in place.
+    Array(Rc<T>, usize),
     /// id is `module::Name`
     Struct(Rc<str>, Vec<T>),
     /// In written order. The first member is the success value for `?`.
@@ -47,6 +49,7 @@ impl T {
             T::Str => "Str".into(), T::Unit => "()".into(), T::Never => "Never".into(), T::Arena => "Arena".into(), T::Ast => "Ast".into(), T::Ptr => "CPtr".into(),
             T::List(t) => format!("[{}]", w(t)),
             T::Soa(t) => format!("SoA<{}>", w(t)),
+            T::Array(t, n) => format!("Array<{}, {n}>", w(t)),
             T::Chan(t) => format!("Chan<{}>", w(t)),
             T::Struct(n, a) => format!("{}{}", if key { n } else { short(n) }, args(a, &w)),
             T::Cap(n, a) => format!("cap {}{}", if key { n } else { short(n) }, args(a, &w)),
@@ -75,7 +78,7 @@ impl T {
         match out.len() { 0 => T::Never, 1 => out.pop().unwrap(), _ => T::Union(out) }
     }
     /// Held in memory and passed by address, instead of in a register.
-    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Struct(..) | T::Union(_) | T::Fn(..) | T::Chan(_)) }
+    pub fn agg(&self) -> bool { matches!(self, T::Str | T::List(_) | T::Soa(_) | T::Array(..) | T::Struct(..) | T::Union(_) | T::Fn(..) | T::Chan(_)) }
     pub fn class(&self) -> char { match self { T::F32 => 's', T::F64 => 'd', _ => 'l' } }
     pub fn float(&self) -> bool { matches!(self, T::F32 | T::F64) }
     pub fn int(&self) -> bool { matches!(self, T::Int(..)) }

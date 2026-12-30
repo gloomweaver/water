@@ -24,6 +24,37 @@ cap Fs:
   fn read(path: Str) -> Str | IoError
   fn write(path: Str, data: Str) -> () | IoError
 
+# An open file. Reading and writing continue where the last one stopped.
+struct File:
+  id: Int
+  path: Str
+
+# `modified` is in nanoseconds since 1970.
+struct FileInfo:
+  size: Int
+  is_dir: Bool
+  modified: Int
+
+# Open files and folders. `cap Fs` is enough for reading or writing a file as a whole. A file stays open until `close`.
+cap Files:
+  fn open(path: Str) -> File | IoError
+  # Starts with an empty file, also if there was one before.
+  fn create(path: Str) -> File | IoError
+  # Writes go to the end of the file.
+  fn append(path: Str) -> File | IoError
+  # At most `max` bytes. An empty text means the end.
+  fn read(f: File, max: Int) -> Str | IoError
+  fn write(f: File, data: Str) -> () | IoError
+  fn close(f: File)
+  # The names in a folder, sorted.
+  fn list(path: Str) -> [Str] | IoError
+  fn info(path: Str) -> FileInfo | IoError
+  fn make_dir(path: Str) -> () | IoError
+  # A file or an empty folder.
+  fn remove(path: Str) -> () | IoError
+  # Replaces a file at `to`.
+  fn rename(from: Str, to: Str) -> () | IoError
+
 cap Io:
   # Both add a line end.
   fn print(text: Str)
@@ -83,6 +114,31 @@ struct FullErr:
 struct EmptyErr:
   msg: Str
 
+# A number that tasks share. Copies refer to the same number. Each operation is one step for all other tasks, and all tasks
+# see the operations in the same order. Results wrap around when they do not fit.
+struct AtomicInt:
+  cell: Chan<Int>
+
+  fn new(n: Int) -> AtomicInt:
+    let a = AtomicInt(cell: Chan.new<Int>(1))
+    a.store(n)
+    a
+  fn load(self) -> Int:
+    __atomic_load<Int>(self.cell)
+  fn store(self, n: Int):
+    __atomic_swap<Int>(self.cell, n)
+    ()
+  # These three return the number from before.
+  fn swap(self, n: Int) -> Int:
+    __atomic_swap<Int>(self.cell, n)
+  fn add(self, n: Int) -> Int:
+    __atomic_add<Int>(self.cell, n)
+  fn sub(self, n: Int) -> Int:
+    __atomic_add<Int>(self.cell, -n)
+  # Stores `new` only if the number is `old`, and says whether it did.
+  fn compare_swap(self, old: Int, new: Int) -> Bool:
+    __atomic_cas<Bool>(self.cell, old, new)
+
 fn chan_closed() -> ClosedErr:
   ClosedErr(msg: "the channel is closed")
 
@@ -127,6 +183,61 @@ fn native_Fs_write(path: Str, data: Str) -> () | IoError:
   if __failed<Bool>():
     return IoError(msg: path + ": " + __last_error<Str>())
   ()
+
+fn path_error(path: Str) -> () | IoError:
+  if __failed<Bool>():
+    return IoError(msg: path + ": " + __last_error<Str>())
+  ()
+
+fn file_open(path: Str, how: Int) -> File | IoError:
+  let id = __file_open<Int>(path, how)
+  path_error(path)?
+  File(id: id, path: path)
+
+fn native_Files_open(path: Str) -> File | IoError:
+  file_open(path, 0)
+
+fn native_Files_create(path: Str) -> File | IoError:
+  file_open(path, 1)
+
+fn native_Files_append(path: Str) -> File | IoError:
+  file_open(path, 2)
+
+fn native_Files_read(f: File, max: Int) -> Str | IoError:
+  let text = __file_read<Str>(f.id, max)
+  path_error(f.path)?
+  text
+
+fn native_Files_write(f: File, data: Str) -> () | IoError:
+  __file_write<()>(f.id, data)
+  path_error(f.path)
+
+fn native_Files_close(f: File):
+  __net_close<()>(f.id, 2)
+
+fn native_Files_list(path: Str) -> [Str] | IoError:
+  let all = __dir_list<Str>(path)
+  path_error(path)?
+  if all.is_empty():
+    return []
+  all[0..all.len() - 1].split("\0").sort()
+
+fn native_Files_info(path: Str) -> FileInfo | IoError:
+  __path_stat<()>(path)
+  path_error(path)?
+  FileInfo(size: __path_size<Int>(), is_dir: __path_is_dir<Bool>(), modified: __path_time<Int>())
+
+fn native_Files_make_dir(path: Str) -> () | IoError:
+  __path_make_dir<()>(path)
+  path_error(path)
+
+fn native_Files_remove(path: Str) -> () | IoError:
+  __path_remove<()>(path)
+  path_error(path)
+
+fn native_Files_rename(from: Str, to: Str) -> () | IoError:
+  __path_rename<()>(from, to)
+  path_error(from)
 
 fn native_Ffi_text(p: CPtr) -> Str | None:
   if p.is_null():
@@ -198,10 +309,10 @@ fn native_Net_finish(c: Conn):
   __net_finish<()>(c.id)
 
 fn native_Net_close(c: Conn):
-  __net_close<()>(c.id)
+  __net_close<()>(c.id, 0)
 
 fn native_Net_stop(l: Listener):
-  __net_close<()>(l.id)
+  __net_close<()>(l.id, 1)
 
 fn native_Env_args() -> [Str]:
   var out: [Str] = []
@@ -226,10 +337,10 @@ fn str_ends_with(s: Str, suffix: Str) -> Bool:
   s.len() >= suffix.len() and s[s.len() - suffix.len()..s.len()] == suffix
 
 fn str_find(s: Str, part: Str) -> Int | None:
-  for i in 0..s.len() - part.len() + 1:
-    if s[i..i + part.len()] == part:
-      return i
-  None
+  let i = __str_find<Int>(s, part)
+  if i < 0:
+    return None
+  i
 
 fn str_contains(s: Str, part: Str) -> Bool:
   match s.find(part):

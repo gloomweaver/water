@@ -160,9 +160,13 @@ pub struct Gen {
     task_ok: bool,
 }
 
+/// Arrays live on the stack, which often has only 8 MiB, and 512 KiB in a thread on macOS.
+const MAX_ARRAY: usize = 65536;
+
 fn has_ptr(g: &Gen, t: &T) -> bool {
     match t {
         T::Str | T::List(_) | T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Arena => true,
+        T::Array(t, _) => has_ptr(g, t),
         T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_ptr(g, t)),
         T::Union(ts) => ts.iter().any(|t| has_ptr(g, t)),
         _ => false,
@@ -172,6 +176,7 @@ fn has_ptr(g: &Gen, t: &T) -> bool {
 fn has_heap(g: &Gen, t: &T) -> bool {
     match t {
         T::Str | T::List(_) | T::Soa(_) | T::Fn(..) | T::Chan(_) => true,
+        T::Array(t, _) => has_heap(g, t),
         T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_heap(g, t)),
         T::Union(ts) => ts.iter().any(|t| has_heap(g, t)),
         _ => false,
@@ -181,6 +186,7 @@ fn holds_chan(g: &Gen, t: &T) -> bool {
     match t {
         T::Chan(_) => true,
         T::List(t) => !matches!(**t, T::Struct(..)) && holds_chan(g, t),
+        T::Array(t, _) => holds_chan(g, t),
         T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| holds_chan(g, t)),
         T::Union(ts) => ts.iter().any(|t| holds_chan(g, t)),
         _ => false,
@@ -191,6 +197,7 @@ fn scoped(g: &Gen, t: &T) -> bool {
     match t {
         T::Cap(..) | T::Caps(..) | T::Arena => true,
         T::List(t) | T::Soa(t) => !matches!(**t, T::Struct(..)) && scoped(g, t),
+        T::Array(t, _) => scoped(g, t),
         T::Union(ts) => ts.iter().any(|t| scoped(g, t)),
         _ => false,
     }
@@ -360,6 +367,7 @@ impl Gen {
         match t {
             T::Int(b, _) => (*b as usize / 8, *b as usize / 8),
             T::Bool => (1, 1), T::Char | T::F32 => (4, 4), T::Unit | T::Never => (0, 1),
+            T::Array(t, n) => { let (s, a) = self.size_align(t); (s * n, a) }
             T::Fn(..) => (16, 8), T::Str | T::List(_) | T::Soa(_) => (24, 8),
             T::Struct(..) => {
                 let (mut s, mut a) = (0usize, 1);
@@ -393,6 +401,7 @@ impl Gen {
                 for (_, f, _) in self.fields(t) { self.check_finite(&f, seen, pos)?; }
                 seen.pop();
             }
+            T::Array(t, _) => self.check_finite(t, seen, pos)?,
             T::Union(ts) => for t in ts { self.check_finite(t, seen, pos)?; },
             _ => {}
         }
@@ -475,6 +484,13 @@ impl Gen {
                     _ => return err("E101", *pos, format!("no capability named `{n}`")),
                 }
             }
+            Ty::Path(pos, n, a, _) if n == "Array" => {
+                let [t, Ty::Num(k)] = &a[..] else { return err("E111", *pos, "write `Array<Type, 16>`, with a number") };
+                let k = k.replace('_', "");
+                let k = match k.get(..2) { Some("0x") => usize::from_str_radix(&k[2..], 16), Some("0b") => usize::from_str_radix(&k[2..], 2), Some("0o") => usize::from_str_radix(&k[2..], 8), _ => k.parse() }.unwrap_or(usize::MAX);
+                if k == 0 || k > MAX_ARRAY { return err("E111", *pos, format!("an array holds between 1 and {MAX_ARRAY} values")); }
+                T::Array(Rc::new(self.resolve(t, env)?), k)
+            }
             Ty::Path(pos, n, a, mark) => {
                 let args = a.iter().map(|t| self.resolve(t, env)).collect::<Res<Vec<_>>>()?;
                 if args.is_empty() {
@@ -524,6 +540,12 @@ impl Gen {
                 self.check_finite(t, &mut vec![], pos)?;
             }
             T::List(e) | T::Soa(e) => { self.check_type(e, pos)?; if scoped(self, e) { return err("E105", pos, format!("a list cannot hold `{e}`")); } }
+            T::Array(e, n) => {
+                self.check_type(e, pos)?;
+                if scoped(self, e) { return err("E105", pos, format!("an array cannot hold `{e}`")); }
+                self.check_finite(t, &mut vec![], pos)?;
+                if self.size(e) * n > MAX_ARRAY { return err("E111", pos, format!("`{t}` takes more than {MAX_ARRAY} bytes; use a list, because arrays live on the stack")); }
+            }
             T::Union(ts) => for t in ts { self.check_type(t, pos)?; },
             T::Chan(e) => { self.check_type(e, pos)?; if scoped(self, e) { return err("E105", pos, format!("a channel cannot hold `{e}`")); } }
             T::Fn(ps, r) => { for (_, t) in ps { self.check_type(t, pos)?; } self.check_type(r, pos)?; }
@@ -600,7 +622,7 @@ impl Gen {
     fn store(&mut self, t: &T, r: &str, addr: &str) {
         let op = match t {
             T::Unit | T::Never => return,
-            t if t.agg() => { let n = self.size(t); if n > 0 { o!(self, "blit {r}, {addr}, {n}"); } return; }
+            t if t.agg() => { let n = self.size(t); if n > 256 { o!(self, "call $memmove(l {addr}, l {r}, l {n})"); } else if n > 0 { o!(self, "blit {r}, {addr}, {n}"); } return; }
             T::Int(8, _) | T::Bool => "storeb", T::Int(16, _) => "storeh", T::Int(32, _) | T::Char => "storew", T::F32 => "stores", T::F64 => "stored", _ => "storel",
         };
         o!(self, "{op} {r}, {addr}");
@@ -639,6 +661,7 @@ impl Gen {
         match t {
             T::Fn(..) | T::Chan(_) | T::Cap(..) | T::Caps(..) | T::Arena => false,
             T::List(e) => matches!(**e, T::Struct(..)) || self.can_compare(e),
+            T::Array(e, _) => self.can_compare(e),
             T::Soa(_) => true,
             T::Struct(..) => self.fields(t).iter().all(|(_, t, _)| self.can_compare(t)),
             T::Union(ts) => ts.iter().all(|t| self.can_compare(t)),
@@ -816,6 +839,7 @@ impl Gen {
             ExprKind::Index(b, i) if !is_range(i) => {
                 let b = self.loc_at(b, ixs)?;
                 let i = match ixs.next() { Some(r) => r, None => self.expr_ty(i, &INT)?.r };
+                let b = if let T::Array(_, n) = &b.t { let n = *n; Loc { addr: self.view(&b.addr, n), ..b } } else { b };
                 let lenp = self.add(&b.addr, 8);
                 let len = self.op('l', format!("loadl {lenp}"));
                 let c = self.op('w', format!("cultl {i}, {len}"));
@@ -828,7 +852,7 @@ impl Gen {
                 self.place_label(&ok);
                 let t = match &b.t {
                     T::Str => T::Int(8, false),
-                    T::List(t) => (**t).clone(),
+                    T::List(t) | T::Array(t, _) => (**t).clone(),
                     T::Soa(t) => { let (t, row) = ((**t).clone(), Some((b.addr.clone(), i))); return Ok(b.part(t, String::new(), row)); }
                     t => return err("E100", e.pos, format!("`{t}` cannot be indexed")),
                 };
@@ -1114,9 +1138,9 @@ impl Gen {
         }
         self.fx().pins.push(l.life);
         let head = self.slot(24);
-        match &l.t { T::List(_) | T::Soa(_) => {} T::Str => return err("E100", e.pos, "loop over `s.lines()`, or over `0..s.len()` for bytes"), t => return err("E100", e.pos, format!("cannot loop over `{t}`")) }
-        self.store(&l.t, &l.addr, &head);
-        let et = match &l.t { T::List(t) | T::Soa(t) => (**t).clone(), _ => unreachable!() };
+        match &l.t { T::List(_) | T::Soa(_) | T::Array(..) => {} T::Str => return err("E100", e.pos, "loop over `s.lines()`, or over `0..s.len()` for bytes"), t => return err("E100", e.pos, format!("cannot loop over `{t}`")) }
+        if let T::Array(_, n) = &l.t { self.list_head(&head, &l.addr, &n.to_string()); } else { self.store(&l.t, &l.addr, &head); }
+        let et = match &l.t { T::List(t) | T::Soa(t) | T::Array(t, _) => (**t).clone(), _ => unreachable!() };
         o!(self, "storel 0, {k}");
         self.jmp(&top);
         self.place_label(&top);
@@ -1155,7 +1179,7 @@ impl Gen {
                 let t = self.type_of_place(b)?;
                 match self.field(&t, n).or_else(|| member(&t, n)) { Some((_, t)) => Ok(t), None => err("E101", e.pos, format!("`{t}` has no field `{n}`")) }
             }
-            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) => Ok((*t).clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
+            ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) | T::Array(t, _) => Ok((*t).clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
             _ => err("G013", e.pos, "this cannot be assigned to"),
         }
     }
@@ -1190,6 +1214,7 @@ impl Gen {
                 let lists: Vec<T> = want.as_ref().map_or(vec![], |t| t.members().iter().filter_map(|m| if let T::List(t) = m { Some((**t).clone()) } else { None }).collect());
                 // In a union with several lists, the first element decides.
                 let mut et = if lists.len() > 1 && !xs.is_empty() { None } else { lists.first().cloned() };
+                if lists.is_empty() { if let Some(t) = want.iter().flat_map(|t| t.members()).find(|m| matches!(m, T::Array(..))) { return self.array(&t, xs, e.pos); } }
                 self.parts(xs.iter())?;
                 let mut vs = vec![];
                 for x in xs {
@@ -1513,8 +1538,24 @@ impl Gen {
         let v = self.val(v.t, r, 0);
         Ok(self.temp(v))
     }
+    /// `[a, b]` where an array is expected.
+    fn array(&mut self, t: &T, xs: &[Expr], pos: Pos) -> Res<V> {
+        let T::Array(e, n) = t else { unreachable!() };
+        if xs.len() != *n { return err("E100", pos, format!("`{t}` needs {n} value(s), found {}; `{t}.new(x)` repeats one", xs.len())); }
+        self.parts(xs.iter())?;
+        let mut vs = vec![];
+        for x in xs { let v = self.expr_ty(x, e)?; vs.push(self.own(v)); }
+        let (s, sz) = (self.slot(self.size(t)), self.size(e));
+        let mut reg = 0;
+        for (i, v) in vs.iter().enumerate() { self.take(v); let a = self.add(&s, i * sz); self.store(e, &v.r, &a); reg = reg.max(v.reg); }
+        self.fx().multi.pop();
+        let v = self.val(t.clone(), s, reg);
+        Ok(self.temp(v))
+    }
+    /// The head of a list that shows the values of an array.
+    fn view(&mut self, addr: &str, n: usize) -> String { let s = self.slot(24); self.list_head(&s, addr, &n.to_string()); s }
     fn can_dump(&self, t: &T) -> bool {
-        match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_dump(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_dump(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_dump(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
+        match t { T::Array(e, _) => self.can_dump(e), T::List(e) => matches!(**e, T::Struct(..)) || self.can_dump(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_dump(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_dump(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
     }
     fn dump_part(&mut self, t: &T, a: &str) {
         if t.agg() { let h = self.helper("dump", t); o!(self, "call {h}(l {a})"); }
@@ -1537,6 +1578,7 @@ impl Gen {
     fn cells(&mut self, t: &T, b: &mut &[u8], out: &mut Vec<String>) {
         fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] { let (x, y) = b.split_at(n); *b = y; x }
         fn int(b: &mut &[u8]) -> usize { u64::from_le_bytes(take(b, 8).try_into().unwrap()) as usize }
+        if let T::Array(e, n) = t { for _ in 0..*n { self.cells(e, b, out); } return; }
         let raw = |x: &[u8]| x.iter().map(|b| format!("b {b}, ")).collect::<String>();
         match t {
             T::Str => { let n = int(b); let d = self.text(take(b, n)); out.push(format!("l {d}, l {n}, l 0, ")); }
@@ -1586,7 +1628,7 @@ impl Gen {
         let (lo, mut hi) = (self.expr_ty(lo, &INT)?, self.expr_ty(hi, &INT)?);
         if incl { hi.r = self.op('l', format!("add {}, 1", hi.r)); }
         let l = self.loc(b)?;
-        let sz = match &l.t { T::Str => 1, T::List(t) => self.size(t), t => return err("E100", pos, format!("`{t}` cannot be sliced")) };
+        let sz = match &l.t { T::Str => 1, T::List(t) => self.size(t), T::Array(..) => return err("E100", pos, "an array cannot be sliced; slice the copy that `.list()` gives"), t => return err("E100", pos, format!("`{t}` cannot be sliced")) };
         let lenp = self.add(&l.addr, 8);
         let len = self.op('l', format!("loadl {lenp}"));
         let c1 = self.op('w', format!("culel {}, {}", lo.r, hi.r));
@@ -2090,6 +2132,7 @@ impl Gen {
         match (ty, t) {
             (Ty::Path(_, n, a, _), _) if a.is_empty() && names.contains(n) => { map.entry(n.clone()).or_insert(t.clone()); }
             (Ty::Slice(a), T::List(b)) => self.unify(a, b, names, map, m),
+            (Ty::Path(_, n, a, _), T::Array(b, _)) if n == "Array" && a.len() == 2 => self.unify(&a[0], b, names, map, m),
             (Ty::Path(_, n, a, _), T::Chan(b)) if n == "Chan" && a.len() == 1 => self.unify(&a[0], b, names, map, m),
             (Ty::Path(_, n, a, _), T::Soa(b)) if n == "SoA" && a.len() == 1 => self.unify(&a[0], b, names, map, m),
             (Ty::Path(_, n, a, _), T::Struct(id, b)) if id.rsplit("::").next().unwrap().split('\'').next() == n.rsplit('.').next() => for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map, m) },
@@ -2446,6 +2489,17 @@ impl Gen {
             self.list_head(&s, "0", "0");
             return Ok(self.val(t, s, 0));
         }
+        if let (T::Array(e, n), "new", [a]) = (&t, m, args) {
+            if let Some(a) = &arena { return err("E105", pos, format!("an array is not allocated, so `in: {}` has no effect here", a.name)); }
+            let v = self.expr_ty(&a.value, e)?;
+            let (s, from) = (self.slot(self.size(&t)), self.slot(self.size(e)));
+            self.store(e, &v.r, &from);
+            let l = self.view(&s, *n);
+            let sz = self.size(e);
+            self.each(&l, |g, i| { let d = g.element(&l, i, sz); g.copy_part(e, &d, &from); });
+            let v = self.val(t.clone(), s, 0);
+            return Ok(self.temp(v));
+        }
         if matches!(t, T::Ast) { return self.ast_static(m, args, pos); }
         if let (T::Ptr, "from_int", [a]) = (&t, m, args) { let v = self.expr_ty(&a.value, &INT)?; return Ok(self.val(T::Ptr, v.r, 0)); }
         if let (T::Ptr, "null", 0) = (&t, m, args.len()) { return Ok(self.val(T::Ptr, "0", 0)); }
@@ -2527,6 +2581,18 @@ impl Gen {
         let old = |g: &mut Gen| g.arena_on(&arena);
         let areg = arena.as_ref().map_or(0, |a| a.reg);
         match (&t, m) {
+            (T::Array(_, n), "len") => { mark(false)?; argc(0)?; return Ok(self.val(INT, n.to_string(), 0)); }
+            (T::Array(e, n), "list") => {
+                mark(false)?;
+                argc(0)?;
+                let from = self.view(&l.addr, *n);
+                let (lt, s) = (T::List(e.clone()), self.slot(24));
+                let o = old(self);
+                self.copy_part(&lt, &s, &from);
+                self.arena_off(o);
+                let v = self.val(lt, s, areg);
+                return Ok(self.temp(v));
+            }
             (T::Str | T::List(_) | T::Soa(_), "len") => {
                 mark(false)?;
                 argc(0)?;
@@ -2804,7 +2870,7 @@ impl Gen {
                     return match (&v.t, &**to) { (T::Fn(..), CTy::Fun(sig)) => self.callback(&v, sig, home, e.pos), _ => self.c_pointer(v, e, to, *konst, home) };
                 };
                 let l = self.place_for_change(p)?;
-                let (item, list) = if let T::List(i) = &l.t { ((**i).clone(), true) } else { (l.t.clone(), false) };
+                let (item, list) = if let T::List(i) = &l.t { ((**i).clone(), true) } else if let T::Array(i, _) = &l.t { ((**i).clone(), false) } else { (l.t.clone(), false) };
                 if !self.c_same(&item, to, home) { return err("E100", e.pos, format!("this C pointer needs {}, not `{}`", self.c_wants(to), l.t)); }
                 let r = if list { self.op('l', format!("loadl {}", l.addr)) } else { l.addr };
                 Ok(format!("l {r}"))
@@ -3137,6 +3203,10 @@ impl Gen {
                         let (d, s) = (g.add("%d", 8), g.add("%s", 8));
                         g.copy_part(m, &d, &s);
                     }),
+                    T::Array(e, n) => {
+                        let (sz, d, s) = (self.size(e), self.view("%d", *n), self.view("%s", *n));
+                        self.each(&d, |g, i| { let (d, s) = (g.element(&d, i, sz), g.element(&s, i, sz)); g.copy_part(e, &d, &s); });
+                    }
                     T::List(e) => {
                         let sz = self.size(e);
                         o!(self, "call $rt_list_dup(l %d, l %s, l {sz})");
@@ -3160,6 +3230,7 @@ impl Gen {
                 match t {
                     T::Struct(..) => for (_, f, off) in self.offsets(t) { let a = self.add("%a", off); self.leave_arena(&f, &a); },
                     T::Union(ts) => { let ts: Vec<T> = ts.iter().filter(|t| has_heap(self, t)).cloned().collect(); self.per_member(&ts, "%a", |g, m| { let a = g.add("%a", 8); g.leave_arena(m, &a); }); }
+                    T::Array(e, n) => { let (sz, a) = (self.size(e), self.view("%a", *n)); self.each(&a, |g, i| { let p = g.element(&a, i, sz); g.leave_arena(e, &p); }); }
                     T::List(e) => {
                         let sz = self.size(e);
                         o!(self, "call $rt_list_leave(l %a, l {sz})");
@@ -3185,6 +3256,7 @@ impl Gen {
                         if has_heap(self, e) { self.each("%a", |g, i| if matches!(t, T::Soa(_)) { for (t, a) in g.heap_cells(e, "%a", i) { g.drop_at(&t, &a); } } else { let a = g.element("%a", i, sz); g.drop_at(e, &a); }); }
                         o!(self, "call $rt_list_drop(l %a)");
                     }
+                    T::Array(e, n) => { let (sz, a) = (self.size(e), self.view("%a", *n)); self.each(&a, |g, i| { let p = g.element(&a, i, sz); g.drop_at(e, &p); }); }
                     T::Str => o!(self, "call $rt_str_drop(l %a)"),
                     T::Chan(_) => o!(self, "call $rt_chan_drop(l %a)"),
                     T::Fn(..) => o!(self, "call $rt_fn_drop(l %a)"),
@@ -3206,6 +3278,7 @@ impl Gen {
                         self.place_label(&ok);
                         self.per_member(ts, "%a", |g, m| { let (a, b) = (g.add("%a", 8), g.add("%b", 8)); g.eq_part(m, &a, &b, &no); });
                     }
+                    T::Array(e, n) => { let (sz, a, b) = (self.size(e), self.view("%a", *n), self.view("%b", *n)); self.each(&a, |g, i| { let (a, b) = (g.element(&a, i, sz), g.element(&b, i, sz)); g.eq_part(e, &a, &b, &no); }); }
                     T::List(e) | T::Soa(e) => {
                         let (np, mp) = (self.add("%a", 8), self.add("%b", 8));
                         let (n, m) = (self.op('l', format!("loadl {np}")), self.op('l', format!("loadl {mp}")));
@@ -3241,10 +3314,11 @@ impl Gen {
                         if !fs.is_empty() { self.show_lit(")"); }
                     }
                     T::Union(ts) => self.per_member(ts, "%a", |g, m| { let p = g.add("%a", 8); let r = g.load(m, &p); g.show_inner(m, &r); }),
-                    T::List(e) | T::Soa(e) => {
+                    T::List(e) | T::Soa(e) | T::Array(e, _) => {
                         self.show_lit("[");
                         let sz = self.size(e);
-                        self.each("%a", |g, i| {
+                        let l = if let T::Array(_, n) = t { self.view("%a", *n) } else { "%a".into() };
+                        self.each(&l, |g, i| {
                             let (first, more) = (g.label(), g.label());
                             let c = g.op('w', format!("ceql {i}, 0"));
                             g.jnz(&c, &first, &more);
@@ -3252,7 +3326,7 @@ impl Gen {
                             g.show_lit(", ");
                             g.jmp(&first);
                             g.place_label(&first);
-                            let r = if matches!(t, T::Soa(_)) { g.row(e, "%a", i).r } else { let a = g.element("%a", i, sz); g.load(e, &a) };
+                            let r = if matches!(t, T::Soa(_)) { g.row(e, "%a", i).r } else { let a = g.element(&l, i, sz); g.load(e, &a) };
                             g.show_inner(e, &r);
                         });
                         self.show_lit("]");
@@ -3270,6 +3344,7 @@ impl Gen {
                         let mut i = 0;
                         self.per_member(ts, "%a", |g, m| { o!(g, "call $rt_dump_int(l {i})"); i += 1; let p = g.add("%a", 8); g.dump_part(m, &p); });
                     }
+                    T::Array(e, n) => { let (sz, a) = (self.size(e), self.view("%a", *n)); self.each(&a, |g, i| { let p = g.element(&a, i, sz); g.dump_part(e, &p); }); }
                     T::List(e) => {
                         let np = self.add("%a", 8);
                         let n = self.op('l', format!("loadl {np}"));
@@ -3305,6 +3380,7 @@ impl Gen {
                         self.jmp(&end);
                         self.place_label(&end);
                     }
+                    T::Array(e, n) => { let (sz, d) = (self.size(e), self.view("%d", *n)); self.each(&d, |g, i| { let p = g.element(&d, i, sz); g.gen_part(e, &p); }); }
                     T::List(e) => {
                         self.list_head("%d", "0", "0");
                         let (top, body, end) = (self.label(), self.label(), self.label());
@@ -3371,7 +3447,7 @@ impl Gen {
         self.store(t, &r, d);
     }
     fn can_gen(&self, t: &T) -> bool {
-        match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_gen(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_gen(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_gen(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
+        match t { T::Array(e, _) => self.can_gen(e), T::List(e) => matches!(**e, T::Struct(..)) || self.can_gen(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_gen(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_gen(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Chan(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
     }
 
     // -------------------------------------------------------- whole program

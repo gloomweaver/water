@@ -1,0 +1,157 @@
+# Reading and writing in small steps, without a system call for each one, and functions for paths.
+#
+# `Reader` and `Writer` work with anything that has a handler for `Source` or `Sink`. For a file:
+#
+#   let f = files.open(path)?
+#   with from: io.Source:
+#     fn read(max: Int) -> Str | IoError:
+#       files.read(f, max)
+#   var r = io.Reader()
+#   while true:
+#     match &r.line(from):
+#       line: Str -> use(line)
+#       None:
+#         break
+#       e: IoError:
+#         return e
+#   files.close(f)
+
+cap Source:
+  # At most `max` bytes. An empty text means the end.
+  fn read(max: Int) -> Str | IoError
+
+cap Sink:
+  fn write(data: Str) -> () | IoError
+
+# `size` is how much it asks for at once. `max` limits one line, so that a broken input cannot fill the memory.
+struct Reader:
+  size: Int = 65536
+  max: Int = 16777216
+  buf: Str = ""
+  at: Int = 0
+
+  # False at the end of the input.
+  fn more(self: inout Self, from: cap Source) -> Bool | IoError:
+    let s = from.read(self.size)?
+    if self.at > 0:
+      self.buf = self.buf[self.at..self.buf.len()]
+      self.at = 0
+    self.buf += s
+    not s.is_empty()
+  # The next line, without its `\n` or `\r\n`. None at the end.
+  fn line(self: inout Self, from: cap Source) -> Str | None | IoError:
+    match &self.until("\n", from):
+      s: Str:
+        if s.ends_with("\r"):
+          return s[0..s.len() - 1]
+        s
+      None -> None
+      e: IoError -> e
+  # Everything up to `end`, which is skipped, or up to the end of the input. None if nothing is left.
+  fn until(self: inout Self, end: Str, from: cap Source) -> Str | None | IoError:
+    if end.is_empty():
+      panic("until needs something to stop at")
+    var seen = 0
+    while true:
+      let n = self.buf.len() - self.at
+      let skip = if seen >= end.len():
+        seen - end.len() + 1
+      else:
+        0
+      match self.buf[self.at + skip..self.buf.len()].find(end):
+        i: Int:
+          let s = self.buf[self.at..self.at + skip + i]
+          self.at += skip + i + end.len()
+          return s
+        None -> ()
+      seen = n
+      if n > self.max:
+        return IoError(msg: "a line is longer than " + str(self.max) + " bytes")
+      match &self.more(from):
+        go: Bool:
+          if not go:
+            if n == 0:
+              return None
+            let s = self.buf[self.at..self.buf.len()]
+            self.at = self.buf.len()
+            return s
+        e: IoError:
+          return e
+    None
+  # The next `n` bytes, or fewer at the end of the input.
+  fn take(self: inout Self, n: Int, from: cap Source) -> Str | IoError:
+    while self.buf.len() - self.at < n:
+      if not &self.more(from)?:
+        break
+    let end = if self.buf.len() - self.at < n:
+      self.buf.len()
+    else:
+      self.at + n
+    let s = self.buf[self.at..end]
+    self.at = end
+    s
+  # Everything that is left.
+  fn rest(self: inout Self, from: cap Source) -> Str | IoError:
+    while &self.more(from)?:
+      ()
+    let s = self.buf[self.at..self.buf.len()]
+    self.at = self.buf.len()
+    s
+
+# Collects small writes. Call `flush` at the end: what is still collected is lost otherwise.
+struct Writer:
+  size: Int = 65536
+  buf: Str = ""
+
+  fn write(self: inout Self, text: Str, to: cap Sink) -> () | IoError:
+    self.buf += text
+    if self.buf.len() >= self.size:
+      return &self.flush(to)
+    ()
+  fn flush(self: inout Self, to: cap Sink) -> () | IoError:
+    if self.buf.len() > 0:
+      to.write(self.buf)?
+      self.buf = ""
+    ()
+
+# Paths are texts with `/`. These functions only look at the text, never at the disk.
+
+# `b` below `a`. An absolute `b` replaces `a`.
+fn join(a: Str, b: Str) -> Str:
+  if a.is_empty() or b.starts_with("/"):
+    return b
+  if b.is_empty() or a.ends_with("/"):
+    return a + b
+  a + "/" + b
+
+# Where the last part of a path starts and ends, without `/` at the end.
+fn last_part(path: Str) -> [Int]:
+  var end = path.len()
+  while end > 1 and path[end - 1] == 47:
+    end -= 1
+  var start = end
+  while start > 0 and path[start - 1] != 47:
+    start -= 1
+  [start, end]
+
+# The last part: `c.txt` for `a/b/c.txt`.
+fn name(path: Str) -> Str:
+  let p = last_part(path)
+  path[p[0]..p[1]]
+
+# Everything before the last part: `a/b` for `a/b/c.txt`, `/` for `/a`, and `` for `a`.
+fn parent(path: Str) -> Str:
+  var end = last_part(path)[0]
+  while end > 1 and path[end - 1] == 47:
+    end -= 1
+  path[0..end]
+
+# The part of the name after its last `.`: `txt` for `a.txt`, and `` for `a` and `.config`.
+fn extension(path: Str) -> Str:
+  let n = name(path)
+  var i = n.len() - 1
+  while i > 0:
+    if n[i] == 46:
+      return n[i + 1..n.len()]
+    i -= 1
+  ""
