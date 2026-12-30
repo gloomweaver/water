@@ -1,0 +1,242 @@
+# Tests
+
+A test stands next to the code it is about, in the same file.
+
+```water
+fn average(xs: [Int]) -> Int:
+  xs.fold(0, (sum, x) => sum + x) / xs.len()
+
+test "between two numbers":
+  assert average([2, 4]) == 3
+
+test "rounds down":
+  assert average([1, 2]) == 2
+```
+
+```
+ok    between two numbers
+FAIL  rounds down
+      try.water:8:3: assertion failed: 1 == 2
+1 passed, 1 failed
+```
+
+| Command | Runs |
+| --- | --- |
+| `water test` | all tests of the project, without those of its libraries |
+| `water test file.water` | the tests in this file |
+| `water test file.water "rounds down"` | those with this name. More names can follow |
+| `water test --live` | also the [live tests](#live-tests) |
+
+If a test fails, the command ends with the code 1. A program that is built has no tests in it.
+
+* `assert` takes any `Bool`. For a single comparison, such as `==` or `<`, the message shows both sides.
+* `?` works in a test: an error makes the test fail, and the message shows the error. So `assert load(fs)? == "dark mode"` needs no `match`.
+* Everything else that stops a program makes a test fail too, such as an index out of range. The other tests go on.
+* Nothing stops a test that never ends.
+* `dbg(x)` prints a value and its place. `build --release` refuses a program with a `dbg` in it.
+
+## Random values
+
+A test with parameters is a *property test*. It says what is true for all values, and Water makes up the values:
+
+```water
+# "aaab" becomes "3a1b"
+fn pack(s: Str) -> Str:
+  var out = ""
+  var i = 0
+  while i < s.len():
+    var n = 1
+    while i + n < s.len() and s[i + n] == s[i]:
+      n += 1
+    out += "{n}{s[i..i + 1]}"
+    i += n
+  out
+
+fn unpack(s: Str) -> Str:
+  var out = ""
+  var i = 0
+  while i < s.len():
+    out += s[i + 1..i + 2].repeat(Int(s[i]) - 48)
+    i += 2
+  out
+
+test "an example":
+  assert unpack(pack("aaab")) == "aaab"
+
+test "any text" (s: Str):
+  assert unpack(pack(s)) == s
+
+test "any row" (s: Str, n: Int):
+  let row = s.repeat(max(0, n % 20))
+  assert unpack(pack(row)) == row
+```
+
+```
+ok    an example
+ok    any text
+FAIL  any row  (after 6 inputs, shrunk to:)
+      s = "a"
+      n = 10
+      try.water:17:12: range 3..4 is out of range for length 3
+2 passed, 1 failed
+```
+
+Ten equal letters become `10a`, and `unpack` takes only one digit. `any text` did not find that, because ten equal letters in a row hardly ever come up
+by chance. `any row` makes such texts on purpose. So it is worth thinking about how the values that matter can be made from random ones.
+
+### Which values
+
+A test runs with 200 inputs, or until it fails.
+
+| Type | Values |
+| --- | --- |
+| `Int` | small ones often, and also some with all 64 bits. Negative ones too |
+| smaller integers | the same, but only the lowest bits are kept |
+| `F64`, `F32` | up to a million, in steps of an eighth. Never NaN or infinite |
+| `Bool`, `Char` | |
+| `Str` | mostly short, from a few letters, digits, signs, quotes and line ends, and some characters with two to four bytes |
+| `[T]`, `Map<K, V>` | about seven items, often none, and sometimes more than thirty |
+| `A \| B`, `T?` | each of the types equally often |
+| structs, errors, `Array<T, N>` | every field or item by itself, also private ones |
+
+Function values and channels cannot be made up, which is an error (`E120`).
+
+If a value makes no sense for a test, the test can leave it out with an `if`:
+
+```water
+fn largest(xs: [Int]) -> Int:
+  xs.fold(xs[0], (a, b) => max(a, b))
+
+test "nothing is larger" (xs: [Int]):
+  if not xs.is_empty():
+    assert xs.all(x => x <= largest(xs))
+```
+
+```
+ok    nothing is larger
+1 passed, 0 failed
+```
+
+### Shrinking
+
+The first input that fails is usually large and confusing. So Water makes it smaller for as long as the test still fails: it leaves out items, and brings numbers
+closer to 0 and letters closer to `a`. The report shows what is left, here `"a"` and 10.
+
+* The test runs many times for that, up to a few thousand. What it prints with `dbg` appears for each run.
+* The message is the one of the smallest input. It can be another mistake than the one that was found first.
+* If the test ends its whole program, for example because a task in it fails, there is no shrinking and the values are not shown.
+
+### Again
+
+The random numbers start at the same point in each run and for each test. So a test that failed fails again with the same values, on every computer, until the
+code or the parameters of the test change. It also means that running a test twice does not try more values.
+
+Keep a value that found a mistake as a test of its own:
+
+```water
+fn digits(n: Int) -> Int:
+  str(n).len()
+
+test "ten has two digits":
+  assert digits(10) == 2
+```
+
+## Without the system
+
+A test without capabilities cannot reach files, the network or the clock. The operating system holds it to that, C code included. A function that needs a
+capability gets a stand-in from the test.
+
+### Stand-ins of the library
+
+```water
+import std.test
+
+fn greet(name_file: Str, io: cap Stdio, fs: cap Fs) -> () | FsError:
+  io.print("Hello, {fs.read(name_file)?.trim()}!")
+
+fn wait(clock: cap Clock):
+  clock.sleep(2.s)
+
+test "greets":
+  let io = test.FakeStdio.new("")
+  let fs = test.MemFs.new()
+  fs.put("name.txt", "Ada\n")
+  greet("name.txt", io, fs)?
+  assert io.out() == "Hello, Ada!\n"
+
+test "says what is missing":
+  let io = test.FakeStdio.new("")
+  assert greet("name.txt", io, test.MemFs.new()) is FsError.NotFound
+
+test "waits two seconds":
+  let clock = test.FakeClock.new(0)
+  wait(clock)
+  assert clock.now() == 2.s
+```
+
+```
+ok    greets
+ok    says what is missing
+ok    waits two seconds
+3 passed, 0 failed
+```
+
+The last test takes no time, because the clock only moves when somebody sleeps or calls `advance`.
+
+| Stand-in | Made with | For the test |
+| --- | --- | --- |
+| `MemFs` | `new()` | `put(path, data)`, `text(path)`, and `deny(path)`, after which everything with this path is `Denied` |
+| `FakeNet` | `new()` | `on("example.com:80", reply)` answers, `visit(port, data)` connects to a server, `sent(address)` is what the program wrote |
+| `FakeStdio` | `new(input)` | `out()` and `err()`, all that was printed |
+| `FakeClock` | `new(ns)` | `advance(ns)` |
+| `FakeEnv` | `new(args)` | `set(name, value)` |
+| `FakeRand` | `new(seed)` | gives the same numbers for the same seed |
+
+They have to stand in the call, as in `greet("name.txt", io, fs)`, because a variable made with `let` is not passed on by itself.
+
+### Your own
+
+`with` makes a stand-in on the spot, for capabilities of the system and for your own. It can use the variables of the test:
+
+```water
+cap Mail:
+  fn send(to: Str, text: Str)
+
+fn remind(names: [Str], mail: cap Mail):
+  for name in names:
+    mail.send(name, "The pond is open.")
+
+test "one mail for each":
+  var sent = []
+  with mail: Mail:
+    fn send(to: Str, text: Str):
+      sent.push!(to)
+  remind(["Ada", "Bo"])
+  assert sent == ["Ada", "Bo"]
+```
+
+```
+ok    one mail for each
+1 passed, 0 failed
+```
+
+* What is bound by `with` is passed on by itself, so `remind` needs no second argument here.
+* A stand-in for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. If the code calls another one, the test fails and says which.
+  For your own capabilities, all functions have to be there.
+
+## Live tests
+
+A test that takes a capability gets the real one:
+
+```water
+test "the folder has notes" (fs: cap Fs.limit(read: "notes/**")):
+  assert fs.list("notes")?.len() > 0
+```
+
+```
+skip  the folder has notes
+0 passed, 0 failed, 1 skipped (`water test --live` runs them)
+```
+
+`water test --live` runs these too, one after the other and after all others. A live test cannot have other parameters. How it is held to its limits is in
+[permissions.md](permissions.md#tests).

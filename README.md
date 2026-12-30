@@ -252,8 +252,11 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 
 ## More
 
+* [docs/guide.md](docs/guide.md): learn the language, up to a small program with tests
 * [docs/syntax.md](docs/syntax.md): the language, in full
 * [docs/library.md](docs/library.md): what the library has
+* [docs/tests.md](docs/tests.md): tests, random values, and stand-ins for the system
+* [docs/c.md](docs/c.md): how to use C libraries
 * [docs/permissions.md](docs/permissions.md): capabilities, limits, `project.water`, the sandbox, and `eval`
 * [docs/details.md](docs/details.md): everything the list above is too short for: limits, options, layout of the source, tests
 * [docs/ir.md](docs/ir.md): what the compiler hands to its backends

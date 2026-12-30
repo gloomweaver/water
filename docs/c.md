@@ -1,0 +1,284 @@
+# C libraries
+
+Import the header, and call its functions.
+
+```water
+#import "math.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  io.print("{c.sqrt(2.0)} {c.M_PI}")
+```
+
+```
+1.4142135623730951 3.141592653589793
+```
+
+* `#import` has no space after the `#`. Without `as c`, the name is that of the file: `math.sqrt`.
+* **`cap Ffi.Unsafe`** is needed for every call into C, because C code can read and change all memory of the program. So a signature shows who uses C. Like
+  other capabilities it is passed on by itself. If it is written, it comes last: `c.sqrt(2.0, ffi)`.
+* Functions, simple constants from `#define`, enums and structs come through. [Below](#what-does-not-work) is what does not.
+
+In a project, `Ffi.Unsafe` has to be in the `caps` of `app`, and in the `caps` of each library that uses C, see [permissions.md](permissions.md#projectwater).
+
+## Libraries
+
+Options for the linker and for headers stand before the file name:
+
+```sh
+water run -lsqlite3 main.water
+water build -lsqlite3 --release main.water -o notes
+```
+
+| Option | Says |
+| --- | --- |
+| `-lNAME` | link with `libNAME` |
+| `-LDIR` | libraries are also in this folder |
+| `-IDIR` | headers are also in this folder. The folder of the file with the `#import` is searched anyway |
+
+What the C library itself needs, such as `math.h`, is always linked. `test` takes the same options. `project.water` has no place for them.
+
+### Your own C code
+
+Water does not compile C files. Make a library of them first. With this `shape.h`:
+
+```c
+typedef struct { int width, height; } box;
+long area(box b);
+void grow(box *b, int by);
+```
+
+and this `shape.c`:
+
+```c
+#include "shape.h"
+long area(box b) { return (long)b.width * b.height; }
+void grow(box *b, int by) { b->width += by; b->height += by; }
+```
+
+a program can be:
+
+```water
+#import "shape.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  var b = c.box(width: 3, height: 4)
+  c.grow(&b, 1)
+  io.print("{b} has an area of {c.area(b)}")
+```
+
+```sh
+cc -c shape.c
+ar rcs libshape.a shape.o
+water run -L. -lshape main.water
+```
+
+```
+box(width: 4, height: 5) has an area of 20
+```
+
+## Values
+
+| In C | In Water |
+| --- | --- |
+| integers of up to 32 bits | any integer goes in, and an `Int` comes back. One that does not fit stops the program |
+| `long`, `int64_t` | `Int` |
+| `size_t`, `uint64_t` | `U64`. `Int(...)` converts it |
+| `double`, `float` | `F64`, `F32` |
+| `const char *` as a parameter | a `Str` |
+| any pointer as a result | `CPtr` |
+| any pointer as a parameter | a `CPtr`, `None` for null, a `Str`, `&x` for a number or struct, a list or `Array` of numbers |
+| a struct | a struct with the same fields: `c.box(width: 3, height: 4)` |
+| a function pointer | a function, see [callbacks](#callbacks) |
+
+The fields of a struct are not converted. If they come from an `Int`, write `c.box(width: I32(w), height: I32(h))`, which keeps the lowest 32 bits.
+
+### Text
+
+A `Str` can be passed as it is. C gets a copy with a zero at the end, which is freed at the end of the block with the call. If C keeps the pointer for
+longer, it needs a copy of its own.
+
+Text from C is a `CPtr`. `ffi.text(p)` copies it, and is `None` for null:
+
+```water
+#import "stdlib.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  io.print(ffi.text(c.getenv("NO_SUCH_NAME")) ?? "not set")
+```
+
+```
+not set
+```
+
+`ffi.bytes(p, n)` copies `n` bytes into a `[U8]`.
+
+### Places that C writes to
+
+A `&` before a variable gives C its address:
+
+```water
+#import "stdlib.h" as c
+#import "stdio.h" as out
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  var end = CPtr.null()
+  let n = c.strtol("42 fish", &end, 10)
+  io.print("{n}, then{ffi.text(end) ?? ""}")
+
+  var buffer = Array<U8, 16>.new(0)
+  let len = out.snprintf(&buffer, 16, "%d liters", n)
+  io.print(buffer.list()[0..len].text())
+```
+
+```
+42, then fish
+42 liters
+```
+
+* The type has to be the one of C: `var e: I32 = 0` for an `int *`.
+* Water does not know how much C writes. Too little room is a mistake that nothing finds.
+
+### Memory of C
+
+`ffi.load<T>(p)` reads a value, `ffi.store(p, value)` writes one, and `p.add(bytes)` moves the pointer. `T` is a number, `Bool`, `CPtr` or a struct of these.
+
+```water
+#import "stdlib.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  let p = c.malloc(16)
+  ffi.store(p, 7)
+  ffi.store(p.add(8), 2.5)
+  io.print("{ffi.load<Int>(p)} {ffi.load<F64>(p.add(8))}")
+  c.free(p)
+```
+
+```
+7 2.5
+```
+
+Null stops the program. Every other wrong pointer does what it does in C. What C allocates, C has to free: Water does not know about it.
+
+## Callbacks
+
+A Water function can stand where C wants a pointer to one. Pointers arrive as `CPtr`, and integers of up to 32 bits can be `Int`. It may take `ffi` last.
+
+```water
+#import "stdlib.h" as c
+
+fn by_size(a: CPtr, b: CPtr, ffi: cap Ffi.Unsafe) -> Int:
+  Int(ffi.load<I32>(a)) - Int(ffi.load<I32>(b))
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  var xs: [I32] = [5, 3, 9, 1]
+  c.qsort(&xs, 4, 4, by_size)
+  io.print("{xs}")
+```
+
+```
+[1, 3, 5, 9]
+```
+
+* A function literal needs its types here: `fn(a: CPtr, b: CPtr) -> Int:` and a block. The short form `(a, b) => ...` does not work.
+* A function that uses variables from outside works only until the C function that got it returns, and only on the same thread. A later call stops the
+  program. C can keep a function without such variables.
+* A literal that stands directly in the call may use capabilities from outside, such as `io`.
+* A panic in a callback ends the program.
+
+If C calls from several threads, or several tasks call C, the C code has to be made for that.
+
+## What C code can reach
+
+The operating system holds the whole program to the capabilities of `main`, C code included. This program does not take `Fs`, so C cannot open the file either:
+
+```water
+#import "stdio.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  let file = c.fopen("/etc/hostname", "r")
+  io.print("opened: {not file.is_null()}")
+```
+
+```
+opened: false
+```
+
+With `fs: cap Fs.limit(read: "/etc/hostname")` in `main`, it can. `main` does not have to use `fs` for that. A program that keeps an SQLite file needs
+`Fs` with `read` and `write` for it.
+
+* The system opens **folders**, not files. So C could read all of `/etc` in this example, and only Water code is held to the one file.
+* Of `Net`, only the port binds C code, and not the name of the host. `Env`, `Clock`, `Rand` and `Stdio` do not bind it at all.
+* C code can do anything to the memory of the program, so it can also change what Water code does. The system still holds it.
+* `water build --no-lockdown` turns this off.
+
+[permissions.md](permissions.md#the-lockdown-of-the-finished-program) has the whole list.
+
+## Tests
+
+No stand-in can take the place of `Ffi.Unsafe`. So a test that calls C is a [live test](tests.md#live-tests), and runs with `water test --live -L. -lshape main.water`:
+
+```water
+#import "shape.h" as c
+
+test "area" (ffi: cap Ffi.Unsafe):
+  assert c.area(c.box(width: 3, height: 4)) == 12
+```
+
+To test the code around a library without it, declare a capability of your own with the few functions that you need. One struct implements it with C, and a
+test [binds another one](tests.md#your-own):
+
+```water
+#import "shape.h" as c
+
+cap Shapes:
+  fn area(width: Int, height: Int) -> Int
+
+struct CShapes:
+  private ffi: cap Ffi.Unsafe
+
+  fn new(ffi: cap Ffi.Unsafe) -> CShapes:
+    CShapes(ffi: ffi)
+
+impl Shapes for CShapes:
+  fn area(self, width: Int, height: Int) -> Int:
+    c.area(c.box(width: I32(width), height: I32(height)), self.ffi)
+
+fn cost(width: Int, height: Int, shapes: cap Shapes) -> Int:
+  shapes.area(width, height) * 5
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  let shapes = CShapes.new(ffi)
+  io.print("{cost(3, 4, shapes)}")
+
+test "five for each":
+  with shapes: Shapes:
+    fn area(width: Int, height: Int) -> Int:
+      10
+  assert cost(1, 1) == 50
+```
+
+`cost` knows nothing of C, and its test needs no `--live`. The file still imports the header, so the `-L` and `-l` of the library are needed here too.
+
+## What does not work
+
+* Variables of C, such as `stdout` and `errno`. `c.fflush(None)` writes out everything that C has collected.
+* Macros with parameters
+* `long double`, and structs with arrays, bit fields, unions or packing
+* Using a C function as a value: `let f = c.abs`. Write a function around it.
+
+The rest of the header can still be used. A function that needs one of these types is only an error when it is called.
+
+## Common errors
+
+| Message | Reason |
+| --- | --- |
+| `` `sqrt` needs `cap Ffi.Unsafe`, and nothing here gives it `` | add `ffi: cap Ffi.Unsafe` to the function, and to those that call it |
+| `cannot read C header: ... No such file or directory` | the library's headers are not installed (`libsqlite3-dev` on Ubuntu), or `-I` is missing |
+| `undefined reference to ...` | `-l` is missing. It says "This is a bug in the Water compiler", which is wrong here |
+| `cannot find -lsqlite3` | the library is not installed, or `-L` is missing |
+| `this C function may change the list; pass a variable with &` | the parameter is not `const` in C |
+| `expected Int, found U64` | a `size_t`: write `Int(c.strlen(s))` |
+| `... does not fit in this C parameter` | a number that is too large for a C `int`, while the program runs |
+| C finds no file, although it is there | `main` does not take `Fs`, or its limit is too narrow |
+
+[examples/sqlite.water](../examples/sqlite.water) is a whole program with a C library.
