@@ -12,6 +12,7 @@ fixes things.
 
 **Fixed:**
 
+* After a `{...}` over several lines in a text block, a block in a later `{...}` could be refused with "needs an indented block below it".
 * A block at the end of `Ast.group([...])` was taken for a value, so a macro could not put a function together from its parts.
 
 ## 0.3.0

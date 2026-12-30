@@ -217,7 +217,7 @@ class Reader:
                 if head is None: head = (at, t)
                 elif t: kids.append(self.piece(at, t, True))
                 if eol: break
-                kids.append(self.hole()); at, b = self.pos(), self.i
+                own = self.indent; kids.append(self.hole()); self.indent = own; at, b = self.pos(), self.i
             lines.append((head[0], n, head[1], kids))
         if not lines: raise Err("R008", pos)
         least, out = min(l[1] for l in lines if l[0]), []
