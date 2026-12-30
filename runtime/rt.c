@@ -833,7 +833,9 @@ typedef struct Task {
 } Task;
 
 typedef struct Runner {
-  Task *first, *last; _Atomic int64_t count; int64_t pushed; pthread_mutex_t lock;  // tasks that are ready
+  _Alignas(128) _Atomic(Task *) soon;  // what the running task made ready last. It goes next, because its data is still near
+  _Atomic int calm;  // how many times it may fill `soon` before it wakes somebody again
+  Task *first, *last; _Atomic int64_t count; pthread_mutex_t lock;  // the others that are ready
   void *sp; Task *now; pthread_mutex_t *unlock; Task *dead;  // what to do after the switch away from a task
   _Atomic int64_t turn; int64_t seen; _Atomic int stuck;  // for the watcher
   pthread_cond_t wake; struct Runner *asleep; int woken; uint32_t dice;
@@ -850,6 +852,7 @@ static int cores; static int64_t page;
 // Under `idle_lock`: runners that sleep, and how many are neither asleep nor stuck.
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
 static Runner *asleep; static _Atomic int active; static int polling; static _Atomic int resting, looking;
+static _Atomic int vain;  // how often in a row somebody looked for work and found none
 static _Atomic int64_t poll_until;  // when the worker that waits for the system looks up again
 static int poller = -1;
 static pthread_once_t tasks_once = PTHREAD_ONCE_INIT;
@@ -902,12 +905,12 @@ static NOINLINE Task *parkable(void) { Here *h = here(); return h->runner_ && !h
 
 // ---- stacks
 
-static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot, *cold; static int hot_count;
+static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot, *cold; static int hot_count, hot_least;
 static Task *top_of(char *low) { return (Task *)(((uintptr_t)low + STACK - sizeof(Task)) & ~(uintptr_t)63); }
 static Task *stack_new(void) {
   pthread_mutex_lock(&stack_lock);
   Task *t = hot;
-  if (t) { hot = t->next; hot_count--; }
+  if (t) { hot = t->next; if (--hot_count < hot_least) hot_least = hot_count; }
   else {
     if (!cold) {
       int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
@@ -934,35 +937,61 @@ static Task *stack_new(void) {
   return t;
 }
 static void stack_free(Task *t) {
-  int keep;
+  pthread_mutex_lock(&stack_lock); hot_count++; t->next = hot; hot = t; pthread_mutex_unlock(&stack_lock);
+}
+// Gives back the memory of stacks that nobody needed since the last call.
+static void stacks_cool(void) {
   pthread_mutex_lock(&stack_lock);
-  if ((keep = hot_count < HOT_STACKS)) { hot_count++; t->next = hot; hot = t; }
+  int n = hot_least < hot_count - HOT_STACKS ? hot_least : hot_count - HOT_STACKS; Task *t = 0;
+  n = n > 0 ? n / 4 + 1 : 0;
+  for (int i = 0; i < n; i++) { Task *k = hot; hot = k->next; k->next = t; t = k; }
+  hot_count -= n; hot_least = hot_count;
   pthread_mutex_unlock(&stack_lock);
-  if (keep) return;
-  char *top = (char *)((uintptr_t)t & ~(uintptr_t)(page - 1));
+  while (t) {
+    Task *next = t->next; char *top = (char *)((uintptr_t)t & ~(uintptr_t)(page - 1));
 #ifdef __APPLE__
-  madvise(t->low + page, top - t->low - page, MADV_FREE);
+    madvise(t->low + page, top - t->low - page, MADV_FREE);
 #else
-  madvise(t->low + page, top - t->low - page, MADV_DONTNEED);
+    madvise(t->low + page, top - t->low - page, MADV_DONTNEED);
 #endif
-  pthread_mutex_lock(&stack_lock); t->next = cold; cold = t; pthread_mutex_unlock(&stack_lock);
+    pthread_mutex_lock(&stack_lock); t->next = cold; cold = t; pthread_mutex_unlock(&stack_lock);
+    t = next;
+  }
+
 }
 
 // ---- who runs where
 
 static void wake_one(void);
+static inline void relax(void) {
+#ifdef __x86_64__
+  __asm__ volatile("pause");
+#else
+  __asm__ volatile("yield");
+#endif
+}
 static void push(Runner *w, Task *first, Task *last, int64_t n) {
   last->next = 0;
   pthread_mutex_lock(&w->lock);
   if (w->last) w->last->next = first; else w->first = first;
-  w->last = last; w->pushed = rt_clock_mono(); w->count += n;
+  w->last = last; w->count += n;
   pthread_mutex_unlock(&w->lock);
 }
 static void pool_ready(Task *t);
 static void ready(Task *t) {
   if (t->pool) { pool_ready(t); return; }
-  Runner *w = runner(); push(w && !w->pool ? w : &outside, t, t, 1); wake_one();
+  Runner *w = runner();
+  if (w && w->now && !w->pool) {
+    t = atomic_exchange(&w->soon, t);
+    if (t) push(w, t, t, 1);
+    // Two tasks that wait for each other have no work for a third one.
+    else if (w->calm > 0) { w->calm--; return; }
+    else if (vain > 8) w->calm = vain < 100 ? vain * 10 : 1000;
+  }
+  else push(w && !w->pool ? w : &outside, t, t, 1);
+  wake_one();
 }
+static Task *take_soon(Runner *w) { return w->soon ? atomic_exchange(&w->soon, 0) : 0; }
 static Task *pop(Runner *w) {
   if (!w->count) return 0;
   pthread_mutex_lock(&w->lock);
@@ -971,12 +1000,12 @@ static Task *pop(Runner *w) {
   pthread_mutex_unlock(&w->lock);
   return t;
 }
-// Takes half of what is there. A single task that just became ready stays, because its worker is about to run it.
+// Takes half of what is there. A single task stays, because its worker is about to run it.
 static Task *steal(Runner *from, Runner *to) {
   if (!from->count) return 0;
   Task *t = 0, *rest = 0, *end = 0; int64_t n = 0;
   pthread_mutex_lock(&from->lock);
-  if (from->count > 1 || (from->count == 1 && (from == &outside || from->stuck || rt_clock_mono() - from->pushed > 5000))) {
+  if (from->count > 1 || (from->count && (from == &outside || from->stuck))) {
     n = (from->count + 1) / 2; if (n > 128) n = 128;
     t = end = from->first; for (int64_t i = 1; i < n; i++) end = end->next;
     from->first = end->next; if (!from->first) from->last = 0;
@@ -992,15 +1021,30 @@ static Task *look_around(Runner *w) {
   for (int i = 0, at = w->dice % n; i < n && !t; i++, at = at + 1 == n ? 0 : at + 1) if (runners[at] != w) t = steal(runners[at], w);
   return t;
 }
+// Takes a single task whose worker does not get to it, because the one that runs there goes on and on.
+static Task *steal_late(void) {
+  int64_t start = 0;
+  for (int i = 0, n = runner_count; i < n; i++) {
+    Runner *v = runners[i]; int64_t turn = v->turn;
+    if (!v->soon && !v->count) continue;
+    if (!start) start = rt_clock_mono();
+    while ((v->soon || v->count) && v->turn == turn) {
+      if (v->stuck || rt_clock_mono() - start > 5000) { Task *t = pop(v); if (t || (t = take_soon(v))) return t; }
+      relax();
+    }
+  }
+  return 0;
+}
 static int any_ready(void) {
   if (outside.count) return 1;
-  for (int i = 0, n = runner_count; i < n; i++) if (runners[i]->count) return 1;
+  for (int i = 0, n = runner_count; i < n; i++) if (runners[i]->count || (runners[i]->stuck && runners[i]->soon)) return 1;
   return 0;
 }
 static void *runner_main(void *p);
+static Runner *runner_alloc(void) { void *p; if (posix_memalign(&p, 128, sizeof(Runner))) die_oom(); return memset(p, 0, sizeof(Runner)); }
 static void runner_new(void) {  // under `idle_lock`
   int n = runner_count; if (n == MAX_RUNNERS) return;
-  Runner *w = calloc(1, sizeof *w); if (!w) die_oom();
+  Runner *w = runner_alloc();
   pthread_mutex_init(&w->lock, 0); pthread_cond_init(&w->wake, 0); w->dice = n * 7919 + 1;
   runners[n] = w; runner_count = n + 1; active++;
   pthread_attr_t a; pthread_t th; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 1 << 18);
@@ -1036,16 +1080,17 @@ static void block_end(void) { Runner *w = runner(); if (w && w->now && w->stuck)
 
 // A task that did not wait for 10 ms counts as stuck, whatever it does.
 static void *watch(void *p) {
-  for (;;) {
+  for (int tick = 1;; tick++) {
     struct timespec t = {0, 10000000}; nanosleep(&t, 0);
+    if (tick % 16 == 0) stacks_cool();
     int stuck = 0;
     pthread_mutex_lock(&idle_lock);
     for (int i = 0, n = runner_count; i < n; i++) {
       Runner *w = runners[i]; int64_t turn = w->turn; int no = 0;
-      if (turn & 1 && turn == w->seen && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; stuck = 1; }
+      if (turn & 1 && turn == w->seen && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; stuck = 1; w->calm = vain = 0; }
       w->seen = turn;
     }
-    if (!active && !stuck && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
+    if (!active && !stuck && hot_count <= HOT_STACKS && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
     int room = active < cores;
     pthread_mutex_unlock(&idle_lock);
     if (stuck || room) { timers_run(); poller_look(0); }
@@ -1265,25 +1310,24 @@ static void rest(Runner *w) {
 static Task *next_task(Runner *w) {
   for (;;) {
     // From time to time in another order, so that nobody waits forever.
-    if (w->turn % 128 == 0) { timers_run(); poller_look(0); Task *t = steal(&outside, w); if (t) return t; }
-    Task *t = active > cores ? 0 : pop(w);
-    if (t) return t;
-    if (active <= cores) {
+    int room = active <= cores; Task *t;
+    if (w->turn % 128 == 0) { timers_run(); poller_look(0); if ((t = steal(&outside, w)) || (room && (t = pop(w)))) return t; }
+    t = take_soon(w);
+    if (t && !room) { push(w, t, t, 1); t = 0; }
+    if (t || (room && (t = pop(w)))) return t;
+    if (room) {
       timers_run(); poller_look(0);
       if ((t = pop(w)) || (t = steal(&outside, w))) { if (w->count) wake_one(); return t; }
       if (2 * looking < cores) {
         looking++;
         for (int64_t end = rt_clock_mono() + 30000; !t && rt_clock_mono() < end;) {
           t = look_around(w);
-          for (int i = 0; i < 32 && !t; i++) {
-#ifdef __x86_64__
-            __asm__ volatile("pause");
-#else
-            __asm__ volatile("yield");
-#endif
-          }
+          for (int i = 0; i < 32 && !t; i++) relax();
         }
-        if (--looking == 0 && t && any_ready()) wake_one();
+        // Whoever makes a task ready from here on sees that nobody looks. What was ready before is found now.
+        --looking; if (!t) t = steal_late();
+        if (t) { if (vain) vain = 0; } else vain++;
+        if (!looking && t && any_ready()) wake_one();
       }
       if (t) return t;
     }
@@ -1513,7 +1557,7 @@ int64_t rt_net_listen(Str *host, int64_t port) {
   for (struct addrinfo *a = all; a && !id; a = a->ai_next) {
     int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol), one = 1, wake[2];
     if (fd < 0) { last_errno = errno; continue; }
-    fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one); setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
     if (bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 4096) || pipe(wake)) { last_errno = errno; close(fd); continue; }
     fcntl(wake[0], F_SETFD, FD_CLOEXEC); fcntl(wake[1], F_SETFD, FD_CLOEXEC);
     sock_block(fd, 0); last_errno = 0; id = sock_add(fd, wake, LISTENER);
@@ -1528,8 +1572,14 @@ int64_t rt_net_accept(int64_t id, int64_t ns) {
   if (s.fd < 0) return 0;
   int64_t r = 0;
   for (;;) {
+#ifdef __linux__
+    int fd = accept4(s.fd, 0, 0, SOCK_CLOEXEC);  // it has TCP_NODELAY from the listener
+#else
     int fd = accept(s.fd, 0, 0);
-    if (fd >= 0) { sock_ready(fd); r = sock_limit(sock_add(fd, 0, CONN), ns); break; }
+    if (fd >= 0) sock_ready(fd);
+#endif
+    // Each connection goes into another table, because the tasks that use them run at the same time.
+    if (fd >= 0) { here()->table_ = here()->table_ % 16 + 1; r = sock_limit(sock_add(fd, 0, CONN), ns); break; }
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
       if (sock_wait(s.fd, s.wake[0], s.desc, 0, 0) < 0) break;
       continue;
@@ -2009,7 +2059,7 @@ Pool *rt_pool_new(int64_t workers) {
   pthread_mutex_init(&p->lock, 0); pthread_cond_init(&p->wake, 0); p->users = workers; return p;
 }
 void rt_pool_enter(Pool *p) {
-  Runner *w = calloc(1, sizeof *w); if (!w) die_oom();
+  Runner *w = runner_alloc();
   pthread_mutex_init(&w->lock, 0); w->pool = p; here()->runner_ = w;
 }
 void rt_pool_leave(Pool *p) {

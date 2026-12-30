@@ -200,6 +200,17 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
 # A connection stays open for more requests until it is quiet for `limits.timeout`, or the client asks to close it. While more than half of
 # `limits.tasks` are taken, connections close after the answer, so that quiet ones cannot keep new clients out.
 fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | NetError:
+  let end = Chan.new<NetError?>(1)
+  with scope: Scope = Scope.default()
+  # Also a task, so that it takes turns with those that answer.
+  scope.spawn(fn():
+    end.send(accept_all(l, limits, app, net))
+  )
+  match end.recv():
+    e: NetError -> e
+    _ -> ()
+
+fn accept_all(l: Listener, limits: Limits, app: cap App, net: cap Net) -> NetError?:
   let slots = Chan.new<Bool>(limits.tasks)
   let count = Count(open: AtomicInt.new(0), stop: AtomicInt.new(0))
   var lines: [Line] = []
@@ -228,10 +239,10 @@ fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | NetErr
         for x in lines:
           if x.state.compare_swap(WAITS, GONE):
             net.close(x.conn)
-        return ()
+        return None
       e: NetError:
         return e
-  ()
+  None
 
 # A connection of a server, and what its task does
 struct Line:
