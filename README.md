@@ -29,6 +29,18 @@ fn main(io: cap Io, fs: cap Fs):
 
 ## Install
 
+With [Homebrew](https://brew.sh), on macOS 14 or newer (arm64) or Linux with glibc 2.39 or newer (arm64 and x86-64):
+
+```sh
+brew tap gloomweaver/tap && brew trust --formula gloomweaver/tap/water
+brew install gloomweaver/tap/water
+```
+
+On Linux you also need a C compiler: `sudo apt install gcc` on Ubuntu. Every version stays available as a formula of its own, such as
+`water@0.1.0`; the [tap](https://github.com/gloomweaver/homebrew-tap#water) says how to use one.
+
+### Without Homebrew
+
 There are programs for Linux (arm64 and x86-64, with glibc 2.39 or newer) and macOS 14 or newer (arm64) with each
 [release](https://github.com/gloomweaver/water/releases). You also need a C compiler, which Water uses to link: `sudo apt install gcc` on Ubuntu,
 `xcode-select --install` on macOS. With `clang`, `--release` makes faster programs.
