@@ -126,7 +126,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <h3 id="checked-when-compiling"><a href="#checked-when-compiling">Checked when compiling</a></h3><ul>
 <li>passing, as above</li>
 <li>a path, host, variable or program that is written as a constant in a call: <code>fs.read(&quot;/etc/passwd&quot;)</code> with <code>read: &quot;config/**&quot;</code> is an error</li>
-<li>that private fields stay private, and that errors are handled (<code>?</code>, <code>else</code>, <code>match</code>) where their value is used</li>
+<li>that private fields stay private, and that no error is dropped (<code>E139</code>): <code>?</code>, <code>else</code> and <code>match</code> handle one, and <code>let _ = ...</code> says that it does not matter</li>
 </ul>
 <h3 id="checked-when-running"><a href="#checked-when-running">Checked when running</a></h3><ul>
 <li><strong>Before each operation</strong>, for everything that the program computes. A refusal is <code>FsError.Denied</code>, <code>NetError.Denied</code>, <code>EnvError.Denied</code> or <code>ProcError.Denied</code>.</li>
@@ -223,8 +223,11 @@ macros:
 </ul>
 <h2 id="the-sandbox-while-building"><a href="#the-sandbox-while-building">The sandbox while building</a></h2><p>Programs that run <strong>while building</strong> run in a sandbox of the operating system: macros and <code>comptime</code> code. That is Landlock and seccomp on Linux, and the sandbox that <code>sandbox-exec</code> uses on macOS.</p>
 <ul>
-<li>A macro can read what its entry says, and has no network. The system only knows whole folders. So the sandbox opens the folder in front of the first <code>*</code>, and the capability itself checks the rest.</li>
+<li>A macro can read what its entry says, and has no network. The system knows files and folders, but no patterns. So the sandbox opens the folder in front of the first <code>*</code>, and the capability itself checks the rest.</li>
 <li>A program that a macro starts is in the same sandbox. It can also read what programs need to work: <code>/usr</code>, <code>/etc</code> and the like, and the folders in <code>PATH</code>.</li>
+<li><strong>The environment</strong> is not passed on, because it often holds secrets such as <code>GITHUB_TOKEN</code>. A macro and the programs that it starts get only <code>PATH</code>, <code>HOME</code>, <code>USER</code>, <code>LOGNAME</code>, <code>TMPDIR</code>, <code>TZ</code>, the language settings (<code>LANG</code>, <code>LANGUAGE</code>, <code>LC_*</code>), and what C compilers use: <code>CC</code>, <code>CPATH</code>, <code>C_INCLUDE_PATH</code>, <code>LIBRARY_PATH</code>, <code>LD_LIBRARY_PATH</code>, <code>PKG_CONFIG_PATH</code>, <code>SDKROOT</code>, <code>DEVELOPER_DIR</code>, <code>MACOSX_DEPLOYMENT_TARGET</code>. This also holds with <code>--no-sandbox</code>.</li>
+<li><strong>Other processes:</strong> On Linux, they cannot be seen, not even by name. On macOS, a program that a macro starts can ask the system for the arguments and the environment of your other programs, and the sandbox has no rule against that.</li>
+<li><strong>Opening a project in an editor runs its macros</strong>, as <code>water check</code> does. What a macro reads can end up in the code that it writes. So look at <code>macros:</code> in the <code>project.water</code> of a project that you do not trust.</li>
 <li><strong>If the system has no sandbox, the build stops</strong> and says so. <code>--no-sandbox</code> goes on without one. Nothing else turns it off.</li>
 <li>The C compiler, which reads headers and links programs, is not in the sandbox.</li>
 </ul>
@@ -232,11 +235,13 @@ macros:
 <ul>
 <li><strong>Always on</strong>, also for a program in one file and for <code>water run</code> and <code>water test</code>. The rules are the capabilities that <code>main</code> takes, with their limits. <code>app: caps:</code> makes them tighter. They apply before <code>main</code> starts, but after the constructors of C libraries. For <code>water test</code>, they are what all tests of the file take together.</li>
 <li>So C code gets what <code>main</code> has: a program that keeps an SQLite file needs <code>Fs</code> next to <code>Ffi.Unsafe</code>.</li>
-<li><strong>Programs that it starts</strong> through <code>Proc</code> are held to the same rules. So a program that runs <code>make</code> needs <code>Fs</code> too, and one that runs <code>curl</code> needs <code>Net</code>. They can always read what the sandbox above lists. <code>sudo</code> works only if <code>main</code> takes <code>Fs</code>, <code>Net</code> and <code>Proc</code> without limits: then there is nothing to hold, and no lockdown.</li>
-<li><strong>Folders, not files:</strong> A rule opens the folder with the file, or the one in front of the first <code>*</code>. If that does not exist when the program starts, it opens the nearest folder around it.</li>
+<li><strong>Programs that it starts</strong> through <code>Proc</code> are held to the same rules. So a program that runs <code>make</code> needs <code>Fs</code> too, and one that runs <code>curl</code> needs <code>Net</code>. They can always read what the sandbox above lists, and they get the environment of the program, also without <code>cap Env</code>. <code>sudo</code> works only if <code>main</code> takes <code>Fs</code>, <code>Net</code> and <code>Proc</code> without limits: then there is nothing to hold, and no lockdown.</li>
+<li><strong>Folders, not patterns:</strong> For C code and programs that it starts, a rule opens the whole folder in front of the first <code>*</code>: <code>read: &quot;*.txt&quot;</code> opens everything in the current folder to them. If that does not exist when the program starts, it opens the nearest folder around it.</li>
+<li><strong>One file:</strong> <code>read: &quot;conf/app.conf&quot;</code> opens only that file, if it exists when the program starts, is not a link, and no <code>write:</code> rule covers its folder. Otherwise it opens the folder. Linux holds on to the file itself: if an editor puts a new file in its place, a program with <code>Ffi.Unsafe</code> or <code>Proc</code> can no longer read it until it starts again. To read it again and again, allow the folder: <code>read: &quot;conf/*&quot;</code>. Rules for <code>write:</code> always open the folder.</li>
 <li><strong>Which program</strong> <code>Proc.limit(exec: &quot;git&quot;)</code> allows is only checked for Water code. C code could start another one, with the same rules.</li>
-<li>The system cannot check the names of hosts. <code>Net.limit(connect: &quot;api.example.com:443&quot;)</code> binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with <code>Net</code> can also read <code>/etc</code>, which the name service needs.</li>
+<li>The system cannot check the names of hosts. <code>Net.limit(connect: &quot;api.example.com:443&quot;)</code> binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with <code>Net</code> can also read <code>/etc</code>, which the name service needs. With a limit, only sockets for IPv4 and IPv6 can be opened.</li>
 <li><code>Env</code>, <code>Stdio</code>, <code>Clock</code> and <code>Rand</code> bind Water code only.</li>
+<li><strong>Other processes:</strong> On Linux, C code and started programs cannot see them, unless <code>main</code> takes <code>Fs</code> for all files. So <code>ps</code> and the like do not work, and a started program does not find its own <code>/proc/self</code> either. On macOS they can ask the system about them, also for their environment.</li>
 <li>On macOS a sandbox cannot stand in another one. A program that already runs in one stays in that and gets none of its own.</li>
 <li><strong>If the system cannot do it, the program does not start</strong> and says so. <code>water build --no-lockdown</code> makes a program without one. Linux needs Landlock, which came with 5.13.</li>
 <li><strong>Cost:</strong> about 0.1 ms when a program starts (measured on Linux), and nothing if there is nothing to hold.</li>
@@ -308,9 +313,9 @@ macros:
 your variables on purpose, with <code>Ast.ident</code>, can. Look at the macros of a library before you use them.</li>
 <li><strong>Speed as a signal:</strong> Code in <code>eval</code> can take longer or shorter, and whoever measures that learns something about its values.</li>
 <li><strong>Names of hosts:</strong> Whoever controls the DNS of an allowed name decides which machine it is.</li>
-<li><strong>Mistakes</strong> in the compiler, the runtime or the sandbox. See <a href="https://github.com/gloomweaver/water/blob/v0.3.0/SECURITY.md">SECURITY.md</a>.</li>
+<li><strong>Mistakes</strong> in the compiler, the runtime or the sandbox. See <a href="https://github.com/gloomweaver/water/blob/v0.4.0/SECURITY.md">SECURITY.md</a>.</li>
 </ul>
 </main>
 <nav><p>before: <a href="capabilities">Capabilities</a> · next: <a href="macros">Macros</a></p></nav>
-<footer><p>Water 0.3.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.3.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.4.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.4.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

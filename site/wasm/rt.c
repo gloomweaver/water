@@ -93,6 +93,30 @@ void rt_bad_lanes(const char *pos, int64_t i, int64_t n, int64_t len) {
   rt_fail(pos, b, k);
 }
 void rt_div_zero(const char *pos) { rt_fail(pos, "division by zero", 16); }
+// `kind` is 0 to 3 for a signed integer of 1 to 8 bytes, 4 to 7 for one without a sign, and 8 for a character.
+static int show_int(char *o, int64_t v, int64_t kind) { return sprintf(o, kind == 7 ? "%llu" : "%lld", (long long)v); }
+static const char *const INT_NAMES[] = {"I8", "I16", "I32", "Int", "U8", "U16", "U32", "U64", "Char"};
+// `op` is `+`, `-`, `*` or `/`, and `_` for `-y`.
+void rt_overflow(const char *pos, int64_t op, int64_t kind, int64_t x, int64_t y) {
+  char b[96], p[24], q[24]; show_int(p, x, kind); show_int(q, y, kind);
+  int k = op == '_' ? snprintf(b, sizeof b, "-(%s) does not fit in `%s`", q, INT_NAMES[kind])
+                    : snprintf(b, sizeof b, "%s %c %s does not fit in `%s`", p, (int)op, q, INT_NAMES[kind]);
+  rt_fail(pos, b, k);
+}
+void rt_bad_shift(const char *pos, int64_t kind, int64_t n) {
+  static const int BITS[] = {8, 16, 32, 64, 8, 16, 32, 64};
+  char b[96], p[24]; show_int(p, n, kind); int k = snprintf(b, sizeof b, "`%s` has %d bits, so it cannot be shifted by %s", INT_NAMES[kind], BITS[kind], p);
+  rt_fail(pos, b, k);
+}
+// Before the message about a place that a list does not have: whether the sum that gave the place fits at all
+void rt_sum_fits(const char *pos, int64_t op, int64_t x, int64_t y) {
+  int64_t r; if (op == '-' ? __builtin_sub_overflow(x, y, &r) : __builtin_add_overflow(x, y, &r)) rt_overflow(pos, op, 3, x, y);
+}
+// A number of the kind `from` that is not in the range of `kind`
+void rt_unfit(const char *pos, int64_t kind, int64_t from, int64_t v) {
+  char b[64], p[24]; show_int(p, v, from);
+  rt_fail(pos, b, snprintf(b, sizeof b, "%s does not fit in `%s`", p, INT_NAMES[kind]));
+}
 
 // ---- strings
 

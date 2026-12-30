@@ -8,21 +8,7 @@ SYNTAX, DETAILS, RULES, LIBRARY, README, CODE = "docs/syntax.md", "docs/details.
 GUIDE, TESTS, C = "docs/guide.md", "docs/tests.md", "docs/c.md"
 
 # What the docs next to this file say and the release does not have. After the next release: nothing
-NOT_YET = [
-    (LIBRARY, r"\| `lower\(\)`, `upper\(\)` \| changes only the letters A to Z \|", "| `lower()` | changes only the letters A to Z |"),
-    (LIBRARY, r" Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`\.", ""),
-    (LIBRARY, r"\| `map\(path, in: arena\)` .*?\n", ""),
-    (LIBRARY, r"`map` is quicker than `read` for.*?\n```\n.*?\n```\n\n", ""),
-    (GUIDE, r"\* An error cannot be forgotten: .*?does not matter\.\n", "* A call on a line of its own, such as `fs.write(path, text)`, drops its error, and nothing warns you. Write `fs.write(path, text)?`.\n"),
-    (SYNTAX, r"\* \*\*No error is dropped:\*\*.*?\n", "* **An error can be dropped by mistake:** A statement whose value may be an error, such as `fs.write(a, b)` alone, compiles, and nobody hears of the error. `?`, `else` or `match` handle it.\n"),
-    (RULES, r"that no error is dropped \(`E139`\): .*?\n", "that errors are handled (`?`, `else`, `match`) where their value is used\n"),
-    (DETAILS, r"- Floats have `sqrt`.*?\n(?=- )", ""),
-    (DETAILS, r"The script has two commands of its own\..*?`Log, handler at main\.water:12`\.\n\n", ""),
-    (CODE, r"\* What a macro stands for:.*?\n(?=\* )", ""),
-    (CODE, r"\* Debugging: breakpoints with.*?\n(?=\* |\n)", "* Debugging: breakpoints, steps, and values as Water writes them\n"),
-    (CODE, r"\* The condition of a breakpoint is.*?a command for LLDB\.\n", "* Conditions of breakpoints and the debug console read C expressions, not Water.\n"),
-    (CODE, r" The request `water/expandMacro` takes.*?macro is called\.", ""),
-]
+NOT_YET = []
 
 # Address, title, what it is about, and what it is made of: files, each with the sections to take, or none for the whole file
 PAGES = [

@@ -320,15 +320,15 @@ for (const b of $$(".cmd"))
     setTimeout(() => (e.textContent = "copy"), 1600);
   };
 
-// Numbers, from the README of v0.3.0
+// Numbers, from the README of v0.4.0
 const BENCH = [
   [
     "program",
     [
-      ["fib, small calls", 0.44, 0.22],
-      ["sieve, checked lists", 0.4, 0.23],
-      ["nbody, floats", 0.24, 0.21],
-      ["words, strings", 0.41, 0.19],
+      ["fib, small calls", 0.59, 0.2],
+      ["sieve, checked lists", 0.32, 0.18],
+      ["nbody, floats", 0.18, 0.17],
+      ["words, strings", 0.3, 0.16],
     ],
     (v) => v.toFixed(2) + " s",
   ],
@@ -336,8 +336,8 @@ const BENCH = [
   [
     "what is built",
     [
-      ["hello world", 12],
-      ["the compiler itself", 220],
+      ["hello world", 13],
+      ["the compiler itself", 300],
     ],
     (v) => v + " ms",
   ],

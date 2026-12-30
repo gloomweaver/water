@@ -6,7 +6,7 @@ from pathlib import Path
 
 import docs
 
-VERSION = "0.3.0"  # the release that the page is about
+VERSION = "0.4.0"  # the release that the page is about
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / "target/site"
