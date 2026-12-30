@@ -3431,7 +3431,7 @@ fn task_run(g: inout Gen):
 # What the runtime knows about a `Scope`: its tasks, or 0 for a handler, and its cleanups. The end of the block waits for the tasks, and then
 # runs the cleanups. Every `Scope` has the address of this behind its functions.
 fn scope_state(g: inout Gen, tasks: Str) -> Str:
-  let s = g.slot!(40)
+  let s = g.slot!(48)
   g.store_int!(tasks, s)
   g.store_int!("0", g.add!(s, 8))
   g.store_int!("0", g.add!(s, 16))
@@ -3450,6 +3450,9 @@ fn new_scope(g: inout Gen, p: Prog, name: Str, make: Str) -> V:
   g.store_int!("$scope_spawn", g.add!(rec, 8))
   let state = scope_state(&g, a)
   g.store_int!(state, g.add!(rec, 16))
+  # Scopes in std are never canceled themselves.
+  if not p.mods[g.fs[g.top].env.module].name.starts_with("std."):
+    g.o!("call $rt_scope_group(l {state})")
   g.origin.set!(rec, [[g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: true, name: name))]])
   let t = g.ts.cap_of!(p, 0, "Scope", [])
   g.val(t, rec, 0)
@@ -4435,6 +4438,12 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
   return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
   let ops = cap_ops(&g, p, t)?
   return on_exit(&g, p, l, ops[0].params, args, pos) if m == "on_exit" and g.is_scope(t)
+  if m == "cancel" and g.is_scope(t):
+    return fail("E118", pos, "`cancel` takes no arguments") if not args.is_empty()
+    let rec = g.load!(l.t, l.addr)
+    let state = g.cell!(rec, 16)
+    g.o!("call $rt_scope_cancel(l {state})")
+    return unit()
   var k = 0
   while k < ops.len() and ops[k].name != m:
     k += 1
@@ -4703,7 +4712,7 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   merge(&g, p, both, end, ut, pos)
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
-  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and n.s == "__crash_print"
+  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served"].contains(n.s)
   return intrinsic(&g, p, n.s[2..n.s.len()], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
@@ -6299,10 +6308,15 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
     probe_program(&g, p)?
   let seen = debug.lines(&g)
   var code = seen + ir.reachable(g.cdefs + g.out)
-  if code.contains("\n\tcall $rt_eval_run("):
-    # The process that starts workers has to be there before the lockdown.
+  var first = ""
+  # The process that starts workers has to be there before the lockdown.
+  # With what stands before a call, because the compiler has these names in its own texts.
+  for x in [["\n\t", "$rt_eval_run(", "eval_start"], ["=l ", "$rt_on_exit(", "stoppable"], ["\n\t", "$rt_scope_cancel(", "cancels"]]:
+    if code.contains(x[0] + "call " + x[1]):
+      first += "\tcall $rt_{x[2]}()\n"
+  if first != "":
     let start = "export function w $water_main() {{\n@start\n"
-    code = code.replace(start, start + "\tcall $rt_eval_start()\n")
+    code = code.replace(start, start + first)
   Output(ir: code, sites: g.sites)
 
 # A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.

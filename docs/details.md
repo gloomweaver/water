@@ -121,7 +121,7 @@ bundles and auto-threading, tasks with
 
 **Partial**
 
-- Tasks: nothing cancels a task from outside, except a crash inside the same `catch`, so a scope that is left while a task waits on an open channel never ends.
+- Tasks: only waits are places where a task can be ended from outside, by `scope.cancel()`, a crash in the same `catch` or a signal. Files, other programs and C code are not such waits.
   C code reached through `cap Ffi.Unsafe` must be safe to call from several threads.
 - Macros that compute run as separate native processes with a time limit, in a sandbox of the operating system, and with only
   the capabilities that `project.water` gives them. Such a macro cannot use code that itself needs a macro
@@ -223,7 +223,7 @@ A crash inside goes these steps:
 
 1. It is noted in the `catch`, with its message and place, which are kept outside of the heap below. Only the first one counts.
 2. Tasks of this `catch`, and of those nested in it, that wait for a channel, a socket or the clock are taken out of their lines. They crash as well, without a message. Each wait looks for this first, so
-   none begins after the crash.
+   none begins after the crash. So does each use of a channel or a connection that needs no wait.
 3. The task that crashed ends its open scopes, the innermost first: it waits for their tasks and runs their cleanups. **This happens on top of the frames that crashed**, which are still in place, because
    cleanups use capabilities that stand there. Each cleanup runs in a `catch` of its own, which the crash around it does not reach.
 4. Only then the stack goes back to where the `catch` began, or the task ends if it is another one.
@@ -244,6 +244,15 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 * **Which task may touch it:** Each task inside a `catch` has a heap of its own, so allocating needs no lock. A task that frees a block of another one puts it into a list there, with one atomic operation, and the
   other task takes it from the list when it runs out of blocks. The heap of a task that ended goes to the next one in the same `catch`. All of them are dropped together, after the last task has ended.
 * **Outside of a `catch`** nothing changes: memory comes from `malloc`. Each allocation and each free looks whether there is a `catch`.
+
+### Ending tasks without a crash
+
+`scope.cancel()` and a signal use the same steps, from the second one on.
+
+* **`cancel`:** The scope is a `catch` for its tasks, but not for the block, and not one that takes a crash. It has the heaps of the tasks. Only programs that contain a call of `cancel` do this.
+* **A signal:** Each task that waits says where, in a field of its own. So noting a wait takes no lock that others need. The thread that got the signal walks through the stacks of all tasks and takes them out
+  of their lines. Only programs that contain a cleanup or `http.serve` note anything, and the thread and the handlers of the signals begin with the first of them.
+* **Cleanups** are marked, and what they start is as well, so that their waits are left alone.
 
 ## Layout
 

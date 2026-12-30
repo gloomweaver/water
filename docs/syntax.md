@@ -863,7 +863,8 @@ struct Db:
 
 * **When:** Cleanups run after all tasks of the scope have ended, the last one that was registered first. It does not matter how the block ends: normally, through `return`, `break` or `continue`, or through `?`. Tasks may register cleanups too, and so may cleanups.
 * **After a crash** inside a `catch`, the cleanups of the scopes in it run (see [below](#crashes-and-catch)).
-* **Not when the program stops:** After a crash without a `catch`, or Ctrl-C, the program ends at once, and no cleanup runs. The system closes files and connections then, but a temporary folder stays.
+* **When the system stops the program** with `SIGTERM` or Ctrl-C, cleanups run, too (see [below](#when-the-system-stops-the-program)).
+* **Not after a crash without a `catch`:** The program ends at once then, and no cleanup runs. The system closes files and connections, but a temporary folder stays.
 * **`Cleanup`:** `on_exit` returns one. `cancel()` takes the function out of the scope again, and says whether it was still there. This is how `close` above works only once.
 * **Lifetime:** A struct with a `Cleanup` belongs to the scope, so it cannot leave the block, and cannot go into a list or a `var` (error `E105`). After it was passed to a `sink` parameter, such as `self` of `close`, it cannot be used any more (`E107`). A function that only borrows it cannot pass it to a `sink` parameter.
 * **Captures:** as in tasks. The function has its own copy of the variables, and a function literal written directly in `scope.on_exit(...)` may use capabilities that were bound before the scope. All cleanups of a scope run one after the other, so a handler that changes a variable is fine.
@@ -897,23 +898,58 @@ let ch = Chan.new<Int>(capacity: 8)
 
 #### Waiting and Cancellation
 
-Nothing cancels a task. A task that waits on a channel goes on when another task uses or closes that channel, and leaving a scope waits for it. So a scope that is left while one of its tasks waits on an open channel **never ends**. Close the channel on every way out:
+Leaving a scope waits for its tasks. `scope.cancel()` ends them, when their results are not needed any more:
 
 ```water
-fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
-  let lines = Chan.new<Str>(1)
+# The page, or None if it takes too long
+fn quick_page(url: Str, limit: Int, net: cap Net, clock: cap Clock) -> Str?:
+  let found = Chan.new<Str?>(2)
   with scope = Scope.default()
   scope.spawn(fn():
-    produce(lines)
+    let _ = found.send(page(url))
   )
-  let first = lines.recv()
-  lines.close()  # `produce` may be waiting in `send`; it now gets ClosedErr
-  let line = first?
-  if line.len() == 0:
-    return EmptyErr(msg: "no text")
-  line
+  scope.spawn(fn():
+    clock.sleep(limit)
+    let _ = found.send(None)
+  )
+  let first = found.recv() ?? None
+  scope.cancel()  # the slower one is not needed any more
+  first
 
 ```
+
+* **Where a task ends:** at the next place where it may wait: a channel, a connection, a line of input, the clock or the end of a scope. It ends there even if it would not have to wait. Nothing has to be passed to it, and it needs no code for this. A task that computes goes on until then, and one that waits for a file, another program or C code until that is done. A task that has not begun does not start.
+* **What ends with it:** all scopes inside the task, with their tasks. Their cleanups run, as after a crash, and can wait themselves, for example to say goodbye to a server. A `catch` in the task does not stop it.
+* **The block goes on** after `cancel()`, which does not wait. The end of the block does, as always, and then the cleanups of the scope run. A wait in the block waits as usual, so do not wait for something that only the ended tasks would send.
+* **After it**, `scope.spawn` starts nothing in this scope, and another `cancel()` does nothing. Only cleanups of the scope can start tasks again.
+* **What stays:** What the tasks sent, wrote and changed outside before stays, as after a [crash](#crashes-and-catch).
+* **Other schedulers:** It is the same in `Scope.threads()`, where a task that sleeps may notice up to 20 ms later, and in a scope of `std.sched`. A handler for `Scope` that you write yourself has no tasks of its own, so `cancel()` does nothing there.
+* **Memory:** In a program that uses `cancel`, the tasks of a scope have [a heap of their own](details.md#how-catch-works), so that what they had can be given back. That is a few KiB more for each task that allocates.
+
+Without `cancel()`, a scope that is left while one of its tasks waits on an open channel **never ends**. Closing the channel is the other way out. The task gets a `ClosedErr` then and can finish its work.
+
+#### When the System Stops the Program
+
+`SIGTERM`, which services and containers get when they have to stop, and Ctrl-C (`SIGINT`) end a program in this order:
+
+1. `http.serve` takes no more connections and finishes the answers that are being made, for at most `finish` of [`http.Limits`](library.md#web-backends-stdweb), 8 seconds if you do not say otherwise.
+2. All tasks end the next time they wait, as after `scope.cancel()`, and their cleanups run.
+3. `http.serve` returns, and `main` goes on after it. It has one second for what is left to do before it ends in the same way. In a program without a running server, `main` ends together with the tasks.
+
+```water
+fn main(io: cap Stdio, net: cap Net) -> () | NetError:
+  let db = open_db()
+  with scope = Scope.default()
+  scope.on_exit(() => db.close())
+  http.serve(net.listen("0.0.0.0", 8080)?, http.Limits(finish: 20.s), app, net)?
+  io.print("all answers are out")
+
+```
+
+* **The exit code** is that of a program that the signal ended, which a shell shows as 143 for `SIGTERM` and 130 for Ctrl-C, also if `main` returns normally. An error or a number from `main` counts more.
+* **At the latest** three seconds after step 3 the program ends, even if a task still computes or a cleanup still waits. A second signal ends it at once.
+* **No cleanup, no server:** A program without an open cleanup or a running `http.serve` ends at once, as programs do.
+* **An ignored signal** stays ignored: Water leaves it alone if whoever started the program ignored it.
 
 #### Crashes and `catch`
 
@@ -942,7 +978,7 @@ else(crash):
 * **Two kinds of `else`:** On the line of the expression, it is the `else` of section 2.6, whose `Block` has to leave. After the `Block` of a `catch`, it is the other branch, as after an `if`: it can go on, and its last line is the value.
 * **`return`, `break`, `continue` and `?`** in the `Block` leave it as they leave any other. That is no crash, and what they return is not caught.
 * **Variables from outside** can be read inside, but not changed: no assignment, no `&x` and no `x.f!()`. A crash could leave them half changed. The value of the `Block` is the way out. A `sink` parameter gets a copy, so `job` is still there after `catch run(job)`. For capabilities the same rule holds as in tasks: a handler that changes a variable from outside is rejected.
-* **Tasks** that were started inside belong to the `catch`. If one of them crashes, everything inside ends. The other tasks end the next time they wait. One that computes goes on until then, and one that waits for a file or for C code until that is done. `catch` goes on after all of them have ended. A task that was started in a scope from outside is not inside.
+* **Tasks** that were started inside belong to the `catch`. If one of them crashes, everything inside ends. The other tasks end at the next place where they may wait, such as a channel, a connection or the clock. One that computes goes on until then, and one that waits for a file or for C code until that is done. `catch` goes on after all of them have ended. A task that was started in a scope from outside is not inside.
 * **Cleanups:** Once the tasks of a scope have ended, its cleanups run, the last one that was registered first. If one of them crashes, the others still run, and the first crash is the result.
 * **Nested:** A crash ends the innermost `catch` around it.
 * **Memory** that was taken inside is given back, all at once.

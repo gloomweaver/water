@@ -44,11 +44,12 @@ struct Cookie:
   secure: Bool = false
 
 # `timeout` is in nanoseconds, and limits each wait for the other side, not the whole exchange. `tasks` is how many requests
-# a server answers at the same time.
+# a server answers at the same time. `finish` is how long, in nanoseconds, a server goes on with answers after the system asked the program to stop.
 struct Limits:
   body: Int = 16777216
   timeout: Int = 30000000000
   tasks: Int = 256
+  finish: Int = 8000000000
 
 # In a client, `url` is a whole address. In a server it is what the client asked for, such as `/find?q=x`.
 struct Request:
@@ -145,9 +146,10 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   var head = "{req.method} {to.target} HTTP/1.1\r\n"
   put_headers(&head, headers, if_some(length, req.body.len()), false)?
   let conn = if to.secure then net.connect_tls(to.host, to.port, limits.timeout)? else net.connect(to.host, to.port, limits.timeout)?
-  let res = exchange(conn, head, req, limits, net)
-  net.close(conn)
-  res
+  # Closes it also if this task is ended.
+  with scope = Scope.default()
+  scope.on_exit(() => net.close(conn))
+  exchange(conn, head, req, limits, net)
 
 fn if_some(yes: Bool, n: Int) -> Int?:
   return n if yes
@@ -200,16 +202,23 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
       return Response(status: status, headers: head.headers, body: body)
   HttpErr(msg: "unreachable")
 
-# Answers requests until `net.stop(l)`, and then waits for the ones that are running. If the handler
+# Answers requests until `net.stop(l)`, or until the system asks the program to stop, and then waits for the ones that are running. If the handler
 # crashes, the client gets the status 500, the reason goes to the standard error, and all other requests go on.
 #
 # A connection stays open for more requests until it is quiet for `limits.timeout`, or the client asks to close it. While more than half of
 # `limits.tasks` are taken, connections close after the answer, so that quiet ones cannot keep new clients out.
 fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | NetError:
-  let end = Chan.new<NetError?>(1)
+  let end = Chan.new<NetError?>(2)
   with scope = Scope.default()
+  # The runtime knows a listener by this number.
+  let id = -1 - l.number()
+  __serving<()>(id, limits.finish)
+  scope.on_exit(() => __served<()>(id))
   # Also a task, so that it takes turns with those that answer.
   scope.spawn(fn():
+    with inner = Scope.default()
+    # `finish` may be over before the last answer, and then all in here ends.
+    inner.on_exit(() => end.send(None))
     end.send(accept_all(l, limits, app, net))
   )
   match end.recv():
@@ -233,11 +242,14 @@ fn accept_all(l: Listener, limits: Limits, app: cap App, net: cap Net) -> NetErr
         lines.push!(line)
         count.open.add(1)
         scope.spawn(fn():
+          with inner = Scope.default()
+          inner.on_exit(fn():
+            line.state.store(GONE)
+            count.open.sub(1)
+            net.close(line.conn)
+            slots.recv()
+          )
           let _ = answer_all(line, limits, count, app, net)
-          line.state.store(GONE)
-          count.open.sub(1)
-          net.close(line.conn)
-          slots.recv()
         )
       None:
         # A task that has just finished an answer looks at `stop` after it says that it waits, so none is missed.

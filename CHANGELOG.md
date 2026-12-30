@@ -14,6 +14,10 @@ fixes things.
 
 * `catch run(job) else(crash):`, or `catch:` with a block, keeps a crash inside, such as an index out of range. Tasks in it end, cleanups run, and its memory is given back.
   `catch` is a reserved word now. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
+* `SIGTERM` and Ctrl+C end a program cleanly: `http.serve` finishes its answers and returns, all tasks end the next time they wait, and the cleanups of `scope.on_exit` run.
+  `finish` in `http.Limits` says how long the answers may take. The exit code stays that of the signal. See
+  [docs/syntax.md](docs/syntax.md#when-the-system-stops-the-program).
+* `scope.cancel()` ends the tasks of a scope the next time they wait, with everything in them, and their cleanups run.
 * `http.serve` answers a request whose handler crashes with the status 500 and goes on. Before, the whole server ended.
 * Tasks are light. `Scope.default()` runs them on as many threads as there are cores, so starting one and switching between them takes well under a microsecond. Before,
   every task was a thread of the system. Programs stay as they are, with two differences: a task has 1 MiB of stack, and it may go on in another thread after it

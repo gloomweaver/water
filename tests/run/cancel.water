@@ -1,0 +1,170 @@
+# `scope.cancel()` ends the tasks of a scope the next time they wait.
+import std.sched
+
+struct InOrder:
+  waiting: Chan<sched.Task>
+
+impl sched.Scheduler for InOrder:
+  fn ready(self, task: sched.Task):
+    let _ = self.waiting.send(task)
+  fn next(self, worker: Int) -> sched.Task?:
+    match self.waiting.try_recv():
+      t: sched.Task -> t
+      _ -> None
+
+fn waits(name: Str, io: cap Stdio, clock: cap Clock):
+  with scope = Scope.default()
+  scope.on_exit(fn():
+    # A cleanup can wait.
+    clock.sleep(2.ms)
+    io.print("  cleanup of {name}")
+  )
+  scope.spawn(fn():
+    with inner = Scope.default()
+    inner.on_exit(() => io.print("  inside {name}"))
+    clock.sleep(100.s)
+  )
+  let _ = Chan.new<Int>(1).recv()
+  io.print("  not this")
+
+fn fastest(clock: cap Clock) -> Str | ClosedErr:
+  let found = Chan.new<Str>(2)
+  with scope = Scope.default()
+  for ms in [100_000, 5, 200_000]:
+    scope.spawn(fn():
+      clock.sleep(ms * 1.ms)
+      let _ = found.send("{ms} ms")
+    )
+  let first = found.recv()
+  scope.cancel()
+  first
+
+fn block(io: cap Stdio, clock: cap Clock):
+  let begun = Chan.new<Bool>(1)
+  let go = Chan.new<Bool>(1)
+  with scope = Scope.default()
+  scope.on_exit(fn():
+    io.print("  a cleanup may start tasks")
+    scope.spawn(() => io.print("  such as this"))
+  )
+  scope.spawn(fn():
+    with inner = Scope.default()
+    inner.on_exit(fn():
+      let _ = go.recv()
+      io.print("  cleanup of a task")
+    )
+    let _ = begun.send(true)
+    clock.sleep(100.s)
+  )
+  let _ = begun.recv()
+  scope.cancel()
+  scope.cancel()
+  scope.spawn(() => io.print("  not started"))
+  io.print("  the block goes on")
+  let _ = go.send(true)
+
+# Only the tasks of this scope end, not those around it.
+fn others(io: cap Stdio, clock: cap Clock):
+  let ch = Chan.new<Int>(1)
+  with scope = Scope.default()
+  scope.spawn(fn():
+    match ch.recv():
+      n: Int -> io.print("  got {n}")
+      ClosedErr -> io.print("  closed")
+  )
+  canceled()
+  let _ = ch.send(7)
+  ch.close()
+
+fn canceled(clock: cap Clock):
+  with scope = Scope.default()
+  scope.spawn(() => clock.sleep(100.s))
+  scope.cancel()
+
+# A `catch` in a canceled task does not hold it.
+fn caught(io: cap Stdio, clock: cap Clock):
+  with scope = Scope.default()
+  scope.on_exit(() => io.print("  all ended"))
+  scope.spawn(fn():
+    catch clock.sleep(100.s) else(crash):
+      return io.print("  not this")
+    io.print("  nor this")
+  )
+  clock.sleep(5.ms)
+  scope.cancel()
+
+# And a crash in a scope that can be canceled still reaches the `catch` around it.
+fn crashes(io: cap Stdio, clock: cap Clock):
+  let r = catch:
+    with scope = Scope.default()
+    scope.on_exit(() => io.print("  its cleanup"))
+    scope.spawn(() => clock.sleep(100.s))
+    scope.spawn(fn():
+      clock.sleep(150.ms)
+      panic("oh")
+    )
+    clock.sleep(100.s)
+    scope.cancel()
+    1
+  match r:
+    n: Int -> io.print("  {n}")
+    c: Crash -> io.print("  crash: {c.msg}")
+
+fn on_threads(io: cap Stdio, clock: cap Clock):
+  with scope = Scope.threads()
+  scope.spawn(() => waits("a thread"))
+  clock.sleep(20.ms)
+  scope.cancel()
+
+fn in_order(io: cap Stdio, clock: cap Clock):
+  with scope = sched.scope(InOrder(waiting: Chan.new<sched.Task>(100)), 2)
+  scope.spawn(() => waits("my own order"))
+  clock.sleep(20.ms)
+  scope.cancel()
+
+# This one never has to wait, because its channel always has room or a value.
+fn busy(clock: cap Clock):
+  with scope = Scope.default()
+  scope.spawn(fn():
+    let ch = Chan.new<Int>(1)
+    while true:
+      let _ = ch.send(1)
+      let _ = ch.recv()
+  )
+  clock.sleep(2.ms)
+  scope.cancel()
+
+# What a canceled task had is free again.
+fn many(io: cap Stdio, clock: cap Clock):
+  let text = "x".repeat(20_000)
+  for i in 0..3000:
+    with scope = Scope.default()
+    scope.spawn(fn():
+      let mine = text + str(i)
+      clock.sleep(100.s)
+      io.print("  {mine.len()}")
+    )
+    scope.cancel()
+
+fn main(io: cap Stdio, clock: cap Clock):
+  io.print("the first answer")
+  match fastest():
+    s: Str -> io.print("  {s}")
+    ClosedErr -> io.print("  closed")
+  io.print("a block")
+  block()
+  io.print("other scopes")
+  others()
+  io.print("catch in a task")
+  caught()
+  io.print("a crash")
+  crashes()
+  io.print("threads")
+  on_threads()
+  io.print("a scheduler")
+  in_order()
+  io.print("busy")
+  busy()
+  io.print("many")
+  many()
+  io.print("done")

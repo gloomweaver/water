@@ -68,10 +68,29 @@ NOT_YET = [
     (SYNTAX, r"\* \*\*Threads:\*\* Tasks are light.*?(?=\* \*\*Other handlers:)", ""),
     (SYNTAX, r"A task is a stack of its own that.*?goes first\.", "Each task is an operating system thread. A channel is a ring buffer with a mutex and two condition variables, `not_full` and `not_empty`."),
     (LIBRARY, r" `read\(conn, max\)` gives at most 1 MiB at once\..*?of `max` bytes\.", ""),
-    (DETAILS, r"- Tasks: nothing cancels a task from outside, except a crash inside the same `catch`, so a scope that is left while a task waits on an open channel never ends\.",
+    (DETAILS, r"- Tasks: only waits are places where.*?not such waits\.",
      "- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing\n  cancels a task, so a scope that is left while a task waits on an open channel never ends."),
     (DETAILS, r"\n  A `catch` gives back what was taken in it.*?\.\n", "\n"),
     (DETAILS, r"A panic in a callback ends the program, also inside a `catch`\.", "A panic in a callback ends the program."),
+    (SYNTAX, r"Leaving a scope waits for its tasks\. `scope\.cancel\(\)` ends them.*?Closing the channel is the other way out\..*?\n(?=\n#### )", '''Nothing cancels a task. A task that waits on a channel goes on when another task uses or closes that channel, and leaving a scope waits for it. So a scope that is left while one of its tasks waits on an open channel **never ends**. Close the channel on every way out:
+
+```water
+fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
+  let lines = Chan.new<Str>(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    produce(lines)
+  )
+  let first = lines.recv()
+  lines.close()  # `produce` may be waiting in `send`; it now gets ClosedErr
+  let line = first?
+  if line.len() == 0:
+    return EmptyErr(msg: "no text")
+  line
+
+```
+'''),
+    (SYNTAX, r"\n#### When the System Stops the Program\n.*?(?=\n#### )", ""),
     (DETAILS, r"\n## How `catch` works\n.*?(?=\n## )", ""),
     ("docs/c.md", r"ends the program, also inside a `catch`, because the C code below it cannot be left halfway\.", "ends the program."),
     (TESTS, r"\* `assert catch average\(\[\]\) is Crash` says.*?\n", ""),

@@ -1,0 +1,95 @@
+# What a program does when the system asks it to stop. `cases.txt` says what it is asked, and what it has to print.
+import std.http
+
+# On the standard error, which goes out at once
+fn ready(io: cap Stdio):
+  io.eprint("ready")
+
+fn waits(name: Str, io: cap Stdio, clock: cap Clock):
+  with scope = Scope.default()
+  scope.on_exit(fn():
+    clock.sleep(20.ms)
+    io.print("cleanup of {name}")
+  )
+  while true:
+    clock.sleep(5.ms)
+
+fn tasks(io: cap Stdio, clock: cap Clock):
+  with scope = Scope.default()
+  scope.on_exit(fn():
+    clock.sleep(5.ms)
+    io.print("the first one")
+  )
+  scope.on_exit(() => io.print("the last one"))
+  scope.spawn(() => waits("a task"))
+  let ch = Chan.new<Int>(1)
+  ready()
+  let r = catch ch.recv() else(crash):
+    return io.print("not caught: {crash.msg}")
+  io.print("not received")
+
+fn threads(io: cap Stdio, clock: cap Clock):
+  with scope = Scope.threads()
+  scope.on_exit(() => io.print("the last one"))
+  scope.spawn(() => waits("a thread"))
+  ready()
+  clock.sleep(100.s)
+  io.print("not slept")
+
+fn reads(io: cap Stdio):
+  with scope = Scope.default()
+  scope.on_exit(() => io.print("cleanup"))
+  ready()
+  let _ = io.read_line()
+  io.print("not read")
+
+fn computes(io: cap Stdio):
+  with scope = Scope.default()
+  scope.on_exit(() => io.print("not reached"))
+  ready()
+  var n = 1
+  while n != 0:
+    n = (n *% 7 +% 1) | 1
+
+fn server(slow: Int, io: cap Stdio, clock: cap Clock, net: cap Net):
+  with app = http.App:
+    fn handle(req: http.Request) -> http.Response:
+      ready()
+      clock.sleep(slow)
+      io.print("answered")
+      http.reply("done\n", "text/plain")
+  let l = net.listen("127.0.0.1", 0) else:
+    return
+  with scope = Scope.default()
+  scope.on_exit(() => io.print("cleanup"))
+  scope.spawn(fn():
+    let _ = http.get("http://127.0.0.1:{l.port}/", net)
+  )
+  let _ = http.serve(l, http.Limits(finish: 1.s), app, net)
+  # `main` can still wait.
+  clock.sleep(50.ms)
+  io.print("after the server")
+
+fn fails(io: cap Stdio, clock: cap Clock, net: cap Net) -> () | NetError:
+  let l = net.listen("127.0.0.1", 0)?
+  with app = http.App:
+    fn handle(req: http.Request) -> http.Response:
+      http.reply("", "text/plain")
+  ready()
+  http.serve(l, http.Limits(), app, net)?
+  NetError.Other(msg: "what main says counts", addr: "")
+
+fn main(io: cap Stdio, env: cap Env, clock: cap Clock, net: cap Net) -> () | NetError:
+  match env.args()[0]:
+    "tasks" -> tasks()
+    "threads" -> threads()
+    "reads" -> reads()
+    "computes" -> computes()
+    "server" -> server(200.ms)
+    "slow server" -> server(100.s)
+    "fails":
+      return fails()
+    _:
+      ready()
+      clock.sleep(100.s)
+  io.print("the end of main")

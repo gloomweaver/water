@@ -266,6 +266,13 @@ void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) { (void)s; (void)run; (void)f;
 // Nothing here can leave the functions that crashed, so a crash ends the program in a `catch`, too. `rt_fail` says so.
 typedef struct { int64_t (*run)(void *, void *, void *); void *env, *out, *back; void (*drop_out)(void *), (*drop_back)(void *), *why; } Caught;
 void rt_scope_open(void *s) { (void)s; }
+void rt_scope_group(void *s) { (void)s; }
+void rt_scope_cancel(void *s) { (void)s; fflush(stdout); fputs("`scope.cancel()` does not work in the browser yet\n", stderr); exit(101); }
+void rt_cancels(void) {}
+// A page has no signals.
+void rt_stoppable(void) {}
+void rt_serving(int64_t id, int64_t finish) { (void)id; (void)finish; }
+void rt_served(int64_t id) { (void)id; }
 int64_t rt_catch(Caught *x) { catches++; int64_t code = x->run(x->env, x->out, x->back); catches--; return code; }
 void rt_crash_print(Str *at, Str *msg) { fflush(stdout); fprintf(stderr, "%.*s: panic: %.*s\n", (int)at->n, at->p, (int)msg->n, msg->p); }
 // The host gives a program nothing else than the functions in wasm.h, so there is nothing to lock.

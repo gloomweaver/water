@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -57,6 +57,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         jobs.push!(Job(kind: "check", name: f + ": " + c.name, src: c.src, want: c.want))
   if wanted(parts, "options"):
     options(&jobs)
+  if wanted(parts, "stop"):
+    stops(&jobs, set)?
   if wanted(parts, "syntax"):
     for layer in ["reader", "grammar"]:
       for f in tests_in("tests/syntax/" + layer, ".txt")?:
@@ -206,6 +208,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "archive" -> fetched(j, set)
     "c library" -> with_c(set)
     "old" -> old_system(j, set)
+    "stop" -> stopped(j, set)
     "debug" -> debugged(j, set, w)
     "names" -> named(set)
     "lldb" -> in_lldb(j, set)
@@ -272,6 +275,18 @@ fn old_system(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, ["LD_PRELOAD={set.dir}/old.so", "OLD=" + j.src], ["run", "-L" + set.dir, "-lcalls", "tests/run/lockdown/old.water"], "")?
   return differs(j.want, o.out, o.err) if j.src.parse_int().has_value()
   if o.code == 1 and o.out == "" and o.err.contains("this system cannot hold the program to its capabilities: ") then "" else "  code {o.code}\n{o.out}{o.err}"
+
+# What a program does when the system asks it to stop
+fn stops(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
+  for b in set.backends:
+    let built = water(set, ["WATER_BACKEND=" + b], ["build", "tests/stop/stops.water", "-o", "{set.dir}/stops-{b}"], "")?
+    return IoError(msg: built.err) if built.code != 0
+    for c in cases(sys.fs.read("tests/stop/cases.txt")?):
+      jobs.push!(Job(kind: "stop", name: "{c.name} after {c.src.trim()}, {b}", src: "{b}\n{c.name}\n{c.src.trim()}", want: c.want))
+fn stopped(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let words = j.src.split("\n")
+  let o = sys.proc.capture(["python3", "tests/stop/stop.py", "{set.dir}/stops-{words[0]}", words[1], words[2]], "")?
+  differs(j.want, o.out.trim(), o.err)
 
 # The certificates of the servers come from a root that only this client is told about.
 fn encrypted(j: Job, set: Setup, sys: cap System) -> Str | Fail:

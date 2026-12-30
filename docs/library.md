@@ -379,13 +379,15 @@ calls it with `app(http.Request(url: "/notes/7"))`, without a network. [examples
 The server runs with `http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)`, where `app` is a handler for `http.App`. What should happen around every
 request is an `App` around an `App`, as `web.Logged` is.
 
-* `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256)` limits the size of a body, each wait for a client, and how many connections are open at once. There is no limit for
+* `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256, finish: 8.s)` limits the size of a body, each wait for a client, how many connections are open at once, and the time for the last answers. There is no limit for
   the time that a handler takes.
 * **Memory:** a connection that waits for its next request takes the stack of its task ([syntax.md](syntax.md#29-structured-concurrency-cap-scope-and-chant)) and well under 1 KiB
   besides. It has no buffer, and the text of the last request is gone. While the handler runs, the request is in memory once. While a body arrives, it can take more than its size for
   a moment, so with large bodies `body` times `tasks` is what the server has to have room for at least. The operating system has buffers of its own for each connection, which
   do not count as memory of the program.
-* `net.stop(l)` ends `serve` after the answers that are being made. Nothing calls it when the system stops the program.
+* **Stopping:** With `SIGTERM` or Ctrl-C, `serve` takes no more connections, finishes the answers that are being made, and returns, so that `main` goes on after it. What is not done after `finish`
+  is cut off. A container is usually killed 10 seconds after `SIGTERM`, so `finish` should be shorter than that. See [syntax.md](syntax.md#when-the-system-stops-the-program).
+  `net.stop(l)` does the same from inside the program, but waits for all answers.
 * **A crash in a handler ends only its request**, such as an index out of range or a number that does not fit. The client gets the status 500 without the reason, the reason goes to
   the standard error, and all other requests go on. `web.Logged` writes it into the log instead, as `crash` and `at`. See [syntax.md](syntax.md#crashes-and-catch) for what cannot be
   caught. A handler that crashes while it holds a value from a channel leaves the others waiting for it.
