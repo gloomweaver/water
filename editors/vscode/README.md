@@ -13,7 +13,7 @@ Everything except the colors comes from the compiler itself, which the extension
 
 ## Install
 
-1. [Install Water](../../README.md#install), 0.3.0 or newer.
+1. [Install Water](../../README.md#install), 0.4.0 or newer.
 2. Download [water.vsix](https://github.com/gloomweaver/water/releases/latest/download/water.vsix) from the latest release.
 3. `code --install-extension water.vsix`, or "Extensions: Install from VSIX..." in the command palette (⇧⌘P or Ctrl+Shift+P).
 
