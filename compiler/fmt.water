@@ -28,6 +28,7 @@ const BRACKET = 2
 struct Frame:
   kind: Int
   indent: Int = 0
+  thens: Int = 0  # how many wait for their `else`
   col: Int = 0  # of a block in the source
   begun: Bool = false  # whether a group has a token already
   align: Str = ""  # of a block
@@ -264,7 +265,9 @@ struct Out:
       o: reader.Open:
         let t = bracket(o.kind, "([{{<")
         let space = match self.last:
-          NAME | CLOSER | TIGHT | NUM_DOT -> false
+          # `{ {` must not become `{{`, which stands for a brace in a text.
+          TIGHT -> self.opener and t == "{{" and self.text.ends_with("{{")
+          NAME | CLOSER | NUM_DOT -> false
           TEXT -> t != "[" and t != "<"
           _ -> t != "<"
         self.inner!(pos, space)
@@ -376,8 +379,16 @@ struct Out:
     self.inner!(pos, space)
     self.text += t
     self.note!(t)
+    # The `else` of a `let` has no `then` before it, and is written `else(err):`.
+    let n = self.stack.len() - 1
+    var word = a.kind == reader.ID and not member and takes_operand(t)
+    if word and t == "then":
+      self.stack[n].thens += 1
+    if word and t == "else":
+      word = self.stack[n].thens > 0
+      self.stack[n].thens -= Int(word)
     self.last = match a.kind:
-      reader.ID -> if not member and takes_operand(t) then LOOSE else NAME
+      reader.ID -> if word then LOOSE else NAME
       reader.NUM -> NUMBER
       reader.DIR -> LOOSE
       _ -> TEXT

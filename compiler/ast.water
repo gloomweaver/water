@@ -20,7 +20,11 @@ struct Name:
   pos: Pos = Pos()
 
 struct Ty:
-  kind: Path | Number | TyMacro | CapOf | Slice | FnType | Union | ()
+  kind: Path | Number | TyMacro | CapOf | Slice | FnType | Union | Side | ()
+# In the match that `??` and `let ... else` stand for: the members that do or do not count as a value
+struct Side:
+  kept: Bool
+  what: Str  # `??` or `else`, for messages
 struct Path:
   pos: Pos
   name: Str
@@ -69,6 +73,7 @@ struct StructDecl:
   name: Name
   generics: [Name]
   members: [Field | Fun | Attribute]
+  fails: Bool = false  # declared with `error`
 struct Field:
   name: Name
   ty: Ty
@@ -115,6 +120,12 @@ struct Let:
   name: Name
   ty: Ty | None
   value: Expr
+  other: [Else] = []  # one, or none
+# What runs if the value is `None` or an error
+struct Else:
+  pos: Pos
+  name: Name | None
+  body: [Stmt]
 # `op` is `=`, or an operator followed by `=`.
 struct Assign:
   op: Str
@@ -147,7 +158,7 @@ struct WithValue:
 
 struct Expr:
   pos: Pos
-  kind: Name | Num | Text | Joined | MacroUse | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | If | Match | Lambda | Quote | Comptime | Do
+  kind: Name | Num | Text | Joined | MacroUse | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | TypeTest | If | Match | Lambda | Quote | Comptime | Do
 # These three hold literals as they stand in the source.
 struct Num:
   text: Str
@@ -163,6 +174,10 @@ struct ListOf:
 struct Bin:
   op: Str
   sides: [Expr]  # two
+# `value is Type`
+struct TypeTest:
+  of: [Expr]  # one
+  ty: [Ty]  # one, in a list to keep `Expr` small
 # `op` is `not`, `neg`, `~` or `&`.
 struct Un:
   op: Str
@@ -221,6 +236,9 @@ struct Arm:
   guard: Expr | None
   body: Expr
   block: Bool
+  role: Int = 0  # LEAVES or DEFAULT
+const LEAVES = 1  # the block of `let ... else`
+const DEFAULT = 2  # the right side of `??`
 # `()` is `_`, which fits anything.
 struct Pat:
   kind: Lits | Bind | Is | Apart | ()
@@ -278,6 +296,7 @@ fn show_ty(t: Ty) -> Str:
     n: Number -> n.text
     m: TyMacro -> "(typecall " + m.name.s + " " + m.args.show() + ")"
     c: CapOf -> form("cap", [show_path(c.path)])
+    s: Side -> if s.kept then "value" else "error"
     s: Slice -> form("slice", show_types(s.of))
     () -> "()"
     f: FnType:
@@ -348,7 +367,7 @@ fn show_item(it: Item) -> Str:
               None -> ""
               e: Expr -> show_expr(e)
             parts.push!(form("field", [f.name.s, show_ty(f.ty), d]))
-      form("struct", parts)
+      form(if s.fails then "error" else "struct", parts)
     c: CapDecl -> form("capdecl", [c.name.s, names(c.generics), form("sigs", c.funs.map(show_sig))])
     b: Bundle:
       form("capbundle", with_first(b.name.s, b.members.map(m => m.s)))
@@ -365,7 +384,14 @@ fn show_item(it: Item) -> Str:
 
 fn show_stmt(s: Stmt) -> Str:
   match s.kind:
-    l: Let -> show_decl(if l.changes then "var" else "let", l.name, l.ty, l.value)
+    l: Let:
+      let d = show_decl(if l.changes then "var" else "let", l.name, l.ty, l.value)
+      if l.other.is_empty():
+        return d
+      let name = match l.other[0].name:
+        n: Name -> n.s
+        None -> ""
+      d[0..d.len() - 1] + " " + form("else", [name, show_block(l.other[0].body)]) + ")"
     a: Assign -> form(a.op, [show_expr(a.target), show_expr(a.value)])
     r: Return:
       match r.value:
@@ -409,6 +435,7 @@ fn show_expr(e: Expr) -> Str:
     i: Index -> form("index", show_exprs(i.sides))
     i: Inst -> form("inst", with_first(show_expr(i.of[0]), show_types(i.types)))
     t: Try -> form("?", show_exprs(t.of))
+    t: TypeTest -> form("is", [show_expr(t.of[0]), show_ty(t.ty[0])])
     i: If -> form("if", with_first(show_expr(i.cond[0]), with_first(show_block(i.body), show_exprs(i.other))))
     m: Match -> form("match", with_first(show_expr(m.of[0]), m.arms.map(show_arm)))
     l: Lambda:

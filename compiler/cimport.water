@@ -214,10 +214,10 @@ struct Parser:
   fn is_at(self, s: Str, k: Int) -> Bool:
     let i = self.p + k
     i < self.t.len() and self.t[i].s == s and (self.t[i].kind == OP or self.t[i].kind == ID)
-  fn is(self, s: Str) -> Bool:
+  fn sees(self, s: Str) -> Bool:
     self.is_at(s, 0)
   fn eat(self: inout Self, s: Str) -> Bool:
-    let yes = self.is(s)
+    let yes = self.sees(s)
     if yes:
       self.p += 1
     yes
@@ -241,7 +241,7 @@ struct Parser:
       if depth <= 0:
         return ()
   fn skip_optional_group(self: inout Self):
-    if self.is("("):
+    if self.sees("("):
       self.skip_group!()
   # Attributes, `asm("name")` and similar. Returns the name.
   fn extras(self: inout Self) -> Str:
@@ -322,7 +322,7 @@ struct Parser:
     else:
       self.p += 1
     let key = word + " " + name
-    if self.is("{{"):
+    if self.sees("{{"):
       var r = self.members!()
       self.extras!()
       if word == "union":
@@ -353,14 +353,14 @@ struct Parser:
   fn member_list(self: inout Self, end: Int, out: inout [Member]) -> () | Unread:
     while self.p < end:
       let base = self.specs!()?
-      if self.is(";"):
+      if self.sees(";"):
         return Unread(msg: "a member without a name")
       while true:
         self.array = false
         let d = self.declarator!(base.ty, base.constant, 0)?
         if self.array:
           return Unread(msg: "an array")
-        if self.is(":"):
+        if self.sees(":"):
           return Unread(msg: "a bit field")
         self.extras!()
         if d.name == "":
@@ -393,12 +393,12 @@ struct Parser:
       if self.eat!("="):
         let from = self.p
         var depth = 0
-        while depth > 0 or not self.is(",") and not self.is("}}"):
+        while depth > 0 or not self.sees(",") and not self.sees("}}"):
           if self.p >= self.t.len():
             return Unread()
-          if self.is("("):
+          if self.sees("("):
             depth += 1
-          else if self.is(")"):
+          else if self.sees(")"):
             depth -= 1
           self.p += 1
         next = self.eval(self.t[from..self.p], 0)
@@ -453,7 +453,7 @@ struct Parser:
     ""
   # Whether a `(` starts a nested declarator, and not parameters
   fn is_nested(self) -> Bool:
-    if not self.is("(") or self.p + 1 >= self.t.len():
+    if not self.sees("(") or self.p + 1 >= self.t.len():
       return false
     let t = self.t[self.p + 1]
     if t.kind == OP:
@@ -463,7 +463,7 @@ struct Parser:
       _ -> t.kind == ID and not self.types.has(t.s) and not is_type_word(t.s)
 
   fn suffix(self: inout Self, ty: CTy, constant: Bool, depth: Int) -> CTy | Unread:
-    if self.is("["):
+    if self.sees("["):
       self.array = true
       self.skip_group!()
       # Arrays appear only as parameters or behind pointers, where they act as pointers to the element.
@@ -473,7 +473,7 @@ struct Parser:
       return ty
     var all = [ty]
     var variadic = false
-    if self.is("void") and self.is_at(")", 1):
+    if self.sees("void") and self.is_at(")", 1):
       self.p += 1
     while not self.eat!(")"):
       if self.eat!("..."):
@@ -483,14 +483,14 @@ struct Parser:
       let d = self.declarator!(s.ty, s.constant, depth + 1)?
       self.extras!()
       if d.ty.kind == prog.C_FN then all.push!(pointer(d.ty, false)) else all.push!(d.ty)
-      if self.is(")"):
+      if self.sees(")"):
         continue
       if not self.eat!(","):
         return Unread()
     CTy(kind: prog.C_FN, flag: variadic, inner: all)
 
   fn declaration(self: inout Self, mac: Bool) -> () | Unread:
-    if self.is("_Static_assert") or self.is("static_assert"):
+    if self.sees("_Static_assert") or self.sees("static_assert"):
       return Unread()
     let base = self.specs!()?
     while not self.eat!(";"):
@@ -508,12 +508,12 @@ struct Parser:
           sym = sym[1..sym.len()]
         let all = d.ty.inner
         self.funs.set!(d.name, prog.CFun(home: "", sym: sym, params: all[1..all.len()], ret: all[0], variadic: d.ty.flag))
-      if self.is("{{"):
+      if self.sees("{{"):
         self.skip_group!()
         return ()
-      if self.is("="):
+      if self.sees("="):
         return Unread()
-      if self.is(";"):
+      if self.sees(";"):
         continue
       if not self.eat!(","):
         return Unread()
@@ -525,7 +525,7 @@ struct Parser:
       if self.eat!(";"):
         continue
       if self.eat!("__water_pack"):
-        self.packed = self.is("on")
+        self.packed = self.sees("on")
         self.p += 1
         continue
       match self.declaration!(mac):
@@ -537,12 +537,12 @@ struct Parser:
     while not self.eat!(";"):
       if self.p >= self.t.len():
         break
-      let body = self.is("{{")
-      if body or self.is("(") or self.is("["):
+      let body = self.sees("{{")
+      if body or self.sees("(") or self.sees("["):
         self.skip_group!()
       else:
         self.p += 1
-      if body and not self.is(";") and not self.is("__attribute__"):
+      if body and not self.sees(";") and not self.sees("__attribute__"):
         match self.id():
           "" | "extern" | "static" | "typedef" | "__extension__" | "struct" | "enum" | "union":
             break

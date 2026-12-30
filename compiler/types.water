@@ -29,7 +29,7 @@ struct Field:
 struct Info:
   kind: Int
   n: Int = 0  # bits, or values in an array
-  flag: Bool = false  # signed, or a mask
+  flag: Bool = false  # signed, a mask, or declared with `error`
   id: Str = ""  # `module::Name`
   module: Int = 0
   decl: Int = 0
@@ -61,6 +61,14 @@ struct Env:
         return self.types[i]
       i -= 1
     -1
+
+  # Whether a type mentions a type parameter
+  fn uses(self, ty: ast.Ty) -> Bool:
+    match ty.kind:
+      t: ast.Path -> t.args.is_empty() and self.names.contains(t.name) or reader.any(t.args, a => self.uses(a))
+      s: ast.Slice -> self.uses(s.of[0])
+      u: ast.Union -> reader.any(u.members, m => self.uses(m))
+      _ -> false
 
 struct Open:
   module: Int
@@ -165,7 +173,7 @@ struct Types:
     if module == 0 and name == "None":
       return NONE
     let at = p.mods[module].decls[name].at
-    self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args))
+    self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, flag: p.structs[at].fails))
   # Members that are unions themselves are taken apart.
   fn union(self: inout Self, of: [Int]) -> Int:
     var out: [Int] = []
@@ -204,6 +212,16 @@ struct Types:
     if self.all[t].kind == UNION:
       return self.all[t].parts
     [t]
+  # Whether `?` returns a value of this type instead of going on with it
+  fn fails(self, t: Int) -> Bool:
+    t == NONE or self.all[t].kind == STRUCT and self.all[t].flag
+  # The members of `t` that do or do not fail
+  fn side(self, t: Int, kept: Bool) -> [Int]:
+    let ms = self.members(t)
+    if not kept or reader.any(ms, m => self.fails(m)):
+      return ms.filter(m => self.fails(m) != kept)
+    # TODO(seed-3): older code counts on the first member
+    ms[0..1]
   # The capabilities in a capability or bundle
   fn caps(self, t: Int) -> [Int]:
     match self.all[t].kind:
@@ -483,6 +501,7 @@ struct Types:
   fn resolve(self: inout Self, p: Prog, ty: ast.Ty, env: Env) -> Int | Error:
     match ty.kind:
       () -> UNIT
+      ast.Side -> NEVER
       n: ast.Number -> reader.fail("E111", Pos(), "a number (`" + n.text + "`) is not a type argument here")
       m: ast.TyMacro -> reader.fail("E091", m.name.pos, "no macro named `" + m.name.s + "`")
       s: ast.Slice:
@@ -490,6 +509,13 @@ struct Types:
         self.list!(of)
       u: ast.Union:
         let ts = self.resolve_all!(p, u.members, env)?
+        for i in 0..ts.len():
+          for k in 0..i:
+            let open = env.uses(u.members[i]) or env.uses(u.members[k])
+            for m in self.members(ts[i]):
+              if open and self.any_same(self.members(ts[k]), m):
+                let what = self.show(m)
+                return reader.fail("E126", Pos(), "two members of this union are `{what}` here, so nothing can tell them apart; put one in a struct, such as `Some<...>`")
         self.union!(ts)
       f: ast.FnType:
         var modes: [Int] = []

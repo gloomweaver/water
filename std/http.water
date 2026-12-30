@@ -16,7 +16,7 @@
 # Every message uses its own connection. Bodies are held in memory as a whole. Redirects are not followed.
 
 # `status` is what a server answers when a request is at fault.
-struct HttpErr:
+error HttpErr:
   msg: Str
   status: Int = 400
 
@@ -39,7 +39,7 @@ struct Request:
   body: Str = ""
 
   # The value of a header, whose name may be written in any case. If it is there several times, the first one.
-  fn header(self, name: Str) -> Str | None:
+  fn header(self, name: Str) -> Str?:
     find_header(self.headers, name)
   # The part before `?`, decoded.
   fn path(self) -> Str:
@@ -47,7 +47,7 @@ struct Request:
       i: Int -> decode(self.url[0..i])
       None -> decode(self.url)
   # A value after `?`, decoded. `/find?q=x+y` has `x y` for `q`.
-  fn query(self, name: Str) -> Str | None:
+  fn query(self, name: Str) -> Str?:
     match self.url.find("?"):
       i: Int:
         for part in self.url[i + 1..self.url.len()].replace("+", " ").split("&"):
@@ -66,7 +66,7 @@ struct Response:
   headers: [Header] = []
   body: Str = ""
 
-  fn header(self, name: Str) -> Str | None:
+  fn header(self, name: Str) -> Str?:
     find_header(self.headers, name)
 
 cap App:
@@ -96,7 +96,7 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | IoEr
   net.close(conn)
   res
 
-fn if_some(yes: Bool, n: Int) -> Int | None:
+fn if_some(yes: Bool, n: Int) -> Int?:
   if yes:
     return n
   None
@@ -197,7 +197,7 @@ fn write_response(conn: Conn, res: Response, head_only: Bool, net: cap Net) -> (
     HttpErr -> ()
   net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
 
-fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request | None | HttpErr | IoError:
+fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | IoError:
   let head = match read_head(&from, net):
     h: Head -> h
     None:
@@ -258,7 +258,7 @@ fn more(from: inout Input, net: cap Net) -> Bool | IoError:
   not s.is_empty()
 
 # Everything up to the next `end`, which is skipped. None at the end of the input.
-fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str | None | HttpErr | IoError:
+fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str? | HttpErr | IoError:
   var seen = 0
   while true:
     let rest = from.buf[from.at..from.buf.len()]
@@ -286,7 +286,7 @@ fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str | None | Ht
         return e
   None
 
-fn read_head(from: inout Input, net: cap Net) -> Head | None | HttpErr | IoError:
+fn read_head(from: inout Input, net: cap Net) -> Head? | HttpErr | IoError:
   let text = match until(&from, "\r\n\r\n", MAX_HEAD, net):
     s: Str -> s
     None:
@@ -311,7 +311,7 @@ fn read_head(from: inout Input, net: cap Net) -> Head | None | HttpErr | IoError
   Head(line: lines[0], headers: headers)
 
 # How long the body is: a number of bytes, -1 for chunks, or None if nothing says so.
-fn body_length(headers: [Header], max: Int) -> Int | None | HttpErr:
+fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
   let chunked = count(headers, "transfer-encoding")
   let lengths = count(headers, "content-length")
   # A message with both could be read in two ways.
@@ -393,7 +393,7 @@ fn line(from: inout Input, net: cap Net) -> Str | HttpErr | IoError:
     e: IoError -> e
 
 # Only digits, and at most 15 of them.
-fn number(s: Str, base: Int) -> Int | None:
+fn number(s: Str, base: Int) -> Int?:
   if s.is_empty() or s.len() > 15:
     return None
   var n = 0
@@ -407,7 +407,7 @@ fn number(s: Str, base: Int) -> Int | None:
         return None
   n
 
-fn digit(c: U8) -> Int | None:
+fn digit(c: U8) -> Int?:
   if c >= 48 and c <= 57:
     return Int(c) - 48
   if c >= 65 and c <= 70:
@@ -416,13 +416,13 @@ fn digit(c: U8) -> Int | None:
     return Int(c) - 87
   None
 
-fn version(s: Str) -> Int | None:
+fn version(s: Str) -> Int?:
   match s:
     "HTTP/1.1" -> 1
     "HTTP/1.0" -> 0
     _ -> None
 
-fn find_header(headers: [Header], name: Str) -> Str | None:
+fn find_header(headers: [Header], name: Str) -> Str?:
   let want = name.lower()
   for h in headers:
     if h.name.lower() == want:
@@ -437,7 +437,7 @@ fn count(headers: [Header], name: Str) -> Int:
   n
 
 # The first line and the headers, with those that describe the body and the connection.
-fn head_text(first: Str, headers: [Header], length: Int | None) -> Str | HttpErr:
+fn head_text(first: Str, headers: [Header], length: Int?) -> Str | HttpErr:
   var out = first + "\r\n"
   for h in headers:
     let n = h.name.lower()

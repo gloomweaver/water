@@ -10,8 +10,8 @@ target/bootstrap/water run examples/config.water app.conf
 ```
 
 `bootstrap.sh` needs git, Rust, a C compiler and `qbe`. The compiler in Rust reads only the first version of the syntax, so the chain has
-three links: Rust builds the version tagged `seed-2`, that one builds the current compiler, and the current one builds itself
-twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
+four links: Rust builds the version tagged `seed-2`, that one builds `seed-3`, which knows optional types and `error`, `seed-3` builds
+the current compiler, and the current one builds itself twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
 
 **Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
 

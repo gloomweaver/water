@@ -5,23 +5,23 @@
 #     arg extra "more folders": [Str]
 #     flag port 'p' "the port to listen on": Int = 8080
 #     flag verbose 'v' "print every request": Bool
-#     flag log_file "where to write the log": Str | None
+#     flag log_file "where to write the log": Str?
 #
 # This makes `struct Serve` with these fields and `Serve.parse(args: [Str]) -> Serve | Help | UsageErr`.
 #
 # - `arg` is found by its position, `flag` by its name: `--port 80`, `--port=80`, `-p 80` or `-p80`; `-vp80` is `-v -p80`.
 # - The letter, the help text and the default can be left out. The types are `Str`, `Int`, `F64`, `Bool` (flags only),
-#   a list of one of these, or one of these `| None`.
-# - What has no default must be given, except `Bool` (false), a list (empty) and `| None` (None).
+#   a list of one of these, or one of these with `?`.
+# - What has no default must be given, except `Bool` (false), a list (empty) and `?` (None).
 # - A list as `arg` takes everything that is left, so it comes last. A list as `flag` can be given several times. For any
 #   other flag that is given several times the last one counts.
 # - After `--` everything is an `arg`. `-h` and `--help` give `Help`.
 
-# The user asked for help. `msg` is the help text.
-struct Help:
+# The user asked for help. `msg` is the help text. It counts as an error, because there is nothing to go on with.
+error Help:
   msg: Str
 
-struct UsageErr:
+error UsageErr:
   msg: Str
 
 struct Spec:
@@ -81,13 +81,14 @@ macro command(head, body):
     if ty.is_empty() or not in_type and default.is_empty():
       Ast.error(line, "write `flag name: Type` or `flag name: Type = default`")
     let many = ty.len() == 1 and ty[0].kind() == "brackets"
-    let optional = ty.len() == 3 and ty[1].kind() == "operator" and ty[2].kind() == "ident" and ty[2].text() == "None"
+    let long_form = ty.len() == 3 and ty[1].kind() == "operator" and ty[2].kind() == "ident" and ty[2].text() == "None"
+    let optional = long_form or ty.len() == 2 and ty[1].kind() == "operator" and ty[1].text() == "?"
     let base = if many and ty[0].len() == 1:
       ty[0].at(0).at(0)
     else:
       ty[0]
     if base.kind() != "ident" or not ["Str", "Int", "F64", "Bool"].contains(base.text()) or ty.len() != 1 and not optional:
-      Ast.error(ty[0], "the type must be `Str`, `Int`, `F64`, `Bool`, a list of these, or one of these `| None`")
+      Ast.error(ty[0], "the type must be `Str`, `Int`, `F64`, `Bool`, a list of these, or one of these with `?`")
     let t = base.text()
     if t == "Bool" and (many or optional or not is_flag):
       Ast.error(base, "`Bool` is only for flags, without a list and without `None`")
@@ -229,7 +230,7 @@ fn scan(program: Str, about: Str, specs: [Spec], args: [Str]) -> [[Str]] | Help 
       return UsageErr(msg: "missing " + title(specs[k]))
   out
 
-fn index(specs: [Spec], f: fn(Spec) -> Bool) -> Int | None:
+fn index(specs: [Spec], f: fn(Spec) -> Bool) -> Int?:
   for i in 0..specs.len():
     if f(specs[i]):
       return i

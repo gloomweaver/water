@@ -56,7 +56,7 @@ fn lookup(g: inout Gen, level: Int, name: Str, mark: Int) -> Local | Error:
       return g.fs[level].locals[i]
     i -= 1
   for k in 0..g.fs[level].captures.len():
-    if g.fs[level].captures[k].local.is(name, mark):
+    if g.fs[level].captures[k].local.named(name, mark):
       return g.fs[level].captures[k].local
   let outer = g.fs[level].outer
   if outer == emit.NO_OUTER:
@@ -118,12 +118,12 @@ fn is_local(g: inout Gen, n: Name) -> Bool | Error:
 fn lend(g: inout Gen, level: Int, name: Str, mark: Int, how: Int):
   var i = g.fs[level].locals.len() - 1
   while i >= 0:
-    if g.fs[level].locals[i].is(name, mark):
+    if g.fs[level].locals[i].named(name, mark):
       g.fs[level].locals[i].lent = max(g.fs[level].locals[i].lent, how)
       return ()
     i -= 1
   for k in 0..g.fs[level].captures.len():
-    if g.fs[level].captures[k].local.is(name, mark):
+    if g.fs[level].captures[k].local.named(name, mark):
       g.fs[level].captures[k].local.lent = max(g.fs[level].captures[k].local.lent, how)
       return ()
 
@@ -611,8 +611,8 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
   var v = match l.ty:
     t: ast.Ty:
       let want = g.ty!(p, t, l.name.pos)?
-      expr_ty(&g, p, l.value, want)?
-    None -> expr(&g, p, l.value, ANY)?
+      if l.other.is_empty() then expr_ty(&g, p, l.value, want)? else with_else(&g, p, l, want)?
+    None -> if l.other.is_empty() then expr(&g, p, l.value, ANY)? else with_else(&g, p, l, ANY)?
   if v.t == NEVER:
     return never()
   if v.t == ARENA:
@@ -625,6 +625,41 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     v = settle(&g, v, l.value, walk.of_block(b[k + 1..b.len()]))
   declare(&g, l.name, v, from, l.changes)
   unit()
+
+# `let x = value else(why): ...` is a match with an arm for the value and one for everything else.
+fn with_else(g: inout Gen, p: Prog, l: ast.Let, want: Int) -> V | Error:
+  let e = l.other[0]
+  let x = Name(s: "value", mark: -1, pos: l.value.pos)
+  let why = match e.name:
+    n: Name -> n
+    None -> Name(s: "_", pos: e.pos)
+  let good = ast.Arm(pos: e.pos, pat: side(x, true, "else"), guard: None, body: Expr(pos: x.pos, kind: x), block: false)
+  let body = Expr(pos: e.pos, kind: ast.Do(body: e.body))
+  let bad = ast.Arm(pos: e.pos, pat: side(why, false, "else"), guard: None, body: body, block: true, role: ast.LEAVES)
+  match_value(&g, p, ast.Match(of: [l.value], arms: [good, bad]), want, e.pos)
+fn side(n: Name, kept: Bool, what: Str) -> ast.Pat:
+  ast.Pat(kind: ast.Bind(name: n, ty: ast.Ty(kind: ast.Side(kept: kept, what: what))))
+# `a ?? b` in the same way
+fn with_default(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
+  let x = Name(s: "value", mark: -1, pos: pos)
+  let good = ast.Arm(pos: pos, pat: side(x, true, "??"), guard: None, body: Expr(pos: pos, kind: x), block: false)
+  let other = ast.Arm(pos: pos, pat: ast.Pat(kind: ()), guard: None, body: b.sides[1], block: false, role: ast.DEFAULT)
+  match_value(&g, p, ast.Match(of: [b.sides[0]], arms: [good, other]), want, pos)
+# `x is T`
+fn type_test(g: inout Gen, p: Prog, t: ast.TypeTest, pos: Pos) -> V | Error:
+  let v = expr(&g, p, t.of[0], ANY)?
+  let want = g.ty!(p, t.ty[0], pos)?
+  let ms = g.ts.members(v.t)
+  for m in g.ts.members(want):
+    if not g.ts.any_same(ms, m):
+      return fail("E100", pos, "the value is `{g.ts.show(v.t)}`, which is never `{g.ts.show(m)}`")
+  if without(g, ms, g.ts.members(want)).is_empty():
+    return fail("E102", pos, "the value is always `{g.ts.show(want)}`")
+  let tag = g.l!("loadl " + v.r)
+  let found = g.ts.members(want)
+  let c = has_tag(&g, tag, found)
+  let r = g.l!("extuw {c}")
+  V(t: BOOL, r: r)
 
 fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
   let t = place_type(&g, p, a.target)?
@@ -850,6 +885,7 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     c: ast.Call -> call(&g, p, c, c.changes, w, e.pos)
     ast.Inst -> fail("E100", e.pos, "type arguments need a call after them")
     t: ast.Try -> try_value(&g, p, t.of[0], e.pos)
+    t: ast.TypeTest -> type_test(&g, p, t, e.pos)
     i: ast.If -> if_value(&g, p, i, w, e.pos)
     m: ast.Match -> match_value(&g, p, m, w, e.pos)
     l: ast.Lambda -> lambda(&g, p, l, w)
@@ -1086,17 +1122,53 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   g.jnz!(c.r, yes, no)
   g.place!(yes)
   var x = fork(&g)
+  let mark = g.fs[g.top].locals.len()
+  narrow(&g, p, i.cond[0], true, walk.of_block(i.body))?
   let a = block(&g, p, i.body, w)?
+  emit.cut(&g.fs[g.top].locals, mark)
   end_branch(&g, &x, a, w, no)
   var b = unit()
   if not i.other.is_empty():
+    narrow(&g, p, i.cond[0], false, walk.of(i.other[0]))?
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
       _ -> expr(&g, p, i.other[0], w)?
+  emit.cut(&g.fs[g.top].locals, mark)
   end_branch(&g, &x, b, w, "")
   merge(&g, p, x, end, w, pos)
 
-# ---- numbers
+# What `cond` says about variables when it is `yes`: from here on, they have the types that `is` found. `us` is what the code that
+# follows uses. A variable that changes there or in the condition keeps its type.
+fn narrow(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Error:
+  match cond.kind:
+    u: ast.Un if u.op == "not" -> narrow(&g, p, u.of[0], not yes, us)
+    b: ast.Bin if b.op == (if yes then "and" else "or"):
+      let more = walk.of(cond)
+      if reader.any(more, u => u.change):
+        return ()
+      narrow(&g, p, b.sides[0], yes, us)?
+      narrow(&g, p, b.sides[1], yes, us)
+    t: ast.TypeTest:
+      match t.of[0].kind:
+        n: Name:
+          if not is_local(&g, n)? or walk.changes(us, n):
+            return ()
+          let l = local_of(&g, n)?
+          let want = g.ty!(p, t.ty[0], cond.pos)?
+          let found = g.ts.members(want)
+          let rest = without(g, g.ts.members(l.t), found)
+          let ms = if yes then found else rest
+          if l.lent == CHANGES or g.ts.kind(l.t) != UNION or rest.is_empty() or ms.is_empty():
+            return ()
+          let v = variable(&g, p, n)?
+          let t = g.union!(p, ms)
+          var x = if g.ts.kind(t) == UNION then v else payload(&g, v, t)
+          x.t = t
+          x.whole = false
+          bind_value(&g, n, x)
+          ()
+        _ -> ()
+    _ -> ()
 
 # The digits as a number, and whether they fit into 64 bits
 struct Digits:
@@ -1201,7 +1273,15 @@ fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> V | Error:
         prog.CONST -> const_value(&g, p, x.module, x.decl.at)
         prog.FUN -> fun_value(&g, p, x.module, x.decl.at, n.s, n.pos)
         prog.C_FUN -> fail("E132", n.pos, "the C function `{n.s}` can only be called, not used as a value")
+        prog.STRUCT -> bare_error(&g, p, x.module, x.decl.at, n.s, n.pos)
         _ -> fail("E101", n.pos, "`{n.s}` is a type, not a value")
+
+# An error without fields is written like a constant.
+fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V | Error:
+  let s = p.structs[at]
+  if s.fails and s.fields.is_empty() and s.generics.is_empty():
+    return construct(&g, p, m, at, name, [], [], ANY, pos)
+  fail("E101", pos, "`{name}` is a type, not a value")
 
 fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
   let k = module_of(&g, p, m.of[0])?
@@ -1214,6 +1294,8 @@ fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
       return const_value(&g, p, k, d.at)
     if d.kind == prog.FUN and (k != 0 or not m.name.starts_with("native_")):
       return fun_value(&g, p, k, d.at, m.name, e.pos)
+    if d.kind == prog.STRUCT:
+      return bare_error(&g, p, k, d.at, m.name, e.pos)
   fail("E101", e.pos, "no value named `{m.name}` in that module")
 
 # The function `at` of module `m` as a value.
@@ -1514,6 +1596,8 @@ fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
 
 fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
   let o = b.op
+  if o == "??":
+    return with_default(&g, p, b, want, pos)
   if o == "and" or o == "or":
     let s = g.slot!(8)
     let x = expr_ty(&g, p, b.sides[0], BOOL)?
@@ -1523,7 +1607,10 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
     let end = g.label!()
     if o == "and" then g.jnz!(x.r, more, end) else g.jnz!(x.r, end, more)
     g.place!(more)
+    let mark = g.fs[g.top].locals.len()
+    narrow(&g, p, b.sides[0], o == "and", walk.of(b.sides[1]))?
     let y = expr_ty(&g, p, b.sides[1], BOOL)?
+    emit.cut(&g.fs[g.top].locals, mark)
     let z = g.close!(from, y)
     g.store_int!(z.r, s)
     g.jmp!(end)
@@ -1666,18 +1753,18 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   let v = expr(&g, p, a, ANY)?
   if v.t == NEVER:
     return v
-  if g.ts.kind(v.t) != UNION:
-    return fail("E100", pos, "`?` needs a union such as `T | IoError`, not `" + g.ts.show(v.t) + "`")
-  let ts = g.ts.all[v.t].parts
+  let ts = sides(g, v.t, "?", pos)?
+  let fails = g.ts.side(v.t, false)
+  let kept = g.union!(p, ts)
   let ret = g.fs[g.top].ret
-  let rest = g.union!(p, ts[1..ts.len()])
+  let out = if fails.is_empty() then without(g, g.ts.members(v.t), ts) else fails
+  let rest = g.union!(p, out)
   if g.fs[g.top].closed != "":
     return fail("E112", pos, "`?` does not work in " + g.fs[g.top].closed + "; use `match`")
   if not g.fits_in(rest, ret):
     return fail("E100", pos, "`?` can return `" + g.ts.show(rest) + "` here, but the function returns `" + g.ts.show(ret) + "`")
-  let want = g.tag!(ts[0])
   let tag = g.l!("loadl " + v.r)
-  let c = g.op!("w", "ceql {tag}, {want}")
+  let c = has_tag(&g, tag, ts)
   let ok = g.unless!(c)
   # Unions of any shape keep the tag first and the payload at 8, so the bytes can be reread as `rest`.
   var why = v
@@ -1694,13 +1781,33 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   g.fs[g.top].cleanups = cleanups
   g.fs[g.top].dead = false
   g.place!(ok)
+  if ts.len() > 1:
+    var out = v
+    out.t = kept
+    return out
   let q = g.add!(v.r, 8)
-  let r = g.load!(ts[0], q)
-  let out = g.lent(ts[0], r, v.reg, v.shared, v.life, v.whole)
+  let r = g.load!(kept, q)
+  let out = g.lent(kept, r, v.reg, v.shared, v.life, v.whole)
   if v.shared == OWN and v.life > 0:
     # From here on, the temporary is the payload.
     if g.ts.heap(out.t) then g.rehold!(v.life, out.t, q) else g.take!(v)
   out
+# The members of `t` that are values, for something that looks at the others: `?`, `??` or `else`
+fn sides(g: Gen, t: Int, what: Str, pos: Pos) -> [Int] | Error:
+  let kept = g.ts.side(t, true)
+  if g.ts.kind(t) != UNION or kept.len() == g.ts.members(t).len():
+    return fail("E100", pos, "`{what}` needs a value that can be `None` or an error, not `{g.ts.show(t)}`")
+  if kept.is_empty():
+    return fail("E100", pos, "`{what}` needs something to go on with, and `{g.ts.show(t)}` is always `None` or an error")
+  kept
+# Whether a tag belongs to one of these types
+fn has_tag(g: inout Gen, tag: Str, ts: [Int]) -> Str:
+  var c = ""
+  for t in ts:
+    let k = g.tag!(t)
+    let hit = g.op!("w", "ceql {tag}, {k}")
+    c = if c == "" then hit else g.op!("w", "or {c}, {hit}")
+  c
 # The value in a union, for the member `t`
 fn payload(g: inout Gen, v: V, t: Int) -> V:
   let q = g.add!(v.r, 8)
@@ -1730,13 +1837,27 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
   for i in 0..m.arms.len():
     let a = m.arms[i]
     let mark = g.fs[g.top].locals.len()
-    test_pattern(&g, p, a.pat, pats[i], v, tag, ms, nexts[i])?
+    var of = v
+    if a.role == ast.LEAVES and v.reg >= 2:
+      # As with `?`, an error can leave the block of its arena.
+      of = g.copy!(v)
+      of.reg = 0
+      of = g.temp!(of)
+    test_pattern(&g, p, a.pat, pats[i], of, tag, ms, nexts[i])?
     test_guard(&g, p, a.guard, nexts[i])?
     var r = unit()
     if a.block:
       r = match a.body.kind:
         d: ast.Do -> block(&g, p, d.body, w)?
         _ -> unit()
+      if a.role == ast.LEAVES and not g.fs[g.top].dead and r.t != NEVER:
+        return fail("E127", a.pos, "this block has to leave: end it with `return`, `break`, `continue` or a call that never returns")
+    else if a.role == ast.DEFAULT and w == ANY:
+      let kept = g.ts.side(v.t, true)
+      let want = g.union!(p, kept)
+      r = expr(&g, p, a.body, want)?
+      if not without(g, g.ts.side(r.t, true), kept).is_empty() and r.t != NEVER and not g.ts.fails(r.t):
+        r = g.conv!(r, want, a.body.pos)?
     else:
       let y = expr(&g, p, a.body, w)?
       r = g.as_want!(y, w, a.body.pos)?
@@ -1854,7 +1975,14 @@ fn pattern(g: inout Gen, p: Prog, x: ast.Pat, of: Int, ms: [Int], pos: Pos) -> T
         None:
           out.all = true
         ty: ast.Ty:
-          out.t = g.ty!(p, ty, b.name.pos)?
+          out.t = match ty.kind:
+            s: ast.Side:
+              let kept = sides(g, of, s.what, b.name.pos)?
+              let side = if s.kept then kept else without(g, ms, kept)
+              if not s.kept and b.name.s != "_" and side == [NONE]:
+                return fail("E127", b.name.pos, "only `None` can be left out here, so there is nothing to name; write `else:`")
+              g.union!(p, side)
+            _ -> g.ty!(p, ty, b.name.pos)?
     i: ast.Is:
       out.values = constants(&g, p, i.ty)?
       if out.values.is_empty():
@@ -2085,6 +2213,11 @@ fn param_types(g: inout Gen, p: Prog, f: ast.Fun, env: Env) -> [Param] | Error:
       return fail("E105", x.name.pos, "`" + g.ts.show(t) + "` cannot be `inout`, because nothing can replace it")
     out.push!(Param(name: x.name, mode: max(x.mode, ast.LET), t: t))
   out
+# Union members that collide do so because of the types in this call, so the error belongs there.
+fn at_call<T>(x: T | Error, pos: Pos) -> T | Error:
+  match x:
+    e: Error if e.code == "E126" -> fail(e.code, pos, e.msg)
+    _ -> x
 fn ret_type(g: inout Gen, p: Prog, f: ast.Fun, env: Env) -> Int | Error:
   let t = g.ts.ty_in!(p, f.ret, env, f.name.pos)?
   if g.ts.scoped(t):
@@ -2678,8 +2811,8 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, r
   if vars.missing() != "":
     return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
   let env = vars.env(f.module, f.own)
-  let want = param_types(&g, p, fun, env)?
-  let ret = ret_type(&g, p, fun, env)?
+  let want = at_call(param_types(&g, p, fun, env), pos)?
+  let ret = at_call(ret_type(&g, p, fun, env), pos)?
   if threads:
     if skip == 1 and want[0].mode == ast.INOUT:
       no_handler_changes(&g, walk.root(re))?
@@ -3275,12 +3408,14 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   let own = builtin_method(&g, p, l, b, m, args, amp, mem, pos)?
   if own.t >= 0:
     return own
-  # As with `?`, the first type of a union is the value, and the others say why there is none.
+  # As with `?`, `None` and errors say why there is no value.
   var ts = types
   var all = args
   if kind == UNION:
-    let parts = g.ts.all[t].parts
-    ts = [parts[0], g.union!(p, parts[1..parts.len()])]
+    let kept = sides(g, t, m, pos)?
+    ts = [g.union!(p, kept)]
+    let rest = without(g, g.ts.all[t].parts, kept)
+    ts.push!(g.union!(p, rest))
     if m == "expect":
       takes(1, args, m, pos)?
       let at = "\"" + emit.place_of(p, pos).replace("\\", "\\\\") + "\""
@@ -4668,10 +4803,10 @@ fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
     g.drop_at!(ret, r)
     g.o!("ret 0")
   else:
-    let first = g.ts.part(ret, 0)
+    let kept = g.ts.side(ret, true)
+    let first = g.union!(p, kept)
     let tag = g.l!("loadl " + r)
-    let k = g.tag!(first)
-    let c = g.op!("w", "ceql {tag}, {k}")
+    let c = has_tag(&g, tag, kept)
     let ok = g.unless!(c)
     g.show_begin!()
     g.show_lit!("error: ")

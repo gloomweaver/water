@@ -1,16 +1,16 @@
 # Names that every Water module can use without an import.
 
-struct IoError:
+error IoError:
   msg: Str
 
-struct ParseError:
+error ParseError:
   msg: Str
 
 # The key to C code. A C function can do anything, so holding this is like holding every capability.
 # `text` and `bytes` copy memory that belongs to C. A bad address or length crashes the program.
 # The compiler adds `load<T>(p)` and `store(p, value)`, for numbers, `Bool`, `CPtr` and structs of these.
 cap Ffi:
-  fn text(p: CPtr) -> Str | None
+  fn text(p: CPtr) -> Str?
   fn bytes(p: CPtr, n: Int) -> [U8]
 
 # What `fields_of<T>()` says about each field.
@@ -60,7 +60,7 @@ cap Io:
   fn print(text: Str)
   fn eprint(text: Str)
   # None at the end of the input.
-  fn read_line() -> Str | None
+  fn read_line() -> Str?
 
 cap Clock:
   # Nanoseconds since 1970.
@@ -84,7 +84,7 @@ cap Net:
   # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere. With port 0 the system picks one.
   fn listen(host: Str, port: Int) -> Listener | IoError
   # Waits for the next connection. `timeout` limits its reads and writes. None after `stop`.
-  fn accept(l: Listener, timeout: Int) -> Conn | None | IoError
+  fn accept(l: Listener, timeout: Int) -> Conn? | IoError
   # Waits for some bytes and returns at most `max` of them. An empty text means that the other side has finished.
   fn read(c: Conn, max: Int) -> Str | IoError
   # Sends everything.
@@ -114,7 +114,7 @@ cap Udp:
   # host each time.
   fn send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError
   # Waits for the next message, at most `timeout` nanoseconds, or forever with 0. None when the time is up.
-  fn receive(s: UdpSocket, timeout: Int) -> Packet | None | IoError
+  fn receive(s: UdpSocket, timeout: Int) -> Packet? | IoError
   # Also wakes tasks that wait in `receive`, with an error.
   fn close(s: UdpSocket)
 
@@ -141,7 +141,7 @@ cap Process:
   fn send(c: Child, data: Str) -> () | IoError
   # At most `max` bytes of what it writes. An empty text means that it writes no more, and None that nothing came within
   # `ns` nanoseconds.
-  fn receive(c: Child, max: Int, ns: Int) -> Str | None | IoError
+  fn receive(c: Child, max: Int, ns: Int) -> Str? | IoError
   # Stops the program if it still runs, and returns its code.
   fn stop(c: Child) -> Int
 
@@ -152,10 +152,10 @@ cap Random:
 cap Env:
   fn args() -> [Str]
   # The path of this program
-  fn program() -> Str | None
+  fn program() -> Str?
   # What it was built for, such as `linux-aarch64` or `macos-x86_64`
   fn platform() -> Str
-  fn get(name: Str) -> Str | None
+  fn get(name: Str) -> Str?
 
 # Starts tasks. `with scope: Scope = Scope.default()` runs each on a thread of its own, and waits for all of them when
 # the block around the `with` ends.
@@ -163,16 +163,21 @@ cap Scope:
   fn spawn(task: fn())
 
 # The states of a channel (`Chan<T>`) that stop an operation.
-struct ClosedErr:
+error ClosedErr:
   msg: Str
 
-struct FullErr:
+error FullErr:
   msg: Str
 
-struct EmptyErr:
+error EmptyErr:
   msg: Str
 
-# Helpers for every union: `x.has_value()`, `x.value_or(other)` and `x.expect(msg)`. As with `?`, the first type is the value.
+# Holds one value. `T?` cannot have a `T` that may itself be `None`, but `Some<T>?` can.
+struct Some<T>:
+  value: T
+
+# Helpers for unions with `None` or errors: `x.has_value()`, `x.value_or(other)` and `x.expect(msg)`. The value is everything else,
+# as with `?`.
 fn union_has_value<T, E>(x: T | E) -> Bool:
   match x:
     T -> true
@@ -315,7 +320,7 @@ fn native_Files_rename(from: Str, to: Str) -> () | IoError:
   __path_rename<()>(from, to)
   path_error(from)
 
-fn native_Ffi_text(p: CPtr) -> Str | None:
+fn native_Ffi_text(p: CPtr) -> Str?:
   if p.is_null():
     return None
   var s = ""
@@ -334,7 +339,7 @@ fn native_Io_print(text: Str):
 fn native_Io_eprint(text: Str):
   __io_eprint<()>(text)
 
-fn native_Io_read_line() -> Str | None:
+fn native_Io_read_line() -> Str?:
   var line = ""
   if __io_read_line<Bool>(&line):
     return line
@@ -361,7 +366,7 @@ fn native_Net_listen(host: Str, port: Int) -> Listener | IoError:
     return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
   Listener(id: id, port: __net_port<Int>(id, 1))
 
-fn native_Net_accept(l: Listener, timeout: Int) -> Conn | None | IoError:
+fn native_Net_accept(l: Listener, timeout: Int) -> Conn? | IoError:
   let id = __net_accept<Int>(l.id, timeout)
   if __failed<Bool>():
     return IoError(msg: "cannot accept connections: " + __last_error<Str>())
@@ -402,7 +407,7 @@ fn native_Udp_send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoErro
     return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
   ()
 
-fn native_Udp_receive(s: UdpSocket, timeout: Int) -> Packet | None | IoError:
+fn native_Udp_receive(s: UdpSocket, timeout: Int) -> Packet? | IoError:
   let data = __udp_recv<Str>(s.id, timeout)
   if __failed<Bool>():
     return IoError(msg: "cannot receive: " + __last_error<Str>())
@@ -428,7 +433,7 @@ fn native_Process_send(c: Child, data: Str) -> () | IoError:
   __child_send<()>(c.id, data)
   path_error(c.name)
 
-fn native_Process_receive(c: Child, max: Int, ns: Int) -> Str | None | IoError:
+fn native_Process_receive(c: Child, max: Int, ns: Int) -> Str? | IoError:
   var out = ""
   let came = __child_receive<Bool>(c.id, max, ns, &out)
   if __failed<Bool>():
@@ -465,7 +470,7 @@ fn native_Env_args() -> [Str]:
     out.push!(__env_arg<Str>(i))
   out
 
-fn native_Env_program() -> Str | None:
+fn native_Env_program() -> Str?:
   let path = __env_program<Str>()
   if path == "":
     return None
@@ -474,7 +479,7 @@ fn native_Env_program() -> Str | None:
 fn native_Env_platform() -> Str:
   __env_platform<Str>()
 
-fn native_Env_get(name: Str) -> Str | None:
+fn native_Env_get(name: Str) -> Str?:
   if __env_has<Bool>(name):
     return __env_get<Str>(name)
   None
@@ -490,7 +495,7 @@ fn str_starts_with(s: Str, prefix: Str) -> Bool:
 fn str_ends_with(s: Str, suffix: Str) -> Bool:
   s.len() >= suffix.len() and s[s.len() - suffix.len()..s.len()] == suffix
 
-fn str_find(s: Str, part: Str) -> Int | None:
+fn str_find(s: Str, part: Str) -> Int?:
   let i = __str_find<Int>(s, part)
   if i < 0:
     return None
@@ -676,7 +681,7 @@ fn merge_runs<T>(xs: [T], before: fn(T, T) -> Bool, from: [Int], to: inout [Int]
     start = end
 
 # `mask.first()`: the first lane that is set, from the bits of the mask.
-fn first_bit(bits: Int) -> Int | None:
+fn first_bit(bits: Int) -> Int?:
   if bits == 0:
     return None
   bits.trailing_zeros()
@@ -722,7 +727,7 @@ struct Map<K, V>:
     self.entries.len() == 0
   fn has(self, key: K) -> Bool:
     self.find(key) >= 0
-  fn get(self, key: K) -> V | None:
+  fn get(self, key: K) -> V?:
     let i = self.find(key)
     if i < 0:
       return None
@@ -750,7 +755,7 @@ struct Map<K, V>:
     self.place!(hash, n)
     self.entries.push!(Entry(key: key, value: value))
   # Gives the value that the key had.
-  fn remove(self: inout Self, key: K) -> V | None:
+  fn remove(self: inout Self, key: K) -> V?:
     let i = self.find(key)
     if i < 0:
       return None

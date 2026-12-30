@@ -97,7 +97,7 @@ fn is_simple(n: Node, params: [Str]) -> Bool:
 fn is_reserved(s: Str) -> Bool:
   match s:
     "and" | "arena" | "as" | "break" | "cap" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
-    "import" | "in" | "inout" | "let" | "macro" | "match" | "not" | "or" | "quote" | "return" | "sink" | "struct" -> true
+    "import" | "in" | "inout" | "is" | "let" | "macro" | "match" | "not" | "or" | "quote" | "return" | "sink" | "struct" -> true
     "test" | "then" | "true" | "type" | "var" | "while" | "with" -> true
     _ -> false
 
@@ -108,25 +108,27 @@ fn is_assignment(n: Node) -> Bool:
     "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=" -> true
     _ -> false
 
-# How tightly a binary operator binds. `not` has level 2, and prefix operators have level 11.
+# How tightly a binary operator binds. `not` has level 2, and prefix operators have level 12.
 const NOT = 2
 const COMPARE = 3
 const RANGE = 4
-const PREFIX = 11
+const DEFAULT = 5
+const PREFIX = 12
 fn level(n: Node) -> Int:
   if n.kind != reader.OP and n.kind != reader.ID:
     return -1
   match n.text:
     "or" -> 0
     "and" -> 1
-    "==" | "!=" | "<" | "<=" | ">" | ">=" -> COMPARE
+    "==" | "!=" | "<" | "<=" | ">" | ">=" | "is" -> COMPARE
     ".." | "..=" -> RANGE
-    "|" -> 5
-    "^" -> 6
-    "&" -> 7
-    "<<" | ">>" -> 8
-    "+" | "-" -> 9
-    "*" | "/" | "%" -> 10
+    "??" -> DEFAULT
+    "|" -> 6
+    "^" -> 7
+    "&" -> 8
+    "<<" | ">>" -> 9
+    "+" | "-" -> 10
+    "*" | "/" | "%" -> 11
     _ -> -1
 
 # ------------------------------------------------------------- templates
@@ -310,6 +312,10 @@ fn is_macro_shaped(ns: [Node]) -> Bool:
       return not is_assignment(ns[k])
   true
 
+# Whether an item declares an error type. The word is not reserved, so `log.error(...)` and the like still work.
+fn is_error(ns: [Node]) -> Bool:
+  ns.len() > 1 and ns[0].text == "error" and ns[0].kind == reader.ID and ns[1].kind == reader.ID
+
 # `name(args):` is a function call if there is no macro with that name.
 fn is_call_shaped(ns: [Node]) -> Bool:
   ns.len() == 3 and ns[1].kind == reader.PARENS
@@ -367,7 +373,7 @@ struct Parser:
           return ()
         else:
           into.push!(Item(kind: a))
-      else if self.expands and is_macro_shaped(gs[i].kids):
+      else if self.expands and is_macro_shaped(gs[i].kids) and not is_error(gs[i].kids):
         let b = self.expand_block_call!(gs[i])?
         self.items!(b.kids, &into)?
         self.depth -= 1
@@ -644,6 +650,10 @@ struct Parser:
     at.p = 1
     if t.text == "fn":
       return Item(kind: self.fun!(gs, &at)?)
+    if is_error(gs[at.i].kids):
+      let d = self.struct_decl!(gs, &at, true)?
+      done(gs, at)?
+      return Item(kind: d)
     if not is_reserved(t.text) and is_macro_shaped(gs[at.i].kids):
       return Item(kind: whole(gs[at.i]))
     let it = Item(kind: match t.text:
@@ -652,7 +662,7 @@ struct Parser:
         var alias: Name | None = None
         alias_name(gs, &at, &alias)?
         ast.Import(pos: t.pos, path: path, alias: alias, c: false)
-      "struct" -> self.struct_decl!(gs, &at)?
+      "struct" -> self.struct_decl!(gs, &at, false)?
       "cap":
         let n = name(gs, &at)?
         let g = generics(gs, &at)?
@@ -688,14 +698,16 @@ struct Parser:
     done(gs, at)?
     it
 
-  fn struct_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.StructDecl | Error:
+  fn struct_decl(self: inout Self, gs: [Node], at: inout At, fails: Bool, out: cap Expansion) -> ast.StructDecl | Error:
     let n = name(gs, &at)?
     let g = generics(gs, &at)?
+    if fails and not more(at):
+      return ast.StructDecl(name: n, generics: g, members: [], fails: true)
     block(gs, &at)?
     let inner = gs[at.i].kids[at.p - 1].kids
     var ms: [ast.Field | Fun | ast.Attribute] = []
     self.members!(inner, &ms)?
-    ast.StructDecl(name: n, generics: g, members: ms)
+    ast.StructDecl(name: n, generics: g, members: ms, fails: fails)
   fn members(self: inout Self, gs: [Node], into: inout [ast.Field | Fun | ast.Attribute], out: cap Expansion) -> () | Error:
     for i in 0..gs.len():
       var q = at_group(gs, i)
@@ -763,6 +775,23 @@ struct Parser:
     if not eat(gs, &at, "="):
       return wrong(gs, at, "G002", "expected `=` and a value")
     ast.Let(changes: changes, name: n, ty: t, value: self.expr!(gs, &at, 0)?)
+  # The same, perhaps with `else(err): ...`
+  fn decl_else(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
+    var d = self.decl!(gs, &at, changes)?
+    let pos = here(gs, at)
+    if not eat(gs, &at, "else"):
+      return d
+    var why: Name | None = None
+    if is_kind(gs, at, reader.PARENS):
+      let inner = gs[at.i].kids[at.p].kids
+      if inner.len() != 1:
+        return wrong(gs, at, "G007", "write one name for what was left out: `else(err):`")
+      at.p += 1
+      var q = at_group(inner, 0)
+      why = name(inner, &q)?
+      done(inner, q)?
+    d.other = [ast.Else(pos: pos, name: why, body: self.body!(gs, &at)?)]
+    d
 
   # ---- types
 
@@ -774,16 +803,20 @@ struct Parser:
     t
 
   fn ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
-    let first = self.member_ty!(gs, &at)?
-    if not sees(gs, at, "|"):
-      return first
-    var ts = [first]
+    var ts: [Ty] = []
+    self.member_ty!(gs, &at, &ts)?
     while eat(gs, &at, "|"):
-      ts.push!(self.member_ty!(gs, &at)?)
-    Ty(kind: ast.Union(members: ts))
+      self.member_ty!(gs, &at, &ts)?
+    if ts.len() == 1 then ts[0] else Ty(kind: ast.Union(members: ts))
 
-  # A type that is not a union
-  fn member_ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+  # A type that is not a union, or `T?`
+  fn member_ty(self: inout Self, gs: [Node], at: inout At, into: inout [Ty], out: cap Expansion) -> () | Error:
+    into.push!(self.one_ty!(gs, &at)?)
+    let pos = here(gs, at)
+    if eat(gs, &at, "?"):
+      into.push!(Ty(kind: ast.Path(pos: pos, name: "None", args: [], mark: 0)))
+    ()
+  fn one_ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
     if not more(at):
       return wrong(gs, at, "G003", "expected a type")
     let t = gs[at.i].kids[at.p]
@@ -855,7 +888,7 @@ struct Parser:
       return Stmt(pos: t.pos, kind: whole(gs[at.i]))
     at.p = 1
     let s = Stmt(pos: t.pos, kind: match (if t.kind == reader.ID then t.text else ""):
-      "let" | "var" -> self.decl!(gs, &at, t.text == "var")?
+      "let" | "var" -> self.decl_else!(gs, &at, t.text == "var")?
       "return":
         let value: Expr | None = if more(at) then self.expr!(gs, &at, 0)? else None
         ast.Return(value: value)
@@ -977,7 +1010,10 @@ struct Parser:
     if l == have and (l == COMPARE or l == RANGE):
       return wrong(gs, at, "G010", "`" + o.text + "` cannot be chained; add parentheses")
     at.p += 1
-    let b = self.expr!(gs, &at, l + 1)?
+    if o.text == "is":
+      let ty = self.ty!(gs, &at)?
+      return self.binary!(gs, &at, lv, l, Expr(pos: o.pos, kind: ast.TypeTest(of: [a], ty: [ty])))
+    let b = self.expr!(gs, &at, if l == DEFAULT then l else l + 1)?
     self.binary!(gs, &at, lv, l, Expr(pos: o.pos, kind: ast.Bin(op: o.text, sides: [a, b])))
 
   fn prefix(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:

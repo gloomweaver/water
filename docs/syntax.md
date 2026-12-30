@@ -50,7 +50,7 @@ Comments therefore require a space or punctuation after `#` (`# like this`, `#!`
 * **Operators:** Fixed table, longest match (except `>` inside angle brackets; see 1.5):
 ```text
 <<=  >>=  ..=
-->   =>   ==   !=   <=   >=   <<   >>   ..   +=   -=   *=   /=   %=   &=   |=   ^=
+->   =>   ==   !=   <=   >=   <<   >>   ??   ..   +=   -=   *=   /=   %=   &=   |=   ^=
 +    -    *    /    %    =    <    >    !    &    |    ^    ~    .    ?    $    :    @
 
 ```
@@ -170,19 +170,19 @@ The core grammar operates on reader trees, not raw text. Notation: `'x'` is an a
 
 ```text
 and      arena    as       break    cap      comptime const    continue else
-false    fn       for      if       import   in       inout    let      macro
-match    not      or       quote    return   sink     struct   test     then
-true     type     var      while    with
+false    fn       for      if       import   in       inout    is       let
+macro    match    not      or       quote    return   sink     struct   test
+then     true     type     var      while    with
 
 ```
 
-Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words.
+Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`).
 
 ### 2.2 Items
 
 ```ebnf
 file      = {item}
-item      = import | cimport | fn | struct | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
+item      = import | cimport | fn | struct | error | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -190,6 +190,7 @@ generics  = '<' NAME {NAME} '>'
 param     = 'self' | NAME ':' [mode] type
 mode      = 'let' | 'inout' | 'sink'
 struct    = 'struct' NAME [generics] BLOCK(member)
+error     = 'error' NAME [generics] [BLOCK(member)]
 member    = NAME ':' type ['=' expr] | fn | attribute
 capdecl   = 'cap' NAME [generics] BLOCK(capsig)
 capbundle = 'cap' NAME '=' path {'+' path}
@@ -206,12 +207,14 @@ path      = NAME {'.' NAME}
 * Parameter modes follow the colon, matching `cap`: `cfg: inout Config`. `[choice]`
 * Bare `self` desugars to `self: Self`. Mutating or consuming receivers are written `self: inout Self` and `self: sink Self`.
 * A `test` with parameters is a property test; the runner generates arguments and shrinks failures. `[choice]`
+* An `error` is a struct that `?`, `??` and `else` treat as a failure (2.6). Without a `Block` it has no fields, and its name alone is its value: `return NotFound`.
 * An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
 ### 2.3 Types
 
 ```ebnf
-type      = type1 {'|' type1}
+type      = type0 {'|' type0}
+type0     = type1 ['?']
 type1     = path ['<' {typearg} '>'] | 'cap' path ['<' {typearg} '>']
           | '[' type ']' | '(' ')' | '(' type ')'
           | 'fn' '(' {[mode] type} ')' ['->' type]
@@ -220,12 +223,12 @@ typearg   = type | INT
 
 ```
 
-`A | B` is a union, `[T]` is a slice, and `()` is the unit type. A function type's return type consumes everything to its right: `fn() -> A | B` returns a union. A name followed by `( )` is a macro call that must expand to one type (section 2.8).
+`A | B` is a union, `[T]` is a slice, and `()` is the unit type. A function type's return type consumes everything to its right: `fn() -> A | B` returns a union. `T?` is short for `T | None`, where `None` is built in and has one value, also written `None`. The `?` belongs to the single type before it, so `fn() -> Int?` returns an `Int?`, and `A | B?` is `A | B | None`. A name followed by `( )` is a macro call that must expand to one type (section 2.8).
 
 ### 2.4 Statements
 
 ```ebnf
-stmt      = ('let' | 'var') NAME [':' type] '=' expr
+stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOCK(stmt)]
           | place assignop expr
           | 'return' [expr] | 'break' | 'continue'
           | 'while' expr BLOCK(stmt)
@@ -244,7 +247,7 @@ place     = NAME | place '.' NAME | place '[' expr ']'
 
 ### 2.5 Expressions
 
-Precedence from loosest (0) to tightest (13):
+Precedence from loosest (0) to tightest (14):
 
 | Level | Operators | Associativity / Fixity |
 | --- | --- | --- |
@@ -252,16 +255,17 @@ Precedence from loosest (0) to tightest (13):
 | 1 | `or` | left |
 | 2 | `and` | left |
 | 3 | `not` | prefix |
-| 4 | `==` `!=` `<` `<=` `>` `>=` | none (`G010`) |
+| 4 | `==` `!=` `<` `<=` `>` `>=` `is` | none (`G010`); a type follows `is` |
 | 5 | `..` `..=` | none (`G010`) |
-| 6 | `|` | left |
-| 7 | `^` | left |
-| 8 | `&` | left |
-| 9 | `<<` `>>` | left |
-| 10 | `+` `-` | left |
-| 11 | `*` `/` `%` | left |
-| 12 | `-` `~` `&` | prefix |
-| 13 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
+| 6 | `??` | right |
+| 7 | `|` | left |
+| 8 | `^` | left |
+| 9 | `&` | left |
+| 10 | `<<` `>>` | left |
+| 11 | `+` `-` | left |
+| 12 | `*` `/` `%` | left |
+| 13 | `-` `~` `&` | prefix |
+| 14 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
 
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
@@ -358,6 +362,56 @@ match instruction:
 * A macro with that name wins over a struct, as in types.
 
 The first `->` in an arm terminates the pattern, so a function type inside a pattern must be parenthesized.
+
+#### Optional Values and Errors
+
+`None` and the types declared with `error` are the *failures* of a union, in whatever order it lists its members. All other members are its *value*. If several are left, the value is their union.
+
+```water
+error NotFound
+error BadLine:
+  line: Int
+
+fn load(path: Str, fs: cap Fs) -> Config | NotFound | BadLine:
+  let text = read(path, fs) else:
+    return NotFound
+  let name = field(text, "name") ?? "unnamed"
+  let port = number(field(text, "port") ?? "80") else(err):
+    log("bad port: {err}")
+    return BadLine(line: err.line)
+  Config(name: name, port: port, limits: limits(text)?)
+
+```
+
+| Form | On a value | On a failure |
+| --- | --- | --- |
+| `x?` | the value | returns the failure from the function, whose result type must have room for it |
+| `a ?? b` | the value | `b`, which is evaluated only then |
+| `let x = a else:` | `x` is the value | runs the `Block` |
+| `let x = a else(err):` | `x` is the value | runs the `Block`, where `err` is the failure |
+
+* All four need a union with at least one failure and at least one value (`E100`).
+* **`??`** gives the value's type, and `b` must fit it. If `b` can fail as well, so can the result: `find(a) ?? find(b)` is optional, and `find(a) ?? find(b) ?? 0` is not. It binds looser than arithmetic and tighter than comparisons: `n ?? 0 > 3` is `(n ?? 0) > 3`, and `n ?? 1 + 2` is `n ?? (1 + 2)`. `[choice]`
+* **`else` of a `let`** stands in the same `Group` as the `let` or `var`. Its `Block` must not reach its end (`E127`): it ends with `return`, `break`, `continue`, or a call that never returns. The variable does not exist in it. The type can be left out; if it is written, it is the type of the variable, without the failures.
+* **`else(err)`:** `err` exists only in the `Block`. Its type is the union of all failures, or the single one there is. If that is only `None`, naming it is an error (`E127`).
+* A failure that was allocated in an arena is copied out when `?` returns it, and before the `Block` of an `else(err)` runs.
+* `x.value_or(b)`, `x.has_value()` and `x.expect(msg)` divide a union in the same way.
+
+`x is T` tests whether a union holds a `T`, which may itself be a union: `result is NotFound | BadLine`. A test that is always true (`E102`) or never true (`E100`) is an error. Where the answer is known, a variable has the type that was found:
+
+```water
+if size is Int and size > 0:
+  allocate(size)
+if name is None:
+  return
+else:
+  greet(name)
+
+```
+
+* This holds in the `Block`, in the `else`, and in the rest of an `and` or `or`, also with `not`. It applies to variables, not to fields or other expressions, and not to a variable that the code there changes.
+
+A union cannot tell equal types apart. If a type parameter makes two of its members the same, that is an error (`E126`): `fn first<T>(xs: [T]) -> T?` cannot be called with a `[Int?]`. `Some<T>`, a struct with one field `value`, keeps them apart: `Some<Int?>?`.
 
 ---
 
@@ -682,7 +736,7 @@ let ch = Chan.new<Int>(capacity: 8)
 * **Ownership:** `send` takes its value like a `sink` parameter, and drops it if the channel is closed. `recv` gives the value to the receiver. `try_send` leaves the variable with the caller, so that it can be sent again after `FullErr`. `[choice]`
 * **Shared handles:** Water's variables are otherwise independent of each other, but a `Chan<T>` is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no `&`.
 * **Memory:** The channel is freed with its last handle, together with the values nobody received. Two channels that hold each other are never freed.
-* **Element types:** `T` cannot be `ClosedErr` or `EmptyErr`, or a union with one of them, because the result of `recv` would be ambiguous. Such an error can be sent inside a struct. Capabilities and arenas cannot be sent.
+* **Element types:** `T` cannot be `ClosedErr` or `EmptyErr`, or a union with one of them, because the result of `recv` would be ambiguous. Such an error can be sent inside a struct, such as `Some<T>`. Capabilities and arenas cannot be sent.
 
 #### Waiting and Cancellation
 
@@ -775,6 +829,9 @@ Grammar test tree notation:
 | `(=> (x ...) (do e))` | Short function |
 | `(text "a" e ...)` | Text with values |
 | `(inst F T ...)` | Type application |
+| `(error NAME [(generics T ...)] member ...)` | Error type |
+| `(let x (: T) e (else [err] (do s ...)))` | Declaration with an `else` |
+| `(?? a b)`, `(is a T)` | Default value, type test |
 | `(union A B)`, `(slice T)`, `(cap P)`, `(fntype (T ...) R)` | Types |
 | `(neg a)`, `(list a ...)`, `(index a i)`, `(. a b)`, `(? a)` | Expressions |
 | `(arm pattern [(when e)] body)` | Match arm |
@@ -805,5 +862,7 @@ Grammar test tree notation:
 14. `{{` and `}}` are the escape for braces in all text, raw or not.
 15. A struct pattern binds fields by their names, and alternatives cannot bind.
 16. Of several attributes, the next one gets the first item that the one above returned.
+17. `error` types and `None` are failures wherever a union lists them, and nothing else is. `T?` is `T | None`, not a type of its own.
+18. `??` binds between ranges and `|`.
 
 **Not in the language:** tuples, multi-shot continuations, task cancellation, unbuffered channels, and non-ASCII identifiers.

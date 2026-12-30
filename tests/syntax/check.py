@@ -20,7 +20,7 @@ class N:
 
 # ---------------------------------------------------------------- reader
 
-OPS = ("<<= >>= ..= -> => == != <= >= << >> .. += -= *= /= %= &= |= ^= "
+OPS = ("<<= >>= ..= ?? -> => == != <= >= << >> .. += -= *= /= %= &= |= ^= "
        "+ - * / % = < > ! & | ^ ~ . ? $ : @").split()
 OPEN = {"(": "parens", "[": "brackets", "{": "braces"}
 CLOSE = {"parens": ")", "brackets": "]", "braces": "}", "angles": ">"}
@@ -285,16 +285,18 @@ def text_line(t, ind):
         start = p.kind == "str" and b.endswith("\n")
     return out.rstrip("\n") + "\n"
 def body(p, ind, raw):
-    if p.kind == "braces": return "{" + line(p.kids[0], ind) + ("\n" + " " * ind if ends_raw(p.kids[0]) else "") + "}"
+    if p.kind == "braces":
+        code = line(p.kids[0], ind)
+        return "{" + " " * code.startswith("{") + code + ("\n" + " " * ind if ends_raw(p.kids[0]) else "") + "}"
     return re.sub(r"\\(.)", lambda m: "\n" if m[1] == "n" else m[1], p.text[1:-1]) if raw else p.text[1:-1]
 
 # ---------------------------------------------------------------- core grammar
 
-RESERVED = set("""and arena as break cap comptime const continue else false fn for if import in inout let
+RESERVED = set("""and arena as break cap comptime const continue else false fn for if import in inout is let
 macro match not or quote return sink struct test then true type var while with""".split())
 MODES = {"let", "inout", "sink"}
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
-BIN = [["or"], ["and"], None, ["==", "!=", "<", "<=", ">", ">="], ["..", "..="], ["|"], ["^"],
+BIN = [["or"], ["and"], None, ["==", "!=", "<", "<=", ">", ">=", "is"], ["..", "..="], ["??"], ["|"], ["^"],
        ["&"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]
 
 def S(*xs): return "(" + " ".join(x for x in xs if x is not None) + ")"
@@ -374,9 +376,10 @@ class P:
         w = t.text
         if w == "import": self.p += 1; r = S("import", self.path(), *self.as_()); self.done(); return r
         if w == "fn": self.p += 1; return self.fn()
-        if w == "struct":
+        if w == "error" and self.kind("id", 1) and len(self.n) > 1: w = "error item"
+        if w in ("struct", "error item"):
             self.p += 1; nm = self.name(); g = self.generics()
-            r = S("struct", nm, g, self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).member() for i, x in enumerate(gs))))
+            r = S(w.split()[0], nm, g, None if w != "struct" and not self.peek() else self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).member() for i, x in enumerate(gs))))
             self.done(); return r
         if w == "cap":
             self.p += 1; nm = self.name(); g = self.generics()
@@ -429,9 +432,11 @@ class P:
 
     # types
     def type(self):
-        ts = [self.type1()]
-        while self.eat("|"): ts.append(self.type1())
+        ts = self.type0()
+        while self.eat("|"): ts += self.type0()
         return ts[0] if len(ts) == 1 else S("union", *ts)
+    def type0(self):
+        t = self.type1(); return [t, "None"] if self.eat("?") else [t]
     def type1(self):
         t = self.peek()
         if not t: self.fail("G003")
@@ -481,7 +486,15 @@ class P:
     def stmt(self):
         if self.macro_shaped(): return self.macrocall()
         t = self.peek(); w = t.text if t.kind == "id" else None
-        if w in ("let", "var"): self.p += 1; r = S(w, *self.decl())
+        if w in ("let", "var"):
+            self.p += 1; d = self.decl(); e = None
+            if self.eat("else"):
+                nm = None
+                if self.kind("parens"):
+                    if len(self.peek().kids) != 1: self.fail("G007")
+                    nm = self.sub(self.take().kids[0], P.name)
+                e = S("else", nm, self.body())
+            r = S(w, *d, e)
         elif w == "return": self.p += 1; r = S(w, self.expr() if self.peek() else None)
         elif w in ("break", "continue"): self.p += 1; r = S(w)
         elif w == "while": self.p += 1; r = S(w, self.header(), self.body())
@@ -528,7 +541,7 @@ class P:
         a, n = self.expr(lv + 1), 0
         while self.peek() and self.peek().kind in ("op", "id") and self.peek().text in BIN[lv]:
             if n and lv in (3, 4): self.fail("G010")
-            o = self.take().text; a = S(o, a, self.expr(lv + 1)); n += 1
+            o = self.take().text; a = S(o, a, self.type() if o == "is" else self.expr(lv if o == "??" else lv + 1)); n += 1
         return a
     def prefix(self):
         for o, d in (("-", "neg"), ("~", "~"), ("&", "&")):
@@ -721,7 +734,7 @@ def main():
     for _ in range(fuzz):
         s = list(rng.choice(sources))
         for _ in range(rng.randint(1, 4)):
-            k = rng.randint(0, len(s)); s[k:k + rng.randint(0, 2)] = rng.choice(["", " ", "\n", "\n  ", ":", ":\n", "(", ")", ",", "<", ">", "$", '"', "x", "1", "->", "if", "else", "=>", "!", "!:\n  ", "@", "{", "}", "then"])
+            k = rng.randint(0, len(s)); s[k:k + rng.randint(0, 2)] = rng.choice(["", " ", "\n", "\n  ", ":", ":\n", "(", ")", ",", "<", ">", "$", '"', "x", "1", "->", "if", "else", "?", "??", "is", "error", "=>", "!", "!:\n  ", "@", "{", "}", "then"])
         s = "".join(s)
         try:
             first = outcome(lambda x: read(x).dump(), s); outcome(parse, s)

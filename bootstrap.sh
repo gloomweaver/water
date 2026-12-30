@@ -1,37 +1,48 @@
 #!/bin/sh
 # Builds the Water compiler with itself, in steps, and tests the result:
-#   seed     the last version whose source the compiler in Rust can read, tagged in git. Rust builds the compiler in src/,
+#   seed-2   the last version whose source the compiler in Rust can read, tagged in git. Rust builds the compiler in src/,
 #            and that one builds the seed's compiler/.
-#   stage 1  compiler/ built by the seed
+#   seed-3   the last version whose source seed-2 can read. It knows optional types, `error`, `??`, `is` and `let ... else`.
+#   stage 1  compiler/ built by seed-3
 #   stage 2  compiler/ built by stage 1
 #   stage 3  compiler/ built by stage 2, which has to be the same file as stage 2
-# The result is target/bootstrap/water. The seed stays there too, so that it is built only once. `--no-test` leaves out the tests.
+# The result is target/bootstrap/water. The seeds stay there too, so that they are built only once. `--no-test` leaves out the tests.
 set -eu
 cd "$(dirname "$0")"
-tag=seed-2
 out=target/bootstrap
-seed="$out/$tag"
 mkdir -p "$out"
 
 cargo build --quiet --release --workspace
 cp target/release/water-cranelift "$out/"
 export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
-if [ ! -x "$seed" ]; then
-  echo "seed"
-  from="$out/from"
-  rm -rf "$from"
-  mkdir "$from"
-  git archive "$tag" | tar -xf - -C "$from"
-  (
-    cd "$from"
-    CARGO_TARGET_DIR=target cargo build --quiet --release
-    target/release/water run compiler/embed.water
-    target/release/water build --release compiler/main.water -o seed
-  )
-  mv "$from/seed" "$seed"
-  rm -rf "$from"
-fi
+# Builds the compiler of a tag with the one before it, or with the one in Rust.
+seed() { # tag, compiler or nothing
+  if [ ! -x "$out/$1" ]; then
+    echo "$1"
+    from="$out/from"
+    rm -rf "$from"
+    mkdir "$from"
+    git archive "$1" | tar -xf - -C "$from"
+    (
+      if [ -n "$2" ]; then
+        by="$PWD/$2"
+        cd "$from"
+      else
+        cd "$from"
+        CARGO_TARGET_DIR=target cargo build --quiet --release
+        by="$PWD/target/release/water"
+      fi
+      "$by" run compiler/embed.water
+      "$by" build --release compiler/main.water -o seed
+    )
+    mv "$from/seed" "$out/$1"
+    rm -rf "$from"
+  fi
+}
+seed seed-2 ""
+seed seed-3 "$out/seed-2"
+seed="$out/seed-3"
 
 build() { # number, compiler
   echo "stage $1"
