@@ -35,7 +35,7 @@ exports.run = async () => {
       const files = await run(lens.command.command, ...lens.command.arguments)
       const own = () => files.get(hot.fsPath).toSorted((a, b) => b.own - a.own)[0].line
       const line = own()
-      assert([4, 5].includes(line), `line ${line}`)
+      assert([4, 5].includes(line), JSON.stringify(files.get(hot.fsPath)))
       const call = files.get(hot.fsPath).find(l => l.line === 9)
       assert(call.all > call.own * 5, JSON.stringify(call))
       await e.edit(b => b.insert(new vscode.Position(2, 0), '\n\n'))
