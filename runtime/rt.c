@@ -838,7 +838,7 @@ typedef struct Runner {
   Task *first, *last; _Atomic int64_t count; pthread_mutex_t lock;  // the others that are ready
   void *sp; Task *now; pthread_mutex_t *unlock; Task *dead;  // what to do after the switch away from a task
   _Atomic int64_t turn; int64_t seen; _Atomic int stuck;  // for the watcher
-  pthread_cond_t wake; struct Runner *asleep; int woken; uint32_t dice;
+  pthread_cond_t wake; struct Runner *asleep; int woken, number; uint32_t dice;
   struct Pool *pool;  // of a thread that asks a scheduler written in Water
 #ifdef FIBER_ASAN
   void *fake; const void *bottom; size_t size;
@@ -1002,7 +1002,7 @@ static Task *pop(Runner *w) {
 }
 // Takes half of what is there. A single task stays, because its worker is about to run it.
 static Task *steal(Runner *from, Runner *to) {
-  if (!from->count) return 0;
+  if (!from->count || (from->count == 1 && from != &outside && !from->stuck)) return 0;
   Task *t = 0, *rest = 0, *end = 0; int64_t n = 0;
   pthread_mutex_lock(&from->lock);
   if (from->count > 1 || (from->count && (from == &outside || from->stuck))) {
@@ -1045,7 +1045,7 @@ static Runner *runner_alloc(void) { void *p; if (posix_memalign(&p, 128, sizeof(
 static void runner_new(void) {  // under `idle_lock`
   int n = runner_count; if (n == MAX_RUNNERS) return;
   Runner *w = runner_alloc();
-  pthread_mutex_init(&w->lock, 0); pthread_cond_init(&w->wake, 0); w->dice = n * 7919 + 1;
+  pthread_mutex_init(&w->lock, 0); pthread_cond_init(&w->wake, 0); w->number = n; w->dice = n * 7919 + 1;
   runners[n] = w; runner_count = n + 1; active++;
   pthread_attr_t a; pthread_t th; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 1 << 18);
   int e = pthread_create(&th, &a, runner_main, w); pthread_attr_destroy(&a);
@@ -1141,50 +1141,66 @@ static void line_wake_all(Line *l) { while (l->first) line_wake(l); }
 // ---- time limits
 
 enum { T_OFF, T_SET, T_FIRING };
-typedef struct Timer { int64_t at, place; pthread_mutex_t *lock; Line *line; Wait *wait; _Atomic int state; int up; } Timer;
-static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER; static Timer **timers; static int64_t timer_count, timer_room;
-static _Atomic int64_t timer_next = INT64_MAX;
-static void timer_put(Timer *t, int64_t i) { timers[i] = t; t->place = i; }
-static void timer_move(int64_t i) {
-  Timer *t = timers[i];
-  while (i && timers[(i - 1) / 2]->at > t->at) { timer_put(timers[(i - 1) / 2], i); i = (i - 1) / 2; }
-  for (int64_t k; (k = 2 * i + 1) < timer_count; i = k) {
-    if (k + 1 < timer_count && timers[k + 1]->at < timers[k]->at) k++;
-    if (timers[k]->at >= t->at) break;
-    timer_put(timers[k], i);
-  }
-  timer_put(t, i);
+typedef struct Timer { struct Heap *in; int64_t at, place; pthread_mutex_t *lock; Line *line; Wait *wait; _Atomic int state; int up; } Timer;
+// There are 16 heaps, each with a lock of its own, so that tasks that wait at the same time do not wait for each other here.
+static struct Heap { _Alignas(128) pthread_mutex_t lock; Timer **all; int64_t count, room; _Atomic int64_t next; } heaps[16] = {
+#define H {PTHREAD_MUTEX_INITIALIZER, 0, 0, 0, INT64_MAX}
+  H, H, H, H, H, H, H, H, H, H, H, H, H, H, H, H
+#undef H
+};
+// No timer ends before this. Everybody reads it all the time, and it rarely changes.
+static _Alignas(128) _Atomic int64_t no_timer = INT64_MAX;
+static void timer_from(int64_t at) { int64_t k = no_timer; while (at < k && !atomic_compare_exchange_weak(&no_timer, &k, at)) {} }
+static int64_t timer_next(void) {
+  int64_t at = INT64_MAX;
+  for (int i = 0; i < 16; i++) { int64_t k = heaps[i].next; if (k < at) at = k; }
+  return at;
 }
-static void timer_take(Timer *t) {
-  int64_t i = t->place; Timer *last = timers[--timer_count];
-  if (last != t) { timer_put(last, i); timer_move(i); }
-  timer_next = timer_count ? timers[0]->at : INT64_MAX;
+static void timer_put(struct Heap *h, Timer *t, int64_t i) { h->all[i] = t; t->place = i; }
+static void timer_move(struct Heap *h, int64_t i) {
+  Timer **all = h->all, *t = all[i];
+  while (i && all[(i - 1) / 2]->at > t->at) { timer_put(h, all[(i - 1) / 2], i); i = (i - 1) / 2; }
+  for (int64_t k; (k = 2 * i + 1) < h->count; i = k) {
+    if (k + 1 < h->count && all[k + 1]->at < all[k]->at) k++;
+    if (all[k]->at >= t->at) break;
+    timer_put(h, all[k], i);
+  }
+  timer_put(h, t, i);
+}
+static void timer_first(struct Heap *h) { int64_t at = h->count ? h->all[0]->at : INT64_MAX; if (h->next != at) h->next = at; }
+static void timer_take(struct Heap *h, Timer *t) {
+  int64_t i = t->place; Timer *last = h->all[--h->count];
+  if (last != t) { timer_put(h, last, i); timer_move(h, i); }
+  timer_first(h);
 }
 static void timer_set(Timer *t) {
-  pthread_mutex_lock(&timer_lock);
-  if (timer_count == timer_room) { timer_room = timer_room ? 2 * timer_room : 64; timers = realloc(timers, timer_room * sizeof *timers); if (!timers) die_oom(); }
-  t->state = T_SET; timer_put(t, timer_count++); timer_move(timer_count - 1); timer_next = timers[0]->at;
-  pthread_mutex_unlock(&timer_lock);
+  Runner *w = runner(); struct Heap *h = t->in = &heaps[w ? w->number & 15 : 0];
+  pthread_mutex_lock(&h->lock);
+  if (h->count == h->room) { h->room = h->room ? 2 * h->room : 64; h->all = realloc(h->all, h->room * sizeof *h->all); if (!h->all) die_oom(); }
+  t->state = T_SET; timer_put(h, t, h->count++); timer_move(h, h->count - 1); timer_first(h);
+  pthread_mutex_unlock(&h->lock); timer_from(t->at);
   if (t->at < poll_until) { pthread_mutex_lock(&idle_lock); if (polling && t->at < poll_until) poller_kick(); pthread_mutex_unlock(&idle_lock); }
 }
 // After this nobody touches `t` any more.
 static void timer_end(Timer *t) {
-  if (t->state == T_SET) { pthread_mutex_lock(&timer_lock); if (t->state == T_SET) { timer_take(t); t->state = T_OFF; } pthread_mutex_unlock(&timer_lock); }
+  struct Heap *h = t->in;
+  if (t->state == T_SET) { pthread_mutex_lock(&h->lock); if (t->state == T_SET) { timer_take(h, t); t->state = T_OFF; } pthread_mutex_unlock(&h->lock); }
   while (t->state != T_OFF) sched_yield();
 }
 static void timers_run(void) {
-  if (timer_next == INT64_MAX) return;
-  int64_t now = rt_clock_mono();
-  while (timer_next <= now) {
-    pthread_mutex_lock(&timer_lock);
-    Timer *t = timer_count && timers[0]->at <= now ? timers[0] : 0;
-    if (t) { timer_take(t); t->state = T_FIRING; }
-    pthread_mutex_unlock(&timer_lock);
-    if (!t) return;
+  if (no_timer == INT64_MAX) return;
+  int64_t now = rt_clock_mono(); if (no_timer > now) return;
+  for (struct Heap *h = heaps; h < heaps + 16; h++) while (h->next <= now) {
+    pthread_mutex_lock(&h->lock);
+    Timer *t = h->count && h->all[0]->at <= now ? h->all[0] : 0;
+    if (t) { timer_take(h, t); t->state = T_FIRING; }
+    pthread_mutex_unlock(&h->lock);
+    if (!t) break;
     pthread_mutex_t *m = t->lock; pthread_mutex_lock(m);
     if (t->wait->queued) { t->up = 1; line_take(t->line, t->wait); ready(t->wait->task); }
     pthread_mutex_unlock(m); t->state = T_OFF;
   }
+  no_timer = INT64_MAX; timer_from(timer_next());  // a timer that comes in between is seen by one of the two
 }
 // Like `line_wait` for a task, but not longer than until `end`. Returns 0 when the time is up.
 static int line_wait_until(Task *me, Line *l, pthread_mutex_t *m, int64_t end) {
@@ -1294,7 +1310,7 @@ static void rest(Runner *w) {
   resting++; active--;
   if (any_ready() && active < cores) { resting--; active++; pthread_mutex_unlock(&idle_lock); return; }
   if (!polling) {
-    polling = 1; int64_t until = timer_next; poll_until = until; if (timer_next < until) until = timer_next;  // a timer that came between is seen here or sees `poll_until`
+    polling = 1; int64_t until = timer_next(), k; poll_until = until; if ((k = timer_next()) < until) until = k;  // a timer that came between is seen here or sees `poll_until`
     pthread_mutex_unlock(&idle_lock);
     int64_t now = until == INT64_MAX ? 0 : rt_clock_mono();
     poller_look(until == INT64_MAX ? -1 : until > now ? until - now : 0);
