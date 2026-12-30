@@ -1,0 +1,91 @@
+# The numbers behind the pictures, for the processor and with `@shader` for the GPU
+import shader
+
+# How much of a color is grain, from 0 for none to 1 for nothing but dots
+@shader
+const GRAIN = 0.06
+
+fn floor(v: F64) -> F64:
+  let whole = F64(Int(v))
+  if whole > v then whole - 1.0 else whole
+
+fn abs(v: F64) -> F64:
+  if v < 0.0 then 0.0 - v else v
+
+@shader
+fn hold(v: F64, low: F64, high: F64) -> F64:
+  if v < low then low else if v > high then high else v
+
+fn mix(a: F64, b: F64, t: F64) -> F64:
+  a + (b - a) * t
+
+@shader
+fn smooth(from: F64, to: F64, v: F64) -> F64:
+  let k = hold((v - from) / (to - from), 0.0, 1.0)
+  k * k * (3.0 - 2.0 * k)
+
+fn sqrt(v: F64) -> F64:
+  return 0.0 if v <= 0.0
+  let big = v * 1048576.0
+  var root = F64(1 << (64 - Int(big).leading_zeros()) / 2)
+  for _ in 0..4:
+    root = (root + big / root) * 0.5
+  root / 1024.0
+
+# e to the power of -v
+@shader
+fn fade(v: F64) -> F64:
+  return 0.0 if v > 40.0
+  var k = 1.0 / (1.0 + v / 256.0)
+  for _ in 0..8:
+    k *= k
+  k
+
+# Close to a sine
+@shader
+fn wave(a: F64) -> F64:
+  let t = a * 0.15915494 + 0.5
+  let p = t - floor(t) - 0.5
+  let y = p * (8.0 - 16.0 * abs(p))
+  y * (0.775 + 0.225 * abs(y))
+
+# What is left of v after whole steps of `size`
+@shader
+fn wrap(v: F64, size: F64) -> F64:
+  v - size * floor(v / size)
+
+fn hash(x: Int, y: Int) -> F64:
+  let n = x * 374761393 + y * 668265263
+  let m = (n ^ n >> 13) * 1274126177
+  F64((m ^ m >> 16) & 65535) / 65536.0
+
+fn many<T>(count: Int, value: T) -> [T]:
+  var list = []
+  for _ in 0..count:
+    list.push!(value)
+  list
+
+# How high a ball is, from its middle to its edge. The compiler fills this table
+const STEPS = 256
+const ROUND = comptime(profile())
+
+fn profile() -> [F64]:
+  var list = []
+  for i in 0..STEPS + 1:
+    let v = F64(i) / F64(STEPS)
+    list.push!(sqrt(1.0 - v * v))
+  list
+
+fn round(v: F64) -> F64:
+  let a = abs(v)
+  if a >= 1.0 then 0.0 else ROUND[Int(a * F64(STEPS))]
+
+# How far a point is outside of a rectangle with round corners
+@shader
+fn box(x: F64, y: F64, cx: F64, cy: F64, a: F64, b: F64, r: F64) -> F64:
+  let u = abs(x - cx) - a + r
+  let v = abs(y - cy) - b + r
+  let p = max(u, 0.0)
+  let q = max(v, 0.0)
+  # Only at a corner is this more than a sum
+  (if p > 0.0 and q > 0.0 then sqrt(p * p + q * q) else p + q) + min(max(u, v), 0.0) - r

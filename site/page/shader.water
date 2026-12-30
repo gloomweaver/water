@@ -1,0 +1,442 @@
+# `@shader` before a function makes the same function for the GPU, too. The first half reads and checks it and gives a tree that no
+# language knows about (`Reader`). The second half writes the tree as GLSL (`Writer`); another language would get a writer of its own.
+#
+# The Water function stays, for computers without WebGL, so the compiler checks all names and types. A `let` without a type is taken
+# for what its value looks like, or else for an F64. The function that stays has that type written down, so a wrong guess is an error.
+#
+# On the GPU an F64 has 32 bits and an Int 32. `Color` and `Table` are the only other types.
+
+struct Color:
+  # Already multiplied by a, the part of what is behind it that cannot be seen
+  r: F64
+  g: F64
+  b: F64
+  a: F64
+
+# Four numbers for each place, a texture on the GPU
+struct Table:
+  wide: Int
+  cells: [F32]
+
+  fn at(self, i: Int, j: Int) -> Color:
+    let o = (j * self.wide + i) * 4
+    Color(r: F64(self.cells[o]), g: F64(self.cells[o + 1]), b: F64(self.cells[o + 2]), a: F64(self.cells[o + 3]))
+
+# Each language has its own type, so that nothing can get the text of another one. The parts are functions, in the order they need
+struct Glsl:
+  parts: [Str]
+
+  fn text(self) -> Str:
+    self.parts.join("\n")
+
+fn glsl(part: Str, needs: [Glsl]) -> Glsl:
+  var parts: [Str] = []
+  for need in needs:
+    for p in need.parts:
+      if not parts.contains(p):
+        parts.push!(p)
+  parts.push!(part)
+  Glsl(parts: parts)
+
+# ---- the tree
+
+struct Node:
+  # number, flag, name, constant, infix, not, minus, choice, call, own (a call of a function of the language), cast, color, part, cell;
+  # and for statements let, set, if, for, return, block
+  sort: Str
+  text: Str
+  # F64, Int, Bool, Color, Table or, if it cannot be known here, ?
+  kind: Str
+  of: [Node]
+
+struct Known:
+  kind: Str
+  # A name for each variable, because a second `let` with the same one is a new variable
+  name: Str
+
+struct Reader:
+  known: Map<Str, Known>
+  count: Int
+  # The functions and constants that it uses
+  needs: [Ast]
+
+const TYPES = " F64 Int Bool Color Table "
+# What every language for the GPU has, and what comes out
+const OWN = " sqrt abs floor min max mix "
+const LEVELS = [" or ", " and ", " < <= > >= == != ", " + - ", " * / % "]
+
+fn said(tree: Ast) -> Str:
+  if tree.len() == 0 and " ident number operator ".contains(" {tree.kind()} ") then tree.text() else ""
+
+fn upper(text: Str) -> Str:
+  var out: [U8] = []
+  for i in 0..text.len():
+    let c = text[i]
+    out.push!(if c >= 97 and c <= 122 then c - 32 else c)
+  out.text()
+
+fn has(words: Str, word: Str) -> Bool:
+  word != "" and words.contains(" {word} ")
+
+# The nodes of a line, without the block at its end
+fn parts(line: Ast) -> [Ast]:
+  var list = []
+  for i in 0..line.len():
+    list.push!(line.at(i))
+  list
+
+# `if a then b else c`, or an infix expression
+fn value(r: inout Reader, line: [Ast], at: inout Int) -> Node:
+  if at < line.len() and said(line[at]) == "if":
+    at += 1
+    let test = value(&r, line, &at)
+    word(line, &at, "then")
+    let yes = value(&r, line, &at)
+    word(line, &at, "else")
+    let no = value(&r, line, &at)
+    let kind = if yes.kind == "?" then no.kind else yes.kind
+    return Node(sort: "choice", text: "", kind: kind, of: [test, yes, no])
+  infix(&r, line, &at, 0)
+
+fn word(line: [Ast], at: inout Int, want: Str):
+  if at >= line.len():
+    Ast.error(line[line.len() - 1], "`{want}` is missing after this")
+  if said(line[at]) != want:
+    Ast.error(line[at], "expected `{want}` here")
+  at += 1
+
+fn infix(r: inout Reader, line: [Ast], at: inout Int, level: Int) -> Node:
+  if level == LEVELS.len():
+    return single(&r, line, &at)
+  if level == 2 and at < line.len() and said(line[at]) == "not":
+    at += 1
+    return Node(sort: "not", text: "", kind: "Bool", of: [infix(&r, line, &at, level)])
+  var left = infix(&r, line, &at, level + 1)
+  while at < line.len() and has(LEVELS[level], said(line[at])):
+    let op = said(line[at])
+    at += 1
+    let right = infix(&r, line, &at, level + 1)
+    let kind = if level < 3 then "Bool" else if left.kind == "?" then right.kind else left.kind
+    left = Node(sort: "infix", text: op, kind: kind, of: [left, right])
+  left
+
+fn single(r: inout Reader, line: [Ast], at: inout Int) -> Node:
+  if at >= line.len():
+    Ast.error(line[line.len() - 1], "a value is missing after this")
+  let tree = line[at]
+  let text = said(tree)
+  at += 1
+  if text == "-":
+    let of = single(&r, line, &at)
+    return Node(sort: "minus", text: "", kind: of.kind, of: [of])
+  if tree.kind() == "number":
+    let real = text.contains(".")
+    return Node(sort: "number", text: text.replace("_", ""), kind: if real then "F64" else "Int", of: [])
+  if text == "true" or text == "false":
+    return Node(sort: "flag", text: text, kind: "Bool", of: [])
+  if tree.kind() == "parens" or tree.kind() == "group":
+    let inner = if tree.kind() == "parens" then parts(tree.at(0)) else parts(tree)
+    return whole(&r, inner)
+  if tree.kind() != "ident":
+    Ast.error(tree, "the GPU has nothing for this")
+  var node = Node(sort: "name", text: "", kind: "?", of: [])
+  if r.known.has(text):
+    let it = r.known[text]
+    node = Node(sort: "name", text: it.name, kind: it.kind, of: [])
+  else if at < line.len() and line[at].kind() == "parens":
+    node = called(&r, tree, line[at], tree)
+    at += 1
+  else if at + 1 < line.len() and said(line[at]) == ".":
+    # Something from another module
+    let name = line[at + 1]
+    let full = Ast.group([tree, line[at], name])
+    at += 2
+    if at < line.len() and line[at].kind() == "parens":
+      node = called(&r, name, line[at], full)
+      at += 1
+    else:
+      node = constant(&r, name, full)
+  else:
+    node = constant(&r, tree, tree)
+  while at + 1 < line.len() and said(line[at]) == ".":
+    let part = line[at + 1]
+    let name = said(part)
+    at += 2
+    if node.kind == "Color" and has(" r g b a ", name):
+      node = Node(sort: "part", text: name, kind: "F64", of: [node])
+    else if node.kind == "Table" and name == "at" and at < line.len() and line[at].kind() == "parens":
+      let args = arguments(&r, line[at])
+      at += 1
+      node = Node(sort: "cell", text: "", kind: "Color", of: [node, args[0], args[1]])
+    else:
+      Ast.error(part, "on the GPU there are only `r`, `g`, `b` and `a` of a `Color`, and `at` of a `Table`")
+  node
+
+# A value that takes the whole line
+fn whole(r: inout Reader, line: [Ast]) -> Node:
+  var at = 0
+  let node = value(&r, line, &at)
+  if at < line.len():
+    Ast.error(line[at], "the GPU has nothing for this")
+  node
+
+fn arguments(r: inout Reader, args: Ast) -> [Node]:
+  var list = []
+  for arg in args.groups():
+    list.push!(whole(&r, parts(arg)))
+  list
+
+fn constant(r: inout Reader, name: Ast, full: Ast) -> Node:
+  let text = name.text()
+  if text != upper(text):
+    Ast.error(name, "`{text}` is no variable here")
+  r.needs.push!(full)
+  Node(sort: "constant", text: text, kind: "?", of: [])
+
+fn called(r: inout Reader, name: Ast, args: Ast, full: Ast) -> Node:
+  let text = name.text()
+  if text == "Color":
+    var of = []
+    let groups = args.groups()
+    for i in 0..groups.len():
+      let label = "rgba"[i..i + 1]
+      if groups[i].len() < 3 or said(groups[i].at(0)) != label:
+        Ast.error(groups[i], "a `Color` has `r`, `g`, `b` and `a`, and here they have to be in this order")
+      let all = parts(groups[i])
+      of.push!(whole(&r, all[2..all.len()]))
+    return Node(sort: "color", text: "", kind: "Color", of: of)
+  let of = arguments(&r, args)
+  if text == "Int" or text == "F64":
+    return Node(sort: "cast", text: text, kind: text, of: of)
+  if has(OWN, text):
+    return Node(sort: "own", text: text, kind: of[0].kind, of: of)
+  r.needs.push!(full)
+  Node(sort: "call", text: text, kind: "?", of: of)
+
+# ---- statements
+
+struct Read:
+  node: Node
+  # The same as Water, with the types
+  tree: Ast
+
+fn headed(head: [Ast], body: Ast) -> Ast:
+  let lines = body.groups()
+  quote:
+    $..head:
+      $..lines
+
+fn add(r: inout Reader, name: Str, kind: Str) -> Str:
+  r.count += 1
+  # Two underscores in a row belong to the language
+  let plain = "v" + name.replace("_", "")
+  let new = "{plain}_{r.count}"
+  r.known.set!(name, Known(kind: kind, name: new))
+  new
+
+# The name of a type, which may come from a module
+fn type_of(names: [Ast]) -> Str:
+  let last = names[names.len() - 1]
+  if not has(TYPES, said(last)):
+    Ast.error(last, "the GPU gets `F64`, `Int`, `Bool`, `Color` and `Table`, nothing else")
+  said(last)
+
+# Whether a line is `if a then b else c`
+fn chooses(line: Ast) -> Bool:
+  for tree in parts(line):
+    return true if said(tree) == "then"
+  false
+
+# `last` says whether the value of the last line is the result
+fn block(r: inout Reader, body: Ast, last: Bool) -> Read:
+  let before = r.known
+  let lines = body.groups()
+  var nodes = []
+  var trees = []
+  var i = 0
+  while i < lines.len():
+    let line = lines[i]
+    let first = said(line.at(0))
+    if first == "if" and not chooses(line):
+      # With the lines that begin with `else`
+      var arms = [line]
+      while i + 1 < lines.len() and said(lines[i + 1].at(0)) == "else":
+        i += 1
+        arms.push!(lines[i])
+      let read = branches(&r, arms, 0, last and i == lines.len() - 1)
+      nodes.push!(read.node)
+      for group in read.tree.groups():
+        trees.push!(group)
+    else:
+      let read = statement(&r, line, last and i == lines.len() - 1)
+      nodes.push!(read.node)
+      trees.push!(read.tree)
+    i += 1
+  r.known = before
+  Read(node: Node(sort: "block", text: "", kind: "", of: nodes), tree: Ast.block(trees))
+
+# `if` with a block, and what follows it
+fn branches(r: inout Reader, arms: [Ast], at: Int, last: Bool) -> Read:
+  let line = parts(arms[at])
+  let skip = if at > 0 then 1 else 0
+  let plain = line.len() == skip + 1
+  let body = block(&r, line[line.len() - 1], last)
+  var trees = [headed(line[0..line.len() - 1], body.tree)]
+  if plain:
+    return Read(node: body.node, tree: Ast.block(trees))
+  var of = [whole(&r, line[skip + 1..line.len() - 1]), body.node]
+  if at + 1 < arms.len():
+    let rest = branches(&r, arms, at + 1, last)
+    of.push!(rest.node)
+    for group in rest.tree.groups():
+      trees.push!(group)
+  Read(node: Node(sort: "if", text: "", kind: "", of: of), tree: Ast.block(trees))
+
+fn statement(r: inout Reader, group: Ast, last: Bool) -> Read:
+  let line = parts(group)
+  let first = said(line[0])
+  if first == "let" or first == "var":
+    let name = line[1]
+    let written = said(line[2]) == ":"
+    var from = 3
+    while said(line[from - 1]) != "=":
+      from += 1
+    let of = whole(&r, line[from..line.len()])
+    let kind = if written then type_of(line[3..from - 1]) else if of.kind == "?" then "F64" else of.kind
+    let new = add(&r, name.text(), kind)
+    var tree = group
+    if not written and kind != "Color":
+      let type_name = Ast.ident(kind, ctx: call_site)
+      let rest = line[3..line.len()]
+      tree = quote:
+        $(line[0]) $name: $type_name = $..rest
+    return Read(node: Node(sort: "let", text: new, kind: kind, of: [of]), tree: tree)
+  if first == "for":
+    # for i in a..b:
+    let head = line[3..line.len() - 1]
+    var at = 0
+    let from = infix(&r, head, &at, 3)
+    word(head, &at, "..")
+    let to = infix(&r, head, &at, 3)
+    if at < head.len():
+      Ast.error(head[at], "a loop for the GPU goes over a range of numbers")
+    let before = r.known
+    let new = add(&r, line[1].text(), "Int")
+    let body = block(&r, line[line.len() - 1], false)
+    r.known = before
+    let tree = headed(line[0..line.len() - 1], body.tree)
+    return Read(node: Node(sort: "for", text: new, kind: "", of: [from, to, body.node]), tree: tree)
+  if first == "return":
+    var at = 1
+    var node = value(&r, line, &at)
+    node = Node(sort: "return", text: "", kind: node.kind, of: [node])
+    if at < line.len() and said(line[at]) == "if":
+      let test = whole(&r, line[at + 1..line.len()])
+      node = Node(sort: "if", text: "", kind: "", of: [test, node])
+    else if at < line.len():
+      Ast.error(line[at], "the GPU has nothing for this")
+    return Read(node: node, tree: group)
+  if line.len() > 2 and has(" = += -= *= /= ", said(line[1])):
+    let name = line[0].text()
+    if not r.known.has(name):
+      Ast.error(line[0], "`{name}` is no variable here")
+    let of = whole(&r, line[2..line.len()])
+    return Read(node: Node(sort: "set", text: said(line[1]), kind: r.known[name].name, of: [of]), tree: group)
+  if not last:
+    Ast.error(group, "this does nothing on the GPU")
+  let of = whole(&r, line)
+  Read(node: Node(sort: "return", text: "", kind: of.kind, of: [of]), tree: group)
+
+# ---- GLSL
+
+fn glsl_type(kind: Str) -> Str:
+  match kind:
+    "Int" -> "int"
+    "Bool" -> "bool"
+    "Color" -> "vec4"
+    "Table" -> "sampler2D"
+    _ -> "float"
+
+fn all(of: [Node]) -> Str:
+  var list = []
+  for node in of:
+    list.push!(write(node))
+  list.join(", ")
+
+fn write(n: Node) -> Str:
+  match n.sort:
+    "number" | "flag" | "name" -> n.text
+    "constant" -> "W_" + n.text
+    "infix" -> "(" + write(n.of[0]) + " " + (if n.text == "and" then "&&" else if n.text == "or" then "||" else n.text) + " " + write(n.of[1]) + ")"
+    "not" -> "!(" + write(n.of[0]) + ")"
+    "minus" -> "(-" + write(n.of[0]) + ")"
+    "choice" -> "(" + write(n.of[0]) + " ? " + write(n.of[1]) + " : " + write(n.of[2]) + ")"
+    "own" -> n.text + "(" + all(n.of) + ")"
+    "call" -> "w_" + n.text + "(" + all(n.of) + ")"
+    "cast" -> glsl_type(n.text) + "(" + all(n.of) + ")"
+    "color" -> "vec4(" + all(n.of) + ")"
+    "part" -> write(n.of[0]) + "." + n.text
+    "cell" -> "texelFetch(" + write(n.of[0]) + ", ivec2(" + all(n.of[1..3]) + "), 0)"
+    "let" -> glsl_type(n.kind) + " " + n.text + " = " + write(n.of[0]) + ";"
+    "set" -> n.kind + " " + n.text + " " + write(n.of[0]) + ";"
+    "return" -> "return " + write(n.of[0]) + ";"
+    "if" -> "if (" + write(n.of[0]) + ") " + braces(n.of[1]) + (if n.of.len() > 2 then " else " + braces(n.of[2]) else "")
+    "for" -> "for (int " + n.text + " = " + write(n.of[0]) + "; " + n.text + " < " + write(n.of[1]) + "; " + n.text + "++) " + braces(n.of[2])
+    _ -> braces(n)
+
+fn braces(n: Node) -> Str:
+  var lines = []
+  for node in (if n.sort == "block" then n.of else [n]):
+    lines.push!(write(node))
+  "{{ " + lines.join(" ") + " }}"
+
+# ---- the macro
+
+macro shader(item):
+  let line = parts(item)
+  let name = line[1]
+  let text = name.text()
+  let made = Ast.ident(upper(text) + "_GLSL", ctx: call_site)
+  if said(line[0]) == "const":
+    var r = Reader(known: Map(), count: 0, needs: [])
+    let of = whole(&r, line[3..line.len()])
+    let part = "const " + glsl_type(of.kind) + " W_" + text + " = " + write(of) + ";"
+    return quote:
+      $item
+      const $made = glsl($part, [])
+  if said(line[0]) != "fn":
+    Ast.error(item, "`@shader` stands before a function or a constant")
+  var r = Reader(known: Map(), count: 0, needs: [])
+  var takes = []
+  for p in line[2].groups():
+    let kind = type_of(parts(p)[2..p.len()])
+    takes.push!(glsl_type(kind) + " " + add(&r, p.at(0).text(), kind))
+  if line.len() < 6:
+    Ast.error(item, "a function for the GPU needs a result")
+  let end = line.len() - 1
+  let gives = type_of(line[4..end])
+  let body = block(&r, line[end], true)
+  let part = glsl_type(gives) + " w_" + text + "(" + takes.join(", ") + ") " + braces(body.node)
+  # Of each function and constant that it uses
+  var needs = []
+  var seen = " "
+  for need in r.needs:
+    let nodes = parts(need)
+    let last = if nodes.len() == 0 then need else nodes[nodes.len() - 1]
+    let word = last.text()
+    if not has(seen, word) and word != text:
+      seen += word + " "
+      let id = Ast.ident(upper(word) + "_GLSL", ctx: call_site)
+      if nodes.len() < 2:
+        needs.push!(quote:
+          $id
+        )
+      else:
+        let from = nodes[0]
+        needs.push!(quote:
+          $from.$id
+        )
+  let same = headed(line[0..end], body.tree)
+  quote:
+    $same
+    const $made = comptime(glsl($part, [$..needs]))

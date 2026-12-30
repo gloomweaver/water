@@ -1,117 +1,30 @@
 # How everything on the page is drawn, so that all pictures look alike:
 #
-# - one light, from above on the left, with the same reflections (`light`)
-# - smooth shading, with a faint grain where it gets dark: `GRAIN` says how much, and each grain stays at its place
+# - one light, from above on the left, with the same reflections (`water`)
+# - smooth shading, with a faint grain where it gets dark: `maths.GRAIN` says how much, and each grain stays at its place
 # - two materials, water and bone
 #
 # Lengths are in units of the page. Only `Sheet` knows how many pixels one of them has. The formulas for the light and for the size
 # of the dots follow the program whose license is in liquid.water.
+import maths
 import pixels
-
-const BLACK = 4278782217
-const WHITE = 16776183
-const BLUE = 16740112
-const PALE = 16763270
-
-# ---- numbers
-
-fn floor(v: F64) -> F64:
-  let whole = F64(Int(v))
-  if whole > v then whole - 1.0 else whole
-
-fn abs(v: F64) -> F64:
-  if v < 0.0 then 0.0 - v else v
-
-fn hold(v: F64, low: F64, high: F64) -> F64:
-  if v < low then low else if v > high then high else v
-
-fn mix(a: F64, b: F64, t: F64) -> F64:
-  a + (b - a) * t
-
-fn smooth(from: F64, to: F64, v: F64) -> F64:
-  let k = hold((v - from) / (to - from), 0.0, 1.0)
-  k * k * (3.0 - 2.0 * k)
-
-fn sqrt(v: F64) -> F64:
-  return 0.0 if v <= 0.0
-  let big = v * 1048576.0
-  var root = F64(1 << (64 - Int(big).leading_zeros()) / 2)
-  for _ in 0..4:
-    root = (root + big / root) * 0.5
-  root / 1024.0
-
-# e to the power of -v
-fn fade(v: F64) -> F64:
-  return 0.0 if v > 40.0
-  var k = 1.0 / (1.0 + v / 256.0)
-  for _ in 0..8:
-    k *= k
-  k
-
-# Close to a sine
-fn wave(a: F64) -> F64:
-  let t = a * 0.15915494 + 0.5
-  let p = t - floor(t) - 0.5
-  let y = p * (8.0 - 16.0 * abs(p))
-  y * (0.775 + 0.225 * abs(y))
-
-# What is left of v after whole steps of `size`
-fn wrap(v: F64, size: F64) -> F64:
-  v - size * floor(v / size)
-
-fn hash(x: Int, y: Int) -> F64:
-  let n = x * 374761393 + y * 668265263
-  let m = (n ^ n >> 13) * 1274126177
-  F64((m ^ m >> 16) & 65535) / 65536.0
-
-fn many<T>(count: Int, value: T) -> [T]:
-  var list = []
-  for _ in 0..count:
-    list.push!(value)
-  list
-
-# How high a ball is, from its middle to its edge. The compiler fills this table
-const STEPS = 256
-const ROUND = comptime(profile())
-
-fn profile() -> [F64]:
-  var list = []
-  for i in 0..STEPS + 1:
-    let v = F64(i) / F64(STEPS)
-    list.push!(sqrt(1.0 - v * v))
-  list
-
-fn round(v: F64) -> F64:
-  let a = abs(v)
-  if a >= 1.0 then 0.0 else ROUND[Int(a * F64(STEPS))]
-
-# How far a point is outside of a rectangle with round corners
-fn box(x: F64, y: F64, cx: F64, cy: F64, a: F64, b: F64, r: F64) -> F64:
-  let u = abs(x - cx) - a + r
-  let v = abs(y - cy) - b + r
-  let p = max(u, 0.0)
-  let q = max(v, 0.0)
-  # Only at a corner is this more than a sum
-  (if p > 0.0 and q > 0.0 then sqrt(p * p + q * q) else p + q) + min(max(u, v), 0.0) - r
+import shader
+import shapes
 
 # ---- light
-
-struct Light:
-  color: Int
-  ink: F64
 
 fn shine(x: F64, y: F64, z: F64, at: Array<F64, 3>, wide: Array<F64, 3>) -> F64:
   let a = (x - at[0]) / wide[0]
   let b = (y - at[1]) / wide[1]
   let c = (z - at[2]) / wide[2]
-  fade(a * a + b * b + c * c)
+  maths.fade(a * a + b * b + c * c)
 
 # The light on a surface that looks toward x, y
-fn light(x: F64, y: F64) -> Light:
-  let flat = sqrt(x * x + y * y)
+fn water(x: F64, y: F64) -> shader.Color:
+  let flat = maths.sqrt(x * x + y * y)
   let nx = if flat > 1.0 then x / flat else x
   let ny = if flat > 1.0 then y / flat else y
-  let nz = sqrt(1.0 - nx * nx - ny * ny)
+  let nz = maths.sqrt(1.0 - nx * nx - ny * ny)
   let rx = 2.0 * nx * nz
   let ry = 2.0 * ny * nz
   let rz = 2.0 * nz * nz - 1.0
@@ -121,143 +34,90 @@ fn light(x: F64, y: F64) -> Light:
   let deep = 0.43 + 0.48 * sun * sun + 0.45 * low * low * low + 0.31 * rim
   let gloss = 1.28 * shine(rx, ry, rz, [-0.41, -0.78, 0.47], [0.38, 0.109, 0.6]) + 0.42 * shine(rx, ry, rz, [-0.46, -0.76, 0.54], [0.68, 0.29, 0.82]) + 0.91 * shine(rx, ry, rz, [-0.88, -0.18, -0.17], [0.095, 0.31, 0.7]) + 0.64 * shine(rx, ry, rz, [0.62, 0.63, -0.44], [0.31, 0.11, 0.65]) + rim * sun * 1.4
   let k = 0.65 + 0.35 * deep
-  let white = smooth(0.07, 1.0, gloss)
-  let red = Int(mix(0.06 * k, 0.93, white) * 255.0)
-  let green = Int(mix(0.44 * k, 0.965, white) * 255.0)
-  let blue = Int(mix(min(1.0, k), 0.98, white) * 255.0)
-  Light(color: blue << 16 | green << 8 | red, ink: 0.26 + 0.76 * deep + 0.42 * gloss)
-
-const SHEEN = 256
-
-# The light for every way to look, so that `look` finds it at once
-fn sheen() -> [Light]:
-  var list = []
-  for j in 0..SHEEN:
-    for i in 0..SHEEN:
-      list.push!(light(F64(i) / 127.5 - 1.0, F64(j) / 127.5 - 1.0))
-  list
+  let white = maths.smooth(0.07, 1.0, gloss)
+  # The last number is how strong the light is
+  shader.Color(r: maths.mix(0.06 * k, 0.93, white), g: maths.mix(0.44 * k, 0.965, white), b: maths.mix(min(1.0, k), 0.98, white), a: 0.26 + 0.76 * deep + 0.42 * gloss)
 
 # Bone has no reflections, only a side in the light and one in the dark
-fn matte() -> [F64]:
-  var list = []
-  for j in 0..SHEEN:
-    for i in 0..SHEEN:
-      let x = F64(i) / 127.5 - 1.0
-      let y = F64(j) / 127.5 - 1.0
-      let far = max(1.0, sqrt(x * x + y * y))
-      let nx = x / far
-      let ny = y / far
-      let nz = sqrt(1.0 - nx * nx - ny * ny)
-      let sun = max(0.0, 0.62 * nz - 0.42 * nx - 0.66 * ny)
-      let back = max(0.0, 0.5 * nx + 0.6 * ny - 0.35)
-      list.push!(0.1 + 0.68 * sun * (0.55 + 0.45 * sun) + 0.2 * back)
-  list
-
-# A surface as it is put on the page: its color on black, and how much of the grain it takes
-struct Tint:
-  color: U32
-  rough: Int
-
-fn tint(color: Int, light: F64) -> Tint:
-  let tone = tone(light)
-  Tint(color: over(U32(BLACK), color, Int(256.0 * tone)), rough: rough(tone))
-
-# How much of a color this much light gives, from 0 to 1
-fn tone(light: F64) -> F64:
-  hold(light * 1.04 - 0.03, 0.0, 1.0)
-
-fn rough(tone: F64) -> Int:
-  Int(333.0 * GRAIN * min(1.0, tone * 5.0) * (1.0 - tone))
-
-fn look(x: F64, y: F64) -> Int:
-  Int(hold(y * 127.5 + 128.0, 0.0, 255.0)) * SHEEN + Int(hold(x * 127.5 + 128.0, 0.0, 255.0))
-
-# ---- pixels
-
-fn clear(pixels: inout [U32], count: Int):
-  if pixels.len() != count:
-    pixels = many(count, U32(BLACK))
-  let black = Simd.splat<U32, 4>(U32(BLACK))
-  var i = 0
-  while i + 4 <= count:
-    black.store(&pixels, at: i)
-    i += 4
-
-# Puts a color over another one, from 0 for none of it to 256 for all of it
-fn over(under: U32, color: Int, k: Int) -> U32:
-  let u = Int(under)
-  let rest = 256 - k
-  let red_blue = ((u & 16711935) * rest + (color & 16711935) * k) >> 8 & 16711935
-  let green = ((u & 65280) * rest + (color & 65280) * k) >> 8 & 65280
-  U32(4278190080 | red_blue | green)
-
-test "a mix of two colors stays between them" (under: U32, color: U32, k: U8):
-  let mixed = Int(over(under, Int(color), Int(k)))
-  for shift in [0, 8, 16]:
-    let a = Int(under) >> shift & 255
-    let b = Int(color) >> shift & 255
-    let c = mixed >> shift & 255
-    assert(c >= min(a, b) - 1 and c <= max(a, b))
+fn bone(x: F64, y: F64) -> shader.Color:
+  let far = max(1.0, maths.sqrt(x * x + y * y))
+  let nx = x / far
+  let ny = y / far
+  let sun = max(0.0, 0.62 * maths.sqrt(1.0 - nx * nx - ny * ny) - 0.42 * nx - 0.66 * ny)
+  let back = max(0.0, 0.5 * nx + 0.6 * ny - 0.35)
+  shader.Color(r: 0.969, g: 0.984, b: 1.0, a: 0.1 + 0.68 * sun * (0.55 + 0.45 * sun) + 0.2 * back)
 
 test "every way to look has a color and some light" (x: U8, y: U8):
-  let it = light(F64(Int(x)) / 127.5 - 1.0, F64(Int(y)) / 127.5 - 1.0)
-  assert(it.color >= 0 and it.color < 1 << 24)
-  assert(it.ink > 0.0)
+  let c = water(F64(Int(x)) / 127.5 - 1.0, F64(Int(y)) / 127.5 - 1.0)
+  assert(c.r >= 0.0 and c.r <= 1.0 and c.g >= 0.0 and c.g <= 1.0 and c.b >= 0.0 and c.b <= 1.0)
+  assert(c.a > 0.0)
 
-# A square with soft edges, over what is there
-fn square(pixels: inout [U32], wide: Int, tall: Int, x: F64, y: F64, half: F64, lit: Light, wet: F64):
-  let top = max(0, Int(y - half))
-  let left = max(0, Int(x - half))
-  for j in top..min(tall, Int(y + half) + 1):
-    let down = min(F64(j + 1), y + half) - max(F64(j), y - half)
-    for i in left..min(wide, Int(x + half) + 1):
-      let k = down * (min(F64(i + 1), x + half) - max(F64(i), x - half)) * wet
-      if k > 0.003:
-        pixels[j * wide + i] = over(pixels[j * wide + i], lit.color, Int(256.0 * k))
+# ---- tables
 
-# The light on a glass pipe, across it from -1 to 1
-fn glass_light(v: F64) -> F64:
-  let a = (v + 0.6) * 8.0
-  let b = (v - 0.72) * 13.0
-  0.04 + 1.2 * smooth(0.84, 0.95, abs(v)) + 0.55 * fade(a * a) + 0.3 * fade(b * b)
+const SIDE = 256
+# How many grains fit in a row of the table
+const GRAINS = 61
 
-# The waves in a tube, for a point that moves with the water
-fn flows(q: F64, v: F64) -> F64:
-  wave(q * 0.09 + v * 1.7 + 1.4 * wave(q * 0.034 - v))
+# What the shapes look up: a surface of water and of bone for each way to look, light without a surface, and the grain
+struct Tables:
+  water: shader.Table
+  bone: shader.Table
+  sheen: shader.Table
+  grain: shader.Table
+
+  fn new() -> Tables:
+    Tables(water: table(water, true), bone: table(bone, true), sheen: table(water, false), grain: grain())
+
+fn table(color: fn(F64, F64) -> shader.Color, solid: Bool) -> shader.Table:
+  var cells = []
+  for j in 0..SIDE:
+    for i in 0..SIDE:
+      let light = color(F64(i) / 127.5 - 1.0, F64(j) / 127.5 - 1.0)
+      let c = if solid then surface(light) else light
+      for v in [c.r, c.g, c.b, c.a]:
+        cells.push!(F32(v))
+  shader.Table(wide: SIDE, cells: cells)
+
+# The color as it is on the page, on black, and how much of the grain it takes
+fn surface(c: shader.Color) -> shader.Color:
+  let tone = maths.hold(c.a * 1.04 - 0.03, 0.0, 1.0)
+  let black = 0.035 * (1.0 - tone)
+  shader.Color(r: black + c.r * tone, g: black + c.g * tone, b: black + c.b * tone, a: 1.3 * maths.GRAIN * min(1.0, tone * 5.0) * (1.0 - tone))
+
+# How much brighter or darker each pixel is, from -1 to 1, for a square of pixels that repeats
+fn grain() -> shader.Table:
+  let cell = F64(SIDE) / F64(GRAINS)
+  var cells = []
+  for j in 0..SIDE:
+    for i in 0..SIDE:
+      let x = (F64(i) + 0.5) / cell
+      let y = (F64(j) + 0.5) / cell
+      var least = 9.0
+      for b in Int(y) - 1..Int(y) + 2:
+        for a in Int(x) - 1..Int(x) + 2:
+          let p = (a + GRAINS) % GRAINS
+          let q = (b + GRAINS) % GRAINS
+          let dx = maths.abs(x - F64(a) - 0.12 - 0.76 * maths.hash(p, q))
+          let dy = maths.abs(y - F64(b) - 0.12 - 0.76 * maths.hash(q + 71, p))
+          least = min(least, 1.9 * max(dx, dy) - 0.4 * (maths.hash(p + 7, q + 5) - 0.5))
+      for v in [2.0 * maths.hold(1.0 - least, 0.0, 1.0) - 1.0, 0.0, 0.0, 0.0]:
+        cells.push!(F32(v))
+  shader.Table(wide: SIDE, cells: cells)
 
 # ---- the sheet
 
-const PITCH = 2.1
-# From 0 for none to 1 for nothing but dots
-const GRAIN = 0.06
-const SIDE = 256
+# Colors without light, for letters and eyes
+struct Paper:
+  r: F64
+  g: F64
+  b: F64
 
-# How much brighter or darker each pixel is, from 0 to 255 with 128 for neither, for a square of pixels that repeats. `count` grains fit
-# in a row
-struct Grid:
-  count: Int
-  grain: [U8]
+const WHITE = Paper(r: 0.969, g: 0.984, b: 1.0)
+const DARK = Paper(r: 0.035, g: 0.031, b: 0.027)
+const SKY = Paper(r: 0.29, g: 0.67, b: 1.0)
 
-  fn new(count: Int) -> Grid:
-    let cell = F64(SIDE) / F64(count)
-    var grain = []
-    for j in 0..SIDE:
-      for i in 0..SIDE:
-        let x = (F64(i) + 0.5) / cell
-        let y = (F64(j) + 0.5) / cell
-        var least = 9.0
-        for b in Int(y) - 1..Int(y) + 2:
-          for a in Int(x) - 1..Int(x) + 2:
-            let p = (a + count) % count
-            let q = (b + count) % count
-            let dx = abs(x - F64(a) - 0.12 - 0.76 * hash(p, q))
-            let dy = abs(y - F64(b) - 0.12 - 0.76 * hash(q + 71, p))
-            least = min(least, 1.9 * max(dx, dy) - 0.4 * (hash(p + 7, q + 5) - 0.5))
-        grain.push!(U8(Int(hold(1.0 - least, 0.0, 1.0) * 255.0)))
-    Grid(count: count, grain: grain)
-
+# A picture: a list of shapes, one over the other. Who draws it is up to `Paint` in paint.water
 struct Sheet:
-  pixels: [U32]
   wide: Int
   tall: Int
   # Pixels for one unit of the page, the size of the page, and the time
@@ -265,273 +125,135 @@ struct Sheet:
   w: F64
   h: F64
   t: F64
-  sheen: [Light]
-  # The same for pictures: water, and bone
-  water: [Tint]
-  bone: [Tint]
-  grids: [Grid]
-  grid: Int
+  # Thirteen numbers for each shape: a rectangle in pixels, what it is, and eight of its own
+  shapes: [F32]
+  # The surfaces that are known at points only
+  field: shader.Table
 
-  fn new() -> Sheet:
-    let sheen = sheen()
-    var water = []
-    for lit in sheen:
-      water.push!(tint(lit.color, lit.ink))
-    var bone = []
-    for light in matte():
-      bone.push!(tint(WHITE, light))
-    Sheet(pixels: [], wide: 0, tall: 0, z: 1.0, w: 0.0, h: 0.0, t: 0.0, water: water, bone: bone, sheen: sheen, grids: [], grid: 0)
+  fn new(wide: Int, tall: Int, w: F64, t: F64) -> Sheet:
+    let z = F64(wide) / w
+    Sheet(wide: wide, tall: tall, z: z, w: w, h: F64(tall) / z, t: t, shapes: [], field: shader.Table(wide: 1, cells: []))
 
-  fn start(self: inout Self, wide: Int, tall: Int, w: F64, t: F64):
-    self.wide = wide
-    self.tall = tall
-    self.z = F64(wide) / w
-    self.w = w
-    self.h = F64(tall) / self.z
-    self.t = t
-    clear(&self.pixels, wide * tall)
-    let count = Int(F64(SIDE) / (PITCH * self.z) + 0.5)
-    self.grid = -1
-    for i in 0..self.grids.len():
-      if self.grids[i].count == count:
-        self.grid = i
-    if self.grid < 0:
-      if self.grids.len() > 7:
-        self.grids = []
-      self.grids.push!(Grid.new(count))
-      self.grid = self.grids.len() - 1
+  # A shape from shapes.water, in all pixels from i0, j0 up to i1, j1
+  fn put(self: inout Self, sort: Int, i0: Int, j0: Int, i1: Int, j1: Int, own: [F64]):
+    let left = max(0, i0)
+    let top = max(0, j0)
+    let right = min(self.wide, i1)
+    let bottom = min(self.tall, j1)
+    if left < right and top < bottom:
+      for v in [left, top, right, bottom, sort]:
+        self.shapes.push!(F32(v))
+      for i in 0..8:
+        self.shapes.push!(if i < own.len() then F32(own[i]) else 0.0)
 
-  # The color as it is. Only for what is under the ink, and for letters
-  fn dot(self: inout Self, i: Int, j: Int, color: Int, k: F64):
-    if k > 0.004 and i >= 0 and j >= 0 and i < self.wide and j < self.tall:
-      let o = j * self.wide + i
-      self.pixels[o] = over(self.pixels[o], color, Int(256.0 * min(1.0, k)))
-
-  fn grain(self, i: Int, j: Int) -> Int:
-    Int(self.grids[self.grid].grain[(j & SIDE - 1) * SIDE + (i & SIDE - 1)]) - 128
-
-  fn ink(self: inout Self, i: Int, j: Int, color: Int, light: F64, k: F64):
-    if light > 0.03 and k > 0.004 and i >= 0 and j >= 0 and i < self.wide and j < self.tall:
-      let tone = tone(light)
-      let much = Int(256.0 * tone) + (rough(tone) * self.grain(i, j) >> 8)
-      let o = j * self.wide + i
-      self.pixels[o] = over(self.pixels[o], color, if k >= 1.0 then much else Int(F64(much) * k))
-
-  # A surface that looks toward nx, ny. Nothing behind it can be seen
-  fn face(self: inout Self, i: Int, j: Int, nx: F64, ny: F64, k: F64, bone: Bool):
-    if k > 0.004 and i >= 0 and j >= 0 and i < self.wide and j < self.tall:
-      let at = look(nx, ny)
-      let tint = if bone then self.bone[at] else self.water[at]
-      let o = j * self.wide + i
-      # The grain makes the color a bit weaker or stronger
-      let new = over(0, Int(tint.color), 256 + (tint.rough * self.grain(i, j) >> 7))
-      self.pixels[o] = if k >= 1.0 then new else over(self.pixels[o], Int(new) & 16777215, Int(256.0 * k))
+  # The same with a place on the page
+  fn shape(self: inout Self, sort: Int, x0: F64, y0: F64, x1: F64, y1: F64, own: [F64]):
+    let z = self.z
+    self.put!(sort, Int(x0 * z), Int(y0 * z), Int(x1 * z) + 1, Int(y1 * z) + 1, own)
 
   # Specks of dust, always at the same places
   fn dust(self: inout Self):
     for n in 0..Int(self.w * self.h / 2600.0):
-      let half = (0.25 + 0.5 * hash(n, 3) * hash(n, 4)) * self.z
-      square(&self.pixels, self.wide, self.tall, hash(n, 1) * F64(self.wide), hash(n, 2) * F64(self.tall), half, Light(color: WHITE, ink: 1.0), 0.2 + 0.6 * hash(n, 5))
+      let half = (0.25 + 0.5 * maths.hash(n, 3) * maths.hash(n, 4)) * self.z
+      self.speck!(maths.hash(n, 1) * F64(self.wide), maths.hash(n, 2) * F64(self.tall), half, WHITE, 0.2 + 0.6 * maths.hash(n, 5))
+
+  # A small square. Its place and size are in pixels
+  fn speck(self: inout Self, x: F64, y: F64, half: F64, color: Paper, k: F64):
+    self.put!(shapes.A_SPECK, Int(x - half), Int(y - half), Int(x + half) + 1, Int(y + half) + 1, [x, y, half, k, color.r, color.g, color.b])
 
   # ---- round things
 
   fn ball(self: inout Self, x: F64, y: F64, r: F64, k: F64, bone: Bool):
-    let z = self.z
-    for j in max(0, Int((y - r) * z))..min(self.tall, Int((y + r) * z) + 1):
-      for i in max(0, Int((x - r) * z))..min(self.wide, Int((x + r) * z) + 1):
-        let u = ((F64(i) + 0.5) / z - x) / r
-        let v = ((F64(j) + 0.5) / z - y) / r
-        let d = u * u + v * v
-        if d < 1.0:
-          self.face!(i, j, u, v, k * hold((1.0 - d) * r * z * 0.6, 0.0, 1.0), bone)
+    self.shape!(shapes.A_BALL, x - r, y - r, x + r, y + r, [x, y, r, k, 0.0, if bone then 1.0 else 0.0])
 
   # Air in water: only its edge and a reflection can be seen
   fn air(self: inout Self, x: F64, y: F64, r: F64, k: F64):
-    let z = self.z
-    for j in max(0, Int((y - r) * z))..min(self.tall, Int((y + r) * z) + 1):
-      for i in max(0, Int((x - r) * z))..min(self.wide, Int((x + r) * z) + 1):
-        let u = ((F64(i) + 0.5) / z - x) / r
-        let v = ((F64(j) + 0.5) / z - y) / r
-        let d = sqrt(u * u + v * v)
-        if d < 1.0:
-          let shine = fade(((u + 0.38) * (u + 0.38) + (v + 0.42) * (v + 0.42)) * 9.0)
-          self.dot!(i, j, WHITE, k * hold((1.0 - d) * r * z, 0.0, 1.0) * (0.08 + 0.55 * smooth(0.55, 1.0, d) + shine))
+    self.shape!(shapes.A_AIR, x - r, y - r, x + r, y + r, [x, y, r, k])
 
-  fn disk(self: inout Self, x: F64, y: F64, r: F64, color: Int, k: F64):
-    let z = self.z
-    for j in Int((y - r) * z)..Int((y + r) * z) + 1:
-      for i in Int((x - r) * z)..Int((x + r) * z) + 1:
-        let u = (F64(i) + 0.5) / z - x
-        let v = (F64(j) + 0.5) / z - y
-        self.dot!(i, j, color, k * hold((r - sqrt(u * u + v * v)) * z + 0.5, 0.0, 1.0))
+  fn disk(self: inout Self, x: F64, y: F64, r: F64, color: Paper, k: F64):
+    self.shape!(shapes.A_SPOT, x - r - 1.0, y - r - 1.0, x + r + 1.0, y + r + 1.0, [x, y, r, k, color.r, color.g, color.b])
 
   # Drops that jump up from a point, again and again
   fn splash(self: inout Self, x: F64, y: F64, wide: F64, high: F64, count: Int, k: F64):
     for n in 0..count:
-      let age = self.t * (1.4 + 0.8 * hash(n, 1)) + hash(n, 4)
+      let age = self.t * (1.4 + 0.8 * maths.hash(n, 1)) + maths.hash(n, 4)
       let turn = Int(age)
       let a = age - F64(turn)
-      let side = hash(n, turn) * 2.0 - 1.0
-      self.ball!(x + side * wide * (0.12 + 0.88 * a), y - high * 4.0 * a * (1.0 - a) * (0.35 + 0.65 * hash(turn, n)), (1.2 + 2.6 * hash(n, turn + 3)) * (1.0 - 0.4 * a), k * (1.0 - a * a), false)
+      let side = maths.hash(n, turn) * 2.0 - 1.0
+      self.ball!(x + side * wide * (0.12 + 0.88 * a), y - high * 4.0 * a * (1.0 - a) * (0.35 + 0.65 * maths.hash(turn, n)), (1.2 + 2.6 * maths.hash(n, turn + 3)) * (1.0 - 0.4 * a), k * (1.0 - a * a), false)
 
   # A bar that is round across its long side
   fn rod(self: inout Self, x0: F64, y0: F64, x1: F64, y1: F64, upright: Bool, bone: Bool):
     let z = self.z
-    for j in max(0, Int(y0 * z + 0.5))..min(self.tall, Int(y1 * z + 0.5)):
-      for i in max(0, Int(x0 * z + 0.5))..min(self.wide, Int(x1 * z + 0.5)):
-        let u = ((F64(i) + 0.5) / z - x0) / (x1 - x0) * 2.0 - 1.0
-        let v = ((F64(j) + 0.5) / z - y0) / (y1 - y0) * 2.0 - 1.0
-        # The ends are round, too
-        let along = if upright then v else u
-        let end = smooth(0.9, 1.0, abs(along)) * (if along < 0.0 then -0.6 else 0.6)
-        self.face!(i, j, if upright then u * 0.96 else end, if upright then end else v * 0.96, 1.0, bone)
-
-  fn glass(self: inout Self, i: Int, j: Int, light: F64, k: F64):
-    self.ink!(i, j, WHITE, light, k * 0.8)
+    self.put!(shapes.A_ROD, Int(x0 * z + 0.5), Int(y0 * z + 0.5), Int(x1 * z + 0.5), Int(y1 * z + 0.5), [x0, y0, x1, y1, if upright then 1.0 else 0.0, if bone then 1.0 else 0.0])
 
   # A glass tube from x0 to x1, with water in it that has come as far as `to` and flows with `speed`
-  fn tube(self: inout Self, x0: F64, x1: F64, y: F64, r: F64, to: F64, speed: F64, bone: Bool):
-    let z = self.z
-    let inner = r * 0.84
-    for j in max(0, Int((y - r) * z))..min(self.tall, Int((y + r) * z) + 1):
-      let v = ((F64(j) + 0.5) / z - y) / r
-      let w = v * r / inner
-      let high = round(w)
-      let wall = hold((1.0 - abs(v)) * r * z, 0.0, 1.0)
-      let light = glass_light(v)
-      # The waves are long, so every fourth pixel is enough to know them
-      let left = max(0, Int(x0 * z))
-      let past = y * 3.0 - speed * self.t
-      var a = 0.0
-      var next = flows((F64(left) + 0.5) / z + past, v)
-      for i in left..min(self.wide, Int(x1 * z) + 1):
-        let x = (F64(i) + 0.5) / z
-        if i - left & 3 == 0:
-          a = next
-          next = flows(x + 4.0 / z + past, v)
-        let end = max(x0 + r - x, x - x1 + r) / r
-        let far = if end > 0.0 then sqrt(end * end + v * v) else abs(v)
-        if far < 1.0:
-          # The front of the water is round, and so is its start
-          let front = max(x - to + inner, x0 + r - x) / inner
-          let edge = if front > 0.0 then 1.0 - front * front - w * w else high
-          if x < to and edge > 0.0:
-            let a = a + (next - a) * F64(i - left & 3) * 0.25
-            let side = if front > 0.0 then (if x > to - inner then front else 0.0 - front) else 0.0
-            self.face!(i, j, side + 0.26 * a * high, w * 0.95 + 0.16 * a * high, hold(edge * inner * z * 0.6, 0.0, 1.0), bone)
-          self.glass!(i, j, if end > 0.0 then glass_light(if v < 0.0 then 0.0 - far else far) else light, wall * hold((1.0 - far) * r * z, 0.0, 1.0))
+  fn tube(self: inout Self, x0: F64, x1: F64, y: F64, r: F64, to: F64, speed: F64):
+    self.shape!(shapes.A_PIPE, x0, y - r, x1, y + r, [x0, x1, y, r, to, speed])
 
   # A picture from `pixels!:`, with `size` for each of its pixels
-  fn stamp(self: inout Self, art: pixels.Pixels, x: F64, y: F64, size: F64, color: Int, k: F64):
+  fn stamp(self: inout Self, art: pixels.Pixels, x: F64, y: F64, size: F64, color: Paper, k: F64):
     for n in 0..art.on.len():
       if art.on[n]:
-        let px = (x + (F64(n % art.wide) + 0.5) * size) * self.z
-        let py = (y + (F64(n / art.wide) + 0.5) * size) * self.z
-        square(&self.pixels, self.wide, self.tall, px, py, size * self.z * 0.46, Light(color: color, ink: 1.0), k)
+        self.speck!((x + (F64(n % art.wide) + 0.5) * size) * self.z, (y + (F64(n / art.wide) + 0.5) * size) * self.z, size * self.z * 0.46, color, k)
 
 # ---- soft bodies
 
+# The surface is worked out in units of this many pixels
 const STEP = 1.4
 
-# Something made of limbs that grow into each other, with a surface like the liquid's
+# Something made of limbs that grow into each other, with a surface like the liquid's. `shapes.form` joins them for each pixel
 struct Form:
-  cols: Int
-  rows: Int
-  # How far inside each point is, where the surface looks there, and how sure that is
-  deep: [F64]
-  nx: [F64]
-  ny: [F64]
-  sure: [F64]
+  # Four numbers for each end of a limb: where it is, its radius, and one that nobody uses
+  limbs: [F32]
   # Where the origin is, and the size of one unit of the limbs
   ox: F64
   oy: F64
   size: F64
+  # What of the sheet they cover
+  left: F64
+  top: F64
+  right: F64
+  bottom: F64
 
   fn new() -> Form:
-    Form(cols: 0, rows: 0, deep: [], nx: [], ny: [], sure: [], ox: 0.0, oy: 0.0, size: 1.0)
+    Form(limbs: [], ox: 0.0, oy: 0.0, size: 1.0, left: 9999.0, top: 9999.0, right: 0.0, bottom: 0.0)
 
-  fn start(self: inout Self, s: Sheet, ox: F64, oy: F64, size: F64):
+  fn start(self: inout Self, ox: F64, oy: F64, size: F64):
     self.ox = ox
     self.oy = oy
     self.size = size
-    let cols = Int(s.w / STEP) + 2
-    let rows = Int(s.h / STEP) + 2
-    if cols != self.cols or rows != self.rows:
-      self.cols = cols
-      self.rows = rows
-      let none = many(cols * rows, 0.0)
-      self.nx = none
-      self.ny = none
-      self.sure = none
-      self.deep = many(cols * rows, -9.0)
 
   # A stroke that starts at x0, y0 with the radius r0
   fn limb(self: inout Self, x0: F64, y0: F64, r0: F64, x1: F64, y1: F64, r1: F64):
-    let k = self.size / STEP
-    let ax = (self.ox + x0 * self.size) / STEP
-    let ay = (self.oy + y0 * self.size) / STEP
-    let dx = (x1 - x0) * k
-    let dy = (y1 - y0) * k
-    let long = dx * dx + dy * dy + 0.0001
-    let a = r0 * k
-    let b = r1 * k
-    let most = max(a, b) + 2.0
-    for j in max(0, Int(ay + min(0.0, dy) - most))..min(self.rows, Int(ay + max(0.0, dy) + most) + 1):
-      for i in max(0, Int(ax + min(0.0, dx) - most))..min(self.cols, Int(ax + max(0.0, dx) + most) + 1):
-        let px = F64(i) - ax
-        let py = F64(j) - ay
-        let at = hold((px * dx + py * dy) / long, 0.0, 1.0)
-        let u = px - dx * at
-        let v = py - dy * at
-        let r = mix(a, b, at)
-        let d2 = u * u + v * v
-        if d2 < (r + 2.0) * (r + 2.0):
-          let d = sqrt(d2)
-          let o = j * self.cols + i
-          let inside = r - d
-          let before = self.deep[o]
-          # Where two limbs meet, the gap between them fills up
-          let near = max(0.0, 3.0 - abs(before - inside))
-          self.deep[o] = max(before, inside) + near * near / 12.0
-          let high = max(0.4, r * round(d / r))
-          let sure = high * high * high * high
-          let far = max(r, d)
-          self.nx[o] += sure * u / far
-          self.ny[o] += sure * v / far
-          self.sure[o] += sure
+    self.end!(x0, y0, r0)
+    self.end!(x1, y1, r1)
 
-  # Draws the limbs, and forgets them. With an outline, what is behind keeps a distance
+  fn end(self: inout Self, x0: F64, y0: F64, r0: F64):
+    let x = self.ox + x0 * self.size
+    let y = self.oy + y0 * self.size
+    let r = r0 * self.size
+    let more = r + 2.0 * STEP
+    self.left = min(self.left, x - more)
+    self.top = min(self.top, y - more)
+    self.right = max(self.right, x + more)
+    self.bottom = max(self.bottom, y + more)
+    self.limbs.push!(F32(x / STEP))
+    self.limbs.push!(F32(y / STEP))
+    self.limbs.push!(F32(r / STEP))
+    self.limbs.push!(0.0)
+
+  # Puts the limbs on the sheet, and forgets them. With an outline, what is behind keeps a distance
   fn paint(self: inout Self, s: inout Sheet, bone: Bool, k: F64, outline: F64):
-    let z = s.z
-    let cols = self.cols
-    let step = STEP * z
-    for i in 0..cols * self.rows:
-      if self.sure[i] > 0.0:
-        self.nx[i] /= self.sure[i]
-        self.ny[i] /= self.sure[i]
-    for row in 0..self.rows - 1:
-      for col in 0..cols - 1:
-        let o = row * cols + col
-        let d0 = self.deep[o]
-        let d1 = self.deep[o + 1]
-        let d2 = self.deep[o + cols]
-        let d3 = self.deep[o + cols + 1]
-        if max(max(d0, d1), max(d2, d3)) > -2.0:
-          for j in Int(F64(row) * step + 0.5)..Int(F64(row + 1) * step + 0.5):
-            let v = hold((F64(j) + 0.5) / step - F64(row), 0.0, 1.0)
-            for i in Int(F64(col) * step + 0.5)..Int(F64(col + 1) * step + 0.5):
-              let u = hold((F64(i) + 0.5) / step - F64(col), 0.0, 1.0)
-              let a = (1.0 - u) * (1.0 - v)
-              let b = u * (1.0 - v)
-              let c = (1.0 - u) * v
-              let d = u * v
-              # No number is far below -2, so that the edge stays where it is between the points
-              let deep = max(d0, -2.0) * a + max(d1, -2.0) * b + max(d2, -2.0) * c + max(d3, -2.0) * d
-              s.dot!(i, j, BLACK & 16777215, hold((deep + outline) * step, 0.0, 1.0) * k)
-              if deep > 0.0:
-                s.face!(i, j, self.nx[o] * a + self.nx[o + 1] * b + self.nx[o + cols] * c + self.nx[o + cols + 1] * d, self.ny[o] * a + self.ny[o + 1] * b + self.ny[o + cols] * c + self.ny[o + cols + 1] * d, hold(deep * step, 0.0, 1.0) * k, bone)
-    for i in 0..cols * self.rows:
-      self.deep[i] = -9.0
-      self.nx[i] = 0.0
-      self.ny[i] = 0.0
-      self.sure[i] = 0.0
+    # The field of the picture has a row for each limb
+    s.field.wide = 2
+    let from = s.field.cells.len() / 8
+    let count = self.limbs.len() / 8
+    for v in self.limbs:
+      s.field.cells.push!(v)
+    s.shape!(shapes.A_FORM, self.left, self.top, self.right, self.bottom, [1.0 / STEP / s.z, F64(from), F64(count), outline, k, if bone then 1.0 else 0.0])
+    self.limbs = []
+    self.left = 9999.0
+    self.top = 9999.0
+    self.right = 0.0
+    self.bottom = 0.0

@@ -1,6 +1,8 @@
 # Water that goes somewhere: a pipe with two valves, the bars of the first chart, the lanes of the tasks, and a tank that fills up.
 import ink
+import maths
 import numbers
+import shapes
 
 # Where the valves are, for a pipe of length 1
 const VALVES = [0.3, 0.62]
@@ -26,10 +28,9 @@ struct Pipe:
       let mine = flow.way == k + 1
       self.open[k] += ((if mine then 1.0 else 0.0) - self.open[k]) * min(1.0, dt * 5.0)
       let falls = mine and flow.head > VALVES[k] + 0.06
-      self.puddle[k] = ink.hold(self.puddle[k] + (if falls then dt * 0.5 else dt * -0.9), 0.0, 1.0)
+      self.puddle[k] = maths.hold(self.puddle[k] + (if falls then dt * 0.5 else dt * -0.9), 0.0, 1.0)
 
   fn paint(self, s: inout ink.Sheet, flow: Flow):
-    let z = s.z
     let t = s.t
     let y0 = s.h * 0.43
     let r = s.h * 0.12
@@ -46,68 +47,29 @@ struct Pipe:
     s.dust!()
     for k in 0..2:
       if self.puddle[k] > 0.0:
-        puddle(&s, VALVES[k] * s.w, ground, self.puddle[k], flow.way == k + 1)
+        let much = self.puddle[k]
+        let x = VALVES[k] * s.w
+        let a = s.h * (0.12 + 0.4 * maths.sqrt(much))
+        let b = a * 0.13
+        s.shape!(shapes.A_PUDDLE, x - a, ground - b, x + a, ground + b, [x, ground, a, b, much, if flow.way == k + 1 then 1.0 else 0.0])
     if falls:
-      # It leaves in a round stream that gets thinner, twists, and is torn at its end
-      for j in Int(y0 * z)..Int(low * z):
-        let y = (F64(j) + 0.5) / z
-        let down = (y - y0) / (ground - y0)
-        let thin = out * (0.94 - 0.24 * down + 0.07 * down * ink.wave(y * 0.11 - t * 13.0))
-        let middle = hole + 2.4 * down * down * ink.wave(y * 0.045 - t * 7.0)
-        for i in Int((middle - thin) * z)..Int((middle + thin) * z) + 1:
-          let u = ((F64(i) + 0.5) / z - middle) / thin
-          let high = ink.round(u)
-          if high > 0.0:
-            let p = y - 330.0 * t
-            let b = ink.wave(p * 0.05 + u * 2.6 + 1.2 * ink.wave(p * 0.021 - u))
-            s.face!(i, j, u * 0.95 + 0.14 * b * high, 0.34 * b * high - 0.1, ink.hold(high * high * thin * z * 0.6, 0.0, 1.0) * ink.smooth(low, low - 5.0, y), false)
-    for j in Int((y0 - inner) * z)..Int((y0 + inner) * z) + 1:
-      let v = ((F64(j) + 0.5) / z - y0) / inner
-      let high = ink.round(v)
-      # The waves are long, so every fourth pixel is enough to know them
-      var a = 0.0
-      var next = flows(0.5 / z - 170.0 * t, v)
-      for i in 0..Int(min(s.w, to) * z):
-        let x = (F64(i) + 0.5) / z
-        if i & 3 == 0:
-          a = next
-          next = flows(x + 4.0 / z - 170.0 * t, v)
-        let front = max(0.0, x - to + inner) / inner
-        let edge = 1.0 - front * front - v * v
-        if edge > 0.0:
-          # Near the way out the water turns down: its surface bends, and the waves come faster
-          let near = if x > hole - inner * 3.0 then ink.smooth(hole - inner * 3.0, hole + inner * 0.6, x) else 0.0
-          let a = a + (next - a) * F64(i & 3) * 0.25
-          let nx = front * 0.8 + 0.24 * a * high + 0.35 * near * high
-          let ny = v * 0.93 + 0.17 * a * high - near * 0.4 * high
-          s.face!(i, j, nx, ny, ink.hold(edge * inner * z * 0.6, 0.0, 1.0), false)
+      s.shape!(shapes.A_STREAM, hole - out - 3.0, y0, hole + out + 3.0, low, [y0, ground, hole, out, low])
+    s.shape!(shapes.A_FLOW, 0.0, y0 - inner, min(s.w, to), y0 + inner, [y0, inner, to, hole])
     for n in 0..30:
-      let at = ink.hash(n, 8) * s.w + t * (125.0 + 60.0 * ink.hash(n, 2))
-      let x = ink.wrap(at, s.w)
+      let at = maths.hash(n, 8) * s.w + t * (125.0 + 60.0 * maths.hash(n, 2))
+      let x = maths.wrap(at, s.w)
       if x < to - inner:
-        s.air!(x, y0 + inner * (0.64 * ink.wave(F64(n) * 2.3) + 0.1 * ink.wave(x * 0.03 + F64(n))), 1.5 + 3.0 * ink.hash(n, 5) * ink.hash(n, 6), 0.9)
+        s.air!(x, y0 + inner * (0.64 * maths.wave(F64(n) * 2.3) + 0.1 * maths.wave(x * 0.03 + F64(n))), 1.5 + 3.0 * maths.hash(n, 5) * maths.hash(n, 6), 0.9)
     if low >= ground:
       s.splash!(hole, ground, out * 3.6, r * 1.1, 26, 1.0)
-    for j in Int((y0 - r) * z)..Int((y0 + r) * z) + 1:
-      let v = ((F64(j) + 0.5) / z - y0) / r
-      let light = ink.glass_light(v)
-      let inside = ink.hold((1.0 - ink.abs(v)) * r * z, 0.0, 1.0)
-      for i in 0..s.wide:
-        let x = (F64(i) + 0.5) / z
-        let cut = v > 0.7 and (ink.abs(x - VALVES[0] * s.w) < out or ink.abs(x - VALVES[1] * s.w) < out)
-        s.glass!(i, j, if cut then 0.04 else light, inside)
+    s.shape!(shapes.A_TUBE, 0.0, y0 - r, s.w, y0 + r, [y0, r, VALVES[0] * s.w, VALVES[1] * s.w, out])
     for x in [0.02, 0.46, 0.8, 0.985]:
       s.rod!(x * s.w - 9.0, y0 - r * 1.1, x * s.w + 9.0, y0 + r * 1.1, false, true)
       s.rod!(x * s.w - 5.0, y0 - r * 1.24, x * s.w + 5.0, y0 + r * 1.24, false, true)
     for k in 0..2:
       valve(&s, VALVES[k] * s.w, y0, r, out, self.open[k])
 
-# The waves in the pipe, for a point that moves with the water
-fn flows(q: F64, v: F64) -> F64:
-  ink.wave(q * 0.055 + v * 2.1 + 1.5 * ink.wave(q * 0.021 - v * 1.3)) + 0.45 * ink.wave(q * 0.12 - v * 4.0)
-
 fn valve(s: inout ink.Sheet, x: F64, y0: F64, r: F64, out: F64, open: F64):
-  let z = s.z
   # The way out, and the plate that closes the pipe behind it
   s.rod!(x - out - 3.0, y0 + r * 1.1, x - out, y0 + r * 1.7, true, true)
   s.rod!(x + out, y0 + r * 1.1, x + out + 3.0, y0 + r * 1.7, true, true)
@@ -120,43 +82,8 @@ fn valve(s: inout ink.Sheet, x: F64, y0: F64, r: F64, out: F64, open: F64):
   # The wheel, seen from a bit above, is a ring with six spokes. It turns when the valve opens
   let a = out * 1.4
   let b = a * 0.3
-  let turn = open * 6.3
-  for j in Int((top - b - 4.0) * z)..Int((top + b + 4.0) * z):
-    for i in Int((x - a - 4.0) * z)..Int((x + a + 4.0) * z):
-      let px = (F64(i) + 0.5) / z - x
-      let py = (F64(j) + 0.5) / z - top
-      let u = px / a
-      let v = py / b
-      let e = ink.sqrt(u * u + v * v) + 0.001
-      let steep = ink.sqrt(u * u / (a * a) + v * v / (b * b)) / e
-      let d = (e - 1.0) / steep / 3.2
-      if e < 1.0:
-        for n in 0..3:
-          let c = ink.wave(turn + F64(n) * 1.0471976 + 1.5707963) * a
-          let q = ink.wave(turn + F64(n) * 1.0471976) * b
-          let off = (px * q - py * c) / ink.sqrt(c * c + q * q) / 1.7
-          if ink.abs(off) < 1.0:
-            s.face!(i, j, off * 0.4, off * (if c > 0.0 then -0.9 else 0.9), ink.hold((1.0 - ink.abs(off)) * 1.7 * z, 0.0, 1.0), open < 0.5)
-      if ink.abs(d) < 1.0:
-        s.face!(i, j, u / e * d * 0.9, v / e * d * 0.9 - 0.25 * ink.round(d), ink.hold((1.0 - ink.abs(d)) * 3.2 * z, 0.0, 1.0), open < 0.5)
+  s.shape!(shapes.A_WHEEL, x - a - 4.0, top - b - 4.0, x + a + 4.0, top + b + 4.0, [x, top, a, b, open * 6.3, if open < 0.5 then 1.0 else 0.0])
   s.ball!(x, top - 1.0, 4.5, 1.0, true)
-
-# Water that lies on the ground. Where something falls into it there are rings
-fn puddle(s: inout ink.Sheet, x0: F64, y0: F64, much: F64, falls: Bool):
-  let z = s.z
-  let t = s.t
-  let a = s.h * (0.12 + 0.4 * ink.sqrt(much))
-  let b = a * 0.13
-  for j in Int((y0 - b) * z)..min(s.tall, Int((y0 + b) * z) + 1):
-    for i in Int((x0 - a) * z)..Int((x0 + a) * z):
-      let u = ((F64(i) + 0.5) / z - x0) / a
-      let v = ((F64(j) + 0.5) / z - y0) / b
-      let far = ink.sqrt(u * u + v * v) + 0.001
-      let edge = 0.9 + 0.06 * ink.wave(u * 5.0 + x0) + 0.04 * ink.wave(v * 3.0 + u * 11.0)
-      if far < edge:
-        let rim = ink.smooth(edge - 0.22, edge, far)
-        let ring = if falls then 0.6 * ink.wave(far * 24.0 - t * 11.0) * ink.smooth(1.0, 0.1, far) else 0.15 * ink.wave(far * 9.0 - t * 2.0)
-        s.face!(i, j, (u * rim * 0.95 + ring * u) / far, (v * rim * 0.95 + ring * v) / far - 0.2 * (1.0 - rim), ink.hold((edge - far) * b * z, 0.0, 1.0) * min(1.0, much * 6.0), false)
 
 # Left, right, middle, radius, how far the water has come, its speed, and whether it is white, for each tube
 @numbers
@@ -167,7 +94,7 @@ struct Tubes:
     let n = self.all
     for k in 0..n.len() / 7:
       let o = k * 7
-      s.tube!(n[o], n[o + 1], n[o + 2], n[o + 3], n[o + 4], n[o + 5], n[o + 6] > 0.5)
+      s.tube!(n[o], n[o + 1], n[o + 2], n[o + 3], n[o + 4], n[o + 5])
 
 @numbers
 struct Lanes:
@@ -183,17 +110,17 @@ struct Lanes:
     let r = min(14.0, row * 0.26)
     for i in 0..self.ends.len():
       let y = row * (F64(i) + 1.25)
-      let end = ink.mix(self.left, self.right, self.ends[i])
-      let head = ink.mix(self.left, self.right, min(self.now, self.ends[i]))
+      let end = maths.mix(self.left, self.right, self.ends[i])
+      let head = maths.mix(self.left, self.right, min(self.now, self.ends[i]))
       let full = self.now >= self.ends[i]
-      s.tube!(self.left, end, y, r, head, if full then 24.0 else 190.0, false)
+      s.tube!(self.left, end, y, r, head, if full then 24.0 else 190.0)
       # A full one spills a bit
       let age = (self.now - self.ends[i]) * 3.6
       if full and age < 1.0:
         for k in 0..18:
-          let angle = F64(k) * 0.349 + ink.hash(k, i) * 0.3
-          let far = r * (0.8 + 3.0 * age * (2.0 - age) * (0.4 + 0.6 * ink.hash(i, k)))
-          s.ball!(end + far * ink.wave(angle + 1.5707963), y + far * ink.wave(angle) + 22.0 * age * age, (1.5 + 2.6 * ink.hash(k, i + 9)) * (1.0 - 0.6 * age), 1.0 - age * age, false)
+          let angle = F64(k) * 0.349 + maths.hash(k, i) * 0.3
+          let far = r * (0.8 + 3.0 * age * (2.0 - age) * (0.4 + 0.6 * maths.hash(i, k)))
+          s.ball!(end + far * maths.wave(angle + 1.5707963), y + far * maths.wave(angle) + 22.0 * age * age, (1.5 + 2.6 * maths.hash(k, i + 9)) * (1.0 - 0.6 * age), 1.0 - age * age, false)
 
 # A tank for each step of a test, with what is in it after the step
 @numbers
@@ -214,60 +141,34 @@ struct Tank:
     let brim = bottom - tall * self.full / self.most
     s.dust!()
     for k in 0..count:
-      let part = ink.hold(self.step - F64(k), 0.0, 1.0)
+      let part = maths.hold(self.step - F64(k), 0.0, 1.0)
       let a = left + room * F64(k) + room * 0.07
       let b = left + room * F64(k + 1) - room * 0.07
       let before = if k > 0 then self.levels[k - 1] else 0.0
-      let level = ink.mix(before, self.levels[k], ink.smooth(0.12, 1.0, part))
+      let level = maths.mix(before, self.levels[k], maths.smooth(0.12, 1.0, part))
       let pours = part > 0.0 and part < 0.96 and self.levels[k] > before
       let spills = level > self.full
       let surface = bottom - tall * level / self.most
       if part > 0.0 and level > 0.5:
-        for j in max(0, Int((surface - 5.0) * z))..Int((bottom - 3.0) * z):
-          let y = (F64(j) + 0.5) / z
-          let above = y < brim
-          for i in Int((a + 3.0) * z)..Int((b - 3.0) * z):
-            let x = (F64(i) + 0.5) / z
-            let u = (x - a - 3.0) / (b - a - 6.0) * 2.0 - 1.0
-            let force = if pours then 2.4 else 0.8
-            let top = surface + force * ink.wave(x * 0.06 + t * 3.1 + F64(k)) * 0.6 + force * 0.5 * ink.wave(x * 0.13 - t * 4.3)
-            # What is above the brim holds together like a drop
-            let bulge = if spills then (brim - surface) * u * u * u * u else 0.0
-            let d = y - top - bulge
-            if d > 0.0:
-              let deep = ink.smooth(0.0, 26.0, d)
-              let side = ink.smooth(0.72, 1.0, ink.abs(u)) * (if u < 0.0 then -0.92 else 0.92)
-              let swirl = ink.wave(x * 0.035 + y * 0.05 + 1.5 * ink.wave(y * 0.045 - t * 0.9) + t * 0.6)
-              s.face!(i, j, side + 0.2 * swirl * deep, ink.mix(-0.9, 0.3 + 0.24 * swirl + 0.3 * ink.smooth(bottom - 30.0, bottom, y), deep), ink.hold(d * z, 0.0, 1.0), false)
+        s.shape!(shapes.A_LEVEL, a + 3.0, surface - 5.0, b - 3.0, bottom - 3.0, [a + 3.0, b - 3.0, surface, bottom, if pours then 2.4 else 0.8, if spills then brim - surface else 0.0, F64(k)])
         for n in 0..Int(room / 14.0):
-          let y = bottom - 6.0 - ink.wrap(t * (18.0 + 20.0 * ink.hash(n, k)) + ink.hash(k, n) * 200.0, 200.0)
+          let y = bottom - 6.0 - maths.wrap(t * (18.0 + 20.0 * maths.hash(n, k)) + maths.hash(k, n) * 200.0, 200.0)
           if y > surface + 7.0:
-            s.air!(a + 10.0 + (b - a - 20.0) * ink.hash(n + 3, k) + 1.5 * ink.wave(y * 0.1 + F64(n)), y, 1.4 + 2.0 * ink.hash(n, k + 5), 0.8)
+            s.air!(a + 10.0 + (b - a - 20.0) * maths.hash(n + 3, k) + 1.5 * maths.wave(y * 0.1 + F64(n)), y, 1.4 + 2.0 * maths.hash(n, k + 5), 0.8)
       if pours:
         let x0 = a + (b - a) * 0.5
-        for j in Int(s.h * 0.09 * z)..Int((surface + 3.0) * z):
-          let y = (F64(j) + 0.5) / z
-          let thin = 5.0 - 1.2 * y / s.h + 0.5 * ink.wave(y * 0.1 - t * 15.0)
-          for i in Int((x0 - thin) * z)..Int((x0 + thin) * z) + 1:
-            let u = ((F64(i) + 0.5) / z - x0) / thin
-            s.face!(i, j, u * 0.95, 0.35 * ink.wave(y * 0.07 - t * 17.0 + u * 2.0), ink.hold((1.0 - ink.abs(u)) * thin * z, 0.0, 1.0), false)
+        s.shape!(shapes.A_POUR, x0 - 7.0, s.h * 0.09, x0 + 7.0, surface + 3.0, [x0, 5.0, 1.2 / s.h, 0.0, 1.0])
         s.splash!(x0, surface + 1.0, 26.0, 17.0, 9, 1.0)
       if spills:
         # It runs over both sides
         for side in 0..2:
           let x = if side == 0 then a - 1.0 else b + 1.0
           for n in 0..5:
-            let fall = ink.wrap(t * 0.9 + F64(n) * 0.2 + F64(side) * 0.1, 1.0)
+            let fall = maths.wrap(t * 0.9 + F64(n) * 0.2 + F64(side) * 0.1, 1.0)
             s.ball!(x, brim + 2.0 + (bottom - brim) * fall * fall, 3.4 - 1.4 * fall, 1.0 - fall * 0.4, false)
       # Glass: two sides and a thick bottom
-      for j in Int((brim - 9.0) * z)..Int(bottom * z):
-        for i in 0..Int(3.0 * z):
-          let v = (F64(i) + 0.5) / z / 1.5 - 1.0
-          s.glass!(Int(a * z) + i, j, 1.1 - 0.6 * ink.abs(v), 1.0)
-          s.glass!(Int(b * z) - i, j, 0.95 - 0.6 * ink.abs(v), 1.0)
+      s.shape!(shapes.A_WALL, a, brim - 9.0, a + 3.0, bottom, [a, 1.1])
+      s.shape!(shapes.A_WALL, b - 3.0, brim - 9.0, b, bottom, [b - 3.0, 0.95])
       s.rod!(a, bottom - 3.0, b, bottom + 3.0, false, true)
       # Where 100 is
-      for i in Int((a + 3.0) * z)..Int((b - 3.0) * z):
-        if ink.wrap(F64(i) / z - a, 9.0) < 5.0:
-          for j in 0..Int(1.6 * z):
-            s.dot!(i, Int(brim * z) + j, ink.WHITE, 0.85)
+      s.shape!(shapes.A_DASHES, a + 3.0, brim, b - 3.0, brim + 1.6, [a])

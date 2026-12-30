@@ -15,7 +15,10 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
 * `programs/` has the code on the page. An excerpt is what stands between `# @name` and `# @end`. Some of the programs run in the page.
   What the compiler, the tests and the tasks print is recorded by `build.py`.
 * `page/` has the text, the style and the script. `art.water` draws the pictures, one after another, whenever the page asks for one.
-  `ink.water` has what they share: the light, the grain and the materials. `liquid.water` moves and draws the liquid. `painter.js` runs them in workers, so that the page scrolls while they work.
-  `pixels.water` and `numbers.water` are two macros: for pictures in the source, and for structs that are filled from the page's numbers.
+  * A picture is a list of shapes, a `Sheet` of `ink.water`, which also has the light, the grain and the materials. `liquid.water` moves the liquid.
+  * `shapes.water` has a function for each shape that gives the color of a pixel. `@shader`, a macro in `shader.water`, makes a program for the GPU of them.
+  * `cap Paint` in `paint.water` has two handlers: one sends the shapes to the GPU, the other calls the same functions for each pixel.
+  * With a GPU all pictures that can be seen are on one canvas behind the text, drawn in the page's own frame. Without one, `painter.js` runs in workers, so that the page scrolls while they work.
+  * `pixels.water` and `numbers.water` are two more macros: for pictures in the source, and for structs that are filled from the page's numbers.
 * `wasm/` runs programs as WebAssembly. `wasm.c` is the runtime without an operating system, and `water.js` is what a program reaches of the page.
 * `fonts/` has OpenMono and Anton with their license, the SIL Open Font License 1.1.

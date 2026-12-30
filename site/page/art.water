@@ -6,11 +6,13 @@ import dragon
 import duck
 import foam
 import ink
+import maths
 import liquid
-import numbers
+import paint
 import pipes
 import pool
 import ripple
+import shapes
 import tape
 #import "art.h" as c
 
@@ -22,9 +24,11 @@ struct Wish:
   w: F64
   t: F64
   n: [F64]
+  # Whether the page has a GPU for it
+  gpu: Bool
 
 cap Page:
-  # Waits until the page wants a picture.
+  # Waits until the page wants a picture
   fn next() -> Wish
   fn show(pixels: [U32], wide: Int, tall: Int)
 
@@ -41,63 +45,54 @@ impl Page for Browser:
     var n = []
     for i in 0..Int(c.art_number(4)):
       n.push!(c.art_number(5 + i))
-    Wish(which: which, wide: Int(c.art_number(0)), tall: Int(c.art_number(1)), w: c.art_number(2), t: c.art_number(3), n: n)
+    Wish(which: which, wide: Int(c.art_number(0)), tall: Int(c.art_number(1)), w: c.art_number(2), t: c.art_number(3), n: n, gpu: c.art_gpu() == 1)
   fn show(self, pixels: [U32], wide: Int, tall: Int):
     c.art_show(pixels, wide, tall, self.ffi)
 
-fn main(ffi: cap Ffi.Unsafe):
-  with page: Page = Browser.new()
-  var sheet = ink.Sheet.new()
-  var form = ink.Form.new()
-  # These pictures remember something. The larger ones are made when they are wanted first
-  var pipe = pipes.Pipe.new()
-  var glasses = bar.Bar.new()
-  var top: [pool.Pool] = []
-  var water: [liquid.Liquid] = []
-  while true:
-    let wish = page.next()
+# The pictures that remember something. The larger ones are made when they are wanted first
+struct Studio:
+  form: ink.Form
+  pipe: pipes.Pipe
+  glasses: bar.Bar
+  top: [pool.Pool]
+  water: [liquid.Liquid]
+
+  fn new() -> Studio:
+    Studio(form: ink.Form.new(), pipe: pipes.Pipe.new(), glasses: bar.Bar.new(), top: [], water: [])
+
+  fn draw(self: inout Self, wish: Wish, paint: cap paint.Paint):
     let n = wish.n
-    let w = F64(wish.wide)
-    let h = F64(wish.tall)
+    var sheet = ink.Sheet.new(wish.wide, wish.tall, wish.w, wish.t)
     match wish.which:
       # How many steps the waves take, how far the text reaches, where the pointer is, and x, y, radius and force of all that hits the water
       0:
         # A multiple of four, so that the numbers fit into vectors
         let cols = min(400, Int(wish.w / 5.0)) / 4 * 4
-        let rows = Int(F64(cols) * h / w) + 1
-        if top.len() == 0 or top[0].cols != cols + 2 * pool.MORE or top[0].rows != rows + 2 * pool.MORE:
-          top = [pool.Pool.new(cols, rows)]
+        let rows = Int(F64(cols) * F64(wish.tall) / F64(wish.wide)) + 1
+        if self.top.len() == 0 or self.top[0].cols != cols + 2 * pool.MORE or self.top[0].rows != rows + 2 * pool.MORE:
+          self.top = [pool.Pool.new(cols, rows)]
         let cell = F64(cols) / wish.w
         for i in 0..(n.len() - 4) / 4:
-          top[0].press!(n[4 + i * 4] * cell, n[5 + i * 4] * cell, n[6 + i * 4], n[7 + i * 4])
+          self.top[0].press!(n[4 + i * 4] * cell, n[5 + i * 4] * cell, n[6 + i * 4], n[7 + i * 4])
         for _ in 0..Int(n[0]):
-          top[0].move!()
-        sheet.start!(wish.wide, wish.tall, wish.w, wish.t)
-        top[0].paint!(&sheet, n[1], n[2] * cell, n[3] * cell)
-        page.show(sheet.pixels, wish.wide, wish.tall)
-        continue
+          self.top[0].move!()
+        self.top[0].paint!(&sheet, n[1], n[2] * cell, n[3] * cell)
       # How many particles, the time since the last picture, where the pointer is, how it moved, whether it pulls, and how hard it splashes
       1:
-        if water.len() == 0 or water[0].x.len() != Int(n[0]):
-          water = [liquid.Liquid.new(Int(n[0]))]
+        if self.water.len() == 0 or self.water[0].x.len() != Int(n[0]):
+          self.water = [liquid.Liquid.new(Int(n[0]))]
         if n[7] > 0.0:
-          water[0].splash!(n[2], n[3], n[7])
+          self.water[0].splash!(n[2], n[3], n[7])
         if n[1] > 0.0:
-          water[0].move!(liquid.Hand(x: ink.hold(n[2], 108.0, 788.0), y: ink.hold(n[3], 100.0, 316.0), dx: n[4], dy: n[5], pull: n[6]), n[1])
-        sheet.start!(wish.wide, wish.tall, wish.w, wish.t)
-        water[0].paint!(&sheet)
-        page.show(sheet.pixels, wish.wide, wish.tall)
-        continue
-      _ -> ()
-    sheet.start!(wish.wide, wish.tall, wish.w, wish.t)
-    match wish.which:
+          self.water[0].move!(liquid.Hand(x: maths.hold(n[2], 108.0, 788.0), y: maths.hold(n[3], 100.0, 316.0), dx: n[4], dy: n[5], pull: n[6]), n[1])
+        self.water[0].paint!(&sheet)
       2:
-        glasses.move!(bar.Order.of(n))
-        glasses.paint(&sheet)
+        self.glasses.move!(bar.Order.of(n))
+        self.glasses.paint(&sheet)
       3:
         let flow = pipes.Flow.of(n)
-        pipe.move!(flow)
-        pipe.paint(&sheet, flow)
+        self.pipe.move!(flow)
+        self.pipe.paint(&sheet, flow)
       4 -> pipes.Tubes.of(n).paint(&sheet)
       5 -> pipes.Tank.of(n).paint(&sheet)
       6 -> pipes.Lanes.of(n).paint(&sheet)
@@ -105,8 +100,25 @@ fn main(ffi: cap Ffi.Unsafe):
       8 -> devices.Disk.of(n).paint(&sheet)
       9 -> foam.Foam.of(n).paint(&sheet)
       10 -> tape.Tape.of(n).paint(&sheet)
-      11 -> dragon.Lift.of(n).paint(&sheet, &form)
-      12 -> duck.paint(&sheet)
-      13 -> ripple.Ripple.of(n).paint(&sheet)
-      _ -> ripple.Ring.of(n).paint(&sheet)
-    page.show(sheet.pixels, wish.wide, wish.tall)
+      11 -> dragon.Lift.of(n).paint(&sheet, &self.form)
+      _ -> duck.paint(&sheet)
+    paint.draw(sheet)
+
+fn main(ffi: cap Ffi.Unsafe):
+  with page: Page = Browser.new()
+  let tables = ink.Tables.new()
+  let gpu = paint.Gpu.new(shapes.PAINT_GLSL, tables)
+  let cpu = paint.Cpu.new(tables)
+  var studio = Studio.new()
+  while true:
+    let wish = page.next()
+    if wish.which > 12:
+      # These lie over the text, so they are pixels that one can see through
+      let sheet = ink.Sheet.new(wish.wide, wish.tall, wish.w, wish.t)
+      page.show(if wish.which == 13 then ripple.Ripple.of(wish.n).paint(sheet) else ripple.Ring.of(wish.n).paint(sheet), wish.wide, wish.tall)
+    else if wish.gpu:
+      with paint: paint.Paint = gpu
+      studio.draw!(wish)
+    else:
+      with paint: paint.Paint = cpu
+      studio.draw!(wish)

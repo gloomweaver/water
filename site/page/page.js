@@ -90,19 +90,49 @@ const prog = (a, d) => (calm.matches ? 1 : clamp((now() - a) / d));
 const ready = art.start().catch((e) => console.error(e));
 const films = [];
 // Without motion a picture is only drawn again when something in it changed
-const touch = () => calm.matches && films.forEach((s) => s.seen && s.draw(0));
+const touch = () => calm.matches && (art.glass ? sweep(0) : films.forEach((s) => s.seen && s.draw(0)));
+
+// All pictures that can be seen, in one frame. Their canvas is a bit higher than the window and lies behind the text. It moves with the
+// page and is only put somewhere else together with new pictures, so they never come apart from the text
+const AROUND = 150;
+let sweeping = 0;
+function sweep(dt) {
+  const cv = $("#glass"),
+    seen = films.filter((s) => s.seen && s.place());
+  if (!seen.length) return;
+  const wide = document.documentElement.clientWidth,
+    high = innerHeight + 2 * AROUND,
+    z = Math.min(devicePixelRatio, 2),
+    top = Math.round(clamp(scrollY - AROUND, 0, Math.max(0, document.documentElement.offsetHeight - high)));
+  if (cv.wide != wide || cv.high != high) {
+    cv.style.width = (cv.wide = wide) + "px";
+    cv.style.height = (cv.high = high) + "px";
+  }
+  cv.style.transform = `translateY(${top}px)`;
+  art.glass.clear(Math.round(wide * z), Math.round(high * z));
+  for (const s of seen) s.show(dt, z, top - scrollY);
+}
+function swept(ms) {
+  if (calm.matches || !films.some((s) => s.seen)) return (sweeping = 0);
+  requestAnimationFrame(swept);
+  sweep(clamp(ms - (sweeping || ms), 0, 100) / 1000);
+  sweeping = ms;
+}
+
+// Without motion the canvas still has to follow the page
+addEventListener("scroll", () => art.glass && touch(), { passive: true });
+addEventListener("resize", () => art.glass && touch());
 
 // A picture with every pixel of the screen. `make` gives the numbers for a picture, after `dt` seconds, and `most` is the largest
 // width in pixels
 let beat = 16; // milliseconds between two frames of the screen
 function film(cv, pic, make, most) {
-  const cx = cv.getContext("2d"),
-    s = { w: 0, h: 0, seen: false },
+  const s = { w: 0, h: 0, seen: false },
     who = films.push(s) - 1;
   let w,
     h,
-    old, // the last pixels, to use their memory again
-    busy = false,
+    // How many pictures were asked for and are not here. Two, so that one that comes late does not hold up the next one
+    open = 0,
     again = false,
     fine = 1, // less than 1 on computers that are too slow for every pixel
     count = 0,
@@ -120,17 +150,11 @@ function film(cv, pic, make, most) {
   s.draw = async (dt) => {
     // On a tab that is not shown it has no size, and there is nothing to draw
     if (!s.w || !s.h) return;
-    if (busy) return (again = true);
-    busy = true;
-    const done = await art.draw(who, { pic, w, h, wide: s.w, t: calm.matches ? 2 : now(), numbers: make(dt), old });
-    busy = false;
+    if (open > (calm.matches ? 0 : 1)) return (again = true);
+    open++;
+    const done = await art.draw(who, { pic, w, h, wide: s.w, t: calm.matches ? 2 : now(), numbers: make(dt) });
+    open--;
     if (!done) return;
-    if (cv.width != done.w || cv.height != done.h) {
-      cv.width = done.w;
-      cv.height = done.h;
-    }
-    old = done.pixels;
-    cx.putImageData(new ImageData(new Uint8ClampedArray(old), done.w, done.h), 0, 0);
     // The first pictures are slower. After them it finds out once how many pixels this computer can do
     if (++count > 20) cost += done.took / 40;
     if (count == 60) {
@@ -145,13 +169,30 @@ function film(cv, pic, make, most) {
       if (calm.matches) s.draw(0);
     }
   };
+  // The same on the canvas for all
+  let box;
+  s.place = () => (box = cv.getBoundingClientRect()).width > 0 && box.height > 0;
+  s.show = (dt, z, top) => {
+    s.w = box.width;
+    s.h = box.height;
+    art.paint({
+      pic,
+      x: Math.round(box.left * z),
+      y: Math.round((box.top - top) * z),
+      w: Math.round(s.w * z),
+      h: Math.round(s.h * z),
+      wide: s.w,
+      t: calm.matches ? 2 : now(),
+      numbers: make(dt),
+    });
+  };
   let before = 0;
   const loop = (ms) => {
     if (!s.seen || calm.matches) return;
     requestAnimationFrame(loop);
     if (ms > before) beat = mix(beat, Math.min(ms - before, 34), 0.05);
     before = ms;
-    if (busy) return;
+    if (open > 1) return;
     const dt = clamp(ms - last, 0, 100) / 1000;
     last = ms;
     s.draw(dt);
@@ -160,20 +201,29 @@ function film(cv, pic, make, most) {
     if (!s.seen) return;
     s.first?.();
     s.first = null;
+    if (art.glass) {
+      if (calm.matches) sweep(0);
+      else if (!sweeping) requestAnimationFrame(swept);
+      return;
+    }
     s.draw(0);
     requestAnimationFrame(loop);
   };
   size();
   ready.then(() => {
+    if (!art.glass) art.hang(who, cv);
     new ResizeObserver(() => {
       size();
-      if (s.seen) s.draw(0);
+      if (s.seen) art.glass ? touch() : s.draw(0);
     }).observe(cv);
-    new IntersectionObserver((e) => {
-      const was = s.seen;
-      s.seen = e[0].isIntersecting;
-      if (!was) show();
-    }).observe(cv);
+    new IntersectionObserver(
+      (e) => {
+        const was = s.seen;
+        s.seen = e[0].isIntersecting;
+        if (!was) show();
+      },
+      { rootMargin: art.glass ? AROUND + "px 0px" : "0px" },
+    ).observe(cv);
     calm.addEventListener("change", show);
   });
   return s;
@@ -250,7 +300,7 @@ for (const b of $$(".cmd"))
     setTimeout(() => (e.textContent = "copy"), 1600);
   };
 
-// Numbers, from the README of v0.2.0
+// Numbers, from the README of v0.3.0
 const BENCH = [
   [
     "program",
@@ -362,7 +412,7 @@ const BENCH = [
         g[i] ^= 1;
         b.setAttribute("aria-pressed", !!g[i]);
         show();
-        if (calm.matches) bar.draw(0);
+        touch();
       }),
   );
   show();
@@ -883,9 +933,9 @@ for (const l of $$("[data-tabs]")) l.pick(0);
 ready.then(() => {
   const strip = async (pic, wide, h, count, name) => {
     const cv = document.createElement("canvas"),
-      done = await art.draw(1, { pic, w: (cv.width = wide * 2), h: (cv.height = h * 2 * count), wide, t: 0, numbers: [count] });
+      done = await art.draw(-1, { pic, w: (cv.width = wide * 2), h: (cv.height = h * 2 * count), wide, t: 0, numbers: [count] });
     if (!done) return;
-    cv.getContext("2d").putImageData(new ImageData(new Uint8ClampedArray(done.pixels), cv.width, cv.height), 0, 0);
+    cv.getContext("2d").putImageData(new ImageData(done.pixels, cv.width, cv.height), 0, 0);
     cv.toBlob((b) => document.documentElement.style.setProperty(name, `url(${URL.createObjectURL(b)})`));
   };
   strip("ripple", 320, 28, 48, "--ripple");

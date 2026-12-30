@@ -1,6 +1,8 @@
 # Three glasses: still water, one with gas, and one with ice in the rain. A pointer that passes through makes the water swing.
 import ink
+import maths
 import numbers
+import shapes
 
 const FULL = 0.7
 
@@ -41,30 +43,31 @@ struct Bar:
     for k in 0..3:
       var g = self.glasses[k]
       let filling = want[k] and g.level < FULL
-      g.pour = ink.hold(g.pour + (if filling then dt * 7.0 else dt * -9.0), 0.0, 1.0)
+      g.pour = maths.hold(g.pour + (if filling then dt * 7.0 else dt * -9.0), 0.0, 1.0)
       if filling:
         g.level = min(FULL, g.level + dt * 0.62 * g.pour)
-        g.bend += 2.2 * (ink.hash(Int(self.t * 60.0), k) - 0.5) * dt * 60.0 * 0.12
-        g.turn += 2.6 * (ink.hash(k, Int(self.t * 60.0)) - 0.5) * dt * 60.0 * 0.1
+        g.bend += 2.2 * (maths.hash(Int(self.t * 60.0), k) - 0.5) * dt * 60.0 * 0.12
+        g.turn += 2.6 * (maths.hash(k, Int(self.t * 60.0)) - 0.5) * dt * 60.0 * 0.1
       if not want[k]:
         g.level = max(0.0, g.level - dt * 1.5)
       if at == k:
         g.turn += dx * 0.02
-        g.bend += ink.abs(dx) * 0.008
+        g.bend += maths.abs(dx) * 0.008
       g.turn += (g.tilt * -90.0 - g.turn * 1.5) * dt
       g.bend += (g.bow * -240.0 - g.bend * 2.4) * dt
-      g.tilt = ink.hold(g.tilt + g.turn * dt, -0.36, 0.36)
-      g.bow = ink.hold(g.bow + g.bend * dt, -0.12, 0.12)
+      g.tilt = maths.hold(g.tilt + g.turn * dt, -0.36, 0.36)
+      g.bow = maths.hold(g.bow + g.bend * dt, -0.12, 0.12)
       self.glasses[k] = g
 
   fn paint(self, s: inout ink.Sheet):
+    # The water here has its own time, which stops with it
+    s.t = self.t
     for k in 0..3:
       self.glass(&s, k, (F64(k) + 0.5) * s.w / 3.0, s.w / 3.0)
 
   fn glass(self, s: inout ink.Sheet, k: Int, cx: F64, room: F64):
     let high = s.h
     let g = self.glasses[k]
-    let z = s.z
     let t = self.t
     let r0 = min(room * 0.36, high * 0.27)
     let top = high * 0.17
@@ -75,93 +78,42 @@ struct Bar:
     let surface = ground - g.level * (tall - 9.0)
     let rs = r0 * (1.0 - 0.2 * (surface - top) / tall) - 3.0
     let wet = g.level > 0.01
-    let from = Int((cx - r0 * 1.35) * z)
-    let to = Int((cx + r0 * 1.35) * z)
     let full = g.level / FULL
-    # The light that went through, on the table
-    for j in Int((bottom - 4.0) * z)..min(s.tall, Int((bottom + 26.0) * z)):
-      for i in from..to:
-        let u = ((F64(i) + 0.5) / z - cx - 5.0) / (r0 * 1.15)
-        let v = ((F64(j) + 0.5) / z - bottom - 6.0) / 13.0
-        let d = u * u + v * v
-        if d < 1.0:
-          let a = u * 6.0 + 1.6 * ink.wave(v * 2.6 + t * 1.1 + F64(k) * 2.0 + g.tilt * 9.0)
-          let line = 1.0 - ink.abs(ink.wave(a + 0.9 * ink.wave(u * 9.0 - t * 0.8)))
-          let light = (0.2 + 0.85 * line * line * line) * full
-          s.ink!(i, j, ink.BLUE, light, 1.0 - d)
-          if line > 0.85:
-            s.ink!(i, j, ink.PALE, light, (1.0 - d) * ink.smooth(0.85, 0.95, line))
+    s.shape!(shapes.A_SHADOW, cx + 5.0 - r0 * 1.15, bottom - 7.0, cx + 5.0 + r0 * 1.15, bottom + 19.0, [cx + 5.0, bottom + 6.0, r0 * 1.15, F64(k) * 2.0 + g.tilt * 9.0, full])
     if wet:
-      for j in Int((surface - r0 * 0.5) * z)..Int((bottom + 1.0) * z):
-        let y = (F64(j) + 0.5) / z
-        let r = r0 * (1.0 - 0.2 * (y - top) / tall) - 3.0
-        let depth = ink.hold((y - surface) / (ground - surface + 1.0), 0.0, 1.0)
-        let shade = ink.mix(-0.05, 0.6, depth * depth * depth)
-        # Far below the surface nothing of it can be felt
-        let still = y - surface > 0.9 * rs + 17.0
-        let bend = 1.4 * ink.wave(y * 0.04 - t * 0.8) + y * 0.045 + t * 0.5
-        let left = Int((cx - r) * z)
-        # The water turns slowly, so every fourth pixel is enough to know how
-        var swirl = 0.0
-        var next = ink.wave(((F64(left) + 0.5) / z - cx) / r * 2.6 + bend)
-        for i in left..Int((cx + r) * z) + 1:
-          let u = ((F64(i) + 0.5) / z - cx) / r
-          if i - left & 3 == 0:
-            swirl = next
-            next = ink.wave((u + 4.0 / (z * r)) * 2.6 + bend)
-          let swirl = swirl + (next - swirl) * F64(i - left & 3) * 0.25
-          if ink.abs(u) < 1.0:
-            let round = ink.round(u)
-            # How much of the pixel is inside, for smooth edges
-            let side = ink.hold((1.0 - ink.abs(u)) * r * z, 0.0, 1.0)
-            let low = ink.hold((ground + (r * flat * 0.8) * round - y) * z, 0.0, 1.0)
-            if still:
-              s.face!(i, j, u * 0.95 + 0.16 * swirl * round, shade * round + 0.14 * swirl, side * low, false)
-              continue
-            let swing = (g.tilt * u + g.bow * (2.0 * u * u - 1.0)) * rs + 0.7 * ink.wave(u * 9.0 + t * 5.0) * g.pour
-            let away = y - surface - swing
-            let front = rs * flat * round
-            if away > front - 1.0 / z and low > 0.0:
-              # The body, lit like a round thing
-              let deep = ink.smooth(0.0, 16.0, away - front)
-              s.face!(i, j, u * 0.95 + 0.16 * swirl * round, ink.mix(-0.86, shade, deep) * round + 0.14 * swirl * deep, side * low, false)
-            if away < front and away > 0.0 - front:
-              # Its surface, seen from a bit above
-              let v = away / (rs * flat)
-              let rip = ink.wave((u * u + v * v) * 11.0 - t * 7.0) * (0.12 + 0.5 * g.pour) + ink.wave(u * 5.0 + v * 3.0 + t * 1.7) * 0.25
-              s.face!(i, j, ink.hold(-0.12 + 0.4 * rip * u - g.tilt * 0.8, -1.0, 1.0), ink.hold(-0.62 + 0.24 * v + 0.3 * rip, -1.0, 1.0), side * min(1.0, (front - ink.abs(away)) * z), false)
+      s.shape!(shapes.A_WATER, cx - r0, surface - r0 * 0.5, cx + r0, bottom + 1.0, [cx, r0, top, tall, surface, g.tilt, g.bow, g.pour])
     # What moves in it
     if k == 1 and wet:
       for n in 0..34:
-        let speed = 26.0 + 34.0 * ink.hash(n, 5)
+        let speed = 26.0 + 34.0 * maths.hash(n, 5)
         let way = ground - surface - 2.0
-        let up = t * speed + ink.hash(n, 9) * 400.0
+        let up = t * speed + maths.hash(n, 9) * 400.0
         let turn = Int(up / 170.0)
         let y = ground - 2.0 - (up - F64(turn) * 170.0)
-        let lane = (ink.hash(n, turn) * 2.0 - 1.0) * 0.8
+        let lane = (maths.hash(n, turn) * 2.0 - 1.0) * 0.8
         if y > ground - way:
           let grown = (ground - y) / 170.0
-          let x = cx + lane * (rs - 5.0) + 1.6 * ink.wave(y * 0.11 + F64(n))
-          s.air!(x, y + (g.tilt * lane) * rs * grown, 1.1 + 2.6 * grown + 1.2 * ink.hash(n, 2), 0.95)
+          let x = cx + lane * (rs - 5.0) + 1.6 * maths.wave(y * 0.11 + F64(n))
+          s.air!(x, y + (g.tilt * lane) * rs * grown, 1.1 + 2.6 * grown + 1.2 * maths.hash(n, 2), 0.95)
       # At the top they jump
       for n in 0..7:
         let age = t * 1.7 + F64(n) * 0.37
         let turn = Int(age)
         let a = age - F64(turn)
-        let x = cx + (ink.hash(n, turn) * 1.7 - 0.85) * rs + (ink.hash(turn, n) - 0.5) * 14.0 * a
-        s.ball!(x, surface - 42.0 * a * (1.0 - a) * (0.4 + ink.hash(turn, n + 9)), 1.0, full * (1.0 - a), false)
+        let x = cx + (maths.hash(n, turn) * 1.7 - 0.85) * rs + (maths.hash(turn, n) - 0.5) * 14.0 * a
+        s.ball!(x, surface - 42.0 * a * (1.0 - a) * (0.4 + maths.hash(turn, n + 9)), 1.0, full * (1.0 - a), false)
     if k == 2 and wet:
       for n in 0..3:
         let o = [-0.42, 0.4, 0.02][n]
         let size = rs * [0.27, 0.3, 0.26][n]
-        let sway = ink.wave(t * 1.3 + o * 7.0)
+        let sway = maths.wave(t * 1.3 + o * 7.0)
         let y = surface + (g.tilt * o + g.bow) * rs + size * [0.45, 0.35, 1.9][n] + 1.5 * sway
         ice(&s, cx + o * rs + sway, min(y, ground - size), size, [0.3, -0.35, 0.7][n] + sway * 0.1 + g.tilt * 1.4, surface + 3.0)
       for n in 0..9:
-        let age = t * 1.25 + ink.hash(n, 3)
+        let age = t * 1.25 + maths.hash(n, 3)
         let turn = Int(age)
         let a = age - F64(turn)
-        let x = cx + (ink.hash(n, turn + 5) * 1.7 - 0.85) * rs
+        let x = cx + (maths.hash(n, turn + 5) * 1.7 - 0.85) * rs
         let y = a * a * (surface + 40.0) - 20.0
         if y < surface:
           for k in 0..6:
@@ -170,79 +122,17 @@ struct Bar:
           s.ball!(x + (y - surface) * 0.5, surface - (y - surface) * 0.6, 1.0, full * 0.8, false)
           s.ball!(x - (y - surface) * 0.4, surface - (y - surface) * 0.75, 0.8, full * 0.8, false)
     if g.pour > 0.0:
-      for j in 0..Int(surface * z):
-        let y = (F64(j) + 0.5) / z
-        let thick = (4.6 - 1.8 * y / high + 0.6 * ink.wave(y * 0.12 - t * 16.0)) * g.pour
-        let middle = cx + 1.2 * ink.wave(y * 0.05 - t * 9.0)
-        for i in Int((middle - thick) * z)..Int((middle + thick) * z) + 1:
-          let u = ((F64(i) + 0.5) / z - middle) / thick
-          let inside = ink.hold((1.0 - ink.abs(u)) * thick * z, 0.0, 1.0)
-          s.face!(i, j, u * 0.95, 0.3 * ink.wave(y * 0.07 - t * 17.0 + u * 2.0), inside, false)
+      s.shape!(shapes.A_POUR, cx - 8.0, 0.0, cx + 8.0, surface, [cx, 4.6, 1.8 / high, 1.2, g.pour])
       for n in 0..12:
-        let age = t * 3.1 + ink.hash(n, 1)
+        let age = t * 3.1 + maths.hash(n, 1)
         let turn = Int(age)
         let a = age - F64(turn)
-        let side = ink.hash(n, turn) * 2.0 - 1.0
-        s.ball!(cx + side * (4.0 + 34.0 * a), surface - 70.0 * a * (0.9 - a) * (0.3 + ink.hash(turn, n)), 1.7 - a, g.pour, false)
+        let side = maths.hash(n, turn) * 2.0 - 1.0
+        s.ball!(cx + side * (4.0 + 34.0 * a), surface - 70.0 * a * (0.9 - a) * (0.3 + maths.hash(turn, n)), 1.7 - a, g.pour, false)
     # The glass itself: light on its walls, a thick ground, and the rim
-    for j in Int((top - r0 * flat - 2.0) * z)..Int((bottom + r0 * flat + 2.0) * z):
-      let y = (F64(j) + 0.5) / z
-      let f = ink.hold((y - top) / tall, 0.0, 1.0)
-      let r = r0 * (1.0 - 0.2 * f)
-      for i in from..to:
-        let x = (F64(i) + 0.5) / z
-        let u = (x - cx) / r
-        let a = ink.abs(u)
-        if a < 1.05:
-          let rim = (y - top) / (r0 * flat)
-          # Most of the middle is clear glass
-          continue if a < 0.58 and rim > 1.2 and y < ground
-          let round = ink.round(u)
-          # How much of the pixel is glass: its walls are straight, and its ground is round
-          let v = (y - bottom) / (r * flat)
-          let walls = (1.0 - a) * r
-          let under = (1.0 - u * u - v * v) * 0.5 / (ink.sqrt(u * u + v * v / (flat * flat)) + 0.001) * r
-          let inside = ink.hold(0.5 + (if v > 0.0 then min(walls, under) else walls) * z, 0.0, 1.0) * ink.smooth(0.0, 0.6, rim)
-          var light = 0.0
-          if inside > 0.0:
-            light = 0.02 + 0.6 * ink.smooth(0.9, 0.985, a) + 0.1 * ink.smooth(0.6, 1.0, a)
-            let left = (u + 0.74 + 0.02 * f) * 17.0
-            let right = (u - 0.83) * 30.0
-            light += 0.62 * ink.fade(left * left) * ink.smooth(0.05, 0.14, f) * ink.smooth(0.93, 0.7, f) + 0.34 * ink.fade(right * right) * ink.smooth(0.2, 0.4, f)
-            let low = y - ground - r * flat * 0.8 * round
-            if low > 0.0:
-              light += 0.12 + 0.75 * ink.fade((low - 6.0) * (low - 6.0) * 0.12) * (0.35 + 0.65 * ink.smooth(0.7, -0.5, u))
-            s.glass!(i, j, light * 1.5, inside)
-          # The rim, brighter in front than behind
-          if rim < 1.2:
-            let across = (x - cx) / r0
-            let ring = ink.sqrt(across * across + rim * rim) - 1.0
-            let near = ink.smooth(-0.5, 0.5, rim)
-            # Seen from the side, only its inner half shows
-            let thin = if ring > 0.0 then ink.mix(1.0, 3.5, across * across) else 1.0
-            let edge = ink.smooth(0.075, 0.025, ink.abs(ring) * thin * ink.mix(1.0, 0.75, near))
-            if edge > 0.0:
-              s.glass!(i, j, ink.mix(0.75, 1.27, near) * (0.6 + 0.4 * ink.smooth(0.6, -0.8, u)), edge)
+    s.shape!(shapes.A_GLASS, cx - r0 * 1.06, top - r0 * flat - 2.0, cx + r0 * 1.06, bottom + r0 * flat + 2.0, [cx, r0, top, tall])
 
-# A cube of ice: clear in the middle, with edges that look away from it
+# A cube of ice, turned by an angle, in water that is as high as `water`
 fn ice(s: inout ink.Sheet, x: F64, y: F64, size: F64, angle: F64, water: F64):
-  let z = s.z
-  let c = ink.wave(angle + 1.5707963)
-  let q = ink.wave(angle)
   let reach = size * 1.5
-  for j in Int((y - reach) * z)..Int((y + reach) * z) + 1:
-    for i in Int((x - reach) * z)..Int((x + reach) * z) + 1:
-      let px = (F64(i) + 0.5) / z - x
-      let py = (F64(j) + 0.5) / z - y
-      let u = px * c + py * q
-      let v = py * c - px * q
-      let d = 0.0 - ink.box(u, v, 0.0, 0.0, size, size, size * 0.3)
-      if d > 0.0:
-        let edge = ink.smooth(size * 0.36, 0.0, d)
-        let far = max(ink.abs(u), ink.abs(v)) + 0.001
-        # The way out, turned back to the page
-        let nx = (u * c - v * q) / far * edge
-        let ny = (u * q + v * c) / far * edge
-        let lit = s.sheen[ink.look(nx * 0.95, ny * 0.95)]
-        let under = ink.smooth(-2.0, 3.0, py + y - water)
-        s.ink!(i, j, if under > 0.5 then ink.PALE else ink.WHITE, lit.ink * (0.35 + 0.75 * edge), ink.hold(d * z, 0.0, 1.0) * ink.mix(1.0, 0.75, under))
+  s.shape!(shapes.A_ICE, x - reach, y - reach, x + reach, y + reach, [x, y, size, maths.wave(angle + 1.5707963), maths.wave(angle), water - y])

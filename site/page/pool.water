@@ -1,6 +1,9 @@
 # The water at the top of the page, seen from above. The pointer and the rain make waves, the waves bend the light, and the light
 # draws lines on the ground, more where many rays meet.
 import ink
+import maths
+import shader
+import shapes
 
 struct Wave:
   x: F64
@@ -38,7 +41,7 @@ struct Pool:
   fn new(wide: Int, tall: Int) -> Pool:
     let cols = wide + 2 * MORE
     let rows = tall + 2 * MORE
-    let flat = ink.many(cols * rows, F32(0.0))
+    let flat = maths.many(cols * rows, F32(0.0))
     Pool(cols: cols, rows: rows, high: flat, speed: flat, sx: flat, sy: flat, rays: flat, glint: flat)
 
   # Pushes the water down around a point
@@ -49,7 +52,7 @@ struct Pool:
       for i in max(1, Int(x - r * 2.0))..min(self.cols - 1, Int(x + r * 2.0) + 1):
         let dx = F64(i) - x
         let dy = F64(j) - y
-        self.speed[j * self.cols + i] -= F32(force * ink.fade((dx * dx + dy * dy) / (r * r)))
+        self.speed[j * self.cols + i] -= F32(force * maths.fade((dx * dx + dy * dy) / (r * r)))
 
   # Every point is pulled toward the middle of its neighbours
   fn move(self: inout Self):
@@ -83,11 +86,11 @@ struct Pool:
       var sn = []
       for i in 0..cols:
         let at = wave.x * F64(i - MORE) - wave.speed * t
-        cs.push!(F32(ink.wave(at + 1.5707963)))
-        sn.push!(F32(ink.wave(at)))
+        cs.push!(F32(maths.wave(at + 1.5707963)))
+        sn.push!(F32(maths.wave(at)))
       for j in 0..rows:
-        let c = Simd.splat<F32, 4>(F32(ink.wave(wave.y * F64(j - MORE) + 1.5707963) * wave.high))
-        let s = Simd.splat<F32, 4>(F32(ink.wave(wave.y * F64(j - MORE)) * wave.high))
+        let c = Simd.splat<F32, 4>(F32(maths.wave(wave.y * F64(j - MORE) + 1.5707963) * wave.high))
+        let s = Simd.splat<F32, 4>(F32(maths.wave(wave.y * F64(j - MORE)) * wave.high))
         let x = Simd.splat<F32, 4>(F32(wave.x))
         let y = Simd.splat<F32, 4>(F32(wave.y))
         var i = 0
@@ -115,8 +118,8 @@ struct Pool:
     let wb = Simd.load<F32, 4>([0.1875, 0.5625, 0.0625, 0.1875], at: 0) * deep
     let wc = Simd.load<F32, 4>([0.1875, 0.0625, 0.5625, 0.1875], at: 0) * deep
     let wd = Simd.load<F32, 4>([0.0625, 0.1875, 0.1875, 0.5625], at: 0) * deep
-    var xs: [F32] = ink.many(4, F32(0.0))
-    var ys: [F32] = ink.many(4, F32(0.0))
+    var xs: [F32] = maths.many(4, F32(0.0))
+    var ys: [F32] = maths.many(4, F32(0.0))
     for j in 0..rows - 1:
       for i in 0..cols - 1:
         let o = j * cols + i
@@ -150,44 +153,20 @@ struct Pool:
         let o = b * cols + a
         let sx = F64(self.sx[o])
         let sy = F64(self.sy[o])
-        let side = ink.smooth(quiet - 0.3, quiet + 0.25, F64(a - MORE) / F64(cols - 2 * MORE))
+        let side = maths.smooth(quiet - 0.3, quiet + 0.25, F64(a - MORE) / F64(cols - 2 * MORE))
         let dx = F64(a) - px
         let dy = F64(b) - py
-        let near = ink.fade((dx * dx + dy * dy) / 900.0)
-        let strong = ink.mix(0.17, 1.0, side) + 0.3 * near
+        let near = maths.fade((dx * dx + dy * dy) / 900.0)
+        let strong = maths.mix(0.17, 1.0, side) + 0.3 * near
         let rays = F64(self.rays[o]) * 0.25
-        let glint = ink.smooth(0.3, 0.52, sx * -0.55 - sy * 0.83) * strong
+        let glint = maths.smooth(0.3, 0.52, sx * -0.55 - sy * 0.83) * strong
         self.rays[o] = F32((0.05 + 0.42 * max(0.0, rays - 0.72) + 0.12 * (sx * -0.6 - sy)) * strong + 0.4 * glint)
-        self.glint[o] = F32(ink.hold(glint * 0.8 + ink.smooth(1.6, 4.5, rays) * 0.75 * strong, 0.0, 1.0))
-    # Where each pixel lies between two cells
-    let step = s.w / F64(cols - 2 * MORE) * s.z
-    var at = []
-    var part: [F32] = []
-    for i in 0..s.wide:
-      let x = (F64(i) + 0.5) / step + F64(MORE)
-      at.push!(Int(x))
-      part.push!(F32(x - F64(Int(x))))
-    var light = ink.many(cols, F32(0.0))
-    var white = ink.many(cols, F32(0.0))
-    for j in 0..s.tall:
-      let y = (F64(j) + 0.5) / step + F64(MORE)
-      let b = min(Int(y), self.rows - 2)
-      let v = Simd.splat<F32, 4>(F32(y - F64(b)))
-      var i = 0
-      while i + 4 <= cols:
-        let o = b * cols + i
-        let l = Simd.load<F32, 4>(self.rays, at: o)
-        let w = Simd.load<F32, 4>(self.glint, at: o)
-        let l2 = l + (Simd.load<F32, 4>(self.rays, at: o + cols) - l) * v
-        let w2 = w + (Simd.load<F32, 4>(self.glint, at: o + cols) - w) * v
-        l2.store(&light, at: i)
-        w2.store(&white, at: i)
-        i += 4
-      for i in 0..s.wide:
-        let a = at[i]
-        let u = part[i]
-        let l = light[a] + (light[a + 1] - light[a]) * u
-        if l > 0.03:
-          let w = F64(white[a] + (white[a + 1] - white[a]) * u)
-          let color = if w < 0.004 then ink.BLUE else Int(ink.mix(255.0, 250.0, w)) << 16 | Int(ink.mix(118.0, 240.0, w)) << 8 | Int(ink.mix(24.0, 225.0, w))
-          s.ink!(i, j, color, F64(l), 1.0)
+        self.glint[o] = F32(maths.hold(glint * 0.8 + maths.smooth(1.6, 4.5, rays) * 0.75 * strong, 0.0, 1.0))
+    var cells = []
+    for i in 0..cols * self.rows:
+      cells.push!(self.rays[i])
+      cells.push!(self.glint[i])
+      cells.push!(0.0)
+      cells.push!(0.0)
+    s.field = shader.Table(wide: cols, cells: cells)
+    s.put!(shapes.A_SEA, 0, 0, s.wide, s.tall, [F64(cols - 2 * MORE) / s.w, F64(MORE)])

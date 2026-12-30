@@ -1,0 +1,635 @@
+# What the pictures are made of, for the GPU and for computers without one. Each shape is a rectangle and a function that gives the color of
+# each pixel in it. `Sheet.put` in ink.water collects them, or draws them here.
+import maths
+import shader
+
+@shader
+const A_BALL = 0
+@shader
+const A_ROD = 1
+@shader
+const A_AIR = 2
+@shader
+const A_SPECK = 3
+@shader
+const A_STREAM = 4
+@shader
+const A_FLOW = 5
+@shader
+const A_TUBE = 6
+@shader
+const A_WHEEL = 7
+@shader
+const A_PUDDLE = 8
+@shader
+const A_LIQUID = 9
+@shader
+const A_SEA = 10
+@shader
+const A_PIPE = 11
+@shader
+const A_LEVEL = 12
+@shader
+const A_POUR = 13
+@shader
+const A_WALL = 14
+@shader
+const A_DASHES = 15
+@shader
+const A_OUTLINE = 16
+@shader
+const A_BOWL = 17
+@shader
+const A_DISK = 18
+@shader
+const A_ROOM = 19
+@shader
+const A_BUBBLE = 20
+@shader
+const A_STRIP = 21
+@shader
+const A_LENS = 22
+@shader
+const A_FOUND = 23
+@shader
+const A_TILE = 24
+@shader
+const A_LAKE = 25
+@shader
+const A_SHADOW = 26
+@shader
+const A_WATER = 27
+@shader
+const A_ICE = 28
+@shader
+const A_GLASS = 29
+@shader
+const A_SPOT = 30
+@shader
+const A_FORM = 31
+@shader
+const A_LID = 32
+@shader
+const A_BYTE = 33
+
+# A surface that looks toward x, y. The color comes from a table, and its last number says how much of the grain it takes
+@shader
+fn face(x: F64, y: F64, k: F64, i: Int, j: Int, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let c = tint.at(Int(maths.hold(x * 127.5 + 128.0, 0.0, 255.0)), Int(maths.hold(y * 127.5 + 128.0, 0.0, 255.0)))
+  let g = grain.at(i % 256, j % 256)
+  let light = (1.0 + c.a * g.r) * k
+  shader.Color(r: c.r * light, g: c.g * light, b: c.b * light, a: k)
+
+@shader
+fn nothing() -> shader.Color:
+  shader.Color(r: 0.0, g: 0.0, b: 0.0, a: 0.0)
+
+# Light on glass, which hides nothing where there is none
+@shader
+fn gleam(light: F64, k: F64, i: Int, j: Int, grain: shader.Table) -> shader.Color:
+  lit(0.969, 0.984, 1.0, light, k * 0.8, i, j, grain)
+
+@shader
+fn white(k: F64) -> shader.Color:
+  shader.Color(r: 0.969 * k, g: 0.984 * k, b: k, a: k)
+
+@shader
+fn dark(k: F64) -> shader.Color:
+  shader.Color(r: 0.035 * k, g: 0.031 * k, b: 0.027 * k, a: k)
+
+# A color with this much light, where `k` of it can be seen
+@shader
+fn lit(red: F64, green: F64, blue: F64, light: F64, k: F64, i: Int, j: Int, grain: shader.Table) -> shader.Color:
+  let tone = maths.hold(light * 1.04 - 0.03, 0.0, 1.0)
+  let g = grain.at(i % 256, j % 256)
+  let much = maths.hold((tone + 0.65 * maths.GRAIN * min(1.0, tone * 5.0) * (1.0 - tone) * g.r) * k, 0.0, 1.0)
+  shader.Color(r: red * much, g: green * much, b: blue * much, a: much)
+
+# One color on another one
+@shader
+fn onto(top: shader.Color, under: shader.Color) -> shader.Color:
+  let k = 1.0 - top.a
+  shader.Color(r: top.r + under.r * k, g: top.g + under.g * k, b: top.b + under.b * k, a: top.a + under.a * k)
+
+# How high a ball is, from its middle to its edge
+@shader
+fn height(v: F64) -> F64:
+  maths.sqrt(max(0.0, 1.0 - v * v))
+
+# The waves in the pipe, for a point that moves with the water
+@shader
+fn flows(q: F64, v: F64) -> F64:
+  maths.wave(q * 0.055 + v * 2.1 + 1.5 * maths.wave(q * 0.021 - v * 1.3)) + 0.45 * maths.wave(q * 0.12 - v * 4.0)
+
+@shader
+fn tube_light(v: F64) -> F64:
+  let a = (v + 0.6) * 8.0
+  let b = (v - 0.72) * 13.0
+  0.04 + 1.2 * maths.smooth(0.84, 0.95, maths.abs(v)) + 0.55 * maths.fade(a * a) + 0.3 * maths.fade(b * b)
+
+# x, y is the middle of the pixel i, j on the page, z is how many pixels are one unit, t is the time, and a to h belong to the shape
+@shader
+fn round_shape(sort: Int, x: F64, y: F64, z: F64, i: Int, j: Int, a: F64, b: F64, c: F64, d: F64, e: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  if sort == A_ROD:
+    let u = (x - a) / (c - a) * 2.0 - 1.0
+    let v = (y - b) / (d - b) * 2.0 - 1.0
+    # The ends are round, too
+    let along = if e > 0.5 then v else u
+    let end = maths.smooth(0.9, 1.0, maths.abs(along)) * (if along < 0.0 then -0.6 else 0.6)
+    return face(if e > 0.5 then u * 0.96 else end, if e > 0.5 then end else v * 0.96, 1.0, i, j, tint, grain)
+  let u = (x - a) / c
+  let v = (y - b) / c
+  let far = u * u + v * v
+  return nothing() if far >= 1.0
+  if sort == A_BALL:
+    return face(u, v, d * maths.hold((1.0 - far) * c * z * 0.6, 0.0, 1.0), i, j, tint, grain)
+  # Air in water: only its edge and a reflection can be seen
+  let r = maths.sqrt(far)
+  let shine = maths.fade(((u + 0.38) * (u + 0.38) + (v + 0.42) * (v + 0.42)) * 9.0)
+  let k = min(1.0, d * maths.hold((1.0 - r) * c * z, 0.0, 1.0) * (0.08 + 0.55 * maths.smooth(0.55, 1.0, r) + shine))
+  white(k)
+
+# A square with soft edges, measured in pixels
+@shader
+fn speck(x: F64, y: F64, half: F64, light: F64, r: F64, g: F64, b: F64, i: Int, j: Int) -> shader.Color:
+  let across = min(F64(i) + 1.0, x + half) - max(F64(i), x - half)
+  let down = min(F64(j) + 1.0, y + half) - max(F64(j), y - half)
+  let k = max(0.0, across) * max(0.0, down) * light
+  shader.Color(r: r * k, g: g * k, b: b * k, a: k)
+
+# Water that falls out of the pipe at `hole` in a round stream, which gets thinner, twists, and is torn at its end
+@shader
+fn stream(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, y0: F64, ground: F64, hole: F64, out: F64, low: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let down = (y - y0) / (ground - y0)
+  let thin = out * (0.94 - 0.24 * down + 0.07 * down * maths.wave(y * 0.11 - t * 13.0))
+  let middle = hole + 2.4 * down * down * maths.wave(y * 0.045 - t * 7.0)
+  let u = (x - middle) / thin
+  return nothing() if maths.abs(u) >= 1.0
+  let high: F64 = height(u)
+  let p = y - 330.0 * t
+  let b: F64 = maths.wave(p * 0.05 + u * 2.6 + 1.2 * maths.wave(p * 0.021 - u))
+  face(u * 0.95 + 0.14 * b * high, 0.34 * b * high - 0.1, maths.hold(high * high * thin * z * 0.6, 0.0, 1.0) * maths.smooth(low, low - 5.0, y), i, j, tint, grain)
+
+# The water in the pipe, as far as `to`. Near the way out it turns down: its surface bends, and the waves come faster
+@shader
+fn flow(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, y0: F64, inner: F64, to: F64, hole: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let v = (y - y0) / inner
+  let front = max(0.0, x - to + inner) / inner
+  let edge = 1.0 - front * front - v * v
+  return nothing() if edge <= 0.0
+  let high = height(v)
+  let near = maths.smooth(hole - inner * 3.0, hole + inner * 0.6, x)
+  let a = flows(x - 170.0 * t, v)
+  face(front * 0.8 + 0.24 * a * high + 0.35 * near * high, v * 0.93 + 0.17 * a * high - near * 0.4 * high, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain)
+
+# The glass of the pipe, open below at two places
+@shader
+fn tube(x: F64, y: F64, z: F64, i: Int, j: Int, y0: F64, r: F64, first: F64, second: F64, out: F64, grain: shader.Table) -> shader.Color:
+  let v = (y - y0) / r
+  let cut = v > 0.7 and (maths.abs(x - first) < out or maths.abs(x - second) < out)
+  gleam(if cut then 0.04 else tube_light(v), maths.hold((1.0 - maths.abs(v)) * r * z, 0.0, 1.0), i, j, grain)
+
+# The wheel of a valve, seen from a bit above, is a ring with six spokes
+@shader
+fn wheel(px: F64, py: F64, z: F64, i: Int, j: Int, a: F64, b: F64, turn: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = px / a
+  let v = py / b
+  let e = maths.sqrt(u * u + v * v) + 0.001
+  let steep = maths.sqrt(u * u / (a * a) + v * v / (b * b)) / e
+  let d = (e - 1.0) / steep / 3.2
+  if maths.abs(d) < 1.0:
+    return face(u / e * d * 0.9, v / e * d * 0.9 - 0.25 * height(d), maths.hold((1.0 - maths.abs(d)) * 3.2 * z, 0.0, 1.0), i, j, tint, grain)
+  if e < 1.0:
+    for n in 0..3:
+      let c = maths.wave(turn + F64(n) * 1.0471976 + 1.5707963) * a
+      let q = maths.wave(turn + F64(n) * 1.0471976) * b
+      let off = (px * q - py * c) / maths.sqrt(c * c + q * q) / 1.7
+      return face(off * 0.4, off * (if c > 0.0 then -0.9 else 0.9), maths.hold((1.0 - maths.abs(off)) * 1.7 * z, 0.0, 1.0), i, j, tint, grain) if maths.abs(off) < 1.0
+  nothing()
+
+# Water that lies on the ground. Where something falls into it there are rings
+@shader
+fn puddle(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, y0: F64, a: F64, b: F64, much: F64, falls: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = (x - x0) / a
+  let v = (y - y0) / b
+  let far = maths.sqrt(u * u + v * v) + 0.001
+  let edge = 0.9 + 0.06 * maths.wave(u * 5.0 + x0) + 0.04 * maths.wave(v * 3.0 + u * 11.0)
+  return nothing() if far >= edge
+  let rim = maths.smooth(edge - 0.22, edge, far)
+  let ring = if falls > 0.5 then 0.6 * maths.wave(far * 24.0 - t * 11.0) * maths.smooth(1.0, 0.1, far) else 0.15 * maths.wave(far * 9.0 - t * 2.0)
+  face((u * rim * 0.95 + ring * u) / far, (v * rim * 0.95 + ring * v) / far - 0.2 * (1.0 - rim), maths.hold((edge - far) * b * z, 0.0, 1.0) * min(1.0, much * 6.0), i, j, tint, grain)
+
+# A surface that is known at the points of a grid: how dense it is there, and where it looks. It ends where it is less dense than `least`.
+# u, v is the place on the grid, and `step` is how far it is to the next pixel
+@shader
+fn liquid(u: F64, v: F64, step: F64, least: F64, i: Int, j: Int, tint: shader.Table, grain: shader.Table, field: shader.Table) -> shader.Color:
+  let col = Int(u)
+  let row = Int(v)
+  let a = field.at(col, row)
+  let b = field.at(col + 1, row)
+  let c = field.at(col, row + 1)
+  let d = field.at(col + 1, row + 1)
+  let x = u - F64(col)
+  let y = v - F64(row)
+  let dense = maths.mix(maths.mix(a.r, b.r, x), maths.mix(c.r, d.r, x), y)
+  let across = (b.r - a.r + d.r - c.r) * 0.5
+  let down = (c.r - a.r + d.r - b.r) * 0.5
+  let k = maths.hold((dense - least) / (maths.sqrt(across * across + down * down + 0.0001) * step) + 0.5, 0.0, 1.0)
+  return nothing() if k <= 0.004
+  face(maths.mix(maths.mix(a.g, b.g, x), maths.mix(c.g, d.g, x), y), maths.mix(maths.mix(a.b, b.b, x), maths.mix(c.b, d.b, x), y), k, i, j, tint, grain)
+
+# ---- the sea
+
+# The light and how white it is, from the field
+@shader
+fn sea(u: F64, v: F64, i: Int, j: Int, grain: shader.Table, field: shader.Table) -> shader.Color:
+  let col = Int(u)
+  let row = Int(v)
+  let a = field.at(col, row)
+  let b = field.at(col + 1, row)
+  let c = field.at(col, row + 1)
+  let d = field.at(col + 1, row + 1)
+  let x = u - F64(col)
+  let y = v - F64(row)
+  let w = maths.mix(maths.mix(a.g, b.g, x), maths.mix(c.g, d.g, x), y)
+  lit(maths.mix(0.094, 0.882, w), maths.mix(0.463, 0.941, w), maths.mix(1.0, 0.98, w), maths.mix(maths.mix(a.r, b.r, x), maths.mix(c.r, d.r, x), y), 1.0, i, j, grain)
+
+# ---- things made of glass, and what is in them
+
+# The waves in a thin tube, for a point that moves with the water
+@shader
+fn runs(q: F64, v: F64) -> F64:
+  maths.wave(q * 0.09 + v * 1.7 + 1.4 * maths.wave(q * 0.034 - v))
+
+# A glass tube from x0 to x1, with water in it that has come as far as `to` and flows with `speed`
+@shader
+fn pipe(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, x1: F64, y0: F64, r: F64, to: F64, speed: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let v = (y - y0) / r
+  let end = max(0.0, max(x0 + r - x, x - x1 + r) / r)
+  let far = maths.sqrt(end * end + v * v)
+  return nothing() if far >= 1.0
+  let glass: shader.Color = gleam(tube_light(if v < 0.0 then -far else far), maths.hold((1.0 - far) * r * z, 0.0, 1.0), i, j, grain)
+  # The front of the water is round, and so is its start
+  let inner = r * 0.84
+  let w = v * r / inner
+  let front = max(0.0, max(x - to + inner, x0 + r - x) / inner)
+  let edge = 1.0 - front * front - w * w
+  return glass if edge <= 0.0 or x >= to
+  let a = runs(x + y0 * 3.0 - speed * t, v) * height(w)
+  let water: shader.Color = face((if x > to - inner then front else -front) + 0.26 * a, w * 0.95 + 0.16 * a, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain)
+  onto(glass, water)
+
+# The water in a tank between x0 and x1. What is above the brim holds together like a drop
+@shader
+fn level(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, x1: F64, surface: F64, bottom: F64, force: F64, above: F64, n: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = (x - x0) / (x1 - x0) * 2.0 - 1.0
+  let top = surface + force * maths.wave(x * 0.06 + t * 3.1 + n) * 0.6 + force * 0.5 * maths.wave(x * 0.13 - t * 4.3)
+  let d = y - top - above * u * u * u * u
+  return nothing() if d <= 0.0 or maths.abs(u) > 1.0
+  let deep = maths.smooth(0.0, 26.0, d)
+  let side = maths.smooth(0.72, 1.0, maths.abs(u)) * (if u < 0.0 then -0.92 else 0.92)
+  let swirl = maths.wave(x * 0.035 + y * 0.05 + 1.5 * maths.wave(y * 0.045 - t * 0.9) + t * 0.6)
+  face(side + 0.2 * swirl * deep, maths.mix(-0.9, 0.3 + 0.24 * swirl + 0.3 * maths.smooth(bottom - 30.0, bottom, y), deep), maths.hold(d * z, 0.0, 1.0), i, j, tint, grain)
+
+# Water that is poured in: how thick it is above, how much it loses on its way, and how far it sways
+@shader
+fn pour(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, thick: F64, less: F64, sway: F64, k: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let half = (thick - less * y + 0.55 * maths.wave(y * 0.11 - t * 15.5)) * k
+  let u = (x - x0 - sway * maths.wave(y * 0.05 - t * 9.0)) / half
+  return nothing() if maths.abs(u) >= 1.0
+  face(u * 0.95, 0.32 * maths.wave(y * 0.07 - t * 17.0 + u * 2.0), maths.hold((1.0 - maths.abs(u)) * half * z, 0.0, 1.0), i, j, tint, grain)
+
+# Half a ball of glass with water in it
+@shader
+fn bowl(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, level: F64, beat: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let high = r * 0.84
+  let u = x / r
+  let v = y / high
+  let e = maths.sqrt(u * u + v * v)
+  return nothing() if e >= 1.0 or v <= 0.0
+  let rim = maths.smooth(0.86, 0.95, e)
+  let gloss = maths.fade((u + 0.62) * (u + 0.62) * 70.0 + (v - 0.35) * (v - 0.35) * 9.0)
+  let glass: shader.Color = gleam(0.05 + rim * (0.95 - 0.35 * u) + 0.85 * gloss, maths.hold((1.0 - e) * r * z, 0.0, 1.0), i, j, grain)
+  let wave = 1.2 * maths.wave(x * 0.12 + t * 2.6) + 3.2 * beat * maths.wave(maths.abs(x + 22.0) * 0.35 - t * 12.0)
+  let d = y - level * high - wave
+  let inner = e / 0.9
+  return glass if inner >= 1.0 or d <= 0.0
+  let deep = maths.smooth(0.0, 9.0, d)
+  let water: shader.Color = face(u / 0.9 * (0.5 + 0.5 * inner), maths.mix(-0.85, v / 0.9 * inner, deep), maths.hold(d * z, 0.0, 1.0) * maths.hold((1.0 - inner) * r * z * 0.6, 0.0, 1.0), i, j, tint, grain)
+  onto(glass, water)
+
+# ---- a disk, and outlines of things that are not there
+
+@shader
+fn outline(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, cx: F64, cy: F64, a: F64, b: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let d: F64 = maths.box(x, y, cx, cy, a, b, 9.0)
+  return nothing() if maths.abs(d) >= 2.5 or maths.wave((x + y - t * 5.0) * 0.42) <= -0.35
+  face(d * 0.28, d * 0.28, maths.hold((2.5 - maths.abs(d)) * z, 0.0, 1.0), i, j, tint, grain)
+
+# x, y is measured from the middle of the disk, and a is half of its size
+@shader
+fn disk(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, a: F64, full: F64, tint: shader.Table, bone: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = x / a
+  let v = y / a
+  # A corner is missing, as on every disk
+  let d = -max(maths.box(x, y, 0.0, 0.0, a, a, 6.0), (u - v - 1.8) * a * 0.7)
+  return nothing() if d <= 0.0
+  let edge = maths.smooth(8.0, 0.0, d)
+  let side = if maths.abs(u) > maths.abs(v) then 1.0 else 0.0
+  let bend = 0.12 * maths.wave(x * 0.03 + y * 0.02)
+  let plate: shader.Color = face(edge * u * side * 0.95 + bend + u * 0.1, edge * v * (1.0 - side) * 0.95 + 0.2 + v * 0.1, maths.hold(d * z, 0.0, 1.0), i, j, bone, grain)
+  # The slide, a hole in it, and the label
+  let slide = -maths.box(x, y, a * -0.02, a * -0.66, a * 0.52, a * 0.34, 3.0)
+  if slide > 0.0:
+    let hole = -maths.box(x, y, a * 0.24, a * -0.66, a * 0.11, a * 0.24, 2.0)
+    let e = maths.smooth(4.0, 0.0, slide)
+    let metal: shader.Color = face(maths.hold(u * 1.6, -1.0, 1.0) * e, -0.45 + 0.3 * u - 0.4 * e, maths.hold(slide * z, 0.0, 1.0), i, j, bone, grain)
+    return onto(dark(maths.hold(hole * z, 0.0, 1.0)), onto(metal, plate))
+  let label = -maths.box(x, y, 0.0, a * 0.5, a * 0.74, a * 0.42, 4.0)
+  return plate if label <= 0.0
+  let on = maths.hold(label * z, 0.0, 1.0)
+  if full > 0.5:
+    # No room for more: the water stands up to the top of the window
+    let swell = maths.wave(x * 0.07 + t * 2.0) + 0.7 * maths.wave(x * 0.15 - t * 3.1)
+    let deep = maths.smooth(0.0, 14.0, label + swell)
+    let swirl = maths.wave(x * 0.06 + y * 0.07 + 1.3 * maths.wave(y * 0.06 - t) + t * 0.8)
+    return onto(face((1.0 - deep) * u * 1.2 + 0.24 * swirl, maths.mix((v - 0.5) * 2.2, 0.2 + 0.2 * swirl, deep), on, i, j, tint, grain), plate)
+  let row = maths.wrap(y - a * 0.2, a * 0.19)
+  let written = v > 0.2 and v < 0.82 and row < 3.0 and u > -0.6 and u < (if v > 0.6 then 0.1 else 0.58)
+  let paper: shader.Color = onto(lit(0.969, 0.984, 1.0, 0.98 - 0.12 * v, on, i, j, grain), onto(dark(on), plate))
+  onto(dark(if written then 0.9 else 0.0), paper)
+
+# ---- bubbles
+
+# The dashed walls of a room
+@shader
+fn room(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, w: F64, h: F64, grain: shader.Table) -> shader.Color:
+  let d = min(min(x - 6.0, w - 6.0 - x), min(y - 6.0, h - 6.0 - y))
+  return nothing() if maths.abs(d) >= 2.0 or maths.wave((x + y - t * 9.0) * 0.31) <= -0.35
+  lit(0.063, 0.435, 1.0, 1.1, maths.hold((2.0 - maths.abs(d)) * z, 0.0, 1.0), i, j, grain)
+
+# The skin can only be seen where we look along it, and waves run over it
+@shader
+fn bubble(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, a: F64, b: F64, phase: F64, sheen: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = x / a
+  let v = y / b
+  let far = maths.sqrt(u * u + v * v)
+  return nothing() if far >= 1.0
+  let run = maths.wave(v * 3.4 + u * 1.6 + 1.3 * maths.wave(u * 3.0 - t * 0.7 + phase) + t * 0.5 + phase)
+  let c = sheen.at(Int(maths.hold((u + 0.1 * run) * 127.5 + 128.0, 0.0, 255.0)), Int(maths.hold((v + 0.1 * run) * 127.5 + 128.0, 0.0, 255.0)))
+  let skin = maths.smooth(0.45, 0.97, far)
+  lit(c.r, c.g, c.b, c.a * (0.26 + 0.82 * skin) + 0.1 * run * skin, maths.hold((1.0 - far) * a * z, 0.0, 1.0), i, j, grain)
+
+# ---- a strip of bytes under a lens
+
+@shader
+fn strip(x: F64, y: F64, i: Int, j: Int, y0: F64, half: F64, byte: F64, grain: shader.Table) -> shader.Color:
+  let v = (y - y0) / half
+  return nothing() if maths.abs(v) >= 1.0
+  let line = if maths.abs(v) > 0.68 and maths.wrap(x, byte) < 1.2 then 0.5 else 0.0
+  onto(white(line), gleam(tube_light(v), 0.75, i, j, grain))
+
+# From x0 to x1. What is behind the end cannot be read, so the water there is wild
+@shader
+fn lens(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, x1: F64, y0: F64, tall: F64, r: F64, end: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let wild = maths.smooth(end - 14.0, end + 4.0, x)
+  let waves = (0.9 + 3.4 * wild) * maths.wave(x * 0.075 + t * 2.1 + wild * t * 4.0) + 0.7 * maths.wave(x * 0.031 - t * 1.4)
+  let middle = (x0 + x1) * 0.5
+  let d = -maths.box(x, y, middle, y0, (x1 - x0) * 0.5, tall + waves, r)
+  return nothing() if d <= 0.0
+  let edge = maths.smooth(17.0, 0.0, d)
+  let inside = maths.hold(d * z * 0.7, 0.0, 1.0)
+  # The rim looks away from the middle, and corners look both ways
+  let u = max(0.0, max(x0 + r - x, x - x1 + r)) / r * (if x < middle then -1.0 else 1.0)
+  let v = (y - y0) / tall
+  let far = maths.sqrt(u * u + v * v) + 0.001
+  let swirl = maths.wave(x * 0.05 + 1.3 * maths.wave(y * 0.05 + t * 0.8) - t * 1.2)
+  let k = maths.smooth(0.0, 0.35, edge)
+  let water: shader.Color = face(u / far * edge * 0.97 + 0.16 * swirl, v / far * edge * 0.97 + 0.1 * swirl, inside * max(k, wild), i, j, tint, grain)
+  # The middle stays clear, so that the letters can be read
+  let ray = 1.0 - maths.abs(maths.wave(x * 0.034 + y * 0.03 + 1.3 * maths.wave(y * 0.05 - t * 0.7) + t * 0.5))
+  onto(lit(0.063, 0.435, 1.0, 0.34 + 0.24 * ray * ray * ray, inside * (1.0 - k) * (1.0 - wild) * 0.8, i, j, grain), water)
+
+# A drop on a byte that was found
+@shader
+fn found(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, w: F64, high: F64, n: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = x / w
+  let v = max(0.0, maths.abs(y) - high + w) / w * (if y < 0.0 then -1.0 else 1.0)
+  let far = u * u + v * v
+  return nothing() if far >= 1.0
+  let k = maths.hold((1.0 - far) * w * z * 0.6, 0.0, 1.0)
+  onto(face(u * 0.97, v * 0.97 + 0.12 * maths.wave(y * 0.1 + t * 1.6 + n), k * maths.smooth(0.25, 0.9, far), i, j, tint, grain), shader.Color(r: 0.0, g: 0.255 * k, b: 0.706 * k, a: k))
+
+# ---- the duck
+
+# A pixel as a tile of water. a and b say which way all of it looks
+@shader
+fn tile(x: F64, y: F64, z: F64, i: Int, j: Int, half: F64, a: F64, b: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let d = -maths.box(x, y, 0.0, 0.0, half, half, half * 0.5)
+  return nothing() if d <= 0.0
+  let edge = maths.smooth(half * 0.7, 0.0, d)
+  let far = max(maths.abs(x), maths.abs(y)) + 0.001
+  face(x / far * edge * 0.92 + a * (1.0 - edge), y / far * edge * 0.92 + b * (1.0 - edge), maths.hold(d * z, 0.0, 1.0), i, j, tint, grain)
+
+@shader
+fn lake(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, level: F64, w: F64, h: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let d = y - level - 3.2 * maths.wave(x * 0.035 - t * 1.9) - 1.6 * maths.wave(x * 0.09 + t * 2.7)
+  return nothing() if d <= 0.0
+  let deep = maths.smooth(0.0, 24.0, d)
+  let swirl = maths.wave(x * 0.03 + y * 0.06 + 1.5 * maths.wave(y * 0.05 - t * 0.9) + t * 0.6)
+  let k = maths.smooth(0.0, 0.12, x / w) * maths.smooth(1.0, 0.88, x / w) * maths.smooth(h, h - 26.0, y) * 0.9
+  face(0.3 * swirl, maths.mix(-0.88, 0.25 + 0.3 * swirl, deep), k * maths.hold(d * z, 0.0, 1.0), i, j, tint, grain)
+
+# ---- a glass on a table
+
+# The light that went through, on the table. x, y goes from -1 to 1
+@shader
+fn shadow(u: F64, v: F64, t: F64, i: Int, j: Int, turn: F64, full: F64, grain: shader.Table) -> shader.Color:
+  let far = u * u + v * v
+  return nothing() if far >= 1.0
+  let a = u * 6.0 + 1.6 * maths.wave(v * 2.6 + t * 1.1 + turn)
+  let line = 1.0 - maths.abs(maths.wave(a + 0.9 * maths.wave(u * 9.0 - t * 0.8)))
+  let light = (0.2 + 0.85 * line * line * line) * full
+  onto(lit(0.525, 0.788, 1.0, light, (1.0 - far) * maths.smooth(0.85, 0.95, line), i, j, grain), lit(0.063, 0.435, 1.0, light, 1.0 - far, i, j, grain))
+
+# x is measured from the middle of the glass. The water leans to a side by `tilt` and bends by `bow`
+@shader
+fn water(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r0: F64, top: F64, tall: F64, surface: F64, tilt: F64, bow: F64, pour: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let ground = top + tall - 9.0
+  let r = r0 * (1.0 - 0.2 * (y - top) / tall) - 3.0
+  let u = x / r
+  return nothing() if maths.abs(u) >= 1.0
+  let rs = r0 * (1.0 - 0.2 * (surface - top) / tall) - 3.0
+  let round = height(u)
+  let depth = maths.hold((y - surface) / (ground - surface + 1.0), 0.0, 1.0)
+  let swirl = maths.wave(u * 2.6 + 1.4 * maths.wave(y * 0.04 - t * 0.8) + y * 0.045 + t * 0.5)
+  # How much of the pixel is inside, for smooth edges
+  let side = maths.hold((1.0 - maths.abs(u)) * r * z, 0.0, 1.0)
+  let low = maths.hold((ground + r * 0.136 * round - y) * z, 0.0, 1.0)
+  let away = y - surface - (tilt * u + bow * (2.0 * u * u - 1.0)) * rs - 0.7 * maths.wave(u * 9.0 + t * 5.0) * pour
+  let front = rs * 0.17 * round
+  # Its surface, seen from a bit above
+  let v = away / (rs * 0.17)
+  let rip = maths.wave((u * u + v * v) * 11.0 - t * 7.0) * (0.12 + 0.5 * pour) + maths.wave(u * 5.0 + v * 3.0 + t * 1.7) * 0.25
+  let lid = if away < front and away > -front then side * min(1.0, (front - maths.abs(away)) * z) else 0.0
+  let above: shader.Color = face(maths.hold(-0.12 + 0.4 * rip * u - tilt * 0.8, -1.0, 1.0), maths.hold(-0.62 + 0.24 * v + 0.3 * rip, -1.0, 1.0), lid, i, j, tint, grain)
+  return above if away <= front - 1.0 / z
+  # The body, lit like a round thing
+  let deep = maths.smooth(0.0, 16.0, away - front)
+  let body: shader.Color = face(u * 0.95 + 0.16 * swirl * round, maths.mix(-0.86, maths.mix(-0.05, 0.6, depth * depth * depth), deep) * round + 0.14 * swirl * deep, side * low, i, j, tint, grain)
+  onto(above, body)
+
+# A cube of ice: clear in the middle, with edges that look away from it. c and q are the way it is turned, and `under` is the surface
+@shader
+fn ice(x: F64, y: F64, z: F64, i: Int, j: Int, size: F64, c: F64, q: F64, under: F64, sheen: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = x * c + y * q
+  let v = y * c - x * q
+  let d = -maths.box(u, v, 0.0, 0.0, size, size, size * 0.3)
+  return nothing() if d <= 0.0
+  let edge = maths.smooth(size * 0.36, 0.0, d)
+  let far = (max(maths.abs(u), maths.abs(v)) + 0.001) / edge / 0.95
+  # The way out, turned back to the page
+  let s = sheen.at(Int(maths.hold((u * c - v * q) / far * 127.5 + 128.0, 0.0, 255.0)), Int(maths.hold((u * q + v * c) / far * 127.5 + 128.0, 0.0, 255.0)))
+  let wet = maths.smooth(-2.0, 3.0, y - under)
+  let pale = if wet > 0.5 then 1.0 else 0.0
+  lit(maths.mix(0.969, 0.525, pale), maths.mix(0.984, 0.788, pale), 1.0, s.a * (0.35 + 0.75 * edge), maths.hold(d * z, 0.0, 1.0) * maths.mix(1.0, 0.75, wet), i, j, grain)
+
+# The glass itself: light on its walls, a thick ground, and the rim
+@shader
+fn glass(x: F64, y: F64, z: F64, i: Int, j: Int, r0: F64, top: F64, tall: F64, grain: shader.Table) -> shader.Color:
+  let f = maths.hold((y - top) / tall, 0.0, 1.0)
+  let r = r0 * (1.0 - 0.2 * f)
+  let u = x / r
+  let a = maths.abs(u)
+  let rim = (y - top) / (r0 * 0.17)
+  # Most of the middle is clear glass
+  return nothing() if a >= 1.05 or a < 0.58 and rim > 1.2 and f < 0.9
+  # How much of the pixel is glass: its walls are straight, and its ground is round
+  let v = (y - top - tall) / (r * 0.17)
+  let walls = (1.0 - a) * r
+  let under = (1.0 - u * u - v * v) * 0.5 / (maths.sqrt(u * u + v * v * 34.6) + 0.001) * r
+  let inside = maths.hold(0.5 + (if v > 0.0 then min(walls, under) else walls) * z, 0.0, 1.0) * maths.smooth(0.0, 0.6, rim)
+  let left = (u + 0.74 + 0.02 * f) * 17.0
+  let right = (u - 0.83) * 30.0
+  let low = y - top - tall + 9.0 - r * 0.136 * height(u)
+  let ground = if low > 0.0 then 0.12 + 0.75 * maths.fade((low - 6.0) * (low - 6.0) * 0.12) * (0.35 + 0.65 * maths.smooth(0.7, -0.5, u)) else 0.0
+  let light = 0.02 + 0.6 * maths.smooth(0.9, 0.985, a) + 0.1 * maths.smooth(0.6, 1.0, a) + 0.62 * maths.fade(left * left) * maths.smooth(0.05, 0.14, f) * maths.smooth(0.93, 0.7, f) + 0.34 * maths.fade(right * right) * maths.smooth(0.2, 0.4, f) + ground
+  let wall: shader.Color = gleam(light * 1.5, inside, i, j, grain)
+  return wall if rim >= 1.2
+  # The rim, brighter in front than behind
+  let across = x / r0
+  let ring = maths.sqrt(across * across + rim * rim) - 1.0
+  let near = maths.smooth(-0.5, 0.5, rim)
+  # Seen from the side, only its inner half shows
+  let thin = if ring > 0.0 then maths.mix(1.0, 3.5, across * across) else 1.0
+  let edge = maths.smooth(0.075, 0.025, maths.abs(ring) * thin * maths.mix(1.0, 0.75, near))
+  onto(gleam(maths.mix(0.75, 1.27, near) * (0.6 + 0.4 * maths.smooth(0.6, -0.8, u)), edge, i, j, grain), wall)
+
+# ---- the drop and the dragon
+
+@shader
+fn spot(x: F64, y: F64, z: F64, radius: F64, light: F64, r: F64, g: F64, b: F64) -> shader.Color:
+  let k = light * maths.hold((radius - maths.sqrt(x * x + y * y)) * z + 0.5, 0.0, 1.0)
+  shader.Color(r: r * k, g: g * k, b: b * k, a: k)
+
+# Limbs that grow into each other. Every limb is a row of the field, from one end with its radius to the other
+@shader
+fn form(u: F64, v: F64, step: F64, i: Int, j: Int, from: Int, count: Int, outline: F64, much: F64, tint: shader.Table, grain: shader.Table, field: shader.Table) -> shader.Color:
+  var deep = -9.0
+  var nx = 0.0
+  var ny = 0.0
+  var sum = 0.000001
+  for n in 0..count:
+    let a = field.at(0, from + n)
+    let b = field.at(1, from + n)
+    let px = u - a.r
+    let py = v - a.g
+    let dx = b.r - a.r
+    let dy = b.g - a.g
+    let at = maths.hold((px * dx + py * dy) / (dx * dx + dy * dy + 0.0001), 0.0, 1.0)
+    let x = px - dx * at
+    let y = py - dy * at
+    let r = maths.mix(a.b, b.b, at)
+    let d2 = x * x + y * y
+    if d2 < (r + 2.0) * (r + 2.0):
+      let d = maths.sqrt(d2)
+      let inside = r - d
+      # Where two limbs meet, the gap between them fills up
+      let near = max(0.0, 3.0 - maths.abs(deep - inside))
+      deep = max(deep, inside) + near * near / 12.0
+      let high = max(0.4, maths.sqrt(max(0.0, r * r - d2)))
+      let sure = high * high * high * high
+      let far = max(r, d)
+      nx += sure * x / far
+      ny += sure * y / far
+      sum += sure
+  let k = maths.hold((deep + outline) * step, 0.0, 1.0) * much
+  return nothing() if k <= 0.0
+  let under = shader.Color(r: 0.035 * k, g: 0.035 * k, b: 0.035 * k, a: k)
+  onto(face(nx / sum, ny / sum, maths.hold(deep * step, 0.0, 1.0) * much, i, j, tint, grain), under)
+
+# Half of a ball over an eye, with a dark edge
+@shader
+fn lid(u: F64, v: F64, z: F64, i: Int, j: Int, r: F64, open: F64, much: F64, bone: shader.Table, grain: shader.Table) -> shader.Color:
+  let k = maths.hold((1.0 - u * u - v * v) * r * z * 0.6, 0.0, 1.0) * much
+  onto(dark(k * maths.hold(1.0 - maths.abs(open - v) * r * z * 0.4, 0.0, 1.0)), face(u, v, k * maths.hold((open - v) * r * z, 0.0, 1.0), i, j, bone, grain))
+
+# A tile of glass for a bit
+@shader
+fn byte(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, half: F64, n: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let d = -maths.box(x, y, 0.0, 0.0, half, half * 1.15, half * 0.42)
+  return nothing() if d <= 0.0
+  let u = x / half
+  let v = y / half / 1.15
+  let edge = maths.smooth(half * 0.5, 0.0, d) / (max(maths.abs(u), maths.abs(v)) + 0.001) * 0.92
+  let bend = 0.12 * maths.wave(x * 0.2 + y * 0.1 + t * 1.5 + n)
+  face(u * edge + bend, v * edge + 0.12, maths.hold(d * z, 0.0, 1.0), i, j, tint, grain)
+
+# ---- all of them
+
+@shader
+fn paint(sort: Int, i: Int, j: Int, z: F64, t: F64, a: F64, b: F64, c: F64, d: F64, e: F64, f: F64, g: F64, h: F64, tint: shader.Table, bone: shader.Table, sheen: shader.Table, grain: shader.Table, field: shader.Table) -> shader.Color:
+  let x = (F64(i) + 0.5) / z
+  let y = (F64(j) + 0.5) / z
+  if sort <= A_AIR:
+    return round_shape(sort, x, y, z, i, j, a, b, c, d, e, bone, grain) if f > 0.5
+    return round_shape(sort, x, y, z, i, j, a, b, c, d, e, tint, grain)
+  return speck(a, b, c, d, e, f, g, i, j) if sort == A_SPECK
+  return stream(x, y, z, t, i, j, a, b, c, d, e, tint, grain) if sort == A_STREAM
+  return flow(x, y, z, t, i, j, a, b, c, d, tint, grain) if sort == A_FLOW
+  return tube(x, y, z, i, j, a, b, c, d, e, grain) if sort == A_TUBE
+  if sort == A_WHEEL:
+    return wheel(x - a, y - b, z, i, j, c, d, e, bone, grain) if f > 0.5
+    return wheel(x - a, y - b, z, i, j, c, d, e, tint, grain)
+  return puddle(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain) if sort == A_PUDDLE
+  return liquid((F64(i) + 0.5) * a, (F64(j) + 0.5) * b, a, c, i, j, tint, grain, field) if sort == A_LIQUID
+  return sea(x * a + b, y * a + b, i, j, grain, field) if sort == A_SEA
+  return pipe(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain) if sort == A_PIPE
+  return level(x, y, z, t, i, j, a, b, c, d, e, f, g, tint, grain) if sort == A_LEVEL
+  return pour(x, y, z, t, i, j, a, b, c, d, e, tint, grain) if sort == A_POUR
+  return gleam(b - 0.6 * maths.abs((x - a) / 1.5 - 1.0), 1.0, i, j, grain) if sort == A_WALL
+  return white(if maths.wrap(x - a, 9.0) < 5.0 then 0.85 else 0.0) if sort == A_DASHES
+  return outline(x, y, z, t, i, j, a, b, c, d, tint, grain) if sort == A_OUTLINE
+  return bowl(x - a, y - b, z, t, i, j, c, d, e, tint, grain) if sort == A_BOWL
+  return disk(x - a, y - b, z, t, i, j, c, d, tint, bone, grain) if sort == A_DISK
+  return room(x, y, z, t, i, j, a, b, grain) if sort == A_ROOM
+  return bubble(x - a, y - b, z, t, i, j, c, d, e, sheen, grain) if sort == A_BUBBLE
+  return strip(x - a, y, i, j, b, c, d, grain) if sort == A_STRIP
+  return lens(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain) if sort == A_LENS
+  return found(x - a, y - b, z, t, i, j, c, d, e, tint, grain) if sort == A_FOUND
+  if sort == A_TILE:
+    return tile(x - a, y - b, z, i, j, c, d, e, bone, grain) if f > 0.5
+    return tile(x - a, y - b, z, i, j, c, d, e, tint, grain)
+  return lake(x, y, z, t, i, j, a, b, c, tint, grain) if sort == A_LAKE
+  return shadow((x - a) / c, (y - b) / 13.0, t, i, j, d, e, grain) if sort == A_SHADOW
+  return water(x - a, y, z, t, i, j, b, c, d, e, f, g, h, tint, grain) if sort == A_WATER
+  return ice(x - a, y - b, z, i, j, c, d, e, f, sheen, grain) if sort == A_ICE
+  return glass(x - a, y, z, i, j, b, c, d, grain) if sort == A_GLASS
+  return spot(x - a, y - b, z, c, d, e, f, g) if sort == A_SPOT
+  if sort == A_FORM:
+    let u = (F64(i) + 0.5) * a
+    let v = (F64(j) + 0.5) * a
+    return form(u, v, 1.0 / a, i, j, Int(b), Int(c), d, e, bone, grain, field) if f > 0.5
+    return form(u, v, 1.0 / a, i, j, Int(b), Int(c), d, e, tint, grain, field)
+  return lid((x - a) / c, (y - b) / c, z, i, j, c, d, e, bone, grain) if sort == A_LID
+  byte(x - a, y - b, z, t, i, j, c, d, tint, grain)

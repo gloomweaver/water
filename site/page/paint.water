@@ -1,0 +1,64 @@
+# Who draws what is on a sheet. `Paint` has two handlers, and both use the functions in shapes.water: the GPU runs the program that
+# `@shader` made of them, and without a GPU they are called here for each pixel.
+import ink
+import maths
+import shader
+import shapes
+#import "art.h" as c
+
+cap Paint:
+  fn draw(sheet: ink.Sheet)
+
+struct Gpu:
+  private ffi: cap Ffi.Unsafe
+
+  # The page keeps the program and the tables. If it cannot, `Page.next` says that there is no GPU
+  fn new(program: shader.Glsl, tables: ink.Tables, ffi: cap Ffi.Unsafe) -> Gpu:
+    let text = program.text()
+    var bytes: [U8] = []
+    for i in 0..text.len():
+      bytes.push!(text[i])
+    if c.art_load(bytes, bytes.len()) == 1:
+      let all = [tables.water, tables.bone, tables.sheen, tables.grain]
+      for i in 0..4:
+        c.art_table(i, all[i].cells, all[i].wide, all[i].cells.len())
+    Gpu(ffi: ffi)
+
+impl Paint for Gpu:
+  fn draw(self, sheet: ink.Sheet):
+    with ffi: Ffi.Unsafe = self.ffi
+    if sheet.field.cells.len() > 0:
+      c.art_table(4, sheet.field.cells, sheet.field.wide, sheet.field.cells.len())
+    c.art_draw(sheet.shapes, sheet.shapes.len(), sheet.t)
+
+struct Cpu:
+  private tables: ink.Tables
+  private ffi: cap Ffi.Unsafe
+
+  fn new(tables: ink.Tables, ffi: cap Ffi.Unsafe) -> Cpu:
+    Cpu(tables: tables, ffi: ffi)
+
+impl Paint for Cpu:
+  fn draw(self, sheet: ink.Sheet):
+    var pixels = maths.many(sheet.wide * sheet.tall, U32(BLACK))
+    let n = sheet.shapes
+    for shape in 0..n.len() / 13:
+      let o = shape * 13
+      for j in Int(n[o + 1])..Int(n[o + 3]):
+        for i in Int(n[o])..Int(n[o + 2]):
+          let new = shapes.paint(Int(n[o + 4]), i, j, sheet.z, sheet.t, F64(n[o + 5]), F64(n[o + 6]), F64(n[o + 7]), F64(n[o + 8]), F64(n[o + 9]), F64(n[o + 10]), F64(n[o + 11]), F64(n[o + 12]), self.tables.water, self.tables.bone, self.tables.sheen, self.tables.grain, sheet.field)
+          if new.a > 0.004:
+            pixels[j * sheet.wide + i] = onto(new, pixels[j * sheet.wide + i])
+    c.art_show(pixels, sheet.wide, sheet.tall, self.ffi)
+
+const BLACK = 4278782217
+
+# Puts a color over another one
+fn onto(top: shader.Color, under: U32) -> U32:
+  let rest = 256 - Int(min(1.0, top.a) * 256.0)
+  let red_blue = ((Int(under) & 16711935) * rest >> 8 & 16711935) + (byte(top.b) << 16 | byte(top.r))
+  let green = ((Int(under) & 65280) * rest >> 8 & 65280) + (byte(top.g) << 8)
+  U32(4278190080 | min(red_blue, 16711935) | min(green, 65280))
+
+fn byte(v: F64) -> Int:
+  Int(maths.hold(v, 0.0, 1.0) * 255.0)

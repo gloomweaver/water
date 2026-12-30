@@ -4,7 +4,7 @@ import base64, html, json, os, re, shutil, subprocess, sys, textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-VERSION = "0.2.0"  # the release that the page is about
+VERSION = "0.3.0"  # the release that the page is about
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / "target/site"
