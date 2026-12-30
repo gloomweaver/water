@@ -112,13 +112,13 @@ fn fixed(answer: Str) -> Str:
       ()
   show(http.get("http://test/", net))
 
-fn serve(l: Listener, net: cap Net) -> () | NetError:
+fn serve(l: Listener, tasks: Int, net: cap Net) -> () | NetError:
   with app: http.App:
     fn handle(req: http.Request) -> http.Response:
       if req.url == "/stop":
         net.stop(l)
       page(req)
-  http.serve(l, http.Limits(body: 500000, tasks: 4, timeout: 5 * SEC), app, net)
+  http.serve(l, http.Limits(body: 500000, tasks: tasks, timeout: 5 * SEC), app, net)
 
 fn crowd(port: Int, io: cap Stdio, net: cap Net):
   with scope: Scope = Scope.default()
@@ -129,15 +129,19 @@ fn crowd(port: Int, io: cap Stdio, net: cap Net):
         io.print(r)
     )
 
-fn both(l: Listener, io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
+# With few tasks, whether a connection stays open depends on how quickly the server is done with those before. So what looks at that has
+# more tasks than connections, and only the crowd has few.
+fn both(l: Listener, tasks: Int, io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
   let ended = Chan.new<Bool>(1)
   with scope: Scope = Scope.default()
   scope.spawn(fn():
-    ended.send(serve(l) == ())
+    ended.send(serve(l, tasks) == ())
   )
-  client(l.port)?
-  attacks(l.port)?
-  crowd(l.port)
+  if tasks > 4:
+    client(l.port)?
+    attacks(l.port)?
+  else:
+    crowd(l.port)
   io.print(show(http.get("http://127.0.0.1:" + str(l.port) + "/stop", net)))
   io.print(str(ended.recv()))
 
@@ -155,4 +159,5 @@ fn main(io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
     "",
   ]:
     io.print(fixed(s))
-  both(net.listen("127.0.0.1", 0)?)
+  both(net.listen("127.0.0.1", 0)?, 200)?
+  both(net.listen("127.0.0.1", 0)?, 4)
