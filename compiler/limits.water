@@ -1,0 +1,147 @@
+# Limits of the system's capabilities: `Fs.limit(read: "config/**")`. A limit belongs to the type, and a value of such a type goes
+# through one of the prelude's structs, such as `FsLimit`, which checks while the program runs.
+import ast
+import reader
+import rules
+
+# One line of a limit, such as `read: ["a", "b"]`. A switch, such as `args: true`, has the rule `true`.
+struct Limit:
+  key: Str
+  rules: [Str]
+# What a capability can limit. `field` is the place in the struct, after the capability itself.
+struct Slot:
+  key: Str
+  kind: Int
+const SWITCH = 3
+
+# In the order of the fields in the prelude
+fn slots(id: Str) -> [Slot]:
+  match id:
+    "::Fs" -> [Slot(key: "read", kind: rules.RULE_PATH), Slot(key: "write", kind: rules.RULE_PATH)]
+    "::Net" -> [Slot(key: "connect", kind: rules.RULE_HOST), Slot(key: "listen", kind: rules.RULE_HOST)]
+    "::Stdio" -> [Slot(key: "stdin", kind: SWITCH), Slot(key: "stdout", kind: SWITCH), Slot(key: "stderr", kind: SWITCH)]
+    "::Env" -> [Slot(key: "read", kind: rules.RULE_NAME), Slot(key: "args", kind: SWITCH)]
+    "::Proc" -> [Slot(key: "exec", kind: rules.RULE_NAME), Slot(key: "exit", kind: SWITCH)]
+    "::Clock" -> [Slot(key: "monotonic_only", kind: SWITCH)]
+    _ -> []
+
+fn place(known: [Slot], key: Str) -> Int:
+  for i in 0..known.len():
+    return i if known[i].key == key
+  -1
+
+# The limits of a type as they are written there, checked and in order
+fn read(id: Str, given: [ast.Limit], pos: reader.Pos) -> [Limit] | reader.Error:
+  let known = slots(id)
+  let parts = id.split("::")
+  let name = parts[parts.len() - 1]
+  return reader.fail("E133", pos, "`{name}` has no limits") if known.is_empty()
+  let names = known.map(s => "`" + s.key + "`").join(", ")
+  return reader.fail("E133", pos, "say what stays allowed: {names}") if given.is_empty()
+  for i in 0..given.len():
+    let x = given[i]
+    return reader.fail("E133", x.name.pos, "`{name}` can limit {names}, not `{x.name.s}`") if not known.map(s => s.key).contains(x.name.s)
+    return reader.fail("E133", x.name.pos, "`{x.name.s}` stands here twice") if given[0..i].map(y => y.name.s).contains(x.name.s)
+  var out: [Limit] = []
+  for s in known:
+    for x in given:
+      if x.name.s == s.key:
+        return reader.fail("E133", x.name.pos, "write `{s.key}: true`") if s.kind == SWITCH and not x.on
+        return reader.fail("E133", x.name.pos, "`{s.key}` needs a text, or a list of them") if s.kind != SWITCH and (x.on or x.rules.is_empty())
+        var rs: [Str] = []
+        for r in x.rules:
+          let rule = plain(s.kind, reader.unescape(r))
+          let why = rules.rule_error(s.kind, rule)
+          return reader.fail("E133", x.name.pos, why + ": " + r) if why != ""
+          if not rs.contains(rule):
+            rs.push!(rule)
+        out.push!(Limit(key: s.key, rules: if s.kind == SWITCH then ["true"] else rs.sort()))
+  out
+fn plain(kind: Int, rule: Str) -> Str:
+  match kind:
+    rules.RULE_PATH -> if rule.contains("..") or rule == "" then rule else rules.rule_clean(rule)
+    rules.RULE_HOST -> rule.lower()
+    _ -> rule
+
+fn show(id: Str, ls: [Limit]) -> Str:
+  return "" if ls.is_empty()
+  return ls.map(l => "." + l.key + "()").join("") if id == "::Stdio"
+  var parts: [Str] = []
+  for l in ls:
+    let rs = l.rules.map(r => if r == "true" then r else "\"" + r + "\"")
+    parts.push!(l.key + ": " + (if rs.len() == 1 then rs[0] else "[" + rs.join(", ") + "]"))
+  ".limit(" + parts.join(", ") + ")"
+
+fn at(ls: [Limit], key: Str) -> [Str]:
+  for l in ls:
+    return l.rules if l.key == key
+  []
+fn kind_of(id: Str, key: Str) -> Int:
+  for s in slots(id):
+    return s.kind if s.key == key
+  SWITCH
+
+# The first thing that `want` allows and `have` does not, or an empty text. No limits at all allow everything.
+fn excess(id: Str, want: [Limit], have: [Limit]) -> Str:
+  # A type without limits takes a capability as it is, and that keeps its own.
+  return "" if have.is_empty() or want.is_empty()
+  for w in want:
+    for r in w.rules:
+      if not allows(kind_of(id, w.key), at(have, w.key), r):
+        return if r == "true" then "`{w.key}`" else "`{w.key}: \"{r}\"`"
+  ""
+fn allows(kind: Int, have: [Str], rule: Str) -> Bool:
+  for h in have:
+    return true if h == rule or kind != SWITCH and rules.rule_within(kind, rule, h)
+  false
+
+# What an operation needs: one of `keys`. `args` are the arguments that make up what is compared with the rules.
+struct Need:
+  keys: [Str]
+  args: [Int] = []
+fn needs(id: Str, op: Str) -> [Need]:
+  match id + "." + op:
+    "::Fs.read" | "::Fs.open" | "::Fs.list" -> [Need(keys: ["read"], args: [0])]
+    "::Fs.write" | "::Fs.create" | "::Fs.append" | "::Fs.make_dir" | "::Fs.remove" -> [Need(keys: ["write"], args: [0])]
+    "::Fs.rename" -> [Need(keys: ["write"], args: [0]), Need(keys: ["write"], args: [1])]
+    "::Fs.info" -> [Need(keys: ["read", "write"], args: [0])]
+    "::Net.connect" -> [Need(keys: ["connect"], args: [0, 1])]
+    "::Net.listen" -> [Need(keys: ["listen"], args: [0, 1])]
+    "::Net.open_udp" -> [Need(keys: ["connect", "listen"])]
+    "::Net.send_to" -> [Need(keys: ["connect"], args: [1, 2])]
+    "::Stdio.print" | "::Stdio.write" -> [Need(keys: ["stdout"])]
+    "::Stdio.eprint" -> [Need(keys: ["stderr"])]
+    "::Stdio.read" | "::Stdio.read_line" -> [Need(keys: ["stdin"])]
+    "::Env.get" -> [Need(keys: ["read"], args: [0])]
+    "::Env.args" -> [Need(keys: ["args"])]
+    "::Proc.run" | "::Proc.capture" | "::Proc.start" -> [Need(keys: ["exec"], args: [0])]
+    "::Proc.exit" -> [Need(keys: ["exit"])]
+    _ -> []
+
+# Why the limits rule out a call, or an empty text if they do not, or if only the running program can tell. `known` are the
+# arguments that are written as constants, and None for the others.
+fn refuses(id: Str, ls: [Limit], op: Str, known: [Str?]) -> Str:
+  return "" if ls.is_empty()
+  if id == "::Clock":
+    return if op == "now" then "the limit `monotonic_only: true` does not allow the time of day; use `monotonic`" else ""
+  for n in needs(id, op):
+    var rs: [Str] = []
+    for k in n.keys:
+      for r in at(ls, k):
+        rs.push!(r)
+    let key = n.keys.join("` or `")
+    return "the limit of this capability has no `{key}`, which `{op}` needs" if rs.is_empty()
+    var words: [Str] = []
+    for i in n.args:
+      if i < known.len():
+        let k = known[i]
+        if k is Str:
+          words.push!(k)
+    if not n.args.is_empty() and words.len() == n.args.len():
+      let kind = kind_of(id, n.keys[0])
+      let what = plain(kind, words.join(":"))
+      # The program knows the folder it starts in; the compiler does not.
+      let open = kind == rules.RULE_PATH and (what.contains("..") or rs.map(r => r.starts_with("/")).contains(not what.starts_with("/")))
+      let fine = rs.filter(r => rules.rule_fits(kind, r, what)).len() > 0
+      return "the limit `{key}: {rs.join(", ")}` does not allow `{what}`" if not open and not fine
+  ""

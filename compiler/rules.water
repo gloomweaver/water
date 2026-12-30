@@ -1,0 +1,117 @@
+# The rules in limits of capabilities, such as `config/**` or `*.example.com:443`. The compiler compares rules with each other,
+# and finished programs compare them with paths and addresses. `embed.water` adds this file to the prelude, so both use the same code.
+
+# The kinds of rules
+const RULE_PATH = 0
+const RULE_HOST = 1
+const RULE_NAME = 2
+# Stands in a rule for a value that must not be there. Such a rule fits nothing.
+const RULE_NEVER = "\x01"
+
+# Why this is no rule, or an empty text
+fn rule_error(kind: Int, rule: Str) -> Str:
+  return "a rule cannot be empty" if rule == ""
+  return "a rule cannot contain a zero byte" if rule.contains("\0")
+  if kind == RULE_NAME:
+    return if rule.contains("*") then "this has to be an exact name, without `*`" else ""
+  if kind == RULE_HOST:
+    let at = rule_colon(rule)
+    return "an address is written `host:port`" if at < 1 or at + 1 == rule.len()
+    let port = rule[at + 1..rule.len()]
+    let n = port.parse_int().value_or(-1)
+    return "the port is a number up to 65535, or `*`" if port != "*" and (n < 0 or n > 65535)
+    let host = rule[0..at]
+    let rest = if host == "*" then "" else if host.starts_with("*.") then host[2..host.len()] else host
+    return "a `*` stands for a whole host, or for what comes before the first dot" if rest.contains("*") or host == "*."
+    return ""
+  let parts = rule.split("/")
+  for i in 0..parts.len():
+    let p = parts[i]
+    return "a rule cannot contain `..`" if p == ".."
+    if p == "**":
+      return "`**` can only be the last part" if i + 1 < parts.len()
+    else if p.split("*").len() > 2:
+      return "a part of a path has at most one `*`"
+  ""
+
+fn rule_colon(address: Str) -> Int:
+  var at = address.len() - 1
+  while at >= 0 and address[at] != U8(':'):
+    at -= 1
+  at
+
+# The path without `.`, empty parts, and `..` where a name stands before it. An empty path is `.`.
+fn rule_clean(path: Str) -> Str:
+  let top = path.starts_with("/")
+  if not path.contains("./") and not path.contains("//") and not path.ends_with("/") and not path.ends_with("/.") and not path.ends_with("..") and path != "" and path != ".":
+    return path
+  var out: [Str] = []
+  for p in path.split("/"):
+    if p == "..":
+      if not out.is_empty() and out[out.len() - 1] != "..":
+        out.pop!()
+      else if not top:
+        out.push!(p)
+    else if p != "" and p != ".":
+      out.push!(p)
+  let all = out.join("/")
+  return "/" + all if top
+  if all == "" then "." else all
+
+# Whether a path fits a rule. Both start at the same folder and are clean.
+fn rule_path_fits(rule: Str, path: Str) -> Bool:
+  return false if rule.contains(RULE_NEVER)
+  let rs = rule.split("/")
+  let ps: [Str] = if path == "." then [] else path.split("/")
+  for i in 0..rs.len():
+    return true if rs[i] == "**"
+    return false if i >= ps.len() or not rule_part_fits(rs[i], ps[i])
+  rs.len() == ps.len()
+
+fn rule_part_fits(rule: Str, part: Str) -> Bool:
+  let at = rule.find("*") ?? -1
+  return rule == part if at < 0
+  part.len() + 1 >= rule.len() and part.starts_with(rule[0..at]) and part.ends_with(rule[at + 1..rule.len()])
+
+# Whether an address `host:port` in lower case fits a rule
+fn rule_host_fits(rule: Str, address: Str) -> Bool:
+  return false if rule.contains(RULE_NEVER)
+  let r = rule_colon(rule)
+  let a = rule_colon(address)
+  return false if r < 0 or a < 0
+  let port = rule[r + 1..rule.len()]
+  return false if port != "*" and port != address[a + 1..address.len()]
+  let host = rule[0..r]
+  return true if host == "*"
+  return host == address[0..a] if not host.starts_with("*.")
+  let tail = host[1..host.len()]
+  a > tail.len() and address[0..a].ends_with(tail)
+
+fn rule_fits(kind: Int, rule: Str, what: Str) -> Bool:
+  match kind:
+    RULE_PATH -> rule_path_fits(rule, what)
+    RULE_HOST -> rule_host_fits(rule, what)
+    _ -> rule == what
+
+# Whether everything that fits `a` also fits `b`
+fn rule_within(kind: Int, a: Str, b: Str) -> Bool:
+  return a == b if kind == RULE_NAME
+  if kind == RULE_HOST:
+    # A star in `a` is a host or port that only a star in `b` can fit.
+    return rule_host_fits(b, a) or a == b
+  return true if b == "/**"
+  return false if a.starts_with("/") != b.starts_with("/")
+  let xs = a.split("/")
+  let ys = b.split("/")
+  for i in 0..ys.len():
+    return true if ys[i] == "**"
+    return false if i >= xs.len() or xs[i] == "**" or not rule_part_within(xs[i], ys[i])
+  xs.len() == ys.len()
+fn rule_part_within(a: Str, b: Str) -> Bool:
+  let at = b.find("*") ?? -1
+  return a == b if at < 0
+  let head = b[0..at]
+  let tail = b[at + 1..b.len()]
+  let star = a.find("*") ?? -1
+  return rule_part_fits(b, a) if star < 0
+  a[0..star].starts_with(head) and a[star + 1..a.len()].ends_with(tail)

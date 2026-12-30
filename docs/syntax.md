@@ -196,7 +196,9 @@ member    = field | fn | attribute
 field     = ['private'] NAME ':' type ['=' expr]
 impl      = 'impl' path ['<' {typearg} '>'] 'for' NAME BLOCK(fn)
 capdecl   = 'cap' NAME [generics] BLOCK(capsig)
-capbundle = 'cap' NAME '=' path {'+' path}
+capbundle = 'cap' NAME '=' path [limits] {'+' path [limits]}
+limits    = '.limit' '(' {NAME ':' (rule | '[' {rule} ']' | 'true')} ')' | ('.stdin' | '.stdout' | '.stderr') '(' ')'
+rule      = STRING
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
@@ -220,7 +222,7 @@ path      = NAME {'.' NAME}
 ```ebnf
 type      = type0 {'|' type0}
 type0     = type1 ['?']
-type1     = path ['<' {typearg} '>'] | 'cap' path ['<' {typearg} '>']
+type1     = path ['<' {typearg} '>'] | 'cap' path ['<' {typearg} '>' | limits]
           | '[' type ']' | '(' ')' | '(' type ')'
           | 'fn' '(' {[mode] type} ')' ['->' type]
           | NAME '(' {any} ')'
@@ -515,6 +517,33 @@ fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
 
 ```
 
+#### Limits
+
+The capabilities of the system can be limited, in a type and in code:
+
+```water
+fn settings(name: Str, fs: cap Fs.limit(read: "config/**")) -> Str | FsError:
+  fs.read("config/{name}.txt")
+
+fn export(dir: Str, fs: cap Fs) -> () | FsError:
+  with out: Fs = fs.limit(write: "{dir}/**")
+  save_all()
+
+```
+
+What a limit does not name is not allowed, so neither of these can read anything else. A caller passes what it has if that allows at least as much; asking for more is an error (`E134`). A parameter without limits takes a limited capability too, whose limits stay in force. What is clear from constants is checked by the compiler, and everything else before each operation, whose error is then `FsError.Denied` or the like. Operations that return no error, such as `io.print`, stop the program.
+
+| Capability | Limits |
+| --- | --- |
+| `Fs` | `read` and `write`: paths, such as `"config/**"`, `"*.txt"` or `"/etc/hosts"` |
+| `Net` | `connect` and `listen`: addresses, such as `"*.example.com:443"` or `"127.0.0.1:*"` |
+| `Env` | `read`: names of variables. `args: true` |
+| `Proc` | `exec`: programs, as they are written in the call. `exit: true` |
+| `Stdio` | written `Stdio.stdin()`, `Stdio.stdout()` and `Stdio.stderr()`, or `Stdio.limit(stdout: true, stderr: true)` |
+| `Clock` | `monotonic_only: true` |
+
+[permissions.md](permissions.md) has the rules in detail.
+
 #### Capability Bundles
 
 A bundle groups several capabilities under one name:
@@ -540,6 +569,7 @@ fn send_event(url: Str, event: Str, svc: cap Service) -> () | NetErr:
 | `UserDB` | `user_db` | `S3Store` | `s3_store` |
 
 * **Composition:** A member may be another bundle, whose members then belong to this one directly (`svc.clock`, never `svc.infra.clock`). A bundle that contains itself, or that gets the same capability twice, is an error.
+* **Members with limits:** `cap Input = Fs.limit(read: "in/**")` is a name for one capability with limits, and also the name of the member in a bundle: `cap Job = Input + Log` has `job.input`.
 * **Slicing:** Where `cap Clock` or a smaller bundle is expected, a bundle that has those members can be passed.
 * **Representation:** A bundle is a list of capability pointers on the stack. It follows the escape rules of a single capability and never uses the heap.
 
@@ -853,6 +883,7 @@ A task that fails an assertion or panics stops the whole program.
 | `G012` | Expected a name |
 | `G013` | Left side cannot be assigned to |
 | `G014` | `&x.f()`, the old form of `x.f!()` |
+| `G015` | A limit that is not `name: "rule"`, a list of rules, or `name: true` |
 
 Errors point at the first offending node. If a `Group` ends prematurely, the error points at the last node of the `Group`. A missing body (`G006`) or invalid arm (`G004`) points at the start of the `Group`.
 

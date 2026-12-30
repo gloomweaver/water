@@ -1,0 +1,198 @@
+=== a path outside the limit
+fn a(fs: cap Fs.limit(read: "a/**")) -> Str:
+  fs.read("b/x") ?? "no"
+--- error E134 2:3
+=== a path inside the limit
+fn a(fs: cap Fs.limit(read: "a/**")) -> Str:
+  fs.read("a/x") ?? "no"
+--- ok
+=== a path that only the running program can judge
+fn a(fs: cap Fs.limit(read: "a/**")) -> Str:
+  fs.read("/x/a/b") ?? "no"
+--- ok
+=== an operation without a rule
+fn a(fs: cap Fs.limit(read: "a/**")) -> Bool:
+  fs.write("a/x", "") is FsError
+--- error E134 2:3
+=== a call that needs more
+fn a(fs: cap Fs.limit(read: "a/**")) -> Int:
+  b()
+fn b(fs: cap Fs.limit(read: "**")) -> Int:
+  1
+--- error E134 2:3
+=== a limited capability where any will do, which stays limited
+fn a(fs: cap Fs.limit(read: "a/**")) -> Int:
+  b(fs)
+fn b(fs: cap Fs) -> Int:
+  1
+--- ok
+=== a limited clock where any will do
+fn a(c: cap Clock.limit(monotonic_only: true)):
+  b()
+fn b(c: cap Clock):
+  ()
+--- ok
+=== a stand-in for a type with limits
+struct Fake:
+  n: Int
+impl Env for Fake:
+  fn args(self) -> [Str]:
+    []
+  fn program(self) -> Str?:
+    None
+  fn platform(self) -> Str:
+    ""
+  fn get(self, name: Str) -> Str | EnvError:
+    name
+fn home(env: cap Env.limit(read: "HOME")) -> Str:
+  env.get("HOME") ?? ""
+fn a() -> Str:
+  let f = Fake(n: 1)
+  home(f)
+--- error E105 3:6
+=== a limited capability as a narrower one
+fn a(fs: cap Fs.limit(read: ["a/**", "b"], write: "c")) -> Int:
+  b() + b(fs)
+fn b(fs: cap Fs.limit(read: ["a/*.txt", "b"])) -> Int:
+  1
+--- ok
+=== an unknown name in a type
+fn a(fs: cap Fs.limit(reed: "a/**")):
+  ()
+--- error E133 1:23
+=== a rule with two dots
+fn a(fs: cap Fs.limit(read: "a/../b")):
+  ()
+--- error E133 1:23
+=== an address without a port
+fn a(net: cap Net.limit(connect: "example.com")):
+  ()
+--- error E133 1:25
+=== a capability without limits
+fn a(r: cap Rand.limit(read: "x")):
+  ()
+--- error E133 1:13
+=== a capability of the program
+cap Log:
+  fn log(s: Str)
+fn a(l: cap Log.limit(read: "x")):
+  ()
+--- error E133 3:13
+=== the other output
+fn a(io: cap Stdio.stdout()):
+  io.eprint("x")
+--- error E134 2:3
+=== the time of day
+fn a(c: cap Clock.limit(monotonic_only: true)) -> Int:
+  c.now()
+--- error E134 2:3
+=== code that asks for more than it has
+fn a(fs: cap Fs.limit(read: "a/**")):
+  let x = fs.limit(read: "b/**")
+  ()
+--- error E134 2:11
+=== an unknown name in code
+fn a(fs: cap Fs):
+  let x = fs.limit(raed: "b/**")
+  ()
+--- error E133 2:26
+=== another program
+fn a(p: cap Proc.limit(exec: "git")) -> Bool:
+  p.run(["rm", "x"]) is ProcError
+--- error E134 2:3
+=== another host
+fn a(n: cap Net.limit(connect: "*.example.com:443")) -> Bool:
+  n.connect("example.org", 443, 0) is NetError
+--- error E134 2:3
+=== two dots around a value
+fn a(d: Str, fs: cap Fs):
+  let x = fs.limit(read: "{d}/../b")
+  ()
+--- error E133 2:26
+=== the capability inside is private
+fn a(fs: cap Fs):
+  let x = fs.limit(read: "b/**")
+  let y = x.inner
+  ()
+--- error E128 3:11
+=== nobody makes a limit by hand
+fn a(fs: cap Fs):
+  let x = FsLimit(inner: fs, reads: "/**")
+  ()
+--- error E128 2:26
+=== a limit of nothing
+fn a(fs: cap Fs):
+  let x = fs.limit()
+  ()
+--- error E133 2:11
+=== a limit of nothing in a type
+fn a(fs: cap Fs.limit()):
+  ()
+--- error E133 1:14
+=== a bundle has no limits
+cap A = Stdio + Fs
+fn a(x: cap A.limit(read: "a")):
+  ()
+--- error E133 2:13
+=== limits of a name for limits
+cap A = Fs.limit(read: "a/**")
+fn a(x: cap A.limit(read: "a/b")) -> Str:
+  x.read("a/c") ?? "no"
+--- error E134 3:3
+=== a name for limits cannot be widened
+cap A = Fs.limit(read: "a/**")
+fn a(x: cap A.limit(read: "/**")):
+  ()
+--- error E134 2:13
+=== a member is called like the name for its limits
+cap MyFiles = Fs.limit(read: "a/**")
+cap A = MyFiles + Stdio
+fn a(x: cap A) -> Str:
+  x.my_files.read("a/c") ?? "no"
+--- ok
+=== two limits of one capability in a bundle
+cap Input = Fs.limit(read: "in/**")
+cap Output_ = Fs.limit(write: "out/**")
+cap A = Input + Output_
+fn a(x: cap A) -> () | FsError:
+  x.output_.write("out/a", x.input.read("in/a")?)
+--- ok
+=== a value of another type as a rule
+fn a(d: [Int], fs: cap Fs):
+  let x = fs.limit(read: d)
+  ()
+--- ok
+=== a limited value as a type with other limits
+fn a(fs: cap Fs) -> Int:
+  let x = fs.limit(read: "c/**")
+  b(x)
+fn b(fs: cap Fs.limit(read: "a/**")) -> Int:
+  1
+--- ok
+=== a limited value for an ordinary parameter
+fn a(fs: cap Fs) -> Int:
+  let x = fs.limit(read: "c/**")
+  b(x)
+fn b(fs: cap Fs) -> Int:
+  1
+--- ok
+=== two limits in one expression
+fn a(fs: cap Fs):
+  let x = fs.limit(read: "b/**").limit(read: "b/c")
+  ()
+--- error E105 2:11
+=== a method called limit
+struct Query:
+  n: Int
+  fn limit(self, n: Int) -> Query:
+    Query(n: n)
+fn a(q: Query) -> Int:
+  q.limit(3).n
+--- ok
+=== a struct for a type with limits
+struct Fake:
+  n: Int
+impl Fs.limit(read: "a") for Fake:
+  fn read(self, path: Str) -> Str | FsError:
+    path
+--- error G005 3:14

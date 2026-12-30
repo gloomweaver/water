@@ -5,6 +5,8 @@ import parser
 import prog
 import types
 import builtin
+import limits
+import rules
 import emit
 import walk
 import tasks
@@ -919,13 +921,22 @@ fn expr_ty(g: inout Gen, p: Prog, e: Expr, t: Int) -> V | Error:
 
 # A struct as the capability `t` that it implements: a list of functions that get the struct's address
 fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
+  if not g.ts.all[t].limits.is_empty():
+    # The struct implements the capability itself, and the limits of the type go around that.
+    let id = str(g.ts.all[t].id)
+    let base = g.ts.cap_of!(p, 0, id[2..id.len()], [])
+    let whole = implemented(&g, p, v, base, pos)?
+    return g.project!(p, whole, t)
   let ops = cap_ops(&g, p, t)?
   let syms = impl_of(&g, p, v.t, t, ops, pos)?
   let rec = g.slot!(8 + 8 * ops.len())
   g.store_int!(v.r, rec)
+  let limit = limit_name(g, v.t)
+  if limit != "":
+    g.uses_limit!(limit)
   let uses = g.sources!(v.t, v.r)
   for k in 0..ops.len():
-    let code = thunk(&g, syms[k], ops[k])
+    let code = if limit == "" then thunk(&g, syms[k], ops[k]) else limit_fn(limit, ops[k].name)
     g.store_int!(code, g.add!(rec, 8 + 8 * k))
     if g.ts.holds(v.t):
       if reader.any(ops[k].params, x => g.ts.holds(x.t)):
@@ -938,6 +949,117 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
   let o = g.new_origin!(emit.Origin(kind: emit.FROM_HANDLER, scope: false, name: g.ts.show(v.t), uses: uses, brief: brief))
   g.origin.set!(rec, [[o]])
   g.val(t, rec, v.reg)
+fn limit_fn(name: Str, op: Str) -> Str:
+  "$limit_{name}_{op}"
+# `Fs` for the prelude's struct `FsLimit`, and an empty text for other types
+fn limit_name(g: Gen, t: Int) -> Str:
+  let i = g.ts.all[t]
+  if i.kind == STRUCT and i.module == 0 and i.id.ends_with("Limit") then i.id[2..i.id.len() - 5] else ""
+# The functions of the capability `name` with limits. All limits share them.
+fn limit_funs(g: inout Gen, p: Prog, name: Str) -> () | Error:
+  let t = g.ts.cap_of!(p, 0, name, [])
+  let s = g.ts.struct_of!(p, 0, name + "Limit", [])
+  g.ts.finish!(p)
+  let ops = cap_ops(&g, p, t)?
+  let syms = impl_of(&g, p, s, t, ops, Pos())?
+  for k in 0..ops.len():
+    thunk_as(&g, syms[k], ops[k], limit_fn(name, ops[k].name))
+  ()
+
+# `fs.limit(read: "data/**")` makes one of the prelude's structs, which works as a capability. -1 as the type of the result means that
+# this is no such call.
+fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) -> V | Error:
+  let short = m.name == "stdin" or m.name == "stdout" or m.name == "stderr"
+  return NO_METHOD if m.name != "limit" and not (short and given.is_empty())
+  let t = limit_type(&g, p, m.of[0])?
+  return NO_METHOD if t < 0
+  let i = g.ts.all[t]
+  let id = if i.kind == CAP then i.id else "::" + limit_name(g, t)
+  let known = limits.slots(id)
+  return NO_METHOD if known.is_empty() or short and id != "::Stdio"
+  let args = if short then [ast.Arg(label: m.name, value: Expr(pos: pos, kind: true))] else given
+  let fields = p.structs[g.ts.all[g.ts.struct_of!(p, 0, id[2..id.len()] + "Limit", [])].decl].fields
+  var fixed = []
+  var made = []
+  for a in args:
+    let at = limits.place(known, a.label)
+    if at < 0:
+      let keys = known.map(s => "`" + s.key + "`").join(", ")
+      return fail("E133", a.value.pos, "a limit of `" + id[2..id.len()] + "` names what stays allowed: {keys}")
+    var parts = []
+    var rs = []
+    var on = false
+    let x = a.value.kind
+    if known[at].kind == limits.SWITCH:
+      on = x is Bool and x
+      return fail("E133", a.value.pos, "write `{a.label}: true`") if not on
+      parts.push!(text_of(pos, "true"))
+    else:
+      for r in if x is ast.ListOf then x.items else [a.value]:
+        if not parts.is_empty():
+          parts.push!(text_of(pos, "\\0"))
+        parts.push!(limit_rule(known[at].kind, r)?)
+        let c = r.kind
+        if c is ast.Text:
+          rs.push!(c.text)
+    if on or not rs.is_empty():
+      fixed.push!(ast.Limit(name: Name(s: a.label, mark: 0, pos: a.value.pos), rules: rs, on: on))
+    made.push!(ast.Arg(label: fields[at + 1].name.s, value: if parts.len() == 1 then parts[0] else Expr(pos: pos, kind: ast.Joined(parts: parts))))
+  return fail("E133", pos, "say what stays allowed: " + known.map(s => "`" + s.key + "`").join(", ")) if args.is_empty()
+  if i.kind == CAP and not fixed.is_empty():
+    let more = limits.excess(id, limits.read(id, fixed, pos)?, i.limits)
+    return fail("E134", pos, "this needs {more}, which `{g.ts.show(t)}` does not allow") if more != ""
+  made.push!(ast.Arg(label: "inner", value: m.of[0]))
+  g.making = true
+  expr(&g, p, Expr(pos: pos, kind: ast.Call(of: [system(pos, id[2..id.len()] + "Limit")], args: made)), ANY)
+fn system(pos: Pos, name: Str) -> Expr:
+  Expr(pos: pos, kind: Name(s: name, mark: prog.SYSTEM, pos: pos))
+fn text_of(pos: Pos, s: Str) -> Expr:
+  Expr(pos: pos, kind: ast.Text(text: "\"" + s + "\""))
+fn system_call(pos: Pos, name: Str, args: [Expr]) -> Expr:
+  Expr(pos: pos, kind: ast.Call(of: [system(pos, name)], args: args.map(a => ast.Arg(value: a))))
+# The type of what `.limit` follows, or -1
+fn limit_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
+  return place_type(&g, p, e) if walk.root(e).has_value()
+  let c = e.kind
+  if c is ast.Call:
+    let m = c.of[0].kind
+    if m is ast.Member and (m.name == "limit" or m.name.starts_with("std")):
+      return limit_type(&g, p, m.of[0])
+  -1
+# One rule. Values in it are plain text: they add no `*` and no further part to a path.
+fn limit_rule(kind: Int, e: Expr) -> Expr | Error:
+  let x = e.kind
+  if x is ast.Text:
+    let why = rules.rule_error(kind, reader.unescape(x.text))
+    return fail("E133", e.pos, why + ": " + x.text) if why != ""
+    return e
+  var parts = [e]
+  if x is ast.Joined:
+    parts = x.parts
+    # The form has to be right, whatever the values are.
+    let form = parts.map(y => plain_text(y) ?? "0").join("")
+    let why = rules.rule_error(kind, form)
+    return fail("E133", e.pos, why) if why != ""
+  var out = []
+  for k in 0..parts.len():
+    if plain_text(parts[k]).has_value():
+      out.push!(parts[k])
+    else:
+      let after = if k + 1 < parts.len() then plain_text(parts[k + 1]) ?? "" else ""
+      let whole = parts.len() == 1 or k == 0 and kind == rules.RULE_PATH and after.starts_with("/") or kind == rules.RULE_NAME
+      out.push!(system_call(e.pos, "rule_value", [Expr(pos: e.pos, kind: ast.Joined(parts: [parts[k]])), Expr(pos: e.pos, kind: whole)]))
+  system_call(e.pos, "rule_made", [Expr(pos: e.pos, kind: ast.Num(text: str(kind))), Expr(pos: e.pos, kind: ast.Joined(parts: out))])
+fn plain_text(e: Expr) -> Str?:
+  let x = e.kind
+  if x is ast.Text then reader.unescape(x.text) else None
+# An argument that is written as a constant, for a comparison with limits
+fn known_text(e: Expr) -> Str?:
+  match e.kind:
+    n: ast.Num -> n.text
+    l: ast.ListOf -> if l.items.is_empty() then None else plain_text(l.items[0])
+    _ -> plain_text(e)
+
 # The functions of the struct `s` that implement `t`, after a check that they fit
 fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos) -> [Str] | Error:
   let i = g.ts.all[s]
@@ -969,6 +1091,9 @@ fn thunk(g: inout Gen, sym: Str, o: Op) -> Str:
   return g.helpers[key] if g.helpers.has(key)
   let name = "$impl" + str(g.id!())
   g.helpers.set!(key, name)
+  thunk_as(&g, sym, o, name)
+  name
+fn thunk_as(g: inout Gen, sym: Str, o: Op, name: Str):
   var sig = ["l %env"]
   var args = []
   if g.ts.agg(o.ret):
@@ -986,7 +1111,6 @@ fn thunk(g: inout Gen, sym: Str, o: Op) -> Str:
   let c = if plain then "" else emit.class_of(o.ret) + " "
   let body = if plain then "\t{call}\n\tret\n" else "\t%r ={c}{call}\n\tret %r\n"
   g.out += "function {c}{name}(" + sig.join(", ") + ") {{\n@start\n{body}}}\n"
-  name
 
 fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   match e.kind:
@@ -3343,6 +3467,9 @@ fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
     level -= 1
   let none = still_missing(need, from)
   if not none.is_empty():
+    for l in g.fs[g.top].locals:
+      let more = if l.gives then g.ts.too_much(l.t, none[0]) else ""
+      return fail("E134", pos, "`{callee}` cannot use `{l.name}`: " + more) if more != ""
     return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
   let names = from.map(n => n.expect("a binding"))
   if g.notes.on and g.notes.types_count:
@@ -3355,12 +3482,12 @@ fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
       g.notes.given.set!(k, now)
   if g.ts.kind(t) == CAP:
     let v = variable(&g, p, names[0])?
-    return g.project!(v, t)
+    return g.project!(p, v, t)
   let s = g.slot!(8 * names.len())
   var origins = []
   for i in 0..names.len():
     let whole = variable(&g, p, names[i])?
-    let v = g.project!(whole, need[i])
+    let v = g.project!(p, whole, need[i])
     g.store_int!(v.r, g.add!(s, 8 * i))
     for o in g.origin_of!(need[i], v.r):
       origins.push!(o)
@@ -3510,6 +3637,8 @@ fn marked(m: Str, change: Bool, amp: Bool, pos: Pos) -> () | Error:
 fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
   let b = e.of[0]
   let m = e.name
+  let limited = limit_call(&g, p, e, args, pos)?
+  return limited if limited.t >= 0
   # With `&`, the place is computed after the arguments, because they may run code that moves it.
   var l = Loc(t: UNIT)
   if amp and walk.root(b).has_value():
@@ -3593,6 +3722,8 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
   let modes = ops[k].params.map(x => x.mode)
   let ts = ops[k].params.map(x => x.t)
   return fail("E118", pos, "`{m}` takes " + str(ts.len()) + " argument(s)") if not fits(g, args.len(), modes, ts)
+  let refused = limits.refuses(g.ts.all[t].id, g.ts.all[t].limits, m, args.map(a => known_text(a.value)))
+  return fail("E134", pos, refused) if refused != ""
   let spawn = g.is_scope(t)
   if spawn and args.len() == 1:
     match args[0].value.kind:
@@ -3836,6 +3967,8 @@ fn construct_type(g: inout Gen, p: Prog, t: Int, args: [ast.Arg], want: Int, pos
 
 fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], args: [ast.Arg], want: Int, pos: Pos) -> V | Error:
   let s = p.structs[at]
+  let made = replace(&g.making, false)
+  let inside = made or m == g.fs[g.top].env.module
   var vars = new_vars(s.generics)
   if not types.is_empty():
     for i in 0..min(types.len(), s.generics.len()):
@@ -3859,7 +3992,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
     while k < s.fields.len() and s.fields[k].name.s != l:
       k += 1
     return fail("E101", where, "`{name}` has no field `{l}`") if k == s.fields.len()
-    return fail("E128", where, "`{l}` is private in `{name}`") if s.fields[k].private and m != g.fs[g.top].env.module
+    return fail("E128", where, "`{l}` is private in `{name}`") if s.fields[k].private and not inside
     var count = 0
     for a in args:
       if a.label == l:
@@ -3898,7 +4031,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
       v = own_of(&g, c, args[i].value)
     else:
       let d = s.fields[k].default else:
-        return fail("E128", pos, "`{x.name}` is private in `{name}`, so only its module can make one") if x.private and m != g.fs[g.top].env.module
+        return fail("E128", pos, "`{x.name}` is private in `{name}`, so only its module can make one") if x.private and not inside
         return fail("E118", pos, "missing field `" + x.name + "`")
       v = constant(&g, p, m, None, d, x.ty, "field {name}.{x.name}")?
     v = g.conv!(p, v, x.ty, pos)?
@@ -3946,6 +4079,12 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let r = g.load!(ret, s)
       let v = g.val(ret, r, 0)
       return g.temp!(v)
+    "fs_system":
+      let v = expr(&g, p, args[0].value, ANY)?
+      g.uses_limit!("Fs")
+      let native = g.version!(p, std_fn(p, "native_Fs_read").expect("the prelude has it"), true)
+      let r = g.l!("call $rt_fs_system(l {v.r}, l $limit_Fs_read, l {native})")
+      return V(t: BOOL, r: r)
     "replace":
       let x = expr_ty(&g, p, args[1].value, ret)?
       let v = consume(&g, x, args[1].value)?
@@ -4759,6 +4898,10 @@ fn drain(g: inout Gen, p: Prog) -> () | Error:
       g.helper_job += 1
       if not g.notes.on:
         g.helper_body!(p, h)
+    else if g.limit_job < g.limiting.len():
+      let name = str(g.limiting[g.limit_job])
+      g.limit_job += 1
+      limit_funs(&g, p, name)?
     else:
       break
 
@@ -4808,7 +4951,7 @@ fn check_impl(g: inout Gen, p: Prog, t: Int, x: prog.Impl, pos: Pos) -> () | Err
   let c = g.ts.ty_in!(p, ast.Ty(kind: ast.CapOf(path: x.of)), env, x.of.pos)?
   return fail("E105", x.of.pos, "a struct implements one capability at a time, and `" + g.ts.show(c) + "` is a bundle") if g.ts.kind(c) != CAP
   let ops = cap_ops(&g, p, c)?
-  let root = g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
+  let root = g.ts.all[t].module != 0 and g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
   return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or g.is_id(c, prog.FFI_ID)
   impl_of(&g, p, t, c, ops, pos)?
   ()
@@ -4855,8 +4998,21 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
 # The system's capability of the type `t`, as data.
 fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Str | Error:
   var cells = []
-  let i = g.ts.all[t]
-  if i.kind == CAPS:
+  var i = g.ts.all[t]
+  if i.kind == CAP and not i.limits.is_empty():
+    let ls = replace(&i.limits, [])
+    let name = i.id[2..i.id.len()]
+    g.uses_limit!(name)
+    var state = "l " + native_cap(&g, p, g.ts.cap_of!(p, 0, name, []), pos)?
+    for s in limits.slots(i.id):
+      let rs = limits.at(ls, s.key).join("\0")
+      state += ", l " + g.text!(rs) + ", l " + str(rs.len()) + ", l 0"
+    let held = g.data!()
+    g.out += "data {held} = align 8 {{ {state} }}\n"
+    cells.push!("l " + held)
+    for op in cap_ops(&g, p, t)?:
+      cells.push!("l " + limit_fn(name, op.name))
+  else if i.kind == CAPS:
     for c in i.parts:
       cells.push!("l " + native_cap(&g, p, c, pos)?)
   else if i.kind == CAP:

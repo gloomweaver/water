@@ -1,7 +1,79 @@
 # Capabilities and Permissions
 
-Error groups, and capabilities inside structs. The syntax is in [syntax.md](syntax.md).
+What a program, a library and a macro may do, and what holds them to it. The syntax is in [syntax.md](syntax.md).
 `[choice]` marks decisions that could have gone another way.
+
+## Principles
+
+* **No ambient authority:** A function is pure unless its signature has a `cap` parameter.
+* **Unforgeable roots:** Only `main` receives root capabilities. Nothing can make one.
+* **Only narrower:** `limit` takes away. Nothing gives back.
+* **Failures are values:** Every operation that can fail returns `T | SomeError`. A refusal is the error's `Denied` member. It never panics and is never silent.
+* **No hidden cost:** A capability is a plain parameter. A call through it is direct, or goes through one table of functions.
+
+## Root capabilities
+
+| Capability | Gives | Narrowing | Errors |
+| --- | --- | --- | --- |
+| `Fs` | files and folders | `Fs.limit(read: RULES, write: RULES)` | `FsError` |
+| `Net` | TCP, UDP and DNS | `Net.limit(connect: RULES, listen: RULES)` | `NetError` |
+| `Stdio` | the terminal | `Stdio.stdin()`, `Stdio.stdout()`, `Stdio.stderr()` | `IoError` |
+| `Env` | environment variables and arguments | `Env.limit(read: NAMES, args: true)` | `EnvError` |
+| `Proc` | other programs, `exit` | `Proc.limit(exec: PROGRAMS)` | `ProcError` |
+| `Clock` | the time, `sleep` | `Clock.limit(monotonic_only: true)` | none |
+| `Rand` | random numbers of the system | none | none |
+| `Ffi.Unsafe` | C code inside the program | `Ffi.Unsafe.limit(lib: "sqlite")` | those of the C code |
+| `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
+
+* The names of 0.1.0 still work, with a note from `water check`: `Io` is `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` is part of `Fs`, `Udp` of `Net`, and `Ffi` is `Ffi.Unsafe`.
+* What a limit does not mention is not allowed: `Fs.limit(read: "data/**")` cannot write, and `Proc.limit(exec: "git")` cannot call `exit` unless it also has `exit: true`. `[choice]`
+
+### Rules
+
+A rule is a string, or a list of strings of which any may match.
+
+* **Paths:** The parts between slashes are compared one by one. A part is plain text with at most one `*`, which stands for any characters in that part. `**` can only be the last part, and stands for the folder and everything below it. A relative path starts at the folder in which the program was started; for a macro, at the project's folder.
+* **Hosts:** `host:port`. `*.example.com` is every name below `example.com`. `*` as the port is every port. The name is compared as the program wrote it, in lower case, before it is looked up; a raw address needs a rule of its own.
+* **Variables and programs:** the exact name.
+* **Values:** `limit` on a capability at run time may put values into a rule, `fs.limit(read: "{dir}/**")`. A value is plain text. If it contains `*`, or `/`, `:` or `..` where it is only a part, the rule matches nothing.
+
+One rule is **narrower** than another if everything it matches is matched by the other. With these forms that can always be decided. A list is narrower than a list if each of its rules is narrower than one rule of the other. `[choice]` So `["a/*", "b/*"]` fits into `"**"`, but `"*"` is not found to fit into a list that only covers it together.
+
+## In code
+
+### Signatures
+
+```water
+fn fetch_config(path: Str, fs: cap Fs.limit(read: "config/**"), net: cap Net.limit(connect: "api.example.com:80")) -> Config | FsError | HttpErr | NetError:
+  let raw = fs.read(path)?
+  let res = http.get("http://api.example.com/validate", net)?
+  parse(raw, res)
+```
+
+* A limit stands directly in the type, or has a name: `cap GithubApi = Net.limit(connect: "api.github.com:443")`. Both are the same type. The rules in a type are constants.
+* `with local: Net = net.limit(connect: "{host}:443")` narrows for the rest of the block, with values known at run time.
+* Bundles (`+`), auto-threading and `with` handlers work with limits too. Two limits of one capability are two members of a bundle, so they need names.
+* `get` and the like are functions of `std.http` on top of `Net`.
+
+### Passing
+
+When a capability with the limit H is passed to a parameter with the limit W:
+
+* W has no limit: allowed. The function takes whatever it gets, and H stays in force.
+* W is narrower than H, or equal: allowed. The function gets W.
+* Otherwise the call is an error, because the function asks for more than the caller has.
+
+### Checked when compiling
+
+* passing, as above
+* a path, host, variable or program that is written as a constant in a call: `fs.read("/etc/passwd")` with `read: "config/**"` is an error
+* that private fields stay private, and that errors are handled (`?`, `else`, `match`)
+
+### Checked when running
+
+* **Before each operation**, for everything that the program computes. A refusal is `FsError.Denied`, `NetError.Denied`, `EnvError.Denied` or `ProcError.Denied`.
+* **Files:** The program goes from folder to open folder, one part of the path at a time and through links by hand, so neither `..` nor a link leaves the folder in front of the first `*`, or the folders that a `*` in the middle stands for. That also holds when somebody swaps a link at that very moment. A link that leads out is `FsError.Denied`. A handler, or a struct that implements `Fs`, gets the path as it is, and no links are checked for it.
+* **Network:** host and port are compared before `connect`, `bind` and each `send`. A redirect is a new connection and is checked again.
 
 ## Error groups
 

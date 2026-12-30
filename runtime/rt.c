@@ -368,30 +368,137 @@ void rt_last_error(Str *o) {
   if (!last_errno) { *o = (Str){"", 0, 0}; return; }
   Str e = {(char *)(last_msg ? last_msg : strerror(last_errno)), 0, 0}; last_msg = 0; e.n = strlen(e.p); rt_str_copy(o, &e);
 }
-void rt_fs_read(Str *o, Str *path) {
-  *o = (Str){"", 0, 0}; last_errno = 0;
-  if (memchr(path->p, 0, path->n)) { last_errno = EINVAL; return; }
-  char *c = cstr(path); FILE *f = fopen(c, "rb"); free(c);
-  if (!f) { last_errno = errno; return; }
-  size_t n = 0, cap = 0; char *b = 0, t[65536]; size_t k;
-  while ((k = fread(t, 1, sizeof t, f)) > 0) {
-    if (n + k > cap) { cap = (n + k) * 2; b = realloc(b, cap); if (!b) die_oom(); }
-    memcpy(b + n, t, k); n += k;
+static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; }
+
+// ---- files under limits
+
+// While a limited `Fs` runs an operation, each of its limits has a frame here: the folder that no link may leave, and the whole
+// path that the operation is about. The second path of a rename has frames of its own.
+typedef struct Frame { struct Frame *next; char *root, *full; int second; } Frame;
+static __thread Frame *frames;
+void rt_fs_enter(Str *root, Str *full, int64_t second) {
+  Frame *f = malloc(sizeof *f); if (!f) die_oom();
+  *f = (Frame){frames, cstr(root), cstr(full), second}; frames = f;
+}
+void rt_fs_leave(void) { Frame *f = frames; frames = f->next; free(f->root); free(f->full); free(f); }
+// Whether a capability is the system's own, maybe with limits around it. The struct of a limit starts with the capability inside.
+int64_t rt_fs_system(int64_t *cap, int64_t limit, int64_t native) {
+  while (cap[1] == limit) cap = *(int64_t **)cap[0];
+  return cap[1] == native;
+}
+// The folder in which the program started
+static char *start; static pthread_once_t start_once = PTHREAD_ONCE_INIT;
+static void find_start(void) { start = getcwd(0, 0); }
+void rt_cwd(Str *o) { pthread_once(&start_once, find_start); Str s = {start ? start : "", start ? strlen(start) : 0, 0}; rt_str_copy(o, &s); }
+
+#if defined(O_PATH)
+#define FOLDER (O_PATH | O_DIRECTORY | O_CLOEXEC)
+#elif defined(O_SEARCH)
+#define FOLDER (O_SEARCH | O_DIRECTORY | O_CLOEXEC)
+#else
+#define FOLDER (O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+#endif
+// Where an operation happens: a name in an open folder. Without limits this is the path as it came.
+typedef struct { int fd; char *name; int flags; } At;
+static void at_end(At *a) { int e = errno; if (a->fd != AT_FDCWD) close(a->fd); free(a->name); errno = e; }
+static int under(const char *root, const char *path) {
+  size_t n = strlen(root);
+  if (n == 1) return path[0] == '/';
+  return !strncmp(root, path, n) && (!path[n] || path[n] == '/');
+}
+// Goes from the open folder `root_fd` to `rest`, one part at a time and through links by hand, so that nothing can lead out of
+// the folder, also when somebody changes links meanwhile. `mode`: 0 stops at a link in the last part, 1 follows it too, 2 opens
+// the last part as a folder. Takes `root_fd`.
+static int beneath(int root_fd, const char *root, const char *rest, int mode, At *a) {
+  int *open_ = malloc(sizeof *open_), n = 1, links = 0, ok = 0; char *todo = strdup(rest), *name = 0;
+  if (!open_ || !todo) die_oom();
+  open_[0] = root_fd;
+  for (;;) {
+    char *p = todo; while (*p == '/') p++;
+    size_t k = strcspn(p, "/"); free(name); name = strndup(p, k); if (!name) die_oom();
+    char *after = p + k; while (*after == '/') after++;
+    if (!k) { free(name); name = strdup("."); if (!name) die_oom(); ok = 1; break; }
+    int last = !*after;
+    if (!strcmp(name, ".")) { memmove(todo, after, strlen(after) + 1); continue; }
+    if (!strcmp(name, "..")) {
+      if (n == 1) goto out;
+      close(open_[--n]); memmove(todo, after, strlen(after) + 1); continue;
+    }
+    char to[4097]; ssize_t t = last && mode == 0 ? -1 : readlinkat(open_[n - 1], name, to, sizeof to - 1);
+    if (t >= 0) {
+      to[t] = 0; char *go = to;
+      if (++links > 40) { last_errno = ELOOP; goto end; }
+      if (*to == '/') {
+        if (!under(root, to)) goto out;
+        while (n > 1) close(open_[--n]);
+        go += strlen(root);
+      }
+      size_t size = strlen(go) + strlen(after) + 2; char *next = malloc(size); if (!next) die_oom();
+      snprintf(next, size, "%s/%s", go, after); free(todo); todo = next; continue;
+    }
+    if (last && mode != 2) { ok = 1; break; }
+    int fd = openat(open_[n - 1], name, FOLDER | O_NOFOLLOW);
+    if (fd < 0) { last_errno = errno; goto end; }
+    open_ = realloc(open_, (n + 1) * sizeof *open_); if (!open_) die_oom();
+    open_[n++] = fd; memmove(todo, after, strlen(after) + 1);
   }
-  if (ferror(f)) last_errno = errno ? errno : EIO;
-  fclose(f);
+  goto end;
+out:
+  fail_with(EACCES, "a link leads out of what the limit of this capability allows");
+end:
+  if (ok) { a->fd = open_[--n]; a->name = name; name = 0; a->flags = 1; }
+  while (n > 0) close(open_[--n]);
+  free(open_); free(todo); free(name); return ok;
+}
+static int at_path(Str *path, int second, int follow, At *a) {
+  last_errno = 0; last_msg = 0;
+  if (memchr(path->p, 0, path->n)) { last_errno = EINVAL; return 0; }
+  Frame *done = 0; int fd = -1;
+  // From the shortest root to the longest. All of them are above the path.
+  for (;;) {
+    Frame *best = 0;
+    for (Frame *f = frames; f; f = f->next)
+      if (f->second == second && (!done || strlen(f->root) > strlen(done->root)) && (!best || strlen(f->root) < strlen(best->root))) best = f;
+    if (!best) break;
+    if (!done) { fd = open(best->root, FOLDER); if (fd < 0) { last_errno = errno; return 0; } }
+    else {
+      if (!beneath(fd, done->root, best->root + strlen(done->root), 2, a)) return 0;
+      fd = a->fd; free(a->name);
+    }
+    done = best;
+  }
+  if (done) return beneath(fd, done->root, done->full + strlen(done->root), follow, a);
+  *a = (At){AT_FDCWD, cstr(path), 0}; return 1;
+}
+static int at_open(Str *path, int flags) {
+  At a; if (!at_path(path, 0, 1, &a)) return -1;
+  int fd = openat(a.fd, a.name, flags | O_CLOEXEC | (a.flags ? O_NOFOLLOW : 0), 0666);
+  if (fd < 0) last_errno = errno;
+  at_end(&a); return fd;
+}
+
+void rt_fs_read(Str *o, Str *path) {
+  *o = (Str){"", 0, 0};
+  int fd = at_open(path, O_RDONLY); if (fd < 0) return;
+  size_t n = 0, cap = 0; char *b = 0;
+  for (;;) {
+    if (cap - n < 65536) { cap = cap * 2 + 65536; b = realloc(b, cap); if (!b) die_oom(); }
+    ssize_t k = read(fd, b + n, cap - n);
+    if (k > 0) n += k; else if (!k) break; else if (errno != EINTR) { last_errno = errno; break; }
+  }
+  close(fd);
   if (!last_errno) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
   free(b);
 }
 void rt_fs_write(Str *path, Str *data) {
-  last_errno = 0;
-  if (memchr(path->p, 0, path->n)) { last_errno = EINVAL; return; }
-  char *c = cstr(path); FILE *f = fopen(c, "wb"); free(c);
-  if (!f) { last_errno = errno; return; }
-  if (fwrite(data->p, 1, data->n, f) != (size_t)data->n) last_errno = errno;
-  if (fclose(f) && !last_errno) last_errno = errno;
+  int fd = at_open(path, O_WRONLY | O_CREAT | O_TRUNC); if (fd < 0) return;
+  for (int64_t n = 0; n < data->n;) {
+    ssize_t k = write(fd, data->p + n, data->n - n);
+    if (k >= 0) n += k; else if (errno != EINTR) { last_errno = errno; break; }
+  }
+  if (close(fd) && !last_errno) last_errno = errno;
 }
-static int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
+int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0); } }
 static int g_argc; static char **g_argv;
@@ -446,7 +553,6 @@ typedef struct { int64_t id; int fd, wake[2], users; char closing, kind; } Sock;
 static pthread_mutex_t sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static Sock *socks; static int64_t nsock, capsock, next_sock = 1;
 
-static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; }
 static Sock *sock_at(int64_t id) { for (int64_t i = 0; i < nsock; i++) if (socks[i].id == id) return &socks[i]; return 0; }
 static int64_t sock_add(int fd, int *wake, char kind) {
   pthread_mutex_lock(&sock_lock);
@@ -680,19 +786,15 @@ int64_t rt_udp_port(void) { return from_port; }
 
 // ---- open files and folders
 
-static char *path_of(Str *p) {
-  last_errno = 0; last_msg = 0;
-  if (memchr(p->p, 0, p->n)) { last_errno = EINVAL; return 0; }
-  return cstr(p);
-}
 // `how`: 0 read, 1 create, 2 append
 int64_t rt_file_open(Str *path, int64_t how) {
-  char *c = path_of(path); if (!c) return 0;
   // These may be sockets, which Linux does not open by name.
-  int own = !strcmp(c, "/dev/stdin") ? 0 : !strcmp(c, "/dev/stdout") ? 1 : !strcmp(c, "/dev/stderr") ? 2 : -1;
-  int fd = own >= 0 ? fcntl(own, F_DUPFD_CLOEXEC, 0) : open(c, (how == 0 ? O_RDONLY : how == 1 ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND) | O_CLOEXEC, 0666);
-  if (fd < 0) last_errno = errno;
-  free(c); return fd < 0 ? 0 : sock_add(fd, 0, FILE_);
+  int own = -1;
+  if (path->n < 12 && !frames) { char *c = cstr(path); own = !strcmp(c, "/dev/stdin") ? 0 : !strcmp(c, "/dev/stdout") ? 1 : !strcmp(c, "/dev/stderr") ? 2 : -1; free(c); }
+  last_errno = 0; last_msg = 0;
+  int fd = own >= 0 ? fcntl(own, F_DUPFD_CLOEXEC, 0) : at_open(path, how == 0 ? O_RDONLY : how == 1 ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND);
+  if (own >= 0 && fd < 0) last_errno = errno;
+  return fd < 0 ? 0 : sock_add(fd, 0, FILE_);
 }
 void rt_file_read(Str *o, int64_t id, int64_t max) {
   *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
@@ -719,9 +821,9 @@ void rt_file_write(int64_t id, Str *data) {
 // Names with a zero after each.
 void rt_dir_list(Str *o, Str *path) {
   *o = (Str){"", 0, 0};
-  char *c = path_of(path); if (!c) return;
-  DIR *d = opendir(c); free(c);
-  if (!d) { last_errno = errno; return; }
+  int fd = at_open(path, O_RDONLY | O_DIRECTORY); if (fd < 0) return;
+  DIR *d = fdopendir(fd);
+  if (!d) { last_errno = errno; close(fd); return; }
   size_t n = 0, cap = 0; char *b = 0;
   for (struct dirent *e; errno = 0, e = readdir(d);) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
@@ -734,7 +836,11 @@ void rt_dir_list(Str *o, Str *path) {
   free(b);
 }
 static __thread struct stat stat_;
-void rt_path_stat(Str *path) { char *c = path_of(path); if (!c) return; if (stat(c, &stat_)) last_errno = errno; free(c); }
+void rt_path_stat(Str *path) {
+  At a; if (!at_path(path, 0, 1, &a)) return;
+  if (fstatat(a.fd, a.name, &stat_, a.flags ? AT_SYMLINK_NOFOLLOW : 0)) last_errno = errno;
+  at_end(&a);
+}
 int64_t rt_path_size(void) { return stat_.st_size; }
 int64_t rt_path_is_dir(void) { return S_ISDIR(stat_.st_mode); }
 int64_t rt_path_time(void) {
@@ -745,13 +851,21 @@ int64_t rt_path_time(void) {
 #endif
   return t.tv_sec * 1000000000LL + t.tv_nsec;
 }
-void rt_path_make_dir(Str *path) { char *c = path_of(path); if (!c) return; if (mkdir(c, 0777)) last_errno = errno; free(c); }
-void rt_path_remove(Str *path) { char *c = path_of(path); if (!c) return; if (remove(c)) last_errno = errno; free(c); }
+void rt_path_make_dir(Str *path) {
+  At a; if (!at_path(path, 0, 0, &a)) return;
+  if (mkdirat(a.fd, a.name, 0777)) last_errno = errno;
+  at_end(&a);
+}
+void rt_path_remove(Str *path) {
+  At a; if (!at_path(path, 0, 0, &a)) return;
+  // Linux says EISDIR for a folder, and macOS EPERM.
+  if (unlinkat(a.fd, a.name, 0) && ((errno != EISDIR && errno != EPERM) || unlinkat(a.fd, a.name, AT_REMOVEDIR))) last_errno = errno;
+  at_end(&a);
+}
 void rt_path_rename(Str *from, Str *to) {
-  char *a = path_of(from); if (!a) return;
-  char *b = path_of(to);
-  if (b && rename(a, b)) last_errno = errno;
-  free(a); free(b);
+  At a, b; if (!at_path(from, 0, 0, &a)) return;
+  if (at_path(to, 1, 0, &b)) { if (renameat(a.fd, a.name, b.fd, b.name)) last_errno = errno; at_end(&b); }
+  at_end(&a);
 }
 
 // ---- other programs

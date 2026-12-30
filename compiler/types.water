@@ -6,6 +6,7 @@ import reader
 import ast
 import prog
 import builtin
+import limits
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -34,6 +35,8 @@ struct Info:
   id: Str = ""  # `module::Name`
   module: Int = 0
   decl: Int = 0
+  limits: [limits.Limit] = []  # of a capability
+  names: [Str] = []  # how the members of a bundle are reached
   parts: [Int] = []
   modes: [Int] = []  # of parameters
   name: Str = ""  # how a bundle's member is reached
@@ -137,6 +140,10 @@ fn renamed(name: Str) -> Str:
     "Ffi" -> prog.FFI
     _ -> ""
 
+struct Member:
+  t: Int
+  name: Str
+
 struct Types:
   all: [Info] = []
   spelled: Map<Str, Int> = Map()
@@ -180,6 +187,7 @@ struct Types:
       s += "," + str(i.parts[k])
       if k < i.modes.len() and i.modes[k] != ast.LET:
         s += "m" + str(i.modes[k])
+    s += limits.show(i.id, i.limits)
     return self.spelled[s] if self.spelled.has(s)
     i.key = self.write(i, true)
     self.enter!(s, i)
@@ -290,12 +298,41 @@ struct Types:
     if self.all[t].kind == CAPS:
       let ts = self.all[t].parts
       for i in 0..ts.len():
-        return i if self.all[ts[i]].name == name
+        let ns = self.all[t].names
+        return i if (if ns.is_empty() then self.all[ts[i]].name else ns[i]) == name
     -1
   fn covers(self, have: Int, need: Int) -> Bool:
     return false if not self.is_cap(need)
     let hs = self.caps(have)
-    not reader.any(self.caps(need), n => not self.any_same(hs, n))
+    not reader.any(self.caps(need), n => self.source(hs, n) < 0)
+  # Which of the capabilities `have` can be used as `need`, or -1
+  fn source(self, have: [Int], need: Int) -> Int:
+    for i in 0..have.len():
+      return i if self.same(have[i], need)
+    let n = self.all[need]
+    for i in 0..have.len():
+      let h = self.all[have[i]]
+      if h.id == n.id and not (h.limits.is_empty() and n.limits.is_empty()):
+        return i if limits.excess(n.id, n.limits, h.limits) == ""
+    -1
+  # For the message about a capability that allows too little
+  fn too_much(self, have: Int, need: Int) -> Str:
+    for n in self.caps(need):
+      for h in self.caps(have):
+        if self.all[h].id == self.all[n].id:
+          let x = limits.excess(self.all[n].id, self.all[n].limits, self.all[h].limits)
+          return "this needs {x}, which `{self.show(h)}` does not allow" if x != ""
+    ""
+  # A capability with limits
+  fn limited(self: inout Self, t: Int, c: ast.Path) -> Int | Error:
+    return t if not c.limited
+    var i = self.all[t]
+    return reader.fail("E133", c.pos, "`" + self.show(t) + "` has no limits") if i.kind != CAP
+    let ls = limits.read(i.id, c.limits, c.pos)?
+    let more = limits.excess(i.id, ls, i.limits)
+    return reader.fail("E134", c.pos, "this needs " + more + ", which `" + self.show(t) + "` does not allow") if more != ""
+    i.limits = ls
+    self.make!(i)
 
   # Capabilities and arenas are bound to a scope, so they cannot be stored or returned.
   fn scoped(self, t: Int) -> Bool:
@@ -420,7 +457,7 @@ struct Types:
       SOA -> "SoA" + args
       ARRAY -> "Array<" + ps[0] + ", " + str(i.n) + ">"
       SIMD -> (if i.flag then "Mask<" else "Simd<") + ps[0] + ", " + str(16 / self.size(i.parts[0])) + ">"
-      STRUCT -> name + args
+      STRUCT -> if not key and i.module == 0 and i.id.ends_with("Limit") then "limited " + name[0..name.len() - 5] else name + args
       UNION:
         if key then ps.sort().join(" | ") else self.grouped(i, ps).join(" | ")
       FN:
@@ -431,8 +468,15 @@ struct Types:
           else if i.modes[k] == ast.SINK:
             ps[k] = "sink " + ps[k]
         "(fn(" + ps.join(", ") + ") -> " + ret + ")"
-      CAP -> "cap " + name + args
-      CAPS -> if key then "cap {{" + ps.join(" + ") + "}}" else "cap " + name
+      CAP -> "cap " + name + args + limits.show(i.id, i.limits)
+      CAPS:
+        if not key:
+          return "cap " + name
+        # Members under other names make another type.
+        for k in 0..ps.len():
+          if k < i.names.len() and i.names[k] != self.all[i.parts[k]].name:
+            ps[k] = i.names[k] + ": " + ps[k]
+        "cap {{" + ps.join(" + ") + "}}"
       _ -> "Chan" + args
 
   # A type that stands for a type parameter, for an editor that shows generic code. Nothing is known about it.
@@ -589,32 +633,41 @@ struct Types:
     let now = if f.module == 0 and pos.file > 0 then renamed(name) else ""
     if now != "":
       self.old.set!(str(pos), Old(pos: pos, name: name, now: now))
-  fn bundle(self: inout Self, p: Prog, m: Int, n: Str, open: inout [Open], out: inout [Int]) -> () | Error:
+  fn bundle(self: inout Self, p: Prog, m: Int, n: Str, open: inout [Open], out: inout [Member]) -> () | Error:
     open.push!(Open(module: m, name: n))
     for path in p.bundles[p.mods[m].decls[n].at]:
-      let missing = reader.fail("E101", path.pos, "no capability named `" + path.s + "`")
-      let f = p.find(m, path.s, path.mark) else:
+      let missing = reader.fail("E101", path.pos, "no capability named `" + path.name + "`")
+      let f = p.find(m, path.name, path.mark) else:
         return missing
-      self.note!(f, path.s, path.pos)
-      var inner = []
+      self.note!(f, path.name, path.pos)
+      var inner: [Member] = []
       if f.decl.kind == prog.CAP:
         if p.caps[f.decl.at].generics.len() > 0:
-          return reader.fail("E111", path.pos, "`" + path.s + "` takes type arguments, so it cannot be in a bundle")
-        inner.push!(self.cap_of!(p, f.module, f.name, []))
+          return reader.fail("E111", path.pos, "`" + path.name + "` takes type arguments, so it cannot be in a bundle")
+        let t = self.cap_of!(p, f.module, f.name, [])
+        let name = self.all[t].name
+        inner.push!(Member(t: self.limited!(t, path)?, name: name))
       else if f.decl.kind == prog.BUNDLE:
         for o in open:
           if o.module == f.module and o.name == f.name:
             return reader.fail("E110", path.pos, "the bundle `" + f.name + "` contains itself")
         # An error inside the other bundle is reported there. A clash between the two is reported here.
         self.bundle!(p, f.module, f.name, &open, &inner)?
+        # A name for a single capability with limits is also the name of the member.
+        if inner.len() == 1 and not self.all[inner[0].t].limits.is_empty():
+          inner[0].name = snake(short(f.name))
+        if path.limited and inner.len() == 1:
+          inner[0].t = self.limited!(inner[0].t, path)?
+        return reader.fail("E133", path.pos, "a bundle has no limits") if path.limited and inner.len() != 1
       else:
         return missing
       for t in inner:
-        if self.any_same(out, t):
-          return reader.fail("E122", path.pos, "this puts `" + self.show(t) + "` into the bundle twice")
         for o in out:
-          if self.all[o].name == self.all[t].name:
-            return reader.fail("E122", path.pos, "two members of the bundle would be called `" + self.all[t].name + "`")
+          if self.same(o.t, t.t):
+            return reader.fail("E122", path.pos, "this puts `" + self.show(t.t) + "` into the bundle twice")
+        for o in out:
+          if o.name == t.name:
+            return reader.fail("E122", path.pos, "two members of the bundle would be called `" + t.name + "`")
         out.push!(t)
     open.pop!()
     ()
@@ -662,20 +715,24 @@ struct Types:
       let need = if f.decl.kind == prog.CAP then f.decl.at else -1
       if need >= 0 and p.caps[need].generics.len() != c.args.len():
         return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
-      return self.cap_of!(p, f.module, f.name, self.resolve_all!(p, c.args, env)?) if need >= 0
+      if need >= 0:
+        let t = self.cap_of!(p, f.module, f.name, self.resolve_all!(p, c.args, env)?)
+        return self.limited!(t, c)
       if f.decl.kind == prog.BUNDLE:
         return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)") if c.args.len() > 0
-        var ts = []
+        var ts: [Member] = []
         var open = []
         self.bundle!(p, f.module, f.name, &open, &ts)?
+        return self.limited!(ts[0].t, c) if ts.len() == 1 and not self.all[ts[0].t].limits.is_empty()
+        return reader.fail("E133", c.pos, "a bundle has no limits; limit its members") if c.limited
         # Few enough for a simple sort
         for i in 1..ts.len():
           var k = i
-          while k > 0 and self.all[ts[k]].key < self.all[ts[k - 1]].key:
+          while k > 0 and self.all[ts[k].t].key < self.all[ts[k - 1].t].key:
             ts.swap!(k, k - 1)
             k -= 1
         let id = p.mods[f.module].name + "::" + f.name
-        return self.make!(Info(kind: CAPS, id: id, parts: ts, size: 8, ptr: true))
+        return self.make!(Info(kind: CAPS, id: id, parts: ts.map(m => m.t), names: ts.map(m => m.name), size: 8, ptr: true))
     reader.fail("E101", c.pos, "no capability named `" + c.name + "`")
 
   fn resolve_path(self: inout Self, p: Prog, t: ast.Path, env: Env) -> Int | Error:

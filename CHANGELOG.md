@@ -3,6 +3,22 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+**New:**
+
+* Limits: `cap Fs.limit(read: "config/**")` in types and `fs.limit(read: "{dir}/**")` in code, also for `Net`, `Env`, `Proc`, `Stdio` and `Clock`.
+  The compiler rejects what it can see, and the program checks the rest before each operation. Links cannot lead out of a limited `Fs`.
+* `Clock.monotonic`, for measuring time.
+
+**Changed:**
+
+* The numbers inside `File`, `Conn`, `Listener`, `UdpSocket` and `Child` are private. Stand-ins for tests are made with `Conn.fake(1, peer)` and the like.
+
+**Fixed:**
+
+* `water fmt` refused a file in which a line of an aligned table began with the token that lines it up.
+
 ## 0.2.0
 
 **Programs need changes for these:**

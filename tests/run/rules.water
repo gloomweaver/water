@@ -1,0 +1,73 @@
+# The rules of limits. If everything that fits a rule should fit another one, no path or address may show otherwise.
+fn paths() -> [Str]:
+  var out = []
+  let parts = ["a", "ab", "aba", "b", "."]
+  for x in parts:
+    out.push!(rule_clean(x))
+    for y in parts:
+      out.push!(rule_clean(x + "/" + y))
+      out.push!(rule_clean("/" + x + "/" + y))
+      for z in ["a", "b"]:
+        out.push!(rule_clean(x + "/" + y + "/" + z))
+  out
+
+fn path_rules() -> [Str]:
+  let parts = ["a", "b", "ab", "*", "a*", "*a", "a*a", "ab*", "*ba", "**"]
+  var out = []
+  for x in parts:
+    for top in ["", "/"]:
+      out.push!(top + x)
+      if x != "**":
+        for y in parts:
+          out.push!(top + x + "/" + y)
+          if y != "**":
+            out.push!(top + x + "/" + y + "/**")
+  out
+
+fn hosts(stars: Bool) -> [Str]:
+  var out = []
+  for h in ["x.io", "a.x.io", "b.a.x.io", "ax.io", "io"]:
+    for p in ["80", "443"]:
+      out.push!(h + ":" + p)
+      if stars:
+        out.push!("*." + h + ":" + p)
+        out.push!("*." + h + ":*")
+        out.push!(h + ":*")
+        out.push!("*:" + p)
+  if stars:
+    out.push!("*:*")
+  out
+
+# As a running program compares them: paths start at the folder of the program.
+fn fits(kind: Int, rule: Str, x: Str) -> Bool:
+  if kind == 0 then rule_fits(0, limit_rule(rule), limit_full(x)) else rule_fits(kind, rule, x)
+
+fn compare(kind: Int, rules: [Str], all: [Str], io: cap Stdio):
+  var wrong = 0
+  var missed = 0
+  var within = 0
+  for a in rules:
+    assert(rule_error(kind, a) == "")
+    let fit = all.filter(x => fits(kind, a, x))
+    for b in rules:
+      let shown = fit.filter(x => not fits(kind, b, x)).len()
+      if rule_within(kind, a, b):
+        within += 1
+        if shown > 0:
+          wrong += 1
+          io.print("wrong: {a} is not within {b}")
+      else if shown == 0 and not fit.is_empty():
+        missed += 1
+  io.print("{rules.len()} rules, {all.len()} values, {within} pairs within, {wrong} wrong, {missed > 0}")
+
+fn main(io: cap Stdio):
+  compare(0, path_rules(), paths())
+  compare(1, hosts(true), hosts(false))
+  for p in ["", ".", "./", "/", "//", "a//b/", "a/./b", "a/../b", "../a", "../../a/..", "/..", "/../a", "a/..", "a/b/../../..", ".a/b.", "a../b", "..a"]:
+    io.print("{p} -> {rule_clean(p)}")
+  for r in ["", "a/../b", "**/a", "a**", "*a*", "a/**", "a\0"]:
+    io.print("path {r.replace("\0", "0")}: {rule_error(0, r)}")
+  for r in ["a", ":1", "a:", "a:x", "a:70000", "*:*", "*.a:1", "a.*:1", "*.:1", "*a:1", "[::1]:80"]:
+    io.print("host {r}: {rule_error(1, r)}")
+  io.print(rule_error(2, "A*"))
+  io.print(str(rule_value("a", false), rule_value("a/b", true), rule_value("a/b", false) == "a/b", rule_value("..", false) == "..", rule_value("*", true) == "*"))

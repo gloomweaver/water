@@ -388,8 +388,8 @@ class P:
         if w == "cap":
             self.p += 1; nm = self.name(); g = self.generics()
             if not g and self.eat("="):
-                ms = [self.path()]
-                while self.eat("+"): ms.append(self.path())
+                ms = [self.limits(self.path())]
+                while self.eat("+"): ms.append(self.limits(self.path()))
                 self.done(); return S("capbundle", nm, *ms)
             r = S("capdecl", nm, g, self.body(lambda gs: S("sigs", *[P(x.kids, x.pos).sig() for x in gs])))
             self.done(); return r
@@ -460,7 +460,7 @@ class P:
             self.p += 1; return S("slice", self.sub(t.kids[0], P.type))
         if self.eat("cap"):
             p = self.path()
-            return S("cap", S("inst", p, *self.typeargs()) if self.kind("angles") else p)
+            return S("cap", S("inst", p, *self.typeargs()) if self.kind("angles") else self.limits(p))
         if self.eat("fn"):
             if not self.kind("parens"): self.fail("G003")
             ps = [self.sub(g, P.moded) for g in self.take().kids]
@@ -469,6 +469,24 @@ class P:
         if self.kind("parens", 1):
             nm = self.name(); return S("typecall", nm, self.take().dump())
         return self.inst()
+    def limits(self, p):
+        nm, _, last = p.rpartition(".")
+        if not self.kind("parens") or not nm or last not in ("limit", "stdin", "stdout", "stderr"): return p
+        gs = self.peek().kids
+        if last != "limit" and gs: self.fail("G015")
+        self.p += 1
+        return S("limited", nm, *([S(last, "true")] if last != "limit" else [self.sub(g, P.one_limit) for g in gs]))
+    def one_limit(self):
+        nm = self.name()
+        if not self.eat(":"): self.fail("G015")
+        if self.eat("true"): return S(nm, "true")
+        if self.kind("str"): return S(nm, self.take().text)
+        if not self.kind("brackets"): self.fail("G015")
+        rs = []
+        for g in self.take().kids:
+            if len(g.kids) != 1 or g.kids[0].kind != "str": raise Err("G015", g.pos)
+            rs.append(g.kids[0].text)
+        return S(nm, *rs)
     def inst(self):
         p = self.path()
         return S("inst", p, *self.typeargs()) if self.kind("angles") else p
@@ -521,6 +539,7 @@ class P:
             self.p += 1; nm = self.name()
             if not self.eat(":"): self.fail("G005")
             c = self.inst()
+            if not c.startswith("("): c = self.limits(c)
             r = S(w, nm, c, self.expr()) if self.eat("=") else S(w, nm, c, self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
         elif w == "else": self.fail("G008")
         else:

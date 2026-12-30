@@ -39,8 +39,8 @@ not mean that somebody tried to break it.
 - **`cap Ffi.Unsafe` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi.Unsafe`
   holds every other capability. Water checks the types of a call against the C header, but not lengths, lifetimes, or
   whether the library may be called from several threads.
-- **`cap Fs` and `cap Fs` are all files.** They are not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
-  and note that the check and the use of a path are two steps.
+- **`cap Fs` is all files.** `fs.limit(read: "data/**")` and `cap Fs.limit(...)` in a type limit it, and links cannot lead out. The
+  limits are checks inside the program, so they hold for Water code and not for C code.
 - **UDP senders can be forged.** The address in a `Packet` proves nothing, so an answer may go to someone who never asked.
 - **`cap Net` is the whole network,** including services that only this computer can reach. Check addresses that come from
   outside before you connect to them.

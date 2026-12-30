@@ -228,6 +228,44 @@ fn mark_here(gs: [Node], at: At) -> Int:
 fn wrong(gs: [Node], at: At, code: Str, msg: Str) -> Error:
   reader.fail(code, here(gs, at), msg)
 
+fn cap_member(gs: [Node], at: inout At) -> ast.Path | Error:
+  let n = dotted(gs, &at)?
+  with_limits(gs, &at, ast.Path(pos: n.pos, name: n.s, mark: n.mark))
+# Reads the limits after the name of a capability, if there are any.
+fn with_limits(gs: [Node], at: inout At, path: sink ast.Path) -> ast.Path | Error:
+  var p = path
+  return p if not is_kind(gs, at, reader.PARENS)
+  let parts = p.name.split(".")
+  let last = parts[parts.len() - 1]
+  let short = last == "stdin" or last == "stdout" or last == "stderr"
+  return p if parts.len() < 2 or last != "limit" and not short
+  let inner = gs[at.i].kids[at.p].kids
+  return wrong(gs, at, "G015", "`{last}()` takes nothing") if short and not inner.is_empty()
+  at.p += 1
+  p.name = parts[0..parts.len() - 1].join(".")
+  p.limited = true
+  if short:
+    p.limits = [ast.Limit(name: Name(s: last, pos: p.pos), on: true)]
+  for i in 0..inner.len():
+    var q = at_group(inner, i)
+    let n = name(inner, &q)?
+    return wrong(inner, q, "G015", "a limit is written `name: \"rule\"`") if not eat(inner, &q, ":")
+    let on = eat(inner, &q, "true")
+    var rs: [Str] = []
+    if not on:
+      if is_kind(inner, q, reader.BRACKETS):
+        for g in inner[i].kids[q.p].kids:
+          return reader.fail("G015", g.pos, "a rule is a text without holes") if g.kids.len() != 1 or g.kids[0].kind != reader.STR
+          rs.push!(g.kids[0].text)
+      else if is_kind(inner, q, reader.STR):
+        rs.push!(inner[i].kids[q.p].text)
+      else:
+        return wrong(inner, q, "G015", "a rule is a text without holes, a list of them, or `true`")
+      q.p += 1
+    done(inner, q)?
+    p.limits.push!(ast.Limit(name: n, rules: rs, on: on))
+  p
+
 fn done(gs: [Node], at: At) -> () | Error:
   if more(at):
     let n = gs[at.i].kids[at.p]
@@ -676,9 +714,9 @@ struct Parser:
         let n = name(gs, &at)?
         let g = generics(gs, &at)?
         if g.is_empty() and eat(gs, &at, "="):
-          var ms = [dotted(gs, &at)?]
+          var ms = [cap_member(gs, &at)?]
           while eat(gs, &at, "+"):
-            ms.push!(dotted(gs, &at)?)
+            ms.push!(cap_member(gs, &at)?)
           ast.Bundle(name: n, members: ms)
         else:
           ast.CapDecl(name: n, generics: g, funs: self.cap_funs!(gs, &at)?)
@@ -851,7 +889,7 @@ struct Parser:
     if t.kind == reader.BRACKETS and t.kids.len() == 1:
       at.p += 1
       return Ty(kind: ast.Slice(of: [self.ty_of!(t.kids, 0)?]))
-    return Ty(kind: ast.CapOf(path: self.path!(gs, &at)?)) if eat(gs, &at, "cap")
+    return Ty(kind: ast.CapOf(path: self.cap_path!(gs, &at)?)) if eat(gs, &at, "cap")
     if eat(gs, &at, "fn"):
       return wrong(gs, at, "G003", "expected parameter types") if not is_kind(gs, at, reader.PARENS)
       let inner = gs[at.i].kids[at.p].kids
@@ -879,6 +917,11 @@ struct Parser:
   fn path(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Path | Error:
     let n = dotted(gs, &at)?
     ast.Path(pos: n.pos, name: n.s, args: self.ty_args!(gs, &at)?, mark: n.mark)
+
+  # The name of a capability, maybe with limits: `Fs.limit(read: "data/**")` or `Stdio.stdout()`
+  fn cap_path(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Path | Error:
+    let p = self.path!(gs, &at)?
+    if p.args.is_empty() then with_limits(gs, &at, p) else p
 
   # Empty if there are none
   fn ty_args(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Ty] | Error:
@@ -921,7 +964,7 @@ struct Parser:
       "with":
         let n = name(gs, &at)?
         return wrong(gs, at, "G005", "a handler is written `with name: Capability:`") if not eat(gs, &at, ":")
-        let c = self.path!(gs, &at)?
+        let c = self.cap_path!(gs, &at)?
         if eat(gs, &at, "="):
           ast.WithValue(name: n, of: c, value: self.expr!(gs, &at, 0)?)
         else:

@@ -59,8 +59,15 @@ struct TypeInfo:
 
 # An open file. Reading and writing continue where the last one stopped.
 struct File:
-  id: Int
+  private id: Int
   path: Str
+
+  # For stand-ins in tests. The system knows no `File` like this.
+  fn fake(n: Int, path: Str) -> File:
+    File(id: -1 - n, path: path)
+  # The `n` of a fake
+  fn number(self) -> Int:
+    -1 - self.id
 
 # `modified` is in nanoseconds since 1970.
 struct FileInfo:
@@ -104,22 +111,46 @@ cap Stdio:
   fn read(max: Int) -> Str | IoError
 
 cap Clock:
-  # Nanoseconds since 1970.
+  # Nanoseconds since 1970. Somebody can set this clock back.
   fn now() -> Int
+  # Nanoseconds since some moment. It never goes back, so it is the one for measuring.
+  fn monotonic() -> Int
+  # Waits for this many nanoseconds.
   fn sleep(ns: Int)
 
 # An open connection. `peer` is the address of the other side, such as `127.0.0.1:5123`.
 struct Conn:
-  id: Int
+  private id: Int
   peer: Str
 
+  # For stand-ins in tests. The system knows no `Conn` like this.
+  fn fake(n: Int, peer: Str) -> Conn:
+    Conn(id: -1 - n, peer: peer)
+  # The `n` of a fake
+  fn number(self) -> Int:
+    -1 - self.id
+
 struct Listener:
-  id: Int
+  private id: Int
   port: Int
 
+  # For stand-ins in tests. The system knows no `Listener` like this.
+  fn fake(n: Int, port: Int) -> Listener:
+    Listener(id: -1 - n, port: port)
+  # The `n` of a fake
+  fn number(self) -> Int:
+    -1 - self.id
+
 struct UdpSocket:
-  id: Int
+  private id: Int
   port: Int
+
+  # For stand-ins in tests. The system knows no `UdpSocket` like this.
+  fn fake(n: Int, port: Int) -> UdpSocket:
+    UdpSocket(id: -1 - n, port: port)
+  # The `n` of a fake
+  fn number(self) -> Int:
+    -1 - self.id
 
 # One message, with the address it came from.
 struct Packet:
@@ -167,8 +198,15 @@ struct Output:
 
 # A program that `start` started
 struct Child:
-  id: Int
+  private id: Int
   name: Str
+
+  # For stand-ins in tests. The system knows no `Child` like this.
+  fn fake(n: Int, name: Str) -> Child:
+    Child(id: -1 - n, name: name)
+  # The `n` of a fake
+  fn number(self) -> Int:
+    -1 - self.id
 
 # Other programs. The first word of a command is its name, looked up in PATH, or its path. There is no shell in between, so
 # no word needs quotes. A command that cannot start is an error; one that fails has a code other than 0.
@@ -360,6 +398,9 @@ fn native_FfiUnsafe_bytes(p: CPtr, n: Int) -> [U8]:
 fn native_Clock_now() -> Int:
   __clock_now<Int>()
 
+fn native_Clock_monotonic() -> Int:
+  __clock_mono<Int>()
+
 fn native_Clock_sleep(ns: Int):
   __clock_sleep<()>(ns)
 
@@ -550,6 +591,257 @@ fn native_Net_receive(s: UdpSocket, timeout: Int) -> Packet? | NetError:
 
 fn native_Net_close_udp(s: UdpSocket):
   __net_close<()>(s.id, 3)
+
+# ------------------------------------------------------------- limits
+
+# `fs.limit(read: "data/**")` makes one of these. Its functions compare what they get with the rules, and then use the capability
+# inside. Several rules are one text with a zero between them. No rules allow nothing.
+struct FsLimit:
+  private inner: cap Fs
+  private reads: Str = ""
+  private writes: Str = ""
+struct NetLimit:
+  private inner: cap Net
+  private connects: Str = ""
+  private listens: Str = ""
+struct StdioLimit:
+  private inner: cap Stdio
+  private in_: Str = ""
+  private out: Str = ""
+  private err: Str = ""
+struct EnvLimit:
+  private inner: cap Env
+  private reads: Str = ""
+  private all_args: Str = ""
+struct ProcLimit:
+  private inner: cap Proc
+  private execs: Str = ""
+  private exits: Str = ""
+struct ClockLimit:
+  private inner: cap Clock
+  private only: Str = ""
+
+# A value that stands in a rule: plain text, which must not change what the rule means. `whole` is for one that is a complete rule
+# or the start of a path.
+fn rule_value(x: Str, whole: Bool) -> Str:
+  return RULE_NEVER if x == "" or x.contains("*") or x.contains("\0")
+  return RULE_NEVER if not whole and (x == "." or x.contains("/") or x.contains(":") or x.contains(".."))
+  x
+# A finished rule with values in it
+fn rule_made(kind: Int, rule: Str) -> Str:
+  if rule_error(kind, rule) == "" then rule else RULE_NEVER
+
+# The rule among `rules` that `what` fits, or an empty text
+fn limit_find(kind: Int, rules: Str, what: Str) -> Str:
+  if rules != "":
+    for r in rules.split("\0"):
+      let rule = if kind == RULE_PATH then limit_rule(r) else if kind == RULE_HOST then r.lower() else r
+      return rule if rule_fits(kind, rule, what)
+  ""
+fn limit_full(path: Str) -> Str:
+  rule_clean(if path.starts_with("/") then path else __cwd<Str>() + "/" + path)
+fn limit_rule(rule: Str) -> Str:
+  # The name of the folder must not add a `*` to the rule.
+  return RULE_NEVER if not rule.starts_with("/") and (__cwd<Str>().contains("*") or __cwd<Str>() == "")
+  limit_full(rule)
+
+# Checks a path, and tells the system which folders no link may leave. The result goes to `limit_leave` later. Only the system's own
+# capability, maybe with other limits, needs that; a handler gets the path and nothing else.
+fn limit_enter(path: Str, rules: Str, more: Str, second: Bool, inner: cap Fs) -> Int | FsError:
+  let full = limit_full(path)
+  var rule = limit_find(RULE_PATH, rules, full)
+  if rule == "":
+    rule = limit_find(RULE_PATH, more, full)
+  if rule == "" or path == "" or path.contains("\0"):
+    return FsError.Denied(path: path, msg: path + ": the limit of this capability does not allow it")
+  return 0 if not __fs_system<Bool>(inner)
+  let parts = rule.split("/")
+  var plain = 1
+  while plain < parts.len() - 1 and not parts[plain].contains("*"):
+    plain += 1
+  __fs_enter<()>(limit_root(full, plain), full, second)
+  return 1 if plain == parts.len() - 1
+  # What a `*` in the middle stands for is a folder that links must not leave either.
+  __fs_enter<()>(limit_root(full, parts.len() - 1), full, second)
+  2
+# The folder made of the first `n` parts of a path, but not the path itself
+fn limit_root(full: Str, n: Int) -> Str:
+  let parts = full.split("/")
+  let root = parts[0..min(n, parts.len() - 1)].join("/")
+  if root == "" then "/" else root
+fn limit_leave(entered: Int):
+  for _ in 0..entered:
+    __fs_leave<()>()
+
+impl Fs for FsLimit:
+  fn read(self, path: Str) -> Str | FsError:
+    let e = limit_enter(path, self.reads, "", false, self.inner)?
+    let r = self.inner.read(rule_clean(path))
+    limit_leave(e)
+    r
+  fn write(self, path: Str, data: Str) -> () | FsError:
+    let e = limit_enter(path, self.writes, "", false, self.inner)?
+    let r = self.inner.write(rule_clean(path), data)
+    limit_leave(e)
+    r
+  fn open(self, path: Str) -> File | FsError:
+    let e = limit_enter(path, self.reads, "", false, self.inner)?
+    let r = self.inner.open(rule_clean(path))
+    limit_leave(e)
+    r
+  fn create(self, path: Str) -> File | FsError:
+    let e = limit_enter(path, self.writes, "", false, self.inner)?
+    let r = self.inner.create(rule_clean(path))
+    limit_leave(e)
+    r
+  fn append(self, path: Str) -> File | FsError:
+    let e = limit_enter(path, self.writes, "", false, self.inner)?
+    let r = self.inner.append(rule_clean(path))
+    limit_leave(e)
+    r
+  # Whoever has the file may use it.
+  fn read_part(self, f: File, max: Int) -> Str | FsError:
+    self.inner.read_part(f, max)
+  fn write_part(self, f: File, data: Str) -> () | FsError:
+    self.inner.write_part(f, data)
+  fn close(self, f: File):
+    self.inner.close(f)
+  fn list(self, path: Str) -> [Str] | FsError:
+    let e = limit_enter(path, self.reads, "", false, self.inner)?
+    let r = self.inner.list(rule_clean(path))
+    limit_leave(e)
+    r
+  fn info(self, path: Str) -> FileInfo | FsError:
+    let e = limit_enter(path, self.reads, self.writes, false, self.inner)?
+    let r = self.inner.info(rule_clean(path))
+    limit_leave(e)
+    r
+  fn make_dir(self, path: Str) -> () | FsError:
+    let e = limit_enter(path, self.writes, "", false, self.inner)?
+    let r = self.inner.make_dir(rule_clean(path))
+    limit_leave(e)
+    r
+  fn remove(self, path: Str) -> () | FsError:
+    let e = limit_enter(path, self.writes, "", false, self.inner)?
+    let r = self.inner.remove(rule_clean(path))
+    limit_leave(e)
+    r
+  fn rename(self, from: Str, to: Str) -> () | FsError:
+    let e = limit_enter(from, self.writes, "", false, self.inner)?
+    let f = limit_enter(to, self.writes, "", true, self.inner) else(why):
+      limit_leave(e)
+      return why
+    let r = self.inner.rename(rule_clean(from), rule_clean(to))
+    limit_leave(f)
+    limit_leave(e)
+    r
+
+fn limit_address(host: Str, port: Int, rules: Str) -> () | NetError:
+  let addr = host.lower() + ":" + str(port)
+  if limit_find(RULE_HOST, rules, addr) == "":
+    return NetError.Denied(addr: addr, msg: addr + ": the limit of this capability does not allow it")
+
+impl Net for NetLimit:
+  fn connect(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+    limit_address(host, port, self.connects)?
+    self.inner.connect(host, port, timeout)
+  fn listen(self, host: Str, port: Int) -> Listener | NetError:
+    limit_address(host, port, self.listens)?
+    self.inner.listen(host, port)
+  fn accept(self, l: Listener, timeout: Int) -> Conn? | NetError:
+    self.inner.accept(l, timeout)
+  fn read(self, c: Conn, max: Int) -> Str | NetError:
+    self.inner.read(c, max)
+  fn write(self, c: Conn, data: Str) -> () | NetError:
+    self.inner.write(c, data)
+  fn finish(self, c: Conn):
+    self.inner.finish(c)
+  fn close(self, c: Conn):
+    self.inner.close(c)
+  fn stop(self, l: Listener):
+    self.inner.stop(l)
+  # A socket on any free port is what sending needs.
+  fn open_udp(self, host: Str, port: Int) -> UdpSocket | NetError:
+    if port != 0 or self.connects == "":
+      limit_address(host, port, self.listens)?
+    self.inner.open_udp(host, port)
+  fn send_to(self, s: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError:
+    limit_address(host, port, self.connects)?
+    self.inner.send_to(s, host, port, data)
+  fn receive(self, s: UdpSocket, timeout: Int) -> Packet? | NetError:
+    self.inner.receive(s, timeout)
+  fn close_udp(self, s: UdpSocket):
+    self.inner.close_udp(s)
+
+# What has no error to return stops the program.
+fn limit_needs(allowed: Str, what: Str):
+  if allowed == "":
+    panic("the limit of this capability does not allow " + what)
+
+impl Stdio for StdioLimit:
+  fn print(self, text: Str):
+    limit_needs(self.out, "writing to standard output")
+    self.inner.print(text)
+  fn eprint(self, text: Str):
+    limit_needs(self.err, "writing to standard error")
+    self.inner.eprint(text)
+  fn write(self, data: Str) -> () | IoError:
+    return IoError(msg: "standard output: the limit of this capability does not allow it") if self.out == ""
+    self.inner.write(data)
+  fn read_line(self) -> Str?:
+    limit_needs(self.in_, "reading the standard input")
+    self.inner.read_line()
+  fn read(self, max: Int) -> Str | IoError:
+    return IoError(msg: "standard input: the limit of this capability does not allow it") if self.in_ == ""
+    self.inner.read(max)
+
+impl Env for EnvLimit:
+  fn args(self) -> [Str]:
+    limit_needs(self.all_args, "reading the arguments")
+    self.inner.args()
+  fn program(self) -> Str?:
+    self.inner.program()
+  fn platform(self) -> Str:
+    self.inner.platform()
+  fn get(self, name: Str) -> Str | EnvError:
+    if limit_find(RULE_NAME, self.reads, name) == "":
+      return EnvError.Denied(name: name, msg: name + ": the limit of this capability does not allow it")
+    self.inner.get(name)
+
+fn limit_program(command: [Str], rules: Str) -> () | ProcError:
+  let name = command.get(0) ?? ""
+  if limit_find(RULE_NAME, rules, name) == "":
+    return ProcError.Denied(program: name, msg: name + ": the limit of this capability does not allow it")
+
+impl Proc for ProcLimit:
+  fn run(self, command: [Str]) -> Int | ProcError:
+    limit_program(command, self.execs)?
+    self.inner.run(command)
+  fn capture(self, command: [Str], input: Str) -> Output | ProcError:
+    limit_program(command, self.execs)?
+    self.inner.capture(command, input)
+  fn start(self, command: [Str]) -> Child | ProcError:
+    limit_program(command, self.execs)?
+    self.inner.start(command)
+  fn send(self, c: Child, data: Str) -> () | ProcError:
+    self.inner.send(c, data)
+  fn receive(self, c: Child, max: Int, ns: Int) -> Str? | ProcError:
+    self.inner.receive(c, max, ns)
+  fn stop(self, c: Child) -> Int:
+    self.inner.stop(c)
+  fn exit(self, code: Int) -> Never:
+    limit_needs(self.exits, "ending the program")
+    self.inner.exit(code)
+
+impl Clock for ClockLimit:
+  fn now(self) -> Int:
+    if self.only != "":
+      panic("the limit of this capability does not allow the time of day")
+    self.inner.now()
+  fn monotonic(self) -> Int:
+    self.inner.monotonic()
+  fn sleep(self, ns: Int):
+    self.inner.sleep(ns)
 
 # Methods of Str. `s.lines()` calls `str_lines(s)`.
 

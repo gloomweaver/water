@@ -1,0 +1,89 @@
+# Limits of capabilities, in types and in code, and links that lead out of them.
+cap Config = Fs.limit(read: "/tmp/water-limits-*/config/**")
+cap App = Config + Stdio
+
+fn show(x: Str | FsError) -> Str:
+  match x:
+    s: Str -> "ok " + s
+    e: FsError -> (if e is FsError.Denied then "denied " else "failed ") + brief(e.msg)
+# A message without the folder of this run
+fn brief(s: Str) -> Str:
+  let i = s.find("/config") ?? s.find("/secret") ?? s.find("/x.txt") ?? 0
+  s[i..s.len()]
+
+fn load(name: Str, fs: cap Fs.limit(read: "/tmp/water-limits-*/config/**")) -> Str:
+  show(fs.read(name))
+fn named(at: Str, fs: cap Config) -> Str:
+  show(fs.read("{at}/config/a.txt"))
+fn exact(name: Str, fs: cap Fs.limit(read: "/tmp/water-limits-*/config/a.txt")) -> Str:
+  show(fs.read(name))
+fn narrower(at: Str, fs: cap Config) -> Str:
+  load("{at}/config/a.txt") + ", " + exact("{at}/config/a.txt") + ", " + exact("{at}/config/sub/b.txt")
+fn bundled(at: Str, app: cap App):
+  app.stdio.print("bundle: " + show(app.config.read("{at}/config/a.txt")))
+fn only_out(out: cap Stdio.stdout()):
+  out.print("only out")
+fn write_in(dir: Str, name: Str, fs: cap Fs) -> Str:
+  with own: Fs = fs.limit(read: "{dir}/**", write: ["{dir}/{name}.txt", "{dir}/new/**"])
+  let a = own.write("{dir}/x.txt", "x")
+  match a:
+    e: FsError -> brief(e.msg)
+    _ -> "wrote"
+
+fn anything(name: Str, fs: cap Fs) -> Str:
+  show(fs.read(name))
+fn passed_on(at: Str, fs: cap Config) -> Str:
+  anything("{at}/config/a.txt") + "; " + anything("{at}/secret/s.txt", fs)
+
+fn ln(to: Str, at: Str, proc: cap Proc):
+  let _ = proc.run(["ln", "-sfn", to, at])
+
+fn main(fs: cap Fs, io: cap Stdio, env: cap Env, proc: cap Proc, net: cap Net, clock: cap Clock, rand: cap Rand) -> () | FsError:
+  let at = "/tmp/water-limits-{rand.bits()}"
+  for d in ["{at}", "{at}/config", "{at}/config/sub", "{at}/secret"]:
+    let _ = fs.make_dir(d)
+  fs.write("{at}/config/a.txt", "A")?
+  fs.write("{at}/config/sub/b.txt", "B")?
+  fs.write("{at}/secret/s.txt", "S")?
+  ln("../secret/s.txt", "{at}/config/out")
+  ln("../secret", "{at}/config/outdir")
+  ln("sub/b.txt", "{at}/config/in")
+  ln("sub", "{at}/config/indir")
+  ln("/etc/hostname", "{at}/config/abs")
+  ln("loop", "{at}/config/loop")
+  for n in ["a.txt", "sub/b.txt", "in", "indir/b.txt", "indir/../a.txt", "sub/../a.txt", "./a.txt", "out", "outdir/s.txt", "abs", "loop", "../secret/s.txt", "none.txt", "sub/../../secret/s.txt", ""]:
+    io.print(n + ": " + load("{at}/config/" + n))
+  io.print("absolute: " + load("/etc/hostname"))
+  io.print(named(at))
+  io.print(narrower(at))
+  io.print(passed_on(at))
+  bundled(at)
+  only_out()
+  for n in ["x", "y", "*", "..", "a/b", "x.txt\0", ""]:
+    io.print(n.replace("\0", "0") + " -> " + write_in(at, n))
+  let some = fs.limit(read: "{at}/**", write: "{at}/config/**")
+  let both = some.limit(read: "{at}/config/*.txt")
+  io.print(show(both.read("{at}/config/a.txt")) + "; " + show(both.read("{at}/secret/s.txt")) + "; " + str(both.write("{at}/config/a.txt", "no") is FsError.Denied))
+  let w = fs.limit(write: "{at}/made/**")
+  w.make_dir("{at}/made")?
+  w.write("{at}/made/f", "1")?
+  w.rename("{at}/made/f", "{at}/made/g")?
+  io.print(str(w.rename("{at}/made/g", "{at}/config/g") is FsError.Denied) + " " + str(w.info("{at}/made/g")?.size) + " " + str(w.list("{at}/made") is FsError.Denied))
+  w.remove("{at}/made/g")?
+  w.remove("{at}/made")?
+  io.print(str(fs.info("{at}/made") is FsError.NotFound))
+  let e = env.limit(read: ["HOME", "PATH"])
+  io.print(str(e.get("HOME") is Str) + " " + str(e.get("USER") is EnvError.Denied))
+  let p = proc.limit(exec: "true")
+  io.print(str(p.run(["true"])) + " " + str(p.run(["false"]) is ProcError.Denied))
+  let n = net.limit(connect: ["*.example.com:443", "127.0.0.1:1"])
+  io.print(str(n.connect("127.0.0.1", 1, 0) is NetError.Refused) + " " + str(n.connect("127.0.0.1", 2, 0) is NetError.Denied) + " " + str(n.connect("example.com", 443, 0) is NetError.Denied) + " " + str(n.listen("127.0.0.1", 0) is NetError.Denied))
+  let t = clock.limit(monotonic_only: true)
+  io.print(str(t.monotonic() <= t.monotonic()))
+  # A handler gets the path, and no link is checked for it.
+  with fake: Fs:
+    fn read(path: Str) -> Str | FsError:
+      fs.read("{at}/secret/s.txt")
+  let f = fake.limit(read: "x/**")
+  io.print(show(f.read("x/1")) + "; " + show(f.read("y/1")))
+  let _ = proc.run(["rm", "-r", at])

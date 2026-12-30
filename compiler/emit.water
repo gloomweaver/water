@@ -13,6 +13,7 @@ import ast
 import prog
 import types
 import builtin
+import limits
 import notes
 
 type Pos = reader.Pos
@@ -353,6 +354,10 @@ struct Gen:
   helper_job: Int = 0
   sites: [Site] = []
   made: Map<Str, Str> = Map()
+  # The system's capabilities whose limits the program uses, such as `Fs`
+  limiting: [Str] = []
+  limit_job: Int = 0  # the next one to write functions for
+  making: Bool = false  # whether the next struct is one of the prelude's limits, whose fields are private
   busy: [Str] = []  # constants being computed
   vregs: [Int] = []
   vnext: Int = 0
@@ -823,7 +828,9 @@ struct Gen:
       for m in self.ts.members(t):
         if self.ts.kind(m) == self.ts.kind(x.t) or self.ts.kind(m) == LATER or self.ts.kind(x.t) == LATER:
           return self.conv!(p, x, t, pos) if self.ts.settle!(p, x.t, m, pos)?
-    return self.project!(x, t) if self.ts.is_cap(x.t) and self.ts.covers(x.t, t)
+    return self.project!(p, x, t) if self.ts.is_cap(x.t) and self.ts.covers(x.t, t)
+    let more = self.ts.too_much(x.t, t)
+    return reader.fail("E134", pos, more) if more != ""
     if self.ts.kind(t) == UNION and self.fits_in(x.t, t):
       let s = self.slot_for!(t)
       if self.ts.kind(x.t) == UNION:
@@ -850,7 +857,7 @@ struct Gen:
     v
   # Takes capabilities out of a capability or bundle that has them. A bundle is the address of a list of its members, which is on
   # the stack.
-  fn project(self: inout Self, v: V, t: Int) -> V:
+  fn project(self: inout Self, p: Prog, v: V, t: Int) -> V:
     var x = v
     if self.ts.same(v.t, t):
       x.t = t
@@ -860,11 +867,14 @@ struct Gen:
     let origins = self.origin_of!(v.t, v.r)
     let have = self.ts.caps(v.t)
     for c in self.ts.caps(t):
-      var i = 0
-      while not self.ts.same(have[i], c):
-        i += 1
-      from.push!(origins[i])
-      if self.ts.kind(v.t) == CAPS then cells.push!(self.cell!(v.r, 8 * i)) else cells.push!(v.r)
+      let i = self.ts.source(have, c)
+      var r = if self.ts.kind(v.t) == CAPS then self.cell!(v.r, 8 * i) else v.r
+      var o = origins[i]
+      if not self.ts.all[c].limits.is_empty() and not self.ts.same(have[i], c):
+        r = self.limit!(p, c, r)
+        o = [self.new_origin!(Origin(kind: FROM_HANDLER, scope: false, name: self.ts.show(c), uses: o))]
+      from.push!(o)
+      cells.push!(r)
     if self.ts.kind(t) == CAP:
       self.origin.set!(cells[0], from)
       return self.val(t, cells[0], 0)
@@ -873,6 +883,29 @@ struct Gen:
       self.store_int!(cells[i], self.add!(s, 8 * i))
     self.origin.set!(s, from)
     self.val(t, s, 0)
+
+  fn uses_limit(self: inout Self, name: Str):
+    if not self.limiting.contains(name):
+      self.limiting.push!(name)
+  # The capability `r` with the limits of the type `t`: a value of the prelude's struct for it, such as `FsLimit`, and the functions
+  # that the struct has for the capability.
+  fn limit(self: inout Self, p: Prog, t: Int, r: Str) -> Str:
+    let i = self.ts.all[t]
+    let ks = limits.slots(i.id)
+    let s = self.slot!(8 + 24 * ks.len())
+    self.store_int!(r, s)
+    for k in 0..ks.len():
+      let text = self.str_const!(limits.at(i.limits, ks[k].key).join("\0"))
+      let to = self.add!(s, 8 + 24 * k)
+      self.o!("blit {text}, {to}, 24")
+    let name = i.id[2..i.id.len()]
+    self.uses_limit!(name)
+    let funs = p.caps[i.decl].funs
+    let rec = self.slot!(8 + 8 * funs.len())
+    self.store_int!(s, rec)
+    for k in 0..funs.len():
+      self.store_int!("$limit_{name}_{funs[k].name.s}", self.add!(rec, 8 + 8 * k))
+    rec
 
   # Brings a 64-bit result back into range for a smaller integer.
   fn wrap(self: inout Self, t: Int, r: Str) -> Str:
