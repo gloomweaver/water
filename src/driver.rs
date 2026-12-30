@@ -315,6 +315,7 @@ fn tool(cmd: &mut Command) -> Result<(), String> {
 pub fn build(ir: &str, exe: &Path, flags: &[String]) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let cc = env::var("CC").unwrap_or("cc".into());
+    if cfg!(debug_assertions) || env::var("WATER_VERIFY").is_ok() { crate::ir::parse(ir).and_then(|m| crate::ir::verify(&m)).map_err(|e| format!("{e}\nThis is a bug in the Water compiler."))?; }
     let cache = cache()?;
     // The runtime is compiled again only when it changes.
     let rt = cache.join(format!("rt-{:x}.o", fnv(RUNTIME.as_bytes())));
@@ -327,10 +328,19 @@ pub fn build(ir: &str, exe: &Path, flags: &[String]) -> Result<(), String> {
             tool(Command::new(&cc).args(["-O2", "-c", "-o"]).arg(&o).arg(&c))?;
             fs::rename(&o, &rt).map_err(io)?;
         }
+        // Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
+        let c = crate::ir::c_part(ir);
+        let shims = cache.join(format!("ct-c-{:x}.o", fnv(format!("{cc}\n{c}").as_bytes())));
+        if !c.is_empty() && !shims.exists() {
+            let (f, o) = (dir.join("shims.c"), dir.join("shims.o"));
+            fs::write(&f, &c).map_err(io)?;
+            tool(Command::new(&cc).args(["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin", "-c", "-o"]).arg(&o).arg(&f))?;
+            fs::rename(&o, &shims).map_err(io)?;
+        }
         let (ssa, asm) = (dir.join("out.ssa"), dir.join("out.s"));
-        fs::write(&ssa, ir).map_err(io)?;
+        fs::write(&ssa, crate::ir::qbe(ir)).map_err(io)?;
         tool(Command::new("qbe").arg("-o").arg(&asm).arg(&ssa))?;
-        tool(Command::new(&cc).arg("-o").arg(exe).arg(&asm).arg(&rt).args(flags).args(["-lpthread", "-lm"]))
+        tool(Command::new(&cc).arg("-o").arg(exe).arg(&asm).args(Some(&shims).filter(|_| !c.is_empty())).arg(&rt).args(flags).args(["-lpthread", "-lm"]))
     };
     let r = run();
     if env::var("WATER_KEEP").is_err() { let _ = fs::remove_dir_all(&dir); }

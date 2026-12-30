@@ -43,8 +43,7 @@ bundles and auto-threading, tasks with
   sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
 - C interop: `#import` reads a header. Functions, constants, enums, structs by value and callbacks work. Global variables,
-  function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not. On 64-bit ARM, neither
-  do structs of three or four `double`s by value, which QBE 1.2 passes wrongly.
+  function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not.
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
 - Library: `cap Fs` reads and writes whole files. `cap Files` has open files and folders. They are separate so that a stand-in
@@ -89,6 +88,8 @@ bundles and auto-threading, tasks with
   `for e in m` gives entries with `e.key` and `e.value`, in the order they were added until the first `remove`, which moves the
   last entry into the gap. `==` ignores the order. A key can be anything that `==` compares, except floats, `SoA` and other maps.
 - `xs.sort_by(before)` sorts with a function, `&xs.swap(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
+- A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
+  Smaller integers then keep the lowest bits, as they do for other integers.
 - Storing a variable copies its value, unless the variable is never used again.
 - Every union has `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   the first type of the union is the value. `other` is computed in any case.
@@ -114,7 +115,7 @@ bundles and auto-threading, tasks with
 
 ## Layout
 
-`src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
+`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
 `src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
 `runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
 

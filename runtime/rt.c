@@ -3,6 +3,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -184,6 +185,13 @@ void rt_soa_dup(List *o, List *l, int64_t total) {
 void rt_list_leave(List *l, int64_t size) { if (!(l->cap & 1)) rt_list_dup(l, l, size); }
 void rt_soa_leave(List *l, int64_t total) { if (!(l->cap & 1)) rt_soa_dup(l, l, total); }
 
+// ---- floats to integers: numbers that do not fit give the nearest one that does, and a NaN gives 0
+
+int64_t rt_dtosi(double x) { return x != x ? 0 : x >= 0x1p63 ? INT64_MAX : x < -0x1p63 ? INT64_MIN : (int64_t)x; }
+uint64_t rt_dtoui(double x) { return !(x > 0) ? 0 : x >= 0x1p64 ? UINT64_MAX : (uint64_t)x; }
+int64_t rt_stosi(float x) { return rt_dtosi(x); }
+uint64_t rt_stoui(float x) { return rt_dtoui(x); }
+
 // ---- hashes for maps. A map's seed differs in each run, so that nobody can choose keys that collide.
 
 static inline uint64_t mix(uint64_t a, uint64_t b) { __uint128_t r = (__uint128_t)a * b; return (uint64_t)r ^ (uint64_t)(r >> 64); }
@@ -237,12 +245,23 @@ void rt_show_str(Str *s) { put(s->p, s->n); }
 void rt_show_int(int64_t v) { char b[32]; put(b, snprintf(b, sizeof b, "%lld", (long long)v)); }
 void rt_show_uint(uint64_t v) { char b[32]; put(b, snprintf(b, sizeof b, "%llu", (unsigned long long)v)); }
 void rt_show_bool(int64_t v) { rt_show_lit(v ? "true" : "false"); }
-void rt_show_f64(double v) {
-  char b[40]; int n;
-  for (int p = 1; p <= 17; p++) { n = snprintf(b, sizeof b, "%.*g", p, v); if (strtod(b, 0) == v) break; }
-  put(b, n);
-  if (!strpbrk(b, ".eni")) put(".0", 2);
+// The shortest text that gives the same number back. Exponents only for very large and small numbers.
+static void show_float(double v, int is32) {
+  if (v != v) { put("nan", 3); return; }
+  if (v < 0 || (v == 0 && signbit(v))) { put("-", 1); v = -v; }
+  if (v == 0) { put("0.0", 3); return; }
+  if (isinf(v)) { put("inf", 3); return; }
+  char b[40], d[20]; int n = 0, e;
+  for (int p = 0; p < 17; p++) { snprintf(b, sizeof b, "%.*e", p, v); if (is32 ? strtof(b, 0) == (float)v : strtod(b, 0) == v) break; }
+  for (char *p = b; *p != 'e'; p++) if (*p != '.') d[n++] = *p;
+  e = atoi(strchr(b, 'e') + 1);
+  if (e < -5 || e > 16) { put(d, 1); put(".", 1); if (n > 1) put(d + 1, n - 1); else put("0", 1); put(b, snprintf(b, sizeof b, "e%d", e)); return; }
+  if (e < 0) { put("0.", 2); for (int i = -1; i > e; i--) put("0", 1); put(d, n); return; }
+  for (int i = 0; i <= e; i++) put(i < n ? d + i : "0", 1);
+  put(".", 1); if (n > e + 1) put(d + e + 1, n - e - 1); else put("0", 1);
 }
+void rt_show_f64(double v) { show_float(v, 0); }
+void rt_show_f32(double v) { show_float(v, 1); }
 static int utf8(int64_t c, char *b) {
   if (c < 0x80) { b[0] = c; return 1; }
   if (c < 0x800) { b[0] = 0xC0 | c >> 6; b[1] = 0x80 | (c & 63); return 2; }

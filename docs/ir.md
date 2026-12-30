@@ -1,0 +1,120 @@
+# Water IR
+
+The compiler turns a program into this language, and every backend reads it. A backend only translates: whatever an operation means is
+fixed here, so a program behaves the same with each of them. `water ir file.water` prints it, `src/ir.rs` reads and checks it.
+
+It looks like the input of [QBE](https://c9x.me/compile/), the first backend, but it is smaller, and it does not leave results to the processor.
+
+```
+c #include <stdint.h>
+data $hello = { b "hello\000" }
+data $text = align 8 { l $hello, l 5, l 0 }
+function l $twice_or_less(l %x) {
+@start
+	%s =l alloc8 8
+	%big =w csgtl %x, 100
+	jnz %big, @less, @twice
+@less
+	ret %x
+@twice
+	%y =l mul %x, 2
+	ret %y
+}
+```
+
+## Text
+
+One item per line. Spaces and tabs separate words. `$name` is a function or data, `%name` a register and `@name` a block. Names consist of
+letters, digits, `_` and `.`. There are no comments. The order of functions and data has no meaning, and names may be used before they appear.
+
+A number is a decimal integer from -2^63 to 2^64 - 1 and stands for its lowest bits. **Where a floating point value belongs, the number is
+its IEEE 754 bits**: `%x =d copy 4607182418800017408` is 1.0. So no backend has to read or round decimal fractions.
+
+## Classes
+
+| Class | Value |
+|---|---|
+| `w` | 32 bits |
+| `l` | 64 bits, also addresses |
+| `s` | 32-bit float |
+| `d` | 64-bit float |
+| `v` | 128 bits, as described under "Vectors" |
+
+Integers have no sign; the operation decides. A register gets its value in exactly one place, and that place comes before every use on
+every way through the function. An operand of class `w` may also be an `l` register, which gives its lower half. All other classes must match.
+
+## Functions
+
+`function RESULT $name(CLASS %p, ...) {`, with `export` in front if C calls it. The result is a class, or nothing. Only single values are
+passed. The compiler passes structs, strings and lists as addresses, and results of that kind through the address in the first parameter,
+or the second one after an environment.
+
+A call by address passes the environment of the function first, always as an ordinary `l`. A named function that is used as a value gets a
+second version that ignores it. So a call always has exactly the parameters of the function that it reaches.
+
+A name that the module does not define belongs to C: the runtime (`rt_...`), or a C library. Such a call follows the C calling convention
+of the platform and has at most 6 arguments. Integers smaller than 32 bits are extended by
+the caller; a result smaller than 32 bits has unknown upper bits. Everything else about C is left to the C compiler: structs by value, more arguments, and variable
+arguments go through small C functions in lines that start with `c `. They read the arguments from an array of 8-byte cells. All these
+lines together are one C file, which is compiled and linked with the program.
+
+A body is a list of blocks. The first one is `@start`, and nothing jumps to it. A block ends with one of
+
+- `ret` or `ret VALUE`
+- `jmp @a`
+- `jnz W, @a, @b`: `@a` unless the `w` is zero
+- `hlt`: the program never gets here. It stops if it does.
+
+A block without one of them continues with the next.
+
+## Operations
+
+`%r =CLASS op a, b` sets a register. `l` and `w` work for all of these, `s` and `d` where it says so.
+
+| Operation | Meaning |
+|---|---|
+| `add` `sub` `mul` `neg` | Integers wrap around. Also floats, rounded to nearest. |
+| `div` `rem` | Signed, rounded toward zero. **Undefined** for a divisor of zero, and for the smallest number divided by -1. The compiler checks for both before. `div` also divides floats. |
+| `udiv` `urem` | Unsigned. Undefined for a divisor of zero. |
+| `and` `or` `xor` | Bits. |
+| `shl` `shr` `sar` | The count is a `w`, and only its lowest 6 bits matter for an `l`, or 5 for a `w`. `sar` repeats the sign. |
+| `ceqX` `cneX` | 1 or 0. `X` is the class of the operands. |
+| `csltX` `csleX` `csgtX` `csgeX` | Signed, `X` is `w` or `l`. |
+| `cultX` `culeX` `cugtX` `cugeX` | Unsigned. |
+| `cltX` `cleX` `cgtX` `cgeX` | Floats, `X` is `s` or `d`. With a NaN these and `ceq` give 0, and `cne` gives 1. |
+| `copy` | The value. |
+| `extsb` `extub` `extsh` `extuh` | From the lowest 8 or 16 bits of a `w`. |
+| `extsw` `extuw` | From a `w` to an `l`. |
+| `exts` `truncd` | From `s` to `d`, and back, rounded to nearest. |
+| `sltof` `ultof` | From a signed or unsigned `l` to a float, rounded to nearest. |
+| `stosi` `stoui` `dtosi` `dtoui` | From a float to a signed or unsigned `l`, rounded toward zero. A number that does not fit gives the nearest one that does, and a NaN gives 0. |
+
+
+## Memory
+
+- `%p =l alloc8 N`: `N` bytes on the stack, aligned to 8, until the function returns. Only in `@start`. The content is unknown.
+- `loadsb` `loadub` `loadsh` `loaduh` `loadsw` `loaduw` `loadl` `loads` `loadd`: the smaller ones extend to the class of the result.
+- `storeb` `storeh` `storew` `storel` `stores` `stored` `VALUE, ADDRESS`: the smaller ones store the lowest bits.
+- `blit FROM, TO, N`: copies `N` bytes. The two are the same or do not overlap.
+
+Bytes are in little-endian order. The compiler writes every offset as a number, so a backend knows nothing about the layout of Water's types. Addresses of
+values are multiples of their size, up to 8, except behind pointers that came from C.
+
+`data $name = align N { ... }` is static memory that never changes. Without `align` it can start anywhere. Its parts are `b "text"`, `b N` for one byte, `l N`, `l $name`,
+and `z N` for `N` zero bytes. In a text, `\` and three octal digits stand for one byte, and `"`, `\` and everything outside the printable
+ASCII characters is written so.
+
+## Vectors
+
+Backends agree on this part, but the compiler does not write it. A `v` holds 16 lanes of 8 bits, 8 of 16, 4 of 32 or 2 of 64, and the operation says which: `.b`, `.h`, `.w`, `.l`,
+or `.s` and `.d` for floats. Lane 0 is at the lowest address.
+
+- `%v =v splat.b W`: the same value in each lane. The operand has class `w` for `.b`, `.h` and `.w`.
+- `%v =v loadv ADDRESS`, `storev V, ADDRESS`: 16 bytes at any address.
+- `vadd.X` `vsub.X` `vmul.X`: lanes wrap around on their own. `vdiv.s` and `vdiv.d`.
+- `vand` `vor` `vxor` `vnot`: all 128 bits.
+- `vceq.X` `vcslt.X` `vcult.X` `vclt.s` `vclt.d` ...: a lane gets all ones for true, and zeros for false.
+- `%m =w vbits.X V`: the highest bit of each lane, with lane 0 in bit 0.
+- `%x =w vget.X V, N`: lane `N`, a number, with zeros above it.
+
+A `v` never crosses a call; the compiler stores it in memory and passes the address. A backend without vectors, such as QBE, calls functions of the runtime instead.

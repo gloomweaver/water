@@ -10,7 +10,7 @@ const USAGE: &str = "usage: water <command> [options] file.water
   run file.water [args...]    compile and run
   check file.water            report errors without building
   test file.water             run the file's tests
-  ir file.water               print the QBE IR
+  ir file.water               print the IR, which docs/ir.md describes
   fmt [--check] file.water... format files, or only name those that need it; `-` is standard input
 
   --release, with build or check, rejects `dbg`.
