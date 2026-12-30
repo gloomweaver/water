@@ -26,7 +26,6 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 | `Eval` | `eval`, code from outside | none | `EvalError` |
 | `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
 
-* The names of 0.1.0 still work, with a note from `water check`: `Io` is `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` is part of `Fs`, `Udp` of `Net`, and `Ffi` is `Ffi.Unsafe`.
 * What a limit does not mention is not allowed: `Fs.limit(read: "data/**")` cannot write, and `Proc.limit(exec: "git")` cannot call `exit` unless it also has `exit: true`. `[choice]`
 
 ### Rules

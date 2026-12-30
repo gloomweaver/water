@@ -128,21 +128,17 @@ fn new() -> Types:
   ts.enter!("::None", Info(kind: STRUCT, id: "::None", key: "::None", known: true, size: 0, align: 1))
   ts
 
-# A capability under the name it had before
-struct Old:
-  pos: Pos
-  name: Str
-  now: Str
-# Until 0.3.0, the prelude has both.
+# What the error for a capability adds if older versions had one with that name
 fn renamed(name: Str) -> Str:
-  match name:
+  let now = match name:
     "Io" -> "Stdio"
     "Files" -> "Fs"
     "Process" -> "Proc"
     "Random" -> "Rand"
     "Udp" -> "Net"
-    "Ffi" -> prog.FFI
+    "Ffi" -> "Ffi.Unsafe"
     _ -> ""
+  if now == "" then "" else "; it is `{now}` now"
 
 struct Member:
   t: Int
@@ -159,7 +155,6 @@ struct Types:
   # An editor goes on after errors in fields, and finds them here. Such a field has the type NEVER.
   loose: Bool = false
   errors: [reader.Error] = []
-  old: Map<Str, Old> = Map()  # by position
 
   fn scalar(self: inout Self, name: Str, size: Int, heap: Bool, ptr: Bool):
     self.enter!(name, Info(kind: SCALAR, key: name, size: size, align: min(max(size, 1), 8), heap: heap, ptr: ptr))
@@ -681,18 +676,12 @@ struct Types:
   # ---- from source
 
   # Lists the capabilities in a bundle, including those of the bundles in it. `open` holds the bundles around it.
-  # Remembers the use of an old name.
-  fn note(self: inout Self, f: prog.Found, name: Str, pos: Pos):
-    let now = if f.module == 0 and pos.file > 0 then renamed(name) else ""
-    if now != "":
-      self.old.set!(str(pos), Old(pos: pos, name: name, now: now))
   fn bundle(self: inout Self, p: Prog, m: Int, n: Str, open: inout [Open], out: inout [Member]) -> () | Error:
     open.push!(Open(module: m, name: n))
     for path in p.bundles[p.mods[m].decls[n].at]:
-      let missing = reader.fail("E101", path.pos, "no capability named `" + path.name + "`")
+      let missing = reader.fail("E101", path.pos, "no capability named `" + path.name + "`" + renamed(path.name))
       let f = p.find(m, path.name, path.mark) else:
         return missing
-      self.note!(f, path.name, path.pos)
       var inner: [Member] = []
       if f.decl.kind == prog.CAP:
         if p.caps[f.decl.at].generics.len() > 0:
@@ -764,7 +753,6 @@ struct Types:
   fn resolve_cap(self: inout Self, p: Prog, c: ast.Path, env: Env) -> Int | Error:
     let f = p.find(env.module, c.name, c.mark)
     if f is prog.Found:
-      self.note!(f, c.name, c.pos)
       let need = if f.decl.kind == prog.CAP then f.decl.at else -1
       if need >= 0 and p.caps[need].generics.len() != c.args.len():
         return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
@@ -786,7 +774,7 @@ struct Types:
             k -= 1
         let id = p.mods[f.module].name + "::" + f.name
         return self.make!(Info(kind: CAPS, id: id, parts: ts.map(m => m.t), names: ts.map(m => m.name), size: 8, ptr: true))
-    reader.fail("E101", c.pos, "no capability named `" + c.name + "`")
+    reader.fail("E101", c.pos, "no capability named `" + c.name + "`" + renamed(c.name))
 
   fn resolve_path(self: inout Self, p: Prog, t: ast.Path, env: Env) -> Int | Error:
     if t.name == "Array" or t.name == "Simd" or t.name == "Mask":

@@ -14,7 +14,7 @@ const VERSION = "0.2.0"
 const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  config                      print what project.water and the environment allow\n  lsp                         answer an editor over standard input and output\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-sandbox runs macros and `comptime` code without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
 
 # The programs that it starts for `water run` may need the network. They are held to what this one has.
-fn main(io: cap Io, sys: cap driver.System, net: cap Net) -> Int:
+fn main(io: cap Stdio, sys: cap driver.System, net: cap Net) -> Int:
   match run(sys.env.args()):
     code: Int -> code
     e: IoError:
@@ -23,7 +23,7 @@ fn main(io: cap Io, sys: cap driver.System, net: cap Net) -> Int:
 fn bad(msg: Str) -> IoError:
   IoError(msg: msg)
 
-fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
+fn run(all: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let command = all.get(0) ?? ""
   if command == "--version":
     io.print("water " + VERSION)
@@ -110,13 +110,9 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
     for f in if i < a.len() then a[i..a.len()] else [file]:
       count += lsp.lint(f, flags, limit * 1000000000)
     return min(count, 1)
-  var notes = []
-  let code = driver.compile(file, entry, release, debug, flags, limit * 1000000000, &notes)?
+  let code = driver.compile(file, entry, release, debug, flags, limit * 1000000000)?
   match command:
-    "check":
-      for n in notes:
-        io.eprint(n)
-      0
+    "check" -> 0
     "ir":
       io.print(code[0..max(code.len() - 1, 0)])
       0
@@ -131,22 +127,23 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       0
     _ -> start(code, flags, backend, rest)?
 # Runs a program that is only needed once.
-fn start(code: Str, flags: [Str], backend: Int, args: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
+fn start(code: Str, flags: [Str], backend: Int, args: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())
   driver.build(code, exe, flags, backend, false, false)?
   var words = [exe]
   for w in args:
     words.push!(w)
-  let status = sys.process.run(words)
-  sys.files.remove(exe)?
-  status
+  let status = sys.proc.run(words)
+  driver.remove(exe)?
+  let code = status else(e):
+    return bad(e.msg)
+  code
 # Runs the tests of several files, one after the other.
-fn test_all(all: [Str], flags: [Str], limit: Int, backend: Int, io: cap Io, sys: cap driver.System) -> Int | IoError:
+fn test_all(all: [Str], flags: [Str], limit: Int, backend: Int, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   var bad: [Str] = []
   for f in all:
     io.print("== {f}")
-    var notes = []
-    match driver.compile(f, gen.TESTS, false, false, flags, limit, &notes):
+    match driver.compile(f, gen.TESTS, false, false, flags, limit):
       code: Str:
         if start(code, flags, backend, [])? != 0:
           bad.push!(f)
@@ -165,9 +162,9 @@ fn settings(name: Str) -> Str:
   "project:\n  name: \"{name}\"\n  version: \"0.1.0\"\n  main: \"main.water\"\n\napp:\n  caps: [Stdio]\n"
 
 # Starts a project in a folder, which may be there already. It never changes a file.
-fn init(dir: Str, io: cap Io, sys: cap driver.System) -> Int | IoError:
+fn init(dir: Str, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let file = path.join(dir, "main.water")
-  return bad("{file} is already there; nothing was changed") if driver.exists(file, sys.files)
+  return bad("{file} is already there; nothing was changed") if driver.exists(file, sys.fs)
   let _ = path.make_dirs(dir) else(e):
     return bad(e.msg)
   driver.write(file, FIRST)?
@@ -180,7 +177,7 @@ fn init(dir: Str, io: cap Io, sys: cap driver.System) -> Int | IoError:
   # `water build` makes a program with the name of the project, which does not belong into git.
   for f in [["project.water", settings(name)], [".gitignore", "/{name}\n/project.local.water\n*.dSYM/\n"]]:
     let to = path.join(dir, f[0])
-    if not driver.exists(to, sys.files):
+    if not driver.exists(to, sys.fs):
       driver.write(to, f[1])?
       io.print("made {to}")
   io.print("\nNow try:")
@@ -196,7 +193,7 @@ fn quoted(s: Str) -> Str:
       return "'" + s.replace("'", "'\\''") + "'"
   s
 
-fn format(a: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
+fn format(a: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let check = a.get(0).value_or("") == "--check"
   let files = a[(if check then 1 else 0)..a.len()]
   var code = 0
@@ -213,7 +210,7 @@ fn format(a: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
         code = 1
   code
 # Whether the file is as it should be now
-fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool | IoError:
+fn format_file(f: Str, check: Bool, io: cap Stdio, sys: cap driver.System) -> Bool | IoError:
   let old = driver.read(if f == "-" then "/dev/stdin" else f)?
   let new = fmt.format(old, driver.known_rules(f, old, Map())) else(e):
     return bad(driver.show(f, old, e))
@@ -229,7 +226,7 @@ fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool 
   true
 
 # Hidden command for tests/syntax/differential.py: sources in, one outcome per line out
-fn outcomes(layer: Str, io: cap Io, fs: cap Fs) -> Int | IoError:
+fn outcomes(layer: Str, io: cap Stdio, fs: cap Fs) -> Int | IoError:
   for s in driver.read("/dev/stdin")?.split("\x1f"):
     io.print(parser.outcome(layer, s))
   0

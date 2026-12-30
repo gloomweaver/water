@@ -9,6 +9,8 @@ fixes things.
 
 * The operating system holds each program to the capabilities of its `main`: C code in it, and the programs that it starts. So a program that runs
   `make` needs `cap Fs` next to `cap Proc`, and one with SQLite needs `cap Fs`. `water build --no-lockdown` turns it off.
+* The names that capabilities had in 0.1.0 are gone: `Io`, `Files`, `Process`, `Random`, `Udp` and `Ffi`. The error for each says what it is called now,
+  and `water check` of 0.2.0 lists them all.
 
 **New:**
 

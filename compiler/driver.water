@@ -23,7 +23,7 @@ type Prog = prog.Prog
 type Macros = Map<Str, parser.Macro>
 
 # What the compiler does outside itself
-cap System = Fs + Files + Env + Process + Random + Clock
+cap System = Fs + Env + Proc + Rand + Clock
 
 struct Source:
   path: Str
@@ -130,8 +130,8 @@ const PROJECT = "project.water"
 fn project_dir(from: Str, sys: cap System) -> Str?:
   var dir = from
   for _ in 0..40:
-    return dir if exists(dir + PROJECT, sys.files)
-    return None if dir == "/" or exists(dir + ".git", sys.files)
+    return dir if exists(dir + PROJECT, sys.fs)
+    return None if dir == "/" or exists(dir + ".git", sys.fs)
     dir = if dir == "" or dir.ends_with("../") then dir + "../" else folder(dir[0..dir.len() - 1])
   None
 # `main` is the file to compile, if there is one: another program of the project can have `caps` of its own.
@@ -145,7 +145,7 @@ fn load_project(l: inout Loader, from: Str, main: Str, sys: cap System) -> () | 
   let dir = project_dir(from) else:
     return ()
   var values: [manifest.Value] = []
-  if exists(dir + "project.local.water", sys.files):
+  if exists(dir + "project.local.water", sys.fs):
     let s = read_open(l.host.open, dir + "project.local.water") ?? ""
     let file = add_source(&l, dir + "project.local.water", s)
     values = manifest.local(s, file, sys.env)?
@@ -210,14 +210,14 @@ fn tests_in(sys: cap System) -> [Str] | IoError:
         out.push!(f)
   out
 # The Water files in a folder and below it
-fn add_files(dir: Str, depth: Int, out: inout [Str], files: cap Files):
-  for name in files.list(if dir == "" then "." else dir) ?? []:
+fn add_files(dir: Str, depth: Int, out: inout [Str], fs: cap Fs):
+  for name in fs.list(if dir == "" then "." else dir) ?? []:
     continue if name.starts_with(".") or name == "target" or name == "node_modules"
     let p = path.join(dir, name)
     if name.ends_with(".water") and name != PROJECT and name != "project.local.water":
       out.push!(p)
     else if depth < 12 and not name.contains("."):
-      let i = files.info(p)
+      let i = fs.info(p)
       if i is FileInfo:
         if i.is_dir:
           add_files(p, depth + 1, &out)
@@ -245,7 +245,7 @@ fn tests_of(main: Str, flags: [Str], limit: Int, sys: cap System) -> [Str] | IoE
   var l = loader(flags, limit)
   let done = load(&l, main)
   for r in l.host.running.values():
-    sys.process.stop(r.child)
+    sys.proc.stop(r.child)
   return IoError(msg: l.show(done)) if done is Error
   let used = l.sources.map(x => path.clean(x.path))
   tests_in()?.filter(f => used.contains(path.clean(f)))
@@ -298,9 +298,9 @@ fn in_library(l: inout Loader, lib: Str, rest: Str, pos: Pos, sys: cap System) -
   if not l.parts.has(lib):
     var dir = path.join(l.project.dir, "libs/" + lib) + "/"
     # Somebody works on a library by itself, and those that it uses stand next to it.
-    if not exists(dir + PROJECT, sys.files) and exists("{l.project.dir}../{lib}/{PROJECT}", sys.files):
+    if not exists(dir + PROJECT, sys.fs) and exists("{l.project.dir}../{lib}/{PROJECT}", sys.fs):
       dir = "{l.project.dir}../{lib}/"
-    return fail("E123", pos, "there is no {dir}{PROJECT} for the library `{lib}`") if not exists(dir + PROJECT, sys.files)
+    return fail("E123", pos, "there is no {dir}{PROJECT} for the library `{lib}`") if not exists(dir + PROJECT, sys.fs)
     let made = read_project(&l, dir, [])?
     let want = l.project.lib(lib) else:
       return fail("E136", pos, "`{lib}` is not among the `libs` of {l.project.path}")
@@ -391,7 +391,7 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   let k = l.p.mods.len()
   let home = "#{header}#" + str(k)
   let flags = l.flags
-  let decls = cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.process) else(e):
+  let decls = cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.proc) else(e):
     return fail("E123", pos, e.msg)
   add_module(&l, prog.Module(name: home, decls: decls), [], -1, Macros())
   l.done.set!(key, k)
@@ -414,9 +414,9 @@ fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap Syst
     let its = if from == "" then l.project else l.parts[from]
     var beside = Place(name: given, file: path.join(l.root, at.file), lib: "")
     # Tests can stand in a folder of their own.
-    if from == "" and its.main != "" and not its.lib(head).has_value() and not exists(beside.file, sys.files):
+    if from == "" and its.main != "" and not its.lib(head).has_value() and not exists(beside.file, sys.fs):
       let there = path.join(folder(path.join(its.dir, its.main)), at.file)
-      if exists(there, sys.files):
+      if exists(there, sys.fs):
         beside.file = there
     at = if its.lib(head).has_value() then in_library(&l, head, rest, pos)? else if from != "" then in_library(&l, from, given, pos)? else beside
   let name = at.name
@@ -645,17 +645,17 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
       e: IoError -> fail("E094", call.pos, "macro `{call.text}` {e.msg}")
     var at = 0
     let s = done else(e):
-      sys.process.stop(r.child)
+      sys.proc.stop(r.child)
       return e
     if number_at(got.value_or(""), 0) != 2:
       if host.running.has(key):
         # `Ast.expand` needed the same macro again and started another one.
-        sys.process.stop(host.running[key].child)
+        sys.proc.stop(host.running[key].child)
       host.running.set!(key, r)
       return decode(s, &at)
     let tree = decode(s, &at)
     let x = expand_with(&host, &p, top, me, macros, limit, tree, depth) else(e):
-      sys.process.stop(r.child)
+      sys.proc.stop(r.child)
       return e
     var out = []
     var hole = -1
@@ -773,8 +773,8 @@ fn main_in(text: Str) -> Str:
 
 # ------------------------------------------------------------- programs that run while the compiler works
 
-fn exists(path: Str, files: cap Files) -> Bool:
-  files.info(path).has_value()
+fn exists(path: Str, fs: cap Fs) -> Bool:
+  fs.info(path).has_value()
 
 # Builds a compile-time program, or finds it in the cache, and starts it.
 fn start(code: Str, sys: cap System) -> Running | IoError:
@@ -785,8 +785,10 @@ fn start(code: Str, sys: cap System) -> Running | IoError:
     let tmp = path.join(dir, "ct-new-" + unique())
     # `comptime` code cannot call C, but the rest of the program may mention C libraries.
     build(code, tmp, [], quick(), false, true)?
-    sys.files.rename(tmp, exe)?
-  Running(child: sys.process.start([exe])?)
+    rename(tmp, exe)?
+  let child = sys.proc.start([exe]) else(e):
+    return IoError(msg: e.msg)
+  Running(child: child)
 
 # Sends a message, unless it is empty, and waits for an answer.
 fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -> Str | IoError:
@@ -794,13 +796,13 @@ fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -
     var size = []
     emit.put_int(&size, message.len(), 4)
     # It may have crashed. Then there is no answer either.
-    let sent = sys.process.send(r.child, size.text() + message)
+    let sent = sys.proc.send(r.child, size.text() + message)
   let end = sys.clock.now() + left
   while r.got.len() < 4 or r.got.len() < 4 + number_at(r.got, 0):
-    match sys.process.receive(r.child, 1 << 20, max(end - sys.clock.now(), 0)):
+    match sys.proc.receive(r.child, 1 << 20, max(end - sys.clock.now(), 0)):
       s: Str if s != "":
         r.got += s
-      Str | IoError:
+      Str | ProcError:
         return IoError(msg: "crashed, perhaps because it recursed too deeply")
       None:
         let n = limit / 1000000000
@@ -835,15 +837,12 @@ fn decode(s: Str, at: inout Int) -> Node:
 
 # ------------------------------------------------------------- compiling
 
-# The program's IR, or a printed error. `notes` gets what should change but still works. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limit: Int, notes: inout [Str], sys: cap System) -> Str | IoError:
+# The program's IR, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
+fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limit: Int, sys: cap System) -> Str | IoError:
   var l = loader(flags, limit)
-  var old = Map()
-  let code = generate(&l, main, entry, release, debug, &old)
-  for o in old.values():
-    notes.push!("{place(l.p, o.pos)}: note: `cap {o.name}` is now `cap {o.now}`; the old name goes away in 0.3.0")
+  let code = generate(&l, main, entry, release, debug)
   for r in l.host.running.values():
-    sys.process.stop(r.child)
+    sys.proc.stop(r.child)
   match code:
     s: Str -> s
     e: Error -> IoError(msg: l.show(e))
@@ -878,7 +877,7 @@ fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sys
     if loaded is Error:
       l.host.errors.push!(loaded)
   for r in l.host.running.values():
-    sys.process.stop(r.child)
+    sys.proc.stop(r.child)
   l.host.running = Map()
   var ts = types.new()
   ts.loose = true
@@ -905,11 +904,10 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   gen.check_grants(&g, l.p)
 
-fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, debug: Bool, old: inout Map<Str, types.Old>, sys: cap System) -> Str | Error:
+fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, debug: Bool, sys: cap System) -> Str | Error:
   load(&l, main)?
   var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
   let first = gen.program(&g, l.p, entry)?
-  old = g.ts.old
   return first.ir if first.sites.is_empty() and not debug
   # Run the `comptime` code, then compile again with its results as data. Only then is there debug info.
   var results = Map()
@@ -927,7 +925,7 @@ fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, em
   var r = start(first.ir) else(e):
     return fail("E130", where, e.msg)
   let failed = compute(&r, first.sites, l.limit, &results)
-  sys.process.stop(r.child)
+  sys.proc.stop(r.child)
   failed?
   results
 # Writes the script for LLDB to the cache, and gives its path.
@@ -975,8 +973,8 @@ fn hex(n: U64) -> Str:
     at -= 4
   out
 # A name that no other compiler uses
-fn unique(random: cap Random) -> Str:
-  hex(random.bits())
+fn unique(rand: cap Rand) -> Str:
+  hex(rand.bits())
 
 # Where the compiler keeps programs that it runs. Nobody else may write there.
 fn cache(sys: cap System) -> Str | IoError:
@@ -993,8 +991,7 @@ fn cache(sys: cap System) -> Str | IoError:
     return IoError(msg: e.msg)
   dir
 
-# These work with the library of this version and with that of the last release, which builds this compiler. There the errors of
-# `cap Fs` had another type.
+# These have the one kind of error that the rest of the compiler knows.
 fn read(path: Str, fs: cap Fs) -> Str | IoError:
   let s = fs.read(path) else(e):
     return IoError(msg: e.msg)
@@ -1005,21 +1002,29 @@ fn write(path: Str, text: Str, fs: cap Fs) -> () | IoError:
   let done = fs.write(path, text) else(e):
     return IoError(msg: e.msg)
   done
+fn rename(from: Str, to: Str, fs: cap Fs) -> () | IoError:
+  let done = fs.rename(from, to) else(e):
+    return IoError(msg: e.msg)
+  done
+fn remove(path: Str, fs: cap Fs) -> () | IoError:
+  let done = fs.remove(path) else(e):
+    return IoError(msg: e.msg)
+  done
 
 # Deletes what is more than a week old.
 fn prune(dir: Str, sys: cap System):
   let week = 7 * 86400 * 1000000000
   let now = sys.clock.now()
-  for name in sys.files.list(dir).value_or([]):
+  for name in sys.fs.list(dir).value_or([]):
     if name.starts_with("ct-") or name.starts_with("run-"):
       let file = path.join(dir, name)
-      let i = sys.files.info(file)
+      let i = sys.fs.info(file)
       if i is FileInfo and now - i.modified > week:
         # Another compiler may have been quicker.
-        let gone = sys.files.remove(file)
+        let gone = sys.fs.remove(file)
 
-fn tool(command: [Str], process: cap Process) -> () | IoError:
-  let out = process.capture(command, "") else(e):
+fn tool(command: [Str], proc: cap Proc) -> () | IoError:
+  let out = proc.capture(command, "") else(e):
     return IoError(msg: "cannot run " + e.msg)
   return bug(command[0], out.err) if out.code != 0
   ()
@@ -1044,13 +1049,13 @@ fn helper(env: cap Env) -> Str:
 fn quick(sys: cap System) -> Int:
   let named = backend(sys.env.get("WATER_BACKEND").value_or(""))
   return named if named >= 0
-  if exists(helper(sys.env), sys.files) then CRANELIFT else QBE
+  if exists(helper(sys.env), sys.fs) then CRANELIFT else QBE
 
 # The backend for programs that are built to run fast
 fn thorough(sys: cap System) -> Int:
   return LLVM if installed("clang")
   if installed("qbe") then QBE else quick(sys)
-fn installed(tool: Str, env: cap Env, files: cap Files) -> Bool:
+fn installed(tool: Str, env: cap Env, fs: cap Fs) -> Bool:
   for dir in (env.get("PATH") ?? "").split(":"):
     return true if dir != "" and exists(path.join(dir, tool))
   false
@@ -1061,12 +1066,13 @@ fn build(code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, lazy: Boo
   if sys.env.get("WATER_VERIFY").has_value():
     ir.verify(code)?
   let dir = path.join(cache()?, "build-" + unique())
-  sys.files.make_dir(dir)?
+  let _ = sys.fs.make_dir(dir) else(e):
+    return IoError(msg: e.msg)
   let done = build_in(dir, code, exe, flags, backend, debug, lazy)
   if not sys.env.get("WATER_KEEP").has_value():
-    for name in sys.files.list(dir)?:
-      sys.files.remove(path.join(dir, name))?
-    sys.files.remove(dir)?
+    for name in sys.fs.list(dir) ?? []:
+      remove(path.join(dir, name))?
+    remove(dir)?
   done
 fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, lazy: Bool, sys: cap System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
@@ -1107,7 +1113,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bo
     parts.push!(object(dir, "eval-" + fnv(files.EVAL), files.EVAL, ["-O2"], cc)?)
     for name in ["libwater_eval.a", "libwater_jit.a"]:
       let part = path.join(folder(helper(sys.env)), name)
-      if not exists(part, sys.files):
+      if not exists(part, sys.fs):
         return IoError(msg: "this program uses `eval`, which needs {part}, a file that comes with Water")
       parts.push!(part)
   var command = [cc, "-o", exe, made]
@@ -1140,5 +1146,5 @@ fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System)
     for x in ["-c", "-o", made, source]:
       command.push!(x)
     tool(command)?
-    sys.files.rename(made, out)?
+    rename(made, out)?
   out

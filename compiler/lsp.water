@@ -98,7 +98,7 @@ fn tell(method: Str, params: Json, to: cap Editor):
   send(obj([m("jsonrpc", s("2.0")), m("method", s(method)), m("params", params)]))
 
 # Takes messages apart until the input ends or says `exit`.
-fn read_all(from: File, out: Chan<Str>, files: cap Files):
+fn read_all(from: File, out: Chan<Str>, fs: cap Fs):
   var got = ""
   var need = -1
   while true:
@@ -120,15 +120,15 @@ fn read_all(from: File, out: Chan<Str>, files: cap Files):
       let _ = out.send(body)
       break if last
       continue
-    let more = files.read(from, 1 << 16) ?? ""
+    let more = fs.read_part(from, 1 << 16) ?? ""
     break if more == ""
     got += more
   out.close()
 
 fn serve(sys: cap driver.System) -> Int | IoError:
-  let input = sys.files.open("/dev/stdin") else(e):
+  let input = sys.fs.open("/dev/stdin") else(e):
     return IoError(msg: e.msg)
-  let output = sys.files.append("/dev/stdout") else(e):
+  let output = sys.fs.append("/dev/stdout") else(e):
     return IoError(msg: e.msg)
   let ch = Chan.new<Str>(1024)
   var st = State()
@@ -136,7 +136,7 @@ fn serve(sys: cap driver.System) -> Int | IoError:
   with to: Editor:
     fn send(message: Str):
       # If nobody listens any more, the end of the input comes next.
-      let _ = sys.files.write(output, message)
+      let _ = sys.fs.write_part(output, message)
   with scope: Scope = Scope.default()
   scope.spawn(fn():
     read_all(input, ch)
@@ -1104,7 +1104,7 @@ fn completion(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
     out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
   for d in v.i.defs:
     continue if d.pos.file > 1 or d.parent >= 0 or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
-    continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name) or types.renamed(d.name) != "")
+    continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name))
     seen.set!(d.name, true)
     out.push!(declared(v, d, if d.pos.file == 1 then "1" else "3"))
   # Macros of imported modules go by their plain names.
@@ -1241,7 +1241,7 @@ fn statics(v: View, before: Str, out: inout [Json]):
     if x.of == name:
       out.push!(entry(x.name, 3, x.how, x.what, "0"))
 
-fn imports(root: Str, before: Str, files: cap Files) -> Json:
+fn imports(root: Str, before: Str, fs: cap Fs) -> Json:
   var out = []
   let typed = before[7..before.len()].trim()
   if typed == "std.":
@@ -1249,7 +1249,7 @@ fn imports(root: Str, before: Str, files: cap Files) -> Json:
       out.push!(entry(name, 9, "std." + name, "", "0"))
     return list(out)
   let dir = path.join(root, typed.replace(".", "/"))
-  for name in files.list(dir) ?? []:
+  for name in fs.list(dir) ?? []:
     if name.ends_with(".water"):
       out.push!(entry(name[0..name.len() - 6], 9, "", "", "0"))
     else if not name.contains("."):
@@ -1275,9 +1275,6 @@ fn actions(st: State, file: Str, p: Json) -> Json:
         out.push!(action("Replace with `_`", uri, at(d, "range"), "_", d))
       "W002":
         out.push!(action("Remove this import", uri, obj([m("start", point(row, 0)), m("end", point(row + 1, 0))]), "", d))
-      "W005":
-        let new = text_at(d, "message").split("`").get(3) ?? ""
-        out.push!(action("Change to `{new}`", uri, at(d, "range"), new, d))
       "W003":
         let k = l.find("var ")
         if k is Int:
@@ -1291,7 +1288,7 @@ fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
 # ---- `water lint`
 
 # Prints errors and warnings of a file and gives how many there are.
-fn lint(file: Str, flags: [Str], limit: Int, io: cap Io, sys: cap driver.System) -> Int:
+fn lint(file: Str, flags: [Str], limit: Int, io: cap Stdio, sys: cap driver.System) -> Int:
   let text = sys.fs.read(file) ?? ""
   let x = driver.look(file, root_of(file, text, Map()), flags, limit, Map())
   let i = look.index(x, Pos())

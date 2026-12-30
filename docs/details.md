@@ -87,8 +87,6 @@ bundles and auto-threading, tasks with
   `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
 - A handler for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. Calling one that is
   missing stops the program. A handler for any other capability needs all of its functions.
-- Capabilities had other names in 0.1.0: `Io` is now `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` belongs to `Fs`,
-  `Udp` to `Net`, and `Ffi` is `Ffi.Unsafe`. The old ones work until 0.3.0, with their old errors, and `water check` names each use.
 - `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
   `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
 - `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
