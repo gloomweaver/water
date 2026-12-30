@@ -29,7 +29,7 @@ needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 ## State
 
 **Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
-`sink`, lists, strings, `SoA<T>`, function values, `arena` with escape checks, capabilities with `with` handlers,
+`sink`, lists, strings, `SoA<T>`, `Array<T, N>`, function values, `arena` with escape checks, capabilities with `with` handlers,
 bundles and auto-threading, tasks with
 `cap Scope` and `Chan<T>`, modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
 
@@ -46,7 +46,13 @@ bundles and auto-threading, tasks with
   do structs of three or four `double`s by value, which QBE 1.2 passes wrongly.
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
-- Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
+- Library: `cap Fs` reads and writes whole files. `cap Files` has open files and folders. They are separate so that a stand-in
+  for `Fs` in a test stays two functions long. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
+- `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
+  `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
+- `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
+  does its job, and a thread keeps one block of the last arena for the next one.
+- `AtomicInt` is a number that tasks share. There are no other atomic types.
 - `water fmt` rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
   blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
@@ -68,6 +74,9 @@ bundles and auto-threading, tasks with
 - Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
   new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
 - If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.
+- `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
+  the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
+  list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
 - `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `str(a, b)` makes one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,

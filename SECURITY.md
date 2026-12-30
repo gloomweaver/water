@@ -16,7 +16,7 @@ not mean that somebody tried to break it.
 | Memory: arenas, freeing, moves, bounds checks | Tested with generated programs under AddressSanitizer. |
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
 | Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
-| `std.json`, `std.cli` | Experimental. Tested with fixed cases. |
+| `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Files` | Experimental. Tested with fixed cases. |
 | `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, and **not a sandbox**. See below. |
 | C interop | Experimental, and unsafe by nature. See below. |
@@ -38,7 +38,7 @@ not mean that somebody tried to break it.
 - **`cap Ffi` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi`
   holds every other capability. Water checks the types of a call against the C header, but not lengths, lifetimes, or
   whether the library may be called from several threads.
-- **`cap Fs` is all files.** It is not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
+- **`cap Fs` and `cap Files` are all files.** They are not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
   and note that the check and the use of a path are two steps.
 - **`cap Net` is the whole network,** including services that only this computer can reach. Check addresses that come from
   outside before you connect to them.
