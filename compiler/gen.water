@@ -310,7 +310,7 @@ fn item_place(g: inout Gen, p: Prog, b: Loc, i: Str, pos: Pos) -> Loc | Error:
   else if info.kind == SIMD and not info.flag:
     let n = g.ts.lanes(b.t)
     list = g.view!(b.addr, n)
-  let n = g.cell!(list, 8)
+  let n = g.length!(list)
   g.demand!(p, pos, g.op!("w", "cultl {i}, {n}"), "$rt_oob", ", l {i}, l {n}")
   return b.in_row(info.parts[0], list, i) if info.kind == SOA
   var t = types.UINT8
@@ -748,6 +748,18 @@ fn type_test(g: inout Gen, p: Prog, t: ast.TypeTest, pos: Pos) -> V | Error:
 
 fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
   let t = place_type(&g, p, a.target)?
+  let text = a.value.kind
+  if a.op == "+=" and t == STR and text is ast.Joined and is_path(a.target):
+    # The parts go straight to the end of the text.
+    let vs = parts_of(&g, p, text.parts)?
+    return () if vs.len() < text.parts.len()
+    let l = loc(&g, p, a.target)?
+    if l.mutable:
+      g.show_begin!()
+      for v in vs:
+        g.show!(v.t, v.r, false)
+      g.o!("call $rt_show_add(l {l.addr})")
+      return ()
   # The value comes first, but its type may come from the target.
   var v = expr_ty(&g, p, a.value, t)?
   if a.op == "=":
@@ -1178,15 +1190,26 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     q: ast.Quote -> quoted(&g, p, q)
     c: ast.Comptime -> comptime_value(&g, p, c, w, e.pos)
 
-# The parts of a text, each as `str` shows it.
-fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> V | Error:
+# The values in a text. There are fewer than parts if one never comes.
+fn parts_of(g: inout Gen, p: Prog, parts: [Expr]) -> [V] | Error:
   exclusive(&g, parts.map(walk.of), [])?
   var vs = []
   for x in parts:
     let v = expr(&g, p, x, ANY)?
-    return v if v.t == NEVER
+    return vs if v.t == NEVER
     vs.push!(v)
   g.leave_call!()
+  vs
+# A variable or a field of one: finding it runs no code.
+fn is_path(e: Expr) -> Bool:
+  match e.kind:
+    Name -> true
+    m: ast.Member -> is_path(m.of[0])
+    _ -> false
+# The parts of a text, each as `str` shows it.
+fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> V | Error:
+  let vs = parts_of(&g, p, parts)?
+  return never() if vs.len() < parts.len()
   g.show_begin!()
   for v in vs:
     g.show!(v.t, v.r, false)
@@ -1878,7 +1901,7 @@ fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
   return fail("E100", pos, "an array cannot be sliced; slice the copy that `.list()` gives") if kind == ARRAY
   return fail("E100", pos, "`" + g.ts.show(l.t) + "` cannot be sliced") if kind != LIST and l.t != STR
   let size = if kind == LIST then g.ts.size((if kind == LIST then g.ts.all[l.t].parts else [UNIT])[0]) else 1
-  let n = g.cell!(l.addr, 8)
+  let n = g.length!(l.addr)
   let c1 = g.op!("w", "culel {lo.r}, {hi.r}")
   let c2 = g.op!("w", "culel {hi.r}, {n}")
   g.demand!(p, pos, g.op!("w", "and {c1}, {c2}"), "$rt_bad_slice", ", l {lo.r}, l {hi.r}, l {n}")
@@ -3914,7 +3937,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
   if m == "len":
     marked(m, false, amp, pos)?
     takes(0, args, m, pos)?
-    let r = g.cell!(l.addr, 8)
+    let r = g.length!(l.addr)
     return V(t: INT, r: r)
   return NO_METHOD if t == STR
   if m == "clear":
@@ -4457,11 +4480,12 @@ fn simd_static(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], pos: Pos)
 # The address of a vector's items in a list from `i` on, after a check that the list has them.
 fn lanes_at(g: inout Gen, p: Prog, list: Str, i: Str, t: Int, pos: Pos) -> Str:
   let n = str(g.ts.lanes(t))
-  let len = g.cell!(list, 8)
-  # The length is never negative, so without enough items `room` is below zero, and no position is.
-  let room = g.l!("sub {len}, {n}")
+  let len = g.length!(list)
+  # Written like the condition of the usual loop, `i + 16 <= n`, so that LLVM sees that they are the same. If `i` is not negative, the sum is
+  # right as a number without a sign.
+  let end = g.l!("add {i}, {n}")
   let a = g.op!("w", "csgel {i}, 0")
-  let b = g.op!("w", "cslel {i}, {room}")
+  let b = g.op!("w", "culel {end}, {len}")
   g.demand!(p, pos, g.op!("w", "and {a}, {b}"), "$rt_bad_lanes", ", l {i}, l {n}, l {len}")
   let e = g.ts.part(t, 0)
   g.element_of!(e, list, i)
@@ -4486,6 +4510,21 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
       takes(1, args, m, pos)?
       let y = expr_ty(&g, p, args[0].value, t)?
       g.vec_value!(t, g.pick!(g.lanes!(t, if m == "min" then "lt" else "gt", y.r, x.r), y.r, x.r))
+    "sum" if g.ts.is_int(e):
+      takes(0, args, m, pos)?
+      let k = g.ts.lane(t)
+      # The operation adds numbers without a sign. With one, each lane is moved up by half of its range before, and the sum moved back.
+      let half = match k:
+        "b" -> 128
+        "h" -> 32768
+        "w" -> 2147483648
+        _ -> 0
+      var v = g.vec!(x.r)
+      let signed = half > 0 and g.ts.all[e].flag
+      if signed:
+        v = g.op!("v", "vxor {v}, " + g.op!("v", "splat.{k} {half}"))
+      let r = g.l!("vsum.{k} {v}")
+      V(t: INT, r: if signed then g.l!("sub {r}, {half * g.ts.lanes(t)}") else r)
     "store":
       takes(2, args, m, pos)?
       return fail("E118", pos, "write `v.store(&list, at: i)`") if args[1].label != "" and args[1].label != "at"

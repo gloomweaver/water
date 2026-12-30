@@ -80,7 +80,7 @@ bundles and auto-threading, tasks with
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
 - Library: `cap Fs` reads and writes whole files with `read` and `write`, and has folders and open files, whose functions for the
-  next bytes are `read_part` and `write_part`. `entries` tells what is in a folder and what kind each thing is, without following links.
+  next bytes are `read_part` and `write_part`. `read_next` reads onto the end of a text and uses its memory again. `entries` tells what is in a folder and what kind each thing is, without following links.
   There are also `Stdio`, `Clock`, `Env`, and basic string and list functions.
 - The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:
   `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
@@ -129,7 +129,7 @@ bundles and auto-threading, tasks with
   allowed. `Simd.splat<U8, 16>(x)` repeats a value, and `Simd.load<U8, 16>(list, at: i)` reads from a list, or bytes from a `Str`.
   `v.store(&list, at: i)` writes. Both stop the program if the list ends too early. `+ - *` work on each lane and wrap around, `/` is for
   floats, `& | ^` and `not()` for integers; there are no shifts. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
-  `& | ^`, `not()` and `pick(a, b)`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
+  `& | ^`, `not()` and `pick(a, b)`. `sum()` adds the lanes of integers up to an `Int`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
   operation is a call into the runtime, which is slow, so use it for correctness only.
 - `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on

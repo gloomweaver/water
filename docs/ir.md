@@ -94,6 +94,7 @@ A block without one of them continues with the next.
 
 - `%p =l alloc8 N`: `N` bytes on the stack, aligned to 8, until the function returns. Only in `@start`. The content is unknown.
 - `loadsb` `loadub` `loadsh` `loaduh` `loadsw` `loaduw` `loadl` `loads` `loadd`: the smaller ones extend to the class of the result.
+- `loadn`: like `loadl`, for a length. It is from 0 to 2^47 - 1, and a backend can use that.
 - `storeb` `storeh` `storew` `storel` `stores` `stored` `VALUE, ADDRESS`: the smaller ones store the lowest bits.
 - `blit FROM, TO, N`: copies `N` bytes. The two are the same or do not overlap.
 
@@ -137,6 +138,7 @@ or `.s` and `.d` for floats. Lane 0 is at the lowest address. Each lane follows 
 - `vand` `vor` `vxor` `vnot`: all 128 bits, without lanes.
 - `vceq` with any lanes, `vcslt` and `vcult` with integers, `vclt` and `vcle` with floats: a lane gets all ones for true, and zeros for false.
 - `%m =w vbits.b V`: the highest bit of each lane, with lane 0 in bit 0. For `.b`, `.h`, `.w` and `.l`.
+- `%n =l vsum.b V`: the sum of all lanes, as numbers without a sign. For `.b`, `.h`, `.w` and `.l`.
 - `%m =w vany V`: 1 if any bit is set, otherwise 0.
 
 A `v` never crosses a call; the compiler passes the address of 16 bytes instead. QBE has no vectors, so its programs call functions of the runtime for them, with the same results.

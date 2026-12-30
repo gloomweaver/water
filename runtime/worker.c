@@ -125,7 +125,7 @@ void water_jit_free(void *held);
 // What the code may call. None of these can reach anything outside of its own memory.
 #define PURE(f) f(arena_free) f(arena_new) f(arena_set) f(alloc) f(atomic_add) f(atomic_cas) f(atomic_load) f(atomic_swap) f(bad_lanes) f(bad_slice) f(bytes_text) f(c_free) f(clz) f(ctz) f(div_zero) f(dtosi) f(dtoui) f(dump) \
   f(dump_int) f(env_new) f(eval_give) f(eval_taken) f(fail) f(failed) f(fits) f(fn_copy) f(fn_drop) f(fn_leave) f(grow) f(hash_int) f(hash_str) f(last_error) f(list_drop) f(list_dup) \
-  f(list_leave) f(list_new) f(list_swap) f(map_seed) f(null) f(oob) f(panic) f(panic_at) f(parse_f64) f(popcnt) f(show_begin) f(show_bool) f(show_char) f(show_charq) f(show_end) f(show_f32) \
+  f(list_leave) f(list_new) f(list_swap) f(map_seed) f(null) f(oob) f(panic) f(panic_at) f(parse_f64) f(popcnt) f(show_add) f(show_begin) f(show_bool) f(show_char) f(show_charq) f(show_end) f(show_f32) \
   f(show_f64) f(show_fail) f(show_int) f(show_lit) f(show_str) f(show_strq) f(show_uint) f(soa_dup) f(soa_grow) f(soa_leave) f(stosi) f(stoui) f(str_append) f(str_cmp) f(str_concat) f(str_copy) \
   f(str_drop) f(str_eq) f(str_find) f(str_leave) f(take) f(take_below) f(take_char) f(take_from) f(take_list) f(take_ok) f(take_str) f(take_up) f(vand) f(vany) f(vnot) f(vor) f(vxor)
 void rt_eval_taken(void); void rt_eval_give(void);

@@ -394,6 +394,19 @@ impl<'a> Tr<'a, '_> {
                         Vop::Eq => if float { i.fcmp(FloatCC::Equal, a, b) } else { i.icmp(IntCC::Equal, a, b) }, Vop::Lt => if float { i.fcmp(FloatCC::LessThan, a, b) } else { i.icmp(IntCC::SignedLessThan, a, b) },
                         Vop::Ult => i.icmp(IntCC::UnsignedLessThan, a, b), Vop::Le => i.fcmp(FloatCC::LessThanOrEqual, a, b),
                         Vop::Bits => { let v = i.vhigh_bits(types::I32, a); self.set(*r, v); return Ok(()); }
+                        Vop::Sum => {
+                            // Pairs of lanes next to each other become one of twice the size, until two are left.
+                            let (mut v, mut t) = (a, t);
+                            for wide in [types::I16X8, types::I32X4, types::I64X2] {
+                                if wide.lane_bits() <= t.lane_bits() { continue; }
+                                let (low, high) = (self.b.ins().uwiden_low(v), self.b.ins().uwiden_high(v));
+                                (v, t) = (self.b.ins().iadd(low, high), wide);
+                            }
+                            let (x, y) = (self.b.ins().extractlane(v, 0), self.b.ins().extractlane(v, 1));
+                            let v = self.b.ins().iadd(x, y);
+                            self.set(*r, v);
+                            return Ok(());
+                        }
                         Vop::Any => { let v = i.vany_true(a); self.held[*r as usize] = Held::Flag(v); return Ok(()); }
                         Vop::Splat => unreachable!(),
                     }

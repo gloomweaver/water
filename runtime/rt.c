@@ -249,6 +249,7 @@ int64_t rt_popcnt(uint64_t x) { return __builtin_popcountll(x); }
 #define INTS(k, elem, arg, mask) LANES(k, elem, arg, mask) \
   void rt_vcult_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a < *b); } \
   void rt_vcslt_##k(M##k *r, M##k *a, M##k *b) { *r = (M##k)(*a < *b); } \
+  int64_t rt_vsum_##k(V##k *a) { int64_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r += (*a)[i]; return r; } \
   int32_t rt_vbits_##k(M##k *a) { int32_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r |= ((*a)[i] < 0) << i; return r; }
 #define FLOATS(k, elem, mask) LANES(k, elem, elem, mask) \
   void rt_vdiv_##k(V##k *r, V##k *a, V##k *b) { *r = *a / *b; } \
@@ -312,8 +313,14 @@ static void put(const char *p, size_t n) {
 void rt_show_begin(void) { sn = 0; }
 void rt_show_lit(const char *s) { put(s, strlen(s)); }
 void rt_show_str(Str *s) { put(s->p, s->n); }
-void rt_show_int(int64_t v) { char b[32]; put(b, snprintf(b, sizeof b, "%lld", (long long)v)); }
-void rt_show_uint(uint64_t v) { char b[32]; put(b, snprintf(b, sizeof b, "%llu", (unsigned long long)v)); }
+static void show_number(uint64_t v, int minus) {
+  char b[24], *p = b + sizeof b;
+  do *--p = '0' + v % 10; while (v /= 10);
+  if (minus) *--p = '-';
+  put(p, b + sizeof b - p);
+}
+void rt_show_int(int64_t v) { show_number(v < 0 ? -(uint64_t)v : (uint64_t)v, v < 0); }
+void rt_show_uint(uint64_t v) { show_number(v, 0); }
 void rt_show_bool(int64_t v) { rt_show_lit(v ? "true" : "false"); }
 // The shortest text that gives the same number back. Exponents only for very large and small numbers.
 static void show_float(double v, int is32) {
@@ -348,6 +355,7 @@ static void quote_byte(unsigned char c, char q) {
 void rt_show_strq(Str *s) { put("\"", 1); for (int64_t i = 0; i < s->n; i++) quote_byte(s->p[i], '"'); put("\"", 1); }
 void rt_show_charq(int64_t c) { put("'", 1); if (c < 128) quote_byte(c, '\''); else rt_show_char(c); put("'", 1); }
 void rt_show_end(Str *o) { Str r = new_str(sn); if (sn) memcpy(r.p, sb, sn); *o = r; }
+void rt_show_add(Str *s) { Str b = {sb, sn, 0}; rt_str_append(s, &b); }
 void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
 void rt_io_print(Str *s) { flockfile(stdout); fwrite(s->p, 1, s->n, stdout); putchar('\n'); funlockfile(stdout); }
 void rt_io_eprint(Str *s) { fflush(stdout); flockfile(stderr); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); funlockfile(stderr); }
@@ -907,6 +915,24 @@ void rt_file_read(Str *o, int64_t id, int64_t max) {
   if (n < max / 2) { if (n > 0) { Str part = {r.p, n, 0}; rt_str_copy(o, &part); } rt_str_drop(&r); }  // a short one keeps no memory it does not need
   else { r.n = n; *o = r; }
   sock_put(id);
+}
+// Drops the first `keep` bytes of the text, and adds up to `max` bytes of the file. Its memory is used again.
+int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {
+  last_errno = 0; last_msg = 0;
+  if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return 0; }
+  if (keep < 0 || keep > s->n) { fail_with(EINVAL, "there is nothing to keep at that position"); return 0; }
+  Sock f = sock_get(id, FILE_);
+  if (f.fd < 0) { fail_with(EBADF, "the file is closed"); return 0; }
+  if (max > 1 << 20) max = 1 << 20;
+  int64_t left = s->n - keep;
+  if (s->own && SIZE_OF(s->own) >= (size_t)(left + max)) { memmove(s->own, s->p + keep, left); s->p = s->own; }
+  else { Str r = new_str(left + max); memcpy(r.p, s->p + keep, left); rt_str_drop(s); *s = r; }
+  s->n = left;
+  ssize_t n;
+  do n = read(f.fd, s->p + left, max); while (n < 0 && errno == EINTR);
+  if (n < 0) { last_errno = errno; n = 0; }
+  s->n += n; sock_put(id);
+  return n;
 }
 void rt_file_write(int64_t id, Str *data) {
   last_errno = 0; last_msg = 0;

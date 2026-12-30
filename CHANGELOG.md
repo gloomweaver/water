@@ -28,6 +28,9 @@ fixes things.
 * `water build`, `run`, `check` and `ir` need no file name in a project. `water config` prints what the project and the environment allow.
 * Macros can ask for `Fs` and `Proc`, if `project.water` allows it. `std.embed` puts files into the program.
 * `Clock.monotonic`, for measuring time.
+* `fs.read_next` reads the next bytes of a file onto the end of a text, and drops what is no longer needed at its start, without new memory.
+* Numbers become text quicker, and `text += "{a}: {b}"` puts the parts straight at the end.
+* `Simd` has `sum()`. In a loop such as `while i + 16 <= n:`, `Simd.load` and indexing need no check of their own any more with LLVM.
 * Reading files is quicker: large ones use large memory pages, parts are not copied, and tasks that open files do not wait for each other.
   `bytes.count` takes a third less time.
 * `eval<Bool>("cpu > 90", env: {cpu: 95}, caps: [])` compiles code from outside and runs it in a locked process of its own, with limits on steps, memory and

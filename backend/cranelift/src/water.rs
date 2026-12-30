@@ -21,7 +21,7 @@ pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd,
 pub enum Mem { B(bool), H(bool), W(bool), L, S, D, V }
 /// Operations on vectors, and the lanes they work with. Those that work on all bits at once have `Lane::B`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Vop { Splat, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Any }
+pub enum Vop { Splat, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Sum, Any }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane { B, H, W, L, S, D }
 #[derive(Debug)]
@@ -224,14 +224,14 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
         }
         let a = f.val(p)?;
         if let Some(m) = op.strip_prefix("load") {
-            let m = match m { "sb" => Mem::B(true), "ub" => Mem::B(false), "sh" => Mem::H(true), "uh" => Mem::H(false), "sw" => Mem::W(true), "uw" => Mem::W(false), "l" => Mem::L, "s" => Mem::S, "d" => Mem::D, "v" => Mem::V, _ => return p.err(format!("unknown instruction `{op}`")) };
+            let m = match m { "sb" => Mem::B(true), "ub" => Mem::B(false), "sh" => Mem::H(true), "uh" => Mem::H(false), "sw" => Mem::W(true), "uw" => Mem::W(false), "l" | "n" => Mem::L, "s" => Mem::S, "d" => Mem::D, "v" => Mem::V, _ => return p.err(format!("unknown instruction `{op}`")) };
             let r = f.def(p, n, c)?;
             ins.push(Ins::Load(r, c, m, a));
             return Ok(None);
         }
         if let Some((v, k)) = vector(op) {
             let b = if p.eat(b',') { Some(f.val(p)?) } else { None };
-            if b.is_some() == matches!(v, Vop::Splat | Vop::Not | Vop::Bits | Vop::Any) { return p.err(format!("`{op}` has another number of operands")); }
+            if b.is_some() == matches!(v, Vop::Splat | Vop::Not | Vop::Bits | Vop::Sum | Vop::Any) { return p.err(format!("`{op}` has another number of operands")); }
             let r = f.def(p, n, c)?;
             ins.push(Ins::Vec(r, c, v, k, a, b));
             return Ok(None);
@@ -290,7 +290,7 @@ fn vector(op: &str) -> Option<(Vop, Lane)> {
     let float = matches!(k, Lane::S | Lane::D);
     Some((match (op, float) {
         ("splat", _) => Vop::Splat, ("vadd", _) => Vop::Add, ("vsub", _) => Vop::Sub, ("vmul", _) => Vop::Mul, ("vdiv", true) => Vop::Div, ("vceq", _) => Vop::Eq,
-        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, _ => return None,
+        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, ("vsum", false) => Vop::Sum, _ => return None,
     }, k))
 }
 fn compare(op: &str) -> Option<Bin> {
