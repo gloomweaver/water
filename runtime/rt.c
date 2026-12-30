@@ -157,6 +157,11 @@ void rt_str_concat(Str *o, Str *a, Str *b) {
   Str r = new_str(a->n + b->n);
   memcpy(r.p, a->p, a->n); memcpy(r.p + a->n, b->p, b->n); *o = r;
 }
+void rt_str_join(Str *o, Str **all, int64_t k) {
+  int64_t n = 0; for (int64_t i = 0; i < k; i++) n += all[i]->n;
+  Str r = new_str(n); char *p = r.p; for (int64_t i = 0; i < k; i++) { memcpy(p, all[i]->p, all[i]->n); p += all[i]->n; }
+  *o = r;
+}
 void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
 void rt_str_drop(Str *s) { if (s->own) free(s->own); }
 // The `leave` functions move what is in an arena to the heap. They run with no arena selected.

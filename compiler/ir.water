@@ -34,7 +34,7 @@ fn qbe(ir: Str, platform: Str) -> Str:
       # Nothing may write to it, as with the other backends.
       if linux and l.starts_with("data "):
         out += "section \".data.rel.ro\" \"aw\"\n"
-      out += l + "\n"
+      out += (if l.starts_with("data ") then l else without_sizes(l)) + "\n"
   out
 # The program without functions and data that nothing can reach. The checker compiles everything that a program imports, and most of
 # that is never used.
@@ -169,6 +169,17 @@ fn qbe_line(l: Str, x86: Bool, vectors: inout Str) -> Str:
   return l if from == ""
   "\t{to} ={class} call $rt_{name}({from} {args})"
 
+# The first line of a function without the sizes of its parameters
+fn without_sizes(l: Str) -> Str:
+  l.split(", ").map(fn(x: Str) -> Str:
+    let at = x.find("%") else:
+      return x
+    let end = x[at..x.len()].find(" ") else:
+      return x
+    let close = x.find(")") ?? x.len()
+    if at + end < close then x[0..at + end] + x[close..x.len()] else x
+  ).join(", ")
+
 # ------------------------------------------------------------- reading
 
 # `args` are registers (`%x`), names (`$x`), numbers or blocks (`@x`), and `classes` has a letter for each argument of a call.
@@ -188,6 +199,7 @@ struct Fun:
   ret: Str  # a class, or empty
   params: [Str]
   classes: Str  # a letter for each parameter
+  sizes: [Int]  # how many bytes there are at the address in each parameter, or 0
   blocks: [Block]
 struct Module:
   data: [Str] = []  # names
@@ -256,15 +268,20 @@ struct Line:
       return wrong(self.n, "`{w}` is not a number") if w[i] < 48 or w[i] > 57
     return wrong(self.n, "`{w}` is not a number") if w.len() == from or w.len() > 20
     w
-  # Values with their classes between parentheses, or registers for the parameters of a function
-  fn list(self: inout Self, classes: inout Str, params: Bool) -> [Str] | IoError:
+  # Values with their classes between parentheses, or registers for the parameters of a function, which can have a size
+  fn list(self: inout Self, classes: inout Str, sizes: inout [Int], params: Bool) -> [Str] | IoError:
     var out = []
     self.need!("(")?
     while not self.eat!(")"):
       if not out.is_empty():
         self.need!(",")?
       classes += self.class!()?
-      if params then out.push!(self.name!("%")?) else out.push!(self.value!()?)
+      if not params:
+        out.push!(self.value!()?)
+        continue
+      out.push!(self.name!("%")?)
+      let n = if self.peek() == "," or self.peek() == ")" then "0" else self.next!()
+      sizes.push!(self.number(n)?.parse_int().value_or(0))
     out
   fn end(self) -> () | IoError:
     return wrong(self.n, "unexpected `{self.ws[self.i]}`") if self.i < self.ws.len()
@@ -330,9 +347,10 @@ fn head(x: inout Line, export: Bool) -> Fun | IoError:
   let ret = if not x.peek().starts_with("$") then x.class!()? else ""
   let name = x.name!("$")?
   var classes = ""
-  let params = x.list!(&classes, true)?
+  var sizes: [Int] = []
+  let params = x.list!(&classes, &sizes, true)?
   x.need!("{{")?
-  Fun(name: name, export: export, ret: ret, params: params, classes: classes, blocks: [])
+  Fun(name: name, export: export, ret: ret, params: params, classes: classes, sizes: sizes, blocks: [])
 
 fn is_end(op: Str) -> Bool:
   op == "ret" or op == "jmp" or op == "jnz" or op == "hlt"
@@ -361,7 +379,8 @@ fn add_line(fun: inout Fun, x: inout Line) -> () | IoError:
   var i = Ins(line: x.n, op: op, to: to, class: class)
   if op == "call":
     i.args.push!(x.value!()?)
-    for a in x.list!(&i.classes, false)?:
+    var sizes: [Int] = []
+    for a in x.list!(&i.classes, &sizes, false)?:
       i.args.push!(a)
   else:
     while x.i < x.ws.len():

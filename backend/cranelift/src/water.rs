@@ -172,6 +172,9 @@ fn function<'a>(p: &mut P<'a>, export: bool) -> R<Fun<'a>> {
         let c = p.class()?;
         let n = p.name(b'%')?;
         params.push((c, f.def(p, n, c)?));
+        // How many bytes there are at the address, which is only for LLVM
+        p.blank();
+        if p.peek().is_ascii_digit() { p.size()?; }
     }
     p.need(b'{')?;
     p.need(b'\n')?;

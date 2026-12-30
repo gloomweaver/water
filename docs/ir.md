@@ -45,8 +45,8 @@ every way through the function. An operand of class `w` may also be an `l` regis
 
 ## Functions
 
-`function RESULT $name(CLASS %p, ...) {`, with `export` in front if C calls it. The result is a class, or nothing. Only single values are
-passed. The compiler passes structs, strings and lists as addresses, and results of that kind through the address in the first parameter,
+`function RESULT $name(CLASS %p SIZE, ...) {`, with `export` in front if C calls it. The result is a class, or nothing. A parameter that is an
+address can have a size: as long as the function runs, that many bytes can be read there. Only single values are passed. The compiler passes structs, strings and lists as addresses, and results of that kind through the address in the first parameter,
 or the second one after an environment.
 
 A call by address passes the environment of the function first, always as an ordinary `l`. A named function that is used as a value gets a

@@ -1937,6 +1937,9 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
     let r = g.l!("loadl " + s)
     return V(t: BOOL, r: r)
   return fail("E100", pos, "a range only works in `for` and in an index") if o.starts_with("..")
+  if o == "+":
+    let left = b.sides[0].kind
+    return joined_sum(&g, p, b, pos) if left is ast.Bin and left.op == "+" and (is_text(b.sides[1]) or adds_text(b.sides[0]))
   let compares = is_comparison(o)
   let w = if want >= 0 and not compares and (g.ts.is_int(max(want, 0)) or g.float(want)) then want else ANY
   let s = both(&g, p, b.sides[0], b.sides[1], w, false)?
@@ -1949,6 +1952,48 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
     return compare(&g, o, x, z, pos)
   let z = g.conv!(p, x, y.t, pos)?
   compare(&g, o, z, y, pos)
+
+# Whether a text without values, or with them, is one of the parts of `a + "/" + b`. Then all of them have to be texts.
+fn is_text(e: Expr) -> Bool:
+  e.kind is ast.Text or e.kind is ast.Joined
+fn adds_text(e: Expr) -> Bool:
+  let b = e.kind
+  if b is ast.Bin and b.op == "+" then is_text(b.sides[1]) or adds_text(b.sides[0]) else is_text(e)
+# The parts, and where the operators before them are
+fn parts_added(e: Expr, pos: Pos, parts: inout [Expr], at: inout [Pos]):
+  let b = e.kind
+  if b is ast.Bin and b.op == "+":
+    parts_added(b.sides[0], e.pos, &parts, &at)
+    parts.push!(b.sides[1])
+    at.push!(e.pos)
+  else:
+    parts.push!(e)
+    at.push!(pos)
+# Three or more texts in a row become one at once.
+fn joined_sum(g: inout Gen, p: Prog, b: ast.Bin, pos: Pos) -> V | Error:
+  var parts: [Expr] = []
+  var at: [Pos] = []
+  parts_added(b.sides[0], pos, &parts, &at)
+  parts.push!(b.sides[1])
+  at.push!(pos)
+  exclusive(&g, parts.map(walk.of), [])?
+  var vs: [V] = []
+  for i in 0..parts.len():
+    let v = expr(&g, p, parts[i], STR)?
+    if v.t == NEVER:
+      g.leave_call!()
+      return never()
+    if i > 0 and not g.ts.same(vs[0].t, v.t) or i + 1 == parts.len() and v.t != STR:
+      return arith(&g, p, "+", vs[0], v, at[i])
+    vs.push!(v)
+  g.leave_call!()
+  let all = g.slot!(8 * vs.len())
+  for i in 0..vs.len():
+    g.store_int!(vs[i].r, g.add!(all, 8 * i))
+  let s = g.slot!(24)
+  g.o!("call $rt_str_join(l {s}, l {all}, l {vs.len()})")
+  let out = g.val(STR, s, 0)
+  g.temp!(out)
 
 fn is_comparison(o: Str) -> Bool:
   match o:
@@ -2565,11 +2610,11 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
       let r = "%p" + str(g.id!())
       l.addr = r
       if x.mode == ast.INOUT:
-        sig.push!("l " + r)
+        sig.push!("l {r} {g.ts.size(x.t)}")
         l.mutable = true
         l.root = Root(id: emit.THE_CALLER)
       else:
-        sig.push!(emit.class_of(x.t) + " " + r)
+        sig.push!(emit.class_of(x.t) + " " + r + (if g.ts.agg(x.t) and g.ts.size(x.t) > 0 then " {g.ts.size(x.t)}" else ""))
         if g.ts.is_cap(x.t):
           var from = []
           for c in g.ts.caps(x.t):
