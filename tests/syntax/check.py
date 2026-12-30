@@ -730,7 +730,15 @@ class P:
             return S("quote", self.body(lambda gs: N("block", t.pos, kids=gs).dump()))
         self.fail("G002")
     def text(self, t):
-        return S("text", *[self.hole(g.kids[0].kids) if g.kids[0].kids else g.kids[0].text for g in t.kids])
+        out, joins = [], False
+        for g in t.kids:
+            k = g.kids[0]
+            # The lines of a block are one text.
+            if k.kids: out.append(self.hole(k.kids))
+            elif joins: out[-1] = out[-1][:-1] + k.text[1:]
+            else: out.append(k.text)
+            joins = not k.kids
+        return S("text", *out)
     def hole(self, gs):
         """One expression, whose `else` groups come after it."""
         q = P(gs[0].kids, gs[0].pos, gs); r = q.expr(); q.done()

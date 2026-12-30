@@ -35,6 +35,8 @@ struct Frame:
   text: Int = 0  # of a group with a raw text: how far the line of its `!:` is indented
   align: Str = ""  # of a block
   marks: [Mark] = []  # where the first of these tokens is in each line of the block
+  base: Int = 0  # as in `Out`: of a group where it began, and of a bracket what was there before it
+  raw: Bool = false  # of a group whose raw text is open, and of a bracket that is a hole in one
 # A place in the output that moves right to stand below others. A new `run` begins after a line without the token.
 struct Mark:
   at: Int
@@ -208,7 +210,8 @@ struct Out:
   colon: Int = 0
   end: Int = 0
   width: Int = 0  # of the last line up to its last token, or 0 for all of it
-  most: Int = -1  # if a text block has just ended: how far comments may be indented without becoming part of it
+  base: Int = 0  # how far the line is indented that a raw text would belong to. Lines of raw texts do not count, only those in their holes.
+  most: Int = -1  # if a raw text has just ended: how far the next line may be indented without becoming part of it
 
   fn around(self, k: Int) -> Frame:
     let n = self.stack.len() - k
@@ -254,6 +257,8 @@ struct Out:
       c: reader.Close:
         let f = (self.stack.pop!()).expect("an open bracket")
         self.token!(pos, true, f.indent, false)
+        if f.raw:
+          self.base = f.base
         # `- >` and `= >` must not become arrows.
         if c.kind == reader.ANGLES and (self.text.ends_with("-") or self.text.ends_with("=")):
           self.text += " "
@@ -270,7 +275,9 @@ struct Out:
         self.inner!(pos, space)
         self.text += t
         let indent2 = self.indent
-        self.stack.push!(Frame(kind: BRACKET, indent: indent2))
+        let hole = self.around(1).raw
+        let base = self.base
+        self.stack.push!(Frame(kind: BRACKET, indent: indent2, base: base, raw: hole))
         self.last = TIGHT
         self.opener = true
       a: reader.Atom -> self.atom!(pos, a)
@@ -366,8 +373,11 @@ struct Out:
         self.opener = true
         if self.lines.len() > 0:
           self.rule = self.rules.get(place(pos.line, pos.col)).value_or(Rule())
+      "raw":
+        self.stack[self.stack.len() - 1].raw = true
       "end raw":
-        self.most = self.around(1).indent
+        self.stack[self.stack.len() - 1].raw = false
+        self.most = self.around(1).base
       "end group":
         self.ended = self.stack.pop!().expect("an open group").indent
       "end block":
@@ -433,12 +443,14 @@ struct Out:
       indent = around.indent + (if around.kind == BRACKET then 2 else 0)
     self.token!(pos, false, indent, space)
     if not f.begun:
-      self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true)
+      self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true, base: self.base)
   fn token(self: inout Self, pos: Pos, closer: Bool, indent: Int, space: Bool):
     if pos.line > self.line:
-      self.flush!(true, pos.col, indent, closer)
-      self.indent = indent
-      self.new_line!(pos.line, indent, closer)
+      let to = if self.most < 0 then indent else min(indent, self.most)
+      self.flush!(true, pos.col, to, closer)
+      self.indent = to
+      self.base = to
+      self.new_line!(pos.line, to, closer)
     else if space:
       self.text += " "
     self.line = pos.line
