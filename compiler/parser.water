@@ -101,6 +101,10 @@ fn is_reserved(s: Str) -> Bool:
     "test" | "then" | "true" | "type" | "var" | "while" | "with" -> true
     _ -> false
 
+# Whether the `if` after a `return` says when to return, and does not start a value
+fn is_exit_if(ns: [Node], at: Int) -> Bool:
+  ns[at].kind == reader.ID and ns[at].text == "if" and ns[ns.len() - 1].kind != reader.BLOCK and not reader.any(ns, n => n.kind == reader.ID and n.text == "then")
+
 fn is_assignment(n: Node) -> Bool:
   if n.kind != reader.OP:
     return false
@@ -887,10 +891,9 @@ struct Parser:
     let s = Stmt(pos: t.pos, kind: match (if t.kind == reader.ID then t.text else ""):
       "let" | "var" -> self.decl_else!(gs, &at, t.text == "var")?
       "return":
-        let value: Expr? = if more(at) then self.expr!(gs, &at, 0)? else None
-        ast.Return(value: value)
-      "break" -> ast.Jump(out: true)
-      "continue" -> ast.Jump(out: false)
+        let value: Expr? = if more(at) and not is_exit_if(gs[at.i].kids, at.p) then self.expr!(gs, &at, 0)? else None
+        self.exit!(gs, &at, Stmt(pos: t.pos, kind: ast.Return(value: value)))?.kind
+      "break" | "continue" -> self.exit!(gs, &at, Stmt(pos: t.pos, kind: ast.Jump(out: t.text == "break")))?.kind
       "while":
         let cond = self.header!(gs, &at)?
         ast.While(cond: cond, body: self.body!(gs, &at)?)
@@ -931,6 +934,16 @@ struct Parser:
     )
     done(gs, at)?
     s
+
+  # `return x if condition` is short for an `if` with `return x` as its block.
+  fn exit(self: inout Self, gs: [Node], at: inout At, s: Stmt, out: cap Expansion) -> Stmt | Error:
+    let from = here(gs, at)
+    if not eat(gs, &at, "if"):
+      return s
+    let cond = self.expr!(gs, &at, 0)?
+    if more(at) and is_at(gs, at, 0, "else"):
+      return wrong(gs, at, "G008", "this `if` has no `else`; for one of two values, write `return if ... then ... else ...`")
+    Stmt(pos: s.pos, kind: Expr(pos: from, kind: ast.If(cond: [cond], body: [s], other: [])))
 
   fn handler_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
     block(gs, &at)?

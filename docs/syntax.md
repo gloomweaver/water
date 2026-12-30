@@ -230,7 +230,7 @@ typearg   = type | INT
 ```ebnf
 stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOCK(stmt)]
           | place assignop expr
-          | 'return' [expr] | 'break' | 'continue'
+          | ('return' [expr] | 'break' | 'continue') ['if' expr]
           | 'while' expr BLOCK(stmt)
           | 'for' NAME 'in' expr BLOCK(stmt)
           | 'arena' NAME BLOCK(stmt)
@@ -256,6 +256,19 @@ for user in users:
 * Such a use stores or compares an element, or gives the variable to something with a known type: a parameter, a field, a result, or another variable. It is the first one in the order of the text, whether or not it runs, and all others must agree with it.
 * In front of that use, only `len`, `is_empty`, `clear` and conversion to text are allowed. Anything that needs the elements is an error there, and so is a block that ends without such a use (`E113`).
 * `None`, function literals and generic structs other than `Map` still need a type if their value does not say it: `var best: Int? = None`. The parameters and the result of a function and the fields of a struct always have written types.
+
+**One-line exits:** `return x if ready`, `break if done` and `continue if x < 0` are short for an `if` with that statement as its whole `Block`, and have the same tree. The condition comes first when the program runs: `return xs[0] if xs.len() > 0` never fails.
+
+```water
+fn first(xs: [Str]) -> Str:
+  return "" if xs.is_empty()
+  xs[0]
+
+```
+
+* There is no `else` (`G008`). To choose between two values, the choice is the value: `return if c then a else b`.
+* `return if c` returns `()` when `c` is true. An `if` right after `return` starts a value only if the line has a `then` or ends in a `Block`.
+* Only these three statements have the short form.
 
 `_` is allowed as the name in `let` and `for`. The value of a `Block` is its last statement if that statement is an expression, and `()` otherwise.
 
@@ -304,6 +317,9 @@ quote     = 'quote' BLOCK(any)
 * **Text:** The value of a `text` node is a `Str`. Each hole is converted as `str(value)` does it, from left to right. There are no format options; call a function for that. Test names, `#import` and patterns take strings without holes.
 * **Short functions:** `xs.map(x => x.name)`, `xs.fold(0, (sum, x) => sum + x)`, `run(() => tick(clock))`. The parameter types come from the function type that is expected there, and it is an error if there is none. The result type comes from there too, or from the body where a generic function leaves it open; such a body cannot use `?`. Everything else is as for `fn` literals, including what they may capture. A body with statements needs the `fn` form.
 * **In-place mutation `[choice]`:** `&` marks an argument that the call changes: `parse_line(&cfg, line)`. For mutating methods (`self: inout Self`), `!` stands between the name and the arguments: `items.push!(3)`, `reader.next!(buffer)?`. It is an error for other methods. The receiver is a variable or a part of one, or a temporary value, so that `builder().row!().cell!("a")` works. The old form `&items.push(3)` is an error (`G014`), and `water fmt` rewrites it.
+* **One change at a time:** If one part of an expression changes a variable, no other part may use it (`E106`), so the order of the parts never matters: `x.next!() + x.n` and `f(&x, &x)` are errors. A call that changes a variable runs after its arguments, which allows two more forms:
+  * The arguments may read the variable: `out.put!(out.len())`. What they give must be finished, that is, no part of the variable any more. A number, a new string or a copy is; `out.put!(out.name)` and `xs.push!(xs[0])` are errors, and so is a function that uses the variable.
+  * One argument may change it, if no other argument mentions it: `out.line!(out.next!())`. The call must then change the variable itself or a field of it, not an element.
 * **A block as the last argument:** A call that ends in `:` and a `Block` passes the block as a function without parameters. It goes to the last parameter that is not a capability, and captures variables like any function literal:
 ```water
 column(gap: 8):

@@ -495,8 +495,14 @@ class P:
                     nm = self.sub(self.take().kids[0], P.name)
                 e = S("else", nm, self.body())
             r = S(w, *d, e)
-        elif w == "return": self.p += 1; r = S(w, self.expr() if self.peek() else None)
-        elif w in ("break", "continue"): self.p += 1; r = S(w)
+        elif w in ("return", "break", "continue"):
+            self.p += 1; n = self.n
+            value = w == "return" and self.peek() and not (self.is_("if") and n[-1].kind != "block" and not any(x.kind == "id" and x.text == "then" for x in n))
+            r = S(w, self.expr() if value else None) if w == "return" else S(w)
+            if self.eat("if"):
+                c = self.expr()
+                if self.is_("else"): self.fail("G008")
+                r = S("if", c, S("do", r), None)
         elif w == "while": self.p += 1; r = S(w, self.header(), self.body())
         elif w == "for":
             self.p += 1; nm = self.name()

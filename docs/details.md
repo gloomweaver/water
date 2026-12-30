@@ -106,7 +106,7 @@ bundles and auto-threading, tasks with
 - Storing a variable copies its value, unless the variable is never used again.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   the first type of the union is the value. `other` is computed in any case.
-- One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
+- One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error. `f(&x, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.
 - `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
   `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`

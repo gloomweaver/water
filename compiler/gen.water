@@ -900,9 +900,9 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     l: ast.ListOf -> list(&g, p, l.items, w, e.pos)
     u: ast.Un -> unary(&g, p, u, w, e.pos)
     b: ast.Bin:
-      exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])])?
+      exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
       let v = binary(&g, p, b, w, e.pos)?
-      g.fs[g.top].multi.pop!()
+      g.leave_call!()
       v
     c: ast.Call -> call(&g, p, c, c.changes, w, e.pos)
     ast.Inst -> fail("E100", e.pos, "type arguments need a call after them")
@@ -917,14 +917,14 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
 
 # The parts of a text, each as `str` shows it.
 fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> V | Error:
-  exclusive(&g, parts.map(walk.of))?
+  exclusive(&g, parts.map(walk.of), [])?
   var vs = []
   for x in parts:
     let v = expr(&g, p, x, ANY)?
     if v.t == NEVER:
       return v
     vs.push!(v)
-  g.fs[g.top].multi.pop!()
+  g.leave_call!()
   g.show_begin!()
   for v in vs:
     g.show!(v.t, v.r, false)
@@ -983,7 +983,7 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
           return array(&g, p, m, xs, pos)
   # In a union with several lists, the first element decides.
   var et = if lists.len() == 1 or lists.len() > 1 and xs.is_empty() then lists[0] else -1
-  exclusive(&g, xs.map(walk.of))?
+  exclusive(&g, xs.map(walk.of), [])?
   var vs = []
   for x in xs:
     var v = unit()
@@ -1008,7 +1008,7 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
   g.o!("call $rt_list_new(l " + l + ", l " + str(xs.len()) + ", l " + str(size) + ")")
   let q = g.l!("loadl " + l)
   let reg = place_all(&g, vs, et, q, size)
-  g.fs[g.top].multi.pop!()
+  g.leave_call!()
   let v = g.val(t, l, reg)
   g.temp!(v)
 
@@ -1041,7 +1041,7 @@ fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> V | Error:
   if xs.len() != n:
     let name = g.ts.show(t)
     return fail("E100", pos, "`{name}` needs " + str(n) + " value(s), found " + str(xs.len()) + "; `{name}.new(x)` repeats one")
-  exclusive(&g, xs.map(walk.of))?
+  exclusive(&g, xs.map(walk.of), [])?
   var vs = []
   for x in xs:
     let v = expr_ty(&g, p, x, e)?
@@ -1049,7 +1049,7 @@ fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> V | Error:
   let s = g.slot_for!(t)
   let size = g.ts.size(e)
   let reg = place_all(&g, vs, e, s, size)
-  g.fs[g.top].multi.pop!()
+  g.leave_call!()
   let v = g.val(t, s, reg)
   g.temp!(v)
 
@@ -2940,9 +2940,8 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
     _ -> ()
   if mode == ast.INOUT:
     return fail("E104", a.pos, "this parameter is `inout`; mark the argument with `&`")
-  if want >= 0:
-    return expr_ty(&g, p, a, want)
-  expr(&g, p, a, ANY)
+  let v = if want >= 0 then expr_ty(&g, p, a, want)? else expr(&g, p, a, ANY)?
+  finished(&g, v, a)
 fn place_for_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   let n = walk.root(e) else:
     return fail("E104", e.pos, "`&` needs a variable, field or element")
@@ -2953,10 +2952,13 @@ fn place_for_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
     return fail("E104", e.pos, "an element of an `SoA` has no single place in memory; pass one of its fields")
   l
 
-# Rejects `f(&x, x)` and `f(x, g(&x))`: when one part of an expression changes a variable, the other parts cannot use it, so their
-# order never matters. The caller pops `multi` afterwards.
-fn exclusive(g: inout Gen, parts: [[Use]]) -> () | Error:
+# Rejects expressions where one part changes a variable that another part uses, so that their order never matters. A call that
+# changes a variable itself runs after its arguments, so these may read the variable. Or one of them may change it, if that is
+# the only one to mention it. `late` has the variable that each part gives to the call for changing, and whether its place is
+# fixed. The caller uses `leave_call` afterwards.
+fn exclusive(g: inout Gen, parts: [[Use]], late: [Late]) -> () | Error:
   var multi = []
+  var busy = []
   if parts.len() > 1:
     var seen = Map<Str, Int>()
     for i in 0..parts.len():
@@ -2970,11 +2972,65 @@ fn exclusive(g: inout Gen, parts: [[Use]]) -> () | Error:
     if not multi.is_empty():
       for i in 0..parts.len():
         for u in parts[i]:
-          if u.change and multi.contains(u.key()) and is_local(&g, u.name)?:
-            let at = other_use(parts, i, u.name)
-            return fail("E106", at, "`" + u.name.s + "` is being changed by this expression, so it cannot be used in it again")
+          let k = u.key()
+          if u.change and multi.contains(k) and not busy.contains(k) and is_local(&g, u.name)?:
+            if not in_order(parts, late, k):
+              let at = other_use(parts, i, u.name)
+              return fail("E106", at, "`" + u.name.s + "` is being changed by this expression, so it cannot be used in it again")
+            busy.push!(k)
   g.fs[g.top].multi.push!(multi)
+  g.fs[g.top].busy.push!(busy)
   ()
+struct Late:
+  part: Int
+  key: Str
+  fixed: Bool
+# Whether only the call itself changes the variable `k`, or it and one argument that no other one can disturb
+fn in_order(parts: [[Use]], late: [Late], k: Str) -> Bool:
+  let own = late.filter(l => l.key == k)
+  if own.len() != 1:
+    return false
+  var reads = 0
+  var changes = 0
+  for i in 0..parts.len():
+    let us = parts[i].filter(u => u.key() == k)
+    let n = us.fold(0, (n, u) => n + Int(u.change))
+    if i == own[0].part:
+      if n > 1:
+        return false
+    else if n > 0:
+      changes += 1
+    else if not us.is_empty():
+      reads += 1
+  changes == 0 or changes == 1 and reads == 0 and own[0].fixed
+fn late_of(args: [ast.Arg], from: Int) -> [Late]:
+  var out = []
+  for i in 0..args.len():
+    let u = args[i].value.kind
+    if u is ast.Un and u.op == "&":
+      for l in late(u.of[0], from + i):
+        out.push!(l)
+  out
+fn late(place: Expr, part: Int) -> [Late]:
+  let n = walk.root(place) else:
+    return []
+  [Late(part: part, key: prog.marked(n.s, n.mark), fixed: walk.is_fixed(place))]
+# An argument that read a variable which the call changes must not be a part of it any more.
+fn finished(g: inout Gen, v: sink V, a: Expr) -> V | Error:
+  let n = g.fs[g.top].busy.len()
+  if n == 0 or g.fs[g.top].busy[n - 1].is_empty():
+    return v
+  let busy = g.fs[g.top].busy[n - 1]
+  for u in walk.of(a):
+    if busy.contains(u.key()):
+      if g.ts.kind(v.t) == FN or g.ts.heap(v.t) and v.shared != emit.OWN:
+        return fail("E106", u.name.pos, "this argument is still a part of `{u.name.s}`, which the call changes; put it into a variable first")
+      if not g.ts.heap(v.t) and g.ts.agg(v.t):
+        let s = g.slot_for!(v.t)
+        g.store!(v.t, v.r, s)
+        return g.val(v.t, s, 0)
+      return v
+  v
 fn other_use(parts: [[Use]], but: Int, n: Name) -> Pos:
   for i in 0..parts.len():
     if i != but:
@@ -3081,7 +3137,7 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
         v = call_function(&g, p, f, args, mem, amp, pos)?
       else:
         no_amp(amp, pos)?
-        exclusive(&g, uses_of(args))?
+        exclusive(&g, uses_of(args), late_of(args, 0))?
         v = global(&g, p, module, n, types, args, w, mem, pos)?
     m: ast.Member:
       let n = m.of[0].kind
@@ -3097,7 +3153,7 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
       v = call_member(&g, p, base, m, types, args, mem, amp, w, pos)?
     _:
       v = call_function(&g, p, f, args, mem, amp, pos)?
-  g.fs[g.top].multi.pop!()
+  g.leave_call!()
   g.call_mark = mark
   v
 
@@ -3105,14 +3161,14 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
   let k = module_of(&g, p, m.of[0])?
   if k >= 0:
     no_amp(amp, pos)?
-    exclusive(&g, uses_of(args))?
+    exclusive(&g, uses_of(args), late_of(args, 0))?
     if not p.mods[k].decls.has(m.name) or k == 0 and g.fs[g.top].env.module != 0 and m.name.starts_with("native_"):
       return fail("E101", base.pos, "no function named `" + m.name + "` in that module")
     return global(&g, p, k, Name(s: m.name, mark: 0, pos: base.pos), types, args, w, mem, pos)
   let t = type_name(&g, p, m.of[0])?
   if t >= 0:
     no_amp(amp, pos)?
-    exclusive(&g, uses_of(args))?
+    exclusive(&g, uses_of(args), late_of(args, 0))?
     return static_call(&g, p, t, m.name, types, args, mem, pos)
   var parts = [walk.of(m.of[0])]
   if amp:
@@ -3121,7 +3177,11 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
       parts[0].push!(Use(name: n, change: true))
   for a in args:
     parts.push!(walk.of(a.value))
-  exclusive(&g, parts)?
+  var changed = late_of(args, 1)
+  if amp:
+    for l in late(m.of[0], 0):
+      changed.push!(l)
+  exclusive(&g, parts, changed)?
   method(&g, p, m, types, args, amp, mem, pos)
 
 # Calls a function value.
@@ -3130,7 +3190,7 @@ fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, am
   var parts = [walk.of(f)]
   for a in args:
     parts.push!(walk.of(a.value))
-  exclusive(&g, parts)?
+  exclusive(&g, parts, late_of(args, 1))?
   g.task_ok = false
   let n = f.kind
   if n is Name:
@@ -3598,7 +3658,8 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
 fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -> () | Error:
   let rows = g.ts.kind(t) == SOA
   let item = g.ts.part(t, 0)
-  let given = expr_ty(&g, p, a, item)?
+  let read = expr_ty(&g, p, a, item)?
+  let given = finished(&g, read, a)?
   # The value may have settled the type.
   let e = g.ts.real(item)
   let l = place_for_change(&g, p, b)?
@@ -3905,7 +3966,7 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
   let b = a.kind
   if b is ast.Bin and is_comparison(b.op):
     op = b.op
-    exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])])?
+    exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
     sides = both(&g, p, b.sides[0], b.sides[1], ANY, false)?
     if g.ts.kind(sides[0].t) == UNION:
       sides[1] = g.conv!(p, sides[1], sides[0].t, a.pos)?
@@ -3913,7 +3974,7 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
       sides[0] = g.conv!(p, sides[0], sides[1].t, a.pos)?
     let c = compare(&g, op, sides[0], sides[1], a.pos)?
     g.jnz!(c.r, ok, bad)
-    g.fs[g.top].multi.pop!()
+    g.leave_call!()
   if op == "":
     let c = expr_ty(&g, p, a, BOOL)?
     g.jnz!(c.r, ok, bad)
