@@ -1,156 +1,164 @@
 # Water
 
-A small systems language: no garbage collector, no lifetimes, native code through [Cranelift](https://cranelift.dev)
-and [QBE](https://c9x.me/compile/).
-The compiler is written in Water and builds itself. The syntax is specified in [docs/syntax.md](docs/syntax.md). This is an early compiler.
+Water is a small programming language that compiles to native programs. It manages memory without a garbage collector and without
+lifetimes to write down, and a function can only touch files or the network if its signature says so.
 
+It is an experiment, and nobody has audited it. The compiler is written in Water and compiles itself, which so far it has survived.
+
+```water
+# Greets the person whose name is in a file.
+error Unnamed:
+  file: Str
+
+fn read_name(path: Str, fs: cap Fs) -> Str | IoError | Unnamed:
+  let name = fs.read(path)?.trim()
+  if name == "":
+    return Unnamed(file: path)
+  name
+
+fn main(io: cap Io, fs: cap Fs):
+  let name = read_name("name.txt", fs) else(err):
+    io.print("no name: {err}")
+    return
+  io.print("Hello, {name}!")
 ```
-./bootstrap.sh
-target/bootstrap/water run examples/config.water app.conf
+
+* `read_name` can read files because it asks for `cap Fs`. It cannot print, because it does not ask for `cap Io`.
+* It returns a `Str`, or one of two errors. `?` passes an error on to the caller.
+* `else(err)` handles whatever went wrong. Its block has to leave the function, so `name` is always a real name after it.
+
+## Try it
+
+You need git, Rust, a C compiler and [QBE](https://c9x.me/compile/). On Ubuntu that is `sudo apt install git cargo build-essential qbe`.
+
+```sh
+git clone https://github.com/gloomweaver/water
+cd water
+./bootstrap.sh --no-test
 ```
 
-`bootstrap.sh` needs git, Rust, a C compiler and `qbe`. The compiler in Rust reads only the first version of the syntax, so the chain has
-five links: Rust builds the version tagged `seed-2`, that one builds `seed-3`, which knows optional types and `error`, `seed-3` builds
-`seed-4`, which infers the types of empty lists, `seed-4` builds the current compiler, and the current one builds itself twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
+The script builds Water from its older versions up to the current one, which took about a minute on the machine below. Then:
 
-**Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
-
-Building programs needs a C compiler and, for QBE, `qbe` on the PATH. Developed on Ubuntu 26.04, arm64.
-Commit 7ada098 also passed all tests on macOS 27.3, arm64.
+```sh
+echo 'fn main(io: cap Io):
+  io.print("Hello, world!")' > hello.water
+target/bootstrap/water run hello.water
+```
 
 | Command | Does |
 | --- | --- |
-| `water build file.water [-o out]` | compile to a native program; `--release` uses QBE and rejects `dbg` |
-| `water run file.water [args...]` | compile and run |
-| `water check file.water` | report errors only |
-| `water test file.water` | run the file's tests, shrinking failures of property tests |
-| `water fmt [--check] file.water...` | format files, or name those that are not formatted |
+| `water run file.water` | compile and run |
+| `water build file.water -o out` | make a program; add `--release` for the real thing |
+| `water check file.water` | only report errors |
+| `water test file.water` | run the tests in the file |
+| `water fmt file.water` | format the file |
 
-`--backend=cranelift` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
-commands. Cranelift is the default except for `build --release`. It builds small programs about five times as fast as QBE, which makes
-faster code for some of them. Without `--workspace` cargo does not build it, and the compiler uses QBE for everything. Both read
-the language in [docs/ir.md](docs/ir.md), and the test suite runs every program with both.
+## What is in it
 
-`--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The
-default is 10 seconds.
+**Optional values and errors.** `T?` is a `T` or `None`. `??` gives a default, and `match` looks at each case.
 
-Options for C libraries go before the file: `water run -lsqlite3 examples/sqlite.water` (also `-L` and `-I`; that example
-needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
+```water
+fn port(text: Str?) -> Int:
+  match (text ?? "80").parse_int():
+    n: Int -> n
+    e: ParseError -> 80
+```
 
-## State
+**Capabilities.** Access to the outside is a value that `main` receives and passes on. A test can hand in a fake.
 
-**Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
-`sink`, lists, strings, `SoA<T>`, `Array<T, N>`, function values, `arena` with escape checks, capabilities with `with` handlers,
-bundles and auto-threading, tasks with
-`cap Scope` and `Chan<T>`, modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
+```water
+fn load(fs: cap Fs) -> Str | IoError:
+  fs.read("settings.txt")
 
-**Partial**
+test "works without a disk":
+  with fs: Fs:
+    fn read(path: Str) -> Str | IoError:
+      "dark mode"
+    fn write(path: Str, data: Str) -> () | IoError:
+      IoError(msg: "read-only")
+  assert(load(fs) == "dark mode")
+```
 
-- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
-  cancels a task, so a scope that is left while a task waits on an open channel never ends.
-  C code reached through `cap Ffi` must be safe to call from several threads.
-- Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
-  sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
-  of the same module that computes.
-- C interop: `#import` reads a header. Functions, constants, enums, structs by value and callbacks work. Global variables,
-  function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not.
-- Every capability call goes through a table of function pointers.
-- Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
-- Library: `cap Fs` reads and writes whole files. `cap Files` has open files and folders. They are separate so that a stand-in
-  for `Fs` in a test stays two functions long. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
-- `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
-  `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
-- `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
-  does its job, and a thread keeps one block of the last arena for the next one.
-- `AtomicInt` is a number that tasks share. There are no other atomic types.
-- `water fmt` also rewrites `&x.f()`, the old form of `x.f!()`. It rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
-  blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
-- `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
-  a text without building or copying anything, but the text must be in memory as a whole. `json.Stream` reads from a file or connection
-  and holds only the current token.
-- `cap Udp`: UDP sockets, without broadcast and multicast.
-- `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
-  or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
-- `cap Process` runs other programs, with `run(command)` or `capture(command, input)`, or with `start`, `send`,
-  `receive` and `stop` for one that runs next to this one. There is no shell in between.
-- `std.bytes`: `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time.
-- `std.path`: parts of paths, walks through folders, and `make_dirs`.
-- `cap Random` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
-- `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
-  start of `std/cli.water`.
+**Values.** Assigning a list or struct gives you your own copy. A function that changes its argument says `inout`, and the call shows `&`.
 
-## Rules the syntax specification does not cover
+```water
+fn add_twice(xs: inout [Int], x: Int):
+  xs.push!(x)
+  xs.push!(x)
 
-- `?` treats the first member of a union as success and returns the others: `Config | IoError`.
-- `?` copies an error out of any arena it leaves. Everything else in an arena must stay there.
-- `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
-- A function value cannot use a capability from the scope around it, because its type would hide that. Only a function
-  literal written directly in `scope.spawn(...)` can, under the rules of section 2.9.
-- Memory outside an arena is freed when the variable or temporary that owns it goes away, or when its value is replaced.
-  Nothing is scanned at run time, and only channels count their handles. A program stopped by a failed assertion or another panic frees nothing.
-- Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
-  new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
-- If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.
-- `Simd<T, N>` holds 128 bits of numbers: `Simd<U8, 16>`, `Simd<I16, 8>`, `Simd<F32, 4>`, `Simd<F64, 2>` and so on; no other N is
-  allowed. `Simd.splat<U8, 16>(x)` repeats a value, and `Simd.load<U8, 16>(list, at: i)` reads from a list, or bytes from a `Str`.
-  `v.store(&list, at: i)` writes. Both stop the program if the list ends too early. `+ - *` work on each lane and wrap around, `/` is for
-  floats, `& | ^` and `not()` for integers; there are no shifts. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
-  `& | ^`, `not()` and `pick(a, b)`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
-  operation is a call into the runtime, which is slow, so use it for correctness only.
-- `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.
-- `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
-  the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
-  list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.
-- `Map<K, V>()` is a hash map with value semantics, like a list. `m.set!(key, value)`, `m.get(key)` (the value or `None`), `m.has(key)`,
-  `m.remove!(key)`, `len`, `keys`, `values` and `clear` do what they say, and `Map<K, V>.from(entries)` builds one from a list.
-  `m[key]` is the value of a key that must exist, so `m[key] += 1` and `m[key].push!(x)` work, and a missing key stops the program.
-  `for e in m` gives entries with `e.key` and `e.value`, in the order they were added until the first `remove`, which moves the
-  last entry into the gap. `==` ignores the order. A key can be anything that `==` compares, except floats, `SoA` and other maps.
-- `xs.sort_by(before)` sorts with a function, `xs.swap!(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
-- A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
-  Smaller integers then keep the lowest bits, as they do for other integers.
-- Storing a variable copies its value, unless the variable is never used again.
-- Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
-  the first type of the union is the value. `other` is computed in any case.
-- One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
-- `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
-- An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
-  `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`
-  node are its parts: a `string` or `braces` each. `examples/html.water` is a macro that checks HTML.
-- Importing a module makes its macros available by their plain names.
-- `comptime` code sees constants, functions and type parameters, but no variables. Functions, capabilities, `SoA` and
-  addresses cannot be its result.
-- A C function takes the `cap Ffi` token first: `c.strlen(ffi, "abc")`. No handler can stand in for `Ffi`.
-- C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
-  `&` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
-- A C struct is a Water struct with the same field names: `c.point(x: 1, y: 2)`. `&p` passes its address. If its tag is also
-  the name of a function, it is called `struct_name`.
-- A Water function can be passed where C wants a function pointer. Pointers arrive as `CPtr`, integers of up to 32 bits may be
-  `Int`, and it may take `ffi: cap Ffi` first. A function that captures something can only be called until the C function that
-  got it returns, on the same thread; a later call stops the program. A function literal written directly in the call may use
-  capabilities from outside. A panic in a callback ends the program.
-- `ffi.load<T>(p)` and `ffi.store(p, value)` read and write C memory, and `p.add(bytes)` moves a pointer. `T` is a number,
-  `Bool`, `CPtr` or a struct of these. Only null is checked.
-- C integers of up to 32 bits come back as `Int`. An argument that does not fit its parameter stops the program.
+fn numbers() -> [Int]:
+  var xs = []
+  add_twice(&xs, 7)
+  xs
+```
 
-## Layout
+**Arenas.** Everything made inside is freed at once at the end. The compiler checks that nothing escapes.
 
-`compiler/` is the compiler in Water. `src/` is the compiler in Rust as it was at `seed-2`. It starts the bootstrap from there, and
-cannot read what `compiler/`, `std/` and the tests look like now; only `src/ir.rs` is still in use, by the Cranelift backend. The modules have the same names, except that `compiler/` splits `gen.rs` into `prog` (declarations), `types`, `walk` (which
-variables code uses), `emit` (memory and IR), `gen` (expressions and calls) and `tasks` (what tasks may use), and that `embed.water`
-writes the library and the runtime into the compiler.
-`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
-`src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
-`runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
+```water
+fn longest(text: Str) -> Int:
+  arena scratch:
+    let lines = text.split("\n", in: scratch)
+    lines.fold(0, (best, line) => max(best, line.len()))
+```
 
-## Tests
+**Tasks.** They belong to a scope, and the scope waits for all of them.
 
-`cargo test` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
-`tests/run` (programs and their output). The programs also run with
-AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
-of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.
+```water
+fn both(io: cap Io):
+  with scope: Scope = Scope.default()
+  scope.spawn(() => io.print("one"))
+  scope.spawn(() => io.print("two"))
+```
 
-## Benchmarks
+**Macros.** They are written in Water and work on code as a tree.
 
-`cargo build --release --workspace && python3 bench/run.py` measures build times, sizes, memory, and four programs against the same work in C.
-Run it again after a change to a backend, on the same idle machine, and compare.
+```water
+macro twice(body):
+  quote:
+    $body
+    $body
+
+fn cheer(io: cap Io):
+  twice:
+    io.print("hip hip hooray")
+```
+
+**C libraries.** Import the header and call it.
+
+```water
+#import "string.h" as c
+
+fn c_length(ffi: cap Ffi) -> Int:
+  Int(c.strlen(ffi, "water"))
+```
+
+There is more in [examples/](examples): a config reader, a web server, checked HTML, and SQLite.
+
+## Numbers
+
+Best of several runs, in a Linux arm64 virtual machine. `python3 bench/run.py` repeats them.
+
+| Program | Water, `--release` | C, `gcc -O2` |
+| --- | --- | --- |
+| `fib`: many small calls | 0.64 s | 0.22 s |
+| `sieve`: loops over a list, every index checked | 0.57 s | 0.31 s |
+| `nbody`: floating point | 0.29 s | 0.19 s |
+| `words`: a million small strings, sorted | 0.51 s, 124 MiB | 0.20 s, 47 MiB |
+
+So C is still 1.5 to 3 times as fast. Compiling is quick: hello world takes 12 ms and makes a program of 156 KiB, and the
+compiler, about 12,000 lines of Water, compiles itself in 0.26 s without `--release`.
+
+## What works, and what does not
+
+* **Tested:** Linux on arm64, where the whole bootstrap and all tests pass. An earlier version also passed its tests on macOS, arm64.
+* **Untested:** x86-64. The code for it exists, but nobody has run it.
+* **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
+  and command lines.
+* **Limits:** There is no TLS, no HTTP/2, no package manager and no editor support, and the syntax can change. Every task is a whole thread, and integers wrap around when they overflow.
+* **Be careful:** building a program runs its macros with your rights. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
+
+## More
+
+* [docs/syntax.md](docs/syntax.md): the language, in full
+* [docs/details.md](docs/details.md): everything the list above is too short for: library, limits, options, layout of the source, tests
+* [docs/ir.md](docs/ir.md): what the compiler hands to its backends

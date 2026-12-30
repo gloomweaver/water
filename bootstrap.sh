@@ -1,6 +1,6 @@
 #!/bin/sh
 # Builds the Water compiler with itself, in steps, and tests the result:
-#   seed-2   the last version whose source the compiler in Rust can read, tagged in git. Rust builds the compiler in src/,
+#   seed-2   the last version whose source the compiler in Rust can read, as a commit in git. Rust builds the compiler in src/,
 #            and that one builds the seed's compiler/.
 #   seed-3   the last version whose source seed-2 can read. It knows optional types, `error`, `??`, `is` and `let ... else`.
 #   seed-4   the last version whose source seed-3 can read. It finds out by itself what `[]` and `Map()` hold.
@@ -17,17 +17,17 @@ cargo build --quiet --release --workspace
 cp target/release/water-cranelift "$out/"
 export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
-# Builds the compiler of a tag with the one before it, or with the one in Rust.
-seed() { # tag, compiler or nothing
+# Builds the compiler of a commit with the one before it, or with the one in Rust.
+seed() { # name, commit, compiler or nothing
   if [ ! -x "$out/$1" ]; then
     echo "$1"
     from="$out/from"
     rm -rf "$from"
     mkdir "$from"
-    git archive "$1" | tar -xf - -C "$from"
+    git archive "$2" | tar -xf - -C "$from"
     (
-      if [ -n "$2" ]; then
-        by="$PWD/$2"
+      if [ -n "$3" ]; then
+        by="$PWD/$3"
         cd "$from"
       else
         cd "$from"
@@ -41,9 +41,9 @@ seed() { # tag, compiler or nothing
     rm -rf "$from"
   fi
 }
-seed seed-2 ""
-seed seed-3 "$out/seed-2"
-seed seed-4 "$out/seed-3"
+seed seed-2 a255df046fa3d97bb5a9af799bf1529659760ae9 ""
+seed seed-3 e3aed9b1297513f26ce35afff3ca7fcbce6b7447 "$out/seed-2"
+seed seed-4 0dba8b38a506eb4f683fb2b14327b4e5186c7259 "$out/seed-3"
 seed="$out/seed-4"
 
 build() { # number, compiler
