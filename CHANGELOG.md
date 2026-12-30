@@ -17,7 +17,12 @@ fixes things.
   The compiler rejects what it can see, and the program checks the rest before each operation. Links cannot lead out of a limited `Fs`.
 * `project.water`: the name and main file of a project, what the program may do, its libraries and macros, and what each of them may do. A library
   that asks for more is an error, whatever the program has. `water init` makes one. See [docs/permissions.md](docs/permissions.md).
-* `water build`, `run`, `check`, `test` and `ir` need no file name in a project. `water config` prints what the project and the environment allow.
+* `water test` without a file runs every test of the project. Tests run several at once, each with the same random numbers every time, and one that
+  crashes no longer stops the others.
+* A test can take capabilities: `test "live"(net: cap Net):`. Only `water test --live` runs it.
+* `std.test` has stand-ins for files, network, clock, random numbers, environment and terminal, in memory.
+* In a test, `?` makes the test fail with the error. `assert x == 1` needs no parentheses. `test` is a name like any other inside of functions.
+* `water build`, `run`, `check` and `ir` need no file name in a project. `water config` prints what the project and the environment allow.
 * Macros can ask for `Fs` and `Proc`, if `project.water` allows it. `std.embed` puts files into the program.
 * `Clock.monotonic`, for measuring time.
 

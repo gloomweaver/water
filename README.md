@@ -66,7 +66,7 @@ water run main.water
 | `water run file.water` | compile and run |
 | `water build file.water -o out` | make a program; add `--release` for the real thing |
 | `water check file.water` | only report errors |
-| `water test file.water` | run the tests in the file |
+| `water test file.water` | run the tests in the file, or in the whole project without one |
 | `water fmt file.water` | format the file |
 | `water lint file.water` | report all errors, and what is unused or never runs |
 

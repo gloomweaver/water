@@ -28,7 +28,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg` |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
-| `water test file.water` | run the file's tests, shrinking failures of property tests |
+| `water test file.water` | run the file's tests, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, old names |
 | `water lsp` | answer the questions of an editor, over standard input and output |
@@ -90,6 +90,7 @@ bundles and auto-threading, tasks with
 - `std.embed`: `embed("assets/logo.png")` puts a file into the program, and `embed_dir("assets")` all files of a folder. `project.water` says
   which files they may read.
 - `std.path`: parts of paths, walks through folders, and `make_dirs`.
+- `std.test`: `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv` and `FakeStdio`, which stand in for the capabilities of the system in tests.
 - `cap Rand` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
   start of `std/cli.water`.

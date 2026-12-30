@@ -1,0 +1,460 @@
+# Stand-ins for the capabilities of the system, for tests. They work in memory, and the same way each time.
+#
+#   test "loads the settings":
+#     let fs = MemFs.new()
+#     fs.put("conf/app.txt", "dark mode")
+#     assert load(fs)? == "dark mode"
+#
+# Each is a handle: a copy refers to the same files or connections. So a test can look at them after it has passed them on.
+import std.path
+
+# A value that all copies share. Whoever takes it has to put it back.
+struct Shared<T>:
+  private cell: Chan<T>
+
+  fn take(self) -> T:
+    self.cell.recv().expect("a value")
+  fn put(self, x: sink T):
+    let _ = self.cell.send(x)
+
+fn shared<T>(x: sink T) -> Shared<T>:
+  let c = Chan.new<T>(1)
+  let _ = c.send(x)
+  Shared<T>(cell: c)
+
+# ---- files
+
+struct MemFile:
+  path: Str
+  at: Int
+# A file with its content, or a folder
+struct MemNode:
+  data: Str = ""
+  is_dir: Bool = false
+struct MemFiles:
+  all: Map<Str, MemNode> = Map()
+  open: Map<Int, MemFile> = Map()
+  next: Int = 0
+  denied: [Str] = []
+
+# Files in memory. There are no links, and `modified` is always 0.
+struct MemFs:
+  private state: Shared<MemFiles>
+
+  fn new() -> MemFs:
+    MemFs(state: shared(MemFiles()))
+  # Makes a file, and the folders around it.
+  fn put(self, name: Str, data: Str):
+    var s = self.state.take()
+    let p = path.clean(name)
+    var dir = path.parent(p)
+    while not is_top(dir):
+      s.all.set!(dir, MemNode(is_dir: true))
+      dir = path.parent(dir)
+    s.all.set!(p, MemNode(data: data))
+    self.state.put(s)
+  # What is in a file, or None if there is none
+  fn text(self, name: Str) -> Str?:
+    let s = self.state.take()
+    let x = s.all.get(path.clean(name))
+    self.state.put(s)
+    if x is MemNode and not x.is_dir then x.data else None
+  # From now on, everything with this path fails with `Denied`.
+  fn deny(self, name: Str):
+    var s = self.state.take()
+    s.denied.push!(path.clean(name))
+    self.state.put(s)
+
+fn is_top(dir: Str) -> Bool:
+  dir == "." or dir == "/" or dir == ""
+fn missing(name: Str) -> FsError:
+  FsError.NotFound(msg: "{name}: No such file or directory", path: name)
+fn other(name: Str, why: Str) -> FsError:
+  FsError.Other(msg: "{name}: {why}", path: name)
+
+# The path to work with, if nothing forbids it
+fn allowed(s: MemFiles, name: Str) -> Str | FsError:
+  let p = path.clean(name)
+  return FsError.Denied(msg: "{name}: Permission denied", path: name) if s.denied.contains(p)
+  p
+# The same for a file or folder that is made now. The folder around it has to be there.
+fn makes(s: MemFiles, name: Str) -> Str | FsError:
+  let p = allowed(s, name)?
+  let dir = path.parent(p)
+  return missing(name) if not is_top(dir) and not is_dir(s, dir)
+  p
+fn has(s: MemFiles, p: Str) -> Bool:
+  is_top(p) or s.all.has(p)
+fn is_dir(s: MemFiles, p: Str) -> Bool:
+  is_top(p) or s.all.has(p) and s.all[p].is_dir
+
+fn read_all(s: MemFiles, name: Str) -> Str | FsError:
+  let p = allowed(s, name)?
+  return other(name, "Is a directory") if is_dir(s, p)
+  let x = s.all.get(p) else:
+    return missing(name)
+  x.data
+fn write_all(s: inout MemFiles, name: Str, data: Str) -> () | FsError:
+  let p = makes(s, name)?
+  return other(name, "Is a directory") if is_dir(s, p)
+  s.all.set!(p, MemNode(data: data))
+fn opened(s: inout MemFiles, name: Str, at: Int) -> File:
+  let n = s.next
+  s.next += 1
+  s.open.set!(n, MemFile(path: path.clean(name), at: at))
+  File.fake(n, name)
+fn part(s: inout MemFiles, f: File, max: Int) -> Str | FsError:
+  let h = s.open.get(f.number()) else:
+    return other(f.path, "the file is closed")
+  let data = (s.all.get(h.path) ?? MemNode()).data
+  let from = min(h.at, data.len())
+  let to = min(from + max, data.len())
+  s.open.set!(f.number(), MemFile(path: h.path, at: to))
+  data[from..to]
+fn add_part(s: inout MemFiles, f: File, more: Str) -> () | FsError:
+  let h = s.open.get(f.number()) else:
+    return other(f.path, "the file is closed")
+  let data = (s.all.get(h.path) ?? MemNode()).data
+  let from = min(h.at, data.len())
+  s.all.set!(h.path, MemNode(data: data[0..from] + more + data[min(from + more.len(), data.len())..data.len()]))
+  s.open.set!(f.number(), MemFile(path: h.path, at: from + more.len()))
+fn names_in(s: MemFiles, name: Str) -> [Str] | FsError:
+  let p = allowed(s, name)?
+  return missing(name) if not has(s, p)
+  return other(name, "Not a directory") if not is_dir(s, p)
+  let dir = if p == "" then "." else p
+  s.all.keys().filter(k => k != dir and path.parent(k) == dir).map(k => path.name(k)).sort()
+fn about(s: MemFiles, name: Str) -> FileInfo | FsError:
+  let p = allowed(s, name)?
+  return missing(name) if not has(s, p)
+  let x = if is_top(p) then MemNode(is_dir: true) else s.all[p]
+  FileInfo(size: x.data.len(), is_dir: x.is_dir, modified: 0)
+fn drop(s: inout MemFiles, name: Str) -> () | FsError:
+  let p = allowed(s, name)?
+  return missing(name) if not has(s, p)
+  return FsError.Exists(msg: "{name}: Directory not empty", path: name) if is_dir(s, p) and not names_in(s, name)?.is_empty()
+  s.all.remove!(p)
+  ()
+fn move(s: inout MemFiles, from: Str, to: Str) -> () | FsError:
+  let a = allowed(s, from)?
+  let b = makes(s, to)?
+  return missing(from) if not has(s, a)
+  return other(to, "Is a directory") if is_dir(s, b)
+  for k in s.all.keys():
+    if k == a or k.starts_with(a + "/"):
+      let x = s.all[k]
+      s.all.set!(b + k[a.len()..k.len()], x)
+      s.all.remove!(k)
+  ()
+
+impl Fs for MemFs:
+  fn read(self, name: Str) -> Str | FsError:
+    let s = self.state.take()
+    let r = read_all(s, name)
+    self.state.put(s)
+    r
+  fn write(self, name: Str, data: Str) -> () | FsError:
+    var s = self.state.take()
+    let r = write_all(&s, name, data)
+    self.state.put(s)
+    r
+  fn open(self, name: Str) -> File | FsError:
+    var s = self.state.take()
+    let x = read_all(s, name)
+    let r = if x is FsError then x else opened(&s, name, 0)
+    self.state.put(s)
+    r
+  fn create(self, name: Str) -> File | FsError:
+    var s = self.state.take()
+    let x = write_all(&s, name, "")
+    let r = if x is FsError then x else opened(&s, name, 0)
+    self.state.put(s)
+    r
+  fn append(self, name: Str) -> File | FsError:
+    var s = self.state.take()
+    let data = (s.all.get(path.clean(name)) ?? MemNode()).data
+    let x = write_all(&s, name, data)
+    let r = if x is FsError then x else opened(&s, name, data.len())
+    self.state.put(s)
+    r
+  fn read_part(self, f: File, max: Int) -> Str | FsError:
+    var s = self.state.take()
+    let r = part(&s, f, max)
+    self.state.put(s)
+    r
+  fn write_part(self, f: File, data: Str) -> () | FsError:
+    var s = self.state.take()
+    let r = add_part(&s, f, data)
+    self.state.put(s)
+    r
+  fn close(self, f: File):
+    var s = self.state.take()
+    s.open.remove!(f.number())
+    self.state.put(s)
+  fn list(self, name: Str) -> [Str] | FsError:
+    let s = self.state.take()
+    let r = names_in(s, name)
+    self.state.put(s)
+    r
+  fn info(self, name: Str) -> FileInfo | FsError:
+    let s = self.state.take()
+    let r = about(s, name)
+    self.state.put(s)
+    r
+  fn make_dir(self, name: Str) -> () | FsError:
+    var s = self.state.take()
+    let r = make(&s, name)
+    self.state.put(s)
+    r
+  fn remove(self, name: Str) -> () | FsError:
+    var s = self.state.take()
+    let r = drop(&s, name)
+    self.state.put(s)
+    r
+  fn rename(self, from: Str, to: Str) -> () | FsError:
+    var s = self.state.take()
+    let r = move(&s, from, to)
+    self.state.put(s)
+    r
+fn make(s: inout MemFiles, name: Str) -> () | FsError:
+  let p = makes(s, name)?
+  return FsError.Exists(msg: "{name}: File exists", path: name) if has(s, p)
+  s.all.set!(p, MemNode(is_dir: true))
+
+# ---- the network
+
+struct Talk:
+  address: Str
+  # What the program can still read
+  waiting: Str
+  # What it has written
+  sent: Str = ""
+  open: Bool = true
+struct Wire:
+  replies: Map<Str, Str> = Map()
+  # Everything that was said, on connections that the program made and those that `visit` made
+  talks: [Talk] = []
+  # Connections that wait at a port, as places in `talks`
+  visits: Map<Int, [Int]> = Map()
+  ports: [Int] = []
+  packets: [Packet] = []
+
+# A network without machines. `on` says who is there.
+struct FakeNet:
+  private state: Shared<Wire>
+
+  fn new() -> FakeNet:
+    FakeNet(state: shared(Wire()))
+  # Something listens at `address`, such as `example.com:80`, and gives this answer to each connection. A UDP message to it gets the
+  # answer back as a message.
+  fn on(self, address: Str, reply: Str):
+    var s = self.state.take()
+    s.replies.set!(address, reply)
+    self.state.put(s)
+  # Somebody connects to a port of the program and sends this.
+  fn visit(self, port: Int, data: Str):
+    var s = self.state.take()
+    var all = s.visits.get(port) ?? []
+    all.push!(s.talks.len())
+    s.visits.set!(port, all)
+    s.talks.push!(Talk(address: "visitor:{port}", waiting: data))
+    self.state.put(s)
+  # What the program has written to `address`, one text for each connection or message. `visitor:80` is for those of `visit(80, ...)`.
+  fn sent(self, address: Str) -> [Str]:
+    let s = self.state.take()
+    let all = s.talks.filter(t => t.address == address).map(t => t.sent)
+    self.state.put(s)
+    all
+
+fn closed(addr: Str) -> NetError:
+  NetError.Closed(msg: "{addr}: the connection is closed", addr: addr)
+fn dial(s: inout Wire, host: Str, port: Int) -> Conn | NetError:
+  let address = "{host}:{port}"
+  let reply = s.replies.get(address) else:
+    return NetError.Refused(msg: "{address}: Connection refused", addr: address)
+  s.talks.push!(Talk(address: address, waiting: reply))
+  Conn.fake(s.talks.len() - 1, address)
+fn hear(s: inout Wire, c: Conn, max: Int) -> Str | NetError:
+  let k = c.number()
+  return closed(c.peer) if not s.talks[k].open
+  let all = s.talks[k].waiting
+  let n = min(max, all.len())
+  s.talks[k].waiting = all[n..all.len()]
+  all[0..n]
+fn say(s: inout Wire, c: Conn, data: Str) -> () | NetError:
+  let k = c.number()
+  return closed(c.peer) if not s.talks[k].open
+  s.talks[k].sent += data
+  ()
+fn welcome(s: inout Wire, port: Int) -> Conn?:
+  let all = s.visits.get(port) ?? []
+  return None if all.is_empty() or not s.ports.contains(port)
+  let k = all[0]
+  s.visits.set!(port, all[1..all.len()])
+  Conn.fake(k, s.talks[k].address)
+fn hang_up(s: inout Wire, k: Int):
+  s.talks[k].open = false
+
+impl Net for FakeNet:
+  fn connect(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+    var s = self.state.take()
+    let r = dial(&s, host, port)
+    self.state.put(s)
+    r
+  fn listen(self, host: Str, port: Int) -> Listener | NetError:
+    var s = self.state.take()
+    let p = if port == 0 then 40000 + s.ports.len() else port
+    s.ports.push!(p)
+    self.state.put(s)
+    Listener.fake(p, p)
+  # The next visitor. None when all have come, so that a server ends.
+  fn accept(self, l: Listener, timeout: Int) -> Conn? | NetError:
+    var s = self.state.take()
+    let r = welcome(&s, l.port)
+    self.state.put(s)
+    r
+  fn read(self, c: Conn, max: Int) -> Str | NetError:
+    var s = self.state.take()
+    let r = hear(&s, c, max)
+    self.state.put(s)
+    r
+  fn write(self, c: Conn, data: Str) -> () | NetError:
+    var s = self.state.take()
+    let r = say(&s, c, data)
+    self.state.put(s)
+    r
+  fn finish(self, c: Conn):
+    ()
+  fn close(self, c: Conn):
+    var s = self.state.take()
+    hang_up(&s, c.number())
+    self.state.put(s)
+  fn stop(self, l: Listener):
+    var s = self.state.take()
+    s.ports = s.ports.filter(p => p != l.port)
+    self.state.put(s)
+  fn open_udp(self, host: Str, port: Int) -> UdpSocket | NetError:
+    UdpSocket.fake(port, port)
+  fn send_to(self, u: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError:
+    var s = self.state.take()
+    let address = "{host}:{port}"
+    s.talks.push!(Talk(address: address, waiting: "", sent: data))
+    let reply = s.replies.get(address)
+    if reply is Str:
+      s.packets.push!(Packet(host: host, port: port, data: reply))
+    self.state.put(s)
+  # None if no message waits. It does not wait for one.
+  fn receive(self, u: UdpSocket, timeout: Int) -> Packet? | NetError:
+    var s = self.state.take()
+    let p = s.packets.get(0)
+    if not s.packets.is_empty():
+      s.packets = s.packets[1..s.packets.len()]
+    self.state.put(s)
+    p
+  fn close_udp(self, u: UdpSocket):
+    ()
+
+# ---- the rest
+
+# A clock that only moves when somebody sleeps or calls `advance`
+struct FakeClock:
+  private ns: AtomicInt
+
+  # `at` is in nanoseconds since 1970.
+  fn new(at: Int) -> FakeClock:
+    FakeClock(ns: AtomicInt.new(at))
+  fn advance(self, ns: Int):
+    let _ = self.ns.add(ns)
+impl Clock for FakeClock:
+  fn now(self) -> Int:
+    self.ns.load()
+  fn monotonic(self) -> Int:
+    self.ns.load()
+  fn sleep(self, ns: Int):
+    self.advance(ns)
+
+# Numbers that look random, and are the same for the same `seed`
+struct FakeRand:
+  private state: AtomicInt
+
+  fn new(seed: Int) -> FakeRand:
+    FakeRand(state: AtomicInt.new(seed))
+impl Rand for FakeRand:
+  fn bits(self) -> U64:
+    var z = U64(self.state.add(-7046029254386353131)) + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+
+# Arguments and variables
+struct FakeEnv:
+  private vars: Shared<Map<Str, Str>>
+  private words: [Str]
+
+  fn new(args: [Str]) -> FakeEnv:
+    FakeEnv(vars: shared(Map<Str, Str>()), words: args)
+  fn set(self, name: Str, value: Str):
+    var s = self.vars.take()
+    s.set!(name, value)
+    self.vars.put(s)
+impl Env for FakeEnv:
+  fn args(self) -> [Str]:
+    self.words
+  fn program(self) -> Str?:
+    "/test/program"
+  fn platform(self) -> Str:
+    "test-machine"
+  fn get(self, name: Str) -> Str | EnvError:
+    let s = self.vars.take()
+    let x = s.get(name)
+    self.vars.put(s)
+    if x is Str then x else EnvError.Missing(msg: "{name} is not set", name: name)
+
+struct Screen:
+  input: Str
+  out: Str = ""
+  err: Str = ""
+# A terminal: `input` is what somebody types, and `out` and `err` give what was printed.
+struct FakeStdio:
+  private state: Shared<Screen>
+
+  fn new(input: Str) -> FakeStdio:
+    FakeStdio(state: shared(Screen(input: input)))
+  fn out(self) -> Str:
+    let s = self.state.take()
+    let x = s.out
+    self.state.put(s)
+    x
+  fn err(self) -> Str:
+    let s = self.state.take()
+    let x = s.err
+    self.state.put(s)
+    x
+fn typed(s: inout Screen, max: Int) -> Str:
+  let all = s.input
+  let n = min(max, all.len())
+  s.input = all[n..all.len()]
+  all[0..n]
+impl Stdio for FakeStdio:
+  fn print(self, text: Str):
+    let _ = self.write(text + "\n")
+  fn eprint(self, text: Str):
+    var s = self.state.take()
+    s.err += text + "\n"
+    self.state.put(s)
+  fn write(self, data: Str) -> () | IoError:
+    var s = self.state.take()
+    s.out += data
+    self.state.put(s)
+  fn read_line(self) -> Str?:
+    var s = self.state.take()
+    let end = s.input.find("\n")
+    let line = typed(&s, if end is Int then end + 1 else s.input.len())
+    self.state.put(s)
+    return None if line == ""
+    if line.ends_with("\n") then line[0..line.len() - 1] else line
+  fn read(self, max: Int) -> Str | IoError:
+    var s = self.state.take()
+    let x = typed(&s, max)
+    self.state.put(s)
+    x

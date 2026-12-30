@@ -1,0 +1,101 @@
+# The stand-ins of `std.test`, and what they promise
+import std.test
+import std.path
+
+fn load(name: Str, fs: cap Fs.limit(read: "conf/**")) -> Str | FsError:
+  fs.read("conf/" + name)
+fn copy(from: Str, to: Str, fs: cap Fs) -> Int | FsError:
+  let a = fs.open(from)?
+  let b = fs.create(to)?
+  var n = 0
+  while true:
+    let part = fs.read_part(a, 3)?
+    break if part == ""
+    fs.write_part(b, part)?
+    n += 1
+  fs.close(a)
+  fs.close(b)
+  n
+fn wait(clock: cap Clock) -> Int:
+  let from = clock.monotonic()
+  clock.sleep(5_000)
+  clock.monotonic() - from
+fn greet(io: cap Stdio):
+  io.print("name?")
+  io.print("hello {io.read_line() ?? "nobody"}")
+fn ask(net: cap Net) -> Str | NetError:
+  let c = net.connect("example.com", 80, 0)?
+  net.write(c, "hi")?
+  let r = net.read(c, 100)?
+  net.close(c)
+  r
+
+test "files":
+  let fs = test.MemFs.new()
+  fs.put("conf/app.txt", "dark mode")
+  assert load("app.txt", fs)? == "dark mode"
+  assert load("other.txt", fs) is FsError.NotFound
+  assert load("../secret", fs) is FsError.Denied
+  assert copy("conf/app.txt", "conf/b", fs)? == 3
+  assert fs.text("conf/b") == "dark mode"
+  assert fs.list("conf")? == ["app.txt", "b"]
+  assert fs.list(".")? == ["conf"]
+  assert fs.write("no/x", "") is FsError.NotFound
+  fs.make_dir("no")?
+  assert fs.make_dir("no") is FsError.Exists
+  fs.write("no/x", "1")?
+  assert fs.remove("no") is FsError.Exists
+  fs.rename("no", "yes")?
+  assert path.walk(".", fs)? == ["./conf/app.txt", "./conf/b", "./yes/x"]
+  assert fs.info("yes")?.is_dir and fs.info("yes/x")?.size == 1
+  let log = fs.append("yes/x")?
+  fs.write_part(log, "23")?
+  assert fs.read("yes/x")? == "123"
+  fs.deny("yes/x")
+  assert fs.read("yes/x") is FsError.Denied
+  assert fs.text("none") is None
+  fs.close(log)
+  assert fs.read_part(log, 1) is FsError.Other
+test "the network":
+  let net = test.FakeNet.new()
+  assert ask(net) is NetError.Refused
+  net.on("example.com:80", reply: "hello")
+  assert ask(net)? == "hello"
+  assert net.sent("example.com:80") == ["hi"]
+test "a server":
+  let net = test.FakeNet.new()
+  net.visit(8080, "one")
+  net.visit(8080, "two")
+  let l = net.listen("127.0.0.1", 8080)?
+  while true:
+    let c = net.accept(l, 0) else:
+      break
+    net.write(c, net.read(c, 10)? + "!")?
+  assert net.sent("visitor:8080") == ["one!", "two!"]
+test "messages":
+  let net = test.FakeNet.new()
+  net.on("time:123", reply: "12:00")
+  let s = net.open_udp("0.0.0.0", 0)?
+  net.send_to(s, "time", 123, "?")?
+  assert net.receive(s, 0)?.data == "12:00"
+  assert net.receive(s, 0) is None
+test "time does not pass by itself":
+  let clock = test.FakeClock.new(100)
+  assert wait(clock) == 5_000 and clock.now() == 5_100
+  clock.advance(1)
+  assert clock.now() == 5_101
+test "the same numbers each time":
+  let a = test.FakeRand.new(1)
+  let b = test.FakeRand.new(1)
+  let first = a.bits()
+  assert first == b.bits() and first != a.bits()
+test "arguments and variables":
+  let env = test.FakeEnv.new(["-v"])
+  env.set("HOME", "/home/me")
+  assert env.args() == ["-v"] and env.get("HOME")? == "/home/me"
+  assert env.get("PATH") is EnvError.Missing
+test "a terminal":
+  let io = test.FakeStdio.new("Ada\n")
+  greet(io)
+  greet(io)
+  assert io.out() == "name?\nhello Ada\nname?\nhello nobody\n" and io.err() == ""

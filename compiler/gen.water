@@ -1991,6 +1991,19 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   let kept = g.union!(p, ts)
   let ret = g.fs[g.top].ret
   let rest = g.union!(p, fails)
+  if g.fs[g.top].closed == "a test":
+    # An error makes the test fail.
+    let tag = g.l!("loadl " + v.r)
+    let ok = g.unless!(has_tag(&g, tag, ts))
+    g.show_begin!()
+    g.show_lit!("error: ")
+    let inner = if g.ts.kind(rest) == UNION then v.r else payload(&g, v, rest).r
+    g.show_inner!(rest, inner)
+    let at = g.at!(p, pos)
+    g.o!("call $rt_show_fail(l {at})")
+    g.o!("hlt")
+    g.place!(ok)
+    return kept_part(&g, v, ts, kept)
   return fail("E112", pos, "`?` does not work in " + g.fs[g.top].closed + "; use `match`") if g.fs[g.top].closed != ""
   if not g.fits_in(rest, ret):
     return fail("E100", pos, "`?` can return `" + g.ts.show(rest) + "` here, but the function returns `" + g.ts.show(ret) + "`")
@@ -2012,6 +2025,9 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   g.fs[g.top].cleanups = cleanups
   g.fs[g.top].dead = false
   g.place!(ok)
+  kept_part(&g, v, ts, kept)
+# What is left of a union after `?`
+fn kept_part(g: inout Gen, v: V, ts: [Int], kept: Int) -> V:
   if ts.len() > 1:
     var out = v
     out.t = kept
@@ -4843,6 +4859,14 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
   var fx = g.fx(UNIT, Env(module: module), emit.NO_OUTER)
   fx.closed = "a test"
   g.push_fx!(fx)
+  if is_live(&g, p, t, module)?:
+    # A function, which another one calls with the capabilities
+    let ps = param_types(&g, p, ast.Fun(name: Name(s: "test", mark: 0, pos: t.pos), params: t.params), Env(module: module))?
+    for x in ps:
+      return fail("E120", x.name.pos, "a test with capabilities is not a property test, so it cannot take a `{g.ts.show(x.t)}`") if not g.ts.is_cap(x.t)
+    let sig = fun_body(&g, p, ps, UNIT, t.body, false, sym)?
+    g.finish!(sym + "_live", sig, UNIT)
+    return ()
   var vs = []
   for x in t.params:
     let ty = x.ty else:
@@ -4874,6 +4898,14 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
     g.cleanup!(0, 0)
   g.end_unit!(sym, "")
   ()
+# Whether a test takes capabilities
+fn is_live(g: inout Gen, p: Prog, t: ast.Test, module: Int) -> Bool | Error:
+  for x in t.params:
+    let ty = x.ty
+    if ty is ast.Ty:
+      let a = g.ts.ty_in!(p, ty, Env(module: module), x.name.pos)?
+      return true if g.ts.is_cap(a)
+  false
 fn can_gen(g: Gen, t: Int) -> Bool:
   var seen = []
   g.ts.all_parts(t, &seen, fn(i: types.Info, t: Int) -> Bool:
@@ -4953,7 +4985,8 @@ fn check_impl(g: inout Gen, p: Prog, t: Int, x: prog.Impl, pos: Pos) -> () | Err
   let c = g.ts.ty_in!(p, ast.Ty(kind: ast.CapOf(path: x.of)), env, x.of.pos)?
   return fail("E105", x.of.pos, "a struct implements one capability at a time, and `" + g.ts.show(c) + "` is a bundle") if g.ts.kind(c) != CAP
   let ops = cap_ops(&g, p, c)?
-  let root = g.ts.all[t].module != 0 and g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
+  let own = g.ts.all[t].module == 0 or p.mods[g.ts.all[t].module].name == "std.test"
+  let root = not own and g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
   return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or g.is_id(c, prog.FFI_ID)
   impl_of(&g, p, t, c, ops, pos)?
   ()
@@ -5010,7 +5043,7 @@ fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
   return g.granted[whom] if g.granted.has(whom)
   var out = emit.Granted()
   var grants = p.grants
-  if whom == "app" and not p.deny.is_empty() and not reader.any(grants, x => x.whom == whom):
+  if (whom == "app" or whom == "test") and not p.deny.is_empty() and not reader.any(grants, x => x.whom == whom):
     # Without a list, `main` may use everything that `WATER_DENY` does not take away.
     let all = ["Fs", "Net", "Stdio", "Env", "Proc", "Clock", "Rand", prog.FFI].map(n => ast.Path(pos: Pos(), name: n, mark: prog.SYSTEM))
     grants = [prog.Grant(whom: whom, pos: Pos(), caps: all)]
@@ -5066,7 +5099,7 @@ fn refused(g: inout Gen, p: Prog, whom: Str, t: Int) -> Str | Error:
   let i = g.ts.all[t]
   return "" if i.kind != CAP or i.module != 0 or i.id == "::Scope"
   let have = granted(&g, p, whom)?
-  return "" if whom == "app" and not have.listed
+  return "" if (whom == "app" or whom == "test") and not have.listed
   for d in p.deny:
     return "`WATER_DENY` takes it away" if "::" + d == i.id
   let name = g.ts.show(t)
@@ -5175,23 +5208,32 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
     var held = []
     for i in 0..tests.len():
       let sym = "$test" + str(g.id!())
-      for x in tests[i].params:
-        let ty = x.ty
-        if ty is ast.Ty:
-          let t = g.ts.resolve!(p, ty, Env(module: m))?
-          if g.ts.is_cap(t):
-            for c in g.ts.caps(t):
-              held.push!(c)
       attempt(&g, p, TestCase(module: m, at: i), sym)?
       let d = g.text!(reader.unescape(tests[i].name))
-      let random = if tests[i].params.is_empty() then "0" else "1"
-      table += "l {d}, l {sym}, l {random}, "
+      var kind = if tests[i].params.is_empty() then "0" else "1"
+      let live = is_live(&g, p, tests[i], m)?
+      if live and not g.notes.on:
+        kind = "2"
+        var caps = []
+        for x in param_types(&g, p, ast.Fun(name: Name(s: "test", mark: 0, pos: tests[i].pos), params: tests[i].params), Env(module: m))?:
+          for t in g.ts.caps(x.t):
+            let why = refused(&g, p, "test", t)?
+            return fail("E135", x.name.pos, "this test may not use `{g.ts.show(t)}`; {why}") if why != ""
+            held.push!(t)
+          caps.push!(emit.Pass(t: x.t, r: native_cap(&g, p, x.t, x.name.pos, "test")?))
+        g.begin!()
+        let _ = g.emit_call!(sym + "_live", "", caps, UNIT)
+        g.o!("ret")
+        close_export(&g, "function {sym}()")
+      table += "l {d}, l {sym}, l {kind}, "
     drain(&g, p)?
     if entry == TESTS:
       let n = str(tests.len())
       g.out += "data $tests = align 8 {{ {table}l 0 }}\n"
-      let locked = lock(&g, p, held, "app")?
-      serve(&g, locked, "call $rt_run_tests(l $tests, l {n})")
+      let none = lock_text(&g, p, [], "test")?
+      let some = lock_text(&g, p, held, "test")?
+      let live = if p.live then "1" else "0"
+      serve(&g, "", "call $rt_run_tests(l $tests, l {n}, l {live}, l {none}, l {some})")
       return output(&g, p)
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
   return output(&g, p) if at < 0 and entry == CHECK
@@ -5205,10 +5247,14 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
 fn serve(g: inout Gen, lock: Str, call: Str):
   g.out += "export function w $water_main() {{\n@start\n{lock}\t%r =w {call}\n\tret %r\n}}\n"
 
-# The call that holds a program to these capabilities. `rt_lock` in `runtime/rt.c` says what the text means.
+# The call that holds a program to these capabilities
 fn lock(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
+  let d = lock_text(&g, p, caps, whom)?
+  if d == "0" then "" else "\tcall $rt_lock(l {d})\n"
+# What the system has to allow, as data, or 0 for everything. `rt_lock` in `runtime/rt.c` says what the text means.
+fn lock_text(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
   let building = whom.starts_with("macro ")
-  return "" if building and p.unboxed or not building and p.unlocked
+  return "0" if building and p.unboxed or not building and p.unlocked
   var out = if building then "B\0" else ""
   for t in caps:
     let i = g.ts.all[given_cap(&g, p, t, whom)?]
@@ -5242,8 +5288,7 @@ fn lock(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
             if l.key == "exec":
               out += "x" + r + "\0"
       _ -> ()
-  let d = g.text!(out + "\0")
-  "\tcall $rt_lock(l {d})\n"
+  g.text!(out + "\0")
 
 fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
   let env = Env(module: f.module)

@@ -6,7 +6,7 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 ## Principles
 
 * **No ambient authority:** A function is pure unless its signature has a `cap` parameter.
-* **Unforgeable roots:** Only `main` receives root capabilities. Nothing can make one.
+* **Unforgeable roots:** Only `main` and live tests receive root capabilities. Nothing can make one.
 * **Only narrower:** `limit` takes away. Nothing gives back.
 * **Failures are values:** Every operation that can fail returns `T | SomeError`. A refusal is the error's `Denied` member. It never panics and is never silent.
 * **No hidden cost:** A capability is a plain parameter. A call through it is direct, or goes through one table of functions.
@@ -117,7 +117,7 @@ impl Mailer for SmtpMailer:
 ```
 
 * **`private`** fields can be read, taken apart and set only in the module that declares the struct (`E128`). `[choice]` So other modules need a function such as `new`. `fields_of` is an error there. The code of a macro counts as part of the module that uses the macro. `==` still compares every field, and `str` leaves private ones out: `SmtpMailer(tag: 3, ..)`.
-* **`impl CAP for STRUCT:`** gives the operations of a capability. It has to have all of them, and each takes `self` first. Then a value of the struct can be passed where `cap CAP` is wanted, and can be given to `with`. An implementation stands in the module of the struct. There cannot be one for a root capability.
+* **`impl CAP for STRUCT:`** gives the operations of a capability. It has to have all of them, and each takes `self` first. Then a value of the struct can be passed where `cap CAP` is wanted, and can be given to `with`. An implementation stands in the module of the struct. There cannot be one for a root capability; `std.test` has stand-ins for tests.
 * **A struct that holds a capability is held to the rules of a capability.** It cannot go into a list, a map or a channel, cannot be a `var` or `inout`, and cannot be captured by a function value, except directly in `scope.spawn`. It can be a `let`, a parameter, a field, a member of a union, and a result. A field cannot hold a `Scope`, and gets one capability, not a bundle.
 * **Returning one:** It may only hold capabilities that came in through the parameters, because these are still there after the return. If it holds a handler from a `with` in the function itself, it is an error (`E105`). A result counts as holding every capability that was passed to its call. The same rule applies to the value of a block or an arm.
 * **A struct as a capability** has to last as long as what keeps it. `App(mail: SmtpMailer.new(...))` in a `let` is an error if the mailer would end with the statement; give it a `let` of its own first.
@@ -190,6 +190,16 @@ The compiler holds Water code to its capabilities. The operating system holds th
 * On macOS a sandbox cannot stand in another one. A program that already runs in one stays in that and gets none of its own.
 * **If the system cannot do it, the program does not start** and says so. `water build --no-lockdown` makes a program without one. Linux needs Landlock, which came with 5.13.
 * **Cost:** about 0.1 ms when a program starts (measured on Linux), and nothing if there is nothing to hold.
+
+## Tests
+
+* **Pure:** A `test` without `cap` parameters. `water test` runs these, several at once, and the same way each time. Other parameters make it a property test, as before.
+* **Fakes** in `std.test` stand in for the roots, in memory: `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv` and `FakeStdio`. Each is a handle, like a channel, so `let net = test.FakeNet.new()` and `net.on(...)` work after it has been passed on. They can be passed where the root capability is wanted, limits included. Only `std.test` has such structs; `with fs: Fs:` makes any other stand-in.
+* **Live:** A `test` with a `cap` parameter, and with no others. `water test` counts it as skipped, and `water test --live` runs it, one after the other and after the pure ones. `test "live github"(net: cap Net.limit(connect: "api.github.com:443")):`. It does not have to fit into the `caps` of `app`, because it is not part of the program, but `WATER_DENY` holds for it.
+* **Lockdown:** Pure tests run with nothing allowed, and live ones with what the live tests of the file take together.
+* **A test that crashes** or ends its process has failed, and the others go on.
+* `?` in a test makes it fail with the error. `assert COND` may leave out the parentheses.
+* **`water test` without a file** runs the tests of every file of the project, from the folder of `project.water` down. Folders of libraries (`libs/`) and hidden ones are left out. A file in another folder than `main` can import from both.
 
 ## What this does not protect against
 

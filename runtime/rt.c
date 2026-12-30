@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -1141,7 +1142,7 @@ void rt_gen_str(Str *o) {
 }
 int64_t rt_gen_verbose(void) { return verbose_args; }
 
-typedef struct { const char *name; void (*fn)(void); int64_t property; } Test;
+typedef struct { const char *name; void (*fn)(void); int64_t kind; } Test;  // 0, 1 for a property test, 2 for a live one
 static int run_once(Test *t) {
   jmp_buf j; pos_ = 0;
   if (setjmp(j)) { catcher = 0; current = 0; callbacks = 0; return 1; }
@@ -1177,24 +1178,6 @@ static void shrink(Test *t) {
   }
   nchoice = n;
 }
-int rt_run_tests(Test *t, int64_t n) {
-  int bad = 0;
-  for (int64_t k = 0; k < n; k++, t++) {
-    int failed = 0, runs = t->property ? 200 : 1, i;
-    for (i = 0; i < runs && !failed; i++) { replay = 0; nchoice = 0; failed = run_once(t); }
-    if (!failed) { printf("ok    %s\n", t->name); continue; }
-    bad++;
-    if (t->property) {
-      shrink(t);
-      printf("FAIL  %s  (after %d inputs, shrunk to:)\n", t->name, i);
-      verbose_args = 1; int m = nchoice; memcpy(choice, best, m * sizeof *best); nchoice = m; replay = 1; run_once(t); verbose_args = 0;
-    } else printf("FAIL  %s\n", t->name);
-    printf("      %s\n", failure);
-  }
-  printf("%lld passed, %d failed\n", (long long)n - bad, bad);
-  return bad != 0;
-}
-
 // ---- syntax trees, for macros. Nodes never change, so they are shared freely and never freed.
 
 enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, HOLE = 100, SPLICE = 101 };
@@ -1636,6 +1619,108 @@ void rt_lock(const char *rules) {
   free(sb_text);
 }
 #endif
+
+// What a worker writes down about a test, in memory that the main process sees too. The test's output is in the worker's file: `from`
+// to `mid` came before the last run, and `mid` to `to` with it.
+typedef struct { _Atomic int state; int failed, runs, worker; off_t from, mid, to; char why[1000]; } Result;
+typedef struct { pid_t pid; int done, out; } Worker;
+static void test_one(Test *t, Result *r) {
+  int failed = 0, i, property = t->kind == 1;
+  rng = 0x9E3779B97F4A7C15u;
+  for (i = 0; i < (property ? 200 : 1) && !failed; i++) { replay = 0; nchoice = 0; failed = run_once(t); }
+  if (failed && property) shrink(t);
+  fflush(stdout); r->mid = lseek(1, 0, SEEK_CUR);
+  if (failed && property) { verbose_args = 1; int m = nchoice; memcpy(choice, best, m * sizeof *best); nchoice = m; replay = 1; run_once(t); verbose_args = 0; }
+  fflush(stdout); r->to = lseek(1, 0, SEEK_CUR);
+  if (failed) snprintf(r->why, sizeof r->why, "%.999s", failure);
+  r->failed = failed; r->runs = i;
+}
+static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Atomic int64_t *next, int kind, const char *rules) {
+  int p[2];
+#ifdef __linux__
+  w->out = syscall(SYS_memfd_create, "output", 1);
+#else
+  char name[] = "/tmp/water-test-XXXXXX"; w->out = mkstemp(name); if (w->out >= 0) { unlink(name); fcntl(w->out, F_SETFD, FD_CLOEXEC); }
+#endif
+  if (w->out < 0 || pipe(p) || (w->pid = fork()) < 0) { perror("cannot start the tests"); exit(1); }
+  if (w->pid) { close(p[1]); w->done = p[0]; fcntl(p[0], F_SETFD, FD_CLOEXEC); return; }
+  close(p[0]); fcntl(p[1], F_SETFD, FD_CLOEXEC);
+#ifdef __linux__
+  prctl(PR_SET_PDEATHSIG, SIGKILL);
+#endif
+  dup2(w->out, 1); dup2(w->out, 2);
+  if (rules) rt_lock(rules);
+  for (int64_t k; (k = atomic_fetch_add(next, 1)) < n;) {
+    if ((t[k].kind == 2) != kind) continue;
+    rs[k].worker = me; fflush(stdout); rs[k].from = lseek(1, 0, SEEK_CUR); atomic_store(&rs[k].state, 1);
+    test_one(&t[k], &rs[k]);
+    atomic_store(&rs[k].state, 2);
+    if (write(p[1], "", 1) != 1) break;
+  }
+  _exit(0);
+}
+static void copy_out(int fd, off_t from, off_t to) {
+  char b[4096];
+  while (from < to) { ssize_t n = pread(fd, b, to - from < 4096 ? to - from : 4096, from); if (n <= 0) return; fwrite(b, 1, n, stdout); from += n; }
+}
+// Runs the tests of one kind with `count` workers, and prints the results in the order of the file. A test that takes its worker down
+// has failed, and a new worker does the rest.
+static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, const char *rules) {
+  _Atomic int64_t *next = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (next == MAP_FAILED) die_oom();
+  // Files of workers that ended are kept, because their tests may not be printed yet.
+  int room = count, used = count; int64_t bad = 0, shown = 0;
+  Worker *w = calloc(room, sizeof *w); struct pollfd *f = calloc(count, sizeof *f); int *who = calloc(count, sizeof *who); if (!w || !f || !who) die_oom();
+  fflush(stdout);
+  for (int i = 0; i < count; i++) { start_worker(&w[i], i, t, rs, n, next, kind, rules); f[i] = (struct pollfd){w[i].done, POLLIN, 0}; who[i] = i; }
+  while (shown < n) {
+    if ((t[shown].kind == 2) != kind) { shown++; continue; }
+    Result *r = &rs[shown];
+    if (atomic_load(&r->state) == 2) {
+      int out = w[r->worker].out; copy_out(out, r->from, r->mid);
+      if (!r->failed) printf("ok    %s\n", t[shown].name);
+      else {
+        bad++;
+        if (t[shown].kind == 1 && r->failed == 1) printf("FAIL  %s  (after %d inputs, shrunk to:)\n", t[shown].name, r->runs); else printf("FAIL  %s\n", t[shown].name);
+        copy_out(out, r->mid, r->to); printf("      %s\n", r->why);
+      }
+      shown++; continue;
+    }
+    fflush(stdout);
+    while (poll(f, count, -1) < 0 && errno == EINTR) {}
+    for (int i = 0; i < count; i++) {
+      char b[64]; if (!f[i].revents || read(f[i].fd, b, sizeof b) > 0) continue;
+      int st = 0, me = who[i]; while (waitpid(w[me].pid, &st, 0) < 0 && errno == EINTR) {}
+      close(f[i].fd); f[i].fd = -1; int lost = 0;
+      for (int64_t k = 0; k < n; k++) if ((t[k].kind == 2) == kind && rs[k].worker == me && atomic_load(&rs[k].state) == 1) {
+        struct stat s; fstat(w[me].out, &s); rs[k].mid = rs[k].from; rs[k].to = s.st_size; rs[k].failed = 2; lost = 1;
+        if (WIFSIGNALED(st)) snprintf(rs[k].why, sizeof rs[k].why, "the test was stopped by signal %d (%s)", WTERMSIG(st), strsignal(WTERMSIG(st)));
+        else snprintf(rs[k].why, sizeof rs[k].why, "the test ended its program with the code %d", WEXITSTATUS(st));
+        atomic_store(&rs[k].state, 2);
+      }
+      if (!lost && st) { fprintf(stderr, "cannot run the tests\n"); struct stat s; fstat(w[me].out, &s); copy_out(w[me].out, 0, s.st_size); fflush(stdout); exit(1); }
+      if (!lost) continue;
+      if (used == room) { room *= 2; w = realloc(w, room * sizeof *w); if (!w) die_oom(); }
+      start_worker(&w[used], used, t, rs, n, next, kind, rules); f[i].fd = w[used].done; who[i] = used++;
+    }
+  }
+  for (int i = 0; i < count; i++) if (f[i].fd >= 0) { while (waitpid(w[who[i]].pid, 0, 0) < 0 && errno == EINTR) {} close(f[i].fd); }
+  for (int i = 0; i < used; i++) close(w[i].out);
+  free(w); free(f); free(who); munmap((void *)next, 4096); return bad;
+}
+// `rules` are for `rt_lock`, or 0 without a lockdown: for tests without capabilities, and for live ones.
+int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
+  int64_t lives = 0, bad = 0; long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
+  Result *rs = mmap(0, (n + 1) * sizeof *rs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (rs == MAP_FAILED) die_oom();
+  int64_t count = n - lives < cores ? n - lives : cores; if (count > 64) count = 64;
+  if (count > 0) bad += run_kind(t, rs, n, 0, count, rules);
+  if (live && lives) bad += run_kind(t, rs, n, 1, 1, live_rules);
+  if (!live) for (int64_t k = 0; k < n; k++) if (t[k].kind == 2) printf("skip  %s\n", t[k].name);
+  if (!live) n -= lives;
+  printf("%lld passed, %lld failed", (long long)(n - bad), (long long)bad);
+  if (!live && lives) printf(", %lld skipped (`water test --live` runs them)", (long long)lives);
+  puts(""); return bad != 0;
+}
 
 extern int water_main(void);
 int main(int argc, char **argv) { g_argc = argc; g_argv = argv; int r = water_main(); fflush(stdout); return r; }

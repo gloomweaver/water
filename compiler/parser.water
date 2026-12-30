@@ -101,7 +101,7 @@ fn is_reserved(s: Str) -> Bool:
   match s:
     "and" | "arena" | "as" | "break" | "cap" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
     "import" | "in" | "inout" | "is" | "let" | "macro" | "match" | "not" | "or" | "quote" | "return" | "sink" | "struct" -> true
-    "test" | "then" | "true" | "type" | "var" | "while" | "with" -> true
+    "then" | "true" | "type" | "var" | "while" | "with" -> true
     _ -> false
 
 # Whether the `if` after a `return` says when to return, and does not start a value
@@ -323,10 +323,10 @@ fn alias_name(gs: [Node], at: inout At, into: inout Name?) -> () | Error:
   ()
 
 # `name header: block`, which is a macro call unless the header starts an assignment. `ui.column(gap: 8):` is a method call. Raw
-# blocks stand after a name, or after a name and its arguments.
+# blocks stand after a name, or after a name and its arguments. No macro can be called `test`.
 fn is_macro_shaped(ns: [Node]) -> Bool:
   let last = ns.len() - 1
-  return false if ns[0].kind != reader.ID or is_reserved(ns[0].text)
+  return false if ns[0].kind != reader.ID or is_reserved(ns[0].text) or ns[0].text == "test"
   if ns[last].kind == reader.TEXT and ns[0].text != "text":
     return last == 1 or last == 2 and ns[1].kind == reader.PARENS
   return false if ns[last].kind != reader.BLOCK
@@ -981,6 +981,10 @@ struct Parser:
           ast.With(name: n, of: c, funs: self.handler_funs!(gs, &at)?)
       "else":
         return reader.fail("G008", t.pos, "`else` without an `if` just before it")
+      "assert" if is_bare_assert(gs[at.i].kids):
+        let what = self.expr!(gs, &at, 0)?
+        let name = Expr(pos: t.pos, kind: Name(s: t.text, mark: t.mark, pos: t.pos))
+        Expr(pos: t.pos, kind: ast.Call(of: [name], args: [ast.Arg(value: what)]))
       _:
         at.p = 0
         let e = self.expr!(gs, &at, 0)?
@@ -1431,3 +1435,14 @@ fn tree_text(layer: Str, src: Str) -> Str | Error:
   let top = reader.read(src, 0)?
   return top.show() if layer == "reader"
   ast.form("file", parse_plain(top)?.map(ast.show_item))
+
+# `assert x == 1` without parentheses around the condition. `assert(x) and y` is one too, but `assert(x)` is a plain call.
+fn is_bare_assert(ks: [Node]) -> Bool:
+  return false if ks.len() < 2
+  let n = ks[if ks[1].kind == reader.PARENS and ks.len() > 2 then 2 else 1]
+  if n.kind == reader.ID:
+    return n.text == "is" or n.text == "and" or n.text == "or" if ks[1].kind == reader.PARENS
+    return n.text != "is" and n.text != "and" and n.text != "or" and n.text != "if" and n.text != "else" and n.text != "in"
+  if ks[1].kind == reader.PARENS:
+    return ks.len() > 2 and n.kind == reader.OP and not is_assignment(n) and not n.is_op(":")
+  n.kind == reader.NUM or n.kind == reader.STR or n.kind == reader.CHAR or n.kind == reader.TEXT

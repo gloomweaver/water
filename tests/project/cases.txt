@@ -583,3 +583,103 @@ macros:
     caps: [Proc.limit(exec: "cat")]
 --- run --no-sandbox src/main.water
 false
+=== `water test` runs all tests of the project
+fn main():
+  ()
+--- file src/shop/cart.water
+import shop.money
+test "adds up":
+  assert money.twice(2) == 4
+--- file src/shop/money.water
+fn twice(n: Int) -> Int:
+  n * 2
+--- file tests/more.water
+import shop.money
+import help
+test "from outside":
+  assert money.twice(help.three()) == 6
+test "live"(fs: cap Fs):
+  assert fs.read("nothing").has_value()
+--- file tests/help.water
+fn three() -> Int:
+  3
+--- file libs/other/project.water
+project:
+  main: "o.water"
+--- file libs/other/o.water
+test "not ours":
+  assert false
+--- file project.water
+project:
+  main: "src/main.water"
+--- test
+== src/shop/cart.water
+ok    adds up
+1 passed, 0 failed
+== tests/more.water
+ok    from outside
+skip  live
+1 passed, 0 failed, 1 skipped (`water test --live` runs them)
+
+2 files with tests, no failures
+=== `water test` names the files with failures
+test "one":
+  assert 1 == 2
+--- file src/b.water
+test "two":
+  asert true
+--- file project.water
+project:
+  main: "src/main.water"
+--- test
+== src/b.water
+src/b.water:2:9: error[G005]: unexpected `true`
+    asert true
+          ^
+== src/main.water
+FAIL  one
+      src/main.water:2:3: assertion failed: 1 == 2
+0 passed, 1 failed
+
+2 files with tests, failures in src/b.water, src/main.water
+=== a live test
+test "reads"(fs: cap Fs.limit(read: "a/**")):
+  assert fs.read("a/x")? == "x"
+  let other = "project" + ".water"
+  assert fs.read(other) is FsError.Denied
+test "errors"(fs: cap Fs):
+  let _ = fs.read("none")?
+test "after a crash":
+  assert true
+--- file a/x
+x
+--- file project.water
+--- test --live src/main.water
+ok    after a crash
+ok    reads
+FAIL  errors
+      src/main.water:6:11: error: FsError.NotFound(msg: "none: No such file or directory", path: "none")
+2 passed, 1 failed
+=== a test that ends its program does not take the others along
+test "one":
+  ()
+test "two":
+  with scope: Scope = Scope.default()
+  scope.spawn(() => assert(1 == 2))
+test "three":
+  dbg(3)
+--- file project.water
+--- test src/main.water
+ok    one
+FAIL  two
+src/main.water:5:21: panic: assertion failed: 1 == 2
+      the test ended its program with the code 101
+src/main.water:7: 3
+ok    three
+2 passed, 1 failed
+=== a test takes capabilities or made-up values
+test "x"(fs: cap Fs, n: Int):
+  ()
+--- file project.water
+--- check src/main.water
+src/main.water:1:22: error[E120]: a test with capabilities is not a property test, so it cannot take a `Int`

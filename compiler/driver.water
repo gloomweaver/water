@@ -109,13 +109,16 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(&l, "std/prelude.water", core)
   module(&l, "", "", first, "std/prelude.water", core)?
-  if l.root == "":
-    l.root = folder(main)
   let s = read_open(l.host.open, main) else(e):
     add_source(&l, main, "")
     return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
   let file = add_source(&l, main, s)
   load_project(&l, folder(main))?
+  if l.root == "":
+    # Any file of a project can be the one to compile, and imports stay the same.
+    let own = folder(main)
+    let home = if l.project.main == "" then "" else folder(path.join(l.project.dir, l.project.main))
+    l.root = if l.project.main != "" and own.starts_with(home) then home else own
   module(&l, "main", "", file, main, s)?
   ()
 
@@ -185,6 +188,33 @@ fn project_of(from: Str, open: Map<Str, Str>, sys: cap System) -> manifest.Proje
 struct Main:
   file: Str
   out: Str
+# All files of the project around this folder that have tests. Libraries have their own.
+fn tests_in(sys: cap System) -> [Str] | IoError:
+  let dir = project_dir("") else:
+    return IoError(msg: "name a file; there is no {PROJECT} here or above")
+  var all: [Str] = []
+  add_files(dir, 0, &all)
+  var out: [Str] = []
+  for f in all:
+    if not f.starts_with(dir + "libs/"):
+      let s = read(f)?
+      if s.starts_with("test \"") or s.contains("\ntest \""):
+        out.push!(f)
+  out
+# The Water files in a folder and below it
+fn add_files(dir: Str, depth: Int, out: inout [Str], files: cap Files):
+  for name in files.list(if dir == "" then "." else dir) ?? []:
+    continue if name.starts_with(".") or name == "target" or name == "node_modules"
+    let p = path.join(dir, name)
+    if name.ends_with(".water") and name != PROJECT and name != "project.local.water":
+      out.push!(p)
+    else if depth < 12 and not name.contains("."):
+      let i = files.info(p)
+      if i is FileInfo:
+        if i.is_dir:
+          add_files(p, depth + 1, &out)
+    return if out.len() > 5000
+
 fn in_project(sys: cap System) -> Bool:
   project_dir("").has_value()
 fn main_file(sys: cap System) -> Main | IoError:
@@ -340,7 +370,7 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
 fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap System) -> Int | Error:
   match given:
     # Their contents are in the prelude.
-    "std.core" | "std.fs" | "std.sync" | "std.net" | "std.test":
+    "std.core" | "std.fs" | "std.sync" | "std.net":
       return 0
     _ -> ()
   let head = given[0..given.find(".") ?? given.len()]
@@ -351,7 +381,13 @@ fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap Syst
   var at = Place(name: given, file: given.replace(".", "/") + ".water", lib: "")
   if head != "std":
     let its = if from == "" then l.project else l.parts[from]
-    at = if its.lib(head).has_value() then in_library(&l, head, rest, pos)? else if from != "" then in_library(&l, from, given, pos)? else Place(name: given, file: path.join(l.root, at.file), lib: "")
+    var beside = Place(name: given, file: path.join(l.root, at.file), lib: "")
+    # Tests can stand in a folder of their own.
+    if from == "" and its.main != "" and not its.lib(head).has_value() and not exists(beside.file, sys.files):
+      let there = path.join(folder(path.join(its.dir, its.main)), at.file)
+      if exists(there, sys.files):
+        beside.file = there
+    at = if its.lib(head).has_value() then in_library(&l, head, rest, pos)? else if from != "" then in_library(&l, from, given, pos)? else beside
   let name = at.name
   return l.done[name] if l.done.has(name)
   let file = at.file
@@ -785,6 +821,7 @@ fn loader(flags: [Str], limit: Int) -> Loader:
   var l = Loader(flags: flags.filter(is_c_flag), limit: limit)
   l.p.unlocked = flags.contains("--no-lockdown")
   l.p.unboxed = flags.contains("--no-sandbox")
+  l.p.live = flags.contains("--live")
   l
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")

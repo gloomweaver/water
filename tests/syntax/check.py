@@ -293,7 +293,7 @@ def body(p, ind, raw):
 # ---------------------------------------------------------------- core grammar
 
 RESERVED = set("""and arena as break cap comptime const continue else false fn for if import in inout is let
-macro match not or quote return sink struct test then true type var while with""".split())
+macro match not or quote return sink struct then true type var while with""".split())
 MODES = {"let", "inout", "sink"}
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 BIN = [["or"], ["and"], None, ["==", "!=", "<", "<=", ">", ">=", "is"], ["..", "..="], ["??"], ["|"], ["^"],
@@ -504,7 +504,7 @@ class P:
     # statements
     def macro_shaped(self):
         n = self.n
-        if n[0].kind != "id" or n[0].text in RESERVED: return False
+        if n[0].kind != "id" or n[0].text in RESERVED | {"test"}: return False
         if n[-1].kind == "text" and n[0].text != "text": return len(n) == 2 or len(n) == 3 and n[1].kind == "parens"
         if n[-1].kind != "block": return False
         if any(x.kind == "id" and x.text == "else" for x in (n[-2:-1] if n[-2].kind != "parens" else n[-3:-2])) and len(n) > 2: return False
@@ -548,12 +548,22 @@ class P:
             r = S(w, nm, c, self.expr()) if self.eat("=") else S(w, nm, c, self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
         elif w == "else": self.fail("G008")
         else:
-            b = self.p; r = self.expr()
+            b = self.p
+            if self.bare_assert(): self.p += 1; r = S("call", "assert", self.expr()); self.done(); return r
+            r = self.expr()
             if self.kind("op") and self.peek().text in ASSIGN:
                 if not self.place(self.n[b:self.p]): self.fail("G013", t.pos)
                 r = S(self.take().text, r, self.expr())
             elif self.is_("else"): r = S("let", "_", None, r, self.otherwise())
         self.done(); return r
+    def bare_assert(self):
+        # `assert x == 1` and `assert(x) and y`, but not `assert(x)`
+        n = self.n
+        if len(n) < 2 or n[0].kind != "id" or n[0].text != "assert": return False
+        if n[1].kind == "parens":
+            return len(n) > 2 and (n[2].kind == "id" and n[2].text in ("is", "and", "or") or n[2].kind == "op" and n[2].text not in ASSIGN and n[2].text != ":")
+        if n[1].kind == "id": return n[1].text not in ("is", "and", "or", "if", "else", "in")
+        return n[1].kind in ("num", "str", "char", "text")
     def otherwise(self):
         if not self.eat("else"): return None
         nm = None

@@ -171,12 +171,12 @@ The core grammar operates on reader trees, not raw text. Notation: `'x'` is an a
 ```text
 and      arena    as       break    cap      comptime const    continue else
 false    fn       for      if       import   in       inout    is       let
-macro    match    not      or       quote    return   sink     struct   test
-then     true     type     var      while    with
+macro    match    not      or       quote    return   sink     struct   then
+true     type     var      while    with
 
 ```
 
-Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`).
+Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
 
 ### 2.2 Items
 
@@ -244,6 +244,7 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | 'with' NAME ':' path ['<' {typearg} '>'] (BLOCK(fn) | '=' expr)
           | 'comptime' BLOCK(stmt)
           | macrocall
+          | 'assert' expr
           | expr ['else' ['(' NAME ')'] BLOCK(stmt)]
 assignop  = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>='
 place     = NAME | place '.' NAME | place '[' expr ']'
@@ -260,6 +261,7 @@ for user in users:
 
 ```
 
+* `assert x == 1` is `assert(x == 1)`. The word is not reserved: this form needs a value or a name right after it, or brackets with an operator, `is`, `and` or `or` behind them. So `assert (a or b) and c` takes the whole condition, and `assert = 3` is an assignment. `[choice]`
 * Such a use stores or compares an element, or gives the variable to something with a known type: a parameter, a field, a result, or another variable. It is the first one in the order of the text, whether or not it runs, and all others must agree with it.
 * In front of that use, only `len`, `is_empty`, `clear` and conversion to text are allowed. Anything that needs the elements is an error there, and so is a block that ends without such a use (`E113`).
 * `None`, function literals and generic structs other than `Map` still need a type if their value does not say it: `var best: Int? = None`. The parameters and the result of a function and the fields of a struct always have written types.
