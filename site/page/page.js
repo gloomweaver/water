@@ -161,6 +161,7 @@ function film(cv, pic, make, most) {
     if (!done) return;
     // The first pictures are slower. After them it finds out once how many pixels this computer can do
     s.took = done.took;
+    s.count = done.count;
     if (++count > 20) cost += done.took / 40;
     if (count == 60) {
       const room = clamp(beat, 8, 17) * 0.8;
@@ -191,7 +192,9 @@ function film(cv, pic, make, most) {
       t: calm.matches ? 2 : now(),
     };
     if (s.helper != null && !calm.matches) return ahead(job, dt);
-    s.took = art.page({ ...job, numbers: make(dt) }).took;
+    const done = art.page({ ...job, numbers: make(dt) });
+    s.took = done.took;
+    s.count = done.count;
   };
   // A helper thinks of the next picture while the page draws the last one. If that takes longer than a frame, the picture moves slower,
   // and the page does not
@@ -210,6 +213,7 @@ function film(cv, pic, make, most) {
     late = 0;
     kept = await s.helper.draw(0, { ...job, numbers, keep: true });
     s.took = kept.took;
+    s.count = kept.count;
     busy = false;
   };
   // On a canvas of its own, in the same frame: `s.own` has the canvas and, without a GPU, no `glass`. The processor begins with fewer
@@ -654,13 +658,20 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     usual = innerWidth < 640 ? 1024 : 2048,
     slider = $("#many"),
     hand = { x: 448, y: 208, dx: 0, dy: 0, since: 0, splash: 0 };
-  let many = usual;
-  slider.max = 3 * usual; // more than that and the liquid is as wide as its room
-  slider.value = usual;
+  let many = usual,
+    said;
+  // How many there are. After a turn of the slider that takes a few seconds, because they come and go one by one
+  const say = (n) => n && n != said && ($("#parts").textContent = (said = n).toLocaleString("en"));
+  say(usual);
+  // Each step is the same part more, from 256 to 16 times as many as usual
+  slider.max = 8 * Math.log2(usual / 16);
+  slider.value = 8 * Math.log2(usual / 256);
   slider.oninput = () => {
-    many = +slider.value;
-    $("#parts").textContent = many.toLocaleString("en");
-    slider.style.setProperty("--at", (many - slider.min) / (slider.max - slider.min));
+    many = Math.round(2 ** (slider.value / 8)) * 256;
+    if (slider.value % 8) many = Math.round((256 * 2 ** (slider.value / 8)) / 64) * 64;
+    if (calm.matches) say(many);
+    slider.setAttribute("aria-valuetext", many + " particles");
+    slider.style.setProperty("--at", slider.value / slider.max);
     touch();
   };
   slider.oninput();
@@ -679,7 +690,11 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     s.helper = false; // it is on its way, and until then there is no picture, so that the liquid begins only once
     ready.then(async () => {
       s.helper = art.glass ? await art.helper() : null;
-      $("#took").parentNode.hidden = !art.glass; // there it would be the time for the pixels, too
+      if (art.glass) return;
+      // The processor draws the pixels, too, so there is less time for particles, and the number would not be only theirs
+      $("#took").parentNode.hidden = true;
+      slider.max -= 16;
+      slider.oninput();
     });
   }
   // Frames of this page, and how long Water worked on the last picture
@@ -691,6 +706,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     if (!s.seen || !since) return (since = s.seen ? ms : 0), (frames = took = 0);
     frames++;
     took += s.took || 0;
+    if (frames % 6 == 0) say(s.count);
     if (ms - since < 500) return;
     $("#fps").textContent = Math.round((frames * 1000) / (ms - since));
     $("#took").textContent = (took / frames).toFixed(1);

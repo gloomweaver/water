@@ -39,6 +39,8 @@ const CELLS = 23296
 const EDGE = 1.2
 # The first particles belong to the drops that circle around the rest
 const SPRAY = 64
+# How many times as many particles as usual there can be
+const MOST = 16
 const DROPS = 12
 struct Star:
   x: F64
@@ -68,13 +70,16 @@ struct Crowd:
   ay: [F32]
   push: [F32]
   near: [F32]
+  # `push` and `near` after this step
+  push2: [F32]
+  near2: [F32]
   # The square of each particle, and then its new place. And for each square the first particle in it
   place: [Int]
   first: [Int]
 
   fn new(count: Int, most: Int) -> Crowd:
     let none = F32(0.0)
-    var it = Crowd(count: count, x: maths.many(most + 4, none), y: maths.many(most + 4, none), vx: maths.many(most + 4, none), vy: maths.many(most + 4, none), ax: maths.many(most + 4, none), ay: maths.many(most + 4, none), push: maths.many(most + 4, none), near: maths.many(most + 4, none), place: maths.many(most, 0), first: [])
+    var it = Crowd(count: count, x: maths.many(most + 4, none), y: maths.many(most + 4, none), vx: maths.many(most + 4, none), vy: maths.many(most + 4, none), ax: maths.many(most + 4, none), ay: maths.many(most + 4, none), push: maths.many(most + 4, none), near: maths.many(most + 4, none), push2: maths.many(most + 4, none), near2: maths.many(most + 4, none), place: maths.many(most, 0), first: [])
     it.close!()
     it
 
@@ -98,7 +103,7 @@ struct Crowd:
       self.vy[i] = F32(u * -0.005)
 
   # What each particle feels from its neighbours: too few of them pull, too many push, and all want the same speed
-  fn feel(self: inout Self, reach: F64):
+  fn feel(self: inout Self, reach: F64, stiff: F64):
     # One more square on each side, so that all of them have neighbours
     let cols = Int(WIDE / reach) + 3
     let rows = Int(HIGH / reach) + 3
@@ -106,13 +111,10 @@ struct Crowd:
     for cell in cols + 1..cols * (rows - 1) - 1:
       var i = self.first[cell]
       while i < self.first[cell + 1]:
-        self.press!(i, cell, cols, F32(1.0 / reach))
+        self.meet!(i, cell, cols, F32(1.0 / reach), stiff)
         i += 4
-    for cell in cols + 1..cols * (rows - 1) - 1:
-      var i = self.first[cell]
-      while i < self.first[cell + 1]:
-        self.pull!(i, cell, cols, F32(1.0 / reach))
-        i += 4
+    self.push = self.push2
+    self.near = self.near2
 
   fn sort(self: inout Self, cols: Int, rows: Int, scale: F64):
     self.first = maths.many(cols * rows + 1, 0)
@@ -136,30 +138,12 @@ struct Crowd:
     self.y = in_order(self.y, self.place, self.count)
     self.vx = in_order(self.vx, self.place, self.count)
     self.vy = in_order(self.vy, self.place, self.count)
+    self.push = in_order(self.push, self.place, self.count)
+    self.near = in_order(self.near, self.place, self.count)
 
-  # How crowded it is at four particles from `i` on. If the square has fewer, the numbers of the others come right after this
-  fn press(self: inout Self, i: Int, cell: Int, cols: Int, scale: F32):
-    let one = four(1.0)
-    let none = four(0.0)
-    let inv = Simd.splat<F32, 4>(scale)
-    let x = Simd.load<F32, 4>(self.x, at: i)
-    let y = Simd.load<F32, 4>(self.y, at: i)
-    var density = four(-1.0)  # because each one also meets itself
-    var near = four(-1.0)
-    for row in 0..3:
-      let from = cell + (row - 1) * cols
-      for j in self.first[from - 1]..self.first[from + 2]:
-        let dx = x - Simd.splat<F32, 4>(self.x[j])
-        let dy = y - Simd.splat<F32, 4>(self.y[j])
-        let q = (one - (dx * dx + dy * dy).sqrt() * inv).max(none)
-        density += q * q
-        near += q * q * q
-    let push = (density - four(2.68)) * four(0.35)
-    push.store(&self.push, at: i)
-    let close = near * four(0.46)
-    close.store(&self.near, at: i)
-
-  fn pull(self: inout Self, i: Int, cell: Int, cols: Int, scale: F32):
+  # Four particles from `i` on meet their neighbours. If the square has fewer, the numbers of the others come right after this. How
+  # crowded it is changes little in one step, so the forces take it from the step before, and everybody is met only once
+  fn meet(self: inout Self, i: Int, cell: Int, cols: Int, scale: F32, stiff: F64):
     let one = four(1.0)
     let none = four(0.0)
     let least = four(0.01)
@@ -173,6 +157,8 @@ struct Crowd:
     let near = Simd.load<F32, 4>(self.near, at: i)
     var ax = none
     var ay = none
+    var density = four(-1.0)  # because each one also meets itself
+    var close = four(-1.0)
     for row in 0..3:
       let from = cell + (row - 1) * cols
       for j in self.first[from - 1]..self.first[from + 2]:
@@ -180,12 +166,19 @@ struct Crowd:
         let dy = y - Simd.splat<F32, 4>(self.y[j])
         let far = (dx * dx + dy * dy).sqrt().max(least)
         let q = (one - far * inv).max(none)
-        let away = q * (push + Simd.splat<F32, 4>(self.push[j]) + q * (near + Simd.splat<F32, 4>(self.near[j]))) / far
-        let drag = sticky * q * q
+        let q2 = q * q
+        density += q2
+        close += q2 * q
+        let away = (q * (push + Simd.splat<F32, 4>(self.push[j])) + q2 * (near + Simd.splat<F32, 4>(self.near[j]))) / far
+        let drag = sticky * q2
         ax += dx * away + (Simd.splat<F32, 4>(self.vx[j]) - vx) * drag
         ay += dy * away + (Simd.splat<F32, 4>(self.vy[j]) - vy) * drag
     ax.store(&self.ax, at: i)
     ay.store(&self.ay, at: i)
+    let new = (density - four(2.68)) * four(0.35 * stiff)
+    new.store(&self.push2, at: i)
+    let new2 = close * four(0.46 * stiff)
+    new2.store(&self.near2, at: i)
 
   fn follow(self: inout Self, d: Drop):
     for i in 0..self.count:
@@ -253,6 +246,8 @@ struct Crowd:
     self.y[new] = self.y[i] + F32(y)
     self.vx[new] = self.vx[i]
     self.vy[new] = self.vy[i]
+    self.push[new] = self.push[i]
+    self.near[new] = self.near[i]
     self.count += 1
 
   # Where one goes the others close the gap
@@ -262,9 +257,13 @@ struct Crowd:
     self.y[i] = self.y[self.count]
     self.vx[i] = self.vx[self.count]
     self.vy[i] = self.vy[self.count]
+    self.push[i] = self.push[self.count]
+    self.near[i] = self.near[self.count]
 
 struct Liquid:
   t: F64
+  # How far a particle feels, in the drops and in the rest. More particles in the rest are smaller ones, and as much liquid as before
+  usual: Int
   reach: F64
   # The drops that circle around the rest, each on its own
   spray: [Crowd]
@@ -292,17 +291,23 @@ struct Liquid:
       var some = Crowd.new(d.count, d.count)
       some.pour!(0, d.count, d.x, d.y, r, r, 0.0)
       spray.push!(some)
-    var body = Crowd.new(count - SPRAY, max(count, 3 * usual) - SPRAY)
-    let k = maths.sqrt(F64(count) / F64(usual))
+    var body = Crowd.new(count - SPRAY, max(count, MOST * usual) - SPRAY)
     var from = 0
     for p in PUDDLES:
       let to = max(0, Int(p.to * F64(count)) - SPRAY)
-      body.pour!(from, to, p.x, p.y, p.w * k, p.h * k, p.tilt)
+      body.pour!(from, to, p.x, p.y, p.w, p.h, p.tilt)
       from = to
-    Liquid(t: 0.0, reach: reach, spray: spray, body: body, dense: maths.many(CELLS, F32(0.0)), field: maths.many(3 * CELLS, F32(0.0)), stars: stars)
+    Liquid(t: 0.0, usual: usual, reach: reach, spray: spray, body: body, dense: maths.many(CELLS, F32(0.0)), field: maths.many(3 * CELLS, F32(0.0)), stars: stars)
 
   fn count(self) -> Int:
     self.body.count + SPRAY
+
+  # Small particles are closer to each other, so they push less, or a step would throw them too far
+  fn stiff(self) -> F64:
+    min(1.0, maths.sqrt(self.fine() / self.reach))
+
+  fn fine(self) -> F64:
+    maths.sqrt(270000.0 / F64(self.count()))
 
   # A few particles more or fewer with every step, until there are `count`
   fn turn_to(self: inout Self, count: Int, dt: F64):
@@ -313,7 +318,7 @@ struct Liquid:
       let i = Int(maths.hash(k, Int(self.t * 60.0) + now) * F64(self.body.count))
       if goal > now:
         let angle = maths.hash(k, now) * 6.2831853
-        self.body.add!(i, self.reach * 0.4 * maths.wave(angle), self.reach * 0.4 * maths.wave(angle + 1.570796))
+        self.body.add!(i, self.fine() * 0.4 * maths.wave(angle), self.fine() * 0.4 * maths.wave(angle + 1.570796))
       else:
         self.body.drop!(i)
 
@@ -327,10 +332,18 @@ struct Liquid:
     for i in 0..3 * CELLS:
       self.field[i] = F32(0.0)
     var dense = maths.many(CELLS, F32(0.0))
-    spread(self.body, &dense, self.reach)
+    if self.count() > self.usual:
+      # Small ones go to the four points around them, and get as wide as the larger ones together
+      scatter(self.body, &dense, 9.97 * F64(self.usual) / F64(self.count()))
+      for _ in 0..3:
+        soften(&dense, &spare)
+    else:
+      spread(self.body, &dense, self.fine())
+      soften(&dense, &spare)
     for some in self.spray:
       spread(some, &dense, self.reach)
     self.dense = dense
+    soften(&self.dense, &spare)
     soften(&self.dense, &spare)
     for i in 0..CELLS:
       self.field[i] = min(max((self.dense[i] - 0.5) * 0.25, 0.0), 1.0)
@@ -340,11 +353,11 @@ struct Liquid:
 
   # @move
   fn move(self: inout Self, hand: Hand, dt: F64):
-    self.body.feel!(self.reach)
+    self.body.feel!(self.fine(), self.stiff())
     self.body.drift!(self.t, hand, dt)
     # Each drop around the liquid only feels itself
     for j in 0..DROPS:
-      self.spray[j].feel!(self.reach)
+      self.spray[j].feel!(self.reach, 1.0)
       self.spray[j].follow!(drop(j, self.t))
       self.spray[j].drift!(self.t, hand, dt)
     self.t += dt / 60.0
@@ -362,23 +375,28 @@ struct Liquid:
     # Which way the surface looks. Around the liquid it looks away from it, so that the light on the edge is right
     var nx = maths.many(CELLS, F32(0.0))
     var ny = maths.many(CELLS, F32(0.0))
-    for i in COLS..CELLS - COLS:
-      let inside = self.field[i] > 0.0
-      if inside or self.dense[i - 1] + self.dense[i + 1] + self.dense[i - COLS] + self.dense[i + COLS] > 0.0:
-        let x = F64(if inside then self.field[CELLS + i - 1] - self.field[CELLS + i + 1] else self.dense[i - 1] - self.dense[i + 1])
-        let y = F64(if inside then self.field[CELLS + i - COLS] - self.field[CELLS + i + COLS] else self.dense[i - COLS] - self.dense[i + COLS])
-        let up = if inside then 16.0 * F64(self.field[CELLS + i]) + 0.0001 else 0.000001
-        let k = 1.0 / maths.sqrt(x * x + y * y + up)
-        nx[i] = F32(x * k)
-        ny[i] = F32(y * k)
+    let none = Simd.splat<F32, 4>(0.0)
+    var i = COLS
+    while i < CELLS - COLS:
+      let inside = Simd.load<F32, 4>(self.field, at: i).gt(none)
+      let x = inside.pick(Simd.load<F32, 4>(self.field, at: CELLS + i - 1) - Simd.load<F32, 4>(self.field, at: CELLS + i + 1), Simd.load<F32, 4>(self.dense, at: i - 1) - Simd.load<F32, 4>(self.dense, at: i + 1))
+      let y = inside.pick(Simd.load<F32, 4>(self.field, at: CELLS + i - COLS) - Simd.load<F32, 4>(self.field, at: CELLS + i + COLS), Simd.load<F32, 4>(self.dense, at: i - COLS) - Simd.load<F32, 4>(self.dense, at: i + COLS))
+      let up = inside.pick(Simd.load<F32, 4>(self.field, at: CELLS + i) * four(16.0) + four(0.0001), four(0.000001))
+      let k = four(1.0) / (x * x + y * y + up).sqrt()
+      let newx = x * k
+      let newy = y * k
+      newx.store(&nx, at: i)
+      newy.store(&ny, at: i)
+      i += 4
     soften(&nx, &spare)
     soften(&ny, &spare)
     s.field.wide = COLS
+    var cells = maths.many(4 * CELLS, F32(0.0))
     for i in 0..CELLS:
-      s.field.cells.push!(self.dense[i])
-      s.field.cells.push!(nx[i])
-      s.field.cells.push!(ny[i])
-      s.field.cells.push!(0.0)
+      cells[4 *% i] = self.dense[i]
+      cells[4 *% i +% 1] = nx[i]
+      cells[4 *% i +% 2] = ny[i]
+    s.field.cells = cells
     # Each row from the first point with liquid to the last one
     for row in 0..ROWS - 1:
       var first = COLS
@@ -437,6 +455,22 @@ fn in_order(list: [F32], place: [Int], count: Int) -> [F32]:
   for i in 0..count:
     new[place[i]] = list[i]
   new
+
+fn scatter(all: Crowd, dense: inout [F32], much: F64):
+  for k in 0..all.count:
+    let x = all.x[k] * F32(0.25)
+    let y = all.y[k] * F32(0.25)
+    let a = Int(x)
+    let b = Int(y)
+    let p = x - F32(a)
+    let q = (y - F32(b)) * F32(much)
+    let rest = F32(much) - q
+    # Inside of the tank
+    let at = b *% COLS +% a
+    dense[at] += rest - rest * p
+    dense[at +% 1] += rest * p
+    dense[at +% COLS] += q - q * p
+    dense[at +% COLS +% 1] += q * p
 
 # Every particle is a small hill
 fn spread(all: Crowd, dense: inout [F32], reach: F64):

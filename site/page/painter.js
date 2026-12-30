@@ -261,6 +261,7 @@ async function painter(module) {
     ask,
     cx,
     pixels,
+    count,
     job,
     ex;
   // art.water waits inside of `next` until the page wants a picture. Leaving it and coming back is Binaryen's `asyncify`
@@ -284,6 +285,7 @@ async function painter(module) {
       if (i < 4) tables[i] = [i, wide, all.slice()];
       else fast.table(i, wide, all);
     },
+    tell: (n) => (count = n),
     draw: (p, n, t) => fast.draw(new Float32Array(ex.memory.buffer, p, n), t, job),
     show: (p, w, h) => {
       const now = new Uint8ClampedArray(ex.memory.buffer, p, w * h * 4);
@@ -307,7 +309,7 @@ async function painter(module) {
   host.attach(ex.memory);
   go();
   // Draws a picture of w by h pixels, for a place that is `wide` on the page, at the time t. It goes to the GPU or a canvas, or else
-  // `pixels` has it. `took` is how many milliseconds that was
+  // `pixels` has it. `took` is how many milliseconds that was, and `count` how many particles the liquid has
   const paint = (what, to) => {
     const start = performance.now(),
       { pic, w, h, wide, t, numbers } = (job = what);
@@ -317,7 +319,7 @@ async function painter(module) {
     state = 2;
     ex.asyncify_start_rewind(room);
     go();
-    return { pixels, took: performance.now() - start };
+    return { pixels, count, took: performance.now() - start };
   };
   paint.by = (one) => (fast = one);
   paint.teach = async (one) => {
@@ -348,9 +350,9 @@ function studio(module) {
       const kept = keeper(),
         p = await paint;
       p.by(kept);
-      const { took } = p(job);
+      const { took, count } = p(job);
       p.by(null);
-      return { shapes: kept.shapes, field: kept.field, took };
+      return { shapes: kept.shapes, field: kept.field, took, count };
     },
   };
 }

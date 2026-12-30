@@ -219,24 +219,36 @@ fn puddle(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, x0: F64, y0: F64, a: F
   let ring = if falls > 0.5 then 0.6 * maths.wave(far * 24.0 - t * 11.0) * maths.smooth(1.0, 0.1, far) else 0.15 * maths.wave(far * 9.0 - t * 2.0)
   face((u * rim * 0.95 + ring * u) / far, (v * rim * 0.95 + ring * v) / far - 0.2 * (1.0 - rim), maths.hold((edge - far) * b * z, 0.0, 1.0) * min(1.0, much * 6.0), i, j, tint, grain)
 
+# One row of the field at u, a curve through each three points, so that no corners of the grid can be seen. `a` is how steep `r` is
+@shader
+fn along(u: F64, row: Int, field: shader.Table) -> shader.Color:
+  let col = Int(u + 0.5)
+  let x = u - F64(col)
+  let a = field.at(col - 1, row)
+  let b = field.at(col, row)
+  let c = field.at(col + 1, row)
+  let k = 0.5 * (0.5 - x) * (0.5 - x)
+  let l = 0.75 - x * x
+  let m = 0.5 * (0.5 + x) * (0.5 + x)
+  shader.Color(r: a.r * k + b.r * l + c.r * m, g: a.g * k + b.g * l + c.g * m, b: a.b * k + b.b * l + c.b * m, a: (x - 0.5) * a.r - 2.0 * x * b.r + (x + 0.5) * c.r)
+
 # A surface that is known at the points of a grid: how dense it is there, and where it looks. It ends where it is less dense than `least`.
 # u, v is the place on the grid, and `step` is how far it is to the next pixel
 @shader
 fn liquid(u: F64, v: F64, step: F64, least: F64, i: Int, j: Int, tint: shader.Table, grain: shader.Table, field: shader.Table) -> shader.Color:
-  let col = Int(u)
-  let row = Int(v)
-  let a = field.at(col, row)
-  let b = field.at(col + 1, row)
-  let c = field.at(col, row + 1)
-  let d = field.at(col + 1, row + 1)
-  let x = u - F64(col)
+  let row = Int(v + 0.5)
   let y = v - F64(row)
-  let dense = maths.mix(maths.mix(a.r, b.r, x), maths.mix(c.r, d.r, x), y)
-  let across = (b.r - a.r + d.r - c.r) * 0.5
-  let down = (c.r - a.r + d.r - b.r) * 0.5
-  let k = maths.hold((dense - least) / (maths.sqrt(across * across + down * down + 0.0001) * step) + 0.5, 0.0, 1.0)
+  let a: shader.Color = along(u, row - 1, field)
+  let b: shader.Color = along(u, row, field)
+  let c: shader.Color = along(u, row + 1, field)
+  let top = 0.5 * (0.5 - y) * (0.5 - y)
+  let mid = 0.75 - y * y
+  let low = 0.5 * (0.5 + y) * (0.5 + y)
+  let across = a.a * top + b.a * mid + c.a * low
+  let down = (y - 0.5) * a.r - 2.0 * y * b.r + (y + 0.5) * c.r
+  let k = maths.hold((a.r * top + b.r * mid + c.r * low - least) / (maths.sqrt(across * across + down * down + 0.0001) * step) + 0.5, 0.0, 1.0)
   return nothing() if k <= 0.004
-  face(maths.mix(maths.mix(a.g, b.g, x), maths.mix(c.g, d.g, x), y), maths.mix(maths.mix(a.b, b.b, x), maths.mix(c.b, d.b, x), y), k, i, j, tint, grain)
+  face(a.g * top + b.g * mid + c.g * low, a.b * top + b.b * mid + c.b * low, k, i, j, tint, grain)
 
 # ---- the sea
 
