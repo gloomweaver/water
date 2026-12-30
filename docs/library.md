@@ -381,8 +381,9 @@ request is an `App` around an `App`, as `web.Logged` is.
 
 * `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256, finish: 8.s)` limits the size of a body, each wait for a client, how many connections are open at once, and the time for the last answers. There is no limit for
   the time that a handler takes.
-* **Memory:** a connection that waits for its next request takes the stack of its task ([syntax.md](syntax.md#29-structured-concurrency-cap-scope-and-chant)) and well under 1 KiB
-  besides. It has no buffer, and the text of the last request is gone. While the handler runs, the request is in memory once. While a body arrives, it can take more than its size for
+* **Memory:** a connection that waits for its next request takes about 2 KiB. It has no stack and no buffer, and the text of the last request is gone. A task takes over, with a stack
+  ([syntax.md](syntax.md#29-structured-concurrency-cap-scope-and-chant)), as soon as something arrives, so memory depends on how many requests are answered at the same time. With a scheduler of
+  your own, or in `Scope.threads()`, a waiting connection keeps its stack. While the handler runs, the request is in memory once. While a body arrives, it can take more than its size for
   a moment, so with large bodies `body` times `tasks` is what the server has to have room for at least. The operating system has buffers of its own for each connection, which
   do not count as memory of the program.
 * **Stopping:** With `SIGTERM` or Ctrl-C, `serve` takes no more connections, finishes the answers that are being made, and returns, so that `main` goes on after it. What is not done after `finish`

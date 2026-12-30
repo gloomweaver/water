@@ -242,14 +242,12 @@ fn accept_all(l: Listener, limits: Limits, app: cap App, net: cap Net) -> NetErr
         lines.push!(line)
         count.open.add(1)
         scope.spawn(fn():
-          with inner = Scope.default()
-          inner.on_exit(fn():
+          # If this has to end early, the runtime closes the connection, and the whole server ends.
+          if not answer_all(line, limits, count, app, net):
             line.state.store(GONE)
             count.open.sub(1)
             net.close(line.conn)
             slots.recv()
-          )
-          let _ = answer_all(line, limits, count, app, net)
         )
       None:
         # A task that has just finished an answer looks at `stop` after it says that it waits, so none is missed.
@@ -274,7 +272,10 @@ struct Count:
   open: AtomicInt
   stop: AtomicInt
 
-fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap Net) -> () | NetError:
+# Returns true if the task goes on with this function when the next request is there. Until then it needs no stack.
+fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap Net) -> Bool:
+  let why = __net_task<Int>(-1 - line.conn.number())
+  return false if why == 2 or why == 1 and not line.state.compare_swap(WAITS, BUSY)
   var from = Input(conn: line.conn)
   while true:
     match read_request(&from, limits, net):
@@ -285,19 +286,24 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
           from.at = 0
         let res = guarded(req, app)
         let keep = from.more and count.open.load() * 2 <= limits.tasks and count.stop.load() == 0
-        let kept = write_response(line.conn, res, req.method == "HEAD", keep, net)?
-        return () if not kept
+        match write_response(line.conn, res, req.method == "HEAD", keep, net):
+          kept: Bool:
+            return false if not kept
+          NetError:
+            return false
       e: HttpErr:
-        return refuse(line.conn, e, net)
-      None:
-        return ()
-      e: NetError:
-        return e
+        let _ = refuse(line.conn, e, net)
+        return false
+      _:
+        return false
     if from.at == from.buf.len():
       line.state.store(WAITS)
-      return () if count.stop.load() == 1
-      let more = more(&from, net)?
-      return () if not more or not line.state.compare_swap(WAITS, BUSY)
+      return false if count.stop.load() == 1
+      return true if __net_again<Int>() == 1
+      # A task of a scheduler written in Water keeps its stack.
+      let more = more(&from, net) else:
+        return false
+      return false if not more or not line.state.compare_swap(WAITS, BUSY)
 
 # A crash in the handler ends only this request. The reason is for whoever runs the server, not for the client.
 fn guarded(req: Request, app: cap App) -> Response:

@@ -222,6 +222,12 @@ bundles and auto-threading, tasks with
 * **Sockets:** Each thread asks the system only about its own connections, with an epoll or kqueue of its own, and runs the tasks that wait for them. A new connection goes to the thread that first waits for it, or to another one if that one has clearly fewer.
 * **A task that computes for long** holds up nobody. After one to two milliseconds, the other tasks of its thread go to those that are free, with the news of its connections. After ten, another thread takes over the connections. The same happens when a task waits in C code, for a file or for a program.
 
+## Connections that wait
+
+* **Without a stack:** When `http.serve` has answered a request and nothing more has arrived, the task of the connection returns from its function and gives its stack to the next task. What stays is a small record in the entry of the socket: the function with what it captured, its scope, and its time limit. When something arrives, a task begins again with the same function. `scope.cancel()`, the end of the program and a crash inside a `catch` find these records like any waiting task.
+* **Time limits:** A connection has one timer, which stays set when a wait ends early. The next wait only notes its new end. A timer that fires before that end is set again, so a busy connection touches the timers once per time limit and not with each request.
+* **Reading:** If the last read got less than it had room for, the connection is empty, and the next read waits for news before it asks the system.
+
 ## How memory works
 
 A value that needs memory has one owner, which frees it. Blocks of up to 1 KiB come from a heap in `runtime/rt.c`, and larger ones from the `malloc` of the system. All pages of this heap lie in one range of

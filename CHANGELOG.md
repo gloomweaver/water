@@ -25,6 +25,8 @@ fixes things.
 * On macOS, a program that already runs inside the sandbox of something else prints a warning, because the system then does not hold it to its own capabilities. See
   [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
 * Each thread watches the connections of its own tasks, so a server with many open connections uses all cores and answers more requests.
+* A connection of `http.serve` that waits for its next request needs no stack: 10,000 of them take about 20 MB in place of 140, and busy ones are answered faster. See
+  [docs/details.md](docs/details.md#connections-that-wait).
 * A connection that waits has no buffer any more, neither in `net.read` nor in `http.serve`, and the stacks of tasks that ended go back to the system as a whole. How
   much memory a task and a connection take is in [docs/syntax.md](docs/syntax.md#29-structured-concurrency-cap-scope-and-chant) and
   [docs/library.md](docs/library.md#web-backends-stdweb).

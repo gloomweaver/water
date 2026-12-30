@@ -1,0 +1,99 @@
+# Connections of a server that wait for their next request, and all the ways in which that wait can end
+import std.http
+import std.sched
+
+const ASK: Str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+
+struct InOrder:
+  waiting: Chan<sched.Task>
+
+impl sched.Scheduler for InOrder:
+  fn ready(self, task: sched.Task):
+    let _ = self.waiting.send(task)
+  fn next(self, worker: Int) -> sched.Task?:
+    match self.waiting.try_recv():
+      t: sched.Task -> t
+      _ -> None
+
+# Asks on three connections, lets them wait, asks twice at once, and then reads until the server closes them.
+fn visit(port: Int, out: Chan<Str>, net: cap Net) -> () | NetError | ClosedErr:
+  var all: [Conn] = []
+  for i in 0..3:
+    let c = net.connect("127.0.0.1", port, 20.s)?
+    net.write(c, ASK)?
+    let _ = net.read(c, 1000)?
+    all.push!(c)
+  for c in all:
+    net.write(c, ASK + ASK)?
+  for c in all:
+    var seen = 0
+    while seen < 2:
+      seen += net.read(c, 1000)?.split("hello").len() - 1
+  out.send("answered")?
+  var more = ""
+  for c in all:
+    more += net.read(c, 1000) ?? "error"
+    net.close(c)
+  out.send("closed {more.len()}")?
+
+fn server(l: Listener, timeout: Int, net: cap Net):
+  with app = http.App:
+    fn handle(req: http.Request) -> http.Response:
+      http.Response(body: "hello")
+  let _ = http.serve(l, http.Limits(tasks: 100, timeout: timeout), app, net)
+
+fn time_limit(l: Listener, said: Chan<Str>, net: cap Net) -> [Str | ClosedErr]:
+  with scope = Scope.default()
+  scope.spawn(() => server(l, 300.ms))
+  let all = [said.recv(), said.recv()]
+  net.stop(l)
+  all
+
+fn stop(l: Listener, said: Chan<Str>, net: cap Net) -> [Str | ClosedErr]:
+  with scope = Scope.default()
+  scope.spawn(() => server(l, 60.s))
+  let first = said.recv()
+  net.stop(l)
+  [first, said.recv()]
+
+fn cancel(l: Listener, said: Chan<Str>, net: cap Net) -> [Str | ClosedErr]:
+  with scope = Scope.default()
+  scope.spawn(() => server(l, 60.s))
+  let first = said.recv()
+  scope.cancel()
+  [first, said.recv()]
+
+fn crash(l: Listener, said: Chan<Str>, net: cap Net) -> [Str | ClosedErr]:
+  let first = Chan.new<Str>(2)
+  catch:
+    with scope = Scope.default()
+    scope.spawn(() => server(l, 60.s))
+    let _ = first.send(said.recv() ?? "nothing")
+    let _ = [0][l.port]
+  else(crash):
+    let _ = first.send("crash")
+  [first.recv(), first.recv(), said.recv()]
+
+fn scheduler(l: Listener, said: Chan<Str>, net: cap Net) -> [Str | ClosedErr]:
+  with scope = sched.scope(InOrder(waiting: Chan.new<sched.Task>(1000)), 2)
+  scope.spawn(() => server(l, 60.s))
+  let first = said.recv()
+  net.stop(l)
+  [first, said.recv()]
+
+fn main(io: cap Stdio, net: cap Net) -> () | NetError:
+  for way in ["time limit", "stop", "cancel", "crash", "scheduler"]:
+    let l = net.listen("127.0.0.1", 0)?
+    let said = Chan.new<Str>(3)
+    with scope = Scope.default()
+    scope.spawn(fn():
+      let _ = visit(l.port, said)
+      said.close()
+    )
+    let all = match way:
+      "time limit" -> time_limit(l, said)
+      "stop" -> stop(l, said)
+      "cancel" -> cancel(l, said)
+      "crash" -> crash(l, said)
+      _ -> scheduler(l, said)
+    io.print("{way}: {all}")

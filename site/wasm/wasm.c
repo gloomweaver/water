@@ -273,6 +273,8 @@ void rt_cancels(void) {}
 void rt_stoppable(void) {}
 void rt_serving(int64_t id, int64_t finish) { (void)id; (void)finish; }
 void rt_served(int64_t id) { (void)id; }
+int64_t rt_net_task(int64_t id) { (void)id; return 0; }
+int64_t rt_net_again(void) { return 0; }
 int64_t rt_catch(Caught *x) { catches++; int64_t code = x->run(x->env, x->out, x->back); catches--; return code; }
 void rt_crash_print(Str *at, Str *msg) { fflush(stdout); fprintf(stderr, "%.*s: panic: %.*s\n", (int)at->n, at->p, (int)msg->n, msg->p); }
 // The host gives a program nothing else than the functions in wasm.h, so there is nothing to lock.
