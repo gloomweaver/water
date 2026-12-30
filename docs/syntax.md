@@ -711,7 +711,7 @@ macro unless(cond, body):
 Macros are **hygienic by default** using lexical scope sets (Racket-style):
 
 * Identifiers introduced inside `quote:` resolve in the macro's definition scope and cannot capture, or be captured by, identifiers at the call site.
-* To intentionally introduce a binding visible to the caller (e.g., an anaphoric macro or DSL variable), a macro constructs an identifier with the caller's lexical context via `Ast.ident(name, ctx: call_site)`.
+* To intentionally introduce a binding visible to the caller (e.g., an anaphoric macro or DSL variable), a macro constructs an identifier with the caller's lexical context via `Ast.ident(name, ctx: call_site)`. `call_site` is the only context there is; it cannot be a node.
 
 #### Inspecting & Transforming Reader Trees (`std.ast`)
 

@@ -8,6 +8,11 @@ fixes things.
 **New:**
 
 * Floats and vectors of floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, which are one instruction each on most computers.
+* `Str` has `upper()`, for the letters A to Z.
+
+**Fixed:**
+
+* A block at the end of `Ast.group([...])` was taken for a value, so a macro could not put a function together from its parts.
 
 ## 0.3.0
 

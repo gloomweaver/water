@@ -1432,7 +1432,12 @@ Ast *rt_ast_ident(const char *pos, Str *v, int64_t at_call) {
 }
 Ast *rt_ast_list(int64_t kind, List *l) {
   Kids k = {0};
-  for (int64_t i = 0; i < l->n; i++) { Ast *a = ((Ast **)l->p)[i]; if (kind == BLOCK) add_lines(&k, a); else if (kind == GROUP) add(&k, in_line(a)); else add(&k, as_group(a)); }
+  for (int64_t i = 0; i < l->n; i++) {
+    Ast *a = ((Ast **)l->p)[i];
+    if (kind == BLOCK) add_lines(&k, a);
+    else if (kind != GROUP) add(&k, as_group(a));
+    else add(&k, a->kind == BLOCK && i && i == l->n - 1 ? a : in_line(a));  // a line can end in a block
+  }
   Ast *a = node(kind, 0); a->n = k.n; if (k.n) a->kids = k.v; return a;
 }
 int64_t rt_ast_len(Ast *a) { while (a->kind == GROUP && a->n == 1 && a->kids[0]->kind >= PARENS) a = a->kids[0]; return a->kind < PARENS ? 0 : a->n; }
