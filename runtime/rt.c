@@ -1599,6 +1599,8 @@ void rt_lock(const char *rules) {
     sb_paths(SB_READ, BASIC); sb_paths(SB_READ, DEVICES);
     sb_paths(SB_READ, (const char *const[]){"/System", "/usr/lib", "/usr/share", "/private/etc", "/private/var/db", "/private/var/run/resolv.conf", "/Library/Preferences", 0});
     if (run) {
+      // Every program looks at the names in the top folder when it starts.
+      sb_add("(allow file-read-data (literal \"/\"))", 0, "");
       sb_paths(SB_READ, (const char *const[]){"/usr", "/bin", "/sbin", "/opt", "/nix", "/dev", "/Library", "/Applications/Xcode.app", "/private/var/select", 0});
       char *dirs = strdup(getenv("PATH") ? getenv("PATH") : ""), *save = 0; if (!dirs) die_oom();
       for (char *d = strtok_r(dirs, ":", &save); d; d = strtok_r(0, ":", &save)) sb_add(SB_READ, d, "\"))");
