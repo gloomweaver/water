@@ -23,6 +23,7 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 | `Clock` | the time, `sleep` | `Clock.limit(monotonic_only: true)` | none |
 | `Rand` | random numbers of the system | none | none |
 | `Ffi.Unsafe` | C code inside the program | `Ffi.Unsafe.limit(lib: "sqlite")` | those of the C code |
+| `Eval` | `eval`, code from outside | none | `EvalError` |
 | `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
 
 * The names of 0.1.0 still work, with a note from `water check`: `Io` is `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` is part of `Fs`, `Udp` of `Net`, and `Ffi` is `Ffi.Unsafe`.
@@ -191,6 +192,50 @@ The compiler holds Water code to its capabilities. The operating system holds th
 * **If the system cannot do it, the program does not start** and says so. `water build --no-lockdown` makes a program without one. Linux needs Landlock, which came with 5.13.
 * **Cost:** about 0.1 ms when a program starts (measured on Linux), and nothing if there is nothing to hold.
 
+## `eval`: code from outside
+
+```water
+fn check(rule: Str, cpu: Int, eval: cap Eval) -> Bool | EvalError:
+  eval<Bool>(rule, env: {cpu: cpu, stage: "prod"}, caps: [])
+
+fn main(io: cap Stdio, eval: cap Eval):
+  io.print(str(check("cpu > 90 and stage == \"prod\"", 95)))  # true
+```
+
+* **The code** is a `Str`: an expression, a block whose last line is the result, or a module with a `main`. Such a `main` takes the values of `env` that it needs by their names: `fn main(cpu: Int) -> Bool:`.
+* **The type of the result** is a rule for the code, checked before anything runs. It can be left out where it is expected anyway.
+* **`env`** gives names to values. The code sees them with the types they have at the call, and nothing else of the caller. Values and result are copied, and must be plain data: numbers, `Bool`, `Str`, and lists, maps, structs and unions of these (`E137`). The code can use the struct types that appear there by name. Structs with private fields cannot be given.
+* **`caps: []`** has to be written and has to be empty. The code cannot use C, `comptime`, or macros that compute, and `import` finds only `std`.
+* **`cap Eval`** is needed for the call and can be left out like any other. So no library can run code unnoticed, and `project.water` can forbid it.
+
+### Limits
+
+`eval<Int>(code, caps: [], arena: Arena.limit(max_bytes: 16.mb), fuel: 1_000_000, timeout: 50.ms)`
+
+| Setting | Without it | Counts |
+| --- | --- | --- |
+| `fuel` | 1,000,000 | one for each call and each round of a loop, so the same code with the same values always stops at the same point |
+| `arena: Arena.limit(max_bytes: N)` | 16 MiB | all memory that the code takes |
+| `timeout` | 1 s | time on the clock in nanoseconds, for compiling and for running, each on its own |
+
+A limit that is reached gives `EvalError.OutOfFuel`, `OutOfMemory` or `TimedOut`. `Invalid` has `msg` and `line` for code that does not compile or has another type, and `Crashed` a `msg` for a failed assertion, an index out of range and the like.
+
+### How it is kept in
+
+The language gives the code no way to reach anything. Nobody has audited the compiler, so there is a second wall:
+
+* The code is compiled and runs in **another process**, which the operating system locks before it reads anything: no files, no network, no other programs, and no signals to them. On Linux a run can use about 15 system calls.
+* Memory is never writable and executable at the same moment, and a run cannot make any executable. Bounds, the depth of calls and fuel are checked in the code.
+* The answer is read as untrusted. A broken one is `Crashed`.
+* **Without a sandbox `eval` returns `EvalError.NoSandbox`** and runs nothing. `--no-sandbox` and `--no-lockdown` change nothing here.
+* Both walls can have holes, and so can the kernel. This is protection, not a proof.
+
+### What it costs
+
+* **A program carries it only if `main` takes `cap Eval`.** Then it is about 6 MB larger, and has the front half of the compiler and Cranelift in it. It needs no compiler, linker or temporary files where it runs.
+* **Time:** about 15 ms for the first call, 1 to 3 ms for new code after that, and 0.2 ms for code that ran before, also with other values (measured on Linux).
+* `eval` blocks the task that calls it. Several tasks can call it at once; there is at most one process for each core. Each run is a copy of its process that ends with it, so no run sees anything of another.
+
 ## Tests
 
 * **Pure:** A `test` without `cap` parameters. `water test` runs these, several at once, and the same way each time. Other parameters make it a property test, as before.
@@ -206,5 +251,6 @@ The compiler holds Water code to its capabilities. The operating system holds th
 * **C code:** With `Ffi.Unsafe` it can read and change all memory of the program, and use everything that `main` was given.
 * **Macros of a library** write code into your functions. They cannot use your capabilities by themselves, but a macro that makes the name of one of
   your variables on purpose, with `Ast.ident`, can. Look at the macros of a library before you use them.
+* **Speed as a signal:** Code in `eval` can take longer or shorter, and whoever measures that learns something about its values.
 * **Names of hosts:** Whoever controls the DNS of an allowed name decides which machine it is.
 * **Mistakes** in the compiler, the runtime or the sandbox. See [SECURITY.md](../SECURITY.md).

@@ -2,7 +2,7 @@
 # Builds the Water compiler: the last release builds compiler/, and the result builds it again. So the one in
 # target/bootstrap/water was made by the current code, and compiler/ can only use what the last release understands.
 #
-#   --backend   builds the Cranelift backend with cargo, even if the one in the release has the same source
+#   --backend   builds what is in Rust with cargo, even if the release has it from the same source
 set -eu
 version=0.2.0
 sums="
@@ -44,11 +44,12 @@ if [ ! -d "$release" ]; then
 fi
 
 if [ -z "$backend" ] && [ "$(cat "$release/backend.id")" = "$(./backend/id.sh)" ]; then
-  cp "$release/water-cranelift" "$out/"
+  cp "$release/water-cranelift" "$release/libwater_jit.a" "$out/"
 else
-  need cargo "to build backend/cranelift"
-  cargo build --quiet --release --locked --manifest-path backend/cranelift/Cargo.toml --target-dir target
-  cp target/release/water-cranelift "$out/"
+  need cargo "to build what is in backend/"
+  for part in cranelift jit; do cargo build --quiet --release --locked --manifest-path backend/$part/Cargo.toml --target-dir target; done
+  cp target/release/water-cranelift target/release/libwater_jit.a "$out/"
+  strip -S "$out/libwater_jit.a"
 fi
 export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
@@ -58,4 +59,6 @@ export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 "$release/water" build compiler/main.water -o "$out/first"
 "$out/first" build --release compiler/main.water -o "$out/water"
 rm "$out/first"
+# The other half of programs that use `eval`
+./backend/worker.sh "$out/water" "$out"
 echo "built $out/water"

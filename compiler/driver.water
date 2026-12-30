@@ -48,6 +48,7 @@ struct Host:
   broken: [Str] = []
   # Texts that an editor has not saved yet, by path
   open: Map<Str, Str> = Map()
+  inside: Bool = false  # as in `Loader`
 
   # Whether to go on without `part`
   fn skip(self: inout Self, e: Error, part: Node) -> Bool:
@@ -74,6 +75,7 @@ struct Loader:
   homes: [Int] = []
   project: manifest.Project = manifest.Project()
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
+  inside: Bool = false  # whether this is code for `eval`, which can import only `std`
 
   # `path:line:col: error[code]: message`, with the source line
   fn show(self, e: Error) -> Str:
@@ -356,6 +358,7 @@ fn path_stem(p: Str) -> Str:
   path.stem(p)
 
 fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -> Int | Error:
+  return fail("E130", pos, "code for `eval` cannot use C") if l.inside
   let key = "#{dir} {header}"
   return l.done[key] if l.done.has(key)
   let k = l.p.mods.len()
@@ -368,6 +371,7 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   k
 
 fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap System) -> Int | Error:
+  return fail("E130", pos, "code for `eval` can import only `std`") if l.inside and not given.starts_with("std.")
   match given:
     # Their contents are in the prelude.
     "std.core" | "std.fs" | "std.sync" | "std.net":
@@ -632,6 +636,7 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
     message = out.text()
 
 fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro, sys: cap System) -> Running | Error:
+  return fail("E130", call.pos, "code for `eval` cannot use `{call.text}`, because that macro runs code itself") if host.inside
   let before = sizes(p)
   var skipped = Map()
   if m.module == p.mods.len():
@@ -822,6 +827,7 @@ fn loader(flags: [Str], limit: Int) -> Loader:
   l.p.unlocked = flags.contains("--no-lockdown")
   l.p.unboxed = flags.contains("--no-sandbox")
   l.p.live = flags.contains("--live")
+  l.p.internal = flags.contains("--internal")
   l
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
@@ -1040,6 +1046,14 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
   else:
     write(source, code)?
     tool([helper(), source, made])?
+  if code.contains("\n\tcall $rt_eval_start()"):
+    # The compiler for the code, which runs in a process of its own
+    parts.push!(object(dir, "eval-" + fnv(files.EVAL), files.EVAL, ["-O2"], cc)?)
+    for name in ["libwater_eval.a", "libwater_jit.a"]:
+      let part = path.join(folder(helper(sys.env)), name)
+      if not exists(part, sys.files):
+        return IoError(msg: "this program uses `eval`, which needs {part}, a file that comes with Water")
+      parts.push!(part)
   var command = [cc, "-o", exe, made]
   for x in parts:
     command.push!(x)

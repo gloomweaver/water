@@ -36,6 +36,75 @@ fn qbe(ir: Str, platform: Str) -> Str:
         out += "section \".data.rel.ro\" \"aw\"\n"
       out += l + "\n"
   out
+# The program without functions and data that nothing can reach. The checker compiles everything that a program imports, and most of
+# that is never used.
+struct Piece:
+  from: Int
+  to: Int
+fn reachable(code: Str) -> Str:
+  var pieces: [Piece] = []
+  var by_name = Map<Str, Int>()
+  var todo: [Int] = []
+  var at = 0
+  let n = code.len()
+  while at < n:
+    # A function ends with a line that is only `}`, and anything else is one line.
+    let from = at
+    let start = code[at..min(at + 16, n)]
+    at = line_end(code, at)
+    if start.starts_with("function") or start.starts_with("export"):
+      while at < n and code[at] != 125:
+        at = line_end(code, at)
+      at = line_end(code, at)
+    if start.starts_with("export") or not start.starts_with("function") and not start.starts_with("data"):
+      todo.push!(pieces.len())
+    # The first name is its own.
+    let name = next_name(code, from, at)
+    if name < at:
+      by_name.set!(code[name..name_end(code, name)], pieces.len())
+    pieces.push!(Piece(from: from, to: at))
+  var found = pieces.map(x => false)
+  while not todo.is_empty():
+    let k = todo.pop!() ?? 0
+    if not found[k]:
+      found[k] = true
+      var name = next_name(code, pieces[k].from, pieces[k].to)
+      while name < pieces[k].to:
+        let end = name_end(code, name)
+        match by_name.get(code[name..end]):
+          i: Int:
+            if not found[i]:
+              todo.push!(i)
+          None -> ()
+        name = next_name(code, end, pieces[k].to)
+  var out = []
+  for k in 0..pieces.len():
+    if found[k]:
+      out.push!(code[pieces[k].from..pieces[k].to])
+  out.join("")
+fn line_end(code: Str, from: Int) -> Int:
+  var at = from
+  while at < code.len():
+    at += 1
+    return at if code[at - 1] == 10
+  at
+# Where the next `$` is before `to`, or `to`. Texts have no names in them.
+fn next_name(code: Str, from: Int, to: Int) -> Int:
+  var at = from
+  while at < to:
+    let c = code[at]
+    return at if c == 36
+    at += 1
+    if c == 34:
+      while code[at] != 34:
+        at += if code[at] == 92 then 2 else 1
+      at += 1
+  to
+fn name_end(code: Str, from: Int) -> Int:
+  var at = from + 1
+  while at < code.len() and is_name(code[at]):
+    at += 1
+  at
 # macOS keeps the register x18 for itself and may clear it at any time, but QBE 1.2 uses it. It never holds a value during a call, so
 # any register of that kind can take its place, if the function has one left.
 fn without_x18(assembly: Str) -> Str | ParseError:

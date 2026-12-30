@@ -340,6 +340,10 @@ column(gap: 8):
 * **Blocks in headers:** After `if`, `while`, `for` and `match`, the `Block` belongs to that statement and never to a call or macro in the expression. Parentheses change that.
 * **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
 
+**Units:** `16.mb` is a number of bytes and `50.ms` one of nanoseconds. `kb`, `mb` and `gb` count by 1024, and there are `us`, `ms` and `s`. They stand directly after a whole decimal number in the source; `x.ms` is a field and `5.s()` a call.
+
+**Values for other code:** The argument `env:` can be a list of names with values in braces, `env: {cpu: 95, stage: "prod"}`. Only `eval` takes one. [permissions.md](permissions.md) describes it.
+
 ### 2.6 Match
 
 ```ebnf

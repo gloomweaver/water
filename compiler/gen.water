@@ -8,6 +8,7 @@ import builtin
 import limits
 import rules
 import emit
+import ir
 import walk
 import tasks
 import notes
@@ -1144,6 +1145,7 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
       v
     c: ast.Call -> call(&g, p, c, c.changes, w, e.pos)
     ast.Inst -> fail("E100", e.pos, "type arguments need a call after them")
+    ast.Env -> fail("E100", e.pos, "only `eval` takes names with values")
     t: ast.Try -> try_value(&g, p, t.of[0], e.pos)
     t: ast.TypeTest -> type_test(&g, p, t, e.pos)
     i: ast.If -> if_value(&g, p, i, w, e.pos)
@@ -3362,7 +3364,9 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
   var v = unit()
   match base.kind:
     n: Name:
-      if is_local(&g, n)?:
+      # The capability for `eval` may have its name.
+      let l = local_of(&g, n)?
+      if l.found() and not (n.s == "eval" and g.ts.kind(l.t) == CAP):
         v = call_function(&g, p, f, args, mem, amp, pos)?
       else:
         no_amp(amp, pos)?
@@ -3981,11 +3985,18 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   merge(&g, p, both, end, ut, pos)
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
-  return intrinsic(&g, p, n.s[2..n.s.len()], types, args) if module == 0 and n.s.starts_with("__")
+  let inside = module == 0 or p.internal and module == p.mods.len() - 1
+  return intrinsic(&g, p, n.s[2..n.s.len()], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
     match d.decl.kind:
       prog.FUN:
+        if d.module == 0 and n.s == "eval":
+          let mark = g.fs[g.top].locals.len()
+          let c = eval_args(&g, p, types, args, want, pos)?
+          let v = run(&g, p, emit.FnRef(module: 0, fun: d.decl.at), [c.t], None, NO_EXPR, c.args, mem, pos)?
+          emit.cut(&g.fs[g.top].locals, mark)
+          return v
         unshared(&g, false, NO_EXPR, args)?
         return run(&g, p, emit.FnRef(module: d.module, fun: d.decl.at), types, None, NO_EXPR, args, mem, pos)
       prog.C_FUN:
@@ -4126,6 +4137,25 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let native = g.version!(p, std_fn(p, "native_Fs_read").expect("the prelude has it"), true)
       let r = g.l!("call $rt_fs_system(l {v.r}, l $limit_Fs_read, l {native})")
       return V(t: BOOL, r: r)
+    # The bytes of a value for another program, and a value from such bytes
+    "send":
+      let v = expr(&g, p, args[0].value, ANY)?
+      return packed(&g, v)
+    "eval_run":
+      let v = expr_ty(&g, p, args[0].value, STR)?
+      let s = g.slot!(24)
+      g.o!("call $rt_eval_run(l {s}, l {v.r})")
+      let out = g.val(STR, s, 0)
+      return g.temp!(out)
+    "take":
+      let from = expr_ty(&g, p, args[0].value, STR)?
+      let room = expr_ty(&g, p, args[1].value, INT)?
+      g.o!("call $rt_take_from(l {from.r}, l {room.r})")
+      let s = g.slot_for!(ret)
+      g.take_part!(ret, s)
+      let r = g.load!(ret, s)
+      let v = g.val(ret, r, 0)
+      return g.temp!(v)
     "replace":
       let x = expr_ty(&g, p, args[1].value, ret)?
       let v = consume(&g, x, args[1].value)?
@@ -4159,6 +4189,92 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
   let r = g.emit_call!("$rt_" + name, "", xs, ret)
   let v = g.val(ret, r, 0)
   g.temp!(v)
+# The bytes of a value as a text
+fn packed(g: inout Gen, v: V) -> V:
+  let a = g.at_home!(v.t, v.r)
+  g.o!("call $rt_show_begin()")
+  g.send_part!(v.t, a)
+  let s = g.slot!(24)
+  g.o!("call $rt_show_end(l {s})")
+  let out = g.val(STR, s, 0)
+  g.temp!(out)
+
+# `eval<T>(code, env: {...}, caps: [], ...)` becomes a call of `eval` in the prelude, which gets the names and types of the values as
+# texts, and the values as bytes.
+fn eval_args(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos: Pos) -> EvalCall | Error:
+  var t = -1
+  if types.len() == 1:
+    t = types[0]
+  else if want >= 0:
+    let kept = g.ts.side(want, true)
+    t = g.union!(p, kept)
+  return fail("E113", pos, "`eval` needs the type of the result, as in `eval<Bool>(code, caps: [])`") if t < 0 or g.ts.open(t)
+  var made = Map<Str, Str>()
+  let result = source_of(g, p, t, &made, pos, "the result")?
+  var out: [ast.Arg] = []
+  var names: [Str] = []
+  var values: [Expr] = []
+  var sealed = false
+  for a in args:
+    let k = a.value.kind
+    match a.label:
+      "env":
+        let given = match k:
+          v: ast.Env -> v.args
+          _:
+            return fail("E100", a.value.pos, "`env` is written `env: {{name: value}}`")
+        for x in given:
+          return fail("E118", x.at, "`" + x.label + "` is given twice") if reader.any(names, n => n.starts_with(x.label + ":"))
+          let v = expr(&g, p, x.value, ANY)?
+          return fail("E113", x.value.pos, "the type of `" + x.label + "` is not known here") if g.ts.open(v.t)
+          names.push!(x.label + ": " + source_of(g, p, v.t, &made, x.value.pos, "`" + x.label + "`")?)
+          let n = Name(s: "eval{values.len()}", mark: prog.SYSTEM, pos: pos)
+          bind_value(&g, n, packed(&g, v))
+          values.push!(Expr(pos: pos, kind: n))
+      "caps":
+        let none = if k is ast.ListOf then k.items.is_empty() else false
+        return fail("E105", a.value.pos, "code from outside gets no capabilities, so this has to be `caps: []`") if not none
+        sealed = true
+      "arena":
+        out.push!(ast.Arg(label: "max_bytes", value: arena_limit(a.value)?, at: a.at))
+      _ -> out.push!(a)
+  return fail("E105", pos, "write what the code may use: `caps: []`, which is nothing") if not sealed
+  for d in EVAL_LIMITS:
+    if not reader.any(out, a => a.label == d.name):
+      out.push!(ast.Arg(label: d.name, value: Expr(pos: pos, kind: ast.Num(text: str(d.most)))))
+  out.push!(ast.Arg(label: "takes", value: literal_of(pos, names.join("\n"))))
+  out.push!(ast.Arg(label: "gives", value: literal_of(pos, result)))
+  out.push!(ast.Arg(label: "types", value: literal_of(pos, made.values().join("\n"))))
+  out.push!(ast.Arg(label: "values", value: Expr(pos: pos, kind: ast.Joined(parts: values))))
+  EvalCall(t: t, args: out)
+fn literal_of(pos: Pos, s: Str) -> Expr:
+  let t = str([s])
+  Expr(pos: pos, kind: ast.Text(text: t[1..t.len() - 1]))
+# What `eval` allows if the call does not say it: bytes, calls and rounds of loops, and nanoseconds
+struct EvalLimit:
+  name: Str
+  most: Int
+const EVAL_LIMITS = [EvalLimit(name: "max_bytes", most: 16777216), EvalLimit(name: "fuel", most: 1000000), EvalLimit(name: "timeout", most: 1000000000)]
+struct EvalCall:
+  t: Int
+  args: [ast.Arg]
+fn source_of(g: Gen, p: Prog, t: Int, made: inout Map<Str, Str>, pos: Pos, what: Str) -> Str | Error:
+  match g.ts.spelled(p, t, &made):
+    s: Str -> s
+    e: types.NoSource -> fail("E137", pos, what + " cannot be copied to or from other code: " + e.why)
+# `N` in `Arena.limit(max_bytes: N)`
+fn arena_limit(e: Expr) -> Expr | Error:
+  let c = e.kind
+  if c is ast.Call:
+    if show_path_of(c.of[0]) == "Arena.limit" and c.args.len() == 1 and c.args[0].label == "max_bytes":
+      return c.args[0].value
+  fail("E100", e.pos, "the memory of `eval` is written `arena: Arena.limit(max_bytes: 16.mb)`")
+fn show_path_of(e: Expr) -> Str:
+  match e.kind:
+    n: Name -> n.s
+    m: ast.Member -> show_path_of(m.of[0]) + "." + m.name
+    _ -> ""
+
 fn place_root(g: inout Gen, a: Expr) -> Root | Error:
   match walk.changed_arg(a):
     n: Name -> local_of(&g, n)?.root
@@ -5214,6 +5330,7 @@ fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
 const MAIN = 0
 const TESTS = 1
 const CHECK = 2
+const EVAL = 3
 
 # The IR of a program, and the `comptime` code in it that still has no result. With such code, the program is one that computes it.
 struct Output:
@@ -5263,11 +5380,51 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
   return output(&g, p) if at < 0 and entry == CHECK
   return fail("E121", Pos(file: 1, line: 1, col: 1), "there is no `fn main`") if at < 0
+  if entry == EVAL:
+    eval_program(&g, p, emit.FnRef(module: m, fun: at))?
+    drain(&g, p)?
+    return output(&g, p)
   let done = main_program(&g, p, emit.FnRef(module: m, fun: at))
   if done is Error:
     g.go_on!(p, done, emit.Start())?
   drain(&g, p)?
   output(&g, p)
+# The entry point of code for `eval`: it reads the values, calls `main` and writes the result. `eval_shape` has the types.
+fn eval_program(g: inout Gen, p: Prog, main: emit.FnRef) -> () | Error:
+  let env = Env(module: main.module)
+  let shape = p.funs[p.mods[main.module].decls["eval_shape"].at]
+  let f = p.funs[main.fun]
+  let given = param_types(&g, p, shape, env)?
+  let wanted = param_types(&g, p, f, env)?
+  let ret = ret_type(&g, p, shape, env)?
+  let gives = ret_type(&g, p, f, env)?
+  return fail("E100", f.name.pos, "`main` has to give `{g.ts.show(ret)}`, not `{g.ts.show(gives)}`") if not g.ts.same(gives, ret)
+  g.begin!()
+  var slots = []
+  for x in given:
+    let s = g.slot_for!(x.t)
+    g.take_part!(x.t, s)
+    slots.push!(s)
+  g.o!("call $rt_eval_taken()")
+  var args = []
+  for x in wanted:
+    var k = 0
+    while k < given.len() and given[k].name.s != x.name.s:
+      k += 1
+    return fail("E101", x.name.pos, "`env` has no `{x.name.s}`") if k == given.len()
+    return fail("E100", x.name.pos, "`{x.name.s}` is `{g.ts.show(given[k].t)}` in `env`, not `{g.ts.show(x.t)}`") if not g.ts.same(given[k].t, x.t)
+    return fail("E105", x.name.pos, "`main` cannot change what `env` gives it") if x.mode != ast.LET
+    args.push!(emit.Pass(t: x.t, r: g.load!(x.t, slots[k])))
+  let sym = g.instance!(p, main)
+  let r = g.emit_call!(sym, "", args, ret)
+  let at = g.at_home!(ret, r)
+  g.o!("call $rt_show_begin()")
+  g.send_part!(ret, at)
+  # The process ends here, and all memory with it.
+  g.o!("call $rt_eval_give()")
+  g.o!("ret 0")
+  close_export(&g, "export function w $water_main()")
+  ()
 # The entry point for a program that the runtime drives.
 fn serve(g: inout Gen, lock: Str, call: Str):
   g.out += "export function w $water_main() {{\n@start\n{lock}\t%r =w {call}\n\tret %r\n}}\n"
@@ -5373,7 +5530,12 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
     g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
     let locked = lock(&g, p, [], "macro ")?
     serve(&g, locked, "call $rt_comptime_serve(l $sites, l {n})")
-  Output(ir: g.cdefs + g.out, sites: g.sites)
+  var code = ir.reachable(g.cdefs + g.out)
+  if code.contains("\n\tcall $rt_eval_run("):
+    # The process that starts workers has to be there before the lockdown.
+    let start = "export function w $water_main() {{\n@start\n"
+    code = code.replace(start, start + "\tcall $rt_eval_start()\n")
+  Output(ir: code, sites: g.sites)
 
 # A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
 fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Error:

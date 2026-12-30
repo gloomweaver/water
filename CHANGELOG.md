@@ -25,9 +25,13 @@ fixes things.
 * `water build`, `run`, `check` and `ir` need no file name in a project. `water config` prints what the project and the environment allow.
 * Macros can ask for `Fs` and `Proc`, if `project.water` allows it. `std.embed` puts files into the program.
 * `Clock.monotonic`, for measuring time.
+* `eval<Bool>("cpu > 90", env: {cpu: 95}, caps: [])` compiles code from outside and runs it in a locked process of its own, with limits on steps, memory and
+  time. It needs `cap Eval`. Programs without it carry nothing for it. See [docs/permissions.md](docs/permissions.md).
+* Sizes and times can have a unit: `16.mb`, `50.ms`.
 
 **Changed:**
 
+* Programs hold only the functions that they can reach.
 * The numbers inside `File`, `Conn`, `Listener`, `UdpSocket` and `Child` are private. Stand-ins for tests are made with `Conn.fake(1, peer)` and the like.
 
 **Fixed:**

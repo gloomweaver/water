@@ -19,6 +19,7 @@ not mean that somebody tried to break it.
 | `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Fs` | Experimental. Tested with fixed cases. |
 | `cap Net`, `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, in a sandbox of the operating system. See below. |
+| `eval` | Experimental. Tested with hostile code, in a process that can reach nothing. The compiler itself reads that code. |
 | C interop | Experimental, and unsafe by nature. See below. |
 
 ## What Water protects

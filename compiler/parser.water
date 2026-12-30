@@ -1133,6 +1133,11 @@ struct Parser:
       return wrong(gs, at, "G012", "expected a member name") if not is_kind(gs, at, reader.ID)
       let member = gs[at.i].kids[at.p]
       at.p += 1
+      let n = a.kind
+      if n is ast.Num and not is_kind(gs, at, reader.PARENS):
+        let one = unit_size(member.text)
+        if one is Int:
+          return self.postfix!(gs, &at, scaled(n.text, one, pos)?)
       let marked = eat(gs, &at, "!")
       if marked and not is_kind(gs, at, reader.PARENS):
         return wrong(gs, at, "G007", "`!` marks a call that changes its receiver: `x.name!(...)`")
@@ -1148,7 +1153,14 @@ struct Parser:
       if is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":"):
         label = gs[i].kids[0].text
         at.p = 2
-      out_.push!(ast.Arg(label: label, value: self.expr!(gs, &at, 0)?, at: first))
+      if label == "env" and is_kind(gs, at, reader.BRACES):
+        let values = self.args!(gs[i].kids[2].kids)?
+        for v in values:
+          return reader.fail("G005", v.at, "write `name: value`; the code sees the value under this name") if v.label == ""
+        at.p += 1
+        out_.push!(ast.Arg(label: label, value: Expr(pos: gs[i].kids[2].pos, kind: ast.Env(args: values)), at: first))
+      else:
+        out_.push!(ast.Arg(label: label, value: self.expr!(gs, &at, 0)?, at: first))
       done(gs, at)?
     out_
 
@@ -1376,6 +1388,22 @@ fn attribute(gs: [Node], i: Int) -> ast.Attribute | Error:
     at.p += 1
   done(gs, at)?
   ast.Attribute(call: gs[i])
+
+# What `16.mb` and `50.ms` count: bytes and nanoseconds
+fn unit_size(name: Str) -> Int?:
+  match name:
+    "kb" -> 1024
+    "mb" -> 1024 * 1024
+    "gb" -> 1024 * 1024 * 1024
+    "us" -> 1000
+    "ms" -> 1000 * 1000
+    "s" -> 1000 * 1000 * 1000
+    _ -> None
+fn scaled(text: Str, one: Int, pos: Pos) -> Expr | Error:
+  let n = text.replace("_", "").parse_int() else:
+    return reader.fail("G007", pos, "a unit stands after a whole number, as in `16.mb` or `50.ms`")
+  return reader.fail("G007", pos, "this number is too large") if n > 0x7fffffffffffffff / one
+  Expr(pos: pos, kind: ast.Num(text: str(n * one)))
 
 # A number, string, character or `()`
 fn literal(t: Node, sign: Str) -> Expr:

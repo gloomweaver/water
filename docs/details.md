@@ -6,7 +6,7 @@ What the [README](../README.md) leaves out. The language itself is in [syntax.md
 
 `bootstrap.sh` downloads the compiler of the last release and compares it with the checksum at the top of the script. That one builds
 the current compiler, which then builds itself, so the result does not depend on how the release makes code. Rust is only needed after a change to
-`backend/cranelift`, the one part that is not written in Water: the release brings a finished program made from it.
+`backend/`, the one part that is not written in Water: the release brings what is made from it.
 
 On GitHub, the result builds the compiler once more. Both have to be the same file, byte for byte, and pass all tests. A release needs that too.
 
@@ -91,6 +91,8 @@ bundles and auto-threading, tasks with
   which files they may read.
 - `std.path`: parts of paths, walks through folders, and `make_dirs`.
 - `std.test`: `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv` and `FakeStdio`, which stand in for the capabilities of the system in tests.
+- `eval(code, env: {name: value}, caps: [])` runs code from outside. [permissions.md](permissions.md) has its limits. Files that it needs, `libwater_jit.a` and `libwater_eval.a`,
+  stand next to `water-cranelift`.
 - `cap Rand` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
   start of `std/cli.water`.
@@ -168,7 +170,8 @@ bundles and auto-threading, tasks with
 | `embed` | writes the library and the runtime into the compiler |
 
 `docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
-`runtime/rt.c` the C runtime, and `std/prelude.water` has the built-in names written in Water.
+`backend/jit` makes machine code in memory for `eval`, `compiler/worker.water` and `runtime/worker.c` are the process that runs it and
+`runtime/eval.c` its other end, `runtime/rt.c` the C runtime, and `std/prelude.water` has the built-in names written in Water.
 
 ## Tests
 

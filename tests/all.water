@@ -45,8 +45,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
   if wanted(parts, "memory"):
     for f in tests_in("tests/run", ".water")?:
       # A failing test stops in the middle of a function, which leaves its memory behind.
-      # The tests of the lockdown need one.
-      if not is_tests(f) and not f.contains("/lockdown/"):
+      # The tests of the lockdown need one, and so do the processes of `eval`.
+      if not is_tests(f) and not f.contains("/lockdown/") and path.stem(f) != "eval":
         jobs.push!(Job(kind: "memory", name: f))
   if wanted(parts, "check"):
     for f in tests_in("tests/check", ".txt")?:
@@ -165,6 +165,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "lint" -> lint(j, set, w)
     "init" -> init(set)
     "usage" -> usage(set)
+    "size" -> size(set, w)
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
     "option" -> option(j, set, w)
@@ -262,11 +263,23 @@ fn options(jobs: inout [Job]):
   for bad in ["0", "x", ""]:
     jobs.push!(Job(kind: "option", name: "check --macro-timeout=" + bad, src: spin, want: "--macro-timeout needs"))
   jobs.push!(Job(kind: "init", name: "water init"))
+  jobs.push!(Job(kind: "size", name: "programs without `eval`"))
   jobs.push!(Job(kind: "usage", name: "water without a command"))
 # The extension for VS Code looks for `lsp` in this text. It has to come without a project too.
 fn usage(set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, [], [], "")?
   if (o.out + o.err).contains("\n  lsp ") then "" else "  {o.out}{o.err}"
+# A program carries the compiler and the JIT only if `main` takes `cap Eval`. A function that nothing calls adds no byte.
+fn size(set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let file = "{set.dir}/s{w}"
+  let rule = "fn rule(code: Str, eval: cap Eval) -> Int | EvalError:\n  eval(code, caps: [])\n"
+  var sizes = []
+  for src in ["fn main(io: cap Stdio):\n  io.print(\"1\")\n", rule + "fn main(io: cap Stdio):\n  io.print(\"1\")\n", rule + "fn main(io: cap Stdio, eval: cap Eval):\n  io.print(str(rule(\"1\")))\n"]:
+    sys.fs.write(file + ".water", src)?
+    let o = water(set, [], ["build", file + ".water", "-o", file], "")?
+    return o.err if o.code != 0
+    sizes.push!((sys.fs.info(file)?).size)
+  if sizes[0] == sizes[1] and sizes[0] < 1.mb and sizes[2] > 1.mb then "" else "  sizes {sizes}"
 # Starts projects in a new folder and in one with files, and looks at what they got.
 fn init(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/new/my app"

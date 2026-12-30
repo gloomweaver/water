@@ -1,0 +1,65 @@
+# The program that compiles and starts code for `eval`. It is no part of the compiler: a program that uses `eval` carries it. `runtime/worker.c` has
+# the half that talks to that program and starts the code. Nothing here can open files or reach the network: the process is locked.
+import driver
+import emit
+import files
+import gen
+import reader
+import types
+
+fn main(sys: cap driver.System) -> () | reader.Error:
+  let base = evaluator()?
+  while true:
+    let job = __take<EvalJob>(__worker_next<Str>(), 1.gb)
+    if not __take_ok<Bool>():
+      __worker_refuse<()>("the values cannot be read", 0)
+      continue
+    # Only the values of the last run may differ.
+    let key = [job.code, job.takes, job.gives, job.types].join("\0")
+    if not __worker_has<Bool>(key):
+      match evaluate(base, job):
+        ir: Str -> __worker_add<()>(key, ir)
+        e: Invalid:
+          __worker_refuse<()>(e.msg, e.line)
+          continue
+    __worker_run<()>(job.values, job.max_bytes, job.fuel, job.timeout)
+
+# The IR of code for `eval`, for the worker. The code is one expression or block, or a module with a `main`. `main` takes the values
+# that it needs by their names.
+fn evaluate(base: driver.Loader, job: EvalJob, sys: cap driver.System) -> Str | Invalid:
+  var l = base
+  var top = false
+  var empty = true
+  for line in job.code.lines():
+    top = top or line.starts_with("fn main(")
+    empty = empty and (line.trim() == "" or line.trim().starts_with("#"))
+  return Invalid(msg: "there is no code", line: 1) if empty
+  # Other code becomes the body of `main`.
+  let code = if top then job.code else "fn main({job.takes.replace("\n", ", ")}) -> {job.gives}:\n" + job.code.lines().map(x => "  " + x).join("\n")
+  let shift = if top then 0 else 1
+  let all = code + "\n" + job.types + "\nfn eval_shape({job.takes.replace("\n", ", ")}) -> {job.gives}:\n  panic(\"\")\n"
+  let last = job.code.lines().len()
+  l.p.shift = shift
+  match evaluate_in(&l, all):
+    s: Str -> s
+    e: reader.Error:
+      let line = e.pos.line - shift
+      Invalid(msg: e.msg, line: if l.sources[e.pos.file].path == EVAL_FILE and line <= last then max(line, 1) else 0)
+error Invalid:
+  msg: Str
+  line: Int
+const EVAL_FILE = "eval.water"
+# What all code for `eval` has in common
+fn evaluator(sys: cap driver.System) -> driver.Loader | reader.Error:
+  var l = driver.Loader(flags: [], limit: 0, inside: true, host: driver.Host(inside: true))
+  let core = files.library("").expect("the prelude")
+  let first = driver.add_source(&l, "std/prelude.water", core)
+  driver.module(&l, "", "", first, "std/prelude.water", core)?
+  l
+fn evaluate_in(l: inout driver.Loader, code: Str, sys: cap driver.System) -> Str | reader.Error:
+  let file = driver.add_source(&l, EVAL_FILE, code)
+  driver.module(&l, "main", "", file, EVAL_FILE, code)?
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), true)
+  let made = gen.program(&g, l.p, gen.EVAL)?
+  return reader.fail("E130", made.sites[0].pos, "code for `eval` cannot use `comptime`") if not made.sites.is_empty()
+  made.ir

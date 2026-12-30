@@ -1,0 +1,91 @@
+# `eval`: values there and back, what the code may not do, and its limits
+struct Point:
+  x: Int
+  y: F64
+struct Shape:
+  name: Str
+  points: [Point]
+  tag: Int | Str | None
+error Odd:
+  n: Int
+
+fn show(what: Str, x: Int | EvalError, io: cap Stdio):
+  io.print("{what}: {x}")
+fn attempt(code: Str, io: cap Stdio, eval: cap Eval):
+  let first = code.lines().get(0) ?? ""
+  show(first[0..min(40, first.len())], eval<Int>(code, env: {}, caps: []))
+
+fn main(io: cap Stdio, eval: cap Eval):
+  # values of all kinds, there and back
+  let s = Shape(name: "é\0\"", points: [Point(x: 1, y: 0.5), Point(x: -9223372036854775807, y: -0.0)], tag: "t")
+  io.print("{eval<Shape>("s", env: {s: s}, caps: [])}")
+  io.print("{eval<[Point]>("s.points.filter(p => p.x > 0)", env: {s: s}, caps: [])}")
+  io.print("{eval<Map<Str, [Int?]>>("var m = Map()\nfor i in 0..n:\n  m.set!(str(i), [i, None])\nm", env: {n: 3}, caps: [])}")
+  io.print("{eval<U8>("b", env: {b: U8(255)}, caps: [])}")
+  io.print("{eval<()>("()", env: {}, caps: [])}")
+  io.print("{eval<Int | Odd>("Odd(n: 3)", env: {}, caps: [])}")
+  let big = "x".repeat(3_000_000)
+  io.print("{eval<Int>("t.len()", env: {t: big}, caps: [])}")
+  match eval<Str>("t + t", env: {t: big}, caps: []):
+    t: Str -> io.print("{t.len()}")
+    e: EvalError -> io.print("{e}")
+  # nothing outside can be reached
+  attempt("import std.path\nfn main() -> Int:\n  path.name(\"a/b\").len()")
+  attempt("import other\nfn main() -> Int:\n  1")
+  attempt("#import \"stdio.h\" as c\nfn main() -> Int:\n  1")
+  attempt("fn main(fs: cap Fs) -> Int:\n  1")
+  attempt("fn f(fs: cap Fs) -> Int:\n  1\nfn main() -> Int:\n  f()")
+  attempt("comptime(1 + 1)")
+  attempt("macro m(x):\n  x\nfn main() -> Int:\n  m(2)")
+  attempt("macro m(x):\n  var a = [x]\n  a[0]\nfn main() -> Int:\n  m(2)")
+  attempt("eval<Int>(\"1\", caps: [])")
+  attempt("__eval_run<Int>()")
+  attempt("dbg(4)")
+  attempt("hidden")
+  attempt("panic(\"no\")")
+  attempt("assert(1 == 2)\n1")
+  attempt("1 / 0")
+  attempt("[1, 2, 3][7]")
+  attempt("let t = \"a\".repeat(1_000_000_000)\nt.len()")
+  attempt("")
+  attempt("1 +")
+  attempt("\"open")
+  attempt("fn main(q: Int) -> Int:\n  q")
+  attempt("fn main() -> Str:\n  \"\"")
+  attempt("fn main() -> Int:\n  1\nfn main() -> Int:\n  2")
+  attempt("var n = 0\nwhile true:\n  n += 1\nn")
+  attempt("var xs = [1]\nwhile true:\n  xs = xs + xs\n1")
+  attempt("fn f(n: Int) -> Int:\n  f(n + 1) + 1\nfn main() -> Int:\n  f(0)")
+  attempt("fn eval_shape() -> Int:\n  1\nfn main() -> Int:\n  1")
+  attempt("1\nfn eval_shape():\n  ()")
+  show("fuel 10", eval<Int>("var n = 0\nfor i in 0..5:\n  n += i\nn", env: {}, caps: [], fuel: 10))
+  show("fuel 3", eval<Int>("var n = 0\nfor i in 0..5:\n  n += i\nn", env: {}, caps: [], fuel: 3))
+  show("fuel -1", eval<Int>("1", env: {}, caps: [], fuel: -1))
+  show("time 0", eval<Int>("1", env: {}, caps: [], timeout: 0))
+  show("mem 0", eval<Int>("[1].len()", env: {}, caps: [], arena: Arena.limit(max_bytes: 0)))
+  # many at once
+  let sums = Chan.new<Int>(64)
+  with scope: Scope = Scope.default()
+  for i in 0..40:
+    scope.spawn(() => sums.send(eval<Int>("i * k", env: {i: i, k: 2}, caps: []).value_or(-1)).expect("open"))
+  var sum = 0
+  for _ in 0..40:
+    sum += sums.recv().expect("a sum")
+  io.print("{sum}")
+  # odd code
+  attempt("let c = Chan.new<Int>(1)\n1")
+  attempt("assert(1 == 2)\n1")
+  attempt("assert(1 == 2, \"why\")\n1")
+  attempt("")
+  attempt("   ")
+  attempt("# only a comment")
+  attempt("let x = 1")
+  attempt("\t1")
+  attempt("1\r\n")
+  attempt("\0")
+  attempt("import std.json\nfn main() -> Int:\n  match json.parse(\"[1, 2]\"):\n    j: json.Json -> j.len()\n    e: json.JsonErr -> -1")
+  attempt("import std.http\nfn main() -> Int:\n  1")
+  attempt("Fs.limit(read: \"x\")")
+  attempt("struct S:\n  a: Int\nfn main() -> Int:\n  S(a: 1).b")
+  attempt("(".repeat(5000))
+  attempt("(".repeat(5000) + "1" + ")".repeat(5000))

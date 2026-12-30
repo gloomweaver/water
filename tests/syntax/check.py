@@ -299,6 +299,7 @@ ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
 BIN = [["or"], ["and"], None, ["==", "!=", "<", "<=", ">", ">=", "is"], ["..", "..="], ["??"], ["|"], ["^"],
        ["&"], ["<<", ">>"], ["+", "-"], ["*", "/", "%"]]
 
+UNITS = {"kb": 1 << 10, "mb": 1 << 20, "gb": 1 << 30, "us": 10 ** 3, "ms": 10 ** 6, "s": 10 ** 9}
 def S(*xs): return "(" + " ".join(x for x in xs if x is not None) + ")"
 
 class P:
@@ -331,7 +332,7 @@ class P:
         return s
     def body(self, f=None):
         if self.kind("block"): return S("do", *stmts(self.take().kids)) if f is None else f(self.take().kids)
-        self.fail("G006", self.peek().pos if self.is_(":") else self.gpos if not self.peek() else None)
+        self.fail("G006", self.peek().pos if self.is_(":") else None if self.peek() else self.sibs[self.idx].pos if self.sibs else self.gpos)
 
     # items
     def generics(self):
@@ -618,7 +619,7 @@ class P:
         ns = self.n[self.p:self.p + k + 1]; self.p += k + 1
         return S("macrocall", ns[0].text, N("group", ns[0].pos, kids=ns[1:-1]).dump(), ns[-1].dump())
     def postfix(self):
-        a = self.macro_use() or self.primary()
+        at = self.here(); a = self.macro_use() or self.primary()
         while t := self.peek():
             if t.kind == "parens":
                 bang = self.p > 0 and self.n[self.p - 1].text == "!"
@@ -632,6 +633,10 @@ class P:
             elif self.eat("?"): a = S("?", a)
             elif self.eat("."):
                 if not self.kind("id"): self.fail("G012")
+                unit = UNITS.get(self.peek().text)
+                if unit and re.match(r"[0-9]", a) and not self.kind("parens", 1):
+                    if not re.fullmatch(r"[0-9_]+", a) or int(a) * unit >= 2 ** 63: self.fail("G007", at)
+                    self.p += 1; a = str(int(a) * unit); continue
                 a = S(".", a, self.take().text)
                 if self.eat("!") and not self.kind("parens"): self.fail("G007")
             else: break
@@ -639,7 +644,13 @@ class P:
     def arg(self, g):
         q = P(g.kids, g.pos)
         if q.kind("id") and q.is_(":", 1):
-            nm = q.take().text; q.p += 1; r = S(":", nm, q.expr())
+            nm = q.take().text; q.p += 1
+            if nm == "env" and q.kind("braces"):
+                vs = [(v, self.arg(v)) for v in q.take().kids]
+                for v, x in vs:
+                    if not x.startswith("(: "): raise Err("G005", v.kids[0].pos)
+                r = S(":", nm, S("env", *[x for _, x in vs]))
+            else: r = S(":", nm, q.expr())
         else: r = q.expr()
         q.done(); return r
     def primary(self):

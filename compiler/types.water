@@ -28,6 +28,10 @@ struct Field:
   private: Bool = false
 
 # `size` is -1 until the layout is known.
+# Why a type has no source text
+error NoSource:
+  why: Str
+
 struct Info:
   kind: Int
   n: Int = 0  # bits, or values in an array
@@ -431,6 +435,51 @@ struct Types:
 
   fn show(self, t: Int) -> Str:
     self.write(self.all[t], false)
+  # A type as source text, for a program that knows nothing of this one. The structs that it needs go into `made`, by name.
+  # An error says why the type cannot leave the program.
+  fn spelled(self, p: Prog, t: Int, made: inout Map<Str, Str>) -> Str | NoSource:
+    let i = self.all[t]
+    let name = self.show(t)
+    return NoSource(why: "`" + name + "` holds something that only works in this program") if t == ARENA or t == AST or t == PTR or t == NEVER
+    match i.kind:
+      SCALAR | INTEGER -> name
+      LIST -> "[" + self.spelled(p, i.parts[0], &made)? + "]"
+      ARRAY -> "Array<" + self.spelled(p, i.parts[0], &made)? + ", {i.n}>"
+      UNION:
+        var out = []
+        for x in i.parts:
+          out.push!(self.spelled(p, x, &made)?)
+        out.sort().join(" | ")
+      STRUCT:
+        if self.is_map(t):
+          let key = self.spelled(p, i.parts[0], &made)?
+          return "Map<" + key + ", " + self.spelled(p, i.parts[1], &made)? + ">"
+        return NoSource(why: "`" + name + "` has type arguments") if not i.parts.is_empty()
+        return NoSource(why: "`" + name + "` belongs to a group of errors") if name.contains(".") and i.module != 0
+        let d = p.structs[i.decl]
+        for f in d.fields:
+          return NoSource(why: "`" + name + "` has a private field, `" + f.name.s + "`") if f.private
+        return name if made.has(name) or i.module == 0
+        # A struct can contain itself.
+        made.set!(name, "")
+        var out = (if i.flag then "error " else "struct ") + name + ":\n"
+        for f in i.fields:
+          out += "  " + f.name + ": " + self.spelled(p, f.ty, &made)? + "\n"
+        made.set!(name, out)
+        name
+      _ -> NoSource(why: "`" + name + "` holds something that only works in this program")
+  # The members of a union in the order of their source text, which is the same in every program
+  fn in_order(self, p: Prog, t: Int) -> [Int]:
+    var made = Map<Str, Str>()
+    var names = []
+    for x in self.all[t].parts:
+      names.push!(self.spelled(p, x, &made) ?? "")
+    var out = []
+    for n in names.sort():
+      for k in 0..names.len():
+        if names[k] == n:
+          out.push!(self.all[t].parts[k])
+    out
   # The members of a union, with the name of a group in place of all its errors
   fn grouped(self, i: Info, ps: [Str]) -> [Str]:
     var out: [Str] = []

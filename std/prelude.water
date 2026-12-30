@@ -226,6 +226,56 @@ cap Proc:
   # Ends this program at once. Nothing that waits is finished first.
   fn exit(code: Int) -> Never
 
+# Runs code from outside. Use `eval`, which checks types.
+cap Eval:
+  fn run(job: EvalJob) -> Str | EvalError
+# `takes` names the values and their types, `types` declares the structs among them, and `gives` is the type of the result.
+struct EvalJob:
+  code: Str
+  takes: Str
+  gives: Str
+  types: Str
+  values: Str
+  max_bytes: Int
+  fuel: Int
+  timeout: Int  # in nanoseconds
+
+error EvalError:
+  # The code does not compile, or its result has another type.
+  Invalid:
+    msg: Str
+    line: Int
+  OutOfFuel
+  OutOfMemory
+  TimedOut
+  # A failed assertion, an index out of range, or worse
+  Crashed:
+    msg: Str
+  # The system has none, so nothing ran.
+  NoSandbox
+
+# Compiles and runs `code` in a process of its own that can reach nothing, and gives its result.
+#
+#   eval<Bool>("cpu > 90", env: {cpu: 95}, caps: [], arena: Arena.limit(max_bytes: 16.mb), fuel: 1_000_000, timeout: 50.ms)
+#
+# The compiler turns `env`, `caps` and `arena` into the parameters here. It also adds the limits that are left out: 16 MiB, 1,000,000 and
+# one second.
+fn eval<T>(code: Str, takes: Str, gives: Str, types: Str, values: Str, max_bytes: Int, fuel: Int, timeout: Int, sys: cap Eval) -> T | EvalError:
+  let reply = sys.run(EvalJob(code: code, takes: takes, gives: gives, types: types, values: values, max_bytes: max_bytes, fuel: fuel, timeout: timeout))?
+  let v = __take<T>(reply, max_bytes)
+  return EvalError.Crashed(msg: "the answer cannot be read") if not __take_ok<Bool>()
+  v
+fn native_Eval_run(job: EvalJob) -> Str | EvalError:
+  let text = __eval_run<Str>(__send<Str>(job))
+  match __eval_state<Int>():
+    0 -> text
+    1 -> EvalError.Invalid(msg: text, line: __eval_line<Int>())
+    2 -> EvalError.OutOfFuel
+    3 -> EvalError.OutOfMemory
+    4 -> EvalError.TimedOut
+    5 -> EvalError.Crashed(msg: text)
+    _ -> EvalError.NoSandbox
+
 # Unpredictable numbers from the system. See `std.random` for what to do with them.
 cap Rand:
   fn bits() -> U64

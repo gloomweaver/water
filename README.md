@@ -81,8 +81,8 @@ cd water
 ```
 
 This downloads the last release, checks it against a checksum in the script, and builds the current compiler with it, which then builds itself.
-The result is `target/bootstrap/water`, and `target/bootstrap/water run tests/all.water` tests it. Rust is only needed to change the Cranelift
-backend. The tests also need `clang`, `python3` and [QBE](https://c9x.me/compile/).
+The result is `target/bootstrap/water`, and `target/bootstrap/water run tests/all.water` tests it. You need Rust too if
+`backend/` has changed since that release. The tests also need `clang`, `python3` and [QBE](https://c9x.me/compile/).
 
 ## What is in it
 
@@ -170,6 +170,14 @@ libs:
 macros:
   embed:
     caps: [Fs.limit(read: "assets/**")]
+```
+
+**Code from outside.** `eval` compiles a text and runs it in a locked process of its own, with limits on time and memory. It can use the
+values that you give it, and nothing else. (Newer than 0.2.0.)
+
+```water
+fn matches(rule: Str, cpu: Int, eval: cap Eval) -> Bool | EvalError:
+  eval(rule, env: {cpu: cpu}, caps: [], timeout: 50.ms)
 ```
 
 **C libraries.** Import the header and call it.
