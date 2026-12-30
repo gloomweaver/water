@@ -56,6 +56,18 @@ water run hello.water
 | `water test file.water` | run the tests in the file |
 | `water fmt file.water` | format the file |
 
+### Build it yourself
+
+```sh
+git clone https://github.com/gloomweaver/water
+cd water
+./bootstrap.sh --no-test
+```
+
+This downloads the last release, checks it against a checksum in the repository, and builds the current compiler with it. The result is
+`target/bootstrap/water`. Rust is only needed to change the Cranelift backend. If you do not want to trust a downloaded program,
+`./from-rust.sh` starts from the very first compiler instead and arrives at the same file. The tests also need `clang`, `python3` and [QBE](https://c9x.me/compile/).
+
 ## What is in it
 
 **Optional values and errors.** `T?` is a `T` or `None`. `??` gives a default, and `match` looks at each case.

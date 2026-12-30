@@ -4,12 +4,23 @@ What the [README](../README.md) leaves out. The language itself is in [syntax.md
 
 ## Building and options
 
-`bootstrap.sh` needs git, Rust, a C compiler and `qbe`. The compiler in Rust reads only the first version of the syntax, so the chain has
-six links: Rust builds the version called `seed-2`, that one builds `seed-3`, which knows optional types and `error`, `seed-3` builds
-`seed-4`, which infers the types of empty lists, `seed-4` builds `seed-5`, which knows `return x if c`, `seed-5` builds the current compiler, and the current one builds itself twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
+`bootstrap.sh` builds the compiler with the compiler of the last release. It downloads that and compares it with the checksum in
+`bootstrap.sums`. Then the new compiler builds itself twice; the last two have to be the same file, byte for byte, and pass all tests.
+`--no-test` leaves out the tests, which also need `clang` and `qbe`. Rust is only needed after a change to `backend/cranelift`, the one part
+that is not written in Water: the release brings a finished program made from it.
 
-Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` for QBE. Developed on Ubuntu 26.04, arm64.
-Commit 7ada098 also passed all tests on macOS 27.3, arm64.
+Nobody has to trust the release. `from-rust.sh` starts from the first compiler, which was written in Rust and is only in the history
+now (tag `rust-compiler`), goes through each version that the next one needed, and ends with the same file as `bootstrap.sh`. A job on GitHub runs it every week.
+
+Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` for QBE.
+
+### Releases
+
+* Versions are `0.MINOR.PATCH`. A new minor version may break programs, and [CHANGELOG.md](../CHANGELOG.md) says how. A new patch version only fixes things.
+* The version is in `compiler/main.water`. A tag with the same version, such as `v0.1.0`, starts `.github/workflows/release.yml`. It builds and tests on
+  every platform, and publishes the archives with their checksums if all of that works.
+* After a release, its `SHA256SUMS` becomes `bootstrap.sums`. **Until then, `compiler/` cannot use anything new in the language.** A new feature
+ is released first, and the compiler uses it afterwards. If the release before can no longer read `compiler/`, `from-rust.sh` needs one more step.
 
 | Command | Does |
 | --- | --- |
@@ -129,13 +140,22 @@ bundles and auto-threading, tasks with
 
 ## Layout
 
-`compiler/` is the compiler in Water. `src/` is the compiler in Rust as it was at `seed-2`. It starts the bootstrap from there, and
-cannot read what `compiler/`, `std/` and the tests look like now; only `src/ir.rs` is still in use, by the Cranelift backend. The modules have the same names, except that `compiler/` splits `gen.rs` into `prog` (declarations), `types`, `walk` (which
-variables code uses), `emit` (memory and IR), `gen` (expressions and calls) and `tasks` (what tasks may use), and that `embed.water`
-writes the library and the runtime into the compiler.
-`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `compiler/llvm.water` the LLVM backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
-`src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
-`runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
+`compiler/` is the compiler, in Water:
+
+| File | Does |
+| --- | --- |
+| `reader`, `parser` | text to tree, tree to grammar and macros |
+| `ast`, `prog`, `types` | what they make, declarations, types |
+| `walk`, `tasks` | which variables code uses, and what tasks may use |
+| `gen`, `emit`, `builtin` | expressions and calls, memory and IR, operations of the language |
+| `ir`, `llvm` | the IR for QBE and its checks, and the LLVM backend |
+| `cimport` | C headers |
+| `driver`, `main` | modules, programs that run at compile time, linking, the command line |
+| `fmt` | the formatter |
+| `embed` | writes the library and the runtime into the compiler |
+
+`docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
+`runtime/rt.c` the C runtime, and `std/prelude.water` has the built-in names written in Water.
 
 ## Tests
 
