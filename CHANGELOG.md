@@ -77,6 +77,8 @@ fixes things.
 
 **Fixed:**
 
+* A variable that only the condition of a `while` used was empty from the second round on, if the condition stored it in a struct or a list, as in
+  `while more(Note(text: x)):`.
 * Writing to a pipe that nobody reads any more, such as `/dev/stdout` or a named pipe, is an error that the program can handle. It ended the program.
 * Several compilers that started at once with an empty cache could stop with "File exists". `path.make_dirs` accepts a folder that another program just made.
 * `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
