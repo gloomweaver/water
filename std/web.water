@@ -26,14 +26,14 @@ import std.log
 # ---- replies
 
 fn text(body: Str) -> http.Response:
-  http.reply(body, "text/plain; charset=utf-8")
+  http.Response(headers: [http.Header(name: "Content-Type", value: "text/plain; charset=utf-8")], body: body)
 
 # `body` is JSON already, such as `note.to_json()` or `json.list(notes)`.
 fn json(body: Str) -> http.Response:
-  http.reply(body, "application/json")
+  http.Response(headers: [http.Header(name: "Content-Type", value: "application/json")], body: body)
 
 fn html(body: html.Html) -> http.Response:
-  http.reply(body.text(), "text/html; charset=utf-8")
+  http.Response(headers: [http.Header(name: "Content-Type", value: "text/html; charset=utf-8")], body: body.text())
 
 # Sends the browser to another address with a GET. This is the answer to a form, so that loading the page again does not send it twice.
 fn redirect(to: Str) -> http.Response:
@@ -159,18 +159,20 @@ fn part_end(path: Str, from: Int) -> Int:
     i += 1
   i
 
-# Everything from part `n` on
-fn rest(path: Str, n: Int) -> Str:
-  var from = 1
-  for _ in 0..n:
+# Where a part begins that comes `skip` parts after the one that ends at `end`
+fn part_start(path: Str, end: Int, skip: Int) -> Int:
+  var from = end + 1
+  for _ in 0..skip:
     from = part_end(path, from) + 1
-  http.decode(path[from..path.len()])
+  from
 
-fn part(path: Str, n: Int) -> Str:
-  var from = 1
-  for _ in 0..n:
-    from = part_end(path, from) + 1
-  http.decode(path[from..part_end(path, from)])
+# How much of an address is its path, if that can be used as it stands, and -1 if it needs `plain`.
+fn plain_end(url: Str) -> Int:
+  return -1 if not url.starts_with("/")
+  for i in 0..url.len():
+    return i if url[i] == 63
+    return -1 if url[i] == 37
+  url.len()
 
 # Written as `str` writes it, so that each number has one address.
 fn is_whole(s: Str) -> Bool:
@@ -245,7 +247,10 @@ macro routes(head, body):
       $..tests
       no_route(method, allow)
     fn $..top:
-      let path = plain($req.url)
+      # `path` and the holes are not copied, unless something has to be decoded.
+      let length = plain_end($req.url)
+      let coded = length < 0
+      let path = if coded then plain($req.url) else $req.url[0..length]
       match choose(path, $req.method)?:
         $..arms
         _ -> panic("a route is missing")
@@ -365,6 +370,8 @@ fn line(g: Ast) -> Line:
   var parts: [Str] = []
   var names: [Str] = []
   var lets = []
+  # The number of parts up to the last hole
+  var after = 0
   # Whether a hole ended just before, after which only `/` can follow
   var closed = false
   for p in pieces:
@@ -396,17 +403,30 @@ fn line(g: Ast) -> Line:
       names.push!(name.text())
       let n = parts.len() - 1
       parts[n] = form
-      lets.push!(match form:
+      # From the end of the last hole on. `coded` says whether the parts of `path` still have to be decoded.
+      let skip = n - after
+      let end = if after == 0:
+        quote:
+          0
+      else:
+        quote:
+          end
+      let value = match form:
         "*":
           quote:
-            let $name = rest(path, $n)
+            if coded then http.decode(path[from..path.len()]) else path[from..path.len()]
         "#":
           quote:
-            let $name = whole(part(path, $n))
+            whole(path[from..end])
         _:
           quote:
-            let $name = part(path, $n)
+            if coded then http.decode(path[from..end]) else path[from..end]
+      lets.push!(quote:
+        let from = part_start(path, $end, $skip)
+        let end = part_end(path, from)
+        let $name = $value
       )
+      after = n + 1
       shown += "{{" + name.text() + (if form == "*" then ".." else if form == "#" then ": Int" else "") + "}}"
       closed = true
   var value = g.at(2)

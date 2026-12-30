@@ -506,14 +506,37 @@ fn quoted(s: Str) -> Str:
   put_text(&out, s)
   out
 
+# Where the first character at `from` or after it stands that a JSON string cannot have as it is, or the length if there is none.
+fn special(s: Str, from: Int) -> Int:
+  let n = s.len()
+  var i = from
+  while i + 16 <= n:
+    let v = Simd.load<U8, 16>(s, at: i)
+    let bits = (v.lt(Simd.splat<U8, 16>(32)) | v.eq(Simd.splat<U8, 16>(34)) | v.eq(Simd.splat<U8, 16>(92))).bits()
+    return i + bits.trailing_zeros() if bits != 0
+    i += 16
+  while i < n and s[i] >= 32 and s[i] != 34 and s[i] != 92:
+    i += 1
+  i
+
+fn is_plain(s: Str) -> Bool:
+  special(s, 0) == s.len()
+
 fn put_text(out: inout Str, s: Str):
-  out += "\""
+  if is_plain(s):
+    out += "\"{s}\""
+  else:
+    out += "\"{escaped(s)}\""
+
+fn escaped(s: Str) -> Str:
+  var out = ""
   var from = 0
-  for i in 0..s.len():
-    let c = s[i]
-    continue if c >= 32 and c != 34 and c != 92
+  while true:
+    let i = special(s, from)
     out += s[from..i]
+    break if i == s.len()
     from = i + 1
+    let c = s[i]
     match Char(c):
       '"':
         out += "\\\""
@@ -528,16 +551,15 @@ fn put_text(out: inout Str, s: Str):
       _:
         let digits = "0123456789abcdef"
         let low = Int(c) % 16
-        out += "\\u00" + str(Int(c) / 16) + digits[low..low + 1]
-  out += s[from..s.len()]
-  out += "\""
+        out += "\\u00{Int(c) / 16}{digits[low..low + 1]}"
+  out
 
 fn put_float(out: inout Str, x: F64):
   # JSON has no infinity and no NaN.
-  out += if x - x == 0.0:
-    str(x)
+  if x - x == 0.0:
+    out += "{x}"
   else:
-    "null"
+    out += "null"
 
 # `depth` is negative for output on one line.
 fn put(out: inout Str, v: Json, depth: Int):
@@ -547,7 +569,7 @@ fn put(out: inout Str, v: Json, depth: Int):
     b: Bool:
       out += str(b)
     n: Int:
-      out += str(n)
+      out += "{n}"
     x: F64:
       put_float(&out, x)
     s: Str:
@@ -611,7 +633,7 @@ macro json(item):
   if item.len() > 3:
     Ast.error(name, "`@json` cannot stand before a struct with type parameters")
   var members = []
-  var puts = []
+  var writer = Writer()
   var starts = []
   var arms = []
   var ends = []
@@ -652,12 +674,10 @@ macro json(item):
         Ast.error(field, "two fields have the key `{key}`")
       keys.push!(key)
       let before = (if keys.len() == 1 then "\x7b" else ",") + quoted(key) + ":"
-      puts.push!(quote:
-        out += $before
-      )
-      puts.push!(put_code(ty, quote:
+      writer.text!(before)
+      writer.value!(ty, quote:
         self.$field
-      ))
+      )
       let whole = Ast.group(ty)
       let value = read_code(ty, "`" + key + "`")
       let optional = is_op(ty[ty.len() - 1], "?")
@@ -713,6 +733,8 @@ macro json(item):
             pass_over(v, &r, text)?
       $..ends
       $name($..values)
+  writer.text!("\x7d")
+  let puts = writer.end!()
   var reads: [Ast] = []
   if readable:
     reads = read.groups()
@@ -725,7 +747,6 @@ macro json(item):
         out
       fn write_json(self, out: inout Str):
         $..puts
-        out += "\x7d"
       $..reads
 
 fn is_op(x: Ast, s: Str) -> Bool:
@@ -746,48 +767,136 @@ fn inner(ty: [Ast]) -> [Ast]:
       out.push!(g.at(i))
   out
 
-# Statements that add the value `v` of the type `ty` to `out`
-fn put_code(ty: [Ast], v: Ast) -> Ast:
-  if is_op(ty[ty.len() - 1], "?"):
-    let some = Ast.group(inner(ty))
-    let put = put_code(inner(ty), quote:
-      x
+# Makes the statements that add values to `out`. Texts and numbers that follow each other are added together, so `out` gets its memory at once.
+struct Writer:
+  code: [Ast] = []
+  # What comes next, but is not in `code` yet
+  parts: [Ast] = []
+  # Text at the end of `parts` that is the same for all values
+  fixed: Str = ""
+  names: Int = 0
+
+  fn text(self: inout Self, s: Str):
+    self.fixed += s
+  fn part(self: inout Self, x: Ast):
+    self.close!()
+    self.parts.push!(x)
+  fn close(self: inout Self):
+    if self.fixed != "":
+      let s = self.fixed
+      self.parts.push!(quote:
+        $s
+      )
+      self.fixed = ""
+  # A part that is worked out first. What it borrows is not copied.
+  fn named(self: inout Self, value: Ast):
+    self.names += 1
+    let name = Ast.ident("part{self.names}")
+    self.code.push!(quote:
+      let $name = $value
     )
+    self.part!(name)
+  # A statement that writes to `out` itself
+  fn statement(self: inout Self, x: Ast):
+    self.flush!()
+    self.code.push!(x)
+  fn flush(self: inout Self):
+    self.close!()
+    var i = 0
+    while i < self.parts.len():
+      let left = self.parts.len() - i
+      let n = if left >= 8 then 8 else if left >= 4 then 4 else if left >= 2 then 2 else 1
+      let text = one_text(self.parts[i..i + n])
+      self.code.push!(quote:
+        out += $text
+      )
+      i += n
+    self.parts = []
+  fn end(self: inout Self) -> [Ast]:
+    self.flush!()
+    self.code
+
+  # Adds the value `v` of the type `ty`.
+  fn value(self: inout Self, ty: [Ast], v: Ast):
+    if is_op(ty[ty.len() - 1], "?"):
+      let some = Ast.group(inner(ty))
+      var one = Writer()
+      one.value!(inner(ty), quote:
+        x
+      )
+      let put = one.end!()
+      self.statement!(quote:
+        match $v:
+          None:
+            out += "null"
+          x: $some:
+            $..put
+      )
+      return
+    let first = ty[0]
+    if ty.len() == 1 and first.kind() == "brackets" and first.len() == 1:
+      self.text!("[")
+      var one = Writer()
+      one.named!(quote:
+        if i > 0 then "," else ""
+      )
+      one.value!(inner(ty), quote:
+        x
+      )
+      let put = one.end!()
+      self.statement!(quote:
+        for i in 0..$v.len():
+          let x = $v[i]
+          $..put
+      )
+      self.text!("]")
+      return
+    match type_name(ty):
+      "Str":
+        self.text!("\"")
+        self.named!(quote:
+          if is_plain($v) then $v else escaped($v)
+        )
+        self.text!("\"")
+      "Int" -> self.part!(v)
+      "Bool":
+        self.named!(quote:
+          if $v then "true" else "false"
+        )
+      "F64":
+        self.statement!(quote:
+          put_float(&out, $v)
+        )
+      "Json":
+        self.statement!(quote:
+          put(&out, $v, -1)
+        )
+      _:
+        self.statement!(quote:
+          $v.write_json(&out)
+        )
+
+# A text with 1, 2, 4 or 8 parts
+fn one_text(p: [Ast]) -> Ast:
+  let a = p[0]
+  if p.len() == 1:
     return quote:
-      match $v:
-        None:
-          out += "null"
-        x: $some:
-          $put
-  let first = ty[0]
-  if ty.len() == 1 and first.kind() == "brackets" and first.len() == 1:
-    let put = put_code(inner(ty), quote:
-      x
-    )
+      "{$a}"
+  let b = p[1]
+  if p.len() == 2:
     return quote:
-      out += "["
-      for i in 0..$v.len():
-        if i > 0:
-          out += ","
-        let x = $v[i]
-        $put
-      out += "]"
-  match type_name(ty):
-    "Str":
-      quote:
-        put_text(&out, $v)
-    "Bool" | "Int":
-      quote:
-        out += str($v)
-    "F64":
-      quote:
-        put_float(&out, $v)
-    "Json":
-      quote:
-        put(&out, $v, -1)
-    _:
-      quote:
-        $v.write_json(&out)
+      "{$a}{$b}"
+  let c = p[2]
+  let d = p[3]
+  if p.len() == 4:
+    return quote:
+      "{$a}{$b}{$c}{$d}"
+  let e = p[4]
+  let f = p[5]
+  let g = p[6]
+  let h = p[7]
+  quote:
+    "{$a}{$b}{$c}{$d}{$e}{$f}{$g}{$h}"
 
 # The value of the type `ty` that starts with the token `v`. `what` is its name in errors.
 fn read_code(ty: [Ast], what: Str) -> Ast:

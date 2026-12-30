@@ -56,6 +56,14 @@ routes heads(req: http.Request) -> http.Response | http.HttpErr:
   GET "/a/b" -> web.text("a b")
   HEAD "/a/{x}" -> web.text("head {x}")
 
+# Holes are values like any other.
+routes kept(req: http.Request) -> http.Response | http.HttpErr:
+  GET "/k/{a}/x/{n: Int}/{b}/{path..}":
+    var all = [b, path]
+    all.push!(a)
+    all[0] += str(n)
+    web.text(all.join("|"))
+
 fn show(id: Int, notes: cap Notes) -> http.Response | Oops:
   web.text(notes.find(id)?)
 
@@ -128,3 +136,15 @@ test "texts survive" (s: Str):
   assert back.cookie("c") == s
   let url = "/m/" + http.encode(s) + "/" + http.encode(s) + "?q"
   assert s == "" or line(many(http.Request(url: url))) == line(web.text("two {s} {s}"))
+
+test "holes with and without something to decode":
+  for c in [
+    ["/k/a/x/7/b/c/d", "b7|c/d|a"],
+    ["/k/a/x/7/b/c/d?e=/f%2F", "b7|c/d|a"],
+    ["/k/a/x/7/b/", "b7||a"],
+    ["/k/%C3%BC%2F/x/-7/b%25/c%2Fd/%", "b%-7|c/d/%|ü/"],
+  ]:
+    let res = kept(http.Request(method: "GET", url: c[0])) else(e):
+      panic("{c[0]}: {e.msg}")
+    assert res.body == c[1]
+    assert res.headers == [http.Header(name: "Content-Type", value: "text/plain; charset=utf-8")]
