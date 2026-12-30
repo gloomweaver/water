@@ -13,7 +13,9 @@ pub enum Val<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Cmp { Eq, Ne, Slt, Sle, Sgt, Sge, Ult, Ule, Ugt, Uge }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Bin { Add, Sub, Mul, Div, Rem, Udiv, Urem, And, Or, Xor, Shl, Shr, Sar, Cmp(Cmp, Class) }
+pub enum Bin { Add, Sub, Mul, Div, Rem, Udiv, Urem, And, Or, Xor, Shl, Shr, Sar, Cmp(Cmp, Class), /** Whether the exact result has more than 64 bits, with or without a sign */ Over(Exact, bool) }
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Exact { Add, Sub, Mul }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd, Sltof, Ultof, Stosi, Stoui, Dtosi, Dtoui, Ctz, Clz, Popcnt, Sqrt, Floor, Ceil, Trunc, Abs }
 /// How many bytes to read or write, and for reads whether to repeat the sign.
@@ -246,7 +248,9 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
             _ => {
                 let bin = match op {
                     "add" => Bin::Add, "sub" => Bin::Sub, "mul" => Bin::Mul, "div" => Bin::Div, "rem" => Bin::Rem, "udiv" => Bin::Udiv, "urem" => Bin::Urem, "and" => Bin::And, "or" => Bin::Or,
-                    "xor" => Bin::Xor, "shl" => Bin::Shl, "shr" => Bin::Shr, "sar" => Bin::Sar, _ => compare(op).map_or_else(|| p.err(format!("unknown instruction `{op}`")), Ok)?,
+                    "xor" => Bin::Xor, "shl" => Bin::Shl, "shr" => Bin::Shr, "sar" => Bin::Sar,
+                    "saddo" => Bin::Over(Exact::Add, true), "ssubo" => Bin::Over(Exact::Sub, true), "smulo" => Bin::Over(Exact::Mul, true), "uaddo" => Bin::Over(Exact::Add, false), "usubo" => Bin::Over(Exact::Sub, false), "umulo" => Bin::Over(Exact::Mul, false),
+                    _ => compare(op).map_or_else(|| p.err(format!("unknown instruction `{op}`")), Ok)?,
                 };
                 p.need(b',')?;
                 let b = f.val(p)?;

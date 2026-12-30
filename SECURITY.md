@@ -50,7 +50,8 @@ not mean that somebody tried to break it.
   A panic in a handler ends the whole server. Put a tested server in front.
 - **Resource use.** Nothing limits memory, threads or time. Every `scope.spawn` starts a thread. Deep recursion ends the
   program with a segmentation fault. A task that waits forever keeps its scope waiting forever.
-- **Integer overflow** wraps silently. Check sizes and amounts that come from outside.
+- **Integer overflow** stops the program, so nobody gets a wrong size, but a number from outside can end the program this way. Use `a.add(b)` and
+  its like where that matters. Only `+%`, `-%`, `*%`, `U8.wrap(x)`, `AtomicInt` and `Simd` wrap around.
 - **Secrets.** Freed memory is not cleared, and comparing strings takes longer the more of them is equal. Do not compare
   passwords or keys with `==`.
 

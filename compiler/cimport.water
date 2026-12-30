@@ -81,7 +81,7 @@ fn c_bytes(s: Str) -> [U8]:
       "x":
         var v = 0
         while i < s.len() and reader.is_hex(s[i]):
-          v = v * 16 + reader.hex(s[i..i + 1])
+          v = (v * 16 + reader.hex(s[i..i + 1])) & 255
           i += 1
         out.push!(U8(v))
       "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7":
@@ -90,43 +90,46 @@ fn c_bytes(s: Str) -> [U8]:
           if i < s.len() and reader.is_octal(s[i]):
             v = v * 8 + Int(s[i]) - 48
             i += 1
-        out.push!(U8(v))
+        out.push!(U8(v & 255))
       _ -> out.push!(s[i - 1])
   out
 
 # ------------------------------------------------------------- numbers
 
 # An integer constant. C has numbers from the smallest I64 to the largest U64, so the sign is separate.
+const MOST: U64 = 0xffffffffffffffff
 struct Num:
   neg: Bool
   n: U64
 fn num(n: Int) -> Num:
-  Num(neg: n < 0, n: U64(if n < 0 then 0 - n else n))
+  # The smallest number has no positive twin.
+  Num(neg: n < 0, n: if n < 0 then U64(-(n + 1)) + 1 else U64(n))
 fn truth(b: Bool) -> Num:
   num(if b then 1 else 0)
 fn signed(neg: Bool, n: U64) -> Num:
   Num(neg: neg and n != 0, n: n)
 # The lower 64 bits
 fn bits(a: Num) -> U64:
-  if a.neg then 0 - a.n else a.n
+  opposite(a.n, a.neg)
 fn less(a: Num, b: Num) -> Bool:
   return a.neg if a.neg != b.neg
   if a.neg then b.n < a.n else a.n < b.n
 fn plus(a: Num, b: Num) -> Num?:
   if a.neg == b.neg:
-    let sum = a.n + b.n
-    return None if sum < a.n
-    return Num(neg: a.neg, n: sum)
+    return None if b.n > MOST - a.n
+    return Num(neg: a.neg, n: a.n + b.n)
   return signed(a.neg, a.n - b.n) if a.n >= b.n
   signed(b.neg, b.n - a.n)
 fn times(a: Num, b: Num) -> Num?:
-  return None if a.n != 0 and a.n * b.n / a.n != b.n
+  return None if a.n != 0 and b.n > MOST / a.n
   signed(a.neg != b.neg, a.n * b.n)
 fn minus(a: Num) -> Num:
   signed(not a.neg, a.n)
 # From bits, which are negative if both sides or one of them say so
 fn from_bits(n: U64, neg: Bool) -> Num:
-  signed(neg, if neg then 0 - n else n)
+  signed(neg, opposite(n, neg))
+fn opposite(n: U64, neg: Bool) -> U64:
+  if neg and n != 0 then ~n + 1 else n
 
 fn apply(op: Str, a: Num, b: Num) -> Num?:
   match op:
@@ -539,7 +542,7 @@ struct Parser:
       CHR:
         let b = c_bytes(x.s)
         return None if b.len() != 1
-        num(Int(I8(b[0])))
+        num(if b[0] < 128 then Int(b[0]) else Int(b[0]) - 256)
       ID:
         return self.consts[x.s] if self.consts.has(x.s)
         return self.eval(self.defines[x.s], depth + 1) if self.defines.has(x.s)

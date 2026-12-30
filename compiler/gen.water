@@ -13,6 +13,7 @@ import walk
 import tasks
 import notes
 import debug
+import cimport
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -222,7 +223,7 @@ fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [V]) -> () | Error:
       let t = place_type(&g, p, i.sides[0])
       if t is Int and g.ts.is_map(t):
         key = g.ts.part(t, 0)
-      out.push!(expr_ty(&g, p, i.sides[1], key)?)
+      out.push!(if key == INT then position(&g, p, i.sides[1])? else expr_ty(&g, p, i.sides[1], key)?)
       ()
     _ -> ()
 
@@ -255,7 +256,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
         else:
           let is_map = g.ts.is_map(b.t)
           let parts = g.ts.all[b.t].parts
-          v = expr_ty(&g, p, i.sides[1], (if is_map then parts else [INT])[0])?
+          v = if is_map then expr_ty(&g, p, i.sides[1], parts[0])? else position(&g, p, i.sides[1])?
         return map_place(&g, p, b, v, e.pos) if g.ts.is_map(b.t)
         return item_place(&g, p, b, v.r, e.pos)
     _ -> ()
@@ -311,7 +312,12 @@ fn item_place(g: inout Gen, p: Prog, b: Loc, i: Str, pos: Pos) -> Loc | Error:
     let n = g.ts.lanes(b.t)
     list = g.view!(b.addr, n)
   let n = g.length!(list)
-  g.demand!(p, pos, g.op!("w", "cultl {i}, {n}"), "$rt_oob", ", l {i}, l {n}")
+  let ok = g.unless!(g.op!("w", "cultl {i}, {n}"))
+  sum_fits(&g, i)
+  let at = g.at!(p, pos)
+  g.o!("call $rt_oob(l {at}, l {i}, l {n})")
+  g.o!("hlt")
+  g.place!(ok)
   return b.in_row(info.parts[0], list, i) if info.kind == SOA
   var t = types.UINT8
   if b.t != STR:
@@ -322,6 +328,41 @@ fn item_place(g: inout Gen, p: Prog, b: Loc, i: Str, pos: Pos) -> Loc | Error:
   var l = b.part(t, addr)
   l.mutable = b.mutable and b.t != STR
   l
+
+# An index or an end of a range. `i + 1` and other sums with a small part have no check of their own: a result that does not fit is never a
+# place in a list, so the check of the place finds it, and then `sum_fits` says what happened.
+fn position(g: inout Gen, p: Prog, e: Expr) -> V | Error:
+  match e.kind:
+    b: ast.Bin if b.op == "+" or b.op == "-" -> sum(&g, p, b, e)
+    _ -> expr_ty(&g, p, e, INT)
+fn sum(g: inout Gen, p: Prog, b: ast.Bin, e: Expr) -> V | Error:
+  # As in `value`
+  let place = debug.part(&g, p, e.pos)
+  exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
+  let s = both(&g, p, b.sides[0], b.sides[1], INT, false)?
+  g.leave_call!()
+  debug.go_back(&g, place)
+  let x = s[0]
+  let y = s[1]
+  return never() if x.t == NEVER or y.t == NEVER or g.fs[g.top].dead
+  let known = not x.r.starts_with("%") and not y.r.starts_with("%")
+  if x.t != INT or y.t != INT or known or not (is_small(g, x.r) or is_small(g, y.r)):
+    let v = arith(&g, p, b.op, x, y, e.pos)?
+    return g.conv!(p, v, INT, e.pos)
+  let r = g.l!((if b.op == "+" then "add" else "sub") + " {x.r}, {y.r}")
+  let at = g.at!(p, e.pos)
+  g.sums.set!(r, "l {at}, l {Int(b.op[0])}, l {x.r}, l {y.r}")
+  V(t: INT, r: r)
+# Whether a value is far from the ends of `Int`
+fn is_small(g: Gen, r: Str) -> Bool:
+  return g.small.has(r) if r.starts_with("%")
+  let n = r.parse_int() ?? -9000000000000000000
+  n > -4000000000000000000 and n < 4000000000000000000
+# Goes before the message about a place that does not exist
+fn sum_fits(g: inout Gen, r: Str):
+  let args = g.sums.get(r)
+  if args is Str:
+    g.o!("call $rt_sum_fits({args})")
 
 # `m[key]`: the value of a key that the map has.
 fn map_place(g: inout Gen, p: Prog, m: Loc, key: V, pos: Pos) -> Loc | Error:
@@ -1350,7 +1391,8 @@ fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> V | Error:
       let v = expr(&g, p, a, w)?
       if not g.ts.is_int(v.t) and not g.float(v.t):
         return fail("E100", pos, "`-` needs a number, not `" + g.ts.show(v.t) + "`")
-      let r = g.wrap!(v.t, g.op!(emit.class_of(v.t), "neg " + v.r))
+      return checked(&g, p, v.t, "sub", U8('_'), "0", v.r, pos) if not g.float(v.t)
+      let r = g.op!(emit.class_of(v.t), "neg " + v.r)
       V(t: v.t, r: r)
     "~":
       let v = expr(&g, p, a, w)?
@@ -1632,6 +1674,7 @@ fn digits(s: Str) -> Digits:
     let x = U64(reader.hex(s[i..i + 1]))
     if d.n > (top - x) / base:
       d.fits = false
+      return d
     d.n = d.n * base + x
   d
 
@@ -1671,8 +1714,7 @@ fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
   else if neg:
     most = 0
   return fail("E115", pos, whole + " does not fit in `" + g.ts.show(t) + "`") if not d.fits or d.n > most
-  let n = Int(d.n)
-  V(t: t, r: str(if neg then 0 - n else n))
+  V(t: t, r: written_int(cimport.signed(neg, d.n)))
 
 # How a number of 64 or 32 bits is stored.
 fn float_bits(x: F64, single: Bool, neg: Bool) -> U64:
@@ -1851,7 +1893,7 @@ fn encode(n: ast.Node, hole: inout Int, out: inout [U8]):
       i += 1
     count += 1
   for k in 0..4:
-    out[start + 20 + k] = U8(count >> k * 8)
+    out[start + 20 + k] = U8(count >> k * 8 & 255)
 fn head(out: inout [U8], kind: Int, n: ast.Node, len: Int):
   for x in [kind, n.pos.file, n.pos.line, n.pos.col, n.mark, len]:
     emit.put_int(&out, x, 4)
@@ -2042,8 +2084,9 @@ fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
 
 fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
   # The bounds come first, because they may run code that moves the list.
-  let lo = expr_ty(&g, p, b.sides[0], INT)?
-  var hi = expr_ty(&g, p, b.sides[1], INT)?
+  let lo = position(&g, p, b.sides[0])?
+  var hi = position(&g, p, b.sides[1])?
+  let end = hi.r
   if b.op == "..=":
     hi.r = g.l!("add {hi.r}, 1")
   let l = loc(&g, p, of)?
@@ -2055,7 +2098,13 @@ fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
   let n = g.length!(l.addr)
   let c1 = g.op!("w", "culel {lo.r}, {hi.r}")
   let c2 = g.op!("w", "culel {hi.r}, {n}")
-  g.demand!(p, pos, g.op!("w", "and {c1}, {c2}"), "$rt_bad_slice", ", l {lo.r}, l {hi.r}, l {n}")
+  let ok = g.unless!(g.op!("w", "and {c1}, {c2}"))
+  sum_fits(&g, lo.r)
+  sum_fits(&g, end)
+  let at = g.at!(p, pos)
+  g.o!("call $rt_bad_slice(l {at}, l {lo.r}, l {hi.r}, l {n})")
+  g.o!("hlt")
+  g.place!(ok)
   let q = g.element!(l.addr, lo.r, size)
   let len = g.l!("sub {hi.r}, {lo.r}")
   let s = g.slot!(24)
@@ -2216,10 +2265,11 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     let a = g.vec!(x.r)
     let b = g.vec!(y.r)
     return g.vec_value!(t, g.op!("v", "{op} {a}, {b}"))
+  let wraps = o == "+%" or o == "-%" or o == "*%"
   let op = match o:
-    "+" -> "add"
-    "-" -> "sub"
-    "*" -> "mul"
+    "+" | "+%" -> "add"
+    "-" | "-%" -> "sub"
+    "*" | "*%" -> "mul"
     "/" -> if signed or float then "div" else "udiv"
     "%" -> if signed then "rem" else "urem"
     "&" -> "and"
@@ -2228,11 +2278,11 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     "<<" -> "shl"
     _ -> if signed then "sar" else "shr"
   let logic = o == "&" or o == "|" or o == "^"
-  let bits = logic or o == "<<" or o == ">>" or o == "%"
+  let bits = logic or wraps or o == "<<" or o == ">>" or o == "%"
   return refused if not whole and not (float and not bits) and not (t == BOOL and logic)
+  return checked(&g, p, t, op, o[0], x.r, y.r, pos) if whole and (o == "+" or o == "-" or o == "*")
   let divides = whole and (o == "/" or o == "%")
   var by = y.r
-  var minus = ""
   if divides:
     let ok = g.label!()
     let bad = g.label!()
@@ -2242,19 +2292,129 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     g.o!("call $rt_div_zero(l {at})")
     g.o!("hlt")
     g.place!(ok)
-    if signed and (by.starts_with("%") or by == "-1"):
-      # Some processors trap when they divide the smallest integer by -1. Divide by 1 and negate instead.
+    let wide = signed and g.ts.all[t].n == 64 and (by.starts_with("%") or by == "-1")
+    if wide and o == "%":
+      # Some processors trap when they divide the smallest integer by -1. The rest is 0 for 1 and for -1.
       let one = g.l!("ceql {by}, -1")
       let two = g.l!("shl {one}, 1")
       by = g.l!("add {by}, {two}")
-      if o == "/":
-        minus = g.l!("neg " + one)
+    else if wide:
+      let one = g.op!("w", "ceql {by}, -1")
+      let least = g.op!("w", "ceql {x.r}, -9223372036854775808")
+      let bad = g.op!("w", "and {one}, {least}")
+      stop_if(&g, p, bad, "$rt_overflow", ", l 47, l 3, l {x.r}, l -1", pos)
   var r = g.op!(class, "{op} {x.r}, {by}")
-  if minus != "":
-    let flipped = g.l!("xor {r}, {minus}")
-    r = g.l!("sub {flipped}, {minus}")
-  r = g.wrap!(t, r)
+  if o == "/" and signed and g.ts.all[t].n < 64:
+    # Only the smallest number divided by -1 does not fit.
+    let most = largest(g, t)
+    let bad = g.op!("w", "csgtl {r}, {most}")
+    stop_if(&g, p, bad, "$rt_overflow", ", l 47, l {int_kind(g, t)}, l {x.r}, l {by}", pos)
+  else if op == "shl" or wraps:
+    r = g.wrap!(t, r)
   V(t: t, r: r)
+
+# ------------------------------------------------------------- integers that fit
+
+# `x + y`, `x - y` or `x * y` of a type of integers. `bad` is a `w` that is not 0 if the exact result does not fit in the type.
+struct Exact:
+  r: Str
+  bad: Str
+fn exact(g: inout Gen, t: Int, op: Str, x: Str, y: Str) -> Exact:
+  let i = g.ts.all[t]
+  if i.n == 64:
+    # A backend makes one of these two if they stand together.
+    let bad = g.op!("w", (if i.flag then "s" else "u") + "{op}o {x}, {y}")
+    return Exact(r: g.l!("{op} {x}, {y}"), bad: bad)
+  # Two smaller ones always fit into 64 bits.
+  let all = g.l!("{op} {x}, {y}")
+  let r = g.wrap!(t, all)
+  Exact(r: r, bad: g.op!("w", "cnel {r}, {all}"))
+
+# The number that the runtime uses for a type in its messages
+fn int_kind(g: Gen, t: Int) -> Int:
+  return 8 if t == CHAR
+  let i = g.ts.all[t]
+  let size = match i.n:
+    8 -> 0
+    16 -> 1
+    32 -> 2
+    _ -> 3
+  if i.flag then size else size + 4
+
+# The same, and the program stops if the result does not fit. `sign` is `+`, `-`, `*`, or `_` for `-y`.
+fn checked(g: inout Gen, p: Prog, t: Int, op: Str, sign: U8, x: Str, y: Str, pos: Pos) -> V | Error:
+  if not x.starts_with("%") and not y.starts_with("%"):
+    let r = known_result(g, t, op, x, y) else:
+      let what = if sign == U8('_') then "-(" + shown_int(g, t, y) + ")" else shown_int(g, t, x) + " " + str(Char(sign)) + " " + shown_int(g, t, y)
+      return fail("E115", pos, what + " does not fit in `" + g.ts.show(t) + "`")
+    return V(t: t, r: r)
+  let e = exact(&g, t, op, x, y)
+  stop_if(&g, p, e.bad, "$rt_overflow", ", l {Int(sign)}, l {int_kind(g, t)}, l {x}, l {y}", pos)
+  V(t: t, r: e.r)
+fn stop_if(g: inout Gen, p: Prog, bad: Str, how: Str, args: Str, pos: Pos):
+  let ok = g.label!()
+  let stop = g.label!()
+  g.jnz!(bad, stop, ok)
+  g.place!(stop)
+  let at = g.at!(p, pos)
+  g.o!("call {how}(l {at}{args})")
+  g.o!("hlt")
+  g.place!(ok)
+
+# A constant as the IR has it, which writes U64 as the I64 with the same bits
+fn int_of(g: Gen, t: Int, r: Str) -> cimport.Num:
+  let n = r.parse_int() ?? 0
+  if n < 0 and not g.ts.all[t].flag then cimport.Num(neg: false, n: cimport.bits(cimport.num(n))) else cimport.num(n)
+fn shown_int(g: Gen, t: Int, r: Str) -> Str:
+  let n = int_of(g, t, r)
+  (if n.neg then "-" else "") + str(n.n)
+fn known_result(g: Gen, t: Int, op: Str, x: Str, y: Str) -> Str?:
+  let a = int_of(g, t, x)
+  let b = int_of(g, t, y)
+  let r = match op:
+    "add" -> cimport.plus(a, b)
+    "sub" -> cimport.plus(a, cimport.minus(b))
+    _ -> cimport.times(a, b)
+  if r is cimport.Num:
+    return written_int(r) if holds(g, t, r)
+  None
+fn written_int(n: cimport.Num) -> Str:
+  str(as_signed(cimport.bits(n)))
+# The I64 with the same bits
+fn as_signed(n: U64) -> Int:
+  let low = Int(n & 0x7fffffffffffffff)
+  if n >> 63 == 0 then low else low - 9223372036854775807 - 1
+# The largest number of a type
+fn largest(g: Gen, t: Int) -> U64:
+  return 0x10ffff if t == CHAR
+  let i = g.ts.all[t]
+  cimport.MOST >> U64(if i.flag then 65 - i.n else 64 - i.n)
+fn holds(g: Gen, t: Int, n: cimport.Num) -> Bool:
+  return n.n <= largest(g, t) if not n.neg
+  g.ts.all[t].flag and n.n <= largest(g, t) + 1
+
+# An integer or a character as another integer type or a character. The program stops if the number is not in its range.
+fn resized(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
+  let from = g.ts.all[v.t]
+  let to = g.ts.all[t]
+  if not v.r.starts_with("%"):
+    return V(t: t, r: v.r) if holds(g, t, int_of(g, v.t, v.r))
+    return fail("E115", pos, shown_int(g, v.t, v.r) + " does not fit in `" + g.ts.show(t) + "`")
+  let signed = from.kind == INTEGER and from.flag
+  let size = if v.t == BOOL then 1 else if v.t == CHAR then 21 else from.n
+  if size <= 32:
+    g.small.set!(v.r, true)
+  let room = if t == CHAR then 20 else if to.flag then to.n - 1 else to.n
+  return V(t: t, r: v.r) if t == v.t or (if signed then to.kind == INTEGER and to.flag and size <= to.n else size <= room)
+  let bad = if signed and to.kind == INTEGER and to.flag:
+    let low = g.wrap!(t, v.r)
+    g.op!("w", "cnel {low}, {v.r}")
+  else:
+    # A negative number is a very large one here.
+    let most = as_signed(largest(g, t))
+    if most < 0 then g.op!("w", "csltl {v.r}, 0") else g.op!("w", "cugtl {v.r}, {most}")
+  stop_if(&g, p, bad, "$rt_unfit", ", l {int_kind(g, t)}, l {int_kind(g, v.t)}, l {v.r}", pos)
+  V(t: t, r: v.r)
 
 fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   let v = expr(&g, p, a, ANY)?
@@ -3940,6 +4100,12 @@ fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.A
     let v = expr_ty(&g, p, args[0].value, INT)?
     return V(t: PTR, r: v.r)
   return V(t: PTR, r: "0") if t == PTR and m == "null" and args.is_empty()
+  if m == "wrap" and g.ts.is_int(t):
+    # The lowest bits
+    takes(1, args, "wrap", pos)?
+    let v = expr(&g, p, args[0].value, INT)?
+    return fail("E100", pos, "`wrap` needs an integer, not `" + g.ts.show(v.t) + "`") if not g.ts.is_int(v.t)
+    return V(t: t, r: g.wrap!(t, v.r))
   let f = g.struct_fn(p, t, m) else:
     return no_function(g, t, m, pos)
   unshared(&g, false, NO_EXPR, args)?
@@ -3995,6 +4161,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     UNION -> "union_"
     CHAN -> "chan_"
     LIST -> "list_"
+    INTEGER -> "int_"
     _ -> if t == STR then "str_" else ""
   return no_function(g, t, m, pos) if prefix == ""
   let f = std_fn(p, prefix + m) else:
@@ -4155,6 +4322,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     marked(m, false, amp, pos)?
     takes(0, args, m, pos)?
     let r = g.length!(l.addr)
+    g.small.set!(r, true)
     return V(t: INT, r: r)
   return NO_METHOD if t == STR
   if m == "clear":
@@ -4388,6 +4556,12 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
 fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) -> V | Error:
   let ret = types[0]
   match name:
+    "overflows_add" | "overflows_sub" | "overflows_mul":
+      let a = expr(&g, p, args[0].value, ANY)?
+      let b = expr_ty(&g, p, args[1].value, a.t)?
+      let e = exact(&g, a.t, name[10..13], a.r, b.r)
+      let r = g.l!("extuw " + e.bad)
+      return V(t: BOOL, r: r)
     "chan_send":
       let ch = expr(&g, p, args[0].value, ANY)?
       let x = expr_ty(&g, p, args[1].value, ret)?
@@ -4657,13 +4831,16 @@ fn cast(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], pos: Pos) -> V | Error:
   let class = emit.class_of(t)
   var r = v.r
   if to.kind == INTEGER and (from.kind == INTEGER or v.t == BOOL or v.t == CHAR):
-    r = g.wrap!(t, v.r)
+    return resized(&g, p, v, t, pos)
   else if from.kind == INTEGER and t == CHAR:
-    r = g.l!("extuw " + v.r)
+    return resized(&g, p, v, t, pos)
   else if from.kind == INTEGER:
     r = g.op!(class, (if from.flag then "sltof " else "ultof ") + v.r)
   else if g.float(v.t) and to.kind == INTEGER:
-    r = g.wrap!(t, g.l!(emit.class_of(v.t) + (if t == types.UINT64 then "toui " else "tosi ") + v.r))
+    # The nearest number of 64 bits, which must fit
+    let wide = if t == types.UINT64 then t else INT
+    let n = g.l!(emit.class_of(v.t) + (if t == types.UINT64 then "toui " else "tosi ") + v.r)
+    return resized(&g, p, V(t: wide, r: n), t, pos)
   else if v.t == SINGLE and t == DOUBLE:
     r = g.op!("d", "exts " + v.r)
   else if v.t == DOUBLE and t == SINGLE:

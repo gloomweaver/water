@@ -323,7 +323,7 @@ fn data_str(s: Str) -> Str:
 # The eight bytes of a number, lowest first.
 fn put_int(out: inout [U8], n: Int, size: Int):
   for i in 0..size:
-    out.push!(U8(n >> i * 8))
+    out.push!(U8(n >> i * 8 & 255))
 fn put_str(out: inout [U8], s: Str):
   for i in 0..s.len():
     out.push!(s[i])
@@ -446,6 +446,10 @@ struct Gen:
   borrows: Bool = false  # whether the next function literal only has to live as long as the call it is an argument of
   # The function behind a function value that captures nothing, by the value's address.
   code: Map<Str, Str> = Map()
+  # Sums that are used as a place in a list and not checked yet, with the arguments of `rt_sum_fits`, and values of at most 32 bits, by
+  # their registers
+  sums: Map<Str, Str> = Map()
+  small: Map<Str, Bool> = Map()
   # Lines of C that go with the program, and the names of what they define.
   cdefs: Str = ""
   cnames: Map<Str, Str> = Map()
@@ -1583,7 +1587,7 @@ struct Gen:
           # Tags differ between a program and the `comptime` code that ran for it, so hash the name of the type.
           let s = self.slot!(8)
           let name = self.ts.all[m].key
-          self.store_int!(str(Int(fnv(name))), s)
+          self.store_int!(str(fnv(name)), s)
           self.hash_at!(INT, s, h)
           self.hash_at!(m, self.add!("%a", 8), h)
           self.otherwise!(end, no)
@@ -1971,7 +1975,7 @@ struct Gen:
 fn fnv(s: Str) -> U64:
   var h: U64 = 0xcbf29ce484222325
   for i in 0..s.len():
-    h = (h ^ U64(s[i])) * 0x100000001b3
+    h = types.hash_step(h ^ U64(s[i]))
   h
 
 fn place_of(p: Prog, pos: Pos) -> Str:

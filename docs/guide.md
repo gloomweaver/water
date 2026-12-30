@@ -58,19 +58,39 @@ fn main(io: cap Stdio):
 * `let` never changes, `var` can. The compiler finds out the type. `let price: Int = 250` says it.
 * `Int` has 64 bits, and so has the float `F64`. There are smaller ones too, such as `U8` for a byte.
 * Numbers are never converted by themselves: `1 + 2.0` is an error. `F64(n)` and `Int(x)` convert.
-* **Integers wrap around.** One more than the largest `Int` is the smallest, and nothing warns you:
+* **A result that does not fit stops the program**, and so does a number that is too large for a smaller type, or a division by zero:
 
 ```water
 fn main(io: cap Stdio):
-  let largest = 9_223_372_036_854_775_807
-  io.print("{largest + 1}")
+  var small: U8 = 250
+  for _ in 0..3:
+    small += 2
+    io.print("{small}")
 ```
 
 ```
--9223372036854775808
+252
+254
+main.water:4:5: panic: 254 + 2 does not fit in `U8`
 ```
 
-Dividing by zero stops the program.
+If that can happen, `add`, `sub` and `mul` give an error instead. `+%`, `-%`, `*%` and `U8.wrap(x)` wrap around, which hashes and random numbers
+need:
+
+```water
+fn main(io: cap Stdio):
+  let small: U8 = 250
+  let sum = small.add(6) else(e):
+    io.print("{e.msg}")
+    io.print("{small +% 6} {U8.wrap(300)}")
+    return
+  io.print("{sum}")
+```
+
+```
+250 + 6 does not fit
+0 44
+```
 
 ## Texts
 

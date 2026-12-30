@@ -13,6 +13,14 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
 * Dropping an error is a compile error (`E139`). `fs.write(path, text)` on a line of its own used to hide that the file could not be written. Add
   `?`, an `else`, or `let _ = ` in front if it does not matter. `send` can still stand alone: when a channel is closed, nobody waits for the value.
 
+**Can stop existing programs while they run:**
+
+* Integers no longer wrap around. If the result of `+`, `-`, `*`, `/` or `-x` does not fit, or a number does not fit in the type of a conversion
+  such as `U8(n)`, the program stops and says where, also with `--release`. With constants it is a compile error. Where wrapping is meant, as in
+  hashes, write `a +% b`, `a -% b`, `a *% b` or `U8.wrap(n)`. `a.add(b)`, `a.sub(b)` and `a.mul(b)` return an error instead. Look for
+  `bits & bits - 1`, which has to be `bits & bits -% 1`. Most programs are as fast as before, but one that does little except add can be slower:
+  `bench/fib.water` takes about 60% longer.
+
 **New:**
 
 * `fs.map(path, in: arena)` makes a file a part of the memory until the arena ends, which is quicker than `read` for large files.

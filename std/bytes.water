@@ -79,6 +79,8 @@ fn hits(s: Str, want: Simd<U8, 16>, one: Simd<U8, 16>, zero: Simd<U8, 16>) -> Si
   let a = Simd.load<U8, 16>(s, at: 0).eq(want).pick(one, zero) + Simd.load<U8, 16>(s, at: 16).eq(want).pick(one, zero)
   let b = Simd.load<U8, 16>(s, at: 32).eq(want).pick(one, zero) + Simd.load<U8, 16>(s, at: 48).eq(want).pick(one, zero)
   a + b
+fn hit(s: Str, at: Int, want: Simd<U8, 16>, one: Simd<U8, 16>, zero: Simd<U8, 16>) -> Simd<U8, 16>:
+  Simd.load<U8, 16>(s, at: at).eq(want).pick(one, zero)
 fn count(s: Str, b: U8) -> Int:
   let want = Simd.splat<U8, 16>(b)
   let n = s.len()
@@ -89,11 +91,20 @@ fn count(s: Str, b: U8) -> Int:
   # Each lane counts for itself, up to 252, and then they are added.
   while i + 64 <= n:
     let part = s[i..min(n, i + 4032)]
+    # Four sums, because an addition that waits for the one before it takes longer than the rest of the loop.
     var sum = zero
+    var sum_b = zero
+    var sum_c = zero
+    var sum_d = zero
     var k = 0
     while k + 128 <= part.len():
-      sum = sum + hits(part[k..k + 64], want, one, zero) + hits(part[k + 64..k + 128], want, one, zero)
+      let x = part[k..k + 128]
+      sum = sum + hit(x, 0, want, one, zero) + hit(x, 64, want, one, zero)
+      sum_b = sum_b + hit(x, 16, want, one, zero) + hit(x, 80, want, one, zero)
+      sum_c = sum_c + hit(x, 32, want, one, zero) + hit(x, 96, want, one, zero)
+      sum_d = sum_d + hit(x, 48, want, one, zero) + hit(x, 112, want, one, zero)
       k += 128
+    sum = sum + sum_b + (sum_c + sum_d)
     if k + 64 <= part.len():
       sum = sum + hits(part[k..k + 64], want, one, zero)
       k += 64

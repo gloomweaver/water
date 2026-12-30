@@ -37,6 +37,7 @@ struct Llvm:
   given: [Given] = []
   out: Str = ""
   temps: Int = 0
+  exact: Str = ""  # what the last instruction checked: the operation, its operands, and the register with the result
   debug: dwarf.Info = dwarf.Info()
 
   # ---- groups
@@ -226,6 +227,12 @@ struct Llvm:
 
   fn ins(self: inout Self, i: Ins, s: Sig):
     let to = i.to
+    # The check of an `add` and the `add` behind it are one instruction for most processors, and LLVM has one for both.
+    let both = self.exact
+    self.exact = ""
+    if both != "" and i.class == "l" and both.starts_with("{i.op} {i.args.join(",")} "):
+      self.give!(to, self.temp!("extractvalue {{ i64, i1 }} " + both[(both.find("%.") ?? 0)..both.len()] + ", 0"))
+      return ()
     let t = name(i.class)
     let last = i.op[i.op.len() - 1..i.op.len()]
     match i.op:
@@ -249,6 +256,14 @@ struct Llvm:
         else:
           self.two!(i, "add")
       "add" | "sub" | "mul" -> self.two!(i, if is_float(i.class) then "f" + i.op else i.op)
+      "saddo" | "ssubo" | "smulo" | "uaddo" | "usubo" | "umulo":
+        let a = self.val!(i.args[0], "l")
+        let b = self.val!(i.args[1], "l")
+        let op = i.op[1..4]
+        let r = self.temp!("call {{ i64, i1 }} @llvm.{i.op[0..4]}.with.overflow.i64(i64 {a}, i64 {b})")
+        let c = self.temp!("extractvalue {{ i64, i1 }} {r}, 1")
+        self.line!("{to} = zext i1 {c} to {t}")
+        self.exact = "{op} {i.args.join(",")} {r}"
       "div" -> self.two!(i, if is_float(i.class) then "fdiv" else "sdiv")
       "rem" -> self.two!(i, "srem")
       "udiv" | "urem" | "and" | "or" | "xor" -> self.two!(i, i.op)
@@ -653,4 +668,4 @@ fn is_step(fun: Fun) -> Bool:
 # The number of the metadata that says what a length can be. Debug information counts from 0 and never gets here.
 const LENGTHS = 1000000000
 const FLOATS = "declare float @llvm.sqrt.f32(float)\ndeclare double @llvm.sqrt.f64(double)\ndeclare <4 x float> @llvm.sqrt.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.sqrt.v2f64(<2 x double>)\ndeclare float @llvm.floor.f32(float)\ndeclare double @llvm.floor.f64(double)\ndeclare <4 x float> @llvm.floor.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.floor.v2f64(<2 x double>)\ndeclare float @llvm.ceil.f32(float)\ndeclare double @llvm.ceil.f64(double)\ndeclare <4 x float> @llvm.ceil.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.ceil.v2f64(<2 x double>)\ndeclare float @llvm.trunc.f32(float)\ndeclare double @llvm.trunc.f64(double)\ndeclare <4 x float> @llvm.trunc.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.trunc.v2f64(<2 x double>)\ndeclare float @llvm.fabs.f32(float)\ndeclare double @llvm.fabs.f64(double)\ndeclare <4 x float> @llvm.fabs.v4f32(<4 x float>)\ndeclare <2 x double> @llvm.fabs.v2f64(<2 x double>)\n"
-const ENDING = "!1000000000 = !{{i64 0, i64 140737488355328}}\ndeclare i16 @llvm.vector.reduce.add.v16i16(<16 x i16>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)\ndeclare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)\ndeclare void @llvm.trap()\n" + FLOATS + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\n"
+const ENDING = "!1000000000 = !{{i64 0, i64 140737488355328}}\ndeclare i16 @llvm.vector.reduce.add.v16i16(<16 x i16>)\ndeclare i32 @llvm.vector.reduce.add.v8i32(<8 x i32>)\ndeclare i64 @llvm.vector.reduce.add.v4i64(<4 x i64>)\ndeclare i64 @llvm.vector.reduce.add.v2i64(<2 x i64>)\ndeclare void @llvm.trap()\n" + FLOATS + "declare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare {{ i64, i1 }} @llvm.sadd.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.ssub.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.smul.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.uadd.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.usub.with.overflow.i64(i64, i64)\ndeclare {{ i64, i1 }} @llvm.umul.with.overflow.i64(i64, i64)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\n"

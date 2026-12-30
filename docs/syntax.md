@@ -49,8 +49,8 @@ Comments therefore require a space or punctuation after `#` (`# like this`, `#!`
 * **Characters:** `'a'` with the same escapes and no holes (`'{'` is a brace); must hold exactly one Unicode scalar value (`R014` otherwise).
 * **Operators:** Fixed table, longest match (except `>` inside angle brackets; see 1.5):
 ```text
-<<=  >>=  ..=
-->   =>   ==   !=   <=   >=   <<   >>   ??   ..   +=   -=   *=   /=   %=   &=   |=   ^=
+<<=  >>=  ..=  +%=  -%=  *%=
+->   =>   ==   !=   <=   >=   <<   >>   ??   ..   +=   -=   *=   /=   %=   &=   |=   ^=   +%   -%   *%
 +    -    *    /    %    =    <    >    !    &    |    ^    ~    .    ?    $    :    @
 
 ```
@@ -246,7 +246,7 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | macrocall
           | 'assert' expr
           | expr ['else' ['(' NAME ')'] BLOCK(stmt)]
-assignop  = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>='
+assignop  = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=' | '+%=' | '-%=' | '*%='
 place     = NAME | place '.' NAME | place '[' expr ']'
 
 ```
@@ -298,8 +298,8 @@ Precedence from loosest (0) to tightest (14):
 | 8 | `^` | left |
 | 9 | `&` | left |
 | 10 | `<<` `>>` | left |
-| 11 | `+` `-` | left |
-| 12 | `*` `/` `%` | left |
+| 11 | `+` `-` `+%` `-%` | left |
+| 12 | `*` `/` `%` `*%` | left |
 | 13 | `-` `~` `&` | prefix |
 | 14 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
 

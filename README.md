@@ -234,20 +234,21 @@ Best of several runs, in a Linux arm64 virtual machine. `python3 bench/run.py` r
 
 | Program | Water, `--release` | C, `gcc -O2` |
 | --- | --- | --- |
-| `fib`: many small calls | 0.44 s | 0.22 s |
-| `sieve`: loops over a list, every index checked | 0.40 s | 0.23 s |
-| `nbody`: floating point | 0.24 s | 0.21 s |
-| `words`: a million small strings, sorted | 0.41 s, 124 MiB | 0.19 s, 47 MiB |
+| `fib`: many small calls | 0.59 s | 0.20 s |
+| `sieve`: loops over a list, every index checked | 0.32 s | 0.18 s |
+| `nbody`: floating point | 0.18 s | 0.17 s |
+| `words`: a million small strings, sorted | 0.30 s, 124 MiB | 0.16 s, 47 MiB |
 
-So C is still 1.1 to 2.2 times as fast. Compiling is quick: hello world takes 12 ms and makes a program of 156 KiB, and the
-compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--release`.
+So C is up to 3 times as fast. `fib` is the worst case, because it does little except add, and Water checks that every sum fits. Compiling is
+quick: hello world takes 13 ms and makes a program of 157 KiB, and the compiler, about 18,000 lines of Water, compiles itself in 0.3 s without
+`--release`.
 
 ## What works, and what does not
 
 * **Tested:** Linux on arm64 and x86-64, and macOS on arm64. Every change builds the compiler and runs all tests on the three.
 * **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
   and command lines.
-* **Limits:** There is no TLS, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread, and integers wrap around when they overflow.
+* **Limits:** There is no TLS, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread.
 * **Be careful:** building a program runs its macros. They run in a sandbox, but that is new. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
 
 ## More

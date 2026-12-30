@@ -152,6 +152,29 @@ void rt_bad_lanes(const char *pos, int64_t i, int64_t n, int64_t len) {
   char b[120]; int k = snprintf(b, sizeof b, "a vector of %lld items at position %lld does not fit into a length of %lld", (long long)n, (long long)i, (long long)len);
   rt_fail(pos, b, k);
 }
+// `kind` is 0 to 3 for a signed integer of 1 to 8 bytes, 4 to 7 for one without a sign, and 8 for a character.
+static int show_int(char *o, int64_t v, int64_t kind) { return sprintf(o, kind == 7 ? "%llu" : "%lld", (long long)v); }
+static const char *const INT_NAMES[] = {"I8", "I16", "I32", "Int", "U8", "U16", "U32", "U64", "Char"};
+// `op` is `+`, `-`, `*` or `/`, and `_` for `-y`.
+void rt_overflow(const char *pos, int64_t op, int64_t kind, int64_t x, int64_t y) {
+  char b[96], p[24], q[24]; show_int(p, x, kind); show_int(q, y, kind);
+  int k = op == '_' ? snprintf(b, sizeof b, "-(%s) does not fit in `%s`", q, INT_NAMES[kind])
+                    : snprintf(b, sizeof b, "%s %c %s does not fit in `%s`", p, (int)op, q, INT_NAMES[kind]);
+  rt_fail(pos, b, k);
+}
+// Before the message about a place that a list does not have: whether the sum that gave the place fits at all
+void rt_sum_fits(const char *pos, int64_t op, int64_t x, int64_t y) {
+  int64_t r; if (op == '-' ? __builtin_sub_overflow(x, y, &r) : __builtin_add_overflow(x, y, &r)) rt_overflow(pos, op, 3, x, y);
+}
+// A number of the kind `from` that is not in the range of `kind`
+void rt_unfit(const char *pos, int64_t kind, int64_t from, int64_t v) {
+  char b[64], p[24]; show_int(p, v, from);
+  rt_fail(pos, b, snprintf(b, sizeof b, "%s does not fit in `%s`", p, INT_NAMES[kind]));
+}
+// For the backend without an instruction for these
+#define OVER(name, type, how) int32_t rt_##name(int64_t a, int64_t b) { type r; return how((type)a, (type)b, &r); }
+OVER(saddo, int64_t, __builtin_add_overflow) OVER(ssubo, int64_t, __builtin_sub_overflow) OVER(smulo, int64_t, __builtin_mul_overflow)
+OVER(uaddo, uint64_t, __builtin_add_overflow) OVER(usubo, uint64_t, __builtin_sub_overflow) OVER(umulo, uint64_t, __builtin_mul_overflow)
 void rt_div_zero(const char *pos) { rt_fail(pos, "division by zero", 16); }
 
 // ---- strings

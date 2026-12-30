@@ -74,6 +74,8 @@ A block without one of them continues with the next.
 | Operation | Meaning |
 |---|---|
 | `add` `sub` `mul` `neg` | Integers wrap around. Also floats, rounded to nearest. |
+| `saddo` `ssubo` `smulo` | A `w` from two `l`: 1 if the exact result of `add`, `sub` or `mul` is not a signed `l`, otherwise 0. The operation itself stands right behind, so a backend can do both at once. |
+| `uaddo` `usubo` `umulo` | The same for unsigned numbers. |
 | `div` `rem` | Signed, rounded toward zero. **Undefined** for a divisor of zero, and for the smallest number divided by -1. The compiler checks for both before. `div` also divides floats. |
 | `udiv` `urem` | Unsigned. Undefined for a divisor of zero. |
 | `and` `or` `xor` | Bits. |

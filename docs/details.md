@@ -93,7 +93,11 @@ bundles and auto-threading, tasks with
 - C interop: `#import` reads a header. Functions, constants, enums, structs by value and callbacks work. Global variables,
   function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not.
 - Every capability call goes through a table of function pointers.
-- Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
+- `+`, `-`, `*`, `/`, `-x` and conversions such as `U8(n)` stop the program if the result does not fit in the type of the integers, also with
+  `--release`. With constants that is a compile error. `+%`, `-%`, `*%` and `U8.wrap(n)` keep the lowest bits. `a.add(b)`, `a.sub(b)` and
+  `a.mul(b)` return an `OverflowError` if the result does not fit. `AtomicInt` and the lanes of a `Simd` wrap around.
+- `<<` drops the bits that leave the type. The right side of `<<` and `>>` counts modulo 64. To clear the lowest one of `bits`, write
+  `bits & bits -% 1`, because `bits - 1` does not fit if only the highest bit is set.
 - The library is small. [library.md](library.md) lists what there is.
 - The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:
   `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
@@ -146,7 +150,7 @@ bundles and auto-threading, tasks with
   last entry into the gap. `==` ignores the order. A key can be anything that `==` compares, except floats, `SoA` and other maps.
 - `xs.sort_by(before)` sorts with a function, `xs.swap!(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
 - A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
-  Smaller integers then keep the lowest bits, as they do for other integers.
+  A smaller type of integers then has to hold that number, or the program stops.
 - Storing a variable copies its value, unless the variable is never used again.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   errors and `None` are failures, wherever they stand. `other` is computed in any case.

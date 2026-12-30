@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub mod water;
-use water::{Bin, Class, Cmp, Data, End, Fun, Ins, Item, Lane, Mem, Module, Un, Val, Vop};
+use water::{Bin, Class, Cmp, Data, End, Exact, Fun, Ins, Item, Lane, Mem, Module, Un, Val, Vop};
 
 pub type R<X> = Result<X, String>;
 pub fn text(e: impl std::fmt::Debug) -> String { format!("{e:?}") }
@@ -144,7 +144,9 @@ enum Held {
 /// Memory on the stack. If only plain loads and stores reach it, each part of it becomes a variable.
 struct Slot { size: u32, memory: bool, parts: Vec<(i32, Type, Option<Variable>)>, slot: Option<StackSlot> }
 
-struct Tr<'a, 'b> { b: FunctionBuilder<'b>, names: &'a HashMap<&'a str, Name>, held: Vec<Held>, slots: Vec<Slot>, funs: HashMap<&'a str, ir::FuncRef>, datas: HashMap<&'a str, ir::GlobalValue>, conv: CallConv, fuel: Option<i64> }
+struct Tr<'a, 'b> { b: FunctionBuilder<'b>, names: &'a HashMap<&'a str, Name>, held: Vec<Held>, slots: Vec<Slot>, funs: HashMap<&'a str, ir::FuncRef>, datas: HashMap<&'a str, ir::GlobalValue>, conv: CallConv, fuel: Option<i64>,
+    /// The operation that the last instruction checked, and its result
+    exact: Option<(Bin, Val<'a>, Val<'a>, Value)> }
 
 /// `fuel` is the address of a number that each call and each round of a loop makes smaller. The code stops with a trap below 0.
 pub fn function<'a>(fuel: Option<i64>, f: &Fun<'a>, names: &'a HashMap<&'a str, Name>, isa: &dyn TargetIsa, cx: &mut Context, fcx: &mut FunctionBuilderContext) -> R<Compiled> {
@@ -152,7 +154,7 @@ pub fn function<'a>(fuel: Option<i64>, f: &Fun<'a>, names: &'a HashMap<&'a str, 
     cx.clear();
     cx.func.signature = sig.clone();
     cx.func.name = UserFuncName::user(0, id.as_u32());
-    let mut t = Tr { b: FunctionBuilder::new(&mut cx.func, fcx), names, held: vec![Held::None; f.regs.len()], slots: vec![], funs: HashMap::new(), datas: HashMap::new(), conv: isa.default_call_conv(), fuel };
+    let mut t = Tr { b: FunctionBuilder::new(&mut cx.func, fcx), names, held: vec![Held::None; f.regs.len()], slots: vec![], funs: HashMap::new(), datas: HashMap::new(), conv: isa.default_call_conv(), fuel, exact: None };
     t.body(f)?;
     t.b.finalize();
     let c = cx.compile(isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
@@ -307,10 +309,23 @@ impl<'a> Tr<'a, '_> {
         // Memory that C gave out may lie anywhere, so nothing is said about its alignment.
         let mut flags = MemFlags::new();
         flags.set_notrap();
+        let exact = self.exact.take();
         match i {
             Ins::Alloc(..) => {}
             Ins::Bin(r, c, op, x, y) => {
                 let t = class(*c);
+                if let Bin::Over(k, signed) = op {
+                    let (a, b) = (self.val(x, types::I64), self.val(y, types::I64));
+                    let i = self.b.ins();
+                    let (v, bad) = match (k, signed) {
+                        (Exact::Add, true) => i.sadd_overflow(a, b), (Exact::Sub, true) => i.ssub_overflow(a, b), (Exact::Mul, true) => i.smul_overflow(a, b),
+                        (Exact::Add, _) => i.uadd_overflow(a, b), (Exact::Sub, _) => i.usub_overflow(a, b), (Exact::Mul, _) => i.umul_overflow(a, b),
+                    };
+                    self.exact = Some((match k { Exact::Add => Bin::Add, Exact::Sub => Bin::Sub, Exact::Mul => Bin::Mul }, *x, *y, v));
+                    self.held[*r as usize] = Held::Flag(bad);
+                    return Ok(());
+                }
+                if let Some((o, a, b, v)) = exact { if (o, a, b, Class::L) == (*op, *x, *y, *c) { self.set(*r, v); return Ok(()); } }
                 if let (Bin::Add, Class::L, Val::Reg(a), Val::Num(n)) = (op, c, x, y) {
                     if let Held::Slot(..) = self.held[*r as usize] { return Ok(()); }
                     if let Ok(n) = i32::try_from(*n) {
@@ -341,7 +356,7 @@ impl<'a> Tr<'a, '_> {
                     (Bin::Add, true) => i.fadd(a, b), (Bin::Sub, true) => i.fsub(a, b), (Bin::Mul, true) => i.fmul(a, b), (Bin::Div, true) => i.fdiv(a, b),
                     (Bin::Add, _) => i.iadd(a, b), (Bin::Sub, _) => i.isub(a, b), (Bin::Mul, _) => i.imul(a, b), (Bin::Div, _) => i.sdiv(a, b), (Bin::Rem, _) => i.srem(a, b),
                     (Bin::Udiv, _) => i.udiv(a, b), (Bin::Urem, _) => i.urem(a, b), (Bin::And, _) => i.band(a, b), (Bin::Or, _) => i.bor(a, b), (Bin::Xor, _) => i.bxor(a, b),
-                    (Bin::Shl, _) => i.ishl(a, b), (Bin::Shr, _) => i.ushr(a, b), (Bin::Sar, _) => i.sshr(a, b), (Bin::Cmp(..), _) => unreachable!(),
+                    (Bin::Shl, _) => i.ishl(a, b), (Bin::Shr, _) => i.ushr(a, b), (Bin::Sar, _) => i.sshr(a, b), (Bin::Cmp(..) | Bin::Over(..), _) => unreachable!(),
                 };
                 self.set(*r, v);
             }
