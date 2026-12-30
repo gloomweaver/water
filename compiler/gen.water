@@ -393,8 +393,11 @@ fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
 fn own_of(g: inout Gen, v: sink V, e: Expr) -> V:
   let n = e.kind
   if v.shared != OWN and n is Name:
-    return g.move_out!(v, n.s, n.mark) if (v.whole or is_mixed(g, n)) and g.last_use(n.s, n.mark, v)
+    return g.move_out!(v, n.s, n.mark) if may_move(&g, v, e)
   g.own!(v)
+fn may_move(g: inout Gen, v: V, e: Expr) -> Bool:
+  let n = e.kind
+  n is Name and (v.whole or is_mixed(g, n)) and g.last_use(n.s, n.mark, v)
 fn is_mixed(g: Gen, n: Name) -> Bool:
   let i = g.find_local(n.s, n.mark)
   i >= 0 and g.fs[g.top].locals[i].mixed
@@ -416,6 +419,9 @@ fn keep(g: inout Gen, value: sink V, root: Root, e: Expr) -> V | Error:
 
 fn write(g: inout Gen, p: Prog, l: Loc, value: sink V, e: Expr) -> () | Error:
   let c = g.conv!(p, value, l.t, e.pos)?
+  if l.t == STR and l.row == "" and c.shared != OWN and c.reg == 0 and not may_move(&g, c, e):
+    g.o!("call $rt_str_set(l {l.addr}, l {c.r})")
+    return ()
   let v = keep(&g, c, l.root, e)?
   if l.row != "":
     let cells = g.row_cells!(l)
@@ -1452,6 +1458,16 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
 fn takes_mix(g: inout Gen, want: Int) -> Int:
   let mix = replace(&g.fs[g.top].mix, -1)
   if want == ANY or want == STR then mix else -1
+# Whether the value of an expression comes from branches of its own
+fn chooses(e: Expr) -> Bool:
+  match e.kind:
+    ast.If | ast.Match -> true
+    d: ast.Do -> chooses_last(d.body)
+    _ -> false
+fn chooses_last(b: [Stmt]) -> Bool:
+  return false if b.len() != 1
+  let e = b[0].kind
+  e is Expr and chooses(e)
 fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   let mix = takes_mix(&g, want)
   let from = g.fs[g.top].cleanups.len()
@@ -1472,6 +1488,7 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   let mark = g.fs[g.top].locals.len()
   debug.open(&g)
   narrow(&g, p, i.cond[0], true, walk.of_block(i.body))?
+  g.fs[g.top].mix = if chooses_last(i.body) then mix else -1
   let a = block(&g, p, i.body, w)?
   emit.cut(&g.fs[g.top].locals, mark)
   debug.close(&g)
@@ -1481,11 +1498,10 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   if not i.other.is_empty():
     let _ = debug.part(&g, p, i.other[0].pos)
     narrow(&g, p, i.cond[0], false, walk.of(i.other[0]))?
+    g.fs[g.top].mix = if chooses(i.other[0]) then mix else -1
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
-      _:
-        g.fs[g.top].mix = if i.other[0].kind is ast.If | ast.Match then mix else -1
-        expr(&g, p, i.other[0], w)?
+      _ -> expr(&g, p, i.other[0], w)?
   emit.cut(&g.fs[g.top].locals, mark)
   debug.close(&g)
   end_branch(&g, &x, b, w, "")
@@ -2293,7 +2309,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       if not without(g, g.ts.side(r.t, true), kept).is_empty() and r.t != NEVER and not g.ts.fails(r.t):
         r = g.conv!(p, r, want, a.body.pos)?
     else:
-      g.fs[g.top].mix = if a.body.kind is ast.If | ast.Match then mix else -1
+      g.fs[g.top].mix = if chooses(a.body) then mix else -1
       let y = expr(&g, p, a.body, w)?
       r = g.as_want!(p, y, w, a.body.pos)?
     emit.cut(&g.fs[g.top].locals, mark)

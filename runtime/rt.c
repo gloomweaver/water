@@ -164,6 +164,12 @@ void rt_str_join(Str *o, Str **all, int64_t k) {
 }
 void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
 void rt_str_drop(Str *s) { if (s->own) free(s->own); }
+// `s` gets a copy of `b`, which may be a part of it. The memory that it has is used again if it fits.
+void rt_str_set(Str *s, Str *b) {
+  size_t n = b->n, have = s->own ? SIZE_OF(s->own) : 0;
+  if (n && have >= n && have / 4 <= n + 64) { memmove(s->own, b->p, n); s->p = s->own; s->n = n; return; }
+  Str r; rt_str_copy(&r, b); rt_str_drop(s); *s = r;
+}
 // The `leave` functions move what is in an arena to the heap. They run with no arena selected.
 void rt_str_leave(Str *s) { if (!s->own) rt_str_copy(s, s); }
 void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`

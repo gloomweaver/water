@@ -212,7 +212,9 @@ struct Llvm:
     let linkage = if fun.export then "" else "internal "
     let gives = name(self.passes(s, s.classes.len()))
     self.debug.enter!(fun)
-    self.out += "define {linkage}{gives} {global(fun.name)}({params}) #0{self.debug.label()} {{\n"
+    let shown = self.debug.label()
+    let inline = if shown == "" and is_step(fun) then " alwaysinline" else ""
+    self.out += "define {linkage}{gives} {global(fun.name)}({params}) #0{inline}{shown} {{\n"
     self.temps = 0
     first = self.debug.places!(fun) + first
     for b in fun.blocks:
@@ -613,6 +615,24 @@ fn translate(code: Str) -> Str | IoError:
         params += (if k > 0 then ", " else "") + name(g.passes(s, k))
       g.out += "declare {name(g.passes(s, s.classes.len()))} {global(n)}({params}) #0\n"
   g.out + ENDING + (if m.debug.is_empty() then "attributes #0 = {{ nounwind }}\n" else g.debug.ending())
+
+# Whether a function is one step of a loop over vectors: it has some, no loop, and calls nothing but the runtime. Its checks make it
+# look long, but most of them go away where the length of a slice is known.
+fn is_step(fun: Fun) -> Bool:
+  var seen: [Str] = []
+  var n = 0
+  var vectors = false
+  for b in fun.blocks:
+    seen.push!(b.label)
+    n += b.ins.len()
+    return false if n > 400
+    for i in b.ins:
+      vectors = vectors or i.op == "loadv"
+      return false if i.op == "call" and not i.args[0].starts_with("$rt_")
+      if i.op.starts_with("j"):
+        for a in i.args:
+          return false if seen.contains(a)
+  vectors
 
 # The number of the metadata that says what a length can be. Debug information counts from 0 and never gets here.
 const LENGTHS = 1000000000
