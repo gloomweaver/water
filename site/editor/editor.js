@@ -114,28 +114,52 @@ function say(n, how) {
 
 // ---- the compiler
 
-let worker, ready = false, broken = false, busy = 0, next = null, last = 0, timer, begun;
+const ORDER = ["complete", "sign", "check", "hover"]; // what goes first when several wait
+const waiting = new Map(); // the newest question of each kind
+let worker, ready = false, broken = false, busy = null, timer;
 function start() {
   if (worker || broken) return;
   worker = new Worker(URL.createObjectURL(new Blob([$("#worker").textContent], { type: "text/javascript" })));
   worker.onmessage = ({ data }) => {
     if (data.failed) return fail(data.failed);
-    if (data.ready) {
-      ready = true;
-      return send();
+    if (data.ready) ready = true;
+    else {
+      clearTimeout(timer);
+      const { kind, then } = busy;
+      data.ms = Math.max(1, Math.round(performance.now() - busy.begun));
+      busy = null;
+      if (!waiting.has(kind)) then(data); // otherwise the text has changed since
     }
-    clearTimeout(timer);
-    busy = 0;
-    if (next !== null) return send(); // the text has changed since
-    if (data.stopped) {
-      problems = [];
-      marks();
-      list.replaceChildren();
-      state.textContent = "the compiler gave up on this text, perhaps because it goes too deep.";
-    } else say(show(read(data.out)), `, checked in ${Math.max(1, Math.round(performance.now() - begun))} ms`);
+    send();
   };
   worker.onerror = (e) => fail(e.message);
   worker.postMessage({ from: new URL(COMPILER, location.href).href });
+}
+function ask(kind, args, then) {
+  waiting.set(kind, { kind, args, then, text: input.value });
+  start();
+  send();
+}
+function send() {
+  const kind = ready && !busy && ORDER.find((k) => waiting.has(k));
+  if (!kind) return;
+  busy = waiting.get(kind);
+  waiting.delete(kind);
+  busy.begun = performance.now();
+  worker.postMessage({ args: busy.args, text: busy.text });
+  timer = setTimeout(() => {
+    worker.terminate();
+    worker = busy = null;
+    ready = false;
+    waiting.clear();
+    empty("the compiler took too long for this text. it starts again with your next change.");
+  }, LIMIT);
+}
+function empty(why) {
+  problems = [];
+  marks();
+  list.replaceChildren();
+  state.textContent = why;
 }
 function fail(why) {
   console.warn("The compiler did not load:", why);
@@ -151,28 +175,12 @@ function unchecked() {
   else state.innerHTML += ", recorded. the compiler did not load";
 }
 function check() {
-  next = input.value;
   if (broken) return unchecked();
-  start();
-  if (ready && !busy) send();
-  else if (!ready) state.textContent = "the compiler is loading ...";
-}
-function send() {
-  if (next === null) next = input.value;
-  busy = ++last;
-  begun = performance.now();
-  worker.postMessage({ id: busy, text: next });
-  next = null;
-  timer = setTimeout(() => {
-    worker.terminate();
-    worker = null;
-    ready = false;
-    busy = 0;
-    problems = [];
-    marks();
-    list.replaceChildren();
-    state.textContent = "the compiler took too long for this text. it starts again with your next change.";
-  }, LIMIT);
+  ask("check", [], (r) => {
+    if (r.stopped) empty("the compiler gave up on this text, perhaps because it goes too deep.");
+    else say(show(read(r.out)), `, checked in ${r.ms} ms`);
+  });
+  if (!ready) state.textContent = "the compiler is loading ...";
 }
 
 // ---- tabs and keys
@@ -187,6 +195,7 @@ function open(i) {
   input.value = mine[i];
   input.setSelectionRange(0, 0);
   scroll.scrollTo(0, 0);
+  shut();
   draw();
   if (worker || broken) check();
   else {
@@ -215,11 +224,13 @@ const changed = () => {
   problems = problems.filter((p) => input.value.split("\n")[p.line - 1] !== undefined);
   draw();
   see();
+  suggest();
   check();
 };
 input.addEventListener("input", changed);
 let leave = false; // whether Tab goes on to the next thing, as it does everywhere else
 input.addEventListener("keydown", (e) => {
+  if (keys(e)) return;
   if (e.key === "Escape") return void (leave = true);
   if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
   const [a, b, v] = [input.selectionStart, input.selectionEnd, input.value], line = v.slice(v.lastIndexOf("\n", a - 1) + 1, a);
@@ -248,4 +259,3 @@ document.addEventListener("selectionchange", () => document.activeElement === in
 input.addEventListener("blur", () => (leave = false));
 // Whoever reaches for the code gets the compiler
 for (const what of ["pointerenter", "touchstart", "focusin"]) $("#editor").addEventListener(what, start, { once: true, passive: true });
-open(0);

@@ -217,6 +217,7 @@ h2 {
 
 /* editor: colored text, and over it a field with the same text that cannot be seen */
 #editor {
+  position: relative;
   border: 1px solid var(--edge);
   background: var(--box);
 }
@@ -324,6 +325,61 @@ h2 {
 }
 .src .f {
   color: #fff;
+}
+
+/* Suggestions, and what a thing is */
+#popup {
+  position: absolute;
+  z-index: 5;
+  width: max-content;
+  max-width: min(72ch, 100%);
+  border: 1px solid #59636c;
+  background: #1a1d20;
+  box-shadow: 0 10px 30px #000a;
+  line-height: 1.5;
+}
+#options {
+  max-height: 12em;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: #59636c transparent;
+  position: relative;
+  color: #d6d6d6;
+  cursor: pointer;
+}
+#options div {
+  padding: 0 1.4ch 0 1ch;
+}
+#options div:hover {
+  background: #262b30;
+}
+#options [aria-selected="true"] {
+  background: #1f4e7a;
+  color: #fff;
+}
+#about {
+  padding: 0.35em 1ch;
+  max-height: 9em;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  color: #a5a5a5;
+  font-size: 0.92em;
+}
+#about .src {
+  display: block;
+  white-space: pre-wrap;
+  color: #e3e1dd;
+}
+#about u {
+  text-decoration: none;
+  box-shadow: 0 1px var(--lit);
+}
+#options:not([hidden]) + #about {
+  border-top: 1px solid #3a4046;
+}
+[hidden] {
+  display: none !important;
 }
 
 /* What the compiler says. Always as high, so that nothing moves */
@@ -438,6 +494,9 @@ footer a {
   #scroll {
     font-size: 16px;
   }
+  #options div {
+    padding-block: 0.5em;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   * {
@@ -458,11 +517,12 @@ footer a {
 <div class="bar"><div role="tablist" aria-label="Examples"><button role="tab">file</button><button role="tab">error</button><button role="tab">match</button></div><button id="again">start over</button></div>
 <p id="hint"></p>
 <div id="editor">
-  <div id="scroll"><div id="sheet"><pre id="rows" aria-hidden="true"></pre><div id="code"><pre id="marks" aria-hidden="true"></pre><pre id="text" class="src" aria-hidden="true"></pre><textarea id="input" aria-label="Water code. Tab indents, Escape and then Tab leaves" aria-describedby="hint" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" data-gramm="false"></textarea></div></div></div>
+  <div id="scroll"><div id="sheet"><pre id="rows" aria-hidden="true"></pre><div id="code"><pre id="marks" aria-hidden="true"></pre><pre id="text" class="src" aria-hidden="true"></pre><textarea id="input" aria-label="Water code. Tab indents, Escape and then Tab leaves" aria-describedby="hint" aria-autocomplete="list" aria-controls="options" spellcheck="false" autocapitalize="off" autocomplete="off" autocorrect="off" wrap="off" data-gramm="false"></textarea></div></div></div>
+  <div id="popup" hidden><div id="options" role="listbox" aria-label="Suggestions"></div><p id="about"></p></div>
   <div id="said"><p id="state" role="status"></p><div id="list" tabindex="0" role="region" aria-label="What the compiler says"></div></div>
 </div>
 <div class="rail" id="small"><h2>the small print</h2><div>
-  <p>this is the compiler itself, 560 KB of WebAssembly. it loads when you reach for the code, runs on your machine and sends nothing anywhere.</p>
+  <p>this is the compiler itself, 610 KB of WebAssembly. it loads when you reach for the code, runs on your machine and sends nothing anywhere.</p>
   <p>it only checks: nothing you write here is run. macros and <code>#import</code> need programs that a page cannot start, so code that uses them is not checked here. other files are not there either, but <code>import std</code> works.</p>
   <p>it is the compiler of Water 0.4.0, so what it says here is what you get at home.</p>
 </div></div>
@@ -588,8 +648,8 @@ footer a {
   global.runWater = runWater; global.waterHost = host; global.WaterFiles = Files;
 })(globalThis);
 
-// The compiler, in a worker, so that typing never waits for it. After its first message, which says where the compiler is, each one is
-// a source text, and the answer is what `water lint` prints.
+// The compiler, in a worker, so that typing never waits for it. After its first message, which says where the compiler is, each one has a
+// source text and arguments, and the answer is what ../../compiler/live.water prints for them.
 let module;
 onmessage = async ({ data }) => {
   if (data.from) {
@@ -605,13 +665,13 @@ onmessage = async ({ data }) => {
     module.then(() => postMessage({ ready: true }), (e) => postMessage({ failed: String(e.message ?? e) }));
     return;
   }
-  const r = runWater(await module, { env: { HOME: "/" }, files: { "/main.water": data.text } });
+  const r = runWater(await module, { args: data.args, env: { HOME: "/" }, files: { "/main.water": data.text } });
   postMessage({ id: data.id, out: r.out, stopped: r.code ? r.err || "exit" : "" });
 };
 
 </script>
 <script>
-const COMPILER = "compiler.wasm";
+const COMPILER = "compiler.wasm?7cab8344"; // so that no older copy in a cache is taken for it
 const EXAMPLES = [{"code": "# `main` says what the program may reach:\n# files in notes/, and nothing else.\nfn main(io: cap Stdio, fs: cap Fs.limit(read: \"notes/**\")) -> () | FsError:\n  io.print(fs.read(\"notes/today.md\")?)\n  io.print(fs.read(\"keys/ssh.txt\")?)", "hint": "this reads a file that main did not ask for. add it to the limit, or leave the file alone.", "out": "main.water:5:12: error[E134]: the limit `read: notes/**` does not allow `keys/ssh.txt`\n    io.print(fs.read(\"keys/ssh.txt\")?)\n             ^\n"}, {"code": "# Writing can fail, and the type says so.\nfn save(path: Str, best: [Int], fs: cap Fs) -> () | FsError:\n  let lines = best.map(n => \"{n} points\")\n  fs.write(path, lines.join(\"\\n\"))\n\nfn main(io: cap Stdio, fs: cap Fs):\n  save(\"best.txt\", [31, 12, 7])\n  io.print(\"saved\")", "hint": "a full disk gets lost here. pass the error on, handle it, or drop it on purpose with let _ =.", "out": "main.water:7:3: error[E139]: this drops the error in `() | FsError`: pass it on with `?`, handle it with `match` or `else(e):`, or write `let _ = ...` if it does not matter\n    save(\"best.txt\", [31, 12, 7])\n    ^\n"}, {"code": "struct Still:\n  glasses: Int\nstruct Sparkling:\n  glasses: Int\nstruct Rain:\n  drops: Int\n\ntype Order = Still | Sparkling | Rain\n\nfn price(o: Order) -> Int:\n  match o:\n    Still -> 0\n    s: Sparkling -> s.glasses * 3\n\nfn main(io: cap Stdio):\n  io.print(\"{price(Sparkling(glasses: 2))} euros\")", "hint": "nobody said what rain costs. add an arm for it, or take it off the menu.", "out": "main.water:11:3: error[E102]: `match` does not cover `Rain`\n    match o:\n    ^\n"}];
 // Colors for Water code, as `water` in ../docs.py gives them: k keywords, s strings, n numbers, c comments, f names of functions and
 // macros. Punctuation is p.
@@ -801,28 +861,52 @@ function say(n, how) {
 
 // ---- the compiler
 
-let worker, ready = false, broken = false, busy = 0, next = null, last = 0, timer, begun;
+const ORDER = ["complete", "sign", "check", "hover"]; // what goes first when several wait
+const waiting = new Map(); // the newest question of each kind
+let worker, ready = false, broken = false, busy = null, timer;
 function start() {
   if (worker || broken) return;
   worker = new Worker(URL.createObjectURL(new Blob([$("#worker").textContent], { type: "text/javascript" })));
   worker.onmessage = ({ data }) => {
     if (data.failed) return fail(data.failed);
-    if (data.ready) {
-      ready = true;
-      return send();
+    if (data.ready) ready = true;
+    else {
+      clearTimeout(timer);
+      const { kind, then } = busy;
+      data.ms = Math.max(1, Math.round(performance.now() - busy.begun));
+      busy = null;
+      if (!waiting.has(kind)) then(data); // otherwise the text has changed since
     }
-    clearTimeout(timer);
-    busy = 0;
-    if (next !== null) return send(); // the text has changed since
-    if (data.stopped) {
-      problems = [];
-      marks();
-      list.replaceChildren();
-      state.textContent = "the compiler gave up on this text, perhaps because it goes too deep.";
-    } else say(show(read(data.out)), `, checked in ${Math.max(1, Math.round(performance.now() - begun))} ms`);
+    send();
   };
   worker.onerror = (e) => fail(e.message);
   worker.postMessage({ from: new URL(COMPILER, location.href).href });
+}
+function ask(kind, args, then) {
+  waiting.set(kind, { kind, args, then, text: input.value });
+  start();
+  send();
+}
+function send() {
+  const kind = ready && !busy && ORDER.find((k) => waiting.has(k));
+  if (!kind) return;
+  busy = waiting.get(kind);
+  waiting.delete(kind);
+  busy.begun = performance.now();
+  worker.postMessage({ args: busy.args, text: busy.text });
+  timer = setTimeout(() => {
+    worker.terminate();
+    worker = busy = null;
+    ready = false;
+    waiting.clear();
+    empty("the compiler took too long for this text. it starts again with your next change.");
+  }, LIMIT);
+}
+function empty(why) {
+  problems = [];
+  marks();
+  list.replaceChildren();
+  state.textContent = why;
 }
 function fail(why) {
   console.warn("The compiler did not load:", why);
@@ -838,28 +922,12 @@ function unchecked() {
   else state.innerHTML += ", recorded. the compiler did not load";
 }
 function check() {
-  next = input.value;
   if (broken) return unchecked();
-  start();
-  if (ready && !busy) send();
-  else if (!ready) state.textContent = "the compiler is loading ...";
-}
-function send() {
-  if (next === null) next = input.value;
-  busy = ++last;
-  begun = performance.now();
-  worker.postMessage({ id: busy, text: next });
-  next = null;
-  timer = setTimeout(() => {
-    worker.terminate();
-    worker = null;
-    ready = false;
-    busy = 0;
-    problems = [];
-    marks();
-    list.replaceChildren();
-    state.textContent = "the compiler took too long for this text. it starts again with your next change.";
-  }, LIMIT);
+  ask("check", [], (r) => {
+    if (r.stopped) empty("the compiler gave up on this text, perhaps because it goes too deep.");
+    else say(show(read(r.out)), `, checked in ${r.ms} ms`);
+  });
+  if (!ready) state.textContent = "the compiler is loading ...";
 }
 
 // ---- tabs and keys
@@ -874,6 +942,7 @@ function open(i) {
   input.value = mine[i];
   input.setSelectionRange(0, 0);
   scroll.scrollTo(0, 0);
+  shut();
   draw();
   if (worker || broken) check();
   else {
@@ -902,11 +971,13 @@ const changed = () => {
   problems = problems.filter((p) => input.value.split("\n")[p.line - 1] !== undefined);
   draw();
   see();
+  suggest();
   check();
 };
 input.addEventListener("input", changed);
 let leave = false; // whether Tab goes on to the next thing, as it does everywhere else
 input.addEventListener("keydown", (e) => {
+  if (keys(e)) return;
   if (e.key === "Escape") return void (leave = true);
   if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
   const [a, b, v] = [input.selectionStart, input.selectionEnd, input.value], line = v.slice(v.lastIndexOf("\n", a - 1) + 1, a);
@@ -935,6 +1006,201 @@ document.addEventListener("selectionchange", () => document.activeElement === in
 input.addEventListener("blur", () => (leave = false));
 // Whoever reaches for the code gets the compiler
 for (const what of ["pointerenter", "touchstart", "focusin"]) $("#editor").addEventListener(what, start, { once: true, passive: true });
-open(0);
 
+// What the compiler suggests for the name at the cursor, the parameters of the call around it, and what the thing under the mouse is.
+// The answers are those of `water lsp`.
+const popup = $("#popup"), options = $("#options"), about = $("#about");
+let found = null; // {key, items}: what fits at the place where the name starts
+let rows = [], chosen = 0, moved = false, tip = false; // the suggestions, and whether the popup is about a call
+let place = null; // of what the mouse is on
+
+function cursor() {
+  const before = input.value.slice(0, input.selectionStart), line = before.slice(before.lastIndexOf("\n") + 1);
+  return { row: before.split("\n").length - 1, line, word: /\w*$/.exec(line)[0] };
+}
+function shut() {
+  rows = [];
+  place = null;
+  tip = moved = false;
+  popup.hidden = true;
+  waiting.delete("complete");
+  waiting.delete("sign");
+  input.removeAttribute("aria-activedescendant");
+}
+// Whether the end of a line is in a comment or in the text of a string
+function silent(line) {
+  const inside = [];
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i], string = inside.at(-1) === '"';
+    if (string && c === "\\") i++;
+    else if (c === '"') string ? inside.pop() : inside.push(c);
+    else if (c === "{" && line[i + 1] === "{" && string) i++;
+    else if (c === "{") inside.push(c);
+    else if (c === "}" && !string) inside.pop();
+    else if (c === "#" && !string && !/\w/.test(line[i + 1] ?? "")) return true;
+  }
+  return inside.at(-1) === '"';
+}
+// Where a new name is made up, there is nothing to suggest.
+const NEW = /(?:\b(?:let|var|fn|struct|cap|type|const|error|macro|for|as)\s+|^\s*test\b.*)\w*$/;
+
+function suggest() {
+  if (broken) return;
+  const { row, line, word } = cursor(), start = line.slice(0, line.length - word.length), last = line.at(-1);
+  if (input.selectionStart !== input.selectionEnd || silent(line) || (NEW.test(line) && !/:/.test(line.slice(line.search(NEW))))) return shut();
+  if (last === "(" || (last === "," || (last === " " && line.at(-2) === ",")) || (tip && !word && last !== ".")) {
+    if (last === ")") return shut();
+    found = null;
+    return sign();
+  }
+  if (!(word ? /^[A-Za-z_]/.test(word) : last === "." || /^import $/.test(line))) return shut();
+  // The rest of the text stays as it is while a name is typed, so one answer is enough for it.
+  const rest = input.value.slice(input.selectionStart), key = JSON.stringify([at, row, start, input.value.slice(0, input.selectionStart - line.length), rest]);
+  if (found?.key === key) return offer(word);
+  if (tip || rows.length) shut();
+  const col = line.length;
+  ask("complete", ["complete", String(row), String(col)], (r) => {
+    const items = r.stopped ? [] : JSON.parse(r.out) ?? [];
+    items.sort((a, b) => (a.sortText < b.sortText ? -1 : 1));
+    found = { key, items };
+    const now = cursor();
+    if (now.row === row && now.line.slice(0, now.line.length - now.word.length) === start && document.activeElement === input) offer(now.word);
+  });
+}
+function offer(word) {
+  const low = word.toLowerCase(), rank = (i) => (i.label.startsWith(word) ? 0 : i.label.toLowerCase().startsWith(low) ? 1 : i.label.toLowerCase().includes(low) ? 2 : 3);
+  const fits = found.items.map((i) => [rank(i), i]).filter(([n]) => n < (word.length > 1 ? 3 : 2));
+  rows = fits.sort((a, b) => a[0] - b[0]).slice(0, 60).map(([, i]) => i); // the sort keeps the order of equals
+  // A name that is there in full needs no help.
+  if (!rows.length || (word && rows[0].label === word && !rows[0].detail)) return shut();
+  tip = moved = false;
+  options.replaceChildren(...rows.map((r, i) => {
+    const e = document.createElement("div");
+    e.id = `option${i}`;
+    e.setAttribute("role", "option");
+    e.textContent = r.label;
+    e.addEventListener("click", () => take(i));
+    return e;
+  }));
+  options.hidden = false;
+  options.scrollTop = 0;
+  choose(0);
+  put(word.length);
+}
+function choose(i) {
+  options.children[chosen]?.setAttribute("aria-selected", "false");
+  chosen = i;
+  const e = options.children[i], r = rows[i];
+  e.setAttribute("aria-selected", "true");
+  input.setAttribute("aria-activedescendant", e.id);
+  if (e.offsetTop < options.scrollTop) options.scrollTop = e.offsetTop;
+  else if (e.offsetTop + e.offsetHeight > options.scrollTop + options.clientHeight) options.scrollTop = e.offsetTop + e.offsetHeight - options.clientHeight;
+  tell(r.detail ?? "", r.documentation?.value ?? "", null);
+}
+// A declaration, its parameter at `mark` set off, and the first paragraph of what is written about it
+function tell(code, text, mark) {
+  about.replaceChildren();
+  const head = document.createElement("span");
+  head.className = "src";
+  if (mark) {
+    const from = code.indexOf(mark, code.indexOf("("));
+    head.innerHTML = water(code.slice(0, from))[0] + `<u>${water(mark)[0]}</u>` + water(code.slice(from + mark.length))[0];
+  } else head.innerHTML = water(code)[0];
+  if (code) about.append(head);
+  const first = text.split("\n\n")[0].trim();
+  if (first) about.append(first);
+  about.hidden = !about.childNodes.length;
+}
+// Next to the cursor, `back` characters to the left, or at a place
+function put(back, at) {
+  popup.hidden = false;
+  const css = getComputedStyle(input), high = parseFloat(css.lineHeight), box = $("#editor").getBoundingClientRect(), code = input.getBoundingClientRect();
+  const { row, line } = cursor(), y = code.top - box.top + parseFloat(css.paddingTop) + (at?.row ?? row) * high;
+  const x = code.left - box.left + (at?.col ?? [...line].length - back) * measure();
+  popup.style.left = `${Math.max(0, Math.min(x - 8, box.width - popup.offsetWidth - 2))}px`;
+  // Below the line if the window has room there, and what tells about a call always above it
+  const above = tip || at || box.top + y + high + popup.offsetHeight > (window.visualViewport?.height ?? innerHeight);
+  popup.style.top = `${above && box.top + y - popup.offsetHeight > 0 ? y - popup.offsetHeight - 2 : y + high + 2}px`;
+}
+function take(i) {
+  const { word } = cursor(), end = input.selectionStart, more = /^\w*/.exec(input.value.slice(end))[0].length;
+  const label = rows[i].label;
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(end - word.length, end + more);
+  type(label);
+  shut();
+}
+function sign() {
+  const { row, line } = cursor();
+  ask("sign", ["sign", String(row), String(line.length)], (r) => {
+    const s = r.stopped ? null : JSON.parse(r.out), one = s?.signatures?.[0], now = cursor();
+    if (!one || now.row !== row || !now.line.startsWith(line) || document.activeElement !== input) return shut();
+    rows = [];
+    options.hidden = true;
+    tip = true;
+    tell(one.label, one.documentation?.value ?? "", one.parameters[s.activeParameter]?.label);
+    put(0);
+  });
+}
+// Gives whether the key was for the suggestions
+function keys(e) {
+  if (popup.hidden || e.isComposing) return false;
+  if (e.key === "Escape") return shut(), true;
+  if (!rows.length || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return false;
+  const step = { ArrowDown: 1, ArrowUp: -1, PageDown: 7, PageUp: -7 }[e.key];
+  if (step) {
+    e.preventDefault();
+    choose(Math.abs(step) > 1 ? Math.max(0, Math.min(rows.length - 1, chosen + step)) : (chosen + step + rows.length) % rows.length);
+    return (moved = true);
+  }
+  // Enter stays a new line where nothing was asked for: right after a dot, and behind a name that is there in full.
+  const { word } = cursor(), full = rows[chosen].label === word;
+  if ((e.key === "Tab" && !full) || (e.key === "Enter" && !full && (word || moved))) {
+    e.preventDefault();
+    take(chosen);
+    return true;
+  }
+  if (e.key === "Enter" || e.key === "ArrowLeft" || e.key === "ArrowRight" || e.key === "Home" || e.key === "End") shut();
+  return false;
+}
+popup.addEventListener("mousedown", (e) => e.preventDefault()); // the cursor stays in the text
+input.addEventListener("blur", shut);
+input.addEventListener("pointerdown", shut);
+scroll.addEventListener("scroll", () => (rows.length && !place ? put(cursor().word.length) : tip ? put(0) : shut()));
+
+// ---- the mouse
+
+let rest;
+input.addEventListener("pointermove", (e) => {
+  if (e.pointerType !== "mouse") return;
+  clearTimeout(rest);
+  const css = getComputedStyle(input), box = input.getBoundingClientRect();
+  const row = Math.floor((e.clientY - box.top - parseFloat(css.paddingTop)) / parseFloat(css.lineHeight)), col = Math.floor((e.clientX - box.left) / measure());
+  if (place && (place.row !== row || col < place.from || col >= place.to)) {
+    place = null;
+    shut();
+  }
+  if (place || rows.length || tip || broken || e.buttons) return;
+  rest = setTimeout(() => {
+    const line = input.value.split("\n")[row], word = line && [...line.matchAll(/[@#]?\w+!?/g)].find((m) => m.index <= col && col < m.index + m[0].length);
+    if (!word || !ready || silent(line.slice(0, word.index))) return;
+    ask("hover", ["hover", String(row), String(col)], (r) => {
+      const text = (r.stopped ? null : JSON.parse(r.out))?.contents?.value;
+      if (!text || rows.length || tip) return;
+      const m = /^```water\n([^]*?)\n```\s*([^]*)$/.exec(text);
+      place = { row, col: word.index, from: word.index, to: word.index + word[0].length };
+      options.hidden = true;
+      tell(m ? m[1] : "", m ? m[2] : text, null);
+      put(0, place);
+    });
+  }, 300);
+});
+input.addEventListener("pointerleave", () => {
+  clearTimeout(rest);
+  waiting.delete("hover");
+  if (place) shut();
+  place = null;
+});
+
+open(0);
 </script></body></html>

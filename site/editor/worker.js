@@ -1,5 +1,5 @@
-// The compiler, in a worker, so that typing never waits for it. After its first message, which says where the compiler is, each one is
-// a source text, and the answer is what `water lint` prints.
+// The compiler, in a worker, so that typing never waits for it. After its first message, which says where the compiler is, each one has a
+// source text and arguments, and the answer is what ../../compiler/live.water prints for them.
 let module;
 onmessage = async ({ data }) => {
   if (data.from) {
@@ -15,6 +15,6 @@ onmessage = async ({ data }) => {
     module.then(() => postMessage({ ready: true }), (e) => postMessage({ failed: String(e.message ?? e) }));
     return;
   }
-  const r = runWater(await module, { env: { HOME: "/" }, files: { "/main.water": data.text } });
+  const r = runWater(await module, { args: data.args, env: { HOME: "/" }, files: { "/main.water": data.text } });
   postMessage({ id: data.id, out: r.out, stopped: r.code ? r.err || "exit" : "" });
 };

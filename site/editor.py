@@ -1,5 +1,6 @@
 """Makes public/try.html, an editor whose errors come from the compiler, and public/compiler.wasm, which it loads when somebody reaches for the code."""
 
+import hashlib
 import html
 import json
 import subprocess
@@ -46,9 +47,11 @@ def write(public, compiler, fonts, icon, address, version):  # `compiler` is the
 {read("worker.js")}
 </script>
 <script>
-const COMPILER = "compiler.wasm";
+const COMPILER = "compiler.wasm?{hashlib.sha256(compiler).hexdigest()[:8]}"; // so that no older copy in a cache is taken for it
 const EXAMPLES = {js(examples)};
 {read("colors.js")}
 {read("editor.js")}
+{read("assist.js")}
+open(0);
 </script></body></html>
 """)
