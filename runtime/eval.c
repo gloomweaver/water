@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT-0
+
 // The side of `eval` that is in every program with a call of it. It starts one process before the lockdown, which starts workers when
 // they are needed. Everything that a worker says is read as if an attacker wrote it.
 #include <errno.h>

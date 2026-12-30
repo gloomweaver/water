@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT-0
+
 // The process behind `eval`, together with `compiler/worker.water`, the JIT and a runtime of its own. Three kinds of processes run
 // this: the first one starts workers, a worker compiles, and each run of the code is a copy of its worker. All of them are locked
 // before they see a single byte from outside. This file is compiled as the end of `rt.c`, whose memory functions count for it.

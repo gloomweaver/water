@@ -5,7 +5,8 @@ fixes things.
 
 ## Unreleased
 
-Water is under the MIT license now. The archives have it, and the licenses of the Rust packages in the backend.
+Water has a license now: MIT for the compiler and the tools, and MIT-0 for the runtime and the library, so programs built with Water need
+no notice. A program that uses `eval` also contains the packages in `licenses.txt`.
 
 **New:**
 

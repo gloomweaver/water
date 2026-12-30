@@ -15,6 +15,8 @@ sed -n 's/^\([a-z0-9_-]*\) \([0-9.]*\) (.*/\1 \2/p' backend/licenses.txt | while
     { echo "backend/licenses.txt is old: $package $number. Run backend/licenses.py" >&2; exit 1; }
 done
 cp backend/licenses.txt "$to/$name/"
+# The runtime and the library are inside the compiler, which puts them into programs.
+cp std/LICENSE "$to/$name/LICENSE-MIT-0"
 # Which source the Cranelift backend and the JIT come from. `bootstrap.sh` builds it again if that has changed.
 ./backend/id.sh > "$to/$name/backend.id"
 tar -czf "$to/$name.tar.gz" -C "$to" "$name"

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT-0
+
 // Runtime for compiled Water programs. Linked into every binary.
 #define _GNU_SOURCE
 #include <dirent.h>

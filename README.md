@@ -260,5 +260,8 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 
 ## License
 
-Water is under the [MIT license](LICENSE). What others wrote keeps its own: the Rust packages in the
-[backend](backend/licenses.txt), and the [fonts](site/fonts) and the [liquid](site/page/liquid.water) of the page.
+The compiler and the tools are under the [MIT license](LICENSE). The [runtime](runtime/LICENSE), the [library](std/LICENSE), and
+whatever the compiler writes into a program are under MIT-0, so programs built with Water need no notice. Only a program that uses
+`eval` contains more: a part of the compiler, and Rust packages with [licenses of their own](backend/licenses.txt).
+
+The [fonts](site/fonts) and the [liquid](site/page/liquid.water) of the page keep their licenses.

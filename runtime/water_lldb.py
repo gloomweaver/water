@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: MIT-0
+
 # Shows Water values in LLDB the way that Water prints them. Load it with: command script import water_lldb.py
 # It fits the types that compiler/debug.water describes. The compiler has this file inside; `water lldb` writes it to its cache.
 import json

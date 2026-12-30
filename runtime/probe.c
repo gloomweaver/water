@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT-0
+
 // Runs an expression for a debugger, in a process of its own that has no capabilities. The variables are in the program that stopped.
 // This one gets copies of what the expression touches: it asks for the memory over its output, and the debugger answers on its input.
 // So nothing in the program changes, hangs or crashes.
