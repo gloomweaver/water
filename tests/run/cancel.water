@@ -12,7 +12,7 @@ impl sched.Scheduler for InOrder:
       t: sched.Task -> t
       _ -> None
 
-fn waits(name: Str, io: cap Stdio, clock: cap Clock):
+fn waits(name: Str, begun: Chan<Bool>, io: cap Stdio, clock: cap Clock):
   with scope = Scope.default()
   scope.on_exit(fn():
     # A cleanup can wait.
@@ -22,6 +22,7 @@ fn waits(name: Str, io: cap Stdio, clock: cap Clock):
   scope.spawn(fn():
     with inner = Scope.default()
     inner.on_exit(() => io.print("  inside {name}"))
+    let _ = begun.send(true)
     clock.sleep(100.s)
   )
   let _ = Chan.new<Int>(1).recv()
@@ -111,15 +112,17 @@ fn crashes(io: cap Stdio, clock: cap Clock):
     c: Crash -> io.print("  crash: {c.msg}")
 
 fn on_threads(io: cap Stdio, clock: cap Clock):
+  let begun = Chan.new<Bool>(1)
   with scope = Scope.threads()
-  scope.spawn(() => waits("a thread"))
-  clock.sleep(20.ms)
+  scope.spawn(() => waits("a thread", begun))
+  let _ = begun.recv()
   scope.cancel()
 
 fn in_order(io: cap Stdio, clock: cap Clock):
+  let begun = Chan.new<Bool>(1)
   with scope = sched.scope(InOrder(waiting: Chan.new<sched.Task>(100)), 2)
-  scope.spawn(() => waits("my own order"))
-  clock.sleep(20.ms)
+  scope.spawn(() => waits("my own order", begun))
+  let _ = begun.recv()
   scope.cancel()
 
 # This one never has to wait, because its channel always has room or a value.
