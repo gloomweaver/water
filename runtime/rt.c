@@ -575,16 +575,22 @@ int64_t rt_error_kind(void) {
 // Open files are here, too. A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
 
 enum { CONN, LISTENER, FILE_, UDP };
-typedef struct { int64_t id; int fd, wake[2], users; char closing, kind; } Sock;
+typedef struct { int64_t id; int fd, wake[2], users; signed char kind; char closing; } Sock;
 static pthread_mutex_t sock_lock = PTHREAD_MUTEX_INITIALIZER;
-static Sock *socks; static int64_t nsock, capsock, next_sock = 1;
+// The lower half of a number is a place in `socks` and the upper half counts how often that place was used. Free places have the kind -1 and
+// hold the next free one in `users`.
+static Sock *socks; static int64_t nsock, capsock; static int free_sock = -1;
 
-static Sock *sock_at(int64_t id) { for (int64_t i = 0; i < nsock; i++) if (socks[i].id == id) return &socks[i]; return 0; }
+static Sock *sock_at(int64_t id) { int64_t i = id & 0xffffffff; return i < nsock && socks[i].id == id && socks[i].kind >= 0 ? &socks[i] : 0; }
 static int64_t sock_add(int fd, int *wake, char kind) {
   pthread_mutex_lock(&sock_lock);
-  if (nsock == capsock) { capsock = capsock ? capsock * 2 : 16; socks = realloc(socks, capsock * sizeof *socks); if (!socks) die_oom(); }
-  int64_t id = next_sock++;
-  socks[nsock++] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, 0, kind};
+  int64_t i = free_sock, id;
+  if (i >= 0) { free_sock = socks[i].users; id = socks[i].id + (1LL << 32); }
+  else {
+    if (nsock == capsock) { capsock = capsock ? capsock * 2 : 16; socks = realloc(socks, capsock * sizeof *socks); if (!socks) die_oom(); }
+    i = nsock++; id = i + (1LL << 32);
+  }
+  socks[i] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, kind, 0};
   pthread_mutex_unlock(&sock_lock);
   return id;
 }
@@ -597,33 +603,39 @@ static Sock sock_get(int64_t id, char kind) {
   pthread_mutex_unlock(&sock_lock);
   return r;
 }
-static void sock_free(Sock *s) {
-  if (s->wake[0] >= 0) { close(s->wake[0]); close(s->wake[1]); }
-  else if (s->kind == CONN) {
+// Takes it out of the table. The caller closes the copy after it gave back the lock, because that can take a while.
+static Sock sock_take(Sock *s) { Sock r = *s; s->kind = -1; s->users = free_sock; free_sock = s - socks; return r; }
+static void sock_close(Sock s) {
+  if (s.fd < 0) return;
+  if (s.wake[0] >= 0) { close(s.wake[0]); close(s.wake[1]); }
+  else if (s.kind == CONN) {
     // Closing with unread input would reset the connection, and the other side could lose the last answer.
-    char b[4096]; shutdown(s->fd, SHUT_WR);
-    for (int i = 0; i < 256 && recv(s->fd, b, sizeof b, MSG_DONTWAIT) > 0; i++) {}
+    char b[4096]; shutdown(s.fd, SHUT_WR);
+    for (int i = 0; i < 256 && recv(s.fd, b, sizeof b, MSG_DONTWAIT) > 0; i++) {}
   }
-  close(s->fd); *s = socks[--nsock];
+  close(s.fd);
 }
 static void sock_put(int64_t id) {
-  int e = errno;
+  int e = errno; Sock old = {0}; old.fd = -1;
   pthread_mutex_lock(&sock_lock);
   Sock *s = sock_at(id);
-  if (!--s->users && s->closing) sock_free(s);
+  if (!--s->users && s->closing) old = sock_take(s);
   pthread_mutex_unlock(&sock_lock);
+  sock_close(old);
   errno = e;
 }
 void rt_net_close(int64_t id, int64_t kind) {
+  Sock old = {0}; old.fd = -1;
   pthread_mutex_lock(&sock_lock);
   Sock *s = sock_at(id);
   if (s && s->kind == kind && !s->closing) {
     s->closing = 1;
-    if (!s->users) sock_free(s);
+    if (!s->users) old = sock_take(s);
     else if (s->wake[1] >= 0) { if (write(s->wake[1], "", 1) < 0) {} }
     else if (kind == CONN) shutdown(s->fd, SHUT_RDWR);
   }
   pthread_mutex_unlock(&sock_lock);
+  sock_close(old);
 }
 static void sock_block(int fd, int on) { int f = fcntl(fd, F_GETFL); fcntl(fd, F_SETFL, on ? f & ~O_NONBLOCK : f | O_NONBLOCK); }
 // Settings for a connection. `ns` limits each wait.
@@ -684,7 +696,7 @@ int64_t rt_net_listen(Str *host, int64_t port) {
     int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol), one = 1, wake[2];
     if (fd < 0) { last_errno = errno; continue; }
     fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
-    if (bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 128) || pipe(wake)) { last_errno = errno; close(fd); continue; }
+    if (bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 4096) || pipe(wake)) { last_errno = errno; close(fd); continue; }
     fcntl(wake[0], F_SETFD, FD_CLOEXEC); fcntl(wake[1], F_SETFD, FD_CLOEXEC);
     sock_block(fd, 0); last_errno = 0; id = sock_add(fd, wake, LISTENER);
   }
@@ -698,11 +710,14 @@ int64_t rt_net_accept(int64_t id, int64_t ns) {
   if (s.fd < 0) return 0;
   int64_t r = 0;
   for (;;) {
-    struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
-    if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
-    if (p[1].revents) break;
     int fd = accept(s.fd, 0, 0);
     if (fd >= 0) { sock_ready(fd, ns); r = sock_add(fd, 0, CONN); break; }
+    if (errno == EAGAIN || errno == EWOULDBLOCK) {
+      struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
+      if (poll(p, 2, -1) < 0 && errno != EINTR) { last_errno = errno; break; }
+      if (p[1].revents) break;
+      continue;
+    }
     // The other side gave up, or the system is short of something that other connections will give back.
     if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) rt_clock_sleep(20000000);
     else if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK || errno == EOPNOTSUPP) { last_errno = errno; break; }

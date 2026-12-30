@@ -24,7 +24,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 
 | Command | Does |
 | --- | --- |
-| `water init folder` | start a project with a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
+| `water init folder` | start a project with a `project.water`, a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
 | `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg` |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |

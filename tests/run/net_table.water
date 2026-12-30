@@ -1,0 +1,36 @@
+# Numbers of connections are never used twice, whatever order they are opened and closed in.
+struct Pair:
+  a: Conn
+  b: Conn
+fn main(io: cap Stdio, net: cap Net) -> () | NetError:
+  let l = net.listen("127.0.0.1", 0)?
+  var open: [Pair] = []
+  var old: [Conn] = []
+  for i in 0..300:
+    let a = net.connect("127.0.0.1", l.port, 5.s)?
+    match net.accept(l, 5.s):
+      b: Conn -> open.push!(Pair(a: a, b: b))
+      _ -> io.print("nobody came")
+    if i % 3 == 2:
+      let at = i * 7 % open.len()
+      let c = open[at]
+      open[at] = open[open.len() - 1]
+      let _ = open.pop!()
+      net.close(c.a)
+      net.close(c.b)
+      old.push!(c.a)
+      old.push!(c.b)
+  var wrong = 0
+  for c in old:
+    net.close(c)
+    match net.write(c, "x"):
+      e: NetError -> ()
+      _:
+        wrong += 1
+  for i in 0..open.len():
+    net.write(open[i].a, "message {i}")?
+    if net.read(open[i].b, 100)? != "message {i}":
+      wrong += 1
+  io.print("{open.len()} open, {old.len()} closed, {wrong} wrong")
+  net.stop(l)
+  io.print(str(net.accept(l, 0) is None))

@@ -32,6 +32,7 @@ fixes things.
 **Changed:**
 
 * Programs hold only the functions that they can reach.
+* Servers can have thousands of connections open at once. Before, only 128 could wait to be accepted, and each one made the others slower.
 * The numbers inside `File`, `Conn`, `Listener`, `UdpSocket` and `Child` are private. Stand-ins for tests are made with `Conn.fake(1, peer)` and the like.
 
 **Fixed:**

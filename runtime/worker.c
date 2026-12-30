@@ -86,6 +86,9 @@ void water_eval_main(int control) {
 #ifdef __linux__
   struct rlimit r = {2ll << 30, 2ll << 30}; setrlimit(RLIMIT_DATA, &r);
 #endif
+  // The same depth of calls everywhere, whatever the program was started with
+  struct rlimit deep;
+  if (!getrlimit(RLIMIT_STACK, &deep)) { deep.rlim_cur = deep.rlim_max < 8 << 20 ? deep.rlim_max : 8 << 20; setrlimit(RLIMIT_STACK, &deep); }
   setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
   locked_in = lock_workers();
   while (1) {
