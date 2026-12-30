@@ -182,7 +182,7 @@ Reserved words cannot name a variable, type, function, or field in a declaration
 
 ```ebnf
 file      = {item}
-item      = import | cimport | fn | struct | error | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
+item      = import | cimport | fn | struct | error | impl | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -193,7 +193,8 @@ struct    = 'struct' NAME [generics] BLOCK(member)
 error     = 'error' NAME [generics] [BLOCK(member | case)]
 case      = NAME [BLOCK(field)]
 member    = field | fn | attribute
-field     = NAME ':' type ['=' expr]
+field     = ['private'] NAME ':' type ['=' expr]
+impl      = 'impl' path ['<' {typearg} '>'] 'for' NAME BLOCK(fn)
 capdecl   = 'cap' NAME [generics] BLOCK(capsig)
 capbundle = 'cap' NAME '=' path {'+' path}
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
@@ -211,6 +212,7 @@ path      = NAME {'.' NAME}
 * A `test` with parameters is a property test; the runner generates arguments and shrinks failures. `[choice]`
 * An `error` is a struct that `?`, `??` and `else` treat as a failure (2.6). Without a `Block` it has no fields, and its name alone is its value: `return NotFound`.
 * An `error` with a `case` is a group of errors (2.6).
+* `private` and `impl` are ordinary names everywhere else. What they mean is in [permissions.md](permissions.md).
 * An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
 ### 2.3 Types

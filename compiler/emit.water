@@ -173,6 +173,7 @@ struct Fx:
   captures: [Capture] = []
   cap_size: Int = 0
   env: Env
+  first: Int = 0  # the first origin that belongs to it
   closed: Str = ""  # why `return` does not work here
   moved: [Moved] = []
   # For each expression with several parts around the current one: the names that more than one part uses.
@@ -224,6 +225,7 @@ struct Origin:
   at: Int = 0
   uses: [Int] = []
   changing: Str = ""
+  brief: Bool = false  # whether it ends with its statement
 const FROM_PARAM = 0
 const FROM_HANDLER = 1
 const FROM_SCOPE = 2
@@ -390,6 +392,7 @@ struct Gen:
   fn push_fx(self: inout Self, fx: sink Fx):
     self.fs.push!(fx)
     self.top += 1
+    self.fs[self.top].first = self.origins.len()
   fn pop_fx(self: inout Self) -> Fx:
     self.top -= 1
     (self.fs.pop!()).expect("a function")
@@ -617,6 +620,7 @@ struct Gen:
     return V(t: v.t, r: v.r, reg: v.reg) if not self.ts.heap(v.t)
     let s = self.slot_for!(v.t)
     self.copy_part!(v.t, s, v.r)
+    self.inherit!(v.t, s, v.t, v.r)
     V(t: v.t, r: s, reg: v.reg)
   fn last_use(self, name: Str, mark: Int, v: V) -> Bool:
     let i = self.find_local(name, mark)
@@ -723,6 +727,20 @@ struct Gen:
     if self.ts.is_cap(t):
       self.origin.set!(r, self.origin_of!(t, addr))
     r
+  # Notes that what the value at `to` holds comes from where that of `from` does.
+  fn inherit(self: inout Self, t: Int, to: Str, of: Int, from: Str):
+    if self.ts.holds(t):
+      let all = self.sources!(of, from)
+      self.origin.set!(to, [all])
+  # Everything that the capabilities in a value may come from
+  fn sources(self: inout Self, t: Int, r: Str) -> [Int]:
+    var out = []
+    if self.ts.holds(t):
+      for from in self.origin_of!(t, r):
+        for o in from:
+          if not out.contains(o):
+            out.push!(o)
+    out
   # Copies the bytes of a value to an address.
   fn store(self: inout Self, t: Int, r: Str, addr: Str):
     return if t == UNIT or t == NEVER
@@ -731,6 +749,14 @@ struct Gen:
       self.o!("storev {v}, {addr}")
       return ()
     if self.ts.agg(t):
+      # The names that every function uses say nothing about where a value is.
+      if self.ts.holds(t) and addr != "%ret" and addr != "%d":
+        var all = self.sources!(t, r)
+        if self.origin.has(addr):
+          for o in self.sources!(t, addr):
+            if not all.contains(o):
+              all.push!(o)
+        self.origin.set!(addr, [all])
       let n = self.ts.size(t)
       if n > 256:
         self.o!("call $memmove(l " + addr + ", l " + r + ", l " + str(n) + ")")
@@ -766,7 +792,9 @@ struct Gen:
     var out = []
     for c in self.ts.caps(t):
       let scope = self.is_scope(c)
-      out.push!([self.new_origin!(Origin(kind: FROM_PARAM, scope: scope))])
+      out.push!([self.new_origin!(Origin(kind: FROM_PARAM, scope: scope, at: -1))])
+    if out.is_empty():
+      out.push!([self.new_origin!(Origin(kind: FROM_PARAM, scope: false, at: -1))])
     out
   fn is_scope(self, t: Int) -> Bool:
     self.is_id(t, "::Scope")
@@ -805,6 +833,8 @@ struct Gen:
         self.store!(x.t, x.r, self.add!(s, 8))
       if x.shared == OWN and x.life > 0:
         self.rehold!(x.life, t, s)
+      # A member without capabilities brings none.
+      self.inherit!(t, s, x.t, x.r)
       x.t = t
       x.r = s
       return x
@@ -1148,6 +1178,13 @@ struct Gen:
     let call = "call " + sym + "(" + a.join(", ") + ")"
     if slot != "":
       self.o!(call)
+      # A result may hold every capability that the call got.
+      if self.ts.holds(ret):
+        var all = []
+        for x in args:
+          for o in self.sources!(x.t, x.r):
+            all.push!(o)
+        self.origin.set!(slot, [all])
       return slot
     if ret == UNIT or ret == NEVER:
       self.o!(call)
@@ -1476,10 +1513,16 @@ struct Gen:
         self.show_lit!(name)
         if i.fields.len() > 0:
           self.show_lit!("(")
-        for j in 0..i.fields.len():
-          let f = i.fields[j]
-          self.show_lit!((if j > 0 then ", " else "") + f.name + ": ")
-          self.show_at!(f.ty, self.add!("%a", f.off))
+        var hidden = false
+        var before = ""
+        for f in i.fields:
+          hidden = hidden or f.private
+          if not f.private:
+            self.show_lit!(before + f.name + ": ")
+            before = ", "
+            self.show_at!(f.ty, self.add!("%a", f.off))
+        if hidden:
+          self.show_lit!(before + "..")
         if i.fields.len() > 0:
           self.show_lit!(")")
       UNION:

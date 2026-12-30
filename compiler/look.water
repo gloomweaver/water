@@ -497,6 +497,12 @@ struct Index:
                 let k = if at < 0 then -1 else p.structs[at].funs.get(f.name.s) ?? -1
                 self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k, parent: own), f.name.mark)
               _ -> ()
+        i: ast.Impl:
+          # The functions belong to the struct, which may stand below.
+          let d = p.mods[m].decls.get(prog.marked(i.name.s, i.name.mark))
+          for f in i.funs:
+            let k = if d is prog.Decl and d.kind == prog.STRUCT then p.structs[d.at].funs.get(f.name.s) ?? -1 else -1
+            self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k), f.name.mark)
         t: ast.Test -> self.add!(Def(name: t.name, kind: TEST, pos: t.pos), 0)
         _ -> ()
   fn field(self: inout Self, f: ast.Field, own: Int):
@@ -552,6 +558,12 @@ struct Index:
                 self.parent = self.def_of(f.name.pos)
                 self.fun!(x, f, false)
               _ -> ()
+        i: ast.Impl:
+          self.path_with!(x, i.of)
+          self.path!(x.l.p, i.name.s, i.name.mark, i.name.pos)
+          for f in i.funs:
+            self.parent = self.def_of(f.name.pos)
+            self.fun!(x, f, false)
         t: ast.Test:
           self.fun!(x, ast.Fun(name: Name(s: t.name, pos: t.pos), params: t.params, body: t.body), false)
         _ -> ()
@@ -671,6 +683,14 @@ fn index(x: Look, want: Pos) -> Index:
   let n = min(x.l.items.len(), x.l.p.mods.len())
   for m in 0..n:
     out.declare!(x, m)
+    # Now every struct is known.
+    for it in x.l.items[m]:
+      let i = it.kind
+      if i is ast.Impl:
+        for f in i.funs:
+          let d = out.def_of(f.name.pos)
+          if d >= 0:
+            out.defs[d].parent = out.def_of(out.heads.get(str(m) + " " + prog.marked(i.name.s, i.name.mark)))
   for m in 0..n:
     out.walk_items!(x, m)
   for c in x.l.host.log:

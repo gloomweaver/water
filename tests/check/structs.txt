@@ -1,0 +1,323 @@
+=== a private field in its own module
+struct S:
+  private n: Int
+fn f(s: S) -> Int:
+  s.n
+--- ok
+=== a struct with a capability in a list
+struct S:
+  io: cap Io
+fn f(s: S):
+  let xs = [s]
+--- error E105 4:12
+=== pushed to a list
+struct S:
+  io: cap Io
+fn f(s: S):
+  var xs = []
+  xs.push!(s)
+--- error E105 5:12
+=== a list as a field
+struct S:
+  all: [S]
+  io: cap Io
+--- error E105 2:3
+=== through another struct
+struct T:
+  all: [S]
+struct S:
+  t: T
+  io: cap Io
+--- error E105 2:3
+=== in a map
+struct S:
+  io: cap Io
+fn f(s: S):
+  var m = Map<Str, S>()
+--- error E105 4:11
+=== in a channel
+struct S:
+  io: cap Io
+fn f(c: Chan<S>):
+  ()
+--- error E105 3:6
+=== in a `var`
+struct S:
+  io: cap Io
+fn f(s: S):
+  var t = s
+--- error E105 4:11
+=== as `inout`
+struct S:
+  io: cap Io
+fn f(s: inout S):
+  ()
+--- error E105 3:6
+=== in a function value
+struct S:
+  io: cap Io
+fn f(s: S) -> fn():
+  fn():
+    s.io.print("x")
+--- error E105 5:5
+=== a bundle as a field
+cap All = Io + Clock
+struct S:
+  all: cap All
+--- error E105 3:3
+=== a scope as a field
+struct S:
+  scope: cap Scope
+--- error E105 2:3
+=== a result that holds a handler
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn f() -> S:
+  with log: Log:
+    fn log(s: Str):
+      ()
+  S(log: log)
+--- error E105 9:3
+=== with `return`
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn f() -> S | None:
+  with log: Log:
+    fn log(s: Str):
+      ()
+  return S(log: log)
+--- error E105 9:10
+=== a handler hidden by a call
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn make(log: cap Log) -> S:
+  S(log: log)
+fn f() -> S:
+  with log: Log:
+    fn log(s: Str):
+      ()
+  make(log)
+--- error E105 11:3
+=== a handler hidden in two structs
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+struct T:
+  s: S
+fn f() -> S:
+  with log: Log:
+    fn log(s: Str):
+      ()
+  let t = T(s: S(log: log))
+  t.s
+--- error E105 12:3
+=== a handler behind a match
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn maybe(log: cap Log) -> S?:
+  S(log: log)
+fn f() -> S?:
+  with log: Log:
+    fn log(s: Str):
+      ()
+  match maybe(log):
+    s: S -> s
+    None -> None
+--- error E105 11:3
+=== a handler behind `?`
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn maybe(log: cap Log) -> S?:
+  S(log: log)
+fn f() -> S?:
+  with log: Log:
+    fn log(s: Str):
+      ()
+  let s = maybe(log)?
+  s
+--- error E105 12:3
+=== out of a block
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn f(b: Bool, out: cap Log):
+  let s = if b:
+    with log: Log:
+      fn log(s: Str):
+        ()
+    S(log: log)
+  else:
+    S(log: out)
+  s.log.log("x")
+--- error E105 10:5
+=== a result that holds a parameter
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn f(log: cap Log) -> S:
+  let s = S(log: log)
+  s
+--- ok
+=== taken apart
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+struct T:
+  s: S
+fn f(log: cap Log) -> S:
+  match T(s: S(log: log)):
+    T(s) -> s
+--- ok
+=== a struct that ends with its statement
+cap Log:
+  fn log(s: Str)
+struct Named:
+  name: Str
+impl Log for Named:
+  fn log(self, s: Str):
+    ()
+struct S:
+  log: cap Log
+fn f(n: Str):
+  let s = S(log: Named(name: n + "!"))
+  s.log.log("x")
+--- error E105 11:11
+=== a struct given away while a capability uses it
+cap Log:
+  fn log(s: Str)
+struct Named:
+  name: Str
+impl Log for Named:
+  fn log(self, s: Str):
+    ()
+fn eat(n: sink Named):
+  ()
+fn f(n: Str):
+  let a = Named(name: n + "!")
+  with log: Log = a
+  eat(a)
+  log.log("x")
+--- ok
+=== an implementation without all functions
+cap Two:
+  fn a()
+  fn b()
+struct S:
+  x: Int
+impl Two for S:
+  fn a(self):
+    ()
+--- error E105 6:6
+=== with one too many
+cap One:
+  fn a()
+struct S:
+  x: Int
+impl One for S:
+  fn a(self):
+    ()
+  fn b(self):
+    ()
+--- error E105 8:6
+=== with another type
+cap One:
+  fn a() -> Int
+struct S:
+  x: Int
+impl One for S:
+  fn a(self) -> Str:
+    ""
+--- error E100 6:6
+=== without `self`
+cap One:
+  fn a()
+struct S:
+  x: Int
+impl One for S:
+  fn a():
+    ()
+--- error E100 6:6
+=== of what the system gives
+struct S:
+  x: Int
+impl Clock for S:
+  fn now(self) -> Int:
+    1
+--- error E105 3:6
+=== for a struct that is not here
+cap One:
+  fn a()
+impl One for Nothing:
+  fn a(self):
+    ()
+--- error E101 3:14
+=== a struct without the implementation
+cap One:
+  fn a()
+struct S:
+  x: Int
+fn g(one: cap One):
+  ()
+fn f(s: S):
+  g(s)
+--- error E100 8:5
+=== above its struct
+cap One:
+  fn a()
+impl One for S:
+  fn a(self):
+    ()
+struct S:
+  x: Int
+fn g(one: cap One):
+  ()
+fn f(s: S):
+  g(s)
+--- ok
+=== a task with a struct from outside the scope
+struct S:
+  io: cap Io
+fn f(s: S):
+  with scope: Scope = Scope.default()
+  scope.spawn(() => s.io.print("x"))
+--- ok
+=== a task with a struct that ends before the scope
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn f(scope: cap Scope):
+  with log: Log:
+    fn log(s: Str):
+      ()
+  let s = S(log: log)
+  scope.spawn(() => s.log.log("x"))
+--- error E125 10:3
+=== a task with a handler that changes a variable
+cap Log:
+  fn log(s: Str)
+struct S:
+  log: cap Log
+fn f():
+  var n = 0
+  with log: Log:
+    fn log(s: Str):
+      n += 1
+  let s = S(log: log)
+  with scope: Scope = Scope.default()
+  scope.spawn(() => s.log.log("x"))
+--- error E125 12:3

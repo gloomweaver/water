@@ -1,0 +1,98 @@
+cap Mailer:
+  fn send(to: Str, body: Str) -> () | MailError
+  fn count(n: Int) -> Int
+error MailError:
+  Refused:
+    to: Str
+  Full
+
+struct SmtpMailer:
+  private io: cap Io
+  private host: Str
+  tag: Int = 3
+
+  fn new(io: cap Io, host: Str) -> SmtpMailer:
+    SmtpMailer(io: io, host: host + ":25")
+  fn maybe(io: cap Io, host: Str) -> SmtpMailer | MailError:
+    return MailError.Full if host == ""
+    SmtpMailer.new(io, host)
+
+impl Mailer for SmtpMailer:
+  fn send(self, to: Str, body: Str) -> () | MailError:
+    return MailError.Refused(to) if to == ""
+    self.io.print("{self.host} -> {to}: {body}")
+  fn count(self, n: Int) -> Int:
+    n + self.host.len()
+
+struct App:
+  mail: cap Mailer
+  io: cap Io
+  fn new(mail: cap Mailer, io: cap Io) -> App:
+    App(mail: mail, io: io)
+
+fn greet(who: Str, mail: cap Mailer) -> () | MailError:
+  mail.send(who, "hello")
+fn all(app: App) -> () | MailError:
+  app.mail.send("all", "from the app")?
+  app.io.print(str(app.mail.count(1)))
+
+fn main(io: cap Io) -> () | MailError:
+  more(io, "x")
+  more(io, "y")
+  io.print(str(Hidden.new("secret", 4)))
+  io.print(str(Hidden.new("a", 1) == Hidden.new("b", 1)))
+  let m = SmtpMailer.new(io, "example.org")
+  m.send("ann", "direct")?
+  greet("bob", m)?
+  greet("tmp", SmtpMailer.new(io, "temporary"))?
+  with mail: Mailer = SmtpMailer.new(io, "bound")
+  greet("carl")?
+  let app = App.new(m, io)
+  all(app)?
+  let two = SmtpMailer.maybe(io, "two")?
+  two.send("dora", "maybe")?
+  let three = SmtpMailer.maybe(io, "") else(err):
+    io.print(str(err))
+    return
+  all(App(mail: three, io: io))
+
+# A struct stays whole while a capability made from it is in use.
+struct Prefix:
+  text: Str
+cap Log:
+  fn log(s: Str)
+struct Printer:
+  io: cap Io
+  before: Prefix
+impl Log for Printer:
+  fn log(self, s: Str):
+    self.io.print(self.before.text + s)
+
+fn eat(p: sink Printer) -> Int:
+  p.before.text.len()
+fn twice(log: cap Log, io: cap Io) -> Printer:
+  log.log("twice")
+  Printer(io: io, before: Prefix(text: "made: "))
+fn pick(b: Bool, x: Printer, y: Printer) -> Printer:
+  if b then x else y
+
+fn more(io: cap Io, name: Str):
+  let a = Printer(io: io, before: Prefix(text: name + "> "))
+  with log: Log = a
+  io.print(str(eat(a)))
+  log.log("one")
+  let b = twice(log, io)
+  b.log("two")
+  twice(b, io).log("three")
+  pick(name == "x", twice(b, io), b).log("four")
+  for i in 0..3:
+    let c = Printer(io: io, before: Prefix(text: name + str(i)))
+    with scope: Scope = Scope.default()
+    if i == 2:
+      scope.spawn(() => c.log("!"))
+
+struct Hidden:
+  private word: Str
+  n: Int
+  fn new(word: Str, n: Int) -> Hidden:
+    Hidden(word: word, n: n)

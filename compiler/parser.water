@@ -311,6 +311,9 @@ fn is_else(n: Node) -> Bool:
 fn is_error(ns: [Node]) -> Bool:
   ns.len() > 1 and ns[0].text == "error" and ns[0].kind == reader.ID and ns[1].kind == reader.ID
 
+fn is_impl(ns: [Node]) -> Bool:
+  ns.len() > 1 and ns[0].text == "impl" and ns[0].kind == reader.ID and ns[1].kind == reader.ID
+
 # `name(args):` is a function call if there is no macro with that name.
 fn is_call_shaped(ns: [Node]) -> Bool:
   ns.len() == 3 and ns[1].kind == reader.PARENS
@@ -376,7 +379,7 @@ struct Parser:
         return false
       else:
         into.push!(Item(kind: a))
-    else if self.expands and is_macro_shaped(gs[i].kids) and not is_error(gs[i].kids):
+    else if self.expands and is_macro_shaped(gs[i].kids) and not is_error(gs[i].kids) and not is_impl(gs[i].kids):
       let b = self.expand_block_call!(gs[i])?
       self.items!(b.kids, &into)?
       self.depth -= 1
@@ -654,6 +657,13 @@ struct Parser:
       let d = self.struct_decl!(gs, &at, true)?
       done(gs, at)?
       return Item(kind: d)
+    if is_impl(gs[at.i].kids):
+      let of = self.path!(gs, &at)?
+      return wrong(gs, at, "G005", "expected `for` and the name of a struct") if not eat(gs, &at, "for")
+      let on = name(gs, &at)?
+      let d = ast.Impl(of: of, name: on, funs: self.handler_funs!(gs, &at)?)
+      done(gs, at)?
+      return Item(kind: d)
     return Item(kind: whole(gs[at.i])) if not is_reserved(t.text) and is_macro_shaped(gs[at.i].kids)
     let it = Item(kind: match t.text:
       "import":
@@ -740,6 +750,8 @@ struct Parser:
     true
 
   fn field(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Field | Error:
+    let private = is_at(gs, at, 0, "private") and kind_at(gs, at, 1, reader.ID)
+    at.p += Int(private)
     not_reserved(gs, at)?
     if not (is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":")):
       return wrong(gs, at, "G007", "a field is written `name: Type`")
@@ -748,7 +760,7 @@ struct Parser:
     let t = self.ty!(gs, &at)?
     let default: Expr? = if eat(gs, &at, "=") then self.expr!(gs, &at, 0)? else None
     done(gs, at)?
-    ast.Field(name: n, ty: t, default: default)
+    ast.Field(name: n, ty: t, default: default, private: private)
 
   fn cap_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
     block(gs, &at)?
@@ -949,7 +961,7 @@ struct Parser:
     var fs = []
     for i in 0..inner.len():
       var q = at_group(inner, i)
-      return wrong(inner, q, "G007", "a handler holds only functions") if not eat(inner, &q, "fn")
+      return wrong(inner, q, "G007", "only functions can stand here") if not eat(inner, &q, "fn")
       fs.push!(self.fun!(inner, &q)?)
     fs
 

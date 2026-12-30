@@ -89,17 +89,22 @@ fn remove(dir: Str, files: cap Files) -> () | IoError:
       files.remove(p)?
   files.remove(dir)
 
-# The parts of a file with cases: `=== name`, the source, and `--- ` with the outcome
+# The parts of a file with cases: `=== name`, the source, and `--- ` with the outcome. A line `--- module name` starts the source of
+# a module that the program can import.
 struct Case:
   name: Str
   src: Str
   want: Str
+const MODULE = "\n--- module "
 fn cases(text: Str) -> [Case]:
   var out = []
   for part in ("\n" + text).split("\n=== "):
     let line = part.find("\n") ?? 0
     let rest = part[line..part.len()]
-    let i = rest.find("\n--- ") ?? -1
+    var i = rest.find("\n--- ") ?? -1
+    while i >= 0 and rest[i..rest.len()].starts_with(MODULE):
+      let more = rest[i + 1..rest.len()].find("\n--- ") ?? -1
+      i = if more < 0 then more else i + 1 + more
     if i >= 0:
       out.push!(Case(name: part[0..line], src: rest[min(1, i)..i], want: rest[i + 5..rest.len()].trim()))
   out
@@ -194,8 +199,18 @@ fn memory(j: Job, set: Setup, sys: cap System) -> Str | IoError:
   differs(want, o.out, o.err)
 
 fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
-  let file = "{set.dir}/t{w}.water"
-  sys.fs.write(file, j.src)?
+  var file = "{set.dir}/t{w}.water"
+  let parts = j.src.split(MODULE)
+  if parts.len() > 1:
+    # Workers must not see each other's modules.
+    let dir = "{set.dir}/m{w}"
+    if not sys.files.info(dir).has_value():
+      sys.files.make_dir(dir)?
+    file = dir + "/main.water"
+    for m in parts[1..parts.len()]:
+      let line = m.find("\n") ?? m.len()
+      sys.fs.write("{dir}/{m[0..line]}.water", m[min(line + 1, m.len())..m.len()])?
+  sys.fs.write(file, parts[0])?
   let o = water(set, [], ["check", file], "")?
   differs(j.want, verdict(o), o.err)
 # `error E100 1:2`, from the first line of what the compiler says
