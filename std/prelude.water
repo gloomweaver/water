@@ -1205,43 +1205,56 @@ fn list_text(xs: [U8]) -> Str:
   __bytes_text<Str>(xs)
 
 fn list_sort<T>(xs: [T]) -> [T]:
-  xs.sort_by(fn(a: T, b: T) -> Bool:
-    a < b)
+  taken_sort(xs)
 
 # `before(a, b)` says whether `a` must come before `b`. Equal items keep their order.
 fn list_sort_by<T>(xs: [T], before: fn(T, T) -> Bool) -> [T]:
-  # Sorts positions, so that every item is copied only once.
-  var order = []
-  var other = []
-  for i in 0..xs.len():
-    order.push!(i)
-    other.push!(0)
-  var run = 1
-  while run < xs.len():
-    merge_runs(xs, before, order, &other, run)
-    merge_runs(xs, before, other, &order, run * 2)
-    run *= 4
-  var out = []
-  for i in order:
-    out.push!(xs[i])
-  out
+  taken_sort_by(xs, before)
 
-# Merges each two sorted runs of `from` into one run of `to`.
-fn merge_runs<T>(xs: [T], before: fn(T, T) -> Bool, from: [Int], to: inout [Int], run: Int):
-  var start = 0
-  while start < from.len():
-    let mid = min(start + run, from.len())
-    let end = min(mid + run, from.len())
-    var i = start
-    var j = mid
-    for k in start..end:
-      if j == end or i < mid and not before(xs[from[j]], xs[from[i]]):
-        to[k] = from[i]
-        i += 1
-      else:
-        to[k] = from[j]
-        j += 1
-    start = end
+# The compiler calls these two if nothing uses the list afterwards.
+fn taken_sort<T>(xs: sink [T]) -> [T]:
+  taken_sort_by(xs, fn(a: T, b: T) -> Bool:
+    a < b)
+
+fn taken_sort_by<T>(xs: sink [T], before: fn(T, T) -> Bool) -> [T]:
+  var v = xs
+  return v if v.len() < 2
+  # While two parts are merged, `half` has items that `v` has too.
+  var half: [T] = []
+  __room<(), T>(&half, v.len() / 2)
+  sort_part(&v, &half, before, 0, v.len())
+  __forget<()>(&half)
+  v
+
+fn sort_part<T>(v: inout [T], half: inout [T], before: fn(T, T) -> Bool, from: Int, to: Int):
+  if to - from <= 8:
+    for i in from + 1..to:
+      if before(v[i], v[i - 1]):
+        __move_item<(), T>(&half, 0, &v, i)
+        var j = i
+        while j > from and before(half[0], v[j - 1]):
+          __shift_item<(), T>(&v, j, j - 1)
+          j -= 1
+        __move_item<(), T>(&v, j, &half, 0)
+    return ()
+  let mid = from + (to - from) / 2
+  sort_part(&v, &half, before, from, mid)
+  sort_part(&v, &half, before, mid, to)
+  return () if not before(v[mid], v[mid - 1])
+  let n = mid - from
+  for i in 0..n:
+    __move_item<(), T>(&half, i, &v, from + i)
+  var i = 0
+  var j = mid
+  var k = from
+  while i < n:
+    if j < to and before(v[j], half[i]):
+      __shift_item<(), T>(&v, k, j)
+      j += 1
+    else:
+      __move_item<(), T>(&v, k, &half, i)
+      i += 1
+    k += 1
 
 # `mask.first()`: the first lane that is set, from the bits of the mask.
 fn first_bit(bits: Int) -> Int?:

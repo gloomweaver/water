@@ -1,0 +1,88 @@
+# `sort` and `sort_by`: in place for a list that nobody uses afterwards, and with a copy for all others
+struct Item:
+  key: Int
+  name: Str
+  tags: [Str] = []
+
+struct Shelf:
+  items: [Item]
+
+fn made(keys: [Int]) -> [Item]:
+  var out = []
+  for i in 0..keys.len():
+    out.push!(Item(key: keys[i], name: "item {i} with a longer name", tags: ["t{keys[i]}"]))
+  out
+
+fn mixed(n: Int) -> [Int]:
+  var out = []
+  var x = 7
+  for _ in 0..n:
+    x = (x * 1103 + 12345) % 65536
+    out.push!(x % 50)
+  out
+
+fn names(xs: [Item]) -> Str:
+  xs.map(x => "{x.key}:{x.name.split(" ")[1]}").join(" ")
+
+fn right(xs: [Item]) -> Bool:
+  for i in 1..xs.len():
+    let a = xs[i - 1]
+    let b = xs[i]
+    # Items with the same key are in the order in which they were made.
+    return false if a.key > b.key or a.key == b.key and a.name.len() == b.name.len() and a.name > b.name
+    return false if b.tags != ["t{b.key}"]
+  true
+
+fn borrowed(xs: [Str]) -> [Str]:
+  xs.sort()
+
+fn main(io: cap Stdio):
+  let empty: [Str] = []
+  io.print("{empty.sort()} {["one"].sort()} {["b", "a"].sort()} {[3, 1, 2].sort_by((a, b) => a > b)}")
+  # Used again, and not used again
+  let kept = made([3, 1, 2, 1])
+  let sorted = kept.sort_by((a, b) => a.key < b.key)
+  io.print("{names(kept)} | {names(sorted)}")
+  for n in [2, 7, 8, 9, 16, 17, 100, 1000, 3001]:
+    let xs = made(mixed(n))
+    let copy = xs.sort_by((a, b) => a.key < b.key)
+    assert copy.len() == n and right(copy)
+    assert xs == made(mixed(n))
+    let own = xs.sort_by((a, b) => a.key < b.key)
+    assert own == copy
+    assert own.sort_by((a, b) => a.key < b.key) == copy
+  # A field, a parameter, a list in a list, and one that a function gives
+  let shelf = Shelf(items: made([2, 1]))
+  io.print("{names(shelf.items.sort_by((a, b) => a.key < b.key))} | {names(shelf.items)}")
+  let words = ["pear", "fig", "apple"]
+  io.print("{borrowed(words)} {words}")
+  let lists = [["c", "b"], ["b", "z"], ["b"]]
+  io.print("{lists[0].sort()} {lists.sort_by((a, b) => a.len() < b.len())} {lists}")
+  io.print("{"to be or not".split(" ").sort()}")
+  # In an arena, and out of it
+  var out = []
+  arena a:
+    let inner = "one two three four".split(" ", in: a)
+    out = inner.sort()
+    let there = out.sort(in: a)
+    io.print("{there.len()} {inner}")
+  io.print("{out}")
+  # A task has its own list.
+  let done = Chan.new<Str>(2)
+  if true:
+    with scope = Scope.default()
+    for w in ["b a", "d c"]:
+      let parts = w.split(" ")
+      scope.spawn(fn():
+        let _ = done.send(parts.sort().join(" "))
+      )
+  io.print([done.recv() ?? "", done.recv() ?? ""].sort().join(", "))
+  # A crash in the middle
+  let many = made(mixed(100))
+  let r = catch many.sort_by(fn(a: Item, b: Item) -> Bool:
+    if a.key == 40 or b.key == 40:
+      panic("no")
+    a.key < b.key
+  )
+  io.print(if r is Crash then "crash" else "no crash")
+  io.print("{many == made(mixed(100))}")

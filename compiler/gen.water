@@ -4404,11 +4404,13 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     INTEGER -> "int_"
     _ -> if t == STR then "str_" else ""
   return no_function(g, t, m, pos) if prefix == ""
-  let f = std_fn(p, prefix + m) else:
+  let v = g.read!(l)
+  # A list that nothing uses afterwards is sorted where it is.
+  let last = kind == LIST and (m == "sort" or m == "sort_by") and not mem.found() and (v.shared == emit.OWN or may_move(&g, v, b))
+  let f = std_fn(p, (if last then "taken_" else prefix) + m) else:
     return no_function(g, t, m, pos)
   marked(m, false, amp, pos)?
   unshared(&g, false, b, args)?
-  let v = g.read!(l)
   run(&g, p, f, ts, v, b, all, mem, pos)
 
 fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
@@ -4826,6 +4828,11 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
   g.temp!(v)
 
 # Functions of the runtime, which the prelude calls as `__name<Result>(...)`.
+fn move_item(g: inout Gen, t: Int, to: Str, j: Str, from: Str, i: Str) -> V:
+  let x = g.load!(t, g.element_of!(t, from, i))
+  g.store!(t, x, g.element_of!(t, to, j))
+  unit()
+
 fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) -> V | Error:
   let ret = types[0]
   match name:
@@ -4931,6 +4938,29 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.bring_home!(ret, old, root)
       let out = g.val(ret, old, 0)
       return g.temp!(out)
+    # These four are for sorting: they move the bytes of an item, and nobody counts who owns it.
+    "move_item":
+      let to = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let j = expr_ty(&g, p, args[1].value, INT)?
+      let from = argument(&g, p, args[2].value, ast.INOUT, ANY)?
+      let i = expr_ty(&g, p, args[3].value, INT)?
+      return move_item(&g, types[1], to.r, j.r, from.r, i.r)
+    "shift_item":
+      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let j = expr_ty(&g, p, args[1].value, INT)?
+      let i = expr_ty(&g, p, args[2].value, INT)?
+      return move_item(&g, types[1], l.r, j.r, l.r, i.r)
+    # `n` items that are not there yet
+    "room":
+      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let n = expr_ty(&g, p, args[1].value, INT)?
+      g.o!("call $rt_list_new(l {l.r}, l {n.r}, l {str(g.ts.size(types[1]))})")
+      return unit()
+    # The list keeps its memory, but has no items any more.
+    "forget":
+      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      g.store_int!("0", g.add!(l.r, 8))
+      return unit()
     "hash":
       let h = expr(&g, p, args[0].value, ANY)?
       let x = expr(&g, p, args[1].value, ANY)?
