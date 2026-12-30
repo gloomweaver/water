@@ -287,6 +287,10 @@ class P:
             self.done(); return r
         if w == "cap":
             self.p += 1; nm = self.name(); g = self.generics()
+            if not g and self.eat("="):
+                ms = [self.path()]
+                while self.eat("+"): ms.append(self.path())
+                self.done(); return S("capbundle", nm, *ms)
             r = S("capdecl", nm, g, self.body(lambda gs: S("sigs", *[P(x.kids, x.pos).sig() for x in gs])))
             self.done(); return r
         if w == "type":

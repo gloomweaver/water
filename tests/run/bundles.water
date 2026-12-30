@@ -1,0 +1,123 @@
+import util.net
+
+struct NetErr:
+  msg: Str
+
+cap Http:
+  fn post(url: Str, body: Str) -> Int | NetErr
+
+cap Log:
+  fn info(msg: Str)
+
+cap Service = Clock + net.Dns + Http + Log
+cap Quiet = Log
+cap System = Clock + Env
+cap Everything = Service
+    + Env
+
+struct Store:
+  items: [Str]
+  fn add(self: inout Self, x: Str, log: cap Log):
+    log.info("add " + x)
+    &self.items.push(x)
+  fn open(name: Str, log: cap Log) -> Store:
+    log.info("open " + name)
+    Store(items: [name])
+
+fn send_event(url: Str, event: Str, svc: cap Service) -> () | NetErr:
+  svc.log.info(str(svc.clock.now(), svc.dns.find(url), event))
+  let code = svc.http.post(url, event)?
+  if code != 200:
+    return NetErr(msg: str("status", code))
+  ()
+
+fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
+  send_event(url, "signup")?
+  stamp("sliced")
+  quiet()
+  ()
+
+fn stamp(what: Str, clock: cap Clock, log: cap Log):
+  log.info(what + " at " + str(clock.now()))
+
+fn quiet(q: cap Quiet):
+  q.log.info("quiet")
+
+fn pair(a: cap Clock, n: Int, b: cap Clock) -> Int:
+  a.now() * n + b.now()
+
+fn all(e: cap Everything) -> Int:
+  send_event("all", "every")
+  stamp("explicit slices", e.clock, e.log)
+  stamp("whole bundles", e, e)
+  e.env.args().len()
+
+fn show_time<T>(x: T, clock: cap Clock) -> Str:
+  str(x, clock.now())
+
+macro timed(body):
+  quote:
+    with fake: Clock:
+      fn now() -> Int:
+        999
+      fn sleep(ns: Int):
+        ()
+    $body
+    $(Ast.ident("stamp", ctx: call_site))("from the macro", fake, $(Ast.ident("log", ctx: call_site)))
+
+fn main(io: cap Io, sys: cap System):
+  var lines: [Str] = []
+  var time = 100
+  with clk: Clock:
+    fn now() -> Int:
+      time += 1
+      time
+    fn sleep(ns: Int):
+      time += ns
+  with log: Log:
+    fn info(msg: Str):
+      &lines.push(msg)
+  with http: Http:
+    fn post(url: Str, body: Str) -> Int | NetErr:
+      # A handler's functions may leave out capabilities too.
+      stamp("posting")
+      if url == "down":
+        return NetErr(msg: "no route")
+      if url == "odd":
+        return 500
+      200
+  with dns: net.Dns:
+    fn find(host: Str) -> Str:
+      host + ".local"
+
+  # Assembled from the four handlers.
+  io.print(str(handle_signup("a"), handle_signup("down"), handle_signup("odd")))
+  var st = Store.open("s")
+  &st.add("one")
+  io.print(str(st))
+
+  # The innermost block wins, for each capability.
+  if true:
+    with frozen: Clock:
+      fn now() -> Int:
+        7
+      fn sleep(ns: Int):
+        ()
+    stamp("inner")
+    io.print(str(send_event("b", "mixed"), show_time("t")))
+    # An argument that is given wins.
+    stamp("override", clk)
+    stamp("override", log: log, clock: clk)
+  stamp("outer")
+  io.print(str(pair(clk, 10), all()))
+
+  # Function values and capability functions
+  let f = fn(x: Str, clock: cap Clock) -> Str:
+    show_time(x)
+  io.print(f("value"))
+
+  # A macro's handlers are its own.
+  timed:
+    stamp("in a macro body")
+  for l in lines:
+    io.print(l)

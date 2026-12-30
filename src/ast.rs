@@ -42,6 +42,8 @@ pub enum Item {
     Struct(Name, Vec<Name>, Vec<Member>),
     /// The functions of a capability have empty bodies.
     Cap(Name, Vec<Name>, Vec<Fun>),
+    /// `cap Service = Clock + Log`: a name for several capabilities. The number is the hygiene mark.
+    Bundle(Name, Vec<(Pos, String, u32)>),
     Alias(Name, Vec<Name>, Ty),
     Const(Name, Option<Ty>, Expr),
     Macro(Name, Vec<Name>, Vec<Stmt>),
@@ -173,6 +175,7 @@ impl Item {
                 Member::Fun(f) => f.show(false),
             })).collect()),
             Item::Cap(n, g, fs) => s("capdecl", vec![n.s.clone(), names(g), s("sigs", fs.iter().map(|f| f.show(true)).collect())]),
+            Item::Bundle(n, ms) => s("capbundle", std::iter::once(n.s.clone()).chain(ms.iter().map(|m| m.1.clone())).collect()),
             Item::Alias(n, g, t) => s("type", vec![n.s.clone(), names(g), t.show()]),
             Item::Const(n, t, e) => s("const", decl(n, t, e)),
             Item::Macro(n, ps, b) => format!("(macro {} ({}) {})", n.s, ps.iter().map(|p| p.s.clone()).collect::<Vec<_>>().join(" "), block(b)),

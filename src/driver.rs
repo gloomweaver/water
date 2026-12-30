@@ -125,6 +125,7 @@ fn add_item(m: &mut Module, it: Item) -> Res<()> {
         Item::MacroCall(g) => return err("E091", g.pos, "no such macro"),
         Item::Fun(f) => (f.name.clone(), Decl::Fun(Rc::new(f))),
         Item::Cap(n, g, fs) => (n, Decl::Cap(Rc::new((g, fs)))),
+        Item::Bundle(n, ms) => (n, Decl::Bundle(Rc::new(ms))),
         Item::Alias(n, g, t) => (n, Decl::Alias(Rc::new((g, t)))),
         Item::Const(n, t, e) => (n, Decl::Const(Rc::new((t, e)))),
         Item::Struct(n, g, ms) => {

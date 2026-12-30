@@ -29,6 +29,8 @@ pub enum Decl {
     C(Rc<CFun>),
     Struct(Rc<(Vec<Name>, Vec<Field>, HashMap<String, Rc<Fun>>)>),
     Cap(Rc<(Vec<Name>, Vec<Fun>)>),
+    /// Where each member is named, its path and its mark.
+    Bundle(Rc<Vec<(Pos, String, u32)>>),
     Alias(Rc<(Vec<Name>, Ty)>),
     Const(Rc<(Option<Ty>, Expr)>),
 }
@@ -42,9 +44,10 @@ struct Env { module: usize, tvars: Rc<Map>, own: Option<T> }
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Root { No, Var(usize, u32), Ext }
 
-/// `life` and `whole` are as in `V`. `own` is set when the variable itself is the owner.
+/// `life` and `whole` are as in `V`. `own` is set when the variable itself is the owner, and `gives` when it is a
+/// capability that calls may use without naming it.
 #[derive(Clone)]
-struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32, life: usize, whole: bool, own: bool, id: usize, lent: Lent }
+struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32, life: usize, whole: bool, own: bool, id: usize, lent: Lent, gives: bool }
 
 /// What `with` handlers do with a variable around them.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -95,6 +98,8 @@ struct Fx {
     multi: Vec<HashSet<(String, u32)>>,
     /// Cleanups that a `match` or `for` around the current code still needs.
     pins: Vec<usize>,
+    /// Where the variables of each open block start in `locals`.
+    blocks: Vec<usize>,
 }
 /// What the surrounding code wants from an expression.
 #[derive(Clone)]
@@ -115,11 +120,13 @@ pub struct Gen {
     helpers: HashMap<String, String>, helper_queue: VecDeque<(String, &'static str, T)>,
     mark_mods: HashMap<u32, usize>, sites: Vec<Site>, results: Option<HashMap<String, (T, Vec<u8>)>>, made: HashMap<String, String>, release: bool,
     checked: HashSet<String>, vregs: Vec<u32>, vnext: usize, changed: bool, files: Vec<String>,
+    /// The hygiene mark of the call being compiled.
+    call_mark: u32,
 }
 
 fn has_ptr(g: &Gen, t: &T) -> bool {
     match t {
-        T::Str | T::List(_) | T::Soa(_) | T::Fn(..) | T::Task(_) | T::Cap(..) | T::Arena => true,
+        T::Str | T::List(_) | T::Soa(_) | T::Fn(..) | T::Task(_) | T::Cap(..) | T::Caps(..) | T::Arena => true,
         T::Struct(..) => g.fields(t).iter().any(|(_, t, _)| has_ptr(g, t)),
         T::Union(ts) => ts.iter().any(|t| has_ptr(g, t)),
         _ => false,
@@ -137,7 +144,7 @@ fn has_heap(g: &Gen, t: &T) -> bool {
 /// Capabilities, tasks and arenas are bound to a scope, so they cannot be stored or returned.
 fn scoped(g: &Gen, t: &T) -> bool {
     match t {
-        T::Cap(..) | T::Task(_) | T::Arena => true,
+        T::Cap(..) | T::Caps(..) | T::Task(_) | T::Arena => true,
         T::List(t) | T::Soa(t) => !matches!(**t, T::Struct(..)) && scoped(g, t),
         T::Union(ts) => ts.iter().any(|t| scoped(g, t)),
         _ => false,
@@ -221,6 +228,20 @@ fn changes<'a>(n: &Name, go: impl FnOnce(&mut Walk<'a, '_>)) -> bool {
     hit
 }
 
+fn covers(have: &T, need: &T) -> bool { need.is_cap() && need.caps().iter().all(|n| have.caps().iter().any(|h| h.same(n))) }
+/// A bundle's member with this name, and its position.
+fn member(t: &T, name: &str) -> Option<(usize, T)> { match t { T::Caps(_, ts) => ts.iter().position(|t| t.cap_name() == name).map(|i| (i, ts[i].clone())), _ => None } }
+fn list(ts: &[T]) -> String { ts.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ") }
+/// Whether a call with `n` arguments is complete, or leaves out only capabilities at the end.
+fn fits(n: usize, ps: &[(Mode, T)]) -> bool { n <= ps.len() && ps[n..].iter().all(|(m, t)| *m != Mode::Inout && t.is_cap()) }
+/// The mark of the name that a call starts with.
+fn head_mark(e: &Expr) -> u32 {
+    match &e.kind {
+        ExprKind::Id(n) => n.mark,
+        ExprKind::Field(a, _) | ExprKind::Index(a, _) | ExprKind::Call(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) | ExprKind::Un(_, a) => head_mark(a),
+        _ => 0,
+    }
+}
 /// Whether evaluating a simple expression calls anything.
 fn calls(e: &Expr) -> bool {
     match &e.kind {
@@ -235,7 +256,7 @@ impl Gen {
     /// Without `results`, `comptime` code is collected instead of used, and the output is a program that runs it.
     pub fn new(mods: Vec<Module>, files: Vec<String>, mark_mods: HashMap<u32, usize>, results: Option<HashMap<String, (T, Vec<u8>)>>, release: bool) -> Gen {
         Gen { mods, files, mark_mods, results, release, sites: vec![], made: HashMap::new(), out: String::new(), fs: vec![], n: 0, tags: HashMap::new(), insts: HashMap::new(), queue: VecDeque::new(), helpers: HashMap::new(),
-            helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false }
+            helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false, call_mark: 0 }
     }
     fn fx(&mut self) -> &mut Fx { self.fs.last_mut().unwrap() }
     fn env(&self) -> Env { self.fs.last().unwrap().env.clone() }
@@ -341,6 +362,36 @@ impl Gen {
         None
     }
     fn home(&self, module: usize, mark: u32) -> usize { self.mark_mods.get(&mark).copied().unwrap_or(module) }
+    /// Lists the capabilities in a bundle, including those of the bundles in it. `open` holds the bundles around it.
+    fn bundle(&self, m: usize, n: &str, open: &mut Vec<(usize, String)>, out: &mut Vec<T>) -> Res<()> {
+        let Decl::Bundle(ms) = &self.mods[m].decls[n] else { unreachable!() };
+        open.push((m, n.into()));
+        for (pos, path, mark) in ms.iter() {
+            match self.lookup_decl(m, path, *mark) {
+                Some((k, n, Decl::Cap(c))) => {
+                    if !c.0.is_empty() { return err("E111", *pos, format!("`{path}` takes type arguments, so it cannot be in a bundle")); }
+                    let t = T::Cap(format!("{}::{n}", self.mods[k].name).into(), vec![]);
+                    if out.iter().any(|o| o.same(&t)) { return err("E122", *pos, format!("this puts `{t}` into the bundle twice")); }
+                    if out.iter().any(|o| o.cap_name() == t.cap_name()) { return err("E122", *pos, format!("two members of the bundle would be called `{}`", t.cap_name())); }
+                    out.push(t);
+                }
+                Some((k, n, Decl::Bundle(_))) => {
+                    if open.contains(&(k, n.clone())) { return err("E110", *pos, format!("the bundle `{n}` contains itself")); }
+                    // An error inside the other bundle is reported there. A clash between the two is reported here.
+                    let mut inner = vec![];
+                    self.bundle(k, &n, open, &mut inner)?;
+                    for t in inner {
+                        if out.iter().any(|o| o.same(&t)) { return err("E122", *pos, format!("this puts `{t}` into the bundle twice")); }
+                        if out.iter().any(|o| o.cap_name() == t.cap_name()) { return err("E122", *pos, format!("two members of the bundle would be called `{}`", t.cap_name())); }
+                        out.push(t);
+                    }
+                }
+                _ => return err("E101", *pos, format!("no capability named `{path}`")),
+            }
+        }
+        open.pop();
+        Ok(())
+    }
     fn resolve(&self, ty: &Ty, env: &Env) -> Res<T> {
         let zero = Pos::default();
         Ok(match ty {
@@ -356,6 +407,13 @@ impl Gen {
                     Some((m, n, Decl::Cap(c))) => {
                         if c.0.len() != a.len() { return err("E111", *pos, format!("`{n}` takes {} type argument(s)", c.0.len())); }
                         T::Cap(format!("{}::{n}", self.mods[m].name).into(), a.iter().map(|t| self.resolve(t, env)).collect::<Res<_>>()?)
+                    }
+                    Some((m, n, Decl::Bundle(_))) => {
+                        if !a.is_empty() { return err("E111", *pos, format!("`{n}` takes 0 type argument(s)")); }
+                        let mut ts = vec![];
+                        self.bundle(m, &n, &mut vec![], &mut ts)?;
+                        ts.sort_by_key(T::key);
+                        T::Caps(format!("{}::{n}", self.mods[m].name).into(), Rc::new(ts))
                     }
                     _ => return err("E101", *pos, format!("no capability named `{n}`")),
                 }
@@ -381,7 +439,7 @@ impl Gen {
                         let tvars = al.0.iter().map(|n| n.s.clone()).zip(args).collect();
                         self.resolve(&al.1, &Env { module: m, tvars: Rc::new(tvars), own: None })?
                     }
-                    Decl::Cap(_) => return err("E105", *pos, format!("`{n}` is a capability; write `cap {n}`")),
+                    Decl::Cap(_) | Decl::Bundle(_) => return err("E105", *pos, format!("`{n}` is a capability; write `cap {n}`")),
                     _ => return err("E101", *pos, format!("`{n}` is not a type")),
                 }
             }
@@ -506,7 +564,7 @@ impl Gen {
     }
     fn can_compare(&self, t: &T) -> bool {
         match t {
-            T::Fn(..) | T::Task(_) | T::Cap(..) | T::Arena => false,
+            T::Fn(..) | T::Task(_) | T::Cap(..) | T::Caps(..) | T::Arena => false,
             T::List(e) => matches!(**e, T::Struct(..)) || self.can_compare(e),
             T::Soa(_) => true,
             T::Struct(..) => self.fields(t).iter().all(|(_, t, _)| self.can_compare(t)),
@@ -518,6 +576,7 @@ impl Gen {
     fn conv(&mut self, v: V, t: &T, pos: Pos) -> Res<V> {
         if matches!(v.t, T::Never) { return Ok(V { t: t.clone(), ..v }); }
         if v.t.same(t) { return Ok(V { t: t.clone(), ..v }); }
+        if v.t.is_cap() && covers(&v.t, t) { return Ok(self.project(&v, t)); }
         if let T::Union(ts) = t {
             if v.t.members().iter().all(|m| ts.iter().any(|t| t.same(m))) {
                 let n = self.size(t);
@@ -591,7 +650,7 @@ impl Gen {
     fn bind(&mut self, n: &Name, t: T, addr: String, mutable: bool, root: Root, reg: u32) -> &mut Local {
         let reg = if has_ptr(self, &t) { reg } else { 0 };
         let ls = &mut self.fx().locals;
-        ls.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg, life: 0, whole: false, own: false, id: 0, lent: Lent::No });
+        ls.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg, life: 0, whole: false, own: false, id: 0, lent: Lent::No, gives: false });
         ls.last_mut().unwrap()
     }
     /// Binds a borrowed or simple value to a name that never changes.
@@ -645,6 +704,12 @@ impl Gen {
             ExprKind::Field(b, n) if self.is_module(b)?.is_none() => {
                 let b = self.loc_at(b, ixs)?;
                 let missing = || err("E101", e.pos, format!("`{}` has no field `{n}`", b.t));
+                if let T::Caps(..) = &b.t {
+                    let Some((i, t)) = member(&b.t, n) else { return missing() };
+                    let rec = self.load(&b.t, &b.addr);
+                    let addr = self.add(&rec, 8 * i);
+                    return Ok(b.part(t, addr, None));
+                }
                 if !matches!(b.t, T::Struct(..)) { return missing(); }
                 if let Some((l, i)) = &b.row {
                     let Some((col, t)) = self.column(&b.t, n) else { return missing() };
@@ -751,8 +816,11 @@ impl Gen {
 
     fn block(&mut self, b: &[Stmt], w: &W) -> Res<V> {
         let (n, from) = (self.fx().locals.len(), self.fx().cleanups.len());
+        self.fx().blocks.push(n);
         self.hold(Held::CText(Default::default()));
         let v = self.stmts(b, w)?;
+        self.fx().blocks.pop();
+        if scoped(self, &v.t) && self.fx().locals[n..].iter().any(|l| l.gives) { return err("E105", b.last().unwrap().pos, format!("`{}` cannot leave a block that binds a handler", v.t)); }
         let v = self.close(from, v);
         self.fx().locals.truncate(n);
         Ok(v)
@@ -1001,7 +1069,7 @@ impl Gen {
             ExprKind::Id(n) => match self.local(n)? { Some(l) => Ok(l.t), None => err("E101", e.pos, format!("no variable named `{}`", n.s)) },
             ExprKind::Field(b, n) => {
                 let t = self.type_of_place(b)?;
-                match self.field(&t, n) { Some((_, t)) => Ok(t), None => err("E101", e.pos, format!("`{t}` has no field `{n}`")) }
+                match self.field(&t, n).or_else(|| member(&t, n)) { Some((_, t)) => Ok(t), None => err("E101", e.pos, format!("`{t}` has no field `{n}`")) }
             }
             ExprKind::Index(b, _) => match self.type_of_place(b)? { T::List(t) | T::Soa(t) => Ok((*t).clone()), t => err("E100", e.pos, format!("cannot assign to an element of `{t}`")) },
             _ => err("G013", e.pos, "this cannot be assigned to"),
@@ -1667,7 +1735,7 @@ impl Gen {
     // -------------------------------------------------------- functions as values, handlers, tasks
 
     fn new_fx(&self, ret: T, env: Env, outer: Outer) -> Fx {
-        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if outer == Outer::ByVal { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![] }
+        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if outer == Outer::ByVal { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![], blocks: vec![] }
     }
     /// Compiles parameters and body into the current Fx, and returns the QBE parameter list.
     fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool) -> Res<String> {
@@ -1684,6 +1752,7 @@ impl Gen {
             let own = *m == Mode::Sink && has_heap(self, t);
             let (id, life) = (self.id(), if own { self.hold(Held::Value(t.clone(), addr.clone())) } else { 0 });
             let l = self.bind(n, t.clone(), addr, false, Root::No, 0);
+            l.gives = t.is_cap();
             if own { (l.id, l.life, l.whole, l.own) = (id, life, true, true); }
         }
         let v = self.block(body, &if matches!(ret, T::Unit) { W::Drop } else { W::Ty(ret.clone()) })?;
@@ -1770,6 +1839,7 @@ impl Gen {
     fn handler(&mut self, n: &Name, c: &Ty, fs: &[Fun]) -> Res<()> {
         let t = self.ty(&Ty::Cap(Box::new(c.clone())), n.pos)?;
         if matches!(&t, T::Cap(id, _) if &**id == "::Ffi") { return err("E105", n.pos, "`Ffi` has no handler: a made-up token would open the door to C"); }
+        if let T::Caps(_, ts) = &t { return err("E105", n.pos, format!("`{t}` is a bundle; bind a handler for each of {}", list(ts))); }
         let ops = self.cap_ops(&t, n.pos)?;
         if let Some(f) = fs.iter().find(|f| !ops.iter().any(|o| o.0 == f.name.s)) { return err("E105", f.name.pos, format!("`{t}` has no function `{}`", f.name.s)); }
         let rec = self.slot(8 + 8 * ops.len());
@@ -1810,6 +1880,7 @@ impl Gen {
         o!(self, "storel {env}, {rec}");
         let v = self.val(t, rec, 0);
         self.bind_value(n, v);
+        if n.s != "_" { self.fx().locals.last_mut().unwrap().gives = true; }
         Ok(())
     }
 
@@ -1940,17 +2011,20 @@ impl Gen {
             if slots[k].is_some() { return err("E118", a.value.pos, "this argument is given twice"); }
             slots[k] = Some(a);
         }
-        if let Some(k) = slots.iter().position(|s| s.is_none()) { return err("E118", pos, format!("missing argument `{}`", ps[skip + k].name.s)); }
+        // Capabilities at the end of the parameter list may be left out.
+        let ends = ps.len() - ps.iter().rev().take_while(|p| p.mode != Some(Mode::Inout) && p.ty.as_ref().is_some_and(|t| matches!(t, Ty::Cap(_)) || self.resolve(t, &env(&map)).is_ok_and(|t| t.is_cap()))).count();
+        if let Some(k) = slots.iter().enumerate().position(|(k, s)| s.is_none() && skip + k < ends) { return err("E118", pos, format!("missing argument `{}`", ps[skip + k].name.s)); }
         let (mut vs, mut es) = (vec![], vec![]);
-        if let Some((v, e)) = recv { es.push(e); if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map); } vs.push(v); }
-        for (p, a) in ps[skip..].iter().zip(slots) {
-            let a = &a.unwrap().value;
+        if let Some((v, e)) = recv { es.push(Some(e)); if let Some(t) = &ps[0].ty { self.unify(t, &v.t, &names, &mut map); } vs.push(v); }
+        for (p, a) in ps[skip..].iter().zip(&slots) {
+            let Some(a) = a else { vs.push(self.unit()); es.push(None); continue };
+            let a = &a.value;
             let Some(ty) = &p.ty else { return err("E118", a.pos, format!("call `{}` as a method", fun.name.s)) };
             let e = env(&map);
             let known = names.iter().all(|n| map.contains_key(n)) || !mentions_var(ty, &names, &map);
             let want = if known { Some(self.ty_in(ty, &e, a.pos)?) } else { None };
             let v = self.argument(a, p.mode.unwrap_or(Mode::Let), want.as_ref())?;
-            es.push(a);
+            es.push(Some(a));
             self.unify(ty, &v.t, &names, &mut map);
             vs.push(v);
         }
@@ -1958,12 +2032,14 @@ impl Gen {
         let e = env(&map);
         let types = self.param_types(&fun, &e)?;
         let ret = self.ret_type(&fun, &e)?;
+        if slots.iter().any(|s| s.is_none()) { self.unthreadable(es.iter().zip(ps).filter(|(_, p)| p.mode == Some(Mode::Inout)).filter_map(|(e, _)| *e))?; }
+        for (i, e) in es.iter().enumerate() { if e.is_none() { vs[i] = self.thread(&types[i].2, &fun.name.s, pos)?; } }
         for (i, (_, m, t)) in types.iter().enumerate() {
-            let p = if i >= skip { args.get(i - skip).map_or(pos, |a| a.value.pos) } else { pos };
+            let p = es[i].filter(|_| i >= skip).map_or(pos, |e| e.pos);
             let v = vs[i].clone();
             if *m == Mode::Inout { if !v.t.same(t) { return err("E100", p, format!("expected `{t}`, found `{}`", v.t)); } continue; }
             let v = self.conv(v, t, p)?;
-            vs[i] = if *m == Mode::Sink { self.consume(v, es[i])? } else { v };
+            vs[i] = match es[i] { Some(e) if *m == Mode::Sink => self.consume(v, e)?, _ => v };
         }
         // Nothing can leave this function between here and the call.
         for (v, p) in vs.iter().zip(&types) { if p.1 == Mode::Sink { self.take(v); } }
@@ -2038,7 +2114,7 @@ impl Gen {
             let Some(l) = self.local(n)?.filter(|l| l.lent == Lent::Changes && has_heap(self, &l.t)) else { continue };
             for (j, (e, _)) in all.iter().enumerate() {
                 let mut cap = calls(e);
-                Walk { bound: vec![], f: &mut |n, _| cap |= matches!(self.local(n), Ok(Some(l)) if matches!(l.t, T::Cap(..))) }.expr(e);
+                Walk { bound: vec![], f: &mut |n, _| cap |= matches!(self.local(n), Ok(Some(l)) if l.t.is_cap()) }.expr(e);
                 if i != j && cap { return err("E106", n.pos, format!("a `with` handler changes `{}`, so a call cannot change it and use a capability at the same time", l.name)); }
             }
         }
@@ -2061,6 +2137,7 @@ impl Gen {
         let (base, tyargs) = match &f.kind { ExprKind::Inst(b, ts) => (&**b, ts.iter().map(|t| self.ty(t, f.pos)).collect::<Res<Vec<_>>>()?), _ => (f, vec![]) };
         let module = self.env().module;
         let xs = args.iter().map(|a| &a.value);
+        let mark = std::mem::replace(&mut self.call_mark, head_mark(base));
         let v = match &base.kind {
             ExprKind::Id(n) if self.local(n)?.is_none() => { no_amp(self)?; self.parts(xs)?; self.global(module, n, tyargs, args, want, arena, pos)? }
             ExprKind::Field(b, m) => {
@@ -2088,7 +2165,74 @@ impl Gen {
             }
         };
         self.fx().multi.pop();
+        self.call_mark = mark;
         Ok(v)
+    }
+    /// Makes the value for a capability parameter that the caller left out, from the `with` handlers and capability
+    /// parameters around the call. Each capability comes from the innermost block that has it. A block with one
+    /// binding for everything still missing gives that one; otherwise its bindings give one capability each.
+    /// Like a name, a binding is seen only by calls with the same hygiene mark.
+    fn thread(&mut self, t: &T, callee: &str, pos: Pos) -> Res<V> {
+        let (mut scopes, mut hidden): (Vec<Vec<(Name, T)>>, HashSet<String>) = (vec![], HashSet::new());
+        let mut level = self.fs.len() - 1;
+        let sealed = loop {
+            let f = &self.fs[level];
+            let mut end = f.locals.len();
+            for start in f.blocks.iter().rev().copied().chain([0]) {
+                let mut s = vec![];
+                for l in f.locals[start..end].iter().rev() { if l.mark == self.call_mark && hidden.insert(l.name.clone()) && l.gives { s.push((Name { s: l.name.clone(), mark: l.mark, pos }, l.t.clone())); } }
+                scopes.push(s);
+                end = start;
+            }
+            if f.outer != Outer::ByRef { break f.outer == Outer::ByVal; }
+            level -= 1;
+        };
+        let mut from: Vec<(T, Option<Name>)> = t.caps().iter().map(|c| (c.clone(), None)).collect();
+        for s in scopes {
+            let left: Vec<T> = from.iter().filter(|f| f.1.is_none()).map(|f| f.0.clone()).collect();
+            if left.is_empty() { break; }
+            let find = |need: &[T]| -> Res<Option<Name>> {
+                let ns: Vec<&Name> = s.iter().filter(|b| need.iter().all(|t| covers(&b.1, t))).map(|b| &b.0).collect();
+                match ns[..] {
+                    [] => Ok(None),
+                    [n] => Ok(Some(n.clone())),
+                    _ => err("E109", pos, format!("`{callee}` needs {}, and {} could each give it; pass the one you mean", list(need), ns.iter().rev().map(|n| format!("`{}`", n.s)).collect::<Vec<_>>().join(" and "))),
+                }
+            };
+            let whole = find(&left)?;
+            for f in from.iter_mut().filter(|f| f.1.is_none()) { f.1 = match &whole { Some(n) => Some(n.clone()), None => find(std::slice::from_ref(&f.0))? }; }
+        }
+        let none: Vec<T> = from.iter().filter(|f| f.1.is_none()).map(|f| f.0.clone()).collect();
+        if !none.is_empty() { return err("E108", pos, format!("`{callee}` needs {}, and nothing here gives it{}", list(&none), if sealed { "; a function value cannot use capabilities from outside" } else { "" })); }
+        if let T::Cap(..) = t { let v = self.name(from[0].1.as_ref().unwrap())?; return Ok(self.project(&v, t)); }
+        let s = self.slot(8 * from.len());
+        for (i, (c, n)) in from.iter().enumerate() {
+            let v = self.name(n.as_ref().unwrap())?;
+            let v = self.project(&v, c);
+            let a = self.add(&s, 8 * i);
+            self.store(c, &v.r, &a);
+        }
+        Ok(self.val(t.clone(), s, 0))
+    }
+    /// Takes capabilities out of a capability or bundle that has them. A bundle is the address of a list of its
+    /// members, which is on the stack.
+    fn project(&mut self, v: &V, t: &T) -> V {
+        if v.t.same(t) { return V { t: t.clone(), ..v.clone() }; }
+        let mut cells = vec![];
+        for c in t.caps() { cells.push(match &v.t { T::Caps(_, ts) => { let a = self.add(&v.r, 8 * ts.iter().position(|x| x.same(c)).unwrap()); self.load(c, &a) } _ => v.r.clone() }); }
+        if let T::Cap(..) = t { return self.val(t.clone(), cells.pop().unwrap(), 0); }
+        let s = self.slot(8 * cells.len());
+        for (i, c) in cells.iter().enumerate() { let a = self.add(&s, 8 * i); o!(self, "storel {c}, {a}"); }
+        self.val(t.clone(), s, 0)
+    }
+    /// The rule of `unshared`, for a call that gets capabilities it does not name. `args` are those it changes.
+    fn unthreadable<'a>(&mut self, args: impl Iterator<Item = &'a Expr>) -> Res<()> {
+        for a in args {
+            let Some(n) = root_name(if let ExprKind::Un("&", p) = &a.kind { p } else { a }) else { continue };
+            let Some(l) = self.local(n)? else { continue };
+            if l.lent == Lent::Changes && has_heap(self, &l.t) { return err("E106", n.pos, format!("a `with` handler changes `{}`, so a call cannot change it and use a capability at the same time", l.name)); }
+        }
+        Ok(())
     }
     /// Records that memory from an arena may end up in a place.
     fn join_place(&mut self, p: &Expr, reg: u32, pos: Pos) -> Res<()> {
@@ -2099,8 +2243,8 @@ impl Gen {
     }
     fn call_value(&mut self, v: V, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         let T::Fn(ps, ret) = v.t.clone() else { return err("E100", pos, format!("`{}` cannot be called", v.t)) };
-        if ps.len() != args.len() { return err("E118", pos, format!("this function takes {} argument(s)", ps.len())); }
-        let xs = self.indirect_args(args, &ps)?;
+        if !fits(args.len(), &ps) { return err("E118", pos, format!("this function takes {} argument(s)", ps.len())); }
+        let xs = self.indirect_args(args, &ps, "this function", pos)?;
         let code = self.op('l', format!("loadl {}", v.r));
         let e = self.add(&v.r, 8);
         let e = self.op('l', format!("loadl {e}"));
@@ -2110,8 +2254,10 @@ impl Gen {
         Ok(self.after_call(r, (*ret).clone(), &arena))
     }
     /// Arguments for a function value or capability. Scalars passed `inout` go by address.
-    fn indirect_args(&mut self, args: &[Arg], ps: &[(Mode, T)]) -> Res<Vec<(T, String)>> {
+    fn indirect_args(&mut self, args: &[Arg], ps: &[(Mode, T)], what: &str, pos: Pos) -> Res<Vec<(T, String)>> {
         self.unshared(None, args)?;
+        let left = &ps[args.len()..];
+        if !left.is_empty() { self.unthreadable(args.iter().map(|a| &a.value).filter(|a| matches!(a.kind, ExprKind::Un("&", _))))?; }
         let mut vs = vec![];
         for (a, (m, t)) in args.iter().zip(ps) {
             let v = self.argument(&a.value, *m, Some(t))?;
@@ -2119,6 +2265,7 @@ impl Gen {
             vs.push(v);
         }
         for ((v, a), (m, _)) in vs.iter_mut().zip(args).zip(ps) { if *m == Mode::Sink { *v = self.consume(v.clone(), &a.value)?; } }
+        for (_, t) in left { vs.push(self.thread(t, what, pos)?); }
         for (v, (m, _)) in vs.iter().zip(ps) { if *m == Mode::Sink { self.take(v); } }
         Ok(vs.into_iter().zip(ps).map(|(v, (m, _))| if *m == Mode::Inout { (T::Arena, v.r) } else { (v.t, v.r) }).collect())
     }
@@ -2192,9 +2339,9 @@ impl Gen {
             let ops = self.cap_ops(&t, pos)?;
             let Some(k) = ops.iter().position(|o| o.0 == m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
             let (_, ps, ret) = ops[k].clone();
-            if ps.len() != args.len() { return err("E118", pos, format!("`{m}` takes {} argument(s)", ps.len())); }
             let ps: Vec<(Mode, T)> = ps.into_iter().map(|p| (p.1, p.2)).collect();
-            let xs = self.indirect_args(args, &ps)?;
+            if !fits(args.len(), &ps) { return err("E118", pos, format!("`{m}` takes {} argument(s)", ps.len())); }
+            let xs = self.indirect_args(args, &ps, m, pos)?;
             let rec = self.load(&t, &l.addr);
             let env = self.op('l', format!("loadl {rec}"));
             let c = self.add(&rec, 8 + 8 * k);
@@ -2204,6 +2351,7 @@ impl Gen {
             self.arena_off(old);
             return Ok(self.after_call(r, ret, &arena));
         }
+        if let T::Caps(_, ts) = &t { return err("E101", pos, format!("`{t}` is a bundle; name the member first, as in `.{}.{m}(...)`", ts[0].cap_name())); }
         if let Some((_, T::Fn(..))) = self.field(&t, m) {
             mark(false)?;
             let e = Expr { pos, kind: ExprKind::Field(Box::new(b.clone()), m.into()) };
@@ -2516,7 +2664,7 @@ impl Gen {
             T::F64 => { o!(self, "call $rt_show_f64(d {r})"); return; }
             T::F32 => { let d = self.op('d', format!("exts {r}")); o!(self, "call $rt_show_f64(d {d})"); return; }
             T::Unit | T::Never => return self.show_lit("()"),
-            T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena => return self.show_lit(&format!("<{t}>")),
+            T::Fn(..) | T::Cap(..) | T::Caps(..) | T::Task(_) | T::Arena => return self.show_lit(&format!("<{t}>")),
             _ => { let h = self.helper("show", t); o!(self, "call {h}(l {r})"); return; }
         };
         o!(self, "call $rt_show_{f}(l {r})");
@@ -2940,6 +3088,7 @@ impl Gen {
                             Ok(())
                         })?;
                     }
+                    Decl::Bundle(_) => { self.bundle(m, &n, &mut vec![], &mut vec![])?; }
                     Decl::Cap(c) if c.0.is_empty() => { let t = T::Cap(format!("{}::{n}", self.mods[m].name).into(), vec![]); self.cap_ops(&t, Pos::default())?; }
                     _ => {}
                 }
@@ -2949,6 +3098,12 @@ impl Gen {
     }
 
     fn native_cap(&mut self, t: &T, pos: Pos) -> Res<String> {
+        if let T::Caps(_, ts) = t {
+            let ds = ts.iter().map(|t| Ok(format!("l {}", self.native_cap(t, pos)?))).collect::<Res<Vec<_>>>()?;
+            let d = format!("$d{}", self.id());
+            writeln!(self.out, "data {d} = align 8 {{ {} }}", ds.join(", ")).unwrap();
+            return Ok(d);
+        }
         let T::Cap(id, _) = t else { return err("E105", pos, "`main` takes only capabilities") };
         let name = id.strip_prefix("::").map(|s| s.to_string());
         let ops = self.cap_ops(t, pos)?;

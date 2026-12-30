@@ -273,6 +273,16 @@ impl<'a> P<'a> {
             }
             "cap" => {
                 let (n, g) = (self.name()?, self.generics()?);
+                if g.is_empty() && self.eat("=") {
+                    let mut ms = vec![];
+                    loop {
+                        let (pos, mark) = (self.here(), self.peek().map_or(0, |n| n.mark));
+                        ms.push((pos, self.path()?, mark));
+                        if !self.eat("+") { break; }
+                    }
+                    self.done()?;
+                    return Ok(Item::Bundle(n, ms));
+                }
                 let mut fs = vec![];
                 for x in self.block()? {
                     let mut q = P::of(x, self.cx);

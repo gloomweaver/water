@@ -17,6 +17,8 @@ pub enum T {
     Union(Vec<T>),
     Fn(Vec<(Mode, T)>, Rc<T>),
     Cap(Rc<str>, Vec<T>),
+    /// A bundle of capabilities, sorted by key. The name has no meaning for identity.
+    Caps(Rc<str>, Rc<Vec<T>>),
     Task(Rc<T>),
     Arena,
     /// A syntax tree, in macros.
@@ -47,6 +49,8 @@ impl T {
             T::Task(t) => format!("Task<{}>", w(t)),
             T::Struct(n, a) => format!("{}{}", if key { n } else { short(n) }, args(a, &w)),
             T::Cap(n, a) => format!("cap {}{}", if key { n } else { short(n) }, args(a, &w)),
+            T::Caps(n, _) if !key => format!("cap {}", short(n)),
+            T::Caps(_, ts) => format!("cap {{{}}}", ts.iter().map(w).collect::<Vec<_>>().join(" + ")),
             T::Union(ts) => {
                 let mut k: Vec<String> = ts.iter().map(w).collect();
                 if key { k.sort(); }
@@ -56,6 +60,11 @@ impl T {
         }
     }
     pub fn same(&self, o: &T) -> bool { self.key() == o.key() }
+    /// The capabilities in a capability or bundle.
+    pub fn caps(&self) -> &[T] { match self { T::Cap(..) => std::slice::from_ref(self), T::Caps(_, ts) => ts, _ => &[] } }
+    pub fn is_cap(&self) -> bool { matches!(self, T::Cap(..) | T::Caps(..)) }
+    /// How a bundle's member is reached: the capability's name in lower case.
+    pub fn cap_name(&self) -> String { match self { T::Cap(n, _) => short(n).to_lowercase(), _ => String::new() } }
     pub fn is_none(&self) -> bool { matches!(self, T::Struct(n, _) if &**n == "::None") }
     pub fn members(&self) -> Vec<T> { match self { T::Union(ts) => ts.clone(), t => vec![t.clone()] } }
     pub fn union(ts: impl IntoIterator<Item = T>) -> T {

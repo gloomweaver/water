@@ -147,7 +147,7 @@ Reserved words cannot name a variable, type, function, or field in a declaration
 
 ```ebnf
 file      = {item}
-item      = import | cimport | fn | struct | capdecl | alias | const | macro | test | macrocall
+item      = import | cimport | fn | struct | capdecl | capbundle | alias | const | macro | test | macrocall
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -157,6 +157,7 @@ mode      = 'let' | 'inout' | 'sink'
 struct    = 'struct' NAME [generics] BLOCK(member)
 member    = NAME ':' type ['=' expr] | fn
 capdecl   = 'cap' NAME [generics] BLOCK(capsig)
+capbundle = 'cap' NAME '=' path {'+' path}
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
@@ -303,6 +304,49 @@ fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
   removed
 
 ```
+
+#### Capability Bundles
+
+A bundle groups several capabilities under one name:
+
+```water
+cap Service = Clock + Http + Log
+
+fn send_event(url: Str, event: Str, svc: cap Service) -> () | NetErr:
+  svc.log.info(event)
+  svc.http.post(url, event)?
+  ()
+
+```
+
+* **Meaning:** A bundle is a compile-time alias for the set of its members. It has no operations and no handler of its own. Bundles with the same members are the same type, whatever their names and order.
+* **Members:** A member is reached by its capability's name in lower case, without the module: `svc.clock.now()`. `HttpClient` becomes `svc.httpclient`. Two members whose names would be equal are an error in the declaration. `[choice]`
+* **Composition:** A member may be another bundle, whose members then belong to this one directly (`svc.clock`, never `svc.infra.clock`). A bundle that contains itself, or that gets the same capability twice, is an error.
+* **Slicing:** Where `cap Clock` or a smaller bundle is expected, a bundle that has those members can be passed.
+* **Representation:** A bundle is a list of capability pointers on the stack. It follows the escape rules of a single capability and never uses the heap.
+
+The members are plain paths, so a capability with type parameters, such as `Store<T>`, cannot be in a bundle.
+
+#### Lexical Auto-Threading
+
+A call may leave out `cap` parameters at the end of the callee's parameter list. The compiler passes capabilities that are in lexical scope there:
+
+```water
+fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
+  send_event(url, "signup")?  # passes `svc`
+  ()
+
+```
+
+* **Sources:** The sources are `with` bindings and the enclosing function's `cap` parameters. A variable made with `let` is not one, and neither is a binding whose name is hidden by a later one. The functions of a handler also see the sources around the `with`. A function literal sees only its own parameters.
+* **Search:** Blocks are searched from the innermost outwards, and the parameters come last. The first block with a source for the parameter's type decides. A bundle that contains the capability is a source for it.
+* **Bundle parameters:** If one source has every member still missing, it gives them all. Otherwise the block's sources give single members, and the search goes on outwards for the rest. So a `with clk: Clock:` inside a function that has `svc: cap Service` replaces the clock, and `svc` still gives the rest. `[choice]`
+* **Explicit arguments:** An argument that is written always wins. With labels, any of the trailing capabilities can be given and the others left out.
+* **Ambiguity:** If two sources in the deciding block fit, the call is an error and must name one.
+* **Missing capability:** If no source fits, the error names the missing capability.
+* **Hygiene:** Sources follow the rules for names in macros (section 2.8). A handler that a macro's template binds is not a source for the caller's code, and the caller's capabilities are not sources for calls in the template.
+
+Auto-threading only fills in arguments. The callee's signature still shows every capability, and so does the caller's, because the capability must come from there or from a `with` in its body.
 
 #### Lexical Handlers (`with`)
 
@@ -475,6 +519,7 @@ Grammar test tree notation:
 | `(file item ...)` | Whole file |
 | `(fn NAME [(generics T ...)] (params p ...) result (do s ...))` | Function (`result` is `()` when omitted) |
 | `(capdecl NAME [(generics T ...)] (sigs ...))` | Capability declaration |
+| `(capbundle NAME path ...)` | Capability bundle |
 | `(with NAME path (fn ...) ...)` | Capability handler, bound for the rest of the block |
 | `(NAME type)`, `(NAME (inout type))`, `(self)` | Parameters |
 | `(let x (: T) e)` | Declaration (`(: T)` omitted when untyped) |
@@ -500,6 +545,8 @@ Grammar test tree notation:
 7. `spawn` launches tasks inside `nursery:`.
 8. Match arms use `pattern -> expr` or a block, and bare names are always type tests.
 9. Property tests use `test "name" (xs: [Int]):`.
-10. Scoped capabilities (`cap` + `with`) are passed explicitly as parameters rather than implicitly via ambient dynamic scope, keeping effect flow visible at every call site.
+10. Scoped capabilities (`cap` + `with`) are parameters, never ambient dynamic scope, so every signature shows its effects. A call may leave out trailing capabilities, which are then found by lexical scope (2.7). Call sites therefore do not always show them.
+11. Bundle members are named by the capability's name in lower case (`HttpClient` is `svc.httpclient`).
+12. When a capability is threaded into a bundle parameter, an inner handler replaces that one member of an outer bundle.
 
 **Not in the language:** string interpolation, multi-line strings, tuples, attributes, variadic macros, multi-shot continuations, and non-ASCII identifiers.

@@ -27,7 +27,7 @@ needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 
 **Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
 `sink`, lists, strings, `SoA<T>`, function values, `arena` with escape checks, capabilities with `with` handlers,
-modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
+bundles and auto-threading, modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
 
 **Partial**
 
@@ -38,6 +38,7 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
   of the same module that computes.
 - C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water
   functions as callbacks, struct fields and global variables do not work.
+- Every capability call goes through a table of function pointers.
 - Integer overflow wraps.
 - Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
 
@@ -73,5 +74,6 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
 ## Tests
 
 `cargo test` runs everything: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
-`tests/run` (programs and their output). The programs also run with AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently of the compiler,
-and `tests/syntax/differential.py` compares the two on damaged input.
+`tests/run` (programs and their output). The programs also run with
+AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
+of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.
