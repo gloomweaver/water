@@ -611,7 +611,8 @@ impl Gen {
         let s = self.slot(self.size(&v.t));
         self.store(&v.t, &v.r, &s);
         let n = self.size(&l.t);
-        o!(self, "call $memset(l {}, w 0, l {n})", l.addr);
+        // A constant stays: it owns nothing, and the next call of this function needs it.
+        if !l.addr.starts_with('$') { o!(self, "call $memset(l {}, w 0, l {n})", l.addr); }
         self.temp(V { r: s, ..v })
     }
     fn copy(&mut self, v: V) -> V {
@@ -2341,6 +2342,8 @@ impl Gen {
     }
     /// The callee may return what it gets, and knows nothing about the caller's arenas.
     fn detach(&mut self, v: V) -> V {
+        // The callee also writes to the place when it moves the value on, and a constant must not change.
+        if v.r.starts_with('$') && v.t.agg() { let s = self.slot(self.size(&v.t)); self.store(&v.t, &v.r, &s); return V { r: s, ..v }; }
         if v.reg == 0 { return v; }
         let c = self.copy(v);
         self.temp(V { reg: 0, ..c })

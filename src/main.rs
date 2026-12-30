@@ -2,7 +2,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::time::Duration;
-use water::driver::{build, cache, compile, format, Mode, LIMIT};
+use water::driver::{build, cache, compile, format, Backend, Mode, LIMIT};
 
 const USAGE: &str = "usage: water <command> [options] file.water
 
@@ -16,6 +16,8 @@ const USAGE: &str = "usage: water <command> [options] file.water
   --release, with build or check, rejects `dbg`.
   Before the file name:
   -lNAME, -LDIR and -IDIR are for C libraries that the program uses.
+  --backend=qbe or --backend=cranelift chooses what makes the machine code. Cranelift is quicker at it, and the programs
+  of QBE run faster. `build --release` uses QBE, and everything else Cranelift if it is there.
   --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10).";
 
 fn fail(m: impl std::fmt::Display) -> ! { eprintln!("{m}"); exit(1) }
@@ -27,9 +29,13 @@ fn main() {
     // Options for the C compiler go before the file name, so that `run` can pass on everything after it.
     let mut flags = vec![];
     let mut limit = LIMIT;
+    let mut backend = match std::env::var("WATER_BACKEND") { Ok(b) => Backend::named(&b).unwrap_or_else(|| fail("WATER_BACKEND must be `qbe` or `cranelift`")), _ if release => Backend::Qbe, _ => Backend::quick() };
     while a.len() > 1 {
         if let Some(n) = a[1].strip_prefix("--macro-timeout=") {
             limit = match n.parse::<u32>() { Ok(n) if n > 0 => Duration::from_secs(n.into()), _ => fail("--macro-timeout needs a whole number of seconds, such as --macro-timeout=30") };
+            a.remove(1);
+        } else if let Some(n) = a[1].strip_prefix("--backend=") {
+            backend = Backend::named(n).unwrap_or_else(|| fail("--backend must be `qbe` or `cranelift`"));
             a.remove(1);
         } else if ["-l", "-L", "-I"].iter().any(|f| a[1].starts_with(f)) { flags.push(a.remove(1)); } else { break; }
     }
@@ -43,11 +49,11 @@ fn main() {
         "build" => {
             let out = match (a.get(2).map(|s| s.as_str()), a.get(3)) { (None, _) => Path::new(file).with_extension(""), (Some("-o"), Some(o)) => PathBuf::from(o), _ => fail(USAGE) };
             if out == Path::new(file) { fail("the output would overwrite the source; use -o"); }
-            build(&ir, &out, &flags).unwrap_or_else(|e| fail(e));
+            build(&ir, &out, &flags, backend).unwrap_or_else(|e| fail(e));
         }
         _ => {
             let exe = cache().unwrap_or_else(|e| fail(e)).join(format!("run-{}", std::process::id()));
-            build(&ir, &exe, &flags).unwrap_or_else(|e| fail(e));
+            build(&ir, &exe, &flags, backend).unwrap_or_else(|e| fail(e));
             let st = Command::new(&exe).args(a.iter().skip(2)).status();
             let _ = std::fs::remove_file(&exe);
             match st { Ok(s) => exit(s.code().unwrap_or_else(|| { eprintln!("the program crashed: {s}"); 1 })), Err(e) => fail(e) }

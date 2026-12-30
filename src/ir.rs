@@ -62,6 +62,8 @@ pub fn qbe(ir: &str) -> String {
                 continue;
             }
         }
+        // Nothing may write to it, as with the other backends.
+        if cfg!(target_os = "linux") && l.starts_with("data ") { o.push_str("section \".data.rel.ro\" \"aw\"\n"); }
         o.push_str(l);
     }
     o
@@ -412,7 +414,7 @@ mod tests {
         verify(&m).unwrap();
         assert_eq!(m.data[0].items, [Item::Sym("b"), Item::Long(-1), Item::Bytes(b"a\"\0".to_vec()), Item::Bytes(vec![7]), Item::Zeros(3)]);
         assert_eq!(m.funs[0].blocks.len(), 3);
-        assert_eq!((c_part(ir), qbe(ir).starts_with("data")), ("int x;\n".into(), true));
+        assert_eq!((c_part(ir), qbe(ir).contains("data")), ("int x;\n".into(), true));
     }
     #[test]
     fn bad() {

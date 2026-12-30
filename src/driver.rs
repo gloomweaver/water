@@ -212,7 +212,7 @@ impl Proc {
             let tmp = dir.join(format!("ct-new-{}", std::process::id()));
             // `comptime` code cannot call C, but the rest of the program may mention C libraries.
             let lazy = if cfg!(target_os = "macos") { "-Wl,-undefined,dynamic_lookup" } else { "-Wl,--unresolved-symbols=ignore-all" };
-            build(ir, &tmp, &[lazy.into()])?;
+            build(ir, &tmp, &[lazy.into()], quick())?;
             fs::rename(&tmp, &exe).map_err(|e| e.to_string())?;
         }
         let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
@@ -311,8 +311,23 @@ fn tool(cmd: &mut Command) -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err(format!("{name} failed. This is a bug in the Water compiler.\n{}", String::from_utf8_lossy(&out.stderr))) }
 }
 
+/// What turns the IR into machine code. Programs behave the same with each of them.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Backend { Qbe, Cranelift }
+impl Backend {
+    pub fn named(n: &str) -> Option<Backend> { match n { "qbe" => Some(Backend::Qbe), "cranelift" => Some(Backend::Cranelift), _ => None } }
+    /// The Cranelift backend is a program of its own, next to the compiler. Without it, QBE does the work.
+    fn helper() -> PathBuf {
+        if let Ok(p) = env::var("WATER_CRANELIFT") { return p.into(); }
+        env::current_exe().unwrap_or_default().with_file_name("water-cranelift")
+    }
+    pub fn quick() -> Backend { if Backend::helper().exists() { Backend::Cranelift } else { Backend::Qbe } }
+}
+/// The backend for programs that run while the compiler works.
+fn quick() -> Backend { env::var("WATER_BACKEND").ok().and_then(|b| Backend::named(&b)).unwrap_or_else(Backend::quick) }
+
 /// `flags` go to the linker.
-pub fn build(ir: &str, exe: &Path, flags: &[String]) -> Result<(), String> {
+pub fn build(ir: &str, exe: &Path, flags: &[String], backend: Backend) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let cc = env::var("CC").unwrap_or("cc".into());
     if cfg!(debug_assertions) || env::var("WATER_VERIFY").is_ok() { crate::ir::parse(ir).and_then(|m| crate::ir::verify(&m)).map_err(|e| format!("{e}\nThis is a bug in the Water compiler."))?; }
@@ -337,10 +352,21 @@ pub fn build(ir: &str, exe: &Path, flags: &[String]) -> Result<(), String> {
             tool(Command::new(&cc).args(["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin", "-c", "-o"]).arg(&o).arg(&f))?;
             fs::rename(&o, &shims).map_err(io)?;
         }
-        let (ssa, asm) = (dir.join("out.ssa"), dir.join("out.s"));
-        fs::write(&ssa, crate::ir::qbe(ir)).map_err(io)?;
-        tool(Command::new("qbe").arg("-o").arg(&asm).arg(&ssa))?;
-        tool(Command::new(&cc).arg("-o").arg(exe).arg(&asm).args(Some(&shims).filter(|_| !c.is_empty())).arg(&rt).args(flags).args(["-lpthread", "-lm"]))
+        let code = match backend {
+            Backend::Qbe => {
+                let (ssa, asm) = (dir.join("out.ssa"), dir.join("out.s"));
+                fs::write(&ssa, crate::ir::qbe(ir)).map_err(io)?;
+                tool(Command::new("qbe").arg("-o").arg(&asm).arg(&ssa))?;
+                asm
+            }
+            Backend::Cranelift => {
+                let (text, o) = (dir.join("out.ir"), dir.join("out.o"));
+                fs::write(&text, ir).map_err(io)?;
+                tool(Command::new(Backend::helper()).arg(&text).arg(&o))?;
+                o
+            }
+        };
+        tool(Command::new(&cc).arg("-o").arg(exe).arg(&code).args(Some(&shims).filter(|_| !c.is_empty())).arg(&rt).args(flags).args(["-lpthread", "-lm"]))
     };
     let r = run();
     if env::var("WATER_KEEP").is_err() { let _ = fs::remove_dir_all(&dir); }

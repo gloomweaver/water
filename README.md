@@ -1,25 +1,31 @@
 # Water
 
-A small systems language: no garbage collector, no lifetimes, native code through [QBE](https://c9x.me/compile/).
+A small systems language: no garbage collector, no lifetimes, native code through [Cranelift](https://cranelift.dev)
+and [QBE](https://c9x.me/compile/).
 The syntax is specified in [docs/syntax.md](docs/syntax.md). This is an early compiler.
 
 ```
-cargo build --release
+cargo build --release --workspace
 target/release/water run examples/config.water app.conf
 ```
 
 **Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
 
-Building programs needs `qbe` and a C compiler on the PATH. Developed on Ubuntu 26.04, arm64.
+Building programs needs a C compiler and, for QBE, `qbe` on the PATH. Developed on Ubuntu 26.04, arm64.
 Commit 7ada098 also passed all tests on macOS 27.3, arm64.
 
 | Command | Does |
 | --- | --- |
-| `water build file.water [-o out]` | compile to a native program; `--release` rejects `dbg` and changes nothing else |
+| `water build file.water [-o out]` | compile to a native program; `--release` uses QBE and rejects `dbg` |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
+
+`--backend=cranelift` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
+commands. Cranelift is the default except for `build --release`. It builds small programs about five times as fast as QBE, which makes
+faster code for some of them. Without `--workspace` cargo does not build it, and the compiler uses QBE for everything. Both read
+the language in [docs/ir.md](docs/ir.md), and the test suite runs every program with both.
 
 `--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The
 default is 10 seconds.
@@ -115,7 +121,7 @@ bundles and auto-threading, tasks with
 
 ## Layout
 
-`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
+`docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
 `src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
 `runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
 
@@ -128,5 +134,5 @@ of the compiler, and `tests/syntax/differential.py` compares the two on damaged 
 
 ## Benchmarks
 
-`cargo build --release && python3 bench/run.py` measures build times, sizes, memory, and four programs against the same work in C.
+`cargo build --release --workspace && python3 bench/run.py` measures build times, sizes, memory, and four programs against the same work in C.
 Run it again after a change to a backend, on the same idle machine, and compare.

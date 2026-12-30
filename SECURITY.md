@@ -58,7 +58,7 @@ above. `cap Net` and `std.http` do not encrypt anything, and `https:` addresses 
 
 ## The compiler's own files
 
-The compiler runs `qbe` and `cc` (or `$CC`) from your `PATH`. It keeps compiled macros in `$XDG_CACHE_HOME/water` or
+The compiler runs `qbe` and `cc` (or `$CC`) from your `PATH`, and `water-cranelift` from its own folder or `$WATER_CRANELIFT`. It keeps compiled macros in `$XDG_CACHE_HOME/water` or
 `~/.cache/water` and runs them from there, so nobody else may be able to write to that folder.
 
 ## Reporting a problem

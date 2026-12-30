@@ -2,8 +2,22 @@
 use std::{fs, path::{Path, PathBuf}, process::Command};
 
 fn root() -> PathBuf { Path::new(env!("CARGO_MANIFEST_DIR")).join("tests") }
-fn water(args: &[&str]) -> (String, String, i32) {
-    let o = Command::new(env!("CARGO_BIN_EXE_water")).args(args).output().unwrap();
+const BACKENDS: [&str; 2] = ["qbe", "cranelift"];
+/// The compiler, with a backend that is known to be there.
+fn compiler(backend: &str) -> Command {
+    static HELPER: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    let helper = HELPER.get_or_init(|| {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert!(Command::new(env!("CARGO")).args(["build", "--quiet", "--release", "-p", "water-cranelift"]).current_dir(root).status().unwrap().success());
+        root.join("target/release/water-cranelift")
+    });
+    let mut c = Command::new(env!("CARGO_BIN_EXE_water"));
+    c.env("WATER_BACKEND", backend).env("WATER_CRANELIFT", helper).env("WATER_VERIFY", "1");
+    c
+}
+fn water(args: &[&str]) -> (String, String, i32) { water_with("cranelift", args) }
+fn water_with(backend: &str, args: &[&str]) -> (String, String, i32) {
+    let o = compiler(backend).args(args).output().unwrap();
     (String::from_utf8(o.stdout).unwrap(), String::from_utf8(o.stderr).unwrap(), o.status.code().unwrap_or(-1))
 }
 
@@ -25,10 +39,12 @@ fn run() {
         let f = f.unwrap().path();
         if f.extension().is_none_or(|e| e != "water") { continue; }
         let test = f.file_stem().unwrap() == "proptest";
-        let (out, e, code) = water(&[if test { "test" } else { "run" }, &lib, "-lcalls", f.to_str().unwrap()]);
-        let out = out.replace(root().parent().unwrap().to_str().unwrap(), "");
-        assert_eq!(out, fs::read_to_string(f.with_extension("out")).unwrap(), "{}\n{e}", f.display());
-        assert_eq!(code, test as i32, "{}\n{e}", f.display());
+        for b in BACKENDS {
+            let (out, e, code) = water_with(b, &[if test { "test" } else { "run" }, &lib, "-lcalls", f.to_str().unwrap()]);
+            let out = out.replace(root().parent().unwrap().to_str().unwrap(), "");
+            assert_eq!(out, fs::read_to_string(f.with_extension("out")).unwrap(), "{} with {b}\n{e}", f.display());
+            assert_eq!(code, test as i32, "{} with {b}\n{e}", f.display());
+        }
     }
     fs::remove_dir_all(dir).unwrap();
 }
@@ -45,7 +61,7 @@ fn memory() {
         // The checker cannot find leaks on macOS.
         // Failing property tests stop in the middle of a function, which leaves its memory behind.
         if f.extension().is_none_or(|e| e != "water") || f.file_stem().unwrap() == "proptest" { continue; }
-        let o = Command::new(env!("CARGO_BIN_EXE_water")).args(["run", &lib, "-lcalls"]).arg(&f).env("CC", &cc).env("XDG_CACHE_HOME", &dir)
+        let o = compiler("qbe").args(["run", &lib, "-lcalls"]).arg(&f).env("CC", &cc).env("XDG_CACHE_HOME", &dir)
             .env("ASAN_OPTIONS", if cfg!(target_os = "macos") { "detect_leaks=0" } else { "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90" }).output().unwrap();
         assert!(o.status.success(), "{}\n{}", f.display(), String::from_utf8_lossy(&o.stderr));
         assert_eq!(String::from_utf8_lossy(&o.stdout), fs::read_to_string(f.with_extension("out")).unwrap(), "{}", f.display());
