@@ -1,5 +1,6 @@
 # The command line. The flags are the ones of `rg`, and so are their meanings.
 import encodings
+import generate
 
 const STANDARD = 0
 const FILES_WITH = 1
@@ -9,9 +10,17 @@ const COUNT_MATCHES = 4
 const JSON = 5
 const LIST_FILES = 6
 const LIST_TYPES = 7
+const GENERATE = 8
 # These end the program at once.
-const HELP = 8
-const VERSION = 9
+const HELP = 9
+const LONG_HELP = 10
+const VERSION = 11
+const PCRE2_VERSION = 12
+
+# The engines for the pattern
+const OWN = 0
+const PCRE2 = 1
+const BOTH = 2  # PCRE2 for what the own one does not know
 
 const CASE = 0
 const NO_CASE = 1
@@ -43,6 +52,7 @@ struct Args:
   patterns: [Source] = []
   rest: [Str] = []
   mode: Int = STANDARD
+  generate: Str = ""
   after: Int = 0
   before: Int = 0
   all_lines: Bool = false  # --passthru
@@ -57,6 +67,7 @@ struct Args:
   separator: Str? = "--"
   crlf: Bool = false
   encoding: Str = "auto"
+  engine: Int = OWN
   field_context: Str = "-"
   field_match: Str = ":"
   fixed: Bool = false
@@ -66,6 +77,7 @@ struct Args:
   globs_no_case: Bool = false
   heading: Bool? = None
   hidden: Bool = false
+  hostname_bin: Str = ""
   hyperlink: Str = ""
   ignore_files: [Str] = []
   ignore_no_case: Bool = false
@@ -99,8 +111,11 @@ struct Args:
   one_file_system: Bool = false
   only_matching: Bool = false
   path_separator: Str = ""
+  pre: Str = ""  # the program that turns files into text
+  pre_globs: [Str] = []
   quiet: Bool = false
   replace: Str? = None
+  search_zip: Bool = false
   size_limit: Int = -1
   sort: Str = NO_SORT
   reverse: Bool = false
@@ -113,9 +128,9 @@ struct Args:
   vimgrep: Bool = false
   with_filename: Bool? = None
 
-  # Later flags for what to print replace earlier ones, but not `--files` and `--type-list`.
+  # The last one counts, but nothing replaces the help and the version.
   fn set_mode(self: inout Self, m: Int):
-    if m >= LIST_FILES or self.mode < LIST_FILES:
+    if m >= HELP or self.mode < HELP:
       self.mode = m
 
 # Short flags and their long names
@@ -253,6 +268,9 @@ fn set(a: inout Args, flag: Str, name: Str, v: Str) -> () | Wrong:
       a.around = number(flag, v)?
     "passthru" | "passthrough":
       a.all_lines = true
+      a.after = 0
+      a.before = 0
+      a.around = -1
     "binary":
       a.binary = true
       a.as_text = false
@@ -301,9 +319,11 @@ fn set(a: inout Args, flag: Str, name: Str, v: Str) -> () | Wrong:
     "files-with-matches" -> a.set_mode!(FILES_WITH)
     "files-without-match" -> a.set_mode!(FILES_WITHOUT)
     "json" -> a.set_mode!(JSON)
-    "no-json" -> a.set_mode!(STANDARD)
+    "no-json":
+      if a.mode == JSON:
+        a.mode = STANDARD
     "type-list" -> a.set_mode!(LIST_TYPES)
-    "help" -> a.set_mode!(HELP)
+    "help" -> a.set_mode!(if flag == "-h" then HELP else LONG_HELP)
     "version" -> a.set_mode!(VERSION)
     "crlf":
       a.crlf = true
@@ -313,7 +333,7 @@ fn set(a: inout Args, flag: Str, name: Str, v: Str) -> () | Wrong:
     "null-data":
       a.null_data = true
       a.crlf = false
-    "debug" | "trace" | "no-pcre2" | "no-auto-hybrid-regex" | "no-search-zip" | "no-pre" | "auto-hybrid-regex" -> ()
+    "debug" | "trace" -> ()
     "mmap":
       a.mmap = ALWAYS
     "no-mmap":
@@ -330,11 +350,14 @@ fn set(a: inout Args, flag: Str, name: Str, v: Str) -> () | Wrong:
       a.encoding = "auto"
     "engine":
       return Wrong(msg: "error parsing flag {flag}: unrecognized regex engine '{v}'") if v != "default" and v != "pcre2" and v != "auto"
-      return no_pcre2() if v == "pcre2"
+      a.engine = if v == "pcre2" then PCRE2 else if v == "auto" then BOTH else OWN
     "pcre2":
-      return no_pcre2()
-    "pcre2-version":
-      return Wrong(msg: "PCRE2 is not available in wgrep.")
+      a.engine = PCRE2
+    "auto-hybrid-regex":
+      a.engine = BOTH
+    "no-pcre2" | "no-auto-hybrid-regex":
+      a.engine = OWN
+    "pcre2-version" -> a.set_mode!(PCRE2_VERSION)
     "field-context-separator":
       a.field_context = unescape(v)
     "field-match-separator":
@@ -528,15 +551,26 @@ fn set(a: inout Args, flag: Str, name: Str, v: Str) -> () | Wrong:
       a.with_filename = true
     "no-filename":
       a.with_filename = false
-    "search-zip" | "pre" | "pre-glob" | "hostname-bin":
-      return Wrong(msg: "flag {flag} is not supported: wgrep starts no other programs")
+    "search-zip":
+      a.search_zip = true
+      a.pre = ""
+    "no-search-zip":
+      a.search_zip = false
+    "pre":
+      a.pre = v
+      a.search_zip = a.search_zip and v == ""
+    "no-pre":
+      a.pre = ""
+    "pre-glob" -> a.pre_globs.push!(v)
+    "hostname-bin":
+      a.hostname_bin = v
     "generate":
-      return Wrong(msg: "flag {flag} is not supported")
+      return Wrong(msg: "error parsing flag {flag}: choice '{v}' is unrecognized") if not generate.KINDS.contains(v)
+      a.generate = v
+      a.set_mode!(GENERATE)
     _:
       return Wrong(msg: "unrecognized flag {flag}")
   ()
-fn no_pcre2() -> Wrong:
-  Wrong(msg: "PCRE2 is not available in wgrep")
 
 test "flags":
   let a = parse(["-in", "-A2", "-C", "1", "--color=always", "foo", "--", "-x"])?
@@ -547,5 +581,6 @@ test "flags":
   assert parse(["--nope"]) is Wrong
   assert parse(["-uu"])?.hidden
   assert parse(["--max-filesize", "2K"])?.max_filesize == 2048
-  assert parse(["--files", "-c"])?.mode == LIST_FILES
+  assert parse(["--files", "-c"])?.mode == COUNT
+  assert parse(["-V", "--files"])?.mode == VERSION
   assert unescape("a\\t\\x41\\q") == "a\tA\\q"

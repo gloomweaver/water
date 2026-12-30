@@ -1,78 +1,273 @@
-# Texts that are not UTF-8. The tables come from the codecs of Python 3: a line has how many bytes a character needs at most, the names, and then what the
-# bytes from 128 on stand for, or for two bytes those from 0x81 followed by those from 0x40. `\x01` and a character are a gap.
+# Texts that are not UTF-8, as https://encoding.spec.whatwg.org says. `encodings.txt` begins with the names of the encodings, the ones that `decoded` takes
+# first. Then come the tables, each behind `=` and a name: what the codes stand for, one after the other. `\x01` and a character are a gap.
 import std.embed
 
-const TABLES = embed("src/encodings.txt")
-
-fn line_of(name: Str) -> Str?:
-  for line in TABLES.split("\n"):
-    let eq = line.find(" = ") else:
-      continue
-    return line if (line[1..eq] + " ").contains(" {name} ")
-  None
+# Each place that names a constant gets a copy of it, so there is only this one.
+fn tables() -> Str:
+  embed("src/encodings.txt")
 
 # The name that `decoded` knows it by
 fn known(name: Str) -> Str?:
   let n = name.trim().lower()
-  match n:
-    "auto" | "none" -> n
-    "utf-8" | "utf8" | "unicode-1-1-utf-8" -> "utf-8"
-    "utf-16" | "utf-16le" | "ucs-2" | "unicode" | "csunicode" -> "utf-16le"
-    "utf-16be" -> "utf-16be"
-    _:
-      return None if n == "" or n == "=" or n.contains(" ")
-      let line = line_of(n) else:
-        return None
-      line.split(" ")[1]
+  return n if n == "auto" or n == "none"
+  return None if n == "" or n.contains(" ") or n.contains("\n")
+  let all = tables()
+  let names = all[0..all.find("\n=") ?? 0]
+  let at = names.find(" {n} ") else:
+    return None
+  for line in names.split("\n"):
+    return line.split(" ")[1] if line.contains(" {n} ")
+  None
+
+# What the codes of an encoding stand for, or -1
+fn table(name: Str) -> [Int]:
+  var out: [Int] = []
+  let all = tables()
+  let from = all.find("\n={name} ") else:
+    return out
+  var i = from + name.len() + 3
+  while i < all.len() and all[i] != 10:
+    let c = Int(all[i])
+    if c == 1:
+      for _ in 0..Int(all[i + 1]) - 32:
+        out.push!(-1)
+      i += 2
+      continue
+    let n = if c < 0x80 then 1 else if c < 0xe0 then 2 else if c < 0xf0 then 3 else 4
+    var x = if n == 1 then c else c & 0x7f >> n
+    for k in 1..n:
+      x = x << 6 | Int(all[i + k]) & 63
+    out.push!(x)
+    i += n
+  out
 
 const UTF8_MARK = [U8(0xef), U8(0xbb), U8(0xbf)].text()
 const LITTLE = [U8(0xff), U8(0xfe)].text()
 const BIG = [U8(0xfe), U8(0xff)].text()
+const BAD = 0xfffd
 
 fn is_coded(encoding: Str, s: Str) -> Bool:
-  encoding != "none" and (s.starts_with(UTF8_MARK) or s.starts_with(LITTLE) or s.starts_with(BIG) or encoding != "auto" and encoding != "utf-8")
+  encoding != "none" and (s.starts_with(UTF8_MARK) or s.starts_with(LITTLE) or s.starts_with(BIG) or encoding != "auto")
 # As UTF-8. A mark at the start of the text says more than the flag.
 fn decoded(encoding: Str, s: Str) -> Str:
-  return s[3..s.len()] if s.starts_with(UTF8_MARK)
+  if s.starts_with(UTF8_MARK):
+    return if encoding == "auto" then s[3..s.len()] else from_utf8(s[3..s.len()])
   return from_utf16(s, 2, 0) if s.starts_with(LITTLE)
   return from_utf16(s, 2, 1) if s.starts_with(BIG)
   match encoding:
+    "utf-8" -> from_utf8(s)
     "utf-16le" -> from_utf16(s, 0, 0)
     "utf-16be" -> from_utf16(s, 0, 1)
-    _ -> by_table(s, encoding)
+    "gbk" | "gb18030" -> from_gb18030(s)
+    "big5" | "euc-kr" | "shift_jis" -> from_pairs(s, encoding)
+    "euc-jp" -> from_euc_jp(s)
+    "iso-2022-jp" -> from_iso_2022_jp(s)
+    _ -> from_bytes(s, encoding)
 
-fn by_table(s: Str, name: Str) -> Str:
-  let line = line_of(name) ?? "1  = "
-  let packed = line[(line.find(" = ") ?? 0) + 3..line.len()]
-  var table: [Int] = []
-  var i = 0
-  while i < packed.len():
-    let c = Int(packed[i])
-    if c == 1:
-      for _ in 0..Int(packed[i + 1]) - 32:
-        table.push!(-1)
-      i += 2
-      continue
-    let n = if c < 0xe0 then 2 else 3
-    table.push!(if n == 2 then (c & 31) << 6 | Int(packed[i + 1]) & 63 else (c & 15) << 12 | (Int(packed[i + 1]) & 63) << 6 | Int(packed[i + 2]) & 63)
-    i += n
-  let two = line.starts_with("2")
-  let kana = name == "shift_jis"
+fn from_bytes(s: Str, name: Str) -> Str:
+  let codes = table(name)
   var out: [U8] = []
-  i = 0
+  for i in 0..s.len():
+    let c = Int(s[i])
+    put(&out, if c < 128 then c else if name == "x-user-defined" then 0xf700 + c else at(codes, c - 128))
+  out.text()
+fn at(codes: [Int], k: Int) -> Int:
+  if k >= 0 and k < codes.len() and codes[k] >= 0 then codes[k] else BAD
+
+# What is wrong becomes U+FFFD, one for the longest start of a character.
+fn from_utf8(s: Str) -> Str:
+  var out: [U8] = []
+  var i = 0
   while i < s.len():
     let c = Int(s[i])
-    i += 1
-    if c < 128:
-      out.push!(U8(c))
-    else if kana and c > 0xa0 and c < 0xe0:
-      put(&out, 0xff61 + c - 0xa1)
+    let n = if c < 0x80 then 1 else if c >= 0xc2 and c < 0xe0 then 2 else if c >= 0xe0 and c < 0xf0 then 3 else if c >= 0xf0 and c < 0xf5 then 4 else 0
+    var k = 1
+    while k < n and i + k < s.len():
+      let x = Int(s[i + k])
+      let least = if k > 1 then 0x80 else if c == 0xe0 then 0xa0 else if c == 0xf0 then 0x90 else 0x80
+      let most = if k > 1 then 0xbf else if c == 0xed then 0x9f else if c == 0xf4 then 0x8f else 0xbf
+      break if x < least or x > most
+      k += 1
+    if k == n:
+      for j in i..i + n:
+        out.push!(s[j])
     else:
-      let k = if not two then c - 128 else if i < s.len() and c > 0x80 and s[i] >= U8(0x40) then (c - 0x81) * 191 + Int(s[i]) - 0x40 else -1
-      let to = if k >= 0 and k < table.len() then table[k] else -1
-      put(&out, if to < 0 then 0xfffd else to)
-      i += Int(two and to >= 0)
+      put(&out, BAD)
+    i += k
   out.text()
+
+# One or two bytes for each character. If the second one makes no sense, it only counts for itself if it is ASCII.
+fn from_pairs(s: Str, name: Str) -> Str:
+  let sjis = name == "shift_jis"
+  let codes = table(if sjis then "jis0208" else name)
+  var out: [U8] = []
+  var i = 0
+  while i < s.len():
+    let a = Int(s[i])
+    i += 1
+    if a < 0x80 or sjis and a == 0x80:
+      put(&out, a)
+      continue
+    if sjis and a > 0xa0 and a < 0xe0:
+      put(&out, 0xff61 + a - 0xa1)
+      continue
+    if a == 0x80 or a == 0xff or sjis and (a == 0xa0 or a > 0xfc) or i >= s.len():
+      put(&out, BAD)
+      continue
+    let b = Int(s[i])
+    var k = -1
+    match name:
+      "big5":
+        if b >= 0x40 and b < 0x7f or b > 0xa0 and b < 0xff:
+          k = (a - 0x81) * 157 + b - (if b < 0x7f then 0x40 else 0x62)
+      "euc-kr":
+        if b > 0x40 and b < 0xff:
+          k = (a - 0x81) * 190 + b - 0x41
+      _:
+        if b >= 0x40 and b < 0xfd and b != 0x7f:
+          k = (a - (if a < 0xa0 then 0x81 else 0xc1)) * 188 + b - (if b < 0x7f then 0x40 else 0x41)
+    # Four codes of Big5 are two characters.
+    if name == "big5" and (k == 1133 or k == 1135 or k == 1164 or k == 1166):
+      put(&out, if k < 1164 then 0xca else 0xea)
+      put(&out, if k == 1133 or k == 1164 then 0x304 else 0x30c)
+      i += 1
+      continue
+    let c = if sjis and k >= 8836 and k <= 10715 then 0xe000 + k - 8836 else at(codes, k)
+    put(&out, c)
+    i += Int(c != BAD or b >= 0x80)
+  out.text()
+
+fn from_euc_jp(s: Str) -> Str:
+  let first = table("jis0208")
+  let second = table("jis0212")
+  var out: [U8] = []
+  var i = 0
+  while i < s.len():
+    let a = Int(s[i])
+    i += 1
+    if a < 0x80:
+      put(&out, a)
+      continue
+    if a != 0x8e and a != 0x8f and (a < 0xa1 or a > 0xfe) or i >= s.len():
+      put(&out, BAD)
+      continue
+    var b = Int(s[i])
+    var c = BAD
+    if a == 0x8e:
+      if b > 0xa0 and b < 0xe0:
+        c = 0xff61 + b - 0xa1
+    else if a == 0x8f:
+      if b > 0xa0 and b < 0xff:
+        i += 1
+        if i >= s.len():
+          put(&out, BAD)
+          break
+        let row = b
+        b = Int(s[i])
+        if b > 0xa0 and b < 0xff:
+          c = at(second, (row - 0xa1) * 94 + b - 0xa1)
+    else if b > 0xa0 and b < 0xff:
+      c = at(first, (a - 0xa1) * 94 + b - 0xa1)
+    put(&out, c)
+    i += Int(c != BAD or b >= 0x80)
+  out.text()
+
+# With characters of four bytes for all that the table does not have
+fn from_gb18030(s: Str) -> Str:
+  let codes = table("gb18030")
+  var others: [Int] = []
+  var out: [U8] = []
+  var i = 0
+  while i < s.len():
+    let a = Int(s[i])
+    i += 1
+    if a < 0x80 or a == 0x80:
+      put(&out, if a == 0x80 then 0x20ac else a)
+      continue
+    if a == 0xff or i >= s.len():
+      put(&out, BAD)
+      continue
+    let b = Int(s[i])
+    if b >= 0x30 and b < 0x3a:
+      if i + 1 >= s.len() or s[i + 1] > 0x80 and s[i + 1] < 0xff and i + 2 >= s.len():
+        put(&out, BAD)
+        break
+      let c = Int(s[i + 1])
+      let d = if c > 0x80 and c < 0xff then Int(s[i + 2]) else 0
+      if others.is_empty():
+        others = without(codes)
+      let k = (a - 0x81) * 12600 + (b - 0x30) * 1260 + (c - 0x81) * 10 + d - 0x30
+      let x = if d < 0x30 or d > 0x39 then BAD else if k >= 189000 and k < 1237576 then k - 189000 + 0x10000 else if k == 7457 then 0xe7c7 else at(others, k)
+      put(&out, x)
+      i += if d < 0x30 or d > 0x39 then 0 else 3
+      continue
+    let c = if b >= 0x40 and b < 0xff and b != 0x7f then at(codes, (a - 0x81) * 190 + b - (if b < 0x7f then 0x40 else 0x41)) else BAD
+    put(&out, c)
+    i += Int(c != BAD or b >= 0x80)
+  out.text()
+# The characters below U+10000 that are not in `codes`, in their order. Those that GB18030 moved into two bytes later, such as U+FE10, have their old place
+# here as well, and what was there before them for private use has none. The place of U+1E3F is that of U+E7C7 now, see above.
+const MOVED = [0xe5e5, 0xe7c7, 0xe81e, 0xe826, 0xe82b, 0xe82c, 0xe832, 0xe843, 0xe854, 0xe864]
+fn without(codes: [Int]) -> [Int]:
+  var has: [Bool] = []
+  for c in 0..0x10000:
+    has.push!(c >= 0xd800 and c < 0xe000 or c >= 0xe78d and c <= 0xe796)
+  for c in codes:
+    if c >= 0 and c != 0x1e3f and (c < 0x9fb4 or c > 0x9fbb) and (c < 0xfe10 or c > 0xfe19):
+      has[c] = true
+  for c in MOVED:
+    has[c] = true
+  var out: [Int] = []
+  for c in 0x80..0x10000:
+    if not has[c]:
+      out.push!(c)
+  out
+
+const ASCII = 0
+const ROMAN = 1
+const KANA = 2
+const KANJI = 3
+
+# `ESC` and two or three characters say what the bytes after it mean.
+fn from_iso_2022_jp(s: Str) -> Str:
+  let codes = table("jis0208")
+  var out: [U8] = []
+  var mode = ASCII
+  var fresh = false  # whether the last thing was a change of the mode. Two in a row are a mistake.
+  var i = 0
+  while i < s.len():
+    let a = Int(s[i])
+    if a == 0x1b:
+      let next = match s[min(i + 1, s.len())..min(i + 3, s.len())]:
+        "(B" -> ASCII
+        "(J" -> ROMAN
+        "(I" -> KANA
+        "$@" | "$B" -> KANJI
+        _ -> -1
+      if next < 0 or fresh:
+        put(&out, BAD)
+      fresh = next >= 0
+      if next >= 0:
+        mode = next
+      i += if next >= 0 then 3 else 1
+      continue
+    fresh = false
+    i += 1
+    if mode == KANJI and a > 0x20 and a < 0x7f:
+      if i >= s.len() or s[i] == 0x1b:
+        put(&out, BAD)
+        continue
+      let b = Int(s[i])
+      i += 1
+      put(&out, if b > 0x20 and b < 0x7f then at(codes, (a - 0x21) * 94 + b - 0x21) else BAD)
+    else if mode == KANA and a > 0x20 and a < 0x60:
+      put(&out, 0xff61 + a - 0x21)
+    else if mode < KANA and a < 0x80 and a != 0x0e and a != 0x0f:
+      put(&out, if mode == ROMAN and a == 0x5c then 0xa5 else if mode == ROMAN and a == 0x7e then 0x203e else a)
+    else:
+      put(&out, BAD)
+  out.text()
+
 fn from_utf16(s: Str, from: Int, high: Int) -> Str:
   var out: [U8] = []
   var i = from
@@ -111,4 +306,16 @@ test "tables":
   assert decoded(known("SJIS") ?? "", [U8(0x93), U8(0xfa), U8(0xb1)].text()) == "日ｱ"
   assert decoded(known("latin1") ?? "", [U8(0x80), U8(0xe9)].text()) == "€é"
   assert known("x") is None
+  assert known("hz-gb-2312") is None
+
+fn text_of(name: Str, xs: [Int]) -> Str:
+  decoded(known(name) ?? "", xs.map(x => U8(x)).text())
+test "several bytes":
+  assert text_of("big5", [0x88, 0x62, 0xa4, 0x40]) == "\u{ca}\u{304}一"
+  assert text_of("euc-kr", [0xb0, 0xa1, 0xb0, 33]) == "가\u{fffd}!"
+  assert text_of("euc-jp", [0xc6, 0xfc, 0x8e, 0xb1, 0x8f, 0xb0, 0xa1]) == "日ｱ丂"
+  assert text_of("gb18030", [0xd2, 0xbb, 0x81, 0x30, 0x81, 0x30, 0x94, 0x39, 0xda, 0x33, 0x80]) == "一\u{80}💩€"
+  assert text_of("iso-2022-jp", [0x1b, 0x24, 0x42, 0x46, 0x7c, 0x1b, 0x28, 0x42, 97]) == "日a"
+  assert text_of("utf-8", [97, 0xe2, 0x82, 33, 0xff, 0xc3, 0xa9]) == "a\u{fffd}!\u{fffd}é"
+  assert text_of("x-user-defined", [0x80]) == "\u{f780}"
   assert decoded("auto", [U8(0xff), U8(0xfe), U8(97), U8(0), U8(0x3d), U8(0xd8), U8(0), U8(0xde)].text()) == "a😀"

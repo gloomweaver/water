@@ -1,0 +1,194 @@
+# The help, the manual page, and the completions of shells. All of them are made of `docs/flags.txt`, which has for each flag a line with its names and
+# so on, a line that says what it does, and its part of the manual page.
+import std.embed
+
+const NAME = "wgrep"
+const VERSION = "0.1"
+const KINDS = ["man", "complete-bash", "complete-zsh", "complete-fish", "complete-powershell"]
+const PARTS = ["input", "search", "filter", "output", "output-modes", "logging", "other-behaviors"]
+
+struct Flag:
+  name: Str
+  short: Str
+  negated: Str
+  value: Str  # what its value is called, if it has one
+  part: Str
+  switch: Bool
+  takes: Str  # the kind of the value
+  choices: Str
+  brief: Str
+  text: Str
+
+  fn negated_name(self) -> Str:
+    if self.negated == "" then "" else "--{self.negated}"
+  # All that it is called, the long name first
+  fn names(self) -> [Str]:
+    ["--{self.name}", if self.short == "" then "" else "-{self.short}", self.negated_name()].filter(n => n != "")
+
+fn flags() -> [Flag]:
+  let all = embed("src/docs/flags.txt")
+  var out: [Flag] = []
+  for block in all[2..all.len() - 1].split("\n= "):
+    let a = block.find("\n") ?? 0
+    let b = a + 1 + (block[a + 1..block.len()].find("\n") ?? 0)
+    let f = block[0..a].split("|")
+    out.push!(Flag(name: f[0], short: f[1], negated: f[2], value: f[3], part: f[4], switch: f[5] == "switch", takes: f[6], choices: f[7], brief: block[a + 1..b], text: block[b + 1..block.len()]))
+  out
+
+# `template` with the flags of each part in their places
+fn filled(template: Str, all: [Flag], between: Str, show: fn(Flag) -> Str) -> Str:
+  var out = template.replace("!!VERSION!!", VERSION)
+  for p in PARTS:
+    out = out.replace("!!{p}!!", all.filter(f => f.part == p).map(show).join(between))
+  out
+
+fn made(kind: Str) -> Str:
+  match kind:
+    "man" -> man()
+    "complete-bash" -> bash()
+    "complete-zsh" -> embed("src/docs/complete.zsh").replace("!ENCODINGS!", embed("src/docs/encodings.sh").trim())
+    "complete-fish" -> fish()
+    _ -> powershell()
+
+# ---- `-h` and `--help`
+
+fn short_help() -> Str:
+  let all = flags()
+  let width = all.fold(0, (n, f) => max(n, left(f).len())) + 2
+  filled(embed("src/docs/short.txt"), all, "\n", f => "  " + left(f) + " ".repeat(width - left(f).len()) + f.brief)
+fn left(f: Flag) -> Str:
+  let value = f.value.replace("SEPARATOR", "SEP").replace("REPLACEMENT", "TEXT").replace("NUM+SUFFIX?", "NUM")
+  (if f.short == "" then "" else "-{f.short}, ") + "--{f.name}" + (if value == "" then "" else "={value}")
+
+fn long_help() -> Str:
+  let all = flags()
+  filled(embed("src/docs/long.txt"), all, "\n\n", f => long_flag(all, f))
+fn long_flag(all: [Flag], f: Flag) -> Str:
+  var out = "    "
+  if f.short != "":
+    out += "-{f.short}" + (if f.value == "" then "" else " {f.value}") + ", "
+  out += "--{f.name}" + (if f.value == "" then "" else "={f.value}") + "\n"
+  var text = plain(linked(f.text, all, false))
+  if f.negated != "" and f.switch:
+    text += "\n\nThis flag can be disabled with --{f.negated}."
+  out + text.split("\n\n").map(p => paragraph(p)).join("\n\n")
+fn paragraph(p: Str) -> Str:
+  let lines = p.lines()
+  return lines.map(l => " ".repeat(8) + l).join("\n") if lines.all(l => l.starts_with("    "))
+  var out = ""
+  var line = ""
+  for w in lines.join(" ").split(" "):
+    if line != "" and width(line) + 1 + width(w) > 71:
+      out += " ".repeat(8) + line + "\n"
+      line = w
+    else:
+      line += (if line == "" then "" else " ") + w
+  out + " ".repeat(8) + line
+
+# How many characters it has
+fn width(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    n += Int(s[i] & 0xc0 != 0x80)
+  n
+
+# Without the marks of a manual page
+fn plain(text: Str) -> Str:
+  var out: [Str] = []
+  for line in text.split("\n"):
+    if line.starts_with(".IP "):
+      out.push!(line.split(" ")[1].replace("\\(bu", "•").replace("\\fB", "").replace("\\fP", ":"))
+    else if line.starts_with(".IB ") or line.starts_with(".BI "):
+      out.push!(line[4..line.len()].replace(" ", ""))
+    else if line.starts_with(".sp") or line.starts_with(".PP") or line.starts_with(".TP"):
+      if out.len() == 0 or out[out.len() - 1] != "":
+        out.push!("")
+    else if line.starts_with("\\fB") and line.ends_with("\\fP"):
+      out.push!(line.replace("\\fB", "").replace("\\fP", "") + ":")
+    else if not line.starts_with("."):
+      out.push!(line)
+  out.join("\n").replace("\\fB", "").replace("\\fI", "").replace("\\fP", "").replace("\\-", "-").replace("\\\\", "\\")
+
+# `\flag{name}` and `\flag-negate{name}` as the names of that flag
+fn linked(text: Str, all: [Flag], roff: Bool) -> Str:
+  var out = ""
+  let parts = text.split("\\flag")
+  for i in 0..parts.len():
+    let p = parts[i]
+    if i == 0:
+      out += p
+      continue
+    let from = p.find("{{") ?? 0
+    let to = p.find("}}") ?? 0
+    let name = p[from + 1..to]
+    for f in all:
+      if f.name == name:
+        let shown = if from > 0 then f.negated_name() else (if f.short == "" then "" else "-{f.short}/") + "--{name}"
+        # Only the names of other flags have their dashes marked everywhere.
+        out += if not roff then shown else if from > 0 then "\\fB\\-\\-{f.negated}\\fP" else "\\fB{dashes(shown)}\\fP"
+    out += p[to + 1..p.len()]
+  out
+fn dashes(s: Str) -> Str:
+  s.replace("-", "\\-")
+
+# ---- the manual page
+
+fn man() -> Str:
+  let all = flags()
+  filled(embed("src/docs/man.txt"), all, ".sp\n", f => man_flag(all, f))
+fn man_flag(all: [Flag], f: Flag) -> Str:
+  var out = ""
+  if f.short != "":
+    out += "\\fB\\-{f.short}\\fP" + (if f.value == "" then "" else " \\fI{f.value}\\fP") + ", "
+  out += "\\fB\\-\\-{dashes(f.name)}\\fP" + (if f.value == "" then "" else "=\\fI{f.value}\\fP") + "\n.RS 4\n"
+  out += linked(f.text, all, true) + "\n"
+  if f.negated != "" and f.switch:
+    out += ".sp\nThis flag can be disabled with \\fB\\-\\-{f.negated}\\fP.\n"
+  out + ".RE\n"
+
+# ---- completions
+
+fn bash() -> Str:
+  var names = ""
+  var cases = ""
+  for f in flags():
+    # Here the short name is in the middle, as it is in the cases.
+    for n in f.names():
+      names += n + " "
+      let words = if f.choices == "" then "-f" else "-W \"{f.choices}\" --"
+      cases += "\n        {n})\n          COMPREPLY=($(compgen {words} \"${{cur}}\"))\n          return 0\n          ;;"
+  embed("src/docs/complete.bash").replace("!OPTS!", names + "<PATTERN> <PATH>...").replace("!CASES!", cases)
+
+fn fish() -> Str:
+  var out = embed("src/docs/prelude.fish") + "\n"
+  for f in flags():
+    let brief = f.brief.replace("'", "\\'")
+    let short = if f.short == "" then "" else "-s {f.short}"
+    out += "complete -c {NAME} {short} -l {f.name} -d '{brief}'"
+    out += match f.takes:
+      "filename" -> " -r -F"
+      "executable" -> " -r -f -a '(__fish_complete_command)'"
+      "filetype" -> " -r -f -a '({NAME} --type-list | string replace : \\t)'"
+      "encoding" -> " -r -f -a '" + embed("src/docs/encodings.sh") + "'"
+      _ -> if f.choices != "" then " -r -f -a '{f.choices}'" else if f.switch then "" else " -r -f"
+    out += "\n"
+    if f.negated != "":
+      out += "complete -c {NAME} -l {f.negated} -n '__{NAME}_contains_opt {f.name} {f.short}' -d '{brief}'\n"
+  out
+
+fn powershell() -> Str:
+  var lines: [Str] = []
+  for f in flags():
+    for n in f.names():
+      let name = if n.starts_with("--") then n[2..n.len()] else n[1..n.len()]
+      lines.push!("      [CompletionResult]::new('{n}', '{name}', [CompletionResultType]::ParameterName, '{f.brief.replace("'", "''")}')")
+  embed("src/docs/complete.ps1").replace("!FLAGS!", lines.join("\n"))
+
+test "generate":
+  let all = flags()
+  assert all.len() == 104
+  assert all.all(f => f.name != "" and f.brief != "")
+  for kind in KINDS:
+    let text = made(kind)
+    assert text.contains("search-zip") and text.contains("wgrep") and not text.contains("!ENCODINGS!")
+  assert long_help().contains("--search-zip") and short_help().len() < long_help().len()

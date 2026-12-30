@@ -1,6 +1,9 @@
 # From the command line, the environment and what the program is connected to: the plan for the search.
 import args
+import pcre
 import plan
+import programs
+import walk
 
 const NEEDS_PATTERN = "wgrep requires at least one pattern to execute a search"
 
@@ -9,7 +12,7 @@ fn read_args(io: cap Stdio, fs: cap Fs, env: cap Env) -> args.Args | args.Wrong:
   let given = env.args()
   let a = args.parse(given)?
   let file = env.get("RIPGREP_CONFIG_PATH").value_or("")
-  return a if a.no_config or file == "" or a.mode == args.HELP or a.mode == args.VERSION
+  return a if a.no_config or file == "" or a.mode >= args.HELP
   let text = fs.read(file) else(e):
     if not a.no_messages:
       io.eprint("wgrep: failed to read the file specified in RIPGREP_CONFIG_PATH: {e.msg}")
@@ -19,7 +22,7 @@ fn read_args(io: cap Stdio, fs: cap Fs, env: cap Env) -> args.Args | args.Wrong:
     all.push!(g)
   args.parse(all)
 
-fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env) -> plan.Plan | args.Wrong:
+fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env, proc: cap Proc, c: cap pcre.Pcre) -> plan.Plan | args.Wrong:
   var a = a_
   if a.mode == args.COUNT_MATCHES and a.invert:
     a.mode = args.COUNT
@@ -56,7 +59,7 @@ fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env) -> plan.Plan |
   let made = plan.pattern(a, patterns)?
   let out = io.stream(1)
   let input = io.stream(0)
-  var p = plan.Plan(a: a, mode: a.mode, re: made.re, multi: made.multi, paths: a.rest)
+  var p = plan.Plan(a: a, mode: a.mode, re: made.re, multi: made.multi, paths: a.rest, cwd: fs.real_path(".").value_or("/"), pre_globs: walk.chosen(a.pre_globs, false)?)
   if p.paths.is_empty():
     p.bare = true
     p.paths = [if (input.is_file or input.is_pipe) and not used_input and searches then "-" else "./"]
@@ -72,19 +75,20 @@ fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env) -> plan.Plan |
   plan.set_colors(&p, a.colors)?
   let link = plan.link(a.hyperlink)?
   if link != "" and p.color:
-    p.link = link.replace("{{host}}", host(fs, env)).replace("{{wslprefix}}", "")
+    p.link = link.replace("{{host}}", if link.contains("{{host}}") then host(a.hostname_bin, fs, env, proc) else "").replace("{{wslprefix}}", "")
     p.link_line = link.contains("{{line}}")
   if a.mode == args.STANDARD:
     p.between = if p.heading then "" else if p.before > 0 or p.after > 0 then a.separator else None
   p.term = if a.null_data then 0 else 10
   p.eol = if a.null_data then "\0" else if a.crlf then "\r\n" else "\n"
-  p.slow = a.all_lines or a.null_data
+  p.slow = made.re.pcre is pcre.Pattern or a.all_lines or a.null_data
   p.spans = p.match_color != "" or p.column or a.only_matching or a.vimgrep or a.replace is Str or p.stats() or a.mode == args.COUNT_MATCHES or p.multi and a.mode == args.COUNT
   p.simple = not (p.spans or p.multi or p.color or a.null or a.byte_offset or a.trim or a.max_columns > 0)
   p.map = not env.platform().starts_with("macos") and (a.mmap == args.ALWAYS or a.mmap == args.AUTO and p.paths.len() <= 10 and p.paths.all(f => f != "-"))
   if a.mmap == args.AUTO and p.map:
     for f in p.paths:
       p.map = p.map and is_file(f, fs)
+  p.map = p.map and p.paths.all(f => programs.command(p, f).is_empty())
   p.mapped = p.multi or p.map
   p.tally = a.mode == args.COUNT and not (p.multi or p.stats() or a.quiet or a.invert or a.stop_on_nonmatch or p.before + p.after > 0 or a.max_count >= 0)
   p.possible = not searches or a.max_count != 0 and (patterns.len() > 0 or a.invert)
@@ -99,7 +103,10 @@ fn is_file(path: Str, fs: cap Fs) -> Bool:
   match fs.info(path):
     i: FileInfo -> i.is_file
     FsError -> false
-fn host(fs: cap Fs, env: cap Env) -> Str:
+fn host(program: Str, fs: cap Fs, env: cap Env, proc: cap Proc) -> Str:
+  if program != "":
+    let said = proc.capture([program], "")
+    return said.out.trim() if said is Output and said.code == 0 and said.out.trim() != ""
   let name = fs.read("/proc/sys/kernel/hostname").value_or("").trim()
   if name != "" then name else env.get("HOSTNAME").value_or("")
 

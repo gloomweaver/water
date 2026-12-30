@@ -9,6 +9,7 @@ import std.bytes
 import std.regex_engine as engine
 import std.regex_needle as needle
 import std.regex_syntax as syntax
+import pcre
 
 # With more needles than this, one look at each byte is quicker.
 const MANY = 12
@@ -29,6 +30,12 @@ struct Work:
   next: [Int] = []  # where each needle is next in the text that `line` goes through. Empty for a new text.
   dfa: engine.Dfa
   matcher: engine.Matcher
+  # For PCRE2: the text at hand from `base` on, where C finds it, and what went wrong
+  given: [U8] = []
+  base: Int = 0
+  place: CPtr = CPtr.null()
+  room: pcre.Room = pcre.Room()
+  failed: Str = ""
 
 struct Regex:
   nfa: engine.Nfa
@@ -40,6 +47,7 @@ struct Regex:
   whole: Bool = false  # there is one needle, which must be a word of its own
   unicode: Bool = false  # and words can have other letters than those of ASCII
   tree: syntax.Node
+  pcre: pcre.Pattern? = None  # Then PCRE2 does all of the work, and the rest means nothing.
 
   fn from_tree(tree: syntax.Node, names: [Str], size: Int) -> Regex | engine.TooBig:
     let n = engine.build(tree, names.len(), size)?
@@ -53,8 +61,24 @@ struct Regex:
     let edges = last > 1 and k[0].kind == syntax.LOOK and k[last].kind == syntax.LOOK and (unicode or k[0].n == syntax.WORD_START_HALF) and k[last].n == k[0].n + 1
     let whole = edges and found.len() == 1 and names.len() == 1 and needle.fixed(syntax.all_of(k[1..last])) == r[0]
     Regex(nfa: n, names: names, needle: found, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
-  fn work(self) -> Work:
-    Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa))
+  fn work(self, c: cap pcre.Pcre) -> Work:
+    let p = self.pcre
+    Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa), room: if p is pcre.Pattern then c.work(p) else pcre.Room())
+
+  # Has to be called for each new text. Nobody will ask for what is before `from`.
+  fn begin(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre):
+    w.next.clear!()
+    if self.pcre is pcre.Pattern:
+      fill(&w.given, text[from..text.len()])
+      w.base = from
+      w.place = c.place(w.given)
+  # Searches from `at` on in what is between `from` and `to`. All of the results count from the start of the text.
+  fn ask(self, w: inout Work, p: pcre.Pattern, from: Int, to: Int, at: Int, n: Int, c: cap pcre.Pcre) -> [Int]:
+    return [] if w.failed != ""
+    let found = c.find(p, w.room, w.place.add(from - w.base), to - from, at - from, n) else(e):
+      w.failed = e.msg
+      return []
+    found.map(i => if i < 0 then i else i + from)
 
   # The first line from `from` on, which is the start of a line, that has a match. It has no newline at its end.
   fn line(self, w: inout Work, text: Str, from: Int) -> Span?:
@@ -138,8 +162,29 @@ struct Regex:
     return e != engine.NONE if e != engine.UNSURE
     w.matcher.find!(self.nfa, text, 0, text.len(), false).len() > 0
 
+  # `matches` for the text between `from` and `to`
+  fn hit(self, w: inout Work, text: Str, from: Int, to: Int, c: cap pcre.Pcre) -> Bool:
+    let p = self.pcre
+    if p is pcre.Pattern:
+      return false if w.failed != ""
+      let found = c.has_match(p, w.room, w.place.add(from - w.base), to - from) else(e):
+        w.failed = e.msg
+        return false
+      return found
+    self.matches(&w, text[from..to])
+  # The first match in what comes after `at`, as if the text began there
+  fn after(self, w: inout Work, text: Str, at: Int, c: cap pcre.Pcre) -> [Int]:
+    let p = self.pcre
+    return self.ask(&w, p, at, text.len(), at, 1) if p is pcre.Pattern
+    let g = self.span(&w, text[at..text.len()], 0)
+    if g.is_empty() then g else [g[0] + at, g[1] + at]
+
   # Where the first match from `from` on and its groups start and end. Empty if there is none.
-  fn groups(self, w: inout Work, text: Str, from: Int) -> [Int]:
+  fn groups(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
+    let p = self.pcre
+    if p is pcre.Pattern:
+      let base = w.base
+      return self.ask(&w, p, base, text.len(), from, self.names.len())
     if self.exact:
       let i = self.needle[0].find(text, from)
       return if i < 0 then [] else [i, i + self.needle[0].bytes.len()]
@@ -155,9 +200,21 @@ struct Regex:
     w.matcher.find!(self.nfa, text, from, text.len(), false)
 
   # Only where it starts and ends
-  fn span(self, w: inout Work, text: Str, from: Int) -> [Int]:
+  fn span(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
     let g = self.groups(&w, text, from)
     if g.is_empty() then g else [g[0], g[1]]
+
+# Copies a text into a list, which only grows.
+fn fill(out: inout [U8], text: Str):
+  while out.len() < text.len():
+    out.push!(0)
+  var i = 0
+  while i + 16 <= text.len():
+    Simd.load<U8, 16>(text, at: i).store(&out, at: i)
+    i += 16
+  while i < text.len():
+    out[i] = text[i]
+    i += 1
 
 # The line with position `i`, which starts at `least` or later
 fn line_around(text: Str, i: Int, least: Int) -> Span:
@@ -202,7 +259,7 @@ fn build(pattern: Str, o: Options) -> Regex | syntax.Bad | engine.TooBig:
 fn lines(pattern: Str, text: Str) -> Str:
   let re = build(pattern, Options()) else(e):
     return "{e}"
-  var w = re.work()
+  var w = re.work(pcre.Missing())
   var out: [Str] = []
   var at = 0
   while true:

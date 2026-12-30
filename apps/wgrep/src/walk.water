@@ -47,9 +47,7 @@ struct Item:
 # ---- options
 
 fn options(a: args.Args, cwd: Str, out: Stream, fs: cap Fs, env: cap Env, io: cap Stdio) -> Options | args.Wrong:
-  var globs = glob.Rules()
-  for g in a.globs:
-    add_glob(&globs, g, a.globs_no_case)?
+  var globs = chosen(a.globs, a.globs_no_case)?
   for g in a.iglobs:
     add_glob(&globs, g, true)?
   var more: [glob.Rules] = []
@@ -59,6 +57,11 @@ fn options(a: args.Args, cwd: Str, out: Stream, fs: cap Fs, env: cap Env, io: ca
   let user = if a.no_vcs or a.no_global then glob.Rules() else read_rules(user_file(fs, env), a, true, false, fs, io)
   Options(a: a, cwd: cwd, globs: globs, types: if a.types.is_empty() then types.Types() else types.new(a.types)?, user: user, more: more, out: out)
 
+fn chosen(all: [Str], no_case: Bool) -> glob.Rules | args.Wrong:
+  var globs = glob.Rules()
+  for g in all:
+    add_glob(&globs, g, no_case)?
+  globs
 fn add_glob(rs: inout glob.Rules, g: Str, no_case: Bool) -> () | args.Wrong:
   let r = rs.add!(g, no_case, false)
   return args.Wrong(msg: "error parsing glob '{g}': {r.msg}") if r is glob.BadGlob
@@ -169,18 +172,11 @@ fn mark_of(name: Str, is_dir: Bool) -> Int:
     ".jj" -> JJ
     _ -> 0
 
-fn relative(o: Options, shown: Str) -> Str:
-  return shown[2..shown.len()] if shown.starts_with("./")
-  let n = o.cwd.len()
-  if shown.starts_with("/") and shown.starts_with(o.cwd) and shown.len() > n and shown[n] == U8(47) then shown[n + 1..shown.len()] else shown
-
 # `dir` is the folder from the root.
 fn decide(o: Options, c: Chain, dir: Str, shown: Str, name: Str, is_dir: Bool) -> Int:
   if not o.globs.all.is_empty():
-    # These are the other way round: `-g x` is about what to keep.
-    let d = o.globs.decide(relative(o, shown), name, is_dir)
-    return if d == glob.KEEP then glob.IGNORE else glob.KEEP if d != glob.NONE
-    return glob.IGNORE if o.globs.all.len() > o.globs.keeps and not is_dir
+    let d = o.globs.choose(o.cwd, shown, name, is_dir)
+    return d if d != glob.NONE
   let by_file = by_files(o, c, dir, shown, name, is_dir)
   return by_file if by_file == glob.IGNORE or is_dir or o.types.picks.is_empty()
   let by_type = o.types.decide(name)
@@ -195,12 +191,12 @@ fn by_files(o: Options, c: Chain, dir: Str, shown: Str, name: Str, is_dir: Bool)
     let d = if c.levels[u.level].above then rules.decide((dir + "/" + name)[top + 1..top + 1 + n], name, is_dir) else rules.decide(shown[shown.len() - n..shown.len()], name, is_dir)
     return d if d != glob.NONE
   if c.git and not o.user.all.is_empty():
-    let d = o.user.decide(relative(o, shown), name, is_dir)
+    let d = o.user.decide(glob.relative(o.cwd, shown), name, is_dir)
     return d if d != glob.NONE
   var i = o.more.len()
   while i > 0:
     i -= 1
-    let d = o.more[i].decide(relative(o, shown), name, is_dir)
+    let d = o.more[i].decide(glob.relative(o.cwd, shown), name, is_dir)
     return d if d != glob.NONE
   glob.NONE
 

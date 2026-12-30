@@ -2,6 +2,7 @@
 import std.bytes
 import args
 import output
+import pcre
 import plan
 import regex
 
@@ -42,7 +43,7 @@ struct Search:
     false
 
   # These four return whether to go on.
-  fn found(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, from: Int, to: Int) -> Bool:
+  fn found(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, from: Int, to: Int, c: cap pcre.Pcre) -> Bool:
     return false if self.is_binary!(&out, text, from, to)
     self.gap(p, &out, from)
     self.count_lines!(p, text, from)
@@ -72,14 +73,21 @@ struct Search:
         out.stats.lines += if p.stats() then lines_in(p, text[from..to]) else 0
         p.stats() or not p.a.quiet and (p.mode == args.COUNT or p.mode == args.COUNT_MATCHES)
 
-  fn around(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, from: Int, to: Int) -> Bool:
+  fn around(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, from: Int, to: Int, c: cap pcre.Pcre) -> Bool:
     return false if self.is_binary!(&out, text, from, to)
     self.count_lines!(p, text, from)
     self.seen = to
     self.shown = true
     return true if p.a.quiet or p.mode != args.STANDARD and p.mode != args.JSON
     if p.a.invert:
+      # Here, the line is all there is.
+      var own = replace(&w.given, [])
+      let at = w.base
+      p.re.begin(&w, text[from..to], 0)
       out.find!(p, &w, text[from..to], 0, to - from)
+      w.given = own
+      w.base = at
+      w.place = c.place(w.given)
     else:
       out.found = []
       out.put = []
@@ -96,7 +104,7 @@ struct Search:
       out.text += p.a.separator ?? ""
       out.text += p.eol
 
-  fn lines_before(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int) -> Bool:
+  fn lines_before(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int, c: cap pcre.Pcre) -> Bool:
     return true if p.before == 0 or self.seen >= to
     var from = to
     for _ in 0..p.before:
@@ -110,14 +118,14 @@ struct Search:
       return false if not self.around!(p, &w, &out, text, from, end)
       from = end
     true
-  fn lines_after(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int) -> Bool:
+  fn lines_after(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int, c: cap pcre.Pcre) -> Bool:
     return true if self.left == 0
     let full = self.full(p)
     var from = self.seen
     while from < to:
       let end = output.line_end(p, text, from)
       let left = self.left
-      if full and p.re.matches(&w, text[from..bare(p, text, from, end)]) != p.a.invert:
+      if full and p.re.hit(&w, text, from, bare(p, text, from, end)) != p.a.invert:
         self.at = end
         return false if not self.found!(p, &w, &out, text, from, end)
       else:
@@ -126,7 +134,7 @@ struct Search:
       break if self.left == 0
       from = end
     true
-  fn lines_other(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int) -> Bool:
+  fn lines_other(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int, c: cap pcre.Pcre) -> Bool:
     var from = self.seen
     while from < to:
       let end = output.line_end(p, text, from)
@@ -135,12 +143,12 @@ struct Search:
     true
 
   # Line by line
-  fn slowly(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str) -> Bool:
+  fn slowly(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, c: cap pcre.Pcre) -> Bool:
     while self.at < text.len():
       return false if self.full(p) and not p.a.all_lines and self.left == 0
       let from = self.at
       let end = output.line_end(p, text, from)
-      let hit = not self.full(p) and p.re.matches(&w, text[from..bare(p, text, from, end)])
+      let hit = not self.full(p) and p.re.hit(&w, text, from, bare(p, text, from, end))
       self.at = end
       let good = hit != p.a.invert
       if good:
@@ -157,7 +165,7 @@ struct Search:
     true
 
   # Only the number of lines, if nothing else is asked for
-  fn tally(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str):
+  fn tally(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, c: cap pcre.Pcre):
     let n = p.re.count(&w, text, self.at)
     self.at = text.len()
     self.seen = text.len()
@@ -166,7 +174,7 @@ struct Search:
     out.count += n
 
   # From one match to the next. False ends the search.
-  fn quickly(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str) -> Bool:
+  fn quickly(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, c: cap pcre.Pcre) -> Bool:
     if p.tally and (not self.quit or self.parts and self.zero < 0):
       self.tally!(p, &w, &out, text)
       return true
@@ -232,22 +240,21 @@ struct Search:
     cut
 
   # Searches whole lines. Returns whether to go on with the next ones.
-  fn step(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str) -> Bool:
-    w.next.clear!()
+  fn step(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, c: cap pcre.Pcre) -> Bool:
+    p.re.begin(&w, text, min(self.seen, self.at))
     if p.multi:
       self.over_lines!(p, &w, &out, text)
       return true
     if p.slow then self.slowly!(p, &w, &out, text) else self.quickly!(p, &w, &out, text)
 
   # Matches can go over several lines.
-  fn over_lines(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str):
+  fn over_lines(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, c: cap pcre.Pcre):
     var last: regex.Span? = None
     while self.at < text.len():
       # As in `rg`, the text begins again after each match, which `^` and `\b` can see.
-      var g: [Int] = if self.full(p) then [] else p.re.span(&w, text[self.at..text.len()], 0)
+      let g: [Int] = if self.full(p) then [] else p.re.after(&w, text, self.at)
       if g.len() > 0:
         self.count += 1
-        g = [g[0] + self.at, g[1] + self.at]
       if p.a.invert:
         var from = self.at
         var to = text.len()
@@ -282,7 +289,7 @@ struct Search:
       if self.context!(p, &w, &out, text, rest.from) and rest.from < rest.to:
         let _ = self.found!(p, &w, &out, text, rest.from, rest.to)
     let _ = if p.a.all_lines then self.lines_other!(p, &w, &out, text, text.len()) else self.lines_after!(p, &w, &out, text, text.len())
-  fn context(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int) -> Bool:
+  fn context(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, to: Int, c: cap pcre.Pcre) -> Bool:
     return self.lines_other!(p, &w, &out, text, to) if p.a.all_lines
     return false if not self.lines_after!(p, &w, &out, text, to)
     self.lines_before!(p, &w, &out, text, to)
@@ -303,7 +310,7 @@ fn start(p: plan.Plan, named: Bool) -> Search:
   Search(convert: convert, quit: binary and not convert, parts: not p.mapped)
 
 # Searches a text that is there as a whole. `file` in main.water does the others.
-fn all_of(p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, named: Bool) -> Bool:
+fn all_of(p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, named: Bool, c: cap pcre.Pcre) -> Bool:
   var s = start(p, named)
   s.parts = false
   let zero = s.zero_in!(&out, text[0..min(PART, text.len())], 0)

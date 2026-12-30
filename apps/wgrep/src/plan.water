@@ -2,6 +2,8 @@
 import std.regex_sets as ranges
 import std.regex_syntax as syntax
 import args
+import glob
+import pcre
 import regex
 
 struct Plan:
@@ -38,6 +40,8 @@ struct Plan:
   map: Bool = false  # files become a part of the memory
   mapped: Bool = false  # files are searched as a whole, which changes where zeros are looked for
   quit_early: Bool = false
+  cwd: Str = ""
+  pre_globs: glob.Rules = glob.Rules()  # --pre-glob
 
   fn stats(self) -> Bool:
     self.a.stats and self.mode < args.LIST_FILES or self.mode == args.JSON
@@ -50,11 +54,12 @@ fn escape(p: Str) -> Str:
     out += p[i..i + 1]
   out
 
-# Whether a pattern has a capital letter that stands for itself
-fn has_capital(p: Str) -> Bool:
+# Whether `-S` ignores the case: a pattern has something that stands for itself, but no capital letter does.
+fn is_small(p: Str) -> Bool:
   let all = syntax.chars(p) ?? []
   let capitals = ranges.property("uppercase") ?? []
   var i = 0
+  var any = false
   while i < all.len():
     let c = all[i]
     i += 1
@@ -66,6 +71,8 @@ fn has_capital(p: Str) -> Bool:
           while i < all.len() and all[i] != 125:
             i += 1
         i += 1
+      else if syntax.is_mark(e) or "aftnrv".contains(byte(e)):
+        any = true
       else if e == 120 or e == 117 or e == 85:
         var n = 0
         let braces = i < all.len() and all[i] == 123
@@ -73,13 +80,22 @@ fn has_capital(p: Str) -> Bool:
         while i < all.len() and syntax.hex_digit(all[i]) >= 0:
           n = n * 16 + syntax.hex_digit(all[i])
           i += 1
-        return true if ranges.has(capitals, n)
+        return false if ranges.has(capitals, n)
+        any = true
     else if c == 40 and i < all.len() and all[i] == 63:
       while i < all.len() and all[i] != 58 and all[i] != 41 and all[i] != 62:
         i += 1
+    else if c == 123:
+      while i < all.len() and all[i] != 125:
+        i += 1
     else if ranges.has(capitals, c):
-      return true
-  false
+      return false
+    else if not ".[]()*+?|^$}}".contains(byte(c)):
+      any = true
+  any
+
+fn byte(c: Int) -> Str:
+  if c < 128 then [U8(c)].text() else "~"
 
 fn has_zero(n: syntax.Node) -> Bool:
   match n.kind:
@@ -108,8 +124,52 @@ struct Made:
   re: regex.Regex
   multi: Bool
 
-fn pattern(a: args.Args, patterns: [Str]) -> Made | args.Wrong:
-  let smart = a.case == args.SMART and not patterns.any(p => has_capital(p))
+fn pattern(a: args.Args, patterns: [Str], c: cap pcre.Pcre) -> Made | args.Wrong:
+  return by_pcre2(a, patterns) if a.engine == args.PCRE2
+  match by_own(a, patterns):
+    made: Made -> made
+    e: args.Wrong:
+      if a.engine == args.OWN:
+        return e if c.version() == "" or not (e.msg.contains("backreferences") or e.msg.contains("look-around"))
+        return args.Wrong(msg: e.msg + "\n\nConsider enabling PCRE2 with the --pcre2 flag, which can handle backreferences\nand look-around.")
+      let made = by_pcre2(a, patterns) else(other):
+        let line = "~".repeat(79)
+        return args.Wrong(msg: "regex could not be compiled with either the default regex engine or with PCRE2.\n\ndefault regex engine error:\n{line}\n{e.msg}\n{line}\n\nPCRE2 regex engine error:\n{other.msg}")
+      made
+
+fn by_pcre2(a: args.Args, patterns: [Str], c: cap pcre.Pcre) -> Made | args.Wrong:
+  var one = patterns.map(p => "(?:" + (if a.fixed then quoted(p) else p) + ")").join("|")
+  let smart = a.case == args.SMART and not has_any_capital(one)
+  if patterns.is_empty():
+    one = "[^\\S\\s]"
+  if a.whole_line:
+    one = "(?m:^)(?:{one})(?m:$)"
+  else if a.whole_word:
+    one = "(?<!\\w)(?:{one})(?!\\w)"
+  let p = c.compile(one, pcre.Options(no_case: a.case == args.NO_CASE or smart, dot_all: a.multiline and a.dot_all, unicode: a.unicode, crlf: a.crlf)) else(e):
+    return args.Wrong(msg: e.msg)
+  var re = regex.Regex.from_tree(syntax.set([], false), p.names, 200000).expect("an empty set")
+  re.pcre = p
+  Made(re: re, multi: a.multiline)
+fn quoted(p: Str) -> Str:
+  var out = ""
+  for i in 0..p.len():
+    if "\\.+*?()|[]{{}}^$#-".contains(p[i..i + 1]):
+      out += "\\"
+    out += p[i..i + 1]
+  out
+# As `rg` does it here: only what stands behind a backslash does not count.
+fn has_any_capital(p: Str) -> Bool:
+  let all = syntax.chars(p) ?? []
+  let capitals = ranges.property("uppercase") ?? []
+  var i = 0
+  while i < all.len():
+    return true if all[i] != 92 and ranges.has(capitals, all[i])
+    i += if all[i] == 92 then 2 else 1
+  false
+
+fn by_own(a: args.Args, patterns: [Str]) -> Made | args.Wrong:
+  let smart = a.case == args.SMART and is_small(patterns.map(p => if a.fixed then escape(p) else p).join("|"))
   let flags = syntax.Flags(case: a.case == args.NO_CASE or smart, lines: true, dot_all: a.multiline and a.dot_all, unicode: a.unicode, wide: a.unicode, crlf: a.crlf)
   var tree = syntax.set([], false)
   var names = [""]
@@ -268,9 +328,11 @@ fn link(format: Str) -> Str | args.Wrong:
   f
 
 test "capitals":
-  assert has_capital("fooBar")
-  assert not has_capital("\\Wfoo\\pL\\p{{Lu}}(?P<Name>a)")
-  assert has_capital("\\x41")
+  assert not is_small("fooBar")
+  assert is_small("\\Wfoo\\pL\\p{{Lu}}(?P<Name>a)")
+  assert not is_small("\\x41")
+  assert not is_small("\\p{{Lu}}.+\\w{{2}}$")
+  assert is_small("\\p{{Lu}}\\t")
 test "colors":
   assert color("red")? == "1"
   assert color("0xff")? == "=255"

@@ -1,0 +1,71 @@
+# The other programs that `wgrep` starts: with `-z` to unpack files, and with `--pre` whatever turns a file into text.
+import std.path
+import args
+import glob
+import pcre
+import plan
+
+# The command for a file, or nothing if it is searched as it is
+fn command(p: plan.Plan, path_: Str) -> [Str]:
+  # A name such as `-x.gz` must not become a flag.
+  let file = if path_.starts_with("-") then "./" + path_ else path_
+  if p.a.pre != "":
+    return if p.pre_globs.all.is_empty() or p.pre_globs.choose(p.cwd, path_, path.name(path_), false) != glob.IGNORE then [p.a.pre, file] else []
+  return [] if not p.a.search_zip
+  let end = path_.split(".")
+  match if end.len() > 1 then end[end.len() - 1] else "":
+    "gz" | "tgz" -> ["gzip", "-d", "-c", file]
+    "bz2" | "tbz2" -> ["bzip2", "-d", "-c", file]
+    "xz" | "txz" -> ["xz", "-d", "-c", file]
+    "lz4" -> ["lz4", "-d", "-c", file]
+    "lzma" -> ["xz", "--format=lzma", "-d", "-c", file]
+    "br" -> ["brotli", "-d", "-c", file]
+    "zst" | "zstd" -> ["zstd", "-q", "-d", "-c", file]
+    "Z" -> ["uncompress", "-c", file]
+    _ -> []
+
+# What the program makes of the file, or None if the file is searched as it is. Its input is the file, too. All of its output is in memory at once.
+fn text_of(p: plan.Plan, path: Str, fs: cap Fs, proc: cap Proc) -> Output? | FsError | IoError:
+  let command = command(p, path)
+  return None if command.is_empty()
+  let pre = p.a.pre != ""
+  arena here:
+    let input = if not pre then "" else fs.map(path, in: here) ?? fs.read(path)?
+    let r = proc.capture(command, input)
+    return r if r is Output
+    # Without the program for unpacking, the packed file is searched.
+    return None if not pre
+    r else(e):
+      return IoError(msg: "{path}: preprocessor command could not start: '{p.a.pre} {path}': {e.msg}")
+  None
+fn failure(p: plan.Plan, path: Str, r: Output) -> IoError:
+  let line = "-".repeat(79)
+  let text = r.err.trim()
+  let what = if p.a.pre != "" then "preprocessor command failed: '{p.a.pre} {path}': " else ""
+  IoError(msg: "{path}: {what}" + (if text == "" then "<stderr is empty>" else "\n{line}\n{text}\n{line}"))
+
+test "commands":
+  let a = args.parse(["-z", "x"])?
+  var p = plan.Plan(a: a, re: plan.pattern(a, ["x"], pcre.Missing())?.re)
+  assert command(p, "a/b.tar.gz") == ["gzip", "-d", "-c", "a/b.tar.gz"]
+  assert command(p, "-x.Z") == ["uncompress", "-c", "./-x.Z"]
+  assert command(p, "gz").len() == 0
+  p.a.pre = "text"
+  p.pre_globs.add!("*.pdf", false, false)?
+  assert command(p, "a/b.pdf") == ["text", "a/b.pdf"]
+  assert command(p, "b.gz").is_empty()
+test "what comes back":
+  let a = args.parse(["--pre", "text", "x"])?
+  let p = plan.Plan(a: a, re: plan.pattern(a, ["x"], pcre.Missing())?.re)
+  with fs = Fs:
+    fn map(path: Str) -> Str | FsError:
+      "file"
+  with proc = Proc:
+    fn capture(command: [Str], input: Str) -> Output | ProcError:
+      Output(code: 3, out: input + "!", err: "no\n")
+  match text_of(p, "a", fs, proc):
+    r: Output:
+      assert r.out == "file!"
+      assert failure(p, "a", r).msg.contains("text a")
+    _:
+      assert false
