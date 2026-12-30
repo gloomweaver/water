@@ -35,11 +35,92 @@ water build -lsqlite3 --release main.water -o notes
 | `-LDIR` | libraries are also in this folder |
 | `-IDIR` | headers are also in this folder. The folder of the file with the `#import` is searched anyway |
 
-What the C library itself needs, such as `math.h`, is always linked. `test` takes the same options. `project.water` has no place for them.
+What the C library itself needs, such as `math.h`, is always linked. `test` takes the same options.
+
+### Libraries of a project
+
+`c_libs:` in `project.water` takes the place of these options:
+
+```water
+project:
+  name: "packer"
+  version: "0.1.0"
+  main: "main.water"
+
+app:
+  caps: [Stdio, Ffi.Unsafe]
+
+c_libs:
+  zstd: # downloaded, and compiled into the program
+    url: "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
+    sha256: "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
+    sources: ["lib/common/*.c", "lib/compress/*.c", "lib/decompress/*.c"]
+    include: ["lib"]
+    defines: ["ZSTD_DISABLE_ASM=1"]
+  sqlite: # installed on the machine
+    system: "sqlite3"
+    version: "3"
+```
+
+```
+$ water fetch
+zstd: downloaded 2.3 MiB from github.com, the checksum is right
+zstd: unpacked 637 files, left out 2 links
+sqlite: 3.45.1 is installed
+$ water run
+```
+
+Each library comes from one place:
+
+| Line | Where from | Goes with |
+| --- | --- | --- |
+| `url:` | a `.tar.gz` over `https:` | `sha256:`. Without it, `water fetch` unpacks nothing and prints the line to add |
+| `git:` | a repository over `https:` that everybody can read | `rev:`, a whole commit. Tags and branches can change, so they are errors |
+| `path:` | a folder of the project | |
+| `system:` | installed on the machine. `pkg-config` finds it, or else the linker | `version:`, if you want: the installed one has to begin with it |
+
+The first three are compiled from `sources`. `*` stands for any part of a name. Without `sources`, a library has only headers.
+
+* **`include`** has the folders with headers. Without it, that is the top folder of the library.
+* **`defines`** are `NAME` or `NAME=value`, as after `-D`.
+* **`flags`** takes `-O...` (`-O2` without it), `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`. Other flags could load or start something.
+
+The first build compiles the library and keeps the result, until its lines, its files or the C compiler change. A program that imports no header needs none
+of the libraries. A `libs/` library can have `c_libs:` for working on it by itself, but in a project only the project's own file counts. If something is
+missing there, the error shows the lines.
+
+Water runs no `configure`, `make` or `cmake`. A library that needs them, such as OpenSSL, has to be installed.
+
+#### Downloads
+
+**Only `water fetch` downloads.** It needs `curl`, or `git` for a repository. The files go to `~/.cache/water/c/`, or below `XDG_CACHE_HOME`, in a folder with
+the name of the checksum or commit. Projects share it, and the project itself does not change. If you delete it, `water fetch` brings it back.
+
+Nobody has to trust an archive for unpacking and compiling it:
+
+* An archive with another checksum is not unpacked. The limits are 256 MiB for the download, 1 GiB unpacked, and 100,000 entries. What `git` loads
+  is only measured afterwards.
+* A path that leads out of the folder, a device, a control character in a name, or two names that differ only in capital letters refuse the whole archive.
+* Links are left out, and no file can be run.
+* `git` checks nothing out, so no hooks, filters or submodules run. It does not see your settings, and so no passwords either.
+* The operating system holds the program that unpacks, and the C compiler on `sources`, to the folder of the library and one for the result. They have no
+  network. `--no-sandbox` turns this off, for a system that has no such means.
+* Headers are read without the sandbox, by every command that checks a program.
+
+**The finished program runs that C code**, with everything that [C code can reach](#what-c-code-can-reach).
 
 ### Your own C code
 
-Water does not compile C files. Make a library of them first. With this `shape.h`:
+In a project, `path:` compiles it:
+
+```water
+c_libs:
+  shape:
+    path: "shape"
+    sources: ["*.c"]
+```
+
+Without a project, make a library of it first. With this `shape.h`:
 
 ```c
 typedef struct { int width, height; } box;
@@ -275,6 +356,7 @@ The rest of the header can still be used. A function that needs one of these typ
 | `` `sqrt` needs `cap Ffi.Unsafe`, and nothing here gives it `` | add `ffi: cap Ffi.Unsafe` to the function, and to those that call it |
 | `cannot read C header: ... No such file or directory` | the library's headers are not installed (`libsqlite3-dev` on Ubuntu), or `-I` is missing |
 | `undefined reference to ...` | `-l` is missing. It says "This is a bug in the Water compiler", which is wrong here |
+| `` `zstd` is not downloaded; run `water fetch` `` | the project is new on this machine, or the cache was deleted |
 | `cannot find -lsqlite3` | the library is not installed, or `-L` is missing |
 | `this C function may change the list; pass a variable with &` | the parameter is not `const` in C |
 | `expected Int, found U64` | a `size_t`: write `Int(c.strlen(s))` |

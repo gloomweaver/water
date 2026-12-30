@@ -1,0 +1,37 @@
+# Runs C compilers on code that nobody has looked at. `water build` builds this program when it needs it, and starts it in a new folder with
+# the link `src` to the code. The operating system holds this program and all that it starts to that code, the folder `out`, and what the
+# system itself has. So C code cannot include a private file, and nothing gets out over the network.
+#
+# The input has one command in each line, its words separated by tabs. Several run at once. It prints the errors of the first one that fails.
+fn main(io: cap Stdio, proc: cap Proc, fs: cap Fs.limit(read: ["src/**", "out/**"], write: "out/**")) -> Int:
+  let todo = Chan.new<Str>(100000)
+  while true:
+    match io.read_line():
+      line: Str -> todo.send(line).expect("an open channel")
+      None:
+        break
+  todo.close()
+  let failed = Chan.new<Str>(8)
+  run(todo, failed)
+  match failed.try_recv():
+    why: Str:
+      io.eprint(why)
+      1
+    _ -> 0
+fn run(todo: Chan<Str>, failed: Chan<Str>, proc: cap Proc):
+  with scope: Scope = Scope.default()
+  for _ in 0..8:
+    scope.spawn(fn():
+      while true:
+        let line = todo.recv() else:
+          return
+        let why = match proc.capture(line.split("\t"), ""):
+          o: Output -> if o.code == 0 then "" else if o.err == "" then "it ended with code {o.code}" else o.err
+          e: ProcError -> e.msg
+        if why != "":
+          let _ = failed.try_send(why)
+          # Nobody needs the rest.
+          while todo.try_recv() is Str:
+            ()
+          return
+    )

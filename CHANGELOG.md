@@ -38,6 +38,9 @@ fixes things.
 * `std.gzip` packs and unpacks gzip, zlib and deflate, whole texts and step by step. See [docs/library.md](docs/library.md#packed-data-stdgzip).
 * In a hole of a raw text, such as `html!:`, an `if` with a block can have an `else`. A macro sees each `else` as a further group in the braces of the hole.
 * `water fmt` formats raw text on a line that continues another one, also with blocks in its holes. It left such files alone.
+* `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files
+  itself, in the sandbox of the operating system. `water fetch` downloads them, and is the only command that downloads anything. See
+  [docs/c.md](docs/c.md#libraries-of-a-project).
 * `water lsp --no-macros` runs no macros and no C compiler. The VS Code extension uses it in folders that you do not trust, where it showed only
   colors before. Now errors, formatting and definitions work there as well, and a note says which macro did not run.
 

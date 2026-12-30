@@ -12,6 +12,7 @@ import types
 import emit
 import gen
 import cimport
+import clibs
 import ir
 import llvm
 import files
@@ -112,6 +113,7 @@ struct Loader:
   project: manifest.Project = manifest.Project()
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
   inside: Bool = false  # whether this is code for `eval`, which can import only `std`
+  c_ready: Bool = false  # whether `flags` has what the `c_libs` of the project need
 
   # `path:line:col: error[code]: message`, with the source line
   fn show(self, e: Error) -> Str:
@@ -319,6 +321,7 @@ fn config_of(l: inout Loader, sys: cap System) -> [json.Member] | Error:
   out.push!(json.Member(key: "bins", value: json.Json(value: bins)))
   out.push!(json.Member(key: "libs", value: json.Json(value: libs)))
   out.push!(json.Member(key: "macros", value: json.Json(value: macros)))
+  out.push!(json.Member(key: "c_libs", value: json.Json(value: its.c_libs.map(x => member(x.name, x.from)))))
   out
 fn member(key: Str, text: Str) -> json.Member:
   json.Member(key: key, value: json.Json(value: text))
@@ -342,6 +345,10 @@ fn in_library(l: inout Loader, lib: Str, rest: Str, pos: Pos, sys: cap System) -
       return fail("E136", pos, "`{lib}` is not among the `libs` of {l.project.path}")
     return fail("E136", want.pos, "`{lib}` has the version {made.version}, not {want.version}") if not manifest.is_version(made.version, want.version)
     return fail("E136", want.pos, "{made.path} does not say what `main` is") if made.main == ""
+    for x in made.c_libs:
+      if not l.project.c_libs.map(y => y.name).contains(x.name):
+        let text = l.sources[l.sources.len() - 1].text
+        return fail("E136", want.pos, "`{lib}` needs the C library `{x.name}`. If you trust it, add it to the `c_libs` of {l.project.path}:\n{manifest.block_at(text, x.pos)}\n")
     l.parts.set!(lib, made)
   let its = l.parts[lib]
   let main = path.join(its.dir, its.main)
@@ -427,6 +434,7 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   let key = "#{dir} {header}"
   return l.done[key] if l.done.has(key)
   return fail(NOT_RUN, pos, "the C compiler did not read this header, because the folder is not trusted. So only errors in the syntax are shown here") if l.host.still
+  find_c_libs(&l)?
   let k = l.p.mods.len()
   let home = "#{header}#" + str(k)
   let flags = l.flags
@@ -435,6 +443,18 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   add_module(&l, prog.Module(name: home, decls: decls), [], -1, Macros())
   l.done.set!(key, k)
   k
+
+# Only a program that reads a C header needs the C libraries of the project.
+fn find_c_libs(l: inout Loader, sys: cap System) -> () | Error:
+  return if l.c_ready or l.project.c_libs.is_empty()
+  let dir = cache() else(e):
+    return fail("E136", l.project.c_libs[0].pos, e.msg)
+  for x in l.project.c_libs:
+    let more = clibs.options(x, l.project.dir, dir) else(e):
+      return fail("E136", x.pos, e.msg)
+    for f in more:
+      l.flags.push!(f)
+  l.c_ready = true
 
 fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap System) -> Int | Error:
   return fail("E130", pos, "code for `eval` can import only `std`") if l.inside and not given.starts_with("std.")
@@ -904,14 +924,18 @@ fn decode(s: Str, at: inout Int) -> Node:
 
 # ------------------------------------------------------------- compiling
 
-# The program's IR, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limit: Int, sys: cap System) -> Str | IoError:
+# The program's IR, and what it was made from
+struct Compiled:
+  code: Str
+  from: Loader
+# The program, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
+fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limit: Int, sys: cap System) -> Compiled | IoError:
   var l = loader(flags, limit)
   let code = generate(&l, main, entry, release, debug)
   for r in l.host.running.values():
     sys.proc.stop(r.child)
   match code:
-    s: Str -> s
+    s: Str -> Compiled(code: s, from: l)
     e: Error -> IoError(msg: l.show(e))
 
 # What a debugger asks: an expression, and the function and place where the program stopped
@@ -1009,7 +1033,7 @@ fn probe(l: inout Loader, main: Str, q: Question, entry: Int, sys: cap System) -
       let exe = path.join(cache()?, "run-probe-" + fnv(made.ir))
       if not exists(exe):
         let own = exe + "-" + unique()
-        build(made.ir, own, l.flags, quick(), false, true)?
+        build(made.ir, own, link_flags(l)?, quick(), false, true)?
         rename(own, exe)?
       return Answer(exe: exe, vars: probe.vars.map(c => Asked(name: c.from.name, of: ts.show(c.from.t))))
   IoError(msg: "no answer")
@@ -1142,6 +1166,156 @@ fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<
     let b = answer(b) else(e):
       return fail("E130", s.pos, e.msg)
     results.set!(s.key, emit.Result(ty: s.ty, bytes: b))
+
+# ------------------------------------------------------------- C libraries
+
+# `water fetch`: downloads the C libraries of the project around this folder, and says which others are there. Gives the exit code.
+fn fetch(unlocked: Bool, io: cap Stdio, sys: cap System) -> Int | IoError:
+  let dir = project_dir("") else:
+    return IoError(msg: "there is no {PROJECT} here or above")
+  var l = Loader(flags: [], limit: 0)
+  let its = read_project(&l, dir, []) else(e):
+    return IoError(msg: l.show(e))
+  if its.c_libs.is_empty():
+    io.print("{its.path} has no `c_libs`, so there is nothing to download")
+  var code = 0
+  for x in its.c_libs:
+    let done = fetch_one(x, dir, unlocked)
+    match done:
+      s: Str:
+        for line in s.lines():
+          io.print("{x.name}: {line}")
+      e: IoError:
+        io.eprint(l.show(fail("E136", x.pos, e.msg)))
+        code = 1
+  code
+# What happened, in one or more lines
+fn fetch_one(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
+  let all = cache()?
+  if x.kind == manifest.C_SYSTEM:
+    let its = clibs.installed(x)?
+    return if its.version == "" then "is installed" else "{its.version} is installed"
+  let home = clibs.home(x, dir, all)
+  if x.kind == manifest.C_PATH:
+    return if exists(home) then "is in {home}" else IoError(msg: "`{x.name}`: there is no folder {home}")
+  return "already here" if x.pin != "" and exists(home)
+  let work = clibs.workshop(all, unique())?
+  let done = fetch_into(work, x, home, unlocked)
+  clibs.remove_all(work)
+  done
+fn fetch_into(work: Str, x: manifest.CLib, home: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
+  let archive = path.join(work, "archive")
+  clibs.download(x, archive)?
+  let size = sys.fs.info(archive) else(e):
+    return IoError(msg: e.msg)
+  let git = x.kind == manifest.C_GIT
+  let exe = helper_program("unpack", files.UNPACK, unlocked)?
+  let out = start_in(work, [exe, if git then "tar" else if x.pin == "" then "-" else x.pin], "")?
+  let lines = out.out.lines()
+  if not git:
+    let sum = (lines.get(0) ?? "").replace("sum ", "")
+    if manifest.is_hex(sum, 64) and x.pin == "":
+      return IoError(msg: "`{x.name}` has no checksum. If you trust this download, add\n    sha256: \"{sum}\"")
+    return IoError(msg: "`{x.name}` has another checksum than {PROJECT} says, so it was not unpacked\n    expected {x.pin}\n    got      {sum}") if manifest.is_hex(sum, 64) and sum != x.pin
+  return IoError(msg: "cannot unpack `{x.name}`: " + out.err.trim()) if out.code != 0
+  let counts = (lines.get(lines.len() - 1) ?? "").split(" ")
+  return IoError(msg: "cannot unpack `{x.name}`") if counts.len() != 3 or counts[0] != "done"
+  # Most archives have everything in one folder.
+  var top = path.join(work, "out")
+  let inside = sys.fs.entries(top) else(e):
+    return IoError(msg: e.msg)
+  if inside.len() == 1 and inside[0].is_dir and not git:
+    top = path.join(top, inside[0].name)
+  let moved = rename(top, home)
+  if moved is IoError:
+    # Another `water fetch` can have been quicker.
+    return moved if not exists(home)
+  let host = x.from[8..x.from.len()].split("/")[0]
+  let what = if git then "downloaded commit {x.pin[0..12]} from {host}" else "downloaded {megabytes(size.size)} from {host}, the checksum is right"
+  what + "\nunpacked {counts[1]} file" + (if counts[1] == "1" then "" else "s") + (if counts[2] == "0" then "" else ", left out {counts[2]} link" + (if counts[2] == "1" then "" else "s"))
+fn megabytes(n: Int) -> Str:
+  return "{(n + 1023) / 1024} KiB" if n < 1048576
+  let tenths = (n * 10 + 524288) / 1048576
+  "{tenths / 10}.{tenths % 10} MiB"
+
+# What the linker needs for the C libraries of a program. Those that come as C files are compiled first, or found in the cache.
+fn link_flags(l: Loader, sys: cap System) -> [Str] | IoError:
+  var out: [Str] = []
+  if l.c_ready:
+    for x in l.project.c_libs:
+      if x.kind != manifest.C_SYSTEM and not x.sources.is_empty():
+        out.push!("-l" + c_library(x, l.project.dir, l.p.unboxed)?)
+    if not out.is_empty():
+      # They can need each other in any order, and the linker looks into each only once.
+      out = joined(["-L" + path.join(cache()?, "c")], joined(out, out[0..out.len() - 1]))
+  joined(out, l.flags)
+fn joined(a: [Str], b: [Str]) -> [Str]:
+  var out = a
+  for x in b:
+    out.push!(x)
+  out
+# Compiles a library, and gives its name for the linker.
+fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
+  let home = clibs.home(x, dir, cache()?)
+  let real = sys.fs.real_path(home) else(e):
+    return IoError(msg: e.msg)
+  let cc = sys.env.get("CC") ?? "cc"
+  let version = sys.proc.capture([cc, "--version"], "") else(e):
+    return IoError(msg: "cannot run " + e.msg)
+  let files_ = clibs.sources(x, home) else(e):
+    return IoError(msg: "{dir}{PROJECT}: {e.msg}")
+  let commands = clibs.commands(x, files_, cc)
+  let own = x.kind == manifest.C_PATH
+  let key = fnv([real, if own then clibs.state(home, 0) else x.pin, version.out, commands.join("\n"), files.LOCKED].join("\n"))
+  let name = (if own then clibs.OWN else clibs.MADE) + x.name + "-" + key
+  let out = path.join(cache()?, "c/" + name + ".a")
+  if not exists(out):
+    let work = clibs.workshop(cache()?, unique())?
+    let done = compile_c(work, real, commands, unlocked)
+    if done is IoError:
+      clibs.remove_all(work)
+      # The path in the place of the link that the C compiler saw
+      let lines = done.msg.lines().map(s => if s.starts_with("src/") then path.join(home, s[4..s.len()]) else s)
+      return IoError(msg: "the C library `{x.name}` does not compile:\n" + lines.join("\n"))
+    rename(path.join(work, "out/all.a"), out)?
+    clibs.remove_all(work)
+  name[3..name.len()]
+fn compile_c(work: Str, real: Str, commands: [Str], unlocked: Bool, sys: cap System) -> () | IoError:
+  let exe = helper_program("locked", files.LOCKED, unlocked)?
+  tool(["ln", "-s", real, path.join(work, "src")])?
+  var pack = ["env", "TMPDIR=out", "ar", "rcs", "out/all.a"]
+  for i in 0..commands.len():
+    pack.push!(clibs.object(i))
+  for step in [commands.join("\n") + "\n", pack.join("\t") + "\n"]:
+    let out = start_in(work, [exe], step)?
+    return IoError(msg: out.err.trim()) if out.code != 0
+  ()
+# Runs a program in a folder.
+fn start_in(dir: Str, command: [Str], input: Str, proc: cap Proc) -> Output | IoError:
+  let out = proc.capture(joined(["sh", "-c", "cd \"$0\" && exec \"$@\"", dir], command), input) else(e):
+    return IoError(msg: e.msg)
+  out
+# Builds one of the compiler's own programs, or finds it in the cache. It belongs to no project.
+fn helper_program(name: Str, source: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
+  var l = loader(if unlocked then ["--no-lockdown"] else [], 10000000000)
+  let made = helper_code(&l, name + ".water", source) else(e):
+    return IoError(msg: l.show(e))
+  let exe = path.join(cache()?, "run-{name}-" + fnv(made) + "-" + fnv(files.RUNTIME))
+  if not exists(exe):
+    let own = exe + "-" + unique()
+    build(made, own, [], quick(), false, false)?
+    rename(own, exe)?
+  exe
+fn helper_code(l: inout Loader, file: Str, source: Str, sys: cap System) -> Str | Error:
+  let core = files.library("").expect("the prelude")
+  let first = add_source(&l, "std/prelude.water", core)
+  module(&l, "", "", first, "std/prelude.water", core)?
+  let at = add_source(&l, file, source)
+  module(&l, "main", "", at, file, source)?
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
+  let made = gen.program(&g, l.p, gen.MAIN)?
+  let code = made.ir
+  code
 
 # ------------------------------------------------------------- tools
 

@@ -11,7 +11,7 @@ import reader
 # The only place with the version. CHANGELOG.md says what it means.
 const VERSION = "0.4.0"
 
-const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-sandbox runs macros and `comptime` code without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
+const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-sandbox runs macros, `comptime` code and the C compiler for `c_libs` without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
 
 # The programs that it starts for `water run` may need the network. They are held to what this one has.
 fn main(io: cap Stdio, sys: cap driver.System, net: cap Net) -> Int:
@@ -39,6 +39,9 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     return bad(USAGE) if all.len() > 2 or all.len() == 2 and all[1] != "--json"
     io.print(driver.config()?.pretty())
     return 0
+  if command == "fetch":
+    return bad(USAGE) if all.len() > 2 or all.len() == 2 and all[1] != "--no-sandbox"
+    return driver.fetch(all.len() == 2)
   if command == "lldb":
     io.print(driver.lldb_script()?)
     return 0
@@ -118,7 +121,8 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     let q = driver.Question(sym: "$" + given[1], file: given[2], at: at, kind: given[5], build: given[6], text: given[7])
     io.print(driver.answer_in(file, q, entry, flags, limit * 1000000000).write())
     return 0
-  let code = driver.compile(file, entry, release, debug, flags, limit * 1000000000)?
+  let program = driver.compile(file, entry, release, debug, flags, limit * 1000000000)?
+  let code = program.code
   match command:
     "check" -> 0
     "ir":
@@ -131,9 +135,9 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
       else if not rest.is_empty():
         return bad(USAGE)
       return bad("the output would overwrite the source; use -o") if out == file
-      driver.build(code, out, flags, backend, debug, false)?
+      driver.build(code, out, driver.link_flags(program.from)?, backend, debug, false)?
       0
-    _ -> start(code, flags, backend, rest)?
+    _ -> start(code, driver.link_flags(program.from)?, backend, rest)?
 # Runs a program that is only needed once.
 fn start(code: Str, flags: [Str], backend: Int, args: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())
@@ -152,9 +156,14 @@ fn test_all(all: [Str], flags: [Str], limit: Int, backend: Int, io: cap Stdio, s
   for f in all:
     io.print("== {f}")
     match driver.compile(f, gen.TESTS, false, false, flags, limit):
-      code: Str:
-        if start(code, flags, backend, [])? != 0:
-          bad.push!(f)
+      c: driver.Compiled:
+        match driver.link_flags(c.from):
+          links: [Str]:
+            if start(c.code, links, backend, [])? != 0:
+              bad.push!(f)
+          e: IoError:
+            io.print(e.msg)
+            bad.push!(f)
       e: IoError:
         io.print(e.msg)
         bad.push!(f)

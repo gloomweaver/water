@@ -18,6 +18,22 @@ struct Entry:
   main: Str = ""
   caps: [ast.Path] = []
   listed: Bool = false  # whether it has `caps`
+# A C library, which comes from one of four places
+struct CLib:
+  name: Str
+  pos: Pos
+  kind: Int = 0
+  from: Str = ""  # the address, the folder, or the name on this machine
+  # The checksum of a download, the commit of a repository, or the version that an installed one has to begin with
+  pin: Str = ""
+  sources: [Str] = []
+  include: [Str] = []
+  defines: [Str] = []
+  flags: [Str] = []
+const C_URL = 1
+const C_GIT = 2
+const C_PATH = 3
+const C_SYSTEM = 4
 # A name for text: `let NAME = "..."`, or what `env` found
 struct Value:
   name: Str
@@ -34,6 +50,7 @@ struct Project:
   bins: [Entry] = []  # programs next to the main one
   libs: [Entry] = []
   macros: [Entry] = []
+  c_libs: [CLib] = []
 
   fn lib(self, name: Str) -> Entry?:
     for x in self.libs:
@@ -98,8 +115,14 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env)
               return bad(e.pos, "the name of a program has no dots") if x.more.len() > 0
               return bad(e.pos, "`{e.name}` does not say what its `main` is") if e.main == ""
               out.bins.push!(e)
+      "c_libs":
+        for x in section(g)?:
+          return bad(x.name.pos, "a name is followed by `:` and an indented block with `url`, `git`, `path` or `system`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
+          return bad(x.name.pos, "the name of a C library has no dots") if x.more.len() > 0
+          return bad(x.name.pos, "`{x.name.text}` stands here twice") if out.c_libs.map(y => y.name).contains(x.name.text)
+          out.c_libs.push!(c_lib(x.name, lines(x.value[0])?)?)
       _:
-        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
+        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
   distinct(out)?
   out
 
@@ -163,6 +186,119 @@ fn entry(name: Str, pos: Pos, all: [Line], kind: Str, values: [Value]) -> Entry 
       _:
         return bad(x.name.pos, "`{name}` has " + (if kind == "libs" then "`version` and `caps`" else if kind == "bins" then "`main` and `caps`" else "`caps`") + ", not `{x.name.text}`")
   out
+
+fn c_lib(name: Node, all: [Line]) -> CLib | Error:
+  var out = CLib(name: name.text, pos: name.pos)
+  var pinned = ""
+  var names: [Str] = []
+  for x in all:
+    let key = x.name.text
+    let pos = x.name.pos
+    return bad(pos, "`{key}` stands here twice") if names.contains(key)
+    names.push!(key)
+    match key:
+      "url" | "git" | "path" | "system":
+        return bad(pos, "a C library comes from one place: `url`, `git`, `path` or `system`") if out.kind != 0
+        out.from = text_of(x)?
+        out.kind = if key == "url" then C_URL else if key == "git" then C_GIT else if key == "path" then C_PATH else C_SYSTEM
+        let why = if out.kind < C_PATH then bad_address(out.from) else if out.kind == C_PATH then bad_path(out.from, false) else bad_name(out.from)
+        return bad(pos, why) if why != ""
+        return bad(pos, "`url` needs a `.tar.gz` file; for a repository, write `git` and `rev`") if key == "url" and not (out.from.ends_with(".tar.gz") or out.from.ends_with(".tgz"))
+      "sha256" | "rev" | "version":
+        pinned = key
+        out.pin = text_of(x)?
+        if key != "version":
+          out.pin = out.pin.lower()
+          return bad(pos, "`sha256` needs the 64 digits of a SHA-256 checksum") if key == "sha256" and not is_hex(out.pin, 64)
+          return bad(pos, "`rev` needs a whole commit with 40 digits; tags, branches and short commits can change") if key == "rev" and not is_hex(out.pin, 40)
+      "sources" | "include":
+        let list = texts_of(x)?
+        for s in list:
+          let why = bad_path(s, key == "sources")
+          return bad(pos, why) if why != ""
+          if key == "sources":
+            return bad(pos, "`{s}` is not a C file; `sources` takes names that end in `.c`, `.s` or `.S`") if not (s.ends_with(".c") or s.ends_with(".s") or s.ends_with(".S"))
+        if key == "sources":
+          out.sources = list
+        else:
+          out.include = list
+      "defines":
+        out.defines = texts_of(x)?
+        for s in out.defines:
+          let n = s[0..s.find("=") ?? s.len()]
+          return bad(pos, "`{s}` is not `NAME` or `NAME=value`") if not is_name(n) or n.contains("-") or n[0] >= 48 and n[0] <= 57 or has_control(s)
+      "flags":
+        out.flags = texts_of(x)?
+        for s in out.flags:
+          return bad(pos, "`{s}` is not possible here; `flags` takes `-O...`, `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`") if not is_flag(s)
+      _:
+        return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version`, and `sources`, `include`, `defines` and `flags`, not `{key}`")
+  let k = out.kind
+  return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if k == 0
+  let fits = pinned == "" or pinned == "sha256" and k == C_URL or pinned == "rev" and k == C_GIT or pinned == "version" and k == C_SYSTEM
+  return bad(name.pos, "`sha256` belongs to `url`, `rev` to `git`, and `version` to `system`") if not fits or names.filter(n => n == "sha256" or n == "rev" or n == "version").len() > 1
+  return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k == C_GIT and pinned == ""
+  if k == C_SYSTEM:
+    return bad(name.pos, "an installed library has only `system` and `version`") if names.len() > (if pinned == "" then 1 else 2)
+  else:
+    return bad(name.pos, "`{name.text}` has no `sources`, the C files to compile, and no `include`, the folders with its headers") if out.sources.is_empty() and out.include.is_empty()
+    if out.include.is_empty():
+      out.include = ["."]
+  out
+# The lines of an entry, as they stand in the file
+fn block_at(text: Str, pos: Pos) -> Str:
+  let all = text.lines()
+  var out = [all[pos.line - 1]]
+  for s in all[pos.line..all.len()]:
+    var indent = 0
+    while indent < s.len() and s[indent] == U8(' '):
+      indent += 1
+    break if indent < s.len() and indent < pos.col
+    out.push!(s)
+  while out[out.len() - 1].trim() == "":
+    out.pop!()
+  out.join("\n")
+fn texts_of(x: Line) -> [Str] | Error:
+  let bad = bad(x.name.pos, "`{x.name.text}` needs a list of texts, such as `[\"a\", \"b\"]`")
+  return bad if x.value.len() != 1 or x.value[0].kind != reader.BRACKETS
+  var out: [Str] = []
+  for g in x.value[0].kids:
+    return bad if g.kids.len() != 1 or g.kids[0].kind != reader.STR
+    out.push!(reader.unescape(g.kids[0].text))
+  if out.is_empty() then bad else out
+fn has_control(s: Str) -> Bool:
+  for i in 0..s.len():
+    return true if s[i] < 32 or s[i] == 127
+  false
+fn is_hex(s: Str, n: Int) -> Bool:
+  for i in 0..s.len():
+    return false if not (s[i] >= 48 and s[i] <= 57 or s[i] >= 97 and s[i] <= 102)
+  s.len() == n
+# These say what is wrong, or give an empty text.
+fn bad_address(s: Str) -> Str:
+  return "only addresses with `https://` are possible" if not s.starts_with("https://")
+  for i in 0..s.len():
+    return "an address has only printable ASCII characters, without spaces, quotes and backslashes" if s[i] <= 32 or s[i] >= 127 or s[i] == U8('"') or s[i] == U8('\\')
+  let host = s[8..s.len()].split("/")[0]
+  if host == "" or host.contains("@") then "the address needs the name of a server, without a user or password" else ""
+fn bad_path(s: Str, stars: Bool) -> Str:
+  return "an empty text is not a path" if s == ""
+  return "`{s}` has to be below the folder of the library" if s.starts_with("/") or s.split("/").contains("..")
+  return "`{s}` has a control character" if has_control(s)
+  if not stars and s.contains("*") then "`*` is only possible in `sources`" else ""
+fn bad_name(s: Str) -> Str:
+  for i in 0..s.len():
+    let c = s[i]
+    return "`{s}` is not the name of a library" if not (reader.id_char(c) or c == U8('.') or c == U8('+') or c == U8('-') and i > 0)
+  if s == "" then "`system` needs the name of a library" else ""
+# Whether a flag for the C compiler can neither load nor start anything, and takes no other word with it
+fn is_flag(s: Str) -> Bool:
+  for i in 0..s.len():
+    let c = s[i]
+    return false if not (reader.id_char(c) and c < 128 or c == U8('-') or c == U8('=') or c == U8('+') or c == U8('.') or c == U8(':'))
+  for x in ["-O", "-std=", "-fno-"]:
+    return true if s.starts_with(x)
+  s.starts_with("-m") and s.len() > 2 and s != "-mllvm"
 
 # `let NAME = "text"` or `let NAME = env("VAR", default: "text")`
 fn value(g: Node, env: cap Env) -> Value | Error:

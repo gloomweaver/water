@@ -1,0 +1,202 @@
+# The C libraries of a project, `c_libs:` in `project.water`: where they are, how to download them, and what the C compiler has to do.
+# Nothing here goes to the network but `download`, which only `water fetch` calls.
+import std.path
+import manifest
+
+type CLib = manifest.CLib
+cap System = Fs + Env + Proc
+
+const MAX_DOWNLOAD = 268435456
+const MAX_UNPACKED = 1073741824
+
+fn bad(msg: Str) -> IoError:
+  IoError(msg: msg)
+fn there(p: Str, fs: cap Fs) -> Bool:
+  fs.info(p).has_value()
+
+# The folder of a library that is not installed on this machine. `cache` is the one of the compiler, and `dir` the one of the project.
+fn home(x: CLib, dir: Str, cache: Str) -> Str:
+  if x.kind == manifest.C_PATH then path.join(if dir == "" then "." else dir, x.from) else path.join(cache, "c/" + x.pin)
+fn is_download(x: CLib) -> Bool:
+  x.kind == manifest.C_URL or x.kind == manifest.C_GIT
+
+# What the C compiler needs to find the headers of a library, and to link it if it is installed
+fn options(x: CLib, dir: Str, cache: Str, sys: cap System) -> [Str] | IoError:
+  return installed(x)?.flags if x.kind == manifest.C_SYSTEM
+  return bad("`{x.name}` has no checksum; run `water fetch`, which prints it") if x.pin == "" and x.kind == manifest.C_URL
+  let at = home(x, dir, cache)
+  return bad(if is_download(x) then "`{x.name}` is not downloaded; run `water fetch`" else "`{x.name}`: there is no folder {at}") if not there(at, sys.fs)
+  var out: [Str] = []
+  for i in x.include:
+    let p = path.clean(path.join(at, i))
+    return bad("`{x.name}` has no folder `{i}`, which `include` names") if not there(p, sys.fs)
+    out.push!("-I" + p)
+  out
+
+# ------------------------------------------------------------- installed libraries
+
+struct Installed:
+  version: Str  # empty if nobody knows it
+  flags: [Str]
+fn installed(x: CLib, sys: cap System) -> Installed | IoError:
+  let known = sys.proc.capture(["pkg-config", "--modversion", x.from], "")
+  if known is Output and known.code == 0:
+    let version = known.out.trim()
+    return bad("`{x.name}` is installed as {version}, not {x.pin}") if not manifest.is_version(version, x.pin)
+    let out = sys.proc.capture(["pkg-config", "--cflags", "--libs", x.from], "") else(e):
+      return bad(e.msg)
+    return bad("`{x.name}`: " + out.err.trim()) if out.code != 0
+    return Installed(version: version, flags: out.out.replace("\n", " ").split(" ").filter(w => w.starts_with("-I") or w.starts_with("-L") or w.starts_with("-l")))
+  # Many machines have no pkg-config, and not every library has an entry there. So the linker is asked.
+  var flags = ["-l" + x.from]
+  if sys.env.platform().starts_with("macos") and there("/opt/homebrew/lib", sys.fs):
+    flags = ["-I/opt/homebrew/include", "-L/opt/homebrew/lib", "-l" + x.from]
+  var command = [sys.env.get("CC") ?? "cc", "-o", "/dev/null", "-x", "c", "-"]
+  for f in flags:
+    command.push!(f)
+  let out = sys.proc.capture(command, "int main(void) {{ return 0; }}\n") else(e):
+    return bad("cannot run " + e.msg)
+  return bad("`{x.name}` is not installed: neither pkg-config nor the linker knows `{x.from}`") if out.code != 0
+  return bad("`{x.name}` is installed, but only pkg-config could tell its version, and does not know `{x.from}`. Leave out `version`, or install what is missing") if x.pin != ""
+  Installed(version: "", flags: flags)
+
+# ------------------------------------------------------------- compiling
+
+# The C files that `sources` names, below the folder of the library
+fn sources(x: CLib, at: Str, fs: cap Fs) -> [Str] | IoError:
+  var out: [Str] = []
+  for s in x.sources:
+    var found = [""]
+    for part in s.split("/"):
+      continue if part == "" or part == "."
+      var next: [Str] = []
+      for f in found:
+        if part.contains("*"):
+          for n in fs.list(path.join(at, f)) ?? []:
+            if fits(n, part) and not n.starts_with(".") and not manifest.has_control(n):
+              next.push!(path.join(f, n))
+        else if there(path.join(at, path.join(f, part))):
+          next.push!(path.join(f, part))
+      found = next
+    return bad("`{x.name}` has no file `{s}`, which `sources` names" + (if is_download(x) then ". Links in an archive are left out" else "")) if found.is_empty()
+    for f in found:
+      if not out.contains(f):
+        out.push!(f)
+  out
+# Whether a name fits a pattern in which `*` stands for any letters
+fn fits(name: Str, pattern: Str) -> Bool:
+  let parts = pattern.split("*")
+  let last = parts[parts.len() - 1]
+  return name == pattern if parts.len() == 1
+  return false if not name.starts_with(parts[0]) or name.len() < parts[0].len() + last.len() or not name.ends_with(last)
+  var rest = name[parts[0].len()..name.len() - last.len()]
+  for p in parts[1..parts.len() - 1]:
+    let i = rest.find(p) else:
+      return false
+    rest = rest[i + p.len()..rest.len()]
+  true
+
+# The commands for `locked.water`: one for each file, which it finds below `src`. Its results are numbered, because two files can have
+# the same name in different folders.
+fn commands(x: CLib, files: [Str], cc: Str) -> [Str]:
+  var out: [Str] = []
+  for i in 0..files.len():
+    # The C compiler has temporary files.
+    var words = ["env", "TMPDIR=out", cc, "-O2", "-w"]
+    for d in x.include:
+      words.push!("-I" + path.join("src", d))
+    for d in x.defines:
+      words.push!("-D" + d)
+    for f in x.flags:
+      words.push!(f)
+    for w in ["-c", path.join("src", files[i]), "-o", object(i)]:
+      words.push!(w)
+    out.push!(words.join("\t"))
+  out
+# The start of the name of a compiled library. The ones of the project's own code change often, so old ones are removed.
+const OWN = "libwater-own-"
+const MADE = "libwater-c-"
+fn object(i: Int) -> Str:
+  "out/{i}.o"
+
+# Changes whenever a file of the project's own C code may have changed
+fn state(at: Str, depth: Int, fs: cap Fs) -> Str:
+  var out = ""
+  for n in fs.list(at) ?? []:
+    continue if n.starts_with(".")
+    let i = fs.info(path.join(at, n))
+    if i is FileInfo:
+      if not i.is_dir:
+        out += "{n} {i.size} {i.modified}\n"
+      else if depth < 12 and n != "target" and n != "node_modules":
+        out += "{n}/\n" + state(path.join(at, n), depth + 1)
+  out
+
+# ------------------------------------------------------------- downloads
+
+# Puts the archive of a library into the file `to`.
+fn download(x: CLib, to: Str, sys: cap System) -> () | IoError:
+  if x.kind == manifest.C_URL then with_curl(x, to)? else with_git(x, to)?
+  let size = sys.fs.info(to) else(e):
+    return bad(e.msg)
+  let most = if x.kind == manifest.C_URL then MAX_DOWNLOAD else MAX_UNPACKED
+  if size.size > most then bad("`{x.name}` has more than {most / 1048576} MiB") else ()
+
+fn with_curl(x: CLib, to: Str, proc: cap Proc) -> () | IoError:
+  # `-q` comes first: it ignores the settings in the home folder.
+  let command = ["curl", "-q", "--fail", "--silent", "--show-error", "--globoff", "--location", "--max-redirs", "5", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "30", "--speed-limit", "1", "--speed-time", "60", "--max-filesize", str(MAX_DOWNLOAD), "--output", to, "--url", x.from]
+  let out = proc.capture(command, "") else:
+    return bad("`water fetch` needs `curl`")
+  if out.code != 0 then bad("cannot download {x.from}: " + last_line(out.err)) else ()
+
+# Nothing is checked out. So no hook and no filter runs, no submodule is loaded, and what comes is an archive like any other.
+fn with_git(x: CLib, to: Str, proc: cap Proc) -> () | IoError:
+  let repo = to + ".git"
+  var clean = ["env"]
+  for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_TEMPLATE_DIR", "GIT_ALLOW_PROTOCOL", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF"]:
+    clean.push!("-u")
+    clean.push!(v)
+  for w in ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "credential.helper="]:
+    clean.push!(w)
+  for step in [["init", "--quiet", "--bare", "--template=", repo], ["--git-dir=" + repo, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", x.from, x.pin], ["--git-dir=" + repo, "archive", "--format=tar", "--output=" + to, x.pin + "^{{commit}}"]]:
+    var command = clean
+    for w in step:
+      command.push!(w)
+    let out = proc.capture(command, "") else:
+      return bad("`water fetch` needs `git`")
+    return bad("cannot get commit {x.pin} of {x.from}: " + last_line(out.err)) if out.code != 0
+  ()
+# What a server sends can be part of a message, so nothing in it may move the cursor.
+fn last_line(s: Str) -> Str:
+  let all = s.trim().lines()
+  return "no reason given" if all.is_empty()
+  # In the brackets of a list and the quotes of a text
+  let quoted = str([all[all.len() - 1]])
+  quoted[2..quoted.len() - 2].replace("\\\"", "\"")
+
+# Makes a new folder for some work, with the empty folder `out` in it. What a stopped compiler left behind goes away after a day.
+fn workshop(cache: Str, id: Str, sys: cap System, clock: cap Clock) -> Str | IoError:
+  let all = path.join(cache, "c")
+  let day = 86400 * 1000000000
+  let now = clock.now()
+  for n in sys.fs.list(all) ?? []:
+    let i = sys.fs.info(path.join(all, n))
+    if i is FileInfo:
+      if n.starts_with("new-") and now - i.modified > day:
+        remove_all(path.join(all, n))
+      else if n.starts_with(OWN) and now - i.modified > 7 * day:
+        let _ = sys.fs.remove(path.join(all, n))
+  let dir = path.join(all, "new-" + id)
+  let _ = path.make_dirs(path.join(dir, "out")) else(e):
+    return bad(e.msg)
+  dir
+
+# Removes a folder with everything in it. A link is removed, and what it leads to stays.
+fn remove_all(dir: Str, fs: cap Fs):
+  for x in fs.entries(dir) ?? []:
+    let p = path.join(dir, x.name)
+    if x.is_dir:
+      remove_all(p)
+    else:
+      let _ = fs.remove(p)
+  let _ = fs.remove(dir)

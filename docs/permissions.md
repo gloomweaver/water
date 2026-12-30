@@ -167,6 +167,7 @@ The file is optional, stands in the project's top folder, and **is data that nev
 * **`bins`:** more programs of the project. `water run --bin worker` starts this one, and `build`, `check`, `test` and `ir` take `--bin` too. Each has a `main` and `caps` of its own; without `caps`, those of `app` hold. They belong to the file, so `water run src/worker.water` has them as well. The program gets the name of its entry. What stands after `--` goes to the program: `water run --bin worker -- --verbose`.
 * **`libs`:** A library is a folder `libs/NAME/` with a `project.water` of its own; nothing is downloaded. Its version has to begin with the one that is written here. `import stripe` loads its `main`, and `import stripe.schema` the file `schema.water` next to that. The libraries of a library are in `libs/` of the project too.
 * **Ceiling of a library:** No function of it that the program uses may ask for more than `caps`, whatever the caller holds. A plain `cap Net` asks for all of `Net`. Without `caps` the library is pure. The error names the function, what it asks for and the line to add. Only the project's own file decides, also for a library that a library uses. `std`, and capabilities that programs declare themselves, need no entry.
+* **`c_libs`:** The C libraries of the project, see [c.md](c.md#libraries-of-a-project). Only the project's own file counts here too: what a library in `libs/` needs has to stand in it.
 * **`macros`:** A macro asks for a capability at the end of its parameters, `macro sql_check(query, fs: cap Fs):`, and gets it with the limits from here. A macro of a library is `stripe.schema:`. Only `Fs` with `read`, and `Proc` with `exec`, are possible, and no rule can lead out of the project's folder, where its paths start. `std.embed` has macros that put files into the program. `[choice]`
 * **`env("NAME", default: "text")`** is read when building, and its value is plain text in a rule. `..` and absolute paths are errors.
 * `project.local.water`, which git should ignore, may replace `let` lines. `WATER_DENY="Proc, Fs.write"` takes away for one build. `water config` prints the result as JSON.
@@ -183,7 +184,8 @@ Programs that run **while building** run in a sandbox of the operating system: m
 * **Other processes:** On Linux, they cannot be seen, not even by name. On macOS, a program that a macro starts can ask the system for the arguments and the environment of your other programs, and the sandbox has no rule against that.
 * **Opening a project in an editor runs its macros**, as `water check` does. What a macro reads can end up in the code that it writes. So look at `macros:` in the `project.water` of a project that you do not trust.
 * **If the system has no sandbox, the build stops** and says so. `--no-sandbox` goes on without one. Nothing else turns it off.
-* The C compiler, which reads headers and links programs, is not in the sandbox.
+* The C compiler is not in the sandbox when it reads headers and links programs. When it compiles the `sources` of `c_libs`, it is: it reads only that library and
+  what the system has, and writes only its result.
 
 ## The lockdown of the finished program
 

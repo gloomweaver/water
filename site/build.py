@@ -331,7 +331,7 @@ for name in ["compiler", "std", "runtime"]:
 must(WATER, "run", "compiler/embed.water", cwd=EDITOR)
 COMPILER = EDITOR / "compiler"
 shutil.copy(HERE / "editor/live.water", COMPILER)
-(COMPILER / "files.water").write_text(re.sub(r'(?m)^const (RUNTIME|EVAL|TLS|PROBE|LLDB) = ".*"$', r'const \1 = ""', (COMPILER / "files.water").read_text()))
+(COMPILER / "files.water").write_text(re.sub(r'(?m)^const (RUNTIME|EVAL|TLS|PROBE|UNPACK|LOCKED|LLDB) = ".*"$', r'const \1 = ""', (COMPILER / "files.water").read_text()))
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
     asyncify = ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]

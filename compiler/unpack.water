@@ -1,0 +1,228 @@
+# Checks and unpacks an archive that nobody has looked at yet. `water fetch` builds this program when it needs it, and starts it in a new
+# folder with the file `archive` in it. The operating system holds it to that folder.
+#
+#   unpack CHECKSUM    a packed archive with this SHA-256. With `-`, it only prints the one that it has
+#   unpack tar         an archive that is not packed, and has been checked
+#
+# It writes to `out/`, and prints `sum CHECKSUM` and `done FILES LINKS`.
+import std.crypto
+import std.encoding
+import std.gzip
+import std.io
+
+const MAX_SIZE = 1073741824
+const MAX_ENTRIES = 100000
+const BLOCK = 512
+
+error Bad:
+  msg: Str
+type Fail = Bad | IoError | FsError | gzip.GzipError
+
+fn main(out: cap Stdio, env: cap Env, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> Int:
+  let done = run(env.args().get(0) ?? "-") else(e):
+    out.eprint(e.msg)
+    return 1
+  done
+fn run(want: Str, out: cap Stdio, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> Int | Fail:
+  if want != "tar":
+    let sum = encoding.hex(crypto.sha256(fs.read("archive")?))
+    out.print("sum {sum}")
+    return 0 if sum != want
+  let file = fs.open("archive")?
+  with raw: io.Source = io.FileSource(file: file, fs: fs)
+  var all = Tar(packed: want != "tar", from: gzip.Reader(max: MAX_SIZE))
+  all.unpack!(raw)?
+  out.print("done {all.files} {all.links}")
+  0
+
+const FILE = 1
+const FOLDER = 2
+const LINK = 3
+# What is known about one path
+struct Seen:
+  path: Str
+  kind: Int
+
+struct Tar:
+  packed: Bool
+  from: gzip.Reader
+  buf: Str = ""
+  at: Int = 0
+  files: Int = 0
+  links: Int = 0
+  entries: Int = 0
+  total: Int = 0
+  # By the path in small letters, because some systems do not tell `A` from `a`
+  seen: Map<Str, Seen> = Map()
+
+  # The next `n` bytes, or fewer at the end
+  fn take(self: inout Self, n: Int, raw: cap io.Source) -> Str | Fail:
+    while self.buf.len() - self.at < n:
+      let more = if self.packed then self.from.read!(65536, raw)? else raw.read(65536)?
+      break if more == ""
+      self.buf = self.buf[self.at..self.buf.len()] + more
+      self.at = 0
+    let end = min(self.at + n, self.buf.len())
+    let s = self.buf[self.at..end]
+    self.at = end
+    s
+  fn exact(self: inout Self, n: Int, raw: cap io.Source) -> Str | Fail:
+    let s = self.take!(n, raw)?
+    if s.len() == n then s else Bad(msg: "the archive ends in the middle of a file")
+
+  fn unpack(self: inout Self, raw: cap io.Source, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
+    # What the headers before a file say about it
+    var name = ""
+    var length = -1
+    while true:
+      let h = self.take!(BLOCK, raw)?
+      # Two empty blocks are the end. Some archives have none.
+      break if h == "" or h == "\0".repeat(BLOCK)
+      return Bad(msg: "this is not a tar archive") if h.len() < BLOCK or not is_header(h)
+      self.entries += 1
+      return Bad(msg: "the archive has more than {MAX_ENTRIES} entries") if self.entries > MAX_ENTRIES
+      let kind = h[156..157]
+      let size = if length >= 0 then length else number(h[124..136])?
+      return Bad(msg: "the archive has more than 1 GiB") if size > MAX_SIZE - self.total
+      let pad = (BLOCK - size % BLOCK) % BLOCK
+      if kind == "L" or kind == "K" or kind == "x" or kind == "g":
+        let own = number(h[124..136])?
+        return Bad(msg: "the archive has a header that is too long") if own > 1048576
+        let text = self.exact!(own, raw)?
+        self.exact!((BLOCK - own % BLOCK) % BLOCK, raw)?
+        if kind == "L":
+          name = until_zero(text)
+        else if kind == "x":
+          for r in records(text)?:
+            return Bad(msg: "the archive has a file with holes, which Water cannot unpack") if r.key.starts_with("GNU.sparse")
+            if r.key == "path":
+              name = r.value
+            else if r.key == "size":
+              length = r.value.parse_int() ?? -1
+              return Bad(msg: "the archive has a broken header") if length < 0
+        continue
+      let prefix = until_zero(h[345..500])
+      # Only the newer kind of header has this field.
+      let short = if h[257..263] == "ustar\0" and prefix != "" then prefix + "/" + until_zero(h[0..100]) else until_zero(h[0..100])
+      let full = if name != "" then name else short
+      name = ""
+      length = -1
+      let path = checked(full)?
+      if kind == "5" or full.ends_with("/") and (kind == "0" or kind == "\0"):
+        return Bad(msg: "the archive has a folder with content: {shown(full)}") if size != 0
+        if path != "":
+          self.folder!(path)?
+      else if kind == "1" or kind == "2":
+        return Bad(msg: "the archive has a link with content: {shown(full)}") if size != 0
+        self.add!(path, LINK)?
+        self.links += 1
+      else if kind == "0" or kind == "\0" or kind == "7":
+        let above = path[0..last_slash(path)]
+        if above != "":
+          self.folder!(above)?
+        self.add!(path, FILE)?
+        self.files += 1
+        self.total += size
+        let f = fs.create("out/" + path)?
+        var left = size
+        while left > 0:
+          let s = self.exact!(min(left, 65536), raw)?
+          fs.write_part(f, s)?
+          left -= s.len()
+        fs.close(f)
+        self.exact!(pad, raw)?
+      else:
+        return Bad(msg: "the archive has something that is neither a file nor a folder: {shown(full)}")
+    if self.files == 0 then Bad(msg: "the archive has no files") else ()
+
+  # Makes a folder and those above it.
+  fn folder(self: inout Self, path: Str, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
+    let old = self.seen.get(path.lower())
+    if old is Seen:
+      return if old.kind == FOLDER and old.path == path
+      return clash(old.path, path)
+    let above = path[0..last_slash(path)]
+    if above != "":
+      self.folder!(above)?
+    self.add!(path, FOLDER)?
+    fs.make_dir("out/" + path)?
+  fn add(self: inout Self, path: Str, kind: Int) -> () | Fail:
+    return Bad(msg: "the archive has a file without a name") if path == ""
+    let old = self.seen.get(path.lower())
+    return clash(old.path, path) if old is Seen
+    self.seen.set!(path.lower(), Seen(path: path, kind: kind))
+    ()
+
+fn clash(a: Str, b: Str) -> Bad:
+  if a == b then Bad(msg: "the archive has two entries with the name {shown(a)}") else Bad(msg: "the archive has names that are the same on some systems: {shown(a)} and {shown(b)}")
+fn last_slash(p: Str) -> Int:
+  var i = p.len()
+  while i > 0 and p[i - 1] != U8('/'):
+    i -= 1
+  max(i - 1, 0)
+
+# The path without `.` and empty parts, or why nobody may write there
+fn checked(path: Str) -> Str | Bad:
+  return Bad(msg: "the archive has an absolute path: {shown(path)}") if path.starts_with("/")
+  for i in 0..path.len():
+    let c = path[i]
+    return Bad(msg: "the archive has a name with a control character or a backslash: {shown(path)}") if c < 32 or c == 127 or c == U8('\\')
+  var parts: [Str] = []
+  for x in path.split("/"):
+    return Bad(msg: "the archive has a path that leads out of its folder: {shown(path)}") if x == ".."
+    if x != "" and x != ".":
+      parts.push!(x)
+  parts.join("/")
+# For a message: nothing in it can move the cursor or look like another line.
+fn shown(path: Str) -> Str:
+  let s = str([if path.len() > 200 then path[0..200] else path])
+  s[1..s.len() - 1]
+
+# ------------------------------------------------------------- headers
+
+fn until_zero(s: Str) -> Str:
+  s[0..s.find("\0") ?? s.len()]
+# The sum of all bytes, with spaces in place of the sum itself
+fn is_header(h: Str) -> Bool:
+  var sum = 0
+  for i in 0..BLOCK:
+    sum += if i >= 148 and i < 156 then 32 else Int(h[i])
+  let want = number(h[148..156]) else:
+    return false
+  sum == want
+# Octal digits, or a number in bytes if the first bit is set
+fn number(s: Str) -> Int | Bad:
+  let bad = Bad(msg: "the archive has a broken header")
+  var n = 0
+  if s[0] >= 128:
+    return bad if s[0] != 128
+    for i in 1..s.len():
+      return bad if n > 0xffffffffffff
+      n = n * 256 + Int(s[i])
+    return n
+  let digits = until_zero(s).trim()
+  for i in 0..digits.len():
+    return bad if digits[i] < 48 or digits[i] > 55
+    n = n * 8 + Int(digits[i]) - 48
+  n
+struct Record:
+  key: Str
+  value: Str
+# `LENGTH KEY=VALUE` and a line end, one after the other
+fn records(s: Str) -> [Record] | Bad:
+  let bad = Bad(msg: "the archive has a broken header")
+  var out: [Record] = []
+  var at = 0
+  while at < s.len():
+    let rest = s[at..s.len()]
+    let space = rest.find(" ") else:
+      return bad
+    return bad if space > 9
+    let n = rest[0..space].parse_int() ?? 0
+    return bad if n < space + 2 or n > rest.len() or rest[n - 1..n] != "\n"
+    let line = rest[space + 1..n - 1]
+    let eq = line.find("=") else:
+      return bad
+    out.push!(Record(key: line[0..eq], value: line[eq + 1..line.len()]))
+    at += n
+  out

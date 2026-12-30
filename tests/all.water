@@ -1,8 +1,11 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [debug] [tls]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
 import std.path
+import std.crypto
+import std.encoding
+import std.gzip
 import std.json
 import std.random
 
@@ -83,6 +86,9 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for f in tests_in("tests/check", ".txt")?:
       for c in cases(sys.fs.read(f)?):
         jobs.push!(Job(kind: "same", name: f + ": " + c.name, src: c.src, want: c.want))
+  if wanted(parts, "c_libs"):
+    c_libs(&jobs)
+    downloads(set)?
   if wanted(parts, "project"):
     let parts = sys.fs.read("tests/project/cases.txt")?.split("\n=== ")
     for part in parts[1..parts.len()]:
@@ -189,6 +195,8 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "still" -> still(j, set)
     "option" -> option(j, set, w)
     "project" -> in_project(j, set, w)
+    "archive" -> fetched(j, set)
+    "c library" -> with_c(set)
     "debug" -> debugged(j, set, w)
     "names" -> named(set)
     "lldb" -> in_lldb(j, set)
@@ -510,6 +518,141 @@ fn in_project(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let o = sys.proc.capture(command, "")?
   let got = o.out + (if o.code == 0 then "" else o.err.lines().get(0) ?? "")
   differs(last[line..last.len()].trim(), got.trim(), o.err)
+
+# ------------------------------------------------------------- C libraries
+
+# One entry of an archive. `kind` is the letter that tar has for it.
+fn entry(name: Str, kind: Str, data: Str, size: Str) -> Str:
+  let sum_at = "\0".repeat(100 - name.len()) + "0000644\0" + "0000000\0" + "0000000\0" + size + "\0" + "00000000000\0"
+  let rest = kind + "target" + "\0".repeat(94) + "ustar\0" + "00" + "\0".repeat(247)
+  var sum = 256
+  let head = name + sum_at + rest
+  for i in 0..head.len():
+    sum += Int(head[i])
+  name + sum_at + octal(sum, 6) + "\0 " + rest + data + "\0".repeat((512 - data.len() % 512) % 512)
+fn octal(n: Int, digits: Int) -> Str:
+  var out = ""
+  var left = n
+  for _ in 0..digits:
+    out = str(left % 8) + out
+    left = left / 8
+  out
+fn file(name: Str, data: Str) -> Str:
+  entry(name, "0", data, octal(data.len(), 11))
+fn special(name: Str, kind: Str) -> Str:
+  entry(name, kind, "", octal(0, 11))
+# A line of an extended header. It counts itself.
+fn record(text: Str) -> Str:
+  let n = text.len() + (if text.len() < 96 then 4 else 5)
+  "{n} {text}\n"
+fn extended(text: Str) -> Str:
+  entry("more", "x", text, octal(text.len(), 11))
+
+# `src` is the archive before it is packed, and `want` what `water fetch` says about it.
+fn c_libs(jobs: inout [Job]):
+  let end = "\0".repeat(1024)
+  let good = file("top/a.c", "int a(void) {{ return 1; }}\n")
+  let refused = "cannot unpack `lib`: the archive has "
+  for c in [
+    ["a good one", good + end, "unpacked 1 file"],
+    ["without an end", good, "unpacked 1 file"],
+    ["links are left out", good + special("top/x", "2") + special("top/y", "1") + end, "unpacked 1 file, left out 2 links"],
+    ["a long name", extended(record("path=top/" + "n".repeat(120) + ".c")) + file("short", "x") + end, "unpacked 1 file"],
+    ["a path outside", good + file("top/../../evil", "x") + end, refused + "a path that leads out of its folder: \"top/../../evil\""],
+    ["a path outside in a second header", extended(record("path=../evilevil")) + file("short", "x") + end, "cannot unpack `lib`: "],
+    ["an absolute path", good + file("/tmp/evil", "x") + end, refused + "an absolute path: \"/tmp/evil\""],
+    ["a file through a link", good + special("top/x", "2") + file("top/x/evil", "x") + end, refused + "two entries with the name \"top/x\""],
+    ["a file in place of a link", good + special("top/x", "2") + file("top/x", "x") + end, refused + "two entries with the name \"top/x\""],
+    ["a name twice", good + good + end, refused + "two entries with the name \"top/a.c\""],
+    ["names that differ in one letter's size", good + file("top/A.c", "x") + end, refused + "names that are the same on some systems: \"top/a.c\" and \"top/A.c\""],
+    ["folders that differ in one letter's size", good + file("TOP/b.c", "x") + end, refused + "names that are the same on some systems: \"top\" and \"TOP\""],
+    ["a file below a file", good + file("top/a.c/b", "x") + end, refused + "two entries with the name \"top/a.c\""],
+    ["a device", good + special("top/null", "3") + end, refused + "something that is neither a file nor a folder: \"top/null\""],
+    ["a pipe", good + special("top/pipe", "6") + end, refused + "something that is neither a file nor a folder: \"top/pipe\""],
+    ["a control character", good + file("top/\x1b[2J", "x") + end, refused + "a name with a control character or a backslash: \"top/\\x1b[2J\""],
+    ["a backslash", good + file("top\\..\\evil", "x") + end, refused + "a name with a control character or a backslash: \"top\\\\..\\\\evil\""],
+    ["a size that is not true", good + entry("top/b", "0", "x", octal(5000, 11)) + end, "cannot unpack `lib`: the archive ends in the middle of a file"],
+    ["a size that is too large", good + entry("top/b", "0", "x", "77777777777") + end, refused + "more than 1 GiB"],
+    ["a size that is negative", good + entry("top/b", "0", "x", "\x7f".repeat(11)) + end, refused + "a broken header"],
+    ["a link with content", good + entry("top/x", "2", "x", octal(1, 11)) + end, refused + "a link with content: \"top/x\""],
+    ["a wrong sum", good + "x" + file("top/b", "x") + end, "cannot unpack `lib`: this is not a tar archive"],
+    ["nothing in it", end, refused + "no files"],
+    ["no archive", "hello", "cannot unpack `lib`: this is not a tar archive"]
+  ]:
+    jobs.push!(Job(kind: "archive", name: c[0], src: c[1], want: c[2]))
+  jobs.push!(Job(kind: "c library", name: "from its download to a program"))
+
+# In place of `curl`: a program that gives out files of the folder `$SERVED`
+fn downloads(set: Setup, sys: cap System) -> () | Fail:
+  path.make_dirs(set.dir + "/bin")?
+  let curl = set.dir + "/bin/curl"
+  sys.fs.write(curl, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case $1 in --output) to=$2 ;; --url) url=$2 ;; esac\n  shift\ndone\n[ -f \"$SERVED/${{url##*/}}\" ] || {{ echo 'curl: (22) 404' >&2; exit 22; }}\ncp \"$SERVED/${{url##*/}}\" \"$to\"\n")?
+  return IoError(msg: "cannot make {curl} a program") if sys.proc.run(["chmod", "+x", curl])? != 0
+# Runs the compiler in the folder of a project, with a cache of its own: the one of the memory tests has a runtime made by another C compiler.
+fn water_in(dir: Str, set: Setup, args: [Str], sys: cap System) -> Output | Fail:
+  let full = if set.water.starts_with("/") then set.water else path.join(sys.env.get("PWD") ?? ".", set.water)
+  var command = ["sh", "-c", "cd \"$0\" && PATH=\"$1:$PATH\" SERVED=. XDG_CACHE_HOME=$2 && export PATH SERVED XDG_CACHE_HOME && shift 2 && exec \"$@\"", dir, set.dir + "/bin", set.dir + "/c-cache", full]
+  for a in args:
+    command.push!(a)
+  sys.proc.capture(command, "")
+fn c_project(dir: Str, packed: Str, lines: Str, sys: cap System) -> () | Fail:
+  path.make_dirs(dir + "/.git")?
+  sys.fs.write(dir + "/lib.tar.gz", packed)?
+  sys.fs.write(dir + "/project.water", "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    url: \"https://example.com/lib.tar.gz\"\n    sources: [\"*.c\"]\n{lines}")?
+fn sum_line(packed: Str) -> Str:
+  "    sha256: \"{encoding.hex(crypto.sha256(packed))}\"\n"
+fn fetched(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  # Each has a checksum of its own, and so a place of its own in the cache.
+  let dir = "{set.dir}/archive-" + j.name.replace(" ", "-").replace("'", "")
+  let packed = gzip.pack(j.src)
+  c_project(dir, packed, sum_line(packed))?
+  let o = water_in(dir, set, ["fetch"])?
+  let left = sys.fs.info("{set.dir}/c-cache/water/c/{encoding.hex(crypto.sha256(packed))}").has_value()
+  return "  something was unpacked" if left != j.want.starts_with("unpacked")
+  return "  want {j.want}\n  got  {o.out}{o.err}" if not (o.out + o.err).contains(j.want) or (o.code == 0) != left
+  ""
+
+# All steps with one library, and what stops it
+fn with_c(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/with-c"
+  let end = "\0".repeat(1024)
+  # The second archive tries to read a file of the project, which is outside of the library.
+  let packed = gzip.pack(file("top/a.c", "#include \"a.h\"\nint a(void) {{ return b() + N; }}\n") + file("top/b.c", "int b(void) {{ return 1; }}\n") + file("top/include/a.h", "int a(void); int b(void);\n") + end)
+  let evil = gzip.pack(file("top/a.c", "#include \"{dir}/secret.h\"\nint a(void) {{ return SECRET; }}\n") + file("top/include/a.h", "int a(void);\n") + end)
+  let more = "    include: [\"include\"]\n    defines: [\"N=41\"]\n"
+  c_project(dir, packed, more)?
+  sys.fs.write(dir + "/secret.h", "#define SECRET 7\n")?
+  sys.fs.write(dir + "/main.water", "#import \"a.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.a()))\n")?
+  let sum = sum_line(packed)
+  let wrong = "    sha256: \"{"0".repeat(64)}\"\n"
+  for step in [
+    ["run", more, "`lib` has no checksum; run `water fetch`"],
+    ["fetch", more, "`lib` has no checksum. If you trust this download, add\n{sum}"],
+    ["fetch", more + wrong, "`lib` has another checksum than project.water says, so it was not unpacked"],
+    ["check", more + sum, "`lib` is not downloaded; run `water fetch`"],
+    ["fetch", more + sum, "lib: unpacked 3 files\n"],
+    ["fetch", more + sum, "lib: already here\n"],
+    ["run", more + sum, "42\n"],
+    ["run --backend=llvm", more.replace("41", "4") + sum, "5\n"],
+    ["run", more.replace("*.c", "x.c").replace("N=41", "M") + sum, "the C library `lib` does not compile:\n"]
+  ]:
+    c_project(dir, packed, step[1])?
+    let o = water_in(dir, set, step[0].split(" "))?
+    return "  {step[0]}: want {step[2]}\n  got {o.code} {o.out}{o.err}" if not (o.out + o.err).contains(step[2])
+  c_project(dir, evil, more + sum_line(evil))?
+  let _ = water_in(dir, set, ["fetch"])?
+  let o = water_in(dir, set, ["run"])?
+  return "  C code could include a file from outside: {o.out}{o.err}" if o.code == 0 or not o.err.contains("does not compile") or not o.err.contains("secret.h")
+  # Code of the project itself, which is compiled again when it changes
+  let own = "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    path: \"own\"\n    sources: [\"src/a*.c\"]\n"
+  sys.fs.write(dir + "/project.water", own)?
+  path.make_dirs(dir + "/own/src")?
+  sys.fs.write(dir + "/own/a.h", "int a(void);\n")?
+  for n in ["3", "44"]:
+    sys.fs.write(dir + "/own/src/a1.c", "int a(void) {{ return {n}; }}\n")?
+    let o = water_in(dir, set, ["run"])?
+    return "  own code: want {n}, got {o.out}{o.err}" if o.out != n + "\n"
+  ""
 
 # ------------------------------------------------------------- editors
 
