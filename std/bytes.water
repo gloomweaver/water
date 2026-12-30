@@ -22,6 +22,11 @@ fn find(s: Str, b: U8) -> Int?:
   let want = Simd.splat<U8, 16>(b)
   let n = s.len()
   var i = 0
+  # It is often near.
+  while i + 16 <= n and i < 64:
+    let bits = Simd.load<U8, 16>(s, at: i).eq(want).bits()
+    return i + bits.trailing_zeros() if bits != 0
+    i += 16
   # Eight or four vectors at once, and one test for all of them.
   while i + 128 <= n:
     break if within_both(s[i..i + 128], want)
@@ -33,6 +38,10 @@ fn find(s: Str, b: U8) -> Int?:
     let bits = Simd.load<U8, 16>(s, at: i).eq(want).bits()
     return i + bits.trailing_zeros() if bits != 0
     i += 16
+  # The last 16 bytes again, without those that were looked at
+  if n >= 16:
+    let bits = Simd.load<U8, 16>(s, at: n - 16).eq(want).bits() >> 16 - (n - i)
+    return if bits != 0 then i + bits.trailing_zeros() else None
   while i < n:
     return i if s[i] == b
     i += 1
@@ -70,9 +79,13 @@ fn count(s: Str, b: U8) -> Int:
       sum = sum + hits(s[i..i + 64], want, one, zero)
       i += 64
     c += sum.sum()
+  var sum = zero
   while i + 16 <= n:
-    c += Simd.load<U8, 16>(s, at: i).eq(want).pick(one, zero).sum()
+    sum = sum + Simd.load<U8, 16>(s, at: i).eq(want).pick(one, zero)
     i += 16
+  c += sum.sum()
+  if n >= 16:
+    return c + (Simd.load<U8, 16>(s, at: n - 16).eq(want).bits() >> 16 - (n - i)).count_ones()
   while i < n:
     if s[i] == b:
       c += 1
