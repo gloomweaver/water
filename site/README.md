@@ -29,6 +29,7 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
   A worker loads it when somebody reaches for the code. `../compiler/wasm.water` turns programs into WebAssembly there, and `wasm/alone.c` is their runtime, with `alone.js`.
   Each run has a worker of its own. A program reaches only the functions in `wasm/water.js`: output, input, clock, random numbers, files in
   memory, and the network of `editor/net.js`, which is made up and starts with the addresses of `table.json`. Macros run there, too: `live.water` gives the compiler a `Proc` that builds
-  them with `wasm.water`.
+  them with `wasm.water`. `editor/modules/` has what programs can import only there. For a `main` that asks for `cap canvas.Canvas`,
+  `live.water` puts the one of `editor/screen.water` around it, and `editor/screen.js` draws.
 * `wasm/` runs programs as WebAssembly. `wasm.c` is the runtime without an operating system, and `water.js` is what a program reaches of the page.
 * `fonts/` has OpenMono and Anton with their license, the SIL Open Font License 1.1.

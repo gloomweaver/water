@@ -15,6 +15,7 @@ EXAMPLES = [  # file, tab, what to do with it
     ("tasks", "tasks", "tasks take turns here. at home, each one has a thread."),
     ("serve", "server", "run it, sign the wall, and look at what it wrote into its folder."),
     ("ask", "client", "the limit refuses one address. allow it, or change what the other one answers."),
+    ("rain", "canvas", "run it and move the pointer. then change the rain."),
     ("overflow", "overflow", "run it and see where it stops. `*%` lets the number wrap."),
     ("dropped", "error", "a full disk gets lost. pass it on with `?`, or drop it with `let _ =`."),
     ("arm", "match", "nobody said what rain costs. add an arm, or take it off the menu."),
@@ -26,13 +27,22 @@ EXAMPLES = [  # file, tab, what to do with it
 POLICY = "default-src 'none'; connect-src 'self'; worker-src blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; font-src data:; img-src 'self' data:; base-uri 'none'; form-action 'none'"
 
 
+def compiling():  # the script that runs the compiler, with the files next to `main.water`
+    files = {f"/{p.name}": p.read_text() for p in [*sorted((HERE / "modules").glob("*.water")), HERE / "screen.water"]}
+    return f"const MODULES = {js(files)};\n" + (HERE / "compile.js").read_text()
+
+
+def js(value):
+    return json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
+
+
 def recorded(code):  # what the module says about it, run as the page does
     script = """globalThis.fs = require("fs"); for (const at of [1, 2]) eval(fs.readFileSync(process.argv[at], "utf8"));
-eval(fs.readFileSync(process.argv[3], "utf8") + "; globalThis.compile = compile");
+eval(process.argv[3] + "; globalThis.compile = compile");
 const module = (at) => new WebAssembly.Module(fs.readFileSync(process.argv[at]));
 const r = compile(module(4), module(5), fs.readFileSync(0, "utf8"), ["check", ...process.argv.slice(6)], new Map());
 if (r.stopped) throw new Error(r.stopped); process.stdout.write(r.out)"""
-    return subprocess.run(["node", "-e", script, HERE.parent / "wasm/water.js", HERE.parent / "wasm/alone.js", HERE / "compile.js", recorded.module, recorded.runtime, *json.loads((HERE / "table.json").read_text())], input=code, capture_output=True, text=True, check=True).stdout
+    return subprocess.run(["node", "-e", script, HERE.parent / "wasm/water.js", HERE.parent / "wasm/alone.js", compiling(), recorded.module, recorded.runtime, *json.loads((HERE / "table.json").read_text())], input=code, capture_output=True, text=True, check=True).stdout
 
 
 def write(public, compiler, runtime, fonts, icon, address, version):  # `compiler` is a module, `runtime` the file of one, `fonts` the style that has them
@@ -47,7 +57,6 @@ def write(public, compiler, runtime, fonts, icon, address, version):  # `compile
     size = subprocess.run(["gzip", "-9c", recorded.module], capture_output=True, check=True).stdout
     body = read("body.html").replace("%%GH%%", GITHUB).replace("%%VERSION%%", version).replace("%%SIZE%%", f"{round(len(size) / 1e4) * 10} KB")
     body = body.replace("%%TABS%%", "".join(f'<button role="tab">{html.escape(tab)}</button>' for _, tab, _ in EXAMPLES))
-    js = lambda value: json.dumps(value, ensure_ascii=False).replace("<", "\\u003c")
     about = "Write and run Water in the browser, with the real compiler."
     (public / "try.html").write_text(f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Try Water</title>
@@ -64,10 +73,10 @@ def write(public, compiler, runtime, fonts, icon, address, version):  # `compile
 {(HERE.parent / "wasm/water.js").read_text()}{(HERE.parent / "wasm/alone.js").read_text()}
 </script>
 <script type="text/plain" id="compiler">
-{read("compile.js")}{read("worker.js")}
+{compiling()}{read("worker.js")}
 </script>
 <script type="text/plain" id="runner">
-{read("net.js")}{read("runner.js")}
+{read("net.js")}{read("screen.js")}{read("runner.js")}
 </script>
 <script>
 const COMPILER = "compiler.wasm?{hashlib.sha256(compiler).hexdigest()[:8]}"; // so that no older copy in a cache is taken for it
@@ -79,6 +88,7 @@ const TABLE = {js(json.loads(read("table.json")))}; // what the made-up addresse
 {read("assist.js")}
 {read("run.js")}
 {read("network.js")}
+{read("canvas.js")}
 to("");
 fresh();
 open(0);

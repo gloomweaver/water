@@ -65,7 +65,8 @@ function built(r) {
     happened(data);
   };
   mine.onerror = (e) => mine === runner && ended({ code: 134, stopped: e.message, ms: 0 });
-  mine.postMessage({ runtime: RUNTIME, program: r.program, files: Object.fromEntries(folder), input: input_text, table: table() });
+  const canvas = has("Canvas") ? stretched() : null;
+  mine.postMessage({ runtime: RUNTIME, program: r.program, files: Object.fromEntries(folder), input: input_text, table: table(), canvas }, canvas ? [canvas.canvas] : []);
 }
 function print(pieces) {
   const down = said.scrollTop + said.clientHeight > said.scrollHeight - 8;
@@ -111,6 +112,7 @@ const HERE = {
   Rand: ["random numbers from your browser", "your browser", true],
   Env: ["empty: no arguments, no variables", "empty", true],
   Net: ["the made-up network below, nothing real", "made up, below", true],
+  Canvas: ["the canvas below, its pointer and its keys", "the canvas below", true],
   Proc: ["a page cannot start programs", "none in a page", false],
   Eval: ["needs a compiler of its own", "none in a page", false],
   Ffi: ["there is no C here", "none in a page", false],
@@ -119,10 +121,11 @@ const ALWAYS = ["Stdio", "Fs", "Clock", "Rand", "Env", "Net", "Proc"];
 let caps = [];
 const kind = (type) => /^cap (\w+)/.exec(type)[1];
 let known = []; // for each tab, what the compiler said last about `main`
-const has_net = () => caps.some(([, type]) => kind(type) === "Net");
+const has = (what) => caps.some(([, type]) => kind(type) === what);
+const first_view = () => (has("Canvas") ? "#canvas" : has("Net") ? "#network" : "#folder");
 function reach(r, turned) {
   if (!r.caps) return; // the text has errors and does not say it
-  const had = has_net(), heard = listens;
+  const had = first_view(), heard = listens;
   ({ caps, listens } = known[at] = r);
   refused = new Set(r.refused);
   $("#caps dl").innerHTML = [...new Set([...ALWAYS, ...caps.map(([, type]) => kind(type)).filter((k) => HERE[k])])].map((k) => {
@@ -135,8 +138,8 @@ function reach(r, turned) {
     const all = caps.filter(([, type]) => kind(type) === name).map(([, type]) => type.slice(5 + name.length - 1));
     limits[what] = !all.length ? "main did not ask for it" : all.map((l) => (l ? water(l.slice(1))[0] : "without a limit")).join(", ");
   }
-  if (turned || had !== has_net()) view(has_net() ? "#network" : "#folder");
-  else view($("#folder").hidden ? "#network" : "#folder");
+  $("#to-canvas").hidden = !has("Canvas");
+  view(turned || had !== first_view() ? first_view() : "#" + $("#around").dataset.view);
   if (turned || listens !== heard) picked = listens ? CLIENT : replies[0];
   names();
 }

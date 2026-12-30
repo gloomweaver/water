@@ -1,5 +1,5 @@
 // Runs one program, in a worker of its own, so that it can be stopped at any time. It reaches the files that came with the message, the
-// clock, random numbers and the network of net.js, and nothing else.
+// clock, random numbers, the network of net.js and the canvas of screen.js, and nothing else.
 const MOST = 1 << 20, TIMES = 100000; // bytes of output, and in how many pieces
 const ROOM = 1 << 22, FILES = 1000, NAME = 1000; // for its folder. Its memory has a limit in alone.c's module
 const FULL = -28;
@@ -23,10 +23,11 @@ class Watched extends WaterFiles {
     return r;
   }
 }
-let net, now; // its network and its files
+let net, now, screen; // its network, its files and its canvas
 onmessage = ({ data }) => {
   if (data.program) run(data);
   else if (data.table) net.table = data.table;
+  else if (data.screen) screen?.hear(data.screen);
   else {
     let got = [], begun = performance.now(), over = false;
     net.visit(data.port, data.bytes, (bytes, end) => {
@@ -65,6 +66,7 @@ async function run(data) {
   const timer = setInterval(send, 50); // for programs that wait
   const begun = performance.now(), tape = { all: [], at: 0 };
   net = new WaterNet(data.table, (what) => postMessage(what));
+  if (data.canvas) net.screen = screen = new WaterScreen(data.canvas);
   let r;
   try {
     const runtime = await WebAssembly.compile(Uint8Array.from(atob(data.runtime), (c) => c.charCodeAt(0)));

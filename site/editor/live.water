@@ -19,6 +19,14 @@ import wasm
 const MAIN = "main.water"
 const PROGRAM = "main.wasm"
 const SECOND = 1000000000
+# The canvas is not a capability of the system. A program that asks for it gets another `main` around its own, which makes one with the
+# network of the page.
+const SCREEN = "screen.water"
+# What gets other parameters there
+const HEAD = "fn main(screen_net: cap Net):"
+const CALL = "main.main(screen_view)"
+const CANVAS = "canvas::Canvas"
+const NO_CANVAS = "the system has no `cap Canvas` to give to `main`; bind it with `with`"
 fn main(io: cap Stdio, fs: cap Fs, env: cap Env, inner: cap Proc, rand: cap Rand, clock: cap Clock) -> Int:
   # The compiler builds and starts the programs of macros with the tools of a computer. Here the backend for pages takes their place, and the
   # worker around this program runs the result, which reaches nothing but its input and output.
@@ -61,8 +69,12 @@ fn run(io: cap Stdio, sys: cap driver.System) -> Int:
     io.print(answer(st, args[0], row, unit).write())
     return 0
   let x = driver.look(MAIN, "", [], SECOND, Map(), false)
+  var g = x.g
+  let ts = asked(&g, x.l.p)
+  let draws = ts is[Asked] and not ts.filter(a => g.ts.all[a.t].id == CANVAS).is_empty()
+  let errors = x.g.notes.errors.filter(e => not (draws and e.msg == NO_CANVAS))
   var said = ""
-  for e in x.g.notes.errors:
+  for e in errors:
     said += x.l.show(e) + "\n"
   let i = look.index(x, reader.Pos())
   for w in look.warnings(x, i, 1):
@@ -70,16 +82,14 @@ fn run(io: cap Stdio, sys: cap driver.System) -> Int:
   if args.is_empty():
     let _ = io.write(said)
     return 0
-  var g = x.g
-  if args[0] == "build" and x.g.notes.errors.is_empty():
-    let made = translate()
+  if args[0] == "build" and errors.is_empty():
+    let made = if draws then screened(&g, x.l.p) else translate(MAIN)
     match made:
       e: IoError:
         said += e.msg + "\n"
       _ -> ()
   var out = [json.Member(key: "said", value: json.Json(value: said))]
   # A text with errors may not say what `main` takes. Then the page keeps what it knew.
-  let ts = asked(&g, x.l.p)
   if ts is[Asked]:
     out.push!(json.Member(key: "caps", value: json.Json(value: ts.map(a => json.Json(value: [json.Json(value: a.name), json.Json(value: g.ts.show(a.t))])))))
     let nets = ts.filter(a => g.ts.all[a.t].id == "::Net").map(a => g.ts.all[a.t].limits)
@@ -107,10 +117,49 @@ fn answer(st: lsp.State, what: Str, row: Int, unit: Int, sys: cap driver.System)
   let p = lsp.pos_in(v.i, 1, lsp.point(row, unit))
   if what == "sign" then lsp.signature(v, p) else lsp.hover(st, v, p)
 
-fn translate(sys: cap driver.System) -> () | IoError:
-  let code = driver.compile(MAIN, gen.MAIN, true, false, [], SECOND)?
+fn translate(root: Str, sys: cap driver.System) -> () | IoError:
+  let code = driver.compile(root, gen.MAIN, true, false, [], SECOND)?
   let _ = sys.fs.write(PROGRAM, wasm.translate(code)?.text())
   ()
+# For `main(a: cap Stdio, view: cap canvas.Canvas) -> Int`, that `main` takes the network and `a`, and returns the same.
+fn screened(g: inout emit.Gen, p: prog.Prog, sys: cap driver.System) -> () | IoError:
+  let m = p.mods.len() - 1
+  let f = p.funs[p.mods[m].decls["main"].at]
+  let ps = gen.param_types(&g, p, f, types.Env(module: m)) else(e):
+    return IoError(msg: e.msg)
+  var imports = ""
+  var bundles = ""
+  var params = ["screen_net: cap Net"]
+  var given: [Str] = []
+  for i in 0..ps.len():
+    let t = ps[i].t
+    if g.ts.all[t].id == CANVAS:
+      given.push!("screen_view")
+      continue
+    let parts = g.ts.caps(t)
+    given.push!("p{i}")
+    if g.ts.kind(t) == types.CAPS:
+      let names = parts.map(c => g.ts.show(c)[4..g.ts.show(c).len()])
+      return IoError(msg: "here, `main` takes the canvas by itself and not in a bundle") if parts.map(c => g.ts.all[c].id).contains(CANVAS)
+      bundles += "cap P{i} = {names.join(" + ")}\n"
+      params.push!("p{i}: cap P{i}")
+    else:
+      params.push!("p{i}: {g.ts.show(t)}")
+  let t = g.ts.ty_in!(p, f.ret, types.Env(module: m), f.name.pos) else(e):
+    return IoError(msg: e.msg)
+  var ret: [Str] = []
+  for x in g.ts.members(t):
+    let k = g.ts.all[x].module
+    if k == 0 or k == m:
+      ret.push!((if k == 0 then "" else "main.") + g.ts.show(x))
+    else:
+      ret.push!("m{k}.{g.ts.show(x)}")
+      if not imports.contains(" as m{k}\n"):
+        imports += "import {p.mods[k].name} as m{k}\n"
+  let made = sys.fs.read(SCREEN).value_or("").replace(HEAD, "{bundles}fn main({params.join(", ")}) -> {ret.join(" | ")}:").replace(CALL, "main.main({given.join(", ")})")
+  driver.write(SCREEN, imports + made)?
+  translate(SCREEN)
+
 # The capabilities that `main` takes: the name of each, and its type with the limits. None if the text has no `main` that says so.
 struct Asked:
   name: Str

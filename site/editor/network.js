@@ -6,7 +6,7 @@ let replies, asked = new Map(), listens = false, refused = new Set(), picked = C
 const table = () => new Map(replies.map((r) => [r.at, r.text]));
 
 function view(what) {
-  for (const id of ["#folder", "#network"]) {
+  for (const id of ["#folder", "#network", "#canvas"]) {
     $(id).hidden = id !== what;
     $(`#to-${id.slice(1)}`).setAttribute("aria-pressed", id === what);
   }
@@ -15,6 +15,7 @@ function view(what) {
 }
 $("#to-folder").addEventListener("click", () => view("#folder"));
 $("#to-network").addEventListener("click", () => view("#network"));
+$("#to-canvas").addEventListener("click", () => view("#canvas"));
 
 function names() {
   if (picked === CLIENT && !listens) picked = replies[0] ?? null;
@@ -31,7 +32,7 @@ function names() {
   const add = one(null, "+ address", "", "in");
   const client = one(CLIENT, "your requests", ports.length ? `to :${ports[0]}` : "");
   const out = replies.filter((r) => refused.has(r.at)), label = document.createElement("p");
-  label.textContent = has_net() && out.length ? "refused by the limit:" : "";
+  label.textContent = has("Net") && out.length ? "refused by the limit:" : "";
   $("#hosts").replaceChildren(...(listens ? [client] : []), ...replies.filter((r) => !out.includes(r)).map((r) => one(r, r.at, asked.get(r.at))), add, label, ...out.map((r) => one(r, r.at, "", "refused")));
   $("#client").hidden = picked !== CLIENT;
   $("#reply").hidden = !picked || picked === CLIENT;

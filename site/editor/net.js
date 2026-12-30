@@ -8,10 +8,14 @@ class WaterNet {
   }
   add(o) { this.ends.set(this.next, o); return this.next++; }
   // Whether something can still come from outside
-  open() { return this.listening.size > 0; }
+  open() { return this.listening.size > 0 || !!this.screen; }
 
   connect(host, port, secure) {
     if (port < 1 || port > 65535) return -22;
+    if (host === "canvas" && this.screen) {
+      if (!("Suspending" in WebAssembly)) throw new Error("this browser cannot let a program wait for the next picture. Chrome can, and Safari from version 27");
+      const c = this.end("canvas:1"); c.screen = this.screen; return this.add(c);
+    }
     if (/^(localhost|127\.\d+\.\d+\.\d+|::1)$/.test(host)) {
       const l = this.listening.get(port); if (!l || secure) return -111;
       const [a, b] = this.pair(`127.0.0.1:${port}`, "127.0.0.1:50000");
@@ -42,6 +46,7 @@ class WaterNet {
   }
   write(id, bytes) {
     const c = this.ends.get(id); if (c?.kind !== "conn" || c.finished) return -9;
+    if (c.screen) { c.screen.write(bytes, (b) => { c.inbox.push(b); this.changed(); }); return 0; }
     if (c.answer) { c.sent.push(bytes); this.reply(c); return 0; }
     if (c.client) { c.size += bytes.length; if (c.size > 1 << 22) return -28; c.client(bytes, false); return 0; }
     if (c.other.gone) return -9;
