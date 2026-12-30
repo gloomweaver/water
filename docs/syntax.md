@@ -516,7 +516,7 @@ For debugging there is `dbg(x)`. It writes `x` with its source position to stand
 
 ```water
 fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
-  let cutoff = clock.now() - Duration.hours(24)
+  let cutoff = clock.now() - 24 * 3600.s
   let removed = store.purge_before!(cutoff)
   log.info("purged expired sessions")
   removed

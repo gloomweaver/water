@@ -30,7 +30,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water check file.water` | report errors only |
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
-| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, old names |
+| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output |
 | `water lldb` | print where the script is with which LLDB shows Water values |
@@ -80,9 +80,7 @@ bundles and auto-threading, tasks with
   function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not.
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
-- Library: `cap Fs` reads and writes whole files with `read` and `write`, and has folders and open files, whose functions for the
-  next bytes are `read_part` and `write_part`. `read_next` reads onto the end of a text and uses its memory again. `entries` tells what is in a folder and what kind each thing is, without following links.
-  There are also `Stdio`, `Clock`, `Env`, and basic string and list functions. `lower` and `upper` only change the letters A to Z.
+- The library is small. [library.md](library.md) lists what there is.
 - The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:
   `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
 - A handler for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. Calling one that is
@@ -99,16 +97,8 @@ bundles and auto-threading, tasks with
   and holds only the current token.
 - `cap Net`: TCP connections and listeners, and UDP sockets without broadcast and multicast. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
   or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
-- `cap Proc` runs other programs, with `run(command)` or `capture(command, input)`, or with `start`, `send`,
-  `receive` and `stop` for one that runs next to this one. There is no shell in between. `exit(code)` ends this program.
-- `std.bytes`: `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time.
-- `std.embed`: `embed("assets/logo.png")` puts a file into the program, and `embed_dir("assets")` all files of a folder. `project.water` says
-  which files they may read.
-- `std.path`: parts of paths, walks through folders, and `make_dirs`.
-- `std.test`: `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv` and `FakeStdio`, which stand in for the capabilities of the system in tests.
 - `eval(code, env: {name: value}, caps: [])` runs code from outside. [permissions.md](permissions.md) has its limits. Files that it needs, `libwater_jit.a` and `libwater_eval.a`,
   stand next to `water-cranelift`.
-- `cap Rand` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
   start of `std/cli.water`.
 

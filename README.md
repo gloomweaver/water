@@ -1,7 +1,8 @@
 # Water
 
 Water is a small programming language that compiles to native programs. It manages memory without a garbage collector and without
-lifetimes to write down, and a function can only touch files or the network if its signature says so.
+lifetimes to write down, and a function can only touch files or the network if its signature says so. The compiler checks that, the library
+checks it again before each operation, and the operating system holds the whole program to it, C code included.
 
 It is an experiment, and nobody has audited it. The compiler is written in Water and compiles itself, which so far it has survived.
 
@@ -57,11 +58,11 @@ Then:
 ```sh
 water init hello
 cd hello
-water run main.water
+water run
+water test
 ```
 
-In a project with a `project.water`, `build`, `run`, `check` and `test` need no file name. `water init` writes one.
-It can list more programs, and `water run --bin worker` starts one of them.
+In a project with a `project.water`, which `water init` writes, `build`, `run`, `check` and `test` need no file name.
 
 | Command | Does |
 | --- | --- |
@@ -72,6 +73,7 @@ It can list more programs, and `water run --bin worker` starts one of them.
 | `water test file.water` | run the tests in the file, or in the whole project without one |
 | `water fmt file.water` | format the file |
 | `water lint file.water` | report all errors, and what is unused or never runs |
+| `water config` | print what the project and the environment allow |
 
 There is an [extension for VS Code](editors/vscode/README.md) with each release, which also debugs programs. Other editors can use `water lsp`.
 
@@ -110,8 +112,23 @@ test "works without a disk":
       "dark mode"
     fn write(path: Str, data: Str) -> () | FsError:
       FsError.Denied(path: path, msg: "read-only")
-  assert(load(fs) == "dark mode")
+  assert load(fs) == "dark mode"
 ```
+
+**Limits, checked three times.** A capability can be narrowed, in a type or with values that are only known at run time.
+
+```water
+fn page(name: Str, fs: cap Fs.limit(read: "pages/**")) -> Str | FsError:
+  fs.read("pages/{name}.html")
+
+fn main(io: cap Stdio, fs: cap Fs.limit(read: "pages/**")):
+  io.print(str(page("../../etc/passwd", fs)))    # FsError.Denied
+```
+
+1. **The compiler** rejects a call that passes on more than the caller has, and a path such as `"/etc/passwd"` that stands in the code.
+2. **The library** checks what the program computes, before each operation. Neither `..` nor a link leads out.
+3. **The operating system** gets the capabilities of `main` before the program starts, through Landlock and seccomp on Linux and the sandbox of macOS. So a
+   C library, or a program that yours starts, is held to them too. How far that goes is in [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
 
 **Values.** Assigning a list or struct gives you your own copy. A function that changes its argument says `inout`, and the call shows `&`.
 
@@ -157,8 +174,8 @@ fn cheer(io: cap Stdio):
     io.print("hip hip hooray")
 ```
 
-**Projects.** `project.water` says what the program, each library and each macro may do. A library that asks for more does not
-compile. Files can become a part of the program.
+**Projects.** `project.water` says what each program, each library and each macro may do. A library that asks for more does not
+compile. `water run` starts `main`, and `water run --bin worker` the other program.
 
 ```water
 project:
@@ -166,6 +183,10 @@ project:
   main: "main.water"
 app:
   caps: [Stdio, Fs.limit(read: "data/**")]
+bins:
+  worker:
+    main: "worker.water"
+    caps: [Stdio, Net]
 libs:
   stripe:
     version: "1.2"
@@ -191,6 +212,19 @@ fn matches(rule: Str, cpu: Int, eval: cap Eval) -> Bool | EvalError:
 fn c_length(ffi: cap Ffi.Unsafe) -> Int:
   Int(c.strlen("water", ffi))
 ```
+
+**Tests.** They stand next to the code. With parameters, a test runs with many random values. `std.test` has files, a network and a clock in memory.
+
+```water
+fn clamp(x: Int, low: Int, high: Int) -> Int:
+  max(low, min(x, high))
+
+test "stays in the range"(x: Int):
+  let y = clamp(x, 0, 100)
+  assert y >= 0 and y <= 100
+```
+
+**Debugging.** `water build --debug` makes a program for LLDB, which then shows values as Water writes them. In VS Code, click left of a line and press F5.
 
 There is more in [examples/](examples): a config reader, a web server, checked HTML, and SQLite.
 
@@ -219,5 +253,7 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 ## More
 
 * [docs/syntax.md](docs/syntax.md): the language, in full
-* [docs/details.md](docs/details.md): everything the list above is too short for: library, limits, options, layout of the source, tests
+* [docs/library.md](docs/library.md): what the library has
+* [docs/permissions.md](docs/permissions.md): capabilities, limits, `project.water`, the sandbox, and `eval`
+* [docs/details.md](docs/details.md): everything the list above is too short for: limits, options, layout of the source, tests
 * [docs/ir.md](docs/ir.md): what the compiler hands to its backends

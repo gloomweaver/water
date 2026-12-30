@@ -1,0 +1,129 @@
+# Library
+
+What is there without an `import`, and what the modules of `std` add. Editors show the same with `water lsp`, and the source in
+[std/](../std) has a comment for each function.
+
+## Texts
+
+A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, and `s[a..b]` a part of the text without a copy.
+
+| Function | Result |
+| --- | --- |
+| `len()`, `is_empty()` | the number of bytes, whether there are none |
+| `find(part)` | where `part` begins, or `None` |
+| `contains(part)`, `starts_with(part)`, `ends_with(part)` | `Bool` |
+| `split(sep)`, `lines()` | a list of texts |
+| `trim()` | without spaces and line ends around it |
+| `replace(part, new)`, `repeat(n)` | a new text |
+| `lower()`, `upper()` | changes only the letters A to Z |
+| `parse_int()`, `parse_float()` | the number, or `ParseError` |
+
+`str(a, b)` makes a text of any values, with spaces in between, and `"{a}: {b}"` puts them into one.
+
+## Lists
+
+| Function | Result |
+| --- | --- |
+| `len()`, `is_empty()`, `contains(x)` | |
+| `get(i)` | the item, or `None`. `xs[i]` stops the program if there is none |
+| `map(f)`, `filter(f)`, `fold(start, f)`, `each(f)` | |
+| `any(f)`, `all(f)` | whether `f` is true for one item, or for all |
+| `position(f)` | the first place where `f` is true, or `None` |
+| `sort()`, `sort_by(before)`, `reverse()` | a new list |
+| `join(sep)` | for texts: all in one |
+| `text()` | for bytes: the text |
+| `push!(x)`, `pop!()`, `swap!(i, j)`, `clear!()` | change the list itself |
+
+```water
+fn first_long(names: [Str], n: Int) -> Str?:
+  let i = names.position(name => name.len() > n) else:
+    return None
+  names[i]
+```
+
+`Map<K, V>()` is a hash map: `set!(key, value)`, `get(key)`, `has(key)`, `remove!(key)`, `len()`, `keys()`, `values()`, `clear!()`. `min`, `max` and
+`replace(&place, new)`, which gives the old value, work with any type. Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`.
+`Array<T, N>`, `Simd<T, N>` and the functions for bits are in [details.md](details.md#rules-the-syntax-specification-does-not-cover).
+
+## Files: `cap Fs`
+
+Everything here can fail with an `FsError`, except `close`.
+
+| Function | Does |
+| --- | --- |
+| `read(path)`, `write(path, data)` | a whole file |
+| `open(path)`, `create(path)`, `append(path)` | give a `File` for the functions below |
+| `read_part(file, max)` | the next bytes. An empty text means the end |
+| `read_next(file, &text, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
+| `write_part(file, data)`, `close(file)` | |
+| `list(path)` | the names in a folder, sorted |
+| `entries(path)` | the names and what each one is, in no order. Quicker than `list` and `info` |
+| `info(path)` | size, times, and whether it is a file or a folder. `device` and `inode` are equal for two paths to the same file |
+| `real_path(path)` | where the path leads, from the root and without links |
+| `make_dir(path)`, `remove(path)`, `rename(from, to)` | `remove` takes a file or an empty folder |
+
+```water
+fn folders(path: Str, fs: cap Fs) -> [Str] | FsError:
+  fs.entries(path)?.filter(e => e.is_dir).map(e => e.name)
+```
+
+## The rest of the system
+
+* **`cap Stdio`:** `print(text)` and `eprint(text)` add a line end, `write(data)` does not. `read_line()` is `None` at the end, and `read(max)` reads
+  bytes. `stream(1)` tells whether the output is a terminal, a file or a pipe; 0 is the input, and 2 the errors.
+* **`cap Env`:** `args()`, `get(name)`, `program()`, `platform()`, and `cores()`, how many tasks can run at the same moment. In a container with a CPU limit, that is the limit.
+* **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(ns)`. All are nanoseconds, so `clock.sleep(50.ms)` works.
+* **`cap Proc`:** `run(command)`, and `capture(command, input)` for the output. `start`, `send`, `receive` and `stop` are for a program that runs next to
+  this one. A command is a list such as `["git", "status"]`, and there is no shell in between. `exit(code)` ends this program.
+* **`cap Net`:** TCP with `connect`, `listen`, `accept`, `read`, `write` and `close`, and UDP with `open_udp`, `send_to`, `receive` and `close_udp`. No TLS.
+* **`cap Rand`:** `bits()` gives 64 unpredictable bits.
+* **`cap Eval`:** `eval(code, env: {name: value}, caps: [])`, see [permissions.md](permissions.md#eval-code-from-outside).
+* **`cap Scope`:** tasks, and `Chan<T>` between them, see [syntax.md](syntax.md) 2.9. `AtomicInt` is a number that tasks share.
+
+```water
+fn took(work: fn(), clock: cap Clock) -> Int:
+  let start = clock.monotonic()
+  work()
+  clock.monotonic() - start
+```
+
+## Modules
+
+Each needs an `import`, such as `import std.json`.
+
+| Module | Has |
+| --- | --- |
+| `std.path` | `join`, `name`, `parent`, `ext`, `stem`, `clean`, `walk` for all files below a folder, `make_dirs` |
+| `std.io` | `Reader`, for lines and parts, and `Writer`, which collects small writes. `flush!` it at the end |
+| `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection |
+| `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |
+| `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
+| `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
+| `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
+| `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords |
+| `std.mem` | `Pool<T>`, for values that refer to each other by keys |
+| `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv` and `FakeStdio`, for tests |
+
+```water
+import std.json
+
+fn port(text: Str) -> Int | json.JsonErr:
+  let config = json.parse(text)?
+  let port = config.get("port") else:
+    return 80
+  port.int() ?? 80
+```
+
+A test with files that are only in memory:
+
+```water
+import std.test
+
+fn load(fs: cap Fs) -> Str | FsError:
+  fs.read("conf/app.txt")
+
+test "loads the settings":
+  let fs = test.MemFs.new()
+  fs.put("conf/app.txt", "dark mode")
+  assert load(fs)? == "dark mode"
+```
