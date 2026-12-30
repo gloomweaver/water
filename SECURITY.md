@@ -17,7 +17,7 @@ not mean that somebody tried to break it.
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
 | Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
 | `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Fs` | Experimental. Tested with fixed cases. |
-| `cap Net`, `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
+| `cap Net`, `std.http`, `std.web` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, in a sandbox of the operating system. See below. |
 | `eval` | Experimental. Tested with hostile code, in a process that can reach nothing. The compiler itself reads that code. |
 | C interop | Experimental, and unsafe by nature. See below. |

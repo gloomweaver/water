@@ -1,0 +1,101 @@
+import std.html
+import std.http
+import std.json
+import std.test
+import std.web
+
+@json
+struct New:
+  text: Str
+
+error Oops:
+  n: Int
+
+cap Notes:
+  fn find(id: Int) -> Str | Oops
+cap Static = Fs.limit(read: "static/**")
+cap Service = Notes + Static
+
+# Most of the routes stand after one that also fits.
+routes app(req: http.Request, svc: cap Service) -> http.Response | Oops | http.HttpErr:
+  GET "/{all..}" -> web.text("all {all}")
+  GET "/static/{path..}" -> web.file("static", path, req, svc.static)
+  GET "/notes/{name}" -> web.text("name {name}")
+  GET "/notes/{id: Int}" -> show(id)
+  GET "/notes/new" -> web.html(html"<b>{"<"}</b>")
+  POST "/notes":
+    let n = web.read<New>(req)?
+    web.json(n.to_json()).with_status(201)
+  DELETE "/notes/{id: Int}" -> web.redirect("/").with_cookie(http.Cookie(name: "gone", value: "a; {id}", max_age: 60, secure: true))
+  GET "/" -> web.text("home")
+  ANY "/any/{sub..}" -> inner(req)
+  HEAD "/any/x" -> web.text("the head").with_header("X-Head", "yes")
+  GET "/a/{b: Str}/c/{d: Int}" -> web.text("{b} {d + 1}")
+
+routes inner(req: http.Request) -> http.Response | http.HttpErr:
+  GET "/any/x" -> web.text("x")
+  PUT "/any/{y}" -> web.text("{req.method} {y}")
+
+fn show(id: Int, notes: cap Notes) -> http.Response | Oops:
+  web.text(notes.find(id)?)
+
+fn line(r: http.Response | Oops | http.HttpErr) -> Str:
+  let res = match r:
+    r: http.Response -> r
+    e: Oops -> web.text("oops {e.n}").with_status(500)
+    e: http.HttpErr -> web.failed(e)
+  let headers = res.headers.map(h => " {h.name}={h.value}").join("")
+  "{res.status}{headers} {[res.body]}"
+
+fn main(io: cap Stdio, clock: cap Clock):
+  with notes: Notes:
+    fn find(id: Int) -> Str | Oops:
+      return Oops(n: id) if id == 13
+      "note {id}"
+  let files = test.MemFs.new()
+  with fs: Fs = files
+  files.put("static/a.css", "body")
+  files.put("static/.env", "secret")
+  files.put("static/d/index.html", "index")
+  files.put("static/empty/x", "x")
+  files.put("other", "secret")
+  for u in [
+    "GET /", "GET /?a=b", "HEAD /", "PUT /", "GET /x/y", "GET /notes/7", "GET /notes/-7", "GET /notes/13", "GET /notes/013", "GET /notes/99999999999999999999",
+    "GET /notes/a%2Fb+c", "GET /notes/new", "GET /notes", "GET /notes/", "GET /notes/7/", "DELETE /notes/3", "DELETE /notes/x", "PUT /notes/3", "GET /any/x", "HEAD /any/x",
+    "PUT /any/%C3%BC", "PATCH /any/x", "GET /any", "GET /a/b/c/4", "GET /static/a.css", "GET /static/a.css/", "GET /static/", "GET /static/d", "GET /static/d/", "GET /static/empty",
+    "GET /static/../other", "GET /static/%2e%2e%2Fother", "GET /static/%2e%2e%5Cother", "GET /static/.env", "GET /static//a.css", "GET /static/a.css%00", "GET http://a/", "OPTIONS *",
+  ]:
+    let p = u.split(" ")
+    io.print("{u} -> {line(app(http.Request(method: p[0], url: p[1])))}")
+  for body in ["{{\"text\":\"new\"}}", "{{\"text\":\n1}}", ""]:
+    io.print(line(app(http.Request(method: "POST", url: "/notes", body: body))))
+  let tag = http.Header(name: "if-none-match", value: "\"1\", W/\"0-4\"")
+  io.print(line(app(http.Request(url: "/static/a.css", headers: [tag]))))
+  # `//name/` would be another server.
+  io.print(line(web.file("static", "d", http.Request(url: "//d"), fs)))
+  values(io)
+  wrapped(io)
+
+fn values(io: cap Stdio):
+  let cookies = http.Header(name: "Cookie", value: "ab=1; a=x%3B%20y; a=2; empty=")
+  let req = http.Request(url: "/", headers: [cookies], body: "name=Ada+L&text=%3Cb%3E%26&none&name=B")
+  io.print(str([req.form("name"), req.form("text"), req.form("none"), req.form("nam")]))
+  io.print(str([req.cookie("a"), req.cookie("ab"), req.cookie("empty"), req.cookie("b")]))
+
+fn wrapped(io: cap Stdio):
+  let clock = test.FakeClock.new(0)
+  with slow: http.App:
+    fn handle(req: http.Request) -> http.Response:
+      clock.advance(12_345_678)
+      http.Response(status: 204)
+  let kept = test.FakeLog.new()
+  let app = web.Logged.new(slow, kept, clock)
+  app.handle(http.Request(url: "/x%0Ay?key=secret"))
+  io.print(kept.lines().join("|"))
+
+# Any text comes back from a cookie, and can be a part of a path.
+test "texts survive" (s: Str):
+  let set = web.text("").with_cookie(http.Cookie(name: "c", value: s)).header("set-cookie") ?? ""
+  let back = http.Request(url: "/", headers: [http.Header(name: "Cookie", value: set.split(";")[0])])
+  assert back.cookie("c") == s
+  assert web.split_path("/a/" + http.encode(s)) == ["a", s]

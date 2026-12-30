@@ -1,0 +1,360 @@
+# SPDX-License-Identifier: MIT-0
+
+# What a web backend needs on top of `std.http`: routes, replies, files from a folder, and a log.
+#
+#   routes app(req: http.Request, notes: cap Notes) -> http.Response | NoteError | http.HttpErr:
+#     GET "/" -> home()
+#     GET "/notes/{id: Int}" -> show(id)
+#     POST "/notes" -> add(req)
+#     GET "/static/{path..}" -> web.file("static", path, req, fs)
+#
+# This makes an ordinary function `app`, so a test can call it without a network. Each handler gets the capabilities that it asks for.
+#
+# - `{id}` is one part of the path between slashes, decoded and not empty. `{id: Int}` fits only whole numbers. `{path..}` is everything that is
+#   left, which may be empty.
+# - If several routes fit, the most specific one is taken, wherever it stands: a text goes before `{id: Int}`, then `{id}`, then `{path..}`. Two
+#   routes that fit the same path, and neither is more specific, are an error when the program is compiled.
+# - `GET` also answers `HEAD`, and `ANY` every method.
+# - What fits no route is an `HttpErr` with the status 404, or 405 if there is a route for another method. A `/` at the end counts.
+#
+# Every request runs in a task of its own, and a panic in a handler ends the program.
+
+import std.html
+import std.http
+import std.log
+
+# ---- replies
+
+fn text(body: Str) -> http.Response:
+  http.reply(body, "text/plain; charset=utf-8")
+
+# `body` is JSON already, such as `note.to_json()` or `json.list(notes)`.
+fn json(body: Str) -> http.Response:
+  http.reply(body, "application/json")
+
+fn html(body: html.Html) -> http.Response:
+  http.reply(body.text(), "text/html; charset=utf-8")
+
+# Sends the browser to another address with a GET. This is the answer to a form, so that loading the page again does not send it twice.
+fn redirect(to: Str) -> http.Response:
+  http.Response(status: 303, headers: [http.Header(name: "Location", value: to)])
+
+# The error as a plain text, with its status.
+fn failed(e: http.HttpErr) -> http.Response:
+  var res = text(e.msg + "\n").with_status(e.status)
+  for h in e.headers:
+    res.headers.push!(h)
+  res
+
+# The body of a request as a struct with `@json`. A body that does not fit is an error with the status 400, which says what is wrong and where.
+fn read<T>(req: http.Request) -> T | http.HttpErr:
+  T.from_json(req.body) else(e):
+    return http.HttpErr(msg: "line {e.line}, column {e.col}: {e.msg}")
+
+# ---- files
+
+# The file `path` in the folder `dir`, for a route such as `GET "/static/{path..}"`. For a folder, its `index.html`. The browser keeps the
+# file, and asks with its `ETag` whether it has changed. Names that start with a dot are not found. The file is held in memory as a whole.
+fn file(dir: Str, path: Str, req: http.Request, fs: cap Fs) -> http.Response | http.HttpErr:
+  let nothing = http.HttpErr(msg: "not found", status: 404)
+  let folder = path == "" or path.ends_with("/")
+  let name = if folder then path + "index.html" else path
+  for part in name.split("/"):
+    return nothing if part == "" or part.starts_with(".") or part.contains("\\") or part.contains("\0")
+  let info = fs.info("{dir}/{name}") else:
+    return nothing
+  if info.is_dir:
+    # Without the slash, the links in the page would lead to the wrong place.
+    return nothing if not fs.info("{dir}/{name}/index.html").has_value()
+    let to = req.url.split("?")[0]
+    # `//name` would be another server.
+    return nothing if to.starts_with("//")
+    return redirect(to + "/")
+  return nothing if not info.is_file
+  let tag = "\"{info.modified}-{info.size}\""
+  let known = (req.header("if-none-match") ?? "").split(",").any(t => t.trim() == tag or t.trim() == "W/" + tag)
+  if known:
+    return http.Response(status: 304, headers: [http.Header(name: "ETag", value: tag)])
+  let data = fs.read("{dir}/{name}") else(e):
+    return nothing if not (e is FsError.Other)
+    return http.HttpErr(msg: "the file cannot be read", status: 500)
+  http.Response(headers: [
+    http.Header(name: "Content-Type", value: kind(name)),
+    http.Header(name: "ETag", value: tag),
+    http.Header(name: "Cache-Control", value: "no-cache"),
+    http.Header(name: "X-Content-Type-Options", value: "nosniff"),
+  ], body: data)
+
+# The `Content-Type` for the name of a file
+fn kind(name: Str) -> Str:
+  let parts = name.lower().split(".")
+  match parts[parts.len() - 1]:
+    "html" | "htm" -> "text/html; charset=utf-8"
+    "css" -> "text/css; charset=utf-8"
+    "js" | "mjs" -> "text/javascript; charset=utf-8"
+    "json" | "map" -> "application/json"
+    "txt" | "md" -> "text/plain; charset=utf-8"
+    "xml" -> "application/xml"
+    "svg" -> "image/svg+xml"
+    "png" -> "image/png"
+    "jpg" | "jpeg" -> "image/jpeg"
+    "gif" -> "image/gif"
+    "webp" -> "image/webp"
+    "avif" -> "image/avif"
+    "ico" -> "image/x-icon"
+    "woff2" -> "font/woff2"
+    "woff" -> "font/woff"
+    "ttf" -> "font/ttf"
+    "wasm" -> "application/wasm"
+    "pdf" -> "application/pdf"
+    "zip" -> "application/zip"
+    "mp3" -> "audio/mpeg"
+    "mp4" -> "video/mp4"
+    "webm" -> "video/webm"
+    _ -> "application/octet-stream"
+
+# ---- around a server
+
+# Writes an entry into the log for each request, such as `request method=GET path=/notes status=200 ms=0.4`. What stands after `?` is left out,
+# because it can hold what is private. It is an `App` around an `App`, and others can be made in the same way:
+#
+#   with app: http.App = web.Logged.new(inner, log, clock)
+struct Logged:
+  private app: cap http.App
+  private log: cap log.Log
+  private clock: cap Clock
+
+  fn new(app: cap http.App, to: cap log.Log, clock: cap Clock) -> Logged:
+    Logged(app: app, log: to, clock: clock)
+
+impl http.App for Logged:
+  fn handle(self, req: http.Request) -> http.Response:
+    let start = self.clock.monotonic()
+    let res = self.app.handle(req)
+    let ms = F64((self.clock.monotonic() - start) / 1000) / 1000.0
+    with to: log.Log = self.log
+    if res.status >= 500:
+      error(to, "request", method: req.method, path: req.path(), status: res.status, ms: ms)
+    else:
+      info(to, "request", method: req.method, path: req.path(), status: res.status, ms: ms)
+    res
+
+# ---- routes
+
+# In `parts`, `=a` is the text `a`, `#` a whole number, `:` any part, and `*` everything that is left.
+struct Route:
+  method: Str
+  parts: [Str]
+
+# The parts of the path between slashes, decoded. `/a%2Fb/` has `a/b` and an empty one.
+fn split_path(url: Str) -> [Str]:
+  let path = url.split("?")[0]
+  return [] if not path.starts_with("/")
+  path[1..path.len()].split("/").map(p => http.decode(p))
+
+# The place of the first route that fits. The macro has sorted them, so it is the most specific one.
+fn pick(table: [Route], method: Str, parts: [Str]) -> Int | http.HttpErr:
+  var allow = []
+  for i in 0..table.len():
+    continue if not fits(table[i].parts, parts)
+    let m = table[i].method
+    return i if m == method or m == "ANY" or m == "GET" and method == "HEAD"
+    if not allow.contains(m):
+      allow.push!(m)
+    if m == "GET" and not allow.contains("HEAD"):
+      allow.push!("HEAD")
+  return http.HttpErr(msg: "not found", status: 404) if allow.is_empty()
+  http.HttpErr(msg: "the method {method} is not allowed here", status: 405, headers: [http.Header(name: "Allow", value: allow.join(", "))])
+
+fn fits(want: [Str], parts: [Str]) -> Bool:
+  for i in 0..want.len():
+    let w = want[i]
+    return false if i >= parts.len()
+    return true if w == "*"
+    if w == "#":
+      return false if not is_whole(parts[i])
+    else if w == ":":
+      return false if parts[i] == ""
+    else:
+      return false if w.len() != parts[i].len() + 1 or not w.ends_with(parts[i])
+  want.len() == parts.len()
+
+# Written as `str` writes it, so that each number has one address.
+fn is_whole(s: Str) -> Bool:
+  match s.parse_int():
+    n: Int -> str(n) == s
+    _ -> false
+fn whole(s: Str) -> Int:
+  s.parse_int() ?? 0
+
+fn rest(parts: [Str], from: Int) -> Str:
+  var out = parts[from]
+  for i in from + 1..parts.len():
+    out += "/" + parts[i]
+  out
+
+# One line of a `routes` block
+struct Line:
+  method: Str
+  parts: [Str]
+  pattern: Str
+  lets: [Ast]
+  value: Ast
+
+macro routes(head, body):
+  let named = head.len() > 3 and head.at(0).kind() == "ident" and head.at(1).kind() == "parens" and is_op(head.at(2), "->")
+  if not named or head.at(1).len() == 0 or head.at(1).at(0).kind() != "group":
+    Ast.error(head, "write `routes name(req: http.Request) -> http.Response | http.HttpErr:`")
+  let req = head.at(1).at(0).at(0)
+  var lines: [Line] = []
+  for g in body.groups():
+    let new = line(g)
+    for old in lines:
+      let same = old.method == new.method or old.method == "ANY" or new.method == "ANY"
+      if old.method == new.method and old.parts == new.parts:
+        Ast.error(g.at(1), "there is a route for `{new.method} {new.pattern}` already")
+      if same and clash(old.parts, new.parts):
+        Ast.error(g.at(1), "`{new.pattern}` and `{old.pattern}` fit the same path, and neither is more specific")
+    var at = 0
+    while at < lines.len() and not before(new, lines[at]):
+      at += 1
+    lines.push!(new)
+    for k in 0..lines.len() - 1 - at:
+      lines.swap!(lines.len() - 1 - k, lines.len() - 2 - k)
+  var table = []
+  var arms = []
+  for i in 0..lines.len():
+    let l = lines[i]
+    let method = l.method
+    let lets = l.lets
+    let value = l.value
+    let parts = l.parts.map(fn(p: Str) -> Ast:
+      quote:
+        $p
+    )
+    table.push!(quote:
+      Route(method: $method, parts: [$..parts])
+    )
+    arms.push!(quote:
+      $i:
+        $..lets
+        $value
+    )
+  var top = []
+  for i in 0..head.len():
+    top.push!(head.at(i))
+  quote:
+    const TABLE: [Route] = [$..table]
+    fn $..top:
+      let parts = split_path($req.url)
+      match pick(TABLE, $req.method, parts)?:
+        $..arms
+        _ -> panic("a route is missing")
+
+fn is_op(x: Ast, s: Str) -> Bool:
+  x.kind() == "operator" and x.text() == s
+
+fn line(g: Ast) -> Line:
+  let block = g.kind() == "group" and g.len() == 3
+  if g.kind() != "group" or g.len() < 3 or g.at(0).kind() != "ident" or not block and not (g.len() > 3 and is_op(g.at(2), "->")):
+    Ast.error(g, "write `GET \"/path\" -> value`, or `GET \"/path\":` and a block")
+  let method = g.at(0).text()
+  if method != method.upper():
+    Ast.error(g.at(0), "a method has capital letters: `{method.upper()}`")
+  let pattern = g.at(1)
+  if pattern.kind() != "string" and pattern.kind() != "text":
+    Ast.error(pattern, "the path is a text, such as \"/notes/{{id}}\"")
+  var pieces: [Ast] = [pattern]
+  if pattern.kind() == "text":
+    pieces = pattern.groups()
+  var shown = ""
+  var parts: [Str] = []
+  var names: [Str] = []
+  var lets = []
+  # Whether a hole ended just before, after which only `/` can follow
+  var closed = false
+  for p in pieces:
+    if p.kind() == "string":
+      let s = p.text()
+      if shown == "" and not s.starts_with("/") or closed and not s.starts_with("/"):
+        Ast.error(p, if closed then "a hole is a whole part of the path, so `/` follows it" else "a path starts with `/`")
+      if s.contains("?") or s.contains("#") or s.contains("%"):
+        Ast.error(p, "write the path as it is decoded, without `?` and `#`")
+      if parts.len() > 0 and parts[parts.len() - 1] == "*":
+        Ast.error(p, "nothing can follow `{{name..}}`")
+      let more = s.split("/")
+      for i in 1..more.len():
+        parts.push!("=" + more[i])
+      shown += s
+      closed = false
+    else:
+      let hole = p.at(0)
+      let name = if hole.kind() == "group" then hole.at(0) else hole
+      let typed = hole.kind() == "group" and hole.len() == 3 and is_op(hole.at(1), ":")
+      let tail = hole.kind() == "group" and hole.len() == 2 and is_op(hole.at(1), "..")
+      let form = if tail then "*" else if typed and hole.at(2).text() == "Int" then "#" else ":"
+      if name.kind() != "ident" or hole.kind() == "group" and not tail and not (typed and ["Int", "Str"].contains(hole.at(2).text())):
+        Ast.error(hole, "write `{{name}}`, `{{name: Int}}` or `{{name..}}`")
+      if parts.is_empty() or closed or parts[parts.len() - 1] != "=":
+        Ast.error(hole, if shown == "" then "a path starts with `/`" else "a hole is a whole part of the path, so it stands after `/`")
+      if names.contains(name.text()):
+        Ast.error(name, "there are two holes with the name `{name.text()}`")
+      names.push!(name.text())
+      let n = parts.len() - 1
+      parts[n] = form
+      lets.push!(match form:
+        "*":
+          quote:
+            let $name = rest(parts, $n)
+        "#":
+          quote:
+            let $name = whole(parts[$n])
+        _:
+          quote:
+            let $name = parts[$n]
+      )
+      shown += "{{" + name.text() + (if form == "*" then ".." else if form == "#" then ": Int" else "") + "}}"
+      closed = true
+  var value = g.at(2)
+  if block:
+    # An error if it is something else
+    g.at(2).block()
+  else:
+    var all = []
+    for i in 3..g.len():
+      all.push!(g.at(i))
+    value = Ast.group(all)
+  Line(method: method, parts: parts, pattern: shown, lets: lets, value: value)
+
+# A smaller number is more specific.
+fn rank(part: Str) -> Int:
+  match part:
+    "#" -> 1
+    ":" -> 2
+    "*" -> 3
+    _ -> 0
+
+fn before(a: Line, b: Line) -> Bool:
+  for i in 0..min(a.parts.len(), b.parts.len()):
+    let x = rank(a.parts[i])
+    let y = rank(b.parts[i])
+    return x < y if x != y
+  a.method != "ANY" and (b.method == "ANY" or a.method == "HEAD" and b.method == "GET")
+
+# Whether some path fits both, and each is more specific in another place.
+fn clash(a: [Str], b: [Str]) -> Bool:
+  var a_wins = false
+  var b_wins = false
+  for i in 0..min(a.len(), b.len()):
+    let x = a[i]
+    let y = b[i]
+    if rank(x) == 0 and rank(y) == 0:
+      return false if x != y
+    else if x == "#" and rank(y) == 0:
+      return false if not is_whole(y[1..y.len()])
+    else if y == "#" and rank(x) == 0:
+      return false if not is_whole(x[1..x.len()])
+    a_wins = a_wins or rank(x) < rank(y)
+    b_wins = b_wins or rank(y) < rank(x)
+    return a_wins and b_wins if x == "*" or y == "*"
+  a.len() == b.len() and a_wins and b_wins

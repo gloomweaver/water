@@ -1,25 +1,60 @@
-# A small JSON server, and a client for it.
+# A small JSON server.
 #   water run examples/server.water           serves on port 8080
-#   curl 'http://127.0.0.1:8080/greet?name=Ada'
+#   curl 'http://127.0.0.1:8080/greet/Ada?times=2'
+#   curl -d '{"numbers": [1, 2, 3]}' http://127.0.0.1:8080/sum
 import std.http
 import std.json
+import std.log
+import std.web
 
-fn route(req: http.Request) -> http.Response:
-  match req.path():
-    "/greet":
-      let name = match req.query("name"):
-        s: Str -> s
-        None -> "you"
-      let out = json.Json(value: [json.Member(key: "hello", value: json.Json(value: name))])
-      http.reply(out.write(), "application/json")
-    _ -> http.Response(status: 404, body: "nothing here\n")
+@json
+struct Greeting:
+  hello: Str
+  times: Int
 
-fn main(io: cap Stdio, net: cap Net) -> () | NetError:
-  with app: http.App:
+@json
+struct Numbers:
+  numbers: [Int]
+
+@json
+struct Sum:
+  sum: Int
+
+routes app(req: http.Request) -> http.Response | http.HttpErr:
+  GET "/greet/{name}" -> greet(name, req)
+  POST "/sum" -> sum(req)
+
+fn greet(name: Str, req: http.Request) -> http.Response:
+  let times = (req.query("times") ?? "").parse_int() ?? 1
+  web.json(Greeting(hello: name, times: times).to_json())
+
+fn sum(req: http.Request) -> http.Response | http.HttpErr:
+  var sum = 0
+  for n in web.read<Numbers>(req)?.numbers:
+    let more = sum.add(n) else:
+      return http.HttpErr(msg: "the sum is too large")
+    sum = more
+  web.json(Sum(sum: sum).to_json())
+
+fn answer(req: http.Request) -> http.Response:
+  match app(req):
+    res: http.Response -> res
+    e: http.HttpErr -> web.failed(e)
+
+fn main(io: cap Stdio, net: cap Net, clock: cap Clock) -> () | NetError:
+  with inner: http.App:
     fn handle(req: http.Request) -> http.Response:
-      let res = route(req)
-      io.print(req.method + " " + req.url + " " + str(res.status))
-      res
+      answer(req)
+  with to: log.Log = log.text(log.INFO)
+  with app: http.App = web.Logged.new(inner, to, clock)
   let l = net.listen("127.0.0.1", 8080)?
-  io.print("http://127.0.0.1:" + str(l.port))
+  io.print("http://127.0.0.1:{l.port}")
   http.serve(l, http.Limits(), app, net)
+
+test "adds numbers":
+  let res = answer(http.Request(method: "POST", url: "/sum", body: Numbers(numbers: [1, 2, 3]).to_json()))
+  assert Sum.from_json(res.body)?.sum == 6
+
+test "says what is wrong":
+  assert answer(http.Request(method: "POST", url: "/sum", body: "[]")).status == 400
+  assert answer(http.Request(url: "/sum")).status == 405

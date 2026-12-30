@@ -108,10 +108,11 @@ Each needs an `import`, such as `import std.json`.
 | --- | --- |
 | `std.path` | `join`, `name`, `parent`, `ext`, `stem`, `clean`, `walk` for all files below a folder, `make_dirs`, `remove_all`. `temp_dir` makes a folder that is removed at the end of the scope |
 | `std.io` | `Reader`, for lines and parts, and `Writer`, which collects small writes. `flush!` it at the end |
-| `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection |
+| `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection. `@json` is for structs, see [below](#json-for-structs-json) |
 | `std.http` | an HTTP/1.1 client, also for `https:`, and a server without TLS. `get`, `post`, `send` and `serve` |
 | `std.log` | a log with levels and named values, for people or as JSON, see [below](#logging) |
 | `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |
+| `std.web` | routes, replies, files from a folder and a log for a web backend, see [below](#web-backends-stdweb) |
 | `std.html` | `html!:` makes a page and checks it while the program is compiled, see [below](#pages-stdhtml) |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
 | `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
@@ -196,7 +197,7 @@ test "a title stays text":
 ```
 
 `import std.html` brings the macro `html` and the type `html.Html`. A `Str` is no `Html`, so a text cannot get into a page without being escaped.
-`text()` gives the finished page: `http.reply(page(posts, None).text(), "text/html; charset=utf-8")`.
+`text()` gives the finished page, and `web.html(page(posts, None))` a response with it.
 
 Tags that do not exist, are closed in the wrong order or not at all, and attributes that are there twice are errors of the compiler, at their place in the file.
 Every tag has to be closed, also `<p>` and `<li>`, except those without a content, such as `<br>`. Names with a `-` and everything inside `<svg>` and `<math>` are not checked.
@@ -274,3 +275,103 @@ test "a payment is in the log":
   are missing. On the standard error output they are lost without a sign, and a closed pipe ends the program, as it does for `io.eprint`.
 * **A log of your own** is a handler for `log.Log` with `wants(level)` and `write(entry)`.
 * A parameter with the name `log` hides the module in its function, so `log.INFO` does not work there. The macros do.
+
+## JSON for structs: `@json`
+
+```water
+import std.json
+
+@json
+struct Note:
+  id: Int
+  text: Str
+  tags: [Str] = []
+  @key("createdAt")
+  created: Int?
+
+fn copy(note: Note) -> Note | json.JsonErr:
+  let text = note.to_json()  # {"id":1,"text":"hi","tags":[],"createdAt":null}
+  Note.from_json(text)?
+```
+
+`@json` adds the functions `to_json()` and `from_json(text)` to the struct. For lists there are `json.list(notes)` and `json.read_list<Note>(text)`.
+
+* **Types:** `Str`, `Bool`, `Int`, `F64`, `json.Json` for anything, other structs with `@json`, and `[T]` and `T?` of these.
+* **Missing keys** give the default of the field, or `None` for a `T?`. Without either, it is an error. Keys that the struct does not have are skipped.
+* **Errors** say what is wrong and where: `` `id` must be a whole number`` with `line` and `col`.
+* **`@skip`** before a field leaves it out, and so does `private`. If such a field has no default, the struct can only be written, and there is no `from_json`.
+
+## Web backends: `std.web`
+
+```water
+import std.http
+import std.json
+import std.web
+
+@json
+struct Note:
+  id: Int
+  text: Str
+
+@json
+struct NewNote:
+  text: Str
+
+error NoNote:
+  id: Int
+
+cap Notes:
+  fn find(id: Int) -> Note | NoNote
+  fn add(text: Str) -> Note
+
+cap Static = Fs.limit(read: "static/**")
+cap Service = Notes + Static
+
+routes app(req: http.Request, svc: cap Service) -> http.Response | NoNote | http.HttpErr:
+  GET "/notes/{id: Int}" -> show(id)
+  POST "/notes" -> add(req)
+  GET "/static/{path..}" -> web.file("static", path, req, svc.static)
+
+fn show(id: Int, notes: cap Notes) -> http.Response | NoNote:
+  web.json(notes.find(id)?.to_json())
+
+fn add(req: http.Request, notes: cap Notes) -> http.Response | http.HttpErr:
+  let new = web.read<NewNote>(req)?
+  web.json(notes.add(new.text).to_json()).with_status(201)
+
+fn answer(req: http.Request, svc: cap Service) -> http.Response:
+  match app(req):
+    res: http.Response -> res
+    e: NoNote -> web.text("there is no note {e.id}\n").with_status(404)
+    e: http.HttpErr -> web.failed(e)
+```
+
+A `routes` block becomes an ordinary function. So its signature says what the requests may touch, each handler gets the capabilities that it asks for, and a test
+calls it with `app(http.Request(url: "/notes/7"))`, without a network. [examples/server.water](../examples/server.water) is a whole server.
+
+* **A line** is `METHOD "path" -> value`, or `METHOD "path":` with a block. `GET` also answers `HEAD`, and `ANY` every method. The first parameter is the request.
+* **Holes:** `{name}` is one part of the path between slashes, decoded and not empty. `{id: Int}` fits only whole numbers. `{path..}` is everything that is left.
+* **The most specific route is taken**, wherever it stands: `/notes/new` goes before `/notes/{id: Int}`, and that before `/notes/{name}`. Two routes that fit the same
+  path are an error of the compiler if neither is more specific.
+* **No route** is an `http.HttpErr` with the status 404, or 405 with an `Allow` header if another method would fit. So one `match` turns all errors into responses.
+
+| Function | Does |
+| --- | --- |
+| `web.text(s)`, `web.html(page)`, `web.json(s)` | a response. `json` takes finished JSON: `note.to_json()`, `json.list(notes)` or `doc.write()` |
+| `web.redirect(to)` | sends the browser on with a `GET`, for the answer to a form |
+| `web.failed(e)` | an `HttpErr` as a plain text with its status and headers |
+| `web.read<T>(req)` | the body as a struct with `@json`, or an `HttpErr` with the status 400 |
+| `web.file(dir, path, req, fs)` | a file from a folder, with its type and an `ETag`, so that a browser loads it only once. Folders give their `index.html`, and names that start with a dot are not found |
+| `web.Logged.new(app, log, clock)` | an `http.App` that writes an entry into the [log](#logging) for each request, with its method, path, status and time |
+
+`http.Request` has `query(name)`, `form(name)` and `cookie(name)`, which are decoded, and `http.Response` has `with_status(n)`, `with_header(name, value)` and
+`with_cookie(http.Cookie(name: "theme", value: "dark"))`. Cookies are `HttpOnly` and `SameSite=Lax` if you do not say otherwise.
+
+The server runs with `http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)`, where `app` is a handler for `http.App`. What should happen around every
+request is an `App` around an `App`, as `web.Logged` is.
+
+* `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256)` limits the size of a body, each wait for a client, and how many connections are open at once. There is no limit for
+  the time that a handler takes.
+* `net.stop(l)` ends `serve` after the answers that are being made. Nothing calls it when the system stops the program.
+* **A panic in a handler ends the whole server**, such as an index out of range or a number that does not fit. Check what comes from outside.
+* There is no TLS and nothing against forged requests except the `SameSite` of cookies. Uploads of files (`multipart/form-data`) are not taken apart.

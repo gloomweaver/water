@@ -1,0 +1,94 @@
+# Connections that carry several requests
+import std.http
+
+const SEC: Int = 1_000_000_000
+const HEAD: Str = " HTTP/1.1\r\nHost: a\r\n"
+
+# Reads until `end` has come `n` times, or the server closes.
+fn read(c: Conn, end: Str, n: Int, net: cap Net) -> Str | NetError:
+  var got = ""
+  while got.split(end).len() <= n:
+    let s = net.read(c, 1000)?
+    return got + "[closed]" if s.is_empty()
+    got += s
+  got
+
+fn line(s: Str) -> Str:
+  s.replace("\r\n", "|")
+
+fn client(port: Int, io: cap Stdio, net: cap Net) -> () | NetError:
+  let c = net.connect("127.0.0.1", port, 5 * SEC)?
+  # One after the other
+  for path in ["/a", "/b"]:
+    net.write(c, "GET " + path + HEAD + "\r\n")?
+    io.print(line(read(c, path + ".", 1)?))
+  # Two at once, the first one with a body, and the second one in pieces
+  net.write(c, "POST /c" + HEAD + "Content-Length: 5\r\n\r\nhelloGET /d")?
+  net.write(c, HEAD + "\r\n")?
+  io.print(line(read(c, "/d.", 1)?))
+  # No body to an answer without one, and the next answer is still in its place
+  net.write(c, "HEAD /e" + HEAD + "\r\nGET /none" + HEAD + "\r\nGET /f" + HEAD + "\r\n")?
+  io.print(line(read(c, "/f.", 1)?))
+  net.write(c, "GET /g" + HEAD + "Connection: Close\r\n\r\nGET /h" + HEAD + "\r\n")?
+  io.print(line(read(c, "never", 1)?))
+  net.close(c)
+  # What a server says before it closes
+  for text in ["GET /old HTTP/1.0\r\n\r\n", "GET /evil" + HEAD + "\r\nGET /i" + HEAD + "\r\n", "GET /j" + HEAD + "\r\nBAD\r\n\r\n"]:
+    let d = net.connect("127.0.0.1", port, 5 * SEC)?
+    net.write(d, text)?
+    io.print(line(read(d, "never", 1)?))
+    net.close(d)
+
+# Quiet connections take at most half of the tasks, so there is always one for somebody new.
+fn many(port: Int, io: cap Stdio, net: cap Net) -> () | NetError:
+  var quiet = []
+  # Tasks of earlier connections may still be ending, so it can take a few more.
+  for _ in 0..200:
+    break if quiet.len() == 3
+    let c = net.connect("127.0.0.1", port, 5 * SEC)?
+    net.write(c, "GET /m" + HEAD + "\r\n")?
+    if read(c, "/m.", 1)?.contains("Connection: close"):
+      net.close(c)
+    else:
+      quiet.push!(c)
+  io.print("{quiet.len()} stay open")
+  for _ in 0..20:
+    let c = net.connect("127.0.0.1", port, 5 * SEC)?
+    net.write(c, "GET /m" + HEAD + "\r\n")?
+    let got = read(c, "never", 1)?
+    if not got.contains("Connection: close"):
+      io.print("too many stay open")
+    net.close(c)
+  # They still work.
+  net.write(quiet[0], "GET /n" + HEAD + "\r\n")?
+  io.print(line(read(quiet[0], "/n.", 1)?))
+  # `stop` does not wait for the quiet ones.
+  net.write(quiet[1], "GET /stop" + HEAD + "\r\n")?
+  io.print("stop: {read(quiet[1], "never", 1)?.ends_with("/stop.[closed]")}")
+  io.print("quiet: " + read(quiet[0], "never", 1)?)
+  for c in quiet:
+    net.close(c)
+
+fn run(l: Listener, io: cap Stdio, net: cap Net) -> () | NetError:
+  with app: http.App:
+    fn handle(req: http.Request) -> http.Response:
+      if req.url == "/stop":
+        net.stop(l)
+      match req.url:
+        "/none" -> http.Response(status: 204)
+        "/evil" -> http.Response(headers: [http.Header(name: "X", value: "a\r\nB: c")])
+        _ -> http.Response(body: req.body + req.url + ".")
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    client(l.port) else(e):
+      io.print(str(e))
+      return
+    many(l.port) else(e):
+      io.print(str(e))
+      return
+  )
+  http.serve(l, http.Limits(tasks: 6, timeout: 60 * SEC), app, net)
+
+fn main(io: cap Stdio, net: cap Net) -> () | NetError:
+  run(net.listen("127.0.0.1", 0)?)?
+  io.print("stopped")

@@ -19,16 +19,29 @@
 #       http.reply("hello\n", "text/plain")
 #   http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)?
 #
-# Every message uses its own connection. Bodies are held in memory as a whole. Redirects are not followed.
+# The client uses a new connection for each request. Bodies are held in memory as a whole. Redirects are not followed.
 
 # `status` is what a server answers when a request is at fault.
+# `headers` go into that answer.
 error HttpErr:
   msg: Str
   status: Int = 400
+  headers: [Header] = []
 
 struct Header:
   name: Str
   value: Str
+
+# A small text that the browser sends back with each request. `max_age` is in seconds; without it, the cookie goes when the
+# browser closes. Scripts cannot read it unless `http_only` is false. With `secure`, it is only sent over HTTPS.
+struct Cookie:
+  name: Str
+  value: Str
+  max_age: Int? = None
+  path: Str = "/"
+  http_only: Bool = true
+  same_site: Str = "Lax"
+  secure: Bool = false
 
 # `timeout` is in nanoseconds, and limits each wait for the other side, not the whole exchange. `tasks` is how many requests
 # a server answers at the same time.
@@ -55,16 +68,28 @@ struct Request:
   # A value after `?`, decoded. `/find?q=x+y` has `x y` for `q`.
   fn query(self, name: Str) -> Str?:
     match self.url.find("?"):
-      i: Int:
-        for part in self.url[i + 1..self.url.len()].replace("+", " ").split("&"):
-          let at = match part.find("="):
-            n: Int -> n
-            None -> part.len()
-          if decode(part[0..at]) == name:
-            return "" if at == part.len()
-            return decode(part[at + 1..part.len()])
-      None -> ()
+      i: Int -> find_value(self.url[i + 1..self.url.len()], name)
+      None -> None
+  # A value of a form that a page has sent with `method="post"`, decoded. Not for forms with files (`multipart/form-data`).
+  fn form(self, name: Str) -> Str?:
+    find_value(self.body, name)
+  # The value of a cookie, as `Response.with_cookie` got it.
+  fn cookie(self, name: Str) -> Str?:
+    for h in self.headers:
+      continue if h.name.lower() != "cookie"
+      for part in h.value.split(";"):
+        let c = part.trim()
+        return decode(c[name.len() + 1..c.len()]) if c.starts_with(name + "=")
     None
+
+# `name` in a text like `name=Ada&text=Hi+there`
+fn find_value(text: Str, name: Str) -> Str?:
+  for part in text.replace("+", " ").split("&"):
+    let at = part.find("=") ?? part.len()
+    if decode(part[0..at]) == name:
+      return "" if at == part.len()
+      return decode(part[at + 1..part.len()])
+  None
 
 struct Response:
   status: Int = 200
@@ -73,6 +98,26 @@ struct Response:
 
   fn header(self, name: Str) -> Str?:
     find_header(self.headers, name)
+  # The same response with another status.
+  fn with_status(self, status: Int) -> Response:
+    Response(status: status, headers: self.headers, body: self.body)
+  # The same response with one more header.
+  fn with_header(self, name: Str, value: Str) -> Response:
+    var headers = self.headers
+    headers.push!(Header(name: name, value: value))
+    Response(status: self.status, headers: headers, body: self.body)
+  # The same response, which also sets a cookie. Any text can be the value: it is encoded, and `Request.cookie` decodes it.
+  fn with_cookie(self, c: Cookie) -> Response:
+    var text = "{c.name}={encode(c.value)}; Path={c.path}; SameSite={c.same_site}"
+    match c.max_age:
+      n: Int:
+        text += "; Max-Age={n}"
+      None -> ()
+    if c.http_only:
+      text += "; HttpOnly"
+    if c.secure:
+      text += "; Secure"
+    self.with_header("Set-Cookie", text)
 
 cap App:
   fn handle(req: Request) -> Response
@@ -97,7 +142,7 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   for h in req.headers:
     headers.push!(h)
   let length = req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
-  let head = head_text(req.method + " " + to.target + " HTTP/1.1", headers, if_some(length, req.body.len()))?
+  let head = head_text(req.method + " " + to.target + " HTTP/1.1", headers, if_some(length, req.body.len()), false)?
   let conn = if to.secure then net.connect_tls(to.host, to.port, limits.timeout)? else net.connect(to.host, to.port, limits.timeout)?
   let res = exchange(conn, head, req, limits, net)
   net.close(conn)
@@ -151,52 +196,104 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
   HttpErr(msg: "unreachable")
 
 # Answers requests until `net.stop(l)`, and then waits for the ones that are running. A panic in the handler ends the program.
+#
+# A connection stays open for more requests until it is quiet for `limits.timeout`, or the client asks to close it. While more than half of
+# `limits.tasks` are taken, connections close after the answer, so that quiet ones cannot keep new clients out.
 fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | NetError:
   let slots = Chan.new<Bool>(limits.tasks)
+  let count = Count(open: AtomicInt.new(0), stop: AtomicInt.new(0))
+  var lines: [Line] = []
+  var clean_at = 64
   with scope: Scope = Scope.default()
   while true:
     slots.send(true)
     match net.accept(l, limits.timeout):
       conn: Conn:
+        if lines.len() >= clean_at:
+          lines = lines.filter(x => x.state.load() != GONE)
+          clean_at = max(64, lines.len() * 2)
+        let line = Line(conn: conn, state: AtomicInt.new(BUSY))
+        lines.push!(line)
+        count.open.add(1)
         scope.spawn(fn():
-          let _ = answer(conn, limits, app, net)
-          net.close(conn)
+          let _ = answer_all(line, limits, count, app, net)
+          line.state.store(GONE)
+          count.open.sub(1)
+          net.close(line.conn)
           slots.recv()
         )
       None:
+        # A task that has just finished an answer looks at `stop` after it says that it waits, so none is missed.
+        count.stop.store(1)
+        for x in lines:
+          if x.state.compare_swap(WAITS, GONE):
+            net.close(x.conn)
         return ()
       e: NetError:
         return e
   ()
 
-fn answer(conn: Conn, limits: Limits, app: cap App, net: cap Net) -> () | NetError:
-  var from = Input(conn: conn)
-  match read_request(&from, limits, net):
-    req: Request -> write_response(conn, app.handle(req), req.method == "HEAD", net)
-    e: HttpErr:
-      write_response(conn, Response(status: e.status, headers: [Header(name: "Content-Type", value: "text/plain")], body: e.msg + "\n"), false, net)?
-      # The client may still be sending. Closing now could destroy the answer before it is read.
-      net.finish(conn)
-      var left = 4194304
-      while left > 0:
-        let s = net.read(conn, 65536)?
-        break if s.is_empty()
-        left -= s.len()
-      ()
-    None -> ()
-    e: NetError -> e
+# A connection of a server, and what its task does
+struct Line:
+  conn: Conn
+  state: AtomicInt
+const BUSY: Int = 0
+const WAITS: Int = 1  # for the next request
+const GONE: Int = 2
 
-fn write_response(conn: Conn, res: Response, head_only: Bool, net: cap Net) -> () | NetError:
+struct Count:
+  open: AtomicInt
+  stop: AtomicInt
+
+fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap Net) -> () | NetError:
+  var from = Input(conn: line.conn)
+  while true:
+    match read_request(&from, limits, net):
+      req: Request:
+        let res = app.handle(req)
+        let keep = from.more and count.open.load() * 2 <= limits.tasks and count.stop.load() == 0
+        let kept = write_response(line.conn, res, req.method == "HEAD", keep, net)?
+        return () if not kept
+      e: HttpErr:
+        return refuse(line.conn, e, net)
+      None:
+        return ()
+      e: NetError:
+        return e
+    if from.at == from.buf.len():
+      line.state.store(WAITS)
+      return () if count.stop.load() == 1
+      let more = more(&from, net)?
+      return () if not more or not line.state.compare_swap(WAITS, BUSY)
+
+fn refuse(conn: Conn, e: HttpErr, net: cap Net) -> () | NetError:
+  var headers = e.headers
+  headers.push!(Header(name: "Content-Type", value: "text/plain"))
+  write_response(conn, Response(status: e.status, headers: headers, body: e.msg + "\n"), false, false, net)?
+  # The client may still be sending. Closing now could destroy the answer before it is read.
+  net.finish(conn)
+  var left = 4194304
+  while left > 0:
+    let s = net.read(conn, 65536)?
+    break if s.is_empty()
+    left -= s.len()
+
+# Says whether the connection can take another request.
+fn write_response(conn: Conn, res: Response, head_only: Bool, keep: Bool, net: cap Net) -> Bool | NetError:
   let empty = res.status == 204 or res.status == 304 or res.status < 200
   let bad = res.status < 200 or res.status > 999
   let line = "HTTP/1.1 " + str(res.status) + " " + reason(res.status)
-  match head_text(line, res.headers, if_some(not empty, res.body.len())):
+  match head_text(line, res.headers, if_some(not empty, res.body.len()), keep):
     head: Str:
       if not bad:
-        return net.write(conn, head) if head_only or empty
-        return send_all(conn, head, res.body, net)
+        if head_only or empty:
+          net.write(conn, head)?
+        else:
+          send_all(conn, head, res.body, net)?
+        return keep
     HttpErr -> ()
-  net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+  net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
+  false
 
 fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | NetError:
   let head = match read_head(&from, net):
@@ -213,6 +310,7 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
     n: Int -> n
     None:
       return HttpErr(msg: "only HTTP/1.0 and HTTP/1.1 are supported", status: 505)
+  from.more = minor == 1 and not head.headers.any(h => h.name.lower() == "connection" and h.value.lower().contains("close"))
   let hosts = count(head.headers, "host")
   return HttpErr(msg: "a request needs one Host header") if hosts > 1 or hosts == 0 and minor == 1
   if minor == 0 and count(head.headers, "transfer-encoding") > 0:
@@ -239,6 +337,8 @@ struct Input:
   conn: Conn
   buf: Str = ""
   at: Int = 0
+  # Whether another request may follow the last one
+  more: Bool = false
 
 struct Head:
   line: Str
@@ -413,7 +513,7 @@ fn count(headers: [Header], name: Str) -> Int:
   n
 
 # The first line and the headers, with those that describe the body and the connection.
-fn head_text(first: Str, headers: [Header], length: Int?) -> Str | HttpErr:
+fn head_text(first: Str, headers: [Header], length: Int?, keep: Bool) -> Str | HttpErr:
   var out = first + "\r\n"
   for h in headers:
     let n = h.name.lower()
@@ -426,7 +526,7 @@ fn head_text(first: Str, headers: [Header], length: Int?) -> Str | HttpErr:
     n: Int:
       out += "Content-Length: " + str(n) + "\r\n"
     None -> ()
-  out + "Connection: close\r\n\r\n"
+  out + if keep then "\r\n" else "Connection: close\r\n\r\n"
 
 # The characters of methods and header names.
 fn is_token(s: Str) -> Bool:
