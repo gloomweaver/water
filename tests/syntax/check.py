@@ -350,6 +350,10 @@ class P:
             ps = [self.sub(g, P.moded) for g in self.take().kids]
             return S("fntype", S(*ps), self.result())
         if t.kind != "id" or t.text in RESERVED: self.fail("G003")
+        if self.kind("parens", 1):
+            nm = self.name(); return S("typecall", nm, self.take().dump())
+        return self.inst()
+    def inst(self):
         p = self.path()
         return S("inst", p, *self.typeargs()) if self.kind("angles") else p
     def typeargs(self):
@@ -391,7 +395,7 @@ class P:
         elif w == "with":
             self.p += 1; nm = self.name()
             if not self.eat(":"): self.fail("G005")
-            c = self.path()
+            c = self.inst()
             r = S(w, nm, c, self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs)))
         elif w == "else": self.fail("G008")
         else:

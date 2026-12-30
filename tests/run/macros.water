@@ -1,0 +1,161 @@
+import util.dsl
+
+# One template
+macro unless(cond, body):
+  quote:
+    if not $cond:
+      $body
+
+macro swap(a, b):
+  quote:
+    let tmp = $a
+    $a = $b
+    $b = tmp
+
+# Helpers are ordinary functions, and may be called from macros and programs alike.
+fn power(n: Int) -> Int:
+  if n == 0:
+    return 1
+  2 * power(n - 1)
+
+fn pow_tree(x: Ast, n: Int) -> Ast:
+  if n == 0:
+    return quote:
+      1
+  let rest = pow_tree(x, n - 1)
+  quote:
+    $x * $rest
+
+macro pow(x, n):
+  var k = 0
+  let t = n.text()
+  for i in 0..10:
+    if str(i) == t:
+      k = i
+  pow_tree(x, k)
+
+macro table(name, body):
+  var rows: [Ast] = []
+  var i = 0
+  for line in body.groups():
+    i += 1
+    &rows.push(quote:
+      $line * $(power(i))
+    )
+  quote:
+    fn $name() -> [Int]:
+      [$..rows]
+
+# The spec's state machine
+fn build_transition(from: Ast, tr: Ast) -> Ast:
+  let name = tr.at(0)
+  let to = tr.at(2)
+  quote:
+    fn $name(s: $from) -> $to:
+      $to(steps: s.steps + 1)
+
+macro protocol(name, body):
+  var out: [Ast] = []
+  var first = ""
+  for state_group in body.groups():
+    let state_name = state_group.at(1)
+    if first == "":
+      first = state_name.text()
+    let transitions = state_group.block()
+    &out.push(quote:
+      struct $(state_name):
+        steps: Int = 0
+    )
+    for tr in transitions.groups():
+      &out.push(build_transition(state_name, tr))
+  &out.push(quote:
+    fn $name() -> $(Ast.ident(first, ctx: call_site)):
+      $(Ast.ident(first, ctx: call_site))()
+  )
+  Ast.block(out)
+
+protocol door:
+  state Open:
+    shut -> Closed
+  state Closed:
+    lock -> Locked
+    open -> Open
+  state Locked:
+    unlock -> Closed
+
+table powers:
+  1
+  2 + 1
+  5
+
+# A name for the caller on purpose
+macro when_some(value, body):
+  let it = Ast.ident("it", ctx: call_site)
+  quote:
+    match $value:
+      $it: Int:
+        $body
+      None:
+        ()
+
+# Types
+macro maybe(t):
+  quote:
+    $t | None
+macro pick(n):
+  if n.text() == "1":
+    return quote:
+      Int
+  quote:
+    Str
+
+fn find(k: Int) -> maybe(Int):
+  if k > 2:
+    return k * 100
+  None
+
+macro describe(x):
+  let kind = x.kind()
+  let tree = str(x)
+  quote:
+    str($kind, $tree, $x)
+
+macro sum_all(list):
+  var total = quote:
+    0
+  for g in list.groups():
+    total = quote:
+      $total + $g
+  total
+
+fn main(io: cap Io):
+  let ready = false
+  unless ready:
+    io.print("not ready")
+  var tmp = 1
+  var other = 2
+  swap(tmp, other)
+  io.print(str(tmp, other))
+  io.print(str(pow(tmp + 1, 3), pow(5, 0), power(5)))
+  io.print(str(powers()))
+  let d = open(lock_twice(door()))
+  io.print(str(d))
+  when_some find(3):
+    io.print(str("found", it))
+  let a: pick(1) = 4
+  let b: [pick(2)] = ["x"]
+  io.print(str(a, b, find(1)))
+  io.print(describe(tmp * [1, 2].len()))
+  io.print(str(sum_all([1, 2 * 3, tmp])))
+
+  # Names from the macro's own module, although this module has other ones
+  let FACTOR = 3
+  io.print(str(scaled(FACTOR), scaled_twice(1 + 1), scale(1)))
+  repeat 2:
+    io.print("again")
+
+fn scale(n: Int) -> Int:
+  -n
+
+fn lock_twice(o: Open) -> Closed:
+  shut(o)

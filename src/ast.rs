@@ -9,8 +9,11 @@ pub enum Mode { Let, Inout, Sink }
 
 #[derive(Clone, Debug)]
 pub enum Ty {
-    Path(Pos, String, Vec<Ty>),
+    /// The number is the hygiene mark.
+    Path(Pos, String, Vec<Ty>, u32),
     Num(String),
+    /// A macro call: the name and its parentheses.
+    MacroCall(Name, Node),
     Cap(Box<Ty>),
     Slice(Box<Ty>),
     Unit,
@@ -92,8 +95,10 @@ pub enum ExprKind {
     If(Box<Expr>, Vec<Stmt>, Option<Box<Else>>),
     Match(Box<Expr>, Vec<Arm>),
     Lambda(Box<Fun>),
-    Quote(Node),
-    Comptime(Box<Expr>),
+    /// The quoted tree, and the `$` expressions in it in reading order. True marks `$..`.
+    Quote(Node, Vec<(bool, Expr)>),
+    /// The number is unique to this place in the program.
+    Comptime(u32, Box<Expr>),
     /// A block used as a value: from `comptime:` or a macro.
     Do(Vec<Stmt>),
 }
@@ -123,9 +128,10 @@ fn block(b: &[Stmt]) -> String { s("do", b.iter().map(|x| x.show()).collect()) }
 impl Ty {
     pub fn show(&self) -> String {
         match self {
-            Ty::Path(_, p, a) if a.is_empty() => p.clone(),
-            Ty::Path(_, p, a) => s("inst", std::iter::once(p.clone()).chain(a.iter().map(Ty::show)).collect()),
+            Ty::Path(_, p, a, _) if a.is_empty() => p.clone(),
+            Ty::Path(_, p, a, _) => s("inst", std::iter::once(p.clone()).chain(a.iter().map(Ty::show)).collect()),
             Ty::Num(n) => n.clone(),
+            Ty::MacroCall(n, a) => format!("(typecall {} {a})", n.s),
             Ty::Cap(t) => s("cap", vec![t.show()]),
             Ty::Slice(t) => s("slice", vec![t.show()]),
             Ty::Unit => "()".into(),
@@ -217,8 +223,8 @@ impl Expr {
             If(c, b, e) => s("if", vec![c.show(), block(b), match e.as_deref() { None => String::new(), Some(Else::Block(b)) => block(b), Some(Else::If(e)) => e.show() }]),
             Match(e, arms) => s("match", std::iter::once(e.show()).chain(arms.iter().map(Arm::show)).collect()),
             Lambda(f) => s("lambda", vec![params(&f.params), f.ret.show(), block(&f.body)]),
-            Quote(b) => s("quote", vec![b.to_string()]),
-            Comptime(e) => s("comptime", vec![e.show()]),
+            Quote(b, _) => s("quote", vec![b.to_string()]),
+            Comptime(_, e) => s("comptime", vec![e.show()]),
             Do(b) => block(b),
         }
     }

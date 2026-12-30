@@ -7,7 +7,9 @@
 //!   region 1 are copied on the way out. Values from an arena are rejected (E103).
 //! * Two variables never share a list buffer: storing a value read from a mutable variable clones its lists.
 use crate::ast::*;
-use crate::reader::{err, unescape, Pos, Res};
+use crate::cimport::{CFun, CTy};
+use crate::parser::hole_at;
+use crate::reader::{err, unescape, Kind, Node, Pos, Res};
 use crate::types::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write;
@@ -19,12 +21,14 @@ macro_rules! o { ($s:expr, $($a:tt)*) => {{ let l = format!($($a)*); let f = $s.
 #[derive(Clone)]
 pub enum Decl {
     Fun(Rc<Fun>),
+    /// A function from a C header.
+    C(Rc<CFun>),
     Struct(Rc<(Vec<Name>, Vec<Field>, HashMap<String, Rc<Fun>>)>),
     Cap(Rc<(Vec<Name>, Vec<Fun>)>),
     Alias(Rc<(Vec<Name>, Ty)>),
     Const(Rc<(Option<Ty>, Expr)>),
 }
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Module { pub name: String, pub decls: HashMap<String, Decl>, pub imports: HashMap<String, usize>, pub tests: Vec<(Pos, String, Vec<Param>, Vec<Stmt>)> }
 
 /// Names in scope for types: the module, type parameters and `Self`.
@@ -58,7 +62,7 @@ struct Loop { brk: String, cont: String, cleanups: usize, broke: bool }
 
 struct Fx {
     body: String, allocs: String, locals: Vec<Local>, cleanups: Vec<Cleanup>, loops: Vec<Loop>, ret: T, dead: bool, depth: u32,
-    outer: Outer, captures: Vec<Capture>, cap_size: usize, env: Env, in_test: bool,
+    outer: Outer, captures: Vec<Capture>, cap_size: usize, env: Env, closed: Option<&'static str>,
 }
 /// What the surrounding code wants from an expression.
 #[derive(Clone)]
@@ -67,10 +71,17 @@ enum W { Any, Ty(T), Drop }
 #[derive(Clone)]
 struct FnRef { module: usize, own: Option<T>, own_vars: Vec<(String, T)>, fun: Rc<Fun> }
 
+/// A `comptime` expression, once for each version of a generic function around it.
+pub struct Site { pub key: String, pub ty: T, pub pos: Pos, sym: String }
+/// What to put in the program besides its functions.
+pub enum Entry<'a> { Main, Tests, Check, Macro(usize, &'a str) }
+pub struct Output { pub ir: String, pub sites: Vec<Site> }
+
 pub struct Gen {
     mods: Vec<Module>, out: String, fs: Vec<Fx>, n: usize, tags: HashMap<String, usize>,
     insts: HashMap<String, String>, queue: VecDeque<(String, FnRef, Rc<Map>)>,
     helpers: HashMap<String, String>, helper_queue: VecDeque<(String, &'static str, T)>,
+    mark_mods: HashMap<u32, usize>, sites: Vec<Site>, results: Option<HashMap<String, (T, Vec<u8>)>>, made: HashMap<String, String>, release: bool,
     checked: HashSet<String>, vregs: Vec<u32>, vnext: usize, changed: bool, files: Vec<String>,
 }
 
@@ -116,7 +127,7 @@ fn mentions(e: &Expr, n: &Name) -> bool {
         ExprKind::Id(k) => k.s == n.s && k.mark == n.mark,
         ExprKind::List(xs) => xs.iter().any(m),
         ExprKind::Bin(_, a, b) | ExprKind::Index(a, b) => m(a) || m(b),
-        ExprKind::Un(_, a) | ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) | ExprKind::Comptime(a) => m(a),
+        ExprKind::Un(_, a) | ExprKind::Field(a, _) | ExprKind::Inst(a, _) | ExprKind::Try(a) | ExprKind::Comptime(_, a) => m(a),
         ExprKind::Call(f, xs) => m(f) || xs.iter().any(|a| m(&a.value)),
         _ => false,
     }
@@ -135,8 +146,9 @@ fn changes<'a>(e: &'a Expr, out: &mut Vec<&'a Name>) {
 }
 
 impl Gen {
-    pub fn new(mods: Vec<Module>, files: Vec<String>) -> Gen {
-        Gen { mods, files, out: String::new(), fs: vec![], n: 0, tags: HashMap::new(), insts: HashMap::new(), queue: VecDeque::new(), helpers: HashMap::new(),
+    /// Without `results`, `comptime` code is collected instead of used, and the output is a program that runs it.
+    pub fn new(mods: Vec<Module>, files: Vec<String>, mark_mods: HashMap<u32, usize>, results: Option<HashMap<String, (T, Vec<u8>)>>, release: bool) -> Gen {
+        Gen { mods, files, mark_mods, results, release, sites: vec![], made: HashMap::new(), out: String::new(), fs: vec![], n: 0, tags: HashMap::new(), insts: HashMap::new(), queue: VecDeque::new(), helpers: HashMap::new(),
             helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false }
     }
     fn fx(&mut self) -> &mut Fx { self.fs.last_mut().unwrap() }
@@ -225,7 +237,14 @@ impl Gen {
 
     // -------------------------------------------------------- types
 
-    fn lookup_decl(&self, module: usize, name: &str) -> Option<(usize, String, Decl)> {
+    /// Finds a declaration. Names that a macro introduced belong to the macro's module, unless the same expansion
+    /// declared them.
+    fn lookup_decl(&self, module: usize, name: &str, mark: u32) -> Option<(usize, String, Decl)> {
+        if mark > 0 {
+            let own = format!("{name}'{mark}");
+            for m in [module, self.home(module, mark)] { if let Some(d) = self.mods[m].decls.get(&own) { return Some((m, own, d.clone())); } }
+        }
+        let module = self.home(module, mark);
         let (m, n) = match name.split_once('.') {
             Some((a, n)) => (*self.mods[module].imports.get(a)?, n),
             None => (module, name),
@@ -235,17 +254,19 @@ impl Gen {
         for m in [m, 0] { if let Some(d) = self.mods[m].decls.get(n) { return Some((m, n.to_string(), d.clone())); } }
         None
     }
+    fn home(&self, module: usize, mark: u32) -> usize { self.mark_mods.get(&mark).copied().unwrap_or(module) }
     fn resolve(&self, ty: &Ty, env: &Env) -> Res<T> {
         let zero = Pos::default();
         Ok(match ty {
             Ty::Unit => T::Unit,
+            Ty::MacroCall(..) => unreachable!("expanded by the parser"),
             Ty::Num(n) => return err("E111", zero, format!("a number (`{n}`) is not a type argument here")),
             Ty::Slice(t) => T::List(Rc::new(self.resolve(t, env)?)),
             Ty::Union(ts) => T::union(ts.iter().map(|t| self.resolve(t, env)).collect::<Res<Vec<_>>>()?),
             Ty::Fn(ps, r) => T::Fn(ps.iter().map(|(m, t)| Ok((m.unwrap_or(Mode::Let), self.resolve(t, env)?))).collect::<Res<_>>()?, Rc::new(self.resolve(r, env)?)),
             Ty::Cap(t) => {
-                let Ty::Path(pos, n, a) = &**t else { unreachable!() };
-                match self.lookup_decl(env.module, n) {
+                let Ty::Path(pos, n, a, mark) = &**t else { unreachable!() };
+                match self.lookup_decl(env.module, n, *mark) {
                     Some((m, n, Decl::Cap(c))) => {
                         if c.0.len() != a.len() { return err("E111", *pos, format!("`{n}` takes {} type argument(s)", c.0.len())); }
                         T::Cap(format!("{}::{n}", self.mods[m].name).into(), a.iter().map(|t| self.resolve(t, env)).collect::<Res<_>>()?)
@@ -253,7 +274,7 @@ impl Gen {
                     _ => return err("E101", *pos, format!("no capability named `{n}`")),
                 }
             }
-            Ty::Path(pos, n, a) => {
+            Ty::Path(pos, n, a, mark) => {
                 let args = a.iter().map(|t| self.resolve(t, env)).collect::<Res<Vec<_>>>()?;
                 if args.is_empty() {
                     if let Some(t) = env.tvars.get(n) { return Ok(t.clone()); }
@@ -265,7 +286,7 @@ impl Gen {
                     return Ok(T::Soa(Rc::new(t.clone())));
                 }
                 if let ("Task", [t]) = (n.as_str(), &args[..]) { return Ok(T::Task(Rc::new(t.clone()))); }
-                let Some((m, n, d)) = self.lookup_decl(env.module, n) else { return err("E101", *pos, format!("no type named `{n}`")); };
+                let Some((m, n, d)) = self.lookup_decl(env.module, n, *mark) else { return err("E101", *pos, format!("no type named `{n}`")); };
                 let arity = |k: usize| if k != args.len() { err("E111", *pos, format!("`{n}` takes {k} type argument(s)")) } else { Ok(()) };
                 match d {
                     Decl::Struct(s) => { arity(s.0.len())?; T::Struct(format!("{}::{n}", self.mods[m].name).into(), args) }
@@ -444,7 +465,7 @@ impl Gen {
         self.bind(n, v.t, s, false, Root::No, v.reg);
     }
     fn is_module(&mut self, e: &Expr) -> Res<Option<usize>> {
-        if let ExprKind::Id(n) = &e.kind { if self.local(n)?.is_none() { let m = self.env().module; return Ok(self.mods[m].imports.get(&n.s).copied()); } }
+        if let ExprKind::Id(n) = &e.kind { if self.local(n)?.is_none() { let m = self.home(self.env().module, n.mark); return Ok(self.mods[m].imports.get(&n.s).copied()); } }
         Ok(None)
     }
 
@@ -633,7 +654,7 @@ impl Gen {
             }
             StmtKind::Return(e) => {
                 let t = self.fx().ret.clone();
-                if self.fx().in_test { return err("E112", s.pos, "a test cannot return"); }
+                if let Some(c) = self.fx().closed { return err("E112", s.pos, format!("{c} cannot return")); }
                 let v = match e { Some(e) => self.expr_ty(e, &t)?, None => self.unit() };
                 self.ret(v, e.as_ref().map_or(s.pos, |e| e.pos))?;
                 return Ok(self.never());
@@ -857,7 +878,7 @@ impl Gen {
             ExprKind::Try(a) => self.try_(a, e.pos),
             ExprKind::If(c, b, els) => {
                 let c = self.expr_ty(c, &T::Bool)?;
-                if els.is_none() { if let W::Ty(t) = w { if !matches!(t, T::Unit) { return err("E100", e.pos, format!("this `if` needs an `else` to give a `{t}`")); } } }
+                if els.is_none() { if let W::Ty(t) = w { if !t.members().iter().any(|m| matches!(m, T::Unit)) { return err("E100", e.pos, format!("this `if` needs an `else` to give a `{t}`")); } } }
                 let w = if els.is_none() { &W::Drop } else { w };
                 let (yes, no, end) = (self.label(), self.label(), self.label());
                 self.jnz(&c.r, &yes, &no);
@@ -869,8 +890,8 @@ impl Gen {
             ExprKind::Match(s, arms) => self.match_(s, arms, w, e.pos),
             ExprKind::Lambda(f) => self.lambda(f),
             ExprKind::Do(b) => self.block(b, w),
-            ExprKind::Quote(_) => err("E114", e.pos, "`quote:` only works in a macro"),
-            ExprKind::Comptime(_) => err("E199", e.pos, "`comptime` is not implemented yet"),
+            ExprKind::Quote(n, holes) => self.quote(n, holes),
+            ExprKind::Comptime(id, a) => self.comptime(*id, a, w, e.pos),
         }
     }
 
@@ -949,7 +970,7 @@ impl Gen {
         }
         if n.s == "None" { return Ok(self.val(prim("None").unwrap(), "0", 0)); }
         let m = self.env().module;
-        match self.lookup_decl(m, &n.s) {
+        match self.lookup_decl(m, &n.s, n.mark) {
             Some((m, _, Decl::Const(c))) => self.constant(m, &c),
             Some((m, _, Decl::Fun(f))) if f.generics.is_empty() => {
                 let env = Env { module: m, ..Default::default() };
@@ -963,6 +984,7 @@ impl Gen {
                 Ok(self.val(T::Fn(ps, Rc::new(r)), s, 0))
             }
             Some((_, _, Decl::Fun(_))) => err("E113", n.pos, format!("`{}` is generic, so it cannot be used as a value", n.s)),
+            Some((_, _, Decl::C(_))) => err("E132", n.pos, format!("the C function `{}` can only be called, not used as a value", n.s)),
             Some(_) => err("E101", n.pos, format!("`{}` is a type, not a value", n.s)),
             None => err("E101", n.pos, format!("no variable or function named `{}`", n.s)),
         }
@@ -984,6 +1006,176 @@ impl Gen {
         let r = f(self);
         self.checked.remove(&k);
         r
+    }
+
+    // -------------------------------------------------------- compile time
+
+    /// Builds a syntax tree at run time from a template in the program's data.
+    fn quote(&mut self, n: &Node, holes: &[(bool, Expr)]) -> Res<V> {
+        let slot = self.slot(8 * holes.len());
+        let vs = holes.iter().map(|(many, e)| Ok((*many, e.pos, self.expr(e, &W::Any)?))).collect::<Res<Vec<_>>>()?;
+        for (i, (many, pos, v)) in vs.into_iter().enumerate() {
+            let r = match (&v.t, many) {
+                (T::Ast, false) => v.r,
+                (T::List(t), true) if matches!(**t, T::Ast) => v.r,
+                (T::Int(..), false) => self.op('l', format!("call $rt_ast_int(l {})", v.r)),
+                (T::Bool, false) => self.op('l', format!("call $rt_ast_bool(l {})", v.r)),
+                (T::Str, false) => self.op('l', format!("call $rt_ast_str(l {})", v.r)),
+                (t, false) => return err("E100", pos, format!("`$` inserts an `Ast`, `Int`, `Bool` or `Str`, not `{t}`")),
+                (t, true) => return err("E100", pos, format!("`$..` inserts a `[Ast]`, not `{t}`")),
+            };
+            let a = self.add(&slot, 8 * i);
+            o!(self, "storel {r}, {a}");
+        }
+        let mut bytes = vec![];
+        encode(n, Some(&mut 0), &mut bytes);
+        let d = self.text(&bytes);
+        let r = self.op('l', format!("call $rt_quote(l {d}, l {slot})"));
+        Ok(self.val(T::Ast, r, 0))
+    }
+    fn ast_static(&mut self, m: &str, args: &[Arg], pos: Pos) -> Res<V> {
+        let argc = |k: usize| if args.len() == k { Ok(()) } else { err("E118", pos, format!("`Ast.{m}` takes {k} argument(s)")) };
+        let kind = match m { "block" => 10, "group" => 11, "parens" => 6, "brackets" => 7, "braces" => 8, _ => 0 };
+        if kind > 0 {
+            argc(1)?;
+            let v = self.expr_ty(&args[0].value, &T::List(Rc::new(T::Ast)))?;
+            let r = self.op('l', format!("call $rt_ast_list(l {kind}, l {})", v.r));
+            return Ok(self.val(T::Ast, r, 0));
+        }
+        match m {
+            "ident" => {
+                let at_call = match args { [_] => 0, [_, Arg { label: Some(l), value: Expr { kind: ExprKind::Id(n), .. } }] if l == "ctx" && n.s == "call_site" => 1, _ => return err("E118", pos, "write `Ast.ident(name)` or `Ast.ident(name, ctx: call_site)`") };
+                let v = self.expr_ty(&args[0].value, &T::Str)?;
+                let at = self.at(pos);
+                let r = self.op('l', format!("call $rt_ast_ident(l {at}, l {}, l {at_call})", v.r));
+                Ok(self.val(T::Ast, r, 0))
+            }
+            "error" => {
+                argc(2)?;
+                let (a, b) = (self.expr_ty(&args[0].value, &T::Ast)?, self.expr_ty(&args[1].value, &T::Str)?);
+                o!(self, "call $rt_ast_error(l {}, l {})", a.r, b.r);
+                o!(self, "hlt");
+                self.die();
+                Ok(self.never())
+            }
+            _ => err("E101", pos, format!("`Ast` has no function `{m}`")),
+        }
+    }
+    fn ast_method(&mut self, a: &str, m: &str, args: &[Arg], pos: Pos) -> Res<V> {
+        let n = (m == "at") as usize;
+        if args.len() != n { return err("E118", pos, format!("`{m}` takes {n} argument(s)")); }
+        let at = self.at(pos);
+        Ok(match m {
+            "len" => { let r = self.op('l', format!("call $rt_ast_len(l {a})")); self.val(INT, r, 0) }
+            "at" => { let i = self.expr_ty(&args[0].value, &INT)?; let r = self.op('l', format!("call $rt_ast_at(l {at}, l {a}, l {})", i.r)); self.val(T::Ast, r, 0) }
+            "block" => { let r = self.op('l', format!("call $rt_ast_block(l {at}, l {a})")); self.val(T::Ast, r, 0) }
+            "groups" => { let s = self.slot(24); o!(self, "call $rt_ast_groups(l {s}, l {at}, l {a})"); let mut v = self.val(T::List(Rc::new(T::Ast)), s, 0); v.shared = Share::Fixed; v }
+            "kind" => { let s = self.slot(16); o!(self, "call $rt_ast_kind(l {s}, l {a})"); self.val(T::Str, s, 0) }
+            "text" => { let s = self.slot(16); o!(self, "call $rt_ast_text(l {s}, l {at}, l {a})"); self.val(T::Str, s, 0) }
+            _ => return err("E101", pos, format!("`Ast` has no function `{m}`")),
+        })
+    }
+
+    fn comptime(&mut self, id: u32, e: &Expr, w: &W, pos: Pos) -> Res<V> {
+        let env = self.env();
+        let mut k: Vec<String> = env.tvars.iter().map(|(k, v)| format!("{k}={}", v.key())).collect();
+        k.sort();
+        let key = format!("{id} {}", k.join(","));
+        if let Some((t, bytes)) = self.results.as_ref().and_then(|rs| rs.get(&key)).cloned() { return Ok(self.materialize(&t, &bytes, &key)); }
+        // The code sees constants, functions and type parameters, but not the variables around it.
+        let sym = format!("$comptime{}", self.id());
+        let mut fx = self.new_fx(T::Unit, env.clone(), Outer::None);
+        fx.closed = Some("`comptime`");
+        self.fs.push(fx);
+        let w = if matches!(w, W::Drop) { W::Any } else { w.clone() };
+        let v = self.expr(e, &w)?;
+        let v = if matches!(v.t, T::Never) { self.unit() } else { self.as_want(v, &w, pos)? };
+        if !self.can_dump(&v.t) { return err("E131", pos, format!("a `{}` cannot be the result of `comptime`", v.t)); }
+        if !self.fx().dead { if self.size(&v.t) > 0 { self.store(&v.t, &v.r, "%out"); } o!(self, "ret"); }
+        self.finish(&sym, "l %out", &T::Unit);
+        let n = self.size(&v.t).max(8);
+        if !self.sites.iter().any(|s| s.key == key) {
+            let fx = self.new_fx(T::Unit, env, Outer::None);
+            self.fs.push(fx);
+            let s = self.slot(n);
+            o!(self, "call {sym}(l {s})");
+            o!(self, "call $rt_ct_begin()");
+            self.dump_part(&v.t, &s);
+            o!(self, "call $rt_ct_end()");
+            o!(self, "ret");
+            self.finish(&format!("{sym}s"), "", &T::Unit);
+            self.sites.push(Site { key, ty: v.t.clone(), pos, sym: format!("{sym}s") });
+        }
+        // Other `comptime` code may run through here, so this also computes the value.
+        let s = self.slot(n);
+        o!(self, "call {sym}(l {s})");
+        let r = self.load(&v.t, &s);
+        Ok(self.val(v.t, r, 0))
+    }
+    fn can_dump(&self, t: &T) -> bool {
+        match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_dump(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_dump(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_dump(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
+    }
+    fn dump_part(&mut self, t: &T, a: &str) {
+        if t.agg() { let h = self.helper("dump", t); o!(self, "call {h}(l {a})"); }
+        else { let n = self.size(t); if n > 0 { o!(self, "call $rt_dump(l {a}, l {n})"); } }
+    }
+    /// Turns the bytes that a `dump` helper wrote into static data.
+    fn materialize(&mut self, t: &T, bytes: &[u8], key: &str) -> V {
+        let d = match self.made.get(key) { Some(d) => d.clone(), None => {
+            let mut cells = vec![];
+            self.cells(t, &mut &bytes[..], &mut cells);
+            let d = format!("$d{}", self.id());
+            writeln!(self.out, "data {d} = align 8 {{ {}b 0 }}", cells.concat()).unwrap();
+            self.made.insert(key.into(), d.clone());
+            d
+        } };
+        let r = self.load(t, &d);
+        let mut v = self.val(t.clone(), r, 0);
+        v.shared = Share::Fixed;
+        v
+    }
+    /// Appends the memory image of one value: exactly `size(t)` bytes.
+    fn cells(&mut self, t: &T, b: &mut &[u8], out: &mut Vec<String>) {
+        fn take<'a>(b: &mut &'a [u8], n: usize) -> &'a [u8] { let (x, y) = b.split_at(n); *b = y; x }
+        fn int(b: &mut &[u8]) -> usize { u64::from_le_bytes(take(b, 8).try_into().unwrap()) as usize }
+        let raw = |x: &[u8]| x.iter().map(|b| format!("b {b}, ")).collect::<String>();
+        match t {
+            T::Str => { let n = int(b); let d = self.text(take(b, n)); out.push(format!("l {d}, l {n}, ")); }
+            T::Struct(..) => {
+                let mut at = 0;
+                for (_, f, off) in self.offsets(t) { if off > at { out.push(format!("z {}, ", off - at)); } self.cells(&f, b, out); at = off + self.size(&f); }
+                if self.size(t) > at { out.push(format!("z {}, ", self.size(t) - at)); }
+            }
+            T::Union(ts) => {
+                let m = ts[int(b)].clone();
+                let tag = self.tag(&m);
+                out.push(format!("l {tag}, "));
+                self.cells(&m, b, out);
+                let pad = self.size(t) - 8 - self.size(&m);
+                if pad > 0 { out.push(format!("z {pad}, ")); }
+            }
+            T::List(e) => {
+                let n = int(b);
+                let mut xs = vec![];
+                for _ in 0..n { self.cells(e, b, &mut xs); }
+                let d = format!("$d{}", self.id());
+                writeln!(self.out, "data {d} = align 8 {{ {}b 0 }}", xs.concat()).unwrap();
+                out.push(format!("l {d}, l {n}, l {n}, "));
+            }
+            _ => { let n = self.size(t); out.push(raw(take(b, n))); }
+        }
+    }
+    fn fields_of(&mut self, t: &T, pos: Pos) -> Res<V> {
+        if !matches!(t, T::Struct(..)) { return err("E100", pos, format!("`fields_of` needs a struct, not `{t}`")); }
+        let fs = self.offsets(t);
+        let mut b = (fs.len() as u64).to_le_bytes().to_vec();
+        for (n, f, off) in fs {
+            for s in [n, f.to_string()] { b.extend((s.len() as u64).to_le_bytes()); b.extend(s.as_bytes()); }
+            for k in [off, self.size(&f)] { b.extend((k as u64).to_le_bytes()); }
+        }
+        let info = T::List(Rc::new(T::Struct("::TypeInfo".into(), vec![])));
+        self.check_type(&info, pos)?;
+        Ok(self.materialize(&info, &b, &format!("fields {}", t.key())))
     }
 
     fn list_head(&mut self, l: &str, p: &str, n: &str, cap: &str) {
@@ -1064,6 +1256,7 @@ impl Gen {
                 self.flag(format!("c{s}{name}l {}, {}", x.r, y.r))
             }
             T::Str if !eq => { let c = self.op('l', format!("call $rt_str_cmp(l {}, l {})", x.r, y.r)); self.flag(format!("cs{name}l {c}, 0")) }
+            T::Ast if eq => { let r = self.op('l', format!("call $rt_ast_eq(l {}, l {})", x.r, y.r)); if o == "!=" { self.op('l', format!("xor {r}, 1")) } else { r } }
             _ if eq && self.can_copy(&t) => {
                 let r = if matches!(t, T::Unit) { "1".into() } else { let h = self.helper("eq", &t); self.op('l', format!("call {h}(l {}, l {})", x.r, y.r)) };
                 if o == "!=" { self.op('l', format!("xor {r}, 1")) } else { r }
@@ -1115,7 +1308,7 @@ impl Gen {
         let T::Union(ts) = v.t.clone() else { return err("E100", pos, format!("`?` needs a union such as `T | IoError`, not `{}`", v.t)) };
         let ret = self.fx().ret.clone();
         let rest = T::union(ts[1..].iter().cloned());
-        if self.fx().in_test { return err("E112", pos, "`?` does not work in a test; use `match`"); }
+        if let Some(c) = self.fx().closed { return err("E112", pos, format!("`?` does not work in {c}; use `match`")); }
         if !rest.members().iter().all(|m| ret.members().iter().any(|r| r.same(m))) {
             return err("E100", pos, format!("`?` can return `{rest}` here, but the function returns `{ret}`"));
         }
@@ -1238,7 +1431,7 @@ impl Gen {
     // -------------------------------------------------------- functions as values, handlers, tasks
 
     fn new_fx(&self, ret: T, env: Env, outer: Outer) -> Fx {
-        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: 0, env, in_test: false }
+        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: 0, env, closed: None }
     }
     /// Compiles parameters and body into the current Fx, and returns the QBE parameter list.
     fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool) -> Res<String> {
@@ -1318,6 +1511,7 @@ impl Gen {
     /// because the handler cannot leave this block.
     fn handler(&mut self, n: &Name, c: &Ty, fs: &[Fun]) -> Res<()> {
         let t = self.ty(&Ty::Cap(Box::new(c.clone())), n.pos)?;
+        if matches!(&t, T::Cap(id, _) if &**id == "::Ffi") { return err("E105", n.pos, "`Ffi` has no handler: a made-up token would open the door to C"); }
         let ops = self.cap_ops(&t, n.pos)?;
         if let Some(f) = fs.iter().find(|f| !ops.iter().any(|o| o.0 == f.name.s)) { return err("E105", f.name.pos, format!("`{t}` has no function `{}`", f.name.s)); }
         let rec = self.slot(8 + 8 * ops.len());
@@ -1365,12 +1559,12 @@ impl Gen {
         let plain = || err("E117", pos, "`spawn` needs a call to a function, such as `spawn work(x)`");
         let ExprKind::Call(f, args) = &a.kind else { return plain() };
         let m = self.env().module;
-        let (fm, name) = match &f.kind {
-            ExprKind::Id(n) if self.local(n)?.is_none() => (m, n.s.clone()),
-            ExprKind::Field(b, n) => match self.is_module(b)? { Some(k) => (k, n.clone()), None => return plain() },
+        let (fm, name, mark) = match &f.kind {
+            ExprKind::Id(n) if self.local(n)?.is_none() => (m, n.s.clone(), n.mark),
+            ExprKind::Field(b, n) => match self.is_module(b)? { Some(k) => (k, n.clone(), 0), None => return plain() },
             _ => return plain(),
         };
-        let Some((fm, _, Decl::Fun(fun))) = self.lookup_decl(fm, &name) else { return plain() };
+        let Some((fm, _, Decl::Fun(fun))) = self.lookup_decl(fm, &name, mark) else { return plain() };
         if fun.params.iter().any(|p| p.mode == Some(Mode::Inout)) { return err("E117", pos, "a task cannot change the caller's variables, so it cannot take `inout` parameters"); }
         let (sym, vs, ret) = self.prepare(&FnRef { module: fm, own: None, own_vars: vec![], fun }, &[], None, args, pos)?;
         // The task gets its own copy of everything, because the caller may change its variables meanwhile.
@@ -1435,15 +1629,15 @@ impl Gen {
     /// Binds type parameters in `ty` so that it matches `t`.
     fn unify(&self, ty: &Ty, t: &T, names: &[String], map: &mut Map) {
         match (ty, t) {
-            (Ty::Path(_, n, a), _) if a.is_empty() && names.contains(n) => { map.entry(n.clone()).or_insert(t.clone()); }
+            (Ty::Path(_, n, a, _), _) if a.is_empty() && names.contains(n) => { map.entry(n.clone()).or_insert(t.clone()); }
             (Ty::Slice(a), T::List(b)) => self.unify(a, b, names, map),
-            (Ty::Path(_, n, a), T::Soa(b)) if n == "SoA" && a.len() == 1 => self.unify(&a[0], b, names, map),
-            (Ty::Path(_, n, a), T::Struct(id, b)) if id.ends_with(&format!("::{}", n.rsplit('.').next().unwrap())) => for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) },
-            (Ty::Cap(a), T::Cap(_, b)) => if let Ty::Path(_, _, a) = &**a { for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) } },
+            (Ty::Path(_, n, a, _), T::Soa(b)) if n == "SoA" && a.len() == 1 => self.unify(&a[0], b, names, map),
+            (Ty::Path(_, n, a, _), T::Struct(id, b)) if id.rsplit("::").next().unwrap().split('\'').next() == n.rsplit('.').next() => for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) },
+            (Ty::Cap(a), T::Cap(_, b)) => if let Ty::Path(_, _, a, _) = &**a { for (a, b) in a.iter().zip(b) { self.unify(a, b, names, map) } },
             (Ty::Fn(ps, r), T::Fn(qs, s)) => { for ((_, a), (_, b)) in ps.iter().zip(qs) { self.unify(a, b, names, map) } self.unify(r, s, names, map); }
             (Ty::Union(ts), _) => {
                 // Concrete members match themselves; one type parameter takes the rest.
-                let is_var = |t: &&Ty| matches!(t, Ty::Path(_, n, a) if a.is_empty() && names.contains(n));
+                let is_var = |t: &&Ty| matches!(t, Ty::Path(_, n, a, _) if a.is_empty() && names.contains(n));
                 let fixed: Vec<T> = ts.iter().filter(|t| !is_var(t)).filter_map(|t| self.resolve(t, &Env::default()).ok()).collect();
                 let rest = T::union(t.members().into_iter().filter(|m| !fixed.iter().any(|f| f.same(m))));
                 if let (Some(v), false) = (ts.iter().find(is_var), matches!(rest, T::Never)) { self.unify(v, &rest, names, map); }
@@ -1606,9 +1800,9 @@ impl Gen {
         };
         if self.local(n)?.is_some() { return Ok(None); }
         let m = self.env().module;
-        if let Some((_, _, Decl::Const(_))) = self.lookup_decl(m, &n.s) { return Ok(None); }
+        if let Some((_, _, Decl::Const(_))) = self.lookup_decl(m, &n.s, n.mark) { return Ok(None); }
         if n.s == "None" { return Ok(None); }
-        Ok(Some(self.ty(&Ty::Path(n.pos, n.s.clone(), args), n.pos)?))
+        Ok(Some(self.ty(&Ty::Path(n.pos, n.s.clone(), args, n.mark), n.pos)?))
     }
     fn run(&mut self, f: FnRef, tyargs: &[T], recv: Option<V>, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         let (sym, vs, ret) = self.prepare(&f, tyargs, recv, args, pos)?;
@@ -1631,6 +1825,9 @@ impl Gen {
             self.list_head(&s, "0", "0", "0");
             return Ok(self.val(t, s, 0));
         }
+        if matches!(t, T::Ast) { return self.ast_static(m, args, pos); }
+        if let (T::Ptr, "from_int", [a]) = (&t, m, args) { let v = self.expr_ty(&a.value, &INT)?; return Ok(self.val(T::Ptr, v.r, 0)); }
+        if let (T::Ptr, "null", 0) = (&t, m, args.len()) { return Ok(self.val(T::Ptr, "0", 0)); }
         let Some(f) = self.struct_fn(&t, m) else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
         self.run(f, &tyargs, None, args, arena, pos)
     }
@@ -1677,6 +1874,8 @@ impl Gen {
             let v = self.expr(&e, &W::Any)?;
             return self.call_value(v, args, arena, pos);
         }
+        if let (T::Ptr, "is_null", 0) = (&t, m, args.len()) { mark(false)?; let a = self.load(&t, &l.addr); let r = self.flag(format!("ceql {a}, 0")); return Ok(self.val(T::Bool, r, 0)); }
+        if matches!(t, T::Ast) { mark(false)?; let a = self.load(&t, &l.addr); return self.ast_method(&a, m, args, pos); }
         let argc = |n: usize| if args.len() == n { Ok(()) } else { err("E118", pos, format!("`{m}` takes {n} argument(s)")) };
         let old = |g: &mut Gen| g.arena_on(&arena);
         let areg = arena.as_ref().map_or(0, |a| a.reg);
@@ -1778,11 +1977,12 @@ impl Gen {
     #[allow(clippy::too_many_arguments)]
     fn global(&mut self, module: usize, n: &Name, tyargs: Vec<T>, args: &[Arg], want: &Option<T>, arena: Option<Local>, pos: Pos) -> Res<V> {
         if module == 0 && n.s.starts_with("__") { return self.intrinsic(&n.s[2..], tyargs, args, pos); }
-        match self.lookup_decl(module, &n.s) {
+        match self.lookup_decl(module, &n.s, n.mark) {
             Some((m, _, Decl::Fun(f))) => return self.run(FnRef { module: m, own: None, own_vars: vec![], fun: f }, &tyargs, None, args, arena, pos),
+            Some((_, _, Decl::C(f))) => return self.c_call(&n.s, &f, args, arena, pos),
             Some((m, name, Decl::Struct(s))) => return self.construct(m, &name, &s, tyargs, args, want, pos),
             Some((_, _, Decl::Alias(a))) => {
-                let t = self.ty(&Ty::Path(n.pos, n.s.clone(), vec![]), n.pos)?;
+                let t = self.ty(&Ty::Path(n.pos, n.s.clone(), vec![], n.mark), n.pos)?;
                 let _ = a;
                 let T::Struct(id, targs) = &t else { return err("E100", pos, format!("`{t}` cannot be built with a call")) };
                 let (m, Decl::Struct(s)) = self.decl(id) else { unreachable!() };
@@ -1794,12 +1994,124 @@ impl Gen {
         if n.s == "Self" {
             if let Some(t @ T::Struct(..)) = self.env().own { let T::Struct(id, targs) = &t else { unreachable!() }; let (m, Decl::Struct(s)) = self.decl(id) else { unreachable!() }; return self.construct(m, id.rsplit("::").next().unwrap(), &s, targs.clone(), args, want, pos); }
         }
+        if let ("fields_of", [t], []) = (n.s.as_str(), &tyargs[..], args) { return self.fields_of(t, pos); }
         self.builtin(n, args, arena, pos)
     }
+    // -------------------------------------------------------- C
+
+    fn c_call(&mut self, name: &str, f: &CFun, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
+        if let Some(a) = arena { return err("E105", pos, format!("C code allocates its own memory, so `in: {}` has no effect here", a.name)); }
+        let no = |t: &CTy, what: &str| if let CTy::Other(d) = t { err("E132", pos, format!("`{name}` cannot be called from Water: {what} is a `{d}`")) } else { Ok(()) };
+        for p in &f.params { no(p, "a parameter")?; }
+        no(&f.ret, "its result")?;
+        let token = match args.first() { Some(a) => Some(self.expr(&a.value, &W::Any)?.t), None => None };
+        if !matches!(&token, Some(T::Cap(id, _)) if &**id == "::Ffi") { return err("E105", pos, format!("C code can do anything, so `{name}` takes `ffi: cap Ffi` as its first argument")); }
+        let (args, n) = (&args[1..], f.params.len());
+        if args.len() < n || args.len() > n && !f.variadic { return err("E118", pos, format!("`{name}` takes {}{n} argument(s) after `ffi`", if f.variadic { "at least " } else { "" })); }
+        let mut xs = vec![];
+        for (i, a) in args.iter().enumerate() {
+            if let Some(l) = &a.label { return err("E118", a.value.pos, format!("C parameters have no names in Water; remove `{l}:`")); }
+            if i == n && f.variadic { xs.push("...".into()); }
+            xs.push(self.c_arg(&a.value, f.params.get(i))?);
+        }
+        if args.len() == n && f.variadic { xs.push("...".into()); }
+        let call = format!("call ${}({})", f.sym, xs.join(", "));
+        let v = match &f.ret {
+            CTy::Void => { o!(self, "{call}"); self.unit() }
+            CTy::F32 => { let r = self.op('s', call); self.val(T::F32, r, 0) }
+            CTy::F64 => { let r = self.op('d', call); self.val(T::F64, r, 0) }
+            CTy::Ptr(..) => { let r = self.op('l', call); self.val(T::Ptr, r, 0) }
+            CTy::Bool => { let w = self.op('w', call); let r = self.op('l', format!("extub {w}")); self.val(T::Bool, r, 0) }
+            CTy::Int(64, s) => { let r = self.op('l', call); self.val(T::Int(64, *s), r, 0) }
+            // Every smaller integer fits in an Int.
+            CTy::Int(b, s) => { let w = self.op('w', call); let r = self.op('l', format!("ext{}{} {w}", if *s { "s" } else { "u" }, match b { 8 => "b", 16 => "h", _ => "w" })); self.val(INT, r, 0) }
+            CTy::Fun(_) | CTy::Other(_) => unreachable!(),
+        };
+        Ok(v)
+    }
+    /// One argument, with its QBE type. Without `t` it belongs to the `...` part.
+    fn c_arg(&mut self, e: &Expr, t: Option<&CTy>) -> Res<String> {
+        let any = CTy::Ptr(Box::new(CTy::Void), true);
+        let t = match t {
+            Some(t) => t,
+            None => {
+                if !matches!(e.kind, ExprKind::Un("&", _)) {
+                    let v = self.expr(e, &W::Any)?;
+                    match v.t {
+                        T::Int(..) | T::Bool | T::Char => return Ok(format!("l {}", v.r)),
+                        T::F64 => return Ok(format!("d {}", v.r)),
+                        T::F32 => { let r = self.op('d', format!("exts {}", v.r)); return Ok(format!("d {r}")); }
+                        _ => return self.c_pointer(v, e, &CTy::Void, true),
+                    }
+                }
+                &any
+            }
+        };
+        match t {
+            CTy::Ptr(to, konst) => {
+                let ExprKind::Un("&", p) = &e.kind else { let v = self.expr(e, &W::Any)?; return self.c_pointer(v, e, to, *konst) };
+                let l = self.place_for_change(p)?;
+                let (item, list) = if let T::List(i) = &l.t { ((**i).clone(), true) } else { (l.t.clone(), false) };
+                if !self.c_same(&item, to) { return err("E100", e.pos, format!("this C pointer needs {}, not `{}`", self.c_wants(to), l.t)); }
+                let r = if list { self.op('l', format!("loadl {}", l.addr)) } else { l.addr };
+                Ok(format!("l {r}"))
+            }
+            CTy::Int(b, s) => {
+                let to = T::Int(*b, *s);
+                let v = self.expr(e, &if is_lit(e) { W::Ty(to.clone()) } else { W::Any })?;
+                if !v.t.int() { return err("E100", e.pos, format!("expected an integer, found `{}`", v.t)); }
+                if !v.t.same(&to) {
+                    let r = self.wrap(&to, v.r.clone());
+                    let at = self.at(e.pos);
+                    let signs = matches!(v.t, T::Int(64, false)) != matches!(to, T::Int(64, false));
+                    o!(self, "call $rt_fits(l {at}, l {}, l {r}, l {})", v.r, signs as u8);
+                }
+                Ok(format!("{} {}", match (b, s) { (8, true) => "sb", (8, _) => "ub", (16, true) => "sh", (16, _) => "uh", (32, _) => "w", _ => "l" }, v.r))
+            }
+            _ => {
+                let (to, class) = match t { CTy::Bool => (T::Bool, "ub"), CTy::F32 => (T::F32, "s"), _ => (T::F64, "d") };
+                let v = self.expr_ty(e, &to)?;
+                Ok(format!("{class} {}", v.r))
+            }
+        }
+    }
+    /// A value for a pointer parameter. C gets a copy of a string, with a zero at the end. The
+    /// copy lives as long as other heap memory, because C may keep it or return an address inside it.
+    fn c_pointer(&mut self, v: V, e: &Expr, to: &CTy, konst: bool) -> Res<String> {
+        let text = matches!(to, CTy::Void | CTy::Int(8, _));
+        let r = match &v.t {
+            T::Ptr => v.r,
+            t if t.is_none() => "0".into(),
+            T::Str if text => match &e.kind {
+                ExprKind::Str(s) if konst && !unescape(s).contains('\0') => { let s = format!("{}\0", unescape(s)); self.text(s.as_bytes()) }
+                _ => { let at = self.at(e.pos); self.op('l', format!("call $rt_c_str(l {at}, l {})", v.r)) }
+            },
+            T::List(i) if self.c_same(i, to) => {
+                if !konst { return err("E104", e.pos, "this C function may change the list; pass a variable with `&`"); }
+                self.op('l', format!("loadl {}", v.r))
+            }
+            T::Fn(..) => return err("E132", e.pos, "C code cannot call Water functions yet"),
+            t => return err("E100", e.pos, format!("this C pointer needs {}, not `{t}`", self.c_wants(to))),
+        };
+        Ok(format!("l {r}"))
+    }
+    /// Whether `t` has the memory layout of what a C pointer points to.
+    fn c_same(&self, t: &T, to: &CTy) -> bool {
+        match (t, to) {
+            (T::Int(8, _), CTy::Int(8, _)) => true,
+            (T::Int(..) | T::F32 | T::F64 | T::Bool | T::Ptr, CTy::Void) => true,
+            _ => to.water().and_then(prim).is_some_and(|w| w.same(t)),
+        }
+    }
+    fn c_wants(&self, to: &CTy) -> String {
+        match to { CTy::Void => "a `CPtr`, `None`, a `Str`, or `&` of a number or list of numbers".into(), CTy::Int(8, _) => "a `CPtr`, `None`, a `Str`, or `&` of a list of bytes".into(), t => match t.water() { Some(w) => format!("a `CPtr`, `None`, or `&` of a `{w}` or `[{w}]`"), None => "a `CPtr` or `None`".into() } }
+    }
+
     fn intrinsic(&mut self, name: &str, tyargs: Vec<T>, args: &[Arg], _pos: Pos) -> Res<V> {
         let ret = tyargs[0].clone();
         let mut xs = vec![];
-        for a in args { let v = self.expr(&a.value, &W::Any)?; xs.push((v.t, v.r)); }
+        for a in args {
+            if let ExprKind::Un("&", p) = &a.value.kind { let l = self.place_for_change(p)?; xs.push((T::Arena, l.addr)); continue; } let v = self.expr(&a.value, &W::Any)?; xs.push((v.t, v.r)); }
         let r = self.emit_call(&format!("$rt_{name}"), None, &xs, &ret);
         Ok(self.val(ret, r, 0))
     }
@@ -1853,7 +2165,7 @@ impl Gen {
     }
     fn show_inner(&mut self, t: &T, r: &str) {
         let f = match t {
-            T::Int(_, true) => "int", T::Int(..) => "uint", T::Bool => "bool", T::Char => "charq", T::Str => "strq",
+            T::Int(_, true) => "int", T::Int(..) => "uint", T::Bool => "bool", T::Char => "charq", T::Str => "strq", T::Ast => "ast", T::Ptr => "ptr",
             T::F64 => { o!(self, "call $rt_show_f64(d {r})"); return; }
             T::F32 => { let d = self.op('d', format!("exts {r}")); o!(self, "call $rt_show_f64(d {d})"); return; }
             T::Unit | T::Never => return self.show_lit("()"),
@@ -1867,18 +2179,30 @@ impl Gen {
     fn builtin(&mut self, n: &Name, args: &[Arg], arena: Option<Local>, pos: Pos) -> Res<V> {
         let argc = |k: usize| if args.len() == k { Ok(()) } else { err("E118", pos, format!("`{}` takes {k} argument(s)", n.s)) };
         match n.s.as_str() {
-            "print" | "eprint" | "str" => {
-                if n.s == "str" { argc(1)?; }
+            "str" => {
+                if args.is_empty() { return err("E118", pos, "`str` needs a value"); }
                 let vs = args.iter().map(|a| self.expr(&a.value, &W::Any)).collect::<Res<Vec<_>>>()?;
                 o!(self, "call $rt_show_begin()");
                 for (i, v) in vs.iter().enumerate() { if i > 0 { self.show_lit(" "); } self.show(v, false); }
-                if n.s != "str" { o!(self, "call $rt_show_{n}()", n = n.s); return Ok(self.unit()); }
                 let s = self.slot(16);
                 let old = self.arena_on(&arena);
                 o!(self, "call $rt_show_end(l {s})");
                 self.arena_off(old);
                 Ok(self.val(T::Str, s, arena.map_or(0, |a| a.reg)))
             }
+            // The one hole in "no `cap` means pure", so it must not reach a release build.
+            "dbg" => {
+                argc(1)?;
+                if self.release { return err("E124", pos, "`dbg` is for debugging and does not work in a release build"); }
+                let v = self.expr(&args[0].value, &W::Any)?;
+                if matches!(v.t, T::Never) { return Ok(v); }
+                o!(self, "call $rt_show_begin()");
+                self.show_lit(&format!("{}:{}: ", self.files[pos.file as usize].clone(), pos.line));
+                self.show(&v, true);
+                o!(self, "call $rt_show_eprint()");
+                Ok(v)
+            }
+            "print" => err("E105", n.pos, "printing needs a capability: take `io: cap Io` and call `io.print(...)`; for debugging, use `dbg(x)`"),
             "panic" => {
                 argc(1)?;
                 let v = self.expr_ty(&args[0].value, &T::Str)?;
@@ -2080,6 +2404,26 @@ impl Gen {
                 o!(self, "ret");
                 self.finish(sym, "l %a", &T::Unit);
             }
+            "dump" => {
+                match t {
+                    T::Str => { let (np, p) = (self.add("%a", 8), self.op('l', "loadl %a".into())); let n = self.op('l', format!("loadl {np}")); o!(self, "call $rt_dump_int(l {n})"); o!(self, "call $rt_dump(l {p}, l {n})"); }
+                    T::Struct(..) => for (_, f, off) in self.offsets(t) { let a = self.add("%a", off); self.dump_part(&f, &a); },
+                    T::Union(ts) => {
+                        let mut i = 0;
+                        self.per_member(ts, "%a", |g, m| { o!(g, "call $rt_dump_int(l {i})"); i += 1; let p = g.add("%a", 8); g.dump_part(m, &p); });
+                    }
+                    T::List(e) => {
+                        let np = self.add("%a", 8);
+                        let n = self.op('l', format!("loadl {np}"));
+                        o!(self, "call $rt_dump_int(l {n})");
+                        let sz = self.size(e);
+                        self.each("%a", |g, i| { let a = g.element("%a", i, sz); g.dump_part(e, &a); });
+                    }
+                    _ => unreachable!(),
+                }
+                o!(self, "ret");
+                self.finish(sym, "l %a", &T::Unit);
+            }
             _ => {
                 // "gen": writes a random value to %d.
                 match t {
@@ -2147,7 +2491,7 @@ impl Gen {
     fn eq_part(&mut self, t: &T, a: &str, b: &str, no: &str) {
         if matches!(t, T::Unit) { return; }
         let (x, y) = (self.load(t, a), self.load(t, b));
-        let c = if t.agg() { let h = self.helper("eq", t); self.op('l', format!("call {h}(l {x}, l {y})")) } else { self.op('w', format!("ceq{} {x}, {y}", t.class())) };
+        let c = if matches!(t, T::Ast) { self.op('l', format!("call $rt_ast_eq(l {x}, l {y})")) } else if t.agg() { let h = self.helper("eq", t); self.op('l', format!("call {h}(l {x}, l {y})")) } else { self.op('w', format!("ceq{} {x}, {y}", t.class())) };
         let ok = self.label();
         self.jnz(&c, &ok, no);
         self.place_label(&ok);
@@ -2169,7 +2513,7 @@ impl Gen {
         self.store(t, &r, d);
     }
     fn can_gen(&self, t: &T) -> bool {
-        match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_gen(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_gen(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_gen(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena => false, _ => true }
+        match t { T::List(e) => matches!(**e, T::Struct(..)) || self.can_gen(e), T::Struct(..) => self.fields(t).iter().all(|f| self.can_gen(&f.1)), T::Union(ts) => ts.iter().all(|t| self.can_gen(t)), T::Soa(_) | T::Fn(..) | T::Cap(..) | T::Task(_) | T::Arena | T::Ast | T::Ptr => false, _ => true }
     }
 
     // -------------------------------------------------------- whole program
@@ -2179,12 +2523,15 @@ impl Gen {
     fn top(&mut self, f: impl Fn(&mut Gen) -> Res<()>) -> Res<()> {
         self.vregs.clear();
         loop {
-            let cut = self.out.len();
+            let (cut, sites) = (self.out.len(), self.sites.len());
             self.vnext = 0;
             self.changed = false;
             f(self)?;
             if !self.changed { return Ok(()); }
             self.out.truncate(cut);
+            self.sites.truncate(sites);
+            // Data made during the discarded attempt is gone too.
+            self.made.clear();
         }
     }
     fn drain(&mut self) -> Res<()> {
@@ -2208,6 +2555,7 @@ impl Gen {
     /// Checks every function that has no type parameters, whether or not anything calls it.
     fn check_all(&mut self) -> Res<()> {
         for m in 0..self.mods.len() {
+            if self.mods[m].name.starts_with('#') { continue; } // a C header
             let mut ds: Vec<(String, Decl)> = self.mods[m].decls.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
             ds.sort_by(|a, b| a.0.cmp(&b.0));
             for (n, d) in ds {
@@ -2219,6 +2567,18 @@ impl Gen {
                         let mut fs: Vec<_> = s.2.values().filter(|f| f.generics.is_empty()).cloned().collect();
                         fs.sort_by(|a, b| a.name.s.cmp(&b.name.s));
                         for f in fs { self.instance(FnRef { module: m, own: Some(t.clone()), own_vars: vec![], fun: f }, Map::new()); }
+                    }
+                    Decl::Const(_) => {
+                        let sym = format!("$const{}", self.id());
+                        self.top(|g| {
+                            let fx = g.new_fx(T::Unit, Env { module: m, ..Default::default() }, Outer::None);
+                            g.fs.push(fx);
+                            let (s, mark) = n.split_once('\'').map_or((n.as_str(), 0), |(a, b)| (a, b.parse().unwrap()));
+                            g.expr(&Expr { pos: Pos::default(), kind: ExprKind::Id(Name { s: s.into(), mark, pos: Pos::default() }) }, &W::Any)?;
+                            o!(g, "ret");
+                            g.finish(&sym, "", &T::Unit);
+                            Ok(())
+                        })?;
                     }
                     Decl::Cap(c) if c.0.is_empty() => { let t = T::Cap(format!("{}::{n}", self.mods[m].name).into(), vec![]); self.cap_ops(&t, Pos::default())?; }
                     _ => {}
@@ -2243,8 +2603,9 @@ impl Gen {
         Ok(d)
     }
 
-    /// The program's IR. With `tests`, the entry point runs the tests of the last module instead of `main`.
-    pub fn program(mut self, tests: bool, check_only: bool) -> Res<String> {
+    pub fn program(mut self, entry: Entry) -> Res<Output> {
+        if let Entry::Macro(m, name) = entry { return self.macro_program(m, name); }
+        let (tests, check_only) = (matches!(entry, Entry::Tests), matches!(entry, Entry::Check));
         self.check_all()?;
         let main_mod = self.mods.len() - 1;
         if tests || check_only {
@@ -2255,7 +2616,7 @@ impl Gen {
                 self.top(|g| {
                     let fx = g.new_fx(T::Unit, Env { module: main_mod, ..Default::default() }, Outer::None);
                     g.fs.push(fx);
-                    g.fx().in_test = true;
+                    g.fx().closed = Some("a test");
                     let mut vs = vec![];
                     for p in ps {
                         let Some(ty) = &p.ty else { return err("E101", p.name.pos, "`self` only works in a method") };
@@ -2293,10 +2654,10 @@ impl Gen {
             self.drain()?;
             if tests {
                 write!(self.out, "data $tests = align 8 {{ {table}l 0 }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_run_tests(l $tests, l {})\n\tret %r\n}}\n", ts.len()).unwrap();
-                return Ok(self.finish_types());
+                return Ok(self.output());
             }
         }
-        let main = match self.mods[main_mod].decls.get("main") { Some(Decl::Fun(f)) => f.clone(), _ if check_only => return Ok(String::new()), _ => return err("E121", Pos { file: main_mod as u32, line: 1, col: 1 }, "there is no `fn main`") };
+        let main = match self.mods[main_mod].decls.get("main") { Some(Decl::Fun(f)) => f.clone(), _ if check_only => return Ok(self.output()), _ => return err("E121", Pos { file: 1, line: 1, col: 1 }, "there is no `fn main`") };
         let env = Env { module: main_mod, ..Default::default() };
         let ps = self.param_types(&main, &env)?;
         let mut caps = vec![];
@@ -2327,21 +2688,62 @@ impl Gen {
         let f = self.fs.pop().unwrap();
         write!(self.out, "export function w $water_main() {{\n@start\n{}{}}}\n", f.allocs, f.body).unwrap();
         self.drain()?;
-        Ok(self.finish_types())
+        Ok(self.output())
     }
-    fn finish_types(self) -> String { self.out }
+    fn output(mut self) -> Output {
+        if !self.sites.is_empty() {
+            // Swap the entry point for one that computes the `comptime` values.
+            self.out = self.out.replace("function w $water_main()", "function w $unused_main()");
+            let t: String = self.sites.iter().map(|s| format!("l {}, ", s.sym)).collect();
+            write!(self.out, "data $sites = align 8 {{ {t}l 0 }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_comptime_serve(l $sites, l {})\n\tret %r\n}}\n", self.sites.len()).unwrap();
+        }
+        Output { ir: self.out, sites: self.sites }
+    }
+    /// A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
+    fn macro_program(mut self, m: usize, name: &str) -> Res<Output> {
+        let Some(Decl::Fun(f)) = self.mods[m].decls.get(&format!("macro!{name}")).cloned() else { unreachable!() };
+        if f.params.len() > 8 { return err("E092", f.name.pos, "a macro takes at most 8 parameters"); }
+        let sym = self.instance(FnRef { module: m, own: None, own_vars: vec![], fun: f }, Map::new());
+        self.drain()?;
+        if let Some(s) = self.sites.first() { return err("E130", s.pos, "code that macros run cannot use `comptime`; it already runs at compile time"); }
+        write!(self.out, "data $macros = align 8 {{ l {sym} }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_macro_serve(l $macros)\n\tret %r\n}}\n").unwrap();
+        Ok(self.output())
+    }
 }
 
 /// True when `ty` uses a type parameter that is not known yet.
 fn mentions_var(ty: &Ty, names: &[String], map: &Map) -> bool {
     let m = |t: &Ty| mentions_var(t, names, map);
     match ty {
-        Ty::Path(_, n, a) => a.is_empty() && names.contains(n) && !map.contains_key(n) || a.iter().any(m),
+        Ty::Path(_, n, a, _) => a.is_empty() && names.contains(n) && !map.contains_key(n) || a.iter().any(m),
         Ty::Cap(t) | Ty::Slice(t) => m(t),
         Ty::Fn(ps, r) => ps.iter().any(|(_, t)| m(t)) || m(r),
         Ty::Union(ts) => ts.iter().any(m),
         _ => false,
     }
+}
+
+/// Trees as bytes, for templates and for messages to running macros. `runtime/rt.c` has the other half.
+/// With a counter, `$` expressions become numbered holes.
+pub fn encode(n: &Node, mut holes: Option<&mut u32>, out: &mut Vec<u8>) {
+    let head = |kind: u32, len: usize, out: &mut Vec<u8>| for v in [kind, n.pos.file, n.pos.line, n.pos.col, n.mark, len as u32] { out.extend(v.to_le_bytes()); };
+    if n.is_atom() { head(n.kind as u32, n.text.len(), out); out.extend(n.text.as_bytes()); return; }
+    let start = out.len();
+    head(n.kind as u32, 0, out);
+    let (mut i, mut count) = (0, 0u32);
+    while i < n.kids.len() {
+        match (&mut holes, n.kids[i].kind == Kind::Op && n.kids[i].text == "$") {
+            (Some(k), true) => {
+                let (used, many, _) = hole_at(&n.kids, i).unwrap();
+                head(100 + many as u32, **k as usize, out);
+                **k += 1;
+                i += used;
+            }
+            _ => { encode(&n.kids[i], holes.as_deref_mut(), out); i += 1; }
+        }
+        count += 1;
+    }
+    out[start + 20..start + 24].copy_from_slice(&count.to_le_bytes());
 }
 
 /// Puts the previous arena back at every return of a handler.
@@ -2359,7 +2761,7 @@ pub fn prim(n: &str) -> Option<T> {
     Some(match n {
         "Int" | "I64" => INT, "I8" => T::Int(8, true), "I16" => T::Int(16, true), "I32" => T::Int(32, true),
         "U8" => T::Int(8, false), "U16" => T::Int(16, false), "U32" => T::Int(32, false), "U64" => T::Int(64, false),
-        "F32" => T::F32, "F64" => T::F64, "Bool" => T::Bool, "Char" => T::Char, "Str" => T::Str,
+        "F32" => T::F32, "F64" => T::F64, "Bool" => T::Bool, "Char" => T::Char, "Str" => T::Str, "Ast" => T::Ast, "CPtr" => T::Ptr,
         "None" => T::Struct("::None".into(), vec![]),
         _ => return None,
     })

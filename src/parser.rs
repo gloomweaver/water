@@ -1,8 +1,9 @@
 //! Section 2 of docs/syntax.md: reader trees to the core grammar, with macro expansion.
 use crate::ast::*;
 use crate::reader::{err, Error, Kind, Node, Pos, Res};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 const RESERVED: &[&str] = &[
     "and", "arena", "as", "break", "cap", "comptime", "const", "continue", "else", "false", "fn", "for", "if", "import",
@@ -16,13 +17,29 @@ const LEVELS: &[&[&str]] = &[
 ];
 fn reserved(s: &str) -> bool { RESERVED.contains(&s) }
 
-/// A macro whose body is a single `quote:`.
 #[derive(Clone)]
-pub struct Macro { pub params: Vec<String>, pub template: Result<Node, Pos> }
+pub struct Macro {
+    pub params: Vec<String>,
+    pub pos: Pos,
+    /// Index of the module that defines it.
+    pub module: usize,
+    /// Set when the body is one `quote:` that uses only `$param`. Such macros expand right here, and the rest run
+    /// as compiled Water code.
+    pub template: Option<Node>,
+}
+/// Runs a compiled macro: the macro's name, its call, its arguments and the new mark.
+pub type Host = Box<dyn Fn(&Node, &Macro, &[Node], u32) -> Res<Node>>;
 
 /// With `macros` unset, macro calls stay in the tree unexpanded.
 #[derive(Default)]
-pub struct Cx { pub macros: Option<HashMap<String, Macro>>, pub marks: Cell<u32>, pub depth: Cell<u32> }
+pub struct Cx {
+    pub macros: Option<HashMap<String, Macro>>,
+    pub host: Option<Host>,
+    pub marks: Rc<Cell<u32>>,
+    pub depth: Cell<u32>,
+    /// For each expansion: its mark, the call, and the macro.
+    pub log: Rc<RefCell<Vec<(u32, Pos, String, Macro)>>>,
+}
 
 pub fn parse(top: &Node, cx: &Cx) -> Res<Vec<Item>> {
     let mut out = vec![];
@@ -31,18 +48,23 @@ pub fn parse(top: &Node, cx: &Cx) -> Res<Vec<Item>> {
 }
 
 /// Finds macro definitions before parsing, so that uses may come first.
-pub fn collect_macros(top: &Node, into: &mut HashMap<String, Macro>) {
+pub fn collect_macros(top: &Node, module: usize, into: &mut HashMap<String, Macro>) {
     for g in &top.kids {
         if let [kw, name, ps, body] = &g.kids[..] {
             if kw.text != "macro" || ps.kind != Kind::Parens || body.kind != Kind::Block { continue; }
+            let params: Vec<String> = ps.kids.iter().map(|p| p.kids[0].text.clone()).collect();
             let template = match &body.kids[..] {
-                [q] if q.kids.len() == 2 && q.kids[0].text == "quote" && q.kids[1].kind == Kind::Block => Ok(q.kids[1].clone()),
-                _ => Err(name.pos),
+                [q] if q.kids.len() == 2 && q.kids[0].text == "quote" && q.kids[1].kind == Kind::Block && simple(&q.kids[1], &params) => Some(q.kids[1].clone()),
+                _ => None,
             };
-            into.insert(name.text.clone(), Macro { params: ps.kids.iter().map(|p| p.kids[0].text.clone()).collect(), template });
+            into.insert(name.text.clone(), Macro { params, pos: name.pos, module, template });
         }
     }
 }
+fn simple(n: &Node, params: &[String]) -> bool {
+    n.kids.iter().enumerate().all(|(i, k)| if is_dollar(k) { n.kids.get(i + 1).is_some_and(|v| v.kind == Kind::Id && params.contains(&v.text)) } else { simple(k, params) })
+}
+fn is_dollar(n: &Node) -> bool { n.kind == Kind::Op && n.text == "$" }
 
 fn items(gs: &[Node], cx: &Cx, out: &mut Vec<Item>) -> Res<()> {
     for g in gs {
@@ -74,6 +96,7 @@ fn stmts(gs: &[Node], cx: &Cx) -> Res<Vec<Stmt>> {
 // -------------------------------------------------------------- expansion
 
 impl Cx {
+    fn fresh(&self) -> u32 { self.marks.set(self.marks.get() + 1); self.marks.get() }
     fn enter(&self, pos: Pos) -> Res<()> {
         self.depth.set(self.depth.get() + 1);
         if self.depth.get() > 200 { return err("E090", pos, "macro expansion does not end"); }
@@ -104,58 +127,46 @@ fn expand_block_call(g: &Node, cx: &Cx) -> Res<Node> {
 
 fn expand(name: &Node, m: &Macro, args: Vec<Node>, cx: &Cx) -> Res<Node> {
     if args.len() != m.params.len() { return err("E092", name.pos, format!("macro `{}` takes {} argument(s)", name.text, m.params.len())); }
-    let Ok(t) = &m.template else {
-        return err("E093", name.pos, format!("macro `{}` computes its result; only macros whose body is one `quote:` work so far", name.text));
-    };
     cx.enter(name.pos)?;
-    cx.marks.set(cx.marks.get() + 1);
-    let map = m.params.iter().cloned().zip(args).collect();
-    let mut block = splice(t, &map, cx.marks.get())?;
-    // Report problems in generated code at the call.
-    relocate(&mut block, name.pos, cx.marks.get());
-    Ok(block)
+    let mark = cx.fresh();
+    cx.log.borrow_mut().push((mark, name.pos, name.text.clone(), m.clone()));
+    match (&m.template, &cx.host) {
+        (Some(t), _) => { let map = m.params.iter().cloned().zip(args).collect(); Ok(fill(t, &map, mark, name.pos)) }
+        (None, Some(h)) => h(name, m, &args, mark),
+        (None, None) => err("E093", name.pos, format!("code that macros run cannot use `{}`, because that macro runs code itself", name.text)),
+    }
 }
 
-fn relocate(n: &mut Node, pos: Pos, mark: u32) {
-    if n.mark == mark { n.pos = pos; }
-    for k in &mut n.kids { relocate(k, pos, mark); }
-}
-
-fn splice(n: &Node, map: &HashMap<String, Node>, mark: u32) -> Res<Node> {
-    let mut out = n.clone();
-    out.mark = mark;
-    out.kids = vec![];
+/// `fill` in runtime/rt.c does the same for compiled macros.
+fn fill(n: &Node, map: &HashMap<String, Node>, mark: u32, pos: Pos) -> Node {
+    let mut out = Node { kids: vec![], mark, pos, ..n.clone() };
     let mut i = 0;
     while i < n.kids.len() {
         let k = &n.kids[i];
-        if k.kind == Kind::Group {
-            // `$body` alone on a line, holding a block, becomes that block's groups.
-            if let [d, v] = &k.kids[..] {
-                if n.kind == Kind::Block && d.text == "$" && d.kind == Kind::Op {
-                    if let Some(b) = map.get(&v.text).filter(|b| b.kind == Kind::Block) {
-                        out.kids.extend(b.kids.iter().cloned());
-                        i += 1;
-                        continue;
-                    }
-                }
-            }
-        }
-        if k.kind == Kind::Op && k.text == "$" {
-            let v = n.kids.get(i + 1);
-            let Some(v) = v.filter(|v| v.kind == Kind::Id) else {
-                return err("E093", k.pos, "only `$name` works inside `quote:` so far, not `$(...)` or `$..`");
-            };
-            let Some(a) = map.get(&v.text) else { return err("E094", v.pos, format!("`{}` is not a parameter of this macro", v.text)); };
-            if a.kind == Kind::Group && a.kids.len() == 1 { out.kids.push(a.kids[0].clone()) }
-            else if a.kind == Kind::Group { out.kids.push(Node::tree(Kind::Parens, a.pos, vec![a.clone()])) }
-            else { out.kids.push(a.clone()) }
-            i += 2;
-            continue;
-        }
-        out.kids.push(splice(k, map, mark)?);
         i += 1;
+        match &k.kids[..] {
+            // Alone on a line, or alone between commas.
+            [d, v] if k.kind == Kind::Group && is_dollar(d) => {
+                let a = &map[&v.text];
+                if n.kind == Kind::Block && a.kind == Kind::Block { out.kids.extend(a.kids.iter().cloned()) } else { out.kids.push(as_group(a)) }
+            }
+            _ if is_dollar(k) => { out.kids.push(in_line(&map[&n.kids[i].text])); i += 1; }
+            _ => out.kids.push(fill(k, map, mark, pos)),
+        }
     }
-    Ok(out)
+    out
+}
+fn as_group(a: &Node) -> Node {
+    match a.kind { Kind::Block if a.kids.len() == 1 => as_group(&a.kids[0]), Kind::Group => a.clone(), _ => Node::tree(Kind::Group, a.pos, vec![a.clone()]) }
+}
+/// A tree in the middle of a line. Several nodes act as if they were in parentheses.
+fn in_line(a: &Node) -> Node {
+    match a.kind {
+        Kind::Block | Kind::Group if a.kids.len() == 1 => in_line(&a.kids[0]),
+        Kind::Group => Node::tree(Kind::Parens, a.pos, vec![a.clone()]),
+        Kind::Block => Node::tree(Kind::Parens, a.pos, a.kids.clone()),
+        _ => a.clone(),
+    }
 }
 
 // ----------------------------------------------------------------- grammar
@@ -286,7 +297,6 @@ impl<'a> P<'a> {
                     if g.kids.len() != 1 { return err("G007", g.pos, "macro parameters have no types"); }
                     ps.push(P::of(g, self.cx).name()?);
                 }
-                // Macro bodies are not ordinary code yet: the expander works from the reader tree.
                 Item::Macro(n, ps, self.body()?)
             }
             "test" => {
@@ -353,13 +363,25 @@ impl<'a> P<'a> {
             return Ok(Ty::Fn(ps, Box::new(self.result()?)));
         }
         if t.kind != Kind::Id || reserved(&t.text) { return self.fail("G003", "expected a type"); }
+        if self.kind_at(Kind::Parens, 1) {
+            let (n, a) = (self.name()?, self.take());
+            let Some(ms) = &self.cx.macros else { return Ok(Ty::MacroCall(n, a.clone())) };
+            let Some(m) = ms.get(&t.text) else { return err("E091", t.pos, format!("no macro named `{}`", t.text)) };
+            let b = expand(t, m, a.kids.clone(), self.cx)?;
+            let [g] = &b.kids[..] else { return err("G003", t.pos, format!("macro `{}` must give one type here", t.text)) };
+            let mut q = P::of(g, self.cx);
+            let ty = q.ty()?;
+            q.done()?;
+            self.cx.leave();
+            return Ok(ty);
+        }
         self.ty_path()
     }
     fn ty_path(&mut self) -> Res<Ty> {
-        let pos = self.here();
+        let (pos, mark) = (self.here(), self.peek().map_or(0, |n| n.mark));
         let p = self.path()?;
         let args = if self.kind(Kind::Angles) { self.ty_args()? } else { vec![] };
-        Ok(Ty::Path(pos, p, args))
+        Ok(Ty::Path(pos, p, args, mark))
     }
     fn ty_args(&mut self) -> Res<Vec<Ty>> {
         self.take().kids.iter().map(|g| match &g.kids[..] {
@@ -413,7 +435,8 @@ impl<'a> P<'a> {
                 let n = self.name()?;
                 if !self.eat(":") { return self.fail("G005", "a handler is written `with name: Capability:`"); }
                 let cpos = self.here();
-                let c = Ty::Path(cpos, self.path()?, vec![]);
+                let mark = self.peek().map_or(0, |n| n.mark);
+                let c = Ty::Path(cpos, self.path()?, if self.kind(Kind::Angles) { self.ty_args()? } else { vec![] }, mark);
                 let mut fs = vec![];
                 for x in self.block()? {
                     let mut q = P::of(x, self.cx);
@@ -550,16 +573,37 @@ impl<'a> P<'a> {
                         if self.kind(Kind::Parens) {
                             let a = self.take();
                             let [g] = &a.kids[..] else { return err("G002", a.pos, "`comptime(...)` takes one expression"); };
-                            ExprKind::Comptime(Box::new(self.sub(g, |q| q.expr(0))?))
-                        } else { let b = self.body()?; ExprKind::Comptime(Box::new(self.mk(t.pos, ExprKind::Do(b)))) }
+                            ExprKind::Comptime(self.cx.fresh(), Box::new(self.sub(g, |q| q.expr(0))?))
+                        } else { let b = self.body()?; ExprKind::Comptime(self.cx.fresh(), Box::new(self.mk(t.pos, ExprKind::Do(b)))) }
                     }
-                    "quote" => ExprKind::Quote(Node::tree(Kind::Block, t.pos, self.block()?.to_vec())),
+                    "quote" => {
+                        let b = Node::tree(Kind::Block, t.pos, self.block()?.to_vec());
+                        let mut holes = vec![];
+                        if self.cx.macros.is_some() { self.holes(&b, &mut holes)?; }
+                        ExprKind::Quote(b, holes)
+                    }
                     _ => { self.p -= 1; return self.fail("G002", format!("expected an expression, found `{}`", t.text)); }
                 }
             }
             _ => return self.fail("G002", "expected an expression"),
         };
         Ok(self.mk(t.pos, kind))
+    }
+    /// Parses the `$` expressions of a quote. `hole_at` finds them again in the same order.
+    fn holes(&self, n: &Node, out: &mut Vec<(bool, Expr)>) -> Res<()> {
+        let mut i = 0;
+        while i < n.kids.len() {
+            if is_dollar(&n.kids[i]) {
+                let Some((used, many, v)) = hole_at(&n.kids, i) else { return err("G009", n.kids[i].pos, "write `$name`, `$(expression)` or `$..list`"); };
+                let e = match v.kind {
+                    Kind::Id => { if reserved(&v.text) { return err("G011", v.pos, format!("`{}` is a reserved word", v.text)); } Expr { pos: v.pos, kind: ExprKind::Id(Name { s: v.text.clone(), mark: v.mark, pos: v.pos }) } }
+                    _ => { let [g] = &v.kids[..] else { return err("G002", v.pos, "`$(...)` takes one expression") }; let mut q = P::of(g, self.cx); let e = q.expr(0)?; q.done()?; e }
+                };
+                out.push((many, e));
+                i += used;
+            } else { self.holes(&n.kids[i], out)?; i += 1; }
+        }
+        Ok(())
     }
     fn if_(&mut self, pos: Pos) -> Res<Expr> {
         let (c, b) = (self.expr(0)?, self.body()?);
@@ -624,6 +668,13 @@ impl<'a> P<'a> {
             _ => self.fail("G004", "expected a pattern"),
         }
     }
+}
+
+/// For a `$` at `i`: how many nodes it takes, whether it is `$..`, and the name or parentheses.
+pub fn hole_at(ns: &[Node], i: usize) -> Option<(usize, bool, &Node)> {
+    let many = ns.get(i + 1).is_some_and(|n| n.kind == Kind::Op && n.text == "..");
+    let k = i + 1 + many as usize;
+    ns.get(k).filter(|v| matches!(v.kind, Kind::Id | Kind::Parens)).map(|v| (k + 1 - i, many, v))
 }
 
 fn place(ns: &[Node]) -> bool {

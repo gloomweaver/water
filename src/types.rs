@@ -19,13 +19,18 @@ pub enum T {
     Cap(Rc<str>, Vec<T>),
     Task(Rc<T>),
     Arena,
+    /// A syntax tree, in macros.
+    Ast,
+    /// An address that C code gave out.
+    Ptr,
 }
 pub const INT: T = T::Int(64, true);
 
 fn args(ts: &[T], f: &dyn Fn(&T) -> String) -> String {
     if ts.is_empty() { String::new() } else { format!("<{}>", ts.iter().map(f).collect::<Vec<_>>().join(", ")) }
 }
-fn short(id: &str) -> &str { id.rsplit("::").next().unwrap() }
+/// Drops the module, and the mark of a name that a macro introduced.
+fn short(id: &str) -> &str { id.rsplit("::").next().unwrap().split('\'').next().unwrap() }
 
 impl T {
     /// Equal keys mean equal types. Union members are sorted, because their order has no meaning for identity.
@@ -36,7 +41,7 @@ impl T {
             T::Int(64, true) => "Int".into(),
             T::Int(b, s) => format!("{}{b}", if *s { "I" } else { "U" }),
             T::F32 => "F32".into(), T::F64 => "F64".into(), T::Bool => "Bool".into(), T::Char => "Char".into(),
-            T::Str => "Str".into(), T::Unit => "()".into(), T::Never => "Never".into(), T::Arena => "Arena".into(),
+            T::Str => "Str".into(), T::Unit => "()".into(), T::Never => "Never".into(), T::Arena => "Arena".into(), T::Ast => "Ast".into(), T::Ptr => "CPtr".into(),
             T::List(t) => format!("[{}]", w(t)),
             T::Soa(t) => format!("SoA<{}>", w(t)),
             T::Task(t) => format!("Task<{}>", w(t)),

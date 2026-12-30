@@ -12,26 +12,32 @@ Building programs needs `qbe` and a C compiler on the PATH. Developed on Ubuntu 
 
 | Command | Does |
 | --- | --- |
-| `water build file.water [-o out]` | compile to a native program |
+| `water build file.water [-o out]` | compile to a native program; `--release` rejects `dbg` and changes nothing else |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
+
+Options for C libraries go before the file: `water run -lsqlite3 examples/sqlite.water` (also `-L` and `-I`; that example
+needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 
 ## State
 
 **Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
 `sink`, lists, strings, `SoA<T>`, function values, `arena` with escape checks, capabilities with `with` handlers,
-modules, and tests with generated inputs.
+modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
 
 **Partial**
 
 - `nursery` and `spawn`: tasks run on threads and are joined at the end of the block. Failure and cancellation do not
   pass between tasks. A handler that changes a captured variable is not protected when several tasks use it.
-- Macros: the body must be one `quote:` using `$name`. `$(expr)`, `$..list` and macros that compute do not work.
+- Macros that compute are compiled and run as separate native programs, not in an interpreter. They hold no capabilities
+  and stop after 10 seconds. Such a macro cannot use code that itself needs a macro of the same module that computes.
+- C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water
+  functions as callbacks, struct fields and global variables do not work.
 - `sink` copies instead of moving, and does not stop later use of the variable.
 - Memory outside an `arena` is not freed until the program ends.
 - Integer overflow wraps.
-- Library: `Fs` reads and writes whole files. There are also `Clock`, `Env`, and basic string and list functions.
+- Library: `Fs` reads and writes whole files. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
 
 ## Rules the syntax specification does not cover
 
@@ -40,11 +46,21 @@ modules, and tests with generated inputs.
 - `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
 - A function value cannot use a capability from the scope around it, because its type would hide that.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
-- `print` needs no capability.
+- `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `str(a, b)` makes one from any values.
+- An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
+  `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`.
+- Importing a module makes its macros available by their plain names.
+- `comptime` code sees constants, functions and type parameters, but no variables. Functions, capabilities, `SoA` and
+  addresses cannot be its result.
+- A C function takes the `cap Ffi` token first: `c.strlen(ffi, "abc")`. No handler can stand in for `Ffi`.
+- C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
+  `&` if C may write to it). `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
+- C integers of up to 32 bits come back as `Int`. An argument that does not fit its parameter stops the program.
 
 ## Layout
 
-`src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/gen.rs` types and code generation,
+`src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
+`src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
 `runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
 
 ## Tests

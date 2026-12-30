@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 typedef struct { char *p; int64_t n; } Str;
 typedef struct { char *p; int64_t n, cap; } List;
@@ -57,7 +58,11 @@ Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 static __thread jmp_buf *catcher;
 static __thread char failure[4096];
 
+static void ct_fail(const char *pos, const char *msg, int64_t n);
+static int ct_fd;  // set while the compiler runs this program at compile time
+
 void rt_fail(const char *pos, const char *msg, int64_t n) {
+  if (ct_fd) ct_fail(pos, msg, n);
   if (catcher) { snprintf(failure, sizeof failure, "%s: %.*s", pos, (int)n, msg); longjmp(*catcher, 1); }
   fflush(stdout);
   fprintf(stderr, "%s: panic: %.*s\n", pos, (int)n, msg);
@@ -144,6 +149,14 @@ void rt_show_strq(Str *s) { put("\"", 1); for (int64_t i = 0; i < s->n; i++) quo
 void rt_show_charq(int64_t c) { put("'", 1); if (c < 128) quote_byte(c, '\''); else rt_show_char(c); put("'", 1); }
 void rt_show_end(Str *o) { Str r = {rt_alloc(sn), sn}; if (sn) memcpy(r.p, sb, sn); *o = r; }
 void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
+void rt_io_print(Str *s) { fwrite(s->p, 1, s->n, stdout); putchar('\n'); }
+void rt_io_eprint(Str *s) { fflush(stdout); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); }
+int64_t rt_io_read_line(Str *o) {
+  char *b = 0; size_t cap = 0; fflush(stdout); ssize_t n = getline(&b, &cap, stdin);
+  if (n > 0 && b[n - 1] == '\n') n--;
+  if (n >= 0) { Str s = {b, n}; rt_str_copy(o, &s); } else *o = (Str){"", 0};
+  free(b); return n >= 0;
+}
 void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
 void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 
@@ -286,6 +299,182 @@ int rt_run_tests(Test *t, int64_t n) {
   }
   printf("%lld passed, %d failed\n", (long long)n - bad, bad);
   return bad != 0;
+}
+
+// ---- syntax trees, for macros. Nodes never change, so they are shared freely and never freed.
+
+enum { ID, NUM, STR, CHR, OP, DIR, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, HOLE = 100, SPLICE = 101 };
+typedef struct Ast { uint32_t kind, file, line, col, mark; int64_t n; char *text; struct Ast **kids; } Ast;
+static uint32_t mark_, call_mark, call_file, call_line, call_col;
+
+static Ast *node(uint32_t kind, int64_t n) {
+  Ast *a = calloc(1, sizeof *a); if (!a) die_oom();
+  a->kind = kind; a->file = call_file; a->line = call_line; a->col = call_col; a->n = n;
+  if (kind >= PARENS && !(a->kids = calloc(n + 1, sizeof(Ast *)))) die_oom();
+  return a;
+}
+static Ast *atom(uint32_t kind, const char *p, int64_t n) {
+  Ast *a = node(kind, n); a->text = malloc(n + 1); if (!a->text) die_oom();
+  memcpy(a->text, p, n); a->text[n] = 0; a->mark = mark_; return a;
+}
+static uint32_t u32(char **p) { uint32_t v; memcpy(&v, *p, 4); *p += 4; return v; }
+static Ast *decode(char **p) {
+  uint32_t k = u32(p), f = u32(p), l = u32(p), c = u32(p), m = u32(p), n = u32(p); Ast *a;
+  if (k < PARENS) { a = atom(k, *p, n); *p += n; }
+  else { a = node(k, k >= HOLE ? 0 : n); if (k >= HOLE) a->n = n; else for (uint32_t i = 0; i < n; i++) a->kids[i] = decode(p); }
+  a->file = f; a->line = l; a->col = c; a->mark = m; return a;
+}
+static void w32(uint32_t v) { put((char *)&v, 4); }
+static void encode(Ast *a) {
+  w32(a->kind); w32(a->file); w32(a->line); w32(a->col); w32(a->mark); w32(a->n);
+  if (a->kind < PARENS) put(a->text, a->n); else for (int64_t i = 0; i < a->n; i++) encode(a->kids[i]);
+}
+static Ast *one(Ast *a) { while ((a->kind == BLOCK || a->kind == GROUP) && a->n == 1) a = a->kids[0]; return a; }
+static Ast *wrap(uint32_t kind, Ast *a) { Ast *b = node(kind, 1); b->kids[0] = a; b->file = a->file; b->line = a->line; b->col = a->col; return b; }
+static Ast *as_group(Ast *a) { while (a->kind == BLOCK && a->n == 1) a = a->kids[0]; return a->kind == GROUP ? a : wrap(GROUP, a); }
+// A tree in the middle of a line. Several nodes act as if they were in parentheses.
+static Ast *in_line(Ast *a) { Ast *b = one(a); if (b->kind == GROUP) return wrap(PARENS, b); if (b->kind != BLOCK) return b;
+  Ast *c = node(PARENS, b->n); memcpy(c->kids, b->kids, b->n * sizeof(Ast *)); return c; }
+
+typedef struct { Ast **v; int64_t n, cap; } Kids;
+static void add(Kids *k, Ast *a) { if (k->n == k->cap) { k->cap = k->cap * 2 + 8; k->v = realloc(k->v, k->cap * sizeof(Ast *)); if (!k->v) die_oom(); } k->v[k->n++] = a; }
+static void add_lines(Kids *k, Ast *a) { if (a->kind == BLOCK) for (int64_t i = 0; i < a->n; i++) add(k, a->kids[i]); else add(k, as_group(a)); }
+// Holes hold an Ast *, splices a List of them.
+static Ast *fill(Ast *t, void **holes) {
+  if (t->kind < PARENS) { Ast *a = atom(t->kind, t->text, t->n); return a; }
+  Kids k = {0};
+  for (int64_t i = 0; i < t->n; i++) {
+    Ast *c = t->kids[i];
+    if (c->kind == GROUP && c->n == 1 && c->kids[0]->kind >= HOLE) {  // alone on a line, or alone between commas
+      Ast *h = c->kids[0]; int block = t->kind == BLOCK;
+      if (h->kind == HOLE) { if (block) add_lines(&k, holes[h->n]); else add(&k, as_group(holes[h->n])); }
+      else { List *l = holes[h->n]; for (int64_t j = 0; j < l->n; j++) { Ast *a = ((Ast **)l->p)[j]; if (block) add_lines(&k, a); else add(&k, as_group(a)); } }
+    } else if (c->kind == HOLE) add(&k, in_line(holes[c->n]));
+    else if (c->kind == SPLICE) { List *l = holes[c->n]; for (int64_t j = 0; j < l->n; j++) add(&k, in_line(((Ast **)l->p)[j])); }
+    else add(&k, fill(c, holes));
+  }
+  Ast *a = node(t->kind, 0); a->n = k.n; a->mark = mark_; if (k.n) a->kids = k.v; return a;
+}
+Ast *rt_quote(char *t, void **holes) { return fill(decode(&t), holes); }
+Ast *rt_ast_int(int64_t v) {
+  char b[32];
+  if (v >= 0) return atom(NUM, b, snprintf(b, sizeof b, "%lld", (long long)v));
+  Ast *g = node(GROUP, 2); g->kids[0] = atom(OP, "-", 1); g->kids[1] = atom(NUM, b, snprintf(b, sizeof b, "%llu", 0ULL - (unsigned long long)v)); return g;
+}
+Ast *rt_ast_bool(int64_t v) { return v ? atom(ID, "true", 4) : atom(ID, "false", 5); }
+Ast *rt_ast_str(Str *v) { sn = 0; rt_show_strq(v); return atom(STR, sb, sn); }
+Ast *rt_ast_ident(const char *pos, Str *v, int64_t at_call) {
+  int ok = v->n > 0; for (int64_t i = 0; i < v->n; i++) { char c = v->p[i]; ok &= c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i && c >= '0' && c <= '9'); }
+  if (!ok) { char b[160]; rt_fail(pos, b, snprintf(b, sizeof b, "not an identifier: \"%.*s\"", v->n > 99 ? 99 : (int)v->n, v->p)); }
+  Ast *a = atom(ID, v->p, v->n); if (at_call) a->mark = call_mark; return a;
+}
+Ast *rt_ast_list(int64_t kind, List *l) {
+  Kids k = {0};
+  for (int64_t i = 0; i < l->n; i++) { Ast *a = ((Ast **)l->p)[i]; if (kind == BLOCK) add_lines(&k, a); else if (kind == GROUP) add(&k, in_line(a)); else add(&k, as_group(a)); }
+  Ast *a = node(kind, 0); a->n = k.n; if (k.n) a->kids = k.v; return a;
+}
+int64_t rt_ast_len(Ast *a) { while (a->kind == GROUP && a->n == 1 && a->kids[0]->kind >= PARENS) a = a->kids[0]; return a->kind < PARENS ? 0 : a->n; }
+static void ast_fail(const char *pos, const char *what) { rt_fail(pos, what, strlen(what)); }
+Ast *rt_ast_at(const char *pos, Ast *a, int64_t i) {
+  while (a->kind == GROUP && a->n == 1 && a->kids[0]->kind >= PARENS) a = a->kids[0];
+  int64_t n = a->kind < PARENS ? 0 : a->n; if (i < 0 || i >= n) rt_oob(pos, i, n); return a->kids[i];
+}
+void rt_ast_groups(List *o, const char *pos, Ast *a) {
+  a = a->kind == GROUP ? one(a) : a;
+  if (a->kind < PARENS || a->kind == GROUP) ast_fail(pos, "only a block or brackets hold groups");
+  o->n = o->cap = a->n; o->p = (char *)a->kids;
+}
+Ast *rt_ast_block(const char *pos, Ast *a) {
+  if (a->kind == BLOCK) return a;
+  if (a->kind == GROUP && a->n && a->kids[a->n - 1]->kind == BLOCK) return a->kids[a->n - 1];
+  ast_fail(pos, "this line does not end in a block"); return 0;
+}
+void rt_ast_kind(Str *o, Ast *a) {
+  static char *const names[] = {"ident", "number", "string", "char", "operator", "directive", "parens", "brackets", "braces", "angles", "block", "group", "top"};
+  o->p = names[one(a)->kind]; o->n = strlen(o->p);
+}
+static uint32_t hexval(const char **p, int max) { uint32_t v = 0; for (int i = 0; i < max; i++) { char c = **p; int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + d; ++*p; } return v; }
+void rt_ast_text(Str *o, const char *pos, Ast *a) {
+  a = one(a); if (a->kind >= PARENS) ast_fail(pos, "only an atom has text");
+  if (a->kind != STR && a->kind != CHR) { o->p = a->text; o->n = a->n; return; }
+  char *b = malloc(a->n + 4), *w = b; if (!b) die_oom();
+  for (const char *p = a->text + 1, *e = a->text + a->n - 1; p < e;) {
+    if (*p != '\\') { *w++ = *p++; continue; }
+    p++; char c = *p++;
+    if (c == 'n') *w++ = '\n'; else if (c == 'r') *w++ = '\r'; else if (c == 't') *w++ = '\t'; else if (c == '0') *w++ = 0;
+    else if (c == 'x') *w++ = hexval(&p, 2); else if (c == 'u') { p++; w += utf8(hexval(&p, 6), w); p++; } else *w++ = c;
+  }
+  o->p = b; o->n = w - b;
+}
+int64_t rt_ast_eq(Ast *a, Ast *b) {
+  if (a->kind != b->kind || a->n != b->n) return 0;
+  if (a->kind < PARENS) return !memcmp(a->text, b->text, a->n);
+  for (int64_t i = 0; i < a->n; i++) if (!rt_ast_eq(a->kids[i], b->kids[i])) return 0;
+  return 1;
+}
+void rt_show_ast(Ast *a) {
+  static const char *const names[] = {"parens", "brackets", "braces", "angles", "block", "group", "top"};
+  if (a->kind < PARENS) { put(a->text, a->n); return; }
+  put("(", 1); rt_show_lit(names[a->kind - PARENS]);
+  for (int64_t i = 0; i < a->n; i++) { put(" ", 1); rt_show_ast(a->kids[i]); }
+  put(")", 1);
+}
+
+// ---- compile-time programs: the compiler talks to them over stdin and the original stdout
+
+static void ct_start(void) { ct_fd = dup(1); dup2(2, 1); }
+static void ct_send(void) {
+  uint32_t n = sn; size_t k = 0;
+  if (write(ct_fd, &n, 4) != 4) exit(1);
+  while (k < sn) { ssize_t w = write(ct_fd, sb + k, sn - k); if (w <= 0) exit(1); k += w; }
+}
+static void ct_error(uint32_t f, uint32_t l, uint32_t c, const char *a, const char *b, int64_t n) {
+  static char m[4200]; int k = snprintf(m, sizeof m, "%s%.*s", a, (int)(n > 4000 ? 4000 : n), b);
+  sn = 0; w32(1); w32(f); w32(l); w32(c); put(m, k); ct_send(); fflush(stdout); _exit(0);
+}
+static void ct_fail(const char *pos, const char *msg, int64_t n) {
+  char b[600]; snprintf(b, sizeof b, "%s: ", pos); ct_error(call_file, call_line, call_col, b, msg, n);
+}
+void rt_ast_error(Ast *a, Str *msg) { if (!ct_fd) rt_fail("macro", msg->p, msg->n); ct_error(a->file, a->line, a->col, "", msg->p, msg->n); }
+static int read_all(char *p, size_t n) { while (n) { ssize_t k = read(0, p, n); if (k <= 0) return 0; p += k; n -= k; } return 1; }
+int rt_macro_serve(void **fns) {
+  ct_start(); uint32_t len;
+  while (read_all((char *)&len, 4)) {
+    char *b = malloc(len), *p = b; if (!b) die_oom();
+    if (!read_all(b, len)) return 1;
+    uint32_t k = u32(&p); mark_ = u32(&p); call_mark = u32(&p); call_file = u32(&p); call_line = u32(&p); call_col = u32(&p);
+    uint32_t n = u32(&p); Ast *a[8] = {0};
+    for (uint32_t i = 0; i < n; i++) a[i] = decode(&p);
+    Ast *r = ((Ast * (*)(Ast *, Ast *, Ast *, Ast *, Ast *, Ast *, Ast *, Ast *)) fns[k])(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
+    if (r->kind != BLOCK) { Ast *g = as_group(r); r = wrap(BLOCK, g); }
+    sn = 0; w32(0); encode(r); ct_send(); free(b);
+  }
+  return 0;
+}
+// ---- C interop
+
+void rt_show_ptr(void *p) { char b[32]; put(b, p ? snprintf(b, sizeof b, "CPtr(%p)", p) : snprintf(b, sizeof b, "CPtr.null()")); }
+char *rt_c_str(const char *pos, Str *s) {
+  static const char m[] = "a string for C cannot contain \"\\0\"";
+  if (memchr(s->p, 0, s->n)) rt_fail(pos, m, sizeof m - 1);
+  char *c = rt_alloc(s->n + 1); memcpy(c, s->p, s->n); c[s->n] = 0; return c;
+}
+// `v` was cut down to `w` for a C parameter. With `signs`, a signed and an unsigned 64-bit type meet.
+void rt_fits(const char *pos, int64_t v, int64_t w, int64_t signs) {
+  if (v == w && !(signs && v < 0)) return;
+  char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "%lld does not fit in this C parameter", (long long)v));
+}
+void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p)}; rt_str_copy(o, &s); }
+void rt_ffi_bytes(char *p, int64_t n, List *o) { Str s = {p, n}, c; rt_str_copy(&c, &s); o->p = c.p; o->n = o->cap = n; }
+
+void rt_dump(void *p, int64_t n) { put(p, n); }
+void rt_dump_int(int64_t v) { put((char *)&v, 8); }
+void rt_ct_begin(void) { sn = 0; w32(0); }
+void rt_ct_end(void) { ct_send(); }
+int rt_comptime_serve(void (**fns)(void), int64_t n) {
+  ct_start();
+  for (int64_t i = 0; i < n; i++) { call_line = i; fns[i](); }
+  return 0;
 }
 
 extern int water_main(void);

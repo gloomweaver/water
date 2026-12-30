@@ -1,12 +1,17 @@
-//! Loads modules, and turns IR into a program with qbe and the C compiler.
+//! Loads modules, runs macros and `comptime` code, and turns IR into a program with qbe and the C compiler.
 use crate::ast::*;
-use crate::gen::{Decl, Gen, Module};
-use crate::parser::{collect_macros, parse, Cx};
-use crate::reader::{err, read, Error, Pos, Res};
+use crate::cimport;
+use crate::gen::{encode, Decl, Entry, Gen, Module};
+use crate::parser::{collect_macros, parse, Cx, Macro};
+use crate::reader::{err, read, Error, Kind, Node, Pos, Res};
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::time::Duration;
 use std::{env, fs};
 
 const PRELUDE: &str = include_str!("../std/prelude.water");
@@ -14,9 +19,17 @@ const RUNTIME: &str = include_str!("../runtime/rt.c");
 /// Modules whose contents are in the prelude.
 const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.mem", "std.test"];
 
+/// How long one macro call or one `comptime` value may take.
+const LIMIT: Duration = Duration::from_secs(10);
+
 pub struct Source { pub path: String, pub text: String }
+type Log = Rc<RefCell<Vec<(u32, Pos, String, Macro)>>>;
+type Procs = Rc<RefCell<HashMap<(usize, String), Proc>>>;
 #[derive(Default)]
-pub struct Loader { pub files: Vec<Source>, mods: Vec<Module>, done: HashMap<String, usize>, root: PathBuf, loading: Vec<String> }
+pub struct Loader {
+    pub files: Vec<Source>, mods: Vec<Module>, macros: Vec<HashMap<String, Macro>>, done: HashMap<String, usize>, root: PathBuf, loading: Vec<String>,
+    marks: Rc<Cell<u32>>, log: Log, procs: Procs, flags: Vec<String>,
+}
 
 impl Loader {
     /// Reads `main` and everything it imports. The prelude is first and the main module is last.
@@ -29,47 +42,49 @@ impl Loader {
             Err(e) => { self.files.push(Source { path, text: String::new() }); return err("E000", Pos { file: 1, line: 1, col: 1 }, e.to_string()); }
         };
         self.module("main", path, text)?;
-        Ok(std::mem::take(&mut self.mods))
+        Ok(self.mods.clone())
     }
     fn module(&mut self, name: &str, path: String, text: String) -> Res<usize> {
         let file = self.files.len() as u32;
-        self.files.push(Source { path, text });
+        self.files.push(Source { path: path.clone(), text });
         let top = read(&self.files[file as usize].text, file)?;
-        let mut macros = HashMap::new();
-        collect_macros(&top, &mut macros);
-        let items = parse(&top, &Cx { macros: Some(macros), ..Default::default() })?;
+        // Imports come first, because macros from other modules decide how the rest parses.
+        let is_import = |g: &&Node| g.kids.first().is_some_and(|k| k.text == "import" || k.text == "#import");
+        let imports = Node { kids: top.kids.iter().filter(is_import).cloned().collect(), ..top.clone() };
         let mut m = Module { name: name.into(), ..Default::default() };
-        for it in items {
-            let (n, d) = match it {
-                Item::Import(pos, p, a) => {
-                    let alias = a.map_or(p.rsplit('.').next().unwrap().to_string(), |n| n.s);
-                    let k = self.import(&p, pos)?;
-                    m.imports.insert(alias, k);
-                    continue;
-                }
-                Item::CImport(pos, ..) => return err("E199", pos, "`#import` of C headers is not implemented yet"),
-                Item::Test(p, n, ps, b) => { m.tests.push((p, n, ps, b)); continue; }
-                Item::Macro(..) => continue,
-                Item::MacroCall(g) => return err("E091", g.pos, "no such macro"),
-                Item::Fun(f) => (f.name.clone(), Decl::Fun(Rc::new(f))),
-                Item::Cap(n, g, fs) => (n, Decl::Cap(Rc::new((g, fs)))),
-                Item::Alias(n, g, t) => (n, Decl::Alias(Rc::new((g, t)))),
-                Item::Const(n, t, e) => (n, Decl::Const(Rc::new((t, e)))),
-                Item::Struct(n, g, ms) => {
-                    let (mut fields, mut funs) = (vec![], HashMap::new());
-                    for x in ms {
-                        match x {
-                            Member::Field(f) => { if fields.iter().any(|g: &Field| g.name.s == f.name.s) { return err("E122", f.name.pos, format!("field `{}` is declared twice", f.name.s)); } fields.push(f) }
-                            Member::Fun(f) => { let (n, p) = (f.name.s.clone(), f.name.pos); if funs.insert(n.clone(), Rc::new(f)).is_some() { return err("E122", p, format!("function `{n}` is declared twice")); } }
-                        }
-                    }
-                    (n, Decl::Struct(Rc::new((g, fields, funs))))
-                }
+        let mut macros: HashMap<String, Macro> = HashMap::new();
+        for it in parse(&imports, &Cx::default())? {
+            let (k, pos, p, a) = match it {
+                Item::Import(pos, p, a) => (self.import(&p, pos)?, pos, p, a),
+                Item::CImport(pos, h, a) => { let h = h.trim_matches('"').to_string(); let stem = Path::new(&h).file_stem().map_or(String::new(), |s| s.to_string_lossy().into()); (self.c_import(&h, &path, pos)?, pos, stem, a) }
+                _ => continue,
             };
-            if crate::gen::prim(&n.s).is_some() || ["print", "eprint", "str", "assert", "panic", "SoA", "Task", "Self"].contains(&n.s.as_str()) { return err("E122", n.pos, format!("`{}` is built in", n.s)); }
-            if m.decls.insert(n.s.clone(), d).is_some() { return err("E122", n.pos, format!("`{}` is declared twice", n.s)); }
+            for (n, mac) in &self.macros[k] {
+                if macros.insert(n.clone(), mac.clone()).is_some_and(|old| old.module != k) { return err("E122", pos, format!("macro `{n}` comes from two imported modules")); }
+            }
+            let alias = a.map_or_else(|| Name { s: p.rsplit('.').next().unwrap().into(), mark: 0, pos }, |n| n);
+            if m.imports.insert(alias.s.clone(), k).is_some_and(|old| old != k) { return err("E122", pos, format!("two modules are imported as `{}`", alias.s)); }
         }
+        let me = self.mods.len();
+        let mut own = HashMap::new();
+        collect_macros(&top, me, &mut own);
+        macros.extend(own.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let host = Rc::new(Host { mods: self.mods.clone(), me: m.clone(), top: top.clone(), macros: macros.clone(), marks: self.marks.clone(), log: self.log.clone(), procs: self.procs.clone(), files: self.names() });
+        let cx = Cx { macros: Some(macros), host: Some(Box::new(move |n, mac, args, mark| host.call(n, mac, args, mark))), marks: self.marks.clone(), log: self.log.clone(), ..Default::default() };
+        for it in parse(&top, &cx)? { add_item(&mut m, it)?; }
         self.mods.push(m);
+        self.macros.push(own);
+        Ok(me)
+    }
+    fn names(&self) -> Vec<String> { self.files.iter().map(|f| f.path.clone()).collect() }
+    fn c_import(&mut self, h: &str, from: &str, pos: Pos) -> Res<usize> {
+        let dir = Path::new(from).parent().unwrap_or(Path::new(""));
+        let key = format!("#{} {h}", dir.display());
+        if let Some(k) = self.done.get(&key) { return Ok(*k); }
+        let decls = cimport::import(h, dir, &self.flags, pos).or_else(|e| err("E123", pos, e))?;
+        self.mods.push(Module { name: format!("#{h}"), decls, ..Default::default() });
+        self.macros.push(HashMap::new());
+        self.done.insert(key, self.mods.len() - 1);
         Ok(self.mods.len() - 1)
     }
     fn import(&mut self, p: &str, pos: Pos) -> Res<usize> {
@@ -89,15 +104,187 @@ impl Loader {
     pub fn show(&self, e: &Error) -> String {
         let f = &self.files[e.pos.file as usize];
         let line = f.text.lines().nth(e.pos.line.saturating_sub(1) as usize).unwrap_or("");
-        format!("{}:{}:{}: error[{}]: {}\n  {line}\n  {}^", f.path, e.pos.line, e.pos.col, e.code, e.msg, " ".repeat(e.pos.col.saturating_sub(1) as usize))
+        // Code from a macro carries the position of the macro call.
+        let note = self.log.borrow().iter().rev().find(|(_, call, ..)| *call == e.pos).map_or(String::new(), |(_, _, n, m)| format!("\n{}:{}:{}: note: macro `{n}` is defined here", self.files[m.pos.file as usize].path, m.pos.line, m.pos.col));
+        format!("{}:{}:{}: error[{}]: {}\n  {line}\n  {}^{note}", f.path, e.pos.line, e.pos.col, e.code, e.msg, " ".repeat(e.pos.col.saturating_sub(1) as usize))
     }
 }
 
-/// The program's IR, or a printed error.
-pub fn compile(main: &Path, tests: bool, check_only: bool) -> Result<String, String> {
-    let mut l = Loader::default();
-    let r = l.load(main).and_then(|mods| Gen::new(mods, l.files.iter().map(|f| f.path.clone()).collect()).program(tests, check_only));
+/// Adds one declaration to a module.
+fn add_item(m: &mut Module, it: Item) -> Res<()> {
+    let (n, d) = match it {
+        Item::Import(..) | Item::CImport(..) => return Ok(()),
+        Item::Test(p, n, ps, b) => { m.tests.push((p, n, ps, b)); return Ok(()); }
+        Item::Macro(n, ps, body) => {
+            let ast = || Ty::Path(n.pos, "Ast".into(), vec![], 0);
+            let params = ps.into_iter().map(|name| Param { name, mode: None, ty: Some(ast()) }).collect();
+            let f = Fun { name: n.clone(), generics: vec![], params, ret: ast(), body };
+            if m.decls.insert(format!("macro!{}", n.s), Decl::Fun(Rc::new(f))).is_some() { return err("E122", n.pos, format!("macro `{}` is declared twice", n.s)); }
+            return Ok(());
+        }
+        Item::MacroCall(g) => return err("E091", g.pos, "no such macro"),
+        Item::Fun(f) => (f.name.clone(), Decl::Fun(Rc::new(f))),
+        Item::Cap(n, g, fs) => (n, Decl::Cap(Rc::new((g, fs)))),
+        Item::Alias(n, g, t) => (n, Decl::Alias(Rc::new((g, t)))),
+        Item::Const(n, t, e) => (n, Decl::Const(Rc::new((t, e)))),
+        Item::Struct(n, g, ms) => {
+            let (mut fields, mut funs) = (vec![], HashMap::new());
+            for x in ms {
+                match x {
+                    Member::Field(f) => { if fields.iter().any(|g: &Field| g.name.s == f.name.s) { return err("E122", f.name.pos, format!("field `{}` is declared twice", f.name.s)); } fields.push(f) }
+                    Member::Fun(f) => { let (n, p) = (f.name.s.clone(), f.name.pos); if funs.insert(n.clone(), Rc::new(f)).is_some() { return err("E122", p, format!("function `{n}` is declared twice")); } }
+                }
+            }
+            (n, Decl::Struct(Rc::new((g, fields, funs))))
+        }
+    };
+    if crate::gen::prim(&n.s).is_some() || ["print", "dbg", "str", "fields_of", "assert", "panic", "SoA", "Task", "Self"].contains(&n.s.as_str()) { return err("E122", n.pos, format!("`{}` is built in", n.s)); }
+    // A name that a macro introduced is visible only to code from the same expansion.
+    let key = if n.mark > 0 { format!("{}'{}", n.s, n.mark) } else { n.s.clone() };
+    if m.decls.insert(key, d).is_some() { return err("E122", n.pos, format!("`{}` is declared twice", n.s)); }
+    Ok(())
+}
+
+/// Runs the macros that one module can call. Each such macro becomes a program that stays alive to answer calls.
+struct Host { mods: Vec<Module>, me: Module, top: Node, macros: HashMap<String, Macro>, marks: Rc<Cell<u32>>, log: Log, procs: Procs, files: Vec<String> }
+struct Proc { child: Child, out: Receiver<Vec<u8>> }
+impl Drop for Proc { fn drop(&mut self) { let _ = self.child.kill(); let _ = self.child.wait(); } }
+
+impl Host {
+    fn call(&self, name: &Node, m: &Macro, args: &[Node], mark: u32) -> Res<Node> {
+        let key = (m.module, name.text.clone());
+        // A module is parsed once, so its macros keep their meaning for the whole compilation.
+        if !self.procs.borrow().contains_key(&key) { let p = self.start(m, name)?; self.procs.borrow_mut().insert(key.clone(), p); }
+        let mut b = vec![];
+        for v in [0, mark, name.mark, name.pos.file, name.pos.line, name.pos.col, args.len() as u32] { b.extend(v.to_le_bytes()); }
+        for a in args { encode(a, None, &mut b); }
+        let mut procs = self.procs.borrow_mut();
+        let r = procs.get_mut(&key).unwrap().ask(Some(&b));
+        match r {
+            Ok(r) => match answer(&r) { Ok(b) => Ok(decode(&mut &b[..])), Err((pos, msg)) => { procs.remove(&key); err("E094", pos, msg) } },
+            Err(e) => { procs.remove(&key); err("E094", name.pos, format!("macro `{}` {e}", name.text)) }
+        }
+    }
+    fn start(&self, m: &Macro, name: &Node) -> Res<Proc> {
+        let (mut mods, mut skipped) = (self.mods.clone(), HashMap::new());
+        if m.module == mods.len() {
+            // The macro's own module is not parsed yet. Items that need a compiled macro themselves are left out.
+            let cx = Cx { macros: Some(self.macros.clone()), marks: self.marks.clone(), log: self.log.clone(), ..Default::default() };
+            let mut me = self.me.clone();
+            for g in &self.top.kids {
+                let one = Node { kids: vec![g.clone()], ..self.top.clone() };
+                cx.depth.set(0);
+                let r = parse(&one, &cx).and_then(|its| its.into_iter().try_for_each(|it| add_item(&mut me, it)));
+                if let (Err(e), Some(n)) = (r, g.kids.get(1)) { skipped.insert(n.text.clone(), e); }
+            }
+            if let Some(e) = skipped.remove(&name.text) { return Err(e); }
+            mods.push(me);
+        }
+        let marks = mark_mods(&self.log);
+        let ir = Gen::new(mods, self.files.clone(), marks, None, false).program(Entry::Macro(m.module, &name.text)).map_err(|e| {
+            // An unknown name may be one of the items left out above.
+            let why = e.msg.split('`').nth(1).and_then(|n| skipped.remove(n));
+            match (e.code, why) { ("E101", Some(w)) => w, _ => e }
+        })?.ir;
+        Proc::start(&ir).or_else(|e| err("E094", name.pos, e))
+    }
+}
+
+/// The module that each expansion's macro comes from.
+fn mark_mods(log: &Log) -> HashMap<u32, usize> { log.borrow().iter().map(|(k, _, _, m)| (*k, m.module)).collect() }
+
+impl Proc {
+    /// Builds a compile-time program, or finds it in the cache, and starts it.
+    fn start(ir: &str) -> Result<Proc, String> {
+        let dir = cache()?;
+        let exe = dir.join(format!("ct-{:x}-{:x}", fnv(ir.as_bytes()), fnv(RUNTIME.as_bytes())));
+        if !exe.exists() {
+            prune(&dir);
+            let tmp = dir.join(format!("ct-new-{}", std::process::id()));
+            // `comptime` code cannot call C, but the rest of the program may mention C libraries.
+            let lazy = if cfg!(target_os = "macos") { "-Wl,-undefined,dynamic_lookup" } else { "-Wl,--unresolved-symbols=ignore-all" };
+            build(ir, &tmp, &[lazy.into()])?;
+            fs::rename(&tmp, &exe).map_err(|e| e.to_string())?;
+        }
+        let mut child = Command::new(&exe).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().map_err(|e| format!("cannot start {}: {e}", exe.display()))?;
+        let mut o = child.stdout.take().unwrap();
+        let (tx, out) = channel();
+        std::thread::spawn(move || {
+            let mut n = [0; 4];
+            while o.read_exact(&mut n).is_ok() {
+                let mut b = vec![0; u32::from_le_bytes(n) as usize];
+                if o.read_exact(&mut b).is_err() || tx.send(b).is_err() { break; }
+            }
+        });
+        Ok(Proc { child, out })
+    }
+    fn ask(&mut self, b: Option<&[u8]>) -> Result<Vec<u8>, String> {
+        if let Some(b) = b {
+            let i = self.child.stdin.as_mut().unwrap();
+            let _ = i.write_all(&(b.len() as u32).to_le_bytes()).and_then(|_| i.write_all(b)).and_then(|_| i.flush());
+        }
+        self.out.recv_timeout(LIMIT).map_err(|e| match e {
+            RecvTimeoutError::Timeout => format!("did not finish within {} seconds", LIMIT.as_secs()),
+            RecvTimeoutError::Disconnected => "crashed, perhaps because it recursed too deeply".to_string(),
+        })
+    }
+}
+fn u32_at(b: &[u8], i: usize) -> u32 { u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap()) }
+/// The payload, or where and why the program stopped.
+fn answer(b: &[u8]) -> Result<Vec<u8>, (Pos, String)> {
+    if u32_at(b, 0) == 0 { return Ok(b[4..].to_vec()); }
+    Err((Pos { file: u32_at(b, 1), line: u32_at(b, 2), col: u32_at(b, 3) }, String::from_utf8_lossy(&b[16..]).into()))
+}
+fn decode(b: &mut &[u8]) -> Node {
+    const KINDS: [Kind; 13] = [Kind::Id, Kind::Num, Kind::Str, Kind::Char, Kind::Op, Kind::Dir, Kind::Parens, Kind::Brackets, Kind::Braces, Kind::Angles, Kind::Block, Kind::Group, Kind::Top];
+    let v: Vec<u32> = (0..6).map(|i| u32_at(b, i)).collect();
+    *b = &b[24..];
+    let mut n = Node::tree(KINDS[v[0] as usize], Pos { file: v[1], line: v[2], col: v[3] }, vec![]);
+    n.mark = v[4];
+    if v[0] < 6 { let (t, rest) = b.split_at(v[5] as usize); n.text = String::from_utf8_lossy(t).into(); *b = rest; }
+    else { n.kids = (0..v[5]).map(|_| decode(b)).collect(); }
+    n
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode { Main, Tests, Check }
+
+/// The program's IR, or a printed error. `flags` are `-I` options for C headers.
+pub fn compile(main: &Path, mode: Mode, release: bool, flags: &[String]) -> Result<String, String> {
+    let mut l = Loader { flags: flags.to_vec(), ..Default::default() };
+    let r = l.load(main).and_then(|mods| {
+        let marks = mark_mods(&l.log);
+        let gen = |rs| Gen::new(mods.clone(), l.names(), marks.clone(), rs, release).program(match mode { Mode::Main => Entry::Main, Mode::Tests => Entry::Tests, Mode::Check => Entry::Check });
+        let first = gen(None)?;
+        if first.sites.is_empty() { return Ok(first.ir); }
+        // Run the `comptime` code, then compile again with its results as data.
+        let mut p = Proc::start(&first.ir).or_else(|e| err("E130", first.sites[0].pos, e))?;
+        let mut rs = HashMap::new();
+        for s in first.sites {
+            match p.ask(None).map(|b| answer(&b)) {
+                Ok(Ok(b)) => { rs.insert(s.key, (s.ty, b)); }
+                Ok(Err((_, m))) => return err("E130", s.pos, m),
+                Err(e) => return err("E130", s.pos, format!("this code {e}")),
+            }
+        }
+        gen(Some(rs)).map(|o| o.ir)
+    });
     r.map_err(|e| l.show(&e))
+}
+
+/// FNV-1a.
+fn fnv(b: &[u8]) -> u64 { b.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3)) }
+fn cache() -> Result<PathBuf, String> {
+    let d = env::var("XDG_CACHE_HOME").map(PathBuf::from).or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or(env::temp_dir()).join("water");
+    fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+    Ok(d)
+}
+/// Deletes compile-time programs that are more than a week old.
+fn prune(dir: &Path) {
+    for f in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let old = f.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > Duration::from_secs(7 * 86400)));
+        if old && f.file_name().to_string_lossy().starts_with("ct-") { let _ = fs::remove_file(f.path()); }
+    }
 }
 
 fn tool(cmd: &mut Command) -> Result<(), String> {
@@ -106,14 +293,13 @@ fn tool(cmd: &mut Command) -> Result<(), String> {
     if out.status.success() { Ok(()) } else { Err(format!("{name} failed. This is a bug in the Water compiler.\n{}", String::from_utf8_lossy(&out.stderr))) }
 }
 
-pub fn build(ir: &str, exe: &Path) -> Result<(), String> {
+/// `flags` go to the linker.
+pub fn build(ir: &str, exe: &Path, flags: &[String]) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     let cc = env::var("CC").unwrap_or("cc".into());
-    let cache = env::var("XDG_CACHE_HOME").map(PathBuf::from).or_else(|_| env::var("HOME").map(|h| PathBuf::from(h).join(".cache"))).unwrap_or(env::temp_dir()).join("water");
-    fs::create_dir_all(&cache).map_err(io)?;
-    // FNV-1a, to compile the runtime again only when it changes.
-    let hash = RUNTIME.bytes().fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-    let rt = cache.join(format!("rt-{hash:x}.o"));
+    let cache = cache()?;
+    // The runtime is compiled again only when it changes.
+    let rt = cache.join(format!("rt-{:x}.o", fnv(RUNTIME.as_bytes())));
     let dir = cache.join(format!("build-{}", std::process::id()));
     fs::create_dir_all(&dir).map_err(io)?;
     let run = || {
@@ -126,7 +312,7 @@ pub fn build(ir: &str, exe: &Path) -> Result<(), String> {
         let (ssa, asm) = (dir.join("out.ssa"), dir.join("out.s"));
         fs::write(&ssa, ir).map_err(io)?;
         tool(Command::new("qbe").arg("-o").arg(&asm).arg(&ssa))?;
-        tool(Command::new(&cc).arg("-o").arg(exe).arg(&asm).arg(&rt).args(["-lpthread", "-lm"]))
+        tool(Command::new(&cc).arg("-o").arg(exe).arg(&asm).arg(&rt).args(flags).args(["-lpthread", "-lm"]))
     };
     let r = run();
     if env::var("WATER_KEEP").is_err() { let _ = fs::remove_dir_all(&dir); }

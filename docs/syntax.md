@@ -92,7 +92,7 @@ let total = subtotal
 * **Blocks inside brackets:** The same `:` rule applies inside `( )`, `[ ]`, and `{ }`, allowing function literals as arguments. The `Block` ends at a line indented less than its column or at the closing bracket. After the `Block`, only `,` or the closing bracket may follow (`R013`):
 ```water
 xs.each(fn(x: Int):
-  print(x)
+  dbg(x)
 )
 
 ```
@@ -177,11 +177,12 @@ type      = type1 {'|' type1}
 type1     = path ['<' {typearg} '>'] | 'cap' path ['<' {typearg} '>']
           | '[' type ']' | '(' ')' | '(' type ')'
           | 'fn' '(' {[mode] type} ')' ['->' type]
+          | NAME '(' {any} ')'
 typearg   = type | INT
 
 ```
 
-`A | B` is a union, `[T]` is a slice, and `()` is the unit type. A function type's return type consumes everything to its right: `fn() -> A | B` returns a union.
+`A | B` is a union, `[T]` is a slice, and `()` is the unit type. A function type's return type consumes everything to its right: `fn() -> A | B` returns a union. A name followed by `( )` is a macro call that must expand to one type (section 2.8).
 
 ### 2.4 Statements
 
@@ -193,7 +194,7 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr
           | 'for' NAME 'in' expr BLOCK(stmt)
           | 'arena' NAME BLOCK(stmt)
           | 'nursery' BLOCK(stmt)
-          | 'with' NAME ':' path BLOCK(fn)
+          | 'with' NAME ':' path ['<' {typearg} '>'] BLOCK(fn)
           | 'comptime' BLOCK(stmt)
           | macrocall
           | expr
@@ -290,7 +291,9 @@ cap Log:
 
 #### Requiring & Forwarding Capabilities
 
-Functions that perform effects declare them as `cap` parameters. A function with no `cap` parameters is **statically guaranteed pure** (no I/O, no ambient global state, no FFI).
+Functions that perform effects declare them as `cap` parameters. A function with no `cap` parameters is **statically guaranteed pure** (no I/O, no ambient global state, no FFI). That includes printing, which needs `cap Io`.
+
+For debugging there is `dbg(x)`. It writes `x` with its source position to standard error and returns `x`. It needs no capability, so a release build rejects it.
 
 ```water
 fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
@@ -320,6 +323,8 @@ test "expires old sessions":
   assert(n == 2)
 
 ```
+
+A handler for a generic capability names its type arguments: `with s: Store<Int>:`.
 
 #### Guarantees Provided
 
