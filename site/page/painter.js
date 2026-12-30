@@ -252,7 +252,6 @@ return w_paint(i32(s.a.x),p.x,p.y,place.z,place.t,s.a.y,s.a.z,s.a.w,s.b.x,s.b.y,
 const clip = (v, most) => Math.max(0, Math.min(most, v));
 // Draws with a GPU, or else gives pixels. `paint.by` changes who draws, and what the pictures remember stays
 async function painter(module) {
-  const host = waterHost({ write: (fd, b) => console.log(new TextDecoder().decode(b)) });
   const programs = [],
     tables = [];
   let fast = null,
@@ -305,20 +304,43 @@ async function painter(module) {
       ex.asyncify_stop_unwind();
     }
   };
-  ex = (await WebAssembly.instantiate(module, { water: { ...host.imports.water, ...own } })).exports;
-  host.attach(ex.memory);
-  go();
+  const begin = ({ host, instance }) => {
+    ex = instance.exports;
+    host.attach(ex.memory);
+    state = 0;
+    go();
+  };
+  const imports = () => {
+    const host = waterHost({ write: (fd, b) => console.log(new TextDecoder().decode(b)) });
+    return { host, all: { water: { ...host.imports.water, ...own } } };
+  };
+  const first = imports();
+  begin({ host: first.host, instance: await WebAssembly.instantiate(module, first.all) });
+  // A mistake in one picture must not stop all of them: the program begins again, and after five times without that picture
+  const wrong = {};
+  const again = (pic, e) => {
+    console.warn(pic, "begins again:", e.message);
+    wrong[pic] = (wrong[pic] ?? 0) + 1;
+    const { host, all } = imports();
+    begin({ host, instance: new WebAssembly.Instance(module, all) });
+    return { took: 0 };
+  };
   // Draws a picture of w by h pixels, for a place that is `wide` on the page, at the time t. It goes to the GPU or a canvas, or else
   // `pixels` has it. `took` is how many milliseconds that was, and `count` how many particles the liquid has
   const paint = (what, to) => {
+    if (wrong[what.pic] > 5) return { took: 0 };
     const start = performance.now(),
       { pic, w, h, wide, t, numbers } = (job = what);
     ask = [PICTURES.indexOf(pic), w, h, wide, t, numbers.length, ...numbers];
     cx = to?.getContext("2d");
     pixels = null;
     state = 2;
-    ex.asyncify_start_rewind(room);
-    go();
+    try {
+      ex.asyncify_start_rewind(room);
+      go();
+    } catch (e) {
+      return again(pic, e);
+    }
     return { pixels, count, took: performance.now() - start };
   };
   paint.by = (one) => (fast = one);

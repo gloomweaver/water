@@ -211,9 +211,10 @@ function film(cv, pic, make, most) {
     busy = true;
     const numbers = make(late);
     late = 0;
-    kept = await s.helper.draw(0, { ...job, numbers, keep: true });
-    s.took = kept.took;
-    s.count = kept.count;
+    const done = await s.helper.draw(0, { ...job, numbers, keep: true });
+    if (done.shapes) kept = done;
+    s.took = done.took;
+    s.count = done.count;
     busy = false;
   };
   // On a canvas of its own, in the same frame: `s.own` has the canvas and, without a GPU, no `glass`. The processor begins with fewer
@@ -1059,7 +1060,7 @@ ready.then(() => {
   const strip = async (pic, wide, h, count, name) => {
     const cv = document.createElement("canvas"),
       done = await art.draw(-1, { pic, w: (cv.width = wide * 2), h: (cv.height = h * 2 * count), wide, t: 0, numbers: [count] });
-    if (!done) return;
+    if (!done?.pixels) return;
     cv.getContext("2d").putImageData(new ImageData(done.pixels, cv.width, cv.height), 0, 0);
     cv.toBlob((b) => document.documentElement.style.setProperty(name, `url(${URL.createObjectURL(b)})`));
   };

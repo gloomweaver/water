@@ -37,6 +37,8 @@ const COLS = 224
 const ROWS = 104
 const CELLS = 23296
 const EDGE = 1.2
+# The radius of a particle's hill, in points of the grid for each unit of its reach
+const WIDTH = 0.31
 # The first particles belong to the drops that circle around the rest
 const SPRAY = 64
 # How many times as many particles as usual there can be
@@ -62,6 +64,8 @@ struct Hand:
 # that are far away, so that nobody has to ask where the end is
 struct Crowd:
   count: Int
+  # How far each one feels
+  reach: F64
   x: [F32]
   y: [F32]
   vx: [F32]
@@ -79,7 +83,7 @@ struct Crowd:
 
   fn new(count: Int, most: Int) -> Crowd:
     let none = F32(0.0)
-    var it = Crowd(count: count, x: maths.many(most + 4, none), y: maths.many(most + 4, none), vx: maths.many(most + 4, none), vy: maths.many(most + 4, none), ax: maths.many(most + 4, none), ay: maths.many(most + 4, none), push: maths.many(most + 4, none), near: maths.many(most + 4, none), push2: maths.many(most + 4, none), near2: maths.many(most + 4, none), place: maths.many(most, 0), first: [])
+    var it = Crowd(count: count, reach: 0.0, x: maths.many(most + 4, none), y: maths.many(most + 4, none), vx: maths.many(most + 4, none), vy: maths.many(most + 4, none), ax: maths.many(most + 4, none), ay: maths.many(most + 4, none), push: maths.many(most + 4, none), near: maths.many(most + 4, none), push2: maths.many(most + 4, none), near2: maths.many(most + 4, none), place: maths.many(most, 0), first: [])
     it.close!()
     it
 
@@ -104,6 +108,7 @@ struct Crowd:
 
   # What each particle feels from its neighbours: too few of them pull, too many push, and all want the same speed
   fn feel(self: inout Self, reach: F64, stiff: F64):
+    self.reach = reach
     # One more square on each side, so that all of them have neighbours
     let cols = Int(WIDE / reach) + 3
     let rows = Int(HIGH / reach) + 3
@@ -194,6 +199,8 @@ struct Crowd:
     let one = four(1.0)
     let none = four(0.0)
     let time = four(dt)
+    # The fewer there are, the wider is each one. All of it has to stay on the grid, see `spread`
+    let wall = max(30.0, self.reach * WIDTH * 4.0 + 16.0)
     var i = 0
     while i < self.count:
       let px = Simd.load<F32, 4>(self.x, at: i)
@@ -222,8 +229,8 @@ struct Crowd:
       let newy = vy * slow
       newx.store(&self.vx, at: i)
       newy.store(&self.vy, at: i)
-      let tox = (px + newx * time).max(four(30.0)).min(four(WIDE - 30.0))
-      let toy = (py + newy * time).max(four(30.0)).min(four(HIGH - 30.0))
+      let tox = (px + newx * time).max(four(wall)).min(four(WIDE - wall))
+      let toy = (py + newy * time).max(four(wall)).min(four(HIGH - wall))
       tox.store(&self.x, at: i)
       toy.store(&self.y, at: i)
       i += 4
@@ -472,9 +479,9 @@ fn scatter(all: Crowd, dense: inout [F32], much: F64):
     dense[at +% COLS] += q - q * p
     dense[at +% COLS +% 1] += q * p
 
-# Every particle is a small hill
+# Every particle is a small hill. `drift` keeps them so far from the walls that each hill and the three points after it are on the grid
 fn spread(all: Crowd, dense: inout [F32], reach: F64):
-  let radius = reach * 0.31
+  let radius = reach * WIDTH
   let inv = 1.0 / (radius * radius)
   let none = Simd.splat<F32, 4>(0.0)
   let wide = Simd.splat<F32, 4>(F32(inv))
