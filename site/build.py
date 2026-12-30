@@ -121,9 +121,63 @@ def record():
         },
         "save": run("cap"),
         "guards": guards(),
-        "glsl": lines_of(run("waves")),
+        "shader": shaders(jobs["art"]),
         "captest": compiler("test", "cap"),
     }
+
+
+def shaders(art):
+    webgl, webgpu = map(lines_of, run("waves").split("\n\n"))
+    art.result()
+    return {"webgpu": webgpu, "webgl": webgl, "cpu": waves()}
+
+
+# The same two functions as WebAssembly, for the processor. They come from the pictures' LLVM text, but are kept apart from their callers
+def waves():
+    text = next((OUT / "wasm/art").rglob("out.ll")).read_text()
+    text, count = re.subn(r"define internal (double) @w_(wave|runs)_\d+\((.*?)\) #0", r"define \1 @\2(\3) noinline", text)
+    assert count == 2
+    text = re.sub(r"@w_(wave|runs)_\d+\(", r"@\1(", text)
+    d = OUT / "waves"
+    d.mkdir(exist_ok=True)
+    (d / "waves.ll").write_text(text)
+    must(CLANG, *TARGET, "-Wno-override-module", "-c", "-o", d / "waves.o", d / "waves.ll")
+    must(LD, "-mwasm64", "--no-entry", "--gc-sections", "--allow-undefined", "--export=wave", "--export=runs", "-o", d / "waves.wasm", d / "waves.o")
+    must(OPT, d / "waves.wasm", *FEATURES, "-O3", "-S", "-o", d / "waves.wat")
+    module = read_wat((d / "waves.wat").read_text())[0]
+    return "\n\n".join(show_wat([x for x in f if x[0] != "type"]) for f in module if f[0] == "func")
+
+
+def read_wat(text):  # its lists as lists
+    stack = [[]]
+    for word in re.findall(r'\(|\)|"[^"]*"|[^\s()]+', re.sub(r";;.*", "", text)):
+        if word == "(":
+            stack.append([])
+        elif word == ")":
+            done = stack.pop()
+            stack[-1].append(done)
+        else:
+            stack[-1].append(word)
+    return stack[0]
+
+
+def show_wat(func):  # one instruction after another, with what only fetches a number in front of the next one
+    lines, now = [], []
+
+    def put(it):
+        for x in it[1:]:
+            if isinstance(x, list):
+                put(x)
+        now.append(" ".join([it[0], *(x for x in it[1:] if isinstance(x, str))]))
+        if it[0] not in ("local.get", "f64.const"):
+            lines.append("  " + "  ".join(now))
+            now.clear()
+
+    head = [x for x in func[1:] if isinstance(x, str) or x[0] in ("param", "result")]
+    for x in func[1:]:
+        if x not in head and x[0] != "local":
+            put(x)
+    return "func " + " ".join(x if isinstance(x, str) else f"({' '.join(x)})" for x in head) + "\n" + "\n".join(lines)
 
 
 def lines_of(shader):  # the same text, with a line for each statement

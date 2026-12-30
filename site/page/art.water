@@ -24,8 +24,8 @@ struct Wish:
   w: F64
   t: F64
   n: [F64]
-  # Whether the page has a GPU for it
-  gpu: Bool
+  # Who draws it: paint.WEBGPU, paint.WEBGL, or else the processor
+  by: Int
 
 cap Page:
   # Waits until the page wants a picture
@@ -45,7 +45,7 @@ impl Page for Browser:
     var n = []
     for i in 0..Int(c.art_number(4)):
       n.push!(c.art_number(5 + i))
-    Wish(which: which, wide: Int(c.art_number(0)), tall: Int(c.art_number(1)), w: c.art_number(2), t: c.art_number(3), n: n, gpu: c.art_gpu() == 1)
+    Wish(which: which, wide: Int(c.art_number(0)), tall: Int(c.art_number(1)), w: c.art_number(2), t: c.art_number(3), n: n, by: Int(c.art_by()))
   fn show(self, pixels: [U32], wide: Int, tall: Int):
     c.art_show(pixels, wide, tall, self.ffi)
 
@@ -107,7 +107,9 @@ struct Studio:
 fn main(ffi: cap Ffi.Unsafe):
   with page: Page = Browser.new()
   let tables = ink.Tables.new()
-  let gpu = paint.Gpu.new(shapes.PAINT_GLSL, tables)
+  paint.share(tables)
+  let webgpu = paint.Gpu.webgpu(shapes.PAINT_WGSL)
+  let webgl = paint.Gpu.webgl(shapes.PAINT_GLSL)
   let cpu = paint.Cpu.new(tables)
   var studio = Studio.new()
   while true:
@@ -116,9 +118,14 @@ fn main(ffi: cap Ffi.Unsafe):
       # These lie over the text, so they are pixels that one can see through
       let sheet = ink.Sheet.new(wish.wide, wish.tall, wish.w, wish.t)
       page.show(if wish.which == 13 then ripple.Ripple.of(wish.n).paint(sheet) else ripple.Ring.of(wish.n).paint(sheet), wish.wide, wish.tall)
-    else if wish.gpu:
-      with paint: paint.Paint = gpu
-      studio.draw!(wish)
     else:
-      with paint: paint.Paint = cpu
-      studio.draw!(wish)
+      # The same picture, whoever draws it
+      if wish.by == paint.WEBGPU:
+        with paint: paint.Paint = webgpu
+        studio.draw!(wish)
+      else if wish.by == paint.WEBGL:
+        with paint: paint.Paint = webgl
+        studio.draw!(wish)
+      else:
+        with paint: paint.Paint = cpu
+        studio.draw!(wish)

@@ -16,9 +16,10 @@ It also needs `python3`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER
   What the compiler, the tests and the tasks print is recorded by `build.py`.
 * `page/` has the text, the style and the script. `art.water` draws the pictures, one after another, whenever the page asks for one.
   * A picture is a list of shapes, a `Sheet` of `ink.water`, which also has the light, the grain and the materials. `liquid.water` moves the liquid.
-  * `shapes.water` has a function for each shape that gives the color of a pixel. `@shader`, a macro in `shader.water`, makes a program for the GPU of them.
+  * `shapes.water` has a function for each shape that gives the color of a pixel. `@shader`, a macro in `shader.water`, makes a program for the GPU of them, in GLSL for WebGL and in WGSL for WebGPU.
   * `cap Paint` in `paint.water` has two handlers: one sends the shapes to the GPU, the other calls the same functions for each pixel.
   * With a GPU all pictures that can be seen are on one canvas behind the text, drawn in the page's own frame. Without one, `painter.js` runs in workers, so that the page scrolls while they work.
+  * The page uses WebGL. `?gpu=webgpu` and `?gpu=cpu` in the address change that, and the shader tab has a switch for its own picture.
   * `pixels.water` and `numbers.water` are two more macros: for pictures in the source, and for structs that are filled from the page's numbers.
 * `docs.py` makes the plain pages in `public/docs` from the README, `docs/` and the comments in `std/`. They are for the release that the page is about,
   so `NOT_YET` at its start takes out what these describe and the release does not have.

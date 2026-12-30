@@ -111,6 +111,7 @@ function sweep(dt) {
   cv.style.transform = `translateY(${top}px)`;
   art.glass.clear(Math.round(wide * z), Math.round(high * z));
   for (const s of seen) s.show(dt, z, top - scrollY);
+  art.glass.end();
 }
 function swept(ms) {
   if (calm.matches || !films.some((s) => s.seen)) return (sweeping = 0);
@@ -150,6 +151,7 @@ function film(cv, pic, make, most) {
   s.draw = async (dt) => {
     // On a tab that is not shown it has no size, and there is nothing to draw
     if (!s.w || !s.h) return;
+    if (s.own) return own(dt, Math.min(devicePixelRatio, 2));
     if (open > (calm.matches ? 0 : 1)) return (again = true);
     open++;
     const done = await art.draw(who, { pic, w, h, wide: s.w, t: calm.matches ? 2 : now(), numbers: make(dt) });
@@ -175,7 +177,8 @@ function film(cv, pic, make, most) {
   s.show = (dt, z, top) => {
     s.w = box.width;
     s.h = box.height;
-    art.paint({
+    if (s.own) return own(dt, z);
+    art.page({
       pic,
       x: Math.round(box.left * z),
       y: Math.round((box.top - top) * z),
@@ -185,6 +188,23 @@ function film(cv, pic, make, most) {
       t: calm.matches ? 2 : now(),
       numbers: make(dt),
     });
+  };
+  // On a canvas of its own, in the same frame: `s.own` has the canvas and, without a GPU, no `glass`. The processor begins with fewer
+  // pixels, and gets as many as it can do in 4 milliseconds, so that the page still has time for the rest
+  const own = (dt, most) => {
+    const { cv, glass } = s.own,
+      all = glass || calm.matches,
+      z = all ? most : (s.own.z ??= Math.min(1, most)),
+      job = { pic, x: 0, y: 0, w: Math.round(s.w * z), h: Math.round(s.h * z), wide: s.w, t: calm.matches ? 2 : now(), numbers: make(dt) };
+    art.page.by(glass);
+    glass?.clear(job.w, job.h);
+    const { took } = art.page(job, cv);
+    glass?.end();
+    if (!all && (s.own.count = (s.own.count ?? 0) + 1) < 25) {
+      if (s.own.count > 4) s.own.cost = (s.own.cost ?? 0) + took / 20;
+      if (s.own.count == 24) s.own.z = clamp(z * Math.sqrt(4 / s.own.cost), 0.6, most);
+    }
+    art.page.by(art.glass);
   };
   let before = 0;
   const loop = (ms) => {
@@ -432,13 +452,35 @@ const BENCH = [
       "<code>pixels!:</code> reads a picture while your program compiles. the letters and bits in this page's pictures are made with it, too.",
       "<code>@shader</code> reads a Water function while your program compiles, and writes it again for the GPU. it is how this page draws its water.",
     ];
-  $("#glsl").textContent = REC.glsl;
+  // Who draws the tube. The page's own way needs nothing more, and each of the others gets a canvas when it is wanted first
+  const ALL = Object.keys(WAYS),
+    ways = {};
+  ready.then(() => $("[data-tabs=by]").pick(ALL.indexOf(art.by)));
+  on.by = async (i) => {
+    const way = ALL[i];
+    $("#made").textContent = REC.shader[way];
+    $("#made").scrollTop = 0;
+    if (way != art.by && !ways[way]) {
+      const cv = document.createElement("canvas");
+      cv.hidden = true;
+      $("#tube").append(cv);
+      ways[way] = (async () => (way == "cpu" ? { cv } : { cv, glass: await art.reach(way, cv) }))();
+    }
+    const own = way == art.by ? null : await ways[way];
+    if (cur.by != i) return;
+    const works = !own || way == "cpu" || own.glass;
+    tube.own = works ? own : null;
+    $$("#tube canvas").forEach((cv, n) => n && (cv.hidden = cv != tube.own?.cv));
+    $$("#by button")[i].classList.toggle("not", !works);
+    $("#by p").innerHTML = works ? `<b>${WAYS[way]}</b> draws this tube.` : `no ${WAYS[way]} here, <b>${WAYS[art.by]}</b> draws this.`;
+    touch();
+  };
   on.macro = (i) => {
     const e = $("#menuerr"),
       t = $("#macros .try");
     $("#macros .two").hidden = i != 0;
     $("#duck").hidden = i != 2;
-    $("#tube").hidden = i != 4;
+    $("#tube").hidden = $("#by").hidden = i != 4;
     shown = now();
     $("#macrosay").innerHTML = SAY[i >> 1];
     t.innerHTML = TRY[i];
@@ -914,7 +956,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
       : "<code>load</code> gives 16 bytes or stops the program. there is no third way.");
 }
 
-for (const l of $$("[data-tabs]")) l.pick(0);
+for (const l of $$("[data-tabs]")) if (l.dataset.tabs != "by") l.pick(0);
 
 // Who really lifts the bytes. It starts when it is seen, and again every 13 seconds
 {

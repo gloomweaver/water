@@ -1,7 +1,7 @@
 # `@shader` before a function makes the same function for the GPU, too. The first half reads and checks it and gives a tree that no
-# language knows about (`Reader`). The second half writes the tree as GLSL (`Writer`); another language would get a writer of its own.
+# language knows about (`Reader`). The second half writes the tree as GLSL for WebGL and as WGSL for WebGPU.
 #
-# The Water function stays, for computers without WebGL, so the compiler checks all names and types. A `let` without a type is taken
+# The Water function stays, for computers without either, so the compiler checks all names and types. A `let` without a type is taken
 # for what its value looks like, or else for an F64. The function that stays has that type written down, so a wrong guess is an error.
 #
 # On the GPU an F64 has 32 bits and an Int 32. `Color` and `Table` are the only other types.
@@ -29,14 +29,27 @@ struct Glsl:
   fn text(self) -> Str:
     self.parts.join("\n")
 
+struct Wgsl:
+  parts: [Str]
+
+  fn text(self) -> Str:
+    self.parts.join("\n")
+
 fn glsl(part: Str, needs: [Glsl]) -> Glsl:
+  Glsl(parts: joined(part, needs.map(need => need.parts)))
+
+fn wgsl(part: Str, needs: [Wgsl]) -> Wgsl:
+  Wgsl(parts: joined(part, needs.map(need => need.parts)))
+
+# Every part once
+fn joined(part: Str, needs: [[Str]]) -> [Str]:
   var parts: [Str] = []
   for need in needs:
-    for p in need.parts:
+    for p in need:
       if not parts.contains(p):
         parts.push!(p)
   parts.push!(part)
-  Glsl(parts: parts)
+  parts
 
 # ---- the tree
 
@@ -347,48 +360,77 @@ fn statement(r: inout Reader, group: Ast, last: Bool) -> Read:
   let of = whole(&r, line)
   Read(node: Node(sort: "return", text: "", kind: of.kind, of: [of]), tree: group)
 
-# ---- GLSL
+# ---- GLSL and WGSL
 
-fn glsl_type(kind: Str) -> Str:
-  match kind:
-    "Int" -> "int"
-    "Bool" -> "bool"
-    "Color" -> "vec4"
-    "Table" -> "sampler2D"
-    _ -> "float"
+struct Words:
+  int: Str
+  bool: Str
+  float: Str
+  color: Str
+  table: Str
 
-fn all(of: [Node]) -> Str:
-  var list = []
-  for node in of:
-    list.push!(write(node))
-  list.join(", ")
+const GLSL = Words(int: "int", bool: "bool", float: "float", color: "vec4", table: "sampler2D")
+const WGSL = Words(int: "i32", bool: "bool", float: "f32", color: "vec4f", table: "texture_2d<f32>")
 
-fn write(n: Node) -> Str:
-  match n.sort:
-    "number" | "flag" | "name" -> n.text
-    "constant" -> "W_" + n.text
-    "infix" -> "(" + write(n.of[0]) + " " + (if n.text == "and" then "&&" else if n.text == "or" then "||" else n.text) + " " + write(n.of[1]) + ")"
-    "not" -> "!(" + write(n.of[0]) + ")"
-    "minus" -> "(-" + write(n.of[0]) + ")"
-    "choice" -> "(" + write(n.of[0]) + " ? " + write(n.of[1]) + " : " + write(n.of[2]) + ")"
-    "own" -> n.text + "(" + all(n.of) + ")"
-    "call" -> "w_" + n.text + "(" + all(n.of) + ")"
-    "cast" -> glsl_type(n.text) + "(" + all(n.of) + ")"
-    "color" -> "vec4(" + all(n.of) + ")"
-    "part" -> write(n.of[0]) + "." + n.text
-    "cell" -> "texelFetch(" + write(n.of[0]) + ", ivec2(" + all(n.of[1..3]) + "), 0)"
-    "let" -> glsl_type(n.kind) + " " + n.text + " = " + write(n.of[0]) + ";"
-    "set" -> n.kind + " " + n.text + " " + write(n.of[0]) + ";"
-    "return" -> "return " + write(n.of[0]) + ";"
-    "if" -> "if (" + write(n.of[0]) + ") " + braces(n.of[1]) + (if n.of.len() > 2 then " else " + braces(n.of[2]) else "")
-    "for" -> "for (int " + n.text + " = " + write(n.of[0]) + "; " + n.text + " < " + write(n.of[1]) + "; " + n.text + "++) " + braces(n.of[2])
-    _ -> braces(n)
+struct Writer:
+  words: Words
+  # Whether types follow their names, as in `x: f32`
+  after: Bool
 
-fn braces(n: Node) -> Str:
-  var lines = []
-  for node in (if n.sort == "block" then n.of else [n]):
-    lines.push!(write(node))
-  "{{ " + lines.join(" ") + " }}"
+  fn kind_of(self, kind: Str) -> Str:
+    match kind:
+      "Int" -> self.words.int
+      "Bool" -> self.words.bool
+      "Color" -> self.words.color
+      "Table" -> self.words.table
+      _ -> self.words.float
+
+  fn typed(self, name: Str, kind: Str) -> Str:
+    if self.after then "{name}: {self.kind_of(kind)}" else "{self.kind_of(kind)} {name}"
+
+  fn all(self, of: [Node]) -> Str:
+    var list = []
+    for node in of:
+      list.push!(self.write(node))
+    list.join(", ")
+
+  fn write(self, n: Node) -> Str:
+    let first = if n.of.len() > 0 then self.write(n.of[0]) else ""
+    match n.sort:
+      "number" | "flag" | "name" -> n.text
+      "constant" -> "W_{n.text}"
+      "infix" -> "({first} {if n.text == "and" then "&&" else if n.text == "or" then "||" else n.text} {self.write(n.of[1])})"
+      "not" -> "!({first})"
+      "minus" -> "(-{first})"
+      "choice":
+        let yes = self.write(n.of[1])
+        let no = self.write(n.of[2])
+        if self.after then "select({no}, {yes}, {first})" else "({first} ? {yes} : {no})"
+      "own" -> "{n.text}({self.all(n.of)})"
+      "call" -> "w_{n.text}({self.all(n.of)})"
+      "cast" -> "{self.kind_of(n.text)}({self.all(n.of)})"
+      "color" -> "{self.kind_of("Color")}({self.all(n.of)})"
+      "part" -> "{first}.{n.text}"
+      "cell" -> "{if self.after then "textureLoad" else "texelFetch"}({first}, {if self.after then "vec2i" else "ivec2"}({self.all(n.of[1..3])}), 0)"
+      "let" -> "{if self.after then "var " else ""}{self.typed(n.text, n.kind)} = {first};"
+      "set" -> "{n.kind} {n.text} {first};"
+      "return" -> "return {first};"
+      "if" -> "if ({first}) {self.braces(n.of[1])}" + (if n.of.len() > 2 then " else {self.braces(n.of[2])}" else "")
+      "for" -> "for ({if self.after then "var " else ""}{self.typed(n.text, "Int")} = {first}; {n.text} < {self.write(n.of[1])}; {n.text}++) {self.braces(n.of[2])}"
+      _ -> self.braces(n)
+
+  fn braces(self, n: Node) -> Str:
+    var lines = []
+    for node in (if n.sort == "block" then n.of else [n]):
+      lines.push!(self.write(node))
+    "{{ {lines.join(" ")} }}"
+
+  fn constant(self, name: Str, of: Node) -> Str:
+    "const {self.typed("W_{name}", of.kind)} = {self.write(of)};"
+
+  fn function(self, name: Str, takes: [Node], gives: Str, body: Node) -> Str:
+    let list = takes.map(p => self.typed(p.text, p.kind)).join(", ")
+    if self.after then "fn w_{name}({list}) -> {self.kind_of(gives)} {self.braces(body)}" else "{self.kind_of(gives)} w_{name}({list}) {self.braces(body)}"
 
 # ---- the macro
 
@@ -396,47 +438,59 @@ macro shader(item):
   let line = parts(item)
   let name = line[1]
   let text = name.text()
-  let made = Ast.ident(upper(text) + "_GLSL", ctx: call_site)
+  let for_gl = Writer(words: GLSL, after: false)
+  let for_gpu = Writer(words: WGSL, after: true)
+  let gl = Ast.ident(upper(text) + "_GLSL", ctx: call_site)
+  let gpu = Ast.ident(upper(text) + "_WGSL", ctx: call_site)
   if said(line[0]) == "const":
     var r = Reader(known: Map(), count: 0, needs: [])
     let of = whole(&r, line[3..line.len()])
-    let part = "const " + glsl_type(of.kind) + " W_" + text + " = " + write(of) + ";"
+    let one = for_gl.constant(text, of)
+    let two = for_gpu.constant(text, of)
     return quote:
       $item
-      const $made = glsl($part, [])
+      const $gl = glsl($one, [])
+      const $gpu = wgsl($two, [])
   if said(line[0]) != "fn":
     Ast.error(item, "`@shader` stands before a function or a constant")
   var r = Reader(known: Map(), count: 0, needs: [])
   var takes = []
   for p in line[2].groups():
     let kind = type_of(parts(p)[2..p.len()])
-    takes.push!(glsl_type(kind) + " " + add(&r, p.at(0).text(), kind))
+    takes.push!(Node(sort: "name", text: add(&r, p.at(0).text(), kind), kind: kind, of: []))
   if line.len() < 6:
     Ast.error(item, "a function for the GPU needs a result")
   let end = line.len() - 1
   let gives = type_of(line[4..end])
   let body = block(&r, line[end], true)
-  let part = glsl_type(gives) + " w_" + text + "(" + takes.join(", ") + ") " + braces(body.node)
+  let one = for_gl.function(text, takes, gives, body.node)
+  let two = for_gpu.function(text, takes, gives, body.node)
   # Of each function and constant that it uses
-  var needs = []
+  let gl_needs = named(r.needs, text, "_GLSL")
+  let gpu_needs = named(r.needs, text, "_WGSL")
+  let same = headed(line[0..end], body.tree)
+  quote:
+    $same
+    const $gl = comptime(glsl($one, [$..gl_needs]))
+    const $gpu = comptime(wgsl($two, [$..gpu_needs]))
+
+fn named(needs: [Ast], own: Str, end: Str) -> [Ast]:
+  var list = []
   var seen = " "
-  for need in r.needs:
+  for need in needs:
     let nodes = parts(need)
     let last = if nodes.len() == 0 then need else nodes[nodes.len() - 1]
     let word = last.text()
-    if not has(seen, word) and word != text:
+    if not has(seen, word) and word != own:
       seen += word + " "
-      let id = Ast.ident(upper(word) + "_GLSL", ctx: call_site)
+      let id = Ast.ident(upper(word) + end, ctx: call_site)
       if nodes.len() < 2:
-        needs.push!(quote:
+        list.push!(quote:
           $id
         )
       else:
         let from = nodes[0]
-        needs.push!(quote:
+        list.push!(quote:
           $from.$id
         )
-  let same = headed(line[0..end], body.tree)
-  quote:
-    $same
-    const $made = comptime(glsl($part, [$..needs]))
+  list
