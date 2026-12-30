@@ -37,12 +37,25 @@ static void send(const void *b, size_t n) {
 static void receive(void *b, size_t n) {
   for (char *p = b; n;) { ssize_t k = read(0, p, n); if (k < 0 && errno == EINTR) continue; if (k <= 0) _exit(0); p += k; n -= k; }
 }
-static void fetch(void *to, uint64_t from, int64_t n) {
-  if (n <= 0) return;
+static void ask_for(void *to, uint64_t from, int64_t n) {
   if ((fetched += n) > 1ll << 30) _exit(BIG);
   int64_t ask[3] = {READ, (int64_t)from, n}, fine; send(ask, sizeof ask); receive(&fine, sizeof fine);
   if (!fine) _exit(GONE);
   receive(to, n);
+}
+// Small values often lie next to each other, and each question takes a while. So these come with all that is in the same 4 KiB, which are
+// there as a whole or not at all.
+#define NEAR 4096
+static struct { uint64_t from; char b[NEAR]; } near_[256];
+static void fetch(void *to, uint64_t from, int64_t n) {
+  if (n <= 0) return;
+  if (n > NEAR) { ask_for(to, from, n); return; }
+  for (char *p = to; n;) {
+    uint64_t start = from / NEAR * NEAR; int64_t at_ = from - start, k = NEAR - at_ < n ? NEAR - at_ : n;
+    __typeof__(near_[0]) *c = &near_[start / NEAR % 256];
+    if (c->from != start) { c->from = 0; ask_for(c->b, start, NEAR); c->from = start; }
+    memcpy(p, c->b + at_, k); p += k; from += k; n -= k;
+  }
 }
 static void *block(size_t n) {
   if (used == space) { space = space * 2 + 64; blocks = realloc(blocks, space * sizeof *blocks); if (!blocks) _exit(BIG); }
@@ -108,7 +121,7 @@ int rt_probe_serve(void (*take)(char *), void (*run)(char *env, Str *out), int64
   for (;;) {
     receive(&vars, sizeof vars); if (vars < 0 || vars > 1 << 20) return 1;
     at = realloc(at, (vars + 1) * sizeof *at); receive(at, vars * sizeof *at);
-    fetched = 0;
+    fetched = 0; for (int i = 0; i < 256; i++) near_[i].from = 0;
     char *env = block(8 * captured); take(env);
     Str out; run(env, &out);
     // It is the only element of a list, which writes texts with quotes.
