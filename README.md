@@ -55,6 +55,9 @@ water run hello.water
 | `water check file.water` | only report errors |
 | `water test file.water` | run the tests in the file |
 | `water fmt file.water` | format the file |
+| `water lint file.water` | report all errors, and what is unused or never runs |
+
+There is an extension for VS Code in [editors/vscode](editors/vscode/README.md). Other editors can use `water lsp`.
 
 ### Build it yourself
 

@@ -1,8 +1,9 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
 import std.path
+import std.json
 import std.random
 
 # One test. `kind` says what to do with the texts.
@@ -67,6 +68,15 @@ fn all(set: Setup, sys: cap System) -> Int | IoError:
         jobs.push!(Job(kind: "fmt", name: f, src: text, want: text))
   if wanted(parts, "damaged"):
     damaged(&jobs)?
+  if wanted(parts, "editor"):
+    for c in cases(sys.fs.read("tests/editor/lint.txt")?):
+      jobs.push!(Job(kind: "lint", name: c.name, src: c.src, want: c.want))
+    for c in cases(sys.fs.read("tests/editor/answers.txt")?):
+      jobs.push!(Job(kind: "answer", name: c.name, src: c.src, want: c.want))
+    # Going on after errors finds the first one too, and invents none.
+    for f in tests_in("tests/check", ".txt")?:
+      for c in cases(sys.fs.read(f)?):
+        jobs.push!(Job(kind: "same", name: f + ": " + c.name, src: c.src, want: c.want))
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.io.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -143,6 +153,9 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "program" -> program(j, set)
     "memory" -> memory(j, set)
     "check" -> check(j, set, w)
+    "lint" -> lint(j, set, w)
+    "same" -> same(j, set, w)
+    "answer" -> answer(j, set)
     "option" -> option(j, set, w)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
@@ -199,6 +212,10 @@ fn memory(j: Job, set: Setup, sys: cap System) -> Str | IoError:
   differs(want, o.out, o.err)
 
 fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+  let o = water(set, [], ["check", placed(j, set, w)?], "")?
+  differs(j.want, verdict(o), o.err)
+# Writes the source of a case and its modules, and gives the path of the main file.
+fn placed(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
   var file = "{set.dir}/t{w}.water"
   let parts = j.src.split(MODULE)
   if parts.len() > 1:
@@ -211,8 +228,7 @@ fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
       let line = m.find("\n") ?? m.len()
       sys.fs.write("{dir}/{m[0..line]}.water", m[min(line + 1, m.len())..m.len()])?
   sys.fs.write(file, parts[0])?
-  let o = water(set, [], ["check", file], "")?
-  differs(j.want, verdict(o), o.err)
+  file
 # `error E100 1:2`, from the first line of what the compiler says
 fn verdict(o: Output) -> Str:
   let line = o.err.lines().get(0) ?? ""
@@ -238,6 +254,66 @@ fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
   let slow = j.want.starts_with("E")
   let fine = o.code == 1 and o.err.contains(j.want) and (not slow or o.err.contains("within 1 second;"))
   if fine then "" else "  want {j.want}, got {o.code}\n{o.err}"
+
+# ------------------------------------------------------------- editors
+
+# What `water lint` reports about a file, as `E101 2:11`
+fn found(o: Output, file: Str) -> [Str]:
+  var out = []
+  for line in o.out.lines():
+    let i = line.find("]: ") ?? -1
+    let k = line.find("[") ?? -1
+    if line.starts_with(file + ":") and k > 0 and i > k:
+      let at = line[file.len() + 1..line.len()].split(": ")[0]
+      out.push!("{line[k + 1..i]} {at}")
+  out
+fn lint(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+  let file = placed(j, set, w)?
+  let o = water(set, [], ["lint", file], "")?
+  let all = found(o, file)
+  differs(j.want, if all.is_empty() and o.code == 0 then "ok" else all.join(", "), o.err)
+fn same(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+  let file = placed(j, set, w)?
+  let o = water(set, [], ["lint", file], "")?
+  return "  crash {o.code}\n{o.err}" if o.code > 1
+  let errors = found(o, file).filter(e => not e.starts_with("W"))
+  if j.want == "ok":
+    return if errors.is_empty() then "" else "  invents {errors.join(", ")}"
+  let want = j.want.replace("error ", "")
+  if errors.contains(want) or not o.out.contains(file + ":") then "" else "  want {want}\n  got  {errors.join(", ")}"
+
+# Opens a document and asks one question about it.
+fn answer(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+  let line = j.src.find("\n") ?? 0
+  let question = j.src[0..line].split(" ")
+  let marked = j.src[line + 1..j.src.len()]
+  let cursor = marked.find("¦") ?? 0
+  let before = marked[0..cursor].split("\n")
+  let last = before[before.len() - 1]
+  var column = 0
+  for i in 0..last.len():
+    # A character counts once, or twice if it takes four bytes.
+    column += Int(last[i] & 0xc0 != 0x80) + Int(last[i] >= 0xf0)
+  let uri = "file://{set.dir}/open.water"
+  let text = json.Json(value: marked.replace("¦", "")).write()
+  let new = question.get(1) ?? "renamed"
+  var input = ""
+  for m in [
+    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}",
+    "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":1,\"text\":{text}}}}}}}",
+    "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/{question[0]}\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{before.len() - 1},\"character\":{column}}},\"range\":{{\"start\":{{\"line\":0}},\"end\":{{\"line\":999}}}},\"newName\":\"{new}\"}}}}",
+    "{{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}}",
+  ]:
+    input += "Content-Length: {m.len()}\r\n\r\n{m}"
+  let o = water(set, [], ["lsp"], input)?
+  return "  code {o.code}\n{o.err}" if o.code != 0
+  for part in o.out.split("Content-Length: "):
+    continue if not part.contains("\"id\":2,")
+    let got = part.replace(uri, "FILE")
+    for want in j.want.lines():
+      return "  want {want}\n  got  {got}" if not got.contains(want)
+    return ""
+  "  no answer"
 
 # ------------------------------------------------------------- syntax
 

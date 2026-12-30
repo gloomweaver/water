@@ -33,7 +33,8 @@ not mean that somebody tried to break it.
 
 - **Building runs code.** Macros that compute and `comptime` run as separate native processes with **all your rights**. The
   language gives them no capabilities, and a time limit stops them, but the operating system does not confine them. A bug in
-  the compiler is enough to get out. This holds for `water check`, too. Do not build or check code that you do not trust,
+  the compiler is enough to get out. This holds for `water check`, `water lint` and `water lsp`, too, so
+  opening a file in an editor can run its macros. The VS Code extension waits until you trust the folder. Do not build or check code that you do not trust,
   except in a container or a virtual machine. `water fmt` runs nothing.
 - **`cap Ffi` is everything.** C code can read and write all memory, open files and start programs. Whoever holds `cap Ffi`
   holds every other capability. Water checks the types of a call against the C header, but not lengths, lifetimes, or

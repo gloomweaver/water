@@ -29,6 +29,8 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
+| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs |
+| `water lsp` | answer the questions of an editor, over standard input and output |
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
 commands. Cranelift is the default except for `build --release`, because it is the quickest at building. LLVM makes the fastest programs
@@ -152,6 +154,8 @@ bundles and auto-threading, tasks with
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
 | `fmt` | the formatter |
+| `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
+| `repair`, `known` | reading unfinished text, a list of the built-in names |
 | `embed` | writes the library and the runtime into the compiler |
 
 `docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
@@ -160,7 +164,7 @@ bundles and auto-threading, tasks with
 ## Tests
 
 `water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
-`tests/run` (programs and their output). The programs also run with
+`tests/run` (programs and their output), and `tests/editor` (what `water lint` and `water lsp` say). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.
 

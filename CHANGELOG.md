@@ -3,6 +3,11 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+* `water lsp`, a language server, and an extension for VS Code in `editors/vscode`.
+* `water lint` reports every error of a file, and warnings.
+
 ## 0.1.0
 
 The first release.
