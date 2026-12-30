@@ -257,3 +257,8 @@ compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--rele
 * [docs/permissions.md](docs/permissions.md): capabilities, limits, `project.water`, the sandbox, and `eval`
 * [docs/details.md](docs/details.md): everything the list above is too short for: limits, options, layout of the source, tests
 * [docs/ir.md](docs/ir.md): what the compiler hands to its backends
+
+## License
+
+Water is under the [MIT license](LICENSE). What others wrote keeps its own: the Rust packages in the
+[backend](backend/licenses.txt), and the [fonts](site/fonts) and the [liquid](site/page/liquid.water) of the page.

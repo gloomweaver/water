@@ -5,6 +5,8 @@ fixes things.
 
 ## Unreleased
 
+Water is under the MIT license now. The archives have it, and the licenses of the Rust packages in the backend.
+
 **New:**
 
 * `fs.map(path, in: arena)` makes a file a part of the memory until the arena ends, which is quicker than `read` for large files.

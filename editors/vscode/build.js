@@ -29,3 +29,4 @@ const texts = [...packages].sort().map(p => {
   return `${name} ${version}\n\n${fs.readFileSync(path.join(dir, license), 'utf8').trim()}\n`
 })
 fs.writeFileSync(path.join(__dirname, 'dist/licenses.txt'), `dist/extension.js contains these packages.\n\n${texts.join('\n' + '-'.repeat(80) + '\n\n')}`)
+fs.copyFileSync(path.join(__dirname, '../../LICENSE'), path.join(__dirname, 'dist/LICENSE'))
