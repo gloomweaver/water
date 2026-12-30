@@ -24,6 +24,7 @@ struct Field:
   ty: Int
   off: Int = 0
   column: Int = 0  # in an SoA, in bytes for each unit of capacity
+  private: Bool = false
 
 # `size` is -1 until the layout is known.
 struct Info:
@@ -41,6 +42,7 @@ struct Info:
   tag: Int = 0
   checked: Bool = false
   known: Bool = false  # whether `fields` is filled
+  holds: Bool = false  # whether a field holds a capability
   fields: [Field] = []
   size: Int = -1
   late: Bool = false  # whether a later use settled it
@@ -286,6 +288,33 @@ struct Types:
       UNION:
         reader.any(i.parts, m => self.scoped(m))
       _ -> false
+  # Whether a value holds a capability: it is one, or has one in a field
+  fn holds(self, t: Int) -> Bool:
+    let i = self.all[t]
+    match i.kind:
+      CAP | CAPS -> true
+      ARRAY -> self.holds(i.parts[0])
+      UNION:
+        reader.any(i.parts, m => self.holds(m))
+      STRUCT -> self.all[i.canon].holds
+      _ -> false
+  # Fills in `holds` for a struct, which `finite` has checked.
+  fn find_holds(self: inout Self, t: Int) -> Bool:
+    let i = self.all[t]
+    return self.holds(t) if i.kind != STRUCT
+    for f in i.fields:
+      if self.find_holds!(f.ty):
+        self.all[i.canon].holds = true
+    self.all[i.canon].holds
+  # What no struct can have in a field: arenas and scopes end with their block, and a bundle is a list on the stack.
+  fn no_field(self, t: Int) -> Bool:
+    let i = self.all[t]
+    match i.kind:
+      CAPS -> true
+      CAP -> i.id == "::Scope"
+      UNION:
+        reader.any(i.parts, m => self.no_field(m))
+      _ -> t == ARENA
   fn holds_chan(self, t: Int) -> Bool:
     let i = self.all[t]
     match i.kind:
@@ -446,7 +475,7 @@ struct Types:
     for f in p.structs[d].fields:
       let x = self.resolve!(p, f.ty, env) else(e):
         break
-      self.all[t].fields.push!(Field(name: f.name.s, ty: x))
+      self.all[t].fields.push!(Field(name: f.name.s, ty: x, private: f.private))
   # What the types in a struct's declaration mean
   fn env_of(self, p: Prog, t: Int) -> Env:
     let i = self.all[t]
@@ -685,18 +714,25 @@ struct Types:
       if self.is_map(t):
         let k = self.part(t, 0)
         self.check!(p, k, pos)?
+        let of = self.part(t, 1)
+        self.check!(p, of, pos)?
+        return reader.fail("E105", pos, "a map cannot hold `" + self.show(of) + "`") if self.scoped(of) or self.holds(of)
         var seen = []
         let why = self.no_key(k, &seen)
         if why != "":
           return reader.fail("E111", pos, "`" + self.show(k) + "` cannot be the key of a map, because " + why)
       if t != NONE:
         self.find_fields!(p, t)
+        self.finite!(p, t, [], pos)?
+        self.find_holds!(t)
         let env = self.env_of(p, t)
         let d = self.all[t].decl
         for f in p.structs[d].fields:
           let x = self.ty_in!(p, f.ty, env, f.name.pos)?
-          return reader.fail("E105", f.name.pos, "a struct cannot hold `" + self.show(x) + "`") if self.scoped(x)
-      return self.finite!(p, t, [], pos)
+          if self.no_field(x):
+            let why = if self.kind(x) == CAPS then "; give it a field for each capability" else ""
+            return reader.fail("E105", f.name.pos, "a struct cannot hold `" + self.show(x) + "`" + why)
+      return ()
     let what = match kind:
       LIST | SOA -> "a list"
       ARRAY -> "an array"
@@ -706,7 +742,7 @@ struct Types:
       let m = self.part(t, i)
       if kind != CAP and kind != CAPS and kind != SIMD:
         self.check!(p, m, pos)?
-      return reader.fail("E105", pos, what + " cannot hold `" + self.show(m) + "`") if what != "" and self.scoped(m)
+      return reader.fail("E105", pos, what + " cannot hold `" + self.show(m) + "`") if what != "" and (self.scoped(m) or self.holds(m))
     if kind == ARRAY:
       self.finite!(p, t, [], pos)?
       self.lay_out!(p, t)

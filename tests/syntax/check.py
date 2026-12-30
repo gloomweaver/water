@@ -25,7 +25,7 @@ OPS = ("<<= >>= ..= ?? -> => == != <= >= << >> .. += -= *= /= %= &= |= ^= "
 OPEN = {"(": "parens", "[": "brackets", "{": "braces"}
 CLOSE = {"parens": ")", "brackets": "]", "braces": "}", "angles": ">"}
 NUM = re.compile(r"0x[0-9A-Fa-f]+(_[0-9A-Fa-f]+)*|0o[0-7]+(_[0-7]+)*|0b[01]+(_[01]+)*"
-                 r"|(0|[1-9][0-9]*(_[0-9]+)*)(\.[0-9]+(_[0-9]+)*)?([eE][+-]?[0-9]+)?")
+                 r"|(0|[1-9][0-9]*(_[0-9]+)*)(\.[0-9]+(_[0-9]+)*)?([eE][+-]?[0-9]+(_[0-9]+)*)?")
 IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 class Reader:
@@ -381,6 +381,10 @@ class P:
             self.p += 1; nm = self.name(); g = self.generics()
             r = S(w.split()[0], nm, g, None if w != "struct" and not self.peek() else self.body(lambda gs: " ".join(P(x.kids, x.pos, gs, i).member(w != "struct") for i, x in enumerate(gs))))
             self.done(); return r
+        if w == "impl" and self.kind("id", 1) and len(self.n) > 1:
+            self.p += 1; c = self.inst()
+            if not self.eat("for"): self.fail("G005")
+            r = S("impl", c, self.name(), self.body(lambda gs: " ".join(P(x.kids, x.pos).handler_fn() for x in gs))); self.done(); return r
         if w == "cap":
             self.p += 1; nm = self.name(); g = self.generics()
             if not g and self.eat("="):
@@ -427,10 +431,11 @@ class P:
             self.done(); return S("case", nm, *fs)
         return self.field()
     def field(self):
+        private = self.is_("private") and self.kind("id", 1); self.p += private
         if self.kind("id") and self.peek().text in RESERVED: self.fail("G011")
         if not (self.kind("id") and self.is_(":", 1)): self.fail("G007")
         nm = self.name(); self.p += 1; t = self.type()
-        r = S("field", nm, t, self.expr() if self.eat("=") else None); self.done(); return r
+        r = S("private" if private else "field", nm, t, self.expr() if self.eat("=") else None); self.done(); return r
     def decl(self):
         nm = self.name(); t = S(":", self.type()) if self.eat(":") else None
         if not self.eat("="): self.fail("G002")

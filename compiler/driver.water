@@ -105,8 +105,7 @@ fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int
   for e in own.entries:
     macros.set!(e.key, e.value)
   let items = expand(&l, top, m, macros)?
-  for it in items:
-    add_item(&l.p, &m, it)?
+  add_items(&l.p, &m, items)?
   l.p.mods.push!(m)
   l.macros.push!(own)
   me
@@ -174,10 +173,29 @@ fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int |
   l.done.set!(name, k)
   k
 
+fn add_items(p: inout Prog, m: inout prog.Module, items: [ast.Item]) -> () | Error:
+  for it in items:
+    add_item(&p, &m, it)?
+  # Their structs may stand below them.
+  for it in items:
+    let i = it.kind
+    if i is ast.Impl:
+      add_impl(&p, &m, i)?
+fn add_impl(p: inout Prog, m: inout prog.Module, i: ast.Impl) -> () | Error:
+  let name = spelling(i.name)
+  let d = m.decls.get(name) else:
+    return fail("E101", i.name.pos, "this module declares no struct `{i.name.s}`")
+  return fail("E100", i.name.pos, "`{i.name.s}` is not a struct") if d.kind != prog.STRUCT
+  for f in i.funs:
+    return fail("E122", f.name.pos, "function `{f.name.s}` is declared twice") if p.structs[d.at].funs.has(f.name.s)
+    p.funs.push!(f)
+    p.structs[d.at].funs.set!(f.name.s, p.funs.len() - 1)
+  p.structs[d.at].impls.push!(prog.Impl(of: i.of, names: i.funs.map(f => f.name)))
+
 # Adds one declaration to a module.
 fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
   match it.kind:
-    ast.Import -> ()
+    ast.Import | ast.Impl -> ()
     t: ast.Test -> m.tests.push!(t)
     c: ast.MacroUse:
       return fail("E091", c.call.pos, "no such macro")
@@ -393,8 +411,8 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       return skipped[words[1]] if e.code == "E101" and words.len() > 1 and skipped.has(words[1])
       e
 fn add_group(host: inout Host, p: inout Prog, m: inout prog.Module, top: Node, macros: Macros) -> () | Error:
-  for it in parse_group(&host, &p, top, macros)?:
-    add_item(&p, &m, it)?
+  let items = parse_group(&host, &p, top, macros)?
+  add_items(&p, &m, items)
 fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [ast.Item] | Error:
   with out: parser.Expansion:
     fn mark() -> Int:

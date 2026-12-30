@@ -62,11 +62,11 @@ fn lookup(g: inout Gen, level: Int, name: Str, mark: Int) -> Local | Error:
   return Local() if not from.found()
   still_here(g, level - 1, from, Pos())?
   let by_ref = outer == emit.BY_REF
-  let cap_type = g.ts.is_cap(from.t)
+  let cap_type = g.ts.holds(from.t)
   if by_ref:
     lend(&g, level - 1, name, mark, emit.READS)
   let in_task = outer == emit.TASK and (cap_type or from.task)
-  if not by_ref and not in_task and (g.ts.scoped(from.t) or from.task):
+  if not by_ref and not in_task and (cap_type or g.ts.scoped(from.t) or from.task):
     return hidden(name, Pos()) if from.task
     return fail("E105", Pos(), "a function value cannot use `" + name + "`: its type would not show that it needs `" + g.ts.show(from.t) + "`")
   let bundle = g.ts.kind(from.t) == CAPS
@@ -264,6 +264,7 @@ fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
   let k = if kind == STRUCT then g.ts.field(b.t, name) else -1
   return fail("E101", pos, "`" + g.ts.show(b.t) + "` has no field `{name}`") if k < 0
   let x = g.ts.all[b.t].fields[k]
+  in_reach(g, b.t, k, pos)?
   if b.row != "":
     let q = g.l!("loadl " + b.row)
     let n = g.cell!(b.row, 16)
@@ -274,7 +275,14 @@ fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
     let addr = g.l!("add {r}, {j}")
     return b.part(x.ty, addr)
   let addr = g.add!(b.addr, x.off)
+  g.inherit!(x.ty, addr, b.t, b.addr)
   b.part(x.ty, addr)
+# A private field exists only for the module that declares the struct.
+fn in_reach(g: Gen, t: Int, k: Int, pos: Pos) -> () | Error:
+  let i = g.ts.all[t]
+  if i.fields[k].private and i.module != g.fs[g.top].env.module:
+    return fail("E128", pos, "`" + i.fields[k].name + "` is private in `" + g.ts.show(t) + "`")
+  ()
 
 # The element at the index `i`, after a check that there is one.
 fn item_place(g: inout Gen, p: Prog, b: Loc, i: Str, pos: Pos) -> Loc | Error:
@@ -410,6 +418,7 @@ fn settle(g: inout Gen, v: sink V, place: Expr, us: [Use]) -> V:
 fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   let n = g.fs[g.top].locals.len()
   let from = g.fs[g.top].cleanups.len()
+  let first = g.origins.len()
   g.fs[g.top].blocks.push!(n)
   g.hold_texts!()
   let opens = g.opens.len()
@@ -422,9 +431,31 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     for i in n..g.fs[g.top].locals.len():
       if g.fs[g.top].locals[i].gives:
         return fail("E105", b[b.len() - 1].pos, "`" + g.ts.show(v.t) + "` cannot leave a block that binds a handler")
+  stays(g, v, first, b[b.len() - 1].pos)?
   let out = g.close!(from, v)
   emit.cut(&g.fs[g.top].locals, n)
   out
+
+# Checks that nothing a struct holds ends here. Origins from `first` on belong to the code that ends.
+fn stays(g: Gen, v: V, first: Int, pos: Pos) -> () | Error:
+  return if not g.ts.holds(v.t) or g.ts.is_cap(v.t)
+  let unseen = fail("E105", pos, "it cannot be seen here where the capabilities in `" + g.ts.show(v.t) + "` come from")
+  let from = g.origin.get(v.r) else:
+    return unseen
+  for os in from:
+    for o in os:
+      let x = g.origins[o]
+      return unseen if x.kind == emit.FROM_PARAM and x.at < 0
+      return fail("E105", pos, "this `" + g.ts.show(v.t) + "` holds `{x.name}`, which ends here") if x.kind != emit.FROM_PARAM and o >= first
+  ()
+# A variable lasts longer than its statement, so it cannot hold a value that is freed there.
+fn lasts(g: Gen, v: V, pos: Pos) -> () | Error:
+  if g.ts.holds(v.t) and g.origin.has(v.r):
+    for from in g.origin[v.r]:
+      for o in from:
+        if g.origins[o].brief:
+          return fail("E105", pos, "this keeps a `" + g.origins[o].name + "` that ends with the statement; put that into a `let` first")
+  ()
 
 fn stmts(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   var last = Map<Str, emit.Last>()
@@ -486,6 +517,7 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
 fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
   let t = g.fs[g.top].ret
   let c = g.conv!(p, v, t, pos)?
+  stays(g, c, g.fs[g.top].first, pos)?
   var x = outlive(&g, c, pos, "the function returns")?
   # Returning a whole variable moves it.
   if x.shared != OWN and not x.whole:
@@ -574,8 +606,17 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
         let made = new_scope(&g, p)
         v = g.conv!(p, made, t, x.value.pos)?
       else:
-        let given = expr_ty(&g, p, x.value, t)?
-        v = g.close!(from, given)
+        var given = expr(&g, p, x.value, t)?
+        if g.ts.kind(given.t) == STRUCT:
+          # The struct lasts as long as the binding.
+          lasts(g, given, x.value.pos)?
+          declare(&g, Name(s: "with", mark: -1, pos: x.name.pos), given, from, false)
+          let l = g.fs[g.top].locals[g.fs[g.top].locals.len() - 1]
+          given = g.lent(l.t, l.addr, l.reg, FIXED, l.life, false)
+          v = implemented(&g, p, given, t, x.value.pos)?
+        else:
+          given = g.conv!(p, given, t, x.value.pos)?
+          v = g.close!(from, given)
       bind_value(&g, x.name, v)
       give_out(&g, x.name)
       unit()
@@ -589,7 +630,8 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     None -> if l.other.is_empty() then untyped(&g, p, l.value)? else with_else(&g, p, l, ANY)?
   return never() if v.t == NEVER
   return fail("E105", l.value.pos, "an arena cannot be stored") if v.t == ARENA
-  if l.changes and g.ts.scoped(v.t):
+  lasts(g, v, l.value.pos)?
+  if l.changes and (g.ts.scoped(v.t) or g.ts.holds(v.t)):
     return fail("E105", l.value.pos, "`" + g.ts.show(v.t) + "` cannot be stored in a `var`")
   if l.changes:
     v = own_of(&g, v, l.value)
@@ -831,7 +873,84 @@ fn unsettled(g: Gen, t: Int, pos: Pos) -> Error:
   fail("E113", pos, "nothing before this says what `" + g.ts.show(t) + "` holds; give the variable a type")
 fn expr_ty(g: inout Gen, p: Prog, e: Expr, t: Int) -> V | Error:
   let v = expr(&g, p, e, t)?
+  if g.ts.kind(t) == CAP and g.ts.kind(v.t) == STRUCT:
+    let n = walk.root(e)
+    if n is Name:
+      let level = g.top
+      lend(&g, level, n.s, n.mark, emit.READS)
+    return implemented(&g, p, v, t, e.pos)
   g.conv!(p, v, t, e.pos)
+
+# A struct as the capability `t` that it implements: a list of functions that get the struct's address
+fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
+  let ops = cap_ops(&g, p, t)?
+  let syms = impl_of(&g, p, v.t, t, ops, pos)?
+  let rec = g.slot!(8 + 8 * ops.len())
+  g.store_int!(v.r, rec)
+  let uses = g.sources!(v.t, v.r)
+  for k in 0..ops.len():
+    let code = thunk(&g, syms[k], ops[k])
+    g.store_int!(code, g.add!(rec, 8 + 8 * k))
+    if g.ts.holds(v.t):
+      if reader.any(ops[k].params, x => g.ts.holds(x.t)):
+        g.valued.set!(syms[k], pos)
+      else:
+        if not g.passed.has(syms[k]):
+          g.passed.set!(syms[k], [])
+        g.passed[syms[k]].push!(emit.Passed(caps: [uses], pos: pos))
+  let brief = v.shared == OWN and v.life > 0
+  let o = g.new_origin!(emit.Origin(kind: emit.FROM_HANDLER, scope: false, name: g.ts.show(v.t), uses: uses, brief: brief))
+  g.origin.set!(rec, [[o]])
+  g.val(t, rec, v.reg)
+# The functions of the struct `s` that implement `t`, after a check that they fit
+fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos) -> [Str] | Error:
+  let i = g.ts.all[s]
+  let env = g.ts.env_of(p, s)
+  for x in p.structs[i.decl].impls:
+    let c = g.ts.resolve!(p, ast.Ty(kind: ast.CapOf(path: x.of)), env)?
+    if g.ts.same(c, t):
+      for n in x.names:
+        if not reader.any(ops, o => o.name == n.s):
+          return fail("E105", n.pos, "`" + g.ts.show(t) + "` has no function `" + n.s + "`")
+      var out = []
+      for o in ops:
+        return fail("E105", x.of.pos, "this needs a `fn " + o.name + "`") if not reader.any(x.names, n => n.s == o.name)
+        let f = g.struct_fn(p, s, o.name).expect("a function of the struct")
+        let fun = p.funs[f.fun]
+        let ps = param_types(&g, p, fun, env)?
+        if ps.is_empty() or fun.params[0].name.s != "self" or ps[0].mode != ast.LET or not fun.generics.is_empty():
+          return fail("E100", fun.name.pos, "a function that implements a capability takes `self` first, and has no type parameters")
+        let ret = ret_type(&g, p, fun, env)?
+        let have = fn_type(&g, ps[1..ps.len()], ret)
+        let want = fn_type(&g, o.params, o.ret)
+        return fail("E100", fun.name.pos, "`" + o.name + "` must have the type `" + g.ts.show(want) + "` after `self`") if not g.ts.same(have, want)
+        out.push!(g.instance!(p, f))
+      return out
+  fail("E100", pos, "`" + g.ts.show(s) + "` does not implement `" + g.ts.show(t) + "`")
+# A function with the shape of a handler's that calls the function `sym` of a struct
+fn thunk(g: inout Gen, sym: Str, o: Op) -> Str:
+  let key = "impl " + sym
+  return g.helpers[key] if g.helpers.has(key)
+  let name = "$impl" + str(g.id!())
+  g.helpers.set!(key, name)
+  var sig = ["l %env"]
+  var args = []
+  if g.ts.agg(o.ret):
+    sig.push!("l %ret")
+    args.push!("l %ret")
+  args.push!("l %env")
+  for i in 0..o.params.len():
+    let x = o.params[i]
+    if x.t != UNIT:
+      let c = if x.mode == ast.INOUT then "l" else emit.class_of(x.t)
+      sig.push!("{c} %a{i}")
+      args.push!("{c} %a{i}")
+  let call = "call {sym}(" + args.join(", ") + ")"
+  let plain = g.ts.agg(o.ret) or o.ret == UNIT or o.ret == NEVER
+  let c = if plain then "" else emit.class_of(o.ret) + " "
+  let body = if plain then "\t{call}\n\tret\n" else "\t%r ={c}{call}\n\tret %r\n"
+  g.out += "function {c}{name}(" + sig.join(", ") + ") {{\n@start\n{body}}}\n"
+  name
 
 fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   match e.kind:
@@ -1514,6 +1633,8 @@ fn comptime_value(g: inout Gen, p: Prog, c: ast.Comptime, want: Int, pos: Pos) -
 fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
   return fail("E100", pos, "`fields_of` needs a struct, not `" + g.ts.show(t) + "`") if g.ts.kind(t) != STRUCT
   let fs = g.ts.all[t].fields
+  for k in 0..fs.len():
+    in_reach(g, t, k, pos)?
   var b = []
   emit.put_int(&b, fs.len(), 8)
   for x in fs:
@@ -1736,6 +1857,7 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
     return out
   let q = g.add!(v.r, 8)
   let r = g.load!(kept, q)
+  g.inherit!(kept, r, v.t, v.r)
   let out = g.lent(kept, r, v.reg, v.shared, v.life, v.whole)
   if v.shared == OWN and v.life > 0:
     # From here on, the temporary is the payload.
@@ -1760,6 +1882,7 @@ fn has_tag(g: inout Gen, tag: Str, ts: [Int]) -> Str:
 # The value in a union, for the member `t`
 fn payload(g: inout Gen, v: V, t: Int) -> V:
   let r = g.load!(t, g.add!(v.r, 8))
+  g.inherit!(t, r, v.t, v.r)
   g.lent(t, r, v.reg, v.shared, v.life, v.whole)
 
 fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Error:
@@ -1784,6 +1907,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
   for i in 0..m.arms.len():
     let a = m.arms[i]
     let mark = g.fs[g.top].locals.len()
+    let first = g.origins.len()
     var of = v
     if a.role == ast.LEAVES and v.reg >= 2:
       # As with `?`, an error can leave the block of its arena.
@@ -1809,6 +1933,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       let y = expr(&g, p, a.body, w)?
       r = g.as_want!(p, y, w, a.body.pos)?
     emit.cut(&g.fs[g.top].locals, mark)
+    stays(g, r, first, a.body.pos)?
     if owned:
       r = g.close!(last, r)
     end_branch(&g, &x, r, w, nexts[i])
@@ -1945,6 +2070,7 @@ fn pattern(g: inout Gen, p: Prog, x: ast.Pat, of: Int, ms: [Int], pos: Pos) -> T
       for f in a.fields:
         let k = g.ts.field(out.t, f.name.s)
         return fail("E101", f.name.pos, "`" + g.ts.show(out.t) + "` has no field `" + f.name.s + "`") if k < 0
+        in_reach(g, out.t, k, f.name.pos)?
         for o in out.fields:
           return fail("E118", f.name.pos, "this field is listed twice") if o.at == k
         var inner = []
@@ -2069,6 +2195,7 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
         let part = g.ts.all[t].fields[at].ty
         let off = g.ts.all[t].fields[at].off
         let r = g.load!(part, g.add!(base, off))
+        g.inherit!(part, r, t, base)
         let y = g.lent(part, r, whole.reg, max(whole.shared, FIXED), whole.life, false)
         if x.fields[i].inner.is_empty():
           bind_value(&g, a.fields[i].name, y)
@@ -2135,7 +2262,7 @@ fn param_types(g: inout Gen, p: Prog, f: ast.Fun, env: Env) -> [Param] | Error:
       ty: ast.Ty -> g.ts.ty_in!(p, ty, env, x.name.pos)?
       None -> env.own
     return fail("E101", x.name.pos, "`self` only works in a method") if t < 0
-    if x.mode == ast.INOUT and g.ts.scoped(t):
+    if x.mode == ast.INOUT and (g.ts.scoped(t) or g.ts.holds(t)):
       return fail("E105", x.name.pos, "`" + g.ts.show(t) + "` cannot be `inout`, because nothing can replace it")
     out.push!(Param(name: x.name, mode: max(x.mode, ast.LET), t: t))
   out
@@ -2178,6 +2305,9 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
             from.push!([param_origin(&g, frame, at, c)])
             at += 1
           g.origin.set!(r, from)
+        else if g.ts.holds(x.t):
+          g.origin.set!(r, [[param_origin(&g, frame, at, x.t)]])
+          at += 1
         if not g.ts.agg(x.t):
           l.addr = g.spill!(x.t, r)
         l.id = g.id!()
@@ -2307,8 +2437,8 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   if task:
     var uses = []
     for c in fx.captures:
-      if g.ts.is_cap(c.from.t):
-        uses.push!(emit.TaskUse(name: c.from.name, from: g.origin[c.from.addr]))
+      if g.ts.holds(c.from.t):
+        uses.push!(emit.TaskUse(name: c.from.name, from: g.origin_of!(c.from.t, c.from.addr)))
     g.task_uses = uses
   return g.lent(t, s, reg, FIXED, 0, false) if borrows
   let v = g.val(t, s, reg)
@@ -2390,8 +2520,8 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     g.store_int!(c.from.addr, g.add!(env, c.off))
     if changing == "" and (c.local.mutable or c.local.t == ARENA):
       changing = c.local.name
-    if g.ts.is_cap(c.local.t):
-      for from in g.origin[c.from.addr]:
+    if g.ts.holds(c.local.t):
+      for from in g.origin_of!(c.from.t, c.from.addr):
         for o in from:
           uses.push!(o)
   g.store_int!(env, rec)
@@ -2742,6 +2872,9 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     if g.ts.is_cap(want[i].t):
       for o in g.origin_of!(want[i].t, vs[i].r):
         caps.push!(o)
+    else if g.ts.holds(want[i].t):
+      let all = g.sources!(want[i].t, vs[i].r)
+      caps.push!(all)
     out.push!(emit.Pass(t: if want[i].mode == ast.INOUT then ARENA else vs[i].t, r: vs[i].r))
   if not caps.is_empty():
     if not g.passed.has(sym):
@@ -2943,7 +3076,7 @@ fn reaches(g: inout Gen, e: Expr) -> Bool:
   return true if walk.calls(e)
   for u in walk.of(e):
     let l = local_of(&g, u.name)
-    return true if l is Local and l.found() and g.ts.is_cap(l.t)
+    return true if l is Local and l.found() and g.ts.holds(l.t)
   false
 fn handler_changes(g: inout Gen, n: Name) -> Bool | Error:
   let l = local_of(&g, n)?
@@ -3227,11 +3360,22 @@ const NO_EXPR = Expr(pos: Pos(), kind: ())
 fn type_name(g: inout Gen, p: Prog, b: Expr) -> Int | Error:
   match b.kind:
     n: Name -> named_type(&g, p, n, [])
+    m: ast.Member -> named_type(&g, p, through(&g, p, m)?, [])
     i: ast.Inst:
       match i.of[0].kind:
         n: Name -> named_type(&g, p, n, i.types)
+        m: ast.Member -> named_type(&g, p, through(&g, p, m)?, i.types)
         _ -> -1
     _ -> -1
+# The type `module.Name` as one name, or `None`, which is never a type with functions
+fn through(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
+  let n = m.of[0].kind
+  if n is Name and module_of(&g, p, m.of[0])? >= 0:
+    let whole = n.s + "." + m.name
+    let d = p.find(g.fs[g.top].env.module, whole, n.mark)
+    if d is prog.Found and (d.decl.kind == prog.STRUCT or d.decl.kind == prog.ALIAS):
+      return Name(s: whole, mark: n.mark, pos: n.pos)
+  Name(s: "None", mark: 0, pos: Pos())
 fn named_type(g: inout Gen, p: Prog, n: Name, args: [ast.Ty]) -> Int | Error:
   return -1 if is_local(&g, n)? or n.s == "None"
   let d = p.find(g.fs[g.top].env.module, n.s, n.mark)
@@ -3399,6 +3543,12 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
   let code = g.cell!(rec, 8 + 8 * k)
   let old = arena_on(&g, mem)
   let r = g.emit_call!(code, env, xs, ret)
+  if g.ts.holds(ret):
+    # It may also hold what the capability itself uses.
+    var all = g.sources!(ret, r)
+    for o in g.sources!(t, rec):
+      all.push!(o)
+    g.origin.set!(r, [all])
   arena_off(&g, old)
   after_call(&g, r, ret, mem)
 
@@ -3635,6 +3785,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
     while k < s.fields.len() and s.fields[k].name.s != l:
       k += 1
     return fail("E101", where, "`{name}` has no field `{l}`") if k == s.fields.len()
+    return fail("E128", where, "`{l}` is private in `{name}`") if s.fields[k].private and m != g.fs[g.top].env.module
     var count = 0
     for a in args:
       if a.label == l:
@@ -3661,6 +3812,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
   g.ts.finish!(p)
   let slot = g.slot_for!(t)
   var reg = 0
+  var held = []
   for k in 0..s.fields.len():
     let x = g.ts.all[t].fields[k]
     var i = 0
@@ -3672,13 +3824,18 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
       v = own_of(&g, c, args[i].value)
     else:
       let d = s.fields[k].default else:
+        return fail("E128", pos, "`{x.name}` is private in `{name}`, so only its module can make one") if x.private and m != g.fs[g.top].env.module
         return fail("E118", pos, "missing field `" + x.name + "`")
       v = constant(&g, p, m, None, d, x.ty, "field {name}.{x.name}")?
     v = g.conv!(p, v, x.ty, pos)?
     v = g.own!(v)
     g.take!(v)
     reg = max(reg, v.reg)
+    for o in g.sources!(x.ty, v.r):
+      held.push!(o)
     g.store!(x.ty, v.r, g.add!(slot, x.off))
+  if g.ts.holds(t):
+    g.origin.set!(slot, [held])
   let v = g.val(t, slot, reg)
   g.temp!(v)
 
@@ -4537,6 +4694,14 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
         let pos = if not s.fields.is_empty() then s.fields[0].name.pos else Pos()
         g.ts.check!(p, t, pos)?
         g.ts.finish!(p)
+        let env = g.ts.env_of(p, t)
+        for x in s.impls:
+          let c = g.ts.ty_in!(p, ast.Ty(kind: ast.CapOf(path: x.of)), env, x.of.pos)?
+          return fail("E105", x.of.pos, "a struct implements one capability at a time, and `" + g.ts.show(c) + "` is a bundle") if g.ts.kind(c) != CAP
+          let ops = cap_ops(&g, p, c)?
+          let root = g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id) + "_" + ops[0].name).has_value()
+          return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or g.is_id(c, "::Ffi")
+          impl_of(&g, p, t, c, ops, pos)?
         for f in s.funs.keys().sort():
           if p.funs[s.funs[f]].generics.is_empty():
             g.instance!(p, emit.FnRef(module: m, own: t, fun: s.funs[f]))
