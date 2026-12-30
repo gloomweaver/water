@@ -1,0 +1,130 @@
+# What is true for all moments, dates and zones: `water test`
+import std.random
+import std.time
+
+const EPOCH = time.Date(year: 1970, month: 1, day: 1)
+
+# Any day of the calendar, and any time of it
+fn day(n: Int) -> time.Date:
+  EPOCH.add_days(time.floor_mod(n, 3_652_425) - 719_528)
+fn clock(date: time.Date, n: Int) -> time.DateTime:
+  let s = time.floor_mod(n, 86_400)
+  time.DateTime(date: date, hour: s / 3600, minute: s / 60 % 60, second: s % 60, ns: time.floor_mod(n, 1_000_000_000))
+# Random numbers are often small, which are all in the first seconds of 1970.
+fn moment(n: Int, small: Bool) -> time.Moment:
+  time.Moment(ns: if small then n else n *% 6_364_136_223_846_793_005)
+fn zone(n: Int) -> time.Zone:
+  let all = ["UTC0", "CET-1CEST,M3.5.0,M10.5.0/3", "<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", "AAA5BBB2,J60/0,300/26", "XXX3EST4,0/0,J365/23"]
+  time.rule_zone(all[time.floor_mod(n, all.len())]).expect("a rule")
+
+test "the next day is the next day" (n: Int):
+  let a = day(n)
+  assert a.is_valid()
+  assert time.civil(a.number()) == a
+  if a != time.Date(year: 9999, month: 12, day: 31):
+    let b = a.add_days(1)
+    assert a.before(b) and b.after(a) and a.days_until(b) == 1
+    assert b.weekday() == a.weekday() % 7 + 1
+    assert b.day_of_year() == a.day_of_year() + 1 or b.day == 1 and b.month == 1 and b.year == a.year + 1
+
+test "months keep the day if they can" (n: Int, by: Int):
+  let a = day(n)
+  let by = by % 1200
+  if a.year > 100 and a.year < 9899:
+    let b = a.add_months(by)
+    assert(b.year - a.year) * 12 + b.month - a.month == by
+    assert b.day == min(a.day, time.days_in(b.year, b.month))
+
+test "a moment survives being written" (n: Int, small: Bool, z: Int):
+  let m = moment(n, small)
+  assert time.parse_rfc3339(m.rfc3339())? == m
+  assert time.parse(m.format("[ns]/[second]/[minute]/[am][hour 12]/[day plain] [month name] [year] [offset plain] [weekday]", zone(z)), "[ns]/[second]/[minute]/[am][hour 12]/[day plain] [month name] [year] [offset plain] [weekday]")? == m
+  assert time.parse_http(m.http())?.unix() == m.unix()
+
+test "a date with a time survives being written" (n: Int, s: Int):
+  let t = clock(day(n), s)
+  let f = "[year][month][day][hour][minute][second][fraction]"
+  assert time.parse_datetime(t.format(f), f)? == t
+
+test "a span survives being written" (n: Int, small: Bool):
+  let span = moment(n, small).ns
+  assert time.parse_span(time.show_span(span))? == span
+
+test "a zone finds the moment of what it shows" (n: Int, small: Bool, z: Int):
+  let zone = zone(z)
+  # Not at the ends, where the other moment may not exist
+  let m = time.Moment(ns: moment(n, small).ns / 2)
+  let all = zone.moments(zone.local(m))?
+  assert all.contains(m)
+  assert all[0] == zone.moment(zone.local(m))?
+  assert all.len() == 1 or all.len() == 2 and all[0].before(all[1])
+
+test "what is not there is shown later" (year: Int, minute: Int):
+  let berlin = zone(1)
+  let from = time.Date(year: 1970 + time.floor_mod(year, 290), month: 3, day: 31)
+  let sunday = from.add_days(-(from.weekday() % 7))
+  let minute = time.floor_mod(minute, 60)
+  let t = time.DateTime(date: sunday, hour: 2, minute: minute)
+  assert berlin.moments(t)?.is_empty()
+  assert berlin.local(berlin.moment(t)?) == time.DateTime(date: sunday, hour: 3, minute: minute)
+
+test "no text stops the program" (text: Str, n: Int):
+  let good = ["2026-12-30T18:42:54.5+04:00", "Wed, 30 Dec 2026 14:42:54 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "1h 2.5m 3s", "CET-1CEST,M3.5.0,M10.5.0/3"]
+  var r = random.Rng(state: U64.wrap(n))
+  for whole in good:
+    let i = r.below!(whole.len())
+    for t in [text, whole[0..i] + text, whole[0..i] + text + whole[min(i + text.len(), whole.len())..whole.len()]]:
+      let _ = time.parse_rfc3339(t)
+      let _ = time.parse_http(t)
+      let _ = time.parse_span(t)
+      let _ = time.parse_date(t, "[weekday], [day] [month short] [year]")
+      match time.rule_zone(t):
+        z: time.Zone:
+          let _ = z.moments(clock(day(n), n))
+          ()
+        time.TimeError -> ()
+
+fn put(out: inout [U8], n: Int, size: Int):
+  for i in 0..size:
+    out.push!(U8.wrap(n >> (size - 1 - i) * 8))
+# The file of a zone with two changes, as the system has them
+fn file() -> [U8]:
+  var out = []
+  for size in [4, 8]:
+    put(&out, 0x545a696632, 5)  # TZif2
+    put(&out, 0, 8)
+    put(&out, 0, 7)
+    for n in [0, 0, 0, 2, 2, 8]:
+      put(&out, n, 4)
+    put(&out, 1_000_000_000, size)
+    put(&out, 1_100_000_000, size)
+    put(&out, 1, 1)
+    put(&out, 0, 1)
+    for n in [3600, 7200]:
+      put(&out, n, 4)
+      put(&out, n / 7200, 1)
+      put(&out, n / 7200 * 4, 1)
+    let names = "CET\0CES\0"
+    for i in 0..names.len():
+      out.push!(names[i])
+  let rule = "\nCET-1CES,M3.5.0,M10.5.0/3\n"
+  for i in 0..rule.len():
+    out.push!(rule[i])
+  out
+
+test "the file of a zone":
+  let z = time.read_zone("Test", file().text())?
+  let seconds = [999_999_999, 1_000_000_000, 1_099_999_999, 1_100_000_000, 1_782_864_000]
+  assert seconds.map(s => z.period(s).offset.name) == ["CET", "CES", "CES", "CET", "CES"]
+
+test "no damaged file stops the program" (n: Int, times: U8):
+  var data = file()
+  var r = random.Rng(state: U64.wrap(n))
+  for _ in 0..Int(times) % 5 + 1:
+    let i = r.below!(data.len())
+    data[i] = [U8(0), U8(1), U8(127), U8(128), U8(255), U8.wrap(r.next!())][r.below!(6)]
+  match time.read_zone("Test", data.text()):
+    z: time.Zone:
+      for m in [time.Moment(ns: n), moment(n, false), time.Moment(ns: 1_100_000_000_000_000_000)]:
+        let _ = z.moments(z.local(m))
+    time.TimeError -> ()

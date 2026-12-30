@@ -1,0 +1,130 @@
+# `std.time`: moments, dates, spans, formats and zones
+import std.test
+import std.time
+
+fn show(r: time.Moment | time.TimeError) -> Str:
+  match r:
+    m: time.Moment -> m.rfc3339()
+    e: time.TimeError -> "error: " + e.msg
+fn at(text: Str) -> time.Moment:
+  time.parse_rfc3339(text).expect("a moment")
+fn day(text: Str) -> time.Date:
+  time.parse_date(text, "[year]-[month]-[day]").expect("a date")
+fn wall(text: Str) -> time.DateTime:
+  time.parse_datetime(text, "[year]-[month]-[day] [hour]:[minute]").expect("a time")
+
+fn moments(io: cap Stdio):
+  io.print("-- moments")
+  let most = 9_223_372_036_854_775_807
+  for ns in [0, -1, 1_798_641_774_250_000_000, most, -most - 1]:
+    let m = time.Moment(ns: ns)
+    io.print("{m.rfc3339()} {m.unix()} {m.unix_ms()} {time.parse_rfc3339(m.rfc3339()) == m}")
+  for text in ["2026-12-30T18:42:54+04:00", "2026-12-30 14:42:54z", "1969-12-31t23:59:59.999Z", "2026-12-31T19:29:60.5-04:30", "2024-02-29T00:00:00-00:00", "2026-01-01T00:00:00.12345678999Z"]:
+    io.print("{text} is {show(time.parse_rfc3339(text))}")
+  for text in ["", "2026-12-30", "2026-12-30T14:42:54", "2026-02-29T00:00:00Z", "2026-12-30T24:00:00Z", "2026-12-30T12:00:60Z", "2026-12-30T14:42:54.Z", "2026-12-30T14:42:54Z ", "2026-12-30T14:42:54+4:00", "9999-12-31T23:59:59Z", "1677-09-21T00:12:43.145224191Z"]:
+    io.print("{text} is {show(time.parse_rfc3339(text))}")
+  io.print(show(time.from_unix(-1)) + " " + show(time.from_unix_ms(-1)) + " " + show(time.from_unix(most)))
+  for text in ["Sun, 06 Nov 1994 08:49:37 GMT", "Sunday, 06-Nov-94 08:49:37 GMT", "Sun Nov  6 08:49:37 1994", "Mon, 06 Nov 1994 08:49:37 GMT", "Sun, 06 Nov 1994 08:49:37", "Sun, 6 Nov 1994 08:49:37 GMT", "", "0"]:
+    io.print("{text} is {show(time.parse_http(text))}")
+  let a = at("2026-12-30T14:42:54Z")
+  io.print("{a.http()} {a.add(-25 * time.HOUR).http()}")
+  io.print("{time.show_span(a.since(at("2026-12-30T12:00:00Z")))} {a.before(a.add(1))} {a.after(a)}")
+
+fn dates(io: cap Stdio):
+  io.print("-- dates")
+  let first = day("2024-01-31")
+  io.print("{first.add_months(1)} {first.add_months(-11)} {first.add_months(13)} {day("2024-02-29").add_years(1)} {first.add_days(30)}")
+  for text in ["2024-12-30", "2021-01-03", "2020-12-31", "2000-02-29", "0000-01-01", "9999-12-31"]:
+    let d = day(text)
+    io.print("{text} {d.format("[weekday]")} {d.weekday() == time.SUNDAY} {d.day_of_year()} {d.week()} {time.days_in(d.year, d.month)}")
+  io.print("{day("2000-02-29").days_until(day("2026-12-30"))} {first.before(day("2024-02-01"))} {first.after(first)}")
+  io.print("{time.date(2026, 2, 29)} {time.date(-1, 13, 0)} {time.date(2100, 2, 28)}")
+
+fn formats(io: cap Stdio) -> () | time.TimeError:
+  io.print("-- formats")
+  let m = at("2026-03-09T21:05:02.0305Z")
+  let there = time.fixed(-12_600)
+  for f in ["[year]/[month]/[day] [year 2]", "[day plain].[month plain].", "[weekday], [day] [month name]; [weekday short] [month short]", "[hour]:[minute]:[second][fraction] [hour plain]", "[hour 12]:[minute] [am]", "[ms] [us] [ns]", "[offset] [offset plain] [zone]", "[[year] ] é", time.RFC3339, ""]:
+    io.print("{f} | {m.format(f, time.UTC)} | {m.format(f, there)}")
+  for h in ["00", "11", "12", "23"]:
+    let text = wall("2026-03-09 {h}:30").format("[year]-[month]-[day] [hour 12]:[minute] [am]")
+    io.print("{text} {time.parse_datetime(text, "[year]-[month]-[day] [hour 12]:[minute] [am]")?.hour}")
+  io.print("{time.parse("9 march 2026, 7:05 +0330", "[day plain] [month name] [year], [hour plain]:[minute] [offset plain]")?.rfc3339()}")
+  io.print("{time.parse_date("05/70", "[month]/[year 2]")?} {time.parse_date("05/69", "[month]/[year 2]")?}")
+  for text in ["Mon 2026-03-09", "Tue 2026-03-09", "Mon 2026-3-09", "Mon 2026-03-09x", "Mon 2026-13-09", "Mo", "Mon 2026-02-30"]:
+    let d = time.parse_date(text, "[weekday short] [year]-[month]-[day]") else(e):
+      io.print(e.msg)
+      continue
+    io.print("{d}")
+  io.print("{time.parse_datetime("2026-03-09 13:00 PM", "[year]-[month]-[day] [hour 12]:[minute] [am]")}")
+  io.print("{time.parse_datetime("2026 2027", "[year] [year]")}")
+
+fn spans(io: cap Stdio):
+  io.print("-- spans")
+  for n in [0, 1, 999, 1000, 1500, 250.ms, 1_000_001, 1.s, 90.s, 3 * time.HOUR + 1, 25 * time.HOUR + 3500.ms, -2 * time.MINUTE, -9_223_372_036_854_775_807 - 1]:
+    let text = time.show_span(n)
+    io.print("{n} {text} {time.parse_span(text) == n}")
+  for text in ["1.5h", "1h30m", "0s", "0.25ms", "-1h 0.5s", "0.0000000010s", "", "-", "5", "h", "1m 1h", "1m 1m", "1d", "1h ", " 1h", "1.h", "+1s", "0.5ns", "2562048h", "9223372036854775808ns", "99999999999999999999s"]:
+    match time.parse_span(text):
+      n: Int -> io.print("{text} {n}")
+      e: time.TimeError -> io.print(e.msg)
+
+fn zones(io: cap Stdio, fs: cap Fs.limit(read: "/usr/share/zoneinfo/**")) -> () | time.TimeError | FsError:
+  io.print("-- zones")
+  let berlin = time.zone("Europe/Berlin")?
+  let rule = time.rule_zone("CET-1CEST,M3.5.0,M10.5.0/3")?
+  for z in [berlin, rule]:
+    io.print("{z} {z.offset(at("2026-07-01T00:00:00Z"))} {z.offset(at("2100-12-01T00:00:00Z"))}")
+    for text in ["2026-03-29 01:59", "2026-03-29 02:30", "2026-03-29 03:00", "2026-10-25 01:59", "2026-10-25 02:30", "2026-10-25 03:00", "2200-07-01 12:00"]:
+      let t = wall(text)
+      let all = z.moments(t)?.map(m => m.format(time.RFC3339, z))
+      io.print("{text} is {z.moment(t)?.format(time.RFC3339, z)} of {all}")
+  io.print("{berlin.offset(at("1800-01-01T00:00:00Z"))} {berlin.offset(at("1945-06-01T00:00:00Z")).name}")
+  # A day that this island never had
+  let samoa = time.zone("Pacific/Apia")?
+  let gone = wall("2011-12-30 09:00")
+  io.print("{samoa.moments(gone)?.len()} {samoa.moment(gone)?.format(time.RFC3339, samoa)} {samoa.date(at("2011-12-30T09:59:59Z"))}")
+  # The other half of the world, an offset without full hours
+  for name in ["America/Argentina/Buenos_Aires", "Australia/Lord_Howe", "Asia/Kolkata", "Etc/GMT+5", "UTC"]:
+    let z = time.zone(name)?
+    io.print("{at("2026-01-01T00:00:00Z").format("{time.RFC3339} [zone]", z)} {at("2026-07-01T00:00:00Z").format(time.RFC3339, z)}")
+  for name in ["Europe/Nowhere", "../../../etc/passwd", "/etc/passwd", "Europe//Berlin", "", "Europe/Berlin\0", "zone.tab"]:
+    let z = time.zone(name) else(e):
+      io.print(e.msg.replace("\0", "(zero)"))
+      continue
+    io.print("found {z.name}")
+  io.print("{time.UTC.moment(wall("9999-12-31 23:59"))} {time.UTC.moment(time.DateTime(date: day("2026-01-01"), hour: 24))}")
+  # Damaged data is an error and never more than that.
+  let data = fs.read("/usr/share/zoneinfo/Europe/Berlin")?
+  var good = 0
+  for n in 0..data.len():
+    if time.read_zone("cut", data[0..n]).has_value():
+      good += 1
+  io.print("{good} {time.read_zone("whole", data)?.offset(at("2026-07-01T00:00:00Z")).name} {time.read_zone("none", "")}")
+
+fn rules(io: cap Stdio):
+  io.print("-- rules")
+  let days = ["2026-01-01T00:30:00Z", "2026-02-28T12:00:00Z", "2026-07-01T00:00:00Z", "2026-12-31T23:30:00Z"]
+  for text in ["UTC0", "<+0330>-3:30", "NZST-12NZDT,M9.5.0,M4.1.0/3", "IST-1GMT0,M10.5.0,M3.5.0/1", "XXX3EST4,0/0,J365/23", "AAA0BBB,J59,J60/-1", "AAA0BBB,58,59", "<-02>2<-01>,M3.5.0/-1,M10.5.0/0"]:
+    let z = time.rule_zone(text) else(e):
+      io.print(e.msg)
+      continue
+    io.print("{text} {days.map(d => z.offset(at(d)).name).join(" ")}")
+  for text in ["", "CET", "C1", "CET-1CEST", "CET-1CEST,M3.5.0", "CET-1CEST,M13.5.0,M10.5.0", "CET-1CEST,M3.6.0,M10.5.0", "CET-1CEST,M3.5.7,M10.5.0", "CET-1CEST,J0,J5", "CET-1CEST,1,366", "CET-1x", "CET-99", "<CET-1", "CET-1CEST,1/200,2"]:
+    io.print("{time.rule_zone(text).has_value()}")
+
+fn clocks(io: cap Stdio):
+  io.print("-- clocks")
+  let clock = test.FakeClock.new(1_798_641_774.s)
+  let watch = time.start(clock)
+  clock.advance(1500.ms)
+  io.print("{time.now(clock).rfc3339()} {time.show_span(watch.elapsed(clock))}")
+
+fn main(io: cap Stdio, fs: cap Fs.limit(read: "/usr/share/zoneinfo/**")) -> () | time.TimeError | FsError:
+  moments()
+  dates()
+  formats()?
+  spans()
+  zones()?
+  rules()
+  clocks()

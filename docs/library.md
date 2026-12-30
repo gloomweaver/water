@@ -84,7 +84,7 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
 * **`cap Stdio`:** `print(text)` and `eprint(text)` add a line end, `write(data)` does not. `read_line()` is `None` at the end, and `read(max)` reads
   bytes. `stream(1)` tells whether the output is a terminal, a file or a pipe; 0 is the input, and 2 the errors.
 * **`cap Env`:** `args()`, `get(name)`, `program()`, `platform()`, and `cores()`, how many tasks can run at the same moment. In a container with a CPU limit, that is the limit.
-* **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(ns)`. All are nanoseconds, so `clock.sleep(50.ms)` works.
+* **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(ns)`. All are nanoseconds, so `clock.sleep(50.ms)` works. `std.time` turns them into dates.
 * **`cap Proc`:** `run(command)`, and `capture(command, input)` for the output. `start`, `send`, `receive` and `stop` are for a program that runs next to
   this one. A command is a list such as `["git", "status"]`, and there is no shell in between. `exit(code)` ends this program.
 * **`cap Net`:** TCP with `connect`, `listen`, `accept`, `read`, `write` and `close`, and UDP with `open_udp`, `send_to`, `receive` and `close_udp`. `connect_tls` is
@@ -117,6 +117,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
 | `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
+| `std.time` | moments, dates, spans and time zones, and texts of them, see [below](#dates-and-times-stdtime) |
 | `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords |
 | `std.mem` | `Pool<T>`, for values that refer to each other by keys |
 | `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv`, `FakeStdio` and `FakeLog`, for tests |
@@ -375,3 +376,73 @@ request is an `App` around an `App`, as `web.Logged` is.
 * `net.stop(l)` ends `serve` after the answers that are being made. Nothing calls it when the system stops the program.
 * **A panic in a handler ends the whole server**, such as an index out of range or a number that does not fit. Check what comes from outside.
 * There is no TLS and nothing against forged requests except the `SameSite` of cookies. Uploads of files (`multipart/form-data`) are not taken apart.
+## Dates and times: `std.time`
+
+| Type | Is |
+| --- | --- |
+| `Moment` | a point in time, the same everywhere. `ns` counts from 1970, as `clock.now()` does |
+| `Date` | a day in the calendar: `time.Date(year: 2026, month: 12, day: 30)` |
+| `DateTime` | what a calendar and a clock on the wall show, without saying where |
+| `Zone` | turns a `Moment` into a `DateTime` and back |
+| `Int` | a span in nanoseconds: `90.s`, `2 * time.HOUR` |
+
+```water
+import std.time
+
+fn invite(day: time.Date, zone: time.Zone) -> Str | time.TimeError:
+  let start = zone.moment(time.DateTime(date: day, hour: 18, minute: 30))?
+  start.format("[weekday], [day plain] [month name], [hour]:[minute]", zone)
+
+fn is_fresh(made: time.Moment, clock: cap Clock) -> Bool:
+  time.now().since(made) < 10 * time.MINUTE
+
+test "in the evening":
+  let berlin = time.rule_zone("CET-1CEST,M3.5.0,M10.5.0/3")?
+  assert invite(time.Date(year: 2026, month: 7, day: 3), berlin)? == "Friday, 3 July, 18:30"
+```
+
+Only reading the clock needs `cap Clock`: `time.now()` for the moment it is, and `time.start()` for measuring. `watch.elapsed()` gives the span since
+`let watch = time.start()`, by the clock that nobody can set back.
+
+**Calculating.** `moment.add(90.s)` and `a.since(b)` work with spans, and dates with days and months: `add_days`, `add_months`, `add_years`, `days_until`. One month after
+31 January is the last day of February. A day is no span, because some have 23 or 25 hours. For the same time tomorrow, use `zone.local(moment).add_days(1)`, and
+then `zone.moment(...)`. A `Date` also has `weekday()`, `week()` and `day_of_year()`.
+
+**Formats** name the parts in brackets, and `[[` stands for `[`. The same ones work for reading, with `time.parse`, `time.parse_date` and `time.parse_datetime`.
+
+| Names | For 9 March 2026, 07:05:02.25 |
+| --- | --- |
+| `[year]`, `[year 2]` | `2026`, `26` |
+| `[month]`, `[month plain]`, `[month name]`, `[month short]` | `03`, `3`, `March`, `Mar` |
+| `[day]`, `[day plain]`, `[weekday]`, `[weekday short]` | `09`, `9`, `Monday`, `Mon` |
+| `[hour]`, `[hour plain]`, `[hour 12] [am]` | `07`, `7`, `07 AM` |
+| `[minute]`, `[second]`, `[fraction]` | `05`, `02`, `.25`, and nothing at a full second |
+| `[ms]`, `[us]`, `[ns]` | `250`, `250000`, `250000000` |
+| `[offset]`, `[offset plain]`, `[zone]` | `+04:00` or `Z`, `+0400`, `CET`. `[zone]` cannot be read, because these names are not unique |
+
+* An unknown name in a format stops the program, so do not take formats from outside. A text that does not fit the format is a `TimeError`.
+* `time.parse` needs an `[offset]`, because without one a text does not say which moment it is. For such a text, use `zone.moment(time.parse_datetime(text, format)?)`.
+* `moment.rfc3339()` writes `2026-12-30T14:42:54Z`, and `time.parse_rfc3339(text)` reads it with any offset. `moment.format(time.RFC3339, zone)` writes it with the one of a zone.
+* `moment.http()` and `time.parse_http(text)` are for headers such as `Expires` and `Last-Modified`.
+* `time.show_span(n)` writes `1h 2m 3.5s`, and `time.parse_span` reads that and `90s` or `1.5h`.
+
+**Zones** by name come from the data of the system, so the signature has to say that:
+
+```water
+import std.time
+
+fn shown(at: time.Moment, name: Str, fs: cap Fs.limit(read: "/usr/share/zoneinfo/**")) -> Str | time.TimeError | FsError:
+  let zone = time.zone(name)?
+  at.format("[day].[month].[year] [hour]:[minute] [zone]", zone)
+```
+
+* `time.UTC` is there without that, and so are `time.fixed(4 * 3600)`, always 4 hours ahead, and `time.rule_zone("CET-1CEST,M3.5.0,M10.5.0/3")`, a rule for each year as in the variable `TZ`.
+* A system without the folder, such as a small container, has no zones. `time.read_zone(name, data)` takes the content of such a file, which can be a part of
+  the program with `std.embed`.
+* **When clocks change**, some times do not exist and others come twice. `zone.moment(t)` always finds one: a skipped 02:30 becomes 03:30, and of two it is
+  the first. `zone.moments(t)` gives all: none, one or two.
+* Each `time.zone` reads a file, so keep the `Zone`. Changes of the data arrive with the next one.
+
+**Limits.** Years go from 0 to 9999, and a `Moment` from 1677 to 2262, which is what an `Int` of nanoseconds has room for. Numbers and texts from outside give a `TimeError` if they do not fit:
+`time.date(y, m, d)`, `time.from_unix(seconds)` and everything that reads. Calculating beyond the limits, or with a `Date` that does not exist, stops the program, like an `Int` that does not
+fit. Leap seconds are read as the second after them. Dates before 1582 go by today's calendar, not by the one of their time. Names of months and weekdays are English.

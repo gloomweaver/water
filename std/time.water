@@ -1,0 +1,929 @@
+# SPDX-License-Identifier: MIT-0
+
+# Moments, dates, spans and time zones. Only `now`, `start` and `elapsed` need `cap Clock`, and only `zone` needs `cap Fs`.
+#
+#   Moment      a point in time, the same everywhere
+#   Date        a day in the calendar
+#   DateTime    what a calendar and a clock on the wall show, without saying where
+#   Zone        turns one into the other
+#   Int         a span in nanoseconds: `90.s`, `2 * time.HOUR`. Days and months are not spans, because not all are equally long.
+#
+#   let sent = time.parse_rfc3339("2026-12-30T18:42:54+04:00")?
+#   let berlin = time.zone("Europe/Berlin", fs)?
+#   sent.add(90.s).format("[weekday], [day] [month name] [year], [hour]:[minute]", berlin)
+#
+# Formats name their parts in brackets. `[[` stands for `[`, and everything else for itself:
+#
+#   [year]      2026        [year 2]          26, read as 1970 to 2069
+#   [month]     03          [month plain]     3       [month name]     March       [month short]     Mar
+#   [day]       09          [day plain]       9       [weekday]        Monday      [weekday short]   Mon
+#   [hour]      07          [hour plain]      7       [hour 12]        07, with [am] for AM or PM
+#   [minute]    05          [second]          02      [ms] [us] [ns]   3, 6 or 9 digits of the second's fraction
+#   [fraction]  .25, as many digits as it needs, and nothing at a full second
+#   [offset]    +04:00, or Z for UTC          [offset plain]   +0400
+#   [zone]      CET, only for writing
+#
+# A format with another name, or with one that the value does not have, such as `[hour]` for a `Date`, stops the program.
+#
+# Dates go by today's calendar, also for the time before there was one. Years go from 0 to 9999, and a `Moment` from 1677 to 2262. A result
+# outside stops the program, as with other integers. What comes from outside is checked, and gives a `TimeError`.
+
+error TimeError:
+  msg: Str
+
+const MINUTE = 60_000_000_000
+const HOUR = 3_600_000_000_000
+const SECOND = 1_000_000_000
+
+# What `weekday()` gives
+const MONDAY = 1
+const TUESDAY = 2
+const WEDNESDAY = 3
+const THURSDAY = 4
+const FRIDAY = 5
+const SATURDAY = 6
+const SUNDAY = 7
+
+# For `format`, with any zone: 2026-12-30T18:42:54.25+04:00
+const RFC3339 = "[year]-[month]-[day]T[hour]:[minute]:[second][fraction][offset]"
+
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+const WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+const DAY = 86400  # in seconds
+const LEAST = -9_223_372_036_854_775_807 - 1
+
+# Rounds down, also below 0.
+fn floor_div(a: Int, b: Int) -> Int:
+  let q = a / b
+  if a % b < 0 then q - 1 else q
+fn floor_mod(a: Int, b: Int) -> Int:
+  let r = a % b
+  if r < 0 then r + b else r
+
+# ------------------------------------------------------------- moments
+
+# `ns` counts from the start of 1970 in UTC, as `clock.now()` and the times of `FileInfo` do. Leap seconds do not count.
+struct Moment:
+  ns: Int
+
+  # Later by a span, or earlier if it is below 0
+  fn add(self, span: Int) -> Moment:
+    Moment(ns: self.ns + span)
+  # The span from `other` to this one
+  fn since(self, other: Moment) -> Int:
+    self.ns - other.ns
+  fn before(self, other: Moment) -> Bool:
+    self.ns < other.ns
+  fn after(self, other: Moment) -> Bool:
+    self.ns > other.ns
+  # Whole seconds since 1970, rounded down
+  fn unix(self) -> Int:
+    floor_div(self.ns, SECOND)
+  fn unix_ms(self) -> Int:
+    floor_div(self.ns, 1_000_000)
+  fn format(self, pattern: Str, zone: Zone) -> Str:
+    let at = zone.period(self.unix()).offset
+    write(pattern, shown(self, at.seconds), true, at)
+  # 2026-12-30T14:42:54.25Z
+  fn rfc3339(self) -> Str:
+    self.format(RFC3339, UTC)
+  # For the headers of HTTP: Wed, 30 Dec 2026 14:42:54 GMT
+  fn http(self) -> Str:
+    self.format("[weekday short], [day] [month short] [year] [hour]:[minute]:[second] GMT", UTC)
+
+# The moment it is. Somebody can set this clock back, so use `start` to measure.
+fn now(clock: cap Clock) -> Moment:
+  Moment(ns: clock.now())
+
+# Such as from a database or a token
+fn from_unix(seconds: Int) -> Moment | TimeError:
+  moment_at(seconds, 0)
+fn from_unix_ms(ms: Int) -> Moment | TimeError:
+  moment_at(floor_div(ms, 1000), floor_mod(ms, 1000) * 1_000_000)
+
+fn moment_at(seconds: Int, ns: Int) -> Moment | TimeError:
+  # The first second that fits only does so in part.
+  let up = Int(seconds < 0)
+  let whole = (seconds + up).mul(SECOND) else:
+    return TimeError(msg: "a moment lies between 1677 and 2262")
+  let all = whole.add(ns - up * SECOND) else:
+    return TimeError(msg: "a moment lies between 1677 and 2262")
+  Moment(ns: all)
+
+# Measures with the clock that never goes back.
+struct Stopwatch:
+  private from: Int
+
+  # The span since `start`
+  fn elapsed(self, clock: cap Clock.limit(monotonic_only: true)) -> Int:
+    clock.monotonic() - self.from
+fn start(clock: cap Clock.limit(monotonic_only: true)) -> Stopwatch:
+  Stopwatch(from: clock.monotonic())
+
+# ------------------------------------------------------------- dates
+
+# `time.date(y, m, d)` checks numbers from outside. Using a day that does not exist stops the program.
+struct Date:
+  year: Int
+  month: Int
+  day: Int
+
+  fn is_valid(self) -> Bool:
+    self.year >= 0 and self.year <= 9999 and self.month >= 1 and self.month <= 12 and self.day >= 1 and self.day <= days_in(self.year, self.month)
+  # Days since 1970
+  fn number(self) -> Int:
+    if not self.is_valid():
+      panic("there is no day {self.year}-{digits(self.month, 2)}-{digits(self.day, 2)}")
+    day_number(self.year, self.month, self.day)
+  fn add_days(self, n: Int) -> Date:
+    day_at(self.number() + n)
+  # The same day of another month, or the last one if that month is shorter
+  fn add_months(self, n: Int) -> Date:
+    let _ = self.number()
+    let all = self.year * 12 + self.month - 1 + n
+    let year = floor_div(all, 12)
+    let month = floor_mod(all, 12) + 1
+    if year < 0 or year > 9999:
+      panic("a year is from 0 to 9999, and not {year}")
+    Date(year: year, month: month, day: min(self.day, days_in(year, month)))
+  # 29 February becomes the 28th where there is none.
+  fn add_years(self, n: Int) -> Date:
+    self.add_months(n * 12)
+  # Below 0 if `other` was earlier
+  fn days_until(self, other: Date) -> Int:
+    other.number() - self.number()
+  fn before(self, other: Date) -> Bool:
+    self.number() < other.number()
+  fn after(self, other: Date) -> Bool:
+    self.number() > other.number()
+  # From MONDAY, which is 1, to SUNDAY, which is 7
+  fn weekday(self) -> Int:
+    floor_mod(self.number() + 3, 7) + 1
+  # From 1 to 366
+  fn day_of_year(self) -> Int:
+    self.number() - day_number(self.year, 1, 1) + 1
+  # The week by ISO 8601. It starts on Monday, and belongs to the year that has its Thursday.
+  fn week(self) -> Week:
+    let thursday = self.number() + 4 - self.weekday()
+    let year = year_of(thursday)
+    Week(year: year, number: (thursday - day_number(year, 1, 1)) / 7 + 1)
+  fn format(self, pattern: Str) -> Str:
+    write(pattern, DateTime(date: self), false, None)
+
+struct Week:
+  year: Int
+  number: Int
+
+fn date(year: Int, month: Int, day: Int) -> Date | TimeError:
+  let d = Date(year: year, month: month, day: day)
+  return TimeError(msg: "there is no day {year}-{digits(month, 2)}-{digits(day, 2)}") if not d.is_valid()
+  d
+
+fn is_leap(year: Int) -> Bool:
+  year % 4 == 0 and (year % 100 != 0 or year % 400 == 0)
+fn days_in(year: Int, month: Int) -> Int:
+  match month:
+    2 -> if is_leap(year) then 29 else 28
+    4 | 6 | 9 | 11 -> 30
+    1 | 3 | 5 | 7 | 8 | 10 | 12 -> 31
+    _ -> panic("a month is from 1 to 12, and not {month}")
+
+# Days since 1970, for any year. Years are counted from March here, so that the leap day is the last one, and in rows of 400, which all have
+# the same number of days.
+fn day_number(year: Int, month: Int, day: Int) -> Int:
+  let y = if month < 3 then year - 1 else year
+  let era = floor_div(y, 400)
+  let of_era = y - era * 400
+  let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1
+  era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
+
+fn civil(number: Int) -> Date:
+  let n = number + 719_468
+  let era = floor_div(n, 146_097)
+  let of_era = n - era * 146_097
+  let y = (of_era - of_era / 1460 + of_era / 36_524 - of_era / 146_096) / 365
+  let of_year = of_era - (365 * y + y / 4 - y / 100)
+  let m = (5 * of_year + 2) / 153
+  let month = if m < 10 then m + 3 else m - 9
+  Date(year: y + era * 400 + Int(month < 3), month: month, day: of_year - (153 * m + 2) / 5 + 1)
+fn year_of(number: Int) -> Int:
+  civil(number).year
+fn day_at(number: Int) -> Date:
+  let d = civil(number)
+  if d.year < 0 or d.year > 9999:
+    panic("a year is from 0 to 9999, and not {d.year}")
+  d
+
+# ------------------------------------------------------------- dates with a time of day
+
+struct DateTime:
+  date: Date
+  hour: Int = 0
+  minute: Int = 0
+  second: Int = 0
+  ns: Int = 0
+
+  fn is_valid(self) -> Bool:
+    self.date.is_valid() and self.hour >= 0 and self.hour < 24 and self.minute >= 0 and self.minute < 60 and self.second >= 0 and self.second < 60 and self.ns >= 0 and self.ns < SECOND
+  fn before(self, other: DateTime) -> Bool:
+    wall(self) < wall(other) or wall(self) == wall(other) and self.ns < other.ns
+  fn after(self, other: DateTime) -> Bool:
+    other.before(self)
+  # The same time on another day, by the rules of `Date`
+  fn add_days(self, n: Int) -> DateTime:
+    DateTime(date: self.date.add_days(n), hour: self.hour, minute: self.minute, second: self.second, ns: self.ns)
+  fn add_months(self, n: Int) -> DateTime:
+    DateTime(date: self.date.add_months(n), hour: self.hour, minute: self.minute, second: self.second, ns: self.ns)
+  fn format(self, pattern: Str) -> Str:
+    write(pattern, self, true, None)
+
+# Seconds since the start of 1970 on the same wall
+fn wall(t: DateTime) -> Int:
+  t.date.number() * DAY + t.hour * 3600 + t.minute * 60 + t.second
+# What a clock shows that is `offset` seconds ahead of UTC
+fn shown(m: Moment, offset: Int) -> DateTime:
+  let all = m.unix() + offset
+  let s = floor_mod(all, DAY)
+  DateTime(date: civil(floor_div(all, DAY)), hour: s / 3600, minute: s / 60 % 60, second: s % 60, ns: floor_mod(m.ns, SECOND))
+
+# ------------------------------------------------------------- spans
+
+# `1h 2m 3.5s`, `250ms` or `-2m`. `parse_span` reads all of these.
+fn show_span(span: Int) -> Str:
+  return "0s" if span == 0
+  let all = if span < 0 then 0 -% U64.wrap(span) else U64(span)
+  let sign = if span < 0 then "-" else ""
+  return sign + parts(Int(all), 1_000_000, "ms") if all >= 1_000_000 and all < 1_000_000_000
+  return sign + parts(Int(all), 1000, "us") if all >= 1000 and all < 1_000_000
+  return "{sign}{all}ns" if all < 1000
+  var out = []
+  let hours = all / 3_600_000_000_000
+  let minutes = all / 60_000_000_000 % 60
+  let rest = Int(all % 60_000_000_000)
+  if hours > 0:
+    out.push!("{hours}h")
+  if minutes > 0:
+    out.push!("{minutes}m")
+  if rest > 0:
+    out.push!(parts(rest, SECOND, "s"))
+  sign + out.join(" ")
+
+fn parts(n: Int, unit: Int, name: Str) -> Str:
+  let rest = n % unit
+  return "{n / unit}{name}" if rest == 0
+  "{n / unit}.{without_zeros(digits(rest, digits(unit, 1).len() - 1))}{name}"
+
+# Reads settings such as `90s`, `1h 30m` or `1.5h`. The units are h, m, s, ms, us and ns, from large to small. A day is none.
+fn parse_span(text: Str) -> Int | TimeError:
+  let bad = TimeError(msg: "`{text}` is not a span such as `1h 30m` or `250ms`")
+  let large = TimeError(msg: "the span `{text}` is too long")
+  let minus = text.starts_with("-")
+  var i = Int(minus)
+  # Counts below 0, where there is room for one more.
+  var sum = 0
+  var last = HOUR + 1
+  while i < text.len():
+    let from = i
+    while i < text.len() and is_digit(text[i]):
+      i += 1
+    let whole = text[from..i]
+    return bad if whole == ""
+    var fraction = ""
+    if i < text.len() and text[i] == U8('.'):
+      let at = i + 1
+      i = at
+      while i < text.len() and is_digit(text[i]):
+        i += 1
+      fraction = text[at..i]
+      return bad if fraction == ""
+    let at = i
+    while i < text.len() and text[i] >= U8('a') and text[i] <= U8('z'):
+      i += 1
+    let unit = match text[at..i]:
+      "h" -> HOUR
+      "m" -> MINUTE
+      "s" -> SECOND
+      "ms" -> 1_000_000
+      "us" -> 1000
+      "ns" -> 1
+      _ -> 0
+    return bad if unit == 0 or unit >= last
+    last = unit
+    let n = whole.parse_int() else:
+      return large
+    let part = n.mul(unit) else:
+      return large
+    let more = sum.sub(part) else:
+      return large
+    sum = more
+    var step = unit
+    for j in 0..fraction.len():
+      let digit = Int(fraction[j]) - 48
+      if step % 10 == 0:
+        step /= 10
+        let finer = sum.sub(digit * step) else:
+          return large
+        sum = finer
+      else:
+        return TimeError(msg: "`{text}` is finer than a nanosecond") if digit > 0
+    if i < text.len() and text[i] == U8(' '):
+      i += 1
+      return bad if i == text.len()
+  return bad if last > HOUR
+  return sum if minus
+  return large if sum == LEAST
+  -sum
+
+# ------------------------------------------------------------- time zones
+
+# What a zone adds to UTC, in seconds, with the short name, such as `CEST`
+struct Offset:
+  seconds: Int
+  name: Str
+  summer: Bool = false
+
+# From `zone`, `read_zone`, `rule_zone` or `fixed`, or UTC
+struct Zone:
+  name: Str
+  # The seconds since 1970 at which something changed, and which of the offsets counts from there on. Before the first change it is `first`.
+  private changes: [Int] = []
+  private next: [Offset] = []
+  private first: Offset
+  # What repeats each year after the last change
+  private rule: Rule? = None
+
+  # What a calendar and a clock show there at that moment
+  fn local(self, m: Moment) -> DateTime:
+    shown(m, self.offset(m).seconds)
+  fn date(self, m: Moment) -> Date:
+    self.local(m).date
+  fn offset(self, m: Moment) -> Offset:
+    self.period(m.unix()).offset
+  # When a calendar and a clock there show `t`. If the clocks skip it, this is as long after the change as `t` is, so 02:30 becomes
+  # 03:30. If they show it twice, it is the first time.
+  fn moment(self, t: DateTime) -> Moment | TimeError:
+    let found = self.search(t)?
+    moment_at(found.first, t.ns)
+  # Every moment at which they show `t`: usually one, none if the clocks skip it, and two if they are set back over it
+  fn moments(self, t: DateTime) -> [Moment] | TimeError:
+    let found = self.search(t)?
+    var out = []
+    if found.count > 0:
+      out.push!(moment_at(found.first, t.ns)?)
+    if found.count > 1:
+      out.push!(moment_at(found.last, t.ns)?)
+    out
+
+  fn search(self, t: DateTime) -> Found | TimeError:
+    return TimeError(msg: "there is no such time: {t.date.year}-{digits(t.date.month, 2)}-{digits(t.date.day, 2)} {digits(t.hour, 2)}:{digits(t.minute, 2)}:{digits(t.second, 2)}") if not t.is_valid()
+    let want = wall(t)
+    var found = Found(first: want, last: want, count: 0)
+    # No offset is larger than this.
+    var at = want - MOST_OFFSET
+    while at <= want + MOST_OFFSET:
+      let p = self.period(at)
+      let here = want - p.offset.seconds
+      if here >= p.from and here < p.until:
+        if found.count == 0:
+          found.first = here
+        found.last = here
+        found.count += 1
+      else:
+        # Skipped, if nothing is found
+        if here >= p.until and found.count == 0:
+          found.first = here
+      at = p.until
+    found
+
+  # The offset at a second since 1970, and from when until when it counts
+  fn period(self, at: Int) -> Period:
+    let n = self.changes.len()
+    var low = 0
+    var high = n
+    while low < high:
+      let mid = (low + high) / 2
+      if self.changes[mid] <= at:
+        low = mid + 1
+      else:
+        high = mid
+    let from = if low == 0 then LEAST else self.changes[low - 1]
+    if low == n:
+      match self.rule:
+        r: Rule:
+          let p = r.period(at)
+          return Period(offset: p.offset, from: max(p.from, from), until: p.until)
+        None -> ()
+    let offset = if low == 0 then self.first else self.next[low - 1]
+    Period(offset: offset, from: from, until: if low == n then NEVER else self.changes[low])
+
+const NEVER = 9_223_372_036_854_775_807
+const MOST_OFFSET = 93_600
+
+struct Period:
+  offset: Offset
+  from: Int
+  until: Int
+struct Found:
+  first: Int
+  last: Int
+  count: Int
+
+const UTC = Zone(name: "UTC", first: Offset(seconds: 0, name: "UTC"))
+
+# Always `seconds` ahead of UTC, or behind if it is below 0
+fn fixed(seconds: Int) -> Zone:
+  if seconds < -DAY or seconds > DAY:
+    panic("an offset is at most a day, and not {seconds} seconds")
+  let name = offset_text(seconds, ":")
+  Zone(name: name, first: Offset(seconds: seconds, name: name))
+
+const ZONES = "/usr/share/zoneinfo"
+
+# A zone by its name, such as `Asia/Tbilisi`, from the data of the system. Keep it for as long as you need it, because this reads a file each time.
+fn zone(name: Str, fs: cap Fs.limit(read: "/usr/share/zoneinfo/**")) -> Zone | TimeError | FsError:
+  return UTC if name == "UTC"
+  let unknown = TimeError(msg: "there is no time zone `{name}` in {ZONES}")
+  for part in name.split("/"):
+    return unknown if part == "" or not is_name(part)
+  let data = fs.read("{ZONES}/{name}") else(e):
+    return unknown if e is FsError.NotFound
+    return e
+  read_zone(name, data)
+fn is_name(part: Str) -> Bool:
+  for i in 0..part.len():
+    let c = part[i]
+    if not (is_letter(c) or is_digit(c) or c == U8('_') or c == U8('-') or c == U8('+')):
+      return false
+  true
+fn is_letter(c: U8) -> Bool:
+  c >= U8('a') and c <= U8('z') or c >= U8('A') and c <= U8('Z')
+fn is_digit(c: U8) -> Bool:
+  c >= 48 and c <= 57
+
+# A zone from the content of a file in the format TZif (RFC 9636). Such files can be a part of the program, with `embed` from `std.embed`, for
+# systems that have none.
+fn read_zone(name: Str, data: Str) -> Zone | TimeError:
+  let bad = TimeError(msg: "the data of the time zone `{name}` is damaged")
+  var at = 0
+  var size = 4
+  # Newer files have everything twice, the second time with 64 bits.
+  if data.len() >= 44 and data[4] >= U8('2'):
+    size = 8
+    at = 44 + block_size(data, 0, 4)
+  return bad if data.len() < at + 44 or data[0..4] != "TZif" or data[at..at + 4] != "TZif"
+  return bad if data.len() < at + 44 + block_size(data, at, size)
+  let leaps = number_at(data, at + 28, 4)
+  let count = number_at(data, at + 32, 4)
+  let kinds = number_at(data, at + 36, 4)
+  let letters = number_at(data, at + 40, 4)
+  return TimeError(msg: "the time zone `{name}` counts leap seconds, which `std.time` does not") if leaps > 0
+  return bad if kinds == 0
+  let index = at + 44 + count * size
+  let names = index + count + kinds * 6
+  var offsets = []
+  for i in 0..kinds:
+    let k = index + count + i * 6
+    let seconds = number_at(data, k, 4)
+    let short = Int(data[k + 5])
+    return bad if seconds < -MOST_OFFSET or seconds > MOST_OFFSET or short >= letters
+    let end = data[names + short..names + letters].find("\0") else:
+      return bad
+    offsets.push!(Offset(seconds: seconds, name: data[names + short..names + short + end], summer: data[k + 4] != 0))
+  var changes: [Int] = []
+  var next = []
+  for i in 0..count:
+    let from = number_at(data, at + 44 + i * size, size)
+    let k = Int(data[index + i])
+    return bad if k >= kinds or i > 0 and from <= changes[i - 1]
+    changes.push!(from)
+    next.push!(offsets[k])
+  var rule: Rule? = None
+  if size == 8:
+    let foot = data[names + letters + number_at(data, at + 24, 4) + number_at(data, at + 20, 4)..data.len()]
+    return bad if foot.len() < 2 or foot[0] != 10
+    let end = foot[1..foot.len()].find("\n") else:
+      return bad
+    if end > 0:
+      let repeats = parse_rule(foot[1..end + 1]) else:
+        return bad
+      rule = repeats
+  Zone(name: name, changes: changes, next: next, first: offsets[0], rule: rule)
+
+# The size of what follows a header at `at`, whose times have `size` bytes
+fn block_size(data: Str, at: Int, size: Int) -> Int:
+  var n = 0
+  let each = [1, 1, size + 4, size + 1, 6, 1]
+  for i in 0..6:
+    # As a number without a sign, so that no part can take away from another
+    n += (number_at(data, at + 20 + i * 4, 4) & 0xffff_ffff) * each[i]
+  n
+# A number with a sign and the highest byte first
+fn number_at(data: Str, at: Int, size: Int) -> Int:
+  var n = if data[at] >= 128 then -1 else 0
+  for i in at..at + size:
+    n = n << 8 | Int(data[i])
+  n
+
+# A zone whose clocks change by the same rule each year, in the form of the variable TZ of POSIX: `CET-1CEST,M3.5.0,M10.5.0/3`
+fn rule_zone(text: Str) -> Zone | TimeError:
+  let r = parse_rule(text)?
+  Zone(name: text, first: r.winter, rule: r)
+
+struct Rule:
+  winter: Offset
+  summer: Offset? = None
+  # When summer starts and ends
+  start: Turn = Turn()
+  end: Turn = Turn()
+
+  fn period(self, at: Int) -> Period:
+    let summer = self.summer else:
+      return Period(offset: self.winter, from: LEAST, until: NEVER)
+    # Far away from all calendars there are no changes.
+    return Period(offset: self.winter, from: LEAST, until: -FAR) if at < -FAR
+    return Period(offset: self.winter, from: FAR, until: NEVER) if at >= FAR
+    let year = year_of(floor_div(at, DAY))
+    var p = Period(offset: self.winter, from: -FAR, until: FAR)
+    for y in year - 1..year + 2:
+      let on = self.start.second_in(y) - self.winter.seconds
+      let off = self.end.second_in(y) - summer.seconds
+      # If winter ends in the moment in which it starts, it is always summer.
+      if on <= at and on >= p.from:
+        p.from = on
+        p.offset = summer
+      if off <= at and off > p.from:
+        p.from = off
+        p.offset = self.winter
+      if on > at:
+        p.until = min(p.until, on)
+      if off > at:
+        p.until = min(p.until, off)
+    p
+const FAR = 400_000_000_000
+
+# A day of each year, and the second of that day. `kind` is `M` for a weekday of a month, where week 5 is the last one, `J` for a day
+# from 1 to 365 that never counts 29 February, and `D` for one from 0 to 365 that does.
+struct Turn:
+  kind: Char = 'D'
+  month: Int = 0
+  week: Int = 0
+  day: Int = 0
+  second: Int = 7200
+
+  # Seconds since 1970 on the wall
+  fn second_in(self, year: Int) -> Int:
+    let first = day_number(year, 1, 1)
+    let day = match self.kind:
+      'M':
+        let start = day_number(year, self.month, 1)
+        # In POSIX, Sunday is 0.
+        let to = floor_mod(self.day - start - 4, 7) + (self.week - 1) * 7
+        start + if to >= days_in(year, self.month) then to - 7 else to
+      'J' -> first + self.day - 1 + Int(is_leap(year) and self.day >= 60)
+      _ -> first + self.day
+    day * DAY + self.second
+
+# Walks through a text.
+struct Scan:
+  text: Str
+  at: Int = 0
+
+  fn done(self) -> Bool:
+    self.at >= self.text.len()
+  fn rest(self) -> Str:
+    self.text[self.at..self.text.len()]
+  fn skip(self: inout Self, part: Str) -> Bool:
+    return false if not self.rest().starts_with(part)
+    self.at += part.len()
+    true
+  # From `least` to `most` digits
+  fn number(self: inout Self, least: Int, most: Int) -> Int?:
+    let from = self.at
+    var n = 0
+    while self.at < self.text.len() and self.at - from < most and is_digit(self.text[self.at]):
+      n = n * 10 + Int(self.text[self.at]) - 48
+      self.at += 1
+    if self.at - from < least:
+      self.at = from
+      return None
+    n
+  # Which of the names comes next, or their first letters, without a difference between large and small letters
+  fn name(self: inout Self, names: [Str], letters: Int) -> Int?:
+    for i in 0..names.len():
+      let n = min(letters, names[i].len())
+      if self.at + n <= self.text.len() and self.text[self.at..self.at + n].lower() == names[i][0..n].lower():
+        self.at += n
+        return i + 1
+    None
+  # A short name of a rule: letters, or anything between `<` and `>`
+  fn short(self: inout Self) -> Str?:
+    if self.skip!("<"):
+      let end = self.rest().find(">") else:
+        return None
+      let name = self.rest()[0..end]
+      self.at += end + 1
+      return name
+    let from = self.at
+    while not self.done() and is_letter(self.text[self.at]):
+      self.at += 1
+    return None if self.at - from < 3
+    self.text[from..self.at]
+  # `2`, `-2`, `+2:30` or `2:30:15` in seconds
+  fn clock(self: inout Self) -> Int?:
+    let minus = self.skip!("-")
+    if not minus:
+      let _ = self.skip!("+")
+    var all = self.number!(1, 3)? * 3600
+    if self.skip!(":"):
+      all += self.number!(2, 2)? * 60
+      if self.skip!(":"):
+        all += self.number!(2, 2)?
+    if minus then -all else all
+  fn turn(self: inout Self) -> Turn?:
+    var t = Turn()
+    if self.skip!("M"):
+      t.kind = 'M'
+      t.month = self.number!(1, 2)?
+      return None if not self.skip!(".")
+      t.week = self.number!(1, 1)?
+      return None if not self.skip!(".")
+      t.day = self.number!(1, 1)?
+      return None if t.month < 1 or t.month > 12 or t.week < 1 or t.week > 5 or t.day > 6
+    else:
+      if self.skip!("J"):
+        t.kind = 'J'
+      t.day = self.number!(1, 3)?
+      return None if t.day > 365 or t.kind == 'J' and t.day == 0
+    if self.skip!("/"):
+      t.second = self.clock!()?
+      return None if t.second < -604_800 or t.second > 604_800
+    t
+
+fn parse_rule(text: Str) -> Rule | TimeError:
+  var s = Scan(text: text)
+  let r = scan_rule(&s) else:
+    return TimeError(msg: "`{text}` is not a rule for clocks such as `CET-1CEST,M3.5.0,M10.5.0/3`")
+  r
+fn scan_rule(s: inout Scan) -> Rule?:
+  let name = s.short!()?
+  # These offsets say how far UTC is ahead.
+  let winter = Offset(seconds: -s.clock!()?, name: name)
+  return None if winter.seconds < -MOST_OFFSET or winter.seconds > MOST_OFFSET
+  return Rule(winter: winter) if s.done()
+  let other = s.short!()?
+  var seconds = winter.seconds + 3600
+  if not s.rest().starts_with(","):
+    seconds = -s.clock!()?
+  return None if seconds < -MOST_OFFSET or seconds > MOST_OFFSET or not s.skip!(",")
+  let start = s.turn!()?
+  return None if not s.skip!(",")
+  let end = s.turn!()?
+  return None if not s.done()
+  Rule(winter: winter, summer: Offset(seconds: seconds, name: other, summer: true), start: start, end: end)
+
+# ------------------------------------------------------------- writing
+
+fn digits(n: Int, least: Int) -> Str:
+  return "-" + digits(-n, least) if n < 0
+  let s = str(n)
+  if s.len() >= least then s else "0".repeat(least - s.len()) + s
+fn without_zeros(s: Str) -> Str:
+  var n = s.len()
+  while n > 0 and s[n - 1] == 48:
+    n -= 1
+  s[0..n]
+fn offset_text(seconds: Int, between: Str) -> Str:
+  let all = if seconds < 0 then -seconds else seconds
+  # Before there were zones, places had offsets with seconds, which no format has room for.
+  let sign = if seconds < 0 then "-" else "+"
+  sign + digits(all / 3600, 2) + between + digits(all / 60 % 60, 2)
+
+# The part of a format that starts at `at`: plain text, or a name in brackets.
+struct Piece:
+  text: Str
+  is_name: Bool
+  end: Int
+fn piece(pattern: Str, at: Int) -> Piece:
+  let rest = pattern[at..pattern.len()]
+  return Piece(text: "[", is_name: false, end: at + 2) if rest.starts_with("[[")
+  let open = rest.find("[") ?? rest.len()
+  return Piece(text: rest[0..open], is_name: false, end: at + open) if open > 0
+  let end = rest.find("]") else:
+    panic("the format `{pattern}` has a `[` without a `]`; write `[[` for the sign itself")
+  Piece(text: rest[1..end], is_name: true, end: at + end + 1)
+
+fn unknown(name: Str, pattern: Str) -> Never:
+  panic("the format `{pattern}` has the name `[{name}]`, which is unknown or not a part of this value")
+
+# `clock` says whether the time of day is a part of the value.
+fn write(pattern: Str, t: DateTime, clock: Bool, at: Offset?) -> Str:
+  if not t.date.is_valid() or not t.is_valid():
+    panic("there is no such date or time: {t}")
+  var out = ""
+  var i = 0
+  while i < pattern.len():
+    let p = piece(pattern, i)
+    i = p.end
+    out += if p.is_name then written(p.text, t, clock, at) ?? unknown(p.text, pattern) else p.text
+  out
+
+fn written(name: Str, t: DateTime, clock: Bool, at: Offset?) -> Str?:
+  let d = t.date
+  match name:
+    "year" -> digits(d.year, 4)
+    "year 2" -> digits(d.year % 100, 2)
+    "month" -> digits(d.month, 2)
+    "month plain" -> str(d.month)
+    "month name" -> MONTHS[d.month - 1]
+    "month short" -> MONTHS[d.month - 1][0..3]
+    "day" -> digits(d.day, 2)
+    "day plain" -> str(d.day)
+    "weekday" -> WEEKDAYS[d.weekday() - 1]
+    "weekday short" -> WEEKDAYS[d.weekday() - 1][0..3]
+    _:
+      return None if not clock
+      let twelve = (t.hour + 11) % 12 + 1
+      match name:
+        "hour" -> digits(t.hour, 2)
+        "hour plain" -> str(t.hour)
+        "hour 12" -> digits(twelve, 2)
+        "am" -> if t.hour < 12 then "AM" else "PM"
+        "minute" -> digits(t.minute, 2)
+        "second" -> digits(t.second, 2)
+        "ms" -> digits(t.ns / 1_000_000, 3)
+        "us" -> digits(t.ns / 1000, 6)
+        "ns" -> digits(t.ns, 9)
+        "fraction" -> if t.ns == 0 then "" else "." + without_zeros(digits(t.ns, 9))
+        _:
+          let o = at else:
+            return None
+          match name:
+            "offset" -> if o.seconds == 0 then "Z" else offset_text(o.seconds, ":")
+            "offset plain" -> offset_text(o.seconds, "")
+            "zone" -> o.name
+            _ -> None
+
+# ------------------------------------------------------------- reading
+
+# These read a text that looks exactly like the format says. The names of months and weekdays are in English, in large or small letters.
+# Without a day or month it is the first, and without a time of day the start of the day.
+
+# The format needs an `[offset]`, because without one a text does not name a moment. For such a text there is `zone.moment(time.parse_datetime(...)?)`.
+fn parse(text: Str, pattern: Str) -> Moment | TimeError:
+  let r = read(text, pattern)?
+  let offset = r.offset else:
+    panic("the format `{pattern}` has no `[offset]`, so it does not say which moment it is")
+  r.moment(text, offset)
+fn parse_datetime(text: Str, pattern: Str) -> DateTime | TimeError:
+  let r = read(text, pattern)?
+  if r.offset.has_value():
+    panic("`parse_datetime` would lose the `[offset]` of the format `{pattern}`; use `parse`")
+  let t = r.datetime(text)?
+  return TimeError(msg: "there is no such time: `{text}`") if t.second > 59
+  t
+fn parse_date(text: Str, pattern: Str) -> Date | TimeError:
+  read(text, pattern)?.date(text)
+
+# 2026-12-30T18:42:54+04:00 or 2026-12-30 14:42:54.25Z
+fn parse_rfc3339(text: Str) -> Moment | TimeError:
+  let bad = TimeError(msg: "`{text}` is not a time such as `2026-12-30T18:42:54+04:00`")
+  let r = read(text.upper().replace(" ", "T"), RFC3339) else:
+    return bad
+  r.moment(text, r.offset ?? 0)
+
+# A date from a header of HTTP, in the form of today or in one of the two old ones that RFC 9110 asks for. A wrong weekday does not matter.
+fn parse_http(text: Str) -> Moment | TimeError:
+  let bad = TimeError(msg: "`{text}` is not a time such as `Wed, 30 Dec 2026 14:42:54 GMT`")
+  let r = read_http(text) else:
+    return bad
+  r.moment(text, 0)
+fn read_http(text: Str) -> Read | TimeError:
+  let comma = text.find(", ") else:
+    var s = Scan(text: text)
+    let weekday = s.name!(WEEKDAYS, 3)
+    return TimeError(msg: "no weekday") if weekday is None or not s.skip!(" ")
+    # `Nov  6`: the day has a space where others have a zero.
+    return read(s.rest().replace("  ", " "), "[month short] [day plain] [hour]:[minute]:[second] [year]")
+  let rest = text[comma + 2..text.len()]
+  let pattern = if rest.contains("-") then "[day]-[month short]-[year 2] [hour]:[minute]:[second] GMT" else "[day] [month short] [year] [hour]:[minute]:[second] GMT"
+  read(rest, pattern)
+
+# What a text said, or -1 for what the format does not have
+struct Read:
+  year: Int = -1
+  month: Int = -1
+  day: Int = -1
+  weekday: Int = -1
+  hour: Int = -1
+  # From 1 to 12, and 0 for AM or 1 for PM
+  twelve: Int = -1
+  half: Int = -1
+  minute: Int = -1
+  second: Int = -1
+  ns: Int = -1
+  offset: Int? = None
+
+  fn date(self, text: Str) -> Date | TimeError:
+    if self.year < 0:
+      panic("a format for reading a date needs a `[year]`")
+    let d = date(self.year, if self.month < 0 then 1 else self.month, if self.day < 0 then 1 else self.day) else(e):
+      return TimeError(msg: "`{text}`: {e.msg}")
+    return TimeError(msg: "`{text}`: that day is a {WEEKDAYS[d.weekday() - 1]}") if self.weekday > 0 and self.weekday != d.weekday()
+    d
+  # Here the second can be 60.
+  fn datetime(self, text: Str) -> DateTime | TimeError:
+    var hour = max(self.hour, 0)
+    if (self.twelve < 0) != (self.half < 0):
+      panic("a format needs both `[hour 12]` and `[am]`, or none of them")
+    if self.twelve >= 0:
+      hour = self.twelve % 12 + self.half * 12
+    let t = DateTime(date: self.date(text)?, hour: hour, minute: max(self.minute, 0), second: max(self.second, 0), ns: max(self.ns, 0))
+    return TimeError(msg: "there is no such time: `{text}`") if hour > 23 or t.minute > 59 or t.second > 60 or self.twelve == 0 or self.twelve > 12 or self.hour >= 0 and self.twelve >= 0 and self.hour != hour
+    t
+  fn moment(self, text: Str, offset: Int) -> Moment | TimeError:
+    let t = self.datetime(text)?
+    let at = wall(t) - offset
+    # A leap second counts as the one after it, and only exists at the end of a day in UTC.
+    return TimeError(msg: "there is no such time: `{text}`") if t.second == 60 and floor_mod(at, DAY) != 0
+    moment_at(at, t.ns)
+
+fn read(text: Str, pattern: Str) -> Read | TimeError:
+  let bad = TimeError(msg: "`{text}` does not look like `{pattern}`")
+  var r = Read()
+  var s = Scan(text: text)
+  var i = 0
+  while i < pattern.len():
+    let p = piece(pattern, i)
+    i = p.end
+    if not p.is_name:
+      return bad if not s.skip!(p.text)
+      continue
+    let fits = match p.text:
+      "year" -> put(&r.year, s.number!(4, 4))
+      "year 2":
+        let n = s.number!(2, 2) else:
+          return bad
+        put(&r.year, if n < 70 then 2000 + n else 1900 + n)
+      "month" -> put(&r.month, s.number!(2, 2))
+      "month plain" -> put(&r.month, s.number!(1, 2))
+      "month name" -> put(&r.month, s.name!(MONTHS, 9))
+      "month short" -> put(&r.month, s.name!(MONTHS, 3))
+      "day" -> put(&r.day, s.number!(2, 2))
+      "day plain" -> put(&r.day, s.number!(1, 2))
+      "weekday" -> put(&r.weekday, s.name!(WEEKDAYS, 9))
+      "weekday short" -> put(&r.weekday, s.name!(WEEKDAYS, 3))
+      "hour" -> put(&r.hour, s.number!(2, 2))
+      "hour plain" -> put(&r.hour, s.number!(1, 2))
+      "hour 12" -> put(&r.twelve, s.number!(2, 2))
+      "am" -> put(&r.half, half(&s))
+      "minute" -> put(&r.minute, s.number!(2, 2))
+      "second" -> put(&r.second, s.number!(2, 2))
+      "ms" -> put(&r.ns, scaled(s.number!(3, 3), 1_000_000))
+      "us" -> put(&r.ns, scaled(s.number!(6, 6), 1000))
+      "ns" -> put(&r.ns, s.number!(9, 9))
+      "fraction" -> put(&r.ns, fraction(&s))
+      "offset" -> put_offset(&r, offset(&s, ":"))
+      "offset plain" -> put_offset(&r, offset(&s, ""))
+      _ -> unknown(p.text, pattern)
+    return bad if not fits
+  return bad if not s.done()
+  r
+
+# False if there is no number, or if the text said something else before.
+fn put(place: inout Int, n: Int?) -> Bool:
+  let new = n else:
+    return false
+  return false if place >= 0 and place != new
+  place = new
+  true
+fn put_offset(r: inout Read, n: Int?) -> Bool:
+  return false if n is None or r.offset.has_value() and r.offset != n
+  r.offset = n
+  true
+fn scaled(n: Int?, by: Int) -> Int?:
+  n? * by
+fn half(s: inout Scan) -> Int?:
+  let i = s.name!(["AM", "PM"], 2)?
+  i - 1
+# Digits after the ninth are finer than a nanosecond, and are skipped.
+fn fraction(s: inout Scan) -> Int?:
+  return 0 if not s.skip!(".")
+  var n = 0
+  var step = SECOND
+  var some = false
+  while not s.done() and is_digit(s.text[s.at]):
+    step /= 10
+    n += (Int(s.text[s.at]) - 48) * step
+    s.at += 1
+    some = true
+  if some then n else None
+fn offset(s: inout Scan, between: Str) -> Int?:
+  return 0 if s.skip!("Z")
+  let minus = s.skip!("-")
+  return None if not minus and not s.skip!("+")
+  let hours = s.number!(2, 2)?
+  return None if not s.skip!(between)
+  let minutes = s.number!(2, 2)?
+  return None if hours > 23 or minutes > 59
+  let all = hours * 3600 + minutes * 60
+  if minus then -all else all

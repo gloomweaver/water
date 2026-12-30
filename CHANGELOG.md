@@ -30,6 +30,7 @@ fixes things.
 * `std.http`: requests have `form` and `cookie`, and responses `with_status`, `with_header` and `with_cookie`. An `HttpErr` can carry headers.
 * `http.serve` keeps connections open for more requests, which makes small ones several times faster. Clients that wait for the end of the connection have to
   send `Connection: close`, or use the `Content-Length`.
+* `std.time`: moments, dates, spans, formats such as `[day].[month].[year]`, RFC 3339, the dates of HTTP, and time zones.
 
 ## 0.4.0
 
