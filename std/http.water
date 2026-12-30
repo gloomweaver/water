@@ -76,7 +76,7 @@ struct Request:
   # The value of a cookie, as `Response.with_cookie` got it.
   fn cookie(self, name: Str) -> Str?:
     for h in self.headers:
-      continue if h.name.lower() != "cookie"
+      continue if not same_name(h.name, "cookie")
       for part in h.value.split(";"):
         let c = part.trim()
         return decode(c[name.len() + 1..c.len()]) if c.starts_with(name + "=")
@@ -142,7 +142,8 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   for h in req.headers:
     headers.push!(h)
   let length = req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
-  let head = head_text(req.method + " " + to.target + " HTTP/1.1", headers, if_some(length, req.body.len()), false)?
+  var head = "{req.method} {to.target} HTTP/1.1\r\n"
+  put_headers(&head, headers, if_some(length, req.body.len()), false)?
   let conn = if to.secure then net.connect_tls(to.host, to.port, limits.timeout)? else net.connect(to.host, to.port, limits.timeout)?
   let res = exchange(conn, head, req, limits, net)
   net.close(conn)
@@ -154,7 +155,8 @@ fn if_some(yes: Bool, n: Int) -> Int?:
 
 fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   # A server may answer and close before it has read everything. Its answer counts then.
-  let sent = send_all(conn, head, req.body, net)
+  var out = head
+  let sent = send_all(conn, &out, req.body, net)
   var from = Input(conn: conn)
   match read_response(&from, req.method, limits, net):
     res: Response -> res
@@ -163,10 +165,13 @@ fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -
       sent?
       e
 
-fn send_all(conn: Conn, head: Str, body: Str, net: cap Net) -> () | NetError:
+# Sends `out` and then `body`.
+fn send_all(conn: Conn, out: inout Str, body: Str, net: cap Net) -> () | NetError:
   # Small messages go out in one piece.
-  return net.write(conn, head + body) if body.len() < 65536
-  net.write(conn, head)?
+  if body.len() < 65536:
+    out += body
+    return net.write(conn, out)
+  net.write(conn, out)?
   net.write(conn, body)
 
 fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
@@ -179,7 +184,7 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
         return e
       e: NetError:
         return e
-    let l = head.line
+    let l = from.buf[from.at - head.size..from.at - head.size + head.line]
     if l.len() < 12 or version(l[0..8]) == None or l[8] != 32 or l.len() > 12 and l[12] != 32:
       return HttpErr(msg: "not an HTTP answer")
     let status = match l[9..12].parse_int():
@@ -307,17 +312,13 @@ fn refuse(conn: Conn, e: HttpErr, net: cap Net) -> () | NetError:
 # Says whether the connection can take another request.
 fn write_response(conn: Conn, res: Response, head_only: Bool, keep: Bool, net: cap Net) -> Bool | NetError:
   let empty = res.status == 204 or res.status == 304 or res.status < 200
-  let bad = res.status < 200 or res.status > 999
-  let line = "HTTP/1.1 " + str(res.status) + " " + reason(res.status)
-  match head_text(line, res.headers, if_some(not empty, res.body.len()), keep):
-    head: Str:
-      if not bad:
-        if head_only or empty:
-          net.write(conn, head)?
-        else:
-          send_all(conn, head, res.body, net)?
-        return keep
-    HttpErr -> ()
+  if res.status >= 200 and res.status <= 999:
+    var out = ""
+    out += "HTTP/1.1 {res.status} {reason(res.status)}\r\n"
+    let fine = put_headers(&out, res.headers, if_some(not empty, res.body.len()), keep)
+    if not (fine is HttpErr):
+      send_all(conn, &out, if head_only or empty then "" else res.body, net)?
+      return keep
   net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
   false
 
@@ -330,13 +331,13 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
       return e
     e: NetError:
       return e
-  let parts = head.line.split(" ")
-  return HttpErr(msg: "bad request line") if parts.len() != 3 or not is_token(parts[0]) or parts[1].is_empty()
-  let minor = match version(parts[2]):
-    n: Int -> n
-    None:
-      return HttpErr(msg: "only HTTP/1.0 and HTTP/1.1 are supported", status: 505)
-  from.more = minor == 1 and not head.headers.any(h => h.name.lower() == "connection" and h.value.lower().contains("close"))
+  let start = from.at - head.size
+  let first = match request_line(from.buf[start..start + head.line]):
+    f: First -> f
+    e: HttpErr:
+      return e
+  let minor = first.minor
+  from.more = minor == 1 and not head.headers.any(h => same_name(h.name, "connection") and h.value.lower().contains("close"))
   let hosts = count(head.headers, "host")
   return HttpErr(msg: "a request needs one Host header") if hosts > 1 or hosts == 0 and minor == 1
   if minor == 0 and count(head.headers, "transfer-encoding") > 0:
@@ -354,9 +355,26 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
         _ -> ()
     None -> ()
   match read_body(&from, head.headers, false, limits.body, net):
-    body: Str -> Request(method: parts[0], url: parts[1], headers: head.headers, body: body)
+    body: Str -> Request(method: first.method, url: first.url, headers: head.headers, body: body)
     e: HttpErr -> e
     e: NetError -> e
+
+# The first line of a request
+struct First:
+  method: Str
+  url: Str
+  minor: Int
+
+fn request_line(l: Str) -> First | HttpErr:
+  let a = token_end(l, 0)
+  var b = a + 1
+  while b < l.len() and l[b] != 32:
+    b += 1
+  if a == 0 or b >= l.len() or l[a] != 32 or b == a + 1 or l[b + 1..l.len()].contains(" "):
+    return HttpErr(msg: "bad request line")
+  let minor = version(l[b + 1..l.len()]) else:
+    return HttpErr(msg: "only HTTP/1.0 and HTTP/1.1 are supported", status: 505)
+  First(method: common(l[0..a]), url: l[a + 1..b], minor: minor)
 
 # What was read from a connection, from `at` on not used yet.
 struct Input:
@@ -366,8 +384,10 @@ struct Input:
   # Whether another request may follow the last one
   more: Bool = false
 
+# The lines before a body. The text itself is still in the `Input`, and ends at its `at`.
 struct Head:
-  line: Str
+  size: Int  # of the text, with the empty line at the end
+  line: Int  # how much of it is the first line
   headers: [Header]
 
 const MAX_HEAD: Int = 65536
@@ -375,28 +395,27 @@ const MAX_HEAD: Int = 65536
 # Reads some more bytes. False at the end.
 fn more(from: inout Input, net: cap Net) -> Bool | NetError:
   let s = net.read(from.conn, 65536)?
-  if from.at > 0:
-    from.buf = from.buf[from.at..from.buf.len()]
-    from.at = 0
-  from.buf += s
-  not s.is_empty()
+  let some = not s.is_empty()
+  if from.at == from.buf.len():
+    from.buf = s
+  else:
+    if from.at > 0:
+      from.buf = from.buf[from.at..from.buf.len()]
+    from.buf += s
+  from.at = 0
+  some
 
-# Everything up to the next `end`, which is skipped. None at the end of the input.
-fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str? | HttpErr | NetError:
+# How many bytes come before the next `end`. None at the end of the input.
+fn before(from: inout Input, end: Str, max: Int, net: cap Net) -> Int? | HttpErr | NetError:
   var seen = 0
   while true:
-    let rest = from.buf[from.at..from.buf.len()]
-    let skip = if seen > end.len():
-      seen - end.len()
-    else:
-      0
-    match rest[skip..rest.len()].find(end):
+    let skip = if seen > end.len() then seen - end.len() else 0
+    match from.buf[from.at + skip..from.buf.len()].find(end):
       i: Int:
         return HttpErr(msg: "the header is too long", status: 431) if skip + i > max
-        from.at += skip + i + end.len()
-        return rest[0..skip + i]
+        return skip + i
       None -> ()
-    seen = rest.len()
+    seen = from.buf.len() - from.at
     return HttpErr(msg: "the header is too long", status: 431) if seen > max
     match more(&from, net):
       go: Bool:
@@ -408,26 +427,79 @@ fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str? | HttpErr 
   None
 
 fn read_head(from: inout Input, net: cap Net) -> Head? | HttpErr | NetError:
-  let text = match until(&from, "\r\n\r\n", MAX_HEAD, net):
-    s: Str -> s
+  let n = match before(&from, "\r\n\r\n", MAX_HEAD, net):
+    n: Int -> n
     None:
       return None
     e: HttpErr:
       return e
     e: NetError:
       return e
-  let lines = text.split("\r\n")
+  let head = parse_head(from.buf[from.at..from.at + n])
+  from.at += n + 4
+  head
+
+# `text` is all lines, without the end of the last one.
+fn parse_head(text: Str) -> Head | HttpErr:
+  let line = line_end(text, 0)?
   var headers = []
-  for i in 0..lines.len():
-    let l = lines[i]
-    return HttpErr(msg: "a header has a control character") if not is_clean(l)
-    if i > 0:
-      let at = match l.find(":"):
-        n: Int -> n
-        None -> 0
-      return HttpErr(msg: "bad header line") if not is_token(l[0..at])
-      headers.push!(Header(name: l[0..at], value: l[at + 1..l.len()].trim()))
-  Head(line: lines[0], headers: headers)
+  var at = line + 2
+  while at < text.len() + 2:
+    let colon = token_end(text, at)
+    let end = line_end(text, colon)?
+    return HttpErr(msg: "bad header line") if colon == at or colon == end or text[colon] != 58
+    var a = colon + 1
+    var b = end
+    while a < b and (text[a] == 32 or text[a] == 9):
+      a += 1
+    while b > a and (text[b - 1] == 32 or text[b - 1] == 9):
+      b -= 1
+    headers.push!(Header(name: common(text[at..colon]), value: text[a..b]))
+    at = end + 2
+  Head(size: text.len() + 4, line: line, headers: headers)
+
+# Where the line that begins at `from` ends: at `\r\n`, or at the end of the text. No other control character may stand in it, except a tab.
+fn line_end(text: Str, from: Int) -> Int | HttpErr:
+  let i = control(text, from)
+  return i if i == text.len() or text[i] == 13 and i + 1 < text.len() and text[i + 1] == 10
+  HttpErr(msg: "a header has a control character")
+
+# Where the first control character at `from` or after it stands, except a tab, or the length if there is none.
+fn control(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len():
+    if i + 16 <= s.len():
+      let v = Simd.load<U8, 16>(s, at: i)
+      let bits = (v.lt(Simd.splat<U8, 16>(32)) | v.eq(Simd.splat<U8, 16>(127))).bits()
+      i += if bits == 0 then 16 else bits.trailing_zeros()
+      continue if bits == 0
+    return i if s[i] < 32 and s[i] != 9 or s[i] == 127
+    i += 1
+  i
+
+# The same text. For names that most requests have, this is one that is part of the program, so it takes no memory.
+fn common(s: Str) -> Str:
+  match s.len():
+    3:
+      return "GET" if s == "GET"
+    4:
+      return "Host" if s == "Host"
+      return "POST" if s == "POST"
+    6:
+      return "Accept" if s == "Accept"
+      return "Cookie" if s == "Cookie"
+    10:
+      return "User-Agent" if s == "User-Agent"
+      return "Connection" if s == "Connection"
+    12:
+      return "Content-Type" if s == "Content-Type"
+    14:
+      return "Content-Length" if s == "Content-Length"
+    15:
+      return "Accept-Encoding" if s == "Accept-Encoding"
+      return "Accept-Language" if s == "Accept-Language"
+    _ -> ()
+  s
 
 # How long the body is: a number of bytes, -1 for chunks, or None if nothing says so.
 fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
@@ -494,8 +566,11 @@ fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | Net
   out
 
 fn line(from: inout Input, net: cap Net) -> Str | HttpErr | NetError:
-  match until(&from, "\r\n", 4096, net):
-    s: Str -> s
+  match before(&from, "\r\n", 4096, net):
+    n: Int:
+      let l = from.buf[from.at..from.at + n]
+      from.at += n + 2
+      l
     None -> HttpErr(msg: "the message is cut off")
     e: HttpErr -> e
     e: NetError -> e
@@ -526,47 +601,64 @@ fn version(s: Str) -> Int?:
     _ -> None
 
 fn find_header(headers: [Header], name: Str) -> Str?:
-  let want = name.lower()
   for h in headers:
-    return h.value if h.name.lower() == want
+    return h.value if same_name(h.name, name)
   None
 
 fn count(headers: [Header], name: Str) -> Int:
   var n = 0
   for h in headers:
-    if h.name.lower() == name:
+    if same_name(h.name, name):
       n += 1
   n
 
-# The first line and the headers, with those that describe the body and the connection.
-fn head_text(first: Str, headers: [Header], length: Int?, keep: Bool) -> Str | HttpErr:
-  var out = first + "\r\n"
+# Whether these are the same but for the case of the letters A to Z.
+fn same_name(a: Str, b: Str) -> Bool:
+  return false if a.len() != b.len()
+  for i in 0..a.len():
+    return false if small(a[i]) != small(b[i])
+  true
+fn small(c: U8) -> U8:
+  if c >= 65 and c <= 90 then c + 32 else c
+
+# Adds the headers, with those that describe the body and the connection.
+fn put_headers(out: inout Str, headers: [Header], length: Int?, keep: Bool) -> () | HttpErr:
   for h in headers:
-    let n = h.name.lower()
     if not is_token(h.name) or not is_clean(h.value):
       return HttpErr(msg: "the header `" + h.name + "` has a character that is not allowed")
-    if n == "content-length" or n == "transfer-encoding" or n == "connection":
+    if same_name(h.name, "content-length") or same_name(h.name, "transfer-encoding") or same_name(h.name, "connection"):
       return HttpErr(msg: "std.http sets the header `" + h.name + "` itself")
-    out += h.name + ": " + h.value + "\r\n"
+    out += "{h.name}: {h.value}\r\n"
+  let end = if keep then "\r\n" else "Connection: close\r\n\r\n"
   match length:
     n: Int:
-      out += "Content-Length: " + str(n) + "\r\n"
-    None -> ()
-  out + if keep then "\r\n" else "Connection: close\r\n\r\n"
+      out += "Content-Length: {n}\r\n{end}"
+    None:
+      out += end
+  ()
 
 # The characters of methods and header names.
 fn is_token(s: Str) -> Bool:
-  for i in 0..s.len():
-    let c = s[i]
-    if not (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 94 and c <= 122 or c == 124 or c == 126 or c == 33 or c >= 35 and c <= 39 or c == 42 or c == 43 or c == 45 or c == 46):
-      return false
-  s.len() > 0
+  s.len() > 0 and token_end(s, 0) == s.len()
+fn token_end(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len():
+    if i + 16 <= s.len():
+      # Mostly letters and `-`
+      let v = Simd.load<U8, 16>(s, at: i)
+      let low = v | Simd.splat<U8, 16>(32)
+      let bits = ((low.lt(Simd.splat<U8, 16>(97)) | low.gt(Simd.splat<U8, 16>(122))) & v.ne(Simd.splat<U8, 16>(45))).bits()
+      i += if bits == 0 then 16 else bits.trailing_zeros()
+      continue if bits == 0
+    return i if not is_token_byte(s[i])
+    i += 1
+  i
+fn is_token_byte(c: U8) -> Bool:
+  c >= 94 and c <= 122 or c >= 65 and c <= 90 or c == 45 or c >= 48 and c <= 57 or c == 124 or c == 126 or c == 33 or c >= 35 and c <= 39 or c == 42 or c == 43 or c == 46
 
 # No control characters except tab.
 fn is_clean(s: Str) -> Bool:
-  for i in 0..s.len():
-    return false if s[i] < 32 and s[i] != 9 or s[i] == 127
-  true
+  control(s, 0) == s.len()
 
 struct Url:
   secure: Bool

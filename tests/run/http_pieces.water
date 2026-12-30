@@ -1,0 +1,81 @@
+# Requests that arrive in pieces, and requests that are wrong, without a network
+import std.http
+
+# What is read from `text` if `size` bytes arrive at a time, one line for each request.
+fn requests(text: Str, size: Int) -> Str:
+  var at = 0
+  with net = Net:
+    fn read(c: Conn, max: Int) -> Str | NetError:
+      let from = at
+      at = min(from + min(size, max), text.len())
+      text[from..at]
+    fn write(c: Conn, data: Str) -> () | NetError:
+      ()
+  var from = http.Input(conn: Conn.fake(1, "test"))
+  var out = ""
+  while true:
+    match http.read_request(&from, http.Limits(body: 20), net):
+      r: http.Request:
+        out += "{r.method} {r.url} {r.headers.map(h => "{h.name}={h.value}").join(",")} [{r.body}] {from.more}\n"
+      e: http.HttpErr:
+        return out + "{e.status} {e.msg}\n"
+      e: NetError:
+        return out + "{e}\n"
+      None:
+        return out
+
+# What the server sends for an answer: one write each
+fn sent(res: http.Response, head_only: Bool, keep: Bool) -> [Str]:
+  var out = []
+  with net = Net:
+    fn write(c: Conn, data: Str) -> () | NetError:
+      out.push!(data)
+      ()
+  http.write_response(Conn.fake(1, "test"), res, head_only, keep, net) else:
+    panic("the write failed")
+  out
+
+const HOST: Str = "GET / HTTP/1.1\r\nHost: h\r\n"
+
+fn main(io: cap Stdio):
+  for t in [
+    HOST + "\r\n" + HOST + "Connection: Close\r\n\r\n",
+    "POST /a?b=%20 HTTP/1.1\r\nhost:h\r\nx-LONG-name-with-more-than-16_bytes!: \t a\tb \t\r\nCONTENT-length: 3\r\n\r\nabc" + HOST + "\r\n",
+    HOST + "Transfer-Encoding: Chunked\r\n\r\n3;x=y\r\nabc\r\nA\r\n0123456789\r\n0\r\nT: v\r\n\r\n" + HOST + "\r\n",
+    HOST + "Content-Length: 2\r\n\r\nabGET / HTTP/1.0\r\nEmpty:\r\n\r\n",
+    HOST + "X: \x7f\r\n\r\n",
+    HOST + "X: a\nY: b\r\n\r\n",
+    HOST + "X: a\r\r\n\r\n",
+    HOST + "X : a\r\n\r\n",
+    HOST + "a-name-that-has-a-\x01-in-it: a\r\n\r\n",
+    HOST + ": a\r\n\r\n",
+    HOST + "no colon\r\n\r\n",
+    HOST + " folded: a\r\n\r\n",
+    HOST + "HOST: h\r\n\r\n",
+    HOST + "Content-Length: 1\r\ncontent-length: 1\r\n\r\na",
+    HOST + "Content-Length: 1\r\nTransfer-Encoding: chunked\r\n\r\na",
+    HOST + "Content-Length: 21\r\n\r\n",
+    HOST + "Content-Length: 3\r\n\r\nab",
+    HOST + "Expect: 100-Continue\r\nContent-Length: 1\r\n\r\na",
+    "GET / HTTP/1.1\r\n\r\n",
+    "GET  / HTTP/1.1\r\nHost: h\r\n\r\n",
+    "GET / HTTP/1.1 \r\nHost: h\r\n\r\n",
+    "GET /\r\nHost: h\r\n\r\n",
+    "G@T / HTTP/1.1\r\nHost: h\r\n\r\n",
+    "GET / HTTP/1.2\r\nHost: h\r\n\r\n",
+    "\r\n\r\n",
+    HOST,
+    "",
+  ]:
+    let whole = requests(t, 1000)
+    for size in 1..t.len():
+      assert requests(t, size) == whole
+    io.print(whole)
+  let html = http.reply("hi", "text/html").with_header("X-A", "")
+  io.print(str(sent(html, false, true)))
+  io.print(str(sent(html, true, false)))
+  io.print(str(sent(html.with_status(204), false, true)))
+  io.print(str(sent(html.with_status(1000), false, true)))
+  io.print(str(sent(html.with_header("CONNECTION", "close"), false, true)))
+  io.print(str(sent(html.with_header("A", "b\r\nC: d"), false, true)))
+  io.print(str(sent(http.reply("a".repeat(100000), "text/plain"), false, true).map(s => s.len())))
