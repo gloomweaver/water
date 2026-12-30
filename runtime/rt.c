@@ -237,6 +237,7 @@ void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 static __thread int last_errno;
 static __thread const char *last_msg;  // instead of the text for last_errno
 static char *cstr(Str *s) { char *c = malloc(s->n + 1); if (!c) die_oom(); memcpy(c, s->p, s->n); c[s->n] = 0; return c; }
+void rt_panic_at(Str *at, Str *s) { rt_panic(cstr(at), s); }
 void rt_last_error(Str *o) {
   if (!last_errno) { *o = (Str){"", 0, 0}; return; }
   Str e = {(char *)(last_msg ? last_msg : strerror(last_errno)), 0, 0}; last_msg = 0; e.n = strlen(e.p); rt_str_copy(o, &e);
@@ -278,7 +279,7 @@ int64_t rt_failed(void) { return last_errno != 0; }
 // ---- sockets
 // Open files are here, too. A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
 
-enum { CONN, LISTENER, FILE_ };
+enum { CONN, LISTENER, FILE_, UDP };
 typedef struct { int64_t id; int fd, wake[2], users; char closing, kind; } Sock;
 static pthread_mutex_t sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static Sock *socks; static int64_t nsock, capsock, next_sock = 1;
@@ -444,8 +445,8 @@ void rt_net_write(int64_t id, Str *data) {
   sock_put(id);
 }
 void rt_net_finish(int64_t id) { Sock s = sock_get(id, CONN); if (s.fd >= 0) { shutdown(s.fd, SHUT_WR); sock_put(id); } }
-int64_t rt_net_port(int64_t id) {
-  Sock s = sock_get(id, LISTENER); if (s.fd < 0) return 0;
+int64_t rt_net_port(int64_t id, int64_t kind) {
+  Sock s = sock_get(id, kind); if (s.fd < 0) return 0;
   struct sockaddr_storage a; socklen_t n = sizeof a; char p[8] = "0";
   if (!getsockname(s.fd, (struct sockaddr *)&a, &n)) getnameinfo((struct sockaddr *)&a, n, 0, 0, p, sizeof p, NI_NUMERICSERV);
   sock_put(id); return atoi(p);
@@ -459,6 +460,61 @@ void rt_net_peer(Str *o, int64_t id) {
   }
   sock_put(id);
 }
+
+int64_t rt_udp_open(Str *host, int64_t port) {
+  last_errno = 0; last_msg = 0;
+  struct addrinfo *all = resolve(host, port, AI_PASSIVE);
+  if (!all) return 0;
+  int64_t id = 0;
+  for (struct addrinfo *a = all; a && !id; a = a->ai_next) {
+    int fd = socket(a->ai_family, SOCK_DGRAM, 0), wake[2];
+    if (fd < 0) { last_errno = errno; continue; }
+    if (bind(fd, a->ai_addr, a->ai_addrlen) || pipe(wake)) { last_errno = errno; close(fd); continue; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC); fcntl(wake[0], F_SETFD, FD_CLOEXEC); fcntl(wake[1], F_SETFD, FD_CLOEXEC);
+    last_errno = 0; id = sock_add(fd, wake, UDP);
+  }
+  freeaddrinfo(all);
+  return id;
+}
+void rt_udp_send(int64_t id, Str *host, int64_t port, Str *data) {
+  last_errno = 0; last_msg = 0;
+  struct addrinfo *all = resolve(host, port, 0), *a = all;
+  if (!all) return;
+  Sock s = sock_get(id, UDP);
+  if (s.fd < 0) { fail_with(EBADF, "the socket is closed"); freeaddrinfo(all); return; }
+  struct sockaddr_storage me = {0}; socklen_t k = sizeof me;
+  getsockname(s.fd, (struct sockaddr *)&me, &k);
+  while (a && a->ai_family != me.ss_family) a = a->ai_next;
+  if (!a) fail_with(EAFNOSUPPORT, me.ss_family == AF_INET ? "the host has no IPv4 address, and this socket needs one" : "the host has no IPv6 address, and this socket needs one");
+  else { ssize_t n; do n = sendto(s.fd, data->p, data->n, 0, a->ai_addr, a->ai_addrlen); while (n < 0 && errno == EINTR); if (n < 0) last_errno = errno; }
+  freeaddrinfo(all); sock_put(id);
+}
+// The sender of the last packet. `from_port` is -1 when the time was up.
+static __thread char from_host[128]; static __thread int from_port;
+void rt_udp_recv(Str *o, int64_t id, int64_t ns) {
+  *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0; from_port = -1;
+  Sock s = sock_get(id, UDP);
+  if (s.fd < 0) { fail_with(EBADF, "the socket is closed"); return; }
+  int64_t end = rt_clock_mono() + ns;
+  char *b = malloc(65536); if (!b) die_oom();
+  for (;;) {
+    int64_t left = (end - rt_clock_mono() + 999999) / 1000000;
+    struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
+    int k = poll(p, 2, ns <= 0 ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
+    if (k < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
+    if (p[1].revents) { fail_with(EBADF, "the socket is closed"); break; }
+    if (!k) { if (left > 1000000000) continue; break; }
+    struct sockaddr_storage a; socklen_t m = sizeof a; char port[8];
+    ssize_t n = recvfrom(s.fd, b, 65536, MSG_DONTWAIT, (struct sockaddr *)&a, &m);
+    if (n < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; last_errno = errno; break; }
+    if (getnameinfo((struct sockaddr *)&a, m, from_host, sizeof from_host, port, sizeof port, NI_NUMERICHOST | NI_NUMERICSERV)) continue;
+    from_port = atoi(port);
+    Str r = {b, n, 0}; rt_str_copy(o, &r); break;
+  }
+  free(b); sock_put(id);
+}
+void rt_udp_host(Str *o) { Str r = {from_host, strlen(from_host), 0}; rt_str_copy(o, &r); }
+int64_t rt_udp_port(void) { return from_port; }
 
 // ---- open files and folders
 

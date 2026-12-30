@@ -95,6 +95,29 @@ cap Net:
   fn close(c: Conn)
   fn stop(l: Listener)
 
+struct UdpSocket:
+  id: Int
+  port: Int
+
+# One message, with the address it came from.
+struct Packet:
+  host: Str
+  port: Int
+  data: Str
+
+# UDP. Messages can get lost, arrive twice or in another order, and the address of the sender can be forged.
+cap Udp:
+  # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere, and `::` stands for IPv6. With port 0 the
+  # system picks one.
+  fn open(host: Str, port: Int) -> UdpSocket | IoError
+  # Sends one message. Around 1,200 bytes usually arrive in one piece; the system refuses more than about 65,000. Looks up the
+  # host each time.
+  fn send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError
+  # Waits for the next message, at most `timeout` nanoseconds, or forever with 0. None when the time is up.
+  fn receive(s: UdpSocket, timeout: Int) -> Packet | None | IoError
+  # Also wakes tasks that wait in `receive`, with an error.
+  fn close(s: UdpSocket)
+
 cap Env:
   fn args() -> [Str]
   fn get(name: Str) -> Str | None
@@ -113,6 +136,20 @@ struct FullErr:
 
 struct EmptyErr:
   msg: Str
+
+# Helpers for every union: `x.value_or(other)` and `x.expect(msg)`. As with `?`, the first type is the value.
+fn union_value_or<T, E>(x: T | E, other: T) -> T:
+  match x:
+    v: T -> v
+    E -> other
+
+# Stops the program with `msg` and the reason if there is no value.
+fn union_expect<T, E>(x: T | E, msg: Str, at: Str) -> T:
+  match x:
+    v: T -> v
+    e: E:
+      __panic_at<()>(at, msg + ": " + str(e))
+      panic(msg)
 
 # A number that tasks share. Copies refer to the same number. Each operation is one step for all other tasks, and all tasks
 # see the operations in the same order. Results wrap around when they do not fit.
@@ -283,7 +320,7 @@ fn native_Net_listen(host: Str, port: Int) -> Listener | IoError:
   let id = __net_listen<Int>(host, port)
   if id == 0:
     return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
-  Listener(id: id, port: __net_port<Int>(id))
+  Listener(id: id, port: __net_port<Int>(id, 1))
 
 fn native_Net_accept(l: Listener, timeout: Int) -> Conn | None | IoError:
   let id = __net_accept<Int>(l.id, timeout)
@@ -313,6 +350,29 @@ fn native_Net_close(c: Conn):
 
 fn native_Net_stop(l: Listener):
   __net_close<()>(l.id, 1)
+
+fn native_Udp_open(host: Str, port: Int) -> UdpSocket | IoError:
+  let id = __udp_open<Int>(host, port)
+  if id == 0:
+    return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
+  UdpSocket(id: id, port: __net_port<Int>(id, 3))
+
+fn native_Udp_send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError:
+  __udp_send<()>(s.id, host, port, data)
+  if __failed<Bool>():
+    return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
+  ()
+
+fn native_Udp_receive(s: UdpSocket, timeout: Int) -> Packet | None | IoError:
+  let data = __udp_recv<Str>(s.id, timeout)
+  if __failed<Bool>():
+    return IoError(msg: "cannot receive: " + __last_error<Str>())
+  if __udp_port<Int>() < 0:
+    return None
+  Packet(host: __udp_host<Str>(), port: __udp_port<Int>(), data: data)
+
+fn native_Udp_close(s: UdpSocket):
+  __net_close<()>(s.id, 3)
 
 fn native_Env_args() -> [Str]:
   var out: [Str] = []

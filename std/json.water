@@ -1,7 +1,10 @@
 # JSON as in RFC 8259.
 #
 # `parse` turns a text into a tree. `Reader` walks through a text without building or copying anything: its tokens are
-# positions, and `text[t.start..t.end]` is a view of the text.
+# positions, and `text[t.start..t.end]` is a view of the text. `Stream` reads from a file or a connection, and holds only the
+# part that it works on.
+
+import std.io
 
 struct JsonErr:
   msg: Str
@@ -107,19 +110,18 @@ fn build(r: inout Reader, text: Str, t: Token, depth: Int) -> Json | JsonErr:
         &xs.push(build(&r, text, v, depth + 1)?)
       Json(value: xs)
     's' -> Json(value: unescape(part))
-    'i':
-      match part.parse_int():
-        n: Int -> Json(value: n)
-        ParseError -> Json(value: float_of(part))
-    'f' -> Json(value: float_of(part))
+    'i' | 'f' -> number(part, t.kind)
     't' -> Json(value: true)
     'x' -> Json(value: false)
     _ -> Json()
 
-fn float_of(s: Str) -> F64:
-  match s.parse_float():
-    x: F64 -> x
-    ParseError -> panic("the reader accepted a bad number")
+fn number(s: Str, kind: Char) -> Json:
+  if kind == 'i':
+    match s.parse_int():
+      n: Int:
+        return Json(value: n)
+      ParseError -> ()
+  Json(value: s.parse_float().expect("the reader accepted a bad number"))
 
 # `kind` says what the token is:
 #   '{' '}' '[' ']'  the start or end of an object or array
@@ -225,6 +227,148 @@ struct Reader:
     if kind == 's':
       return Token(kind: kind, start: start + 1, end: end - 1)
     Token(kind: kind, start: start, end: end)
+
+# One token of a `Stream`. `kind` is as in `Token`. `text` is the value of a key or string, and the digits of a number.
+struct Item:
+  kind: Char
+  text: Str
+
+# Reads a document from a handler for `io.Source`; `std/io.water` shows one for a file. It asks for more only when the current
+# token is not complete. A large array works like this:
+#
+#   var s = json.Stream()
+#   &s.next(from)?                 # the `[`
+#   while true:
+#     let t = &s.next(from)?
+#     if t.kind == ']':
+#       break
+#     let v = &s.value(t, from)?   # one element as a tree
+#
+# After an error the stream cannot be used any more. `max` limits the length of one key, string or number.
+struct Stream:
+  size: Int = 65536
+  max: Int = 16777216
+  buf: Str = ""
+  ended: Bool = false
+  reader: Reader = Reader()
+  # How far the string at the position has been searched for its end
+  seen: Int = 0
+  # Line and column of the start of `buf`, less 1
+  line: Int = 0
+  col: Int = 0
+
+  # The next token. After the end of the document it reads on, to check that nothing follows, and gives '.'.
+  fn next(self: inout Self, from: cap io.Source) -> Item | JsonErr | IoError:
+    while not self.ended:
+      self.seen = search(self.buf, self.reader, self.seen)
+      if self.seen < 0:
+        break
+      if self.buf.len() - self.reader.pos > self.max:
+        return self.error(self.reader.pos, "a value is longer than " + str(self.max) + " bytes")
+      let more = from.read(self.size)?
+      if more.is_empty():
+        self.ended = true
+      &self.drop()
+      self.buf += more
+    self.seen = 0
+    var r = self.reader
+    let found = &r.next(self.buf)
+    self.reader = r
+    match found:
+      t: Token:
+        if self.reader.open.len() > MAX_DEPTH:
+          return self.error(t.start, "nested too deeply")
+        let part = self.buf[t.start..t.end]
+        if t.kind == 'k' or t.kind == 's':
+          return Item(kind: t.kind, text: unescape(part))
+        Item(kind: t.kind, text: part)
+      e: JsonErr -> self.moved(e)
+
+  # The whole value that starts with the token `t`.
+  fn value(self: inout Self, t: Item, from: cap io.Source) -> Json | JsonErr | IoError:
+    match t.kind:
+      '{':
+        var ms: [Member] = []
+        while true:
+          let k = &self.next(from)?
+          if k.kind == '}':
+            break
+          let v = &self.next(from)?
+          let value = &self.value(v, from)?
+          &ms.push(Member(key: k.text, value: value))
+        Json(value: ms)
+      '[':
+        var xs: [Json] = []
+        while true:
+          let v = &self.next(from)?
+          if v.kind == ']':
+            break
+          let value = &self.value(v, from)?
+          &xs.push(value)
+        Json(value: xs)
+      's' -> Json(value: t.text)
+      'i' | 'f' -> number(t.text, t.kind)
+      't' -> Json(value: true)
+      'x' -> Json(value: false)
+      '0' -> Json()
+      _ -> panic("no value starts with the token `" + str(t.kind) + "`")
+
+  # Forgets what has been read.
+  fn drop(self: inout Self):
+    let at = self.reader.pos
+    if at > 0:
+      let e = self.error(at, "")
+      self.line = e.line - 1
+      self.col = e.col - 1
+      self.buf = self.buf[at..self.buf.len()]
+      self.reader.pos = 0
+      self.seen = if self.seen > at:
+        self.seen - at
+      else:
+        0
+
+  fn error(self, pos: Int, msg: Str) -> JsonErr:
+    self.moved(error_at(self.buf, pos, msg))
+  fn moved(self, e: JsonErr) -> JsonErr:
+    let col = if e.line == 1:
+      e.col + self.col
+    else:
+      e.col
+    JsonErr(msg: e.msg, line: e.line + self.line, col: col)
+
+# Negative if `text` holds all of the next token, or enough to see that it is wrong. Otherwise the position in a string from
+# which to go on when there is more; `seen` is the one from last time.
+fn search(text: Str, r: Reader, seen: Int) -> Int:
+  var i = skip_space(text, r.pos)
+  var key = r.want == KEY or r.want == KEY_OR_END
+  if r.want == COMMA_OR_END and has(text, i, ','):
+    i = skip_space(text, i + 1)
+    key = r.open[r.open.len() - 1]
+  if i == text.len():
+    return 0
+  if text[i] != 34:
+    # A number or a word ends where something else starts.
+    while i < text.len() and is_word(text[i]):
+      i += 1
+    return if i == text.len():
+      0
+    else:
+      -1
+  i += 1
+  if seen > i:
+    i = seen
+  while i < text.len() and text[i] != 34 and text[i] >= 32:
+    if text[i] == 92:
+      if i + 1 == text.len():
+        return i
+      i += 1
+    i += 1
+  if i == text.len() or key and text[i] == 34 and skip_space(text, i + 1) == text.len():
+    return i
+  -1
+
+fn is_word(c: U8) -> Bool:
+  is_digit(c) or c == 43 or c == 45 or c == 46 or c >= 65 and c <= 90 or c >= 97 and c <= 122
 
 fn has(text: Str, i: Int, c: Char) -> Bool:
   i < text.len() and Char(text[i]) == c

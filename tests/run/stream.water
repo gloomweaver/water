@@ -1,0 +1,96 @@
+import std.io as sio
+import std.json
+
+# Everything a stream says about a text that comes in pieces of `step` bytes
+fn walk(text: Str, step: Int, max: Int) -> Str:
+  var at = 0
+  with from: sio.Source:
+    fn read(n: Int) -> Str | IoError:
+      let end = if at + step < text.len():
+        at + step
+      else:
+        text.len()
+      let s = text[at..end]
+      at = end
+      s
+  var s = json.Stream(max: max)
+  var out = ""
+  while true:
+    match &s.next(from):
+      t: json.Item:
+        if t.kind == '.':
+          break
+        out += str(t.kind) + t.text + " "
+      e: json.JsonErr:
+        return out + str(e.line, e.col, e.msg)
+      e: IoError:
+        return out + e.msg
+  out
+
+# The same from the reader for a whole text
+fn whole(text: Str) -> Str:
+  var r = json.Reader()
+  var out = ""
+  while true:
+    match &r.next(text):
+      t: json.Token:
+        if t.kind == '.':
+          break
+        let part = text[t.start..t.end]
+        out += str(t.kind) + if t.kind == 's' or t.kind == 'k':
+          json.unescape(part)
+        else:
+          part
+        out += " "
+      e: json.JsonErr:
+        return out + str(e.line, e.col, e.msg)
+  out
+
+# Adds up a large array without holding it, and says how much was read before the first element.
+fn sum(n: Int) -> Str | json.JsonErr | IoError:
+  var i = -1
+  var first = 0
+  with from: sio.Source:
+    fn read(max: Int) -> Str | IoError:
+      i += 1
+      if i == 0:
+        return "["
+      if i > n + 1:
+        return ""
+      if i > n:
+        return "{\"n\": 0}]"
+      "{\"n\": " + str(i) + ", \"tags\": [\"a\", null]},"
+  var s = json.Stream()
+  &s.next(from)?
+  var total = 0
+  while true:
+    let t = &s.next(from)?
+    if t.kind == ']':
+      break
+    let v = &s.value(t, from)?
+    if first == 0:
+      first = i
+    total += v.get("n").expect("a member").int().value_or(0)
+  let last = &s.next(from)?
+  str(total, first, last.kind, s.buf.len() < 100)
+
+fn main(io: cap Io):
+  let good = "{\"name\": \"p\\u00e9\\\"nd\", \"ports\" : [80, 443, -1.5e3],\n \"é\": {\"a\": [], \"b\": {}}, \"on\": true,\r\n\"off\":false, \"none\": null , \"\": \"\\\\\"}  "
+  let texts = [good, "1", " -12.5 ", "true", "\"ab\"", "[1,2]", "", " ", "[", "[1", "[1,", "[1,]", "[,1]", "[1 2]", "{\"a\"", "{\"a\":", "{\"a\" 1}", "{\"a\":1,}", "{\"a\":1,2}", "{1:2}", "[1}", "}", "01", "-", "1.", "+1", "tru", "truex", "nul", "\"", "\"\\", "\"\\x\"", "\"\\u12g4\"", "\"\\ud800\"", "\"a\tb\"", "1 2", "[1]\n é", "[\n\n \"é\", é]", "'a'", "[\"a\" \"b\"]"]
+  var bad = 0
+  for t in texts:
+    let want = whole(t)
+    for step in [1, 2, 3, 7, 1000]:
+      let got = walk(t, step, 1000)
+      if got != want:
+        bad += 1
+        io.print(str([t], step, [got], [want]))
+  io.print(str(texts.len(), bad))
+  io.print(walk(good, 3, 1000))
+  io.print(walk("[\"" + "a".repeat(5000) + "\"]", 100, 1000))
+  io.print(walk("[".repeat(600), 100, 1000))
+  io.print(str(sum(1000)))
+
+test "pieces do not matter" (s: Str, step: U8):
+  let text = json.Json(value: [json.Json(value: s), json.Json(value: 1)]).write()
+  assert(walk(text, Int(step) + 1, 1000000) == whole(text))

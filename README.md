@@ -56,7 +56,9 @@ bundles and auto-threading, tasks with
 - `water fmt` rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
   blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
-  a text without building or copying anything, but the text must be in memory as a whole.
+  a text without building or copying anything, but the text must be in memory as a whole. `json.Stream` reads from a file or connection
+  and holds only the current token.
+- `cap Udp`: UDP sockets, without broadcast and multicast.
 - `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
   or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
@@ -77,6 +79,8 @@ bundles and auto-threading, tasks with
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
   the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
   list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.
+- Every union has `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
+  the first type of the union is the value. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error.
 - `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `str(a, b)` makes one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,

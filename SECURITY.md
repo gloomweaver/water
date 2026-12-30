@@ -17,7 +17,7 @@ not mean that somebody tried to break it.
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
 | Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
 | `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Files` | Experimental. Tested with fixed cases. |
-| `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
+| `cap Net`, `cap Udp`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, and **not a sandbox**. See below. |
 | C interop | Experimental, and unsafe by nature. See below. |
 
@@ -40,6 +40,7 @@ not mean that somebody tried to break it.
   whether the library may be called from several threads.
 - **`cap Fs` and `cap Files` are all files.** They are not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
   and note that the check and the use of a path are two steps.
+- **UDP senders can be forged.** The address in a `Packet` proves nothing, so an answer may go to someone who never asked.
 - **`cap Net` is the whole network,** including services that only this computer can reach. Check addresses that come from
   outside before you connect to them.
 - **HTTP servers.** Limits hold for each wait and each message, not for a whole request, so slow clients can occupy all tasks.

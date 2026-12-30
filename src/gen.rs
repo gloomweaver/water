@@ -2670,7 +2670,18 @@ impl Gen {
             }
             _ => {}
         }
-        let prefix = match &t { T::Chan(_) => "chan", T::Str => "str", T::List(_) => "list", _ => return err("E101", pos, format!("`{t}` has no function `{m}`")) };
+        // As with `?`, the first type of a union is the value, and the others say why there is none.
+        let (mut tyargs, mut all) = (tyargs, args.to_vec());
+        if let T::Union(ts) = &t {
+            tyargs = vec![ts[0].clone(), T::union(ts[1..].iter().cloned())];
+            if m == "expect" {
+                argc(1)?;
+                let at = format!("\"{}:{}:{}\"", self.files[pos.file as usize], pos.line, pos.col).replace('\\', "\\\\");
+                all.push(Arg { label: Some("at".into()), value: Expr { pos, kind: ExprKind::Str(at) } });
+            }
+        }
+        let args = &all[..];
+        let prefix = match &t { T::Union(_) => "union", T::Chan(_) => "chan", T::Str => "str", T::List(_) => "list", _ => return err("E101", pos, format!("`{t}` has no function `{m}`")) };
         let Some(Decl::Fun(f)) = self.mods[0].decls.get(&format!("{prefix}_{m}")).cloned() else { return err("E101", pos, format!("`{t}` has no function `{m}`")) };
         mark(false)?;
         self.unshared(None, args)?;
