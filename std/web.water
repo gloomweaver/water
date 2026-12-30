@@ -17,7 +17,7 @@
 # - `GET` also answers `HEAD`, and `ANY` every method.
 # - What fits no route is an `HttpErr` with the status 404, or 405 if there is a route for another method. A `/` at the end counts.
 #
-# Every request runs in a task of its own, and a panic in a handler ends the program.
+# Every request runs in a task of its own, and a crash in a handler ends only this request, with the status 500.
 
 import std.html
 import std.http
@@ -116,7 +116,7 @@ fn kind(name: Str) -> Str:
 # ---- around a server
 
 # Writes an entry into the log for each request, such as `request method=GET path=/notes status=200 ms=0.4`. What stands after `?` is left out,
-# because it can hold what is private. It is an `App` around an `App`, and others can be made in the same way:
+# because it can hold what is private. After a crash in the handler, the entry has the reason and the place as `crash` and `at`. It is an `App` around an `App`, and others can be made in the same way:
 #
 #   with app: http.App = web.Logged.new(inner, log, clock)
 struct Logged:
@@ -130,9 +130,12 @@ struct Logged:
 impl http.App for Logged:
   fn handle(self, req: http.Request) -> http.Response:
     let start = self.clock.monotonic()
-    let res = self.app.handle(req)
+    let done = catch self.app.handle(req)
     let ms = F64((self.clock.monotonic() - start) / 1000) / 1000.0
     with to: log.Log = self.log
+    let res = done else(crash):
+      error(to, "request", method: req.method, path: req.path(), status: 500, ms: ms, crash: crash.msg, at: crash.at)
+      return http.crashed()
     if res.status >= 500:
       error(to, "request", method: req.method, path: req.path(), status: res.status, ms: ms)
     else:

@@ -188,6 +188,9 @@ struct Fx:
   env: Env
   first: Int = 0  # the first origin that belongs to it
   closed: Str = ""  # why `return` does not work here
+  # For the code in a `catch`, where a value of `return` goes, and which ways out it uses besides its end
+  back: Str = ""
+  ways: [Way] = []
   moved: [Moved] = []
   # For each expression with several parts around the current one: the names that more than one part uses.
   multi: [[Str]] = []
@@ -207,6 +210,14 @@ struct Fx:
   place: Str = ""  # the last `dbgloc`
   title: Str = ""  # what a debugger calls it
   sym: Str = ""
+
+# `return`, `break` or `continue` in a `catch`, which the code around it carries out, and the first place of it
+struct Way:
+  code: Int
+  pos: Pos
+const RETURNS = 2
+const BREAKS = 3
+const CONTINUES = 4
 
 # A function with values for its type parameters: those of the struct around it, then its own.
 struct FnRef:
@@ -257,13 +268,14 @@ struct Passed:
   caps: [[Int]]
   pos: Pos
 # What tasks and cleanups need from capabilities: that several threads can use `what`, and that it outlives `scope`, unless that is -1.
-# `by` is "a task" or "a cleanup".
+# `by` is "a task", "a cleanup" or "a `catch`".
 struct Need:
   by: Str
   what: Int
   scope: Int
   name: Str
   pos: Pos
+const CATCH = "a `catch`"
 struct TaskUse:
   name: Str
   from: [[Int]]
@@ -642,6 +654,10 @@ struct Gen:
     let id = self.id!()
     self.fs[self.top].cleanups.push!(Cleanup(id: id, kind: kind, t: t, addr: addr))
     id
+  fn way(self: inout Self, code: Int, pos: Pos):
+    for w in self.fs[self.top].ways:
+      return if w.code == code
+    self.fs[self.top].ways.push!(Way(code: code, pos: pos))
   fn hold_value(self: inout Self, t: Int, addr: Str) -> Int:
     self.hold!(VALUE, t, addr)
   fn hold_texts(self: inout Self):
@@ -751,16 +767,14 @@ struct Gen:
     self.temp!(x)
   fn drop_at(self: inout Self, t: Int, addr: Str):
     return if not self.ts.heap(t)
-    var f = ""
-    if t == STR:
-      f = "$rt_str_drop"
-    else if self.ts.kind(t) == CHAN:
-      f = "$rt_chan_drop"
-    else if self.ts.kind(t) == FN:
-      f = "$rt_fn_drop"
-    else:
-      f = self.helper!("drop", t)
+    let f = self.dropper!(t)
     self.o!("call {f}(l {addr})")
+  # The function that frees a value of a type
+  fn dropper(self: inout Self, t: Int) -> Str:
+    return "$rt_str_drop" if t == STR
+    return "$rt_chan_drop" if self.ts.kind(t) == CHAN
+    return "$rt_fn_drop" if self.ts.kind(t) == FN
+    self.helper!("drop", t)
   # Leaves the cleanups from index `from` on. `v` is a value that must outlive them.
   fn close(self: inout Self, from: Int, value: sink V) -> V:
     var v = value

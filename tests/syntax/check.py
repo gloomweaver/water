@@ -325,7 +325,7 @@ def body(p, ind, raw):
 
 # ---------------------------------------------------------------- core grammar
 
-RESERVED = set("""and arena as break cap comptime const continue else false fn for if import in inout is let
+RESERVED = set("""and arena as break cap catch comptime const continue else false fn for if import in inout is let
 macro match not or quote return sink struct then true type var while with""".split())
 MODES = {"let", "inout", "sink"}
 ASSIGN = {"=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="}
@@ -647,6 +647,13 @@ class P:
                 b = self.p; e = self.prefix()
                 if o == "&" and self.method_call(self.n[b:self.p]): self.fail("G014", self.n[b].pos)
                 return S(d, e)
+        if self.eat("catch"):
+            if self.head or not self.kind("block"): return S("catch", self.prefix())
+            b, e = self.body(), []
+            if self.sibs and not self.peek() and self.idx + 1 < len(self.sibs):
+                g = self.sibs[self.idx + 1]; q = P(g.kids, g.pos, self.sibs, self.idx + 1)
+                if q.is_("else"): e = [q.otherwise()]; q.done(); self.idx = q.idx
+            return S("catch", b, *e)
         return self.postfix()
     def method_call(self, ns):
         if ns[0].kind == "op" or ns[0].text in RESERVED: return False

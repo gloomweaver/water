@@ -12,6 +12,9 @@ fixes things.
 
 **New:**
 
+* `catch run(job) else(crash):`, or `catch:` with a block, keeps a crash inside, such as an index out of range. Tasks in it end, cleanups run, and its memory is given back.
+  `catch` is a reserved word now. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
+* `http.serve` answers a request whose handler crashes with the status 500 and goes on. Before, the whole server ended.
 * Tasks are light. `Scope.default()` runs them on as many threads as there are cores, so starting one and switching between them takes well under a microsecond. Before,
   every task was a thread of the system. Programs stay as they are, with two differences: a task has 1 MiB of stack, and it may go on in another thread after it
   waited. `Scope.threads()` still gives each task a thread.

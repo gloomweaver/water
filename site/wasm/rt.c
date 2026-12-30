@@ -65,6 +65,7 @@ Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 
 static __thread jmp_buf *catcher;
 static __thread char failure[4096];
+static int catches;  // how many `catch` are open
 // Water functions that C may call until the current calls of C functions return, innermost first
 typedef struct Callback { struct Callback *next; int64_t site; void *f; } Callback;
 static __thread Callback *callbacks;
@@ -77,6 +78,7 @@ void rt_fail(const char *pos, const char *msg, int64_t n) {
   if (catcher) { snprintf(failure, sizeof failure, "%s: %.*s", pos, (int)n, msg); longjmp(*catcher, 1); }
   fflush(stdout);
   fprintf(stderr, "%s: panic: %.*s\n", pos, (int)n, msg);
+  if (catches) fputs("`catch` cannot stop a crash in the browser yet\n", stderr);
   exit(101);
 }
 void rt_panic(const char *pos, Str *s) { rt_fail(pos, s->p, s->n); }

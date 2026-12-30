@@ -180,10 +180,10 @@ The core grammar operates on reader trees, not raw text. Notation: `'x'` is an a
 ### 2.1 Reserved Words
 
 ```text
-and      arena    as       break    cap      comptime const    continue else
-false    fn       for      if       import   in       inout    is       let
-macro    match    not      or       quote    return   sink     struct   then
-true     type     var      while    with
+and      arena    as       break    cap      catch    comptime const    continue
+else     false    fn       for      if       import   in       inout    is
+let      macro    match    not      or       quote    return   sink     struct
+then     true     type     var      while    with
 
 ```
 
@@ -312,14 +312,14 @@ Precedence from loosest (0) to tightest (14):
 | 10 | `<<` `>>` | left |
 | 11 | `+` `-` `+%` `-%` | left |
 | 12 | `*` `/` `%` `*%` | left |
-| 13 | `-` `~` `&` | prefix |
+| 13 | `-` `~` `&` `catch` | prefix |
 | 14 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
 
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
 ```ebnf
 primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {expr} ']'
-          | if | match | lambda | short | quote | comptime_expr | macrovalue
+          | if | match | lambda | short | quote | comptime_expr | macrovalue | catch
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
 comptime_expr = 'comptime' '(' expr ')' | 'comptime' BLOCK(stmt)
@@ -328,12 +328,14 @@ call      = expr '(' {arg} ')' [BLOCK(stmt)]
 if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
 else      = 'else' BLOCK(stmt) | 'else' if
 match     = 'match' expr BLOCK(arm)
+catch     = 'catch' expr | 'catch' BLOCK(stmt) ['else' ['(' NAME ')'] BLOCK(stmt)]
 lambda    = 'fn' '(' {param} ')' ['->' type] BLOCK(stmt)
 quote     = 'quote' BLOCK(any)
 
 ```
 
 * **`else` attachment:** `else` is a separate `Group` immediately following a `Group` that ends in an `if` (including `let x = if ready:` or `return if ready:`). Inside brackets there is no following `Group`, so an `if` inside brackets cannot have an `else`.
+* **`else` after a `catch` block** is a `Group` of its own in the same way. Section 2.9 describes `catch`.
 * **One-line choice:** `if c then a else b` needs its `else`, which stands in the same `Group`. Only the chosen side runs. There are still no one-line blocks after `:`.
 * **Text:** The value of a `text` node is a `Str`. Each hole is converted as `str(value)` does it, from left to right. There are no format options; call a function for that. Test names, `#import` and patterns take strings without holes.
 * **Short functions:** `xs.map(x => x.name)`, `xs.fold(0, (sum, x) => sum + x)`, `run(() => tick(clock))`. The parameter types come from the function type that is expected there, and it is an error if there is none. The result type comes from there too, or from the body where a generic function leaves it open; such a body cannot use `?`. Everything else is as for `fn` literals, including what they may capture. A body with statements needs the `fn` form.
@@ -860,7 +862,8 @@ struct Db:
 ```
 
 * **When:** Cleanups run after all tasks of the scope have ended, the last one that was registered first. It does not matter how the block ends: normally, through `return`, `break` or `continue`, or through `?`. Tasks may register cleanups too, and so may cleanups.
-* **Not when the program stops:** After `panic`, an overflow or Ctrl-C the program ends at once, and no cleanup runs. The system closes files and connections then, but a temporary folder stays.
+* **After a crash** inside a `catch`, the cleanups of the scopes in it run (see [below](#crashes-and-catch)).
+* **Not when the program stops:** After a crash without a `catch`, or Ctrl-C, the program ends at once, and no cleanup runs. The system closes files and connections then, but a temporary folder stays.
 * **`Cleanup`:** `on_exit` returns one. `cancel()` takes the function out of the scope again, and says whether it was still there. This is how `close` above works only once.
 * **Lifetime:** A struct with a `Cleanup` belongs to the scope, so it cannot leave the block, and cannot go into a list or a `var` (error `E105`). After it was passed to a `sink` parameter, such as `self` of `close`, it cannot be used any more (`E107`). A function that only borrows it cannot pass it to a `sink` parameter.
 * **Captures:** as in tasks. The function has its own copy of the variables, and a function literal written directly in `scope.on_exit(...)` may use capabilities that were bound before the scope. All cleanups of a scope run one after the other, so a handler that changes a variable is fine.
@@ -912,7 +915,41 @@ fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
 
 ```
 
-A task that fails an assertion or panics stops the whole program.
+#### Crashes and `catch`
+
+A *crash* is what a mistake in the program leads to: `panic`, a failed `assert`, an index out of range, a number that does not fit. It ends the program, unless it happens inside a `catch`. Then it ends only what is inside.
+
+```water
+catch run(job) else(crash):
+  log.error("job failed", why: crash.msg, at: crash.at)
+  continue
+
+```
+
+With a `Block`, everything in it is inside:
+
+```water
+let total = catch:
+  let data = load(path, fs)?
+  add_up(data)
+else(crash):
+  0
+
+```
+
+* **Result:** `catch` gives a `T | Crash`, where `T` is the type of the expression or of the last line of the `Block`. `Crash` is an error like any other: `else(crash):`, `match`, `??` and `is` take it apart, and dropping it is an error (`E139`). `crash.msg` says what happened, and `crash.at` where: `shop.water:27:18`.
+* **How far it reaches:** `catch` in front of an expression covers all of it, also the arguments and every call in `a.b(c()).d()`. It binds like the sign in `-x`, so `catch f(x) ?? 0` is `(catch f(x)) ?? 0`, and in `catch f(x)?` the `?` sees only the errors of `f`. `(catch f(x))?` passes on a `Crash`, too.
+* **Two kinds of `else`:** On the line of the expression, it is the `else` of section 2.6, whose `Block` has to leave. After the `Block` of a `catch`, it is the other branch, as after an `if`: it can go on, and its last line is the value.
+* **`return`, `break`, `continue` and `?`** in the `Block` leave it as they leave any other. That is no crash, and what they return is not caught.
+* **Variables from outside** can be read inside, but not changed: no assignment, no `&x` and no `x.f!()`. A crash could leave them half changed. The value of the `Block` is the way out. A `sink` parameter gets a copy, so `job` is still there after `catch run(job)`. For capabilities the same rule holds as in tasks: a handler that changes a variable from outside is rejected.
+* **Tasks** that were started inside belong to the `catch`. If one of them crashes, everything inside ends. The other tasks end the next time they wait. One that computes goes on until then, and one that waits for a file or for C code until that is done. `catch` goes on after all of them have ended. A task that was started in a scope from outside is not inside.
+* **Cleanups:** Once the tasks of a scope have ended, its cleanups run, the last one that was registered first. If one of them crashes, the others still run, and the first crash is the result.
+* **Nested:** A crash ends the innermost `catch` around it.
+* **Memory** that was taken inside is given back, all at once.
+* **What stays:** What went out before the crash stays there: values in channels, files, and what was sent. A task that took a value out of a channel in order to put it back, and crashed before it did, leaves the others waiting. A cleanup can put a value there or close the channel.
+* **What no `catch` stops:** a stack that is full, memory that is used up, a crash in C code, a crash in a Water function that C called, and the lockdown. They end the program.
+
+`catch` is for mistakes that should not take everything else along, such as one request of a server. What can go wrong in a correct program is an error in the result type.
 
 #### Backends
 

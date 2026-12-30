@@ -1,0 +1,127 @@
+# Crashes while tasks sleep or wait for connections, in a server, and without a `catch`
+import std.http
+import std.log
+import std.sched
+import std.web
+
+fn index(xs: [Int], i: Int) -> Int:
+  xs[i]
+
+fn sleeps(clock: cap Clock) -> Int:
+  let start = clock.monotonic()
+  let r = catch:
+    with scope = Scope.default()
+    for i in 0..5:
+      scope.spawn(fn():
+        clock.sleep(60.s)
+      )
+    clock.sleep(5.ms)
+    panic("wake up")
+  assert r.msg == "wake up"
+  let more = catch:
+    with scope = Scope.threads()
+    scope.spawn(fn():
+      clock.sleep(60.s)
+    )
+    clock.sleep(5.ms)
+    panic("wake up")
+  assert more.msg == "wake up"
+  (clock.monotonic() - start) / 1.s
+
+fn sockets(net: cap Net) -> () | NetError:
+  let server = net.listen("127.0.0.1", 0)?
+  for threads in [false, true]:
+    let r = catch:
+      if threads:
+        with scope = Scope.threads()
+        scope.spawn(fn():
+          let _ = net.accept(server, 0)
+        )
+        panic("no more")
+      else:
+        with scope = Scope.default()
+        scope.spawn(fn():
+          let _ = net.accept(server, 0)
+        )
+        panic("no more")
+    assert r.msg == "no more"
+  # The server still works.
+  with scope = Scope.default()
+  let port = server.port
+  scope.spawn(fn():
+    let c = net.connect("127.0.0.1", port, 0) else:
+      return
+    let _ = net.write(c, "hello")
+    net.close(c)
+  )
+  let c = net.accept(server, 0) else:
+    return ()
+  assert net.read(c, 100)? == "hello"
+  net.close(c)
+  ()
+
+cap Notes:
+  fn get(i: Int) -> Str
+
+# Asks a server with `app`, which crashes for some of the requests.
+fn ask(app: cap http.App, io: cap Stdio, net: cap Net) -> () | NetError:
+  let l = net.listen("127.0.0.1", 0)?
+  with scope = Scope.default()
+  scope.spawn(fn():
+    let _ = http.serve(l, http.Limits(), app, net)
+  )
+  for path in ["/", "/note?i=1", "/note?i=7", "/note"]:
+    match http.get("http://127.0.0.1:{l.port}{path}", net):
+      r: http.Response -> io.print("{path}: {r.status} {r.body.trim()}")
+      e: http.HttpErr | NetError -> io.print(str(e))
+  net.stop(l)
+
+struct RoundRobin:
+  private waiting: Chan<sched.Task>
+impl sched.Scheduler for RoundRobin:
+  fn ready(self, task: sched.Task):
+    let _ = self.waiting.send(task)
+  fn next(self, worker: Int) -> sched.Task?:
+    match self.waiting.try_recv():
+      t: sched.Task -> t
+      _ -> None
+
+# Tasks in an order of our own, some of which crash
+fn in_order(io: cap Stdio):
+  let r = catch:
+    let ch = Chan.new<Int>(3)
+    with scope = sched.scope(RoundRobin(waiting: Chan.new<sched.Task>(100)), 1)
+    for i in 0..3:
+      scope.spawn(fn():
+        let _ = ch.send(i)
+        if i == 1:
+          panic("task {i}")
+        let _ = ch.recv()
+        let _ = ch.recv()
+        let _ = ch.recv()
+      )
+    "not this"
+  io.print("{r is Crash}")
+
+fn main(io: cap Stdio, clock: cap Clock, net: cap Net):
+  io.print("slept {sleeps(clock)} s")
+  io.print(str(sockets(net)))
+  in_order()
+  with notes = Notes:
+    fn get(i: Int) -> Str:
+      ["first", "second"][i]
+  with app = http.App:
+    fn handle(req: http.Request) -> http.Response:
+      return http.reply(notes.get((req.query("i") ?? "0").parse_int() ?? 0) + "\n", "text/plain") if req.path() == "/note"
+      http.reply("hello\n", "text/plain")
+  io.print(str(ask(app)))
+  with still = Clock:
+    fn now() -> Int:
+      0
+    fn monotonic() -> Int:
+      0
+  with to: log.Log = log.text(log.INFO, io, still)
+  with logged: http.App = web.Logged.new(app, to, still)
+  io.print(str(ask(logged)))
+  catch index([1], 5) else(crash):
+    return io.print("{crash.msg} at {crash.at}")

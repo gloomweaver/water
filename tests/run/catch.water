@@ -1,0 +1,299 @@
+# `catch`: what it gives, and what happens to tasks, channels and cleanups around a crash
+struct Order:
+  id: Int
+  items: [Str]
+
+error Gone:
+  id: Int
+
+cap Shelf:
+  fn get(i: Int) -> Str
+
+fn index(xs: [Int], i: Int) -> Int:
+  xs[i]
+
+fn find(id: Int) -> Order | Gone:
+  return Gone(id: id) if id == 0
+  if id < 0:
+    panic("no order {id}")
+  Order(id: id, items: ["tea", "the long name of an item {id}, which needs memory"])
+
+fn name(id: Int) -> Str | Gone:
+  let o = catch find(id)? else(crash):
+    return "crashed: {crash.msg}"
+  o.items.join(", ")
+
+fn early(xs: [Int], i: Int) -> Str:
+  let n = catch:
+    return "early {i}" if i == 7
+    xs[i] * 2
+  else(crash):
+    -1
+  "n = {n}"
+
+test "a value or a crash":
+  let xs = [1, 2, 3]
+  let a = catch index(xs, 1)
+  assert a is Int
+  let b = catch index(xs, 9)
+  match b:
+    Int -> panic("it has to crash")
+    c: Crash:
+      assert c.msg == "index 9 is out of range for length 3"
+      assert c.at.ends_with("catch.water:13:3")
+
+test "errors stay errors":
+  assert name(3)? == "tea, the long name of an item 3, which needs memory"
+  assert name(-4)? == "crashed: no order -4"
+  assert name(0) is Gone
+  let all = catch find(0)
+  assert all is Gone
+
+test "ways out of a block":
+  let xs = [1, 2, 3]
+  assert early(xs, 1) == "n = 4"
+  assert early(xs, 7) == "early 7"
+  assert early(xs, 8) == "n = -1"
+  var sum = 0
+  for i in 0..10:
+    let x = catch:
+      continue if i == 1
+      break if i == 6
+      xs[i]
+    else:
+      100
+    sum += x
+  assert sum == 304
+
+fn deep(xs: [Int], i: Int) -> Str:
+  for k in 0..3:
+    let got = catch:
+      let inner = catch:
+        return "from the inside: {xs[k]}" if i == 0
+        break if i == 1
+        xs[i]
+      else(crash):
+        panic("again, " + crash.msg)
+      inner
+    else(crash):
+      return crash.msg
+    return "{got}"
+  "after the loop"
+
+test "one in another":
+  let xs = [5, 6, 7]
+  assert deep(xs, 0) == "from the inside: 5"
+  assert deep(xs, 1) == "after the loop"
+  assert deep(xs, 2) == "7"
+  assert deep(xs, 3) == "again, index 3 is out of range for length 3"
+
+struct Tree:
+  name: Str
+  kids: [Tree]
+
+fn grow(n: Int) -> Tree:
+  var t = Tree(name: "a tree of the height {n}, with a long name", kids: [])
+  if n > 0:
+    t.kids.push!(grow(n - 1))
+    t.kids.push!(grow(n - 1))
+  t
+
+fn count(t: Tree) -> Int:
+  var n = t.name.len()
+  for k in t.kids:
+    n += count(k)
+  n
+
+test "values come out whole":
+  let t = (catch grow(6)) else:
+    panic("no")
+  assert count(t) == count(grow(6))
+  let big = (catch "0123456789".repeat(1000000)) else:
+    panic("no")
+  assert big.len() == 10000000
+  let m = catch:
+    var m = Map<Str, [Str]>()
+    for i in 0..200:
+      m.set!("key {i} with some more text", ["{i}", "a value that is not short {i}"])
+    m
+  else:
+    panic("no")
+  assert m.len() == 200
+  assert m["key 150 with some more text"][1] == "a value that is not short 150"
+  let word = "a word from outside, long enough"
+  let f = catch:
+    let more = "{word} and {word}"
+    fn(n: Int) -> Str:
+      "{more} {n}"
+  else:
+    panic("no")
+  assert f(3) == "a word from outside, long enough and a word from outside, long enough 3"
+  let part = catch word[2..6] else:
+    panic("no")
+  assert part == "word"
+  let o: Str? = catch:
+    let x: Str? = "some {word}"
+    x
+  else:
+    None
+  let text = o ?? ""
+  assert text.len() == 5 + word.len()
+
+test "what is outside stays":
+  let word = "a word from outside, long enough"
+  for i in 0..100:
+    let n = catch:
+      let copy = word + "{i}"
+      let list = [copy, word, copy]
+      list[i % 6].len()
+    else:
+      0
+    assert n == (if i % 6 > 2 then 0 else if i % 6 == 1 then 32 else 32 + "{i}".len())
+  assert word == "a word from outside, long enough"
+
+test "stand-ins":
+  with shelf = Shelf:
+    fn get(i: Int) -> Str:
+      ["one", "two"][i] + " with a longer text behind it"
+  let a = catch shelf.get(1) ?? ""
+  assert a == "two with a longer text behind it"
+  let b = catch shelf.get(2)
+  assert b is Crash
+
+test "cleanups run, the last one first":
+  let log = Chan.new<Str>(10)
+  let r = catch:
+    with scope = Scope.default()
+    scope.on_exit(fn():
+      let _ = log.send("first")
+    )
+    scope.on_exit(fn():
+      let _ = log.send("second")
+    )
+    [1][scope_size(3)]
+  assert r is Crash
+  assert log.recv()? == "second"
+  assert log.recv()? == "first"
+
+fn scope_size(n: Int) -> Int:
+  n * 2
+
+test "a cleanup that crashes":
+  let log = Chan.new<Str>(10)
+  let r = catch:
+    with scope = Scope.default()
+    scope.on_exit(fn():
+      let _ = log.send("still runs")
+    )
+    scope.on_exit(fn():
+      panic("in a cleanup")
+    )
+    panic("the first one")
+  assert r.msg == "the first one"
+  assert log.recv()? == "still runs"
+
+test "tasks end with the block":
+  for round in 0..50:
+    let ch = Chan.new<Str>(1)
+    let r = catch:
+      with scope = Scope.default()
+      for i in 0..8:
+        scope.spawn(fn():
+          # These wait for something that never comes.
+          let _ = ch.recv()
+          panic("nobody sends")
+        )
+      scope.spawn(fn():
+        panic("task {round}")
+      )
+      "not the result"
+    match r:
+      Str -> panic("a task crashed")
+      Crash(msg) -> assert(msg == "task {round}")
+
+test "threads end with the block":
+  for round in 0..20:
+    let ch = Chan.new<Str>(1)
+    let r = catch:
+      with scope = Scope.threads()
+      for i in 0..4:
+        scope.spawn(fn():
+          let _ = ch.recv()
+        )
+      panic("round {round}")
+    assert r.msg == "round {round}"
+
+test "what tasks give":
+  let sum = catch:
+    let ch = Chan.new<[Str]>(4)
+    with scope = Scope.default()
+    for i in 0..100:
+      scope.spawn(fn():
+        let _ = ch.send(["{i}", "with a text that needs memory {i}"])
+      )
+    var n = 0
+    for i in 0..100:
+      n += ch.recv()?[1].len()
+    n
+  else:
+    0
+  assert sum == 100 * "with a text that needs memory ".len() + 10 + 180
+
+test "a value that was sent is safe":
+  let ch = Chan.new<[Str]>(1000)
+  for i in 0..500:
+    let r = catch:
+      let xs = ["number {i}", "and a text that is longer than others {i}", "x".repeat(3000)]
+      let n = xs.len()
+      let _ = ch.send(xs)
+      [n][n + i]
+    assert r is Crash
+  for i in 0..500:
+    let xs = ch.recv()?
+    assert xs[0] == "number {i}" and xs[1].ends_with("others {i}") and xs[2].len() == 3000
+
+test "what came from a channel is freed or kept":
+  let ch = Chan.new<Str>(10)
+  for i in 0..100:
+    ch.send("a text for the code in the catch {i}" + "x".repeat(i * 40))?
+    let r = catch:
+      let s = ch.recv()?
+      if i % 2 == 0:
+        panic("away")
+      s
+    match r:
+      s: Str -> assert(s.len() == 33 + "{i}".len() + i * 40)
+      Crash -> assert(i % 2 == 0)
+
+test "in a task":
+  let out = Chan.new<Str>(100)
+  if true:
+    with scope = Scope.default()
+    for i in 0..40:
+      scope.spawn(fn():
+        let r = catch:
+          let s = "task {i} says something"
+          if i % 2 == 1:
+            panic("task {i}")
+          s
+        else(crash):
+          crash.msg + " crashed"
+        let _ = out.send(r)
+      )
+  var crashed = 0
+  for i in 0..40:
+    if out.recv()?.ends_with("crashed"):
+      crashed += 1
+  assert crashed == 20
+
+test "arenas":
+  for i in 0..50:
+    let r = catch:
+      arena a:
+        let s = "x".repeat(1000, in: a)
+        if i % 2 == 0:
+          panic("{s.len()}")
+        s.len()
+    match r:
+      n: Int -> assert(n == 1000)
+      Crash(msg) -> assert(msg == "1000")

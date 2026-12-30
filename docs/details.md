@@ -121,8 +121,7 @@ bundles and auto-threading, tasks with
 
 **Partial**
 
-- Tasks: a panic in a task stops the program. Nothing
-  cancels a task, so a scope that is left while a task waits on an open channel never ends.
+- Tasks: nothing cancels a task from outside, except a crash inside the same `catch`, so a scope that is left while a task waits on an open channel never ends.
   C code reached through `cap Ffi.Unsafe` must be safe to call from several threads.
 - Macros that compute run as separate native processes with a time limit, in a sandbox of the operating system, and with only
   the capabilities that `project.water` gives them. Such a macro cannot use code that itself needs a macro
@@ -167,6 +166,7 @@ bundles and auto-threading, tasks with
   literal written directly in `scope.spawn(...)` can, under the rules of section 2.9.
 - Memory outside an arena is freed when the variable or temporary that owns it goes away, or when its value is replaced.
   Nothing is scanned at run time, and only channels count their handles. A program stopped by a failed assertion or another panic frees nothing.
+  A `catch` gives back what was taken in it, see [below](#the-heap-of-a-catch).
 - Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
   new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
 - If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.
@@ -209,10 +209,41 @@ bundles and auto-threading, tasks with
 - A Water function can be passed where C wants a function pointer. Pointers arrive as `CPtr`, integers of up to 32 bits may be
   `Int`, and it may take `ffi: cap Ffi.Unsafe` last. A function that captures something can only be called until the C function that
   got it returns, on the same thread; a later call stops the program. A function literal written directly in the call may use
-  capabilities from outside. A panic in a callback ends the program.
+  capabilities from outside. A panic in a callback ends the program, also inside a `catch`.
 - `ffi.load<T>(p)` and `ffi.store(p, value)` read and write C memory, and `p.add(bytes)` moves a pointer. `T` is a number,
   `Bool`, `CPtr` or a struct of these. Only null is checked.
 - C integers of up to 32 bits come back as `Int`. An argument that does not fit its parameter stops the program.
+
+## How `catch` works
+
+The code inside a `catch` is a function of its own, which reads the variables around it where they are. The runtime calls it (`run_caught` in `runtime/rt.c`), and it returns a number that
+says how it ended: normally, or with a `return`, `break` or `continue` that the code around it then carries out. There are no tables for unwinding, and the backends know nothing of `catch`.
+
+A crash inside goes these steps:
+
+1. It is noted in the `catch`, with its message and place, which are kept outside of the heap below. Only the first one counts.
+2. Tasks of this `catch`, and of those nested in it, that wait for a channel, a socket or the clock are taken out of their lines. They crash as well, without a message. Each wait looks for this first, so
+   none begins after the crash.
+3. The task that crashed ends its open scopes, the innermost first: it waits for their tasks and runs their cleanups. **This happens on top of the frames that crashed**, which are still in place, because
+   cleanups use capabilities that stand there. Each cleanup runs in a `catch` of its own, which the crash around it does not reach.
+4. Only then the stack goes back to where the `catch` began, or the task ends if it is another one.
+
+### The heap of a `catch`
+
+Nobody knows who owns what at the moment of a crash. A value can even be there twice, in the middle of a `sort`. So the runtime does not look for owners. Everything that is allocated inside a `catch`
+comes from a heap that belongs to it, and the end of the `catch`, with or without a crash, drops this heap as a whole.
+
+* **Pages:** The heap has pages of 64 KiB and takes the first one with the first allocation. Small blocks, up to 1 KiB, are cut off one after the other. Eight bytes before each say how large it is. A freed
+  block goes into a list for its size and is used again, so a loop inside a `catch` does not grow. At the end the pages go to the next `catch`, without a call of the system.
+  After a peak, those that nobody needs any more go back to the system within a few seconds. All pages lie in one range of
+  addresses, so one comparison tells whether a block is from there.
+* **Large blocks** come from the `malloc` of the system, and the `catch` keeps a set of them. The same set has the blocks that came in through a channel, and there is a count for each handle of a channel. After a crash, the runtime frees what is left in the set
+  and gives back the handles.
+* **What leaves:** The result, and each value that is sent into a channel, must not stay in the heap. The runtime walks through the value, copies its small blocks out, and takes the large ones out of the set, which copies nothing.
+  Functions for tasks and cleanups of a scope outside are copied to the outside at once.
+* **Which task may touch it:** Each task inside a `catch` has a heap of its own, so allocating needs no lock. A task that frees a block of another one puts it into a list there, with one atomic operation, and the
+  other task takes it from the list when it runs out of blocks. The heap of a task that ended goes to the next one in the same `catch`. All of them are dropped together, after the last task has ended.
+* **Outside of a `catch`** nothing changes: memory comes from `malloc`. Each allocation and each free looks whether there is a `catch`.
 
 ## Layout
 

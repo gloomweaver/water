@@ -32,6 +32,7 @@ If a test fails, the command ends with the code 1. A program that is built has n
 * `assert` takes any `Bool`. For a single comparison, such as `==` or `<`, the message shows both sides.
 * `?` works in a test: an error makes the test fail, and the message shows the error. So `assert load(fs)? == "dark mode"` needs no `match`.
 * Everything else that stops a program makes a test fail too, such as an index out of range. The other tests go on.
+* `assert catch average([]) is Crash` says that something has to crash.
 * Nothing stops a test that never ends.
 * `dbg(x)` prints a value and its place. `build --release` refuses a program with a `dbg` in it.
 

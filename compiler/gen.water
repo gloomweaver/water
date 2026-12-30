@@ -626,7 +626,7 @@ fn branches_at_end(s: Stmt) -> Bool:
     _ -> false
 fn is_branch(e: Expr) -> Bool:
   match e.kind:
-    ast.If | ast.Match -> true
+    ast.If | ast.Match | ast.Catch -> true
     _ -> false
 fn declares(s: Stmt) -> Bool:
   match s.kind:
@@ -695,6 +695,10 @@ fn missed(g: inout Gen, s: Stmt):
 
 fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
   let t = g.fs[g.top].ret
+  let to = g.fs[g.top].back
+  if to != "":
+    g.way!(emit.RETURNS, pos)
+    return hand_over(&g, p, v, t, to, emit.RETURNS, pos)
   let c = g.conv!(p, v, t, pos)?
   stays(g, c, g.fs[g.top].first, pos)?
   var x = outlive(&g, c, pos, "the function returns")?
@@ -714,6 +718,23 @@ fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
     g.o!("ret")
   else:
     g.o!("ret " + x.r)
+  g.die!()
+  ()
+
+# Ends the code of a `catch` with a value of type `t` for the code around it, at `to`.
+fn hand_over(g: inout Gen, p: Prog, v: sink V, t: Int, to: Str, code: Int, pos: Pos) -> () | Error:
+  let c = g.conv!(p, v, t, pos)?
+  stays(g, c, g.fs[g.top].first, pos)?
+  var x = outlive(&g, c, pos, "the `catch` does")?
+  if x.shared != OWN and not x.whole:
+    x = g.copy!(x)
+  let early = not g.ts.heap(t)
+  if early:
+    g.store!(t, x.r, to)
+  g.cleanup!(0, x.life)
+  if not early:
+    g.store!(t, x.r, to)
+  g.o!("ret {code}")
   g.die!()
   ()
 
@@ -963,6 +984,13 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
 
 fn jump(g: inout Gen, out: Bool, pos: Pos) -> () | Error:
   let i = g.fs[g.top].loops.len() - 1
+  if i < 0 and g.fs[g.top].back != "":
+    let code = if out then emit.BREAKS else emit.CONTINUES
+    g.way!(code, pos)
+    g.cleanup!(0, 0)
+    g.o!("ret {code}")
+    g.die!()
+    return ()
   return fail("E112", pos, "this is not inside a loop") if i < 0
   if out:
     g.fs[g.top].loops[i].broke = true
@@ -1367,6 +1395,7 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     d: ast.Do -> block(&g, p, d.body, w)
     q: ast.Quote -> quoted(&g, p, q)
     c: ast.Comptime -> comptime_value(&g, p, c, w, e.pos)
+    c: ast.Catch -> catch_value(&g, p, c, w, e.pos)
 
 # The values in a text. There are fewer than parts if one never comes.
 fn parts_of(g: inout Gen, p: Prog, parts: [Expr]) -> [V] | Error:
@@ -2496,6 +2525,113 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   g.fs[g.top].dead = false
   g.place!(ok)
   kept_part(&g, v, ts, kept)
+# `catch run()` and `catch:`. The code becomes a function of its own, which reaches the variables around it as a handler does and says how
+# it ended. The runtime calls it, and comes back here after a crash as well.
+fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> V | Error:
+  for u in walk.of_block(c.body):
+    if u.change and is_local(&g, u.name)?:
+      return fail("E104", u.name.pos, "`{u.name.s}` is from outside this `catch`, so it cannot change here: a crash could leave it half changed. Let the `catch` give the new value")
+  let other = not c.other.is_empty()
+  var w = want
+  if not other:
+    # The value or a `Crash`, so that nobody drops the crash without a word
+    w = ANY
+    if want >= 0:
+      let ms = g.ts.members(want).filter(m => g.ts.all[m].id != "::Crash")
+      if ms.len() > 0:
+        w = g.union!(p, ms)
+  let ret = g.fs[g.top].ret
+  let lent = g.fs[g.top].locals.map(l => l.lent)
+  let sym = "$catch" + str(g.id!())
+  let to = "%to" + str(g.id!())
+  let back = "%back" + str(g.id!())
+  var fx = g.fx(ret, g.fs[g.top].env, emit.BY_REF)
+  fx.closed = g.fs[g.top].closed
+  fx.back = back
+  g.push_fx!(fx)
+  debug.begin(&g, p, sym, debug.inner(g), pos)
+  let v = block(&g, p, c.body, w)?
+  let ends = v.t != NEVER
+  let t = if w == DROP then UNIT else if w == ANY then v.t else w
+  if not g.fs[g.top].dead:
+    if t == ARENA or g.ts.is_cap(t) or g.ts.scoped(t):
+      return fail("E105", pos, "a `catch` cannot give `{g.ts.show(t)}`")
+    hand_over(&g, p, v, t, to, 0, c.body[c.body.len() - 1].pos)?
+  g.o!("hlt")
+  let done = g.finish!(sym, "l %env, l {to}, l {back}", INT)
+  for i in 0..lent.len():
+    g.fs[g.top].locals[i].lent = lent[i]
+
+  let env = g.slot!(done.cap_size)
+  for x in done.captures:
+    g.store_int!(x.from.addr, g.add!(env, x.off))
+    if g.ts.holds(x.local.t):
+      for from in g.origin_of!(x.from.t, x.from.addr):
+        for o in from:
+          g.needs.push!(emit.Need(by: emit.CATCH, what: o, scope: -1, name: x.local.name, pos: pos))
+  let returns = reader.any(done.ways, x => x.code == emit.RETURNS)
+  let crash = g.ts.struct_of!(p, 0, "Crash", [])
+  g.ts.finish!(p)
+  let slot = if ends then g.slot_for!(t) else "0"
+  let result = if returns then g.slot_for!(ret) else "0"
+  let why = g.slot_for!(crash)
+  let rec = g.slot!(56)
+  g.store_int!(sym, rec)
+  g.store_int!(env, g.add!(rec, 8))
+  g.store_int!(slot, g.add!(rec, 16))
+  g.store_int!(result, g.add!(rec, 24))
+  let drop_out = if ends and g.ts.heap(t) then g.dropper!(t) else "0"
+  g.store_int!(drop_out, g.add!(rec, 32))
+  let drop_back = if returns and g.ts.heap(ret) then g.dropper!(ret) else "0"
+  g.store_int!(drop_back, g.add!(rec, 40))
+  g.store_int!(why, g.add!(rec, 48))
+  let how = g.l!("call $rt_catch(l {rec})")
+  for x in done.ways:
+    let missed = g.op!("w", "cnel {how}, {x.code}")
+    let on = g.unless!(missed)
+    let cleanups = g.fs[g.top].cleanups
+    if x.code == emit.RETURNS:
+      g.inherit!(ret, result, ret, back)
+      let r = g.load!(ret, result)
+      let value = g.val(ret, r, 0)
+      let mine = g.temp!(value)
+      give_back(&g, p, mine, x.pos)?
+    else:
+      jump(&g, x.code == emit.BREAKS, x.pos)?
+    g.fs[g.top].cleanups = cleanups
+    g.fs[g.top].dead = false
+    g.place!(on)
+
+  let good = g.label!()
+  let bad = g.label!()
+  let end = g.label!()
+  let crashed = g.op!("w", "ceql {how}, 1")
+  g.jnz!(crashed, bad, good)
+  g.place!(good)
+  var x = fork(&g)
+  let locals = g.fs[g.top].locals.len()
+  var value = never()
+  if ends:
+    g.inherit!(t, slot, t, to)
+    let r = g.load!(t, slot)
+    let made = g.val(t, r, 0)
+    value = g.temp!(made)
+  let all = if other then want else if want == DROP then ANY else want
+  end_branch(&g, &x, value, all, bad)
+  let r = g.load!(crash, why)
+  let made = g.val(crash, r, 0)
+  var b = g.temp!(made)
+  if other:
+    debug.open(&g)
+    let _ = debug.part(&g, p, c.other[0].pos)
+    declare(&g, c.other[0].name ?? Name(s: "_", pos: pos), b, x.cleanups.len(), false)
+    b = block(&g, p, c.other[0].body, want)?
+    drops(g, b, want, c.other[0].pos)?
+    emit.cut(&g.fs[g.top].locals, locals)
+    debug.close(&g)
+  end_branch(&g, &x, b, all, "")
+  merge(&g, p, x, end, all, pos)
+
 # What is left of a union after `?`
 fn kept_part(g: inout Gen, v: V, ts: [Int], kept: Int) -> V:
   if ts.len() > 1:
@@ -3295,10 +3431,11 @@ fn task_run(g: inout Gen):
 # What the runtime knows about a `Scope`: its tasks, or 0 for a handler, and its cleanups. The end of the block waits for the tasks, and then
 # runs the cleanups. Every `Scope` has the address of this behind its functions.
 fn scope_state(g: inout Gen, tasks: Str) -> Str:
-  let s = g.slot!(24)
+  let s = g.slot!(40)
   g.store_int!(tasks, s)
   g.store_int!("0", g.add!(s, 8))
   g.store_int!("0", g.add!(s, 16))
+  g.o!("call $rt_scope_open(l {s})")
   g.hold!(emit.IN_SCOPE, UNIT, s)
   s
 # A scope of the system, which `make` makes
@@ -4566,7 +4703,7 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   merge(&g, p, both, end, ut, pos)
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
-  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_")
+  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and n.s == "__crash_print"
   return intrinsic(&g, p, n.s[2..n.s.len()], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:

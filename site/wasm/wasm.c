@@ -263,6 +263,11 @@ Scope *rt_scope_new(void) { return 0; }
 void rt_scope_end(Scope *s) { (void)s; }
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) { (void)s; (void)run; (void)f; fflush(stdout); fputs("tasks do not run in WebAssembly yet\n", stderr); exit(101); }
 #endif
+// Nothing here can leave the functions that crashed, so a crash ends the program in a `catch`, too. `rt_fail` says so.
+typedef struct { int64_t (*run)(void *, void *, void *); void *env, *out, *back; void (*drop_out)(void *), (*drop_back)(void *), *why; } Caught;
+void rt_scope_open(void *s) { (void)s; }
+int64_t rt_catch(Caught *x) { catches++; int64_t code = x->run(x->env, x->out, x->back); catches--; return code; }
+void rt_crash_print(Str *at, Str *msg) { fflush(stdout); fprintf(stderr, "%.*s: panic: %.*s\n", (int)at->n, at->p, (int)msg->n, msg->p); }
 // The host gives a program nothing else than the functions in wasm.h, so there is nothing to lock.
 void rt_lock(const char *rules) { (void)rules; }
 

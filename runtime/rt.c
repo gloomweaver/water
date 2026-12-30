@@ -62,14 +62,16 @@ typedef struct { char *p; int64_t n, cap; } List;
 typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
 // A file that is part of the memory until its arena ends
 typedef struct Mapping { struct Mapping *next, *all; char *p; size_t n; char *name; } Mapping;
-typedef struct { Chunk *head; pthread_mutex_t lock; Mapping *maps; } Arena;
+typedef struct Arena { Chunk *head; pthread_mutex_t lock; Mapping *maps; struct Arena *outer; } Arena;
 
 // ---- what each thread has of its own
 
 // A task may go on in another thread after it waited. The first part of this goes with it, and the rest belongs to the thread.
 typedef struct Here {
   Arena *current_; jmp_buf *catcher_; struct Callback *callbacks_; struct Frame *frames_; int last_errno_; const char *last_msg_;
-  struct Runner *runner_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
+  // For `catch`: the innermost one, where a crash goes, the heap of this task, the open scopes and arenas, and what the functions below need
+  struct Catch *catch_; struct Base *base_; struct Nest *nest_; struct Exits *scopes_; Arena *arenas_; struct Move *move_; int abroad_, ended_;
+  struct Runner *runner_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
 } Here;
 __attribute__((used, visibility("hidden"))) __thread Here rt_here;
@@ -132,10 +134,211 @@ static void *counted_realloc(void *p, size_t n) {
 
 static void die_oom(void) { fputs("out of memory\n", stderr); exit(1); }
 
+// ---- the heap of a `catch`
+
+// Everything that is allocated inside a `catch` belongs to it, and its end drops all of that at once. Small blocks are cut from pages, and each
+// task has some of its own, a `Nest`. Large blocks come from `malloc`, and a table knows them. It also has the blocks that came in through a
+// channel, and how many handles of each channel are inside.
+typedef struct { uintptr_t what; int64_t n; } Entry;  // the address of a block, or that of a channel plus 1
+typedef struct Catch {
+  struct Catch *outer, *kids, *next; int shield;  // a cleanup that runs after a crash has one with a shield: what happens around it does not reach it
+  pthread_mutex_t lock, table_lock; _Atomic int crashed, shared;  // `shared` once there are tasks inside
+  struct Held *waits; struct Nest *nests, *idle; Entry *all, few[32]; int64_t used, room; char *msg, *at; int64_t len;
+} Catch;
+enum { PAGE_ = 1 << 16, KINDS_ = 66, KEEP = 8, KEEP_ALL = 256, KEEP_LONG = 16 };
+#ifdef WORKER
+enum { SMALL = -1 };  // `eval` counts what `malloc` gives
+#else
+enum { SMALL = 1024 };
+#endif
+typedef struct Page { struct Page *next; struct Nest *of; } Page;  // 64 KiB, at a multiple of that
+// `far` has blocks that other tasks gave back, and `freed` those that can be used again, by size.
+typedef struct Nest { struct Nest *next, *idle; Page *first, *last; char *at, *end; _Atomic(void *) far; void *freed[KINDS_]; } Nest;
+// While this is set, the functions that free the parts of a value move them out of the catch, or note them as something that came in.
+typedef struct Move { int in; Catch *to; Nest *nest; } Move;
+
+static _Atomic int caught_once;  // no block needs a second look before
+static uintptr_t region, region_size; static _Atomic uintptr_t region_used; static pthread_once_t region_once = PTHREAD_ONCE_INIT;
+static Page *pages; static int page_count, page_least;
+static uint32_t *cold_pages; static int cold_page_count;  // the numbers of pages that the system has back. A note in such a page would take its memory again.
+static pthread_mutex_t page_lock = PTHREAD_MUTEX_INITIALIZER;
+#if defined(__SANITIZE_ADDRESS__)
+void __asan_poison_memory_region(void const volatile *, size_t); void __asan_unpoison_memory_region(void const volatile *, size_t);
+#define HIDE(p, n) __asan_poison_memory_region(p, n)
+#define SHOW(p, n) __asan_unpoison_memory_region(p, n)
+#else
+#define HIDE(p, n) ((void)(p))
+#define SHOW(p, n) ((void)(p))
+#endif
+static inline int in_page(void *p) { return (uintptr_t)p - region < region_size; }
+static void region_new(void) {
+  for (size_t n = (size_t)1 << 37; n >= (size_t)1 << 28; n /= 4) {
+    void *m = mmap(0, n + PAGE_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (m != MAP_FAILED) {
+      region = ((uintptr_t)m + PAGE_ - 1) & ~(uintptr_t)(PAGE_ - 1); region_size = n;
+      cold_pages = (uint32_t *)region; region_used = (n / PAGE_ * sizeof *cold_pages + PAGE_ - 1) & ~(uintptr_t)(PAGE_ - 1); return;
+    }
+  }
+}
+// 0 if there is no room for more
+static NOINLINE Page *page_new(void) {
+  Here *h = here(); Page *p = h->pages_; if (p) { h->pages_ = p->next; h->page_count_--; return p; }
+  pthread_once(&region_once, region_new);
+  pthread_mutex_lock(&page_lock); 
+  if ((p = pages)) { pages = p->next; if (--page_count < page_least) page_least = page_count; }
+  else if (cold_page_count) p = (Page *)(region + (uintptr_t)cold_pages[--cold_page_count] * PAGE_);
+  pthread_mutex_unlock(&page_lock);
+  if (p) return p;
+  if (region_used >= region_size) return 0;
+  uintptr_t at = atomic_fetch_add(&region_used, PAGE_); return at < region_size ? (Page *)(region + at) : 0;
+}
+// Gives the memory of a page back to the system. Its addresses stay.
+static void page_cold(Page *p) {
+#ifdef __APPLE__
+  madvise(p, PAGE_, MADV_FREE);
+#else
+  madvise(p, PAGE_, MADV_DONTNEED);
+#endif
+  pthread_mutex_lock(&page_lock); cold_pages[cold_page_count++] = ((uintptr_t)p - region) / PAGE_; pthread_mutex_unlock(&page_lock);
+}
+static void page_free(Page *p) {
+  pthread_mutex_lock(&page_lock); int keep = page_count < KEEP_ALL;
+  if (keep) { p->next = pages; pages = p; page_count++; }
+  pthread_mutex_unlock(&page_lock);
+  if (!keep) page_cold(p);
+}
+// After a peak, a part of the pages that nobody has needed for a while goes back to the system.
+static void pages_cool(void) {
+  pthread_mutex_lock(&page_lock);
+  int n = page_least < page_count - KEEP_LONG ? page_least : page_count - KEEP_LONG; Page *p = 0;
+  n = n > 0 ? n / 4 + 1 : 0;
+  for (int i = 0; i < n; i++) { Page *k = pages; pages = k->next; k->next = p; p = k; }
+  page_count -= n; page_least = page_count;
+  pthread_mutex_unlock(&page_lock);
+  while (p) { Page *n = p->next; page_cold(p); p = n; }
+}
+static void pages_leave(void) { Here *h = here(); while (h->pages_) { Page *p = h->pages_; h->pages_ = p->next; page_free(p); } h->page_count_ = 0; }
+static NOINLINE Nest *nest_new(Here *h) {
+  Catch *c = h->catch_; int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock);
+  Nest *k = c->idle;
+  if (k) c->idle = k->idle;
+  else {
+    Page *p = page_new();
+    if (p) {
+      k = (Nest *)(p + 1); SHOW(k, sizeof *k); memset(k, 0, sizeof *k); p->of = k; p->next = 0; k->first = k->last = p;
+      k->at = (char *)(((uintptr_t)(k + 1) + 15) & ~(uintptr_t)15); k->end = (char *)p + PAGE_; k->next = c->nests; c->nests = k;
+    }
+  }
+  if (all) pthread_mutex_unlock(&c->table_lock);
+  return h->nest_ = k;
+}
+static void nests_end(Catch *c) {
+  Here *h = here();
+  for (Nest *k = c->nests; k;) {
+    Page *p = k->first; k = k->next;
+    while (p) { Page *n = p->next; HIDE(p + 1, PAGE_ - sizeof *p); if (h->page_count_ < KEEP) { p->next = h->pages_; h->pages_ = p; h->page_count_++; } else page_free(p); p = n; }
+  }
+}
+// A block begins at a multiple of 16. The 8 bytes before it say how many times 16 bytes it takes, with them.
+static inline void *cut(Nest *k, size_t kind) {
+  if (k->at + kind * 16 + 8 > k->end) return 0;
+  int64_t *b = (int64_t *)(k->at + 8); k->at += kind * 16; SHOW(b, kind * 16); *b = kind; return b + 1;
+}
+static inline void *reuse(Nest *k, size_t kind) { void *f = k->freed[kind]; if (f) { SHOW(f, kind * 16 - 8); k->freed[kind] = *(void **)f; } return f; }
+static NOINLINE void *small_slow(Nest *k, size_t kind) {
+  for (void *f = atomic_exchange(&k->far, 0); f;) {
+    void *n = *(void **)f; size_t q = ((int64_t *)f)[-1]; *(void **)f = k->freed[q]; k->freed[q] = f; HIDE((char *)f + 8, q * 16 - 16); f = n;
+  }
+  void *f = reuse(k, kind); if (f || (f = cut(k, kind))) return f;
+  Page *p = page_new(); if (!p) return 0;
+  p->of = k; p->next = 0; k->last->next = p; k->last = p; k->at = (char *)(p + 1); k->end = (char *)p + PAGE_; return cut(k, kind);
+}
+static inline void *small_new(Here *h, size_t n) {
+  Nest *k = h->nest_; if (!k && !(k = nest_new(h))) return 0;
+  size_t kind = (n + 23) / 16; void *f = reuse(k, kind);
+  if (f || (!k->far && (f = cut(k, kind)))) return f;
+  return small_slow(k, kind);
+}
+static inline void small_free(Here *h, void *p) {
+  Nest *k = ((Page *)((uintptr_t)p & ~(uintptr_t)(PAGE_ - 1)))->of; int64_t kind = ((int64_t *)p)[-1];
+  if (k == h->nest_) { *(void **)p = k->freed[kind]; k->freed[kind] = p; HIDE((char *)p + 8, kind * 16 - 16); return; }
+  void *f = k->far; do *(void **)p = f; while (!atomic_compare_exchange_weak(&k->far, &f, p));
+}
+static inline size_t size_of(void *p) { return in_page(p) ? ((int64_t *)p)[-1] * 16 - 8 : SIZE_OF(p); }
+
+static inline uint64_t entry_place(uintptr_t what) { return ((uint64_t)what >> 3) * 0x9E3779B97F4A7C15u >> 20; }
+static void table_put(Catch *c, uintptr_t what, int64_t n) {
+  if (!c->all) { memset(c->few, 0, sizeof c->few); c->all = c->few; c->room = 32; }
+  if (c->used * 2 >= c->room) {
+    Entry *old = c->all; int64_t k = c->room; c->all = calloc(k * 2, sizeof *old); if (!c->all) die_oom();
+    c->room = k * 2; c->used = 0; for (int64_t i = 0; i < k; i++) if (old[i].what) table_put(c, old[i].what, old[i].n);
+    if (old != c->few) free(old);
+  }
+  uint64_t m = c->room - 1, i = entry_place(what) & m; while (c->all[i].what && c->all[i].what != what) i = (i + 1) & m;
+  if (!c->all[i].what) { c->all[i] = (Entry){what, 0}; c->used++; }
+  c->all[i].n += n;
+}
+static int table_take(Catch *c, uintptr_t what) {
+  if (!c->used) return 0;
+  Entry *all = c->all; uint64_t m = c->room - 1, i = entry_place(what) & m;
+  while (all[i].what != what) { if (!all[i].what) return 0; i = (i + 1) & m; }
+  if (--all[i].n) return 1;
+  for (uint64_t j = i;;) {  // what follows moves up, so that a search never meets a gap
+    j = (j + 1) & m; if (!all[j].what) break;
+    if (((j - entry_place(all[j].what)) & m) >= ((j - i) & m)) { all[i] = all[j]; i = j; }
+  }
+  all[i].what = 0; c->used--; return 1;
+}
+static void known(Catch *c, uintptr_t what) { int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock); table_put(c, what, 1); if (all) pthread_mutex_unlock(&c->table_lock); }
+static void forgotten(Catch *c, uintptr_t what) {
+  for (int hit = 0; c && !hit; c = c->outer) { int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock); hit = table_take(c, what); if (all) pthread_mutex_unlock(&c->table_lock); }
+}
+
+static NOINLINE void *caught_new(Here *h, size_t n) {
+  void *p = (int64_t)n <= SMALL && !h->abroad_ ? small_new(h, n) : 0;
+  if (!p && (p = malloc(n))) known(h->catch_, (uintptr_t)p);
+  return p;
+}
+static NOINLINE void caught_free(Here *h, void *p) { if (in_page(p)) { small_free(h, p); return; } forgotten(h->catch_, (uintptr_t)p); free(p); }
+static NOINLINE void *caught_grow(Here *h, void *p, size_t n) {
+  if (!p) return caught_new(h, n);
+  if (in_page(p)) { size_t k = size_of(p); void *q = caught_new(h, n); if (q) { memcpy(q, p, k < n ? k : n); small_free(h, p); } return q; }
+  forgotten(h->catch_, (uintptr_t)p); p = realloc(p, n); if (p) known(h->catch_, (uintptr_t)p);
+  return p;
+}
+// For the memory of Water values, in place of `malloc`, `free` and `realloc`
+static inline int catching(Here **h) { return __builtin_expect(atomic_load_explicit(&caught_once, memory_order_relaxed), 0) && (*h = here())->catch_; }
+static inline void *mem_new(size_t n) { Here *h; return catching(&h) ? caught_new(h, n) : malloc(n); }
+static inline void mem_free(void *p) { Here *h; if (p && catching(&h)) caught_free(h, p); else free(p); }
+static inline void *mem_grow(void *p, size_t n) { Here *h; return catching(&h) ? caught_grow(h, p, n) : realloc(p, n); }
+
+// Goes to another catch, or to none, for memory that belongs there.
+typedef struct { Catch *c; Nest *nest; int abroad; } Side;
+static NOINLINE Side side_to(Catch *c) {
+  Here *h = here(); Side old = {h->catch_, h->nest_, h->abroad_};
+  if (c != old.c) { h->catch_ = c; h->nest_ = 0; h->abroad_ = 1; }
+  return old;
+}
+static NOINLINE void side_back(Side s) { Here *h = here(); h->catch_ = s.c; h->nest_ = s.nest; h->abroad_ = s.abroad; }
+
+static inline int moving(void) { Here *h; return catching(&h) && h->move_; }
+// A block of a value that moves. The result is where it is from now on. Large blocks stay where they are.
+static NOINLINE void *moved(void *p) {
+  Here *h = here(); Move *m = h->move_; Catch *c = h->catch_;
+  if (m->in) { known(c, (uintptr_t)p); return p; }
+  if (!in_page(p)) { forgotten(c, (uintptr_t)p); if (m->to) known(m->to, (uintptr_t)p); return p; }
+  size_t n = size_of(p); void *q; Nest *mine = h->nest_;
+  if (m->to) { h->catch_ = m->to; h->nest_ = m->nest; q = caught_new(h, n); m->nest = h->nest_; h->catch_ = c; h->nest_ = mine; }
+  else q = malloc(n);
+  if (!q) die_oom();
+  memcpy(q, p, n); small_free(h, p); return q;
+}
+static void move_value(void (*drop)(void *), void *v, Move *m) { here()->move_ = m; drop(v); here()->move_ = 0; }
+
 void *rt_alloc(int64_t n) {
   if (n <= 0) n = 1;
   Here *h = here(); Arena *a = h->current_;
-  if (!a) { void *p = malloc(n); if (!p) die_oom(); return p; }
+  if (!a) { void *p = __builtin_expect(atomic_load_explicit(&caught_once, memory_order_relaxed), 0) && h->catch_ ? caught_new(h, n) : malloc(n); if (!p) die_oom(); return p; }
   n = (n + 15) & ~15;
   pthread_mutex_lock(&a->lock);
   Chunk *c = a->head;
@@ -157,11 +360,13 @@ void *rt_alloc(int64_t n) {
 Arena *rt_arena_new(void) {
   Arena *a = calloc(1, sizeof *a);
   if (!a) die_oom();
-  pthread_mutex_init(&a->lock, 0);
+  pthread_mutex_init(&a->lock, 0); a->outer = here()->arenas_; here()->arenas_ = a;
   return a;
 }
 static void unmap(Mapping *m);
 void rt_arena_free(Arena *a) {
+  Arena **at = &here()->arenas_; while (*at && *at != a) at = &(*at)->outer;
+  if (*at) *at = a->outer;
   if (a->maps) unmap(a->maps);
   for (Chunk *c = a->head; c;) {
     Chunk *n = c->next;
@@ -180,13 +385,22 @@ typedef struct Callback { struct Callback *next; int64_t site; void *f; } Callba
 static void ct_fail(const char *pos, const char *msg, int64_t n);
 static int ct_fd;  // set while the compiler runs this program at compile time
 
+// Where a crash goes. `at` is the place in a catch, or in the function that starts a task.
+typedef struct Base { jmp_buf at; Callback *calls; struct Exits *scopes; Arena *arenas, *arena; struct Frame *dirs; } Base;
+// Whether there is a catch that can take a crash. C code that called back into Water cannot be left halfway.
+static int catchable(Here *h) { return h->catch_ && h->base_ && h->callbacks_ == h->base_->calls; }
+static _Noreturn void crash(const char *pos, const char *msg, int64_t n);
+
 void rt_fail(const char *pos, const char *msg, int64_t n) {
+  if (catchable(here())) crash(pos, msg, n);
   if (ct_fd) ct_fail(pos, msg, n);
   if (catcher) { snprintf(why_failed, sizeof why_failed, "%s: %.*s", pos, (int)n, msg); longjmp(*catcher, 1); }
   fflush(stdout);
   fprintf(stderr, "%s: panic: %.*s\n", pos, (int)n, msg);
   exit(101);
 }
+// `?` in a test ends the test, whatever is around it.
+static void fail_whole(void) { Here *h = here(); h->catch_ = 0; h->base_ = 0; h->nest_ = 0; }
 void rt_panic(const char *pos, Str *s) { rt_fail(pos, s->p, s->n); }
 void rt_oob(const char *pos, int64_t i, int64_t n) {
   char b[96]; int k = snprintf(b, sizeof b, "index %lld is out of range for length %lld", (long long)i, (long long)n);
@@ -246,10 +460,14 @@ void rt_str_join(Str *o, Str **all, int64_t k) {
   *o = r;
 }
 void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
-void rt_str_drop(Str *s) { if (s->own) free(s->own); }
+void rt_str_drop(Str *s) {
+  if (!s->own) return;
+  if (moving()) { char *q = moved(s->own); s->p = q + (s->p - s->own); s->own = q; return; }
+  mem_free(s->own);
+}
 // `s` gets a copy of `b`, which may be a part of it. The memory that it has is used again if it fits.
 void rt_str_set(Str *s, Str *b) {
-  size_t n = b->n, have = s->own ? SIZE_OF(s->own) : 0;
+  size_t n = b->n, have = s->own ? size_of(s->own) : 0;
   if (n && have >= n && have / 4 <= n + 64) { memmove(s->own, b->p, n); s->p = s->own; s->n = n; return; }
   Str r; rt_str_copy(&r, b); rt_str_drop(s); *s = r;
 }
@@ -261,12 +479,12 @@ void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   int inside = b->p >= s->p && b->p < s->p + s->n; int64_t at = inside ? b->p - s->p : 0, n = b->n;
   // A text that grows gets room for more, so that adding to it again and again stays quick.
   char *p = s->own; size_t need = s->n + n;
-  if (SIZE_OF(p) < need) {
+  if (size_of(p) < need) {
     size_t more = need / 2;
 #ifdef WORKER
     if ((int64_t)(need + more) > memory_left) more = 0;
 #endif
-    p = realloc(p, need + more); if (!p) die_oom();
+    p = mem_grow(p, need + more); if (!p) die_oom();
   }
   memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;
 }
@@ -287,13 +505,13 @@ static int within(Str *s, Piece *a, int64_t k) {
 void rt_str_add(Str *s, Piece *a, int64_t k) {
   size_t need = s->n; char *old = 0, *p = s->own;
   for (int64_t i = 0; i < k; i++) need += a[i].n < 0 ? 20 : a[i].n;
-  if (!p || p != s->p || SIZE_OF(p) < need) {
+  if (!p || p != s->p || size_of(p) < need) {
     size_t more = need / 2;
 #ifdef WORKER
     if ((int64_t)(need + more) > memory_left) more = 0;
 #endif
-    if (p && p == s->p && !within(s, a, k)) { p = realloc(p, need + more); if (!p) die_oom(); }
-    else { old = p; p = malloc(need + more + 1); if (!p) die_oom(); memcpy(p, s->p, s->n); }
+    if (p && p == s->p && !within(s, a, k)) { p = mem_grow(p, need + more); if (!p) die_oom(); }
+    else { old = p; p = mem_new(need + more + 1); if (!p) die_oom(); memcpy(p, s->p, s->n); }
   }
   char *w = p + s->n;
   for (int64_t i = 0; i < k; i++) {
@@ -303,7 +521,7 @@ void rt_str_add(Str *s, Piece *a, int64_t k) {
     if (v < 0) *--d = '-';
     w = put_piece(w, d, b + 20 - d);
   }
-  s->p = s->own = p; s->n = w - p; free(old);
+  s->p = s->own = p; s->n = w - p; mem_free(old);
 }
 int64_t rt_str_find(Str *a, Str *b) {
   if (!b->n) return 0;
@@ -319,14 +537,14 @@ int64_t rt_str_cmp(Str *a, Str *b) {
 // ---- lists
 
 static void list_set(List *l, char *p, int64_t cap) { l->p = p; l->cap = cap * 2 + !current; }
-static void list_free(List *l) { if (l->cap & 1) free(l->p); }
+static void list_free(List *l) { if (!(l->cap & 1)) return; if (moving()) l->p = moved(l->p); else mem_free(l->p); }
 void rt_list_drop(List *l) { list_free(l); }
 void rt_list_new(List *l, int64_t n, int64_t size) { l->n = n; if (n) list_set(l, rt_alloc(n * size), n); else { l->p = 0; l->cap = 0; } }
 void rt_list_dup(List *o, List *l, int64_t size) { List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
 static __attribute__((noinline, cold)) void grow(List *l, int64_t size) {
   int64_t cap = l->cap >> 1;
   cap = cap < 4 ? 4 : cap * 2;
-  if (!current && l->cap & 1) { char *p = realloc(l->p, cap * size); if (!p) die_oom(); list_set(l, p, cap); return; }
+  if (!current && l->cap & 1) { char *p = mem_grow(l->p, cap * size); if (!p) die_oom(); list_set(l, p, cap); return; }
   char *p = rt_alloc(cap * size);
   if (l->n) memcpy(p, l->p, l->n * size);
   list_free(l); list_set(l, p, cap);
@@ -434,7 +652,7 @@ int64_t rt_map_seed(void) {
 typedef struct Env { struct { void (*drop)(struct Env *); void (*copy)(struct Env *, struct Env *); int64_t size; } *type; int64_t heap; } Env;
 typedef struct { void *code; Env *env; } Fn;
 Env *rt_env_new(void *type, int64_t size) { Env *e = rt_alloc(size); e->type = type; e->heap = !current; return e; }
-void rt_fn_drop(Fn *f) { Env *e = f->env; if (!e) return; e->type->drop(e); if (e->heap) free(e); }
+void rt_fn_drop(Fn *f) { Env *e = f->env; if (!e) return; e->type->drop(e); if (!e->heap) return; if (moving()) f->env = moved(e); else mem_free(e); }
 void rt_fn_copy(Fn *o, Fn *f) {
   Fn r = *f;
   if (f->env) { r.env = rt_env_new(f->env->type, f->env->type->size); f->env->type->copy(r.env, f->env); }
@@ -499,7 +717,7 @@ void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
 void rt_io_print(Str *s) { flockfile(stdout); fwrite(s->p, 1, s->n, stdout); putchar('\n'); funlockfile(stdout); }
 void rt_io_eprint(Str *s) { fflush(stdout); flockfile(stderr); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); funlockfile(stderr); }
 void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
-void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
+void rt_show_fail(const char *pos) { put("", 1); fail_whole(); rt_fail(pos, sb, sn - 1); }
 
 // ---- capabilities
 
@@ -728,9 +946,16 @@ void rt_fs_write(Str *path, Str *data) {
 }
 int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
+enum { SLICE = 20000000 };
+static int crash_near(void); static _Noreturn void raise_crash(void);
+// Whether tasks around this one can end it. Does not return if one has.
+static int may_end(void) { Here *h = here(); if (!catchable(h) || !h->catch_->shared) return 0; if (crash_near()) raise_crash(); return 1; }
 static int (*sleep_in_task)(int64_t);  // set with the first task, so that programs without tasks do not need the rest
 void rt_clock_sleep(int64_t ns) {
   if (ns <= 0 || (sleep_in_task && sleep_in_task(ns))) return;
+  // A crash inside the same catch ends this, so it looks from time to time.
+  for (int64_t end = rt_clock_mono() + ns; may_end() && ns > SLICE; ns = end - rt_clock_mono()) { struct timespec t = {0, SLICE}; nanosleep(&t, 0); }
+  if (ns <= 0) return;
   struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0);
 }
 static int g_argc; static char **g_argv;
@@ -824,7 +1049,7 @@ void __sanitizer_finish_switch_fiber(void *fake, const void **bottom, size_t *si
 typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued; } Wait;
 typedef struct Line { Wait *first, *last; } Line;
 
-typedef struct Scope { pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; } Scope;
+typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; } Scope;
 // Stands at the top of its own stack.
 typedef struct Task {
   struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; char mine[offsetof(Here, runner_)];
@@ -1088,7 +1313,7 @@ static void block_end(void) { Runner *w = runner(); if (w && w->now && w->stuck)
 static void *watch(void *p) {
   for (int tick = 1;; tick++) {
     struct timespec t = {0, 10000000}; nanosleep(&t, 0);
-    if (tick % 16 == 0) stacks_cool();
+    if (tick % 16 == 0) { stacks_cool(); pages_cool(); }
     int stuck = 0;
     pthread_mutex_lock(&idle_lock);
     for (int i = 0, n = runner_count; i < n; i++) {
@@ -1096,7 +1321,7 @@ static void *watch(void *p) {
       if (turn & 1 && turn == w->seen && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; stuck = 1; w->calm = vain = 0; }
       w->seen = turn;
     }
-    if (!active && !stuck && hot_count <= HOT_STACKS && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
+    if (!active && !stuck && hot_count <= HOT_STACKS && page_count <= KEEP_LONG && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
     int room = active < cores;
     pthread_mutex_unlock(&idle_lock);
     if (stuck || room) { timers_run(); poller_look(0); }
@@ -1143,6 +1368,63 @@ static void line_wait(Line *l, pthread_mutex_t *m) {
 }
 static void line_wake(Line *l) { Wait *w = l->first; if (!w) return; line_take(l, w); if (w->task) ready(w->task); else pthread_cond_signal(w->cond); }
 static void line_wake_all(Line *l) { while (l->first) line_wake(l); }
+
+// ---- crashes: a wait that begins inside a catch is in its list, so that a crash there can end it
+
+enum { H_OFF, H_SET, H_FIRING };
+// `ended` belongs to the lock of the line, and `state` says whether somebody else may still touch this.
+typedef struct Held { struct Held *next, *prev; Catch *in; pthread_mutex_t *lock; Line *line; Wait *wait; _Atomic int state; int ended; } Held;
+static pthread_mutex_t tree_lock = PTHREAD_MUTEX_INITIALIZER;  // for `kids` of all
+static int is_over(Catch *c) { for (; c; c = c->outer) { if (c->crashed) return 1; if (c->shield) return 0; } return 0; }
+static int crash_near(void) { return is_over(here()->catch_); }
+// Under the lock of the line that `w` is in. Returns 1 if there was a crash already, and then the wait must not begin.
+static int hold(Held *h, Line *l, pthread_mutex_t *m, Wait *w) {
+  Here *e = here(); Catch *c = e->catch_; *h = (Held){.lock = m, .line = l, .wait = w};
+  if (!catchable(e)) return 0;
+  pthread_mutex_lock(&c->lock); int over = is_over(c);
+  if (!over) { h->in = c; h->state = H_SET; h->next = c->waits; if (c->waits) c->waits->prev = h; c->waits = h; }
+  pthread_mutex_unlock(&c->lock); return over;
+}
+// Not under the lock of the line. After this nobody touches `h` any more.
+static void unhold(Held *h) {
+  if (!h->in) return;
+  pthread_mutex_lock(&h->in->lock);
+  if (h->state == H_SET) { if (h->prev) h->prev->next = h->next; else h->in->waits = h->next; if (h->next) h->next->prev = h->prev; h->state = H_OFF; }
+  pthread_mutex_unlock(&h->in->lock);
+  while (h->state != H_OFF) sched_yield();
+}
+static void end_waits(Catch *c) {  // under `tree_lock`
+  for (;;) {
+    pthread_mutex_lock(&c->lock); Held *h = c->waits;
+    if (h) { c->waits = h->next; if (h->next) h->next->prev = 0; h->state = H_FIRING; }
+    pthread_mutex_unlock(&c->lock); if (!h) break;
+    pthread_mutex_t *m = h->lock; pthread_mutex_lock(m);
+    if (h->wait->queued) { h->ended = 1; line_take(h->line, h->wait); if (h->wait->task) ready(h->wait->task); else pthread_cond_signal(h->wait->cond); }
+    pthread_mutex_unlock(m); h->state = H_OFF;
+  }
+  for (Catch *k = c->kids; k; k = k->next) end_waits(k);
+}
+// Like `line_wait`, but returns 1 if a crash ended the wait.
+static int line_wait_caught(Line *l, pthread_mutex_t *m) {
+  if (!catchable(here())) { line_wait(l, m); return 0; }
+  Wait w = {0}; Held h; w.task = parkable(); line_add(l, &w);
+  pthread_cond_t c = PTHREAD_COND_INITIALIZER; if (!w.task) w.cond = &c;
+  if (hold(&h, l, m, &w)) { line_take(l, &w); return 1; }
+  if (w.task) park(w.task, m);
+  else { block_begin(); while (w.queued) pthread_cond_wait(&c, m); block_end(); pthread_mutex_unlock(m); }
+  unhold(&h); pthread_mutex_lock(m); return h.ended;
+}
+static char *kept_text(const char *p, int64_t n) { char *c = malloc(n + 1); if (!c) die_oom(); memcpy(c, p, n); c[n] = 0; return c; }
+static _Noreturn void crash(const char *pos, const char *msg, int64_t n) {
+  Catch *c = here()->catch_;
+  pthread_mutex_lock(&c->lock);
+  int first = !c->crashed; if (first) { c->msg = kept_text(msg, n); c->len = n; c->at = kept_text(pos, strlen(pos)); c->crashed = 1; }
+  pthread_mutex_unlock(&c->lock);
+  if (first && c->shared) { pthread_mutex_lock(&tree_lock); end_waits(c); pthread_mutex_unlock(&tree_lock); }
+  raise_crash();
+}
+// What waits for a socket gives the socket back before it crashes.
+static void end_here(void) { Here *h = here(); if (h->ended_) { h->ended_ = 0; if (catchable(h)) raise_crash(); } }
 
 // ---- time limits
 
@@ -1208,20 +1490,22 @@ static void timers_run(void) {
   }
   no_timer = INT64_MAX; timer_from(timer_next());  // a timer that comes in between is seen by one of the two
 }
-// Like `line_wait` for a task, but not longer than until `end`. Returns 0 when the time is up.
+// Like `line_wait` for a task, but not longer than until `end`. Returns 0 when the time is up, and 2 if a crash ended the wait.
 static int line_wait_until(Task *me, Line *l, pthread_mutex_t *m, int64_t end) {
   Wait w = {0}; Timer t = {.at = end, .lock = m, .line = l, .wait = &w};
-  w.task = me; line_add(l, &w);
+  w.task = me; line_add(l, &w); Held h;
+  if (hold(&h, l, m, &w)) { line_take(l, &w); return 2; }
   if (end != INT64_MAX) timer_set(&t);
   park(me, m);
   if (end != INT64_MAX) timer_end(&t);
-  pthread_mutex_lock(m);
-  return !t.up;
+  unhold(&h); pthread_mutex_lock(m);
+  return h.ended ? 2 : !t.up;
 }
 static int task_sleep(int64_t ns) {
   Task *me = parkable(); if (!me) return 0;
   pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; Line l = {0}; int64_t now = rt_clock_mono();
-  pthread_mutex_lock(&m); line_wait_until(me, &l, &m, ns > INT64_MAX - 1 - now ? INT64_MAX - 1 : now + ns); pthread_mutex_unlock(&m);
+  pthread_mutex_lock(&m); int r = line_wait_until(me, &l, &m, ns > INT64_MAX - 1 - now ? INT64_MAX - 1 : now + ns); pthread_mutex_unlock(&m);
+  if (r == 2) raise_crash();
   return 1;
 }
 
@@ -1303,7 +1587,7 @@ static int task_wait_fd(int fd, Desc *d, int out, int64_t end) {
   if (!d->added) { d->added = 1; if (poller_add(fd, d)) { d->added = 0; pthread_mutex_unlock(&d->lock); return -2; } }
   if (d->closed) r = -1;
   else if (d->ready[out]) d->ready[out] = 0;
-  else { r = line_wait_until(me, &d->line[out], &d->lock, end); if (d->closed) r = -1; }
+  else { r = line_wait_until(me, &d->line[out], &d->lock, end); if (r == 2) here()->ended_ = 1; if (d->closed || r == 2) r = -1; }
   pthread_mutex_unlock(&d->lock);
   return r;
 }
@@ -1464,7 +1748,7 @@ static void sock_put(int64_t id) {
   if (!--s->users && s->closing) old = sock_take(t, s);
   pthread_mutex_unlock(&t->lock);
   sock_close(old);
-  errno = e;
+  errno = e; end_here();
 }
 void rt_net_close(int64_t id, int64_t kind) {
   Sock old = {0}; old.fd = -1;
@@ -1487,8 +1771,11 @@ static int sock_wait(int fd, int wake, Desc *d, int out, int64_t end) {
   block_begin();
   for (;;) {
     int64_t left = end ? (end - rt_clock_mono() + 999999) / 1000000 : -1;
-    int k = poll(p, wake >= 0 ? 2 : 1, !end ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
+    Here *h = here(); int near = catchable(h) && h->catch_->shared;
+    if (near && crash_near()) { h->ended_ = 1; r = -1; break; }
+    int most = near ? SLICE / 1000000 : 1000000000, k = poll(p, wake >= 0 ? 2 : 1, !end ? (near ? most : -1) : left < 0 ? 0 : left > most ? most : (int)left);
     if (k < 0 && errno == EINTR) continue;
+    if (!k && near && (!end || left > most)) continue;
     if (!k && left > 1000000000) continue;
     r = k > 0 && p[1].revents ? -1 : k ? 1 : 0; break;
   }
@@ -1765,7 +2052,7 @@ int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {
   if (f.fd < 0) { fail_with(EBADF, "the file is closed"); return 0; }
   if (max > 1 << 20) max = 1 << 20;
   int64_t left = s->n - keep;
-  if (s->own && SIZE_OF(s->own) >= (size_t)(left + max)) { memmove(s->own, s->p + keep, left); s->p = s->own; }
+  if (s->own && size_of(s->own) >= (size_t)(left + max)) { memmove(s->own, s->p + keep, left); s->p = s->own; }
   else { Str r = new_str(left + max); memcpy(r.p, s->p + keep, left); rt_str_drop(s); *s = r; }
   s->n = left;
   ssize_t n;
@@ -2090,7 +2377,7 @@ Pool *rt_pool_new(int64_t workers) {
 }
 void rt_pool_enter(Pool *p) {
   Runner *w = runner_alloc();
-  pthread_mutex_init(&w->lock, 0); w->pool = p; here()->runner_ = w;
+  pthread_mutex_init(&w->lock, 0); w->pool = p; here()->runner_ = w; here()->base_ = 0;  // without the scheduler no task would go on, so its crash ends the program
 }
 void rt_pool_leave(Pool *p) {
   Runner *w = runner(); here()->runner_ = 0; __asm__ volatile("" : : : "memory"); free(w);
@@ -2124,7 +2411,8 @@ void rt_pool_run(Pool *p, int64_t id) {
     rt_fail("std.sched", "the scheduler gave a task that is not ready", 43);
   // The number was good, so the task is there, and nobody else runs it.
   Task *t = s->task; if (t->pool != p) rt_fail("std.sched", "the scheduler gave a task of another one", 40);
-  run_task(runner(), t);
+  // The task brings a state of its own, and the scheduler goes on with the one from before.
+  char mine[offsetof(Here, runner_)]; memcpy(mine, here(), sizeof mine); run_task(runner(), t); memcpy(here(), mine, sizeof mine);
 }
 static void pool_close(Pool *p) { pthread_mutex_lock(&p->lock); p->closed = 1; pthread_cond_broadcast(&p->wake); pthread_mutex_unlock(&p->lock); }
 
@@ -2132,10 +2420,18 @@ static void pool_close(Pool *p) { pthread_mutex_lock(&p->lock); p->closed = 1; p
 
 typedef struct Thread { struct Thread *next; pthread_t th; struct Scope *in; void (*run)(Fn *); Fn f; } Thread;
 static NOINLINE void run_fn(void (*run)(Fn *), Fn *f) { run(f); rt_fn_drop(f); }
+// What a task does. Its own scopes end here if it crashes inside a catch.
+static NOINLINE void run_top(void (*run)(Fn *), Fn *f, Catch *c) {
+  if (!c) { run_fn(run, f); return; }
+  Base b; b.calls = 0; b.scopes = 0; b.arenas = b.arena = 0; b.dirs = 0;
+  if (!is_over(c) && !_setjmp(b.at)) { Here *h = here(); h->catch_ = c; h->base_ = &b; run_fn(run, f); }
+  Here *h = here(); Nest *k = h->nest_; h->catch_ = 0; h->base_ = 0; h->nest_ = 0;
+  if (k) { pthread_mutex_lock(&c->table_lock); k->idle = c->idle; c->idle = k; pthread_mutex_unlock(&c->table_lock); }
+}
 static void *thread_main(void *p) {
   Thread *t = p; Scope *s = t->in;
   if (rt_thread_begins) rt_thread_begins();
-  run_fn(t->run, &t->f); free(sb); free(io); free(spare);
+  run_top(t->run, &t->f, s->in); free(sb); free(io); free(spare); pages_leave();
   if (rt_thread_ends) rt_thread_ends();
   pthread_mutex_lock(&s->lock);
   t->next = s->done; s->done = t; if (!--s->running) line_wake_all(&s->ended);
@@ -2144,7 +2440,7 @@ static void *thread_main(void *p) {
 }
 static void task_main(Task *t) {
   switched_in(t);
-  run_fn(t->run, &t->f); leave_task(t);
+  run_top(t->run, &t->f, t->in->in); leave_task(t);
   Scope *s = t->in; Runner *r = runner();
   pthread_mutex_lock(&s->lock);
   if (!--s->running) line_wake_all(&s->ended);
@@ -2153,7 +2449,7 @@ static void task_main(Task *t) {
 }
 Scope *rt_scope_new(void) {
   Scope *s = calloc(1, sizeof *s); if (!s) die_oom();
-  pthread_mutex_init(&s->lock, 0);
+  pthread_mutex_init(&s->lock, 0); s->in = here()->catch_;
   Runner *w = runner(); if (w && w->now) s->pool = w->now->pool;  // tasks of a task stay with its scheduler
   return s;
 }
@@ -2173,7 +2469,8 @@ static void thread_new(Scope *s, void (*run)(Fn *), Fn *f) {
 }
 // The task gets its own copy of everything the function captured.
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
-  Fn mine; Arena *old = rt_arena_set(0); rt_fn_copy(&mine, f); rt_arena_set(old);
+  for (Catch *c = s->in; c; c = c->outer) c->shared = 1;
+  Fn mine; Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); rt_fn_copy(&mine, f); side_back(here_); rt_arena_set(old);
   if (s->threads) { thread_new(s, run, &mine); return; }
   pthread_once(&tasks_once, tasks_start);
   Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
@@ -2190,11 +2487,12 @@ static void wait_for_tasks(Scope *s) {
 }
 // What `scope.on_exit` keeps until the block of the scope ends. `Exits` is on the stack of the function with that block. `tasks` is 0 for a handler.
 typedef struct Exit { struct Exit *next; int64_t id; void (*run)(Fn *); Fn f; } Exit;
-typedef struct { Scope *tasks; Exit *last; int64_t ids; } Exits;
+typedef struct Exits { Scope *tasks; Exit *last; int64_t ids; struct Exits *outer; Catch *in; } Exits;
+void rt_scope_open(Exits *s) { Here *h = here(); s->outer = h->scopes_; s->in = h->catch_; h->scopes_ = s; }
 static pthread_mutex_t exit_lock = PTHREAD_MUTEX_INITIALIZER;
 int64_t rt_on_exit(Exits *s, void (*run)(Fn *), Fn *f) {
   Exit *e = malloc(sizeof *e); if (!e) die_oom();
-  Arena *old = rt_arena_set(0); rt_fn_copy(&e->f, f); rt_arena_set(old);
+  Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); rt_fn_copy(&e->f, f); side_back(here_); rt_arena_set(old);
   e->run = run;
   pthread_mutex_lock(&exit_lock);
   int64_t id = e->id = ++s->ids; e->next = s->last; s->last = e;
@@ -2208,20 +2506,39 @@ int64_t rt_exit_cancel(Exits *s, int64_t id) {
   Exit *e = *at; if (e && e->id == id) *at = e->next; else e = 0;
   pthread_mutex_unlock(&exit_lock);
   if (!e) return 0;
-  rt_fn_drop(&e->f); free(e); return 1;
+  Side here_ = side_to(s->in); rt_fn_drop(&e->f); side_back(here_); free(e); return 1;
 }
-void rt_scope_end(Exits *s) {
+typedef struct { Str msg, at; } Crash;
+// What a catch runs: the code, with the places for its result and for the value of a `return`, and how to free these
+typedef struct { int64_t (*run)(void *, void *, void *); void *env, *out, *back; void (*drop_out)(void *), (*drop_back)(void *); Crash *why; } Caught;
+static int64_t run_caught(Caught *x, int shield);
+static int64_t run_exit(void *e, void *a, void *b) { (void)a; (void)b; ((Exit *)e)->run(&((Exit *)e)->f); return 0; }
+// After a crash, each cleanup gets a catch of its own, and what its function captured goes with the heap that ends.
+static void scope_end(Exits *s, int crashed) {
   Scope *t = s->tasks;
   for (;;) {
     // A cleanup may start tasks and register more cleanups.
     if (t) wait_for_tasks(t);
+    if (!crashed && catchable(here()) && crash_near()) raise_crash();
     pthread_mutex_lock(&exit_lock);
     Exit *e = s->last; if (e) s->last = e->next;
     pthread_mutex_unlock(&exit_lock);
     if (!e) break;
-    Arena *old = rt_arena_set(0); run_fn(e->run, &e->f); rt_arena_set(old); free(e);
+    Exit x = *e; free(e); Arena *old = rt_arena_set(0);
+    if (crashed) run_caught(&(Caught){.run = run_exit, .env = &x}, 1); else run_fn(x.run, &x.f);
+    rt_arena_set(old);
   }
+  here()->scopes_ = s->outer;
   if (t) { if (t->owner) pool_close(t->pool); pthread_mutex_destroy(&t->lock); free(t); }
+}
+void rt_scope_end(Exits *s) { scope_end(s, 0); }
+// This runs on top of the frames that crashed. They are still in place, and the scopes in them with all that their cleanups use.
+static NOINLINE _Noreturn void raise_crash(void) {
+  Here *h = here(); Base *b = h->base_; h->current_ = 0; h->move_ = 0; h->ended_ = 0;
+  while (h->frames_ != b->dirs) rt_fs_leave();
+  while (here()->scopes_ != b->scopes) scope_end(here()->scopes_, 1);
+  while (here()->arenas_ != b->arenas) rt_arena_free(here()->arenas_);
+  h = here(); h->callbacks_ = b->calls; h->current_ = b->arena; _longjmp(b->at, 1);
 }
 
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
@@ -2237,39 +2554,57 @@ void rt_chan_new(Chan **o, const char *pos, int64_t cap, int64_t size, void (*dr
   if (cap < 1) { char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "a channel needs a capacity of at least 1, not %lld", (long long)cap)); }
   int64_t bytes; Chan *c = calloc(1, sizeof *c);
   if (!c || __builtin_mul_overflow(cap, size, &bytes) || !(c->slots = malloc(bytes ? bytes : 1))) die_oom();
+  if (here()->catch_) known(here()->catch_, (uintptr_t)c | 1);
   c->handles = 1; c->cap = cap; c->size = size; c->drop = drop;
   pthread_mutex_init(&c->lock, 0);
   *o = c;
 }
-void rt_chan_copy(Chan **o, Chan **a) { Chan *c = *a; if (c) c->handles++; *o = c; }
+void rt_chan_copy(Chan **o, Chan **a) { Chan *c = *a; if (c) { c->handles++; Catch *k = here()->catch_; if (k) known(k, (uintptr_t)c | 1); } *o = c; }
+static void chan_leave(Chan *c);
 void rt_chan_drop(Chan **a) {
-  Chan *c = *a;
-  if (!c || --c->handles) return;
-  if (c->drop) for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size);
+  Chan *c = *a; if (!c) return;
+  Here *h = here(); Catch *k = h->catch_;
+  if (k) {
+    Move *m = h->move_; uintptr_t me = (uintptr_t)c | 1;
+    if (m) { if (m->in) known(k, me); else { forgotten(k, me); if (m->to) known(m->to, me); } return; }
+    forgotten(k, me);
+  }
+  chan_leave(c);
+}
+static void chan_leave(Chan *c) {
+  if (--c->handles) return;
+  // What is in a channel belongs to no catch.
+  if (c->drop && c->n) { Side here_ = side_to(0); for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size); side_back(here_); }
   pthread_mutex_destroy(&c->lock);
   free(c->slots); free(c);
 }
 // Moves the value at `v` into the channel, unless the result is not CHAN_OK.
 int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
-  Chan *c = *a; int r = CHAN_OK;
+  Chan *c = *a; int r = CHAN_OK, own = c->drop && here()->catch_;
+  if (own) move_value(c->drop, v, &(Move){0});
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && c->n == c->cap) line_wait(&c->not_full, &c->lock);
+  while (wait && !c->closed && c->n == c->cap) if (line_wait_caught(&c->not_full, &c->lock)) {
+    pthread_mutex_unlock(&c->lock); if (own) move_value(c->drop, v, &(Move){.in = 1}); raise_crash();
+  }
   if (c->closed) r = CHAN_CLOSED;
   else if (c->n == c->cap) r = CHAN_FULL;
   else { memcpy(c->slots + (c->head + c->n++) % c->cap * c->size, v, c->size); line_wake(&c->not_empty); }
   pthread_mutex_unlock(&c->lock);
+  if (own && r != CHAN_OK) move_value(c->drop, v, &(Move){.in = 1});
   return r;
 }
 // Leaves zeros when there is no value.
 void rt_chan_recv(Chan **a, void *o, int64_t wait) {
   Chan *c = *a;
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && !c->n) line_wait(&c->not_empty, &c->lock);
-  if (c->n) {
+  while (wait && !c->closed && !c->n) if (line_wait_caught(&c->not_empty, &c->lock)) { pthread_mutex_unlock(&c->lock); raise_crash(); }
+  int got = c->n > 0;
+  if (got) {
     memcpy(o, c->slots + c->head * c->size, c->size); c->head = (c->head + 1) % c->cap; c->n--;
     chan_state = CHAN_OK; line_wake(&c->not_full);
   } else { memset(o, 0, c->size); chan_state = c->closed ? CHAN_CLOSED : CHAN_EMPTY; }
   pthread_mutex_unlock(&c->lock);
+  if (got && c->drop && here()->catch_) move_value(c->drop, o, &(Move){.in = 1});
 }
 int64_t rt_chan_state(void) { return chan_state; }
 void rt_chan_close(Chan **a) {
@@ -2278,6 +2613,44 @@ void rt_chan_close(Chan **a) {
   c->closed = 1; line_wake_all(&c->not_full); line_wake_all(&c->not_empty);
   pthread_mutex_unlock(&c->lock);
 }
+
+// ---- catch
+
+static NOINLINE int64_t run_caught(Caught *x, int shield) {
+  Catch c; Base b; Here *h = here(); Catch *outer = h->catch_; Base *base = h->base_; Nest *nest = h->nest_; int tree = outer && !shield;
+  if (!atomic_load_explicit(&caught_once, memory_order_relaxed)) caught_once = 1;
+  c.outer = outer; c.kids = c.next = 0; c.shield = shield; c.crashed = c.shared = 0; c.waits = 0; c.nests = c.idle = 0; c.all = 0; c.used = c.room = 0; c.msg = c.at = 0;
+  pthread_mutex_init(&c.lock, 0); pthread_mutex_init(&c.table_lock, 0);
+  if (tree) { pthread_mutex_lock(&tree_lock); c.next = outer->kids; outer->kids = &c; pthread_mutex_unlock(&tree_lock); }
+  b.calls = h->callbacks_; b.scopes = h->scopes_; b.arenas = h->arenas_; b.arena = h->current_; b.dirs = h->frames_;
+  int64_t how; Move m = {0, outer, nest};
+  if (!_setjmp(b.at)) {
+    h->catch_ = &c; h->base_ = &b; h->nest_ = 0;
+    how = x->run(x->env, x->out, x->back);
+    void (*drop)(void *) = how == 0 ? x->drop_out : how == 2 ? x->drop_back : 0;
+    if (drop) move_value(drop, how ? x->back : x->out, &m);
+    nest = m.nest;
+  } else { how = 1; nest = m.nest; }
+  if (tree) { pthread_mutex_lock(&tree_lock); Catch **at = &outer->kids; while (*at != &c) at = &(*at)->next; *at = c.next; pthread_mutex_unlock(&tree_lock); }
+  h = here(); h->catch_ = 0; h->base_ = 0; h->nest_ = 0;
+  for (int64_t i = 0; i < c.room; i++) {
+    uintptr_t what = c.all[i].what; if (!what) continue;
+    if (what & 1) for (int64_t k = c.all[i].n; k > 0; k--) chan_leave((Chan *)(what - 1)); else free((void *)what);
+  }
+  if (c.all != c.few) free(c.all);
+  nests_end(&c); pthread_mutex_destroy(&c.lock); pthread_mutex_destroy(&c.table_lock);
+  h->catch_ = outer; h->base_ = base; h->nest_ = nest;
+  // If the crash was further outside, it goes on there.
+  int over = how == 1 && !shield && catchable(h) && is_over(outer);
+  if (how == 1 && x->why && !over) { Str p = {c.msg, c.len, 0}, q = {c.at, strlen(c.at), 0}; rt_str_copy(&x->why->msg, &p); rt_str_copy(&x->why->at, &q); }
+  free(c.msg); free(c.at);
+  if (over) raise_crash();
+  return how;
+}
+// 0: the code ended, and its value is at `out`. 1: it crashed. Everything else is what the code returned, and 2 means a value at `back`.
+int64_t rt_catch(Caught *x) { return run_caught(x, 0); }
+// The line that a crash prints without a `catch`
+void rt_crash_print(Str *at, Str *msg) { fflush(stdout); fprintf(stderr, "%.*s: panic: %.*s\n", (int)at->n, at->p, (int)msg->n, msg->p); }
 
 int64_t rt_atomic_load(Chan **a) { return (*a)->word; }
 int64_t rt_atomic_swap(Chan **a, int64_t v) { return atomic_exchange(&(*a)->word, v); }
@@ -2313,7 +2686,7 @@ int64_t rt_gen_verbose(void) { return verbose_args; }
 typedef struct { const char *name; void (*fn)(void); int64_t kind; } Test;  // 0, 1 for a property test, 2 for a live one
 static int run_once(Test *t) {
   jmp_buf j; pos_ = 0;
-  if (setjmp(j)) { catcher = 0; current = 0; callbacks = 0; return 1; }
+  if (setjmp(j)) { Here *h = here(); memset(h, 0, offsetof(Here, runner_)); return 1; }
   catcher = &j; t->fn(); catcher = 0; return 0;
 }
 static int try_choices(Test *t, uint64_t *c, int n) {
@@ -2456,7 +2829,7 @@ static uint32_t hexval(const char **p, int max) { uint32_t v = 0; for (int i = 0
 void rt_ast_text(Str *o, const char *pos, Ast *a) {
   a = one(a); if (a->kind >= PARENS) ast_fail(pos, "only an atom has text");
   if (a->kind != STR && a->kind != CHR) { o->p = a->text; o->n = a->n; o->own = 0; return; }
-  char *b = malloc(a->n + 4), *w = b; if (!b) die_oom();
+  char *b = mem_new(a->n + 4), *w = b; if (!b) die_oom();
   for (const char *p = a->text + 1, *e = a->text + a->n - 1; p < e;) {
     if (a->kind == STR && (*p == '{' || *p == '}') && p[1] == *p) p++;
     if (*p != '\\') { *w++ = *p++; continue; }
@@ -2567,10 +2940,10 @@ typedef struct CText { struct CText *next; char s[]; } CText;
 char *rt_c_str(CText **pool, const char *pos, Str *s) {
   static const char m[] = "a string for C cannot contain \"\\0\"";
   if (memchr(s->p, 0, s->n)) rt_fail(pos, m, sizeof m - 1);
-  CText *c = malloc(sizeof *c + s->n + 1); if (!c) die_oom();
+  CText *c = mem_new(sizeof *c + s->n + 1); if (!c) die_oom();
   memcpy(c->s, s->p, s->n); c->s[s->n] = 0; c->next = *pool; *pool = c; return c->s;
 }
-void rt_c_free(CText **pool) { for (CText *c = *pool; c;) { CText *n = c->next; free(c); c = n; } *pool = 0; }
+void rt_c_free(CText **pool) { for (CText *c = *pool; c;) { CText *n = c->next; mem_free(c); c = n; } *pool = 0; }
 // `v` was cut down to `w` for a C parameter. With `signs`, a signed and an unsigned 64-bit type meet.
 void rt_fits(const char *pos, int64_t v, int64_t w, int64_t signs) {
   if (v == w && !(signs && v < 0)) return;

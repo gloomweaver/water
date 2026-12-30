@@ -106,7 +106,7 @@ fn is_simple(n: Node, params: [Str]) -> Bool:
 
 fn is_reserved(s: Str) -> Bool:
   match s:
-    "and" | "arena" | "as" | "break" | "cap" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
+    "and" | "arena" | "as" | "break" | "cap" | "catch" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
     "import" | "in" | "inout" | "is" | "let" | "macro" | "match" | "not" | "or" | "quote" | "return" | "sink" | "struct" -> true
     "then" | "true" | "type" | "var" | "while" | "with" -> true
     _ -> false
@@ -884,6 +884,10 @@ struct Parser:
     var d = let_
     let pos = here(gs, at)
     return d if not eat(gs, &at, "else")
+    d.other = [self.other!(gs, &at, pos)?]
+    d
+  # What stands after `else`
+  fn other(self: inout Self, gs: [Node], at: inout At, pos: Pos, out: cap Expansion) -> ast.Else | Error:
     var why: Name? = None
     if is_kind(gs, at, reader.PARENS):
       let inner = gs[at.i].kids[at.p].kids
@@ -892,8 +896,7 @@ struct Parser:
       var q = at_group(inner, 0)
       why = name(inner, &q)?
       done(inner, q)?
-    d.other = [ast.Else(pos: pos, name: why, body: self.body!(gs, &at)?)]
-    d
+    ast.Else(pos: pos, name: why, body: self.body!(gs, &at)?)
 
   # ---- types
 
@@ -1151,6 +1154,7 @@ struct Parser:
       if op == "&":
         no_call(e, first)?
       return Expr(pos: pos, kind: ast.Un(op: op, of: [e]))
+    return Expr(pos: pos, kind: self.caught!(gs, &at)?) if eat(gs, &at, "catch")
     match self.macro_value!(gs, &at):
       None -> ()
       e: Error:
@@ -1158,6 +1162,22 @@ struct Parser:
       e: Expr:
         return self.postfix!(gs, &at, e)
     self.postfix!(gs, &at, self.primary!(gs, &at)?)
+
+  # After `catch`. An `else` in the group after a block belongs to it, and moves the cursor there.
+  fn caught(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Catch | Error:
+    if at.head or not is_kind(gs, at, reader.BLOCK) or gs[at.i].kids[at.p].mark != 0:
+      let e = self.prefix!(gs, &at)?
+      return ast.Catch(body: [Stmt(pos: e.pos, kind: e)], block: false, other: [])
+    let body = self.body!(gs, &at)?
+    var other = []
+    if at.joins and not more(at) and at.i + 1 < gs.len():
+      var q = At(i: at.i + 1, end: gs[at.i + 1].kids.len(), joins: true)
+      let pos = here(gs, q)
+      if eat(gs, &q, "else"):
+        other = [self.other!(gs, &q, pos)?]
+        done(gs, q)?
+        at = q
+    ast.Catch(body: body, block: true, other: other)
 
   # Calls, indexes, members and `?` after `a`
   fn postfix(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:

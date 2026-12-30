@@ -386,7 +386,9 @@ request is an `App` around an `App`, as `web.Logged` is.
   a moment, so with large bodies `body` times `tasks` is what the server has to have room for at least. The operating system has buffers of its own for each connection, which
   do not count as memory of the program.
 * `net.stop(l)` ends `serve` after the answers that are being made. Nothing calls it when the system stops the program.
-* **A panic in a handler ends the whole server**, such as an index out of range or a number that does not fit. Check what comes from outside.
+* **A crash in a handler ends only its request**, such as an index out of range or a number that does not fit. The client gets the status 500 without the reason, the reason goes to
+  the standard error, and all other requests go on. `web.Logged` writes it into the log instead, as `crash` and `at`. See [syntax.md](syntax.md#crashes-and-catch) for what cannot be
+  caught. A handler that crashes while it holds a value from a channel leaves the others waiting for it.
 * There is no TLS and nothing against forged requests except the `SameSite` of cookies. Uploads of files (`multipart/form-data`) are not taken apart.
 
 ## Dates and times: `std.time`

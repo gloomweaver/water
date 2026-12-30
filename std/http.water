@@ -195,7 +195,8 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
       return Response(status: status, headers: head.headers, body: body)
   HttpErr(msg: "unreachable")
 
-# Answers requests until `net.stop(l)`, and then waits for the ones that are running. A panic in the handler ends the program.
+# Answers requests until `net.stop(l)`, and then waits for the ones that are running. If the handler
+# crashes, the client gets the status 500, the reason goes to the standard error, and all other requests go on.
 #
 # A connection stays open for more requests until it is quiet for `limits.timeout`, or the client asks to close it. While more than half of
 # `limits.tasks` are taken, connections close after the answer, so that quiet ones cannot keep new clients out.
@@ -265,7 +266,7 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
         if from.at == from.buf.len():
           from.buf = ""
           from.at = 0
-        let res = app.handle(req)
+        let res = guarded(req, app)
         let keep = from.more and count.open.load() * 2 <= limits.tasks and count.stop.load() == 0
         let kept = write_response(line.conn, res, req.method == "HEAD", keep, net)?
         return () if not kept
@@ -280,6 +281,16 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
       return () if count.stop.load() == 1
       let more = more(&from, net)?
       return () if not more or not line.state.compare_swap(WAITS, BUSY)
+
+# A crash in the handler ends only this request. The reason is for whoever runs the server, not for the client.
+fn guarded(req: Request, app: cap App) -> Response:
+  catch app.handle(req) else(crash):
+    __crash_print<()>(crash.at, crash.msg)
+    return crashed()
+
+# The answer to a request whose handler crashed
+fn crashed() -> Response:
+  Response(status: 500, headers: [Header(name: "Content-Type", value: "text/plain")], body: "Internal Server Error\n")
 
 fn refuse(conn: Conn, e: HttpErr, net: cap Net) -> () | NetError:
   var headers = e.headers

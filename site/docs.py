@@ -67,7 +67,28 @@ NOT_YET = [
     (SYNTAX, r"`Scope\.default\(\)` is the usual one\.", "`Scope.default()` is the system's handler."),
     (SYNTAX, r"\* \*\*Threads:\*\* Tasks are light.*?(?=\* \*\*Other handlers:)", ""),
     (SYNTAX, r"A task is a stack of its own that.*?goes first\.", "Each task is an operating system thread. A channel is a ring buffer with a mutex and two condition variables, `not_full` and `not_empty`."),
-    (DETAILS, r"- Tasks: a panic in a task", "- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task"),
+    (LIBRARY, r" `read\(conn, max\)` gives at most 1 MiB at once\..*?of `max` bytes\.", ""),
+    (DETAILS, r"- Tasks: nothing cancels a task from outside, except a crash inside the same `catch`, so a scope that is left while a task waits on an open channel never ends\.",
+     "- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing\n  cancels a task, so a scope that is left while a task waits on an open channel never ends."),
+    (DETAILS, r"\n  A `catch` gives back what was taken in it.*?\.\n", "\n"),
+    (DETAILS, r"A panic in a callback ends the program, also inside a `catch`\.", "A panic in a callback ends the program."),
+    (DETAILS, r"\n## How `catch` works\n.*?(?=\n## )", ""),
+    ("docs/c.md", r"ends the program, also inside a `catch`, because the C code below it cannot be left halfway\.", "ends the program."),
+    (TESTS, r"\* `assert catch average\(\[\]\) is Crash` says.*?\n", ""),
+    (SYNTAX, r"""and      arena    as       break    cap      catch    comptime const    continue
+else     false    fn       for      if       import   in       inout    is
+let      macro    match    not      or       quote    return   sink     struct
+then     true     type     var      while    with
+""", """and      arena    as       break    cap      comptime const    continue else
+false    fn       for      if       import   in       inout    is       let
+macro    match    not      or       quote    return   sink     struct   then
+true     type     var      while    with
+"""),
+    (SYNTAX, r"`-` `~` `&` `catch` \| prefix", "`-` `~` `&` | prefix"),
+    (SYNTAX, r" \| macrovalue \| catch\n", " | macrovalue\n"),
+    (SYNTAX, r"catch     = 'catch' expr.*?\n", ""),
+    (SYNTAX, r"\* \*\*`else` after a `catch` block\*\*.*?\n", ""),
+    (SYNTAX, r"\n#### Crashes and `catch`\n.*?(?=\n#### )", "\nA task that fails an assertion or panics stops the whole program.\n"),
     (README, r"the syntax can change\.", "the syntax can change. Every task is a whole thread."),
     (LIBRARY, r"\| `std\.sched` .*?\n", ""),
     (LIBRARY, r"\n## Schedulers: `std\.sched`\n.*?(?=\n## |\Z)", ""),

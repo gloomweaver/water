@@ -176,7 +176,7 @@ struct WithValue:
 
 struct Expr:
   pos: Pos
-  kind: Name | Num | Text | Joined | MacroUse | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | TypeTest | If | Match | Lambda | Quote | Comptime | Do | Env
+  kind: Name | Num | Text | Joined | MacroUse | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | TypeTest | If | Match | Lambda | Quote | Comptime | Do | Env | Catch
 # These three hold literals as they stand in the source.
 struct Num:
   text: Str
@@ -248,6 +248,12 @@ struct Comptime:
 # `{ name: value }` after `env:`, which only `eval` takes.
 struct Env:
   args: [Arg]
+# `catch run()`, with one expression as its body, or `catch:` with a `block`. `other` is the `else` of the block, if it has one. That of
+# the short form belongs to its statement, as with any other value that may be a failure.
+struct Catch:
+  body: [Stmt]
+  block: Bool
+  other: [Else]
 # A block used as a value.
 struct Do:
   body: [Stmt]
@@ -421,10 +427,7 @@ fn show_stmt(s: Stmt) -> Str:
     l: Let:
       let d = show_decl(if l.changes then "var" else "let", l.name, l.ty, l.value)
       return d if l.other.is_empty()
-      let name = match l.other[0].name:
-        n: Name -> n.s
-        None -> ""
-      d[0..d.len() - 1] + " " + form("else", [name, show_block(l.other[0].body)]) + ")"
+      d[0..d.len() - 1] + " " + show_else(l.other[0]) + ")"
     a: Assign -> form(a.op, [show_expr(a.target), show_expr(a.value)])
     r: Return:
       match r.value:
@@ -440,6 +443,12 @@ fn show_stmt(s: Stmt) -> Str:
       None -> form("with", [w.name.s, show_expr(w.value)])
     m: MacroUse -> show_use(m)
     e: Expr -> show_expr(e)
+
+fn show_else(e: Else) -> Str:
+  let name = match e.name:
+    n: Name -> n.s
+    None -> ""
+  form("else", [name, show_block(e.body)])
 
 fn show_expr(e: Expr) -> Str:
   match e.kind:
@@ -479,6 +488,11 @@ fn show_expr(e: Expr) -> Str:
       form("lambda", [show_params(l.fun[0].params), show_ty(l.fun[0].ret), show_block(l.fun[0].body)])
     q: Quote -> form("quote", [q.tree[0].show()])
     c: Comptime -> form("comptime", show_exprs(c.of))
+    c: Catch:
+      if not c.block:
+        let e = c.body[0].kind
+        return form("catch", [if e is Expr then show_expr(e) else ""])
+      form("catch", with_first(show_block(c.body), c.other.map(show_else)))
     d: Do -> show_block(d.body)
 
 fn show_arm(a: Arm) -> Str:

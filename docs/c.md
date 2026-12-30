@@ -264,7 +264,7 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
 * A function that uses variables from outside works only until the C function that got it returns, and only on the same thread. A later call stops the
   program. C can keep a function without such variables.
 * A literal that stands directly in the call may use capabilities from outside, such as `io`.
-* A panic in a callback ends the program.
+* A panic in a callback ends the program, also inside a `catch`, because the C code below it cannot be left halfway.
 
 If C calls from several threads, or several tasks call C, the C code has to be made for that.
 
