@@ -110,6 +110,8 @@ Each needs an `import`, such as `import std.json`.
 | `std.io` | `Reader`, for lines and parts, and `Writer`, which collects small writes. `flush!` it at the end |
 | `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection |
 | `std.http` | an HTTP/1.1 client, also for `https:`, and a server without TLS. `get`, `post`, `send` and `serve` |
+| `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |
+| `std.html` | `html!:` makes a page and checks it while the program is compiled, see [below](#pages-stdhtml) |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
 | `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
@@ -162,3 +164,59 @@ fn zen(net: cap GitHub) -> Str | http.HttpErr | NetError:
 * `http.get` does not follow redirects, and does not use a proxy.
 * `net.connect_tls(host, port, timeout)` is the same for other protocols. Its `Conn` works like any other. A connection that begins without encryption
   cannot change to it.
+## Pages: `std.html`
+
+```water
+import std.html
+
+struct Post:
+  id: Int
+  title: Str
+  is_new: Bool
+
+fn card(post: Post) -> html.Html:
+  html!:
+    <article>
+      <a href="/posts/{post.id}">{post.title}</a>
+      {if post.is_new then html"<em>new</em>"}
+    </article>
+
+fn page(posts: [Post], draft: Str?) -> html.Html:
+  html!:
+    <main>
+      {for post in posts:
+        card(post)
+      }
+      <input name="title" value={draft} disabled={posts.is_empty()}>
+    </main>
+
+test "a title stays text":
+  assert card(Post(id: 1, title: "<b>", is_new: false)).text().contains("&lt;b&gt;")
+```
+
+`import std.html` brings the macro `html` and the type `html.Html`. A `Str` is no `Html`, so a text cannot get into a page without being escaped.
+`text()` gives the finished page: `http.reply(page(posts, None).text(), "text/html; charset=utf-8")`.
+
+Tags that do not exist, are closed in the wrong order or not at all, and attributes that are there twice are errors of the compiler, at their place in the file.
+Every tag has to be closed, also `<p>` and `<li>`, except those without a content, such as `<br>`. Names with a `-` and everything inside `<svg>` and `<math>` are not checked.
+
+What a `{...}` takes depends on where it stands:
+
+| Place | Takes |
+| --- | --- |
+| between tags | `Str`, `Int`, `F64`, `Html`, `[Html]`, and `None` for nothing |
+| `title="a {x}"` | `Str`, `Int`, `F64` and `None` |
+| `title={x}`, without quotes | the same and `Bool`. `false` and `None` leave the attribute out, and `true` gives only its name |
+| the start of an address, such as `href="{x}"` or `src={x}` | `Str` and `None`. It becomes `about:invalid` if it starts with a scheme other than `http:`, `https:`, `mailto:` and `tel:` |
+| further on in an address: `href="/find?q={x}"` | `Str`, `Int`, `F64` and `None`. All characters with a meaning in addresses are encoded, also `/` |
+| `style="width: {x}px"` and `<style>` | `Int` and `F64` |
+| `onclick="{x}"`, `<script>`, and attributes with code such as `x-data` | only `html.raw` |
+
+* **Loops and conditions:** `for`, `while`, `if` and `match` give what their blocks give. A block can have other statements before that, and `continue` and `?` work.
+  An `if` needs no `else`. After a block, a hole has to end, so write `if a then b else c` or `match` where both cases give something.
+* **Components** are functions that return `Html`. One that has something inside takes it as a parameter of the type `Html`.
+* **Scripts:** Escaping does not make a value safe in code. Put it into an attribute, `<main data-posts="{doc.write()}">`, and let the script read that.
+* **`html.raw(text)`** is the way around all of this: it goes everywhere, and nothing is encoded or left out. In an attribute, its quotes are still escaped, which the browser
+  undoes. Never call it with text from outside.
+* `{{` and `}}` stand for braces, also in styles and scripts.
+* An address may lead to any server. Check it yourself before it goes into the `src` of a `<script>`.

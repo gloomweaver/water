@@ -21,6 +21,8 @@ fixes things.
   Both use the system's own TLS, so programs contain none: the Network framework on macOS, and OpenSSL 3 or 4 on Linux, which has to be installed there. See
   [docs/library.md](docs/library.md#https).
 * `std.http` sends `User-Agent: water`, unless the request has a header of that name.
+* `std.html`: `html!:` writes pages. Tags are checked while the program is compiled, values are escaped for the place where they stand, and what cannot be made
+  safe there does not compile. `html.raw` is the way around that. See [docs/library.md](docs/library.md#pages-stdhtml).
 
 ## 0.4.0
 

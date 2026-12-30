@@ -1,0 +1,588 @@
+# SPDX-License-Identifier: MIT-0
+
+# HTML that is checked when the program is compiled:
+#
+#   fn card(post: Post) -> html.Html:
+#     html!:
+#       <article class="{post.kind}">
+#         <a href="/posts/{post.id}">{post.title}</a>
+#         {if post.is_new then html"<em>new</em>"}
+#       </article>
+#
+#   fn page(posts: [Post]) -> html.Html:
+#     html!:
+#       <main>
+#         {for post in posts:
+#           card(post)
+#         }
+#       </main>
+#
+# `page.text()` is the finished text, such as for `http.reply(page.text(), "text/html; charset=utf-8")`.
+#
+# - Between tags, a hole takes text, a number, `None` for nothing, `Html`, or a list of `Html`. Text is escaped. The blocks of
+#   `for`, `while`, `if` and `match` give what stands there, and an `if` needs no `else`. A component is a function that returns `Html`.
+# - `name={value}` without quotes is a whole attribute: `true` gives only its name, and `false` and `None` leave it out.
+#   `name="a {value}"` puts text or a number into it.
+# - In an address, such as `href`, a value at the start is a whole address. One that starts with another scheme than `http:`, `https:`,
+#   `mailto:` or `tel:` becomes `about:invalid`. A value further on is a part of the address, and encoded like one.
+# - Escaping does not make a value safe in a script or a style. A style takes numbers, and a script, or an attribute with code such as
+#   `onclick`, takes nothing. A script can read a `data-` attribute instead.
+# - `html.raw(text)` goes everywhere as it is. Never call it with text from outside.
+#
+# Every tag has to be closed, except those without content such as `<br>`. `{{` and `}}` stand for braces, also in styles and scripts.
+
+import std.bytes
+
+# A piece of a page. Only `html!:` and `html"..."` make one.
+struct Html:
+  private page: Str = ""
+
+  fn text(self) -> Str:
+    self.page
+
+# Text that is HTML, an address, a style or a script already
+struct Raw:
+  private code: Str
+
+fn raw(text: Str) -> Raw:
+  Raw(code: text)
+
+# What a call of the macro writes to. Programs do not need it.
+struct Sink:
+  private out: Str = ""
+
+  # Text that stands in the call. It takes a `Raw`, so that this is no other way around the rules.
+  fn put(self: inout Self, r: Raw):
+    self.out += r.code
+  # Between tags
+  fn show(self: inout Self, v: Str | Int | F64 | Html | [Html] | Raw | None):
+    match v:
+      s: Str -> escape(s, &self.out)
+      n: Int -> add(str(n), &self.out)
+      f: F64 -> add(str(f), &self.out)
+      h: Html -> add(h.page, &self.out)
+      hs: [Html]:
+        for h in hs:
+          self.out += h.page
+      r: Raw -> add(r.code, &self.out)
+      None -> ()
+  # Between quotes, and in `title` and `textarea`, which have no tags in them
+  fn words(self: inout Self, v: Str | Int | F64 | Raw | None):
+    match v:
+      s: Str -> escape(s, &self.out)
+      n: Int -> add(str(n), &self.out)
+      f: F64 -> add(str(f), &self.out)
+      r: Raw -> escape(r.code, &self.out)
+      None -> ()
+  # A whole attribute. `name` has the space before it.
+  fn attribute(self: inout Self, name: Str, v: Str | Int | F64 | Bool | Raw | None):
+    match v:
+      s: Str -> self.quoted!(name, s)
+      n: Int -> self.quoted!(name, str(n))
+      f: F64 -> self.quoted!(name, str(f))
+      b: Bool:
+        if b:
+          self.out += name
+      r: Raw -> self.quoted!(name, r.code)
+      None -> ()
+  fn address_attribute(self: inout Self, name: Str, v: Str | Raw | None):
+    match v:
+      s: Str -> self.quoted!(name, if is_address(s) then s else "about:invalid")
+      r: Raw -> self.quoted!(name, r.code)
+      None -> ()
+  fn quoted(self: inout Self, name: Str, s: Str):
+    self.out += name
+    self.out += "=\""
+    escape(s, &self.out)
+    self.out += "\""
+  # The start of an address
+  fn address(self: inout Self, v: Str | Raw | None):
+    match v:
+      s: Str -> escape(if is_address(s) then s else "about:invalid", &self.out)
+      r: Raw -> escape(r.code, &self.out)
+      None -> ()
+  # A part of an address, further on
+  fn address_part(self: inout Self, v: Str | Int | F64 | Raw | None):
+    match v:
+      s: Str -> encode(s, &self.out)
+      n: Int -> add(str(n), &self.out)
+      f: F64 -> add(str(f), &self.out)
+      r: Raw -> escape(r.code, &self.out)
+      None -> ()
+  # In an attribute with a style, and in the tag
+  fn style_attribute(self: inout Self, v: Int | F64 | Raw):
+    match v:
+      n: Int -> add(str(n), &self.out)
+      f: F64 -> add(str(f), &self.out)
+      r: Raw -> escape(r.code, &self.out)
+  fn style(self: inout Self, v: Int | F64 | Raw):
+    match v:
+      n: Int -> add(str(n), &self.out)
+      f: F64 -> add(str(f), &self.out)
+      r: Raw -> add(r.code, &self.out)
+  # In an attribute with code, and in the tag
+  fn code_attribute(self: inout Self, v: Raw):
+    escape(v.code, &self.out)
+  fn code(self: inout Self, v: Raw):
+    self.out += v.code
+  fn done(self: sink Self) -> Html:
+    Html(page: self.out)
+
+fn add(s: Str, out: inout Str):
+  out += s
+
+fn escape(s: Str, out: inout Str):
+  var from = 0
+  while from < s.len():
+    let rest = s[from..s.len()]
+    let i = bytes.find_any(rest, "<&>\"'") else:
+      out += rest
+      return
+    out += rest[0..i]
+    out += match rest[i]:
+      60 -> "&lt;"
+      62 -> "&gt;"
+      38 -> "&amp;"
+      34 -> "&quot;"
+      _ -> "&#39;"
+    from += i + 1
+
+# Everything but letters, digits and `-._~` becomes `%XX`.
+fn encode(s: Str, out: inout Str):
+  let hex = "0123456789ABCDEF"
+  for i in 0..s.len():
+    let c = s[i]
+    if is_letter(c) or c >= 48 and c <= 57 or c == 45 or c == 46 or c == 95 or c == 126:
+      out += s[i..i + 1]
+    else:
+      let a = Int(c) / 16
+      let b = Int(c) % 16
+      out += "%"
+      out += hex[a..a + 1]
+      out += hex[b..b + 1]
+
+# Whether following the address cannot run code. Browsers skip spaces and control characters in a scheme, so this does too.
+fn has_path(s: Str) -> Bool:
+  s.contains("/") or s.contains("?") or s.contains("#")
+fn is_address(s: Str) -> Bool:
+  var scheme = ""
+  for i in 0..s.len():
+    let c = s[i]
+    # `:` ends a scheme, and before `/`, `?` or `#` there is none.
+    return ["http", "https", "mailto", "tel"].contains(scheme.lower()) if c == 58
+    return true if c == 47 or c == 63 or c == 35
+    if c > 32:
+      scheme += s[i..i + 1]
+  true
+
+fn is_letter(c: U8) -> Bool:
+  c >= 97 and c <= 122 or c >= 65 and c <= 90
+fn is_space(c: U8) -> Bool:
+  c == 32 or c >= 9 and c <= 13
+
+# ------------------------------------------------------------- while the program is compiled
+
+const TAGS = " a abbr address area article aside audio b base bdi bdo blockquote body br button canvas caption cite code col colgroup data datalist dd del details dfn dialog div dl dt em embed fieldset figcaption figure footer form h1 h2 h3 h4 h5 h6 head header hgroup hr html i iframe img input ins kbd label legend li link main map mark math menu meta meter nav noscript object ol optgroup option output p picture pre progress q rp rt ruby s samp script search section select slot small source span strong style sub summary sup svg table tbody td template textarea tfoot th thead time title tr track u ul var video wbr "
+const EMPTY = " area base br col embed hr img input link meta source track wbr "
+const ADDRESSES = " href src action formaction poster cite background data manifest ping xlink:href hx-get hx-post hx-put hx-patch hx-delete "
+
+# Where the text stands
+const CONTENT = 0
+const TAG = 1  # in a tag, where an attribute can begin
+const WHOLE = 2  # after `name=`
+const VALUE = 3  # in quotes
+const BARE = 4  # in a value without quotes
+const AFTER = 5  # after such a value or a closing quote
+const COMMENT = 6
+const DECLARATION = 7
+
+# A tag and where it stands
+struct Start:
+  tag: Str
+  part: Ast
+  at: Int
+
+struct Page:
+  at: Int = CONTENT
+  open: [Str] = []
+  starts: [Start] = []  # the same tags, and the one that is not finished
+  tag: Str = ""
+  names: [Str] = []  # of the tag's attributes
+  name: Str = ""  # of the attribute
+  start: Int = 0  # where it begins in `text`
+  quote_mark: U8 = 34
+  value: Str = ""  # what is known of it, with a `{` for a hole
+  text: Str = ""  # not in `lines` yet
+  lines: [Ast] = []
+
+  fn flush(self: inout Self):
+    if self.text != "":
+      let s = self.text
+      self.text = ""
+      self.lines.push!(quote:
+        out.put!(raw($s))
+      )
+
+  # The element around, in small letters like everywhere but in drawings
+  fn inside(self) -> Str:
+    if self.open.is_empty() then "" else self.open[self.open.len() - 1].lower()
+
+  fn read(self: inout Self, part: Ast):
+    let s = part.text()
+    var i = 0
+    while i < s.len():
+      let from = i
+      match self.at:
+        CONTENT:
+          i = self.content!(part, s, i)
+        TAG | AFTER:
+          i = self.in_tag!(part, s, i)
+        WHOLE:
+          if s[i] == 34 or s[i] == 39:
+            self.quote_mark = s[i]
+            self.at = VALUE
+            self.value = ""
+            i += 1
+          else if is_space(s[i]):
+            i += 1
+          else:
+            if s[i] == 62:
+              Ast.error(part, "`{self.name}=` has no value", at: i)
+            self.at = BARE
+        VALUE:
+          if s[i] == self.quote_mark:
+            self.at = AFTER
+          else:
+            self.value += s[i..i + 1]
+            if s[i] == 58 and value_kind(self.tag, self.name) == "address" and self.value.contains("{{") and not has_path(self.value):
+              Ast.error(part, "the scheme of an address cannot come from a hole", at: i)
+          i += 1
+        BARE:
+          if is_space(s[i]) or s[i] == 62:
+            self.at = AFTER
+          else:
+            i += 1
+        COMMENT:
+          let end = s[i..s.len()].find("-->")
+          i = if end is Int then i + end + 3 else s.len()
+          self.at = if end is Int then CONTENT else COMMENT
+        _:
+          self.at = if s[i] == 62 then CONTENT else self.at
+          i += 1
+      self.text += s[from..i]
+
+  # Up to the next tag, or behind its name
+  fn content(self: inout Self, part: Ast, s: Str, i: Int) -> Int:
+    let inside = self.inside()
+    let plain = is_plain(inside)
+    let next = s[i..s.len()].find("<") else:
+      return s.len()
+    let k = i + next
+    let rest = s[k + 1..s.len()]
+    if rest == "" and not plain:
+      Ast.error(part, "the name of a tag cannot come from a hole; write `&lt;` for the character `<`", at: k)
+    let closes = rest.starts_with("/")
+    if plain and not (closes and rest[1..rest.len()].lower().starts_with(inside)):
+      return k + 1
+    if rest.starts_with("!--"):
+      self.at = COMMENT
+      return k + 4
+    if rest.starts_with("!"):
+      self.at = DECLARATION
+      return k + 2
+    let first = if closes then k + 2 else k + 1
+    var end = first
+    while end < s.len() and not is_space(s[end]) and s[end] != 62 and s[end] != 47:
+      end += 1
+    if end == first or not is_letter(s[first]):
+      if closes:
+        Ast.error(part, "`</` needs the name of a tag", at: k)
+      return k + 1
+    if end == s.len():
+      Ast.error(part, "the name of a tag cannot come from a hole", at: k)
+    # The names in drawings and formulas are not checked, and have capital letters.
+    let foreign = self.open.contains("svg") or self.open.contains("math")
+    let tag = if foreign then s[first..end] else s[first..end].lower()
+    if not foreign and not tag.contains("-") and not TAGS.contains(" {tag} "):
+      Ast.error(part, "`<{tag}>` is no HTML tag", at: k)
+    if closes:
+      if EMPTY.contains(" {tag} "):
+        Ast.error(part, "`<{tag}>` has no content, so nothing closes it", at: k)
+      let last = self.open.pop!() else:
+        Ast.error(part, "`</{tag}>` closes nothing", at: k)
+      if last != tag:
+        Ast.error(part, "`</{tag}>` stands where `</{last}>` should close `<{last}>`", at: k)
+      self.starts.pop!()
+      self.at = DECLARATION
+      return end
+    self.tag = tag
+    self.starts.push!(Start(tag: tag, part: part, at: k))
+    self.names = []
+    self.at = TAG
+    end
+
+  fn in_tag(self: inout Self, part: Ast, s: Str, i: Int) -> Int:
+    let c = s[i]
+    if is_space(c):
+      self.at = TAG
+      return i + 1
+    if c == 62:
+      self.at = CONTENT
+      if not EMPTY.contains(" {self.tag} "):
+        let tag = self.tag
+        self.open.push!(tag)
+      else:
+        self.starts.pop!()
+      return i + 1
+    if c == 47:
+      if i + 1 == s.len() or s[i + 1] != 62:
+        Ast.error(part, "`/` belongs directly before `>`", at: i)
+      let foreign = self.open.contains("svg") or self.open.contains("math")
+      if not foreign and not EMPTY.contains(" {self.tag} "):
+        Ast.error(part, "`/>` does not close a tag in HTML; write `></{self.tag}>`", at: i)
+      self.at = CONTENT
+      self.starts.pop!()
+      return i + 2
+    if self.at == AFTER:
+      Ast.error(part, "a space is missing before the next attribute", at: i)
+    var end = i
+    while end < s.len() and not is_space(s[end]) and s[end] != 61 and s[end] != 62 and s[end] != 47:
+      if s[end] == 34 or s[end] == 39 or s[end] == 60:
+        Ast.error(part, "expected an attribute, or `>` at the end of the tag", at: end)
+      end += 1
+    let name = s[i..end].lower()
+    if name == "":
+      Ast.error(part, "expected an attribute, or `>` at the end of the tag", at: i)
+    if end == s.len():
+      Ast.error(part, "the name of an attribute cannot come from a hole", at: i)
+    if self.names.contains(name):
+      Ast.error(part, "`{name}` is there twice, and browsers only take the first", at: i)
+    self.names.push!(name)
+    self.name = name
+    self.start = self.text.len()
+    while end < s.len() and s[end] == 32:
+      end += 1
+    if end < s.len() and s[end] == 61:
+      self.at = WHOLE
+      return end + 1
+    # What was skipped were spaces.
+    end
+
+  fn hole(self: inout Self, part: Ast):
+    let groups = part.groups()
+    match self.at:
+      CONTENT:
+        let kind = match self.inside():
+          "script" -> "code"
+          "style" -> "style"
+          "title" | "textarea" -> "words"
+          _ -> "show"
+        self.fill!(groups, kind)
+      WHOLE:
+        # The attribute can be left out, so it is not in the text.
+        let s = self.text
+        let from = if self.start > 0 and is_space(s[self.start - 1]) then self.start - 1 else self.start
+        let name = s[from..s.len()].replace("=", "").trim()
+        self.text = s[0..from]
+        self.name = name
+        let kind = value_kind(self.tag, self.name)
+        if kind == "words" or kind == "address":
+          self.once!(part, groups, "whole " + kind)
+        else:
+          self.text += s[from..from + 1].trim() + " {name}=\""
+          self.once!(part, groups, kind)
+          self.text += "\""
+        self.at = AFTER
+      VALUE:
+        let kind = value_kind(self.tag, self.name)
+        if kind != "address":
+          self.fill!(groups, kind)
+        else if self.value == "":
+          self.once!(part, groups, kind)
+        else if is_address(self.value):
+          self.fill!(groups, "part")
+        else:
+          self.fill!(groups, "code value")
+        self.value += "{{"
+      TAG | AFTER -> Ast.error(part, "a tag takes attributes such as `name={{value}}` here; `true` and `false` switch one on and off")
+      BARE -> Ast.error(part, "put quotes around the value of `{self.name}`")
+      COMMENT -> Ast.error(part, "a comment cannot have a hole")
+      _ -> Ast.error(part, "a hole cannot stand here")
+
+  fn once(self: inout Self, part: Ast, groups: [Ast], kind: Str):
+    let first = first_word(groups[0])
+    if first == "for" or first == "while":
+      Ast.error(part, "`{self.name}` takes one value, and not a loop")
+    self.fill!(groups, kind)
+
+  # A hole's statements, whose last one gives what stands there
+  fn fill(self: inout Self, groups: [Ast], kind: Str):
+    self.flush!()
+    for line in self.giving(groups, kind):
+      self.lines.push!(line)
+
+  # The same statements, but what they give goes to `out`.
+  fn giving(self, groups: [Ast], kind: Str) -> [Ast]:
+    var out = []
+    # The last statement can have several parts: `if`, `else if` and `else`.
+    var last = groups.len() - 1
+    while last > 0 and first_word(groups[last]) == "else":
+      last -= 1
+    for i in 0..groups.len():
+      if i < last:
+        out.push!(groups[i])
+      else:
+        for line in self.give(groups[i], kind):
+          out.push!(line)
+    out
+
+  fn give(self, line: Ast, kind: Str) -> [Ast]:
+    # They give nothing.
+    return [line] if ["return", "break", "continue"].contains(first_word(line))
+    # A single value, also one in brackets
+    if line.kind() != "group":
+      return if line.kind() == "parens" and line.len() == 0 then [] else [call(kind, self.name, line)]
+    let n = line.len()
+    let first = word(line.at(0))
+    if ["for", "while", "if", "else", "match"].contains(first) and find_op(line, ":") > 0:
+      Ast.error(line, "what follows `:` goes on lines of its own")
+    match first:
+      "for" | "while" | "else":
+        return [with_block(line, n - 1, self.giving(line.block().groups(), kind))]
+      "match":
+        return [with_block(line, n - 1, line.block().groups().map(arm => self.arm(arm, kind)))]
+      "if":
+        let at = find_word(line, 1, "then")
+        return [with_block(line, n - 1, self.giving(line.block().groups(), kind))] if at < 0
+        # `if a then b`, with or without `else c`
+        let other = find_word(line, at + 1, "else")
+        let yes = self.give(part_of(line, at + 1, if other > 0 then other else n), kind)
+        let head = with_block(line, at, yes)
+        return [head] if other < 0
+        let no = Ast.block(self.give(part_of(line, other + 1, n), kind))
+        return [head, quote:
+          else:
+            $no
+        ]
+      # A call inside of this one writes to the same text.
+      "html":
+        return lines_of(line.at(1)) if n == 2 and kind == "show" and line.at(1).kind() == "text"
+      _ -> ()
+    [call(kind, self.name, line)]
+
+  fn arm(self, arm: Ast, kind: Str) -> Ast:
+    let n = arm.len()
+    let to = find_op(arm, "->")
+    return with_block(arm, n - 1, self.giving(arm.block().groups(), kind)) if to < 0
+    with_block(arm, to, self.give(part_of(arm, to + 1, n), kind))
+
+fn with_block(line: Ast, n: Int, body: [Ast]) -> Ast:
+  var all = []
+  for i in 0..n:
+    all.push!(line.at(i))
+  all.push!(Ast.block(if body.is_empty() then [nothing()] else body))
+  Ast.group(all)
+fn nothing() -> Ast:
+  quote:
+    ()
+fn part_of(line: Ast, from: Int, to: Int) -> Ast:
+  if from >= to:
+    Ast.error(line, "a value is missing here")
+  var all = []
+  for i in from..to:
+    all.push!(line.at(i))
+  Ast.group(all)
+
+fn word(x: Ast) -> Str:
+  if x.kind() == "ident" then x.text() else ""
+# A line that is only one pair of brackets has no first word.
+fn first_word(line: Ast) -> Str:
+  if line.kind() == "group" then word(line.at(0)) else word(line)
+# The place of `then` or `else`, without those of an `if` in between, or -1
+fn find_word(line: Ast, from: Int, s: Str) -> Int:
+  var deep = 0
+  for i in from..line.len():
+    let w = word(line.at(i))
+    if w == "if":
+      deep += 1
+    else if w == s:
+      return i if deep == 0
+      deep -= 1
+  -1
+fn find_op(line: Ast, s: Str) -> Int:
+  for i in 0..line.len():
+    return i if line.at(i).kind() == "operator" and line.at(i).text() == s
+  -1
+
+# Elements whose text has no tags in it
+fn is_plain(tag: Str) -> Bool:
+  ["script", "style", "title", "textarea"].contains(tag)
+
+fn value_kind(element: Str, attribute: Str) -> Str:
+  let tag = element.lower()
+  let name = attribute.lower()
+  return "address" if ADDRESSES.contains(" {name} ")
+  return "style value" if name == "style"
+  # These can set any attribute, also an address.
+  return "style value" if (tag == "animate" or tag == "set") and ["from", "to", "by", "values"].contains(name)
+  # `onclick`, a page as text, and the attributes of Alpine, Vue and htmx that hold code
+  for start in ["on", "srcdoc", "@", ":", "x-", "v-", "hx-on"]:
+    return "code value" if name.starts_with(start)
+  "words"
+
+fn call(kind: Str, name: Str, x: Ast) -> Ast:
+  match kind:
+    "show":
+      quote:
+        out.show!($x)
+    "words":
+      quote:
+        out.words!($x)
+    "whole words":
+      quote:
+        out.attribute!($(" " + name), $x)
+    "whole address":
+      quote:
+        out.address_attribute!($(" " + name), $x)
+    "address":
+      quote:
+        out.address!($x)
+    "part":
+      quote:
+        out.address_part!($x)
+    "style":
+      quote:
+        out.style!($x)
+    "style value":
+      quote:
+        out.style_attribute!($x)
+    "code":
+      quote:
+        out.code!($x)
+    _:
+      quote:
+        out.code_attribute!($x)
+
+# The statements that write what a call contains
+fn lines_of(text: Ast) -> [Ast]:
+  var page = Page()
+  for part in text.groups():
+    if part.kind() == "string":
+      page.read!(part)
+    else:
+      page.hole!(part)
+  let last = page.starts.pop!() else:
+    if page.at != CONTENT:
+      Ast.error(text, "the last tag or comment has no end")
+    page.flush!()
+    return page.lines
+  if page.at != CONTENT:
+    Ast.error(last.part, "`<{last.tag}` has no `>`", at: last.at)
+  Ast.error(last.part, "`<{last.tag}>` is never closed", at: last.at)
+
+macro html(page):
+  let lines = lines_of(page)
+  quote:
+    var out = Sink()
+    $..lines
+    out.done()
