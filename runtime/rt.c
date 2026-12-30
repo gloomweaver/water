@@ -1344,8 +1344,10 @@ static void shrink(Test *t) {
 }
 // ---- syntax trees, for macros. Nodes never change, so they are shared freely and never freed.
 
-enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, HOLE = 100, SPLICE = 101 };
-typedef struct Ast { uint32_t kind, file, line, col, mark; int64_t n; char *text; struct Ast **kids; } Ast;
+enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, TEXT, HOLE = 100, SPLICE = 101 };
+// `from` says where the text of an atom stands: MADE by a macro, in the source AS_IS, or as a PIECE of a longer text, without quotes and escapes.
+enum { MADE, AS_IS, PIECE };
+typedef struct Ast { uint32_t kind, file, line, col, mark, from; int64_t n; char *text; struct Ast **kids; } Ast;
 static uint32_t mark_, call_mark, call_file, call_line, call_col;
 
 static Ast *node(uint32_t kind, int64_t n) {
@@ -1363,7 +1365,8 @@ static Ast *decode(char **p) {
   uint32_t k = u32(p), f = u32(p), l = u32(p), c = u32(p), m = u32(p), n = u32(p); Ast *a;
   if (k < PARENS) { a = atom(k, *p, n); *p += n; }
   else { a = node(k, k >= HOLE ? 0 : n); if (k >= HOLE) a->n = n; else for (uint32_t i = 0; i < n; i++) a->kids[i] = decode(p); }
-  a->file = f; a->line = l; a->col = c; a->mark = m; return a;
+  if (k == TEXT) for (uint32_t i = 0; i < n; i++) if (a->kids[i]->n == 1 && a->kids[i]->kind == GROUP && a->kids[i]->kids[0]->from) a->kids[i]->kids[0]->from = PIECE;
+  a->file = f; a->line = l; a->col = c; a->mark = m; a->from = m ? MADE : AS_IS; return a;
 }
 static void w32(uint32_t v) { put((char *)&v, 4); }
 static void encode(Ast *a) {
@@ -1484,6 +1487,25 @@ static void ct_fail(const char *pos, const char *msg, int64_t n) {
   char b[600]; snprintf(b, sizeof b, "%s: ", pos); ct_error(call_file, call_line, call_col, b, msg, n);
 }
 void rt_ast_error(Ast *a, Str *msg) { if (!ct_fd) rt_fail("macro", msg->p, msg->n); ct_error(a->file, a->line, a->col, "", msg->p, msg->n); }
+// At a byte of the text that `rt_ast_text` gives. Columns count characters.
+void rt_ast_error_at(const char *pos, Ast *a, Str *msg, int64_t at) {
+  a = one(a); if (a->kind >= PARENS) ast_fail(pos, "`at` needs a tree with a text");
+  Str t; rt_ast_text(&t, pos, a); if (at < 0 || at > t.n) rt_oob(pos, at, t.n);
+  if (!ct_fd || a->from == MADE) rt_ast_error(a, msg);
+  int lit = a->kind == STR || a->kind == CHR; uint32_t col = a->col + (lit && a->from == AS_IS);
+  const char *p = a->text + lit;
+  for (int64_t i = 0; i < at;) {
+    if (!lit || *p != '\\') {
+      if (a->kind == STR && (*p == '{' || *p == '}') && p[1] == *p) { p++; col++; }
+      col += (*p++ & 0xc0) != 0x80; i++; continue;
+    }
+    // An escape stands for one byte, or for the bytes of one character.
+    const char *from = p++; char c = *p++;
+    if (c == 'x') hexval(&p, 2), i++; else if (c == 'u') { char b[8]; p++; i += utf8(hexval(&p, 6), b); p++; } else i++;
+    col += a->from == PIECE ? 1 : p - from;
+  }
+  ct_error(a->file, a->line, col, "", msg->p, msg->n);
+}
 static int read_all(char *p, size_t n) { while (n) { ssize_t k = read(0, p, n); if (k <= 0) return 0; p += k; n -= k; } return 1; }
 // The compiler expands the tree and sends it back. If that fails, it stops this program.
 Ast *rt_ast_expand(Ast *a) {

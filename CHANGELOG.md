@@ -19,6 +19,7 @@ fixes things.
   that asks for more is an error, whatever the program has. `water init` makes one. See [docs/permissions.md](docs/permissions.md).
 * A project can have several programs, each with its own capabilities: `bins:` in `project.water`, and `water run --bin worker`. `build`, `check`, `test`
   and `ir` take `--bin` too.
+* `Ast.error(tree, message, at: n)` points at a place inside of a text.
 * Lists have `any`, `all` and `position`, which take a function.
 * `fs.entries` lists a folder with the kind of each entry, `fs.info` also has the times, the device and the inode, `fs.real_path` tells where a path leads, `env.cores` how many tasks can run at the same moment, also in a container with a CPU limit, and `io.stream` tells whether
   the input or output is a terminal, a file or a pipe.

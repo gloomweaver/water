@@ -753,7 +753,7 @@ macro protocol(name, body):
 
 * **Outside-in expansion:** Outer macros expand before inner macros, allowing an outer DSL macro (like `router` or `packet`) to inspect or rewrite its entire body before inner macros run.
 * **Source span preservation:** Every `Ast` node spliced from a caller retains its original `file:line:col` span. Type errors inside macro-generated code point back to the caller's offending expression, with a secondary note showing the macro definition.
-* **Macro-defined diagnostics:** Macros can emit custom compile errors anchored to any input node via `Ast.error(node, "duplicate route")`.
+* **Macro-defined diagnostics:** Macros can emit custom compile errors anchored to any input node via `Ast.error(node, "duplicate route")`. With `at: n`, the error points at byte `n` of `node.text()`, such as a place inside a row of raw text.
 
 #### `comptime` Evaluation
 
