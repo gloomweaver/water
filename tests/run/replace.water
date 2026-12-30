@@ -1,0 +1,112 @@
+# `replace` and `pop!` give a value that may stay longer than the arena that the old place was in. It has to be moved out of the arena, and
+# only then: without one, nothing in the value is looked at.
+
+struct Page:
+  title: Str
+  lines: [Str]
+  notes: Map<Str, [Str]> = Map()
+
+fn page(n: Int) -> Page:
+  var p = Page(title: "page {n} with a title that needs memory", lines: ["first line {n}", "second line {n}"])
+  p.notes.set!("note {n}", ["what the note {n} says"])
+  p
+
+# These do not know where the place of their caller is.
+fn swapped(xs: inout [Str]) -> [Str]:
+  replace(&xs, ["new"])
+fn last(xs: inout [Str]) -> Str:
+  xs.pop!() ?? "none"
+fn turned(p: inout Page, new: Page) -> Page:
+  replace(&p, new)
+
+# Fills the memory that an arena gave back, so that a value which still points there changes.
+fn spoil():
+  for n in 0..4:
+    arena b:
+      var xs: [Str] = []
+      for _ in 0..40:
+        xs.push!("#".repeat(50 + n, in: b), in: b)
+
+fn from_arena(n: Int) -> [Str]:
+  var out = []
+  arena a:
+    var xs: [Str] = []
+    for i in 0..3:
+      xs.push!(str("line", i, "of", n, "from an arena", in: a), in: a)
+    let one = last(&xs)
+    out = swapped(&xs)
+    out.push!(one)
+  spoil()
+  out
+
+# The tasks give their old pages away and never end by themselves.
+fn early() -> [Page]:
+  let out = Chan.new<Page>(8)
+  with scope = Scope.default()
+  for t in 0..4:
+    scope.spawn(fn():
+      var mine = page(10 + t)
+      out.send(turned(&mine, page(0)))
+      let _ = Chan.new<Int>(1).recv()
+    )
+  var pages = []
+  for _ in 0..4:
+    pages.push!(out.recv().expect("a page"))
+  scope.cancel()
+  pages
+
+fn main(io: cap Stdio, sync: cap Sync):
+  io.print("in an arena: {from_arena(1)}")
+
+  # Tasks with arenas of their own, while the task that started them has one open
+  let ch = Chan.new<[Str]>(8)
+  arena a:
+    let name = str("a name in", "an arena", in: a)
+    with scope = Scope.default()
+    for t in 0..4:
+      scope.spawn(fn():
+        ch.send(from_arena(10 + t))
+      )
+    var got = []
+    for _ in 0..4:
+      got.push!(ch.recv().expect("lines"))
+    io.print("tasks in {name}: {got.sort_by((x, y) => x[0] < y[0])}")
+
+  # Out of a `catch`, with what stays in the place, and after a crash
+  let kept = catch:
+    var place = page(1)
+    let old = turned(&place, page(2))
+    [old, place]
+  spoil()
+  io.print("catch: {kept}")
+  let crashed = catch:
+    var mine = page(3)
+    let old = turned(&mine, page(4))
+    panic(old.title)
+  io.print("crash: {crashed}")
+  let both = catch:
+    arena a:
+      var xs: [Str] = []
+      xs.push!(str("in both", 1, in: a), in: a)
+      swapped(&xs)
+  spoil()
+  io.print("arena in a catch: {both}")
+
+  # Out of tasks that are ended early
+  let pages = early()
+  spoil()
+  io.print("cancel: {pages.sort_by((x, y) => x.title < y.title)}")
+
+  # Into a lock and out of it
+  let lock = Mutex.new(page(20))
+  let first = sync.lock(lock, fn(p: inout Page) -> Page:
+    turned(&p, page(21))
+  )
+  arena a:
+    let title = str("a title from an arena", 22, in: a)
+    let second = sync.lock(lock, fn(p: inout Page) -> Page:
+      turned(&p, Page(title: title, lines: []))
+    )
+    io.print("lock: {first} {second}")
+  spoil()
+  io.print("lock: {sync.lock(lock, p => p.title)}")

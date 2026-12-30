@@ -523,6 +523,7 @@ void rt_arena_free(Arena *a) {
   }
   free(a);
 }
+int rt_arenas(void) { return here()->arenas_ != 0; }  // whether this task has an arena open
 Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 
 // ---- failure

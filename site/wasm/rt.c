@@ -45,13 +45,15 @@ void *rt_alloc(int64_t n) {
   pthread_mutex_unlock(&current->lock);
   return p;
 }
+static __thread int arenas;  // how many arenas are open
 Arena *rt_arena_new(void) {
   Arena *a = calloc(1, sizeof *a);
   if (!a) die_oom();
-  pthread_mutex_init(&a->lock, 0);
+  pthread_mutex_init(&a->lock, 0); arenas++;
   return a;
 }
 void rt_arena_free(Arena *a) {
+  arenas--;
   for (Chunk *c = a->head; c;) {
     Chunk *n = c->next;
     if (c->size <= MAX_SPARE && (!spare || spare->size < c->size)) { free(spare); spare = c; } else free(c);
@@ -59,6 +61,7 @@ void rt_arena_free(Arena *a) {
   }
   free(a);
 }
+int rt_arenas(void) { return arenas != 0; }
 Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 
 // ---- failure
