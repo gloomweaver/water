@@ -28,7 +28,8 @@ BACKENDS = ["qbe", "cranelift"]
 CLIF = os.path.join(os.path.dirname(WATER), "water-cranelift")
 print("\nms             lines   to IR   qbe+as  cranelift  link   build: qbe  cranelift   compiler MiB   KiB: qbe  cranelift")
 with open(f"{TMP}/hello.water", "w") as f: f.write('fn main(io: cap Stdio):\n  io.print("hello")\n')
-subprocess.run(["cc", "-O2", "-c", "-o", f"{TMP}/rt.o", "runtime/rt.c"], check=True, cwd=ROOT)
+RT = [f"{TMP}/rt.o", f"{TMP}/tls.o"]
+for o in RT: subprocess.run(["cc", "-O2", "-c", "-o", o, "runtime/" + os.path.basename(o)[:-1] + "c"], check=True, cwd=ROOT)
 exe = {}
 for name, src, flags in [("hello", f"{TMP}/hello.water", []), ("sqlite", "examples/sqlite.water", ["-lsqlite3"]), ("server", "examples/server.water", []), ("json test", "tests/run/json.water", [])]:
     x = f"{TMP}/x"
@@ -48,7 +49,7 @@ for name, src, flags in [("hello", f"{TMP}/hello.water", []), ("sqlite", "exampl
     subprocess.run([WATER, "build", "--backend=qbe", *flags, src, "-o", x], check=True, cwd=ROOT, env={**os.environ, "PATH": f"{TMP}/bin:" + os.environ["PATH"]})
     q = best(["qbe", "-o", f"{x}.s", f"{x}.ssa"], 15)[0] + best(["as", "-o", f"{x}.q.o", f"{x}.s"], 15)[0]
     c = best([CLIF, f"{x}.ir", f"{x}.o"], 15)[0]
-    l = best(["cc", "-o", x, f"{x}.o", f"{TMP}/rt.o", *flags, "-lpthread", "-lm"], 15)[0]
+    l = best(["cc", "-o", x, f"{x}.o", *RT, *flags, "-lpthread", "-lm"], 15)[0]
     n = sum(1 for _ in open(os.path.join(ROOT, src)))
     print(f"{name:12} {n:7} {front[0]*1000:7.1f} {q*1000:8.1f} {c*1000:10.1f} {l*1000:5.1f} {whole[0]*1000:12.1f} {whole[1]*1000:10.1f} {front[1]:14.1f} {sizes[0]:10.0f} {sizes[1]:10.0f}")
 
@@ -63,7 +64,7 @@ try:
     def rss(): return int(next(l for l in open(f"/proc/{p.pid}/status") if l.startswith("VmHWM")).split()[1]) / 1024
     if sys.platform == "linux": print(f"server, idle         {rss():6.1f}")
     for _ in range(2000):
-        c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5); c.request("GET", "/greet?name=Ada"); r = c.getresponse(); assert r.status == 200; r.read(); c.close()
+        c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5); c.request("GET", "/greet/Ada"); r = c.getresponse(); assert r.status == 200; r.read(); c.close()
     if sys.platform == "linux": print(f"server, 2000 requests{rss():6.1f}")
 finally: p.kill(); p.wait()
 
