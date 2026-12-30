@@ -37,7 +37,13 @@ fn begin(g: inout Gen, p: Prog, name: Str, pos: Pos):
   let f = file(&g, p, pos.file)
   let id = describe(&g, "fun {emit.quoted(name)}, {f}, {pos.line}")
   g.fs[g.top].debug = true
+  g.fs[g.top].title = name
   g.o!("dbgfun {id}")
+
+# A function without a name is named after the one around it.
+fn inner(g: Gen) -> Str:
+  let around = if g.top > 0 then g.fs[g.top - 1].title else ""
+  if around == "" then "fn" else if around.starts_with("fn in ") then around else "fn in " + around
 
 fn active(g: Gen) -> Bool:
   g.debug.on and g.top >= 0 and g.fs[g.top].debug
@@ -47,6 +53,15 @@ fn at(g: inout Gen, p: Prog, pos: Pos):
   return if not active(g) or pos.line == 0 or pos.file <= 0
   let f = file(&g, p, pos.file)
   go_back(&g, "dbgloc {f}, {pos.line}, {pos.col}")
+# The same for a part of a statement, which is only worth a place of its own in another line. Gives the place before.
+fn part(g: inout Gen, p: Prog, pos: Pos) -> Str:
+  return "" if not active(g) or pos.line == 0 or pos.file <= 0
+  let place = g.fs[g.top].place
+  let words = place.split(", ")
+  # A macro can bring code from another file.
+  return "" if words.len() != 3 or words[1] == str(pos.line) or words[0] != "dbgloc {file(&g, p, pos.file)}"
+  at(&g, p, pos)
+  place
 # Goes on at the place that `Fx.place` had before.
 fn go_back(g: inout Gen, place: Str):
   if place != "":
@@ -64,18 +79,26 @@ fn close(g: inout Gen):
 # A variable from its declaration on. `arg` is its place among the parameters from 1 on, or 0.
 fn variable(g: inout Gen, l: Local, arg: Int):
   if active(g) and shows(g, l):
-    let t = type_of(&g, l.t)
-    let id = describe(&g, "var {emit.quoted(l.name)}, {t}, {arg}")
+    let id = seen(&g, l, arg)
     g.o!("dbgvar {l.addr}, {id}")
 # A variable from around the function `level`, which gets its address at the start
 fn captured(g: inout Gen, level: Int, l: Local):
   if g.debug.on and g.fs[level].debug and shows(g, l):
-    let t = type_of(&g, l.t)
-    let id = describe(&g, "var {emit.quoted(l.name)}, {t}, 0")
+    let id = seen(&g, l, 0)
     g.fs[level].allocs += "\tdbgvar {l.addr}, {id}\n"
-# There is nothing to see in a capability.
+fn seen(g: inout Gen, l: Local, arg: Int) -> Int:
+  g.debug.n += 1
+  g.debug.vars.push!(emit.Seen(id: g.debug.n, name: l.name, t: l.t, arg: arg))
+  g.debug.n
+# All that was described, when the types of all variables are known
+fn lines(g: inout Gen) -> Str:
+  for x in replace(&g.debug.vars, []):
+    let t = type_of(&g, x.t)
+    g.debug.lines += "dbg {x.id} var {emit.quoted(x.name)}, {t}, {x.arg}\n"
+  g.debug.lines
+# There is nothing to see in a capability, and nobody wrote the names that the compiler makes up.
 fn shows(g: Gen, l: Local) -> Bool:
-  l.name != "_" and l.name != "" and l.name != "with" and l.addr != "0" and l.t != NEVER and l.t != UNIT and l.t != ARENA and not g.ts.is_cap(l.t)
+  l.mark != -1 and l.name != "_" and l.name != "" and l.name != "with" and l.addr != "0" and l.t != NEVER and l.t != UNIT and l.t != ARENA and not g.ts.is_cap(l.t)
 
 # ------------------------------------------------------------- types
 

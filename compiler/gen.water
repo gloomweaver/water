@@ -1134,6 +1134,14 @@ fn thunk_as(g: inout Gen, sym: Str, o: Op, name: Str):
   g.out += "function {c}{name}(" + sig.join(", ") + ") {{\n@start\n{body}}}\n"
 
 fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
+  # What can stop the program or be stepped into says where it is, if the statement has more than one line.
+  let place = match e.kind:
+    ast.Call | ast.Index | ast.Bin | ast.Try -> debug.part(&g, p, e.pos)
+    _ -> ""
+  let v = value_of(&g, p, e, w)?
+  debug.go_back(&g, place)
+  v
+fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   match e.kind:
     () -> unit()
     b: Bool -> V(t: BOOL, r: if b then "1" else "0")
@@ -1399,7 +1407,7 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   debug.open(&g)
   var b = unit()
   if not i.other.is_empty():
-    debug.at(&g, p, i.other[0].pos)
+    let _ = debug.part(&g, p, i.other[0].pos)
     narrow(&g, p, i.cond[0], false, walk.of(i.other[0]))?
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
@@ -2141,7 +2149,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     test_pattern(&g, p, a.pat, pats[i], of, tag, ms, nexts[i])?
     test_guard(&g, p, a.guard, nexts[i])?
     var r = unit()
-    debug.at(&g, p, a.body.pos)
+    let _ = debug.part(&g, p, a.body.pos)
     if a.block:
       r = match a.body.kind:
         d: ast.Do -> block(&g, p, d.body, w)?
@@ -2620,7 +2628,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   if ret < 0:
     fresh.closed = "a function without a known result type"
   g.push_fx!(fresh)
-  debug.begin(&g, p, "fn", f.body[0].pos)
+  debug.begin(&g, p, debug.inner(g), f.body[0].pos)
   let sig = fun_body(&g, p, ps, ret, f.body, true, "")?
   ret = g.fs[g.top].ret
   return fail("E105", f.name.pos, "a function cannot return `" + g.ts.show(ret) + "`") if g.ts.scoped(ret)
@@ -2752,6 +2760,8 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     fx.cap_size = size
     g.push_fx!(fx)
     debug.begin(&g, p, "{g.ts.show(t)}.{op.name}", if absent then pos else x.funs[at].name.pos)
+    for c in captures:
+      debug.captured(&g, g.top, c.local)
     g.task_ok = g.is_scope(t)
     # A handler may store into variables that outlive the caller's `in:` arena.
     let old = g.l!("call $rt_arena_set(l 0)")
@@ -5574,7 +5584,8 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
     g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
     let locked = lock(&g, p, [], "macro ")?
     serve(&g, locked, "call $rt_comptime_serve(l $sites, l {n})")
-  var code = g.debug.lines + ir.reachable(g.cdefs + g.out)
+  let seen = debug.lines(&g)
+  var code = seen + ir.reachable(g.cdefs + g.out)
   if code.contains("\n\tcall $rt_eval_run("):
     # The process that starts workers has to be there before the lockdown.
     let start = "export function w $water_main() {{\n@start\n"

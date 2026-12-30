@@ -30,7 +30,7 @@ It needs `clang` and `lldb-dap`, both from LLVM:
 * **macOS:** `xcode-select --install` has both.
 * **Ubuntu, Debian:** `sudo apt install clang lldb`. The setting `water.lldbDap` takes a path, if yours has an unusual name.
 
-The program stops where it panics, or where a test fails. For arguments, or to attach to a program that runs, add a `launch.json`:
+The program stops where it panics, or where a test fails, and says why at that line. A restart builds the program again. For arguments, or to attach to a program that runs, add a `launch.json`:
 
 ```json
 {

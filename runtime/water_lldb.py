@@ -1,5 +1,7 @@
 # Shows Water values in LLDB the way that Water prints them. Load it with: command script import water_lldb.py
 # It fits the types that compiler/debug.water describes. The compiler has this file inside; `water lldb` writes it to its cache.
+import struct
+
 import lldb
 
 LONGEST = 200  # how much of a value stands in one line
@@ -16,7 +18,8 @@ def number(v, name):
 
 
 def name_of(t):
-    return t.GetUnqualifiedType().GetName() or ""
+    # Without its qualifiers, a type that is an address would lose its name.
+    return t.GetName() or ""
 
 
 # ---- which type is which. A name ends the question: no type of C has such a name or such fields.
@@ -49,6 +52,11 @@ def is_union(t, _=None):
 
 def is_function(t, _=None):
     return name_of(t).startswith("(fn(") and fields(t) == ["code", "env"]
+
+
+# Capabilities and channels have nothing inside that a program could see.
+def is_closed(t, _=None):
+    return name_of(t).startswith(("cap ", "Chan<")) and not fields(t)
 
 
 def is_array(t, _=None):
@@ -133,6 +141,8 @@ def show(v, room=LONGEST):
         a = v.GetTarget().ResolveLoadAddress(raw(v).GetChildMemberWithName("code").GetValueAsUnsigned(0))
         line = a.GetLineEntry()
         return "fn at %s:%d" % (line.GetFileSpec().GetFilename(), line.GetLine()) if line.IsValid() else "fn"
+    if is_closed(t):
+        return name_of(t)
     if t.GetTypeClass() == lldb.eTypeClassStruct:
         r = raw(v)
         n = r.GetNumChildren()
@@ -152,15 +162,40 @@ def entry(v, room):
 
 
 def simple(v, t):
-    c = t.GetCanonicalType().GetBasicType()
-    if name_of(t) == "Char":
+    name = name_of(t)
+    if name == "Char":
         n = v.GetValueAsUnsigned(0)
         return quoted(chr(n), "'") if n < 0x110000 else UNREADABLE
-    if c in (lldb.eBasicTypeUnsignedChar, lldb.eBasicTypeUnsignedShort, lldb.eBasicTypeUnsignedInt, lldb.eBasicTypeUnsignedLong):
-        return str(v.GetValueAsUnsigned(0))
-    if c in (lldb.eBasicTypeChar, lldb.eBasicTypeSignedChar, lldb.eBasicTypeShort, lldb.eBasicTypeInt, lldb.eBasicTypeLong):
-        return str(v.GetValueAsSigned(0))
+    if name in ("F32", "F64"):
+        data = v.GetData()
+        error = lldb.SBError()
+        n = data.GetFloat(error, 0) if name == "F32" else data.GetDouble(error, 0)
+        return decimal(n, name == "F32") if error.Success() else UNREADABLE
+    # LLDB takes a number of one byte for a letter.
+    if name in ("I8", "U8"):
+        n = v.GetValueAsUnsigned(0) & 255
+        return str(n - 256 if name == "I8" and n > 127 else n)
     return v.GetValue() or ""
+
+
+# The shortest text that gives the same number back, as the runtime writes it
+def decimal(n, single):
+    if n != n or n in (float("inf"), float("-inf")) or n == 0:
+        return str(n)
+    for places in range(17):
+        s = "%.*e" % (places, abs(n))
+        if (struct.unpack("f", struct.pack("f", float(s)))[0] if single else float(s)) == abs(n):
+            break
+    digits, e = s.split("e")
+    digits, e = digits.replace(".", ""), int(e)
+    if e < -5 or e > 16:
+        s = "%s.%se%d" % (digits[0], digits[1:] or "0", e)
+    elif e < 0:
+        s = "0." + "0" * (-1 - e) + digits
+    else:
+        digits = digits.ljust(e + 1, "0")
+        s = digits[: e + 1] + "." + (digits[e + 1 :] or "0")
+    return "-" + s if n < 0 else s
 
 
 def summary(v, _):
@@ -319,14 +354,32 @@ def children(v):
     return None
 
 
+why = ""  # the message of the last panic
+
+
+# For a breakpoint at `rt_fail`, which every panic goes through: says why, because the program has not printed it yet.
+def panicked(frame, _location, _extra, _internal=None):
+    error = lldb.SBError()
+    at, message, size = (frame.FindRegister("arg%d" % n).GetValueAsUnsigned(0) for n in (1, 2, 3))
+    process = frame.GetThread().GetProcess()
+    place = process.ReadCStringFromMemory(at, 1000, error)
+    text = process.ReadMemory(message, min(size, 1000), error) if size else b""
+    global why
+    why = (text or b"").decode("utf-8", "replace")
+    print("%s: panic: %s" % (place, why))
+    return True
+
+
 def __lldb_init_module(debugger, _):
     me = __name__
     run = debugger.HandleCommand
     for name in ("str", "list", "soa", "map", "union", "function", "array", "struct"):
         run("type summary add -w water -e -F %s.summary --recognizer-function %s.is_%s" % (me, me, name))
+    run("type summary add -w water -v -F %s.summary --recognizer-function %s.is_closed" % (me, me))
     for name, how in (("str", "Closed"), ("function", "Closed"), ("list", "List"), ("soa", "Soa"), ("map", "Entries"), ("union", "Union")):
         run("type synthetic add -w water -l %s.%s --recognizer-function %s.is_%s" % (me, how, me, name))
-    run("type summary add -w water -v -F %s.summary Char" % me)
-    run("type format add -w water -f d I8")
-    run("type format add -w water -f u U8")
+    for name in ("Char", "F32", "F64", "I8", "U8"):
+        run("type summary add -w water -v -F %s.summary %s" % (me, name))
     run("type category enable water")
+    # Code without a source is the runtime, or a step between a capability and its `impl`.
+    run("settings set target.process.thread.step-out-avoid-nodebug true")

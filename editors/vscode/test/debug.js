@@ -1,6 +1,7 @@
 // Debugging as a person does it: breakpoints in the editor, and the values that the Variables view gets.
 const assert = require('node:assert')
 const { execFileSync, spawn } = require('node:child_process')
+const fs = require('node:fs')
 const path = require('node:path')
 const vscode = require('vscode')
 
@@ -34,7 +35,7 @@ exports.tests = (folder, water, until) => {
       throw new Error(`${error.message}\n${output}`)
     }
     const { stackFrames } = await ask('stackTrace', { threadId: s.threadId })
-    return { id: s.threadId, frames: stackFrames }
+    return { id: s.threadId, frames: stackFrames, reason: s.reason }
   }
   async function values(frame) {
     const { scopes } = await ask('scopes', { frameId: frame.id })
@@ -54,6 +55,13 @@ exports.tests = (folder, water, until) => {
       await ended
       await breakAt()
     }
+  }
+  // Linux lets only a parent debug its child, unless the child says otherwise.
+  const start = exe => {
+    execFileSync(water, ['build', '--debug', file, '-o', exe])
+    if (process.platform !== 'linux') return spawn(exe)
+    const allow = 'import ctypes, os, sys\nctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)\nos.execv(sys.argv[1], sys.argv[1:])'
+    return spawn('python3', ['-c', allow, exe])
   }
   // Where the program stops after a line of input, everything has a value.
   async function look() {
@@ -101,11 +109,7 @@ exports.tests = (folder, water, until) => {
     },
     async 'debugging: attach'() {
       const exe = path.join(folder, 'attached')
-      execFileSync(water, ['build', '--debug', file, '-o', exe])
-      // Linux lets only a parent debug its child, unless the child says otherwise.
-      const child = process.platform === 'linux'
-        ? spawn('python3', ['-c', 'import ctypes, os, sys\nctypes.CDLL(None).prctl(0x59616d61, ctypes.c_ulong(-1), 0, 0, 0)\nos.execv(sys.argv[1], sys.argv[1:])', exe])
-        : spawn(exe)
+      const child = start(exe)
       try {
         child.stdin.write('one\n')
         await new Promise(done => child.stdout.once('data', done))
@@ -119,15 +123,51 @@ exports.tests = (folder, water, until) => {
         child.kill('SIGKILL')
       }
     },
+    async 'debugging: attach, pause, and leave the program running'() {
+      const exe = path.join(folder, 'attached')
+      const child = start(exe)
+      try {
+        child.stdin.write('one\n')
+        await new Promise(done => child.stdout.once('data', done))
+        await session({ request: 'attach', pid: child.pid }, async () => {
+          await until('the session', async () => vscode.debug.activeDebugSession && (await ask('threads')).threads.length)
+          await ask('pause', { threadId: child.pid })
+          const { frames, reason } = await stopped()
+          if (process.platform === 'linux') assert.equal(reason, 'pause')
+          assert(frames.every(f => !f.source || fs.existsSync(f.source.path)), 'sources that are not here')
+          await vscode.commands.executeCommand('workbench.action.debug.disconnect')
+          await until('the end', () => !vscode.debug.activeDebugSession)
+        })
+        child.stdin.write('two\n')
+        await new Promise(done => child.stdout.once('data', done))
+      } finally {
+        child.kill('SIGKILL')
+      }
+    },
+    async 'debugging: a restart runs the changed program'() {
+      const changed = path.join(folder, 'changed.water')
+      const write = text => fs.writeFileSync(changed, `fn main(io: cap Stdio):\n  io.print("${text}")\n  io.read_line()\n`)
+      write('before')
+      await session({ request: 'launch', program: changed, runInTerminal: false }, async () => {
+        await until('the first output', () => output.includes('before'))
+        write('after')
+        await vscode.commands.executeCommand('workbench.action.debug.restart')
+        await until('the new output', () => output.includes('after'))
+      })
+    },
     async 'debugging: one test, up to the line that fails'() {
       const lenses = await vscode.commands.executeCommand('vscode.executeCodeLensProvider', uri)
       const lens = lenses.find(l => l.command.title === 'Debug' && l.command.arguments[1] === 'fails')
       stops = []
       const ended = new Promise(done => { const x = vscode.debug.onDidTerminateDebugSession(() => { x.dispose(); done() }) })
       assert(await vscode.commands.executeCommand(lens.command.command, ...lens.command.arguments))
-      const { frames, id } = await stopped()
-      const at = frames.find(f => f.source && path.basename(f.source.path || '') === 'debug.water')
-      assert(at, JSON.stringify(frames))
+      const { frames, id, reason } = await stopped()
+      // What VS Code opens is the first frame with a source.
+      const at = frames.find(f => f.source)
+      assert.equal(path.basename(at.source.path), 'debug.water')
+      assert.equal(reason, 'exception')
+      const why = await ask('exceptionInfo', { threadId: id })
+      assert.equal(why.description, 'assertion failed: 2 == 3')
       assert.equal(at.line, await line('xs.len() == 3') + 1)
       assert.equal((await values(at)).xs.value, '[1, 2]')
       await ask('continue', { threadId: id })

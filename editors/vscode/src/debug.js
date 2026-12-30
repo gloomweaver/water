@@ -4,6 +4,7 @@ const crypto = require('node:crypto')
 const fs = require('node:fs')
 const path = require('node:path')
 const vscode = require('vscode')
+const { Adapter } = require('./adapter')
 
 const settings = () => vscode.workspace.getConfiguration('water')
 const isFile = p => { try { return fs.statSync(p).isFile() } catch { return false } }
@@ -86,7 +87,7 @@ class Configurations {
     if (script.error) return failed(`\`${water}\` cannot make programs for a debugger. Debugging needs a newer compiler.`)
     const out = { ...config }
     out.initCommands = [`command script import "${script.stdout.trim()}"`, ...config.initCommands || []]
-    out.preRunCommands = [...config.stopAtPanic === false ? [] : ['breakpoint set --name rt_fail'], ...config.preRunCommands || []]
+    out.preRunCommands = [...config.stopAtPanic === false ? [] : ['breakpoint set --name rt_fail', 'breakpoint command add -F water_lldb.panicked'], ...config.preRunCommands || []]
     for (const key of ['stopAtPanic', 'test', 'live', 'flags']) delete out[key]
     if (config.request === 'attach') {
       if (!config.pid && !config.program) return failed('Say with `pid` which program to attach to.')
@@ -96,6 +97,9 @@ class Configurations {
     if (!config.program) return failed('Say with `program` which file to debug.')
     const exe = await this.build(water, config)
     if (!exe) return undefined
+    // VS Code restarts with the result of this function, and the file may have changed by then.
+    out.from = { ...config }
+    this.built = exe
     out.program = exe
     out.cwd = config.cwd || folder?.uri.fsPath || path.dirname(config.program)
     out.args = config.test ? [].concat(config.test === true ? [] : config.test) : config.args || []
@@ -155,11 +159,12 @@ exports.register = (context, compiler, output) => {
   context.subscriptions.push(
     vscode.debug.registerDebugConfigurationProvider('water', configurations),
     vscode.debug.registerDebugAdapterDescriptorFactory('water', {
-      createDebugAdapterDescriptor() {
+      async createDebugAdapterDescriptor({ configuration }) {
         const path = adapter()
         if (!path) throw new Error(missing())
-        // Otherwise LLDB may first look for the debug info of the C library on the network, for a minute or more.
-        return new vscode.DebugAdapterExecutable(path, [], { env: { DEBUGINFOD_URLS: '' } })
+        if (configuration.from && configurations.built !== configuration.program && !await configurations.build(compiler(), configuration.from)) throw new Error('The program could not be built.')
+        configurations.built = undefined
+        return new vscode.DebugAdapterInlineImplementation(new Adapter(path))
       }
     }),
     vscode.languages.registerCodeLensProvider({ scheme: 'file', language: 'water' }, lenses),
