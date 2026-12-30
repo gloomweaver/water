@@ -32,6 +32,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#ifdef __APPLE__
+#include <sys/event.h>
+#else
+#include <sys/epoll.h>
+#include <sys/eventfd.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,6 +45,11 @@
 #include <mach-o/dyld.h>
 #include <sys/random.h>
 #endif
+
+#define NOINLINE __attribute__((noinline))
+// A name for assembly. The runtime behind `eval` gives all of them another beginning.
+#define NAME_(x) #x
+#define NAME(x) NAME_(x)
 
 // Heap memory has one owner, which frees it. `own` is the block to free, or 0 for text that lives in the
 // program, in an arena or inside another string. A list's `cap` is twice its capacity, plus 1 when it owns its
@@ -52,10 +63,48 @@ typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
 // A file that is part of the memory until its arena ends
 typedef struct Mapping { struct Mapping *next, *all; char *p; size_t n; char *name; } Mapping;
 typedef struct { Chunk *head; pthread_mutex_t lock; Mapping *maps; } Arena;
-static __thread Arena *current;
 
-// One block of an arena that ended, so that an arena in a loop or a busy function does not ask the system each time.
-static __thread Chunk *spare;
+// ---- what each thread has of its own
+
+// A task may go on in another thread after it waited. The first part of this goes with it, and the rest belongs to the thread.
+typedef struct Here {
+  Arena *current_; jmp_buf *catcher_; struct Callback *callbacks_; struct Frame *frames_; int last_errno_; const char *last_msg_;
+  struct Runner *runner_; Chunk *spare_; char *sb_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
+  const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
+} Here;
+__attribute__((used, visibility("hidden"))) __thread Here rt_here;
+// These functions are compiled into the program, where the compiler would remember the address of a thread's variables while a task
+// goes from one thread to another. So it does not see how the address comes about.
+#if defined(__linux__) && defined(__aarch64__)
+static inline __attribute__((always_inline)) Here *here(void) {
+  Here *p; __asm__ volatile("mrs %0, tpidr_el0\n\tadd %0, %0, :tprel_hi12:" NAME(rt_here) "\n\tadd %0, %0, :tprel_lo12_nc:" NAME(rt_here) : "=r"(p)); return p;
+}
+#elif defined(__linux__) && defined(__x86_64__)
+static inline __attribute__((always_inline)) Here *here(void) {
+  Here *p; __asm__ volatile("movq %%fs:0, %0\n\tleaq " NAME(rt_here) "@tpoff(%0), %0" : "=r"(p)); return p;
+}
+#else
+static NOINLINE Here *here(void) { Here *p = &rt_here; __asm__ volatile("" : "+r"(p) : : "memory"); return p; }
+#endif
+#define current (here()->current_)
+#define spare (here()->spare_)
+#define catcher (here()->catcher_)
+#define why_failed (here()->failure_)
+#define callbacks (here()->callbacks_)
+#define frames (here()->frames_)
+#define last_errno (here()->last_errno_)
+#define last_msg (here()->last_msg_)
+#define sb (here()->sb_)
+#define sn (here()->sn_)
+#define sc (here()->sc_)
+#define chan_state (here()->chan_state_)
+#define from_host (here()->from_host_)
+#define from_port (here()->from_port_)
+static NOINLINE int *errno_here(void) { int *p = &errno; __asm__ volatile("" : "+r"(p) : : "memory"); return p; }
+#undef errno
+#define errno (*errno_here())
+
+// `spare` is one block of an arena that ended, so that an arena in a loop or a busy function does not ask the system each time.
 #if defined(__SANITIZE_ADDRESS__)
 enum { MAX_SPARE = 0 };  // reused memory would hide mistakes from the checker
 #else
@@ -84,23 +133,24 @@ static void die_oom(void) { fputs("out of memory\n", stderr); exit(1); }
 
 void *rt_alloc(int64_t n) {
   if (n <= 0) n = 1;
-  if (!current) { void *p = malloc(n); if (!p) die_oom(); return p; }
+  Here *h = here(); Arena *a = h->current_;
+  if (!a) { void *p = malloc(n); if (!p) die_oom(); return p; }
   n = (n + 15) & ~15;
-  pthread_mutex_lock(&current->lock);
-  Chunk *c = current->head;
+  pthread_mutex_lock(&a->lock);
+  Chunk *c = a->head;
   if (!c || c->used + n > c->size) {
     size_t size = c ? c->size * 2 : 4096;
     if (size > 1 << 24) size = 1 << 24;
     if (size < (size_t)n) size = n;
-    Chunk *k = spare;
-    if (k && k->size >= size) { spare = 0; size = k->size; }
+    Chunk *k = h->spare_;
+    if (k && k->size >= size) { h->spare_ = 0; size = k->size; }
     else if (!(k = malloc(sizeof(Chunk) + 16 + size))) die_oom();
     k->next = c; k->used = 0; k->size = size;
-    current->head = c = k;
+    a->head = c = k;
   }
   char *p = (char *)(((uintptr_t)(c + 1) + 15) & ~(uintptr_t)15) + c->used;
   c->used += n;
-  pthread_mutex_unlock(&current->lock);
+  pthread_mutex_unlock(&a->lock);
   return p;
 }
 Arena *rt_arena_new(void) {
@@ -123,18 +173,15 @@ Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 
 // ---- failure
 
-static __thread jmp_buf *catcher;
-static __thread char failure[4096];
 // Water functions that C may call until the current calls of C functions return, innermost first
 typedef struct Callback { struct Callback *next; int64_t site; void *f; } Callback;
-static __thread Callback *callbacks;
 
 static void ct_fail(const char *pos, const char *msg, int64_t n);
 static int ct_fd;  // set while the compiler runs this program at compile time
 
 void rt_fail(const char *pos, const char *msg, int64_t n) {
   if (ct_fd) ct_fail(pos, msg, n);
-  if (catcher) { snprintf(failure, sizeof failure, "%s: %.*s", pos, (int)n, msg); longjmp(*catcher, 1); }
+  if (catcher) { snprintf(why_failed, sizeof why_failed, "%s: %.*s", pos, (int)n, msg); longjmp(*catcher, 1); }
   fflush(stdout);
   fprintf(stderr, "%s: panic: %.*s\n", pos, (int)n, msg);
   exit(101);
@@ -396,10 +443,10 @@ void rt_fn_leave(Fn *f) { Fn r; rt_fn_copy(&r, f); rt_fn_drop(f); *f = r; }
 
 // ---- formatting
 
-static __thread char *sb; static __thread size_t sn, sc;
 static void put(const char *p, size_t n) {
-  if (sn + n > sc) { sc = (sn + n) * 2 + 64; sb = realloc(sb, sc); if (!sb) die_oom(); }
-  memcpy(sb + sn, p, n); sn += n;
+  Here *h = here();
+  if (h->sn_ + n > h->sc_) { h->sc_ = (h->sn_ + n) * 2 + 64; h->sb_ = realloc(h->sb_, h->sc_); if (!h->sb_) die_oom(); }
+  memcpy(h->sb_ + h->sn_, p, n); h->sn_ += n;
 }
 void rt_show_begin(void) { sn = 0; }
 void rt_show_lit(const char *s) { put(s, strlen(s)); }
@@ -455,8 +502,7 @@ void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 
 // ---- capabilities
 
-static __thread int last_errno;
-static __thread const char *last_msg;  // instead of the text for last_errno
+// `last_msg` stands instead of the text for `last_errno`.
 static char *cstr(Str *s) { char *c = malloc(s->n + 1); if (!c) die_oom(); memcpy(c, s->p, s->n); c[s->n] = 0; return c; }
 // The standard input has one buffer, so lines and pieces of it can be read in turn.
 static pthread_mutex_t in_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -509,7 +555,6 @@ static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; 
 // While a limited `Fs` runs an operation, each of its limits has a frame here: the folder that no link may leave, and the whole
 // path that the operation is about. The second path of a rename has frames of its own.
 typedef struct Frame { struct Frame *next; char *root, *full; int second; } Frame;
-static __thread Frame *frames;
 void rt_fs_enter(Str *root, Str *full, int64_t second) {
   Frame *f = malloc(sizeof *f); if (!f) die_oom();
   *f = (Frame){frames, cstr(root), cstr(full), second}; frames = f;
@@ -682,7 +727,11 @@ void rt_fs_write(Str *path, Str *data) {
 }
 int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
-void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0); } }
+static int (*sleep_in_task)(int64_t);  // set with the first task, so that programs without tasks do not need the rest
+void rt_clock_sleep(int64_t ns) {
+  if (ns <= 0 || (sleep_in_task && sleep_in_task(ns))) return;
+  struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0);
+}
 static int g_argc; static char **g_argv;
 #ifdef __linux__
 // Containers are often limited to a share of the time instead of to some cores. Every folder above the program's own can have such a limit.
@@ -756,13 +805,532 @@ int64_t rt_error_kind(void) {
   }
 }
 
+// ---- tasks: many on few threads
+
+#if defined(__SANITIZE_ADDRESS__)
+#define FIBER_ASAN
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define FIBER_ASAN
+#endif
+#endif
+#ifdef FIBER_ASAN
+void __sanitizer_start_switch_fiber(void **fake, const void *bottom, size_t size);
+void __sanitizer_finish_switch_fiber(void *fake, const void **bottom, size_t *size);
+#endif
+
+// One end of a wait. It stands on the stack of whoever waits, in the line that it waits in, until somebody takes it out.
+typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued; } Wait;
+typedef struct Line { Wait *first, *last; } Line;
+
+typedef struct Scope { pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; } Scope;
+// Stands at the top of its own stack.
+typedef struct Task {
+  struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; char mine[offsetof(Here, runner_)];
+#ifdef FIBER_ASAN
+  void *fake;
+#endif
+} Task;
+
+typedef struct Runner {
+  Task *first, *last; _Atomic int64_t count; int64_t pushed; pthread_mutex_t lock;  // tasks that are ready
+  void *sp; Task *now; pthread_mutex_t *unlock; Task *dead;  // what to do after the switch away from a task
+  _Atomic int64_t turn; int64_t seen; _Atomic int stuck;  // for the watcher
+  pthread_cond_t wake; struct Runner *asleep; int woken; uint32_t dice;
+  struct Pool *pool;  // of a thread that asks a scheduler written in Water
+#ifdef FIBER_ASAN
+  void *fake; const void *bottom; size_t size;
+#endif
+} Runner;
+
+enum { STACK = 1 << 20, STACKS = 32, MAX_RUNNERS = 1 << 15, HOT_STACKS = 256 };
+static Runner *runners[MAX_RUNNERS]; static _Atomic int runner_count;
+static Runner outside = {.lock = PTHREAD_MUTEX_INITIALIZER};  // tasks that other threads made ready
+static int cores; static int64_t page;
+// Under `idle_lock`: runners that sleep, and how many are neither asleep nor stuck.
+static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
+static Runner *asleep; static _Atomic int active; static int polling; static _Atomic int resting, looking;
+static _Atomic int64_t poll_until;  // when the worker that waits for the system looks up again
+static int poller = -1;
+static pthread_once_t tasks_once = PTHREAD_ONCE_INIT;
+static pthread_cond_t watcher = PTHREAD_COND_INITIALIZER; static int watcher_rests;
+
+void rt_switch(void **from, void *to);
+#ifdef __APPLE__
+#define SYM(x) "_" NAME(x)
+#define KIND(x) ".private_extern _" NAME(x) "\n"
+#elif defined(__aarch64__)
+#define SYM(x) NAME(x)
+#define KIND(x) ".hidden " NAME(x) "\n.type " NAME(x) ", %function\n"
+#else
+#define SYM(x) NAME(x)
+#define KIND(x) ".hidden " NAME(x) "\n.type " NAME(x) ", @function\n"
+#endif
+#if defined(__aarch64__)
+__asm__(".text\n.p2align 4\n.globl " SYM(rt_switch) "\n" KIND(rt_switch) SYM(rt_switch) ":\n.cfi_startproc\n"
+  "stp x29, x30, [sp, #-160]!\n.cfi_def_cfa_offset 160\n.cfi_offset 29, -160\n.cfi_offset 30, -152\n"
+  "stp x19, x20, [sp, #16]\nstp x21, x22, [sp, #32]\nstp x23, x24, [sp, #48]\nstp x25, x26, [sp, #64]\nstp x27, x28, [sp, #80]\n"
+  "stp d8, d9, [sp, #96]\nstp d10, d11, [sp, #112]\nstp d12, d13, [sp, #128]\nstp d14, d15, [sp, #144]\n"
+  "mov x9, sp\nstr x9, [x0]\nmov sp, x1\n"
+  "ldp x19, x20, [sp, #16]\nldp x21, x22, [sp, #32]\nldp x23, x24, [sp, #48]\nldp x25, x26, [sp, #64]\nldp x27, x28, [sp, #80]\n"
+  "ldp d8, d9, [sp, #96]\nldp d10, d11, [sp, #112]\nldp d12, d13, [sp, #128]\nldp d14, d15, [sp, #144]\n"
+  "ldp x29, x30, [sp], #160\n.cfi_def_cfa_offset 0\nret\n.cfi_endproc\n"
+  ".p2align 4\n.globl " SYM(rt_task_entry) "\n" KIND(rt_task_entry) SYM(rt_task_entry) ":\n.cfi_startproc\n.cfi_undefined x30\nmov x0, x19\nblr x20\nbrk #1\n.cfi_endproc\n");
+static void *first_frame(char *top, Task *t, void (*f)(Task *), void (*entry)(void)) {
+  void **s = (void **)(top - 160); memset(s, 0, 160); s[1] = (void *)entry; s[2] = t; s[3] = (void *)f; return s;
+}
+#elif defined(__x86_64__)
+__asm__(".text\n.p2align 4\n.globl " SYM(rt_switch) "\n" KIND(rt_switch) SYM(rt_switch) ":\n.cfi_startproc\n"
+  "pushq %rbp\n.cfi_def_cfa_offset 16\n.cfi_offset 6, -16\npushq %rbx\npushq %r12\npushq %r13\npushq %r14\npushq %r15\nsubq $8, %rsp\n.cfi_def_cfa_offset 64\n"
+  "stmxcsr (%rsp)\nfnstcw 4(%rsp)\nmovq %rsp, (%rdi)\nmovq %rsi, %rsp\nldmxcsr (%rsp)\nfldcw 4(%rsp)\n"
+  "addq $8, %rsp\npopq %r15\npopq %r14\npopq %r13\npopq %r12\npopq %rbx\npopq %rbp\n.cfi_def_cfa_offset 8\nretq\n.cfi_endproc\n"
+  ".p2align 4\n.globl " SYM(rt_task_entry) "\n" KIND(rt_task_entry) SYM(rt_task_entry) ":\n.cfi_startproc\n.cfi_undefined 16\nmovq %rbx, %rdi\ncallq *%r12\nud2\n.cfi_endproc\n");
+static void *first_frame(char *top, Task *t, void (*f)(Task *), void (*entry)(void)) {
+  void **s = (void **)(top - 64); memset(s, 0, 64);
+  uint32_t sse; uint16_t fpu; __asm__("stmxcsr %0\nfnstcw %1" : "=m"(sse), "=m"(fpu));
+  memcpy(s, &sse, 4); memcpy((char *)s + 4, &fpu, 2); s[4] = (void *)f; s[5] = t; s[7] = (void *)entry; return s;
+}
+#else
+#error "tasks need rt_switch for this kind of processor"
+#endif
+void rt_task_entry(void);
+
+static NOINLINE Runner *runner(void) { return here()->runner_; }
+// The task that runs here, if it can be parked. Below a C function that called back into Water it cannot, because that C code may
+// have remembered which thread it is on.
+static NOINLINE Task *parkable(void) { Here *h = here(); return h->runner_ && !h->callbacks_ ? h->runner_->now : 0; }
+
+// ---- stacks
+
+static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot, *cold; static int hot_count;
+static Task *top_of(char *low) { return (Task *)(((uintptr_t)low + STACK - sizeof(Task)) & ~(uintptr_t)63); }
+static Task *stack_new(void) {
+  pthread_mutex_lock(&stack_lock);
+  Task *t = hot;
+  if (t) { hot = t->next; hot_count--; }
+  else {
+    if (!cold) {
+      int flags = MAP_PRIVATE | MAP_ANON | MAP_NORESERVE;
+#ifdef MAP_STACK
+      flags |= MAP_STACK;
+#endif
+      char *m = mmap(0, (size_t)STACK * STACKS, PROT_READ | PROT_WRITE, flags, -1, 0);
+      if (m == MAP_FAILED) { fprintf(stderr, "cannot start a task: %s\n", strerror(errno)); exit(1); }
+#ifdef MADV_NOHUGEPAGE
+      madvise(m, (size_t)STACK * STACKS, MADV_NOHUGEPAGE);
+#endif
+      for (int i = STACKS - 1; i >= 0; i--) {
+        char *low = m + (size_t)i * STACK; int e = -1;
+#ifdef __linux__
+        e = madvise(low, page, 102);  // MADV_GUARD_INSTALL, which does not split the mapping
+#endif
+        if (e && mprotect(low, page, PROT_NONE)) { fprintf(stderr, "cannot start a task: %s\n", strerror(errno)); exit(1); }
+        Task *k = top_of(low); k->low = low; k->next = cold; cold = k;
+      }
+    }
+    t = cold; cold = t->next;
+  }
+  pthread_mutex_unlock(&stack_lock);
+  return t;
+}
+static void stack_free(Task *t) {
+  int keep;
+  pthread_mutex_lock(&stack_lock);
+  if ((keep = hot_count < HOT_STACKS)) { hot_count++; t->next = hot; hot = t; }
+  pthread_mutex_unlock(&stack_lock);
+  if (keep) return;
+  char *top = (char *)((uintptr_t)t & ~(uintptr_t)(page - 1));
+#ifdef __APPLE__
+  madvise(t->low + page, top - t->low - page, MADV_FREE);
+#else
+  madvise(t->low + page, top - t->low - page, MADV_DONTNEED);
+#endif
+  pthread_mutex_lock(&stack_lock); t->next = cold; cold = t; pthread_mutex_unlock(&stack_lock);
+}
+
+// ---- who runs where
+
+static void wake_one(void);
+static void push(Runner *w, Task *first, Task *last, int64_t n) {
+  last->next = 0;
+  pthread_mutex_lock(&w->lock);
+  if (w->last) w->last->next = first; else w->first = first;
+  w->last = last; w->pushed = rt_clock_mono(); w->count += n;
+  pthread_mutex_unlock(&w->lock);
+}
+static void pool_ready(Task *t);
+static void ready(Task *t) {
+  if (t->pool) { pool_ready(t); return; }
+  Runner *w = runner(); push(w && !w->pool ? w : &outside, t, t, 1); wake_one();
+}
+static Task *pop(Runner *w) {
+  if (!w->count) return 0;
+  pthread_mutex_lock(&w->lock);
+  Task *t = w->first;
+  if (t) { w->first = t->next; if (!w->first) w->last = 0; w->count--; }
+  pthread_mutex_unlock(&w->lock);
+  return t;
+}
+// Takes half of what is there. A single task that just became ready stays, because its worker is about to run it.
+static Task *steal(Runner *from, Runner *to) {
+  if (!from->count) return 0;
+  Task *t = 0, *rest = 0, *end = 0; int64_t n = 0;
+  pthread_mutex_lock(&from->lock);
+  if (from->count > 1 || (from->count == 1 && (from == &outside || from->stuck || rt_clock_mono() - from->pushed > 5000))) {
+    n = (from->count + 1) / 2; if (n > 128) n = 128;
+    t = end = from->first; for (int64_t i = 1; i < n; i++) end = end->next;
+    from->first = end->next; if (!from->first) from->last = 0;
+    from->count -= n; rest = t->next;
+  }
+  pthread_mutex_unlock(&from->lock);
+  if (n > 1) push(to, rest, end, n - 1);
+  return t;
+}
+static Task *look_around(Runner *w) {
+  Task *t = steal(&outside, w); int n = runner_count;
+  w->dice = w->dice * 1664525 + 1013904223;
+  for (int i = 0, at = w->dice % n; i < n && !t; i++, at = at + 1 == n ? 0 : at + 1) if (runners[at] != w) t = steal(runners[at], w);
+  return t;
+}
+static int any_ready(void) {
+  if (outside.count) return 1;
+  for (int i = 0, n = runner_count; i < n; i++) if (runners[i]->count) return 1;
+  return 0;
+}
+static void *runner_main(void *p);
+static void runner_new(void) {  // under `idle_lock`
+  int n = runner_count; if (n == MAX_RUNNERS) return;
+  Runner *w = calloc(1, sizeof *w); if (!w) die_oom();
+  pthread_mutex_init(&w->lock, 0); pthread_cond_init(&w->wake, 0); w->dice = n * 7919 + 1;
+  runners[n] = w; runner_count = n + 1; active++;
+  pthread_attr_t a; pthread_t th; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 1 << 18);
+  int e = pthread_create(&th, &a, runner_main, w); pthread_attr_destroy(&a);
+  if (!e) return;
+  runner_count = n; active--; free(w);
+  if (!n) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
+}
+static void poller_kick(void); static void poller_look(int64_t ns); static void timers_run(void);
+// Somebody has to look for work, if nobody does and there is a core for it.
+static void wake_more(void) {
+  pthread_mutex_lock(&idle_lock);
+  if (active < cores) {
+    if (asleep) { Runner *w = asleep; asleep = w->asleep; w->woken = 1; active++; resting--; pthread_cond_signal(&w->wake); }
+    else if (polling) poller_kick();
+    else runner_new();
+  }
+  if (watcher_rests) { watcher_rests = 0; pthread_cond_signal(&watcher); }
+  pthread_mutex_unlock(&idle_lock);
+}
+static void wake_one(void) { if (!looking && active < cores) wake_more(); }
+
+// Around calls that may take long and do not park the task. Another thread takes the place of this one.
+static void block_begin(void) {
+  Runner *w = runner(); int no = 0;
+  if (w && w->now && !w->pool && atomic_compare_exchange_strong(&w->stuck, &no, 1)) {
+    pthread_mutex_lock(&idle_lock); active--; pthread_mutex_unlock(&idle_lock);
+    if (any_ready()) wake_one();
+  }
+}
+static void unstick(Runner *w) { pthread_mutex_lock(&idle_lock); w->stuck = 0; active++; pthread_mutex_unlock(&idle_lock); }
+static void block_end(void) { Runner *w = runner(); if (w && w->now && w->stuck) unstick(w); }
+
+// A task that did not wait for 10 ms counts as stuck, whatever it does.
+static void *watch(void *p) {
+  for (;;) {
+    struct timespec t = {0, 10000000}; nanosleep(&t, 0);
+    int stuck = 0;
+    pthread_mutex_lock(&idle_lock);
+    for (int i = 0, n = runner_count; i < n; i++) {
+      Runner *w = runners[i]; int64_t turn = w->turn; int no = 0;
+      if (turn & 1 && turn == w->seen && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; stuck = 1; }
+      w->seen = turn;
+    }
+    if (!active && !stuck && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
+    int room = active < cores;
+    pthread_mutex_unlock(&idle_lock);
+    if (stuck || room) { timers_run(); poller_look(0); }
+    if (room && any_ready()) wake_more();
+  }
+  return p;
+}
+
+static NOINLINE void leave_task(Task *t) {
+  Here *h = here(); memcpy(t->mine, h, offsetof(Here, runner_)); memset(h, 0, offsetof(Here, runner_));
+}
+static NOINLINE void enter_task(Task *t) { memcpy(here(), t->mine, offsetof(Here, runner_)); }
+static NOINLINE void switch_out(Task *t, int dying) {
+  Runner *w = runner();
+#ifdef FIBER_ASAN
+  __sanitizer_start_switch_fiber(dying ? 0 : &t->fake, w->bottom, w->size);
+#else
+  (void)dying;
+#endif
+  rt_switch(&t->sp, w->sp);
+}
+static NOINLINE void switched_in(Task *t) {
+#ifdef FIBER_ASAN
+  Runner *w = runner(); __sanitizer_finish_switch_fiber(t->fake, &w->bottom, &w->size);
+#endif
+  enter_task(t);
+}
+// Lets others run until somebody calls `ready` for this task. The worker gives back `m` once the task has left its stack.
+static NOINLINE void park(Task *t, pthread_mutex_t *m) { leave_task(t); runner()->unlock = m; switch_out(t, 0); switched_in(t); }
+
+static void line_add(Line *l, Wait *w) { w->next = 0; w->prev = l->last; if (l->last) l->last->next = w; else l->first = w; l->last = w; w->queued = 1; }
+static void line_take(Line *l, Wait *w) {
+  if (w->prev) w->prev->next = w->next; else l->first = w->next;
+  if (w->next) w->next->prev = w->prev; else l->last = w->prev;
+  w->queued = 0;
+}
+// All of these run under the lock that belongs to the line. Waiting gives it back and takes it again.
+static void line_wait(Line *l, pthread_mutex_t *m) {
+  Wait w = {0}; w.task = parkable(); line_add(l, &w);
+  if (w.task) { park(w.task, m); pthread_mutex_lock(m); return; }
+  pthread_cond_t c = PTHREAD_COND_INITIALIZER; w.cond = &c;
+  block_begin(); while (w.queued) pthread_cond_wait(&c, m); block_end();
+  pthread_cond_destroy(&c);
+}
+static void line_wake(Line *l) { Wait *w = l->first; if (!w) return; line_take(l, w); if (w->task) ready(w->task); else pthread_cond_signal(w->cond); }
+static void line_wake_all(Line *l) { while (l->first) line_wake(l); }
+
+// ---- time limits
+
+enum { T_OFF, T_SET, T_FIRING };
+typedef struct Timer { int64_t at, place; pthread_mutex_t *lock; Line *line; Wait *wait; _Atomic int state; int up; } Timer;
+static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER; static Timer **timers; static int64_t timer_count, timer_room;
+static _Atomic int64_t timer_next = INT64_MAX;
+static void timer_put(Timer *t, int64_t i) { timers[i] = t; t->place = i; }
+static void timer_move(int64_t i) {
+  Timer *t = timers[i];
+  while (i && timers[(i - 1) / 2]->at > t->at) { timer_put(timers[(i - 1) / 2], i); i = (i - 1) / 2; }
+  for (int64_t k; (k = 2 * i + 1) < timer_count; i = k) {
+    if (k + 1 < timer_count && timers[k + 1]->at < timers[k]->at) k++;
+    if (timers[k]->at >= t->at) break;
+    timer_put(timers[k], i);
+  }
+  timer_put(t, i);
+}
+static void timer_take(Timer *t) {
+  int64_t i = t->place; Timer *last = timers[--timer_count];
+  if (last != t) { timer_put(last, i); timer_move(i); }
+  timer_next = timer_count ? timers[0]->at : INT64_MAX;
+}
+static void timer_set(Timer *t) {
+  pthread_mutex_lock(&timer_lock);
+  if (timer_count == timer_room) { timer_room = timer_room ? 2 * timer_room : 64; timers = realloc(timers, timer_room * sizeof *timers); if (!timers) die_oom(); }
+  t->state = T_SET; timer_put(t, timer_count++); timer_move(timer_count - 1); timer_next = timers[0]->at;
+  pthread_mutex_unlock(&timer_lock);
+  if (t->at < poll_until) { pthread_mutex_lock(&idle_lock); if (polling && t->at < poll_until) poller_kick(); pthread_mutex_unlock(&idle_lock); }
+}
+// After this nobody touches `t` any more.
+static void timer_end(Timer *t) {
+  if (t->state == T_SET) { pthread_mutex_lock(&timer_lock); if (t->state == T_SET) { timer_take(t); t->state = T_OFF; } pthread_mutex_unlock(&timer_lock); }
+  while (t->state != T_OFF) sched_yield();
+}
+static void timers_run(void) {
+  if (timer_next == INT64_MAX) return;
+  int64_t now = rt_clock_mono();
+  while (timer_next <= now) {
+    pthread_mutex_lock(&timer_lock);
+    Timer *t = timer_count && timers[0]->at <= now ? timers[0] : 0;
+    if (t) { timer_take(t); t->state = T_FIRING; }
+    pthread_mutex_unlock(&timer_lock);
+    if (!t) return;
+    pthread_mutex_t *m = t->lock; pthread_mutex_lock(m);
+    if (t->wait->queued) { t->up = 1; line_take(t->line, t->wait); ready(t->wait->task); }
+    pthread_mutex_unlock(m); t->state = T_OFF;
+  }
+}
+// Like `line_wait` for a task, but not longer than until `end`. Returns 0 when the time is up.
+static int line_wait_until(Task *me, Line *l, pthread_mutex_t *m, int64_t end) {
+  Wait w = {0}; Timer t = {.at = end, .lock = m, .line = l, .wait = &w};
+  w.task = me; line_add(l, &w);
+  if (end != INT64_MAX) timer_set(&t);
+  park(me, m);
+  if (end != INT64_MAX) timer_end(&t);
+  pthread_mutex_lock(m);
+  return !t.up;
+}
+static int task_sleep(int64_t ns) {
+  Task *me = parkable(); if (!me) return 0;
+  pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER; Line l = {0}; int64_t now = rt_clock_mono();
+  pthread_mutex_lock(&m); line_wait_until(me, &l, &m, ns > INT64_MAX - 1 - now ? INT64_MAX - 1 : now + ns); pthread_mutex_unlock(&m);
+  return 1;
+}
+
+// ---- sockets: a task waits until the system says that something changed
+
+// These are never given back, only used again, so that a late event finds one. At worst it makes somebody try once more.
+typedef struct Desc { pthread_mutex_t lock; Line line[2]; int ready[2]; int added, closed; struct Desc *next; } Desc;
+static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER; static Desc *descs;
+static Desc *desc_new(void) {
+  pthread_mutex_lock(&desc_lock);
+  Desc *d = descs; if (d) descs = d->next;
+  pthread_mutex_unlock(&desc_lock);
+  if (!d) { d = calloc(1, sizeof *d); if (!d) die_oom(); pthread_mutex_init(&d->lock, 0); }
+  pthread_mutex_lock(&d->lock); d->ready[0] = d->ready[1] = d->added = d->closed = 0; pthread_mutex_unlock(&d->lock);
+  return d;
+}
+static void desc_free(Desc *d) { if (d) { pthread_mutex_lock(&desc_lock); d->next = descs; descs = d; pthread_mutex_unlock(&desc_lock); } }
+static void desc_event(Desc *d, int out) {
+  pthread_mutex_lock(&d->lock);
+  if (d->line[out].first) line_wake_all(&d->line[out]); else d->ready[out] = 1;
+  pthread_mutex_unlock(&d->lock);
+}
+static void desc_close(Desc *d) {
+  if (!d) return;
+  pthread_mutex_lock(&d->lock); d->closed = 1; line_wake_all(&d->line[0]); line_wake_all(&d->line[1]); pthread_mutex_unlock(&d->lock);
+}
+#ifdef __APPLE__
+static int kick_fd, kicked_fd;
+static void poller_new(void) {
+  int p[2]; poller = kqueue(); fcntl(poller, F_SETFD, FD_CLOEXEC); if (pipe(p)) { perror("cannot start a task"); exit(1); }
+  for (int i = 0; i < 2; i++) { fcntl(p[i], F_SETFD, FD_CLOEXEC); fcntl(p[i], F_SETFL, O_NONBLOCK); }
+  kicked_fd = p[0]; kick_fd = p[1];
+  struct kevent e; EV_SET(&e, kicked_fd, EVFILT_READ, EV_ADD, 0, 0, 0); kevent(poller, &e, 1, 0, 0, 0);
+}
+static void poller_kick(void) { if (write(kick_fd, "", 1) < 0) {} }
+static void poller_kicked(void) { char b[64]; while (read(kicked_fd, b, sizeof b) > 0) {} }
+static int poller_add(int fd, Desc *d) {
+  struct kevent e[2]; EV_SET(&e[0], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, d); EV_SET(&e[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, d);
+  return kevent(poller, e, 2, 0, 0, 0);
+}
+static void poller_look(int64_t ns) {
+  struct kevent e[128]; struct timespec t = {ns / 1000000000, ns % 1000000000};
+  int n = kevent(poller, 0, 0, e, 128, ns < 0 ? 0 : &t);
+  for (int i = 0; i < n; i++) if (e[i].udata) desc_event(e[i].udata, e[i].filter == EVFILT_WRITE);
+}
+#else
+static int kick_fd;
+static void poller_new(void) {
+  poller = epoll_create1(EPOLL_CLOEXEC); kick_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  struct epoll_event e = {EPOLLIN, {0}}; epoll_ctl(poller, EPOLL_CTL_ADD, kick_fd, &e);
+}
+static void poller_kick(void) { uint64_t one = 1; if (write(kick_fd, &one, 8) < 0) {} }
+static void poller_kicked(void) { uint64_t n; if (read(kick_fd, &n, 8) < 0) {} }
+static int poller_add(int fd, Desc *d) { struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, {d}}; return epoll_ctl(poller, EPOLL_CTL_ADD, fd, &e); }
+static void poller_look(int64_t ns) {
+  struct epoll_event e[128]; int n = -1;
+  if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; n = syscall(441, poller, e, 128, &t, 0, 0); }  // epoll_pwait2
+  if (ns <= 0 || (n < 0 && errno != EINTR)) n = epoll_wait(poller, e, 128, ns < 0 ? -1 : ns > 1000000000000 ? 1000000 : (int)((ns + 999999) / 1000000));
+  for (int i = 0; i < n; i++) if (e[i].data.ptr) {
+    if (e[i].events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) desc_event(e[i].data.ptr, 0);
+    if (e[i].events & (EPOLLOUT | EPOLLHUP | EPOLLERR)) desc_event(e[i].data.ptr, 1);
+  }
+}
+#endif
+// For a socket that will get another one of these
+static void desc_gone(int fd, Desc *d) {
+#ifdef __APPLE__
+  if (d->added) { struct kevent e[2]; EV_SET(&e[0], fd, EVFILT_READ, EV_DELETE, 0, 0, 0); EV_SET(&e[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0); kevent(poller, &e[0], 1, 0, 0, 0); kevent(poller, &e[1], 1, 0, 0, 0); }
+#else
+  if (d->added) epoll_ctl(poller, EPOLL_CTL_DEL, fd, &(struct epoll_event){0});
+#endif
+  desc_free(d);
+}
+// Waits until reading (or, with `out`, writing) may work. 1: try again. 0: the time is up. -1: closed. -2: this is no task, so the thread has to wait.
+static int task_wait_fd(int fd, Desc *d, int out, int64_t end) {
+  Task *me = parkable(); if (!me || !d) return -2;
+  int r = 1;
+  pthread_mutex_lock(&d->lock);
+  if (!d->added) { d->added = 1; if (poller_add(fd, d)) { d->added = 0; pthread_mutex_unlock(&d->lock); return -2; } }
+  if (d->closed) r = -1;
+  else if (d->ready[out]) d->ready[out] = 0;
+  else { r = line_wait_until(me, &d->line[out], &d->lock, end); if (d->closed) r = -1; }
+  pthread_mutex_unlock(&d->lock);
+  return r;
+}
+
+// ---- runners
+
+// Sleeps until there may be work. One of those who sleep does it in the poller.
+static void rest(Runner *w) {
+  pthread_mutex_lock(&idle_lock);
+  resting++; active--;
+  if (any_ready() && active < cores) { resting--; active++; pthread_mutex_unlock(&idle_lock); return; }
+  if (!polling) {
+    polling = 1; int64_t until = timer_next; poll_until = until; if (timer_next < until) until = timer_next;  // a timer that came between is seen here or sees `poll_until`
+    pthread_mutex_unlock(&idle_lock);
+    int64_t now = until == INT64_MAX ? 0 : rt_clock_mono();
+    poller_look(until == INT64_MAX ? -1 : until > now ? until - now : 0);
+    // Only here, because others look without sleeping, and would take the kick from the one that it is for.
+    poller_kicked();
+    pthread_mutex_lock(&idle_lock); polling = 0; poll_until = 0; resting--; active++; pthread_mutex_unlock(&idle_lock);
+    timers_run(); return;
+  }
+  w->woken = 0; w->asleep = asleep; asleep = w;
+  while (!w->woken) pthread_cond_wait(&w->wake, &idle_lock);
+  pthread_mutex_unlock(&idle_lock);
+}
+static Task *next_task(Runner *w) {
+  for (;;) {
+    // From time to time in another order, so that nobody waits forever.
+    if (w->turn % 128 == 0) { timers_run(); poller_look(0); Task *t = steal(&outside, w); if (t) return t; }
+    Task *t = active > cores ? 0 : pop(w);
+    if (t) return t;
+    if (active <= cores) {
+      timers_run(); poller_look(0);
+      if ((t = pop(w)) || (t = steal(&outside, w))) { if (w->count) wake_one(); return t; }
+      if (2 * looking < cores) {
+        looking++;
+        for (int64_t end = rt_clock_mono() + 30000; !t && rt_clock_mono() < end;) {
+          t = look_around(w);
+          for (int i = 0; i < 32 && !t; i++) {
+#ifdef __x86_64__
+            __asm__ volatile("pause");
+#else
+            __asm__ volatile("yield");
+#endif
+          }
+        }
+        if (--looking == 0 && t && any_ready()) wake_one();
+      }
+      if (t) return t;
+    }
+    rest(w);
+  }
+}
+static void slot_free(int64_t id);
+static NOINLINE void run_task(Runner *w, Task *t) {
+  w->now = t; w->turn++;
+#ifdef FIBER_ASAN
+  __sanitizer_start_switch_fiber(&w->fake, t->low, STACK);
+#endif
+  rt_switch(&w->sp, t->sp);
+#ifdef FIBER_ASAN
+  __sanitizer_finish_switch_fiber(w->fake, 0, 0);
+#endif
+  w->turn++; w->now = 0;
+  if (w->unlock) { pthread_mutex_t *m = w->unlock; w->unlock = 0; pthread_mutex_unlock(m); }
+  if (w->dead) { t = w->dead; w->dead = 0; if (t->pool) slot_free(t->id); stack_free(t); }
+  if (w->stuck) unstick(w);
+}
+static void *runner_main(void *p) {
+  Runner *w = p; here()->runner_ = w;
+  for (;;) run_task(w, next_task(w));
+  return 0;
+}
+static void tasks_start(void) {
+  page = sysconf(_SC_PAGESIZE); cores = 0;
+#ifdef __linux__
+  cpu_set_t set; if (!sched_getaffinity(0, sizeof set, &set)) cores = CPU_COUNT(&set);
+#endif
+  if (cores < 1) cores = sysconf(_SC_NPROCESSORS_ONLN);
+  if (cores < 1) cores = 1;
+  poller_new(); sleep_in_task = task_sleep;
+  pthread_attr_t a; pthread_t th; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 1 << 17);
+  watcher_rests = 1;
+  if (pthread_create(&th, &a, watch, 0)) { fputs("cannot start a task\n", stderr); exit(1); }
+  pthread_attr_destroy(&a);
+}
+
 // ---- sockets
 // Open files are here, too. A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
 
 enum { CONN, LISTENER, FILE_, UDP };
 // What `tls.c` does for an encrypted connection, in place of `recv` and `send`. The functions that can fail return -1 and call `rt_net_failed`.
 typedef struct { ssize_t (*read)(void *, char *, size_t); int (*write)(void *, const char *, size_t); void (*finish)(void *), (*stop)(void *), (*end)(void *); const char *(*peer)(void *); } Tls;
-typedef struct { int64_t id; int fd, wake[2], users; signed char kind; char closing; void *tls; const Tls *how; } Sock;
+typedef struct { int64_t id; int fd, wake[2], users; signed char kind; char closing; void *tls; const Tls *how; Desc *desc; int64_t ns; } Sock;
 // There are 16 tables, each with a lock of its own, so that tasks do not wait for each other: a task puts all it opens into one of them.
 // The lowest 4 bits of a number say which table, the next 28 the place in it, and the upper half counts how often that place was used. Free
 // places have the kind -1 and hold the next free one in `users`.
@@ -773,9 +1341,11 @@ static struct Socks { _Alignas(128) pthread_mutex_t lock; Sock *all; int64_t n, 
 };
 static struct Socks *sock_lock(int64_t id) { struct Socks *t = &socks[id & 15]; pthread_mutex_lock(&t->lock); return t; }
 static Sock *sock_at(struct Socks *t, int64_t id) { int64_t i = (id & 0xffffffff) >> 4; return i < t->n && t->all[i].id == id && t->all[i].kind >= 0 ? &t->all[i] : 0; }
-static int64_t sock_add(int fd, int *wake, char kind) {
-  static _Atomic int tasks; static __thread int mine = -1;
-  if (mine < 0) mine = tasks++ & 15;
+static NOINLINE int64_t sock_add(int fd, int *wake, char kind) {
+  Desc *desc = kind == FILE_ ? 0 : desc_new();
+  static _Atomic int threads; Here *h = here();
+  if (!h->table_) h->table_ = (threads++ & 15) + 1;
+  int mine = h->table_ - 1;
   struct Socks *t = sock_lock(mine);
   int64_t i = t->free, id;
   if (i >= 0) { t->free = t->all[i].users; id = t->all[i].id + (1LL << 32); }
@@ -783,7 +1353,7 @@ static int64_t sock_add(int fd, int *wake, char kind) {
     if (t->n == t->cap) { t->cap = t->cap ? t->cap * 2 : 16; t->all = realloc(t->all, t->cap * sizeof *t->all); if (!t->all) die_oom(); }
     i = t->n++; id = i << 4 | mine | 1LL << 32;
   }
-  t->all[i] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, kind, 0, 0, 0};
+  t->all[i] = (Sock){.id = id, .fd = fd, .wake = {wake ? wake[0] : -1, wake ? wake[1] : -1}, .kind = kind, .desc = desc};
   pthread_mutex_unlock(&t->lock);
   return id;
 }
@@ -807,7 +1377,7 @@ static void sock_close(Sock s) {
     char b[4096]; shutdown(s.fd, SHUT_WR);
     for (int i = 0; i < 256 && recv(s.fd, b, sizeof b, MSG_DONTWAIT) > 0; i++) {}
   }
-  close(s.fd);
+  close(s.fd); desc_free(s.desc);
 }
 static void sock_put(int64_t id) {
   int e = errno; Sock old = {0}; old.fd = -1;
@@ -823,7 +1393,7 @@ void rt_net_close(int64_t id, int64_t kind) {
   struct Socks *t = sock_lock(id);
   Sock *s = sock_at(t, id);
   if (s && s->kind == kind && !s->closing) {
-    s->closing = 1;
+    s->closing = 1; if (s->users) desc_close(s->desc);
     if (!s->users) old = sock_take(t, s);
     else if (s->wake[1] >= 0) { if (write(s->wake[1], "", 1) < 0) {} }
     else if (kind == CONN) { if (s->tls) s->how->stop(s->tls); shutdown(s->fd, SHUT_RDWR); }
@@ -831,9 +1401,24 @@ void rt_net_close(int64_t id, int64_t kind) {
   pthread_mutex_unlock(&t->lock);
   sock_close(old);
 }
+// Waits until reading (or, with `out`, writing) may work. 0 when the time is up, -1 when the socket was closed. `end` is 0 for no limit.
+static int sock_wait(int fd, int wake, Desc *d, int out, int64_t end) {
+  int r = task_wait_fd(fd, d, out, end ? end : INT64_MAX);
+  if (r != -2) return r;
+  struct pollfd p[2] = {{fd, out ? POLLOUT : POLLIN, 0}, {wake, POLLIN, 0}};
+  block_begin();
+  for (;;) {
+    int64_t left = end ? (end - rt_clock_mono() + 999999) / 1000000 : -1;
+    int k = poll(p, wake >= 0 ? 2 : 1, !end ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
+    if (k < 0 && errno == EINTR) continue;
+    if (!k && left > 1000000000) continue;
+    r = k > 0 && p[1].revents ? -1 : k ? 1 : 0; break;
+  }
+  block_end(); return r;
+}
 static void sock_block(int fd, int on) { int f = fcntl(fd, F_GETFL); fcntl(fd, F_SETFL, on ? f & ~O_NONBLOCK : f | O_NONBLOCK); }
-// Settings for a connection. `ns` limits each wait.
-static void sock_ready(int fd, int64_t ns) {
+// Settings for a connection
+static void sock_ready(int fd) {
   int one = 1;
   sock_block(fd, 1);
   fcntl(fd, F_SETFD, FD_CLOEXEC);
@@ -841,21 +1426,22 @@ static void sock_ready(int fd, int64_t ns) {
 #ifdef SO_NOSIGPIPE
   setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
 #endif
-  if (ns > 0) {
-    struct timeval t = {ns / 1000000000, ns % 1000000000 / 1000};
-    if (!t.tv_sec && !t.tv_usec) t.tv_usec = 1;
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
-  }
 }
 static struct addrinfo *resolve(Str *host, int64_t port, int flags) {
   if (port < 0 || port > 65535) { fail_with(EINVAL, "a port is a number from 0 to 65535"); return 0; }
   if (!host->n || memchr(host->p, 0, host->n)) { fail_with(EINVAL, "not a host name"); return 0; }
   struct addrinfo want = {0}, *r = 0; char p[8], *h = cstr(host);
   want.ai_socktype = SOCK_STREAM; want.ai_flags = flags; snprintf(p, sizeof p, "%d", (int)port);
-  int e = getaddrinfo(h, p, &want, &r); free(h);
+  block_begin(); int e = getaddrinfo(h, p, &want, &r); block_end(); free(h);
   if (e) { fail_with(e == EAI_SYSTEM && errno ? errno : e == EAI_NONAME ? ENOENT : EIO, e == EAI_SYSTEM ? 0 : gai_strerror(e)); return 0; }
   return r;
 }
+// How long each wait for the other side may take
+static int64_t sock_limit(int64_t id, int64_t ns) {
+  struct Socks *t = sock_lock(id); Sock *s = sock_at(t, id); if (s) s->ns = ns;
+  pthread_mutex_unlock(&t->lock); return id;
+}
+static int64_t sock_end(Sock *s) { return s->ns > 0 ? rt_clock_mono() + s->ns : 0; }
 // An open socket, or -1
 int rt_net_dial(Str *host, int64_t port, int64_t ns) {
   last_errno = 0; last_msg = 0;
@@ -868,26 +1454,47 @@ int rt_net_dial(Str *host, int64_t port, int64_t ns) {
     sock_block(fd, 0);
     int e = connect(fd, a->ai_addr, a->ai_addrlen) ? errno : 0;
     if (e == EINPROGRESS || e == EINTR) {
-      struct pollfd p = {fd, POLLOUT, 0}; int n;
-      do {
-        int64_t left = (end - rt_clock_mono() + 999999) / 1000000;
-        n = poll(&p, 1, ns <= 0 ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
-      } while (n < 0 && errno == EINTR);
+      Desc *d = desc_new(); int n = sock_wait(fd, -1, d, 1, ns > 0 ? end : 0); desc_gone(fd, d);
       socklen_t k = sizeof e;
-      if (n == 0) e = ETIMEDOUT; else if (n < 0) e = errno; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
+      if (n == 0) e = ETIMEDOUT; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
     }
     if (e) { close(fd); fd = -1; last_errno = e; continue; }
-    sock_ready(fd, ns); last_errno = 0;
+    sock_ready(fd); last_errno = 0;
   }
   freeaddrinfo(all);
   return fd;
 }
-int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { int fd = rt_net_dial(host, port, ns); return fd < 0 ? 0 : sock_add(fd, 0, CONN); }
+int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { int fd = rt_net_dial(host, port, ns); return fd < 0 ? 0 : sock_limit(sock_add(fd, 0, CONN), ns); }
 // For `tls.c`
+void *rt_net_desc(void) { return desc_new(); }
+void rt_net_undesc(void *d) { desc_free(d); }
+int rt_net_wait(int fd, void *d, int out, int64_t end) { return sock_wait(fd, -1, d, out, end); }
+// A lock that somebody may hold while they wait
+typedef struct { pthread_mutex_t lock; Line line; int taken; } Gate;
+void *rt_gate_new(void) { Gate *g = calloc(1, sizeof *g); if (!g) die_oom(); pthread_mutex_init(&g->lock, 0); return g; }
+void rt_gate_enter(void *p) { Gate *g = p; pthread_mutex_lock(&g->lock); while (g->taken) line_wait(&g->line, &g->lock); g->taken = 1; pthread_mutex_unlock(&g->lock); }
+void rt_gate_leave(void *p) { Gate *g = p; pthread_mutex_lock(&g->lock); g->taken = 0; line_wake(&g->line); pthread_mutex_unlock(&g->lock); }
+void rt_gate_free(void *p) { Gate *g = p; pthread_mutex_destroy(&g->lock); free(g); }
+// Waits for `rt_line_wake`, under a lock and not longer than until `end`, or 0 for no limit
+void *rt_line_new(void) { Line *l = calloc(1, sizeof *l); if (!l) die_oom(); return l; }
+void rt_line_free(void *l) { free(l); }
+void rt_line_wake(void *l) { line_wake_all(l); }
+void rt_line_wait(void *line, pthread_mutex_t *m, int64_t end) {
+  Line *l = line; Task *me = parkable();
+  if (!end) { line_wait(l, m); return; }
+  if (me) { line_wait_until(me, l, m, end); return; }
+  Wait w = {0}; pthread_cond_t c = PTHREAD_COND_INITIALIZER; w.cond = &c; line_add(l, &w);
+  int64_t left = end - rt_clock_mono(), at = rt_clock_now() + left;
+  block_begin(); while (w.queued && !pthread_cond_timedwait(&c, m, &(struct timespec){at / 1000000000, at % 1000000000})) {} block_end();
+  if (w.queued) line_take(l, &w);
+  pthread_cond_destroy(&c);
+}
+void rt_block(int on) { if (on) block_begin(); else block_end(); }
 void rt_net_failed(int e, const char *msg) { fail_with(e, msg); }
-int64_t rt_net_add(int fd, const Tls *how, void *tls) {
+// `d` belongs to the socket from here on.
+int64_t rt_net_add(int fd, const Tls *how, void *tls, void *d) {
   int64_t id = sock_add(fd, 0, CONN);
-  struct Socks *t = sock_lock(id); Sock *s = sock_at(t, id); s->tls = tls; s->how = how;
+  struct Socks *t = sock_lock(id); Sock *s = sock_at(t, id); s->tls = tls; s->how = how; if (d) { desc_free(s->desc); s->desc = d; }
   pthread_mutex_unlock(&t->lock); return id;
 }
 int64_t rt_net_listen(Str *host, int64_t port) {
@@ -914,11 +1521,9 @@ int64_t rt_net_accept(int64_t id, int64_t ns) {
   int64_t r = 0;
   for (;;) {
     int fd = accept(s.fd, 0, 0);
-    if (fd >= 0) { sock_ready(fd, ns); r = sock_add(fd, 0, CONN); break; }
+    if (fd >= 0) { sock_ready(fd); r = sock_limit(sock_add(fd, 0, CONN), ns); break; }
     if (errno == EAGAIN || errno == EWOULDBLOCK) {
-      struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
-      if (poll(p, 2, -1) < 0 && errno != EINTR) { last_errno = errno; break; }
-      if (p[1].revents) break;
+      if (sock_wait(s.fd, s.wake[0], s.desc, 0, 0) < 0) break;
       continue;
     }
     // The other side gave up, or the system is short of something that other connections will give back.
@@ -928,7 +1533,14 @@ int64_t rt_net_accept(int64_t id, int64_t ns) {
   sock_put(id);
   return r;
 }
-static void sock_failed(void) { if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS) fail_with(ETIMEDOUT, "timed out"); else last_errno = errno; }
+// After `recv` or `send` with MSG_DONTWAIT failed: whether to try again
+static int sock_again(Sock *s, int out, int64_t *end) {
+  if (errno == EINTR) return 1;
+  if (errno != EAGAIN && errno != EWOULDBLOCK) { last_errno = errno; return 0; }
+  if (!*end) *end = sock_end(s);
+  if (sock_wait(s->fd, -1, s->desc, out, *end)) return 1;
+  fail_with(ETIMEDOUT, "timed out"); return 0;
+}
 void rt_net_read(Str *o, int64_t id, int64_t max) {
   *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
   if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return; }
@@ -938,7 +1550,7 @@ void rt_net_read(Str *o, int64_t id, int64_t max) {
   char *b = malloc(max); if (!b) die_oom();
   ssize_t n;
   if (s.tls) n = s.how->read(s.tls, b, max);
-  else { do n = recv(s.fd, b, max, 0); while (n < 0 && errno == EINTR); if (n < 0) sock_failed(); }
+  else { int64_t end = 0; while ((n = recv(s.fd, b, max, MSG_DONTWAIT)) < 0 && sock_again(&s, 0, &end)) {} }
   if (n >= 0) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
   free(b); sock_put(id);
 }
@@ -948,13 +1560,13 @@ void rt_net_write(int64_t id, Str *data) {
   if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
   if (s.tls) { s.how->write(s.tls, data->p, data->n); sock_put(id); return; }
 #ifdef MSG_NOSIGNAL
-  int flags = MSG_NOSIGNAL;
+  int flags = MSG_NOSIGNAL | MSG_DONTWAIT;
 #else
-  int flags = 0;
+  int flags = MSG_DONTWAIT;
 #endif
-  for (int64_t at = 0; at < data->n;) {
+  for (int64_t at = 0, end = 0; at < data->n;) {
     ssize_t n = send(s.fd, data->p + at, data->n - at, flags);
-    if (n >= 0) at += n; else if (errno != EINTR) { sock_failed(); break; }
+    if (n >= 0) { at += n; end = 0; } else if (!sock_again(&s, 1, &end)) break;
   }
   sock_put(id);
 }
@@ -1005,7 +1617,6 @@ void rt_udp_send(int64_t id, Str *host, int64_t port, Str *data) {
   freeaddrinfo(all); sock_put(id);
 }
 // The sender of the last packet. `from_port` is -1 when the time was up.
-static __thread char from_host[128]; static __thread int from_port;
 void rt_udp_recv(Str *o, int64_t id, int64_t ns) {
   *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0; from_port = -1;
   Sock s = sock_get(id, UDP);
@@ -1013,15 +1624,15 @@ void rt_udp_recv(Str *o, int64_t id, int64_t ns) {
   int64_t end = rt_clock_mono() + ns;
   char *b = malloc(65536); if (!b) die_oom();
   for (;;) {
-    int64_t left = (end - rt_clock_mono() + 999999) / 1000000;
-    struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
-    int k = poll(p, 2, ns <= 0 ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
-    if (k < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
-    if (p[1].revents) { fail_with(EBADF, "the socket is closed"); break; }
-    if (!k) { if (left > 1000000000) continue; break; }
     struct sockaddr_storage a; socklen_t m = sizeof a; char port[8];
     ssize_t n = recvfrom(s.fd, b, 65536, MSG_DONTWAIT, (struct sockaddr *)&a, &m);
-    if (n < 0) { if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue; last_errno = errno; break; }
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+      int k = sock_wait(s.fd, s.wake[0], s.desc, 0, ns > 0 ? end : 0);
+      if (k < 0) fail_with(EBADF, "the socket is closed");
+      if (k > 0) continue;
+      break;
+    }
+    if (n < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
     if (getnameinfo((struct sockaddr *)&a, m, from_host, sizeof from_host, port, sizeof port, NI_NUMERICHOST | NI_NUMERICSERV)) continue;
     from_port = atoi(port);
     Str r = {b, n, 0}; rt_str_copy(o, &r); break;
@@ -1075,17 +1686,27 @@ int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {
   s->n += n; sock_put(id);
   return n;
 }
+// A pipe that nobody reads any more is an error here, and does not stop the program.
+static ssize_t write_quiet(int fd, const char *p, size_t n) {
+  sigset_t pipe_, old, waiting; sigemptyset(&pipe_); sigaddset(&pipe_, SIGPIPE);
+  pthread_sigmask(SIG_BLOCK, &pipe_, &old);
+  ssize_t r = write(fd, p, n); int e = errno, sig;
+  if (r < 0 && e == EPIPE) { sigpending(&waiting); if (sigismember(&waiting, SIGPIPE)) sigwait(&pipe_, &sig); }
+  pthread_sigmask(SIG_SETMASK, &old, 0);
+  errno = e; return r;
+}
 void rt_file_write(int64_t id, Str *data) {
   last_errno = 0; last_msg = 0;
   Sock s = sock_get(id, FILE_);
   if (s.fd < 0) { fail_with(EBADF, "the file is closed"); return; }
+  struct stat st; int pipe = !fstat(s.fd, &st) && S_ISFIFO(st.st_mode);
   for (int64_t at = 0; at < data->n;) {
-    ssize_t n = write(s.fd, data->p + at, data->n - at);
+    ssize_t n = pipe ? write_quiet(s.fd, data->p + at, data->n - at) : write(s.fd, data->p + at, data->n - at);
     if (n >= 0) at += n; else if (errno != EINTR) { last_errno = errno; break; }
   }
   sock_put(id);
 }
-static __thread struct stat stat_;
+#define stat_ (here()->stat__)
 // d: folder, f: file, l: link, p: pipe or socket, o: other
 static char kind_of(mode_t m) { return S_ISDIR(m) ? 'd' : S_ISREG(m) ? 'f' : S_ISLNK(m) ? 'l' : S_ISFIFO(m) || S_ISSOCK(m) ? 'p' : 'o'; }
 // Names with a zero after each and, with `kinds`, a letter before it.
@@ -1201,15 +1822,6 @@ static int pipe_new(int p[2]) {
   return pipe2(p, O_CLOEXEC);
 #endif
 }
-// A pipe that nobody reads any more is an error here, and does not stop the program.
-static ssize_t write_quiet(int fd, const char *p, size_t n) {
-  sigset_t pipe_, old, waiting; sigemptyset(&pipe_); sigaddset(&pipe_, SIGPIPE);
-  pthread_sigmask(SIG_BLOCK, &pipe_, &old);
-  ssize_t r = write(fd, p, n); int e = errno, sig;
-  if (r < 0 && e == EPIPE) { sigpending(&waiting); if (sigismember(&waiting, SIGPIPE)) sigwait(&pipe_, &sig); }
-  pthread_sigmask(SIG_SETMASK, &old, 0);
-  errno = e; return r;
-}
 extern char **environ;
 // `words` has a zero after each word.
 static char **words_argv(Str *words, int64_t count) {
@@ -1239,7 +1851,8 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
     while (in >= 0 || o >= 0 || e >= 0) {
       if (in >= 0 && sent == input->n) { close(in); in = -1; continue; }
       struct pollfd ps[3] = {{in, POLLOUT, 0}, {o, POLLIN, 0}, {e, POLLIN, 0}};
-      if (poll(ps, 3, -1) < 0) { if (errno == EINTR) continue; break; }
+      block_begin(); int k = poll(ps, 3, -1); block_end();
+      if (k < 0) { if (errno == EINTR) continue; break; }
       if (ps[0].revents) {
         ssize_t n = write_quiet(in, input->p + sent, input->n - sent);
         if (n > 0) sent += n; else if (n < 0 && errno != EINTR && errno != EAGAIN) { close(in); in = -1; }
@@ -1252,7 +1865,8 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
     free(bo.p); free(be.p);
   }
   int st;
-  while (waitpid(pid, &st, 0) < 0) if (errno != EINTR) { last_errno = errno; return 0; }
+  int gone; block_begin(); while ((gone = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {} block_end();
+  if (gone < 0) { last_errno = errno; return 0; }
   return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 // Programs that run next to this one. An entry stays until `rt_child_stop`, so that its number never means another program.
@@ -1298,7 +1912,7 @@ int64_t rt_child_receive(int64_t id, int64_t max, int64_t ns, Str *out) {
   for (;;) {
     int64_t left = end - rt_clock_now(); if (left < 0) left = 0;
     int64_t ms = left / 1000000 + (left % 1000000 != 0);
-    int r = poll(&p, 1, ms > 1000000000 ? 1000000000 : (int)ms);
+    block_begin(); int r = poll(&p, 1, ms > 1000000000 ? 1000000000 : (int)ms); block_end();
     if (r > 0) break;
     if (r < 0 && errno != EINTR) { last_errno = errno; return 0; }
     if (!r && !left) return 0;
@@ -1328,46 +1942,152 @@ uint64_t rt_random(void) {
   return r;
 }
 
-// ---- tasks: one thread each
+// ---- schedulers written in Water (`std.sched`)
 
-typedef struct Task { struct Task *next; pthread_t th; struct Scope *in; void (*run)(Fn *); Fn f; } Task;
-// `done` holds tasks that ended but were not joined. Tasks may start others in the same scope.
-typedef struct Scope { pthread_mutex_t lock; pthread_cond_t ended; int64_t running; Task *done; } Scope;
-static void *task_main(void *p) {
-  Task *t = p; Scope *s = t->in;
-  t->run(&t->f); rt_fn_drop(&t->f); free(sb); free(spare);
+// The threads of such a scheduler run a loop in Water. It takes the tasks that became ready from here, tells the scheduler about them, asks it for
+// the next one, and has it run here. The scheduler has only numbers, and what it does with them cannot do harm: a number is good for one run, and
+// only between the moment when the scheduler got it and that run.
+typedef struct Pool {
+  pthread_mutex_t lock; pthread_cond_t wake; Task *first, *last; _Atomic int64_t told; _Atomic int sleeping; int closed, users, left;
+} Pool;
+enum { AWAY, IN_POOL, HANDED, RUNNING, SLOTS = 1024, SLOT_BITS = 26 };
+// `word` is the number of the task and one of the states above. A slot stays forever, and gives each task another number.
+typedef struct { _Atomic int64_t word; Task *task; int64_t next; } Slot;
+static Slot *_Atomic slots[(1 << SLOT_BITS) / SLOTS]; static int64_t slot_count, slot_hole = -1; static pthread_mutex_t slot_lock = PTHREAD_MUTEX_INITIALIZER;
+static Slot *slot_of(int64_t id) {
+  int64_t at = id & ((1 << SLOT_BITS) - 1); Slot *all = id < 0 ? 0 : slots[at / SLOTS]; return all ? &all[at % SLOTS] : 0;
+}
+static int64_t slot_new(Task *t) {
+  pthread_mutex_lock(&slot_lock);
+  int64_t at = slot_hole;
+  if (at < 0) {
+    if (slot_count == 1 << SLOT_BITS) { fputs("cannot start a task: too many\n", stderr); exit(1); }
+    at = slot_count++;
+    if (at % SLOTS == 0) { Slot *all = calloc(SLOTS, sizeof *all); if (!all) die_oom(); slots[at / SLOTS] = all; }
+    slot_of(at)->word = (at + (1LL << SLOT_BITS)) << 2;
+  } else slot_hole = slot_of(at)->next;
+  pthread_mutex_unlock(&slot_lock);
+  Slot *s = slot_of(at); s->task = t; return s->word >> 2;
+}
+static void slot_free(int64_t id) {
+  Slot *s = slot_of(id); pthread_mutex_lock(&slot_lock);
+  s->word = ((id + (1LL << SLOT_BITS)) & (INT64_MAX >> 2)) << 2; s->task = 0; s->next = slot_hole; slot_hole = id & ((1 << SLOT_BITS) - 1);
+  pthread_mutex_unlock(&slot_lock);
+}
+static void pool_ready(Task *t) {
+  Pool *p = t->pool; t->next = 0;
+  pthread_mutex_lock(&p->lock);
+  slot_of(t->id)->word = t->id << 2 | IN_POOL;
+  if (p->last) p->last->next = t; else p->first = t;
+  p->last = t; int wake = p->sleeping > 0;
+  if (wake) pthread_cond_signal(&p->wake);
+  pthread_mutex_unlock(&p->lock);
+}
+Pool *rt_pool_new(int64_t workers) {
+  if (workers < 1) rt_fail("std.sched", "a scheduler needs at least one worker", 37);
+  pthread_once(&tasks_once, tasks_start);
+  // One of our own threads waits for the system on behalf of all tasks.
+  pthread_mutex_lock(&idle_lock); if (!runner_count) runner_new(); pthread_mutex_unlock(&idle_lock);
+  Pool *p = calloc(1, sizeof *p); if (!p) die_oom();
+  pthread_mutex_init(&p->lock, 0); pthread_cond_init(&p->wake, 0); p->users = workers; return p;
+}
+void rt_pool_enter(Pool *p) {
+  Runner *w = calloc(1, sizeof *w); if (!w) die_oom();
+  pthread_mutex_init(&w->lock, 0); w->pool = p; here()->runner_ = w;
+}
+void rt_pool_leave(Pool *p) {
+  free(runner()); here()->runner_ = 0;
+  pthread_mutex_lock(&p->lock); int last = ++p->left == p->users; pthread_mutex_unlock(&p->lock);
+  if (last) { pthread_mutex_destroy(&p->lock); pthread_cond_destroy(&p->wake); free(p); }
+}
+// The next task that the scheduler has to hear about, or -1
+int64_t rt_pool_take(Pool *p) {
+  pthread_mutex_lock(&p->lock);
+  Task *t = p->first; int64_t id = -1;
+  if (t) { p->first = t->next; if (!p->first) p->last = 0; id = t->id; slot_of(id)->word = id << 2 | HANDED; }
+  pthread_mutex_unlock(&p->lock);
+  return id;
+}
+int64_t rt_pool_told(Pool *p) { return p->told; }
+// The scheduler may have another answer now than it had before.
+void rt_pool_tell(Pool *p) {
+  p->told++;
+  if (p->sleeping) { pthread_mutex_lock(&p->lock); pthread_cond_broadcast(&p->wake); pthread_mutex_unlock(&p->lock); }
+}
+// Sleeps until a task becomes ready, or the scheduler heard more than when `told` was asked for. 0 when all is done.
+int64_t rt_pool_wait(Pool *p, int64_t told) {
+  pthread_mutex_lock(&p->lock); p->sleeping++;
+  while (!p->first && !p->closed && p->told == told) pthread_cond_wait(&p->wake, &p->lock);
+  p->sleeping--; int on = p->first || !p->closed;
+  pthread_mutex_unlock(&p->lock); return on;
+}
+void rt_pool_run(Pool *p, int64_t id) {
+  Slot *s = slot_of(id); int64_t want = id << 2 | HANDED;
+  if (!s || id >> 60 || !atomic_compare_exchange_strong(&s->word, &want, id << 2 | RUNNING))
+    rt_fail("std.sched", "the scheduler gave a task that is not ready", 43);
+  // The number was good, so the task is there, and nobody else runs it.
+  Task *t = s->task; if (t->pool != p) rt_fail("std.sched", "the scheduler gave a task of another one", 40);
+  run_task(runner(), t);
+}
+static void pool_close(Pool *p) { pthread_mutex_lock(&p->lock); p->closed = 1; pthread_cond_broadcast(&p->wake); pthread_mutex_unlock(&p->lock); }
+
+// ---- scopes
+
+typedef struct Thread { struct Thread *next; pthread_t th; struct Scope *in; void (*run)(Fn *); Fn f; } Thread;
+static NOINLINE void run_fn(void (*run)(Fn *), Fn *f) { run(f); rt_fn_drop(f); }
+static void *thread_main(void *p) {
+  Thread *t = p; Scope *s = t->in;
+  run_fn(t->run, &t->f); free(sb); free(spare);
   pthread_mutex_lock(&s->lock);
-  t->next = s->done; s->done = t; s->running--; pthread_cond_signal(&s->ended);
+  t->next = s->done; s->done = t; if (!--s->running) line_wake_all(&s->ended);
   pthread_mutex_unlock(&s->lock);
   return 0;
 }
+static void task_main(Task *t) {
+  switched_in(t);
+  run_fn(t->run, &t->f); leave_task(t);
+  Scope *s = t->in; Runner *r = runner();
+  pthread_mutex_lock(&s->lock);
+  if (!--s->running) line_wake_all(&s->ended);
+  r->unlock = &s->lock; r->dead = t;
+  switch_out(t, 1);
+}
 Scope *rt_scope_new(void) {
   Scope *s = calloc(1, sizeof *s); if (!s) die_oom();
-  pthread_mutex_init(&s->lock, 0); pthread_cond_init(&s->ended, 0);
+  pthread_mutex_init(&s->lock, 0);
+  Runner *w = runner(); if (w && w->now) s->pool = w->now->pool;  // tasks of a task stay with its scheduler
   return s;
 }
-static void join_all(Task *t) { while (t) { Task *k = t->next; pthread_join(t->th, 0); free(t); t = k; } }
-// The task gets its own copy of everything the function captured.
-void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
-  Task *t = calloc(1, sizeof *t); if (!t) die_oom();
-  Arena *old = rt_arena_set(0); rt_fn_copy(&t->f, f); rt_arena_set(old);
-  t->run = run; t->in = s;
+Scope *rt_scope_threads(void) { Scope *s = rt_scope_new(); s->threads = 1; return s; }
+Scope *rt_scope_pool(Pool *p) { Scope *s = rt_scope_new(); s->threads = 0; s->pool = p; s->owner = 1; return s; }
+static void join_all(Thread *t) { while (t) { Thread *k = t->next; pthread_join(t->th, 0); free(t); t = k; } }
+static void thread_new(Scope *s, void (*run)(Fn *), Fn *f) {
+  Thread *t = calloc(1, sizeof *t); if (!t) die_oom();
+  t->f = *f; t->run = run; t->in = s;
   pthread_mutex_lock(&s->lock);
-  Task *done = s->done; s->done = 0; s->running++;
-  // Under the lock, so that nobody joins the task before `th` is set.
-  int e = pthread_create(&t->th, 0, task_main, t);
+  Thread *done = s->done; s->done = 0; s->running++;
+  // Under the lock, so that nobody joins the thread before `th` is set.
+  int e = pthread_create(&t->th, 0, thread_main, t);
   if (e) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
   pthread_mutex_unlock(&s->lock);
   join_all(done);
 }
+// The task gets its own copy of everything the function captured.
+void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
+  Fn mine; Arena *old = rt_arena_set(0); rt_fn_copy(&mine, f); rt_arena_set(old);
+  if (s->threads) { thread_new(s, run, &mine); return; }
+  pthread_once(&tasks_once, tasks_start);
+  Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
+  t->f = mine; t->run = run; t->in = s; t->pool = s->pool; if (t->pool) t->id = slot_new(t);
+  t->sp = first_frame((char *)t, t, task_main, rt_task_entry);
+  pthread_mutex_lock(&s->lock); s->running++; pthread_mutex_unlock(&s->lock);
+  ready(t);
+}
 static void wait_for_tasks(Scope *s) {
   pthread_mutex_lock(&s->lock);
-  while (s->running || s->done) {
-    if (!s->done) { pthread_cond_wait(&s->ended, &s->lock); continue; }
-    Task *done = s->done; s->done = 0;
-    pthread_mutex_unlock(&s->lock); join_all(done); pthread_mutex_lock(&s->lock);
-  }
-  pthread_mutex_unlock(&s->lock);
+  while (s->running) line_wait(&s->ended, &s->lock);
+  Thread *done = s->done; s->done = 0;
+  pthread_mutex_unlock(&s->lock); join_all(done);
 }
 // What `scope.on_exit` keeps until the block of the scope ends. `Exits` is on the stack of the function with that block. `tasks` is 0 for a handler.
 typedef struct Exit { struct Exit *next; int64_t id; void (*run)(Fn *); Fn f; } Exit;
@@ -1400,26 +2120,26 @@ void rt_scope_end(Exits *s) {
     Exit *e = s->last; if (e) s->last = e->next;
     pthread_mutex_unlock(&exit_lock);
     if (!e) break;
-    Arena *old = rt_arena_set(0); e->run(&e->f); rt_fn_drop(&e->f); rt_arena_set(old); free(e);
+    Arena *old = rt_arena_set(0); run_fn(e->run, &e->f); rt_arena_set(old); free(e);
   }
-  if (t) { pthread_mutex_destroy(&t->lock); pthread_cond_destroy(&t->ended); free(t); }
+  if (t) { if (t->owner) pool_close(t->pool); pthread_mutex_destroy(&t->lock); free(t); }
 }
 
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
 
 typedef struct {
-  _Atomic int64_t handles; pthread_mutex_t lock; pthread_cond_t not_full, not_empty;
+  _Atomic int64_t handles; pthread_mutex_t lock; Line not_full, not_empty;
   _Atomic int64_t word;  // for AtomicInt
   int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
 } Chan;
 enum { CHAN_OK, CHAN_CLOSED, CHAN_FULL, CHAN_EMPTY = CHAN_FULL };
-static __thread int chan_state;  // of the last recv
+// `chan_state` is that of the last recv.
 void rt_chan_new(Chan **o, const char *pos, int64_t cap, int64_t size, void (*drop)(void *)) {
   if (cap < 1) { char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "a channel needs a capacity of at least 1, not %lld", (long long)cap)); }
   int64_t bytes; Chan *c = calloc(1, sizeof *c);
   if (!c || __builtin_mul_overflow(cap, size, &bytes) || !(c->slots = malloc(bytes ? bytes : 1))) die_oom();
   c->handles = 1; c->cap = cap; c->size = size; c->drop = drop;
-  pthread_mutex_init(&c->lock, 0); pthread_cond_init(&c->not_full, 0); pthread_cond_init(&c->not_empty, 0);
+  pthread_mutex_init(&c->lock, 0);
   *o = c;
 }
 void rt_chan_copy(Chan **o, Chan **a) { Chan *c = *a; if (c) c->handles++; *o = c; }
@@ -1427,17 +2147,17 @@ void rt_chan_drop(Chan **a) {
   Chan *c = *a;
   if (!c || --c->handles) return;
   if (c->drop) for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size);
-  pthread_mutex_destroy(&c->lock); pthread_cond_destroy(&c->not_full); pthread_cond_destroy(&c->not_empty);
+  pthread_mutex_destroy(&c->lock);
   free(c->slots); free(c);
 }
 // Moves the value at `v` into the channel, unless the result is not CHAN_OK.
 int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
   Chan *c = *a; int r = CHAN_OK;
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && c->n == c->cap) pthread_cond_wait(&c->not_full, &c->lock);
+  while (wait && !c->closed && c->n == c->cap) line_wait(&c->not_full, &c->lock);
   if (c->closed) r = CHAN_CLOSED;
   else if (c->n == c->cap) r = CHAN_FULL;
-  else { memcpy(c->slots + (c->head + c->n++) % c->cap * c->size, v, c->size); pthread_cond_signal(&c->not_empty); }
+  else { memcpy(c->slots + (c->head + c->n++) % c->cap * c->size, v, c->size); line_wake(&c->not_empty); }
   pthread_mutex_unlock(&c->lock);
   return r;
 }
@@ -1445,10 +2165,10 @@ int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
 void rt_chan_recv(Chan **a, void *o, int64_t wait) {
   Chan *c = *a;
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && !c->n) pthread_cond_wait(&c->not_empty, &c->lock);
+  while (wait && !c->closed && !c->n) line_wait(&c->not_empty, &c->lock);
   if (c->n) {
     memcpy(o, c->slots + c->head * c->size, c->size); c->head = (c->head + 1) % c->cap; c->n--;
-    chan_state = CHAN_OK; pthread_cond_signal(&c->not_full);
+    chan_state = CHAN_OK; line_wake(&c->not_full);
   } else { memset(o, 0, c->size); chan_state = c->closed ? CHAN_CLOSED : CHAN_EMPTY; }
   pthread_mutex_unlock(&c->lock);
 }
@@ -1456,7 +2176,7 @@ int64_t rt_chan_state(void) { return chan_state; }
 void rt_chan_close(Chan **a) {
   Chan *c = *a;
   pthread_mutex_lock(&c->lock);
-  c->closed = 1; pthread_cond_broadcast(&c->not_full); pthread_cond_broadcast(&c->not_empty);
+  c->closed = 1; line_wake_all(&c->not_full); line_wake_all(&c->not_empty);
   pthread_mutex_unlock(&c->lock);
 }
 
@@ -1775,41 +2495,40 @@ void rt_dump_int(int64_t v) { put((char *)&v, 8); }
 // ---- values from another program, which may be any bytes
 
 // `took_room` is how much memory lists may still take: a few bytes can stand for many large elements.
-static __thread const char *took; static __thread int64_t left, took_room; static __thread int took_ok, took_depth;
-void rt_take_from(Str *s, int64_t room) { took = s->p; left = s->n; took_room = room; took_ok = 1; took_depth = 0; }
+void rt_take_from(Str *s, int64_t room) { here()->took_from_ = s->p; here()->took_left_ = s->n; here()->took_room_ = room; here()->took_ok_ = 1; here()->took_depth_ = 0; }
 // Whether the bytes were a value, with nothing after it
-int64_t rt_take_ok(void) { return took_ok && !left; }
+int64_t rt_take_ok(void) { return here()->took_ok_ && !here()->took_left_; }
 void rt_take(void *d, int64_t n) {
-  if (!took_ok || n > left) { took_ok = 0; memset(d, 0, n); return; }
-  memcpy(d, took, n); took += n; left -= n;
+  if (!here()->took_ok_ || n > here()->took_left_) { here()->took_ok_ = 0; memset(d, 0, n); return; }
+  memcpy(d, here()->took_from_, n); here()->took_from_ += n; here()->took_left_ -= n;
 }
 int64_t rt_take_below(int64_t size, int64_t n) {
   uint64_t v = 0; rt_take(&v, size);
-  if (v >= (uint64_t)n) { took_ok = 0; return 0; }
+  if (v >= (uint64_t)n) { here()->took_ok_ = 0; return 0; }
   return v;
 }
 int64_t rt_take_char(void) {
   int64_t c = rt_take_below(4, 0x110000);
-  if (c >= 0xd800 && c < 0xe000) { took_ok = 0; return 0; }
+  if (c >= 0xd800 && c < 0xe000) { here()->took_ok_ = 0; return 0; }
   return c;
 }
 static int64_t take_len(void) {
   int64_t n; rt_take(&n, 8);
-  if (n < 0 || n > left) { took_ok = 0; return 0; }
+  if (n < 0 || n > here()->took_left_) { here()->took_ok_ = 0; return 0; }
   return n;
 }
 void rt_take_str(Str *o) { int64_t n = take_len(); Str r = new_str(n); rt_take(r.p, n); *o = r; }
 // An empty list with `n` elements of zeros to fill. `rt_take_up` ends it.
 void rt_take_list(List *l, int64_t size) {
   int64_t n = take_len();
-  if (++took_depth > 1000 || (size && n > took_room / size)) { took_ok = 0; n = 0; }
-  took_room -= n * size;
+  if (++here()->took_depth_ > 1000 || (size && n > here()->took_room_ / size)) { here()->took_ok_ = 0; n = 0; }
+  here()->took_room_ -= n * size;
   List r = {0};
   while (r.cap >> 1 < n) { r.n = r.cap >> 1; grow(&r, size); }
   if (n) memset(r.p, 0, n * size);
   r.n = n; *l = r;
 }
-void rt_take_up(void) { took_depth--; }
+void rt_take_up(void) { here()->took_depth_--; }
 void rt_ct_begin(void) { sn = 0; w32(0); }
 void rt_ct_end(void) { ct_send(); }
 int rt_comptime_serve(void (**fns)(void), int64_t n) {
@@ -2091,7 +2810,7 @@ static void test_one(Test *t, Result *r) {
   fflush(stdout); r->mid = lseek(1, 0, SEEK_CUR);
   if (failed && property) { verbose_args = 1; int m = nchoice; memcpy(choice, best, m * sizeof *best); nchoice = m; replay = 1; run_once(t); verbose_args = 0; }
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR);
-  if (failed) snprintf(r->why, sizeof r->why, "%.999s", failure);
+  if (failed) snprintf(r->why, sizeof r->why, "%.999s", why_failed);
   r->failed = failed; r->runs = i;
 }
 static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Atomic int64_t *next, int kind, const char *rules) {

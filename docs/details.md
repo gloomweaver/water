@@ -84,7 +84,7 @@ bundles and auto-threading, tasks with
 
 **Partial**
 
-- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
+- Tasks: a panic in a task stops the program. Nothing
   cancels a task, so a scope that is left while a task waits on an open channel never ends.
   C code reached through `cap Ffi.Unsafe` must be safe to call from several threads.
 - Macros that compute run as separate native processes with a time limit, in a sandbox of the operating system, and with only

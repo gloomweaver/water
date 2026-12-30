@@ -786,7 +786,7 @@ cap Scope:
 
 ```
 
-`Scope.default()` is the system's handler. It is only allowed as the value of a `with`:
+`Scope.default()` is the usual one. It is only allowed as the value of a `with`:
 
 ```water
 fn fetch_all(urls: [Str], out: Chan<Str>):
@@ -803,6 +803,11 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 * **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. A channel is the one exception (below).
 * **Capabilities:** The function literal written directly in `scope.spawn(...)` may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7), except the one in `scope.on_exit(...)`. The rules are below.
 * **Results:** `spawn` returns `()`. Results travel through channels.
+* **Threads:** Tasks are light, so a program can have many thousands. They share a few threads of the system, as many as there are cores. A task that waits for a channel, a connection or the clock makes room for others, and may go on in another thread. One that computes for long, or waits for a file or for C code, does not hold up the rest: another thread takes over.
+* **Stack:** A task has 1 MiB for its calls. One that goes deeper stops the program.
+* **`Scope.threads()`:** gives every task a thread of its own, with the stack that the system gives to threads. It stands in the same place as `Scope.default()`, and is for C libraries that insist on one thread, and for calls that go very deep.
+* **Your own scheduler:** `sched.scope(s, workers)` from `std.sched` runs the tasks in an order that you decide, see [library.md](library.md#schedulers-stdsched).
+* **Scopes in tasks:** `Scope.default()` inside a task uses the scheduler of that task.
 * **Other handlers:** `Scope` can be handled like any capability. A handler whose `spawn` calls `task()` runs the tasks one after the other, which makes tests repeatable.
 
 #### Capabilities in Tasks
@@ -908,7 +913,7 @@ A task that fails an assertion or panics stops the whole program.
 
 #### Backends
 
-* **Native:** Each task is an operating system thread. A channel is a ring buffer with a mutex and two condition variables, `not_full` and `not_empty`.
+* **Native:** A task is a stack of its own that the threads of the runtime switch to. A channel is a ring buffer with a lock and two lines of tasks, those that wait for room and those that wait for a value. The first one in a line goes first.
 
 ---
 

@@ -17,18 +17,25 @@
 typedef struct { char *p; int64_t n; char *own; } Str;
 // As in rt.c
 typedef struct { ssize_t (*read)(void *, char *, size_t); int (*write)(void *, const char *, size_t); void (*finish)(void *), (*stop)(void *), (*end)(void *); const char *(*peer)(void *); } Tls;
-int64_t rt_net_add(int fd, const Tls *how, void *tls);
+int64_t rt_net_add(int fd, const Tls *how, void *tls, void *desc);
+// While these wait, other tasks go on, and the task may be in another thread afterwards.
+void *rt_line_new(void);
+void rt_line_wait(void *line, pthread_mutex_t *lock, int64_t end);
+void rt_line_wake(void *line), rt_line_free(void *line);
 void rt_net_failed(int e, const char *msg);
 int64_t rt_clock_mono(void);
 enum { UNTRUSTED = -1 };  // in place of an error number
 
 static __thread char text[300];
-static int failed(int e, const char *before, const char *msg) { snprintf(text, sizeof text, "%s%s", before, msg); rt_net_failed(e, text); return -1; }
+static __attribute__((noinline)) int failed(int e, const char *before, const char *msg) { snprintf(text, sizeof text, "%s%s", before, msg); rt_net_failed(e, text); return -1; }
 
 #ifdef __linux__
 #include <dlfcn.h>
 #include <poll.h>
 int rt_net_dial(Str *host, int64_t port, int64_t ns);
+void *rt_net_desc(void); void rt_net_undesc(void *desc);
+int rt_net_wait(int fd, void *desc, int out, int64_t end);
+void *rt_gate_new(void); void rt_gate_enter(void *gate), rt_gate_leave(void *gate), rt_gate_free(void *gate);
 
 // Only what is needed of OpenSSL's headers, which most systems do not have. All of it is the same in versions 3 and 4.
 #define FUNCTIONS(F) \
@@ -72,7 +79,7 @@ enum { VERIFY_PEER = 1, WANT_READ = 2, WANT_WRITE = 3, BY_SYSTEM = 5, NO_MORE = 
 static void *settings, *pipe_; static const char *missing = "encrypted connections need OpenSSL 3 or 4 (libssl), which is not installed";
 
 // `ssl` may be used by one task at a time, so nobody waits for the other side while they hold `lock`. `writing` keeps texts apart.
-typedef struct { void *ssl; int fd, error, eof, broken; int64_t ns; _Atomic int stopped; pthread_mutex_t lock, writing; } Link;
+typedef struct { void *ssl; int fd, error, eof, broken; int64_t ns; _Atomic int stopped; pthread_mutex_t lock; void *writing, *desc; } Link;
 
 static int moved(void *bio, ssize_t n, int why) {
   Link *l = BIO_get_data(bio);
@@ -106,17 +113,7 @@ static void prepare(void) {
 }
 
 // Waits until the socket is ready. With an `end` of 0, forever.
-static int ready(Link *l, int why, int64_t end) {
-  struct pollfd p = {l->fd, why == WANT_READ ? POLLIN : POLLOUT, 0};
-  for (;;) {
-    int64_t left = (end - rt_clock_mono() + 999999) / 1000000;
-    int n = poll(&p, 1, !end ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
-    if (n > 0) return 1;
-    if (!n && left > 1000000000) continue;
-    if (!n) return failed(ETIMEDOUT, "", "timed out");
-    if (errno != EINTR) return failed(errno, "", strerror(errno));
-  }
-}
+static int ready(Link *l, int why, int64_t end) { return rt_net_wait(l->fd, l->desc, why == WANT_WRITE, end) ? 1 : failed(ETIMEDOUT, "", "timed out"); }
 enum { CONNECT, READ, WRITE };
 // One step of the protocol, again until it is done: how many bytes, 0 at the end of what the other side sends, or -1.
 static ssize_t step(Link *l, int what, void *p, size_t n, int64_t end) {
@@ -144,19 +141,19 @@ static int64_t until(Link *l) { return l->ns > 0 ? rt_clock_mono() + l->ns : 0; 
 static ssize_t tls_read(void *t, char *p, size_t n) { return step(t, READ, p, n, until(t)); }
 static int tls_write(void *t, const char *p, size_t n) {
   Link *l = t; ssize_t k = 0;
-  pthread_mutex_lock(&l->writing);
+  rt_gate_enter(l->writing);
   while (n > 0 && (k = step(l, WRITE, (void *)p, n, until(l))) > 0) { p += k; n -= k; }
-  pthread_mutex_unlock(&l->writing);
+  rt_gate_leave(l->writing);
   return k < 0 ? -1 : 0;
 }
 // Says that nothing more comes, so that the other side knows that nobody cut the text off.
 static void tls_finish(void *t) {
-  Link *l = t; pthread_mutex_lock(&l->writing); pthread_mutex_lock(&l->lock);
+  Link *l = t; rt_gate_enter(l->writing); pthread_mutex_lock(&l->lock);
   if (!l->broken) { SSL_shutdown(l->ssl); ERR_clear_error(); }
-  pthread_mutex_unlock(&l->lock); pthread_mutex_unlock(&l->writing);
+  pthread_mutex_unlock(&l->lock); rt_gate_leave(l->writing);
 }
 static void tls_stop(void *t) { ((Link *)t)->stopped = 1; }
-static void release(Link *l) { SSL_free(l->ssl); pthread_mutex_destroy(&l->lock); pthread_mutex_destroy(&l->writing); free(l); }
+static void release(Link *l) { SSL_free(l->ssl); pthread_mutex_destroy(&l->lock); rt_gate_free(l->writing); free(l); }
 static void tls_end(void *t) { tls_finish(t); release(t); }
 static const Tls how = {tls_read, tls_write, tls_finish, tls_stop, tls_end, 0};
 
@@ -167,7 +164,7 @@ int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) {
   if (fd < 0) return 0;
   Link *l = calloc(1, sizeof *l); char *name = strndup(host->p, host->n); void *bio = BIO_new(pipe_), *ssl = SSL_new(settings);
   if (!l || !name || !bio || !ssl) { fputs("out of memory\n", stderr); exit(1); }
-  pthread_mutex_init(&l->lock, 0); pthread_mutex_init(&l->writing, 0);
+  pthread_mutex_init(&l->lock, 0); l->writing = rt_gate_new(); l->desc = rt_net_desc();
   l->fd = fd; l->ssl = ssl; l->ns = ns;
   BIO_set_data(bio, l); BIO_set_init(bio, 1); SSL_set_bio(ssl, bio, bio);
   // Certificates have names without the dot that may end a full name.
@@ -175,8 +172,8 @@ int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) {
   int named = X509_VERIFY_PARAM_set1_ip_asc(SSL_get0_param(ssl), name);
   if (!named) named = SSL_set1_host(ssl, name) && SSL_ctrl(ssl, 55, 0, name);  // which name to check, and which to ask for
   free(name);
-  if (named ? step(l, CONNECT, 0, 0, end) > 0 : (failed(EINVAL, "", "a certificate cannot have this name"), 0)) return rt_net_add(fd, &how, l);
-  release(l); close(fd); return 0;
+  if (named ? step(l, CONNECT, 0, 0, end) > 0 : (failed(EINVAL, "", "a certificate cannot have this name"), 0)) return rt_net_add(fd, &how, l, l->desc);
+  void *d = l->desc; release(l); close(fd); rt_net_undesc(d); return 0;
 }
 #else
 #include <Network/Network.h>
@@ -215,7 +212,7 @@ static void prepare(void) {
 
 // The framework calls back on a queue of its own. A task waits for `news` until what it needs is there.
 typedef struct {
-  nw_connection_t line; dispatch_queue_t queue; pthread_mutex_t lock; pthread_cond_t news; int64_t ns;
+  nw_connection_t line; dispatch_queue_t queue; pthread_mutex_t lock; void *news; int64_t ns;
   _Atomic int uses; int open, gone, stopped, asked, ended;
   int error; char why[300], refused[300], peer[150], *name;
   // What came and nobody has read yet
@@ -227,7 +224,7 @@ static void leave(Link *l) {
   if (--l->uses) return;
   if (l->came) dispatch_release(l->came);
   if (l->roots) apple.CFRelease(l->roots);
-  apple.nw_release(l->line); dispatch_release(l->queue); pthread_mutex_destroy(&l->lock); pthread_cond_destroy(&l->news); free(l->name); free(l);
+  apple.nw_release(l->line); dispatch_release(l->queue); pthread_mutex_destroy(&l->lock); rt_line_free(l->news); free(l->name); free(l);
 }
 // The caller holds the lock. The first error is the one that counts.
 static void went_wrong(Link *l, nw_error_t e) {
@@ -246,10 +243,8 @@ static void went_wrong(Link *l, nw_error_t e) {
 }
 // Waits for the next call from the framework. The caller holds the lock. 0 when the time is up.
 static int wait_until(Link *l, int64_t end) {
-  if (!end) { pthread_cond_wait(&l->news, &l->lock); return 1; }
-  int64_t left = end - rt_clock_mono(); if (left <= 0) return 0;
-  struct timespec t = {left / 1000000000, left % 1000000000};
-  pthread_cond_timedwait_relative_np(&l->news, &l->lock, &t); return 1;
+  if (end && rt_clock_mono() >= end) return 0;
+  rt_line_wait(l->news, &l->lock, end); return 1;
 }
 static int64_t until(Link *l) { return l->ns > 0 ? rt_clock_mono() + l->ns : 0; }
 static int say(Link *l) { snprintf(text, sizeof text, "%s", l->why); rt_net_failed(l->error, text); return -1; }
@@ -263,7 +258,7 @@ static void ask(Link *l) {
     if (data) { dispatch_retain(data); l->came = data; }
     if (complete && !e) l->ended = 1;
     went_wrong(l, e);
-    pthread_cond_broadcast(&l->news); pthread_mutex_unlock(&l->lock);
+    rt_line_wake(l->news); pthread_mutex_unlock(&l->lock);
     leave(l);
   });
 }
@@ -296,7 +291,7 @@ static int tls_write(void *t, const char *p, size_t n) {
     pthread_mutex_lock(&l->lock); keep(l);
     apple.nw_connection_send(l->line, data, ordinary, true, ^(nw_error_t e) {
       pthread_mutex_lock(&l->lock); went_wrong(l, e); if (!--*done) free((void *)done);
-      pthread_cond_broadcast(&l->news); pthread_mutex_unlock(&l->lock); leave(l);
+      rt_line_wake(l->news); pthread_mutex_unlock(&l->lock); leave(l);
     });
     dispatch_release(data);
     while (*done == 2 && !r) {
@@ -312,7 +307,7 @@ static int tls_write(void *t, const char *p, size_t n) {
   return r;
 }
 static void tls_finish(void *t) { apple.nw_connection_send(((Link *)t)->line, 0, last, true, ^(nw_error_t e) { (void)e; }); }
-static void tls_stop(void *t) { Link *l = t; pthread_mutex_lock(&l->lock); l->stopped = 1; pthread_cond_broadcast(&l->news); pthread_mutex_unlock(&l->lock); }
+static void tls_stop(void *t) { Link *l = t; pthread_mutex_lock(&l->lock); l->stopped = 1; rt_line_wake(l->news); pthread_mutex_unlock(&l->lock); }
 static void tls_end(void *t) {
   Link *l = t; apple.nw_connection_cancel(l->line);
   // The program may end next, and what it wrote has to leave before.
@@ -365,7 +360,7 @@ int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) {
   int fd = open("/dev/null", O_RDWR | O_CLOEXEC); if (fd < 0) { rt_net_failed(errno, 0); return 0; }  // its place among the open connections
   Link *l = calloc(1, sizeof *l); char number[8]; snprintf(number, sizeof number, "%d", (int)port);
   if (!l || !(l->name = strndup(host->p, host->n))) { fputs("out of memory\n", stderr); exit(1); }
-  pthread_mutex_init(&l->lock, 0); pthread_cond_init(&l->news, 0); l->ns = ns; l->uses = 1; l->roots = own_roots();
+  pthread_mutex_init(&l->lock, 0); l->news = rt_line_new(); l->ns = ns; l->uses = 1; l->roots = own_roots();
   l->queue = dispatch_queue_create("water", DISPATCH_QUEUE_SERIAL);
   nw_endpoint_t to = apple.nw_endpoint_create_host(l->name, number);
   // Certificates have names without the dot that may end a full name.
@@ -385,7 +380,7 @@ int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) {
     if (state == nw_connection_state_ready) l->open = 1;
     if (e) went_wrong(l, e);
     if (state == nw_connection_state_cancelled) l->gone = 1;
-    pthread_cond_broadcast(&l->news); pthread_mutex_unlock(&l->lock);
+    rt_line_wake(l->news); pthread_mutex_unlock(&l->lock);
     if (state == nw_connection_state_cancelled) leave(l);
   });
   int64_t end = until(l);
@@ -393,6 +388,6 @@ int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) {
   while (!l->open && !r) { if (l->error) r = say(l); else if (!wait_until(l, end)) r = failed(ETIMEDOUT, "", "timed out"); }
   pthread_mutex_unlock(&l->lock);
   if (r) { apple.nw_connection_cancel(l->line); leave(l); close(fd); return 0; }
-  find_peer(l); return rt_net_add(fd, &how, l);
+  find_peer(l); return rt_net_add(fd, &how, l, 0);
 }
 #endif

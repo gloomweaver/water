@@ -122,6 +122,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.csv` | `parse(text)` gives a list of rows, `write(rows)` a text. `Reader` reads a large file row by row |
 | `std.crypto` | hashes, HMAC, random bytes, passwords and signed values, [see below](#keys-and-passwords-stdcrypto) |
 | `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords, which `std.crypto` is for |
+| `std.sched` | `scope(s, workers)` runs tasks in an order that your own code decides, see [below](#schedulers-stdsched) |
 | `std.mem` | `Pool<T>`, for values that refer to each other by keys |
 | `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv`, `FakeStdio` and `FakeLog`, for tests |
 
@@ -571,3 +572,41 @@ fn pack_file(from: Str, to: Str, fs: cap Fs) -> () | FsError | IoError:
 Without `finish!` the end is missing. `flush!` sends what is there so far, so that the other side can unpack it at once. For reading, `z.read!(most, from)` gives the
 next bytes and an empty text at the end. `gzip.source(gzip.Reader(), packed)` is an `io.Source` for everything that reads from one, such as `io.Reader` for the
 lines of a packed log. What it gives before an error comes from data whose checksum was not compared yet.
+
+## Schedulers: `std.sched`
+
+`Scope.default()` decides by itself which task runs next. `sched.scope(s, workers)` asks `s` instead, which is anything that implements `sched.Scheduler`:
+
+```water
+import std.sched
+
+# The task that has been ready for the longest time runs next.
+struct RoundRobin:
+  private waiting: Chan<sched.Task>
+
+  fn new() -> RoundRobin:
+    RoundRobin(waiting: Chan.new<sched.Task>(10_000))
+impl sched.Scheduler for RoundRobin:
+  fn ready(self, task: sched.Task):
+    let _ = self.waiting.send(task)
+  fn next(self, worker: Int) -> sched.Task?:
+    match self.waiting.try_recv():
+      t: sched.Task -> t
+      _ -> None
+
+fn main(io: cap Stdio):
+  with scope: Scope = sched.scope(RoundRobin.new(), 1)
+  for name in ["a", "b", "c"]:
+    scope.spawn(fn():
+      io.print(name)
+    )
+```
+
+* **`ready(task)`:** the task can go on. This is called when it starts, and each time when what it waited for is there.
+* **`next(worker)`:** what the worker with this number runs now, or `None`. After `None` it is asked again when there is something new. The task runs until it
+  waits, so nothing takes a worker away from a task that computes.
+* **Workers:** each has a thread of its own. With one worker, only one task runs at a time, and the order is the one that `next` gives. With several,
+  both functions are called at the same time from different threads. Channels and `AtomicInt` are made for that.
+* **`sched.Task`** has a number, `id`, and is good for one run. A scheduler that gives a task twice, or one that is not ready, stops the program. A task that it
+  never gives never ends, and neither does the block of the scope.
+* **Blocking:** a task that waits for a file or for C code holds its worker. With `Scope.default()` another thread takes over.

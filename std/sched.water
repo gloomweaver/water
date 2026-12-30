@@ -1,0 +1,47 @@
+# Schedulers of your own: which task runs next, and on how many threads
+#
+#   with scope: Scope = sched.scope(RoundRobin.new(), 1)
+#   scope.spawn(fn(): ...)
+#
+# `Scope.default()` inside a task gives a scope with the scheduler of that task.
+
+# Says which of the tasks that could go on does so next. A task becomes ready when it starts, and each time when what it waited for is there. It runs until
+# it waits again.
+#
+# With several workers, more than one of them may call these at the same time.
+cap Scheduler:
+  # `task` can go on. `next` has to give it once, now or later. A task that it never gives never ends, and neither does the block of its scope.
+  fn ready(task: Task)
+  # What the worker with this number, from 0 on, runs now. After `None` it is asked again when another task is ready or a task of another worker stopped.
+  fn next(worker: Int) -> Task?
+
+# Stands for a task that is ready. It is good for one run, and a scheduler that gives it twice stops the program.
+struct Task:
+  # No other task of the program has the same number at the same time.
+  id: Int
+
+# What `scope` does first: starts the workers.
+fn begin(workers: Int, s: cap Scheduler, threads: cap Scope) -> Int:
+  let pool = __pool_new<Int>(workers)
+  for i in 0..workers:
+    threads.spawn(fn():
+      __pool_enter<()>(pool)
+      work(pool, i)
+      __pool_leave<()>(pool)
+    )
+  pool
+
+fn work(pool: Int, worker: Int, s: cap Scheduler):
+  while true:
+    var id = __pool_take<Int>(pool)
+    while id >= 0:
+      s.ready(Task(id: id))
+      __pool_tell<()>(pool)
+      id = __pool_take<Int>(pool)
+    let told = __pool_told<Int>(pool)
+    match s.next(worker):
+      t: Task:
+        __pool_run<()>(pool, t.id)
+        __pool_tell<()>(pool)
+      None:
+        return if __pool_wait<Int>(pool, told) == 0

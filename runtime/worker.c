@@ -173,7 +173,7 @@ static void run_code(int out, Str *values, int64_t max, int64_t fuel) {
   sn = 0; sc = 0; sb = 0; rt_fuel = fuel; memory_left = max;
   jmp_buf failed; catcher = &failed;
   if (!setjmp(failed)) kept[current_code].run();
-  finish(CRASHED, failure, strlen(failure));
+  finish(CRASHED, why_failed, strlen(why_failed));
 }
 void rt_worker_run(Str *values, int64_t max, int64_t fuel, int64_t timeout) {
   if (current_code < 0) return;

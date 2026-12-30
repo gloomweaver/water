@@ -11,6 +11,10 @@ fixes things.
 
 **New:**
 
+* Tasks are light. `Scope.default()` runs them on as many threads as there are cores, so starting one and switching between them takes well under a microsecond. Before,
+  every task was a thread of the system. Programs stay as they are, with two differences: a task has 1 MiB of stack, and it may go on in another thread after it
+  waited. `Scope.threads()` still gives each task a thread.
+* `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
 * `scope.on_exit(cleanup)` runs a function when the block of the scope ends, also after `return` and `?`: after all tasks, and the last one that was
   registered first. It gives a `Cleanup`, whose `cancel()` takes the function out again. A struct with a `Cleanup` cannot be used any more after
   a `sink` parameter took it, so nothing is closed twice.
@@ -39,6 +43,7 @@ fixes things.
 
 **Fixed:**
 
+* Writing to a pipe that nobody reads any more, such as `/dev/stdout` or a named pipe, is an error that the program can handle. It ended the program.
 * Several compilers that started at once with an empty cache could stop with "File exists". `path.make_dirs` accepts a folder that another program just made.
 * `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
 

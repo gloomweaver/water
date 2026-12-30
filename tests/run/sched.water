@@ -1,0 +1,110 @@
+# Schedulers that a program brings itself
+import std.sched
+import std.test
+
+# The one that is ready first runs first.
+struct RoundRobin:
+  private waiting: Chan<sched.Task>
+
+  fn new() -> RoundRobin:
+    RoundRobin(waiting: Chan.new<sched.Task>(1000))
+impl sched.Scheduler for RoundRobin:
+  fn ready(self, task: sched.Task):
+    let _ = self.waiting.send(task)
+  fn next(self, worker: Int) -> sched.Task?:
+    match self.waiting.try_recv():
+      t: sched.Task -> t
+      _ -> None
+
+# The one that is ready last runs first.
+struct Newest:
+  private waiting: test.Shared<[sched.Task]>
+
+  fn new() -> Newest:
+    let none: [sched.Task] = []
+    Newest(waiting: test.shared(none))
+impl sched.Scheduler for Newest:
+  fn ready(self, task: sched.Task):
+    var all = self.waiting.take()
+    all.push!(task)
+    self.waiting.put(all)
+  fn next(self, worker: Int) -> sched.Task?:
+    var all = self.waiting.take()
+    let t = all.pop!()
+    self.waiting.put(all)
+    t
+
+fn talk(name: Str, out: Chan<Str>):
+  for i in 0..3:
+    let _ = out.send("{name}{i}")
+
+fn total(workers: Int) -> Int:
+  let sums = Chan.new<Int>(4)
+  let all = AtomicInt.new(0)
+  if true:
+    with scope: Scope = sched.scope(RoundRobin.new(), workers)
+    for i in 0..100:
+      scope.spawn(fn():
+        # These tasks belong to the same scheduler.
+        with inner: Scope = Scope.default()
+        inner.spawn(fn():
+          let _ = sums.send(i)
+        )
+        inner.spawn(fn():
+          match sums.recv():
+            n: Int:
+              all.add(n)
+              ()
+            ClosedErr -> ()
+        )
+      )
+  all.load()
+
+fn main(io: cap Stdio, clock: cap Clock):
+  let out = Chan.new<Str>(100)
+  if true:
+    with scope: Scope = sched.scope(RoundRobin.new(), 1)
+    for name in ["a", "b", "c"]:
+      scope.spawn(fn():
+        talk(name, out)
+      )
+  out.close()
+  var said: [Str] = []
+  while true:
+    match out.recv():
+      s: Str -> said.push!(s)
+      ClosedErr:
+        break
+  io.print(said.join(" "))
+  for workers in [1, 2, 7]:
+    io.print("{workers}: {total(workers)}")
+  # A long list, so that the order shows.
+  let order = Chan.new<Int>(20)
+  if true:
+    with scope: Scope = sched.scope(Newest.new(), 1)
+    scope.spawn(fn():
+      with inner: Scope = Scope.default()
+      for i in 0..10:
+        inner.spawn(fn():
+          let _ = order.send(i)
+        )
+    )
+  order.close()
+  var seen: [Int] = []
+  while true:
+    match order.recv():
+      n: Int -> seen.push!(n)
+      ClosedErr:
+        break
+  io.print(str(seen))
+  # Threads of the system, also from inside
+  let sum = AtomicInt.new(0)
+  if true:
+    with scope: Scope = Scope.threads()
+    for i in 0..5:
+      scope.spawn(fn():
+        clock.sleep(1000)
+        sum.add(i)
+        ()
+      )
+  io.print(str(sum.load()))

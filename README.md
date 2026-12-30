@@ -248,7 +248,7 @@ quick: hello world takes 13 ms and makes a program of 157 KiB, and the compiler,
 * **Tested:** Linux on arm64 and x86-64, and macOS on arm64. Every change builds the compiler and runs all tests on the three.
 * **Works:** the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1,
   HTTPS for clients, and command lines.
-* **Limits:** There is no TLS for servers, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread.
+* **Limits:** There is no TLS for servers, no HTTP/2 and no package manager, and the syntax can change.
 * **Be careful:** building a program runs its macros. They run in a sandbox, but that is new. Do not build code you do not trust. See [SECURITY.md](SECURITY.md).
 
 ## More
