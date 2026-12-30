@@ -840,9 +840,10 @@ int64_t rt_child_stop(int64_t id) {
   Child *c = *p; if (c) *p = c->next;
   pthread_mutex_unlock(&child_lock);
   if (!c) return 0;
-  close(c->in); close(c->out);
-  int st; pid_t pid = c->pid; free(c);
+  int st; pid_t pid = c->pid;
+  // The pipes are closed last: many programs end by themselves when their input does, and the code would be a matter of luck.
   if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGKILL); while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
+  close(c->in); close(c->out); free(c);
   return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 uint64_t rt_random(void) {
