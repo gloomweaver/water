@@ -16,7 +16,7 @@ TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
 
 
 def sh(*args, **how):
-    return subprocess.run([str(a) for a in args], capture_output=True, text=True, **how)
+    return subprocess.run([str(a) for a in args], **{"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True, **how})
 
 
 def must(*args, **how):
@@ -65,9 +65,24 @@ def wasm(source, runtime, *opt):
 
 # ---- what the programs print, from the native ones
 
-def native(name):
+def native(name, *options):
     (OUT / "bin").mkdir(parents=True, exist_ok=True)
-    must(WATER, "build", "--release", PROGRAMS / f"{name}.water", "-o", OUT / "bin" / name)
+    must(WATER, "build", "--release", *options, PROGRAMS / f"{name}.water", "-o", OUT / "bin" / name)
+
+
+# Three programs that want a key, although they may only read notes. The compiler stops the first, the library the second, and
+# the system the third, whose C code asks neither of them
+def guards():
+    must(CLANG, "-c", PROGRAMS / "words.c", "-o", OUT / "words.o")
+    (OUT / "libwords.a").unlink(missing_ok=True)
+    must("ar", "rcs", OUT / "libwords.a", OUT / "words.o")
+    os.environ["LIBRARY_PATH"] = str(OUT)
+    native("guard_b")
+    native("guard_c", "-lwords")
+    files = {"notes/today.txt": "still waters run deep\n", "keys/ssh.txt": "secret\n"}
+    said = {"b": run("guard_b", "keys/ssh.txt", files=files), "c": run("guard_c", files=files)}
+    assert "FsError.Denied" in said["b"] and re.search("the key: (Permission denied|Operation not permitted)", said["c"]), said
+    return {"a": compiler("check", "guard_a", "guard"), **said}
 
 
 def run(name, *args, files={}):
@@ -75,9 +90,10 @@ def run(name, *args, files={}):
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
     for path, text in files.items():
+        (d / path).parent.mkdir(exist_ok=True)
         (d / path).write_text(text)
-    r = sh(OUT / "bin" / name, *args, cwd=d)
-    return (r.stdout + r.stderr).rstrip("\n").replace(f"{PROGRAMS}/", "")
+    r = sh(OUT / "bin" / name, *args, cwd=d, stderr=subprocess.STDOUT)  # in the order in which it was printed
+    return r.stdout.rstrip("\n").replace(f"{PROGRAMS}/", "")
 
 
 def record():
@@ -102,8 +118,14 @@ def record():
             "empty": run("errs", files={"name.txt": "\n"}),
         },
         "save": run("cap"),
+        "guards": guards(),
+        "glsl": lines_of(run("waves")),
         "captest": compiler("test", "cap"),
     }
+
+
+def lines_of(shader):  # the same text, with a line for each statement
+    return re.sub(r"(?<=;) (?=\w)|(?<={) ", "\n  ", shader).replace("; }", ";\n}").replace("}\n", "}\n\n")
 
 
 # ---- what the compiler says
@@ -128,7 +150,6 @@ def formatted():
 def messages():
     return {
         "menu_b": compiler("check", "menu_b", "menu"),
-        "menu_h": compiler("check", "menu_h", "menu"),
         "duck_bad": compiler("check", "duck_bad", "duck"),
         "arena_bad": compiler("check", "arena_bad", "words"),
         "tool0": compiler("run", "hello"),
@@ -141,9 +162,11 @@ def messages():
 
 # ---- the page
 
-def region(name, part):  # the lines between `# @part` and `# @end`
-    text = (PROGRAMS / f"{name}.water").read_text()
-    return textwrap.dedent(re.search(rf"^ *# @{part}\n(.*?)^ *# @end", text, re.S | re.M)[1]).rstrip("\n")
+def region(name, part):  # the lines between `# @part` and `# @end`, or a shader
+    text = (PROGRAMS / (name if "." in name else f"{name}.water")).read_text()
+    if shader := re.search(rf"^@shader\nfn {part}\(.*?(?=\n\n)", text, re.S | re.M):
+        return shader[0]
+    return textwrap.dedent(re.search(rf"^ *(?:#|//) @{part}\n(.*?)^ *(?:#|//) @end", text, re.S | re.M)[1]).rstrip("\n")
 
 
 def code(m):  # %%code:program:part:id=..|mark=..|note=..%%
@@ -226,13 +249,13 @@ OUT.mkdir(parents=True, exist_ok=True)
 PROGRAMS = OUT / "programs"  # with the library for HTML from the examples next to them
 shutil.copytree(HERE / "programs", PROGRAMS, dirs_exist_ok=True)
 shutil.copy(ROOT / "examples/html.water", PROGRAMS)
-for name in ["liquid", "pixels", "duck"]:
+for name in ["liquid", "pixels", "duck", "maths", "shader", "shapes"]:
     shutil.copy(HERE / f"page/{name}.water", PROGRAMS)
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
     asyncify = ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]
     jobs["art"] = pool.submit(wasm, HERE / "page/art.water", HERE / "page/art.c", *asyncify)
-    list(pool.map(native, [*LIVE, "tasks"]))
+    list(pool.map(native, [*LIVE, "tasks", "waves"]))
     text = page(record(), messages(), {n: j.result() for n, j in jobs.items()})
 PUBLIC = HERE / "public"
 shutil.rmtree(PUBLIC, ignore_errors=True)

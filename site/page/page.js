@@ -417,23 +417,30 @@ const BENCH = [
   );
   show();
   film($("#duck canvas"), "duck", () => [], 2400);
+  let shown = 0;
+  const tube = film($("#tube canvas"), "tubes", () => [4, tube.w - 4, tube.h / 2, tube.h * 0.34, calm.matches ? tube.w - 4 : Math.min(tube.w - 4, (now() - shown) * 900), 190, 0], 2400);
   const TRY = [
       "a drinks menu as HTML. <b>click a glass to add or remove it.</b>",
       "",
-      "",
       "a picture in the source, and the duck that this page draws from it.",
       "",
+      "the waves in this water, and what the macro made of them.",
     ],
-    WRONG = [, "menu_b", "menu_h", , "duck_bad"];
+    WRONG = [, "menu_b", , "duck_bad"],
+    SAY = [
+      "<code>html!:</code> is an ordinary Water macro. it checks the tags while your program compiles, and escapes what you put in.",
+      "<code>pixels!:</code> reads a picture while your program compiles. the letters and bits in this page's pictures are made with it, too.",
+      "<code>@shader</code> reads a Water function while your program compiles, and writes it again for the GPU. it is how this page draws its water.",
+    ];
+  $("#glsl").textContent = REC.glsl;
   on.macro = (i) => {
     const e = $("#menuerr"),
       t = $("#macros .try");
     $("#macros .two").hidden = i != 0;
-    $("#duck").hidden = i != 3;
-    $("#macrosay").innerHTML =
-      i < 3
-        ? "<code>html!:</code> is an ordinary Water macro. it checks the tags while your program compiles, and escapes what you put in."
-        : "<code>pixels!:</code> reads a picture while your program compiles. the letters and bits in this page's pictures are made with it, too.";
+    $("#duck").hidden = i != 2;
+    $("#tube").hidden = i != 4;
+    shown = now();
+    $("#macrosay").innerHTML = SAY[i >> 1];
     t.innerHTML = TRY[i];
     t.hidden = !TRY[i];
     e.hidden = !WRONG[i];
@@ -442,9 +449,11 @@ const BENCH = [
 }
 function errhtml(s) {
   return esc(s)
-    .replace(/(error|warning)\[\w+\]/g, "<b>$&</b>")
+    .replace(/(error|warning)\[\w+\]|FsError\.Denied|Permission denied|Operation not permitted/g, "<b>$&</b>")
     .replace(/\^/g, "<b>^</b>");
 }
+
+for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.said]);
 
 // Errors
 {
