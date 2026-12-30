@@ -273,7 +273,7 @@ def write(folder, home, version, end=""):  # `end` is what addresses end with wh
     page("Docs", f"""<nav><a href="{home}">Water</a></nav>
 <h1>Water, the plain version</h1>
 <p>A small language that compiles to native programs. No garbage collector, no borrow checker, and no lifetimes to write down. It is an experiment, and nobody has audited it.</p>
-<p>These pages describe Water {version}.</p>
+<p>These pages describe Water {version}. To see what the compiler says about your own code, <a href="{home}try{end}">write some in the browser</a>.</p>
 <main><ul>
 {lines}
 </ul></main>""", "The docs of the Water programming language", "index")

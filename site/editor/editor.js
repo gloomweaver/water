@@ -1,0 +1,251 @@
+const $ = (q) => document.querySelector(q);
+const input = $("#input"), scroll = $("#scroll"), state = $("#state"), list = $("#list"), tabs = [...document.querySelectorAll("[role=tab]")];
+const LIMIT = 10000; // ms that the compiler gets for one text
+let at = 0, mine = EXAMPLES.map((e) => e.code); // what stands in each tab
+
+// ---- the text
+
+let problems = [];
+function draw() {
+  $("#text").innerHTML = water(input.value)[0] + "\n";
+  marks();
+}
+// How much of the line belongs to the thing at a place, as in compiler/lsp.water
+function length(line, from) {
+  if (line[from] !== '"') return Math.max(line.slice(from).findIndex((c) => !/[A-Za-z0-9_]/.test(c)), line.slice(from).every((c) => /\w/.test(c)) ? line.length - from : 0, 1);
+  const end = line.indexOf('"', from + 1);
+  return (end < 0 ? line.length : end + 1) - from;
+}
+function marks() {
+  const lines = input.value.split("\n"), bad = new Map();
+  for (const p of problems) if (!bad.has(p.line) || !p.warning) bad.set(p.line, p);
+  $("#marks").innerHTML = lines.map((text, i) => {
+    const p = bad.get(i + 1);
+    if (!p) return esc(text);
+    const line = [...text], from = Math.min(p.col - 1, line.length), n = length(line, from); // columns count characters
+    return esc(line.slice(0, from).join("")) + `<u${p.warning ? ' class="w"' : ""}>${esc(line.slice(from, from + n).join("")) || " "}</u>` + esc(line.slice(from + n).join(""));
+  }).join("\n") + "\n";
+  $("#rows").innerHTML = lines.map((_, i) => (bad.has(i + 1) && !bad.get(i + 1).warning ? `<b>${i + 1}</b>` : i + 1)).join("\n") + "\n";
+}
+
+// ---- what the compiler says
+
+const START = /^main\.water:(\d+):(\d+): (error|warning)\[(\w+)\]: /;
+function read(out) {
+  const found = [];
+  for (const line of out.replace(/\n$/, "").split("\n")) {
+    const m = START.exec(line);
+    if (m) found.push({ line: +m[1], col: +m[2], warning: m[3] === "warning", code: m[4], head: m[0], text: line.slice(m[0].length), rest: [] });
+    else if (found.length) found.at(-1).rest.push(line);
+  }
+  return found;
+}
+// What a page cannot check: macros and `#import` start programs, and there is no other file. Errors about names and types may only
+// follow from that, so they are left out. Those about how the text is written stay.
+function split(found) {
+  const outside = found.filter((p) => / a program in WebAssembly cannot start others$/.test(p.text) || /^cannot read module `/.test(p.text));
+  if (!outside.length) return { shown: found, notes: [] };
+  const notes = outside.map((p) => {
+    const macro = /macro `([^`]+)` is defined here/.exec(p.rest.join("\n")), module = /^cannot read module `([^`]+)`/.exec(p.text);
+    const what = module ? `\`${module[1]}\` is another file, and there is only this one here`
+      : macro ? `\`${macro[1]}\` is a macro. it runs as a program of its own, which a page cannot start`
+      : `this needs a program on your machine, which a page cannot start`;
+    return { ...p, warning: true, note: what };
+  });
+  return { shown: found.filter((p) => /^[RG]/.test(p.code)), notes };
+}
+function show(found) {
+  const { shown, notes } = split(found);
+  problems = [...shown, ...notes];
+  marks();
+  list.replaceChildren(...problems.map((p) => {
+    const e = document.createElement("button");
+    if (p.warning) e.className = "w";
+    const head = document.createElement("b");
+    head.textContent = p.note ? `line ${p.line}: ` : p.head;
+    e.append(head, p.note ?? p.text);
+    for (const line of p.note ? [] : p.rest) {
+      const s = document.createElement("span");
+      s.textContent = line || " ";
+      e.append(s);
+    }
+    e.addEventListener("click", () => go(p));
+    return e;
+  }));
+  list.scrollTop = 0;
+  return { errors: shown.filter((p) => !p.warning).length, warnings: shown.filter((p) => p.warning).length, notes: notes.length };
+}
+function go(p) {
+  const lines = input.value.split("\n");
+  const pos = lines.slice(0, p.line - 1).reduce((n, l) => n + l.length + 1, 0) + [...(lines[p.line - 1] ?? "")].slice(0, p.col - 1).join("").length;
+  input.focus({ preventScroll: true });
+  input.setSelectionRange(pos, pos);
+  see();
+}
+// Scrolls to the cursor. Only some browsers do that for a field inside of something that scrolls.
+function see() {
+  const before = input.value.slice(0, input.selectionEnd), row = before.split("\n").length - 1, col = [...before.slice(before.lastIndexOf("\n") + 1)].length;
+  const css = getComputedStyle(input), high = parseFloat(css.lineHeight), top = parseFloat(css.paddingTop) + row * high;
+  const  wide = measure(), left = col * wide, room = scroll.clientWidth - $("#rows").offsetWidth;
+  if (top < scroll.scrollTop + high) scroll.scrollTop = top - high;
+  else if (top + 2 * high > scroll.scrollTop + scroll.clientHeight) scroll.scrollTop = top + 2 * high - scroll.clientHeight;
+  if (left < scroll.scrollLeft + 2 * wide) scroll.scrollLeft = left - 4 * wide;
+  else if (left + 3 * wide > scroll.scrollLeft + room) scroll.scrollLeft = left + 3 * wide - room;
+}
+let wide = 0, size = "";
+function measure() {
+  const now = getComputedStyle(input).fontSize;
+  if (now !== size || !wide) {
+    const s = document.createElement("span");
+    s.textContent = "0".repeat(100);
+    $("#text").append(s);
+    wide = s.getBoundingClientRect().width / 100;
+    s.remove();
+    size = now;
+  }
+  return wide;
+}
+const count = (n, what) => `<b>${n}</b> ${what}${n === 1 ? "" : "s"}`;
+function say(n, how) {
+  const all = [n.errors && count(n.errors, "error"), n.warnings && count(n.warnings, "warning")].filter(Boolean).join(", ");
+  if (n.notes) state.innerHTML = `${all ? all + ". " : ""}not checked further, because of:`;
+  else state.innerHTML = `${all || "<b>no errors</b>"}${how}`;
+}
+
+// ---- the compiler
+
+let worker, ready = false, broken = false, busy = 0, next = null, last = 0, timer, begun;
+function start() {
+  if (worker || broken) return;
+  worker = new Worker(URL.createObjectURL(new Blob([$("#worker").textContent], { type: "text/javascript" })));
+  worker.onmessage = ({ data }) => {
+    if (data.failed) return fail(data.failed);
+    if (data.ready) {
+      ready = true;
+      return send();
+    }
+    clearTimeout(timer);
+    busy = 0;
+    if (next !== null) return send(); // the text has changed since
+    if (data.stopped) {
+      problems = [];
+      marks();
+      list.replaceChildren();
+      state.textContent = "the compiler gave up on this text, perhaps because it goes too deep.";
+    } else say(show(read(data.out)), `, checked in ${Math.max(1, Math.round(performance.now() - begun))} ms`);
+  };
+  worker.onerror = (e) => fail(e.message);
+  worker.postMessage({ from: new URL(COMPILER, location.href).href });
+}
+function fail(why) {
+  console.warn("The compiler did not load:", why);
+  worker?.terminate();
+  worker = null;
+  broken = true;
+  unchecked();
+}
+function unchecked() {
+  const same = input.value === EXAMPLES[at].code;
+  say(show(same ? read(EXAMPLES[at].out) : []), "");
+  if (!same) state.textContent = "the compiler did not load, so this is not checked.";
+  else state.innerHTML += ", recorded. the compiler did not load";
+}
+function check() {
+  next = input.value;
+  if (broken) return unchecked();
+  start();
+  if (ready && !busy) send();
+  else if (!ready) state.textContent = "the compiler is loading ...";
+}
+function send() {
+  if (next === null) next = input.value;
+  busy = ++last;
+  begun = performance.now();
+  worker.postMessage({ id: busy, text: next });
+  next = null;
+  timer = setTimeout(() => {
+    worker.terminate();
+    worker = null;
+    ready = false;
+    busy = 0;
+    problems = [];
+    marks();
+    list.replaceChildren();
+    state.textContent = "the compiler took too long for this text. it starts again with your next change.";
+  }, LIMIT);
+}
+
+// ---- tabs and keys
+
+function open(i) {
+  at = i;
+  tabs.forEach((t, k) => {
+    t.setAttribute("aria-selected", k === i);
+    t.tabIndex = k === i ? 0 : -1;
+  });
+  $("#hint").textContent = EXAMPLES[i].hint;
+  input.value = mine[i];
+  input.setSelectionRange(0, 0);
+  scroll.scrollTo(0, 0);
+  draw();
+  if (worker || broken) check();
+  else {
+    // Until the compiler is there: what it said about this text when the page was made
+    say(show(read(EXAMPLES[i].out)), ", recorded. touch the code to load the compiler");
+  }
+}
+tabs.forEach((t, i) => {
+  t.addEventListener("click", () => open(i));
+  t.addEventListener("keydown", (e) => {
+    const to = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: tabs.length - 1 }[e.key];
+    if (to === undefined) return;
+    e.preventDefault();
+    const k = (to + tabs.length) % tabs.length;
+    tabs[k].focus();
+    open(k);
+  });
+});
+$("#again").addEventListener("click", () => {
+  mine[at] = EXAMPLES[at].code;
+  open(at);
+});
+const changed = () => {
+  mine[at] = input.value;
+  // The old marks would stand at wrong places in lines that moved
+  problems = problems.filter((p) => input.value.split("\n")[p.line - 1] !== undefined);
+  draw();
+  see();
+  check();
+};
+input.addEventListener("input", changed);
+let leave = false; // whether Tab goes on to the next thing, as it does everywhere else
+input.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") return void (leave = true);
+  if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;
+  const [a, b, v] = [input.selectionStart, input.selectionEnd, input.value], line = v.slice(v.lastIndexOf("\n", a - 1) + 1, a);
+  if (e.key === "Tab" && !leave) {
+    e.preventDefault();
+    if (e.shiftKey) {
+      const from = a - line.length, n = Math.min(2, v.slice(from).match(/^ */)[0].length);
+      if (!n) return;
+      input.setSelectionRange(from, from + n);
+      type("");
+      input.setSelectionRange(Math.max(from, a - n), Math.max(from, b - n));
+    } else type("  ".slice(line.length % 2));
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    type("\n" + line.match(/^ */)[0] + (/:\s*$/.test(line) ? "  " : ""));
+  }
+  if (e.key !== "Shift") leave = false;
+});
+// As if it had been typed, so that undo knows about it
+function type(s) {
+  if (document.execCommand(s ? "insertText" : "delete", false, s)) return;
+  input.setRangeText(s, input.selectionStart, input.selectionEnd, "end");
+  changed();
+}
+document.addEventListener("selectionchange", () => document.activeElement === input && see());
+input.addEventListener("blur", () => (leave = false));
+// Whoever reaches for the code gets the compiler
+for (const what of ["pointerenter", "touchstart", "focusin"]) $("#editor").addEventListener(what, start, { once: true, passive: true });
+open(0);

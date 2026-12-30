@@ -68,9 +68,10 @@ static void *malloc(size_t n) {
 }
 static void free(void *p) { if (!p) return; Block *b = (Block *)p - 1; b->next = unused[b->kind]; unused[b->kind] = b; }
 static void *calloc(size_t n, size_t size) { void *p = malloc(n * size); if (p) memset(p, 0, n * size); return p; }
+#define SIZE_OF(p) kind_size((int)((Block *)(p) - 1)->kind)
 static void *realloc(void *p, size_t n) {
   if (!p) return malloc(n);
-  size_t have = kind_size((int)((Block *)p - 1)->kind); if (n <= have) return p;
+  size_t have = SIZE_OF(p); if (n <= have) return p;
   void *q = malloc(n); if (q) { memcpy(q, p, have); free(p); } return q;
 }
 

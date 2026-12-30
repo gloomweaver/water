@@ -57,6 +57,7 @@ int64_t rt_env_argc(void) { return ask(ARGC, 0, 0, 0) + 1; }  // the first one i
 void rt_env_arg(Str *o, int64_t i) { if (i) ask_text(o, ARG, 0, i - 1); else text(o, "program"); }
 void rt_env_program(Str *o) { *o = (Str){"", 0, 0}; }
 void rt_env_platform(Str *o) { text(o, "browser-wasm32"); }
+int64_t rt_env_cores(void) { return 1; }
 int64_t rt_env_has(Str *k) { return ask(ENV, k, 0, 0) >= 0; }
 void rt_env_get(Str *o, Str *k) { ask_text(o, ENV, k, 0); }
 double rt_parse_f64(Str *s) {
@@ -72,17 +73,38 @@ void rt_fs_leave(void) {}
 int64_t rt_fs_system(int64_t *cap, int64_t limit, int64_t native) { while (cap[1] == limit) cap = *(int64_t **)cap[0]; return cap[1] == native; }
 void rt_cwd(Str *o) { text(o, "/"); }
 void rt_fs_read(Str *o, Str *path) { ask_text(o, READ, path, 0); }
+void rt_fs_map(Str *o, Str *path) { rt_fs_read(o, path); }
 void rt_fs_write(Str *path, Str *data) { ask(WRITE, path, data, 0); }
 int64_t rt_file_open(Str *path, int64_t how) { int64_t r = ask(OPEN, path, 0, how); return r < 0 ? 0 : r; }
 void rt_file_read(Str *o, int64_t id, int64_t max) { if (!bad_max(o, max) && ask_text(o, READ_PART, 0, id << 24 | (max > 1 << 20 ? 1 << 20 : max)) == -BAD_FILE) last_msg = "the file is closed"; }
+int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {  // keeps the end of `s` from `keep` on, and adds what is next
+  if (max < 1) { fail_with(INVALID, "the size of a read must be at least 1"); return 0; }
+  if (keep < 0 || keep > s->n) { fail_with(INVALID, "there is nothing to keep at that position"); return 0; }
+  Str more, all, rest = {s->p + keep, s->n - keep, 0}; rt_file_read(&more, id, max); if (last_errno) return 0;
+  int64_t n = more.n; rt_str_concat(&all, &rest, &more); rt_str_drop(&more); rt_str_drop(s); *s = all; return n;
+}
 void rt_file_write(int64_t id, Str *data) { if (ask(WRITE_PART, data, 0, id) == -BAD_FILE) last_msg = "the file is closed"; }
 void rt_net_close(int64_t id, int64_t kind) { (void)kind; ask(CLOSE, 0, 0, id); }
 void rt_dir_list(Str *o, Str *path) { ask_text(o, LIST, path, 0); }
+// Names with a zero after each, and a letter before it for what it is
+void rt_dir_entries(Str *o, Str *path) {
+  *o = (Str){"", 0, 0}; Str names; if (ask_text(&names, LIST, path, 0) < 0) return;
+  for (int64_t i = 0, n; i < names.n; i += n) {
+    n = (int64_t)strlen(names.p + i) + 1; Str name = {names.p + i, n - 1, 0}, slash = {"/", 1, 0}, *parts[] = {path, &slash, &name}, full, line;
+    rt_str_join(&full, parts, 3); line = (Str){ask(INFO, &full, 0, 0) == 0 ? "d" : "f", 1, 0}; rt_str_drop(&full);
+    rt_str_append(o, &line); line = (Str){names.p + i, n, 0}; rt_str_append(o, &line);
+  }
+  rt_str_drop(&names); fail_with(0, 0);
+}
 static int64_t info;  // the size, or -1 for a folder
 void rt_path_stat(Str *path) { int64_t r = ask(INFO, path, 0, 0); info = r < 0 ? 0 : r - 1; }
 int64_t rt_path_size(void) { return info < 0 ? 0 : info; }
-int64_t rt_path_is_dir(void) { return info < 0; }
-int64_t rt_path_time(void) { return 0; }
+int64_t rt_path_kind(void) { return info < 0 ? 'd' : 'f'; }
+int64_t rt_path_time(int64_t which) { (void)which; return 0; }
+// Nothing here says whether two paths are one file.
+int64_t rt_path_device(void) { return 0; }
+int64_t rt_path_inode(void) { return 0; }
+void rt_path_real(Str *o, Str *path) { *o = (Str){"", 0, 0}; if (ask(INFO, path, 0, 0) >= 0) rt_str_copy(o, path); }
 void rt_path_make_dir(Str *path) { ask(MAKE_DIR, path, 0, 0); }
 void rt_path_remove(Str *path) { ask(REMOVE, path, 0, 0); }
 void rt_path_rename(Str *from, Str *to) { ask(RENAME, from, to, 0); }

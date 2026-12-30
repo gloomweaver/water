@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import docs
+import editor
 
 VERSION = "0.4.0"  # the release that the page is about
 HERE = Path(__file__).resolve().parent
@@ -48,7 +49,7 @@ FEATURES = """--enable-memory64 --enable-bulk-memory --enable-bulk-memory-opt --
   --enable-sign-ext --enable-mutable-globals --memory64-lowering""".split()
 
 
-def wasm(source, runtime, *opt):
+def wasm(source, runtime, *opt, stack=1):  # `stack` in MB
     d = OUT / "wasm" / source.stem
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
@@ -60,7 +61,7 @@ def wasm(source, runtime, *opt):
         sys.exit(log.stdout + log.stderr)
     must(CLANG, *TARGET, "-ffreestanding", "-Wall", "-Wno-unused-function", "-emit-llvm", "-c", runtime, "-o", d / "rt.bc")
     must(CLANG, *TARGET, "-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", d / "rt.bc", "-c", "-o", d / "p.o", text)
-    must(LD, "-mwasm64", "--no-entry", "--gc-sections", "--strip-all", "--fatal-warnings", "--stack-first", "-z", "stack-size=1048576", "-o", d / "p.wasm", d / "p.o")
+    must(LD, "-mwasm64", "--no-entry", "--gc-sections", "--strip-all", "--fatal-warnings", "--stack-first", "-z", f"stack-size={stack << 20}", "-o", d / "p.wasm", d / "p.o")
     must(OPT, d / "p.wasm", *FEATURES, *opt, "-o", d / "out.wasm")
     return base64.b64encode((d / "out.wasm").read_bytes()).decode()
 
@@ -307,9 +308,14 @@ shutil.copytree(HERE / "programs", PROGRAMS, dirs_exist_ok=True)
 shutil.copy(ROOT / "examples/html.water", PROGRAMS)
 for name in ["liquid", "pixels", "duck", "maths", "shader", "shapes"]:
     shutil.copy(HERE / f"page/{name}.water", PROGRAMS)
+# For the editor: the compiler of this repository. It cannot make programs in a page, so the C code for them stays out: 600 of 2100 KB.
+COMPILER = OUT / "compiler"
+shutil.copytree(ROOT / "compiler", COMPILER, dirs_exist_ok=True)
+(COMPILER / "files.water").write_text(re.sub(r'(?m)^const (RUNTIME|EVAL|PROBE|LLDB) = ".*"$', r'const \1 = ""', (COMPILER / "files.water").read_text()))
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}
     asyncify = ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]
+    live = pool.submit(wasm, COMPILER / "live.water", HERE / "wasm/wasm.c", "-O2", stack=8)
     jobs["art"] = pool.submit(wasm, HERE / "page/art.water", HERE / "page/art.c", *asyncify)
     list(pool.map(native, [*LIVE, "tasks", "waves"]))
     text = page(record(), messages(), {n: j.result() for n, j in jobs.items()})
@@ -319,4 +325,6 @@ PUBLIC.mkdir()
 (PUBLIC / "index.html").write_text(text)
 shutil.copy(HERE / "page/preview.jpg", PUBLIC)
 docs.write(PUBLIC / "docs", "/", VERSION)
+fonts = "\n".join([face("OpenMono Kinky", "openmono-kinky-400.woff2", 400), face("OpenMono Cond", "openmono-cond-500.woff2", 500), face("Anton", "anton.woff2", 400)])
+editor.write(PUBLIC, base64.b64decode(live.result()), fonts, ICON, ADDRESS, VERSION)
 print(f"{(PUBLIC / 'index.html').relative_to(ROOT)}: {len(text) // 1024} KB")
