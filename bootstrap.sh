@@ -4,7 +4,8 @@
 #            and that one builds the seed's compiler/.
 #   seed-3   the last version whose source seed-2 can read. It knows optional types, `error`, `??`, `is` and `let ... else`.
 #   seed-4   the last version whose source seed-3 can read. It finds out by itself what `[]` and `Map()` hold.
-#   stage 1  compiler/ built by seed-4
+#   seed-5   the last version whose source seed-4 can read. It knows `return x if c`, and calls that read what they change.
+#   stage 1  compiler/ built by seed-5
 #   stage 2  compiler/ built by stage 1
 #   stage 3  compiler/ built by stage 2, which has to be the same file as stage 2
 # The result is target/bootstrap/water. The seeds stay there too, so that they are built only once. `--no-test` leaves out the tests.
@@ -44,7 +45,8 @@ seed() { # name, commit, compiler or nothing
 seed seed-2 a255df046fa3d97bb5a9af799bf1529659760ae9 ""
 seed seed-3 e3aed9b1297513f26ce35afff3ca7fcbce6b7447 "$out/seed-2"
 seed seed-4 0dba8b38a506eb4f683fb2b14327b4e5186c7259 "$out/seed-3"
-seed="$out/seed-4"
+seed seed-5 aecf196845ffac6a9b82613521742a7634495972 "$out/seed-4"
+seed="$out/seed-5"
 
 build() { # number, compiler
   echo "stage $1"
@@ -63,7 +65,7 @@ cmp "$out/stage2" "$out/stage3"
 echo "stages 2 and 3 are identical"
 
 if [ "${1:-}" != "--no-test" ]; then
-  WATER_BIN="$PWD/$out/stage2" cargo test --quiet --release
+  WATER_BIN="$out/stage2" "$out/stage2" run tests/all.water
 fi
 mv "$out/stage2" "$out/water"
 rm "$out/stage1" "$out/stage3" "$out"/stage?.ir

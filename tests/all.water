@@ -1,0 +1,295 @@
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged]
+#
+# Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
+# WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
+import std.path
+import std.random
+
+# One test. `kind` says what to do with the texts.
+struct Job:
+  kind: Str
+  name: Str
+  src: Str = ""
+  want: Str = ""
+struct Setup:
+  water: Str
+  dir: Str
+  backends: [Str]
+  # Set where the leak checker does not exist
+  mac: Bool
+
+cap System = Fs + Files + Process + Env + Io + Random + Clock
+
+fn main(sys: cap System) -> Int | IoError:
+  let water = sys.env.get("WATER_BIN") ?? "target/bootstrap/water"
+  if not sys.files.info(water).has_value():
+    sys.io.eprint("there is no {water}; run ./bootstrap.sh first")
+    return 1
+  let dir = "/tmp/water-tests-{sys.random.bits()}"
+  sys.files.make_dir(dir)?
+  let set = Setup(water: water, dir: dir, backends: (sys.env.get("WATER_BACKENDS") ?? "qbe,cranelift,llvm").split(","), mac: sys.env.platform().starts_with("mac"))
+  let done = all(set)
+  remove(dir)?
+  done
+
+fn all(set: Setup, sys: cap System) -> Int | IoError:
+  build_c(set)?
+  let parts = sys.env.args()
+  var jobs = []
+  if wanted(parts, "programs"):
+    programs(&jobs, set)?
+  if wanted(parts, "memory"):
+    for f in tests_in("tests/run", ".water")?:
+      # Failing property tests stop in the middle of a function, which leaves its memory behind.
+      if path.stem(f) != "proptest":
+        jobs.push!(Job(kind: "memory", name: f))
+  if wanted(parts, "check"):
+    for f in tests_in("tests/check", ".txt")?:
+      for c in cases(sys.fs.read(f)?):
+        jobs.push!(Job(kind: "check", name: f + ": " + c.name, src: c.src, want: c.want))
+  if wanted(parts, "options"):
+    options(&jobs)
+  if wanted(parts, "syntax"):
+    for layer in ["reader", "grammar"]:
+      for f in tests_in("tests/syntax/" + layer, ".txt")?:
+        for c in cases(sys.fs.read(f)?):
+          let src = c.src.replace("␉", "\t").replace("␍", "\r").replace("␀", "\0").replace("␄", "\u{feff}")
+          jobs.push!(Job(kind: layer, name: f + ": " + c.name, src: src, want: c.want))
+  if wanted(parts, "fmt"):
+    for f in tests_in("tests/fmt", ".in")?:
+      let want = sys.fs.read(f.replace(".in", ".out"))?
+      jobs.push!(Job(kind: "fmt", name: f, src: sys.fs.read(f)?, want: want))
+      jobs.push!(Job(kind: "fmt", name: f + ", a second time", src: want, want: want))
+    # The repository's own code is formatted.
+    for d in ["std", "examples", "tests", "compiler", "bench"]:
+      for f in tests_in(d, ".water")?:
+        let text = sys.fs.read(f)?
+        jobs.push!(Job(kind: "fmt", name: f, src: text, want: text))
+  if wanted(parts, "damaged"):
+    damaged(&jobs)?
+  let start = sys.clock.now()
+  let failed = run_all(jobs, set)
+  sys.io.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
+  Int(failed > 0)
+
+fn wanted(parts: [Str], name: Str) -> Bool:
+  parts.is_empty() or parts.contains(name)
+
+# The files in a folder and below it
+fn tests_in(dir: Str, end: Str, files: cap Files) -> [Str] | IoError:
+  let all = path.walk(dir)?
+  all.filter(f => f.ends_with(end) and path.name(f) != "files.water").sort()
+
+fn remove(dir: Str, files: cap Files) -> () | IoError:
+  for n in files.list(dir)?:
+    let p = path.join(dir, n)
+    if (files.info(p)?).is_dir:
+      remove(p)?
+    else:
+      files.remove(p)?
+  files.remove(dir)
+
+# The parts of a file with cases: `=== name`, the source, and `--- ` with the outcome
+struct Case:
+  name: Str
+  src: Str
+  want: Str
+fn cases(text: Str) -> [Case]:
+  var out = []
+  for part in ("\n" + text).split("\n=== "):
+    let line = part.find("\n") ?? 0
+    let rest = part[line..part.len()]
+    let i = rest.find("\n--- ") ?? -1
+    if i >= 0:
+      out.push!(Case(name: part[0..line], src: rest[min(1, i)..i], want: rest[i + 5..rest.len()].trim()))
+  out
+
+# ------------------------------------------------------------- running
+
+fn run_all(jobs: [Job], set: Setup, sys: cap System) -> Int:
+  let todo = Chan.new<Job>(64)
+  let results = Chan.new<Str>(64)
+  let workers = ((sys.env.get("WATER_JOBS") ?? "8").parse_int()).value_or(8)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    for j in jobs:
+      todo.send(j).expect("an open channel")
+    todo.close()
+  )
+  for w in 0..workers:
+    scope.spawn(fn():
+      while true:
+        let j = todo.recv() else:
+          return
+        let why = run(j, set, w)
+        results.send(if why == "" then "" else "FAILED {j.kind} {j.name}\n{why}").expect("an open channel")
+    )
+  var failed = 0
+  for _ in jobs:
+    let r = results.recv().expect("a result")
+    if r != "":
+      failed += 1
+      sys.io.print(r)
+  failed
+
+# Empty if all is well. `w` is the number of the worker, for names of files that nobody else uses.
+fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
+  let done = match j.kind:
+    "program" -> program(j, set)
+    "memory" -> memory(j, set)
+    "check" -> check(j, set, w)
+    "option" -> option(j, set, w)
+    "fmt" -> formatted(j, set)
+    "damaged" -> stable(j, set)
+    _ -> syntax(j, set)
+  let why = done else(e):
+    return e.msg
+  why
+fn differs(want: Str, got: Str, err: Str) -> Str:
+  if want == got then "" else "  want {want}\n  got  {got}\n{err}"
+
+# The compiler with these variables set
+fn water(set: Setup, vars: [Str], args: [Str], input: Str, sys: cap System) -> Output | IoError:
+  var command = ["env", "WATER_VERIFY=1"]
+  for v in vars:
+    command.push!(v)
+  command.push!(set.water)
+  for a in args:
+    command.push!(a)
+  sys.process.capture(command, input)
+
+# ------------------------------------------------------------- programs
+
+# The C code that some programs call
+fn build_c(set: Setup, sys: cap System) -> () | IoError:
+  let object = set.dir + "/calls.o"
+  for c in [["cc", "-g", "-c", "-o", object, "tests/run/util/calls.c"], ["ar", "rcs", set.dir + "/libcalls.a", object]]:
+    return IoError(msg: "cannot build tests/run/util/calls.c") if sys.process.run(c)? != 0
+  let cc = set.dir + "/cc"
+  sys.fs.write(cc, "#!/bin/sh\nexec cc -fsanitize=address -g \"$@\"\n")?
+  return IoError(msg: "cannot make {cc} a program") if sys.process.run(["chmod", "+x", cc])? != 0
+
+fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | IoError:
+  for f in tests_in("tests/run", ".water")?:
+    let expected = f.replace(".water", ".out")
+    if sys.files.info(expected).has_value():
+      let want = sys.fs.read(expected)?
+      for b in set.backends:
+        jobs.push!(Job(kind: "program", name: f, src: b, want: want))
+
+fn program(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+  let fails = path.stem(j.name) == "proptest"
+  let o = water(set, ["WATER_BACKEND=" + j.src], [if fails then "test" else "run", "-L" + set.dir, "-lcalls", j.name], "")?
+  return "  with {j.src}: code {o.code}\n{o.err}" if o.code != Int(fails)
+  differs(j.want, o.out, "with {j.src}\n{o.err}")
+
+# With a runtime and an allocator that report leaks and uses of freed memory
+fn memory(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+  let want = sys.fs.read(j.name.replace(".water", ".out")) else:
+    return ""
+  let options = if set.mac then "detect_leaks=0" else "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90"
+  let vars = ["WATER_BACKEND=qbe", "CC={set.dir}/cc", "XDG_CACHE_HOME={set.dir}/cache", "ASAN_OPTIONS=" + options]
+  let o = water(set, vars, ["run", "-L" + set.dir, "-lcalls", j.name], "")?
+  return "  code {o.code}\n{o.err}" if o.code != 0
+  differs(want, o.out, o.err)
+
+fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+  let file = "{set.dir}/t{w}.water"
+  sys.fs.write(file, j.src)?
+  let o = water(set, [], ["check", file], "")?
+  differs(j.want, verdict(o), o.err)
+# `error E100 1:2`, from the first line of what the compiler says
+fn verdict(o: Output) -> Str:
+  let line = o.err.lines().get(0) ?? ""
+  let i = line.find(".water:") ?? -1
+  let k = line.find(": error[") ?? -1
+  return "error {line[k + 8..k + 12]} {line[i + 7..k]}" if i >= 0 and k > i
+  if o.code == 0 then "ok" else "crash {o.code}"
+
+fn options(jobs: inout [Job]):
+  let spin = "macro spin(x):\n  while true:\n    ()\n  x\nfn main():\n  let _ = spin(1)\n"
+  let value = "fn spin() -> Int:\n  while true:\n    ()\nfn main():\n  let _ = comptime(spin())\n"
+  for command in ["check", "run"]:
+    jobs.push!(Job(kind: "option", name: command + " --macro-timeout=1", src: spin, want: "E094"))
+    jobs.push!(Job(kind: "option", name: command + " --macro-timeout=1", src: value, want: "E130"))
+  for bad in ["0", "x", ""]:
+    jobs.push!(Job(kind: "option", name: "check --macro-timeout=" + bad, src: spin, want: "--macro-timeout needs"))
+fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+  let file = "{set.dir}/o{w}.water"
+  sys.fs.write(file, j.src)?
+  var args = j.name.split(" ")
+  args.push!(file)
+  let o = water(set, [], args, "")?
+  let slow = j.want.starts_with("E")
+  let fine = o.code == 1 and o.err.contains(j.want) and (not slow or o.err.contains("within 1 second;"))
+  if fine then "" else "  want {j.want}, got {o.code}\n{o.err}"
+
+# ------------------------------------------------------------- syntax
+
+fn syntax(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+  let o = water(set, [], ["syntax-outcomes", j.kind], j.src)?
+  if tokens(o.out) == tokens(j.want) then "" else differs(j.want, o.out, o.err)
+# Trees are compared without their spaces.
+fn tokens(s: Str) -> [Str]:
+  var out = []
+  var from = 0
+  var i = 0
+  while i < s.len():
+    let c = s[i]
+    if c == U8('"') or c == U8('\''):
+      i += 1
+      while i < s.len() and s[i] != c:
+        i += if s[i] == U8('\\') then 2 else 1
+      i = min(i + 1, s.len())
+    else:
+      let space = c == U8(' ') or c == U8('\n') or c == U8('\t') or c == U8('\r')
+      if space or c == U8('(') or c == U8(')'):
+        if i > from:
+          out.push!(s[from..i])
+        if not space:
+          out.push!(s[i..i + 1])
+        from = i + 1
+      i += 1
+  if s.len() > from:
+    out.push!(s[from..s.len()])
+  out
+
+# ------------------------------------------------------------- the formatter
+
+fn formatted(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+  let o = water(set, [], ["fmt", "-"], j.src)?
+  return o.err if o.code != 0
+  if o.out == j.want then "" else "  run `water fmt {j.name}`"
+
+# Whatever the reader accepts does not change a second time. The formatter itself checks that it keeps the tree and the comments.
+fn stable(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+  let once = water(set, [], ["fmt", "-"], j.src)?
+  if once.code != 0:
+    return if once.err.contains("error[R") then "" else "{once.err}\nfrom:\n{j.src}"
+  let twice = water(set, [], ["fmt", "-"], once.out)?
+  if twice.code == 0 and twice.out == once.out then "" else "{twice.err}\nfrom:\n{j.src}"
+
+fn damaged(jobs: inout [Job], sys: cap System) -> () | IoError:
+  var all = []
+  for f in tests_in("tests/syntax", ".txt")?:
+    for c in cases(sys.fs.read(f)?):
+      all.push!(c.src + "\n")
+  for f in tests_in("tests/run", ".water")?:
+    all.push!(sys.fs.read(f)?)
+  for f in tests_in("tests/fmt", ".in")?:
+    all.push!(sys.fs.read(f)?)
+  let bits = ["", " ", "\n", "\n  ", "\n      ", ":", ":\n", "(", ")", "[", "]", ",", "<", ">", "$", "-", "&", ".", "..", "?", "|", "x", "1", " # c\n", "# c", "\n\n\n", "->", "if", "=", "'a'", "\"s\"", "{{", "}}", "\"{{x}}\"", "!:\n    ", "=>", "@", "!", "then"]
+  var r = random.Rng(state: 7)
+  for k in 0..12_000:
+    var s = all[k % all.len()]
+    for _ in 0..k / all.len() % 5:
+      let i = whole(s, r.below!(s.len() + 1))
+      let to = whole(s, min(i + r.below!(3), s.len()))
+      s = s[0..i] + bits[r.below!(bits.len())] + s[to..s.len()]
+    jobs.push!(Job(kind: "damaged", name: str(k), src: s))
+# The next place that is not inside a character
+fn whole(s: Str, at: Int) -> Int:
+  var i = at
+  while i < s.len() and s[i] & 0xc0 == 0x80:
+    i += 1
+  i

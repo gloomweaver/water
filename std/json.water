@@ -58,8 +58,7 @@ struct Json:
       ms: [Member]:
         for i in 0..ms.len():
           let k = ms.len() - 1 - i
-          if ms[k].key == key:
-            return ms[k].value
+          return ms[k].value if ms[k].key == key
       _ -> ()
     None
   fn at(self, i: Int) -> Json?:
@@ -87,16 +86,14 @@ fn parse(text: Str) -> Json | JsonErr:
   v
 
 fn build(r: inout Reader, text: Str, t: Token, depth: Int) -> Json | JsonErr:
-  if depth > MAX_DEPTH:
-    return error_at(text, t.start, "nested too deeply")
+  return error_at(text, t.start, "nested too deeply") if depth > MAX_DEPTH
   let part = text[t.start..t.end]
   match t.kind:
     '{':
       var ms = []
       while true:
         let k = r.next!(text)?
-        if k.kind == '}':
-          break
+        break if k.kind == '}'
         let v = r.next!(text)?
         let value = build(&r, text, v, depth + 1)?
         ms.push!(Member(key: unescape(text[k.start..k.end]), value: value))
@@ -105,8 +102,7 @@ fn build(r: inout Reader, text: Str, t: Token, depth: Int) -> Json | JsonErr:
       var xs = []
       while true:
         let v = r.next!(text)?
-        if v.kind == ']':
-          break
+        break if v.kind == ']'
         xs.push!(build(&r, text, v, depth + 1)?)
       Json(value: xs)
     's' -> Json(value: unescape(part))
@@ -159,12 +155,10 @@ struct Reader:
         VALUE
     let start = self.pos
     if start == text.len():
-      if self.want == NOTHING:
-        return Token(kind: '.', start: start, end: start)
+      return Token(kind: '.', start: start, end: start) if self.want == NOTHING
       return error_at(text, start, "the text ends too early")
     let c = Char(text[start])
-    if self.want == NOTHING:
-      return error_at(text, start, "text after the end of the document")
+    return error_at(text, start, "text after the end of the document") if self.want == NOTHING
     if c == '}' or c == ']':
       let object = self.open.len() > 0 and self.open[self.open.len() - 1]
       let may_end = self.want == VALUE_OR_END or self.want == KEY_OR_END or self.want == COMMA_OR_END
@@ -172,15 +166,12 @@ struct Reader:
         self.open.pop!()
         return self.finish!(c, start, start + 1)
       return error_at(text, start, "unexpected `" + str(c) + "`")
-    if self.want == COMMA_OR_END:
-      return error_at(text, start, "expected `,` or the end of this array or object")
+    return error_at(text, start, "expected `,` or the end of this array or object") if self.want == COMMA_OR_END
     if self.want == KEY or self.want == KEY_OR_END:
-      if c != '"':
-        return error_at(text, start, "expected a key in quotes")
+      return error_at(text, start, "expected a key in quotes") if c != '"'
       let end = string_end(text, start)?
       let colon = skip_space(text, end)
-      if not has(text, colon, ':'):
-        return error_at(text, colon, "expected `:` after the key")
+      return error_at(text, colon, "expected `:` after the key") if not has(text, colon, ':')
       self.pos = colon + 1
       self.want = VALUE
       return Token(kind: 'k', start: start + 1, end: end - 1)
@@ -201,8 +192,7 @@ struct Reader:
       'f' -> self.word!(text, "false", 'x')
       'n' -> self.word!(text, "null", '0')
       _:
-        if c != '-' and not is_digit(text[start]):
-          return error_at(text, start, "expected a value")
+        return error_at(text, start, "expected a value") if c != '-' and not is_digit(text[start])
         let end = number_end(text, start)?
         self.pos = end
         let kind = if is_int(text[start..end]):
@@ -212,8 +202,7 @@ struct Reader:
         self.finish!(kind, start, end)
 
   fn word(self: inout Self, text: Str, word: Str, kind: Char) -> Token | JsonErr:
-    if not text[self.pos..text.len()].starts_with(word):
-      return error_at(text, self.pos, "expected a value")
+    return error_at(text, self.pos, "expected a value") if not text[self.pos..text.len()].starts_with(word)
     let start = self.pos
     self.finish!(kind, start, start + word.len())
 
@@ -224,8 +213,7 @@ struct Reader:
       NOTHING
     else:
       COMMA_OR_END
-    if kind == 's':
-      return Token(kind: kind, start: start + 1, end: end - 1)
+    return Token(kind: kind, start: start + 1, end: end - 1) if kind == 's'
     Token(kind: kind, start: start, end: end)
 
 # One token of a `Stream`. `kind` is as in `Token`. `text` is the value of a key or string, and the digits of a number.
@@ -261,8 +249,7 @@ struct Stream:
   fn next(self: inout Self, from: cap io.Source) -> Item | JsonErr | IoError:
     while not self.ended:
       self.seen = search(self.buf, self.reader, self.seen)
-      if self.seen < 0:
-        break
+      break if self.seen < 0
       if self.buf.len() - self.reader.pos > self.max:
         return self.error(self.reader.pos, "a value is longer than " + str(self.max) + " bytes")
       let more = from.read(self.size)?
@@ -276,11 +263,9 @@ struct Stream:
     self.reader = r
     match found:
       t: Token:
-        if self.reader.open.len() > MAX_DEPTH:
-          return self.error(t.start, "nested too deeply")
+        return self.error(t.start, "nested too deeply") if self.reader.open.len() > MAX_DEPTH
         let part = self.buf[t.start..t.end]
-        if t.kind == 'k' or t.kind == 's':
-          return Item(kind: t.kind, text: unescape(part))
+        return Item(kind: t.kind, text: unescape(part)) if t.kind == 'k' or t.kind == 's'
         Item(kind: t.kind, text: part)
       e: JsonErr -> self.moved(e)
 
@@ -291,8 +276,7 @@ struct Stream:
         var ms = []
         while true:
           let k = self.next!(from)?
-          if k.kind == '}':
-            break
+          break if k.kind == '}'
           let v = self.next!(from)?
           let value = self.value!(v, from)?
           ms.push!(Member(key: k.text, value: value))
@@ -301,8 +285,7 @@ struct Stream:
         var xs = []
         while true:
           let v = self.next!(from)?
-          if v.kind == ']':
-            break
+          break if v.kind == ']'
           let value = self.value!(v, from)?
           xs.push!(value)
         Json(value: xs)
@@ -344,8 +327,7 @@ fn search(text: Str, r: Reader, seen: Int) -> Int:
   if r.want == COMMA_OR_END and has(text, i, ','):
     i = skip_space(text, i + 1)
     key = r.open[r.open.len() - 1]
-  if i == text.len():
-    return 0
+  return 0 if i == text.len()
   if text[i] != 34:
     # A number or a word ends where something else starts.
     while i < text.len() and is_word(text[i]):
@@ -359,12 +341,10 @@ fn search(text: Str, r: Reader, seen: Int) -> Int:
     i = seen
   while i < text.len() and text[i] != 34 and text[i] >= 32:
     if text[i] == 92:
-      if i + 1 == text.len():
-        return i
+      return i if i + 1 == text.len()
       i += 1
     i += 1
-  if i == text.len() or key and text[i] == 34 and skip_space(text, i + 1) == text.len():
-    return i
+  return i if i == text.len() or key and text[i] == 34 and skip_space(text, i + 1) == text.len()
   -1
 
 fn is_word(c: U8) -> Bool:
@@ -384,16 +364,14 @@ fn is_digit(c: U8) -> Bool:
 
 fn is_int(s: Str) -> Bool:
   for i in 0..s.len():
-    if s[i] != 45 and not is_digit(s[i]):
-      return false
+    return false if s[i] != 45 and not is_digit(s[i])
   true
 
 fn digits(text: Str, from: Int) -> Int | JsonErr:
   var i = from
   while i < text.len() and is_digit(text[i]):
     i += 1
-  if i == from:
-    return error_at(text, i, "expected a digit")
+  return error_at(text, i, "expected a digit") if i == from
   i
 
 fn number_end(text: Str, start: Int) -> Int | JsonErr:
@@ -423,49 +401,40 @@ fn string_end(text: Str, start: Int) -> Int | JsonErr:
       '"':
         return i + 1
       '\\':
-        if i + 1 == text.len():
-          break
+        break if i + 1 == text.len()
         match Char(text[i + 1]):
           '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't':
             i += 2
           'u':
             let c = hex(text, i + 2)?
             i += 6
-            if c >= 0xDC00 and c <= 0xDFFF:
-              return error_at(text, i - 6, "half of a surrogate pair")
+            return error_at(text, i - 6, "half of a surrogate pair") if c >= 0xDC00 and c <= 0xDFFF
             if c >= 0xD800 and c <= 0xDBFF:
               if not (has(text, i, '\\') and has(text, i + 1, 'u')):
                 return error_at(text, i - 6, "half of a surrogate pair")
               let low = hex(text, i + 2)?
-              if low < 0xDC00 or low > 0xDFFF:
-                return error_at(text, i - 6, "half of a surrogate pair")
+              return error_at(text, i - 6, "half of a surrogate pair") if low < 0xDC00 or low > 0xDFFF
               i += 6
           _:
             return error_at(text, i, "unknown escape")
       _:
-        if text[i] < 32:
-          return error_at(text, i, "a control character must be escaped")
+        return error_at(text, i, "a control character must be escaped") if text[i] < 32
         i += 1
   error_at(text, start, "this string does not end")
 
 fn hex(text: Str, from: Int) -> Int | JsonErr:
   var n = 0
   for i in from..from + 4:
-    if i >= text.len():
-      return error_at(text, i, "expected 4 hexadecimal digits")
+    return error_at(text, i, "expected 4 hexadecimal digits") if i >= text.len()
     let d = hex_digit(Int(text[i]))
-    if d < 0:
-      return error_at(text, i, "expected 4 hexadecimal digits")
+    return error_at(text, i, "expected 4 hexadecimal digits") if d < 0
     n = n * 16 + d
   n
 
 fn hex_digit(c: Int) -> Int:
-  if c >= 48 and c <= 57:
-    return c - 48
-  if c >= 97 and c <= 102:
-    return c - 87
-  if c >= 65 and c <= 70:
-    return c - 55
+  return c - 48 if c >= 48 and c <= 57
+  return c - 87 if c >= 97 and c <= 102
+  return c - 55 if c >= 65 and c <= 70
   -1
 
 # The value of a string token.
@@ -526,8 +495,7 @@ fn quoted(s: Str) -> Str:
   var from = 0
   for i in 0..s.len():
     let c = s[i]
-    if c >= 32 and c != 34 and c != 92:
-      continue
+    continue if c >= 32 and c != 34 and c != 92
     out += s[from..i]
     from = i + 1
     match Char(c):
@@ -583,8 +551,7 @@ fn put(out: inout Str, v: Json, depth: Int):
       close(&out, ms.len(), depth, "\x7d")
 
 fn deeper(depth: Int) -> Int:
-  if depth < 0:
-    return depth
+  return depth if depth < 0
   depth + 1
 
 fn separate(out: inout Str, i: Int, depth: Int):

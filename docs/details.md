@@ -5,8 +5,8 @@ What the [README](../README.md) leaves out. The language itself is in [syntax.md
 ## Building and options
 
 `bootstrap.sh` needs git, Rust, a C compiler and `qbe`. The compiler in Rust reads only the first version of the syntax, so the chain has
-five links: Rust builds the version called `seed-2`, that one builds `seed-3`, which knows optional types and `error`, `seed-3` builds
-`seed-4`, which infers the types of empty lists, `seed-4` builds the current compiler, and the current one builds itself twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
+six links: Rust builds the version called `seed-2`, that one builds `seed-3`, which knows optional types and `error`, `seed-3` builds
+`seed-4`, which infers the types of empty lists, `seed-4` builds `seed-5`, which knows `return x if c`, `seed-5` builds the current compiler, and the current one builds itself twice. The last two have to be the same file, byte for byte, and pass all tests. `--no-test` leaves out the tests.
 
 Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` for QBE. Developed on Ubuntu 26.04, arm64.
 Commit 7ada098 also passed all tests on macOS 27.3, arm64.
@@ -139,7 +139,7 @@ writes the library and the runtime into the compiler.
 
 ## Tests
 
-`cargo test` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
+`water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
 `tests/run` (programs and their output). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.

@@ -260,8 +260,7 @@ struct Each:
 
 fn moved_at(ms: [Moved], id: Int) -> Int:
   for i in 0..ms.len():
-    if ms[i].id == id:
-      return i
+    return i if ms[i].id == id
   -1
 
 # Later entries replace earlier ones.
@@ -396,8 +395,7 @@ struct Gen:
   fn l(self: inout Self, rest: Str) -> Str:
     self.op!("l", rest)
   fn flag(self: inout Self, cmp: Str) -> Str:
-    let c = self.op!("w", cmp)
-    self.op!("l", "extuw " + c)
+    self.op!("l", "extuw " + self.op!("w", cmp))
   fn slot(self: inout Self, size: Int) -> Str:
     let t = "%t" + str(self.id!())
     self.fs[self.top].allocs += "\t" + t + " =l alloc8 " + str(types.round_up(max(size, 8), 8)) + "\n"
@@ -432,17 +430,14 @@ struct Gen:
     self.o!("storel {r}, {addr}")
   # After a jump out: code that follows is unreachable, but still needs a block to live in.
   fn die(self: inout Self):
-    let l = self.label!()
-    self.place!(l)
+    self.place!(self.label!())
     self.fs[self.top].dead = true
   fn add(self: inout Self, a: Str, off: Int) -> Str:
-    if off == 0:
-      return a
+    return a if off == 0
     self.l!("add " + a + ", " + str(off))
   # Loads eight bytes at an offset.
   fn cell(self: inout Self, a: Str, off: Int) -> Str:
-    let p = self.add!(a, off)
-    self.l!("loadl " + p)
+    self.l!("loadl " + self.add!(a, off))
 
   fn data(self: inout Self) -> Str:
     "$d" + str(self.id!())
@@ -488,8 +483,7 @@ struct Gen:
   # ---- values
 
   fn val(self, t: Int, r: Str, reg: Int) -> V:
-    if self.ts.ptr(t):
-      return V(t: t, r: r, reg: reg)
+    return V(t: t, r: r, reg: reg) if self.ts.ptr(t)
     V(t: t, r: r)
   # A value that uses memory of something else.
   fn lent(self, t: Int, r: Str, reg: Int, shared: Int, life: Int, whole: Bool) -> V:
@@ -526,8 +520,7 @@ struct Gen:
   fn cleanup_at(self, id: Int) -> Int:
     var i = self.fs[self.top].cleanups.len() - 1
     while i >= 0:
-      if self.fs[self.top].cleanups[i].id == id:
-        return i
+      return i if self.fs[self.top].cleanups[i].id == id
       i -= 1
     -1
   fn forget(self: inout Self, id: Int):
@@ -559,20 +552,16 @@ struct Gen:
       self.forget!(v.life)
   # Makes a value own its memory, so that it can be stored.
   fn own(self: inout Self, v: sink V) -> V:
-    if v.shared == OWN:
-      return v
-    let c = self.copy!(v)
-    self.temp!(c)
+    return v if v.shared == OWN
+    self.temp!(self.copy!(v))
   fn copy(self: inout Self, v: V) -> V:
-    if not self.ts.heap(v.t):
-      return V(t: v.t, r: v.r, reg: v.reg)
+    return V(t: v.t, r: v.r, reg: v.reg) if not self.ts.heap(v.t)
     let s = self.slot_for!(v.t)
     self.copy_part!(v.t, s, v.r)
     V(t: v.t, r: s, reg: v.reg)
   fn last_use(self, name: Str, mark: Int, v: V) -> Bool:
     let i = self.find_local(name, mark)
-    if i < 0:
-      return false
+    return false if i < 0
     let k = self.top
     let id = self.fs[k].locals[i].id
     let life = self.fs[k].locals[i].life
@@ -582,29 +571,24 @@ struct Gen:
     let n = self.fs[k].uses.len()
     for depth in 0..n:
       let u = n - 1 - depth
-      if not self.fs[k].uses[u].last.has(key):
-        return false
+      return false if not self.fs[k].uses[u].last.has(key)
       let last = self.fs[k].uses[u].last[key]
       if last.at != self.fs[k].uses[u].at or depth == 0 and last.count != 1 or depth > 0 and not self.fs[k].uses[u].tail:
         return false
-      if self.fs[k].uses[u].start <= i:
-        return true
+      return true if self.fs[k].uses[u].start <= i
     # A parameter
     true
   # Whether other code still counts on what the variable `id` owns.
   fn borrowed(self, life: Int, id: Int) -> Bool:
-    if self.fs[self.top].pins.contains(life):
-      return true
+    return true if self.fs[self.top].pins.contains(life)
     for i in 0..self.fs[self.top].locals.len():
-      if self.fs[self.top].locals[i].life == life and self.fs[self.top].locals[i].id != id:
-        return true
+      return true if self.fs[self.top].locals[i].life == life and self.fs[self.top].locals[i].id != id
     false
   # The place of a variable in `locals` of the current function, or -1
   fn find_local(self, name: Str, mark: Int) -> Int:
     var i = self.fs[self.top].locals.len() - 1
     while i >= 0:
-      if self.fs[self.top].locals[i].mark == mark and self.fs[self.top].locals[i].name == name:
-        return i
+      return i if self.fs[self.top].locals[i].mark == mark and self.fs[self.top].locals[i].name == name
       i -= 1
     -1
   # Takes the value out of a variable. Its cleanup still runs, and must find nothing to free.
@@ -621,8 +605,7 @@ struct Gen:
     x.r = s
     self.temp!(x)
   fn drop_at(self: inout Self, t: Int, addr: Str):
-    if not self.ts.heap(t):
-      return ()
+    return if not self.ts.heap(t)
     var f = ""
     if t == STR:
       f = "$rt_str_drop"
@@ -675,19 +658,15 @@ struct Gen:
   # ---- memory
 
   fn load(self: inout Self, t: Int, addr: Str) -> Str:
-    if t == UNIT or t == NEVER:
-      return "0"
-    if self.ts.agg(t):
-      return addr
+    return "0" if t == UNIT or t == NEVER
+    return addr if self.ts.agg(t)
     let r = self.op!(class_of(t), "{load_op(t)} {addr}")
     if self.ts.is_cap(t):
-      let from = self.origin_of!(t, addr)
-      self.origin.set!(r, from)
+      self.origin.set!(r, self.origin_of!(t, addr))
     r
   # Copies the bytes of a value to an address.
   fn store(self: inout Self, t: Int, r: Str, addr: Str):
-    if t == UNIT or t == NEVER:
-      return ()
+    return if t == UNIT or t == NEVER
     if self.ts.kind(t) == SIMD:
       let v = self.op!("v", "loadv " + r)
       self.o!("storev {v}, {addr}")
@@ -716,18 +695,15 @@ struct Gen:
     s
   # The address of a value, which gets a place on the stack if it has none.
   fn at_home(self: inout Self, t: Int, r: Str) -> Str:
-    if self.ts.agg(t):
-      return r
+    return r if self.ts.agg(t)
     self.spill!(t, r)
   # A value that was in a place which is about to change. Only values in memory need a new place.
   fn lift(self: inout Self, t: Int, r: Str) -> Str:
-    if self.ts.agg(t):
-      return self.spill!(t, r)
+    return self.spill!(t, r) if self.ts.agg(t)
     r
   # Where a capability in a register comes from. Anything unknown counts as a parameter of an unknown function.
   fn origin_of(self: inout Self, t: Int, r: Str) -> [[Int]]:
-    if self.origin.has(r):
-      return self.origin[r]
+    return self.origin[r] if self.origin.has(r)
     var out = []
     for c in self.ts.caps(t):
       let scope = self.is_scope(c)
@@ -740,8 +716,7 @@ struct Gen:
     self.origins.len() - 1
   fn helper(self: inout Self, kind: Str, t: Int) -> Str:
     let k = kind + " " + str(self.ts.canon(t))
-    if self.helpers.has(k):
-      return self.helpers[k]
+    return self.helpers[k] if self.helpers.has(k)
     let s = "$h_" + kind + str(self.id!())
     self.helpers.set!(k, s)
     self.helper_jobs.push!(HelperJob(sym: s, kind: kind, t: t))
@@ -760,19 +735,15 @@ struct Gen:
     if self.ts.open(x.t) or self.ts.open(t):
       for m in self.ts.members(t):
         if self.ts.kind(m) == self.ts.kind(x.t) or self.ts.kind(m) == LATER or self.ts.kind(x.t) == LATER:
-          if self.ts.settle!(p, x.t, m, pos)?:
-            return self.conv!(p, x, t, pos)
-    if self.ts.is_cap(x.t) and self.ts.covers(x.t, t):
-      return self.project!(x, t)
+          return self.conv!(p, x, t, pos) if self.ts.settle!(p, x.t, m, pos)?
+    return self.project!(x, t) if self.ts.is_cap(x.t) and self.ts.covers(x.t, t)
     if self.ts.kind(t) == UNION and self.fits_in(x.t, t):
       let s = self.slot_for!(t)
       if self.ts.kind(x.t) == UNION:
         self.store!(x.t, x.r, s)
       else:
-        let tag = self.tag!(x.t)
-        self.store_int!(tag, s)
-        let q = self.add!(s, 8)
-        self.store!(x.t, x.r, q)
+        self.store_int!(self.tag!(x.t), s)
+        self.store!(x.t, x.r, self.add!(s, 8))
       if x.shared == OWN and x.life > 0:
         self.rehold!(x.life, t, s)
       x.t = t
@@ -785,10 +756,8 @@ struct Gen:
     not reader.any(self.ts.members(a), m => not self.ts.any_same(bs, m))
   # `w` is a type, ANY or DROP.
   fn as_want(self: inout Self, p: Prog, v: sink V, w: Int, pos: Pos) -> V | Error:
-    if w >= 0:
-      return self.conv!(p, v, w, pos)
-    if w == DROP and v.t != NEVER:
-      return V(t: UNIT, r: "0")
+    return self.conv!(p, v, w, pos) if w >= 0
+    return V(t: UNIT, r: "0") if w == DROP and v.t != NEVER
     v
   # Takes capabilities out of a capability or bundle that has them. A bundle is the address of a list of its members, which is on
   # the stack.
@@ -812,16 +781,14 @@ struct Gen:
       return self.val(t, cells[0], 0)
     let s = self.slot!(8 * cells.len())
     for i in 0..cells.len():
-      let a = self.add!(s, 8 * i)
-      self.store_int!(cells[i], a)
+      self.store_int!(cells[i], self.add!(s, 8 * i))
     self.origin.set!(s, from)
     self.val(t, s, 0)
 
   # Brings a 64-bit result back into range for a smaller integer.
   fn wrap(self: inout Self, t: Int, r: Str) -> Str:
     let op = extend_op(t)
-    if op == "":
-      return r
+    return r if op == ""
     self.l!("{op} {r}")
 
   # ---- lists
@@ -829,10 +796,8 @@ struct Gen:
   # The head of a list that owns nothing: an empty list, or a view of another list.
   fn list_head(self: inout Self, l: Str, data: Str, n: Str):
     self.store_int!(data, l)
-    let a = self.add!(l, 8)
-    self.store_int!(n, a)
-    let b = self.add!(l, 16)
-    self.store_int!("0", b)
+    self.store_int!(n, self.add!(l, 8))
+    self.store_int!("0", self.add!(l, 16))
   # The head of a list that shows the values of an array.
   fn view(self: inout Self, addr: Str, n: Int) -> Str:
     let s = self.slot!(24)
@@ -856,13 +821,11 @@ struct Gen:
     self.place!(top)
     let i = self.l!("loadl " + k)
     let n = self.cell!(l, 8)
-    let c = self.op!("w", "cultl {i}, {n}")
-    self.jnz!(c, body, end)
+    self.jnz!(self.op!("w", "cultl {i}, {n}"), body, end)
     self.place!(body)
     Each(slot: k, top: top, end: end, i: i)
   fn next(self: inout Self, e: Each):
-    let i = self.l!("add {e.i}, 1")
-    self.store_int!(i, e.slot)
+    self.store_int!(self.l!("add {e.i}, 1"), e.slot)
     self.jmp!(e.top)
     self.place!(e.end)
 
@@ -874,14 +837,12 @@ struct Gen:
       for i in 0..cells.len():
         let f = self.ts.all[l.t].fields[i]
         let x = self.load!(f.ty, cells[i])
-        let d = self.add!(r, f.off)
-        self.store!(f.ty, x, d)
+        self.store!(f.ty, x, self.add!(r, f.off))
     else:
       r = self.load!(l.t, l.addr)
     let v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
     # Any call may run a handler that changes this variable, so a borrow could end at any time.
-    if l.lent == CHANGES:
-      return self.own!(v)
+    return self.own!(v) if l.lent == CHANGES
     v
   # The address of each field of an element of an SoA.
   fn row_cells(self: inout Self, l: Loc) -> [Str]:
@@ -916,11 +877,9 @@ struct Gen:
       let h = self.helper!("copy", t)
       self.o!("call {h}{ends}")
     else:
-      let v = self.load!(t, s)
-      self.store!(t, v, d)
+      self.store!(t, self.load!(t, s), d)
   fn leave_arena(self: inout Self, t: Int, a: Str):
-    if not self.ts.heap(t) or self.ts.kind(t) == CHAN:
-      return ()
+    return if not self.ts.heap(t) or self.ts.kind(t) == CHAN
     var f = ""
     if t == STR:
       f = "$rt_str_leave"
@@ -932,14 +891,12 @@ struct Gen:
   # A value at `a` left a place that belongs to `root`. The function that owns the place may keep it in an arena, which this function
   # knows nothing about, so the value must not stay there.
   fn bring_home(self: inout Self, t: Int, a: Str, root: Root):
-    if root.id != THE_CALLER or not self.ts.heap(t) or self.ts.kind(t) == CHAN:
-      return ()
+    return if root.id != THE_CALLER or not self.ts.heap(t) or self.ts.kind(t) == CHAN
     let old = self.l!("call $rt_arena_set(l 0)")
     self.leave_arena!(t, a)
     self.o!("call $rt_arena_set(l {old})")
   fn eq_part(self: inout Self, t: Int, a: Str, b: Str, no: Str):
-    if t == UNIT:
-      return ()
+    return if t == UNIT
     let x = self.load!(t, a)
     let y = self.load!(t, b)
     var c = ""
@@ -955,8 +912,7 @@ struct Gen:
     self.place!(ok)
   # Mixes a value into the hash `h`.
   fn hash_part(self: inout Self, t: Int, r: Str, h: Str) -> Str:
-    if t == UNIT:
-      return h
+    return h if t == UNIT
     var f = "$rt_hash_int"
     if t == STR:
       f = "$rt_hash_str"
@@ -966,9 +922,7 @@ struct Gen:
   # The same for the value at an address and a hash in a slot.
   fn hash_at(self: inout Self, t: Int, a: Str, h: Str):
     let x = self.load!(t, a)
-    let old = self.l!("loadl " + h)
-    let r = self.hash_part!(t, x, old)
-    self.store_int!(r, h)
+    self.store_int!(self.hash_part!(t, x, self.l!("loadl " + h)), h)
   fn dump_part(self: inout Self, t: Int, a: Str):
     if self.ts.agg(t) and self.ts.kind(t) != SIMD:
       let h = self.helper!("dump", t)
@@ -977,12 +931,10 @@ struct Gen:
       let size = self.ts.size(t)
       self.o!("call $rt_dump(l " + a + ", l " + str(size) + ")")
   fn gen_part(self: inout Self, t: Int, d: Str):
-    if t == UNIT:
-      return ()
+    return if t == UNIT
     var r = ""
     if self.ts.is_int(t):
-      let x = self.l!("call $rt_gen_int()")
-      r = self.wrap!(t, x)
+      r = self.wrap!(t, self.l!("call $rt_gen_int()"))
     else if t == BOOL:
       r = self.l!("call $rt_gen_below(l 2)")
     else if t == CHAR:
@@ -990,8 +942,7 @@ struct Gen:
     else if t == DOUBLE:
       r = self.op!("d", "call $rt_gen_f64()")
     else if t == SINGLE:
-      let x = self.op!("d", "call $rt_gen_f64()")
-      r = self.op!("s", "truncd " + x)
+      r = self.op!("s", "truncd " + self.op!("d", "call $rt_gen_f64()"))
     else:
       let h = self.helper!("gen", t)
       self.o!("call {h}(l {d})")
@@ -1067,18 +1018,14 @@ struct Gen:
     match o:
       "eq" -> self.op!("v", "vceq.{k} {a}, {b}")
       "ne":
-        let r = self.op!("v", "vceq.{k} {a}, {b}")
-        self.op!("v", "vnot " + r)
+        self.op!("v", "vnot " + self.op!("v", "vceq.{k} {a}, {b}"))
       "lt" | "gt" -> self.op!("v", "{lt}{a}, {b}")
       _:
-        if float:
-          return self.op!("v", "vcle.{k} {a}, {b}")
-        let r = self.op!("v", "{lt}{b}, {a}")
-        self.op!("v", "vnot " + r)
+        return self.op!("v", "vcle.{k} {a}, {b}") if float
+        self.op!("v", "vnot " + self.op!("v", "{lt}{b}, {a}"))
   # 1 if every lane of two vectors is equal.
   fn all_equal(self: inout Self, t: Int, x: Str, y: Str) -> Str:
-    let n = self.lanes!(t, "ne", x, y)
-    let r = self.op!("w", "vany " + n)
+    let r = self.op!("w", "vany " + self.lanes!(t, "ne", x, y))
     self.flag!("ceqw {r}, 0")
   # Lanes of `a` where the mask in the register `c` is set, and of `b` elsewhere.
   fn pick(self: inout Self, c: Str, a: Str, b: Str) -> Str:
@@ -1115,8 +1062,7 @@ struct Gen:
       key += " " + str(self.ts.canon(f.own))
     for t in f.types:
       key += "," + str(self.ts.canon(t))
-    if self.insts.has(key):
-      return self.insts[key]
+    return self.insts[key] if self.insts.has(key)
     let s = "$w_" + p.funs[f.fun].name.s + "_" + str(self.id!())
     self.insts.set!(key, s)
     self.jobs.push!(Job(sym: s, f: f, by_address: by_address))
@@ -1125,10 +1071,8 @@ struct Gen:
     self.version!(p, f, false)
   fn struct_fn(self, p: Prog, t: Int, name: Str) -> FnRef?:
     let i = self.ts.all[t]
-    if i.kind != STRUCT or t == NONE:
-      return None
-    if not p.structs[i.decl].funs.has(name):
-      return None
+    return None if i.kind != STRUCT or t == NONE
+    return None if not p.structs[i.decl].funs.has(name)
     FnRef(module: i.module, own: t, names: p.structs[i.decl].generics, types: i.parts, fun: p.structs[i.decl].funs[name])
 
   fn emit_call(self: inout Self, sym: Str, env: Str, args: [Pass], ret: Int) -> Str:
@@ -1164,8 +1108,7 @@ struct Gen:
           if ps[i].name.s == "other":
             of = t
       xs.push!(Pass(t: of, r: args[i]))
-    let sym = self.instance!(p, f)
-    self.emit_call!(sym, "", xs, INT)
+    self.emit_call!(self.instance!(p, f), "", xs, INT)
 
   # ---- generated helpers
 
@@ -1196,8 +1139,7 @@ struct Gen:
     let yes = self.label!()
     let no = self.label!()
     let k = self.tag!(m)
-    let c = self.op!("w", "ceql {tag}, {k}")
-    self.jnz!(c, yes, no)
+    self.jnz!(self.op!("w", "ceql {tag}, {k}"), yes, no)
     self.place!(yes)
     no
   fn otherwise(self: inout Self, end: Str, no: Str):
@@ -1225,25 +1167,21 @@ struct Gen:
       STRUCT:
         for f in i.fields:
           let d = self.add!("%d", f.off)
-          let s = self.add!("%s", f.off)
-          self.copy_part!(f.ty, d, s)
+          self.copy_part!(f.ty, d, self.add!("%s", f.off))
       UNION:
         let tag = self.l!("loadl %s")
         let end = self.label!()
         for m in i.parts:
           let no = self.when!(tag, m)
-          let k = self.tag!(m)
-          self.store_int!(k, "%d")
+          self.store_int!(self.tag!(m), "%d")
           let d = self.add!("%d", 8)
-          let s = self.add!("%s", 8)
-          self.copy_part!(m, d, s)
+          self.copy_part!(m, d, self.add!("%s", 8))
           self.otherwise!(end, no)
         self.done!(end)
       ARRAY:
         let size = self.ts.size(i.parts[0])
         let d = self.view!("%d", i.n)
-        let s = self.view!("%s", i.n)
-        self.copy_each!(i.parts[0], d, s, size)
+        self.copy_each!(i.parts[0], d, self.view!("%s", i.n), size)
       LIST:
         let size = self.ts.size(i.parts[0])
         self.o!("call $rt_list_dup(l %d, l %s, l " + str(size) + ")")
@@ -1263,8 +1201,7 @@ struct Gen:
   fn copy_each(self: inout Self, t: Int, d: Str, s: Str, size: Int):
     let k = self.each!(d)
     let a = self.element!(d, k.i, size)
-    let b = self.element!(s, k.i, size)
-    self.copy_part!(t, a, b)
+    self.copy_part!(t, a, self.element!(s, k.i, size))
     self.next!(k)
   # The fields of an element of an SoA that may own heap memory.
   fn heap_cells(self: inout Self, t: Int, l: Str, i: Str) -> [Pass]:
@@ -1282,31 +1219,27 @@ struct Gen:
     match i.kind:
       STRUCT:
         for f in i.fields:
-          let a = self.add!("%a", f.off)
-          self.leave_arena!(f.ty, a)
+          self.leave_arena!(f.ty, self.add!("%a", f.off))
       UNION:
         let tag = self.l!("loadl %a")
         let end = self.label!()
         for m in self.heaped(i.parts):
           let no = self.when!(tag, m)
-          let a = self.add!("%a", 8)
-          self.leave_arena!(m, a)
+          self.leave_arena!(m, self.add!("%a", 8))
           self.otherwise!(end, no)
         self.done!(end)
       ARRAY:
         let size = self.ts.size(i.parts[0])
         let a = self.view!("%a", i.n)
         let k = self.each!(a)
-        let q = self.element!(a, k.i, size)
-        self.leave_arena!(i.parts[0], q)
+        self.leave_arena!(i.parts[0], self.element!(a, k.i, size))
         self.next!(k)
       LIST:
         let size = self.ts.size(i.parts[0])
         self.o!("call $rt_list_leave(l %a, l " + str(size) + ")")
         if self.ts.heap(i.parts[0]):
           let k = self.each!("%a")
-          let q = self.element!("%a", k.i, size)
-          self.leave_arena!(i.parts[0], q)
+          self.leave_arena!(i.parts[0], self.element!("%a", k.i, size))
           self.next!(k)
       _:
         let size = self.all_columns(i.parts[0])
@@ -1324,15 +1257,13 @@ struct Gen:
       STRUCT:
         for f in i.fields:
           if self.ts.heap(f.ty):
-            let a = self.add!("%a", f.off)
-            self.drop_at!(f.ty, a)
+            self.drop_at!(f.ty, self.add!("%a", f.off))
       UNION:
         let tag = self.l!("loadl %a")
         let end = self.label!()
         for m in self.heaped(i.parts):
           let no = self.when!(tag, m)
-          let a = self.add!("%a", 8)
-          self.drop_at!(m, a)
+          self.drop_at!(m, self.add!("%a", 8))
           self.otherwise!(end, no)
         self.done!(end)
       LIST | SOA:
@@ -1343,16 +1274,14 @@ struct Gen:
             for c in self.heap_cells!(e, "%a", k.i):
               self.drop_at!(c.t, c.r)
           else:
-            let a = self.element_of!(e, "%a", k.i)
-            self.drop_at!(e, a)
+            self.drop_at!(e, self.element_of!(e, "%a", k.i))
           self.next!(k)
         self.o!("call $rt_list_drop(l %a)")
       ARRAY:
         let size = self.ts.size(i.parts[0])
         let a = self.view!("%a", i.n)
         let k = self.each!(a)
-        let q = self.element!(a, k.i, size)
-        self.drop_at!(i.parts[0], q)
+        self.drop_at!(i.parts[0], self.element!(a, k.i, size))
         self.next!(k)
       FN -> self.o!("call $rt_fn_drop(l %a)")
       CHAN -> self.o!("call $rt_chan_drop(l %a)")
@@ -1362,20 +1291,17 @@ struct Gen:
     let no = self.label!()
     let i = self.ts.all[t]
     if t == STR:
-      let r = self.l!("call $rt_str_eq(l %a, l %b)")
-      self.o!("ret " + r)
+      self.o!("ret " + self.l!("call $rt_str_eq(l %a, l %b)"))
       self.die!()
     else if self.ts.is_map(t):
-      let r = self.map_call!(p, t, "same", ["%a", "%b"])
-      self.o!("ret " + r)
+      self.o!("ret " + self.map_call!(p, t, "same", ["%a", "%b"]))
       self.die!()
     else:
       match i.kind:
         STRUCT:
           for f in i.fields:
             let a = self.add!("%a", f.off)
-            let b = self.add!("%b", f.off)
-            self.eq_part!(f.ty, a, b, no)
+            self.eq_part!(f.ty, a, self.add!("%b", f.off), no)
         UNION:
           let x = self.l!("loadl %a")
           let y = self.l!("loadl %b")
@@ -1388,8 +1314,7 @@ struct Gen:
           for m in i.parts:
             let other = self.when!(tag, m)
             let a = self.add!("%a", 8)
-            let b = self.add!("%b", 8)
-            self.eq_part!(m, a, b, no)
+            self.eq_part!(m, a, self.add!("%b", 8), no)
             self.otherwise!(end, other)
           self.done!(end)
         SIMD:
@@ -1403,8 +1328,7 @@ struct Gen:
           let b = self.view!("%b", i.n)
           let k = self.each!(a)
           let x = self.element_of!(e, a, k.i)
-          let y = self.element_of!(e, b, k.i)
-          self.eq_part!(e, x, y, no)
+          self.eq_part!(e, x, self.element_of!(e, b, k.i), no)
           self.next!(k)
         LIST | SOA:
           let e = i.parts[0]
@@ -1419,12 +1343,10 @@ struct Gen:
           let k = self.each!("%a")
           if i.kind == SOA:
             let x = self.row!(e, "%a", k.i)
-            let y = self.row!(e, "%b", k.i)
-            self.eq_part!(e, x, y, no)
+            self.eq_part!(e, x, self.row!(e, "%b", k.i), no)
           else:
             let x = self.element_of!(e, "%a", k.i)
-            let y = self.element_of!(e, "%b", k.i)
-            self.eq_part!(e, x, y, no)
+            self.eq_part!(e, x, self.element_of!(e, "%b", k.i), no)
           self.next!(k)
         _ -> ()
     self.o!("ret 1")
@@ -1438,8 +1360,7 @@ struct Gen:
     match i.kind:
       STRUCT:
         for f in i.fields:
-          let a = self.add!("%a", f.off)
-          self.hash_at!(f.ty, a, h)
+          self.hash_at!(f.ty, self.add!("%a", f.off), h)
       UNION:
         let tag = self.l!("loadl %a")
         let end = self.label!()
@@ -1450,35 +1371,29 @@ struct Gen:
           let name = self.ts.all[m].key
           self.store_int!(str(Int(fnv(name))), s)
           self.hash_at!(INT, s, h)
-          let a = self.add!("%a", 8)
-          self.hash_at!(m, a, h)
+          self.hash_at!(m, self.add!("%a", 8), h)
           self.otherwise!(end, no)
         self.done!(end)
       _:
         let e = i.parts[0]
         let l = if i.kind == ARRAY then self.view!("%a", i.n) else "%a"
-        let n = self.add!(l, 8)
-        self.hash_at!(INT, n, h)
+        self.hash_at!(INT, self.add!(l, 8), h)
         let k = self.each!(l)
-        let a = self.element_of!(e, l, k.i)
-        self.hash_at!(e, a, h)
+        self.hash_at!(e, self.element_of!(e, l, k.i), h)
         self.next!(k)
-    let r = self.l!("loadl " + h)
-    self.o!("ret " + r)
+    self.o!("ret " + self.l!("loadl " + h))
 
   # Writes `, ` unless this is the first round.
   fn comma(self: inout Self, i: Str):
     let first = self.label!()
     let more = self.label!()
-    let c = self.op!("w", "ceql {i}, 0")
-    self.jnz!(c, first, more)
+    self.jnz!(self.op!("w", "ceql {i}, 0"), first, more)
     self.place!(more)
     self.show_lit!(", ")
     self.jmp!(first)
     self.place!(first)
   fn show_at(self: inout Self, t: Int, a: Str):
-    let r = self.load!(t, a)
-    self.show_inner!(t, r)
+    self.show_inner!(t, self.load!(t, a))
   fn show_body(self: inout Self, t: Int):
     let i = self.ts.all[t]
     if self.ts.is_map(t):
@@ -1492,8 +1407,7 @@ struct Gen:
       for j in 0..fs.len():
         if j > 0:
           self.show_lit!(": ")
-        let q = self.add!(a, fs[j].off)
-        self.show_at!(fs[j].ty, q)
+        self.show_at!(fs[j].ty, self.add!(a, fs[j].off))
       self.next!(k)
       self.show_lit!("}}")
       return ()
@@ -1506,8 +1420,7 @@ struct Gen:
         for j in 0..i.fields.len():
           let f = i.fields[j]
           self.show_lit!((if j > 0 then ", " else "") + f.name + ": ")
-          let a = self.add!("%a", f.off)
-          self.show_at!(f.ty, a)
+          self.show_at!(f.ty, self.add!("%a", f.off))
         if i.fields.len() > 0:
           self.show_lit!(")")
       UNION:
@@ -1515,8 +1428,7 @@ struct Gen:
         let end = self.label!()
         for m in i.parts:
           let no = self.when!(tag, m)
-          let q = self.add!("%a", 8)
-          self.show_at!(m, q)
+          self.show_at!(m, self.add!("%a", 8))
           self.otherwise!(end, no)
         self.done!(end)
       SIMD:
@@ -1529,8 +1441,7 @@ struct Gen:
           # A lane of a mask is all ones or all zeros, so its first byte tells.
           if i.flag:
             let b = self.l!("loadub " + a)
-            let r = self.flag!("cnel {b}, 0")
-            self.show_inner!(BOOL, r)
+            self.show_inner!(BOOL, self.flag!("cnel {b}, 0"))
           else:
             self.show_at!(i.parts[0], a)
         self.show_lit!(")")
@@ -1541,11 +1452,9 @@ struct Gen:
         let k = self.each!(l)
         self.comma!(k.i)
         if i.kind == SOA:
-          let r = self.row!(e, "%a", k.i)
-          self.show_inner!(e, r)
+          self.show_inner!(e, self.row!(e, "%a", k.i))
         else:
-          let a = self.element_of!(e, l, k.i)
-          self.show_at!(e, a)
+          self.show_at!(e, self.element_of!(e, l, k.i))
         self.next!(k)
         self.show_lit!("]")
 
@@ -1554,22 +1463,19 @@ struct Gen:
     match i.kind:
       STRUCT:
         for f in i.fields:
-          let a = self.add!("%a", f.off)
-          self.dump_part!(f.ty, a)
+          self.dump_part!(f.ty, self.add!("%a", f.off))
       UNION:
         let tag = self.l!("loadl %a")
         let end = self.label!()
         for j in 0..i.parts.len():
           let no = self.when!(tag, i.parts[j])
           self.o!("call $rt_dump_int(l " + str(j) + ")")
-          let a = self.add!("%a", 8)
-          self.dump_part!(i.parts[j], a)
+          self.dump_part!(i.parts[j], self.add!("%a", 8))
           self.otherwise!(end, no)
         self.done!(end)
       ARRAY:
         let size = self.ts.size(i.parts[0])
-        let a = self.view!("%a", i.n)
-        self.dump_each!(i.parts[0], a, size)
+        self.dump_each!(i.parts[0], self.view!("%a", i.n), size)
       LIST:
         let n = self.cell!("%a", 8)
         self.o!("call $rt_dump_int(l {n})")
@@ -1583,8 +1489,7 @@ struct Gen:
         self.o!("call $rt_dump(l {q}, l {n})")
   fn dump_each(self: inout Self, t: Int, l: Str, size: Int):
     let k = self.each!(l)
-    let a = self.element!(l, k.i, size)
-    self.dump_part!(t, a)
+    self.dump_part!(t, self.element!(l, k.i, size))
     self.next!(k)
 
   # Writes a random value to %d.
@@ -1595,37 +1500,30 @@ struct Gen:
       let s = self.slot!(24)
       self.gen_part!(et, s)
       let f = self.struct_fn(p, t, "from").expect("Map.from")
-      let sym = self.instance!(p, f)
-      let r = self.emit_call!(sym, "", [Pass(t: et, r: s)], t)
-      self.store!(t, r, "%d")
+      self.store!(t, self.emit_call!(self.instance!(p, f), "", [Pass(t: et, r: s)], t), "%d")
       self.drop_at!(et, s)
       return ()
     match i.kind:
       STRUCT:
         for f in i.fields:
-          let d = self.add!("%d", f.off)
-          self.gen_part!(f.ty, d)
+          self.gen_part!(f.ty, self.add!("%d", f.off))
       UNION:
         let k = self.l!("call $rt_gen_below(l " + str(i.parts.len()) + ")")
         let end = self.label!()
         for j in 0..i.parts.len():
           let yes = self.label!()
           let no = self.label!()
-          let c = self.op!("w", "ceql " + k + ", " + str(j))
-          self.jnz!(c, yes, no)
+          self.jnz!(self.op!("w", "ceql " + k + ", " + str(j)), yes, no)
           self.place!(yes)
-          let tag = self.tag!(i.parts[j])
-          self.store_int!(tag, "%d")
-          let d = self.add!("%d", 8)
-          self.gen_part!(i.parts[j], d)
+          self.store_int!(self.tag!(i.parts[j]), "%d")
+          self.gen_part!(i.parts[j], self.add!("%d", 8))
           self.otherwise!(end, no)
         self.done!(end)
       ARRAY:
         let size = self.ts.size(i.parts[0])
         let d = self.view!("%d", i.n)
         let k = self.each!(d)
-        let q = self.element!(d, k.i, size)
-        self.gen_part!(i.parts[0], q)
+        self.gen_part!(i.parts[0], self.element!(d, k.i, size))
         self.next!(k)
       LIST:
         self.list_head!("%d", "0", "0")
@@ -1634,17 +1532,14 @@ struct Gen:
         let end = self.label!()
         self.jmp!(top)
         self.place!(top)
-        let c = self.l!("call $rt_gen_more()")
-        self.jnz!(c, body, end)
+        self.jnz!(self.l!("call $rt_gen_more()"), body, end)
         self.place!(body)
         let size = self.ts.size(i.parts[0])
         self.o!("call $rt_grow(l %d, l " + str(size) + ")")
         let np = self.add!("%d", 8)
         let n = self.l!("loadl " + np)
-        let d = self.element!("%d", n, size)
-        self.gen_part!(i.parts[0], d)
-        let more = self.l!("add {n}, 1")
-        self.store_int!(more, np)
+        self.gen_part!(i.parts[0], self.element!("%d", n, size))
+        self.store_int!(self.l!("add {n}, 1"), np)
         self.jmp!(top)
         self.place!(end)
       _ -> self.o!("call $rt_gen_str(l %d)")

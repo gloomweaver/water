@@ -110,21 +110,17 @@ fn signed(neg: Bool, n: U64) -> Num:
 fn bits(a: Num) -> U64:
   if a.neg then 0 - a.n else a.n
 fn less(a: Num, b: Num) -> Bool:
-  if a.neg != b.neg:
-    return a.neg
+  return a.neg if a.neg != b.neg
   if a.neg then b.n < a.n else a.n < b.n
 fn plus(a: Num, b: Num) -> Num?:
   if a.neg == b.neg:
     let sum = a.n + b.n
-    if sum < a.n:
-      return None
+    return None if sum < a.n
     return Num(neg: a.neg, n: sum)
-  if a.n >= b.n:
-    return signed(a.neg, a.n - b.n)
+  return signed(a.neg, a.n - b.n) if a.n >= b.n
   signed(b.neg, b.n - a.n)
 fn times(a: Num, b: Num) -> Num?:
-  if a.n != 0 and a.n * b.n / a.n != b.n:
-    return None
+  return None if a.n != 0 and a.n * b.n / a.n != b.n
   signed(a.neg != b.neg, a.n * b.n)
 fn minus(a: Num) -> Num:
   signed(not a.neg, a.n)
@@ -146,12 +142,10 @@ fn apply(op: Str, a: Num, b: Num) -> Num?:
     "<=" -> truth(not less(b, a))
     ">=" -> truth(not less(a, b))
     "<<":
-      if b.neg or b.n > 63:
-        return None
+      return None if b.neg or b.n > 63
       times(a, Num(neg: false, n: U64(1) << b.n))
     ">>":
-      if b.neg or b.n > 63:
-        return None
+      return None if b.neg or b.n > 63
       # Rounds down
       let part = a.n >> b.n
       signed(a.neg, if a.neg and part << b.n != a.n then part + 1 else part)
@@ -159,10 +153,8 @@ fn apply(op: Str, a: Num, b: Num) -> Num?:
     "-" -> plus(a, minus(b))
     "*" -> times(a, b)
     _:
-      if b.n == 0:
-        return None
-      if op == "/":
-        return signed(a.neg != b.neg, a.n / b.n)
+      return None if b.n == 0
+      return signed(a.neg != b.neg, a.n / b.n) if op == "/"
       signed(a.neg, a.n % b.n)
 
 # How tightly an operator binds, or -1
@@ -223,8 +215,7 @@ struct Parser:
     yes
   # The name at the cursor, or nothing
   fn id(self) -> Str:
-    if self.p < self.t.len() and self.t[self.p].kind == ID:
-      return self.t[self.p].s
+    return self.t[self.p].s if self.p < self.t.len() and self.t[self.p].kind == ID
     ""
   # Skips a bracketed group that starts here.
   fn skip_group(self: inout Self):
@@ -238,8 +229,7 @@ struct Parser:
             depth -= 1
           _ -> ()
       self.p += 1
-      if depth <= 0:
-        return ()
+      return if depth <= 0
   fn skip_optional_group(self: inout Self):
     if self.sees("("):
       self.skip_group!()
@@ -353,23 +343,17 @@ struct Parser:
   fn member_list(self: inout Self, end: Int, out: inout [Member]) -> () | Unread:
     while self.p < end:
       let base = self.specs!()?
-      if self.sees(";"):
-        return Unread(msg: "a member without a name")
+      return Unread(msg: "a member without a name") if self.sees(";")
       while true:
         self.array = false
         let d = self.declarator!(base.ty, base.constant, 0)?
-        if self.array:
-          return Unread(msg: "an array")
-        if self.sees(":"):
-          return Unread(msg: "a bit field")
+        return Unread(msg: "an array") if self.array
+        return Unread(msg: "a bit field") if self.sees(":")
         self.extras!()
-        if d.name == "":
-          return Unread()
+        return Unread() if d.name == ""
         out.push!(Member(name: d.name, ty: d.ty))
-        if self.eat!(";"):
-          break
-        if not self.eat!(","):
-          return Unread()
+        break if self.eat!(";")
+        return Unread() if not self.eat!(",")
 
   fn enumeration(self: inout Self) -> CTy | Unread:
     self.p += 1
@@ -380,21 +364,18 @@ struct Parser:
     if self.eat!(":"):
       let of = self.specs!()?
       t = of.ty
-    if not self.eat!("{{"):
-      return t
+    return t if not self.eat!("{{")
     var next: Num? = num(0)
     while not self.eat!("}}"):
       let n = self.id()
-      if n == "":
-        return Unread()
+      return Unread() if n == ""
       self.p += 1
       self.extras!()
       if self.eat!("="):
         let from = self.p
         var depth = 0
         while depth > 0 or not self.sees(",") and not self.sees("}}"):
-          if self.p >= self.t.len():
-            return Unread()
+          return Unread() if self.p >= self.t.len()
           if self.sees("("):
             depth += 1
           else if self.sees(")"):
@@ -411,8 +392,7 @@ struct Parser:
 
   # A name, if there is one, and the type around it
   fn declarator(self: inout Self, base: CTy, constant: Bool, depth: Int) -> Declarator | Unread:
-    if depth > 50:
-      return Unread()
+    return Unread() if depth > 50
     var ty = base
     var fixed = constant
     while true:
@@ -438,8 +418,7 @@ struct Parser:
       name = self.id()
       self.p += 1
     ty = self.suffix!(ty, fixed, depth)?
-    if inner < 0:
-      return Declarator(name: name, ty: ty)
+    return Declarator(name: name, ty: ty) if inner < 0
     let end = self.p
     self.p = inner
     let d = self.declarator!(ty, false, depth + 1)?
@@ -447,16 +426,13 @@ struct Parser:
     d
   # The operator or name at the cursor
   fn word(self) -> Str:
-    if self.p < self.t.len() and (self.t[self.p].kind == OP or self.t[self.p].kind == ID):
-      return self.t[self.p].s
+    return self.t[self.p].s if self.p < self.t.len() and (self.t[self.p].kind == OP or self.t[self.p].kind == ID)
     ""
   # Whether a `(` starts a nested declarator, and not parameters
   fn is_nested(self) -> Bool:
-    if not self.sees("(") or self.p + 1 >= self.t.len():
-      return false
+    return false if not self.sees("(") or self.p + 1 >= self.t.len()
     let t = self.t[self.p + 1]
-    if t.kind == OP:
-      return t.s == "*" or t.s == "(" or t.s == "^"
+    return t.s == "*" or t.s == "(" or t.s == "^" if t.kind == OP
     match t.s:
       "const" | "struct" | "union" | "enum" | "volatile" | "register" -> false
       _ -> t.kind == ID and not self.types.has(t.s) and not is_type_word(t.s)
@@ -468,8 +444,7 @@ struct Parser:
       # Arrays appear only as parameters or behind pointers, where they act as pointers to the element.
       let e = self.suffix!(ty, constant, depth)?
       return pointer(e, constant)
-    if not self.eat!("("):
-      return ty
+    return ty if not self.eat!("(")
     var all = [ty]
     var variadic = false
     if self.sees("void") and self.is_at(")", 1):
@@ -482,21 +457,17 @@ struct Parser:
       let d = self.declarator!(s.ty, s.constant, depth + 1)?
       self.extras!()
       if d.ty.kind == prog.C_FN then all.push!(pointer(d.ty, false)) else all.push!(d.ty)
-      if self.sees(")"):
-        continue
-      if not self.eat!(","):
-        return Unread()
+      continue if self.sees(")")
+      return Unread() if not self.eat!(",")
     CTy(kind: prog.C_FN, flag: variadic, inner: all)
 
   fn declaration(self: inout Self, mac: Bool) -> () | Unread:
-    if self.sees("_Static_assert") or self.sees("static_assert"):
-      return Unread()
+    return Unread() if self.sees("_Static_assert") or self.sees("static_assert")
     let base = self.specs!()?
     while not self.eat!(";"):
       let d = self.declarator!(base.ty, base.constant, 0)?
       var sym = self.extras!()
-      if d.name == "":
-        return Unread()
+      return Unread() if d.name == ""
       if base.typedef:
         self.types.set!(d.name, d.ty)
       else if d.ty.kind == prog.C_FN:
@@ -510,18 +481,14 @@ struct Parser:
       if self.sees("{{"):
         self.skip_group!()
         return ()
-      if self.sees("="):
-        return Unread()
-      if self.sees(";"):
-        continue
-      if not self.eat!(","):
-        return Unread()
+      return Unread() if self.sees("=")
+      continue if self.sees(";")
+      return Unread() if not self.eat!(",")
   # Reads all declarations, and steps over the ones it does not understand.
   fn all(self: inout Self, mac: Bool):
     while self.p < self.t.len():
       let from = self.p
-      if self.eat!(";"):
-        continue
+      continue if self.eat!(";")
       if self.eat!("__water_pack"):
         self.packed = self.sees("on")
         self.p += 1
@@ -533,8 +500,7 @@ struct Parser:
           self.skip_declaration!()
   fn skip_declaration(self: inout Self):
     while not self.eat!(";"):
-      if self.p >= self.t.len():
-        break
+      break if self.p >= self.t.len()
       let body = self.sees("{{")
       if body or self.sees("(") or self.sees("["):
         self.skip_group!()
@@ -552,14 +518,11 @@ struct Parser:
   fn eval(self, t: [Tok], depth: Int) -> Num?:
     var i = 0
     let v = self.binary(t, &i, 0, depth)?
-    if i == t.len():
-      return v
+    return v if i == t.len()
     None
   fn binary(self, t: [Tok], i: inout Int, lv: Int, depth: Int) -> Num?:
-    if depth > 60:
-      return None
-    if lv == 10:
-      return self.unary(t, &i, depth)
+    return None if depth > 60
+    return self.unary(t, &i, depth) if lv == 10
     var a = self.binary(t, &i, lv + 1, depth)?
     while i < t.len() and t[i].kind == OP and level(t[i].s) == lv:
       let op = t[i].s
@@ -568,22 +531,18 @@ struct Parser:
       a = apply(op, a, b)?
     a
   fn unary(self, t: [Tok], i: inout Int, depth: Int) -> Num?:
-    if i >= t.len():
-      return None
+    return None if i >= t.len()
     let x = t[i]
     i += 1
     match x.kind:
       NUM -> whole(x.s)
       CHR:
         let b = c_bytes(x.s)
-        if b.len() != 1:
-          return None
+        return None if b.len() != 1
         num(Int(I8(b[0])))
       ID:
-        if self.consts.has(x.s):
-          return self.consts[x.s]
-        if self.defines.has(x.s):
-          return self.eval(self.defines[x.s], depth + 1)
+        return self.consts[x.s] if self.consts.has(x.s)
+        return self.eval(self.defines[x.s], depth + 1) if self.defines.has(x.s)
         None
       OP:
         match x.s:
@@ -595,31 +554,26 @@ struct Parser:
           "(":
             let v = self.binary(t, &i, 0, depth + 1)?
             i += 1
-            if i <= t.len() and t[i - 1].kind == OP and t[i - 1].s == ")":
-              return v
+            return v if i <= t.len() and t[i - 1].kind == OP and t[i - 1].s == ")"
             None
           _ -> None
       _ -> None
 
   # The value of a `#define`
   fn constant(self, t: [Tok], depth: Int) -> Value?:
-    if t.is_empty() or depth > 20:
-      return None
+    return None if t.is_empty() or depth > 20
     let v = self.eval(t, 0)
-    if v is Num:
-      return integer(v)
+    return integer(v) if v is Num
     let n = t.len()
     if n == 1 and t[0].kind == ID:
-      if not self.defines.has(t[0].s):
-        return None
+      return None if not self.defines.has(t[0].s)
       return self.constant(self.defines[t[0].s], depth + 1)
     if n > 1 and t[0].kind == OP and t[0].s == "(" and t[n - 1].kind == OP and t[n - 1].s == ")":
       return self.constant(t[1..n - 1], depth + 1)
     if n == 2 and t[0].kind == OP and t[0].s == "-" and t[1].kind == NUM:
       let v = self.constant(t[1..2], depth)?
       return Value(ty: v.ty, kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: v.kind)]))
-    if n == 1 and t[0].kind == NUM and not t[0].s.starts_with("0x"):
-      return decimal(t[0].s)
+    return decimal(t[0].s) if n == 1 and t[0].kind == NUM and not t[0].s.starts_with("0x")
     var b = []
     for x in t:
       match x.kind:
@@ -627,8 +581,7 @@ struct Parser:
           for c in c_bytes(x.s):
             b.push!(c)
         ID:
-          if not self.defines.has(x.s):
-            return None
+          return None if not self.defines.has(x.s)
           match self.constant(self.defines[x.s], depth + 1)?.kind:
             s: ast.Text:
               let s = reader.unescape(s.text)
@@ -656,14 +609,10 @@ fn from_words(ws: [Str]) -> CTy:
   let plus = not ws.contains("unsigned")
   if ws.contains("_Complex") or ws.contains("__int128") or ws.contains("double") and ws.contains("long"):
     return CTy(kind: prog.C_OTHER, name: ws.join(" "))
-  if ws.contains("void"):
-    return CTy(kind: prog.C_VOID)
-  if ws.contains("_Bool") or ws.contains("bool"):
-    return CTy(kind: prog.C_BOOL)
-  if ws.contains("float"):
-    return CTy(kind: prog.C_F32)
-  if ws.contains("double"):
-    return CTy(kind: prog.C_F64)
+  return CTy(kind: prog.C_VOID) if ws.contains("void")
+  return CTy(kind: prog.C_BOOL) if ws.contains("_Bool") or ws.contains("bool")
+  return CTy(kind: prog.C_F32) if ws.contains("float")
+  return CTy(kind: prog.C_F64) if ws.contains("double")
   var bits = 32
   # Plain `char` counts as signed, which matters only when it is returned.
   if ws.contains("char"):
@@ -692,34 +641,27 @@ fn whole(s: Str) -> Num?:
     from = 2
   else if d.len() > 1 and d.starts_with("0"):
     base = 8
-  if from >= d.len():
-    return None
+  return None if from >= d.len()
   var n: U64 = 0
   for i in from..d.len():
-    if not reader.is_hex(d[i]):
-      return None
+    return None if not reader.is_hex(d[i])
     let x = U64(reader.hex(d[i..i + 1]))
-    if x >= base or n > (0xffffffffffffffff - x) / base:
-      return None
+    return None if x >= base or n > (0xffffffffffffffff - x) / base
     n = n * base + x
   Num(neg: false, n: n)
 fn decimal(s: Str) -> Value?:
   match strip(s, "fFlL").parse_float():
     v: F64:
-      if v - v != 0.0:
-        return None
+      return None if v - v != 0.0
       Value(ty: "F64", kind: ast.Num(text: str(v)))
     ParseError -> None
 fn integer(v: Num) -> Value?:
   let max = U64(1) << 63
-  if v.neg and v.n > max:
-    return None
-  if v.neg:
-    return Value(ty: "", kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: ast.Num(text: str(v.n)))]))
+  return None if v.neg and v.n > max
+  return Value(ty: "", kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: ast.Num(text: str(v.n)))])) if v.neg
   Value(ty: if v.n >= max then "U64" else "", kind: ast.Num(text: str(v.n)))
 fn literal(b: [U8]) -> Value?:
-  if not is_utf8(b):
-    return None
+  return None if not is_utf8(b)
   var q = ""
   let s = b.text()
   for i in 0..b.len():
@@ -743,11 +685,9 @@ fn is_utf8(b: [U8]) -> Bool:
       more = 1
     else if c >= 128:
       return false
-    if i + more >= b.len():
-      return false
+    return false if i + more >= b.len()
     for k in 1..more + 1:
-      if b[i + k] >> 6 != 2:
-        return false
+      return false if b[i + k] >> 6 != 2
     i += more + 1
   true
 
@@ -772,15 +712,12 @@ struct Names:
       out.inner[i] = self.fix(out.inner[i])
     out
   fn problem(self, key: Str, depth: Int) -> Str:
-    if not self.structs.has(key):
-      return ", whose members the header does not show"
+    return ", whose members the header does not show" if not self.structs.has(key)
     let r = self.structs[key]
-    if r.why != "":
-      return r.why
+    return r.why if r.why != ""
     for m in r.members:
       let bad = if m.ty.kind == prog.C_STRUCT and depth < 50 then self.problem(m.ty.name, depth + 1) != "" else scalar(m.ty) == ""
-      if bad:
-        return ", whose member `{m.name}` has no Water type"
+      return ", whose member `{m.name}` has no Water type" if bad
     if self.names.has(key) then "" else ", which has no name"
   # The Water name of a type, or nothing
   fn water(self, t: CTy) -> Str:

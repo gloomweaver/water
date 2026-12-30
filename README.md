@@ -147,7 +147,7 @@ Best of several runs, in a Linux arm64 virtual machine. `python3 bench/run.py` r
 | `words`: a million small strings, sorted | 0.41 s, 124 MiB | 0.19 s, 47 MiB |
 
 So C is still 1.1 to 2.2 times as fast. Compiling is quick: hello world takes 12 ms and makes a program of 156 KiB, and the
-compiler, about 12,000 lines of Water, compiles itself in 0.26 s without `--release`.
+compiler, about 12,000 lines of Water, compiles itself in 0.22 s without `--release`.
 
 ## What works, and what does not
 

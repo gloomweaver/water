@@ -58,8 +58,7 @@ struct Env:
   fn tvar(self, name: Str) -> Int:
     var i = self.names.len() - 1
     while i >= 0:
-      if self.names[i] == name:
-        return self.types[i]
+      return self.types[i] if self.names[i] == name
       i -= 1
     -1
 
@@ -76,8 +75,7 @@ struct Pair:
   to: Int
 fn target(to: [Pair], t: Int) -> Int:
   for x in to:
-    if x.from == t:
-      return x.to
+    return x.to if x.from == t
   t
 
 struct Open:
@@ -160,8 +158,7 @@ struct Types:
       s += "," + str(i.parts[k])
       if k < i.modes.len() and i.modes[k] != ast.LET:
         s += "m" + str(i.modes[k])
-    if self.spelled.has(s):
-      return self.spelled[s]
+    return self.spelled[s] if self.spelled.has(s)
     i.key = self.write(i, true)
     self.enter!(s, i)
 
@@ -181,8 +178,7 @@ struct Types:
     let at = p.mods[module].decls[name].at
     self.make!(Info(kind: CAP, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, name: snake(short(name)), size: 8, ptr: true))
   fn struct_of(self: inout Self, p: Prog, module: Int, name: Str, args: [Int]) -> Int:
-    if module == 0 and name == "None":
-      return NONE
+    return NONE if module == 0 and name == "None"
     let at = p.mods[module].decls[name].at
     self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, flag: p.structs[at].fails))
   # Members that are unions themselves are taken apart.
@@ -192,10 +188,8 @@ struct Types:
       for m in self.members(t):
         if m != NEVER and not self.any_same(out, m):
           out.push!(m)
-    if out.is_empty():
-      return NEVER
-    if out.len() == 1:
-      return out[0]
+    return NEVER if out.is_empty()
+    return out[0] if out.len() == 1
     self.make!(Info(kind: UNION, parts: out))
 
   # ---- questions
@@ -220,8 +214,7 @@ struct Types:
     assert(self.all[t].size >= 0)
     self.all[t].ptr
   fn members(self, t: Int) -> [Int]:
-    if self.all[t].kind == UNION:
-      return self.all[t].parts
+    return self.all[t].parts if self.all[t].kind == UNION
     [t]
   # Whether `?` returns a value of this type instead of going on with it
   fn fails(self, t: Int) -> Bool:
@@ -257,27 +250,23 @@ struct Types:
   fn field(self, t: Int, name: Str) -> Int:
     let fs = self.all[t].fields
     for i in 0..fs.len():
-      if fs[i].name == name:
-        return i
+      return i if fs[i].name == name
     -1
   # A bundle's member with this name, or -1
   fn member(self, t: Int, name: Str) -> Int:
     if self.all[t].kind == CAPS:
       let ts = self.all[t].parts
       for i in 0..ts.len():
-        if self.all[ts[i]].name == name:
-          return i
+        return i if self.all[ts[i]].name == name
     -1
   fn covers(self, have: Int, need: Int) -> Bool:
-    if not self.is_cap(need):
-      return false
+    return false if not self.is_cap(need)
     let hs = self.caps(have)
     not reader.any(self.caps(need), n => not self.any_same(hs, n))
 
   # Capabilities and arenas are bound to a scope, so they cannot be stored or returned.
   fn scoped(self, t: Int) -> Bool:
-    if t == ARENA:
-      return true
+    return true if t == ARENA
     let i = self.all[t]
     match i.kind:
       CAP | CAPS -> true
@@ -304,17 +293,14 @@ struct Types:
       LIST | SOA | ARRAY -> ok(i, t) and self.all_parts(i.parts[0], &seen, ok)
       UNION:
         for m in i.parts:
-          if not self.all_parts(m, &seen, ok):
-            return false
+          return false if not self.all_parts(m, &seen, ok)
         true
       STRUCT:
         # A struct that contains itself in a list is as good as its other parts.
-        if seen.contains(i.canon):
-          return true
+        return true if seen.contains(i.canon)
         seen.push!(i.canon)
         for f in i.fields:
-          if not self.all_parts(f.ty, &seen, ok):
-            return false
+          return false if not self.all_parts(f.ty, &seen, ok)
         true
       _ -> ok(i, t)
   fn can_compare(self, t: Int) -> Bool:
@@ -324,24 +310,20 @@ struct Types:
     )
   # Why a type cannot be the key of a map, or nothing
   fn no_key(self, t: Int, seen: inout [Int]) -> Str:
-    if t == SINGLE or t == DOUBLE:
-      return "a float can be unequal to itself"
+    return "a float can be unequal to itself" if t == SINGLE or t == DOUBLE
     let i = self.all[t]
     if t == ARENA or t == AST or i.kind == FN or i.kind == CHAN or i.kind == CAP or i.kind == CAPS or i.kind == SOA or i.kind == SIMD or self.is_map(t):
       return "a `" + self.show(t) + "` has no hash"
     if i.kind == STRUCT:
-      if seen.contains(i.canon):
-        return ""
+      return "" if seen.contains(i.canon)
       seen.push!(i.canon)
       for f in i.fields:
         let why = self.no_key(f.ty, &seen)
-        if why != "":
-          return why
+        return why if why != ""
       return ""
     for m in i.parts:
       let why = self.no_key(m, &seen)
-      if why != "":
-        return why
+      return why if why != ""
     ""
 
   # ---- text
@@ -357,8 +339,7 @@ struct Types:
   fn write(self, i: Info, key: Bool) -> Str:
     if i.kind == LATER:
       return if key then i.key else "_"
-    if i.kind == SCALAR or i.kind == INTEGER:
-      return i.key
+    return i.key if i.kind == SCALAR or i.kind == INTEGER
     var ps = self.texts(i.parts, key)
     let args = if ps.is_empty() then "" else "<" + ps.join(", ") + ">"
     let name = if key then i.id else short(i.id)
@@ -402,8 +383,7 @@ struct Types:
     t == l or reader.any(self.all[t].parts, m => self.mentions(m, l))
   # Makes `a` and `b` one type if only open types stand in the way.
   fn settle(self: inout Self, p: Prog, a: Int, b: Int, pos: Pos) -> Bool | Error:
-    if self.same(a, b):
-      return true
+    return true if self.same(a, b)
     if self.all[a].kind == LATER:
       self.bind!(p, a, b, pos)?
       return true
@@ -415,12 +395,10 @@ struct Types:
     if x.kind != y.kind or x.kind == UNION or x.id != y.id or x.n != y.n or x.parts.len() != y.parts.len():
       return false
     for i in 0..x.parts.len():
-      if not self.settle!(p, x.parts[i], y.parts[i], pos)?:
-        return false
+      return false if not self.settle!(p, x.parts[i], y.parts[i], pos)?
     true
   fn bind(self: inout Self, p: Prog, l: Int, t: Int, pos: Pos) -> () | Error:
-    if self.mentions(t, l):
-      return reader.fail("E100", pos, "this would make a list or map that contains itself")
+    return reader.fail("E100", pos, "this would make a list or map that contains itself") if self.mentions(t, l)
     var to = [Pair(from: l, to: t)]
     var i = 0
     while i < self.all.len():
@@ -450,8 +428,7 @@ struct Types:
 
   # Fills in the fields of a struct as far as their types can be found.
   fn find_fields(self: inout Self, p: Prog, t: Int):
-    if self.all[t].kind != STRUCT or self.all[t].known:
-      return ()
+    return if self.all[t].kind != STRUCT or self.all[t].known
     self.all[t].known = true
     let env = self.env_of(p, t)
     let d = self.all[t].decl
@@ -470,8 +447,7 @@ struct Types:
         let t = (self.pending.pop!()).expect("a type")
         self.lay_out!(p, t)
   fn lay_out(self: inout Self, p: Prog, t: Int):
-    if self.all[t].size != -1:
-      return ()
+    return if self.all[t].size != -1
     # A type that contains itself ends here. `check` reports it.
     self.all[t].size = -2
     let kind = self.all[t].kind
@@ -572,8 +548,7 @@ struct Types:
       n: ast.Number -> reader.fail("E111", Pos(), "a number (`" + n.text + "`) is not a type argument here")
       m: ast.TyMacro -> reader.fail("E091", m.name.pos, "no macro named `" + m.name.s + "`")
       s: ast.Slice:
-        let of = self.resolve!(p, s.of[0], env)?
-        self.list!(of)
+        self.list!(self.resolve!(p, s.of[0], env)?)
       u: ast.Union:
         let ts = self.resolve_all!(p, u.members, env)?
         for i in 0..ts.len():
@@ -601,12 +576,9 @@ struct Types:
       let need = if f.decl.kind == prog.CAP then f.decl.at else -1
       if need >= 0 and p.caps[need].generics.len() != c.args.len():
         return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")
-      if need >= 0:
-        let args = self.resolve_all!(p, c.args, env)?
-        return self.cap_of!(p, f.module, f.name, args)
+      return self.cap_of!(p, f.module, f.name, self.resolve_all!(p, c.args, env)?) if need >= 0
       if f.decl.kind == prog.BUNDLE:
-        if c.args.len() > 0:
-          return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)")
+        return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)") if c.args.len() > 0
         var ts = []
         var open = []
         self.bundle!(p, f.module, f.name, &open, &ts)?
@@ -624,26 +596,20 @@ struct Types:
     if t.name == "Array" or t.name == "Simd" or t.name == "Mask":
       if t.args.len() == 2:
         let n = t.args[1].kind
-        if n is ast.Number:
-          return self.fixed!(p, t, n.text, env)
+        return self.fixed!(p, t, n.text, env) if n is ast.Number
       let sample = if t.name == "Array" then "write `Array<Type, 16>`, with a number" else "write `" + t.name + "<Type, 16>`, with a number"
       return reader.fail("E111", t.pos, sample)
     let args = self.resolve_all!(p, t.args, env)?
     if args.is_empty():
       let v = env.tvar(t.name)
-      if v >= 0:
-        return v
+      return v if v >= 0
       let b = prim(t.name)
-      if b >= 0:
-        return b
-      if t.name == "Self" and env.own >= 0:
-        return env.own
+      return b if b >= 0
+      return env.own if t.name == "Self" and env.own >= 0
     if t.name == "SoA" and args.len() == 1:
-      if self.kind(args[0]) != STRUCT:
-        return reader.fail("E111", t.pos, "`SoA<T>` needs a struct")
+      return reader.fail("E111", t.pos, "`SoA<T>` needs a struct") if self.kind(args[0]) != STRUCT
       return self.soa!(args[0])
-    if t.name == "Chan" and args.len() == 1:
-      return self.chan_of!(args[0], t.pos)
+    return self.chan_of!(args[0], t.pos) if t.name == "Chan" and args.len() == 1
     let f = p.find(env.module, t.name, t.mark) else:
       return reader.fail("E101", t.pos, "no type named `" + t.name + "`")
     var want = 0
@@ -658,8 +624,7 @@ struct Types:
         return reader.fail("E101", t.pos, "`" + f.name + "` is not a type")
     if want != args.len():
       return reader.fail("E111", t.pos, "`" + f.name + "` takes " + str(want) + " type argument(s)")
-    if f.decl.kind == prog.STRUCT:
-      return self.struct_of!(p, f.module, f.name, args)
+    return self.struct_of!(p, f.module, f.name, args) if f.decl.kind == prog.STRUCT
     let a = p.aliases[f.decl.at]
     self.resolve!(p, a.ty, Env(module: f.module, names: plain(a.generics), types: args))
 
@@ -669,8 +634,7 @@ struct Types:
       let k = count(n)
       if k == 0 or k > MAX_ARRAY:
         return reader.fail("E111", t.pos, "an array holds between 1 and " + str(MAX_ARRAY) + " values")
-      let of = self.resolve!(p, t.args[0], env)?
-      return self.array!(of, k)
+      return self.array!(self.resolve!(p, t.args[0], env)?, k)
     let e = self.resolve!(p, t.args[0], env)?
     if not self.is_int(e) and e != SINGLE and e != DOUBLE:
       return reader.fail("E111", t.pos, "`" + t.name + "` holds integers or floats, not `" + self.show(e) + "`")
@@ -690,8 +654,7 @@ struct Types:
   fn ty_in(self: inout Self, p: Prog, ty: ast.Ty, env: Env, pos: Pos) -> Int | Error:
     match self.resolve!(p, ty, env):
       e: Error:
-        if e.pos.line == 0:
-          return reader.fail(e.code, pos, e.msg)
+        return reader.fail(e.code, pos, e.msg) if e.pos.line == 0
         e
       t: Int:
         self.check!(p, t, pos)?
@@ -700,8 +663,7 @@ struct Types:
 
   fn check(self: inout Self, p: Prog, t: Int, pos: Pos) -> () | Error:
     let c = self.all[t].canon
-    if self.all[c].checked:
-      return ()
+    return if self.all[c].checked
     self.all[c].checked = true
     self.depth += 1
     self.check_parts!(p, t, pos)?
@@ -722,8 +684,7 @@ struct Types:
         let d = self.all[t].decl
         for f in p.structs[d].fields:
           let x = self.ty_in!(p, f.ty, env, f.name.pos)?
-          if self.scoped(x):
-            return reader.fail("E105", f.name.pos, "a struct cannot hold `" + self.show(x) + "`")
+          return reader.fail("E105", f.name.pos, "a struct cannot hold `" + self.show(x) + "`") if self.scoped(x)
       return self.finite!(p, t, [], pos)
     let what = match kind:
       LIST | SOA -> "a list"
@@ -734,8 +695,7 @@ struct Types:
       let m = self.part(t, i)
       if kind != CAP and kind != CAPS and kind != SIMD:
         self.check!(p, m, pos)?
-      if what != "" and self.scoped(m):
-        return reader.fail("E105", pos, what + " cannot hold `" + self.show(m) + "`")
+      return reader.fail("E105", pos, what + " cannot hold `" + self.show(m) + "`") if what != "" and self.scoped(m)
     if kind == ARRAY:
       self.finite!(p, t, [], pos)?
       self.lay_out!(p, t)
@@ -775,9 +735,7 @@ fn count(text: Str) -> Int:
     _ -> 10
   var n = 0
   for i in (if base == 10 then 0 else 2)..s.len():
-    if not reader.is_hex(s[i]):
-      return MAX_ARRAY + 1
+    return MAX_ARRAY + 1 if not reader.is_hex(s[i])
     n = n * base + reader.hex(s[i..i + 1])
-    if n > MAX_ARRAY:
-      return n
+    return n if n > MAX_ARRAY
   n

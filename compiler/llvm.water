@@ -143,8 +143,7 @@ struct Llvm:
     for k in from..i.args.len():
       if i.args[k].starts_with("$"):
         self.by_address!(i.args[k])
-    if from == 0 or not i.args[0].starts_with("$"):
-      return ()
+    return if from == 0 or not i.args[0].starts_with("$")
     let n = i.args[0]
     if not self.sigs.has(n) or not self.sigs[n].called:
       let at = self.up.len()
@@ -171,15 +170,11 @@ struct Llvm:
   fn val(self: inout Self, a: Str, want: Str) -> Str:
     if a.starts_with("$"):
       return if want == "p" then global(a) else "ptrtoint (ptr {global(a)} to i64)"
-    if not a.starts_with("%"):
-      return number(a, want)
+    return number(a, want) if not a.starts_with("%")
     let have = self.kind(a)
-    if have == want:
-      return a
-    if want == "p":
-      return self.temp!("inttoptr i64 {a} to ptr")
-    if have == "p":
-      return self.temp!("ptrtoint ptr {a} to " + name(want))
+    return a if have == want
+    return self.temp!("inttoptr i64 {a} to ptr") if want == "p"
+    return self.temp!("ptrtoint ptr {a} to " + name(want)) if have == "p"
     self.temp!("trunc i64 {a} to i32")
   # The same with its type in front
   fn typed(self: inout Self, a: Str, want: Str) -> Str:
@@ -251,17 +246,14 @@ struct Llvm:
       "extsw" | "extuw":
         let x = self.typed!(i.args[0], "w")
         # `extuw` can give an address only by a wrong guess.
-        let r = self.temp!(extend(i.op == "extsw") + " {x} to i64")
-        self.give!(to, r)
+        self.give!(to, self.temp!(extend(i.op == "extsw") + " {x} to i64"))
       "ctz" | "clz":
         let x = self.typed!(i.args[0], "l")
         let f = if i.op == "ctz" then "cttz" else "ctlz"
-        let r = self.temp!("call i64 @llvm.{f}.i64({x}, i1 false)")
-        self.give!(to, r)
+        self.give!(to, self.temp!("call i64 @llvm.{f}.i64({x}, i1 false)"))
       "popcnt":
         let x = self.typed!(i.args[0], "l")
-        let r = self.temp!("call i64 @llvm.ctpop.i64({x})")
-        self.give!(to, r)
+        self.give!(to, self.temp!("call i64 @llvm.ctpop.i64({x})"))
       "exts":
         let x = self.typed!(i.args[0], "s")
         self.line!("{to} = fpext {x} to double")
@@ -277,8 +269,7 @@ struct Llvm:
         let x = self.typed!(i.args[0], c)
         let sign = if i.op[3] == 115 then "s" else "u"
         let bits = if c == "s" then "f32" else "f64"
-        let r = self.temp!("call i64 @llvm.fpto{sign}i.sat.i64.{bits}({x})")
-        self.give!(to, r)
+        self.give!(to, self.temp!("call i64 @llvm.fpto{sign}i.sat.i64.{bits}({x})"))
       "blit":
         let from = self.val!(i.args[0], "p")
         let into = self.val!(i.args[1], "p")
@@ -288,8 +279,7 @@ struct Llvm:
           self.line!("ret void")
         else:
           let c = self.passes(s, s.classes.len())
-          let x = self.typed!(i.args[0], c)
-          self.line!("ret " + x)
+          self.line!("ret " + self.typed!(i.args[0], c))
       "jmp" -> self.line!("br label %" + label(i.args[0]))
       "jnz":
         let x = self.val!(i.args[0], "w")
@@ -335,8 +325,7 @@ struct Llvm:
     let b = self.val!(i.args[1], i.class)
     let s = "{op} {name(i.class)} {a}, {b}"
     if i.class == "l" and self.kind(i.to) == "p":
-      let r = self.temp!(s)
-      self.give!(i.to, r)
+      self.give!(i.to, self.temp!(s))
     else:
       self.line!("{i.to} = " + s)
   # Only the lowest bits of the count matter. LLVM leaves larger counts open.
@@ -369,8 +358,7 @@ struct Llvm:
     if i.class == "w":
       self.line!("{i.to} = {how} {small} {v} to i32")
     else:
-      let r = self.temp!("{how} {small} {v} to i64")
-      self.give!(i.to, r)
+      self.give!(i.to, self.temp!("{how} {small} {v} to i64"))
   fn compare(self: inout Self, i: Ins, last: Str):
     let what = i.op[1..i.op.len() - 1]
     var c = last
@@ -398,8 +386,7 @@ struct Llvm:
     if i.to == "":
       self.line!(code)
     else if gives == "l" and self.kind(i.to) == "p":
-      let r = self.temp!(code)
-      self.give!(i.to, r)
+      self.give!(i.to, self.temp!(code))
     else:
       self.line!("{i.to} = " + code)
 
@@ -435,8 +422,7 @@ struct Llvm:
       if small:
         x = self.temp!("trunc i32 {x} to {one}")
       let v = self.temp!("insertelement {t} poison, {one} {x}, i64 0")
-      let r = self.temp!("shufflevector {t} {v}, {t} poison, <{n} x i32> zeroinitializer")
-      self.give_lanes!(i.to, r, t)
+      self.give_lanes!(i.to, self.temp!("shufflevector {t} {v}, {t} poison, <{n} x i32> zeroinitializer"), t)
       return ()
     let a = self.lanes!(i.args[0], t)
     if what == "vbits":
@@ -459,8 +445,7 @@ struct Llvm:
         "d" -> "i64"
         _ -> one
       let wide = "<{n} x {bits}>"
-      let m = self.temp!("sext <{n} x i1> {r} to {wide}")
-      self.give_lanes!(i.to, m, wide)
+      self.give_lanes!(i.to, self.temp!("sext <{n} x i1> {r} to {wide}"), wide)
     else:
       self.give_lanes!(i.to, r, t)
 

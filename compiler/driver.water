@@ -129,8 +129,7 @@ fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, m
   let n = i.alias
   if n is ast.Name:
     name = n.s
-  if m.imports.has(name) and m.imports[name] != k:
-    return fail("E122", i.pos, "two modules are imported as `{name}`")
+  return fail("E122", i.pos, "two modules are imported as `{name}`") if m.imports.has(name) and m.imports[name] != k
   m.imports.set!(name, k)
   ()
 fn path_stem(p: Str) -> Str:
@@ -138,8 +137,7 @@ fn path_stem(p: Str) -> Str:
 
 fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -> Int | Error:
   let key = "#{dir} {header}"
-  if l.done.has(key):
-    return l.done[key]
+  return l.done[key] if l.done.has(key)
   let k = l.p.mods.len()
   let home = "#{header}#" + str(k)
   let flags = l.flags
@@ -156,16 +154,14 @@ fn import_module(l: inout Loader, name: Str, pos: Pos, sys: cap System) -> Int |
     "std.core" | "std.fs" | "std.sync" | "std.net" | "std.test":
       return 0
     _ -> ()
-  if l.done.has(name):
-    return l.done[name]
+  return l.done[name] if l.done.has(name)
   var file = name.replace(".", "/") + ".water"
   var source = ""
   match files.library(name):
     s: Str:
       source = s
     None:
-      if name.starts_with("std."):
-        return fail("E199", pos, "`{name}` is not written yet")
+      return fail("E199", pos, "`{name}` is not written yet") if name.starts_with("std.")
       if l.loading.contains(name):
         return fail("E123", pos, "`{name}` imports itself, directly or through another module")
       file = path.join(l.root, file)
@@ -201,8 +197,7 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
         for s in x.body:
           body.push!(s)
       let key = "macro!" + x.name.s
-      if m.decls.has(key):
-        return fail("E122", x.name.pos, "macro `{x.name.s}` is declared twice")
+      return fail("E122", x.name.pos, "macro `{x.name.s}` is declared twice") if m.decls.has(key)
       p.funs.push!(ast.Fun(name: x.name, params: params, ret: tree, body: body))
       m.decls.set!(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
     x: ast.Fun:
@@ -227,12 +222,10 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
         match x:
           y: ast.Field:
             for z in fields:
-              if z.name.s == y.name.s:
-                return fail("E122", y.name.pos, "field `{y.name.s}` is declared twice")
+              return fail("E122", y.name.pos, "field `{y.name.s}` is declared twice") if z.name.s == y.name.s
             fields.push!(y)
           y: ast.Fun:
-            if funs.has(y.name.s):
-              return fail("E122", y.name.pos, "function `{y.name.s}` is declared twice")
+            return fail("E122", y.name.pos, "function `{y.name.s}` is declared twice") if funs.has(y.name.s)
             p.funs.push!(y)
             funs.set!(y.name.s, p.funs.len() - 1)
           y: ast.Attribute:
@@ -247,12 +240,10 @@ fn is_built_in(n: Str) -> Bool:
     "print" | "dbg" | "str" | "fields_of" | "assert" | "panic" | "SoA" | "Chan" | "Array" | "Simd" | "Mask" | "Self" -> true
     _ -> types.prim(n) >= 0
 fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
-  if is_built_in(n.s):
-    return fail("E122", n.pos, "`{n.s}` is built in")
+  return fail("E122", n.pos, "`{n.s}` is built in") if is_built_in(n.s)
   # A name that a macro introduced is visible only to code from the same expansion.
   let key = prog.marked(n.s, n.mark)
-  if m.decls.has(key):
-    return fail("E122", n.pos, "`{n.s}` is declared twice")
+  return fail("E122", n.pos, "`{n.s}` is declared twice") if m.decls.has(key)
   m.decls.set!(key, prog.Decl(kind: kind, at: at))
   ()
 
@@ -355,8 +346,7 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
         e: Error:
           if g.kids.len() > 1:
             skipped.set!(g.kids[1].text, e)
-    if skipped.has(call.text):
-      return skipped[call.text]
+    return skipped[call.text] if skipped.has(call.text)
     p.mods.push!(mine)
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   let made = gen.macro_program(&g, p, m.module, call.text)
@@ -369,8 +359,7 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
     e: Error:
       # An unknown name may be one of the items left out above.
       let words = e.msg.split("`")
-      if e.code == "E101" and words.len() > 1 and skipped.has(words[1]):
-        return skipped[words[1]]
+      return skipped[words[1]] if e.code == "E101" and words.len() > 1 and skipped.has(words[1])
       e
 fn add_group(host: inout Host, p: inout Prog, m: inout prog.Module, top: Node, macros: Macros) -> () | Error:
   for it in parse_group(&host, &p, top, macros)?:
@@ -446,8 +435,7 @@ fn number_at(s: Str, at: Int) -> Int:
   n
 # The payload of an answer (0) or a request (2), or where and why the program stopped (1)
 fn answer(s: Str) -> Str | Error:
-  if number_at(s, 0) != 1:
-    return s[4..s.len()]
+  return s[4..s.len()] if number_at(s, 0) != 1
   fail("E094", Pos(file: number_at(s, 4), line: number_at(s, 8), col: number_at(s, 12)), s[16..s.len()])
 fn decode(s: Str, at: inout Int) -> Node:
   let kind = number_at(s, at)
@@ -479,8 +467,7 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, sys: cap Syst
   load(&l, main)?
   var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
   let first = gen.program(&g, l.p, entry)?
-  if first.sites.is_empty():
-    return first.ir
+  return first.ir if first.sites.is_empty()
   # Run the `comptime` code, then compile again with its results as data.
   var results = Map()
   let where = first.sites[0].pos
@@ -551,8 +538,7 @@ fn prune(dir: Str, sys: cap System):
 fn tool(command: [Str], process: cap Process) -> () | IoError:
   let out = process.capture(command, "") else(e):
     return IoError(msg: "cannot run " + e.msg)
-  if out.code != 0:
-    return bug(command[0], out.err)
+  return bug(command[0], out.err) if out.code != 0
   ()
 
 # What turns the IR into machine code. Programs behave the same with each of them.
@@ -569,21 +555,18 @@ fn backend(name: Str) -> Int:
 # The Cranelift backend is a program of its own, next to the compiler. Without it, QBE does the work.
 fn helper(env: cap Env) -> Str:
   let p = env.get("WATER_CRANELIFT")
-  if p is Str:
-    return p
+  return p if p is Str
   folder(env.program().value_or("")) + "water-cranelift"
 # The backend for programs that run while the compiler works
 fn quick(sys: cap System) -> Int:
   let named = backend(sys.env.get("WATER_BACKEND").value_or(""))
-  if named >= 0:
-    return named
+  return named if named >= 0
   if exists(helper(sys.env), sys.files) then CRANELIFT else QBE
 
 # The backend for programs that are built to run fast
 fn thorough(sys: cap System) -> Int:
   for dir in (sys.env.get("PATH") ?? "").split(":"):
-    if dir != "" and exists(path.join(dir, "clang"), sys.files):
-      return LLVM
+    return LLVM if dir != "" and exists(path.join(dir, "clang"), sys.files)
   QBE
 
 # `flags` go to the linker.
