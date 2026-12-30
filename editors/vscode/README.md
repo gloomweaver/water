@@ -58,12 +58,16 @@ The program stops where it panics, or where a test fails, and says why at that l
 
 ## Safety
 
-Checking a program runs its macros, in a sandbox that is still new ([SECURITY.md](../../SECURITY.md)). So the extension starts the compiler only in folders
-that you trust. In others there is only highlighting.
+Checking a program runs its macros, in a sandbox that is still new ([SECURITY.md](../../SECURITY.md)). So in a folder that you do
+not trust, the extension starts it with `--no-macros`. Then it starts no other program: macros that compute do not run, and the C compiler reads no
+headers. Files that need neither show all errors, and formatting and definitions work. The others show errors in the syntax, and a note says what did not
+run. There is no "Run" and "Debug", and the folder's settings cannot say which compiler or debugger to use. Compilers up to 0.3.0 do not know
+`--no-macros`, so with them there is only highlighting.
 
 ## Other editors
 
-Any editor with support for language servers can run `water lsp`, which speaks over standard input and output. The request `water/expandMacro` takes
+Any editor with support for language servers can run `water lsp`, which speaks over standard input and output. For projects that you do not trust,
+use `water lsp --no-macros`. The request `water/expandMacro` takes
 `{ textDocument, position }` and answers `{ name, expansion }`, or `null` where no macro is called.
 
 ## Tests

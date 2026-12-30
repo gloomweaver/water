@@ -32,6 +32,8 @@ fixes things.
 * `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies.
 * `std.encoding` has hex and base64, and `std.csv` reads and writes tables.
 * `std.gzip` packs and unpacks gzip, zlib and deflate, whole texts and step by step. See [docs/library.md](docs/library.md#packed-data-stdgzip).
+* `water lsp --no-macros` runs no macros and no C compiler. The VS Code extension uses it in folders that you do not trust, where it showed only
+  colors before. Now errors, formatting and definitions work there as well, and a note says which macro did not run.
 
 ## 0.4.0
 

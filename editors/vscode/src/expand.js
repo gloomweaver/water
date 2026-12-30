@@ -13,6 +13,7 @@ exports.register = (context, client) => {
     // A link in a hover says where. The command itself means the cursor.
     const from = uri ? vscode.Uri.parse(uri) : editor?.document.uri
     const at = position ? place(position) : editor?.selection.active
+    if (!vscode.workspace.isTrusted) return vscode.window.showInformationMessage('Macros run only in folders that you trust.')
     if (!client()) return vscode.window.showWarningMessage('The language server of Water does not run.')
     if (!from || from.scheme !== 'file' || !at) return vscode.window.showInformationMessage('Put the cursor on a macro call in a Water file.')
     let made

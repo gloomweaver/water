@@ -31,6 +31,7 @@ struct Source:
 const NEVER = 0
 const FIRST = 1
 const ONLY = 2
+const NOT_RUN = "not run"  # and for one that must not run, or a C header that must not be read
 const NOT_SEEN = "not seen"  # the code of the error for a macro that would have to run
 fn is_same(a: Node, b: Node) -> Bool:
   a.text == b.text and a.mark == b.mark and a.pos.line == b.pos.line and a.pos.col == b.pos.col and a.pos.file == b.pos.file
@@ -65,6 +66,8 @@ struct Host:
   # Texts that an editor has not saved yet, by path
   open: Map<Str, Str> = Map()
   inside: Bool = false  # as in `Loader`
+  # Whether nothing may start: no macros and no C compiler, because an editor shows code that nobody trusts yet
+  still: Bool = false
   # The calls in the text that is open in the editor, and whether to answer from them, only from them, or not at all
   kept: [Kept] = []
   replay: Int = NEVER
@@ -423,6 +426,7 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   return fail("E130", pos, "code for `eval` cannot use C") if l.inside
   let key = "#{dir} {header}"
   return l.done[key] if l.done.has(key)
+  return fail(NOT_RUN, pos, "the C compiler did not read this header, because the folder is not trusted. So only errors in the syntax are shown here") if l.host.still
   let k = l.p.mods.len()
   let home = "#{header}#" + str(k)
   let flags = l.flags
@@ -619,7 +623,7 @@ fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
 fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap System) -> [ast.Item] | Error:
   # The handler has these to itself while it is there.
   let loose = l.host.loose
-  var host = replace(&l.host, Host(loose: loose))
+  var host = replace(&l.host, Host(loose: loose, still: l.host.still))
   var p = replace(&l.p, Prog())
   let made = expand_with(&host, &p, top, me, macros, l.limit, None, 0)
   l.host = host
@@ -662,7 +666,7 @@ fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m
 # For an editor: these lines of the main module with all macro calls expanded. Without `runs`, macros that the last check has not
 # seen do not start.
 fn expansion(l: Loader, groups: [Node], runs: Bool, sys: cap System) -> [Node] | Error:
-  var host = Host(replay: if runs then FIRST else ONLY, kept: l.host.kept, marks: l.host.marks)
+  var host = Host(still: l.host.still, replay: if runs then FIRST else ONLY, kept: l.host.kept, marks: l.host.marks)
   var p = l.p
   let part = Node(kind: reader.BLOCK, pos: groups[0].pos, kids: groups)
   let made = expand_with(&host, &p, l.last.top, l.last.me, l.last.macros, l.limit, part, 0)
@@ -720,6 +724,7 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
     message = out.text()
 
 fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro, sys: cap System) -> Running | Error:
+  return fail(NOT_RUN, call.pos, "`{call.text}` did not run, because this folder is not trusted. So only errors in the syntax are shown here") if host.still
   return fail("E130", call.pos, "code for `eval` cannot use `{call.text}`, because that macro runs code itself") if host.inside
   let before = sizes(p)
   var skipped = Map()
@@ -1037,11 +1042,11 @@ fn is_c_flag(a: Str) -> Bool:
 struct Look:
   l: Loader
   g: emit.Gen
-# `root` is the folder that imports start from, or empty for the one of `main`.
-fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sys: cap System) -> Look:
+# `root` is the folder that imports start from, or empty for the one of `main`. With `still`, nothing starts.
+fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, still: Bool, sys: cap System) -> Look:
   var l = loader(flags, limit)
   l.root = root
-  l.host = Host(loose: true, open: open)
+  l.host = Host(loose: true, open: open, still: still)
   let file = path.name(main)
   let settings = file == PROJECT or file == "project.local.water"
   if settings:

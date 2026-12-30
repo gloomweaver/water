@@ -7,6 +7,10 @@ const vscode = require('vscode')
 const { Adapter } = require('./adapter')
 
 const settings = () => vscode.workspace.getConfiguration('water')
+// VS Code asks before it debugs or runs a task in a folder that is not trusted. This is for the case that it does not.
+function needsTrust() {
+  if (!vscode.workspace.isTrusted) throw new Error('Water runs and debugs programs only in folders that you trust.')
+}
 const isFile = p => { try { return fs.statSync(p).isFile() } catch { return false } }
 
 function run(command, args, options) {
@@ -79,6 +83,7 @@ class Configurations {
   }
 
   async resolveDebugConfigurationWithSubstitutedVariables(folder, config) {
+    needsTrust()
     if (!vscode.workspace.isTrusted) return failed('Debugging runs the program, so it needs a workspace that you trust.')
     if (!adapter()) return failed(missing())
     const water = this.compiler()
@@ -135,7 +140,7 @@ async function pick() {
 // "Run" and "Debug" above `fn main` and each test
 const lenses = {
   provideCodeLenses(doc) {
-    if (!settings().get('codeLens')) return []
+    if (!settings().get('codeLens') || !vscode.workspace.isTrusted) return []
     const out = []
     for (let i = 0; i < doc.lineCount; i++) {
       const line = doc.lineAt(i).text
@@ -160,6 +165,7 @@ exports.register = (context, compiler, output, complete) => {
     vscode.debug.registerDebugConfigurationProvider('water', configurations),
     vscode.debug.registerDebugAdapterDescriptorFactory('water', {
       async createDebugAdapterDescriptor({ configuration }) {
+        needsTrust()
         const path = adapter()
         if (!path) throw new Error(missing())
         if (configuration.from && configurations.built !== configuration.program && !await configurations.build(compiler(), configuration.from)) throw new Error('The program could not be built.')
@@ -172,6 +178,7 @@ exports.register = (context, compiler, output, complete) => {
     vscode.commands.registerCommand('water.debug', (uri, test, live) => vscode.debug.startDebugging(folderOf(uri),
       { type: 'water', request: 'launch', name: test || path.basename(uri.fsPath), program: uri.fsPath, ...test ? { test, live } : {} })),
     vscode.commands.registerCommand('water.run', async (uri, test, live) => {
+      needsTrust()
       await vscode.workspace.save(uri)
       const flags = settings().get('flags')
       const what = new vscode.ProcessExecution(compiler(), [test ? 'test' : 'run', ...live ? ['--live'] : [], ...flags, uri.fsPath, ...test ? [test] : []], { cwd: folderOf(uri)?.uri.fsPath || path.dirname(uri.fsPath) })

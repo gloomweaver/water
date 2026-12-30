@@ -12,12 +12,21 @@ let output
 const settings = () => vscode.workspace.getConfiguration('water')
 const options = () => ({ links: true, flags: settings().get('flags'), hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities') } })
 
+// In a folder that nobody trusts, the server gets this option and starts no other program. Compilers that do not know it would ignore
+// it and run the macros, so there they do not start at all.
+const STILL = '--no-macros'
+
+// Where the compiler would be, if it is in none of the folders
+const NOWHERE = '/usr/local/bin/water'
+
 // What is wrong with this compiler, or nothing. Without arguments it prints its commands.
 function problem(path) {
   return new Promise(done => {
     execFile(path, [], { timeout: 10000 }, (error, stdout, stderr) => {
-      if (error && typeof error.code === 'string') done(`Cannot run the Water compiler \`${path}\` (${error.code}).`)
+      if (error?.code === 'ENOENT' && path === NOWHERE) done('There is no `water` in PATH. Install the compiler, or say in the settings where it is.')
+      else if (error && typeof error.code === 'string') done(`Cannot run the Water compiler \`${path}\` (${error.code}).`)
       else if (!/^ +lsp /m.test(stdout + stderr)) done(`\`${path}\` is a Water compiler without \`water lsp\`. Editor support needs a newer one.`)
+      else if (!vscode.workspace.isTrusted && !(stdout + stderr).includes(STILL)) done(`This Water compiler is too old for a folder that you do not trust, so there is only highlighting.`)
       else done()
     })
   })
@@ -27,8 +36,9 @@ function problem(path) {
 function compiler() {
   const path = settings().get('path') || 'water'
   if (path !== 'water') return path
-  const inPath = (process.env.PATH || '').split(':').some(dir => dir && fs.existsSync(`${dir}/water`))
-  return inPath ? path : ['/opt/homebrew/bin/water', '/home/linuxbrew/.linuxbrew/bin/water'].find(p => fs.existsSync(p)) || path
+  // Only whole paths, so that no project can bring its own `water`
+  const dirs = [...(process.env.PATH || '').split(':').filter(dir => dir.startsWith('/')), '/opt/homebrew/bin', '/home/linuxbrew/.linuxbrew/bin']
+  return dirs.map(dir => `${dir}/water`).find(p => fs.existsSync(p)) || NOWHERE
 }
 
 // What an expression can go on with that a debugger evaluates before `line`. See `in_debugger` in the compiler.
@@ -48,18 +58,19 @@ async function inBreakpoint(doc, position, context, token, next) {
 }
 
 async function start() {
-  if (!vscode.workspace.isTrusted) return
+  const trusted = vscode.workspace.isTrusted
   const path = compiler()
   const wrong = await problem(path)
   if (wrong) {
     output.warn(wrong)
+    if (!trusted) return
     vscode.window.showWarningMessage(wrong, 'Open Settings').then(choice => {
       if (choice) vscode.commands.executeCommand('workbench.action.openSettings', 'water.path')
     })
     return
   }
   const watcher = vscode.workspace.createFileSystemWatcher('**/*.water')
-  const it = new LanguageClient('water', 'Water', { command: path, args: ['lsp'] }, {
+  const it = new LanguageClient('water', 'Water', { command: path, args: trusted ? ['lsp'] : ['lsp', STILL] }, {
     documentSelector: [{ scheme: 'file', language: 'water' }],
     initializationOptions: options(),
     outputChannel: output,

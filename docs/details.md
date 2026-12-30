@@ -32,7 +32,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
-| `water lsp` | answer the questions of an editor, over standard input and output |
+| `water lsp` | answer the questions of an editor, over standard input and output. With `--no-macros` it starts no other program, for projects that nobody trusts yet |
 | `water lldb` | print where the script is with which LLDB shows Water values |
 
 `water build --debug` needs `clang`. It optimizes nothing and describes the program in DWARF, so that `lldb` knows lines, functions and variables. On

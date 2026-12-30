@@ -44,6 +44,7 @@ struct State:
   hints_types: Bool = true
   hints_given: Bool = true
   links: Bool = false  # whether the editor has the command `water.expandMacro`
+  still: Bool = false  # whether nothing may start, as in `driver.Host`
   ended: Bool = false
 
   fn wait_for(self: inout Self, p: Str):
@@ -127,13 +128,13 @@ fn read_all(from: File, out: Chan<Str>, fs: cap Fs):
     got += more
   out.close()
 
-fn serve(sys: cap driver.System) -> Int | IoError:
+fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
   let input = sys.fs.open("/dev/stdin") else(e):
     return IoError(msg: e.msg)
   let output = sys.fs.append("/dev/stdout") else(e):
     return IoError(msg: e.msg)
   let ch = Chan.new<Str>(1024)
-  var st = State()
+  var st = State(still: still)
   st.cache = driver.cache() ?? ""
   with to: Editor:
     fn send(message: Str):
@@ -375,7 +376,7 @@ fn after(p: Pos, len: Int) -> Pos:
 fn analyse(st: State, main: Str, text: Str, want: Pos, sys: cap driver.System) -> View:
   var open = texts(st)
   open.set!(main, text)
-  let x = driver.look(main, root_of(main, text, open), st.flags, LIMIT, open)
+  let x = driver.look(main, root_of(main, text, open), st.flags, LIMIT, open, st.still)
   let i = look.index(x, want)
   View(tick: st.tick, x: x, i: i)
 # What the editor has open, saved or not
@@ -414,7 +415,17 @@ fn publish(st: inout State, file: Str, to: cap Editor, sys: cap driver.System):
   let d = st.docs[file]
   let v = st.views[file]
   var out = []
-  if not is_std(st, file):
+  let stopped = v.x.l.host.errors.filter(e => e.code == driver.NOT_RUN)
+  if not stopped.is_empty():
+    # What is missing would look like many errors, so only those from reading the file count. An attribute that is not known may be for
+    # a macro around it.
+    let here = stopped.filter(e => e.pos.file == 1)
+    let first = if not here.is_empty() then here[0] else reader.fail(driver.NOT_RUN, Pos(file: 1, line: 1, col: 1), "this file imports one with macros or C, which did not run, because this folder is not trusted. So only errors in the syntax are shown here")
+    out.push!(problem(v.i, first.pos, token_len(v.i, first.pos), 3, first.code, first.msg, false))
+    for e in v.x.l.host.errors:
+      if e.pos.file == 1 and e.code != driver.NOT_RUN and e.code != "E091":
+        out.push!(problem(v.i, e.pos, token_len(v.i, e.pos), 1, e.code, e.msg, false))
+  else if not is_std(st, file):
     for e in v.x.g.notes.errors:
       if e.pos.file == 1:
         out.push!(problem(v.i, e.pos, token_len(v.i, e.pos), 1, e.code, e.msg, false))
@@ -1372,7 +1383,7 @@ fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
 # Prints errors and warnings of a file and gives how many there are.
 fn lint(file: Str, flags: [Str], limit: Int, io: cap Stdio, sys: cap driver.System) -> Int:
   let text = sys.fs.read(file) ?? ""
-  let x = driver.look(file, root_of(file, text, Map()), flags, limit, Map())
+  let x = driver.look(file, root_of(file, text, Map()), flags, limit, Map(), false)
   let i = look.index(x, Pos())
   var count = 0
   let std = file == "std/prelude.water" or file.ends_with("/std/prelude.water")
