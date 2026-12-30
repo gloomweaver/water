@@ -381,11 +381,11 @@ Macros are **hygienic by default** using lexical scope sets (Racket-style):
 
 #### Inspecting & Transforming Reader Trees (`std.ast`)
 
-Macros are ordinary Water functions with zero capabilities—macros cannot touch `Fs` or `Net`, guaranteeing deterministic, reproducible builds:
+Macros are ordinary Water functions with zero capabilities—macros cannot touch `Fs` or `Net`, so a macro that finishes always gives the same result:
 
 * **Execution model:** Macros compile and run at compile time as separate native processes.
 * **Capabilities:** Macro code is compiled with no Water capabilities (language-level purity).
-* **Resource limit:** Macro processes are terminated if execution exceeds a 10-second timeout.
+* **Resource limit:** Macro processes are terminated if execution exceeds a 10-second timeout. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.
 * **Security note:** Macros run as native binaries, and nothing isolates them from the system. Do not build code whose macros you do not trust.
 
 They pattern-match directly on the 4 reader node types:
