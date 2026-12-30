@@ -194,15 +194,27 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
     t: ast.Test -> &m.tests.push(t)
     c: ast.MacroUse:
       return fail("E091", c.call.pos, "no such macro")
+    a: ast.Attribute:
+      return fail("E091", a.call.pos, "no such macro")
     x: ast.MacroDecl:
       let tree = ast.Ty(kind: ast.Path(pos: x.name.pos, name: "Ast", args: [], mark: 0))
       let params = x.params.map(fn(n: ast.Name) -> ast.Param:
         ast.Param(name: n, ty: tree)
       )
+      var body = x.body
+      if x.many:
+        # The rest comes as one block.
+        let n = x.params[x.params.len() - 1]
+        let of = ast.Member(of: [ast.Expr(pos: n.pos, kind: n)], name: "groups")
+        let call = ast.Call(of: [ast.Expr(pos: n.pos, kind: of)], args: [])
+        let list = ast.Let(changes: false, name: n, ty: None, value: ast.Expr(pos: n.pos, kind: call))
+        body = [ast.Stmt(pos: n.pos, kind: list)]
+        for s in x.body:
+          &body.push(s)
       let key = "macro!" + x.name.s
       if m.decls.has(key):
         return fail("E122", x.name.pos, f("macro `{x.name.s}` is declared twice"))
-      &p.funs.push(ast.Fun(name: x.name, params: params, ret: tree, body: x.body))
+      &p.funs.push(ast.Fun(name: x.name, params: params, ret: tree, body: body))
       &m.decls.set(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
     x: ast.Fun:
       &p.funs.push(x)
@@ -234,6 +246,8 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
               return fail("E122", y.name.pos, f("function `{y.name.s}` is declared twice"))
             &p.funs.push(y)
             &funs.set(y.name.s, p.funs.len() - 1)
+          y: ast.Attribute:
+            return fail("E091", y.call.pos, "no such macro")
       &p.structs.push(prog.Struct(generics: s.generics.map(spelling), fields: fields, funs: funs))
       return declare(&m, s.name, prog.STRUCT, p.structs.len() - 1)
   ()
@@ -260,33 +274,39 @@ fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap 
   # The handler has these to itself while it is there.
   var host = replace(&l.host, Host())
   var p = replace(&l.p, Prog())
-  let items = expand_with(&host, &p, top, me, macros, l.limit)
+  let made = expand_with(&host, &p, top, me, macros, l.limit, None, 0)
   l.host = host
   l.p = p
-  items
-fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, sys: cap System) -> [ast.Item] | Error:
+  made?.items
+# The items of the module, or what `Ast.expand` makes of the tree `part`.
+struct Made:
+  items: [ast.Item] = []
+  tree: [Node] = []
+fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, part: Node | None, depth: Int, sys: cap System) -> Made | Error:
   with out: parser.Expansion:
     fn mark() -> Int:
       host.marks += 1
       host.marks
     fn note(mark: Int, call: Pos, name: Str, m: parser.Macro):
       note_call(&host, &p, mark, call, name, m)
-    fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int) -> Node | Error:
+    fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
       # A call that uses capabilities cannot also change what this handler changes, so it gets them as its own variables.
       var h = Host()
       h = replace(&host, h)
       var q = Prog()
       q = replace(&p, q)
-      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark)
+      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark, depth)
       host = h
       p = q
       out
-  parser.parse(top, macros, true)
+  match part:
+    n: Node -> Made(tree: [parser.expand_tree(n, macros, depth)?])
+    None -> Made(items: parser.parse(top, macros, true)?)
 fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m: parser.Macro):
   &host.log.push(Expanded(mark: mark, call: call, name: name, m: m))
   &p.marks.set(mark, m.module)
 
-fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, sys: cap System) -> Node | Error:
+fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
   let key = str(m.module) + " " + call.text
   if not host.running.has(key):
@@ -299,20 +319,38 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
     var hole = -1
     gen.encode(a, &hole, &b)
   var r = (&host.running.remove(key)).expect("the macro")
-  let got = ask(&r, b.text(), limit)
-  match got:
-    s: Str:
-      match answer(s):
-        s: Str:
+  var message = b.text()
+  var left = limit
+  while true:
+    let from = sys.clock.now()
+    let got = ask(&r, message, left, limit)
+    # Time for `Ast.expand` is not this macro's.
+    left -= sys.clock.now() - from
+    let done = match got:
+      s: Str -> answer(s)
+      e: IoError -> fail("E094", call.pos, f("macro `{call.text}` {e.msg}"))
+    var at = 0
+    match done:
+      s: Str:
+        if number_at(got.value_or(""), 0) != 2:
+          if host.running.has(key):
+            # `Ast.expand` needed the same macro again and started another one.
+            sys.process.stop(host.running[key].child)
           &host.running.set(key, r)
-          var at = 0
           return decode(s, &at)
-        e: Error:
-          sys.process.stop(r.child)
-          return e
-    e: IoError:
-      sys.process.stop(r.child)
-      return fail("E094", call.pos, f("macro `{call.text}` {e.msg}"))
+        let tree = decode(s, &at)
+        match expand_with(&host, &p, top, me, macros, limit, tree, depth):
+          x: Made:
+            var out: [U8] = []
+            var hole = -1
+            gen.encode(x.tree[0], &hole, &out)
+            message = out.text()
+          e: Error:
+            sys.process.stop(r.child)
+            return e
+      e: Error:
+        sys.process.stop(r.child)
+        return e
 
 fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro, sys: cap System) -> Running | Error:
   let before = sizes(p)
@@ -320,8 +358,14 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
   if m.module == p.mods.len():
     # The macro's own module is not parsed yet. Items that need a compiled macro themselves are left out.
     var mine = me
+    var one: [Node] = []
     for g in top.kids:
-      match add_group(&host, &p, &mine, Node(kind: reader.TOP, pos: top.pos, kids: [g]), macros):
+      &one.push(g)
+      if g.kids[0].is_op("@"):
+        # Attributes go with the item below them.
+        continue
+      let groups = replace(&one, [])
+      match add_group(&host, &p, &mine, Node(kind: reader.TOP, pos: top.pos, kids: groups), macros):
         () -> ()
         e: Error:
           if g.kids.len() > 1:
@@ -354,7 +398,7 @@ fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [a
       host.marks
     fn note(mark: Int, call: Pos, name: Str, m: parser.Macro):
       note_call(&host, &p, mark, call, name, m)
-    fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int) -> Node | Error:
+    fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
       fail("E093", call.pos, f("code that macros run cannot use `{call.text}`, because that macro runs code itself"))
   parser.parse(top, macros, true)
 
@@ -390,13 +434,13 @@ fn start(code: Str, sys: cap System) -> Running | IoError:
   Running(child: sys.process.start([exe])?)
 
 # Sends a message, unless it is empty, and waits for an answer.
-fn ask(r: inout Running, message: Str, limit: Int, sys: cap System) -> Str | IoError:
+fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -> Str | IoError:
   if message != "":
     var size: [U8] = []
     emit.put_int(&size, message.len(), 4)
     # It may have crashed. Then there is no answer either.
     let sent = sys.process.send(r.child, size.text() + message)
-  let end = sys.clock.now() + limit
+  let end = sys.clock.now() + left
   while r.got.len() < 4 or r.got.len() < 4 + number_at(r.got, 0):
     match sys.process.receive(r.child, 1 << 20, max(end - sys.clock.now(), 0)):
       s: Str if s != "":
@@ -416,9 +460,9 @@ fn number_at(s: Str, at: Int) -> Int:
   for i in 0..4:
     n = n | Int(s[at + i]) << i * 8
   n
-# The payload, or where and why the program stopped
+# The payload of an answer (0) or a request (2), or where and why the program stopped (1)
 fn answer(s: Str) -> Str | Error:
-  if number_at(s, 0) == 0:
+  if number_at(s, 0) != 1:
     return s[4..s.len()]
   fail("E094", Pos(file: number_at(s, 4), line: number_at(s, 8), col: number_at(s, 12)), s[16..s.len()])
 fn decode(s: Str, at: inout Int) -> Node:
@@ -469,7 +513,7 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, sys: cap Syst
   gen.program(&again, l.p, entry)?.ir
 fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
   for s in sites:
-    match ask(&r, "", limit):
+    match ask(&r, "", limit, limit):
       b: Str:
         match answer(b):
           b: Str -> &results.set(s.key, emit.Result(ty: s.ty, bytes: b))

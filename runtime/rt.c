@@ -1063,9 +1063,9 @@ static void encode(Ast *a) {
 static Ast *one(Ast *a) { while ((a->kind == BLOCK || a->kind == GROUP) && a->n == 1) a = a->kids[0]; return a; }
 static Ast *wrap(uint32_t kind, Ast *a) { Ast *b = node(kind, 1); b->kids[0] = a; b->file = a->file; b->line = a->line; b->col = a->col; return b; }
 static Ast *as_group(Ast *a) { while (a->kind == BLOCK && a->n == 1) a = a->kids[0]; return a->kind == GROUP ? a : wrap(GROUP, a); }
-// A tree in the middle of a line. Several nodes act as if they were in parentheses.
+// A tree in the middle of a line. Several nodes act as if they were in parentheses, and several statements as their last value.
 static Ast *in_line(Ast *a) { Ast *b = one(a); if (b->kind == GROUP) return wrap(PARENS, b); if (b->kind != BLOCK) return b;
-  Ast *c = node(PARENS, b->n); memcpy(c->kids, b->kids, b->n * sizeof(Ast *)); return c; }
+  Ast *c = node(BLOCK, b->n); memcpy(c->kids, b->kids, b->n * sizeof(Ast *)); c->file = b->file; c->line = b->line; c->col = b->col; c->mark = b->mark ? b->mark : 1; return wrap(PARENS, wrap(GROUP, c)); }
 
 typedef struct { Ast **v; int64_t n, cap; } Kids;
 static void add(Kids *k, Ast *a) { if (k->n == k->cap) { k->cap = k->cap * 2 + 8; k->v = realloc(k->v, k->cap * sizeof(Ast *)); if (!k->v) die_oom(); } k->v[k->n++] = a; }
@@ -1093,7 +1093,13 @@ Ast *rt_ast_int(int64_t v) {
   Ast *g = node(GROUP, 2); g->kids[0] = atom(OP, "-", 1); g->kids[1] = atom(NUM, b, snprintf(b, sizeof b, "%llu", 0ULL - (unsigned long long)v)); return g;
 }
 Ast *rt_ast_bool(int64_t v) { return v ? atom(ID, "true", 4) : atom(ID, "false", 5); }
-Ast *rt_ast_str(Str *v) { sn = 0; rt_show_strq(v); return atom(STR, sb, sn); }
+// A brace in the source of a string would open a hole.
+Ast *rt_ast_str(Str *v) {
+  sn = 0; rt_show_strq(v);
+  char *b = malloc(4 * sn + 1), *w = b; if (!b) die_oom();
+  for (uint32_t i = 0; i < sn; i++) if (sb[i] == '{' || sb[i] == '}') w += sprintf(w, "\\x%02x", sb[i]); else *w++ = sb[i];
+  Ast *a = atom(STR, b, w - b); free(b); return a;
+}
 Ast *rt_ast_ident(const char *pos, Str *v, int64_t at_call) {
   int ok = v->n > 0; for (int64_t i = 0; i < v->n; i++) { char c = v->p[i]; ok &= c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (i && c >= '0' && c <= '9'); }
   if (!ok) { char b[160]; rt_fail(pos, b, snprintf(b, sizeof b, "not an identifier: \"%.*s\"", v->n > 99 ? 99 : (int)v->n, v->p)); }
@@ -1121,7 +1127,7 @@ Ast *rt_ast_block(const char *pos, Ast *a) {
   ast_fail(pos, "this line does not end in a block"); return 0;
 }
 void rt_ast_kind(Str *o, Ast *a) {
-  static char *const names[] = {"ident", "number", "string", "char", "operator", "directive", "parens", "brackets", "braces", "angles", "block", "group", "top"};
+  static char *const names[] = {"ident", "number", "string", "char", "operator", "directive", "parens", "brackets", "braces", "angles", "block", "group", "top", "text"};
   o->p = names[one(a)->kind]; o->n = strlen(o->p); o->own = 0;
 }
 static uint32_t hexval(const char **p, int max) { uint32_t v = 0; for (int i = 0; i < max; i++) { char c = **p; int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + d; ++*p; } return v; }
@@ -1130,6 +1136,7 @@ void rt_ast_text(Str *o, const char *pos, Ast *a) {
   if (a->kind != STR && a->kind != CHR) { o->p = a->text; o->n = a->n; o->own = 0; return; }
   char *b = malloc(a->n + 4), *w = b; if (!b) die_oom();
   for (const char *p = a->text + 1, *e = a->text + a->n - 1; p < e;) {
+    if (a->kind == STR && (*p == '{' || *p == '}') && p[1] == *p) p++;
     if (*p != '\\') { *w++ = *p++; continue; }
     p++; char c = *p++;
     if (c == 'n') *w++ = '\n'; else if (c == 'r') *w++ = '\r'; else if (c == 't') *w++ = '\t'; else if (c == '0') *w++ = 0;
@@ -1144,7 +1151,7 @@ int64_t rt_ast_eq(Ast *a, Ast *b) {
   return 1;
 }
 void rt_show_ast(Ast *a) {
-  static const char *const names[] = {"parens", "brackets", "braces", "angles", "block", "group", "top"};
+  static const char *const names[] = {"parens", "brackets", "braces", "angles", "block", "group", "top", "text"};
   if (a->kind < PARENS) { put(a->text, a->n); return; }
   put("(", 1); rt_show_lit(names[a->kind - PARENS]);
   for (int64_t i = 0; i < a->n; i++) { put(" ", 1); rt_show_ast(a->kids[i]); }
@@ -1168,6 +1175,15 @@ static void ct_fail(const char *pos, const char *msg, int64_t n) {
 }
 void rt_ast_error(Ast *a, Str *msg) { if (!ct_fd) rt_fail("macro", msg->p, msg->n); ct_error(a->file, a->line, a->col, "", msg->p, msg->n); }
 static int read_all(char *p, size_t n) { while (n) { ssize_t k = read(0, p, n); if (k <= 0) return 0; p += k; n -= k; } return 1; }
+// The compiler expands the tree and sends it back. If that fails, it stops this program.
+Ast *rt_ast_expand(Ast *a) {
+  if (!ct_fd) rt_fail("macro", "`Ast.expand` only works in a macro", 34);
+  sn = 0; w32(2); encode(a); ct_send(); uint32_t len;
+  if (!read_all((char *)&len, 4)) exit(1);
+  char *b = malloc(len), *p = b; if (!b) die_oom();
+  if (!read_all(b, len)) exit(1);
+  a = decode(&p); free(b); return a;
+}
 int rt_macro_serve(void **fns) {
   ct_start(); uint32_t len;
   while (read_all((char *)&len, 4)) {

@@ -10,7 +10,7 @@ type Error = reader.Error
 fn takes_operand(w: Str) -> Bool:
   match w:
     "and" | "arena" | "as" | "cap" | "const" | "else" | "for" | "if" | "import" | "in" | "inout" | "let" | "macro" -> true
-    "match" | "not" | "or" | "return" | "sink" | "struct" | "test" | "type" | "var" | "while" | "with" -> true
+    "match" | "not" | "or" | "return" | "sink" | "struct" | "test" | "then" | "type" | "var" | "while" | "with" -> true
     _ -> false
 
 # The last thing on the output line, as far as spacing depends on it
@@ -36,7 +36,8 @@ struct Comment:
   text: Str
   blocks: [Frame]  # those around it
 
-fn format(src: Str) -> Str | Error:
+fn format(source: Str) -> Str | Error:
+  let src = new_calls(source)?
   let was = reader.read_events(src, 0)?
   var o = Out()
   for e in was.log:
@@ -51,6 +52,70 @@ fn format(src: Str) -> Str | Error:
         return o.text
     Error -> ()
   reader.fail("F001", Pos(file: 0, line: 1, col: 1), "the formatter would change what this file means, so it left the file alone; please report this")
+
+# Rewrites `&x.f()`, the old form of `x.f!()`.
+fn new_calls(src: Str) -> Str | Error:
+  let top = reader.read(src, 0)?
+  # What to do at a line and column: remove `&`, or put `!` in front of a bracket.
+  var edits = Map<Str, Str>()
+  old_calls(top, &edits)
+  var line = 1
+  var col = 1
+  var skips = false
+  var out = ""
+  for i in 0..src.len():
+    let c = src[i]
+    if Int(c) & 0xc0 == 0x80:
+      out += src[i..i + 1]
+      continue
+    let e = edits.get(place(line, col)).value_or("")
+    skips = e == "&" or skips and c == 32
+    if e == "!":
+      out += e
+    if not skips:
+      out += src[i..i + 1]
+    col += 1
+    if c == 10:
+      line += 1
+      col = 1
+  out
+fn place(line: Int, col: Int) -> Str:
+  str(line) + ":" + str(col)
+fn old_calls(n: reader.Node, edits: inout Map<Str, Str>):
+  for i in 0..n.kids.len():
+    let k = n.kids[i]
+    if k.is_op("&") and is_prefix(n.kids, i):
+      let end = chain_end(n.kids, i + 1)
+      if end >= i + 4 and n.kids[end - 1].kind == reader.PARENS and n.kids[end - 2].kind == reader.ID and n.kids[end - 3].is_op("."):
+        &edits.set(place(k.pos.line, k.pos.col), "&")
+        &edits.set(place(n.kids[end - 1].pos.line, n.kids[end - 1].pos.col), "!")
+    old_calls(k, &edits)
+fn is_prefix(ns: [reader.Node], i: Int) -> Bool:
+  if i == 0:
+    return true
+  let n = ns[i - 1]
+  n.kind == reader.OP and n.text != "?" or n.kind == reader.ID and takes_operand(n.text) and not (i > 1 and ns[i - 2].is_op("."))
+# Where the operand at `from` ends, without `?` at its end
+fn chain_end(ns: [reader.Node], from: Int) -> Int:
+  var i = from
+  if i < ns.len() and ns[i].is_op("$"):
+    i += 1
+  i += 1
+  var end = i
+  while i < ns.len():
+    let n = ns[i]
+    if n.is_op("."):
+      i += 2
+      end = i
+    else if n.is_op("?"):
+      i += 1
+    else if n.kind == reader.PARENS or n.kind == reader.BRACKETS or n.kind == reader.ANGLES:
+      i += 1
+      end = i
+    else:
+      break
+  min(end, ns.len())
+
 fn comments(r: reader.Reading) -> [Str]:
   var out: [Str] = []
   for e in r.log:
@@ -85,6 +150,19 @@ struct Out:
         let f = self.around(1)
         &self.stack.push(Frame(kind: BLOCK, col: b.col, indent: reader.either(f.kind == GROUP, f.indent + 2, 0)))
       m: reader.Mark -> &self.mark(pos, m.what)
+      p: reader.Piece:
+        if p.first:
+          let it = not p.tight and self.last != TIGHT
+          &self.inner(pos, it)
+        self.text += p.text
+        self.last = reader.either(p.last, TEXT, TIGHT)
+      l: reader.RawLine:
+        self.line = pos.line
+        self.text += "\n"
+        if l.indent >= 0:
+          self.indent = self.around(1).indent + 2 + l.indent
+          self.text += " ".repeat(self.indent)
+        self.last = TIGHT
       c: reader.Comment:
         let c = trim_end(c.text)
         if pos.line == self.line:
@@ -124,12 +202,13 @@ struct Out:
         &self.token(pos, false, f.indent, false)
         self.text += ","
         self.last = LOOSE
-      ":":
+      ":" | "!:":
         &self.inner(pos, false)
-        self.text += ":"
+        self.text += what
         self.last = LOOSE
         self.opener = true
-      _ -> &self.stack.pop()
+      "end group" | "end block" -> &self.stack.pop()
+      _ -> ()
 
   fn atom(self: inout Self, pos: Pos, a: reader.Atom):
     let t = a.text
@@ -153,8 +232,8 @@ struct Out:
     # `last` is about the line above when an operator continues a group on a new line.
     let f = self.around(1)
     let operand = after and f.kind == GROUP and f.begun
-    let prefix = t == "$" or t == "!" or not operand and (t == "-" or t == "&" or t == "~")
-    let tight = t == "." or t == "?" or t == ":" or operand and (t == ".." or t == "..=")
+    let prefix = t == "$" or t == "!" or t == "@" or not operand and (t == "-" or t == "&" or t == "~")
+    let tight = t == "." or t == "?" or t == ":" or operand and (t == "!" or t == ".." or t == "..=")
     # `.. =` must not become `..=`.
     let joins = self.op != "" and reader.operator(self.op + t, 0) > self.op.len()
     &self.inner(pos, joins or before != TIGHT and before != NUM_DOT and not tight)

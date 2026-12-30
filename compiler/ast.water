@@ -58,7 +58,7 @@ struct Fun:
   body: [Stmt] = []
 
 struct Item:
-  kind: Import | Fun | StructDecl | CapDecl | Bundle | Alias | Const | MacroDecl | Test | MacroUse
+  kind: Import | Fun | StructDecl | CapDecl | Bundle | Alias | Const | MacroDecl | Test | MacroUse | Attribute
 # `c` marks `#import`, whose path is a string literal.
 struct Import:
   pos: Pos
@@ -68,7 +68,7 @@ struct Import:
 struct StructDecl:
   name: Name
   generics: [Name]
-  members: [Field | Fun]
+  members: [Field | Fun | Attribute]
 struct Field:
   name: Name
   ty: Ty
@@ -90,9 +90,11 @@ struct Const:
   name: Name
   ty: Ty | None
   value: Expr
+# `many` marks `..rest` at the end of the parameters.
 struct MacroDecl:
   name: Name
   params: [Name]
+  many: Bool
   body: [Stmt]
 struct Test:
   pos: Pos
@@ -100,6 +102,9 @@ struct Test:
   params: [Param]
   body: [Stmt]
 struct MacroUse:
+  call: Node
+# `@name(args)`, which is only there if macros do not expand
+struct Attribute:
   call: Node
 
 struct Stmt:
@@ -142,12 +147,15 @@ struct WithValue:
 
 struct Expr:
   pos: Pos
-  kind: Name | Num | Text | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | If | Match | Lambda | Quote | Comptime | Do
+  kind: Name | Num | Text | Joined | MacroUse | Chr | Bool | () | ListOf | Bin | Un | Member | Call | Index | Inst | Try | If | Match | Lambda | Quote | Comptime | Do
 # These three hold literals as they stand in the source.
 struct Num:
   text: Str
 struct Text:
   text: Str
+# A text with holes: its strings, and the expressions in between
+struct Joined:
+  parts: [Expr]
 struct Chr:
   text: Str
 struct ListOf:
@@ -162,12 +170,16 @@ struct Un:
 struct Member:
   of: [Expr]  # one
   name: Str
+# `changes` marks `x.f!()`, which changes its receiver.
 struct Call:
   of: [Expr]  # one
   args: [Arg]
+  changes: Bool = false
+# `block` marks an indented block, which belongs to the last parameter.
 struct Arg:
   label: Str = ""
   value: Expr
+  block: Bool = false
 struct Index:
   sides: [Expr]  # two
 struct Inst:
@@ -182,8 +194,10 @@ struct If:
 struct Match:
   of: [Expr]  # one
   arms: [Arm]
+# `short` marks `x => value`, and a block as an argument. Their types come from the code around them.
 struct Lambda:
   fun: [Fun]  # one
+  short: Bool = false
 # The quoted tree, and the `$` expressions in it in reading order.
 struct Quote:
   tree: [Node]  # one
@@ -209,7 +223,7 @@ struct Arm:
   block: Bool
 # `()` is `_`, which fits anything.
 struct Pat:
-  kind: Lits | Bind | Is | ()
+  kind: Lits | Bind | Is | Apart | ()
 struct Lits:
   items: [Expr]
 struct Bind:
@@ -217,6 +231,15 @@ struct Bind:
   ty: Ty | None
 struct Is:
   ty: Ty
+# `name: Type(field, field: pattern)`. The name is empty if there is none.
+struct Apart:
+  name: Name
+  ty: Ty
+  fields: [FieldPat]
+# Without a pattern, the field's value gets its name.
+struct FieldPat:
+  name: Name
+  pat: [Pat]  # none or one
 
 # ------------------------------------------------------------- test notation
 
@@ -302,8 +325,14 @@ fn show_use(m: MacroUse) -> Str:
   let head = Node(kind: m.call.kind, pos: m.call.pos, kids: ks[1..ks.len() - 1])
   "(macrocall " + ks[0].show() + " " + head.show() + " " + ks[ks.len() - 1].show() + ")"
 
+fn show_attribute(a: Attribute) -> Str:
+  form("attribute", a.call.kids[1..a.call.kids.len()].map(fn(n: Node) -> Str:
+    n.show()
+  ))
+
 fn show_item(it: Item) -> Str:
   match it.kind:
+    a: Attribute -> show_attribute(a)
     i: Import:
       let alias = match i.alias:
         None -> ""
@@ -316,6 +345,8 @@ fn show_item(it: Item) -> Str:
         match m:
           f: Fun:
             &parts.push(show_fun(f))
+          a: Attribute:
+            &parts.push(show_attribute(a))
           f: Field:
             let d = match f.default:
               None -> ""
@@ -330,9 +361,12 @@ fn show_item(it: Item) -> Str:
     a: Alias -> form("type", [a.name.s, names(a.generics), show_ty(a.ty)])
     c: Const -> show_decl("const", c.name, c.ty, c.value)
     m: MacroDecl:
-      let ps = m.params.map(fn(p: Name) -> Str:
+      var ps = m.params.map(fn(p: Name) -> Str:
         p.s
       )
+      if m.many:
+        let last = ps.len() - 1
+        ps[last] = ".." + ps[last]
       "(macro " + m.name.s + " (" + ps.join(" ") + ") " + show_block(m.body) + ")"
     t: Test -> form("test", [t.name, show_params(t.params), show_block(t.body)])
     m: MacroUse -> show_use(m)
@@ -359,6 +393,8 @@ fn show_expr(e: Expr) -> Str:
     n: Name -> n.s
     n: Num -> n.text
     t: Text -> t.text
+    j: Joined -> form("text", show_exprs(j.parts))
+    m: MacroUse -> show_use(m)
     c: Chr -> c.text
     b: Bool -> str(b)
     () -> "()"
@@ -367,7 +403,13 @@ fn show_expr(e: Expr) -> Str:
     u: Un -> form(u.op, show_exprs(u.of))
     m: Member -> form(".", [show_expr(m.of[0]), m.name])
     c: Call:
-      form("call", with_first(show_expr(c.of[0]), c.args.map(fn(a: Arg) -> Str:
+      let f = show_expr(c.of[0])
+      form("call", with_first(reader.either(c.changes, "(! " + f + ")", f), c.args.map(fn(a: Arg) -> Str:
+        if a.block:
+          match a.value.kind:
+            l: Lambda:
+              return form("block", [show_block(l.fun[0].body)])
+            _ -> ()
         if a.label == "":
           return show_expr(a.value)
         form(":", [a.label, show_expr(a.value)])
@@ -377,13 +419,26 @@ fn show_expr(e: Expr) -> Str:
     t: Try -> form("?", show_exprs(t.of))
     i: If -> form("if", with_first(show_expr(i.cond[0]), with_first(show_block(i.body), show_exprs(i.other))))
     m: Match -> form("match", with_first(show_expr(m.of[0]), m.arms.map(show_arm)))
-    l: Lambda -> form("lambda", [show_params(l.fun[0].params), show_ty(l.fun[0].ret), show_block(l.fun[0].body)])
+    l: Lambda:
+      let body = show_block(l.fun[0].body)
+      if l.short:
+        let names = l.fun[0].params.map(fn(p: Param) -> Str:
+          p.name.s
+        )
+        return "(=> (" + names.join(" ") + ") " + body + ")"
+      form("lambda", [show_params(l.fun[0].params), show_ty(l.fun[0].ret), show_block(l.fun[0].body)])
     q: Quote -> form("quote", [q.tree[0].show()])
     c: Comptime -> form("comptime", show_exprs(c.of))
     d: Do -> show_block(d.body)
 
 fn show_arm(a: Arm) -> Str:
-  let pat = match a.pat.kind:
+  let guard = match a.guard:
+    None -> ""
+    g: Expr -> form("when", [show_expr(g)])
+  form("arm", [show_pat(a.pat), guard, show_expr(a.body)])
+
+fn show_pat(p: Pat) -> Str:
+  match p.kind:
     () -> "_"
     l: Lits:
       if l.items.len() == 1:
@@ -396,7 +451,10 @@ fn show_arm(a: Arm) -> Str:
         t: Ty -> show_ty(t)
       form("bind", [b.name.s, t])
     i: Is -> form("is", [show_ty(i.ty)])
-  let guard = match a.guard:
-    None -> ""
-    g: Expr -> form("when", [show_expr(g)])
-  form("arm", [pat, guard, show_expr(a.body)])
+    x: Apart:
+      let parts = with_first(show_ty(x.ty), x.fields.map(fn(f: FieldPat) -> Str:
+        if f.pat.is_empty():
+          return f.name.s
+        form(":", [f.name.s, show_pat(f.pat[0])])
+      ))
+      form("apart", with_first(x.name.s, parts))

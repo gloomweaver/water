@@ -37,6 +37,7 @@ struct Walk:
     match e.kind:
       n: Name -> &self.name(n, false)
       l: ast.ListOf -> &self.exprs(l.items)
+      j: ast.Joined -> &self.exprs(j.parts)
       b: ast.Bin -> &self.exprs(b.sides)
       i: ast.Index -> &self.exprs(i.sides)
       u: ast.Un:
@@ -48,6 +49,8 @@ struct Walk:
       t: ast.Try -> &self.expr(t.of[0])
       c: ast.Comptime -> &self.expr(c.of[0])
       c: ast.Call:
+        if c.changes:
+          &self.change(changed(e))
         &self.expr(c.of[0])
         &self.args(c.args)
       i: ast.If:
@@ -70,14 +73,24 @@ struct Walk:
   fn arms(self: inout Self, arms: [ast.Arm]):
     for a in arms:
       let k = self.bound.len()
-      match a.pat.kind:
-        b: ast.Bind -> &self.bound.push(b.name)
-        _ -> ()
+      &self.pattern(a.pat)
       match a.guard:
         g: Expr -> &self.expr(g)
         None -> ()
       &self.expr(a.body)
       &self.leave(k)
+  # The names that a pattern binds
+  fn pattern(self: inout Self, p: ast.Pat):
+    match p.kind:
+      b: ast.Bind -> &self.bound.push(b.name)
+      a: ast.Apart:
+        &self.bound.push(a.name)
+        for f in a.fields:
+          if f.pat.is_empty():
+            &self.bound.push(f.name)
+          else:
+            &self.pattern(f.pat[0])
+      _ -> ()
   fn fun(self: inout Self, f: ast.Fun):
     let k = self.bound.len()
     for p in f.params:

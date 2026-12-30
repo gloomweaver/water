@@ -34,6 +34,8 @@ const ANGLES = 9
 const BLOCK = 10
 const GROUP = 11
 const TOP = 12
+# Text with holes. Its groups hold one string or one `(braces ...)` each.
+const TEXT = 13
 
 # Atoms have a text, and the others have kids. `mark` is for hygiene: 0 for source text, otherwise the macro expansion that
 # introduced the node.
@@ -63,6 +65,7 @@ struct Node:
       9 -> "angles"
       10 -> "block"
       11 -> "group"
+      13 -> "text"
       _ -> "top"
     for k in self.kids:
       out += " "
@@ -70,7 +73,7 @@ struct Node:
     out += ")"
 
 # What the reader saw, in the order of the text, for the formatter.
-type Event = Atom | Open | Close | Comment | BlockStart | Mark
+type Event = Atom | Open | Close | Comment | BlockStart | Mark | Piece | RawLine
 struct Atom:
   kind: Int
   text: Str
@@ -82,7 +85,17 @@ struct Comment:
   text: Str
 struct BlockStart:
   col: Int
-# `,`, `:` before a block, `group`, `end group` or `end block`
+# A part of a text as it stands in the source, with the quotes that belong to it. `first` starts a text, and `tight` one that follows
+# its tag.
+struct Piece:
+  text: Str
+  first: Bool = false
+  tight: Bool = false
+  last: Bool = false
+# The start of a line in a raw block, with its spaces before the text, or -1 for an empty one
+struct RawLine:
+  indent: Int
+# `,`, `:` or `!:` before a block, `group`, `end group`, `end block`, `raw` or `end raw`
 struct Mark:
   what: Str
 
@@ -148,10 +161,10 @@ fn operator(s: Str, i: Int) -> Int:
       _ -> ()
   if left >= 2:
     match s[i..i + 2]:
-      "->" | "==" | "!=" | "<=" | ">=" | "<<" | ">>" | ".." | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=":
+      "->" | "==" | "!=" | "<=" | ">=" | "<<" | ">>" | ".." | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "=>":
         return 2
       _ -> ()
-  if left >= 1 and "+-*/%=<>!&|^~.?$:".contains(s[i..i + 1]):
+  if left >= 1 and "+-*/%=<>!&|^~.?$:@".contains(s[i..i + 1]):
     return 1
   0
 
@@ -166,6 +179,7 @@ struct Reader:
   line: Int = 1
   start: Int = 0
   indent: Int = 0
+  flat: Bool = false  # in a hole that has to end on this line
   log: [Seen] = []
 
   fn pos(self) -> Pos:
@@ -281,7 +295,7 @@ struct Reader:
         if inside and self.at_closer():
           closer = true
           break
-        if operator(self.s, self.i) == 0:
+        if operator(self.s, self.i) == 0 or self.at(0) == 64:
           return fail("R006", self.pos(), "unexpected indent; a continuation line starts with an operator")
       if inside and self.at_closer():
         closer = true
@@ -323,13 +337,17 @@ struct Reader:
         return false
       41 | 93 | 125:
         return fail("R010", pos, "`" + self.char() + "` closes nothing")
-      64 | 59 | 96 | 92:
+      59 | 96 | 92:
         return fail("R015", pos, "`" + self.char() + "` is reserved")
-      34 | 39:
+      34:
+        let tagged = self.i > 0 and nodes.len() > 0 and nodes[nodes.len() - 1].kind == ID and id_char(self.s[self.i - 1])
+        &nodes.push(&self.string(tagged)?)
+        return false
+      39:
         let from = self.i
         &self.quoted(c)?
         let text = self.s[from..self.i]
-        &self.atom(&nodes, either(c == 34, STR, CHAR), pos, text)
+        &self.atom(&nodes, CHAR, pos, text)
         return false
       35:
         self.i += 1
@@ -342,6 +360,16 @@ struct Reader:
       if id_start(next) or next == 40 or next == 91 or next == 36:
         &nodes.push(&self.bracket(ANGLES, 62)?)
         return false
+    if c == 33 and self.at(1) == 58:
+      let back = self.i
+      let k = self.log.len()
+      self.i += 2
+      &self.skip_space()?
+      if self.eol():
+        &self.mark_before(k, pos, "!:")
+        &nodes.push(&self.raw(pos, base)?)
+        return true
+      self.i = back
     let n = operator(self.s, self.i)
     if n == 0:
       return fail("R001", pos, "character '" + self.char() + "' is not allowed here")
@@ -351,14 +379,7 @@ struct Reader:
       let k = self.log.len()
       &self.skip_space()?
       if self.eol():
-        if self.logs:
-          # Before a comment on the same line
-          let comment = self.log[k..self.log.len()]
-          while self.log.len() > k:
-            &self.log.pop()
-          &self.log.push(Seen(pos: pos, event: Mark(what: ":")))
-          for s in comment:
-            &self.log.push(s)
+        &self.mark_before(k, pos, ":")
         let more = &self.next_line()?
         if not more or self.indent <= base or inside and self.at_closer():
           return fail("R008", pos, "`:` at the end of a line needs an indented block below it")
@@ -368,6 +389,15 @@ struct Reader:
         return true
     &self.atom(&nodes, OP, pos, op)
     false
+  # Logs a mark before the comment on the same line, which is at `k` in the log if there is one.
+  fn mark_before(self: inout Self, k: Int, pos: Pos, what: Str):
+    if self.logs:
+      let comment = self.log[k..self.log.len()]
+      while self.log.len() > k:
+        &self.log.pop()
+      &self.log.push(Seen(pos: pos, event: Mark(what: what)))
+      for s in comment:
+        &self.log.push(s)
   fn atom(self: inout Self, nodes: inout [Node], kind: Int, pos: Pos, text: Str):
     if self.logs:
       &self.log.push(Seen(pos: pos, event: Atom(kind: kind, text: text)))
@@ -391,7 +421,8 @@ struct Reader:
     while true:
       &self.skip_space()?
       if self.eol():
-        if angle or not &self.next_line()?:
+        let one_line = angle or self.flat
+        if one_line or not &self.next_line()?:
           return unclosed
       let c = self.at(0)
       if c == closer:
@@ -422,9 +453,9 @@ struct Reader:
         gpos = self.pos()
         base = self.indent
         &self.saw(gpos, Mark(what: "group"))
-      if angle and c == 58:
+      if (angle or self.flat) and (c == 58 or c == 33 and self.at(1) == 58):
         let back = self.i
-        self.i += 1
+        self.i += either(c == 58, 1, 2)
         &self.skip_space()?
         if self.eol():
           return unclosed
@@ -477,10 +508,151 @@ struct Reader:
       return bad
     ()
 
+  # A string. After a tag it is raw, and without one it is an atom if it has no holes.
+  fn string(self: inout Self, tagged: Bool) -> Node | Error:
+    let pos = self.pos()
+    if self.at(1) == 34 and self.at(2) == 34:
+      return fail("R015", pos, "`\"\"\"` is reserved")
+    let start = self.i
+    self.i += 1
+    var from = self.i
+    var at = self.pos()
+    var parts: [Node] = []
+    var first = true
+    while self.at(0) != 34:
+      if self.eol():
+        return fail("R003", pos, "this literal does not end on its line")
+      if self.at(0) == 92 and not tagged:
+        let k = self.escape()
+        if k == 0:
+          return fail("R004", self.pos(), "invalid escape")
+        self.i += k
+      else if &self.text_char()?:
+        if self.i > from:
+          &parts.push(piece(at, self.s[from..self.i], tagged))
+        let source = self.s[either(first, start, from)..self.i]
+        &self.saw(either(first, pos, at), Piece(text: source, first: first, tight: tagged))
+        first = false
+        let flat = replace(&self.flat, true)
+        &parts.push(&self.hole()?)
+        self.flat = flat
+        from = self.i
+        at = self.pos()
+    if self.i > from:
+      &parts.push(piece(at, self.s[from..self.i], tagged))
+    self.i += 1
+    let source = self.s[either(first, start, from)..self.i]
+    if first and not tagged:
+      &self.saw(pos, Atom(kind: STR, text: source))
+      return Node(kind: STR, pos: pos, text: source)
+    &self.saw(either(first, pos, at), Piece(text: source, first: first, tight: tagged, last: true))
+    Node(kind: TEXT, pos: pos, kids: parts)
+
+  # Moves past one character of a text. True if it is a `{` that opens a hole, which stays.
+  fn text_char(self: inout Self) -> Bool | Error:
+    if self.bad():
+      return fail("R001", self.pos(), "character not allowed here")
+    let c = self.at(0)
+    if c != 123 and c != 125:
+      self.i += 1
+      return false
+    if self.at(1) == c:
+      self.i += 2
+      return false
+    if c == 125:
+      return fail("R016", self.pos(), "this `}` closes nothing; write `}}` for a brace in a text")
+    true
+
+  # `{expression}` in a text
+  fn hole(self: inout Self) -> Node | Error:
+    let pos = self.pos()
+    let b = &self.bracket(BRACES, 125)?
+    if b.kids.len() != 1:
+      return fail("R016", pos, "`{ }` in a text holds one expression; write `{{` for a brace")
+    Node(kind: GROUP, pos: pos, kids: [b])
+
+  # The lines after `!:`. They end at the first line that is not deeper than `base`, the column of the group around.
+  fn raw(self: inout Self, pos: Pos, base: Int) -> Node | Error:
+    let flat = replace(&self.flat, false)
+    &self.saw(pos, Mark(what: "raw"))
+    # Until the smallest indentation is known, the first part of a line keeps its spaces, and `starts` says how many there are.
+    var parts: [Node] = []
+    var starts: [Int] = []
+    var logged: [Int] = []
+    var least = 0
+    var used = 0
+    var empty = 0
+    while not self.eof():
+      self.i += either(self.at(0) == 13, 2, 1)
+      self.line += 1
+      self.start = self.i
+      while self.at(0) == 32:
+        self.i += 1
+      let spaces = self.i - self.start
+      while self.at(0) == 32 or self.at(0) == 9:
+        self.i += 1
+      if self.eol():
+        empty += 1
+        continue
+      if spaces < base:
+        self.i = self.start
+        break
+      for k in 0..empty:
+        let at = Pos(file: pos.file, line: self.line - empty + k, col: 1)
+        &parts.push(piece(at, "\n", true))
+        &starts.push(-1)
+        &self.saw(at, RawLine(indent: -1))
+      empty = 0
+      least = either(used == 0, spaces, min(least, spaces))
+      self.i = self.start + spaces
+      if self.logs:
+        &logged.push(self.log.len())
+      let brace = self.pos()
+      &self.saw(brace, RawLine(indent: spaces))
+      var from = self.start
+      var at = self.pos_at(self.start)
+      var lead = spaces
+      while true:
+        let ends = self.eol()
+        if not ends and not &self.text_char()?:
+          continue
+        let text = self.s[from..self.i]
+        &parts.push(piece(at, text + either(ends, "\n", ""), true))
+        &starts.push(lead)
+        &self.saw(at, Piece(text: text[max(lead, 0)..text.len()]))
+        if ends:
+          break
+        &parts.push(&self.hole()?)
+        &starts.push(-1)
+        lead = -1
+        from = self.i
+        at = self.pos()
+      used = parts.len()
+    if used == 0:
+      return fail("R008", pos, "`!:` at the end of a line needs an indented text below it")
+    self.flat = flat
+    if self.logs:
+      for k in logged:
+        match self.log[k].event:
+          l: RawLine:
+            self.log[k].event = RawLine(indent: l.indent - least)
+          _ -> ()
+    var kids: [Node] = []
+    for i in 0..parts.len():
+      if starts[i] < 0:
+        if parts[i].kids[0].text != "\"\"":
+          &kids.push(parts[i])
+      else if parts[i].kids[0].text.len() > least + 2:
+        let t = parts[i].kids[0]
+        let at = Pos(file: pos.file, line: t.pos.line, col: least + 1)
+        &kids.push(Node(kind: GROUP, pos: at, kids: [Node(kind: STR, pos: at, text: "\"" + t.text[least + 1..t.text.len()])]))
+    &self.saw(pos, Mark(what: "end raw"))
+    if not self.eof():
+      &self.next_line()?
+    Node(kind: TEXT, pos: pos, kids: kids)
+
   fn quoted(self: inout Self, quote_: U8) -> () | Error:
     let pos = self.pos()
-    if self.at(0) == 34 and self.at(1) == 34 and self.at(2) == 34:
-      return fail("R015", pos, "`\"\"\"` is reserved")
     self.i += 1
     var n = 0
     while self.at(0) != quote_:
@@ -526,6 +698,13 @@ struct Reader:
         k + 1
       _ -> 0
 
+# A part of a text, as a string of its own. Raw text has no escapes yet.
+fn piece(pos: Pos, text: Str, raw: Bool) -> Node:
+  var t = text
+  if raw:
+    t = t.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+  Node(kind: GROUP, pos: pos, kids: [Node(kind: STR, pos: pos, text: "\"" + t + "\"")])
+
 # The value of hexadecimal digits.
 fn hex(s: Str) -> Int:
   var n = 0
@@ -542,10 +721,17 @@ fn hex(s: Str) -> Int:
 # The value of a string or character literal.
 fn unescape(lit: Str) -> Str:
   let s = lit[1..lit.len() - 1]
+  let text = lit.starts_with("\"")
   var out = ""
   var from = 0
   var i = 0
   while i < s.len():
+    if text and (s[i] == 123 or s[i] == 125):
+      # Braces are doubled.
+      out += s[from..i + 1]
+      i += 2
+      from = i
+      continue
     if s[i] != 92:
       i += 1
       continue

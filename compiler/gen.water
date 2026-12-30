@@ -847,6 +847,8 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     t: ast.Text:
       let r = &g.str_const(reader.unescape(t.text))
       V(t: STR, r: r)
+    j: ast.Joined -> joined(&g, p, j.parts)
+    ast.MacroUse -> panic("the parser expands macros")
     n: Name -> name(&g, p, n, e)
     m: ast.Member -> member(&g, p, m, e)
     i: ast.Index:
@@ -864,15 +866,33 @@ fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
       let v = binary(&g, p, b, w, e.pos)?
       &g.fs[g.top].multi.pop()
       v
-    c: ast.Call -> call(&g, p, c, false, w, e.pos)
+    c: ast.Call -> call(&g, p, c, c.changes, w, e.pos)
     ast.Inst -> fail("E100", e.pos, "type arguments need a call after them")
     t: ast.Try -> try_value(&g, p, t.of[0], false, e.pos)
     i: ast.If -> if_value(&g, p, i, w, e.pos)
     m: ast.Match -> match_value(&g, p, m, w, e.pos)
-    l: ast.Lambda -> lambda(&g, p, l.fun[0])
+    l: ast.Lambda -> lambda(&g, p, l, w)
     d: ast.Do -> block(&g, p, d.body, w)
     q: ast.Quote -> quoted(&g, p, q)
     c: ast.Comptime -> comptime_value(&g, p, c, w, e.pos)
+
+# The parts of a text, each as `str` shows it.
+fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> V | Error:
+  exclusive(&g, parts.map(walk.of))?
+  var vs: [V] = []
+  for x in parts:
+    let v = expr(&g, p, x, ANY)?
+    if v.t == NEVER:
+      return v
+    &vs.push(v)
+  &g.fs[g.top].multi.pop()
+  &g.show_begin()
+  for v in vs:
+    &g.show(v.t, v.r, false)
+  let s = &g.slot(24)
+  &g.o(f("call $rt_show_end(l {s})"))
+  let v = g.val(STR, s, 0)
+  &g.temp(v)
 
 fn first_char(s: Str) -> Int:
   let b = Int(s[0])
@@ -1386,6 +1406,11 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
     let r = &g.l("call $rt_ast_list(l " + str(kind) + ", l " + v.r + ")")
     return V(t: AST, r: r)
   match m:
+    "expand":
+      takes(1, args, "Ast." + m, pos)?
+      let a = expr_ty(&g, p, args[0].value, AST)?
+      let r = &g.l(f("call $rt_ast_expand(l {a.r})"))
+      V(t: AST, r: r)
     "ident":
       var at_call = "0"
       if args.len() == 2 and args[1].label == "ctx":
@@ -1780,7 +1805,8 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
   for i in 0..m.arms.len():
     let a = m.arms[i]
     let mark = g.fs[g.top].locals.len()
-    test_arm(&g, p, a, pats[i], v, tag, ms, nexts[i])?
+    test_pattern(&g, p, a.pat, pats[i], v, tag, ms, nexts[i])?
+    test_guard(&g, p, a.guard, nexts[i])?
     var r = unit()
     if a.block:
       r = match a.body.kind:
@@ -1803,10 +1829,18 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
   &g.fs[g.top].pins.pop()
   r
 
-# What an arm tests: the type that it names, or -1, and the values that it lists
+# What a pattern tests: the type that it names, or -1, the values that it lists, and the fields that it looks into. `part` is set
+# when a field may not fit, and `all` when nothing is tested.
 struct Tested:
-  t: Int
-  values: [Value]
+  t: Int = -1
+  values: [Value] = []
+  fields: [FieldTest] = []
+  part: Bool = false
+  all: Bool = false
+# A field by its number. `inner` is empty if the field just gets a name.
+struct FieldTest:
+  at: Int
+  inner: [Tested]
 # A value in a pattern: a literal, and the type of the constant that it comes from, or -1
 struct Value:
   lit: Expr
@@ -1859,23 +1893,8 @@ fn patterns(g: inout Gen, p: Prog, arms: [ast.Arm], of: Int, ms: [Int], pos: Pos
     if not open or left.is_empty():
       return fail("E102", a.pos, "this arm can never run: the arms above cover everything")
     let always = not a.guard.has_value()
-    var x = Tested(t: -1, values: [])
-    match a.pat.kind:
-      ():
-        open = open and not always
-      b: ast.Bind:
-        match b.ty:
-          None:
-            open = open and not always
-          ty: ast.Ty:
-            x.t = &g.ty(p, ty, b.name.pos)?
-      i: ast.Is:
-        x.values = constants(&g, p, i.ty)?
-        if x.values.is_empty():
-          x.t = &g.ty(p, i.ty, a.pos)?
-      l: ast.Lits:
-        for e in l.items:
-          &x.values.push(pattern_value(&g, p, e)?)
+    let x = pattern(&g, p, a.pat, of, ms, a.pos)?
+    open = open and not (always and x.all)
     var here: [Str] = []
     for v in x.values:
       let m = v.member(g, ms)
@@ -1889,19 +1908,61 @@ fn patterns(g: inout Gen, p: Prog, arms: [ast.Arm], of: Int, ms: [Int], pos: Pos
     if always:
       for key in here:
         &covered.set(key, true)
-    if x.t >= 0:
-      let named = g.ts.members(x.t)
-      for m in named:
-        if not g.ts.any_same(ms, m):
-          return fail("E100", a.pos, "the value is `" + g.ts.show(of) + "`, which is never `" + g.ts.show(m) + "`")
-      if always:
-        left = without(g, left, named)
+    if x.t >= 0 and always and not x.part:
+      left = without(g, left, g.ts.members(x.t))
     if bools == 2:
       left = without(g, left, [BOOL])
     &out.push(x)
   if open and not left.is_empty():
     let rest = &g.union(p, left)
     return fail("E102", pos, "`match` does not cover `" + g.ts.show(rest) + "`")
+  out
+
+# Checks one pattern for a value of the type `of`, whose members are `ms`.
+fn pattern(g: inout Gen, p: Prog, x: ast.Pat, of: Int, ms: [Int], pos: Pos) -> Tested | Error:
+  var out = Tested()
+  match x.kind:
+    ():
+      out.all = true
+    b: ast.Bind:
+      match b.ty:
+        None:
+          out.all = true
+        ty: ast.Ty:
+          out.t = &g.ty(p, ty, b.name.pos)?
+    i: ast.Is:
+      out.values = constants(&g, p, i.ty)?
+      if out.values.is_empty():
+        out.t = &g.ty(p, i.ty, pos)?
+    l: ast.Lits:
+      for e in l.items:
+        &out.values.push(pattern_value(&g, p, e)?)
+    a: ast.Apart:
+      out.t = &g.ty(p, a.ty, pos)?
+      if g.ts.kind(out.t) != STRUCT:
+        return fail("E100", pos, "only a struct can be taken apart, not `" + g.ts.show(out.t) + "`")
+      for f in a.fields:
+        let k = g.ts.field(out.t, f.name.s)
+        if k < 0:
+          return fail("E101", f.name.pos, "`" + g.ts.show(out.t) + "` has no field `" + f.name.s + "`")
+        for o in out.fields:
+          if o.at == k:
+            return fail("E118", f.name.pos, "this field is listed twice")
+        var inner: [Tested] = []
+        if not f.pat.is_empty():
+          let t = g.ts.all[out.t].fields[k].ty
+          let options = g.ts.members(t)
+          let y = pattern(&g, p, f.pat[0], t, options, f.name.pos)?
+          var fits_all = y.all
+          if y.t >= 0 and not y.part:
+            fits_all = without(g, options, g.ts.members(y.t)).is_empty()
+          out.part = out.part or not fits_all
+          &inner.push(y)
+        &out.fields.push(FieldTest(at: k, inner: inner))
+  if out.t >= 0:
+    for m in g.ts.members(out.t):
+      if not g.ts.any_same(ms, m):
+        return fail("E100", pos, "the value is `" + g.ts.show(of) + "`, which is never `" + g.ts.show(m) + "`")
   out
 
 # The values that a pattern without literals stands for. None if it names types.
@@ -1997,8 +2058,8 @@ fn as_member(g: inout Gen, v: V, tag: Str, t: Int) -> V:
     return x
   payload(&g, v, t)
 
-# Jumps to `next` unless the arm fits, and binds its name.
-fn test_arm(g: inout Gen, p: Prog, a: ast.Arm, x: Tested, v: V, tag: Str, ms: [Int], next: Str) -> () | Error:
+# Jumps to `next` unless the pattern fits, and binds its names.
+fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, ms: [Int], next: Str) -> () | Error:
   let t = x.t
   if t >= 0 and tag != "":
     let named = g.ts.members(t)
@@ -2012,7 +2073,27 @@ fn test_arm(g: inout Gen, p: Prog, a: ast.Arm, x: Tested, v: V, tag: Str, ms: [I
         &g.place(more)
       &g.jmp(next)
       &g.place(yes)
-  match a.pat.kind:
+  match pat.kind:
+    a: ast.Apart:
+      let whole = as_member(&g, v, tag, t)
+      if a.name.s != "":
+        bind_value(&g, a.name, whole)
+      let base = &g.at_home(t, whole.r)
+      for i in 0..a.fields.len():
+        let at = x.fields[i].at
+        let part = g.ts.all[t].fields[at].ty
+        let off = g.ts.all[t].fields[at].off
+        let addr = &g.add(base, off)
+        let r = &g.load(part, addr)
+        let y = g.lent(part, r, whole.reg, max(whole.shared, FIXED), whole.life, false)
+        if x.fields[i].inner.is_empty():
+          bind_value(&g, a.fields[i].name, y)
+        else:
+          var kind = ""
+          if g.ts.kind(part) == UNION:
+            kind = &g.l("loadl " + r)
+          let options = g.ts.members(part)
+          test_pattern(&g, p, a.fields[i].pat[0], x.fields[i].inner[0], y, kind, options, next)?
     b: ast.Bind:
       if t >= 0:
         let x = as_member(&g, v, tag, t)
@@ -2041,7 +2122,9 @@ fn test_arm(g: inout Gen, p: Prog, a: ast.Arm, x: Tested, v: V, tag: Str, ms: [I
       &g.place(more)
     &g.jmp(next)
     &g.place(yes)
-  match a.guard:
+  ()
+fn test_guard(g: inout Gen, p: Prog, guard: Expr | None, next: Str) -> () | Error:
+  match guard:
     None -> ()
     e: Expr:
       let from = g.fs[g.top].cleanups.len()
@@ -2092,15 +2175,12 @@ fn fn_type(g: inout Gen, ps: [Param], ret: Int) -> Int:
   )
   &g.ts.function(modes, parts)
 
-# Compiles parameters and body into the current function, and returns the IR's parameter list.
+# Compiles parameters and body into the current function, and returns the IR's parameter list. A `ret` of -1 becomes the type of the
+# body's value, in `Fx.ret`.
 fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env: Bool, frame: Str) -> Str | Error:
   let task = replace(&g.task_ok, false)
   var at = 0
   var sig: [Str] = []
-  if with_env:
-    &sig.push("l %env")
-  if g.ts.agg(ret):
-    &sig.push("l %ret")
   for x in ps:
     var l = Local(name: x.name.s, mark: x.name.mark, addr: "0", t: x.t)
     if x.t != UNIT:
@@ -2132,9 +2212,15 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
         l.task = task
     bind(&g, l)
   let v = block(&g, p, body, reader.either(ret == UNIT, DROP, ret))?
+  let gives = reader.either(ret < 0, v.t, ret)
+  g.fs[g.top].ret = gives
+  if g.ts.agg(gives):
+    sig = ast.with_first("l %ret", sig)
+  if with_env:
+    sig = ast.with_first("l %env", sig)
   if not g.fs[g.top].dead:
     let pos = body[body.len() - 1].pos
-    if ret == NEVER:
+    if gives == NEVER:
       return fail("E100", pos, "this function must not return")
     give_back(&g, v, pos)?
   &g.o("hlt")
@@ -2143,15 +2229,50 @@ fn param_origin(g: inout Gen, frame: Str, at: Int, c: Int) -> Int:
   let scope = g.is_scope(c)
   &g.new_origin(emit.Origin(kind: emit.FROM_PARAM, scope: scope, name: frame, at: at))
 
-fn lambda(g: inout Gen, p: Prog, f: ast.Fun) -> V | Error:
+# The parameters of a short function literal, and its result or -1. They come from `Gen.hint` or from `w`, the type that is wanted.
+struct Expected:
+  params: [Param]
+  ret: Int
+fn expected(g: inout Gen, f: ast.Fun, w: Int) -> Expected | Error:
+  var modes = replace(&g.hint_modes, [])
+  var parts = replace(&g.hint, [])
+  if parts.is_empty() and w >= 0:
+    for t in g.ts.members(w):
+      if parts.is_empty() and g.ts.kind(t) == FN:
+        modes = g.ts.all[t].modes
+        parts = g.ts.all[t].parts
+  if parts.is_empty():
+    return fail("E113", f.name.pos, "nothing here says what the parameters of this function are; write `fn(name: Type)` and a block")
+  let n = parts.len() - 1
+  if f.params.len() != n:
+    return fail("E118", f.name.pos, "a function with " + str(n) + " parameter(s) is expected here, not " + str(f.params.len()))
+  var ps: [Param] = []
+  for i in 0..n:
+    &ps.push(Param(name: f.params[i].name, mode: modes[i], t: parts[i]))
+  Expected(params: ps, ret: parts[n])
+
+fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
+  let f = l.fun[0]
   let env = g.env()
   let task = replace(&g.task, false)
-  let ps = param_types(&g, p, f, env)?
-  let ret = ret_type(&g, p, f, env)?
+  var ps: [Param] = []
+  var ret = -1
+  if l.short:
+    let x = expected(&g, f, w)?
+    ps = x.params
+    ret = x.ret
+  else:
+    ps = param_types(&g, p, f, env)?
+    ret = ret_type(&g, p, f, env)?
   let sym = "$lambda" + str(&g.id())
-  let fresh = g.fx(ret, env, reader.either(task, emit.TASK, emit.BY_VAL))
+  var fresh = g.fx(ret, env, reader.either(task, emit.TASK, emit.BY_VAL))
+  if ret < 0:
+    fresh.closed = "a function without a known result type"
   &g.push_fx(fresh)
   let sig = fun_body(&g, p, ps, ret, f.body, true, "")?
+  ret = g.fs[g.top].ret
+  if g.ts.scoped(ret):
+    return fail("E105", f.name.pos, "a function cannot return `" + g.ts.show(ret) + "`")
   let fx = &g.finish(sym, sig, ret)
   let s = &g.slot(16)
   &g.store_int(sym, s)
@@ -2182,7 +2303,7 @@ fn lambda(g: inout Gen, p: Prog, f: ast.Fun) -> V | Error:
       &g.copy_part(c.from.t, d, a)
   &g.end_unit(sym + "c", "l %d, l %e")
   let size = str(fx.cap_size)
-  g.out += f("data {sym}t = align 8 {{ l {sym}d, l {sym}c, l {size} }}\n")
+  g.out += f("data {sym}t = align 8 <( l {sym}d, l {sym}c, l {size} )>\n")
   var vs: [V] = []
   for c in fx.captures:
     g.task_ok = c.from.task
@@ -2576,6 +2697,15 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, r
           k = j - skip
       if k < 0:
         return fail("E118", at, "`" + fun.name.s + "` has no parameter `" + args[i].label + "`")
+    else if args[i].block:
+      # A block is the last argument, in front of the capabilities.
+      let env = vars.env(f.module, f.own)
+      var last = ps.len() - 1
+      while last > skip and takes_cap(&g, p, ps[last], env):
+        last -= 1
+      k = last - skip
+      if k < 0:
+        return fail("E118", at, "`" + fun.name.s + "` takes no block")
     else if labelled:
       return fail("E118", at, "an argument without a label cannot follow one with a label")
     if k >= slots.len():
@@ -2614,6 +2744,8 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, r
           var want = ANY
           if vars.missing() == "" or not vars.unknown(ty):
             want = &g.ts.ty_in(p, ty, vars.env(f.module, f.own), a.pos)?
+          else:
+            hint(&g, p, a, ty, vars, f)?
           let v = argument(&g, p, a, x.mode, want)?
           unify(&g, p, ty, v.t, &vars, f.module)
           &vs.push(v)
@@ -2667,6 +2799,30 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V | None, r
       &g.passed.set(sym, [])
     &g.passed[sym].push(emit.Passed(caps: caps, pos: pos))
   Ready(sym: sym, args: out, ret: ret)
+
+# Says what a short function literal for a parameter of type `ty` gets, when some type parameters are not known yet.
+fn hint(g: inout Gen, p: Prog, a: Expr, ty: ast.Ty, vars: Vars, f: emit.FnRef) -> () | Error:
+  let short = match a.kind:
+    l: ast.Lambda -> l.short
+    _ -> false
+  match ty.kind:
+    x: ast.FnType if short:
+      let env = vars.env(f.module, f.own)
+      var modes: [Int] = []
+      var parts: [Int] = []
+      for q in x.params:
+        if vars.unknown(q.ty):
+          return fail("E113", a.pos, "cannot tell what this function gets; write `fn(name: Type)` and a block")
+        &modes.push(max(q.mode, ast.LET))
+        &parts.push(&g.ts.ty_in(p, q.ty, env, a.pos)?)
+      if vars.unknown(x.ret[0]):
+        &parts.push(-1)
+      else:
+        &parts.push(&g.ts.ty_in(p, x.ret[0], env, a.pos)?)
+      g.hint_modes = modes
+      g.hint = parts
+    _ -> ()
+  ()
 
 # Like `push`, a map copies a variable that is still used later.
 fn sink_arg(g: inout Gen, v: sink V, e: Expr, in_map: Bool) -> V | Error:
@@ -2852,7 +3008,7 @@ fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> V | 
 
 fn no_amp(amp: Bool, pos: Pos) -> () | Error:
   if amp:
-    return fail("E104", pos, "this call changes nothing; remove the `&`")
+    return fail("E104", pos, "this call changes nothing; remove the `!`")
   ()
 
 fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
@@ -3174,9 +3330,9 @@ fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.A
 
 fn marked(m: Str, change: Bool, amp: Bool, pos: Pos) -> () | Error:
   if change and not amp:
-    return fail("E104", pos, f("`{m}` changes its receiver; write `&` in front"))
+    return fail("E104", pos, f("`{m}` changes its receiver; write `.{m}!(...)`"))
   if amp and not change:
-    return fail("E104", pos, f("`{m}` does not change its receiver; remove the `&`"))
+    return fail("E104", pos, f("`{m}` does not change its receiver; remove the `!`"))
   ()
 
 fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
@@ -3242,7 +3398,13 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
   marked(m, changes, amp, pos)?
   unshared(&g, changes, b, args)?
   var recv = unit()
-  if changes:
+  if changes and not walk.root(b).has_value():
+    # A temporary, which lives until the end of the statement
+    let v = &g.read(l)
+    let own = &g.own(v)
+    recv = own
+    recv.r = &g.at_home(own.t, own.r)
+  else if changes:
     let x = place_for_change(&g, p, b)?
     if mem.found() and g.ts.ptr(x.t):
       join(&g, x.root, mem.reg, pos)?
@@ -3415,7 +3577,7 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
     for x in g.ts.all[e].fields:
       &sizes.push("l " + str(g.ts.size(x.ty)))
     let list = sizes.join(", ")
-    g.out += f("data {d} = align 8 {{ {list} }}\n")
+    g.out += f("data {d} = align 8 <( {list} )>\n")
     let n = str(sizes.len())
     &g.o(f("call $rt_soa_grow(l {l.addr}, l {d}, l {n})"))
   else:
@@ -3529,7 +3691,9 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
           vars.types[i] = g.ts.part(t, i)
   var places: [Int] = []
   for i in 0..args.len():
-    let l = args[i].label
+    var l = args[i].label
+    if args[i].block and not s.fields.is_empty():
+      l = s.fields[s.fields.len() - 1].name.s
     let where = args[i].value.pos
     if l == "":
       var sample = "field"
@@ -4061,7 +4225,7 @@ fn c_name(g: inout Gen, t: Int) -> Str:
         let name = c_name(&g, i.fields[k].ty)
         ms += name + " m" + str(k) + "; "
       let n = "struct t" + str(g.cnames.len())
-      c_line(&g, f("{n} {{ {ms}}};"))
+      c_line(&g, f("{n} <( {ms})>;"))
       &g.cnames.set(i.key, n)
       n
 fn c_head(g: inout Gen):
@@ -4100,7 +4264,7 @@ fn c_shim(g: inout Gen, p: Prog, f: prog.CFun, xs: [CArg], ret: Int) -> Str:
   let list = args.join(", ")
   let call = f("f{id}({list})")
   c_line(&g, f("extern {r} f{id}({sig}) SYM(\"{f.sym}\");"))
-  c_line(&g, f("void water_c{id}(int64_t *a, void *r) {{ ") + reader.either(ret == UNIT, call, f("*({r} *)r = {call}")) + "; }")
+  c_line(&g, f("void water_c{id}(int64_t *a, void *r) <( ") + reader.either(ret == UNIT, call, f("*({r} *)r = {call}")) + "; }")
   let n = "water_c" + id
   &g.cnames.set(key, n)
   n
@@ -4237,7 +4401,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   let to = reader.either(quiet, "0", "&r")
   let back = reader.either(quiet, "", " return r;")
   c_line(&g, f("extern void callback{id}(int64_t *, void *);"))
-  c_line(&g, f("{cr} water_cb{id}({takes}) {{ int64_t a[{count}]; {var_}{cells}callback{id}(a, {to});{back} }}"))
+  c_line(&g, f("{cr} water_cb{id}({takes}) <( int64_t a[{count}]; {var_}{cells}callback{id}(a, {to});{back} )>"))
   CArg(class: "l", r: "$water_cb" + id)
 
 # Ends a function that the program does not name.
@@ -4581,7 +4745,7 @@ fn native_cap(g: inout Gen, p: Prog, t: Int, pos: Pos) -> Str | Error:
     return fail("E105", pos, "`main` takes only capabilities")
   let d = &g.data()
   let list = cells.join(", ")
-  g.out += f("data {d} = align 8 {{ {list} }}\n")
+  g.out += f("data {d} = align 8 <( {list} )>\n")
   d
 
 const MAIN = 0
@@ -4608,7 +4772,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
     drain(&g, p)?
     if entry == TESTS:
       let n = str(tests.len())
-      g.out += f("data $tests = align 8 {{ {table}l 0 }}\n")
+      g.out += f("data $tests = align 8 <( {table}l 0 )>\n")
       serve(&g, f("call $rt_run_tests(l $tests, l {n})"))
       return output(&g, p)
   var at = -1
@@ -4623,7 +4787,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   output(&g, p)
 # The entry point for a program that the runtime drives.
 fn serve(g: inout Gen, call: Str):
-  g.out += f("export function w $water_main() {{\n@start\n\t%r =w {call}\n\tret %r\n}}\n")
+  g.out += f("export function w $water_main() <(\n@start\n\t%r =w {call}\n\tret %r\n)>\n")
 
 fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
   let env = Env(module: f.module)
@@ -4675,7 +4839,7 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
     for s in g.sites:
       list += f("l {s.sym}, ")
     let n = str(g.sites.len())
-    g.out += f("data $sites = align 8 {{ {list}l 0 }}\n")
+    g.out += f("data $sites = align 8 <( {list}l 0 )>\n")
     serve(&g, f("call $rt_comptime_serve(l $sites, l {n})"))
   Output(ir: g.cdefs + g.out, sites: g.sites)
 
@@ -4688,6 +4852,6 @@ fn macro_program(g: inout Gen, p: Prog, m: Int, name: Str) -> Output | Error:
   drain(&g, p)?
   if not g.sites.is_empty():
     return fail("E130", g.sites[0].pos, "code that macros run cannot use `comptime`; it already runs at compile time")
-  g.out += f("data $macros = align 8 {{ l {sym} }}\n")
+  g.out += f("data $macros = align 8 <( l {sym} )>\n")
   serve(&g, "call $rt_macro_serve(l $macros)")
   output(&g, p)
