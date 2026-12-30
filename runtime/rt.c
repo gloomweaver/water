@@ -859,8 +859,11 @@ void rt_file_write(int64_t id, Str *data) {
   }
   sock_put(id);
 }
-// Names with a zero after each.
-void rt_dir_list(Str *o, Str *path) {
+static __thread struct stat stat_;
+// d: folder, f: file, l: link, p: pipe or socket, o: other
+static char kind_of(mode_t m) { return S_ISDIR(m) ? 'd' : S_ISREG(m) ? 'f' : S_ISLNK(m) ? 'l' : S_ISFIFO(m) || S_ISSOCK(m) ? 'p' : 'o'; }
+// Names with a zero after each and, with `kinds`, a letter before it.
+static void dir_read(Str *o, Str *path, int kinds) {
   *o = (Str){"", 0, 0};
   int fd = at_open(path, O_RDONLY | O_DIRECTORY); if (fd < 0) return;
   DIR *d = fdopendir(fd);
@@ -869,26 +872,36 @@ void rt_dir_list(Str *o, Str *path) {
   for (struct dirent *e; errno = 0, e = readdir(d);) {
     if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
     size_t k = strlen(e->d_name) + 1;
-    if (n + k > cap) { cap = (n + k) * 2; b = realloc(b, cap); if (!b) die_oom(); }
+    if (n + k + 1 > cap) { cap = (n + k) * 2 + 1; b = realloc(b, cap); if (!b) die_oom(); }
+    if (kinds) {
+      struct stat st;
+      b[n++] = e->d_type == DT_DIR ? 'd' : e->d_type == DT_REG ? 'f' : e->d_type == DT_LNK ? 'l' : e->d_type != DT_UNKNOWN ? 'o'
+        : fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) ? 'o' : kind_of(st.st_mode);
+    }
     memcpy(b + n, e->d_name, k); n += k;
   }
   last_errno = errno; closedir(d);
   if (!last_errno) { Str r = {b ? b : "", n, 0}; rt_str_copy(o, &r); }
   free(b);
 }
-static __thread struct stat stat_;
+void rt_dir_list(Str *o, Str *path) { dir_read(o, path, 0); }
+void rt_dir_entries(Str *o, Str *path) { dir_read(o, path, 1); }
 void rt_path_stat(Str *path) {
   At a; if (!at_path(path, 0, 1, &a)) return;
   if (fstatat(a.fd, a.name, &stat_, a.flags ? AT_SYMLINK_NOFOLLOW : 0)) last_errno = errno;
   at_end(&a);
 }
+int64_t rt_stream(int64_t n) { if (fstat((int)n, &stat_)) memset(&stat_, 0, sizeof stat_); return isatty((int)n); }
 int64_t rt_path_size(void) { return stat_.st_size; }
-int64_t rt_path_is_dir(void) { return S_ISDIR(stat_.st_mode); }
-int64_t rt_path_time(void) {
+int64_t rt_path_kind(void) { return kind_of(stat_.st_mode); }
+int64_t rt_path_device(void) { return stat_.st_dev; }
+int64_t rt_path_inode(void) { return stat_.st_ino; }
+// 0: changed, 1: read, 2: made, which Linux only tells file by file, so there it is 0
+int64_t rt_path_time(int64_t which) {
 #ifdef __APPLE__
-  struct timespec t = stat_.st_mtimespec;
+  struct timespec t = which == 0 ? stat_.st_mtimespec : which == 1 ? stat_.st_atimespec : stat_.st_birthtimespec;
 #else
-  struct timespec t = stat_.st_mtim;
+  struct timespec t = which == 0 ? stat_.st_mtim : which == 1 ? stat_.st_atim : (struct timespec){0, 0};
 #endif
   return t.tv_sec * 1000000000LL + t.tv_nsec;
 }

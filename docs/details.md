@@ -65,7 +65,8 @@ bundles and auto-threading, tasks with
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
 - Library: `cap Fs` reads and writes whole files with `read` and `write`, and has folders and open files, whose functions for the
-  next bytes are `read_part` and `write_part`. There are also `Stdio`, `Clock`, `Env`, and basic string and list functions.
+  next bytes are `read_part` and `write_part`. `entries` tells what is in a folder and what kind each thing is, without following links.
+  There are also `Stdio`, `Clock`, `Env`, and basic string and list functions.
 - The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:
   `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
 - A handler for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. Calling one that is

@@ -69,11 +69,24 @@ struct File:
   fn number(self) -> Int:
     -1 - self.id
 
-# `modified` is in nanoseconds since 1970.
+# Times are in nanoseconds since 1970, or 0 if the system does not know them. `device` and `inode` together are the same for two paths
+# only if both lead to the same file.
 struct FileInfo:
   size: Int
   is_dir: Bool
   modified: Int
+  is_file: Bool = false
+  accessed: Int = 0
+  created: Int = 0
+  device: Int = 0
+  inode: Int = 0
+
+# Something in a folder. A link is only a link here, whatever it leads to. What is none of the three is a device, a pipe or a socket.
+struct DirEntry:
+  name: Str
+  is_file: Bool = false
+  is_dir: Bool = false
+  is_link: Bool = false
 
 # Files and folders. A file that was opened stays open until `close`.
 cap Fs:
@@ -91,6 +104,8 @@ cap Fs:
   fn close(f: File)
   # The names in a folder, sorted.
   fn list(path: Str) -> [Str] | FsError
+  # What is in a folder, in no order. This is quicker than `list` and `info`.
+  fn entries(path: Str) -> [DirEntry] | FsError
   fn info(path: Str) -> FileInfo | FsError
   fn make_dir(path: Str) -> () | FsError
   # A file or an empty folder.
@@ -109,6 +124,15 @@ cap Stdio:
   fn read_line() -> Str?
   # At most `max` bytes. An empty text means the end.
   fn read(max: Int) -> Str | IoError
+  # What the input (0), the output (1) or the errors (2) are connected to
+  fn stream(number: Int) -> Stream
+struct Stream:
+  is_terminal: Bool = false
+  is_file: Bool = false
+  # A pipe or a socket
+  is_pipe: Bool = false
+  device: Int = 0
+  inode: Int = 0
 
 cap Clock:
   # Nanoseconds since 1970. Somebody can set this clock back.
@@ -536,10 +560,21 @@ fn native_Fs_list(path: Str) -> [Str] | FsError:
   return [] if all.is_empty()
   all[0..all.len() - 1].split("\0").sort()
 
+fn native_Fs_entries(path: Str) -> [DirEntry] | FsError:
+  let all = __dir_entries<Str>(path)
+  fs_error(path)?
+  var out = []
+  var at = 0
+  while at < all.len():
+    let end = at + 1 + (all[at + 1..all.len()].find("\0") ?? 0)
+    out.push!(DirEntry(name: all[at + 1..end], is_file: all[at] == U8('f'), is_dir: all[at] == U8('d'), is_link: all[at] == U8('l')))
+    at = end + 1
+  out
+
 fn native_Fs_info(path: Str) -> FileInfo | FsError:
   __path_stat<()>(path)
   fs_error(path)?
-  FileInfo(size: __path_size<Int>(), is_dir: __path_is_dir<Bool>(), modified: __path_time<Int>())
+  FileInfo(size: __path_size<Int>(), is_dir: __path_kind<Int>() == 100, modified: __path_time<Int>(0), is_file: __path_kind<Int>() == 102, accessed: __path_time<Int>(1), created: __path_time<Int>(2), device: __path_device<Int>(), inode: __path_inode<Int>())
 
 fn native_Fs_make_dir(path: Str) -> () | FsError:
   __path_make_dir<()>(path)
@@ -577,6 +612,11 @@ fn native_Stdio_read(max: Int) -> Str | IoError:
   let text = __io_read<Str>(max)
   io_error("standard input")?
   text
+
+fn native_Stdio_stream(number: Int) -> Stream:
+  let terminal = __stream<Bool>(number)
+  let kind = __path_kind<Int>()
+  Stream(is_terminal: terminal, is_file: kind == 102, is_pipe: kind == 112, device: __path_device<Int>(), inode: __path_inode<Int>())
 
 fn native_Proc_run(command: [Str]) -> Int | ProcError:
   proc_run(command, "", false)?.code
@@ -761,6 +801,11 @@ impl Fs for FsLimit:
     let r = self.inner.list(rule_clean(path))
     limit_leave(e)
     r
+  fn entries(self, path: Str) -> [DirEntry] | FsError:
+    let e = limit_enter(path, self.reads, "", false, self.inner)?
+    let r = self.inner.entries(rule_clean(path))
+    limit_leave(e)
+    r
   fn info(self, path: Str) -> FileInfo | FsError:
     let e = limit_enter(path, self.reads, self.writes, false, self.inner)?
     let r = self.inner.info(rule_clean(path))
@@ -844,6 +889,8 @@ impl Stdio for StdioLimit:
   fn read(self, max: Int) -> Str | IoError:
     return IoError(msg: "standard input: the limit of this capability does not allow it") if self.in_ == ""
     self.inner.read(max)
+  fn stream(self, number: Int) -> Stream:
+    self.inner.stream(number)
 
 impl Env for EnvLimit:
   fn args(self) -> [Str]:
@@ -1314,7 +1361,7 @@ fn native_Files_list(path: Str) -> [Str] | IoError:
 fn native_Files_info(path: Str) -> FileInfo | IoError:
   __path_stat<()>(path)
   path_error(path)?
-  FileInfo(size: __path_size<Int>(), is_dir: __path_is_dir<Bool>(), modified: __path_time<Int>())
+  FileInfo(size: __path_size<Int>(), is_dir: __path_kind<Int>() == 100, modified: __path_time<Int>(0))
 
 fn native_Files_make_dir(path: Str) -> () | IoError:
   __path_make_dir<()>(path)
