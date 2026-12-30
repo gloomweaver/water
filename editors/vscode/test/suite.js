@@ -2,6 +2,7 @@
 const assert = require('node:assert')
 const path = require('node:path')
 const vscode = require('vscode')
+const debug = require('./debug')
 
 const run = (command, ...args) => vscode.commands.executeCommand(command, ...args)
 async function until(what, get) {
@@ -97,12 +98,15 @@ exports.run = async () => {
       await change('b.area()', 'b.aera()')
       await code('E101')
       await change('b.aera()', 'b.area()')
-    }
+    },
+    ...debug.tests(folder, vscode.workspace.getConfiguration('water').get('path'), until)
   }
   let bad = 0
+  const only = process.env.WATER_ONLY || ''
   for (const [name, test] of Object.entries(tests)) {
+    if (!name.includes(only)) continue
     try {
-      await test()
+      await Promise.race([test(), new Promise((_, no) => setTimeout(no, 90000, new Error('took longer than 90 seconds')))])
       console.log(`ok ${name}`)
     } catch (error) {
       bad++

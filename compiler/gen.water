@@ -12,6 +12,7 @@ import ir
 import walk
 import tasks
 import notes
+import debug
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -99,6 +100,7 @@ fn lookup(g: inout Gen, level: Int, name: Str, mark: Int) -> Local | Error:
   local.whole = false
   local.own = false
   local.id = 0
+  debug.captured(&g, level, local)
   g.fs[level].captures.push!(emit.Capture(local: local, from: from, off: off))
   local
 
@@ -136,9 +138,13 @@ fn still_here(g: Gen, level: Int, l: Local, pos: Pos) -> () | Error:
   ()
 
 fn bind(g: inout Gen, l: sink Local):
+  bind_as(&g, l, 0)
+# `arg` is the place among the parameters from 1 on, or 0.
+fn bind_as(g: inout Gen, l: sink Local, arg: Int):
   var x = l
   if not g.ts.ptr(x.t):
     x.reg = 0
+  debug.variable(&g, x, arg)
   g.fs[g.top].locals.push!(x)
 
 # Binds a borrowed or simple value to a name that never changes.
@@ -433,6 +439,7 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   let first = g.origins.len()
   g.fs[g.top].blocks.push!(n)
   g.hold_texts!()
+  debug.open(&g)
   let opens = g.opens.len()
   let v = stmts(&g, p, b, w)?
   for x in g.opens[opens..g.opens.len()]:
@@ -445,6 +452,7 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
         return fail("E105", b[b.len() - 1].pos, "`" + g.ts.show(v.t) + "` cannot leave a block that binds a handler")
   stays(g, v, first, b[b.len() - 1].pos)?
   let out = g.close!(from, v)
+  debug.close(&g)
   emit.cut(&g.fs[g.top].locals, n)
   out
 
@@ -514,6 +522,7 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     let last = i + 1 == b.len()
     let from = g.fs[g.top].cleanups.len()
     let want = if last then w else DROP
+    debug.at(&g, p, b[i].pos)
     if g.notes.on:
       let start = g.start()
       let done = stmt_in(&g, p, b, i, want, from)
@@ -623,7 +632,9 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       g.fs[g.top].dead = forever
       if forever then never() else unit()
     x: ast.For:
+      debug.open(&g)
       for_loop(&g, p, x)?
+      debug.close(&g)
       unit()
     a: ast.Arena:
       let slot = g.slot!(8)
@@ -800,6 +811,7 @@ fn next_round(g: Gen) -> () | Error:
       return fail("E107", ms[at].pos, "`" + g.fs[g.top].locals[i].name + "` is passed to a `sink` parameter in a loop, so the next round would find no value in it")
 
 fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
+  let place = g.fs[g.top].place
   let top = g.label!()
   let body = g.label!()
   let next = g.label!()
@@ -853,6 +865,7 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   g.fs[g.top].pins.pop!()
   g.jmp!(next)
   g.place!(next)
+  debug.go_back(&g, place)
   let j = g.l!("loadl " + k)
   g.store_int!(g.l!("add {j}, 1"), k)
   g.jmp!(top)
@@ -862,6 +875,7 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
 
 # `for i in a..b`
 fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, next: Str, end: Str) -> () | Error:
+  let place = g.fs[g.top].place
   let mark = g.fs[g.top].locals.len()
   let s = both(&g, p, b.sides[0], b.sides[1], ANY, true)?
   let lo = s[0]
@@ -883,6 +897,7 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   end_loop(&g)?
   g.jmp!(next)
   g.place!(next)
+  debug.go_back(&g, place)
   let j = g.l!("loadl " + k)
   let last = if open then g.l!("sub {hi.r}, 1") else hi.r
   g.store_int!(g.l!("add {j}, 1"), k)
@@ -1290,6 +1305,7 @@ struct Branch:
   after: Str  # the label behind it
 struct Fork:
   pre: Str
+  place: Str  # what a debugger shows for the code between the branches
   cleanups: [emit.Cleanup]
   moved: [emit.Moved]
   after: [emit.Moved]
@@ -1299,7 +1315,7 @@ fn fork(g: inout Gen) -> Fork:
   let pre = replace(&g.fs[g.top].body, "")
   g.fs[g.top].dead = false
   let moved = g.fs[g.top].moved
-  Fork(pre: pre, cleanups: g.fs[g.top].cleanups, moved: moved, after: moved)
+  Fork(pre: pre, place: g.fs[g.top].place, cleanups: g.fs[g.top].cleanups, moved: moved, after: moved)
 # Ends one alternative. The code since the last call belongs to it.
 fn end_branch(g: inout Gen, x: inout Fork, value: sink V, w: Int, after: Str):
   let dead = g.fs[g.top].dead or value.t == NEVER
@@ -1311,6 +1327,7 @@ fn end_branch(g: inout Gen, x: inout Fork, value: sink V, w: Int, after: Str):
   g.fs[g.top].moved = x.moved
   let body = replace(&g.fs[g.top].body, "")
   x.done.push!(Branch(body: body, v: v, dead: dead, after: after))
+  debug.go_back(&g, x.place)
   g.fs[g.top].dead = false
 fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Error:
   g.fs[g.top].moved = x.after
@@ -1348,6 +1365,7 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
     if d.after != "":
       g.place!(d.after)
   g.place!(end)
+  debug.go_back(&g, x.place)
   g.fs[g.top].dead = all_dead
   return never() if all_dead
   let r = if t != UNIT then g.load!(t, slot) else "0"
@@ -1372,17 +1390,22 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   g.place!(yes)
   var x = fork(&g)
   let mark = g.fs[g.top].locals.len()
+  debug.open(&g)
   narrow(&g, p, i.cond[0], true, walk.of_block(i.body))?
   let a = block(&g, p, i.body, w)?
   emit.cut(&g.fs[g.top].locals, mark)
+  debug.close(&g)
   end_branch(&g, &x, a, w, no)
+  debug.open(&g)
   var b = unit()
   if not i.other.is_empty():
+    debug.at(&g, p, i.other[0].pos)
     narrow(&g, p, i.cond[0], false, walk.of(i.other[0]))?
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
       _ -> expr(&g, p, i.other[0], w)?
   emit.cut(&g.fs[g.top].locals, mark)
+  debug.close(&g)
   end_branch(&g, &x, b, w, "")
   merge(&g, p, x, end, w, pos)
 
@@ -2108,6 +2131,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     let a = m.arms[i]
     let mark = g.fs[g.top].locals.len()
     let first = g.origins.len()
+    debug.open(&g)
     var of = v
     if a.role == ast.LEAVES and v.reg >= 2:
       # As with `?`, an error can leave the block of its arena.
@@ -2117,6 +2141,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     test_pattern(&g, p, a.pat, pats[i], of, tag, ms, nexts[i])?
     test_guard(&g, p, a.guard, nexts[i])?
     var r = unit()
+    debug.at(&g, p, a.body.pos)
     if a.block:
       r = match a.body.kind:
         d: ast.Do -> block(&g, p, d.body, w)?
@@ -2139,6 +2164,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     stays(g, r, first, a.body.pos)?
     if owned:
       r = g.close!(last, r)
+    debug.close(&g)
     end_branch(&g, &x, r, w, nexts[i])
   # Coverage was checked, so falling past the last arm cannot happen.
   g.o!("hlt")
@@ -2533,7 +2559,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
           l.id = 0
         l.gives = g.ts.is_cap(x.t)
         l.task = task
-    bind(&g, l)
+    bind_as(&g, l, g.fs[g.top].locals.len() + 1)
     g.notes.type_at!(x.name.pos, x.name.mark, x.t)
   let v = block(&g, p, body, if ret == UNIT then DROP else ret)?
   let gives = if ret < 0 then v.t else ret
@@ -2594,6 +2620,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   if ret < 0:
     fresh.closed = "a function without a known result type"
   g.push_fx!(fresh)
+  debug.begin(&g, p, "fn", f.body[0].pos)
   let sig = fun_body(&g, p, ps, ret, f.body, true, "")?
   ret = g.fs[g.top].ret
   return fail("E105", f.name.pos, "a function cannot return `" + g.ts.show(ret) + "`") if g.ts.scoped(ret)
@@ -2724,6 +2751,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     fx.captures = captures
     fx.cap_size = size
     g.push_fx!(fx)
+    debug.begin(&g, p, "{g.ts.show(t)}.{op.name}", if absent then pos else x.funs[at].name.pos)
     g.task_ok = g.is_scope(t)
     # A handler may store into variables that outlive the caller's `in:` arena.
     let old = g.l!("call $rt_arena_set(l 0)")
@@ -5001,6 +5029,10 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   let ret = ret_type(&g, p, f, env)?
   let fx = g.fx(ret, env, emit.NO_OUTER)
   g.push_fx!(fx)
+  if g.debug.on:
+    let own = if j.f.own >= 0 then g.ts.show(j.f.own) + "." else ""
+    let inner = j.f.types[j.f.types.len() - f.generics.len()..j.f.types.len()].map(t => g.ts.show(t)).join(", ")
+    debug.begin(&g, p, own + f.name.s + (if inner == "" then "" else "<" + inner + ">"), f.name.pos)
   let sig = fun_body(&g, p, ps, ret, f.body, j.by_address, j.sym)?
   g.finish!(j.sym, sig, ret)
   ()
@@ -5013,9 +5045,11 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
     let ps = param_types(&g, p, ast.Fun(name: Name(s: "test", mark: 0, pos: t.pos), params: t.params), Env(module: module))?
     for x in ps:
       return fail("E120", x.name.pos, "a test with capabilities is not a property test, so it cannot take a `{g.ts.show(x.t)}`") if not g.ts.is_cap(x.t)
+    debug.begin(&g, p, "test \"" + reader.unescape(t.name) + "\"", t.pos)
     let sig = fun_body(&g, p, ps, UNIT, t.body, false, sym)?
     g.finish!(sym + "_live", sig, UNIT)
     return ()
+  debug.begin(&g, p, "test \"" + reader.unescape(t.name) + "\"", t.pos)
   var vs = []
   for x in t.params:
     let ty = x.ty else:
@@ -5383,7 +5417,9 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
       let none = lock_text(&g, p, [], "test")?
       let some = lock_text(&g, p, held, "test")?
       let live = if p.live then "1" else "0"
-      serve(&g, "", "call $rt_run_tests(l $tests, l {n}, l {live}, l {none}, l {some})")
+      # A debugger stays with one process, so there the tests run one by one in the program itself.
+      let run = if g.debug.on then "$rt_debug_tests" else "$rt_run_tests"
+      serve(&g, "", "call {run}(l $tests, l {n}, l {live}, l {none}, l {some})")
       return output(&g, p)
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
   return output(&g, p) if at < 0 and entry == CHECK
@@ -5538,7 +5574,7 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
     g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
     let locked = lock(&g, p, [], "macro ")?
     serve(&g, locked, "call $rt_comptime_serve(l $sites, l {n})")
-  var code = ir.reachable(g.cdefs + g.out)
+  var code = g.debug.lines + ir.reachable(g.cdefs + g.out)
   if code.contains("\n\tcall $rt_eval_run("):
     # The process that starts workers has to be there before the lockdown.
     let start = "export function w $water_main() {{\n@start\n"

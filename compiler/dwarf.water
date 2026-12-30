@@ -1,0 +1,216 @@
+# Debug info for LLVM: turns what the IR says after `dbg` into LLVM's metadata, which LLVM turns into DWARF.
+import ir
+
+struct Text:
+  s: Str
+  n: Int
+# Three octal digits become two of base 16.
+fn text(quoted: Str) -> Text:
+  var out = Text(s: "", n: 0)
+  var i = 1
+  let end = quoted.len() - 1
+  let digits = "0123456789ABCDEF"
+  while i < end:
+    if quoted[i] == 92:
+      let b = (Int(quoted[i + 1]) - 48) * 64 + (Int(quoted[i + 2]) - 48) * 8 + Int(quoted[i + 3]) - 48
+      out.s += "\\" + digits[b / 16..b / 16 + 1] + digits[b % 16..b % 16 + 1]
+      i += 4
+    else:
+      out.s += quoted[i..i + 1]
+      i += 1
+    out.n += 1
+  out
+
+# The place of a variable or a line: a node of the metadata for each block that is open. A variable opens a block as well, so
+# that it is not there before its declaration, and so that a later one can have the same name.
+struct Info:
+  # By their numbers, the lines that describe files, functions, variables and types. A line's node has the same number.
+  lines: Map<Str, [Str]> = Map()
+  sizes: Map<Str, Str> = Map()
+  nodes: Str = ""
+  n: Int = 0
+  # Of the function that is being written. All of it is empty for one without debug info.
+  fun: Str = ""
+  file: Str = ""
+  scopes: [Str] = []
+  marks: [Int] = []
+  # File, line and column of the current place, and its node
+  now: [Str] = []
+  loc: Str = ""
+  start: Str = ""
+  own: Map<Str, Bool> = Map()  # the registers with a place on the stack
+
+  fn node(self: inout Self, what: Str) -> Str:
+    self.n += 1
+    self.nodes += "!{self.n} = {what}\n"
+    "!{self.n}"
+
+  # ---- functions
+
+  fn enter(self: inout Self, fun: ir.Fun):
+    self.fun = ""
+    self.scopes = []
+    self.marks = []
+    self.now = []
+    self.loc = ""
+    self.start = ""
+    self.own = Map()
+    for i in fun.blocks[0].ins:
+      if i.op == "dbgfun":
+        let l = self.lines[i.args[0]]
+        self.fun = "!" + i.args[0]
+        self.file = l[4]
+        self.scopes = [self.fun]
+        self.start = self.node!("!DILocation(line: {l[6]}, scope: {self.fun})")
+    if self.fun != "":
+      for b in fun.blocks:
+        for i in b.ins:
+          if i.op == "alloc8":
+            self.own.set!(i.to, true)
+  fn label(self) -> Str:
+    if self.fun == "" then "" else " !dbg " + self.fun
+
+  # A variable whose address the program computes gets a place for the address.
+  fn places(self: inout Self, fun: ir.Fun) -> Str:
+    var out = ""
+    if self.fun != "":
+      for b in fun.blocks:
+        for i in b.ins:
+          if i.op == "dbgvar" and not self.own.has(i.args[0]):
+            out += "  %dbg.{i.args[1]} = alloca ptr, align 8\n"
+    out
+  fn place(self, i: ir.Ins) -> Str:
+    if self.own.has(i.args[0]) then "" else "%dbg." + i.args[1]
+
+  # What goes behind an instruction. Those before the first line of the source have no place, which tells a debugger where the
+  # function really starts. But LLVM wants one for every call.
+  fn mark(self: inout Self, code: Str) -> Str:
+    let at = if self.loc != "" then self.loc else if code.contains("call ") then self.start else ""
+    if at == "" then "" else ", !dbg " + at
+  fn at(self: inout Self, args: [Str]):
+    if self.fun != "" and self.now != args:
+      self.now = args
+      self.locate!()
+  fn locate(self: inout Self):
+    return if self.now.is_empty()
+    var scope = self.scopes[self.scopes.len() - 1]
+    if self.now[0] != self.file:
+      # Code from a macro in another file
+      scope = self.node!("!DILexicalBlockFile(scope: {scope}, file: !{self.now[0]}, discriminator: 0)")
+    self.loc = self.node!("!DILocation(line: {self.now[1]}, column: {self.now[2]}, scope: {scope})")
+  fn open(self: inout Self):
+    self.marks.push!(self.scopes.len())
+  fn close(self: inout Self):
+    # The current place stays: what a block gives is still on its way out, and belongs to its last line.
+    self.scopes = self.scopes[0..self.marks.pop!() ?? 1]
+
+  fn declare(self: inout Self, i: ir.Ins) -> Str:
+    let l = self.lines[i.args[1]]
+    let around = self.scopes[self.scopes.len() - 1]
+    let line = if self.now.is_empty() then self.lines[self.fun[1..self.fun.len()]][6] else self.now[1]
+    var scope = around
+    var arg = ""
+    if l[6] == "0":
+      let col = if self.now.is_empty() then "0" else self.now[2]
+      scope = self.node!("distinct !DILexicalBlock(scope: {around}, file: !{self.file}, line: {line}, column: {col})")
+      self.scopes.push!(scope)
+      self.locate!()
+    else:
+      arg = "arg: {l[6]}, "
+    let v = self.node!("!DILocalVariable(name: {quoted(l[2])}, {arg}scope: {scope}, file: !{self.file}, line: {line}, type: !{l[4]})")
+    let how = if self.own.has(i.args[0]) then "" else "DW_OP_deref"
+    let at = if self.own.has(i.args[0]) then i.args[0] else self.place(i)
+    "call void @llvm.dbg.declare(metadata ptr {at}, metadata {v}, metadata !DIExpression({how}))"
+
+  # ---- files, functions and types
+
+  # Every word is one of the line's, so `,` counts.
+  fn read(self: inout Self, lines: [[Str]]):
+    self.n = lines.len()
+    for l in lines:
+      self.lines.set!(l[0], l)
+      if l[1] == "type":
+        self.sizes.set!(l[0], l[4])
+      self.n = max(self.n, l[0].parse_int().value_or(0))
+    return if lines.is_empty()
+    let any = self.node!("!DISubroutineType(types: !{{null}})")
+    var unit = ""
+    for l in lines:
+      if l[1] == "file" and unit == "":
+        unit = self.node!("distinct !DICompileUnit(language: DW_LANG_C11, file: !{l[0]}, producer: \"water\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false, nameTableKind: None)")
+    for l in lines:
+      let what = match l[1]:
+        "file" -> "!DIFile(filename: {quoted(l[2])}, directory: {quoted(l[4])})"
+        "fun" -> "distinct !DISubprogram(name: {quoted(l[2])}, scope: !{l[4]}, file: !{l[4]}, line: {l[6]}, type: {any}, scopeLine: {l[6]}, flags: DIFlagPrototyped, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: {unit})"
+        "type" -> self.type_node!(l)
+        _ -> ""
+      if what != "":
+        self.nodes += "!{l[0]} = {what}\n"
+    let a = self.node!("!{{i32 7, !\"Dwarf Version\", i32 4}}")
+    let b = self.node!("!{{i32 2, !\"Debug Info Version\", i32 3}}")
+    self.nodes += "!llvm.dbg.cu = !{{{unit}}}\n!llvm.module.flags = !{{{a}, {b}}}\n"
+
+  # `ID type "name" , SIZE , FORM ...`
+  fn type_node(self: inout Self, l: [Str]) -> Str:
+    let name = quoted(l[2])
+    let bits = self.bits(l[0])
+    match l[6]:
+      "pointer" -> "!DIDerivedType(tag: DW_TAG_pointer_type, baseType: !{l[7]}, size: 64)"
+      "array":
+        let n = self.node!("!DISubrange(count: {l[8]})")
+        "!DICompositeType(tag: DW_TAG_array_type, baseType: !{l[7]}, size: {bits}, elements: !{{{n}}})"
+      "struct":
+        var ms = []
+        var i = 8
+        while i < l.len():
+          ms.push!(self.member!(l[i], l[0], "!" + l[i + 1], self.bits(l[i + 1]), l[i + 2].parse_int().value_or(0) * 8))
+          i += 4
+        "distinct !DICompositeType(tag: DW_TAG_structure_type, name: {name}, size: {bits}, elements: !{{{ms.join(", ")}}})"
+      "union":
+        # The tag as an enumeration with the names of the members, and a union of C with one field for each of them
+        var tags = []
+        var i = 8
+        while i < l.len():
+          tags.push!(self.node!("!DIEnumerator(name: {quoted(l[i])}, value: {l[i + 2]})"))
+          i += 4
+        let word = self.node!("!DIBasicType(name: \"long\", size: 64, encoding: DW_ATE_signed)")
+        let tag = self.node!("distinct !DICompositeType(tag: DW_TAG_enumeration_type, baseType: {word}, size: 64, elements: !{{{tags.join(", ")}}})")
+        self.n += 1
+        let inner = str(self.n)
+        var ms = []
+        i = 8
+        while i < l.len():
+          ms.push!(self.member!(l[i], inner, "!" + l[i + 1], self.bits(l[i + 1]), 0))
+          i += 4
+        let rest = max(bits - 64, 0)
+        self.nodes += "!{inner} = distinct !DICompositeType(tag: DW_TAG_union_type, size: {rest}, elements: !{{{ms.join(", ")}}})\n"
+        let a = self.member!("\"tag\"", l[0], tag, 64, 0)
+        let b = self.member!("\"value\"", l[0], "!" + inner, rest, 64)
+        "distinct !DICompositeType(tag: DW_TAG_structure_type, name: {name}, size: {bits}, elements: !{{{a}, {b}}})"
+      "address" -> "!DIDerivedType(tag: DW_TAG_typedef, name: {name}, baseType: " + self.node!("!DIDerivedType(tag: DW_TAG_pointer_type, baseType: null, size: 64)") + ")"
+      _:
+        # Debuggers call basic types as in C, so the name comes from a definition.
+        let c = match l[6]:
+          "bool" -> Text(s: "bool", n: 2)
+          "char" -> Text(s: "char32_t", n: 16)
+          "float" -> Text(s: if bits == 32 then "float" else "double", n: 4)
+          "int" -> Text(s: c_name(bits), n: 5)
+          _ -> Text(s: "unsigned " + c_name(bits), n: 7)
+        let base = self.node!("!DIBasicType(name: \"{c.s}\", size: {bits}, encoding: {c.n})")
+        "!DIDerivedType(tag: DW_TAG_typedef, name: {name}, baseType: {base})"
+  fn bits(self, id: Str) -> Int:
+    self.sizes[id].parse_int().value_or(0) * 8
+  fn member(self: inout Self, name: Str, of: Str, t: Str, bits: Int, off: Int) -> Str:
+    self.node!("!DIDerivedType(tag: DW_TAG_member, name: {quoted(name)}, scope: !{of}, baseType: {t}, size: {bits}, offset: {off})")
+
+  fn ending(self) -> Str:
+    "declare void @llvm.dbg.declare(metadata, metadata, metadata)\nattributes #0 = {{ nounwind uwtable \"frame-pointer\"=\"all\" }}\n" + self.nodes
+
+fn c_name(bits: Int) -> Str:
+  match bits:
+    8 -> "char"
+    16 -> "short"
+    32 -> "int"
+    _ -> "long"
+fn quoted(s: Str) -> Str:
+  "\"" + text(s).s + "\""

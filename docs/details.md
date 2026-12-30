@@ -25,13 +25,28 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | Command | Does |
 | --- | --- |
 | `water init folder` | start a project with a `project.water`, a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
-| `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg` |
+| `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg`. `--debug` is for a debugger, see below. `--test` makes a program that runs the file's tests |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
-| `water test file.water` | run the file's tests, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
+| `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, old names |
 | `water lsp` | answer the questions of an editor, over standard input and output |
+| `water lldb` | print where the script is with which LLDB shows Water values |
+
+`water build --debug` needs `clang`. It optimizes nothing and describes the program in DWARF, so that `lldb` knows lines, functions and variables. On
+macOS that part goes into a folder `NAME.dSYM` next to the program. The [extension for VS Code](../editors/vscode/README.md#debugging) does all of this by itself. In a terminal:
+
+```
+water build --debug app.water -o app
+lldb -o "command script import $(water lldb)" ./app
+(lldb) breakpoint set -f app.water -l 12
+(lldb) run
+(lldb) frame variable
+```
+
+The script makes `names` read `["one", "two"]` in place of an address, a length and a capacity. A line `command script import` with the path that
+`water lldb` prints loads it every time, if it is in `~/.lldbinit`. The lockdown stays on, and does not disturb a debugger. `expression` in LLDB reads C, not Water.
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
 commands. Cranelift is the default except for `build --release`, because it is the quickest at building. LLVM makes the fastest programs

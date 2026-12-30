@@ -190,6 +190,7 @@ struct Fun:
   blocks: [Block]
 struct Module:
   data: [Str] = []  # names
+  debug: [[Str]] = []  # the words of each `dbg` line after the first
   funs: [Fun] = []
 
 fn wrong(line: Int, why: Str) -> IoError:
@@ -282,6 +283,9 @@ fn parse(ir: Str) -> Module | IoError:
         close(m.funs[(m.funs.len() - 1)], n)?
       else:
         add_line(&m.funs[(m.funs.len() - 1)], &x)?
+    else if x.eat!("dbg"):
+      m.debug.push!(x.ws[1..x.ws.len()])
+      x.i = x.ws.len()
     else if x.eat!("data"):
       m.data.push!(x.name!("$")?)
       data(&x)?
@@ -344,7 +348,8 @@ fn add_line(fun: inout Fun, x: inout Line) -> () | IoError:
       fun.blocks[n - 1].ins.push!(Ins(line: x.n, op: "jmp", args: [label]))
     fun.blocks.push!(Block(label: label))
     return ()
-  return wrong(x.n, "an instruction needs a label before it") if ends
+  let about = x.peek().starts_with("dbg")
+  return wrong(x.n, "an instruction needs a label before it") if ends and not (about and n > 0)
   var to = ""
   var class = ""
   if x.peek().starts_with("%"):
@@ -362,7 +367,11 @@ fn add_line(fun: inout Fun, x: inout Line) -> () | IoError:
       if not i.args.is_empty():
         x.need!(",")?
       if x.peek().starts_with("@") then i.args.push!(x.name!("@")?) else i.args.push!(x.value!()?)
+  # What is said about the end of a block stands before the jump.
+  let jump = if ends then fun.blocks[n - 1].ins.pop!() else None
   fun.blocks[n - 1].ins.push!(i)
+  if jump is Ins:
+    fun.blocks[n - 1].ins.push!(jump)
   ()
 fn close(fun: Fun, line: Int) -> () | IoError:
   let n = fun.blocks.len()
@@ -399,7 +408,10 @@ fn shape(op: Str) -> Shape?:
     "blit" -> Shape(args: "lln", gives: "")
     "jmp" -> Shape(args: "@", gives: "")
     "jnz" -> Shape(args: "w@@", gives: "")
-    "hlt" -> Shape(args: "", gives: "")
+    "hlt" | "dbgopen" | "dbgclose" -> Shape(args: "", gives: "")
+    "dbgfun" -> Shape(args: "n", gives: "")
+    "dbgloc" -> Shape(args: "nnn", gives: "")
+    "dbgvar" -> Shape(args: "ln", gives: "")
     "vand" | "vor" | "vxor" -> Shape(args: "vv", gives: "v")
     "vnot" -> Shape(args: "v", gives: "v")
     "vany" -> Shape(args: "v", gives: "w")

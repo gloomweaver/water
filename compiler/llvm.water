@@ -5,6 +5,7 @@
 # from the other by adding or copying, or if one becomes the other in a call. A guess that is wrong costs speed and no more,
 # because every use converts what it gets.
 import ir
+import dwarf
 
 type Ins = ir.Ins
 type Fun = ir.Fun
@@ -36,6 +37,7 @@ struct Llvm:
   given: [Given] = []
   out: Str = ""
   temps: Int = 0
+  debug: dwarf.Info = dwarf.Info()
 
   # ---- groups
 
@@ -87,6 +89,7 @@ struct Llvm:
         self.study_ins!(i, s)
   fn study_ins(self: inout Self, i: Ins, s: Sig):
     match i.op:
+      "dbgfun" | "dbgloc" | "dbgvar" | "dbgopen" | "dbgclose" -> ()
       "alloc8" -> self.address!(i.to)
       "copy" if i.class == "l" -> self.follow!(i.to, i.args[0])
       "add" if i.class == "l" -> self.follow!(i.to, i.args[base(i)])
@@ -139,6 +142,7 @@ struct Llvm:
       self.sigs.set!(n, Sig(classes: "", ret: "", at: at, plain: true, here: false, called: false))
   # Notes the functions of C, and those that something else than a call mentions.
   fn outside(self: inout Self, i: Ins):
+    return if i.op == "dbgvar"
     let from = Int(i.op == "call")
     for k in from..i.args.len():
       if i.args[k].starts_with("$"):
@@ -159,12 +163,16 @@ struct Llvm:
     let x = self.regs[r]
     if x.class == "l" and self.is_ptr(x.id) then "p" else x.class
   fn line(self: inout Self, s: Str):
-    self.out += "  " + s + "\n"
+    self.out += "  " + s
+    self.out += self.debug.mark!(s)
+    self.out += "\n"
   # A new register with the result of `s`
   fn temp(self: inout Self, s: Str) -> Str:
     self.temps += 1
     let r = "%.{self.temps}"
-    self.out += "  {r} = {s}\n"
+    self.out += "  {r} = {s}"
+    self.out += self.debug.mark!(s)
+    self.out += "\n"
     r
   # An operand as the class `want`
   fn val(self: inout Self, a: Str, want: Str) -> Str:
@@ -201,8 +209,10 @@ struct Llvm:
         first += "  {p} = inttoptr i64 {p}.in to ptr\n"
     let linkage = if fun.export then "" else "internal "
     let gives = name(self.passes(s, s.classes.len()))
-    self.out += "define {linkage}{gives} {global(fun.name)}({params}) #0 {{\n"
+    self.debug.enter!(fun)
+    self.out += "define {linkage}{gives} {global(fun.name)}({params}) #0{self.debug.label()} {{\n"
     self.temps = 0
+    first = self.debug.places!(fun) + first
     for b in fun.blocks:
       self.out += label(b.label) + ":\n" + first
       first = ""
@@ -215,6 +225,16 @@ struct Llvm:
     let t = name(i.class)
     let last = i.op[i.op.len() - 1..i.op.len()]
     match i.op:
+      "dbgfun" -> ()
+      "dbgloc" -> self.debug.at!(i.args)
+      "dbgopen" -> self.debug.open!()
+      "dbgclose" -> self.debug.close!()
+      "dbgvar":
+        let place = self.debug.place(i)
+        if place != "":
+          let a = self.val!(i.args[0], "p")
+          self.line!("store ptr {a}, ptr {place}, align 8")
+        self.line!(self.debug.declare!(i))
       "alloc8" -> self.line!("{to} = alloca [{i.args[0]} x i8], align 8")
       "add" if i.class == "l":
         if self.kind(to) == "p":
@@ -509,7 +529,7 @@ fn data(l: Str) -> Str | IoError:
       "b":
         t = "i8"
         if v.starts_with("\""):
-          let s = text(v)
+          let s = dwarf.text(v)
           t = "[{s.n} x i8]"
           x = "c\"" + s.s + "\""
       "z":
@@ -525,29 +545,10 @@ fn data(l: Str) -> Str | IoError:
     i += 3
   "{global(ws[1])} = internal constant <{{ {types} }}> <{{ {values} }}>, align {align}\n"
 
-struct Text:
-  s: Str
-  n: Int
-# Three octal digits become two of base 16.
-fn text(quoted: Str) -> Text:
-  var out = Text(s: "", n: 0)
-  var i = 1
-  let end = quoted.len() - 1
-  let digits = "0123456789ABCDEF"
-  while i < end:
-    if quoted[i] == 92:
-      let b = (Int(quoted[i + 1]) - 48) * 64 + (Int(quoted[i + 2]) - 48) * 8 + Int(quoted[i + 3]) - 48
-      out.s += "\\" + digits[b / 16..b / 16 + 1] + digits[b % 16..b % 16 + 1]
-      i += 4
-    else:
-      out.s += quoted[i..i + 1]
-      i += 1
-    out.n += 1
-  out
-
 fn translate(code: Str) -> Str | IoError:
   let m = ir.parse(code)?
   var g = Llvm()
+  g.debug.read!(m.debug)
   for f in m.funs:
     let at = g.up.len()
     g.sigs.set!(f.name, Sig(classes: f.classes, ret: f.ret, at: at, plain: f.export, here: true))
@@ -591,6 +592,6 @@ fn translate(code: Str) -> Str | IoError:
       for k in 0..s.classes.len():
         params += (if k > 0 then ", " else "") + name(g.passes(s, k))
       g.out += "declare {name(g.passes(s, s.classes.len()))} {global(n)}({params}) #0\n"
-  g.out + ENDING
+  g.out + ENDING + (if m.debug.is_empty() then "attributes #0 = {{ nounwind }}\n" else g.debug.ending())
 
-const ENDING = "declare void @llvm.trap()\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\nattributes #0 = {{ nounwind }}\n"
+const ENDING = "declare void @llvm.trap()\ndeclare void @llvm.memcpy.p0.p0.i64(ptr, ptr, i64, i1)\ndeclare i64 @llvm.cttz.i64(i64, i1)\ndeclare i64 @llvm.ctlz.i64(i64, i1)\ndeclare i64 @llvm.ctpop.i64(i64)\ndeclare i64 @llvm.fptosi.sat.i64.f32(float)\ndeclare i64 @llvm.fptosi.sat.i64.f64(double)\ndeclare i64 @llvm.fptoui.sat.i64.f32(float)\ndeclare i64 @llvm.fptoui.sat.i64.f64(double)\n"

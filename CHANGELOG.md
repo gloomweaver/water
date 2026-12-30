@@ -31,6 +31,9 @@ fixes things.
 * `eval<Bool>("cpu > 90", env: {cpu: 95}, caps: [])` compiles code from outside and runs it in a locked process of its own, with limits on steps, memory and
   time. It needs `cap Eval`. Programs without it carry nothing for it. See [docs/permissions.md](docs/permissions.md).
 * Sizes and times can have a unit: `16.mb`, `50.ms`.
+* Debugging. `water build --debug` makes a program for LLDB, and `water lldb` names a script with which LLDB shows values as Water writes them. The
+  extension for VS Code uses both: F5, breakpoints, and "Debug" above each test.
+* `water test file.water "name"` runs only that test, and `water build --test` makes a program that runs the tests.
 
 **Changed:**
 
@@ -47,6 +50,7 @@ fixes things.
 * A struct without texts or lists in it, taken out of a list that was needed no longer, as in `let p = points()[0].at`, was read after its memory had
   been freed.
 * Programs built with QBE on macOS could crash, because QBE uses a register that the system keeps for itself.
+* Hints in the editor named the same capabilities twice, as in `post(svc + svc; body)`. Now they stand where they would be written: `post(body, svc)`.
 * `water fmt` removed empty lines after a `text!:` block.
 * The message for `fs.read(...)` without an `fs` says which parameter is missing.
 

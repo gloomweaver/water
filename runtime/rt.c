@@ -1850,9 +1850,34 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
   for (int i = 0; i < used; i++) close(w[i].out);
   free(w); free(f); free(who); munmap((void *)next, 4096); return bad;
 }
+// Only the tests that the arguments name, or all.
+static Test *chosen(Test *t, int64_t *n) {
+  if (g_argc < 2) return t;
+  int64_t kept = 0; char *seen = calloc(g_argc, 1); Test *some = calloc(*n + 1, sizeof *some); if (!seen || !some) die_oom();
+  for (int64_t k = 0; k < *n; k++) {
+    int hit = 0;
+    for (int i = 1; i < g_argc; i++) if (!strcmp(g_argv[i], t[k].name)) hit = seen[i] = 1;
+    if (hit) some[kept++] = t[k];
+  }
+  for (int i = 1; i < g_argc; i++) if (!seen[i]) { fprintf(stderr, "there is no test \"%s\"\n", g_argv[i]); exit(1); }
+  free(seen); *n = kept; return some;
+}
+// For a debugger: one after the other, in this process.
+int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
+  t = chosen(t, &n); int64_t bad = 0, lives = 0;
+  if (live) for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
+  if (lives) rules = live_rules;
+  if (rules) rt_lock(rules);
+  for (int64_t k = 0; k < n; k++) {
+    if (t[k].kind == 2 && !live) { printf("skip  %s\n", t[k].name); continue; }
+    Result r = {0}; test_one(&t[k], &r); bad += r.failed;
+    printf(r.failed ? "FAIL  %s\n      %s\n" : "ok    %s\n", t[k].name, r.why);
+  }
+  return bad != 0;
+}
 // `rules` are for `rt_lock`, or 0 without a lockdown: for tests without capabilities, and for live ones.
 int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
-  int64_t lives = 0, bad = 0; long cores = sysconf(_SC_NPROCESSORS_ONLN);
+  t = chosen(t, &n); int64_t lives = 0, bad = 0; long cores = sysconf(_SC_NPROCESSORS_ONLN);
   for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
   Result *rs = mmap(0, (n + 1) * sizeof *rs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (rs == MAP_FAILED) die_oom();
   int64_t count = n - lives < cores ? n - lives : cores; if (count > 64) count = 64;

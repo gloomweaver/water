@@ -72,7 +72,7 @@ In a project with a `project.water`, `build`, `run`, `check` and `test` need no 
 | `water fmt file.water` | format the file |
 | `water lint file.water` | report all errors, and what is unused or never runs |
 
-There is an [extension for VS Code](editors/vscode/README.md) with each release. Other editors can use `water lsp`.
+There is an [extension for VS Code](editors/vscode/README.md) with each release, which also debugs programs. Other editors can use `water lsp`.
 
 ### Build it yourself
 

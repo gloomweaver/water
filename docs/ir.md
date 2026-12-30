@@ -104,6 +104,24 @@ values are multiples of their size, up to 8, except behind pointers that came fr
 and `z N` for `N` zero bytes. In a text, `\` and three octal digits stand for one byte, and `"`, `\` and everything outside the printable
 ASCII characters is written so.
 
+## Debug information
+
+`water build --debug` adds lines that start with `dbg`. They say nothing about what the program does, and a backend may skip them. Only LLVM
+uses them. At the top of the module, with a number for each thing of a kind:
+
+* `dbg N file "PATH", "FOLDER"`
+* `dbg N fun "NAME", FILE, LINE` is a function as the source has it.
+* `dbg N var "NAME", TYPE, ARG` is a variable. `ARG` counts parameters from 1, and is 0 for other variables.
+* `dbg N type "NAME", SIZE, FORM...` is a type. The form is one of `int`, `uint`, `float`, `bool`, `char` and `address`, or `pointer`, `array`,
+  `struct` or `union` with the parts, which have their places and types.
+
+In functions:
+
+* `dbgfun N` comes first, and says which function this is. Functions without it are the compiler's own, and a debugger steps over them.
+* `dbgloc FILE, LINE, COL` is the place in the source for what follows.
+* `dbgvar ADDRESS, N` says that a variable lives at an address from here on.
+* `dbgopen` and `dbgclose` are around code with variables of its own.
+
 ## Bits
 
 `ctz`, `clz` and `popcnt` count the zeros at the low end of an `l`, the zeros at its high end, and its ones. For 0 the first two give 64.

@@ -11,7 +11,7 @@ import reader
 # The only place with the version. CHANGELOG.md says what it means.
 const VERSION = "0.2.0"
 
-const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water             run the file's tests\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  config                      print what project.water and the environment allow\n  lsp                         answer an editor over standard input and output\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n\n  --release, with build or check, rejects `dbg`.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-sandbox runs macros and `comptime` code without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
+const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  config                      print what project.water and the environment allow\n  lsp                         answer an editor over standard input and output\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-sandbox runs macros and `comptime` code without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
 
 # The programs that it starts for `water run` may need the network. They are held to what this one has.
 fn main(io: cap Io, sys: cap driver.System, net: cap Net) -> Int:
@@ -36,6 +36,9 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
     return bad(USAGE) if all.len() > 2 or all.len() == 2 and all[1] != "--json"
     io.print(driver.config()?.pretty())
     return 0
+  if command == "lldb":
+    io.print(driver.lldb_script()?)
+    return 0
   if command == "lsp":
     # Editors add options of their own, such as `--stdio`.
     return lsp.serve()
@@ -44,9 +47,17 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
   if command == "build" or command == "check":
     a = all.filter(x => x != "--release")
     release = a.len() < all.len()
+  var debug = false
+  var tests = false
+  if command == "build":
+    debug = a.contains("--debug")
+    tests = a.contains("--test")
+    a = a.filter(x => x != "--debug" and x != "--test")
+    return bad("--debug and --release exclude each other") if debug and release
   let entry = match command:
     "test" -> gen.TESTS
     "check" | "lint" -> gen.CHECK
+    "build" if tests -> gen.TESTS
     "build" | "run" | "ir" -> gen.MAIN
     _:
       return bad(USAGE)
@@ -57,6 +68,9 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
     b: Str -> driver.backend(b)
     _ -> if release then driver.thorough() else driver.quick()
   return bad("WATER_BACKEND must be `qbe`, `cranelift` or `llvm`") if backend < 0
+  if debug:
+    return bad("--debug needs clang") if not driver.installed("clang")
+    backend = driver.LLVM
   var i = 1
   while i < a.len():
     if a[i].starts_with("--macro-timeout="):
@@ -67,7 +81,8 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       backend = driver.backend(a[i][10..a[i].len()])
       if backend < 0:
         return bad("--backend must be `qbe`, `cranelift` or `llvm`")
-    else if driver.is_c_flag(a[i]) or a[i] == "--no-lockdown" or a[i] == "--no-sandbox" or a[i] == "--internal" or a[i] == "--live" and command == "test":
+      return bad("--debug works only with the LLVM backend") if debug and backend != driver.LLVM
+    else if driver.is_c_flag(a[i]) or a[i] == "--no-lockdown" or a[i] == "--no-sandbox" or a[i] == "--internal" or a[i] == "--live" and (command == "test" or tests):
       flags.push!(a[i])
     else:
       break
@@ -88,7 +103,7 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       count += lsp.lint(f, flags, limit * 1000000000)
     return min(count, 1)
   var notes = []
-  let code = driver.compile(file, entry, release, flags, limit * 1000000000, &notes)?
+  let code = driver.compile(file, entry, release, debug, flags, limit * 1000000000, &notes)?
   match command:
     "check":
       for n in notes:
@@ -104,13 +119,13 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       else if not rest.is_empty():
         return bad(USAGE)
       return bad("the output would overwrite the source; use -o") if out == file
-      driver.build(code, out, flags, backend)?
+      driver.build(code, out, flags, backend, debug)?
       0
     _ -> start(code, flags, backend, rest)?
 # Runs a program that is only needed once.
 fn start(code: Str, flags: [Str], backend: Int, args: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())
-  driver.build(code, exe, flags, backend)?
+  driver.build(code, exe, flags, backend, false)?
   var words = [exe]
   for w in args:
     words.push!(w)
@@ -124,7 +139,7 @@ fn test_all(flags: [Str], limit: Int, backend: Int, io: cap Io, sys: cap driver.
   for f in all:
     io.print("== {f}")
     var notes = []
-    match driver.compile(f, gen.TESTS, false, flags, limit, &notes):
+    match driver.compile(f, gen.TESTS, false, false, flags, limit, &notes):
       code: Str:
         if start(code, flags, backend, [])? != 0:
           bad.push!(f)
@@ -156,7 +171,7 @@ fn init(dir: Str, io: cap Io, sys: cap driver.System) -> Int | IoError:
   let folder = path.name(if dir == "." then here else dir)
   let name = if manifest.is_name(folder) then folder else "app"
   # `water build` makes a program with the name of the project, which does not belong into git.
-  for f in [["project.water", settings(name)], [".gitignore", "/{name}\n/project.local.water\n"]]:
+  for f in [["project.water", settings(name)], [".gitignore", "/{name}\n/project.local.water\n*.dSYM/\n"]]:
     let to = path.join(dir, f[0])
     if not driver.exists(to, sys.files):
       driver.write(to, f[1])?

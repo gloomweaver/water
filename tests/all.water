@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [debug]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -86,6 +86,14 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for part in parts[1..parts.len()]:
       let line = part.find("\n") ?? 0
       jobs.push!(Job(kind: "project", name: part[0..line], src: part[line + 1..part.len()]))
+  if wanted(parts, "debug"):
+    for f in tests_in("tests/run", ".water")?:
+      if not is_tests(f):
+        jobs.push!(Job(kind: "debug", name: f))
+    jobs.push!(Job(kind: "names", name: "tests by name"))
+    match lldb():
+      l: Str -> jobs.push!(Job(kind: "lldb", name: "values and steps in LLDB", src: l))
+      _ -> sys.stdio.print("no lldb here, so nothing looks into a program built with --debug")
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -170,6 +178,9 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "answer" -> answer(j, set)
     "option" -> option(j, set, w)
     "project" -> in_project(j, set, w)
+    "debug" -> debugged(j, set, w)
+    "names" -> named(set)
+    "lldb" -> in_lldb(j, set)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
     _ -> syntax(j, set)
@@ -318,6 +329,58 @@ fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let slow = j.want.starts_with("E")
   let fine = o.code == 1 and o.err.contains(j.want) and (not slow or o.err.contains("within 1 second;"))
   if fine then "" else "  want {j.want}, got {o.code}\n{o.err}"
+
+# ------------------------------------------------------------- debugging
+
+const VALUES = "tests/debug/values.water"
+# A program for a debugger does the same as any other.
+fn debugged(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let want = sys.fs.read(j.name.replace(".water", ".out")) else:
+    return ""
+  let exe = "{set.dir}/d{w}"
+  let built = water(set, [], ["build", "--debug", "-L" + set.dir, "-lcalls", j.name, "-o", exe], "")?
+  return "  code {built.code}\n{built.err}" if built.code != 0
+  let o = sys.proc.capture([exe], "")?
+  return "  code {o.code}\n{o.err}" if o.code != 0
+  differs(want, o.out, o.err)
+fn named(set: Setup, sys: cap System) -> Str | Fail:
+  let one = water(set, [], ["test", VALUES, "adds"], "")?
+  return "  {one.out}{one.err}" if one.code != 0 or one.out != "ok    adds\n1 passed, 0 failed\n"
+  let no = water(set, [], ["test", VALUES, "subtracts"], "")?
+  return "  {no.out}{no.err}" if no.code != 1 or not no.err.contains("there is no test \"subtracts\"")
+  let exe = set.dir + "/named"
+  let built = water(set, [], ["build", "--debug", "--test", VALUES, "-o", exe], "")?
+  return "  {built.err}" if built.code != 0
+  let o = sys.proc.capture([exe, "fails"], "")?
+  if o.code == 1 and o.out.starts_with("FAIL  fails\n") then "" else "  code {o.code}\n{o.out}{o.err}"
+# Newest first, or the one that WATER_LLDB names
+fn lldb(sys: cap System) -> Str?:
+  let own = sys.env.get("WATER_LLDB")
+  return own if own is Str
+  for l in ["lldb", "lldb-22", "lldb-21", "lldb-20", "lldb-19", "lldb-18"]:
+    let o = sys.proc.capture([l, "--version"], "") else:
+      continue
+    return l if o.code == 0
+  None
+fn in_lldb(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let exe = set.dir + "/values"
+  let built = water(set, [], ["build", "--debug", VALUES, "-o", exe], "")?
+  return "  {built.err}" if built.code != 0
+  let script = water(set, [], ["lldb"], "")?.out.trim()
+  let lines = sys.fs.read(VALUES)?.split("\n")
+  var stop = 0
+  for i in 0..lines.len():
+    if lines[i].ends_with("# stop"):
+      stop = i + 1
+  var args = [j.src, "--no-lldbinit", "-b"]
+  for c in ["command script import \"{script}\"", "breakpoint set -f values.water -l {stop}", "run", "bt", "frame variable", "up", "frame variable", "finish", "kill"]:
+    args.push!("-o")
+    args.push!(c)
+  args.push!(exe)
+  let o = sys.proc.capture(args, "")?
+  for want in ["double(p=Point(x: 2, y: 2.5), by=3) at values.water:{stop}", "main at values.water:", "p = Point(x: 2, y: 2.5)", "by = 3", "half = 6", "name = \"Ada\"", "small = 200", "letter = 'é'", "names = [\"one\", \"two\", \"Ada!\"]", "points = [Point(x: 1, y: 1.5), Point(x: 2, y: 2.5)]", "ages = {{\"Ada\": 36}}", "maybe = 7", "none = None"]:
+    return "  no `{want}` in\n{o.out}{o.err}" if not o.out.contains(want)
+  ""
 
 # ------------------------------------------------------------- projects
 

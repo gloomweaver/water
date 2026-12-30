@@ -4,9 +4,10 @@ Everything except the colors comes from the compiler itself, which the extension
 
 * Errors and warnings while you type, with repairs for some of them
 * Go to definition, also into the standard library; references and rename
-* The type of every variable that does not say it, and the capabilities that a call gets by itself: `total(log; items)`
+* The type of every variable that does not say it, and the capabilities that a call gets by itself: `total(items, log)`
 * Hover, completion, the parameters of a call, the outline
 * `water fmt` as the formatter
+* Debugging: breakpoints, steps, and values as Water writes them
 * Syntax highlighting
 
 ## Install
@@ -19,6 +20,32 @@ If VS Code does not find `water`, put its path into the setting `water.path`. Th
 update by itself.
 
 To build it instead, with Node.js 22 or newer: `cd editors/vscode && npm ci && npm run package`.
+
+## Debugging
+
+Click left of a line number for a breakpoint, and press F5. Above `main` and each test there are also "Run" and "Debug". No `launch.json` is needed.
+
+It needs `clang` and `lldb-dap`, both from LLVM:
+
+* **macOS:** `xcode-select --install` has both.
+* **Ubuntu, Debian:** `sudo apt install clang lldb`. The setting `water.lldbDap` takes a path, if yours has an unusual name.
+
+The program stops where it panics, or where a test fails. For arguments, or to attach to a program that runs, add a `launch.json`:
+
+```json
+{
+  "version": "0.2.0",
+  "configurations": [
+    { "type": "water", "request": "launch", "name": "Import", "program": "${workspaceFolder}/main.water", "args": ["data.csv"] },
+    { "type": "water", "request": "attach", "name": "Attach", "pid": "${command:pickProcess}" }
+  ]
+}
+```
+
+* A program that reads what you type needs `"runInTerminal": true`.
+* To attach, build with `water build --debug`. Other programs have no lines and no variables.
+* Ubuntu lets a debugger attach only to programs that it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` changes that until the next start.
+* Conditions of breakpoints and the debug console read C expressions, not Water.
 
 ## Safety
 

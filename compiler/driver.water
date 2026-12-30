@@ -758,7 +758,7 @@ fn start(code: Str, sys: cap System) -> Running | IoError:
     let tmp = path.join(dir, "ct-new-" + unique())
     # `comptime` code cannot call C, but the rest of the program may mention C libraries.
     let lazy = if sys.env.platform().starts_with("macos") then "-Wl,-undefined,dynamic_lookup" else "-Wl,--unresolved-symbols=ignore-all"
-    build(code, tmp, [lazy], quick())?
+    build(code, tmp, [lazy], quick(), false)?
     sys.files.rename(tmp, exe)?
   Running(child: sys.process.start([exe])?)
 
@@ -810,10 +810,10 @@ fn decode(s: Str, at: inout Int) -> Node:
 # ------------------------------------------------------------- compiling
 
 # The program's IR, or a printed error. `notes` gets what should change but still works. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, flags: [Str], limit: Int, notes: inout [Str], sys: cap System) -> Str | IoError:
+fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limit: Int, notes: inout [Str], sys: cap System) -> Str | IoError:
   var l = loader(flags, limit)
   var old = Map()
-  let code = generate(&l, main, entry, release, &old)
+  let code = generate(&l, main, entry, release, debug, &old)
   for o in old.values():
     notes.push!("{place(l.p, o.pos)}: note: `cap {o.name}` is now `cap {o.now}`; the old name goes away in 0.3.0")
   for r in l.host.running.values():
@@ -879,13 +879,23 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   gen.check_grants(&g, l.p)
 
-fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, old: inout Map<Str, types.Old>, sys: cap System) -> Str | Error:
+fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, debug: Bool, old: inout Map<Str, types.Old>, sys: cap System) -> Str | Error:
   load(&l, main)?
   var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
   let first = gen.program(&g, l.p, entry)?
   old = g.ts.old
-  return first.ir if first.sites.is_empty()
-  # Run the `comptime` code, then compile again with its results as data.
+  return first.ir if first.sites.is_empty() and not debug
+  # Run the `comptime` code, then compile again with its results as data. Only then is there debug info.
+  var results = Map()
+  if not first.sites.is_empty():
+    results = run_sites(&l, first)?
+  var ts = replace(&g.ts, types.Types())
+  ts.restart!()
+  var again = emit.new(ts, results, release)
+  if debug:
+    again.debug = emit.Debug(on: true, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
+  gen.program(&again, l.p, entry)?.ir
+fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
   var results = Map()
   let where = first.sites[0].pos
   var r = start(first.ir) else(e):
@@ -893,10 +903,25 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, old: inout Ma
   let failed = compute(&r, first.sites, l.limit, &results)
   sys.process.stop(r.child)
   failed?
-  var ts = replace(&g.ts, types.Types())
-  ts.restart!()
-  var again = emit.new(ts, results, release)
-  gen.program(&again, l.p, entry)?.ir
+  results
+# Writes the script for LLDB to the cache, and gives its path.
+fn lldb_script(sys: cap System) -> Str | IoError:
+  let out = path.join(cache()?, "water_lldb.py")
+  if read(out).value_or("") != files.LLDB:
+    write(out, files.LLDB)?
+  out
+# Writes the files of the library that the program uses to the cache, so that an editor can show them. Gives the folder.
+fn library_copy(p: prog.Prog, sys: cap System) -> Str | IoError:
+  let dir = cache()?
+  for f in p.files:
+    if f.starts_with("std/"):
+      let s = files.library(if f == "std/prelude.water" then "" else "std." + path.stem(f))
+      let copy = path.join(dir, f)
+      let _ = path.make_dirs(folder(copy)) else(e):
+        return IoError(msg: e.msg)
+      if read(copy).value_or("") != s ?? "":
+        write(copy, s ?? "")?
+  dir
 fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
   for s in sites:
     let b = ask(&r, "", limit, limit) else(e):
@@ -1005,22 +1030,22 @@ fn installed(tool: Str, env: cap Env, files: cap Files) -> Bool:
   false
 
 # `flags` go to the linker.
-fn build(code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:
+fn build(code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, sys: cap System) -> () | IoError:
   if sys.env.get("WATER_VERIFY").has_value():
     ir.verify(code)?
   let dir = path.join(cache()?, "build-" + unique())
   sys.files.make_dir(dir)?
-  let done = build_in(dir, code, exe, flags, backend)
+  let done = build_in(dir, code, exe, flags, backend, debug)
   if not sys.env.get("WATER_KEEP").has_value():
     for name in sys.files.list(dir)?:
       sys.files.remove(path.join(dir, name))?
     sys.files.remove(dir)?
   done
-fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap System) -> () | IoError:
+fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, sys: cap System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   # The runtime is compiled again only when it changes.
   # LLVM gets it as part of the program, and can then improve both together.
-  let whole = backend == LLVM
+  let whole = backend == LLVM and not debug
   let rt = if whole then object(dir, "rt-llvm-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2", "-emit-llvm"], "clang")? else object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"], cc)?
   var parts = []
   # Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
@@ -1039,6 +1064,10 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
       write(assembly, fixed)?
     # A step of its own, because the linker would write a random name into the program.
     tool([cc, "-c", "-o", made, assembly])?
+  else if debug:
+    let text = path.join(dir, "out.ll")
+    write(text, llvm.translate(code)?)?
+    tool(["clang", "-O0", "-Wno-override-module", "-c", "-o", made, text])?
   else if backend == LLVM:
     let text = path.join(dir, "out.ll")
     write(text, llvm.translate(code)?)?
@@ -1063,7 +1092,11 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, sys: cap 
     command.push!(x)
   command.push!("-lpthread")
   command.push!("-lm")
-  tool(command)
+  tool(command)?
+  if debug and sys.env.platform().starts_with("mac"):
+    # There the program only says in which object files its debug info is, and those are gone soon.
+    tool(["dsymutil", "-o", exe + ".dSYM", exe])?
+  ()
 # Compiles C, or finds the result in the cache.
 fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System) -> Str | IoError:
   let out = path.join(cache()?, name + ".o")

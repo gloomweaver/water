@@ -3,6 +3,7 @@ const { execFile } = require('node:child_process')
 const fs = require('node:fs')
 const vscode = require('vscode')
 const { LanguageClient } = require('vscode-languageclient/node')
+const debug = require('./debug')
 
 let client
 let output
@@ -78,6 +79,7 @@ exports.activate = async context => {
       else if (e.affectsConfiguration('water') && client) client.sendNotification('workspace/didChangeConfiguration', { settings: { water: options() } })
     })
   )
+  debug.register(context, compiler, output)
   await restart()
 }
 exports.deactivate = () => last.then(stop)
