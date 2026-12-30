@@ -3528,6 +3528,10 @@ void rt_lock(const char *rules) {
 int sandbox_init(const char *profile, uint64_t flags, char **error);
 int sandbox_check(pid_t pid, const char *operation, int type, ...);
 static char *sb_text; static size_t sb_len;
+// Whether the sandbox around this program is the lockdown of a Water program that started it. That one forbids a service that does not exist, and
+// not the one with the other name. Nothing is reported to the log of the system.
+static int sb_refuses(const char *service) { return sandbox_check(getpid(), "mach-lookup", 2 | 0x40000000, service) != 0; }
+static int sb_ours(void) { return sb_refuses("water.lockdown") && !sb_refuses("water.nothing"); }
 static void sb_add(const char *before, const char *path, const char *after) {
   // The system compares paths without links in them.
   char *real = path ? realpath(path, 0) : 0; const char *p = real ? real : path ? path : "";
@@ -3546,10 +3550,14 @@ void rt_lock(const char *rules) {
   int some_net = allows(rules, 'c') || allows(rules, 'l');
   if (all_r && all_w && net && run) return;
   // macOS does not put a sandbox into another one. The one around this program stays in force.
-  if (sandbox_check(getpid(), 0, 0)) return;
+  if (sandbox_check(getpid(), 0, 0)) {
+    if (!lock_building && !sb_ours()) fputs("warning: this program already runs inside another sandbox, so macOS does not hold it to its capabilities. Only Water's own checks do: "
+      "C code and programs that it starts can do all that the other sandbox allows\n", stderr);
+    return;
+  }
   // Afterwards the system may not tell where the program started.
   pthread_once(&start_once, find_start);
-  sb_add("(version 1)(allow default)", 0, "");
+  sb_add("(version 1)(allow default)(deny mach-lookup (global-name \"water.lockdown\"))", 0, "");
   if (!all_r) {
     sb_add("(deny file-read-data)", 0, "");
     sb_paths(SB_READ, BASIC); sb_paths(SB_READ, DEVICES);

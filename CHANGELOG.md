@@ -22,6 +22,8 @@ fixes things.
 * Tasks are light. `Scope.default()` runs them on as many threads as there are cores, so starting one and switching between them takes well under a microsecond. Before,
   every task was a thread of the system. Programs stay as they are, with two differences: a task has 1 MiB of stack, and it may go on in another thread after it
   waited. `Scope.threads()` still gives each task a thread.
+* On macOS, a program that already runs inside the sandbox of something else prints a warning, because the system then does not hold it to its own capabilities. See
+  [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
 * Each thread watches the connections of its own tasks, so a server with many open connections uses all cores and answers more requests.
 * A connection that waits has no buffer any more, neither in `net.read` nor in `http.serve`, and the stacks of tasks that ended go back to the system as a whole. How
   much memory a task and a connection take is in [docs/syntax.md](docs/syntax.md#29-structured-concurrency-cap-scope-and-chant) and
