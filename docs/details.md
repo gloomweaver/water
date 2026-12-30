@@ -214,6 +214,14 @@ bundles and auto-threading, tasks with
   `Bool`, `CPtr` or a struct of these. Only null is checked.
 - C integers of up to 32 bits come back as `Int`. An argument that does not fit its parameter stops the program.
 
+## Which thread runs a task
+
+`Scope.default()` has one thread for each core (`runtime/rt.c`, "who runs where").
+
+* **Tasks that other tasks wake**, through a channel or a new scope, stay in the thread that woke them, unless another thread has nothing to do and takes some.
+* **Sockets:** Each thread asks the system only about its own connections, with an epoll or kqueue of its own, and runs the tasks that wait for them. A new connection goes to the thread that first waits for it, or to another one if that one has clearly fewer.
+* **A task that computes for long** holds up nobody. After one to two milliseconds, the other tasks of its thread go to those that are free, with the news of its connections. After ten, another thread takes over the connections. The same happens when a task waits in C code, for a file or for a program.
+
 ## How `catch` works
 
 The code inside a `catch` is a function of its own, which reads the variables around it where they are. The runtime calls it (`run_caught` in `runtime/rt.c`), and it returns a number that

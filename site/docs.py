@@ -91,6 +91,7 @@ fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
 ```
 '''),
     (SYNTAX, r"\n#### When the System Stops the Program\n.*?(?=\n#### )", ""),
+    (DETAILS, r"\n## Which thread runs a task\n.*?(?=\n## )", ""),
     (DETAILS, r"\n## How `catch` works\n.*?(?=\n## )", ""),
     ("docs/c.md", r"ends the program, also inside a `catch`, because the C code below it cannot be left halfway\.", "ends the program."),
     (TESTS, r"\* `assert catch average\(\[\]\) is Crash` says.*?\n", ""),

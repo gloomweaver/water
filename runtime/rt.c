@@ -1081,12 +1081,21 @@ typedef struct Task {
 #endif
 } Task;
 
+typedef struct { Task *first, *last; _Atomic int64_t count; pthread_mutex_t lock; } Queue;
+// Where the system tells about sockets. There is one for each core, and most of the time it belongs to one runner. That one runs the tasks that wait
+// for these sockets, so that they stay in one thread. Others only take them when it falls behind.
+typedef struct Poll {
+  _Alignas(128) Queue q; _Atomic int share;  // the tasks whose sockets have news, and whether others may help
+  int64_t ran, looked, pace;  // how many it ran since the last look, when that was, and how long one takes
+  _Alignas(128) int fd, kick; _Atomic int count; struct Poll *next;  // with `count` sockets
+} Poll;
 typedef struct Runner {
   _Alignas(128) _Atomic(Task *) soon;  // what the running task made ready last. It goes next, because its data is still near
   _Atomic int calm;  // how many times it may fill `soon` before it wakes somebody again
-  Task *first, *last; _Atomic int64_t count; pthread_mutex_t lock;  // the others that are ready
+  Queue q;  // the others that are ready
+  _Atomic(Poll *) poll; Queue *into;  // `into` is set while it looks at `poll`
   void *sp; Task *now; pthread_mutex_t *unlock; Task *dead;  // what to do after the switch away from a task
-  _Atomic int64_t turn; int64_t seen; _Atomic int stuck;  // for the watcher
+  _Atomic int64_t turn; int64_t seen; int same; _Atomic int stuck;  // for the watcher
   pthread_cond_t wake; struct Runner *asleep; int woken, number; uint32_t dice;
   struct Pool *pool;  // of a thread that asks a scheduler written in Water
 #ifdef FIBER_ASAN
@@ -1096,14 +1105,16 @@ typedef struct Runner {
 
 enum { STACK = 1 << 20, STACKS = 32, MAX_RUNNERS = 1 << 15, HOT_STACKS = 256 };
 static Runner *runners[MAX_RUNNERS]; static _Atomic int runner_count;
-static Runner outside = {.lock = PTHREAD_MUTEX_INITIALIZER};  // tasks that other threads made ready
-static int cores; static int64_t page;
+static Queue outside = {.lock = PTHREAD_MUTEX_INITIALIZER};  // tasks that other threads made ready
+static int cores; static int64_t page; enum { CPU_MOST = 1024 };
 // Under `idle_lock`: runners that sleep, and how many are neither asleep nor stuck.
 static pthread_mutex_t idle_lock = PTHREAD_MUTEX_INITIALIZER;
-static Runner *asleep; static _Atomic int active; static int polling; static _Atomic int resting, looking;
+// Those that have a `Poll` sleep there, and are in `near`.
+static Runner *asleep, *near; static _Atomic int active; static _Atomic int resting, looking;
+static Runner *polling;  // the one that also looks at the clock
+static Poll *polls[CPU_MOST], *poll_free; static _Atomic int poll_count, desc_count;
 static _Atomic int vain;  // how often in a row somebody looked for work and found none
 static _Atomic int64_t poll_until;  // when the worker that waits for the system looks up again
-static int poller = -1;
 static pthread_once_t tasks_once = PTHREAD_ONCE_INIT;
 static pthread_cond_t watcher = PTHREAD_COND_INITIALIZER; static int watcher_rests;
 
@@ -1227,42 +1238,43 @@ static inline void relax(void) {
   __asm__ volatile("yield");
 #endif
 }
-static void push(Runner *w, Task *first, Task *last, int64_t n) {
+static void push(Queue *q, Task *first, Task *last, int64_t n) {
   last->next = 0;
-  pthread_mutex_lock(&w->lock);
-  if (w->last) w->last->next = first; else w->first = first;
-  w->last = last; w->count += n;
-  pthread_mutex_unlock(&w->lock);
+  pthread_mutex_lock(&q->lock);
+  if (q->last) q->last->next = first; else q->first = first;
+  q->last = last; q->count += n;
+  pthread_mutex_unlock(&q->lock);
 }
 static void pool_ready(Task *t);
 static void ready(Task *t) {
   if (t->pool) { pool_ready(t); return; }
   Runner *w = runner();
+  if (w && w->into) { push(w->into, t, t, 1); return; }
   if (w && w->now && !w->pool) {
     t = atomic_exchange(&w->soon, t);
-    if (t) push(w, t, t, 1);
+    if (t) push(&w->q, t, t, 1);
     // Two tasks that wait for each other have no work for a third one.
     else if (w->calm > 0) { w->calm--; return; }
     else if (vain > 8) w->calm = vain < 100 ? vain * 10 : 1000;
   }
-  else push(w && !w->pool ? w : &outside, t, t, 1);
+  else push(w && !w->pool ? &w->q : &outside, t, t, 1);
   wake_one();
 }
 static Task *take_soon(Runner *w) { return w->soon ? atomic_exchange(&w->soon, 0) : 0; }
-static Task *pop(Runner *w) {
-  if (!w->count) return 0;
-  pthread_mutex_lock(&w->lock);
-  Task *t = w->first;
-  if (t) { w->first = t->next; if (!w->first) w->last = 0; w->count--; }
-  pthread_mutex_unlock(&w->lock);
+static Task *pop(Queue *q) {
+  if (!q->count) return 0;
+  pthread_mutex_lock(&q->lock);
+  Task *t = q->first;
+  if (t) { q->first = t->next; if (!q->first) q->last = 0; q->count--; }
+  pthread_mutex_unlock(&q->lock);
   return t;
 }
-// Takes half of what is there. A single task stays, because its worker is about to run it.
-static Task *steal(Runner *from, Runner *to) {
-  if (!from->count || (from->count == 1 && from != &outside && !from->stuck)) return 0;
+// Takes half of what is there. A single task only goes with `all`, because its worker is about to run it.
+static Task *steal(Queue *from, int all, Queue *to) {
+  if (from->count < 2 - all) return 0;
   Task *t = 0, *rest = 0, *end = 0; int64_t n = 0;
   pthread_mutex_lock(&from->lock);
-  if (from->count > 1 || (from->count && (from == &outside || from->stuck))) {
+  if (from->count >= 2 - all) {
     n = (from->count + 1) / 2; if (n > 128) n = 128;
     t = end = from->first; for (int64_t i = 1; i < n; i++) end = end->next;
     from->first = end->next; if (!from->first) from->last = 0;
@@ -1272,10 +1284,22 @@ static Task *steal(Runner *from, Runner *to) {
   if (n > 1) push(to, rest, end, n - 1);
   return t;
 }
+// Gives all of them to anybody.
+static void give(Queue *q) {
+  if (!q->count) return;
+  pthread_mutex_lock(&q->lock);
+  Task *a = q->first, *b = q->last; int64_t n = q->count; q->first = q->last = 0; q->count = 0;
+  pthread_mutex_unlock(&q->lock);
+  if (n) push(&outside, a, b, n);
+}
 static Task *look_around(Runner *w) {
-  Task *t = steal(&outside, w); int n = runner_count;
+  Task *t = steal(&outside, 1, &w->q); int n = runner_count;
   w->dice = w->dice * 1664525 + 1013904223;
-  for (int i = 0, at = w->dice % n; i < n && !t; i++, at = at + 1 == n ? 0 : at + 1) if (runners[at] != w) t = steal(runners[at], w);
+  for (int i = 0, at = w->dice % n; i < n && !t; i++, at = at + 1 == n ? 0 : at + 1) {
+    Runner *v = runners[at]; if (v == w) continue;
+    int stuck = v->stuck; Poll *p = v->poll; t = steal(&v->q, stuck, &w->q);
+    if (!t && p && (p->share || stuck)) t = steal(&p->q, stuck, &w->q);
+  }
   return t;
 }
 // Takes a single task whose worker does not get to it, because the one that runs there goes on and on.
@@ -1283,10 +1307,10 @@ static Task *steal_late(void) {
   int64_t start = 0;
   for (int i = 0, n = runner_count; i < n; i++) {
     Runner *v = runners[i]; int64_t turn = v->turn;
-    if (!v->soon && !v->count) continue;
+    if (!v->soon && !v->q.count) continue;
     if (!start) start = rt_clock_mono();
-    while ((v->soon || v->count) && v->turn == turn) {
-      if (v->stuck || rt_clock_mono() - start > 5000) { Task *t = pop(v); if (t || (t = take_soon(v))) return t; }
+    while ((v->soon || v->q.count) && v->turn == turn) {
+      if (v->stuck || rt_clock_mono() - start > 5000) { Task *t = pop(&v->q); if (t || (t = take_soon(v))) return t; }
       relax();
     }
   }
@@ -1294,7 +1318,10 @@ static Task *steal_late(void) {
 }
 static int any_ready(void) {
   if (outside.count) return 1;
-  for (int i = 0, n = runner_count; i < n; i++) if (runners[i]->count || (runners[i]->stuck && runners[i]->soon)) return 1;
+  for (int i = 0, n = runner_count; i < n; i++) {
+    Runner *v = runners[i]; Poll *p = v->poll;
+    if (v->q.count || (v->stuck && v->soon) || (p && p->share && p->q.count > 1)) return 1;
+  }
   return 0;
 }
 static void *runner_main(void *p);
@@ -1302,7 +1329,7 @@ static Runner *runner_alloc(void) { void *p; if (posix_memalign(&p, 128, sizeof(
 static void runner_new(void) {  // under `idle_lock`
   int n = runner_count; if (n == MAX_RUNNERS) return;
   Runner *w = runner_alloc();
-  pthread_mutex_init(&w->lock, 0); pthread_cond_init(&w->wake, 0); w->number = n; w->dice = n * 7919 + 1;
+  pthread_mutex_init(&w->q.lock, 0); pthread_cond_init(&w->wake, 0); w->number = n; w->dice = n * 7919 + 1;
   runners[n] = w; runner_count = n + 1; active++;
   pthread_attr_t a; pthread_t th; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 1 << 18);
   int e = pthread_create(&th, &a, runner_main, w); pthread_attr_destroy(&a);
@@ -1310,18 +1337,22 @@ static void runner_new(void) {  // under `idle_lock`
   runner_count = n; active--; free(w);
   if (!n) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
 }
-static void poller_kick(void); static void poller_look(int64_t ns); static void timers_run(void);
+static void poll_kick(Poll *p); static void poll_look(int fd, int64_t ns); static void timers_run(void);
+static void watcher_wake(void) { if (watcher_rests) { watcher_rests = 0; pthread_cond_signal(&watcher); } }
+static void wake_far(void) { Runner *w = asleep; asleep = w->asleep; w->woken = 1; active++; resting--; pthread_cond_signal(&w->wake); }
 // Somebody has to look for work, if nobody does and there is a core for it.
 static void wake_more(void) {
   pthread_mutex_lock(&idle_lock);
   if (active < cores) {
-    if (asleep) { Runner *w = asleep; asleep = w->asleep; w->woken = 1; active++; resting--; pthread_cond_signal(&w->wake); }
-    else if (polling) poller_kick();
+    if (near) { Runner *w = near; near = w->asleep; w->woken = 1; active++; resting--; poll_kick(w->poll); }
+    else if (asleep) wake_far();
     else runner_new();
   }
-  if (watcher_rests) { watcher_rests = 0; pthread_cond_signal(&watcher); }
+  watcher_wake();
   pthread_mutex_unlock(&idle_lock);
 }
+// Under `idle_lock`: a runner that has no `Poll` takes the free one as soon as it sleeps.
+static void poll_leave(Poll *p) { p->next = poll_free; poll_free = p; if (asleep) wake_far(); else runner_new(); }
 static void wake_one(void) { if (!looking && active < cores) wake_more(); }
 
 // Around calls that may take long and do not park the task. Another thread takes the place of this one.
@@ -1335,23 +1366,35 @@ static void block_begin(void) {
 static void unstick(Runner *w) { pthread_mutex_lock(&idle_lock); w->stuck = 0; active++; pthread_mutex_unlock(&idle_lock); }
 static void block_end(void) { Runner *w = runner(); if (w && w->now && w->stuck) unstick(w); }
 
-// A task that did not wait for 10 ms counts as stuck, whatever it does.
+// Looks every millisecond while anybody works. When a task goes on for so long, the others of its runner go elsewhere. One that did not wait for
+// 10 ms counts as stuck, whatever it does. Its runner loses its sockets to another one then.
 static void *watch(void *p) {
+#ifdef __APPLE__
+  int queue = kqueue(); fcntl(queue, F_SETFD, FD_CLOEXEC);
+#endif
   for (int tick = 1;; tick++) {
-    struct timespec t = {0, 10000000}; nanosleep(&t, 0);
-    if (tick % 16 == 0) { stacks_cool(); pages_cool(); }
-    int stuck = 0;
+    struct timespec t = {0, 1000000};
+#ifdef __APPLE__
+    struct kevent none; kevent(queue, 0, 0, &none, 1, &t);  // `nanosleep` would take 10 ms for this
+#else
+    nanosleep(&t, 0);
+#endif
+    if (tick % 160 == 0) { stacks_cool(); pages_cool(); }
+    int on = 0, late = 0; Poll *all[16];
     pthread_mutex_lock(&idle_lock);
     for (int i = 0, n = runner_count; i < n; i++) {
-      Runner *w = runners[i]; int64_t turn = w->turn; int no = 0;
-      if (turn & 1 && turn == w->seen && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; stuck = 1; w->calm = vain = 0; }
-      w->seen = turn;
+      Runner *w = runners[i]; int64_t turn = w->turn; int no = 0, was = w->stuck; Poll *k = w->poll;
+      w->same = turn & 1 && turn == w->seen ? w->same + 1 : 0; w->seen = turn;
+      if (k && was && w->same) { w->poll = 0; give(&k->q); poll_leave(k); }
+      else if (k && w->same && late < 16) all[late++] = k;
+      if (w->same >= 10 && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; w->calm = vain = 0; }
+      if (w->stuck && w->poll) on = 1;
     }
-    if (!active && !stuck && hot_count <= HOT_STACKS && page_count <= KEEP_LONG && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
-    int room = active < cores;
+    if (!on && !active && hot_count <= HOT_STACKS && page_count <= KEEP_LONG && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
     pthread_mutex_unlock(&idle_lock);
-    if (stuck || room) { timers_run(); poller_look(0); }
-    if (room && any_ready()) wake_more();
+    timers_run();
+    for (int i = 0; i < late; i++) { poll_look(all[i]->fd, 0); give(&all[i]->q); }
+    if (active < cores && any_ready()) wake_more();
   }
   return p;
 }
@@ -1550,7 +1593,7 @@ static void timer_set(Timer *t) {
   if (h->count == h->room) { h->room = h->room ? 2 * h->room : 64; h->all = realloc(h->all, h->room * sizeof *h->all); if (!h->all) die_oom(); }
   t->state = T_SET; timer_put(h, t, h->count++); timer_move(h, h->count - 1); timer_first(h);
   pthread_mutex_unlock(&h->lock); timer_from(t->at);
-  if (t->at < poll_until) { pthread_mutex_lock(&idle_lock); if (polling && t->at < poll_until) poller_kick(); pthread_mutex_unlock(&idle_lock); }
+  if (t->at < poll_until) { pthread_mutex_lock(&idle_lock); if (polling && t->at < poll_until) poll_kick(polling->poll); pthread_mutex_unlock(&idle_lock); }
 }
 // After this nobody touches `t` any more.
 static void timer_end(Timer *t) {
@@ -1597,7 +1640,7 @@ static int task_sleep(int64_t ns) {
 // ---- sockets: a task waits until the system says that something changed
 
 // These are never given back, only used again, so that a late event finds one. At worst it makes somebody try once more.
-typedef struct Desc { pthread_mutex_t lock; Line line[2]; int ready[2]; int added, closed; struct Desc *next; } Desc;
+typedef struct Desc { pthread_mutex_t lock; Line line[2]; int ready[2]; int added, closed; Poll *poll; struct Desc *next; } Desc;
 static pthread_mutex_t desc_lock = PTHREAD_MUTEX_INITIALIZER; static Desc *descs;
 static Desc *desc_new(void) {
   pthread_mutex_lock(&desc_lock);
@@ -1607,7 +1650,11 @@ static Desc *desc_new(void) {
   pthread_mutex_lock(&d->lock); d->ready[0] = d->ready[1] = d->added = d->closed = 0; pthread_mutex_unlock(&d->lock);
   return d;
 }
-static void desc_free(Desc *d) { if (d) { pthread_mutex_lock(&desc_lock); d->next = descs; descs = d; pthread_mutex_unlock(&desc_lock); } }
+static void desc_free(Desc *d) {
+  if (!d) return;
+  if (d->added) { d->poll->count--; desc_count--; }
+  pthread_mutex_lock(&desc_lock); d->next = descs; descs = d; pthread_mutex_unlock(&desc_lock);
+}
 static void desc_event(Desc *d, int out) {
   pthread_mutex_lock(&d->lock);
   if (d->line[out].first) line_wake_all(&d->line[out]); else d->ready[out] = 1;
@@ -1618,49 +1665,63 @@ static void desc_close(Desc *d) {
   pthread_mutex_lock(&d->lock); d->closed = 1; line_wake_all(&d->line[0]); line_wake_all(&d->line[1]); pthread_mutex_unlock(&d->lock);
 }
 #ifdef __APPLE__
-static int kick_fd, kicked_fd;
-static void poller_new(void) {
-  int p[2]; poller = kqueue(); fcntl(poller, F_SETFD, FD_CLOEXEC); if (pipe(p)) { perror("cannot start a task"); exit(1); }
-  for (int i = 0; i < 2; i++) { fcntl(p[i], F_SETFD, FD_CLOEXEC); fcntl(p[i], F_SETFL, O_NONBLOCK); }
-  kicked_fd = p[0]; kick_fd = p[1];
-  struct kevent e; EV_SET(&e, kicked_fd, EVFILT_READ, EV_ADD, 0, 0, 0); kevent(poller, &e, 1, 0, 0, 0);
+static int poll_open(Poll *p) {
+  struct kevent e; EV_SET(&e, 0, EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, 0);
+  if ((p->fd = kqueue()) < 0) return 0;
+  fcntl(p->fd, F_SETFD, FD_CLOEXEC); return !kevent(p->fd, &e, 1, 0, 0, 0);
 }
-static void poller_kick(void) { if (write(kick_fd, "", 1) < 0) {} }
-static void poller_kicked(void) { char b[64]; while (read(kicked_fd, b, sizeof b) > 0) {} }
-static int poller_add(int fd, Desc *d) {
+static void poll_kick(Poll *p) { struct kevent e; EV_SET(&e, 0, EVFILT_USER, 0, NOTE_TRIGGER, 0, 0); kevent(p->fd, &e, 1, 0, 0, 0); }
+static int poll_add(Poll *p, int fd, Desc *d) {
   struct kevent e[2]; EV_SET(&e[0], fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, d); EV_SET(&e[1], fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, d);
-  return kevent(poller, e, 2, 0, 0, 0);
+  return kevent(p->fd, e, 2, 0, 0, 0);
 }
-static void poller_look(int64_t ns) {
+static void poll_look(int fd, int64_t ns) {
   struct kevent e[128]; struct timespec t = {ns / 1000000000, ns % 1000000000};
-  int n = kevent(poller, 0, 0, e, 128, ns < 0 ? 0 : &t);
+  int n = kevent(fd, 0, 0, e, 128, ns < 0 ? 0 : &t);
   for (int i = 0; i < n; i++) if (e[i].udata) desc_event(e[i].udata, e[i].filter == EVFILT_WRITE);
 }
 #else
-static int kick_fd;
-static void poller_new(void) {
-  poller = epoll_create1(EPOLL_CLOEXEC); kick_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-  struct epoll_event e = {EPOLLIN, {0}}; epoll_ctl(poller, EPOLL_CTL_ADD, kick_fd, &e);
+static int poll_open(Poll *p) {
+  p->fd = epoll_create1(EPOLL_CLOEXEC); p->kick = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+  struct epoll_event e = {EPOLLIN | EPOLLET, {0}}; if (p->fd >= 0 && p->kick >= 0 && !epoll_ctl(p->fd, EPOLL_CTL_ADD, p->kick, &e)) return 1;
+  if (p->fd >= 0) close(p->fd);
+  if (p->kick >= 0) close(p->kick);
+  return 0;
 }
-static void poller_kick(void) { uint64_t one = 1; if (write(kick_fd, &one, 8) < 0) {} }
-static void poller_kicked(void) { uint64_t n; if (read(kick_fd, &n, 8) < 0) {} }
-static int poller_add(int fd, Desc *d) { struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, {d}}; return epoll_ctl(poller, EPOLL_CTL_ADD, fd, &e); }
-static void poller_look(int64_t ns) {
+static void poll_kick(Poll *p) { uint64_t one = 1; if (write(p->kick, &one, 8) < 0) {} }
+static int poll_add(Poll *p, int fd, Desc *d) { struct epoll_event e = {EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, {d}}; return epoll_ctl(p->fd, EPOLL_CTL_ADD, fd, &e); }
+static void poll_look(int fd, int64_t ns) {
   struct epoll_event e[128]; int n = -1;
-  if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; n = syscall(441, poller, e, 128, &t, 0, 0); }  // epoll_pwait2
-  if (ns <= 0 || (n < 0 && errno != EINTR)) n = epoll_wait(poller, e, 128, ns < 0 ? -1 : ns > 1000000000000 ? 1000000 : (int)((ns + 999999) / 1000000));
+  if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; n = syscall(441, fd, e, 128, &t, 0, 0); }  // epoll_pwait2
+  if (ns <= 0 || (n < 0 && errno != EINTR)) n = epoll_wait(fd, e, 128, ns < 0 ? -1 : ns > 1000000000000 ? 1000000 : (int)((ns + 999999) / 1000000));
   for (int i = 0; i < n; i++) if (e[i].data.ptr) {
     if (e[i].events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) desc_event(e[i].data.ptr, 0);
     if (e[i].events & (EPOLLOUT | EPOLLHUP | EPOLLERR)) desc_event(e[i].data.ptr, 1);
   }
 }
 #endif
+// Under `idle_lock`: a new one, or none if there are enough or the system has no more
+static Poll *poll_new(void) {
+  void *m; if (poll_count >= cores || posix_memalign(&m, 128, sizeof(Poll))) return 0;
+  Poll *p = memset(m, 0, sizeof(Poll)); if (!poll_open(p)) { free(p); return 0; }
+  pthread_mutex_init(&p->q.lock, 0); polls[poll_count] = p; poll_count++; return p;
+}
+// The one that a socket goes to for good: that of the runner here, unless it has clearly more than another
+static Poll *poll_for(void) {
+  if (poll_count < cores && desc_count >= poll_count) {
+    pthread_mutex_lock(&idle_lock); Poll *p = poll_new(); if (p) poll_leave(p);
+    pthread_mutex_unlock(&idle_lock);
+  }
+  Runner *w = runner(); Poll *own = w ? w->poll : 0, *best = 0; int least = INT32_MAX;
+  for (int i = 0, n = poll_count; i < n; i++) { int k = polls[i]->count; if (k < least) { least = k; best = polls[i]; } }
+  return own && own->count <= least + least / 16 + 2 ? own : best;
+}
 // For a socket that will get another one of these
 static void desc_gone(int fd, Desc *d) {
 #ifdef __APPLE__
-  if (d->added) { struct kevent e[2]; EV_SET(&e[0], fd, EVFILT_READ, EV_DELETE, 0, 0, 0); EV_SET(&e[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0); kevent(poller, &e[0], 1, 0, 0, 0); kevent(poller, &e[1], 1, 0, 0, 0); }
+  if (d->added) { struct kevent e[2]; EV_SET(&e[0], fd, EVFILT_READ, EV_DELETE, 0, 0, 0); EV_SET(&e[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, 0); kevent(d->poll->fd, &e[0], 1, 0, 0, 0); kevent(d->poll->fd, &e[1], 1, 0, 0, 0); }
 #else
-  if (d->added) epoll_ctl(poller, EPOLL_CTL_DEL, fd, &(struct epoll_event){0});
+  if (d->added) epoll_ctl(d->poll->fd, EPOLL_CTL_DEL, fd, &(struct epoll_event){0});
 #endif
   desc_free(d);
 }
@@ -1669,7 +1730,11 @@ static int task_wait_fd(int fd, Desc *d, int out, int64_t end) {
   Task *me = parkable(); if (!me || !d) return -2;
   int r = 1;
   pthread_mutex_lock(&d->lock);
-  if (!d->added) { d->added = 1; if (poller_add(fd, d)) { d->added = 0; pthread_mutex_unlock(&d->lock); return -2; } }
+  if (!d->added) {
+    Poll *p = poll_for(); if (!p) { pthread_mutex_unlock(&d->lock); return -2; }
+    d->poll = p; d->added = 1; p->count++; desc_count++;
+    if (poll_add(p, fd, d)) { d->added = 0; p->count--; desc_count--; pthread_mutex_unlock(&d->lock); return -2; }
+  }
   if (d->closed) r = -1;
   else if (d->ready[out]) d->ready[out] = 0;
   else { r = line_wait_until(me, &d->line[out], &d->lock, end); if (r == 2) here()->ended_ = 1; if (d->closed || r == 2) r = -1; }
@@ -1679,40 +1744,57 @@ static int task_wait_fd(int fd, Desc *d, int out, int64_t end) {
 
 // ---- runners
 
-// Sleeps until there may be work. One of those who sleep does it in the poller.
+// Looks for news of its sockets, for up to `ns`.
+static void look_own(Runner *w, int64_t ns) {
+  Poll *p = w->poll; if (!p) return;
+  int64_t now = 0;
+  if (p->ran) { now = rt_clock_mono(); int64_t one = (now - p->looked) / p->ran; p->pace += ((one > 1000000 ? 1000000 : one) - p->pace) / 4; p->ran = 0; }
+  w->into = &p->q; poll_look(p->fd, ns); w->into = 0;
+  int64_t n = p->q.count; if (!n) { if (p->share) p->share = 0; return; }
+  p->looked = now && !ns ? now : rt_clock_mono();
+  // With work for more than 100 microseconds, others may help.
+  int much = n > 1 && n * p->pace > 100000; if (p->share != much) p->share = much;
+  if (much) wake_one();
+}
+static Task *pop_own(Runner *w) { Poll *p = w->poll; Task *t = p ? pop(&p->q) : 0; if (t) p->ran++; return t; }
+// Sleeps until there may be work.
 static void rest(Runner *w) {
+  Poll *p = w->poll; if (p) give(&p->q);
   pthread_mutex_lock(&idle_lock);
   resting++; active--;
   if (any_ready() && active < cores) { resting--; active++; pthread_mutex_unlock(&idle_lock); return; }
-  if (!polling) {
-    polling = 1; int64_t until = timer_next(), k; poll_until = until; if ((k = timer_next()) < until) until = k;  // a timer that came between is seen here or sees `poll_until`
-    pthread_mutex_unlock(&idle_lock);
-    int64_t now = until == INT64_MAX ? 0 : rt_clock_mono();
-    poller_look(until == INT64_MAX ? -1 : until > now ? until - now : 0);
-    // Only here, because others look without sleeping, and would take the kick from the one that it is for.
-    poller_kicked();
-    pthread_mutex_lock(&idle_lock); polling = 0; poll_until = 0; resting--; active++; pthread_mutex_unlock(&idle_lock);
-    timers_run(); return;
+  w->woken = 0;
+  if (!p) { if ((p = poll_free)) poll_free = p->next; else p = poll_new(); w->poll = p; }
+  if (!p) {
+    w->asleep = asleep; asleep = w; while (!w->woken) pthread_cond_wait(&w->wake, &idle_lock);
+    pthread_mutex_unlock(&idle_lock); return;
   }
-  w->woken = 0; w->asleep = asleep; asleep = w;
-  while (!w->woken) pthread_cond_wait(&w->wake, &idle_lock);
+  w->asleep = near; near = w; int64_t until = INT64_MAX, k; int first = !polling;
+  if (first) { polling = w; until = timer_next(); poll_until = until; if ((k = timer_next()) < until) until = k; }  // a timer that came between is seen here or sees `poll_until`
   pthread_mutex_unlock(&idle_lock);
+  int64_t now = until == INT64_MAX ? 0 : rt_clock_mono();
+  look_own(w, until == INT64_MAX ? -1 : until > now ? until - now : 0);
+  pthread_mutex_lock(&idle_lock);
+  if (first) { polling = 0; poll_until = 0; }  // while somebody works, the watcher looks at the clock
+  if (!w->woken) { Runner **at = &near; while (*at != w) at = &(*at)->asleep; *at = w->asleep; resting--; active++; watcher_wake(); }
+  pthread_mutex_unlock(&idle_lock);
+  timers_run();
 }
 static Task *next_task(Runner *w) {
   for (;;) {
     // From time to time in another order, so that nobody waits forever.
     int room = active <= cores; Task *t;
-    if (w->turn % 128 == 0) { timers_run(); poller_look(0); if ((t = steal(&outside, w)) || (room && (t = pop(w)))) return t; }
+    if (w->turn % 128 == 0) { timers_run(); look_own(w, 0); if ((t = steal(&outside, 1, &w->q)) || (room && ((t = pop_own(w)) || (t = pop(&w->q))))) return t; }
     t = take_soon(w);
-    if (t && !room) { push(w, t, t, 1); t = 0; }
-    if (t || (room && (t = pop(w)))) return t;
+    if (t && !room) { push(&w->q, t, t, 1); t = 0; }
+    if (t || (room && ((t = pop(&w->q)) || (t = pop_own(w))))) return t;
     if (room) {
-      timers_run(); poller_look(0);
-      if ((t = pop(w)) || (t = steal(&outside, w))) { if (w->count) wake_one(); return t; }
+      timers_run(); look_own(w, 0);
+      if ((t = pop_own(w)) || (t = pop(&w->q)) || (t = steal(&outside, 1, &w->q))) { if (w->q.count) wake_one(); return t; }
       if (2 * looking < cores) {
         looking++;
         for (int64_t end = rt_clock_mono() + 30000; !t && rt_clock_mono() < end;) {
-          t = look_around(w);
+          t = look_around(w); if (!t && w->poll) { look_own(w, 0); t = pop_own(w); }
           for (int i = 0; i < 32 && !t; i++) relax();
         }
         // Whoever makes a task ready from here on sees that nobody looks. What was ready before is found now.
@@ -1760,7 +1842,8 @@ static void tasks_start(void) {
 #endif
   if (cores < 1) cores = sysconf(_SC_NPROCESSORS_ONLN);
   if (cores < 1) cores = 1;
-  poller_new(); sleep_in_task = task_sleep;
+  if (cores > CPU_MOST) cores = CPU_MOST;
+  sleep_in_task = task_sleep;
   pthread_attr_t a; pthread_t th; pthread_attr_init(&a); pthread_attr_setdetachstate(&a, PTHREAD_CREATE_DETACHED); pthread_attr_setstacksize(&a, 1 << 17);
   watcher_rests = 1;
   if (pthread_create(&th, &a, watch, 0)) { fputs("cannot start a task\n", stderr); exit(1); }
@@ -2487,7 +2570,7 @@ Pool *rt_pool_new(int64_t workers) {
 }
 void rt_pool_enter(Pool *p) {
   Runner *w = runner_alloc();
-  pthread_mutex_init(&w->lock, 0); w->pool = p; here()->runner_ = w; here()->base_ = 0;  // without the scheduler no task would go on, so its crash ends the program
+  pthread_mutex_init(&w->q.lock, 0); w->pool = p; here()->runner_ = w; here()->base_ = 0;  // without the scheduler no task would go on, so its crash ends the program
 }
 void rt_pool_leave(Pool *p) {
   Runner *w = runner(); here()->runner_ = 0; __asm__ volatile("" : : : "memory"); free(w);
