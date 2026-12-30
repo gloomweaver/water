@@ -33,7 +33,8 @@ bundles and auto-threading, tasks with
 **Partial**
 
 - Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
-  cancels a task, so a scope that is left while a task waits on an open channel never ends. Tasks cannot use capabilities.
+  cancels a task, so a scope that is left while a task waits on an open channel never ends.
+  C code reached through `cap Ffi` must be safe to call from several threads.
 - Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
   sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
@@ -52,7 +53,8 @@ bundles and auto-threading, tasks with
 - `?` treats the first member of a union as success and returns the others: `Config | IoError`.
 - `?` copies an error out of any arena it leaves. Everything else in an arena must stay there.
 - `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
-- A function value cannot use a capability from the scope around it, because its type would hide that.
+- A function value cannot use a capability from the scope around it, because its type would hide that. Only a function
+  literal written directly in `scope.spawn(...)` can, under the rules of section 2.9.
 - Memory outside an arena is freed when the variable or temporary that owns it goes away, or when its value is replaced.
   Nothing is scanned at run time, and only channels count their handles. A program stopped by a failed assertion or another panic frees nothing.
 - Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a

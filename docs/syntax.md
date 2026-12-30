@@ -502,9 +502,32 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 * **Lifetime:** Leaving the block around the `with` waits until every task of the scope has finished, whether the block ends normally, through `return`, `break` or `continue`, or through `?`. A task never outlives its scope.
 * **Signatures:** A function that starts tasks in its caller's scope takes `scope: cap Scope`, which can be auto-threaded. A function that binds `Scope.default()` itself needs no parameter, because all of its tasks end before it returns.
 * **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. A channel is the one exception (below).
-* **Capabilities:** A function value cannot use capabilities from outside (section 2.7), so a task has no effects except on channels. It may bind handlers and a scope of its own.
+* **Capabilities:** The function literal written directly in `scope.spawn(...)` may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7). The rules are below.
 * **Results:** `spawn` returns `()`. Results travel through channels.
 * **Other handlers:** `Scope` can be handled like any capability. A handler whose `spawn` calls `task()` runs the tasks one after the other, which makes tests repeatable.
+
+#### Capabilities in Tasks
+
+```water
+fn serve(jobs: [Job], io: cap Io):
+  with scope: Scope = Scope.default()
+  for job in jobs:
+    scope.spawn(fn():
+      io.print(run(job))
+    )
+
+```
+
+Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, `with name: Cap = value` and other handlers:
+
+* **No changing variables:** A task can use the system's capabilities, which work from several tasks at once, and handlers that use no `var`, `inout` parameter or arena from outside, not even to read it. A handler that uses such a handler is rejected too. To collect something from tasks, let the handler send it through a channel.
+* **Lifetime:** A capability that a task uses must be bound before the task's scope, so that it is still there when the scope waits.
+
+A function shows neither fact in its signature. If `fn work(log: cap Log)` uses `log` in a task, the error appears at the call that passes a handler with a changing variable, even if there are other functions in between. `[choice]`
+
+The compiler has to see every call for this. It rejects a function whose capability parameter reaches a task if that function is used as a value, and it rejects capability parameters of function literals and of a capability's own operations in tasks.
+
+A handler for `Scope` can only call the `task` it gets or pass it to another `spawn`. It cannot store it.
 
 #### Channels
 

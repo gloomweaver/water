@@ -45,9 +45,9 @@ struct Env { module: usize, tvars: Rc<Map>, own: Option<T> }
 enum Root { No, Var(usize, u32), Ext }
 
 /// `life` and `whole` are as in `V`. `own` is set when the variable itself is the owner, and `gives` when it is a
-/// capability that calls may use without naming it.
+/// capability that calls may use without naming it. `task` marks what a handler for `Scope` was asked to run.
 #[derive(Clone)]
-struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32, life: usize, whole: bool, own: bool, id: usize, lent: Lent, gives: bool }
+struct Local { name: String, mark: u32, addr: String, t: T, mutable: bool, root: Root, reg: u32, life: usize, whole: bool, own: bool, id: usize, lent: Lent, gives: bool, task: bool }
 
 /// What `with` handlers do with a variable around them.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -71,7 +71,7 @@ impl Loc {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Outer { None, ByRef, ByVal }
+enum Outer { None, ByRef, ByVal, Task }
 #[derive(Clone)]
 struct Capture { local: Local, from: Local, off: usize }
 #[derive(Clone)]
@@ -116,6 +116,21 @@ pub struct Site { pub key: String, pub ty: T, pub pos: Pos, sym: String }
 pub enum Entry<'a> { Main, Tests, Check, Macro(usize, &'a str) }
 pub struct Output { pub ir: String, pub sites: Vec<Site> }
 
+/// Where a capability comes from. Every parameter, handler and scope has a number, and the numbers grow inwards: of two that
+/// are visible at the same place, the one with the smaller number lives longer.
+enum Origin {
+    /// Member `at` of the capabilities that a function takes. `frame` is empty if not every call can be seen.
+    Param { frame: String, at: usize },
+    /// A handler with the capabilities it uses, and a changing variable that it uses.
+    Handler { name: String, uses: Vec<usize>, var: Option<String> },
+    Scope,
+}
+/// For each member of a capability or bundle, where it may come from.
+type From = Vec<Vec<usize>>;
+/// What tasks need from capabilities: that several threads can use one, and that one outlives another.
+#[derive(Clone)]
+enum Need { Shared(usize), Outlive(usize, usize) }
+
 pub struct Gen {
     mods: Vec<Module>, out: String, fs: Vec<Fx>, n: usize, tags: HashMap<String, usize>,
     insts: HashMap<String, String>, queue: VecDeque<(String, FnRef, Rc<Map>)>,
@@ -124,6 +139,19 @@ pub struct Gen {
     checked: HashSet<String>, vregs: Vec<u32>, vnext: usize, changed: bool, files: Vec<String>,
     /// The hygiene mark of the call being compiled.
     call_mark: u32,
+    /// The origins of capabilities, and whether each is a `Scope`.
+    origins: Vec<(Origin, bool)>,
+    /// By the register or the address that holds the capability
+    origin: HashMap<String, From>,
+    /// Capabilities passed in direct calls, by function.
+    passed: HashMap<String, Vec<(From, Pos)>>,
+    /// Functions used as values, and where.
+    valued: HashMap<String, Pos>,
+    needs: Vec<(Need, String, Pos)>,
+    /// The function literal that `Scope.spawn` is about to get, and what the last one used.
+    task: Option<*const Fun>, task_uses: Vec<(String, From)>,
+    /// Whether the next read of a `Local.task` is allowed.
+    task_ok: bool,
 }
 
 fn has_ptr(g: &Gen, t: &T) -> bool {
@@ -277,7 +305,8 @@ impl Gen {
     /// Without `results`, `comptime` code is collected instead of used, and the output is a program that runs it.
     pub fn new(mods: Vec<Module>, files: Vec<String>, mark_mods: HashMap<u32, usize>, results: Option<HashMap<String, (T, Vec<u8>)>>, release: bool) -> Gen {
         Gen { mods, files, mark_mods, results, release, sites: vec![], made: HashMap::new(), out: String::new(), fs: vec![], n: 0, tags: HashMap::new(), insts: HashMap::new(), queue: VecDeque::new(), helpers: HashMap::new(),
-            helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false, call_mark: 0 }
+            helper_queue: VecDeque::new(), checked: HashSet::new(), vregs: vec![], vnext: 0, changed: false, call_mark: 0,
+            origins: vec![], origin: HashMap::new(), passed: HashMap::new(), valued: HashMap::new(), needs: vec![], task: None, task_uses: vec![], task_ok: false }
     }
     fn fx(&mut self) -> &mut Fx { self.fs.last_mut().unwrap() }
     fn env(&self) -> Env { self.fs.last().unwrap().env.clone() }
@@ -556,7 +585,9 @@ impl Gen {
             T::Int(8, true) => "loadsb", T::Int(8, _) | T::Bool => "loadub", T::Int(16, true) => "loadsh", T::Int(16, _) => "loaduh",
             T::Int(32, true) => "loadsw", T::Int(32, _) | T::Char => "loaduw", T::F32 => "loads", T::F64 => "loadd", _ => "loadl",
         };
-        self.op(t.class(), format!("{op} {addr}"))
+        let r = self.op(t.class(), format!("{op} {addr}"));
+        if t.is_cap() { let o = self.origin_of(t, addr); self.origin.insert(r.clone(), o); }
+        r
     }
     /// Copies the bytes of a value to an address.
     fn store(&mut self, t: &T, r: &str, addr: &str) {
@@ -566,6 +597,20 @@ impl Gen {
             T::Int(8, _) | T::Bool => "storeb", T::Int(16, _) => "storeh", T::Int(32, _) | T::Char => "storew", T::F32 => "stores", T::F64 => "stored", _ => "storel",
         };
         o!(self, "{op} {r}, {addr}");
+        if t.is_cap() {
+            let new = self.origin_of(t, r);
+            let old = self.origin.entry(addr.into()).or_insert_with(|| vec![vec![]; new.len()]);
+            for (o, n) in old.iter_mut().zip(new) { for k in n { if !o.contains(&k) { o.push(k); } } }
+        }
+    }
+    /// Where a capability in a register comes from. Anything unknown counts as a parameter of an unknown function.
+    fn origin_of(&mut self, t: &T, r: &str) -> From {
+        if let Some(f) = self.origin.get(r) { return f.clone(); }
+        t.caps().iter().map(|c| vec![self.new_origin(Origin::Param { frame: String::new(), at: 0 }, c)]).collect()
+    }
+    fn new_origin(&mut self, o: Origin, c: &T) -> usize {
+        self.origins.push((o, matches!(c, T::Cap(id, _) if &**id == "::Scope")));
+        self.origins.len() - 1
     }
     fn add(&mut self, a: &str, off: usize) -> String { if off == 0 { a.into() } else { self.op('l', format!("add {a}, {off}")) } }
     fn helper(&mut self, kind: &'static str, t: &T) -> String {
@@ -635,18 +680,25 @@ impl Gen {
         self.still_here(level - 1, &from, Pos::default())?;
         let (sz, by_ref) = (self.size(&from.t), outer == Outer::ByRef);
         if by_ref { self.lend(level - 1, name, mark, Lent::Reads); }
-        if !by_ref && scoped(self, &from.t) {
+        let in_task = outer == Outer::Task && (from.t.is_cap() || from.task);
+        if !by_ref && !in_task && (scoped(self, &from.t) || from.task) {
+            if from.task { return self.task_only(name, Pos::default()); }
             return err("E105", Pos::default(), format!("a function value cannot use `{name}`: its type would not show that it needs `{}`", from.t));
         }
         let f = &mut self.fs[level];
         let off = f.cap_size;
-        f.cap_size += if by_ref { 8 } else { sz.max(8).next_multiple_of(8) };
+        let words = if let T::Caps(_, ts) = &from.t { ts.len() } else { 1 };
+        f.cap_size += if by_ref { 8 } else { sz.max(8 * words).next_multiple_of(8) };
         self.n += 1;
         let a = format!("%c{}", self.n);
         let f = &mut self.fs[level];
         writeln!(f.allocs, "\t{a} =l add %env, {off}").unwrap();
         let mut addr = a.clone();
         if by_ref { addr = format!("{a}p"); writeln!(f.allocs, "\t{addr} =l loadl {a}").unwrap(); }
+        // A task has its own copy of a bundle's list, because the original may be gone by then.
+        if !by_ref && matches!(from.t, T::Caps(..)) { addr = format!("{a}p"); writeln!(f.allocs, "\t{addr} =l alloc8 8\n\tstorel {a}, {addr}").unwrap(); }
+        if let Some(o) = self.origin.get(&from.addr).cloned() { self.origin.insert(addr.clone(), o); }
+        let f = &mut self.fs[level];
         let reg = if matches!(from.t, T::Arena) { 1 } else { 0 };
         let local = Local { addr, mutable: by_ref && from.mutable, root: Root::Ext, reg, life: 0, whole: false, own: false, id: 0, ..from.clone() };
         f.captures.push(Capture { local: local.clone(), from, off });
@@ -655,6 +707,9 @@ impl Gen {
     fn local(&mut self, n: &Name) -> Res<Option<Local>> {
         let level = self.fs.len() - 1;
         self.lookup(level, &n.s, n.mark).map_err(|mut e| { if e.pos.line == 0 { e.pos = n.pos; } e })
+    }
+    fn task_only<X>(&self, name: &str, pos: Pos) -> Res<X> {
+        err("E105", pos, format!("a handler for `Scope` can only call `{name}` or pass it to another `spawn`, because the task may use capabilities that end with their block"))
     }
     /// Records what handlers do with a variable.
     fn lend(&mut self, level: usize, name: &str, mark: u32, how: Lent) {
@@ -671,7 +726,7 @@ impl Gen {
     fn bind(&mut self, n: &Name, t: T, addr: String, mutable: bool, root: Root, reg: u32) -> &mut Local {
         let reg = if has_ptr(self, &t) { reg } else { 0 };
         let ls = &mut self.fx().locals;
-        ls.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg, life: 0, whole: false, own: false, id: 0, lent: Lent::No, gives: false });
+        ls.push(Local { name: n.s.clone(), mark: n.mark, addr, t, mutable, root, reg, life: 0, whole: false, own: false, id: 0, lent: Lent::No, gives: false, task: false });
         ls.last_mut().unwrap()
     }
     /// Binds a borrowed or simple value to a name that never changes.
@@ -719,6 +774,7 @@ impl Gen {
         match &e.kind {
             ExprKind::Id(n) => if let Some(l) = self.local(n)? {
                 self.still_here(self.fs.len() - 1, &l, n.pos)?;
+                if l.task && !std::mem::take(&mut self.task_ok) { return self.task_only(&n.s, n.pos); }
                 let reg = if let Root::Var(id, _) = l.root { if has_ptr(self, &l.t) { self.vregs[id] } else { 0 } } else { l.reg };
                 return Ok(Loc { t: l.t, addr: l.addr, reg, root: l.root, mutable: l.mutable, share: if l.mutable { Share::Var } else { Share::Fixed }, row: None, life: l.life, whole: l.whole, lent: l.lent });
             },
@@ -729,6 +785,8 @@ impl Gen {
                     let Some((i, t)) = member(&b.t, n) else { return missing() };
                     let rec = self.load(&b.t, &b.addr);
                     let addr = self.add(&rec, 8 * i);
+                    let from = vec![self.origin_of(&b.t, &rec).swap_remove(i)];
+                    self.origin.insert(addr.clone(), from);
                     return Ok(b.part(t, addr, None));
                 }
                 if !matches!(b.t, T::Struct(..)) { return missing(); }
@@ -1293,6 +1351,7 @@ impl Gen {
                 let ps = f.params.iter().map(|p| Ok((p.mode.unwrap_or(Mode::Let), self.ty_in(p.ty.as_ref().unwrap(), &env, p.name.pos)?))).collect::<Res<_>>()?;
                 let r = self.ty_in(&f.ret, &env, f.name.pos)?;
                 let sym = self.instance(FnRef { module: m, own: None, own_vars: vec![], fun: f }, Map::new());
+                self.valued.entry(sym.clone()).or_insert(n.pos);
                 let s = self.slot(16);
                 o!(self, "storel {sym}, {s}");
                 let e = self.add(&s, 8);
@@ -1764,10 +1823,11 @@ impl Gen {
     // -------------------------------------------------------- functions as values, handlers, tasks
 
     fn new_fx(&self, ret: T, env: Env, outer: Outer) -> Fx {
-        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if outer == Outer::ByVal { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![], blocks: vec![] }
+        Fx { body: String::new(), allocs: String::new(), locals: vec![], cleanups: vec![], loops: vec![], ret, dead: false, depth: 0, outer, captures: vec![], cap_size: if matches!(outer, Outer::ByVal | Outer::Task) { 16 } else { 0 }, env, closed: None, moved: Moved::new(), multi: vec![], pins: vec![], blocks: vec![] }
     }
     /// Compiles parameters and body into the current Fx, and returns the QBE parameter list.
-    fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool) -> Res<String> {
+    fn fun_body(&mut self, ps: &[(Name, Mode, T)], ret: &T, body: &[Stmt], with_env: bool, frame: &str) -> Res<String> {
+        let (mut at, task) = (0, std::mem::take(&mut self.task_ok));
         let mut sig = vec![];
         if with_env { sig.push("env %env".to_string()); }
         if ret.agg() { sig.push("l %ret".into()); }
@@ -1777,11 +1837,15 @@ impl Gen {
             let p = format!("%p{}", self.id());
             if *m == Mode::Inout { sig.push(format!("l {p}")); self.bind(n, t.clone(), p, true, Root::Ext, 0); continue; }
             sig.push(format!("{} {p}", t.class()));
+            if t.is_cap() {
+                let from = t.caps().iter().map(|c| { at += 1; vec![self.new_origin(Origin::Param { frame: frame.into(), at: at - 1 }, c)] }).collect();
+                self.origin.insert(p.clone(), from);
+            }
             let addr = if t.agg() { p } else { let s = self.slot(8); self.store(t, &p, &s); s };
             let own = *m == Mode::Sink && has_heap(self, t);
             let (id, life) = (self.id(), if own { self.hold(Held::Value(t.clone(), addr.clone())) } else { 0 });
             let l = self.bind(n, t.clone(), addr, false, Root::No, 0);
-            l.gives = t.is_cap();
+            (l.gives, l.task) = (t.is_cap(), task);
             if own { (l.id, l.life, l.whole, l.own) = (id, life, true, true); }
         }
         let v = self.block(body, &if matches!(ret, T::Unit) { W::Drop } else { W::Ty(ret.clone()) })?;
@@ -1802,6 +1866,7 @@ impl Gen {
     fn param_types(&mut self, f: &Fun, env: &Env) -> Res<Vec<(Name, Mode, T)>> {
         f.params.iter().map(|p| {
             let t = match &p.ty { Some(t) => self.ty_in(t, env, p.name.pos)?, None => match &env.own { Some(t) => t.clone(), None => return err("E101", p.name.pos, "`self` only works in a method") } };
+            if p.mode == Some(Mode::Inout) && scoped(self, &t) { return err("E105", p.name.pos, format!("`{t}` cannot be `inout`, because nothing can replace it")); }
             Ok((p.name.clone(), p.mode.unwrap_or(Mode::Let), t))
         }).collect()
     }
@@ -1815,9 +1880,10 @@ impl Gen {
         let env = self.env();
         let (ps, ret) = (self.param_types(f, &env)?, self.ret_type(f, &env)?);
         let sym = format!("$lambda{}", self.id());
-        let fx = self.new_fx(ret.clone(), env, Outer::ByVal);
+        let task = self.task.take_if(|t| std::ptr::eq(*t, f)).is_some();
+        let fx = self.new_fx(ret.clone(), env, if task { Outer::Task } else { Outer::ByVal });
         self.fs.push(fx);
-        let sig = self.fun_body(&ps, &ret, &f.body, true)?;
+        let sig = self.fun_body(&ps, &ret, &f.body, true, "")?;
         let fx = self.finish(&sym, &sig, &ret);
         let s = self.slot(16);
         o!(self, "storel {sym}, {s}");
@@ -1831,7 +1897,7 @@ impl Gen {
                 self.fs.push(fx);
                 for (t, off) in &caps {
                     let a = self.add("%e", *off);
-                    if what == "d" { self.drop_at(t, &a); } else { let d = self.add("%d", *off); self.copy_part(t, &d, &a); }
+                    if what == "d" { self.drop_at(t, &a); } else if let T::Caps(_, ts) = t { for i in 0..ts.len() { let (d, a) = (self.add("%d", off + 8 * i), self.add("%e", off + 8 * i)); let x = self.op('l', format!("loadl {a}")); o!(self, "storel {x}, {d}"); } } else { let d = self.add("%d", *off); self.copy_part(t, &d, &a); }
                 }
                 o!(self, "ret");
                 self.finish(&format!("{sym}{what}"), sig, &T::Unit);
@@ -1840,6 +1906,7 @@ impl Gen {
             let mut vs = vec![];
             for c in &fx.captures {
                 let l = Expr { pos: f.name.pos, kind: ExprKind::Id(Name { s: c.from.name.clone(), mark: c.from.mark, pos: f.name.pos }) };
+                self.task_ok = c.from.task;
                 let v = self.expr(&l, &W::Any)?;
                 vs.push((self.own(v), c.off));
             }
@@ -1848,10 +1915,11 @@ impl Gen {
                 self.take(&v);
                 reg = reg.max(v.reg);
                 let a = self.add(&p, off);
-                self.store(&v.t, &v.r, &a);
+                if let T::Caps(_, ts) = &v.t { o!(self, "blit {}, {a}, {}", v.r, 8 * ts.len()); } else { self.store(&v.t, &v.r, &a); }
             }
             o!(self, "storel {p}, {e}");
         }
+        if task { self.task_uses = fx.captures.iter().filter(|c| c.from.t.is_cap()).map(|c| (c.from.name.clone(), self.origin[&c.from.addr].clone())).collect(); }
         let v = self.val(T::Fn(ps.into_iter().map(|p| (p.1, p.2)).collect(), Rc::new(ret)), s, reg);
         Ok(if fx.captures.is_empty() { v } else { self.temp(v) })
     }
@@ -1891,11 +1959,12 @@ impl Gen {
             fx.cap_size = size;
             for c in &fx.captures { let a = c.local.addr.trim_end_matches('p').to_string(); writeln!(fx.allocs, "\t{a} =l add %env, {}\n\t{a}p =l loadl {a}", c.off).unwrap(); }
             self.fs.push(fx);
+            self.task_ok = matches!(&t, T::Cap(id, _) if &**id == "::Scope");
             // A handler may store into variables that outlive the caller's `in:` arena.
             let old = self.op('l', "call $rt_arena_set(l 0)".into());
             let slot = self.slot(8);
             o!(self, "storel {old}, {slot}");
-            let sig = self.fun_body(&ps, &ret, &f.body, true)?;
+            let sig = self.fun_body(&ps, &ret, &f.body, true, "")?;
             let body = std::mem::take(&mut self.fx().body);
             self.fx().body = restore_before_ret(&body, &slot, &mut self.n);
             let fx = self.finish(&sym, &sig, &ret);
@@ -1907,6 +1976,10 @@ impl Gen {
         let env = self.slot(size);
         for c in &captures { let a = self.add(&env, c.off); o!(self, "storel {}, {a}", c.from.addr); }
         o!(self, "storel {env}, {rec}");
+        let var = captures.iter().find(|c| c.local.mutable || matches!(c.local.t, T::Arena)).map(|c| c.local.name.clone());
+        let uses = captures.iter().filter(|c| c.local.t.is_cap()).flat_map(|c| self.origin[&c.from.addr].concat()).collect();
+        let o = self.new_origin(Origin::Handler { name: n.s.clone(), uses, var }, &t);
+        self.origin.insert(rec.clone(), vec![vec![o]]);
         let v = self.val(t, rec, 0);
         self.bind_value(n, v);
         if n.s != "_" { self.fx().locals.last_mut().unwrap().gives = true; }
@@ -1935,7 +2008,10 @@ impl Gen {
         o!(self, "storel {a}, {rec}");
         let f = self.add(&rec, 8);
         o!(self, "storel $scope_spawn, {f}");
-        self.val(T::Cap("::Scope".into(), vec![]), rec, 0)
+        let t = T::Cap("::Scope".into(), vec![]);
+        let o = self.new_origin(Origin::Scope, &t);
+        self.origin.insert(rec.clone(), vec![vec![o]]);
+        self.val(t, rec, 0)
     }
     /// `Chan.new<T>(capacity)`. The type can also come from what the surrounding code expects.
     fn new_chan(&mut self, tyargs: &[T], args: &[Arg], want: &Option<T>, pos: Pos) -> Res<V> {
@@ -2070,6 +2146,8 @@ impl Gen {
         // Nothing can leave this function between here and the call.
         for (v, p) in vs.iter().zip(&types) { if p.1 == Mode::Sink { self.take(v); } }
         let sym = self.instance(f.clone(), map);
+        let caps: From = vs.iter().zip(&types).filter(|(_, p)| p.2.is_cap()).flat_map(|(v, p)| self.origin_of(&p.2, &v.r)).collect();
+        if !caps.is_empty() { self.passed.entry(sym.clone()).or_default().push((caps, pos)); }
         Ok((sym, vs, ret))
     }
     /// An argument for a `sink` parameter. A plain variable gives its value away; everything else is copied unless
@@ -2198,6 +2276,7 @@ impl Gen {
             _ => {
                 no_amp(self)?;
                 self.parts(std::iter::once(f).chain(xs))?;
+                self.task_ok = if let ExprKind::Id(n) = &base.kind { self.local(n)?.is_some_and(|l| l.task) } else { false };
                 let v = self.expr(f, &W::Any)?;
                 self.call_value(v, args, arena, pos)?
             }
@@ -2222,7 +2301,7 @@ impl Gen {
                 scopes.push(s);
                 end = start;
             }
-            if f.outer != Outer::ByRef { break f.outer == Outer::ByVal; }
+            if matches!(f.outer, Outer::None | Outer::ByVal) { break f.outer == Outer::ByVal; }
             level -= 1;
         };
         let mut from: Vec<(T, Option<Name>)> = t.caps().iter().map(|c| (c.clone(), None)).collect();
@@ -2243,24 +2322,32 @@ impl Gen {
         let none: Vec<T> = from.iter().filter(|f| f.1.is_none()).map(|f| f.0.clone()).collect();
         if !none.is_empty() { return err("E108", pos, format!("`{callee}` needs {}, and nothing here gives it{}", list(&none), if sealed { "; a function value cannot use capabilities from outside" } else { "" })); }
         if let T::Cap(..) = t { let v = self.name(from[0].1.as_ref().unwrap())?; return Ok(self.project(&v, t)); }
-        let s = self.slot(8 * from.len());
+        let (s, mut list) = (self.slot(8 * from.len()), vec![]);
         for (i, (c, n)) in from.iter().enumerate() {
             let v = self.name(n.as_ref().unwrap())?;
             let v = self.project(&v, c);
             let a = self.add(&s, 8 * i);
-            self.store(c, &v.r, &a);
+            o!(self, "storel {}, {a}", v.r);
+            list.extend(self.origin_of(c, &v.r));
         }
+        self.origin.insert(s.clone(), list);
         Ok(self.val(t.clone(), s, 0))
     }
     /// Takes capabilities out of a capability or bundle that has them. A bundle is the address of a list of its
     /// members, which is on the stack.
     fn project(&mut self, v: &V, t: &T) -> V {
         if v.t.same(t) { return V { t: t.clone(), ..v.clone() }; }
-        let mut cells = vec![];
-        for c in t.caps() { cells.push(match &v.t { T::Caps(_, ts) => { let a = self.add(&v.r, 8 * ts.iter().position(|x| x.same(c)).unwrap()); self.load(c, &a) } _ => v.r.clone() }); }
-        if let T::Cap(..) = t { return self.val(t.clone(), cells.pop().unwrap(), 0); }
+        let (mut cells, mut list) = (vec![], vec![]);
+        let from = self.origin_of(&v.t, &v.r);
+        for c in t.caps() {
+            let i = v.t.caps().iter().position(|x| x.same(c)).unwrap();
+            list.push(from[i].clone());
+            cells.push(match &v.t { T::Caps(..) => { let a = self.add(&v.r, 8 * i); self.op('l', format!("loadl {a}")) } _ => v.r.clone() });
+        }
+        if let T::Cap(..) = t { self.origin.insert(cells[0].clone(), list); return self.val(t.clone(), cells.pop().unwrap(), 0); }
         let s = self.slot(8 * cells.len());
         for (i, c) in cells.iter().enumerate() { let a = self.add(&s, 8 * i); o!(self, "storel {c}, {a}"); }
+        self.origin.insert(s.clone(), list);
         self.val(t.clone(), s, 0)
     }
     /// The rule of `unshared`, for a call that gets capabilities it does not name. `args` are those it changes.
@@ -2379,8 +2466,26 @@ impl Gen {
             let (_, ps, ret) = ops[k].clone();
             let ps: Vec<(Mode, T)> = ps.into_iter().map(|p| (p.1, p.2)).collect();
             if !fits(args.len(), &ps) { return err("E118", pos, format!("`{m}` takes {} argument(s)", ps.len())); }
+            let spawn = matches!(&t, T::Cap(id, _) if &**id == "::Scope");
+            if let (true, [a]) = (spawn, args) {
+                match &a.value.kind {
+                    ExprKind::Lambda(f) => self.task = Some(&**f),
+                    ExprKind::Id(n) => self.task_ok = self.local(n)?.is_some_and(|l| l.task),
+                    _ => {}
+                }
+            }
+            self.task_uses.clear();
             let xs = self.indirect_args(args, &ps, m, pos)?;
             let rec = self.load(&t, &l.addr);
+            if spawn {
+                let to = self.origin_of(&t, &rec).concat();
+                for (name, from) in std::mem::take(&mut self.task_uses) {
+                    for c in from.concat() {
+                        self.needs.push((Need::Shared(c), name.clone(), pos));
+                        for s in &to { self.needs.push((Need::Outlive(c, *s), name.clone(), pos)); }
+                    }
+                }
+            }
             let env = self.op('l', format!("loadl {rec}"));
             let c = self.add(&rec, 8 + 8 * k);
             let code = self.op('l', format!("loadl {c}"));
@@ -3136,7 +3241,7 @@ impl Gen {
                     let ret = g.ret_type(&f.fun, &env)?;
                     let fx = g.new_fx(ret.clone(), env.clone(), Outer::None);
                     g.fs.push(fx);
-                    let sig = g.fun_body(&ps, &ret, &f.fun.body, false)?;
+                    let sig = g.fun_body(&ps, &ret, &f.fun.body, false, &sym)?;
                     g.finish(&sym, &sig, &ret);
                     Ok(())
                 })?;
@@ -3255,10 +3360,10 @@ impl Gen {
             self.drain()?;
             if tests {
                 write!(self.out, "data $tests = align 8 {{ {table}l 0 }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_run_tests(l $tests, l {})\n\tret %r\n}}\n", ts.len()).unwrap();
-                return Ok(self.output());
+                return { self.check_tasks()?; Ok(self.output()) };
             }
         }
-        let main = match self.mods[main_mod].decls.get("main") { Some(Decl::Fun(f)) => f.clone(), _ if check_only => return Ok(self.output()), _ => return err("E121", Pos { file: 1, line: 1, col: 1 }, "there is no `fn main`") };
+        let main = match self.mods[main_mod].decls.get("main") { Some(Decl::Fun(f)) => f.clone(), _ if check_only => return { self.check_tasks()?; Ok(self.output()) }, _ => return err("E121", Pos { file: 1, line: 1, col: 1 }, "there is no `fn main`") };
         let env = Env { module: main_mod, ..Default::default() };
         let ps = self.param_types(&main, &env)?;
         let mut caps = vec![];
@@ -3291,7 +3396,43 @@ impl Gen {
         let f = self.fs.pop().unwrap();
         write!(self.out, "export function w $water_main() {{\n@start\n{}{}}}\n", f.allocs, f.body).unwrap();
         self.drain()?;
-        Ok(self.output())
+        { self.check_tasks()?; Ok(self.output()) }
+    }
+    /// Checks what tasks need, following capabilities from each function to its callers.
+    fn check_tasks(&mut self) -> Res<()> {
+        let mut todo = std::mem::take(&mut self.needs);
+        let mut seen = HashSet::new();
+        let unseen = |name: &str, pos| err("E125", pos, format!("a task uses `{name}`, but the calls that give it cannot all be seen here; take it as a parameter of a function that is called by name"));
+        while let Some((need, name, pos)) = todo.pop() {
+            let Need::Outlive(c, s) = need else {
+                let Need::Shared(c) = need else { unreachable!() };
+                if !seen.insert((c, usize::MAX)) { continue; }
+                match &self.origins[c].0 {
+                    Origin::Scope => {}
+                    Origin::Handler { name: h, var: Some(v), .. } => return err("E125", pos, format!("a task uses `{name}`, but the handler `{h}` uses the variable `{v}`, which can change; tasks can send values through a `Chan` instead")),
+                    Origin::Handler { uses, .. } => for u in uses { todo.push((Need::Shared(*u), name.clone(), pos)); },
+                    Origin::Param { frame, at } => {
+                        if frame.is_empty() { return unseen(&name, pos); }
+                        if let Some(p) = self.valued.get(frame) { return unseen(&name, *p); }
+                        for (caps, p) in self.passed.get(frame).into_iter().flatten() { for c in &caps[*at] { todo.push((Need::Shared(*c), name.clone(), *p)); } }
+                    }
+                }
+                continue;
+            };
+            if c == s || !seen.insert((c, s)) { continue; }
+            // A handler for `Scope` may pass its tasks on to the scopes it uses.
+            if let Origin::Handler { uses, .. } = &self.origins[s].0 { for u in uses { if self.origins[*u].1 { todo.push((Need::Outlive(c, *u), name.clone(), pos)); } } }
+            match (&self.origins[c].0, &self.origins[s].0) {
+                (_, Origin::Param { frame, .. }) if frame.is_empty() => return unseen(&name, pos),
+                (Origin::Param { frame, at }, Origin::Param { frame: g, at: to }) if frame == g => {
+                    if let Some(p) = self.valued.get(frame) { return unseen(&name, *p); }
+                    for (caps, p) in self.passed.get(frame).into_iter().flatten() { for c in &caps[*at] { for s in &caps[*to] { todo.push((Need::Outlive(*c, *s), name.clone(), *p)); } } }
+                }
+                _ if c < s => {}
+                _ => return err("E125", pos, format!("a task uses `{name}`, but its scope lasts longer than `{name}`; bind the scope after it")),
+            }
+        }
+        Ok(())
     }
     fn output(mut self) -> Output {
         if !self.sites.is_empty() {
@@ -3310,7 +3451,7 @@ impl Gen {
         self.drain()?;
         if let Some(s) = self.sites.first() { return err("E130", s.pos, "code that macros run cannot use `comptime`; it already runs at compile time"); }
         write!(self.out, "data $macros = align 8 {{ l {sym} }}\nexport function w $water_main() {{\n@start\n\t%r =w call $rt_macro_serve(l $macros)\n\tret %r\n}}\n").unwrap();
-        Ok(self.output())
+        { self.check_tasks()?; Ok(self.output()) }
     }
 }
 

@@ -194,8 +194,8 @@ void rt_show_strq(Str *s) { put("\"", 1); for (int64_t i = 0; i < s->n; i++) quo
 void rt_show_charq(int64_t c) { put("'", 1); if (c < 128) quote_byte(c, '\''); else rt_show_char(c); put("'", 1); }
 void rt_show_end(Str *o) { Str r = new_str(sn); if (sn) memcpy(r.p, sb, sn); *o = r; }
 void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
-void rt_io_print(Str *s) { fwrite(s->p, 1, s->n, stdout); putchar('\n'); }
-void rt_io_eprint(Str *s) { fflush(stdout); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); }
+void rt_io_print(Str *s) { flockfile(stdout); fwrite(s->p, 1, s->n, stdout); putchar('\n'); funlockfile(stdout); }
+void rt_io_eprint(Str *s) { fflush(stdout); flockfile(stderr); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); funlockfile(stderr); }
 int64_t rt_io_read_line(Str *o) {
   char *b = 0; size_t cap = 0; fflush(stdout); ssize_t n = getline(&b, &cap, stdin);
   if (n > 0 && b[n - 1] == '\n') n--;
@@ -248,21 +248,44 @@ int64_t rt_failed(void) { return last_errno != 0; }
 
 // ---- tasks: one thread each
 
-typedef struct Task { struct Task *next; pthread_t th; void (*run)(Fn *); Fn f; } Task;
-typedef struct { Task *tasks; } Scope;
-static void *task_main(void *p) { Task *t = p; t->run(&t->f); rt_fn_drop(&t->f); free(sb); return 0; }
-Scope *rt_scope_new(void) { Scope *s = calloc(1, sizeof *s); if (!s) die_oom(); return s; }
+typedef struct Task { struct Task *next; pthread_t th; struct Scope *in; void (*run)(Fn *); Fn f; } Task;
+// `done` holds tasks that ended but were not joined. Tasks may start others in the same scope.
+typedef struct Scope { pthread_mutex_t lock; pthread_cond_t ended; int64_t running; Task *done; } Scope;
+static void *task_main(void *p) {
+  Task *t = p; Scope *s = t->in;
+  t->run(&t->f); rt_fn_drop(&t->f); free(sb);
+  pthread_mutex_lock(&s->lock);
+  t->next = s->done; s->done = t; s->running--; pthread_cond_signal(&s->ended);
+  pthread_mutex_unlock(&s->lock);
+  return 0;
+}
+Scope *rt_scope_new(void) {
+  Scope *s = calloc(1, sizeof *s); if (!s) die_oom();
+  pthread_mutex_init(&s->lock, 0); pthread_cond_init(&s->ended, 0);
+  return s;
+}
+static void join_all(Task *t) { while (t) { Task *k = t->next; pthread_join(t->th, 0); free(t); t = k; } }
 // The task gets its own copy of everything the function captured.
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   Task *t = calloc(1, sizeof *t); if (!t) die_oom();
   Arena *old = rt_arena_set(0); rt_fn_copy(&t->f, f); rt_arena_set(old);
-  t->run = run; t->next = s->tasks; s->tasks = t;
+  t->run = run; t->in = s;
+  pthread_mutex_lock(&s->lock);
+  Task *done = s->done; s->done = 0; s->running++;
+  // Under the lock, so that nobody joins the task before `th` is set.
   int e = pthread_create(&t->th, 0, task_main, t);
   if (e) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
+  pthread_mutex_unlock(&s->lock);
+  join_all(done);
 }
 void rt_scope_end(Scope *s) {
-  for (Task *t = s->tasks; t;) { Task *k = t->next; pthread_join(t->th, 0); free(t); t = k; }
-  free(s);
+  pthread_mutex_lock(&s->lock);
+  while (s->running || s->done) {
+    if (!s->done) { pthread_cond_wait(&s->ended, &s->lock); continue; }
+    Task *done = s->done; s->done = 0;
+    pthread_mutex_unlock(&s->lock); join_all(done); pthread_mutex_lock(&s->lock);
+  }
+  pthread_mutex_unlock(&s->lock); pthread_mutex_destroy(&s->lock); pthread_cond_destroy(&s->ended); free(s);
 }
 
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.

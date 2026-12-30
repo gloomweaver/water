@@ -1,0 +1,106 @@
+# Tasks that use capabilities from outside
+cap Log:
+  fn add(s: Str)
+
+cap Svc = Log + Clock
+
+fn worker(n: Int, out: Chan<Int>, svc: cap Svc, scope: cap Scope):
+  scope.spawn(fn():
+    svc.clock.sleep(1000)
+    svc.log.add("worker " + str(n))
+    out.send(n)
+    if n > 0:
+      # The bundle's list belongs to a call that may be over by now.
+      worker(n - 1, out)
+  )
+
+fn quiet(n: Int, svc: cap Svc):
+  use(n)
+
+fn use(n: Int, clock: cap Clock, log: cap Log):
+  clock.sleep(n)
+  log.add("used " + str(n))
+
+fn main(io: cap Io, clock: cap Clock):
+  let lines = Chan.new<Str>(100)
+  let prefix = str("[", "log", "] ")
+  with log: Log:
+    fn add(s: Str):
+      lines.send(prefix + s)
+      ()
+  let out = Chan.new<Int>(100)
+  if true:
+    with scope: Scope = Scope.default()
+    for i in 0..5:
+      worker(3, out)
+    # Capabilities reach calls inside a task without being named.
+    scope.spawn(fn():
+      use(7)
+      quiet(8)
+      with inner: Scope = Scope.default()
+      inner.spawn(fn():
+        use(9)
+      )
+    )
+  out.close()
+  lines.close()
+  var sum = 0
+  while true:
+    match out.recv():
+      n: Int:
+        sum += n
+      ClosedErr:
+        break
+  var all: [Str] = []
+  while true:
+    match lines.recv():
+      s: Str:
+        &all.push(s)
+      ClosedErr:
+        break
+  all = all.sort()
+  io.print(str(sum, all.len(), all[0], all[all.len() - 1]))
+
+  # Every line comes out whole.
+  if true:
+    with scope: Scope = Scope.default()
+    for i in 0..8:
+      scope.spawn(fn():
+        for k in 0..50:
+          io.print("a line that is long enough to be cut in two if writers could mix")
+      )
+
+  # A handler for Scope that wraps the system's
+  var started = 0
+  if true:
+    with inner: Scope = Scope.default()
+    with scope: Scope:
+      fn spawn(task: fn()):
+        started += 1
+        inner.spawn(fn():
+          task()
+          log.add("late")
+        )
+    for i in 0..3:
+      scope.spawn(fn():
+        clock.sleep(1000)
+      )
+  io.print(str("started", started))
+  # Many short tasks in one scope
+  let count = Chan.new<Int>(4000)
+  if true:
+    with scope: Scope = Scope.default()
+    for i in 0..3000:
+      scope.spawn(fn():
+        count.send(i)
+        ()
+      )
+  count.close()
+  var n = 0
+  while true:
+    match count.recv():
+      Int:
+        n += 1
+      ClosedErr:
+        break
+  io.print(str("ended", n))

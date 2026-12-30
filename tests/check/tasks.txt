@@ -44,13 +44,329 @@ fn f(both: cap Both, other: cap Clock):
   with clock: Clock = both
   g()
 --- ok
-=== a task cannot use a capability from outside
+=== a task can use the system's capabilities
+fn main(io: cap Io, clock: cap Clock):
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    clock.sleep(1)
+    io.print("x")
+  )
+--- ok
+=== only a task written in the call can use capabilities
+fn f(io: cap Io):
+  with scope: Scope = Scope.default()
+  let t = fn():
+    io.print("x")
+  scope.spawn(t)
+--- error E105 4:5
+=== a function value inside a task still cannot
 fn f(io: cap Io):
   with scope: Scope = Scope.default()
   scope.spawn(fn():
+    [1].each(fn(n: Int):
+      io.print("x")
+    )
+  )
+--- error E105 5:7
+=== a handler that changes a variable
+cap Log:
+  fn add(s: Str)
+fn f():
+  var log: [Str] = []
+  with a: Log:
+    fn add(s: Str):
+      &log.push(s)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    a.add("x")
+  )
+--- error E125 9:3
+=== a handler that only reads a changing variable
+fn f(n: inout Int):
+  with a: Clock:
+    fn now() -> Int:
+      n
+    fn sleep(ns: Int):
+      ()
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    a.sleep(a.now())
+  )
+--- error E125 8:3
+=== a handler that uses only fixed values
+fn f(n: Int):
+  with a: Clock:
+    fn now() -> Int:
+      n
+    fn sleep(ns: Int):
+      ()
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    a.sleep(a.now())
+  )
+--- ok
+=== a handler that allocates in an outer arena
+cap Get:
+  fn get() -> Int
+fn f():
+  arena t:
+    with a: Get:
+      fn get() -> Int:
+        str(1, in: t).len()
+    with scope: Scope = Scope.default()
+    scope.spawn(fn():
+      dbg(a.get())
+    )
+--- error E125 9:5
+=== a handler that calls a handler that changes a variable
+cap Log:
+  fn add(s: Str)
+fn f():
+  var n = 0
+  with inner: Log:
+    fn add(s: Str):
+      n += 1
+  with outer: Log:
+    fn add(s: Str):
+      inner.add(s)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    outer.add("x")
+  )
+--- error E125 12:3
+=== the handler is seen through a function
+cap Log:
+  fn add(s: Str)
+fn work(log: cap Log):
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    log.add("x")
+  )
+fn middle(log: cap Log):
+  work(log)
+fn good():
+  with log: Log:
+    fn add(s: Str):
+      ()
+  middle(log)
+fn bad():
+  var n = 0
+  with log: Log:
+    fn add(s: Str):
+      n += 1
+  middle(log)
+--- error E125 20:3
+=== through auto-threading and bundles
+cap Log:
+  fn add(s: Str)
+cap Both = Clock + Log
+fn work(log: cap Log):
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    log.add("x")
+  )
+fn middle(svc: cap Both):
+  work()
+fn bad(clock: cap Clock):
+  var n = 0
+  with log: Log:
+    fn add(s: Str):
+      n += 1
+  middle()
+--- error E125 16:3
+=== the other members of a bundle do not matter
+cap Log:
+  fn add(s: Str)
+cap Both = Clock + Log
+fn work(svc: cap Both):
+  with scope: Scope = Scope.default()
+  let clock = 1
+  scope.spawn(fn():
+    svc.clock.sleep(clock)
+  )
+--- ok
+=== only the member that the task uses
+cap Log:
+  fn add(s: Str)
+cap Both = Clock + Log
+fn work(svc: cap Both):
+  with clock: Clock = svc.clock
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    clock.sleep(1)
+  )
+fn f(clock: cap Clock):
+  var n = 0
+  with log: Log:
+    fn add(s: Str):
+      n += 1
+  work()
+--- ok
+=== one of two handlers changes a variable
+cap Log:
+  fn add(s: Str)
+fn f(b: Bool):
+  var n = 0
+  with x: Log:
+    fn add(s: Str):
+      n += 1
+  with y: Log:
+    fn add(s: Str):
+      ()
+  with z: Log = if b:
+    x
+  else:
+    y
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    z.add("x")
+  )
+--- error E125 16:3
+=== through a recursive function
+cap Log:
+  fn add(s: Str)
+fn work(n: Int, log: cap Log, scope: cap Scope):
+  if n > 0:
+    work(n - 1)
+    scope.spawn(fn():
+      log.add("x")
+    )
+fn f():
+  var n = 0
+  with log: Log:
+    fn add(s: Str):
+      n += 1
+  with scope: Scope = Scope.default()
+  work(3)
+--- error E125 15:3
+=== a function value hides which handler comes
+cap Log:
+  fn add(s: Str)
+fn work(log: cap Log):
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    log.add("x")
+  )
+fn f(log: cap Log):
+  let g = work
+  g(log)
+--- error E125 9:11
+=== a function value that starts tasks with its parameter
+fn f():
+  let g = fn(io: cap Io):
+    with scope: Scope = Scope.default()
+    scope.spawn(fn():
+      io.print("x")
+    )
+--- error E125 4:5
+=== an operation's parameter in a task
+cap Runner:
+  fn go(io: cap Io)
+fn f():
+  with r: Runner:
+    fn go(io: cap Io):
+      with scope: Scope = Scope.default()
+      scope.spawn(fn():
+        io.print("x")
+      )
+--- error E125 7:7
+=== the scope must end first
+cap Log:
+  fn add(s: Str)
+fn f():
+  with scope: Scope = Scope.default()
+  with log: Log:
+    fn add(s: Str):
+      ()
+  scope.spawn(fn():
+    log.add("x")
+  )
+--- error E125 8:3
+=== the scope must end first, through a function
+cap Log:
+  fn add(s: Str)
+fn start(log: cap Log, scope: cap Scope):
+  scope.spawn(fn():
+    log.add("x")
+  )
+fn good():
+  with log: Log:
+    fn add(s: Str):
+      ()
+  with scope: Scope = Scope.default()
+  start()
+fn bad():
+  with scope: Scope = Scope.default()
+  if true:
+    with log: Log:
+      fn add(s: Str):
+        ()
+    start()
+--- error E125 19:5
+=== a handler inside a function with the caller's scope
+cap Log:
+  fn add(s: Str)
+fn start(scope: cap Scope):
+  with log: Log:
+    fn add(s: Str):
+      ()
+  scope.spawn(fn():
+    log.add("x")
+  )
+--- error E125 7:3
+=== a task can start tasks in its own scope
+fn f(io: cap Io):
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    scope.spawn(fn():
+      io.print("x")
+    )
+  )
+--- ok
+=== a scope handler cannot keep a task
+fn f():
+  var kept: [fn()] = []
+  with scope: Scope:
+    fn spawn(task: fn()):
+      &kept.push(task)
+--- error E105 5:18
+=== a scope handler cannot hide a task in a function
+fn f():
+  with scope: Scope:
+    fn spawn(task: fn()):
+      let g = fn():
+        task()
+      g()
+--- error E105 5:9
+=== a scope handler can wrap a task
+fn f(io: cap Io):
+  with inner: Scope = Scope.default()
+  with scope: Scope:
+    fn spawn(task: fn()):
+      inner.spawn(task)
+      inner.spawn(fn():
+        io.print("start")
+        task()
+      )
+  scope.spawn(fn():
     io.print("x")
   )
---- error E105 4:5
+--- ok
+=== a wrapped scope lasts longer than the wrapper
+cap Log:
+  fn add(s: Str)
+fn f():
+  with inner: Scope = Scope.default()
+  with log: Log:
+    fn add(s: Str):
+      ()
+  with scope: Scope:
+    fn spawn(task: fn()):
+      inner.spawn(task)
+  scope.spawn(fn():
+    log.add("x")
+  )
+--- error E125 11:3
 === a task cannot change a variable from outside
 fn f():
   var n = 1
@@ -136,3 +452,7 @@ const C = Chan.new<Int>(1)
 fn f(a: Chan<Int>, b: Chan<Int>) -> Bool:
   a == b
 --- error E100 2:5
+=== a capability cannot be inout
+fn f(a: inout cap Clock):
+  ()
+--- error E105 1:6
