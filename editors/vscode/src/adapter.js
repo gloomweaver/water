@@ -9,7 +9,10 @@ const CAPABILITIES = 2 ** 30 // from this number on, groups of capabilities
 const MARK = 'water-answer: '
 
 class Adapter {
-  constructor(path) {
+  // `complete` asks the language server.
+  constructor(path, complete) {
+    this.complete = complete
+    this.places = new Map() // of the frames
     this.heard = new vscode.EventEmitter()
     this.onDidSendMessage = this.heard.event
     this.waiting = new Map()
@@ -98,6 +101,18 @@ class Adapter {
     this.respond(message, { result: answer.value, variablesReference: 0 })
   }
 
+  async completions(message) {
+    const { frameId, text, column, line = 1 } = message.arguments
+    const at = this.places.get(frameId)
+    if (!at || text.startsWith('`')) return this.write(message)
+    const lines = text.split('\n')
+    const before = [...lines.slice(0, line - 1), lines[line - 1].slice(0, column - 1)].join(' ')
+    const found = await this.complete(vscode.Uri.file(at.path), at.line - 1, before, false).catch(() => [])
+    const length = /[A-Za-z0-9_]*$/.exec(before)[0].length
+    const types = { 2: 'method', 3: 'function', 5: 'field', 6: 'variable', 7: 'class', 9: 'module', 14: 'keyword', 21: 'value', 22: 'class', 25: 'class' }
+    this.respond(message, { targets: found.map(x => ({ label: x.label, detail: x.detail, sortText: x.sortText, type: types[x.kind], length })) })
+  }
+
   // LLDB gets breakpoints without what only Water can decide. Until the script knows of it, their condition is never true.
   async breakpoints(message) {
     const asked = message.arguments.breakpoints || []
@@ -154,6 +169,7 @@ class Adapter {
     }
     if (message.command === 'scopes') return this.scopes(message)
     if (message.command === 'variables') return this.variables(message)
+    if (message.command === 'completions') return this.completions(message)
     if (message.command === 'evaluate') return this.evaluate(message)
     if (/^set(Function)?Breakpoints$/.test(message.command)) return this.breakpoints(message)
     if (message.command === 'pause') this.pause(message.arguments)
@@ -181,15 +197,19 @@ class Adapter {
     if (message.type === 'event' && message.event === 'stopped') {
       this.panics.clear()
       this.capabilities = []
+      this.places.clear()
       return this.stopped(message)
     }
     // LLDB would restart the old program. Without its help, VS Code starts anew, which builds.
     const able = message.command === 'initialize' ? message.body : message.event === 'capabilities' ? message.body.capabilities : undefined
-    if (able) Object.assign(able, { exceptionBreakpointFilters: [], supportsRestartRequest: false })
+    if (able) Object.assign(able, { exceptionBreakpointFilters: [], supportsRestartRequest: false, completionTriggerCharacters: ['.'] })
     // The console repeats what `stopped` asks for, and older versions repeat the question too, also in the answer.
     if (message.event === 'output' && message.body.output.includes(MARK)) return
     // LLDB offers assembly as a source, and files of the C library that are not on this computer.
     if (message.type === 'response' && message.command === 'stackTrace') for (const f of message.body?.stackFrames || []) if (f.source && !this.here(f.source)) delete f.source
+    if (message.type === 'response' && message.command === 'stackTrace') {
+      for (const f of message.body?.stackFrames || []) if (f.source?.path?.endsWith('.water')) this.places.set(f.id, { path: f.source.path, line: f.line })
+    }
     // The program may have ended since the question.
     if (message.command === 'threads' && message.success === false) Object.assign(message, { success: true, message: undefined, body: { threads: [] } })
     this.heard.fire(message)

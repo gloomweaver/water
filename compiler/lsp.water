@@ -239,7 +239,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
   let known_method = match method:
     "textDocument/formatting" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/references" | "textDocument/documentHighlight" -> true
     "textDocument/prepareRename" | "textDocument/rename" | "textDocument/documentSymbol" | "textDocument/inlayHint" | "textDocument/completion" -> true
-    "textDocument/signatureHelp" | "textDocument/codeAction" | "water/expandMacro" -> true
+    "textDocument/signatureHelp" | "textDocument/codeAction" | "water/expandMacro" | "water/completeExpression" -> true
     _ -> false
   if not known_method:
     refuse(id, -32601, "`{method}` is not known here")
@@ -252,7 +252,10 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
       answer(id, formatted(st, file))
       return
     "textDocument/completion":
-      answer(id, completion(st, file, p))
+      answer(id, completion(st, file, int_at(p, "position.line"), int_at(p, "position.character"), st.docs[file].text, false))
+      return
+    "water/completeExpression":
+      answer(id, in_debugger(st, file, p))
       return
     "textDocument/codeAction":
       answer(id, actions(st, file, p))
@@ -1098,13 +1101,51 @@ fn entry(label: Str, kind: Int, detail: Str, doc: Str, order: Str) -> Json:
     ms.push!(m("documentation", obj([m("kind", s("markdown")), m("value", s(doc))])))
   obj(ms)
 
-fn completion(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
-  let text = st.docs[file].text
-  let row = int_at(p, "position.line")
+# For an expression in a debugger that stands before a line: what `text` can go on with at its end. The debugger looks at a program without
+# changing it, and gives no capabilities. An editor that does not know the text yet asks for `paths`, such as `user.name`, in full.
+fn in_debugger(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
+  var lines = st.docs[file].text.split("\n")
+  let row = int_at(p, "line")
+  return list([]) if row >= lines.len()
+  let old = lines[row]
+  var start = 0
+  while start < old.len() and old[start] == 32:
+    start += 1
+  let line = old[0..start] + text_at(p, "text").replace("\n", " ")
+  lines[row] = line + "\n" + old
+  let paths = at(p, "paths").bool() ?? false
+  let found = completion(st, file, row, line.len(), lines.join("\n"), paths)
+  match found.value:
+    all: [Json] -> list(all.filter(e => can_look(e)))
+    _ -> list([])
+fn can_look(e: Json) -> Bool:
+  let name = text_at(e, "label")
+  let detail = text_at(e, "detail")
+  return false if name.ends_with("!") or name.starts_with("@") or detail.starts_with("cap ") or detail.starts_with("limited ") or detail.contains(": cap ") or detail.starts_with("macro ")
+  # A function value only works inside of the program.
+  return false if detail.starts_with("(fn(")
+  match int_at(e, "kind"):
+    8 -> false
+    14 -> ["and", "else", "false", "if", "not", "or", "then", "true"].contains(name)
+    _ -> true
+# `name` with everything behind its dots, for two of them
+fn paths_of(v: View, name: Str, t: Int, deep: Int, out: inout [Json]):
+  var found = []
+  members(v, t, &found)
+  for e in found:
+    let full = name + "." + text_at(e, "label")
+    out.push!(entry(full, int_at(e, "kind"), text_at(e, "detail"), "", "0"))
+  let i = v.x.g.ts.all[t]
+  if deep > 0 and i.kind == types.STRUCT and i.decl >= 0:
+    for f in i.fields:
+      if has_type(v, f.ty):
+        paths_of(v, name + "." + f.name, f.ty, deep - 1, &out)
+
+fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: Bool, sys: cap driver.System) -> Json:
   var lines = text.split("\n")
   return Json() if row >= lines.len()
   let l = lines[row]
-  let end = look.byte_at(l, col_at(l, int_at(p, "position.character")))
+  let end = look.byte_at(l, col_at(l, character))
   var from = end
   while from > 0 and reader.id_char(l[from - 1]):
     from -= 1
@@ -1140,8 +1181,10 @@ fn completion(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
     seen.set!(d.name, true)
     let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
     out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
+    if paths and d.kind != look.TYPE and has_type(v, t):
+      paths_of(v, d.name, t, 1, &out)
   for d in v.i.defs:
-    continue if d.pos.file > 1 or d.parent >= 0 or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
+    continue if d.pos.file > 1 or d.parent >= 0 or is_inner(d) and d.kind != look.MODULE or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
     continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name))
     seen.set!(d.name, true)
     out.push!(declared(v, d, if d.pos.file == 1 then "1" else "3"))
@@ -1169,9 +1212,9 @@ fn named_before(l: Str, dot: Int) -> Bool:
   k < dot and reader.id_start(l[k])
 # Functions of the prelude that are methods, or not for programs
 fn is_helper(name: Str) -> Bool:
-  for x in ["native_", "list_", "str_", "union_", "chan_"]:
+  for x in ["native_", "list_", "str_", "union_", "chan_", "rule_", "limit_"]:
     return true if name.starts_with(x)
-  name == "merge_runs" or name == "first_bit" or name == "net_conn" or name == "file_open" or name == "path_error" or name == "fs_open" or name.starts_with("proc_") or name.ends_with("_error") or name == "words" or name == "process" or name == "is_space"
+  name.ends_with("Limit") or name == "merge_runs" or name == "first_bit" or name == "net_conn" or name == "file_open" or name == "path_error" or name == "fs_open" or name.starts_with("proc_") or name.ends_with("_error") or name == "words" or name == "process" or name == "is_space"
 
 fn declared(v: View, d: look.Def, order: Str) -> Json:
   let kind = match d.kind:

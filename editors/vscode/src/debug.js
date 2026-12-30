@@ -153,7 +153,7 @@ const lenses = {
   }
 }
 
-exports.register = (context, compiler, output) => {
+exports.register = (context, compiler, output, complete) => {
   const configurations = new Configurations(compiler, output, context.globalStorageUri.fsPath)
   const folderOf = uri => vscode.workspace.getWorkspaceFolder(uri)
   context.subscriptions.push(
@@ -164,7 +164,7 @@ exports.register = (context, compiler, output) => {
         if (!path) throw new Error(missing())
         if (configuration.from && configurations.built !== configuration.program && !await configurations.build(compiler(), configuration.from)) throw new Error('The program could not be built.')
         configurations.built = undefined
-        return new vscode.DebugAdapterInlineImplementation(new Adapter(path))
+        return new vscode.DebugAdapterInlineImplementation(new Adapter(path, complete))
       }
     }),
     vscode.languages.registerCodeLensProvider({ scheme: 'file', language: 'water' }, lenses),

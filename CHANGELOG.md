@@ -15,6 +15,7 @@ fixes things.
   shows the start of it. Other editors can ask `water lsp` with `water/expandMacro`.
 * Debugging takes expressions of Water: conditions of breakpoints, Watch, hovering, log messages and the debug console in VS Code, and `water` and `water-when` in LLDB.
   They can call the program's functions, and cannot change or disturb the program.
+* The debug console and the conditions of breakpoints in VS Code complete variables, fields, methods and functions.
 * VS Code shows the capabilities of a function in a group of their own beside its variables, with their limits and where they come from.
 
 **Fixed:**
@@ -22,6 +23,7 @@ fixes things.
 * After a `{...}` over several lines in a text block, a block in a later `{...}` could be refused with "needs an indented block below it".
 * A block at the end of `Ast.group([...])` was taken for a value, so a macro could not put a function together from its parts.
 * With `--debug`, a breakpoint in the body of a loop could stop once before the loop.
+* Completion no longer offers variables of tests everywhere, or functions that only the library uses.
 * `Ast.expand` failed with "no macro named" for code with a `match` that names a value, such as `n: Int:`.
 
 ## 0.3.0

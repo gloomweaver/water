@@ -31,6 +31,22 @@ function compiler() {
   return inPath ? path : ['/opt/homebrew/bin/water', '/home/linuxbrew/.linuxbrew/bin/water'].find(p => fs.existsSync(p)) || path
 }
 
+// What an expression can go on with that a debugger evaluates before `line`. See `in_debugger` in the compiler.
+async function complete(uri, line, text, paths) {
+  if (!client) return []
+  await vscode.workspace.openTextDocument(uri)
+  return await client.sendRequest('water/completeExpression', { textDocument: { uri: uri.toString() }, line, text, paths }) || []
+}
+
+// For the condition of a breakpoint, VS Code asks what fits at the start of its line, and does not say what was typed there. So whole
+// paths are on offer, such as `user.name`. Nobody types at the start of a line that has an indentation.
+async function inBreakpoint(doc, position, context, token, next) {
+  const line = doc.lineAt(position.line).text
+  if (position.character > 0 || !/^\s+\S/.test(line)) return next(doc, position, context, token)
+  const found = await complete(doc.uri, position.line, '', true).catch(() => [])
+  return found.map(x => Object.assign(new vscode.CompletionItem(x.label, x.kind - 1), { detail: x.detail, sortText: x.sortText }))
+}
+
 async function start() {
   if (!vscode.workspace.isTrusted) return
   const path = compiler()
@@ -50,6 +66,7 @@ async function start() {
     // Hovering over a macro call offers a link to its whole expansion.
     markdown: { isTrusted: { enabledCommands: ['water.expandMacro'] } },
     synchronize: { fileEvents: watcher },
+    middleware: { provideCompletionItem: inBreakpoint },
     // Text that crashes the compiler is gone with the next change, so it is worth trying again.
     connectionOptions: { maxRestartCount: 20 }
   })
@@ -82,7 +99,7 @@ exports.activate = async context => {
       else if (e.affectsConfiguration('water') && client) client.sendNotification('workspace/didChangeConfiguration', { settings: { water: options() } })
     })
   )
-  debug.register(context, compiler, output)
+  debug.register(context, compiler, output, complete)
   expand.register(context, () => client)
   await restart()
 }

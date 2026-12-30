@@ -50,6 +50,8 @@ The program stops where it panics, or where a test fails, and says why at that l
   console, or select and hover over: `users.filter(u => u.age > 30).map(u => u.name)`. A log message takes them in braces: `{items.len()} left`.
 * An expression can call the program's functions, but it has no capabilities and cannot change a variable. It runs outside of the program, on a copy of
   what it reads. If a condition cannot be decided, because of a mistake in it or a panic, the program stops there and says why.
+* The debug console completes names, fields, methods and functions. For the condition of a breakpoint, VS Code only allows suggestions for the start, such as
+  `user.items.len`, and for a log message after a brace. Watch has none.
 * A condition in a hot loop is slow, because the program stops for it each time: 20,000 rounds take about 7 seconds.
 * "Capabilities" in the Variables view lists what a function may do: where each capability comes from, and its limits.
 * In the debug console, a line that starts with a backtick is a command for LLDB.

@@ -121,6 +121,14 @@ exports.tests = (folder, water, until) => {
         const own = await values(frames[0])
         assert(own.words && !own.io && !own.env, 'a capability among the variables')
         assert.equal((await value('io', 'hover')).result, 'Stdio')
+        const offered = async text => (await ask('completions', { frameId, text, column: text.length + 1 })).targets.map(t => t.label)
+        const names = await offered('wo')
+        assert(names.includes('words') && names.includes('grow') && !names.includes('io') && !names.includes('p'), String(names))
+        assert((await offered('words.len() > 1 and words.')).includes('filter'))
+        assert((await offered('grow(Point(x: 1, name: "é"), 2).')).includes('name'))
+        // As VS Code asks for the condition of a breakpoint
+        const { items } = await vscode.commands.executeCommand('vscode.executeCompletionItemProvider', uri, new vscode.Position(await line('seen.set!'), 0))
+        assert(items.some(i => i.label === 'words.len') && !items.some(i => i.label === 'io'), 'no paths')
         // While it runs, a condition can change.
         await breakAt('seen.set!', 'w == "yy"')
         await new Promise(done => setTimeout(done, 500))
