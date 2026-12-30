@@ -222,6 +222,21 @@ bundles and auto-threading, tasks with
 * **Sockets:** Each thread asks the system only about its own connections, with an epoll or kqueue of its own, and runs the tasks that wait for them. A new connection goes to the thread that first waits for it, or to another one if that one has clearly fewer.
 * **A task that computes for long** holds up nobody. After one to two milliseconds, the other tasks of its thread go to those that are free, with the news of its connections. After ten, another thread takes over the connections. The same happens when a task waits in C code, for a file or for a program.
 
+## How memory works
+
+A value that needs memory has one owner, which frees it. Blocks of up to 1 KiB come from a heap in `runtime/rt.c`, and larger ones from the `malloc` of the system. All pages of this heap lie in one range of
+addresses, so one comparison tells where a block is from. Memory that a C library gives out never comes from here: it goes back the way the library says. And C must not free or resize memory of Water.
+
+* **Pages:** A page has 16 KiB and blocks of one size: 8 bytes, or a multiple of 16. Nothing stands before a block. What the runtime knows about a page, such as the size of its blocks and how many are in use, is in a
+  table outside of the pages.
+* **Threads:** Each thread has pages of its own, so taking a block needs no lock. A task takes from those of the thread it runs in. Whoever frees a block of another thread puts it into a list there, with one atomic operation,
+  and that thread looks into the list when it runs out of blocks. When a thread ends, also one that C started, the next new thread takes over its pages.
+* **Sizes that change:** When no page of the right size has room, a block that is up to a quarter larger will do, before a new page is taken. Otherwise a program whose usual sizes change would keep many pages with
+  a few blocks in each. Some of that stays: a page is free only when its last block is.
+* **Back to the system:** Pages without blocks are kept for any size, up to 16 MiB in the whole program and 512 KiB in each thread. What is above goes back at once, and a part of the rest when nobody has needed it for a
+  while: within a few seconds in a program with tasks, and in others as they go on freeing.
+* **Tools:** Under AddressSanitizer, and in the processes of `eval`, all blocks come from `malloc`. Other tools that watch `malloc`, such as Valgrind, do not see the small blocks.
+
 ## How `catch` works
 
 The code inside a `catch` is a function of its own, which reads the variables around it where they are. The runtime calls it (`run_caught` in `runtime/rt.c`), and it returns a number that
@@ -241,17 +256,16 @@ A crash inside goes these steps:
 Nobody knows who owns what at the moment of a crash. A value can even be there twice, in the middle of a `sort`. So the runtime does not look for owners. Everything that is allocated inside a `catch`
 comes from a heap that belongs to it, and the end of the `catch`, with or without a crash, drops this heap as a whole.
 
-* **Pages:** The heap has pages of 64 KiB and takes the first one with the first allocation. Small blocks, up to 1 KiB, are cut off one after the other. Eight bytes before each say how large it is. A freed
+* **Pages:** The heap uses the same pages as the one outside, and takes the first one with the first allocation. Small blocks, up to 1 KiB, are cut off one after the other. Eight bytes before each say how large it is. A freed
   block goes into a list for its size and is used again, so a loop inside a `catch` does not grow. At the end the pages go to the next `catch`, without a call of the system.
-  After a peak, those that nobody needs any more go back to the system within a few seconds. All pages lie in one range of
-  addresses, so one comparison tells whether a block is from there.
-* **Large blocks** come from the `malloc` of the system, and the `catch` keeps a set of them. The same set has the blocks that came in through a channel, and there is a count for each handle of a channel. After a crash, the runtime frees what is left in the set
+  They hold blocks of all sizes, because most of these heaps are small and do not last.
+* **Large blocks** come from the heap outside, and the `catch` keeps a set of them. The same set has the blocks that came in through a channel, and there is a count for each handle of a channel. After a crash, the runtime frees what is left in the set
   and gives back the handles.
 * **What leaves:** The result, and each value that is sent into a channel, must not stay in the heap. The runtime walks through the value, copies its small blocks out, and takes the large ones out of the set, which copies nothing.
   Functions for tasks and cleanups of a scope outside are copied to the outside at once.
 * **Which task may touch it:** Each task inside a `catch` has a heap of its own, so allocating needs no lock. A task that frees a block of another one puts it into a list there, with one atomic operation, and the
   other task takes it from the list when it runs out of blocks. The heap of a task that ended goes to the next one in the same `catch`. All of them are dropped together, after the last task has ended.
-* **Outside of a `catch`** nothing changes: memory comes from `malloc`. Each allocation and each free looks whether there is a `catch`.
+* **Outside of a `catch`** nothing changes. Each allocation and each free looks whether there is a `catch`.
 
 ### Ending tasks without a crash
 
@@ -288,7 +302,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 
 `water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
 `tests/run` (programs and their output), and `tests/editor` (what `water lint` and `water lsp` say). The programs also run with
-AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
+AddressSanitizer, which finds leaks and uses of freed memory. `tests/heap` tests the heap of the runtime alone, with many threads. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.
 
 ## Benchmarks

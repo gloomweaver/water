@@ -28,6 +28,8 @@ fixes things.
 * A connection that waits has no buffer any more, neither in `net.read` nor in `http.serve`, and the stacks of tasks that ended go back to the system as a whole. How
   much memory a task and a connection take is in [docs/syntax.md](docs/syntax.md#29-structured-concurrency-cap-scope-and-chant) and
   [docs/library.md](docs/library.md#web-backends-stdweb).
+* Small values come from a heap of Water's own in place of the system's `malloc`. Programs that make many of them are faster, most need less memory, and more of it goes back to
+  the system after a peak. See [docs/details.md](docs/details.md#how-memory-works).
 * `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
 * `scope.on_exit(cleanup)` runs a function when the block of the scope ends, also after `return` and `?`: after all tasks, and the last one that was
   registered first. It gives a `Cleanup`, whose `cancel()` takes the function out again. A struct with a `Cleanup` cannot be used any more after

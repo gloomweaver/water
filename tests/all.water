@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile] [heap]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -119,6 +119,10 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       jobs.push!(Job(kind: "table", name: "the table and the file of `run --profile`"))
     else:
       sys.stdio.print("no llvm-symbolizer here, so nothing tests --profile")
+  if wanted(parts, "heap"):
+    jobs.push!(Job(kind: "heap", name: "the heap with threads that begin and end"))
+    # Here blocks come from `malloc`, so this looks at the test itself.
+    jobs.push!(Job(kind: "heap", name: "the heap under AddressSanitizer", src: "-fsanitize=address"))
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -218,6 +222,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "look" -> look(j, set)
     "tls" -> encrypted(j, set)
     "profile" -> profiled(j, set)
+    "heap" -> heap(j, set)
     "table" -> table(set)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
@@ -487,6 +492,15 @@ fn symbolizer(sys: cap System) -> Bool:
     return true if o.code == 0
   false
 # Most of the time went to the line that says so.
+# A program in C that uses the heap of the runtime without the rest
+fn heap(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let exe = set.dir + "/heap" + j.src
+  let flag = if j.src == "" then "-O2" else j.src
+  let built = sys.proc.capture(["cc", "-g", flag, "-o", exe, "tests/heap/heap.c", "-lpthread", "-lm"], "")?
+  return "  {built.err}" if built.code != 0
+  let o = sys.proc.capture([exe], "")?
+  differs("ok\n", o.out, o.err)
+
 fn profiled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let exe = set.dir + "/profiled-" + path.stem(j.name)
   let built = water(set, [], ["build", "--profile", j.name, "-o", exe], "")?

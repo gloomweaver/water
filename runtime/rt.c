@@ -72,7 +72,7 @@ typedef struct Here {
   // For `catch`: the innermost one, where a crash goes, the heap of this task, the open scopes and arenas, and what the functions below need
   struct Catch *catch_; struct Base *base_; struct Nest *nest_; struct Exits *scopes_; Arena *arenas_; struct Move *move_; int abroad_, ended_;
   int quiet_, last_;  // in a cleanup, which may wait even while all else ends; and in `main`, which ends after the others
-  struct Runner *runner_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
+  struct Runner *runner_; struct Home *home_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
 } Here;
 __attribute__((used, visibility("hidden"))) __thread Here rt_here;
@@ -135,10 +135,24 @@ static void *counted_realloc(void *p, size_t n) {
 
 static void die_oom(void) { fputs("out of memory\n", stderr); exit(1); }
 
-// ---- the heap of a `catch`
+// ---- the heaps
+
+// Blocks of up to 1 KiB come from pages of our own, see "How memory works" in docs/details.md. Larger ones come from `malloc`.
+// `eval` counts what `malloc` gives, and the address checker knows only blocks from there, so both do without these pages.
+#if !defined(WORKER) && !defined(__SANITIZE_ADDRESS__)
+#define OWN_HEAP
+#endif
+// What the processor hands from one core to another at once
+#ifdef __APPLE__
+enum { LINE = 128 };
+#else
+enum { LINE = 64 };
+#endif
+
+// The heap of a `catch`
 
 // Everything that is allocated inside a `catch` belongs to it, and its end drops all of that at once. Small blocks are cut from pages, and each
-// task has some of its own, a `Nest`. Large blocks come from `malloc`, and a table knows them. It also has the blocks that came in through a
+// task has some of its own, a `Nest`. Large blocks come from the heap outside, and a table knows them. It also has the blocks that came in through a
 // channel, and how many handles of each channel are inside.
 typedef struct { uintptr_t what; int64_t n; } Entry;  // the address of a block, or that of a channel plus 1
 //
@@ -148,21 +162,24 @@ typedef struct Catch {
   pthread_mutex_t lock, table_lock; _Atomic int crashed, shared;  // `shared` once there are tasks inside
   struct Held *waits; struct Nest *nests, *idle; Entry *all, few[32]; int64_t used, room; char *msg, *at; int64_t len;
 } Catch;
-enum { PAGE_ = 1 << 16, KINDS_ = 66, KEEP = 8, KEEP_ALL = 256, KEEP_LONG = 16 };
+enum { PAGE_BITS = 14, PAGE_ = 1 << PAGE_BITS, KINDS_ = 66, KEEP = 32, KEEP_ALL = 1024, KEEP_LONG = 64 };  // pages that a thread, the program, and the program after a while keep ready
 #ifdef WORKER
 enum { SMALL = -1 };  // `eval` counts what `malloc` gives
 #else
 enum { SMALL = 1024 };
 #endif
-typedef struct Page { struct Page *next; struct Nest *of; } Page;  // 64 KiB, at a multiple of that
+typedef struct Page { struct Page *next; struct Nest *of; } Page;  // 16 KiB, at a multiple of that
 // `far` has blocks that other tasks gave back, and `freed` those that can be used again, by size.
 typedef struct Nest { struct Nest *next, *idle; Page *first, *last; char *at, *end; _Atomic(void *) far; void *freed[KINDS_]; } Nest;
 // While this is set, the functions that free the parts of a value move them out of the catch, or note them as something that came in.
 typedef struct Move { int in; Catch *to; Nest *nest; } Move;
 
 static _Atomic int caught_once;  // no block needs a second look before
-static uintptr_t region, region_size; static _Atomic uintptr_t region_used; static pthread_once_t region_once = PTHREAD_ONCE_INIT;
-static Page *pages; static int page_count, page_least;
+int64_t rt_clock_mono(void);
+// Another thread may see one of these two before the other, or neither. No address of a program is in the range then, because `region` begins as a place that none has.
+static _Atomic uintptr_t region = (uintptr_t)1 << 63, region_size;
+static _Atomic uintptr_t region_used; static pthread_once_t region_once = PTHREAD_ONCE_INIT;
+static Page *pages; static int page_count, page_least; static int64_t page_ticks, cooled_at, system_page;
 static uint32_t *cold_pages; static int cold_page_count;  // the numbers of pages that the system has back. A note in such a page would take its memory again.
 static pthread_mutex_t page_lock = PTHREAD_MUTEX_INITIALIZER;
 #if defined(__SANITIZE_ADDRESS__)
@@ -173,42 +190,58 @@ void __asan_poison_memory_region(void const volatile *, size_t); void __asan_unp
 #define HIDE(p, n) ((void)(p))
 #define SHOW(p, n) ((void)(p))
 #endif
-static inline int in_page(void *p) { return (uintptr_t)p - region < region_size; }
+static inline uintptr_t region_at(void *p) { return (uintptr_t)p - atomic_load_explicit(&region, memory_order_relaxed); }
+static inline int in_region(void *p) { return region_at(p) < atomic_load_explicit(&region_size, memory_order_relaxed); }
+#ifdef OWN_HEAP
+// A page with blocks of one size, outside of every `catch`. This is not in the page itself, so that nothing touches a page that the system has back.
+typedef struct Slab { _Alignas(LINE) struct Slab *next, *prev; void *freed; char *at, *end; uint32_t size, used; uint8_t kind, full; } Slab;
+// What other threads read of a page when they free a block. It is apart from the rest, which its owner writes all the time. `size` is 0 for a page of a `catch`.
+typedef struct Mark { struct Home *of; uint32_t size; } Mark;
+static Slab *slabs; static Mark *marks;
+static inline Mark *mark_of(void *p) { return marks + (region_at(p) >> PAGE_BITS); }
+static inline Slab *slab_of(void *p) { return slabs + (region_at(p) >> PAGE_BITS); }
+static inline int in_page(void *p) { return in_region(p) && !mark_of(p)->size; }
+#else
+static inline int in_page(void *p) { return in_region(p); }
+#endif
 static void region_new(void) {
   for (size_t n = (size_t)1 << 37; n >= (size_t)1 << 28; n /= 4) {
     void *m = mmap(0, n + PAGE_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
     if (m != MAP_FAILED) {
       region = ((uintptr_t)m + PAGE_ - 1) & ~(uintptr_t)(PAGE_ - 1); region_size = n;
-      cold_pages = (uint32_t *)region; region_used = (n / PAGE_ * sizeof *cold_pages + PAGE_ - 1) & ~(uintptr_t)(PAGE_ - 1); return;
+      cold_pages = (uint32_t *)region; uintptr_t used = (n / PAGE_ * sizeof *cold_pages + PAGE_ - 1) & ~(uintptr_t)(PAGE_ - 1);
+#ifdef OWN_HEAP
+      slabs = (Slab *)(region + used); used += n / PAGE_ * sizeof *slabs; marks = (Mark *)(region + used); used += n / PAGE_ * sizeof *marks;
+#endif
+      region_used = used; system_page = sysconf(_SC_PAGESIZE); return;
     }
   }
 }
 // 0 if there is no room for more
 static NOINLINE Page *page_new(void) {
   Here *h = here(); Page *p = h->pages_; if (p) { h->pages_ = p->next; h->page_count_--; return p; }
-  pthread_once(&region_once, region_new);
-  pthread_mutex_lock(&page_lock); 
+  int cold = 0; pthread_once(&region_once, region_new); pthread_mutex_lock(&page_lock);
   if ((p = pages)) { pages = p->next; if (--page_count < page_least) page_least = page_count; }
-  else if (cold_page_count) p = (Page *)(region + (uintptr_t)cold_pages[--cold_page_count] * PAGE_);
+  else if (cold_page_count) { p = (Page *)(region + (uintptr_t)cold_pages[--cold_page_count] * PAGE_); cold = 1; }
   pthread_mutex_unlock(&page_lock);
+#ifdef __APPLE__
+  if (cold && system_page <= PAGE_) madvise(p, PAGE_, MADV_FREE_REUSE);  // so that the system counts it again
+#endif
+  (void)cold;
   if (p) return p;
   if (region_used >= region_size) return 0;
   uintptr_t at = atomic_fetch_add(&region_used, PAGE_); return at < region_size ? (Page *)(region + at) : 0;
 }
 // Gives the memory of a page back to the system. Its addresses stay.
 static void page_cold(Page *p) {
+  if (system_page <= PAGE_) {
 #ifdef __APPLE__
-  madvise(p, PAGE_, MADV_FREE);
+    if (madvise(p, PAGE_, MADV_FREE_REUSABLE)) madvise(p, PAGE_, MADV_FREE);  // the first one also lowers the memory that the system shows
 #else
-  madvise(p, PAGE_, MADV_DONTNEED);
+    madvise(p, PAGE_, MADV_DONTNEED);
 #endif
+  }
   pthread_mutex_lock(&page_lock); cold_pages[cold_page_count++] = ((uintptr_t)p - region) / PAGE_; pthread_mutex_unlock(&page_lock);
-}
-static void page_free(Page *p) {
-  pthread_mutex_lock(&page_lock); int keep = page_count < KEEP_ALL;
-  if (keep) { p->next = pages; pages = p; page_count++; }
-  pthread_mutex_unlock(&page_lock);
-  if (!keep) page_cold(p);
 }
 // After a peak, a part of the pages that nobody has needed for a while goes back to the system.
 static void pages_cool(void) {
@@ -216,11 +249,116 @@ static void pages_cool(void) {
   int n = page_least < page_count - KEEP_LONG ? page_least : page_count - KEEP_LONG; Page *p = 0;
   n = n > 0 ? n / 4 + 1 : 0;
   for (int i = 0; i < n; i++) { Page *k = pages; pages = k->next; k->next = p; p = k; }
-  page_count -= n; page_least = page_count;
+  page_count -= n; page_least = page_count; cooled_at = rt_clock_mono();
   pthread_mutex_unlock(&page_lock);
   while (p) { Page *n = p->next; page_cold(p); p = n; }
 }
+static void page_free(Page *p) {
+  pthread_mutex_lock(&page_lock); int keep = page_count < KEEP_ALL;
+  if (keep) { p->next = pages; pages = p; page_count++; }
+  // The watcher calls `pages_cool` where there are tasks. This is for programs without any.
+  int cool = ++page_ticks % 64 == 0 && rt_clock_mono() - cooled_at > 200000000;
+  pthread_mutex_unlock(&page_lock);
+  if (!keep) page_cold(p);
+  if (cool) pages_cool();
+}
 static void pages_leave(void) { Here *h = here(); while (h->pages_) { Page *p = h->pages_; h->pages_ = p->next; page_free(p); } h->page_count_ = 0; }
+
+// The heap outside of every `catch`. Each thread has pages of its own, with blocks of one size each.
+#ifdef OWN_HEAP
+enum { SIZES = SMALL / 16 + 1 };
+// `now` has the pages with room, by size. A thread takes from the first one. `far` has blocks that other threads gave back.
+typedef struct Home { Slab *now[SIZES]; struct Home *idle; _Alignas(LINE) _Atomic(void *) far; } Home;
+static Slab no_slab; static Home *idle_homes;
+static void home_leave(void *p);
+#ifdef __APPLE__
+void _tlv_atexit(void (*f)(void *), void *p);  // what `thread_local` of C++ uses. The destructor of a key comes after `rt_here` is gone, and the pages in it would be lost.
+static void at_thread_end(Home *m) { _tlv_atexit(home_leave, m); }
+#else
+static pthread_key_t home_key; static pthread_once_t home_once = PTHREAD_ONCE_INIT;
+static void home_key_new(void) { if (pthread_key_create(&home_key, home_leave)) die_oom(); }
+static void at_thread_end(Home *m) { pthread_once(&home_once, home_key_new); pthread_setspecific(home_key, m); }
+#endif
+static NOINLINE Home *home_new(Here *h) {
+  pthread_mutex_lock(&page_lock); Home *m = idle_homes; if (m) idle_homes = m->idle; pthread_mutex_unlock(&page_lock);
+  if (!m) { if (posix_memalign((void **)&m, LINE, sizeof *m)) die_oom(); memset(m, 0, sizeof *m); for (int i = 0; i < SIZES; i++) m->now[i] = &no_slab; }
+  at_thread_end(m); return h->home_ = m;
+}
+// Short texts are common, so there are blocks of 8 bytes. All others are a multiple of 16, and lie at one.
+static inline int size_kind(size_t n) { return n <= 8 ? 0 : (n + 15) / 16; }
+static inline void *slab_take(Slab *s) {
+  void *p = s->freed; if (p) { s->freed = *(void **)p; s->used++; return p; }
+  if (s->at < s->end) { p = s->at; s->at += s->size; s->used++; return p; }
+  return 0;
+}
+static void slab_out(Home *m, Slab *s) {
+  if (s->prev) s->prev->next = s->next; else m->now[s->kind] = s->next ? s->next : &no_slab;
+  if (s->next) s->next->prev = s->prev;
+}
+static void slab_end(Slab *s) {
+  marks[s - slabs].size = 0; Page *p = (Page *)(region + (uintptr_t)(s - slabs) * PAGE_); Here *h = here();
+  if (h->page_count_ < KEEP) { p->next = h->pages_; h->pages_ = p; h->page_count_++; } else page_free(p);
+}
+// It was full, or nothing in it is in use any more.
+static NOINLINE void slab_change(Home *m, Slab *s) {
+  Slab *first = m->now[s->kind];
+  if (s->full) {
+    s->full = 0; s->prev = s->next = 0;
+    if (first == &no_slab) m->now[s->kind] = first = s;
+    else { s->prev = first; if ((s->next = first->next)) s->next->prev = s; first->next = s; }
+  }
+  if (!s->used && s != first) { slab_out(m, s); slab_end(s); }
+}
+static inline void slab_give(Home *m, Slab *s, void *p) {
+  *(void **)p = s->freed; s->freed = p;
+  if (__builtin_expect(--s->used == 0 || s->full, 0)) slab_change(m, s);
+}
+static void far_home(Home *m) { for (void *f = atomic_exchange(&m->far, 0); f;) { void *n = *(void **)f; slab_give(m, slab_of(f), f); f = n; } }
+// From the first page of this size that has room
+static void *kind_take(Home *m, int kind) {
+  for (Slab *s; (s = m->now[kind]) != &no_slab; slab_out(m, s), s->full = 1) { void *p = slab_take(s); if (p) return p; }
+  return 0;
+}
+static NOINLINE void *home_slow(Home *m, int kind) {
+  if (m->far) far_home(m);
+  void *p = kind_take(m, kind); if (p) return p;
+  // A block that is up to a quarter larger, before a new page. Otherwise a program whose usual sizes change would keep many pages with a few blocks in each.
+  for (int k = kind + 1; k <= kind + (kind + 1) / 4 + 1 && k < SIZES; k++) if ((p = kind_take(m, k))) return p;
+  char *b = (char *)page_new(); if (!b) return 0;
+  Slab *s = slab_of(b); uint32_t size = kind ? kind * 16 : 8;
+  *mark_of(b) = (Mark){m, size}; *s = (Slab){.at = b, .end = b + PAGE_ / size * size, .size = size, .kind = kind}; m->now[kind] = s; return slab_take(s);
+}
+// At the end of a thread, also of one that C started. The next new thread takes over the pages that are still in use.
+static void home_leave(void *p) {
+  Here *h = here(); Home *m = p; if (h->home_ == m) h->home_ = 0;
+  far_home(m);
+  for (int i = 0; i < SIZES; i++) { Slab *s = m->now[i]; if (s != &no_slab && !s->used) { slab_out(m, s); slab_end(s); } }
+  pages_leave(); pthread_mutex_lock(&page_lock); m->idle = idle_homes; idle_homes = m; pthread_mutex_unlock(&page_lock);
+}
+static inline void *heap_new(size_t n) {
+  if (n > SMALL) return malloc(n);
+  Here *h = here(); Home *m = h->home_; if (__builtin_expect(!m, 0)) m = home_new(h);
+  int kind = size_kind(n); void *p = slab_take(m->now[kind]);
+  if (__builtin_expect(!p, 0) && !(p = home_slow(m, kind))) p = malloc(n);
+  return p;
+}
+static inline void heap_free(void *p) {
+  if (!in_region(p)) { free(p); return; }
+  Home *m = mark_of(p)->of; if (m == here()->home_) { slab_give(m, slab_of(p), p); return; }
+  void *f = m->far; do *(void **)p = f; while (!atomic_compare_exchange_weak(&m->far, &f, p));
+}
+static NOINLINE void *heap_grow(void *p, size_t n) {
+  if (!p) return heap_new(n);
+  if (!in_region(p)) return realloc(p, n);
+  size_t k = mark_of(p)->size; if (n <= k) return p;
+  void *q = heap_new(n); if (q) { memcpy(q, p, k); heap_free(p); } return q;
+}
+#else
+static inline void *heap_new(size_t n) { return malloc(n); }
+static inline void heap_free(void *p) { free(p); }
+static inline void *heap_grow(void *p, size_t n) { return realloc(p, n); }
+#endif
+
 static NOINLINE Nest *nest_new(Here *h) {
   Catch *c = h->catch_; int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock);
   Nest *k = c->idle;
@@ -267,7 +405,13 @@ static inline void small_free(Here *h, void *p) {
   if (k == h->nest_) { *(void **)p = k->freed[kind]; k->freed[kind] = p; HIDE((char *)p + 8, kind * 16 - 16); return; }
   void *f = k->far; do *(void **)p = f; while (!atomic_compare_exchange_weak(&k->far, &f, p));
 }
-static inline size_t size_of(void *p) { return in_page(p) ? ((int64_t *)p)[-1] * 16 - 8 : SIZE_OF(p); }
+static inline size_t size_of(void *p) {
+  if (!in_region(p)) return SIZE_OF(p);
+#ifdef OWN_HEAP
+  size_t n = mark_of(p)->size; if (n) return n;
+#endif
+  return ((int64_t *)p)[-1] * 16 - 8;
+}
 
 static inline uint64_t entry_place(uintptr_t what) { return ((uint64_t)what >> 3) * 0x9E3779B97F4A7C15u >> 20; }
 static void table_put(Catch *c, uintptr_t what, int64_t n) {
@@ -299,21 +443,21 @@ static void forgotten(Catch *c, uintptr_t what) {
 
 static NOINLINE void *caught_new(Here *h, size_t n) {
   void *p = (int64_t)n <= SMALL && !h->abroad_ ? small_new(h, n) : 0;
-  if (!p && (p = malloc(n))) known(h->catch_, (uintptr_t)p);
+  if (!p && (p = heap_new(n))) known(h->catch_, (uintptr_t)p);
   return p;
 }
-static NOINLINE void caught_free(Here *h, void *p) { if (in_page(p)) { small_free(h, p); return; } forgotten(h->catch_, (uintptr_t)p); free(p); }
+static NOINLINE void caught_free(Here *h, void *p) { if (in_page(p)) { small_free(h, p); return; } forgotten(h->catch_, (uintptr_t)p); heap_free(p); }
 static NOINLINE void *caught_grow(Here *h, void *p, size_t n) {
   if (!p) return caught_new(h, n);
   if (in_page(p)) { size_t k = size_of(p); void *q = caught_new(h, n); if (q) { memcpy(q, p, k < n ? k : n); small_free(h, p); } return q; }
-  forgotten(h->catch_, (uintptr_t)p); p = realloc(p, n); if (p) known(h->catch_, (uintptr_t)p);
+  forgotten(h->catch_, (uintptr_t)p); p = heap_grow(p, n); if (p) known(h->catch_, (uintptr_t)p);
   return p;
 }
 // For the memory of Water values, in place of `malloc`, `free` and `realloc`
 static inline int catching(Here **h) { return __builtin_expect(atomic_load_explicit(&caught_once, memory_order_relaxed), 0) && (*h = here())->catch_; }
-static inline void *mem_new(size_t n) { Here *h; return catching(&h) ? caught_new(h, n) : malloc(n); }
-static inline void mem_free(void *p) { Here *h; if (p && catching(&h)) caught_free(h, p); else free(p); }
-static inline void *mem_grow(void *p, size_t n) { Here *h; return catching(&h) ? caught_grow(h, p, n) : realloc(p, n); }
+static inline void *mem_new(size_t n) { Here *h; return catching(&h) ? caught_new(h, n) : heap_new(n); }
+static inline void mem_free(void *p) { Here *h; if (p && catching(&h)) caught_free(h, p); else if (p) heap_free(p); }
+static inline void *mem_grow(void *p, size_t n) { Here *h; return catching(&h) ? caught_grow(h, p, n) : heap_grow(p, n); }
 
 // Goes to another catch, or to none, for memory that belongs there.
 typedef struct { Catch *c; Nest *nest; int abroad; } Side;
@@ -332,7 +476,7 @@ static NOINLINE void *moved(void *p) {
   if (!in_page(p)) { forgotten(c, (uintptr_t)p); if (m->to) known(m->to, (uintptr_t)p); return p; }
   size_t n = size_of(p); void *q; Nest *mine = h->nest_;
   if (m->to) { h->catch_ = m->to; h->nest_ = m->nest; q = caught_new(h, n); m->nest = h->nest_; h->catch_ = c; h->nest_ = mine; }
-  else q = malloc(n);
+  else q = heap_new(n);
   if (!q) die_oom();
   memcpy(q, p, n); small_free(h, p); return q;
 }
@@ -341,7 +485,7 @@ static void move_value(void (*drop)(void *), void *v, Move *m) { here()->move_ =
 void *rt_alloc(int64_t n) {
   if (n <= 0) n = 1;
   Here *h = here(); Arena *a = h->current_;
-  if (!a) { void *p = __builtin_expect(atomic_load_explicit(&caught_once, memory_order_relaxed), 0) && h->catch_ ? caught_new(h, n) : malloc(n); if (!p) die_oom(); return p; }
+  if (!a) { void *p = __builtin_expect(atomic_load_explicit(&caught_once, memory_order_relaxed), 0) && h->catch_ ? caught_new(h, n) : heap_new(n); if (!p) die_oom(); return p; }
   n = (n + 15) & ~15;
   pthread_mutex_lock(&a->lock);
   Chunk *c = a->head;
@@ -2700,7 +2844,7 @@ static void catch_end(Catch *c) {
   Here *h = here(); h->catch_ = 0; h->base_ = 0; h->nest_ = 0;
   for (int64_t i = 0; i < c->room; i++) {
     uintptr_t what = c->all[i].what; if (!what) continue;
-    if (what & 1) for (int64_t k = c->all[i].n; k > 0; k--) chan_leave((struct Chan *)(what - 1)); else free((void *)what);
+    if (what & 1) for (int64_t k = c->all[i].n; k > 0; k--) chan_leave((struct Chan *)(what - 1)); else heap_free((void *)what);
   }
   if (c->all != c->few) free(c->all);
   nests_end(c); pthread_mutex_destroy(&c->lock); pthread_mutex_destroy(&c->table_lock);
