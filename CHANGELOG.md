@@ -17,6 +17,7 @@ fixes things.
   The compiler rejects what it can see, and the program checks the rest before each operation. Links cannot lead out of a limited `Fs`.
 * `project.water`: the name and main file of a project, what the program may do, its libraries and macros, and what each of them may do. A library
   that asks for more is an error, whatever the program has. `water init` makes one. See [docs/permissions.md](docs/permissions.md).
+* Lists have `any`, `all` and `position`, which take a function.
 * `fs.entries` lists a folder with the kind of each entry, `fs.info` also has the times, the device and the inode, and `io.stream` tells whether
   the input or output is a terminal, a file or a pipe.
 * `water test` without a file runs every test of the project. Tests run several at once, each with the same random numbers every time, and one that
@@ -39,6 +40,7 @@ fixes things.
 
 **Fixed:**
 
+* `let x = a ?? b ?? c` was an error if `c` could fail as well.
 * `water fmt` refused a file with a comment between a text block and the `)` after it.
 * `water lint` said that an import with the name of a hidden helper, such as `words`, is never used.
 * `water fmt` refused a file in which a line of an aligned table began with the token that lines it up.
