@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Measures the compiler and compiled programs: python3 bench/run.py [path of the compiler]
-Needs `cargo build --release --workspace` first. Every time is the best of several runs, because other work only makes a run slower."""
+Needs `./bootstrap.sh` first. Every time is the best of several runs, because other work only makes a run slower."""
 import os, shutil, subprocess, sys, tempfile, time, http.client
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-WATER = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else f"{ROOT}/target/release/water"
+WATER = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else f"{ROOT}/target/bootstrap/water"
 TMP = tempfile.mkdtemp(prefix="water-bench-")
 
 subprocess.run(["cc", "-O2", "-o", f"{TMP}/measure", f"{ROOT}/bench/measure.c"], check=True)

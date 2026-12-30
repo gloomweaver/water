@@ -1,17 +1,15 @@
 # The command line
 import std.path
 import driver
-import look
-import files
+import lsp
 import fmt
 import gen
 import parser
-import reader
 
 # The only place with the version. CHANGELOG.md says what it means.
 const VERSION = "0.1.0"
 
-const USAGE = "usage: water <command> [options] file.water\n\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water             run the file's tests\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  --version                   print the version\n\n  --release, with build or check, rejects `dbg`.\n  Before the file name:\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
+const USAGE = "usage: water <command> [options] file.water\n\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water             run the file's tests\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  lsp                         answer an editor over standard input and output\n  --version                   print the version\n\n  --release, with build or check, rejects `dbg`.\n  Before the file name:\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
 
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
@@ -32,17 +30,9 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
     return 0
   return format(all[1..all.len()]) if command == "fmt"
   return outcomes(all.get(1).value_or("")) if command == "syntax-outcomes"
-  if command == "look":
-    let x = driver.look(all[1], "", [], 10000000000)
-    for e in x.g.notes.errors:
-      io.print(x.l.show(e))
-    io.print("{x.g.notes.errors.len()} errors, {x.g.notes.types.len()} types, {x.g.notes.owners.len()} owners, {x.g.notes.given.len()} calls, {x.g.notes.never.len()} dead")
-    let i = look.index(x, reader.Pos())
-    io.print("{i.defs.len()} defs, {i.refs.len()} refs")
-    for f in 0..x.l.sources.len():
-      for w in look.warnings(x, i, f):
-        io.print("{x.l.sources[f].path}:{w.pos.line}:{w.pos.col}: {w.code}: {w.msg}")
-    return 0
+  if command == "lsp":
+    # Editors add options of their own, such as `--stdio`.
+    return lsp.serve()
   var a = all
   var release = false
   if command == "build" or command == "check":
@@ -75,10 +65,15 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
   let rest = a[i + 1..a.len()]
   let entry = match command:
     "test" -> gen.TESTS
-    "check" -> gen.CHECK
+    "check" | "lint" -> gen.CHECK
     "build" | "run" | "ir" -> gen.MAIN
     _:
       return bad(USAGE)
+  if command == "lint":
+    var count = 0
+    for f in a[i..a.len()]:
+      count += lsp.lint(f, flags, limit * 1000000000)
+    return min(count, 1)
   let code = driver.compile(file, entry, release, flags, limit * 1000000000)?
   match command:
     "check" -> 0

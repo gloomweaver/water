@@ -643,7 +643,9 @@ static char *path_of(Str *p) {
 // `how`: 0 read, 1 create, 2 append
 int64_t rt_file_open(Str *path, int64_t how) {
   char *c = path_of(path); if (!c) return 0;
-  int fd = open(c, (how == 0 ? O_RDONLY : how == 1 ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND) | O_CLOEXEC, 0666);
+  // These may be sockets, which Linux does not open by name.
+  int own = !strcmp(c, "/dev/stdin") ? 0 : !strcmp(c, "/dev/stdout") ? 1 : !strcmp(c, "/dev/stderr") ? 2 : -1;
+  int fd = own >= 0 ? fcntl(own, F_DUPFD_CLOEXEC, 0) : open(c, (how == 0 ? O_RDONLY : how == 1 ? O_WRONLY | O_CREAT | O_TRUNC : O_WRONLY | O_CREAT | O_APPEND) | O_CLOEXEC, 0666);
   if (fd < 0) last_errno = errno;
   free(c); return fd < 0 ? 0 : sock_add(fd, 0, FILE_);
 }

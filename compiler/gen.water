@@ -263,6 +263,11 @@ fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
       let addr = g.add!(rec, 8 * i)
       g.origin.set!(addr, [g.origin_of!(b.t, rec)[i]])
       return b.part(g.ts.part(b.t, i), addr)
+  let common = g.ts.shared_field(b.t, name)
+  if common >= 0:
+    let one = g.ts.part(b.t, 0)
+    # The value stands behind the number that says which member it is.
+    return field_place(&g, b.part(one, g.add!(b.addr, 8)), name, pos)
   let k = if kind == STRUCT then g.ts.field(b.t, name) else -1
   return fail("E101", pos, "`" + g.ts.show(b.t) + "` has no field `{name}`") if k < 0
   let x = g.ts.all[b.t].fields[k]
@@ -334,6 +339,8 @@ fn place_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
       return g.ts.all[t].fields[i].ty if i >= 0
       let k = g.ts.member(t, m.name)
       return g.ts.part(t, k) if k >= 0
+      let c = g.ts.shared_field(t, m.name)
+      return g.ts.all[g.ts.part(t, 0)].fields[c].ty if c >= 0
       fail("E101", e.pos, "`" + g.ts.show(t) + "` has no field `" + m.name + "`")
     i: ast.Index:
       let t = place_type(&g, p, i.sides[0])?
@@ -1266,7 +1273,29 @@ fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V 
   return construct(&g, p, m, at, name, [], [], ANY, pos) if s.fails and s.fields.is_empty() and s.generics.is_empty()
   fail("E101", pos, "`{name}` is a type, not a value")
 
+# The name of an error in a group, `FsError.Denied` or `files.FsError.Denied`, or an empty one
+fn in_group(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
+  let none = Name(s: "", mark: 0, pos: Pos())
+  var n = none
+  match m.of[0].kind:
+    x: Name:
+      n = x
+    x: ast.Member:
+      let first = x.of[0].kind
+      if first is Name:
+        n = first
+        n.s += "." + x.name
+        return none if is_local(&g, first)?
+    _ -> ()
+  return none if n.s == "" or is_local(&g, n)?
+  n.s += "." + m.name
+  let found = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
+    return none
+  # Anything else with a dot is the member of a module.
+  if found.name.contains(".") then n else none
 fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
+  let one = in_group(&g, p, m)?
+  return name(&g, p, one, Expr(pos: e.pos, kind: one)) if one.s != ""
   let k = module_of(&g, p, m.of[0])?
   if k < 0:
     let l = loc(&g, p, e)?
@@ -3056,6 +3085,11 @@ fn name_place(e: Expr) -> Pos:
     _ -> e.pos
 
 fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
+  let one = in_group(&g, p, m)?
+  if one.s != "":
+    no_amp(amp, pos)?
+    exclusive(&g, uses_of(args), late_of(args, 0))?
+    return global(&g, p, g.fs[g.top].env.module, one, types, args, w, mem, pos)
   let k = module_of(&g, p, m.of[0])?
   if k >= 0:
     no_amp(amp, pos)?
@@ -3650,7 +3684,9 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
           vars.types[i] = g.ts.part(t, i)
   var places = []
   for i in 0..args.len():
-    let l = if args[i].block and not s.fields.is_empty() then s.fields[s.fields.len() - 1].name.s else args[i].label
+    # The only value of an error in a group needs no label.
+    let only = args.len() == 1 and s.fields.len() == 1 and name.contains(".")
+    let l = if args[i].label == "" and (only or args[i].block and not s.fields.is_empty()) then s.fields[s.fields.len() - 1].name.s else args[i].label
     let where = args[i].value.pos
     if l == "":
       let sample = if not s.fields.is_empty() then s.fields[0].name.s else "field"

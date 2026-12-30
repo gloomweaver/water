@@ -171,15 +171,23 @@ struct Index:
   # `name` may have an alias in front.
   fn path(self: inout Self, p: prog.Prog, name: Str, mark: Int, pos: Pos):
     self.ask!(pos)
-    match name.find("."):
-      i: Int:
-        self.import_used!(p, name[0..i], mark, pos)
-        var at = pos
-        at.col += i + 1
-        self.refer!(at, name[i + 1..name.len()], mark, self.global(p, name, mark), false)
-      None:
-        let l = self.local(Name(s: name, mark: mark))
-        self.refer!(pos, name, mark, if l >= 0 then l else self.global(p, name, mark), false)
+    # Each part of `files.FsError.Denied` is a name of its own.
+    var at = pos
+    var whole = ""
+    for part in name.split("."):
+      whole += part
+      var def = self.global(p, whole, mark)
+      if whole == part:
+        let l = self.local(Name(s: part, mark: mark))
+        if l >= 0:
+          def = l
+        else if name != part and def < 0 or self.imports(p, part, mark) and name != part:
+          def = self.import_of(p, part, mark)
+      self.refer!(at, part, mark, def, false)
+      at.col += width(part) + 1
+      whole += "."
+  fn imports(self, p: prog.Prog, name: Str, mark: Int) -> Bool:
+    p.mods[p.home(self.module, mark)].imports.has(name)
 
   fn ty(self: inout Self, x: Look, t: ast.Ty):
     match t.kind:
@@ -205,17 +213,21 @@ struct Index:
   # The declaration that a type or a function names, if `e` is no value: `User`, `json.Reader`, `Map<Int, Str>`
   fn static(self, p: prog.Prog, e: Expr) -> prog.Found?:
     match e.kind:
-      n: Name:
-        return None if self.local(n) >= 0
-        follow(p, p.find(self.module, n.s, n.mark))
       i: ast.Inst -> self.static(p, i.of[0])
+      _:
+        let n = self.dotted(e)
+        return None if n.s == ""
+        follow(p, p.find(self.module, n.s, n.mark))
+  # `files.FsError.Denied` as one name, or an empty one if `e` is about a value
+  fn dotted(self, e: Expr) -> Name:
+    match e.kind:
+      n: Name -> if self.local(n) >= 0 then Name(s: "") else n
       m: ast.Member:
-        let n = m.of[0].kind
-        if n is Name:
-          return None if self.local(n) >= 0
-          return follow(p, p.find(self.module, n.s + "." + m.name, n.mark))
-        None
-      _ -> None
+        var n = self.dotted(m.of[0])
+        if n.s != "":
+          n.s += "." + m.name
+        n
+      _ -> Name(s: "")
   # Where the member `m` is declared
   fn member(self, x: Look, m: ast.Member) -> Int:
     let owner = x.g.notes.owners.get(notes.key(m.at))
@@ -225,10 +237,9 @@ struct Index:
     let f = self.static(x.l.p, m.of[0])
     if f is prog.Found:
       return self.def_of(part_pos(x.l.p, f.decl, m.name))
-    let n = m.of[0].kind
-    if n is Name:
-      return self.global(x.l.p, n.s + "." + m.name, n.mark) if self.local(n) < 0
-    -1
+    let n = self.dotted(m.of[0])
+    return -1 if n.s == ""
+    self.global(x.l.p, n.s + "." + m.name, n.mark)
   # Where the parameter or field `label` of what is called is declared
   fn labelled(self, x: Look, called: Expr, label: Str) -> Int:
     let p = x.l.p
@@ -463,18 +474,38 @@ struct Index:
           let own = self.head!(p, m, c.name, CAP)
           for f in c.funs:
             self.add!(Def(name: f.name.s, kind: OP, pos: f.name.pos, at: self.defs[own].at, parent: own), f.name.mark)
+        s: ast.StructDecl if reader.any(s.members, y => y is ast.Case):
+          let own = self.add!(Def(name: s.name.s, kind: ALIAS, pos: s.name.pos), s.name.mark)
+          for y in s.members:
+            match y:
+              f: ast.Field -> self.field!(f, own)
+              c: ast.Case:
+                let key = prog.marked(s.name.s + "." + c.name.s, s.name.mark)
+                self.heads.set!(str(m) + " " + key, c.name.pos)
+                let d = p.mods[m].decls.get(key)
+                let k = self.add!(Def(name: c.name.s, kind: STRUCT, pos: c.name.pos, at: if d is prog.Decl then d.at else -1, parent: own), c.name.mark)
+                for f in c.fields:
+                  self.field!(f, k)
+              _ -> ()
         s: ast.StructDecl:
           let own = self.head!(p, m, s.name, STRUCT)
           let at = self.defs[own].at
           for y in s.members:
             match y:
-              f: ast.Field -> self.add!(Def(name: f.name.s, kind: FIELD, pos: f.name.pos, parent: own, typed: true), f.name.mark)
+              f: ast.Field -> self.field!(f, own)
               f: ast.Fun:
                 let k = if at < 0 then -1 else p.structs[at].funs.get(f.name.s) ?? -1
                 self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k, parent: own), f.name.mark)
               _ -> ()
         t: ast.Test -> self.add!(Def(name: t.name, kind: TEST, pos: t.pos), 0)
         _ -> ()
+  fn field(self: inout Self, f: ast.Field, own: Int):
+    self.add!(Def(name: f.name.s, kind: FIELD, pos: f.name.pos, parent: own, typed: true), f.name.mark)
+  fn field_uses(self: inout Self, x: Look, f: ast.Field):
+    self.ty!(x, f.ty)
+    let e = f.default
+    if e is Expr:
+      self.expr!(x, e)
   fn head(self: inout Self, p: prog.Prog, m: Int, n: Name, kind: Int) -> Int:
     let key = prog.marked(n.s, n.mark)
     self.heads.set!(str(m) + " " + key, n.pos)
@@ -513,11 +544,10 @@ struct Index:
           self.generics!(s.generics)
           for y in s.members:
             match y:
-              f: ast.Field:
-                self.ty!(x, f.ty)
-                let e = f.default
-                if e is Expr:
-                  self.expr!(x, e)
+              f: ast.Field -> self.field_uses!(x, f)
+              c: ast.Case:
+                for f in c.fields:
+                  self.field_uses!(x, f)
               f: ast.Fun:
                 self.parent = self.def_of(f.name.pos)
                 self.fun!(x, f, false)
@@ -587,6 +617,8 @@ fn member_pos(x: Look, t: Int, s: Str) -> Pos?:
         return found if found is Pos
       None
     _:
+      # All members of a group of errors have this field.
+      return member_pos(x, i.parts[0], s) if x.g.ts.shared_field(t, s) >= 0
       let head = prefix(x, t)
       return None if head == ""
       let d = x.l.p.mods[0].decls.get(head + s)

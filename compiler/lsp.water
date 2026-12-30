@@ -19,8 +19,6 @@ import files
 type Json = json.Json
 type Pos = reader.Pos
 
-const IN = File(id: 0, path: "standard input")
-const OUT = File(id: 1, path: "standard output")
 const LIMIT = 3000000000  # nanoseconds for a macro call
 
 struct Doc:
@@ -84,19 +82,21 @@ fn int_at(j: Json, where: Str) -> Int:
 
 # ---- messages
 
-fn send(j: Json, files: cap Files):
+cap Editor:
+  fn send(message: Str)
+
+fn send(j: Json, to: cap Editor):
   let body = j.write()
-  # If nobody listens any more, the end of the input comes next.
-  let _ = files.write(OUT, "Content-Length: {body.len()}\r\n\r\n{body}")
-fn answer(id: Json, result: Json, files: cap Files):
+  to.send("Content-Length: {body.len()}\r\n\r\n{body}")
+fn answer(id: Json, result: Json, to: cap Editor):
   send(obj([m("jsonrpc", s("2.0")), m("id", id), m("result", result)]))
-fn refuse(id: Json, code: Int, msg: Str, files: cap Files):
+fn refuse(id: Json, code: Int, msg: Str, to: cap Editor):
   send(obj([m("jsonrpc", s("2.0")), m("id", id), m("error", obj([m("code", n(code)), m("message", s(msg))]))]))
-fn tell(method: Str, params: Json, files: cap Files):
+fn tell(method: Str, params: Json, to: cap Editor):
   send(obj([m("jsonrpc", s("2.0")), m("method", s(method)), m("params", params)]))
 
 # Takes messages apart until the input ends or says `exit`.
-fn read_all(out: Chan<Str>, files: cap Files):
+fn read_all(from: File, out: Chan<Str>, files: cap Files):
   var got = ""
   var need = -1
   while true:
@@ -118,18 +118,24 @@ fn read_all(out: Chan<Str>, files: cap Files):
       let _ = out.send(body)
       break if last
       continue
-    let more = files.read(IN, 1 << 16) ?? ""
+    let more = files.read(from, 1 << 16) ?? ""
     break if more == ""
     got += more
   out.close()
 
-fn serve(files: cap Files, sys: cap driver.System) -> Int:
+fn serve(sys: cap driver.System) -> Int | IoError:
+  let input = sys.files.open("/dev/stdin")?
+  let output = sys.files.append("/dev/stdout")?
   let ch = Chan.new<Str>(1024)
   var st = State()
   st.cache = driver.cache() ?? ""
+  with to: Editor:
+    fn send(message: Str):
+      # If nobody listens any more, the end of the input comes next.
+      let _ = sys.files.write(output, message)
   with scope: Scope = Scope.default()
   scope.spawn(fn():
-    read_all(ch)
+    read_all(input, ch)
   )
   while not st.ended:
     var batch = []
@@ -172,7 +178,7 @@ fn stale(all: [Json], k: Int, method: Str) -> Bool:
     return true if text_at(all[i], "method") == "textDocument/didChange" and text_at(all[i], "params.textDocument.uri") == uri
   false
 
-fn notice(st: inout State, method: Str, p: Json, files: cap Files):
+fn notice(st: inout State, method: Str, p: Json, to: cap Editor):
   let uri = text_at(p, "textDocument.uri")
   let file = path_of(uri)
   match method:
@@ -210,7 +216,7 @@ fn options(st: inout State, o: Json):
   st.hints_types = at(o, "hints.types").bool() ?? st.hints_types
   st.hints_given = at(o, "hints.capabilities").bool() ?? st.hints_given
 
-fn request(st: inout State, id: Json, method: Str, p: Json, files: cap Files, sys: cap driver.System):
+fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys: cap driver.System):
   if method == "initialize":
     for f in at(p, "workspaceFolders").items():
       st.folders.push!(path_of(text_at(f, "uri")))
@@ -374,8 +380,9 @@ fn root_of(main: Str, text: Str, fs: cap Fs) -> Str:
     let name = line[7..line.len()].split("#")[0].split(" as ")[0].trim()
     continue if name == "" or name.starts_with("std.")
     var dir = own
-    while dir != "" and dir != "/":
+    while true:
       return dir if fs.read(path.join(dir, name.replace(".", "/") + ".water")).has_value()
+      break if dir == "" or dir == "/"
       dir = driver.folder(dir[0..dir.len() - 1])
   own
 fn refresh(st: inout State, file: Str, sys: cap driver.System):
@@ -385,7 +392,7 @@ fn refresh(st: inout State, file: Str, sys: cap driver.System):
 
 # ---- errors and warnings
 
-fn publish(st: inout State, file: Str, sys: cap driver.System, files: cap Files):
+fn publish(st: inout State, file: Str, to: cap Editor, sys: cap driver.System):
   return if not st.docs.has(file)
   refresh(&st, file)
   let d = st.docs[file]
@@ -537,8 +544,14 @@ fn bare(l: Str) -> Str:
 fn shown(v: View, t: Int) -> Str:
   v.x.g.ts.show(t)
 fn has_type(v: View, t: Int) -> Bool:
-  t != types.NEVER and t != types.ANY and t >= 0 and v.x.g.ts.kind(t) != types.LATER
+  t != types.NEVER and t >= 0 and v.x.g.ts.kind(t) != types.LATER
 
+# `list_map` in the prelude is called as `map`.
+fn head_of(v: View, d: look.Def) -> Str:
+  let h = head(v.i, d.pos)
+  for x in ["list_", "str_", "union_", "chan_"]:
+    return h.replace("fn " + x, "fn ") if d.pos.file == 0 and d.name.starts_with(x)
+  h
 # How a declaration reads, for the name at `at`
 fn described(v: View, def: Int, at: Pos) -> Str:
   let d = v.i.defs[def]
@@ -569,6 +582,685 @@ fn described(v: View, def: Int, at: Pos) -> Str:
       let lines = v.i.lines[d.pos.file]
       lines[d.pos.line - 1..look.last_line(lines, d.pos.line)].filter(l => l.trim() != "" and not is_comment(l.trim())).join("\n")
     _:
-      let h = head(v.i, d.pos)
+      let h = head_of(v, d)
       return h if d.parent < 0
       "# " + v.i.defs[d.parent].name + "\n" + h
+
+fn hover(v: View, p: Pos) -> Json:
+  let t = target(v.i, p) else:
+    return Json()
+  var how = ""
+  var what = ""
+  if t.def >= 0:
+    how = described(v, t.def, t.pos)
+    let d = v.i.defs[t.def]
+    match d.kind:
+      look.LOCAL | look.PARAM | look.GIVEN | look.TYPE -> ()
+      look.MODULE:
+        what = opening(v, d.at)
+      _:
+        what = comment(v.i, d.pos)
+  else:
+    let name = word(v.i, t)
+    let k = built_in(v, t, name)
+    if k is known.Known:
+      how = k.how
+      what = k.what
+    else:
+      let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
+      return Json() if not has_type(v, ty)
+      how = name + ": " + shown(v, ty)
+  let given = v.x.g.notes.given.get(notes.key(t.pos))
+  if given is notes.Given:
+    what += (if what == "" then "" else "\n\n") + "Gets " + given_names(v, given, true) + " without naming it."
+  obj([m("contents", obj([m("kind", s("markdown")), m("value", s("```water\n{how}\n```" + (if what == "" then "" else "\n\n{what}")))])), m("range", range(v.i, t.pos, t.len))])
+fn given_names(v: View, g: notes.Given, whole: Bool) -> Str:
+  var out = []
+  for k in 0..g.names.len():
+    let t = shown(v, g.types[k]).replace("cap ", "")
+    out.push!(if whole then "`{g.names[k]}: cap {t}`" else g.names[k])
+  out.join(if whole then " and " else ", ")
+# The comment that a file begins with
+fn opening(v: View, module: Int) -> Str:
+  return "" if module < 0 or module >= v.x.l.homes.len() or v.x.l.homes[module] < 0
+  var out = []
+  for l in v.i.lines[v.x.l.homes[module]]:
+    break if not is_comment(l.trim())
+    out.push!(bare(l))
+  out.join("\n")
+
+# What the language itself has under this name
+fn built_in(v: View, t: Target, name: Str) -> known.Known?:
+  let owner = v.x.g.notes.owners.get(notes.key(t.pos))
+  if owner is Int:
+    let of = family(v, owner)
+    let k = known.find(of, name)
+    return k if k is known.Known
+    return known.find(of, name + "!")
+  let l = v.i.line(t.pos)
+  let from = look.byte_at(l, t.pos.col)
+  if from > 0 and l[from - 1] == 46:
+    var k = from - 1
+    # `Chan.new`, and `Array<Int, 3>.new` with types in between
+    if k > 0 and l[k - 1] == 62:
+      while k > 0 and l[k] != 60:
+        k -= 1
+    var a = k
+    while a > 0 and reader.id_char(l[a - 1]):
+      a -= 1
+    return known.find(l[a..k], name)
+  known.find("", name)
+# The first column of `known.TABLE` for a type
+fn family(v: View, t: Int) -> Str:
+  return "str" if t == types.STR
+  return "ast" if t == types.AST
+  return "pointer" if t == types.PTR
+  let i = v.x.g.ts.all[t]
+  match i.kind:
+    types.LIST -> "list"
+    types.SOA -> "soa"
+    types.ARRAY -> "array"
+    types.INTEGER -> "int"
+    types.SIMD -> if i.flag then "mask" else "simd"
+    _ -> ""
+
+# Where a file of the program is. The standard library is part of the compiler, so its files are written down to be read.
+fn uri_in(st: State, v: View, file: Int, sys: cap driver.System) -> Str:
+  let source = v.x.l.sources[file]
+  return st.docs[source.path].uri if st.docs.has(source.path)
+  return uri_of(source.path) if source.path.starts_with("/") or st.cache == ""
+  let p = path.join(st.cache, source.path)
+  if sys.fs.read(p).value_or("") != source.text:
+    path.make_dirs(path.parent(p)) ?? ()
+    sys.fs.write(p, source.text) ?? ()
+  uri_of(p)
+fn location(st: State, v: View, p: Pos, len: Int, sys: cap driver.System) -> Json:
+  obj([m("uri", s(uri_in(st, v, p.file))), m("range", range(v.i, p, len))])
+fn definition(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
+  let t = target(v.i, p) else:
+    return Json()
+  return Json() if t.def < 0
+  let d = v.i.defs[t.def]
+  if d.kind == look.MODULE:
+    let home = if d.at >= 0 then v.x.l.homes[d.at] else -1
+    return location(st, v, Pos(file: home, line: 1, col: 1), 0) if home >= 0
+  location(st, v, d.pos, look.width(d.name))
+fn type_definition(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
+  let t = target(v.i, p) else:
+    return Json()
+  let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
+  return Json() if ty < 0
+  var out = []
+  add_types(st, v, ty, &out)
+  list(out)
+fn add_types(st: State, v: View, t: Int, out: inout [Json], sys: cap driver.System):
+  let i = v.x.g.ts.all[t]
+  match i.kind:
+    types.STRUCT | types.CAP:
+      let k = v.i.heads.get(str(i.module) + " " + i.id[last_colon(i.id)..i.id.len()])
+      if k is Pos:
+        if i.decl >= 0 and t != types.NONE:
+          out.push!(location(st, v, k, 1))
+    types.LIST | types.SOA | types.ARRAY | types.UNION | types.CHAN | types.CAPS:
+      for x in i.parts:
+        add_types(st, v, x, &out)
+    _ -> ()
+fn last_colon(id: Str) -> Int:
+  var k = id.len()
+  while k > 0 and id[k - 1] != 58:
+    k -= 1
+  k
+
+# ---- outline and hints
+
+fn outline(v: View) -> Json:
+  var top = []
+  for k in 0..v.i.defs.len():
+    let d = v.i.defs[k]
+    if d.pos.file == 1 and d.parent < 0 and d.kind != look.MODULE and (d.kind == look.TEST or v.i.def_at.has(notes.key(d.pos))):
+      top.push!(symbol(v, k))
+  list(top)
+fn symbol(v: View, k: Int) -> Json:
+  let d = v.i.defs[k]
+  let lines = v.i.lines[1]
+  let end = look.last_line(lines, d.pos.line)
+  let kind = match d.kind:
+    look.FUN | look.MACRO -> 12
+    look.METHOD | look.OP -> 6
+    look.STRUCT -> 23
+    look.FIELD -> 8
+    look.CAP | look.BUNDLE -> 11
+    look.CONST -> 14
+    look.ALIAS -> 5
+    _ -> 12
+  let start = Pos(file: 1, line: d.pos.line, col: 1)
+  let last = lines[end - 1]
+  var kids = []
+  if d.kind == look.STRUCT or d.kind == look.CAP or d.kind == look.ALIAS:
+    for c in 0..v.i.defs.len():
+      let x = v.i.defs[c]
+      if x.parent == k and x.kind != look.TYPE and x.pos.file == 1:
+        kids.push!(symbol(v, c))
+  let len = if d.kind == look.TEST then 4 else look.width(d.name)
+  obj([
+    m("name", s(if d.kind == look.TEST then "test " + d.name else (if d.name == "" then "?" else d.name))),
+    m("kind", n(kind)),
+    m("range", obj([m("start", place(v.i, start)), m("end", point(end - 1, units(last, 1 << 40)))])),
+    m("selectionRange", range(v.i, d.pos, len)),
+    m("children", list(kids)),
+  ])
+
+fn hints(st: State, v: View, r: Json) -> Json:
+  let from = int_at(r, "start.line") + 1
+  let to = int_at(r, "end.line") + 1
+  var out = []
+  if st.hints_types:
+    for d in v.i.defs:
+      continue if d.pos.file != 1 or d.pos.line < from or d.pos.line > to or d.typed or d.plain
+      continue if d.kind != look.LOCAL and d.kind != look.PARAM and d.kind != look.CONST
+      continue if d.name == "self" or not v.i.def_at.has(notes.key(d.pos))
+      let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
+      continue if not has_type(v, t)
+      let whole = shown(v, t)
+      let short = if whole.len() > 40 then cut_text(whole, 37) + "..." else whole
+      out.push!(obj([m("position", place(v.i, after(d.pos, look.width(d.name)))), m("label", s(": " + short)), m("kind", n(1)), m("tooltip", s(whole))]))
+  if st.hints_given:
+    for e in v.x.g.notes.given.entries:
+      let g = e.value
+      continue if g.pos.file != 1 or g.pos.line < from or g.pos.line > to
+      let l = v.i.line(g.pos)
+      # Behind the opening bracket of the call
+      var k = look.byte_at(l, g.pos.col)
+      while k < l.len() and l[k] != 40:
+        k += 1
+      continue if k == l.len()
+      let empty = k + 1 < l.len() and l[k + 1] == 41
+      let label = given_names(v, g, false) + (if empty then "" else ";")
+      let at = Pos(file: 1, line: g.pos.line, col: look.width(l[0..k + 1]) + 1)
+      out.push!(obj([m("position", place(v.i, at)), m("label", s(label)), m("kind", n(2)), m("paddingRight", b(not empty)), m("tooltip", obj([m("kind", s("markdown")), m("value", s("This call gets " + given_names(v, g, true) + " without naming it."))]))]))
+  list(out)
+fn cut_text(t: Str, most: Int) -> Str:
+  var k = min(most, t.len())
+  while k > 0 and k < t.len() and t[k] >= 128 and t[k] < 192:
+    k -= 1
+  t[0..k]
+
+# ---- the call around a place
+
+fn signature(v: View, p: Pos) -> Json:
+  # Backwards to the bracket that is still open
+  var line = p.line
+  var l = v.i.line(p)
+  var k = look.byte_at(l, p.col)
+  var depth = 0
+  var commas = 0
+  var steps = 0
+  while true:
+    if k == 0:
+      line -= 1
+      steps += 1
+      return Json() if line < 1 or steps > 30
+      l = v.i.lines[1][line - 1]
+      k = code_end(l)
+      continue
+    k -= 1
+    match Char(l[k]):
+      ')' | ']' | '}':
+        depth += 1
+      '[' | '{':
+        return Json() if depth == 0
+        depth -= 1
+      ',':
+        if depth == 0:
+          commas += 1
+      '(':
+        break if depth == 0
+        depth -= 1
+      '"':
+        # Over the text before it
+        while k > 0 and l[k - 1] != 34:
+          k -= 1
+        k = max(k - 1, 0)
+      _ -> ()
+  if k > 0 and l[k - 1] == 33:
+    k -= 1
+  if k > 0 and l[k - 1] == 62:
+    while k > 0 and l[k] != 60:
+      k -= 1
+  return Json() if k == 0
+  let t = target(v.i, Pos(file: 1, line: line, col: look.width(l[0..k]) + 1)) else:
+    return Json()
+  var how = ""
+  var what = ""
+  if t.def >= 0:
+    let d = v.i.defs[t.def]
+    match d.kind:
+      look.FUN | look.METHOD | look.OP | look.MACRO:
+        how = head_of(v, d)
+      look.STRUCT:
+        how = d.name + "(" + fields(v, d) + ")"
+      _:
+        return Json()
+    what = comment(v.i, d.pos)
+  else:
+    let x = built_in(v, t, word(v.i, t)) else:
+      return Json()
+    how = x.how
+    what = x.what
+  var ps = params(how)
+  # A method does not name what it is called on.
+  let method = t.def >= 0 and v.i.defs[t.def].pos.file == 0 and is_helper(v.i.defs[t.def].name)
+  if ps.len() > 0 and (method or ps[0] == "self" or ps[0].starts_with("self:")):
+    ps = ps[1..ps.len()]
+  obj([m("signatures", list([obj([m("label", s(how)), m("documentation", obj([m("kind", s("markdown")), m("value", s(what))])), m("parameters", list(ps.map(x => obj([m("label", s(x))]))))])])), m("activeSignature", n(0)), m("activeParameter", n(commas))])
+fn fields(v: View, d: look.Def) -> Str:
+  return "" if d.at < 0
+  var out = []
+  for f in v.x.l.p.structs[d.at].fields:
+    out.push!(code_of(v.i.line(f.name.pos)))
+  out.join(", ")
+fn code_of(l: Str) -> Str:
+  l[0..code_end(l)].trim()
+# The parameters in the first brackets of a declaration
+fn params(how: Str) -> [Str]:
+  let start = how.find("(") else:
+    return []
+  var out = []
+  var from = start + 1
+  var depth = 0
+  for k in start + 1..how.len():
+    let c = how[k]
+    let end = c == 41 and depth == 0
+    if end or c == 44 and depth == 0:
+      let one = how[from..k].trim()
+      if one != "":
+        out.push!(one)
+      from = k + 1
+      break if end
+    else if c == 40 or c == 91 or c == 60:
+      depth += 1
+    else if c == 41 or c == 93 or c == 62 and how[k - 1] != 45:
+      depth -= 1
+  out
+
+# ---- all places with a name
+
+struct Found:
+  uri: Str
+  i: look.Index
+  spots: [look.Ref]
+# The places in one file of the program `v`. The declaration counts too if `whole`.
+fn spots(v: View, def: Int, file: Int, whole: Bool) -> [look.Ref]:
+  var out = []
+  let d = v.i.defs[def]
+  if whole and d.pos.file == file and v.i.def_at.has(notes.key(d.pos)):
+    var own = look.Ref(pos: d.pos, def: def, change: true)
+    # A field in a pattern can stand in the same place.
+    let r = v.i.ref_at.get(notes.key(d.pos))
+    if r is Int:
+      own.both = v.i.refs[r].both
+    out.push!(own)
+  for r in v.i.refs:
+    if r.pos.file == file and r.def == def and v.i.stands(r.pos, d.name):
+      out.push!(r)
+  out
+fn is_inner(d: look.Def) -> Bool:
+  d.kind == look.LOCAL or d.kind == look.PARAM or d.kind == look.GIVEN or d.kind == look.TYPE or d.kind == look.MODULE
+
+fn highlights(v: View, p: Pos) -> Json:
+  let t = target(v.i, p) else:
+    return Json()
+  return Json() if t.def < 0
+  list(spots(v, t.def, 1, true).map(r => obj([m("range", range(v.i, r.pos, t.len)), m("kind", n(if r.change then 3 else 2))])))
+
+# Everything in the workspace that means the same declaration. Each program shows its own files, so files that one program has
+# are not looked at again.
+fn everywhere(st: State, v: View, def: Int, whole: Bool, sys: cap driver.System) -> [Found]:
+  let d = v.i.defs[def]
+  if is_inner(d):
+    return [Found(uri: uri_in(st, v, d.pos.file), i: v.i, spots: spots(v, def, d.pos.file, whole))]
+  let home = v.x.l.sources[d.pos.file].path
+  var out = []
+  var seen = Map<Str, Bool>()
+  collect(st, v, def, whole, &seen, &out)
+  var all = []
+  var folders = st.folders
+  if folders.is_empty():
+    folders.push!(v.x.l.root)
+  for f in folders:
+    add_files(f, 0, &all)
+  for f in all:
+    continue if seen.has(f)
+    let text = if st.docs.has(f) then st.docs[f].text else sys.fs.read(f) ?? ""
+    continue if not text.contains(d.name)
+    let w = analyse(st, f, text, Pos())
+    for k in 0..w.x.l.sources.len():
+      if w.x.l.sources[k].path == home:
+        let e = w.i.def_at.get(notes.key(Pos(file: k, line: d.pos.line, col: d.pos.col)))
+        if e is Int:
+          collect(st, w, e, whole, &seen, &out)
+  out
+fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>, out: inout [Found], sys: cap driver.System):
+  for k in 0..v.x.l.sources.len():
+    let p = v.x.l.sources[k].path
+    continue if seen.has(p)
+    seen.set!(p, true)
+    let found = spots(v, def, k, whole)
+    if not found.is_empty():
+      out.push!(Found(uri: uri_in(st, v, k), i: v.i, spots: found))
+fn add_files(dir: Str, depth: Int, out: inout [Str], files: cap Files):
+  for name in files.list(dir) ?? []:
+    continue if name.starts_with(".") or name == "target" or name == "node_modules"
+    let p = path.join(dir, name)
+    if name.ends_with(".water"):
+      out.push!(p)
+    else if depth < 12 and not name.contains("."):
+      let i = files.info(p)
+      if i is FileInfo:
+        if i.is_dir:
+          add_files(p, depth + 1, &out)
+    return if out.len() > 5000
+
+fn references(st: State, v: View, p: Pos, whole: Bool, sys: cap driver.System) -> Json:
+  let t = target(v.i, p) else:
+    return Json()
+  return Json() if t.def < 0
+  var out = []
+  for f in everywhere(st, v, t.def, whole):
+    for r in f.spots:
+      out.push!(obj([m("uri", s(f.uri)), m("range", range(f.i, r.pos, t.len))]))
+  list(out)
+
+# What would be renamed, or why it cannot be
+fn renamed(st: State, v: View, p: Pos) -> Target | Str:
+  let t = target(v.i, p) else:
+    return "there is no name here"
+  return "nothing is known about this name" if t.def < 0
+  let d = v.i.defs[t.def]
+  let home = v.x.l.sources[d.pos.file].path
+  return "`{d.name}` belongs to the standard library" if not home.starts_with("/") or is_std(st, home)
+  return "`self` cannot have another name" if d.name == "self"
+  if d.kind == look.MODULE and not v.i.line(d.pos).contains(" as "):
+    return "this is the name of a file; `import ... as name` gives it another one here"
+  return "a macro made this name" if not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
+  t
+fn rename(st: State, v: View, p: Pos, new: Str, sys: cap driver.System) -> Json | Str:
+  let t = match renamed(st, v, p):
+    x: Target -> x
+    why: Str:
+      return why
+  return "`{new}` is not a name" if new == "" or not reader.id_start(new[0])
+  for k in 0..new.len():
+    return "`{new}` is not a name" if not reader.id_char(new[k])
+  return "`{new}` is a reserved word" if parser.is_reserved(new) or driver.is_built_in(new)
+  # With errors in the file, some of the places may be unknown.
+  for e in v.x.g.notes.errors:
+    return "fix the errors in this file first, because names near them could be missed" if e.pos.file == 1
+  let old = v.i.defs[t.def].name
+  var out = []
+  for f in everywhere(st, v, t.def, true):
+    var edits = []
+    var done = Map<Int, Bool>()
+    for r in f.spots:
+      let k = notes.key(r.pos)
+      continue if done.has(k)
+      done.set!(k, true)
+      # `User(name)` in a pattern is the field and the variable in one.
+      let is_field = r.both >= 0 and f.i.defs[r.def].kind == look.FIELD
+      let to = if r.both < 0 then new else (if is_field then new + ": " + old else old + ": " + new)
+      edits.push!(obj([m("range", range(f.i, r.pos, t.len)), m("newText", s(to))]))
+    out.push!(m(f.uri, list(edits)))
+  obj([m("changes", obj(out))])
+
+# ---- completion
+
+fn entry(label: Str, kind: Int, detail: Str, doc: Str, order: Str) -> Json:
+  var ms = [m("label", s(label)), m("kind", n(kind)), m("sortText", s(order + label))]
+  if detail != "":
+    ms.push!(m("detail", s(detail)))
+  if doc != "":
+    ms.push!(m("documentation", obj([m("kind", s("markdown")), m("value", s(doc))])))
+  obj(ms)
+
+fn completion(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
+  let text = st.docs[file].text
+  let row = int_at(p, "position.line")
+  var lines = text.split("\n")
+  return Json() if row >= lines.len()
+  let l = lines[row]
+  let end = look.byte_at(l, col_at(l, int_at(p, "position.character")))
+  var from = end
+  while from > 0 and reader.id_char(l[from - 1]):
+    from -= 1
+  let before = l[0..from]
+  return list([]) if in_comment(before)
+  return imports(root_of(file, text), before) if before.starts_with("import ")
+  # The name is not finished, and could be a reserved word so far. This makes it an ordinary one.
+  lines[row] = l[0..end] + "zz_" + l[end..l.len()]
+  let at = Pos(file: 1, line: row + 1, col: look.width(before) + 1)
+  let v = analyse(st, file, lines.join("\n"), at)
+  var out = []
+  if from > 0 and l[from - 1] == 46:
+    return list([]) if from > 1 and l[from - 2] == 46 or from > 1 and reader.is_digit(l[from - 2]) and not named_before(l, from - 1)
+    let owner = v.x.g.notes.owners.get(notes.key(at))
+    if owner is Int:
+      members(v, owner, &out)
+    else:
+      statics(v, before[0..from - 1], &out)
+    return list(out)
+  let k = v.i.scope.len()
+  var seen = Map<Str, Bool>()
+  var scope = v.i.scope
+  if not v.i.found:
+    # The line could not be read. What stands above in the same item is a good guess.
+    let first = look.first_line(v.i.lines[1], at.line)
+    for d in 0..v.i.defs.len():
+      let x = v.i.defs[d]
+      if x.pos.file == 1 and x.pos.line >= first and x.pos.line < at.line and is_inner(x) and x.kind != look.MODULE:
+        scope.push!(d)
+  for i in 0..scope.len():
+    let d = v.i.defs[scope[scope.len() - 1 - i]]
+    continue if seen.has(d.name)
+    seen.set!(d.name, true)
+    let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
+    out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
+  for d in v.i.defs:
+    continue if d.pos.file > 1 or d.parent >= 0 or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
+    continue if d.pos.file == 0 and is_helper(d.name)
+    seen.set!(d.name, true)
+    out.push!(declared(v, d, if d.pos.file == 1 then "1" else "3"))
+  # Macros of imported modules go by their plain names.
+  for d in v.i.defs:
+    if d.kind == look.MACRO and d.pos.file > 1 and not seen.has(d.name):
+      seen.set!(d.name, true)
+      out.push!(declared(v, d, "2"))
+  for w in known.KEYWORDS.split(" "):
+    out.push!(entry(w, 14, "", "", "4"))
+  for w in known.TYPES.split(" "):
+    if not seen.has(w):
+      out.push!(entry(w, 22, "", "", "3"))
+  for x in known.all():
+    if x.of == "":
+      out.push!(entry(x.name, 3, x.how, x.what, "3"))
+  list(out)
+fn in_comment(t: Str) -> Bool:
+  t.trim().starts_with("# ") or t.trim() == "#" or t.contains("  # ")
+# `x1.` and not `1.`
+fn named_before(l: Str, dot: Int) -> Bool:
+  var k = dot
+  while k > 0 and reader.id_char(l[k - 1]):
+    k -= 1
+  k < dot and reader.id_start(l[k])
+# Functions of the prelude that are methods, or not for programs
+fn is_helper(name: Str) -> Bool:
+  for x in ["native_", "list_", "str_", "union_", "chan_"]:
+    return true if name.starts_with(x)
+  name == "merge_runs" or name == "first_bit" or name == "net_conn" or name == "file_open" or name == "path_error" or name == "words" or name == "process" or name == "is_space"
+
+fn declared(v: View, d: look.Def, order: Str) -> Json:
+  let kind = match d.kind:
+    look.FUN | look.MACRO -> 3
+    look.METHOD | look.OP -> 2
+    look.STRUCT -> 22
+    look.FIELD -> 5
+    look.CAP | look.BUNDLE -> 8
+    look.CONST -> 21
+    look.MODULE -> 9
+    _ -> 7
+  entry(d.name + (if changes(v, d) then "!" else ""), kind, head(v.i, d.pos), if d.kind == look.MODULE then opening(v, d.at) else comment(v.i, d.pos), order)
+# Whether a call needs a `!`
+fn changes(v: View, d: look.Def) -> Bool:
+  return false if d.kind != look.METHOD or d.at < 0
+  let ps = v.x.l.p.funs[d.at].params
+  not ps.is_empty() and ps[0].name.s == "self" and ps[0].mode == ast.INOUT
+fn members(v: View, t: Int, out: inout [Json]):
+  let p = v.x.l.p
+  let i = v.x.g.ts.all[t]
+  match i.kind:
+    types.STRUCT:
+      return if i.decl < 0 or t == types.NONE
+      let d = p.structs[i.decl]
+      for f in d.fields:
+        add_def(v, f.name.pos, "0", &out)
+      for f in d.funs.values():
+        let x = p.funs[f]
+        # The others are called on the type.
+        if not x.params.is_empty() and x.params[0].name.s == "self":
+          add_def(v, x.name.pos, "1", &out)
+    types.CAP:
+      for f in p.caps[i.decl].funs:
+        add_def(v, f.name.pos, "0", &out)
+    types.CAPS:
+      for c in i.parts:
+        out.push!(entry(types.snake(types.short(v.x.g.ts.all[c].id)), 5, shown(v, c), "", "0"))
+    _:
+      if i.kind == types.UNION:
+        let one = i.parts[0]
+        if v.x.g.ts.kind(one) == types.STRUCT:
+          for f in v.x.g.ts.all[one].fields:
+            if v.x.g.ts.shared_field(t, f.name) >= 0:
+              out.push!(entry(f.name, 5, shown(v, f.ty), "", "0"))
+      let head = look.prefix(v.x, t)
+      if head != "":
+        for name in p.mods[0].decls.keys():
+          if name.starts_with(head):
+            let how = look.member_pos(v.x, t, name[head.len()..name.len()])
+            if how is Pos:
+              out.push!(entry(name[head.len()..name.len()], 2, method_head(v, how), comment(v.i, how), "1"))
+      let of = family(v, t)
+      if of != "":
+        for x in known.all():
+          if x.of == of:
+            out.push!(entry(x.name, 2, x.how, x.what, "1"))
+fn method_head(v: View, p: Pos) -> Str:
+  let d = v.i.def_of(p)
+  if d < 0 then "" else head_of(v, v.i.defs[d])
+fn add_def(v: View, p: Pos, order: Str, out: inout [Json]):
+  let d = v.i.def_of(p)
+  if d >= 0:
+    out.push!(declared(v, v.i.defs[d], order))
+# What a module or a type has behind its `.`
+fn statics(v: View, before: Str, out: inout [Json]):
+  var k = before.len()
+  # `Map<Int, Str>.`
+  if k > 0 and before[k - 1] == 62:
+    var depth = 0
+    while k > 0:
+      k -= 1
+      depth += Int(before[k] == 62) - Int(before[k] == 60)
+      break if depth == 0
+  let end = k
+  while k > 0 and (reader.id_char(before[k - 1]) or before[k - 1] == 46):
+    k -= 1
+  let name = before[k..end]
+  return if name == ""
+  let p = v.x.l.p
+  let me = p.mods.len() - 1
+  let m = p.mods[me].imports.get(name)
+  if m is Int:
+    for d in v.i.defs:
+      if d.pos.file == v.x.l.homes[m] and d.parent < 0 and d.kind != look.MODULE and d.kind != look.TEST and d.kind != look.MACRO:
+        out.push!(declared(v, d, "0"))
+    return
+  let named = p.find(me, name, 0)
+  let f = look.follow(p, named)
+  if f is prog.Found:
+    if f.decl.kind == prog.STRUCT:
+      for g in p.structs[f.decl.at].funs.values():
+        let x = p.funs[g]
+        if x.params.is_empty() or x.params[0].name.s != "self":
+          add_def(v, x.name.pos, "0", &out)
+  if named is prog.Found:
+    # Members of a group of errors
+    let own = name.split(".")
+    for key in p.mods[named.module].decls.keys():
+      if key.starts_with(own[own.len() - 1] + "."):
+        let q = v.i.heads.get(str(named.module) + " " + key)
+        if q is Pos:
+          add_def(v, q, "0", &out)
+  for x in known.all():
+    if x.of == name:
+      out.push!(entry(x.name, 3, x.how, x.what, "0"))
+
+fn imports(root: Str, before: Str, files: cap Files) -> Json:
+  var out = []
+  let typed = before[7..before.len()].trim()
+  if typed == "std.":
+    for name in LIBRARY.split(" "):
+      out.push!(entry(name, 9, "std." + name, "", "0"))
+    return list(out)
+  let dir = path.join(root, typed.replace(".", "/"))
+  for name in files.list(dir) ?? []:
+    if name.ends_with(".water"):
+      out.push!(entry(name[0..name.len() - 6], 9, "", "", "0"))
+    else if not name.contains("."):
+      out.push!(entry(name, 19, "", "", "1"))
+  if typed == "":
+    out.push!(entry("std", 9, "the standard library", "", "0"))
+  list(out)
+const LIBRARY = "bytes cli http io json mem path random"
+
+# ---- repairs for warnings
+
+fn actions(st: State, file: Str, p: Json) -> Json:
+  let uri = st.docs[file].uri
+  let lines = st.docs[file].text.split("\n")
+  var out = []
+  for d in at(p, "context.diagnostics").items():
+    let code = text_at(d, "code")
+    let row = int_at(d, "range.start.line")
+    continue if row >= lines.len()
+    let l = lines[row]
+    match code:
+      "W001" if text_at(d, "message").contains("never used"):
+        out.push!(action("Replace with `_`", uri, at(d, "range"), "_", d))
+      "W002":
+        out.push!(action("Remove this import", uri, obj([m("start", point(row, 0)), m("end", point(row + 1, 0))]), "", d))
+      "W003":
+        let k = l.find("var ")
+        if k is Int:
+          let u = units(l, look.width(l[0..k]) + 1)
+          out.push!(action("Change `var` to `let`", uri, obj([m("start", point(row, u)), m("end", point(row, u + 3))]), "let", d))
+      _ -> ()
+  list(out)
+fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
+  obj([m("title", s(title)), m("kind", s("quickfix")), m("isPreferred", b(true)), m("diagnostics", list([d])), m("edit", obj([m("changes", obj([m(uri, list([obj([m("range", where), m("newText", s(new))])]))]))]))])
+
+# ---- `water lint`
+
+# Prints errors and warnings of a file and gives how many there are.
+fn lint(file: Str, flags: [Str], limit: Int, io: cap Io, sys: cap driver.System) -> Int:
+  let text = sys.fs.read(file) ?? ""
+  let x = driver.look(file, root_of(file, text), flags, limit)
+  let i = look.index(x, Pos())
+  var count = 0
+  let std = file == "std/prelude.water" or file.ends_with("/std/prelude.water")
+  for e in x.g.notes.errors:
+    if e.pos.file != 0 and not std:
+      io.print(x.l.show(e))
+      count += 1
+  if i.lines.len() > 1:
+    for w in look.warnings(x, i, 1):
+      io.print(x.l.show_as("warning", reader.fail(w.code, w.pos, w.msg)))
+      count += 1
+  count

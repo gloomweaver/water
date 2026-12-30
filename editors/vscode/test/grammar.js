@@ -1,0 +1,78 @@
+// Checks which scopes the grammar gives to pieces of code, and that every Water file in the repository ends in plain code.
+const fs = require('node:fs')
+const path = require('node:path')
+const oniguruma = require('vscode-oniguruma')
+const { Registry, INITIAL, parseRawGrammar } = require('vscode-textmate')
+
+const wasm = fs.readFileSync(require.resolve('vscode-oniguruma/release/onig.wasm'))
+const file = path.join(__dirname, '../syntaxes/water.tmLanguage.json')
+// A stand-in for the HTML grammar, with the part that matters: texts in quotes
+const html = { scopeName: 'text.html.basic', patterns: [{ name: 'string.html', begin: '"', end: '"' }, { name: 'tag.html', match: '</?[a-z]+' }] }
+
+const lines = [
+  // code, then pieces of it with a scope that each must have
+  ['fn area(self, by: Int) -> Int:', { fn: 'storage.type.function', area: 'entity.name.function.water', by: 'variable.parameter', Int: 'support.type' }],
+  ['  let n = xs.len()  # how many', { let: 'storage.type', n: 'variable.other.definition', len: 'entity.name.function.call', 'how many': 'comment' }],
+  ['  xs.push!(3)', { push: 'entity.name.function.call', '!': 'keyword.operator.mutate', 3: 'constant.numeric' }],
+  ['  "a {b.c + 1} {{d}} \\n"', { 'a ': 'string', '+': 'keyword.operator', c: 'variable.other.property', '{{': 'constant.character.escape', '\\n': 'constant.character.escape' }],
+  ['  f("{g("x")}", y)', { x: 'string', y: 'variable.other.water' }],
+  ["  c == '\"' or c == '{'", { or: 'keyword.operator.word' }],
+  ['  fs.read(p, in: scratch)', { in: 'variable.parameter' }],
+  ['#import "sqlite3.h"', { '#import': 'keyword.control.directive', sqlite3: 'string' }],
+  ['error FsError:', { error: 'storage.type', FsError: 'entity.name.type' }],
+  ['  log.error("x")', { error: 'entity.name.function.call' }],
+  ['  let q = sql"select {id} from t"', { sql: 'entity.name.function.macro', id: 'variable.other.water', select: 'meta.embedded.block.sql' }],
+  ['  let p = html!:', { let: 'storage.type', html: 'entity.name.function.macro' }],
+  ['    <li class="{item.kind}">it\'s {n}</li>', { '<li': 'tag.html', kind: 'variable.other.property', '\'s': 'meta.embedded.block.html' }],
+  ['    {for x in xs:', { for: 'keyword.control' }],
+  ['      html!:', { html: 'entity.name.function.macro' }],
+  ['        <b>{x}</b>', { '<b': 'tag.html', x: 'variable.other' }],
+  ['    }', {}],
+  ['    </ul>', { '</ul': 'tag.html' }],
+  ['  let after = 1', { let: 'storage.type', after: 'variable.other.definition', '!html': 'after' }],
+  ['  w!:', { w: 'entity.name.function.macro' }],
+  ['    it\'s "raw" # text', { raw: 'string.unquoted.raw', text: 'string.unquoted.raw' }],
+  ['const MAX_SIZE = 1_000', { const: 'storage.type', '1_000': 'constant.numeric' }]
+]
+
+async function main() {
+  await oniguruma.loadWASM(wasm)
+  const registry = new Registry({
+    onigLib: Promise.resolve({ createOnigScanner: s => new oniguruma.OnigScanner(s), createOnigString: s => new oniguruma.OnigString(s) }),
+    loadGrammar: async scope => scope === 'source.water' ? parseRawGrammar(fs.readFileSync(file, 'utf8'), file) : scope === 'text.html.basic' ? html : null
+  })
+  const grammar = await registry.loadGrammar('source.water')
+  let bad = 0
+  const fail = text => { bad++; console.log(text) }
+  let stack = INITIAL
+  for (const [line, want] of lines) {
+    const r = grammar.tokenizeLine(line, stack)
+    stack = r.ruleStack
+    for (const [piece, scope] of Object.entries(want)) {
+      if (piece === '!html') {
+        if (r.tokens.some(t => t.scopes.join(' ').includes('html'))) fail(`html goes on in ${line}`)
+        continue
+      }
+      const at = /^\w+$/.test(piece) ? line.search(new RegExp(`(?<!\\w)${piece}(?!\\w)`)) : line.indexOf(piece)
+      const token = r.tokens.find(t => t.startIndex <= at && at < t.endIndex)
+      if (!token.scopes.join(' ').includes(scope)) fail(`${line}\n  \`${piece}\` should be ${scope}, but is ${token.scopes.join(' ')}`)
+    }
+  }
+  const root = path.join(__dirname, '../../..')
+  let count = 0
+  for (const dir of ['compiler', 'std', 'examples', 'tests/run', 'bench']) {
+    for (const name of fs.readdirSync(path.join(root, dir)).filter(n => n.endsWith('.water') && n !== 'files.water')) {
+      let s = INITIAL
+      count++
+      fs.readFileSync(path.join(root, dir, name), 'utf8').split('\n').forEach((line, i) => {
+        // Something at the start of a line that no block of raw text can hold means that all of them have ended.
+        const r = grammar.tokenizeLine(line, s)
+        s = r.ruleStack
+        if (/^(fn|struct|test) /.test(line) && (s.depth > 1 || r.tokens[0].scopes.length < 2)) fail(`${dir}/${name}:${i + 1}: still inside something`)
+      })
+    }
+  }
+  console.log(`grammar: ${lines.length} lines and ${count} files, ${bad} wrong`)
+  process.exitCode = bad ? 1 : 0
+}
+main()
