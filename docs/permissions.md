@@ -22,7 +22,7 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 | `Proc` | other programs, `exit` | `Proc.limit(exec: PROGRAMS)` | `ProcError` |
 | `Clock` | the time, `sleep` | `Clock.limit(monotonic_only: true)` | none |
 | `Rand` | random numbers of the system | none | none |
-| `Ffi.Unsafe` | C code inside the program | `Ffi.Unsafe.limit(lib: "sqlite")` | those of the C code |
+| `Ffi.Unsafe` | C code inside the program | none | those of the C code |
 | `Eval` | `eval`, code from outside | none | `EvalError` |
 | `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
 
@@ -67,7 +67,7 @@ When a capability with the limit H is passed to a parameter with the limit W:
 
 * passing, as above
 * a path, host, variable or program that is written as a constant in a call: `fs.read("/etc/passwd")` with `read: "config/**"` is an error
-* that private fields stay private, and that errors are handled (`?`, `else`, `match`)
+* that private fields stay private, and that no error is dropped (`E139`): `?`, `else` and `match` handle one, and `let _ = ...` says that it does not matter
 
 ### Checked when running
 

@@ -434,6 +434,7 @@ fn load(path: Str, fs: cap Fs) -> Config | NotFound | BadLine:
 | `let x = a else(err):` | `x` is the value | runs the `Block`, where `err` is the failure |
 
 * All four need a union with at least one failure and at least one value (`E100`).
+* **No error is dropped:** A statement whose value may be an error, such as `fs.write(a, b)` alone, is an error itself (`E139`). `let _ = fs.write(a, b)` says that it does not matter. Only `ch.send(val)` may stand alone (2.9), and so may a value that can be `None`.
 * **`??`** gives the value's type, and `b` must fit it. If `b` can fail as well, so can the result: `find(a) ?? find(b)` is optional, and `find(a) ?? find(b) ?? 0` is not. It binds looser than arithmetic and tighter than comparisons: `n ?? 0 > 3` is `(n ?? 0) > 3`, and `n ?? 1 + 2` is `n ?? (1 + 2)`. `[choice]`
 * **`else` of a `let`** stands in the same `Group` as the `let` or `var`. Its `Block` must not reach its end (`E127`): it ends with `return`, `break`, `continue`, or a call that never returns. The variable does not exist in it. The type can be left out; if it is written, it is the type of the variable, without the failures.
 * **`else(err)`:** `err` exists only in the `Block`. Its type is the union of all failures, or the single one there is. If that is only `None`, naming it is an error (`E127`).

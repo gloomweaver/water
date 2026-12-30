@@ -219,7 +219,7 @@ fn c_length(ffi: cap Ffi.Unsafe) -> Int:
 fn clamp(x: Int, low: Int, high: Int) -> Int:
   max(low, min(x, high))
 
-test "stays in the range"(x: Int):
+test "stays in the range" (x: Int):
   let y = clamp(x, 0, 100)
   assert y >= 0 and y <= 100
 ```

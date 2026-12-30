@@ -118,7 +118,7 @@ bundles and auto-threading, tasks with
 
 ## Rules the syntax specification does not cover
 
-- `?` treats the first member of a union as success and returns the others: `Config | FsError`.
+- `?` returns the members of a union that are errors, and `None`, wherever they stand, and goes on with the others.
 - `?` copies an error out of any arena it leaves. Everything else in an arena must stay there.
 - `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
 - A function value cannot use a capability from the scope around it, because its type would hide that. Only a function
@@ -149,7 +149,7 @@ bundles and auto-threading, tasks with
   Smaller integers then keep the lowest bits, as they do for other integers.
 - Storing a variable copies its value, unless the variable is never used again.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
-  the first type of the union is the value. `other` is computed in any case.
+  errors and `None` are failures, wherever they stand. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error. `f(&x, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.
 - `cap Stdio` has `print`, `eprint` and `read_line`, and `write` and `read` for exact bytes. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,

@@ -8,6 +8,11 @@ fixes things.
 Water has a license now: MIT for the compiler and the tools, and MIT-0 for the runtime and the library, so programs built with Water need
 no notice. A program that uses `eval` also contains the packages in `licenses.txt`.
 
+**Can stop existing programs from compiling:**
+
+* Dropping an error is a compile error (`E139`). `fs.write(path, text)` on a line of its own used to hide that the file could not be written. Add
+  `?`, an `else`, or `let _ = ` in front if it does not matter. `send` can still stand alone: when a channel is closed, nobody waits for the value.
+
 **New:**
 
 * `fs.map(path, in: arena)` makes a file a part of the memory until the arena ends, which is quicker than `read` for large files.

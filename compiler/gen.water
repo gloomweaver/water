@@ -619,6 +619,8 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
 fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V | Error:
   var v = stmt(&g, p, b, i, want)?
   let dead = g.fs[g.top].dead
+  if not dead:
+    drops(g, v, want, b[i].pos)?
   if dead:
     v = never()
   else if i + 1 == b.len():
@@ -630,6 +632,13 @@ fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V 
   if dead or not declares(b[i]):
     v = g.close!(from, v)
   v
+# An error may not disappear without a word. Only `send` may be called alone: when the channel is closed, nobody waits for the value.
+fn drops(g: Gen, v: V, w: Int, pos: Pos) -> () | Error:
+  return if w != DROP
+  let ms = g.ts.members(v.t)
+  if ms.any(m => not g.ts.fails(m)) and ms.any(m => m != NONE and g.ts.fails(m) and g.ts.all[m].id != "::ClosedErr"):
+    return fail("E139", pos, "this drops the error in `" + g.ts.show(v.t) + "`: pass it on with `?`, handle it with `match` or `else(e):`, or write `let _ = ...` if it does not matter")
+  ()
 # In an editor, a variable whose declaration has an error is there all the same. Its type says that using it is no other error.
 fn missed(g: inout Gen, s: Stmt):
   let n = match s.kind:
@@ -1570,6 +1579,7 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
       _ -> expr(&g, p, i.other[0], w)?
+    drops(g, b, w, i.other[0].pos)?
   emit.cut(&g.fs[g.top].locals, mark)
   debug.close(&g)
   end_branch(&g, &x, b, w, "")
@@ -2381,6 +2391,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     else:
       g.fs[g.top].mix = if chooses(a.body) then mix else -1
       let y = expr(&g, p, a.body, w)?
+      drops(g, y, w, a.body.pos)?
       r = g.as_want!(p, y, w, a.body.pos)?
     emit.cut(&g.fs[g.top].locals, mark)
     stays(g, r, first, a.body.pos)?
