@@ -1,0 +1,716 @@
+# What an editor asks about a program: which name means what, where it is declared, and what is worth a warning.
+#
+# `index` walks through the parsed modules once. Names in scope are found the way the checker finds them. What a member belongs
+# to is a matter of types, so that comes from the checker's notes.
+import reader
+import ast
+import prog
+import types
+import notes
+import driver
+import walk
+
+type Pos = reader.Pos
+type Expr = ast.Expr
+type Name = ast.Name
+type Look = driver.Look
+
+const FUN = 0
+const METHOD = 1
+const STRUCT = 2
+const FIELD = 3
+const CAP = 4
+const OP = 5
+const BUNDLE = 6
+const ALIAS = 7
+const CONST = 8
+const MACRO = 9
+const LOCAL = 10
+const PARAM = 11
+const TYPE = 12  # a type parameter
+const MODULE = 13
+const TEST = 14
+const GIVEN = 15  # a capability from `with`
+
+struct Def:
+  name: Str
+  kind: Int
+  pos: Pos
+  at: Int = -1  # the place in the table of `Prog` for this kind, or the module that an import stands for
+  parent: Int = -1
+  changes: Bool = false  # declared with `var`
+  typed: Bool = false  # the type is written down
+  plain: Bool = false  # the value shows its type
+  reads: Int = 0
+  writes: Int = 0
+
+# `both` marks a field in a pattern that also names a variable: the other declaration, or -1.
+struct Ref:
+  pos: Pos
+  def: Int
+  change: Bool = false
+  both: Int = -1
+
+struct Warning:
+  code: Str
+  pos: Pos
+  len: Int
+  msg: Str
+  faded: Bool  # nothing would be lost without it
+
+struct Bound:
+  name: Str
+  mark: Int
+  def: Int
+
+struct Index:
+  defs: [Def] = []
+  refs: [Ref] = []
+  def_at: Map<Int, Int> = Map<Int, Int>()
+  ref_at: Map<Int, Int> = Map<Int, Int>()
+  heads: Map<Str, Pos> = Map<Str, Pos>()  # of structs, capabilities and bundles
+  lines: [[Str]] = []  # of each file
+  # The place that is asked about, and what was in scope there
+  want: Pos = Pos()
+  found: Bool = false
+  scope: [Int] = []
+  # While walking
+  bound: [Bound] = []
+  module: Int = 0
+  parent: Int = -1
+
+  fn line(self, pos: Pos) -> Str:
+    return "" if pos.file >= self.lines.len()
+    self.lines[pos.file].get(pos.line - 1) ?? ""
+  # Whether the text really has this name there. What a macro made can carry other places.
+  fn stands(self, pos: Pos, name: Str) -> Bool:
+    let s = self.line(pos)
+    let i = byte_at(s, pos.col)
+    name != "" and i + name.len() <= s.len() and s[i..i + name.len()] == name
+
+  fn add(self: inout Self, d: Def, mark: Int) -> Int:
+    let k = notes.key(d.pos)
+    return self.def_at[k] if self.def_at.has(k)
+    let n = self.defs.len()
+    self.defs.push!(d)
+    if mark == 0 and self.stands(d.pos, d.name):
+      self.def_at.set!(k, n)
+    n
+  fn refer(self: inout Self, pos: Pos, name: Str, mark: Int, def: Int, change: Bool):
+    return if def < 0
+    if change:
+      self.defs[def].writes += 1
+    else:
+      self.defs[def].reads += 1
+    return if mark != 0 or not self.stands(pos, name)
+    let k = notes.key(pos)
+    if self.ref_at.has(k):
+      if change:
+        self.refs[self.ref_at[k]].change = true
+      return
+    self.ref_at.set!(k, self.refs.len())
+    self.refs.push!(Ref(pos: pos, def: def, change: change))
+
+  fn bind(self: inout Self, n: Name, d: Def):
+    return if n.s == "" or n.s == "_"
+    var x = d
+    x.name = n.s
+    x.pos = n.pos
+    x.parent = self.parent
+    let i = self.add!(x, n.mark)
+    self.bound.push!(Bound(name: n.s, mark: n.mark, def: i))
+  fn local(self, n: Name) -> Int:
+    var i = self.bound.len() - 1
+    while i >= 0:
+      return self.bound[i].def if self.bound[i].name == n.s and self.bound[i].mark == n.mark
+      i -= 1
+    -1
+  fn leave(self: inout Self, n: Int):
+    while self.bound.len() > n:
+      self.bound.pop!()
+  fn ask(self: inout Self, pos: Pos):
+    if pos == self.want and not self.found:
+      self.found = true
+      self.scope = self.bound.map(b => b.def)
+
+  # ---- what a name means
+
+  fn def_of(self, pos: Pos?) -> Int:
+    match pos:
+      p: Pos -> self.def_at.get(notes.key(p)) ?? -1
+      None -> -1
+  fn global(self, p: prog.Prog, name: Str, mark: Int) -> Int:
+    let f = p.find(self.module, name, mark)
+    return self.def_of(self.place(p, f)) if f is prog.Found
+    -1
+  fn place(self, p: prog.Prog, f: prog.Found) -> Pos?:
+    match f.decl.kind:
+      prog.FUN -> p.funs[f.decl.at].name.pos
+      prog.ALIAS -> p.aliases[f.decl.at].name.pos
+      prog.CONST -> p.consts[f.decl.at].name.pos
+      _ -> self.heads.get(str(f.module) + " " + f.name)
+
+  fn name(self: inout Self, p: prog.Prog, n: Name, change: Bool):
+    self.ask!(n.pos)
+    let l = self.local(n)
+    if l >= 0:
+      self.refer!(n.pos, n.s, n.mark, l, change)
+      return
+    let m = self.global(p, n.s, n.mark)
+    if m >= 0:
+      self.refer!(n.pos, n.s, n.mark, m, change)
+      return
+    self.import_used!(p, n.s, n.mark, n.pos)
+  fn import_used(self: inout Self, p: prog.Prog, alias: Str, mark: Int, pos: Pos):
+    let i = self.import_of(p, alias, mark)
+    self.refer!(pos, alias, mark, i, false)
+  fn import_of(self, p: prog.Prog, alias: Str, mark: Int) -> Int:
+    let home = p.home(self.module, mark)
+    self.def_of(self.heads.get("import " + str(home) + " " + alias))
+
+  # `name` may have an alias in front.
+  fn path(self: inout Self, p: prog.Prog, name: Str, mark: Int, pos: Pos):
+    self.ask!(pos)
+    match name.find("."):
+      i: Int:
+        self.import_used!(p, name[0..i], mark, pos)
+        var at = pos
+        at.col += i + 1
+        self.refer!(at, name[i + 1..name.len()], mark, self.global(p, name, mark), false)
+      None:
+        let l = self.local(Name(s: name, mark: mark))
+        self.refer!(pos, name, mark, if l >= 0 then l else self.global(p, name, mark), false)
+
+  fn ty(self: inout Self, x: Look, t: ast.Ty):
+    match t.kind:
+      q: ast.Path -> self.path_with!(x, q)
+      c: ast.CapOf -> self.path_with!(x, c.path)
+      s: ast.Slice -> self.ty!(x, s.of[0])
+      f: ast.FnType:
+        for y in f.params:
+          self.ty!(x, y.ty)
+        self.ty!(x, f.ret[0])
+      u: ast.Union:
+        for y in u.members:
+          self.ty!(x, y)
+      _ -> ()
+  fn path_with(self: inout Self, x: Look, q: ast.Path):
+    self.path!(x.l.p, q.name, q.mark, q.pos)
+    for y in q.args:
+      self.ty!(x, y)
+  fn ty_if(self: inout Self, x: Look, t: ast.Ty?):
+    if t is ast.Ty:
+      self.ty!(x, t)
+
+  # The declaration that a type or a function names, if `e` is no value: `User`, `json.Reader`, `Map<Int, Str>`
+  fn static(self, p: prog.Prog, e: Expr) -> prog.Found?:
+    match e.kind:
+      n: Name:
+        return None if self.local(n) >= 0
+        follow(p, p.find(self.module, n.s, n.mark))
+      i: ast.Inst -> self.static(p, i.of[0])
+      m: ast.Member:
+        let n = m.of[0].kind
+        if n is Name:
+          return None if self.local(n) >= 0
+          return follow(p, p.find(self.module, n.s + "." + m.name, n.mark))
+        None
+      _ -> None
+  # Where the member `m` is declared
+  fn member(self, x: Look, m: ast.Member) -> Int:
+    let owner = x.g.notes.owners.get(notes.key(m.at))
+    if owner is Int:
+      let i = self.def_of(member_pos(x, owner, m.name))
+      return i if i >= 0
+    let f = self.static(x.l.p, m.of[0])
+    if f is prog.Found:
+      return self.def_of(part_pos(x.l.p, f.decl, m.name))
+    let n = m.of[0].kind
+    if n is Name:
+      return self.global(x.l.p, n.s + "." + m.name, n.mark) if self.local(n) < 0
+    -1
+  # Where the parameter or field `label` of what is called is declared
+  fn labelled(self, x: Look, called: Expr, label: Str) -> Int:
+    let p = x.l.p
+    var d = prog.Decl(kind: -1, at: -1)
+    let f = self.static(p, called)
+    if f is prog.Found:
+      d = f.decl
+    else:
+      let m = called.kind
+      if m is ast.Member:
+        let i = self.member(x, m)
+        if i >= 0:
+          return self.def_of(op_param(p, self.defs[i], label)) if self.defs[i].kind == OP
+          return -1 if self.defs[i].kind != METHOD and self.defs[i].kind != FUN
+          d = prog.Decl(kind: prog.FUN, at: self.defs[i].at)
+    match d.kind:
+      prog.STRUCT -> self.def_of(part_pos(p, d, label))
+      prog.FUN -> self.def_of(param_pos(p.funs[d.at], label))
+      _ -> -1
+
+  # ---- walking
+
+  fn exprs(self: inout Self, x: Look, es: [Expr]):
+    for e in es:
+      self.expr!(x, e)
+  fn changed(self: inout Self, x: Look, n: Name?):
+    if n is Name:
+      self.name!(x.l.p, n, true)
+
+  fn expr(self: inout Self, x: Look, e: Expr):
+    match e.kind:
+      n: Name -> self.name!(x.l.p, n, false)
+      l: ast.ListOf -> self.exprs!(x, l.items)
+      j: ast.Joined -> self.exprs!(x, j.parts)
+      b: ast.Bin -> self.exprs!(x, b.sides)
+      i: ast.Index -> self.exprs!(x, i.sides)
+      u: ast.Un:
+        if u.op == "&":
+          self.changed!(x, walk.root(u.of[0]))
+        self.expr!(x, u.of[0])
+      m: ast.Member:
+        self.refer!(m.at, m.name, walk.head_mark(e), self.member(x, m), false)
+        self.expr!(x, m.of[0])
+      i: ast.Inst:
+        self.expr!(x, i.of[0])
+        for t in i.types:
+          self.ty!(x, t)
+      t: ast.Try -> self.expr!(x, t.of[0])
+      t: ast.TypeTest:
+        self.expr!(x, t.of[0])
+        self.ty!(x, t.ty[0])
+      c: ast.Comptime -> self.expr!(x, c.of[0])
+      c: ast.Call:
+        if c.changes:
+          self.changed!(x, walk.changed(e))
+        for a in c.args:
+          if a.label != "":
+            self.refer!(a.at, a.label, 0, self.labelled(x, c.of[0], a.label), false)
+        self.expr!(x, c.of[0])
+        for a in c.args:
+          self.expr!(x, a.value)
+      i: ast.If:
+        self.expr!(x, i.cond[0])
+        self.block!(x, i.body)
+        self.exprs!(x, i.other)
+      m: ast.Match:
+        self.expr!(x, m.of[0])
+        for a in m.arms:
+          let k = self.bound.len()
+          self.pattern!(x, a.pat)
+          let g = a.guard
+          if g is Expr:
+            self.expr!(x, g)
+          self.expr!(x, a.body)
+          self.leave!(k)
+      l: ast.Lambda -> self.fun!(x, l.fun[0], l.short)
+      q: ast.Quote:
+        for h in q.holes:
+          self.expr!(x, h.value)
+        self.quoted!(x.l.p, q.tree[0])
+      d: ast.Do -> self.block!(x, d.body)
+      _ -> ()
+  # Names of the module in code that a macro returns
+  fn quoted(self: inout Self, p: prog.Prog, n: reader.Node):
+    if n.kind == reader.ID:
+      self.refer!(n.pos, n.text, 0, self.global(p, n.text, 0), false)
+      self.import_used!(p, n.text, 0, n.pos)
+    for k in n.kids:
+      self.quoted!(p, k)
+
+  fn pattern(self: inout Self, x: Look, q: ast.Pat):
+    match q.kind:
+      l: ast.Lits -> self.exprs!(x, l.items)
+      b: ast.Bind:
+        self.ty_if!(x, b.ty)
+        self.bind!(b.name, Def(name: "", kind: LOCAL, pos: b.name.pos, typed: b.ty.has_value()))
+      i: ast.Is -> self.ty!(x, i.ty)
+      a: ast.Apart:
+        self.ty!(x, a.ty)
+        self.bind!(a.name, Def(name: "", kind: LOCAL, pos: a.name.pos, typed: true))
+        for f in a.fields:
+          let owner = x.g.notes.owners.get(notes.key(f.name.pos))
+          let field = if owner is Int then self.def_of(member_pos(x, owner, f.name.s)) else -1
+          self.refer!(f.name.pos, f.name.s, f.name.mark, field, false)
+          if f.pat.is_empty():
+            self.bind!(f.name, Def(name: "", kind: LOCAL, pos: f.name.pos))
+            let r = self.ref_at.get(notes.key(f.name.pos))
+            if r is Int:
+              self.refs[r].both = self.local(f.name)
+          else:
+            self.pattern!(x, f.pat[0])
+      _ -> ()
+
+  fn fun(self: inout Self, x: Look, f: ast.Fun, short: Bool):
+    let k = self.bound.len()
+    for n in f.generics:
+      self.bind!(n, Def(name: "", kind: TYPE, pos: n.pos))
+    for y in f.params:
+      self.ty_if!(x, y.ty)
+      self.bind!(y.name, Def(name: "", kind: PARAM, pos: y.name.pos, typed: not short))
+    self.ty!(x, f.ret)
+    self.block!(x, f.body)
+    self.leave!(k)
+  fn block(self: inout Self, x: Look, b: [ast.Stmt]):
+    let k = self.bound.len()
+    for s in b:
+      self.stmt!(x, s)
+    self.leave!(k)
+  fn stmt(self: inout Self, x: Look, s: ast.Stmt):
+    match s.kind:
+      l: ast.Let:
+        self.ty_if!(x, l.ty)
+        self.expr!(x, l.value)
+        for e in l.other:
+          let k = self.bound.len()
+          let n = e.name
+          if n is Name:
+            self.bind!(n, Def(name: "", kind: LOCAL, pos: n.pos))
+          self.block!(x, e.body)
+          self.leave!(k)
+        self.bind!(l.name, Def(name: "", kind: LOCAL, pos: l.name.pos, changes: l.changes, typed: l.ty.has_value(), plain: self.is_plain(x.l.p, l.value)))
+      a: ast.Assign:
+        let n = walk.root(a.target)
+        self.changed!(x, n)
+        # The variable alone is only written. In `x.f = 1` and `x += 1` too, nobody reads what it holds.
+        self.target!(x, a.target)
+        self.expr!(x, a.value)
+      r: ast.Return:
+        let e = r.value
+        if e is Expr:
+          self.expr!(x, e)
+      w: ast.While:
+        self.expr!(x, w.cond)
+        self.block!(x, w.body)
+      f: ast.For:
+        self.expr!(x, f.items)
+        let k = self.bound.len()
+        self.bind!(f.name, Def(name: "", kind: LOCAL, pos: f.name.pos))
+        self.block!(x, f.body)
+        self.leave!(k)
+      a: ast.Arena:
+        let k = self.bound.len()
+        self.bind!(a.name, Def(name: "", kind: LOCAL, pos: a.name.pos, typed: true))
+        self.block!(x, a.body)
+        self.leave!(k)
+      w: ast.WithValue:
+        self.path_with!(x, w.of)
+        self.expr!(x, w.value)
+        self.bind!(w.name, Def(name: "", kind: GIVEN, pos: w.name.pos, typed: true))
+      w: ast.With:
+        self.path_with!(x, w.of)
+        let c = follow(x.l.p, x.l.p.find(self.module, w.of.name, w.of.mark))
+        for f in w.funs:
+          if c is prog.Found:
+            self.refer!(f.name.pos, f.name.s, f.name.mark, self.def_of(part_pos(x.l.p, c.decl, f.name.s)), false)
+          self.fun!(x, f, false)
+        self.bind!(w.name, Def(name: "", kind: GIVEN, pos: w.name.pos, typed: true))
+      e: Expr -> self.expr!(x, e)
+      _ -> ()
+  fn target(self: inout Self, x: Look, e: Expr):
+    match e.kind:
+      Name -> ()
+      m: ast.Member:
+        self.refer!(m.at, m.name, walk.head_mark(e), self.member(x, m), true)
+        self.target!(x, m.of[0])
+      i: ast.Index:
+        self.target!(x, i.sides[0])
+        self.expr!(x, i.sides[1])
+      _ -> self.expr!(x, e)
+  # `3`, `"a"`, `true`, `User(...)`
+  fn is_plain(self, p: prog.Prog, e: Expr) -> Bool:
+    match e.kind:
+      ast.Num | ast.Text | ast.Joined | ast.Chr | Bool -> true
+      c: ast.Call:
+        let f = self.static(p, c.of[0])
+        f is prog.Found and f.decl.kind == prog.STRUCT
+      _ -> false
+
+  # ---- items
+
+  # All declarations of a module come first, because code can use what stands below it.
+  fn declare(self: inout Self, x: Look, m: Int):
+    let p = x.l.p
+    for it in x.l.items[m]:
+      match it.kind:
+        i: ast.Import:
+          var n = Name(s: "", pos: i.pos)
+          let a = i.alias
+          let s = self.line(i.pos)
+          if a is Name:
+            n = a
+          else:
+            let last = i.path.split(".")
+            n.s = last[last.len() - 1]
+            let at = s.find(i.path)
+            if at is Int:
+              n.pos.col = width(s[0..at + i.path.len() - n.s.len()]) + 1
+          var alias = n.s
+          if i.c:
+            alias = driver.path_stem(i.path.replace("\"", ""))
+            if a is Name:
+              alias = a.s
+            n.s = if a is Name then a.s else i.path
+          self.heads.set!("import {m} {alias}", n.pos)
+          self.add!(Def(name: n.s, kind: MODULE, pos: n.pos, at: p.mods[m].imports.get(alias) ?? -1), n.mark)
+        f: ast.Fun -> self.add!(Def(name: f.name.s, kind: FUN, pos: f.name.pos, at: fun_at(p, m, f.name)), f.name.mark)
+        f: ast.MacroDecl -> self.add!(Def(name: f.name.s, kind: MACRO, pos: f.name.pos), f.name.mark)
+        a: ast.Alias -> self.add!(Def(name: a.name.s, kind: ALIAS, pos: a.name.pos), a.name.mark)
+        c: ast.Const -> self.add!(Def(name: c.name.s, kind: CONST, pos: c.name.pos, typed: c.ty.has_value()), c.name.mark)
+        b: ast.Bundle -> self.head!(p, m, b.name, BUNDLE)
+        c: ast.CapDecl:
+          let own = self.head!(p, m, c.name, CAP)
+          for f in c.funs:
+            self.add!(Def(name: f.name.s, kind: OP, pos: f.name.pos, at: self.defs[own].at, parent: own), f.name.mark)
+        s: ast.StructDecl:
+          let own = self.head!(p, m, s.name, STRUCT)
+          let at = self.defs[own].at
+          for y in s.members:
+            match y:
+              f: ast.Field -> self.add!(Def(name: f.name.s, kind: FIELD, pos: f.name.pos, parent: own, typed: true), f.name.mark)
+              f: ast.Fun:
+                let k = if at < 0 then -1 else p.structs[at].funs.get(f.name.s) ?? -1
+                self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k, parent: own), f.name.mark)
+              _ -> ()
+        t: ast.Test -> self.add!(Def(name: t.name, kind: TEST, pos: t.pos), 0)
+        _ -> ()
+  fn head(self: inout Self, p: prog.Prog, m: Int, n: Name, kind: Int) -> Int:
+    let key = prog.marked(n.s, n.mark)
+    self.heads.set!(str(m) + " " + key, n.pos)
+    let d = p.mods[m].decls.get(key)
+    self.add!(Def(name: n.s, kind: kind, pos: n.pos, at: if d is prog.Decl then d.at else -1), n.mark)
+
+  fn walk_items(self: inout Self, x: Look, m: Int):
+    self.module = m
+    for it in x.l.items[m]:
+      self.bound = []
+      self.parent = -1
+      match it.kind:
+        f: ast.Fun:
+          self.parent = self.def_of(f.name.pos)
+          self.fun!(x, f, false)
+        f: ast.MacroDecl:
+          self.parent = self.def_of(f.name.pos)
+          for n in f.params:
+            self.bind!(n, Def(name: "", kind: PARAM, pos: n.pos, typed: true))
+          self.block!(x, f.body)
+        a: ast.Alias:
+          self.generics!(a.generics)
+          self.ty!(x, a.ty)
+        c: ast.Const:
+          self.ty_if!(x, c.ty)
+          self.expr!(x, c.value)
+        b: ast.Bundle:
+          for n in b.members:
+            self.path!(x.l.p, n.s, n.mark, n.pos)
+        c: ast.CapDecl:
+          self.generics!(c.generics)
+          for f in c.funs:
+            self.parent = self.def_of(f.name.pos)
+            self.fun!(x, f, false)
+        s: ast.StructDecl:
+          self.generics!(s.generics)
+          for y in s.members:
+            match y:
+              f: ast.Field:
+                self.ty!(x, f.ty)
+                let e = f.default
+                if e is Expr:
+                  self.expr!(x, e)
+              f: ast.Fun:
+                self.parent = self.def_of(f.name.pos)
+                self.fun!(x, f, false)
+              _ -> ()
+        t: ast.Test:
+          self.fun!(x, ast.Fun(name: Name(s: t.name, pos: t.pos), params: t.params, body: t.body), false)
+        _ -> ()
+  fn generics(self: inout Self, ns: [Name]):
+    for n in ns:
+      self.bind!(n, Def(name: "", kind: TYPE, pos: n.pos))
+
+fn fun_at(p: prog.Prog, m: Int, n: Name) -> Int:
+  let d = p.mods[m].decls.get(prog.marked(n.s, n.mark))
+  return d.at if d is prog.Decl
+  -1
+
+# An alias stands for what it names.
+fn follow(p: prog.Prog, f: prog.Found?) -> prog.Found?:
+  var x = f
+  for _ in 0..8:
+    let y = x else:
+      return None
+    return y if y.decl.kind != prog.ALIAS
+    let t = p.aliases[y.decl.at].ty.kind
+    x = None
+    if t is ast.Path:
+      x = p.find(y.module, t.name, t.mark)
+  None
+
+fn named(ns: [Name], s: Str) -> Pos?:
+  for n in ns:
+    return n.pos if n.s == s
+  None
+fn param_pos(f: ast.Fun, s: Str) -> Pos?:
+  named(f.params.map(x => x.name), s)
+fn op_param(p: prog.Prog, d: Def, s: Str) -> Pos?:
+  return None if d.at < 0
+  for f in p.caps[d.at].funs:
+    return param_pos(f, s) if f.name.s == d.name
+  None
+fn part_pos(p: prog.Prog, d: prog.Decl, s: Str) -> Pos?:
+  match d.kind:
+    prog.STRUCT:
+      let x = p.structs[d.at]
+      let f = x.funs.get(s)
+      return p.funs[f].name.pos if f is Int
+      named(x.fields.map(y => y.name), s)
+    prog.CAP -> named(p.caps[d.at].funs.map(y => y.name), s)
+    _ -> None
+# How the functions of the prelude begin that are called as methods of a type
+fn prefix(x: Look, t: Int) -> Str:
+  match x.g.ts.kind(t):
+    types.LIST -> "list_"
+    types.UNION -> "union_"
+    types.CHAN -> "chan_"
+    _ -> if t == types.STR then "str_" else ""
+fn member_pos(x: Look, t: Int, s: Str) -> Pos?:
+  let i = x.g.ts.all[t]
+  match i.kind:
+    types.STRUCT:
+      return None if i.decl < 0 or t == types.NONE
+      part_pos(x.l.p, prog.Decl(kind: prog.STRUCT, at: i.decl), s)
+    types.CAP -> part_pos(x.l.p, prog.Decl(kind: prog.CAP, at: i.decl), s)
+    types.CAPS:
+      for y in i.parts:
+        let found = member_pos(x, y, s)
+        return found if found is Pos
+      None
+    _:
+      let head = prefix(x, t)
+      return None if head == ""
+      let d = x.l.p.mods[0].decls.get(head + s)
+      return x.l.p.funs[d.at].name.pos if d is prog.Decl
+      None
+
+# ---- text
+
+fn width(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    n += Int(s[i] < 128 or s[i] >= 192)
+  n
+# Columns count characters from 1.
+fn byte_at(s: Str, col: Int) -> Int:
+  var n = 1
+  var i = 0
+  while i < s.len():
+    if s[i] < 128 or s[i] >= 192:
+      return i if n == col
+      n += 1
+    i += 1
+  i
+fn indent(s: Str) -> Int:
+  var i = 0
+  while i < s.len() and s[i] == 32:
+    i += 1
+  i
+# The last line of what begins at `line`: everything below it that is indented deeper. Lines count from 1.
+fn last_line(lines: [Str], line: Int) -> Int:
+  return line if line < 1 or line > lines.len()
+  let own = indent(lines[line - 1])
+  var end = line
+  var i = line + 1
+  while i <= lines.len():
+    let s = lines[i - 1]
+    if s.trim() != "":
+      # A closing bracket belongs to what it closes.
+      break if indent(s) < own or indent(s) == own and not reader.closes(s[own])
+      end = i
+    i += 1
+  end
+
+# ---- the whole
+
+fn index(x: Look, want: Pos) -> Index:
+  var out = Index(want: want)
+  for s in x.l.sources:
+    out.lines.push!(s.text.split("\n"))
+  let n = min(x.l.items.len(), x.l.p.mods.len())
+  for m in 0..n:
+    out.declare!(x, m)
+  for m in 0..n:
+    out.walk_items!(x, m)
+  for c in x.l.host.log:
+    let d = out.def_of(c.m.pos)
+    out.refer!(c.call, c.name, 0, d, false)
+    # The import is what makes the macro available.
+    for m in 0..n:
+      if x.l.homes[m] == c.call.file:
+        for e in x.l.p.mods[m].imports.entries:
+          if e.value == c.m.module:
+            let i = out.def_of(out.heads.get("import {m} {e.key}"))
+            if i >= 0:
+              out.defs[i].reads += 1
+  out
+
+# ---- warnings
+
+fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
+  var out = []
+  let lines = i.lines[file]
+  var wrong = []
+  for e in x.g.notes.errors:
+    if e.pos.file == file:
+      wrong.push!(e.pos.line)
+  var calls = []
+  for c in x.l.host.log:
+    if c.call.file == file:
+      calls.push!(c.call.line)
+  for d in i.defs:
+    continue if d.pos.file != file or not i.def_at.has(notes.key(d.pos)) or d.name.starts_with("_")
+    if d.kind == MODULE:
+      # A file with errors may not have come to the use.
+      if d.reads == 0 and wrong.is_empty():
+        out.push!(Warning(code: "W002", pos: d.pos, len: width(d.name), msg: "`{d.name}` is imported and never used", faded: true))
+      continue
+    continue if d.kind != LOCAL or d.typed and not d.changes and is_arena(lines, d)
+    let from = first_line(lines, d.pos.line)
+    let to = last_line(lines, from)
+    continue if reader.any(wrong, l => l >= from and l <= to)
+    if d.reads == 0:
+      # Code that a macro took apart can mention it as well.
+      continue if elsewhere(i, d, to)
+      if d.writes > 0:
+        out.push!(Warning(code: "W001", pos: d.pos, len: width(d.name), msg: "`{d.name}` gets values and is never read", faded: true))
+      else:
+        out.push!(Warning(code: "W001", pos: d.pos, len: width(d.name), msg: "`{d.name}` is never used; `_` says that this is meant", faded: true))
+    else if d.changes and d.writes == 0 and not reader.any(calls, l => l >= from and l <= to):
+      out.push!(Warning(code: "W003", pos: d.pos, len: width(d.name), msg: "`{d.name}` never changes, so it can be a `let`", faded: false))
+  for q in x.g.notes.never:
+    let s = i.line(q)
+    if q.file == file and not s.trim().is_empty() and not reader.any(calls, l => l == q.line):
+      out.push!(Warning(code: "W004", pos: q, len: max(width(s) - q.col + 1, 1), msg: "this never runs", faded: true))
+  out.sort_by((a, b) => a.pos.line < b.pos.line or a.pos.line == b.pos.line and a.pos.col < b.pos.col)
+fn is_arena(lines: [Str], d: Def) -> Bool:
+  lines[d.pos.line - 1].trim().starts_with("arena ")
+# Where the item around a line begins
+fn first_line(lines: [Str], line: Int) -> Int:
+  var n = line
+  while n > 1 and (lines[n - 1].trim() == "" or indent(lines[n - 1]) > 0 or reader.closes(lines[n - 1][0])):
+    n -= 1
+  n
+# Whether the name stands somewhere below its declaration where nobody knows what it means
+fn elsewhere(i: Index, d: Def, to: Int) -> Bool:
+  for l in d.pos.line..to + 1:
+    let s = i.lines[d.pos.file][l - 1]
+    var k = 0
+    while k + d.name.len() <= s.len():
+      if s[k] == d.name[0] and s[k..k + d.name.len()] == d.name:
+        let end = k + d.name.len()
+        let alone = (k == 0 or not reader.id_char(s[k - 1])) and (end == s.len() or not reader.id_char(s[end]))
+        let key = notes.key(Pos(file: d.pos.file, line: l, col: width(s[0..k]) + 1))
+        let comment = s[0..k].find("# ")
+        return true if alone and comment is None and not i.def_at.has(key) and not i.ref_at.has(key)
+      k += 1
+  false

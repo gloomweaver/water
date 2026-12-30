@@ -29,6 +29,8 @@ cap Expansion:
   fn note(mark: Int, call: Pos, name: Str, m: Macro)
   # Runs a macro that has no template.
   fn compute(call: Node, m: Macro, args: [Node], mark: Int, depth: Int) -> Node | Error
+  # Whether to leave out `part`, which has this error, and go on. The compiler never does, but an editor does.
+  fn skip(e: Error, part: Node) -> Bool
 
 # Without `expands`, macro calls stay in the tree.
 fn parse(top: Node, macros: sink Map<Str, Macro>, expands: Bool, out: cap Expansion) -> [Item] | Error:
@@ -63,6 +65,8 @@ fn parse_plain(top: Node) -> [Item] | Error:
       ()
     fn compute(call: Node, m: Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
       call
+    fn skip(e: Error, part: Node) -> Bool:
+      false
   parse(top, Map<Str, Macro>(), false)
 
 # Finds macro definitions before parsing, so that uses may come first.
@@ -344,26 +348,37 @@ struct Parser:
   fn items(self: inout Self, gs: [Node], into: inout [Item], out: cap Expansion) -> () | Error:
     var i = 0
     while i < gs.len():
-      if gs[i].kids[0].is_op("@"):
-        let a = attribute(gs, i)?
-        if self.expands and fmt.is_rule(gs, i):
-          let k = gs[i].kids[1]
-          if gs[i].kids.len() < 3 or not fmt.rule(gs[i].kids[2].kids).has_value():
-            return reader.fail("G007", k.pos, "write `@fmt(raw)` or `@fmt(align: \"->\")`")
-        else if self.expands:
-          self.items!(self.expand_attribute!(gs, i)?, &into)?
-          self.depth -= 1
-          return ()
-        else:
-          into.push!(Item(kind: a))
-      else if self.expands and is_macro_shaped(gs[i].kids) and not is_error(gs[i].kids):
-        let b = self.expand_block_call!(gs[i])?
-        self.items!(b.kids, &into)?
-        self.depth -= 1
-      else:
-        var at = at_group(gs, i)
-        into.push!(self.item!(gs, &at)?)
+      let depth = self.depth
+      let more = self.add_item!(gs, i, &into) else(e):
+        return e if not out.skip(e, gs[i])
+        self.depth = depth
+        i += 1
+        continue
+      return if not more
       i += 1
+
+  # Adds the item at `i`. False if that took all groups after it as well.
+  fn add_item(self: inout Self, gs: [Node], i: Int, into: inout [Item], out: cap Expansion) -> Bool | Error:
+    if gs[i].kids[0].is_op("@"):
+      let a = attribute(gs, i)?
+      if self.expands and fmt.is_rule(gs, i):
+        let k = gs[i].kids[1]
+        if gs[i].kids.len() < 3 or not fmt.rule(gs[i].kids[2].kids).has_value():
+          return reader.fail("G007", k.pos, "write `@fmt(raw)` or `@fmt(align: \"->\")`")
+      else if self.expands:
+        self.items!(self.expand_attribute!(gs, i)?, &into)?
+        self.depth -= 1
+        return false
+      else:
+        into.push!(Item(kind: a))
+    else if self.expands and is_macro_shaped(gs[i].kids) and not is_error(gs[i].kids):
+      let b = self.expand_block_call!(gs[i])?
+      self.items!(b.kids, &into)?
+      self.depth -= 1
+    else:
+      var at = at_group(gs, i)
+      into.push!(self.item!(gs, &at)?)
+    true
 
   # Runs the attribute at `i` on the item below it. Gives all groups from there on: attributes in between, what the macro returned,
   # and the rest.
@@ -374,6 +389,7 @@ struct Parser:
     let ks = gs[i].kids
     return reader.fail("E091", ks[1].pos, "no macro named `" + ks[1].text + "`") if not self.macros.has(ks[1].text)
     var args: [Node] = if ks.len() == 3 then ks[2].kids else []
+    return reader.fail("G001", gs[k - 1].pos, "an attribute stands before the item that it changes") if k == gs.len()
     args.push!(gs[k])
     let b = self.expand!(ks[1], args)?
     var list = gs[i + 1..k]
@@ -391,16 +407,29 @@ struct Parser:
   fn add_stmts(self: inout Self, gs: [Node], into: inout [Stmt], out: cap Expansion) -> () | Error:
     var i = 0
     while i < gs.len():
-      let is_macro = self.macros.has(gs[i].kids[0].text) or not is_call_shaped(gs[i].kids)
-      if self.expands and is_macro and is_macro_shaped(gs[i].kids):
-        let b = self.expand_block_call!(gs[i])?
-        self.add_stmts!(b.kids, &into)?
-        self.depth -= 1
-      else:
-        var at = At(i: i, end: gs[i].kids.len(), joins: true)
-        into.push!(self.stmt!(gs, &at)?)
-        i = at.i
-      i += 1
+      let depth = self.depth
+      let next = self.add_stmt!(gs, i, &into) else(e):
+        return e if not out.skip(e, gs[i])
+        self.depth = depth
+        into.push!(unread(gs[i]))
+        i += 1
+        # An `else` belongs to what was left out.
+        while i < gs.len() and gs[i].kids[0].text == "else":
+          i += 1
+        continue
+      i = next
+
+  # Adds the statement at `i`, and gives the place of the next one.
+  fn add_stmt(self: inout Self, gs: [Node], i: Int, into: inout [Stmt], out: cap Expansion) -> Int | Error:
+    let is_macro = self.macros.has(gs[i].kids[0].text) or not is_call_shaped(gs[i].kids)
+    if self.expands and is_macro and is_macro_shaped(gs[i].kids):
+      let b = self.expand_block_call!(gs[i])?
+      self.add_stmts!(b.kids, &into)?
+      self.depth -= 1
+      return i + 1
+    var at = At(i: i, end: gs[i].kids.len(), joins: true)
+    into.push!(self.stmt!(gs, &at)?)
+    at.i + 1
 
   # ---- expansion
 
@@ -672,18 +701,26 @@ struct Parser:
     ast.StructDecl(name: n, generics: g, members: ms, fails: fails)
   fn members(self: inout Self, gs: [Node], into: inout [ast.Field | Fun | ast.Attribute], out: cap Expansion) -> () | Error:
     for i in 0..gs.len():
-      var q = at_group(gs, i)
-      if gs[i].kids[0].is_op("@"):
-        let a = attribute(gs, i)?
-        if self.expands:
-          self.members!(self.expand_attribute!(gs, i)?, &into)?
-          self.depth -= 1
-          return ()
-        into.push!(a)
-      else if eat(gs, &q, "fn"):
-        into.push!(self.fun!(gs, &q)?)
-      else:
-        into.push!(self.field!(gs, &q)?)
+      let depth = self.depth
+      let more = self.add_member!(gs, i, &into) else(e):
+        return e if not out.skip(e, gs[i])
+        self.depth = depth
+        continue
+      return if not more
+  fn add_member(self: inout Self, gs: [Node], i: Int, into: inout [ast.Field | Fun | ast.Attribute], out: cap Expansion) -> Bool | Error:
+    var q = at_group(gs, i)
+    if gs[i].kids[0].is_op("@"):
+      let a = attribute(gs, i)?
+      if self.expands:
+        self.members!(self.expand_attribute!(gs, i)?, &into)?
+        self.depth -= 1
+        return false
+      into.push!(a)
+    else if eat(gs, &q, "fn"):
+      into.push!(self.fun!(gs, &q)?)
+    else:
+      into.push!(self.field!(gs, &q)?)
+    true
 
   fn field(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Field | Error:
     not_reserved(gs, at)?
@@ -1002,12 +1039,12 @@ struct Parser:
     return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Try(of: [a]))) if eat(gs, &at, "?")
     if eat(gs, &at, "."):
       return wrong(gs, at, "G012", "expected a member name") if not is_kind(gs, at, reader.ID)
-      let member = gs[at.i].kids[at.p].text
+      let member = gs[at.i].kids[at.p]
       at.p += 1
       let marked = eat(gs, &at, "!")
       if marked and not is_kind(gs, at, reader.PARENS):
         return wrong(gs, at, "G007", "`!` marks a call that changes its receiver: `x.name!(...)`")
-      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Member(of: [a], name: member)))
+      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Member(of: [a], name: member.text, at: member.pos)))
     a
 
   fn args(self: inout Self, gs: [Node], out: cap Expansion) -> [ast.Arg] | Error:
@@ -1015,10 +1052,11 @@ struct Parser:
     for i in 0..gs.len():
       var at = at_group(gs, i)
       var label = ""
+      let first = gs[i].kids[0].pos
       if is_kind(gs, at, reader.ID) and is_at(gs, at, 1, ":"):
         label = gs[i].kids[0].text
         at.p = 2
-      out_.push!(ast.Arg(label: label, value: self.expr!(gs, &at, 0)?))
+      out_.push!(ast.Arg(label: label, value: self.expr!(gs, &at, 0)?, at: first))
       done(gs, at)?
     out_
 
@@ -1138,11 +1176,19 @@ struct Parser:
 
   fn arms(self: inout Self, gs: [Node], out: cap Expansion) -> [ast.Arm] | Error:
     var as_ = []
+    var broken = false
     var i = 0
     while i < gs.len():
       var at = At(i: i, end: gs[i].kids.len(), joins: true)
-      as_.push!(self.arm!(gs, &at)?)
+      let a = self.arm!(gs, &at) else(e):
+        return e if not out.skip(e, gs[i])
+        broken = true
+        i += 1
+        continue
+      as_.push!(a)
       i = at.i + 1
+    if broken:
+      as_.push!(ast.Arm(pos: gs[0].pos, pat: ast.Pat(kind: ()), guard: None, body: nameless(gs[0].pos), block: false, role: ast.BROKEN))
     as_
 
   fn arm(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Arm | Error:
@@ -1216,6 +1262,17 @@ struct Parser:
       done(inner, q)?
       fields.push!(ast.FieldPat(name: f, pat: pat))
     ast.Pat(kind: ast.Apart(name: n, ty: ty, fields: fields))
+
+# What an editor has in place of a statement with an error. The variable that it declares stays known.
+fn unread(g: Node) -> Stmt:
+  let ks = g.kids
+  if ks.len() > 1 and (ks[0].text == "let" or ks[0].text == "var") and ks[1].kind == reader.ID:
+    let n = Name(s: ks[1].text, mark: ks[1].mark, pos: ks[1].pos)
+    return Stmt(pos: g.pos, kind: ast.Let(changes: ks[0].text == "var", name: n, ty: None, value: nameless(g.pos)))
+  Stmt(pos: g.pos, kind: nameless(g.pos))
+# The checker says nothing about this one.
+fn nameless(pos: Pos) -> Expr:
+  Expr(pos: pos, kind: Name(s: "", pos: pos))
 
 # `@name` or `@name(args)`
 fn attribute(gs: [Node], i: Int) -> ast.Attribute | Error:

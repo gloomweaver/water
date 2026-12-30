@@ -1,0 +1,51 @@
+# What the checker remembers for an editor: every error instead of only the first, and the types behind names. `water lsp` and
+# `water lint` switch it on. Otherwise nothing is kept, and the first error ends the work.
+import reader
+
+type Pos = reader.Pos
+type Error = reader.Error
+
+# A place as one number, so that it can be the key of a map
+fn key(p: Pos) -> Int:
+  p.file << 44 | p.line << 20 | p.col
+
+# Capabilities that a call got without naming them
+struct Given:
+  pos: Pos
+  names: [Str]
+  types: [Int]
+
+struct Notes:
+  on: Bool = false
+  # Whether types and errors count in the function that is being checked
+  types_count: Bool = true
+  errors_count: Bool = true
+  errors: [Error] = []
+  # By the place of the error, so that a function that is checked twice does not report it twice
+  known: Map<Int, Bool> = Map<Int, Bool>()
+  # Names whose declarations have errors of their own. Uses of them are no news.
+  broken: Map<Str, Bool> = Map<Str, Bool>()
+  # Set when a handler in this function has an error, because calls then miss its capability
+  no_giver: Bool = false
+  types: Map<Int, Int> = Map<Int, Int>()  # of the variable at a place
+  owners: Map<Int, Int> = Map<Int, Int>()  # what the member name at a place is a member of
+  given: Map<Int, Given> = Map<Int, Given>()  # by the name that is called
+  never: [Pos] = []  # statements that never run
+
+  fn type_at(self: inout Self, pos: Pos, mark: Int, t: Int):
+    if self.on and self.types_count and mark == 0:
+      self.types.set!(key(pos), t)
+  fn owner_at(self: inout Self, pos: Pos, t: Int):
+    if self.on and self.types_count:
+      self.owners.set!(key(pos), t)
+
+  fn error(self: inout Self, e: Error):
+    # An error without a code follows from one that is known already.
+    return if e.code == "" or not self.errors_count or self.known.has(key(e.pos))
+    return if e.code == "E108" and self.no_giver
+    if e.code == "E101" or e.code == "E091" or e.code == "E118":
+      let words = e.msg.split("`")
+      for i in 0..words.len():
+        return if i % 2 == 1 and self.broken.has(words[i])
+    self.known.set!(key(e.pos), true)
+    self.errors.push!(e)

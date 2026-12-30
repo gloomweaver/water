@@ -1,0 +1,288 @@
+# Reads text that somebody is still writing. The reader stops at the first error, so this changes the text around the error until the
+# reader accepts it: it closes what is open, gives an empty block something to hold, and leaves out what cannot be read. Nothing
+# moves in its line, so all places in the tree are places in the text.
+import reader
+
+type Pos = reader.Pos
+type Error = reader.Error
+type Node = reader.Node
+
+struct Reading:
+  top: Node
+  errors: [Error] = []
+
+# A bracket that is still open: what closes it, its place, and the indentation of its line
+struct Open:
+  closer: Str
+  line: Int  # from 0
+  col: Int
+  indent: Int
+
+struct Repair:
+  file: Int
+  lines: [Str]
+  # The number of each line in the text. Lines that were added have the one of the line above.
+  from: [Int]
+  errors: [Error] = []
+
+  # Only the first error in a line counts, because the others may come from the repair.
+  fn note(self: inout Self, e: Error):
+    var x = e
+    let at = min(max(e.pos.line, 1), self.from.len()) - 1
+    x.pos.line = self.from[at]
+    for o in self.errors:
+      return if o.pos.line == x.pos.line
+    self.errors.push!(x)
+  fn put(self: inout Self, line: Int, from: Int, to: Int, new: Str):
+    let s = self.lines[line]
+    self.lines[line] = s[0..min(from, s.len())] + new + s[min(to, s.len())..s.len()]
+  fn blank(self: inout Self, line: Int):
+    self.lines[line] = ""
+  fn add(self: inout Self, after: Int, text: Str):
+    self.lines.push!("")
+    self.from.push!(0)
+    var i = self.lines.len() - 1
+    while i > after + 1:
+      self.lines.swap!(i, i - 1)
+      self.from.swap!(i, i - 1)
+      i -= 1
+    self.lines[after + 1] = text
+    self.from[after + 1] = self.from[after]
+
+  # Closes brackets and texts. A bracket ends before a line that is not indented deeper than its own.
+  fn close_all(self: inout Self):
+    var open: [Open] = []
+    var raw = -1
+    for k in 0..self.lines.len():
+      let indent = indent_of(self.lines[k])
+      let s = self.lines[k]
+      continue if indent == s.len()
+      continue if raw >= 0 and indent > raw
+      raw = -1
+      if not reader.closes(s[indent]):
+        while open.len() > 0 and indent <= open[open.len() - 1].indent:
+          self.close!(open.pop!().expect("a bracket"))
+      let n = self.scan!(k, indent, &open)
+      if s[0..n].trim().ends_with("!:"):
+        raw = indent
+    while open.len() > 0:
+      self.close!(open.pop!().expect("a bracket"))
+  fn close(self: inout Self, o: Open):
+    self.note!(reader.fail("R009", Pos(file: self.file, line: o.line + 1, col: o.col), "this bracket is never closed"))
+    self.end_with!(o.line, o.closer)
+  # Adds something at the end of the code in a line, in front of the `:` of a block.
+  fn end_with(self: inout Self, line: Int, what: Str):
+    let s = self.lines[line]
+    var end = code_end(s)
+    let deeper = line + 1 < self.lines.len() and indent_of(self.lines[line + 1]) > indent_of(s) and self.lines[line + 1].trim() != ""
+    if end > 0 and s[end - 1] == 58 and (deeper or heads_block(s)):
+      end -= 1
+    self.put!(line, end, end, what)
+  # Follows the brackets of a line. Gives the end of its code.
+  fn scan(self: inout Self, k: Int, from: Int, open: inout [Open]) -> Int:
+    let s = self.lines[k]
+    let indent = indent_of(s)
+    var i = from
+    while i < s.len():
+      let c = s[i]
+      if c == 35 and not (i + 1 < s.len() and reader.id_start(s[i + 1])):
+        return i
+      if c == 34:
+        let end = text_end(s, i)
+        if end < 0:
+          self.note!(reader.fail("R003", Pos(file: self.file, line: k + 1, col: col_of(s, i)), "this literal does not end on its line"))
+          self.lines[k] = s + "\""
+          return s.len()
+        i = end
+        continue
+      if c == 39:
+        i = char_end(s, i)
+        continue
+      let closer = match c:
+        40 -> ")"
+        91 -> "]"
+        123 -> "}}"
+        _ -> ""
+      if closer != "":
+        open.push!(Open(closer: closer, line: k, col: col_of(s, i), indent: indent))
+      else if reader.closes(c) and open.len() > 0 and open[open.len() - 1].closer == s[i..i + 1]:
+        open.pop!()
+      i += 1
+    s.len()
+
+  # Changes the text so that this error goes away.
+  fn fix(self: inout Self, e: Error):
+    let k = min(max(e.pos.line, 1), self.lines.len()) - 1
+    let s = self.lines[k]
+    let i = byte_at(s, e.pos.col)
+    var next = i + 1
+    while next < s.len() and s[next] >= 128 and s[next] < 192:
+      next += 1
+    match e.code:
+      # A block without its `:`
+      "R006" if k > 0 and heads_block(self.lines[k - 1]) and indent_of(self.lines[k - 1]) < indent_of(s):
+        let t = self.lines[k - 1]
+        let end = code_end(t)
+        self.errors.pop!()
+        self.note!(reader.fail("G006", Pos(file: self.file, line: k, col: col_of(t, end)), "expected `:` and an indented block"))
+        self.put!(k - 1, end, end, ":")
+      "R008":
+        self.add!(k, " ".repeat(indent_of(s) + 2) + "()")
+      "R009":
+        if i < s.len() and s[i] == 60:
+          self.put!(k, i, i + 1, "+")
+        else:
+          self.end_with!(k, if i < s.len() and s[i] == 91 then "]" else (if i < s.len() and s[i] == 123 then "}}" else ")"))
+      "R003":
+        if i < s.len() and s[i] == 34:
+          self.lines[k] = s + "\""
+        else:
+          self.put!(k, i, i + 1, " ")
+      "R005":
+        var end = i
+        while end < s.len() and (reader.id_char(s[end]) or s[end] == 46):
+          end += 1
+        self.put!(k, i, end, "0" + " ".repeat(max(end - i - 1, 0)))
+      "R004":
+        self.put!(k, i, i + 1, "x")
+      "R014":
+        let end = char_end(s, i)
+        self.put!(k, i, end, "0" + " ".repeat(max(width(s[i..min(end, s.len())]) - 1, 0)))
+      "R016":
+        self.put!(k, i, i + 1, " ")
+        let t = self.lines[k]
+        if s[i..min(i + 1, s.len())] == "{{":
+          let end = t[i..t.len()].find("}}")
+          if end is Int:
+            self.put!(k, i + end, i + end + 1, " ")
+      "R001" | "R002" | "R010" | "R011" | "R012" | "R015":
+        if i < s.len():
+          self.put!(k, i, next, " ")
+        else:
+          self.blank!(k)
+      _ -> self.blank!(k)
+
+fn indent_of(s: Str) -> Int:
+  var i = 0
+  while i < s.len() and (s[i] == 32 or s[i] == 13 and i + 1 == s.len()):
+    i += 1
+  i
+fn width(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    n += Int(s[i] < 128 or s[i] >= 192)
+  n
+# Columns count characters from 1.
+fn col_of(s: Str, i: Int) -> Int:
+  width(s[0..i]) + 1
+fn byte_at(s: Str, col: Int) -> Int:
+  var n = 1
+  var i = 0
+  while i < s.len():
+    if s[i] < 128 or s[i] >= 192:
+      return i if n == col
+      n += 1
+    i += 1
+  i
+
+fn heads_block(s: Str) -> Bool:
+  match (s.trim().split(" ").get(0) ?? "").replace(":", ""):
+    "if" | "else" | "while" | "for" | "match" | "fn" | "test" | "with" | "arena" | "struct" | "cap" | "macro" -> true
+    _ -> false
+
+# Where the code of a line ends, without a comment and spaces
+fn code_end(s: Str) -> Int:
+  var r = Repair(file: 0, lines: [s], from: [1])
+  var open = []
+  let end = r.scan!(0, indent_of(s), &open)
+  var n = end
+  while n > 0 and (s[n - 1] == 32 or s[n - 1] == 9 or s[n - 1] == 13):
+    n -= 1
+  n
+
+# Behind the text that starts at `i`, or -1 if it does not end in this line. Values in it can hold texts.
+fn text_end(s: Str, i: Int) -> Int:
+  var k = i + 1
+  while k < s.len():
+    let c = s[k]
+    return k + 1 if c == 34
+    if c == 92:
+      k += 2
+    else if c == 123 and k + 1 < s.len() and s[k + 1] == 123:
+      k += 2
+    else if c == 123:
+      var depth = 0
+      while k < s.len():
+        if s[k] == 34:
+          k = text_end(s, k)
+          return -1 if k < 0
+          continue
+        if s[k] == 39:
+          k = char_end(s, k)
+          continue
+        if s[k] == 123:
+          depth += 1
+        if s[k] == 125:
+          depth -= 1
+        k += 1
+        break if depth == 0
+    else:
+      k += 1
+  -1
+# Behind a character literal, or behind its quote if it is none
+fn char_end(s: Str, i: Int) -> Int:
+  var k = i + 1
+  while k < s.len() and k < i + 14:
+    if s[k] == 92:
+      k += 2
+      continue
+    return k + 1 if s[k] == 39
+    k += 1
+  i + 1
+
+fn read(text: Str, file: Int) -> Reading:
+  let first = reader.read(text, file)
+  return Reading(top: first) if first is Node
+  let lines = text.split("\n")
+  var from = []
+  for i in 0..lines.len():
+    from.push!(i + 1)
+  var r = Repair(file: file, lines: lines, from: from)
+  let e = first else(e):
+    # The same error may be the one that `close_all` explains better.
+    r.close_all!()
+    let far = e.code == "R009" or e.code == "R013" or e.code == "R010" or e.code == "R006" or e.code == "R007" or e.code == "R008"
+    if r.errors.is_empty() or not far:
+      r.note!(e)
+    return settle(&r, 0)
+  Reading(top: e)
+
+fn settle(r: inout Repair, rounds: Int) -> Reading:
+  var last = Pos()
+  var code = ""
+  var k = rounds
+  while true:
+    let got = reader.read(r.lines.join("\n"), r.file) else(e):
+      r.note!(e)
+      k += 1
+      let at = min(max(e.pos.line, 1), r.lines.len()) - 1
+      if k > 200:
+        # Too much is wrong. What is above the error still counts.
+        for i in at..r.lines.len():
+          r.blank!(i)
+        return Reading(top: Node(kind: reader.TOP, pos: Pos(file: r.file, line: 1, col: 1)), errors: r.errors) if k > 210
+      else if e.pos == last and e.code == code:
+        r.blank!(at)
+      else:
+        r.fix!(e)
+      last = e.pos
+      code = e.code
+      continue
+    let moved = r.from.len() > 0 and r.from[r.from.len() - 1] != r.from.len()
+    return Reading(top: if moved then place(got, r.from) else got, errors: r.errors)
+# Gives everything its line in the text again.
+fn place(n: Node, from: [Int]) -> Node:
+  var x = n
+  x.pos.line = from[min(max(n.pos.line, 1), from.len()) - 1]
+  x.kids = n.kids.map(k => place(k, from))
+  x

@@ -1,0 +1,574 @@
+# `water lsp`: answers an editor over standard input and output, in the Language Server Protocol.
+#
+# One task reads messages, so that a row of changes can be taken together before anything is checked. Every answer comes from
+# the whole program again. That takes milliseconds, and nothing has to be kept in step.
+import std.json
+import std.path
+import reader
+import ast
+import parser
+import prog
+import types
+import notes
+import driver
+import look
+import known
+import fmt
+import files
+
+type Json = json.Json
+type Pos = reader.Pos
+
+const IN = File(id: 0, path: "standard input")
+const OUT = File(id: 1, path: "standard output")
+const LIMIT = 3000000000  # nanoseconds for a macro call
+
+struct Doc:
+  uri: Str
+  text: Str
+  version: Int
+# The program that starts at one document. The document is file 1 in it.
+struct View:
+  tick: Int
+  x: driver.Look
+  i: look.Index
+struct State:
+  docs: Map<Str, Doc> = Map<Str, Doc>()
+  folders: [Str] = []
+  flags: [Str] = []
+  views: Map<Str, View> = Map<Str, View>()
+  tick: Int = 0
+  pending: [Str] = []  # documents whose errors are out of date
+  cache: Str = ""
+  hints_types: Bool = true
+  hints_given: Bool = true
+  ended: Bool = false
+
+  fn wait_for(self: inout Self, p: Str):
+    if not self.pending.contains(p):
+      self.pending.push!(p)
+  fn changed(self: inout Self, first: Str):
+    self.tick += 1
+    let old = self.pending
+    self.pending = []
+    if self.docs.has(first):
+      self.pending.push!(first)
+    for p in old:
+      self.wait_for!(p)
+    for p in self.docs.keys():
+      self.wait_for!(p)
+
+# ---- JSON
+
+fn m(key: Str, value: Json) -> json.Member:
+  json.Member(key: key, value: value)
+fn obj(ms: [json.Member]) -> Json:
+  Json(value: ms)
+fn list(xs: [Json]) -> Json:
+  Json(value: xs)
+fn s(text: Str) -> Json:
+  Json(value: text)
+fn n(x: Int) -> Json:
+  Json(value: x)
+fn b(x: Bool) -> Json:
+  Json(value: x)
+fn at(j: Json, where: Str) -> Json:
+  var x = j
+  for k in where.split("."):
+    x = x.get(k) ?? Json()
+  x
+fn text_at(j: Json, where: Str) -> Str:
+  at(j, where).text() ?? ""
+fn int_at(j: Json, where: Str) -> Int:
+  at(j, where).int() ?? 0
+
+# ---- messages
+
+fn send(j: Json, files: cap Files):
+  let body = j.write()
+  # If nobody listens any more, the end of the input comes next.
+  let _ = files.write(OUT, "Content-Length: {body.len()}\r\n\r\n{body}")
+fn answer(id: Json, result: Json, files: cap Files):
+  send(obj([m("jsonrpc", s("2.0")), m("id", id), m("result", result)]))
+fn refuse(id: Json, code: Int, msg: Str, files: cap Files):
+  send(obj([m("jsonrpc", s("2.0")), m("id", id), m("error", obj([m("code", n(code)), m("message", s(msg))]))]))
+fn tell(method: Str, params: Json, files: cap Files):
+  send(obj([m("jsonrpc", s("2.0")), m("method", s(method)), m("params", params)]))
+
+# Takes messages apart until the input ends or says `exit`.
+fn read_all(out: Chan<Str>, files: cap Files):
+  var got = ""
+  var need = -1
+  while true:
+    if need < 0:
+      let end = got.find("\r\n\r\n")
+      if end is Int:
+        need = 0
+        for h in got[0..end].split("\r\n"):
+          let kv = h.split(":")
+          if kv.len() == 2 and kv[0].trim().lower() == "content-length":
+            need = kv[1].trim().parse_int() ?? 0
+        got = got[end + 4..got.len()]
+        continue
+    else if got.len() >= need:
+      let body = got[0..need]
+      got = got[need..got.len()]
+      need = -1
+      let last = body.len() < 200 and body.contains("\"exit\"")
+      let _ = out.send(body)
+      break if last
+      continue
+    let more = files.read(IN, 1 << 16) ?? ""
+    break if more == ""
+    got += more
+  out.close()
+
+fn serve(files: cap Files, sys: cap driver.System) -> Int:
+  let ch = Chan.new<Str>(1024)
+  var st = State()
+  st.cache = driver.cache() ?? ""
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    read_all(ch)
+  )
+  while not st.ended:
+    var batch = []
+    if st.pending.is_empty():
+      let first = ch.recv() else:
+        break
+      batch.push!(first)
+    while true:
+      let more = ch.try_recv() else:
+        break
+      batch.push!(more)
+    if batch.is_empty():
+      let p = st.pending[0]
+      st.pending = st.pending[1..st.pending.len()]
+      publish(&st, p)
+      continue
+    let all = batch.map(t => json.parse(t) ?? Json())
+    for k in 0..all.len():
+      let j = all[k]
+      let method = text_at(j, "method")
+      let id = j.get("id")
+      if id is Json:
+        continue if method == ""
+        if stale(all, k, method):
+          refuse(id, -32801, "the text has changed")
+        else:
+          request(&st, id, method, at(j, "params"))
+      else:
+        notice(&st, method, at(j, "params"))
+  ch.close()
+  0
+# Whether a later message changes the text that this question is about. The editor asks these again by itself.
+fn stale(all: [Json], k: Int, method: Str) -> Bool:
+  match method:
+    "textDocument/inlayHint" | "textDocument/documentSymbol" | "textDocument/hover" | "textDocument/documentHighlight" | "textDocument/codeAction" -> ()
+    _:
+      return false
+  let uri = text_at(all[k], "params.textDocument.uri")
+  for i in k + 1..all.len():
+    return true if text_at(all[i], "method") == "textDocument/didChange" and text_at(all[i], "params.textDocument.uri") == uri
+  false
+
+fn notice(st: inout State, method: Str, p: Json, files: cap Files):
+  let uri = text_at(p, "textDocument.uri")
+  let file = path_of(uri)
+  match method:
+    "textDocument/didOpen":
+      st.docs.set!(file, Doc(uri: uri, text: text_at(p, "textDocument.text"), version: int_at(p, "textDocument.version")))
+      st.changed!(file)
+    "textDocument/didChange":
+      for c in at(p, "contentChanges").items():
+        st.docs.set!(file, Doc(uri: uri, text: text_at(c, "text"), version: int_at(p, "textDocument.version")))
+      st.changed!(file)
+    "textDocument/didClose":
+      st.docs.remove!(file)
+      st.views.remove!(file)
+      st.pending = st.pending.filter(x => x != file)
+      tell("textDocument/publishDiagnostics", obj([m("uri", s(uri)), m("diagnostics", list([]))]))
+      st.changed!("")
+    "workspace/didChangeWatchedFiles":
+      st.changed!("")
+    "workspace/didChangeConfiguration":
+      options(&st, at(p, "settings.water"))
+      st.changed!("")
+    "workspace/didChangeWorkspaceFolders":
+      for f in at(p, "event.removed").items():
+        let gone = path_of(text_at(f, "uri"))
+        st.folders = st.folders.filter(x => x != gone)
+      for f in at(p, "event.added").items():
+        st.folders.push!(path_of(text_at(f, "uri")))
+    "exit":
+      st.ended = true
+    _ -> ()
+fn options(st: inout State, o: Json):
+  let f = o.get("flags")
+  if f is Json:
+    st.flags = f.items().map(x => x.text() ?? "")
+  st.hints_types = at(o, "hints.types").bool() ?? st.hints_types
+  st.hints_given = at(o, "hints.capabilities").bool() ?? st.hints_given
+
+fn request(st: inout State, id: Json, method: Str, p: Json, files: cap Files, sys: cap driver.System):
+  if method == "initialize":
+    for f in at(p, "workspaceFolders").items():
+      st.folders.push!(path_of(text_at(f, "uri")))
+    if st.folders.is_empty() and text_at(p, "rootUri") != "":
+      st.folders.push!(path_of(text_at(p, "rootUri")))
+    options(&st, at(p, "initializationOptions"))
+    answer(id, abilities())
+    return
+  if method == "shutdown":
+    answer(id, Json())
+    return
+  let file = path_of(text_at(p, "textDocument.uri"))
+  let known_method = match method:
+    "textDocument/formatting" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/references" | "textDocument/documentHighlight" -> true
+    "textDocument/prepareRename" | "textDocument/rename" | "textDocument/documentSymbol" | "textDocument/inlayHint" | "textDocument/completion" -> true
+    "textDocument/signatureHelp" | "textDocument/codeAction" -> true
+    _ -> false
+  if not known_method:
+    refuse(id, -32601, "`{method}` is not known here")
+    return
+  if not st.docs.has(file):
+    answer(id, Json())
+    return
+  match method:
+    "textDocument/formatting":
+      answer(id, formatted(st, file))
+      return
+    "textDocument/completion":
+      answer(id, completion(st, file, p))
+      return
+    "textDocument/codeAction":
+      answer(id, actions(st, file, p))
+      return
+    _ -> ()
+  refresh(&st, file)
+  let v = st.views[file]
+  let pos = pos_in(v.i, 1, at(p, "position"))
+  match method:
+    "textDocument/hover" -> answer(id, hover(v, pos))
+    "textDocument/definition" -> answer(id, definition(st, v, pos))
+    "textDocument/typeDefinition" -> answer(id, type_definition(st, v, pos))
+    "textDocument/documentSymbol" -> answer(id, outline(v))
+    "textDocument/inlayHint" -> answer(id, hints(st, v, at(p, "range")))
+    "textDocument/signatureHelp" -> answer(id, signature(v, pos))
+    "textDocument/documentHighlight" -> answer(id, highlights(v, pos))
+    "textDocument/references":
+      answer(id, references(st, v, pos, at(p, "context.includeDeclaration").bool() ?? true))
+    "textDocument/prepareRename":
+      match renamed(st, v, pos):
+        t: Target -> answer(id, range(v.i, t.pos, t.len))
+        why: Str -> refuse(id, -32602, why)
+    _:
+      let new = text_at(p, "newName")
+      match rename(st, v, pos, new):
+        j: Json -> answer(id, j)
+        why: Str -> refuse(id, -32602, why)
+
+fn abilities() -> Json:
+  obj([
+    m("capabilities", obj([
+      m("textDocumentSync", obj([m("openClose", b(true)), m("change", n(1))])),
+      m("documentFormattingProvider", b(true)),
+      m("hoverProvider", b(true)),
+      m("definitionProvider", b(true)),
+      m("typeDefinitionProvider", b(true)),
+      m("referencesProvider", b(true)),
+      m("documentHighlightProvider", b(true)),
+      m("renameProvider", obj([m("prepareProvider", b(true))])),
+      m("documentSymbolProvider", b(true)),
+      m("inlayHintProvider", b(true)),
+      m("codeActionProvider", obj([m("codeActionKinds", list([s("quickfix")]))])),
+      m("completionProvider", obj([m("triggerCharacters", list([s(".")]))])),
+      m("signatureHelpProvider", obj([m("triggerCharacters", list([s("("), s(",")]))])),
+      m("workspace", obj([m("workspaceFolders", obj([m("supported", b(true)), m("changeNotifications", b(true))]))])),
+    ])),
+    m("serverInfo", obj([m("name", s("water"))])),
+  ])
+
+# ---- places
+
+fn hex(c: U8) -> Int:
+  let x = Int(c)
+  return x - 48 if x >= 48 and x <= 57
+  return x - 55 if x >= 65 and x <= 70
+  return x - 87 if x >= 97 and x <= 102
+  -1
+fn path_of(uri: Str) -> Str:
+  var out: [U8] = []
+  var i = if uri.starts_with("file://") then 7 else 0
+  while i < uri.len():
+    if uri[i] == 37 and i + 2 < uri.len() and hex(uri[i + 1]) >= 0 and hex(uri[i + 2]) >= 0:
+      out.push!(U8(hex(uri[i + 1]) * 16 + hex(uri[i + 2])))
+      i += 3
+    else:
+      out.push!(uri[i])
+      i += 1
+  out.text()
+fn uri_of(p: Str) -> Str:
+  let digits = "0123456789ABCDEF"
+  var out = "file://"
+  for i in 0..p.len():
+    let c = Int(p[i])
+    if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 47 or c == 45 or c == 46 or c == 95 or c == 126:
+      out += p[i..i + 1]
+    else:
+      out += "%" + digits[c / 16..c / 16 + 1] + digits[c % 16..c % 16 + 1]
+  out
+
+# The protocol counts columns from 0 in units of UTF-16, where a character beyond U+FFFF takes two.
+fn units(t: Str, col: Int) -> Int:
+  var k = 1
+  var out = 0
+  for i in 0..t.len():
+    continue if t[i] >= 128 and t[i] < 192
+    return out if k == col
+    out += if t[i] >= 240 then 2 else 1
+    k += 1
+  out
+fn col_at(t: Str, unit: Int) -> Int:
+  var k = 1
+  var seen = 0
+  for i in 0..t.len():
+    continue if t[i] >= 128 and t[i] < 192
+    return k if seen >= unit
+    seen += if t[i] >= 240 then 2 else 1
+    k += 1
+  k
+fn pos_in(i: look.Index, file: Int, p: Json) -> Pos:
+  let line = int_at(p, "line") + 1
+  let t = i.line(Pos(file: file, line: line, col: 1))
+  Pos(file: file, line: line, col: col_at(t, int_at(p, "character")))
+fn point(line: Int, unit: Int) -> Json:
+  obj([m("line", n(line)), m("character", n(unit))])
+fn place(i: look.Index, p: Pos) -> Json:
+  point(max(p.line - 1, 0), units(i.line(p), p.col))
+fn range(i: look.Index, p: Pos, len: Int) -> Json:
+  var end = p
+  end.col += len
+  obj([m("start", place(i, p)), m("end", place(i, end))])
+fn after(p: Pos, len: Int) -> Pos:
+  Pos(file: p.file, line: p.line, col: p.col + len)
+
+# ---- programs
+
+fn analyse(st: State, main: Str, text: Str, want: Pos, sys: cap driver.System) -> View:
+  with fs: Fs:
+    fn read(path: Str) -> Str | IoError:
+      return text if path == main
+      return st.docs[path].text if st.docs.has(path)
+      sys.fs.read(path)
+    fn write(path: Str, data: Str) -> () | IoError:
+      sys.fs.write(path, data)
+  let x = driver.look(main, root_of(main, text), st.flags, LIMIT)
+  let i = look.index(x, want)
+  View(tick: st.tick, x: x, i: i)
+# Imports start at the folder of the program's main file, which can be any folder around this file.
+fn root_of(main: Str, text: Str, fs: cap Fs) -> Str:
+  let own = driver.folder(main)
+  for line in text.lines():
+    continue if not line.starts_with("import ")
+    let name = line[7..line.len()].split("#")[0].split(" as ")[0].trim()
+    continue if name == "" or name.starts_with("std.")
+    var dir = own
+    while dir != "" and dir != "/":
+      return dir if fs.read(path.join(dir, name.replace(".", "/") + ".water")).has_value()
+      dir = driver.folder(dir[0..dir.len() - 1])
+  own
+fn refresh(st: inout State, file: Str, sys: cap driver.System):
+  if st.views.has(file):
+    return if st.views[file].tick == st.tick
+  st.views.set!(file, analyse(st, file, st.docs[file].text, Pos()))
+
+# ---- errors and warnings
+
+fn publish(st: inout State, file: Str, sys: cap driver.System, files: cap Files):
+  return if not st.docs.has(file)
+  refresh(&st, file)
+  let d = st.docs[file]
+  let v = st.views[file]
+  var out = []
+  if not is_std(st, file):
+    for e in v.x.g.notes.errors:
+      if e.pos.file == 1:
+        out.push!(problem(v.i, e.pos, token_len(v.i, e.pos), 1, e.code, e.msg, false))
+    for w in look.warnings(v.x, v.i, 1):
+      out.push!(problem(v.i, w.pos, w.len, if w.faded then 4 else 2, w.code, w.msg, w.faded))
+  tell("textDocument/publishDiagnostics", obj([m("uri", s(d.uri)), m("version", n(d.version)), m("diagnostics", list(out))]))
+# The prelude may do what no other file may, and copies of the standard library are only there to be read.
+fn is_std(st: State, file: Str) -> Bool:
+  file.ends_with("/std/prelude.water") or st.cache != "" and file.starts_with(st.cache)
+fn problem(i: look.Index, p: Pos, len: Int, how: Int, code: Str, msg: Str, faded: Bool) -> Json:
+  var ms = [m("range", range(i, p, len)), m("severity", n(how)), m("code", s(code)), m("source", s("water")), m("message", s(msg))]
+  if faded:
+    ms.push!(m("tags", list([n(1)])))
+  obj(ms)
+# How much of the line belongs to the thing at a place
+fn token_len(i: look.Index, p: Pos) -> Int:
+  let t = i.line(p)
+  let from = look.byte_at(t, p.col)
+  var k = from
+  if k < t.len() and t[k] == 34:
+    k += 1
+    while k < t.len() and t[k] != 34:
+      k += 1
+    return look.width(t[from..min(k + 1, t.len())])
+  while k < t.len() and reader.id_char(t[k]):
+    k += 1
+  max(look.width(t[from..k]), 1)
+
+# ---- formatting
+
+fn formatted(st: State, file: Str, sys: cap driver.System) -> Json:
+  let old = st.docs[file].text
+  with fs: Fs:
+    fn read(path: Str) -> Str | IoError:
+      return st.docs[path].text if st.docs.has(path)
+      sys.fs.read(path)
+    fn write(path: Str, data: Str) -> () | IoError:
+      sys.fs.write(path, data)
+  # Text with an error stays as it is. The error is on the screen already.
+  let new = fmt.format(old, driver.known_rules(file, old)) else:
+    return list([])
+  return list([]) if new == old
+  # Only the lines that differ, so that the cursor stays where it is
+  let a = old.split("\n")
+  let c = new.split("\n")
+  var top = 0
+  while top < a.len() and top < c.len() and a[top] == c[top]:
+    top += 1
+  var low = 0
+  while low < a.len() - top and low < c.len() - top and a[a.len() - 1 - low] == c[c.len() - 1 - low]:
+    low += 1
+  var put = c[top..c.len() - low].join("\n")
+  var from = point(top, 0)
+  var to = point(a.len() - low, 0)
+  if low == 0:
+    # Up to the end of the last line
+    let last = a.len() - 1
+    to = point(last, units(a[last], 1 << 40))
+    if top == a.len():
+      from = to
+      put = "\n" + put
+  else if c.len() - low > top:
+    put += "\n"
+  list([obj([m("range", obj([m("start", from), m("end", to)])), m("newText", s(put))])])
+
+# ---- what stands at a place
+
+struct Target:
+  pos: Pos
+  len: Int
+  def: Int
+  both: Int = -1
+
+# Where the name around a place begins, or nothing if there is no name
+fn word_at(i: look.Index, p: Pos) -> Target?:
+  let t = i.line(p)
+  var k = look.byte_at(t, p.col)
+  while k > 0 and reader.id_char(t[k - 1]):
+    k -= 1
+  var end = k
+  while end < t.len() and reader.id_char(t[end]):
+    end += 1
+  return None if end == k
+  Target(pos: Pos(file: p.file, line: p.line, col: look.width(t[0..k]) + 1), len: look.width(t[k..end]), def: -1)
+fn target(i: look.Index, p: Pos) -> Target?:
+  let w = word_at(i, p) else:
+    return None
+  var out = w
+  let k = notes.key(w.pos)
+  let r = i.ref_at.get(k)
+  if r is Int:
+    out.def = i.refs[r].def
+    out.both = i.refs[r].both
+  else:
+    out.def = i.def_at.get(k) ?? -1
+  out
+
+fn word(i: look.Index, t: Target) -> Str:
+  let l = i.line(t.pos)
+  l[look.byte_at(l, t.pos.col)..look.byte_at(l, t.pos.col + t.len)]
+
+# The lines of a declaration up to its body
+fn head(i: look.Index, p: Pos) -> Str:
+  let lines = i.lines[p.file]
+  var out = ""
+  var depth = 0
+  for k in p.line - 1..min(p.line + 11, lines.len()):
+    let t = lines[k]
+    let end = code_end(t)
+    let part = t[0..end].trim()
+    out += (if out == "" or part.starts_with(")") or out.ends_with("(") then "" else " ") + part
+    for c in 0..end:
+      depth += Int(t[c] == 40 or t[c] == 91) - Int(t[c] == 41 or t[c] == 93)
+    break if depth <= 0
+  if out.ends_with(":") then out[0..out.len() - 1] else out
+# A comment starts with `# ` or `#` alone.
+fn code_end(t: Str) -> Int:
+  let i = t.find("  # ")
+  if i is Int then i else t.len()
+# The comment right above a declaration, or at its end
+fn comment(i: look.Index, p: Pos) -> Str:
+  let lines = i.lines[p.file]
+  return "" if p.line > lines.len()
+  let own = look.indent(lines[p.line - 1])
+  var from = p.line - 1
+  while from > 0 and look.indent(lines[from - 1]) == own and lines[from - 1].trim().starts_with("@"):
+    from -= 1
+  let end = from
+  while from > 0 and look.indent(lines[from - 1]) == own and is_comment(lines[from - 1].trim()):
+    from -= 1
+  var out = lines[from..end].filter(l => is_comment(l.trim())).map(bare)
+  let t = lines[p.line - 1]
+  let k = code_end(t)
+  if k < t.len():
+    out.push!(t[k + 4..t.len()])
+  out.join("\n")
+fn is_comment(t: Str) -> Bool:
+  t == "#" or t.starts_with("# ")
+fn bare(l: Str) -> Str:
+  let t = l.trim()
+  if t.len() < 2 then "" else t[2..t.len()]
+# A type as it is shown to people
+fn shown(v: View, t: Int) -> Str:
+  v.x.g.ts.show(t)
+fn has_type(v: View, t: Int) -> Bool:
+  t != types.NEVER and t != types.ANY and t >= 0 and v.x.g.ts.kind(t) != types.LATER
+
+# How a declaration reads, for the name at `at`
+fn described(v: View, def: Int, at: Pos) -> Str:
+  let d = v.i.defs[def]
+  match d.kind:
+    look.LOCAL | look.PARAM | look.GIVEN:
+      let line = v.i.line(d.pos).trim()
+      let word = match d.kind:
+        look.LOCAL -> if d.changes then "var " else "let "
+        look.GIVEN -> "with "
+        _ -> ""
+      let t = v.x.g.notes.types.get(notes.key(at)) ?? v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
+      return word + d.name + ": " + shown(v, t) if has_type(v, t)
+      word + d.name
+    look.TYPE -> "type parameter " + d.name
+    look.MODULE:
+      if d.at >= 0 then "import " + v.x.l.p.mods[d.at].name else head(v.i, d.pos)
+    look.STRUCT:
+      # With its fields
+      let lines = v.i.lines[d.pos.file]
+      var out = lines[d.pos.line - 1].trim()
+      for l in lines[d.pos.line..look.last_line(lines, d.pos.line)]:
+        let t = l.trim()
+        break if t.starts_with("fn ") or out.len() > 1500
+        if t != "" and not is_comment(t):
+          out += "\n" + l
+      out
+    look.CAP:
+      let lines = v.i.lines[d.pos.file]
+      lines[d.pos.line - 1..look.last_line(lines, d.pos.line)].filter(l => l.trim() != "" and not is_comment(l.trim())).join("\n")
+    _:
+      let h = head(v.i, d.pos)
+      return h if d.parent < 0
+      "# " + v.i.defs[d.parent].name + "\n" + h

@@ -8,6 +8,7 @@ import builtin
 import emit
 import walk
 import tasks
+import notes
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -104,6 +105,8 @@ fn local_of(g: inout Gen, n: Name) -> Local | Error:
     e: Error:
       return fail(e.code, n.pos, e.msg) if e.pos.line == 0
       e
+    # Only in an editor: the declaration has an error of its own.
+    l: Local if l.t == NEVER -> fail("", n.pos, "")
     l: Local -> l
 fn is_local(g: inout Gen, n: Name) -> Bool | Error:
   local_of(&g, n)?.found()
@@ -138,6 +141,7 @@ fn bind(g: inout Gen, l: sink Local):
 # Binds a borrowed or simple value to a name that never changes.
 fn bind_value(g: inout Gen, n: Name, v: V):
   return if n.s == "_"
+  g.notes.type_at!(n.pos, n.mark, v.t)
   let s = g.spill!(v.t, v.r)
   let id = g.id!()
   bind(&g, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.life, whole: v.whole))
@@ -149,6 +153,7 @@ fn give_out(g: inout Gen, n: Name):
 # `let` and `var`: ends the statement that began at cleanup `from`, and gives its value to a variable.
 fn declare(g: inout Gen, n: Name, value: sink V, from: Int, changes: Bool):
   let v = g.close!(from, value)
+  g.notes.type_at!(n.pos, n.mark, v.t)
   if n.s == "_":
     g.close_all!(from)
     return ()
@@ -218,6 +223,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
       let l = local_of(&g, n)?
       if l.found():
         still_here(g, g.top, l, n.pos)?
+        g.notes.type_at!(n.pos, n.mark, l.t)
         if l.task:
           return hidden(n.s, n.pos) if not g.task_ok
           g.task_ok = false
@@ -228,6 +234,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
     m: ast.Member:
       if module_of(&g, p, m.of[0])? < 0:
         let b = loc_at(&g, p, m.of[0], ixs, &next)?
+        g.notes.owner_at!(m.at, b.t)
         return field_place(&g, b, m.name, e.pos)
     i: ast.Index:
       if not walk.is_range(i.sides[1]):
@@ -317,10 +324,12 @@ fn place_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
   match e.kind:
     n: Name:
       let l = local_of(&g, n)?
+      g.notes.type_at!(n.pos, n.mark, l.t)
       return l.t if l.found()
-      fail("E101", e.pos, "no variable named `" + n.s + "`")
+      fail(if n.s == "" then "" else "E101", e.pos, "no variable named `" + n.s + "`")
     m: ast.Member:
       let t = place_type(&g, p, m.of[0])?
+      g.notes.owner_at!(m.at, t)
       let i = g.ts.field(t, m.name)
       return g.ts.all[t].fields[i].ty if i >= 0
       let k = g.ts.member(t, m.name)
@@ -464,17 +473,42 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     let last = i + 1 == b.len()
     let from = g.fs[g.top].cleanups.len()
     let want = if last then w else DROP
-    var v = stmt(&g, p, b, i, want)?
-    let dead = g.fs[g.top].dead
-    if dead:
-      v = never()
-    else if last:
-      v = g.as_want!(p, v, want, b[i].pos)?
-    # Declarations have ended their statement already, and their cleanups last as long as the block.
-    if dead or not declares(b[i]):
-      v = g.close!(from, v)
+    if g.notes.on:
+      let start = g.start()
+      let done = stmt_in(&g, p, b, i, want, from)
+      if done is Error:
+        g.go_on!(p, done, start)?
+      missed(&g, b[i])
+      if g.fs[g.top].dead and not last and g.notes.types_count:
+        g.notes.never.push!(b[i + 1].pos)
+      return done.value_or(never()) if last
+      continue
+    let v = stmt_in(&g, p, b, i, want, from)?
     return v if last
   unit()
+fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V | Error:
+  var v = stmt(&g, p, b, i, want)?
+  let dead = g.fs[g.top].dead
+  if dead:
+    v = never()
+  else if i + 1 == b.len():
+    v = g.as_want!(p, v, want, b[i].pos)?
+  # Declarations have ended their statement already, and their cleanups last as long as the block.
+  if dead or not declares(b[i]):
+    v = g.close!(from, v)
+  v
+# In an editor, a variable whose declaration has an error is there all the same. Its type says that using it is no other error.
+fn missed(g: inout Gen, s: Stmt):
+  let n = match s.kind:
+    l: ast.Let -> l.name
+    w: ast.With -> w.name
+    w: ast.WithValue -> w.name
+    _ -> Name(s: "_")
+  let blocks = g.fs[g.top].blocks
+  if n.s != "_" and g.find_local(n.s, n.mark) < blocks[blocks.len() - 1]:
+    if not (s.kind is ast.Let):
+      g.notes.no_giver = true
+    g.fs[g.top].locals.push!(Local(name: n.s, mark: n.mark, addr: "0", t: NEVER))
 
 fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
   let t = g.fs[g.top].ret
@@ -1217,7 +1251,8 @@ fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> V | Error:
     return g.read!(place)
   return V(t: NONE, r: "0") if n.s == "None"
   let x = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
-    return fail("E101", n.pos, "no variable or function named `{n.s}`")
+    # An editor has a name without letters where something could not be read.
+    return fail(if n.s == "" then "" else "E101", n.pos, "no variable or function named `{n.s}`")
   match x.decl.kind:
     prog.CONST -> const_value(&g, p, x.module, x.decl.at)
     prog.FUN -> fun_value(&g, p, x.module, x.decl.at, n.s, n.pos)
@@ -1279,11 +1314,7 @@ fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key:
   let uses = replace(&g.fs[top].uses, [])
   let captures = replace(&g.fs[top].captures, [])
   g.fs[top].outer = emit.NO_OUTER
-  var t = want
-  if t < 0:
-    if ty is ast.Ty:
-      t = g.ty!(p, ty, e.pos)?
-  let v = if t >= 0 then expr_ty(&g, p, e, t)? else expr(&g, p, e, ANY)?
+  let v = constant_in(&g, p, ty, e, want)
   g.fs[top].env = env
   g.fs[top].locals = locals
   g.fs[top].outer = outer
@@ -1292,6 +1323,10 @@ fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key:
   g.fs[top].captures = captures
   g.busy.pop!()
   v
+fn constant_in(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr, want: Int) -> V | Error:
+  return expr_ty(&g, p, e, want) if want >= 0
+  return expr_ty(&g, p, e, g.ty!(p, ty, e.pos)?) if ty is ast.Ty
+  expr(&g, p, e, ANY)
 fn const_value(g: inout Gen, p: Prog, m: Int, at: Int) -> V | Error:
   let c = p.consts[at]
   let v = constant(&g, p, m, c.ty, c.value, -1, "const " + str(at))?
@@ -1853,7 +1888,7 @@ fn patterns(g: inout Gen, p: Prog, arms: [ast.Arm], of: Int, ms: [Int], pos: Pos
   var covered = Map<Str, Bool>()
   var out: [Tested] = []
   for a in arms:
-    if not open or left.is_empty():
+    if a.role != ast.BROKEN and (not open or left.is_empty()):
       return fail("E102", a.pos, "this arm can never run: the arms above cover everything")
     let always = not a.guard.has_value()
     let x = pattern(&g, p, a.pat, of, ms, a.pos)?
@@ -1914,6 +1949,7 @@ fn pattern(g: inout Gen, p: Prog, x: ast.Pat, of: Int, ms: [Int], pos: Pos) -> T
       if g.ts.kind(out.t) != STRUCT:
         return fail("E100", pos, "only a struct can be taken apart, not `" + g.ts.show(out.t) + "`")
       for f in a.fields:
+        g.notes.owner_at!(f.name.pos, out.t)
         let k = g.ts.field(out.t, f.name.s)
         return fail("E101", f.name.pos, "`" + g.ts.show(out.t) + "` has no field `" + f.name.s + "`") if k < 0
         for o in out.fields:
@@ -2103,7 +2139,7 @@ fn param_types(g: inout Gen, p: Prog, f: ast.Fun, env: Env) -> [Param] | Error:
   var out = []
   for x in f.params:
     let t = match x.ty:
-      ty: ast.Ty -> g.ts.ty_in!(p, ty, env, x.name.pos)?
+      ty: ast.Ty -> sure(&g, p, g.ts.ty_in!(p, ty, env, x.name.pos))?
       None -> env.own
     return fail("E101", x.name.pos, "`self` only works in a method") if t < 0
     if x.mode == ast.INOUT and g.ts.scoped(t):
@@ -2115,8 +2151,15 @@ fn at_call<T>(x: T | Error, pos: Pos) -> T | Error:
   match x:
     e: Error if e.code == "E126" -> fail(e.code, pos, e.msg)
     _ -> x
+# A type in a signature. In an editor, an error leaves the type open, so that the rest of the function still counts.
+fn sure(g: inout Gen, p: Prog, t: Int | Error) -> Int | Error:
+  if t is Error and t.code != "E126":
+    let start = g.start()
+    g.go_on!(p, t, start)?
+    return NEVER
+  t
 fn ret_type(g: inout Gen, p: Prog, f: ast.Fun, env: Env) -> Int | Error:
-  let t = g.ts.ty_in!(p, f.ret, env, f.name.pos)?
+  let t = sure(&g, p, g.ts.ty_in!(p, f.ret, env, f.name.pos))?
   return fail("E105", f.name.pos, "a function cannot return `" + g.ts.show(t) + "`") if g.ts.scoped(t)
   t
 fn fn_type(g: inout Gen, ps: [Param], ret: Int) -> Int:
@@ -2161,6 +2204,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
         l.gives = g.ts.is_cap(x.t)
         l.task = task
     bind(&g, l)
+    g.notes.type_at!(x.name.pos, x.name.mark, x.t)
   let v = block(&g, p, body, if ret == UNIT then DROP else ret)?
   let gives = if ret < 0 then v.t else ret
   g.fs[g.top].ret = gives
@@ -2170,7 +2214,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
     sig = ast.with_first("l %env", sig)
   if not g.fs[g.top].dead:
     let pos = body[body.len() - 1].pos
-    return fail("E100", pos, "this function must not return") if gives == NEVER
+    return fail("E100", pos, "this function must not return") if gives == NEVER and not g.notes.on
     give_back(&g, p, v, pos)?
   g.o!("hlt")
   sig.join(", ")
@@ -2451,7 +2495,7 @@ fn new_chan(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos
 # ------------------------------------------------------------- calls
 
 fn after_call(g: inout Gen, r: Str, ret: Int, mem: Local) -> V:
-  if ret == NEVER:
+  if ret == NEVER and not g.notes.on:
     g.o!("hlt")
     g.die!()
     return never()
@@ -2977,6 +3021,7 @@ fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Boo
 fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
   let module = g.fs[g.top].env.module
   let mark = replace(&g.call_mark, walk.head_mark(base))
+  let at = replace(&g.call_at, name_place(base))
   var v = unit()
   match base.kind:
     n: Name:
@@ -3002,7 +3047,13 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
       v = call_function(&g, p, f, args, mem, amp, pos)?
   g.leave_call!()
   g.call_mark = mark
+  g.call_at = at
   v
+# Where the name stands that a call is about
+fn name_place(e: Expr) -> Pos:
+  match e.kind:
+    m: ast.Member -> m.at
+    _ -> e.pos
 
 fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
   let k = module_of(&g, p, m.of[0])?
@@ -3113,6 +3164,14 @@ fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
   if not none.is_empty():
     return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
   let names = from.map(n => n.expect("a binding"))
+  if g.notes.on and g.notes.types_count:
+    let k = notes.key(g.call_at)
+    let before = g.notes.given.get(k) ?? notes.Given(pos: g.call_at, names: [], types: [])
+    if not before.types.contains(t):
+      var now = before
+      now.names.push!(names.map(n => n.s).join(" + "))
+      now.types.push!(t)
+      g.notes.given.set!(k, now)
   if g.ts.kind(t) == CAP:
     let v = variable(&g, p, names[0])?
     return g.project!(v, t)
@@ -3266,6 +3325,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   else:
     l = loc(&g, p, b)?
   let t = l.t
+  g.notes.owner_at!(e.at, t)
   let kind = g.ts.kind(t)
   let f = g.struct_fn(p, t, m)
   return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos) if f is emit.FnRef
@@ -4473,13 +4533,27 @@ fn drain(g: inout Gen, p: Prog) -> () | Error:
       g.job += 1
       if g.insts.len() > 20000:
         return fail("E119", p.funs[j.f.fun].name.pos, "too many versions of a generic function")
-      top(&g, p, j, j.sym)?
+      if g.notes.on:
+        let inner = reader.any(j.f.types, t => g.ts.has_param(t))
+        continue if inner and not j.view
+        # Generic code is shown as it stands, and checked with the types that it is used with.
+        g.notes.types_count = j.view or j.f.types.is_empty()
+        g.notes.errors_count = not inner
+      attempt(&g, p, j, j.sym)?
     else if g.helper_job < g.helper_jobs.len():
       let h = g.helper_jobs[g.helper_job]
       g.helper_job += 1
-      g.helper_body!(p, h)
+      if not g.notes.on:
+        g.helper_body!(p, h)
     else:
       break
+
+# `top`, or in an editor as much of it as works
+fn attempt(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
+  g.notes.no_giver = false
+  let done = top(&g, p, t, sym)
+  return g.go_on!(p, done, emit.Start()) if done is Error
+  ()
 
 # Checks every function that has no type parameters, whether or not anything calls it.
 fn check_all(g: inout Gen, p: Prog) -> () | Error:
@@ -4487,8 +4561,34 @@ fn check_all(g: inout Gen, p: Prog) -> () | Error:
     # Modules with a `#` are C headers.
     if not p.mods[m].name.starts_with("#"):
       for n in p.mods[m].decls.keys().sort():
-        check_decl(&g, p, m, n, p.mods[m].decls[n])?
+        let d = p.mods[m].decls[n]
+        let done = check_decl(&g, p, m, n, d)
+        if done is Error:
+          g.go_on!(p, done, emit.Start())?
+        if g.notes.on:
+          views(&g, p, m, n, d)
   drain(&g, p)
+# Asks for generic code with types that stand for its type parameters.
+fn views(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl):
+  if d.kind == prog.FUN:
+    view(&g, p, emit.FnRef(module: m, fun: d.at))
+  if d.kind == prog.STRUCT and n != "None":
+    let s = p.structs[d.at]
+    var ts = []
+    for x in s.generics:
+      ts.push!(g.ts.param!(x))
+    let t = g.ts.struct_of!(p, m, n, ts)
+    g.ts.finish!(p)
+    for f in s.funs.values():
+      view(&g, p, emit.FnRef(module: m, own: t, names: s.generics, types: ts, fun: f))
+fn view(g: inout Gen, p: Prog, of: emit.FnRef):
+  let own = p.funs[of.fun].generics
+  return if own.is_empty() and of.types.is_empty()
+  var f = of
+  for x in own:
+    f.names.push!(x.s)
+    f.types.push!(g.ts.param!(x.s))
+  g.jobs.push!(emit.Job(sym: "$view" + str(g.id!()), f: f, by_address: false, view: true))
 fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error:
   match d.kind:
     prog.FUN:
@@ -4499,7 +4599,9 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
       if s.generics.is_empty() and n != "None":
         let t = g.ts.struct_of!(p, m, n, [])
         let pos = if not s.fields.is_empty() then s.fields[0].name.pos else Pos()
-        g.ts.check!(p, t, pos)?
+        let fits = g.ts.check!(p, t, pos)
+        if fits is Error:
+          g.go_on!(p, fits, emit.Start())?
         g.ts.finish!(p)
         for f in s.funs.keys().sort():
           if p.funs[s.funs[f]].generics.is_empty():
@@ -4511,7 +4613,7 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
       if i is Int:
         name.s = n[0..i]
         name.mark = n[i + 1..n.len()].parse_int() ?? 0
-      top(&g, p, ConstUse(module: m, name: name), sym)?
+      attempt(&g, p, ConstUse(module: m, name: name), sym)?
     prog.BUNDLE:
       var open = []
       var out = []
@@ -4561,7 +4663,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
     var table = ""
     for i in 0..tests.len():
       let sym = "$test" + str(g.id!())
-      top(&g, p, TestCase(module: m, at: i), sym)?
+      attempt(&g, p, TestCase(module: m, at: i), sym)?
       let d = g.text!(reader.unescape(tests[i].name))
       let random = if tests[i].params.is_empty() then "0" else "1"
       table += "l {d}, l {sym}, l {random}, "
@@ -4574,7 +4676,9 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
   return output(&g, p) if at < 0 and entry == CHECK
   return fail("E121", Pos(file: 1, line: 1, col: 1), "there is no `fn main`") if at < 0
-  main_program(&g, p, emit.FnRef(module: m, fun: at))?
+  let done = main_program(&g, p, emit.FnRef(module: m, fun: at))
+  if done is Error:
+    g.go_on!(p, done, emit.Start())?
   drain(&g, p)?
   output(&g, p)
 # The entry point for a program that the runtime drives.
@@ -4619,6 +4723,7 @@ fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
 
 fn output(g: inout Gen, p: Prog) -> Output | Error:
   tasks.check(&g)?
+  return Output(ir: "", sites: []) if g.notes.on
   if not g.sites.is_empty():
     # Swap the entry point for one that computes the `comptime` values.
     g.out = g.out.replace("function w $water_main()", "function w $unused_main()")

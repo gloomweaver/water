@@ -3,6 +3,8 @@ import std.path
 import reader
 import ast
 import parser
+import fmt
+import repair
 import prog
 import types
 import emit
@@ -38,6 +40,21 @@ struct Host:
   marks: Int = 0
   log: [Expanded] = []
   running: Map<Str, Running> = Map()
+  # An editor goes on after errors, and collects them here with the names whose declarations have one.
+  loose: Bool = false
+  errors: [Error] = []
+  broken: [Str] = []
+
+  # Whether to go on without `part`
+  fn skip(self: inout Self, e: Error, part: Node) -> Bool:
+    return false if not self.loose
+    self.errors.push!(e)
+    let ks = part.kids
+    if ks.len() > 1 and ks[1].kind == reader.ID:
+      self.broken.push!(ks[1].text)
+    else if ks.len() > 1 and ks[1].is_op(":"):
+      self.broken.push!(ks[0].text)
+    true
 struct Loader:
   flags: [Str]
   limit: Int  # nanoseconds for one macro call or one `comptime` value
@@ -48,6 +65,9 @@ struct Loader:
   done: Map<Str, Int> = Map()
   loading: [Str] = []
   host: Host = Host()
+  # The items and the file of each module, for an editor
+  items: [[ast.Item]] = []
+  homes: [Int] = []
 
   # `path:line:col: error[code]: message`, with the source line
   fn show(self, e: Error) -> Str:
@@ -79,7 +99,8 @@ fn folder(p: Str) -> Str:
 # Reads `main` and everything it imports. The prelude is first and the main module is last.
 fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
   module(&l, "", "std/prelude.water", files.library("").expect("the prelude"))?
-  l.root = folder(main)
+  if l.root == "":
+    l.root = folder(main)
   let s = sys.fs.read(main) else(e):
     add_source(&l, main, "")
     return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
@@ -91,26 +112,45 @@ fn add_source(l: inout Loader, path: Str, s: Str) -> Int:
   l.sources.len() - 1
 
 fn module(l: inout Loader, name: Str, path: Str, s: Str, sys: cap System) -> Int | Error:
-  let top = reader.read(s, add_source(&l, path, s))?
+  let file = add_source(&l, path, s)
+  var top = Node(kind: reader.TOP, pos: Pos())
+  if l.host.loose:
+    let r = repair.read(s, file)
+    top = r.top
+    for e in r.errors:
+      l.host.errors.push!(e)
+  else:
+    top = reader.read(s, file)?
   # Imports come first, because macros from other modules decide how the rest parses.
   let imports = top.kids.filter(g => not g.kids.is_empty() and (g.kids[0].text == "import" or g.kids[0].text == "#import"))
   var m = prog.Module(name: name)
   var macros = Macros()
-  for it in parser.parse_plain(Node(kind: reader.TOP, pos: top.pos, kids: imports))?:
-    let i = it.kind
-    if i is ast.Import:
-      add_import(&l, i, path, &m, &macros)?
+  for g in imports:
+    let done = import_group(&l, g, path, &m, &macros)
+    if done is Error:
+      return done if not l.host.skip!(done, g)
+      l.host.broken.push!(g.kids[g.kids.len() - 1].text)
   let me = l.p.mods.len()
   let own = parser.collect_macros(top, me)
   for e in own.entries:
     macros.set!(e.key, e.value)
   let items = expand(&l, top, m, macros)?
   for it in items:
-    add_item(&l.p, &m, it)?
+    let done = add_item(&l.p, &m, it)
+    if done is Error:
+      return done if not l.host.skip!(done, top)
   l.p.mods.push!(m)
+  if l.host.loose:
+    l.items.push!(items)
+    l.homes.push!(file)
   l.macros.push!(own)
   me
 
+fn import_group(l: inout Loader, g: Node, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
+  for it in parser.parse_plain(Node(kind: reader.TOP, pos: g.pos, kids: [g]))?:
+    let i = it.kind
+    if i is ast.Import:
+      add_import(&l, i, path, &m, &macros)?
 fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
   var k = 0
   var name = i.path
@@ -144,6 +184,9 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   let decls = cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.process) else(e):
     return fail("E123", pos, e.msg)
   l.p.mods.push!(prog.Module(name: home, decls: decls))
+  if l.host.loose:
+    l.items.push!([])
+    l.homes.push!(-1)
   l.macros.push!(Macros())
   l.done.set!(key, k)
   k
@@ -252,7 +295,8 @@ fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
 # Parses a module. Each macro that runs code becomes a program that stays alive to answer calls.
 fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap System) -> [ast.Item] | Error:
   # The handler has these to itself while it is there.
-  var host = replace(&l.host, Host())
+  let loose = l.host.loose
+  var host = replace(&l.host, Host(loose: loose))
   var p = replace(&l.p, Prog())
   let made = expand_with(&host, &p, top, me, macros, l.limit, None, 0)
   l.host = host
@@ -279,6 +323,8 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       host = h
       p = q
       out
+    fn skip(e: Error, part: Node) -> Bool:
+      host.skip!(e, part)
   match part:
     n: Node -> Made(tree: [parser.expand_tree(n, macros, depth)?])
     None -> Made(items: parser.parse(top, macros, true)?)
@@ -373,6 +419,8 @@ fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [a
       note_call(&host, &p, mark, call, name, m)
     fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
       fail("E093", call.pos, "code that macros run cannot use `{call.text}`, because that macro runs code itself")
+    fn skip(e: Error, part: Node) -> Bool:
+      false
   parser.parse(top, macros, true)
 
 # How much is in each table, so that a module can be taken out again
@@ -387,6 +435,37 @@ fn truncate(p: inout Prog, n: [Int]):
   emit.cut(&p.bundles, n[5])
   emit.cut(&p.aliases, n[6])
   emit.cut(&p.consts, n[7])
+
+# ------------------------------------------------------------- formatting rules
+
+# The rules of the macros that `path` imports. What cannot be found or read has none.
+fn known_rules(path_: Str, text: Str, fs: cap Fs) -> fmt.Rules:
+  var out = Map()
+  for g in groups(text):
+    continue if g.kids[0].text != "import" or g.kids.len() < 2
+    var name = ""
+    for k in g.kids[1..g.kids.len()]:
+      break if k.text == "as"
+      name += k.text
+    let s = module_text(path_, name)
+    if s is Str:
+      fmt.rules(groups(s), &out)
+  out
+fn groups(text: Str) -> [reader.Node]:
+  match reader.read(text, 0):
+    n: reader.Node -> n.kids
+    reader.Error -> []
+# Paths start at the folder of the main file, which can be the one of this file or any around it.
+fn module_text(from: Str, name: Str, fs: cap Fs) -> Str?:
+  let s = files.library(name)
+  return s if s is Str
+  var dir = folder(from)
+  while true:
+    let s = fs.read(path.join(dir, name.replace(".", "/") + ".water"))
+    return s if s is Str
+    return None if dir == "" or dir == "/"
+    dir = folder(dir[0..dir.len() - 1])
+  None
 
 # ------------------------------------------------------------- programs that run while the compiler works
 
@@ -462,6 +541,35 @@ fn compile(main: Str, entry: Int, release: Bool, flags: [Str], limit: Int, sys: 
   match code:
     s: Str -> s
     e: Error -> IoError(msg: l.show(e))
+
+# What an editor wants to know about a program: the checker with its notes, and all errors.
+struct Look:
+  l: Loader
+  g: emit.Gen
+# `root` is the folder that imports start from, or empty for the one of `main`.
+fn look(main: Str, root: Str, flags: [Str], limit: Int, sys: cap System) -> Look:
+  var l = Loader(flags: flags, limit: limit, root: root, host: Host(loose: true))
+  let loaded = load(&l, main)
+  if loaded is Error:
+    l.host.errors.push!(loaded)
+  for r in l.host.running.values():
+    sys.process.stop(r.child)
+  l.host.running = Map()
+  var ts = types.new()
+  ts.loose = true
+  var g = emit.new(ts, Map<Str, emit.Result>(), false)
+  g.notes.on = true
+  for e in l.host.errors:
+    g.notes.error!(e)
+  for n in l.host.broken:
+    g.notes.broken.set!(n, true)
+  if l.p.mods.len() > 0:
+    let done = gen.program(&g, l.p, gen.CHECK)
+    if done is Error:
+      g.notes.error!(done)
+  for e in g.ts.errors:
+    g.notes.error!(e)
+  Look(l: l, g: g)
 
 fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, sys: cap System) -> Str | Error:
   load(&l, main)?

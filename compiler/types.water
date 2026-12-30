@@ -127,6 +127,9 @@ struct Types:
   depth: Int = 0  # of `check`
   pending: [Int] = []  # types without a layout
   has_later: Bool = false
+  # An editor goes on after errors in fields, and finds them here. Such a field has the type NEVER.
+  loose: Bool = false
+  errors: [reader.Error] = []
 
   fn scalar(self: inout Self, name: Str, size: Int, heap: Bool, ptr: Bool):
     self.enter!(name, Info(kind: SCALAR, key: name, size: size, align: min(max(size, 1), 8), heap: heap, ptr: ptr))
@@ -365,6 +368,15 @@ struct Types:
       CAPS -> if key then "cap {{" + ps.join(" + ") + "}}" else "cap " + name
       _ -> "Chan" + args
 
+  # A type that stands for a type parameter, for an editor that shows generic code. Nothing is known about it.
+  fn param(self: inout Self, name: Str) -> Int:
+    let id = "::" + name
+    let key = "param " + name
+    return self.spelled[key] if self.spelled.has(key)
+    self.enter!(key, Info(kind: STRUCT, id: id, key: key, decl: -1, checked: true, known: true, size: 8, heap: true, ptr: true))
+  fn has_param(self, t: Int) -> Bool:
+    self.all[t].kind == STRUCT and self.all[t].decl < 0 or reader.any(self.all[t].parts, m => self.has_param(m))
+
   # ---- types that come from a later use
 
   # A type that nothing has settled yet, such as that of the elements after `var xs = []`. The first use that says what it is
@@ -433,9 +445,9 @@ struct Types:
     let env = self.env_of(p, t)
     let d = self.all[t].decl
     for f in p.structs[d].fields:
-      let x = self.resolve!(p, f.ty, env) else(e):
-        break
-      self.all[t].fields.push!(Field(name: f.name.s, ty: x))
+      let found = self.resolve!(p, f.ty, env)
+      break if found is Error and not self.loose
+      self.all[t].fields.push!(Field(name: f.name.s, ty: found.value_or(NEVER)))
   # What the types in a struct's declaration mean
   fn env_of(self, p: Prog, t: Int) -> Env:
     let i = self.all[t]
@@ -683,7 +695,10 @@ struct Types:
         let env = self.env_of(p, t)
         let d = self.all[t].decl
         for f in p.structs[d].fields:
-          let x = self.ty_in!(p, f.ty, env, f.name.pos)?
+          let x = self.ty_in!(p, f.ty, env, f.name.pos) else(e):
+            return e if not self.loose
+            self.errors.push!(e)
+            continue
           return reader.fail("E105", f.name.pos, "a struct cannot hold `" + self.show(x) + "`") if self.scoped(x)
       return self.finite!(p, t, [], pos)
     let what = match kind:

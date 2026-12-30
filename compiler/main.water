@@ -1,6 +1,7 @@
 # The command line
 import std.path
 import driver
+import look
 import files
 import fmt
 import gen
@@ -31,6 +32,17 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
     return 0
   return format(all[1..all.len()]) if command == "fmt"
   return outcomes(all.get(1).value_or("")) if command == "syntax-outcomes"
+  if command == "look":
+    let x = driver.look(all[1], "", [], 10000000000)
+    for e in x.g.notes.errors:
+      io.print(x.l.show(e))
+    io.print("{x.g.notes.errors.len()} errors, {x.g.notes.types.len()} types, {x.g.notes.owners.len()} owners, {x.g.notes.given.len()} calls, {x.g.notes.never.len()} dead")
+    let i = look.index(x, reader.Pos())
+    io.print("{i.defs.len()} defs, {i.refs.len()} refs")
+    for f in 0..x.l.sources.len():
+      for w in look.warnings(x, i, f):
+        io.print("{x.l.sources[f].path}:{w.pos.line}:{w.pos.col}: {w.code}: {w.msg}")
+    return 0
   var a = all
   var release = false
   if command == "build" or command == "check":
@@ -111,7 +123,7 @@ fn format(a: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
 # Whether the file is as it should be now
 fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool | IoError:
   let old = sys.fs.read(if f == "-" then "/dev/stdin" else f)?
-  let new = fmt.format(old, known_rules(f, old)) else(e):
+  let new = fmt.format(old, driver.known_rules(f, old)) else(e):
     return bad(driver.show(f, old, e))
   if check:
     if new != old:
@@ -123,35 +135,6 @@ fn format_file(f: Str, check: Bool, io: cap Io, sys: cap driver.System) -> Bool 
   else if new != old:
     sys.fs.write(f, new)?
   true
-
-# The rules of the macros that `path` imports. What cannot be found or read has none.
-fn known_rules(path_: Str, text: Str, fs: cap Fs) -> fmt.Rules:
-  var out = Map()
-  for g in groups(text):
-    continue if g.kids[0].text != "import" or g.kids.len() < 2
-    var name = ""
-    for k in g.kids[1..g.kids.len()]:
-      break if k.text == "as"
-      name += k.text
-    let s = module_text(path_, name)
-    if s is Str:
-      fmt.rules(groups(s), &out)
-  out
-fn groups(text: Str) -> [reader.Node]:
-  match reader.read(text, 0):
-    n: reader.Node -> n.kids
-    reader.Error -> []
-# Paths start at the folder of the main file, which can be the one of this file or any around it.
-fn module_text(from: Str, name: Str, fs: cap Fs) -> Str?:
-  let s = files.library(name)
-  return s if s is Str
-  var dir = driver.folder(from)
-  while true:
-    let s = fs.read(path.join(dir, name.replace(".", "/") + ".water"))
-    return s if s is Str
-    return None if dir == "" or dir == "/"
-    dir = driver.folder(dir[0..dir.len() - 1])
-  None
 
 # Hidden command for tests/syntax/differential.py: sources in, one outcome per line out
 fn outcomes(layer: Str, io: cap Io, fs: cap Fs) -> Int | IoError:

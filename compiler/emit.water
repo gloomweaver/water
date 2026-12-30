@@ -13,6 +13,7 @@ import ast
 import prog
 import types
 import builtin
+import notes
 
 type Pos = reader.Pos
 type Error = reader.Error
@@ -195,6 +196,7 @@ struct Job:
   sym: Str
   f: FnRef
   by_address: Bool
+  view: Bool = false  # generic code as it stands, for an editor
 struct HelperJob:
   sym: Str
   kind: Str
@@ -316,6 +318,22 @@ struct Opened:
   t: Int
   pos: Pos
 
+# Where a statement begins
+struct Start:
+  top: Int = -1
+  locals: Int = 0
+  cleanups: Int = 0
+  loops: Int = 0
+  blocks: Int = 0
+  uses: Int = 0
+  pins: Int = 0
+  multi: Int = 0
+  depth: Int = 0
+  opens: Int = 0
+  busy: Int = 0
+  mark: Int = 0
+  moved: [Moved] = []
+
 # `comptime` code without a result is collected, and the output is then a program that runs it.
 struct Gen:
   ts: types.Types
@@ -364,6 +382,8 @@ struct Gen:
   cdefs: Str = ""
   cnames: Map<Str, Str> = Map()
   lent_fns: [LentFn] = []
+  notes: notes.Notes = notes.Notes()
+  call_at: Pos = Pos()  # the name that is called
 
   # ---- writing IR
 
@@ -377,6 +397,7 @@ struct Gen:
     self.n += 1
     self.n
   fn o(self: inout Self, line: Str):
+    return if self.notes.on
     self.fs[self.top].body += "\t"
     self.fs[self.top].body += line
     self.fs[self.top].body += "\n"
@@ -384,6 +405,7 @@ struct Gen:
   fn op(self: inout Self, class: Str, rest: Str) -> Str:
     self.n += 1
     let t = "%t" + str(self.n)
+    return t if self.notes.on
     self.fs[self.top].body += "\t"
     self.fs[self.top].body += t
     self.fs[self.top].body += " ="
@@ -454,6 +476,43 @@ struct Gen:
     self.text!(place_of(p, pos))
   fn tag(self: inout Self, t: Int) -> Str:
     str(self.ts.tag!(t))
+
+  # ---- going on after an error, for an editor
+
+  fn start(self) -> Start:
+    let f = self.top
+    return Start() if f < 0
+    Start(top: f, locals: self.fs[f].locals.len(), cleanups: self.fs[f].cleanups.len(), loops: self.fs[f].loops.len(), blocks: self.fs[f].blocks.len(), uses: self.fs[f].uses.len(), pins: self.fs[f].pins.len(), multi: self.fs[f].multi.len(), depth: self.fs[f].depth, opens: self.opens.len(), busy: self.busy.len(), mark: self.call_mark, moved: self.fs[f].moved)
+  # Notes an error and forgets everything since `s`. Gives the error back if the first one has to end the work.
+  fn go_on(self: inout Self, p: Prog, e: Error, s: Start) -> () | Error:
+    return e if not self.notes.on
+    self.notes.error!(e)
+    cut(&self.fs, s.top + 1)
+    self.top = s.top
+    cut(&self.opens, s.opens)
+    cut(&self.busy, s.busy)
+    self.call_mark = s.mark
+    self.hint = []
+    self.hint_modes = []
+    self.task = false
+    self.task_ok = false
+    self.task_uses = []
+    self.borrows = false
+    self.ts.depth = 0
+    self.ts.finish!(p)
+    return if s.top < 0
+    let f = s.top
+    cut(&self.fs[f].locals, s.locals)
+    cut(&self.fs[f].cleanups, s.cleanups)
+    cut(&self.fs[f].loops, s.loops)
+    cut(&self.fs[f].blocks, s.blocks)
+    cut(&self.fs[f].uses, s.uses)
+    cut(&self.fs[f].pins, s.pins)
+    cut(&self.fs[f].multi, s.multi)
+    cut(&self.fs[f].busy, s.multi)
+    self.fs[f].depth = s.depth
+    self.fs[f].moved = s.moved
+    self.fs[f].dead = false
 
   # ---- types
 
@@ -729,7 +788,7 @@ struct Gen:
   # Converts to a wider union, or checks that the types agree.
   fn conv(self: inout Self, p: Prog, v: sink V, t: Int, pos: Pos) -> V | Error:
     var x = v
-    if x.t == NEVER or self.ts.same(x.t, t):
+    if x.t == NEVER or self.ts.same(x.t, t) or t == NEVER and self.notes.on:
       x.t = self.ts.real(t)
       return x
     if self.ts.open(x.t) or self.ts.open(t):
@@ -1071,7 +1130,7 @@ struct Gen:
     self.version!(p, f, false)
   fn struct_fn(self, p: Prog, t: Int, name: Str) -> FnRef?:
     let i = self.ts.all[t]
-    return None if i.kind != STRUCT or t == NONE
+    return None if i.kind != STRUCT or t == NONE or i.decl < 0
     return None if not p.structs[i.decl].funs.has(name)
     FnRef(module: i.module, own: t, names: p.structs[i.decl].generics, types: i.parts, fun: p.structs[i.decl].funs[name])
 
