@@ -156,6 +156,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "memory" -> memory(j, set)
     "check" -> check(j, set, w)
     "lint" -> lint(j, set, w)
+    "init" -> init(set)
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
     "option" -> option(j, set, w)
@@ -247,6 +248,33 @@ fn options(jobs: inout [Job]):
     jobs.push!(Job(kind: "option", name: command + " --macro-timeout=1", src: value, want: "E130"))
   for bad in ["0", "x", ""]:
     jobs.push!(Job(kind: "option", name: "check --macro-timeout=" + bad, src: spin, want: "--macro-timeout needs"))
+  jobs.push!(Job(kind: "init", name: "water init"))
+# Starts projects in a new folder and in one with files, and looks at what they got.
+fn init(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/new/my app"
+  let file = dir + "/main.water"
+  let made = water(set, [], ["init", dir], "")?
+  return "  code {made.code}\n{made.err}" if made.code != 0
+  return "  does not say `cd '{dir}'`\n{made.out}" if not made.out.contains("  cd '{dir}'\n  water run main.water\n  water test main.water\n")
+  for command in ["lint", "check", "fmt --check", "test", "run"]:
+    var args = command.split(" ")
+    args.push!(file)
+    let o = water(set, [], args, "")?
+    return "  {command}: code {o.code}\n{o.out}{o.err}" if o.code != 0
+    return "  {command} says\n{o.out}{o.err}" if command != "test" and (o.err != "" or o.out != (if command == "run" then "Hello, world!\n" else ""))
+  sys.fs.write(file, "mine")?
+  let again = water(set, [], ["init", dir], "")?
+  return "  a second time: code {again.code}" if again.code != 1 or not again.err.contains("already there")
+  return "  overwrites main.water" if sys.fs.read(file)? != "mine"
+  # In the folder itself, with a `.gitignore`
+  sys.fs.remove(file)?
+  sys.fs.write(dir + "/.gitignore", "mine")?
+  let here = sys.proc.capture(["sh", "-c", "w=$(realpath \"$0\") && cd \"$1\" && \"$w\" init .", set.water, dir], "")?
+  return "  `init .`: code {here.code}\n{here.err}" if here.code != 0 or here.out.contains("cd ") or not sys.fs.info(file).has_value()
+  return "  overwrites .gitignore" if sys.fs.read(dir + "/.gitignore")? != "mine"
+  for args in [["init"], ["init", "--help"], ["init", "a", "b"]]:
+    return "  {args.join(" ")} works" if water(set, [], args, "")?.code != 1
+  ""
 fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let file = "{set.dir}/o{w}.water"
   sys.fs.write(file, j.src)?

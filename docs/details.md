@@ -18,12 +18,13 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 
 * Versions are `0.MINOR.PATCH`. A new minor version may break programs, and [CHANGELOG.md](../CHANGELOG.md) says how. A new patch version only fixes things.
 * The version is in `compiler/main.water`. A tag with the same version, such as `v0.1.0`, starts `.github/workflows/release.yml`. It builds and tests on
-  every platform, and publishes the archives with their checksums if all of that works.
-* After a release, its `SHA256SUMS` becomes `bootstrap.sums`. **Until then, `compiler/` cannot use anything new in the language.** A new feature
+  every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. `editors/vscode/package.json` has the same version.
+* After a release, the lines of its `SHA256SUMS` about archives become `bootstrap.sums`. **Until then, `compiler/` cannot use anything new in the language.** A new feature
  is released first, and the compiler uses it afterwards. If the release before can no longer read `compiler/`, `from-rust.sh` needs one more step.
 
 | Command | Does |
 | --- | --- |
+| `water init folder` | start a project with a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
 | `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg` |
 | `water run file.water [args...]` | compile and run |
 | `water check file.water` | report errors only |
@@ -70,7 +71,7 @@ bundles and auto-threading, tasks with
 - A handler for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. Calling one that is
   missing stops the program. A handler for any other capability needs all of its functions.
 - Capabilities had other names in 0.1.0: `Io` is now `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` belongs to `Fs`,
-  `Udp` to `Net`, and `Ffi` is `Ffi.Unsafe`. The old ones work until the next release, with their old errors, and `water check` names each use.
+  `Udp` to `Net`, and `Ffi` is `Ffi.Unsafe`. The old ones work until 0.3.0, with their old errors, and `water check` names each use.
 - `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
   `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
 - `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`

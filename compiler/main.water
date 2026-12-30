@@ -5,11 +5,12 @@ import lsp
 import fmt
 import gen
 import parser
+import reader
 
 # The only place with the version. CHANGELOG.md says what it means.
-const VERSION = "0.1.0"
+const VERSION = "0.2.0"
 
-const USAGE = "usage: water <command> [options] file.water\n\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water             run the file's tests\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  lsp                         answer an editor over standard input and output\n  --version                   print the version\n\n  --release, with build or check, rejects `dbg`.\n  Before the file name:\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
+const USAGE = "usage: water <command> [options] file.water\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water             run the file's tests\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  lsp                         answer an editor over standard input and output\n  --version                   print the version\n\n  --release, with build or check, rejects `dbg`.\n  Before the file name:\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
 
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
@@ -30,6 +31,8 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
     return 0
   return format(all[1..all.len()]) if command == "fmt"
   return outcomes(all.get(1).value_or("")) if command == "syntax-outcomes"
+  if command == "init":
+    return if all.len() == 2 and all[1] != "" and not all[1].starts_with("-") then init(all[1]) else bad(USAGE)
   if command == "lsp":
     # Editors add options of their own, such as `--stdio`.
     return lsp.serve()
@@ -102,6 +105,36 @@ fn run(all: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
       let status = sys.process.run(words)
       sys.files.remove(exe)?
       status
+
+# What `water init` writes. The tests check that it stays formatted, and has no warnings.
+const FIRST = "fn greeting(name: Str) -> Str:\n  \"Hello, {{name}}!\"\n\nfn main(io: cap Stdio):\n  io.print(greeting(\"world\"))\n\ntest \"greets by name\":\n  assert(greeting(\"Ada\") == \"Hello, Ada!\")\n"
+# `water build main.water` makes `main`.
+const IGNORED = "/main\n"
+
+# Starts a project in a folder, which may be there already. It never changes a file.
+fn init(dir: Str, io: cap Io, sys: cap driver.System) -> Int | IoError:
+  let file = path.join(dir, "main.water")
+  return bad("{file} is already there; nothing was changed") if driver.exists(file, sys.files)
+  let _ = path.make_dirs(dir) else(e):
+    return bad(e.msg)
+  driver.write(file, FIRST)?
+  io.print("made {file}")
+  let ignore = path.join(dir, ".gitignore")
+  if not driver.exists(ignore, sys.files):
+    driver.write(ignore, IGNORED)?
+    io.print("made {ignore}")
+  io.print("\nNow try:")
+  if dir != ".":
+    io.print("  cd {quoted(dir)}")
+  io.print("  water run main.water\n  water test main.water")
+  0
+# A path as a shell reads it
+fn quoted(s: Str) -> Str:
+  for i in 0..s.len():
+    let c = s[i]
+    if not reader.id_char(c) and c != U8('/') and c != U8('.') and c != U8('-'):
+      return "'" + s.replace("'", "'\\''") + "'"
+  s
 
 fn format(a: [Str], io: cap Io, sys: cap driver.System) -> Int | IoError:
   let check = a.get(0).value_or("") == "--check"

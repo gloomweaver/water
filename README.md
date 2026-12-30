@@ -46,8 +46,8 @@ There are programs for Linux (arm64 and x86-64, with glibc 2.39 or newer) and ma
 `xcode-select --install` on macOS. With `clang`, `--release` makes faster programs.
 
 ```sh
-name=water-0.1.0-linux-arm64    # or water-0.1.0-linux-x86-64, or water-0.1.0-macos-arm64
-curl -LO https://github.com/gloomweaver/water/releases/download/v0.1.0/$name.tar.gz
+name=water-0.2.0-linux-arm64    # or water-0.2.0-linux-x86-64, or water-0.2.0-macos-arm64
+curl -LO https://github.com/gloomweaver/water/releases/download/v0.2.0/$name.tar.gz
 tar -xzf $name.tar.gz
 export PATH="$PWD/$name:$PATH"
 ```
@@ -55,13 +55,14 @@ export PATH="$PWD/$name:$PATH"
 Then:
 
 ```sh
-echo 'fn main(io: cap Stdio):
-  io.print("Hello, world!")' > hello.water
-water run hello.water
+water init hello
+cd hello
+water run main.water
 ```
 
 | Command | Does |
 | --- | --- |
+| `water init folder` | start a project; `.` is the current folder |
 | `water run file.water` | compile and run |
 | `water build file.water -o out` | make a program; add `--release` for the real thing |
 | `water check file.water` | only report errors |
@@ -69,7 +70,7 @@ water run hello.water
 | `water fmt file.water` | format the file |
 | `water lint file.water` | report all errors, and what is unused or never runs |
 
-There is an extension for VS Code in [editors/vscode](editors/vscode/README.md). Other editors can use `water lsp`.
+There is an [extension for VS Code](editors/vscode/README.md) with each release. Other editors can use `water lsp`.
 
 ### Build it yourself
 

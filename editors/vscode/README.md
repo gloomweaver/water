@@ -11,16 +11,14 @@ Everything except the colors comes from the compiler itself, which the extension
 
 ## Install
 
-It is not in the marketplace. With Node.js 22 or newer:
+1. [Install Water](../../README.md#install), 0.2.0 or newer.
+2. Download [water.vsix](https://github.com/gloomweaver/water/releases/latest/download/water.vsix) from the latest release.
+3. `code --install-extension water.vsix`, or "Extensions: Install from VSIX..." in the command palette (⇧⌘P or Ctrl+Shift+P).
 
-```sh
-cd editors/vscode
-npm ci
-npm run package
-code --install-extension water-*.vsix
-```
+If VS Code does not find `water`, put its path into the setting `water.path`. The extension is not in the marketplace, so it does not
+update by itself.
 
-`water` has to be on your `PATH`, or its place in the setting `water.path`. It has to be new enough to know `water lsp`.
+To build it instead, with Node.js 22 or newer: `cd editors/vscode && npm ci && npm run package`.
 
 ## Safety
 

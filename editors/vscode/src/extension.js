@@ -1,5 +1,6 @@
 // Starts `water lsp` and connects it to the editor. Everything about the language itself is in the compiler.
 const { execFile } = require('node:child_process')
+const fs = require('node:fs')
 const vscode = require('vscode')
 const { LanguageClient } = require('vscode-languageclient/node')
 
@@ -20,9 +21,17 @@ function problem(path) {
   })
 }
 
+// An editor that was not started from a terminal may not have Homebrew's folder in its PATH.
+function compiler() {
+  const path = settings().get('path') || 'water'
+  if (path !== 'water') return path
+  const inPath = (process.env.PATH || '').split(':').some(dir => dir && fs.existsSync(`${dir}/water`))
+  return inPath ? path : ['/opt/homebrew/bin/water', '/home/linuxbrew/.linuxbrew/bin/water'].find(p => fs.existsSync(p)) || path
+}
+
 async function start() {
   if (!vscode.workspace.isTrusted) return
-  const path = settings().get('path') || 'water'
+  const path = compiler()
   const wrong = await problem(path)
   if (wrong) {
     output.warn(wrong)

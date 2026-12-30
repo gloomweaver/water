@@ -3,14 +3,14 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
-## Unreleased
+## 0.2.0
 
 **Programs need changes for these:**
 
 * `cap Fs`, `cap Net` and `cap Env` have errors of their own: `FsError`, `NetError` and `EnvError` in place of `IoError` and `None`.
 * Capabilities come after the other parameters. C functions take `ffi` last, or not at all.
-* `Io` is now `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` is part of `Fs`, `Udp` of `Net`, and `Ffi` is `Ffi.Unsafe`. The old names work until the
-  next release, and `water check` lists them.
+* `Io` is now `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` is part of `Fs`, `Udp` of `Net`, and `Ffi` is `Ffi.Unsafe`. The old names work until
+  0.3.0, and `water check` lists them.
 
 **New:**
 
@@ -18,7 +18,9 @@ fixes things.
 * `private` fields, `impl Cap for Struct`, and capabilities in structs.
 * `Stdio.read` and `Stdio.write` for exact bytes, and `Proc.exit`.
 * `io.FileSource` and `io.FileSink` read and write open files in small steps.
-* `water lsp`, a language server, and an extension for VS Code in `editors/vscode`.
+* `water init folder` starts a project: a program with a test, and a `.gitignore`. `water init .` uses the current folder.
+* `water lsp`, a language server, and an extension for VS Code: `water.vsix`. How to install it is in
+  [its README](https://github.com/gloomweaver/water/blob/main/editors/vscode/README.md).
 * `water lint` reports every error of a file, and warnings.
 
 ## 0.1.0
