@@ -720,7 +720,7 @@ fn family(v: View, t: Int) -> Str:
     types.ARRAY -> "array"
     types.INTEGER -> "int"
     types.SIMD -> if i.flag then "mask" else "simd"
-    types.CAP -> if limits.slots(i.id).is_empty() then "" else "cap"
+    types.CAP -> if i.id == "::Sync" then "sync" else if limits.slots(i.id).is_empty() then "" else "cap"
     _ -> ""
 
 # Where a file of the program is. The standard library is part of the compiler, so its files are written down to be read.
@@ -1260,8 +1260,11 @@ fn members(v: View, t: Int, out: inout [Json]):
         if not x.params.is_empty() and x.params[0].name.s == "self":
           add_def(v, x.name.pos, "1", &out)
     types.CAP:
+      # Programs do not call `allow` of `Sync` themselves.
       for f in p.caps[i.decl].funs:
-        add_def(v, f.name.pos, "0", &out)
+        if i.id != "::Sync":
+          add_def(v, f.name.pos, "0", &out)
+      known_methods(v, t, &out)
     types.CAPS:
       for c in i.parts:
         out.push!(entry(types.snake(types.short(v.x.g.ts.all[c].id)), 5, shown(v, c), "", "0"))
@@ -1279,11 +1282,13 @@ fn members(v: View, t: Int, out: inout [Json]):
             let how = look.member_pos(v.x, t, name[head.len()..name.len()])
             if how is Pos:
               out.push!(entry(name[head.len()..name.len()], 2, method_head(v, how), comment(v.i, how), "1"))
-      let of = family(v, t)
-      if of != "":
-        for x in known.all():
-          if x.of == of:
-            out.push!(entry(x.name, 2, x.how, x.what, "1"))
+      known_methods(v, t, &out)
+fn known_methods(v: View, t: Int, out: inout [Json]):
+  let of = family(v, t)
+  return if of == ""
+  for x in known.all():
+    if x.of == of:
+      out.push!(entry(x.name, 2, x.how, x.what, "1"))
 fn method_head(v: View, p: Pos) -> Str:
   let d = v.i.def_of(p)
   if d < 0 then "" else head_of(v, v.i.defs[d])

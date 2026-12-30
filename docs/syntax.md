@@ -562,6 +562,7 @@ What a limit does not name is not allowed, so neither of these can read anything
 | `Proc` | `exec`: programs, as they are written in the call. `exit: true` |
 | `Stdio` | written `Stdio.stdin()`, `Stdio.stdout()` and `Stdio.stderr()`, or `Stdio.limit(stdout: true, stderr: true)` |
 | `Clock` | `monotonic_only: true` |
+| `Sync` | `read: true` for `read`, `write: true` for `lock`, `write` and `set` |
 
 [permissions.md](permissions.md) has the rules in detail.
 
@@ -805,7 +806,7 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 
 * **Lifetime:** Leaving the block around the `with` waits until every task of the scope has finished, whether the block ends normally, through `return`, `break` or `continue`, or through `?`. A task never outlives its scope.
 * **Signatures:** A function that starts tasks in its caller's scope takes `scope: cap Scope`, which can be auto-threaded. A function that binds `Scope.default()` itself needs no parameter, because all of its tasks end before it returns.
-* **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. A channel is the one exception (below).
+* **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. Channels and locks are the way to share something (below).
 * **Capabilities:** The function literal written directly in `scope.spawn(...)` may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7), except the one in `scope.on_exit(...)`. The rules are below.
 * **Results:** `spawn` returns `()`. Results travel through channels.
 * **Threads:** Tasks are light, so a program can have many thousands. They share a few threads of the system, as many as there are cores. A task that waits for a channel, a connection or the clock makes room for others, and may go on in another thread. One that computes for long, or waits for a file or for C code, does not hold up the rest: another thread takes over.
@@ -829,7 +830,7 @@ fn serve(jobs: [Job], io: cap Stdio):
 
 Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, `with name = value` and other handlers:
 
-* **No changing variables:** A task can use the system's capabilities, which work from several tasks at once, and handlers that use no `var`, `inout` parameter or arena from outside, not even to read it. A handler that uses such a handler is rejected too. To collect something from tasks, let the handler send it through a channel.
+* **No changing variables:** A task can use the system's capabilities, which work from several tasks at once, and handlers that use no `var`, `inout` parameter or arena from outside, not even to read it. A handler that uses such a handler is rejected too. To collect something from tasks, let the handler send it through a channel, or keep it in a [`Mutex`](#shared-values-cap-sync).
 * **Lifetime:** A capability that a task uses must be bound before the task's scope, so that it is still there when the scope waits.
 
 A function shows neither fact in its signature. If `fn work(log: cap Log)` uses `log` in a task, the error appears at the call that passes a handler with a changing variable, even if there are other functions in between. `[choice]`
@@ -896,6 +897,65 @@ let ch = Chan.new<Int>(capacity: 8)
 * **Memory:** The channel is freed with its last handle, together with the values nobody received. Two channels that hold each other are never freed.
 * **Element types:** `T` cannot be `ClosedErr` or `EmptyErr`, or a union with one of them, because the result of `recv` would be ambiguous. Such an error can be sent inside a struct, such as `Some<T>`. Capabilities and arenas cannot be sent.
 
+#### Shared Values (`cap Sync`)
+
+A `Mutex<T>` or an `RwLock<T>` holds a value that several tasks use and change. `cap Sync` opens it for the time of one function:
+
+```water
+struct Issue:
+  id: Int
+  title: Str
+  open: Bool = true
+
+fn add(issues: RwLock<[Issue]>, title: Str, sync: cap Sync) -> Int:
+  sync.write(issues, fn(all: inout [Issue]) -> Int:
+    let id = all.len()
+    all.push!(Issue(id: id, title: title))
+    id
+  )
+
+fn title(issues: RwLock<[Issue]>, id: Int, sync: cap Sync) -> Str?:
+  sync.read(issues, fn(all: [Issue]) -> Str?:
+    (all.get(id)?).title
+  )
+
+fn main(io: cap Stdio, sync: cap Sync):
+  let issues = RwLock<[Issue]>.new([])
+  fill(issues)
+  io.print("{sync.read(issues, all => all.len())} issues")
+
+fn fill(issues: RwLock<[Issue]>, sync: cap Sync):
+  with scope = Scope.default()
+  for n in 0..10:
+    scope.spawn(fn():
+      let _ = add(issues, "Issue {n}")
+    )
+
+```
+
+| Operation | For | The function gets | At the same time |
+| --- | --- | --- | --- |
+| `sync.lock(m, f)` | `Mutex<T>` | `T` or `inout T` | nobody else |
+| `sync.read(m, f)` | `RwLock<T>` | `T`, which it cannot change | other `read`s |
+| `sync.write(m, f)` | `RwLock<T>` | `T` or `inout T` | nobody else |
+| `sync.set(m, value)` | both | | nobody else |
+
+* **Making one:** `Mutex.new(value)` and `RwLock.new(value)` need no capability. Where the value does not show its type, the expected one does: `let names: Mutex<[Str]> = Mutex.new([])`, or `Mutex<[Str]>.new([])`.
+* **Which one:** An `RwLock` is for values that are read much more often than changed, or for reads that take long. Otherwise a `Mutex` is simpler and a little faster.
+* **Shared handles:** Both are handles, like a channel: a copy leads to the same value. So tasks can capture one, and a struct can hold one. The value is freed with the last handle.
+* **Results:** What `f` returns is the result. It is a value of its own, so `sync.read(issues, all => all)` copies the whole list. The function itself gets the value without a copy, however large it is. Take out only what you need: a server makes the rows or the JSON of its answer inside of `read`. `f` cannot change variables from outside, so the result is the only way out.
+* **Who may:** Only `main`, or a test, gives a `Sync`. A function without one cannot open a lock, but it can make one and pass it on. `sync.limit(read: true)` allows only `read`, and `sync.limit(write: true)` only the other three. There is no `Sync.default()`, and nobody can write a handler for `Sync` (`E105`).
+* **No waiting inside:** `f` is an ordinary function value, so it cannot use capabilities. That makes a second lock inside of the first a compile error, and with it the usual way to a deadlock. So are printing, sleeping, files and connections. `send` and `recv` of a channel and a scope in `f` stop the program, because they could wait while everybody waits for the lock. `try_send` and `try_recv` are fine.
+* **Two steps are two locks:** Between two calls, others may change the value. Look and change in the same `f`.
+* **A crash in `lock` or `write`** that a [`catch`](#crashes-and-catch) stops leaves the value half changed, perhaps. So it breaks the lock: each use after it crashes too, with the place of the first crash, until `sync.set` puts in a new value. What the old one held in memory is not given back then.
+* **A crash in `read`** breaks nothing, because `read` changes nothing. The lock is free again for the others.
+* **Order:** Who asks first does not always go first: a task that finds the lock free takes it, even if others are waiting. Nobody waits forever: when the first one in line has waited for a millisecond, or wants to change the value while others keep reading, nobody else gets in before it.
+* **Cancellation:** A task that waits for a lock ends there after `scope.cancel()` or a signal. `f` itself always runs to its end, so this never breaks a lock.
+* **Element types:** as in a channel, so no capabilities.
+* **Numbers:** For a counter, `AtomicInt` is enough: `AtomicInt.new(0)` with `load`, `store`, `add` and others. It needs no `Sync`.
+
+A channel fits better when values go from one task to another. A lock fits when many tasks look at the same data.
+
 #### Waiting and Cancellation
 
 Leaving a scope waits for its tasks. `scope.cancel()` ends them, when their results are not needed any more:
@@ -918,7 +978,7 @@ fn quick_page(url: Str, limit: Int, net: cap Net, clock: cap Clock) -> Str?:
 
 ```
 
-* **Where a task ends:** at the next place where it may wait: a channel, a connection, a line of input, the clock or the end of a scope. It ends there even if it would not have to wait. Nothing has to be passed to it, and it needs no code for this. A task that computes goes on until then, and one that waits for a file, another program or C code until that is done. A task that has not begun does not start.
+* **Where a task ends:** at the next place where it may wait: a channel, a connection, a line of input, the clock or the end of a scope. It ends there even if it would not have to wait. Nothing has to be passed to it, and it needs no code for this. A task that computes goes on until then, and one that waits for a file, another program or C code until that is done. A lock counts as such a place, too. A task that has not begun does not start.
 * **What ends with it:** all scopes inside the task, with their tasks. Their cleanups run, as after a crash, and can wait themselves, for example to say goodbye to a server. A `catch` in the task does not stop it.
 * **The block goes on** after `cancel()`, which does not wait. The end of the block does, as always, and then the cleanups of the scope run. A wait in the block waits as usual, so do not wait for something that only the ended tasks would send.
 * **After it**, `scope.spawn` starts nothing in this scope, and another `cancel()` does nothing. Only cleanups of the scope can start tasks again.
@@ -982,7 +1042,7 @@ else(crash):
 * **Cleanups:** Once the tasks of a scope have ended, its cleanups run, the last one that was registered first. If one of them crashes, the others still run, and the first crash is the result.
 * **Nested:** A crash ends the innermost `catch` around it.
 * **Memory** that was taken inside is given back, all at once.
-* **What stays:** What went out before the crash stays there: values in channels, files, and what was sent. A task that took a value out of a channel in order to put it back, and crashed before it did, leaves the others waiting. A cleanup can put a value there or close the channel.
+* **What stays:** What went out before the crash stays there: values in channels, files, and what was sent. A task that took a value out of a channel in order to put it back, and crashed before it did, leaves the others waiting. A cleanup can put a value there or close the channel. A crash while a function changes the value of a lock [breaks the lock](#shared-values-cap-sync).
 * **What no `catch` stops:** a stack that is full, memory that is used up, a crash in C code, a crash in a Water function that C called, and the lockdown. They end the program.
 
 `catch` is for mistakes that should not take everything else along, such as one request of a server. What can go wrong in a correct program is an error in the result type.

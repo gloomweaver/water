@@ -1,0 +1,147 @@
+# What a crash does to a lock, and tests that take a `Sync`
+import std.sched
+
+fn half(words: RwLock<[Str]>, n: Int, sync: cap Sync) -> Int:
+  sync.write(words, fn(xs: inout [Str]) -> Int:
+    xs.push!("half {n}")
+    let at = xs.len() + n
+    xs[at].len()
+  )
+fn peek(words: RwLock<[Str]>, n: Int, sync: cap Sync) -> Str:
+  sync.read(words, fn(xs: [Str]) -> Str:
+    let made = "a copy that is thrown away {n}"
+    xs[n] + made
+  )
+fn why<T>(r: T | Crash) -> Str:
+  match r:
+    c: Crash -> c.msg
+    T -> "no crash"
+
+test "a crash in read breaks nothing" (sync: cap Sync):
+  let words = RwLock.new(["one {1}"])
+  for _ in 0..3:
+    assert why(catch peek(words, 5)) == "index 5 is out of range for length 1"
+  assert sync.read(words, xs => xs) == ["one 1"]
+  sync.write(words, xs => xs.push!("two"))
+  assert sync.read(words, xs => xs.len()) == 2
+
+test "a crash in write breaks the lock until set" (sync: cap Sync):
+  let words = RwLock.new(["one {1}"])
+  assert why(catch half(words, 3)) == "index 5 is out of range for length 2"
+  for _ in 0..2:
+    assert why(catch peek(words, 0)).contains("lock_crashes.water:8:5 ended the function that changed it")
+    assert why(catch half(words, 0)).contains("`sync.set` puts in a new one")
+  sync.set(words, ["new {3}"])
+  assert sync.read(words, xs => xs) == ["new 3"]
+  sync.write(words, xs => xs.push!("more"))
+  assert sync.read(words, xs => xs.len()) == 2
+
+test "the same for lock" (sync: cap Sync):
+  let n = Mutex.new([1])
+  let r = catch sync.lock(n, fn(xs: inout [Int]):
+    xs.clear!()
+    panic("on purpose")
+  )
+  assert why(r) == "on purpose"
+  assert why(catch sync.lock(n, xs => xs.len())).starts_with("the value in this lock may be half changed")
+  sync.set(n, [5])
+  assert sync.lock(n, xs => xs) == [5]
+
+test "a crash that is caught inside breaks nothing" (sync: cap Sync):
+  let n = Mutex.new([1])
+  let got = sync.lock(n, fn(xs: inout [Int]) -> Int:
+    let k = xs.len()
+    let made = (catch (10 / (k - 1))) ?? 7
+    xs.push!(made)
+    made
+  )
+  assert got == 7
+  assert sync.lock(n, xs => xs) == [1, 7]
+
+test "those who wait for a broken lock hear of it" (sync: cap Sync):
+  let n = Mutex.new(0)
+  let bad = AtomicInt.new(0)
+  break_it(n, bad)
+  assert bad.load() == 30
+fn break_it(n: Mutex<Int>, bad: AtomicInt, sync: cap Sync):
+  with scope = Scope.default()
+  for i in 0..30:
+    scope.spawn(fn():
+      let r = catch sync.lock(n, fn(x: inout Int):
+        x += 1
+        panic("on purpose")
+      )
+      if r is Crash:
+        let _ = bad.add(1)
+    )
+
+fn sends(ch: Chan<Int>):
+  let _ = ch.send(1)
+fn starts():
+  with scope = Scope.default()
+  scope.spawn(() => ())
+test "waiting inside is a crash, also when it would not wait" (sync: cap Sync):
+  let ch = Chan.new<Int>(5)
+  let n = RwLock.new(1)
+  assert why(catch sync.read(n, x => sends(ch))).starts_with("`send` can wait, and the function that opens this lock must not")
+  assert why(catch sync.read(n, x => ch.recv() ?? 0)).starts_with("`recv` can wait")
+  assert why(catch sync.read(n, x => starts())).starts_with("a scope waits for its tasks")
+  assert sync.read(n, fn(x: Int) -> Bool:
+    ch.try_send(x) is()
+  )
+  assert ch.recv() ?? 0 == 1
+
+fn change(n: RwLock<Int>, sync: cap Sync):
+  sync.write(n, fn(x: inout Int):
+    x += 1
+  )
+test "a limit that the type does not show" (sync: cap Sync):
+  let n = RwLock.new(1)
+  with only: Sync = sync.limit(read: true)
+  assert why(catch change(n, only)) == "the limit of this capability does not allow changing what tasks share"
+  assert only.read(n, x => x) == 1
+
+# It looks and takes in two steps.
+fn buy(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  if sync.lock(stock, n => n) > 0:
+    sync.lock(stock, fn(n: inout Int):
+      n -= 1
+    )
+    sync.lock(sold, fn(n: inout Int):
+      n += 1
+    )
+fn buy_at_once(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  let got = sync.lock(stock, fn(n: inout Int) -> Bool:
+    return false if n == 0
+    n -= 1
+    true
+  )
+  if got:
+    sync.lock(sold, fn(n: inout Int):
+      n += 1
+    )
+fn sold(seed: Int, at_once: Bool, sync: cap Sync) -> Int:
+  let stock = Mutex.new(1)
+  let sold = Mutex.new(0)
+  two(seed, at_once, stock, sold)
+  sync.lock(sold, n => n)
+fn two(seed: Int, at_once: Bool, stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  with scope = sched.scope(sched.Random.new(seed), 1)
+  scope.spawn(() => both(at_once, stock, sold))
+fn both(at_once: Bool, stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  with scope = Scope.default()
+  for _ in 0..2:
+    scope.spawn(() => if at_once then buy_at_once(stock, sold) else buy(stock, sold))
+
+test "a scheduler finds the order that sells twice, and always the same one" (sync: cap Sync):
+  var twice: [Int] = []
+  for seed in 0..60:
+    let n = sold(seed, false)
+    assert n == sold(seed, false)
+    if n == 2:
+      twice.push!(seed)
+    assert sold(seed, true) == 1
+  assert twice.len() > 0 and twice.len() < 60
+
+test "any seed" (seed: Int, sync: cap Sync):
+  assert sold(seed, true) == 1

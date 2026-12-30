@@ -97,7 +97,7 @@ The script has two commands of its own. `water EXPRESSION` prints the value of a
 
 The compiler that built the program makes a small program of the expression, which takes about 40 ms the first time. It runs beside the one that is being debugged, without
 any capability, and gets copies of the memory that it asks for. So an expression cannot change anything, and a panic or an endless loop in it ends only itself, the
-latter after five seconds. What exists only inside of the program does not work: function values and channels. `frame variable` shows a capability with its
+latter after five seconds. What exists only inside of the program does not work: function values, channels and locks. `frame variable` shows a capability with its
 limits and where it comes from, such as `Fs, read "config/**"` or `Log, handler at main.water:12`.
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
@@ -144,7 +144,7 @@ bundles and auto-threading, tasks with
   `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
 - `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
   does its job, and a thread keeps one block of the last arena for the next one.
-- `AtomicInt` is a number that tasks share. There are no other atomic types.
+- `AtomicInt` is a number that tasks share. There are no other atomic types. For all other values there are `Mutex` and `RwLock`.
 - `water fmt` also rewrites `&x.f()`, the old form of `x.f!()`. It rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
   blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
@@ -242,6 +242,21 @@ addresses, so one comparison tells where a block is from. Memory that a C librar
 * **Back to the system:** Pages without blocks are kept for any size, up to 16 MiB in the whole program and 512 KiB in each thread. What is above goes back at once, and a part of the rest when nobody has needed it for a
   while: within a few seconds in a program with tasks, and in others as they go on freeing.
 * **Tools:** Under AddressSanitizer, and in the processes of `eval`, all blocks come from `malloc`. Other tools that watch `malloc`, such as Valgrind, do not see the small blocks.
+
+## How locks work
+
+A `Mutex` or an `RwLock` is a channel with one place, which holds the value, so handles are counted in the same way. Next to it is one number: whether someone changes the value, how many read it, whether someone
+waits, and whether the lock is broken (`runtime/rt.c`, "locks").
+
+* **Free:** Taking a lock that is free is one atomic operation on this number, and giving it back another one. Readers do not wait for each other, but they all change this number, so very short reads
+  on many cores hold each other up a little.
+* **Not free:** A task looks again a few times. Then it goes into a line and makes room for other tasks, as at a channel. Whoever leaves the lock wakes the first one, or all readers at the front of the line together.
+* **Overtaking:** A task that comes while the lock is free takes it before the one that was just woken. Waking takes much longer than most functions have the lock, so the lock would stand empty otherwise. The first one
+  in line can shut the lock for everybody else: after a millisecond, or at once if it wants to change the value and only readers are inside.
+* **Memory:** The value lives outside of every arena and every `catch`. While a function may change it, everything is allocated outside, too, and the result is moved in afterwards. A function that only reads
+  allocates where the code around it does.
+* **Crashes:** The runtime knows which lock a task has. When a crash ends the function, it gives the lock back before the stack is gone, and marks it as broken if the function could change the value.
+* **Waiting inside:** `send`, `recv` and scopes look whether their task has a lock, and stop the program, even if they would not have to wait this time.
 
 ## How `catch` works
 

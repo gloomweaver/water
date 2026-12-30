@@ -71,6 +71,7 @@ typedef struct Here {
   Arena *current_; jmp_buf *catcher_; struct Callback *callbacks_; struct Frame *frames_; int last_errno_; const char *last_msg_;
   // For `catch`: the innermost one, where a crash goes, the heap of this task, the open scopes and arenas, and what the functions below need
   struct Catch *catch_; struct Base *base_; struct Nest *nest_; struct Exits *scopes_; Arena *arenas_; struct Move *move_; int abroad_, ended_;
+  struct Hold *held_;  // the lock that this task has, see `rt_lock_enter`
   int quiet_, last_;  // in a cleanup, which may wait even while all else ends; and in `main`, which ends after the others
   struct Runner *runner_; struct Home *home_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
@@ -533,7 +534,7 @@ static void ct_fail(const char *pos, const char *msg, int64_t n);
 static int ct_fd;  // set while the compiler runs this program at compile time
 
 // Where a crash goes. `at` is the place in a catch, or in the function that starts a task.
-typedef struct Base { jmp_buf at; Callback *calls; struct Exits *scopes; Arena *arenas, *arena; struct Frame *dirs; int quiet; } Base;
+typedef struct Base { jmp_buf at; Callback *calls; struct Exits *scopes; Arena *arenas, *arena; struct Frame *dirs; struct Hold *held; int quiet; } Base;
 // Whether what runs here can be left. C code that called back into Water cannot be left halfway.
 static int leavable(Here *h) { return h->base_ && h->callbacks_ == h->base_->calls; }
 static Catch *catch_of(Here *h) { Catch *c = h->catch_; while (c && c->group) c = c->outer; return c; }
@@ -553,10 +554,18 @@ static int may_end(void) { Here *h = here(); if (must_end(h)) raise_crash(); ret
 static void block_begin(void); static void block_end(void);
 static _Noreturn void crash(const char *pos, const char *msg, int64_t n);
 
+// What a task has while the function that opened a lock runs. Such a function never waits. The one of `lock` or `write` takes its memory from outside of
+// every `catch`, because the value of the lock stays there, and `side` is the way back.
+typedef struct Hold { struct Chan *lock; int64_t changes; Str *at; Side side; Arena *arena; char *why; } Hold;
+// Channels and scopes ask this first, because waiting with a lock could stop everybody else for good.
+static NOINLINE _Noreturn void held_fail(const char *what);
+static inline void may_wait(const char *what) { if (__builtin_expect(here()->held_ != 0, 0)) held_fail(what); }
+
 void rt_fail(const char *pos, const char *msg, int64_t n) {
+  Here *h = here(); Hold *k = h->held_; if (k && k->side.c && !catch_of(h)) side_back(k->side);  // the crash is for the catch around the lock
   if (catchable(here())) crash(pos, msg, n);
   if (ct_fd) ct_fail(pos, msg, n);
-  if (catcher) { snprintf(why_failed, sizeof why_failed, "%s: %.*s", pos, (int)n, msg); longjmp(*catcher, 1); }
+  if (catcher) { snprintf(why_failed, sizeof why_failed, "%s: %.*s", pos, (int)n, msg); h->held_ = 0; longjmp(*catcher, 1); }
   fflush(stdout);
   fprintf(stderr, "%s: panic: %.*s\n", pos, (int)n, msg);
   exit(101);
@@ -1214,7 +1223,7 @@ void __sanitizer_finish_switch_fiber(void *fake, const void **bottom, size_t *si
 #endif
 
 // One end of a wait. It stands on the stack of whoever waits, in the line that it waits in, until somebody takes it out.
-typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued; } Wait;
+typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued, changes; } Wait;
 typedef struct Line { Wait *first, *last; } Line;
 
 typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; } Scope;
@@ -1242,7 +1251,7 @@ typedef struct Runner {
   Queue q;  // the others that are ready
   Task *stacks; int stack_count;  // used last here, so they are still near
   _Atomic(Poll *) poll; Queue *into;  // `into` is set while it looks at `poll`
-  void *sp; Task *now; pthread_mutex_t *unlock; Task *dead;  // what to do after the switch away from a task
+  void *sp; Task *now; pthread_mutex_t *unlock; Task *dead, *again;  // what to do after the switch away from a task
   _Atomic int64_t turn; int64_t seen; int same; _Atomic int stuck;  // for the watcher
   pthread_cond_t wake; struct Runner *asleep; int woken, number; uint32_t dice;
   struct Pool *pool;  // of a thread that asks a scheduler written in Water
@@ -1572,6 +1581,7 @@ static NOINLINE void switched_in(Task *t) {
 static NOINLINE void park(Task *t, pthread_mutex_t *m) { leave_task(t); runner()->unlock = m; switch_out(t, 0); switched_in(t); }
 
 static void line_add(Line *l, Wait *w) { w->next = 0; w->prev = l->last; if (l->last) l->last->next = w; else l->first = w; l->last = w; w->queued = 1; }
+static void line_first(Line *l, Wait *w) { w->prev = 0; w->next = l->first; if (l->first) l->first->prev = w; else l->last = w; l->first = w; w->queued = 1; }
 static void line_take(Line *l, Wait *w) {
   if (w->prev) w->prev->next = w->next; else l->first = w->next;
   if (w->next) w->next->prev = w->prev; else l->last = w->prev;
@@ -1685,22 +1695,23 @@ static void end_all(int level) {
     end_wait(h); h->own = 0;
   }
 }
-// Like `line_wait`, but returns 1 if a crash or a stop ended the wait.
-static int line_wait_caught(Line *l, pthread_mutex_t *m) {
-  if (!leavable(here())) { line_wait(l, m); return 0; }
-  Wait w = {0}; Held h; w.task = parkable(); line_add(l, &w);
+// Like `line_wait`, but returns 1 if a crash or a stop ended the wait. `changes` is for locks, and `first` for one who has waited before.
+static int line_wait_as(Line *l, pthread_mutex_t *m, int changes, int first) {
+  Wait w = {0}; Held h; w.task = parkable(); w.changes = changes; if (first) line_first(l, &w); else line_add(l, &w);
   pthread_cond_t c = PTHREAD_COND_INITIALIZER; if (!w.task) w.cond = &c;
   if (hold(&h, l, m, &w)) pthread_mutex_unlock(m);
   else if (w.task) park(w.task, m);
   else { block_begin(); while (w.queued) pthread_cond_wait(&c, m); block_end(); pthread_mutex_unlock(m); }
   unhold(&h); pthread_mutex_lock(m); return h.ended;
 }
+static int line_wait_caught(Line *l, pthread_mutex_t *m) { return line_wait_as(l, m, 0, 0); }
 static char *kept_text(const char *p, int64_t n) { char *c = malloc(n + 1); if (!c) die_oom(); memcpy(c, p, n); c[n] = 0; return c; }
 static _Noreturn void crash(const char *pos, const char *msg, int64_t n) {
   Catch *c = catch_of(here());
   pthread_mutex_lock(&c->lock);
   int first = !c->crashed; if (first) { c->msg = kept_text(msg, n); c->len = n; c->at = kept_text(pos, strlen(pos)); c->crashed = some_end = 1; }
   pthread_mutex_unlock(&c->lock);
+  Hold *k = here()->held_; if (k && k->changes) { free(k->why); k->why = kept_text(pos, strlen(pos)); }
   if (first) end_group(c);
   raise_crash();
 }
@@ -2058,6 +2069,7 @@ static NOINLINE void run_task(Runner *w, Task *t) {
   __sanitizer_finish_switch_fiber(w->fake, 0, 0);
 #endif
   w->turn++; w->now = 0;
+  if (w->again) { t = w->again; w->again = 0; ready(t); }
   if (w->unlock) { pthread_mutex_t *m = w->unlock; w->unlock = 0; pthread_mutex_unlock(m); }
   if (w->dead) { t = w->dead; w->dead = 0; if (t->pool) slot_free(t->id); stack_free(t); }
   if (w->stuck) unstick(w);
@@ -2856,7 +2868,7 @@ static NOINLINE void run_fn(void (*run)(Fn *), Fn *f) { run(f); if (!begins_agai
 // What a task does. Its own scopes end here if it crashes inside a catch, or has to end. Returns 0 then.
 static NOINLINE int run_top(void (*run)(Fn *), Fn *f, Catch *c, int quiet, int last) {
   if (!c && !stoppable) { run_fn(run, f); return 1; }
-  volatile int done = 0; Base b; b.calls = 0; b.scopes = 0; b.arenas = b.arena = 0; b.dirs = 0; b.quiet = quiet;
+  volatile int done = 0; Base b; b.calls = 0; b.scopes = 0; b.arenas = b.arena = 0; b.dirs = 0; b.held = 0; b.quiet = quiet;
   Here *h = here(); h->catch_ = c; h->base_ = &b; h->quiet_ = quiet; h->last_ = last;
   if (!must_end(h) && !_setjmp(b.at)) { run_fn(run, f); done = 1; }
   h = here(); Nest *k = h->nest_; h->catch_ = 0; h->base_ = 0; h->nest_ = 0; h->quiet_ = h->last_ = 0;
@@ -2940,14 +2952,14 @@ typedef struct Exit { struct Exit *next; int64_t id; void (*run)(Fn *); Fn f; } 
 typedef struct Exits { Scope *tasks; Exit *last; int64_t ids; struct Exits *outer; Catch *in, *group; } Exits;
 static _Atomic int64_t cleanups;  // how many are registered
 static int cancels;  // whether the program ends the tasks of a scope anywhere
-void rt_scope_open(Exits *s) { Here *h = here(); s->outer = h->scopes_; s->in = h->catch_; s->group = 0; h->scopes_ = s; }
+void rt_scope_open(Exits *s) { may_wait("a scope waits for its tasks"); Here *h = here(); s->outer = h->scopes_; s->in = h->catch_; s->group = 0; h->scopes_ = s; }
 static void catch_begin(Catch *c, Catch *outer, int shield) {
   if (!atomic_load_explicit(&caught_once, memory_order_relaxed)) caught_once = 1;
   c->outer = outer; c->kids = c->next = 0; c->group = 0; c->shield = shield; c->crashed = c->shared = 0; c->waits = 0; c->nests = c->idle = 0; c->all = 0; c->used = c->room = 0; c->msg = c->at = 0;
   pthread_mutex_init(&c->lock, 0); pthread_mutex_init(&c->table_lock, 0);
   if (outer && !shield) { pthread_mutex_lock(&tree_lock); c->next = outer->kids; outer->kids = c; pthread_mutex_unlock(&tree_lock); }
 }
-struct Chan; static void chan_leave(struct Chan *c);
+static void chan_leave(struct Chan *c); static void hold_end(Hold *k, int crashed);
 // Gives back all memory in it, and the handles of channels.
 static void catch_end(Catch *c) {
   if (c->outer && !c->shield) { pthread_mutex_lock(&tree_lock); Catch **at = &c->outer->kids; while (*at != c) at = &(*at)->next; *at = c->next; pthread_mutex_unlock(&tree_lock); }
@@ -3021,6 +3033,7 @@ void rt_scope_end(Exits *s) { scope_end(s, 0); }
 // This runs on top of the frames that crashed. They are still in place, and the scopes in them with all that their cleanups use.
 static NOINLINE _Noreturn void raise_crash(void) {
   Here *h = here(); Base *b = h->base_; h->current_ = 0; h->move_ = 0; h->ended_ = 0;
+  if (h->held_ && h->held_ != b->held) hold_end(h->held_, 1);
   while (h->frames_ != b->dirs) rt_fs_leave();
   while (here()->scopes_ != b->scopes) scope_end(here()->scopes_, 1);
   while (here()->arenas_ != b->arenas) rt_arena_free(here()->arenas_);
@@ -3031,8 +3044,9 @@ static NOINLINE _Noreturn void raise_crash(void) {
 
 typedef struct Chan {
   _Atomic int64_t handles; pthread_mutex_t lock; Line not_full, not_empty;
-  _Atomic int64_t word;  // for AtomicInt
+  _Atomic int64_t word;  // for AtomicInt and locks
   int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
+  char *broken;  // where a crash left the value of a lock half changed
 } Chan;
 enum { CHAN_OK, CHAN_CLOSED, CHAN_FULL, CHAN_EMPTY = CHAN_FULL };
 // `chan_state` is that of the last recv.
@@ -3059,12 +3073,13 @@ void rt_chan_drop(Chan **a) {
 static void chan_leave(Chan *c) {
   if (--c->handles) return;
   // What is in a channel belongs to no catch.
-  if (c->drop && c->n) { Side here_ = side_to(0); for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size); side_back(here_); }
+  if (c->drop && c->n && !c->broken) { Side here_ = side_to(0); for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size); side_back(here_); }
   pthread_mutex_destroy(&c->lock);
-  free(c->slots); free(c);
+  free(c->broken); free(c->slots); free(c);
 }
 // Moves the value at `v` into the channel, unless the result is not CHAN_OK.
 int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
+  if (wait) may_wait("`send` can wait");
   may_end_now();
   Chan *c = *a; int r = CHAN_OK, own = c->drop && here()->catch_;
   if (own) move_value(c->drop, v, &(Move){0});
@@ -3081,6 +3096,7 @@ int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
 }
 // Leaves zeros when there is no value.
 void rt_chan_recv(Chan **a, void *o, int64_t wait) {
+  if (wait) may_wait("`recv` can wait");
   may_end_now();
   Chan *c = *a;
   pthread_mutex_lock(&c->lock);
@@ -3101,12 +3117,109 @@ void rt_chan_close(Chan **a) {
   pthread_mutex_unlock(&c->lock);
 }
 
+// ---- locks: a `Mutex` or an `RwLock` is a channel with one slot, which has the value
+
+// `word` has these bits, and above them how many readers are inside.
+//
+// Whoever finds the lock free takes it, also if others wait in the line, because waking a task takes much longer than most tasks have the lock. So that nobody
+// waits forever, a task at the head of the line can shut the lock: then nobody else gets in before it. A task that changes the value does so as soon as only
+// readers are in its way, and every other one after `LONG_WAIT`.
+enum { L_HELD = 1, L_LINE = 2, L_SHUT = 4, L_BROKEN = 8, L_READER = 16, LONG_WAIT = 1000000, LOCK_SPINS = 40 };
+static _Noreturn void held_fail(const char *what) {
+  char b[160]; Str *at = here()->held_->at; rt_fail(cstr(at), b, snprintf(b, sizeof b, "%s, and the function that opens this lock must not: take what you need out of the lock first", what)); __builtin_unreachable();
+}
+// `mine` is set for the one who shut the lock.
+static int lock_try(Chan *c, int changes, int mine) {
+  int64_t w = c->word;
+  for (;;) {
+    if (w & L_HELD || (w & L_SHUT && !mine) || (changes && w >= L_READER)) return 0;
+    int64_t to = changes ? w | L_HELD : w + L_READER; if (mine) to &= ~(int64_t)L_SHUT;
+    if (atomic_compare_exchange_weak(&c->word, &w, to)) return 1;
+  }
+}
+// Under `c->lock`. The one who shut the lock waits in `not_full`, and the others in `not_empty`. Readers at the head go together, and the next one who
+// changes the value after them, so that it can shut the lock.
+static void lock_wake(Chan *c) {
+  if (c->not_full.first) { line_wake(&c->not_full); return; }
+  Line *l = &c->not_empty; while (l->first && !l->first->changes) line_wake(l);
+  line_wake(l);
+}
+static NOINLINE void lock_wake_next(Chan *c) { pthread_mutex_lock(&c->lock); lock_wake(c); pthread_mutex_unlock(&c->lock); }
+// Returns 1 if the wait was ended, and the lock is not taken then.
+static NOINLINE int lock_wait(Chan *c, int changes) {
+  for (int i = 0; i < LOCK_SPINS; i++) { if (lock_try(c, changes, 0)) return 0; relax(); }
+  int shut = 0, waited = 0, ended = 0; int64_t since = 0;
+  pthread_mutex_lock(&c->lock);
+  for (;;) {
+    // From here on, whoever leaves the lock looks at the line.
+    c->word |= L_LINE; if (lock_try(c, changes, shut)) break;
+    int64_t now = rt_clock_mono(); if (!since) since = now;
+    if (!shut && (waited || !c->not_empty.first) && ((changes && !(c->word & L_HELD)) || now - since > LONG_WAIT) && !(atomic_fetch_or(&c->word, L_SHUT) & L_SHUT)) { shut = 1; continue; }
+    if ((ended = line_wait_as(shut ? &c->not_full : &c->not_empty, &c->lock, changes, waited))) { if (shut) c->word &= ~(int64_t)L_SHUT; lock_wake(c); break; }
+    waited = 1;
+  }
+  if (!c->not_empty.first && !c->not_full.first) c->word &= ~(int64_t)L_LINE;
+  pthread_mutex_unlock(&c->lock); return ended;
+}
+static inline void lock_leave(Chan *c, int changes) {
+  int64_t w = changes ? atomic_fetch_and(&c->word, ~(int64_t)L_HELD) : atomic_fetch_sub(&c->word, L_READER);
+  if (__builtin_expect(w & L_LINE, 0) && (changes || w / L_READER == 1)) lock_wake_next(c);
+}
+// With a scheduler written in Water, each lock is a place where another task can go first.
+static NOINLINE void give_way(Task *t) { leave_task(t); runner()->again = t; switch_out(t, 0); switched_in(t); }
+// Does not return if a crash or a stop ends the task before it has the lock.
+static inline void lock_take(Chan *c, int changes) {
+  may_wait("taking another lock can wait"); may_end_now();
+  Runner *r = runner(); if (__builtin_expect(r && r->pool, 0)) { Task *t = parkable(); if (t) { give_way(t); may_end_now(); } }
+  if (changes) { int64_t w = 0; if (atomic_compare_exchange_strong(&c->word, &w, L_HELD)) return; }
+  else if (!(atomic_fetch_add(&c->word, L_READER) & (L_HELD | L_SHUT))) return;
+  else lock_leave(c, 0);
+  if (lock_wait(c, changes)) raise_crash();
+}
+// Moves the value at `v` into a new lock.
+void rt_lock_new(Chan **o, void *v, int64_t size, void (*drop)(void *)) {
+  rt_chan_new(o, "", 1, size, drop); Chan *c = *o;
+  if (drop && here()->catch_) move_value(drop, v, &(Move){0});
+  memcpy(c->slots, v, size); c->n = 1;
+}
+// Gives the place of the value. `at` is where the program opens the lock.
+void *rt_lock_enter(Hold *k, Chan **a, int64_t changes, Str *at) {
+  Chan *c = *a; lock_take(c, changes);
+  if (__builtin_expect(c->word & L_BROKEN, 0)) {
+    char b[512]; int n = snprintf(b, sizeof b, "the value in this lock may be half changed, because a crash at %s ended the function that changed it; `sync.set` puts in a new one", c->broken);
+    lock_leave(c, changes); rt_fail(cstr(at), b, n < (int)sizeof b ? n : (int)sizeof b - 1);
+  }
+  Here *h = here(); *k = (Hold){.lock = c, .changes = changes, .at = at}; h->held_ = k;
+  if (changes) { k->arena = rt_arena_set(0); k->side = side_to(0); }
+  return c->slots;
+}
+static void hold_end(Hold *k, int crashed) {
+  Chan *c = k->lock; here()->held_ = 0;
+  if (crashed && k->changes) { free(c->broken); c->broken = k->why; c->word |= L_BROKEN; }
+  lock_leave(c, k->changes);
+}
+// `out` is the result of the function, which was made outside of the `catch` around this.
+void rt_lock_leave(Hold *k, void *out, void (*drop)(void *)) {
+  if (k->changes) { rt_arena_set(k->arena); if (k->side.c) side_back(k->side); }
+  free(k->why); k->why = 0; hold_end(k, 0);
+  if (drop && k->changes && here()->catch_) move_value(drop, out, &(Move){.in = 1});
+}
+// Moves the value at `v` into the lock, in place of the one that is there. After a crash nobody knows what the old one still owns, so its memory stays.
+void rt_lock_set(Chan **a, void *v) {
+  Chan *c = *a; lock_take(c, 1); int whole = !(c->word & L_BROKEN); char *old = 0;
+  if (c->drop && here()->catch_) move_value(c->drop, v, &(Move){0});
+  if (c->drop && whole) { old = malloc(c->size ? c->size : 1); if (!old) die_oom(); memcpy(old, c->slots, c->size); }
+  memcpy(c->slots, v, c->size); if (!whole) { free(c->broken); c->broken = 0; c->word &= ~(int64_t)L_BROKEN; }
+  lock_leave(c, 1);
+  if (old) { Arena *arena = rt_arena_set(0); Side side = side_to(0); c->drop(old); side_back(side); rt_arena_set(arena); free(old); }
+}
+
 // ---- catch
 
 static NOINLINE int64_t run_caught(Caught *x, int shield) {
   Catch c; Base b; Here *h = here(); Catch *outer = h->catch_; Base *base = h->base_; Nest *nest = h->nest_;
   catch_begin(&c, outer, shield);
-  b.calls = h->callbacks_; b.scopes = h->scopes_; b.arenas = h->arenas_; b.arena = h->current_; b.dirs = h->frames_; b.quiet = h->quiet_;
+  b.calls = h->callbacks_; b.scopes = h->scopes_; b.arenas = h->arenas_; b.arena = h->current_; b.dirs = h->frames_; b.held = h->held_; b.quiet = h->quiet_;
   int64_t how; Move m = {0, outer, nest};
   if (!_setjmp(b.at)) {
     h->catch_ = &c; h->base_ = &b; h->nest_ = 0;

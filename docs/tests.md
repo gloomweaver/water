@@ -100,7 +100,7 @@ A test runs with 200 inputs, or until it fails.
 | `A \| B`, `T?` | each of the types equally often |
 | structs, errors, `Array<T, N>` | every field or item by itself, also private ones |
 
-Function values and channels cannot be made up, which is an error (`E120`).
+Function values, channels and locks cannot be made up, which is an error (`E120`).
 
 If a value makes no sense for a test, the test can leave it out with an `if`:
 
@@ -228,7 +228,8 @@ ok    one mail for each
 
 ## Live tests
 
-A test that takes a capability gets the real one:
+A test that takes a capability gets the real one. This is about all of them but [`cap Sync`](syntax.md#shared-values-cap-sync), which reaches nothing outside: a test that needs only a `Sync` is an ordinary one,
+and can have random values, too.
 
 ```water
 test "the folder has notes" (fs: cap Fs.limit(read: "notes/**")):

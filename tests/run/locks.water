@@ -1,0 +1,194 @@
+# `Mutex` and `RwLock`: many tasks, results, readers that crash, `cancel`, and what a lock keeps
+
+struct Issue:
+  id: Int
+  title: Str
+
+cap Tracker:
+  fn count() -> Int
+  fn add(title: Str) -> Int
+
+fn many(tasks: Int, each: Int, n: Mutex<Int>, sync: cap Sync):
+  with scope = Scope.default()
+  for _ in 0..tasks:
+    scope.spawn(fn():
+      for _ in 0..each:
+        sync.lock(n, fn(x: inout Int):
+          x += 1
+        )
+    )
+
+# Both numbers change together, so no reader may ever see them differ.
+struct Pair:
+  a: Int
+  b: Int
+  text: Str
+fn pairs(p: RwLock<Pair>, bad: AtomicInt, sync: cap Sync):
+  with scope = Scope.default()
+  for t in 0..20:
+    scope.spawn(fn():
+      for i in 0..500:
+        if (i + t) % 10 == 0:
+          sync.write(p, fn(x: inout Pair):
+            x.a += 1
+            x.text = "number {x.a}"
+            x.b += 1
+          )
+        else:
+          let ok = sync.read(p, x => x.a == x.b and x.text == "number {x.a}")
+          if not ok:
+            let _ = bad.add(1)
+    )
+
+fn by_threads(p: RwLock<Pair>, sync: cap Sync):
+  with scope = Scope.threads()
+  for t in 0..6:
+    scope.spawn(fn():
+      for i in 0..300:
+        if i % 3 == t % 3:
+          sync.write(p, fn(x: inout Pair):
+            x.a += 1
+            x.b += 1
+          )
+        else:
+          let _ = sync.read(p, x => x.text)
+    )
+
+fn use(tracker: cap Tracker):
+  with scope = Scope.default()
+  for i in 0..50:
+    scope.spawn(fn():
+      let _ = tracker.add("issue {i}")
+      assert tracker.count() > 0
+    )
+
+fn results(sync: cap Sync, io: cap Stdio):
+  let words = RwLock.new(["alpha", "beta"])
+  let part = sync.read(words, xs => xs[0][1..3])
+  let old = sync.write(words, fn(xs: inout [Str]) -> Str:
+    let was = xs[0]
+    xs[0] = "gamma " + was
+    xs.push!("delta {xs.len()}")
+    was
+  )
+  io.print("{part} {old} {sync.read(words, xs => xs)}")
+  let found = sync.read(words, fn(xs: [Str]) -> Str?:
+    for x in xs:
+      return x if x.starts_with("delta")
+    None
+  )
+  io.print(found ?? "none")
+  sync.set(words, ["only"])
+  io.print("{sync.read(words, xs => xs)}")
+  # A copy is the same lock.
+  let same = words
+  sync.write(same, xs => xs.push!("more"))
+  io.print("{sync.read(words, xs => xs.len())}")
+  # Locks in a lock
+  let doors = Map<Str, Mutex<Int>>()
+  let all = Mutex.new(doors)
+  sync.lock(all, m => m.set!("a", Mutex.new(1)))
+  let door = sync.lock(all, m => m.get("a")).expect("a door")
+  sync.lock(door, fn(n: inout Int):
+    n += 41
+  )
+  io.print("{sync.lock(sync.lock(all, m => m["a"]), n => n)}")
+  # What is in an arena comes out of it.
+  arena s:
+    let long = "in an arena {part}".replace("a", "aa", in: s)
+    sync.write(words, xs => xs.push!(long))
+  io.print("{sync.read(words, xs => xs)}")
+
+# Values that go in and out inside of a `catch` outlive it.
+fn kept(sync: cap Sync, io: cap Stdio):
+  let words: RwLock<[Str]> = RwLock.new([])
+  for i in 0..100:
+    let last = catch:
+      let mine = "made inside {i}"
+      sync.write(words, xs => xs.push!(mine + "!"))
+      if i % 10 == 9:
+        sync.set(words, ["set {i}", mine])
+      sync.write(words, fn(xs: inout [Str]) -> Str:
+        xs[0] = xs[0] + "."
+        xs[xs.len() - 1]
+      )
+    else(c):
+      c.msg
+    assert last.len() > 5
+  io.print("{sync.read(words, xs => xs)}")
+  let made = catch Mutex.new(["from inside {1}"])
+  match made:
+    m: Mutex<[Str]> -> io.print("{sync.lock(m, xs => xs)}")
+    Crash -> io.print("crash")
+
+# Some readers crash while others are inside and somebody waits to change the value.
+fn readers(sync: cap Sync, io: cap Stdio, clock: cap Clock):
+  let xs = RwLock.new([1, 2, 3])
+  let crashed = AtomicInt.new(0)
+  let read = AtomicInt.new(0)
+  readers_in(xs, crashed, read)
+  io.print("{crashed.load()} crashed, {read.load()} read, {sync.read(xs, x => x.len())} values")
+fn readers_in(xs: RwLock<[Int]>, crashed: AtomicInt, read: AtomicInt, sync: cap Sync, clock: cap Clock):
+  with scope = Scope.default()
+  for t in 0..40:
+    scope.spawn(fn():
+      for i in 0..50:
+        if t % 10 == 0:
+          sync.write(xs, x => x.push!(i))
+        else:
+          let r = catch sync.read(xs, fn(x: [Int]) -> Int:
+            var sum = 0
+            for k in 0..2000:
+              sum += x[k % 3]
+            if t % 3 == 1 then x[100_000] else sum
+          )
+          match r:
+            Int:
+              let _ = read.add(1)
+            Crash:
+              let _ = crashed.add(1)
+    )
+
+fn cancelled(sync: cap Sync, io: cap Stdio, clock: cap Clock):
+  let p = Mutex.new(Pair(a: 0, b: 0, text: ""))
+  forever(p)
+  io.print("{sync.lock(p, x => x.a == x.b and x.a > 0)}")
+fn forever(p: Mutex<Pair>, sync: cap Sync, clock: cap Clock):
+  with scope = Scope.default()
+  for _ in 0..30:
+    scope.spawn(fn():
+      while true:
+        sync.lock(p, fn(x: inout Pair):
+          x.a += 1
+          x.text = "at {x.a}"
+          x.b += 1
+        )
+    )
+  clock.sleep(20.ms)
+  scope.cancel()
+
+fn main(io: cap Stdio, sync: cap Sync, clock: cap Clock):
+  let n = Mutex.new(0)
+  many(100, 200, n)
+  io.print("{sync.lock(n, x => x)}")
+  let p = RwLock.new(Pair(a: 0, b: 0, text: "number 0"))
+  let bad = AtomicInt.new(0)
+  pairs(p, bad)
+  io.print("{sync.read(p, x => x.a)} changes, {bad.load()} bad")
+  by_threads(p)
+  io.print("{sync.read(p, x => x.b)}")
+  let issues: RwLock<[Issue]> = RwLock.new([])
+  with tracker = Tracker:
+    fn count() -> Int:
+      sync.read(issues, all => all.len())
+    fn add(title: Str) -> Int:
+      sync.write(issues, fn(all: inout [Issue]) -> Int:
+        all.push!(Issue(id: all.len(), title: title))
+        all.len()
+      )
+  use(tracker)
+  io.print("{tracker.count()} issues")
+  results()
+  kept()
+  readers()
+  cancelled()

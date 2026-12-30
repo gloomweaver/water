@@ -15,7 +15,7 @@ not mean that somebody tried to break it.
 | Reader and grammar | Tested. A second implementation, `tests/syntax/check.py`, agrees with it on damaged inputs. |
 | Memory: arenas, freeing, moves, bounds checks | Tested with generated programs under AddressSanitizer. |
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
-| Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
+| Tasks, channels and locks | Experimental. Checked with ThreadSanitizer on the test programs only. |
 | `std.json`, `std.cli`, `std.io`, `std.mem`, `cap Fs` | Experimental. Tested with fixed cases. |
 | `cap Net`, `std.http`, `std.web` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, in a sandbox of the operating system. See below. |

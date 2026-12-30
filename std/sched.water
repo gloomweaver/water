@@ -5,6 +5,8 @@
 #
 # `Scope.default()` inside a task gives a scope with the scheduler of that task.
 
+import std.random
+
 # Says which of the tasks that could go on does so next. A task becomes ready when it starts, and each time when what it waited for is there. It runs until
 # it waits again.
 #
@@ -45,3 +47,40 @@ fn work(pool: Int, worker: Int, s: cap Scheduler):
         __pool_tell<()>(pool)
       None:
         return if __pool_wait<Int>(pool, told) == 0
+
+# A scheduler for tests: any of the tasks that are ready goes next. The same seed gives the same order again, so a test can try many seeds and tell which one
+# failed:
+#
+#   with scope = sched.scope(sched.Random.new(seed), 1)
+#   scope.spawn(() => start_the_others())
+#
+# This needs one worker, and one task that starts all the others in a `Scope.default()` of its own: what is started from outside comes in while the worker
+# already runs. Tasks that wait for the time or the network become ready when those say so, in whatever order that is.
+struct Random:
+  private state: Chan<Waiting>
+
+  fn new(seed: Int) -> Random:
+    let state = Chan.new<Waiting>(1)
+    let _ = state.send(Waiting(rng: random.Rng(state: U64.wrap(seed)), tasks: []))
+    Random(state: state)
+
+struct Waiting:
+  rng: random.Rng
+  tasks: [Task]
+
+impl Scheduler for Random:
+  fn ready(self, task: Task):
+    var now = self.state.recv() else:
+      return
+    now.tasks.push!(task)
+    let _ = self.state.send(now)
+  fn next(self, worker: Int) -> Task?:
+    var now = self.state.recv() else:
+      return None
+    var task: Task? = None
+    if not now.tasks.is_empty():
+      let last = now.tasks.len() - 1
+      now.tasks.swap!(now.rng.below!(last + 1), last)
+      task = now.tasks.pop!()
+    let _ = self.state.send(now)
+    task

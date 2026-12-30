@@ -1825,6 +1825,7 @@ fn no_name(s: Str) -> Str:
     "proc" -> "Proc"
     "clock" -> "Clock"
     "rand" | "rng" -> "Rand"
+    "sync" -> "Sync"
     _ -> ""
   let hint = if of == "" then "" else "; for the capability, add `{s}: cap {of}` to the parameters"
   "no variable or function named `{s}`" + hint
@@ -1922,7 +1923,7 @@ fn const_value(g: inout Gen, p: Prog, m: Int, at: Int) -> V | Error:
   let c = p.consts[at]
   let v = constant(&g, p, m, c.ty, c.value, -1, "const " + str(at))?
   if g.ts.holds_chan(v.t):
-    return fail("E116", c.value.pos, "a constant is computed again at every use, so it cannot hold a channel")
+    return fail("E116", c.value.pos, "a constant is computed again at every use, so it cannot hold a channel or a lock")
   v
 
 # ---- compile time
@@ -3274,6 +3275,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
   let pos = x.name.pos
   let t = g.ty!(p, ast.Ty(kind: ast.CapOf(path: x.of)), pos)?
   return fail("E105", pos, "`Ffi.Unsafe` has no handler: a made-up token would open the door to C") if g.is_id(t, prog.FFI_ID)
+  return fail("E105", pos, "`Sync` has no handler, because one made up inside a lock could take a second one. Take `sync: cap Sync`, and put a capability of your own in front to watch or replace it") if g.is_id(t, "::Sync")
   if g.ts.kind(t) == CAPS:
     return fail("E105", pos, "`" + g.ts.show(t) + "` is a bundle; bind a handler for each of " + g.list_of(g.ts.all[t].parts))
   let ops = cap_ops(&g, p, t)?
@@ -3485,6 +3487,26 @@ fn new_chan(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos
   g.o!("call $rt_chan_new(l {s}, l {place}, l {n.r}, l {size}, l {drop})")
   let v = g.val(t, s, 0)
   g.temp!(v)
+
+# `Mutex.new(value)`, where the type can come from the value or from what the surrounding code expects
+fn new_lock(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
+  return fail("E118", pos, "`{name}.new` takes 1 argument(s)") if args.len() != 1
+  return fail("E118", args[0].value.pos, "`{name}.new` has no parameter `{args[0].label}`") if args[0].label != ""
+  var of = types
+  if of.is_empty() and want >= 0:
+    for m in g.ts.members(want):
+      if of.is_empty() and g.ts.all[m].id == "::" + name:
+        of = [g.ts.part(m, 0)]
+  let f = std_fn(p, "new_" + name.lower()).expect("the prelude has it")
+  match run(&g, p, f, of, None, NO_EXPR, args, mem, pos):
+    e: Error -> held(e, args[0].value.pos)
+    v: V:
+      # For an editor, the mistakes in std itself do not count.
+      let of = g.ts.part(v.t, 0)
+      return fail("E105", args[0].value.pos, "a lock cannot hold `{g.ts.show(of)}`") if g.ts.scoped(of) or g.ts.holds(of)
+      v
+fn held(e: Error, pos: Pos) -> Error:
+  if e.msg.starts_with("a channel cannot") then fail(e.code, pos, e.msg.replace("a channel", "a lock")) else e
 
 # ------------------------------------------------------------- calls
 
@@ -4045,6 +4067,10 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
             no_amp(amp, pos)?
             g.call_mark = mark
             return new_chan(&g, p, types, args, w, pos)
+          if (n.s == "Mutex" or n.s == "RwLock") and m.name == "new" and known is prog.Found and known.module == 0:
+            no_amp(amp, pos)?
+            g.call_mark = mark
+            return new_lock(&g, p, n.s, types, args, w, mem, pos)
           if n.s == "Scope" and (m.name == "default" or m.name == "threads") and is_system_cap(g, p, n):
             return fail("E117", pos, "`Scope.{m.name}()` ends with a block, so it can only be the value of a `with`: `with scope = Scope.{m.name}()`")
           if own_scheduler(&g, p, Expr(pos: pos, kind: ast.Call(of: [base], args: args)))?:
@@ -4374,7 +4400,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos) if f is emit.FnRef
   if kind == CAP:
     marked(m, false, amp, pos)?
-    return cap_method(&g, p, l, m, types, args, mem, pos)
+    return cap_method(&g, p, l, b, m, types, args, mem, pos)
   if kind == CAPS:
     return fail("E101", pos, "`" + g.ts.show(t) + "` is a bundle; name the member first, as in `." + g.ts.all[g.ts.part(t, 0)].name + "." + m + "(...)`")
   let field = if kind == STRUCT then g.ts.field(t, m) else -1
@@ -4435,9 +4461,10 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
     recv = g.read!(l)
   run(&g, p, f, types, recv, b, args, mem, pos)
 
-fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
   let t = l.t
   return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
+  return sync_method(&g, p, t, b, m, types, args, mem, pos) if g.is_id(t, "::Sync") and (m != "allow" or g.fs[g.top].env.module != 0)
   let ops = cap_ops(&g, p, t)?
   return on_exit(&g, p, l, ops[0].params, args, pos) if m == "on_exit" and g.is_scope(t)
   if m == "cancel" and g.is_scope(t):
@@ -4491,6 +4518,31 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, m: Str, types: [Int], args: [ast.Ar
     g.origin.set!(r, [all])
   arena_off(&g, old)
   after_call(&g, r, ret, mem)
+
+# `sync.lock(m, f)` and the like, where `b` is the capability. The prelude has a function for each of them.
+fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+  return no_function(g, t, m, pos) if not ["lock", "read", "write", "set"].contains(m)
+  return fail("E118", pos, "`{m}` takes 2 argument(s)") if args.len() != 2
+  for a in args:
+    return fail("E118", a.value.pos, "`{m}` has no parameter `{a.label}`") if a.label != ""
+  let refused = limits.refuses(g.ts.all[t].id, g.ts.all[t].limits, m, [])
+  return fail("E134", pos, refused) if refused != ""
+  return fail("E105", pos, "`in: {mem.name}` has no effect here, because the value of a lock outlives every arena") if mem.found() and m != "read"
+  unshared(&g, false, args[0].value, args[1..2])?
+  let lock = expr(&g, p, args[0].value, ANY)?
+  let id = g.ts.all[lock.t].id
+  let want = if m == "lock" then "::Mutex" else if m == "set" and id == "::Mutex" then id else "::RwLock"
+  if id != want:
+    let other = if id == "::Mutex" then "; a `Mutex` has `lock`" else if id == "::RwLock" then "; an `RwLock` has `read` and `write`" else ""
+    let of = if m == "set" then "a `Mutex` or an `RwLock`" else if m == "lock" then "a `Mutex`" else "an `RwLock`"
+    return fail("E100", args[0].value.pos, "`{m}` needs {of}, not `{g.ts.show(lock.t)}`{other}")
+  var all = [args[1]]
+  if m != "set":
+    let at = "\"" + emit.place_of(p, pos).replace("\\", "\\\\") + "\""
+    all.push!(ast.Arg(value: Expr(pos: pos, kind: ast.Text(text: at))))
+  all.push!(ast.Arg(value: b))
+  let f = std_fn(p, "sync_" + m + (if m == "set" and id == "::RwLock" then "_rwlock" else "")).expect("the prelude has it")
+  run(&g, p, f, types, lock, args[0].value, all, mem, pos)
 
 # `scope.on_exit(cleanup)`. The function takes what the one of `spawn` does, and may use capabilities in the same way. It runs where the block of
 # the scope ends, so it only needs those that are still there then.
@@ -4878,6 +4930,51 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.jmp!(sent)
       g.place!(sent)
       return V(t: INT, r: r)
+    "lock_new" | "lock_set":
+      let at = args.len() - 1
+      let x = expr_ty(&g, p, args[at].value, ret)?
+      let v = consume(&g, x, args[at].value)?
+      g.take!(v)
+      let s = g.slot_for!(ret)
+      g.store!(ret, v.r, s)
+      let old = g.l!("call $rt_arena_set(l 0)")
+      g.leave_arena!(ret, s)
+      g.o!("call $rt_arena_set(l {old})")
+      if name == "lock_set":
+        let ch = expr(&g, p, args[0].value, ANY)?
+        g.o!("call $rt_lock_set(l {ch.r}, l {s})")
+        return unit()
+      let t = g.ts.chan!(ret)
+      g.ts.check!(p, t, Pos())?
+      g.ts.finish!(p)
+      let c = g.slot!(8)
+      let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
+      g.o!("call $rt_lock_new(l {c}, l {s}, l {g.ts.size(ret)}, l {drop})")
+      let made = g.val(t, c, 0)
+      return g.temp!(made)
+    # Calls the function `args[1]` with the value of the lock `args[0]`. It takes the value `inout` if it may change it.
+    "lock_run":
+      let ch = expr(&g, p, args[0].value, ANY)?
+      let f = expr(&g, p, args[1].value, ANY)?
+      let at = expr_ty(&g, p, args[2].value, STR)?
+      let held = g.slot!(64)
+      let of = g.ts.part(ch.t, 0)
+      let changes = g.ts.all[f.t].modes[0] == ast.INOUT
+      let place = g.l!("call $rt_lock_enter(l {held}, l {ch.r}, l {Int(changes)}, l {at.r})")
+      let code = g.l!("loadl " + f.r)
+      let env = g.cell!(f.r, 8)
+      let given = if changes then emit.Pass(t: ARENA, r: place) else emit.Pass(t: of, r: g.load!(of, place))
+      let r = g.emit_call!(code, env, [given], ret)
+      if ret == UNIT or ret == NEVER:
+        g.o!("call $rt_lock_leave(l {held}, l 0, l 0)")
+        return unit()
+      let s = g.slot_for!(ret)
+      g.store!(ret, r, s)
+      let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
+      g.o!("call $rt_lock_leave(l {held}, l {s}, l {drop})")
+      let back = g.load!(ret, s)
+      let v = g.val(ret, back, 0)
+      return g.temp!(v)
     "chan_recv":
       let ch = expr(&g, p, args[0].value, ANY)?
       let wait = expr_ty(&g, p, args[1].value, BOOL)?
@@ -5826,12 +5923,28 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
     let sig = fun_body(&g, p, ps, UNIT, t.body, false, sym)?
     g.finish!(sym + "_live", sig, UNIT)
     return ()
+  # With a `Sync`, the test is a function that gets the values and the capability.
+  var whole = []
+  if takes_sync(&g, p, t, module)?:
+    whole = param_types(&g, p, ast.Fun(name: Name(s: "test", mark: 0, pos: t.pos), params: t.params), Env(module: module))?
+    debug.begin(&g, p, sym + "_sync", "test \"" + reader.unescape(t.name) + "\"", t.pos)
+    let sig = fun_body(&g, p, whole, UNIT, t.body, false, sym)?
+    g.finish!(sym + "_sync", sig, UNIT)
+    var outer = g.fx(UNIT, Env(module: module), emit.NO_OUTER)
+    outer.closed = "a test"
+    g.push_fx!(outer)
   debug.begin(&g, p, sym, "test \"" + reader.unescape(t.name) + "\"", t.pos)
   var vs = []
+  var given = []
   for x in t.params:
     let ty = x.ty else:
       return fail("E101", x.name.pos, "`self` only works in a method")
     let a = g.ty!(p, ty, x.name.pos)?
+    if g.ts.is_cap(a):
+      let why = refused(&g, p, "test", a)?
+      return fail("E135", x.name.pos, "this test may not use `{g.ts.show(a)}`; {why}") if why != ""
+      given.push!(emit.Pass(t: a, r: native_cap(&g, p, a, x.name.pos, "test")?))
+      continue
     if x.mode != ast.UNSAID or not can_gen(g, a):
       return fail("E120", x.name.pos, "a property test cannot make up a `" + g.ts.show(a) + "`")
     let s = g.slot_for!(a)
@@ -5841,6 +5954,7 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
       l.life = g.hold_value!(a, s)
     bind(&g, l)
     vs.push!(emit.Pass(t: a, r: s))
+    given.push!(emit.Pass(t: a, r: s))
   if not vs.is_empty():
     let yes = g.label!()
     let no = g.label!()
@@ -5853,18 +5967,33 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
       g.o!("call $rt_show_print()")
     g.jmp!(no)
     g.place!(no)
-  block(&g, p, t.body, DROP)?
+  if whole.is_empty():
+    block(&g, p, t.body, DROP)?
+  else:
+    var args = []
+    for x in given:
+      args.push!(if g.ts.is_cap(x.t) then x else emit.Pass(t: x.t, r: g.load!(x.t, x.r)))
+    let _ = g.emit_call!(sym + "_sync", "", args, UNIT)
   if not g.fs[g.top].dead:
     g.cleanup!(0, 0)
   g.end_unit!(sym, "")
   ()
-# Whether a test takes capabilities
-fn is_live(g: inout Gen, p: Prog, t: ast.Test, module: Int) -> Bool | Error:
+# Whether a test takes `Sync` and no other capability. It reaches nothing outside, so it runs like a test without any.
+fn takes_sync(g: inout Gen, p: Prog, t: ast.Test, module: Int) -> Bool | Error:
+  return false if is_live(&g, p, t, module)?
   for x in t.params:
     let ty = x.ty
     if ty is ast.Ty:
       let a = g.ts.ty_in!(p, ty, Env(module: module), x.name.pos)?
       return true if g.ts.is_cap(a)
+  false
+# Whether a test takes capabilities that reach something outside
+fn is_live(g: inout Gen, p: Prog, t: ast.Test, module: Int) -> Bool | Error:
+  for x in t.params:
+    let ty = x.ty
+    if ty is ast.Ty:
+      let a = g.ts.ty_in!(p, ty, Env(module: module), x.name.pos)?
+      return true if g.ts.is_cap(a) and not g.is_id(a, "::Sync")
   false
 fn can_gen(g: Gen, t: Int) -> Bool:
   var seen = []
@@ -6005,7 +6134,7 @@ fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
   var grants = p.grants
   if (whom == "app" or whom == "test") and not p.deny.is_empty() and not reader.any(grants, x => x.whom == whom):
     # Without a list, `main` may use everything that `WATER_DENY` does not take away.
-    let all = ["Fs", "Net", "Stdio", "Env", "Proc", "Clock", "Rand", prog.FFI].map(n => ast.Path(pos: Pos(), name: n, mark: prog.SYSTEM))
+    let all = ["Fs", "Net", "Stdio", "Env", "Proc", "Clock", "Rand", "Sync", prog.FFI].map(n => ast.Path(pos: Pos(), name: n, mark: prog.SYSTEM))
     grants = [prog.Grant(whom: whom, pos: Pos(), caps: all)]
   for x in grants:
     if x.whom == whom:

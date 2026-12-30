@@ -93,6 +93,8 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
 * **`cap Rand`:** `bits()` gives 64 unpredictable bits.
 * **`cap Eval`:** `eval(code, env: {name: value}, caps: [])`, see [permissions.md](permissions.md#eval-code-from-outside).
 * **`cap Scope`:** tasks, and `Chan<T>` between them, see [syntax.md](syntax.md) 2.9. `AtomicInt` is a number that tasks share.
+* **`cap Sync`:** opens a `Mutex<T>` or an `RwLock<T>`, a value that tasks share: `lock(m, f)`, `read(m, f)`, `write(m, f)` and `set(m, value)`, see
+  [syntax.md](syntax.md#shared-values-cap-sync).
 
 ```water
 fn took(work: fn(), clock: cap Clock) -> Int:
@@ -676,3 +678,48 @@ fn main(io: cap Stdio):
 * **`sched.Task`** has a number, `id`, and is good for one run. A scheduler that gives a task twice, or one that is not ready, stops the program. A task that it
   never gives never ends, and neither does the block of the scope.
 * **Blocking:** a task that waits for a file or for C code holds its worker. With `Scope.default()` another thread takes over.
+
+### Finding the order that goes wrong
+
+`sched.Random.new(seed)` is a scheduler for tests. Any task that is ready goes next, and the same seed gives the same order again. Tasks change where one of them waits, and before each
+use of a [lock](syntax.md#shared-values-cap-sync). So a test can go through many orders and find a mistake that hardly ever shows otherwise:
+
+```water
+import std.sched
+
+# The mistake: it looks and takes in two steps.
+fn buy(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  if sync.lock(stock, n => n) > 0:
+    sync.lock(stock, fn(n: inout Int):
+      n -= 1
+    )
+    sync.lock(sold, fn(n: inout Int):
+      n += 1
+    )
+
+fn two_buyers(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  with scope = Scope.default()
+  for _ in 0..2:
+    scope.spawn(() => buy(stock, sold))
+
+fn run(seed: Int, stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  with scope = sched.scope(sched.Random.new(seed), 1)
+  scope.spawn(() => two_buyers(stock, sold))
+
+test "the last one is sold once" (seed: Int, sync: cap Sync):
+  let stock = Mutex.new(1)
+  let sold = Mutex.new(0)
+  run(seed, stock, sold)
+  assert sync.lock(sold, n => n) == 1
+```
+
+```
+FAIL  the last one is sold once  (after 5 inputs, shrunk to:)
+      seed = 0
+      shop.water:26:3: assertion failed: 2 == 1
+0 passed, 1 failed
+```
+
+* **One worker, and one task that starts the others**, as `two_buyers` does here. What is started from outside comes in while the worker already runs, so its order can differ.
+* **What waits for the time or the network** is ready when those say so, in whatever order that is. The fakes of `std.test` do not wait.
+* **It tries orders, not all of them.** A mistake that needs a rare order can stay hidden.

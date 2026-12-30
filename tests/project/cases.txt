@@ -147,6 +147,68 @@ libs:
     version: ""
 --- check src/main.water
 libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Stdio`, which `say` asks for; add `Stdio` to the `caps` of `lib` in project.water
+=== a library opens what tasks share only with `Sync` in its `caps`
+import lib
+fn main(io: cap Stdio, sync: cap Sync):
+  let hits = RwLock.new(0)
+  lib.count(hits)
+  io.print("{sync.read(hits, n => n)}")
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+fn count(hits: RwLock<Int>, sync: cap Sync):
+  sync.write(hits, fn(n: inout Int):
+    n += 1
+  )
+--- file project.water
+libs:
+  lib:
+    caps: []
+--- check src/main.water
+libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Sync`, which `count` asks for; add `Sync` to the `caps` of `lib` in project.water
+=== and can get only a part of it
+import lib
+fn main(io: cap Stdio, sync: cap Sync):
+  let hits = RwLock.new(0)
+  lib.count(hits)
+  io.print("{sync.read(hits, n => n)}")
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+fn count(hits: RwLock<Int>, sync: cap Sync):
+  sync.write(hits, fn(n: inout Int):
+    n += 1
+  )
+--- file project.water
+libs:
+  lib:
+    caps: [Sync.limit(read: true)]
+--- check src/main.water
+libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Sync`, which `count` asks for; project.water allows only `Sync.limit(read: true)`, not all of `Sync`
+=== with `Sync` it can
+import lib
+fn main(io: cap Stdio, sync: cap Sync):
+  let hits = RwLock.new(0)
+  lib.count(hits)
+  io.print("{sync.read(hits, n => n)}")
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+fn count(hits: RwLock<Int>, sync: cap Sync):
+  sync.write(hits, fn(n: inout Int):
+    n += 1
+  )
+--- file project.water
+project:
+  main: "src/main.water"
+libs:
+  lib:
+    caps: [Sync]
+--- run
+1
 === a library that asks for all of a capability, but may use a part
 import lib
 fn main(fs: cap Fs):

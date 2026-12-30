@@ -399,6 +399,49 @@ fn union_expect<T, E>(x: T | E, msg: Str, at: Str) -> T:
       __panic_at<()>(at, msg + ": " + str(e))
       panic(msg)
 
+# Opens the values that tasks share: `sync.lock`, `sync.read`, `sync.write` and `sync.set`, which the compiler knows. All of them ask `allow` first.
+cap Sync:
+  fn allow(changes: Bool)
+
+fn native_Sync_allow(changes: Bool):
+  ()
+
+# A value that tasks share, and that one of them at a time can use. This is only a handle, and copies lead to the same value. `sync.lock(m, f)` calls `f` with it.
+struct Mutex<T>:
+  private cell: Chan<T>
+
+  fn new(value: sink T) -> Mutex<T>:
+    new_mutex(value)
+
+# The same for a value that many tasks read at once, with `sync.read(m, f)`, and one alone changes, with `sync.write(m, f)`.
+struct RwLock<T>:
+  private cell: Chan<T>
+
+  fn new(value: sink T) -> RwLock<T>:
+    new_rwlock(value)
+
+fn new_mutex<T>(value: sink T) -> Mutex<T>:
+  Mutex<T>(cell: __lock_new<T>(value))
+fn new_rwlock<T>(value: sink T) -> RwLock<T>:
+  RwLock<T>(cell: __lock_new<T>(value))
+
+# What `sync.lock(m, f)` and the others call. `at` is the place of the call.
+fn sync_lock<T, R>(m: Mutex<T>, f: fn(inout T) -> R, at: Str, sync: cap Sync) -> R:
+  sync.allow(true)
+  __lock_run<R>(m.cell, f, at)
+fn sync_write<T, R>(m: RwLock<T>, f: fn(inout T) -> R, at: Str, sync: cap Sync) -> R:
+  sync.allow(true)
+  __lock_run<R>(m.cell, f, at)
+fn sync_read<T, R>(m: RwLock<T>, f: fn(T) -> R, at: Str, sync: cap Sync) -> R:
+  sync.allow(false)
+  __lock_run<R>(m.cell, f, at)
+fn sync_set<T>(m: Mutex<T>, value: sink T, sync: cap Sync):
+  sync.allow(true)
+  __lock_set<T>(m.cell, value)
+fn sync_set_rwlock<T>(m: RwLock<T>, value: sink T, sync: cap Sync):
+  sync.allow(true)
+  __lock_set<T>(m.cell, value)
+
 # A number that tasks share. Copies refer to the same number. Each operation is one step for all other tasks, and all tasks
 # see the operations in the same order. Results wrap around when they do not fit.
 struct AtomicInt:
@@ -784,6 +827,10 @@ struct ProcLimit:
 struct ClockLimit:
   private inner: cap Clock
   private only: Str = ""
+struct SyncLimit:
+  private inner: cap Sync
+  private reads: Str = ""
+  private writes: Str = ""
 
 # A value that stands in a rule: plain text, which must not change what the rule means. `whole` is for one that is a complete rule
 # or the start of a path.
@@ -1020,6 +1067,11 @@ impl Proc for ProcLimit:
   fn exit(self, code: Int) -> Never:
     limit_needs(self.exits, "ending the program")
     self.inner.exit(code)
+
+impl Sync for SyncLimit:
+  fn allow(self, changes: Bool):
+    if changes then limit_needs(self.writes, "changing what tasks share") else limit_needs(self.reads, "reading what tasks share")
+    self.inner.allow(changes)
 
 impl Clock for ClockLimit:
   fn now(self) -> Int:

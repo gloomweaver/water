@@ -1,0 +1,204 @@
+What the compiler says about `Mutex`, `RwLock` and `cap Sync`.
+=== a lock needs a Sync
+fn peek(n: Mutex<Int>) -> Int:
+  sync.lock(n, x => x)
+--- error E101 2:3
+=== making one needs none, and neither does passing it on
+struct Shop:
+  stock: Mutex<Int>
+  names: RwLock<[Str]>
+fn open() -> Shop:
+  let s = Shop(stock: Mutex.new(1), names: RwLock.new([]))
+  let t = s
+  t
+--- ok
+=== only the program gives a Sync
+fn f():
+  with sync = Sync.default()
+--- error E105 2:15
+=== nobody can write a handler for Sync
+fn f():
+  with sync = Sync:
+    fn allow(changes: Bool):
+      ()
+--- error E105 2:8
+=== nor an implementation
+struct Mine:
+  n: Int
+impl Sync for Mine:
+  fn allow(self, changes: Bool):
+    ()
+--- error E105 3:6
+=== lock is for a Mutex
+fn f(n: RwLock<Int>, sync: cap Sync) -> Int:
+  sync.lock(n, x => x)
+--- error E100 2:13
+=== read is for an RwLock
+fn f(n: Mutex<Int>, sync: cap Sync) -> Int:
+  sync.read(n, x => x)
+--- error E100 2:13
+=== write is for an RwLock
+fn f(n: Mutex<Int>, sync: cap Sync) -> Int:
+  sync.write(n, x => x)
+--- error E100 2:14
+=== no other methods
+fn f(n: Mutex<Int>, sync: cap Sync):
+  sync.try_lock(n, x => x)
+--- error E101 2:3
+=== the check for the limit is not for programs
+fn f(sync: cap Sync):
+  sync.allow(true)
+--- error E101 2:3
+=== an own capability can have a method allow
+cap Gate:
+  fn allow(changes: Bool)
+fn f(gate: cap Gate):
+  gate.allow(true)
+--- ok
+=== the wrong number of arguments
+fn f(n: Mutex<Int>, sync: cap Sync):
+  sync.lock(n)
+--- error E118 2:3
+=== a label
+fn f(n: Mutex<Int>, sync: cap Sync) -> Int:
+  sync.lock(n, with: x => x)
+--- error E118 2:22
+=== what read opens cannot change
+fn f(n: RwLock<[Int]>, sync: cap Sync):
+  sync.read(n, fn(xs: [Int]):
+    xs.push!(1)
+  )
+--- error E104 3:5
+=== nor can the parameter say so
+fn f(n: RwLock<Int>, sync: cap Sync):
+  sync.read(n, fn(x: inout Int):
+    x += 1
+  )
+--- error E100 2:16
+=== lock without inout is a copy that cannot change
+fn f(n: Mutex<Int>, sync: cap Sync):
+  sync.lock(n, fn(x: Int):
+    x += 1
+  )
+--- error E104 3:5
+=== nothing gets out by assignment
+fn f(n: Mutex<Int>, sync: cap Sync) -> Int:
+  var got = 0
+  sync.lock(n, fn(x: inout Int):
+    got = x
+  )
+  got
+--- error E104 4:5
+=== no lock inside a lock
+fn f(a: Mutex<Int>, b: Mutex<Int>, sync: cap Sync):
+  sync.lock(a, fn(x: inout Int):
+    x += sync.lock(b, y => y)
+  )
+--- error E105 3:10
+=== nor in a function that is called there
+fn other(b: Mutex<Int>, sync: cap Sync) -> Int:
+  sync.lock(b, y => y)
+fn f(a: Mutex<Int>, b: Mutex<Int>, sync: cap Sync):
+  sync.lock(a, fn(x: inout Int):
+    x += other(b)
+  )
+--- error E108 5:10
+=== no other capability inside a lock
+fn f(a: RwLock<Int>, sync: cap Sync, io: cap Stdio):
+  sync.read(a, fn(x: Int):
+    io.print("{x}")
+  )
+--- error E105 3:5
+=== a limit to reading
+fn f(n: RwLock<Int>, sync: cap Sync.limit(read: true)) -> Int:
+  sync.read(n, x => x)
+--- ok
+=== a limit to reading does not allow set
+fn f(n: RwLock<Int>, sync: cap Sync.limit(read: true)):
+  sync.set(n, 1)
+--- error E134 2:3
+=== nor write
+fn f(n: RwLock<Int>, sync: cap Sync.limit(read: true)):
+  sync.write(n, fn(x: inout Int):
+    x += 1
+  )
+--- error E134 2:3
+=== nor lock
+fn f(n: Mutex<Int>, sync: cap Sync.limit(read: true)) -> Int:
+  sync.lock(n, x => x)
+--- error E134 2:3
+=== a limit to changes does not allow read
+fn f(n: RwLock<Int>, sync: cap Sync.limit(write: true)) -> Int:
+  sync.read(n, x => x)
+--- error E134 2:3
+=== a limited one does not become a full one
+fn g(sync: cap Sync):
+  ()
+fn f(sync: cap Sync.limit(read: true)):
+  g()
+--- ok
+=== the value has to fit
+fn f(n: Mutex<Int>, sync: cap Sync):
+  sync.set(n, "one")
+--- error E100 2:15
+=== the type of an empty list comes from the outside
+fn f() -> Mutex<[Str]>:
+  Mutex.new([])
+--- ok
+=== an empty list alone has none
+fn f():
+  let m = Mutex.new([])
+--- error E113 2:21
+=== a lock with its type
+fn f():
+  let m = Mutex<[Str]>.new([])
+  let n: RwLock<Int?> = RwLock.new(None)
+--- ok
+=== new takes one value
+fn f():
+  let m = Mutex.new(1, 2)
+--- error E118 2:11
+=== the inside is private
+fn f(m: Mutex<Int>):
+  let c = m.cell
+--- error E128 2:11
+=== nobody else can make one
+fn f():
+  let m = Mutex<Int>(cell: Chan.new<Int>(1))
+--- error E128 2:28
+=== a slice cannot go in
+fn f(xs: [Int]):
+  let m = Mutex.new(xs[0..1])
+--- ok
+=== a capability cannot go in
+fn f(io: cap Stdio):
+  let m = Mutex.new(io)
+--- error E105 2:21
+=== locks have no order and no text
+fn f(a: Mutex<Int>, b: Mutex<Int>) -> Bool:
+  a == b
+--- error E100 2:5
+=== no text
+fn f(a: Mutex<Int>) -> Str:
+  "{a}"
+--- ok
+=== an own struct may have the name
+struct Mutex:
+  n: Int
+fn f() -> Int:
+  Mutex(n: 1).n
+--- ok
+=== a label that is there inside
+fn f(n: Mutex<Int>, sync: cap Sync):
+  sync.set(n, value: 2)
+--- error E118 2:22
+=== a constant cannot hold a lock
+const M = Mutex.new(1)
+fn f(sync: cap Sync):
+  sync.set(M, 2)
+--- error E116 1:11
+=== an arena is no place for what a lock keeps
+fn f(n: Mutex<[Int]>, sync: cap Sync):
+  arena a:
+    sync.set(n, [1], in: a)
+--- error E105 3:5

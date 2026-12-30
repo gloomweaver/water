@@ -25,6 +25,7 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 | `Ffi.Unsafe` | C code inside the program | none | those of the C code |
 | `Eval` | `eval`, code from outside | none | `EvalError` |
 | `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
+| `Sync` | values that tasks share, [syntax.md](syntax.md#shared-values-cap-sync) | `Sync.limit(read: true)`, `Sync.limit(write: true)` | none |
 
 * What a limit does not mention is not allowed: `Fs.limit(read: "data/**")` cannot write, and `Proc.limit(exec: "git")` cannot call `exit` unless it also has `exit: true`. `[choice]`
 
@@ -198,7 +199,7 @@ The compiler holds Water code to its capabilities. The operating system holds th
 * **One file:** `read: "conf/app.conf"` opens only that file, if it exists when the program starts, is not a link, and no `write:` rule covers its folder. Otherwise it opens the folder. Linux holds on to the file itself: if an editor puts a new file in its place, a program with `Ffi.Unsafe` or `Proc` can no longer read it until it starts again. To read it again and again, allow the folder: `read: "conf/*"`. Rules for `write:` always open the folder.
 * **Which program** `Proc.limit(exec: "git")` allows is only checked for Water code. C code could start another one, with the same rules.
 * The system cannot check the names of hosts. `Net.limit(connect: "api.example.com:443")` binds Water code, and C code only to the port, over TCP. On Linux before 6.7, C code can use all ports. A program with `Net` can also read `/etc`, which the name service needs, and the certificates of the system. With a limit, only sockets for IPv4 and IPv6 can be opened.
-* `Env`, `Stdio`, `Clock` and `Rand` bind Water code only.
+* `Env`, `Stdio`, `Clock`, `Rand` and `Sync` bind Water code only.
 * **Other processes:** On Linux, C code and started programs cannot see them, unless `main` takes `Fs` for all files. So `ps` and the like do not work, and a started program does not find its own `/proc/self` either. On macOS they can ask the system about them, also for their environment.
 * **Inside another sandbox on macOS**, such as `sandbox-exec` or an app that puts a sandbox around what it starts, a program gets none of its own, because macOS does not put one into another. It starts, and prints one line of warning to stderr. Water code is held to its capabilities as always, but C code and programs that it starts can do all that the other sandbox allows. A Water program that another one starts through `Proc` gets none of its own either: the rules of the first one hold it. There is no warning then, and none with `--no-lockdown` or if there is nothing to hold.
 * **If the system cannot do it, the program does not start** and says so. `water build --no-lockdown` makes a program without one. Linux needs Landlock, which came with 5.13.
