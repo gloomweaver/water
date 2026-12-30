@@ -30,8 +30,9 @@ modules, tests with generated inputs, hygienic macros, `comptime` with `fields_o
 
 - `nursery` and `spawn`: tasks run on threads and are joined at the end of the block. Failure and cancellation do not
   pass between tasks. A handler that changes a captured variable is not protected when several tasks use it.
-- Macros that compute are compiled and run as separate native programs, not in an interpreter. They hold no capabilities
-  and stop after 10 seconds. Such a macro cannot use code that itself needs a macro of the same module that computes.
+- Macros that compute run as separate native processes with no capabilities and a 10-second limit. There is no OS-level
+  sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
+  of the same module that computes.
 - C headers: functions, enum values, simple `#define` constants and scalar type names. Structs passed by value, Water
   functions as callbacks, struct fields and global variables do not work.
 - `sink` copies instead of moving, and does not stop later use of the variable.
