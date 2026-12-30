@@ -1,0 +1,85 @@
+# What a handler keeps of a request stays as it was after the request is gone and other requests have come through the same connection.
+import std.http
+
+struct Kept:
+  url: Str
+  first: http.Header
+  names: [Str]
+
+fn keep(req: http.Request, texts: Chan<Str>, all: Chan<http.Request>, kept: Chan<Kept>, later: Chan<Bool>, scope: cap Scope) -> http.Response:
+  # A view of a view, and one that is only sometimes a copy
+  let part = req.url[1..req.url.len()]
+  let some = if req.body.len() > 3 then req.body else req.url + "!"
+  texts.send(part)
+  texts.send(some)
+  all.send(req)
+  var mine = req
+  mine.headers.push!(http.Header(name: "Z", value: req.url))
+  mine.headers[0].value += "+"
+  mine.url = req.headers[1].value
+  var names = req.headers.map(h => h.name).sort()
+  names[0] = req.method
+  kept.send(Kept(url: mine.url, first: mine.headers[0], names: names))
+  var longer = req.headers[1].value
+  longer += req.body
+  texts.send(longer)
+  # This task runs on when the handler is done.
+  scope.spawn(fn():
+    later.recv()
+    texts.send("later: {req.method} {req.url} {req.headers.map(h => "{h.name}={h.value}").join(",")} [{req.body}]")
+  )
+  if req.url.contains("crash"):
+    panic(req.url)
+  http.Response(headers: [http.Header(name: "X-Back", value: req.headers[1].value)], body: req.body)
+
+fn read_all(c: Conn, net: cap Net) -> Str | NetError:
+  var got = ""
+  while true:
+    let s = net.read(c, 1000)?
+    return got if s.is_empty()
+    got += s
+  got
+
+fn main(io: cap Stdio, net: cap Net) -> () | NetError:
+  let texts = Chan.new<Str>(100)
+  let all = Chan.new<http.Request>(100)
+  let kept = Chan.new<Kept>(100)
+  let later = Chan.new<Bool>(100)
+  let l = net.listen("127.0.0.1", 0)?
+  with scope = Scope.default()
+  scope.spawn(fn():
+    with app = http.App:
+      fn handle(req: http.Request) -> http.Response:
+        keep(req, texts, all, kept, later)
+    let _ = http.serve(l, http.Limits(), app, net)
+  )
+  let c = net.connect("127.0.0.1", l.port, 5000000000)?
+  # Two at once, one whose body comes later, one in chunks, one that crashes, and one at the end that writes over what was there.
+  net.write(c, "GET /one HTTP/1.1\r\nHost: a\r\nX: first\r\n\r\nPOST /two HTTP/1.1\r\nHost: b\r\nX: second\r\nContent-Length: 6\r\n\r\nbody 2")?
+  net.write(c, "POST /three HTTP/1.1\r\nHost: c\r\nX: third\r\nExpect: 100-continue\r\nContent-Length: 6\r\n\r\n")?
+  var got = ""
+  while not got.contains("100 Continue"):
+    got += net.read(c, 1000)?
+  net.write(c, "body 3POST /four HTTP/1.1\r\nHost: d\r\nX: fourth\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nbod\r\n3\r\ny 4\r\n0\r\n\r\n")?
+  net.write(c, "GET /crash HTTP/1.1\r\nHost: e\r\nX: fifth\r\n\r\nPOST /{"#".repeat(200)} HTTP/1.1\r\nHost: {"#".repeat(200)}\r\nX: {"#".repeat(9)}\r\nContent-Length: 200\r\n\r\n{"#".repeat(200)}")?
+  net.finish(c)
+  got += read_all(c, net)?
+  for line in got.split("\r\n"):
+    if line.starts_with("X-Back") or line.starts_with("HTTP"):
+      io.print(line)
+  for _ in 0..5:
+    io.print(str(all.recv()))
+    io.print(str(kept.recv()))
+    for _ in 0..3:
+      io.print(str(texts.recv()))
+  for _ in 0..3:
+    texts.recv()
+  for _ in 0..6:
+    later.send(true)
+  var last = []
+  for _ in 0..6:
+    last.push!(str(texts.recv()))
+  for t in last.sort():
+    if not t.contains("###"):
+      io.print(t)
+  net.stop(l)

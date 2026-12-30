@@ -383,9 +383,9 @@ request is an `App` around an `App`, as `web.Logged` is.
   the time that a handler takes.
 * **Memory:** a connection that waits for its next request takes about 2 KiB. It has no stack and no buffer, and the text of the last request is gone. A task takes over, with a stack
   ([syntax.md](syntax.md#29-structured-concurrency-cap-scope-and-chant)), as soon as something arrives, so memory depends on how many requests are answered at the same time. With a scheduler of
-  your own, or in `Scope.threads()`, a waiting connection keeps its stack. While the handler runs, the request is in memory once. While a body arrives, it can take more than its size for
-  a moment, so with large bodies `body` times `tasks` is what the server has to have room for at least. The operating system has buffers of its own for each connection, which
-  do not count as memory of the program.
+  your own, or in `Scope.threads()`, a waiting connection keeps its stack. While the handler runs, the request is in memory once: its texts are parts of what was read, without copies. What a
+  handler keeps of them longer is a copy. A body that arrives in pieces can take half more than its size until it is answered, so with large bodies one and a half times `body` times `tasks` is
+  what the server should have room for. The operating system has buffers of its own for each connection, which do not count as memory of the program.
 * **Stopping:** With `SIGTERM` or Ctrl-C, `serve` takes no more connections, finishes the answers that are being made, and returns, so that `main` goes on after it. What is not done after `finish`
   is cut off. A container is usually killed 10 seconds after `SIGTERM`, so `finish` should be shorter than that. See [syntax.md](syntax.md#when-the-system-stops-the-program).
   `net.stop(l)` does the same from inside the program, but waits for all answers.

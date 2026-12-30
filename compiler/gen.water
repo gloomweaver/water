@@ -4712,7 +4712,7 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   merge(&g, p, both, end, ut, pos)
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
-  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again"].contains(n.s)
+  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
   return intrinsic(&g, p, n.s[2..n.s.len()], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
@@ -4904,6 +4904,17 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let r = g.load!(ret, s)
       let v = g.val(ret, r, 0)
       return g.temp!(v)
+    # The same text in the same memory, which it does not own. A copy of it has memory of its own, as with any other text. Whoever calls this has to
+    # see to it that the memory stays for as long as this value is in use: the checker does not.
+    "view":
+      let v = expr_ty(&g, p, args[0].value, STR)?
+      let s = g.slot!(24)
+      let from = g.l!("loadl " + v.r)
+      let n = g.length!(v.r)
+      g.store_int!(from, s)
+      g.store_int!(n, g.add!(s, 8))
+      g.store_int!("0", g.add!(s, 16))
+      return V(t: STR, r: s)
     "replace":
       let x = expr_ty(&g, p, args[1].value, ret)?
       let v = consume(&g, x, args[1].value)?

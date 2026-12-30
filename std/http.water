@@ -178,7 +178,8 @@ fn send_all(conn: Conn, out: inout Str, body: Str, net: cap Net) -> () | NetErro
 
 fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   while true:
-    let head = match read_head(&from, net):
+    var headers = []
+    let head = match read_head(&from, &headers, net):
       h: Head -> h
       None:
         return HttpErr(msg: "the server closed the connection without an answer")
@@ -196,10 +197,16 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
     return HttpErr(msg: "the server changed the protocol") if status == 101
     # Other answers below 200 only announce the real one.
     if status >= 200:
+      # The answer has texts of its own, since `from` ends here.
+      let own = headers.map(h => Header(name: h.name, value: h.value))
       var body = ""
       if method != "HEAD" and status != 204 and status != 304:
-        body = read_body(&from, head.headers, true, limits.body, net)?
-      return Response(status: status, headers: head.headers, body: body)
+        body = match body_length(own, limits.body):
+          e: HttpErr:
+            return e
+          n: Int -> if n < 0 then read_chunks(&from, limits.body, net)? else take(&from, n, net)?
+          None -> read_rest(&from, limits.body, net)?
+      return Response(status: status, headers: own, body: body)
   HttpErr(msg: "unreachable")
 
 # Answers requests until `net.stop(l)`, or until the system asks the program to stop, and then waits for the ones that are running. If the handler
@@ -280,13 +287,15 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
   while true:
     match read_request(&from, limits, net):
       req: Request:
-        # The request has its own copy, so a slow handler or a quiet client does not hold the text twice.
+        let head_only = req.method == "HEAD"
+        let res = guarded(req, app)
+        # From here on `req` must not be used: what it points into goes, so a quiet client holds no memory.
+        from.head = ""
         if from.at == from.buf.len():
           from.buf = ""
           from.at = 0
-        let res = guarded(req, app)
         let keep = from.more and count.open.load() * 2 <= limits.tasks and count.stop.load() == 0
-        match write_response(line.conn, res, req.method == "HEAD", keep, net):
+        match write_response(line.conn, res, head_only, keep, net):
           kept: Bool:
             return false if not kept
           NetError:
@@ -340,8 +349,11 @@ fn write_response(conn: Conn, res: Response, head_only: Bool, keep: Bool, net: c
   net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")?
   false
 
+# The texts of the request are not copies: they point into `buf` and `head` of `from`, so `from` has to stay as it is for as long as the request is in use.
+# What a handler keeps of it is a copy, as always.
 fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | NetError:
-  let head = match read_head(&from, net):
+  var headers = []
+  let head = match read_head(&from, &headers, net):
     h: Head -> h
     None:
       return None
@@ -355,15 +367,15 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
     e: HttpErr:
       return e
   let minor = first.minor
-  from.more = minor == 1 and not head.headers.any(h => same_name(h.name, "connection") and h.value.lower().contains("close"))
-  let hosts = count(head.headers, "host")
+  from.more = minor == 1 and not headers.any(h => same_name(h.name, "connection") and h.value.lower().contains("close"))
+  let hosts = count(headers, "host")
   return HttpErr(msg: "a request needs one Host header") if hosts > 1 or hosts == 0 and minor == 1
-  if minor == 0 and count(head.headers, "transfer-encoding") > 0:
+  if minor == 0 and count(headers, "transfer-encoding") > 0:
     return HttpErr(msg: "HTTP/1.0 has no Transfer-Encoding")
-  match find_header(head.headers, "expect"):
+  match find_header(headers, "expect"):
     e: Str:
       return HttpErr(msg: "unknown Expect header", status: 417) if e.lower() != "100-continue"
-      match body_length(head.headers, limits.body):
+      match body_length(headers, limits.body):
         e: HttpErr:
           return e
         _ -> ()
@@ -372,15 +384,53 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
           return e
         _ -> ()
     None -> ()
-  match read_body(&from, head.headers, false, limits.body, net):
-    body: Str -> Request(method: first.method, url: first.url, headers: head.headers, body: body)
-    e: HttpErr -> e
-    e: NetError -> e
+  let length = match body_length(headers, limits.body):
+    e: HttpErr:
+      return e
+    n: Int -> n
+    None -> 0
+  if length >= 0 and from.buf.len() - from.at >= length:
+    from.at += length
+    return Request(
+      method: __view<Str>(from.buf[start..start + first.method]),
+      url: __view<Str>(from.buf[start + first.method + 1..start + first.url]),
+      headers: headers,
+      body: __view<Str>(from.buf[from.at - length..from.at]),
+    )
+  # Reading on can move what is in `buf`, so the head gets a place of its own.
+  from.head = from.buf[start..from.at]
+  var again = []
+  match parse_head(from.head[0..head.size - 4], &again):
+    e: HttpErr:
+      return e
+    _ -> ()
+  var body = ""
+  if length < 0:
+    match read_chunks(&from, limits.body, net):
+      s: Str:
+        body = s
+      e: HttpErr:
+        return e
+      e: NetError:
+        return e
+    if from.at == from.buf.len():
+      from.buf = ""
+      from.at = 0
+  else:
+    match wait_for(&from, length, net):
+      e: HttpErr:
+        return e
+      e: NetError:
+        return e
+      _ -> ()
+    from.at += length
+    body = __view<Str>(from.buf[from.at - length..from.at])
+  Request(method: __view<Str>(from.head[0..first.method]), url: __view<Str>(from.head[first.method + 1..first.url]), headers: again, body: body)
 
-# The first line of a request
+# The first line of a request: where the method and the address end
 struct First:
-  method: Str
-  url: Str
+  method: Int
+  url: Int
   minor: Int
 
 fn request_line(l: Str) -> First | HttpErr:
@@ -392,13 +442,15 @@ fn request_line(l: Str) -> First | HttpErr:
     return HttpErr(msg: "bad request line")
   let minor = version(l[b + 1..l.len()]) else:
     return HttpErr(msg: "only HTTP/1.0 and HTTP/1.1 are supported", status: 505)
-  First(method: common(l[0..a]), url: l[a + 1..b], minor: minor)
+  First(method: a, url: b, minor: minor)
 
 # What was read from a connection, from `at` on not used yet.
 struct Input:
   conn: Conn
   buf: Str = ""
   at: Int = 0
+  # The head of the last request, if the rest of it came later
+  head: Str = ""
   # Whether another request may follow the last one
   more: Bool = false
 
@@ -406,7 +458,6 @@ struct Input:
 struct Head:
   size: Int  # of the text, with the empty line at the end
   line: Int  # how much of it is the first line
-  headers: [Header]
 
 const MAX_HEAD: Int = 65536
 
@@ -444,7 +495,8 @@ fn before(from: inout Input, end: Str, max: Int, net: cap Net) -> Int? | HttpErr
         return e
   None
 
-fn read_head(from: inout Input, net: cap Net) -> Head? | HttpErr | NetError:
+# Adds the headers to `headers`. Their texts point into `buf` of `from`.
+fn read_head(from: inout Input, headers: inout [Header], net: cap Net) -> Head? | HttpErr | NetError:
   let n = match before(&from, "\r\n\r\n", MAX_HEAD, net):
     n: Int -> n
     None:
@@ -453,14 +505,13 @@ fn read_head(from: inout Input, net: cap Net) -> Head? | HttpErr | NetError:
       return e
     e: NetError:
       return e
-  let head = parse_head(from.buf[from.at..from.at + n])
+  let head = parse_head(from.buf[from.at..from.at + n], &headers)
   from.at += n + 4
   head
 
-# `text` is all lines, without the end of the last one.
-fn parse_head(text: Str) -> Head | HttpErr:
+# `text` is all lines, without the end of the last one. The texts of the headers point into it.
+fn parse_head(text: Str, headers: inout [Header]) -> Head | HttpErr:
   let line = line_end(text, 0)?
-  var headers = []
   var at = line + 2
   while at < text.len() + 2:
     let colon = token_end(text, at)
@@ -472,9 +523,9 @@ fn parse_head(text: Str) -> Head | HttpErr:
       a += 1
     while b > a and (text[b - 1] == 32 or text[b - 1] == 9):
       b -= 1
-    headers.push!(Header(name: common(text[at..colon]), value: text[a..b]))
+    headers.push!(Header(name: __view<Str>(text[at..colon]), value: __view<Str>(text[a..b])))
     at = end + 2
-  Head(size: text.len() + 4, line: line, headers: headers)
+  Head(size: text.len() + 4, line: line)
 
 # Where the line that begins at `from` ends: at `\r\n`, or at the end of the text. No other control character may stand in it, except a tab.
 fn line_end(text: Str, from: Int) -> Int | HttpErr:
@@ -494,30 +545,6 @@ fn control(s: Str, from: Int) -> Int:
     return i if s[i] < 32 and s[i] != 9 or s[i] == 127
     i += 1
   i
-
-# The same text. For names that most requests have, this is one that is part of the program, so it takes no memory.
-fn common(s: Str) -> Str:
-  match s.len():
-    3:
-      return "GET" if s == "GET"
-    4:
-      return "Host" if s == "Host"
-      return "POST" if s == "POST"
-    6:
-      return "Accept" if s == "Accept"
-      return "Cookie" if s == "Cookie"
-    10:
-      return "User-Agent" if s == "User-Agent"
-      return "Connection" if s == "Connection"
-    12:
-      return "Content-Type" if s == "Content-Type"
-    14:
-      return "Content-Length" if s == "Content-Length"
-    15:
-      return "Accept-Encoding" if s == "Accept-Encoding"
-      return "Accept-Language" if s == "Accept-Language"
-    _ -> ()
-  s
 
 # How long the body is: a number of bytes, -1 for chunks, or None if nothing says so.
 fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
@@ -541,21 +568,19 @@ fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
         None -> HttpErr(msg: "bad Content-Length")
     None -> None
 
-fn read_body(from: inout Input, headers: [Header], to_end: Bool, max: Int, net: cap Net) -> Str | HttpErr | NetError:
-  match body_length(headers, max):
-    e: HttpErr -> e
-    n: Int:
-      return read_chunks(&from, max, net) if n < 0
-      take(&from, n, net)
-    None:
-      return "" if not to_end
-      while more(&from, net)?:
-        return HttpErr(msg: "the body is too long", status: 413) if from.buf.len() - from.at > max
-      from.buf[from.at..from.buf.len()]
+# Everything until the end.
+fn read_rest(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | NetError:
+  while more(&from, net)?:
+    return HttpErr(msg: "the body is too long", status: 413) if from.buf.len() - from.at > max
+  from.buf[from.at..from.buf.len()]
 
-fn take(from: inout Input, n: Int, net: cap Net) -> Str | HttpErr | NetError:
+# Reads until there are `n` bytes.
+fn wait_for(from: inout Input, n: Int, net: cap Net) -> () | HttpErr | NetError:
   while from.buf.len() - from.at < n:
     return HttpErr(msg: "the message is cut off") if not more(&from, net)?
+
+fn take(from: inout Input, n: Int, net: cap Net) -> Str | HttpErr | NetError:
+  wait_for(&from, n, net)?
   from.at += n
   from.buf[from.at - n..from.at]
 

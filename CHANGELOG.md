@@ -32,6 +32,7 @@ fixes things.
   [docs/library.md](docs/library.md#web-backends-stdweb).
 * Small values come from a heap of Water's own in place of the system's `malloc`. Programs that make many of them are faster, most need less memory, and more of it goes back to
   the system after a peak. See [docs/details.md](docs/details.md#how-memory-works).
+* `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
 * `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
 * `scope.on_exit(cleanup)` runs a function when the block of the scope ends, also after `return` and `?`: after all tasks, and the last one that was
   registered first. It gives a `Cleanup`, whose `cancel()` takes the function out again. A struct with a `Cleanup` cannot be used any more after
