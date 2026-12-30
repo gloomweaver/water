@@ -302,7 +302,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 
 `water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
 `tests/run` (programs and their output), and `tests/editor` (what `water lint` and `water lsp` say). The programs also run with
-AddressSanitizer, which finds leaks and uses of freed memory. `tests/heap` tests the heap of the runtime alone, with many threads. `tests/syntax/check.py` checks the syntax suite independently
+AddressSanitizer, which finds leaks and uses of freed memory. `tests/heap` tests the heap of the runtime alone, with many threads. The part `apps` builds [apps/wgrep](../apps/wgrep) and runs its tests. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.
 
 ## Benchmarks

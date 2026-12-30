@@ -229,7 +229,7 @@ test "stays in the range" (x: Int):
 
 **Debugging.** `water build --debug` makes a program for LLDB, which then shows values as Water writes them. In VS Code, click left of a line and press F5.
 
-There is more in [examples/](examples): a config reader, a web server, checked HTML, and SQLite.
+There is more in [examples/](examples): a config reader, a web server, checked HTML, and SQLite. And [apps/wgrep](apps/wgrep) searches in files, with the flags of ripgrep.
 
 ## Numbers
 

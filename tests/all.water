@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile] [heap]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile] [heap] [apps]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -71,7 +71,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       jobs.push!(Job(kind: "fmt", name: f, src: sys.fs.read(f)?, want: want))
       jobs.push!(Job(kind: "fmt", name: f + ", a second time", src: want, want: want))
     # The repository's own code is formatted.
-    for d in ["std", "examples", "tests", "compiler", "bench"]:
+    for d in ["std", "examples", "tests", "compiler", "bench", "apps"]:
       for f in tests_in(d, ".water")?:
         let text = sys.fs.read(f)?
         jobs.push!(Job(kind: "fmt", name: f, src: text, want: text))
@@ -123,6 +123,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     jobs.push!(Job(kind: "heap", name: "the heap with threads that begin and end"))
     # Here blocks come from `malloc`, so this looks at the test itself.
     jobs.push!(Job(kind: "heap", name: "the heap under AddressSanitizer", src: "-fsanitize=address"))
+  if wanted(parts, "apps"):
+    jobs.push!(Job(kind: "app", name: "apps/wgrep"))
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -224,6 +226,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "profile" -> profiled(j, set)
     "heap" -> heap(j, set)
     "table" -> table(set)
+    "app" -> app(j, set)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
     _ -> syntax(j, set)
@@ -670,6 +673,16 @@ fn in_project(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let o = sys.proc.capture(command, "")?
   let got = o.out + (if o.code == 0 then "" else o.err.lines().get(0) ?? "")
   differs(last[line..last.len()].trim(), got.trim(), o.err)
+
+# The tests of a program in `apps/`, and one search with it
+fn app(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let here = sys.env.get("PWD") ?? "."
+  let full = if set.water.starts_with("/") then set.water else path.join(here, set.water)
+  let program = set.dir + "/" + path.name(j.name)
+  let o = sys.proc.capture(["sh", "-c", "cd \"$0\" && \"$1\" test && \"$1\" build -o \"$2\"", j.name, full, program], "")?
+  return "{o.out}{o.err}" if o.code != 0
+  let found = sys.proc.capture([program, "--no-config", "-n", "-w", "NAME", j.name + "/project.water", "-i"], "")?
+  differs("2:  name: \"wgrep\"\n", found.out, found.err)
 
 # ------------------------------------------------------------- C libraries
 
