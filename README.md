@@ -2,12 +2,16 @@
 
 A small systems language: no garbage collector, no lifetimes, native code through [Cranelift](https://cranelift.dev)
 and [QBE](https://c9x.me/compile/).
-The syntax is specified in [docs/syntax.md](docs/syntax.md). This is an early compiler.
+The compiler is written in Water and builds itself. The syntax is specified in [docs/syntax.md](docs/syntax.md). This is an early compiler.
 
 ```
-cargo build --release --workspace
-target/release/water run examples/config.water app.conf
+./bootstrap.sh
+target/bootstrap/water run examples/config.water app.conf
 ```
+
+`bootstrap.sh` needs Rust, a C compiler and `qbe`. It builds the first compiler from the Rust source in `src/`, lets that one build the
+compiler in `compiler/`, and lets the result build itself twice. The last two have to be the same file, byte for byte, and pass all
+tests. `--no-test` leaves out the tests.
 
 **Nothing here is audited, and building a program runs its macros with your rights.** See [SECURITY.md](SECURITY.md).
 
@@ -130,13 +134,17 @@ bundles and auto-threading, tasks with
 
 ## Layout
 
+`compiler/` is the compiler in Water, and `src/` the same compiler in Rust, which starts the bootstrap. Both print the same IR for every
+program. The modules have the same names, except that `compiler/` splits `gen.rs` into `prog` (declarations), `types`, `walk` (which
+variables code uses), `emit` (memory and IR), `gen` (expressions and calls) and `tasks` (what tasks may use), and that `embed.water`
+writes the library and the runtime into the compiler.
 `docs/ir.md` the language between the compiler and its backends, `src/ir.rs` its reader and checker, `backend/cranelift` the Cranelift backend, `src/reader.rs` text to tree, `src/parser.rs` tree to grammar and macros, `src/cimport.rs` C headers,
 `src/driver.rs` modules, compile-time programs and linking, `src/gen.rs` types and code generation,
 `runtime/rt.c` the C runtime, `std/prelude.water` built-in names written in Water.
 
 ## Tests
 
-`cargo test` runs everything: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
+`cargo test` runs everything with the Rust compiler, or with the one that `WATER_BIN` names: `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
 `tests/run` (programs and their output). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/syntax/check.py` checks the syntax suite independently
 of the compiler, and `tests/syntax/differential.py` compares the two on damaged input.

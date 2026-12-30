@@ -1,0 +1,223 @@
+# `water fmt`: indentation, spaces and blank lines. It never joins or splits lines, because the tree does not say where a macro's
+# author wants them.
+import reader
+import text
+
+type Pos = reader.Pos
+type Error = reader.Error
+
+# Reserved words after which an operand follows
+fn takes_operand(w: Str) -> Bool:
+  match w:
+    "and" | "arena" | "as" | "cap" | "const" | "else" | "for" | "if" | "import" | "in" | "inout" | "let" | "macro" -> true
+    "match" | "not" | "or" | "return" | "sink" | "struct" | "test" | "type" | "var" | "while" | "with" -> true
+    _ -> false
+
+# The last thing on the output line, as far as spacing depends on it
+const TIGHT = 0  # nothing, an opening bracket, `.`, `$` or a prefix operator: no space follows
+const NUM_DOT = 1  # `1.`, which a digit would turn into another number
+const LOOSE = 2  # a binary operator, `:`, a comma or a reserved word: a space follows
+const NAME = 3  # a name, or a word like `fn` that a bracket follows directly
+const CLOSER = 4  # a closing bracket or `?`
+const TEXT = 5
+const NUMBER = 6
+
+# What is open around the cursor
+const BLOCK = 0
+const GROUP = 1
+const BRACKET = 2
+struct Frame:
+  kind: Int
+  indent: Int = 0
+  col: Int = 0  # of a block in the source
+  begun: Bool = false  # whether a group has a token already
+struct Comment:
+  pos: Pos
+  text: Str
+  blocks: [Frame]  # those around it
+
+fn format(src: Str) -> Str | Error:
+  let was = reader.read_events(src, 0)?
+  var o = Out()
+  for e in was.log:
+    &o.event(e.pos, e.event)
+  &o.flush(false, 1, 0, false)
+  if o.text != "":
+    o.text += "\n"
+  # The formatter must never change what a program means.
+  match reader.read_events(o.text, 0):
+    now: reader.Reading:
+      if now.top.show() == was.top.show() and comments(now) == comments(was):
+        return o.text
+    Error -> ()
+  reader.fail("F001", Pos(file: 0, line: 1, col: 1), "the formatter would change what this file means, so it left the file alone; please report this")
+fn comments(r: reader.Reading) -> [Str]:
+  var out: [Str] = []
+  for e in r.log:
+    match e.event:
+      c: reader.Comment -> &out.push(trim_end(c.text))
+      _ -> ()
+  out
+fn trim_end(s: Str) -> Str:
+  let t = ("|" + s).trim()
+  t[1..t.len()]
+
+struct Out:
+  text: Str = ""
+  stack: [Frame] = []
+  indent: Int = 0
+  line: Int = 0  # in the source
+  last: Int = TIGHT
+  opener: Bool = true  # whether a block or bracket has just begun
+  dot: Bool = false  # whether the last token was `.`
+  op: Str = ""  # the last token, if it was an operator
+  comments: [Comment] = []
+
+  fn around(self, k: Int) -> Frame:
+    let n = self.stack.len() - k
+    if n < 0:
+      return Frame(kind: -1)
+    self.stack[n]
+
+  fn event(self: inout Self, pos: Pos, e: reader.Event):
+    match e:
+      b: reader.BlockStart:
+        let f = self.around(1)
+        &self.stack.push(Frame(kind: BLOCK, col: b.col, indent: reader.either(f.kind == GROUP, f.indent + 2, 0)))
+      m: reader.Mark -> &self.mark(pos, m.what)
+      c: reader.Comment:
+        let c = trim_end(c.text)
+        if pos.line == self.line:
+          self.text += "  " + c
+          return ()
+        let blocks = self.stack.filter(fn(f: Frame) -> Bool:
+          f.kind == BLOCK
+        )
+        &self.comments.push(Comment(pos: pos, text: c, blocks: blocks))
+      c: reader.Close:
+        let f = (&self.stack.pop()).expect("an open bracket")
+        &self.token(pos, true, f.indent, false)
+        # `- >` must not become an arrow.
+        if c.kind == reader.ANGLES and self.text.ends_with("-"):
+          self.text += " "
+        self.text += bracket(c.kind, ")]}>")
+        self.last = CLOSER
+      o: reader.Open:
+        let t = bracket(o.kind, "([{<")
+        let space = match self.last:
+          NAME | CLOSER | TIGHT | NUM_DOT -> false
+          TEXT -> t != "[" and t != "<"
+          _ -> t != "<"
+        &self.inner(pos, space)
+        self.text += t
+        let indent2 = self.indent
+        &self.stack.push(Frame(kind: BRACKET, indent: indent2))
+        self.last = TIGHT
+        self.opener = true
+      a: reader.Atom -> &self.atom(pos, a)
+
+  fn mark(self: inout Self, pos: Pos, what: Str):
+    match what:
+      "group" -> &self.stack.push(Frame(kind: GROUP))
+      ",":
+        let f = self.around(1)
+        &self.token(pos, false, f.indent, false)
+        self.text += ","
+        self.last = LOOSE
+      ":":
+        &self.inner(pos, false)
+        self.text += ":"
+        self.last = LOOSE
+        self.opener = true
+      _ -> &self.stack.pop()
+
+  fn atom(self: inout Self, pos: Pos, a: reader.Atom):
+    let t = a.text
+    if a.kind == reader.OP:
+      return &self.operator(pos, t)
+    let member = self.dot
+    let space = match self.last:
+      TIGHT -> false
+      NUM_DOT -> a.kind == reader.NUM
+      _ -> true
+    &self.inner(pos, space)
+    self.text += t
+    self.last = match a.kind:
+      reader.ID -> reader.either(not member and takes_operand(t), LOOSE, NAME)
+      reader.NUM -> NUMBER
+      reader.DIR -> LOOSE
+      _ -> TEXT
+  fn operator(self: inout Self, pos: Pos, t: Str):
+    let before = self.last
+    let after = before != TIGHT and before != LOOSE and before != NUM_DOT
+    # `last` is about the line above when an operator continues a group on a new line.
+    let f = self.around(1)
+    let operand = after and f.kind == GROUP and f.begun
+    let prefix = t == "$" or t == "!" or not operand and (t == "-" or t == "&" or t == "~")
+    let tight = t == "." or t == "?" or t == ":" or operand and (t == ".." or t == "..=")
+    # `.. =` must not become `..=`.
+    let joins = self.op != "" and reader.operator(self.op + t, 0) > self.op.len()
+    &self.inner(pos, joins or before != TIGHT and before != NUM_DOT and not tight)
+    self.text += t
+    if t == "." and operand and before == NUMBER:
+      self.last = NUM_DOT
+    else if prefix or t == "." or t == ".." or t == "..=":
+      self.last = TIGHT
+    else:
+      self.last = reader.either(t == "?", CLOSER, LOOSE)
+    self.dot = t == "."
+    self.op = t
+
+  # A token of a group
+  fn inner(self: inout Self, pos: Pos, space: Bool):
+    let n = self.stack.len() - 1
+    let f = self.stack[n]
+    let around = self.around(2)
+    var indent = f.indent + 4
+    if not f.begun:
+      indent = around.indent + reader.either(around.kind == BRACKET, 2, 0)
+    &self.token(pos, false, indent, space)
+    if not f.begun:
+      self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true)
+  fn token(self: inout Self, pos: Pos, closer: Bool, indent: Int, space: Bool):
+    if pos.line > self.line:
+      &self.flush(true, pos.col, indent, closer)
+      self.indent = indent
+      &self.new_line(pos.line, indent, closer)
+    else if space:
+      self.text += " "
+    self.line = pos.line
+    self.opener = false
+    self.dot = false
+    self.op = ""
+  fn new_line(self: inout Self, line: Int, indent: Int, closer: Bool):
+    # At most one blank line, and none at the start or the end of a block or bracket
+    if self.text != "":
+      let blank = line > self.line + 1 and not self.opener and not closer
+      self.text += reader.either(blank, "\n\n", "\n")
+    self.text += " ".repeat(indent)
+    self.line = line
+    self.opener = false
+  # Writes the comments that have lines of their own. They go with the token after them, at `col`, unless they stood deeper, in a
+  # block that ends there.
+  fn flush(self: inout Self, more: Bool, col: Int, indent: Int, closer: Bool):
+    if self.comments.is_empty():
+      return ()
+    let open = self.stack.filter(fn(f: Frame) -> Bool:
+      f.kind == BLOCK
+    ).len()
+    for c in replace(&self.comments, []):
+      var to = reader.either(closer, indent + 2, indent)
+      for b in c.blocks[min(open, c.blocks.len())..c.blocks.len()]:
+        if b.col <= c.pos.col and b.col > col:
+          to = b.indent
+      &self.new_line(c.pos.line, to, false)
+      self.text += c.text
+
+fn bracket(kind: Int, all: Str) -> Str:
+  let i = match kind:
+    reader.PARENS -> 0
+    reader.BRACKETS -> 1
+    reader.BRACES -> 2
+    _ -> 3
+  all[i..i + 1]

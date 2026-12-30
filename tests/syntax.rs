@@ -1,5 +1,5 @@
 //! Runs tests/syntax against the compiler's own reader and parser.
-use std::{fs, path::Path};
+use std::{fs, io::Write, path::Path, process::{Command, Stdio}};
 
 fn tokens(s: &str) -> Vec<String> {
     let (mut out, mut cur, mut it) = (vec![], String::new(), s.chars().peekable());
@@ -21,6 +21,14 @@ fn tokens(s: &str) -> Vec<String> {
     out
 }
 
+/// `WATER_BIN` names another compiler to test.
+fn outcome(layer: &str, src: &str) -> String {
+    let Ok(bin) = std::env::var("WATER_BIN") else { return water::parser::outcome(layer, src) };
+    let mut c = Command::new(bin).args(["syntax-outcomes", layer]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(src.as_bytes()).unwrap();
+    String::from_utf8(c.wait_with_output().unwrap().stdout).unwrap().trim_end_matches('\n').into()
+}
+
 fn run(layer: &str) {
     let mut bad = 0;
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/syntax").join(layer);
@@ -32,7 +40,7 @@ fn run(layer: &str) {
             let rest = format!("\n{rest}");
             let (src, want) = rest.split_once("\n--- ").unwrap();
             let src = src.strip_prefix('\n').unwrap_or("").replace('␉', "\t").replace('␍', "\r").replace('␀', "\0").replace('␄', "\u{feff}");
-            let got = water::parser::outcome(layer, &src);
+            let got = outcome(layer, &src);
             if tokens(&got) != tokens(want) { bad += 1; println!("{}: {name}\n  want {want}\n  got  {got}", f.display()); }
         }
     }

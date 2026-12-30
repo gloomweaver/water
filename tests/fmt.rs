@@ -1,5 +1,15 @@
-use std::fs;
-use water::{fmt::format, reader::read};
+use std::{fs, io::Write, process::{Command, Stdio}};
+use water::reader::{read, Res};
+
+/// `WATER_BIN` names another compiler to test.
+fn format(s: &str, file: u32) -> Res<String> {
+    let Ok(bin) = std::env::var("WATER_BIN") else { return water::fmt::format(s, file) };
+    let mut c = Command::new(bin).args(["fmt", "-"]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(s.as_bytes()).unwrap();
+    let o = c.wait_with_output().unwrap();
+    assert!(o.status.success(), "{s}");
+    Ok(String::from_utf8(o.stdout).unwrap())
+}
 
 fn texts(dir: &str, end: &str) -> Vec<(String, String)> {
     let mut v = vec![];
@@ -37,7 +47,9 @@ fn damaged() {
     let mut seed = 7u64;
     let mut below = |n: usize| { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; (seed % n as u64) as usize };
     let mut read_ok = 0;
-    for k in 0..60_000 {
+    // Each case starts another compiler several times.
+    let cases = if std::env::var("WATER_BIN").is_ok() { 6_000 } else { 60_000 };
+    for k in 0..cases {
         let mut s: Vec<char> = all[k % all.len()].chars().collect();
         for _ in 0..k / all.len() % 5 {
             let i = below(s.len() + 1);
@@ -50,5 +62,5 @@ fn damaged() {
         let once = format(&s, 0).unwrap_or_else(|e| panic!("{}: {}\n{s}", e.code, e.msg));
         assert_eq!(format(&once, 0).unwrap(), once, "a second time, from:\n{s}");
     }
-    assert!(read_ok > 10_000, "{read_ok}");
+    assert!(read_ok > cases / 6, "{read_ok}");
 }

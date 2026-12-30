@@ -1,6 +1,922 @@
 # `#import`: runs the C preprocessor and reads declarations out of its output.
+#
+# Functions, structs of plain members, enum values, simple `#define` constants and names of scalar types come through. Everything
+# else is skipped, and a function that needs something unsupported says so when it is called.
 import reader
+import ast
 import prog
+import text
 
-fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: reader.Pos, env: cap Env, process: cap Process) -> Map<Str, prog.Decl> | IoError:
-  IoError(msg: "C headers do not work yet")
+type Pos = reader.Pos
+type Expr = ast.Expr
+type CTy = prog.CTy
+
+# ------------------------------------------------------------- tokens
+
+const ID = 0
+const NUM = 1
+const STR = 2
+const CHR = 3
+const OP = 4
+struct Tok:
+  kind: Int
+  s: Str
+
+fn is_word(c: U8) -> Bool:
+  c >= 65 and c <= 90 or c >= 97 and c <= 122 or reader.is_digit(c) or c == 95 or c == 36 or c >= 128
+fn is_exponent(c: U8) -> Bool:
+  c == 101 or c == 69 or c == 112 or c == 80
+
+fn lex(s: Str) -> [Tok]:
+  var out: [Tok] = []
+  let n = s.len()
+  var i = 0
+  while i < n:
+    let c = s[i]
+    let from = i
+    if c <= 32:
+      i += 1
+    else if reader.is_digit(c) or c == 46 and i + 1 < n and reader.is_digit(s[i + 1]):
+      let hex = s[i..min(i + 2, n)] == "0x"
+      while i < n and (is_word(s[i]) and s[i] < 128 or s[i] == 46 or (s[i] == 43 or s[i] == 45) and is_exponent(s[i - 1]) and not hex):
+        i += 1
+      &out.push(Tok(kind: NUM, s: s[from..i]))
+    else if is_word(c):
+      while i < n and is_word(s[i]):
+        i += 1
+      &out.push(Tok(kind: ID, s: s[from..i]))
+    else if c == 34 or c == 39:
+      i += 1
+      while i < n and s[i] != c:
+        i += reader.either(s[i] == 92, 2, 1)
+      &out.push(Tok(kind: reader.either(c == 34, STR, CHR), s: s[from + 1..min(i, n)]))
+      i += 1
+    else:
+      let len = match s[i..min(i + 2, n)]:
+        "<<" | ">>" | "<=" | ">=" | "==" | "!=" | "&&" | "||" | "->" -> 2
+        ".." -> reader.either(s[i..min(i + 3, n)] == "...", 3, 1)
+        _ -> 1
+      i += len
+      &out.push(Tok(kind: OP, s: s[from..i]))
+  out
+
+# The bytes of a C string or character literal
+fn c_bytes(s: Str) -> [U8]:
+  var out: [U8] = []
+  var i = 0
+  while i < s.len():
+    if s[i] != 92 or i + 1 >= s.len():
+      &out.push(s[i])
+      i += 1
+      continue
+    i += 2
+    match s[i - 1..i]:
+      "n" -> &out.push(10)
+      "r" -> &out.push(13)
+      "t" -> &out.push(9)
+      "a" -> &out.push(7)
+      "b" -> &out.push(8)
+      "f" -> &out.push(12)
+      "v" -> &out.push(11)
+      "e" -> &out.push(27)
+      "x":
+        var v = 0
+        while i < s.len() and reader.is_hex(s[i]):
+          v = v * 16 + reader.hex(s[i..i + 1])
+          i += 1
+        &out.push(U8(v))
+      "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7":
+        var v = Int(s[i - 1]) - 48
+        for _ in 0..2:
+          if i < s.len() and reader.is_octal(s[i]):
+            v = v * 8 + Int(s[i]) - 48
+            i += 1
+        &out.push(U8(v))
+      _ -> &out.push(s[i - 1])
+  out
+
+# ------------------------------------------------------------- numbers
+
+# An integer constant. C has numbers from the smallest I64 to the largest U64, so the sign is separate.
+struct Num:
+  neg: Bool
+  n: U64
+fn num(n: Int) -> Num:
+  Num(neg: n < 0, n: U64(reader.either(n < 0, 0 - n, n)))
+fn truth(b: Bool) -> Num:
+  num(reader.either(b, 1, 0))
+fn signed(neg: Bool, n: U64) -> Num:
+  Num(neg: neg and n != 0, n: n)
+# The lower 64 bits
+fn bits(a: Num) -> U64:
+  reader.either(a.neg, 0 - a.n, a.n)
+fn less(a: Num, b: Num) -> Bool:
+  if a.neg != b.neg:
+    return a.neg
+  reader.either(a.neg, b.n < a.n, a.n < b.n)
+fn plus(a: Num, b: Num) -> Num | None:
+  if a.neg == b.neg:
+    let sum = a.n + b.n
+    if sum < a.n:
+      return None
+    return Num(neg: a.neg, n: sum)
+  if a.n >= b.n:
+    return signed(a.neg, a.n - b.n)
+  signed(b.neg, b.n - a.n)
+fn times(a: Num, b: Num) -> Num | None:
+  if a.n != 0 and a.n * b.n / a.n != b.n:
+    return None
+  signed(a.neg != b.neg, a.n * b.n)
+fn minus(a: Num) -> Num:
+  signed(not a.neg, a.n)
+# From bits, which are negative if both sides or one of them say so
+fn from_bits(n: U64, neg: Bool) -> Num:
+  signed(neg, reader.either(neg, 0 - n, n))
+
+fn apply(op: Str, a: Num, b: Num) -> Num | None:
+  match op:
+    "||" -> truth(a.n != 0 or b.n != 0)
+    "&&" -> truth(a.n != 0 and b.n != 0)
+    "|" -> from_bits(bits(a) | bits(b), a.neg or b.neg)
+    "^" -> from_bits(bits(a) ^ bits(b), a.neg != b.neg)
+    "&" -> from_bits(bits(a) & bits(b), a.neg and b.neg)
+    "==" -> truth(a == b)
+    "!=" -> truth(a != b)
+    "<" -> truth(less(a, b))
+    ">" -> truth(less(b, a))
+    "<=" -> truth(not less(b, a))
+    ">=" -> truth(not less(a, b))
+    "<<":
+      if b.neg or b.n > 63:
+        return None
+      times(a, Num(neg: false, n: U64(1) << b.n))
+    ">>":
+      if b.neg or b.n > 63:
+        return None
+      # Rounds down
+      let part = a.n >> b.n
+      signed(a.neg, reader.either(a.neg and part << b.n != a.n, part + 1, part))
+    "+" -> plus(a, b)
+    "-" -> plus(a, minus(b))
+    "*" -> times(a, b)
+    _:
+      if b.n == 0:
+        return None
+      if op == "/":
+        return signed(a.neg != b.neg, a.n / b.n)
+      signed(a.neg, a.n % b.n)
+
+# How tightly an operator binds, or -1
+fn level(op: Str) -> Int:
+  match op:
+    "||" -> 0
+    "&&" -> 1
+    "|" -> 2
+    "^" -> 3
+    "&" -> 4
+    "==" | "!=" -> 5
+    "<" | ">" | "<=" | ">=" -> 6
+    "<<" | ">>" -> 7
+    "+" | "-" -> 8
+    "*" | "/" | "%" -> 9
+    _ -> -1
+
+# ------------------------------------------------------------- declarations
+
+struct Member:
+  name: Str
+  ty: CTy
+# `why` says why Water cannot use a struct.
+struct Record:
+  members: [Member]
+  why: Str = ""
+struct Specs:
+  ty: CTy
+  constant: Bool
+  typedef: Bool
+struct Declarator:
+  name: Str  # may be empty
+  ty: CTy
+# A name is missing, or something else that this version does not read.
+struct Unread:
+  msg: Str = ""
+
+struct Parser:
+  t: [Tok]
+  p: Int = 0
+  array: Bool = false  # whether the last declarator had `[`
+  packed: Bool = false  # whether `#pragma pack` is on
+  structs: Map<Str, Record> = Map<Str, Record>()  # by `struct tag`
+  types: Map<Str, CTy> = Map<Str, CTy>()
+  consts: Map<Str, Num> = Map<Str, Num>()
+  defines: Map<Str, [Tok]> = Map<Str, [Tok]>()
+  funs: Map<Str, prog.CFun> = Map<Str, prog.CFun>()
+
+  fn is_at(self, s: Str, k: Int) -> Bool:
+    let i = self.p + k
+    i < self.t.len() and self.t[i].s == s and (self.t[i].kind == OP or self.t[i].kind == ID)
+  fn is(self, s: Str) -> Bool:
+    self.is_at(s, 0)
+  fn eat(self: inout Self, s: Str) -> Bool:
+    let yes = self.is(s)
+    if yes:
+      self.p += 1
+    yes
+  # The name at the cursor, or nothing
+  fn id(self) -> Str:
+    if self.p < self.t.len() and self.t[self.p].kind == ID:
+      return self.t[self.p].s
+    ""
+  # Skips a bracketed group that starts here.
+  fn skip_group(self: inout Self):
+    var depth = 0
+    while self.p < self.t.len():
+      if self.t[self.p].kind == OP:
+        match self.t[self.p].s:
+          "(" | "[" | "{":
+            depth += 1
+          ")" | "]" | "}":
+            depth -= 1
+          _ -> ()
+      self.p += 1
+      if depth <= 0:
+        return ()
+  fn skip_optional_group(self: inout Self):
+    if self.is("("):
+      &self.skip_group()
+  # Attributes, `asm("name")` and similar. Returns the name.
+  fn extras(self: inout Self) -> Str:
+    var sym = ""
+    while true:
+      match self.id():
+        "__attribute__" | "__attribute" | "__declspec" | "_Alignas" | "__nonnull":
+          self.p += 1
+          &self.skip_optional_group()
+        "asm" | "__asm__" | "__asm":
+          self.p += 1
+          let from = self.p
+          &self.skip_optional_group()
+          sym = ""
+          for i in from..self.p:
+            if self.t[i].kind == STR:
+              sym += self.t[i].s
+        "__extension__" | "__restrict" | "__restrict__" | "restrict":
+          self.p += 1
+        _:
+          break
+    sym
+
+  # Declaration specifiers
+  fn specs(self: inout Self) -> Specs | Unread:
+    var ty: CTy | None = None
+    var constant = false
+    var typedef = false
+    var words: [Str] = []
+    while true:
+      &self.extras()
+      let w = self.id()
+      match w:
+        "":
+          break
+        "typedef":
+          typedef = true
+        "const" | "__const" | "__const__":
+          constant = true
+        "extern" | "static" | "inline" | "__inline" | "__inline__" | "_Noreturn" | "register" | "volatile" | "__volatile__" -> ()
+        "_Thread_local" | "__thread" | "noreturn" | "auto" -> ()
+        "struct" | "union":
+          ty = &self.record(w)
+          continue
+        "enum":
+          ty = &self.enumeration()?
+          continue
+        "typeof" | "__typeof__" | "__typeof" | "_Atomic":
+          self.p += 1
+          &self.skip_optional_group()
+          ty = CTy(kind: prog.C_OTHER, name: w)
+          continue
+        _:
+          if is_type_word(w):
+            &words.push(w)
+          else if ty.has_value() or not words.is_empty():
+            break
+          else if self.types.has(w):
+            ty = self.types[w]
+          else if w.starts_with("__builtin") or w.starts_with("_Float") or w.starts_with("__SV") or w.starts_with("__ev"):
+            ty = CTy(kind: prog.C_OTHER, name: w)
+          else:
+            return Unread()
+      self.p += 1
+    if not words.is_empty():
+      ty = from_words(words)
+    match ty:
+      t: CTy -> Specs(ty: t, constant: constant, typedef: typedef)
+      None -> Unread()
+
+  fn record(self: inout Self, word: Str) -> CTy:
+    let from = self.p
+    self.p += 1
+    &self.extras()
+    var name = self.id()
+    if name == "":
+      name = "#" + str(from)
+    else:
+      self.p += 1
+    let key = word + " " + name
+    if self.is("{"):
+      var r = &self.members()
+      &self.extras()
+      if word == "union":
+        r.why = ", which is a union"
+      else if self.packed or self.odd(from):
+        r.why = ", which has an unusual layout"
+      &self.structs.set(key, r)
+    CTy(kind: prog.C_STRUCT, name: key)
+  # Whether an attribute between `from` and the cursor changes the layout
+  fn odd(self, from: Int) -> Bool:
+    for i in from..self.p:
+      let t = self.t[i]
+      if t.kind == ID and (t.s.contains("packed") or t.s.contains("align") or t.s.contains("Align") or t.s.contains("vector_size")):
+        return true
+    false
+  # The members between `{` and `}`
+  fn members(self: inout Self) -> Record:
+    let from = self.p + 1
+    &self.skip_group()
+    let end = self.p
+    self.p = from
+    var out: [Member] = []
+    let r = &self.member_list(end - 1, &out)
+    self.p = end
+    match r:
+      () -> Record(members: out, why: reader.either(out.is_empty(), ", which has no members", ""))
+      u: Unread -> Record(members: [], why: ", which has " + reader.either(u.msg == "", "a member that this version cannot read", u.msg))
+  fn member_list(self: inout Self, end: Int, out: inout [Member]) -> () | Unread:
+    while self.p < end:
+      let base = &self.specs()?
+      if self.is(";"):
+        return Unread(msg: "a member without a name")
+      while true:
+        self.array = false
+        let d = &self.declarator(base.ty, base.constant, 0)?
+        if self.array:
+          return Unread(msg: "an array")
+        if self.is(":"):
+          return Unread(msg: "a bit field")
+        &self.extras()
+        if d.name == "":
+          return Unread()
+        &out.push(Member(name: d.name, ty: d.ty))
+        if &self.eat(";"):
+          break
+        if not &self.eat(","):
+          return Unread()
+    ()
+
+  fn enumeration(self: inout Self) -> CTy | Unread:
+    self.p += 1
+    &self.extras()
+    if self.id() != "":
+      self.p += 1
+    var t = CTy(kind: prog.C_INT, bits: 32, flag: true)
+    if &self.eat(":"):
+      let of = &self.specs()?
+      t = of.ty
+    if not &self.eat("{"):
+      return t
+    var next: Num | None = num(0)
+    while not &self.eat("}"):
+      let n = self.id()
+      if n == "":
+        return Unread()
+      self.p += 1
+      &self.extras()
+      if &self.eat("="):
+        let from = self.p
+        var depth = 0
+        while depth > 0 or not self.is(",") and not self.is("}"):
+          if self.p >= self.t.len():
+            return Unread()
+          if self.is("("):
+            depth += 1
+          else if self.is(")"):
+            depth -= 1
+          self.p += 1
+        next = self.eval(self.t[from..self.p], 0)
+      match next:
+        v: Num:
+          &self.consts.set(n, v)
+          next = plus(v, num(1))
+        None -> ()
+      &self.eat(",")
+    t
+
+  # A name, if there is one, and the type around it
+  fn declarator(self: inout Self, base: CTy, constant: Bool, depth: Int) -> Declarator | Unread:
+    if depth > 50:
+      return Unread()
+    var ty = base
+    var fixed = constant
+    while true:
+      &self.extras()
+      match self.word():
+        "*":
+          ty = pointer(ty, fixed)
+          fixed = false
+        "^":
+          ty = CTy(kind: prog.C_OTHER, name: "block")
+        "const" | "__const":
+          fixed = true
+        "volatile" | "_Nullable" | "_Nonnull" | "_Null_unspecified" | "__volatile__" -> ()
+        _:
+          break
+      self.p += 1
+    var inner = -1
+    var name = ""
+    if self.is_nested():
+      inner = self.p + 1
+      &self.skip_group()
+    else if self.id() != "":
+      name = self.id()
+      self.p += 1
+    ty = &self.suffix(ty, fixed, depth)?
+    if inner < 0:
+      return Declarator(name: name, ty: ty)
+    let end = self.p
+    self.p = inner
+    let d = &self.declarator(ty, false, depth + 1)?
+    self.p = end
+    d
+  # The operator or name at the cursor
+  fn word(self) -> Str:
+    if self.p < self.t.len() and (self.t[self.p].kind == OP or self.t[self.p].kind == ID):
+      return self.t[self.p].s
+    ""
+  # Whether a `(` starts a nested declarator, and not parameters
+  fn is_nested(self) -> Bool:
+    if not self.is("(") or self.p + 1 >= self.t.len():
+      return false
+    let t = self.t[self.p + 1]
+    if t.kind == OP:
+      return t.s == "*" or t.s == "(" or t.s == "^"
+    match t.s:
+      "const" | "struct" | "union" | "enum" | "volatile" | "register" -> false
+      _ -> t.kind == ID and not self.types.has(t.s) and not is_type_word(t.s)
+
+  fn suffix(self: inout Self, ty: CTy, constant: Bool, depth: Int) -> CTy | Unread:
+    if self.is("["):
+      self.array = true
+      &self.skip_group()
+      # Arrays appear only as parameters or behind pointers, where they act as pointers to the element.
+      let e = &self.suffix(ty, constant, depth)?
+      return pointer(e, constant)
+    if not &self.eat("("):
+      return ty
+    var all = [ty]
+    var variadic = false
+    if self.is("void") and self.is_at(")", 1):
+      self.p += 1
+    while not &self.eat(")"):
+      if &self.eat("..."):
+        variadic = true
+        continue
+      let s = &self.specs()?
+      let d = &self.declarator(s.ty, s.constant, depth + 1)?
+      &self.extras()
+      if d.ty.kind == prog.C_FN:
+        &all.push(pointer(d.ty, false))
+      else:
+        &all.push(d.ty)
+      if self.is(")"):
+        continue
+      if not &self.eat(","):
+        return Unread()
+    CTy(kind: prog.C_FN, flag: variadic, inner: all)
+
+  fn declaration(self: inout Self, mac: Bool) -> () | Unread:
+    if self.is("_Static_assert") or self.is("static_assert"):
+      return Unread()
+    let base = &self.specs()?
+    while not &self.eat(";"):
+      let d = &self.declarator(base.ty, base.constant, 0)?
+      var sym = &self.extras()
+      if d.name == "":
+        return Unread()
+      if base.typedef:
+        &self.types.set(d.name, d.ty)
+      else if d.ty.kind == prog.C_FN:
+        # An `asm` name is the linker's name, which has an extra `_` on macOS. The backend adds that one itself.
+        if sym == "":
+          sym = d.name
+        else if mac and sym.starts_with("_"):
+          sym = sym[1..sym.len()]
+        let all = d.ty.inner
+        &self.funs.set(d.name, prog.CFun(home: "", sym: sym, params: all[1..all.len()], ret: all[0], variadic: d.ty.flag))
+      if self.is("{"):
+        &self.skip_group()
+        return ()
+      if self.is("="):
+        return Unread()
+      if self.is(";"):
+        continue
+      if not &self.eat(","):
+        return Unread()
+    ()
+  # Reads all declarations, and steps over the ones it does not understand.
+  fn all(self: inout Self, mac: Bool):
+    while self.p < self.t.len():
+      let from = self.p
+      if &self.eat(";"):
+        continue
+      if &self.eat("__water_pack"):
+        self.packed = self.is("on")
+        self.p += 1
+        continue
+      match &self.declaration(mac):
+        () -> ()
+        Unread:
+          self.p = from
+          &self.skip_declaration()
+  fn skip_declaration(self: inout Self):
+    while not &self.eat(";"):
+      if self.p >= self.t.len():
+        break
+      let body = self.is("{")
+      if body or self.is("(") or self.is("["):
+        &self.skip_group()
+      else:
+        self.p += 1
+      if body and not self.is(";") and not self.is("__attribute__"):
+        match self.id():
+          "" | "extern" | "static" | "typedef" | "__extension__" | "struct" | "enum" | "union":
+            break
+          _ -> ()
+
+  # ---- constants
+
+  # The value of an integer constant expression
+  fn eval(self, t: [Tok], depth: Int) -> Num | None:
+    var i = 0
+    let v = self.binary(t, &i, 0, depth)?
+    if i == t.len():
+      return v
+    None
+  fn binary(self, t: [Tok], i: inout Int, lv: Int, depth: Int) -> Num | None:
+    if depth > 60:
+      return None
+    if lv == 10:
+      return self.unary(t, &i, depth)
+    var a = self.binary(t, &i, lv + 1, depth)?
+    while i < t.len() and t[i].kind == OP and level(t[i].s) == lv:
+      let op = t[i].s
+      i += 1
+      let b = self.binary(t, &i, lv + 1, depth)?
+      a = apply(op, a, b)?
+    a
+  fn unary(self, t: [Tok], i: inout Int, depth: Int) -> Num | None:
+    if i >= t.len():
+      return None
+    let x = t[i]
+    i += 1
+    match x.kind:
+      NUM -> whole(x.s)
+      CHR:
+        let b = c_bytes(x.s)
+        if b.len() != 1:
+          return None
+        num(Int(I8(b[0])))
+      ID:
+        if self.consts.has(x.s):
+          return self.consts[x.s]
+        if self.defines.has(x.s):
+          return self.eval(self.defines[x.s], depth + 1)
+        None
+      OP:
+        match x.s:
+          "-" -> minus(self.unary(t, &i, depth + 1)?)
+          "+" -> self.unary(t, &i, depth + 1)
+          # Wide enough for an int; the type of the operand is not tracked.
+          "~" -> plus(minus(self.unary(t, &i, depth + 1)?), num(-1))
+          "!" -> truth(self.unary(t, &i, depth + 1)?.n == 0)
+          "(":
+            let v = self.binary(t, &i, 0, depth + 1)?
+            i += 1
+            if i <= t.len() and t[i - 1].kind == OP and t[i - 1].s == ")":
+              return v
+            None
+          _ -> None
+      _ -> None
+
+  # The value of a `#define`
+  fn constant(self, t: [Tok], depth: Int) -> Value | None:
+    if t.is_empty() or depth > 20:
+      return None
+    match self.eval(t, 0):
+      v: Num:
+        return integer(v)
+      None -> ()
+    let n = t.len()
+    if n == 1 and t[0].kind == ID:
+      if not self.defines.has(t[0].s):
+        return None
+      return self.constant(self.defines[t[0].s], depth + 1)
+    if n > 1 and t[0].kind == OP and t[0].s == "(" and t[n - 1].kind == OP and t[n - 1].s == ")":
+      return self.constant(t[1..n - 1], depth + 1)
+    if n == 2 and t[0].kind == OP and t[0].s == "-" and t[1].kind == NUM:
+      let v = self.constant(t[1..2], depth)?
+      return Value(ty: v.ty, kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: v.kind)]))
+    if n == 1 and t[0].kind == NUM and not t[0].s.starts_with("0x"):
+      return decimal(t[0].s)
+    var b: [U8] = []
+    for x in t:
+      match x.kind:
+        STR:
+          for c in c_bytes(x.s):
+            &b.push(c)
+        ID:
+          if not self.defines.has(x.s):
+            return None
+          match self.constant(self.defines[x.s], depth + 1)?.kind:
+            s: ast.Text:
+              let s = reader.unescape(s.text)
+              for i in 0..s.len():
+                &b.push(s[i])
+            _:
+              return None
+        _:
+          return None
+    literal(b)
+
+# What a constant is in Water. `ty` is empty if the value alone says it.
+struct Value:
+  ty: Str
+  kind: ast.Num | ast.Text | ast.Un
+
+fn pointer(to: CTy, constant: Bool) -> CTy:
+  CTy(kind: prog.C_PTR, flag: constant, inner: [to])
+fn is_type_word(w: Str) -> Bool:
+  match w:
+    "void" | "char" | "short" | "int" | "long" | "signed" | "__signed__" | "__signed" | "unsigned" | "float" | "double" -> true
+    "_Bool" | "bool" | "_Complex" | "__int128" -> true
+    _ -> false
+fn from_words(ws: [Str]) -> CTy:
+  let plus = not ws.contains("unsigned")
+  if ws.contains("_Complex") or ws.contains("__int128") or ws.contains("double") and ws.contains("long"):
+    return CTy(kind: prog.C_OTHER, name: ws.join(" "))
+  if ws.contains("void"):
+    return CTy(kind: prog.C_VOID)
+  if ws.contains("_Bool") or ws.contains("bool"):
+    return CTy(kind: prog.C_BOOL)
+  if ws.contains("float"):
+    return CTy(kind: prog.C_F32)
+  if ws.contains("double"):
+    return CTy(kind: prog.C_F64)
+  var bits = 32
+  # Plain `char` counts as signed, which matters only when it is returned.
+  if ws.contains("char"):
+    bits = 8
+  else if ws.contains("short"):
+    bits = 16
+  else if ws.contains("long"):
+    bits = 64
+  CTy(kind: prog.C_INT, bits: bits, flag: plus)
+
+fn strip(s: Str, ends: Str) -> Str:
+  var n = s.len()
+  while n > 0 and ends.contains(s[n - 1..n]):
+    n -= 1
+  s[0..n]
+# An integer literal
+fn whole(s: Str) -> Num | None:
+  let d = strip(s, "uUlL").lower()
+  var base: U64 = 10
+  var from = 0
+  if d.starts_with("0x"):
+    base = 16
+    from = 2
+  else if d.starts_with("0b"):
+    base = 2
+    from = 2
+  else if d.len() > 1 and d.starts_with("0"):
+    base = 8
+  if from >= d.len():
+    return None
+  var n: U64 = 0
+  for i in from..d.len():
+    if not reader.is_hex(d[i]):
+      return None
+    let x = U64(reader.hex(d[i..i + 1]))
+    if x >= base or n > (0xffffffffffffffff - x) / base:
+      return None
+    n = n * base + x
+  Num(neg: false, n: n)
+fn decimal(s: Str) -> Value | None:
+  match strip(s, "fFlL").parse_float():
+    v: F64:
+      if v - v != 0.0:
+        return None
+      Value(ty: "F64", kind: ast.Num(text: str(v)))
+    ParseError -> None
+fn integer(v: Num) -> Value | None:
+  let max = U64(1) << 63
+  if v.neg and v.n > max:
+    return None
+  if v.neg:
+    return Value(ty: "", kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: ast.Num(text: str(v.n)))]))
+  Value(ty: reader.either(v.n >= max, "U64", ""), kind: ast.Num(text: str(v.n)))
+fn literal(b: [U8]) -> Value | None:
+  if not is_utf8(b):
+    return None
+  var q = ""
+  let s = b.text()
+  for i in 0..b.len():
+    if b[i] == 34 or b[i] == 92:
+      q += "\\"
+    if b[i] >= 32 and b[i] != 127:
+      q += s[i..i + 1]
+    else:
+      q += "\\u{" + hex(Int(b[i])) + "}"
+  Value(ty: "", kind: ast.Text(text: "\"" + q + "\""))
+fn hex(n: Int) -> Str:
+  let digits = "0123456789abcdef"
+  digits[n >> 4..(n >> 4) + 1] + digits[n & 15..(n & 15) + 1]
+fn is_utf8(b: [U8]) -> Bool:
+  var i = 0
+  while i < b.len():
+    let c = b[i]
+    var more = 0
+    if c >= 0xf0 and c < 0xf5:
+      more = 3
+    else if c >= 0xe0 and c < 0xf0:
+      more = 2
+    else if c >= 0xc2 and c < 0xe0:
+      more = 1
+    else if c >= 128:
+      return false
+    if i + more >= b.len():
+      return false
+    for k in 1..more + 1:
+      if b[i + k] >> 6 != 2:
+        return false
+    i += more + 1
+  true
+
+# ------------------------------------------------------------- names
+
+# Gives structs their Water names, and explains those that Water cannot use.
+struct Names:
+  structs: Map<Str, Record>
+  names: Map<Str, Str>
+
+  fn fix(self, t: CTy) -> CTy:
+    var out = t
+    if t.kind == prog.C_STRUCT:
+      let why = self.problem(t.name, 0)
+      if why == "":
+        out.name = self.names[t.name]
+      else:
+        out.kind = prog.C_OTHER
+        out.name = reader.either(t.name.contains("#"), "struct", t.name)
+        out.why = why
+    for i in 0..out.inner.len():
+      out.inner[i] = self.fix(out.inner[i])
+    out
+  fn problem(self, key: Str, depth: Int) -> Str:
+    if not self.structs.has(key):
+      return ", whose members the header does not show"
+    let r = self.structs[key]
+    if r.why != "":
+      return r.why
+    for m in r.members:
+      var bad = scalar(m.ty) == ""
+      if m.ty.kind == prog.C_STRUCT and depth < 50:
+        bad = self.problem(m.ty.name, depth + 1) != ""
+      if bad:
+        return f(", whose member `{m.name}` has no Water type")
+    reader.either(self.names.has(key), "", ", which has no name")
+  # The Water name of a type, or nothing
+  fn water(self, t: CTy) -> Str:
+    let x = self.fix(t)
+    reader.either(x.kind == prog.C_STRUCT, x.name, scalar(x))
+
+# The Water name for a scalar C type, or nothing
+fn scalar(t: CTy) -> Str:
+  match t.kind:
+    prog.C_BOOL -> "Bool"
+    prog.C_F32 -> "F32"
+    prog.C_F64 -> "F64"
+    prog.C_PTR -> "CPtr"
+    prog.C_INT:
+      if t.bits == 64:
+        return reader.either(t.flag, "Int", "U64")
+      reader.either(t.flag, "I", "U") + str(t.bits)
+    _ -> ""
+
+# ------------------------------------------------------------- headers
+
+# Adds the declarations in a header to the tables of the program. `flags` may hold `-I` folders.
+fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: Pos, env: cap Env, process: cap Process) -> Map<Str, prog.Decl> | IoError:
+  var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c", "-I", reader.either(dir == "", ".", dir)]
+  for x in flags:
+    if x.starts_with("-I"):
+      &command.push(x)
+  &command.push("-")
+  let out = match process.capture(command, f("#include \"{header}\"\n")):
+    o: Output -> o
+    e: IoError:
+      return IoError(msg: "cannot run " + e.msg)
+  if out.code != 0:
+    let errors = out.err.lines().filter(fn(l: Str) -> Bool:
+      l.contains("error")
+    )
+    return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
+  var c = Parser(t: [])
+  let order = read_lines(&c, out.out)
+  &c.all(env.platform().starts_with("macos"))
+  add_all(&p, c, order, home, pos)
+
+# Splits the output of the preprocessor into code and definitions, and returns the names of the latter in order.
+fn read_lines(c: inout Parser, s: Str) -> [Str]:
+  var order: [Str] = []
+  var code = ""
+  for l in s.lines():
+    if not l.starts_with("#"):
+      code += l + "\n"
+    else if l.starts_with("#define "):
+      let d = l[8..l.len()]
+      var n = 0
+      while n < d.len() and is_word(d[n]) and d[n] < 128 and d[n] != 36:
+        n += 1
+      if n == d.len() or d[n] != 40:
+        &c.defines.set(d[0..n], lex(d[n..d.len()]))
+        &order.push(d[0..n])
+    else if l.starts_with("#undef "):
+      &c.defines.remove(l[7..l.len()].trim())
+    else if l.starts_with("#pragma pack"):
+      let a = l[12..l.len()].replace("(", "").replace(")", "").trim()
+      code += reader.either(a == "" or a.starts_with("pop"), "__water_pack off\n", "__water_pack on\n")
+  c.t = lex(code)
+  order
+
+fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> Map<Str, prog.Decl>:
+  var out = Map<Str, prog.Decl>()
+  let types = c.types.keys().sort()
+  let names = Names(structs: c.structs, names: name_structs(c, types))
+  for e in c.structs.entries:
+    let t = names.fix(CTy(kind: prog.C_STRUCT, name: e.key))
+    if t.kind == prog.C_STRUCT:
+      let fields = e.value.members.map(fn(m: Member) -> ast.Field:
+        ast.Field(name: ast.Name(s: m.name, mark: 0, pos: pos), ty: named(names.water(m.ty), pos))
+      )
+      &p.structs.push(prog.Struct(generics: [], fields: fields, funs: Map<Str, Int>()))
+      &out.set(t.name, prog.Decl(kind: prog.STRUCT, at: p.structs.len() - 1))
+  for n in types:
+    let to = names.water(c.types[n])
+    if to != "" and to != n:
+      &p.aliases.push(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
+      &out.set(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
+  for e in c.consts.entries:
+    match integer(e.value):
+      v: Value -> add_const(&p, &out, e.key, v, pos)
+      None -> ()
+  # A `#define` may give a function another name.
+  for n in order:
+    if c.defines.has(n):
+      let d = c.defines[n]
+      match c.constant(d, 0):
+        v: Value -> add_const(&p, &out, n, v, pos)
+        None:
+          if d.len() == 1 and d[0].kind == ID and c.funs.has(d[0].s):
+            add_fun(&p, &out, n, c.funs[d[0].s], names, home)
+  for e in c.funs.entries:
+    add_fun(&p, &out, e.key, e.value, names, home)
+  out
+fn name_structs(c: Parser, types: [Str]) -> Map<Str, Str>:
+  var out = Map<Str, Str>()
+  for key in c.structs.keys():
+    let tag = key.split(" ")[1]
+    let own = CTy(kind: prog.C_STRUCT, name: key)
+    if tag.starts_with("#"):
+      # `typedef struct { ... } name;` gives an anonymous struct its name.
+      for n in types:
+        if not out.has(key) and c.types[n] == own:
+          &out.set(key, n)
+    else:
+      # Struct tags may equal other names in C.
+      let taken = c.funs.has(tag) or c.consts.has(tag) or c.types.has(tag) and c.types[tag] != own
+      &out.set(key, reader.either(taken, "struct_" + tag, tag))
+  out
+fn named(n: Str, pos: Pos) -> ast.Ty:
+  ast.Ty(kind: ast.Path(pos: pos, name: n, args: [], mark: 0))
+fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Value, pos: Pos):
+  var ty: ast.Ty | None = None
+  if v.ty != "":
+    ty = named(v.ty, pos)
+  &p.consts.push(ast.Const(name: ast.Name(s: n, mark: 0, pos: pos), ty: ty, value: Expr(pos: pos, kind: v.kind)))
+  &out.set(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
+fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):
+  let params = f.params.map(fn(t: CTy) -> CTy:
+    names.fix(t)
+  )
+  &p.c_funs.push(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic))
+  &out.set(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))

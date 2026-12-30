@@ -354,10 +354,12 @@ pub fn build(ir: &str, exe: &Path, flags: &[String], backend: Backend) -> Result
         }
         let code = match backend {
             Backend::Qbe => {
-                let (ssa, asm) = (dir.join("out.ssa"), dir.join("out.s"));
+                let (ssa, asm, o) = (dir.join("out.ssa"), dir.join("out.s"), dir.join("out.o"));
                 fs::write(&ssa, crate::ir::qbe(ir)).map_err(io)?;
                 tool(Command::new("qbe").arg("-o").arg(&asm).arg(&ssa))?;
-                asm
+                // A step of its own, because the linker would write a random name into the program.
+                tool(Command::new(&cc).args(["-c", "-o"]).arg(&o).arg(&asm))?;
+                o
             }
             Backend::Cranelift => {
                 let (text, o) = (dir.join("out.ir"), dir.join("out.o"));
