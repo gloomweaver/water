@@ -784,8 +784,7 @@ fn start(code: Str, sys: cap System) -> Running | IoError:
     prune(dir)
     let tmp = path.join(dir, "ct-new-" + unique())
     # `comptime` code cannot call C, but the rest of the program may mention C libraries.
-    let lazy = if sys.env.platform().starts_with("macos") then "-Wl,-undefined,dynamic_lookup" else "-Wl,--unresolved-symbols=ignore-all"
-    build(code, tmp, [lazy], quick(), false)?
+    build(code, tmp, [], quick(), false, true)?
     sys.files.rename(tmp, exe)?
   Running(child: sys.process.start([exe])?)
 
@@ -1057,18 +1056,19 @@ fn installed(tool: Str, env: cap Env, files: cap Files) -> Bool:
   false
 
 # `flags` go to the linker.
-fn build(code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, sys: cap System) -> () | IoError:
+# `lazy` lets the program mention C functions that no library has.
+fn build(code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, lazy: Bool, sys: cap System) -> () | IoError:
   if sys.env.get("WATER_VERIFY").has_value():
     ir.verify(code)?
   let dir = path.join(cache()?, "build-" + unique())
   sys.files.make_dir(dir)?
-  let done = build_in(dir, code, exe, flags, backend, debug)
+  let done = build_in(dir, code, exe, flags, backend, debug, lazy)
   if not sys.env.get("WATER_KEEP").has_value():
     for name in sys.files.list(dir)?:
       sys.files.remove(path.join(dir, name))?
     sys.files.remove(dir)?
   done
-fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, sys: cap System) -> () | IoError:
+fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, lazy: Bool, sys: cap System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   # The runtime is compiled again only when it changes.
   # LLVM gets it as part of the program, and can then improve both together.
@@ -1115,8 +1115,11 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bo
     command.push!(x)
   if not whole:
     command.push!(rt)
+  # `flags` may come from outside, so only the harmless ones count.
   for x in flags.filter(is_c_flag):
     command.push!(x)
+  if lazy:
+    command.push!(if sys.env.platform().starts_with("macos") then "-Wl,-undefined,dynamic_lookup" else "-Wl,--unresolved-symbols=ignore-all")
   command.push!("-lpthread")
   command.push!("-lm")
   tool(command)?
