@@ -14,6 +14,7 @@ no notice. A program that uses `eval` also contains the packages in `licenses.tx
 * Floats and vectors of floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, which are one instruction each on most computers.
 * `Str` has `upper()`, for the letters A to Z.
 * `bytes.count` takes about a fifth fewer instructions.
+* `fs.entries`, `fs.list` and searching text for one letter need fewer steps.
 * VS Code: "Water: Expand Macro" shows the code that a macro call stands for, with the macros in it expanded as well. Hovering over the call
   shows the start of it. Other editors can ask `water lsp` with `water/expandMacro`.
 * Debugging takes expressions of Water: conditions of breakpoints, Watch, hovering, log messages and the debug console in VS Code, and `water` and `water-when` in LLDB.

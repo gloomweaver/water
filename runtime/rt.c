@@ -11,6 +11,7 @@
 #else
 #include <malloc.h>
 #include <sched.h>
+#include <sys/syscall.h>
 #define SIZE_OF malloc_usable_size
 #endif
 #include <math.h>
@@ -193,7 +194,11 @@ void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   }
   memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;
 }
-int64_t rt_str_find(Str *a, Str *b) { if (!b->n) return 0; char *r = a->n ? memmem(a->p, a->n, b->p, b->n) : 0; return r ? r - a->p : -1; }
+int64_t rt_str_find(Str *a, Str *b) {
+  if (!b->n) return 0;
+  char *r = !a->n ? 0 : b->n == 1 ? memchr(a->p, b->p[0], a->n) : memmem(a->p, a->n, b->p, b->n);
+  return r ? r - a->p : -1;
+}
 int64_t rt_str_eq(Str *a, Str *b) { return a->n == b->n && !memcmp(a->p, b->p, a->n); }
 int64_t rt_str_cmp(Str *a, Str *b) {
   int64_t n = a->n < b->n ? a->n : b->n; int c = memcmp(a->p, b->p, n);
@@ -1005,26 +1010,41 @@ static __thread struct stat stat_;
 // d: folder, f: file, l: link, p: pipe or socket, o: other
 static char kind_of(mode_t m) { return S_ISDIR(m) ? 'd' : S_ISREG(m) ? 'f' : S_ISLNK(m) ? 'l' : S_ISFIFO(m) || S_ISSOCK(m) ? 'p' : 'o'; }
 // Names with a zero after each and, with `kinds`, a letter before it.
+typedef struct { char *p; size_t n, cap; } Buf;
+static void buf_room(Buf *b, size_t n) {
+  if (b->cap - b->n < n) { b->cap = (b->cap + n) * 2; b->p = realloc(b->p, b->cap); if (!b->p) die_oom(); }
+}
+// Adds the name of an entry to `b`, and with `kinds` a letter for its kind before it.
+static void dir_entry(Buf *b, int fd, const char *name, int type, int kinds) {
+  if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]))) return;
+  size_t k = strlen(name) + 1;
+  buf_room(b, k + 1);
+  if (kinds) {
+    struct stat st;
+    b->p[b->n++] = type == DT_DIR ? 'd' : type == DT_REG ? 'f' : type == DT_LNK ? 'l' : type != DT_UNKNOWN ? 'o'
+      : fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) ? 'o' : kind_of(st.st_mode);
+  }
+  memcpy(b->p + b->n, name, k); b->n += k;
+}
 static void dir_read(Str *o, Str *path, int kinds) {
   *o = (Str){"", 0, 0};
   int fd = at_open(path, O_RDONLY | O_DIRECTORY); if (fd < 0) return;
+  Buf b = {0};
+#ifdef __linux__
+  // `readdir` would do the same, but `fdopendir` needs three more calls and 32 KiB from `malloc` for every folder.
+  struct { uint64_t ino, off; unsigned short size; unsigned char type; char name[]; } *e;
+  _Alignas(8) char got[32768]; long n;
+  while ((n = syscall(SYS_getdents64, fd, got, sizeof got)) > 0)
+    for (long at = 0; at < n; at += e->size) { e = (void *)(got + at); dir_entry(&b, fd, e->name, e->type, kinds); }
+  last_errno = n < 0 ? errno : 0; close(fd);
+#else
   DIR *d = fdopendir(fd);
   if (!d) { last_errno = errno; close(fd); return; }
-  size_t n = 0, cap = 0; char *b = 0;
-  for (struct dirent *e; errno = 0, e = readdir(d);) {
-    if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
-    size_t k = strlen(e->d_name) + 1;
-    if (n + k + 1 > cap) { cap = (n + k) * 2 + 1; b = realloc(b, cap); if (!b) die_oom(); }
-    if (kinds) {
-      struct stat st;
-      b[n++] = e->d_type == DT_DIR ? 'd' : e->d_type == DT_REG ? 'f' : e->d_type == DT_LNK ? 'l' : e->d_type != DT_UNKNOWN ? 'o'
-        : fstatat(fd, e->d_name, &st, AT_SYMLINK_NOFOLLOW) ? 'o' : kind_of(st.st_mode);
-    }
-    memcpy(b + n, e->d_name, k); n += k;
-  }
+  for (struct dirent *e; errno = 0, e = readdir(d);) dir_entry(&b, fd, e->d_name, e->d_type, kinds);
   last_errno = errno; closedir(d);
-  if (!last_errno) { Str r = {b ? b : "", n, 0}; rt_str_copy(o, &r); }
-  free(b);
+#endif
+  if (!last_errno) { Str r = {b.p ? b.p : "", b.n, 0}; rt_str_copy(o, &r); }
+  free(b.p);
 }
 void rt_dir_list(Str *o, Str *path) { dir_read(o, path, 0); }
 void rt_dir_entries(Str *o, Str *path) { dir_read(o, path, 1); }
@@ -1087,9 +1107,8 @@ void rt_path_rename(Str *from, Str *to) {
 
 // ---- other programs
 
-typedef struct { char *p; size_t n, cap; } Buf;
 static int buf_read(Buf *b, int fd) {
-  if (b->cap - b->n < 65536) { b->cap = b->cap * 2 + 65536; b->p = realloc(b->p, b->cap); if (!b->p) die_oom(); }
+  buf_room(b, 65536);
   ssize_t n = read(fd, b->p + b->n, b->cap - b->n);
   if (n > 0) b->n += n;
   return n > 0 || (n < 0 && (errno == EINTR || errno == EAGAIN));
@@ -1712,7 +1731,6 @@ static const char *const DEVICES[] = {"/dev/null", "/dev/zero", "/dev/full", "/d
 #include <linux/seccomp.h>
 #include <stddef.h>
 #include <sys/prctl.h>
-#include <sys/syscall.h>
 // Old headers do not have these.
 struct ll_ruleset { uint64_t fs, net, scoped; };
 struct ll_path { uint64_t allowed; int32_t fd; } __attribute__((packed));
