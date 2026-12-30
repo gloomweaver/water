@@ -18,7 +18,7 @@ async function inFolder(water, suite, trusted) {
     fs.writeFileSync(path.join(dir, name), typeof x === 'string' ? x : JSON.stringify(x))
   }
   write('work/.vscode/settings.json', { 'water.path': water })
-  for (const name of ['main.water', 'shapes.water', 'debug.water', 'macros.water']) fs.copyFileSync(path.join(__dirname, 'work', name), path.join(folder, name))
+  for (const name of ['main.water', 'shapes.water', 'debug.water', 'macros.water', 'hot.water']) fs.copyFileSync(path.join(__dirname, 'work', name), path.join(folder, name))
   if (!trusted) {
     // The folder names programs that leave a file behind when they run.
     const bad = path.join(folder, 'bad')

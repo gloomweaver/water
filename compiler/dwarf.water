@@ -24,6 +24,12 @@ fn text(quoted: Str) -> Text:
 # The place of a variable or a line: a node of the metadata for each block that is open. A variable opens a block as well, so
 # that it is not there before its declaration, and so that a later one can have the same name.
 struct Info:
+  # For a program that is built to run fast
+  fast: Bool = false
+  # The nodes of the program, of its first file, and of any function's type
+  unit: Str = ""
+  first: Str = ""
+  any: Str = ""
   # By their numbers, the lines that describe files, functions, variables and types. A line's node has the same number.
   lines: Map<Str, [Str]> = Map()
   sizes: Map<Str, Str> = Map()
@@ -62,6 +68,13 @@ struct Info:
         self.file = l[4]
         self.scopes = [self.fun]
         self.start = self.node!("!DILocation(line: {l[6]}, scope: {self.fun})")
+    if self.fast and self.fun == "" and self.unit != "":
+      # LLVM forgets the lines of what it puts into a function without debug info. So the functions that the compiler makes have
+      # some as well, in line 0. Their names keep the `$`, so that nobody takes them for functions of the source.
+      self.fun = self.node!("distinct !DISubprogram(name: \"{fun.name}\", scope: {self.first}, file: {self.first}, line: 0, type: {self.any}, flags: DIFlagArtificial, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: {self.unit})")
+      self.file = self.first[1..self.first.len()]
+      self.scopes = [self.fun]
+      self.start = self.node!("!DILocation(line: 0, scope: {self.fun})")
     if self.fun != "":
       for b in fun.blocks:
         for i in b.ins:
@@ -137,8 +150,12 @@ struct Info:
     var unit = ""
     for l in lines:
       if l[1] == "file" and unit == "":
-        unit = self.node!("distinct !DICompileUnit(language: DW_LANG_C11, file: !{l[0]}, producer: \"water\", isOptimized: false, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false, nameTableKind: None)")
+        unit = self.node!("distinct !DICompileUnit(language: DW_LANG_C11, file: !{l[0]}, producer: \"water\", isOptimized: {self.fast}, runtimeVersion: 0, emissionKind: FullDebug, splitDebugInlining: false, nameTableKind: None)")
+    self.unit = unit
+    self.any = any
     for l in lines:
+      if l[1] == "file" and self.first == "":
+        self.first = "!" + l[0]
       let what = match l[1]:
         "file" -> "!DIFile(filename: {quoted(l[2])}, directory: {quoted(l[4])})"
         "fun" -> "distinct !DISubprogram(name: {quoted(l[2])}, scope: !{l[4]}, file: !{l[4]}, line: {l[6]}, type: {any}, scopeLine: {l[6]}, flags: DIFlagPrototyped, spFlags: DISPFlagLocalToUnit | DISPFlagDefinition, unit: {unit})"

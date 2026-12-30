@@ -5,6 +5,7 @@ const vscode = require('vscode')
 const { LanguageClient } = require('vscode-languageclient/node')
 const debug = require('./debug')
 const expand = require('./expand')
+const profile = require('./profile')
 
 let client
 let output
@@ -112,6 +113,7 @@ exports.activate = async context => {
   )
   debug.register(context, compiler, output, complete)
   expand.register(context, () => client)
+  profile.register(context, compiler, output)
   await restart()
 }
 exports.deactivate = () => last.then(stop)

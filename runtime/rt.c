@@ -1290,6 +1290,14 @@ static Task *next_task(Runner *w) {
     rest(w);
   }
 }
+// For runtime/profile.c: a thread begins or ends, and the upper end of the stack with `sp` if a task runs there. `w` is what `runner_` of that
+// thread points to, which is in the middle of anything.
+void (*rt_thread_begins)(void), (*rt_thread_ends)(void);
+void *rt_runner(void) { return &here()->runner_; }
+uintptr_t rt_task_top(void *w, uintptr_t sp) {
+  Runner *r = *(Runner **)w; Task *t = r ? r->now : 0;
+  return t && sp > (uintptr_t)t->low && sp < (uintptr_t)t ? (uintptr_t)t : 0;
+}
 static void slot_free(int64_t id);
 static NOINLINE void run_task(Runner *w, Task *t) {
   w->now = t; w->turn++;
@@ -1306,7 +1314,7 @@ static NOINLINE void run_task(Runner *w, Task *t) {
   if (w->stuck) unstick(w);
 }
 static void *runner_main(void *p) {
-  Runner *w = p; here()->runner_ = w;
+  Runner *w = p; here()->runner_ = w; if (rt_thread_begins) rt_thread_begins();
   for (;;) run_task(w, next_task(w));
   return 0;
 }
@@ -1839,7 +1847,15 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
     if (pipe_new(fds[i])) { last_errno = errno; break; }
     posix_spawn_file_actions_adddup2(&a, fds[i][i ? 1 : 0], i);
   }
-  if (!last_errno) last_errno = posix_spawnp(&pid, argv[0], &a, 0, argv, environ);
+  // `water run --profile` still has to say where the time went when Ctrl+C has stopped the program.
+  int profiled = !capture && count > 1 && !strncmp(argv[1], "WATER_PROFILE=", 14); struct sigaction no = {0}, was;
+  posix_spawnattr_t at; posix_spawnattr_init(&at);
+  if (profiled) {
+    sigset_t s; sigemptyset(&s); sigaddset(&s, SIGINT); posix_spawnattr_setsigdefault(&at, &s); posix_spawnattr_setflags(&at, POSIX_SPAWN_SETSIGDEF);
+    no.sa_handler = SIG_IGN; sigaction(SIGINT, &no, &was);
+  }
+  if (!last_errno) last_errno = posix_spawnp(&pid, argv[0], &a, &at, argv, environ);
+  posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&a); free(argv);
   if (capture) { for (int i = 0; i < 3; i++) if (fds[i][i ? 1 : 0] >= 0) close(fds[i][i ? 1 : 0]); }
   int in = fds[0][1], o = fds[1][0], e = fds[2][0];
@@ -1867,6 +1883,7 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
   int st;
   int gone; block_begin(); while ((gone = waitpid(pid, &st, 0)) < 0 && errno == EINTR) {} block_end();
   if (gone < 0) { last_errno = errno; return 0; }
+  if (profiled) sigaction(SIGINT, &was, 0);
   return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 // Programs that run next to this one. An entry stays until `rt_child_stop`, so that its number never means another program.
@@ -1996,7 +2013,7 @@ void rt_pool_enter(Pool *p) {
   pthread_mutex_init(&w->lock, 0); w->pool = p; here()->runner_ = w;
 }
 void rt_pool_leave(Pool *p) {
-  free(runner()); here()->runner_ = 0;
+  Runner *w = runner(); here()->runner_ = 0; __asm__ volatile("" : : : "memory"); free(w);
   pthread_mutex_lock(&p->lock); int last = ++p->left == p->users; pthread_mutex_unlock(&p->lock);
   if (last) { pthread_mutex_destroy(&p->lock); pthread_cond_destroy(&p->wake); free(p); }
 }
@@ -2037,7 +2054,9 @@ typedef struct Thread { struct Thread *next; pthread_t th; struct Scope *in; voi
 static NOINLINE void run_fn(void (*run)(Fn *), Fn *f) { run(f); rt_fn_drop(f); }
 static void *thread_main(void *p) {
   Thread *t = p; Scope *s = t->in;
+  if (rt_thread_begins) rt_thread_begins();
   run_fn(t->run, &t->f); free(sb); free(spare);
+  if (rt_thread_ends) rt_thread_ends();
   pthread_mutex_lock(&s->lock);
   t->next = s->done; s->done = t; if (!--s->running) line_wake_all(&s->ended);
   pthread_mutex_unlock(&s->lock);

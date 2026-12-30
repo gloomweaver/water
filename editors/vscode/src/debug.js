@@ -137,7 +137,7 @@ async function pick() {
   return (await vscode.window.showQuickPick(items, { placeHolder: 'The program to attach to', matchOnDescription: true, matchOnDetail: true }))?.description
 }
 
-// "Run" and "Debug" above `fn main` and each test
+// "Run" and "Debug" above `fn main` and each test, and "Profile" above `fn main`
 const lenses = {
   provideCodeLenses(doc) {
     if (!settings().get('codeLens') || !vscode.workspace.isTrusted) return []
@@ -153,6 +153,7 @@ const lenses = {
       const range = new vscode.Range(i, 0, i, line.length)
       out.push(new vscode.CodeLens(range, { title: 'Run', command: 'water.run', arguments: [doc.uri, name || undefined, live] }))
       out.push(new vscode.CodeLens(range, { title: 'Debug', command: 'water.debug', arguments: [doc.uri, name || undefined, live] }))
+      if (!test) out.push(new vscode.CodeLens(range, { title: 'Profile', command: 'water.profile', arguments: [doc.uri] }))
     }
     return out
   }

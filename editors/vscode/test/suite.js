@@ -27,6 +27,27 @@ exports.run = async () => {
   const errors = () => vscode.languages.getDiagnostics(uri)
   const code = wanted => until(wanted, () => errors().find(d => d.code === wanted))
   const change = (from, to) => editor.edit(e => e.replace(new vscode.Range(at(from), at(from, from.length)), to))
+  const profile = {
+    async 'profile: times behind the lines, which move with them'() {
+      const hot = vscode.Uri.file(path.join(folder, 'hot.water'))
+      const e = await vscode.window.showTextDocument(hot)
+      const lens = (await run('vscode.executeCodeLensProvider', hot)).find(l => l.command.title === 'Profile')
+      const files = await run(lens.command.command, ...lens.command.arguments)
+      const own = () => files.get(hot.fsPath).toSorted((a, b) => b.own - a.own)[0].line
+      const line = own()
+      assert([4, 5].includes(line), `line ${line}`)
+      const call = files.get(hot.fsPath).find(l => l.line === 9)
+      assert(call.all > call.own * 5, JSON.stringify(call))
+      await e.edit(b => b.insert(new vscode.Position(2, 0), '\n\n'))
+      assert.equal(own(), line + 2)
+      await e.edit(b => b.delete(new vscode.Range(0, 0, 1, 0)))
+      assert.equal(own(), line + 1)
+      await e.edit(b => b.insert(e.document.lineAt(own() - 1).range.end, '  # hot'))
+      assert.equal(own(), line + 1)
+      await run('water.hideProfile')
+      await run('workbench.action.revertAndCloseActiveEditor')
+    }
+  }
   const tests = {
     async 'the language is known'() {
       assert.equal(doc.languageId, 'water')
@@ -123,7 +144,8 @@ exports.run = async () => {
       await code('E101')
       await change('b.aera()', 'b.area()')
     },
-    ...debug.tests(folder, vscode.workspace.getConfiguration('water').get('path'), until)
+    ...debug.tests(folder, vscode.workspace.getConfiguration('water').get('path'), until),
+    ...profile
   }
   let bad = 0
   const only = process.env.WATER_ONLY || ''

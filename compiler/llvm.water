@@ -39,6 +39,11 @@ struct Llvm:
   temps: Int = 0
   exact: Str = ""  # what the last instruction checked: the operation, its operands, and the register with the result
   debug: dwarf.Info = dwarf.Info()
+  # In a program for a profile, tools that show only symbols get names from the source, such as `Map<Str, Int>.set#12`.
+  names: Map<Str, Str> = Map()
+
+  fn global(self, n: Str) -> Str:
+    if self.names.has(n) then self.names[n] else global(n)
 
   # ---- groups
 
@@ -178,7 +183,7 @@ struct Llvm:
   # An operand as the class `want`
   fn val(self: inout Self, a: Str, want: Str) -> Str:
     if a.starts_with("$"):
-      return if want == "p" then global(a) else "ptrtoint (ptr {global(a)} to i64)"
+      return if want == "p" then self.global(a) else "ptrtoint (ptr {self.global(a)} to i64)"
     return number(a, want) if not a.starts_with("%")
     let have = self.kind(a)
     return a if have == want
@@ -214,8 +219,9 @@ struct Llvm:
     let gives = name(self.passes(s, s.classes.len()))
     self.debug.enter!(fun)
     let shown = self.debug.label()
-    let inline = if shown == "" and is_step(fun) then " alwaysinline" else ""
-    self.out += "define {linkage}{gives} {global(fun.name)}({params}) #0{inline}{shown} {{\n"
+    # C code calls what is exported. It has no debug info, so the places of what goes into it would be lost.
+    let inline = if self.debug.fast and fun.export then " noinline" else if (shown == "" or self.debug.fast) and is_step(fun) then " alwaysinline" else ""
+    self.out += "define {linkage}{gives} {self.global(fun.name)}({params}) #0{inline}{shown} {{\n"
     self.temps = 0
     first = self.debug.places!(fun) + first
     for b in fun.blocks:
@@ -326,7 +332,7 @@ struct Llvm:
       "jnz":
         let x = self.val!(i.args[0], "w")
         let c = self.temp!("icmp ne i32 {x}, 0")
-        if self.debug.fun == "":
+        if self.debug.fun == "" or self.debug.fast:
           self.line!("br i1 {c}, label %{label(i.args[1])}, label %{label(i.args[2])}")
         else:
           # A step of its own into a loop. Otherwise LLVM adds one, with the line at the end of the loop, where a breakpoint would stop.
@@ -564,7 +570,7 @@ fn number(n: Str, want: Str) -> Str:
     _ -> if n.len() < 10 then n else "trunc (i64 {n} to i32)"
 
 # One `data` line
-fn data(l: Str) -> Str | IoError:
+fn data(l: Str, names: Map<Str, Str>) -> Str | IoError:
   let ws = ir.words(l, 0)?
   var i = 3
   var align = "1"
@@ -591,17 +597,24 @@ fn data(l: Str) -> Str | IoError:
       _:
         if v.starts_with("$"):
           t = "ptr"
-          x = global(v)
+          x = if names.has(v) then names[v] else global(v)
     let comma = if types == "" then "" else ", "
     types += comma + t
     values += comma + t + " " + x
     i += 3
   "{global(ws[1])} = internal constant <{{ {types} }}> <{{ {values} }}>, align {align}\n"
 
-fn translate(code: Str) -> Str | IoError:
+# `fast` is for a program that gets debug info and all improvements as well.
+fn translate(code: Str, fast: Bool) -> Str | IoError:
   let m = ir.parse(code)?
   var g = Llvm()
+  g.debug.fast = fast
   g.debug.read!(m.debug)
+  if fast:
+    for f in m.funs:
+      for i in f.blocks[0].ins:
+        if i.op == "dbgfun" and not f.export:
+          g.names.set!(f.name, "@\"{dwarf.text(g.debug.lines[i.args[0]][2]).s}#{g.names.len()}\"")
   for f in m.funs:
     let at = g.up.len()
     g.sigs.set!(f.name, Sig(classes: f.classes, ret: f.ret, at: at, plain: f.export, here: true))
@@ -610,7 +623,7 @@ fn translate(code: Str) -> Str | IoError:
   var out = ""
   for l in code.lines():
     if l.starts_with("data "):
-      out += data(l)?
+      out += data(l, g.names)?
       for w in ir.words(l, 0)?:
         if w.starts_with("$"):
           g.by_address!(w)
@@ -644,7 +657,7 @@ fn translate(code: Str) -> Str | IoError:
       var params = ""
       for k in 0..s.classes.len():
         params += (if k > 0 then ", " else "") + name(g.passes(s, k))
-      g.out += "declare {name(g.passes(s, s.classes.len()))} {global(n)}({params}) #0\n"
+      g.out += "declare {name(g.passes(s, s.classes.len()))} {g.global(n)}({params}) #0\n"
   g.out + ENDING + (if m.debug.is_empty() then "attributes #0 = {{ nounwind }}\n" else g.debug.ending())
 
 # Whether a function is one step of a loop over vectors: it has some, no loop, and calls nothing but the runtime. Its checks make it

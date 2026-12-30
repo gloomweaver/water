@@ -871,7 +871,7 @@ fn start(code: Str, sys: cap System) -> Running | IoError:
     prune(dir)
     let tmp = path.join(dir, "ct-new-" + unique())
     # `comptime` code cannot call C, but the rest of the program may mention C libraries.
-    build(code, tmp, [], quick(), false, true)?
+    build(code, tmp, [], quick(), NO_INFO, true)?
     rename(tmp, exe)?
   let child = sys.proc.start([exe]) else(e):
     return IoError(msg: e.msg)
@@ -929,9 +929,9 @@ struct Compiled:
   code: Str
   from: Loader
 # The program, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limit: Int, sys: cap System) -> Compiled | IoError:
+fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Int, sys: cap System) -> Compiled | IoError:
   var l = loader(flags, limit)
-  let code = generate(&l, main, entry, release, debug)
+  let code = generate(&l, main, entry, release, info)
   for r in l.host.running.values():
     sys.proc.stop(r.child)
   match code:
@@ -1033,7 +1033,7 @@ fn probe(l: inout Loader, main: Str, q: Question, entry: Int, sys: cap System) -
       let exe = path.join(cache()?, "run-probe-" + fnv(made.ir))
       if not exists(exe):
         let own = exe + "-" + unique()
-        build(made.ir, own, link_flags(l)?, quick(), false, true)?
+        build(made.ir, own, link_flags(l)?, quick(), NO_INFO, true)?
         rename(own, exe)?
       return Answer(exe: exe, vars: probe.vars.map(c => Asked(name: c.from.name, of: ts.show(c.from.t))))
   IoError(msg: "no answer")
@@ -1110,11 +1110,11 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   gen.check_grants(&g, l.p)
 
-fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, debug: Bool, sys: cap System) -> Str | Error:
+fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Str | Error:
   load(&l, main)?
   var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
   let first = gen.program(&g, l.p, entry)?
-  return first.ir if first.sites.is_empty() and not debug
+  return first.ir if first.sites.is_empty() and info == NO_INFO
   # Run the `comptime` code, then compile again with its results as data. Only then is there debug info.
   var results = Map()
   if not first.sites.is_empty():
@@ -1122,10 +1122,10 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, debug: Bool, 
   var ts = replace(&g.ts, types.Types())
   ts.restart!()
   var again = emit.new(ts, results, release)
-  if debug:
-    again.debug = emit.Debug(on: true, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
+  if info != NO_INFO:
+    again.debug = emit.Debug(on: true, places: info == PROFILE, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
   let code = gen.program(&again, l.p, entry)?.ir
-  if debug then code + built_with(l) else code
+  if info == DEBUG then code + built_with(l) else code
 # How this program is built and from what, so that a debugger can ask the same compiler about it
 fn built_with(l: Loader, sys: cap System) -> Str:
   var all = [sys.env.program() ?? "", sys.env.get("PWD") ?? "", stamp(l)]
@@ -1303,7 +1303,7 @@ fn helper_program(name: Str, source: Str, unlocked: Bool, sys: cap System) -> St
   let exe = path.join(cache()?, "run-{name}-" + fnv(made) + "-" + fnv(files.RUNTIME))
   if not exists(exe):
     let own = exe + "-" + unique()
-    build(made, own, [], quick(), false, false)?
+    build(made, own, [], quick(), NO_INFO, false)?
     rename(own, exe)?
   exe
 fn helper_code(l: inout Loader, file: Str, source: Str, sys: cap System) -> Str | Error:
@@ -1423,26 +1423,32 @@ fn installed(tool: Str, env: cap Env, fs: cap Fs) -> Bool:
     return true if dir != "" and exists(path.join(dir, tool))
   false
 
+# What a program knows about its source
+const NO_INFO = 0
+const DEBUG = 1  # everything, and it runs as it is written
+const PROFILE = 2  # lines, in a fast program that notes where its time goes
+
 # `flags` go to the linker.
 # `lazy` lets the program mention C functions that no library has.
-fn build(code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, lazy: Bool, sys: cap System) -> () | IoError:
+fn build(code: Str, exe: Str, flags: [Str], backend: Int, info: Int, lazy: Bool, sys: cap System) -> () | IoError:
   if sys.env.get("WATER_VERIFY").has_value():
     ir.verify(code)?
   let dir = path.join(cache()?, "build-" + unique())
   let _ = sys.fs.make_dir(dir) else(e):
     return IoError(msg: e.msg)
-  let done = build_in(dir, code, exe, flags, backend, debug, lazy)
+  let done = build_in(dir, code, exe, flags, backend, info, lazy)
   if not sys.env.get("WATER_KEEP").has_value():
     for name in sys.fs.list(dir) ?? []:
       remove(path.join(dir, name))?
     remove(dir)?
   done
-fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bool, lazy: Bool, sys: cap System) -> () | IoError:
+fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int, lazy: Bool, sys: cap System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   # The runtime is compiled again only when it changes.
   # LLVM gets it as part of the program, and can then improve both together.
-  let whole = backend == LLVM and not debug
-  let rt = if whole then object(dir, "rt-llvm-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2", "-emit-llvm"], "clang")? else object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"], cc)?
+  let whole = backend == LLVM and info != DEBUG
+  let frames = if info == PROFILE then "-fno-omit-frame-pointer" else "-fomit-frame-pointer"
+  let rt = if whole then object(dir, "rt-llvm-" + fnv(frames + files.RUNTIME), files.RUNTIME, ["-O2", "-emit-llvm", frames], "clang")? else object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"], cc)?
   var parts = []
   # Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
   let c = ir.c_part(code)
@@ -1460,17 +1466,19 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bo
       write(assembly, fixed)?
     # A step of its own, because the linker would write a random name into the program.
     tool([cc, "-c", "-o", made, assembly])?
-  else if debug:
+  else if info == DEBUG:
     let text = path.join(dir, "out.ll")
-    write(text, llvm.translate(code)?)?
+    write(text, llvm.translate(code, false)?)?
     tool(["clang", "-O0", "-Wno-override-module", "-c", "-o", made, text])?
   else if backend == LLVM:
     let text = path.join(dir, "out.ll")
-    write(text, llvm.translate(code)?)?
+    write(text, llvm.translate(code, info == PROFILE)?)?
     tool(["clang", "-O2", "-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text])?
   else:
     write(source, code)?
     tool([helper(), source, made])?
+  if info == PROFILE:
+    parts.push!(object(dir, "profile-" + fnv(files.PROFILER), files.PROFILER, ["-O2", "-fno-omit-frame-pointer"], cc)?)
   if code.contains("call $rt_probe_serve("):
     parts.push!(object(dir, "probe-" + fnv(files.PROBE), files.PROBE, ["-O2"], cc)?)
   let tls = code.contains("call $rt_tls_connect(")
@@ -1500,7 +1508,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bo
   command.push!("-lpthread")
   command.push!("-lm")
   tool(command)?
-  if debug and sys.env.platform().starts_with("mac"):
+  if info != NO_INFO and sys.env.platform().starts_with("mac"):
     # There the program only says in which object files its debug info is, and those are gone soon.
     tool(["dsymutil", "-o", exe + ".dSYM", exe])?
   ()

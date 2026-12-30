@@ -56,12 +56,18 @@ The program stops where it panics, or where a test fails, and says why at that l
 * "Capabilities" in the Variables view lists what a function may do: where each capability comes from, and its limits.
 * In the debug console, a line that starts with a backtick is a command for LLDB.
 
+## Where the time goes
+
+"Profile" above `fn main` runs the program in the terminal. When it ends, or when you stop it with Ctrl+C, the time of each line stands behind it, together
+with that of the functions it calls. Bold lines take at least a tenth of the time themselves. The status bar shows the total, and a click there hides it all.
+It needs `clang`, and on Linux `llvm-symbolizer`, which Ubuntu and Debian have in the package `llvm`.
+
 ## Safety
 
 Checking a program runs its macros, in a sandbox that is still new ([SECURITY.md](../../SECURITY.md)). So in a folder that you do
 not trust, the extension starts it with `--no-macros`. Then it starts no other program: macros that compute do not run, and the C compiler reads no
 headers. Files that need neither show all errors, and formatting and definitions work. The others show errors in the syntax, and a note says what did not
-run. There is no "Run" and "Debug", and the folder's settings cannot say which compiler or debugger to use. Compilers up to 0.3.0 do not know
+run. There is no "Run", "Debug" and "Profile", and the folder's settings cannot say which compiler or debugger to use. Compilers up to 0.3.0 do not know
 `--no-macros`, so with them there is only highlighting.
 
 ## Other editors

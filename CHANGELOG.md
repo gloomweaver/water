@@ -42,6 +42,8 @@ fixes things.
 * `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files
   itself, in the sandbox of the operating system. `water fetch` downloads them, and is the only command that downloads anything. See
   [docs/c.md](docs/c.md#libraries-of-a-project).
+* `water run --profile` runs a program at almost full speed and says which functions and lines take the most time, with a file for `go tool pprof` and
+  speedscope. `water build --profile` makes a program that takes such notes itself. In VS Code, "Profile" above `fn main` shows the times behind the lines.
 * `water lsp --no-macros` runs no macros and no C compiler. The VS Code extension uses it in folders that you do not trust, where it showed only
   colors before. Now errors, formatting and definitions work there as well, and a note says which macro did not run.
 

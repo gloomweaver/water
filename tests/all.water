@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -110,6 +110,13 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
   if wanted(parts, "tls"):
     for b in set.backends:
       jobs.push!(Job(kind: "tls", name: "HTTPS with a server on this computer", src: b, want: sys.fs.read("tests/tls/client.out")?))
+  if wanted(parts, "profile"):
+    if symbolizer():
+      for f in tests_in("tests/profile", ".water")?:
+        jobs.push!(Job(kind: "profile", name: f))
+      jobs.push!(Job(kind: "table", name: "the table and the file of `run --profile`"))
+    else:
+      sys.stdio.print("no llvm-symbolizer here, so nothing tests --profile")
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
   sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
@@ -206,6 +213,8 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "steps" -> steps(j, set)
     "look" -> look(j, set)
     "tls" -> encrypted(j, set)
+    "profile" -> profiled(j, set)
+    "table" -> table(set)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
     _ -> syntax(j, set)
@@ -433,6 +442,47 @@ fn nested(what: Str, good: Bool) -> Str:
         out += "  ".repeat(i) + "if x == 1:\n"
       return out + "  ".repeat(n) + "()\n"
   head + "  let _ = " + value + "\n"
+# ------------------------------------------------------------- profiles
+
+fn symbolizer(sys: cap System) -> Bool:
+  return true if sys.env.platform().starts_with("mac")
+  for t in ["llvm-symbolizer", "llvm-symbolizer-22", "llvm-symbolizer-21", "llvm-symbolizer-20", "llvm-symbolizer-19", "llvm-symbolizer-18"]:
+    let o = sys.proc.capture([t, "--version"], "") else:
+      continue
+    return true if o.code == 0
+  false
+# Most of the time went to the line that says so.
+fn profiled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let exe = set.dir + "/profiled-" + path.stem(j.name)
+  let built = water(set, [], ["build", "--profile", j.name, "-o", exe], "")?
+  return "  {built.err}" if built.code != 0
+  let o = sys.proc.capture(["env", "WATER_PROFILE=" + exe + ".samples", exe], "")?
+  let code = if j.name.ends_with("panics.water") then 101 else 0
+  return "  code {o.code}\n{o.out}{o.err}" if o.code != code
+  let read = water(set, [], ["profile", "--json", exe + ".samples"], "")?
+  return "  {read.err}" if read.code != 0
+  let all = json.parse(read.out) else(e):
+    return "  {e.msg}: {read.out}"
+  let lines = sys.fs.read(j.name)?.split("\n")
+  let busy = (all.get("busy") ?? json.Json()).int() ?? 0
+  for l in (all.get("lines") ?? json.Json()).items():
+    let n = (l.get("line") ?? json.Json()).int() ?? 0
+    let ns = (l.get("all") ?? json.Json()).int() ?? 0
+    return "" if ((l.get("file") ?? json.Json()).text() ?? "").ends_with(j.name) and lines[n - 1].ends_with("  # most") and ns * 2 > busy
+  "  another line took most of the time: {read.out}"
+fn table(set: Setup, sys: cap System) -> Str | Fail:
+  let file = set.dir + "/table.water"
+  sys.fs.write(file, sys.fs.read("tests/profile/places.water")?)?
+  let water = if set.water.starts_with("/") then set.water else (sys.proc.capture(["pwd"], "")?).out.trim() + "/" + set.water
+  let o = sys.proc.capture(["sh", "-c", "cd {set.dir} && {water} run --profile table.water"], "")?
+  return "  code {o.code}\n{o.err}" if o.code != 0 or o.out != "true\n"
+  for want in [" of work in ", "own           all        function", "spin                             table.water", "table.pprof has all of it"]:
+    return "  no `{want}` in\n{o.err}" if not o.err.contains(want)
+  return "  no `spin` in table.pprof" if not sys.fs.read(set.dir + "/table.pprof")?.contains("spin")
+  # Tasks that only wait for each other
+  sys.fs.write(file, "fn pass(a: Chan<Int>, b: Chan<Int>):\n  for _ in 0..50000:\n    b.send(a.recv() ?? 0)\nfn main():\n  let a = Chan.new<Int>(1)\n  let b = Chan.new<Int>(1)\n  with scope: Scope = Scope.default()\n  for _ in 0..4:\n    scope.spawn(() => pass(a, b))\n    scope.spawn(() => pass(b, a))\n  a.send(1)\n")?
+  let busy = sys.proc.capture(["sh", "-c", "cd {set.dir} && {water} run --profile table.water"], "")?
+  if busy.code == 0 and busy.err.contains("%  switching tasks\n") then "" else "  code {busy.code}, no `switching tasks` in\n{busy.err}"
 
 # ------------------------------------------------------------- debugging
 

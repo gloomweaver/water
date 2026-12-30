@@ -27,6 +27,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water init folder` | start a project with a `project.water`, a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
 | `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg`. `--debug` is for a debugger, see below. `--test` makes a program that runs the file's tests |
 | `water run file.water [args...]` | compile and run |
+| `water run --profile file.water [args...]` | run, and then say where the time went. `water build --profile` makes a program that takes notes itself, see below |
 | `water check file.water` | report errors only |
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
@@ -34,7 +35,42 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output. With `--no-macros` it starts no other program, for projects that nobody trusts yet |
 | `water fetch` | download the `c_libs` of `project.water`, see [c.md](c.md#libraries-of-a-project) |
+| `water profile file.samples` | say where a program from `water build --profile` spent its time |
 | `water lldb` | print where the script is with which LLDB shows Water values |
+
+### Where the time goes
+
+`water run --profile` runs a program at almost full speed and then lists its functions and lines, the most expensive first:
+
+```
+$ water run --profile hot.water
+303 ms of work in 305 ms
+
+     own           all        function
+  207 ms  68%   207 ms  68%  is_prime                         hot.water
+   42 ms  14%    83 ms  28%  words                            hot.water
+
+     own           all        line
+  118 ms  39%   118 ms  39%  hot.water:3              while i * i <= n:
+   62 ms  21%    62 ms  21%  hot.water:11             m.set!(key, (m.get(key) ?? 0) + 1)
+   21 ms   7%    21 ms   7%  hot.water:10             let key = "word {i % 5000}"  # mostly the system
+```
+
+* `own` is the time in the function or line itself, and `all` includes what it calls. A line's own time includes the library and the runtime,
+  because no line in your files is closer to them.
+* The first number adds up all threads. Time in which a thread waits does not count.
+* `switching tasks` is the time in which threads look for the next task. Much of it means that tasks wait for each other more than they work.
+* The whole profile goes to `hot.pprof` in the current folder. `go tool pprof` and [speedscope.app](https://speedscope.app) open such files.
+* The program looks at each running thread every millisecond, which makes it up to 5% slower. What takes less than a few milliseconds in total
+  can be missing.
+* The program gets all optimizations of `--release`, so the time of a line can land on a line next to it.
+* The lockdown stays on. A program that you stop with Ctrl+C, or that panics, still gives a profile.
+
+`water build --profile hot.water -o hot` makes a program that writes `hot.samples` in the folder where it starts, or the file that `WATER_PROFILE` names.
+`water profile hot.samples` makes the lists from it, and needs the same program in the same place. `water profile --json` prints the lines for other tools.
+In VS Code, "Profile" above `fn main` shows the times behind the lines. All of this needs `clang`, and on Linux `llvm-symbolizer`, which comes with LLVM.
+
+### Debugging
 
 `water build --debug` needs `clang`. It optimizes nothing and describes the program in DWARF, so that `lldb` knows lines, functions and variables. On
 macOS that part goes into a folder `NAME.dSYM` next to the program. The [extension for VS Code](../editors/vscode/README.md#debugging) does all of this by itself. In a terminal:
@@ -198,7 +234,7 @@ bundles and auto-threading, tasks with
 
 `docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
 `backend/jit` makes machine code in memory for `eval`, `compiler/worker.water` and `runtime/worker.c` are the process that runs it and
-`runtime/eval.c` its other end, `runtime/rt.c` the C runtime, and `std/prelude.water` has the built-in names written in Water.
+`runtime/eval.c` its other end, `runtime/rt.c` the C runtime, `runtime/profile.c` what takes notes for `--profile`, and `std/prelude.water` has the built-in names written in Water.
 
 ## Tests
 

@@ -34,12 +34,16 @@ fn file(g: inout Gen, p: Prog, n: Int) -> Int:
 # those that the compiler makes, and the prelude.
 fn begin(g: inout Gen, p: Prog, sym: Str, name: Str, pos: Pos):
   g.fs[g.top].sym = sym
-  return if not g.debug.on or pos.file <= 0 or p.files[pos.file].ends_with("std/prelude.water")
+  return if not g.debug.on or not shown(g, pos) or not g.debug.places and p.files[pos.file].ends_with("std/prelude.water")
   let f = file(&g, p, pos.file)
   let id = describe(&g, "fun {emit.quoted(name)}, {f}, {pos.line}")
   g.fs[g.top].debug = true
   g.fs[g.top].title = name
   g.o!("dbgfun {id}")
+
+# A profile shows the prelude as well, which is the first file.
+fn shown(g: Gen, pos: Pos) -> Bool:
+  pos.line > 0 and (pos.file > 0 or pos.file == 0 and g.debug.places)
 
 # A function without a name is named after the one around it.
 fn inner(g: Gen) -> Str:
@@ -51,12 +55,12 @@ fn active(g: Gen) -> Bool:
 
 # The code from here on belongs to this place in the source.
 fn at(g: inout Gen, p: Prog, pos: Pos):
-  return if not active(g) or pos.line == 0 or pos.file <= 0
+  return if not active(g) or not shown(g, pos)
   let f = file(&g, p, pos.file)
   go_back(&g, "dbgloc {f}, {pos.line}, {pos.col}")
 # The same for a part of a statement, which is only worth a place of its own in another line. Gives the place before.
 fn part(g: inout Gen, p: Prog, pos: Pos) -> Str:
-  return "" if not active(g) or pos.line == 0 or pos.file <= 0
+  return "" if not active(g) or not shown(g, pos)
   let place = g.fs[g.top].place
   let words = place.split(", ")
   # A macro can bring code from another file.
@@ -79,12 +83,12 @@ fn close(g: inout Gen):
 
 # A variable from its declaration on. `arg` is its place among the parameters from 1 on, or 0.
 fn variable(g: inout Gen, l: Local, arg: Int):
-  if active(g) and shows(g, l):
+  if active(g) and not g.debug.places and shows(g, l):
     let id = seen(&g, l, arg)
     g.o!("dbgvar {l.addr}, {id}")
 # A variable from around the function `level`, which gets its address at the start
 fn captured(g: inout Gen, level: Int, l: Local):
-  if g.debug.on and g.fs[level].debug and shows(g, l):
+  if g.debug.on and not g.debug.places and g.fs[level].debug and shows(g, l):
     let id = seen(&g, l, 0)
     g.fs[level].allocs += "\tdbgvar {l.addr}, {id}\n"
 fn seen(g: inout Gen, l: Local, arg: Int) -> Int:

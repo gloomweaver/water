@@ -1,0 +1,440 @@
+# Reads what `runtime/profile.c` noted while a program ran, and finds out where in the source the time went.
+import std.path
+import std.json
+import driver
+
+struct Frame:
+  name: Str
+  file: Str
+  line: Int
+struct Sample:
+  frames: [Int]  # numbers in `Profile.frames`, the innermost first
+  ns: Int
+struct Profile:
+  exe: Str = ""
+  wall: Int = 0
+  busy: Int = 0
+  lost: Int = 0
+  count: Int = 0
+  frames: [Frame] = []
+  samples: [Sample] = []
+
+const HEAD = 4096
+const SLOT = 32
+
+fn number(s: Str, at: Int) -> Int:
+  return 0 if at + 8 > s.len()
+  var n = 0
+  for i in 0..8:
+    n = n | Int(s[at + i]) << (8 * i)
+  n
+fn read_all(file: Str, fs: cap Fs) -> Str | IoError:
+  let f = fs.open(file) else(e):
+    return IoError(msg: e.msg)
+  let bad = IoError(msg: "{file} is not a profile of a Water program")
+  var s = ""
+  var want = HEAD
+  var ready = false
+  while s.len() < want:
+    let more = fs.read_part(f, want - s.len()) else(e):
+      return IoError(msg: e.msg)
+    break if more == ""
+    s += more
+    if not ready and s.len() >= HEAD:
+      return bad if not s.starts_with("water-1\0")
+      ready = true
+      want = HEAD + number(s, 8) * SLOT + min(number(s, 40), number(s, 16)) * 8
+  return bad if not ready
+  s
+
+# Turns addresses into places: for each of them the functions that the compiler put into each other there, the innermost first.
+fn look_up(exe: Str, places: [Int], names: Str, sys: cap driver.System) -> [[Frame]] | IoError:
+  var text = ""
+  for x in places:
+    text += "0x" + hex(x) + "\n"
+  if sys.env.platform().starts_with("macos"):
+    let arch = if sys.env.platform().ends_with("aarch64") then "arm64" else "x86_64"
+    let base = 0x100000000
+    let out = sys.proc.capture(["atos", "-i", "-fullPath", "-arch", arch, "-o", exe, "-l", "0x" + hex(base)], text) else(e):
+      return IoError(msg: "cannot run " + e.msg)
+    return from_atos(out.out)
+  let tool = finds_places() else:
+    return IoError(msg: MISSING)
+  # With this variable, which Ubuntu sets, the tool would ask a server on the internet about the program.
+  let out = sys.proc.capture(["env", "DEBUGINFOD_URLS=", tool, "--obj=" + exe, "--functions=" + names, "--inlines", "--output-style=LLVM"], text) else(e):
+    return IoError(msg: "cannot run " + e.msg)
+  from_llvm(out.out)
+const MISSING = "reading a profile needs `llvm-symbolizer`, which comes with LLVM"
+fn finds_places(sys: cap driver.System) -> Str?:
+  let mac = sys.env.platform().starts_with("macos")
+  let tools = if mac then ["atos"] else ["llvm-symbolizer", "llvm-symbolizer-22", "llvm-symbolizer-21", "llvm-symbolizer-20", "llvm-symbolizer-19", "llvm-symbolizer-18"]
+  for t in tools:
+    return t if driver.installed(t)
+  None
+fn from_llvm(out: Str) -> [[Frame]]:
+  var all = []
+  var here: [Frame] = []
+  var name = ""
+  for l in out.lines():
+    if l == "":
+      all.push!(replace(&here, []))
+      name = ""
+    else if name == "":
+      name = l
+    else:
+      # `file:line:column`
+      let words = l.split(":")
+      let n = words.len()
+      if n >= 3:
+        here.push!(Frame(name: name, file: words[0..n - 2].join(":"), line: words[n - 2].parse_int() ?? 0))
+      name = ""
+  if not here.is_empty():
+    all.push!(here)
+  all
+# `name (in program) (/folder/file.water:12)`, or `name (in program) + 8` without a line. An empty line ends a place.
+fn from_atos(out: Str) -> [[Frame]]:
+  var all = []
+  var here: [Frame] = []
+  for l in out.lines():
+    if l == "":
+      all.push!(replace(&here, []))
+    else:
+      let symbol = l[0..l.find(" (in ") ?? l.len()]
+      # `llvm.water` puts a number behind the name of a function.
+      let made = symbol == "water_main" or symbol.starts_with("h_") or symbol.starts_with("w_")
+      let name = if made then "$" + symbol else symbol[0..symbol.find("#") ?? symbol.len()]
+      let at = l.find(") (") ?? -1
+      if at >= 0 and l.ends_with(")"):
+        let words = l[at + 3..l.len() - 1].split(":")
+        let n = words.len() - 1
+        here.push!(Frame(name: name, file: words[0..n].join(":"), line: words[n].parse_int() ?? 0))
+      else:
+        here.push!(Frame(name: if name.starts_with("0x") then "??" else name, file: "", line: 0))
+  if not here.is_empty():
+    all.push!(here)
+  all
+fn hex(n: Int) -> Str:
+  let digits = "0123456789abcdef"
+  return digits[n..n + 1] if n < 16
+  hex(n / 16) + digits[n % 16..n % 16 + 1]
+
+# On Linux, the runtime has only the names of its symbols, and asking for those would change the names of everything else.
+fn find_names(exe: Str, places: [Int], found: inout [[Frame]], sys: cap driver.System) -> () | IoError:
+  return () if sys.env.platform().starts_with("macos")
+  var lost = []
+  for k in 0..min(places.len(), found.len()):
+    if places[k] > 0 and (found[k].is_empty() or found[k][0].name == "??"):
+      lost.push!(k)
+  return () if lost.is_empty()
+  let all = look_up(exe, lost.map(k => places[k]), "linkage")?
+  for i in 0..min(lost.len(), all.len()):
+    found[lost[i]] = all[i]
+  ()
+
+# LLVM gives up the line of an instruction that stands for several places. Then the closest one in the same function has to do.
+const STEPS = 32
+fn find_lines(exe: Str, places: [Int], found: inout [[Frame]], sys: cap driver.System) -> () | IoError:
+  var lost = []
+  var near = []
+  for k in 0..min(places.len(), found.len()):
+    if not found[k].is_empty() and found[k][0].line == 0 and found[k][0].file.ends_with(".water") and not found[k][0].name.starts_with("$"):
+      lost.push!(k)
+      for i in 1..STEPS / 2 + 1:
+        near.push!(max(places[k] - 4 * i, 0))
+        near.push!(places[k] + 4 * i)
+  return () if lost.is_empty()
+  let all = look_up(exe, near, "short")?
+  return () if all.len() < near.len()
+  for n in 0..lost.len():
+    let k = lost[n]
+    for i in 0..STEPS:
+      let x = all[n * STEPS + i]
+      if not x.is_empty() and x[0].name == found[k][0].name and x[0].line > 0:
+        found[k][0].line = x[0].line
+        break
+  ()
+
+# What the compiler makes and what the runtime does gets a name that says what it is for. Only code of Water keeps its place.
+fn clean(f: Frame) -> Frame:
+  return Frame(name: f.name.replace("native_", ""), file: f.file, line: f.line) if f.file.ends_with(".water") and not f.name.starts_with("$")
+  let own = if f.name.starts_with("$") then f.name[1..f.name.len()] else f.name
+  let name = if SWITCHES.contains(own) then SWITCH else if own.starts_with("h_copy") then COPY else if own.starts_with("h_drop") or own.starts_with("h_leave") then FREE else if own.starts_with("h_eq") then EQUAL else if own.starts_with("h_hash") then HASH else if own.starts_with("rt_") then own[3..own.len()] else if own == "??" then SYSTEM else ""
+  Frame(name: name, file: "", line: 0)
+const COPY = "copying values"
+const FREE = "freeing values"
+const EQUAL = "comparing values"
+const HASH = "hashing values"
+const SYSTEM = "the system"
+const SWITCH = "switching tasks"
+const SWITCHES = ["runner_main", "next_task", "run_task", "steal", "look_around", "any_ready", "rest", "poller_look", "park", "ready", "wake_one", "wake_more", "switch_out", "switched_in", "rt_switch"]
+
+fn read(file: Str, sys: cap driver.System) -> Profile | IoError:
+  let s = read_all(file, sys.fs)?
+  var out = Profile(wall: number(s, 32), lost: number(s, 48), count: number(s, 56))
+  let slide = number(s, 24)
+  let low = number(s, 64)
+  let high = number(s, 72)
+  var end = 80
+  while end < HEAD and s[end] != 0:
+    end += 1
+  out.exe = s[80..end]
+  let slots = number(s, 8)
+  let words = HEAD + slots * SLOT
+  # First all addresses, because the tool that looks them up is quick only if it gets them at once.
+  var known: Map<Int, Int> = Map()
+  var places = []
+  var stacks = []
+  for k in 0..slots:
+    let at = HEAD + k * SLOT
+    let ns = number(s, at + 24)
+    if ns > 0:
+      out.busy += ns
+      var stack = []
+      for i in 0..number(s, at + 16):
+        # The address behind a call may already belong to the next line.
+        let pc = number(s, words + (number(s, at + 8) + i) * 8) - (if i > 0 then 1 else 0)
+        # Everything in the libraries of the system counts as one place.
+        let a = if pc >= low and pc < high then pc - slide else 0
+        if not known.has(a):
+          known.set!(a, places.len())
+          places.push!(a)
+        stack.push!(known[a])
+      stacks.push!(Sample(frames: stack, ns: ns))
+  var found = look_up(out.exe, places, "short")?
+  find_names(out.exe, places, &found)?
+  find_lines(out.exe, places, &found)?
+  var numbers: Map<Str, Int> = Map()
+  var chains: [[Int]] = []
+  for x in found:
+    var chain = []
+    for made in x:
+      let f = clean(made)
+      let key = "{f.name}\n{f.file}\n{f.line}"
+      if not numbers.has(key):
+        numbers.set!(key, out.frames.len())
+        out.frames.push!(f)
+      chain.push!(numbers[key])
+    chains.push!(chain)
+  for x in stacks:
+    var frames = []
+    for i in x.frames:
+      if i < chains.len():
+        for f in chains[i]:
+          if out.frames[f].name != "":
+            frames.push!(f)
+    # What the system does before it calls the program
+    var outer = -1
+    while not frames.is_empty() and out.frames[frames[frames.len() - 1]].file == "":
+      let f = frames.pop!() ?? -1
+      if outer < 0 or out.frames[outer].name != SWITCH:
+        outer = f
+    # A thread without a task looks for one, or waits.
+    if frames.is_empty() and outer >= 0:
+      frames.push!(outer)
+    out.samples.push!(Sample(frames: frames, ns: x.ns))
+  out
+
+# ------------------------------------------------------------- the table
+
+fn seconds(ns: Int) -> Str:
+  return "{(ns + 500000) / 1000000} ms" if ns < 999500000
+  let t = (ns + 5000000) / 10000000
+  "{t / 100}.{t % 100 / 10}{t % 10} s"
+fn percent(ns: Int, of: Int) -> Str:
+  "{(ns * 100 + of / 2) / max(of, 1)}%"
+fn right(s: Str, n: Int) -> Str:
+  if s.len() < n then right(" " + s, n) else s
+fn left(s: Str, n: Int) -> Str:
+  if s.len() < n then left(s + " ", n) else s
+
+struct Row:
+  name: Str
+  file: Str
+  line: Int = 0
+  own: Int = 0
+  all: Int = 0
+  seen: Int = -1
+  # What the time without other functions of Water went to
+  kinds: Map<Str, Int> = Map()
+
+struct Rows:
+  all: [Row] = []
+  known: Map<Str, Int> = Map()
+
+  fn add(self: inout Self, f: Frame, line: Int, sample: Int, ns: Int, own: Bool, kind: Str):
+    let key = "{f.name}\n{f.file}\n{line}"
+    if not self.known.has(key):
+      self.known.set!(key, self.all.len())
+      self.all.push!(Row(name: f.name, file: f.file, line: line))
+    let i = self.known[key]
+    if own:
+      self.all[i].own += ns
+      self.all[i].kinds.set!(kind, (self.all[i].kinds.get(kind) ?? 0) + ns)
+    # A function that calls itself is on the stack more than once.
+    if self.all[i].seen != sample:
+      self.all[i].seen = sample
+      self.all[i].all += ns
+
+  # The rows that matter, the ones with the most time of their own first
+  fn most(self, total: Int, count: Int) -> [Row]:
+    let sorted = self.all.sort_by((a, b) => a.own > b.own)
+    sorted[0..min(count, sorted.len())].filter(r => r.own * 100 >= total)
+
+# What most of a row's time went to, if that is not its own code
+fn mostly(r: Row) -> Str:
+  for k in r.kinds.keys():
+    if k != "" and r.kinds[k] * 2 > r.own:
+      return k
+  ""
+
+struct Tables:
+  funs: Rows = Rows()
+  lines: Rows = Rows()
+fn tables(p: Profile) -> Tables:
+  var funs = Rows()
+  var lines = Rows()
+  for k in 0..p.samples.len():
+    let x = p.samples[k]
+    var kind = ""
+    var own = true
+    var line = true
+    for n in x.frames:
+      let f = p.frames[n]
+      if f.file == "":
+        # The last one before the program's own code says what it wanted.
+        kind = if own then f.name else kind
+      else:
+        funs.add!(f, 0, k, x.ns, own, kind)
+        # Nobody can change the library, so its time belongs to the line that calls it.
+        if f.line > 0 and not is_library(f):
+          lines.add!(f, f.line, k, x.ns, line, if own then kind else short(p, x))
+          line = false
+        own = false
+    # Work between the tasks belongs to no function of the program.
+    if own and kind != "":
+      funs.add!(Frame(name: kind, file: "", line: 0), 0, k, x.ns, true, "")
+  Tables(funs: funs, lines: lines)
+fn show(p: Profile, fs: cap Fs) -> Str:
+  let t = tables(p)
+  let funs = t.funs
+  let lines = t.lines
+  var out = "{seconds(p.busy)} of work in {seconds(p.wall)}\n"
+  out += "\n     own           all        function\n"
+  for r in funs.most(p.busy, 15):
+    out += row(r, p.busy) + (if r.file == "" then r.name else left(r.name, 32) + " " + path.name(r.file)) + "\n"
+  out += "\n     own           all        line\n"
+  for r in lines.most(p.busy, 15):
+    let what = mostly(r)
+    out += row(r, p.busy) + left("{path.name(r.file)}:{r.line}", 24) + " " + source(r) + (if what == "" then "" else "  # mostly " + what) + "\n"
+  if p.lost > 0:
+    out += "\n{seconds(p.lost)} had too many different stacks to be noted\n"
+  out
+fn row(r: Row, total: Int) -> Str:
+  "{right(seconds(r.own), 8)} {right(percent(r.own, total), 4)} {right(seconds(r.all), 8)} {right(percent(r.all, total), 4)}  "
+fn is_library(f: Frame) -> Bool:
+  f.file.contains("/water/std/")
+# The function of the library that a line of the program called
+fn short(p: Profile, x: Sample) -> Str:
+  var last = ""
+  for n in x.frames:
+    let f = p.frames[n]
+    if f.file != "":
+      return last if not is_library(f)
+      last = "`{f.name}`"
+  last
+fn source(r: Row, fs: cap Fs) -> Str:
+  let ls = (fs.read(r.file) ?? "").lines()
+  let s = (ls.get(r.line - 1) ?? "").trim()
+  if s.len() > 60 then s[0..60] + "..." else s
+
+# ------------------------------------------------------------- the file
+
+# The format of `pprof`, which many viewers read: https://github.com/google/pprof/blob/main/proto/profile.proto
+struct Proto:
+  b: [U8] = []
+  fn number(self: inout Self, n: Int):
+    var x = n
+    while x > 127:
+      self.b.push!(U8(x & 127 | 128))
+      x = x >> 7
+    self.b.push!(U8(x))
+  fn int(self: inout Self, field: Int, n: Int):
+    self.number!(field << 3)
+    self.number!(n)
+  fn text(self: inout Self, field: Int, s: Str):
+    self.number!(field << 3 | 2)
+    self.number!(s.len())
+    for i in 0..s.len():
+      self.b.push!(s[i])
+  fn part(self: inout Self, field: Int, x: Proto):
+    self.number!(field << 3 | 2)
+    self.number!(x.b.len())
+    for c in x.b:
+      self.b.push!(c)
+struct Names:
+  all: [Str] = [""]
+  known: Map<Str, Int> = Map()
+  fn id(self: inout Self, s: Str) -> Int:
+    return 0 if s == ""
+    if not self.known.has(s):
+      self.known.set!(s, self.all.len())
+      self.all.push!(s)
+    self.known[s]
+fn pair(a: Int, b: Int) -> Proto:
+  var x = Proto()
+  x.int!(1, a)
+  x.int!(2, b)
+  x
+fn pprof(p: Profile) -> Str:
+  var names = Names()
+  let cpu = names.id!("cpu")
+  let nanos = names.id!("nanoseconds")
+  var out = Proto()
+  out.part!(1, pair(cpu, nanos))
+  for x in p.samples:
+    var s = Proto()
+    for f in x.frames:
+      s.int!(1, f + 1)
+    s.int!(2, x.ns)
+    out.part!(2, s)
+  for i in 0..p.frames.len():
+    let f = p.frames[i]
+    var place = Proto()
+    place.int!(1, i + 1)
+    place.part!(4, pair(i + 1, f.line))
+    out.part!(4, place)
+    var fun = pair(i + 1, names.id!(f.name))
+    fun.int!(4, names.id!(f.file))
+    out.part!(5, fun)
+  out.int!(10, p.wall)
+  out.part!(11, pair(cpu, nanos))
+  out.int!(12, 1000000)
+  for n in names.all:
+    out.text!(6, n)
+  out.b.text()
+
+# For an editor: all lines with their nanoseconds, and what most of the time went to
+fn as_json(p: Profile) -> Str:
+  var out = []
+  for r in tables(p).lines.all:
+    out.push!(json.Json(value: [
+      json.Member(key: "file", value: json.Json(value: r.file)),
+      json.Member(key: "line", value: json.Json(value: r.line)),
+      json.Member(key: "own", value: json.Json(value: r.own)),
+      json.Member(key: "all", value: json.Json(value: r.all)),
+      json.Member(key: "mostly", value: json.Json(value: mostly(r))),
+    ]))
+  json.Json(value: [
+    json.Member(key: "busy", value: json.Json(value: p.busy)),
+    json.Member(key: "wall", value: json.Json(value: p.wall)),
+    json.Member(key: "lines", value: json.Json(value: out)),
+  ]).write()
+
+fn report(samples: Str, to: Str, io: cap Stdio, sys: cap driver.System) -> () | IoError:
+  let p = read(samples)?
+  if p.samples.is_empty():
+    io.eprint("\nthe program ended before there was anything to note")
+    return ()
+  driver.write(to, pprof(p))?
+  io.eprint("\n" + show(p, sys.fs) + "\n{to} has all of it, for `go tool pprof` or https://speedscope.app")
+  ()

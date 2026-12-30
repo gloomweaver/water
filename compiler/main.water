@@ -3,6 +3,7 @@ import std.path
 import driver
 import manifest
 import lsp
+import profile
 import fmt
 import gen
 import parser
@@ -11,7 +12,7 @@ import reader
 # The only place with the version. CHANGELOG.md says what it means.
 const VERSION = "0.4.0"
 
-const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-sandbox runs macros, `comptime` code and the C compiler for `c_libs` without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
+const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  profile file.samples        say where a program from `build --profile` spent its time\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --profile, with build or run, notes where the time goes, by function and line. It needs clang, and on Linux llvm-symbolizer.\n  --no-sandbox runs macros, `comptime` code and the C compiler for `c_libs` without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one piece of `comptime` code may run (10)."
 
 # The programs that it starts for `water run` may need the network. They are held to what this one has.
 fn main(io: cap Stdio, sys: cap driver.System, net: cap Net) -> Int:
@@ -42,6 +43,14 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   if command == "fetch":
     return bad(USAGE) if all.len() > 2 or all.len() == 2 and all[1] != "--no-sandbox"
     return driver.fetch(all.len() == 2)
+  if command == "profile":
+    if all.len() == 3 and all[1] == "--json":
+      io.print(profile.as_json(profile.read(all[2])?))
+      return 0
+    return bad(USAGE) if all.len() != 2 or all[1].starts_with("-")
+    let to = path.stem(all[1]) + ".pprof"
+    profile.report(all[1], to)?
+    return 0
   if command == "lldb":
     io.print(driver.lldb_script()?)
     return 0
@@ -54,11 +63,14 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     a = all.filter(x => x != "--release")
     release = a.len() < all.len()
   var debug = false
+  var profiled = false
   var tests = false
   if command == "build":
     debug = a.contains("--debug")
     tests = a.contains("--test")
-    a = a.filter(x => x != "--debug" and x != "--test")
+    profiled = a.contains("--profile")
+    a = a.filter(x => x != "--debug" and x != "--test" and x != "--profile")
+    return bad("--debug and --profile exclude each other") if debug and profiled
     return bad("--debug and --release exclude each other") if debug and release
   let entry = match command:
     "test" -> gen.TESTS
@@ -89,6 +101,8 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
       limit = a[i][16..a[i].len()].parse_int().value_or(0)
       if limit < 1 or limit > 0xffffffff:
         return bad("--macro-timeout needs a whole number of seconds, such as --macro-timeout=30")
+    else if a[i] == "--profile" and command == "run":
+      profiled = true
     else if a[i].starts_with("--backend="):
       backend = driver.backend(a[i][10..a[i].len()])
       if backend < 0:
@@ -121,7 +135,13 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     let q = driver.Question(sym: "$" + given[1], file: given[2], at: at, kind: given[5], build: given[6], text: given[7])
     io.print(driver.answer_in(file, q, entry, flags, limit * 1000000000).write())
     return 0
-  let program = driver.compile(file, entry, release, debug, flags, limit * 1000000000)?
+  if profiled:
+    return bad("--profile needs clang") if not driver.installed("clang")
+    # Better now than after the program has run
+    return bad(profile.MISSING) if command == "run" and not profile.finds_places().has_value()
+    backend = driver.LLVM
+  let info = if debug then driver.DEBUG else if profiled then driver.PROFILE else driver.NO_INFO
+  let program = driver.compile(file, entry, release, info, flags, limit * 1000000000)?
   let code = program.code
   match command:
     "check" -> 0
@@ -135,13 +155,30 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
       else if not rest.is_empty():
         return bad(USAGE)
       return bad("the output would overwrite the source; use -o") if out == file
-      driver.build(code, out, driver.link_flags(program.from)?, backend, debug, false)?
+      driver.build(code, out, driver.link_flags(program.from)?, backend, info, false)?
       0
+    _ if profiled -> profile_run(code, driver.link_flags(program.from)?, rest, path.stem(file) + ".pprof")?
     _ -> start(code, driver.link_flags(program.from)?, backend, rest)?
+# Runs a program, and says where its time went.
+fn profile_run(code: Str, flags: [Str], args: [Str], to: Str, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  let exe = path.join(driver.cache()?, "run-" + driver.unique())
+  let samples = exe + ".samples"
+  driver.build(code, exe, flags, driver.LLVM, driver.PROFILE, false)?
+  var words = ["env", "WATER_PROFILE=" + samples, exe]
+  for w in args:
+    words.push!(w)
+  let status = sys.proc.run(words)
+  let made = profile.report(samples, to)
+  for f in [samples, exe]:
+    driver.remove(f)?
+  made?
+  let n = status else(e):
+    return bad(e.msg)
+  n
 # Runs a program that is only needed once.
 fn start(code: Str, flags: [Str], backend: Int, args: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())
-  driver.build(code, exe, flags, backend, false, false)?
+  driver.build(code, exe, flags, backend, driver.NO_INFO, false)?
   var words = [exe]
   for w in args:
     words.push!(w)
@@ -155,7 +192,7 @@ fn test_all(all: [Str], flags: [Str], limit: Int, backend: Int, io: cap Stdio, s
   var bad: [Str] = []
   for f in all:
     io.print("== {f}")
-    match driver.compile(f, gen.TESTS, false, false, flags, limit):
+    match driver.compile(f, gen.TESTS, false, driver.NO_INFO, flags, limit):
       c: driver.Compiled:
         match driver.link_flags(c.from):
           links: [Str]:
