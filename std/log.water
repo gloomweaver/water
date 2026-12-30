@@ -1,0 +1,349 @@
+# SPDX-License-Identifier: MIT-0
+
+# A log with levels and named values. It is a capability, so a function that logs says so, and nothing else can.
+#
+#   fn pay(order: Int, log: cap log.Log):
+#     info(log, "order paid", order: order, total: 12.5)
+#
+#   fn main(io: cap Stdio.stderr(), clock: cap Clock):
+#     with log: log.Log = log.text(log.INFO)
+#     pay(17)
+#
+#   2026-12-30T14:43:10.123Z INFO  order paid order=17 total=12.5
+#
+# - `debug`, `info`, `warn` and `error` are macros: the message and the values are only computed if somebody wants the entry.
+# - A value is a `Str`, an `Int`, an `F64`, a `Bool` or `None`. Anything else goes in as a text that you choose, `err: "{e}"`, so that no
+#   struct gets into the log with more than you meant to write.
+# - `context(log, request: id)` is a log that adds these values to each entry.
+# - A parameter that is called `log` hides the module in its function. Give one of them another name where you need both.
+
+import std.io
+
+const DEBUG = 1
+const INFO = 2
+const WARN = 3
+const ERROR = 4
+
+type Value = None | Str | Int | F64 | Bool
+
+struct Field:
+  name: Str
+  value: Value
+
+struct Entry:
+  level: Int
+  msg: Str
+  fields: [Field] = []
+
+  # The value with this name, or None if there is none.
+  fn get(self, name: Str) -> Value:
+    for f in self.fields:
+      return f.value if f.name == name
+    None
+  # The entry as `text` writes it, without the time: `INFO order paid order=17`
+  fn line(self) -> Str:
+    var out = level_name(self.level) + " "
+    put_text(&out, self)
+    out
+
+# What takes the entries. A handler can be called from several tasks at once.
+cap Log:
+  # Whether entries of this level go anywhere. The macros ask before they compute anything.
+  fn wants(level: Int) -> Bool
+  fn write(e: Entry)
+
+# ---------------------------------------------------------- writing entries
+
+# `debug(log, "text", name: value, ...)`, and the same for the other levels
+macro debug(log, msg, ..rest):
+  entry(log, 1, msg, rest)
+macro info(log, msg, ..rest):
+  entry(log, 2, msg, rest)
+macro warn(log, msg, ..rest):
+  entry(log, 3, msg, rest)
+macro error(log, msg, ..rest):
+  entry(log, 4, msg, rest)
+
+# A log that adds these values to each entry. If an entry has a value with the same name, that one counts.
+macro context(log, ..rest):
+  is_log(log)
+  let all = fields(rest)
+  quote:
+    with_fields([$..all], $log)
+
+fn entry(log: Ast, level: Int, msg: Ast, rest: [Ast]) -> Ast:
+  is_log(log)
+  let all = fields(rest)
+  quote:
+    if $log.wants($level):
+      $log.write(Entry(level: $level, msg: $msg, fields: [$..all]))
+
+# The template uses it twice, so it has to be a name such as `log` or `svc.log`.
+fn is_log(log: Ast):
+  for i in 0..max(1, log.len()):
+    let part = if log.len() == 0 then log else log.at(i)
+    if part.kind() != "ident" and not (part.kind() == "operator" and part.text() == "."):
+      Ast.error(log, "the log comes first, as a name: `info(log, \"text\", name: value)`")
+
+fn fields(rest: [Ast]) -> [Ast]:
+  var out = []
+  var seen = []
+  for r in rest:
+    if r.len() < 3 or r.at(0).kind() != "ident" or r.at(1).text() != ":":
+      Ast.error(r, "write `name: value`")
+    let name = r.at(0).text()
+    if ["time", "level", "msg"].contains(name):
+      Ast.error(r.at(0), "each entry has its own `{name}`")
+    if seen.contains(name):
+      Ast.error(r.at(0), "`{name}` is there twice")
+    seen.push!(name)
+    var value = []
+    for i in 2..r.len():
+      value.push!(r.at(i))
+    let v = Ast.group(value)
+    out.push!(quote:
+      Field(name: $name, value: $v)
+    )
+  out
+
+struct Context:
+  private fields: [Field]
+  private to: cap Log
+
+fn with_fields(fields: [Field], to: cap Log) -> Context:
+  Context(fields: fields, to: to)
+
+impl Log for Context:
+  fn wants(self, level: Int) -> Bool:
+    self.to.wants(level)
+  fn write(self, e: Entry):
+    var all = self.fields.filter(f => not e.fields.any(g => g.name == f.name))
+    for f in e.fields:
+      all.push!(f)
+    self.to.write(Entry(level: e.level, msg: e.msg, fields: all))
+
+# ---------------------------------------------------------- where they go
+
+# Lines for people, on the standard error output. On a terminal the levels have colors.
+fn text(min: Int, io: cap Stdio.stderr(), clock: cap Clock) -> Writer:
+  Writer(min: min, json: false, color: io.stream(2).is_terminal, lines: AtomicInt.new(0), to: Stderr(io: io), clock: clock)
+# A JSON object in each line, on the standard error output
+fn json(min: Int, io: cap Stdio.stderr(), clock: cap Clock) -> Writer:
+  Writer(min: min, json: true, color: false, lines: AtomicInt.new(0), to: Stderr(io: io), clock: clock)
+# The same for an open file, usually from `fs.append(path)`. It stays open.
+fn text_file(min: Int, file: File, fs: cap Fs, clock: cap Clock) -> Writer:
+  Writer(min: min, json: false, color: false, lines: AtomicInt.new(0), to: io.FileSink(file: file, fs: fs), clock: clock)
+fn json_file(min: Int, file: File, fs: cap Fs, clock: cap Clock) -> Writer:
+  Writer(min: min, json: true, color: false, lines: AtomicInt.new(0), to: io.FileSink(file: file, fs: fs), clock: clock)
+
+struct Stderr:
+  io: cap Stdio.stderr()
+
+# Writes each entry at once and in one piece, so lines of several tasks do not mix. Nothing waits in memory that a crash could lose.
+#
+# A log that cannot be written does not stop the program. For a file, `lost` counts the entries, and the next one that can be written
+# comes after a line that says how many are missing.
+struct Writer:
+  private min: Int
+  private json: Bool
+  private color: Bool
+  private lines: AtomicInt
+  private to: Stderr | io.FileSink
+  private clock: cap Clock
+
+  # How many entries could not be written since the last one that could
+  fn lost(self) -> Int:
+    self.lines.load()
+  fn line(self, e: Entry) -> Str:
+    var out = ""
+    let time = stamp(self.clock.now())
+    if self.json:
+      out += "\x7b\"time\":\"" + time + "\",\"level\":\"" + level_name(e.level) + "\",\"msg\":"
+      put_quoted(&out, e.msg, true)
+      for f in e.fields:
+        out += ","
+        put_quoted(&out, f.name, true)
+        out += ":"
+        put_json(&out, f.value)
+      out += "\x7d"
+    else:
+      let name = level_name(e.level)
+      let padded = if name.len() < 5 then name + " " else name
+      out += time + " " + (if self.color then paint(e.level) + padded + "\x1b[0m" else padded) + " "
+      put_text(&out, e)
+    out
+
+impl Log for Writer:
+  fn wants(self, level: Int) -> Bool:
+    level >= self.min
+  fn write(self, e: Entry):
+    return if e.level < self.min
+    let line = self.line(e)
+    match self.to:
+      s: Stderr -> s.io.eprint(line)
+      f: io.FileSink:
+        let lost = self.lines.swap(0)
+        var all = line + "\n"
+        if lost > 0:
+          # The last write may have stopped in the middle of a line.
+          all = "\n" + self.line(Entry(level: WARN, msg: "log entries are missing", fields: [Field(name: "lost", value: lost)])) + "\n" + all
+        if f.write(all) is IoError:
+          let _ = self.lines.add(lost + 1)
+
+# Passes on only entries of this level or above, for example to quiet a library.
+struct AtLeast:
+  private min: Int
+  private to: cap Log
+
+fn at_least(min: Int, to: cap Log) -> AtLeast:
+  AtLeast(min: min, to: to)
+
+impl Log for AtLeast:
+  fn wants(self, level: Int) -> Bool:
+    level >= self.min and self.to.wants(level)
+  fn write(self, e: Entry):
+    if e.level >= self.min:
+      self.to.write(e)
+
+# ---------------------------------------------------------- the lines
+
+fn level_name(level: Int) -> Str:
+  match level:
+    DEBUG -> "DEBUG"
+    INFO -> "INFO"
+    WARN -> "WARN"
+    ERROR -> "ERROR"
+    _ -> str(level)
+fn paint(level: Int) -> Str:
+  match level:
+    INFO -> "\x1b[32m"
+    WARN -> "\x1b[33m"
+    ERROR -> "\x1b[31m"
+    _ -> "\x1b[2m"
+
+# Nanoseconds since 1970 as `2026-12-30T14:43:10.123Z`
+fn stamp(ns: Int) -> Str:
+  let ms = max(ns, 0) / 1_000_000
+  let seconds = ms / 1000
+  # Years that begin in March, so that the day that is sometimes missing is the last one
+  let days = seconds / 86400 + 719468
+  let era = days / 146097
+  let d = days % 146097
+  let y = (d - d / 1460 + d / 36524 - d / 146096) / 365
+  let day = d - (365 * y + y / 4 - y / 100)
+  let m = (5 * day + 2) / 153
+  let month = if m < 10 then m + 3 else m - 9
+  let year = era * 400 + y + (if month < 3 then 1 else 0)
+  let s = seconds % 86400
+  "{digits(year, 4)}-{digits(month, 2)}-{digits(day - (153 * m + 2) / 5 + 1, 2)}T{digits(s / 3600, 2)}:{digits(s / 60 % 60, 2)}:{digits(s % 60, 2)}.{digits(ms % 1000, 3)}Z"
+fn digits(n: Int, width: Int) -> Str:
+  let s = str(n)
+  "0".repeat(max(0, width - s.len())) + s
+
+fn put_text(out: inout Str, e: Entry):
+  if e.msg.contains("=") or first_strange(e.msg, 0) < e.msg.len():
+    put_quoted(&out, e.msg, false)
+  else:
+    out += e.msg
+  for f in e.fields:
+    out += " "
+    put_word(&out, f.name)
+    out += "="
+    match f.value:
+      s: Str -> put_word(&out, s)
+      None:
+        out += "none"
+      n: Int:
+        out += str(n)
+      x: F64:
+        out += str(x)
+      b: Bool:
+        out += str(b)
+# In quotes if it would not be clear otherwise where it begins and ends
+fn put_word(out: inout Str, s: Str):
+  if s == "" or s.contains(" ") or s.contains("=") or first_strange(s, 0) < s.len():
+    put_quoted(&out, s, false)
+  else:
+    out += s
+fn put_json(out: inout Str, v: Value):
+  match v:
+    s: Str -> put_quoted(&out, s, true)
+    None:
+      out += "null"
+    n: Int:
+      out += str(n)
+    x: F64:
+      # JSON has no infinity and no NaN.
+      let s = str(x)
+      out += if x - x == 0.0 then s else "\"" + s + "\""
+    b: Bool:
+      out += str(b)
+
+# Values come from anywhere, so nothing in them may end a line, move the cursor of a terminal or turn the direction of the text. These
+# characters are written as `\n` or `\u001b`, and bytes that are not UTF-8 as `\xff`, or as U+FFFD in JSON, which has no bytes.
+fn put_quoted(out: inout Str, s: Str, json: Bool):
+  out += "\""
+  var from = 0
+  while true:
+    let i = first_strange(s, from)
+    out += s[from..i]
+    break if i == s.len()
+    let n = char_len(s, i)
+    let c = s[i]
+    if n == 0:
+      out += if json then "\\ufffd" else "\\x" + hex(Int(c), 2)
+    else if c == 34 or c == 92:
+      out += "\\" + s[i..i + 1]
+    else if c == 10:
+      out += "\\n"
+    else if c == 13:
+      out += "\\r"
+    else if c == 9:
+      out += "\\t"
+    else:
+      out += "\\u" + hex(code(s, i, n), 4)
+    from = i + max(n, 1)
+  out += "\""
+fn hex(n: Int, width: Int) -> Str:
+  var out = ""
+  for i in 0..width:
+    let d = n >> (width - 1 - i) * 4 & 15
+    out += "0123456789abcdef"[d..d + 1]
+  out
+
+# The first place from `from` on with a character that cannot stand in a line as it is, or the end.
+fn first_strange(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len():
+    let c = s[i]
+    if c < 128:
+      return i if c < 32 or c == 127 or c == 34 or c == 92
+      i += 1
+    else:
+      let n = char_len(s, i)
+      return i if n == 0 or n < 4 and hides(code(s, i, n))
+      i += n
+  i
+# Control characters, line ends, and characters that are not seen or change the direction of the text around them
+fn hides(c: Int) -> Bool:
+  c < 0xA0 or c == 0x61C or c >= 0x200B and c <= 0x200F or c >= 0x2028 and c <= 0x202E or c >= 0x2060 and c <= 0x206F or c == 0xFEFF
+
+# The number of bytes of the character at `i`, or 0 if it is not UTF-8.
+fn char_len(s: Str, i: Int) -> Int:
+  let c = s[i]
+  let n = if c < 128 then 1 else if c < 0xC2 then 0 else if c < 0xE0 then 2 else if c < 0xF0 then 3 else if c < 0xF5 then 4 else 0
+  return 0 if i + n > s.len()
+  for k in 1..n:
+    return 0 if s[i + k] < 128 or s[i + k] >= 192
+  # Longer than needed, half of a surrogate pair, or above the last character
+  if n > 2:
+    let d = s[i + 1]
+    return 0 if c == 0xE0 and d < 0xA0 or c == 0xED and d >= 0xA0 or c == 0xF0 and d < 0x90 or c == 0xF4 and d >= 0x90
+  n
+# The number of a character with up to 3 bytes
+fn code(s: Str, i: Int, n: Int) -> Int:
+  let a = Int(s[i])
+  return a if n == 1
+  let b = Int(s[i + 1]) & 63
+  return (a & 31) * 64 + b if n == 2
+  (a & 15) * 4096 + b * 64 + (Int(s[i + 2]) & 63)

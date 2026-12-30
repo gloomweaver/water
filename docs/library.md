@@ -110,6 +110,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.io` | `Reader`, for lines and parts, and `Writer`, which collects small writes. `flush!` it at the end |
 | `std.json` | `parse(text)` gives a tree, `write()` and `pretty()` turn it back into text. `Reader` copies nothing, `Stream` reads from a file or connection |
 | `std.http` | an HTTP/1.1 client, also for `https:`, and a server without TLS. `get`, `post`, `send` and `serve` |
+| `std.log` | a log with levels and named values, for people or as JSON, see [below](#logging) |
 | `std.http` | an HTTP/1.1 client and server, without TLS. `get`, `post`, `send` and `serve` |
 | `std.html` | `html!:` makes a page and checks it while the program is compiled, see [below](#pages-stdhtml) |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
@@ -117,7 +118,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
 | `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords |
 | `std.mem` | `Pool<T>`, for values that refer to each other by keys |
-| `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv` and `FakeStdio`, for tests |
+| `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv`, `FakeStdio` and `FakeLog`, for tests |
 
 ```water
 import std.json
@@ -220,3 +221,56 @@ What a `{...}` takes depends on where it stands:
   undoes. Never call it with text from outside.
 * `{{` and `}}` stand for braces, also in styles and scripts.
 * An address may lead to any server. Check it yourself before it goes into the `src` of a `<script>`.
+## Logging
+
+`std.log` writes entries with a level, a message and values that have names. The log is a capability: a function that logs has `cap log.Log` in
+its signature, and a library that does not ask for it cannot log.
+
+```water
+import std.log
+import std.test
+
+fn pay(order: Int, total: F64, log: cap log.Log):
+  debug(log, "asking the bank", order: order)
+  info(log, "order paid", order: order, total: total)
+
+fn handle(id: Str, log: cap log.Log):
+  with log: log.Log = context(log, request: id)
+  pay(17, 12.5)
+
+fn main(io: cap Stdio.stderr(), clock: cap Clock):
+  with log: log.Log = log.text(log.INFO)
+  handle("8f3a")
+
+test "a payment is in the log":
+  let kept = test.FakeLog.new()
+  pay(17, 12.5, kept)
+  assert kept.lines() == ["DEBUG asking the bank order=17", "INFO order paid order=17 total=12.5"]
+```
+
+```
+2026-12-30T14:43:10.123Z INFO  order paid request=8f3a order=17 total=12.5
+```
+
+* **Levels:** `debug`, `info`, `warn` and `error` are macros, and the log comes first. If the log does not want the level, neither the message nor the
+  values are computed. They hide functions of your own with the same names.
+* **Values** are a `Str`, `Int`, `F64`, `Bool` or `None`. Anything else is a compile error. Write `err: "{e}"` for an error, so that no struct gets into
+  the log with more than you meant to write. `time`, `level` and `msg` are taken.
+* **`context(log, name: value)`** is a log that adds these values to each entry, also in the functions that get it. If an entry has a value with the same
+  name, that one counts.
+
+| Function | Result |
+| --- | --- |
+| `text(min)` | a log for entries of the level `min` or above, on the standard error output. A terminal gets colors |
+| `json(min)` | the same with a JSON object in each line: `{"time":"...","level":"INFO","msg":"order paid","order":17}` |
+| `text_file(min, file)`, `json_file(min, file)` | the same for an open file, such as one from `fs.append(path)` |
+| `at_least(min, log)` | passes on only entries of this level or above, for example to quiet a library |
+
+* **Tasks:** Each entry is written at once and in one piece, so lines do not mix, and nothing waits in memory that a crash could lose. A slow disk or
+  terminal holds up the task that logs.
+* **What a value cannot do:** Line ends, control characters, bytes that are not UTF-8, and characters that hide or change the direction of text are written as
+  `\n`, `\u001b` and the like. In `text`, a value with spaces, quotes or `=` stands in quotes. So a value cannot look like another line or another value.
+* **A log that cannot be written** does not stop the program. For a file, `lost()` counts the entries, and once there is room again a line says how many
+  are missing. On the standard error output they are lost without a sign, and a closed pipe ends the program, as it does for `io.eprint`.
+* **A log of your own** is a handler for `log.Log` with `wants(level)` and `write(entry)`.
+* A parameter with the name `log` hides the module in its function, so `log.INFO` does not work there. The macros do.

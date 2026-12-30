@@ -23,6 +23,7 @@ fixes things.
 * `std.http` sends `User-Agent: water`, unless the request has a header of that name.
 * `std.html`: `html!:` writes pages. Tags are checked while the program is compiled, values are escaped for the place where they stand, and what cannot be made
   safe there does not compile. `html.raw` is the way around that. See [docs/library.md](docs/library.md#pages-stdhtml).
+* `std.log`: a log with levels and named values, for people or as JSON. It is a capability, and `test.FakeLog` keeps the entries for a test.
 
 ## 0.4.0
 

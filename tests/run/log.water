@@ -1,0 +1,129 @@
+# std.log: levels, values, what a line looks like, and a log that cannot be written
+import std.json
+import std.log
+import std.test
+
+cap Service = log.Log + Clock
+
+const NOON = 1_798_632_000_123_456_789
+
+fn pay(order: Int, log: cap log.Log):
+  debug(log, "asking the bank", order: order)
+  info(log, "order {order} paid", order: order, total: 12.5, card: None, ok: true)
+fn handle(id: Str, svc: cap Service):
+  with log: log.Log = context(svc.log, request: id, order: 0)
+  pay(17)
+  if true:
+    with log: log.Log = context(log, request: "inner", at: svc.clock.now() / 1_000_000_000)
+    warn(log, "inside")
+  error(log, "outside", err: "{FsError.Denied(msg: "no", path: "/x")}")
+
+# Shows when it is called
+fn loud(n: Int, io: cap Stdio) -> Int:
+  io.print("computed {n}")
+  n
+fn levels(io: cap Stdio, clock: cap Clock):
+  let fs = test.MemFs.new()
+  let f = fs.create("a.log").expect("a file")
+  let out = log.text_file(log.WARN, f, fs, clock)
+  with l: log.Log = out
+  info(l, "{loud(1)}", n: loud(2))
+  warn(l, "{loud(3)}", n: loud(4))
+  # Without the macros, too
+  l.write(log.Entry(level: log.DEBUG, msg: "no"))
+  l.write(log.Entry(level: 9, msg: "yes", fields: [log.Field(name: "a b=", value: "")]))
+  with errors: log.Log = log.at_least(log.ERROR, l)
+  warn(errors, "no")
+  error(errors, "yes")
+  io.print(fs.text("a.log") ?? "no file")
+
+# The same entries in both forms
+fn forms(io: cap Stdio, clock: cap Clock):
+  let fs = test.MemFs.new()
+  let a = fs.create("text").expect("a file")
+  let b = fs.create("json").expect("a file")
+  for l in 0..2:
+    if l == 0:
+      with log: log.Log = log.text_file(log.DEBUG, a, fs, clock)
+      entries()
+    else:
+      with log: log.Log = log.json_file(log.DEBUG, b, fs, clock)
+      entries()
+  io.print(fs.text("text") ?? "no file")
+  let all = fs.text("json") ?? "no file"
+  io.print(all)
+  for line in all.trim().split("\n"):
+    match json.parse(line):
+      json.Json -> ()
+      e: json.JsonErr -> io.print("not JSON: {e} {line}")
+fn entries(log: cap log.Log, clock: cap Clock):
+  handle("8f3a")
+  let broken = "жук"[1..4]
+  info(log, "two\nlines", a: "x\r\n2026 ERROR forged", b: "\x1b[2J", c: "\u{9b}2J", d: "\u{202e}abc", e: "\u{2028}")
+  info(log, "level=ERROR", quote: "a\"b\\c", empty: "", bytes: broken, words: "жук 日本 🌊", tab: "\t", zero: "\0")
+  info(log, "numbers", big: -9223372036854775807, x: 1.0 / 0.0, y: 0.5)
+
+# A disk that is full after some bytes
+fn full(io: cap Stdio, clock: cap Clock):
+  let kept = test.MemFs.new()
+  let left = AtomicInt.new(100)
+  let f = kept.create("a.log").expect("a file")
+  with fs: Fs:
+    fn write_part(f: File, data: Str) -> () | FsError:
+      let n = left.load()
+      if data.len() > n:
+        left.store(0)
+        kept.write_part(f, data[0..n])?
+        return FsError.Other(msg: "no space", path: f.path)
+      left.store(n - data.len())
+      kept.write_part(f, data)
+  let out = log.text_file(log.INFO, f, fs, clock)
+  with l: log.Log = out
+  for i in 0..5:
+    info(l, "entry", i: i)
+  io.print("lost {out.lost()}")
+  left.store(1000)
+  info(l, "again")
+  info(l, "and again")
+  io.print("lost {out.lost()}")
+  io.print(kept.text("a.log") ?? "no file")
+
+fn tasks(io: cap Stdio, clock: cap Clock):
+  let fs = test.MemFs.new()
+  let f = fs.create("a.log").expect("a file")
+  let kept = test.FakeLog.new()
+  if true:
+    with l: log.Log = log.json_file(log.INFO, f, fs, clock)
+    with k: log.Log = kept
+    with scope: Scope = Scope.default()
+    for t in 0..4:
+      scope.spawn(fn():
+        with mine: log.Log = context(l, task: t)
+        for i in 0..50:
+          info(mine, "a\nb", i: i)
+          info(k, "a", i: i)
+      )
+  let lines = (fs.text("a.log") ?? "").trim().split("\n")
+  io.print("{lines.len()} lines, {lines.filter(x => json.parse(x).has_value()).len()} of them whole, {kept.entries().len()} kept")
+
+fn times(io: cap Stdio):
+  # The first moment, both sides of the end of February, 2000 and 2100, and the last day of a year
+  for s in [0, 951_782_399, 951_782_400, 951_868_800, 1_709_164_800, 4_107_542_399, 4_107_542_400, 1_798_761_599]:
+    let clock = test.FakeClock.new(s * 1_000_000_000 + 7_000_000)
+    let fs = test.MemFs.new()
+    let f = fs.create("a.log").expect("a file")
+    with l: log.Log = log.text_file(log.INFO, f, fs, clock)
+    info(l, "x")
+    io.print("{s} {(fs.text("a.log") ?? "").trim()}")
+
+fn main(io: cap Stdio):
+  let clock = test.FakeClock.new(NOON)
+  with c: Clock = clock
+  levels()
+  forms()
+  full()
+  tasks()
+  times()
+  let kept = test.FakeLog.new()
+  pay(3, kept)
+  io.print("{kept.lines()} {kept.entries()[1].get("total") == 12.5} {kept.entries()[1].get("nothing") is None}")

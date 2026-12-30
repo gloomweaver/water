@@ -188,6 +188,7 @@ The last test takes no time, because the clock only moves when somebody sleeps o
 | `MemFs` | `new()` | `put(path, data)`, `text(path)`, and `deny(path)`, after which everything with this path is `Denied` |
 | `FakeNet` | `new()` | `on("example.com:80", reply)` answers, `visit(port, data)` connects to a server, `sent(address)` is what the program wrote |
 | `FakeStdio` | `new(input)` | `out()` and `err()`, all that was printed |
+| `FakeLog` | `new()` | `entries()`, and `lines()`, a text for each: `"INFO order paid order=17"`. For [`std.log`](library.md#logging) |
 | `FakeClock` | `new(ns)` | `advance(ns)` |
 | `FakeEnv` | `new(args)` | `set(name, value)` |
 | `FakeRand` | `new(seed)` | gives the same numbers for the same seed |
