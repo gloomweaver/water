@@ -1,0 +1,77 @@
+import std.net
+
+# Sends back what it reads, until the other side finishes.
+fn echo(c: Conn, net: cap Net) -> () | IoError:
+  while true:
+    let s = net.read(c, 5)?
+    if s.is_empty():
+      break
+    net.write(c, s)?
+  ()
+
+fn talk(port: Int, text: Str, net: cap Net) -> Str | IoError:
+  let c = net.connect("localhost", port, 5_000_000_000)?
+  net.write(c, text)?
+  var got = ""
+  while got.len() < text.len():
+    got += net.read(c, 100)?
+  net.close(c)
+  got
+
+fn run(l: Listener, io: cap Io, net: cap Net, clock: cap Clock) -> () | IoError:
+  let done = Chan.new<Str>(4)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    while true:
+      match net.accept(l, 5_000_000_000):
+        c: Conn:
+          scope.spawn(fn():
+            echo(c)
+            net.close(c)
+          )
+        _:
+          break
+    io.print("stopped")
+  )
+  for i in 0..4:
+    scope.spawn(fn():
+      done.send(str(talk(l.port, "hello from " + str(i))))
+    )
+  var all: [Str] = []
+  for _ in 0..4:
+    match done.recv():
+      s: Str -> &all.push(s)
+      _ -> ()
+  io.print(str(all.sort()))
+
+  # A limit on reading, and closing while a task reads.
+  let quick = net.connect("127.0.0.1", l.port, 20_000_000)?
+  match net.read(quick, 10):
+    Str -> io.print("?")
+    e: IoError -> io.print(e.msg.replace(str(l.port), "PORT"))
+  net.close(quick)
+  match net.read(quick, 10):
+    Str -> io.print("?")
+    e: IoError -> io.print(e.msg.replace(str(l.port), "PORT"))
+  let slow = net.connect("127.0.0.1", l.port, 0)?
+  scope.spawn(fn():
+    let r = net.read(slow, 10)
+    done.send(str(r == ""))
+  )
+  clock.sleep(20_000_000)
+  net.close(slow)
+  done.recv()
+  net.stop(l)
+
+fn main(io: cap Io, net: cap Net, clock: cap Clock) -> () | IoError:
+  let l = net.listen("127.0.0.1", 0)?
+  run(l)?
+  match net.accept(l, 0):
+    None -> io.print("no more")
+    _ -> io.print("?")
+  match net.connect("127.0.0.1", l.port, 1_000_000_000):
+    Conn -> io.print("?")
+    e: IoError -> io.print(e.msg.replace(str(l.port), "PORT"))
+  match net.listen("127.0.0.1", 70000):
+    Listener -> io.print("?")
+    e: IoError -> io.print(e.msg)

@@ -1,0 +1,154 @@
+import std.http
+
+const SEC: Int = 1_000_000_000
+
+# Sends exactly `text` and gives the whole answer in one line.
+fn raw(port: Int, text: Str, net: cap Net) -> Str | IoError:
+  let c = net.connect("127.0.0.1", port, 5 * SEC)?
+  net.write(c, text)?
+  var got = ""
+  while true:
+    let s = net.read(c, 1000)?
+    if s.is_empty():
+      break
+    got += s
+  net.close(c)
+  got.replace("\r\n", "|").replace("\n", "/")
+
+fn page(req: http.Request) -> http.Response:
+  match req.path():
+    "/echo" -> http.reply(req.method + ":" + str(req.body.len()) + ":" + req.body[0..min(req.body.len(), 20)], "text/plain")
+    "/find" -> http.reply(str([req.query("q")], [req.query("empty")], [req.query("none")]), "text/plain")
+    "/none" -> http.Response(status: 204, body: "dropped")
+    "/evil" -> http.Response(headers: [http.Header(name: "X", value: "a\r\nSet-Cookie: b")])
+    "/häh" -> http.reply("umlaut", "text/plain")
+    _ -> http.Response(status: 404, body: "no " + req.url)
+
+fn min(a: Int, b: Int) -> Int:
+  if a < b:
+    return a
+  b
+
+fn show(r: http.Response | http.HttpErr | IoError) -> Str:
+  match r:
+    r: http.Response -> str(r.status, [r.header("content-type")], [r.body])
+    e: http.HttpErr -> "http: " + e.msg
+    e: IoError -> "io: " + e.msg
+
+fn client(port: Int, io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
+  let at = "http://localhost:" + str(port)
+  io.print(show(http.get(at + "/echo", net)))
+  io.print(show(http.post(at + "/echo", "some text", "text/plain", net)))
+  io.print(show(http.get(at + "/find?q=a+b%26" + http.encode("ü&") + "&empty#part", net)))
+  io.print(show(http.get(at + "/none", net)))
+  io.print(show(http.get(at + "/evil", net)))
+  io.print(show(http.get(at + "/h%C3%A4h", net)))
+  io.print(show(http.get(at + "?x", net)))
+  io.print(show(http.send(http.Request(method: "HEAD", url: at + "/echo"), http.Limits(), net)))
+  let big = "x".repeat(300000)
+  io.print(str(http.post(at + "/echo", big, "text/plain", net)?.body))
+  io.print(show(http.post(at + "/echo", big + big, "text/plain", net)))
+  for url in ["https://a/", "a", "http://", "http://u:p@a/", "http://a:0/", "http://a:99999/", "http://a b/", "http://[::1/"]:
+    io.print(show(http.get(url, net)))
+  let odd = http.Request(url: at, headers: [http.Header(name: "A", value: "b\nc")])
+  io.print(show(http.send(odd, http.Limits(), net)))
+
+fn attacks(port: Int, io: cap Io, net: cap Net) -> () | IoError:
+  let host = " /echo HTTP/1.1\r\nHost: a\r\n"
+  for text in [
+    "GET / HTTP/1.1\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nHost: b\r\n\r\n",
+    "GET / HTTP/2.0\r\nHost: a\r\n\r\n",
+    "GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+    "G\tT / HTTP/1.1\r\nHost: a\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost : a\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\n folded\r\n\r\n",
+    "GET / HTTP/1.1\r\nHost: a\nB: c\r\n\r\n",
+    "POST" + host + "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+    "POST" + host + "Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+    "POST" + host + "Content-Length: +3\r\n\r\nabc",
+    "POST" + host + "Content-Length: 99999999999999999999\r\n\r\n",
+    "POST" + host + "Content-Length: 999999999\r\n\r\n",
+    "POST" + host + "Transfer-Encoding: gzip, chunked\r\n\r\n",
+    "POST" + host + "Transfer-Encoding: chunked\r\n\r\n3;x=y\r\nabc\r\nA\r\n0123456789\r\n0\r\nTrailer: x\r\n\r\n",
+    "POST" + host + "Transfer-Encoding: chunked\r\n\r\n3\r\nabcd\r\n0\r\n\r\n",
+    "POST" + host + "Transfer-Encoding: chunked\r\n\r\n-1\r\n\r\n",
+    "POST" + host + "Transfer-Encoding: chunked\r\n\r\nfffffff\r\n",
+    "POST" + host + "Expect: 100-continue\r\nContent-Length: 2\r\n\r\nok",
+    "GET / HTTP/1.0\r\n\r\n",
+    "HEAD" + host + "\r\n",
+    "GET / HTTP/1.1\r\nHost: a\r\nLong: " + "x".repeat(70000) + "\r\n\r\n",
+  ]:
+    io.print(raw(port, text)?)
+
+# Gives the client a fixed answer.
+fn fixed(answer: Str) -> Str:
+  var left = answer
+  with net: Net:
+    fn connect(host: Str, port: Int, timeout: Int) -> Conn | IoError:
+      Conn(id: 0, peer: host)
+    fn listen(host: Str, port: Int) -> Listener | IoError:
+      IoError(msg: "no")
+    fn accept(l: Listener, timeout: Int) -> Conn | None | IoError:
+      None
+    fn read(c: Conn, max: Int) -> Str | IoError:
+      # One byte at a time, so that every way to split the answer works.
+      if left.is_empty():
+        return ""
+      let s = left[0..1]
+      left = left[1..left.len()]
+      s
+    fn write(c: Conn, data: Str) -> () | IoError:
+      ()
+    fn finish(c: Conn) -> ():
+      ()
+    fn close(c: Conn) -> ():
+      ()
+    fn stop(l: Listener) -> ():
+      ()
+  show(http.get("http://test/", net))
+
+fn serve(l: Listener, net: cap Net) -> () | IoError:
+  with app: http.App:
+    fn handle(req: http.Request) -> http.Response:
+      if req.url == "/stop":
+        net.stop(l)
+      page(req)
+  http.serve(l, http.Limits(body: 500000, tasks: 4, timeout: 5 * SEC), app, net)
+
+fn crowd(port: Int, io: cap Io, net: cap Net):
+  with scope: Scope = Scope.default()
+  for _ in 0..40:
+    scope.spawn(fn():
+      let r = show(http.get("http://127.0.0.1:" + str(port) + "/echo", net))
+      if not r.starts_with("200"):
+        io.print(r)
+    )
+
+fn both(l: Listener, io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
+  let ended = Chan.new<Bool>(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    ended.send(serve(l) == ())
+  )
+  client(l.port)?
+  attacks(l.port)?
+  crowd(l.port)
+  io.print(show(http.get("http://127.0.0.1:" + str(l.port) + "/stop", net)))
+  io.print(str(ended.recv()))
+
+fn main(io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
+  for s in [
+    "HTTP/1.1 200 OK\r\n\r\nuntil the end",
+    "HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nabc",
+    "HTTP/1.1 103 Early\r\nA: b\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n1\r\na\r\n2\r\nbc\r\n0\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nabc",
+    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nabc",
+    "HTTP/1.1 304 Not Modified\r\nContent-Length: 5\r\n\r\n",
+    "HTTP/1.1 2000 OK\r\n\r\n",
+    "SSH-2.0-x\r\n\r\n",
+    "HTTP/1.1 200 OK\r\nA",
+    "",
+  ]:
+    io.print(fixed(s))
+  both(net.listen("127.0.0.1", 0)?)

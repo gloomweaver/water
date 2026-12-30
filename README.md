@@ -51,6 +51,8 @@ bundles and auto-threading, tasks with
   blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
   a text without building or copying anything, but the text must be in memory as a whole.
+- `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
+  or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
   start of `std/cli.water`.
 

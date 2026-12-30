@@ -36,6 +36,34 @@ cap Clock:
   fn now() -> Int
   fn sleep(ns: Int)
 
+# An open connection. `peer` is the address of the other side, such as `127.0.0.1:5123`.
+struct Conn:
+  id: Int
+  peer: Str
+
+struct Listener:
+  id: Int
+  port: Int
+
+# TCP. Nothing here is encrypted. A connection stays open until `close`, also when nothing refers to it any more.
+cap Net:
+  # Tries every address of the host. `timeout` in nanoseconds limits connecting, and later each `read` and `write`. With 0
+  # they wait forever. Looking up the name has no limit.
+  fn connect(host: Str, port: Int, timeout: Int) -> Conn | IoError
+  # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere. With port 0 the system picks one.
+  fn listen(host: Str, port: Int) -> Listener | IoError
+  # Waits for the next connection. `timeout` limits its reads and writes. None after `stop`.
+  fn accept(l: Listener, timeout: Int) -> Conn | None | IoError
+  # Waits for some bytes and returns at most `max` of them. An empty text means that the other side has finished.
+  fn read(c: Conn, max: Int) -> Str | IoError
+  # Sends everything.
+  fn write(c: Conn, data: Str) -> () | IoError
+  # Tells the other side that nothing more will be written. Reading still works.
+  fn finish(c: Conn)
+  # These also wake tasks that wait in `read`, `write` or `accept`.
+  fn close(c: Conn)
+  fn stop(l: Listener)
+
 cap Env:
   fn args() -> [Str]
   fn get(name: Str) -> Str | None
@@ -130,6 +158,50 @@ fn native_Clock_now() -> Int:
 
 fn native_Clock_sleep(ns: Int):
   __clock_sleep<()>(ns)
+
+fn net_conn(id: Int) -> Conn:
+  Conn(id: id, peer: __net_peer<Str>(id))
+
+fn native_Net_connect(host: Str, port: Int, timeout: Int) -> Conn | IoError:
+  let id = __net_connect<Int>(host, port, timeout)
+  if id == 0:
+    return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
+  net_conn(id)
+
+fn native_Net_listen(host: Str, port: Int) -> Listener | IoError:
+  let id = __net_listen<Int>(host, port)
+  if id == 0:
+    return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>())
+  Listener(id: id, port: __net_port<Int>(id))
+
+fn native_Net_accept(l: Listener, timeout: Int) -> Conn | None | IoError:
+  let id = __net_accept<Int>(l.id, timeout)
+  if __failed<Bool>():
+    return IoError(msg: "cannot accept connections: " + __last_error<Str>())
+  if id == 0:
+    return None
+  net_conn(id)
+
+fn native_Net_read(c: Conn, max: Int) -> Str | IoError:
+  let text = __net_read<Str>(c.id, max)
+  if __failed<Bool>():
+    return IoError(msg: c.peer + ": " + __last_error<Str>())
+  text
+
+fn native_Net_write(c: Conn, data: Str) -> () | IoError:
+  __net_write<()>(c.id, data)
+  if __failed<Bool>():
+    return IoError(msg: c.peer + ": " + __last_error<Str>())
+  ()
+
+fn native_Net_finish(c: Conn):
+  __net_finish<()>(c.id)
+
+fn native_Net_close(c: Conn):
+  __net_close<()>(c.id)
+
+fn native_Net_stop(l: Listener):
+  __net_close<()>(l.id)
 
 fn native_Env_args() -> [Str]:
   var out: [Str] = []
@@ -296,6 +368,10 @@ fn list_join(xs: [Str], sep: Str) -> Str:
       out += sep
     out += xs[i]
   out
+
+# The bytes as a text, as they are.
+fn list_text(xs: [U8]) -> Str:
+  __bytes_text<Str>(xs)
 
 # Merge sort. Keeps the order of equal items.
 fn list_sort<T>(xs: [T]) -> [T]:

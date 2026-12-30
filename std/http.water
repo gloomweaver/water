@@ -1,0 +1,575 @@
+# HTTP/1.1 over `cap Net`. There is no TLS, so `https:` addresses are an error. Use this inside a trusted network, or behind
+# a server that handles TLS and slow clients.
+#
+# A client:
+#
+#   let res = http.get("http://example.com/", net)?
+#
+# A server answers with a handler for `App`, which may use any capability. Requests run at the same time, each in its own
+# task, so the handler cannot change variables:
+#
+#   with app: http.App:
+#     fn handle(req: http.Request) -> http.Response:
+#       http.reply("hello\n", "text/plain")
+#   http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)?
+#
+# Every message uses its own connection. Bodies are held in memory as a whole. Redirects are not followed.
+
+# `status` is what a server answers when a request is at fault.
+struct HttpErr:
+  msg: Str
+  status: Int = 400
+
+struct Header:
+  name: Str
+  value: Str
+
+# `timeout` is in nanoseconds, and limits each wait for the other side, not the whole exchange. `tasks` is how many requests
+# a server answers at the same time.
+struct Limits:
+  body: Int = 16777216
+  timeout: Int = 30000000000
+  tasks: Int = 256
+
+# In a client, `url` is a whole address. In a server it is what the client asked for, such as `/find?q=x`.
+struct Request:
+  method: Str = "GET"
+  url: Str
+  headers: [Header] = []
+  body: Str = ""
+
+  # The value of a header, whose name may be written in any case. If it is there several times, the first one.
+  fn header(self, name: Str) -> Str | None:
+    find_header(self.headers, name)
+  # The part before `?`, decoded.
+  fn path(self) -> Str:
+    match self.url.find("?"):
+      i: Int -> decode(self.url[0..i])
+      None -> decode(self.url)
+  # A value after `?`, decoded. `/find?q=x+y` has `x y` for `q`.
+  fn query(self, name: Str) -> Str | None:
+    match self.url.find("?"):
+      i: Int:
+        for part in self.url[i + 1..self.url.len()].replace("+", " ").split("&"):
+          let at = match part.find("="):
+            n: Int -> n
+            None -> part.len()
+          if decode(part[0..at]) == name:
+            if at == part.len():
+              return ""
+            return decode(part[at + 1..part.len()])
+      None -> ()
+    None
+
+struct Response:
+  status: Int = 200
+  headers: [Header] = []
+  body: Str = ""
+
+  fn header(self, name: Str) -> Str | None:
+    find_header(self.headers, name)
+
+cap App:
+  fn handle(req: Request) -> Response
+
+fn reply(body: Str, kind: Str) -> Response:
+  Response(headers: [Header(name: "Content-Type", value: kind)], body: body)
+
+fn get(url: Str, net: cap Net) -> Response | HttpErr | IoError:
+  send(Request(url: url), Limits(), net)
+
+fn post(url: Str, body: Str, kind: Str, net: cap Net) -> Response | HttpErr | IoError:
+  send(Request(method: "POST", url: url, headers: [Header(name: "Content-Type", value: kind)], body: body), Limits(), net)
+
+# Any status is a success here, also 404 and 500.
+fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | IoError:
+  let to = parse_url(req.url)?
+  if not is_token(req.method):
+    return HttpErr(msg: "not a method: `" + req.method + "`")
+  var headers = [Header(name: "Host", value: to.authority)]
+  for h in req.headers:
+    &headers.push(h)
+  let length = req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
+  let head = head_text(req.method + " " + to.target + " HTTP/1.1", headers, if_some(length, req.body.len()))?
+  let conn = net.connect(to.host, to.port, limits.timeout)?
+  let res = exchange(conn, head, req, limits, net)
+  net.close(conn)
+  res
+
+fn if_some(yes: Bool, n: Int) -> Int | None:
+  if yes:
+    return n
+  None
+
+fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | IoError:
+  # A server may answer and close before it has read everything. Its answer counts then.
+  let sent = send_all(conn, head, req.body, net)
+  var from = Input(conn: conn)
+  match read_response(&from, req.method, limits, net):
+    res: Response -> res
+    e: HttpErr -> e
+    e: IoError:
+      sent?
+      e
+
+fn send_all(conn: Conn, head: Str, body: Str, net: cap Net) -> () | IoError:
+  # Small messages go out in one piece.
+  if body.len() < 65536:
+    return net.write(conn, head + body)
+  net.write(conn, head)?
+  net.write(conn, body)
+
+fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -> Response | HttpErr | IoError:
+  while true:
+    let head = match read_head(&from, net):
+      h: Head -> h
+      None:
+        return HttpErr(msg: "the server closed the connection without an answer")
+      e: HttpErr:
+        return e
+      e: IoError:
+        return e
+    let l = head.line
+    if l.len() < 12 or version(l[0..8]) == None or l[8] != 32 or l.len() > 12 and l[12] != 32:
+      return HttpErr(msg: "not an HTTP answer")
+    let status = match l[9..12].parse_int():
+      n: Int -> n
+      ParseError -> 0
+    if status < 100:
+      return HttpErr(msg: "not an HTTP answer")
+    if status == 101:
+      return HttpErr(msg: "the server changed the protocol")
+    # Other answers below 200 only announce the real one.
+    if status >= 200:
+      var body = ""
+      if method != "HEAD" and status != 204 and status != 304:
+        body = read_body(&from, head.headers, true, limits.body, net)?
+      return Response(status: status, headers: head.headers, body: body)
+  HttpErr(msg: "unreachable")
+
+# Answers requests until `net.stop(l)`, and then waits for the ones that are running. A panic in the handler ends the program.
+fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | IoError:
+  let slots = Chan.new<Bool>(limits.tasks)
+  with scope: Scope = Scope.default()
+  while true:
+    slots.send(true)
+    match net.accept(l, limits.timeout):
+      conn: Conn:
+        scope.spawn(fn():
+          answer(conn, limits, app, net)
+          net.close(conn)
+          slots.recv()
+        )
+      None:
+        return ()
+      e: IoError:
+        return e
+  ()
+
+fn answer(conn: Conn, limits: Limits, app: cap App, net: cap Net) -> () | IoError:
+  var from = Input(conn: conn)
+  match read_request(&from, limits, net):
+    req: Request -> write_response(conn, app.handle(req), req.method == "HEAD", net)
+    e: HttpErr:
+      write_response(conn, Response(status: e.status, headers: [Header(name: "Content-Type", value: "text/plain")], body: e.msg + "\n"), false, net)?
+      # The client may still be sending. Closing now could destroy the answer before it is read.
+      net.finish(conn)
+      var left = 4194304
+      while left > 0:
+        let s = net.read(conn, 65536)?
+        if s.is_empty():
+          break
+        left -= s.len()
+      ()
+    None -> ()
+    e: IoError -> e
+
+fn write_response(conn: Conn, res: Response, head_only: Bool, net: cap Net) -> () | IoError:
+  let empty = res.status == 204 or res.status == 304 or res.status < 200
+  let bad = res.status < 200 or res.status > 999
+  let line = "HTTP/1.1 " + str(res.status) + " " + reason(res.status)
+  match head_text(line, res.headers, if_some(not empty, res.body.len())):
+    head: Str:
+      if not bad:
+        if head_only or empty:
+          return net.write(conn, head)
+        return send_all(conn, head, res.body, net)
+    HttpErr -> ()
+  net.write(conn, "HTTP/1.1 500 Internal Server Error\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+
+fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request | None | HttpErr | IoError:
+  let head = match read_head(&from, net):
+    h: Head -> h
+    None:
+      return None
+    e: HttpErr:
+      return e
+    e: IoError:
+      return e
+  let parts = head.line.split(" ")
+  if parts.len() != 3 or not is_token(parts[0]) or parts[1].is_empty():
+    return HttpErr(msg: "bad request line")
+  let minor = match version(parts[2]):
+    n: Int -> n
+    None:
+      return HttpErr(msg: "only HTTP/1.0 and HTTP/1.1 are supported", status: 505)
+  let hosts = count(head.headers, "host")
+  if hosts > 1 or hosts == 0 and minor == 1:
+    return HttpErr(msg: "a request needs one Host header")
+  if minor == 0 and count(head.headers, "transfer-encoding") > 0:
+    return HttpErr(msg: "HTTP/1.0 has no Transfer-Encoding")
+  match find_header(head.headers, "expect"):
+    e: Str:
+      if e.lower() != "100-continue":
+        return HttpErr(msg: "unknown Expect header", status: 417)
+      match body_length(head.headers, limits.body):
+        e: HttpErr:
+          return e
+        _ -> ()
+      match net.write(from.conn, "HTTP/1.1 100 Continue\r\n\r\n"):
+        e: IoError:
+          return e
+        _ -> ()
+    None -> ()
+  match read_body(&from, head.headers, false, limits.body, net):
+    body: Str -> Request(method: parts[0], url: parts[1], headers: head.headers, body: body)
+    e: HttpErr -> e
+    e: IoError -> e
+
+# What was read from a connection, from `at` on not used yet.
+struct Input:
+  conn: Conn
+  buf: Str = ""
+  at: Int = 0
+
+struct Head:
+  line: Str
+  headers: [Header]
+
+const MAX_HEAD: Int = 65536
+
+# Reads some more bytes. False at the end.
+fn more(from: inout Input, net: cap Net) -> Bool | IoError:
+  let s = net.read(from.conn, 65536)?
+  if from.at > 0:
+    from.buf = from.buf[from.at..from.buf.len()]
+    from.at = 0
+  from.buf += s
+  not s.is_empty()
+
+# Everything up to the next `end`, which is skipped. None at the end of the input.
+fn until(from: inout Input, end: Str, max: Int, net: cap Net) -> Str | None | HttpErr | IoError:
+  var seen = 0
+  while true:
+    let rest = from.buf[from.at..from.buf.len()]
+    let skip = if seen > end.len():
+      seen - end.len()
+    else:
+      0
+    match rest[skip..rest.len()].find(end):
+      i: Int:
+        if skip + i > max:
+          return HttpErr(msg: "the header is too long", status: 431)
+        from.at += skip + i + end.len()
+        return rest[0..skip + i]
+      None -> ()
+    seen = rest.len()
+    if seen > max:
+      return HttpErr(msg: "the header is too long", status: 431)
+    match more(&from, net):
+      go: Bool:
+        if not go:
+          if seen == 0:
+            return None
+          return HttpErr(msg: "the message is cut off")
+      e: IoError:
+        return e
+  None
+
+fn read_head(from: inout Input, net: cap Net) -> Head | None | HttpErr | IoError:
+  let text = match until(&from, "\r\n\r\n", MAX_HEAD, net):
+    s: Str -> s
+    None:
+      return None
+    e: HttpErr:
+      return e
+    e: IoError:
+      return e
+  let lines = text.split("\r\n")
+  var headers: [Header] = []
+  for i in 0..lines.len():
+    let l = lines[i]
+    if not is_clean(l):
+      return HttpErr(msg: "a header has a control character")
+    if i > 0:
+      let at = match l.find(":"):
+        n: Int -> n
+        None -> 0
+      if not is_token(l[0..at]):
+        return HttpErr(msg: "bad header line")
+      &headers.push(Header(name: l[0..at], value: l[at + 1..l.len()].trim()))
+  Head(line: lines[0], headers: headers)
+
+# How long the body is: a number of bytes, -1 for chunks, or None if nothing says so.
+fn body_length(headers: [Header], max: Int) -> Int | None | HttpErr:
+  let chunked = count(headers, "transfer-encoding")
+  let lengths = count(headers, "content-length")
+  # A message with both could be read in two ways.
+  if chunked > 0 and lengths > 0 or lengths > 1:
+    return HttpErr(msg: "the length of the body is not clear")
+  if chunked > 0:
+    match find_header(headers, "transfer-encoding"):
+      v: Str:
+        if chunked > 1 or v.lower() != "chunked":
+          return HttpErr(msg: "only the chunked Transfer-Encoding is supported", status: 501)
+      None -> ()
+    return -1
+  match find_header(headers, "content-length"):
+    v: Str:
+      match number(v, 10):
+        n: Int:
+          if n > max:
+            return HttpErr(msg: "the body is too long", status: 413)
+          n
+        None -> HttpErr(msg: "bad Content-Length")
+    None -> None
+
+fn read_body(from: inout Input, headers: [Header], to_end: Bool, max: Int, net: cap Net) -> Str | HttpErr | IoError:
+  match body_length(headers, max):
+    e: HttpErr -> e
+    n: Int:
+      if n < 0:
+        return read_chunks(&from, max, net)
+      take(&from, n, net)
+    None:
+      if not to_end:
+        return ""
+      while more(&from, net)?:
+        if from.buf.len() - from.at > max:
+          return HttpErr(msg: "the body is too long", status: 413)
+      from.buf[from.at..from.buf.len()]
+
+fn take(from: inout Input, n: Int, net: cap Net) -> Str | HttpErr | IoError:
+  while from.buf.len() - from.at < n:
+    if not more(&from, net)?:
+      return HttpErr(msg: "the message is cut off")
+  from.at += n
+  from.buf[from.at - n..from.at]
+
+fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | IoError:
+  var out = ""
+  while true:
+    let l = line(&from, net)?
+    let end = match l.find(";"):
+      i: Int -> i
+      None -> l.len()
+    let n = match number(l[0..end].trim(), 16):
+      n: Int -> n
+      None:
+        return HttpErr(msg: "bad chunk size")
+    if n > max or out.len() + n > max:
+      return HttpErr(msg: "the body is too long", status: 413)
+    if n == 0:
+      break
+    out += take(&from, n, net)?
+    if take(&from, 2, net)? != "\r\n":
+      return HttpErr(msg: "bad chunk")
+  # Headers after the body are skipped.
+  var size = 0
+  while true:
+    let l = line(&from, net)?
+    size += l.len()
+    if size > MAX_HEAD:
+      return HttpErr(msg: "the header is too long", status: 431)
+    if l.is_empty():
+      break
+  out
+
+fn line(from: inout Input, net: cap Net) -> Str | HttpErr | IoError:
+  match until(&from, "\r\n", 4096, net):
+    s: Str -> s
+    None -> HttpErr(msg: "the message is cut off")
+    e: HttpErr -> e
+    e: IoError -> e
+
+# Only digits, and at most 15 of them.
+fn number(s: Str, base: Int) -> Int | None:
+  if s.is_empty() or s.len() > 15:
+    return None
+  var n = 0
+  for i in 0..s.len():
+    match digit(s[i]):
+      d: Int:
+        if d >= base:
+          return None
+        n = n * base + d
+      None:
+        return None
+  n
+
+fn digit(c: U8) -> Int | None:
+  if c >= 48 and c <= 57:
+    return Int(c) - 48
+  if c >= 65 and c <= 70:
+    return Int(c) - 55
+  if c >= 97 and c <= 102:
+    return Int(c) - 87
+  None
+
+fn version(s: Str) -> Int | None:
+  match s:
+    "HTTP/1.1" -> 1
+    "HTTP/1.0" -> 0
+    _ -> None
+
+fn find_header(headers: [Header], name: Str) -> Str | None:
+  let want = name.lower()
+  for h in headers:
+    if h.name.lower() == want:
+      return h.value
+  None
+
+fn count(headers: [Header], name: Str) -> Int:
+  var n = 0
+  for h in headers:
+    if h.name.lower() == name:
+      n += 1
+  n
+
+# The first line and the headers, with those that describe the body and the connection.
+fn head_text(first: Str, headers: [Header], length: Int | None) -> Str | HttpErr:
+  var out = first + "\r\n"
+  for h in headers:
+    let n = h.name.lower()
+    if not is_token(h.name) or not is_clean(h.value):
+      return HttpErr(msg: "the header `" + h.name + "` has a character that is not allowed")
+    if n == "content-length" or n == "transfer-encoding" or n == "connection":
+      return HttpErr(msg: "std.http sets the header `" + h.name + "` itself")
+    out += h.name + ": " + h.value + "\r\n"
+  match length:
+    n: Int:
+      out += "Content-Length: " + str(n) + "\r\n"
+    None -> ()
+  out + "Connection: close\r\n\r\n"
+
+# The characters of methods and header names.
+fn is_token(s: Str) -> Bool:
+  for i in 0..s.len():
+    let c = s[i]
+    if not (c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 94 and c <= 122 or c == 124 or c == 126 or c == 33 or c >= 35 and c <= 39 or c == 42 or c == 43 or c == 45 or c == 46):
+      return false
+  s.len() > 0
+
+# No control characters except tab.
+fn is_clean(s: Str) -> Bool:
+  for i in 0..s.len():
+    if s[i] < 32 and s[i] != 9 or s[i] == 127:
+      return false
+  true
+
+struct Url:
+  # As in the Host header: with `[]` around an IPv6 address, and the port unless it is 80.
+  authority: Str
+  host: Str
+  port: Int
+  target: Str
+
+fn parse_url(url: Str) -> Url | HttpErr:
+  let low = url.lower()
+  if low.starts_with("https://"):
+    return HttpErr(msg: "std.http has no TLS, so it cannot open `" + url + "`")
+  if not low.starts_with("http://"):
+    return HttpErr(msg: "an address starts with `http://`, unlike `" + url + "`")
+  for i in 0..url.len():
+    if url[i] <= 32 or url[i] >= 127:
+      return HttpErr(msg: "an address has only printable ASCII characters; encode others with `http.encode`")
+  let whole = url[7..url.len()].split("#")[0]
+  var end = 0
+  while end < whole.len() and whole[end] != 47 and whole[end] != 63:
+    end += 1
+  let authority = whole[0..end]
+  var target = whole[end..whole.len()]
+  if not target.starts_with("/"):
+    target = "/" + target
+  if authority.contains("@") or authority.contains("\\"):
+    return HttpErr(msg: "a name or password in an address is not supported")
+  var host = authority
+  var port = 80
+  # The `:` of a port comes after the `]` of an IPv6 address.
+  let from = match authority.find("]"):
+    i: Int -> i + 1
+    None -> 0
+  match authority[from..authority.len()].find(":"):
+    i: Int:
+      host = authority[0..from + i]
+      port = match number(authority[from + i + 1..authority.len()], 10):
+        n: Int -> n
+        None -> -1
+    None -> ()
+  if host.starts_with("[") and host.ends_with("]"):
+    host = host[1..host.len() - 1]
+  if host.is_empty() or host.contains("[") or host.contains("]") or port < 1 or port > 65535:
+    return HttpErr(msg: "bad host or port in `" + url + "`")
+  Url(authority: authority, host: host, port: port, target: target)
+
+# Replaces `%41` by `A`. A `%` without two digits stays as it is.
+fn decode(s: Str) -> Str:
+  if not s.contains("%"):
+    return s
+  var out: [U8] = []
+  var i = 0
+  while i < s.len():
+    var c = s[i]
+    if c == 37 and i + 2 < s.len():
+      match number(s[i + 1..i + 3], 16):
+        n: Int:
+          c = U8(n)
+          i += 2
+        None -> ()
+    &out.push(c)
+    i += 1
+  out.text()
+
+# Makes a text safe as one part of a path or as a value after `?`: everything but letters, digits and `-._~` becomes `%XX`.
+fn encode(s: Str) -> Str:
+  let hex = "0123456789ABCDEF"
+  var out = ""
+  for i in 0..s.len():
+    let c = s[i]
+    if c >= 48 and c <= 57 or c >= 65 and c <= 90 or c >= 97 and c <= 122 or c == 45 or c == 46 or c == 95 or c == 126:
+      out += s[i..i + 1]
+    else:
+      let a = Int(c) / 16
+      let b = Int(c) % 16
+      out += "%" + hex[a..a + 1] + hex[b..b + 1]
+  out
+
+fn reason(status: Int) -> Str:
+  match status:
+    200 -> "OK"
+    201 -> "Created"
+    202 -> "Accepted"
+    204 -> "No Content"
+    301 -> "Moved Permanently"
+    302 -> "Found"
+    303 -> "See Other"
+    304 -> "Not Modified"
+    307 -> "Temporary Redirect"
+    308 -> "Permanent Redirect"
+    400 -> "Bad Request"
+    401 -> "Unauthorized"
+    403 -> "Forbidden"
+    404 -> "Not Found"
+    405 -> "Method Not Allowed"
+    409 -> "Conflict"
+    413 -> "Content Too Large"
+    415 -> "Unsupported Media Type"
+    417 -> "Expectation Failed"
+    422 -> "Unprocessable Content"
+    429 -> "Too Many Requests"
+    431 -> "Request Header Fields Too Large"
+    500 -> "Internal Server Error"
+    501 -> "Not Implemented"
+    503 -> "Service Unavailable"
+    505 -> "HTTP Version Not Supported"
+    _ -> "Status"

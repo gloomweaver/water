@@ -1,12 +1,19 @@
 // Runtime for compiled Water programs. Linked into every binary.
 #define _GNU_SOURCE
 #include <errno.h>
+#include <fcntl.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -211,10 +218,11 @@ void rt_show_fail(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 // ---- capabilities
 
 static __thread int last_errno;
+static __thread const char *last_msg;  // instead of the text for last_errno
 static char *cstr(Str *s) { char *c = malloc(s->n + 1); if (!c) die_oom(); memcpy(c, s->p, s->n); c[s->n] = 0; return c; }
 void rt_last_error(Str *o) {
   if (!last_errno) { *o = (Str){"", 0, 0}; return; }
-  Str e = {strerror(last_errno), 0, 0}; e.n = strlen(e.p); rt_str_copy(o, &e);
+  Str e = {(char *)(last_msg ? last_msg : strerror(last_errno)), 0, 0}; last_msg = 0; e.n = strlen(e.p); rt_str_copy(o, &e);
 }
 void rt_fs_read(Str *o, Str *path) {
   *o = (Str){"", 0, 0}; last_errno = 0;
@@ -239,6 +247,7 @@ void rt_fs_write(Str *path, Str *data) {
   if (fwrite(data->p, 1, data->n, f) != (size_t)data->n) last_errno = errno;
   if (fclose(f) && !last_errno) last_errno = errno;
 }
+static int64_t rt_clock_mono(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 int64_t rt_clock_now(void) { struct timespec t; clock_gettime(CLOCK_REALTIME, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
 void rt_clock_sleep(int64_t ns) { if (ns > 0) { struct timespec t = {ns / 1000000000, ns % 1000000000}; nanosleep(&t, 0); } }
 static int g_argc; static char **g_argv;
@@ -248,6 +257,191 @@ int64_t rt_env_has(Str *k) { char *c = cstr(k); int64_t r = getenv(c) != 0; free
 void rt_env_get(Str *o, Str *k) { char *c = cstr(k), *v = getenv(c); free(c); Str s = {v ? v : "", v ? strlen(v) : 0, 0}; rt_str_copy(o, &s); }
 double rt_parse_f64(Str *s) { char *c = cstr(s), *e; double d = strtod(c, &e); last_errno = (*e || e == c) ? EINVAL : 0; free(c); return d; }
 int64_t rt_failed(void) { return last_errno != 0; }
+
+// ---- sockets
+// A program holds numbers, which are never used twice, so an old one cannot reach a socket that was opened later.
+
+typedef struct { int64_t id; int fd, wake[2], users; char closing; } Sock;
+static pthread_mutex_t sock_lock = PTHREAD_MUTEX_INITIALIZER;
+static Sock *socks; static int64_t nsock, capsock, next_sock = 1;
+
+static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; }
+static Sock *sock_at(int64_t id) { for (int64_t i = 0; i < nsock; i++) if (socks[i].id == id) return &socks[i]; return 0; }
+static int64_t sock_add(int fd, int *wake) {
+  pthread_mutex_lock(&sock_lock);
+  if (nsock == capsock) { capsock = capsock ? capsock * 2 : 16; socks = realloc(socks, capsock * sizeof *socks); if (!socks) die_oom(); }
+  int64_t id = next_sock++;
+  socks[nsock++] = (Sock){id, fd, {wake ? wake[0] : -1, wake ? wake[1] : -1}, 0, 0};
+  pthread_mutex_unlock(&sock_lock);
+  return id;
+}
+// Returns a copy that stays usable until `sock_put`, or one with `fd` -1.
+static Sock sock_get(int64_t id) {
+  Sock r = {0}; r.fd = -1;
+  pthread_mutex_lock(&sock_lock);
+  Sock *s = sock_at(id);
+  if (s && !s->closing) { s->users++; r = *s; }
+  pthread_mutex_unlock(&sock_lock);
+  return r;
+}
+static void sock_free(Sock *s) {
+  if (s->wake[0] >= 0) { close(s->wake[0]); close(s->wake[1]); }
+  else {
+    // Closing with unread input would reset the connection, and the other side could lose the last answer.
+    char b[4096]; shutdown(s->fd, SHUT_WR);
+    for (int i = 0; i < 256 && recv(s->fd, b, sizeof b, MSG_DONTWAIT) > 0; i++) {}
+  }
+  close(s->fd); *s = socks[--nsock];
+}
+static void sock_put(int64_t id) {
+  int e = errno;
+  pthread_mutex_lock(&sock_lock);
+  Sock *s = sock_at(id);
+  if (!--s->users && s->closing) sock_free(s);
+  pthread_mutex_unlock(&sock_lock);
+  errno = e;
+}
+void rt_net_close(int64_t id) {
+  pthread_mutex_lock(&sock_lock);
+  Sock *s = sock_at(id);
+  if (s && !s->closing) {
+    s->closing = 1;
+    if (!s->users) sock_free(s);
+    else if (s->wake[1] >= 0) { if (write(s->wake[1], "", 1) < 0) {} }
+    else shutdown(s->fd, SHUT_RDWR);
+  }
+  pthread_mutex_unlock(&sock_lock);
+}
+static void sock_block(int fd, int on) { int f = fcntl(fd, F_GETFL); fcntl(fd, F_SETFL, on ? f & ~O_NONBLOCK : f | O_NONBLOCK); }
+// Settings for a connection. `ns` limits each wait.
+static void sock_ready(int fd, int64_t ns) {
+  int one = 1;
+  sock_block(fd, 1);
+  fcntl(fd, F_SETFD, FD_CLOEXEC);
+  setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+#ifdef SO_NOSIGPIPE
+  setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof one);
+#endif
+  if (ns > 0) {
+    struct timeval t = {ns / 1000000000, ns % 1000000000 / 1000};
+    if (!t.tv_sec && !t.tv_usec) t.tv_usec = 1;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t); setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+  }
+}
+static struct addrinfo *resolve(Str *host, int64_t port, int flags) {
+  if (port < 0 || port > 65535) { fail_with(EINVAL, "a port is a number from 0 to 65535"); return 0; }
+  if (!host->n || memchr(host->p, 0, host->n)) { fail_with(EINVAL, "not a host name"); return 0; }
+  struct addrinfo want = {0}, *r = 0; char p[8], *h = cstr(host);
+  want.ai_socktype = SOCK_STREAM; want.ai_flags = flags; snprintf(p, sizeof p, "%d", (int)port);
+  int e = getaddrinfo(h, p, &want, &r); free(h);
+  if (e) { fail_with(e == EAI_SYSTEM && errno ? errno : EIO, e == EAI_SYSTEM ? 0 : gai_strerror(e)); return 0; }
+  return r;
+}
+int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) {
+  last_errno = 0; last_msg = 0;
+  struct addrinfo *all = resolve(host, port, 0);
+  if (!all) return 0;
+  int64_t id = 0, end = rt_clock_mono() + ns;
+  for (struct addrinfo *a = all; a && !id; a = a->ai_next) {
+    int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+    if (fd < 0) { last_errno = errno; continue; }
+    sock_block(fd, 0);
+    int e = connect(fd, a->ai_addr, a->ai_addrlen) ? errno : 0;
+    if (e == EINPROGRESS || e == EINTR) {
+      struct pollfd p = {fd, POLLOUT, 0}; int n;
+      do {
+        int64_t left = (end - rt_clock_mono() + 999999) / 1000000;
+        n = poll(&p, 1, ns <= 0 ? -1 : left < 0 ? 0 : left > 1000000000 ? 1000000000 : (int)left);
+      } while (n < 0 && errno == EINTR);
+      socklen_t k = sizeof e;
+      if (n == 0) e = ETIMEDOUT; else if (n < 0) e = errno; else getsockopt(fd, SOL_SOCKET, SO_ERROR, &e, &k);
+    }
+    if (e) { close(fd); last_errno = e; continue; }
+    sock_ready(fd, ns); last_errno = 0; id = sock_add(fd, 0);
+  }
+  freeaddrinfo(all);
+  return id;
+}
+int64_t rt_net_listen(Str *host, int64_t port) {
+  last_errno = 0; last_msg = 0;
+  struct addrinfo *all = resolve(host, port, AI_PASSIVE);
+  if (!all) return 0;
+  int64_t id = 0;
+  for (struct addrinfo *a = all; a && !id; a = a->ai_next) {
+    int fd = socket(a->ai_family, a->ai_socktype, a->ai_protocol), one = 1, wake[2];
+    if (fd < 0) { last_errno = errno; continue; }
+    fcntl(fd, F_SETFD, FD_CLOEXEC); setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    if (bind(fd, a->ai_addr, a->ai_addrlen) || listen(fd, 128) || pipe(wake)) { last_errno = errno; close(fd); continue; }
+    fcntl(wake[0], F_SETFD, FD_CLOEXEC); fcntl(wake[1], F_SETFD, FD_CLOEXEC);
+    sock_block(fd, 0); last_errno = 0; id = sock_add(fd, wake);
+  }
+  freeaddrinfo(all);
+  return id;
+}
+// 0 when the listener was closed.
+int64_t rt_net_accept(int64_t id, int64_t ns) {
+  last_errno = 0; last_msg = 0;
+  Sock s = sock_get(id);
+  if (s.fd < 0) return 0;
+  int64_t r = 0;
+  if (s.wake[0] < 0) fail_with(EINVAL, "not a listener");
+  else for (;;) {
+    struct pollfd p[2] = {{s.fd, POLLIN, 0}, {s.wake[0], POLLIN, 0}};
+    if (poll(p, 2, -1) < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
+    if (p[1].revents) break;
+    int fd = accept(s.fd, 0, 0);
+    if (fd >= 0) { sock_ready(fd, ns); r = sock_add(fd, 0); break; }
+    // The other side gave up, or the system is short of something that other connections will give back.
+    if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM) rt_clock_sleep(20000000);
+    else if (errno == EBADF || errno == EINVAL || errno == ENOTSOCK || errno == EOPNOTSUPP) { last_errno = errno; break; }
+  }
+  sock_put(id);
+  return r;
+}
+static void sock_failed(void) { if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINPROGRESS) fail_with(ETIMEDOUT, "timed out"); else last_errno = errno; }
+void rt_net_read(Str *o, int64_t id, int64_t max) {
+  *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
+  if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return; }
+  Sock s = sock_get(id);
+  if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
+  if (max > 1 << 20) max = 1 << 20;
+  char *b = malloc(max); if (!b) die_oom();
+  ssize_t n;
+  do n = recv(s.fd, b, max, 0); while (n < 0 && errno == EINTR);
+  if (n < 0) sock_failed(); else { Str r = {b, n, 0}; rt_str_copy(o, &r); }
+  free(b); sock_put(id);
+}
+void rt_net_write(int64_t id, Str *data) {
+  last_errno = 0; last_msg = 0;
+  Sock s = sock_get(id);
+  if (s.fd < 0) { fail_with(EBADF, "the connection is closed"); return; }
+#ifdef MSG_NOSIGNAL
+  int flags = MSG_NOSIGNAL;
+#else
+  int flags = 0;
+#endif
+  for (int64_t at = 0; at < data->n;) {
+    ssize_t n = send(s.fd, data->p + at, data->n - at, flags);
+    if (n >= 0) at += n; else if (errno != EINTR) { sock_failed(); break; }
+  }
+  sock_put(id);
+}
+void rt_net_finish(int64_t id) { Sock s = sock_get(id); if (s.fd >= 0) { shutdown(s.fd, SHUT_WR); sock_put(id); } }
+int64_t rt_net_port(int64_t id) {
+  Sock s = sock_get(id); if (s.fd < 0) return 0;
+  struct sockaddr_storage a; socklen_t n = sizeof a; char p[8] = "0";
+  if (!getsockname(s.fd, (struct sockaddr *)&a, &n)) getnameinfo((struct sockaddr *)&a, n, 0, 0, p, sizeof p, NI_NUMERICSERV);
+  sock_put(id); return atoi(p);
+}
+void rt_net_peer(Str *o, int64_t id) {
+  *o = (Str){"", 0, 0};
+  Sock s = sock_get(id); if (s.fd < 0) return;
+  struct sockaddr_storage a; socklen_t n = sizeof a; char h[128], p[8], b[150];
+  if (!getpeername(s.fd, (struct sockaddr *)&a, &n) && !getnameinfo((struct sockaddr *)&a, n, h, sizeof h, p, sizeof p, NI_NUMERICHOST | NI_NUMERICSERV)) {
+    Str r = {b, snprintf(b, sizeof b, strchr(h, ':') ? "[%s]:%s" : "%s:%s", h, p), 0}; rt_str_copy(o, &r);
+  }
+  sock_put(id);
+}
 
 // ---- tasks: one thread each
 
@@ -599,6 +793,7 @@ void *rt_cb_find(int64_t site, const char *pos) {
   rt_fail(pos, m, strlen(m)); return 0;
 }
 void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is null", 22); }
+void rt_bytes_text(Str *o, List *l) { Str s = {l->p, l->n, 0}; rt_str_copy(o, &s); }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
 void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup(o, &l, 1); }
 

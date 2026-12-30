@@ -17,6 +17,7 @@ not mean that somebody tried to break it.
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
 | Tasks and channels | Experimental. Checked with ThreadSanitizer on the test programs only. |
 | `std.json`, `std.cli` | Experimental. Tested with fixed cases. |
+| `cap Net`, `std.http` | Experimental. Tested with fixed cases, broken messages and random damage. Do not put a server on the open internet. |
 | Macros and `comptime` | Experimental, and **not a sandbox**. See below. |
 | C interop | Experimental, and unsafe by nature. See below. |
 
@@ -24,7 +25,7 @@ not mean that somebody tried to break it.
 
 - **Memory:** Code without `cap Ffi` cannot read or write outside its own values, use freed memory, or use a value from an
   arena after the arena ended. Indexes are checked at run time, also with `--release`. A bug in the compiler can break this.
-- **Side effects:** A function can only use files, the environment, the clock or C code if it receives the capability.
+- **Side effects:** A function can only use files, the network, the environment, the clock or C code if it receives the capability.
   Nothing in the library goes around this. A module that you import cannot do any of it with functions that you do not hand
   a capability. The limits are in the next section.
 
@@ -39,6 +40,10 @@ not mean that somebody tried to break it.
   whether the library may be called from several threads.
 - **`cap Fs` is all files.** It is not limited to a folder. To limit it, bind a handler with `with fs: Fs:` that checks paths,
   and note that the check and the use of a path are two steps.
+- **`cap Net` is the whole network,** including services that only this computer can reach. Check addresses that come from
+  outside before you connect to them.
+- **HTTP servers.** Limits hold for each wait and each message, not for a whole request, so slow clients can occupy all tasks.
+  A panic in a handler ends the whole server. Put a tested server in front.
 - **Resource use.** Nothing limits memory, threads or time. Every `scope.spawn` starts a thread. Deep recursion ends the
   program with a segmentation fault. A task that waits forever keeps its scope waiting forever.
 - **Integer overflow** wraps silently. Check sizes and amounts that come from outside.
@@ -48,7 +53,7 @@ not mean that somebody tried to break it.
 ## Cryptography and TLS
 
 Water has none of its own. Use OpenSSL or BoringSSL through `#import`, with the limits of `cap Ffi`
-above. `std.net` and `std.http`, when they exist, will not encrypt anything.
+above. `cap Net` and `std.http` do not encrypt anything, and `https:` addresses are an error.
 
 ## The compiler's own files
 

@@ -1187,11 +1187,17 @@ impl Gen {
                 Ok(self.read(&l))
             }
             ExprKind::List(xs) => {
-                let mut et = match want.as_ref().map(|t| t.members()) { Some(ms) => ms.iter().find_map(|m| if let T::List(t) = m { Some((**t).clone()) } else { None }), None => None };
+                let lists: Vec<T> = want.as_ref().map_or(vec![], |t| t.members().iter().filter_map(|m| if let T::List(t) = m { Some((**t).clone()) } else { None }).collect());
+                // In a union with several lists, the first element decides.
+                let mut et = if lists.len() > 1 && !xs.is_empty() { None } else { lists.first().cloned() };
                 self.parts(xs.iter())?;
                 let mut vs = vec![];
                 for x in xs {
-                    let v = match &et { Some(t) => self.expr_ty(x, &t.clone())?, None => { let v = self.expr(x, &W::Any)?; et = Some(v.t.clone()); v } };
+                    let v = match &et { Some(t) => self.expr_ty(x, &t.clone())?, None => {
+                        let v = self.expr(x, &W::Any)?;
+                        let t = lists.iter().find(|t| t.same(&v.t)).or(lists.iter().find(|t| t.members().iter().any(|m| m.same(&v.t)))).or(lists.first()).cloned();
+                        match t { Some(t) => { et = Some(t.clone()); self.conv(v, &t, x.pos)? } None => { et = Some(v.t.clone()); v } }
+                    } };
                     vs.push(self.own(v));
                 }
                 let Some(et) = et else { return err("E113", e.pos, "the element type of `[]` is not clear here; give the variable a type") };

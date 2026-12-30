@@ -16,10 +16,10 @@ use std::{env, fs};
 
 const PRELUDE: &str = include_str!("../std/prelude.water");
 /// Library modules that programs import.
-const STD: &[(&str, &str)] = &[("std.json", include_str!("../std/json.water")), ("std.cli", include_str!("../std/cli.water"))];
+const STD: &[(&str, &str)] = &[("std.json", include_str!("../std/json.water")), ("std.cli", include_str!("../std/cli.water")), ("std.http", include_str!("../std/http.water"))];
 const RUNTIME: &str = include_str!("../runtime/rt.c");
 /// Modules whose contents are in the prelude.
-const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.mem", "std.test"];
+const IN_PRELUDE: &[&str] = &["std.core", "std.fs", "std.sync", "std.mem", "std.net", "std.test"];
 
 /// How long one macro call or one `comptime` value may take.
 pub const LIMIT: Duration = Duration::from_secs(10);
