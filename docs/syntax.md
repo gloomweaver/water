@@ -85,7 +85,6 @@ The indentation of a `Group` is the column of the first token on the line where 
 let total = subtotal
     + tax
     - discount
-
 ```
 
 
@@ -95,7 +94,6 @@ let total = subtotal
 xs.each(fn(x: Int):
   dbg(x)
 )
-
 ```
 
 
@@ -106,7 +104,6 @@ xs.each(fn(x: Int):
 
 ```water
 "  {dst} = add {left}, {self.name(right)}"
-
 ```
 
 * **Escape:** `{{` and `}}` stand for `{` and `}`, everywhere text can have holes. A lone `}`, an empty `{}` and a hole with a comma are errors (`R016`), so a forgotten escape never changes a program silently. `[choice]`
@@ -126,7 +123,6 @@ let page = html!:
   </ul>
 
 let rows = db.query(sql"select * from users where id = {id}")
-
 ```
 
 * **Raw means raw:** Backslashes, quotes and `#` are plain text. Only `{`, `{{`, `}` and `}}` are special. `{2,3}` and `{2,}`, with nothing but digits and a comma, stand for themselves, so a pattern of `std.regex` needs no doubled braces for them.
@@ -139,7 +135,6 @@ let page = html!:
   else:
     list(items)
   }
-
 ```
 * **Tree:** The same `text` node, after the name: `(group let page = html (text ...))`. Each line starts a new string, so every string has an exact source position. The short form is always a `text` node, even without holes, which keeps text and code apart: a `sql` macro can pass every hole as a parameter.
 
@@ -270,7 +265,6 @@ var names = []
 for user in users:
   if not names.contains(user.name):
     names.push!(user.name)
-
 ```
 
 * `assert x == 1` is `assert(x == 1)`. The word is not reserved: this form needs a value or a name right after it, or brackets with an operator, `is`, `and` or `or` behind them. So `assert (a or b) and c` takes the whole condition, and `assert = 3` is an assignment. `[choice]`
@@ -284,7 +278,6 @@ for user in users:
 fn first(xs: [Str]) -> Str:
   return "" if xs.is_empty()
   xs[0]
-
 ```
 
 * There is no `else` (`G008`). To choose between two values, the choice is the value: `return if c then a else b`.
@@ -348,7 +341,6 @@ quote     = 'quote' BLOCK(any)
 column(gap: 8):
   label("Name")
   field.input!(name)
-
 ```
   `name(args):` is a macro call if there is a macro with that name (2.8), and a function call otherwise. A method call is always a function call.
 * **Blocks in headers:** After `if`, `while`, `for` and `match`, the `Block` belongs to that statement and never to a call or macro in the expression. Parentheses change that.
@@ -377,7 +369,6 @@ match load_config(path, fs):
   e: ParseError:
     log(e)
     exit(1)
-
 ```
 
 A bare name in a pattern is a type or a constant that is declared somewhere, never a catch-all variable binding; to bind anything, write `other: _`. Any other name is an error, and so is a variable, so a misspelled name never matches everything. `[choice]`
@@ -390,7 +381,6 @@ match byte:
   TAB | NEWLINE | 32 -> skip()
   ascii.QUOTE -> text()
   _ -> word()
-
 ```
 
 * Constants stand for their values. They combine with `|` and with literals, and one from another module is written `module.NAME`.
@@ -409,7 +399,6 @@ match instruction:
   Jump(to: 0) -> restart()
   whole: Call(args) -> check(whole, args)
   _ -> skip()
-
 ```
 
 * A name inside the parentheses is a field, and it binds a variable with that name. The order does not matter, a name that is no field is an error, and fields that are not listed are ignored. `[choice]` Binding by position would let two fields of the same type swap without an error.
@@ -437,7 +426,6 @@ fn load(path: Str, fs: cap Fs) -> Config | NotFound | BadLine:
     log("bad port: {err}")
     return BadLine(line: err.line)
   Config(name: name, port: port, limits: limits(text)?)
-
 ```
 
 | Form | On a value | On a failure |
@@ -461,11 +449,11 @@ The same `else` can follow an expression on its own: `log.write(line) else(err):
 
 ```water
 error FsError:
-  path: Str       # every member has this
+  path: Str  # every member has this
   Denied
   NotFound
   Other:
-    msg: Str      # only this one has it
+    msg: Str  # only this one has it
 
 fn load(path: Str) -> Str | FsError:
   return FsError.Denied(path: path) if path.starts_with("/etc")
@@ -476,7 +464,6 @@ fn title(path: Str) -> Str | FsError:
     text: Str -> text
     FsError.NotFound -> "untitled"
     e: FsError -> e
-
 ```
 
 * **Members:** A line with a type is a field that all members have. A bare name, or a name with a `Block` of fields, is a member. Each member is an error type of its own with the shared fields first, and is always written with the name of the group.
@@ -494,7 +481,6 @@ if name is None:
   return
 else:
   greet(name)
-
 ```
 
 * This holds in the `Block`, in the `else`, and in the rest of an `and` or `or`, also with `not`. It applies to variables, not to fields or other expressions, and not to a variable that the code there changes.
@@ -518,7 +504,6 @@ cap Clock:
 cap Log:
   fn info(msg: Str)
   fn warn(msg: Str)
-
 ```
 
 #### Requiring & Forwarding Capabilities
@@ -535,7 +520,6 @@ fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
   let removed = store.purge_before!(cutoff)
   log.info("purged expired sessions")
   removed
-
 ```
 
 #### Limits
@@ -549,7 +533,6 @@ fn settings(name: Str, fs: cap Fs.limit(read: "config/**")) -> Str | FsError:
 fn export(dir: Str, fs: cap Fs) -> () | FsError:
   with out = fs.limit(write: "{dir}/**")
   save_all()
-
 ```
 
 What a limit does not name is not allowed, so neither of these can read anything else. A caller passes what it has if that allows at least as much; asking for more is an error (`E134`). A parameter without limits takes a limited capability too, whose limits stay in force. What is clear from constants is checked by the compiler, and everything else before each operation, whose error is then `FsError.Denied` or the like. Operations that return no error, such as `io.print`, stop the program.
@@ -577,7 +560,6 @@ fn send_event(url: Str, event: Str, svc: cap Service) -> () | NetErr:
   svc.log.info(event)
   svc.http.post(url, event)?
   ()
-
 ```
 
 * **Meaning:** A bundle is a compile-time alias for the set of its members. It has no operations and no handler of its own. Bundles with the same members are the same type, whatever their names and order.
@@ -605,7 +587,6 @@ A call may leave out `cap` parameters, which are always at the end of the callee
 fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
   send_event(url, "signup")?  # passes `svc`
   ()
-
 ```
 
 * **Sources:** The sources are `with` bindings and the enclosing function's `cap` parameters. A variable made with `let` is not one, and neither is a binding whose name is hidden by a later one. The functions of a handler also see the sources around the `with`. A function literal sees only its own parameters.
@@ -635,7 +616,6 @@ test "expires old sessions":
       ()
   let n = expire_sessions(&store, clk, log)
   assert(n == 2)
-
 ```
 
 A handler for a capability of the system (`Fs`, `Net` and so on) can leave functions out. Calling one of them stops the program. Every other handler needs all functions of its capability.
@@ -693,7 +673,6 @@ struct User:
 
 macro json(options, item):
   ...
-
 ```
 
 * **Arguments:** The attribute's arguments, or its raw text as one, then the item's `Group`. The macro returns one item or several.
@@ -719,7 +698,6 @@ macro unless(cond, body):
   quote:
     if not $cond:
       $body
-
 ```
 
 #### Hygiene & Controlled Capture
@@ -762,7 +740,6 @@ macro protocol(name, body):
     for tr in transitions.groups():
       out.push!(build_transition(state_name, tr))
   Ast.block(out)
-
 ```
 
 #### Expansion Order & Error Reporting
@@ -789,7 +766,6 @@ Starting concurrent work is an effect like any other, so it is a capability. The
 ```water
 cap Scope:
   fn spawn(task: fn())
-
 ```
 
 `Scope.default()` is the usual one. It is only allowed as the value of a `with`:
@@ -801,7 +777,6 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
     scope.spawn(fn():
       out.send(render(url))
     )
-
 ```
 
 * **Lifetime:** Leaving the block around the `with` waits until every task of the scope has finished, whether the block ends normally, through `return`, `break` or `continue`, or through `?`. A task never outlives its scope.
@@ -825,7 +800,6 @@ fn serve(jobs: [Job], io: cap Stdio):
     scope.spawn(fn():
       io.print(run(job))
     )
-
 ```
 
 Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, `with name = value` and other handlers:
@@ -859,7 +833,6 @@ struct Db:
   fn close(self: sink Self) -> () | DbError:
     return if not self.cleanup.cancel()
     check(c.sqlite3_close(self.raw, self.ffi))
-
 ```
 
 * **When:** Cleanups run after all tasks of the scope have ended, the last one that was registered first. It does not matter how the block ends: normally, through `return`, `break` or `continue`, or through `?`. Tasks may register cleanups too, and so may cleanups.
@@ -878,7 +851,6 @@ A `Chan<T>` is a bounded queue of values of type `T`:
 
 ```water
 let ch = Chan.new<Int>(capacity: 8)
-
 ```
 
 | Operation | Result | When it cannot go on at once |
@@ -930,7 +902,6 @@ fn fill(issues: RwLock<[Issue]>, sync: cap Sync):
     scope.spawn(fn():
       let _ = add(issues, "Issue {n}")
     )
-
 ```
 
 | Operation | For | The function gets | At the same time |
@@ -975,7 +946,6 @@ fn quick_page(url: Str, limit: Int, net: cap Net, clock: cap Clock) -> Str?:
   let first = found.recv() ?? None
   scope.cancel()  # the slower one is not needed any more
   first
-
 ```
 
 * **Where a task ends:** at the next place where it may wait: a channel, a connection, a line of input, the clock or the end of a scope. It ends there even if it would not have to wait. Nothing has to be passed to it, and it needs no code for this. A task that computes goes on until then, and one that waits for a file, another program or C code until that is done. A lock counts as such a place, too. A task that has not begun does not start.
@@ -1003,7 +973,6 @@ fn main(io: cap Stdio, net: cap Net) -> () | NetError:
   scope.on_exit(() => db.close())
   http.serve(net.listen("0.0.0.0", 8080)?, http.Limits(finish: 20.s), app, net)?
   io.print("all answers are out")
-
 ```
 
 * **The exit code** is that of a program that the signal ended, which a shell shows as 143 for `SIGTERM` and 130 for Ctrl-C, also if `main` returns normally. An error or a number from `main` counts more.
@@ -1019,7 +988,6 @@ A *crash* is what a mistake in the program leads to: `panic`, a failed `assert`,
 catch run(job) else(crash):
   log.error("job failed", why: crash.msg, at: crash.at)
   continue
-
 ```
 
 With a `Block`, everything in it is inside:
@@ -1030,7 +998,6 @@ let total = catch:
   add_up(data)
 else(crash):
   0
-
 ```
 
 * **Result:** `catch` gives a `T | Crash`, where `T` is the type of the expression or of the last line of the `Block`. `Crash` is an error like any other: `else(crash):`, `match`, `??` and `is` take it apart, and dropping it is an error (`E139`). `crash.msg` says what happened, and `crash.at` where: `shop.water:27:18`.

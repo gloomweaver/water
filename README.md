@@ -123,7 +123,7 @@ fn page(name: Str, fs: cap Fs.limit(read: "pages/**")) -> Str | FsError:
   fs.read("pages/{name}.html")
 
 fn main(io: cap Stdio, fs: cap Fs.limit(read: "pages/**")):
-  io.print(str(page("../../etc/passwd", fs)))    # FsError.Denied
+  io.print(str(page("../../etc/passwd", fs)))  # FsError.Denied
 ```
 
 1. **The compiler** rejects a call that passes on more than the caller has, and a path such as `"/etc/passwd"` that stands in the code.

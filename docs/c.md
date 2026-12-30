@@ -51,13 +51,13 @@ app:
   caps: [Stdio, Ffi.Unsafe]
 
 c_libs:
-  zstd: # downloaded, and compiled into the program
+  zstd:  # downloaded, and compiled into the program
     url: "https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz"
     sha256: "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3"
     sources: ["lib/common/*.c", "lib/compress/*.c", "lib/decompress/*.c"]
     include: ["lib"]
     defines: ["ZSTD_DISABLE_ASM=1"]
-  sqlite: # installed on the machine
+  sqlite:  # installed on the machine
     system: "sqlite3"
     version: "3"
 ```

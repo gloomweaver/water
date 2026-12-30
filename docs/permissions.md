@@ -80,11 +80,11 @@ When a capability with the limit H is passed to a parameter with the limit W:
 
 ```water
 error FsError:
-  path: Str       # every member has this
+  path: Str  # every member has this
   Denied
   NotFound
   Other:
-    msg: Str      # only this one has it
+    msg: Str  # only this one has it
 
 let text = fs.read(path) else(err):
   return "" if err is FsError.NotFound
@@ -150,7 +150,7 @@ libs:
     caps: [Net.limit(connect: "api.stripe.com:443")]
   json:
     version: "2.0"
-    caps: [] # strictly pure (default if omitted)
+    caps: []  # strictly pure (default if omitted)
   sqlite:
     version: "0.9"
     caps: [Ffi.Unsafe, AppData]
