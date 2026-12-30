@@ -14,9 +14,10 @@ const live = async (name, args, files) => {
 // Code
 const KEY =
   /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|const|macro|import|arena|inout|quote|is|or|and|not|true|false|break|continue)$/;
+const picture = (s) => /^\s*[.#o]{9,}$/.test(s);
 const paint = (s) =>
-  /^\s*[.#]{9,}$/.test(s)
-    ? s.replace(/#+/g, '<i class="px">$&</i>')
+  picture(s)
+    ? s.replace(/#+|o+/g, (m) => `<i class="${m[0] == "o" ? "px bone" : "px"}">${m}</i>`)
     : /^\s*<h\d>/.test(s)
     ? esc(s)
     : s.replace(/(#[^\w].*)|("(?:[^"\\]|\\.)*")|(\d[\d_]*)|([A-Za-z_]\w*)(?=(!?\()?)|([^\sA-Za-z_0-9"]+)/g, (m, c, q, n, w, call, p) =>
@@ -47,6 +48,8 @@ for (const e of $$(".src[data-code]")) {
       done = true;
       return `<span>${paint(l.slice(0, i))}<mark>${paint(mk)}</mark>${paint(l.slice(i + mk.length))}${note ? `<i class="note">${note}</i>` : ""}</span>`;
     })
+    // The rows of a picture get cells as wide as they are high
+    .map((s, r) => (picture(rows[r]) && !picture(rows[r - 1] ?? "") ? '<span class="art">' : "") + s + (picture(rows[r]) && !picture(rows[r + 1] ?? "") ? "</span>" : ""))
     .join("\n");
 }
 
@@ -652,6 +655,24 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
   new ResizeObserver(wires).observe($(".wire"));
   document.fonts?.ready.then(wires);
 }
+
+// How many stars the repository has. GitHub answers without a key, and the browser keeps the number for an hour. Without an answer there is
+// no number
+addEventListener("load", async () => {
+  let kept;
+  const show = (n) => ($("#stars").innerHTML = `<span>${n < 1000 ? n : (n < 1e5 ? Math.floor(n / 100) / 10 : Math.floor(n / 1000)) + "k"}<span class="sr"> ${n == 1 ? "star" : "stars"}</span></span>`);
+  try {
+    kept = JSON.parse(localStorage.stars);
+  } catch {}
+  if (Date.now() - kept?.at < 3600000 && kept.count >= 0) return show(kept.count);
+  try {
+    const r = await fetch($("#stars").dataset.from, { credentials: "omit", referrerPolicy: "no-referrer", signal: AbortSignal.timeout(8000) }),
+      count = (await r.json()).stargazers_count;
+    if (!r.ok || !(count >= 0)) return;
+    show(count);
+    localStorage.stars = JSON.stringify({ count, at: Date.now() });
+  } catch {}
+});
 
 // The liquid. liquid.water moves and draws it; this part says how much time went by and where the pointer is
 {
