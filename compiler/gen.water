@@ -444,6 +444,71 @@ fn settle(g: inout Gen, v: sink V, place: Expr, us: [Use]) -> V:
     return x
   g.own!(v)
 
+# ------------------------------------------------------------- expressions for a debugger
+
+fn is_after(a: Pos, b: Pos) -> Bool:
+  a.line > b.line or a.line == b.line and a.col > b.col
+# Compiles the debugger's expression as a function that has the variables here, before the statement at `pos`.
+fn probe(g: inout Gen, p: Prog, pos: Pos) -> () | Error:
+  g.probe.seen += 1
+  if g.probe.step == emit.FINDS:
+    # Without a statement before the place, it is the first one.
+    if g.probe.seen == 1 or not is_after(pos, g.probe.at) and not is_after(g.probe.last, pos):
+      g.probe.best = g.probe.seen
+      g.probe.last = pos
+    return ()
+  return if g.probe.seen != g.probe.best
+  let kept = g.fs
+  let origins = g.origins.len()
+  let level = g.top
+  let outside = g.fs[level].captures.len()
+  # It can look at the variables, but not change them.
+  for i in 0..g.fs[level].locals.len():
+    g.fs[level].locals[i].mutable = false
+  for i in 0..outside:
+    g.fs[level].captures[i].local.mutable = false
+  let sym = "$probe" + str(g.id!())
+  var fx = g.fx(STR, g.env(), emit.BY_REF)
+  fx.closed = "an expression"
+  g.push_fx!(fx)
+  let body = g.probe.body
+  let done = fun_body(&g, p, [], STR, body, true, "")
+  # Even an error is better explained by the capability that it is about.
+  for c in g.fs[g.top].captures:
+    if g.ts.is_cap(c.from.t) or g.ts.holds(c.from.t) or c.from.t == ARENA:
+      return fail("E130", body[0].pos, "`{c.from.name}` holds a capability, and an expression in the debugger has none")
+  for c in g.fs[level].captures[outside..g.fs[level].captures.len()]:
+    continue if not g.probe.uses.filter(l => l.name == c.from.name and l.mark == c.from.mark).is_empty()
+    return fail("E101", body[0].pos, "this function does not use `{c.from.name}`, so it is not there while it runs")
+  let sig = done else(e):
+    # Its advice is for the program's own text.
+    let i = e.msg.find("` cannot change") else:
+      return e
+    return fail(e.code, e.pos, e.msg[0..i] + "` cannot change here; the debugger only looks at the program")
+  let made = g.finish!(sym, sig, STR)
+  g.fs = kept
+  emit.cut(&g.origins, origins)
+  g.probe.built = sym
+  g.probe.vars = made.captures
+  ()
+# In place of the program's own entry point, one that runs the expression as often as the debugger asks.
+fn probe_program(g: inout Gen, p: Prog) -> () | Error:
+  return fail("E130", Pos(), "this place is not in the program that the compiler sees; start it again") if g.probe.built == ""
+  g.out = g.out.replace("function w $water_main()", "function w $unused_main()")
+  g.begin!()
+  for i in 0..g.probe.vars.len():
+    let c = g.probe.vars[i]
+    let size = g.ts.size(c.from.t)
+    let slot = g.l!("call $rt_probe_var(l {i}, l {size})")
+    if size > 0:
+      g.fix_part!(c.from.t, slot)
+    g.store_int!(slot, g.add!("%a", c.off))
+  g.end_unit!("$probe_take", "l %a")
+  drain(&g, p)?
+  let locked = lock(&g, p, [], "app")?
+  serve(&g, locked, "call $rt_probe_serve(l $probe_take, l {g.probe.built}, l {g.probe.vars.len()})")
+  ()
+
 # ------------------------------------------------------------- statements
 
 fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
@@ -536,6 +601,8 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     let from = g.fs[g.top].cleanups.len()
     let want = if last then w else DROP
     debug.at(&g, p, b[i].pos)
+    if g.probe.step > 0 and g.fs[g.top].sym == g.probe.sym:
+      probe(&g, p, b[i].pos)?
     if g.notes.on:
       let start = g.start()
       let done = stmt_in(&g, p, b, i, want, from)
@@ -1155,7 +1222,8 @@ fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos) -> [Str] 
 fn thunk(g: inout Gen, sym: Str, o: Op) -> Str:
   let key = "impl " + sym
   return g.helpers[key] if g.helpers.has(key)
-  let name = "$impl" + str(g.id!())
+  # A debugger finds the function by this name.
+  let name = "$impl" + str(g.id!()) + "_" + sym[1..sym.len()]
   g.helpers.set!(key, name)
   thunk_as(&g, sym, o, name)
   name
@@ -2293,6 +2361,8 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     test_guard(&g, p, a.guard, nexts[i])?
     var r = unit()
     let _ = debug.part(&g, p, a.body.pos)
+    if not a.block and a.role == 0 and g.probe.step > 0 and g.fs[g.top].sym == g.probe.sym:
+      probe(&g, p, a.body.pos)?
     if a.block:
       r = match a.body.kind:
         d: ast.Do -> block(&g, p, d.body, w)?
@@ -2772,7 +2842,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   if ret < 0:
     fresh.closed = "a function without a known result type"
   g.push_fx!(fresh)
-  debug.begin(&g, p, debug.inner(g), f.body[0].pos)
+  debug.begin(&g, p, sym, debug.inner(g), f.body[0].pos)
   let sig = fun_body(&g, p, ps, ret, f.body, true, "")?
   ret = g.fs[g.top].ret
   return fail("E105", f.name.pos, "a function cannot return `" + g.ts.show(ret) + "`") if g.ts.scoped(ret)
@@ -2903,7 +2973,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     fx.captures = captures
     fx.cap_size = size
     g.push_fx!(fx)
-    debug.begin(&g, p, "{g.ts.show(t)}.{op.name}", if absent then pos else x.funs[at].name.pos)
+    debug.begin(&g, p, sym, "{g.ts.show(t)}.{op.name}", if absent then pos else x.funs[at].name.pos)
     for c in captures:
       debug.captured(&g, g.top, c.local)
     g.task_ok = g.is_scope(t)
@@ -5196,6 +5266,7 @@ fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
   while true:
     g.vnext = 0
     g.changed = false
+    g.probe.seen = 0
     match t:
       j: emit.Job -> top_fun(&g, p, j)?
       c: ConstUse:
@@ -5218,10 +5289,10 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   let ret = ret_type(&g, p, f, env)?
   let fx = g.fx(ret, env, emit.NO_OUTER)
   g.push_fx!(fx)
-  if g.debug.on:
+  if g.debug.on or g.probe.step > 0:
     let own = if j.f.own >= 0 then g.ts.show(j.f.own) + "." else ""
     let inner = j.f.types[j.f.types.len() - f.generics.len()..j.f.types.len()].map(t => g.ts.show(t)).join(", ")
-    debug.begin(&g, p, own + f.name.s + (if inner == "" then "" else "<" + inner + ">"), f.name.pos)
+    debug.begin(&g, p, j.sym, own + f.name.s + (if inner == "" then "" else "<" + inner + ">"), f.name.pos)
   let sig = fun_body(&g, p, ps, ret, f.body, j.by_address, j.sym)?
   g.finish!(j.sym, sig, ret)
   ()
@@ -5234,11 +5305,11 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
     let ps = param_types(&g, p, ast.Fun(name: Name(s: "test", mark: 0, pos: t.pos), params: t.params), Env(module: module))?
     for x in ps:
       return fail("E120", x.name.pos, "a test with capabilities is not a property test, so it cannot take a `{g.ts.show(x.t)}`") if not g.ts.is_cap(x.t)
-    debug.begin(&g, p, "test \"" + reader.unescape(t.name) + "\"", t.pos)
+    debug.begin(&g, p, sym + "_live", "test \"" + reader.unescape(t.name) + "\"", t.pos)
     let sig = fun_body(&g, p, ps, UNIT, t.body, false, sym)?
     g.finish!(sym + "_live", sig, UNIT)
     return ()
-  debug.begin(&g, p, "test \"" + reader.unescape(t.name) + "\"", t.pos)
+  debug.begin(&g, p, sym, "test \"" + reader.unescape(t.name) + "\"", t.pos)
   var vs = []
   for x in t.params:
     let ty = x.ty else:
@@ -5757,6 +5828,8 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
     g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
     let locked = lock(&g, p, [], "macro ")?
     serve(&g, locked, "call $rt_comptime_serve(l $sites, l {n})")
+  if g.sites.is_empty() and g.probe.step == emit.BUILDS:
+    probe_program(&g, p)?
   let seen = debug.lines(&g)
   var code = seen + ir.reachable(g.cdefs + g.out)
   if code.contains("\n\tcall $rt_eval_run("):

@@ -47,7 +47,21 @@ lldb -o "command script import $(water lldb)" ./app
 ```
 
 The script makes `names` read `["one", "two"]` in place of an address, a length and a capacity. A line `command script import` with the path that
-`water lldb` prints loads it every time, if it is in `~/.lldbinit`. `breakpoint set --name rt_fail` stops at every panic. The lockdown stays on, and does not disturb a debugger. `expression` in LLDB reads C, not Water.
+`water lldb` prints loads it every time, if it is in `~/.lldbinit`. `breakpoint set --name rt_fail` stops at every panic. The lockdown stays on, and does not disturb a debugger. 
+
+The script has two commands of its own. `water EXPRESSION` prints the value of an expression of Water where the program stands, with its variables and functions, and
+`water-when N CONDITION` lets breakpoint `N` stop only when the condition is true:
+
+```
+(lldb) water-when 1 name == "bob" and items.len() > 3
+(lldb) water items.filter(i => i.price > 10).len()
+2
+```
+
+The compiler that built the program makes a small program of the expression, which takes about 40 ms the first time. It runs beside the one that is being debugged, without
+any capability, and gets copies of the memory that it asks for. So an expression cannot change anything, and a panic or an endless loop in it ends only itself, the
+latter after five seconds. What exists only inside of the program does not work: function values and channels. `frame variable` shows a capability with its
+limits and where it comes from, such as `Fs, read "config/**"` or `Log, handler at main.water:12`.
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
 commands. Cranelift is the default except for `build --release`, because it is the quickest at building. LLVM makes the fastest programs

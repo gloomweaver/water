@@ -206,6 +206,7 @@ struct Fx:
   debug: Bool = false  # whether a debugger gets to see it
   place: Str = ""  # the last `dbgloc`
   title: Str = ""  # what a debugger calls it
+  sym: Str = ""
 
 # A function with values for its type parameters: those of the struct around it, then its own.
 struct FnRef:
@@ -381,6 +382,21 @@ struct Seen:
   t: Int
   arg: Int
 
+# An expression that a debugger wants to know, at the statement where the program stopped
+const FINDS = 1
+const BUILDS = 2
+struct Probe:
+  step: Int = 0  # first, `FINDS` counts the statements before the place, and then `BUILDS` compiles at the last one
+  sym: Str = ""
+  at: Pos = Pos()
+  body: [ast.Stmt] = []
+  seen: Int = 0
+  best: Int = 0
+  last: Pos = Pos()
+  uses: [Local] = []  # what the function has from around it, all in all
+  built: Str = ""
+  vars: [Capture] = []
+
 struct Gen:
   ts: types.Types
   results: Map<Str, Result>
@@ -436,6 +452,7 @@ struct Gen:
   lent_fns: [LentFn] = []
   notes: notes.Notes = notes.Notes()
   debug: Debug = Debug()
+  probe: Probe = Probe()
   call_at: Pos = Pos()  # the name that is called
 
   # ---- writing IR
@@ -1231,6 +1248,8 @@ struct Gen:
     self.push_fx!(f)
   fn finish(self: inout Self, sym: Str, sig: Str, ret: Int) -> Fx:
     let f = self.pop_fx!()
+    if self.probe.step == FINDS and sym == self.probe.sym:
+      self.probe.uses = f.captures.map(c => c.from)
     let r = if self.ts.agg(ret) or ret == UNIT or ret == NEVER then "" else class_of(ret) + " "
     self.out += "function " + r + sym + "(" + sig + ") {{\n@start\n"
     self.out += f.allocs
@@ -1316,6 +1335,7 @@ struct Gen:
       "dump" -> self.dump_body!(h.t)
       "send" -> self.send_body!(p, h.t)
       "take" -> self.take_body!(p, h.t)
+      "fix" -> self.fix_body!(h.t)
       _ -> self.gen_body!(p, h.t)
     match h.kind:
       "copy" -> self.end_unit!(h.sym, "l %d, l %s")
@@ -1841,6 +1861,48 @@ struct Gen:
       self.o!("call $rt_take_below(l 8, l 1)")
     self.take_part!(t, self.element_of!(t, l, k.i))
     self.next!(k)
+
+  # ---- values of a program that a debugger has stopped
+
+  # The memory at `a` is a copy of a value there. Its addresses become some of this process.
+  fn fix_part(self: inout Self, t: Int, a: Str):
+    if self.ts.heap(t):
+      let h = self.helper!("fix", t)
+      self.o!("call {h}(l {a})")
+  fn fix_body(self: inout Self, t: Int):
+    let i = self.ts.all[t]
+    match i.kind:
+      STRUCT:
+        for f in i.fields:
+          self.fix_part!(f.ty, self.add!("%a", f.off))
+      UNION:
+        let tag = self.l!("loadl %a")
+        let end = self.label!()
+        for m in self.heaped(i.parts):
+          let no = self.when!(tag, m)
+          self.fix_part!(m, self.add!("%a", 8))
+          self.otherwise!(end, no)
+        self.done!(end)
+      ARRAY:
+        let l = self.view!("%a", i.n)
+        let k = self.each!(l)
+        self.fix_part!(i.parts[0], self.element_of!(i.parts[0], l, k.i))
+        self.next!(k)
+      LIST:
+        let size = self.ts.size(i.parts[0])
+        let fix = if self.ts.heap(i.parts[0]) then self.helper!("fix", i.parts[0]) else "0"
+        self.o!("call $rt_probe_list(l %a, l {size}, l {fix})")
+      SOA:
+        let row = self.all_columns(i.parts[0])
+        self.o!("call $rt_probe_soa(l %a, l {row})")
+        if self.ts.heap(i.parts[0]):
+          let k = self.each!("%a")
+          for c in self.heap_cells!(i.parts[0], "%a", k.i):
+            self.fix_part!(c.t, c.r)
+          self.next!(k)
+      FN -> self.o!("call $rt_probe_fn(l %a)")
+      CHAN -> ()
+      _ -> self.o!("call $rt_probe_str(l %a)")
 
   # ---- values from compile time
 

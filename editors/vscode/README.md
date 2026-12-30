@@ -8,7 +8,7 @@ Everything except the colors comes from the compiler itself, which the extension
 * Hover, completion, the parameters of a call, the outline
 * What a macro stands for: "Water: Expand Macro" shows the code of the call at the cursor beside it, and hovering over the call shows the start
 * `water fmt` as the formatter
-* Debugging: breakpoints, steps, and values as Water writes them
+* Debugging: breakpoints with conditions in Water, steps, values, expressions, and the capabilities of a function
 * Syntax highlighting
 
 ## Install
@@ -46,7 +46,13 @@ The program stops where it panics, or where a test fails, and says why at that l
 * A program that reads what you type needs `"runInTerminal": true`.
 * To attach, build with `water build --debug`. Other programs have no lines and no variables.
 * Ubuntu lets a debugger attach only to programs that it started itself. `sudo sysctl kernel.yama.ptrace_scope=0` changes that until the next start.
-* Conditions of breakpoints and the debug console read C expressions, not Water.
+* The condition of a breakpoint is an expression of Water, such as `name == "bob" and items.len() > 3`. So is what you type under Watch or into the debug
+  console, or select and hover over: `users.filter(u => u.age > 30).map(u => u.name)`. A log message takes them in braces: `{items.len()} left`.
+* An expression can call the program's functions, but it has no capabilities and cannot change a variable. It runs outside of the program, on a copy of
+  what it reads. If a condition cannot be decided, because of a mistake in it or a panic, the program stops there and says why.
+* A condition in a hot loop is slow, because the program stops for it each time: 20,000 rounds take about 7 seconds.
+* "Capabilities" in the Variables view lists what a function may do: where each capability comes from, and its limits.
+* In the debug console, a line that starts with a backtick is a command for LLDB.
 
 ## Safety
 

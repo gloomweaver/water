@@ -114,7 +114,7 @@ uses them. At the top of the module, with a number for each thing of a kind:
 * `dbg N fun "NAME", FILE, LINE` is a function as the source has it.
 * `dbg N var "NAME", TYPE, ARG` is a variable. `ARG` counts parameters from 1, and is 0 for other variables.
 * `dbg N type "NAME", SIZE, FORM...` is a type. The form is one of `int`, `uint`, `float`, `bool`, `char` and `address`, or `pointer`, `array`,
-  `struct` or `union` with the parts, which have their places and types.
+  `struct` or `union` with the parts, which have their places and types. An `address` can say what type is there.
 
 In functions:
 

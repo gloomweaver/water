@@ -1,11 +1,12 @@
 // Stands between VS Code and `lldb-dap`, and changes what only makes sense for C: a panic becomes an exception at its line, code without
-// a source stays closed, and there are no switches for exceptions of C++.
+// a source stays closed, and there are no switches for exceptions of C++. Expressions are Water, which `water_lldb.py` evaluates.
 const { spawn } = require('node:child_process')
 const fs = require('node:fs')
 const vscode = require('vscode')
 
 const OWN = 1 << 30 // numbers of requests that VS Code does not know of
-const MARK = 'water-panic: '
+const CAPABILITIES = 2 ** 30 // from this number on, groups of capabilities
+const MARK = 'water-answer: '
 
 class Adapter {
   constructor(path) {
@@ -13,6 +14,8 @@ class Adapter {
     this.onDidSendMessage = this.heard.event
     this.waiting = new Map()
     this.panics = new Map()
+    this.capabilities = []
+    this.ruled = new Set() // the breakpoints with a condition or a message
     this.files = new Map()
     this.next = OWN
     this.rest = Buffer.alloc(0)
@@ -67,12 +70,92 @@ class Adapter {
     })
   }
 
+  // What a function of `water_lldb.py` returns, or undefined if there is no answer
+  async script(call, frameId) {
+    const answer = await this.ask('evaluate', { expression: `\`script import json; print("${MARK}" + json.dumps(water_lldb.${call}))`, frameId, context: 'repl' })
+    // Older versions repeat the question in front of the answer.
+    try { return JSON.parse(answer.result.split(MARK).pop()) } catch { return undefined }
+  }
+
+  question(what, frameId) {
+    return this.script(`answer("${Buffer.from(JSON.stringify(what)).toString('hex')}")`, frameId)
+  }
+
+  respond(message, body, error) {
+    this.heard.fire({ type: 'response', seq: 0, request_seq: message.seq, command: message.command, success: !error, body, ...error ? { message: error } : {} })
+  }
+
+  // In the console, a backtick before the text makes it a command for LLDB.
+  async evaluate(message) {
+    const { expression, frameId, context } = message.arguments
+    if (frameId === undefined || expression.startsWith('`')) return this.write(message)
+    const answer = await this.question({ text: expression }, frameId)
+    if (!answer || answer.foreign || answer.variable) {
+      // For the console, LLDB would first look for a command with this name.
+      return this.write({ ...message, arguments: { ...message.arguments, context: context === 'repl' ? 'watch' : context } })
+    }
+    if (answer.error) return this.respond(message, undefined, answer.error)
+    this.respond(message, { result: answer.value, variablesReference: 0 })
+  }
+
+  // LLDB gets breakpoints without what only Water can decide. Until the script knows of it, their condition is never true.
+  async breakpoints(message) {
+    const asked = message.arguments.breakpoints || []
+    const hits = b => /^\s*\d+\s*$/.test(b.hitCondition || '') ? Number(b.hitCondition) : 0
+    const rule = b => !!(b.condition || b.logMessage || b.hitCondition)
+    const plain = asked.map(b => {
+      const { condition, logMessage, hitCondition, ...rest } = b
+      return rule(b) ? { ...rest, condition: '0' } : rest
+    })
+    const body = await this.ask(message.command, { ...message.arguments, breakpoints: plain })
+    if (!body) return this.respond(message, undefined, 'LLDB did not take the breakpoints.')
+    const known = body.breakpoints.map((b, i) => [b, asked[i]]).filter(([b, a]) => a && b.id !== undefined && (rule(a) || this.ruled.has(b.id)))
+    if (known.length) {
+      const wrong = await this.question({ rules: known.map(([b, a]) => [b.id, a.condition || '', a.logMessage || '', hits(a)]) }) || []
+      known.forEach(([b, a], i) => {
+        if (rule(a)) this.ruled.add(b.id)
+        else this.ruled.delete(b.id)
+        const why = wrong[i] || (a.hitCondition && !hits(a) ? 'A hit count is a whole number.' : '')
+        if (why) Object.assign(b, { verified: false, message: why })
+      })
+    }
+    this.respond(message, body)
+  }
+
+  // The capabilities of a function are a group of their own.
+  async scopes(message) {
+    const { frameId } = message.arguments
+    const body = await this.ask('scopes', message.arguments)
+    if (!body) return this.respond(message, undefined, 'There are no variables here.')
+    const known = await this.question({ capabilities: true }, frameId)
+    const at = body.scopes.findIndex(s => s.name === 'Locals')
+    this.locals = body.scopes[at]?.variablesReference
+    if (known?.length) {
+      const variablesReference = CAPABILITIES + this.capabilities.push(known) - 1
+      body.scopes.splice(at + 1, 0, { name: 'Capabilities', variablesReference, namedVariables: known.length, expensive: false })
+    }
+    this.respond(message, body)
+  }
+
+  async variables(message) {
+    const reference = message.arguments.variablesReference
+    const group = this.capabilities[reference - CAPABILITIES]
+    if (group) return this.respond(message, { variables: group.map(([name, value]) => ({ name, value, evaluateName: name, variablesReference: 0 })) })
+    if (reference !== this.locals) return this.write(message)
+    const body = await this.ask('variables', message.arguments)
+    if (!body) return this.respond(message, undefined, 'The variables cannot be read.')
+    this.respond(message, { ...body, variables: body.variables.filter(v => !/^(cap|limited) /.test(v.type || '')) })
+  }
+
   handleMessage(message) {
     const why = message.command === 'exceptionInfo' && this.panics.get(message.arguments.threadId)
     if (why) {
-      const body = { exceptionId: 'panic', description: why, breakMode: 'always' }
-      return this.heard.fire({ type: 'response', seq: 0, request_seq: message.seq, command: message.command, success: true, body })
+      return this.respond(message, { exceptionId: why.kind, description: why.text, breakMode: 'always' })
     }
+    if (message.command === 'scopes') return this.scopes(message)
+    if (message.command === 'variables') return this.variables(message)
+    if (message.command === 'evaluate') return this.evaluate(message)
+    if (/^set(Function)?Breakpoints$/.test(message.command)) return this.breakpoints(message)
     if (message.command === 'pause') this.pause(message.arguments)
     else if (/^(continue|next|step|disconnect|terminate)/.test(message.command)) this.pausing = false
     this.write(message)
@@ -97,6 +180,7 @@ class Adapter {
     }
     if (message.type === 'event' && message.event === 'stopped') {
       this.panics.clear()
+      this.capabilities = []
       return this.stopped(message)
     }
     // LLDB would restart the old program. Without its help, VS Code starts anew, which builds.
@@ -128,10 +212,15 @@ class Adapter {
       const top = await this.ask('stackTrace', { threadId, startFrame: 0, levels: 1 })
       const frame = top?.stackFrames[0]
       if (/^rt_fail\b/.test(frame?.name)) {
-        const answer = await this.ask('evaluate', { expression: `\`script print("${MARK}" + water_lldb.why)`, frameId: frame.id, context: 'repl' })
-        const why = answer?.result.split(MARK).pop().trim() || 'panic'
-        this.panics.set(threadId, why)
-        message.body = { ...message.body, reason: 'exception', description: 'Panic', text: why }
+        const text = await this.script('why', frame.id) || 'panic'
+        this.panics.set(threadId, { kind: 'panic', text })
+        message.body = { ...message.body, reason: 'exception', description: 'Panic', text }
+      } else if (this.ruled.size) {
+        const text = await this.question({ trouble: true }, frame?.id)
+        if (text) {
+          this.panics.set(threadId, { kind: 'This breakpoint cannot decide whether to stop', text })
+          message.body = { ...message.body, reason: 'exception', description: 'Breakpoint', text }
+        }
       }
     }
     this.heard.fire(message)

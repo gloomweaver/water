@@ -22,9 +22,9 @@ exports.tests = (folder, water, until) => {
     })
   })
   const line = async text => (await vscode.workspace.openTextDocument(uri)).getText().split('\n').findIndex(l => l.includes(text))
-  async function breakAt(text) {
+  async function breakAt(text, condition, hits, message) {
     vscode.debug.removeBreakpoints(vscode.debug.breakpoints)
-    if (text) vscode.debug.addBreakpoints([new vscode.SourceBreakpoint(new vscode.Location(uri, new vscode.Position(await line(text), 0)))])
+    if (text) vscode.debug.addBreakpoints([new vscode.SourceBreakpoint(new vscode.Location(uri, new vscode.Position(await line(text), 0)), true, condition, hits, message)])
   }
   const ask = (what, args) => vscode.debug.activeDebugSession.customRequest(what, args)
   async function stopped() {
@@ -97,6 +97,52 @@ exports.tests = (folder, water, until) => {
         const next = await stopped()
         assert.equal(next.frames[0].line, await line('  bigger') + 1)
         assert.equal((await values(next.frames[0])).bigger.value, 'Point(x: 3, name: "a!")')
+      })
+    },
+    async 'debugging: conditions, expressions and messages are Water'() {
+      const args = ['one', 'x yy', 'a bb ccc'] // the last one comes first
+      await breakAt('seen.set!', 'w.len() > 1 and words.any(x => x == "ccc")')
+      await session({ request: 'launch', program: file, args }, async () => {
+        const { frames, id } = await stopped()
+        const frameId = frames[0].id
+        assert.equal((await values(frames[0])).w.value, '"bb"')
+        const value = async (expression, context) => ask('evaluate', { expression, frameId, context })
+        for (const context of ['watch', 'hover', 'repl']) assert.equal((await value('words.map(x => x.len())', context)).result, '[1, 2, 3]')
+        assert.equal((await value('grow(Point(x: 1, name: "q"), 5)', 'watch')).result, 'Point(x: 6, name: "q!")')
+        const list = await value('words', 'watch')
+        assert.deepEqual(await inside(list), { '[0]': '"a"', '[1]': '"bb"', '[2]': '"ccc"' })
+        await assert.rejects(value('words.lem()', 'watch'), /`lem`/)
+        await assert.rejects(value('words[9]', 'watch'), /index 9 is out of range/)
+        await assert.rejects(value('io.print("x")', 'repl'), /has none/)
+        assert((await value('`breakpoint list', 'repl')).result.includes('Current breakpoints'))
+        const { scopes } = await ask('scopes', { frameId })
+        assert.deepEqual(scopes.slice(0, 2).map(s => s.name), ['Locals', 'Capabilities'])
+        assert.deepEqual(await inside(scopes[1]), { io: 'Stdio', env: 'Env' })
+        const own = await values(frames[0])
+        assert(own.words && !own.io && !own.env, 'a capability among the variables')
+        assert.equal((await value('io', 'hover')).result, 'Stdio')
+        // While it runs, a condition can change.
+        await breakAt('seen.set!', 'w == "yy"')
+        await new Promise(done => setTimeout(done, 500))
+        await ask('continue', { threadId: id })
+        assert.equal((await values((await stopped()).frames[0])).w.value, '"yy"')
+      })
+      await breakAt('seen.set!', 'w.size() > 1')
+      await session({ request: 'launch', program: file, args }, async () => {
+        const { id, reason } = await stopped()
+        assert.equal(reason, 'exception')
+        const why = await ask('exceptionInfo', { threadId: id })
+        assert(why.description.includes('w.size() > 1') && why.description.includes('`size`'), why.description)
+      })
+      await breakAt('seen.set!', undefined, '3')
+      await session({ request: 'launch', program: file, args }, async () => {
+        assert.equal((await values((await stopped()).frames[0])).w.value, '"ccc"')
+      })
+      await breakAt('seen.set!', 'w != "a"', undefined, 'saw "{w}" of {words.len()}')
+      await session({ request: 'launch', program: file, args }, async () => {
+        await until('the messages', () => output.includes('saw "one" of 1'))
+        assert(output.includes('saw "ccc" of 3') && !output.includes('saw "a"'), output)
+        assert.equal(stops.length, 0)
       })
     },
     async 'debugging: a program that reads from a terminal'() {

@@ -214,7 +214,7 @@ fn add_module(l: inout Loader, m: prog.Module, items: [ast.Item], file: Int, own
   l.p.mods.push!(m)
   if l.host.loose:
     l.items.push!(items)
-    l.homes.push!(file)
+  l.homes.push!(file)
   l.macros.push!(own)
 
 # The project around a folder, for tools that need no more than the file. None without one, or if it has an error.
@@ -908,6 +908,121 @@ fn compile(main: Str, entry: Int, release: Bool, debug: Bool, flags: [Str], limi
     s: Str -> s
     e: Error -> IoError(msg: l.show(e))
 
+# What a debugger asks: an expression, and the function and place where the program stopped
+struct Question:
+  sym: Str
+  file: Str
+  at: Pos
+  text: Str
+  kind: Str  # `condition`, `text` or `value`
+  build: Str  # what `stamp` said when the program was built
+# A program that answers it, and the variables that it needs, as JSON for the script in LLDB. `water_lldb.py` starts it.
+fn answer_in(main: Str, q: Question, entry: Int, flags: [Str], limit: Int, sys: cap System) -> json.Json:
+  var l = loader(flags, limit)
+  let made = probe(&l, main, q, entry)
+  for r in l.host.running.values():
+    sys.proc.stop(r.child)
+  var out: [json.Member] = []
+  match made:
+    a: Answer:
+      out.push!(json.Member(key: "exe", value: json.Json(value: a.exe)))
+      out.push!(json.Member(key: "vars", value: json.Json(value: a.vars.map(v => json.Json(value: [json.Json(value: v.name), json.Json(value: v.of)])))))
+    e: Error:
+      # What is wrong in the expression needs no place, because it is in sight.
+      out.push!(json.Member(key: "error", value: json.Json(value: if e.pos.file == l.sources.len() - 1 or e.pos.line == 0 then e.msg else l.show(e))))
+    e: IoError:
+      out.push!(json.Member(key: "error", value: json.Json(value: e.msg)))
+  json.Json(value: out)
+struct Asked:
+  name: Str
+  of: Str
+struct Answer:
+  exe: Str
+  vars: [Asked]
+fn probe(l: inout Loader, main: Str, q: Question, entry: Int, sys: cap System) -> Answer | Error | IoError:
+  load(&l, main)?
+  return IoError(msg: "the source has changed since this program was built; start it again") if q.build != stamp(l)
+  # Its module decides what the names mean.
+  var home = l.p.mods.len() - 1
+  var most = 0
+  for m in 0..l.homes.len():
+    # A module of C has no file.
+    let same = if l.homes[m] >= 0 then common(l.p.files[l.homes[m]], q.file) else 0
+    if same > most:
+      most = same
+      home = m
+  let me = l.p.mods[home]
+  var macros = Macros()
+  for x in l.macros[home].entries:
+    macros.set!(x.key, x.value)
+  let file = add_source(&l, "expression", q.text)
+  let from = Pos(file: file, line: 1, col: 1)
+  let read = reader.read(q.text, file)?
+  return fail("E000", from, "this is not one expression") if read.kids.len() != 1
+  let word = fn(kind: Int, text: Str) -> Node:
+    Node(kind: kind, pos: from, text: text)
+  let body = Node(kind: reader.BLOCK, pos: from, kids: read.kids)
+  let whole = Node(kind: reader.GROUP, pos: from, kids: [word(reader.ID, "fn"), word(reader.ID, "expression"), Node(kind: reader.PARENS, pos: from), body])
+  var value: [ast.Expr] = []
+  for it in expand(&l, Node(kind: reader.TOP, pos: from, kids: [whole]), me, macros)?:
+    let f = it.kind
+    if f is ast.Fun and f.body.len() == 1:
+      let e = f.body[0].kind
+      if e is ast.Expr:
+        value.push!(e)
+  return fail("E000", from, "only an expression has a value") if value.len() != 1
+  var first = value[0]
+  var before: [ast.Stmt] = []
+  if q.kind == "condition":
+    let name = ast.Name(s: "condition", mark: -1, pos: from)
+    let yes = ast.Ty(kind: ast.Path(pos: from, name: "Bool", mark: prog.SYSTEM))
+    before.push!(ast.Stmt(pos: from, kind: ast.Let(changes: false, name: name, ty: yes, value: first)))
+    first = ast.Expr(pos: from, kind: name)
+  # The answer comes in brackets. In a list, texts have quotes.
+  let list = ast.Expr(pos: from, kind: ast.ListOf(items: [first]))
+  let shown = ast.Call(of: [ast.Expr(pos: from, kind: ast.Name(s: "str", mark: prog.SYSTEM, pos: from))], args: [ast.Arg(value: list)])
+  before.push!(ast.Stmt(pos: from, kind: if q.kind == "text" then first else ast.Expr(pos: from, kind: shown)))
+  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
+  let sites = gen.program(&g, l.p, entry)?
+  var results = Map()
+  if not sites.sites.is_empty():
+    results = run_sites(&l, sites)?
+  # Compiled like the program itself, so that its functions have the same names.
+  var probe = emit.Probe(step: emit.FINDS, sym: q.sym, at: q.at, body: before)
+  var ts = replace(&g.ts, types.Types())
+  for step in [emit.FINDS, emit.BUILDS]:
+    ts.restart!()
+    let known = results
+    var again = emit.new(replace(&ts, types.Types()), known, false)
+    probe.step = step
+    again.probe = probe
+    let made = gen.program(&again, l.p, entry)?
+    ts = replace(&again.ts, types.Types())
+    probe = again.probe
+    if step == emit.BUILDS:
+      let exe = path.join(cache()?, "run-probe-" + fnv(made.ir))
+      if not exists(exe):
+        let own = exe + "-" + unique()
+        build(made.ir, own, l.flags, quick(), false, true)?
+        rename(own, exe)?
+      return Answer(exe: exe, vars: probe.vars.map(c => Asked(name: c.from.name, of: ts.show(c.from.t))))
+  IoError(msg: "no answer")
+# How many names at their ends two paths share. A debugger has its own way to write the rest.
+fn common(a: Str, b: Str) -> Int:
+  let xs = a.split("/")
+  let ys = b.split("/")
+  var n = 0
+  while n < min(xs.len(), ys.len()) and xs[xs.len() - 1 - n] == ys[ys.len() - 1 - n]:
+    n += 1
+  n
+# Changes with every file of the program.
+fn stamp(l: Loader) -> Str:
+  var all = ""
+  for x in l.sources:
+    all += "{x.text.len()} "
+    all += x.text
+  fnv(all)
+
 fn loader(flags: [Str], limit: Int) -> Loader:
   var l = Loader(flags: flags.filter(is_c_flag), limit: limit)
   l.p.unlocked = flags.contains("--no-lockdown")
@@ -979,7 +1094,14 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, debug: Bool, 
   var again = emit.new(ts, results, release)
   if debug:
     again.debug = emit.Debug(on: true, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
-  gen.program(&again, l.p, entry)?.ir
+  let code = gen.program(&again, l.p, entry)?.ir
+  if debug then code + built_with(l) else code
+# How this program is built and from what, so that a debugger can ask the same compiler about it
+fn built_with(l: Loader, sys: cap System) -> Str:
+  var all = [sys.env.program() ?? "", sys.env.get("PWD") ?? "", stamp(l)]
+  for a in sys.env.args():
+    all.push!(a)
+  "data $water_built = align 8 {{ b {emit.quoted(all.join("\n"))}, b 0 }}\n"
 fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
   var results = Map()
   let where = first.sites[0].pos
@@ -1169,6 +1291,8 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, debug: Bo
   else:
     write(source, code)?
     tool([helper(), source, made])?
+  if code.contains("call $rt_probe_serve("):
+    parts.push!(object(dir, "probe-" + fnv(files.PROBE), files.PROBE, ["-O2"], cc)?)
   if code.contains("\n\tcall $rt_eval_start()"):
     # The compiler for the code, which runs in a process of its own
     parts.push!(object(dir, "eval-" + fnv(files.EVAL), files.EVAL, ["-O2"], cc)?)
