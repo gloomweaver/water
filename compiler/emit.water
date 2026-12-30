@@ -311,6 +311,11 @@ fn take_int(b: Str, at: inout Int) -> Int:
 fn new(ts: sink types.Types, results: sink Map<Str, Result>, release: Bool) -> Gen:
   Gen(ts: ts, results: results, release: release)
 
+struct Opened:
+  name: Str
+  t: Int
+  pos: Pos
+
 # `comptime` code without a result is collected, and the output is then a program that runs it.
 struct Gen:
   ts: types.Types
@@ -351,6 +356,7 @@ struct Gen:
   task_uses: [TaskUse] = []
   # Whether the next read of a `Local.task` is allowed.
   task_ok: Bool = false
+  opens: [Opened] = []  # variables whose type the code after them settles
   borrows: Bool = false  # whether the next function literal only has to live as long as the call it is an argument of
   # The function behind a function value that captures nothing, by the value's address.
   code: Map<Str, Str> = Map<Str, Str>()
@@ -741,11 +747,16 @@ struct Gen:
     s
 
   # Converts to a wider union, or checks that the types agree.
-  fn conv(self: inout Self, v: sink V, t: Int, pos: Pos) -> V | Error:
+  fn conv(self: inout Self, p: Prog, v: sink V, t: Int, pos: Pos) -> V | Error:
     var x = v
     if x.t == NEVER or self.ts.same(x.t, t):
-      x.t = t
+      x.t = self.ts.real(t)
       return x
+    if self.ts.open(x.t) or self.ts.open(t):
+      for m in self.ts.members(t):
+        if self.ts.kind(m) == self.ts.kind(x.t) or self.ts.kind(m) == LATER or self.ts.kind(x.t) == LATER:
+          if self.ts.settle!(p, x.t, m, pos)?:
+            return self.conv!(p, x, t, pos)
     if self.ts.is_cap(x.t) and self.ts.covers(x.t, t):
       return self.project!(x, t)
     if self.ts.kind(t) == UNION and self.fits_in(x.t, t):
@@ -768,9 +779,9 @@ struct Gen:
     let bs = self.ts.members(b)
     not reader.any(self.ts.members(a), m => not self.ts.any_same(bs, m))
   # `w` is a type, ANY or DROP.
-  fn as_want(self: inout Self, v: sink V, w: Int, pos: Pos) -> V | Error:
+  fn as_want(self: inout Self, p: Prog, v: sink V, w: Int, pos: Pos) -> V | Error:
     if w >= 0:
-      return self.conv!(v, w, pos)
+      return self.conv!(p, v, w, pos)
     if w == DROP and v.t != NEVER:
       return V(t: UNIT, r: "0")
     v

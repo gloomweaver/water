@@ -243,6 +243,20 @@ place     = NAME | place '.' NAME | place '[' expr ']'
 
 ```
 
+**Types of variables:** The type after a name can be left out wherever the value has one: `let n = xs.len()`, `var best = find(xs, 7)`. `[]` and `Map()` do not say what they hold. A variable that starts as one of them gets its type from the first later use that says it:
+
+```water
+var names = []
+for user in users:
+  if not names.contains(user.name):
+    names.push!(user.name)
+
+```
+
+* Such a use stores or compares an element, or gives the variable to something with a known type: a parameter, a field, a result, or another variable. It is the first one in the order of the text, whether or not it runs, and all others must agree with it.
+* In front of that use, only `len`, `is_empty`, `clear` and conversion to text are allowed. Anything that needs the elements is an error there, and so is a block that ends without such a use (`E113`).
+* `None`, function literals and generic structs other than `Map` still need a type if their value does not say it: `var best: Int? = None`. The parameters and the result of a function and the fields of a struct always have written types.
+
 `_` is allowed as the name in `let` and `for`. The value of a `Block` is its last statement if that statement is an expression, and `()` otherwise.
 
 ### 2.5 Expressions

@@ -43,6 +43,7 @@ struct Info:
   known: Bool = false  # whether `fields` is filled
   fields: [Field] = []
   size: Int = -1
+  late: Bool = false  # whether a later use settled it
   align: Int = 8
   heap: Bool = false  # whether a value may own heap memory
   ptr: Bool = false  # whether a value may point into an arena
@@ -69,6 +70,15 @@ struct Env:
       s: ast.Slice -> self.uses(s.of[0])
       u: ast.Union -> reader.any(u.members, m => self.uses(m))
       _ -> false
+
+struct Pair:
+  from: Int
+  to: Int
+fn target(to: [Pair], t: Int) -> Int:
+  for x in to:
+    if x.from == t:
+      return x.to
+  t
 
 struct Open:
   module: Int
@@ -118,6 +128,7 @@ struct Types:
   tags: Int = 0
   depth: Int = 0  # of `check`
   pending: [Int] = []  # types without a layout
+  has_later: Bool = false
 
   fn scalar(self: inout Self, name: Str, size: Int, heap: Bool, ptr: Bool):
     self.enter!(name, Info(kind: SCALAR, key: name, size: size, align: min(max(size, 1), 8), heap: heap, ptr: ptr))
@@ -344,6 +355,8 @@ struct Types:
     out
   # Equal keys mean equal types. Union members are sorted, because their order has no meaning for identity.
   fn write(self, i: Info, key: Bool) -> Str:
+    if i.kind == LATER:
+      return if key then i.key else "_"
     if i.kind == SCALAR or i.kind == INTEGER:
       return i.key
     var ps = self.texts(i.parts, key)
@@ -370,6 +383,69 @@ struct Types:
       CAP -> "cap " + name + args
       CAPS -> if key then "cap {{" + ps.join(" + ") + "}}" else "cap " + name
       _ -> "Chan" + args
+
+  # ---- types that come from a later use
+
+  # A type that nothing has settled yet, such as that of the elements after `var xs = []`. The first use that says what it is
+  # overwrites its place in the table, and the places of the types that mention it.
+  fn later(self: inout Self) -> Int:
+    self.has_later = true
+    let key = "?" + str(self.all.len())
+    self.enter!(key, Info(kind: LATER, key: key, size: 8, heap: true, ptr: true))
+  # The usual number of a type that has been settled meanwhile
+  fn real(self, t: Int) -> Int:
+    if t >= 0 and self.all[t].late then self.all[t].canon else t
+  # Whether `t` mentions such a type
+  fn open(self, t: Int) -> Bool:
+    self.has_later and t >= 0 and (self.all[t].kind == LATER or reader.any(self.all[t].parts, m => self.open(m)))
+  fn mentions(self, t: Int, l: Int) -> Bool:
+    t == l or reader.any(self.all[t].parts, m => self.mentions(m, l))
+  # Makes `a` and `b` one type if only open types stand in the way.
+  fn settle(self: inout Self, p: Prog, a: Int, b: Int, pos: Pos) -> Bool | Error:
+    if self.same(a, b):
+      return true
+    if self.all[a].kind == LATER:
+      self.bind!(p, a, b, pos)?
+      return true
+    if self.all[b].kind == LATER:
+      self.bind!(p, b, a, pos)?
+      return true
+    let x = self.all[a]
+    let y = self.all[b]
+    if x.kind != y.kind or x.kind == UNION or x.id != y.id or x.n != y.n or x.parts.len() != y.parts.len():
+      return false
+    for i in 0..x.parts.len():
+      if not self.settle!(p, x.parts[i], y.parts[i], pos)?:
+        return false
+    true
+  fn bind(self: inout Self, p: Prog, l: Int, t: Int, pos: Pos) -> () | Error:
+    if self.mentions(t, l):
+      return reader.fail("E100", pos, "this would make a list or map that contains itself")
+    var to = [Pair(from: l, to: t)]
+    var i = 0
+    while i < self.all.len():
+      if self.all[i].kind != LATER and not reader.any(to, x => x.from == i) and reader.any(self.all[i].parts, m => reader.any(to, x => x.from == m)):
+        var n = self.all[i]
+        n.parts = n.parts.map(m => target(to, m))
+        n.known = false
+        n.fields = []
+        n.tag = 0
+        n.checked = false
+        if n.kind == STRUCT:
+          n.size = -1
+        to.push!(Pair(from: i, to: self.make!(n)))
+        # A type can stand in front of one that it mentions.
+        i = 0
+      else:
+        i += 1
+    self.finish!(p)
+    for x in to:
+      self.all[x.from] = self.all[x.to]
+      self.all[x.from].late = true
+    for x in to:
+      if not self.open(x.to):
+        self.check!(p, x.to, pos)?
+    ()
 
   # ---- layout
 

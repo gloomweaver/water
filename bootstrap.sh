@@ -3,7 +3,8 @@
 #   seed-2   the last version whose source the compiler in Rust can read, tagged in git. Rust builds the compiler in src/,
 #            and that one builds the seed's compiler/.
 #   seed-3   the last version whose source seed-2 can read. It knows optional types, `error`, `??`, `is` and `let ... else`.
-#   stage 1  compiler/ built by seed-3
+#   seed-4   the last version whose source seed-3 can read. It finds out by itself what `[]` and `Map()` hold.
+#   stage 1  compiler/ built by seed-4
 #   stage 2  compiler/ built by stage 1
 #   stage 3  compiler/ built by stage 2, which has to be the same file as stage 2
 # The result is target/bootstrap/water. The seeds stay there too, so that they are built only once. `--no-test` leaves out the tests.
@@ -42,7 +43,8 @@ seed() { # tag, compiler or nothing
 }
 seed seed-2 ""
 seed seed-3 "$out/seed-2"
-seed="$out/seed-3"
+seed seed-4 "$out/seed-3"
+seed="$out/seed-4"
 
 build() { # number, compiler
   echo "stage $1"

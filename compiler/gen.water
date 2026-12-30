@@ -287,6 +287,8 @@ fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
 
 # The element at the index `i`, after a check that there is one.
 fn item_place(g: inout Gen, p: Prog, b: Loc, i: Str, pos: Pos) -> Loc | Error:
+  if g.ts.open(b.t):
+    return unsettled(g, b.t, pos)
   let info = g.ts.all[b.t]
   var list = b.addr
   if info.kind == ARRAY:
@@ -399,8 +401,8 @@ fn keep(g: inout Gen, value: sink V, root: Root, e: Expr) -> V | Error:
   g.take!(x)
   x
 
-fn write(g: inout Gen, l: Loc, value: sink V, e: Expr) -> () | Error:
-  let c = g.conv!(value, l.t, e.pos)?
+fn write(g: inout Gen, p: Prog, l: Loc, value: sink V, e: Expr) -> () | Error:
+  let c = g.conv!(p, value, l.t, e.pos)?
   let v = keep(&g, c, l.root, e)?
   if l.row != "":
     let cells = g.row_cells!(l)
@@ -432,7 +434,12 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   let from = g.fs[g.top].cleanups.len()
   g.fs[g.top].blocks.push!(n)
   g.hold_texts!()
+  let opens = g.opens.len()
   let v = stmts(&g, p, b, w)?
+  for x in g.opens[opens..g.opens.len()]:
+    if g.ts.open(x.t):
+      return fail("E113", x.pos, "nothing here says what `{x.name}` holds; give it a type")
+  emit.cut(&g.opens, opens)
   g.fs[g.top].blocks.pop!()
   if g.ts.scoped(v.t):
     for i in n..g.fs[g.top].locals.len():
@@ -492,7 +499,7 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     if dead:
       v = never()
     else if last:
-      v = g.as_want!(v, want, b[i].pos)?
+      v = g.as_want!(p, v, want, b[i].pos)?
     # Declarations have ended their statement already, and their cleanups last as long as the block.
     if dead or not declares(b[i]):
       v = g.close!(from, v)
@@ -500,9 +507,9 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
       return v
   unit()
 
-fn give_back(g: inout Gen, v: sink V, pos: Pos) -> () | Error:
+fn give_back(g: inout Gen, p: Prog, v: sink V, pos: Pos) -> () | Error:
   let t = g.fs[g.top].ret
-  let c = g.conv!(v, t, pos)?
+  let c = g.conv!(p, v, t, pos)?
   var x = outlive(&g, c, pos, "the function returns")?
   # Returning a whole variable moves it.
   if x.shared != OWN and not x.whole:
@@ -535,9 +542,9 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       match r.value:
         e: Expr:
           let v = expr_ty(&g, p, e, t)?
-          give_back(&g, v, e.pos)?
+          give_back(&g, p, v, e.pos)?
         None:
-          give_back(&g, unit(), s.pos)?
+          give_back(&g, p, unit(), s.pos)?
       never()
     j: ast.Jump:
       jump(&g, j.out, s.pos)?
@@ -591,7 +598,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       var v = unit()
       if default_scope(&g, p, x.value)?:
         let made = new_scope(&g, p)
-        v = g.conv!(made, t, x.value.pos)?
+        v = g.conv!(p, made, t, x.value.pos)?
       else:
         let given = expr_ty(&g, p, x.value, t)?
         v = g.close!(from, given)
@@ -605,7 +612,7 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     t: ast.Ty:
       let want = g.ty!(p, t, l.name.pos)?
       if l.other.is_empty() then expr_ty(&g, p, l.value, want)? else with_else(&g, p, l, want)?
-    None -> if l.other.is_empty() then expr(&g, p, l.value, ANY)? else with_else(&g, p, l, ANY)?
+    None -> if l.other.is_empty() then untyped(&g, p, l.value)? else with_else(&g, p, l, ANY)?
   if v.t == NEVER:
     return never()
   if v.t == ARENA:
@@ -616,8 +623,29 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     v = own_of(&g, v, l.value)
   else if v.shared == VAR:
     v = settle(&g, v, l.value, walk.of_block(b[k + 1..b.len()]))
+  if g.ts.open(v.t):
+    g.opens.push!(emit.Opened(name: l.name.s, t: v.t, pos: l.value.pos))
   declare(&g, l.name, v, from, l.changes)
   unit()
+
+# The value of a variable without a type. What `[]` and `Map()` hold may become clear later.
+fn untyped(g: inout Gen, p: Prog, e: Expr) -> V | Error:
+  let x = e.kind
+  if x is ast.ListOf and x.items.is_empty():
+    let t = g.ts.later!()
+    let want = g.ts.list!(t)
+    return expr(&g, p, e, want)
+  if x is ast.Call and x.args.is_empty():
+    let n = x.of[0].kind
+    if n is Name and n.s == "Map":
+      let d = p.find(g.fs[g.top].env.module, n.s, n.mark)
+      if d is prog.Found and d.module == 0:
+        let k = g.ts.later!()
+        let v = g.ts.later!()
+        let want = g.ts.struct_of!(p, 0, "Map", [k, v])
+        g.ts.finish!(p)
+        return expr(&g, p, e, want)
+  expr(&g, p, e, ANY)
 
 # `let x = value else(why): ...` is a match with an arm for the value and one for everything else.
 fn with_else(g: inout Gen, p: Prog, l: ast.Let, want: Int) -> V | Error:
@@ -676,7 +704,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
       return ()
     let old = g.read!(l)
     v = arith(&g, p, a.op[0..a.op.len() - 1], old, v, pos)?
-  write(&g, l, v, a.value)
+  write(&g, p, l, v, a.value)
 
 fn jump(g: inout Gen, out: Bool, pos: Pos) -> () | Error:
   let i = g.fs[g.top].loops.len() - 1
@@ -741,6 +769,8 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
     l.life = v.life
     l.whole = v.whole
     l.lent = emit.NOTHING
+  if g.ts.open(l.t):
+    return unsettled(g, l.t, x.items.pos)
   if g.ts.is_map(l.t):
     l = l.part(entries_of(g, l.t), l.addr)
   g.fs[g.top].pins.push!(l.life)
@@ -823,25 +853,31 @@ fn both(g: inout Gen, p: Prog, a: Expr, b: Expr, w: Int, strict: Bool) -> [V] | 
     let y = expr(&g, p, b, w)?
     let x = expr(&g, p, a, y.t)?
     if strict:
-      return [g.conv!(x, y.t, a.pos)?, y]
+      return [g.conv!(p, x, y.t, a.pos)?, y]
     return [x, y]
   let x = expr(&g, p, a, w)?
   let y = expr(&g, p, b, x.t)?
   if strict:
-    return [x, g.conv!(y, x.t, b.pos)?]
+    return [x, g.conv!(p, y, x.t, b.pos)?]
   [x, y]
 
 # ------------------------------------------------------------- expressions
 
 # `w` is the type that the surrounding code wants, or ANY or DROP. The value may still have another type.
 fn expr(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
-  let v = value(&g, p, e, w)?
+  let known = if w >= 0 and g.ts.kind(w) == LATER then ANY else w
+  let v = value(&g, p, e, known)?
   if g.fs[g.top].dead:
     return never()
+  if g.ts.kind(v.t) == LATER:
+    return unsettled(g, v.t, e.pos)
   v
+# For uses that need to know a type that later code settles
+fn unsettled(g: Gen, t: Int, pos: Pos) -> Error:
+  fail("E113", pos, "nothing before this says what `" + g.ts.show(t) + "` holds; give the variable a type")
 fn expr_ty(g: inout Gen, p: Prog, e: Expr, t: Int) -> V | Error:
   let v = expr(&g, p, e, t)?
-  g.conv!(v, t, e.pos)
+  g.conv!(p, v, t, e.pos)
 
 fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   match e.kind:
@@ -960,7 +996,8 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
       if et < 0:
         et = v.t
       else:
-        v = g.conv!(v, et, x.pos)?
+        v = g.conv!(p, v, et, x.pos)?
+    et = g.ts.real(et)
     vs.push!(own_of(&g, v, x))
   if et < 0:
     return fail("E113", pos, "the element type of `[]` is not clear here; give the variable a type")
@@ -1075,7 +1112,7 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
   for d in x.done:
     g.fs[g.top].body += d.body
     if not d.dead and not empty:
-      var v = g.conv!(d.v, t, pos)?
+      var v = g.conv!(p, d.v, t, pos)?
       if fresh and v.shared != OWN:
         v = g.copy!(v)
       reg = max(reg, v.reg)
@@ -1129,11 +1166,12 @@ fn narrow(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Error
   match cond.kind:
     u: ast.Un if u.op == "not" -> narrow(&g, p, u.of[0], not yes, us)
     b: ast.Bin if b.op == (if yes then "and" else "or"):
-      let more = walk.of(cond)
-      if reader.any(more, u => u.change):
-        return ()
-      narrow(&g, p, b.sides[0], yes, us)?
-      narrow(&g, p, b.sides[1], yes, us)
+      # Neither side may change the variable.
+      var all = us
+      for u in walk.of(cond):
+        all.push!(u)
+      narrow(&g, p, b.sides[0], yes, all)?
+      narrow(&g, p, b.sides[1], yes, all)
     t: ast.TypeTest:
       let n = t.of[0].kind
       if n is Name:
@@ -1495,7 +1533,7 @@ fn comptime_value(g: inout Gen, p: Prog, c: ast.Comptime, want: Int, pos: Pos) -
   g.push_fx!(fx)
   let w = if want == DROP then ANY else want
   var v = expr(&g, p, c.of[0], w)?
-  v = if v.t == NEVER then unit() else g.as_want!(v, w, pos)?
+  v = if v.t == NEVER then unit() else g.as_want!(p, v, w, pos)?
   let made = v.t
   if not g.can_dump(v.t):
     return fail("E131", pos, "a `" + g.ts.show(v.t) + "` cannot be the result of `comptime`")
@@ -1554,6 +1592,8 @@ fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
   if b.op == "..=":
     hi.r = g.l!("add {hi.r}, 1")
   let l = loc(&g, p, of)?
+  if g.ts.open(l.t):
+    return unsettled(g, l.t, pos)
   let kind = g.ts.kind(l.t)
   if kind == ARRAY:
     return fail("E100", pos, "an array cannot be sliced; slice the copy that `.list()` gives")
@@ -1610,9 +1650,9 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
   if not compares:
     return arith(&g, p, o, x, y, pos)
   if g.ts.kind(x.t) == UNION:
-    let z = g.conv!(y, x.t, pos)?
+    let z = g.conv!(p, y, x.t, pos)?
     return compare(&g, o, x, z, pos)
-  let z = g.conv!(x, y.t, pos)?
+  let z = g.conv!(p, x, y.t, pos)?
   compare(&g, o, z, y, pos)
 
 fn is_comparison(o: Str) -> Bool:
@@ -1756,7 +1796,7 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
     why = g.copy!(why)
     why.reg = 0
   let cleanups = g.fs[g.top].cleanups
-  give_back(&g, why, pos)?
+  give_back(&g, p, why, pos)?
   g.fs[g.top].cleanups = cleanups
   g.fs[g.top].dead = false
   g.place!(ok)
@@ -1836,10 +1876,10 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       let want = g.union!(p, kept)
       r = expr(&g, p, a.body, want)?
       if not without(g, g.ts.side(r.t, true), kept).is_empty() and r.t != NEVER and not g.ts.fails(r.t):
-        r = g.conv!(r, want, a.body.pos)?
+        r = g.conv!(p, r, want, a.body.pos)?
     else:
       let y = expr(&g, p, a.body, w)?
-      r = g.as_want!(y, w, a.body.pos)?
+      r = g.as_want!(p, y, w, a.body.pos)?
     emit.cut(&g.fs[g.top].locals, mark)
     if owned:
       r = g.close!(last, r)
@@ -2245,7 +2285,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
     let pos = body[body.len() - 1].pos
     if gives == NEVER:
       return fail("E100", pos, "this function must not return")
-    give_back(&g, v, pos)?
+    give_back(&g, p, v, pos)?
   g.o!("hlt")
   sig.join(", ")
 fn param_origin(g: inout Gen, frame: Str, at: Int, c: Int) -> Int:
@@ -2770,6 +2810,10 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
       vs.push!(v)
   if vars.missing() != "":
     return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
+  for i in 0..vars.types.len():
+    if g.ts.open(vars.types[i]):
+      return unsettled(g, vars.types[i], pos)
+    vars.types[i] = g.ts.real(vars.types[i])
   let env = vars.env(f.module, f.own)
   let want = at_call(param_types(&g, p, fun, env), pos)?
   let ret = at_call(ret_type(&g, p, fun, env), pos)?
@@ -2788,10 +2832,10 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     let at = if i >= skip then slots[i - skip] else -1
     let where = if at >= 0 then args[at].value.pos else pos
     if want[i].mode == ast.INOUT:
-      if not g.ts.same(vs[i].t, t):
+      if not g.ts.settle!(p, vs[i].t, t, where)?:
         return fail("E100", where, "expected `" + g.ts.show(t) + "`, found `" + g.ts.show(vs[i].t) + "`")
     else:
-      vs[i] = g.conv!(vs[i], t, where)?
+      vs[i] = g.conv!(p, vs[i], t, where)?
       if want[i].mode == ast.SINK:
         if i < skip:
           vs[i] = sink_arg(&g, vs[i], re, in_map)?
@@ -3528,6 +3572,15 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     return unit()
   if i.kind != LIST:
     return NO_METHOD
+  let open = g.ts.open(t)
+  if m == "is_empty" and open:
+    marked(m, false, amp, pos)?
+    takes(0, args, m, pos)?
+    let n = g.cell!(l.addr, 8)
+    let r = g.flag!("ceql {n}, 0")
+    return V(t: BOOL, r: r)
+  if open and (m == "pop" or m == "get" or m == "swap"):
+    return unsettled(g, t, pos)
   if m == "pop" or m == "get":
     marked(m, m == "pop", amp, pos)?
     return pop_or_get(&g, p, l, b, m, args, pos)
@@ -3545,9 +3598,11 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
 
 # `&list.push(value)`, for a list or an SoA of the type `t`
 fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -> () | Error:
-  let e = g.ts.part(t, 0)
   let rows = g.ts.kind(t) == SOA
-  let given = expr_ty(&g, p, a, e)?
+  let item = g.ts.part(t, 0)
+  let given = expr_ty(&g, p, a, item)?
+  # The value may have settled the type.
+  let e = g.ts.real(item)
   let l = place_for_change(&g, p, b)?
   let old = arena_on(&g, mem)
   let v = keep(&g, given, l.root, a)?
@@ -3710,13 +3765,13 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
       i += 1
     var v = unit()
     if i < places.len():
-      let c = g.conv!(vs[i], x.ty, pos)?
+      let c = g.conv!(p, vs[i], x.ty, pos)?
       v = own_of(&g, c, args[i].value)
     else:
       let d = s.fields[k].default else:
         return fail("E118", pos, "missing field `" + x.name + "`")
       v = constant(&g, p, m, None, d, x.ty, "field {name}.{x.name}")?
-    v = g.conv!(v, x.ty, pos)?
+    v = g.conv!(p, v, x.ty, pos)?
     v = g.own!(v)
     g.take!(v)
     reg = max(reg, v.reg)
@@ -3855,9 +3910,9 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
     exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])])?
     sides = both(&g, p, b.sides[0], b.sides[1], ANY, false)?
     if g.ts.kind(sides[0].t) == UNION:
-      sides[1] = g.conv!(sides[1], sides[0].t, a.pos)?
+      sides[1] = g.conv!(p, sides[1], sides[0].t, a.pos)?
     else:
-      sides[0] = g.conv!(sides[0], sides[1].t, a.pos)?
+      sides[0] = g.conv!(p, sides[0], sides[1].t, a.pos)?
     let c = compare(&g, op, sides[0], sides[1], a.pos)?
     g.jnz!(c.r, ok, bad)
     g.fs[g.top].multi.pop!()
