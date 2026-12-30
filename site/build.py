@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Makes the page: target/site/index.html, one file with everything in it. README.md says what it needs."""
+"""Makes the page in site/public, from what it puts into target/site. README.md says what it needs."""
 import base64, html, json, os, re, shutil, subprocess, sys, textwrap
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -9,6 +9,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = ROOT / "target/site"
 GITHUB = "https://github.com/gloomweaver/water"
+ADDRESS = os.environ.get("ADDRESS", "")  # where the page is, such as https://example.org: some sites need it to find the picture for a link
+ABOUT = "Water is a small programming language that compiles to native programs, without a garbage collector and without lifetimes to write down."
 LIVE = "menu search longest tank tank_fixed errs cap".split()  # the programs that run in the page
 TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
 
@@ -49,7 +51,8 @@ def wasm(source, runtime, *opt):
     shutil.rmtree(d, ignore_errors=True)
     d.mkdir(parents=True)
     # The native program is not needed, and the one of the pictures cannot be linked. The LLVM text stays in the cache folder.
-    log = sh(WATER, "build", "--release", "--backend=llvm", source, "-o", d / "native", env={**os.environ, "WATER_KEEP": "1", "XDG_CACHE_HOME": str(d)})
+    # Its panic messages have the path as it is given here, so it is given without a folder.
+    log = sh(WATER, "build", "--release", "--backend=llvm", source.name, "-o", d / "native", cwd=source.parent, env={**os.environ, "WATER_KEEP": "1", "XDG_CACHE_HOME": str(d)})
     text = next(d.rglob("out.ll"), None)
     if not text:
         sys.exit(log.stdout + log.stderr)
@@ -191,7 +194,10 @@ def page(rec, err, programs):
     ])
     return f"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><title>Water language</title>
-<meta name="description" content="Water is a small programming language that compiles to native programs, without a garbage collector and without lifetimes to write down.">
+<meta name="description" content="{ABOUT}">
+<meta property="og:type" content="website"><meta property="og:title" content="Water language"><meta property="og:description" content="{ABOUT}">
+<meta property="og:image" content="{ADDRESS}/preview.jpg">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">
 <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="{ICON}">
 <!-- Fonts: OpenMono (c) Renzhi Li, Ahmed Hatem, Anomaly. Anton (c) The Anton Project Authors. Both under the SIL Open Font License 1.1, https://openfontlicense.org -->
 <!-- The liquid follows a program under this license:
@@ -223,5 +229,9 @@ with ThreadPoolExecutor() as pool:
     jobs["art"] = pool.submit(wasm, HERE / "page/art.water", HERE / "page/art.c", *asyncify)
     list(pool.map(native, [*LIVE, "tasks"]))
     text = page(record(), messages(), {n: j.result() for n, j in jobs.items()})
-(OUT / "index.html").write_text(text)
-print(f"{(OUT / 'index.html').relative_to(ROOT)}: {len(text) // 1024} KB")
+PUBLIC = HERE / "public"
+shutil.rmtree(PUBLIC, ignore_errors=True)
+PUBLIC.mkdir()
+(PUBLIC / "index.html").write_text(text)
+shutil.copy(HERE / "page/preview.jpg", PUBLIC)
+print(f"{(PUBLIC / 'index.html').relative_to(ROOT)}: {len(text) // 1024} KB")
