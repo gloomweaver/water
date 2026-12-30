@@ -27,7 +27,7 @@ print(f"compiler                {size(WATER)[0]:8.0f} KiB, stripped {size(WATER)
 BACKENDS = ["qbe", "cranelift"]
 CLIF = os.path.join(os.path.dirname(WATER), "water-cranelift")
 print("\nms             lines   to IR   qbe+as  cranelift  link   build: qbe  cranelift   compiler MiB   KiB: qbe  cranelift")
-with open(f"{TMP}/hello.water", "w") as f: f.write('fn main(io: cap Io):\n  io.print("hello")\n')
+with open(f"{TMP}/hello.water", "w") as f: f.write('fn main(io: cap Stdio):\n  io.print("hello")\n')
 subprocess.run(["cc", "-O2", "-c", "-o", f"{TMP}/rt.o", "runtime/rt.c"], check=True, cwd=ROOT)
 exe = {}
 for name, src, flags in [("hello", f"{TMP}/hello.water", []), ("sqlite", "examples/sqlite.water", ["-lsqlite3"]), ("server", "examples/server.water", []), ("json test", "tests/run/json.water", [])]:

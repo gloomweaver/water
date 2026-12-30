@@ -32,7 +32,13 @@ const lines = [
   ['  let after = 1', { let: 'storage.type', after: 'variable.other.definition', '!html': 'after' }],
   ['  w!:', { w: 'entity.name.function.macro' }],
   ['    it\'s "raw" # text', { raw: 'string.unquoted.raw', text: 'string.unquoted.raw' }],
-  ['const MAX_SIZE = 1_000', { const: 'storage.type', '1_000': 'constant.numeric' }]
+  ['const MAX_SIZE = 1_000', { const: 'storage.type', '1_000': 'constant.numeric' }],
+  ['fn go(p: CPtr, ffi: cap Ffi.Unsafe) -> Never:', { cap: 'storage', Ffi: 'type', Unsafe: 'type', Never: 'type' }],
+  ['impl Log for Quiet:', { impl: 'storage.type', Log: 'entity.name.type', for: 'storage.type', Quiet: 'entity.name.type' }],
+  ['  private n: Int = 0', { private: 'storage.modifier', n: 'variable', Int: 'support.type' }],
+  ['  let private = 1', { private: 'variable.other.definition' }],
+  ['  fs.read(p) else(e):', { else: 'keyword.control', e: 'variable' }],
+  ['  return FsError.Denied(msg: "x")', { FsError: 'type', Denied: 'type' }]
 ]
 
 async function main() {

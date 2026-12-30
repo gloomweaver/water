@@ -3,7 +3,7 @@ import std.http
 const SEC: Int = 1_000_000_000
 
 # Sends exactly `text` and gives the whole answer in one line.
-fn raw(port: Int, text: Str, net: cap Net) -> Str | IoError:
+fn raw(port: Int, text: Str, net: cap Net) -> Str | NetError:
   let c = net.connect("127.0.0.1", port, 5 * SEC)?
   net.write(c, text)?
   var got = ""
@@ -29,13 +29,13 @@ fn min(a: Int, b: Int) -> Int:
     return a
   b
 
-fn show(r: http.Response | http.HttpErr | IoError) -> Str:
+fn show(r: http.Response | http.HttpErr | NetError) -> Str:
   match r:
     r: http.Response -> str(r.status, [r.header("content-type")], [r.body])
     e: http.HttpErr -> "http: " + e.msg
-    e: IoError -> "io: " + e.msg
+    e: NetError -> "io: " + e.msg
 
-fn client(port: Int, io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
+fn client(port: Int, io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
   let at = "http://localhost:" + str(port)
   io.print(show(http.get(at + "/echo", net)))
   io.print(show(http.post(at + "/echo", "some text", "text/plain", net)))
@@ -53,7 +53,7 @@ fn client(port: Int, io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
   let odd = http.Request(url: at, headers: [http.Header(name: "A", value: "b\nc")])
   io.print(show(http.send(odd, http.Limits(), net)))
 
-fn attacks(port: Int, io: cap Io, net: cap Net) -> () | IoError:
+fn attacks(port: Int, io: cap Stdio, net: cap Net) -> () | NetError:
   let host = " /echo HTTP/1.1\r\nHost: a\r\n"
   for text in [
     "GET / HTTP/1.1\r\n\r\n",
@@ -85,20 +85,20 @@ fn attacks(port: Int, io: cap Io, net: cap Net) -> () | IoError:
 fn fixed(answer: Str) -> Str:
   var left = answer
   with net: Net:
-    fn connect(host: Str, port: Int, timeout: Int) -> Conn | IoError:
+    fn connect(host: Str, port: Int, timeout: Int) -> Conn | NetError:
       Conn(id: 0, peer: host)
-    fn listen(host: Str, port: Int) -> Listener | IoError:
-      IoError(msg: "no")
-    fn accept(l: Listener, timeout: Int) -> Conn | None | IoError:
+    fn listen(host: Str, port: Int) -> Listener | NetError:
+      NetError.Other(addr: host, msg: "no")
+    fn accept(l: Listener, timeout: Int) -> Conn | None | NetError:
       None
-    fn read(c: Conn, max: Int) -> Str | IoError:
+    fn read(c: Conn, max: Int) -> Str | NetError:
       # One byte at a time, so that every way to split the answer works.
       if left.is_empty():
         return ""
       let s = left[0..1]
       left = left[1..left.len()]
       s
-    fn write(c: Conn, data: Str) -> () | IoError:
+    fn write(c: Conn, data: Str) -> () | NetError:
       ()
     fn finish(c: Conn) -> ():
       ()
@@ -108,7 +108,7 @@ fn fixed(answer: Str) -> Str:
       ()
   show(http.get("http://test/", net))
 
-fn serve(l: Listener, net: cap Net) -> () | IoError:
+fn serve(l: Listener, net: cap Net) -> () | NetError:
   with app: http.App:
     fn handle(req: http.Request) -> http.Response:
       if req.url == "/stop":
@@ -116,7 +116,7 @@ fn serve(l: Listener, net: cap Net) -> () | IoError:
       page(req)
   http.serve(l, http.Limits(body: 500000, tasks: 4, timeout: 5 * SEC), app, net)
 
-fn crowd(port: Int, io: cap Io, net: cap Net):
+fn crowd(port: Int, io: cap Stdio, net: cap Net):
   with scope: Scope = Scope.default()
   for _ in 0..40:
     scope.spawn(fn():
@@ -125,7 +125,7 @@ fn crowd(port: Int, io: cap Io, net: cap Net):
         io.print(r)
     )
 
-fn both(l: Listener, io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
+fn both(l: Listener, io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
   let ended = Chan.new<Bool>(1)
   with scope: Scope = Scope.default()
   scope.spawn(fn():
@@ -137,7 +137,7 @@ fn both(l: Listener, io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
   io.print(show(http.get("http://127.0.0.1:" + str(l.port) + "/stop", net)))
   io.print(str(ended.recv()))
 
-fn main(io: cap Io, net: cap Net) -> () | http.HttpErr | IoError:
+fn main(io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
   for s in [
     "HTTP/1.1 200 OK\r\n\r\nuntil the end",
     "HTTP/1.0 200\r\nContent-Length: 2\r\n\r\nabc",

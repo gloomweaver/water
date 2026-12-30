@@ -1,0 +1,56 @@
+# The capabilities of the system and their errors.
+fn kind(e: FsError) -> Str:
+  match e:
+    FsError.Denied -> "denied"
+    FsError.NotFound -> "not found"
+    FsError.Exists -> "exists"
+    FsError.Other -> "other"
+
+fn first(path: Str, fs: cap Fs) -> Str | IoError:
+  fs.read(path) else(e):
+    return IoError(msg: "{kind(e)}: {e.path}")
+
+fn files_(dir: Str, io: cap Stdio, fs: cap Fs) -> () | FsError:
+  fs.make_dir(dir)?
+  io.print(str(first("/no/such", fs)))
+  match fs.make_dir(dir):
+    e: FsError -> io.print("{kind(e)} {e.path == dir}")
+    () -> io.print("?")
+  let bad = fs.read("a\0b") else(e):
+    io.print(kind(e))
+    return fs.remove(dir)
+  io.print(bad)
+
+fn main(io: cap Stdio, fs: cap Fs, net: cap Net, proc: cap Proc, env: cap Env, rand: cap Rand) -> () | FsError | NetError | IoError:
+  if not env.args().is_empty():
+    io.print(str(io.read_line(), io.read(4)?, io.read(10)?, io.read(10)?, io.read_line()))
+    io.print("last")
+    proc.exit(7)
+  files_("/tmp/water-caps-{rand.bits()}")?
+  let l = net.listen("127.0.0.1", 0)?
+  match net.listen("127.0.0.1", l.port):
+    Listener -> io.print("?")
+    e: NetError -> io.print("{e is NetError.Other}")
+  net.stop(l)
+  match net.connect("127.0.0.1", l.port, 1_000_000_000):
+    NetError.Refused -> io.print("refused")
+    _ -> io.print("?")
+  match proc.run(["no-such-program"]):
+    e: ProcError.NotFound -> io.print("no program {e.program}")
+    _ -> io.print("?")
+  match env.get("WATER_NO_SUCH_NAME"):
+    e: EnvError.Missing -> io.print(e.msg)
+    _ -> io.print("?")
+  io.print(env.get("WATER_NO_SUCH_NAME") ?? "none")
+
+  with fake: Fs:
+    fn read(path: Str) -> Str | FsError:
+      if path == "a" then "text" else FsError.NotFound(path: path, msg: path + ": not here")
+  io.print(str(first("a", fake), first("b", fake)))
+
+  io.write("no line end, ")?
+  io.write("then one\n")?
+  let me = env.program().expect("a path")
+  let r = proc.capture([me, "again"], "one\ntwo three\n") else(e):
+    return IoError(msg: e.msg)
+  io.print(str(r))

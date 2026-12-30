@@ -124,8 +124,10 @@ fn read_all(from: File, out: Chan<Str>, files: cap Files):
   out.close()
 
 fn serve(sys: cap driver.System) -> Int | IoError:
-  let input = sys.files.open("/dev/stdin")?
-  let output = sys.files.append("/dev/stdout")?
+  let input = sys.files.open("/dev/stdin") else(e):
+    return IoError(msg: e.msg)
+  let output = sys.files.append("/dev/stdout") else(e):
+    return IoError(msg: e.msg)
   let ch = Chan.new<Str>(1024)
   var st = State()
   st.cache = driver.cache() ?? ""
@@ -362,18 +364,19 @@ fn after(p: Pos, len: Int) -> Pos:
 # ---- programs
 
 fn analyse(st: State, main: Str, text: Str, want: Pos, sys: cap driver.System) -> View:
-  with fs: Fs:
-    fn read(path: Str) -> Str | IoError:
-      return text if path == main
-      return st.docs[path].text if st.docs.has(path)
-      sys.fs.read(path)
-    fn write(path: Str, data: Str) -> () | IoError:
-      sys.fs.write(path, data)
-  let x = driver.look(main, root_of(main, text), st.flags, LIMIT)
+  var open = texts(st)
+  open.set!(main, text)
+  let x = driver.look(main, root_of(main, text, open), st.flags, LIMIT, open)
   let i = look.index(x, want)
   View(tick: st.tick, x: x, i: i)
+# What the editor has open, saved or not
+fn texts(st: State) -> Map<Str, Str>:
+  var out = Map()
+  for k in st.docs.keys():
+    out.set!(k, st.docs[k].text)
+  out
 # Imports start at the folder of the program's main file, which can be any folder around this file.
-fn root_of(main: Str, text: Str, fs: cap Fs) -> Str:
+fn root_of(main: Str, text: Str, open: Map<Str, Str>, fs: cap Fs) -> Str:
   let own = driver.folder(main)
   for line in text.lines():
     continue if not line.starts_with("import ")
@@ -381,7 +384,7 @@ fn root_of(main: Str, text: Str, fs: cap Fs) -> Str:
     continue if name == "" or name.starts_with("std.")
     var dir = own
     while true:
-      return dir if fs.read(path.join(dir, name.replace(".", "/") + ".water")).has_value()
+      return dir if driver.read_open(open, path.join(dir, name.replace(".", "/") + ".water")).has_value()
       break if dir == "" or dir == "/"
       dir = driver.folder(dir[0..dir.len() - 1])
   own
@@ -431,14 +434,8 @@ fn token_len(i: look.Index, p: Pos) -> Int:
 
 fn formatted(st: State, file: Str, sys: cap driver.System) -> Json:
   let old = st.docs[file].text
-  with fs: Fs:
-    fn read(path: Str) -> Str | IoError:
-      return st.docs[path].text if st.docs.has(path)
-      sys.fs.read(path)
-    fn write(path: Str, data: Str) -> () | IoError:
-      sys.fs.write(path, data)
   # Text with an error stays as it is. The error is on the screen already.
-  let new = fmt.format(old, driver.known_rules(file, old)) else:
+  let new = fmt.format(old, driver.known_rules(file, old, texts(st))) else:
     return list([])
   return list([]) if new == old
   # Only the lines that differ, so that the cursor stays where it is
@@ -513,6 +510,8 @@ fn head(i: look.Index, p: Pos) -> Str:
     for c in 0..end:
       depth += Int(t[c] == 40 or t[c] == 91) - Int(t[c] == 41 or t[c] == 93)
     break if depth <= 0
+  if p.file == 0 and out == "cap FfiUnsafe:":
+    return "cap " + prog.FFI
   if out.ends_with(":") then out[0..out.len() - 1] else out
 # A comment starts with `# ` or `#` alone.
 fn code_end(t: Str) -> Int:
@@ -613,7 +612,7 @@ fn hover(v: View, p: Pos) -> Json:
   let given = v.x.g.notes.given.get(notes.key(t.pos))
   if given is notes.Given:
     what += (if what == "" then "" else "\n\n") + "Gets " + given_names(v, given, true) + " without naming it."
-  obj([m("contents", obj([m("kind", s("markdown")), m("value", s("```water\n{how}\n```" + (if what == "" then "" else "\n\n{what}")))])), m("range", range(v.i, t.pos, t.len))])
+  obj([m("contents", obj([m("kind", s("markdown")), m("value", s("```water\n{how.replace("FfiUnsafe", prog.FFI)}\n```" + (if what == "" then "" else "\n\n{what}")))])), m("range", range(v.i, t.pos, t.len))])
 fn given_names(v: View, g: notes.Given, whole: Bool) -> Str:
   var out = []
   for k in 0..g.names.len():
@@ -1034,7 +1033,7 @@ fn completion(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
     from -= 1
   let before = l[0..from]
   return list([]) if in_comment(before)
-  return imports(root_of(file, text), before) if before.starts_with("import ")
+  return imports(root_of(file, text, texts(st)), before) if before.starts_with("import ")
   # The name is not finished, and could be a reserved word so far. This makes it an ordinary one.
   lines[row] = l[0..end] + "zz_" + l[end..l.len()]
   let at = Pos(file: 1, line: row + 1, col: look.width(before) + 1)
@@ -1066,7 +1065,7 @@ fn completion(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
     out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
   for d in v.i.defs:
     continue if d.pos.file > 1 or d.parent >= 0 or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
-    continue if d.pos.file == 0 and is_helper(d.name)
+    continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name) or types.renamed(d.name) != "")
     seen.set!(d.name, true)
     out.push!(declared(v, d, if d.pos.file == 1 then "1" else "3"))
   # Macros of imported modules go by their plain names.
@@ -1095,7 +1094,7 @@ fn named_before(l: Str, dot: Int) -> Bool:
 fn is_helper(name: Str) -> Bool:
   for x in ["native_", "list_", "str_", "union_", "chan_"]:
     return true if name.starts_with(x)
-  name == "merge_runs" or name == "first_bit" or name == "net_conn" or name == "file_open" or name == "path_error" or name == "words" or name == "process" or name == "is_space"
+  name == "merge_runs" or name == "first_bit" or name == "net_conn" or name == "file_open" or name == "path_error" or name == "fs_open" or name.starts_with("proc_") or name.ends_with("_error") or name == "words" or name == "process" or name == "is_space"
 
 fn declared(v: View, d: look.Def, order: Str) -> Json:
   let kind = match d.kind:
@@ -1237,6 +1236,9 @@ fn actions(st: State, file: Str, p: Json) -> Json:
         out.push!(action("Replace with `_`", uri, at(d, "range"), "_", d))
       "W002":
         out.push!(action("Remove this import", uri, obj([m("start", point(row, 0)), m("end", point(row + 1, 0))]), "", d))
+      "W005":
+        let new = text_at(d, "message").split("`").get(3) ?? ""
+        out.push!(action("Change to `{new}`", uri, at(d, "range"), new, d))
       "W003":
         let k = l.find("var ")
         if k is Int:
@@ -1252,7 +1254,7 @@ fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
 # Prints errors and warnings of a file and gives how many there are.
 fn lint(file: Str, flags: [Str], limit: Int, io: cap Io, sys: cap driver.System) -> Int:
   let text = sys.fs.read(file) ?? ""
-  let x = driver.look(file, root_of(file, text), flags, limit)
+  let x = driver.look(file, root_of(file, text, Map()), flags, limit, Map())
   let i = look.index(x, Pos())
   var count = 0
   let std = file == "std/prelude.water" or file.ends_with("/std/prelude.water")

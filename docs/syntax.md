@@ -228,7 +228,7 @@ typearg   = type | INT
 
 ```
 
-`A | B` is a union, `[T]` is a slice, and `()` is the unit type. A function type's return type consumes everything to its right: `fn() -> A | B` returns a union. `T?` is short for `T | None`, where `None` is built in and has one value, also written `None`. The `?` belongs to the single type before it, so `fn() -> Int?` returns an `Int?`, and `A | B?` is `A | B | None`. A name followed by `( )` is a macro call that must expand to one type (section 2.8).
+`A | B` is a union, `[T]` is a slice, and `()` is the unit type. A function with `-> Never` does not return, like `proc.exit(1)`; `Never` stands nowhere else. A function type's return type consumes everything to its right: `fn() -> A | B` returns a union. `T?` is short for `T | None`, where `None` is built in and has one value, also written `None`. The `?` belongs to the single type before it, so `fn() -> Int?` returns an `Int?`, and `A | B?` is `A | B | None`. A name followed by `( )` is a macro call that must expand to one type (section 2.8).
 
 ### 2.4 Statements
 
@@ -432,7 +432,7 @@ fn load(path: Str, fs: cap Fs) -> Config | NotFound | BadLine:
 * A failure that was allocated in an arena is copied out when `?` returns it, and before the `Block` of an `else(err)` runs.
 * `x.value_or(b)`, `x.has_value()` and `x.expect(msg)` divide a union in the same way.
 
-The same `else` can follow an expression on its own, if its value is not needed: `log.write(line) else(err):`.
+The same `else` can follow an expression on its own: `log.write(line) else(err):`. At the end of a function or block, the value of the expression is the value of the whole.
 
 #### Groups of Errors
 
@@ -500,7 +500,9 @@ cap Log:
 
 #### Requiring & Forwarding Capabilities
 
-Functions that perform effects declare them as `cap` parameters. A function with no `cap` parameters is **statically guaranteed pure** (no I/O, no ambient global state, no FFI). That includes printing, which needs `cap Io`.
+Functions that perform effects declare them as `cap` parameters. A function with no `cap` parameters is **statically guaranteed pure** (no I/O, no ambient global state, no FFI). That includes printing, which needs `cap Stdio`.
+
+Capabilities come after the other parameters: `fn f(self, n: Int, clock: cap Clock)`. Another order is an error (`E129`). It applies to functions, methods, function literals and the functions of a `cap`. Calls to C functions follow it too.
 
 For debugging there is `dbg(x)`. It writes `x` with its source position to standard error and returns `x`. It needs no capability, so a release build rejects it.
 
@@ -545,7 +547,7 @@ The members are plain paths, so a capability with type parameters, such as `Stor
 
 #### Lexical Auto-Threading
 
-A call may leave out `cap` parameters at the end of the callee's parameter list. The compiler passes capabilities that are in lexical scope there:
+A call may leave out `cap` parameters, which are always at the end of the callee's parameter list. The compiler passes capabilities that are in lexical scope there:
 
 ```water
 fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
@@ -583,6 +585,8 @@ test "expires old sessions":
   assert(n == 2)
 
 ```
+
+A handler for a capability of the system (`Fs`, `Net` and so on) can leave functions out. Calling one of them stops the program. Every other handler needs all functions of its capability.
 
 A handler for a generic capability names its type arguments: `with s: Store<Int>:`.
 
@@ -758,7 +762,7 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 #### Capabilities in Tasks
 
 ```water
-fn serve(jobs: [Job], io: cap Io):
+fn serve(jobs: [Job], io: cap Stdio):
   with scope: Scope = Scope.default()
   for job in jobs:
     scope.spawn(fn():

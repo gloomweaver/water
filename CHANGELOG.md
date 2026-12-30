@@ -5,6 +5,19 @@ fixes things.
 
 ## Unreleased
 
+**Programs need changes for these:**
+
+* `cap Fs`, `cap Net` and `cap Env` have errors of their own: `FsError`, `NetError` and `EnvError` in place of `IoError` and `None`.
+* Capabilities come after the other parameters. C functions take `ffi` last, or not at all.
+* `Io` is now `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` is part of `Fs`, `Udp` of `Net`, and `Ffi` is `Ffi.Unsafe`. The old names work until the
+  next release, and `water check` lists them.
+
+**New:**
+
+* Groups of errors (`error FsError:`), `else(err):` after any expression, and `-> Never` for functions that do not return.
+* `private` fields, `impl Cap for Struct`, and capabilities in structs.
+* `Stdio.read` and `Stdio.write` for exact bytes, and `Proc.exit`.
+* `io.FileSource` and `io.FileSink` read and write open files in small steps.
 * `water lsp`, a language server, and an extension for VS Code in `editors/vscode`.
 * `water lint` reports every error of a file, and warnings.
 

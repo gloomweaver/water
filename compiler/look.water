@@ -93,7 +93,7 @@ struct Index:
     return self.def_at[k] if self.def_at.has(k)
     let n = self.defs.len()
     self.defs.push!(d)
-    if mark == 0 and self.stands(d.pos, d.name):
+    if mark == 0 and self.stands(d.pos, if d.name == prog.FFI then "FfiUnsafe" else d.name):
       self.def_at.set!(k, n)
     n
   fn refer(self: inout Self, pos: Pos, name: Str, mark: Int, def: Int, change: Bool):
@@ -471,7 +471,10 @@ struct Index:
         c: ast.Const -> self.add!(Def(name: c.name.s, kind: CONST, pos: c.name.pos, typed: c.ty.has_value()), c.name.mark)
         b: ast.Bundle -> self.head!(p, m, b.name, BUNDLE)
         c: ast.CapDecl:
-          let own = self.head!(p, m, c.name, CAP)
+          var name = c.name
+          if m == 0 and name.s == "FfiUnsafe":
+            name.s = prog.FFI
+          let own = self.head!(p, m, name, CAP)
           for f in c.funs:
             self.add!(Def(name: f.name.s, kind: OP, pos: f.name.pos, at: self.defs[own].at, parent: own), f.name.mark)
         s: ast.StructDecl if reader.any(s.members, y => y is ast.Case):
@@ -739,6 +742,9 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
         out.push!(Warning(code: "W001", pos: d.pos, len: width(d.name), msg: "`{d.name}` is never used; `_` says that this is meant", faded: true))
     else if d.changes and d.writes == 0 and not reader.any(calls, l => l >= from and l <= to):
       out.push!(Warning(code: "W003", pos: d.pos, len: width(d.name), msg: "`{d.name}` never changes, so it can be a `let`", faded: false))
+  for o in x.g.ts.old.values():
+    if o.pos.file == file:
+      out.push!(Warning(code: "W005", pos: o.pos, len: width(o.name), msg: "`{o.name}` is now `{o.now}`; the old name goes away in the next release", faded: false))
   for q in x.g.notes.never:
     let s = i.line(q)
     if q.file == file and not s.trim().is_empty() and not reader.any(calls, l => l == q.line):

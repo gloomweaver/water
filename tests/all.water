@@ -19,21 +19,23 @@ struct Setup:
   # Set where the leak checker does not exist
   mac: Bool
 
-cap System = Fs + Files + Process + Env + Io + Random + Clock
+type Fail = FsError | ProcError | IoError
 
-fn main(sys: cap System) -> Int | IoError:
+cap System = Fs + Proc + Env + Stdio + Rand + Clock
+
+fn main(sys: cap System) -> Int | Fail:
   let water = sys.env.get("WATER_BIN") ?? "target/bootstrap/water"
-  if not sys.files.info(water).has_value():
-    sys.io.eprint("there is no {water}; run ./bootstrap.sh first")
+  if not sys.fs.info(water).has_value():
+    sys.stdio.eprint("there is no {water}; run ./bootstrap.sh first")
     return 1
-  let dir = "/tmp/water-tests-{sys.random.bits()}"
-  sys.files.make_dir(dir)?
+  let dir = "/tmp/water-tests-{sys.rand.bits()}"
+  sys.fs.make_dir(dir)?
   let set = Setup(water: water, dir: dir, backends: (sys.env.get("WATER_BACKENDS") ?? "qbe,cranelift,llvm").split(","), mac: sys.env.platform().starts_with("mac"))
   let done = all(set)
   remove(dir)?
   done
 
-fn all(set: Setup, sys: cap System) -> Int | IoError:
+fn all(set: Setup, sys: cap System) -> Int | Fail:
   build_c(set)?
   let parts = sys.env.args()
   var jobs = []
@@ -79,25 +81,25 @@ fn all(set: Setup, sys: cap System) -> Int | IoError:
         jobs.push!(Job(kind: "same", name: f + ": " + c.name, src: c.src, want: c.want))
   let start = sys.clock.now()
   let failed = run_all(jobs, set)
-  sys.io.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
+  sys.stdio.print("{jobs.len()} tests, {failed} failed, {(sys.clock.now() - start) / 1_000_000_000} s")
   Int(failed > 0)
 
 fn wanted(parts: [Str], name: Str) -> Bool:
   parts.is_empty() or parts.contains(name)
 
 # The files in a folder and below it
-fn tests_in(dir: Str, end: Str, files: cap Files) -> [Str] | IoError:
+fn tests_in(dir: Str, end: Str, fs: cap Fs) -> [Str] | Fail:
   let all = path.walk(dir)?
   all.filter(f => f.ends_with(end) and path.name(f) != "files.water").sort()
 
-fn remove(dir: Str, files: cap Files) -> () | IoError:
-  for n in files.list(dir)?:
+fn remove(dir: Str, fs: cap Fs) -> () | Fail:
+  for n in fs.list(dir)?:
     let p = path.join(dir, n)
-    if (files.info(p)?).is_dir:
+    if (fs.info(p)?).is_dir:
       remove(p)?
     else:
-      files.remove(p)?
-  files.remove(dir)
+      fs.remove(p)?
+  fs.remove(dir)
 
 # The parts of a file with cases: `=== name`, the source, and `--- ` with the outcome. A line `--- module name` starts the source of
 # a module that the program can import.
@@ -144,7 +146,7 @@ fn run_all(jobs: [Job], set: Setup, sys: cap System) -> Int:
     let r = results.recv().expect("a result")
     if r != "":
       failed += 1
-      sys.io.print(r)
+      sys.stdio.print(r)
   failed
 
 # Empty if all is well. `w` is the number of the worker, for names of files that nobody else uses.
@@ -167,42 +169,42 @@ fn differs(want: Str, got: Str, err: Str) -> Str:
   if want == got then "" else "  want {want}\n  got  {got}\n{err}"
 
 # The compiler with these variables set
-fn water(set: Setup, vars: [Str], args: [Str], input: Str, sys: cap System) -> Output | IoError:
+fn water(set: Setup, vars: [Str], args: [Str], input: Str, sys: cap System) -> Output | Fail:
   var command = ["env", "WATER_VERIFY=1"]
   for v in vars:
     command.push!(v)
   command.push!(set.water)
   for a in args:
     command.push!(a)
-  sys.process.capture(command, input)
+  sys.proc.capture(command, input)
 
 # ------------------------------------------------------------- programs
 
 # The C code that some programs call
-fn build_c(set: Setup, sys: cap System) -> () | IoError:
+fn build_c(set: Setup, sys: cap System) -> () | Fail:
   let object = set.dir + "/calls.o"
   for c in [["cc", "-g", "-c", "-o", object, "tests/run/util/calls.c"], ["ar", "rcs", set.dir + "/libcalls.a", object]]:
-    return IoError(msg: "cannot build tests/run/util/calls.c") if sys.process.run(c)? != 0
+    return IoError(msg: "cannot build tests/run/util/calls.c") if sys.proc.run(c)? != 0
   let cc = set.dir + "/cc"
   sys.fs.write(cc, "#!/bin/sh\nexec cc -fsanitize=address -g \"$@\"\n")?
-  return IoError(msg: "cannot make {cc} a program") if sys.process.run(["chmod", "+x", cc])? != 0
+  return IoError(msg: "cannot make {cc} a program") if sys.proc.run(["chmod", "+x", cc])? != 0
 
-fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | IoError:
+fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
   for f in tests_in("tests/run", ".water")?:
     let expected = f.replace(".water", ".out")
-    if sys.files.info(expected).has_value():
+    if sys.fs.info(expected).has_value():
       let want = sys.fs.read(expected)?
       for b in set.backends:
         jobs.push!(Job(kind: "program", name: f, src: b, want: want))
 
-fn program(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+fn program(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let fails = path.stem(j.name) == "proptest"
   let o = water(set, ["WATER_BACKEND=" + j.src], [if fails then "test" else "run", "-L" + set.dir, "-lcalls", j.name], "")?
   return "  with {j.src}: code {o.code}\n{o.err}" if o.code != Int(fails)
   differs(j.want, o.out, "with {j.src}\n{o.err}")
 
 # With a runtime and an allocator that report leaks and uses of freed memory
-fn memory(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+fn memory(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let want = sys.fs.read(j.name.replace(".water", ".out")) else:
     return ""
   let options = if set.mac then "detect_leaks=0" else "detect_leaks=1:max_free_fill_size=100000:free_fill_byte=90"
@@ -211,18 +213,18 @@ fn memory(j: Job, set: Setup, sys: cap System) -> Str | IoError:
   return "  code {o.code}\n{o.err}" if o.code != 0
   differs(want, o.out, o.err)
 
-fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let o = water(set, [], ["check", placed(j, set, w)?], "")?
   differs(j.want, verdict(o), o.err)
 # Writes the source of a case and its modules, and gives the path of the main file.
-fn placed(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+fn placed(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   var file = "{set.dir}/t{w}.water"
   let parts = j.src.split(MODULE)
   if parts.len() > 1:
     # Workers must not see each other's modules.
     let dir = "{set.dir}/m{w}"
-    if not sys.files.info(dir).has_value():
-      sys.files.make_dir(dir)?
+    if not sys.fs.info(dir).has_value():
+      sys.fs.make_dir(dir)?
     file = dir + "/main.water"
     for m in parts[1..parts.len()]:
       let line = m.find("\n") ?? m.len()
@@ -245,7 +247,7 @@ fn options(jobs: inout [Job]):
     jobs.push!(Job(kind: "option", name: command + " --macro-timeout=1", src: value, want: "E130"))
   for bad in ["0", "x", ""]:
     jobs.push!(Job(kind: "option", name: "check --macro-timeout=" + bad, src: spin, want: "--macro-timeout needs"))
-fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+fn option(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let file = "{set.dir}/o{w}.water"
   sys.fs.write(file, j.src)?
   var args = j.name.split(" ")
@@ -267,12 +269,12 @@ fn found(o: Output, file: Str) -> [Str]:
       let at = line[file.len() + 1..line.len()].split(": ")[0]
       out.push!("{line[k + 1..i]} {at}")
   out
-fn lint(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+fn lint(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let file = placed(j, set, w)?
   let o = water(set, [], ["lint", file], "")?
   let all = found(o, file)
   differs(j.want, if all.is_empty() and o.code == 0 then "ok" else all.join(", "), o.err)
-fn same(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
+fn same(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let file = placed(j, set, w)?
   let o = water(set, [], ["lint", file], "")?
   return "  crash {o.code}\n{o.err}" if o.code > 1
@@ -283,7 +285,7 @@ fn same(j: Job, set: Setup, w: Int, sys: cap System) -> Str | IoError:
   if errors.contains(want) or not o.out.contains(file + ":") then "" else "  want {want}\n  got  {errors.join(", ")}"
 
 # Opens a document and asks one question about it.
-fn answer(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+fn answer(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let line = j.src.find("\n") ?? 0
   let question = j.src[0..line].split(" ")
   let marked = j.src[line + 1..j.src.len()]
@@ -317,7 +319,7 @@ fn answer(j: Job, set: Setup, sys: cap System) -> Str | IoError:
 
 # ------------------------------------------------------------- syntax
 
-fn syntax(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+fn syntax(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, [], ["syntax-outcomes", j.kind], j.src)?
   if tokens(o.out) == tokens(j.want) then "" else differs(j.want, o.out, o.err)
 # Trees are compared without their spaces.
@@ -347,20 +349,20 @@ fn tokens(s: Str) -> [Str]:
 
 # ------------------------------------------------------------- the formatter
 
-fn formatted(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+fn formatted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, [], ["fmt", "-"], j.src)?
   return o.err if o.code != 0
   if o.out == j.want then "" else "  run `water fmt {j.name}`"
 
 # Whatever the reader accepts does not change a second time. The formatter itself checks that it keeps the tree and the comments.
-fn stable(j: Job, set: Setup, sys: cap System) -> Str | IoError:
+fn stable(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let once = water(set, [], ["fmt", "-"], j.src)?
   if once.code != 0:
     return if once.err.contains("error[R") then "" else "{once.err}\nfrom:\n{j.src}"
   let twice = water(set, [], ["fmt", "-"], once.out)?
   if twice.code == 0 and twice.out == once.out then "" else "{twice.err}\nfrom:\n{j.src}"
 
-fn damaged(jobs: inout [Job], sys: cap System) -> () | IoError:
+fn damaged(jobs: inout [Job], sys: cap System) -> () | Fail:
   var all = []
   for f in tests_in("tests/syntax", ".txt")?:
     for c in cases(sys.fs.read(f)?):

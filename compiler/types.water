@@ -121,6 +121,22 @@ fn new() -> Types:
   ts.enter!("::None", Info(kind: STRUCT, id: "::None", key: "::None", known: true, size: 0, align: 1))
   ts
 
+# A capability under the name it had before
+struct Old:
+  pos: Pos
+  name: Str
+  now: Str
+# For one release, the prelude has both.
+fn renamed(name: Str) -> Str:
+  match name:
+    "Io" -> "Stdio"
+    "Files" -> "Fs"
+    "Process" -> "Proc"
+    "Random" -> "Rand"
+    "Udp" -> "Net"
+    "Ffi" -> prog.FFI
+    _ -> ""
+
 struct Types:
   all: [Info] = []
   spelled: Map<Str, Int> = Map()
@@ -132,6 +148,7 @@ struct Types:
   # An editor goes on after errors in fields, and finds them here. Such a field has the type NEVER.
   loose: Bool = false
   errors: [reader.Error] = []
+  old: Map<Str, Old> = Map()  # by position
 
   fn scalar(self: inout Self, name: Str, size: Int, heap: Bool, ptr: Bool):
     self.enter!(name, Info(kind: SCALAR, key: name, size: size, align: min(max(size, 1), 8), heap: heap, ptr: ptr))
@@ -181,11 +198,11 @@ struct Types:
     self.make!(Info(kind: FN, parts: parts, modes: modes, size: 16, heap: true, ptr: true))
   fn cap_of(self: inout Self, p: Prog, module: Int, name: Str, args: [Int]) -> Int:
     let at = p.mods[module].decls[name].at
-    self.make!(Info(kind: CAP, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, name: snake(short(name)), size: 8, ptr: true))
+    self.make!(Info(kind: CAP, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, name: snake(short(name).replace(".", "")), size: 8, ptr: true))
   fn struct_of(self: inout Self, p: Prog, module: Int, name: Str, args: [Int]) -> Int:
     return NONE if module == 0 and name == "None"
     let at = p.mods[module].decls[name].at
-    self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, flag: p.structs[at].fails))
+    self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, flag: p.structs[at].fails, n: p.structs[at].group))
   # Members that are unions themselves are taken apart.
   fn union(self: inout Self, of: [Int]) -> Int:
     var out = []
@@ -373,6 +390,18 @@ struct Types:
 
   fn show(self, t: Int) -> Str:
     self.write(self.all[t], false)
+  # The members of a union, with the name of a group in place of all its errors
+  fn grouped(self, i: Info, ps: [Str]) -> [Str]:
+    var out: [Str] = []
+    for k in 0..ps.len():
+      let size = self.all[i.parts[k]].n
+      let group = ps[k][0..ps[k].find(".") ?? 0]
+      if self.all[i.parts[k]].kind == STRUCT and size > 0 and ps.filter(x => x.starts_with(group + ".")).len() == size:
+        if not out.contains(group):
+          out.push!(group)
+      else:
+        out.push!(ps[k])
+    out
   fn texts(self, ts: [Int], key: Bool) -> [Str]:
     var out = []
     for t in ts:
@@ -393,9 +422,7 @@ struct Types:
       SIMD -> (if i.flag then "Mask<" else "Simd<") + ps[0] + ", " + str(16 / self.size(i.parts[0])) + ">"
       STRUCT -> name + args
       UNION:
-        if key:
-          ps = ps.sort()
-        ps.join(" | ")
+        if key then ps.sort().join(" | ") else self.grouped(i, ps).join(" | ")
       FN:
         let ret = (ps.pop!()).expect("a result")
         for k in 0..ps.len():
@@ -557,12 +584,18 @@ struct Types:
   # ---- from source
 
   # Lists the capabilities in a bundle, including those of the bundles in it. `open` holds the bundles around it.
+  # Remembers the use of an old name.
+  fn note(self: inout Self, f: prog.Found, name: Str, pos: Pos):
+    let now = if f.module == 0 and pos.file > 0 then renamed(name) else ""
+    if now != "":
+      self.old.set!(str(pos), Old(pos: pos, name: name, now: now))
   fn bundle(self: inout Self, p: Prog, m: Int, n: Str, open: inout [Open], out: inout [Int]) -> () | Error:
     open.push!(Open(module: m, name: n))
     for path in p.bundles[p.mods[m].decls[n].at]:
       let missing = reader.fail("E101", path.pos, "no capability named `" + path.s + "`")
       let f = p.find(m, path.s, path.mark) else:
         return missing
+      self.note!(f, path.s, path.pos)
       var inner = []
       if f.decl.kind == prog.CAP:
         if p.caps[f.decl.at].generics.len() > 0:
@@ -625,6 +658,7 @@ struct Types:
   fn resolve_cap(self: inout Self, p: Prog, c: ast.Path, env: Env) -> Int | Error:
     let f = p.find(env.module, c.name, c.mark)
     if f is prog.Found:
+      self.note!(f, c.name, c.pos)
       let need = if f.decl.kind == prog.CAP then f.decl.at else -1
       if need >= 0 and p.caps[need].generics.len() != c.args.len():
         return reader.fail("E111", c.pos, "`" + f.name + "` takes " + str(p.caps[need].generics.len()) + " type argument(s)")

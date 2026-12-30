@@ -29,7 +29,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water check file.water` | report errors only |
 | `water test file.water` | run the file's tests, shrinking failures of property tests |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
-| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs |
+| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, old names |
 | `water lsp` | answer the questions of an editor, over standard input and output |
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
@@ -55,7 +55,7 @@ bundles and auto-threading, tasks with
 
 - Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
   cancels a task, so a scope that is left while a task waits on an open channel never ends.
-  C code reached through `cap Ffi` must be safe to call from several threads.
+  C code reached through `cap Ffi.Unsafe` must be safe to call from several threads.
 - Macros that compute run as separate native processes with no capabilities and a time limit. There is no OS-level
   sandbox, so do not build code whose macros you do not trust. Such a macro cannot use code that itself needs a macro
   of the same module that computes.
@@ -63,8 +63,14 @@ bundles and auto-threading, tasks with
   function-like macros, `long double`, and structs with arrays, bit fields, unions or packing do not.
 - Every capability call goes through a table of function pointers.
 - Integer overflow wraps. The right side of `<<` and `>>` counts modulo 64.
-- Library: `cap Fs` reads and writes whole files. `cap Files` has open files and folders. They are separate so that a stand-in
-  for `Fs` in a test stays two functions long. There are also `Io`, `Clock`, `Env`, and basic string and list functions.
+- Library: `cap Fs` reads and writes whole files with `read` and `write`, and has folders and open files, whose functions for the
+  next bytes are `read_part` and `write_part`. There are also `Stdio`, `Clock`, `Env`, and basic string and list functions.
+- The functions of `Fs`, `Net`, `Proc` and `Env` fail with `FsError`, `NetError`, `ProcError` and `EnvError`. Each is a group:
+  `FsError.NotFound`, `FsError.Denied` and so on, all with `msg` and what it was about. `Stdio`, `io.Source` and `io.Sink` have `IoError`.
+- A handler for a capability of the system can leave functions out: `with fs: Fs:` with only `fn read`. Calling one that is
+  missing stops the program. A handler for any other capability needs all of its functions.
+- Capabilities had other names in 0.1.0: `Io` is now `Stdio`, `Process` is `Proc`, `Random` is `Rand`, `Files` belongs to `Fs`,
+  `Udp` to `Net`, and `Ffi` is `Ffi.Unsafe`. The old ones work until the next release, with their old errors, and `water check` names each use.
 - `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
   `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
 - `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
@@ -75,20 +81,19 @@ bundles and auto-threading, tasks with
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
   a text without building or copying anything, but the text must be in memory as a whole. `json.Stream` reads from a file or connection
   and holds only the current token.
-- `cap Udp`: UDP sockets, without broadcast and multicast.
-- `cap Net`: TCP connections and listeners. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
+- `cap Net`: TCP connections and listeners, and UDP sockets without broadcast and multicast. `std.http` is an HTTP/1.1 client and server on top of it, without TLS, redirects
   or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`.
-- `cap Process` runs other programs, with `run(command)` or `capture(command, input)`, or with `start`, `send`,
-  `receive` and `stop` for one that runs next to this one. There is no shell in between.
+- `cap Proc` runs other programs, with `run(command)` or `capture(command, input)`, or with `start`, `send`,
+  `receive` and `stop` for one that runs next to this one. There is no shell in between. `exit(code)` ends this program.
 - `std.bytes`: `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time.
 - `std.path`: parts of paths, walks through folders, and `make_dirs`.
-- `cap Random` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
+- `cap Rand` gives unpredictable numbers from the system, and `std.random` a fast generator that can repeat its numbers.
 - `std.cli`: a `command` block makes a struct and its `parse` function, with `--help`. There are no subcommands. See the
   start of `std/cli.water`.
 
 ## Rules the syntax specification does not cover
 
-- `?` treats the first member of a union as success and returns the others: `Config | IoError`.
+- `?` treats the first member of a union as success and returns the others: `Config | FsError`.
 - `?` copies an error out of any arena it leaves. Everything else in an arena must stay there.
 - `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
 - A function value cannot use a capability from the scope around it, because its type would hide that. Only a function
@@ -120,20 +125,20 @@ bundles and auto-threading, tasks with
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   the first type of the union is the value. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error. `f(&x, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.
-- `cap Io` has `print`, `eprint` and `read_line`. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
+- `cap Stdio` has `print`, `eprint` and `read_line`, and `write` and `read` for exact bytes. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
   `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`
   node are its parts: a `string` or `braces` each. `examples/html.water` is a macro that checks HTML.
 - Importing a module makes its macros available by their plain names.
 - `comptime` code sees constants, functions and type parameters, but no variables. Functions, capabilities, `SoA` and
   addresses cannot be its result.
-- A C function takes the `cap Ffi` token first: `c.strlen(ffi, "abc")`. No handler can stand in for `Ffi`.
+- A C function takes the `cap Ffi.Unsafe` token last, and like any capability it can be left out: `c.strlen("abc")`. No handler can stand in for `Ffi`.
 - C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
   `&` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
 - A C struct is a Water struct with the same field names: `c.point(x: 1, y: 2)`. `&p` passes its address. If its tag is also
   the name of a function, it is called `struct_name`.
 - A Water function can be passed where C wants a function pointer. Pointers arrive as `CPtr`, integers of up to 32 bits may be
-  `Int`, and it may take `ffi: cap Ffi` first. A function that captures something can only be called until the C function that
+  `Int`, and it may take `ffi: cap Ffi.Unsafe` last. A function that captures something can only be called until the C function that
   got it returns, on the same thread; a later call stops the program. A function literal written directly in the call may use
   capabilities from outside. A panic in a callback ends the program.
 - `ffi.load<T>(p)` and `ffi.store(p, value)` read and write C memory, and `p.add(bytes)` moves a pointer. `T` is a number,

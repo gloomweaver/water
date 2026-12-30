@@ -10,53 +10,53 @@ struct Job:
 error SqlError:
   msg: Str
 
-fn open(ffi: cap Ffi, path: Str) -> CPtr | SqlError:
+fn open(path: Str, ffi: cap Ffi.Unsafe) -> CPtr | SqlError:
   var db = CPtr.null()
-  let code = sql.sqlite3_open(ffi, path, &db)
-  check(ffi, db, code)?
+  let code = sql.sqlite3_open(path, &db)
+  check(db, code)?
   db
 
-fn check(ffi: cap Ffi, db: CPtr, code: Int) -> () | SqlError:
+fn check(db: CPtr, code: Int, ffi: cap Ffi.Unsafe) -> () | SqlError:
   if code != sql.SQLITE_OK and code != sql.SQLITE_DONE and code != sql.SQLITE_ROW:
-    return SqlError(msg: text(ffi, sql.sqlite3_errmsg(ffi, db)))
+    return SqlError(msg: text(sql.sqlite3_errmsg(db)))
 
-fn text(ffi: cap Ffi, p: CPtr) -> Str:
+fn text(p: CPtr, ffi: cap Ffi.Unsafe) -> Str:
   match ffi.text(p):
     s: Str -> s
     None -> ""
 
-fn exec(ffi: cap Ffi, db: CPtr, text: Str) -> () | SqlError:
-  check(ffi, db, sql.sqlite3_exec(ffi, db, text, None, None, None))
+fn exec(db: CPtr, text: Str, ffi: cap Ffi.Unsafe) -> () | SqlError:
+  check(db, sql.sqlite3_exec(db, text, None, None, None))
 
-fn add(ffi: cap Ffi, db: CPtr, title: Str, hours: F64) -> Int | SqlError:
+fn add(db: CPtr, title: Str, hours: F64, ffi: cap Ffi.Unsafe) -> Int | SqlError:
   var st = CPtr.null()
-  check(ffi, db, sql.sqlite3_prepare_v2(ffi, db, "insert into task (title, hours) values (?, ?)", -1, &st, None))?
+  check(db, sql.sqlite3_prepare_v2(db, "insert into task (title, hours) values (?, ?)", -1, &st, None))?
   # SQLITE_TRANSIENT: SQLite makes its own copy of the text.
   let transient = CPtr.from_int(-1)
-  check(ffi, db, sql.sqlite3_bind_text(ffi, st, 1, title, title.len(), transient))?
-  check(ffi, db, sql.sqlite3_bind_double(ffi, st, 2, hours))?
-  let code = sql.sqlite3_step(ffi, st)
-  sql.sqlite3_finalize(ffi, st)
-  check(ffi, db, code)?
-  sql.sqlite3_last_insert_rowid(ffi, db)
+  check(db, sql.sqlite3_bind_text(st, 1, title, title.len(), transient))?
+  check(db, sql.sqlite3_bind_double(st, 2, hours))?
+  let code = sql.sqlite3_step(st)
+  sql.sqlite3_finalize(st)
+  check(db, code)?
+  sql.sqlite3_last_insert_rowid(db)
 
-fn tasks(ffi: cap Ffi, db: CPtr) -> [Job] | SqlError:
+fn tasks(db: CPtr, ffi: cap Ffi.Unsafe) -> [Job] | SqlError:
   var st = CPtr.null()
-  check(ffi, db, sql.sqlite3_prepare_v2(ffi, db, "select id, title, hours from task order by hours", -1, &st, None))?
+  check(db, sql.sqlite3_prepare_v2(db, "select id, title, hours from task order by hours", -1, &st, None))?
   var out = []
-  while sql.sqlite3_step(ffi, st) == sql.SQLITE_ROW:
-    let title = text(ffi, sql.sqlite3_column_text(ffi, st, 1))
-    out.push!(Job(id: sql.sqlite3_column_int64(ffi, st, 0), title: title, hours: sql.sqlite3_column_double(ffi, st, 2)))
-  sql.sqlite3_finalize(ffi, st)
+  while sql.sqlite3_step(st) == sql.SQLITE_ROW:
+    let title = text(sql.sqlite3_column_text(st, 1))
+    out.push!(Job(id: sql.sqlite3_column_int64(st, 0), title: title, hours: sql.sqlite3_column_double(st, 2)))
+  sql.sqlite3_finalize(st)
   out
 
-fn main(io: cap Io, ffi: cap Ffi) -> () | SqlError:
-  let db = open(ffi, ":memory:")?
-  exec(ffi, db, "create table task (id integer primary key, title text, hours real)")?
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe) -> () | SqlError:
+  let db = open(":memory:")?
+  exec(db, "create table task (id integer primary key, title text, hours real)")?
   for t in ["write the reader", "naïve \"quotes\"", "sleep"]:
-    add(ffi, db, t, F64(t.len()) / 4.0)?
-  for t in tasks(ffi, db)?:
+    add(db, t, F64(t.len()) / 4.0)?
+  for t in tasks(db)?:
     io.print(str(t))
-  io.print(str(exec(ffi, db, "select * from nowhere")))
-  sql.sqlite3_close(ffi, db)
+  io.print(str(exec(db, "select * from nowhere")))
+  sql.sqlite3_close(db)
   ()

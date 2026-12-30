@@ -6,10 +6,47 @@ error IoError:
 error ParseError:
   msg: Str
 
+# What can go wrong with files. `msg` is the whole message, with the path.
+error FsError:
+  msg: Str
+  path: Str
+  # The system or a limit forbids it.
+  Denied
+  NotFound
+  # There is something at the path already, or in the folder that should go.
+  Exists
+  Other
+
+error NetError:
+  msg: Str
+  addr: Str
+  Denied
+  # No such host
+  NotFound
+  # The host is there, but nothing listens.
+  Refused
+  Timeout
+  # The other side went away, or `close` was called.
+  Closed
+  Other
+
+error ProcError:
+  msg: Str
+  program: Str
+  Denied
+  NotFound
+  Other
+
+error EnvError:
+  msg: Str
+  name: Str
+  Denied
+  Missing
+
 # The key to C code. A C function can do anything, so holding this is like holding every capability.
 # `text` and `bytes` copy memory that belongs to C. A bad address or length crashes the program.
 # The compiler adds `load<T>(p)` and `store(p, value)`, for numbers, `Bool`, `CPtr` and structs of these.
-cap Ffi:
+cap FfiUnsafe:
   fn text(p: CPtr) -> Str?
   fn bytes(p: CPtr, n: Int) -> [U8]
 
@@ -19,10 +56,6 @@ struct TypeInfo:
   type_name: Str
   offset: Int
   size: Int
-
-cap Fs:
-  fn read(path: Str) -> Str | IoError
-  fn write(path: Str, data: Str) -> () | IoError
 
 # An open file. Reading and writing continue where the last one stopped.
 struct File:
@@ -35,32 +68,40 @@ struct FileInfo:
   is_dir: Bool
   modified: Int
 
-# Open files and folders. `cap Fs` is enough for reading or writing a file as a whole. A file stays open until `close`.
-cap Files:
-  fn open(path: Str) -> File | IoError
+# Files and folders. A file that was opened stays open until `close`.
+cap Fs:
+  # A whole file
+  fn read(path: Str) -> Str | FsError
+  fn write(path: Str, data: Str) -> () | FsError
+  fn open(path: Str) -> File | FsError
   # Starts with an empty file, also if there was one before.
-  fn create(path: Str) -> File | IoError
+  fn create(path: Str) -> File | FsError
   # Writes go to the end of the file.
-  fn append(path: Str) -> File | IoError
-  # At most `max` bytes. An empty text means the end.
-  fn read(f: File, max: Int) -> Str | IoError
-  fn write(f: File, data: Str) -> () | IoError
+  fn append(path: Str) -> File | FsError
+  # The next bytes of an open file, at most `max`. An empty text means the end.
+  fn read_part(f: File, max: Int) -> Str | FsError
+  fn write_part(f: File, data: Str) -> () | FsError
   fn close(f: File)
   # The names in a folder, sorted.
-  fn list(path: Str) -> [Str] | IoError
-  fn info(path: Str) -> FileInfo | IoError
-  fn make_dir(path: Str) -> () | IoError
+  fn list(path: Str) -> [Str] | FsError
+  fn info(path: Str) -> FileInfo | FsError
+  fn make_dir(path: Str) -> () | FsError
   # A file or an empty folder.
-  fn remove(path: Str) -> () | IoError
+  fn remove(path: Str) -> () | FsError
   # Replaces a file at `to`.
-  fn rename(from: Str, to: Str) -> () | IoError
+  fn rename(from: Str, to: Str) -> () | FsError
 
-cap Io:
+# The terminal, or what the program was connected to instead
+cap Stdio:
   # Both add a line end.
   fn print(text: Str)
   fn eprint(text: Str)
+  # Exactly these bytes, or why they could not be written
+  fn write(data: Str) -> () | IoError
   # None at the end of the input.
   fn read_line() -> Str?
+  # At most `max` bytes. An empty text means the end.
+  fn read(max: Int) -> Str | IoError
 
 cap Clock:
   # Nanoseconds since 1970.
@@ -76,25 +117,6 @@ struct Listener:
   id: Int
   port: Int
 
-# TCP. Nothing here is encrypted. A connection stays open until `close`, also when nothing refers to it any more.
-cap Net:
-  # Tries every address of the host. `timeout` in nanoseconds limits connecting, and later each `read` and `write`. With 0
-  # they wait forever. Looking up the name has no limit.
-  fn connect(host: Str, port: Int, timeout: Int) -> Conn | IoError
-  # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere. With port 0 the system picks one.
-  fn listen(host: Str, port: Int) -> Listener | IoError
-  # Waits for the next connection. `timeout` limits its reads and writes. None after `stop`.
-  fn accept(l: Listener, timeout: Int) -> Conn? | IoError
-  # Waits for some bytes and returns at most `max` of them. An empty text means that the other side has finished.
-  fn read(c: Conn, max: Int) -> Str | IoError
-  # Sends everything.
-  fn write(c: Conn, data: Str) -> () | IoError
-  # Tells the other side that nothing more will be written. Reading still works.
-  fn finish(c: Conn)
-  # These also wake tasks that wait in `read`, `write` or `accept`.
-  fn close(c: Conn)
-  fn stop(l: Listener)
-
 struct UdpSocket:
   id: Int
   port: Int
@@ -105,18 +127,37 @@ struct Packet:
   port: Int
   data: Str
 
-# UDP. Messages can get lost, arrive twice or in another order, and the address of the sender can be forged.
-cap Udp:
+# TCP and UDP. Nothing here is encrypted. A connection stays open until `close`, also when nothing refers to it any more.
+cap Net:
+  # Tries every address of the host. `timeout` in nanoseconds limits connecting, and later each `read` and `write`. With 0
+  # they wait forever. Looking up the name has no limit.
+  fn connect(host: Str, port: Int, timeout: Int) -> Conn | NetError
+  # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere. With port 0 the system picks one.
+  fn listen(host: Str, port: Int) -> Listener | NetError
+  # Waits for the next connection. `timeout` limits its reads and writes. None after `stop`.
+  fn accept(l: Listener, timeout: Int) -> Conn? | NetError
+  # Waits for some bytes and returns at most `max` of them. An empty text means that the other side has finished.
+  fn read(c: Conn, max: Int) -> Str | NetError
+  # Sends everything.
+  fn write(c: Conn, data: Str) -> () | NetError
+  # Tells the other side that nothing more will be written. Reading still works.
+  fn finish(c: Conn)
+  # These also wake tasks that wait in `read`, `write` or `accept`.
+  fn close(c: Conn)
+  fn stop(l: Listener)
+
+  # UDP. Messages can get lost, arrive twice or in another order, and the address of the sender can be forged.
+
   # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere, and `::` stands for IPv6. With port 0 the
   # system picks one.
-  fn open(host: Str, port: Int) -> UdpSocket | IoError
+  fn open_udp(host: Str, port: Int) -> UdpSocket | NetError
   # Sends one message. Around 1,200 bytes usually arrive in one piece; the system refuses more than about 65,000. Looks up the
   # host each time.
-  fn send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError
+  fn send_to(s: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError
   # Waits for the next message, at most `timeout` nanoseconds, or forever with 0. None when the time is up.
-  fn receive(s: UdpSocket, timeout: Int) -> Packet? | IoError
+  fn receive(s: UdpSocket, timeout: Int) -> Packet? | NetError
   # Also wakes tasks that wait in `receive`, with an error.
-  fn close(s: UdpSocket)
+  fn close_udp(s: UdpSocket)
 
 # What a finished program left behind. A program that was stopped by signal N has the code 128 + N.
 struct Output:
@@ -131,22 +172,24 @@ struct Child:
 
 # Other programs. The first word of a command is its name, looked up in PATH, or its path. There is no shell in between, so
 # no word needs quotes. A command that cannot start is an error; one that fails has a code other than 0.
-cap Process:
+cap Proc:
   # Shares the input and the output of this program.
-  fn run(command: [Str]) -> Int | IoError
+  fn run(command: [Str]) -> Int | ProcError
   # Gives it `input`, and returns what it writes.
-  fn capture(command: [Str], input: Str) -> Output | IoError
+  fn capture(command: [Str], input: Str) -> Output | ProcError
   # Starts a program to talk to while it runs. Its errors go where those of this program go. It runs until `stop`.
-  fn start(command: [Str]) -> Child | IoError
-  fn send(c: Child, data: Str) -> () | IoError
+  fn start(command: [Str]) -> Child | ProcError
+  fn send(c: Child, data: Str) -> () | ProcError
   # At most `max` bytes of what it writes. An empty text means that it writes no more, and None that nothing came within
   # `ns` nanoseconds.
-  fn receive(c: Child, max: Int, ns: Int) -> Str? | IoError
+  fn receive(c: Child, max: Int, ns: Int) -> Str? | ProcError
   # Stops the program if it still runs, and returns its code.
   fn stop(c: Child) -> Int
+  # Ends this program at once. Nothing that waits is finished first.
+  fn exit(code: Int) -> Never
 
 # Unpredictable numbers from the system. See `std.random` for what to do with them.
-cap Random:
+cap Rand:
   fn bits() -> U64
 
 cap Env:
@@ -155,7 +198,7 @@ cap Env:
   fn program() -> Str?
   # What it was built for, such as `linux-aarch64` or `macos-x86_64`
   fn platform() -> Str
-  fn get(name: Str) -> Str?
+  fn get(name: Str) -> Str | EnvError
 
 # Starts tasks. `with scope: Scope = Scope.default()` runs each on a thread of its own, and waits for all of them when
 # the block around the `with` ends.
@@ -251,91 +294,68 @@ fn chan_close<T>(ch: Chan<T>):
 
 # The compiler gives `main` these implementations.
 
-fn native_Fs_read(path: Str) -> Str | IoError:
+const DENIED = 1
+const NOT_FOUND = 2
+const EXISTS = 3
+const TIMEOUT = 4
+const REFUSED = 5
+const CLOSED = 6
+
+fn fs_error(path: Str) -> () | FsError:
+  return if not __failed<Bool>()
+  let kind = __error_kind<Int>()
+  let msg = path + ": " + __last_error<Str>()
+  match kind:
+    DENIED -> FsError.Denied(path: path, msg: msg)
+    NOT_FOUND -> FsError.NotFound(path: path, msg: msg)
+    EXISTS -> FsError.Exists(path: path, msg: msg)
+    _ -> FsError.Other(path: path, msg: msg)
+
+fn net_error(addr: Str, what: Str) -> () | NetError:
+  return if not __failed<Bool>()
+  let kind = __error_kind<Int>()
+  let msg = what + ": " + __last_error<Str>()
+  match kind:
+    DENIED -> NetError.Denied(addr: addr, msg: msg)
+    NOT_FOUND -> NetError.NotFound(addr: addr, msg: msg)
+    TIMEOUT -> NetError.Timeout(addr: addr, msg: msg)
+    REFUSED -> NetError.Refused(addr: addr, msg: msg)
+    CLOSED -> NetError.Closed(addr: addr, msg: msg)
+    _ -> NetError.Other(addr: addr, msg: msg)
+
+fn proc_error(program: Str) -> () | ProcError:
+  return if not __failed<Bool>()
+  let kind = __error_kind<Int>()
+  let msg = program + ": " + __last_error<Str>()
+  match kind:
+    DENIED -> ProcError.Denied(program: program, msg: msg)
+    NOT_FOUND -> ProcError.NotFound(program: program, msg: msg)
+    _ -> ProcError.Other(program: program, msg: msg)
+
+fn io_error(what: Str) -> () | IoError:
+  return if not __failed<Bool>()
+  IoError(msg: what + ": " + __last_error<Str>())
+
+fn native_Fs_read(path: Str) -> Str | FsError:
   let text = __fs_read<Str>(path)
-  return IoError(msg: path + ": " + __last_error<Str>()) if __failed<Bool>()
+  fs_error(path)?
   text
 
-fn native_Fs_write(path: Str, data: Str) -> () | IoError:
+fn native_Fs_write(path: Str, data: Str) -> () | FsError:
   __fs_write<()>(path, data)
-  return IoError(msg: path + ": " + __last_error<Str>()) if __failed<Bool>()
-  ()
+  fs_error(path)
 
-fn path_error(path: Str) -> () | IoError:
-  return IoError(msg: path + ": " + __last_error<Str>()) if __failed<Bool>()
-  ()
-
-fn file_open(path: Str, how: Int) -> File | IoError:
-  let id = __file_open<Int>(path, how)
-  path_error(path)?
-  File(id: id, path: path)
-
-fn native_Files_open(path: Str) -> File | IoError:
-  file_open(path, 0)
-
-fn native_Files_create(path: Str) -> File | IoError:
-  file_open(path, 1)
-
-fn native_Files_append(path: Str) -> File | IoError:
-  file_open(path, 2)
-
-fn native_Files_read(f: File, max: Int) -> Str | IoError:
-  let text = __file_read<Str>(f.id, max)
-  path_error(f.path)?
-  text
-
-fn native_Files_write(f: File, data: Str) -> () | IoError:
-  __file_write<()>(f.id, data)
-  path_error(f.path)
-
-fn native_Files_close(f: File):
-  __net_close<()>(f.id, 2)
-
-fn native_Files_list(path: Str) -> [Str] | IoError:
-  let all = __dir_list<Str>(path)
-  path_error(path)?
-  return [] if all.is_empty()
-  all[0..all.len() - 1].split("\0").sort()
-
-fn native_Files_info(path: Str) -> FileInfo | IoError:
-  __path_stat<()>(path)
-  path_error(path)?
-  FileInfo(size: __path_size<Int>(), is_dir: __path_is_dir<Bool>(), modified: __path_time<Int>())
-
-fn native_Files_make_dir(path: Str) -> () | IoError:
-  __path_make_dir<()>(path)
-  path_error(path)
-
-fn native_Files_remove(path: Str) -> () | IoError:
-  __path_remove<()>(path)
-  path_error(path)
-
-fn native_Files_rename(from: Str, to: Str) -> () | IoError:
-  __path_rename<()>(from, to)
-  path_error(from)
-
-fn native_Ffi_text(p: CPtr) -> Str?:
+fn native_FfiUnsafe_text(p: CPtr) -> Str?:
   return None if p.is_null()
   var s = ""
   __ffi_text<()>(p, &s)
   s
 
-fn native_Ffi_bytes(p: CPtr, n: Int) -> [U8]:
+fn native_FfiUnsafe_bytes(p: CPtr, n: Int) -> [U8]:
   var out = []
   if n > 0:
     __ffi_bytes<()>(p, n, &out)
   out
-
-fn native_Io_print(text: Str):
-  __io_print<()>(text)
-
-fn native_Io_eprint(text: Str):
-  __io_eprint<()>(text)
-
-fn native_Io_read_line() -> Str?:
-  var line = ""
-  return line if __io_read_line<Bool>(&line)
-  None
 
 fn native_Clock_now() -> Int:
   __clock_now<Int>()
@@ -346,31 +366,30 @@ fn native_Clock_sleep(ns: Int):
 fn net_conn(id: Int) -> Conn:
   Conn(id: id, peer: __net_peer<Str>(id))
 
-fn native_Net_connect(host: Str, port: Int, timeout: Int) -> Conn | IoError:
+fn native_Net_connect(host: Str, port: Int, timeout: Int) -> Conn | NetError:
   let id = __net_connect<Int>(host, port, timeout)
-  return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>()) if id == 0
+  net_error(host + ":" + str(port), host + ":" + str(port))?
   net_conn(id)
 
-fn native_Net_listen(host: Str, port: Int) -> Listener | IoError:
+fn native_Net_listen(host: Str, port: Int) -> Listener | NetError:
   let id = __net_listen<Int>(host, port)
-  return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>()) if id == 0
+  net_error(host + ":" + str(port), host + ":" + str(port))?
   Listener(id: id, port: __net_port<Int>(id, 1))
 
-fn native_Net_accept(l: Listener, timeout: Int) -> Conn? | IoError:
+fn native_Net_accept(l: Listener, timeout: Int) -> Conn? | NetError:
   let id = __net_accept<Int>(l.id, timeout)
-  return IoError(msg: "cannot accept connections: " + __last_error<Str>()) if __failed<Bool>()
+  net_error("", "cannot accept connections")?
   return None if id == 0
   net_conn(id)
 
-fn native_Net_read(c: Conn, max: Int) -> Str | IoError:
+fn native_Net_read(c: Conn, max: Int) -> Str | NetError:
   let text = __net_read<Str>(c.id, max)
-  return IoError(msg: c.peer + ": " + __last_error<Str>()) if __failed<Bool>()
+  net_error(c.peer, c.peer)?
   text
 
-fn native_Net_write(c: Conn, data: Str) -> () | IoError:
+fn native_Net_write(c: Conn, data: Str) -> () | NetError:
   __net_write<()>(c.id, data)
-  return IoError(msg: c.peer + ": " + __last_error<Str>()) if __failed<Bool>()
-  ()
+  net_error(c.peer, c.peer)
 
 fn native_Net_finish(c: Conn):
   __net_finish<()>(c.id)
@@ -380,67 +399,6 @@ fn native_Net_close(c: Conn):
 
 fn native_Net_stop(l: Listener):
   __net_close<()>(l.id, 1)
-
-fn native_Udp_open(host: Str, port: Int) -> UdpSocket | IoError:
-  let id = __udp_open<Int>(host, port)
-  return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>()) if id == 0
-  UdpSocket(id: id, port: __net_port<Int>(id, 3))
-
-fn native_Udp_send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError:
-  __udp_send<()>(s.id, host, port, data)
-  return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>()) if __failed<Bool>()
-  ()
-
-fn native_Udp_receive(s: UdpSocket, timeout: Int) -> Packet? | IoError:
-  let data = __udp_recv<Str>(s.id, timeout)
-  return IoError(msg: "cannot receive: " + __last_error<Str>()) if __failed<Bool>()
-  return None if __udp_port<Int>() < 0
-  Packet(host: __udp_host<Str>(), port: __udp_port<Int>(), data: data)
-
-fn native_Udp_close(s: UdpSocket):
-  __net_close<()>(s.id, 3)
-
-fn native_Process_run(command: [Str]) -> Int | IoError:
-  process(command, "", false)?.code
-
-fn native_Process_capture(command: [Str], input: Str) -> Output | IoError:
-  process(command, input, true)
-
-fn native_Process_start(command: [Str]) -> Child | IoError:
-  let id = __child_start<Int>(words(command)?, command.len())
-  path_error(command[0])?
-  Child(id: id, name: command[0])
-
-fn native_Process_send(c: Child, data: Str) -> () | IoError:
-  __child_send<()>(c.id, data)
-  path_error(c.name)
-
-fn native_Process_receive(c: Child, max: Int, ns: Int) -> Str? | IoError:
-  var out = ""
-  let came = __child_receive<Bool>(c.id, max, ns, &out)
-  return IoError(msg: c.name + ": " + __last_error<Str>()) if __failed<Bool>()
-  return out if came
-  None
-
-fn native_Process_stop(c: Child) -> Int:
-  __child_stop<Int>(c.id)
-
-# The words of a command, with a zero after each.
-fn words(command: [Str]) -> Str | IoError:
-  return IoError(msg: "a command needs at least the name of a program") if command.len() == 0
-  for word in command:
-    return IoError(msg: command[0] + ": a word of a command cannot contain a zero byte") if word.contains("\0")
-  command.join("\0") + "\0"
-
-fn process(command: [Str], input: Str, capture: Bool) -> Output | IoError:
-  var out = ""
-  var err = ""
-  let code = __process<Int>(words(command)?, command.len(), input, capture, &out, &err)
-  path_error(command[0])?
-  Output(code: code, out: out, err: err)
-
-fn native_Random_bits() -> U64:
-  __random<U64>()
 
 fn native_Env_args() -> [Str]:
   var out = []
@@ -456,9 +414,142 @@ fn native_Env_program() -> Str?:
 fn native_Env_platform() -> Str:
   __env_platform<Str>()
 
-fn native_Env_get(name: Str) -> Str?:
+fn native_Env_get(name: Str) -> Str | EnvError:
   return __env_get<Str>(name) if __env_has<Bool>(name)
+  EnvError.Missing(name: name, msg: "the environment has no variable " + name)
+
+fn native_Fs_open(path: Str) -> File | FsError:
+  fs_open(path, 0)
+
+fn native_Fs_create(path: Str) -> File | FsError:
+  fs_open(path, 1)
+
+fn native_Fs_append(path: Str) -> File | FsError:
+  fs_open(path, 2)
+
+fn native_Fs_read_part(f: File, max: Int) -> Str | FsError:
+  let text = __file_read<Str>(f.id, max)
+  fs_error(f.path)?
+  text
+
+fn native_Fs_write_part(f: File, data: Str) -> () | FsError:
+  __file_write<()>(f.id, data)
+  fs_error(f.path)
+
+fn native_Fs_close(f: File):
+  __net_close<()>(f.id, 2)
+
+fn native_Fs_list(path: Str) -> [Str] | FsError:
+  let all = __dir_list<Str>(path)
+  fs_error(path)?
+  return [] if all.is_empty()
+  all[0..all.len() - 1].split("\0").sort()
+
+fn native_Fs_info(path: Str) -> FileInfo | FsError:
+  __path_stat<()>(path)
+  fs_error(path)?
+  FileInfo(size: __path_size<Int>(), is_dir: __path_is_dir<Bool>(), modified: __path_time<Int>())
+
+fn native_Fs_make_dir(path: Str) -> () | FsError:
+  __path_make_dir<()>(path)
+  fs_error(path)
+
+fn native_Fs_remove(path: Str) -> () | FsError:
+  __path_remove<()>(path)
+  fs_error(path)
+
+fn native_Fs_rename(from: Str, to: Str) -> () | FsError:
+  __path_rename<()>(from, to)
+  fs_error(from)
+
+fn fs_open(path: Str, how: Int) -> File | FsError:
+  let id = __file_open<Int>(path, how)
+  fs_error(path)?
+  File(id: id, path: path)
+
+fn native_Stdio_print(text: Str):
+  __io_print<()>(text)
+
+fn native_Stdio_eprint(text: Str):
+  __io_eprint<()>(text)
+
+fn native_Stdio_read_line() -> Str?:
+  var line = ""
+  return line if __io_read_line<Bool>(&line)
   None
+
+fn native_Stdio_write(data: Str) -> () | IoError:
+  __io_write<()>(data)
+  io_error("standard output")
+
+fn native_Stdio_read(max: Int) -> Str | IoError:
+  let text = __io_read<Str>(max)
+  io_error("standard input")?
+  text
+
+fn native_Proc_run(command: [Str]) -> Int | ProcError:
+  proc_run(command, "", false)?.code
+
+fn native_Proc_capture(command: [Str], input: Str) -> Output | ProcError:
+  proc_run(command, input, true)
+
+fn native_Proc_start(command: [Str]) -> Child | ProcError:
+  let id = __child_start<Int>(proc_words(command)?, command.len())
+  proc_error(command[0])?
+  Child(id: id, name: command[0])
+
+fn native_Proc_send(c: Child, data: Str) -> () | ProcError:
+  __child_send<()>(c.id, data)
+  proc_error(c.name)
+
+fn native_Proc_receive(c: Child, max: Int, ns: Int) -> Str? | ProcError:
+  var out = ""
+  let came = __child_receive<Bool>(c.id, max, ns, &out)
+  proc_error(c.name)?
+  return out if came
+  None
+
+fn native_Proc_stop(c: Child) -> Int:
+  __child_stop<Int>(c.id)
+
+fn proc_words(command: [Str]) -> Str | ProcError:
+  return ProcError.Other(program: "", msg: "a command needs at least the name of a program") if command.len() == 0
+  for word in command:
+    if word.contains("\0"):
+      return ProcError.Other(program: command[0], msg: command[0] + ": a word of a command cannot contain a zero byte")
+  command.join("\0") + "\0"
+
+fn proc_run(command: [Str], input: Str, capture: Bool) -> Output | ProcError:
+  var out = ""
+  var err = ""
+  let code = __process<Int>(proc_words(command)?, command.len(), input, capture, &out, &err)
+  proc_error(command[0])?
+  Output(code: code, out: out, err: err)
+
+fn native_Proc_exit(code: Int) -> Never:
+  __exit<()>(code)
+  panic("still here")
+
+fn native_Rand_bits() -> U64:
+  __random<U64>()
+
+fn native_Net_open_udp(host: Str, port: Int) -> UdpSocket | NetError:
+  let id = __udp_open<Int>(host, port)
+  net_error(host + ":" + str(port), host + ":" + str(port))?
+  UdpSocket(id: id, port: __net_port<Int>(id, 3))
+
+fn native_Net_send_to(s: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError:
+  __udp_send<()>(s.id, host, port, data)
+  net_error(host + ":" + str(port), host + ":" + str(port))
+
+fn native_Net_receive(s: UdpSocket, timeout: Int) -> Packet? | NetError:
+  let data = __udp_recv<Str>(s.id, timeout)
+  net_error("", "cannot receive")?
+  return None if __udp_port<Int>() < 0
+  Packet(host: __udp_host<Str>(), port: __udp_port<Int>(), data: data)
+
+fn native_Net_close_udp(s: UdpSocket):
+  __net_close<()>(s.id, 3)
 
 # Methods of Str. `s.lines()` calls `str_lines(s)`.
 
@@ -788,3 +879,190 @@ struct Map<K, V>:
       let i = other.find(e.key)
       return 0 if i < 0 or other.entries[i].value != e.value
     1
+
+# ------------------------------------------------------------- old names, until the next release
+
+# Open files and folders. `cap Files` is enough for reading or writing a file as a whole. A file stays open until `close`.
+cap Files:
+  fn open(path: Str) -> File | IoError
+  # Starts with an empty file, also if there was one before.
+  fn create(path: Str) -> File | IoError
+  # Writes go to the end of the file.
+  fn append(path: Str) -> File | IoError
+  # At most `max` bytes. An empty text means the end.
+  fn read(f: File, max: Int) -> Str | IoError
+  fn write(f: File, data: Str) -> () | IoError
+  fn close(f: File)
+  # The names in a folder, sorted.
+  fn list(path: Str) -> [Str] | IoError
+  fn info(path: Str) -> FileInfo | IoError
+  fn make_dir(path: Str) -> () | IoError
+  # A file or an empty folder.
+  fn remove(path: Str) -> () | IoError
+  # Replaces a file at `to`.
+  fn rename(from: Str, to: Str) -> () | IoError
+
+cap Io:
+  # Both add a line end.
+  fn print(text: Str)
+  fn eprint(text: Str)
+  # None at the end of the input.
+  fn read_line() -> Str?
+
+# UDP. Messages can get lost, arrive twice or in another order, and the address of the sender can be forged.
+cap Udp:
+  # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere, and `::` stands for IPv6. With port 0 the
+  # system picks one.
+  fn open(host: Str, port: Int) -> UdpSocket | IoError
+  # Sends one message. Around 1,200 bytes usually arrive in one piece; the system refuses more than about 65,000. Looks up the
+  # host each time.
+  fn send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError
+  # Waits for the next message, at most `timeout` nanoseconds, or forever with 0. None when the time is up.
+  fn receive(s: UdpSocket, timeout: Int) -> Packet? | IoError
+  # Also wakes tasks that wait in `receive`, with an error.
+  fn close(s: UdpSocket)
+
+# Other programs. The first word of a command is its name, looked up in PATH, or its path. There is no shell in between, so
+# no word needs quotes. A command that cannot start is an error; one that fails has a code other than 0.
+cap Process:
+  # Shares the input and the output of this program.
+  fn run(command: [Str]) -> Int | IoError
+  # Gives it `input`, and returns what it writes.
+  fn capture(command: [Str], input: Str) -> Output | IoError
+  # Starts a program to talk to while it runs. Its errors go where those of this program go. It runs until `stop`.
+  fn start(command: [Str]) -> Child | IoError
+  fn send(c: Child, data: Str) -> () | IoError
+  # At most `max` bytes of what it writes. An empty text means that it writes no more, and None that nothing came within
+  # `ns` nanoseconds.
+  fn receive(c: Child, max: Int, ns: Int) -> Str? | IoError
+  # Stops the program if it still runs, and returns its code.
+  fn stop(c: Child) -> Int
+
+# Unpredictable numbers from the system. See `std.random` for what to do with them.
+cap Random:
+  fn bits() -> U64
+
+fn native_Files_open(path: Str) -> File | IoError:
+  file_open(path, 0)
+
+fn native_Files_create(path: Str) -> File | IoError:
+  file_open(path, 1)
+
+fn native_Files_append(path: Str) -> File | IoError:
+  file_open(path, 2)
+
+fn native_Files_read(f: File, max: Int) -> Str | IoError:
+  let text = __file_read<Str>(f.id, max)
+  path_error(f.path)?
+  text
+
+fn native_Files_write(f: File, data: Str) -> () | IoError:
+  __file_write<()>(f.id, data)
+  path_error(f.path)
+
+fn native_Files_close(f: File):
+  __net_close<()>(f.id, 2)
+
+fn native_Files_list(path: Str) -> [Str] | IoError:
+  let all = __dir_list<Str>(path)
+  path_error(path)?
+  return [] if all.is_empty()
+  all[0..all.len() - 1].split("\0").sort()
+
+fn native_Files_info(path: Str) -> FileInfo | IoError:
+  __path_stat<()>(path)
+  path_error(path)?
+  FileInfo(size: __path_size<Int>(), is_dir: __path_is_dir<Bool>(), modified: __path_time<Int>())
+
+fn native_Files_make_dir(path: Str) -> () | IoError:
+  __path_make_dir<()>(path)
+  path_error(path)
+
+fn native_Files_remove(path: Str) -> () | IoError:
+  __path_remove<()>(path)
+  path_error(path)
+
+fn native_Files_rename(from: Str, to: Str) -> () | IoError:
+  __path_rename<()>(from, to)
+  path_error(from)
+
+fn native_Io_print(text: Str):
+  __io_print<()>(text)
+
+fn native_Io_eprint(text: Str):
+  __io_eprint<()>(text)
+
+fn native_Io_read_line() -> Str?:
+  var line = ""
+  return line if __io_read_line<Bool>(&line)
+  None
+
+fn native_Udp_open(host: Str, port: Int) -> UdpSocket | IoError:
+  let id = __udp_open<Int>(host, port)
+  return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>()) if id == 0
+  UdpSocket(id: id, port: __net_port<Int>(id, 3))
+
+fn native_Udp_send(s: UdpSocket, host: Str, port: Int, data: Str) -> () | IoError:
+  __udp_send<()>(s.id, host, port, data)
+  return IoError(msg: host + ":" + str(port) + ": " + __last_error<Str>()) if __failed<Bool>()
+  ()
+
+fn native_Udp_receive(s: UdpSocket, timeout: Int) -> Packet? | IoError:
+  let data = __udp_recv<Str>(s.id, timeout)
+  return IoError(msg: "cannot receive: " + __last_error<Str>()) if __failed<Bool>()
+  return None if __udp_port<Int>() < 0
+  Packet(host: __udp_host<Str>(), port: __udp_port<Int>(), data: data)
+
+fn native_Udp_close(s: UdpSocket):
+  __net_close<()>(s.id, 3)
+
+fn native_Process_run(command: [Str]) -> Int | IoError:
+  process(command, "", false)?.code
+
+fn native_Process_capture(command: [Str], input: Str) -> Output | IoError:
+  process(command, input, true)
+
+fn native_Process_start(command: [Str]) -> Child | IoError:
+  let id = __child_start<Int>(words(command)?, command.len())
+  path_error(command[0])?
+  Child(id: id, name: command[0])
+
+fn native_Process_send(c: Child, data: Str) -> () | IoError:
+  __child_send<()>(c.id, data)
+  path_error(c.name)
+
+fn native_Process_receive(c: Child, max: Int, ns: Int) -> Str? | IoError:
+  var out = ""
+  let came = __child_receive<Bool>(c.id, max, ns, &out)
+  return IoError(msg: c.name + ": " + __last_error<Str>()) if __failed<Bool>()
+  return out if came
+  None
+
+fn native_Process_stop(c: Child) -> Int:
+  __child_stop<Int>(c.id)
+
+fn native_Random_bits() -> U64:
+  __random<U64>()
+
+fn path_error(path: Str) -> () | IoError:
+  return IoError(msg: path + ": " + __last_error<Str>()) if __failed<Bool>()
+  ()
+
+fn file_open(path: Str, how: Int) -> File | IoError:
+  let id = __file_open<Int>(path, how)
+  path_error(path)?
+  File(id: id, path: path)
+
+# The words of a command, with a zero after each.
+fn words(command: [Str]) -> Str | IoError:
+  return IoError(msg: "a command needs at least the name of a program") if command.len() == 0
+  for word in command:
+    return IoError(msg: command[0] + ": a word of a command cannot contain a zero byte") if word.contains("\0")
+  command.join("\0") + "\0"
+
+fn process(command: [Str], input: Str, capture: Bool) -> Output | IoError:
+  var out = ""
+  var err = ""
+  let code = __process<Int>(words(command)?, command.len(), input, capture, &out, &err)
+  path_error(command[0])?
+  Output(code: code, out: out, err: err)
