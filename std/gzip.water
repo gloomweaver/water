@@ -1,0 +1,1424 @@
+# SPDX-License-Identifier: MIT-0
+
+# Packs and unpacks data as gzip, zlib and deflate do (RFC 1950 to 1952).
+#
+#   let small = gzip.pack(page)
+#   let page = gzip.unpack(small)?
+#
+# `Writer` and `Reader` do the same step by step, over anything with a handler for `io.Sink` or `io.Source`, and hold only a
+# small part of the data:
+#
+#   var z = gzip.Writer()
+#   z.write!(part, to)?
+#   z.finish!(to)?
+#
+# Their fields are the options. `gzip.Writer(level: gzip.SMALL).pack(page)` and `gzip.Reader(max: 1.gb).unpack(data)` take
+# them for a whole text.
+#
+# Whoever unpacks data from outside should know that 1 KB can become 1 MB. So `max` limits the result, and more is an error.
+
+import std.io
+
+error GzipError:
+  msg: Str
+  # It is not in this format, it was changed, or its end is missing.
+  Damaged
+  # The result is longer than `max`.
+  TooLarge
+
+# How hard `Writer` looks for a shorter result
+const FAST = 1
+const NORMAL = 2
+const SMALL = 3
+
+# What is around the packed data
+const GZIP = 1
+# Also what HTTP calls `deflate`
+const ZLIB = 2
+# Nothing, as inside of a zip file
+const DEFLATE = 3
+
+fn pack(text: Str) -> Str:
+  Writer().pack(text)
+# At most 64 MB. `Reader(max: 1.gb).unpack(data)` allows more.
+fn unpack(data: Str) -> Str | GzipError:
+  Reader().unpack(data)
+
+# Packs what it is given. Call `finish` at the end: the result is damaged otherwise.
+struct Writer:
+  level: Int = NORMAL
+  format: Int = GZIP
+  private buf: Str = ""
+  # Where what is not packed yet starts in `buf`. The part before it is there for repetitions.
+  private at: Int = 0
+  # Empty before the first use and after the end, and one item in between
+  private work: [Packer] = []
+
+  fn write(self: inout Self, text: Str, to: cap io.Sink) -> () | IoError:
+    # Large texts go through in parts, so that the result is never in memory as a whole.
+    var from = 0
+    while from < text.len():
+      let n = min(text.len() - from, CHUNK - (self.buf.len() - self.at))
+      self.buf += text[from..from + n]
+      from += n
+      if self.buf.len() - self.at == CHUNK:
+        self.send!(MORE, to)?
+    ()
+  # Sends everything so far in a form that the other side can unpack at once. That makes the result longer.
+  fn flush(self: inout Self, to: cap io.Sink) -> () | IoError:
+    self.send!(FLUSH, to)
+  # Writes the end. After it, `write` starts anew.
+  fn finish(self: inout Self, to: cap io.Sink) -> () | IoError:
+    self.send!(LAST, to)?
+    self.buf = ""
+    self.at = 0
+    self.work = []
+  # A whole text
+  fn pack(self, text: Str) -> Str:
+    var out = ""
+    var work = [Packer.new(self.level, self.format)]
+    work[0].put!(text, 0, LAST, &out)
+    out
+
+  fn send(self: inout Self, how: Int, to: cap io.Sink) -> () | IoError:
+    var work = replace(&self.work, [])
+    if work.is_empty():
+      work.push!(Packer.new(self.level, self.format))
+    var out = ""
+    work[0].put!(self.buf, self.at, how, &out)
+    self.work = work
+    let keep = max(0, self.buf.len() - WINDOW)
+    self.buf = self.buf[keep..self.buf.len()]
+    self.at = self.buf.len()
+    to.write(out)
+
+# Unpacks what it reads. `max` limits the whole result. `size` is how much it asks for at once.
+struct Reader:
+  max: Int = 67108864
+  format: Int = GZIP
+  size: Int = 65536
+  private buf: Str = ""
+  private at: Int = 0
+  private end: Bool = false
+  private work: [Unpacker] = []
+
+  # At most `most` bytes. An empty text means the end, and that all of it was right.
+  fn read(self: inout Self, most: Int, from: cap io.Source) -> Str | IoError | GzipError:
+    if self.work.is_empty():
+      self.work = [Unpacker.new(self.format)]
+    while true:
+      let s = self.work[0].take!(most)
+      return s if not s.is_empty() or most < 1
+      let done = self.step!()?
+      continue if self.work[0].ready() > 0
+      if done == DONE:
+        return ""
+      if done == STARVED:
+        let more = from.read(self.size)?
+        self.end = more.is_empty()
+        self.buf = self.buf[self.at..self.buf.len()] + more
+        self.at = 0
+  # A whole text
+  fn unpack(self, data: Str) -> Str | GzipError:
+    var work = [Unpacker.new(self.format)]
+    var out = ""
+    var at = 0
+    while work[0].step!(data, &at, true, self.max)? != DONE:
+      work[0].give!(&out)
+    work[0].give!(&out)
+    return damaged("something follows the end") if at < data.len()
+    out
+
+  fn step(self: inout Self) -> Int | GzipError:
+    var work = replace(&self.work, [])
+    var at = self.at
+    let done = work[0].step!(self.buf, &at, self.end, self.max)
+    self.at = at
+    self.work = work
+    done
+
+# What `reader` unpacks from `from`, for everything that reads from an `io.Source`, such as `io.Reader` for lines:
+#
+#   with plain: io.Source = gzip.source(gzip.Reader(), packed)
+fn source(reader: Reader, from: cap io.Source) -> Source:
+  let cell = Chan.new<Reader>(1)
+  let _ = cell.try_send(reader)
+  Source(cell: cell, from: from)
+struct Source:
+  # A capability cannot change itself, but what is in a channel can.
+  private cell: Chan<Reader>
+  private from: cap io.Source
+
+impl io.Source for Source:
+  fn read(self, max: Int) -> Str | IoError:
+    var reader = self.cell.recv() else(e):
+      return IoError(msg: e.msg)
+    let s = reader.read!(max, self.from)
+    let _ = self.cell.send(reader)
+    s else(e):
+      return IoError(msg: e.msg)
+
+# ------------------------------------------------------------- both ways
+
+# How far back a repetition can be
+const WINDOW = 32768
+# The largest list that an array can become
+const ROOM = 65536
+# How much `Writer` packs at once
+const CHUNK = 131072
+
+# Eight bytes as a number, the first one lowest. LLVM makes one instruction of it.
+fn number<T>(s: T, i: Int) -> U64:
+  let p = s[i..i + 8]
+  let low = U64(p[0]) | U64(p[1]) << 8 | U64(p[2]) << 16 | U64(p[3]) << 24
+  low | U64(p[4]) << 32 | U64(p[5]) << 40 | U64(p[6]) << 48 | U64(p[7]) << 56
+fn four(s: Str, i: Int) -> U32:
+  let p = s[i..i + 4]
+  U32(p[0]) | U32(p[1]) << 8 | U32(p[2]) << 16 | U32(p[3]) << 24
+# Shifts by fewer than 64 bits. The mask changes nothing, and saves the check for that.
+fn left(x: U64, n: Int) -> U64:
+  x << U64.wrap(n & 63)
+fn right(x: U64, n: Int) -> U64:
+  x >> U64.wrap(n & 63)
+# The lowest `n` bits
+fn low(n: Int) -> U64:
+  left(1, n) -% 1
+
+# Checksums: CRC-32 for gzip and Adler-32 for zlib
+struct Check:
+  format: Int
+  sum: U32
+  # What a byte does to the CRC when 0 to 7 bytes follow it, and then when 24 to 31 follow it
+  table: Array<U32, 4096>
+
+  fn new(format: Int) -> Check:
+    var table = Array<U32, 4096>.new(0)
+    if format == GZIP:
+      # The entry of a power of two, and then all sums of them
+      var c: U32 = 1
+      var bit = 128
+      while bit > 0:
+        c = c >> 1 ^ (if c & 1 == 1 then 0xedb88320 else 0)
+        sums(&table, 0, bit, c)
+        bit = bit >> 1
+      for i in 256..2048:
+        let before = table[i - 256]
+        table[i] = before >> 8 ^ table[Int(before & 255)]
+      for k in 0..8:
+        bit = 128
+        while bit > 0:
+          c = table[256 * k + bit]
+          # Eight more bytes, three times
+          for _ in 0..3:
+            c = table[1792 + Int(c & 255)] ^ table[1536 + Int(c >> 8 & 255)] ^ table[1280 + Int(c >> 16 & 255)] ^ table[1024 + Int(c >> 24)]
+          sums(&table, 2048 + 256 * k, bit, c)
+          bit = bit >> 1
+    Check(format: format, sum: start(format), table: table)
+  fn reset(self: inout Self):
+    self.sum = start(self.format)
+  # The sum after `s`
+  fn after<T>(self, s: T) -> U32:
+    if self.format == GZIP then self.crc(s) else if self.format == ZLIB then self.adler(s) else 0
+  fn crc<T>(self, s: T) -> U32:
+    var c = self.sum ^ 0xffffffff
+    var i = 0
+    if s.len() >= 128:
+      # Four sums side by side, each of which leaps over the 24 bytes of the others. The processor works on all of them at once.
+      var c1: U32 = 0
+      var c2: U32 = 0
+      var c3: U32 = 0
+      while i + 64 <= s.len():
+        let p = s[i..i + 32]
+        c = self.leap(number(p, 0) ^ U64(c))
+        c1 = self.leap(number(p, 8) ^ U64(c1))
+        c2 = self.leap(number(p, 16) ^ U64(c2))
+        c3 = self.leap(number(p, 24) ^ U64(c3))
+        i += 32
+      let p = s[i..i + 32]
+      c = self.step(number(p, 0) ^ U64(c))
+      c = self.step(number(p, 8) ^ U64(c ^ c1))
+      c = self.step(number(p, 16) ^ U64(c ^ c2))
+      c = self.step(number(p, 24) ^ U64(c ^ c3))
+      i += 32
+    while i + 8 <= s.len():
+      c = self.step(number(s, i) ^ U64(c))
+      i += 8
+    while i < s.len():
+      c = c >> 8 ^ self.table[Int(c & 255 ^ U32(s[i]))]
+      i += 1
+    c ^ 0xffffffff
+  # Eight bytes, and eight bytes with 24 more behind them
+  fn step(self, x: U64) -> U32:
+    let a = self.table[1792 + Int(x & 255)] ^ self.table[1536 + Int(x >> 8 & 255)]
+    let b = self.table[1280 + Int(x >> 16 & 255)] ^ self.table[1024 + Int(x >> 24 & 255)]
+    let c = self.table[768 + Int(x >> 32 & 255)] ^ self.table[512 + Int(x >> 40 & 255)]
+    a ^ b ^ c ^ self.table[256 + Int(x >> 48 & 255)] ^ self.table[Int(x >> 56)]
+  fn leap(self, x: U64) -> U32:
+    let a = self.table[3840 + Int(x & 255)] ^ self.table[3584 + Int(x >> 8 & 255)]
+    let b = self.table[3328 + Int(x >> 16 & 255)] ^ self.table[3072 + Int(x >> 24 & 255)]
+    let c = self.table[2816 + Int(x >> 32 & 255)] ^ self.table[2560 + Int(x >> 40 & 255)]
+    a ^ b ^ c ^ self.table[2304 + Int(x >> 48 & 255)] ^ self.table[2048 + Int(x >> 56)]
+  fn adler<T>(self, s: T) -> U32:
+    var a = Int(self.sum & 65535)
+    var b = Int(self.sum >> 16)
+    var i = 0
+    while i < s.len():
+      let end = min(s.len(), i + 5552)
+      while i < end:
+        a = a +% Int(s[i])
+        b = b +% a
+        i += 1
+      a = a % 65521
+      b = b % 65521
+    U32(b << 16 | a)
+
+# The entries for all numbers whose lowest bit is `bit`, once those for higher bits are there
+fn sums(table: inout Array<U32, 4096>, from: Int, bit: Int, x: U32):
+  var k = 0
+  while k < 256:
+    table[from + bit + k] = table[from + k] ^ x
+    k += 2 * bit
+fn start(format: Int) -> U32:
+  if format == ZLIB then 1 else 0
+fn check_format(format: Int):
+  if format < GZIP or format > DEFLATE:
+    panic("`format` is gzip.GZIP, gzip.ZLIB or gzip.DEFLATE")
+
+# The order in which a block has the lengths of the codes for lengths
+const ORDER: Array<Int, 19> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+# ------------------------------------------------------------- unpacking
+
+# Entries of the tables. The lowest 8 bits are how many bits the code takes with those behind it, bits 8 to 11 how many the code itself
+# takes, and bits 16 to 30 a byte, or the length or distance that the bits behind the code are added to.
+const BYTE: U32 = 0x80000000
+# None of these. Alone it is a code that does not exist.
+const ODD: U32 = 0x8000
+# The entry is in a second table for longer codes: its start, and in the lowest 8 bits how many more bits choose there.
+const SECOND: U32 = 0x4000
+const END: U32 = 0x2000
+
+# How many bits choose in the first table
+const LONG_BITS = 11
+const FAR_BITS = 8
+
+# What the tables are for
+const LENGTHS = 0
+const LONG = 1
+const FAR = 2
+
+# States of an `Unpacker`: the parts of the header of gzip, each of which can be cut anywhere, and of a block
+const HEAD = 0
+const EXTRA = 1
+const SKIP = 2
+const NAME = 3
+const COMMENT = 4
+const HEAD_SUM = 5
+const BLOCK = 6
+const STORED = 7
+const COPY = 8
+const CODES = 9
+const TAIL = 10
+const NEXT = 11
+const OVER = 12
+
+# Why `step` came back
+const STARVED = 0
+const FULL = 1
+const DONE = 2
+# The same for `codes`, when the block is over
+const BLOCK_END = 3
+
+fn damaged(msg: Str) -> GzipError.Damaged:
+  GzipError.Damaged(msg: "damaged data: " + msg)
+
+struct Unpacker:
+  format: Int
+  state: Int
+  # The flags in the header of gzip
+  flags: Int = 0
+  # How many bytes of a part are still to come
+  left: Int = 0
+  last: Bool = false
+  # Whether the tables are those that stand in the specification
+  fixed: Bool = false
+  # Bits that were read and not used, fewer than 8 between two calls
+  bits: U64 = 0
+  n: Int = 0
+  check: Check
+  # The result of this member, and of all
+  size: Int = 0
+  total: Int = 0
+  # `out` holds what repetitions can refer to, from `begin` on, and what nobody has taken yet, from `given` to `at`.
+  out: [U8]
+  begin: Int = 0
+  given: Int = 0
+  at: Int = 0
+  long: Array<U32, 2342>
+  far: Array<U32, 402>
+  lens: Array<U8, 320>
+
+  fn new(format: Int) -> Unpacker:
+    check_format(format)
+    let out = Array<U8, 65536>.new(0).list()
+    Unpacker(format: format, state: if format == DEFLATE then BLOCK else HEAD, check: Check.new(format), out: out, long: Array<U32, 2342>.new(0), far: Array<U32, 402>.new(0), lens: Array<U8, 320>.new(0))
+  fn ready(self) -> Int:
+    self.at - self.given
+  fn take(self: inout Self, most: Int) -> Str:
+    let from = self.given
+    self.given = min(self.at, from + max(0, most))
+    let end = self.given
+    self.out[from..end].text()
+  fn give(self: inout Self, out: inout Str):
+    out += self.out[self.given..self.at].text()
+    self.given = self.at
+
+  # Unpacks `data` from `at` on until `out` is full, `data` is used up, or all is done. What it leaves behind `at` it wants to see again,
+  # with more behind it. `end` says that there is no more.
+  fn step(self: inout Self, data: Str, at: inout Int, end: Bool, max: Int) -> Int | GzipError:
+    if self.at > WINDOW and self.given == self.at:
+      self.slide!()
+    while true:
+      let before = self.at
+      let why = self.part!(data, &at)?
+      let made = self.at - before
+      if made > 0:
+        self.check.sum = self.check.after(self.out[before..self.at])
+        self.size += made
+        self.total += made
+        if self.total > max:
+          return GzipError.TooLarge(msg: "the result is longer than {max} bytes; `max` can allow more")
+      return why if why == FULL or why == DONE
+      if why == STARVED:
+        if end:
+          return DONE if self.state == NEXT and at == data.len()
+          return damaged("the end is missing")
+        return STARVED
+
+  # Keeps what repetitions can refer to.
+  fn slide(self: inout Self):
+    let by = self.at - WINDOW
+    var i = 0
+    while i < WINDOW:
+      let v = Simd.load<U8, 16>(self.out, at: by + i)
+      v.store(&self.out, at: i)
+      i += 16
+    self.begin = max(0, self.begin - by)
+    self.at = WINDOW
+    self.given = WINDOW
+
+  # One part of the format. `BLOCK_END` means that the next one can come.
+  fn part(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+    match self.state:
+      BLOCK -> self.block!(data, &at)
+      STORED:
+        # The rest of the byte is nothing.
+        let skip = self.n & 7
+        self.drop!(skip)
+        if not self.fill!(data, &at, 32):
+          # The bits that were skipped are gone, so the next time there is nothing to skip.
+          return STARVED
+        let n = Int(self.bits & 65535)
+        if n != Int(self.bits >> 16 & 65535 ^ 65535):
+          return damaged("the length of a block is wrong")
+        self.drop!(32)
+        self.back!(&at)
+        self.left = n
+        self.state = COPY
+        BLOCK_END
+      COPY -> self.copy!(data, &at)
+      CODES:
+        let why = self.codes!(data, &at)?
+        if why == BLOCK_END:
+          self.state = if self.last then TAIL else BLOCK
+        why
+      TAIL -> self.tail!(data, &at)
+      NEXT:
+        return STARVED if at >= data.len()
+        self.begin = self.at
+        self.size = 0
+        self.check.reset!()
+        self.state = HEAD
+        BLOCK_END
+      OVER -> DONE
+      _ -> self.header!(data, &at)
+
+  # Reads bytes until there are at least `want` bits. If they are not there, it puts all whole bytes back.
+  fn fill(self: inout Self, data: Str, at: inout Int, want: Int) -> Bool:
+    while self.n <= 56 and at < data.len():
+      self.bits = self.bits | left(U64(data[at]), self.n)
+      self.n += 8
+      at += 1
+    return true if self.n >= want
+    self.back!(&at)
+    false
+  fn back(self: inout Self, at: inout Int):
+    at -= self.n >> 3
+    self.n = self.n & 7
+    self.bits = self.bits & low(self.n)
+  fn drop(self: inout Self, n: Int):
+    self.bits = right(self.bits, n)
+    self.n -= n
+
+  fn header(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+    let from = at
+    let rest = data.len() - at
+    match self.state:
+      HEAD:
+        if self.format == ZLIB:
+          return STARVED if rest < 2
+          let a = Int(data[at])
+          let b = Int(data[at + 1])
+          if a & 15 != 8 or a >> 4 > 7 or (a * 256 + b) % 31 != 0:
+            return damaged("it does not start like zlib")
+          return damaged("it needs a dictionary") if b & 32 != 0
+          at += 2
+          self.state = BLOCK
+          return BLOCK_END
+        # Says early that it is something else.
+        if rest > 0 and data[at] != 31 or rest > 1 and data[at + 1] != 139:
+          return damaged("it does not start like gzip")
+        return STARVED if rest < 10
+        self.flags = Int(data[at + 3])
+        return damaged("the header has unknown parts") if data[at + 2] != 8 or self.flags > 31
+        at += 10
+        self.state = EXTRA
+      EXTRA:
+        if self.flags & 4 != 0:
+          return STARVED if rest < 2
+          self.left = Int(data[at]) | Int(data[at + 1]) << 8
+          at += 2
+        self.state = SKIP
+      SKIP:
+        let n = min(rest, self.left)
+        at += n
+        self.left -= n
+        if self.left == 0:
+          self.state = NAME
+      NAME | COMMENT:
+        var over = self.flags & (if self.state == NAME then 8 else 16) == 0
+        while not over and at < data.len():
+          over = data[at] == 0
+          at += 1
+        if over:
+          self.state += 1
+      _:
+        if self.flags & 2 != 0:
+          return STARVED if rest < 2
+          if Int(data[at]) | Int(data[at + 1]) << 8 != Int(self.check.sum & 65535):
+            return damaged("the checksum of the header is wrong")
+          at += 2
+        self.check.reset!()
+        self.state = BLOCK
+        return BLOCK_END
+    self.check.sum = self.check.after(data[from..at])
+    if at == data.len() and (self.state == SKIP or self.state == NAME or self.state == COMMENT) then STARVED else BLOCK_END
+
+  # The checksum, and with gzip the length
+  fn tail(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+    self.bits = 0
+    self.n = 0
+    if self.format == DEFLATE:
+      self.state = OVER
+      return DONE
+    if self.format == ZLIB:
+      return STARVED if data.len() - at < 4
+      let p = data[at..at + 4]
+      at += 4
+      if U32(p[0]) << 24 | U32(p[1]) << 16 | U32(p[2]) << 8 | U32(p[3]) != self.check.sum:
+        return damaged("the checksum is wrong")
+      self.state = OVER
+      return DONE
+    return STARVED if data.len() - at < 8
+    if four(data, at) != self.check.sum or four(data, at + 4) != U32.wrap(self.size):
+      return damaged("the checksum is wrong")
+    at += 8
+    self.state = NEXT
+    BLOCK_END
+
+  # The start of a block
+  fn block(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+    let bits = self.bits
+    let n = self.n
+    let from = at
+    return STARVED if not self.fill!(data, &at, 3)
+    self.last = self.bits & 1 == 1
+    let kind = Int(self.bits >> 1 & 3)
+    self.drop!(3)
+    if kind == 0:
+      self.back!(&at)
+      self.state = STORED
+      return BLOCK_END
+    return damaged("a block of an unknown kind") if kind == 3
+    if kind == 2:
+      if not self.lengths!(data, &at)?:
+        # From the start again, once there is more. This is not much: the longest start has under 600 bytes.
+        self.bits = bits
+        self.n = n
+        at = from
+        return STARVED
+      self.fixed = false
+    else if not self.fixed:
+      for i in 0..320:
+        self.lens[i] = if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else if i < 288 then 8 else 5
+      self.build!(LONG, 0, 288)
+      self.build!(FAR, 288, 32)
+      self.fixed = true
+    self.back!(&at)
+    self.state = CODES
+    BLOCK_END
+
+  # The lengths of all codes of a block, and the tables. False if `data` ends before.
+  fn lengths(self: inout Self, data: Str, at: inout Int) -> Bool | GzipError:
+    return false if not self.fill!(data, &at, 14)
+    let longs = Int(self.bits & 31) + 257
+    let fars = Int(self.bits >> 5 & 31) + 1
+    let codes = Int(self.bits >> 10 & 15) + 4
+    self.drop!(14)
+    return damaged("a block has too many codes") if longs > 286 or fars > 30
+    for i in 0..19:
+      var n = 0
+      if i < codes:
+        return false if not self.fill!(data, &at, 3)
+        n = Int(self.bits & 7)
+        self.drop!(3)
+      self.lens[ORDER[i]] = U8(n)
+    return damaged("the codes of a block do not fit together") if not self.build!(LENGTHS, 0, 19)
+    var i = 0
+    while i < longs + fars:
+      # The code and up to 7 bits behind it. There may be fewer at the end of the data.
+      let _ = self.fill!(data, &at, 0)
+      let e = self.far[Int(self.bits & 127)]
+      let n = Int(e & 255)
+      return false if n > self.n
+      return damaged("a code that does not exist") if e & ODD != 0
+      let what = Int(e >> 16)
+      if what < 16:
+        self.drop!(n)
+        self.lens[i] = U8(what)
+        i += 1
+      else:
+        let more = if what == 16 then 2 else if what == 17 then 3 else 7
+        return false if n + more > self.n
+        var times = Int(right(self.bits, n) & low(more)) + (if what == 18 then 11 else 3)
+        self.drop!(n + more)
+        return damaged("the codes of a block do not fit together") if i + times > longs + fars or what == 16 and i == 0
+        let again: U8 = if what == 16 then self.lens[i - 1] else 0
+        while times > 0:
+          self.lens[i] = again
+          i += 1
+          times -= 1
+    return damaged("a block without an end") if self.lens[256] == 0
+    let good = self.build!(FAR, longs, fars)
+    if not good or not self.build!(LONG, 0, longs):
+      return damaged("the codes of a block do not fit together")
+    true
+
+  # Makes a table from `n` lengths of codes in `lens`. False if they are not a complete set. The only code there is may have one bit, and there
+  # may be none for distances.
+  fn build(self: inout Self, what: Int, from: Int, n: Int) -> Bool:
+    var count = Array<Int, 16>.new(0)
+    for i in from..from + n:
+      count[Int(self.lens[i])] += 1
+    count[0] = 0
+    var left = 1
+    var longest = 0
+    var first = Array<Int, 17>.new(0)
+    for k in 1..16:
+      left = left * 2 - count[k]
+      return false if left < 0
+      first[k + 1] = first[k] + count[k]
+      if count[k] > 0:
+        longest = k
+    return false if left > 0 and (longest > 1 or what == LENGTHS or what == LONG and longest == 0)
+    # The symbols in the order of their codes
+    var sorted = Array<U16, 288>.new(0)
+    for i in 0..n:
+      let k = Int(self.lens[from + i])
+      if k > 0:
+        sorted[first[k]] = U16(i)
+        first[k] += 1
+    let root = if what == LONG then LONG_BITS else if what == FAR then FAR_BITS else 7
+    let size = 1 << root
+    if left > 0:
+      for i in 0..size:
+        self.set!(what, i, ODD | 1)
+    # `code` has its first bit lowest, as the data has it. In that order, adding one goes from the highest bit down.
+    var code = 0
+    var next = size
+    var second = -1
+    var start = 0
+    var bits = 0
+    var at = 0
+    for k in 1..=longest:
+      while count[k] > 0:
+        let e = entry(what, Int(sorted[at]), k)
+        at += 1
+        if k <= root:
+          var i = code
+          while i < size:
+            self.set!(what, i, e)
+            i += 1 << k
+        else:
+          if code & size - 1 != second:
+            # A table that is just large enough for all codes that start like this one
+            second = code & size - 1
+            start = next
+            bits = k - root
+            var room = (1 << bits) - count[k]
+            while room > 0 and bits + root < longest:
+              bits += 1
+              room = room * 2 - count[bits + root]
+            next += 1 << bits
+            self.set!(what, second, ODD | SECOND | U32(start << 16 | bits))
+          var i = code >> root
+          while i < 1 << bits:
+            self.set!(what, start + i, e)
+            i += 1 << k - root
+        count[k] -= 1
+        var bit = 1 << k - 1
+        while code & bit != 0:
+          bit = bit >> 1
+        code = if bit == 0 then 0 else code & bit - 1 | bit
+    true
+  fn set(self: inout Self, what: Int, i: Int, e: U32):
+    if what == LONG:
+      self.long[i] = e
+    else:
+      self.far[i] = e
+
+  # Copies a part of a stored block.
+  fn copy(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+    let n = min(self.left, min(data.len() - at, ROOM - self.at))
+    let from = data[at..at + n]
+    var i = 0
+    while i + 16 <= n:
+      Simd.load<U8, 16>(from, at: i).store(&self.out, at: self.at + i)
+      i += 16
+    while i < n:
+      self.out[self.at + i] = from[i]
+      i += 1
+    at += n
+    self.at += n
+    self.left -= n
+    if self.left == 0:
+      self.state = if self.last then TAIL else BLOCK
+      return BLOCK_END
+    if self.at == ROOM then FULL else STARVED
+
+  # Unpacks until the block ends, `data` ends, or there is no room for one more repetition.
+  fn codes(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+    while true:
+      return FULL if self.at > ROOM - 288
+      if data.len() - at >= 16:
+        return BLOCK_END if self.quick!(data, &at)?
+        continue
+      # Near the end of the data, one at a time, and only if all of it is there
+      let _ = self.fill!(data, &at, 0)
+      let e = self.find_long(self.bits)
+      let n = Int(e & 255)
+      if n > self.n:
+        self.back!(&at)
+        return STARVED
+      if e >= BYTE:
+        self.out[self.at] = U8.wrap(e >> 16)
+        self.at += 1
+        self.drop!(n)
+      else if e & END != 0:
+        self.drop!(n)
+        self.back!(&at)
+        return BLOCK_END
+      else if e & ODD != 0:
+        return damaged("a code that does not exist")
+      else:
+        let f = self.find_far(right(self.bits, n))
+        let m = Int(f & 255)
+        if n + m > self.n:
+          self.back!(&at)
+          return STARVED
+        return damaged("a code that does not exist") if f & ODD != 0
+        let len = value(e, self.bits)
+        let far = value(f, right(self.bits, n))
+        self.drop!(n + m)
+        return damaged("it repeats what was never there") if far > self.at - self.begin
+        repeat(&self.out, self.at, far, len)
+        self.at += len
+      self.back!(&at)
+  fn find_long(self, bits: U64) -> U32:
+    let e = self.long[Int(bits & 2047)]
+    return e if e & (ODD | SECOND) != ODD | SECOND
+    self.long[Int(e >> 16) + Int(bits >> 11 & low(Int(e & 255)))]
+  fn find_far(self, bits: U64) -> U32:
+    let e = self.far[Int(bits & 255)]
+    return e if e & (ODD | SECOND) != ODD | SECOND
+    self.far[Int(e >> 16) + Int(bits >> 8 & low(Int(e & 255)))]
+
+  # The same while there are 16 bytes of data and room, which needs fewer checks. True at the end of the block.
+  fn quick(self: inout Self, data: Str, at: inout Int) -> Bool | GzipError:
+    let s = data[0..data.len()]
+    var i = at
+    var to = self.at
+    var bits = self.bits
+    var n = self.n
+    var over = false
+    while i + 16 <= s.len() and to <= ROOM - 288:
+      # Fills up to at least 56 bits. Bits above `n` are already right, so setting them again changes nothing.
+      bits = bits | left(number(s, i), n)
+      i +%= 63 - n >> 3
+      n = n | 56
+      var e = self.long[Int(bits & 2047)]
+      if e >= BYTE:
+        self.out[to] = U8.wrap(e >> 16)
+        to +%= 1
+        bits = right(bits, Int(e & 255))
+        n -%= Int(e & 255)
+        e = self.long[Int(bits & 2047)]
+        if e >= BYTE:
+          self.out[to] = U8.wrap(e >> 16)
+          to +%= 1
+          bits = right(bits, Int(e & 255))
+          n -%= Int(e & 255)
+          e = self.long[Int(bits & 2047)]
+          if e >= BYTE:
+            self.out[to] = U8.wrap(e >> 16)
+            to +%= 1
+            bits = right(bits, Int(e & 255))
+            n -%= Int(e & 255)
+            continue
+      if e & ODD != 0:
+        if e & SECOND != 0:
+          e = self.long[Int(e >> 16) + Int(bits >> 11 & low(Int(e & 255)))]
+          if e >= BYTE:
+            self.out[to] = U8.wrap(e >> 16)
+            to +%= 1
+            bits = right(bits, Int(e & 255))
+            n -%= Int(e & 255)
+            continue
+        if e & ODD != 0:
+          return damaged("a code that does not exist") if e & END == 0
+          bits = right(bits, Int(e & 255))
+          n -%= Int(e & 255)
+          over = true
+          break
+      let len = value(e, bits)
+      bits = right(bits, Int(e & 255))
+      n -%= Int(e & 255)
+      if n < 28:
+        bits = bits | left(number(s, i), n)
+        i +%= 63 - n >> 3
+        n = n | 56
+      var f = self.far[Int(bits & 255)]
+      if f & ODD != 0:
+        if f & SECOND != 0:
+          f = self.far[Int(f >> 16) + Int(bits >> 8 & low(Int(f & 255)))]
+        return damaged("a code that does not exist") if f & ODD != 0
+      let far = value(f, bits)
+      bits = right(bits, Int(f & 255))
+      n -%= Int(f & 255)
+      return damaged("it repeats what was never there") if far > to - self.begin
+      if far >= 16:
+        # Most are short. What is written too much is written over.
+        var v = Simd.load<U8, 16>(self.out, at: to - far)
+        v.store(&self.out, at: to)
+        var k = 16
+        while k < len:
+          v = Simd.load<U8, 16>(self.out, at: to - far + k)
+          v.store(&self.out, at: to + k)
+          k += 16
+      else:
+        repeat(&self.out, to, far, len)
+      to +%= len
+    self.at = to
+    self.bits = bits & low(n)
+    self.n = n
+    at = i
+    self.back!(&at)
+    over
+
+# The length or distance of an entry
+fn value(e: U32, bits: U64) -> Int:
+  Int(e >> 16) +% Int(right(bits & low(Int(e & 255)), Int(e >> 8 & 15)))
+
+# Copies `len` bytes from `far` before `to`, where the two can overlap. It may write up to 15 more.
+fn repeat(out: inout [U8], to: Int, far: Int, len: Int):
+  var i = 0
+  var back = far
+  if far < 16:
+    while i < 16 and i < len:
+      out[to + i] = out[to + i - far]
+      i += 1
+    # The same bytes come again at every multiple of the distance.
+    back = far * ((15 + far) / far)
+  while i < len:
+    let v = Simd.load<U8, 16>(out, at: to + i - back)
+    v.store(&out, at: to + i)
+    i += 16
+
+# The entry for a symbol, whose code has `k` bits
+fn entry(what: Int, symbol: Int, k: Int) -> U32:
+  let code = U32(k << 8 | k)
+  if what == LENGTHS:
+    return code | U32(symbol << 16)
+  if what == LONG:
+    return code | U32(symbol << 16) | BYTE if symbol < 256
+    return code | ODD | END if symbol == 256
+    return code | ODD if symbol > 285
+    let more = more_length(symbol - 257)
+    return code + U32(more) | U32(length_base(symbol - 257) << 16)
+  return code | ODD if symbol > 29
+  code + U32(more_far(symbol)) | U32(far_base(symbol) << 16)
+# How many bits stand behind a code for a length or a distance, and the smallest one that it means
+fn more_length(c: Int) -> Int:
+  if c < 8 or c == 28 then 0 else c / 4 - 1
+fn length_base(c: Int) -> Int:
+  return 3 + c if c < 8
+  if c == 28 then 258 else 3 + (4 + c % 4 << c / 4 - 1)
+fn more_far(c: Int) -> Int:
+  if c < 4 then 0 else c / 2 - 1
+fn far_base(c: Int) -> Int:
+  if c < 4 then 1 + c else 1 + (2 + c % 2 << c / 2 - 1)
+
+# ------------------------------------------------------------- packing
+
+# What comes behind the data that `put` gets
+const MORE = 0
+const FLUSH = 1
+const LAST = 2
+
+# How many bytes and repetitions make one block
+const TOKENS = 16384
+# The longest repetition
+const LONGEST = 258
+
+# How a level looks for repetitions: at how many places at most, from which length on it no longer looks whether the next byte starts a better one,
+# and from which length on it takes what it has.
+struct Effort:
+  tries: Int
+  lazy: Int
+  enough: Int
+
+struct Packer:
+  format: Int
+  level: Int
+  started: Bool = false
+  check: Check
+  size: Int = 0
+  # The place of a byte in the whole data, without the higher bits, is its place in what `put` gets plus this.
+  base: Int = 0
+  # The last place with the same hash, and for each place the one before it. Both keep the lowest 16 bits. A place that is long gone
+  # looks like a newer one, which does no harm: the bytes are compared in any case.
+  head: Array<U16, 32768>
+  before: Array<U16, 32768>
+  # A byte, or a repetition: `REPEAT`, its length - 3 from bit 16 on, and its distance - 1
+  tokens: Array<U32, 16384>
+  count: Int = 0
+  longs: Array<U32, 288>
+  fars: Array<U32, 32>
+  # The codes, with their number of bits from bit 16 on
+  long: Array<U32, 288>
+  far: Array<U32, 32>
+  bits: U64 = 0
+  n: Int = 0
+  out: [U8]
+  to: Int = 0
+
+  fn new(level: Int, format: Int) -> Packer:
+    check_format(format)
+    if level < FAST or level > SMALL:
+      panic("`level` is gzip.FAST, gzip.NORMAL or gzip.SMALL")
+    Packer(format: format, level: level, check: Check.new(format), head: Array<U16, 32768>.new(0), before: Array<U16, 32768>.new(0), tokens: Array<U32, 16384>.new(0), longs: Array<U32, 288>.new(0), fars: Array<U32, 32>.new(0), long: Array<U32, 288>.new(0), far: Array<U32, 32>.new(0), out: Array<U8, 65536>.new(0).list())
+
+  # Packs what follows `from`, and adds the result to `out`. Repetitions can refer to the part before it.
+  fn put(self: inout Self, data: Str, from: Int, how: Int, out: inout Str):
+    if not self.started:
+      self.started = true
+      if self.format == GZIP:
+        # No name, no time, and an unknown system
+        for b in [31, 139, 8, 0, 0, 0, 0, 0, if self.level == SMALL then 2 else if self.level == FAST then 4 else 0, 255]:
+          self.write!(U64(b), 8)
+      else if self.format == ZLIB:
+        self.write!(0x78, 8)
+        self.write!(if self.level == SMALL then 0xda else if self.level == FAST then 0x01 else 0x9c, 8)
+    self.check.sum = self.check.after(data[from..data.len()])
+    self.size += data.len() - from
+    var i = from
+    while i < data.len():
+      let start = i
+      i = if self.level == FAST then self.find_fast!(data, i) else self.find!(data, i)
+      self.block!(data[start..i], how == LAST and i == data.len(), &out)
+    if how == LAST:
+      if from == data.len():
+        self.block!("", true, &out)
+      self.align!()
+      if self.format == GZIP:
+        self.write!(U64(self.check.sum), 32)
+        self.write!(U64(self.size & 0xffffffff), 32)
+      else if self.format == ZLIB:
+        for k in 0..4:
+          self.write!(U64(self.check.sum >> U32(24 - 8 * k) & 255), 8)
+    else if how == FLUSH:
+      # An empty block that ends with a whole byte
+      self.write!(0, 3)
+      self.align!()
+      self.write!(0xffff0000, 32)
+    self.drain!(&out)
+    # The caller keeps the last part of the data and puts it first the next time.
+    self.base += max(0, data.len() - WINDOW)
+
+  # At most 32 bits. Fewer than that wait in `bits`.
+  fn write(self: inout Self, x: U64, n: Int):
+    self.bits = self.bits | left(x, self.n)
+    self.n += n
+    if self.n > 31:
+      store(&self.out, self.to, self.bits)
+      self.to += 4
+      self.bits = self.bits >> 32
+      self.n -= 32
+  # Up to the end of a byte. No bits wait after it.
+  fn align(self: inout Self):
+    while self.n > 0:
+      self.out[self.to] = U8.wrap(self.bits)
+      self.to += 1
+      self.bits = self.bits >> 8
+      self.n = max(0, self.n - 8)
+  fn drain(self: inout Self, out: inout Str):
+    out += self.out[0..self.to].text()
+    self.to = 0
+
+  # Fills `tokens` with what starts at `from`, and returns where it stopped. This one looks at a single place, and takes larger steps where
+  # nothing repeats.
+  fn find_fast(self: inout Self, data: Str, from: Int) -> Int:
+    let s = data[0..data.len()]
+    var i = from
+    var k = 0
+    var misses = 0
+    while i + 8 <= s.len() and k < TOKENS - 64:
+      let now = four(s, i)
+      let h = hash(now)
+      let place = i + self.base
+      let far = place - Int(self.head[h]) & 65535
+      self.head[h] = U16.wrap(place)
+      if far >= 1 and far <= WINDOW and far <= i and four(s, i - far) == now:
+        let len = common(s, i, far, 4)
+        self.tokens[k] = repetition(len, far)
+        self.longs[257 + length_code(len - 3)] += 1
+        self.fars[far_code(far - 1)] += 1
+        k += 1
+        i += len
+        misses = 0
+        if i + 8 <= s.len():
+          self.head[hash(four(s, i - 2))] = U16.wrap(i - 2 + self.base)
+      else:
+        let step = min(1 + (misses >> 5), 32)
+        misses += 1
+        let next = min(s.len(), i + step)
+        while i < next:
+          self.byte!(k, s[i])
+          k += 1
+          i += 1
+    while i < s.len() and k < TOKENS:
+      self.byte!(k, s[i])
+      k += 1
+      i += 1
+    self.count = k
+    i
+  fn byte(self: inout Self, k: Int, b: U8):
+    self.tokens[k] = U32(b)
+    self.longs[Int(b)] += 1
+
+  # The same with a look at several places, and at the next byte before a repetition is taken
+  fn find(self: inout Self, data: Str, from: Int) -> Int:
+    let s = data[0..data.len()]
+    let effort = if self.level == SMALL then Effort(tries: 1024, lazy: 258, enough: 258) else Effort(tries: 32, lazy: 24, enough: 128)
+    var i = from
+    var k = 0
+    # What was found at `i`: the length from bit 16 on, and the distance
+    var here = -1
+    while i + 8 <= s.len() and k < TOKENS - 1:
+      let found = if here >= 0 then here else self.longest!(s, i, 3, effort.tries, effort.enough)
+      here = -1
+      let len = found >> 16
+      if len < 4:
+        self.byte!(k, s[i])
+        k += 1
+        i += 1
+        continue
+      var known = i + 1
+      if len < effort.lazy and i + 9 <= s.len():
+        let next = self.longest!(s, i + 1, len, if len >= 8 then effort.tries >> 2 else effort.tries, effort.enough)
+        known = i + 2
+        if next >> 16 > len:
+          self.byte!(k, s[i])
+          k += 1
+          i += 1
+          here = next
+          continue
+      let far = found & 65535
+      self.tokens[k] = repetition(len, far)
+      self.longs[257 + length_code(len - 3)] += 1
+      self.fars[far_code(far - 1)] += 1
+      k += 1
+      i += len
+      let end = min(i, s.len() - 7)
+      while known < end:
+        self.remember!(s, known)
+        known += 1
+    # A repetition that was found but did not fit anymore is found again: its place is already there, so it looks at older ones only.
+    while i < s.len() and k < TOKENS and i + 8 > s.len():
+      self.byte!(k, s[i])
+      k += 1
+      i += 1
+    self.count = k
+    i
+  # Notes the place, and returns the one before with the same hash.
+  fn remember(self: inout Self, s: Str, i: Int) -> Int:
+    let h = hash(four(s, i))
+    let place = i + self.base
+    let old = self.head[h]
+    self.before[place & 32767] = old
+    self.head[h] = U16.wrap(place)
+    Int(old)
+  # The longest repetition at `i` that is longer than `least`, or 0
+  fn longest(self: inout Self, s: Str, i: Int, least: Int, tries: Int, enough: Int) -> Int:
+    var place = self.remember!(s, i)
+    let now = i + self.base
+    let start = four(s, i)
+    let limit = min(WINDOW, i)
+    let most = min(LONGEST, s.len() - i)
+    var best = least
+    return 0 if best >= most
+    # Only a longer one is of use, and that one has the same four bytes up to there.
+    var tail = four(s, i + best - 3)
+    var found = 0
+    var last = 0
+    var left = tries
+    while left > 0:
+      let far = now -% place & 65535
+      # Each place in the row is older than the one before. If not, the rest is long gone.
+      break if far <= last or far > limit
+      last = far
+      let there = i -% far
+      if four(s, there +% best -% 3) == tail and four(s, there) == start:
+        let len = common(s, i, far, 4)
+        if len > best:
+          best = len
+          found = len << 16 | far
+          break if len >= enough or len >= most
+          tail = four(s, i + best - 3)
+      place = Int(self.before[place & 32767])
+      left -%= 1
+    found
+
+  # Writes the tokens as a block, in the shortest of the three ways. `data` is what they stand for.
+  fn block(self: inout Self, data: Str, last: Bool, out: inout Str):
+    # The start of a block has under 600 bytes.
+    if self.to > ROOM - 1024:
+      self.drain!(&out)
+    self.longs[256] = 1
+    var lens = Array<U8, 320>.new(0)
+    code_lengths(self.longs, 286, 15, &lens, 0)
+    # Some programs cannot read a block with fewer than two distances.
+    if self.fars[0] == 0:
+      self.fars[0] = 1
+    if self.fars[1] == 0:
+      self.fars[1] = 1
+    far_lengths(self.fars, &lens)
+    var longs = 286
+    while lens[longs - 1] == 0:
+      longs -= 1
+    var fars = 30
+    while lens[288 + fars - 1] == 0:
+      fars -= 1
+    let short = shorten(lens, longs, fars)
+    var body = 0
+    var plain = 0
+    for i in 0..286:
+      let more = if i > 256 then more_length(i - 257) else 0
+      body += Int(self.longs[i]) * (Int(lens[i]) + more)
+      plain += Int(self.longs[i]) * (fixed_length(i) + more)
+    for i in 0..30:
+      body += Int(self.fars[i]) * (Int(lens[288 + i]) + more_far(i))
+      plain += Int(self.fars[i]) * (5 + more_far(i))
+    let raw = data.len() * 8 + (data.len() / 65535 + 1) * 40
+    if raw <= min(body + short.size, plain):
+      self.raw!(data, last, &out)
+    else:
+      if plain <= body + short.size:
+        self.write!(U64(2 + Int(last)), 3)
+        for i in 0..320:
+          lens[i] = if i < 288 then U8(fixed_length(i)) else 5
+      else:
+        self.write!(U64(4 + Int(last)), 3)
+        self.start!(short, longs, fars)
+      self.codes!(lens)
+      self.body!(&out)
+    self.longs = Array<U32, 288>.new(0)
+    self.fars = Array<U32, 32>.new(0)
+    self.count = 0
+
+  # Without any code
+  fn raw(self: inout Self, data: Str, last: Bool, out: inout Str):
+    var i = 0
+    while true:
+      let n = min(65535, data.len() - i)
+      let end = i + n == data.len()
+      self.write!(U64(last and end), 3)
+      self.align!()
+      self.write!(U64(n | (n ^ 65535) << 16), 32)
+      # All 32 bits are out, as none waited before them.
+      self.drain!(&out)
+      out += data[i..i + n]
+      i += n
+      break if end
+
+  # The lengths of the codes, themselves in codes
+  fn start(self: inout Self, short: Short, longs: Int, fars: Int):
+    self.write!(U64(longs - 257 | fars - 1 << 5 | short.codes - 4 << 10), 14)
+    for i in 0..short.codes:
+      self.write!(U64(short.lens[ORDER[i]]), 3)
+    var codes = Array<U32, 288>.new(0)
+    name_codes(short.lens, 0, 19, &codes)
+    for i in 0..short.count:
+      let x = Int(short.items[i])
+      let c = codes[x & 31]
+      self.write!(U64(c & 65535), Int(c >> 16))
+      if x & 31 > 15:
+        self.write!(U64(x >> 5), if x & 31 == 16 then 2 else if x & 31 == 17 then 3 else 7)
+  fn codes(self: inout Self, lens: Array<U8, 320>):
+    name_codes(lens, 0, 288, &self.long)
+    var far = Array<U32, 288>.new(0)
+    name_codes(lens, 288, 30, &far)
+    for i in 0..30:
+      self.far[i] = far[i]
+
+  fn body(self: inout Self, out: inout Str):
+    var bits = self.bits
+    var n = self.n
+    var to = self.to
+    let count = self.count
+    for k in 0..count:
+      let t = self.tokens[k]
+      if t < REPEAT:
+        let c = self.long[Int(t & 255)]
+        bits = bits | left(U64(c & 65535), n)
+        n +%= Int(c >> 16)
+      else:
+        # Up to 20 bits for the length, and 28 for the distance
+        let len = Int(t >> 16 & 255)
+        let l = length_code(len)
+        let c = self.long[257 + l & 511]
+        bits = bits | left(U64(c & 65535), n)
+        n +%= Int(c >> 16)
+        let more = more_length(l)
+        bits = bits | left(U64.wrap(len) & low(more), n)
+        n +%= more
+        if n > 31:
+          store(&self.out, to, bits)
+          to +%= 4
+          bits = bits >> 32
+          n -%= 32
+        let far = Int(t & 65535)
+        let d = far_code(far)
+        let e = self.far[d & 31]
+        bits = bits | left(U64(e & 65535), n)
+        n +%= Int(e >> 16)
+        let rest = more_far(d)
+        bits = bits | left(U64.wrap(far) & low(rest), n)
+        n +%= rest
+      if n > 31:
+        store(&self.out, to, bits)
+        to +%= 4
+        bits = bits >> 32
+        n -%= 32
+      if to > ROOM - 64:
+        self.to = to
+        self.drain!(&out)
+        to = 0
+    self.to = to
+    self.bits = bits
+    self.n = n
+    let c = self.long[256]
+    self.write!(U64(c & 65535), Int(c >> 16))
+
+const REPEAT: U32 = 0x80000000
+fn repetition(len: Int, far: Int) -> U32:
+  REPEAT | U32(len - 3 << 16 | far - 1)
+fn hash(x: U32) -> Int:
+  Int(x *% 0x9e3779b1 >> 17)
+# How many bytes at `i` are the same as those `far` before, of which `known` are known
+fn common(s: Str, i: Int, far: Int, known: Int) -> Int:
+  let most = min(LONGEST, s.len() - i)
+  var n = known
+  while n + 8 <= most:
+    let x = number(s, i + n) ^ number(s, i + n - far)
+    return n + (x.trailing_zeros() >> 3) if x != 0
+    n += 8
+  while n < most and s[i + n] == s[i + n - far]:
+    n += 1
+  n
+# Writes the lowest four bytes.
+fn store(out: inout [U8], at: Int, x: U64):
+  out[at] = U8.wrap(x)
+  out[at + 1] = U8.wrap(x >> 8)
+  out[at + 2] = U8.wrap(x >> 16)
+  out[at + 3] = U8.wrap(x >> 24)
+
+# The code for a length - 3, counted from the first one for lengths, and for a distance - 1
+fn length_code(n: Int) -> Int:
+  return n if n < 8
+  return 28 if n == 255
+  let e = 61 - n.leading_zeros()
+  e * 4 + (n >> e)
+fn far_code(n: Int) -> Int:
+  return n if n < 4
+  let e = 62 - n.leading_zeros()
+  e * 2 + (n >> e)
+fn fixed_length(i: Int) -> Int:
+  if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else 8
+
+# The lengths of all codes, with 16 to 18 for rows of equal ones. An item has its number of repetitions from bit 5 on.
+struct Short:
+  items: Array<U16, 320>
+  count: Int
+  lens: Array<U8, 320>
+  codes: Int
+  size: Int
+fn shorten(lens: Array<U8, 320>, longs: Int, fars: Int) -> Short:
+  var items = Array<U16, 320>.new(0)
+  var count = 0
+  var used = Array<U32, 288>.new(0)
+  let n = longs + fars
+  var i = 0
+  var size = 0
+  while i < n:
+    let x = lens[if i < longs then i else i - longs + 288]
+    var times = 1
+    while i + times < n and lens[if i + times < longs then i + times else i + times - longs + 288] == x:
+      times += 1
+    i += times
+    if x != 0:
+      items[count] = U16(x)
+      count += 1
+      used[Int(x)] += 1
+      times -= 1
+    while times > 0:
+      var item = Int(x)
+      var some = 1
+      if x == 0 and times > 10:
+        some = min(times, 138)
+        item = 18 | some - 11 << 5
+        size += 7
+      else if x == 0 and times > 2:
+        some = times
+        item = 17 | some - 3 << 5
+        size += 3
+      else if x != 0 and times > 2:
+        some = min(times, 6)
+        item = 16 | some - 3 << 5
+        size += 2
+      items[count] = U16(item)
+      count += 1
+      used[item & 31] += 1
+      times -= some
+  var short = Array<U8, 320>.new(0)
+  code_lengths(used, 19, 7, &short, 0)
+  var codes = 19
+  while codes > 4 and short[ORDER[codes - 1]] == 0:
+    codes -= 1
+  size += 14 + 3 * codes
+  for k in 0..19:
+    size += Int(used[k]) * Int(short[k])
+  Short(items: items, count: count, lens: short, codes: codes, size: size)
+
+fn far_lengths(used: Array<U32, 32>, lens: inout Array<U8, 320>):
+  var wide = Array<U32, 288>.new(0)
+  for i in 0..30:
+    wide[i] = used[i]
+  code_lengths(wide, 30, 15, &lens, 288)
+
+# Numbers the codes from their lengths, each with its first bit lowest, as the data needs it.
+fn name_codes(lens: Array<U8, 320>, from: Int, n: Int, codes: inout Array<U32, 288>):
+  var next = Array<Int, 17>.new(0)
+  for i in from..from + n:
+    next[Int(lens[i]) + 1] += 1
+  next[1] = 0
+  for k in 1..16:
+    next[k + 1] = next[k + 1] + next[k] << 1
+  for i in 0..n:
+    let k = Int(lens[from + i])
+    var code = 0
+    if k > 0:
+      var x = next[k]
+      next[k] += 1
+      for _ in 0..k:
+        code = code << 1 | x & 1
+        x = x >> 1
+    codes[i] = U32(k << 16 | code)
+
+# The best lengths of codes for `n` symbols that were `used` so often, of which none is longer than `limit`: Huffman's way, and then
+# the longest ones made shorter. If only one symbol is used, a second one gets a code, too.
+fn code_lengths(used: Array<U32, 288>, n: Int, limit: Int, lens: inout Array<U8, 320>, at: Int):
+  # Sorted by how often: a number, and the symbol in the lowest 9 bits
+  var sorted = Array<Int, 288>.new(0)
+  var m = 0
+  for i in 0..n:
+    if used[i] > 0:
+      sorted[m] = Int(used[i]) << 9 | i
+      m += 1
+  if m < 2:
+    let only = if m == 1 then sorted[0] & 511 else 0
+    lens[at + only] = 1
+    lens[at + (if only == 0 then 1 else 0)] = 1
+    return
+  var gap = m / 2
+  while gap > 0:
+    for i in gap..m:
+      let x = sorted[i]
+      var j = i
+      while j >= gap and sorted[j - gap] > x:
+        sorted[j] = sorted[j - gap]
+        j -= gap
+      sorted[j] = x
+    gap = if gap == 2 then 1 else gap * 5 / 11
+  # The two rarest become one, again and again. New ones come in order, so two rows are enough.
+  var weight = Array<Int, 288>.new(0)
+  var above = Array<Int, 576>.new(0)
+  var leaf = 0
+  var node = 0
+  for made in 0..m - 1:
+    for _ in 0..2:
+      if leaf < m and (node >= made or sorted[leaf] >> 9 <= weight[node]):
+        weight[made] += sorted[leaf] >> 9
+        above[leaf] = made
+        leaf += 1
+      else:
+        weight[made] += weight[node]
+        above[m + node] = made
+        node += 1
+  # How deep each one is, from the top down. `weight` is not needed anymore.
+  var count = Array<Int, 16>.new(0)
+  weight[m - 2] = 0
+  var i = m - 3
+  while i >= 0:
+    weight[i] = weight[above[m + i]] + 1
+    i -= 1
+  for k in 0..m:
+    count[min(limit, weight[above[k]] + 1)] += 1
+  # Codes that became shorter take more room than there is. One of the longest moves below a shorter one until all fit.
+  var room = 0
+  for k in 1..=limit:
+    room += count[k] << limit - k
+  while room > 1 << limit:
+    var k = limit - 1
+    while count[k] == 0:
+      k -= 1
+    count[limit] -= 1
+    count[k] -= 1
+    count[k + 1] += 2
+    room -= 1
+  var k = limit
+  for j in 0..m:
+    while count[k] == 0:
+      k -= 1
+    lens[at + (sorted[j] & 511)] = U8(k)
+    count[k] -= 1

@@ -1,0 +1,171 @@
+# Packing and unpacking. What other programs made is in hexadecimal.
+import std.gzip
+import std.io as sio
+import std.random
+
+# All parts of a header, and codes of its own
+const FULL = "1f8b081e010203040003050065787472616c616b652e747874006120636f6d6d656e7400f18f6d923b0e03210c44fb9c822360631b739c14448916ed367b7f4569c36b47c3783eaccf394b2dd7abdcef59d6f3988ff58364876c87063c8c1d53dfb1063c03bd80b309eea4520a25a619d9a62c83c2501a7562266836352a83faa64466c44cd07485ebdec16750a2206627cd4ed7937c0e4a3402d7a49aa452a32254bee04ea234a9345cdff0a3f8df9ffa024d4f59c642030000"
+# Three files in one, the second one empty
+const THREE = "1f8b08000000000002ffcbcf4b5500004961ac23040000001f8b08000000000002ff030000000000000000001f8b08000000000004ff2b29cf0700668aca1103000000"
+const STORED = "7801010600f9ff73746f726564093c0292"
+const FIXED = "2b4f2c492d5228479000"
+const DICTIONARY = "78f90412019e4b54c801920006fa021f"
+
+fn digit(b: U8) -> Int:
+  if b > 57 then Int(b) - 87 else Int(b) - 48
+fn bytes(hex: Str) -> Str:
+  var out = []
+  for i in 0..hex.len() / 2:
+    out.push!(U8(digit(hex[2 * i]) * 16 + digit(hex[2 * i + 1])))
+  out.text()
+
+fn show(x: Str | gzip.GzipError) -> Str:
+  match x:
+    s: Str -> if s.len() > 40 then "{s.len()} bytes" else s
+    gzip.GzipError.TooLarge -> "too large"
+    e: gzip.GzipError.Damaged -> e.msg
+
+fn lake() -> Str:
+  var s = ""
+  for i in 0..40:
+    s += "line {i * i} of the lake\n"
+  s
+
+# Few or many different bytes, and repetitions near and far
+fn data(size: Int, r: inout random.Rng) -> Str:
+  let letters = 1 << r.below!(9)
+  let far = 1 << r.below!(16)
+  let long = 1 << r.below!(10)
+  var out: [U8] = []
+  while out.len() < size:
+    if out.is_empty() or r.below!(8) < 3:
+      for _ in 0..1 + r.below!(letters):
+        out.push!(U8(r.below!(letters)))
+    else:
+      let d = 1 + r.below!(min(far, out.len()))
+      for _ in 0..1 + r.below!(long):
+        let b = out[out.len() - d]
+        out.push!(b)
+  out.text()
+
+# With parts of any size, and some of them sent at once
+fn in_parts(s: Str, level: Int, format: Int, r: inout random.Rng) -> Str | IoError:
+  var out = ""
+  with to: sio.Sink:
+    fn write(data: Str) -> () | IoError:
+      out += data
+  var z = gzip.Writer(level: level, format: format)
+  var i = 0
+  while i < s.len():
+    let n = min(1 + r.below!(s.len()), s.len() - i)
+    z.write!(s[i..i + n], to)?
+    i += n
+    if r.below!(2) == 0:
+      z.flush!(to)?
+  z.finish!(to)?
+  out
+
+# `step` bytes at a time, and `most` bytes of the result
+fn from_parts(s: Str, format: Int, step: Int, most: Int) -> Str | IoError | gzip.GzipError:
+  var at = 0
+  with from: sio.Source:
+    fn read(max: Int) -> Str | IoError:
+      let n = min(step, s.len() - at)
+      at += n
+      s[at - n..at]
+  var z = gzip.Reader(format: format)
+  var out = ""
+  while true:
+    let part = z.read!(most, from)?
+    break if part == ""
+    out += part
+  out
+
+fn lines(packed: Str, io: cap Stdio) -> () | IoError:
+  var at = 0
+  with from: sio.Source:
+    fn read(max: Int) -> Str | IoError:
+      let n = min(max, packed.len() - at)
+      at += n
+      packed[at - n..at]
+  with plain: sio.Source = gzip.source(gzip.Reader(size: 10), from)
+  var r = sio.Reader()
+  var n = 0
+  while true:
+    match r.line!(plain):
+      s: Str:
+        n += s.len()
+      None:
+        break
+      e: IoError:
+        io.print("after {n} bytes: {e.msg}")
+        return
+  io.print("{n} bytes in lines")
+
+fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
+  # From others
+  io.print(str(gzip.unpack(bytes(FULL)) == lake(), from_parts(bytes(FULL), gzip.GZIP, 1, 7) == lake()))
+  io.print(show(gzip.unpack(bytes(THREE))))
+  io.print(show(gzip.Reader(format: gzip.ZLIB).unpack(bytes(STORED))))
+  io.print(show(gzip.Reader(format: gzip.DEFLATE).unpack(bytes(FIXED))))
+  lines(bytes(FULL))?
+  lines(bytes(FULL)[0..150])?
+
+  # What is wrong
+  for s in ["", "hello", bytes(FULL)[0..20], bytes(THREE) + "x"]:
+    io.print(show(gzip.unpack(s)))
+  io.print(show(gzip.Reader(format: gzip.ZLIB).unpack(bytes(DICTIONARY))))
+  io.print(show(gzip.Reader(format: gzip.DEFLATE).unpack(bytes(FIXED) + "x")))
+  # A changed bit is an error, unless it means nothing, as those for the time in the header. The text is never a wrong one.
+  let good = gzip.pack(lake())
+  var wrong = 0
+  var same = 0
+  for i in 0..good.len() * 8:
+    var b = []
+    for k in 0..good.len():
+      b.push!(if k == i / 8 then good[k] ^ U8(1 << i % 8) else good[k])
+    match gzip.unpack(b.text()):
+      s: Str:
+        same += Int(s == lake())
+      gzip.GzipError:
+        wrong += 1
+    if i < good.len() and gzip.unpack(good[0..i]).has_value():
+      io.print("the end was missing at {i}")
+  io.print(str(wrong + same == good.len() * 8, same < 60))
+  # Any bytes at all
+  var r = random.Rng(state: 7)
+  var fine = 0
+  for _ in 0..2000:
+    var b: [U8] = [U8(r.below!(8))]
+    for _ in 0..r.below!(60):
+      b.push!(U8(r.below!(256)))
+    fine += Int(gzip.Reader(format: gzip.DEFLATE).unpack(b.text()).has_value())
+  io.print(str(fine < 200))
+
+  # Limits
+  let zeros = gzip.pack("\0".repeat(1000000))
+  io.print(str(zeros.len() < 1100))
+  io.print(show(gzip.Reader(max: 999999).unpack(zeros)))
+  io.print(show(gzip.Reader(max: 1000000).unpack(zeros)))
+
+  # There and back
+  var bad = 0
+  for i in 0..60:
+    let s = data(if i < 4 then i else 1 << r.below!(if i % 20 == 19 then 19 else 15), &r)
+    let level = 1 + i % 3
+    let format = 1 + r.below!(3)
+    let whole = gzip.Writer(level: level, format: format).pack(s)
+    let parts = in_parts(s, level, format, &r)?
+    bad += Int(gzip.Reader(format: format).unpack(whole) != s)
+    bad += Int(gzip.Reader(format: format).unpack(parts) != s)
+    let step = 1 + r.below!(300)
+    bad += Int(from_parts(parts, format, step, 1 + r.below!(5000)) != s)
+  io.print(str(bad))
+  let text = lake().repeat(20)
+  let sizes = [1, 2, 3].map(n => gzip.Writer(level: n).pack(text).len())
+  io.print(str(sizes[0] < text.len() / 8, sizes[2] <= sizes[0]))
+  # What does not get shorter stays as it is.
+  var noise: [U8] = []
+  for _ in 0..100000:
+    noise.push!(U8(r.below!(256)))
+  io.print(str(gzip.pack(noise.text()).len() < 100100))

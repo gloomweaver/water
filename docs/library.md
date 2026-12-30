@@ -116,6 +116,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.html` | `html!:` makes a page and checks it while the program is compiled, see [below](#pages-stdhtml) |
 | `std.cli` | a `command` block makes a struct and its `parse` function, with `--help` |
 | `std.bytes` | `find`, `rfind`, `count` and `find_any` for single bytes, 16 at a time |
+| `std.gzip` | `pack` and `unpack` for gzip, zlib and deflate, `Writer` and `Reader` for data of any size. See [below](#packed-data-stdgzip) |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
 | `std.time` | moments, dates, spans and time zones, and texts of them, see [below](#dates-and-times-stdtime) |
 | `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords |
@@ -513,3 +514,57 @@ fn user_of(cookie: Str, key: crypto.Key, clock: cap Clock) -> Str | crypto.Signe
 * Secrets stay in memory after their use, until something else is written there. A `Str` with a key can also be printed, unlike a `Key`, whose text is `Key(..)`.
 * If a login answers sooner for a name that does not exist, it shows which names do. Check the password against some stored text in that case, too.
 * There is no encryption, SHA-1 or MD5.
+## Packed data: `std.gzip`
+
+`pack(text)` makes a text shorter, in the format of `.gz` files, and `unpack(data)` is the way back:
+
+```water
+import std.gzip
+
+fn both(page: Str) -> Str | gzip.GzipError:
+  let small = gzip.pack(page)
+  gzip.unpack(small)
+```
+
+`Writer` and `Reader` do the same step by step. Their fields are the options, also for a whole text:
+
+| Option | Values |
+| --- | --- |
+| `Writer(level:)` | `FAST`, `NORMAL` or `SMALL`. `NORMAL` if it is left out |
+| `Writer(format:)`, `Reader(format:)` | `GZIP`, `ZLIB`, which HTTP calls `deflate`, or `DEFLATE` for the packed data alone. `GZIP` if it is left out |
+| `Reader(max:)` | the longest result in bytes, 64 MB if it is left out |
+
+```water
+import std.gzip
+
+fn options(page: Str) -> Str | gzip.GzipError:
+  let small = gzip.Writer(level: gzip.SMALL, format: gzip.ZLIB).pack(page)
+  gzip.Reader(max: 1.gb, format: gzip.ZLIB).unpack(small)
+```
+
+1 KB from outside can become 1 MB, so `max` counts everywhere, and more is `GzipError.TooLarge`. Data that was changed or cut off is `GzipError.Damaged`.
+Several gzip files in a row are one text, as `gzip` itself has it.
+
+A file of any size, with only a small part of it in memory:
+
+```water
+import std.gzip
+import std.io
+
+fn pack_file(from: Str, to: Str, fs: cap Fs) -> () | FsError | IoError:
+  let a = fs.open(from)?
+  let b = fs.create(to)?
+  with out: io.Sink = io.FileSink(file: b, fs: fs)
+  var z = gzip.Writer()
+  while true:
+    let part = fs.read_part(a, 64.kb)?
+    break if part == ""
+    z.write!(part, out)?
+  z.finish!(out)?
+  fs.close(a)
+  fs.close(b)
+```
+
+Without `finish!` the end is missing. `flush!` sends what is there so far, so that the other side can unpack it at once. For reading, `z.read!(most, from)` gives the
+next bytes and an empty text at the end. `gzip.source(gzip.Reader(), packed)` is an `io.Source` for everything that reads from one, such as `io.Reader` for the
+lines of a packed log. What it gives before an error comes from data whose checksum was not compared yet.
