@@ -4,7 +4,7 @@
 #include "rt.c"
 
 enum { ARG, ENV, STDIN, READ, WRITE, OPEN, READ_PART, WRITE_PART, CLOSE, LIST, INFO, MAKE_DIR, REMOVE, RENAME, ARGC };
-enum { NO_FILE = 2, IO = 5, BAD_FILE = 9, DENIED = 13, EXISTS = 17, NOT_DIR = 20, IS_DIR = 21, INVALID = 22, MISSING = 38, NOT_EMPTY = 39 };
+enum { NO_FILE = 2, IO = 5, BAD_FILE = 9, DENIED = 13, EXISTS = 17, NOT_DIR = 20, IS_DIR = 21, INVALID = 22, FULL = 28, MISSING = 38, NOT_EMPTY = 39 };
 static void ct_fail(const char *pos, const char *msg, int64_t n) { (void)pos; (void)msg; (void)n; }  // there is no compile time here
 static int last_errno; static const char *last_msg;
 static void fail_with(int e, const char *msg) { last_errno = e; last_msg = msg; }
@@ -38,6 +38,7 @@ void rt_last_error(Str *o) {
     case NOT_DIR: m = "Not a directory"; break;
     case IS_DIR: m = "Is a directory"; break;
     case INVALID: m = "Invalid argument"; break;
+    case FULL: m = "No space left on device"; break;
     case NOT_EMPTY: m = "Directory not empty"; break;
     default: m = "Input/output error";
   }
@@ -51,7 +52,9 @@ void rt_io_read(Str *o, int64_t max) { fflush(stdout); if (!bad_max(o, max)) ask
 void rt_io_write(Str *s) { fail_with(0, 0); fwrite(s->p, 1, s->n, stdout); }
 int64_t rt_clock_mono(void) { return host_clock(1); }
 int64_t rt_clock_now(void) { return host_clock(0); }
+#ifndef ALONE
 void rt_clock_sleep(int64_t ns) { fflush(stdout); for (int64_t end = host_clock(1) + ns; host_clock(1) < end;) {} }
+#endif
 uint64_t rt_random(void) { return (uint64_t)host_random(); }
 int64_t rt_env_argc(void) { return ask(ARGC, 0, 0, 0) + 1; }  // the first one is the program
 void rt_env_arg(Str *o, int64_t i) { if (i) ask_text(o, ARG, 0, i - 1); else text(o, "program"); }
@@ -96,11 +99,12 @@ void rt_dir_entries(Str *o, Str *path) {
   }
   rt_str_drop(&names); fail_with(0, 0);
 }
-static int64_t info;  // the size, or -1 for a folder
-void rt_path_stat(Str *path) { int64_t r = ask(INFO, path, 0, 0); info = r < 0 ? 0 : r - 1; }
+static int64_t info, info_time;  // the size, or -1 for a folder, and the milliseconds since 1970
+void rt_path_stat(Str *path) { info_time = ask(INFO, path, 0, 1); int64_t r = ask(INFO, path, 0, 0); info = r < 0 ? 0 : r - 1; }
+int64_t rt_stream(int64_t n) { (void)n; info = 0; return 0; }  // whether it is a terminal
 int64_t rt_path_size(void) { return info < 0 ? 0 : info; }
 int64_t rt_path_kind(void) { return info < 0 ? 'd' : 'f'; }
-int64_t rt_path_time(int64_t which) { (void)which; return 0; }
+int64_t rt_path_time(int64_t which) { return which ? 0 : info_time * 1000000; }
 // Nothing here says whether two paths are one file.
 int64_t rt_path_device(void) { return 0; }
 int64_t rt_path_inode(void) { return 0; }
@@ -136,12 +140,16 @@ int64_t rt_child_start(Str *words, int64_t count) { (void)words; (void)count; NO
 void rt_child_send(int64_t id, Str *data) { (void)id; (void)data; NO_PROC; }
 int64_t rt_child_receive(int64_t id, int64_t max, int64_t ns, Str *out) { (void)id; (void)max; (void)ns; (void)out; NO_PROC; return 0; }
 int64_t rt_child_stop(int64_t id) { (void)id; return 0; }
+#ifndef ALONE
 typedef struct Scope Scope;
 Scope *rt_scope_new(void) { return 0; }
 void rt_scope_end(Scope *s) { (void)s; }
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) { (void)s; (void)run; (void)f; fflush(stdout); fputs("tasks do not run in WebAssembly yet\n", stderr); exit(101); }
+#endif
 // The host gives a program nothing else than the functions in wasm.h, so there is nothing to lock.
 void rt_lock(const char *rules) { (void)rules; }
 
+#ifndef ALONE
 extern int water_main(void);
 __attribute__((export_name("main"))) int32_t start(void) { int r = water_main(); fflush(stdout); return r; }
+#endif

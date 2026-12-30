@@ -1,5 +1,5 @@
 const $ = (q) => document.querySelector(q);
-const input = $("#input"), scroll = $("#scroll"), state = $("#state"), list = $("#list"), tabs = [...document.querySelectorAll("[role=tab]")];
+const input = $("#input"), scroll = $("#scroll"), state = $("#state"), list = $("#list"), said = $("#said"), tabs = [...document.querySelectorAll("[role=tab]")];
 const LIMIT = 10000; // ms that the compiler gets for one text
 let at = 0, mine = EXAMPLES.map((e) => e.code); // what stands in each tab
 
@@ -72,10 +72,11 @@ function show(found) {
     e.addEventListener("click", () => go(p));
     return e;
   }));
-  list.scrollTop = 0;
+  said.scrollTop = 0;
   return { errors: shown.filter((p) => !p.warning).length, warnings: shown.filter((p) => p.warning).length, notes: notes.length };
 }
 function go(p) {
+  if (!p.line) return;
   const lines = input.value.split("\n");
   const pos = lines.slice(0, p.line - 1).reduce((n, l) => n + l.length + 1, 0) + [...(lines[p.line - 1] ?? "")].slice(0, p.col - 1).join("").length;
   input.focus({ preventScroll: true });
@@ -114,12 +115,13 @@ function say(n, how) {
 
 // ---- the compiler
 
-const ORDER = ["complete", "sign", "check", "hover"]; // what goes first when several wait
+const ORDER = ["build", "complete", "sign", "check", "hover"]; // what goes first when several wait
 const waiting = new Map(); // the newest question of each kind
 let worker, ready = false, broken = false, busy = null, timer;
+const made = (name) => new Worker(URL.createObjectURL(new Blob([$("#host").textContent, $(`#${name}`).textContent], { type: "text/javascript" })));
 function start() {
   if (worker || broken) return;
-  worker = new Worker(URL.createObjectURL(new Blob([$("#worker").textContent], { type: "text/javascript" })));
+  worker = made("compiler");
   worker.onmessage = ({ data }) => {
     if (data.failed) return fail(data.failed);
     if (data.ready) ready = true;
@@ -160,6 +162,7 @@ function empty(why) {
   marks();
   list.replaceChildren();
   state.textContent = why;
+  if (stage === "building") quiet();
 }
 function fail(why) {
   console.warn("The compiler did not load:", why);
@@ -170,16 +173,20 @@ function fail(why) {
 }
 function unchecked() {
   const same = input.value === EXAMPLES[at].code;
-  say(show(same ? read(EXAMPLES[at].out) : []), "");
+  say(show(same ? read(EXAMPLES[at].said) : []), "");
   if (!same) state.textContent = "the compiler did not load, so this is not checked.";
   else state.innerHTML += ", recorded. the compiler did not load";
 }
+const DEEP = "the compiler gave up on this text, perhaps because it goes too deep.";
+function checked(r) {
+  if (r.stopped) return empty(DEEP);
+  const { said, caps } = JSON.parse(r.out);
+  reach(caps);
+  say(show(read(said)), `, checked in ${r.ms} ms`);
+}
 function check() {
   if (broken) return unchecked();
-  ask("check", [], (r) => {
-    if (r.stopped) empty("the compiler gave up on this text, perhaps because it goes too deep.");
-    else say(show(read(r.out)), `, checked in ${r.ms} ms`);
-  });
+  ask("check", ["check"], checked);
   if (!ready) state.textContent = "the compiler is loading ...";
 }
 
@@ -196,11 +203,13 @@ function open(i) {
   input.setSelectionRange(0, 0);
   scroll.scrollTo(0, 0);
   shut();
+  halt(true);
   draw();
   if (worker || broken) check();
   else {
     // Until the compiler is there: what it said about this text when the page was made
-    say(show(read(EXAMPLES[i].out)), ", recorded. touch the code to load the compiler");
+    reach(EXAMPLES[i].caps);
+    say(show(read(EXAMPLES[i].said)), "");
   }
 }
 tabs.forEach((t, i) => {
@@ -217,8 +226,10 @@ tabs.forEach((t, i) => {
 $("#again").addEventListener("click", () => {
   mine[at] = EXAMPLES[at].code;
   open(at);
+  fresh();
 });
 const changed = () => {
+  halt();
   mine[at] = input.value;
   // The old marks would stand at wrong places in lines that moved
   problems = problems.filter((p) => input.value.split("\n")[p.line - 1] !== undefined);
@@ -230,6 +241,11 @@ const changed = () => {
 input.addEventListener("input", changed);
 let leave = false; // whether Tab goes on to the next thing, as it does everywhere else
 input.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+    e.preventDefault();
+    shut();
+    return press();
+  }
   if (keys(e)) return;
   if (e.key === "Escape") return void (leave = true);
   if (e.isComposing || e.ctrlKey || e.metaKey || e.altKey) return;

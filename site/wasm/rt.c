@@ -391,10 +391,16 @@ void rt_chan_drop(Chan **a) {
   pthread_mutex_destroy(&c->lock); pthread_cond_destroy(&c->not_full); pthread_cond_destroy(&c->not_empty);
   free(c->slots); free(c);
 }
+#ifdef ALONE
+static void make_room(Chan *c);
+#endif
 // Moves the value at `v` into the channel, unless the result is not CHAN_OK.
 int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
   Chan *c = *a; int r = CHAN_OK;
   pthread_mutex_lock(&c->lock);
+#ifdef ALONE
+  if (wait && !c->closed && c->n == c->cap) make_room(c);
+#endif
   while (wait && !c->closed && c->n == c->cap) pthread_cond_wait(&c->not_full, &c->lock);
   if (c->closed) r = CHAN_CLOSED;
   else if (c->n == c->cap) r = CHAN_FULL;
@@ -584,3 +590,41 @@ void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup
 
 void rt_dump(void *p, int64_t n) { put(p, n); }
 void rt_dump_int(int64_t v) { put((char *)&v, 8); }
+
+// ---- values from bytes
+
+static __thread const char *took; static __thread int64_t left, took_room; static __thread int took_ok, took_depth;
+void rt_take_from(Str *s, int64_t room) { took = s->p; left = s->n; took_room = room; took_ok = 1; took_depth = 0; }
+// Whether the bytes were a value, with nothing after it
+int64_t rt_take_ok(void) { return took_ok && !left; }
+void rt_take(void *d, int64_t n) {
+  if (!took_ok || n > left) { took_ok = 0; memset(d, 0, n); return; }
+  memcpy(d, took, n); took += n; left -= n;
+}
+int64_t rt_take_below(int64_t size, int64_t n) {
+  uint64_t v = 0; rt_take(&v, size);
+  if (v >= (uint64_t)n) { took_ok = 0; return 0; }
+  return v;
+}
+int64_t rt_take_char(void) {
+  int64_t c = rt_take_below(4, 0x110000);
+  if (c >= 0xd800 && c < 0xe000) { took_ok = 0; return 0; }
+  return c;
+}
+static int64_t take_len(void) {
+  int64_t n; rt_take(&n, 8);
+  if (n < 0 || n > left) { took_ok = 0; return 0; }
+  return n;
+}
+void rt_take_str(Str *o) { int64_t n = take_len(); Str r = new_str(n); rt_take(r.p, n); *o = r; }
+// An empty list with `n` elements of zeros to fill. `rt_take_up` ends it.
+void rt_take_list(List *l, int64_t size) {
+  int64_t n = take_len();
+  if (++took_depth > 1000 || (size && n > took_room / size)) { took_ok = 0; n = 0; }
+  took_room -= n * size;
+  List r = {0};
+  while (r.cap >> 1 < n) { r.n = r.cap >> 1; grow(&r, size); }
+  if (n) memset(r.p, 0, n * size);
+  r.n = n; *l = r;
+}
+void rt_take_up(void) { took_depth--; }

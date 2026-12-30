@@ -8,16 +8,22 @@
   // Files in memory. Folders are there if something is in them, or if they were made.
   class Files {
     constructor(texts) {
-      this.files = new Map(); this.dirs = new Set(["/"]); this.open = new Map(); this.next = 1;
-      for (const [p, t] of Object.entries(texts)) { const at = this.path(p); this.files.set(at, typeof t === "string" ? enc.encode(t) : t); this.parents(at); }
+      this.files = new Map(); this.times = new Map(); this.dirs = new Set(["/"]); this.open = new Map(); this.next = 1;
+      for (const [p, t] of Object.entries(texts)) { const at = this.path(p); this.files.set(at, typeof t === "string" ? enc.encode(t) : t); this.times.set(at, Date.now()); this.parents(at); }
     }
     path(p) { const out = []; for (const s of p.split("/")) if (s === "..") out.pop(); else if (s && s !== ".") out.push(s); return "/" + out.join("/"); }
     parent(p) { return p.slice(0, p.lastIndexOf("/")) || "/"; }
     parents(p) { while (p !== "/") this.dirs.add(p = this.parent(p)); }
+    begin(f) { this.open.set(this.next, f); return this.next++; }
+    make(p) {
+      if (this.dirs.has(p) || this.files.has(p)) return -ERR.EXISTS;
+      if (!this.dirs.has(this.parent(p))) return -ERR.NO_FILE;
+      this.dirs.add(p); return 0;
+    }
     put(p, bytes) {
       if (this.dirs.has(p)) return -ERR.IS_DIR;
       if (!this.dirs.has(this.parent(p))) return this.files.has(this.parent(p)) ? -ERR.NOT_DIR : -ERR.NO_FILE;
-      this.files.set(p, bytes); return 0;
+      this.files.set(p, bytes); this.times.set(p, Date.now()); return 0;
     }
     get(p) { return this.files.get(p) ?? (this.dirs.has(p) ? -ERR.IS_DIR : -ERR.NO_FILE); }
     list(p) {
@@ -26,6 +32,7 @@
       return enc.encode(names.join(""));
     }
     remove(p) {
+      this.times.delete(p);
       if (this.files.delete(p)) return 0;
       if (!this.dirs.has(p)) return -ERR.NO_FILE;
       if (this.list(p).length) return -ERR.NOT_EMPTY;
@@ -40,7 +47,7 @@
         return 0;
       }
       const f = this.files.get(a); if (!f) return -ERR.NO_FILE;
-      const r = this.put(b, f); if (!r && a !== b) this.files.delete(a); return r;
+      const r = this.put(b, f); if (!r && a !== b) { this.files.delete(a); this.times.delete(a); } return r;
     }
   }
 
@@ -62,7 +69,7 @@
         const p = files.path(a()), have = files.get(p);
         if (how === 0 ? typeof have === "number" : have === -ERR.IS_DIR) return have;
         if (how === 1 || typeof have === "number") { const r = files.put(p, new Uint8Array(0)); if (r < 0) return r; }
-        files.open.set(files.next, { p, how, at: 0 }); return files.next++;
+        return files.begin({ p, how, at: 0 });
       },
       (a, b, n) => {
         const f = files.open.get(Math.floor(n / 2 ** 24)); if (!f || f.how) return -ERR.BAD_FILE;
@@ -72,8 +79,8 @@
       (a, b, n) => { const f = files.open.get(n); return f && f.how ? files.put(f.p, join(files.files.get(f.p) ?? new Uint8Array(0), a(true))) : -ERR.BAD_FILE; },
       (a, b, n) => files.open.delete(n) ? 0 : -ERR.BAD_FILE,
       a => give(files.list(files.path(a()))),
-      a => { const p = files.path(a()); if (files.dirs.has(p)) return 0; const r = files.get(p); return typeof r === "number" ? r : r.length + 1; },
-      a => { const p = files.path(a()); if (files.dirs.has(p) || files.files.has(p)) return -ERR.EXISTS; if (!files.dirs.has(files.parent(p))) return -ERR.NO_FILE; files.dirs.add(p); return 0; },
+      (a, b, n) => { const p = files.path(a()); if (n) return files.times.get(p) ?? Date.now(); if (files.dirs.has(p)) return 0; const r = files.get(p); return typeof r === "number" ? r : r.length + 1; },
+      a => files.make(files.path(a())),
       a => files.remove(files.path(a())),
       (a, b) => files.rename(files.path(a()), files.path(b())),
       () => args.length,
@@ -113,5 +120,52 @@
     const all = fd => { const n = parts[fd].reduce((n, p) => n + p.length, 0), r = new Uint8Array(n); let at = 0; for (const p of parts[fd]) { r.set(p, at); at += p.length; } return dec.decode(r); };
     return { out: all(1), err: all(2), code, ok: code === 0 };
   }
-  global.runWater = runWater; global.waterHost = host; global.WaterFiles = Files;
+  // Runs a program that ../../compiler/wasm.water translated. `runtime` is the module of alone.c. The promise gives {code, stopped}, and
+  // `o.write` gets the output while it runs. Tasks take turns if the browser can put a call aside, else they run one after the other.
+  async function runAlone(runtime, code, o) {
+    const h = host(o), program = new WebAssembly.Module(code), needs = WebAssembly.Module.imports(program);
+    const tasks = needs.some((i) => i.name === "rt_spawn"), turns = tasks && "Suspending" in WebAssembly;
+    let rt, live = 1, asleep = 0, waiting = [], stop;
+    const end = new Promise((_, no) => { stop = no; });
+    end.catch(() => {});
+    const stuck = (text) => { rt.flush(); o.write(2, enc.encode(text + "\n")); return new Exit(101); };
+    const water = h.imports.water, later = (f) => (turns ? new WebAssembly.Suspending(f) : f);
+    water.wake = () => { const all = waiting; waiting = []; for (const go of all) go(); };
+    water.park = later(() => {
+      if (!tasks) throw stuck("this waits for a channel, and no task is there that could use it");
+      if (!turns) throw stuck("two tasks wait for each other in turn here, and this browser cannot switch between them");
+      if (waiting.length + 1 === live && !asleep) throw stuck("all tasks wait for each other, so none can go on");
+      return new Promise((go) => waiting.push(go));
+    });
+    water.sleep = later((ns) => {
+      const ms = Number(ns) / 1e6;
+      if (turns) { asleep++; return new Promise((go) => setTimeout(() => { asleep--; go(); }, ms)); }
+      for (const until = performance.now() + ms; performance.now() < until;);
+    });
+    water.turns = () => +turns;
+    water.start = (at) => {
+      live++;
+      WebAssembly.promising(rt.task)(at).then(() => { live--; }, stop);
+    };
+    rt = new WebAssembly.Instance(runtime, h.imports).exports;
+    h.attach(rt.memory);
+    const from = { memory: rt.memory, table: rt.__indirect_function_table, stack: rt.__stack_pointer };
+    for (const { name, kind } of needs) if (kind === "function") from[name] = rt[name] ?? (() => { throw stuck(`\`${name}\` is a function of C, and there is none here`); });
+    const own = WebAssembly.Module.customSections(program, "water")[0], [memory, functions] = new Uint32Array(own);
+    if (memory > rt.memory.buffer.byteLength) rt.memory.grow((memory - rt.memory.buffer.byteLength + 65535) >> 16);
+    if (functions > from.table.length) from.table.grow(functions - from.table.length);
+    let result;
+    try {
+      const main = new WebAssembly.Instance(program, { rt: from }).exports.water_main;
+      rt.heap(memory);
+      const code = await (turns ? Promise.race([WebAssembly.promising(main)(), end]) : main());
+      rt.flush();
+      result = { code, stopped: "" };
+    } catch (e) {
+      if (e instanceof Exit) result = { code: e.code, stopped: "" };
+      else { try { rt?.flush(); } catch {} result = { code: 134, stopped: String(e.message ?? e) }; }
+    }
+    return result;
+  }
+  global.runAlone = runAlone; global.runWater = runWater; global.waterHost = host; global.WaterFiles = Files;
 })(globalThis);
