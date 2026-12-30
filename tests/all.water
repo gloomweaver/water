@@ -198,6 +198,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "project" -> in_project(j, set, w)
     "archive" -> fetched(j, set)
     "c library" -> with_c(set)
+    "old" -> old_system(j, set)
     "debug" -> debugged(j, set, w)
     "names" -> named(set)
     "lldb" -> in_lldb(j, set)
@@ -231,6 +232,8 @@ fn build_c(set: Setup, sys: cap System) -> () | Fail:
   let object = set.dir + "/calls.o"
   for c in [["cc", "-g", "-c", "-o", object, "tests/run/util/calls.c"], ["ar", "rcs", set.dir + "/libcalls.a", object]]:
     return IoError(msg: "cannot build tests/run/util/calls.c") if sys.proc.run(c)? != 0
+  if not set.mac and sys.proc.run(["cc", "-shared", "-fPIC", "-o", set.dir + "/old.so", "tests/run/util/old.c", "-ldl"])? != 0:
+    return IoError(msg: "cannot build tests/run/util/old.c")
   let cc = set.dir + "/cc"
   sys.fs.write(cc, "#!/bin/sh\nexec cc -fsanitize=address -g \"$@\"\n")?
   return IoError(msg: "cannot make {cc} a program") if sys.proc.run(["chmod", "+x", cc])? != 0
@@ -242,6 +245,9 @@ fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
       let want = sys.fs.read(expected)?
       for b in set.backends:
         jobs.push!(Job(kind: "program", name: f, src: b, want: want))
+  if not set.mac:
+    for old in ["1", "2", "3", "landlock", "rule", "restrict", "privs", "seccomp"]:
+      jobs.push!(Job(kind: "old", name: "the lockdown on a system with OLD=" + old, src: old, want: sys.fs.read("tests/run/lockdown/old.out")?))
 
 # Whether a file is for `water test`
 fn is_tests(f: Str) -> Bool:
@@ -251,6 +257,12 @@ fn program(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, ["WATER_BACKEND=" + j.src], [if is_tests(j.name) then "test" else "run", "-L" + set.dir, "-lcalls", j.name], "")?
   return "  with {j.src}: code {o.code}\n{o.err}{o.out[max(0, o.out.len() - 1500)..o.out.len()]}" if o.code != Int(fails)
   differs(j.want, o.out, "with {j.src}\n{o.err}")
+
+# An older system has the same lockdown for files. One that cannot do it runs nothing of the program, and says why.
+fn old_system(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let o = water(set, ["LD_PRELOAD={set.dir}/old.so", "OLD=" + j.src], ["run", "-L" + set.dir, "-lcalls", "tests/run/lockdown/old.water"], "")?
+  return differs(j.want, o.out, o.err) if j.src.parse_int().has_value()
+  if o.code == 1 and o.out == "" and o.err.contains("this system cannot hold the program to its capabilities: ") then "" else "  code {o.code}\n{o.out}{o.err}"
 
 # The certificates of the servers come from a root that only this client is told about.
 fn encrypted(j: Job, set: Setup, sys: cap System) -> Str | Fail:

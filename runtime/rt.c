@@ -2669,7 +2669,7 @@ static void lock_files(const char *rules) {
 #endif
 // A call and what happens to it: an error, or one of the checks below
 struct lock_call { int nr, act; };
-enum { ONLY_THREADS = 1000, ONLY_SELF, ONLY_INTERNET };
+enum { ONLY_THREADS = 1000, ONLY_SELF, ONLY_INTERNET, ONLY_KEEPING };
 static struct lock_call locked[128]; static int locked_n;
 static struct sock_filter bpf[600]; static int bpf_n;
 static void op(int code, uint32_t k, int yes, int no) { bpf[bpf_n++] = (struct sock_filter)BPF_JUMP(code, k, yes, no); }
@@ -2693,6 +2693,11 @@ static void search(int from, int to) {
     if (act == ONLY_THREADS) { op(BPF_JMP | BPF_JSET | BPF_K, 0x10000, 0, 1); ret(SECCOMP_RET_ALLOW); }
     if (act == ONLY_SELF) { op(BPF_JMP | BPF_JEQ | BPF_K, getpid(), 0, 1); ret(SECCOMP_RET_ALLOW); }
     if (act == ONLY_INTERNET) { op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET, 1, 0); op(BPF_JMP | BPF_JEQ | BPF_K, AF_INET6, 0, 1); ret(SECCOMP_RET_ALLOW); }
+    if (act == ONLY_KEEPING) {
+      load(offsetof(struct seccomp_data, args) + (locked[from].nr == SYS_openat ? 16 : 8));
+      op(BPF_JMP | BPF_JSET | BPF_K, O_TRUNC, 1, 0); ret(SECCOMP_RET_ALLOW);
+      op(BPF_ALU | BPF_AND | BPF_K, O_ACCMODE, 0, 0); op(BPF_JMP | BPF_JEQ | BPF_K, O_WRONLY, 1, 0); op(BPF_JMP | BPF_JEQ | BPF_K, O_RDWR, 0, 1); ret(SECCOMP_RET_ALLOW);
+    }
     ret(SECCOMP_RET_ERRNO | (act >= ONLY_THREADS ? EACCES : act));
     bpf[at].jf = bpf_n - at - 1;
   }
@@ -2727,6 +2732,16 @@ static void lock_calls(const char *rules) {
 #endif
     SYS_fchmodat, SYS_fchownat, 452, SYS_setxattr, SYS_lsetxattr, SYS_removexattr, SYS_lremovexattr, -2}, EACCES);
   if (!some_w) refuse((int[]){SYS_fchmod, SYS_fchown, SYS_fsetxattr, SYS_fremovexattr, SYS_utimensat, SYS_truncate, -2}, EACCES);
+  // Before Linux 6.2, Landlock does not know that a file is emptied, also by an `open` that is not for writing. For one that is, it checks the right to write.
+  if (!all_w && !(ll_known & LL_TRUNCATE)) {
+    if (some_w) refuse((int[]){SYS_truncate, -2}, EACCES);
+    refuse((int[]){437, -2}, ENOSYS);  // openat2, whose flags a filter cannot see
+    refuse((int[]){SYS_openat,
+#ifdef SYS_open
+      SYS_open,
+#endif
+      -2}, ONLY_KEEPING);
+  }
   qsort(locked, locked_n, sizeof *locked, by_nr);
   search(0, locked_n);
   struct sock_fprog all = {bpf_n, bpf};

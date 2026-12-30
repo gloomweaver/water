@@ -48,6 +48,7 @@ void odd_callback(void (*f)(long double));
 // What the system allows C code to do. 1 is yes.
 int try_read(const char *path);
 int try_write(const char *path);
+int try_empty(const char *path);
 int try_start(void);
 int try_connect(int port);
 int try_listen(int port);

@@ -34,6 +34,12 @@ void on_thread(void (*f)(void)) { pthread_t t; pthread_create(&t, 0, run, (void 
 int rows(int (*f)(void *, int, char **)) { char *r[] = {"id", "title", 0}; return f(0, 2, r); }
 static int opens(const char *path, int how) { int fd = open(path, how); if (fd >= 0) close(fd); return fd >= 0; }
 int try_read(const char *path) { return opens(path, O_RDONLY); }
+// How many ways to empty a file without the right to write to it work. The last two ask for no such right, or for none at all.
+int try_empty(const char *path) {
+  int ok = !truncate(path, 0), how[] = {O_RDONLY | O_TRUNC, O_ACCMODE | O_TRUNC};
+  for (int i = 0; i < 2; i++) { int fd = open(path, how[i]); if (fd >= 0) { ok++; close(fd); } }
+  return ok;
+}
 int try_write(const char *path) { return opens(path, O_WRONLY); }
 int try_start(void) {
   pid_t p = fork(); int st = 0;
