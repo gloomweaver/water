@@ -39,6 +39,7 @@ fixes things.
 
 **Fixed:**
 
+* Several compilers that started at once with an empty cache could stop with "File exists". `path.make_dirs` accepts a folder that another program just made.
 * `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
 
 ## 0.4.0
