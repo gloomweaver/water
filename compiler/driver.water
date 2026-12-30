@@ -28,11 +28,27 @@ cap System = Fs + Env + Proc + Rand + Clock
 struct Source:
   path: Str
   text: Str
+const NEVER = 0
+const FIRST = 1
+const ONLY = 2
+const NOT_SEEN = "not seen"  # the code of the error for a macro that would have to run
+fn is_same(a: Node, b: Node) -> Bool:
+  a.text == b.text and a.mark == b.mark and a.pos.line == b.pos.line and a.pos.col == b.pos.col and a.pos.file == b.pos.file
 struct Expanded:
   mark: Int
   call: Pos
   name: Str
   m: parser.Macro
+# A macro call that a check has seen, with what it gave
+struct Kept:
+  name: Node
+  args: [Node]
+  tree: Node | Error
+# What the macros of a module need to run
+struct Parsed:
+  top: Node = Node(kind: reader.TOP, pos: Pos())
+  me: prog.Module = prog.Module(name: "")
+  macros: Macros = Macros()
 # A program that computes something for the compiler, and what it has written so far of its next answer
 struct Running:
   child: Child
@@ -49,6 +65,22 @@ struct Host:
   # Texts that an editor has not saved yet, by path
   open: Map<Str, Str> = Map()
   inside: Bool = false  # as in `Loader`
+  # The calls in the text that is open in the editor, and whether to answer from them, only from them, or not at all
+  kept: [Kept] = []
+  replay: Int = NEVER
+
+  fn keep(self: inout Self, name: Node, args: [Node], tree: Node | Error):
+    if self.loose and name.pos.file == 1:
+      self.kept.push!(Kept(name: name, args: args, tree: tree))
+  fn known(self, name: Node, args: [Node]) -> Node | Error | None:
+    return None if self.replay == NEVER
+    for k in self.kept:
+      continue if not is_same(k.name, name) or k.args.len() != args.len()
+      var same = true
+      for i in 0..args.len():
+        same = same and k.args[i].show() == args[i].show()
+      return k.tree if same
+    None
 
   # Whether to go on without `part`
   fn skip(self: inout Self, e: Error, part: Node) -> Bool:
@@ -73,6 +105,7 @@ struct Loader:
   # The items and the file of each module, for an editor
   items: [[ast.Item]] = []
   homes: [Int] = []
+  last: Parsed = Parsed()  # the last module, which is the main one in the end
   project: manifest.Project = manifest.Project()
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
   inside: Bool = false  # whether this is code for `eval`, which can import only `std`
@@ -338,6 +371,8 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
   let own = parser.collect_macros(top, me)
   for e in own.entries:
     macros.set!(e.key, e.value)
+  if l.host.loose:
+    l.last = Parsed(top: top, me: m, macros: macros)
   let items = expand(&l, top, m, macros)?
   if l.host.loose:
     for it in items:
@@ -613,6 +648,10 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       out
     fn skip(e: Error, part: Node) -> Bool:
       host.skip!(e, part)
+    fn known(name: Node, args: [Node]) -> Node | Error | None:
+      host.known(name, args)
+    fn made(name: Node, args: [Node], tree: Node | Error):
+      host.keep!(name, args, tree)
   match part:
     n: Node -> Made(tree: [parser.expand_tree(n, macros, depth)?])
     None -> Made(items: parser.parse(top, macros, true)?)
@@ -620,8 +659,26 @@ fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m
   host.log.push!(Expanded(mark: mark, call: call, name: name, m: m))
   p.marks.set!(mark, m.module)
 
+# For an editor: these lines of the main module with all macro calls expanded. Without `runs`, macros that the last check has not
+# seen do not start.
+fn expansion(l: Loader, groups: [Node], runs: Bool, sys: cap System) -> [Node] | Error:
+  var host = Host(replay: if runs then FIRST else ONLY, kept: l.host.kept, marks: l.host.marks)
+  var p = l.p
+  let part = Node(kind: reader.BLOCK, pos: groups[0].pos, kids: groups)
+  let made = expand_with(&host, &p, l.last.top, l.last.me, l.last.macros, l.limit, part, 0)
+  for r in host.running.values():
+    sys.proc.stop(r.child)
+  made?.tree[0].kids
+# What the macro itself gave for this call in the last check
+fn expanded_once(l: Loader, name: Node) -> [Node]?:
+  for k in l.host.kept:
+    let t = k.tree
+    return t.kids if is_same(k.name, name) and t is Node
+  None
+
 fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
+  return fail(NOT_SEEN, call.pos, "") if host.replay == ONLY
   let key = str(m.module) + " " + call.text
   if not host.running.has(key):
     let r = start_macro(&host, &p, top, me, macros, call, m)?
@@ -708,6 +765,10 @@ fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [a
       note_call(&host, &p, mark, call, name, m)
     fn compute(call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
       fail("E093", call.pos, "code that macros run cannot use `{call.text}`, because that macro runs code itself")
+    fn known(name: Node, args: [Node]) -> Node | Error | None:
+      None
+    fn made(name: Node, args: [Node], tree: Node | Error):
+      ()
     fn skip(e: Error, part: Node) -> Bool:
       false
   parser.parse(top, macros, true)

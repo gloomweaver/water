@@ -16,6 +16,7 @@ import known
 import manifest
 import limits
 import fmt
+import expand
 import files
 
 type Json = json.Json
@@ -42,6 +43,7 @@ struct State:
   cache: Str = ""
   hints_types: Bool = true
   hints_given: Bool = true
+  links: Bool = false  # whether the editor has the command `water.expandMacro`
   ended: Bool = false
 
   fn wait_for(self: inout Self, p: Str):
@@ -219,6 +221,7 @@ fn options(st: inout State, o: Json):
     st.flags = f.items().map(x => x.text() ?? "")
   st.hints_types = at(o, "hints.types").bool() ?? st.hints_types
   st.hints_given = at(o, "hints.capabilities").bool() ?? st.hints_given
+  st.links = at(o, "links").bool() ?? st.links
 
 fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys: cap driver.System):
   if method == "initialize":
@@ -236,7 +239,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
   let known_method = match method:
     "textDocument/formatting" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/references" | "textDocument/documentHighlight" -> true
     "textDocument/prepareRename" | "textDocument/rename" | "textDocument/documentSymbol" | "textDocument/inlayHint" | "textDocument/completion" -> true
-    "textDocument/signatureHelp" | "textDocument/codeAction" -> true
+    "textDocument/signatureHelp" | "textDocument/codeAction" | "water/expandMacro" -> true
     _ -> false
   if not known_method:
     refuse(id, -32601, "`{method}` is not known here")
@@ -259,7 +262,8 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
   let v = st.views[file]
   let pos = pos_in(v.i, 1, at(p, "position"))
   match method:
-    "textDocument/hover" -> answer(id, hover(v, pos))
+    "textDocument/hover" -> answer(id, hover(st, v, pos))
+    "water/expandMacro" -> answer(id, expanded(v, pos))
     "textDocument/definition" -> answer(id, definition(st, v, pos))
     "textDocument/typeDefinition" -> answer(id, type_definition(st, v, pos))
     "textDocument/documentSymbol" -> answer(id, outline(v))
@@ -591,9 +595,40 @@ fn described(v: View, def: Int, at: Pos) -> Str:
       return h if d.parent < 0
       "# " + v.i.defs[d.parent].name + "\n" + h
 
-fn hover(v: View, p: Pos) -> Json:
-  let t = target(v.i, p) else:
+# The macro call around a place, and what it stands for
+fn expanded(v: View, p: Pos, sys: cap driver.System) -> Json:
+  let c = expand.call_at(v.x.l.last.top, v.x.l.last.macros, p) else:
     return Json()
+  let code = expand.code(v.x.l, c, true) ?? ""
+  obj([m("name", s(c.name.text)), m("expansion", s(code))])
+# The same below the description of a macro, if the cursor is on its name. It shows what the last check has seen, so that no macro
+# has to run for it.
+const SHOWN = 16  # lines
+fn preview(st: State, v: View, p: Pos, sys: cap driver.System) -> Str?:
+  let c = expand.call_at(v.x.l.last.top, v.x.l.last.macros, p)?
+  let at = c.name.pos
+  return None if at.line != p.line or p.col < at.col or p.col > at.col + c.name.text.len()
+  let code = expand.code(v.x.l, c, false)?
+  let all = code.trim().split("\n")
+  let cut = all.len() > SHOWN + 4
+  let text = if cut then all[0..SHOWN].join("\n") + "\n# ..." else all.join("\n")
+  let place = "%7B%22line%22%3A{at.line - 1}%2C%22character%22%3A{units(v.i.line(at), at.col)}%7D"
+  let uri = st.docs.get(v.x.l.sources[1].path)
+  var more = ""
+  if st.links and uri is Doc:
+    let label = if cut then "Show all {all.len()} lines" else "Open beside"
+    more = "\n\n[{label}](command:water.expandMacro?%5B%22{encoded(uri.uri)}%22%2C{place}%5D)"
+  else if cut:
+    more = "\n\n{all.len()} lines in all"
+  "Expands to\n````water\n{text}\n````{more}"
+# A URI inside of the arguments of a link
+fn encoded(uri: Str) -> Str:
+  uri_of(uri)[7..uri_of(uri).len()]
+
+fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
+  let more = preview(st, v, p)
+  let t = target(v.i, p) else:
+    return if more is Str then obj([m("contents", obj([m("kind", s("markdown")), m("value", s(more))]))]) else Json()
   var how = ""
   var what = ""
   if t.def >= 0:
@@ -618,6 +653,8 @@ fn hover(v: View, p: Pos) -> Json:
   let given = v.x.g.notes.given.get(notes.key(t.pos))
   if given is notes.Given:
     what += (if what == "" then "" else "\n\n") + "Gets " + given_names(v, given, true) + " without naming it."
+  if more is Str:
+    what += (if what == "" then "" else "\n\n") + more
   obj([m("contents", obj([m("kind", s("markdown")), m("value", s("```water\n{how.replace("FfiUnsafe", prog.FFI)}\n```" + (if what == "" then "" else "\n\n{what}")))])), m("range", range(v.i, t.pos, t.len))])
 fn given_names(v: View, g: notes.Given, whole: Bool) -> Str:
   var out = []

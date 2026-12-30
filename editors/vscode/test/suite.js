@@ -18,7 +18,7 @@ exports.run = async () => {
   const folder = vscode.workspace.workspaceFolders[0].uri.fsPath
   const uri = vscode.Uri.file(path.join(folder, 'main.water'))
   const doc = await vscode.workspace.openTextDocument(uri)
-  const editor = await vscode.window.showTextDocument(doc)
+  let editor = await vscode.window.showTextDocument(doc)
   const at = (text, add = 0) => {
     const i = doc.getText().indexOf(text)
     assert(i >= 0, `no ${text}`)
@@ -58,6 +58,30 @@ exports.run = async () => {
     async 'hover'() {
       const [h] = await run('vscode.executeHoverProvider', uri, at('grow', 1))
       assert(h.contents[0].value.includes('fn grow(self: inout Self, by: Int)'))
+    },
+    async 'a macro expands beside the code, and in its hover'() {
+      const file = vscode.Uri.file(path.join(folder, 'macros.water'))
+      const other = await vscode.workspace.openTextDocument(file)
+      const place = other.positionAt(other.getText().indexOf('@json') + 2)
+      const h = await until('the hover', async () => (await run('vscode.executeHoverProvider', file, place))[0])
+      const text = h.contents[0].value
+      assert(text.includes('Expands to') && text.includes('fn json(self) -> Str:'), text)
+      assert(h.contents[0].isTrusted?.enabledCommands.includes('water.expandMacro'), 'the link is not trusted')
+      // The link does what a click on it would do.
+      const args = JSON.parse(decodeURIComponent(text.match(/\(command:water\.expandMacro\?(.*)\)/)[1]))
+      await run('water.expandMacro', ...args)
+      const views = () => vscode.window.visibleTextEditors.filter(e => e.document.uri.scheme === 'water-expansion')
+      assert.equal(views().length, 1)
+      assert.equal(views()[0].document.languageId, 'water')
+      assert(views()[0].document.getText().includes('  fn json(self) -> Str:\n'), views()[0].document.getText())
+      // With the cursor, on text that is not saved
+      const e = await vscode.window.showTextDocument(other, vscode.ViewColumn.One)
+      await e.edit(x => x.insert(other.positionAt(other.getText().indexOf('  age: Int')), '  city: Str\n'))
+      e.selection = new vscode.Selection(place, place)
+      await run('water.expandMacro')
+      await until('the new field', () => views().length === 1 && views()[0].document.getText().includes('"\\"city\\": "'))
+      await run('workbench.action.files.revert')
+      editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One)
     },
     async 'type hints and passed capabilities'() {
       const hints = await run('vscode.executeInlayHintProvider', uri, new vscode.Range(0, 0, doc.lineCount, 0))

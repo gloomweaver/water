@@ -9,7 +9,7 @@ async function main() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'water-vscode-'))
   const folder = path.join(dir, 'work')
   fs.mkdirSync(path.join(folder, '.vscode'), { recursive: true })
-  for (const name of ['main.water', 'shapes.water', 'debug.water']) fs.copyFileSync(path.join(__dirname, 'work', name), path.join(folder, name))
+  for (const name of ['main.water', 'shapes.water', 'debug.water', 'macros.water']) fs.copyFileSync(path.join(__dirname, 'work', name), path.join(folder, name))
   fs.writeFileSync(path.join(folder, '.vscode/settings.json'), JSON.stringify({ 'water.path': water }))
   try {
     await runTests({

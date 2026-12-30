@@ -1,0 +1,347 @@
+# What a macro call expands to, written as Water code again, for an editor.
+import ast
+import driver
+import fmt
+import parser
+import reader
+
+type Node = reader.Node
+type Pos = reader.Pos
+type Error = reader.Error
+
+# A macro call in the text. `groups` are its line, or the attributes and the item below them.
+struct Call:
+  name: Node
+  groups: [Node]
+
+fn is_before(a: Pos, b: Pos) -> Bool:
+  a.line < b.line or a.line == b.line and a.col <= b.col
+# The last of these nodes that begins before `p`, or -1
+fn last_before(ns: [Node], p: Pos) -> Int:
+  reader.last(ns, n => is_before(n.pos, p))
+fn last_line(n: Node) -> Int:
+  n.kids.fold(n.pos.line, (l, k) => max(l, last_line(k)))
+
+# The innermost macro call around `p`, or None
+fn call_at(top: Node, macros: Map<Str, parser.Macro>, p: Pos) -> Call?:
+  var found: [Call] = []
+  in_groups(top.kids, macros, p, &found)
+  let c = found.pop!()?
+  # Below the call, and for an attribute in the item, is somewhere else.
+  return None if p.line > last_line(c.groups[0])
+  c
+fn in_groups(gs: [Node], macros: Map<Str, parser.Macro>, p: Pos, into: inout [Call]):
+  let i = last_before(gs, p)
+  return if i < 0
+  let ks = gs[i].kids
+  return if ks.is_empty()
+  if ks[0].is_op("@"):
+    var k = i + 1
+    while k < gs.len() and gs[k].kids[0].is_op("@"):
+      k += 1
+    if k < gs.len() and ks.len() > 1 and macros.has(ks[1].text) and not fmt.is_rule(gs, i):
+      into.push!(Call(name: ks[1], groups: gs[i..k + 1]))
+    return
+  if parser.is_macro_shaped(ks) and macros.has(ks[0].text):
+    into.push!(Call(name: ks[0], groups: [gs[i]]))
+  in_line(ks, macros, p, &into)
+fn in_line(ns: [Node], macros: Map<Str, parser.Macro>, p: Pos, into: inout [Call]):
+  let at = last_before(ns, p)
+  return if at < 0
+  for i in 0..at + 1:
+    let n = ns[i]
+    # A quote is a pattern for code, with holes.
+    return if n.kind == reader.ID and n.text == "quote"
+    continue if n.kind != reader.ID or not macros.has(n.text) or is_declared(ns, i)
+    var k = i + 1
+    if k < ns.len() and ns[k].kind == reader.PARENS:
+      k += 1
+    if k < ns.len() and (ns[k].kind == reader.TEXT or ns[k].kind == reader.BLOCK and i > 0 and not is_header(ns, i)):
+      k += 1
+    if k > i + 1 and at < k:
+      into.push!(Call(name: n, groups: [Node(kind: reader.GROUP, pos: n.pos, kids: ns[i..k])]))
+  let n = ns[at]
+  if n.kind == reader.GROUP:
+    in_line(n.kids, macros, p, &into)
+  else if not n.is_atom():
+    in_groups(n.kids, macros, p, &into)
+fn is_declared(ns: [Node], i: Int) -> Bool:
+  return false if i == 0
+  match ns[i - 1].text:
+    "." | "fn" | "macro" | "struct" | "cap" -> true
+    _ -> false
+# Whether a block after node `i` belongs to the statement around it
+fn is_header(ns: [Node], i: Int) -> Bool:
+  let head = reader.last(ns[0..i], n => n.kind == reader.ID and (n.text == "if" or n.text == "while" or n.text == "for" or n.text == "match"))
+  let value = reader.last(ns[0..i], n => n.kind == reader.ID and n.text == "then")
+  head > value
+
+# The code that a call stands for, with all macros in it expanded. After an error, a comment says what is wrong. Without `runs`, only
+# what the last check has seen is used, and None means that it has not seen this call.
+fn code(l: driver.Loader, c: Call, runs: Bool, sys: cap driver.System) -> Str?:
+  match driver.expansion(l, c.groups, runs):
+    ns: [Node] -> written(unwrapped(ns))
+    e: Error:
+      return None if e.code == driver.NOT_SEEN
+      let first = "# {e.pos.line}:{e.pos.col}: error[{e.code}]: {e.msg.replace("\n", "\n# ")}\n"
+      let once = driver.expanded_once(l, c.name) else:
+        return first
+      first + "\n# `{c.name.text}` gives this, before the macros in it run:\n" + written(once)
+
+# A value that needs several statements comes in parentheses.
+fn unwrapped(ns: [Node]) -> [Node]:
+  return ns if ns.len() != 1 or ns[0].kids.len() != 1
+  let n = ns[0].kids[0]
+  return n.kids if n.kind == reader.BLOCK
+  if n.kind == reader.PARENS and n.kids.len() == 1 and n.kids[0].kids.len() == 1 and n.kids[0].kids[0].kind == reader.BLOCK:
+    return n.kids[0].kids[0].kids
+  ns
+
+fn written(ns: [Node]) -> Str:
+  var gs = renamed(ns.map(n => plain(n)))
+  # One value needs no parentheses around it.
+  if gs.len() == 1 and gs[0].kids.len() == 1 and is_single(gs[0].kids[0]):
+    gs = gs[0].kids[0].kids
+  let text = lines(gs, 0) + "\n"
+  fmt.format(text, Map<Str, fmt.Rule>()) ?? text
+
+# Values that go into each other leave more parentheses than anybody would write.
+fn is_single(n: Node) -> Bool:
+  n.kind == reader.PARENS and n.kids.len() == 1
+# Whether a value is a name or a literal with calls, members and indexes behind it
+fn is_chain(g: Node) -> Bool:
+  let ks = g.kids
+  return false if ks.is_empty() or ks[0].kind > reader.CHAR or ks[0].kind == reader.ID and parser.is_reserved(ks[0].text)
+  for i in 1..ks.len():
+    let k = ks[i]
+    let next = k.kind == reader.ID and ks[i - 1].is_op(".")
+    let behind = k.kind == reader.PARENS or k.kind == reader.BRACKETS or k.kind == reader.ANGLES or k.kind == reader.TEXT
+    return false if not (k.is_op(".") or next or behind)
+  true
+# Whether parentheses at `i` hold a value, and not arguments or names
+fn is_value(ns: [Node], i: Int) -> Bool:
+  return false if not is_single(ns[i]) or is_word(ns, i + 1, "=>") or is_word(ns, i - 1, "else") and i + 1 < ns.len() and ns[i + 1].kind == reader.BLOCK
+  return true if i == 0
+  let b = ns[i - 1]
+  match b.kind:
+    reader.ID -> parser.is_reserved(b.text) and b.text != "fn" and not is_word(ns, i - 2, ".")
+    reader.OP -> b.text != "!" and b.text != "?" and b.text != "@"
+    _ -> false
+fn plain(n: Node) -> Node:
+  var out = n
+  out.kids = n.kids.map(k => plain(k))
+  while is_single(out) and out.kids[0].kids.len() == 1 and is_single(out.kids[0].kids[0]):
+    let inner = out.kids[0].kids[0]
+    out = inner
+  return out if n.kind != reader.GROUP
+  var kids = []
+  for i in 0..out.kids.len():
+    let k = out.kids[i]
+    let whole = i == out.kids.len() - 1 and is_word(out.kids, i - 1, "=")
+    if is_value(out.kids, i) and (whole and k.kids[0].kids[0].kind != reader.BLOCK or is_chain(k.kids[0])):
+      for x in k.kids[0].kids:
+        kids.push!(x)
+    else:
+      kids.push!(k)
+  out.kids = kids
+  out
+
+# ---- names
+
+# Two variables can have the same name if one of them comes from a macro. Only the expansion knows them apart, so the one from the
+# macro gets a number here.
+const NONE = 0  # a word of the language, a member or a label
+const USE = 1
+const BIND = 2
+
+# Where a group stands
+const PLAIN = 0
+const PARAMS = 1
+const PATTERN = 2  # each name in it is a new variable
+const ARGS = 3
+const LINE = 4
+
+struct Seen:
+  text: Str
+  mark: Int
+  binds: Bool
+
+# Functions know nothing of each other's variables.
+fn renamed(ns: [Node]) -> [Node]:
+  var out = numbered(ns.filter(n => not is_item(n)))
+  var k = 0
+  var all: [Node] = []
+  for n in ns:
+    if not is_item(n):
+      all.push!(out[k])
+      k += 1
+    else if n.kids[0].text == "fn" or n.kids[0].text == "macro" or n.kids[0].text == "test":
+      all.push!(numbered([n])[0])
+    else:
+      var item = n
+      let last = n.kids.len() - 1
+      item.kids[last].kids = renamed(n.kids[last].kids)
+      all.push!(item)
+  all
+fn numbered(ns: [Node]) -> [Node]:
+  var seen: [Seen] = []
+  for n in ns:
+    look(n, LINE, &seen)
+  var new = Map<Str, Str>()
+  var taken = Map<Str, Bool>()
+  for s in seen:
+    taken.set!(s.text, true)
+  for i in 0..seen.len():
+    let s = seen[i]
+    let key = "{s.text} {s.mark}"
+    continue if not s.binds or s.mark == 0 or new.has(key)
+    let same = reader.any(seen, x => x.text == s.text and x.mark == 0)
+    let earlier = reader.any(seen[0..i], x => x.text == s.text and x.mark != s.mark)
+    continue if not same and not earlier
+    var k = 2
+    while taken.has("{s.text}_{k}"):
+      k += 1
+    new.set!(key, "{s.text}_{k}")
+    taken.set!("{s.text}_{k}", true)
+  return ns if new.is_empty()
+  ns.map(n => rename(n, LINE, new))
+fn look(n: Node, where: Int, into: inout [Seen]):
+  for i in 0..n.kids.len():
+    let k = n.kids[i]
+    if k.kind == reader.ID:
+      let r = role(n.kids, i, where)
+      if r != NONE:
+        into.push!(Seen(text: k.text, mark: k.mark, binds: r == BIND))
+    else if not k.is_atom():
+      look(k, if n.kind == reader.GROUP then inside(n.kids, i, where) else where, &into)
+fn rename(n: Node, where: Int, new: Map<Str, Str>) -> Node:
+  var out = n
+  for i in 0..n.kids.len():
+    let k = n.kids[i]
+    if k.kind == reader.ID:
+      if role(n.kids, i, where) != NONE:
+        out.kids[i].text = new.get("{k.text} {k.mark}") ?? k.text
+    else if not k.is_atom():
+      out.kids[i] = rename(k, if n.kind == reader.GROUP then inside(n.kids, i, where) else where, new)
+  out
+fn is_word(ns: [Node], i: Int, text: Str) -> Bool:
+  i >= 0 and i < ns.len() and ns[i].text == text
+fn arrow(ns: [Node]) -> Int:
+  reader.last(ns, n => n.is_op("->"))
+fn role(ns: [Node], i: Int, where: Int) -> Int:
+  return NONE if parser.is_reserved(ns[i].text) or is_word(ns, i - 1, ".")
+  let labels = i == 0 and is_word(ns, 1, ":")
+  return BIND if where == PATTERN or where == PARAMS and (labels or i == ns.len() - 1 and i < 2) or is_word(ns, i + 1, "=>")
+  return NONE if where == ARGS and labels
+  if where == LINE and labels:
+    # `n: Int -> ...` in a `match`, and otherwise a field
+    return if arrow(ns) > 0 or ns[ns.len() - 1].kind == reader.BLOCK then BIND else NONE
+  match ns[max(i - 1, 0)].text:
+    "let" | "var" | "for" | "with" -> if i > 0 then BIND else USE
+    "fn" | "struct" | "cap" -> if i > 0 then NONE else USE
+    _ -> USE
+# Where the groups of node `i` stand
+fn inside(ns: [Node], i: Int, where: Int) -> Int:
+  match ns[i].kind:
+    reader.BLOCK | reader.GROUP -> LINE
+    reader.PARENS:
+      return PARAMS if is_word(ns, i - 1, "fn") or is_word(ns, i - 2, "fn") or is_word(ns, i - 2, "macro") or is_word(ns, i + 1, "=>")
+      return PATTERN if is_word(ns, i - 1, "else") and i + 1 < ns.len() and ns[i + 1].kind == reader.BLOCK
+      return PATTERN if is_word(ns, i - 1, "let") or is_word(ns, i - 1, "var") or is_word(ns, i - 1, "for")
+      # `Html(text) -> ...`
+      return PATTERN if where == LINE and i < arrow(ns) and ns[0].kind == reader.ID and not parser.is_reserved(ns[0].text)
+      ARGS
+    _ -> PLAIN
+
+# ---- code
+
+const WIDTH = 80
+
+# `ind` is how far the line that this is on is indented.
+fn lines(gs: [Node], ind: Int) -> Str:
+  var out = ""
+  for i in 0..gs.len():
+    if i > 0:
+      let apart = (is_item(gs[i]) or is_item(gs[i - 1])) and not gs[i - 1].kids[0].is_op("@")
+      out += if apart then "\n\n" else "\n"
+    out += " ".repeat(ind) + line(gs[i].kids, ind, ind)
+  out
+fn is_item(g: Node) -> Bool:
+  return false if g.kids.is_empty() or g.kids[g.kids.len() - 1].kind != reader.BLOCK
+  match g.kids[0].text:
+    "fn" | "struct" | "impl" | "cap" | "macro" | "test" | "error" -> true
+    _ -> false
+# The nodes of one group. `col` is where they begin.
+fn line(ns: [Node], ind: Int, col: Int) -> Str:
+  var out = ""
+  for i in 0..ns.len():
+    let n = ns[i]
+    let at = if out.contains("\n") then ind else col + out.len()
+    if n.kind == reader.TEXT and i > 0 and ns[i - 1].kind == reader.ID and not parser.is_reserved(ns[i - 1].text):
+      # `text"..."` is the same as the text without a tag.
+      if ns[i - 1].text == "text" and not is_word(ns, i - 2, "."):
+        out = out[0..out.len() - 4] + quoted(n)
+      else:
+        out += tagged(n, ind)
+      continue
+    if i > 0 and n.kind != reader.ANGLES and n.kind != reader.BLOCK:
+      out += " "
+    out += match n.kind:
+      reader.PARENS -> bracket(n, "(", ")", ind, at)
+      reader.BRACKETS -> bracket(n, "[", "]", ind, at)
+      reader.BRACES -> bracket(n, "{{", "}}", ind, at)
+      reader.ANGLES -> "<" + n.kids.map(g => line(g.kids, ind, at)).join(", ") + ">"
+      reader.BLOCK -> ":\n" + lines(n.kids, ind + 2) + (if i < ns.len() - 1 then "\n" + " ".repeat(ind) else "")
+      reader.GROUP -> line(n.kids, ind, at)
+      reader.TEXT -> quoted(n)
+      _ -> n.text
+  out
+fn bracket(n: Node, open: Str, close: Str, ind: Int, col: Int) -> Str:
+  let parts = n.kids.map(g => part(g, n, ind, col + 1))
+  let flat = parts.join(", ")
+  let pad = "\n" + " ".repeat(ind)
+  # The last one may go on below: `each(xs, fn(x):`
+  let head = parts[0..max(parts.len() - 1, 0)].join(", ")
+  if not head.contains("\n") and (col + flat.split("\n")[0].len() < WIDTH or parts.len() < 2):
+    return open + flat + (if parts.len() > 0 and ends_in_block(n.kids[parts.len() - 1]) then pad else "") + close
+  # Short ones fill the lines, and longer ones get a line each.
+  var out = open
+  var used = WIDTH
+  for g in n.kids:
+    let p = part(g, n, ind + 2, ind + 2)
+    let tall = p.contains("\n")
+    if tall or used + p.len() + 2 > WIDTH:
+      out += pad + "  "
+      used = ind + 2
+    else:
+      out += " "
+    out += p + (if ends_in_block(g) and n.kids.len() > 1 and g.kids.len() > 1 then pad + "  ," else ",")
+    used = if tall then WIDTH else used + p.len() + 2
+  out + pad + close
+fn ends_in_block(g: Node) -> Bool:
+  g.kids.len() > 0 and g.kids[g.kids.len() - 1].kind == reader.BLOCK
+# One of the groups in a bracket. A value that needs several statements gets parentheses of its own.
+fn part(g: Node, around: Node, ind: Int, col: Int) -> Str:
+  if g.kids.len() == 1 and ends_in_block(g) and not is_single(around):
+    return "(" + line(g.kids, ind, col + 1) + "\n" + " ".repeat(ind) + ")"
+  line(g.kids, ind, col)
+
+fn is_piece(g: Node) -> Bool:
+  g.kids.len() == 1 and g.kids[0].kind == reader.STR
+fn quoted(n: Node) -> Str:
+  var out = "\""
+  for g in n.kids:
+    out += if is_piece(g) then g.kids[0].text[1..g.kids[0].text.len() - 1] else line(g.kids, 0, 0)
+  out + "\""
+# Text for a macro that does not run here, because it is in a quote
+fn tagged(n: Node, ind: Int) -> Str:
+  var out = ""
+  for g in n.kids:
+    out += if is_piece(g) then raw(g.kids[0].text) else line(g.kids, 0, 0)
+  return "\"{out}\"" if not out.contains("\"") and not out.contains("\n")
+  let pad = "\n" + " ".repeat(ind + 2)
+  "!:" + pad + trim_line(out).replace("\n", pad)
+fn trim_line(s: Str) -> Str:
+  if s.ends_with("\n") then s[0..s.len() - 1] else s
+fn raw(lit: Str) -> Str:
+  lit[1..lit.len() - 1].replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")

@@ -6,6 +6,7 @@ Everything except the colors comes from the compiler itself, which the extension
 * Go to definition, also into the standard library; references and rename
 * The type of every variable that does not say it, and the capabilities that a call gets by itself: `total(items, log)`
 * Hover, completion, the parameters of a call, the outline
+* What a macro stands for: "Water: Expand Macro" shows the code of the call at the cursor beside it, and hovering over the call shows the start
 * `water fmt` as the formatter
 * Debugging: breakpoints, steps, and values as Water writes them
 * Syntax highlighting
@@ -54,7 +55,8 @@ that you trust. In others there is only highlighting.
 
 ## Other editors
 
-Any editor with support for language servers can run `water lsp`, which speaks over standard input and output.
+Any editor with support for language servers can run `water lsp`, which speaks over standard input and output. The request `water/expandMacro` takes
+`{ textDocument, position }` and answers `{ name, expansion }`, or `null` where no macro is called.
 
 ## Tests
 

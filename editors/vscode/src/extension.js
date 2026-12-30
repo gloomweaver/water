@@ -4,12 +4,13 @@ const fs = require('node:fs')
 const vscode = require('vscode')
 const { LanguageClient } = require('vscode-languageclient/node')
 const debug = require('./debug')
+const expand = require('./expand')
 
 let client
 let output
 
 const settings = () => vscode.workspace.getConfiguration('water')
-const options = () => ({ flags: settings().get('flags'), hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities') } })
+const options = () => ({ links: true, flags: settings().get('flags'), hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities') } })
 
 // What is wrong with this compiler, or nothing. Without arguments it prints its commands.
 function problem(path) {
@@ -46,6 +47,8 @@ async function start() {
     documentSelector: [{ scheme: 'file', language: 'water' }],
     initializationOptions: options(),
     outputChannel: output,
+    // Hovering over a macro call offers a link to its whole expansion.
+    markdown: { isTrusted: { enabledCommands: ['water.expandMacro'] } },
     synchronize: { fileEvents: watcher },
     // Text that crashes the compiler is gone with the next change, so it is worth trying again.
     connectionOptions: { maxRestartCount: 20 }
@@ -80,6 +83,7 @@ exports.activate = async context => {
     })
   )
   debug.register(context, compiler, output)
+  expand.register(context, () => client)
   await restart()
 }
 exports.deactivate = () => last.then(stop)

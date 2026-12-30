@@ -11,11 +11,14 @@ fixes things.
 * Floats and vectors of floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, which are one instruction each on most computers.
 * `Str` has `upper()`, for the letters A to Z.
 * `bytes.count` takes about a fifth fewer instructions.
+* VS Code: "Water: Expand Macro" shows the code that a macro call stands for, with the macros in it expanded as well. Hovering over the call
+  shows the start of it. Other editors can ask `water lsp` with `water/expandMacro`.
 
 **Fixed:**
 
 * After a `{...}` over several lines in a text block, a block in a later `{...}` could be refused with "needs an indented block below it".
 * A block at the end of `Ast.group([...])` was taken for a value, so a macro could not put a function together from its parts.
+* `Ast.expand` failed with "no macro named" for code with a `match` that names a value, such as `n: Int:`.
 
 ## 0.3.0
 

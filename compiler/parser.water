@@ -29,6 +29,9 @@ cap Expansion:
   fn note(mark: Int, call: Pos, name: Str, m: Macro)
   # Runs a macro that has no template.
   fn compute(call: Node, m: Macro, args: [Node], mark: Int, depth: Int) -> Node | Error
+  # What the same call gave in an earlier check, for an editor. The compiler never knows, and forgets what `made` tells.
+  fn known(name: Node, args: [Node]) -> Node | Error | None
+  fn made(name: Node, args: [Node], tree: Node | Error)
   # Whether to leave out `part`, which has this error, and go on. The compiler never does, but an editor does.
   fn skip(e: Error, part: Node) -> Bool
 
@@ -65,6 +68,10 @@ fn parse_plain(top: Node) -> [Item] | Error:
       ()
     fn compute(call: Node, m: Macro, args: [Node], mark: Int, depth: Int) -> Node | Error:
       call
+    fn known(name: Node, args: [Node]) -> Node | Error | None:
+      None
+    fn made(name: Node, args: [Node], tree: Node | Error):
+      ()
     fn skip(e: Error, part: Node) -> Bool:
       false
   parse(top, Map<Str, Macro>(), false)
@@ -511,6 +518,17 @@ struct Parser:
     if args.len() < n or args.len() > n and not m.many:
       return reader.fail("E092", name.pos, "macro `" + name.text + "` takes " + (if m.many then "at least " else "") + str(n) + " argument(s)")
     return reader.fail("E090", name.pos, "macro expansion does not end") if self.depth > 200
+    match out.known(name, args):
+      n: Node:
+        return n
+      e: Error:
+        return e
+      None -> ()
+    let tree = self.run(name, m, args)
+    out.made(name, args, tree)
+    tree
+  fn run(self, name: Node, m: Macro, args: [Node], out: cap Expansion) -> Node | Error:
+    let n = m.params.len() - Int(m.many)
     let mark = out.mark()
     out.note(mark, name.pos, name.text, m)
     match m.template:
@@ -586,6 +604,7 @@ struct Parser:
   fn expand_line(self: inout Self, ns: [Node], out: cap Expansion) -> [Node] | Error:
     var list = []
     var head = false
+    var arms = false
     var i = 0
     while i < ns.len():
       let n = ns[i]
@@ -594,6 +613,7 @@ struct Parser:
         match n.text:
           "if" | "while" | "for" | "match":
             head = true
+            arms = n.text == "match"
           "then":
             head = false
           _ -> ()
@@ -603,6 +623,15 @@ struct Parser:
           list.push!(k)
         break
       let declares = before == "." or before == "fn" or before == "macro" or before == "struct" or before == "cap"
+      if n.kind == reader.BLOCK and arms:
+        # `n: Int:` in a `match` looks like a macro call.
+        var x = n
+        x.kids = []
+        for g in n.kids:
+          x.kids.push!(self.expand_node!(g)?)
+        list.push!(x)
+        i += 1
+        continue
       if n.kind != reader.ID or declares or not self.macros.has(n.text):
         list.push!(self.expand_node!(n)?)
         i += 1
