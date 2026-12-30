@@ -31,6 +31,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, old names |
+| `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output |
 | `water lldb` | print where the script is with which LLDB shows Water values |
 

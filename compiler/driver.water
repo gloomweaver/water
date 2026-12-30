@@ -115,12 +115,11 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
     add_source(&l, main, "")
     return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
   let file = add_source(&l, main, s)
-  load_project(&l, folder(main))?
+  load_project(&l, folder(main), main)?
   if l.root == "":
     # Any file of a project can be the one to compile, and imports stay the same.
     let own = folder(main)
-    let home = if l.project.main == "" then "" else folder(path.join(l.project.dir, l.project.main))
-    l.root = if l.project.main != "" and own.starts_with(home) then home else own
+    l.root = l.project.home(own) ?? own
   module(&l, "main", "", file, main, s)?
   ()
 
@@ -135,7 +134,8 @@ fn project_dir(from: Str, sys: cap System) -> Str?:
     return None if dir == "/" or exists(dir + ".git", sys.files)
     dir = if dir == "" or dir.ends_with("../") then dir + "../" else folder(dir[0..dir.len() - 1])
   None
-fn load_project(l: inout Loader, from: Str, sys: cap System) -> () | Error:
+# `main` is the file to compile, if there is one: another program of the project can have `caps` of its own.
+fn load_project(l: inout Loader, from: Str, main: Str, sys: cap System) -> () | Error:
   let deny = match sys.env.get("WATER_DENY"):
     s: Str -> s
     _ -> ""
@@ -158,7 +158,13 @@ fn load_project(l: inout Loader, from: Str, sys: cap System) -> () | Error:
   l.p.project = l.p.mods.len()
   l.done.set!("project", l.p.project)
   add_module(&l, m, [], l.sources.len() - 1, Macros())
-  let app = l.project.app
+  var app = l.project.app
+  for x in l.project.bins:
+    continue if not x.listed
+    l.p.grants.push!(prog.Grant(whom: "bin " + x.name, pos: x.pos, caps: x.caps))
+    if main != "" and path.clean(path.join(dir, x.main)) == path.clean(main):
+      app = x
+      l.p.bin = x.name
   if app is manifest.Entry:
     l.p.grants.push!(prog.Grant(whom: "app", pos: app.pos, caps: app.caps))
   for x in l.project.libs:
@@ -219,14 +225,30 @@ fn add_files(dir: Str, depth: Int, out: inout [Str], files: cap Files):
 
 fn in_project(sys: cap System) -> Bool:
   project_dir("").has_value()
-fn main_file(sys: cap System) -> Main | IoError:
+# `bin` is the name of another program of the project than the main one, or empty.
+fn main_file(bin: Str, sys: cap System) -> Main | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "name a file; there is no {PROJECT} here or above")
   var l = Loader(flags: [], limit: 0)
   let its = read_project(&l, dir, []) else(e):
     return IoError(msg: l.show(e))
-  return IoError(msg: "{its.path} does not say what `main` is") if its.main == ""
+  let names = its.bins.map(x => "`{x.name}`").join(", ")
+  if bin != "":
+    for x in its.bins:
+      return Main(file: path.join(dir, x.main), out: dir + x.name) if x.name == bin
+    return IoError(msg: "{its.path} has no program `{bin}`; " + (if names == "" then "it has no `bins`" else "its `bins` are {names}"))
+  if its.main == "":
+    return IoError(msg: "{its.path} does not say what `main` is" + (if names == "" then "" else "; choose one of its `bins` with `--bin`: {names}"))
   Main(file: path.join(dir, its.main), out: dir + (if its.name == "" then path.stem(its.main) else its.name))
+# Those files with tests that a program uses
+fn tests_of(main: Str, flags: [Str], limit: Int, sys: cap System) -> [Str] | IoError:
+  var l = loader(flags, limit)
+  let done = load(&l, main)
+  for r in l.host.running.values():
+    sys.process.stop(r.child)
+  return IoError(msg: l.show(done)) if done is Error
+  let used = l.sources.map(x => path.clean(x.path))
+  tests_in()?.filter(f => used.contains(path.clean(f)))
 # What `water config` prints: the project as this build sees it, with the environment, `project.local.water` and `WATER_DENY`
 fn config(sys: cap System) -> json.Json | IoError:
   var l = Loader(flags: [], limit: 0)
@@ -237,7 +259,7 @@ fn config_of(l: inout Loader, sys: cap System) -> [json.Member] | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(&l, "std/prelude.water", core)
   module(&l, "", "", first, "std/prelude.water", core)?
-  load_project(&l, "")?
+  load_project(&l, "", "")?
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   let its = l.project
   var app = json.Json()
@@ -247,6 +269,10 @@ fn config_of(l: inout Loader, sys: cap System) -> [json.Member] | Error:
   for x in its.libs:
     let caps = texts(gen.allowed(&g, l.p, "lib " + x.name)?)
     libs.push!(json.Member(key: x.name, value: json.Json(value: [member("version", x.version), json.Member(key: "caps", value: caps)])))
+  var bins: [json.Member] = []
+  for x in its.bins:
+    let caps = if x.listed then texts(gen.allowed(&g, l.p, "bin " + x.name)?) else app
+    bins.push!(json.Member(key: x.name, value: json.Json(value: [member("main", x.main), json.Member(key: "caps", value: caps)])))
   var macros: [json.Member] = []
   for x in its.macros:
     macros.push!(json.Member(key: x.name, value: texts(gen.allowed(&g, l.p, "macro " + x.name)?)))
@@ -254,6 +280,7 @@ fn config_of(l: inout Loader, sys: cap System) -> [json.Member] | Error:
   out.push!(json.Member(key: "values", value: json.Json(value: its.values.map(v => member(v.name, v.text)))))
   out.push!(json.Member(key: "deny", value: texts(l.p.deny)))
   out.push!(json.Member(key: "app", value: app))
+  out.push!(json.Member(key: "bins", value: json.Json(value: bins)))
   out.push!(json.Member(key: "libs", value: json.Json(value: libs)))
   out.push!(json.Member(key: "macros", value: json.Json(value: macros)))
   out
@@ -875,7 +902,7 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(&l, "std/prelude.water", core)
   module(&l, "", "", first, "std/prelude.water", core)?
-  load_project(&l, dir)?
+  load_project(&l, dir, "")?
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   gen.check_grants(&g, l.p)
 

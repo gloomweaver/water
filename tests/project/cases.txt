@@ -327,6 +327,7 @@ let dir = "mine"
   "app": [
     "Fs.limit(read: [\"b\", \"mine/x\"])"
   ],
+  "bins": {},
   "libs": {},
   "macros": {}
 }
@@ -463,7 +464,7 @@ fn main():
 dependencies:
   a: "1"
 --- check src/main.water
-project.water:1:1: error[E136]: this file has `project:`, `app:`, `libs:`, `macros:`, `let` and `cap`, not `dependencies`
+project.water:1:1: error[E136]: this file has `project:`, `app:`, `bins:`, `libs:`, `macros:`, `let` and `cap`, not `dependencies`
 === code in project.water
 fn main():
   ()
@@ -471,7 +472,7 @@ fn main():
 fn f() -> Int:
   1
 --- check src/main.water
-project.water:1:1: error[E136]: this file has `project:`, `app:`, `libs:`, `macros:`, `let` and `cap`, not `fn`
+project.water:1:1: error[E136]: this file has `project:`, `app:`, `bins:`, `libs:`, `macros:`, `let` and `cap`, not `fn`
 === a capability with functions in project.water
 fn main():
   ()
@@ -737,3 +738,279 @@ fn two(eval: cap Eval) -> Int | EvalError:
   eval("1 + 1", caps: [])
 --- check src/main.water
 libs/rules/main.water:1:4: error[E135]: the library `rules` may not use `cap Eval`, which `two` asks for; add `Eval` to the `caps` of `rules` in project.water
+
+=== another program of the project, with capabilities of its own
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+    caps: [Stdio, Env]
+--- run --bin worker -- a --bin b
+hello from worker["a", "--bin", "b"]
+
+=== the main program next to others
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+    caps: [Stdio, Env]
+--- run
+main
+
+=== the file of another program has its capabilities without --bin, too
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+    caps: [Stdio, Env]
+--- run src/worker.water x
+hello from worker["x"]
+
+=== another program without `caps` has those of `app`
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+--- check --bin worker
+src/worker.water:2:24: error[E135]: this program may not use `cap Env`; add `Env` to the `caps` of `app` in project.water
+
+=== another program asks for more than its `caps`
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+    caps: [Stdio, Clock]
+--- check --bin worker
+src/worker.water:2:24: error[E135]: this program may not use `cap Env`; add `Env` to the `caps` of `worker` in project.water
+
+=== a program that is not there
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+    caps: [Stdio, Env]
+--- run --bin wroker
+project.water has no program `wroker`; its `bins` are `worker`
+
+=== only the tests in files of another program
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+    caps: [Stdio, Env]
+--- test --bin worker
+== src/shared.water
+ok    shared
+1 passed, 0 failed
+
+1 file with tests, no failures
+
+=== two programs with one main file
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+  other:
+    main: "src/../src/main.water"
+--- check
+project.water:9:3: error[E136]: `src/../src/main.water` is already the `main` of another program
+
+=== a program without a main file
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+  other:
+    caps: [Stdio]
+--- check
+project.water:9:3: error[E136]: `other` does not say what its `main` is
+
+=== a program with the name of the project
+fn main(io: cap Stdio):
+  io.print("main")
+test "main":
+  assert 1 == 1
+--- file src/worker.water
+import shared
+fn main(io: cap Stdio, env: cap Env):
+  io.print(shared.hello("worker") + str(env.args()))
+--- file src/shared.water
+fn hello(s: Str) -> Str:
+  "hello from {s}"
+test "shared":
+  assert hello("x") == "hello from x"
+--- file project.water
+project:
+  name: "shop"
+  main: "src/main.water"
+app:
+  caps: [Stdio]
+bins:
+  worker:
+    main: "src/worker.water"
+  shop:
+    main: "src/shop.water"
+--- check
+project.water:9:3: error[E136]: `shop` is already the name of the project and its main program

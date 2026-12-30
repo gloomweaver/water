@@ -1,5 +1,6 @@
 # `project.water`: what a project is called, which libraries it has, and what each part of it may do. It has the syntax of a program
 # but is data: nothing in it runs.
+import std.path
 import ast
 import parser
 import prog
@@ -9,12 +10,14 @@ type Node = reader.Node
 type Pos = reader.Pos
 type Error = reader.Error
 
-# A library or a macro
+# A library, a macro or a program
 struct Entry:
   name: Str
   pos: Pos
   version: Str = ""
+  main: Str = ""
   caps: [ast.Path] = []
+  listed: Bool = false  # whether it has `caps`
 # A name for text: `let NAME = "..."`, or what `env` found
 struct Value:
   name: Str
@@ -28,12 +31,20 @@ struct Project:
   values: [Value] = []
   names: [ast.Bundle] = []
   app: Entry? = None
+  bins: [Entry] = []  # programs next to the main one
   libs: [Entry] = []
   macros: [Entry] = []
 
   fn lib(self, name: Str) -> Entry?:
     for x in self.libs:
       return x if x.name == name
+    None
+  # The folder of a program that has the folder `dir` in it, where its imports start
+  fn home(self, dir: Str) -> Str?:
+    for main in ast.with_first(self.main, self.bins.map(x => x.main)):
+      let file = path.join(self.dir, main)
+      let home = file[0..path.last(file)]
+      return home if main != "" and dir.starts_with(home)
     None
 
 fn bad(pos: Pos, msg: Str) -> Error:
@@ -73,18 +84,34 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env)
               return bad(x.name.pos, "a project has `name`, `version` and `main`, not `{x.name.text}`")
       "app":
         return bad(pos, "`app` stands here twice") if out.app.has_value()
-        out.app = entry("app", pos, section(g)?, false, out.values)?
-      "libs" | "macros":
+        out.app = entry("app", pos, section(g)?, "app", out.values)?
+      "bins" | "libs" | "macros":
         for x in section(g)?:
-          return bad(x.name.pos, "a name is followed by `:` and an indented block with `caps`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
-          let e = entry(dotted(x), x.name.pos, lines(x.value[0])?, ks[0].text == "libs", out.values)?
-          let all = if ks[0].text == "libs" then out.libs else out.macros
+          return bad(x.name.pos, "a name is followed by `:` and an indented block with `{if ks[0].text == "bins" then "main" else "caps"}`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
+          let e = entry(dotted(x), x.name.pos, lines(x.value[0])?, ks[0].text, out.values)?
+          let all = if ks[0].text == "libs" then out.libs else if ks[0].text == "bins" then out.bins else out.macros
           return bad(e.pos, "`{e.name}` stands here twice") if all.map(y => y.name).contains(e.name)
-          if ks[0].text == "libs" then out.libs.push!(e) else out.macros.push!(e)
+          match ks[0].text:
+            "libs" -> out.libs.push!(e)
+            "macros" -> out.macros.push!(e)
+            _:
+              return bad(e.pos, "the name of a program has no dots") if x.more.len() > 0
+              return bad(e.pos, "`{e.name}` does not say what its `main` is") if e.main == ""
+              out.bins.push!(e)
       _:
-        return bad(pos, "this file has `project:`, `app:`, `libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
+        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
+  distinct(out)?
   out
 
+# Two programs with one name would be written to the same file, and two with one `main` could have different `caps`.
+fn distinct(out: Project) -> () | Error:
+  var mains = [path.clean(out.main)]
+  for x in out.bins:
+    return bad(x.pos, "`{x.name}` is already the name of the project and its main program") if x.name == out.name
+    let main = path.clean(x.main)
+    return bad(x.pos, "`{x.main}` is already the `main` of another program") if mains.contains(main)
+    mains.push!(main)
+  ()
 fn found(all: [Value], name: Str) -> Str?:
   for v in all:
     return v.text if v.name == name
@@ -116,21 +143,25 @@ fn text_of(x: Line) -> Str | Error:
   return bad(x.name.pos, "`{x.name.text}` needs a text") if x.value.len() != 1 or x.value[0].kind != reader.STR
   reader.unescape(x.value[0].text)
 
-fn entry(name: Str, pos: Pos, all: [Line], version: Bool, values: [Value]) -> Entry | Error:
+# `kind` is the section that it stands in.
+fn entry(name: Str, pos: Pos, all: [Line], kind: Str, values: [Value]) -> Entry | Error:
   var out = Entry(name: name, pos: pos)
   for x in all:
     match x.name.text:
-      "version" if version:
+      "version" if kind == "libs":
         out.version = text_of(x)?
+      "main" if kind == "bins":
+        out.main = text_of(x)?
       "caps":
         return bad(x.name.pos, "`caps` needs a list, such as `[Stdio, Fs.limit(read: \"data/**\")]`") if x.value.len() != 1 or x.value[0].kind != reader.BRACKETS
+        out.listed = true
         let list = filled(x.value[0], values)?
         for i in 0..list.kids.len():
           var at = parser.at_group(list.kids, i)
           out.caps.push!(parser.cap_member(list.kids, &at)?)
           parser.done(list.kids, at)?
       _:
-        return bad(x.name.pos, "`{name}` has " + (if version then "`version` and `caps`" else "`caps`") + ", not `{x.name.text}`")
+        return bad(x.name.pos, "`{name}` has " + (if kind == "libs" then "`version` and `caps`" else if kind == "bins" then "`main` and `caps`" else "`caps`") + ", not `{x.name.text}`")
   out
 
 # `let NAME = "text"` or `let NAME = env("VAR", default: "text")`

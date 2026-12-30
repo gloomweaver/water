@@ -61,6 +61,7 @@ water run main.water
 ```
 
 In a project with a `project.water`, `build`, `run`, `check` and `test` need no file name. `water init` writes one, but only after 0.2.0.
+It can list more programs, and `water run --bin worker` starts one of them.
 
 | Command | Does |
 | --- | --- |
