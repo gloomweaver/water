@@ -1,0 +1,788 @@
+# Section 2 of docs/syntax.md once more, for `check.water`: a tree of `reader.water` to what it means, as text in the notation of the tests.
+import reader
+import std.regex
+
+const RESERVED = ["and", "arena", "as", "break", "cap", "catch", "comptime", "const", "continue", "else", "false", "fn", "for", "if", "import", "in", "inout", "is", "let", "macro", "match", "not", "or", "quote", "return", "sink", "struct", "then", "true", "type", "var", "while", "with"]
+const ASSIGN = ["=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "+%=", "-%=", "*%="]
+
+fn parse(source: Str) -> Str | reader.Err:
+  var p = Parser(groups: reader.read(source)?.kids)
+  "(file {p.each!(p => p.item!())?})"
+
+fn reserved(word: Str) -> Bool:
+  RESERVED.contains(word)
+
+# The operators of a level, from the loosest
+const PREFIX = 12
+fn operators(level: Int) -> [Str]:
+  match level:
+    0 -> ["or"]
+    1 -> ["and"]
+    2 -> []  # `not`
+    3 -> ["==", "!=", "<", "<=", ">", ">=", "is"]
+    4 -> ["..", "..="]
+    5 -> ["??"]
+    6 -> ["|"]
+    7 -> ["^"]
+    8 -> ["&"]
+    9 -> ["<<", ">>"]
+    10 -> ["+", "-", "+%", "-%"]
+    _ -> ["*", "/", "%", "*%"]
+
+fn unit(name: Str) -> Int?:
+  match name:
+    "kb" -> 1024
+    "mb" -> 1024 * 1024
+    "gb" -> 1024 * 1024 * 1024
+    "us" -> 1000
+    "ms" -> 1_000_000
+    "s" -> 1_000_000_000
+    _ -> None
+
+fn sized(digits: Str, size: Int) -> Int?:
+  let n = digits.replace("_", "").parse_int() else:
+    return None
+  n.mul(size) else:
+    return None
+
+# Goes over the nodes of a group, and over the groups of a block. An `else` is a group of its own, so an `if` can use up the next one too.
+struct Parser:
+  groups: [reader.Node]
+  g: Int = 0  # the group
+  used: Int = 0  # the last group that belongs to what is read
+  i: Int = 0  # the node in it
+  head: Bool = false  # in front of a block that belongs to somebody else
+
+  fn count(self) -> Int:
+    self.groups[self.g].kids.len()
+  fn more(self) -> Bool:
+    self.i < self.count()
+  fn has(self, kind: Str) -> Bool:
+    self.has_at(0, kind)
+  fn has_at(self, k: Int, kind: Str) -> Bool:
+    self.i + k < self.count() and self.groups[self.g].kids[self.i + k].kind == kind
+  # The text of an identifier, an operator or a directive, or an empty one
+  fn word(self, k: Int) -> Str:
+    return "" if not self.has_at(k, "id") and not self.has_at(k, "op") and not self.has_at(k, "dir")
+    self.groups[self.g].kids[self.i + k].text
+  fn at(self, text: Str) -> Bool:
+    self.word(0) == text
+  fn eat(self: inout Self, text: Str) -> Bool:
+    let found = self.at(text)
+    self.i += Int(found)
+    found
+  fn take(self: inout Self) -> reader.Node:
+    self.i += 1
+    self.groups[self.g].kids[self.i - 1]
+  # Whether this is a name that can be declared
+  fn at_name(self) -> Bool:
+    self.has("id") and not reserved(self.word(0))
+  fn at_reserved(self) -> Bool:
+    self.has("id") and reserved(self.word(0))
+
+  fn start(self) -> reader.Pos:
+    self.groups[self.g].pos
+  # The next node, or the last one at the end of the group
+  fn pos(self) -> reader.Pos:
+    let n = self.count()
+    if n == 0 then self.start() else self.groups[self.g].kids[min(self.i, n - 1)].pos
+  fn fail(self, code: Str) -> reader.Err:
+    reader.Err(code: code, pos: self.pos())
+  fn done(self) -> () | reader.Err:
+    return self.fail("G005") if self.more()
+    ()
+  fn need(self: inout Self, text: Str, code: Str) -> () | reader.Err:
+    return self.fail(code) if not self.eat!(text)
+    ()
+
+  # What `f` makes of each group. `else` cannot start one.
+  fn each(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+    var out = []
+    for g in 0..self.groups.len():
+      self.g = g
+      self.used = g
+      self.i = 0
+      out.push!(f(&self)?)
+    out.join(" ")
+  # The same, where an `if` may have used up the next group
+  fn each_whole(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+    var out = []
+    while self.used < self.groups.len():
+      self.g = self.used
+      self.i = 0
+      out.push!(f(&self)?)
+      self.used += 1
+    out.join(" ")
+  # The groups of the block or the brackets here
+  fn inner(self: inout Self) -> Parser:
+    Parser(groups: self.take!().kids)
+  fn block(self: inout Self) -> Parser | reader.Err:
+    if not self.has("block"):
+      let pos = if self.at(":") then self.pos() else if self.more() then self.pos() else self.groups[self.used].pos
+      return reader.Err(code: "G006", pos: pos)
+    self.inner!()
+  fn body(self: inout Self) -> Str | reader.Err:
+    var b = self.block!()?
+    "(do {b.each_whole!(p => p.stmt!())?})"
+  # Reads the brackets here, each group of them with `f`.
+  fn list(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+    var p = self.inner!()
+    p.each!(fn(p: inout Parser) -> Str | reader.Err:
+      whole(&p, f)
+    )
+  # The same for brackets that hold one group
+  fn only(self: inout Self, code: Str, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+    let pos = self.pos()
+    var p = self.inner!()
+    return reader.Err(code: code, pos: pos) if p.groups.len() != 1
+    whole(&p, f)
+
+  fn name(self: inout Self) -> Str | reader.Err:
+    return self.fail("G012") if not self.has("id")
+    return self.fail("G011") if self.at_reserved()
+    self.take!().text
+  fn path(self: inout Self) -> Str | reader.Err:
+    var out = self.name!()?
+    while self.at(".") and self.has_at(1, "id"):
+      self.i += 1
+      out += "." + self.take!().text
+    out
+
+  # ---- items
+
+  fn generics(self: inout Self) -> Str | reader.Err:
+    return "" if not self.has("angles")
+    "(generics {self.list!(p => p.name!())?})"
+  fn declared(self: inout Self) -> Str | reader.Err:
+    let name = self.name!()?
+    "{name} {self.generics!()?}"
+  fn params(self: inout Self) -> Str | reader.Err:
+    return self.fail("G007") if not self.has("parens")
+    "(params {self.list!(p => p.param!())?})"
+  fn param(self: inout Self) -> Str | reader.Err:
+    if self.at("self") and self.count() == 1:
+      self.i += 1
+      return "(self)"
+    return self.fail("G011") if self.at_reserved()
+    return reader.Err(code: "G007", pos: self.start()) if not self.has_label()
+    let name = self.name!()?
+    self.i += 1
+    "({name} {self.moded!()?})"
+  fn moded(self: inout Self) -> Str | reader.Err:
+    if ["let", "inout", "sink"].contains(self.word(0)):
+      let mode = self.take!().text
+      return "({mode} {self.type_of!()?})"
+    self.type_of!()
+  fn result(self: inout Self) -> Str | reader.Err:
+    return "()" if not self.eat!("->")
+    self.type_of!()
+  fn signature(self: inout Self) -> Str | reader.Err:
+    let head = self.declared!()?
+    let params = self.params!()?
+    "{head} {params} {self.result!()?}"
+  # From the name on
+  fn function(self: inout Self) -> Str | reader.Err:
+    let head = self.signature!()?
+    let body = self.body!()?
+    self.done()?
+    "(fn {head} {body})"
+  fn method(self: inout Self) -> Str | reader.Err:
+    self.need!("fn", "G007")?
+    self.function!()
+  fn operation(self: inout Self) -> Str | reader.Err:
+    self.need!("fn", "G007")?
+    let name = self.name!()?
+    let params = self.params!()?
+    let result = self.result!()?
+    self.done()?
+    "(fn {name} {params} {result})"
+
+  fn attribute(self: inout Self) -> Str | reader.Err:
+    return reader.Err(code: "G001", pos: self.start()) if self.g + 1 == self.groups.len()
+    self.i += 1
+    let name = self.name!()?
+    let args = if self.has("parens") or self.has("text") then self.take!().dump() else ""
+    self.done()?
+    "(attribute {name} {args})"
+  fn renamed(self: inout Self) -> Str | reader.Err:
+    return "" if not self.eat!("as")
+    "as {self.name!()?}"
+
+  fn item(self: inout Self) -> Str | reader.Err:
+    return self.attribute!() if self.at("@")
+    let out = self.item_of!(self.word(0))?
+    self.done()?
+    out
+  fn item_of(self: inout Self, word: Str) -> Str | reader.Err:
+    let named = self.has_at(1, "id")
+    match word:
+      "#import":
+        self.i += 1
+        return self.fail("G007") if not self.has("str")
+        let file = self.take!().text
+        return "(cimport {file} {self.renamed!()?})"
+      "import":
+        self.i += 1
+        let from = self.path!()?
+        return "(import {from} {self.renamed!()?})"
+      "fn":
+        self.i += 1
+        return self.function!()
+      "struct":
+        self.i += 1
+        let head = self.declared!()?
+        var b = self.block!()?
+        return "(struct {head} {b.each!(p => p.member!(false))?})"
+      "error" if named:
+        self.i += 1
+        let head = self.declared!()?
+        return "(error {head})" if not self.more()
+        var b = self.block!()?
+        return "(error {head} {b.each!(p => p.member!(true))?})"
+      "impl" if named:
+        self.i += 1
+        let capability = self.inst!()?
+        self.need!("for", "G005")?
+        let name = self.name!()?
+        var b = self.block!()?
+        return "(impl {capability} {name} {b.each!(p => p.method!())?})"
+      "cap":
+        self.i += 1
+        let name = self.name!()?
+        let generics = self.generics!()?
+        if generics == "" and self.eat!("="):
+          var members = self.limited!()?
+          while self.eat!("+"):
+            members += " " + self.limited!()?
+          return "(capbundle {name} {members})"
+        var b = self.block!()?
+        return "(capdecl {name} {generics} (sigs {b.each!(p => p.operation!())?}))"
+      "type":
+        self.i += 1
+        let head = self.declared!()?
+        self.need!("=", "G005")?
+        return "(type {head} {self.type_of!()?})"
+      "const":
+        self.i += 1
+        return "(const {self.decl!()?})"
+      "macro":
+        self.i += 1
+        let name = self.name!()?
+        let params = self.macro_params!()?
+        return "(macro {name} ({params}) {self.body!()?})"
+      "test":
+        self.i += 1
+        return self.fail("G012") if not self.has("str")
+        let name = self.take!().text
+        let params = if self.has("parens") then self.params!()? else "(params)"
+        return "(test {name} {params} {self.body!()?})"
+      _ -> ()
+    return self.fail("G001") if not self.has("id") or not self.is_macro()
+    self.macro_call!()
+  fn macro_params(self: inout Self) -> Str | reader.Err:
+    return self.fail("G007") if not self.has("parens")
+    var p = self.inner!()
+    var out = []
+    var rest: reader.Pos? = None
+    var caps = false
+    for g in 0..p.groups.len():
+      p.g = g
+      p.i = 0
+      let wrong = reader.Err(code: "G007", pos: rest ?? p.start())
+      if p.has("id") and p.word(1) == ":" and p.word(2) == "cap":
+        let name = p.name!()?
+        p.i += 1
+        out.push!("({name} {p.type_of!()?})")
+        p.done()?
+        caps = true
+        continue
+      return reader.Err(code: "G007", pos: p.start()) if caps
+      return wrong if rest is reader.Pos
+      let dots = if p.eat!("..") then ".." else ""
+      if dots != "":
+        rest = p.start()
+      return wrong if p.count() != p.i + 1
+      out.push!(dots + p.name!()?)
+    out.join(" ")
+
+  # In a struct, or in an error, whose members can be cases
+  fn member(self: inout Self, cases: Bool) -> Str | reader.Err:
+    return self.attribute!() if self.at("@")
+    return self.function!() if self.eat!("fn")
+    return self.field!() if not cases or not self.has("id") or self.count() > 1 and not self.has_at(1, "block")
+    let name = self.name!()?
+    return "(case {name})" if not self.more()
+    var b = self.block!()?
+    let fields = b.each!(p => p.field!())?
+    self.done()?
+    "(case {name} {fields})"
+  fn field(self: inout Self) -> Str | reader.Err:
+    let private = self.at("private") and self.has_at(1, "id")
+    self.i += Int(private)
+    return self.fail("G011") if self.at_reserved()
+    return self.fail("G007") if not self.has_label()
+    let name = self.name!()?
+    self.i += 1
+    let of = self.type_of!()?
+    let value = if self.eat!("=") then self.expr!()? else ""
+    self.done()?
+    "({if private then "private" else "field"} {name} {of} {value})"
+  fn decl(self: inout Self) -> Str | reader.Err:
+    let name = self.name!()?
+    let of = if self.eat!(":") then "(: {self.type_of!()?})" else ""
+    self.need!("=", "G002")?
+    "{name} {of} {self.expr!()?}"
+
+  # ---- types
+
+  fn type_of(self: inout Self) -> Str | reader.Err:
+    var out = []
+    while true:
+      out.push!(self.one_type!()?)
+      if self.eat!("?"):
+        out.push!("None")
+      break if not self.eat!("|")
+    if out.len() == 1 then out[0] else "(union {out.join(" ")})"
+  fn one_type(self: inout Self) -> Str | reader.Err:
+    if self.has("parens"):
+      return self.only_or_unit!("G003", p => p.type_of!())
+    if self.has("brackets") and self.groups[self.g].kids[self.i].kids.len() == 1:
+      return "(slice {self.only!("G003", p => p.type_of!())?})"
+    if self.eat!("cap"):
+      let name = self.path!()?
+      return "(cap {if self.has("angles") then self.applied!(name)? else self.limits!(name)?})"
+    if self.eat!("fn"):
+      return self.fail("G003") if not self.has("parens")
+      let params = self.list!(p => p.moded!())?
+      return "(fntype ({params}) {self.result!()?})"
+    return self.fail("G003") if not self.at_name()
+    if self.has_at(1, "parens"):
+      let name = self.take!().text
+      return "(typecall {name} {self.take!().dump()})"
+    self.inst!()
+  fn only_or_unit(self: inout Self, code: Str, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+    if self.groups[self.g].kids[self.i].kids.is_empty():
+      self.i += 1
+      return "()"
+    self.only!(code, f)
+  fn inst(self: inout Self) -> Str | reader.Err:
+    let name = self.path!()?
+    if self.has("angles") then self.applied!(name)? else name
+  fn applied(self: inout Self, name: Str) -> Str | reader.Err:
+    "(inst {name} {self.list!(p => p.type_arg!())?})"
+  fn type_arg(self: inout Self) -> Str | reader.Err:
+    return self.take!().text if self.has("num") and self.count() == 1
+    self.type_of!()
+  fn limited(self: inout Self) -> Str | reader.Err:
+    let name = self.path!()?
+    self.limits!(name)
+  # `Fs.limit(read: "x")` and `Stdio.stdout()`, after the path
+  fn limits(self: inout Self, path: Str) -> Str | reader.Err:
+    let m = re"^(.*)\.(limit|stdin|stdout|stderr)$".find(path) else:
+      return path
+    return path if not self.has("parens")
+    let name = m.group(1) ?? ""
+    let last = m.group(2) ?? ""
+    if last == "limit":
+      return "(limited {name} {self.list!(p => p.limit!())?})"
+    return self.fail("G015") if not self.groups[self.g].kids[self.i].kids.is_empty()
+    self.i += 1
+    "(limited {name} ({last} true))"
+  fn limit(self: inout Self) -> Str | reader.Err:
+    let name = self.name!()?
+    self.need!(":", "G015")?
+    return "({name} true)" if self.eat!("true")
+    return "({name} {self.take!().text})" if self.has("str")
+    return self.fail("G015") if not self.has("brackets")
+    "({name} {self.list!(p => p.rule!())?})"
+  fn rule(self: inout Self) -> Str | reader.Err:
+    return reader.Err(code: "G015", pos: self.start()) if self.count() != 1 or not self.has("str")
+    self.take!().text
+
+  # ---- statements
+
+  # Whether the group is a macro call: a name that is free, and at its end a block or raw text
+  fn is_macro(self) -> Bool:
+    let nodes = self.groups[self.g].kids
+    let n = nodes.len()
+    return false if nodes[0].kind != "id" or reserved(nodes[0].text) or nodes[0].text == "test"
+    return n == 2 or n == 3 and nodes[1].kind == "parens" if nodes[n - 1].kind == "text" and nodes[0].text != "text"
+    return false if nodes[n - 1].kind != "block"
+    return true if n == 2
+    let args = nodes[n - 2].kind == "parens"
+    let before = if args then n - 3 else n - 2
+    return false if nodes[before].kind == "id" and nodes[before].text == "else"
+    # A call of a method or of an element, with a block as its last argument
+    return false if args and (nodes[1].kind == "brackets" or nodes[1].kind == "angles" or nodes[1].text == ".")
+    # An assignment starts with a place.
+    let k = place_end(nodes)
+    nodes[k].kind != "op" or not ASSIGN.contains(nodes[k].text)
+  fn macro_call(self: inout Self) -> Str | reader.Err:
+    let nodes = self.groups[self.g].kids
+    let n = nodes.len()
+    self.i = n
+    "(macrocall {nodes[0].text} {group(nodes[1..n - 1]).dump()} {nodes[n - 1].dump()})"
+
+  fn stmt(self: inout Self) -> Str | reader.Err:
+    return self.macro_call!() if self.is_macro()
+    let out = self.stmt_of!(if self.has("id") then self.word(0) else "")?
+    self.done()?
+    out
+  fn stmt_of(self: inout Self, word: Str) -> Str | reader.Err:
+    match word:
+      "let" | "var":
+        self.i += 1
+        let decl = self.decl!()?
+        return "({word} {decl} {self.otherwise!()?})"
+      "return" | "break" | "continue":
+        self.i += 1
+        let value = if word == "return" and self.more() and not self.at_condition() then self.expr!()? else ""
+        let out = "({word} {value})"
+        return out if not self.eat!("if")
+        let condition = self.expr!()?
+        return self.fail("G008") if self.at("else")
+        return "(if {condition} (do {out}))"
+      "while":
+        self.i += 1
+        let condition = self.header!()?
+        return "(while {condition} {self.body!()?})"
+      "for":
+        self.i += 1
+        let name = self.name!()?
+        self.need!("in", "G005")?
+        let items = self.header!()?
+        return "(for {name} {items} {self.body!()?})"
+      "arena":
+        self.i += 1
+        return reader.Err(code: "G012", pos: self.start()) if not self.has("id")
+        let name = self.name!()?
+        return "(arena {name} {self.body!()?})"
+      "with":
+        self.i += 1
+        return self.with_of!()
+      "else":
+        return self.fail("G008")
+      _ -> ()
+    if self.is_assert():
+      self.i += 1
+      return "(call assert {self.expr!()?})"
+    let left = self.expr!()?
+    if self.has("op") and ASSIGN.contains(self.word(0)):
+      let nodes = self.groups[self.g].kids[0..self.i]
+      return reader.Err(code: "G013", pos: self.start()) if not is_place(nodes)
+      let op = self.take!().text
+      return "({op} {left} {self.expr!()?})"
+    return left if not self.at("else")
+    "(let _ {left} {self.otherwise!()?})"
+  # `return if ready`, and not `return if a then b else c` or an `if` with a block
+  fn at_condition(self) -> Bool:
+    let nodes = self.groups[self.g].kids
+    self.at("if") and nodes[nodes.len() - 1].kind != "block" and not nodes.any(n => n.kind == "id" and n.text == "then")
+  fn with_of(self: inout Self) -> Str | reader.Err:
+    let name = self.name!()?
+    if self.eat!("="):
+      # `Name.Name<...>:` or `Name.limit(...):` with a block is a stand-in, all else a value.
+      let nodes = self.groups[self.g].kids[self.i..]
+      let shape = nodes.map(n => if n.text == "." then "." else n.kind).join(" ")
+      if self.at_name() and re"^id( \. id)*( angles| \. id parens)? block$".matches(shape):
+        let capability = self.capability!()?
+        var b = self.block!()?
+        return "(with {name} {capability} {b.each!(p => p.method!())?})"
+      return "(with {name} {self.expr!()?})"
+    self.need!(":", "G005")?
+    return self.fail("G005") if not self.has("id")
+    let start = self.i
+    let capability = self.capability!()?
+    if not self.eat!("="):
+      self.i = start
+      return self.fail("G005")
+    "(with {name} {capability} {self.expr!()?})"
+  fn capability(self: inout Self) -> Str | reader.Err:
+    let name = self.path!()?
+    if self.has("angles") then self.applied!(name)? else self.limits!(name)?
+  # `assert x == 1` and `assert(x) and y`, but not `assert(x)`
+  fn is_assert(self) -> Bool:
+    return false if self.count() < 2 or self.word(0) != "assert" or not self.has("id")
+    if self.has_at(1, "parens"):
+      return ["is", "and", "or"].contains(self.word(2)) if self.has_at(2, "id")
+      return self.has_at(2, "op") and not ASSIGN.contains(self.word(2)) and self.word(2) != ":"
+    return not ["is", "and", "or", "if", "else", "in"].contains(self.word(1)) if self.has_at(1, "id")
+    self.has_at(1, "num") or self.has_at(1, "str") or self.has_at(1, "char") or self.has_at(1, "text")
+  fn otherwise(self: inout Self) -> Str | reader.Err:
+    return "" if not self.eat!("else")
+    let name = if self.has("parens") then self.only!("G007", p => p.name!())? else ""
+    "(else {name} {self.body!()?})"
+
+  # ---- expressions
+
+  # In front of a block that is not its own
+  fn header(self: inout Self) -> Str | reader.Err:
+    let was = replace(&self.head, true)
+    let out = self.expr!()?
+    self.head = was
+    out
+  fn expr(self: inout Self) -> Str | reader.Err:
+    return self.level!(0) if self.word(1) != "=>" or not self.has("id") and not self.has("parens")
+    let params = if self.has("id") then self.name!()? else self.list!(p => p.name!())?
+    self.i += 1
+    "(=> ({params}) (do {self.expr!()?}))"
+  fn level(self: inout Self, level: Int) -> Str | reader.Err:
+    return self.prefix!() if level == PREFIX
+    let ops = operators(level)
+    if ops.is_empty():
+      return self.level!(level + 1) if not self.eat!("not")
+      return "(not {self.level!(level)?})"
+    var out = self.level!(level + 1)?
+    var n = 0
+    while ops.contains(self.word(0)):
+      return self.fail("G010") if n > 0 and (level == 3 or level == 4)
+      n += 1
+      let op = self.take!().text
+      let right = match op:
+        "is" -> self.type_of!()?
+        "??" -> self.level!(level)?
+        _ -> self.level!(level + 1)?
+      out = "({op} {out} {right})"
+    out
+  fn prefix(self: inout Self) -> Str | reader.Err:
+    return "(neg {self.prefix!()?})" if self.eat!("-")
+    return "(~ {self.prefix!()?})" if self.eat!("~")
+    if self.eat!("&"):
+      let from = self.i
+      let out = self.prefix!()?
+      let nodes = self.groups[self.g].kids[from..self.i]
+      return reader.Err(code: "G014", pos: nodes[0].pos) if is_method_call(nodes)
+      return "(& {out})"
+    return self.postfix!() if not self.eat!("catch")
+    return "(catch {self.prefix!()?})" if self.head or not self.has("block")
+    let body = self.body!()?
+    "(catch {body} {self.branch!(p => p.otherwise!())?})"
+  # The `else` of the next group, if there is one. `f` starts at the word.
+  fn branch(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+    let next = self.used + 1
+    return "" if self.more() or next == self.groups.len()
+    let g = replace(&self.g, next)
+    let i = replace(&self.i, 0)
+    let used = replace(&self.used, next)
+    var out = ""
+    if self.at("else"):
+      out = f(&self)?
+      self.done()?
+    else:
+      self.used = used
+    self.g = g
+    self.i = i
+    out
+  # `name: block`, `name!: text` and `name(args)!: text` as a value
+  fn at_macro(self) -> Bool:
+    let k = if self.has_at(1, "parens") then 2 else 1
+    self.at_name() and (self.has_at(k, "text") or not self.head and self.has_at(1, "block"))
+  fn macro_value(self: inout Self) -> Str:
+    let start = self.pos()
+    let name = self.take!().text
+    let args = reader.Node(kind: "group", pos: start, kids: if self.has("parens") then [self.take!()] else [])
+    "(macrocall {name} {args.dump()} {self.take!().dump()})"
+
+  fn postfix(self: inout Self) -> Str | reader.Err:
+    let start = self.pos()
+    var out = if self.at_macro() then self.macro_value!() else self.primary!()?
+    var changes = false  # after `.name!`
+    while self.more():
+      if self.has("parens"):
+        var args = self.list!(p => p.arg!())?
+        if not self.head and self.has("block"):
+          args += " (block {self.body!()?})"
+        out = "(call {if changes then "(! {out})" else out} {args})"
+        changes = false
+      else if self.has("brackets"):
+        out = "(index {out} {self.only!("G007", p => p.index!())?})"
+      else if self.has("angles"):
+        out = self.applied!(out)?
+      else if self.eat!("?"):
+        out = "(? {out})"
+      else if self.eat!("."):
+        return self.fail("G012") if not self.has("id")
+        let size = unit(self.word(0))
+        if size is Int and re"^[0-9]".matches(out) and not self.has_at(1, "parens"):
+          let n = sized(out, size) else:
+            return reader.Err(code: "G007", pos: start)
+          self.i += 1
+          out = str(n)
+          continue
+        out = "(. {out} {self.take!().text})"
+        changes = self.eat!("!")
+        return self.fail("G007") if changes and not self.has("parens")
+      else:
+        break
+    out
+  # `a..` goes to the end, and only stands in an index.
+  fn index(self: inout Self) -> Str | reader.Err:
+    let n = self.count()
+    return self.expr!() if n < 2 or not self.has_at(n - 1, "op") or self.word(n - 1) != ".."
+    let _ = self.groups[self.g].kids.pop!()
+    "(.. {self.level!(5)?})"
+  fn arg(self: inout Self) -> Str | reader.Err:
+    return self.expr!() if not self.has_label()
+    let label = self.take!().text
+    self.i += 1
+    return "(: {label} {self.expr!()?})" if label != "env" or not self.has("braces")
+    let values = self.groups[self.g].kids[self.i].kids
+    let out = self.list!(p => p.arg!())?
+    for v in values:
+      return reader.Err(code: "G005", pos: v.kids[0].pos) if not Parser(groups: [v]).has_label()
+    "(: env (env {out}))"
+  fn has_label(self) -> Bool:
+    self.has("id") and self.word(1) == ":"
+
+  fn primary(self: inout Self) -> Str | reader.Err:
+    return self.fail("G002") if not self.more()
+    return self.take!().text if self.at_literal() or self.at_name()
+    return self.only_or_unit!("G002", p => p.expr!()) if self.has("parens")
+    return "(list {self.list!(p => p.expr!())?})" if self.has("brackets")
+    return self.text!() if self.has("text")
+    return self.fail("G009") if self.at("$")
+    match self.word(0):
+      "if":
+        self.i += 1
+        return self.if_of!()
+      "match":
+        self.i += 1
+        let subject = self.header!()?
+        var b = self.block!()?
+        return "(match {subject} {b.each_whole!(p => p.arm!())?})"
+      "fn":
+        self.i += 1
+        let params = self.params!()?
+        let result = self.result!()?
+        return "(lambda {params} {result} {self.body!()?})"
+      "comptime":
+        self.i += 1
+        return "(comptime {self.only!("G002", p => p.expr!())?})" if self.has("parens")
+        return "(comptime {self.body!()?})"
+      "quote":
+        let pos = self.pos()
+        self.i += 1
+        return "(quote {reader.Node(kind: "block", pos: pos, kids: self.block!()?.groups).dump()})"
+      _ -> self.fail("G002")
+  fn at_literal(self) -> Bool:
+    self.has("num") or self.has("str") or self.has("char") or self.has("id") and (self.at("true") or self.at("false"))
+  fn text(self: inout Self) -> Str | reader.Err:
+    var out = []
+    var joins = false  # The lines of a block are one text.
+    for g in self.take!().kids:
+      let part = g.kids[0]
+      if part.kind == "braces":
+        # One expression, whose `else` groups come after it
+        var p = Parser(groups: part.kids)
+        let value = whole(&p, p => p.expr!())?
+        return reader.Err(code: "G008", pos: p.groups[p.used + 1].pos) if p.used + 1 < p.groups.len()
+        out.push!(value)
+      else if joins:
+        let before = out.pop!() ?? ""
+        out.push!(before[0..before.len() - 1] + part.text[1..])
+      else:
+        out.push!(part.text)
+      joins = part.kind != "braces"
+    "(text {out.join(" ")})"
+  fn if_of(self: inout Self) -> Str | reader.Err:
+    let condition = self.header!()?
+    if self.eat!("then"):
+      let yes = self.expr!()?
+      self.need!("else", "G005")?
+      return "(if {condition} (do {yes}) (do {self.expr!()?}))"
+    let yes = self.body!()?
+    let no = self.branch!(fn(p: inout Parser) -> Str | reader.Err:
+      p.i += 1
+      if p.eat!("if") then p.if_of!()? else p.body!()?
+    )?
+    "(if {condition} {yes} {no})"
+
+  # ---- match
+
+  fn arm(self: inout Self) -> Str | reader.Err:
+    let nodes = self.groups[self.g].kids
+    let n = nodes.len()
+    let arrow = nodes.position(x => x.kind == "op" and x.text == "->")
+    return reader.Err(code: "G004", pos: self.start()) if arrow is None and nodes[n - 1].kind != "block"
+    var p = Parser(groups: [reader.Node(kind: "group", pos: self.start(), kids: nodes[0..arrow ?? n - 1])])
+    let pattern = p.pattern!()?
+    let guard = if p.eat!("if") then "(when {p.expr!()?})" else ""
+    p.done()?
+    self.i = if arrow is Int then arrow + 1 else n - 1
+    let value = if arrow is Int then self.expr!()? else self.body!()?
+    self.done()?
+    "(arm {pattern} {guard} {value})"
+  fn at_value(self) -> Bool:
+    self.at_literal() or self.at("-") and self.has_at(1, "num")
+  # Whether literals and names with at least one literal are here. The names are constants.
+  fn at_values(self) -> Bool:
+    var p = Parser(groups: [group(self.groups[self.g].kids)], i: self.i)
+    while not p.at_value():
+      return false if not p.at_name()
+      let _ = p.path!() else:
+        return false
+      return false if not p.eat!("|")
+    true
+  fn values(self: inout Self) -> Str | reader.Err:
+    var out = []
+    while true:
+      if self.at_value():
+        out.push!(if self.eat!("-") then "-" + self.take!().text else self.take!().text)
+      else if self.at_name():
+        out.push!(self.path!()?)
+      else:
+        return self.fail("G004")
+      break if not self.eat!("|")
+    if out.len() == 1 then out[0] else "(alt {out.join(" ")})"
+  fn pattern(self: inout Self) -> Str | reader.Err:
+    return "_" if self.eat!("_")
+    return self.values!() if self.at_values()
+    var name = ""
+    if self.has_label():
+      name = self.name!()?
+      self.i += 1
+      return "(bind {name} _)" if self.eat!("_")
+    let start = self.i
+    if self.at_name():
+      let of = self.inst!()?
+      if self.has("parens"):
+        return "(apart {if name == "" then "" else "[{name}]"} {of} {self.list!(p => p.part!())?})"
+      self.i = start
+    return "(bind {name} {self.type_of!()?})" if name != ""
+    return self.fail("G004") if not self.more() or self.has("op") or self.has("dir") or self.has("braces") or self.has("text") or self.at_reserved() and not self.at("cap") and not self.at("fn")
+    "(is {self.type_of!()?})"
+  fn part(self: inout Self) -> Str | reader.Err:
+    let name = self.name!()?
+    if self.eat!(":") then "(: {name} {self.pattern!()?})" else name
+
+fn whole(p: inout Parser, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
+  let out = f(&p)?
+  p.done()?
+  out
+
+fn group(nodes: [reader.Node]) -> reader.Node:
+  reader.Node(kind: "group", pos: reader.Pos(line: 1, col: 1), kids: nodes)
+
+# Where the place at the start ends: a name with indexes and fields
+fn place_end(nodes: [reader.Node]) -> Int:
+  var k = 1
+  while k < nodes.len():
+    if nodes[k].kind == "brackets":
+      k += 1
+    else if nodes[k].text == "." and nodes[k].kind == "op" and k + 1 < nodes.len() and nodes[k + 1].kind == "id":
+      k += 2
+    else:
+      break
+  k
+fn is_place(nodes: [reader.Node]) -> Bool:
+  nodes[0].kind == "id" and not reserved(nodes[0].text) and place_end(nodes) == nodes.len()
+fn is_method_call(nodes: [reader.Node]) -> Bool:
+  return false if nodes[0].kind == "op" or reserved(nodes[0].text)
+  var n = nodes.len()
+  while nodes[n - 1].text == "?":
+    n -= 1
+  while n > 1 and nodes[n - 1].kind == "block":
+    n -= 1
+  return false if n < 4 or nodes[n - 1].kind != "parens"
+  n -= if nodes[n - 2].text == "!" then 2 else 1
+  nodes[n - 1].kind == "id" and nodes[n - 2].text == "."

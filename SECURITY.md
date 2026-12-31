@@ -12,7 +12,7 @@ not mean that somebody tried to break it.
 
 | Part | State |
 | --- | --- |
-| Reader and grammar | Tested. A second implementation, `tests/syntax/check.py`, agrees with it on damaged inputs. |
+| Reader and grammar | Tested. A second implementation, `tests/syntax/check.water`, agrees with it on damaged inputs. |
 | Memory: arenas, freeing, moves, bounds checks | Tested with generated programs under AddressSanitizer. |
 | Capability checks | Tested with cases that must be rejected. The rules are not proven. |
 | Tasks, channels and locks | Experimental. Checked with ThreadSanitizer on the test programs only. |

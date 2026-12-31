@@ -1,0 +1,490 @@
+# Section 1 of docs/syntax.md once more, for `check.water`: text to a tree, and back. It shares nothing with the compiler, so that the
+# two can be compared. A tree is written as in the tests: `(group a (parens (group b)))`.
+import std.regex
+
+error Err:
+  code: Str
+  pos: Pos
+struct Pos:
+  line: Int
+  col: Int
+
+# `kind` is `id`, `num`, `str`, `char`, `op` or `dir` with a text, or one of the others with kids: `parens`, `brackets`, `braces`,
+# `angles`, `text`, `block`, `group` and `top`.
+struct Node:
+  kind: Str
+  pos: Pos
+  text: Str = ""
+  kids: [Node] = []
+  raw: Str = ""  # `tag` or `block` for a `text` that is raw
+
+  fn is_atom(self) -> Bool:
+    ["id", "num", "str", "char", "op", "dir"].contains(self.kind)
+  fn dump(self) -> Str:
+    return self.text if self.is_atom()
+    "({self.kind}{self.kids.map(k => " " + k.dump()).join("")})"
+
+const OPS = ["<<=", ">>=", "..=", "+%=", "-%=", "*%=", "??", "->", "=>", "==", "!=", "<=", ">=", "<<", ">>", "..", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "+%", "-%", "*%", "+", "-", "*", "/", "%", "=", "<", ">", "!", "&", "|", "^", "~", ".", "?", "$", ":", "@"]
+
+# How much of the 500 levels each bracket and block takes
+const MAX = 500
+const BRACKET = 3
+const BLOCK = 5
+
+fn read(text: Str) -> Node | Err:
+  var r = Reader(s: text)
+  var kids = []
+  if r.next_line!()?:
+    return Err(code: "R006", pos: r.pos()) if r.indent != 1
+    kids = r.lines!(1, [], false)?
+    let _ = depth(kids)?
+  Node(kind: "top", pos: Pos(line: 1, col: 1), kids: kids)
+
+fn depth(groups: [Node]) -> Int | Err:
+  var most = 0
+  var chain = 0
+  for g in groups:
+    chain = if g.kids[0].text == "else" then chain + 1 else 0
+    var ops = chain
+    var best = 0
+    var own = 0
+    var inner = 0
+    for k in g.kids:
+      match k.kind:
+        "op":
+          if k.text == "." or k.text == "?":
+            own += 1
+          else:
+            ops += 1
+            best = max(best, own + inner)
+            own = 0
+            inner = 0
+        "id":
+          ops += Int(k.text == "if" or k.text == "not")
+        "num" | "str" | "char" | "dir" -> ()
+        _:
+          own += if k.kind == "block" then BLOCK else BRACKET
+          inner = max(inner, depth(k.kids)?)
+    let here = ops + max(best, own + inner)
+    return Err(code: "R017", pos: g.pos) if here > MAX
+    most = max(most, here)
+  most
+
+fn is_word(s: Str) -> Bool:
+  s != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(s[0..1])
+fn closer(kind: Str) -> Str:
+  match kind:
+    "parens" -> ")"
+    "brackets" -> "]"
+    "braces" -> "}}"
+    _ -> ">"
+fn has_id_last(nodes: [Node]) -> Bool:
+  not nodes.is_empty() and nodes[nodes.len() - 1].kind == "id"
+fn piece(pos: Pos, text: Str, raw: Bool) -> Node:
+  let s = if raw then text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n") else text
+  Node(kind: "group", pos: pos, kids: [Node(kind: "str", pos: pos, text: "\"{s}\"")])
+
+# How a group ended: at a closing bracket, or because a line or the text ended
+struct Line:
+  group: Node
+  closed: Bool = false
+# A line of raw text: its spaces, the text up to the first hole, and the rest. An empty one has a `None`.
+struct RawLine:
+  pos: Pos
+  spaces: Int?
+  text: Str = ""
+  kids: [Node] = []
+
+struct Reader:
+  s: Str
+  i: Int = 0
+  line: Int = 1
+  start: Int = 0  # of this line
+  level: Int = 0
+  indent: Int = 0
+  flat: Bool = false  # in a hole of a string, which ends on its line
+
+  fn pos(self) -> Pos:
+    let before = self.s[self.start..self.i]
+    var col = 1
+    for k in 0..before.len():
+      col += Int(before[k] & 0xc0 != 0x80)
+    Pos(line: self.line, col: col)
+  fn fail(self, code: Str) -> Err:
+    Err(code: code, pos: self.pos())
+  fn rest(self) -> Str:
+    self.s[self.i..]
+  fn at(self, text: Str) -> Bool:
+    self.s[self.i..].starts_with(text)
+  # Whether one of these characters is here
+  fn any(self, chars: Str) -> Bool:
+    self.i < self.s.len() and chars.contains(self.s[self.i..self.i + 1])
+  fn is_end(self) -> Bool:
+    self.i == self.s.len()
+  fn at_eol(self) -> Bool:
+    self.is_end() or self.at("\n") or self.at("\r\n")
+  fn at_else(self) -> Bool:
+    re"^else(\W|$)".matches(self.rest())
+  fn is_banned(self) -> Bool:
+    self.any("\0\r") or self.at("\u{feff}")
+
+  fn deeper(self: inout Self, by: Int) -> () | Err:
+    self.level += by
+    return self.fail("R017") if self.level > MAX
+    ()
+  fn newline(self: inout Self):
+    self.i += if self.at("\r") then 2 else 1
+    self.line += 1
+    self.start = self.i
+  # Skips blanks and a comment on this line.
+  fn skip(self: inout Self) -> () | Err:
+    while self.any(" \t"):
+      self.i += 1
+    if self.at("#") and re"^#([^A-Za-z_]|$)".matches(self.rest()):
+      while not self.at_eol():
+        return self.fail("R001") if self.is_banned()
+        self.i += 1
+    ()
+  # At the end of a line: moves to the next line that has a token. False at the end of the text.
+  fn next_line(self: inout Self) -> Bool | Err:
+    while true:
+      self.skip!()?
+      if not self.at_eol():
+        let lead = self.s[self.start..self.i]
+        let tab = lead.find("\t")
+        if tab is Int and lead.trim() == "":
+          return Err(code: "R002", pos: Pos(line: self.line, col: tab + 1))
+        self.indent = self.pos().col
+        return true
+      return false if self.is_end()
+      self.newline!()
+
+  # Groups that start in the column `col`. They end at a line further left, at the end of the text or, inside brackets, at a closing one.
+  fn lines(self: inout Self, col: Int, outer: [Int], inside: Bool) -> [Node] | Err:
+    self.deeper!(BLOCK)?
+    var columns = outer
+    columns.push!(col)
+    var out = []
+    while true:
+      let g = self.line_group!(col, columns, inside)?
+      out.push!(g.group)
+      break if g.closed or self.is_end() or inside and self.any(")]}}")
+      if self.indent < col:
+        return self.fail("R007") if not inside and not outer.contains(self.indent)
+        break
+      return self.fail("R006") if self.indent > col
+    self.level -= BLOCK
+    out
+  fn line_group(self: inout Self, col: Int, columns: [Int], inside: Bool) -> Line | Err:
+    var g = Node(kind: "group", pos: self.pos())
+    let base = self.indent
+    while true:
+      self.skip!()?
+      if self.at_eol():
+        let more = self.next_line!()?
+        return Line(group: g) if not more or self.indent <= col
+        return Line(group: g, closed: true) if inside and self.any(")]}}")
+        return self.fail("R006") if self.at("@") or not self.at_op()
+      return Line(group: g, closed: true) if inside and self.any(")]}}")
+      return self.fail("R011") if self.at(",")
+      # After a block, the reader is at the next token.
+      if self.term!(&g.kids, base, columns, inside)?:
+        return Line(group: g, closed: inside and self.any(")]}}"))
+  fn at_op(self) -> Bool:
+    for o in OPS:
+      return true if self.at(o)
+    false
+
+  # Reads one node. True if it was a block.
+  fn term(self: inout Self, nodes: inout [Node], base: Int, outer: [Int], inside: Bool) -> Bool | Err:
+    let pos = self.pos()
+    let touches = self.i > 0 and is_word(self.s[self.i - 1..]) and has_id_last(nodes)
+    return self.fail("R001") if self.is_banned()
+    return self.fail("R010") if self.any(")]}}")
+    return self.fail("R015") if self.any(";`\\")
+    let kind = if self.at("(") then "parens" else if self.at("[") then "brackets" else if self.at("{{") then "braces" else ""
+    if kind != "":
+      nodes.push!(self.bracket!(kind, false)?)
+      return false
+    if self.at("\""):
+      nodes.push!(self.text!(touches)?)
+      return false
+    if self.at("'"):
+      nodes.push!(self.quoted!()?)
+      return false
+    if self.any("0123456789"):
+      nodes.push!(self.number!()?)
+      return false
+    let word = re"^#?[A-Za-z_][A-Za-z0-9_]*".find(self.rest())
+    if word is regex.Match:
+      self.i += word.to
+      nodes.push!(Node(kind: if word.text.starts_with("#") then "dir" else "id", pos: pos, text: word.text))
+      return false
+    if touches and re"^<[A-Za-z_(\[$]".matches(self.rest()):
+      nodes.push!(self.bracket!("angles", false)?)
+      return false
+    if self.at("!:") and re"^!:[ \t]*(#[^A-Za-z_\n][^\n]*|#)?\r?(\n|$)".matches(self.rest()):
+      self.i += 2
+      self.skip!()?
+      nodes.push!(self.raw!(pos, base)?)
+      return true
+    for o in OPS:
+      continue if not self.at(o)
+      self.i += o.len()
+      if o == ":":
+        self.skip!()?
+        if self.at_eol():
+          let more = self.next_line!()?
+          return Err(code: "R008", pos: pos) if not more or self.indent <= base or inside and self.any(")]}}")
+          nodes.push!(Node(kind: "block", pos: pos, kids: self.lines!(self.indent, outer, inside)?))
+          return true
+      nodes.push!(Node(kind: "op", pos: pos, text: o))
+      return false
+    self.fail("R001")
+
+  fn bracket(self: inout Self, kind: Str, hole: Bool) -> Node | Err:
+    self.deeper!(BRACKET)?
+    let pos = self.pos()
+    let unclosed = Err(code: "R009", pos: pos)
+    let one_line = kind == "angles" or self.flat
+    var groups = []
+    var g = Node(kind: "group", pos: pos)
+    var base = 0
+    var ended = false  # with a block, so only a `,` or the end can follow
+    var commas = false
+    self.i += 1
+    while true:
+      self.skip!()?
+      if self.at_eol():
+        return unclosed if one_line or not self.next_line!()?
+      if self.at(closer(kind)):
+        self.i += 1
+        if not g.kids.is_empty():
+          groups.push!(g)
+        return Err(code: "R016", pos: pos) if hole and (groups.is_empty() or commas and groups.len() > 1)
+        break
+      if self.at(","):
+        return self.fail("R012") if g.kids.is_empty()
+        groups.push!(replace(&g, Node(kind: "group", pos: pos)))
+        ended = false
+        commas = true
+        self.i += 1
+        continue
+      if self.any(")]}}"):
+        return if kind == "angles" then unclosed else self.fail("R010")
+      if ended:
+        return self.fail("R013") if not hole or not self.at_else()
+        groups.push!(replace(&g, Node(kind: "group", pos: pos)))
+      if g.kids.is_empty():
+        g.pos = self.pos()
+        base = self.indent
+      return unclosed if one_line and re"^!?:[ \t]*(#[^A-Za-z_]|#?\r?\n|#?$)".matches(self.rest())
+      ended = self.term!(&g.kids, base, [], true)?
+    self.level -= BRACKET
+    Node(kind: kind, pos: pos, kids: groups)
+
+  fn number(self: inout Self) -> Node | Err:
+    let pos = self.pos()
+    let m = re!:
+      ^( 0x[0-9A-Fa-f]+(_[0-9A-Fa-f]+)* | 0o[0-7]+(_[0-7]+)* | 0b[01]+(_[01]+)*
+      | (0|[1-9][0-9]*(_[0-9]+)*) (\.[0-9]+(_[0-9]+)*)? ([eE][+\-]?[0-9]+(_[0-9]+)*)? )
+    let text = m.find(self.rest()).expect("a digit").text
+    self.i += text.len()
+    return Err(code: "R005", pos: pos) if is_word(self.rest())
+    Node(kind: "num", pos: pos, text: text)
+
+  # A string. Its holes, or a name directly in front, make it a `text` node.
+  fn text(self: inout Self, tag: Bool) -> Node | Err:
+    let pos = self.pos()
+    let start = self.i
+    return self.fail("R015") if self.at("\"\"\"")
+    self.i += 1
+    var from = self.i
+    var at = self.pos()
+    var kids = []
+    var holes = false
+    while not self.at("\""):
+      return Err(code: "R003", pos: pos) if self.at_eol()
+      if self.at("\\") and not tag:
+        self.escape!()?
+      else if self.hole_here!(tag)?:
+        if self.i > from:
+          kids.push!(piece(at, self.s[from..self.i], tag))
+        let was = replace(&self.flat, true)
+        kids.push!(self.hole!()?)
+        self.flat = was
+        holes = true
+        from = self.i
+        at = self.pos()
+    if self.i > from:
+      kids.push!(piece(at, self.s[from..self.i], tag))
+    self.i += 1
+    return Node(kind: "str", pos: pos, text: self.s[start..self.i]) if not tag and not holes
+    Node(kind: "text", pos: pos, kids: kids, raw: if tag then "tag" else "")
+  # Moves past what is here, or stays at the `{` of a hole and returns true.
+  fn hole_here(self: inout Self, raw: Bool) -> Bool | Err:
+    return self.fail("R001") if self.is_banned()
+    # In raw text, `{2,3}` stands for itself.
+    let plain = if raw then re"^(\{{\{{|\}}\}}|[^{{}}]|\{{[0-9]+,[0-9]*\}})".find(self.rest()) else re"^(\{{\{{|\}}\}}|[^{{}}])".find(self.rest())
+    if plain is regex.Match:
+      self.i += plain.to
+      return false
+    return self.fail("R016") if self.at("}}")
+    true
+  fn hole(self: inout Self) -> Node | Err:
+    let pos = self.pos()
+    Node(kind: "group", pos: pos, kids: [self.bracket!("braces", true)?])
+
+  # The lines below `!:`, up to one that is not deeper than the column `base`
+  fn raw(self: inout Self, pos: Pos, base: Int) -> Node | Err:
+    let was = replace(&self.flat, false)
+    var lines = []
+    var narrowest: Int? = None
+    var blank = 0
+    while not self.is_end():
+      self.newline!()
+      let rest = without_end(self.rest().split("\n")[0], "\r")
+      if rest.trim() == "":
+        self.i += rest.len()
+        blank += 1
+        continue
+      let n = rest.len() - without_start(rest, " ").len()
+      break if n < base
+      for k in 0..blank:
+        lines.push!(RawLine(pos: Pos(line: self.line - blank + k, col: 1), spaces: None))
+      blank = 0
+      narrowest = min(narrowest ?? n, n)
+      self.i += n
+      lines.push!(self.raw_line!(n)?)
+    let least = narrowest else:
+      return Err(code: "R008", pos: pos)
+    var kids = []
+    for l in lines:
+      let n = l.spaces else:
+        kids.push!(piece(l.pos, "\n", true))
+        continue
+      let text = " ".repeat(n - least) + l.text
+      if text != "":
+        kids.push!(piece(Pos(line: l.pos.line, col: least + 1), text, true))
+      kids.append!(l.kids)
+    self.flat = was
+    if not self.is_end():
+      let _ = self.next_line!()?
+    Node(kind: "text", pos: pos, kids: kids, raw: "block")
+  fn raw_line(self: inout Self, spaces: Int) -> RawLine | Err:
+    var line = RawLine(pos: self.pos(), spaces: spaces)
+    var from = self.i
+    var at = line.pos
+    var first = true
+    while true:
+      let ends = self.at_eol()
+      continue if not ends and not self.hole_here!(true)?
+      let text = self.s[from..self.i] + if ends then "\n" else ""
+      if first:
+        line.text = text
+        first = false
+      else if text != "":
+        line.kids.push!(piece(at, text, true))
+      break if ends
+      let own = self.indent
+      line.kids.push!(self.hole!()?)
+      self.indent = own
+      from = self.i
+      at = self.pos()
+    line
+
+  fn escape(self: inout Self) -> () | Err:
+    let m = re"^\\([nrt0\\\x22']|x[0-7][0-9A-Fa-f]|u\{{0*([0-9A-Fa-f]{1,4}|10[0-9A-Fa-f]{{4}}|[1-9A-Fa-f][0-9A-Fa-f]{{4}})\}})".find(self.rest()) else:
+      return self.fail("R004")
+    return self.fail("R004") if m.text.len() > 10 or re"\{{0*[dD][89A-Fa-f]..\}}".matches(m.text)
+    self.i += m.to
+  fn quoted(self: inout Self) -> Node | Err:
+    let pos = self.pos()
+    let start = self.i
+    var n = 0
+    self.i += 1
+    while not self.at("'"):
+      return Err(code: "R003", pos: pos) if self.at_eol()
+      return self.fail("R001") if self.is_banned()
+      if self.at("\\"):
+        self.escape!()?
+      else:
+        self.i += re"^.".find(self.rest()).expect("a character").to
+      n += 1
+    self.i += 1
+    return Err(code: "R014", pos: pos) if n != 1
+    Node(kind: "char", pos: pos, text: self.s[start..self.i])
+
+# Without these characters, as often as they are there
+fn without_end(s: Str, c: Str) -> Str:
+  var n = s.len()
+  while s[0..n].ends_with(c):
+    n -= 1
+  s[0..n]
+fn without_start(s: Str, c: Str) -> Str:
+  var n = 0
+  while s[n..].starts_with(c):
+    n += 1
+  s[n..]
+
+# ---- the tree as text
+
+fn show(groups: [Node], indent: Int) -> Str:
+  groups.map(g => "{" ".repeat(indent)}{line(g, indent)}\n").join("")
+
+fn line(g: Node, indent: Int) -> Str:
+  var out = ""
+  for k in g.kids:
+    let space = if out == "" then "" else " "
+    out += match k.kind:
+      "block" -> (if out.ends_with("!") then " " else "") + ":\n" + without_end(show(k.kids, indent + 2), "\n")
+      "text" -> (if k.raw == "" then space else "") + text_line(k, indent)
+      "angles":
+        # `->` and `=>` would be one atom.
+        let inner = k.kids.map(g => line(g, indent)).join(", ")
+        "<{inner}{if inner.ends_with("-") or inner.ends_with("=") then " " else ""}>"
+      "parens" -> "{space}({items(k.kids, indent)})"
+      "brackets" -> "{space}[{items(k.kids, indent)}]"
+      "braces" -> "{space}{{{items(k.kids, indent)}}}"
+      _ -> space + k.text
+  out
+fn items(groups: [Node], indent: Int) -> Str:
+  var out = []
+  for g in groups:
+    let text = line(g, indent)
+    # What follows a block starts a line, from which the next block is measured. A `:` must not end a line.
+    let breaks = g.kids[g.kids.len() - 1].kind == "block" and not text.ends_with(":") or ends_raw(g)
+    out.push!(text + if breaks then "\n" + " ".repeat(indent) else "")
+  out.join(",")
+
+# A raw block goes on until a line that is not indented.
+fn ends_raw(g: Node) -> Bool:
+  let k = g.kids[g.kids.len() - 1]
+  k.raw == "block" or k.kind == "block" and ends_raw(k.kids[k.kids.len() - 1])
+fn text_line(t: Node, indent: Int) -> Str:
+  return "\"{t.kids.map(g => part(g.kids[0], indent, t.raw == "tag")).join("")}\"" if t.raw != "block"
+  var out = "!:\n"
+  var starts = true
+  for g in t.kids:
+    let text = part(g.kids[0], indent + 2, true)
+    if starts and text != "\n":
+      out += " ".repeat(indent + 2)
+    out += text
+    starts = g.kids[0].kind == "str" and text.ends_with("\n")
+  without_end(out, "\n") + "\n"
+fn part(p: Node, indent: Int, raw: Bool) -> Str:
+  let own = "\n" + " ".repeat(indent)
+  if p.kind == "braces":
+    let code = p.kids.map(g => line(g, indent)).join(own)  # each `else` is a group
+    # A raw block ends by the indentation of the line around it, which the first line of a hole does not have.
+    let start = if code.contains("!:\n") then own else if code.starts_with("{{") then " " else ""
+    return "{{{start}{code}{if ends_raw(p.kids[p.kids.len() - 1]) then own else ""}}}"
+  let text = p.text[1..p.text.len() - 1]
+  return text if not raw
+  re"\\(.)".replace_with(text, m => if m.text == "\\n" then "\n" else m.text[1..])
+
+test "a tree and its text":
+  let source = "fn f(x: Int):\n  let page = html!:\n    <p>{{x}}</p>\n  g(page)\n"
+  let text = show(read(source)?.kids, 0)
+  assert text == "fn f (x : Int):\n  let page = html!:\n    <p>{{x}}</p>\n\n  g (page)\n"
+  assert read(text)?.dump() == read(source)?.dump()

@@ -1,0 +1,112 @@
+# Compares the tests in this folder, and then the compiler, with a second implementation of the first two sections of docs/syntax.md, which is
+# in `reader.water` and `grammar.water`: water run tests/syntax/check.water [damaged inputs] [seed]
+#
+# Run it from the top folder of the repository. WATER_BIN names the compiler; without it, it is the one that `bootstrap.sh` made.
+import grammar
+import reader
+import std.random
+import std.regex
+
+const FOLDER = "tests/syntax"
+const SPEC = "docs/syntax.md"
+const COMPILER = "target/bootstrap/water"
+const LAYERS = ["reader", "grammar"]
+const BITS = ["", " ", "\n", "\n  ", "\n    ", ":", ":\n", ":\n  ", "(", ")", "[", "]", ",", "<", ">", "$", "\"", "'", "x", "1", "0", "_", ".", "->", "=>", "=", "|", "&", "-", "+%", "*%=", "?", "??", "is", "error", "!", "!:\n  ", "@", "{{", "}}", "{{x}}", "if ", "then ", "else", "match ", "fn", "let ", "cap ", "with ", "comptime", "quote", "#", "\t", "\\", "é"]
+
+type Fail = FsError | ProcError | ParseError
+
+struct Case:
+  layer: Str
+  name: Str
+  source: Str
+  want: Str
+
+fn main(io: cap Stdio, fs: cap Fs.limit(read: "**"), env: cap Env, proc: cap Proc) -> Int | Fail:
+  let args = env.args()
+  let count = (args.get(0) ?? "20000").parse_int()?
+  var rng = random.Rng(state: U64((args.get(1) ?? "1").parse_int()?))
+  let cases = all_cases()?
+  var bad = []
+  var trips = 0
+  for c in cases:
+    let got = outcome(c.layer, c.source)
+    if words(got) != words(c.want):
+      bad.push!("FAIL {c.name}\n  want {words(c.want)}\n  got  {words(got)}")
+    match round_trip(c.source):
+      same: Bool:
+        trips += 1
+        if not same:
+          bad.push!("ROUND TRIP {c.name}")
+      None -> ()
+  bad.append!(missing_codes(cases)?)
+  var sources = []
+  for _ in 0..count:
+    let c = rng.below!(cases.len())
+    let s = damaged(cases[c].source, &rng)
+    if round_trip(s) == false:
+      bad.push!("ROUND TRIP {[s]}")
+    sources.push!(s)
+  let compiler = env.get("WATER_BIN") ?? COMPILER
+  for layer in LAYERS:
+    # One outcome in each line
+    let out = proc.capture([compiler, "syntax-outcomes", layer], sources.join("\x1f"))?
+    let lines = out.out.lines()
+    if lines.len() != count:
+      bad.push!("the compiler gave {lines.len()} answers for {count} inputs: {out.err}")
+    for i in 0..min(count, lines.len()):
+      let here = outcome(layer, sources[i])
+      if words(here) != words(lines[i]):
+        bad.push!("{layer}: {[sources[i]]}\n  here     {here}\n  compiler {lines[i]}")
+  for b in bad[0..min(10, bad.len())]:
+    io.print(b)
+  io.print("{cases.len()} cases, {trips} round trips, {count} damaged inputs, {bad.len()} problems")
+  Int(not bad.is_empty())
+
+fn outcome(layer: Str, source: Str) -> Str:
+  match if layer == "reader" then tree(source) else grammar.parse(source):
+    tree: Str -> "tree " + tree
+    e: reader.Err -> "error {e.code} {e.pos.line}:{e.pos.col}"
+fn tree(source: Str) -> Str | reader.Err:
+  reader.read(source)?.dump()
+# Whether the tree, printed and read again, is the same. None if there is no tree.
+fn round_trip(source: Str) -> Bool?:
+  let top = reader.read(source) else:
+    return None
+  let again = tree(reader.show(top.kids, 0)) else:
+    return false
+  again == top.dump()
+# Spaces between brackets, words and texts have no meaning.
+fn words(outcome: Str) -> Str:
+  re"\(|\)|\x22(\\.|[^\x22\\])*\x22|'(\\.|[^'\\])*'|[^\s()]+".all(outcome).map(m => m.text).join(" ")
+
+fn all_cases(fs: cap Fs.limit(read: "**")) -> [Case] | FsError:
+  var out = []
+  for layer in LAYERS:
+    for file in fs.list("{FOLDER}/{layer}")?.filter(f => f.ends_with(".txt")):
+      for part in ("\n" + fs.read("{FOLDER}/{layer}/{file}")?).split("\n=== ")[1..]:
+        let name = part.lines()[0]
+        let halves = part[name.len()..].split("\n--- ")
+        let source = halves[0].replace("␉", "\t").replace("␍", "\r").replace("␀", "\0").replace("␄", "\u{feff}")
+        out.push!(Case(layer: layer, name: "{layer}/{file}: {name}", source: if source == "" then "" else source[1..], want: halves[1..].join("\n--- ").trim()))
+  out
+# The codes that are only in the specification, or only in the tests
+fn missing_codes(cases: [Case], fs: cap Fs.limit(read: "**")) -> [Str] | FsError:
+  let spec = re"(?m)^\| `([RG]\d\d\d)` ".all(fs.read(SPEC)?).map(m => m.group(1) ?? "")
+  let tested = cases.filter(c => c.want.starts_with("error ")).map(c => c.want.split(" ")[1])
+  var only = spec.filter(c => not tested.contains(c))
+  only.append!(tested.filter(c => not spec.contains(c)))
+  only.map(c => "the error code {c} is not in both the specification and the tests")
+
+fn damaged(source: Str, rng: inout random.Rng) -> Str:
+  var s = source
+  for _ in 0..1 + rng.below!(4):
+    let from = whole(s, rng.below!(s.len() + 1))
+    let to = whole(s, min(from + rng.below!(4), s.len()))
+    s = s[0..from] + BITS[rng.below!(BITS.len())] + s[to..]
+  s
+# The next place that is not inside a character
+fn whole(s: Str, at: Int) -> Int:
+  var i = at
+  while i < s.len() and s[i] & 0xc0 == 0x80:
+    i += 1
+  i

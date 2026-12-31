@@ -1104,7 +1104,7 @@ source
 
 ```
 
-Whitespace in the expected tree is insignificant. In source blocks, `␉`, `␍`, `␀`, and `␄` represent tab, CR, NUL, and BOM. The final newline before `---` is not part of the source. Run with `python3 tests/syntax/check.py` (reference oracle, not part of the compiler).
+Whitespace in the expected tree is insignificant. In source blocks, `␉`, `␍`, `␀`, and `␄` represent tab, CR, NUL, and BOM. The final newline before `---` is not part of the source. Run with `water run tests/syntax/check.water`, a second implementation that is not part of the compiler.
 
 Grammar test tree notation:
 
