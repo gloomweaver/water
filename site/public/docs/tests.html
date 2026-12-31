@@ -14,7 +14,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </style></head><body>
 <nav><a href="/">Water</a> / <a href="./">docs</a></nav>
 <h1>Tests</h1>
-<nav aria-label="On this page"><ul><li><a href="#random-values">Random values</a></li><li><a href="#without-the-system">Without the system</a></li><li><a href="#live-tests">Live tests</a></li></ul></nav>
+<nav aria-label="On this page"><ul><li><a href="#random-values">Random values</a></li><li><a href="#without-the-system">Without the system</a></li><li><a href="#tasks">Tasks</a></li><li><a href="#live-tests">Live tests</a></li></ul></nav>
 <main>
 <p>A test stands next to the code it is about, in the same file.</p>
 <pre><code><span class="k">fn</span> <span class="f">average</span>(xs: [Int]) -&gt; Int:
@@ -54,11 +54,15 @@ FAIL  rounds down
 <td><code>water test --live</code></td>
 <td>also the <a href="tests#live-tests">live tests</a></td>
 </tr>
+<tr>
+<td><code>water test --require-proofs</code></td>
+<td>the same tests, but one with <a href="library#a-test-that-is-also-a-proof"><code>@proof</code></a> fails if it is not proven</td>
+</tr>
 </tbody></table>
 <p>If a test fails, the command ends with the code 1. A program that is built has no tests in it.</p>
 <ul>
 <li><code>assert</code> takes any <code>Bool</code>. For a single comparison, such as <code>==</code> or <code>&lt;</code>, the message shows both sides.</li>
-<li><code>?</code> works in a test: an error makes the test fail, and the message shows the error. So <code>assert load(fs)? == &quot;dark mode&quot;</code> needs no <code>match</code>.</li>
+<li><code>?</code> works in a test: an error makes the test fail, and the message shows the error. So <code>assert load(fs)? == &quot;dark mode&quot;</code> needs no <code>match</code>. This also holds for a task that the test starts itself.</li>
 <li>Everything else that stops a program makes a test fail too, such as an index out of range. The other tests go on.</li>
 <li><code>assert catch average([]) is Crash</code> says that something has to crash.</li>
 <li>Nothing stops a test that never ends.</li>
@@ -158,6 +162,32 @@ by chance. <code>any row</code> makes such texts on purpose. So it is worth thin
 <pre><code>ok    nothing is larger
 1 passed, 0 failed
 </code></pre>
+<p>With <code>assume</code> of <code>std.proof</code>, Water tries others until 200 inputs fit:</p>
+<pre><code><span class="k">import</span> std.proof
+
+<span class="k">fn</span> <span class="f">is_sorted</span>(xs: [Int]) -&gt; Bool:
+  <span class="k">all</span> i <span class="k">in</span> <span class="s">1</span>..xs.<span class="f">len</span>(): xs[i - <span class="s">1</span>] &lt;= xs[i]
+
+<span class="k">fn</span> <span class="f">smallest</span>(xs: [Int]) -&gt; Int:
+  xs[<span class="s">0</span>]
+
+<span class="k">test</span> <span class="s">&quot;the first is the smallest&quot;</span> (xs: [Int]):
+  assume:
+    xs.<span class="f">len</span>() &gt; <span class="s">0</span>
+    <span class="f">is_sorted</span>(xs)
+  assert <span class="k">all</span> x <span class="k">in</span> xs: <span class="f">smallest</span>(xs) &lt;= x
+</code></pre>
+<pre><code>ok    the first is the smallest
+1 passed, 0 failed
+</code></pre>
+<ul>
+<li>An input for which a condition crashes does not fit either.</li>
+<li>If an input does not fit, Water sorts its lists of integers and tries again, and then without the numbers that are there twice. So sorted lists of any length come up.</li>
+<li>After 20,000 inputs, it stops. If fewer than 20 did fit, the test fails and says so. If fewer than 200 did, the report has their number.</li>
+<li><code>assume</code> also counts in the functions that the test calls, in <code>catch</code> and in <a href="tests#tasks"><code>orders</code></a>. In a task without one of these two around it, it stops the test with an error
+if it is false. Outside of <code>water test</code>, nothing of it runs.</li>
+<li><code>@proof</code> in front of such a test shows that it holds for all values, if the solver Z3 is there. See <a href="library#a-test-that-is-also-a-proof"><code>std.proof</code></a>.</li>
+</ul>
 <h3 id="shrinking"><a href="#shrinking">Shrinking</a></h3><p>The first input that fails is usually large and confusing. So Water makes it smaller for as long as the test still fails: it leaves out items, and brings numbers
 closer to 0 and letters closer to <code>a</code>. The report shows what is left, here <code>&quot;a&quot;</code> and 10.</p>
 <ul>
@@ -205,7 +235,7 @@ ok    says what is missing
 ok    waits two seconds
 3 passed, 0 failed
 </code></pre>
-<p>The last test takes no time, because the clock only moves when somebody sleeps or calls <code>advance</code>.</p>
+<p>The last test takes no time, because the clock only moves when somebody sleeps or calls <code>advance</code>. How tasks share it is <a href="tests#time">below</a>.</p>
 <table>
 <thead>
 <tr>
@@ -251,6 +281,55 @@ ok    waits two seconds
 </tr>
 </tbody></table>
 <p>They have to stand in the call, as in <code>greet(&quot;name.txt&quot;, io, fs)</code>, because a variable made with <code>let</code> is not passed on by itself.</p>
+<h3 id="mocks"><a href="#mocks">Mocks</a></h3><p><code>mock</code> makes a stand-in for any capability, from the calls that a test expects:</p>
+<pre><code><span class="k">import</span> std.test
+
+<span class="k">error</span> Busy:
+  msg: Str
+<span class="k">cap</span> Mail:
+  <span class="k">fn</span> <span class="f">send</span>(to: Str, text: Str) -&gt; () | Busy
+
+<span class="k">fn</span> <span class="f">remind</span>(names: [Str], mail: <span class="k">cap</span> Mail) -&gt; () | Busy:
+  <span class="k">for</span> name <span class="k">in</span> names:
+    <span class="k">if</span> mail.<span class="f">send</span>(name, <span class="s">&quot;The pond is open.&quot;</span>) <span class="k">is</span> Busy:
+      mail.<span class="f">send</span>(name, <span class="s">&quot;The pond is open.&quot;</span>)?
+
+<span class="k">test</span> <span class="s">&quot;asks again when the mail is busy&quot;</span>:
+  <span class="k">mock</span> mail = Mail:
+    <span class="f">send</span>(<span class="s">&quot;Ada&quot;</span>, _) once -&gt; <span class="f">Busy</span>(msg: <span class="s">&quot;later&quot;</span>)
+    <span class="f">send</span>(<span class="s">&quot;Ada&quot;</span>, _) once
+    <span class="f">send</span>(<span class="s">&quot;Bo&quot;</span>, _) once
+  <span class="f">remind</span>([<span class="s">&quot;Ada&quot;</span>, <span class="s">&quot;Bo&quot;</span>])?
+
+<span class="k">test</span> <span class="s">&quot;forgets Bo&quot;</span>:
+  <span class="k">mock</span> mail = Mail:
+    <span class="f">send</span>(<span class="s">&quot;Ada&quot;</span>, _) once
+    <span class="f">send</span>(<span class="s">&quot;Bo&quot;</span>, _) once
+  <span class="f">remind</span>([<span class="s">&quot;Ada&quot;</span>])?
+
+<span class="k">test</span> <span class="s">&quot;writes to somebody else&quot;</span>:
+  <span class="k">mock</span> mail = Mail:
+    <span class="f">send</span>(<span class="s">&quot;Ada&quot;</span>, _) once
+  <span class="f">remind</span>([<span class="s">&quot;Ada&quot;</span>, <span class="s">&quot;Cy&quot;</span>])?
+</code></pre>
+<pre><code>ok    asks again when the mail is busy
+FAIL  forgets Bo
+      try.water:21:3: mail: `send(&quot;Bo&quot;, _) once` never came
+FAIL  writes to somebody else
+      try.water:27:3: `mail` did not expect send(&quot;Cy&quot;, &quot;The pond is open.&quot;)
+1 passed, 2 failed
+</code></pre>
+<p>Each line is a call, how often it comes, and after <code>-&gt;</code> what it gives. Without <code>-&gt;</code> it gives nothing.</p>
+<ul>
+<li><strong>Arguments</strong> are compared with <code>==</code>, and <code>_</code> stands for any value. They and the results have the types of the capability, so a wrong one is a compile error.</li>
+<li><strong><code>once</code> and <code>3 times</code>:</strong> the line answers that often. After that, the next line that fits does. At the end of its block, the mock makes the test fail if a line was used less often.</li>
+<li><strong><code>never</code>:</strong> such a call makes the test fail at once, also if a line below would fit.</li>
+<li><strong>Without a number</strong>, a line answers any number of calls, also none.</li>
+<li><strong>A call that no line fits</strong> makes the test fail, and so does a function that no line names.</li>
+<li><strong><code>calls(mail)</code></strong> gives all calls so far as text, such as <code>[&quot;send(\&quot;Ada\&quot;, \&quot;Hello\&quot;)&quot;]</code>. <strong><code>next_call(mail)</code></strong> gives the next one, and waits for it if a <a href="tests#tasks">task</a> still has to make it.</li>
+<li>What a mock is for can also be a capability of the system, of a library or a generic one: <code>mock store = Store&lt;Int&gt;:</code>. A function with an <code>inout</code> parameter needs a stand-in <a href="tests#your-own">of your own</a>.</li>
+<li>Like everything that <code>with</code> binds, a mock is passed on by itself, and lasts until the end of the block.</li>
+</ul>
 <h3 id="your-own"><a href="#your-own">Your own</a></h3><p><code>with</code> makes a stand-in on the spot, for capabilities of the system and for your own. It can use the variables of the test:</p>
 <pre><code><span class="k">cap</span> Mail:
   <span class="k">fn</span> <span class="f">send</span>(to: Str, text: Str)
@@ -271,10 +350,71 @@ ok    waits two seconds
 1 passed, 0 failed
 </code></pre>
 <ul>
+<li>The functions can also leave out their types: <code>fn send(to, text):</code>. They are then those of the capability.</li>
 <li>What is bound by <code>with</code> is passed on by itself, so <code>remind</code> needs no second argument here.</li>
-<li>A stand-in for a capability of the system can leave functions out: <code>with fs = Fs:</code> with only <code>fn read</code>. If the code calls another one, the test fails and says which.
-For your own capabilities, all functions have to be there.</li>
+<li>A stand-in in a test can leave functions out: <code>with fs = Fs:</code> with only <code>fn read</code>. If the code calls another one, the test fails and says which. Outside of tests, only
+stand-ins for capabilities of the system can do that.</li>
 </ul>
+<h2 id="tasks"><a href="#tasks">Tasks</a></h2><p>The order of tasks is different each time, so a mistake can hide for long. <code>orders 100:</code> runs its block in 100 orders:</p>
+<pre><code><span class="k">import</span> std.test
+
+<span class="c"># The mistake: it looks and takes in two steps.</span>
+<span class="k">fn</span> <span class="f">buy</span>(stock: Mutex&lt;Int&gt;, sold: Mutex&lt;Int&gt;, sync: <span class="k">cap</span> Sync):
+  <span class="k">if</span> sync.<span class="f">lock</span>(stock, n =&gt; n) &gt; <span class="s">0</span>:
+    sync.<span class="f">lock</span>(stock, <span class="k">fn</span>(n: <span class="k">inout</span> Int):
+      n -= <span class="s">1</span>
+    )
+    sync.<span class="f">lock</span>(sold, <span class="k">fn</span>(n: <span class="k">inout</span> Int):
+      n += <span class="s">1</span>
+    )
+
+<span class="k">fn</span> <span class="f">two_buyers</span>(stock: Mutex&lt;Int&gt;, sold: Mutex&lt;Int&gt;, sync: <span class="k">cap</span> Sync):
+  <span class="k">with</span> scope = Scope.<span class="f">default</span>()
+  <span class="k">for</span> _ <span class="k">in</span> <span class="s">0</span>..<span class="s">2</span>:
+    scope.spawn <span class="f">buy</span>(stock, sold)
+
+<span class="k">test</span> <span class="s">&quot;the last one is sold once&quot;</span> (sync: <span class="k">cap</span> Sync):
+  <span class="k">orders</span> <span class="s">100</span>:
+    <span class="k">let</span> stock = Mutex.<span class="f">new</span>(<span class="s">1</span>)
+    <span class="k">let</span> sold = Mutex.<span class="f">new</span>(<span class="s">0</span>)
+    <span class="f">two_buyers</span>(stock, sold)
+    assert sync.<span class="f">lock</span>(sold, n =&gt; n) == <span class="s">1</span>
+</code></pre>
+<pre><code>FAIL  the last one is sold once  (after 1 input, shrunk to:)
+      try.water:23:5: assertion failed: 2 == 1
+      in order 0 of `orders 100`. `orders 0..1` runs only this one
+        task 1: try.water:16:5
+        task 2: try.water:16:5
+        ran: test 1 2 1 2 1 test
+0 passed, 1 failed
+</code></pre>
+<p>The report shows where each task was started, and which of them ran one after the other. Here task 2 looked at the stock before task 1 had taken the last one.</p>
+<ul>
+<li><strong>One task runs at a time.</strong> After each wait and before each use of a lock, any task that is ready goes on. The tested code needs no change: <code>Scope.default()</code> inside the block
+belongs to the same order.</li>
+<li><strong>The orders are the same in each run.</strong> <code>orders 7..8:</code> runs only order 7, for a closer look.</li>
+<li><strong>It tries orders, not all of them.</strong> A mistake that needs a rare order can stay hidden.</li>
+<li><strong>If all tasks wait and nothing can wake them</strong>, the test fails and says so. Without <code>orders</code>, it would never end.</li>
+<li><strong>The block runs from the start for each order</strong>, so make the values in it. It can read variables from outside, but not change them.</li>
+</ul>
+<h3 id="time"><a href="#time">Time</a></h3><p>In <code>orders</code>, the tasks share the time of a <code>FakeClock</code>: <code>sleep</code> waits, and when no task can go on, the clock moves to the end of the shortest sleep. So the time says what ran side by side:</p>
+<pre><code><span class="k">import</span> std.test
+
+<span class="k">fn</span> <span class="f">load_all</span>(urls: [Str], clock: <span class="k">cap</span> Clock):
+  <span class="k">with</span> scope = Scope.<span class="f">default</span>(at_once: <span class="s">2</span>)
+  <span class="k">for</span> _ <span class="k">in</span> urls:
+    scope.spawn clock.<span class="f">sleep</span>(<span class="s">1</span>.s)
+
+<span class="k">test</span> <span class="s">&quot;at most two at once&quot;</span>:
+  <span class="k">orders</span> <span class="s">100</span>:
+    <span class="k">let</span> clock = test.FakeClock.<span class="f">new</span>(<span class="s">0</span>)
+    <span class="f">load_all</span>([<span class="s">&quot;a&quot;</span>, <span class="s">&quot;b&quot;</span>, <span class="s">&quot;c&quot;</span>, <span class="s">&quot;d&quot;</span>, <span class="s">&quot;e&quot;</span>, <span class="s">&quot;f&quot;</span>], clock)
+    assert clock.<span class="f">now</span>() == <span class="s">3</span>.s
+</code></pre>
+<pre><code>ok    at most two at once
+1 passed, 0 failed
+</code></pre>
+<p>Outside of <code>orders</code>, <code>sleep</code> moves the clock at once, and two tasks that sleep a second each take two.</p>
 <h2 id="live-tests"><a href="#live-tests">Live tests</a></h2><p>A test that takes a capability gets the real one. This is about all of them but <a href="concurrency#shared-values"><code>cap Sync</code></a>, which reaches nothing outside: a test that needs only a <code>Sync</code> is an ordinary one,
 and can have random values, too.</p>
 <pre><code><span class="k">test</span> <span class="s">&quot;the folder has notes&quot;</span> (fs: <span class="k">cap</span> Fs.<span class="f">limit</span>(read: <span class="s">&quot;notes/**&quot;</span>)):
@@ -287,5 +427,5 @@ and can have random values, too.</p>
 <a href="permissions#tests">Limits and permissions</a>.</p>
 </main>
 <nav><p>before: <a href="concurrency">Concurrency</a> · next: <a href="c">C libraries</a></p></nav>
-<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

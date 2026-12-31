@@ -23,7 +23,8 @@ the current compiler, which then builds itself, so the result does not depend on
 <p>The first compiler was written in Rust, and is only in the history now (tag <code>rust-compiler</code>).</p>
 <p>Building programs needs a C compiler, <code>clang</code> on the PATH for LLVM, and <code>qbe</code> for QBE.</p>
 <h3 id="releases"><a href="#releases">Releases</a></h3><ul>
-<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.5.0/CHANGELOG.md">CHANGELOG.md</a> says how. A new patch version only fixes things.</li>
+<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.6.0/CHANGELOG.md">CHANGELOG.md</a> says how. <code>water migrate</code> then has a step for it: a module such as
+<code>compiler/from_0_4.water</code> and cases in <code>tests/migrate/</code>. The start of <code>compiler/migrate.water</code> says how to add one, and a test fails without it. A new patch version only fixes things.</li>
 <li>The version is in <code>compiler/main.water</code>. A tag with the same version, such as <code>v0.1.0</code>, starts <code>.github/workflows/release.yml</code>. It builds and tests on
 every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. <code>editors/vscode/package.json</code> has the same version.</li>
 <li>After a release, its version and the checksums of its archives go to the top of <code>bootstrap.sh</code>. <strong>Until then, <code>compiler/</code> can only use what is new in the language if
@@ -49,6 +50,10 @@ every platform, and publishes the archives and the VS Code extension with their 
 <td>compile and run</td>
 </tr>
 <tr>
+<td><code>water i [--allow CAPABILITY] [file.water] [args...]</code></td>
+<td>without a file, start <a href="tools#a-session">a session</a>. With one, run it without making a program</td>
+</tr>
+<tr>
 <td><code>water run --profile file.water [args...]</code></td>
 <td>run, and then say where the time went. <code>water build --profile</code> makes a program that takes notes itself, see below</td>
 </tr>
@@ -63,6 +68,10 @@ every platform, and publishes the archives and the VS Code extension with their 
 <tr>
 <td><code>water fmt [--check] file.water...</code></td>
 <td>format files, or name those that are not formatted</td>
+</tr>
+<tr>
+<td><code>water migrate 0.4 [--write] [file.water...]</code></td>
+<td>show what this version changes in code of an older one, or change it, see <a href="tools#code-of-an-older-version">below</a></td>
 </tr>
 <tr>
 <td><code>water lint file.water...</code></td>
@@ -89,6 +98,92 @@ every platform, and publishes the archives and the VS Code extension with their 
 <td>print where the script is with which LLDB shows Water values</td>
 </tr>
 </tbody></table>
+<h3 id="code-of-an-older-version"><a href="#code-of-an-older-version">Code of an older version</a></h3><p><code>water migrate 0.4</code> shows what this version changes in the code of a project that was written for 0.4, and changes nothing. With <code>--write</code> it writes the files.
+It takes all files of the project around the current folder with those in <code>libs/</code>, or those that you name. For code of 0.5, <code>water migrate 0.5</code> changes nothing and lists the places that do something else now.</p>
+<pre><code>$ water migrate 0.4
+src/main.water
+   7 -   with fake: Fs:
+     +   with fake = Fs:
+  12 -   arena a:
+  13 -     load(name, in: a).len()
+     +   with a = Arena.new()
+     +   load(name, in: a).len()
+
+Look at these places yourself:
+  src/main.water:21: `[next(io)]` runs before `ask(io)` now, and ran after it
+
+1 file would change; `--write` changes them
+</code></pre>
+<table>
+<thead>
+<tr>
+<th>In 0.4</th>
+<th>Becomes</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>with fake: Fs:</code> with functions</td>
+<td><code>with fake = Fs:</code></td>
+</tr>
+<tr>
+<td><code>arena a:</code> at the end of a block</td>
+<td><code>with a = Arena.new()</code>, and its lines move to the left</td>
+</tr>
+<tr>
+<td><code>arena a:</code> with something after it</td>
+<td>the same inside of <code>if true:</code>, so that the arena ends where it did</td>
+</tr>
+<tr>
+<td><code>const X = comptime(f())</code></td>
+<td><code>const X = f()</code></td>
+</tr>
+<tr>
+<td><code>comptime(f())</code> in a function</td>
+<td>a new <code>const F = f()</code> above the function. With type parameters, <code>f()</code> stays where it is and runs each time</td>
+</tr>
+<tr>
+<td><code>io.join</code>, <code>io.name</code>, <code>io.parent</code>, <code>io.extension</code> of <code>std.io</code></td>
+<td><code>path.join</code>, <code>path.name</code>, <code>path.parent</code>, <code>path.ext</code>, with the import</td>
+</tr>
+<tr>
+<td>the names <code>catch</code>, and <code>enum</code> of a macro</td>
+<td><code>catch_</code> and <code>enum_</code></td>
+</tr>
+</tbody></table>
+<ul>
+<li><strong>What it only names:</strong> code whose order changed, if both parts do something that the other one or somebody outside can see; <code>parent</code> and <code>join</code> with parts that can be empty;
+<code>http.serve</code>; a <code>cli.UsageErr</code> as text; tasks in a program with C code; and <code>comptime:</code> blocks whose value has no type in the source.</li>
+<li><strong>What it does not see:</strong> a <code>cli.UsageErr</code> that becomes text without a type next to it, and code in texts, such as for <code>eval</code>.</li>
+<li><strong>Errors:</strong> It checks the new code, and prints the errors that are left, such as a <code>match</code> that does not cover a new member of <code>NetError</code>. The exit code is then 1.</li>
+<li>Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.</li>
+<li>It changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, <code>with a: B:</code> changes, too. So look at the changes before <code>--write</code>.</li>
+</ul>
+<h3 id="a-session"><a href="#a-session">A session</a></h3><p><code>water i</code> waits for code and runs each input at once. The value of the last line is shown with its type:</p>
+<pre><code>$ water i
+&gt; let prices = [3, 14, 15]
+&gt; fn double(n: Int) -&gt; Int:
+.   n * 2
+.
+&gt; prices.map(double)
+[6, 28, 30]  # [Int]
+</code></pre>
+<ul>
+<li>Definitions, imports and variables stay. A definition with the same name takes the place of the old one, also for functions that use it. If a type changes, the variables that have it are gone, and
+the session says so.</li>
+<li>A block ends with an empty line. The arrows bring back earlier lines, Ctrl+C stops what runs, and Ctrl+D ends the session. <code>:help</code> lists the rest.</li>
+<li>An error, a panic or a crash ends only its input. The variables are as they were before it. What it did outside, such as writing a file, stays.</li>
+<li>The code gets <a href="permissions#water-i-only-what-you-allow">only what you allow</a>, such as <code>water i --allow Fs</code>.</li>
+<li>From a file or a pipe (<code>water i &lt; inputs.txt</code>), an unindented line ends a block too, and the exit code is 1 if an input failed.</li>
+</ul>
+<p>What a session does not do:</p>
+<ul>
+<li>Functions do not see its variables. Give them as arguments.</li>
+<li><code>with</code> and tasks end with the input. A line with <code>with</code> waits for more lines, up to an empty one.</li>
+<li>A capability, or a value that has one in it, is not kept in a variable.</li>
+<li>There is no <code>Ffi.Sandbox</code>, and no tests. <code>#import</code> and <code>eval</code> need a C compiler.</li>
+</ul>
+<p>With a file, <code>water i main.water</code> compiles into memory and runs that. It saves the time for making a program: with small programs that is about half of what <code>water run</code> takes, and with large ones almost nothing. The machine
+code is the same. A program that starts itself again through <code>env.program()</code> finds <code>water-cranelift</code> there.</p>
 <h3 id="where-the-time-goes"><a href="#where-the-time-goes">Where the time goes</a></h3><p><code>water run --profile</code> runs a program at almost full speed and then lists its functions and lines, the most expensive first:</p>
 <pre><code>$ water run --profile hot.water
 303 ms of work in 305 ms
@@ -141,9 +236,13 @@ commands. Cranelift is the default except for <code>build --release</code>, beca
 that it runs on, so such a program may not run on an older one. With <code>--release</code> it runs on every processor of its kind. LLVM makes the fastest programs
 and is the default for <code>build --release</code>. It optimizes the C runtime together with the program. A program of more than about 6,000 lines of LLVM&#39;s
 IR is split into up to 16 parts, which are compiled at the same time and stay in <code>~/.cache/water</code> for a week. So after a small change only the parts with it are
-compiled again. A function that only one other calls is in the same part, at least if a loop calls it, and each part has copies of the short functions that it uses
-from others, so the program is as fast as one that was compiled whole. If there is no <code>clang</code>,
-<code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.5.0/docs/ir.md">ir.md</a>, and the
+compiled again. The parts are linked with ThinLTO of LLVM, which puts functions of other parts in place, so the program is as fast as one that was compiled whole.
+Clang and the linker have to do that together. Apple&#39;s tools can. On Linux it takes <code>lld</code>, or GNU ld or gold with the plugin of LLVM, which comes with clang on Ubuntu.
+The compiler finds out by itself what works, and tries again when one of the tools changes. Where it does not work, each part gets copies of the short functions
+that it uses from others. The program does the same, but some large ones are slower, and a line on standard error says why and what helps:</p>
+<pre><code>info: this build does not use ThinLTO, which makes some large programs faster: neither `lld` nor GNU ld with the plugin of LLVM can link what this clang writes. `sudo apt install lld-21` installs a linker that can.
+</code></pre>
+<p>If there is no <code>clang</code>, <code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.6.0/docs/ir.md">ir.md</a>, and the
 test suite, which needs all of them, runs every program with each.</p>
 <p><code>--macro-timeout=SECONDS</code>, before the file name, changes how long one macro call or one constant may take. The
 default is 10 seconds.</p>
@@ -154,14 +253,17 @@ needs the SQLite headers, <code>libsqlite3-dev</code> on Ubuntu).</p>
 <li>Errors and warnings while you type, with repairs for some of them</li>
 <li>Go to definition, also into the standard library; references and rename</li>
 <li>The type of every variable that does not say it, and the capabilities that a call gets by itself: <code>total(items, log)</code></li>
-<li>Hover, completion, the parameters of a call, the outline</li>
+<li>Hover, completion, the parameters of a call, the outline. All but the outline also work for the names of C headers</li>
+<li>Above a function that a proof of <code>std.proof</code> names, a way to that proof, and whether it held for exactly this code</li>
 <li>What a macro stands for: &quot;Water: Expand Macro&quot; shows the code of the call at the cursor beside it, and hovering over the call shows the start</li>
-<li><code>water fmt</code> as the formatter</li>
+<li>&quot;Water: Switch Handrails Off&quot; for code that uses capabilities <a href="permissions#--no-handrails-without-declaring-anything">without declaring them</a>. It counts for this folder on this computer, for errors, completion, Run, Debug and
+Profile. The status bar shows it, and a click there switches them back on</li>
+<li><code>water fmt</code> as the formatter, with the settings of <code>fmt:</code> in <code>project.water</code>, and new lines indented to match</li>
 <li>Debugging: breakpoints with conditions in Water, steps, values, expressions, and the capabilities of a function</li>
 <li>Syntax highlighting</li>
 </ul>
 <h3 id="install"><a href="#install">Install</a></h3><ol>
-<li><a href="start">Install Water</a>, 0.5.0 or newer.</li>
+<li><a href="start">Install Water</a>, 0.6.0 or newer.</li>
 <li>Download <a href="https://github.com/gloomweaver/water/releases/latest/download/water.vsix">water.vsix</a> from the latest release.</li>
 <li><code>code --install-extension water.vsix</code>, or &quot;Extensions: Install from VSIX...&quot; in the command palette (⇧⌘P or Ctrl+Shift+P).</li>
 </ol>
@@ -197,7 +299,7 @@ what it reads. If a condition cannot be decided, because of a mistake in it or a
 <li>&quot;Capabilities&quot; in the Variables view lists what a function may do: where each capability comes from, and its limits.</li>
 <li>In the debug console, a line that starts with a backtick is a command for LLDB.</li>
 </ul>
-<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.5.0/SECURITY.md">SECURITY.md</a>). So in a folder that you do
+<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.6.0/SECURITY.md">SECURITY.md</a>). So in a folder that you do
 not trust, the extension starts it with <code>--no-macros</code>. Then it starts no other program: macros that compute do not run, and the C compiler reads no
 headers. Files that need neither show all errors, and formatting and definitions work. The others show errors in the syntax, and a note says what did not
 run. There is no &quot;Run&quot;, &quot;Debug&quot; and &quot;Profile&quot;, and the folder&#39;s settings cannot say which compiler or debugger to use. Compilers up to 0.3.0 do not know
@@ -207,5 +309,5 @@ use <code>water lsp --no-macros</code>. The request <code>water/expandMacro</cod
 <code>{ textDocument, position }</code> and answers <code>{ name, expansion }</code>, or <code>null</code> where no macro is called.</p>
 </main>
 <nav><p>before: <a href="library">The library</a> · next: <a href="status">What works, and what does not</a></p></nav>
-<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

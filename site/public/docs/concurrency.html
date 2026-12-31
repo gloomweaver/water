@@ -14,7 +14,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </style></head><body>
 <nav><a href="/">Water</a> / <a href="./">docs</a></nav>
 <h1>Concurrency</h1>
-<nav aria-label="On this page"><ul><li><a href="#scopes-and-tasks">Scopes and Tasks</a></li><li><a href="#capabilities-in-tasks">Capabilities in Tasks</a></li><li><a href="#cleanups">Cleanups</a></li><li><a href="#channels">Channels</a></li><li><a href="#shared-values">Shared Values</a></li><li><a href="#snapshots">Snapshots</a></li><li><a href="#waiting-and-cancellation">Waiting and Cancellation</a></li><li><a href="#when-the-system-stops-the-program">When the System Stops the Program</a></li><li><a href="#crashes-and-catch">Crashes and <code>catch</code></a></li><li><a href="#backends">Backends</a></li></ul></nav>
+<nav aria-label="On this page"><ul><li><a href="#scopes-and-tasks">Scopes and Tasks</a></li><li><a href="#results-of-tasks">Results of Tasks</a></li><li><a href="#capabilities-in-tasks">Capabilities in Tasks</a></li><li><a href="#cleanups">Cleanups</a></li><li><a href="#channels">Channels</a></li><li><a href="#shared-values">Shared Values</a></li><li><a href="#snapshots">Snapshots</a></li><li><a href="#waiting-and-cancellation">Waiting and Cancellation</a></li><li><a href="#when-the-system-stops-the-program">When the System Stops the Program</a></li><li><a href="#crashes-and-catch">Crashes and <code>catch</code></a></li><li><a href="#backends">Backends</a></li></ul></nav>
 <main>
 <p>Starting concurrent work is an effect like any other, so it is a capability. There is no <code>async</code>, no <code>await</code> and no keyword for tasks.</p>
 <h2 id="scopes-and-tasks"><a href="#scopes-and-tasks">Scopes and Tasks</a></h2><pre><code><span class="k">cap</span> Scope:
@@ -24,16 +24,14 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <pre><code><span class="k">fn</span> <span class="f">fetch_all</span>(urls: [Str], out: Chan&lt;Str&gt;):
   <span class="k">with</span> scope = Scope.<span class="f">default</span>()
   <span class="k">for</span> url <span class="k">in</span> urls:
-    scope.<span class="f">spawn</span>(<span class="k">fn</span>():
-      out.<span class="f">send</span>(<span class="f">render</span>(url))
-    )
+    scope.spawn out.<span class="f">send</span>(<span class="f">render</span>(url))
 </code></pre>
 <ul>
 <li><strong>Lifetime:</strong> Leaving the block around the <code>with</code> waits until every task of the scope has finished, whether the block ends normally, through <code>return</code>, <code>break</code> or <code>continue</code>, or through <code>?</code>. A task never outlives its scope.</li>
 <li><strong>Signatures:</strong> A function that starts tasks in its caller&#39;s scope takes <code>scope: cap Scope</code>, which can be auto-threaded. A function that binds <code>Scope.default()</code> itself needs no parameter, because all of its tasks end before it returns.</li>
 <li><strong>Captures:</strong> A task is an ordinary function value. It gets its own copy of every variable it uses, <code>var</code> or not, so tasks never share a variable. Channels and locks are the way to share something (below).</li>
-<li><strong>Capabilities:</strong> The function literal written directly in <code>scope.spawn(...)</code> may use capabilities from outside, by name or through auto-threading. No other function value may (<a href="capabilities">Capabilities</a>), except the one in <code>scope.on_exit(...)</code>. The rules are below.</li>
-<li><strong>Results:</strong> <code>spawn</code> returns <code>()</code>. Results travel through channels.</li>
+<li><strong>Capabilities:</strong> The function written directly behind <code>scope.spawn</code>, with or without parentheses, may use capabilities from outside, by name or through auto-threading. No other function value may (<a href="capabilities">Capabilities</a>), except the one in <code>scope.on_exit(...)</code>. The rules are below.</li>
+<li><strong>Results:</strong> <code>spawn</code> gives a <code>Task</code> with the result, see <a href="concurrency#results-of-tasks">below</a>. What a task finds on its way travels through channels.</li>
 <li><strong>Threads:</strong> Tasks are light, so a program can have many thousands. They share a few threads of the system, as many as there are cores. A task that waits for a channel, a connection or the clock makes room for others, and may go on in another thread. One that computes for long, or waits for a file or for C code, does not hold up the rest: another thread takes over.</li>
 <li><strong>Stack:</strong> A task has 1 MiB for its calls. One that goes deeper stops the program. The 1 MiB is only an address range: the system gives memory to a stack when the task first uses it, in pages of 4 KiB on most Linux systems and 16 KiB on macOS. A task that waits therefore takes at least one page, and keeps every page that its deepest call has touched until it ends. The stack of a task that ended is used again by the next one. Up to 256 unused stacks stay ready, and the memory of the others goes back to the system within a few seconds. None of these numbers can be set.</li>
 <li><strong><code>Scope.threads()</code>:</strong> gives every task a thread of its own, with the stack that the system gives to threads. It stands in the same place as <code>Scope.default()</code>, and is for C libraries that insist on one thread, and for calls that go very deep.</li>
@@ -41,12 +39,26 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li><strong>Scopes in tasks:</strong> <code>Scope.default()</code> inside a task uses the scheduler of that task.</li>
 <li><strong>Other handlers:</strong> <code>Scope</code> can be handled like any capability. A handler whose <code>spawn</code> calls <code>task()</code> runs the tasks one after the other, which makes tests repeatable.</li>
 </ul>
+<h2 id="results-of-tasks"><a href="#results-of-tasks">Results of Tasks</a></h2><pre><code><span class="k">fn</span> <span class="f">prices</span>(net: <span class="k">cap</span> Net) -&gt; Int | http.HttpErr:
+  <span class="k">with</span> scope = Scope.<span class="f">default</span>(at_once: <span class="s">2</span>)
+  <span class="k">let</span> hotel = scope.spawn <span class="f">price</span>(<span class="s">&quot;hotel&quot;</span>)
+  <span class="k">let</span> flight = scope.spawn <span class="f">price</span>(<span class="s">&quot;flight&quot;</span>)
+  <span class="k">let</span> car = scope.spawn <span class="f">price</span>(<span class="s">&quot;car&quot;</span>)
+  hotel.<span class="f">join</span>()? + flight.<span class="f">join</span>()? + car.<span class="f">join</span>()?
+</code></pre>
+<ul>
+<li><strong><code>Task&lt;T&gt;</code>:</strong> what <code>scope.spawn</code> gives if something uses its value. <code>T</code> is the type that the function gives, with its errors. Without a use, as in <code>scope.spawn work()</code> on a line of its own, there is no <code>Task</code> and nothing is kept.</li>
+<li><strong><code>join()</code></strong> waits until the task has its result, and moves it out. So it can be called once, and a second call is an error (<code>E106</code>, <code>E107</code>). Tasks can be put into a list, passed on and returned.</li>
+<li><strong>Errors:</strong> An error of a task is part of its result, and nothing happens by itself. <code>a.join()?</code> leaves the block, and the end of the scope waits for the other tasks, which run to their end. <code>scope.cancel()</code> in front of the <code>return</code> ends them early. A task whose result can be an error has to be used, as any such value (<code>E139</code>); <code>let _ = scope.spawn work()</code> ignores it.</li>
+<li><strong>No result:</strong> A task that crashed inside a <code>catch</code>, or that <code>scope.cancel()</code> ended, has none. <code>join</code> crashes then, and says so.</li>
+<li><strong><code>at_once: n</code>:</strong> At most <code>n</code> tasks of the scope run at the same time. <code>Scope.default(at_once: n)</code> and <code>Scope.threads(at_once: n)</code> take it, and any <code>Int</code> from 1 works. <code>spawn</code> never waits: tasks above the limit start in the order of their <code>spawn</code> when others end. They have no stack until then.</li>
+<li><strong>Waiting for each other:</strong> A task that waits in <code>join</code> for a task of the same scope lends its place to another one, so tasks can start tasks and join them with any limit. Every other wait keeps the place, such as one for a channel, or for a task of a scope inside. With a limit, a task must not wait in this way for one that has not started.</li>
+<li><strong>Other handlers:</strong> A <code>Task</code> gets its result however the handler runs the function. If a handler does not run it at all, <code>join</code> crashes.</li>
+</ul>
 <h2 id="capabilities-in-tasks"><a href="#capabilities-in-tasks">Capabilities in Tasks</a></h2><pre><code><span class="k">fn</span> <span class="f">serve</span>(jobs: [Job], io: <span class="k">cap</span> Stdio):
   <span class="k">with</span> scope = Scope.<span class="f">default</span>()
   <span class="k">for</span> job <span class="k">in</span> jobs:
-    scope.<span class="f">spawn</span>(<span class="k">fn</span>():
-      io.<span class="f">print</span>(<span class="f">run</span>(job))
-    )
+    scope.spawn io.<span class="f">print</span>(<span class="f">run</span>(job))
 </code></pre>
 <p>Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, <code>with name = value</code> and other handlers:</p>
 <ul>
@@ -249,13 +261,11 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <span class="k">fn</span> <span class="f">quick_page</span>(url: Str, limit: Int, net: <span class="k">cap</span> Net, clock: <span class="k">cap</span> Clock) -&gt; Str?:
   <span class="k">let</span> found = Chan.<span class="f">new</span>&lt;Str?&gt;(<span class="s">2</span>)
   <span class="k">with</span> scope = Scope.<span class="f">default</span>()
-  scope.<span class="f">spawn</span>(<span class="k">fn</span>():
+  scope.spawn:
     <span class="k">let</span> _ = found.<span class="f">send</span>(<span class="f">page</span>(url))
-  )
-  scope.<span class="f">spawn</span>(<span class="k">fn</span>():
+  scope.spawn:
     clock.<span class="f">sleep</span>(limit)
     <span class="k">let</span> _ = found.<span class="f">send</span>(None)
-  )
   <span class="k">let</span> first = found.<span class="f">recv</span>() ?? None
   scope.<span class="f">cancel</span>()  <span class="c"># the slower one is not needed any more</span>
   first
@@ -321,5 +331,5 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </ul>
 </main>
 <nav><p>before: <a href="macros">Macros</a> · next: <a href="tests">Tests</a></p></nav>
-<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
 </body></html>
