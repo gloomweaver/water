@@ -135,7 +135,6 @@ struct Ask:
   what: Str
   shown: [Var]
   loops: Bool  # whether a loop came before it
-  rule: Bool = false  # whether it is in an `invariant`, which a test checks where it stands, also behind other lines of the loop
   every: Bool = false  # whether it is about each number of an `all` or `any`, which stop at the first answer when they run
   inside: Bool = false  # whether it is in a function that the proof calls
   possible: Bool = false  # asks whether any input is left, not whether something is always true
@@ -348,7 +347,6 @@ struct Prover:
   loops: Bool = false
   stepped: Int = 0  # how many loops ran with any number of steps
   inner: Ast? = None  # an `assume` in a function that the proof calls
-  ruling: Bool = false  # in an `invariant`
   assuming: Bool = false  # while what would be a question is taken as given
   bounds: [Bound] = []  # of the quantifiers around the current code
   now: State = State()
@@ -417,7 +415,7 @@ struct Prover:
     let s = self.everywhere(cond)
     return if s == "true"
     let i = self.asks.len()
-    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, rule: self.ruling, every: not self.bounds.is_empty(), inside: self.depth > 0))
+    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, every: not self.bounds.is_empty(), inside: self.depth > 0))
     self.out.push!("(push)(echo \"#{i}\")(assert (not {s}))(check-sat)")
     self.out.push!("{self.values()}(assert {self.all_small()})(check-sat){self.values()}(pop)")
     self.out.push!("(assert {s})")
@@ -1761,6 +1759,8 @@ struct Prover:
     for g in body:
       let gs = parts(g)
       if is_rule(gs, "invariant"):
+        if not code.is_empty():
+          Ast.error(gs[0], "an `invariant` stands before the other lines of its loop")
         rules.append!(conditions(gs[1]))
       else:
         code.push!(g)
@@ -1869,14 +1869,12 @@ struct Prover:
     self.out_of!(k, n)
   fn rules(self: inout Self, rules: [Ast], where: Str):
     let before = replace(&self.assuming, false)
-    let ruling = replace(&self.ruling, true)
     for r in rules:
       let c = self.condition!(parts(r))
       let ns = parts(r)
       let text = written(if ns.len() == 1 and ns[0].kind() == "parens" then parts(ns[0].groups()[0]) else ns)
       self.must!(r, c, "{if text.len() > 80 or text.contains("?") then "this `invariant`" else "the invariant `{text}`"} is not always true {where}")
     self.assuming = before
-    self.ruling = ruling
 
 # ------------------------------------------------------------- helpers
 
@@ -2169,7 +2167,7 @@ fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
       all += exact(x.v.t, 2, values, &k)
     if all.contains("?"):
       all = "?"
-    let sure = not (ask.loops or ask.rule or ask.every)
+    let sure = not (ask.loops or ask.every)
     return quote:
       $(ask.node)
       $what

@@ -838,7 +838,7 @@ With `a + (b - a) / 2` it holds.
 * **All pairs or only neighbors:** `is_sorted` above compares every pair. The solver often needs that: with `all i in 0..xs.len() - 1: xs[i] <= xs[i + 1]` it would first have to find
   out that this goes on from neighbor to neighbor, and gives up. Code that runs is the other way round: all pairs take long for a long list. That
   counts in an `assert`, and in `assume` and `invariant` only in tests.
-* **Loops:** a proof knows about a loop only what each `invariant` at the top level of its body says. Each has to be true when the loop starts, and still be true
+* **Loops:** a proof knows about a loop only what each `invariant` at the start of its body says. Each has to be true when the loop starts, and still be true
   after a step if it was before. In a `for i in a..b`, that is so with `i = a` first and with the next `i` after each step, so it can say `out.len() == i`. A `for` that
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
 * **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
