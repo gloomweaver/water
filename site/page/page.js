@@ -13,7 +13,7 @@ const live = async (name, args, files) => {
 
 // Code
 const KEY =
-  /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|enum|const|macro|import|arena|inout|quote|is|or|and|not|true|false|break|continue)$/;
+  /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|enum|const|macro|import|inout|quote|is|or|and|not|true|false|break|continue)$/;
 const picture = (s) => /^\s*[.#o]{9,}$/.test(s);
 const paint = (s) =>
   picture(s)
