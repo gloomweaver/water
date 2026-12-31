@@ -652,7 +652,11 @@ void rt_str_set(Str *s, Str *b) {
 void rt_str_leave(Str *s) { if (!s->own) rt_str_copy(s, s); }
 void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   if (!b->n) return;
-  if (!s->own || s->p != s->own) { Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; return; }
+  if (!s->own || s->p != s->own) {
+    // This goes to the heap even if an arena is selected. A text in an arena does not know how much room it has, so each addition would copy it.
+    Arena *a = current; current = 0;
+    Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; current = a; return;
+  }
   int inside = b->p >= s->p && b->p < s->p + s->n; int64_t at = inside ? b->p - s->p : 0, n = b->n;
   // A text that grows gets room for more, so that adding to it again and again stays quick.
   char *p = s->own; size_t need = s->n + n;
