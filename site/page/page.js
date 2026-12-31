@@ -681,14 +681,14 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     [FS, NET, SHELF, SAVE, CHARGE, HINT] = $$(".tag", box),
     // Where each piece belongs, where it waits, what it is, and its line in the code
     PIECE = [
-      { to: [0.24, 158], rest: [0.5, 208], name: "the tube", line: /fs: cap Fs,/ },
-      { to: [0.76, 236], rest: [0.5, 236], name: "the narrow tube", line: /net\.limit/ },
-      { to: [0.24, 62], rest: [0.5, 62], name: "the jug", line: /MemFs/ },
+      { to: [0.24, 158], rest: [0.5, 208], name: "the tube", says: "fs: cap Fs", line: /fs: cap Fs,/ },
+      { to: [0.76, 236], rest: [0.5, 236], name: "the narrow tube", says: "net.limit", line: /net\.limit/ },
+      { to: [0.24, 62], rest: [0.5, 62], name: "the jug", says: "MemFs", line: /MemFs/ },
     ],
     is = [false, false, false],
     at = { x: 0, y: 0 },
     // How far the water has come, how full the glasses are, and how much runs over
-    water = { left: 0, right: 1, save: 0, charge: 0.8, flood: 0 };
+    water = { left: 0, right: 1, save: 0, charge: 0.62, flood: 0 };
   let hold = null,
     touched = false,
     seen = 0,
@@ -714,8 +714,8 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     [missing, denied, untested, tested] = ERR.order;
   const SAY = [
     `<pre class="err">${errhtml(missing)}</pre>`,
-    `<p class="say">${stamp("compiles")}<code>main</code> says that it uses files, and <code>save</code> gets them. but <code>charge</code> gets the whole net. ${next(1)}</p>`,
-    `<p class="say">${stamp("too much")}this compiles. but <code>charge</code> needs one server, and can reach all of them.</p>`,
+    `<p class="say">${stamp("compiles")}<code>main</code> says that it uses files, and <code>save</code> gets them. ${next(1)}</p>`,
+    `<p class="say">${stamp("too much")}this compiles, but <code>charge</code> can reach every server there is.</p>`,
     `<p class="say">${stamp("enough")}the bank and nothing else. a try for <code>ads:443</code> gives <code>${esc(denied.match(/NetError\.\w+/)[0])}</code>. ${next(2)}</p>`,
     `<pre class="err">${errhtml(untested)}</pre>`,
     `<p class="say">${stamp("ok")}${esc(tested.split("\n")[0].slice(2).trim())}. the jug is a disk in memory, and <code>save</code> can't tell. ${out}</p>`,
@@ -735,6 +735,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     HINT.style.top = test ? "178px" : "";
     NET.textContent = test ? "no Net" : "Net";
     CHARGE.hidden = test;
+    HINT.innerHTML = `<b>${PIECE[k].says}</b><br>tap or drag`;
     HINT.hidden = there;
     touch();
   };
@@ -771,8 +772,8 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     const fs = k == 1 || fits;
     go("left", fs ? 1 : 0, 2.4, 5, dt);
     go("save", fs && water.left == 1 ? 0.8 : fs ? water.save : 0, 0.55, 1.1, dt);
-    go("charge", k == 0 ? (fits && water.save > 0.7 ? 1 : 0.8) : k == 1 && fits ? 0.62 : 1, 0.4, 0.3, dt);
-    go("flood", water.charge == 1 && k < 2 ? 1 : 0, 0.8, 1.6, dt);
+    go("charge", k != 1 || fits ? 0.62 : 1, 0.4, 0.3, dt);
+    go("flood", water.charge == 1 ? 1 : 0, 0.8, 1.6, dt);
     return [k, at.x, at.y, fits, water.left, water.right, water.save, water.charge, water.flood, near];
   };
   film($("canvas", box), "plumbing", numbers, 1400);
@@ -780,7 +781,8 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     // The first piece stays in for the second round
     if (k == 1) Object.assign(water, { left: 1, save: 0.8 });
     else if (!is[k]) Object.assign(water, { left: 0, save: 0 });
-    if (k == 0) Object.assign(water, { charge: is[0] ? 1 : 0.8, flood: is[0] ? 1 : 0 });
+    // The second round begins with a glass that is nearly empty
+    Object.assign(water, { charge: k == 1 && !is[1] ? 0.06 : 0.62, flood: 0 });
     Object.assign(at, place(is[k] ? PIECE[k].to : PIECE[k].rest));
     hold = null;
     show();
