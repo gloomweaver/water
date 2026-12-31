@@ -6,7 +6,7 @@ import reader
 struct Prefs:
   indent: Int = 2
   blank_lines: Int = 1  # how many in a row stay
-  arrows: Bool = false  # whether the `->` of a `match` stand below each other
+  arrows: Bool = false  # whether the `->` in a `match` and in blocks of macros stand below each other
   comments: Bool = false  # the same for comments behind code
   # Which form code gets that has two, see forms.water. The short one is usual.
   full_handlers: Bool = false
@@ -41,6 +41,8 @@ struct Frame:
   indent: Int = 0
   thens: Int = 0  # how many wait for their `else`
   arms: Bool = false  # of a group: whether it is a `match`, and of a block: whether its arrows are lined up because the project wants it
+  code: Bool = false  # of such a block of a macro: it can have ordinary code, too
+  fun: Bool = false  # of a group: whether it has a `fn`, so that a `->` behind it belongs to a type
   col: Int = 0  # of a block in the source
   begun: Bool = false  # whether a group has a token already
   other: Bool = false  # of a group: whether it is an `else` in a hole, which stands below its `if`
@@ -65,6 +67,7 @@ struct Rule:
   raw: Bool = false
   align: Str = ""
   with_: Str = ""
+  plain: Bool = false  # for a macro that says nothing: its blocks look as the project wants
   home: Int = -1  # the module of the macro, as a place in `driver.Style.homes`, or -1 for the file itself
 type Rules = Map<Str, Rule>
 
@@ -96,11 +99,9 @@ fn rules(gs: [reader.Node], home: Int, into: inout Rules):
       continue
     if ks.len() > 1 and ks[0].text == "macro":
       found.home = home
-      if found.raw or found.align != "" or found.with_ != "":
-        into.set!(ks[1].text, found)
-      else if into.has(ks[1].text):
-        # It hides one from another module.
-        let _ = into.remove!(ks[1].text)
+      found.plain = not found.raw and found.align == "" and found.with_ == ""
+      # It hides one from another module.
+      into.set!(ks[1].text, found)
     found = Rule()
 # The rule for each block of a macro, by the position of its `:` or `!:`
 fn blocks(n: reader.Node, all: Rules, into: inout Rules):
@@ -108,12 +109,13 @@ fn blocks(n: reader.Node, all: Rules, into: inout Rules):
   if calls and (n.kids[n.kids.len() - 1].kind == reader.BLOCK or n.kids[n.kids.len() - 1].kind == reader.TEXT):
     let last = n.kids.len() - 1
     let head = n.kids[0]
-    var name = head.text
-    if head.kind != reader.ID or not all.has(name):
+    var r = if head.kind == reader.ID then all.get(head.text) else None
+    if r is None or r.plain:
       # As a value, the macro stands right before its arguments and its block.
       let at = last - if n.kids[last - 1].kind == reader.PARENS then 2 else 1
-      name = if at > 0 and n.kids[at].kind == reader.ID and not n.kids[at - 1].is_op(".") then n.kids[at].text else ""
-    let r = all.get(name)
+      let inner = if at > 0 and n.kids[at].kind == reader.ID and not n.kids[at - 1].is_op(".") then all.get(n.kids[at].text) else None
+      if r is None or inner is Rule and not inner.plain:
+        r = inner
     if r is Rule:
       into.set!(place(n.kids[last].pos.line, n.kids[last].pos.col), r)
   for k in n.kids:
@@ -264,9 +266,9 @@ struct Out:
       b: reader.BlockStart:
         let f = self.around(1)
         let rule = replace(&self.rule, Rule())
-        let arms = rule.align == "" and f.arms and self.prefs.arrows
+        let arms = rule.align == "" and (f.arms or rule.plain) and self.prefs.arrows
         let align = if arms then "->" else rule.align
-        self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + self.prefs.indent else 0, align: align, arms: arms))
+        self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + self.prefs.indent else 0, align: align, arms: arms, code: arms and not f.arms))
         if rule.raw or rule.with_ != "":
           self.skips = 1
           self.colon = self.line
@@ -406,6 +408,7 @@ struct Out:
   fn note(self: inout Self, t: Str):
     let n = self.stack.len()
     return if n < 2 or self.stack[n - 2].align != t or self.stack[n - 1].kind != GROUP
+    return if self.stack[n - 2].code and self.stack[n - 1].fun
     let at = self.text.len() - t.len()
     let start = line_start(self.text, at)
     # Spaces before the first token of a line would change its indentation.
@@ -471,6 +474,8 @@ struct Out:
     # The `else` of a `let` has no `then` before it, and is written `else(err):`.
     let n = self.stack.len() - 1
     var word = a.kind == reader.ID and not member and takes_operand(t)
+    if a.kind == reader.ID and not member and t == "fn":
+      self.stack[n].fun = true
     if word and t == "match":
       self.stack[n].arms = true
     if word and t == "then":

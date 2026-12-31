@@ -438,7 +438,7 @@ fmt:
 | --- | --- | --- |
 | `indent` | how many spaces a block is indented by, from 2 to 8. A line that continues another one gets twice as many | 2 |
 | `blank_lines` | how many blank lines in a row stay, from 1 to 3. It never adds any | 1 |
-| `align` | what stands below each other in neighbouring lines: `"->"` for the arms of a `match`, `"#"` for comments behind code | nothing |
+| `align` | what stands below each other in neighbouring lines: `"->"` for the arms of a `match` and for the lines in a block of a macro, such as `routes`, `"#"` for comments behind code | nothing |
 | `handlers` | whether the functions of a [handler](syntax.md#lexical-handlers-with) have their types: `"short"` for `fn handle(req):`, `"full"` for `fn handle(req: http.Request) -> http.Response:` | `"short"` |
 | `calls` | how to write a function that [runs later](syntax.md#calls-without-parentheses): `"short"` for `scope.spawn load(url)`, `"full"` for `scope.spawn(() => load(url))` | `"short"` |
 
