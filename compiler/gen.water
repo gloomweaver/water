@@ -813,7 +813,7 @@ fn ends(g: inout Gen, yes: Bool) -> Bool:
   if n == 0 then false else replace(g.fs[g.top].uses[n - 1].tail!, yes)
 fn declares(s: Stmt) -> Bool:
   match s.kind:
-    ast.Let | ast.With | ast.WithValue -> true
+    ast.Let | ast.With | ast.WithValue | ast.Open -> true
     _ -> false
 
 fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
@@ -899,6 +899,7 @@ fn missed(g: inout Gen, s: Stmt):
     l: ast.Let -> l.name
     w: ast.With -> w.name
     w: ast.WithValue -> w.name
+    w: ast.Open -> w.names[0]
     _ -> Name(s: "_")
   let blocks = g.fs[g.top].blocks
   if n.s != "_" and g.find_local(n.s, n.mark) < blocks[blocks.len() - 1]:
@@ -1069,11 +1070,31 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       bind_value(g!, x.name, v)
       give_out(g!, x.name)
       unit()
+    x: ast.Open:
+      for n in x.names:
+        opened(g!, p, n)?
+      unit()
     ast.MacroUse -> panic("the parser expands macros")
 
 # Whether something in `b` may keep the value of the variable
 fn is_kept(n: Name, b: [Stmt]) -> Bool:
   walk.of_block(b).any(u => not u.part and not u.change and u.name.s == n.s and u.name.mark == n.mark)
+
+# `with fs`: the same capability under the same name, open for all calls below
+fn opened(g: inout Gen, p: Prog, n: Name) -> () | Error:
+  var l = local_of(g!, n)?
+  if not l.gives:
+    let known = l.found() or p.find(g.fs[g.top].env.module, n.s, n.mark).has_value()
+    return fail(if known then "E100" else "E101", n.pos, "`with {n.s}` opens a capability for the calls below, and " + (if known then "`{n.s}` is none" else "there is no `{n.s}` here"))
+  l.shut = false
+  l.id = 0
+  l.life = 0
+  l.own = false
+  g.notes.type_at!(n.pos, n.mark, l.t)
+  g.fine.set!(notes.key(n.pos), true)
+  g.fs[g.top].locals.push!(l)
+  ()
+
 fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> V | Error:
   let mixes = match l.value.kind:
     ast.If | ast.Match -> true
@@ -4053,6 +4074,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
         else if x.mode != ast.SINK or not g.ts.closes(x.t):
           l.id = 0
         l.gives = g.ts.is_cap(x.t)
+        l.shut = g.fs[g.top].shut
         l.at = x.name.pos
         l.task = task
     bind_as(g!, l, g.fs[g.top].locals.len() + 1)
@@ -4893,6 +4915,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
       if slots[k] < 0:
         # What the language itself needs, such as `eval`, is a use.
         g.asks = f.module != 0
+        g.deep = ps[skip + k].name.s.starts_with("$")
         g.for_call = f.fun
         vs[skip + k] = thread(g!, p, want[skip + k].t, ps[skip + k].name.pos, fun.name.s, pos)?
         for x in replace(g.gave!, []):
@@ -5589,6 +5612,7 @@ fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
 # `to` is where the parameter is declared, if the callee is known.
 fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | Error:
   let asks = replace(g.asks!, false)
+  let deep = replace(g.deep!, false)
   let to_fun = replace(g.for_call!, -1)
   let need = g.ts.caps(t)
   var from: [Name?] = []
@@ -5609,7 +5633,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
         if g.fs[level].locals[i].mark == g.call_mark and not hidden.contains(g.fs[level].locals[i].name):
           let l = g.fs[level].locals[i]
           hidden.push!(l.name)
-          if l.gives and (not l.name.starts_with("$") or p.settled or need.any(n => g.ts.wider(l.t, n))):
+          if l.gives and not (deep and l.shut) and (not l.name.starts_with("$") or p.settled or need.any(n => g.ts.wider(l.t, n))):
             s.push!(Giver(name: Name(s: l.name, mark: l.mark, pos: pos), t: l.t))
         i -= 1
       end = start
@@ -5672,7 +5696,13 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
   if not none.is_empty() and to_fun >= 0 and not sealed:
     let by = g.fs[level].owner
     let fixed = by >= 0 and g.fs[level].fun < 0 and p.funs[by].name.s != "main"
-    g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: none[0], written: g.call_mark != 0, fixed: fixed))
+    var shut = ""
+    for k in level..g.top + 1:
+      for l in g.fs[k].locals:
+        if l.shut and l.mark == g.call_mark and g.ts.covers(l.t, none[0]):
+          shut = l.name
+    g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: none[0], written: g.call_mark != 0, fixed: fixed, shut: shut))
+    return fail("E108", pos, "`{callee}` needs `{g.ts.show(none[0])}` for a function further down, and `{shut}` of `main` is not open; put `with {shut}` in front of the call") if shut != ""
   if not none.is_empty():
     return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
   let taken = still_missing(need, from)
@@ -8038,6 +8068,8 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
       g.owned.push!(emit.Owned(fun: j.f.fun, name: x.name.s, mark: x.name.mark, ids: g.ts.caps(x.t).map(c => g.ts.all[c].id), t: x.t, lib: p.mods[j.f.module].lib, free: can_ask(g, p, j.f)))
   if can_ask(g, p, j.f):
     fx.fun = j.f.fun
+  # What `main` has goes deeper only after a `with`. The inputs of a session have no `main` to write that in.
+  fx.shut = f.name.s == "main" and j.f.own < 0 and j.f.module != 0 and not p.open and not p.session
   g.push_fx!(fx)
   if g.debug.on or g.probe.step > 0:
     let own = if j.f.own >= 0 then g.ts.show(j.f.own) + "." else ""

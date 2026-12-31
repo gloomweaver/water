@@ -558,6 +558,9 @@ struct Index:
             self.refer!(f.name.pos, f.name.s, f.name.mark, self.def_of(part_pos(x.l.p, c.decl, f.name.s)), false)
           self.fun!(x, f, false)
         self.bind!(w.name, Def(name: "", kind: GIVEN, pos: w.name.pos, typed: true))
+      w: ast.Open:
+        for n in w.names:
+          self.expr!(x, Expr(pos: n.pos, kind: n))
       e: Expr -> self.expr!(x, e)
       _ -> ()
   fn target(self: inout Self, x: Look, e: Expr):
@@ -1295,6 +1298,23 @@ fn too_wide(x: Look, file: Int) -> [Warning]:
         let edit = Edit(pos: k.path.pos, len: width(k.path.name), new: text)
         out.push!(Warning(code: "W005", pos: p.name.pos, len: width(o.name), msg: "`main` takes all of `{k.path.name}`, but the program only uses `{text}`", faded: false, fix: [edit]))
   out
+# The line that opens what the call at `at` needs from `main`, in front of the statement of `main` that has the call. None if that is not what
+# is wrong there
+fn opening(x: Look, lines: [Str], at: Pos) -> Edit?:
+  let m = x.g.missed.position(m => m.shut != "" and m.pos == at) else:
+    return None
+  var line = 0
+  for f in x.l.p.funs:
+    if f.name.s == "main" and f.name.pos.file == at.file:
+      for s in f.body:
+        if s.pos.file == at.file and s.pos.line <= at.line:
+          line = max(line, s.pos.line)
+  return None if line == 0
+  let space = " ".repeat(indent(lines[line - 1]))
+  # Comments stay with what they are about.
+  while line > 1 and lines[line - 2].starts_with(space + "#"):
+    line -= 1
+  Edit(pos: Pos(file: at.file, line: line, col: 1), len: 0, new: "{space}with {x.g.missed[m].shut}\n")
 # Where the item around a line begins
 fn first_line(lines: [Str], line: Int) -> Int:
   var n = line

@@ -63,7 +63,7 @@ Comments therefore require a space or punctuation after `#` (`# like this`, `#!`
 `( )`, `[ ]`, and `{ }` hold `Group`s separated by commas. One trailing comma is allowed. An empty `Group`, such as `(a,,b)` or `(,)`, is an error (`R012`).
 
 Newlines and indentation inside these brackets are whitespace, except where a `Block` opens (1.6).
-An unclosed bracket is reported at its opener (`R009`). A mismatched closer is reported at the closer (`R010`). A comma not directly inside brackets is an error (`R011`), except in `all i in a, j in b: c`: from `all` or `any`, a name and `in` up to the next `:`, a comma is an operator atom of the same `Group`, also inside brackets.
+An unclosed bracket is reported at its opener (`R009`). A mismatched closer is reported at the closer (`R010`). A comma not directly inside brackets is an error (`R011`), except in `all i in a, j in b: c`: from `all` or `any`, a name and `in` up to the next `:`, a comma is an operator atom of the same `Group`, also inside brackets; and between the names of `with a, b`, at the start of a `Group`.
 
 **Angle brackets `[choice]`:** `<` opens an `(angles ...)` bracket when both hold:
 
@@ -252,6 +252,7 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | 'for' NAME 'in' expr BLOCK(stmt)
           | 'with' NAME '=' path ['<' {typearg} '>'] BLOCK(fn | barefn)
           | 'with' NAME [':' path ['<' {typearg} '>']] '=' expr
+          | 'with' NAME {',' NAME} [BLOCK(stmt)]
           | macrocall
           | 'assert' expr
           | expr ['else' ['(' NAME ')'] BLOCK(stmt)]
@@ -794,7 +795,7 @@ fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
 * **Missing capability:** If no source fits and no caller has one either, the error names the missing capability and every call on the way to its use.
 * **Hygiene:** Sources follow the rules for names in macros (section 2.8). A handler that a macro's template binds is not a source for the caller's code, and the caller's capabilities are not sources for calls in the template.
 
-If the function has no source, it asks its own callers in the same way, without listing the capability. `main` lists all of them. See [permissions.md](permissions.md#from-the-scope).
+If the function has no source, it asks its own callers in the same way, without listing the capability. `main` lists all of them, and opens them with `with fs`. See [permissions.md](permissions.md#from-the-scope).
 
 #### Lexical Handlers (`with`)
 
@@ -835,6 +836,8 @@ with site = http.App:
 A handler for a generic capability names its type arguments: `with s = Store<Int>:`.
 
 `with NAME = value` binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. With a type, `with NAME: Cap = value`, it becomes that capability. A struct needs the type, because it can implement several: `with mailer: Mailer = FakeMailer.new()`. What `limit` gives does not: `with out = fs.limit(write: "out/**")`. The value may be a parameter, a bundle's member (`with clock = svc.clock`), or `Scope.default()` (section 2.9).
+
+`with fs, net` binds the same capabilities under the same names once more. In `main`, that opens them for functions further down, [which do not get them otherwise](permissions.md#from-the-scope). With a `Block`, `with fs, net:`, it holds for that block, whose last line is its value; `return`, `break` and `?` work as in every block. The forms with `=` have no such block, because the one of `with log = Log:` holds functions.
 
 #### Guarantees Provided
 

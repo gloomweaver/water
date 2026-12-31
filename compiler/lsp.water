@@ -1792,6 +1792,8 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
       let w = block.words[i]
       seen.set!(reader.unescape(w.text), true)
       out.push!(entry(reader.unescape(w.text), 14, "", word_text(v, block, w), " {i / 10}{i % 10}"))
+  # `with a, b` can only open capabilities.
+  let opens = before.trim().starts_with("with") and not before.contains("=") and not before.contains(":")
   var scope = v.i.scope
   if not v.i.found:
     # The line could not be read. What stands above in the same item is a good guess.
@@ -1805,10 +1807,11 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     continue if seen.has(d.name)
     seen.set!(d.name, true)
     let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
-    continue if want != help.VALUE and (want != help.TYPE or d.kind != look.TYPE)
+    continue if want != help.VALUE and (want != help.TYPE or d.kind != look.TYPE) or opens and not (t >= 0 and v.x.g.ts.is_cap(t))
     out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
     if paths and d.kind != look.TYPE and has_type(v, t):
       paths_of(v, d.name, t, 1, out!)
+  return list(out) if opens
   for d in v.i.defs:
     continue if d.pos.file > 1 or d.parent >= 0 or is_inner(d) and d.kind != look.MODULE or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
     continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name))
@@ -2082,6 +2085,11 @@ fn actions(st: State, file: Str, p: Json, fs: cap Fs) -> Json:
         let edits = from_0_6.mark_at(f, f.top, f.starts[row] + look.byte_at(l, col_at(l, int_at(d, "range.start.character"))))
         if not edits.is_empty():
           out.push!(repair("Mark the argument with `!`", [m(uri, list(edits.map(e => obj([m("range", obj([m("start", spot(f, e.from)), m("end", spot(f, e.to))])), m("newText", s(e.new))]))))], d))
+      "E108" if st.views.has(file):
+        let v = st.views[file]
+        let edit = look.opening(v.x, lines, Pos(file: 1, line: row + 1, col: col_at(l, int_at(d, "range.start.character")))) else:
+          continue
+        out.push!(repair("Add `{edit.new.trim()}`", edits_of(st, v, [edit]), d))
       "W005" | "W006" if st.views.has(file):
         let v = st.views[file]
         for w in look.warnings(v.x, v.i, 1):

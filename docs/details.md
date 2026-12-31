@@ -109,6 +109,8 @@ src/main.water
 1 file would change; `--write` changes them
 ```
 
+It also writes `with fs` into `main` where a call needs `fs` further down now, and so does every other `water migrate`.
+
 Nobody has to do that. It leaves a parameter alone if its function uses it, has another source of the same capability or is used as a value, if a call names one that it would not get by itself, and if the
 parameter has a limit. In a library, it also changes functions that programs call from outside, and a program that names the capability in such a call has to stop that. So look at those yourself.
 

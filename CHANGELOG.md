@@ -28,9 +28,10 @@ fixes things.
   See [docs/syntax.md](docs/syntax.md#times-duration).
 * Units work in patterns: `10.s ->` and `16.mb ->` were syntax errors.
 * `--help` of a `command` shows the default of a time as `5s`.
-* **Capabilities through the scope:** A function that only calls others lists no capabilities for them. `fn handle(n: Note):` can call `save(n)`, which has `fs: cap Fs`, and `fs` comes from whoever called
-  `handle`. `main` lists everything. If nobody has the capability, the error shows every call on the way to its use. Editors show what a function needs at the end of its signature, and
-  `water check --needs` prints it. Code that passes capabilities on by hand stays valid, and `water migrate scope` rewrites it. See [docs/permissions.md](docs/permissions.md#from-the-scope).
+* **Capabilities through the scope:** A function that only calls others lists no capabilities for them. `fn handle(n: Note):` can call `save(n)`, which has `fs: cap Fs`, and `fs` comes from whoever
+  called `handle`. `main` lists everything, and `with fs:` or `with fs, net` in it opens what goes further than to functions that `main` calls itself. If nobody has the capability, the error shows
+  every call on the way to its use. Editors show what a function needs at the end of its signature, and `water check --needs` prints it. Code that passes capabilities on by hand stays valid, and
+  `water migrate scope` rewrites it. See [docs/permissions.md](docs/permissions.md#from-the-scope).
 * **What a library needs is worked out from its code,** as narrow as that is: `Net.limit(connect: "api.stripe.com:443")` where `Net` stood before. Its functions get no more than that. `caps` in
   `project.water` can be as narrow, and stays the limit. Water writes the needs of each function to `project.needs.water`, which belongs into git, and says so if an update needs more.
   See [docs/permissions.md](docs/permissions.md#projectwater).

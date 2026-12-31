@@ -1852,6 +1852,25 @@ project:
 --- test --no-handrails src/main.water
 ok    load
 1 passed, 0 failed
+=== without handrails, `main` opens nothing, and its limits hold
+fn load() -> Str:
+  fs.read("data.txt") ?? "nothing"
+fn read(path: Str, fs: cap Fs) -> Str:
+  fs.read(path) ?? "not allowed"
+fn deep(path: Str) -> Str:
+  read(path)
+
+fn main(fs: cap Fs.limit(read: "other")):
+  io.print("{load().trim()}, {read("data.txt", fs)}")
+  io.print(deep("data.txt").trim())
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- run --no-handrails
+some data, not allowed
+not allowed
 === with handrails, the same is an error
 fn load() -> Str:
   fs.read("data.txt") ?? "nothing"
@@ -2543,6 +2562,7 @@ import shop
 fn buy(id: Int) -> Bool:
   shop.pay(id)
 fn main(io: cap Stdio, net: cap Net, fs: cap Fs):
+  with net, fs
   let _ = buy
   if false:
     io.print("{buy(1)}")
@@ -2574,6 +2594,7 @@ shop "1.0":
 === an update of a library that needs more is a note, and not an error
 import shop
 fn main(net: cap Net, fs: cap Fs):
+  with fs, net
   shop.pay()
 --- file libs/shop/project.water
 project:
@@ -2602,6 +2623,7 @@ This is in project.needs.water now.
 === a library that needs more than its `caps`
 import shop
 fn main(net: cap Net, fs: cap Fs):
+  with fs, net
   shop.pay()
 --- file libs/shop/project.water
 project:
@@ -2618,7 +2640,7 @@ libs:
     version: "1.1"
     caps: [Net]
 --- check src/main.water
-src/main.water:3:3: error[E135]: the library `shop` may not use `Fs.limit(write: "shop.log")`, which `pay` needs; add `Fs.limit(write: "shop.log")` to the `caps` of `shop` in project.water
+src/main.water:4:3: error[E135]: the library `shop` may not use `Fs.limit(write: "shop.log")`, which `pay` needs; add `Fs.limit(write: "shop.log")` to the `caps` of `shop` in project.water
 === a library whose `caps` have more than it needs
 import shop
 fn main(net: cap Net):
@@ -2895,6 +2917,7 @@ fn w_up():
 fn w_either():
   either(true)
 fn main(fs: cap Fs, net: cap Net):
+  with fs, net
   w_alias()
   w_closure()
   w_handler()
@@ -2999,6 +3022,7 @@ fn some(xs: [Str]) -> [Str]:
   let _ = xs |> .map x => x + "1" |> .len()
   xs.map(both(xs |> .fold(load("c")) (a, b) => a + b, _))
 fn main(fs: cap Fs, io: cap Stdio):
+  with fs
   io.print("{all(["x", "y"])} {some(["x"])}")
   with scope = Scope.default()
   io.print(go())
@@ -3006,3 +3030,31 @@ fn main(fs: cap Fs, io: cap Stdio):
 src/main.water:5   all   needs Fs.limit(read: "in/a.txt") (through load)
 src/main.water:7   go    needs Fs.limit(read: "in/b.txt") (through load)
 src/main.water:10  some  needs Fs.limit(read: "in/c.txt") (through load)
+=== the calls on the way to what `main` does not open
+type Fail = FsError | NetError
+
+fn main(fs: cap Fs, net: cap Net) -> () | Fail:
+  with fs
+  checkout("2 boats")
+
+fn checkout(order: Str) -> () | Fail:
+  store(order)?
+  pay(order)
+fn store(order: Str) -> () | FsError:
+  save(order)
+fn pay(order: Str) -> () | NetError:
+  charge(order)
+fn save(order: Str, fs: cap Fs) -> () | FsError:
+  fs.write("order.txt", order)
+fn charge(order: Str, net: cap Net) -> () | NetError:
+  net.write(net.connect("bank", 443, timeout: 5.s)?, order)
+--- file project.water
+project:
+  main: "src/main.water"
+--- check
+src/main.water:5:3: error[E108]: `main` does not open `Net`, which `charge` needs
+  src/main.water:5   main      checkout("2 boats")
+  src/main.water:9   checkout  pay(order)
+  src/main.water:13  pay       charge(order)
+  src/main.water:17  charge    net.write(net.connect("bank", 443, timeout: 5.s)?, order)   # needs `Net`
+  Put `with net` in front of the call.

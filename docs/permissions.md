@@ -74,11 +74,16 @@ fn handle(n: Note) -> () | FsError:
   save(n)
 
 fn main(fs: cap Fs):
-  let _ = handle(Note(name: "a", text: "drip"))
+  with fs:
+    let _ = handle(Note(name: "a", text: "drip"))
 ```
 
 * **Where it comes from:** the innermost place that has one, which is a `with`, then a parameter, then whoever called the function. If nobody has one, it is an error when compiling (`E108`) that shows every call on the way to the use.
-* **`main`** lists everything the program needs.
+* **`main`** lists everything the program needs, and says with `with` what goes deeper. Without it, a capability gets no further than to functions that `main` calls itself and that list it, so `save(note)` would do, and `handle(note)` is the error `E108`: `` `main` does not open `Fs`, which `save` needs ``. Editors can add the line.
+  * `with fs:` opens it for the lines below, and after them it is closed again. `with fs` without a block opens it for the rest of the block that it stands in.
+  * `with fs, net:` opens two. The same ones in several places can have one name, a bundle: `cap Shop = Fs + Net.limit(connect: "bank:443")`, `fn main(shop: cap Shop)` and `with shop:`.
+  * `with net = net.limit(connect: "{host}:443")` opens less than `main` has, and so do stand-ins such as `with log = Log:`.
+  * All other functions, tests and the inputs of `water i` need no such line: what they list is there for all that they call. So a function that lists less than `main` has can never get the rest to the ones below it.
 * **What a function needs through others** is shown by editors at the end of its signature, `needs Fs (through save)`, and printed by `water check --needs`.
 * **As narrow as the code:** `http.get("https://api.stripe.com/v1/{id}")` needs `Net.limit(connect: "api.stripe.com:443")`. Texts, constants and parameters count, also through several calls. What only the running program knows is any address or any path.
 * **What cannot ask its callers:** a function of an `impl`, a function used as a value and a constant, because their signatures say all that anybody knows of them. A test has no callers and gets [fakes](tests.md) for what its functions need, also through others. `cap Scope`, `Ffi` and `Eval` are always written down, and so is a limit such as `cap Fs.limit(read: "data/**")`, which makes less of what the callers have.

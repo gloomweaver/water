@@ -98,7 +98,8 @@ fn keeps(old: [change.File], new: [change.File], seen: inout Seen, limit: Durati
     continue if is_done(n, done)
     let x = checked(n, open, limit, done!)
     for e in x.g.notes.errors:
-      continue if seen.errors.has(e.msg)
+      # `opened` takes care of those.
+      continue if seen.errors.has(e.msg) or x.g.missed.any(m => m.shut != "" and m.pos == e.pos)
       let path = x.l.sources[e.pos.file].path
       let f = old.position(f => f.path == path) else:
         continue
@@ -168,6 +169,39 @@ fn own_line(f: change.File, last: Node, n: Node) -> change.Edit:
   let rest = f.text[to..]
   # A bracket cannot stand in the comment.
   change.Edit(from: if rest[0..rest.find("\n") ?? 0].trim() == "" then from - 1 else from, to: to, new: "")
+
+# ---- what `main` opens
+
+# Writes `with fs` into every `main` whose calls need it further down.
+fn opened(files: [change.File], limit: Duration, sys: cap driver.System) -> [change.File] | IoError:
+  var out = files
+  for i in 0..out.len():
+    # The check goes on behind a line, so each round adds one name.
+    for _ in 0..100:
+      break if not is_program(out[i])
+      let edit = next_opening(out, i, limit) else:
+        break
+      let new = change.apply(out[i], [change.Change(edits: [edit])]) else(e):
+        return IoError(msg: "{out[i].path} could not be read after a change, so nothing was changed. This is a bug in `water migrate`: {e.msg}")
+      out[i] = new.file
+  out
+fn next_opening(files: [change.File], i: Int, limit: Duration, sys: cap driver.System) -> change.Edit?:
+  let f = files[i]
+  var open = Map<Str, Str>()
+  for x in files:
+    open.set!(x.path, x.text)
+  var done = Map<Str, Bool>()
+  let x = checked(f, open, limit, done!)
+  for e in x.g.notes.errors:
+    continue if e.pos.file != 1
+    let edit = look.opening(x, f.text.split("\n"), e.pos) else:
+      continue
+    let at = f.starts[edit.pos.line - 1]
+    # A line from the round before takes one more name.
+    let above = if edit.pos.line > 1 then f.line(edit.pos.line - 1) else ""
+    let more = above.trim().starts_with("with ") and not above.contains("=") and not above.contains(":")
+    return if more then change.Edit(from: at - 1, to: at - 1, new: ", " + edit.new.trim()["with ".len()..]) else change.Edit(from: at, to: at, new: edit.new)
+  None
 
 # ---- all programs
 
