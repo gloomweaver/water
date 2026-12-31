@@ -2928,3 +2928,47 @@ src/main.water:81  w_url2      needs Net.limit(connect: "c.com:443") (through ur
 src/main.water:83  w_star      needs Fs (write any path) (through star)
 src/main.water:85  w_up        needs Fs (write any path) (through up)
 src/main.water:87  w_either    needs Fs (through either)
+=== a call that a macro wrote, with a capability that its function gets from its callers
+fn save(n: Int, fs: cap Fs) -> Int:
+  let _ = fs.write("a", "{n}")
+  n
+fn step(n: Int) -> Int:
+  n |> save
+macro go(x):
+  quote:
+    step($x)
+fn mid() -> Int:
+  go(1)
+fn main(fs: cap Fs):
+  let _ = mid()
+--- file project.water
+project:
+  main: "src/main.water"
+--- check
+src/main.water:10:3: error[E108]: nobody provides `Fs`, which `save` needs
+  src/main.water:10  mid   go(1)
+  src/main.water:5   step  n |> save
+  src/main.water:2   save  let _ = fs.write("a", "{n}")   # needs `Fs`
+  The macro wrote this call, which gets nothing from around it. Give `fs` to the macro, so that the call can name it.
+=== a call in an `impl`, whose function cannot ask for more
+cap Mail:
+  fn send(s: Str)
+type Folder = new Str
+fn save(s: Str, fs: cap Fs):
+  let _ = fs.write(s, s)
+impl Mail for Folder:
+  fn send(self, s: Str):
+    save(self.value + s)
+fn mail_all(mail: cap Mail):
+  mail.send("a")
+fn main(fs: cap Fs):
+  with mail: Mail = Folder("out/")
+  mail_all()
+--- file project.water
+project:
+  main: "src/main.water"
+--- check
+src/main.water:8:5: error[E108]: nobody provides `Fs`, which `save` needs
+  src/main.water:8  send  save(self.value + s)
+  src/main.water:5  save  let _ = fs.write(s, s)   # needs `Fs`
+  Put `with fs = ...` in front of the call.
