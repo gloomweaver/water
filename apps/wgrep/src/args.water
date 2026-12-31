@@ -1,6 +1,7 @@
 # The command line. The flags are the ones of `rg`, and so are their meanings.
 import encodings
 import generate
+import std.cli
 
 const STANDARD = 0
 const FILES_WITH = 1
@@ -48,172 +49,310 @@ struct Source:
   text: Str
   file: Bool
 
-struct Args:
-  patterns: [Source] = []
-  rest: [Str] = []
-  mode: Int = STANDARD
-  generate: Str = ""
-  after: Int? = None
-  before: Int? = None
-  all_lines: Bool = false  # --passthru
-  around: Int = -1  # -C, which -A and -B override
-  binary: Bool = false
-  as_text: Bool = false
-  byte_offset: Bool = false
-  case: Int = CASE
-  color: Int = AUTO
-  colors: [Str] = []
-  column: Bool? = None
-  separator: Str? = "--"
-  crlf: Bool = false
-  encoding: Str = "auto"
-  engine: Int = OWN
-  field_context: Str = "-"
-  field_match: Str = ":"
-  fixed: Bool = false
-  follow: Bool = false
-  globs: [Str] = []
-  iglobs: [Str] = []
-  globs_no_case: Bool = false
-  heading: Bool? = None
-  hidden: Bool = false
-  hostname_bin: Str = ""
-  hyperlink: Str = ""
-  ignore_files: [Str] = []
-  ignore_no_case: Bool = false
-  include_zero: Bool = false
-  invert: Bool = false
-  line_buffered: Bool = false
-  line_number: Bool? = None
-  whole_line: Bool = false
-  whole_word: Bool = false
-  max_columns: Int = 0
-  max_columns_preview: Bool = false
-  max_count: Int = -1
-  max_depth: Int = -1
-  max_filesize: Int = -1
-  multiline: Bool = false
-  dot_all: Bool = false
-  mmap: Int = AUTO  # files as a whole or in parts, which changes where zeros are looked for
-  no_config: Bool = false
-  no_dot: Bool = false
-  no_exclude: Bool = false
-  no_files: Bool = false
-  no_global: Bool = false
-  no_ignore_messages: Bool = false
-  no_parent: Bool = false
-  no_vcs: Bool = false
-  no_messages: Bool = false
-  no_git: Bool = false
-  unicode: Bool = true
-  null: Bool = false
-  null_data: Bool = false
-  one_file_system: Bool = false
-  only_matching: Bool = false
-  path_separator: Str = ""
-  pre: Str = ""  # the program that turns files into text
-  pre_globs: [Str] = []
-  quiet: Bool = false
-  replace: Str? = None
-  search_zip: Bool = false
-  size_limit: Int = -1
-  sort: Str = NO_SORT
-  reverse: Bool = false
-  stats: Bool = false
-  stop_on_nonmatch: Bool = false
-  threads: Int = 0
-  trim: Bool = false
-  types: [Change] = []
-  unrestricted: Int = 0
-  vimgrep: Bool = false
-  with_filename: Bool? = None
+command Args:
+  arg rest: [Str]
+  var patterns: [Source] = []
+  on regexp 'e' text:
+    self.patterns.push!(Source(text: text, file: false))
+  on file 'f' path:
+    self.patterns.push!(Source(text: path, file: true))
 
-  # The last one counts, but nothing replaces the help and the version.
-  fn set_mode(self: inout Self, m: Int):
-    if m >= HELP or self.mode < HELP:
-      self.mode = m
+  # What the program does
+  var mode: Int = STANDARD
+  on count 'c':
+    set_mode(&self, COUNT)
+  on count_matches:
+    set_mode(&self, COUNT_MATCHES)
+  on files:
+    set_mode(&self, LIST_FILES)
+  on files_with_matches 'l':
+    set_mode(&self, FILES_WITH)
+  on files_without_match:
+    set_mode(&self, FILES_WITHOUT)
+  on json:
+    set_mode(&self, JSON)
+  on no_json:
+    if self.mode == JSON:
+      self.mode = STANDARD
+  on type_list:
+    set_mode(&self, LIST_TYPES)
+  on 'h':
+    set_mode(&self, HELP)
+  on help:
+    set_mode(&self, LONG_HELP)
+  on version 'V':
+    set_mode(&self, VERSION)
+  on pcre2_version:
+    set_mode(&self, PCRE2_VERSION)
+  var generate: Str = ""
+  on generate kind by known_kind:
+    self.generate = kind
+    set_mode(&self, GENERATE)
 
-# Short flags and their long names
-const SHORT = "A after-context B before-context C context E encoding F fixed-strings H with-filename I no-filename L follow M max-columns N no-line-number P pcre2 S smart-case T type-not U multiline V version a text b byte-offset c count d max-depth e regexp f file g glob h help i ignore-case j threads l files-with-matches m max-count n line-number o only-matching p pretty q quiet r replace s case-sensitive t type u unrestricted v invert-match w word-regexp x line-regexp z search-zip 0 null . hidden"
+  # Lines around a match
+  var after: Int? = None
+  var before: Int? = None
+  var around: Int = -1  # -C, which -A and -B override
+  var all_lines: Bool = false
+  on after_context 'A' n by number:
+    self.all_lines = false
+    self.after = n
+  on before_context 'B' n by number:
+    self.all_lines = false
+    self.before = n
+  on context 'C' n by number:
+    self.all_lines = false
+    self.around = n
+  on passthru "--passthru" "--passthrough":
+    self.all_lines = true
+    self.after = None
+    self.before = None
+    self.around = -1
 
-# Flags with a value
-const VALUES = " after-context before-context color colors context context-separator dfa-size-limit encoding engine field-context-separator field-match-separator file generate glob hostname-bin hyperlink-format iglob ignore-file max-columns max-count max-depth maxdepth max-filesize path-separator pre pre-glob regex-size-limit regexp replace sort sortr threads type type-add type-clear type-not "
+  # The pattern
+  var case: Int = CASE
+  on case_sensitive 's':
+    self.case = CASE
+  on ignore_case 'i':
+    self.case = NO_CASE
+  on smart_case 'S':
+    self.case = SMART
+  flag fixed 'F' "--fixed-strings" no: Bool
+  flag invert 'v' "--invert-match" no: Bool
+  flag unicode "--unicode" "--pcre2-unicode" no: Bool = true
+  flag dot_all "--multiline-dotall" no: Bool
+  var whole_line: Bool = false
+  var whole_word: Bool = false
+  on line_regexp 'x':
+    self.whole_line = true
+    self.whole_word = false
+  on word_regexp 'w':
+    self.whole_word = true
+    self.whole_line = false
+  var multiline: Bool = false
+  var stop_on_nonmatch: Bool = false
+  on multiline 'U':
+    self.multiline = true
+    self.stop_on_nonmatch = false
+  on no_multiline:
+    self.multiline = false
+  on stop_on_nonmatch:
+    self.stop_on_nonmatch = true
+    self.multiline = false
+  var crlf: Bool = false
+  var null_data: Bool = false
+  on crlf:
+    self.crlf = true
+    self.null_data = false
+  on no_crlf:
+    self.crlf = false
+  on null_data:
+    self.null_data = true
+    self.crlf = false
+  flag engine by engine_of: Int = OWN
+  on pcre2 'P':
+    self.engine = PCRE2
+  on auto_hybrid_regex:
+    self.engine = BOTH
+  on no_pcre2 "--no-pcre2" "--no-auto-hybrid-regex":
+    self.engine = OWN
+  flag size_limit "--regex-size-limit" by size: Int = -1
+  on dfa_size_limit _ by size:
+    ()
 
-fn long_name(short: Str) -> Str?:
-  let all = SHORT.split(" ")
-  for i in 0..all.len() / 2:
-    return all[i * 2 + 1] if all[i * 2] == short
-  None
+  # The files
+  var binary: Bool = false
+  var as_text: Bool = false
+  on binary:
+    self.binary = true
+    self.as_text = false
+  on text 'a':
+    self.as_text = true
+    self.binary = false
+  on no_binary "--no-binary" "--no-text":
+    self.as_text = false
+    self.binary = false
+  flag encoding 'E' no by encoding_of: Str = "auto"
+  flag follow 'L' no: Bool
+  flag globs 'g' "--glob": [Str]
+  flag iglobs "--iglob": [Str]
+  flag globs_no_case "--glob-case-insensitive" no: Bool
+  flag hidden '.' no: Bool
+  flag ignore_files "--ignore-file": [Str]
+  flag ignore_no_case "--ignore-file-case-insensitive" no: Bool
+  flag max_depth 'd' "--max-depth" "--maxdepth" by number: Int = -1
+  flag max_filesize by size: Int = -1
+  var mmap: Int = AUTO  # files as a whole or in parts, which changes where zeros are looked for
+  on mmap:
+    self.mmap = ALWAYS
+  on no_mmap:
+    self.mmap = NEVER
+  flag no_dot "--no-ignore-dot" no: Bool
+  flag no_exclude "--no-ignore-exclude" no: Bool
+  flag no_files "--no-ignore-files" no: Bool
+  flag no_global "--no-ignore-global" no: Bool
+  flag no_parent "--no-ignore-parent" no: Bool
+  flag no_vcs "--no-ignore-vcs" no: Bool
+  flag no_git "--no-require-git" no: Bool
+  on no_ignore:
+    no_ignore(&self, true)
+  on ignore:
+    no_ignore(&self, false)
+  var unrestricted: Int = 0
+  on unrestricted 'u':
+    self.unrestricted += 1
+    match self.unrestricted:
+      1 -> no_ignore(&self, true)
+      2:
+        self.hidden = true
+      3:
+        self.binary = true
+        self.as_text = false
+      _:
+        return cli.UsageErr(msg: "flag can only be repeated up to 3 times")
+  flag one_file_system no: Bool
+  var types: [Change] = []
+  on type 't' name:
+    self.types.push!(Change(how: SELECT, text: name))
+  on type_not 'T' name:
+    self.types.push!(Change(how: NEGATE, text: name))
+  on type_add rule:
+    self.types.push!(Change(how: ADD, text: rule))
+  on type_clear name:
+    self.types.push!(Change(how: CLEAR, text: name))
+  var pre: Str = ""  # the program that turns files into text
+  var search_zip: Bool = false
+  on pre program:
+    self.pre = program
+    self.search_zip = self.search_zip and program == ""
+  on no_pre:
+    self.pre = ""
+  on search_zip 'z':
+    self.search_zip = true
+    self.pre = ""
+  on no_search_zip:
+    self.search_zip = false
+  flag pre_globs "--pre-glob": [Str]
+
+  # The output
+  flag byte_offset 'b' no: Bool
+  flag color by when: Int = AUTO
+  flag colors: [Str]
+  flag column no: Bool?
+  flag separator "--context-separator" by unescape: Str? = "--"
+  on no_context_separator:
+    self.separator = None
+  flag field_context "--field-context-separator" by unescape: Str = "-"
+  flag field_match "--field-match-separator" by unescape: Str = ":"
+  flag heading no: Bool?
+  flag hostname_bin: Str = ""
+  flag hyperlink "--hyperlink-format": Str = ""
+  flag include_zero no: Bool
+  flag line_buffered no "--no-line-buffered" "--block-buffered" "--no-block-buffered": Bool
+  flag line_number 'n' no 'N': Bool?
+  flag max_columns 'M' by number: Int = 0
+  flag max_columns_preview no: Bool
+  flag max_count 'm' by number: Int = -1
+  flag null '0': Bool
+  flag only_matching 'o': Bool
+  flag path_separator by one_byte: Str = ""
+  on pretty 'p':
+    self.color = ALWAYS
+    self.heading = true
+    self.line_number = true
+  flag quiet 'q': Bool
+  flag replace 'r': Str?
+  var sort: Str = NO_SORT
+  var reverse: Bool = false
+  on sort order by order_of:
+    self.sort = order
+    self.reverse = false
+  on sortr order by order_of:
+    self.sort = order
+    self.reverse = true
+  on sort_files:
+    self.sort = "path"
+    self.reverse = false
+  on no_sort_files:
+    self.sort = NO_SORT
+  flag stats no: Bool
+  flag trim no: Bool
+  flag vimgrep: Bool
+  flag with_filename 'H' no 'I' "--no-filename": Bool?
+
+  # The program itself
+  flag no_config: Bool
+  flag no_ignore_messages no: Bool
+  flag no_messages no: Bool
+  flag threads 'j' by number: Int = 0
+  on debug "--debug" "--trace":
+    ()
 
 fn parse(args: [Str]) -> Args | Wrong:
-  var a = Args()
-  var i = 0
-  var only_paths = false
-  while i < args.len():
-    let arg = args[i]
-    i += 1
-    if only_paths or arg == "-" or not arg.starts_with("-"):
-      a.rest.push!(arg)
-    else if arg == "--":
-      only_paths = true
-    else if arg.starts_with("--"):
-      let eq = arg.find("=")
-      let name = arg[2..eq ?? arg.len()]
-      var value: Str? = if eq is Int then arg[eq + 1..] else None
-      if VALUES.contains(" {name} "):
-        if value is None:
-          return Wrong(msg: "missing value for flag --{name}: missing argument for option '--{name}'") if i >= args.len()
-          value = args[i]
-          i += 1
-      else if value is Str:
-        return Wrong(msg: "invalid CLI arguments: unexpected argument for option '--{name}': \"{value}\"") if known(name)
-      set(&a, "--{name}", name, value ?? "")?
-    else:
-      var k = 1
-      while k < arg.len():
-        let n = if arg[k] < U8(128) then 1 else arg.len() - k
-        let short = arg[k..k + n]
-        k += n
-        let name = long_name(short) else:
-          return Wrong(msg: "unrecognized flag -{short}")
-        var value = ""
-        if VALUES.contains(" {name} "):
-          if k < arg.len():
-            value = arg[k..]
-            if value.starts_with("="):
-              value = value[1..]
-            k = arg.len()
-          else:
-            return Wrong(msg: "missing value for flag -{short}: missing argument for option '-{short}'") if i >= args.len()
-            value = args[i]
-            i += 1
-        set(&a, "-{short}", name, value)?
-  a
+  Args.parse(args) else(e):
+    return Wrong(msg: match e.kind:
+      cli.UNKNOWN -> "unrecognized flag {e.flag}"
+      cli.NO_VALUE -> "missing value for flag {e.flag}: missing argument for option '{e.flag}'"
+      cli.EXTRA_VALUE -> "invalid CLI arguments: unexpected argument for option '{e.flag}': \"{e.value.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+      _ -> "error parsing flag {e.flag}: {e.reason}"
+    )
 
-fn known(name: Str) -> Bool:
-  var a = Args()
-  let r = set(&a, "", name, "")
-  not (r is Wrong and r.msg.starts_with("unrecognized"))
+# The last one counts, but nothing replaces the help and the version.
+fn set_mode(a: inout Args, m: Int):
+  if m >= HELP or a.mode < HELP:
+    a.mode = m
 
-fn number(flag: Str, s: Str) -> Int | Wrong:
-  let n = s.parse_int() else:
-    return Wrong(msg: "error parsing flag {flag}: value is not a valid number: invalid digit found in string")
-  return Wrong(msg: "error parsing flag {flag}: value is not a valid number: invalid digit found in string") if n < 0
+fn no_ignore(a: inout Args, on: Bool):
+  a.no_dot = on
+  a.no_exclude = on
+  a.no_global = on
+  a.no_parent = on
+  a.no_vcs = on
+
+fn number(s: Str) -> Int | cli.UsageErr:
+  return cli.UsageErr(msg: "value is not a valid number: cannot parse integer from empty string") if s == ""
+  let n = s.parse_int() ?? -1
+  return cli.UsageErr(msg: "value is not a valid number: invalid digit found in string") if n < 0
   n
 # A number of bytes, such as `10K`
-fn size(flag: Str, s: Str) -> Int | Wrong:
-  var by = 1
-  var digits = s
-  if s.len() > 0:
-    let c = s[s.len() - 1]
-    by = if c == U8(75) then 1024 else if c == U8(77) then 1048576 else if c == U8(71) then 1073741824 else 1
-    if by > 1:
-      digits = s[0..s.len() - 1]
-  let n = digits.parse_int() else:
-    return Wrong(msg: "error parsing flag {flag}: invalid size: invalid format for size '{s}', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix")
-  if n > 9223372036854775807 / by:
-    return Wrong(msg: "error parsing flag {flag}: size '{s}' is too large")
+fn size(s: Str) -> Int | cli.UsageErr:
+  let by = match if s == "" then U8(0) else s[s.len() - 1]:
+    75 -> 1024
+    77 -> 1048576
+    71 -> 1073741824
+    _ -> 1
+  let n = (if by > 1 then s[0..s.len() - 1] else s).parse_int() ?? -1
+  return cli.UsageErr(msg: "invalid size: invalid format for size '{s}', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix") if n < 0
+  return cli.UsageErr(msg: "size '{s}' is too large") if n > 9223372036854775807 / by
   n * by
+
+fn no_choice(s: Str) -> cli.UsageErr:
+  cli.UsageErr(msg: "choice '{s}' is unrecognized")
+fn when(s: Str) -> Int | cli.UsageErr:
+  match s:
+    "never" -> NEVER
+    "auto" -> AUTO
+    "always" | "ansi" -> ALWAYS
+    _ -> no_choice(s)
+fn order_of(s: Str) -> Str | cli.UsageErr:
+  match s:
+    "none" -> NO_SORT
+    "path" | "modified" | "accessed" | "created" -> s
+    _ -> no_choice(s)
+fn known_kind(s: Str) -> Str | cli.UsageErr:
+  if generate.KINDS.contains(s) then s else no_choice(s)
+fn engine_of(s: Str) -> Int | cli.UsageErr:
+  match s:
+    "default" -> OWN
+    "pcre2" -> PCRE2
+    "auto" -> BOTH
+    _ -> cli.UsageErr(msg: "unrecognized regex engine '{s}'")
+fn encoding_of(s: Str) -> Str | cli.UsageErr:
+  encodings.known(s) ?? cli.UsageErr(msg: "grep config error: unknown encoding: {s}")
+fn one_byte(s: Str) -> Str | cli.UsageErr:
+  let out = unescape(s)
+  return cli.UsageErr(msg: "A path separator must be exactly one byte, but the given separator is {out.len()} bytes: {s}\nIn some shells on Windows '/' is automatically expanded. Use '//' instead.") if out.len() > 1
+  out
 # `\\t`, `\\x00` and the like
 fn unescape(s: Str) -> Str:
   var out: [U8] = []
@@ -253,325 +392,6 @@ fn hex(s: Str) -> Int:
     n = n * 16 + d
   n
 
-fn set(a: inout Args, flag: Str, name: Str, v: Str) -> () | Wrong:
-  match name:
-    "regexp" -> a.patterns.push!(Source(text: v, file: false))
-    "file" -> a.patterns.push!(Source(text: v, file: true))
-    "after-context":
-      a.all_lines = false
-      a.after = number(flag, v)?
-    "before-context":
-      a.all_lines = false
-      a.before = number(flag, v)?
-    "context":
-      a.all_lines = false
-      a.around = number(flag, v)?
-    "passthru" | "passthrough":
-      a.all_lines = true
-      a.after = None
-      a.before = None
-      a.around = -1
-    "binary":
-      a.binary = true
-      a.as_text = false
-    "no-binary":
-      a.binary = false
-      a.as_text = false
-    "text":
-      a.as_text = true
-      a.binary = false
-    "no-text":
-      a.as_text = false
-      a.binary = false
-    "block-buffered" | "no-block-buffered" | "no-line-buffered":
-      a.line_buffered = false
-    "line-buffered":
-      a.line_buffered = true
-    "byte-offset":
-      a.byte_offset = true
-    "no-byte-offset":
-      a.byte_offset = false
-    "case-sensitive":
-      a.case = CASE
-    "ignore-case":
-      a.case = NO_CASE
-    "smart-case":
-      a.case = SMART
-    "color":
-      a.color = match v:
-        "never" -> NEVER
-        "auto" -> AUTO
-        "always" | "ansi" -> ALWAYS
-        _:
-          return Wrong(msg: "error parsing flag {flag}: choice '{v}' is unrecognized")
-    "colors" -> a.colors.push!(v)
-    "column":
-      a.column = true
-    "no-column":
-      a.column = false
-    "context-separator":
-      a.separator = unescape(v)
-    "no-context-separator":
-      a.separator = None
-    "count" -> a.set_mode!(COUNT)
-    "count-matches" -> a.set_mode!(COUNT_MATCHES)
-    "files" -> a.set_mode!(LIST_FILES)
-    "files-with-matches" -> a.set_mode!(FILES_WITH)
-    "files-without-match" -> a.set_mode!(FILES_WITHOUT)
-    "json" -> a.set_mode!(JSON)
-    "no-json":
-      if a.mode == JSON:
-        a.mode = STANDARD
-    "type-list" -> a.set_mode!(LIST_TYPES)
-    "help" -> a.set_mode!(if flag == "-h" then HELP else LONG_HELP)
-    "version" -> a.set_mode!(VERSION)
-    "crlf":
-      a.crlf = true
-      a.null_data = false
-    "no-crlf":
-      a.crlf = false
-    "null-data":
-      a.null_data = true
-      a.crlf = false
-    "debug" | "trace" -> ()
-    "mmap":
-      a.mmap = ALWAYS
-    "no-mmap":
-      a.mmap = NEVER
-    "dfa-size-limit":
-      let _ = size(flag, v)?
-    "regex-size-limit":
-      a.size_limit = size(flag, v)?
-    "encoding":
-      let e = encodings.known(v) else:
-        return Wrong(msg: "error parsing flag {flag}: unknown encoding: {v}")
-      a.encoding = e
-    "no-encoding":
-      a.encoding = "auto"
-    "engine":
-      return Wrong(msg: "error parsing flag {flag}: unrecognized regex engine '{v}'") if v != "default" and v != "pcre2" and v != "auto"
-      a.engine = if v == "pcre2" then PCRE2 else if v == "auto" then BOTH else OWN
-    "pcre2":
-      a.engine = PCRE2
-    "auto-hybrid-regex":
-      a.engine = BOTH
-    "no-pcre2" | "no-auto-hybrid-regex":
-      a.engine = OWN
-    "pcre2-version" -> a.set_mode!(PCRE2_VERSION)
-    "field-context-separator":
-      a.field_context = unescape(v)
-    "field-match-separator":
-      a.field_match = unescape(v)
-    "fixed-strings":
-      a.fixed = true
-    "no-fixed-strings":
-      a.fixed = false
-    "follow":
-      a.follow = true
-    "no-follow":
-      a.follow = false
-    "glob" -> a.globs.push!(v)
-    "iglob" -> a.iglobs.push!(v)
-    "glob-case-insensitive":
-      a.globs_no_case = true
-    "no-glob-case-insensitive":
-      a.globs_no_case = false
-    "heading":
-      a.heading = true
-    "no-heading":
-      a.heading = false
-    "hidden":
-      a.hidden = true
-    "no-hidden":
-      a.hidden = false
-    "hyperlink-format":
-      a.hyperlink = v
-    "ignore-file" -> a.ignore_files.push!(v)
-    "ignore-file-case-insensitive":
-      a.ignore_no_case = true
-    "no-ignore-file-case-insensitive":
-      a.ignore_no_case = false
-    "include-zero":
-      a.include_zero = true
-    "no-include-zero":
-      a.include_zero = false
-    "invert-match":
-      a.invert = true
-    "no-invert-match":
-      a.invert = false
-    "line-number":
-      a.line_number = true
-    "no-line-number":
-      a.line_number = false
-    "line-regexp":
-      a.whole_line = true
-      a.whole_word = false
-    "word-regexp":
-      a.whole_word = true
-      a.whole_line = false
-    "max-columns":
-      a.max_columns = number(flag, v)?
-    "max-columns-preview":
-      a.max_columns_preview = true
-    "no-max-columns-preview":
-      a.max_columns_preview = false
-    "max-count":
-      a.max_count = number(flag, v)?
-    "max-depth" | "maxdepth":
-      a.max_depth = number(flag, v)?
-    "max-filesize":
-      a.max_filesize = size(flag, v)?
-    "multiline":
-      a.multiline = true
-      a.stop_on_nonmatch = false
-    "no-multiline":
-      a.multiline = false
-    "multiline-dotall":
-      a.dot_all = true
-    "no-multiline-dotall":
-      a.dot_all = false
-    "no-config":
-      a.no_config = true
-    "no-ignore" | "ignore":
-      let on = name == "no-ignore"
-      a.no_dot = on
-      a.no_exclude = on
-      a.no_global = on
-      a.no_parent = on
-      a.no_vcs = on
-    "no-ignore-dot":
-      a.no_dot = true
-    "ignore-dot":
-      a.no_dot = false
-    "no-ignore-exclude":
-      a.no_exclude = true
-    "ignore-exclude":
-      a.no_exclude = false
-    "no-ignore-files":
-      a.no_files = true
-    "ignore-files":
-      a.no_files = false
-    "no-ignore-global":
-      a.no_global = true
-    "ignore-global":
-      a.no_global = false
-    "no-ignore-messages":
-      a.no_ignore_messages = true
-    "ignore-messages":
-      a.no_ignore_messages = false
-    "no-ignore-parent":
-      a.no_parent = true
-    "ignore-parent":
-      a.no_parent = false
-    "no-ignore-vcs":
-      a.no_vcs = true
-    "ignore-vcs":
-      a.no_vcs = false
-    "no-messages":
-      a.no_messages = true
-    "messages":
-      a.no_messages = false
-    "no-require-git":
-      a.no_git = true
-    "require-git":
-      a.no_git = false
-    "no-unicode" | "no-pcre2-unicode":
-      a.unicode = false
-    "unicode" | "pcre2-unicode":
-      a.unicode = true
-    "null":
-      a.null = true
-    "one-file-system":
-      a.one_file_system = true
-    "no-one-file-system":
-      a.one_file_system = false
-    "only-matching":
-      a.only_matching = true
-    "path-separator":
-      let s = unescape(v)
-      if s.len() > 1:
-        return Wrong(msg: "error parsing flag {flag}: A path separator must be exactly one byte, but the given separator is {s.len()} bytes: {v}\nIn some shells on Windows '/' is automatically expanded. Use '//' instead.")
-      a.path_separator = s
-    "pretty":
-      a.color = ALWAYS
-      a.heading = true
-      a.line_number = true
-    "quiet":
-      a.quiet = true
-    "replace":
-      a.replace = v
-    "sort" | "sortr":
-      a.reverse = name == "sortr"
-      a.sort = match v:
-        "none" -> NO_SORT
-        "path" | "modified" | "accessed" | "created" -> v
-        _:
-          return Wrong(msg: "error parsing flag {flag}: choice '{v}' is unrecognized")
-    "sort-files":
-      a.sort = "path"
-      a.reverse = false
-    "no-sort-files":
-      a.sort = NO_SORT
-    "stats":
-      a.stats = true
-    "no-stats":
-      a.stats = false
-    "stop-on-nonmatch":
-      a.stop_on_nonmatch = true
-      a.multiline = false
-    "threads":
-      a.threads = number(flag, v)?
-    "trim":
-      a.trim = true
-    "no-trim":
-      a.trim = false
-    "type" -> a.types.push!(Change(how: SELECT, text: v))
-    "type-not" -> a.types.push!(Change(how: NEGATE, text: v))
-    "type-add" -> a.types.push!(Change(how: ADD, text: v))
-    "type-clear" -> a.types.push!(Change(how: CLEAR, text: v))
-    "unrestricted":
-      a.unrestricted += 1
-      match a.unrestricted:
-        1:
-          a.no_dot = true
-          a.no_exclude = true
-          a.no_global = true
-          a.no_parent = true
-          a.no_vcs = true
-        2:
-          a.hidden = true
-        3:
-          a.binary = true
-          a.as_text = false
-        _:
-          return Wrong(msg: "error parsing flag {flag}: flag can only be repeated up to 3 times")
-    "vimgrep":
-      a.vimgrep = true
-    "with-filename":
-      a.with_filename = true
-    "no-filename":
-      a.with_filename = false
-    "search-zip":
-      a.search_zip = true
-      a.pre = ""
-    "no-search-zip":
-      a.search_zip = false
-    "pre":
-      a.pre = v
-      a.search_zip = a.search_zip and v == ""
-    "no-pre":
-      a.pre = ""
-    "pre-glob" -> a.pre_globs.push!(v)
-    "hostname-bin":
-      a.hostname_bin = v
-    "generate":
-      return Wrong(msg: "error parsing flag {flag}: choice '{v}' is unrecognized") if not generate.KINDS.contains(v)
-      a.generate = v
-      a.set_mode!(GENERATE)
-    _:
-      return Wrong(msg: "unrecognized flag {flag}")
-  ()
-
 test "flags":
   let a = parse(["-in", "-A2", "-C", "1", "--color=always", "foo", "--", "-x"])?
   assert a.case == NO_CASE and a.after == 2 and a.around == 1 and a.color == ALWAYS
@@ -586,3 +406,21 @@ test "flags":
   assert parse(["-A5", "--passthru", "-C2"])?.after is None
   assert parse(["-A", "9223372036854775807"])?.after == 9223372036854775807
   assert unescape("a\\t\\x41\\q") == "a\tA\\q"
+
+fn mistake(args: [Str]) -> Str:
+  match parse(args):
+    e: Wrong -> e.msg
+    _ -> ""
+
+test "messages":
+  assert mistake(["--nope=1"]) == "unrecognized flag --nope"
+  assert mistake(["-éx"]) == "unrecognized flag -é"
+  assert mistake(["-5"]) == "unrecognized flag -5"
+  assert mistake(["-nA"]) == "missing value for flag -A: missing argument for option '-A'"
+  assert mistake(["-n=1"]) == "invalid CLI arguments: unexpected argument for option '-n': \"1\""
+  assert mistake(["--no-stats=\\x"]) == "invalid CLI arguments: unexpected argument for option '--no-stats': \"\\\\x\""
+  assert mistake(["-m", "-1", "--nope"]) == "error parsing flag -m: value is not a valid number: invalid digit found in string"
+  assert mistake(["--maxdepth="]) == "error parsing flag --maxdepth: value is not a valid number: cannot parse integer from empty string"
+  assert mistake(["-Ex"]) == "error parsing flag -E: grep config error: unknown encoding: x"
+  assert mistake(["--max-filesize=-1"]).starts_with("error parsing flag --max-filesize: invalid size: invalid format for size '-1'")
+  assert mistake(["-uuuu"]) == "error parsing flag -u: flag can only be repeated up to 3 times"
