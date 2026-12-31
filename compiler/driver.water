@@ -64,12 +64,21 @@ struct Later:
   args: [Node]
   module: Int = -1
   from: Parsed = Parsed()
+# A proof and the functions that it names, for an editor
+struct Link:
+  item: Node  # the function or test with the proof
+  by: Pos  # of `proof` in front of it
+  names: [Node] = []
+  of: [Pos] = []  # where each of them is declared
+  proven: Bool = false  # for exactly this code
+  waits: Str = ""  # the file that is there once `water test` has proven it
 # What macro calls change
 struct Host:
   marks: Int = 0
   log: [Expanded] = []
   running: Map<Str, Running> = Map()
   later: [Later] = []
+  links: [Link] = []
   typed_at: Map<Int, Bool> = Map()  # the places of all calls of such macros
   # What the current macro has asked about with `Ast.resolve`: a module, a name and the digest of the answer in each line
   asked: [Str] = []
@@ -131,6 +140,7 @@ struct Loader:
   last: Parsed = Parsed()  # the last module, which is the main one in the end
   project: manifest.Project = manifest.Project()
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
+  tests: Bool = false  # whether the program is for `water test`, so that its proofs count
   inside: Bool = false  # whether this is code for `eval`, which can import only `std`
   owners: [cimport.Owner] = []  # of the headers of the `c_libs`
   held: [Str]? = None  # for `water i`: what `--allow` gives to `main`
@@ -710,7 +720,7 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
       var body = x.body
       if x.many:
         # The rest comes as one block.
-        let n = x.params[x.params.len() - 1]
+        let n = x.params[x.params.len() - 1 - Int(x.typed)]
         let of = ast.Member(of: [ast.Expr(pos: n.pos, kind: n)], name: "groups")
         let call = ast.Call(of: [ast.Expr(pos: n.pos, kind: of)], args: [])
         let list = ast.Let(changes: false, name: n, ty: None, value: ast.Expr(pos: n.pos, kind: call))
@@ -887,47 +897,103 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
     var why: [Error] = []
     for x in waiting:
       let item = x.args[x.args.len() - 1]
+      let proves = l.p.mods[x.m.module].name == PROOFS
       let bad = reader.last(g.notes.errors, e => is_in(item, e.pos))
       if bad >= 0:
         why.push!(g.notes.errors[bad])
         stuck.push!(x)
         continue
       let about = Known(g: g, tops: tops, homes: l.homes, typed_at: l.host.typed_at)
-      var proof = ""
-      if l.p.mods[x.m.module].name == PROOFS:
+      if proves:
         # Users of a library trust it, as they do without proofs, and need no solver.
-        continue if l.p.unproved or l.p.mods[x.module].lib != ""
-        proof = proof_file(about, item)
+        continue if l.p.mods[x.module].lib != ""
+        var link = Link(item: item, by: x.name.pos)
+        for name in x.args[0].kids:
+          let of = proof_of(l.p, about, name) else(e):
+            return e if not l.host.loose
+            l.host.errors.push!(e)
+            continue
+          link.names.push!(name)
+          link.of.push!(of.kids[1].pos)
+        let proof = proof_file(about, x)
         l.host.asked = []
-        if is_proved(l.p, about, proof):
-          l.host.keep!(x.name, x.args, Node(kind: reader.BLOCK, pos: x.name.pos))
+        link.proven = is_proved(l.p, about, proof)
+        if item.kids[0].text == "test":
+          link.waits = if link.proven or sys.fs.info(proof) is FileInfo then "" else proof
+          l.host.links.push!(link)
+          if l.tests and x.module == l.p.mods.len() - 1:
+            let got = if link.proven then prog.Proof(proven: true) else prove_test(&l, about, x, proof)?
+            l.p.proofs.set!(notes.key(item.kids[0].pos), got)
           continue
+        if link.proven or l.p.unproved:
+          l.host.links.push!(link)
+          if link.proven:
+            l.host.keep!(x.name, x.args, Node(kind: reader.BLOCK, pos: x.name.pos))
+          continue
+        let added = add_typed(&l, about, x)
+        link.proven = not (added is Error)
+        l.host.links.push!(link)
+        if added is Error:
+          return added if not l.host.loose
+          l.host.errors.push!(added)
+        else:
+          # If it cannot be kept, the proof runs again the next time.
+          let kept = keep_proof(proof, l.host.asked.join("\n"))
+        continue
       let added = add_typed(&l, about, x)
       if added is Error:
         return added if not l.host.loose
         l.host.errors.push!(added)
-      else if proof != "":
-        # If it cannot be kept, the proof runs again the next time.
-        let kept = keep_proof(proof, l.host.asked.join("\n"))
     if stuck.len() == waiting.len():
       let e = why[0]
       # An editor shows the errors of the item itself.
       return () if l.host.loose
-      return e if e.code != "E101"
+      # A proof adds nothing.
+      return e if e.code != "E101" or l.p.mods[stuck[0].m.module].name == PROOFS
       return Error(code: e.code, pos: e.pos, msg: "{e.msg}; what `@{stuck[0].name.text}` adds can only be used elsewhere, because it runs after this is checked")
     l.host.later.append!(stuck)
 # A proof that held once holds until its text, what it asked about, the library or the solver changes. The file for it has the lines of
 # `Host.asked`. Its name comes from the rest.
 const PROOFS = "std.proof"
-fn proof_file(about: Known, item: Node, sys: cap System) -> Str:
+fn proof_file(about: Known, x: Later, sys: cap System) -> Str:
   let dir = cache() ?? ""
   return "" if dir == ""
-  var solver = ""
+  let of = x.args[0].kids.map(n => plain(n)).join(" ")
+  path.join(dir, "proof-" + fnv(digest(about.g, x.args[1]) + of + solver() + (files.library(PROOFS) ?? "")))
+# Where the solver is and which one, or nothing
+fn solver(sys: cap System) -> Str:
   for at in (sys.env.get("PATH") ?? "").split(":"):
     let i = sys.fs.info(path.join(at, "z3"))
-    if solver == "" and at != "" and i is FileInfo:
-      solver = "{at} {i.size} {i.modified}"
-  path.join(dir, "proof-" + fnv(digest(about.g, item) + solver + (files.library(PROOFS) ?? "")))
+    return "{at} {i.size} {i.modified}" if at != "" and i is FileInfo
+  ""
+# The function that `@proof(name)` is about
+fn proof_of(p: Prog, about: Known, name: Node) -> Node | Error:
+  let text = plain(name)
+  let item = item_of(p, about, name) else:
+    let known = p.find(module_of(p, about, name.kids[0]), text, name.kids[0].mark)
+    return fail("E101", name.pos, if known is prog.Found and known.decl.kind == prog.FUN then "another macro makes or changes `{text}`, so there is no proof about it" else "there is no function `{text}`")
+  if item.kids[0].text == "fn" then item else fail("E101", name.pos, "`{text}` is no function")
+# Asks the solver about a test. What it cannot prove runs as a test anyway, so only a wrong name is an error.
+fn prove_test(l: inout Loader, about: Known, x: Later, file: Str, sys: cap System) -> prog.Proof | Error:
+  return prog.Proof(why: "`--no-proofs` leaves them out") if l.p.unproved
+  return prog.Proof(why: "the solver Z3 is not installed") if solver() == ""
+  var host = replace(&l.host, Host())
+  var p = replace(&l.p, Prog())
+  let made = run_typed(&host, &p, about, x, l.limit)
+  l.host = host
+  l.p = p
+  let tree = made else(e):
+    return e if x.args[0].kids.any(n => is_at(n.pos, e.pos))
+    # An error at the attribute is about the solver, not about the code.
+    return prog.Proof(why: if is_at(x.name.pos, e.pos) then e.msg else "{emit.place_of(l.p, e.pos)}: {e.msg}")
+  if tree.kids.is_empty():
+    let kept = keep_proof(file, l.host.asked.join("\n"))
+    return prog.Proof(proven: true)
+  let all = tree.kids
+  let what = "{emit.place_of(l.p, all[0].pos)}: {reader.unescape(all[1].kids[0].text)}"
+  prog.Proof(why: what, values: reader.unescape(all[2].kids[0].text), sure: all[3].kids[0].text == "true")
+fn is_at(a: Pos, b: Pos) -> Bool:
+  a.file == b.file and a.line == b.line and a.col == b.col
 fn is_proved(p: Prog, about: Known, file: Str, fs: cap Fs) -> Bool:
   let text = read(file) else:
     return false
@@ -978,11 +1044,13 @@ struct Known:
   tops: [Node]
   homes: [Int]
   typed_at: Map<Int, Bool>
-fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Int, sys: cap System) -> [ast.Item] | Error:
+fn run_typed(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Int, sys: cap System) -> Node | Error:
   host.marks += 1
   let mark = host.marks
   note_call(&host, &p, mark, x.name.pos, x.name.text, x.m)
-  let tree = run_macro(&host, &p, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, about)?
+  run_macro(&host, &p, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, about)
+fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Int, sys: cap System) -> [ast.Item] | Error:
+  let tree = run_typed(&host, &p, about, x, limit)?
   host.keep!(x.name, x.args, tree)
   let made = expand_with(&host, &p, Node(kind: reader.TOP, pos: x.name.pos, kids: tree.kids), x.from.me, x.from.macros, limit, None, 1)?
   made.items
@@ -1028,7 +1096,15 @@ fn item_of(p: Prog, about: Known, name: Node) -> Node?:
   let parts = if name.is_atom() then [name] else name.kids
   return None if parts.is_empty() or parts.any(n => not n.is_atom())
   # The name of a type has no place, and its mark says which module it is from.
-  item_named(p, about, module_of(p, about, parts[0]), parts.map(n => n.text).join(""), parts[0].mark)
+  let home = module_of(p, about, parts[0])
+  let found = item_named(p, about, home, parts.map(n => n.text).join(""), parts[0].mark)
+  return found if found is Node or parts.len() < 3
+  # `Range.size` is a function in a struct.
+  let own = item_named(p, about, home, parts[0..parts.len() - 2].map(n => n.text).join(""), parts[0].mark)?
+  return None if own.kids[own.kids.len() - 1].kind != reader.BLOCK
+  for g in own.kids[own.kids.len() - 1].kids:
+    return g if g.kids.len() > 1 and g.kids[0].text == "fn" and g.kids[1].text == parts[parts.len() - 1].text
+  None
 # The module whose names count at a node
 fn module_of(p: Prog, about: Known, n: Node) -> Int:
   p.home(max(reader.last(about.homes, f => f == n.pos.file), 0), n.mark)
@@ -1567,6 +1643,7 @@ fn loader(flags: [Str], limit: Int) -> Loader:
   l.p.unlocked = l.p.unlocked or l.p.open
   l.p.live = flags.contains("--live")
   l.p.unproved = flags.contains("--no-proofs")
+  l.p.strict = flags.contains("--require-proofs")
   l.p.internal = flags.contains("--internal")
   l
 fn is_c_flag(a: Str) -> Bool:
@@ -1623,6 +1700,7 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
   gen.check_grants(&g, l.p)
 
 fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Str | Error:
+  l.tests = entry == gen.TESTS
   load(&l, main)?
   let code = loaded(&l, entry, release, info)?.ir
   if info == DEBUG then code + built_with(l) else code

@@ -925,3 +925,132 @@ macros:
     caps: [Proc.limit(exec: "z3")]
 --- check src/main.water
 src/main.water:5:35: error[E094]: the index can be outside of the list, for example with ...
+=== a test that is proven, with the functions it is about
+import std.proof
+import other
+
+fn low(n: Int) -> Int:
+  if n > 5 then 5 else n
+@proof(low, other.Range.half)
+test "low" (n: Int, r: other.Range):
+  assume:
+    0 <= r.to
+    r.from == 0
+  assert low(n) <= 5 and r.half() <= r.to
+@proof
+test "no inputs":
+  assert low(9) == 5
+@proof
+fn also():
+  assert low(1) == 1
+--- file src/other.water
+struct Range:
+  from: Int
+  to: Int
+  fn half(self) -> Int:
+    self.to / 2
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- test --require-proofs src/main.water
+ok    low  (proven)
+ok    no inputs  (proven)
+2 passed, 0 failed, 2 proven
+=== a test runs with the values that the solver finds
+import std.proof
+
+enum When:
+  Auto
+  Never
+struct Range:
+  private from: U64
+  to: I8 = 0
+error Bad:
+  n: Int
+
+fn all_of(w: When, r: Range, x: Int | None | Bad | [U8], xs: [[Int]], b: Bool) -> Bool:
+  return false if xs.len() != 2 or xs[0].len() != 1 or xs[1].len() != 0
+  return false if w is When.Auto or r.to != -5 or r.from != 18446744073709551615 or not b
+  match x:
+    e: Bad -> e.n == -9223372036854775808 and xs[0][0] == 70000
+    _ -> false
+@proof(all_of)
+test "all kinds of values" (w: When, r: Range, x: Int | None | Bad | [U8], xs: [[Int]], b: Bool):
+  assert not all_of(w, r, x, xs, b)
+@proof
+test "an error" (n: Int):
+  let x = if n == 100000 then Bad(n: n) else n
+  assert x? != 100000
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- test src/main.water
+FAIL  all kinds of values  (with values from the proof:)
+      w = When.Never
+      r = Range(to: -5, ..)
+      x = Bad(n: -9223372036854775808)
+      xs = [[70000], []]
+      b = true
+      src/main.water:20:3: assertion failed
+FAIL  an error  (with values from the proof:)
+      n = 100000
+      src/main.water:24:10: error: Bad(n: 100000)
+0 passed, 2 failed, 2 not proven
+=== a test without a proof still runs, and says why there is none
+import std.proof
+
+fn count(n: Int) -> Int:
+  var i = 0
+  while i < n:
+    i += 1
+  i
+@proof
+test "texts" (s: Str):
+  assert s.len() >= 0
+@proof(count)
+test "a loop" (n: Int):
+  assume(n == 3)
+  assert count(n) == n
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- test src/main.water
+ok    texts  (200 inputs, not proven)
+      not proven: src/main.water:9:15: a proof cannot use values of the type `Str` yet
+ok    a loop  (159 inputs, not proven)
+      not proven: src/main.water:14:10: this is not always true, for example with n = 3. A proof only knows about a loop what its `invariant` lines say
+2 passed, 0 failed, 2 not proven
+=== a test that has to have a proof
+import std.proof
+
+@proof
+test "texts" (s: Str):
+  assert s.len() >= 0
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- test --require-proofs src/main.water
+FAIL  texts  (200 inputs, not proven)
+      not proven: src/main.water:4:15: a proof cannot use values of the type `Str` yet
+0 passed, 1 failed, 1 not proven
+=== a proof never calls the function that it names
+import std.proof
+
+fn low(n: Int) -> Int:
+  if n > 5 then 5 else n
+@proof(low)
+fn p(n: Int):
+  assert n == n
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:5:8: error[E094]: this proof never calls `low`

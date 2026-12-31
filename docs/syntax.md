@@ -209,7 +209,7 @@ rule      = STRING
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
-macro     = 'macro' NAME '(' {NAME} ['..' NAME | NAME ':' 'Typed'] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
+macro     = 'macro' NAME '(' {NAME} ['..' NAME] [NAME ':' 'Typed'] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
 attribute = '@' NAME ['(' {any} ')' | text]
 test      = 'test' STRING ['(' {param} ')'] BLOCK(stmt)
 path      = NAME {'.' NAME}
@@ -848,6 +848,7 @@ fn half() -> F64:
   1.0 / 2.0
 ```
 
+* Other parameters come before it, and take what stands behind the name: `macro proof(..about, f: Typed)` for `@proof(search)`. `..about` can be empty.
 * `node.type()` is an `Ast?`: the type as code, which can go into a quote. It means the same type there, also if the module has no name for it.
 * A name, a literal, a member and an operator have the type of the value that ends there. In `a.b(c) * d`, that is `a` at `a`, the result of the call at `(c)`, and the product at `*`. A line and an argument have the type of their whole value.
 * There is no type (`None`) for everything else, such as a keyword or the name of a function, and for code that another macro has put there.
@@ -855,8 +856,8 @@ fn half() -> F64:
 * Attributes that change the item come before this one.
 * In a generic function, the type of `x: T` is `T`.
 * `Ast.resolve(name)` is an `Ast?`: the function, struct, error, `enum`, constant or type alias that a name in the item stands for, as it is written, also in another module. `When.Auto` gives all of `When`.
-  Its values know their types too, so a macro can go on from there. `name` can be `other.thing` or a type from `node.type()`. There is nothing (`None`) for a
-  variable, for something that is built in, and for an item that another macro makes or changes.
+  Its values know their types too, so a macro can go on from there. `name` can be `other.thing`, `Range.size` for a function in a struct, or a type from
+  `node.type()`. There is nothing (`None`) for a variable, for something that is built in, and for an item that another macro makes or changes.
 
 `Ast.expand(node)` gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. `node` can be an expression, statements or items.
 

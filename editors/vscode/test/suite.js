@@ -157,6 +157,18 @@ exports.run = async () => {
       const labels = hints.map(h => typeof h.label === 'string' ? h.label : h.label.map(p => p.value).join(''))
       assert(labels.includes(': [Int]') && labels.includes(', io'), labels.join(' | '))
     },
+    async 'from a function to its proof'() {
+      const file = path.join(path.dirname(uri.fsPath), 'proven.water')
+      require('fs').writeFileSync(file, 'import std.proof\n\nfn low(n: Int) -> Int:\n  if n > 5 then 5 else n\n\n@proof(low)\ntest "at most five" (n: Int):\n  assert low(n) <= 5\n')
+      const its = await vscode.workspace.openTextDocument(file)
+      const lens = (await run('vscode.executeCodeLensProvider', its.uri)).find(l => l.command.command === 'water.goto')
+      assert.equal(lens.range.start.line, 2)
+      assert(lens.command.title.endsWith('test "at most five"'), lens.command.title)
+      await run(lens.command.command, ...lens.command.arguments)
+      assert.equal(vscode.window.activeTextEditor.selection.active.line, 6)
+      require('fs').unlinkSync(file)
+      editor = await vscode.window.showTextDocument(doc, vscode.ViewColumn.One)
+    },
     async 'completion'() {
       await change('b.grow!(3)', 'b.grow!(b.)')
       const list = await run('vscode.executeCompletionItemProvider', uri, at('grow!(b.', 8), '.')

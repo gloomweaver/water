@@ -786,7 +786,7 @@ fn search(xs: [Int], x: Int) -> Int?:
 fn is_sorted(xs: [Int]) -> Bool:
   all i in 0..xs.len(), j in i..xs.len(): xs[i] <= xs[j]
 
-@proof
+@proof(search)
 fn search_is_right(xs: [Int], x: Int):
   assume(is_sorted(xs))
   match search(xs, x):
@@ -795,6 +795,8 @@ fn search_is_right(xs: [Int], x: Int):
     None:
       assert not xs.contains(x)
 ```
+
+`@proof(search)` says which function the proof is about.
 
 The compiler turns the function and all that it calls into questions for [Z3](https://github.com/Z3Prover/z3), a program that you install yourself. `project.water` has to
 allow it:
@@ -811,7 +813,7 @@ macros:
 fn middle(a: Int, b: Int) -> Int:
   (a + b) / 2
 
-@proof
+@proof(middle)
 fn middle_is_between(a: Int, b: Int):
   assume(0 <= a <= b)
   let m = middle(a, b)
@@ -824,6 +826,8 @@ main.water:4:6: error[E094]: the result can be too large or too small for `Int` 
 
 With `a + (b - a) / 2` it holds.
 
+* **`@proof(search, other.find, Range.size)`** names functions, also those of other modules and of structs. Each has to exist, and the proof has to call it, itself or through
+  others. An editor then shows the proof above the function, if both are in the same file. `@proof` alone works too.
 * **What is shown:** each `assert` in the proof and in the functions that it calls, and that nothing there stops the program: no result that does not fit into its
   type, no index outside of a list, no division by zero, no `expect` without a value and no `panic`.
 * **`assume(x)`** leaves out all inputs for which `x` is false or stops the program. If none are left, that is an error, because everything would be true then.
@@ -845,3 +849,44 @@ With `a + (b - a) / 2` it holds.
   has been shown once counts for the lines after it.
 * **Again and again:** a proof that held is not repeated until it, something that it uses, or Z3 changes. `--no-proofs` leaves all of them out. Proofs in a library count
   only when you work on the library itself.
+
+### A test that is also a proof
+
+`@proof` can stand in front of a [test with random values](tests.md#random-values), too:
+
+```water
+import std.proof
+
+fn middle(a: Int, b: Int) -> Int:
+  (a + b) / 2
+
+@proof(middle)
+test "the middle is between" (a: Int, b: Int):
+  assume(0 <= a <= b)
+  assert a <= middle(a, b) <= b
+```
+
+```
+FAIL  the middle is between  (with values from the proof:)
+      a = 1
+      b = 9223372036854775807
+      main.water:4:6: 1 + 9223372036854775807 does not fit in `Int`
+0 passed, 1 failed, 1 not proven
+```
+
+With `a + (b - a) / 2`:
+
+```
+ok    the middle is between  (proven)
+1 passed, 0 failed, 1 proven
+```
+
+* **`water test` asks Z3.** `build`, `run` and `check` do not, and so need no Z3 for such tests. They only look whether the names in front of the test exist.
+* **If Z3 finds values for which the test is false**, the test runs with exactly these, and you see what the program really does.
+* **Without a proof, the test runs as any other,** with 200 random inputs, and the report says why it is not proven: Z3 is not installed, `project.water` does not allow it, a loop
+  needs an `invariant`, or the test uses something that a proof cannot, such as texts.
+* **A test that passes often needs more to be proven.** Where Z3 gives up, an `assert` for each step of a calculation helps, or an `invariant` in a loop.
+* **`water test --require-proofs`** makes such a test fail if it is not proven. That is for the place where a proof has to be there, such as the tests before a release.
+* **A proven test runs too.** That costs little, and shows what a proof leaves out, such as a loop that never ends. If it fails, the report says that the mistake may be in
+  `std.proof`.
+* **`?`** makes a test fail on an error, so the proof has to show that there is none.

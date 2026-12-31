@@ -79,7 +79,10 @@ async function start() {
     // Hovering over a macro call offers a link to its whole expansion.
     markdown: { isTrusted: { enabledCommands: ['water.expandMacro'] } },
     synchronize: { fileEvents: watcher },
-    middleware: { provideCompletionItem: inBreakpoint },
+    middleware: {
+      provideCompletionItem: inBreakpoint,
+      provideCodeLenses: (doc, token, next) => vscode.workspace.getConfiguration('water', doc).get('codeLens') ? next(doc, token) : []
+    },
     // Text that crashes the compiler is gone with the next change, so it is worth trying again.
     connectionOptions: { maxRestartCount: 20 }
   })
@@ -117,6 +120,11 @@ exports.activate = async context => {
   context.subscriptions.push(
     output,
     vscode.commands.registerCommand('water.restart', restart),
+    // From a function to its proof
+    vscode.commands.registerCommand('water.goto', (uri, at) => {
+      const place = new vscode.Position(at.line, at.character)
+      return vscode.window.showTextDocument(vscode.Uri.parse(uri), { selection: new vscode.Range(place, place) })
+    }),
     vscode.workspace.onDidGrantWorkspaceTrust(restart),
     vscode.window.onDidChangeVisibleTextEditors(indentAll),
     vscode.workspace.onDidSaveTextDocument(doc => {

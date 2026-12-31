@@ -5859,7 +5859,7 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
   if p.session and n.mark == prog.SYSTEM:
     return keep_variable(&g, p, args) if n.s == "__keep"
     return show_result(&g, p, args[0].value) if n.s == "__show"
-  let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
+  let inside = module == 0 or n.s == "__assume" and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
   return intrinsic(&g, p, n.s[2..], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
@@ -6019,7 +6019,7 @@ fn show_result(g: inout Gen, p: Prog, e: Expr) -> V | Error:
   unit()
 
 fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) -> V | Error:
-  let ret = types[0]
+  let ret = types.get(0) ?? UNIT
   match name:
     "overflows_add" | "overflows_sub" | "overflows_mul":
       let a = expr(&g, p, args[0].value, ANY)?
@@ -6033,6 +6033,26 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let state = g.cell!(scope.r, 16)
       let r = g.l!("call $rt_exit_cancel(l {state}, l {id.r})")
       return V(t: BOOL, r: r)
+    "assume":
+      let pos = args[0].value.pos
+      if g.fs[g.top].closed == "a test":
+        # The test ends if it is false. A crash in it also leaves out the input.
+        return fail("E112", pos, "`assume` does not work inside of a `catch`") if g.fs[g.top].back != ""
+        g.o!("call $rt_assume(l 1)")
+        let from = g.fs[g.top].cleanups.len()
+        let fits = expr_ty(&g, p, args[0].value, BOOL)?
+        let c = g.close!(from, fits)
+        g.o!("call $rt_assumed(l {c.r})")
+        let yes = g.label!()
+        let no = g.label!()
+        g.jnz!(c.r, yes, no)
+        g.place!(no)
+        g.cleanup!(0, 0)
+        g.o!("ret")
+        g.place!(yes)
+        return unit()
+      let check = Expr(pos: pos, kind: ast.Call(of: [system(pos, "assert")], args: args))
+      return expr(&g, p, Expr(pos: pos, kind: ast.If(cond: [Expr(pos: pos, kind: false)], body: [Stmt(pos: pos, kind: check)], other: [])), ANY)
     "pool_new" | "pool_told" | "pool_take" | "pool_wait" | "pool_enter" | "pool_leave" | "pool_tell" | "pool_run":
       var given = []
       for a in args:
@@ -7239,6 +7259,70 @@ fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | E
     g.cleanup!(0, 0)
   g.end_unit!(sym, "")
   ()
+# What the runtime needs to know about the proof of a test, or 0 if it has none. `rt.c` calls it `Proof`.
+fn proof_data(g: inout Gen, p: Prog, t: ast.Test, module: Int) -> Str:
+  let x = p.proofs.get(notes.key(t.pos)) else:
+    return "0"
+  var made: [U64] = []
+  let words = x.values.split(" ").filter(w => w != "")
+  var at = 0
+  var good = not x.proven
+  for q in t.params:
+    let ty = q.ty
+    if good and ty is ast.Ty:
+      let a = g.ts.ty_in!(p, ty, Env(module: module), q.name.pos)
+      good = a is Int and choices(g, a, words, &at, &made)
+  if not good or at != words.len() or made.len() > 8000:
+    made = []
+  let why = g.text!(x.why)
+  let d = g.data!()
+  let state = Int(x.proven) + 2 * Int(x.sure) + 4 * Int(p.strict)
+  let all = made.map(c => ", l {Int.wrap(c)}").join("")
+  g.out += "data {d} = align 8 {{ l {state}, l {why}, l {made.len()}{all} }}\n"
+  d
+# The random choices with which `gen_part` makes the value in `words`, which `exact` in `std/proof.water` has written
+fn choices(g: Gen, t: Int, words: [Str], at: inout Int, out: inout [U64]) -> Bool:
+  return true if t == UNIT
+  let i = g.ts.all[t]
+  if i.kind == STRUCT and not g.ts.is_map(t):
+    for f in i.fields:
+      return false if not choices(g, f.ty, words, &at, &out)
+    return true
+  let w = words.get(at) else:
+    return false
+  at += 1
+  if g.ts.is_int(t):
+    let minus = w.starts_with("-")
+    var n: U64 = 0
+    for k in Int(minus)..w.len():
+      let c = w[k]
+      return false if not reader.is_digit(c)
+      n = n *% 10 +% U64(c - 48)
+    # The sign is in the lowest bit.
+    if minus:
+      n = 0 -% n
+    let v = Int.wrap(n)
+    out.push!(U64.wrap(v *% 2) ^ (if v < 0 then U64.wrap(-1) else 0))
+    return true
+  if t == BOOL:
+    out.push!(U64(Int(w == "true")))
+    return w == "true" or w == "false"
+  if i.kind == UNION:
+    var found = -1
+    for k in 0..i.parts.len():
+      let name = g.ts.show(i.parts[k]).replace(" ", "")
+      if (if w.starts_with("[") then name else name[0..name.find("<") ?? name.len()]) == w:
+        found = k
+    return false if found < 0
+    out.push!(U64(found))
+    return choices(g, i.parts[found], words, &at, &out)
+  return false if i.kind != LIST
+  for _ in 0..w.parse_int() ?? -1:
+    out.push!(1)
+    return false if out.len() > 8000
+    return false if not choices(g, i.parts[0], words, &at, &out)
+  out.push!(0)
+  w.parse_int().has_value()
 # Whether a test takes `Sync` and no other capability. It reaches nothing outside, so it runs like a test without any.
 fn takes_sync(g: inout Gen, p: Prog, t: ast.Test, module: Int) -> Bool | Error:
   return false if is_live(&g, p, t, module)?
@@ -7641,7 +7725,8 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
         let _ = g.emit_call!(sym + "_live", "", caps, UNIT)
         g.o!("ret")
         close_export(&g, "function {sym}()")
-      table += "l {d}, l {sym}, l {kind}, "
+      let proof = proof_data(&g, p, tests[i], m)
+      table += "l {d}, l {sym}, l {kind}, l {proof}, "
     drain(&g, p)?
     if entry == TESTS:
       let n = str(tests.len())

@@ -26,6 +26,7 @@ FAIL  rounds down
 | `water test file.water` | the tests in this file |
 | `water test file.water "rounds down"` | those with this name. More names can follow |
 | `water test --live` | also the [live tests](#live-tests) |
+| `water test --require-proofs` | the same tests, but one with [`@proof`](library.md#a-test-that-is-also-a-proof) fails if it is not proven |
 
 If a test fails, the command ends with the code 1. A program that is built has no tests in it.
 
@@ -117,6 +118,35 @@ test "nothing is larger" (xs: [Int]):
 ok    nothing is larger
 1 passed, 0 failed
 ```
+
+With `assume` of `std.proof`, Water tries others until 200 inputs fit:
+
+```water
+import std.proof
+
+fn is_sorted(xs: [Int]) -> Bool:
+  all i in 1..xs.len(): xs[i - 1] <= xs[i]
+
+fn smallest(xs: [Int]) -> Int:
+  xs[0]
+
+test "the first is the smallest" (xs: [Int]):
+  assume:
+    xs.len() > 0
+    is_sorted(xs)
+  assert all x in xs: smallest(xs) <= x
+```
+
+```
+ok    the first is the smallest
+1 passed, 0 failed
+```
+
+* An input for which a condition crashes does not fit either.
+* If an input does not fit, Water sorts its lists of integers and tries again, and then without the numbers that are there twice. So sorted lists of any length come up.
+* After 20,000 inputs, it stops. If fewer than 20 did fit, the test fails and says so. If fewer than 200 did, the report has their number.
+* `assume` counts only in the test itself. In a function that it calls, nothing of it runs, and in a `catch` it is an error.
+* `@proof` in front of such a test shows that it holds for all values, if the solver Z3 is there. See [`std.proof`](library.md#a-test-that-is-also-a-proof).
 
 ### Shrinking
 

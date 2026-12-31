@@ -92,7 +92,7 @@ fn collect_macros(top: Node, module: Int) -> Map<Str, Macro>:
     let params = plain.map(p => if is_typed(p) then p.kids[0].text else p.kids[p.kids.len() - 1].text)
     var m = Macro(params: params, pos: ks[1].pos, module: module, template: None)
     for p in plain:
-      m.many = p.kids[0].is_op("..")
+      m.many = m.many or p.kids[0].is_op("..")
       m.typed = is_typed(p)
     if not m.typed and ks[3].kids.len() == 1 and not m.many and plain.len() == ks[2].kids.len():
       let q = ks[3].kids[0].kids
@@ -105,6 +105,15 @@ fn joined(first: Node, rest: [Node]) -> [Node]:
   var out = [first]
   out.append!(rest)
   out
+# The arguments of a macro as its program gets them: what `..rest` takes travels as one block.
+fn packed(name: Node, m: Macro, args: [Node]) -> [Node]:
+  return args if not m.many
+  let n = m.params.len() - 1 - Int(m.typed)
+  let end = args.len() - Int(m.typed)
+  var all = args[0..n]
+  all.push!(Node(kind: reader.BLOCK, pos: name.pos, kids: args[n..end]))
+  all.append!(args[end..])
+  all
 # Whether a parameter is written `name: Typed`
 fn is_typed(p: Node) -> Bool:
   p.kids.len() == 3 and p.kids[1].is_op(":") and p.kids[2].text == "Typed"
@@ -518,6 +527,7 @@ struct Parser:
       # The item stays as it is, so nothing may change it afterwards.
       return reader.fail("E092", gs[i + 1].kids[1].pos, "`@{ks[1].text}` needs types, so it comes last, right before the item") if k > i + 1
       self.fits(ks[1], m, args)?
+      args = packed(ks[1], m, args)
       self.depth += 1
       # An editor shows what the last check has got from it.
       match out.known(ks[1], args):
@@ -621,17 +631,12 @@ struct Parser:
       return reader.fail("E092", name.pos, "macro `" + name.text + "` takes " + (if m.many then "at least " else "") + str(n) + " argument(s)")
     ()
   fn run(self, name: Node, m: Macro, args: [Node], out: cap Expansion) -> Node | Error:
-    let n = m.params.len() - Int(m.many)
     let mark = out.mark()
     out.note(mark, name.pos, name.text, m)
     match m.template:
       t: Node -> fill(t, m.params, args, mark, name.pos)
       None:
-        return out.compute(name, m, args, mark, self.depth) if not m.many
-        # The rest travels as one block.
-        var all = args[0..n]
-        all.push!(Node(kind: reader.BLOCK, pos: name.pos, kids: args[n..]))
-        out.compute(name, m, all, mark, self.depth)
+        out.compute(name, m, packed(name, m, args), mark, self.depth)
 
   # Expands the macro call at the cursor, if there is one, to statements: `name(args)`, `name: block`, `name(args): block` and the
   # same with raw text.
@@ -976,11 +981,11 @@ struct Parser:
         done(inner, q)?
         continue
       return reader.fail("G007", inner[i].pos, "capabilities come after the other parameters") if not caps.is_empty()
-      if many:
-        return reader.fail("G007", inner[i - 1].pos, "only the last parameter can take the rest of the arguments")
       return reader.fail("G007", inner[i - 1].pos, "only the last parameter can be `Typed`") if typed
-      many = eat(inner, &q, "..")
       typed = is_typed(inner[i])
+      if many and not typed:
+        return reader.fail("G007", inner[i - 1].pos, "only the last parameter can take the rest of the arguments, or the one before `Typed`")
+      many = eat(inner, &q, "..") or many
       return reader.fail("G007", inner[i].pos, "macro parameters have no types, except for `Typed` and capabilities, as in `fs: cap Fs`") if q.end != q.p + 1 and not typed
       ps.push!(name(inner, &q)?)
     ast.MacroDecl(name: n, params: ps, caps: caps, many: many, typed: typed, body: self.body!(gs, &at)?)

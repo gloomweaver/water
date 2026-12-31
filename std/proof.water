@@ -2,7 +2,7 @@
 
 # Proofs that hold for all inputs, not only for those that a test tries:
 #
-#   @proof
+#   @proof(search)
 #   fn search_is_right(xs: [Int], x: Int):
 #     assume(is_sorted(xs))
 #     ...
@@ -32,10 +32,13 @@ fn any(from: Int, to: Int, f: fn(Int) -> Bool) -> Bool:
 fn timeout(seconds: Int):
   ()
 
-# In a proof: only inputs count for which this runs and is true.
+# In a proof or a test: only inputs count for which this runs and is true. Elsewhere, nothing runs.
 # With a block, each line is a condition of its own, and all of them count.
 macro assume(cond):
-  unused(cond)
+  Ast.block(conditions(cond).map(fn(c: Ast) -> Ast:
+    quote:
+      __assume($c)
+  ))
 # At the start of a loop: what is true before each step and after the last one. Costs nothing when the program runs.
 macro invariant(cond):
   unused(cond)
@@ -47,7 +50,9 @@ fn unused(cond: Ast) -> Ast:
         assert $c
   ))
 
-macro proof(f: Typed, proc: cap Proc):
+# `@proof(search)` says which functions this is about. The compiler has looked them up, and here each has to be called.
+# For a test, it gives what the solver found if that is not nothing, see `Found` in the compiler.
+macro proof(..about, f: Typed, proc: cap Proc):
   let every = quote:
     all
   let some = quote:
@@ -56,8 +61,11 @@ macro proof(f: Typed, proc: cap Proc):
     timeout
   var p = Prover(all: every, any: some, timeout: wait)
   prove(&p, f)
+  for name in about:
+    let item = Ast.resolve(name)
+    if item is Ast and not p.used.contains("{item}"):
+      Ast.error(name, "this proof never calls `{joined(name)}`")
   solve(p, f, proc)
-  Ast.block([])
 
 # ------------------------------------------------------------- types
 
@@ -161,6 +169,9 @@ fn parts(n: Ast) -> [Ast]:
   for i in 0..n.len():
     out.push!(n.at(i))
   out
+# A name with dots, as it is written
+fn joined(n: Ast) -> Str:
+  parts(n).map(x => x.text()).join("")
 fn word(n: Ast) -> Str:
   let k = n.kind()
   if k == "ident" or k == "operator" then n.text() else ""
@@ -339,6 +350,9 @@ struct Prover:
   gives: Type = KIND_UNIT
   around: [Loop] = []
   calls: [Str] = []
+  used: [Str] = []  # every function that was called
+  test: Bool = false  # whether this is a test, which an error ends
+  inputs: Int = 0  # how many of `shown` are the parameters
   shown: [Var] = []
 
   fn fresh(self: inout Self, prefix: Str) -> Str:
@@ -880,6 +894,8 @@ struct Prover:
         i += 1
         let one = self.keep!(v)
         let bad = self.named!("Bool", self.is_failure(one))
+        if self.test and self.depth == 0:
+          self.check!(x, not_(bad), "there can be an error here, which ends the test")
         let live = self.now.live
         self.now.live = and_(live, bad)
         let out = self.only_failures!(one, x)
@@ -1335,6 +1351,7 @@ struct Prover:
     let around = replace(&self.around, [])
     let gave = replace(&self.gives, copy_of(gives))
     self.calls.push!(id)
+    self.used.push!(id)
     self.depth += 1
     self.now.vars = vars
     let end = self.block!(ns[ns.len() - 1], gives.kind != NIL or gives.fails)
@@ -1890,12 +1907,15 @@ fn number_in(s: Str) -> Int?:
 
 fn prove(p: inout Prover, f: Ast):
   let ns = parts(f)
-  if not is_word(ns, 0, "fn") or ns.len() < 4:
-    Ast.error(f, "`@proof` stands above a function")
+  p.test = is_word(ns, 0, "test")
+  if not p.test and (not is_word(ns, 0, "fn") or ns.len() < 4):
+    Ast.error(f, "`@proof` stands above a function or a test")
   let params = ns[2]
-  if params.kind() != "parens":
+  if not p.test and params.kind() != "parens":
     Ast.error(ns[1], "a proof has no type parameters")
-  for g in params.groups():
+  # A test without parameters has its block there.
+  let given = if params.kind() == "parens" then params.groups() else params.groups()[0..0]
+  for g in given:
     let ps = parts(g)
     if find_word(ps, 0, "cap") >= 0 or find_word(ps, 0, "inout") >= 0:
       Ast.error(g, "a proof takes plain values, no capabilities and nothing that it changes")
@@ -1904,6 +1924,9 @@ fn prove(p: inout Prover, f: Ast):
       no(ps[0], "functions as inputs")
     let v = p.unknown!(t, ps[0])
     p.bind!(ps[0].text(), v)
+  p.inputs = p.shown.len()
+  if given.len() != p.inputs:
+    p.inputs = -1
   p.block!(ns[ns.len() - 1], false)
 
 # The terms that show a value. `read_back` reads the answers in the same order.
@@ -1957,6 +1980,37 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
           out = x
       out
     _ -> short(t)
+# The same as words, from which the compiler makes the value again. A `?` stands for what is not known.
+fn exact(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
+  match t.kind:
+    INT | BOOL:
+      i += 1
+      "{shown_number(from.get(i - 1) ?? "?")} "
+    LIST:
+      i += 1
+      let n = number_in(from.get(i - 1) ?? "") ?? 99
+      var out = if n > 6 or depth == 0 and n > 0 then "? " else "{n} "
+      if depth > 0:
+        for k in 0..6:
+          let x = exact(t.parts[0], depth - 1, from, &i)
+          if k < n:
+            out += x
+      out
+    STRUCT:
+      var out = ""
+      for x in t.parts:
+        out += exact(x, depth, from, &i)
+      out
+    UNION:
+      var out = "? "
+      for x in t.parts:
+        i += 1
+        let here = from.get(i - 1) ?? ""
+        let one = exact(x, depth, from, &i)
+        if here == "true":
+          out = "{short(x).replace(" ", "")} {one}"
+      out
+    _ -> ""
 fn shown_number(s: Str) -> Str:
   if s.starts_with("(- ") then "-{s[3..s.len() - 1]}" else s
 
@@ -1983,8 +2037,9 @@ fn values_in(s: Str) -> [Str]:
 
 const HEAD = "(define-fun quot ((a Int) (b Int)) Int (ite (>= a 0) (div a b) (- (div (- a) b))))\n(define-fun rest ((a Int) (b Int)) Int (- a (* b (quot a b))))\n(declare-datatypes ((Nil 0)) (((nil))))\n"
 
-fn solve(p: Prover, f: Ast, proc: cap Proc):
-  return if p.asks.is_empty()
+fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
+  let nothing = Ast.block([])
+  return nothing if p.asks.is_empty()
   let text = "(set-option :timeout {p.wait * 1000})\n{HEAD}{p.out.join("\n")}\n(echo \"#end\")\n"
   let done = proc.capture(["z3", "-in", "-smt2"], text) else(e):
     Ast.error(f, "cannot start the solver `z3`: {e.msg}")
@@ -2010,8 +2065,8 @@ fn solve(p: Prover, f: Ast, proc: cap Proc):
     continue if first == "unsat"
     let second = said.get(1) ?? ""
     if first != "sat" and first != "unknown":
-      Ast.error(ask.node, "the solver does not understand this: {first}")
-    let who = if ask.inside then " in a call from `{parts(f)[1].text()}`" else ""
+      Ast.error(ask.node, "the solver does not understand this: {first.trim()}")
+    let who = if not ask.inside then "" else if p.test then " in a call from this test" else " in a call from `{parts(f)[1].text()}`"
     if first == "unknown" and second != "sat":
       Ast.error(ask.node, "{ask.what}{who}, or the solver could not decide it in {p.wait} second{if p.wait == 1 then "" else "s"}. An `assert` or `invariant` for a step on the way can help, and so can `proof.timeout(seconds: ...)`")
     let values = values_in(blocks[Int(second == "sat")])
@@ -2021,4 +2076,20 @@ fn solve(p: Prover, f: Ast, proc: cap Proc):
       out.push!("{x.name} = {read_back(x.v.t, 2, values, &k)}")
     let hint = if ask.loops then ". A proof only knows about a loop what its `invariant` lines say" else ""
     let example = if out.is_empty() then "" else ", for example with {out.join(", ")}"
-    Ast.error(ask.node, "{ask.what}{who}{example}{hint}")
+    let what = "{ask.what}{who}{example}{hint}"
+    if not p.test:
+      Ast.error(ask.node, what)
+    # The test runs with these values.
+    k = 0
+    var all = if p.inputs < 0 or ask.shown.len() < p.inputs then "?" else ""
+    for x in ask.shown[0..max(0, min(p.inputs, ask.shown.len()))]:
+      all += exact(x.v.t, 2, values, &k)
+    if all.contains("?"):
+      all = "?"
+    let sure = not ask.loops
+    return quote:
+      $(ask.node)
+      $what
+      $all
+      $sure
+  nothing

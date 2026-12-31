@@ -3661,6 +3661,26 @@ int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_
 enum { MAXC = 8192 };
 static uint64_t choice[MAXC], best[MAXC]; static int nchoice, pos_; static int replay; static uint64_t rng = 0x9E3779B97F4A7C15u;
 static int verbose_args;
+// `assume` in a test leaves out inputs. `order` says to sort the lists of numbers that are made up, and with 2 also to drop what is there twice.
+enum { FINE, FAILED, SKIPPED };
+static int assuming, skipped, order, lists;
+void rt_assume(int64_t on) { assuming = on; }
+void rt_assumed(int64_t yes) { assuming = 0; if (!yes) skipped = 1; }
+static int64_t number_in(List *l, int64_t i, int64_t size, int64_t sign) {
+  uint64_t v = 0; memcpy(&v, l->p + i * size, size); int off = 64 - 8 * size; return sign ? (int64_t)(v << off) >> off : (int64_t)v;
+}
+void rt_gen_order(List *l, int64_t size, int64_t sign) {
+  if (l->n > 1) lists = 1;
+  if (!order) return;
+  int64_t kept = 0;
+  for (int64_t i = 0; i < l->n; i++) {
+    int64_t x = number_in(l, i, size, sign), k = kept, y = 0;
+    for (; k > 0; k--) { y = number_in(l, k - 1, size, sign); if (sign ? y <= x : (uint64_t)y <= (uint64_t)x) break; }
+    if (order == 2 && k > 0 && y == x) continue;
+    memmove(l->p + (k + 1) * size, l->p + k * size, (kept - k) * size); memcpy(l->p + k * size, &x, size); kept++;
+  }
+  l->n = kept;
+}
 static uint64_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
 static uint64_t draw(uint64_t fresh) {
   if (pos_ >= MAXC) return 0;
@@ -3682,15 +3702,19 @@ void rt_gen_str(Str *o) {
 }
 int64_t rt_gen_verbose(void) { return verbose_args; }
 
-typedef struct { const char *name; void (*fn)(void); int64_t kind; } Test;  // 0, 1 for a property test, 2 for a live one
+// What `@proof` in front of a test found out: whether it is proven, whether it has to fail with the values, and whether it fails without a proof;
+// why it is not proven; and the choices that make the values with which it is false.
+enum { PROVEN = 1, SURE = 2, STRICT = 4 };
+typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; } Proof;
+typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; } Test;  // 0, 1 for a property test, 2 for a live one
 static int run_once(Test *t) {
-  jmp_buf j; pos_ = 0;
-  if (setjmp(j)) { Here *h = here(); memset(h, 0, offsetof(Here, runner_)); return 1; }
-  catcher = &j; t->fn(); catcher = 0; return 0;
+  jmp_buf j; pos_ = 0; skipped = lists = 0;
+  if (setjmp(j)) { Here *h = here(); memset(h, 0, offsetof(Here, runner_)); int left_out = assuming; assuming = 0; return left_out ? SKIPPED : FAILED; }
+  catcher = &j; t->fn(); catcher = 0; return skipped ? SKIPPED : FINE;
 }
 static int try_choices(Test *t, uint64_t *c, int n) {
   if (n) memcpy(choice, c, n * sizeof *c);
-  nchoice = n; replay = 1; return run_once(t);
+  nchoice = n; replay = 1; return run_once(t) == FAILED;
 }
 static void shrink(Test *t) {
   static uint64_t c[MAXC]; int n = nchoice, budget = 4000, again = 1;
@@ -4378,18 +4402,59 @@ void rt_lock(const char *rules) {
 
 // What a worker writes down about a test, in memory that the main process sees too. The test's output is in the worker's file: `from`
 // to `mid` came before the last run, and `mid` to `to` with it.
-typedef struct { _Atomic int state; int failed, runs, worker; off_t from, mid, to; char why[1000]; } Result;
+typedef struct { _Atomic int state; int failed, runs, worker, given; off_t from, mid, to; char why[1000]; } Result;
 typedef struct { pid_t pid; int done, out; } Worker;
+// Runs a test with made-up inputs until enough of them fit, or one fails. If one does not fit, the same with sorted lists may.
+enum { ENOUGH = 200, FEW = 20, TRIES = 20000 };
+static int try_inputs(Test *t, Result *r) {
+  int property = t->kind == 1, enough = property ? ENOUGH : 1;
+  for (int tries = 0; r->runs < enough && tries < (property ? TRIES : 1); tries++) {
+    order = replay = nchoice = 0; int how = run_once(t);
+    while (how == SKIPPED && lists && order < 2) { order++; replay = 1; how = run_once(t); }
+    r->runs += how != SKIPPED; if (how == FAILED) return 1;
+  }
+  return 0;
+}
 static void test_one(Test *t, Result *r) {
-  int failed = 0, i, property = t->kind == 1;
-  rng = 0x9E3779B97F4A7C15u;
-  for (i = 0; i < (property ? 200 : 1) && !failed; i++) { replay = 0; nchoice = 0; failed = run_once(t); }
-  if (failed && property) shrink(t);
+  int property = t->kind == 1, failed = 0, choices = 0; Proof *p = t->proof;
+  rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200];
+  if (p && p->n && property) {
+    choices = p->n; memcpy(best, p->values, p->n * sizeof *best); memcpy(choice, best, p->n * sizeof *best); nchoice = p->n; replay = 1;
+    failed = run_once(t) == FAILED; r->given = failed || p->state & SURE;
+    if (!failed && r->given) { failed = 1; wrong = "it passed, although the solver says that it fails with these values. That is a mistake in `std.proof`"; }
+  }
+  if (!failed) {
+    failed = try_inputs(t, r);
+    if (failed && property) { shrink(t); choices = nchoice; }
+    else if (!failed && r->runs < (property ? FEW : 1) && !(p && p->state & PROVEN)) {
+      failed = 3; wrong = b;
+      if (property) snprintf(b, sizeof b, "only %d of %d made-up inputs fit what `assume` asks for. Make values that fit from random ones", r->runs, TRIES);
+      else snprintf(b, sizeof b, "what `assume` asks for is false, so nothing was tested");
+    }
+  }
   fflush(stdout); r->mid = lseek(1, 0, SEEK_CUR);
-  if (failed && property) { verbose_args = 1; int m = nchoice; memcpy(choice, best, m * sizeof *best); nchoice = m; replay = 1; run_once(t); verbose_args = 0; }
+  if (failed && failed != 3 && property) { verbose_args = 1; memcpy(choice, best, choices * sizeof *best); nchoice = choices; replay = 1; run_once(t); verbose_args = 0; }
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR);
-  if (failed) snprintf(r->why, sizeof r->why, "%.999s", why_failed);
-  r->failed = failed; r->runs = i;
+  if (failed) snprintf(r->why, sizeof r->why, "%.999s", wrong ? wrong : why_failed);
+  order = 0; r->failed = failed;
+}
+static int fails(Test *t, Result *r) { return r->failed || (t->proof && (t->proof->state & (PROVEN | STRICT)) == STRICT); }
+// What stands behind the name of a test, and below it
+static void show_result(Test *t, Result *r) {
+  Proof *p = t->proof; int proven = p && p->state & PROVEN, strict = p && !proven && p->state & STRICT, shrunk = t->kind == 1 && r->failed == 1;
+  printf("%s  %s", r->failed || strict ? "FAIL" : "ok  ", t->name);
+  if (shrunk && r->given) printf("  (with values from the proof:)");
+  else if (shrunk) printf("  (after %d input%s, shrunk to:)", r->runs, r->runs == 1 ? "" : "s");
+  else if (proven && !r->failed) printf("  (proven)");
+  else if (p && !r->failed) { if (t->kind == 1) printf("  (%d inputs, not proven)", r->runs); else printf("  (not proven)"); }
+  else if (!r->failed && t->kind == 1 && r->runs < ENOUGH) printf("  (%d inputs)", r->runs);
+  puts("");
+}
+static void show_why(Test *t, Result *r) {
+  Proof *p = t->proof;
+  if (r->failed) printf("      %s\n", r->why);
+  if (p && r->failed && p->state & PROVEN) puts("      this is proven, so the mistake is in `std.proof`, or it is about memory or time, which a proof leaves out");
+  if (p && !(p->state & PROVEN) && !r->given) printf("      not proven: %s\n", p->why);
 }
 static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Atomic int64_t *next, int kind, const char *rules) {
   int p[2];
@@ -4433,12 +4498,9 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
     Result *r = &rs[shown];
     if (atomic_load(&r->state) == 2) {
       int out = w[r->worker].out; copy_out(out, r->from, r->mid);
-      if (!r->failed) printf("ok    %s\n", t[shown].name);
-      else {
-        bad++;
-        if (t[shown].kind == 1 && r->failed == 1) printf("FAIL  %s  (after %d input%s, shrunk to:)\n", t[shown].name, r->runs, r->runs == 1 ? "" : "s"); else printf("FAIL  %s\n", t[shown].name);
-        copy_out(out, r->mid, r->to); printf("      %s\n", r->why);
-      }
+      show_result(&t[shown], r);
+      if (r->failed) copy_out(out, r->mid, r->to);
+      show_why(&t[shown], r); bad += fails(&t[shown], r);
       shown++; continue;
     }
     fflush(stdout);
@@ -4483,8 +4545,8 @@ int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const ch
   if (rules) rt_lock(rules);
   for (int64_t k = 0; k < n; k++) {
     if (t[k].kind == 2 && !live) { printf("skip  %s\n", t[k].name); continue; }
-    Result r = {0}; test_one(&t[k], &r); bad += r.failed;
-    printf(r.failed ? "FAIL  %s\n      %s\n" : "ok    %s\n", t[k].name, r.why);
+    Result r = {0}; test_one(&t[k], &r); bad += fails(&t[k], &r);
+    show_result(&t[k], &r); show_why(&t[k], &r);
   }
   return bad != 0;
 }
@@ -4500,6 +4562,10 @@ int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char
   if (!live) n -= lives;
   printf("%lld passed, %lld failed", (long long)(n - bad), (long long)bad);
   if (!live && lives) printf(", %lld skipped (`water test --live` runs them)", (long long)lives);
+  int64_t proven = 0, open = 0;
+  for (int64_t k = 0; k < n + (live ? 0 : lives); k++) if (t[k].proof && (live || t[k].kind != 2)) { if (t[k].proof->state & PROVEN) proven++; else open++; }
+  if (proven) printf(", %lld proven", (long long)proven);
+  if (open) printf(", %lld not proven", (long long)open);
   puts(""); return bad != 0;
 }
 

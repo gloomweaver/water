@@ -26,6 +26,13 @@ fixes things.
   [docs/syntax.md](docs/syntax.md#25-expressions).
 * `all x in xs: x > 0` and `any i in 0..n, j in i..n: f(i, j)` ask about all items of a list or numbers of a range. They stop at the first answer, and proofs understand them.
   `all` and `any` stay ordinary names everywhere else. See [docs/syntax.md](docs/syntax.md#all-and-any).
+* `@proof(search)` says which function a proof is about. It has to exist, and the proof has to call it. Editors show the proof above the function, and lead there and back.
+* `@proof` can stand in front of a test with parameters. With Z3, `water test` shows that the test holds for all values, or runs it with the values for which it does not.
+  Without Z3, it runs with random ones as before and says that it is not proven. `--require-proofs` makes that a failure. See
+  [docs/library.md](docs/library.md#a-test-that-is-also-a-proof).
+* `assume` of `std.proof` works in tests: inputs that do not fit are left out, and others are tried. Before, it did nothing there. See
+  [docs/tests.md](docs/tests.md#which-values).
+* A macro with a `Typed` parameter can take any number of arguments before it, as in `macro proof(..about, f: Typed)`, and `Ast.resolve` finds functions in structs.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
   or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).

@@ -250,7 +250,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
   let known_method = match method:
     "textDocument/formatting" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/references" | "textDocument/documentHighlight" -> true
     "textDocument/prepareRename" | "textDocument/rename" | "textDocument/documentSymbol" | "textDocument/inlayHint" | "textDocument/completion" -> true
-    "textDocument/signatureHelp" | "textDocument/codeAction" | "water/expandMacro" | "water/completeExpression" -> true
+    "textDocument/signatureHelp" | "textDocument/codeAction" | "textDocument/codeLens" | "water/expandMacro" | "water/completeExpression" -> true
     _ -> false
   if not known_method:
     refuse(id, -32601, "`{method}` is not known here")
@@ -272,6 +272,12 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
       refresh(&st, file)
       answer(id, actions(st, file, p))
       return
+    "textDocument/codeLens" if st.views.has(file):
+      # `water test` may have proven something since.
+      let links = st.views[file].x.l.host.links
+      for q in links:
+        if q.waits != "" and driver.exists(q.waits, sys.fs):
+          st.views[file].tick = -1
     _ -> ()
   refresh(&st, file)
   let v = st.views[file]
@@ -283,6 +289,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
     "textDocument/typeDefinition" -> answer(id, type_definition(st, v, pos))
     "textDocument/documentSymbol" -> answer(id, outline(v))
     "textDocument/inlayHint" -> answer(id, hints(st, v, at(p, "range")))
+    "textDocument/codeLens" -> answer(id, lenses(st, v))
     "textDocument/signatureHelp" -> answer(id, signature(v, pos))
     "textDocument/documentHighlight" -> answer(id, highlights(v, pos))
     "textDocument/references":
@@ -310,6 +317,7 @@ fn abilities() -> Json:
       m("renameProvider", obj([m("prepareProvider", b(true))])),
       m("documentSymbolProvider", b(true)),
       m("inlayHintProvider", b(true)),
+      m("codeLensProvider", obj([m("resolveProvider", b(false))])),
       m("codeActionProvider", obj([m("codeActionKinds", list([s("quickfix")]))])),
       m("completionProvider", obj([m("triggerCharacters", list([s(".")]))])),
       m("signatureHelpProvider", obj([m("triggerCharacters", list([s("("), s(",")]))])),
@@ -756,7 +764,7 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
       look.MODULE:
         what = opening(v, d.at)
       _:
-        what = comment(v.i, d.pos)
+        what = "{comment(v.i, d.pos)}{proofs_of(v, d.pos)}".trim()
   else:
     let name = word(v.i, t)
     let k = built_in(v, t, name)
@@ -925,6 +933,23 @@ fn symbol(v: View, k: Int) -> Json:
 # A type as a hint in the line shows it
 fn brief(t: Str) -> Str:
   if t.len() > 40 then cut_text(t, 37) + "..." else t
+# Above a function that a proof names: a way to that proof, and whether it held for exactly this code
+fn lenses(st: State, v: View, fs: cap Fs) -> Json:
+  var out = []
+  for q in v.x.l.host.links:
+    let to = q.item.kids[1]
+    for p in q.of:
+      continue if p.file != 1
+      let what = "{if q.proven then "proven by" else "not proven yet:"} {link_name(q)}"
+      let go = obj([m("title", s(what)), m("command", s("water.goto")), m("arguments", list([s(uri_in(st, v, to.pos.file)), point(to.pos.line - 1, units(v.i.line(to.pos), to.pos.col))]))])
+      out.push!(obj([m("range", range(v.i, p, 1)), m("command", go)]))
+  list(out)
+fn link_name(q: driver.Link) -> Str:
+  if q.item.kids[0].text == "test" then "test {q.item.kids[1].text}" else q.item.kids[1].text
+# What a hover says about the proofs of the function that is declared at `p`
+fn proofs_of(v: View, p: Pos) -> Str:
+  v.x.l.host.links.filter(q => q.of.any(x => notes.key(x) == notes.key(p))).map(q => "\n\n{if q.proven then "Proven by" else "Not proven yet:"} `{link_name(q)}`").join("")
+
 fn hints(st: State, v: View, r: Json) -> Json:
   let from = int_at(r, "start.line") + 1
   let to = int_at(r, "end.line") + 1
