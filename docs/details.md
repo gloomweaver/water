@@ -372,6 +372,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `fmt` | the formatter |
 | `migrate`, `change`, `from_0_4` | `water migrate`, edits that keep the rest of a text, and what 0.5 changed |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
+| `cshow` | how an editor shows what comes from a C header |
 | `repair`, `known` | reading unfinished text, a list of the built-in names |
 | `embed` | writes the library and the runtime into the compiler |
 

@@ -5,7 +5,7 @@ Everything except the colors comes from the compiler itself, which the extension
 * Errors and warnings while you type, with repairs for some of them
 * Go to definition, also into the standard library; references and rename
 * The type of every variable that does not say it, and the capabilities that a call gets by itself: `total(items, log)`
-* Hover, completion, the parameters of a call, the outline
+* Hover, completion, the parameters of a call, the outline. All but the outline also work for the names of C headers
 * What a macro stands for: "Water: Expand Macro" shows the code of the call at the cursor beside it, and hovering over the call shows the start
 * `water fmt` as the formatter
 * Debugging: breakpoints with conditions in Water, steps, values, expressions, and the capabilities of a function

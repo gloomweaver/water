@@ -22,6 +22,7 @@ const OP = 4
 struct Tok:
   kind: Int
   s: Str
+  row: Int = 0  # the line of the text that it stands in, from 0
 
 fn is_word(c: U8) -> Bool:
   c >= 65 and c <= 90 or c >= 97 and c <= 122 or reader.is_digit(c) or c == 95 or c == 36 or c >= 128
@@ -32,25 +33,27 @@ fn lex(s: Str) -> [Tok]:
   var out = []
   let n = s.len()
   var i = 0
+  var row = 0
   while i < n:
     let c = s[i]
     let from = i
     if c <= 32:
+      row += Int(c == 10)
       i += 1
     else if reader.is_digit(c) or c == 46 and i + 1 < n and reader.is_digit(s[i + 1]):
       let hex = s[i..min(i + 2, n)] == "0x"
       while i < n and (is_word(s[i]) and s[i] < 128 or s[i] == 46 or (s[i] == 43 or s[i] == 45) and is_exponent(s[i - 1]) and not hex):
         i += 1
-      out.push!(Tok(kind: NUM, s: s[from..i]))
+      out.push!(Tok(kind: NUM, s: s[from..i], row: row))
     else if is_word(c):
       while i < n and is_word(s[i]):
         i += 1
-      out.push!(Tok(kind: ID, s: s[from..i]))
+      out.push!(Tok(kind: ID, s: s[from..i], row: row))
     else if c == 34 or c == 39:
       i += 1
       while i < n and s[i] != c:
         i += if s[i] == 92 then 2 else 1
-      out.push!(Tok(kind: if c == 34 then STR else CHR, s: s[from + 1..min(i, n)]))
+      out.push!(Tok(kind: if c == 34 then STR else CHR, s: s[from + 1..min(i, n)], row: row))
       i += 1
     else:
       let len = match s[i..min(i + 2, n)]:
@@ -58,7 +61,7 @@ fn lex(s: Str) -> [Tok]:
         ".." -> if s[i..min(i + 3, n)] == "..." then 3 else 1
         _ -> 1
       i += len
-      out.push!(Tok(kind: OP, s: s[from..i]))
+      out.push!(Tok(kind: OP, s: s[from..i], row: row))
   out
 
 # The bytes of a C string or character literal
@@ -208,6 +211,13 @@ struct Parser:
   defines: Map<Str, [Tok]> = Map()
   funs: Map<Str, prog.CFun> = Map()
   lib: Str = ""  # that the header here belongs to
+  # For an editor, if `keep` is on: where names stand. `rows` has the place of each line of `t`.
+  keep: Bool = false
+  files: [Str] = []
+  rows: [prog.Place] = []
+  places: Map<Str, prog.Place> = Map()  # `#name` for a `#define`, `struct tag`, `struct tag.member`, and all others by their names
+  from: Int = 0  # where the declaration at hand begins
+  names: [Str] = []  # of the parameters that were read last
 
   fn is_at(self, s: Str, k: Int) -> Bool:
     let i = self.p + k
@@ -223,6 +233,13 @@ struct Parser:
   fn id(self) -> Str:
     return self.t[self.p].s if self.p < self.t.len() and self.t[self.p].kind == ID
     ""
+  # Notes that `key` is declared by the token `at`, in something that begins at the token `from`. The first place counts, because later ones
+  # only repeat it.
+  fn place(self: inout Self, key: Str, at: Int, from: Int):
+    return if not self.keep or self.places.has(key) or at >= self.t.len()
+    let x = self.rows[self.t[at].row]
+    let y = self.rows[self.t[from].row]
+    self.places.set!(key, prog.Place(file: x.file, line: x.line, from: if y.file == x.file and y.line <= x.line then y.line else x.line))
   # Skips a bracketed group that starts here.
   fn skip_group(self: inout Self):
     var depth = 0
@@ -319,7 +336,8 @@ struct Parser:
       self.p += 1
     let key = word + " " + name
     if self.sees("{{"):
-      var r = self.members!()
+      self.place!(key, self.p - 1, self.from)
+      var r = self.members!(key)
       self.extras!()
       if word == "union":
         r.why = ", which is a union"
@@ -335,19 +353,20 @@ struct Parser:
         return true
     false
   # The members between `{` and `}`
-  fn members(self: inout Self) -> Record:
+  fn members(self: inout Self, key: Str) -> Record:
     let from = self.p + 1
     self.skip_group!()
     let end = self.p
     self.p = from
     var out = []
-    let r = self.member_list!(end - 1, &out)
+    let r = self.member_list!(key, end - 1, &out)
     self.p = end
     match r:
       () -> Record(members: out, why: if out.is_empty() then ", which has no members" else "")
       u: Unread -> Record(members: [], why: ", which has " + (if u.msg == "" then "a member that this version cannot read" else u.msg))
-  fn member_list(self: inout Self, end: Int, out: inout [Member]) -> () | Unread:
+  fn member_list(self: inout Self, key: Str, end: Int, out: inout [Member]) -> () | Unread:
     while self.p < end:
+      let from = self.p
       let base = self.specs!()?
       return Unread(msg: "a member without a name") if self.sees(";")
       while true:
@@ -357,6 +376,8 @@ struct Parser:
         return Unread(msg: "a bit field") if self.sees(":")
         self.extras!()
         return Unread() if d.name == ""
+        if self.keep:
+          self.place!(key + "." + d.name, self.p - 1, from)
         out.push!(Member(name: d.name, ty: d.ty))
         break if self.eat!(";")
         return Unread() if not self.eat!(",")
@@ -375,6 +396,7 @@ struct Parser:
     while not self.eat!("}}"):
       let n = self.id()
       return Unread() if n == ""
+      self.place!(n, self.p, self.p)
       self.p += 1
       self.extras!()
       if self.eat!("="):
@@ -452,6 +474,7 @@ struct Parser:
       return pointer(e, constant)
     return ty if not self.eat!("(")
     var all = [ty]
+    var names = []
     var variadic = false
     if self.sees("void") and self.is_at(")", 1):
       self.p += 1
@@ -463,15 +486,26 @@ struct Parser:
       let d = self.declarator!(s.ty, s.constant, depth + 1)?
       self.extras!()
       if d.ty.kind == prog.C_FN then all.push!(pointer(d.ty, false)) else all.push!(d.ty)
+      if self.keep:
+        names.push!(d.name)
       continue if self.sees(")")
       return Unread() if not self.eat!(",")
+    self.names = names
     CTy(kind: prog.C_FN, flag: variadic, inner: all)
 
   fn declaration(self: inout Self, mac: Bool) -> () | Unread:
     return Unread() if self.sees("_Static_assert") or self.sees("static_assert")
+    self.from = self.p
     let base = self.specs!()?
     while not self.eat!(";"):
+      self.names = []
+      let start = self.p
       let d = self.declarator!(base.ty, base.constant, 0)?
+      if self.keep and d.name != "":
+        var at = start
+        while at < self.p and (self.t[at].kind != ID or self.t[at].s != d.name):
+          at += 1
+        self.place!(d.name, at, self.from)
       var sym = self.extras!()
       return Unread() if d.name == ""
       if base.typedef:
@@ -483,7 +517,7 @@ struct Parser:
         else if mac and sym.starts_with("_"):
           sym = sym[1..]
         let all = d.ty.inner
-        self.funs.set!(d.name, prog.CFun(home: "", sym: sym, params: all[1..], ret: all[0], variadic: d.ty.flag, lib: self.lib))
+        self.funs.set!(d.name, prog.CFun(home: "", sym: sym, params: all[1..], ret: all[0], variadic: d.ty.flag, lib: self.lib, names: self.names))
       if self.sees("{{"):
         self.skip_group!()
         return ()
@@ -769,8 +803,9 @@ fn owner(all: [Owner], file: Str) -> Str:
   ""
 
 # Adds the declarations in a header to the tables of the program. `flags` may hold `-I` folders and `-D` definitions.
+# With `keep`, the module also says where each name is declared, for an editor.
 # The folder `dir` of the program comes first for `"name.h"` and last for `<name.h>`, so that its headers can include others of the same name.
-fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: Pos, owners: [Owner], env: cap Env, proc: cap Proc) -> Map<Str, prog.Decl> | IoError:
+fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: Pos, owners: [Owner], keep: Bool, env: cap Env, proc: cap Proc) -> prog.Module | IoError:
   let here = if dir == "" then "." else dir
   var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c"]
   # A header next to the Water code could give any function the name of one from a library. So it says nothing about who has a function, and is not
@@ -787,7 +822,7 @@ fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos:
   if out.code != 0:
     let errors = out.err.lines().filter(l => l.contains("error"))
     return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
-  var c = Parser(t: [])
+  var c = Parser(t: [], keep: keep)
   let order = read_lines(&c, out.out, owners)
   c.all!(env.platform().starts_with("macos"))
   add_all(&p, c, order, home, pos)
@@ -797,9 +832,25 @@ fn read_lines(c: inout Parser, s: Str, owners: [Owner]) -> [Str]:
   var order = []
   var lib = ""
   var code = ""
+  var known = Map<Str, Int>()
+  var here = prog.Place()
   for l in s.lines():
+    if c.keep:
+      if l.starts_with("# "):
+        # `# 12 "stdlib.h"` stands before line 12.
+        let file = l.split("\"")
+        if file.len() > 1:
+          let k = known.get(file[1]) ?? c.files.len()
+          if k == c.files.len():
+            c.files.push!(file[1])
+            known.set!(file[1], k)
+          here = prog.Place(file: k, line: (file[0][2..].trim().parse_int() ?? 1) - 1)
+      else:
+        here.line += 1
     if not l.starts_with("#"):
       code += l + "\n"
+      if c.keep:
+        c.rows.push!(here)
     else if l.starts_with("#define "):
       let d = l[8..]
       var n = 0
@@ -808,22 +859,27 @@ fn read_lines(c: inout Parser, s: Str, owners: [Owner]) -> [Str]:
       if n == d.len() or d[n] != 40:
         c.defines.set!(d[0..n], lex(d[n..]))
         order.push!(d[0..n])
+        if c.keep:
+          c.places.set!("#" + d[0..n], prog.Place(file: here.file, line: here.line, from: here.line))
     else if l.starts_with("# ") and not owners.is_empty():
       let file = l.split("\"")
       let now = if file.len() > 1 then owner(owners, file[1]) else lib
       if now != lib:
         lib = now
         code += "__water_lib {if lib == "" then ";" else lib}\n"
+        c.rows.push!(here)
     else if l.starts_with("#undef "):
       c.defines.remove!(l[7..].trim())
     else if l.starts_with("#pragma pack"):
       let a = l[12..].replace("(", "").replace(")", "").trim()
       code += if a == "" or a.starts_with("pop") then "__water_pack off\n" else "__water_pack on\n"
+      c.rows.push!(here)
   c.t = lex(code)
   order
 
-fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> Map<Str, prog.Decl>:
+fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> prog.Module:
   var out = Map()
+  var places = Map<Str, prog.Place>()
   let types = c.types.keys().sort()
   let names = Names(structs: c.structs, names: name_structs(c, types))
   for e in c.structs.entries:
@@ -834,27 +890,43 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
       )
       p.structs.push!(prog.Struct(generics: [], fields: fields, funs: Map()))
       out.set!(t.name, prog.Decl(kind: prog.STRUCT, at: p.structs.len() - 1))
+      if c.keep:
+        # `typedef struct { ... } name;` has its name at the end.
+        copy_place(c, if e.key.contains("#") then t.name else e.key, t.name, &places)
+        for m in e.value.members:
+          copy_place(c, e.key + "." + m.name, t.name + "." + m.name, &places)
   for n in types:
     let to = names.water(c.types[n])
     if to != "" and to != n:
       p.aliases.push!(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
       out.set!(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
+      copy_place(c, n, n, &places)
   for e in c.consts.entries:
     let v = integer(e.value)
     if v is Value:
       add_const(&p, &out, e.key, v, pos)
+      copy_place(c, e.key, e.key, &places)
   # A `#define` may give a function another name.
   for n in order:
     if c.defines.has(n):
       let d = c.defines[n]
       match c.constant(d, 0):
-        v: Value -> add_const(&p, &out, n, v, pos)
+        v: Value:
+          add_const(&p, &out, n, v, pos)
+          copy_place(c, "#" + n, n, &places)
         None:
           if d.len() == 1 and d[0].kind == ID and c.funs.has(d[0].s):
             add_fun(&p, &out, n, c.funs[d[0].s], names, home)
+            copy_place(c, "#" + n, n, &places)
   for e in c.funs.entries:
     add_fun(&p, &out, e.key, e.value, names, home)
-  out
+    copy_place(c, e.key, e.key, &places)
+  prog.Module(name: home, decls: out, places: places, files: c.files)
+# The declaration `key` is known as `name` in Water.
+fn copy_place(c: Parser, key: Str, name: Str, places: inout Map<Str, prog.Place>):
+  let x = c.places.get(key)
+  if x is prog.Place:
+    places.set!(name, x)
 fn name_structs(c: Parser, types: [Str]) -> Map<Str, Str>:
   var out = Map<Str, Str>()
   for key in c.structs.keys():
@@ -878,5 +950,5 @@ fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Valu
   out.set!(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
 fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):
   let params = f.params.map(t => names.fix(t))
-  p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic, lib: f.lib))
+  p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic, lib: f.lib, names: f.names))
   out.set!(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))

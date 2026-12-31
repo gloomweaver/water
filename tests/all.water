@@ -93,10 +93,12 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
   if wanted(parts, "damaged"):
     damaged(&jobs)?
   if wanted(parts, "editor"):
+    sys.fs.write(set.dir + "/shape.h", sys.fs.read("tests/editor/shape.h")?)?
     for c in cases(sys.fs.read("tests/editor/lint.txt")?):
       jobs.push!(Job(kind: "lint", name: c.name, src: c.src, want: c.want))
     for c in cases(sys.fs.read("tests/editor/answers.txt")?):
       jobs.push!(Job(kind: "answer", name: c.name, src: c.src, want: c.want))
+    jobs.push!(Job(kind: "library answers", name: "the headers of `c_libs` in an editor"))
     for c in cases(sys.fs.read("tests/editor/still.txt")?):
       jobs.push!(Job(kind: "still", name: c.name, src: c.src, want: c.want))
     # Going on after errors finds the first one too, and invents none.
@@ -244,6 +246,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "colors" -> colors(set)
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
+    "library answers" -> library_answers(j, set)
     "still" -> still(j, set)
     "option" -> option(j, set, w)
     "deep" -> deep(j, set, w)
@@ -1161,8 +1164,11 @@ fn still(j: Job, set: Setup, sys: cap System) -> Str | Fail:
     return if part.split("\"severity\":").len() == want.len() + 1 then "" else "  too many problems: {part}"
   "  no problems were published: {o.out}"
 
-# Opens a document and asks one question about it.
+# Opens a document and asks one question about it. A line `without ...` says what the answer must not have.
 fn answer(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  asked(j, set, set.dir)
+# The document is in the folder `dir`.
+fn asked(j: Job, set: Setup, dir: Str, sys: cap System) -> Str | Fail:
   let line = j.src.find("\n") ?? 0
   let question = j.src[0..line].split(" ")
   let marked = j.src[line + 1..j.src.len()]
@@ -1173,7 +1179,7 @@ fn answer(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   for i in 0..last.len():
     # A character counts once, or twice if it takes four bytes.
     column += Int(last[i] & 0xc0 != 0x80) + Int(last[i] >= 0xf0)
-  let uri = "file://{set.dir}/open.water"
+  let uri = "file://{dir}/open.water"
   let text = json.Json(value: marked.replace("¦", "")).write()
   let new = question.get(1) ?? "renamed"
   let method = if question[0].contains("/") then question[0] else "textDocument/" + question[0]
@@ -1194,9 +1200,28 @@ fn answer(j: Job, set: Setup, sys: cap System) -> Str | Fail:
     if question[0].contains("/"):
       got = got.replace("\\n", "\n").replace("\\\"", "\"")
     for want in j.want.lines():
-      return "  want {want}\n  got  {got}" if not got.contains(want)
+      let bad = if want.starts_with("without ") then got.contains(want[8..]) else not got.contains(want)
+      return "  want {want}\n  got  {got}" if bad
     return ""
   "  no answer"
+
+# The headers of `c_libs` answer as others do.
+fn library_answers(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/editor-project"
+  path.make_dirs(dir + "/shapes/include/more")?
+  sys.fs.write(dir + "/project.water", "project:\n  main: \"open.water\"\napp:\n  caps: [Stdio, Ffi.Unsafe]\nc_libs:\n  shapes:\n    path: \"shapes\"\n    include: [\"include\"]\n")?
+  sys.fs.write(dir + "/shapes/include/more/shapes.h", "#include \"part.h\"\n")?
+  sys.fs.write(dir + "/shapes/include/more/part.h", "// How large it is\nlong size_of(int w, int h);\n")?
+  let program = "#import \"more/shapes.h\" as c\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  "
+  let how = "fn size_of(w: Int, h: Int, ffi: cap Ffi.Unsafe.limit(lib: \"shapes\")) -> Int"
+  for c in [
+    ["completion\n{program}let n = c.¦\n", "\"label\":\"size_of\",\"kind\":3,\"sortText\":\"0size_of\""],
+    ["hover\n{program}io.print(str(c.size¦_of(1, 2)))\n", json.Json(value: how).write()[1..how.len()]],
+    ["definition\n{program}io.print(str(c.size¦_of(1, 2)))\n", "/shapes/include/more/part.h\",\"range\":{{\"start\":{{\"line\":1,\"character\":5}}"]
+  ]:
+    let bad = asked(Job(kind: "", name: "", src: c[0], want: c[1]), set, dir)?
+    return bad if bad != ""
+  ""
 
 # ------------------------------------------------------------- syntax
 

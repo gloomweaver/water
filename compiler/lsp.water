@@ -15,6 +15,7 @@ import driver
 import look
 import tidy
 import known
+import cshow
 import manifest
 import limits
 import fmt
@@ -620,10 +621,120 @@ fn preview(st: State, v: View, p: Pos, sys: cap driver.System) -> Str?:
 fn encoded(uri: Str) -> Str:
   uri_of(uri)[7..uri_of(uri).len()]
 
+# ---- names from C headers
+
+# A name from a header at a place in the open file
+fn c_at(v: View, p: Pos) -> look.FromC?:
+  let t = word_at(v.i, p)?
+  v.i.from_c.get(notes.key(t.pos))
+# How a declaration reads in Water
+fn c_shown(v: View, c: look.FromC) -> Str:
+  let p = v.x.l.p
+  let d = p.mods[c.module].decls.get(c.name) else:
+    return ""
+  match d.kind:
+    prog.C_FUN -> cshow.function(c.name, p.c_funs[d.at])
+    prog.CONST -> cshow.constant(p.consts[d.at])
+    prog.ALIAS -> "type " + c.name + " = " + cshow.type_name(p.aliases[d.at].ty)
+    prog.STRUCT:
+      let fields = p.structs[d.at].fields
+      for f in fields:
+        return cshow.field(f) if f.name.s == c.field
+      "struct {c.name}:\n" + fields.map(f => "  " + cshow.field(f)).join("\n")
+    _ -> ""
+fn c_place(v: View, c: look.FromC) -> prog.Place?:
+  v.x.l.p.mods[c.module].places.get(if c.field == "" then c.name else c.name + "." + c.field)
+fn c_word(c: look.FromC) -> Str:
+  if c.field == "" then c.name else c.field
+# The lines of the header, or none if it is not a file
+fn c_lines(v: View, c: look.FromC, at: prog.Place, fs: cap Fs) -> [Str]:
+  let file = v.x.l.p.mods[c.module].files.get(at.file) ?? "<"
+  return [] if file.starts_with("<")
+  cshow.lines_of(fs.read(file) ?? "")
+fn c_hover(v: View, c: look.FromC, fs: cap Fs) -> Str:
+  var out = "```water\n{c_shown(v, c)}\n```"
+  let p = v.x.l.p
+  let d = p.mods[c.module].decls.get(c.name)
+  if d is prog.Decl and d.kind == prog.C_FUN:
+    let why = cshow.trouble(p.c_funs[d.at])
+    if why != "":
+      out += "\n\nThis function cannot be called from Water: {why}."
+  let at = c_place(v, c) else:
+    return out
+  let lines = c_lines(v, c, at)
+  let how = if d is prog.Decl and d.kind == prog.C_FUN then cshow.declaration(lines, at, c.name) else ""
+  if how != "":
+    out += "\n\n```c\n{how}\n```"
+  let what = cshow.comment(lines, at, c_word(c))
+  if what == "" then out else out + "\n\n" + what
+# The C compiler names a header as it was found, such as `include/../a.h`.
+fn whole_path(file: Str, fs: cap Fs) -> Str | FsError:
+  if file.starts_with("/") and not file.contains("/../") then file else fs.real_path(file)
+fn c_location(v: View, c: look.FromC, fs: cap Fs) -> Json:
+  let at = c_place(v, c) else:
+    return Json()
+  let lines = c_lines(v, c, at)
+  return Json() if at.line < 1 or at.line > lines.len()
+  let file = whole_path(v.x.l.p.mods[c.module].files[at.file]) else:
+    return Json()
+  let l = lines[at.line - 1]
+  # The name is not there if a macro of the header makes it.
+  let from = cshow.find_name(l, c_word(c))
+  let k = from ?? 0
+  let end = if from is Int then k + c_word(c).len() else 0
+  let line = at.line - 1
+  obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(line, units(l, look.width(l[0..k]) + 1))), m("end", point(line, units(l, look.width(l[0..end]) + 1)))]))])
+# What an imported header has. What stands in its own folder comes before what it includes from elsewhere, and names that C reserves for
+# the system come last, or not at all if they begin with `__` and nobody asks for them.
+fn c_names(v: View, module: Int, typed: Str, out: inout [Json], fs: cap Fs):
+  let p = v.x.l.p
+  let mod = p.mods[module]
+  let home = driver.folder(c_file(mod))
+  var files = Map<Int, [Str]>()
+  for e in mod.decls.entries:
+    let name = e.key
+    let d = e.value
+    continue if name.starts_with("__") and not typed.starts_with("__")
+    continue if d.kind == prog.C_FUN and cshow.trouble(p.c_funs[d.at]) != ""
+    let c = look.FromC(module: module, name: name)
+    var what = ""
+    var order = "1"
+    let at = c_place(v, c)
+    if at is prog.Place:
+      let file = mod.files.get(at.file) ?? "<"
+      # What the compiler itself defines, such as `linux`
+      continue if file.starts_with("<")
+      if home != "" and file.starts_with(home) and (d.kind == prog.C_FUN or driver.folder(file) == home):
+        order = "0"
+      if not files.has(at.file):
+        files.set!(at.file, c_lines(v, c, at))
+      what = cut_doc(cshow.short(cshow.comment(files[at.file], at, name)))
+    if name.starts_with("_"):
+      order = "2"
+    let kind = match d.kind:
+      prog.C_FUN -> 3
+      prog.STRUCT -> 22
+      prog.CONST -> 21
+      _ -> 7
+    out.push!(entry(name, kind, if d.kind == prog.STRUCT then "struct " + name else cut_doc(c_shown(v, c)), what, order))
+fn cut_doc(t: Str) -> Str:
+  if t.len() > 300 then cut_text(t, 297) + "..." else t
+# The header that the program names, or nothing if it is not known where it is
+fn c_file(m: prog.Module) -> Str:
+  let header = m.name.split("#")[1]
+  for f in m.files:
+    return f if f == header or f.ends_with("/" + header)
+  ""
+
 fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
   let more = preview(st, v, p)
   let t = target(v.i, p) else:
     return if more is Str then obj([m("contents", obj([m("kind", s("markdown")), m("value", s(more))]))]) else Json()
+  let given = v.x.g.notes.given.get(notes.key(t.pos))
+  let c = c_at(v, p)
+  if c is look.FromC:
+    let gets = if given is notes.Given then "\n\nGets " + given_names(v, given, true) + " without naming it." else ""
+    return obj([m("contents", obj([m("kind", s("markdown")), m("value", s(c_hover(v, c) + gets))])), m("range", range(v.i, t.pos, t.len))])
   var how = ""
   var what = ""
   if t.def >= 0:
@@ -645,7 +756,6 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
       let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
       return Json() if not has_type(v, ty)
       how = name + ": " + shown(v, ty)
-  let given = v.x.g.notes.given.get(notes.key(t.pos))
   if given is notes.Given:
     what += (if what == "" then "" else "\n\n") + "Gets " + given_names(v, given, true) + " without naming it."
   if more is Str:
@@ -721,9 +831,14 @@ fn location(st: State, v: View, p: Pos, len: Int, fs: cap Fs) -> Json:
 fn definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
   let t = target(v.i, p) else:
     return Json()
+  let c = c_at(v, p)
+  return c_location(v, c) if c is look.FromC
   return Json() if t.def < 0
   let d = v.i.defs[t.def]
   if d.kind == look.MODULE:
+    if d.at >= 0 and v.x.l.p.mods[d.at].is_c():
+      let file = whole_path(c_file(v.x.l.p.mods[d.at]))
+      return obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(0, 0)), m("end", point(0, 0))]))]) if file is Str
     let home = if d.at >= 0 then v.x.l.homes[d.at] else -1
     return location(st, v, Pos(file: home, line: 1, col: 1), 0) if home >= 0
   location(st, v, d.pos, look.width(d.name))
@@ -738,6 +853,10 @@ fn type_definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
 fn add_types(st: State, v: View, t: Int, out: inout [Json], fs: cap Fs):
   let i = v.x.g.ts.all[t]
   match i.kind:
+    types.STRUCT if v.x.l.p.mods[i.module].is_c():
+      let c = c_location(v, look.FromC(module: i.module, name: types.short(i.id)))
+      if c.get("uri") is Json:
+        out.push!(c)
     types.STRUCT | types.CAP:
       let k = v.i.heads.get(str(i.module) + " " + i.id[last_colon(i.id)..])
       if k is Pos:
@@ -874,7 +993,7 @@ fn cut_text(t: Str, most: Int) -> Str:
 
 # ---- the call around a place
 
-fn signature(v: View, p: Pos) -> Json:
+fn signature(v: View, p: Pos, fs: cap Fs) -> Json:
   # Backwards to the bracket that is still open
   var line = p.line
   var l = v.i.line(p)
@@ -919,7 +1038,27 @@ fn signature(v: View, p: Pos) -> Json:
     return Json()
   var how = ""
   var what = ""
-  if t.def >= 0:
+  var most = commas
+  let c = c_at(v, t.pos)
+  if c is look.FromC:
+    let p = v.x.l.p
+    let decls = p.mods[c.module].decls
+    var d = decls[c.name]
+    if d.kind == prog.ALIAS:
+      d = decls.get(cshow.type_name(p.aliases[d.at].ty)) ?? d
+    match d.kind:
+      prog.C_FUN:
+        how = c_shown(v, c)
+        if p.c_funs[d.at].variadic:
+          most = p.c_funs[d.at].params.len()
+      prog.STRUCT:
+        how = c.name + "(" + p.structs[d.at].fields.map(cshow.field).join(", ") + ")"
+      _:
+        return Json()
+    let at = c_place(v, c)
+    if at is prog.Place:
+      what = cshow.comment(c_lines(v, c, at), at, c.name)
+  else if t.def >= 0:
     let d = v.i.defs[t.def]
     match d.kind:
       look.FUN | look.METHOD | look.OP | look.MACRO:
@@ -939,7 +1078,7 @@ fn signature(v: View, p: Pos) -> Json:
   let method = t.def >= 0 and v.i.defs[t.def].pos.file == 0 and is_helper(v.i.defs[t.def].name)
   if ps.len() > 0 and (method or ps[0] == "self" or ps[0].starts_with("self:")):
     ps = ps[1..]
-  obj([m("signatures", list([obj([m("label", s(how)), m("documentation", obj([m("kind", s("markdown")), m("value", s(what))])), m("parameters", list(ps.map(x => obj([m("label", s(x))]))))])])), m("activeSignature", n(0)), m("activeParameter", n(commas))])
+  obj([m("signatures", list([obj([m("label", s(how)), m("documentation", obj([m("kind", s("markdown")), m("value", s(what))])), m("parameters", list(ps.map(x => obj([m("label", s(x))]))))])])), m("activeSignature", n(0)), m("activeParameter", n(min(commas, most)))])
 fn fields(v: View, d: look.Def) -> Str:
   return "" if d.at < 0
   var out = []
@@ -1158,7 +1297,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     if owner is Int:
       members(v, owner, &out)
     else:
-      statics(v, before[0..from - 1], &out)
+      statics(v, before[0..from - 1], l[from..end], &out)
     return list(out)
   let k = v.i.scope.len()
   var seen = Map<Str, Bool>()
@@ -1237,6 +1376,9 @@ fn members(v: View, t: Int, out: inout [Json]):
       if i.id == "::Arc":
         out.push!(entry("value", 5, shown(v, i.parts[0]), "The value. Changing it copies it first if others have it, too.", "0"))
       for f in d.fields:
+        if p.mods[i.module].is_c():
+          out.push!(entry(f.name.s, 5, cshow.field(f), "", "0"))
+          continue
         continue if f.private and i.module != p.mods.len() - 1
         add_def(v, f.name.pos, "0", &out)
       for f in d.funs.values():
@@ -1282,7 +1424,7 @@ fn add_def(v: View, p: Pos, order: Str, out: inout [Json]):
   if d >= 0:
     out.push!(declared(v, v.i.defs[d], order))
 # What a module or a type has behind its `.`
-fn statics(v: View, before: Str, out: inout [Json]):
+fn statics(v: View, before: Str, typed: Str, out: inout [Json], fs: cap Fs):
   var k = before.len()
   # `Map<Int, Str>.`
   if k > 0 and before[k - 1] == 62:
@@ -1300,6 +1442,9 @@ fn statics(v: View, before: Str, out: inout [Json]):
   let me = p.mods.len() - 1
   let m = p.mods[me].imports.get(name)
   if m is Int:
+    if p.mods[m].is_c():
+      c_names(v, m, typed, &out)
+      return
     for d in v.i.defs:
       if d.pos.file == v.x.l.homes[m] and d.parent < 0 and d.kind != look.MODULE and d.kind != look.TEST and d.kind != look.MACRO:
         out.push!(declared(v, d, "0"))

@@ -51,6 +51,12 @@ struct Ref:
   change: Bool = false
   both: Int = -1
 
+# A name from a C header, or a member of a struct from there. No file of the program declares it.
+struct FromC:
+  module: Int
+  name: Str
+  field: Str = ""
+
 struct Warning:
   code: Str
   pos: Pos
@@ -77,6 +83,7 @@ struct Index:
   refs: [Ref] = []
   def_at: Map<Int, Int> = Map<Int, Int>()
   ref_at: Map<Int, Int> = Map<Int, Int>()
+  from_c: Map<Int, FromC> = Map<Int, FromC>()  # by the place of the name
   heads: Map<Str, Pos> = Map<Str, Pos>()  # of structs, capabilities and bundles
   lines: [[Str]] = []  # of each file
   # The place that is asked about, and what was in scope there
@@ -150,9 +157,34 @@ struct Index:
 
   fn def_of(self, pos: Pos?) -> Int:
     if pos is Pos then self.def_at.get(notes.key(pos)) ?? -1 else -1
+  # What comes from a C header has the place of its `#import`, which declares only the name of the header.
+  fn item_of(self, pos: Pos?) -> Int:
+    let i = self.def_of(pos)
+    if i >= 0 and self.defs[i].kind == MODULE then -1 else i
+  # Notes that the name at `pos` comes from a C header.
+  fn c_name(self: inout Self, p: prog.Prog, pos: Pos, mark: Int, c: FromC):
+    if mark == 0 and p.mods[c.module].is_c() and self.stands(pos, if c.field == "" then c.name else c.field):
+      self.from_c.set!(notes.key(pos), c)
+  fn c_field(self: inout Self, x: Look, pos: Pos, mark: Int, owner: Int, field: Str):
+    let i = x.g.ts.all[owner]
+    if i.kind == types.STRUCT and i.decl >= 0:
+      self.c_name!(x.l.p, pos, mark, FromC(module: i.module, name: types.short(i.id), field: field))
+  fn c_member(self: inout Self, x: Look, m: ast.Member, mark: Int):
+    let owner = x.g.notes.owners.get(notes.key(m.at))
+    if owner is Int:
+      self.c_field!(x, m.at, mark, owner, m.name)
+      return
+    let n = self.dotted(m.of[0])
+    if n.s != "":
+      self.c_path!(x.l.p, n.s + "." + m.name, n.mark, m.at)
+  # `name` has the alias of the header in front.
+  fn c_path(self: inout Self, p: prog.Prog, name: Str, mark: Int, pos: Pos):
+    let f = p.find(self.module, name, mark)
+    if f is prog.Found:
+      self.c_name!(p, pos, mark, FromC(module: f.module, name: f.name))
   fn global(self, p: prog.Prog, name: Str, mark: Int) -> Int:
     let f = p.find(self.module, name, mark)
-    return self.def_of(self.place(p, f)) if f is prog.Found
+    return self.item_of(self.place(p, f)) if f is prog.Found
     -1
   fn place(self, p: prog.Prog, f: prog.Found) -> Pos?:
     match f.decl.kind:
@@ -199,6 +231,8 @@ struct Index:
         else if name != part and def < 0 or self.imports(p, part, mark) and name != part:
           def = self.import_of(p, part, mark)
       self.refer!(at, part, mark, def, false)
+      if def < 0 and whole == name and whole != part:
+        self.c_path!(p, name, mark, at)
       at.col += width(part) + 1
       whole += "."
   fn imports(self, p: prog.Prog, name: Str, mark: Int) -> Bool:
@@ -247,11 +281,11 @@ struct Index:
   fn member(self, x: Look, m: ast.Member) -> Int:
     let owner = x.g.notes.owners.get(notes.key(m.at))
     if owner is Int:
-      let i = self.def_of(member_pos(x, owner, m.name))
+      let i = self.item_of(member_pos(x, owner, m.name))
       return i if i >= 0
     let f = self.static(x.l.p, m.of[0])
     if f is prog.Found:
-      return self.def_of(part_pos(x.l.p, f.decl, m.name))
+      return self.item_of(part_pos(x.l.p, f.decl, m.name))
     let n = self.dotted(m.of[0])
     return -1 if n.s == ""
     self.global(x.l.p, n.s + "." + m.name, n.mark)
@@ -271,7 +305,7 @@ struct Index:
           return -1 if self.defs[i].kind != METHOD and self.defs[i].kind != FUN
           d = prog.Decl(kind: prog.FUN, at: self.defs[i].at)
     match d.kind:
-      prog.STRUCT -> self.def_of(part_pos(p, d, label))
+      prog.STRUCT -> self.item_of(part_pos(p, d, label))
       prog.FUN -> self.def_of(param_pos(p.funs[d.at], label))
       _ -> -1
 
@@ -329,6 +363,8 @@ struct Index:
       m: ast.Member:
         let to = self.member(x, m)
         self.refer!(m.at, m.name, walk.head_mark(e), to, false)
+        if to < 0:
+          self.c_member!(x, m, walk.head_mark(e))
         self.as_value!(m.at, to)
         let n = m.of[0].kind
         if n is Name:
@@ -354,6 +390,9 @@ struct Index:
         for a in c.args:
           if a.label != "":
             self.refer!(a.at, a.label, 0, self.labelled(x, c.of[0], a.label), false)
+            let f = self.static(x.l.p, c.of[0])
+            if f is prog.Found and f.decl.kind == prog.STRUCT:
+              self.c_name!(x.l.p, a.at, 0, FromC(module: f.module, name: f.name, field: a.label))
         let place = call_place(c.of[0])
         for q in x.g.notes.passes.get(place) ?? []:
           self.passes!(self.local(q.name), q)
@@ -402,8 +441,10 @@ struct Index:
         self.bind!(a.name, Def(name: "", kind: LOCAL, pos: a.name.pos, typed: true))
         for f in a.fields:
           let owner = x.g.notes.owners.get(notes.key(f.name.pos))
-          let field = if owner is Int then self.def_of(member_pos(x, owner, f.name.s)) else -1
+          let field = if owner is Int then self.item_of(member_pos(x, owner, f.name.s)) else -1
           self.refer!(f.name.pos, f.name.s, f.name.mark, field, false)
+          if owner is Int and field < 0:
+            self.c_field!(x, f.name.pos, f.name.mark, owner, f.name.s)
           if f.pat.is_empty():
             self.bind!(f.name, Def(name: "", kind: LOCAL, pos: f.name.pos))
             let r = self.ref_at.get(notes.key(f.name.pos))
@@ -486,7 +527,10 @@ struct Index:
     match e.kind:
       Name -> ()
       m: ast.Member:
-        self.refer!(m.at, m.name, walk.head_mark(e), self.member(x, m), true)
+        let to = self.member(x, m)
+        self.refer!(m.at, m.name, walk.head_mark(e), to, true)
+        if to < 0:
+          self.c_member!(x, m, walk.head_mark(e))
         self.target!(x, m.of[0])
       i: ast.Index:
         self.target!(x, i.sides[0])
@@ -525,7 +569,10 @@ struct Index:
             alias = driver.path_stem(i.path.replace("\"", ""))
             if a is Name:
               alias = a.s
-            n.s = if a is Name then a.s else i.path
+            else:
+              # The name stands inside of the quotes, as in `"sys/stat.h"`.
+              n.s = alias
+              n.pos.col = width(s[0..(s.find(i.path) ?? 0) + (i.path.find(alias + ".h\"") ?? i.path.find(alias) ?? 0)]) + 1
           self.heads.set!("import {m} {alias}", n.pos)
           self.add!(Def(name: n.s, kind: MODULE, pos: n.pos, at: p.mods[m].imports.get(alias) ?? -1), n.mark)
         f: ast.Fun -> self.add!(Def(name: f.name.s, kind: FUN, pos: f.name.pos, at: fun_at(p, m, f.name)), f.name.mark)

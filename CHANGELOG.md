@@ -7,6 +7,10 @@ fixes things.
 
 * `water migrate 0.4` shows what 0.5 changes in the code of a project, and `water migrate 0.4 --write` changes it. It lists places that do something else now, and those that it
   cannot change. See [docs/details.md](docs/details.md#code-of-an-older-version).
+* Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types
+  in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
+  no header is read.
+* The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 
 ## 0.5.0
 

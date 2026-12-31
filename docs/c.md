@@ -18,6 +18,7 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
 * `#import` has no space after the `#`. Without `as c`, the name is that of the file: `math.sqrt`.
 * **`cap Ffi.Unsafe`** is needed for every call into C, because C code can read and change all memory of the program. So a signature shows who uses C. Like
   other capabilities it is passed on by itself. If it is written, it comes last: `c.sqrt(2.0, ffi)`.
+* In an editor, `c.` lists what the header has, and hovering over a name shows its types in Water, the declaration in C and the comment of the header.
 * Functions, simple constants from `#define`, enums and structs come through. [Below](#what-does-not-work) is what does not.
 
 In a project, `Ffi.Unsafe` has to be in the `caps` of `app`, and in the `caps` of each library that uses C, see [permissions.md](permissions.md#projectwater).
