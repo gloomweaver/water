@@ -81,13 +81,6 @@ const LEVELS = [" or ", " and ", " < <= > >= == != ", " + - ", " * / % "]
 fn said(tree: Ast) -> Str:
   if tree.len() == 0 and " ident number operator ".contains(" {tree.kind()} ") then tree.text() else ""
 
-fn upper(text: Str) -> Str:
-  var out: [U8] = []
-  for i in 0..text.len():
-    let c = text[i]
-    out.push!(if c >= 97 and c <= 122 then c - 32 else c)
-  out.text()
-
 fn has(words: Str, word: Str) -> Bool:
   word != "" and words.contains(" {word} ")
 
@@ -201,7 +194,7 @@ fn arguments(r: inout Reader, args: Ast) -> [Node]:
 
 fn constant(r: inout Reader, name: Ast, full: Ast) -> Node:
   let text = name.text()
-  if text != upper(text):
+  if text != text.upper():
     Ast.error(name, "`{text}` is no variable here")
   r.needs.push!(full)
   Node(sort: "constant", text: text, kind: "?", of: [])
@@ -256,9 +249,7 @@ fn type_of(names: [Ast]) -> Str:
 
 # Whether a line is `if a then b else c`
 fn chooses(line: Ast) -> Bool:
-  for tree in parts(line):
-    return true if said(tree) == "then"
-  false
+  parts(line).any(tree => said(tree) == "then")
 
 # `last` says whether the value of the last line is the result
 fn block(r: inout Reader, body: Ast, last: Bool) -> Read:
@@ -389,10 +380,7 @@ struct Writer:
     if self.after then "{name}: {self.kind_of(kind)}" else "{self.kind_of(kind)} {name}"
 
   fn all(self, of: [Node]) -> Str:
-    var list = []
-    for node in of:
-      list.push!(self.write(node))
-    list.join(", ")
+    of.map(node => self.write(node)).join(", ")
 
   fn write(self, n: Node) -> Str:
     let first = if n.of.len() > 0 then self.write(n.of[0]) else ""
@@ -420,10 +408,8 @@ struct Writer:
       _ -> self.braces(n)
 
   fn braces(self, n: Node) -> Str:
-    var lines = []
-    for node in (if n.sort == "block" then n.of else [n]):
-      lines.push!(self.write(node))
-    "{{ {lines.join(" ")} }}"
+    let lines = if n.sort == "block" then n.of else [n]
+    "{{ {lines.map(node => self.write(node)).join(" ")} }}"
 
   fn constant(self, name: Str, of: Node) -> Str:
     "const {self.typed("W_{name}", of.kind)} = {self.write(of)};"
@@ -432,25 +418,42 @@ struct Writer:
     let list = takes.map(p => self.typed(p.text, p.kind)).join(", ")
     if self.after then "fn w_{name}({list}) -> {self.kind_of(gives)} {self.braces(body)}" else "{self.kind_of(gives)} w_{name}({list}) {self.braces(body)}"
 
-# ---- the macro
+const FOR_GL = Writer(words: GLSL, after: false)
+const FOR_GPU = Writer(words: WGSL, after: true)
+
+# ---- the macros
+
+# A constant for each name in the block, with the numbers 0, 1, 2 and so on. All begin with the same word: `numbered A:` makes A_BALL of BALL
+macro numbered(first, names):
+  var items = []
+  for line in names.groups():
+    for word in parts(line):
+      let i = items.len()
+      let name = Ast.ident("{first.text()}_{word.text()}", ctx: call_site)
+      items.push!(constants(name, quote:
+        const $name = $i
+      , Node(sort: "number", text: "{i}", kind: "Int", of: [])))
+  quote:
+    $..items
+
+# The constant `item` and what the two languages need of it
+fn constants(name: Ast, item: Ast, of: Node) -> Ast:
+  let one = FOR_GL.constant(name.text(), of)
+  let two = FOR_GPU.constant(name.text(), of)
+  let gl = Ast.ident(name.text() + "_GLSL", ctx: call_site)
+  let gpu = Ast.ident(name.text() + "_WGSL", ctx: call_site)
+  quote:
+    $item
+    const $gl = glsl($one, [])
+    const $gpu = wgsl($two, [])
 
 macro shader(item):
   let line = parts(item)
   let name = line[1]
   let text = name.text()
-  let for_gl = Writer(words: GLSL, after: false)
-  let for_gpu = Writer(words: WGSL, after: true)
-  let gl = Ast.ident(upper(text) + "_GLSL", ctx: call_site)
-  let gpu = Ast.ident(upper(text) + "_WGSL", ctx: call_site)
   if said(line[0]) == "const":
     var r = Reader(known: Map(), count: 0, needs: [])
-    let of = whole(&r, line[3..line.len()])
-    let one = for_gl.constant(text, of)
-    let two = for_gpu.constant(text, of)
-    return quote:
-      $item
-      const $gl = glsl($one, [])
-      const $gpu = wgsl($two, [])
+    return constants(name, item, whole(&r, line[3..line.len()]))
   if said(line[0]) != "fn":
     Ast.error(item, "`@shader` stands before a function or a constant")
   var r = Reader(known: Map(), count: 0, needs: [])
@@ -463,8 +466,10 @@ macro shader(item):
   let end = line.len() - 1
   let gives = type_of(line[4..end])
   let body = block(&r, line[end], true)
-  let one = for_gl.function(text, takes, gives, body.node)
-  let two = for_gpu.function(text, takes, gives, body.node)
+  let one = FOR_GL.function(text, takes, gives, body.node)
+  let two = FOR_GPU.function(text, takes, gives, body.node)
+  let gl = Ast.ident(text.upper() + "_GLSL", ctx: call_site)
+  let gpu = Ast.ident(text.upper() + "_WGSL", ctx: call_site)
   # Of each function and constant that it uses
   let gl_needs = named(r.needs, text, "_GLSL")
   let gpu_needs = named(r.needs, text, "_WGSL")
@@ -483,7 +488,7 @@ fn named(needs: [Ast], own: Str, end: Str) -> [Ast]:
     let word = last.text()
     if not has(seen, word) and word != own:
       seen += word + " "
-      let id = Ast.ident(upper(word) + end, ctx: call_site)
+      let id = Ast.ident(word.upper() + end, ctx: call_site)
       if nodes.len() < 2:
         list.push!(quote:
           $id
