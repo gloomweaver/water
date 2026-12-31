@@ -53,10 +53,17 @@ fn section(out: inout [U8], id: Int, count: Int, all: [U8]):
   unsigned(&out, body.len() + all.len())
   put(&out, body)
   put(&out, all)
+# An instruction, and the number that follows it: which local or function it means, or what comes next
+fn counted(out: inout [U8], op: U8, n: Int):
+  out.push!(op)
+  unsigned(&out, n)
+# An instruction for a constant, `i32.const` or `i64.const`
+fn literal(out: inout [U8], op: U8, n: Int):
+  out.push!(op)
+  signed(&out, n)
 # An instruction for vectors
 fn vec(out: inout [U8], op: Int):
-  out.push!(253)
-  unsigned(&out, op)
+  counted(&out, 253, op)
 
 const LOW = 4294967295
 # A decimal number from -2^63 to 2^64 - 1, as its 64 bits
@@ -109,8 +116,7 @@ struct Wasm:
     return known if known is Int
     let n = self.types.len()
     self.types.set!(key, n)
-    self.type_code.push!(96)
-    unsigned(&self.type_code, classes.len())
+    counted(&self.type_code, 96, classes.len())
     for i in 0..classes.len():
       self.type_code.push!(type_of(classes[i..i + 1]))
     unsigned(&self.type_code, ret.len())
@@ -183,8 +189,7 @@ fn translate(code: Str) -> [U8] | IoError:
     let t = g.type_at!(s.classes, s.ret)
     named(&imports, "rt")
     named(&imports, n[1..])
-    imports.push!(0)
-    unsigned(&imports, t)
+    counted(&imports, 0, t)
   var kinds: [U8] = []
   for f in m.funs:
     let t = g.type_at!(f.classes, f.ret)
@@ -195,8 +200,7 @@ fn translate(code: Str) -> [U8] | IoError:
     if f.export:
       count += 1
       named(&exports, f.name[1..])
-      exports.push!(0)
-      unsigned(&exports, g.sigs[f.name].at)
+      counted(&exports, 0, g.sigs[f.name].at)
   # What the page needs to know before it links the two: where the heap starts, and how many places the table needs
   var needs: [U8] = []
   named(&needs, "water")
@@ -204,21 +208,18 @@ fn translate(code: Str) -> [U8] | IoError:
   little(&needs, TABLE + g.listed.len(), 4)
   var elements: [U8] = [0, 65]
   signed(&elements, TABLE)
-  elements.push!(11)
-  unsigned(&elements, g.listed.len())
+  counted(&elements, 11, g.listed.len())
   for n in g.listed:
     let s = g.sigs.get(n) else:
       return IoError(msg: "{n[1..]} is not there in WebAssembly")
     unsigned(&elements, s.at)
   var segment: [U8] = [0, 65]
   signed(&segment, DATA)
-  segment.push!(11)
-  unsigned(&segment, data.len())
+  counted(&segment, 11, data.len())
   put(&segment, data)
 
   var out: [U8] = [0, 97, 115, 109, 1, 0, 0, 0]
-  out.push!(0)
-  unsigned(&out, needs.len())
+  counted(&out, 0, needs.len())
   put(&out, needs)
   section(&out, 1, g.types.len(), g.type_code)
   section(&out, 2, 3 + g.outside.len(), imports)
@@ -384,12 +385,10 @@ fn function(g: inout Wasm, fun: Fun) -> [U8] | IoError:
       # A task has less room, and what lies below it belongs to others.
       put(&f.out, [35, 0, 167, 34])
       unsigned(&f.out, f.pointer)
-      f.out.push!(65)
-      signed(&f.out, DATA)
+      literal(&f.out, 65, DATA)
       put(&f.out, [79, 32])
       unsigned(&f.out, f.pointer)
-      f.out.push!(65)
-      signed(&f.out, STACK - 1)
+      literal(&f.out, 65, STACK - 1)
       put(&f.out, [113, 65])
       signed(&f.out, f.frame + SPARE)
       put(&f.out, [73, 113, 4, 64, 0, 11])
@@ -649,26 +648,22 @@ fn use_of(f: inout Fn, r: Int, b: Int, address: Bool):
 fn value(g: inout Wasm, f: inout Fn, m: inout Made, a: Str, want: Str):
   if a[0] == 36:
     let n = g.address!(a)
-    m.code.push!(66)
-    signed(&m.code, n)
+    literal(&m.code, 66, n)
     return
   if a[0] != 37:
     constant(&m.code, a, want)
     return
   let r = f.names[a]
   if f.regs[r].slot >= 0:
-    m.code.push!(32)
-    unsigned(&m.code, f.pointer)
+    counted(&m.code, 32, f.pointer)
     let at = f.slots[f.regs[r].slot].at + f.regs[r].plus
     if at > 0:
-      m.code.push!(65)
-      signed(&m.code, at)
+      literal(&m.code, 65, at)
       m.code.push!(106)
     m.code.push!(173)
   else if f.regs[r].base >= 0:
     take(&f, &m, f.regs[r].base)
-    m.code.push!(66)
-    signed(&m.code, f.regs[r].plus)
+    literal(&m.code, 66, f.regs[r].plus)
     m.code.push!(124)
   else:
     take(&f, &m, r)
@@ -678,11 +673,9 @@ fn constant(out: inout [U8], a: Str, want: Str):
   let n = number(a)
   match want:
     "w":
-      out.push!(65)
-      signed(&out, small(n))
+      literal(&out, 65, small(n))
     "l":
-      out.push!(66)
-      signed(&out, n)
+      literal(&out, 66, n)
     "s":
       out.push!(67)
       little(&out, n, 4)
@@ -698,19 +691,16 @@ fn take(f: inout Fn, m: inout Made, r: Int):
       m.locals.append!(f.later[k].locals)
       f.later = f.later.filter(x => x.reg != r)
       return
-  m.code.push!(32)
-  unsigned(&m.code, f.regs[r].local)
+  counted(&m.code, 32, f.regs[r].local)
 # The address for a load or store, as 32 bits. Gives what the instruction adds to it.
 fn address(g: inout Wasm, f: inout Fn, m: inout Made, a: Str) -> Int:
   let r = f.reg(a)
   if r < 0:
     let n = if a[0] == 36 then g.address!(a) else number(a)
-    m.code.push!(65)
-    signed(&m.code, small(n))
+    literal(&m.code, 65, small(n))
     return 0
   if f.regs[r].slot >= 0:
-    m.code.push!(32)
-    unsigned(&m.code, f.pointer)
+    counted(&m.code, 32, f.pointer)
     return f.slots[f.regs[r].slot].at + f.regs[r].plus
   if f.regs[r].base >= 0:
     take(&f, &m, f.regs[r].base)
@@ -725,8 +715,7 @@ fn address(g: inout Wasm, f: inout Fn, m: inout Made, a: Str) -> Int:
 fn cut(f: inout Fn, m: inout Made):
   if f.wide < 0:
     f.wide = f.local!("l")
-  m.code.push!(34)
-  unsigned(&m.code, f.wide)
+  counted(&m.code, 34, f.wide)
   put(&m.code, [66, 255, 255, 255, 255, 15, 86, 4, 64, 0, 11, 32])
   unsigned(&m.code, f.wide)
   m.code.push!(167)
@@ -742,8 +731,7 @@ fn before(f: inout Fn, memory: Bool, locals: [Int]):
       let class = f.regs[x.reg].class
       let n = f.local!(class)
       f.regs[x.reg].local = n
-      f.out.push!(33)
-      unsigned(&f.out, n)
+      counted(&f.out, 33, n)
     else:
       rest.push!(x)
   f.later = rest
@@ -762,8 +750,7 @@ fn set(f: inout Fn, i: Ins, m: sink Made):
   put(&f.out, m.code)
   let n = f.local!(i.class)
   f.regs[r].local = n
-  f.out.push!(33)
-  unsigned(&f.out, n)
+  counted(&f.out, 33, n)
 # An operand that is needed more than once: a number stays one, and anything else gets a variable.
 fn twice(g: inout Wasm, f: inout Fn, m: inout Made, a: Str, want: Str) -> [U8]:
   var x = Made()
@@ -774,8 +761,7 @@ fn twice(g: inout Wasm, f: inout Fn, m: inout Made, a: Str, want: Str) -> [U8]:
   m.memory = m.memory or x.memory
   m.locals.append!(x.locals)
   let n = f.local!(want)
-  m.code.push!(33)
-  unsigned(&m.code, n)
+  counted(&m.code, 33, n)
   var out: [U8] = [32]
   unsigned(&out, n)
   out
@@ -805,14 +791,12 @@ fn call(g: inout Wasm, f: inout Fn, i: Ins):
   if i.args[0][0] == 36:
     let s = g.sigs[i.args[0]]
     ret = s.ret
-    m.code.push!(16)
-    unsigned(&m.code, s.at)
+    counted(&m.code, 16, s.at)
   else:
     value(&g, &f, &m, i.args[0], "l")
     cut(&f, &m)
     let t = g.type_at!(i.classes, i.class)
-    m.code.push!(17)
-    unsigned(&m.code, t)
+    counted(&m.code, 17, t)
     m.code.push!(0)
   before(&f, true, [])
   put(&f.out, m.code)
@@ -820,8 +804,7 @@ fn call(g: inout Wasm, f: inout Fn, i: Ins):
   if r >= 0 and f.regs[r].uses > 0:
     let n = f.local!(i.class)
     f.regs[r].local = n
-    f.out.push!(33)
-    unsigned(&f.out, n)
+    counted(&f.out, 33, n)
   else if ret != "":
     f.out.push!(26)
 
@@ -839,8 +822,7 @@ fn fill(g: inout Wasm, f: inout Fn, i: Ins):
         vec(&m.code, 12)
         little(&m.code, 0, 16)
         vec(&m.code, 11)
-        m.code.push!(0)
-        unsigned(&m.code, to.plus + k)
+        counted(&m.code, 0, to.plus + k)
       else:
         put(&m.code, [66, 0])
         memory_op(&m.code, 55, to.plus + k)
@@ -857,8 +839,7 @@ fn fill(g: inout Wasm, f: inout Fn, i: Ins):
 
 fn memory_op(out: inout [U8], op: Int, plus: Int):
   out.push!(U8(op))
-  out.push!(0)
-  unsigned(&out, plus)
+  counted(&out, 0, plus)
 fn load(g: inout Wasm, f: inout Fn, i: Ins):
   var m = Made()
   let p = f.kept(i.args[0])
@@ -870,8 +851,7 @@ fn load(g: inout Wasm, f: inout Fn, i: Ins):
   m.memory = true
   if i.op == "loadv":
     vec(&m.code, 0)
-    m.code.push!(0)
-    unsigned(&m.code, plus)
+    counted(&m.code, 0, plus)
   else:
     let w = i.class == "w"
     let op = match i.op:
@@ -890,13 +870,11 @@ fn load(g: inout Wasm, f: inout Fn, i: Ins):
 fn read(f: Fn, m: inout Made, p: Place, op: Str, class: Str):
   let s = f.slots[p.slot]
   if s.vector:
-    m.code.push!(32)
-    unsigned(&m.code, s.at)
+    counted(&m.code, 32, s.at)
     m.locals.push!(s.at)
     return
   let w = s.words[p.plus / 8]
-  m.code.push!(32)
-  unsigned(&m.code, w.local)
+  counted(&m.code, 32, w.local)
   m.locals.push!(w.local)
   match w.class:
     "s" | "d" -> ()
@@ -907,8 +885,7 @@ fn read(f: Fn, m: inout Made, p: Place, op: Str, class: Str):
         m.code.push!(191)
         return
       if p.plus % 8 > 0:
-        m.code.push!(66)
-        signed(&m.code, p.plus % 8 * 8)
+        literal(&m.code, 66, p.plus % 8 * 8)
         m.code.push!(136)
       m.code.push!(167)
       if op == "loads":
@@ -937,8 +914,7 @@ fn store(g: inout Wasm, f: inout Fn, i: Ins):
       let at = f.slots[p.slot].at
       before(&f, false, [at])
       put(&f.out, m.code)
-      f.out.push!(33)
-      unsigned(&f.out, at)
+      counted(&f.out, 33, at)
       return
     let w = f.slots[p.slot].words[p.plus / 8]
     # Nobody looks at it.
@@ -952,10 +928,8 @@ fn store(g: inout Wasm, f: inout Fn, i: Ins):
       let n = width(i.op)
       if n < 8:
         let mask = (1 << n * 8) - 1 << p.plus % 8 * 8
-        m.code.push!(32)
-        unsigned(&m.code, w.local)
-        m.code.push!(66)
-        signed(&m.code, mask ^ -1)
+        counted(&m.code, 32, w.local)
+        literal(&m.code, 66, mask ^ -1)
         m.code.push!(131)
       value(&g, &f, &m, i.args[0], class)
       match last:
@@ -963,26 +937,22 @@ fn store(g: inout Wasm, f: inout Fn, i: Ins):
         "s" -> put(&m.code, [188, 173])
         _ -> m.code.push!(173)
       if n < 4:
-        m.code.push!(66)
-        signed(&m.code, (1 << n * 8) - 1)
+        literal(&m.code, 66, (1 << n * 8) - 1)
         m.code.push!(131)
       if p.plus % 8 > 0:
-        m.code.push!(66)
-        signed(&m.code, p.plus % 8 * 8)
+        literal(&m.code, 66, p.plus % 8 * 8)
         m.code.push!(134)
       if n < 8:
         m.code.push!(132)
     before(&f, false, [w.local])
     put(&f.out, m.code)
-    f.out.push!(33)
-    unsigned(&f.out, w.local)
+    counted(&f.out, 33, w.local)
     return
   let plus = address(&g, &f, &m, i.args[1])
   value(&g, &f, &m, i.args[0], class)
   if i.op == "storev":
     vec(&m.code, 11)
-    m.code.push!(0)
-    unsigned(&m.code, plus)
+    counted(&m.code, 0, plus)
   else:
     let op = match last:
       "b" -> 58
@@ -1005,8 +975,7 @@ fn side(g: inout Wasm, f: inout Fn, m: inout Made, a: Str) -> Side:
   return Side(code: x.code, plus: plus) if x.code[0] == 65 or x.code.len() < 4 and x.locals.is_empty()
   put(&m.code, x.code)
   let n = f.local!("w")
-  m.code.push!(33)
-  unsigned(&m.code, n)
+  counted(&m.code, 33, n)
   var out: [U8] = [32]
   unsigned(&out, n)
   Side(code: out, plus: plus)
@@ -1028,8 +997,7 @@ fn blit(g: inout Wasm, f: inout Fn, i: Ins):
       let a = f.slots[from.slot].words[from.plus / 8 + w]
       let b = f.slots[into.slot].words[into.plus / 8 + w]
       continue if not b.read
-      m.code.push!(32)
-      unsigned(&m.code, a.local)
+      counted(&m.code, 32, a.local)
       let old = ends
       ends = [33]
       unsigned(&ends, b.local)
@@ -1039,8 +1007,7 @@ fn blit(g: inout Wasm, f: inout Fn, i: Ins):
     let to = side(&g, &f, &m, i.args[1])
     for w in 0..n / 8:
       put(&m.code, to.code)
-      m.code.push!(32)
-      unsigned(&m.code, f.slots[from.slot].words[from.plus / 8 + w].local)
+      counted(&m.code, 32, f.slots[from.slot].words[from.plus / 8 + w].local)
       memory_op(&m.code, 55, to.plus + w * 8)
   else if into is Place:
     let at = side(&g, &f, &m, i.args[0])
@@ -1049,18 +1016,15 @@ fn blit(g: inout Wasm, f: inout Fn, i: Ins):
       continue if not b.read
       put(&m.code, at.code)
       memory_op(&m.code, 41, at.plus + w * 8)
-      m.code.push!(33)
-      unsigned(&m.code, b.local)
+      counted(&m.code, 33, b.local)
   else if n > 64:
     # Where to comes first.
     for k in [1, 0]:
       let plus = address(&g, &f, &m, i.args[k])
       if plus > 0:
-        m.code.push!(65)
-        signed(&m.code, plus)
+        literal(&m.code, 65, plus)
         m.code.push!(106)
-    m.code.push!(65)
-    signed(&m.code, n)
+    literal(&m.code, 65, n)
     put(&m.code, [252, 10, 0, 0])
   else:
     let at = side(&g, &f, &m, i.args[0])
@@ -1072,11 +1036,9 @@ fn blit(g: inout Wasm, f: inout Fn, i: Ins):
       put(&m.code, at.code)
       if size == 16:
         vec(&m.code, 0)
-        m.code.push!(0)
-        unsigned(&m.code, at.plus + k)
+        counted(&m.code, 0, at.plus + k)
         vec(&m.code, 11)
-        m.code.push!(0)
-        unsigned(&m.code, to.plus + k)
+        counted(&m.code, 0, to.plus + k)
       else:
         let get = match size:
           8 -> 41
@@ -1139,8 +1101,7 @@ fn operation(g: inout Wasm, f: inout Fn, m: inout Made, i: Ins):
         if i.op == "extsw":
           m.code.push!(196)
         else:
-          m.code.push!(66)
-          signed(&m.code, LOW)
+          literal(&m.code, 66, LOW)
           m.code.push!(131)
       else:
         value(&g, &f, &m, i.args[0], "w")
@@ -1232,8 +1193,7 @@ fn overflow(g: inout Wasm, f: inout Fn, m: inout Made, i: Ins):
     let least = if c > 0 then LEAST / c else MOST / c
     let most = if c > 0 then MOST / c else LEAST / c
     value(&g, &f, &m, i.args[0], "l")
-    m.code.push!(66)
-    signed(&m.code, least)
+    literal(&m.code, 66, least)
     put(&m.code, [125, 66])
     signed(&m.code, most - least)
     m.code.push!(86)
@@ -1247,13 +1207,11 @@ fn overflow(g: inout Wasm, f: inout Fn, m: inout Made, i: Ins):
       put(&m.code, a)
       put(&m.code, b)
       m.code.push!(if i.op == "saddo" then 124 else 125)
-      m.code.push!(34)
-      unsigned(&m.code, r)
+      counted(&m.code, 34, r)
       put(&m.code, a)
       m.code.push!(133)
       if i.op == "saddo":
-        m.code.push!(32)
-        unsigned(&m.code, r)
+        counted(&m.code, 32, r)
         put(&m.code, b)
       else:
         put(&m.code, a)
@@ -1273,14 +1231,12 @@ fn overflow(g: inout Wasm, f: inout Fn, m: inout Made, i: Ins):
       # Two numbers of 32 bits always fit. The runtime looks at the others.
       for x in [a, b]:
         put(&m.code, x)
-        m.code.push!(66)
-        signed(&m.code, 1 << 31)
+        literal(&m.code, 66, 1 << 31)
         m.code.push!(124)
       put(&m.code, [132, 66, 32, 136, 80, 4, 127, 65, 0, 5])
       put(&m.code, a)
       put(&m.code, b)
-      m.code.push!(16)
-      unsigned(&m.code, g.sigs["$rt_mul_over"].at)
+      counted(&m.code, 16, g.sigs["$rt_mul_over"].at)
       m.code.push!(11)
     _:
       # Without a sign: above what the largest number leaves
@@ -1317,8 +1273,7 @@ fn vector(g: inout Wasm, f: inout Fn, m: inout Made, i: Ins):
     value(&g, &f, &m, a, "v")
     if what == "vcult" and last == "l":
       # Only numbers with a sign can be compared, so this turns the highest bit around.
-      m.code.push!(66)
-      signed(&m.code, LEAST)
+      literal(&m.code, 66, LEAST)
       vec(&m.code, 18)
       vec(&m.code, 81)
   match what:
@@ -1350,19 +1305,15 @@ fn vector(g: inout Wasm, f: inout Fn, m: inout Made, i: Ins):
         vec(&m.code, 127)
       let n = f.local!("v")
       if k < 3:
-        m.code.push!(34)
-        unsigned(&m.code, n)
+        counted(&m.code, 34, n)
         vec(&m.code, 201)
-        m.code.push!(32)
-        unsigned(&m.code, n)
+        counted(&m.code, 32, n)
         vec(&m.code, 202)
         vec(&m.code, 206)
-      m.code.push!(34)
-      unsigned(&m.code, n)
+      counted(&m.code, 34, n)
       vec(&m.code, 29)
       m.code.push!(0)
-      m.code.push!(32)
-      unsigned(&m.code, n)
+      counted(&m.code, 32, n)
       vec(&m.code, 29)
       put(&m.code, [1, 124])
 
@@ -1410,8 +1361,7 @@ fn end(g: inout Wasm, f: inout Fn, fun: Fun, i: Ins, b: Int) -> Int:
       if not i.args.is_empty():
         value(&g, &f, &m, i.args[0], fun.ret)
       if f.frame > 0:
-        m.code.push!(32)
-        unsigned(&m.code, f.pointer)
+        counted(&m.code, 32, f.pointer)
         put(&m.code, [173, 66])
         signed(&m.code, f.frame)
         put(&m.code, [124, 36, 0])
@@ -1435,8 +1385,7 @@ fn end(g: inout Wasm, f: inout Fn, fun: Fun, i: Ins, b: Int) -> Int:
         yes = no
         no = old
       if not inside(f, b, yes):
-        f.out.push!(13)
-        unsigned(&f.out, depth(f, yes))
+        counted(&f.out, 13, depth(f, yes))
       else:
         put(&f.out, [4, 64])
         f.around.push!(-1)
@@ -1447,6 +1396,5 @@ fn end(g: inout Wasm, f: inout Fn, fun: Fun, i: Ins, b: Int) -> Int:
   -1
 fn go(f: inout Fn, from: Int, to: Int) -> Int:
   return to if inside(f, from, to)
-  f.out.push!(12)
-  unsigned(&f.out, depth(f, to))
+  counted(&f.out, 12, depth(f, to))
   -1

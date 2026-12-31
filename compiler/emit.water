@@ -1412,8 +1412,8 @@ struct Gen:
     self.begin!()
     match h.kind:
       "copy" -> self.copy_body!(h.t)
-      "leave" -> self.leave_body!(h.t)
-      "drop" -> self.drop_body!(h.t)
+      "leave" -> self.end_body!(h.t, false)
+      "drop" -> self.end_body!(h.t, true)
       "eq" -> self.eq_body!(p, h.t)
       "hash" -> self.hash_body!(h.t)
       "show" -> self.show_body!(h.t)
@@ -1512,79 +1512,49 @@ struct Gen:
         out.push!(Pass(t: f, r: cells[k]))
     out
 
-  # Moves everything that an owned value holds in an arena to the heap.
-  fn leave_body(self: inout Self, t: Int):
-    let i = self.ts.all[t]
-    match i.kind:
-      STRUCT:
-        for f in i.fields:
-          self.leave_arena!(f.ty, self.add!("%a", f.off))
-      UNION:
-        let tag = self.l!("loadl %a")
-        let end = self.label!()
-        for m in self.heaped(i.parts):
-          let no = self.when!(tag, m)
-          self.leave_arena!(m, self.add!("%a", 8))
-          self.otherwise!(end, no)
-        self.done!(end)
-      ARRAY:
-        let size = self.ts.size(i.parts[0])
-        let a = self.view!("%a", i.n)
-        let k = self.each!(a)
-        self.leave_arena!(i.parts[0], self.element!(a, k.i, size))
-        self.next!(k)
-      LIST:
-        let size = self.ts.size(i.parts[0])
-        self.o!("call $rt_list_leave(l %a, l " + str(size) + ")")
-        if self.ts.heap(i.parts[0]):
-          let k = self.each!("%a")
-          self.leave_arena!(i.parts[0], self.element!("%a", k.i, size))
-          self.next!(k)
-      _:
-        let size = self.all_columns(i.parts[0])
-        self.o!("call $rt_soa_leave(l %a, l " + str(size) + ")")
-        if self.ts.heap(i.parts[0]):
-          let k = self.each!("%a")
-          for c in self.heap_cells!(i.parts[0], "%a", k.i):
-            self.leave_arena!(c.t, c.r)
-          self.next!(k)
-
-  # Zeroed memory is a value of any type that owns nothing.
-  fn drop_body(self: inout Self, t: Int):
+  # Frees everything that an owned value holds, or moves what is in an arena to the heap. Zeroed memory is a value of any type that owns
+  # nothing.
+  fn end_body(self: inout Self, t: Int, drop: Bool):
     let i = self.ts.all[t]
     match i.kind:
       STRUCT:
         for f in i.fields:
           if self.ts.heap(f.ty):
-            self.drop_at!(f.ty, self.add!("%a", f.off))
+            self.end_at!(f.ty, self.add!("%a", f.off), drop)
       UNION:
         let tag = self.l!("loadl %a")
         let end = self.label!()
         for m in self.heaped(i.parts):
           let no = self.when!(tag, m)
-          self.drop_at!(m, self.add!("%a", 8))
+          self.end_at!(m, self.add!("%a", 8), drop)
           self.otherwise!(end, no)
         self.done!(end)
-      LIST | SOA:
-        let e = i.parts[0]
-        if self.ts.heap(e):
-          let k = self.each!("%a")
-          if i.kind == SOA:
-            for c in self.heap_cells!(e, "%a", k.i):
-              self.drop_at!(c.t, c.r)
-          else:
-            self.drop_at!(e, self.element_of!(e, "%a", k.i))
-          self.next!(k)
-        self.o!("call $rt_list_drop(l %a)")
       ARRAY:
         let size = self.ts.size(i.parts[0])
         let a = self.view!("%a", i.n)
         let k = self.each!(a)
-        self.drop_at!(i.parts[0], self.element!(a, k.i, size))
+        self.end_at!(i.parts[0], self.element!(a, k.i, size), drop)
         self.next!(k)
+      LIST | SOA:
+        let e = i.parts[0]
+        # The items move after the list, and are free before it.
+        if not drop and i.kind == LIST:
+          self.o!("call $rt_list_leave(l %a, l {self.ts.size(e)})")
+        else if not drop:
+          self.o!("call $rt_soa_leave(l %a, l {self.all_columns(e)})")
+        if self.ts.heap(e):
+          let k = self.each!("%a")
+          let cells = if i.kind == SOA then self.heap_cells!(e, "%a", k.i) else [Pass(t: e, r: self.element_of!(e, "%a", k.i))]
+          for c in cells:
+            self.end_at!(c.t, c.r, drop)
+          self.next!(k)
+        if drop:
+          self.o!("call $rt_list_drop(l %a)")
       FN -> self.o!("call $rt_fn_drop(l %a)")
       CHAN -> self.o!("call $rt_chan_drop(l %a)")
       _ -> self.o!("call $rt_str_drop(l %a)")
+  fn end_at(self: inout Self, t: Int, a: Str, drop: Bool):
+    if drop then self.drop_at!(t, a) else self.leave_arena!(t, a)
 
   fn eq_body(self: inout Self, p: Prog, t: Int):
     let no = self.label!()
