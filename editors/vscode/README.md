@@ -8,6 +8,8 @@ Everything except the colors comes from the compiler itself, which the extension
 * Hover, completion, the parameters of a call, the outline. All but the outline also work for the names of C headers
 * What a macro stands for: "Water: Expand Macro" shows the code of the call at the cursor beside it, and hovering over the call shows the start
 * `water fmt` as the formatter
+* "Water: Switch Handrails Off" for code that uses capabilities [without declaring them](../../docs/permissions.md#--no-handrails-without-declaring-anything). It counts for this folder on this computer, for errors, completion, Run, Debug and
+  Profile. The status bar shows it, and a click there switches them back on
 * Debugging: breakpoints with conditions in Water, steps, values, expressions, and the capabilities of a function
 * Syntax highlighting
 

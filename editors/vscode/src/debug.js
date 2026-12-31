@@ -5,6 +5,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vscode = require('vscode')
 const { Adapter } = require('./adapter')
+const handrails = require('./handrails')
 
 const settings = () => vscode.workspace.getConfiguration('water')
 // VS Code asks before it debugs or runs a task in a folder that is not trusted. This is for the case that it does not.
@@ -119,7 +120,7 @@ class Configurations {
     const name = path.basename(config.program, '.water').replace(/[^\w.-]/g, '_')
     const exe = path.join(dir, name + '-' + crypto.createHash('sha256').update(config.program + (config.test ? ' test' : '') + (config.live ? ' live' : '')).digest('hex').slice(0, 8))
     const whole = !config.program.endsWith('.water')
-    const args = ['build', '--debug', ...config.test ? ['--test'] : [], ...config.live ? ['--live'] : [], ...config.flags || settings().get('flags')]
+    const args = ['build', '--debug', ...config.test ? ['--test'] : [], ...config.live ? ['--live'] : [], ...handrails.flags(config.flags)]
     if (!whole) args.push(config.program)
     args.push('-o', exe)
     const cwd = whole ? config.program : path.dirname(config.program)
@@ -181,7 +182,7 @@ exports.register = (context, compiler, output, complete) => {
     vscode.commands.registerCommand('water.run', async (uri, test, live) => {
       needsTrust()
       await vscode.workspace.save(uri)
-      const flags = settings().get('flags')
+      const flags = handrails.flags()
       const what = new vscode.ProcessExecution(compiler(), [test ? 'test' : 'run', ...live ? ['--live'] : [], ...flags, uri.fsPath, ...test ? [test] : []], { cwd: folderOf(uri)?.uri.fsPath || path.dirname(uri.fsPath) })
       const task = new vscode.Task({ type: 'process' }, vscode.TaskScope.Workspace, test || path.basename(uri.fsPath), 'water', what)
       task.presentationOptions = { clear: true, showReuseMessage: false }

@@ -5,13 +5,14 @@ const vscode = require('vscode')
 const { LanguageClient } = require('vscode-languageclient/node')
 const debug = require('./debug')
 const expand = require('./expand')
+const handrails = require('./handrails')
 const profile = require('./profile')
 
 let client
 let output
 
 const settings = () => vscode.workspace.getConfiguration('water')
-const options = () => ({ links: true, flags: settings().get('flags'), hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities') } })
+const options = () => ({ links: true, flags: handrails.flags(), hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities') } })
 
 // In a folder that nobody trusts, the server gets this option and starts no other program. Compilers that do not know it would ignore
 // it and run the macros, so there they do not start at all.
@@ -96,6 +97,9 @@ async function stop() {
   if (old) await old.dispose().catch(error => output.error(String(error)))
 }
 
+// The server takes new options while it runs.
+const tell = () => client?.sendNotification('workspace/didChangeConfiguration', { settings: { water: options() } })
+
 // One start or stop at a time
 let last = Promise.resolve()
 const restart = () => (last = last.then(stop).then(start))
@@ -108,9 +112,10 @@ exports.activate = async context => {
     vscode.workspace.onDidGrantWorkspaceTrust(restart),
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('water.path')) restart()
-      else if (e.affectsConfiguration('water') && client) client.sendNotification('workspace/didChangeConfiguration', { settings: { water: options() } })
+      else if (e.affectsConfiguration('water')) tell()
     })
   )
+  handrails.register(context, tell)
   debug.register(context, compiler, output, complete)
   expand.register(context, () => client)
   profile.register(context, compiler, output)

@@ -4,6 +4,7 @@ const { execFile } = require('node:child_process')
 const fs = require('node:fs')
 const path = require('node:path')
 const vscode = require('vscode')
+const handrails = require('./handrails')
 
 let shown  // { busy, files: a map from the path to its lines }
 let style, status
@@ -69,7 +70,7 @@ exports.register = (context, compiler, output) => {
     fs.mkdirSync(dir, { recursive: true })
     const exe = path.join(dir, path.basename(uri.fsPath, '.water').replace(/[^\w.-]/g, '_'))
     const samples = exe + '.samples'
-    const flags = vscode.workspace.getConfiguration('water').get('flags')
+    const flags = handrails.flags()
     const made = await vscode.window.withProgress({ location: vscode.ProgressLocation.Window, title: 'Building for a profile' },
       () => run(water, ['build', '--profile', ...flags, uri.fsPath, '-o', exe], { cwd }))
     const failed = text => {

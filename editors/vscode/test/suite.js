@@ -69,6 +69,20 @@ exports.run = async () => {
       await vscode.workspace.fs.delete(file)
       editor = await vscode.window.showTextDocument(doc)
     },
+    async 'handrails: off and on without a new server'() {
+      const file = vscode.Uri.file(path.join(folder, 'open.water'))
+      await vscode.workspace.fs.writeFile(file, Buffer.from('fn main():\n  io.print("a")\n'))
+      await vscode.window.showTextDocument(file)
+      const wrong = () => vscode.languages.getDiagnostics(file).length
+      await until('the error', wrong)
+      await run('water.handrailsOff')
+      await until('no error', () => !wrong())
+      await run('water.handrailsOn')
+      await until('the error again', wrong)
+      await run('workbench.action.closeActiveEditor')
+      await vscode.workspace.fs.delete(file)
+      editor = await vscode.window.showTextDocument(doc)
+    },
     async 'warnings, and a repair'() {
       const d = await code('W003')
       const actions = await run('vscode.executeCodeActionProvider', uri, d.range)
