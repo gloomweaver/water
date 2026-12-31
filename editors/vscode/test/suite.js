@@ -103,8 +103,8 @@ exports.run = async () => {
     },
     async 'warnings, and a repair'() {
       const d = await code('W003')
-      const actions = await run('vscode.executeCodeActionProvider', uri, d.range)
-      const fix = actions.find(a => a.title.includes('let'))
+      const fix = await until('a repair', async () =>
+        (await run('vscode.executeCodeActionProvider', uri, d.range)).find(a => a.title.includes('let')))
       await vscode.workspace.applyEdit(fix.edit)
       await until('the repair', () => !errors().some(x => x.code === 'W003'))
       assert(doc.getText().includes('let same'))
