@@ -139,7 +139,7 @@ fn main(io: cap Stdio):
 * `name => name.len()` is a short function. With two parameters it is `(a, b) => a + b`.
 * `names[7]` and `ages["Bo"]` stop the program here, because there is nothing at that place. `names.get(7)` and `ages.get("Bo")` do not, see
   [below](#values-that-can-be-missing).
-* `names[1..]` is the list from place 1 to the end, and `names.last()` is the last item or `None`.
+* `names[1..]` is the list from place 1 to the end, `names.last()` is the last item or `None`, and `names.append!(others)` adds all items of another list.
 
 [library.md](library.md) has all functions of texts, lists and maps.
 

@@ -33,7 +33,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of 
 | `sort()`, `sort_by(before)`, `reverse()` | a new list |
 | `join(sep)` | for texts: all in one |
 | `text()` | for bytes: the text |
-| `push!(x)`, `pop!()`, `swap!(i, j)`, `clear!()` | change the list itself |
+| `push!(x)`, `append!(ys)`, `pop!()`, `swap!(i, j)`, `clear!()` | change the list itself |
 
 ```water
 fn first_long(names: [Str], n: Int) -> Str?:

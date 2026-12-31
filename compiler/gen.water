@@ -5020,6 +5020,11 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
   if m == "pop" or m == "get" or m == "last":
     marked(m, m == "pop", amp, pos)?
     return pop_or_get(&g, p, l, b, m, args, pos)
+  if m == "append":
+    marked(m, true, amp, pos)?
+    takes(1, args, m, pos)?
+    append(&g, p, b, t, args[0].value, mem, pos)?
+    return unit()
   if m == "swap":
     marked(m, true, amp, pos)?
     takes(2, args, m, pos)?
@@ -5066,6 +5071,25 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
     g.store!(e, v.r, g.element_of!(e, l.addr, n))
   g.store_int!(g.l!("add {n}, 1"), np)
   ()
+
+# `xs.append!(ys)`, for a list of the type `t`. The items of `ys` move if nothing uses it afterwards.
+fn append(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -> () | Error:
+  let read = expr_ty(&g, p, a, t)?
+  let of = walk.root(b)
+  # `xs.append!(xs)`: the copy is there before the list changes.
+  let given = if of is Name and walk.of(a).any(u => u.name.s == of.s and u.name.mark == of.mark) then g.own!(read) else finished(&g, read, a)?
+  # The items may have settled the type.
+  let e = g.ts.real(g.ts.part(t, 0))
+  let l = place_for_change(&g, p, b)?
+  return () if g.ts.open(e)
+  let old = arena_on(&g, mem)
+  let free = gives_away(&g, given, a)
+  let moves = free or given.shared == OWN or g.ts.heap(e) or g.ts.holds(e)
+  let v = if moves then keep(&g, given, l.root, a)? else given
+  if mem.reg > 0:
+    join(&g, l.root, mem.reg, pos)?
+  g.o!("call $rt_list_append(l {l.addr}, l {v.r}, l {g.ts.size(e)}, l {Int(moves)})")
+  arena_off(&g, old)
 
 # `pop`, `get` and `last` of a list, and `get` of a map
 fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:

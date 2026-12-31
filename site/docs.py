@@ -18,6 +18,7 @@ NOT_YET = [
     (LIBRARY, r"`s\[a\.\.b\]` a part of the text without a copy, and `s\[a\.\.\]` the part from `a` to the end\.", "and `s[a..b]` a part of the text without a copy."),
     (LIBRARY, r"`get\(i\)`, `last\(\)`", "`get(i)`"),
     (LIBRARY, r"`xs\[a\.\.b\]`, `xs\[a\.\.\]`", "`xs[a..b]`"),
+    (LIBRARY, r" `append!\(ys\)`,", ""),
     (GUIDE, r"\* `names\[1\.\.\]` is the list from.*?\n", ""),
     (LIBRARY, r"\n## JSON for structs: `@json`\n.*?(?=\n## |\Z)", ""),
     (LIBRARY, r"\n## Web backends: `std\.web`\n.*?(?=\n## |\Z)", ""),
