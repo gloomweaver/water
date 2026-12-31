@@ -33,7 +33,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water check [--needs] file.water` | report errors only. `--needs` also prints what each function needs through the ones it calls, see [permissions.md](permissions.md#from-the-scope) |
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
-| `water migrate 0.4 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
+| `water migrate 0.6 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
 | `water migrate scope [--write] [file.water...]` | take capabilities out of functions that only pass them on, see [below](#capabilities-that-are-only-passed-on) |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles), a loop that [copies the same list each time](#copies), an `inout` that changes nothing |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |

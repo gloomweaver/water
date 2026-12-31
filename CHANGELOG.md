@@ -3,31 +3,49 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
-## Unreleased
+## 0.7.0
+
+Some code for 0.6.0 has to change. `water migrate 0.6` shows it, and `water migrate 0.6 --write` rewrites a project. Everybody who runs a server should update, because of `web.failed`,
+see the fixes at the end.
+
+**Breaks code, or changes what it does:**
 
 * **`!` in place of `&` for what a call changes:** `grow(&name)` is `grow(name!)` now, and so are `fill(user.tags!, 3)`, `grow(x: xs[0]!)`, `bump(_!)` and the arguments of C functions, as in
   `c.strtol("42", end!, 10)`. So `!` means "this changes" everywhere, as in `xs.push!(4)`, which stays. `&` is only the operator for bits. The old form is an error (`G014`) that shows the new one, editors
   can repair it, and `water migrate 0.6` rewrites a whole project. See [docs/syntax.md](docs/syntax.md#25-expressions).
-* **Fix:** `a.b! (x) => x` passed for `a.b (x) => x`, and the `!` was ignored. It is an error (`G007`), as it was without the parentheses.
-* **Copies that you can see:** Editors show `copy` behind each value that Water copies although nobody wrote `.copy()`, and say why when you point at it. `water lint` and editors warn (`W006`) if
-  each round of a loop copies the same list, and `.copy()` says that it is meant. `water run --profile` lists the lines that copied the most bytes. `hints.copies` turns the hint off.
-  See [docs/details.md](docs/details.md#copies).
-* **Fewer copies:** A value also moves in place of being copied if its variable gets a new value before anybody reads it again, if only a `return` stands behind it, if it is the last value of a
-  branch, if other fields of the same struct are still needed, and out of a list that only a `for` still needs. `rest = rest[5..]` of a text only moves its start, so eating a text of 3 MB byte by byte
-  takes milliseconds in place of minutes.
-* `water lint` and editors warn (`W007`) about an `inout` parameter that never changes.
-* The errors for `a && b` and `a || b` say to write `and` and `or`.
+* **Times have a type:** `10.s`, `clock.now()`, timeouts and the times of files are a `Duration` and no `Int` any more, so `clock.sleep(64.kb)` and `clock.sleep(5)` do not compile. `n * 1.ms` makes a time
+  of a number, and `t / 1.ms` a number of a time. There are new units: `1.ns`, `5.m` and `2.h`. A time prints as `1m 30s`, `"1m 30s".parse_duration()` reads that, and `std.cli`, `std.log` and `@json`
+  take times too. Sizes such as `16.mb` stay an `Int`. `max_age` of `http.Cookie` was in seconds and is a `Duration` too. `water migrate 0.6` changes old code.
+  See [docs/syntax.md](docs/syntax.md#times-duration).
+* **Servers without `match`:** `handle` of `http.App` can return an `http.HttpErr`, and the server answers with its status, headers and message. So `fn handle(req):` with `app(req)` is a whole handler. One
+  that only returns a `Response` stays as it is. Code that calls `app.handle(req)` itself has to look at the error. See [docs/library.md](docs/library.md#web-backends-stdweb).
+* **Time limit for tests:** A test that takes longer than 10 seconds is stopped and has failed, also in an endless loop, in a task that hangs or in C code. The report has the place and the
+  made-up values, and the other tests go on. `timeout: 60.s` below `tests:` in `project.water` or `water test --timeout=60` gives them more, and `@timeout(60.s)` one of them. See [docs/tests.md](docs/tests.md#time-limit).
+* `a.b! (x) => x` passed for `a.b (x) => x`, and the `!` was ignored. It is an error (`G007`), as it was without the parentheses.
+* A proof took an `invariant` behind other lines of its loop as if it stood first. It is an error now.
+
+### The language
+
 * **Functions without parentheses:** A short function that is the last argument needs none, in pipes and in every other call: `data |> .map x => x + 1 |> .filter x => x > 2`,
   `users.map user => user.name` and `xs.fold(0) (sum, x) => sum + x`. It ends at the next `|>`, or with the line. `water fmt` writes this form, or keeps the parentheses with `calls: "full"` in
   `project.water`. See [docs/syntax.md](docs/syntax.md#calls-without-parentheses).
 * **Open arguments:** `add(1, _)` is a function that waits for the other argument: `let add_one = add(1, _)`, `xs.map(add(1, _))`, `text.replace(_, "-")`. The other arguments run once, when the function is
   made. See [docs/syntax.md](docs/syntax.md#open-arguments).
-* **Times have a type:** `10.s`, `clock.now()`, timeouts and the times of files are a `Duration` and no `Int` any more, so `clock.sleep(64.kb)` and `clock.sleep(5)` do not compile. `n * 1.ms` makes a time
-  of a number, and `t / 1.ms` a number of a time. There are new units: `1.ns`, `5.m` and `2.h`. A time prints as `1m 30s`, `"1m 30s".parse_duration()` reads that, and `std.cli`, `std.log` and `@json`
-  take times too. Sizes such as `16.mb` stay an `Int`. `max_age` of `http.Cookie` was in seconds and is a `Duration` too. `water migrate 0.6` changes old code.
-  See [docs/syntax.md](docs/syntax.md#times-duration).
+* **Types of your own from others:** `type UserId = new Int` makes a type that is no `Int`. `UserId(7)` makes a value, `id.value` is what is inside, and `load(7)` and `load(OrderId(7))` are errors. Comparing,
+  printing and keys of a `Map` work as before, and with a number inside also `+`, `-` and a plain factor. It works for any type, as in `new Int | Str`, and costs nothing when the program runs. `type A = Int`
+  stays another name for `Int`. See [docs/syntax.md](docs/syntax.md#types-of-your-own-from-others).
 * Units work in patterns: `10.s ->` and `16.mb ->` were syntax errors.
-* `--help` of a `command` shows the default of a time as `5s`.
+* **Fewer copies:** A value also moves in place of being copied if its variable gets a new value before anybody reads it again, if only a `return` stands behind it, if it is the last value of a
+  branch, if other fields of the same struct are still needed, and out of a list that only a `for` still needs. `rest = rest[5..]` of a text only moves its start, so eating a text of 3 MB byte by byte
+  takes milliseconds in place of minutes.
+* A function of a handler or an `impl` can return a part of what its capability says, such as `-> Int` for `-> Int?`. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
+* `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.
+* **Words of a macro:** `@keywords("GET", "POST")` before a `macro` names what can start a line in the blocks of its calls. Editors suggest these words, color them as keywords and show
+  the comment next to each. `routes` and `command` have it. See [docs/syntax.md](docs/syntax.md#attributes).
+* The template of a macro can hold a call with a block, such as `scope.spawn:`, and a `catch:` with an `else`. Both were errors where the macro was used.
+
+### Capabilities
+
 * **Capabilities through the scope:** A function that only calls others lists no capabilities for them. `fn handle(n: Note):` can call `save(n)`, which has `fs: cap Fs`, and `fs` comes from whoever
   called `handle`. `main` lists everything, and `with fs:` or `with fs, net` in it opens what goes further than to functions that `main` calls itself. If nobody has the capability, the error shows
   every call on the way to its use. Editors show what a function needs at the end of its signature, and `water check --needs` prints it. Code that passes capabilities on by hand stays valid, and
@@ -38,50 +56,52 @@ fixes things.
 * `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part.
 * They also warn about a `with` in `main` that stays open for lines that do not need it, or that nothing needs (`W008`), that opens more than the calls below can use (`W005`), and that lists names which a bundle could
   have one name for (`W009`). See [docs/permissions.md](docs/permissions.md#from-the-scope).
-* **Servers without `match`:** `handle` of `http.App` can return an `http.HttpErr`, and the server answers with its status, headers and message. So `fn handle(req):` with `app(req)` is a whole handler. One
-  that only returns a `Response` stays as it is. Code that calls `app.handle(req)` itself has to look at the error. See [docs/library.md](docs/library.md#web-backends-stdweb).
-* A function of a handler or an `impl` can return a part of what its capability says, such as `-> Int` for `-> Int?`. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
-* **Fix:** `web.failed(e)` showed visitors the message of an error that came from `http.get`, `post` or `send`, which can have the whole address of another server in it, and gave it the status 400. The answer
-  is now the status 502 and `Bad Gateway`. The program still gets the message. This was so in 0.6.0 and before.
-* **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
-  holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
-* **Types of your own from others:** `type UserId = new Int` makes a type that is no `Int`. `UserId(7)` makes a value, `id.value` is what is inside, and `load(7)` and `load(OrderId(7))` are errors. Comparing,
-  printing and keys of a `Map` work as before, and with a number inside also `+`, `-` and a plain factor. It works for any type, as in `new Int | Str`, and costs nothing when the program runs. `type A = Int`
-  stays another name for `Int`. See [docs/syntax.md](docs/syntax.md#types-of-your-own-from-others).
+
+### Tests and proofs
+
+* **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,
+  `test.fs` and `test.clock` look into them, and a test that fails says which functions got fakes and what they printed. The real ones still need a parameter and `--live`. Before, such a
+  call was the error `E108`. See [docs/tests.md](docs/tests.md#without-the-system).
 * **`water test --changed`** runs only the tests that the last changes reach, and those that did not pass the last time. The compiler knows from the program what each test uses, so you list
   nothing. A comment above a function does not count. See [docs/tests.md](docs/tests.md#after-a-change).
-* **Fix:** If the time of the solver ended between two questions, a proof failed with "the solver does not understand this: unsat", or assumptions that contradict each other passed.
+* `_ -> other` as the last line of a `mock` gives all calls that no line fits to another stand-in: `_ -> test.fs`, or `_ -> mail` for the mock from before. See
+  [docs/tests.md](docs/tests.md#only-some-calls).
+* `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
+* `FakeStdio.input(text)` and `FakeEnv.set_args(args)` change what the program reads next.
+* **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
+  holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
 * **Texts in proofs:** A proof can use `Str` and `Char`, with `+`, `"{x}"`, indexes, `find`, `split`, `trim`, `parse_int` and others. If it is wrong, the error shows the text for
   which it is, and `water test` runs with that text. See [docs/library.md](docs/library.md#proofs-stdproof).
+* A test that Z3 has proven leaves out each `invariant` that can take long, such as one with `all`.
+* A proof about a function in a struct, as `@proof(Range.size)`, is remembered as others are. Before, it ran again each time.
+
+### Tools
+
+* **Copies that you can see:** Editors show `copy` behind each value that Water copies although nobody wrote `.copy()`, and say why when you point at it. `water lint` and editors warn (`W006`) if
+  each round of a loop copies the same list, and `.copy()` says that it is meant. `water run --profile` lists the lines that copied the most bytes. `hints.copies` turns the hint off.
+  See [docs/details.md](docs/details.md#copies).
+* `water lint` and editors warn (`W007`) about an `inout` parameter that never changes.
+* `max_line: 100` of `fmt:` in `project.water` lets `water fmt` break longer lines, around the arguments of a call, parameters and items of a list, and before each `|>`. Without it, all lines
+  stay as they are. See [docs/details.md](docs/details.md#how-water-fmt-formats).
+* `align: ["->"]` of `fmt:` in `project.water` also lines up the arrows in blocks of macros, such as `routes`, and not only those of a `match`. What `@fmt` says before a macro still counts first.
+  See [docs/details.md](docs/details.md#how-water-fmt-formats).
 * **What a call takes, in every editor:** the parameters show for everything that can be called: the fields of a new struct or error, functions in variables, all that the language
   brings, and `limit` with what this capability can limit, as in `fs.limit(read: "notes/**", write: "notes/**")`, also in a type. It works while brackets have no end yet.
   Completion has the names of arguments, `true` and `false`, the members of an `enum`, capabilities behind `cap`, and units such as `10.ms`. Every one of them says what it does.
 * **Macros in editors:** `note.to_json()` and all else that a macro makes shows in completion, with its parameters and "Made by `@json`", and "go to definition" leads to the `@json`.
   Inside of a macro such as `routes`, completion has your own names first, and none that only the code of the macro uses.
-* **Words of a macro:** `@keywords("GET", "POST")` before a `macro` names what can start a line in the blocks of its calls. Editors suggest these words, color them as keywords and show
-  the comment next to each. `routes` and `command` have it. See [docs/syntax.md](docs/syntax.md#attributes).
-* Completion of an imported module said "SPDX-License-Identifier" in place of what the module is for.
-* The error for a `limit` without a rule shows a whole one, such as `clock.limit(monotonic_only: true)`. A capability in a calculation says so.
-* `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
-* **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,
-  `test.fs` and `test.clock` look into them, and a test that fails says which functions got fakes and what they printed. The real ones still need a parameter and `--live`. Before, such a
-  call was the error `E108`. See [docs/tests.md](docs/tests.md#without-the-system).
-* `_ -> other` as the last line of a `mock` gives all calls that no line fits to another stand-in: `_ -> test.fs`, or `_ -> mail` for the mock from before. See
-  [docs/tests.md](docs/tests.md#only-some-calls).
-* **Time limit for tests:** A test that takes longer than 10 seconds is stopped and has failed, also in an endless loop, in a task that hangs or in C code. The report has the place and the
-  made-up values, and the other tests go on. `timeout: 60.s` below `tests:` in `project.water` or `water test --timeout=60` gives them more, and `@timeout(60.s)` one of them. See [docs/tests.md](docs/tests.md#time-limit).
-* `FakeStdio.input(text)` and `FakeEnv.set_args(args)` change what the program reads next.
 * Editors know the types in tests of a file that uses generic code. Before, hover and completion found nothing there.
-* `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.
-* `align: ["->"]` of `fmt:` in `project.water` also lines up the arrows in blocks of macros, such as `routes`, and not only those of a `match`. What `@fmt` says before a macro still counts first.
-  See [docs/details.md](docs/details.md#how-water-fmt-formats).
-* `max_line: 100` of `fmt:` in `project.water` lets `water fmt` break longer lines, around the arguments of a call, parameters and items of a list, and before each `|>`. Without it, all lines
-  stay as they are. See [docs/details.md](docs/details.md#how-water-fmt-formats).
-* A test that Z3 has proven leaves out each `invariant` that can take long, such as one with `all`.
-* A proof about a function in a struct, as `@proof(Range.size)`, is remembered as others are. Before, it ran again each time.
-* A proof took an `invariant` behind other lines of its loop as if it stood first. It is an error now.
+* Completion of an imported module said "SPDX-License-Identifier" in place of what the module is for.
+* The errors for `a && b` and `a || b` say to write `and` and `or`.
+* The error for a `limit` without a rule shows a whole one, such as `clock.limit(monotonic_only: true)`. A capability in a calculation says so.
+* `--help` of a `command` shows the default of a time as `5s`.
+
+### Fixes
+
+* `web.failed(e)` showed visitors the message of an error that came from `http.get`, `post` or `send`, which can have the whole address of another server in it, and gave it the status 400. The answer
+  is now the status 502 and `Bad Gateway`. The program still gets the message. This was so in 0.6.0 and before.
+* If the time of the solver ended between two questions, a proof failed with "the solver does not understand this: unsat", or assumptions that contradict each other passed.
 * A test that failed with random values could say "with values from the proof".
-* The template of a macro can hold a call with a block, such as `scope.spawn:`, and a `catch:` with an `else`. Both were errors where the macro was used.
 
 ## 0.6.0
 
