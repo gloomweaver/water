@@ -843,8 +843,8 @@ With `a + (b - a) / 2` it holds.
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
 * **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
 * **In the program, nothing is left.** A proof is not a part of it, and `invariant` and `assume` do not run. Checks such as those of an index stay.
-* **`water test` checks each `invariant`,** also without Z3 and without a proof: at the start of every step, and once more when the loop's condition is false or its
-  items are used up. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
+* **`water test` checks each `invariant`,** also without Z3 and without a proof: before every step, and once more after the last one. In a
+  `while`, that is each time before its condition runs. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
   `return` it is not checked. An `invariant` with `all` looks at the whole range in every step. With 10,000 items that takes 0.1 s, and with 50,000 already 1.4 s, so
   give such a loop short lists in tests.
 * **What a proof can use:** `Bool`, integers, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:

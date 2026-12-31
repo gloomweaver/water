@@ -901,20 +901,19 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       g.place!(top)
       let before = g.fs[g.top].moved
       let locals = g.fs[g.top].locals.len()
+      # They count before the condition, which can change something itself.
+      let rules = invariants(g, x.body)
+      if not rules.is_empty():
+        block(&g, p, rules, DROP)?
       let c = expr_ty(&g, p, x.cond, BOOL)?
       let done = g.close!(from, c)
-      let rules = invariants(g, x.body)
-      let last = if rules.is_empty() then end else g.label!()
-      g.jnz!(done.r, body, last)
+      g.jnz!(done.r, body, end)
       g.place!(body)
       begin_loop(&g, end, top, before, locals)
-      block(&g, p, x.body, DROP)?
+      if rules.len() < x.body.len():
+        block(&g, p, x.body[rules.len()..x.body.len()], DROP)?
       let broke = end_loop(&g)?
       g.jmp!(top)
-      if last != end:
-        g.place!(last)
-        block(&g, p, rules, DROP)?
-        g.jmp!(end)
       g.place!(end)
       let forever = match x.cond.kind:
         yes: Bool -> yes and not broke
@@ -1171,7 +1170,7 @@ fn next_round(g: Gen) -> () | Error:
     if at >= 0 and emit.moved_at(g.fs[g.top].loops[k].before, id) < 0:
       return fail("E107", ms[at].pos, "`" + g.fs[g.top].locals[i].name + "` is passed to a `sink` parameter in a loop, so the next round would find no value in it")
 
-# In a test: the lines with an `invariant` at the start of a loop's body, which also have to be true after its last step.
+# In a test: the lines with an `invariant` at the start of a loop's body, which have to be true before each step and after the last one.
 # Those behind other lines can name what only these make.
 fn invariants(g: Gen, body: [Stmt]) -> [Stmt]:
   var n = 0
