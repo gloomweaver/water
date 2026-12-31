@@ -308,8 +308,9 @@ fn groups(items: [Item], names: [Str], users: [[Int]], n: Int) -> [[Int]]:
     parts[k] = parts[k].sort_by((a, b) => a < b)
   parts
 
-# The program in parts of about `part` lines. Each one is a text that LLVM can compile by itself.
-fn split(code: Str, part: Int) -> [Str]:
+# The program in parts of about `part` lines. Each one is a text that LLVM can compile by itself. With `copies`, a part has copies of the
+# short functions that it uses from others; ThinLTO finds those by itself.
+fn split(code: Str, part: Int, copies: Bool) -> [Str]:
   let s = read(code)
   let items = s.items
   let users = users_of(items)
@@ -340,12 +341,12 @@ fn split(code: Str, part: Int) -> [Str]:
   var shared: [Bool] = []
   for _ in items:
     shared.push!(false)
-  var copies: [[Int]] = []
+  var copied: [[Int]] = []
   var named: [[Int]] = []
   for k in 0..n:
     var have = Map<Int, Bool>()
     var todo = parts[k]
-    var copied: [Int] = []
+    var short: [Int] = []
     var seen: [Int] = []
     for i in parts[k]:
       have.set!(i, true)
@@ -360,12 +361,12 @@ fn split(code: Str, part: Int) -> [Str]:
             todo.push!(u)
           else:
             shared[u] = true
-            if items[i].kind == FUN and (items[u].lines <= COPIED or items[u].inline):
-              copied.push!(u)
+            if copies and items[i].kind == FUN and (items[u].lines <= COPIED or items[u].inline):
+              short.push!(u)
               todo.push!(u)
             else:
               seen.push!(u)
-    copies.push!(copied.sort_by((a, b) => names[a] < names[b]))
+    copied.push!(short.sort_by((a, b) => names[a] < names[b]))
     named.push!(seen.sort_by((a, b) => names[a] < names[b]))
   var out: [Str] = []
   # Places and long constants, once for all
@@ -394,7 +395,7 @@ fn split(code: Str, part: Int) -> [Str]:
       let t = shown(items[i], names)
       text += if shared[i] and not items[i].plain then other_start(t, "define internal ", "define hidden ") else t
       add_all(&others, items[i].others)
-    for i in copies[k]:
+    for i in copied[k]:
       let t = shown(items[i], names)
       text += if items[i].plain then other_start(t, "define ", "define available_externally ") else other_start(t, "define internal ", "define available_externally hidden ")
       add_all(&others, items[i].others)

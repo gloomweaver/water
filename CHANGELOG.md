@@ -57,6 +57,8 @@ fixes things.
 
 **Faster:**
 
+* `build --release` links large programs with ThinLTO of LLVM if clang and the linker can do that together. Some were slower in 0.5.0, because it compiles them in parts: code
+  that calls a function of another part in a loop is up to a third faster now. A build without ThinLTO says why, and what helps. See [docs/details.md](docs/details.md).
 * A program with constants that need code to run (`const TABLE = build(256)`) compiles faster, most of all after a change. The compiler made a second program of the whole
   source to compute them, and now takes only what they need.
 
