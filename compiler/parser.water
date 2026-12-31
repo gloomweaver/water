@@ -18,6 +18,7 @@ type Fun = ast.Fun
 struct Macro:
   params: [Str]
   many: Bool = false  # `..rest` takes all further arguments
+  typed: Bool = false  # whether the last one is `Typed`, so that the macro runs after the types are known
   pos: Pos
   module: Int
   template: Node?
@@ -32,6 +33,8 @@ cap Expansion:
   # What the same call gave in an earlier check, for an editor. The compiler never knows, and forgets what `made` tells.
   fn known(name: Node, args: [Node]) -> Node | Error | None
   fn made(name: Node, args: [Node], tree: Node | Error)
+  # Keeps a call of a macro with `Typed`, which runs when the types of its last argument are known.
+  fn later(name: Node, m: Macro, args: [Node]) -> () | Error
   # Whether to leave out `part`, which has this error, and go on. The compiler never does, but an editor does.
   fn skip(e: Error, part: Node) -> Bool
 
@@ -72,6 +75,8 @@ fn parse_plain(top: Node) -> [Item] | Error:
       None
     fn made(name: Node, args: [Node], tree: Node | Error):
       ()
+    fn later(name: Node, m: Macro, args: [Node]) -> () | Error:
+      ()
     fn skip(e: Error, part: Node) -> Bool:
       false
   parse(top, Map<Str, Macro>(), false)
@@ -83,18 +88,26 @@ fn collect_macros(top: Node, module: Int) -> Map<Str, Macro>:
     let ks = g.kids
     continue if ks.len() != 4 or ks[0].text != "macro" or ks[2].kind != reader.PARENS or ks[3].kind != reader.BLOCK
     # Capabilities have a type, and calls do not mention them.
-    let plain = ks[2].kids.filter(p => p.kids.len() < 3)
-    let params = plain.map(p => p.kids[p.kids.len() - 1].text)
+    let plain = ks[2].kids.filter(p => p.kids.len() < 3 or is_typed(p))
+    let params = plain.map(p => if is_typed(p) then p.kids[0].text else p.kids[p.kids.len() - 1].text)
     var m = Macro(params: params, pos: ks[1].pos, module: module, template: None)
     for p in plain:
       m.many = p.kids[0].is_op("..")
-    if ks[3].kids.len() == 1 and not m.many and plain.len() == ks[2].kids.len():
+      m.typed = is_typed(p)
+    if not m.typed and ks[3].kids.len() == 1 and not m.many and plain.len() == ks[2].kids.len():
       let q = ks[3].kids[0].kids
       if q.len() == 2 and q[0].text == "quote" and q[1].kind == reader.BLOCK and is_simple(q[1], params):
         m.template = q[1]
     out.set!(ks[1].text, m)
   out
 
+fn joined(first: Node, rest: [Node]) -> [Node]:
+  var out = [first]
+  out.append!(rest)
+  out
+# Whether a parameter is written `name: Typed`
+fn is_typed(p: Node) -> Bool:
+  p.kids.len() == 3 and p.kids[1].is_op(":") and p.kids[2].text == "Typed"
 fn is_simple(n: Node, params: [Str]) -> Bool:
   for i in 0..n.kids.len():
     if n.kids[i].is_op("$"):
@@ -467,6 +480,21 @@ struct Parser:
     var args: [Node] = if ks.len() < 3 then [] else if ks[2].kind == reader.TEXT then [ks[2]] else ks[2].kids
     return reader.fail("G001", gs[k - 1].pos, "an attribute stands before the item that it changes") if k == gs.len()
     args.push!(gs[k])
+    let m = self.macros[ks[1].text]
+    if m.typed:
+      # The item stays as it is, so nothing may change it afterwards.
+      return reader.fail("E092", gs[i + 1].kids[1].pos, "`@{ks[1].text}` needs types, so it comes last, right before the item") if k > i + 1
+      self.fits(ks[1], m, args)?
+      self.depth += 1
+      # An editor shows what the last check has got from it.
+      match out.known(ks[1], args):
+        n: Node:
+          return joined(gs[k], n.kids)
+        e: Error:
+          return e
+        None -> ()
+      out.later(ks[1], m, args)?
+      return gs[k..]
     let b = self.expand!(ks[1], args)?
     var list = gs[i + 1..k]
     list.append!(b.kids)
@@ -534,9 +562,8 @@ struct Parser:
   fn expand(self: inout Self, name: Node, args: [Node], out: cap Expansion) -> Node | Error:
     self.depth += 1
     let m = self.macros[name.text]
-    let n = m.params.len() - Int(m.many)
-    if args.len() < n or args.len() > n and not m.many:
-      return reader.fail("E092", name.pos, "macro `" + name.text + "` takes " + (if m.many then "at least " else "") + str(n) + " argument(s)")
+    return reader.fail("E092", name.pos, "macro `{name.text}` has a `Typed` parameter, so it only works as an attribute: write `@{name.text}` above an item") if m.typed
+    self.fits(name, m, args)?
     return reader.fail("E090", name.pos, "macro expansion does not end") if self.depth > 200
     match out.known(name, args):
       n: Node:
@@ -548,6 +575,12 @@ struct Parser:
     let _ = reader.depth_of([tree])?
     out.made(name, args, tree)
     tree
+  # Whether the number of arguments is right
+  fn fits(self, name: Node, m: Macro, args: [Node]) -> () | Error:
+    let n = m.params.len() - Int(m.many)
+    if args.len() < n or args.len() > n and not m.many:
+      return reader.fail("E092", name.pos, "macro `" + name.text + "` takes " + (if m.many then "at least " else "") + str(n) + " argument(s)")
+    ()
   fn run(self, name: Node, m: Macro, args: [Node], out: cap Expansion) -> Node | Error:
     let n = m.params.len() - Int(m.many)
     let mark = out.mark()
@@ -873,6 +906,7 @@ struct Parser:
     var ps = []
     var caps: [ast.Param] = []
     var many = false
+    var typed = false
     for i in 0..inner.len():
       var q = at_group(inner, i)
       if is_kind(inner, q, reader.ID) and is_at(inner, q, 1, ":") and is_at(inner, q, 2, "cap"):
@@ -884,10 +918,12 @@ struct Parser:
       return reader.fail("G007", inner[i].pos, "capabilities come after the other parameters") if not caps.is_empty()
       if many:
         return reader.fail("G007", inner[i - 1].pos, "only the last parameter can take the rest of the arguments")
+      return reader.fail("G007", inner[i - 1].pos, "only the last parameter can be `Typed`") if typed
       many = eat(inner, &q, "..")
-      return reader.fail("G007", inner[i].pos, "macro parameters have no types, except for capabilities, as in `fs: cap Fs`") if q.end != q.p + 1
+      typed = is_typed(inner[i])
+      return reader.fail("G007", inner[i].pos, "macro parameters have no types, except for `Typed` and capabilities, as in `fs: cap Fs`") if q.end != q.p + 1 and not typed
       ps.push!(name(inner, &q)?)
-    ast.MacroDecl(name: n, params: ps, caps: caps, many: many, body: self.body!(gs, &at)?)
+    ast.MacroDecl(name: n, params: ps, caps: caps, many: many, typed: typed, body: self.body!(gs, &at)?)
 
   # `name: Type = value`
   fn decl(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
@@ -1145,9 +1181,10 @@ struct Parser:
         e: Error:
           return e
         ps: [ast.Param]:
+          let arrow = gs[at.i].kids[at.p - 1].pos
           let e = self.expr!(gs, &at, 0)?
           let f = Fun(name: Name(s: "fn", pos: pos), params: ps, body: [Stmt(pos: e.pos, kind: e)])
-          return Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true))
+          return Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true, at: arrow))
     if lv <= NOT and sees(gs, at, "not"):
       let pos = here(gs, at)
       at.p += 1
@@ -1221,14 +1258,14 @@ struct Parser:
       if not at.head and is_kind(gs, at, reader.BLOCK):
         let f = Fun(name: Name(s: "fn", pos: pos), body: self.body!(gs, &at)?)
         args.push!(ast.Arg(value: Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true)), block: true))
-      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Call(of: [a], args: args, changes: changes)))
+      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Call(of: [a], args: args, changes: changes, at: t.pos)))
     if t.kind == reader.BRACKETS:
       return wrong(gs, at, "G007", "an index is one expression") if t.kids.len() != 1
       at.p += 1
-      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Index(sides: [a, self.index!(t.kids)?])))
+      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Index(sides: [a, self.index!(t.kids)?], at: t.pos)))
     if t.kind == reader.ANGLES:
       return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Inst(of: [a], types: self.ty_args!(gs, &at)?)))
-    return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Try(of: [a]))) if eat(gs, &at, "?")
+    return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Try(of: [a], at: t.pos))) if eat(gs, &at, "?")
     if eat(gs, &at, "."):
       return wrong(gs, at, "G012", "expected a member name") if not is_kind(gs, at, reader.ID)
       let member = gs[at.i].kids[at.p]

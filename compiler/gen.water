@@ -308,6 +308,8 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
         return item_place(&g, p, b, v.r, e.pos)
     _ -> ()
   let v = value(&g, p, e, ANY)?
+  if g.notes.all_values:
+    g.notes.value_at!(ends_at(e), v.t)
   let addr = g.at_home!(v.t, v.r)
   Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
 
@@ -1268,7 +1270,18 @@ fn expr(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   let v = value(&g, p, e, known)?
   return never() if g.fs[g.top].dead
   return unsettled(g, v.t, e.pos) if g.ts.kind(v.t) == LATER
+  if g.notes.all_values:
+    g.notes.value_at!(ends_at(e), v.t)
   v
+# The place of the node that only this value ends with
+fn ends_at(e: Expr) -> Pos:
+  match e.kind:
+    c: ast.Call -> c.at
+    i: ast.Index -> i.at
+    t: ast.Try -> t.at
+    m: ast.Member -> m.at
+    l: ast.Lambda -> if l.at.line > 0 then l.at else e.pos
+    _ -> e.pos
 # For uses that need to know a type that later code settles
 fn unsettled(g: Gen, t: Int, pos: Pos) -> Error:
   fail("E113", pos, "nothing before this says what `" + g.ts.show(t) + "` holds; give the variable a type")
@@ -2506,6 +2519,18 @@ fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) 
       let s = g.slot!(24)
       g.o!("call $rt_ast_kind(l {s}, l {a})")
       V(t: STR, r: s)
+    "type":
+      let r = g.l!("call $rt_ast_type(l {a})")
+      let ut = g.union!(p, [AST, NONE])
+      let yes = g.label!()
+      let no = g.label!()
+      let end = g.label!()
+      g.jnz!(g.op!("w", "cnel {r}, 0"), yes, no)
+      g.place!(yes)
+      var both = fork(&g)
+      end_branch(&g, &both, V(t: AST, r: r), ut, no)
+      end_branch(&g, &both, V(t: NONE, r: "0"), ut, "")
+      merge(&g, p, both, end, ut, pos)
     "text":
       let s = g.slot!(24)
       g.o!("call $rt_ast_text(l {s}, l {at}, l {a})")

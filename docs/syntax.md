@@ -208,7 +208,7 @@ rule      = STRING
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
 const     = 'const' NAME [':' type] '=' expr
-macro     = 'macro' NAME '(' {NAME} ['..' NAME] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
+macro     = 'macro' NAME '(' {NAME} ['..' NAME | NAME ':' 'Typed'] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
 attribute = '@' NAME ['(' {any} ')' | text]
 test      = 'test' STRING ['(' {param} ')'] BLOCK(stmt)
 path      = NAME {'.' NAME}
@@ -717,6 +717,36 @@ Macros are ordinary Water functions. Without an entry in `project.water` they ha
 * **Resource limit:** Macro processes are terminated if execution exceeds a timeout, 10 seconds by default. The build option `--macro-timeout=SECONDS` changes it, and `run`, `check` and `test` accept it too. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.
 * **Sandbox:** The operating system holds these processes to the same capabilities, so they have no network and see no files but what `project.water` allows. [permissions.md](permissions.md) has the details.
 
+#### Macros That Know Types
+
+If the last parameter is `f: Typed`, the macro is an attribute that runs after the item below it has been checked. Each part of the item that is a value then knows its type:
+
+```water
+macro checked(f: Typed):
+  let last = f.block().at(f.block().len() - 1)
+  let t = last.type() else:
+    Ast.error(last, "this line has no value")
+  let name = Ast.ident("many_" + f.at(1).text(), ctx: call_site)
+  let one = f.at(1)
+  quote:
+    fn $name(n: Int) -> [$t]:
+      var out = []
+      for _ in 0..n:
+        out.push!($one())
+      out
+
+@checked
+fn half() -> F64:
+  1.0 / 2.0
+```
+
+* `node.type()` is an `Ast?`: the type as code, which can go into a quote. It means the same type there, also if the module has no name for it.
+* A name, a literal, a member and an operator have the type of the value that ends there. In `a.b(c) * d`, that is `a` at `a`, the result of the call at `(c)`, and the product at `*`. A line and an argument have the type of their whole value.
+* There is no type (`None`) for everything else, such as a keyword or the name of a function, and for code that another macro has put there.
+* The item stays as it is. What the macro gives is added to the module, so it can declare functions, structs, constants and tests. Everything else can use them, but not the item itself: that would need the type of something that needs the type.
+* Attributes that change the item come before this one.
+* In a generic function, the type of `x: T` is `T`.
+
 `Ast.expand(node)` gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. `node` can be an expression, statements or items.
 
 * A name that is no macro stays as it is where a function call could stand. A block call that can only be a macro is the usual error.
@@ -754,10 +784,13 @@ macro protocol(name, body):
 A `const` can have any value that code without capabilities can compute. If functions compute it, they run once, while the program is compiled, and the result is a part of the program:
 
 ```water
-const PRIMES = primes(1000)
+const SQUARES = squares(1000)
 
-fn primes(n: Int) -> [Int]:
-  (2..n).filter(x => is_prime(x))
+fn squares(n: Int) -> [Int]:
+  var out = []
+  for i in 0..n:
+    out.push!(i * i)
+  out
 ```
 
 * The value may use other constants, in any order. One that needs itself, also through a function, is an error (`E116`).

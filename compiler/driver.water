@@ -10,6 +10,7 @@ import prog
 import manifest
 import types
 import emit
+import notes
 import gen
 import cimport
 import clibs
@@ -56,11 +57,19 @@ struct Parsed:
 struct Running:
   child: Child
   got: Str = ""
+# A call of a macro with `Typed`. It runs when everything is loaded, because only then are the types known.
+struct Later:
+  name: Node
+  m: parser.Macro
+  args: [Node]
+  module: Int = -1
+  from: Parsed = Parsed()
 # What macro calls change
 struct Host:
   marks: Int = 0
   log: [Expanded] = []
   running: Map<Str, Running> = Map()
+  later: [Later] = []
   # An editor goes on after errors, and collects them here with the names whose declarations have one.
   loose: Bool = false
   errors: [Error] = []
@@ -162,7 +171,7 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
     # Any file of a project can be the one to compile, and imports stay the same.
     l.root = l.project.home(l.own) ?? l.own
   module(&l, "main", "", file, main, s)?
-  ()
+  typed(&l)
 
 # ------------------------------------------------------------- project.water
 
@@ -386,6 +395,10 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
   if l.host.loose:
     l.last = Parsed(top: top, me: m, macros: macros)
   let items = expand(&l, top, m, macros)?
+  for i in 0..l.host.later.len():
+    if l.host.later[i].module < 0:
+      l.host.later[i].module = me
+      l.host.later[i].from = Parsed(top: top, me: m, macros: macros)
   if l.host.loose:
     for it in items:
       let done = add_item(&l.p, &m, it)
@@ -675,6 +688,7 @@ struct Made:
   items: [ast.Item] = []
   tree: [Node] = []
 fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, part: Node?, depth: Int, sys: cap System) -> Made | Error:
+  let whole = part is None
   with out = parser.Expansion:
     fn mark() -> Int:
       host.marks += 1
@@ -687,7 +701,7 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       h = replace(&host, h)
       var q = Prog()
       q = replace(&p, q)
-      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark, depth)
+      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark, depth, [])
       host = h
       p = q
       out
@@ -697,12 +711,156 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       host.known(name, args)
     fn made(name: Node, args: [Node], tree: Node | Error):
       host.keep!(name, args, tree)
+    fn later(name: Node, m: parser.Macro, args: [Node]) -> () | Error:
+      return fail("E092", name.pos, "`Ast.expand` cannot expand `@{name.text}`, because its argument needs types") if not whole
+      host.later.push!(Later(name: name, m: m, args: args))
   match part:
     n: Node -> Made(tree: [parser.expand_tree(n, macros, depth)?])
     None -> Made(items: parser.parse(top, macros, true)?)
 fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m: parser.Macro):
   host.log.push!(Expanded(mark: mark, call: call, name: name, m: m))
   p.marks.set!(mark, m.module)
+
+# Runs the macros with `Typed`. Each round checks the program and runs those whose argument has no errors, because what they add may be
+# what another argument needs.
+fn typed(l: inout Loader, sys: cap System) -> () | Error:
+  while not l.host.later.is_empty():
+    let waiting = replace(&l.host.later, [])
+    var ts = types.new()
+    ts.loose = true
+    var g = emit.new(ts, Map<Str, emit.Result>(), false)
+    g.notes.on = true
+    g.notes.all_values = true
+    let done = gen.program(&g, l.p, gen.CHECK)
+    if done is Error:
+      g.notes.error!(done)
+    for e in g.ts.errors:
+      g.notes.error!(e)
+    var stuck: [Later] = []
+    var why: [Error] = []
+    for x in waiting:
+      let item = x.args[x.args.len() - 1]
+      let bad = reader.last(g.notes.errors, e => is_in(item, e.pos))
+      if bad >= 0:
+        why.push!(g.notes.errors[bad])
+        stuck.push!(x)
+        continue
+      let added = add_typed(&l, g, x)
+      if added is Error:
+        return added if not l.host.loose
+        l.host.errors.push!(added)
+    if stuck.len() == waiting.len():
+      let e = why[0]
+      # An editor shows the errors of the item itself.
+      return () if l.host.loose
+      return e if e.code != "E101"
+      return Error(code: e.code, pos: e.pos, msg: "{e.msg}; what `@{stuck[0].name.text}` adds can only be used elsewhere, because it runs after this is checked")
+    l.host.later.append!(stuck)
+fn is_in(item: Node, p: Pos) -> Bool:
+  item.pos.file == p.file and item.pos.line <= p.line and p.line <= last_line(item)
+fn last_line(n: Node) -> Int:
+  n.kids.fold(n.pos.line, (l, k) => max(l, last_line(k)))
+# Runs one of them, and adds what it gives to the module.
+fn add_typed(l: inout Loader, g: emit.Gen, x: Later, sys: cap System) -> () | Error:
+  var host = replace(&l.host, Host())
+  var p = replace(&l.p, Prog())
+  let made = typed_items(&host, &p, g, x, l.limit)
+  l.host = host
+  l.p = p
+  for i in 0..l.host.later.len():
+    if l.host.later[i].module < 0:
+      l.host.later[i].module = x.module
+      l.host.later[i].from = x.from
+  let items = made?
+  var m = l.p.mods[x.module]
+  add_items(&l.p, &m, items)?
+  l.p.mods[x.module] = m
+  if x.module < l.items.len():
+    for it in items:
+      l.items[x.module].push!(it)
+fn typed_items(host: inout Host, p: inout Prog, g: emit.Gen, x: Later, limit: Int, sys: cap System) -> [ast.Item] | Error:
+  host.marks += 1
+  let mark = host.marks
+  note_call(&host, &p, mark, x.name.pos, x.name.text, x.m)
+  var t = Table()
+  t.node!(g, x.args[x.args.len() - 1])
+  # The names of types mean what they mean in the module that declares them.
+  for m in t.marks.keys():
+    host.marks += 1
+    p.marks.set!(host.marks, m)
+    t.marks[m] = host.marks
+  var b = []
+  emit.put_int(&b, t.types.len(), 4)
+  for k in t.types:
+    var hole = -1
+    gen.encode(type_tree(g, t.marks, k), &hole, &b)
+  for k in t.of:
+    emit.put_int(&b, k, 4)
+  let tree = run_macro(&host, &p, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, b)?
+  host.keep!(x.name, x.args, tree)
+  let made = expand_with(&host, &p, Node(kind: reader.TOP, pos: x.name.pos, kids: tree.kids), x.from.me, x.from.macros, limit, None, 1)?
+  made.items
+# The types in a tree, and which of them each node has, from 1. 0 is none.
+struct Table:
+  types: [Int] = []
+  of: [Int] = []
+  marks: Map<Int, Int> = Map()  # by module
+
+  fn node(self: inout Self, g: emit.Gen, n: Node):
+    let t = type_of(g, n)
+    var k = 0
+    if t >= 0:
+      let known = reader.last(self.types, x => x == t)
+      if known >= 0:
+        k = known + 1
+      else:
+        self.types.push!(t)
+        self.modules!(g, t)
+        k = self.types.len()
+    self.of.push!(k)
+    if not n.is_atom():
+      for x in n.kids:
+        self.node!(g, x)
+  fn modules(self: inout Self, g: emit.Gen, t: Int):
+    self.marks.set!(g.ts.all[t].module, 0)
+    for x in g.ts.all[t].parts:
+      self.modules!(g, x)
+# The type of the value that a node ends, or -1
+fn type_of(g: emit.Gen, n: Node) -> Int:
+  # What a macro has put there has the place of its call.
+  return -1 if n.mark != 0
+  if n.kind == reader.GROUP:
+    var best = notes.Value(t: -1, turn: 0)
+    for k in n.kids:
+      let v = g.notes.values.get(notes.key(k.pos)) else:
+        continue
+      if v.turn > best.turn and k.mark == 0:
+        best = v
+    return best.t
+  let v = g.notes.values.get(notes.key(n.pos))
+  return v.t if v is notes.Value
+  return type_of(g, n.kids[0]) if n.kind == reader.PARENS and n.kids.len() == 1
+  if n.kind == reader.ID then g.notes.types.get(notes.key(n.pos)) ?? -1 else -1
+# A type as code, which can go into a quote
+fn type_tree(g: emit.Gen, marks: Map<Int, Int>, t: Int) -> Node:
+  let i = g.ts.all[t]
+  let word = Node(kind: reader.ID, pos: Pos(), text: types.short(i.id), mark: marks.get(i.module) ?? 0)
+  let kids = match i.kind:
+    types.LIST -> [Node(kind: reader.BRACKETS, pos: Pos(), kids: [type_tree(g, marks, i.parts[0])])]
+    types.UNION:
+      var all: [Node] = []
+      for x in i.parts:
+        if not all.is_empty():
+          all.push!(Node(kind: reader.OP, pos: Pos(), text: "|"))
+        all.append!(type_tree(g, marks, x).kids)
+      all
+    types.STRUCT -> if i.parts.is_empty() then [word] else [word, Node(kind: reader.ANGLES, pos: Pos(), kids: i.parts.map(x => type_tree(g, marks, x)))]
+    _ -> read_type(g.ts.show(t))
+  Node(kind: reader.GROUP, pos: Pos(), kids: kids)
+fn read_type(s: Str) -> [Node]:
+  let top = reader.read(s, 0) else:
+    return [Node(kind: reader.ID, pos: Pos(), text: "_")]
+  top.kids[0].kids
 
 # For an editor: these lines of the main module with all macro calls expanded. Without `runs`, macros that the last check has not
 # seen do not start.
@@ -721,7 +879,7 @@ fn expanded_once(l: Loader, name: Node) -> [Node]?:
     return t.kids if is_same(k.name, name) and t is Node
   None
 
-fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, sys: cap System) -> Node | Error:
+fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, types: [U8], sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
   return fail(NOT_SEEN, call.pos, "") if host.replay == ONLY
   let key = str(m.module) + " " + call.text
@@ -734,6 +892,7 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
   for a in args:
     var hole = -1
     gen.encode(a, &hole, &b)
+  b.append!(types)
   var r = (host.running.remove!(key)).expect("the macro")
   var message = b.text()
   var left = limit
@@ -814,6 +973,8 @@ fn parse_group(host: inout Host, p: inout Prog, top: Node, macros: Macros) -> [a
     fn known(name: Node, args: [Node]) -> Node | Error | None:
       None
     fn made(name: Node, args: [Node], tree: Node | Error):
+      ()
+    fn later(name: Node, m: parser.Macro, args: [Node]) -> () | Error:
       ()
     fn skip(e: Error, part: Node) -> Bool:
       false

@@ -1,0 +1,118 @@
+# Macros with `Typed`: the item is checked first, and any part of it that is a value knows its type.
+import std.time
+
+struct Vec:
+  x: F64
+  y: F64
+  fn times(self, by: F64) -> Self:
+    Vec(x: self.x * by, y: self.y * by)
+struct Pair<T>:
+  a: T
+  b: T
+
+# Lists the values in a function with their types
+macro types(f: Typed):
+  let name = Ast.ident(f.at(1).text().upper() + "_TYPES", ctx: call_site)
+  let list = seen(f)
+  quote:
+    const $name: [Str] = [$..list]
+fn seen(n: Ast) -> [Ast]:
+  var out = []
+  let t = n.type()
+  if t is Ast and n.kind() != "group":
+    let what = if n.len() == 0 and n.kind() != "brackets" and n.kind() != "parens" then n.text() else n.kind()
+    let line = "{what}: {shown(t)}"
+    let made = quote:
+      $line
+    out.push!(made)
+  for i in 0..n.len():
+    out.append!(seen(n.at(i)))
+  out
+fn shown(t: Ast) -> Str:
+  match t.kind():
+    "group":
+      var s = ""
+      for i in 0..t.len():
+        s += shown(t.at(i))
+      s
+    "parens" -> "(" + t.groups().map(x => shown(x)).join(",") + ")"
+    "brackets" -> "[" + shown(t.at(0)) + "]"
+    "angles" -> "<" + t.groups().map(x => shown(x)).join(",") + ">"
+    _ -> t.text()
+
+@types
+fn glow(p: Vec, scale: F64) -> F64:
+  let q = p.x * scale + 1.0
+  let list = [q, p.y]
+  let n = list.len() * 2
+  let same = (n > 1) == true
+  if same then list[0] + p.times(2.0).x else -q
+
+@types
+fn kinds(s: Str) -> Int | ParseError:
+  let pair = Pair(a: s.parse_int()?, b: 2)
+  let first = [pair].get(0)
+  let e = s.parse_int()
+  let f = twice(x => x + pair.a)
+  f
+fn twice(f: fn(Int) -> Int) -> Int:
+  f(f(1))
+
+# The type can go into code, also if the module of the function has no name for it.
+macro default(empty, f: Typed):
+  let line = f.block().at(0)
+  let t = (line.type()).expect("a type")
+  let name = Ast.ident("last_" + f.at(1).text(), ctx: call_site)
+  quote:
+    fn $name(x: $t) -> [$t]:
+      [x, $empty]
+@default(time.date(2000, 1, 1))
+fn moment() -> time.Date | time.TimeError:
+  time.date(2026, 12, 31)
+
+# What one macro adds can be used by an item with another one, in any order.
+macro size_of(f: Typed):
+  let name = Ast.ident(f.at(1).text() + "_values", ctx: call_site)
+  let n = seen(f).len()
+  quote:
+    fn $name() -> Int:
+      $n
+@size_of
+fn second() -> Int:
+  first_values() + 1
+@size_of
+fn first() -> Int:
+  2 + 3
+
+# With other attributes, and what they put there has no types.
+macro twice_as(name, item):
+  quote:
+    $item
+    fn $name() -> Int:
+      0
+@twice_as(zero)
+@size_of
+fn third() -> Int:
+  zero()
+
+# On structs, constants and in a generic function
+struct Row:
+  id: Int
+  tags: [Str]
+macro name_type(c: Typed):
+  let t = shown((c.type()).expect("a type"))
+  let name = Ast.ident(c.at(1).text() + "_TYPE", ctx: call_site)
+  quote:
+    const $name = $t
+@name_type
+const ROWS = [Row(id: 1, tags: ["a"])]
+@name_type
+const COUNT = ROWS.len() + 1
+
+fn main(io: cap Stdio):
+  io.print(GLOW_TYPES.join("\n"))
+  io.print("")
+  io.print(KINDS_TYPES.join("\n"))
+  io.print("{last_moment(moment()).len()} {first_values()} {second_values()} {third_values()} {second()} {third()}")
+  io.print("{ROWS_TYPE} {COUNT_TYPE}")
+  io.print("{glow(Vec(x: 1.0, y: 2.0), 3.0)} {kinds("4")}")
