@@ -100,6 +100,8 @@ see the fixes at the end.
 
 * `web.failed(e)` showed visitors the message of an error that came from `http.get`, `post` or `send`, which can have the whole address of another server in it, and gave it the status 400. The answer
   is now the status 502 and `Bad Gateway`. The program still gets the message. This was so in 0.6.0 and before.
+* `(?i)` and `ignore_case` in `std.regex` missed the other case of a letter if both are next to each other in Unicode: `(?i)š` did not find `Š`, and so with `ž`, `œ`, `ğ` and
+  the Ukrainian `ґ`.
 * If the time of the solver ended between two questions, a proof failed with "the solver does not understand this: unsat", or assumptions that contradict each other passed.
 * A test that failed with random values could say "with values from the proof".
 
