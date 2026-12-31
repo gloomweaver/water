@@ -73,6 +73,7 @@ fixes things.
 * `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files
   itself, in the sandbox of the operating system. `copies` gives a file the name that a build script would give it. `water fetch` downloads them,
   and is the only command that downloads anything. See [docs/c.md](docs/c.md#libraries-of-a-project).
+* `ffi.view(text)` as an argument of a C function gives C the text itself and not a copy. See [docs/c.md](docs/c.md#text).
 * The names of programs in `bins:` can have a `-`.
 * Programs are smaller, because the linker leaves out the parts of the runtime that they do not use: hello world has 91 KiB, and 73 KiB with `--release`, in place of 157 and
   155 on ARM Linux. With `--debug`, everything stays in.

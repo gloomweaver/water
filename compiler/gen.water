@@ -4673,6 +4673,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
 fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
   let t = l.t
   return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
+  return fail("E101", pos, "`ffi.view(text)` can only stand directly in the call of a C function, because the pointer is only good as long as the text") if g.is_id(t, prog.FFI_ID) and m == "view"
   return sync_method(&g, p, t, b, m, types, args, mem, pos) if g.is_id(t, "::Sync") and (m != "allow" or g.fs[g.top].env.module != 0)
   let ops = cap_ops(&g, p, t)?
   return on_exit(&g, p, l, ops[0].params, args, pos) if m == "on_exit" and g.is_scope(t)
@@ -5715,6 +5716,16 @@ fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem:
     g.o!("call $rt_cb_pop(l {x.slot})")
   v
 
+# A variable, or a field of one, which can be read twice
+fn is_place(g: inout Gen, e: Expr) -> Bool | Error:
+  match e.kind:
+    n: Name -> is_local(&g, n)
+    m: ast.Member -> is_place(&g, m.of[0])
+    _ -> false
+# Whether this is `ffi.view`
+fn is_view(g: inout Gen, p: Prog, m: ast.Member) -> Bool | Error:
+  return false if m.name != "view" or not is_place(&g, m.of[0])?
+  is_token(&g, p, m.of[0])
 fn is_token(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
   let n = e.kind
   return false if not (n is Name and n.s != "None" or n is ast.Member)
@@ -5963,6 +5974,17 @@ fn c_arg(g: inout Gen, p: Prog, e: Expr, t: prog.CTy, home: Str) -> CArg | Error
         # C can only call a function that captures something during this call, so it may use capabilities from outside.
         ast.Lambda:
           g.task = to.kind == prog.C_FN
+        _ -> ()
+      match e.kind:
+        call: ast.Call:
+          let m = call.of[0].kind
+          if m is ast.Member and is_view(&g, p, m)?:
+            # The address of the text itself, which nothing else can get
+            return fail("E118", e.pos, "write `ffi.view(text)`") if call.args.len() != 1
+            return fail("E104", e.pos, "this C function may change the text, so it needs a copy") if not t.flag
+            return fail("E100", e.pos, "this C pointer needs " + c_wants(g, to) + ", not a text") if not (to.kind == prog.C_VOID or to.kind == prog.C_INT and to.bits == 8)
+            let v = expr_ty(&g, p, call.args[0].value, STR)?
+            return CArg(class: "l", r: g.l!("loadl " + v.r))
         _ -> ()
       let v = expr(&g, p, e, ANY)?
       return callback(&g, p, v, to, home, e.pos) if g.ts.kind(v.t) == FN and to.kind == prog.C_FN

@@ -141,6 +141,8 @@ true     type     var      while    with
     ("std/json.water", r" `@json` before a struct makes functions that turn it into JSON and back\.", ""),
     (C, r"\* `#import` finds a header next to the Water file first\..*?\n(?=\* )", ""),
     (C, r"`test` takes the same options\.\n\n### Libraries of a project\n.*?(?=\n### Your own C code\n)", "`test` takes the same options. `project.water` has no place for them.\n"),
+    (C, r"a `Str`, or `ffi\.view\(text\)`, see \[below\]\(#text\) \|", "a `Str` |"),
+    (C, r"For a long text, `ffi\.view\(text\)` in the call.*?(?=Text from C is a `CPtr`)", ""),
     (C, r"In a project, `path:` compiles it:\n.*?Without a project, make a library of it first\.", "Water does not compile C files. Make a library of them first."),
     (C, r"\| `` `zstd` is not downloaded; .*?\n", ""),
     (README, r"\| `water fetch` .*?\n", ""),

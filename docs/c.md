@@ -171,7 +171,7 @@ box(width: 4, height: 5) has an area of 20
 | `long`, `int64_t` | `Int` |
 | `size_t`, `uint64_t` | `U64`. `Int(...)` converts it |
 | `double`, `float` | `F64`, `F32` |
-| `const char *` as a parameter | a `Str` |
+| `const char *` as a parameter | a `Str`, or `ffi.view(text)`, see [below](#text) |
 | any pointer as a result | `CPtr` |
 | any pointer as a parameter | a `CPtr`, `None` for null, a `Str`, `&x` for a number or struct, a list or `Array` of numbers |
 | a struct | a struct with the same fields: `c.box(width: 3, height: 4)` |
@@ -183,6 +183,26 @@ The fields of a struct are not converted. If they come from an `Int`, write `c.b
 
 A `Str` can be passed as it is. C gets a copy with a zero at the end, which is freed at the end of the block with the call. If C keeps the pointer for
 longer, it needs a copy of its own.
+
+For a long text, `ffi.view(text)` in the call gives C the text itself, without a copy:
+
+```water
+#import "string.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  let text = "one\0two\n"
+  let end = c.memchr(ffi.view(text), 10, text.len())
+  io.print(str(end.is_null()))
+```
+
+```
+false
+```
+
+* **There is no zero at the end**, so C has to get the length too. A function such as `strlen` would read on behind the text.
+* The text can have zero bytes in it. With a copy, they stop the program.
+* C must not keep the pointer. It is good only during the call.
+* The parameter has to be `const`, and `void *` or a pointer to bytes. `ffi.view(text)` can only stand directly in the call.
 
 Text from C is a `CPtr`. `ffi.text(p)` copies it, and is `None` for null:
 

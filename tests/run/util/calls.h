@@ -55,4 +55,8 @@ int try_listen(int port);
 int try_netlink(void);
 int try_signal(void);
 int try_thread(void);
+// For texts that are not copied
+void *view(int n);
+int sum_bytes(const unsigned char *p, int n);
+int same_place(const void *a, const void *b);
 #endif

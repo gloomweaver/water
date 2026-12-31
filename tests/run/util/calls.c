@@ -67,3 +67,6 @@ int try_netlink(void) {
 int try_signal(void) { return kill(getppid(), 0) == 0; }
 static void *same(void *x) { return x; }
 int try_thread(void) { pthread_t t; return pthread_create(&t, 0, same, 0) == 0 && pthread_join(t, 0) == 0; }
+int sum_bytes(const unsigned char *p, int n) { int all = 0; for (int i = 0; i < n; i++) all += p[i]; return all; }
+int same_place(const void *a, const void *b) { return a == b; }
+void *view(int n) { return n == 3 ? 0 : &errno; }
