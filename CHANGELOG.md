@@ -85,7 +85,8 @@ fixes things.
 * `http.serve` keeps connections open for more requests, which makes small ones several times faster. Clients that wait for the end of the connection have to
   send `Connection: close`, or use the `Content-Length`.
 * `std.time`: moments, dates, spans, formats such as `[day].[month].[year]`, RFC 3339, the dates of HTTP, and time zones.
-* `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies.
+* `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies. SHA-256 uses the
+  instructions that most ARM and newer x86-64 processors have for it.
 * `std.encoding` has hex and base64, and `std.csv` reads and writes tables.
 * `std.gzip` packs and unpacks gzip, zlib and deflate, whole texts and step by step. See [docs/library.md](docs/library.md#packed-data-stdgzip).
 * **`with fs = Fs:`** is the new form of `with fs: Fs:`, with the functions of a stand-in below it. The old one is an error that shows the new one. A capability that exists already

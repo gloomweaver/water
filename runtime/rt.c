@@ -3761,11 +3761,13 @@ void *rt_cb_find(int64_t site, const char *pos) {
 void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is null", 22); }
 // ---- SHA-256 with the instructions of the processor
 
-// Adds a block of 64 bytes to the hash. 0 if this processor has no instructions for it; then `std.crypto` computes it.
 #if defined(__aarch64__) && defined(__clang__)
 #include <arm_neon.h>
 #ifdef __linux__
 #include <sys/auxv.h>
+static int sha256_known(void) { return getauxval(AT_HWCAP) >> 6 & 1; }
+#else
+static int sha256_known(void) { return 1; }
 #endif
 __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {
   uint32x4_t a = vld1q_u32(h), e = vld1q_u32(h + 4), a0 = a, e0 = e, w[4];
@@ -3777,18 +3779,41 @@ __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint
   }
   vst1q_u32(h, vaddq_u32(a, a0)); vst1q_u32(h + 4, vaddq_u32(e, e0));
 }
-int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) {
-#ifdef __linux__
-  static _Atomic int has;  // 1 no, 2 yes
-  int x = atomic_load_explicit(&has, memory_order_relaxed);
-  if (!x) atomic_store_explicit(&has, x = getauxval(AT_HWCAP) & 1 << 6 ? 2 : 1, memory_order_relaxed);
-  if (x == 1) return 0;
-#endif
-  sha256_block(h, (const uint8_t *)s->p, k); return 1;
+#elif defined(__x86_64__)
+#include <cpuid.h>
+#include <immintrin.h>
+static int sha256_known(void) {
+  unsigned a, b, c, d;
+  if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 9 & 1) || !(c >> 19 & 1)) return 0;  // SSSE3 and SSE4.1
+  return __get_cpuid_count(7, 0, &a, &b, &c, &d) && b >> 29 & 1;
+}
+__attribute__((target("sha,sse4.1"))) static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {
+  const __m128i turn = _mm_set_epi64x(0x0c0d0e0f08090a0b, 0x0405060700010203);
+  __m128i w[4], x = _mm_shuffle_epi32(_mm_loadu_si128((__m128i *)h), 0xb1), y = _mm_shuffle_epi32(_mm_loadu_si128((__m128i *)(h + 4)), 0x1b);
+  // The instructions want the hash as a, b, e, f and c, d, g, h.
+  __m128i a = _mm_alignr_epi8(x, y, 8), c = _mm_blend_epi16(y, x, 0xf0), a0 = a, c0 = c;
+  for (int i = 0; i < 4; i++) w[i] = _mm_shuffle_epi8(_mm_loadu_si128((__m128i *)(p + 16 * i)), turn);
+  for (int i = 0; i < 16; i++) {
+    __m128i last = w[(i + 3) & 3], t = _mm_add_epi32(w[i & 3], _mm_loadu_si128((__m128i *)(k + 4 * i)));
+    if (i < 12) w[i & 3] = _mm_sha256msg2_epu32(_mm_add_epi32(_mm_sha256msg1_epu32(w[i & 3], w[(i + 1) & 3]), _mm_alignr_epi8(last, w[(i + 2) & 3], 4)), last);
+    c = _mm_sha256rnds2_epu32(c, a, t); a = _mm_sha256rnds2_epu32(a, c, _mm_shuffle_epi32(t, 0x0e));
+  }
+  x = _mm_shuffle_epi32(_mm_add_epi32(a, a0), 0x1b); y = _mm_shuffle_epi32(_mm_add_epi32(c, c0), 0xb1);
+  _mm_storeu_si128((__m128i *)h, _mm_blend_epi16(x, y, 0xf0)); _mm_storeu_si128((__m128i *)(h + 4), _mm_alignr_epi8(y, x, 8));
 }
 #else
-int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) { return 0; }
+static int sha256_known(void) { return 0; }
+static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {}
 #endif
+// Adds the first 64 bytes of `s` to the hash. 0 if this processor has no instructions for it, or if there are fewer bytes; then `std.crypto`
+// computes it, or stops the program.
+int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) {
+  static _Atomic int known;  // 1 no, 2 yes
+  int x = atomic_load_explicit(&known, memory_order_relaxed);
+  if (!x) atomic_store_explicit(&known, x = 1 + sha256_known(), memory_order_relaxed);
+  if (x == 1 || s->n < 64) return 0;
+  sha256_block(h, (const uint8_t *)s->p, k); return 1;
+}
 void rt_bytes_text(Str *o, List *l) { Str s = {l->p, l->n, 0}; rt_str_copy(o, &s); }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
 void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup(o, &l, 1); }

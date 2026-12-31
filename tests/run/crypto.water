@@ -1,5 +1,6 @@
 import std.crypto
 import std.encoding
+import std.random
 import std.test
 
 fn same_hex(got: Str, want: Str):
@@ -12,11 +13,46 @@ fn counted(n: Int) -> Str:
     out.push!(U8.wrap(i))
   out.text()
 
+# SHA-256 without the instructions that a processor may have for it
+fn plain(s: Str) -> Str:
+  var state = crypto.Sha2<Array<U32, 8>>(h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19])
+  state.add!(s, 64, crypto.plain256)
+  var out = []
+  for x in state.end(64, crypto.plain256).list():
+    for k in 0..4:
+      out.push!(U8.wrap(x >> U32(24 - 8 * k)))
+  out.text()
+
+# One block on top of any hash, both ways
+fn blocks():
+  var r = random.Rng(state: 256)
+  var h = Array<U32, 8>.new(0)
+  for i in 0..2000:
+    var block = []
+    for _ in 0..64:
+      block.push!(U8.wrap(r.next!()))
+    # Also bytes that are all the same
+    let s = if i < 256 then [U8(i)].repeat(64).text() else block.text()
+    var other = h
+    crypto.block256(&h, s)
+    crypto.plain256(&other, s)
+    assert h == other
+  # Too few bytes stop the program, whoever computes it.
+  for n in [0, 1, 63]:
+    assert(catch short(n)) is Crash
+fn short(n: Int) -> Bool:
+  var h = Array<U32, 8>.new(0)
+  crypto.block256(&h, "x".repeat(n))
+  false
+
 fn hashes():
   # FIPS 180-4
   same_hex(crypto.sha256(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+  same_hex(plain(""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
   same_hex(crypto.sha256("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+  same_hex(plain("abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
   same_hex(crypto.sha256("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
+  same_hex(plain("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1")
   same_hex(crypto.sha512(""), "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
   same_hex(crypto.sha512("abc"), "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
   same_hex(crypto.sha512("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"), "8e959b75dae313da8cf4f72814fc143f8f7779c6eb9f7fa17299aeadb6889018501d289e4900f7e4331b99dec4b5433ac7d329eeb6dd26545e96e55b874be909")
@@ -25,6 +61,7 @@ fn hashes():
   var large = crypto.Sha512.new()
   for n in 0..300:
     let s = counted(n)
+    assert plain(s) == crypto.sha256(s)
     small.add!(crypto.sha256(s))
     large.add!(crypto.sha512(s))
     # In parts
@@ -119,6 +156,7 @@ fn signed() -> () | crypto.BadKey | crypto.SignedErr:
 type Fail = crypto.BadHash | crypto.BadKey | crypto.SignedErr
 
 fn main(io: cap Stdio, rand: cap Rand) -> () | Fail:
+  blocks()
   hashes()
   proofs()
   passwords()?
