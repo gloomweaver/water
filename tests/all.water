@@ -818,6 +818,27 @@ fn with_c(set: Setup, sys: cap System) -> Str | Fail:
   let _ = water_in(dir, set, ["fetch"])?
   let o = water_in(dir, set, ["run"])?
   return "  C code could include a file from outside: {o.out}{o.err}" if o.code == 0 or not o.err.contains("does not compile") or not o.err.contains("secret.h")
+  # The header sees `defines` as the C files do, and one of the project may have the same name as the library's.
+  let sized = gzip.pack(file("top/a.c", "#include \"a.h\"\nNUM a(void) {{ return (NUM)-1; }}\n") + file("top/include/a.h", "#if BITS == 8\n#define NUM unsigned char\n#else\n#define NUM unsigned short\n#endif\n#define DOUBLED (BITS * 2)\nNUM a(void);\n") + end)
+  let bits = "    include: [\"include\"]\n    defines: [\"BITS=8\"]\n{sum_line(sized)}"
+  # Another library with a `BITS` of its own, which comes last
+  let other = "  other:\n    path: \"other\"\n    include: [\".\"]\n    defines: [\"BITS=16\"]\n"
+  path.make_dirs(dir + "/other")?
+  sys.fs.write(dir + "/main.water", "#import \"a.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.a(), c.DOUBLED))\n")?
+  c_project(dir, sized, bits)?
+  let _ = water_in(dir, set, ["fetch"])?
+  for libs in [bits, bits + other]:
+    c_project(dir, sized, libs)?
+    let o = water_in(dir, set, ["run"])?
+    return "  `defines` in a header: want 255 16, got {o.out}{o.err}" if o.out != "255 16\n"
+  c_project(dir, sized, bits)?
+  sys.fs.write(dir + "/main.water", "#import \"a.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.a(), c.MINE))\n")?
+  for bracket in ["#include <a.h>\n", "#ifndef MINE_H\n#define MINE_H\n#include <a.h>\n#endif\n"]:
+    sys.fs.write(dir + "/a.h", bracket + "#define MINE (DOUBLED + 1)\n")?
+    let o = water_in(dir, set, ["run"])?
+    return "  a header with the name of the library's: want 255 17, got {o.out}{o.err}" if o.out != "255 17\n"
+  sys.fs.remove(dir + "/a.h")?
+  sys.fs.write(dir + "/main.water", "#import \"a.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.a()))\n")?
   # Code of the project itself, which is compiled again when it changes
   let own = "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    path: \"own\"\n    sources: [\"src/a*.c\"]\n"
   sys.fs.write(dir + "/project.water", own)?

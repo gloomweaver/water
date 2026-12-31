@@ -88,6 +88,7 @@ fixes things.
   `fn f<T>(x: T)` with `f([x])` in it. Now this is the error `E119`.
 * The compiler and the language server crashed on code that is nested very deeply, and on expressions with about 1,000 operators. Now the limit is 500 levels,
   and the error `R017` says so. [docs/syntax.md](docs/syntax.md) has what counts.
+* A C header next to the Water file, with the same name as a library's, included itself with `#include <name.h>`. Now `<` and `>` look in the libraries first.
 * `std.json` read a number that no `F64` can hold, such as `1e999`, as infinity, and wrote that as `null`. Now it is a `JsonErr`.
 * On Linux before 6.2, C code and started programs could empty files that the capabilities of `main` only let them read, or not even that. The lockdown now stops
   that on these systems too. There, C code can no longer call `truncate`, except with `Fs` for all files; `ftruncate` works.

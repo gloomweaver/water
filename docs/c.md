@@ -13,6 +13,8 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
 1.4142135623730951 3.141592653589793
 ```
 
+* `#import` finds a header next to the Water file first. That one can add to a library's header of the same name, with `#include <name.h>`: `<` and `>` look in
+  the libraries first.
 * `#import` has no space after the `#`. Without `as c`, the name is that of the file: `math.sqrt`.
 * **`cap Ffi.Unsafe`** is needed for every call into C, because C code can read and change all memory of the program. So a signature shows who uses C. Like
   other capabilities it is passed on by itself. If it is written, it comes last: `c.sqrt(2.0, ffi)`.
@@ -82,7 +84,8 @@ Each library comes from one place:
 The first three are compiled from `sources`. `*` stands for any part of a name. Without `sources`, a library has only headers.
 
 * **`include`** has the folders with headers. Without it, that is the top folder of the library.
-* **`defines`** are `NAME` or `NAME=value`, as after `-D`.
+* **`defines`** are `NAME` or `NAME=value`, as after `-D`. They count for the C files, and for every header that the program imports. If two libraries define the same
+  name, a header gets the value of the library that it belongs to, and a header of your own the last one.
 * **`flags`** takes `-O...` (`-O2` without it), `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`. Other flags could load or start something.
 
 The first build compiles the library and keeps the result, until its lines, its files or the C compiler change. A program that imports no header needs none

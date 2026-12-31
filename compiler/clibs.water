@@ -20,7 +20,7 @@ fn home(x: CLib, dir: Str, cache: Str) -> Str:
 fn is_download(x: CLib) -> Bool:
   x.kind == manifest.C_URL or x.kind == manifest.C_GIT
 
-# What the C compiler needs to find the headers of a library, and to link it if it is installed
+# What the C compiler needs to read the headers of a library, and to link it if it is installed
 fn options(x: CLib, dir: Str, cache: Str, sys: cap System) -> [Str] | IoError:
   return installed(x)?.flags if x.kind == manifest.C_SYSTEM
   return bad("`{x.name}` has no checksum; run `water fetch`, which prints it") if x.pin == "" and x.kind == manifest.C_URL
@@ -31,7 +31,15 @@ fn options(x: CLib, dir: Str, cache: Str, sys: cap System) -> [Str] | IoError:
     let p = path.clean(path.join(at, i))
     return bad("`{x.name}` has no folder `{i}`, which `include` names") if not there(p, sys.fs)
     out.push!("-I" + p)
+  for d in x.defines:
+    out.push!("-D" + d)
   out
+# The definitions of the library that a header belongs to. They go behind those of all others, because the last one counts.
+fn own_defines(header: Str, all: [CLib], dir: Str, cache: Str, fs: cap Fs) -> [Str]:
+  for x in all:
+    for i in x.include:
+      return x.defines.map(d => "-D" + d) if there(path.join(path.join(home(x, dir, cache), i), header))
+  []
 
 # ------------------------------------------------------------- installed libraries
 
@@ -46,7 +54,7 @@ fn installed(x: CLib, sys: cap System) -> Installed | IoError:
     let out = sys.proc.capture(["pkg-config", "--cflags", "--libs", x.from], "") else(e):
       return bad(e.msg)
     return bad("`{x.name}`: " + out.err.trim()) if out.code != 0
-    return Installed(version: version, flags: out.out.replace("\n", " ").split(" ").filter(w => w.starts_with("-I") or w.starts_with("-L") or w.starts_with("-l")))
+    return Installed(version: version, flags: out.out.replace("\n", " ").split(" ").filter(w => w.starts_with("-I") or w.starts_with("-D") or w.starts_with("-L") or w.starts_with("-l")))
   # Many machines have no pkg-config, and not every library has an entry there. So the linker is asked.
   var flags = ["-l" + x.from]
   if sys.env.platform().starts_with("macos") and there("/opt/homebrew/lib", sys.fs):
