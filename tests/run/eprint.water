@@ -1,0 +1,36 @@
+# Lines on the standard error stay whole when many tasks write them, also the ones that are longer than what a pipe takes in one piece
+fn child(io: cap Stdio):
+  with scope = Scope.default()
+  for t in 0..8:
+    scope.spawn(fn():
+      for k in 0..300:
+        let c = "abcdefgh"[t..t + 1]
+        io.eprint(c.repeat(if k % 50 == 7 then 150_000 else 10 + k))
+    )
+
+# What is written before on the standard output comes out before
+fn order(io: cap Stdio):
+  io.print("first")
+  io.eprint("second")
+  io.print("third")
+  io.eprint("")
+
+# `Fs` because it starts itself again
+fn main(io: cap Stdio, proc: cap Proc, env: cap Env, fs: cap Fs) -> () | ProcError:
+  let args = env.args()
+  if args.len() > 0:
+    return if args[0] == "order" then order() else child()
+  let me = env.program().expect("a path")
+  let o = proc.capture([me, "child"], "")?
+  let lines = o.err.lines()
+  var broken = 0
+  var long = 0
+  for l in lines:
+    let c = l[0..1]
+    if l != c.repeat(l.len()):
+      broken += 1
+    if l.len() == 150_000:
+      long += 1
+  io.print("{lines.len()} lines, {long} long, {broken} broken, code {o.code}")
+  let both = proc.capture(["sh", "-c", "\"$0\" order 2>&1", me], "")?
+  io.print("{both.out.lines()}")

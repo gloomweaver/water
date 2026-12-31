@@ -5,6 +5,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #ifdef __APPLE__
 #include <malloc/malloc.h>
 #define SIZE_OF malloc_size
@@ -26,6 +27,10 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
+#ifndef __APPLE__
+#include <stdio_ext.h>
+#endif
+#include <sys/uio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -897,8 +902,38 @@ void rt_show_end(Str *o) { Str r = new_str(sn); if (sn) memcpy(r.p, sb, sn); *o 
 void rt_show_add(Str *s) { Str b = {sb, sn, 0}; rt_str_append(s, &b); }
 void rt_show_print(void) { put("\n", 1); fwrite(sb, 1, sn, stdout); }
 void rt_io_print(Str *s) { flockfile(stdout); fwrite(s->p, 1, s->n, stdout); putchar('\n'); funlockfile(stdout); }
-void rt_io_eprint(Str *s) { fflush(stdout); flockfile(stderr); fwrite(s->p, 1, s->n, stderr); fputc('\n', stderr); funlockfile(stderr); }
-void rt_show_eprint(void) { fflush(stdout); put("\n", 1); fwrite(sb, 1, sn, stderr); }
+// Writes to the standard error with one system call. Threads that log do not wait for each other: up to PIPE_BUF bytes stay in one piece in
+// a pipe too, so only a longer text needs the lock for itself. It also takes the one of `stderr`, for panics and for C code.
+#ifdef PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP
+static pthread_rwlock_t err_lock = PTHREAD_RWLOCK_WRITER_NONRECURSIVE_INITIALIZER_NP;  // or a long text would wait until nobody logs
+#else
+static pthread_rwlock_t err_lock = PTHREAD_RWLOCK_INITIALIZER;
+#endif
+// If something is in the buffer of `stdout`, also from C code. `fflush` takes a lock to find out. What this thread wrote is seen for sure, and
+// there is no order between it and what others are writing now.
+static int out_waits(void) {
+#ifdef __APPLE__
+  return stdout->_p != stdout->_bf._base;
+#else
+  return __fpending(stdout) > 0;
+#endif
+}
+static void err_write(const char *p, size_t n, const char *end) {
+  if (out_waits()) fflush(stdout);
+  int alone = n + 1 > PIPE_BUF; struct iovec v[2] = {{(char *)p, n}, {(char *)end, strlen(end)}};
+  if (alone) { pthread_rwlock_wrlock(&err_lock); flockfile(stderr); } else pthread_rwlock_rdlock(&err_lock);
+  for (int i = 0; i < 2;) {
+    ssize_t k = writev(2, v + i, 2 - i);
+    if (k < 0 && errno == EINTR) continue;
+    if (k < 0) break;
+    for (; i < 2 && (size_t)k >= v[i].iov_len; i++) k -= v[i].iov_len;
+    if (i < 2) { v[i].iov_base = (char *)v[i].iov_base + k; v[i].iov_len -= k; }
+  }
+  if (alone) funlockfile(stderr);
+  pthread_rwlock_unlock(&err_lock);
+}
+void rt_io_eprint(Str *s) { err_write(s->p, s->n, "\n"); }
+void rt_show_eprint(void) { put("\n", 1); err_write(sb, sn, ""); }
 void rt_show_crash(const char *pos) { put("", 1); rt_fail(pos, sb, sn - 1); }
 void rt_show_fail(const char *pos) { fail_whole(); rt_show_crash(pos); }
 
