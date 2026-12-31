@@ -57,6 +57,8 @@ fn word64(s: Str, i: Int) -> U64:
   U64(word32(s, i)) << 32 | U64(word32(s, i + 4))
 
 fn block256(h: inout Array<U32, 8>, s: Str):
+  # The processor may have instructions for this.
+  return if __sha256<Int>(&h, s, K256) != 0
   var w = Array<U32, 64>.new(0)
   for i in 0..16:
     w[i] = word32(s, 4 * i)
@@ -130,11 +132,13 @@ struct Sha2<H>:
   # The hash with the end of the data: a one, zeros, and the number of bits, which takes an eighth of a block
   fn end(self, size: Int, block: fn(inout H, Str)) -> H:
     let used = self.rest.len() + 1 + size / 8
-    var bits = []
+    let n = 1 + (size - used % size) % size + size / 8
+    var last = zeros_u8(n)
+    last[0] = 0x80
     for k in 0..8:
-      bits.push!(U8.wrap(self.len * 8 >> 56 - 8 * k))
+      last[n - 8 + k] = U8.wrap(self.len * 8 >> 56 - 8 * k)
     var all = self
-    all.add!("\u{80}"[1..2] + "\0".repeat((size - used % size) % size + size / 8 - 8) + bits.text(), size, block)
+    all.add!(last.text(), size, block)
     all.h
 
 # For data that comes in parts:
@@ -151,10 +155,10 @@ struct Sha256:
     self.state.add!(data, 64, block256)
   # The 32 bytes of the hash. More can be added afterwards, as if this had not been called.
   fn done(self) -> Str:
-    var out = []
-    for x in self.state.end(64, block256).list():
-      for k in 0..4:
-        out.push!(U8.wrap(x >> U32(24 - 8 * k)))
+    let h = self.state.end(64, block256)
+    var out = zeros_u8(32)
+    for i in 0..32:
+      out[i] = U8.wrap(h[i / 4] >> U32(24 - 8 * (i % 4)))
     out.text()
 
 struct Sha512:
@@ -166,10 +170,10 @@ struct Sha512:
     self.state.add!(data, 128, block512)
   # The 64 bytes of the hash
   fn done(self) -> Str:
-    var out = []
-    for x in self.state.end(128, block512).list():
-      for k in 0..8:
-        out.push!(U8.wrap(x >> U64(56 - 8 * k)))
+    let h = self.state.end(128, block512)
+    var out = zeros_u8(64)
+    for i in 0..64:
+      out[i] = U8.wrap(h[i / 8] >> U64(56 - 8 * (i % 8)))
     out.text()
 
 fn sha256(data: Str) -> Str:
@@ -198,9 +202,9 @@ fn hmac_sha512(key: Str, data: Str) -> Str:
   sha512(masked(k, 128, 0x5c) + inner.done())
 # The key, filled up to a block
 fn masked(key: Str, block: Int, mask: U8) -> Str:
-  var out = []
+  var out = zeros_u8(block)
   for i in 0..block:
-    out.push!(if i < key.len() then key[i] ^ mask else mask)
+    out[i] = if i < key.len() then key[i] ^ mask else mask
   out.text()
 
 # Whether two texts are equal. `==` stops at the first difference, and whoever measures that can guess a secret byte by byte. This looks at

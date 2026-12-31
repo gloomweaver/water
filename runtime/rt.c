@@ -3759,6 +3759,36 @@ void *rt_cb_find(int64_t site, const char *pos) {
   rt_fail(pos, m, strlen(m)); return 0;
 }
 void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is null", 22); }
+// ---- SHA-256 with the instructions of the processor
+
+// Adds a block of 64 bytes to the hash. 0 if this processor has no instructions for it; then `std.crypto` computes it.
+#if defined(__aarch64__) && defined(__clang__)
+#include <arm_neon.h>
+#ifdef __linux__
+#include <sys/auxv.h>
+#endif
+__attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {
+  uint32x4_t a = vld1q_u32(h), e = vld1q_u32(h + 4), a0 = a, e0 = e, w[4];
+  for (int i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
+  for (int i = 0; i < 16; i++) {
+    uint32x4_t x = vaddq_u32(w[i & 3], vld1q_u32(k + 4 * i)), old = a;
+    if (i < 12) w[i & 3] = vsha256su1q_u32(vsha256su0q_u32(w[i & 3], w[(i + 1) & 3]), w[(i + 2) & 3], w[(i + 3) & 3]);
+    a = vsha256hq_u32(a, e, x); e = vsha256h2q_u32(e, old, x);
+  }
+  vst1q_u32(h, vaddq_u32(a, a0)); vst1q_u32(h + 4, vaddq_u32(e, e0));
+}
+int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) {
+#ifdef __linux__
+  static _Atomic int has;  // 1 no, 2 yes
+  int x = atomic_load_explicit(&has, memory_order_relaxed);
+  if (!x) atomic_store_explicit(&has, x = getauxval(AT_HWCAP) & 1 << 6 ? 2 : 1, memory_order_relaxed);
+  if (x == 1) return 0;
+#endif
+  sha256_block(h, (const uint8_t *)s->p, k); return 1;
+}
+#else
+int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) { return 0; }
+#endif
 void rt_bytes_text(Str *o, List *l) { Str s = {l->p, l->n, 0}; rt_str_copy(o, &s); }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
 void rt_ffi_bytes(char *p, int64_t n, List *o) { List l = {p, n, 0}; rt_list_dup(o, &l, 1); }
