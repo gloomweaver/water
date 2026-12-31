@@ -8,7 +8,8 @@ numbered A:
   BALL ROD AIR SPECK STREAM FLOW TUBE WHEEL PUDDLE LIQUID
   SEA PIPE LEVEL POUR WALL DASHES OUTLINE BOWL DISK ROOM
   BUBBLE STRIP LENS FOUND TILE LAKE SHADOW WATER ICE GLASS
-  SPOT FORM LID BYTE
+  SPOT FORM LID BYTE HOSE
+  FITTING JAR
 
 # A surface that looks toward x, y. The color comes from a table, and its last number says how much of the grain it takes
 @shader
@@ -562,6 +563,84 @@ fn byte(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, half: F64, n: F64, tint:
   let bend = 0.12 * maths.wave(x * 0.2 + y * 0.1 + t * 1.5 + n)
   face(u * edge + bend, v * edge + 0.12, maths.hold(d * z, 0.0, 1.0), i, j, tint, grain)
 
+# ---- the plumbing
+
+# A glass tube that goes down from y0 to y1, with water in it as far as `to`. `much` is how much of the tube is full
+@shader
+fn hose(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, to: F64, much: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = x / r
+  return nothing() if maths.abs(u) >= 1.0
+  let glass: shader.Color = gleam(tube_light(u), maths.hold((1.0 - maths.abs(u)) * r * z, 0.0, 1.0), i, j, grain)
+  let inner = r * 0.84 * much
+  let w = x / (inner + 0.001)
+  let front = max(0.0, y - to + inner) / (inner + 0.001)
+  let edge = 1.0 - front * front - w * w
+  return glass if edge <= 0.0
+  let a = runs(y - 190.0 * t, w) * height(w)
+  onto(glass, face(w * 0.95 + 0.16 * a, front * 0.8 + 0.26 * a, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain))
+
+# A short piece of tube with a collar at each end. `pinch` is how narrow it gets in its middle
+@shader
+fn fitting(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, half: F64, pinch: F64, much: F64, tint: shader.Table, bone: shader.Table, grain: shader.Table) -> shader.Color:
+  let v = y / half
+  return nothing() if maths.abs(v) >= 1.0
+  let thick = r * (1.0 - pinch * maths.smooth(0.75, 0.0, maths.abs(v)))
+  let u = x / thick
+  let ring = (maths.abs(v) - 0.86) / 0.14
+  if maths.abs(ring) < 1.0:
+    let wide = r * 1.24
+    let side = x / wide
+    return nothing() if maths.abs(side) >= 1.0
+    return face(side * 0.95, ring * 0.9, maths.hold((1.0 - maths.abs(side)) * wide * z, 0.0, 1.0) * maths.hold((1.0 - maths.abs(ring)) * half * 0.14 * z, 0.0, 1.0), i, j, bone, grain)
+  return nothing() if maths.abs(u) >= 1.0
+  let glass: shader.Color = gleam(tube_light(u) + 0.05, maths.hold((1.0 - maths.abs(u)) * thick * z, 0.0, 1.0), i, j, grain)
+  let inner = thick * 0.84 * much
+  let w = x / (inner + 0.001)
+  return glass if maths.abs(w) >= 1.0
+  let a = runs(y - 240.0 * t, w) * height(w)
+  onto(glass, face(w * 0.95 + 0.16 * a, 0.26 * a, maths.hold((1.0 - w * w) * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain))
+
+# How wide a jar is at v, from 0 at its top to 1: a glass (0), a bottle that stands on its head (1), or a jug (2)
+@shader
+fn jar_wide(v: F64, form: F64) -> F64:
+  return maths.mix(1.0, 0.26, maths.smooth(0.45, 0.86, v)) if form > 0.5 and form < 1.5
+  let lip = 0.1 * maths.smooth(0.07, 0.0, v)
+  return 0.88 + lip + 0.02 * maths.wave(v * 3.0) if form < 0.5
+  maths.mix(0.5, 1.0, maths.smooth(0.14, 0.62, v)) + 1.6 * lip
+
+# x, y is measured from its middle. It leans by `tilt`, and its water does not
+@shader
+fn jar(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, tall: F64, surface: F64, tilt: F64, form: F64, force: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let c = maths.wave(tilt + 1.5707963)
+  let q = maths.wave(tilt)
+  let px = x * c + y * q
+  let v = (y * c - x * q) / tall + 0.5
+  return nothing() if v <= 0.0 or v >= 1.0
+  let wide = r * jar_wide(v, form)
+  let u = px / wide
+  # The ground is round
+  let low = if form > 0.5 and form < 1.5 then 0.0 else maths.hold((v - 0.8) / 0.2, 0.0, 1.0)
+  let far = maths.sqrt(u * u + low * low)
+  if far >= 1.0:
+    # The handle of the jug
+    return nothing() if form < 1.5 or px < 0.0
+    let a = (px - r * 0.9) / (r * 0.62)
+    let b = (v - 0.46) / 0.24
+    let d = (maths.sqrt(a * a + b * b) - 1.0) * r * 0.62 / 4.2
+    return nothing() if maths.abs(d) >= 1.0
+    return gleam(tube_light(d) + 0.1, maths.hold((1.0 - maths.abs(d)) * 4.2 * z, 0.0, 1.0), i, j, grain)
+  let gloss = maths.fade((u + 0.66) * (u + 0.66) * 60.0) * maths.smooth(0.08, 0.2, v) * maths.smooth(0.9, 0.6, v)
+  let glass: shader.Color = gleam(0.04 + 0.95 * maths.smooth(0.9, 0.985, far) + 0.6 * gloss + 0.5 * maths.smooth(0.035, 0.0, v), maths.hold((1.0 - far) * wide * z, 0.0, 1.0), i, j, grain)
+  let inner = far / 0.92
+  let wave = force * (maths.wave(x * 0.09 + t * 2.9) + 0.6 * maths.wave(x * 0.17 - t * 4.1))
+  let d = y - surface - wave
+  return glass if inner >= 1.0 or d <= 0.0
+  let deep = maths.smooth(0.0, 15.0, d)
+  let swirl = maths.wave(x * 0.05 + y * 0.06 + 1.5 * maths.wave(y * 0.055 - t * 0.9) + t * 0.7)
+  let side = maths.smooth(0.55, 1.0, inner)
+  let water: shader.Color = face(u / 0.92 * side * 0.95 + 0.2 * swirl * deep, maths.mix(-0.88, 0.12 + 0.24 * swirl + 0.6 * low, deep), maths.hold(d * z, 0.0, 1.0) * maths.hold((1.0 - inner) * wide * z * 0.6, 0.0, 1.0), i, j, tint, grain)
+  onto(glass, water)
+
 # ---- all of them
 
 @shader
@@ -578,12 +657,16 @@ fn paint(sort: Int, i: Int, j: Int, z: F64, t: F64, a: F64, b: F64, c: F64, d: F
   if sort == A_WHEEL:
     return wheel(x - a, y - b, z, i, j, c, d, e, bone, grain) if f > 0.5
     return wheel(x - a, y - b, z, i, j, c, d, e, tint, grain)
-  return puddle(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain) if sort == A_PUDDLE
+  if sort == A_PUDDLE:
+    return puddle(x, y, z, t, i, j, a, b, c, d, e, f, bone, grain) if g > 0.5
+    return puddle(x, y, z, t, i, j, a, b, c, d, e, f, tint, grain)
   return liquid((F64(i) + 0.5) * a, (F64(j) + 0.5) * b, a, c, i, j, tint, grain, field) if sort == A_LIQUID
   return sea(x * a + b, y * a + b, i, j, grain, field) if sort == A_SEA
   return pipe(x, y, z, t, i, j, a, b, c, d, e, f, g, tint, bone, grain) if sort == A_PIPE
   return level(x, y, z, t, i, j, a, b, c, d, e, f, g, tint, grain) if sort == A_LEVEL
-  return pour(x, y, z, t, i, j, a, b, c, d, e, tint, grain) if sort == A_POUR
+  if sort == A_POUR:
+    return pour(x, y, z, t, i, j, a, b, c, d, e, bone, grain) if f > 0.5
+    return pour(x, y, z, t, i, j, a, b, c, d, e, tint, grain)
   return gleam(b - 0.6 * maths.abs((x - a) / 1.5 - 1.0), 1.0, i, j, grain) if sort == A_WALL
   return white(if maths.wrap(x - a, 9.0) < 5.0 then 0.85 else 0.0) if sort == A_DASHES
   return outline(x, y, z, t, i, j, a, b, c, d, tint, grain) if sort == A_OUTLINE
@@ -609,4 +692,13 @@ fn paint(sort: Int, i: Int, j: Int, z: F64, t: F64, a: F64, b: F64, c: F64, d: F
     return form(u, v, 1.0 / a, i, j, Int(b), Int(c), d, e, bone, grain, field) if f > 0.5
     return form(u, v, 1.0 / a, i, j, Int(b), Int(c), d, e, tint, grain, field)
   return lid((x - a) / c, (y - b) / c, z, i, j, c, d, e, bone, grain) if sort == A_LID
-  byte(x - a, y - b, z, t, i, j, c, d, tint, grain)
+  return byte(x - a, y - b, z, t, i, j, c, d, tint, grain) if sort == A_BYTE
+  if sort == A_HOSE:
+    return hose(x - a, y, z, t, i, j, d, e, f, bone, grain) if g > 0.5
+    return hose(x - a, y, z, t, i, j, d, e, f, tint, grain)
+  if sort == A_FITTING:
+    return fitting(x - a, y - b, z, t, i, j, c, d, e, f, bone, bone, grain) if g > 0.5
+    return fitting(x - a, y - b, z, t, i, j, c, d, e, f, tint, bone, grain)
+  # The last number of a jar is its form, and 10 more for one with white water
+  return jar(x - a, y - b, z, t, i, j, c, d, e, f, h - 10.0, g, bone, grain) if h > 5.0
+  jar(x - a, y - b, z, t, i, j, c, d, e, f, h, g, tint, grain)

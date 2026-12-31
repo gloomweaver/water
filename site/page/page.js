@@ -651,6 +651,164 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
   st.first = () => on.proof(cur.proof);
 }
 
+// The plumbing. In each round one piece is missing, in the picture and in the code: a tap, a key or a finger puts it where it belongs, and
+// takes it out again. plumbing.water knows the same places
+{
+  const box = $("#plumbing"),
+    knob = $("button", box),
+    [FS, NET, SHELF, SAVE, CHARGE, HINT] = $$(".tag", box),
+    // Where each piece belongs, where it waits, what it is, and its line in the code
+    PIECE = [
+      { to: [0.24, 158], rest: [0.5, 208], name: "the tube", line: /fs: cap Fs,/ },
+      { to: [0.76, 236], rest: [0.5, 236], name: "the narrow tube", line: /net\.limit/ },
+      { to: [0.24, 62], rest: [0.5, 62], name: "the jug", line: /MemFs/ },
+    ],
+    is = [false, false, false],
+    at = { x: 0, y: 0 },
+    // How far the water has come, how full the glasses are, and how much runs over
+    water = { left: 0, right: 1, save: 0, charge: 0.8, flood: 0 };
+  let hold = null,
+    touched = false,
+    seen = 0,
+    near = 0;
+  const i = () => cur.plumb ?? 0,
+    place = ([x, y]) => ({ x: x * box.clientWidth, y }),
+    far = (p) => Math.hypot(at.x - p.x, at.y - p.y);
+  // Each line of a piece can be empty
+  const gaps = PIECE.map(() => []);
+  for (const e of $$(".plumb .src")) {
+    e.innerHTML = e.innerHTML
+      .split("\n")
+      .map((l) => {
+        const text = l.replace(/<[^>]*>/g, ""),
+          k = PIECE.findIndex((p) => p.line.test(text));
+        return k < 0 ? l : `<span class="gap" data-k="${k}" style="--in:${text.search(/\S/)}ch">${l}</span>`;
+      })
+      .join("\n");
+  }
+  for (const e of $$(".gap")) gaps[e.dataset.k].push(e);
+  const next = (k) => `<button data-next="${k}">${["", "next: too much water", "next: a test"][k]}</button>`,
+    out = '<button data-out>take it out</button>',
+    [missing, denied, untested, tested] = ERR.order;
+  const SAY = [
+    `<pre class="err">${errhtml(missing)}</pre>`,
+    `<p class="say">${stamp("compiles")}<code>main</code> says that it uses files, and <code>save</code> gets them. but <code>charge</code> gets the whole net. ${next(1)}</p>`,
+    `<p class="say">${stamp("too much")}this compiles. but <code>charge</code> needs one server, and can reach all of them.</p>`,
+    `<p class="say">${stamp("enough")}the bank and nothing else. a try for <code>ads:443</code> gives <code>${esc(denied.match(/NetError\.\w+/)[0])}</code>. ${next(2)}</p>`,
+    `<pre class="err">${errhtml(untested)}</pre>`,
+    `<p class="say">${stamp("ok")}${esc(tested.split("\n")[0].slice(2).trim())}. the jug is a disk in memory, and <code>save</code> can't tell. ${out}</p>`,
+  ];
+  $("#plumbsay").innerHTML = SAY.map((s) => `<div>${s}</div>`).join("");
+  const show = () => {
+    const k = i(),
+      there = is[k],
+      test = k == 2;
+    [...$("#plumbsay").children].forEach((e, n) => (e.hidden = n != 2 * k + there));
+    // Before the second round there is no hole for its piece
+    gaps.forEach((list, n) => list.forEach((e) => (e.classList.toggle("out", n >= k && !is[n]), (e.style.display = n == 1 && k == 0 ? "none" : ""))));
+    knob.setAttribute("aria-label", (there ? "take out " : "put in ") + PIECE[k].name);
+    SHELF.textContent = test ? "test" : "main";
+    FS.textContent = test ? (there ? "fake" : "no Fs") : "Fs";
+    FS.style.left = test && there ? "11%" : "24%";
+    HINT.style.top = test ? "178px" : "";
+    NET.textContent = test ? "no Net" : "Net";
+    CHARGE.hidden = test;
+    HINT.hidden = there;
+    touch();
+  };
+  const put = (there) => {
+    if (is[i()] == there) return;
+    is[i()] = there;
+    show();
+  };
+  // Toward `to`, as much as `speed` allows in a second
+  const go = (name, to, up, down, dt) => {
+    const v = water[name];
+    water[name] = calm.matches ? to : v < to ? Math.min(to, v + up * dt) : Math.max(to, v - down * dt);
+  };
+  const numbers = (dt) => {
+    const k = i(),
+      p = PIECE[k],
+      there = is[k],
+      home = place(p.to),
+      rest = place(p.rest);
+    if (!hold) {
+      // It looks to where it belongs now and then, and goes there by itself when nobody does anything for a while
+      seen += dt;
+      if (!touched && !k && !there && seen > 9) put(true);
+      const look = there || touched || calm.matches ? 0 : 0.2 * Math.max(0, Math.sin(seen * 2.1)) ** 6,
+        want = is[k] ? home : { x: mix(rest.x, home.x, look), y: mix(rest.y, home.y, look) },
+        s = calm.matches ? 1 : 1 - Math.exp(-dt * 13);
+      at.x = mix(at.x, want.x, s);
+      at.y = mix(at.y, want.y, s);
+    }
+    const fits = is[k] && (!hold || !hold.moved) && far(home) < 4;
+    if (fits) Object.assign(at, home);
+    near = mix(near, hold?.moved && far(home) < 90 ? 1 : 0, calm.matches ? 1 : 1 - Math.exp(-dt * 12));
+    knob.style.transform = `translate(${at.x}px,${at.y}px)`;
+    const fs = k == 1 || fits;
+    go("left", fs ? 1 : 0, 2.4, 5, dt);
+    go("save", fs && water.left == 1 ? 0.8 : fs ? water.save : 0, 0.55, 1.1, dt);
+    go("charge", k == 0 ? (fits && water.save > 0.7 ? 1 : 0.8) : k == 1 && fits ? 0.62 : 1, 0.4, 0.3, dt);
+    go("flood", water.charge == 1 && k < 2 ? 1 : 0, 0.8, 1.6, dt);
+    return [k, at.x, at.y, fits, water.left, water.right, water.save, water.charge, water.flood, near];
+  };
+  film($("canvas", box), "plumbing", numbers, 1400);
+  on.plumb = (k) => {
+    // The first piece stays in for the second round
+    if (k == 1) Object.assign(water, { left: 1, save: 0.8 });
+    else if (!is[k]) Object.assign(water, { left: 0, save: 0 });
+    if (k == 0) Object.assign(water, { charge: is[0] ? 1 : 0.8, flood: is[0] ? 1 : 0 });
+    Object.assign(at, place(is[k] ? PIECE[k].to : PIECE[k].rest));
+    hold = null;
+    show();
+  };
+  const spot = (e) => {
+    const r = box.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top };
+  };
+  let dragged = false;
+  knob.onpointerdown = (e) => {
+    if (e.button) return;
+    touched = true;
+    dragged = false;
+    const p = spot(e);
+    hold = { dx: at.x - p.x, dy: at.y - p.y, x: p.x, y: p.y, moved: false };
+    knob.setPointerCapture(e.pointerId);
+  };
+  knob.onpointermove = (e) => {
+    if (!hold) return;
+    const p = spot(e);
+    if (!hold.moved && Math.hypot(p.x - hold.x, p.y - hold.y) < 6) return;
+    hold.moved = dragged = true;
+    at.x = clamp(p.x + hold.dx, 20, box.clientWidth - 20);
+    at.y = clamp(p.y + hold.dy, 20, box.clientHeight - 20);
+    if (is[i()] && far(place(PIECE[i()].to)) > 30) put(false);
+    touch();
+  };
+  const drop = (e) => {
+    if (!hold) return;
+    if (hold.moved) put(e.type == "pointerup" && far(place(PIECE[i()].to)) < 90);
+    hold = null;
+    touch();
+  };
+  knob.onpointerup = knob.onpointercancel = drop;
+  // Also what a key does. After it was moved, the click is only the end of that
+  knob.onclick = () => {
+    touched = true;
+    if (!dragged) put(!is[i()]);
+    dragged = false;
+  };
+  $("#plumbsay").onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    touched = true;
+    if (b.dataset.next) $("[data-tabs=plumb]").pick(+b.dataset.next);
+    else put(false);
+    knob.focus({ preventScroll: true });
+  };
+}
+
 // Capabilities
 {
   const D = $$(".dev span"),
