@@ -32,7 +32,7 @@ struct CLib:
   include: [Str] = []
   defines: [Str] = []
   flags: [Str] = []
-  header: Str = ""  # of an installed one
+  headers: [Str] = []  # of an installed one
 const C_URL = 1
 const C_GIT = 2
 const C_PATH = 3
@@ -241,6 +241,11 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
           out.sources = list
         else:
           out.include = list
+      "headers":
+        out.headers = texts_of(x)?
+        for s in out.headers:
+          let why = bad_path(s, true)
+          return bad(pos, why) if why != ""
       "copies":
         for s in texts_of(x)?:
           let parts = s.split(" -> ").map(p => p.trim())
@@ -262,16 +267,18 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
         for s in out.flags:
           return bad(pos, "`{s}` is not possible here; `flags` takes `-O...`, `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`") if not is_flag(s)
       _:
-        return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version`, and `sources`, `include`, `copies`, `defines` and `flags`, not `{key}`")
+        return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines` and `flags`, not `{key}`")
   let k = out.kind
   return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if k == 0
   let fits = pinned == "" or pinned == "sha256" and k == C_URL or pinned == "rev" and k == C_GIT or pinned == "version" and k == C_SYSTEM
   return bad(name.pos, "`sha256` belongs to `url`, `rev` to `git`, and `version` to `system`") if not fits or names.filter(n => n == "sha256" or n == "rev" or n == "version").len() > 1
   return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k == C_GIT and pinned == ""
   if k == C_SYSTEM:
-    return bad(name.pos, "an installed library has only `system` and `version`") if names.len() > (if pinned == "" then 1 else 2)
-    out.header = out.from + ".h"
+    return bad(name.pos, "an installed library has only `system`, `version` and `headers`") if names.len() > 1 + Int(pinned != "") + Int(not out.headers.is_empty())
+    if out.headers.is_empty():
+      out.headers = [out.from + ".h"]
   else:
+    return bad(name.pos, "`headers` belongs to `system`; the headers of other libraries are those in their folders") if not out.headers.is_empty()
     return bad(name.pos, "`{name.text}` has no `sources`, the C files to compile, and no `include`, the folders with its headers") if out.sources.is_empty() and out.include.is_empty()
     if out.include.is_empty():
       out.include = ["."]

@@ -79,7 +79,7 @@ Each library comes from one place:
 | `url:` | a `.tar.gz` or `.zip` over `https:`. The address can have any ending | `sha256:`. Without it, `water fetch` unpacks nothing and prints the line to add |
 | `git:` | a repository over `https:` that everybody can read | `rev:`, a whole commit. Tags and branches can change, so they are errors |
 | `path:` | a folder of the project | |
-| `system:` | installed on the machine. `pkg-config` finds it, or else the linker | `version:`, if you want: the installed one has to begin with it |
+| `system:` | installed on the machine. `pkg-config` finds it, or else the linker | `version:`, if you want: the installed one has to begin with it. `headers:` for [the limit to one library](#only-one-library) |
 
 The first three are compiled from `sources`. `*` stands for any part of a name, and an entry with `!` leaves out what the others have:
 `["src/*.c", "!src/*_test.c"]`. Without `sources`, a library has only headers.
@@ -136,8 +136,8 @@ fn area(w: Int, h: Int, ffi: cap Ffi.Unsafe.limit(lib: "shape")) -> Int:
 * **It only binds Water code.** The C code of the library can still do everything that [C code can do](#what-c-code-can-reach), and `ffi.store` writes to any
   address.
 * The compiler checks each call, so nothing is left to do when the program runs. Such a capability cannot be passed on as a whole `Ffi.Unsafe`.
-* **Which functions a library has:** those that its own headers declare. For an installed library, this is the one with its name, such as
-  `sqlite3.h` for `system: "sqlite3"`.
+* **Which functions a library has:** those that its own headers declare. For an installed library these are the files that `headers` names, such as
+  `headers: ["curl/*"]`. Without `headers`, it is one file with the name of the library, such as `sqlite3.h` for `system: "sqlite3"`.
 * A header of your own next to the Water file does not count, even if it includes that of the library. What it declares needs all of `Ffi.Unsafe`.
 
 ### Your own C code
