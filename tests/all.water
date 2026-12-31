@@ -216,6 +216,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "usage" -> usage(set)
     "missing" -> missing(j, set)
     "size" -> size(set, w)
+    "parts" -> in_parts(set)
     "small" -> small(j, set)
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
@@ -431,6 +432,8 @@ fn options(jobs: inout [Job], set: Setup):
   jobs.push!(Job(kind: "size", name: "programs without `eval`"))
   for b in set.backends:
     jobs.push!(Job(kind: "small", name: "hello world is small", src: b))
+  if set.backends.contains("llvm"):
+    jobs.push!(Job(kind: "parts", name: "a release build after a small change"))
   jobs.push!(Job(kind: "usage", name: "water without a command"))
   for b in set.backends:
     jobs.push!(Job(kind: "missing", name: "a C library that is missing", src: b))
@@ -459,6 +462,30 @@ fn size(set: Setup, w: Int, sys: cap System) -> Str | Fail:
     return o.err if o.code != 0
     sizes.push!((sys.fs.info(file)?).size)
   if sizes[0] == sizes[1] and sizes[0] < 1.mb and sizes[2] > 1.mb then "" else "  sizes {sizes}"
+# A release build of a large program compiles only the parts that changed. Here a part has 30 lines, so that a small program has several.
+fn in_parts(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/parts"
+  path.make_dirs(dir)?
+  let vars = ["WATER_PART=30", "WATER_VERIFY=1", "XDG_CACHE_HOME={dir}/cache"]
+  let file = dir + "/a.water"
+  var code = "struct Point:\n  x: Int\n  tags: [Str]\n\nfn far(p: Point) -> Int:\n  p.x * 2 + p.tags.len()\n"
+  code += "fn names(p: Point) -> [Str]:\n  p.tags.map(t => t.upper()).sort()\n"
+  code += "fn main(io: cap Stdio):\n  let p = Point(x: 20, tags: [\"b\", \"a\"])\n  io.print(str(p))\n  io.print(str(far(p), names(p)))\n"
+  var made: [Int] = []
+  # Nothing changed, then a line above everything, then a number in one function
+  for c in [[code, "42"], [code, "42"], ["# A line\n" + code, "42"], ["# A line\n" + code.replace("* 2", "* 3"), "62"]]:
+    sys.fs.write(file, c[0])?
+    let o = water(set, vars, ["build", "--release", file, "-o", dir + "/a"], "")?
+    return "  {o.err}" if o.code != 0
+    let got = sys.proc.capture([dir + "/a"], "")?
+    let want = "Point(x: 20, tags: [\"b\", \"a\"])\n{c[1]} [\"A\", \"B\"]\n"
+    return differs(want, got.out, got.err) if got.out != want
+    var n = 0
+    for name in sys.fs.list(dir + "/cache/water")?:
+      n += if name.starts_with("part-") then 1 else 0
+    made.push!(n)
+  let few = made[0] > 5 and made[1] == made[0] and made[2] - made[1] <= 1 and made[3] - made[2] <= 2
+  if few then "" else "  parts in the cache after each build: {made}"
 # The linker leaves out what a program does not use of the runtime. LLVM also sees which methods of a capability nothing calls, so there
 # a program that only prints is without the scheduler.
 fn small(j: Job, set: Setup, sys: cap System) -> Str | Fail:

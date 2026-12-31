@@ -1,0 +1,489 @@
+# Splits a program for LLVM into parts, so that a small change compiles only a small part again. Functions, constants and registers
+# get names that do not depend on what stands before them, so that a part that did not change has the same text as before.
+import emit
+
+# How much of a program is in one part, in lines
+const PART = 6000
+const MOST_PARTS = 16
+# A function with one user is in the same part, since LLVM puts it in place there. A longer one can be elsewhere if no loop calls it.
+const TOGETHER = 400
+# A part has copies of functions up to this length that it uses from other parts, so that LLVM can still put them in place.
+const COPIED = 100
+# A longer constant is in one part only.
+const LARGE = 400
+const HOPS = 100
+
+const FUN = 0
+const DATA = 1
+const PLACE = 2  # where a crash can happen, as in "main.water:12:3". It changes with each line that somebody puts before it
+struct Item:
+  kind: Int
+  # `text[0]`, then what `uses[0]` is called, then `text[1]`, and so on
+  text: [Str]
+  uses: [Int]
+  others: [Str]  # what it uses from the runtime and from C
+  name: Str  # as it was, and later the new one
+  plain: Bool = false  # other code knows the name
+  lines: Int = 1
+  inline: Bool = false  # LLVM has to put it in place, whatever its length
+  in_loops: [Int] = []  # what it uses in loops
+
+struct Split:
+  items: [Item]
+  ending: [Str]
+
+fn is_word(c: U8) -> Bool:
+  c >= 97 and c <= 122 or c >= 48 and c <= 57 or c >= 65 and c <= 90 or c == 95 or c == 46
+fn word_end(s: Str, from: Int) -> Int:
+  var i = from
+  while i < s.len():
+    return i if not is_word(s[i])
+    i += 1
+  i
+fn has_digit(s: Str) -> Bool:
+  for i in 0..s.len():
+    return true if s[i] >= 48 and s[i] <= 57
+  false
+
+# Registers and labels count from 0 in each function.
+fn cut(it: inout Item, s: Str, by: Map<Str, Int>):
+  var locals = Map<Str, Int>()
+  var text: [Str] = []
+  var now = ""
+  var from = 0
+  var i = 0
+  var line = it.kind == FUN
+  while i < s.len():
+    let c = s[i]
+    if c == 34:
+      # A text cannot have a quote.
+      i += 1
+      while s[i] != 34:
+        i += 1
+      i += 1
+    else if c == 64:
+      let end = word_end(s, i + 1)
+      let name = s[i + 1..end]
+      if by.has(name):
+        now += s[from..i + 1]
+        text.push!(now)
+        now = ""
+        it.uses.push!(by[name])
+        from = end
+      else if not it.others.contains(name):
+        it.others.push!(name)
+      i = end
+    else if it.kind == FUN and (c == 37 or line and c == 97):
+      let end = word_end(s, i + 1)
+      let start = if c == 37 then i + 1 else i
+      let name = s[start..end]
+      if has_digit(name):
+        now += s[from..start]
+        if not locals.has(name):
+          let n = locals.len()
+          locals.set!(name, n)
+        now += (if name.starts_with("at.") then "at." else "v") + str(locals[name])
+        from = end
+      i = end
+    else:
+      i += 1
+    line = i > 0 and i <= s.len() and s[i - 1] == 10
+  now += s[from..s.len()]
+  text.push!(now)
+  it.text = text
+
+# Whether a constant is a place in a source file: a text that ends in `:12:3`
+fn is_place(s: Str) -> Bool:
+  let end = s.find("\\00\" }}>, align 1") ?? -1
+  return false if end < 0 or s[1..s.len()].contains("@")
+  var i = end
+  for _ in 0..2:
+    let was = i
+    while i > 0 and s[i - 1] >= 48 and s[i - 1] <= 57:
+      i -= 1
+    return false if i == was or i == 0 or s[i - 1] != 58
+    i -= 1
+  s[0..i].ends_with(".water")
+
+fn read(code: Str) -> Split:
+  let lines = code.lines()
+  var out = Split(items: [], ending: [])
+  var texts: [Str] = []
+  var by = Map<Str, Int>()
+  var i = 0
+  while i < lines.len():
+    let l = lines[i]
+    if l.starts_with("define ") or l.starts_with("@"):
+      let from = (l.find("@") ?? 0) + 1
+      let name = l[from..word_end(l, from)]
+      var text = l + "\n"
+      var kind = if is_place(l) then PLACE else DATA
+      var n = 1
+      if l.starts_with("define "):
+        kind = FUN
+        while lines[i] != "}}":
+          i += 1
+          n += 1
+          text += lines[i] + "\n"
+      by.set!(name, out.items.len())
+      out.items.push!(Item(kind: kind, text: [], uses: [], others: [], name: name, plain: kind == FUN and not l.starts_with("define internal "), lines: n, inline: kind == FUN and l.ends_with(" alwaysinline {{")))
+      texts.push!(text)
+    else if l != "":
+      out.ending.push!(l)
+    i += 1
+  for k in 0..texts.len():
+    cut(&out.items[k], texts[k], by)
+    if out.items[k].kind == FUN:
+      out.items[k].in_loops = in_loops(texts[k], by)
+  out
+
+# What a function uses between a label and a later jump back to it
+fn in_loops(text: Str, by: Map<Str, Int>) -> [Int]:
+  let lines = text.lines()
+  var labels = Map<Str, Int>()
+  # Up to which line each line is in a loop
+  var ends: [Int] = []
+  for i in 0..lines.len():
+    ends.push!(0)
+    let l = lines[i]
+    if l.ends_with(":"):
+      labels.set!(l[0..l.len() - 1], i)
+    else if l.starts_with("  br ") or l.starts_with("  switch "):
+      for piece in l.split("label %"):
+        let from = labels.get(piece[0..word_end(piece, 0)]) ?? -1
+        if from >= 0:
+          ends[from] = i
+  var out: [Int] = []
+  var end = -1
+  for i in 0..lines.len():
+    end = max(end, ends[i])
+    if i <= end and end > 0 and lines[i].contains("@"):
+      for piece in lines[i].split("@"):
+        let u = by.get(piece[0..word_end(piece, 0)]) ?? -1
+        if u >= 0 and not out.contains(u):
+          out.push!(u)
+  out
+
+# The text of an item, where others have the names `names`
+fn shown(it: Item, names: [Str]) -> Str:
+  var out = it.text[0]
+  for i in 0..it.uses.len():
+    out += names[it.uses[i]]
+    out += it.text[i + 1]
+  out
+
+fn without_digits(s: Str) -> Str:
+  var out = ""
+  var from = 0
+  for i in 0..s.len():
+    if s[i] >= 48 and s[i] <= 57:
+      out += s[from..i]
+      from = i + 1
+  out + s[from..s.len()]
+
+struct Naming:
+  names: [Str]  # "" for those that have none yet
+  bases: [Str]
+  users: [[Int]]  # each user once
+  count: Map<Str, Int>
+
+fn number(n: inout Naming, base: Str) -> Str:
+  let k = n.count.get(base) ?? 0
+  n.count.set!(base, k + 1)
+  "{base}.{k}"
+
+# Functions that several places share, such as those that copy a value, are called after what they do. A function without a name of its own is
+# called after its user, and the others after their name and how many came before with the same one.
+fn name_function(n: inout Naming, items: [Item], i: Int):
+  return if n.names[i] != ""
+  let it = items[i]
+  let base = n.bases[i]
+  if it.plain:
+    n.names[i] = it.name
+    return
+  # For a circle
+  n.names[i] = base
+  if base.starts_with("h_"):
+    n.names[i] = number(&n, "{base}.{emit.fnv(shown(it, n.bases))}")
+    return
+  let user = if base.starts_with("lambda") then user_of(items, n.users, i) else -1
+  if user >= 0:
+    name_function(&n, items, user)
+    n.names[i] = number(&n, n.names[user] + "." + base)
+  else:
+    n.names[i] = number(&n, base)
+# The first function that uses it, perhaps through constants, or -1
+fn user_of(items: [Item], users: [[Int]], i: Int) -> Int:
+  var k = i
+  for _ in 0..8:
+    return -1 if users[k].is_empty()
+    k = users[k][0]
+    return k if items[k].kind == FUN
+  -1
+fn name_data(n: inout Naming, items: [Item], i: Int):
+  return if n.names[i] != ""
+  let it = items[i]
+  if it.kind == PLACE and not n.users[i].is_empty():
+    n.names[i] = number(&n, "at." + n.names[n.users[i][0]])
+    return
+  for u in it.uses:
+    if u != i and items[u].kind != FUN:
+      name_data(&n, items, u)
+  n.names[i] = "d"
+  n.names[i] = "d.{emit.fnv(shown(it, n.names))}"
+
+fn users_of(items: [Item]) -> [[Int]]:
+  var out: [[Int]] = []
+  for _ in items:
+    out.push!([])
+  for i in 0..items.len():
+    for u in items[i].uses:
+      if u != i and not out[u].contains(i):
+        out[u].push!(i)
+  out
+
+fn root_of(up: [Int], i: Int) -> Int:
+  var k = i
+  while up[k] != k:
+    k = up[k]
+  k
+
+# Whether a loop calls a function that has one user, or the user, and so on
+fn is_hot(items: [Item], users: [[Int]], i: Int) -> Bool:
+  var k = i
+  for _ in 0..HOPS:
+    return false if users[k].len() != 1 or items[users[k][0]].kind != FUN
+    let user = users[k][0]
+    return true if items[user].in_loops.contains(k)
+    k = user
+  false
+
+struct Group:
+  name: Str
+  lines: Int
+  items: [Int]
+
+# Which functions are in which part
+fn groups(items: [Item], names: [Str], users: [[Int]], n: Int) -> [[Int]]:
+  var up: [Int] = []
+  for i in 0..items.len():
+    up.push!(i)
+  for i in 0..items.len():
+    let it = items[i]
+    if it.kind == FUN and not it.plain and users[i].len() == 1 and items[users[i][0]].kind == FUN and (it.lines <= TOGETHER or is_hot(items, users, i)):
+      let r = root_of(up, users[i][0])
+      if r != i:
+        up[i] = r
+  var at = Map<Int, Int>()
+  var all: [Group] = []
+  var total = 0
+  for i in 0..items.len():
+    if items[i].kind == FUN:
+      let r = root_of(up, i)
+      if not at.has(r):
+        at.set!(r, all.len())
+        all.push!(Group(name: names[r], lines: 0, items: []))
+      all[at[r]].items.push!(i)
+      all[at[r]].lines += items[i].lines
+      total += items[i].lines
+  all = all.sort_by((a, b) => a.lines > b.lines or a.lines == b.lines and a.name < b.name)
+  var parts: [[Int]] = []
+  var weight: [Int] = []
+  for _ in 0..n:
+    parts.push!([])
+    weight.push!(0)
+  for g in all:
+    var k = 0
+    if g.lines < total / n / 8:
+      # The part of a small one does not depend on the size of the others.
+      k = Int(emit.fnv(g.name) % U64(n))
+    else:
+      for j in 0..n:
+        if weight[j] < weight[k]:
+          k = j
+    weight[k] += g.lines
+    for i in g.items:
+      parts[k].push!(i)
+  for k in 0..n:
+    parts[k] = parts[k].sort_by((a, b) => a < b)
+  parts
+
+# The program in parts of about `part` lines. Each one is a text that LLVM can compile by itself.
+fn split(code: Str, part: Int) -> [Str]:
+  let s = read(code)
+  let items = s.items
+  let users = users_of(items)
+  var bases: [Str] = []
+  var none: [Str] = []
+  var lines = 0
+  for it in items:
+    bases.push!(if it.plain then it.name else if it.kind == FUN then without_digits(it.name) else "")
+    none.push!("")
+    lines += if it.kind == FUN then it.lines else 0
+  var naming = Naming(names: none, bases: bases, users: users, count: Map())
+  for i in 0..items.len():
+    if items[i].kind == FUN:
+      name_function(&naming, items, i)
+  for i in 0..items.len():
+    if items[i].kind != FUN:
+      name_data(&naming, items, i)
+  let names = naming.names
+  let n = min(lines / part + 1, MOST_PARTS)
+  let parts = groups(items, names, users, n)
+  var home: [Int] = []
+  for _ in items:
+    home.push!(0)
+  for k in 0..n:
+    for i in parts[k]:
+      home[i] = k
+  # Which functions other parts use, and what each part needs from elsewhere
+  var shared: [Bool] = []
+  for _ in items:
+    shared.push!(false)
+  var copies: [[Int]] = []
+  var named: [[Int]] = []
+  for k in 0..n:
+    var have = Map<Int, Bool>()
+    var todo = parts[k]
+    var copied: [Int] = []
+    var seen: [Int] = []
+    for i in parts[k]:
+      have.set!(i, true)
+    while not todo.is_empty():
+      let i = todo.pop!() else:
+        break
+      for u in items[i].uses:
+        if not have.has(u):
+          have.set!(u, true)
+          if items[u].kind != FUN:
+            seen.push!(u)
+            todo.push!(u)
+          else:
+            shared[u] = true
+            if items[i].kind == FUN and (items[u].lines <= COPIED or items[u].inline):
+              copied.push!(u)
+              todo.push!(u)
+            else:
+              seen.push!(u)
+    copies.push!(copied.sort_by((a, b) => names[a] < names[b]))
+    named.push!(seen.sort_by((a, b) => names[a] < names[b]))
+  var out: [Str] = []
+  # Places and long constants, once for all
+  var apart = ""
+  var written = Map<Str, Bool>()
+  for i in 0..items.len():
+    if n > 1 and is_apart(items[i]) and not written.has(names[i]):
+      written.set!(names[i], true)
+      apart += shown(items[i], names).replace(" = internal constant ", " = hidden constant ")
+  for k in 0..n:
+    var text = ""
+    var others: [Str] = []
+    var last = ""
+    for i in named[k]:
+      # Equal constants have the same name.
+      if names[i] != last:
+        last = names[i]
+        let t = shown(items[i], names)
+        if items[i].kind == FUN:
+          text += declared(t)
+        else if n > 1 and is_apart(items[i]):
+          text += elsewhere(t)
+        else:
+          text += t
+    for i in parts[k]:
+      let t = shown(items[i], names)
+      text += if shared[i] and not items[i].plain then other_start(t, "define internal ", "define hidden ") else t
+      add_all(&others, items[i].others)
+    for i in copies[k]:
+      let t = shown(items[i], names)
+      text += if items[i].plain then other_start(t, "define ", "define available_externally ") else other_start(t, "define internal ", "define available_externally hidden ")
+      add_all(&others, items[i].others)
+    for l in s.ending:
+      let at = l.find("@") ?? -1
+      if not l.starts_with("declare ") or at >= 0 and others.contains(l[at + 1..word_end(l, at + 1)]):
+        text += l + "\n"
+    out.push!(text)
+  if apart != "":
+    out.push!(apart)
+  out
+
+fn add_all(to: inout [Str], xs: [Str]):
+  for x in xs:
+    if not to.contains(x):
+      to.push!(x)
+
+fn other_start(t: Str, old: Str, new: Str) -> Str:
+  new + t[old.len()..t.len()]
+fn is_apart(it: Item) -> Bool:
+  it.kind == PLACE or it.kind == DATA and it.uses.len() == 1 and it.text[1].len() > LARGE
+fn declared(t: Str) -> Str:
+  let first = t.lines()[0]
+  let start = if first.starts_with("define internal ") then "define internal ".len() else "define ".len()
+  "declare hidden " + first[start..first.len() - 2] + "\n"
+fn elsewhere(t: Str) -> Str:
+  let at = t.find(" = internal constant ") ?? 0
+  let from = at + " = internal constant ".len()
+  "{t[0..at]} = external hidden constant {t[from..t.find(" }}> <{{ ") ?? 0]} }}>{t[(t.find(", align ") ?? 0)..t.len()]}"
+
+struct Runtime:
+  whole: Str  # with all its code
+  copies: Str  # what a part gets, so that LLVM can put functions of the runtime in place
+
+# The runtime in LLVM's own words, for a program in parts. What was only visible in its file becomes visible in the whole program, since copies
+# of its functions need it.
+fn runtime(code: Str) -> Runtime:
+  var whole = ""
+  var copies = ""
+  for l in code.lines():
+    let line = l.replace("@.str", "@rt.str").replace("$.str", "$rt.str")
+    if line.starts_with("@"):
+      let at = (line.find(" = ") ?? 0) + 3
+      var said = line[at..line.len()]
+      for word in ["internal ", "private "]:
+        if said.starts_with(word):
+          said = "hidden " + said[word.len()..said.len()]
+      whole += line[0..at] + said + "\n"
+      copies += if line.starts_with("@llvm.") then "" else line[0..at] + copy_of(said) + "\n"
+    else if line.starts_with("define "):
+      let shown = if line.starts_with("define internal ") then other_start(line, "define internal ", "define hidden ") else line
+      whole += shown + "\n"
+      # `define`, then how others see it, then its type
+      var rest = shown["define ".len()..shown.len()]
+      var hidden = ""
+      var more = true
+      while more:
+        more = false
+        for word in ["hidden ", "dso_local ", "weak ", "linkonce_odr "]:
+          if rest.starts_with(word):
+            rest = rest[word.len()..rest.len()]
+            hidden = if word == "hidden " then word else hidden
+            more = true
+      copies += "define available_externally " + hidden + rest + "\n"
+    else:
+      whole += line + "\n"
+      copies += if line.starts_with("module asm") then "" else line + "\n"
+  Runtime(whole: whole, copies: copies)
+
+# A constant keeps its value, and of a variable only its type stays.
+fn copy_of(said: Str) -> Str:
+  let g = said.find("global ") ?? said.len()
+  let c = said.find("constant ") ?? said.len()
+  if c < g:
+    return if said.starts_with("external ") then said else "available_externally " + said
+  return said if said.starts_with("external ")
+  var before = ""
+  for word in said[0..g].split(" "):
+    if word != "" and word != "dso_local" and word != "unnamed_addr" and word != "local_unnamed_addr" and word != "common":
+      before += word + " "
+  let from = g + "global ".len()
+  var depth = 0
+  var i = from
+  while i < said.len() and (depth > 0 or said[i] != 32 and said[i] != 44):
+    let b = said[i]
+    if b == 91 or b == 123 or b == 60 or b == 40:
+      depth += 1
+    if b == 93 or b == 125 or b == 62 or b == 41:
+      depth -= 1
+    i += 1
+  let align = said.find(", align ") ?? said.len()
+  "external {before}global {said[from..i]}{said[align..said.len()]}"

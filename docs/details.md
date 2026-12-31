@@ -102,7 +102,10 @@ limits and where it comes from, such as `Fs, read "config/**"` or `Log, handler 
 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
 commands. Cranelift is the default except for `build --release`, because it is the quickest at building. LLVM makes the fastest programs
-and is the default for `build --release`. It optimizes the C runtime together with the program. If there is no `clang`,
+and is the default for `build --release`. It optimizes the C runtime together with the program. A program of more than about 6,000 lines of LLVM's
+IR is split into up to 16 parts, which are compiled at the same time and stay in `~/.cache/water` for a week. So after a small change only the parts with it are
+compiled again. A function that only one other calls is in the same part, at least if a loop calls it, and each part has copies of the short functions that it uses
+from others, so the program is as fast as one that was compiled whole. If there is no `clang`,
 `build --release` uses QBE, and if there is no `qbe` either, Cranelift. All three read the language in [ir.md](ir.md), and the
 test suite, which needs all of them, runs every program with each.
 

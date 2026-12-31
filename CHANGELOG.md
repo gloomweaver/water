@@ -52,6 +52,8 @@ fixes things.
   the system after a peak. See [docs/details.md](docs/details.md#how-memory-works).
 * `replace`, and `pop!()` on an `inout` parameter, take the same short time for a value of any size, unless an arena is open.
 * Lists whose items are all known when the program is compiled, such as a `const` table, are a part of the program. Before, each use made such a list again.
+* `build --release` is several times faster for large programs, and faster still after a small change: it compiles a program in parts, and only those that changed. See
+  [docs/details.md](docs/details.md).
 * `text.replace` is more than twice as fast, `upper` and `lower` even more on long texts, and a `Map` grows faster.
 * `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
 * `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).

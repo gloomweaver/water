@@ -15,6 +15,7 @@ import cimport
 import clibs
 import ir
 import llvm
+import parts
 import files
 
 type Pos = reader.Pos
@@ -1383,7 +1384,7 @@ fn prune(dir: Str, sys: cap System):
   let week = 7 * 86400 * 1000000000
   let now = sys.clock.now()
   for name in sys.fs.list(dir).value_or([]):
-    if name.starts_with("ct-") or name.starts_with("run-"):
+    if name.starts_with("ct-") or name.starts_with("run-") or name.starts_with("part-"):
       let file = path.join(dir, name)
       let i = sys.fs.info(file)
       if i is FileInfo and now - i.modified > week:
@@ -1455,12 +1456,20 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
   # LLVM gets it as part of the program, and can then improve both together.
   let whole = backend == LLVM and info != DEBUG
   let frames = if info == PROFILE then "-fno-omit-frame-pointer" else "-fomit-frame-pointer"
+  let translated = if whole then llvm.translate(code, info == PROFILE)? else ""
+  # A large program is compiled in parts, so that the next build compiles only what changed.
+  var in_parts: [Str] = []
+  if whole and info != PROFILE:
+    # WATER_PART is for tests: with a small number, small programs are in parts too.
+    in_parts = parts.split(translated, (sys.env.get("WATER_PART") ?? "").parse_int() ?? parts.PART)
+    if in_parts.len() == 1:
+      in_parts = []
   let rt = if whole then object(dir, "rt-llvm-" + fnv(frames + files.RUNTIME), files.RUNTIME, ["-O2", "-emit-llvm", frames], "clang")? else object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"], cc)?
-  var parts = []
+  var objects: [Str] = []
   # Lines of C for calls that need the C compiler. They rarely change, so the result stays in the cache for a while.
   let c = ir.c_part(code)
   if c != "":
-    parts.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"], cc)?)
+    objects.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"], cc)?)
   let source = path.join(dir, "out.ir")
   let made = path.join(dir, "out.o")
   if backend == QBE:
@@ -1477,9 +1486,11 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     let text = path.join(dir, "out.ll")
     write(text, llvm.translate(code, false)?)?
     tool(["clang", "-O0", "-Wno-override-module", "-c", "-o", made, text])?
+  else if backend == LLVM and not in_parts.is_empty():
+    objects.append!(compile_parts(dir, in_parts)?)
   else if backend == LLVM:
     let text = path.join(dir, "out.ll")
-    write(text, llvm.translate(code, info == PROFILE)?)?
+    write(text, translated)?
     var command = ["clang", "-O2"]
     command.append!(APART)
     command.append!(["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text])
@@ -1488,22 +1499,24 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     write(source, code)?
     tool([helper(), source, made])?
   if info == PROFILE:
-    parts.push!(object(dir, "profile-" + fnv(files.PROFILER), files.PROFILER, ["-O2", "-fno-omit-frame-pointer"], cc)?)
+    objects.push!(object(dir, "profile-" + fnv(files.PROFILER), files.PROFILER, ["-O2", "-fno-omit-frame-pointer"], cc)?)
   if code.contains("call $rt_probe_serve("):
-    parts.push!(object(dir, "probe-" + fnv(files.PROBE), files.PROBE, ["-O2"], cc)?)
+    objects.push!(object(dir, "probe-" + fnv(files.PROBE), files.PROBE, ["-O2"], cc)?)
   let tls = code.contains("call $rt_tls_connect(")
   if tls:
-    parts.push!(object(dir, "tls-" + fnv(files.TLS), files.TLS, ["-O2"], cc)?)
+    objects.push!(object(dir, "tls-" + fnv(files.TLS), files.TLS, ["-O2"], cc)?)
   if code.contains("\n\tcall $rt_eval_start()"):
     # The compiler for the code, which runs in a process of its own
-    parts.push!(object(dir, "eval-" + fnv(files.EVAL), files.EVAL, ["-O2"], cc)?)
+    objects.push!(object(dir, "eval-" + fnv(files.EVAL), files.EVAL, ["-O2"], cc)?)
     for name in ["libwater_eval.a", "libwater_jit.a"]:
       let part = path.join(folder(helper(sys.env)), name)
       if not exists(part, sys.fs):
         return IoError(msg: "this program uses `eval`, which needs {part}, a file that comes with Water")
-      parts.push!(part)
-  var command = [cc, "-o", exe, made]
-  command.append!(parts)
+      objects.push!(part)
+  var command = [cc, "-o", exe]
+  if in_parts.is_empty():
+    command.push!(made)
+  command.append!(objects)
   if not whole:
     command.push!(rt)
   # A debugger can call any function of the runtime, so there it stays whole.
@@ -1528,6 +1541,64 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     # There the program only says in which object files its debug info is, and those are gone soon.
     tool(["dsymutil", "-o", exe + ".dSYM", exe])?
   ()
+# The object files of a program in parts, and of the runtime. Those that are in the cache are not compiled again.
+fn compile_parts(dir: Str, texts: [Str], sys: cap System) -> [Str] | IoError:
+  let keep = cache()?
+  let key = fnv(APART.join(" ") + files.RUNTIME)
+  let rt = path.join(keep, "rt-parts-" + key)
+  if not exists(rt + ".bc") or not exists(rt + ".o"):
+    let source = path.join(dir, "rt.c")
+    let text = path.join(dir, "rt.ll")
+    write(source, files.RUNTIME)?
+    tool(["clang", "-O2", "-fomit-frame-pointer", "-ffunction-sections", "-fdata-sections", "-S", "-emit-llvm", "-o", text, source])?
+    let made = parts.runtime(read(text)?)
+    let whole = path.join(dir, "rt-whole.ll")
+    let copies = path.join(dir, "rt-copies.ll")
+    write(whole, made.whole)?
+    write(copies, made.copies)?
+    tool(["clang", "-c", "-emit-llvm", "-Xclang", "-disable-llvm-passes", "-Wno-override-module", "-o", copies + ".bc", copies])?
+    tool(["clang", "-O2", "-ffunction-sections", "-fdata-sections", "-Wno-override-module", "-c", "-o", whole + ".o", whole])?
+    rename(copies + ".bc", rt + ".bc")?
+    rename(whole + ".o", rt + ".o")?
+  var out: [Str] = []
+  var todo: [Str] = []
+  for t in texts:
+    let name = "part-" + key + "-" + fnv(t) + ".o"
+    let file = path.join(keep, name)
+    if not out.contains(file):
+      out.push!(file)
+      if not exists(file):
+        write(path.join(dir, name + ".ll"), t)?
+        todo.push!(name)
+  if not todo.is_empty():
+    prune(keep)
+    let jobs = Chan.new<[Str]>(todo.len())
+    let failed = Chan.new<Str>(todo.len())
+    for name in todo:
+      let made = path.join(dir, name)
+      var command = ["clang", "-O2"]
+      command.append!(APART)
+      command.append!(["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt + ".bc", "-c", "-o", made, made + ".ll"])
+      jobs.send(command).expect("an open channel")
+    jobs.close()
+    run_all(jobs, failed, min(todo.len(), sys.env.cores()))
+    let why = failed.try_recv() ?? ""
+    return IoError(msg: why) if why != ""
+    for name in todo:
+      rename(path.join(dir, name), path.join(keep, name))?
+  out.push!(rt + ".o")
+  out
+fn run_all(jobs: Chan<[Str]>, failed: Chan<Str>, workers: Int, proc: cap Proc):
+  with scope = Scope.default()
+  for _ in 0..workers:
+    scope.spawn(fn():
+      while true:
+        let command = jobs.recv() else:
+          return
+        let _ = tool(command) else(e):
+          let _ = failed.try_send(e.msg)
+          return
+    )
 # What a linker says is missing, for a program that does not name all C libraries it needs. Each linker has words of its own.
 fn not_linked(err: Str) -> [Str]:
   var out: [Str] = []
