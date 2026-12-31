@@ -20,6 +20,8 @@ fixes things.
 * **What a call takes, in every editor:** the parameters show for everything that can be called: the fields of a new struct or error, functions in variables, all that the language
   brings, and `limit` with what this capability can limit, as in `fs.limit(read: "notes/**", write: "notes/**")`, also in a type. It works while brackets have no end yet.
   Completion has the names of arguments, `true` and `false`, the members of an `enum`, capabilities behind `cap`, and units such as `10.ms`. Every one of them says what it does.
+* **Macros in editors:** `note.to_json()` and all else that a macro makes shows in completion, with its parameters and "Made by `@json`", and "go to definition" leads to the `@json`.
+  Inside of a macro such as `routes`, completion has your own names first, and none that only the code of the macro uses.
 * The error for a `limit` without a rule shows a whole one, such as `clock.limit(monotonic_only: true)`. A capability in a calculation says so.
 * `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
 * **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,

@@ -41,6 +41,7 @@ struct Def:
   changes: Bool = false  # declared with `var`
   typed: Bool = false  # the type is written down
   plain: Bool = false  # the value shows its type
+  made: Bool = false  # by a macro, so the name does not stand in the text
   reads: Int = 0
   writes: Int = 0
 
@@ -83,6 +84,7 @@ struct Index:
   refs: [Ref] = []
   def_at: Map<Int, Int> = Map<Int, Int>()
   ref_at: Map<Int, Int> = Map<Int, Int>()
+  made: Map<Int, Int> = Map<Int, Int>()  # functions that macros have made, by their places in `Prog.funs`
   from_c: Map<Int, FromC> = Map<Int, FromC>()  # by the place of the name
   heads: Map<Str, Pos> = Map<Str, Pos>()  # of structs, capabilities and bundles
   lines: [[Str]] = []  # of each file
@@ -115,6 +117,10 @@ struct Index:
     self.defs.push!(d)
     if mark == 0 and self.stands(d.pos, if d.name.starts_with("Ffi.") then d.name.replace(".", "") else d.name):
       self.def_at.set!(k, n)
+    else:
+      self.defs[n].made = true
+      if d.at >= 0 and (d.kind == METHOD or d.kind == FUN):
+        self.made.set!(d.at, n)
     n
   fn refer(self: inout Self, pos: Pos, name: Str, mark: Int, def: Int, change: Bool):
     return if def < 0
@@ -151,7 +157,8 @@ struct Index:
   fn ask(self: inout Self, pos: Pos):
     if pos == self.want and not self.found:
       self.found = true
-      self.scope = self.bound.map(b => b.def)
+      # Names that only the code of a macro sees do not count.
+      self.scope = self.bound.filter(b => b.mark == 0).map(b => b.def)
 
   # ---- what a name means
 
@@ -184,8 +191,16 @@ struct Index:
       self.c_name!(p, pos, mark, FromC(module: f.module, name: f.name))
   fn global(self, p: prog.Prog, name: Str, mark: Int) -> Int:
     let f = p.find(self.module, name, mark)
-    return self.item_of(self.place(p, f)) if f is prog.Found
-    -1
+    let q = f else:
+      return -1
+    let i = self.item_of(self.place(p, q))
+    if i < 0 and q.decl.kind == prog.FUN then self.made.get(q.decl.at) ?? -1 else i
+  # The function at `at` in `Prog.funs`
+  fn fun_def(self, p: prog.Prog, at: Int?) -> Int:
+    let f = at else:
+      return -1
+    let i = self.def_of(p.funs[f].name.pos)
+    if i >= 0 then i else self.made.get(f) ?? -1
   fn place(self, p: prog.Prog, f: prog.Found) -> Pos?:
     match f.decl.kind:
       prog.FUN -> p.funs[f.decl.at].name.pos
@@ -283,11 +298,19 @@ struct Index:
     if owner is Int:
       let i = self.item_of(member_pos(x, owner, m.name))
       return i if i >= 0
+      let k = self.fun_def(x.l.p, funs_of(x, owner).get(m.name))
+      return k if k >= 0
     let f = self.static(x.l.p, m.of[0])
     if f is prog.Found:
-      return self.item_of(part_pos(x.l.p, f.decl, m.name))
+      let i = self.item_of(part_pos(x.l.p, f.decl, m.name))
+      return if i < 0 and f.decl.kind == prog.STRUCT then self.fun_def(x.l.p, x.l.p.structs[f.decl.at].funs.get(m.name)) else i
     let n = self.dotted(m.of[0])
     return -1 if n.s == ""
+    # The functions of an `enum`
+    let e = x.l.p.find(self.module, n.s, n.mark)
+    if e is prog.Found and e.decl.kind == prog.ALIAS:
+      let k = self.fun_def(x.l.p, x.l.p.aliases[e.decl.at].funs.get(m.name))
+      return k if k >= 0
     self.global(x.l.p, n.s + "." + m.name, n.mark)
   # Where the parameter or field `label` of what is called is declared
   fn labelled(self, x: Look, called: Expr, label: Str) -> Int:
@@ -606,6 +629,11 @@ struct Index:
                 let k = self.add!(Def(name: c.name.s, kind: STRUCT, pos: c.name.pos, at: if d is prog.Decl then d.at else -1, parent: own), c.name.mark)
                 for f in c.fields:
                   self.field!(f, k)
+              # Only a macro gives an `enum` functions.
+              f: ast.Fun:
+                let d = p.mods[m].decls.get(prog.marked(s.name.s, s.name.mark))
+                let k = if d is prog.Decl and d.kind == prog.ALIAS then p.aliases[d.at].funs.get(f.name.s) ?? -1 else -1
+                self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k, parent: own), f.name.mark)
               _ -> ()
         s: ast.StructDecl:
           let own = self.head!(p, m, s.name, STRUCT)
@@ -734,6 +762,46 @@ fn part_pos(p: prog.Prog, d: prog.Decl, s: Str) -> Pos?:
       named(x.fields.map(y => y.name), s)
     prog.CAP -> named(p.caps[d.at].funs.map(y => y.name), s)
     _ -> None
+# The functions that a struct or an `enum` declares, with their places in `Prog.funs`
+fn funs_of(x: Look, t: Int) -> Map<Str, Int>:
+  let i = x.g.ts.all[t]
+  let p = x.l.p
+  return p.structs[i.decl].funs if i.kind == types.STRUCT and i.decl >= 0 and t != types.NONE
+  if i.kind == types.UNION:
+    let first = x.g.ts.all[i.parts[0]].decl
+    let whole = if first >= 0 and i.parts.all(y => x.g.ts.kind(y) == types.STRUCT) then p.structs[first].whole else -1
+    if whole >= 0 and i.parts.len() == p.structs[first].group and i.parts.all(y => x.g.ts.all[y].decl >= 0 and p.structs[x.g.ts.all[y].decl].whole == whole):
+      return p.aliases[whole].funs
+  Map()
+# How a function reads that stands nowhere, because a macro has made it
+fn signature(f: ast.Fun) -> Str:
+  let ps = f.params.map(fn(x: ast.Param) -> Str:
+    let t = x.ty else:
+      return x.name.s
+    x.name.s + ": " + mode(x.mode) + written(t)
+  )
+  let more = if f.generics.is_empty() then "" else "<{f.generics.map(g => g.s).join(", ")}>"
+  let ret = written(f.ret)
+  "fn {f.name.s}{more}({ps.join(", ")})" + (if ret == "()" then "" else " -> " + ret)
+fn mode(m: Int) -> Str:
+  match m:
+    ast.INOUT -> "inout "
+    ast.SINK -> "sink "
+    _ -> ""
+fn written(t: ast.Ty) -> Str:
+  match t.kind:
+    q: ast.Path -> written_path(q)
+    n: ast.Number -> n.text
+    c: ast.CapOf -> "cap " + written_path(c.path)
+    s: ast.Slice -> "[{written(s.of[0])}]"
+    f: ast.FnType:
+      let ret = written(f.ret[0])
+      "fn({f.params.map(y => mode(y.mode) + written(y.ty)).join(", ")})" + (if ret == "()" then "" else " -> " + ret)
+    u: ast.Union -> u.members.map(written).join(" | ").replace(" | None", "?")
+    () -> "()"
+    _ -> "..."
+fn written_path(q: ast.Path) -> Str:
+  q.name + (if q.args.is_empty() then "" else "<{q.args.map(written).join(", ")}>") + (if q.limited then ".limit(...)" else "")
 # How the functions of the prelude begin that are called as methods of a type
 fn prefix(x: Look, t: Int) -> Str:
   match x.g.ts.kind(t):

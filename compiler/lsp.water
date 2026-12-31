@@ -713,10 +713,19 @@ fn has_type(v: View, t: Int) -> Bool:
 
 # `list_map` in the prelude is called as `map`.
 fn head_of(v: View, d: look.Def) -> Str:
+  return look.signature(v.x.l.p.funs[d.at]) if d.made and d.at >= 0 and (d.kind == look.METHOD or d.kind == look.FUN)
   let h = head(v.i, d.pos)
   for x in ["list_", "str_", "union_", "chan_"]:
     return h.replace("fn " + x, "fn ") if d.pos.file == 0 and d.name.starts_with(x)
   h
+# What the comment of a declaration says. What a macro has made stands where the macro is named.
+fn said(v: View, d: look.Def) -> Str:
+  return comment(v.i, d.pos) if not d.made or d.kind != look.METHOD and d.kind != look.FUN
+  let t = word_at(v.i, d.pos) else:
+    return ""
+  let l = v.i.line(t.pos)
+  let from = look.byte_at(l, t.pos.col)
+  "Made by `{if from > 0 and l[from - 1] == 64 then "@" else ""}{word(v.i, t)}`."
 # How a method reads in a call, without the value in front of the dot
 fn call_of(v: View, d: look.Def) -> Str:
   let how = head_of(v, d)
@@ -919,7 +928,7 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
       look.MODULE:
         what = opening(v, d.at)
       _:
-        what = "{comment(v.i, d.pos)}{proofs_of(v, d.pos)}".trim()
+        what = "{said(v, d)}{proofs_of(v, d.pos)}".trim()
   else:
     let name = word(v.i, t)
     let k = built_in(v, t, name) ?? word_of(v, t, name)
@@ -1344,7 +1353,12 @@ fn called_at(v: View, t: Target, l: Str, end: Int, fs: cap Fs) -> Shape?:
           for i in 0..slots.len():
             out.params[i].what = slots[i].what
       return out
-    # What a macro cannot read, it does not replace, and then nothing else knows its name.
+    # What a macro cannot read, it does not replace, and then nothing else knows its names.
+    let whole = help.path_before(l, end)
+    if whole.contains("."):
+      let f = p.find(p.mods.len() - 1, whole, 0)
+      let k = if f is prog.Found and f.decl.kind == prog.FUN then v.i.fun_def(p, f.decl.at) else -1
+      return if k < 0 then value_shape(v, name, v.x.g.notes.types.get(notes.key(t.pos)) ?? -1) else called_at(v, Target(pos: t.pos, len: t.len, def: k), l, end)
     let m = v.i.defs.position(d => d.kind == look.MACRO and d.name == name)
     return shape_of(head_of(v, v.i.defs[m]), comment(v.i, v.i.defs[m].pos)) if m is Int
     # A field with a function
@@ -1352,7 +1366,7 @@ fn called_at(v: View, t: Target, l: Str, end: Int, fs: cap Fs) -> Shape?:
   let d = v.i.defs[t.def]
   let own = instead(v, d)
   return shape_of(own.how, own.what) if own is known.Known
-  let what = comment(v.i, d.pos)
+  let what = said(v, d)
   match d.kind:
     look.LOCAL | look.PARAM:
       value_shape(v, d.name, v.x.g.notes.types.get(notes.key(t.pos)) ?? v.x.g.notes.types.get(notes.key(d.pos)) ?? -1)
@@ -1647,7 +1661,8 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   return imports(root_of(file, text, texts(st)), before) if before.starts_with("import ")
   # The name is not finished, and could be a reserved word so far. This makes it an ordinary one.
   # A method in a pipe has parentheses.
-  let step = from > 0 and l[from - 1] == 46 and before[0..from - 1].trim().ends_with("|>") and not l[end..].starts_with("(")
+  let piped = from > 0 and l[from - 1] == 46 and before[0..from - 1].trim().ends_with("|>")
+  let step = piped and not l[end..].starts_with("(")
   let open = help.open_at(lines, row, from)
   return list([]) if help.is_in_text(open)
   let want = help.wanted(lines, row, from, open)
@@ -1664,6 +1679,8 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     let owner = v.x.g.notes.owners.get(notes.key(at))
     if owner is Int:
       members(v, owner, &out)
+      # Only a call can follow there, and no field.
+      return list(out.filter(e => int_at(e, "kind") != 5)) if piped
     else:
       statics(v, before[0..from - 1], l[from..end], want == help.CAP, &out)
     return list(out)
@@ -1675,7 +1692,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     let first = look.first_line(v.i.lines[1], at.line)
     for d in 0..v.i.defs.len():
       let x = v.i.defs[d]
-      if x.pos.file == 1 and x.pos.line >= first and x.pos.line < at.line and is_inner(x) and x.kind != look.MODULE:
+      if x.pos.file == 1 and x.pos.line >= first and x.pos.line < at.line and is_inner(x) and not x.made and x.kind != look.MODULE:
         scope.push!(d)
   for i in 0..scope.len():
     let d = v.i.defs[scope[scope.len() - 1 - i]]
@@ -1759,7 +1776,7 @@ fn declared(v: View, d: look.Def, order: Str) -> Json:
     look.CONST -> 21
     look.MODULE -> 9
     _ -> 7
-  entry(d.name + (if changes(v, d) then "!" else ""), kind, call_of(v, d), if d.kind == look.MODULE then opening(v, d.at) else comment(v.i, d.pos), order)
+  entry(d.name + (if changes(v, d) then "!" else ""), kind, call_of(v, d), if d.kind == look.MODULE then opening(v, d.at) else said(v, d), order)
 # Whether a call needs a `!`
 fn changes(v: View, d: look.Def) -> Bool:
   return false if d.kind != look.METHOD or d.at < 0
@@ -1785,7 +1802,7 @@ fn members(v: View, t: Int, out: inout [Json]):
         continue if is_inner_part(i.id, x.name.s)
         # The others are called on the type.
         if not x.params.is_empty() and x.params[0].name.s == "self":
-          add_def(v, x.name.pos, "1", &out)
+          add_fun(v, f, "1", &out)
       known_methods(v, t, &out)
     types.CAP:
       # Programs do not call `allow` themselves.
@@ -1803,6 +1820,10 @@ fn members(v: View, t: Int, out: inout [Json]):
           for f in v.x.g.ts.all[one].fields:
             if v.x.g.ts.shared_field(t, f.name) >= 0:
               out.push!(entry(f.name, 5, shown(v, f.ty), "", "0"))
+        for f in look.funs_of(v.x, t).values():
+          let ps = p.funs[f].params
+          if not ps.is_empty() and ps[0].name.s == "self":
+            add_fun(v, f, "1", &out)
       let head = look.prefix(v.x, t)
       if head != "":
         for name in p.mods[0].decls.keys():
@@ -1834,6 +1855,11 @@ fn method_head(v: View, p: Pos) -> Str:
   if d < 0 then "" else call_of(v, v.i.defs[d])
 fn add_def(v: View, p: Pos, order: Str, out: inout [Json]):
   let d = v.i.def_of(p)
+  if d >= 0:
+    out.push!(declared(v, v.i.defs[d], order))
+# The function at `f` in `Prog.funs`
+fn add_fun(v: View, f: Int, order: Str, out: inout [Json]):
+  let d = v.i.fun_def(v.x.l.p, f)
   if d >= 0:
     out.push!(declared(v, v.i.defs[d], order))
 # What a module or a type has behind its `.`
@@ -1883,8 +1909,13 @@ fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json], fs: 
       for g in p.structs[f.decl.at].funs.values():
         let x = p.funs[g]
         if x.params.is_empty() or x.params[0].name.s != "self":
-          add_def(v, x.name.pos, "0", &out)
+          add_fun(v, g, "0", &out)
   if named is prog.Found:
+    if named.decl.kind == prog.ALIAS:
+      for g in p.aliases[named.decl.at].funs.values():
+        let ps = p.funs[g].params
+        if ps.is_empty() or ps[0].name.s != "self":
+          add_fun(v, g, "1", &out)
     # Members of a group of errors
     let own = name.split(".")
     for key in p.mods[named.module].decls.keys():
