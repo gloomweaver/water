@@ -5,11 +5,11 @@
 #
 #   --backend   builds what is in Rust with cargo, even if the release has it from the same source
 set -eu
-version=0.4.0
+version=0.5.0
 sums="
-57509bdc3abfc12f3b2a01eb760c4939b540c2fa1fd338a8af972679aed0fb39  linux-arm64
-4b3faae56c6e35280803698ac2788ada85fb2174c39716d0ca51455d931c4d1c  linux-x86-64
-e5b9c7066fcf4cf84c206115d2454c65c8ea0c9dd9530998d0802bf6de9cd8eb  macos-arm64
+8ea0b5624a690c0637f4efe27924b4bd8b101e1ce93c88f63aaac4bb9aeef5aa  linux-arm64
+e803009aeba75cc421e171c96fd80d4cb1ca795393d8fcf23c3446adb925ea19  linux-x86-64
+581a42e8a899eff1015d0278265270e447b137328a2c5c6e6ecde98643d007d8  macos-arm64
 "
 cd "$(dirname "$0")"
 backend=
@@ -56,7 +56,7 @@ export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
 # The library and the runtime become part of the compiler.
 "$release/water" run compiler/embed.water
-# In the words of 0.4.0. The next release will not need this.
+# In the words of the release
 rm -rf "$out/source"
 mkdir "$out/source"
 for f in compiler/*.water; do sed -E -f bootstrap.sed "$f" >"$out/source/${f#compiler/}"; done
