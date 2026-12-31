@@ -48,8 +48,11 @@ if [ -z "$backend" ] && [ "$(cat "$release/backend.id")" = "$(./backend/id.sh)" 
   cp "$release/water-cranelift" "$release/libwater_jit.a" "$out/"
 else
   need cargo "to build what is in backend/"
-  for part in cranelift jit; do cargo build --quiet --release --locked --manifest-path backend/$part/Cargo.toml --target-dir target; done
-  cp target/release/water-cranelift target/release/libwater_jit.a "$out/"
+  # Only as this kind of library is the JIT optimized as a whole.
+  for part in jit run; do cargo rustc --quiet --release --locked --lib --crate-type staticlib --manifest-path backend/$part/Cargo.toml --target-dir target; done
+  cp target/release/libwater_jit.a target/release/libwater_run.a "$out/"
+  ./backend/run.sh "$out"
+  rm "$out/libwater_run.a"
   strip -S "$out/libwater_jit.a"
 fi
 export WATER_CRANELIFT="$PWD/$out/water-cranelift"

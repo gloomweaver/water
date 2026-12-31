@@ -5,6 +5,10 @@ fixes things.
 
 ## Unreleased
 
+* `water i` starts a session: type code and see what it gives. Definitions and variables stay, and a mistake ends nothing. `water i main.water` runs a file without making a program. The code gets only the
+  terminal, the clock, random numbers and its arguments, and `--allow Net`, `--allow 'Fs.limit(read: "data/**")'` or `--allow-all` gives it more. See [docs/details.md](docs/details.md#a-session).
+* `--no-handrails` lets every function use `io`, `fs`, `net` and the other capabilities without taking them as parameters, and turns the lockdown off. In VS Code, "Water: Switch Handrails Off" does it for a folder.
+  See [docs/permissions.md](docs/permissions.md#--no-handrails-without-declaring-anything).
 * `water migrate 0.4` shows what 0.5 changes in the code of a project, and `water migrate 0.4 --write` changes it. It lists places that do something else now, and those that it
   cannot change. See [docs/details.md](docs/details.md#code-of-an-older-version).
 * Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types

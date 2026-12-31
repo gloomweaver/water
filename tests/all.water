@@ -60,6 +60,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       for c in cases(sys.fs.read(f)?):
         jobs.push!(Job(kind: "migrate", name: "{path.name(f)}: {c.name}", src: c.src.replace("␍", "\r"), want: c.want.replace("␍", "\r")))
     jobs.push!(Job(kind: "steps from old versions", name: "`water migrate` knows the version before this one"))
+  if wanted(parts, "session"):
+    in_memory(&jobs)?
   if wanted(parts, "options"):
     options(&jobs, set)
   if wanted(parts, "stop"):
@@ -242,6 +244,9 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "size" -> size(set, w)
     "parts" -> in_parts(set)
     "constants" -> constants(set)
+    "i" -> interpreted(j, set)
+    "session" -> typed_in(j, set)
+    "terminal" -> terminal(set)
     "small" -> small(j, set)
     "page" -> page()
     "colors" -> colors(set)
@@ -318,6 +323,29 @@ fn program(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, ["WATER_BACKEND=" + j.src], [if is_tests(j.name) then "test" else "run", "-L" + set.dir, "-lcalls", j.name], "")?
   return "  with {j.src}: code {o.code}\n{o.err}{o.out[max(0, o.out.len() - 1500)..o.out.len()]}" if o.code != Int(fails)
   differs(j.want, o.out, "with {j.src}\n{o.err}")
+
+# `water i` with files, and as a session
+fn in_memory(jobs: inout [Job], sys: cap System) -> () | Fail:
+  for f in tests_in("tests/run", ".water")?:
+    let expected = f.replace(".water", ".out")
+    # These start themselves again, and the program that they find is the one that runs all code in memory.
+    if not is_tests(f) and not ["eprint", "limits_all", "mapped", "overflow", "caps", "slices"].contains(path.stem(f)) and sys.fs.info(expected).has_value():
+      jobs.push!(Job(kind: "i", name: "water i " + f, src: f, want: sys.fs.read(expected)?))
+  for c in cases(sys.fs.read("tests/session/cases.txt")?):
+    jobs.push!(Job(kind: "session", name: "water i: " + c.name, src: c.src, want: c.want))
+  jobs.push!(Job(kind: "terminal", name: "water i on a terminal"))
+fn interpreted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let o = water(set, [], ["i", "--allow-all", "-L" + set.dir, "-lcalls", j.src], "")?
+  if o.code != 0 then "  code {o.code}\n{o.err}{o.out[max(0, o.out.len() - 1500)..]}" else differs(j.want, o.out, o.err)
+# Options stand behind ` $ ` in the name of the case, with `|` between them.
+fn typed_in(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let at = j.name.find(" $ ") ?? -1
+  let flags: [Str] = if at < 0 then [] else j.name[at + 3..].split("|")
+  let o = sys.proc.execute(Command(words: ["sh", "-c", "exec \"$0\" i \"$@\" 2>&1", set.water, ..flags, "-L" + set.dir, "-lcalls"], input: j.src + "\n", env: ["WATER_VERIFY=1"]))?
+  differs(j.want, o.out.trim(), "code {o.code}")
+fn terminal(set: Setup, sys: cap System) -> Str | Fail:
+  let o = sys.proc.execute(Command(words: ["python3", "tests/session/terminal.py", set.water]))?
+  if o.out == "fine\n" then "" else "  {o.out}{o.err}"
 
 # An older system has the same lockdown for files. One that cannot do it runs nothing of the program, and says why.
 fn old_system(j: Job, set: Setup, sys: cap System) -> Str | Fail:
@@ -1204,6 +1232,8 @@ fn asked(j: Job, set: Setup, dir: Str, sys: cap System) -> Str | Fail:
   for m in [
     "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}",
     "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":1,\"text\":{text}}}}}}}",
+    # The options of the compiler can change at any time.
+    "{{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{{\"settings\":{{\"water\":{{\"flags\":[{if new == "--no-handrails" then "\"" + new + "\"" else ""}]}}}}}}}}",
     "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{before.len() - 1},\"character\":{column}}},\"range\":{{\"start\":{{\"line\":0}},\"end\":{{\"line\":999}}}},\"newName\":\"{new}\",\"line\":{before.len() - 1},\"text\":\"{new}\",\"paths\":{paths},\"context\":{{\"diagnostics\":[{{\"code\":\"{new}\",\"message\":\"\",\"range\":{{\"start\":{{\"line\":{before.len() - 1},\"character\":{column}}}}}}}]}}}}}}",
     "{{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}}",
   ]:

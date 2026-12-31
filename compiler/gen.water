@@ -2970,6 +2970,8 @@ fn resized(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
   stop_if(&g, p, bad, "$rt_unfit", ", l {int_kind(g, t)}, l {int_kind(g, v.t)}, l {v.r}", pos)
   V(t: t, r: v.r)
 
+# Code at the top of a session of `water i`, which is a function without a result
+const INPUT = "an input"
 fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   var v = expr(&g, p, a, ANY)?
   return v if v.t == NEVER
@@ -2981,16 +2983,20 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
       v = own_of(&g, v, a)
   let ret = g.fs[g.top].ret
   let rest = g.union!(p, fails)
-  if g.fs[g.top].closed == "a test":
-    # An error makes the test fail.
+  if g.fs[g.top].closed == "a test" or g.fs[g.top].closed == INPUT:
+    # An error makes the test or the input fail.
     let tag = g.l!("loadl " + v.r)
     let ok = g.unless!(has_tag(&g, tag, ts))
     g.show_begin!()
     g.show_lit!("error: ")
     let inner = if g.ts.kind(rest) == UNION then v.r else payload(&g, v, rest).r
     g.show_inner!(rest, inner)
-    let at = g.at!(p, pos)
-    g.o!("call $rt_show_fail(l {at})")
+    if g.fs[g.top].closed == INPUT:
+      g.o!("call $rt_show_eprint()")
+      g.o!("call $rt_repl_failed()")
+    else:
+      let at = g.at!(p, pos)
+      g.o!("call $rt_show_fail(l {at})")
     g.o!("hlt")
     g.place!(ok)
     return kept_part(&g, v, ts, kept)
@@ -3639,6 +3645,8 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
   let task = replace(&g.task_ok, false)
   var at = 0
   var sig = []
+  if is_open(g, p, g.fs[g.top].env.module) and g.fs[g.top].outer != emit.BY_REF and g.fs[g.top].outer != emit.TASK:
+    bind_roots(&g, p)?
   for x in ps:
     var l = Local(name: x.name.s, mark: x.name.mark, addr: "0", t: x.t)
     if x.t != UNIT:
@@ -4829,6 +4837,32 @@ fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, am
 struct Giver:
   name: Name
   t: Int
+# With `--no-handrails`, whether the functions of a module get the system's capabilities without asking. Libraries still say what they need.
+fn is_open(g: Gen, p: Prog, module: Int) -> Bool:
+  p.open and not g.for_macro and p.mods[module].lib == "" and p.mods[module].name != "" and not p.mods[module].name.starts_with("std.")
+fn is_root(g: Gen, t: Int) -> Bool:
+  let i = g.ts.all[t]
+  i.kind == CAP and i.module == 0 and i.id != "::Scope"
+struct Given:
+  name: Str
+  of: Str
+const ROOTS = [Given(name: "io", of: "Stdio"), Given(name: "fs", of: "Fs"), Given(name: "net", of: "Net"), Given(name: "env", of: "Env"), Given(name: "proc", of: "Proc"), Given(name: "clock", of: "Clock"), Given(name: "rand", of: "Rand"), Given(name: "sync", of: "Sync"), Given(name: "ffi", of: "Ffi.Unsafe")]
+# The variables that stand for them, before the parameters, so that every other declaration hides them
+fn bind_roots(g: inout Gen, p: Prog) -> () | Error:
+  let m = g.fs[g.top].env.module
+  for x in ROOTS:
+    continue if p.mods[m].imports.has(x.name) or p.find(m, x.name, 0).has_value()
+    let t = g.ts.cap_of!(p, 0, x.of, [])
+    let why = refused(&g, p, "app", t)?
+    continue if why != ""
+    if not g.roots.has(x.name):
+      let d = native_cap(&g, p, t, Pos(), "app")?
+      let at = g.data!()
+      g.out += "data {at} = align 8 {{ l {d} }}\n"
+      g.roots.set!(x.name, at)
+      g.origin.set!(at, [[0]])
+    g.fs[g.top].locals.push!(Local(name: x.name, addr: g.roots[x.name], t: t))
+  ()
 # The one that has everything in `need`, or -1
 fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
   var hits = []
@@ -4889,12 +4923,39 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
       sealed = outer == emit.BY_VAL
       break
     level -= 1
-  let none = still_missing(need, from)
+  var none = still_missing(need, from)
   if not none.is_empty():
     for l in g.fs[g.top].locals:
       let more = if l.gives then g.ts.too_much(l.t, none[0]) else ""
       return fail("E134", pos, "`{callee}` cannot use `{l.name}`: " + more) if more != ""
+    if is_open(g, p, g.fs[g.top].env.module) and not none.any(x => not is_root(g, x)):
+      for x in none:
+        let why = refused(&g, p, "app", x)?
+        return fail("E135", pos, "this program may not use `{g.ts.show(x)}`; {why}") if why != ""
+      none = []
+  if not none.is_empty():
     return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
+  let taken = still_missing(need, from)
+  if not taken.is_empty():
+    if taken.len() == need.len():
+      let d = native_cap(&g, p, t, pos, "app")?
+      g.origin.set!(d, need.map(x => [0]))
+      return V(t: t, r: d)
+    var origins = []
+    let s = g.slot!(8 * need.len())
+    for i in 0..need.len():
+      match from[i]:
+        n: Name:
+          let whole = variable(&g, p, n)?
+          let v = g.project!(p, whole, need[i])
+          g.store_int!(v.r, g.add!(s, 8 * i))
+          origins.append!(g.origin_of!(need[i], v.r))
+        None:
+          origins.push!([0])
+          let d = native_cap(&g, p, need[i], pos, "app")?
+          g.store_int!(d, g.add!(s, 8 * i))
+    g.origin.set!(s, origins)
+    return g.val(t, s, 0)
   let names = from.map(n => n.expect("a binding"))
   if g.notes.on and g.notes.types_count:
     let k = notes.key(g.call_at)
@@ -5661,6 +5722,9 @@ fn is_named(locals: [Local], n: Name?) -> Bool:
   n is Name and locals.any(l => l.named(n.s, n.mark))
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
+  if p.session and n.mark == prog.SYSTEM:
+    return keep_variable(&g, p, args) if n.s == "__keep"
+    return show_result(&g, p, args[0].value) if n.s == "__show"
   let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
   return intrinsic(&g, p, n.s[2..], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
@@ -5778,6 +5842,46 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
 fn move_item(g: inout Gen, t: Int, to: Str, j: Str, from: Str, i: Str) -> V:
   let x = g.load!(t, g.element_of!(t, from, i))
   g.store!(t, x, g.element_of!(t, to, j))
+  unit()
+
+# At the end of an input: puts a new variable where the next inputs find it.
+fn keep_variable(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+  let e = args[0].value
+  let n = match e.kind:
+    n: Name -> n
+    _ -> Name(s: "")
+  let slot = match args[1].value.kind:
+    n: ast.Num -> n.text.parse_int() ?? 0
+    _ -> 0
+  let v = expr(&g, p, e, ANY)?
+  let changes = args.len() == 3
+  var own = prog.Var(name: n.s, slot: slot, changes: changes, ty: ast.Ty(kind: ()), shown: g.ts.show(v.t), layout: "")
+  let ty = if g.ts.scoped(v.t) or g.ts.holds(v.t) then None else g.ts.lasting(p, v.t, &g.modules)
+  match ty:
+    x: ast.Ty:
+      own.ty = x
+    None:
+      g.lost.push!(own)
+      return unit()
+  var seen = []
+  own.layout = g.ts.layout(v.t, &seen)
+  g.keeps.push!(own)
+  let size = g.ts.size(v.t)
+  let to = g.l!("call $rt_repl_slot(l {own.slot}, l {size})")
+  return unit() if v.t == UNIT or v.t == NONE
+  let x = consume(&g, v, e)?
+  g.take!(x)
+  g.store!(x.t, x.r, to)
+  unit()
+# The value of an input, with its type as a comment behind it
+fn show_result(g: inout Gen, p: Prog, e: Expr) -> V | Error:
+  let v = expr(&g, p, e, ANY)?
+  return v if v.t == NEVER
+  if v.t != UNIT:
+    g.show_begin!()
+    g.show!(v.t, v.r, true)
+    g.show_lit!("  # " + g.ts.show(v.t))
+    g.o!("call $rt_show_print()")
   unit()
 
 fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) -> V | Error:
@@ -6868,7 +6972,9 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   return fail("E135", f.name.pos, why) if why != ""
   let ps = param_types(&g, p, f, env)?
   let ret = ret_type(&g, p, f, env)?
-  let fx = g.fx(ret, env, emit.NO_OUTER)
+  var fx = g.fx(ret, env, emit.NO_OUTER)
+  if p.session and f.name.s == "main" and j.f.module == p.mods.len() - 1:
+    fx.closed = INPUT
   g.push_fx!(fx)
   if g.debug.on or g.probe.step > 0:
     let own = if j.f.own >= 0 then g.ts.show(j.f.own) + "." else ""
@@ -7158,6 +7264,9 @@ fn allowed(g: inout Gen, p: Prog, whom: Str) -> [Str] | Error:
 fn refused(g: inout Gen, p: Prog, whom: Str, t: Int) -> Str | Error:
   let i = g.ts.all[t]
   return "" if i.kind != CAP or i.module != 0 or i.id == "::Scope"
+  if whom == "app" and p.held:
+    let why = not_allowed(&g, p, t)?
+    return why if why != ""
   let have = granted(&g, p, whom)?
   return "" if (whom == "app" or whom == "test") and not have.listed
   for d in p.deny:
@@ -7174,6 +7283,42 @@ fn refused(g: inout Gen, p: Prog, whom: Str, t: Int) -> Str | Error:
       let more = if i.limits.is_empty() and not hs.is_empty() and whom.starts_with("lib ") then "all of `" + short + "`" else limits.excess(i.id, i.limits, hs)
       return if more == "" then "" else "project.water allows only `{g.ts.show(h)[4..g.ts.show(h).len()]}`, not {more}"
   "add `{short}` to the `caps` of `" + (if whom != "app" then whom.split(" ")[1] else if p.bin != "" then p.bin else whom) + "` in project.water"
+# What `main` gets from `water i` without a word, as well as the arguments: these cannot change or reveal anything outside of the program.
+const HARMLESS = ["::Stdio", "::Clock", "::Rand", "::Sync"]
+# Why `water i` does not give the capability `t` to `main`, or an empty text
+fn not_allowed(g: inout Gen, p: Prog, t: Int) -> Str | Error:
+  let i = g.ts.all[t]
+  for h in granted(&g, p, "--allow")?.caps:
+    if g.ts.all[h].id == i.id:
+      let more = limits.excess(i.id, i.limits, g.ts.all[h].limits)
+      return if more == "" then "" else "`--allow` gives only `{g.ts.show(h)[4..]}`, not {more}"
+  return "" if HARMLESS.contains(i.id) or i.id == "::Env" and i.limits.len() == 1 and i.limits[0].key == "args"
+  "allow it with `--allow {shell_quoted(g.ts.show(t)[4..])}`"
+fn shell_quoted(s: Str) -> Str:
+  if s.contains("(") then "'" + s + "'" else s
+# Before `water i` starts `main`, all that it lacks at once
+fn all_allowed(g: inout Gen, p: Prog, params: [Param], name: Name) -> () | Error:
+  var lacks: [Str] = []
+  var pos = name.pos
+  var some = ""
+  for x in params:
+    for t in g.ts.caps(x.t):
+      let why = not_allowed(&g, p, t)?
+      if why != "" and g.ts.all[t].module == 0 and g.ts.all[t].id != "::Scope":
+        if lacks.is_empty():
+          pos = x.name.pos
+        let s = g.ts.show(t)[4..]
+        lacks.push!(s)
+        if some == "":
+          some = match s:
+            "Fs" -> "Fs.limit(read: \"data/**\")"
+            "Net" -> "Net.limit(connect: \"example.com:443\")"
+            "Env" -> "Env.limit(read: \"HOME\")"
+            "Proc" -> "Proc.limit(exec: \"git\")"
+            _ -> ""
+  return () if lacks.is_empty()
+  let part = if some == "" then "" else ", or only a part, such as `--allow '{some}'`"
+  fail("E135", pos, "`main` asks for " + lacks.map(s => "`cap {s}`").join(", ") + "; allow it with `" + lacks.map(s => "--allow " + shell_quoted(s)).join(" ") + "`{part}, or everything with `--allow-all`")
 # The system's capabilities that a type of a library mentions. What its caller puts into a type parameter stays out of reach for it.
 fn asks(g: Gen, p: Prog, t: Int, lib: Str, seen: inout [Int], out: inout [Int]):
   return if t < 0 or seen.contains(t)
@@ -7209,10 +7354,24 @@ fn given_cap(g: inout Gen, p: Prog, t: Int, whom: Str) -> Int | Error:
   let i = g.ts.all[t]
   if i.kind == CAP and i.limits.is_empty():
     # What `project.water` limits stays limited, although the type does not say so.
-    let given = granted(&g, p, whom)?
-    for h in given.caps:
-      return h if g.ts.all[h].id == i.id
+    var a = -1
+    var b = -1
+    for h in granted(&g, p, whom)?.caps:
+      if g.ts.all[h].id == i.id:
+        a = h
+    if whom == "app" and p.held:
+      for h in granted(&g, p, "--allow")?.caps:
+        if g.ts.all[h].id == i.id:
+          b = h
+    return if b < 0 then t else b if a < 0
+    return a if b < 0
+    # Both hold, so the narrower one counts.
+    return a if g.ts.all[b].limits.is_empty() or a_within(g, a, b)
+    return b if g.ts.all[a].limits.is_empty() or a_within(g, b, a)
+    return fail("E135", p.grants[0].pos, "`{g.ts.show(a)[4..]}` in project.water and `{g.ts.show(b)[4..]}` from `--allow` have to fit into each other, one way or the other")
   t
+fn a_within(g: Gen, a: Int, b: Int) -> Bool:
+  not g.ts.all[a].limits.is_empty() and limits.excess(g.ts.all[a].id, g.ts.all[a].limits, g.ts.all[b].limits) == ""
 fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var cells = []
   var i = g.ts.all[t]
@@ -7255,9 +7414,16 @@ const EVAL = 3
 struct Output:
   ir: Str
   sites: [emit.Site]
+  # Of an input of a session
+  keeps: [prog.Var] = []
+  lost: [prog.Var] = []
+  modules: [Str] = []
 
 fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   g.at_once = g.at_once or entry == EVAL
+  if p.open:
+    # The first origin lives longer than all others: the program itself, which gives capabilities to functions that take none.
+    let _ = g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: false))
   let settled = check_grants(&g, p)
   if settled is Error:
     return settled if not g.notes.on
@@ -7366,6 +7532,9 @@ fn lock_text(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
     match i.id:
       "::Ffi.Unsafe":
         out += "C\0"
+        # Each input can bring C code.
+        if p.c_code != "":
+          out += "r" + p.c_code + "\0"
       "::Fs":
         if all:
           out += "R\0W\0"
@@ -7386,6 +7555,8 @@ fn lock_text(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
             if l.key == "exec":
               out += "x" + r + "\0"
       _ -> ()
+  if p.session and not building:
+    out += "F\0"
   g.text!(out + "\0")
 
 fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
@@ -7393,7 +7564,20 @@ fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
   let fun = p.funs[f.fun]
   var caps = []
   var held = []
+  if p.held:
+    let all = param_types(&g, p, fun, env)?
+    all_allowed(&g, p, all, fun.name)?
+  var slots: [Str] = []
   for x in param_types(&g, p, fun, env)?:
+    if p.session and not g.ts.is_cap(x.t):
+      # The variables come first, in their order.
+      let v = p.vars[caps.len()]
+      var seen = []
+      if g.ts.layout(x.t, &seen) != v.layout:
+        g.lost.push!(v)
+      slots.push!("{v.slot}")
+      caps.push!(emit.Pass(t: x.t, r: if x.mode == ast.INOUT then "inout" else ""))
+      continue
     if g.ts.is_cap(x.t):
       for t in g.ts.caps(x.t):
         held.push!(t)
@@ -7402,8 +7586,15 @@ fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
     caps.push!(emit.Pass(t: x.t, r: native_cap(&g, p, x.t, x.name.pos, "app")?))
   let sym = g.instance!(p, f)
   let ret = ret_type(&g, p, fun, env)?
-  let locked = lock(&g, p, held, "app")?
+  let locked = if p.session and not p.first then "" else lock(&g, p, held, "app")?
   g.begin!()
+  for i in 0..slots.len():
+    let size = g.ts.size(caps[i].t)
+    let at = g.l!("call $rt_repl_slot(l {slots[i]}, l {size})")
+    let changes = caps[i].r == "inout"
+    caps[i].r = if changes then at else g.load!(caps[i].t, at)
+    if changes:
+      caps[i].t = PTR
   if locked != "":
     g.o!(locked.trim())
   let r = g.emit_call!(sym, "", caps, ret)
@@ -7463,7 +7654,7 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
   if first != "":
     let start = "export function w $water_main() {{\n@start\n"
     code = code.replace(start, start + first)
-  Output(ir: code, sites: g.sites)
+  Output(ir: code, sites: g.sites, keeps: g.keeps, lost: g.lost, modules: g.modules)
 
 # A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
 fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Error:

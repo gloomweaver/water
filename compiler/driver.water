@@ -82,6 +82,8 @@ struct Host:
   inside: Bool = false  # as in `Loader`
   # Whether nothing may start: no macros and no C compiler, because an editor shows code that nobody trusts yet
   still: Bool = false
+  # For `water i`: whether macros and constants run in memory, so that they need no C compiler
+  in_memory: Bool = false
   # The calls in the text that is open in the editor, and whether to answer from them, only from them, or not at all
   kept: [Kept] = []
   replay: Int = NEVER
@@ -131,6 +133,13 @@ struct Loader:
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
   inside: Bool = false  # whether this is code for `eval`, which can import only `std`
   owners: [cimport.Owner] = []  # of the headers of the `c_libs`
+  held: [Str]? = None  # for `water i`: what `--allow` gives to `main`
+  # For a session of `water i`: what the main module is in place of a file, the modules that marks below -1000 stand for, the new variables get
+  # places from `slot` on, and whether the value of the input is shown
+  top: [Node] = []
+  modules: [Str] = []
+  slot: Int = 0
+  shows: Bool = true
   c_ready: Bool = false  # whether `flags` has what the `c_libs` of the project need
 
   # `path:line:col: error[code]: message`, with the source line
@@ -164,13 +173,12 @@ fn folder(p: Str) -> Str:
 
 # Reads `main` and everything it imports. The prelude is first and the main module is last.
 fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
-  let core = files.library("").expect("the prelude")
-  let first = add_source(&l, "std/prelude.water", core)
-  module(&l, "", "", first, "std/prelude.water", core)?
+  prelude(&l)?
   let s = read_open(l.host.open, main) else(e):
     add_source(&l, main, "")
     return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
   let file = add_source(&l, main, s)
+  hold(&l)?
   load_project(&l, folder(main), main)?
   l.own = folder(main)
   if l.root == "":
@@ -178,6 +186,39 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
     l.root = l.project.home(l.own) ?? l.own
   module(&l, "main", "", file, main, s)?
   typed(&l)
+fn prelude(l: inout Loader, sys: cap System) -> () | Error:
+  let core = files.library("").expect("the prelude")
+  let first = add_source(&l, "std/prelude.water", core)
+  let _ = module(&l, "", "", first, "std/prelude.water", core)?
+fn hold(l: inout Loader) -> () | Error:
+  let held = l.held
+  if held is [Str]:
+    l.p.held = true
+    for x in held:
+      allow(&l, x)?
+# What all inputs of a session of `water i` have in common. Gives the parameters of their `main`. The session is no program of the project, so
+# what project.water allows those doesn't matter here.
+fn load_session(l: inout Loader, sys: cap System) -> Str | Error:
+  prelude(&l)?
+  hold(&l)?
+  load_project(&l, "", "")?
+  l.root = l.project.home("") ?? ""
+  l.p.c_code = path.join(cache() ?? "", "i-*")
+  l.p.grants = l.p.grants.filter(x => x.whom != "app")
+  return "" if l.p.open
+  var caps = ["Stdio", "Clock", "Rand", "Sync"]
+  if l.p.held:
+    var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
+    let more = gen.allowed(&g, l.p, "--allow")?
+    if more.any(m => m.starts_with("Ffi.Sandbox")):
+      return fail("E135", Pos(file: l.p.files.len() - 1, line: 1, col: 1), "a session cannot have `Ffi.Sandbox`, whose process starts with the program; put the code into a file and use `water i file.water`")
+    caps = caps.filter(x => not more.any(m => m.starts_with(x)))
+    caps.append!(more)
+    if not more.any(m => m.starts_with("Env")):
+      caps.push!("Env.limit(args: true)")
+  else:
+    caps.append!(["Env", "Fs", "Net", "Proc", "Eval", "Ffi.Unsafe"])
+  caps.map(c => (if c == "Stdio" then "io" else c.split(".")[0].lower()) + ": cap " + c).join(", ")
 
 # ------------------------------------------------------------- project.water
 
@@ -396,7 +437,7 @@ fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys
     top = r.top
     l.host.errors.append!(r.errors)
   else:
-    top = reader.read(s, file)?
+    top = if name == "main" and not l.top.is_empty() then l.top[0] else reader.read(s, file)?
   # Imports come first, because macros from other modules decide how the rest parses.
   let imports = top.kids.filter(g => not g.kids.is_empty() and (g.kids[0].text == "import" or g.kids[0].text == "#import"))
   var m = prog.Module(name: name, lib: lib)
@@ -434,7 +475,13 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
   let me = l.p.mods.len()
   if l.host.loose:
     l.last = Parsed(top: top, me: m, macros: macros)
-  let items = expand(&l, top, m, macros)?
+  var items = expand(&l, top, m, macros)?
+  if l.p.session and name == "main":
+    for k in 0..l.modules.len():
+      let home = l.modules[k]
+      let at = reader.last(l.p.mods, x => x.name == home)
+      l.p.marks.set!(-1000 - k, if home == "main" then me else at)
+    items = as_input(l, items)
   for i in 0..l.host.later.len():
     if l.host.later[i].module < 0:
       l.host.later[i].module = me
@@ -454,6 +501,49 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
     add_items(&l.p, &m, items)?
   add_module(&l, m, items, file, own)
   me
+
+# The code of an input takes the variables of those before it, shows its value, and keeps its own variables.
+fn as_input(l: Loader, items: [ast.Item]) -> [ast.Item]:
+  var out: [ast.Item] = []
+  for it in items:
+    let f = it.kind
+    if f is ast.Fun:
+      if f.name.s == "main":
+        var params: [ast.Param] = []
+        for i in 0..l.p.vars.len():
+          let v = l.p.vars[i]
+          # An error in its type is there.
+          let at = Pos(file: 0, line: 0, col: i + 1)
+          params.push!(ast.Param(name: ast.Name(s: v.name, pos: at), mode: if v.changes then ast.INOUT else ast.LET, ty: v.ty))
+        params.append!(f.params.filter(x => not l.p.vars.any(v => v.name == x.name.s)))
+        var body = f.body
+        let last = body[body.len() - 1]
+        let value = last.kind
+        if value is ast.Expr:
+          if l.shows and has_value(value):
+            body[body.len() - 1] = ast.Stmt(pos: last.pos, kind: hidden_call(last.pos, "__show", [value]))
+        var slot = l.slot
+        for s in f.body:
+          let x = s.kind
+          if x is ast.Let:
+            if x.name.mark == 0 and x.name.s != "_":
+              var args = [ast.Expr(pos: x.name.pos, kind: x.name), ast.Expr(pos: s.pos, kind: ast.Num(text: "{slot}"))]
+              if x.changes:
+                args.push!(ast.Expr(pos: s.pos, kind: true))
+              body.push!(ast.Stmt(pos: s.pos, kind: hidden_call(s.pos, "__keep", args)))
+              slot += 1
+        out.push!(ast.Item(kind: ast.Fun(name: f.name, params: params, ret: f.ret, body: body)))
+        continue
+    out.push!(it)
+  out
+fn hidden_call(pos: Pos, name: Str, args: [ast.Expr]) -> ast.Expr:
+  let f = ast.Expr(pos: pos, kind: ast.Name(s: name, mark: prog.SYSTEM, pos: pos))
+  ast.Expr(pos: pos, kind: ast.Call(of: [f], args: args.map(x => ast.Arg(value: x))))
+# An `if` without `else` gives nothing.
+fn has_value(e: ast.Expr) -> Bool:
+  match e.kind:
+    i: ast.If -> not i.other.is_empty() and has_value(i.other[0])
+    _ -> true
 
 fn import_group(l: inout Loader, g: Node, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
   for it in parser.parse_plain(Node(kind: reader.TOP, pos: g.pos, kids: [g]))?:
@@ -772,7 +862,7 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
   var tops = []
   for file in l.homes:
     let empty = Node(kind: reader.TOP, pos: Pos())
-    tops.push!(if file < 0 then empty else reader.read(l.sources[file].text, file).value_or(empty))
+    tops.push!(if file < 0 then empty else if tops.len() == l.homes.len() - 1 and not l.top.is_empty() then l.top[0] else reader.read(l.sources[file].text, file).value_or(empty))
   while not l.host.later.is_empty():
     let waiting = replace(&l.host.later, [])
     var ts = types.new()
@@ -1148,7 +1238,7 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
   truncate(&p, before)
   match made:
     o: gen.Output:
-      match start(o.ir):
+      match start(o.ir, host.in_memory):
         r: Running -> r
         e: IoError -> fail("E094", call.pos, e.msg)
     e: Error:
@@ -1254,8 +1344,18 @@ fn exists(path: Str, fs: cap Fs) -> Bool:
   fs.info(path).has_value()
 
 # Builds a compile-time program, or finds it in the cache, and starts it.
-fn start(code: Str, sys: cap System) -> Running | IoError:
+fn start(code: Str, in_memory: Bool, sys: cap System) -> Running | IoError:
   let dir = cache()?
+  if in_memory:
+    let file = path.join(dir, "ct-" + fnv(code) + ".ir")
+    if not exists(file):
+      prune(dir)
+      let tmp = path.join(dir, "ct-new-" + unique())
+      write(tmp, code)?
+      rename(tmp, file)?
+    let child = sys.proc.start([helper(), "run", "--lazy", file, "water"]) else(e):
+      return IoError(msg: e.msg)
+    return Running(child: child)
   let exe = path.join(dir, "ct-" + fnv(code) + "-" + fnv(files.RUNTIME))
   if not exists(exe):
     prune(dir)
@@ -1320,7 +1420,15 @@ struct Compiled:
   from: Loader
 # The program, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
 fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Int, sys: cap System) -> Compiled | IoError:
+  compile_with(loader(flags, limit), main, entry, release, info)
+# `allowed` is what stood behind `--allow`, or None for `--allow-all`.
+fn compile_in_memory(main: Str, flags: [Str], limit: Int, allowed: [Str]?, sys: cap System) -> Compiled | IoError:
   var l = loader(flags, limit)
+  l.host.in_memory = true
+  l.held = allowed
+  compile_with(l, main, gen.MAIN, false, NO_INFO)
+fn compile_with(from: sink Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Compiled | IoError:
+  var l = from
   let code = generate(&l, main, entry, release, info)
   for r in l.host.running.values():
     sys.proc.stop(r.child)
@@ -1447,6 +1555,8 @@ fn loader(flags: [Str], limit: Int) -> Loader:
   var l = Loader(flags: flags.filter(is_c_flag), limit: limit)
   l.p.unlocked = flags.contains("--no-lockdown")
   l.p.unboxed = flags.contains("--no-sandbox")
+  l.p.open = flags.contains("--no-handrails")
+  l.p.unlocked = l.p.unlocked or l.p.open
   l.p.live = flags.contains("--live")
   l.p.unproved = flags.contains("--no-proofs")
   l.p.internal = flags.contains("--internal")
@@ -1503,9 +1613,14 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
 
 fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Str | Error:
   load(&l, main)?
+  let code = loaded(&l, entry, release, info)?.ir
+  if info == DEBUG then code + built_with(l) else code
+# The code of the modules in `l`
+fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System) -> gen.Output | Error:
   var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
+  g.modules = l.modules
   let first = gen.program(&g, l.p, entry)?
-  return first.ir if first.sites.is_empty() and info == NO_INFO
+  return first if first.sites.is_empty() and info == NO_INFO
   # Compute the constants, then compile again with their values as data. Only then is there debug info.
   var results = Map()
   if not first.sites.is_empty():
@@ -1515,8 +1630,8 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sy
   var again = emit.new(ts, results, release)
   if info != NO_INFO:
     again.debug = emit.Debug(on: true, places: info == PROFILE, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
-  let code = gen.program(&again, l.p, entry)?.ir
-  if info == DEBUG then code + built_with(l) else code
+  again.modules = l.modules
+  gen.program(&again, l.p, entry)
 # How this program is built and from what, so that a debugger can ask the same compiler about it
 fn built_with(l: Loader, env: cap Env) -> Str:
   var all = [env.program() ?? "", env.get("PWD") ?? "", stamp(l)]
@@ -1525,7 +1640,7 @@ fn built_with(l: Loader, env: cap Env) -> Str:
 fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
   var results = Map()
   let where = first.sites[0].pos
-  var r = start(first.ir) else(e):
+  var r = start(first.ir, l.host.in_memory) else(e):
     return fail("E130", where, e.msg)
   let failed = compute(&r, first.sites, l.limit, &results)
   sys.proc.stop(r.child)
@@ -1799,6 +1914,101 @@ fn helper(env: cap Env) -> Str:
   let p = env.get("WATER_CRANELIFT")
   return p if p is Str
   folder(env.program().value_or("")) + "water-cranelift"
+# What code in memory calls in C, as one library that the program can open, or an empty text: the lines of C that go with the code, and the
+# libraries in `flags`
+fn shared_library(code: Str, flags: [Str], sys: cap System) -> Str | IoError:
+  let c = ir.c_part(code) + ir.c_ways_back(code)
+  let own = flags.filter(is_c_flag)
+  return "" if c == "" and not own.any(x => x.starts_with("-l"))
+  let mac = sys.env.platform().starts_with("mac")
+  let dir = cache()?
+  let cc = sys.env.get("CC") ?? "cc"
+  let names = ir.outside(code)
+  let wanted = names.filter(n => own.len() > 0 and not n.starts_with("rt_"))
+  let out = path.join(dir, "i-" + fnv([cc, c, own.join("\n"), wanted.join("\n")].join("\n")) + ".so")
+  return out if exists(out)
+  prune(dir)
+  let tmp = path.join(dir, "i-new-" + unique())
+  write(tmp + ".c", c)?
+  var command = [cc, "-shared", "-fPIC", "-O2", "-w", "-fno-strict-aliasing", "-fno-builtin", "-o", tmp, tmp + ".c", if mac then "-Wl,-undefined,dynamic_lookup" else "-Wl,--no-as-needed"]
+  command.append!(own)
+  # A static library gives only what somebody asks for.
+  for name in wanted:
+    command.push!("-Wl,-u," + (if mac then "_" else "") + name)
+  let made = sys.proc.capture(command, "")
+  remove(tmp + ".c")?
+  let linked = made else(e):
+    return IoError(msg: "cannot run " + e.msg)
+  if linked.code != 0:
+    let missing = not_linked(linked.err)
+    return if missing.is_empty() then bug(cc, linked.err) else IoError(msg: missing.join("\n"))
+  rename(tmp, out)?
+  out
+# The program that runs what `eval` gets from code in memory. A built program has the same as a part of itself.
+fn eval_program(sys: cap System) -> Str | IoError:
+  let out = eval_name()?
+  return out if exists(out)
+  let dir = cache()?
+  prune(dir)
+  let tmp = path.join(dir, "i-new-" + unique())
+  write(tmp + ".c", "#include <stdlib.h>\nvoid water_eval_main(int control);\nint main(int n, char **args) {{ if (n == 2) water_eval_main(atoi(args[1])); }}\n")?
+  var command = [sys.env.get("CC") ?? "cc", "-O2", "-o", tmp, tmp + ".c"]
+  command.append!(eval_parts()?)
+  command.append!(["-lpthread", "-lm"])
+  let made = tool(command)
+  remove(tmp + ".c")?
+  made?
+  rename(tmp, out)?
+  out
+# Where that program is, also before it is there
+fn eval_name(sys: cap System) -> Str | IoError:
+  let cc = sys.env.get("CC") ?? "cc"
+  let parts = eval_parts()?
+  var ages = ""
+  for part in parts:
+    let i = sys.fs.info(part) else(e):
+      return IoError(msg: e.msg)
+    ages += "{part} {i.size} {i.modified}\n"
+  path.join(cache()?, "i-eval-" + fnv(cc + ages))
+# The files that come with Water for `eval`
+fn eval_parts(sys: cap System) -> [Str] | IoError:
+  let home = folder(helper(sys.env))
+  let parts = ["libwater_eval.a", "libwater_jit.a"].map(name => path.join(home, name))
+  for part in parts:
+    if not exists(part, sys.fs):
+      return IoError(msg: "this program uses `eval`, which needs {part}, a file that comes with Water")
+  parts
+# Runs a program in memory. `name` is what it sees as its own.
+fn run_in_memory(code: Str, from: Loader, name: Str, args: [Str], sys: cap System) -> Int | IoError:
+  let library = shared_library(code, link_flags(from)?)?
+  let file = path.join(cache()?, "run-" + unique() + ".ir")
+  write(file, code)?
+  var words = ["env", "WATER_RUN=", helper(), "run", "--once"]
+  if library != "":
+    words.append!(["--lib", library])
+  if code.contains("\n\tcall $rt_eval_start()"):
+    words.append!(["--eval", eval_program()?])
+  words.append!([file, name])
+  words.append!(args)
+  let code = sys.proc.run(words) else(e):
+    return IoError(msg: e.msg)
+  code
+# The capabilities behind `--allow`, such as `Net` or `Fs.limit(read: "data/**"), Stdio`
+fn allow(l: inout Loader, text: Str) -> () | Error:
+  let list = "[{text}]"
+  let file = add_source(&l, "--allow", list)
+  let top = reader.read(list, file)?
+  let wrong = fail("G015", Pos(file: file, line: 1, col: 1), "`--allow` needs capabilities, such as `--allow Net` or `--allow 'Fs.limit(read: \"data/**\")'`")
+  return wrong if top.kids.len() != 1 or top.kids[0].kids.len() != 1 or top.kids[0].kids[0].kids.is_empty()
+  let kids = top.kids[0].kids[0].kids
+  var caps = []
+  for i in 0..kids.len():
+    var at = parser.at_group(kids, i)
+    caps.push!(parser.cap_member(kids, &at)?)
+    parser.done(kids, at)?
+  l.p.grants.push!(prog.Grant(whom: "--allow", pos: Pos(file: file, line: 1, col: 1), caps: caps))
+  ()
+
 # The backend for programs that run while the compiler works
 fn quick(sys: cap System) -> Int:
   let named = backend(sys.env.get("WATER_BACKEND").value_or(""))
@@ -1896,11 +2106,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
   if code.contains("\n\tcall $rt_eval_start()"):
     # The compiler for the code, which runs in a process of its own
     objects.push!(object(dir, "eval-" + fnv(files.EVAL), files.EVAL, ["-O2"], cc)?)
-    for name in ["libwater_eval.a", "libwater_jit.a"]:
-      let part = path.join(folder(helper(sys.env)), name)
-      if not exists(part, sys.fs):
-        return IoError(msg: "this program uses `eval`, which needs {part}, a file that comes with Water")
-      objects.push!(part)
+    objects.append!(eval_parts()?)
   var command = [cc, "-o", exe]
   if in_parts.is_empty():
     command.push!(made)

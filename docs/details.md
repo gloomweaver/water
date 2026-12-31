@@ -28,6 +28,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water init folder` | start a project with a `project.water`, a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
 | `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg`. `--debug` is for a debugger, see below. `--test` makes a program that runs the file's tests |
 | `water run file.water [args...]` | compile and run |
+| `water i [--allow CAPABILITY] [file.water] [args...]` | without a file, start [a session](#a-session). With one, run it without making a program |
 | `water run --profile file.water [args...]` | run, and then say where the time went. `water build --profile` makes a program that takes notes itself, see below |
 | `water check file.water` | report errors only |
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
@@ -77,6 +78,37 @@ Look at these places yourself:
 * **Errors:** It checks the new code, and prints the errors that are left, such as a `match` that does not cover a new member of `NetError`. The exit code is then 1.
 * Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.
 * It changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
+
+### A session
+
+`water i` waits for code and runs each input at once. The value of the last line is shown with its type:
+
+```
+$ water i
+> let prices = [3, 14, 15]
+> fn double(n: Int) -> Int:
+.   n * 2
+.
+> prices.map(double)
+[6, 28, 30]  # [Int]
+```
+
+* Definitions, imports and variables stay. A definition with the same name takes the place of the old one, also for functions that use it. If a type changes, the variables that have it are gone, and
+  the session says so.
+* A block ends with an empty line. The arrows bring back earlier lines, Ctrl+C stops what runs, and Ctrl+D ends the session. `:help` lists the rest.
+* An error, a panic or a crash ends only its input. The variables are as they were before it. What it did outside, such as writing a file, stays.
+* The code gets [only what you allow](permissions.md#water-i-only-what-you-allow), such as `water i --allow Fs`.
+* From a file or a pipe (`water i < inputs.txt`), an unindented line ends a block too, and the exit code is 1 if an input failed.
+
+What a session does not do:
+
+* Functions do not see its variables. Give them as arguments.
+* `with` and tasks end with the input. A line with `with` waits for more lines, up to an empty one.
+* A capability, or a value that has one in it, is not kept in a variable.
+* There is no `Ffi.Sandbox`, and no tests. `#import` and `eval` need a C compiler.
+
+With a file, `water i main.water` compiles into memory and runs that. It saves the time for making a program: with small programs that is about half of what `water run` takes, and with large ones almost nothing. The machine
+code is the same. A program that starts itself again through `env.program()` finds `water-cranelift` there.
 
 ### Where the time goes
 
@@ -377,13 +409,15 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `embed` | writes the library and the runtime into the compiler |
 
 `docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
+`backend/run` puts the backend, the runtime and `runtime/run.c` together as the `water-cranelift` that comes with Water. It makes object files, and runs code in memory for `water i`, also what its macros and constants need. For a session, `compiler/repl.water`
+makes one program of all definitions and the new input, and `runtime/run.c` runs it in a copy of the process, which goes on if the input ends well.
 `backend/jit` makes machine code in memory for `eval`, `compiler/worker.water` and `runtime/worker.c` are the process that runs it and
 `runtime/eval.c` its other end, `runtime/box.c` runs C code for `Ffi.Sandbox`, `runtime/rt.c` the C runtime, `runtime/profile.c` what takes notes for `--profile`, and `std/prelude.water` has the built-in names written in Water.
 
 ## Tests
 
 `water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected), `tests/migrate` (code of older versions) and
-`tests/run` (programs and their output), and `tests/editor` (what `water lint` and `water lsp` say). The programs also run with
+`tests/run` (programs and their output), `tests/editor` (what `water lint` and `water lsp` say), and `tests/session` (`water i`, also on a terminal). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/heap` tests the heap of the runtime alone, with many threads. The part `apps` builds [apps/wgrep](../apps/wgrep) and runs its tests. `water run tests/syntax/check.water` checks the syntax suite with
 a second reader and parser, and compares them with the compiler on damaged input.
 

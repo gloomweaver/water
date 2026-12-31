@@ -70,6 +70,13 @@ the Network framework on macOS. So updates of the system also reach programs tha
 - `connect`, `listen` and UDP do not encrypt anything, and neither does the server in `std.http`.
 - For anything else, use a C library through `#import`, with the limits of `cap Ffi.Unsafe` above.
 
+## Without the handrails
+
+`--no-handrails` gives every function of a program all capabilities, and the operating system holds it to nothing. A mistake in the program, or code that you pasted
+into it, can then do what you can do. Libraries in `libs/` still get only what `project.water` allows, but nothing outside of the language holds them to that.
+
+Code in `water i` gets only the terminal, the clock, random numbers and its arguments, unless `--allow` or `--allow-all` gives it more.
+
 ## The compiler's own files
 
 The compiler runs `qbe`, `clang` and `cc` (or `$CC`) from your `PATH`, and `water-cranelift` from its own folder or `$WATER_CRANELIFT`. It keeps compiled macros in `$XDG_CACHE_HOME/water` or

@@ -108,6 +108,45 @@ fn reaches(code: Str, from: Str, to: Str) -> Bool:
           todo.push!(s)
         name = next_name(code, stop, end)
       i = end
+# When code runs in memory, the lines of C cannot find the functions in it that they call. So they get functions with the same names, which jump to
+# the address in `water_at_NAME`. The program behind `water i` fills these.
+fn c_ways_back(code: Str) -> Str:
+  var out = ""
+  let mark = "\nexport function "
+  var from = 0
+  while true:
+    let i = ("\n" + code)[from..].find(mark) else:
+      return out
+    let at = from + i + mark.len() - 1
+    let start = next_name(code, at, code.len())
+    let name = code[start + 1..name_end(code, start)]
+    from = at
+    continue if name == "water_main"
+    if out == "":
+      out = JUMPS
+    out += "WAY({name})\n"
+const JUMPS = "#define WORD(x) #x\n#define NAMED(p, x) WORD(p) #x\n#define TO(p, x) NAMED(p, x)\n#define SYM(x) TO(__USER_LABEL_PREFIX__, x)\n#ifdef __x86_64__\n#define JUMP(x) \"jmp *\" SYM(water_at_##x) \"(%rip)\\n\"\n#elif defined(__APPLE__)\n#define JUMP(x) \"adrp x16, \" SYM(water_at_##x) \"@PAGE\\nldr x16, [x16, \" SYM(water_at_##x) \"@PAGEOFF]\\nbr x16\\n\"\n#else\n#define JUMP(x) \"adrp x16, \" SYM(water_at_##x) \"\\nldr x16, [x16, :lo12:\" SYM(water_at_##x) \"]\\nbr x16\\n\"\n#endif\n#ifdef __APPLE__\n#define OWN __attribute__((used))\n#else\n#define OWN __attribute__((used, visibility(\"protected\")))\n#endif\n#define WAY(x) OWN void *water_at_##x; __asm__(\".text\\n.p2align 4\\n.globl \" SYM(x) \"\\n\" SYM(x) \":\\n\" JUMP(x));\n"
+# The functions that the code calls or names and that it does not have, without the `$`
+fn outside(code: Str) -> [Str]:
+  var own = Map<Str, Bool>()
+  var named = Map<Str, Bool>()
+  var at = 0
+  while at < code.len():
+    let from = at
+    at = line_end(code, at)
+    let start = code[from..min(from + 9, code.len())]
+    continue if start.starts_with("c ")
+    var declares = start.starts_with("function ") or start.starts_with("export ") or start.starts_with("data ")
+    var name = next_name(code, from, at)
+    while name < at:
+      let end = name_end(code, name)
+      if declares:
+        own.set!(code[name + 1..end], true)
+      else:
+        named.set!(code[name + 1..end], true)
+      declares = false
+      name = next_name(code, end, at)
+  named.keys().filter(n => not own.has(n)).sort()
 fn line_end(code: Str, from: Int) -> Int:
   var at = from
   while at < code.len():

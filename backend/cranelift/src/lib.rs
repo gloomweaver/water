@@ -21,6 +21,14 @@ fn class(c: Class) -> Type { match c { Class::W => types::I32, Class::L => types
 fn width(m: Mem) -> Type { match m { Mem::B(_) => types::I8, Mem::H(_) => types::I16, Mem::W(_) => types::I32, Mem::L => types::I64, Mem::S => types::F32, Mem::D => types::F64, Mem::V => types::I8X16 } }
 fn lanes(k: Lane) -> Type { match k { Lane::B => types::I8X16, Lane::H => types::I16X8, Lane::W => types::I32X4, Lane::L => types::I64X2, Lane::S => types::F32X4, Lane::D => types::F64X2 } }
 
+/// water-cranelift [--inner] IN.ir OUT.o
+pub fn main(mut a: Vec<String>) -> i32 {
+    let inner = a.first().is_some_and(|x| x == "--inner");
+    if inner { a.remove(0); }
+    let [from, to] = &a[..] else { eprintln!("usage: water-cranelift IN.ir OUT.o"); return 2 };
+    match std::fs::read_to_string(from).map_err(text).and_then(|s| object(&s, inner)).and_then(|o| std::fs::write(to, o).map_err(text)) { Ok(()) => 0, Err(e) => { eprintln!("{e}"); 1 } }
+}
+
 /// What a name stands for. All of them are known before the first function is compiled.
 #[derive(Clone)]
 pub enum Name { Fun(FuncId, Signature, bool), Data(DataId) }
@@ -36,6 +44,19 @@ pub fn object(s: &str, inner: bool) -> R<Vec<u8>> {
     let mut o = ObjectModule::new(ObjectBuilder::new(isa.clone(), "water", cranelift_module::default_libcall_names()).map_err(text)?);
     let names = declare(&m, &mut o, inner)?;
     for d in &m.data { data(d, &names, &mut o)?; }
+    for c in functions(None, &m, &names, &*isa)? { o.define_function_bytes(c.id, c.align, &c.code, &c.relocs).map_err(text)?; }
+    let mut done = o.finish();
+    // Cranelift calls the platform unknown when it runs on macOS, and Apple's linker rejects that.
+    if cfg!(target_os = "macos") {
+        let mut v = object::write::MachOBuildVersion::default();
+        (v.platform, v.minos) = (object::macho::PLATFORM_MACOS, 11 << 16);
+        done.object.set_macho_build_version(v);
+    }
+    done.emit().map_err(text)
+}
+
+/// Compiles all functions, with several threads if there are many.
+pub fn functions<'a>(fuel: Option<i64>, m: &Module<'a>, names: &HashMap<&'a str, Name>, isa: &dyn TargetIsa) -> R<Vec<Compiled>> {
     let next = AtomicUsize::new(0);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8).min(m.funs.len() / 40 + 1);
     let work = || -> R<Vec<(usize, Compiled)>> {
@@ -44,7 +65,7 @@ pub fn object(s: &str, inner: bool) -> R<Vec<u8>> {
             // A few at a time, so that the threads rarely meet.
             let at = next.fetch_add(8, Ordering::Relaxed);
             if at >= m.funs.len() { return Ok(out); }
-            for i in at..m.funs.len().min(at + 8) { out.push((i, function(None, &m.funs[i], &names, &*isa, &mut cx, &mut fcx).map_err(|e| format!("${}: {e}", m.funs[i].name))?)); }
+            for i in at..m.funs.len().min(at + 8) { out.push((i, function(fuel, &m.funs[i], names, isa, &mut cx, &mut fcx).map_err(|e| format!("${}: {e}", m.funs[i].name))?)); }
         }
     };
     let mut done = std::thread::scope(|s| -> R<Vec<_>> {
@@ -55,15 +76,7 @@ pub fn object(s: &str, inner: bool) -> R<Vec<u8>> {
     })?;
     // The order of the output must not depend on the threads.
     done.sort_by_key(|d| d.0);
-    for (_, c) in done { o.define_function_bytes(c.id, c.align, &c.code, &c.relocs).map_err(text)?; }
-    let mut done = o.finish();
-    // Cranelift calls the platform unknown when it runs on macOS, and Apple's linker rejects that.
-    if cfg!(target_os = "macos") {
-        let mut v = object::write::MachOBuildVersion::default();
-        (v.platform, v.minos) = (object::macho::PLATFORM_MACOS, 11 << 16);
-        done.object.set_macho_build_version(v);
-    }
-    done.emit().map_err(text)
+    Ok(done.into_iter().map(|d| d.1).collect())
 }
 
 fn signature(params: impl Iterator<Item = Class>, ret: Option<Class>, conv: CallConv) -> Signature {

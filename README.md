@@ -68,6 +68,7 @@ In a project with a `project.water`, which `water init` writes, `build`, `run`, 
 | --- | --- |
 | `water init folder` | start a project; `.` is the current folder |
 | `water run file.water` | compile and run |
+| `water i` | type code and see what it gives, see [docs/details.md](docs/details.md#a-session) |
 | `water build file.water -o out` | make a program; add `--release` for the real thing |
 | `water check file.water` | only report errors |
 | `water test file.water` | run the tests in the file, or in the whole project without one |
@@ -89,7 +90,7 @@ cd water
 
 This downloads the last release, checks it against a checksum in the script, and builds the current compiler with it, which then builds itself.
 The result is `target/bootstrap/water`, and `target/bootstrap/water run tests/all.water` tests it. You need Rust too if
-`backend/` has changed since that release. The tests also need `clang`, `python3`, `openssl` and [QBE](https://c9x.me/compile/).
+`backend/` or the runtime has changed since that release. The tests also need `clang`, `python3`, `openssl` and [QBE](https://c9x.me/compile/).
 
 ## What is in it
 

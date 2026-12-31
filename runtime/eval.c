@@ -42,6 +42,7 @@ static void pair(int s[2]) {
 #define MSG_NOSIGNAL 0
 #endif
 void rt_eval_start(void) {
+  if (control >= 0) return;  // a later input of a session
   int s[2]; pair(s); if (s[0] < 0) return;
   pid_t p = fork();
   if (p < 0) { close(s[0]); close(s[1]); return; }

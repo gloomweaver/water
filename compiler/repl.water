@@ -1,0 +1,458 @@
+# `water i` without a file: a session that compiles each input and runs it in memory
+#
+# All inputs together are one program. Definitions stay as they were written, and a new one takes the place of an old one with the same name. The
+# rest of an input becomes `main`, which gets the variables of the inputs before it. `runtime/run.c` has the other half: the process that runs
+# the code, and that has the values of the variables.
+import std.path
+import driver
+import emit
+import gen
+import parser
+import prog
+import reader
+import types
+
+type Node = reader.Node
+type Pos = reader.Pos
+type Error = reader.Error
+
+# One definition, with what stands before it such as `@json`
+struct Def:
+  key: Str
+  nodes: [Node]
+
+struct Session:
+  base: driver.Loader  # with the prelude and the project
+  header: Str = ""  # `main` with its capabilities
+  inputs: [Str] = []
+  defs: [Def] = []
+  vars: [prog.Var] = []
+  modules: [Str] = []
+  slots: Int = 0
+  runner: driver.Running
+  eval_file: Str
+
+# Whether the text needs more lines before it can run. With `end`, no more will come.
+fn goes_on(text: Str) -> Bool:
+  return false if text.trim() == ""
+  let ls = text.lines()
+  let last = ls[ls.len() - 1]
+  let done = reader.read(text, 0) else(e):
+    # A bracket that is still open, or a block that is not there yet
+    return e.code == "R009" or e.code == "R008" and e.pos.line == ls.len()
+  # A block ends with an empty line, and an attribute needs its item.
+  return true if last.starts_with("@")
+  # `with` holds until the end of the input.
+  last.trim() != "" and (last.starts_with(" ") or has_block(done) or done.kids.any(k => k.kids[0].text == "with"))
+fn has_block(n: Node) -> Bool:
+  return true if n.kind == reader.BLOCK
+  n.kids.any(k => has_block(k))
+
+# ------------------------------------------------------------- definitions
+
+const WORDS = ["fn", "struct", "cap", "type", "const", "macro", "import"]
+# The name of the definition in a group of the input, or an empty text for a statement
+fn key_of(g: Node) -> Str:
+  let ks = g.kids
+  let word = ks[0].text
+  return "import {ks[ks.len() - 1].text}" if word == "import" or word == "#import"
+  return "" if ks.len() < 2
+  return "macro {ks[1].text}" if word == "macro"
+  return "name {ks[1].text}" if WORDS.contains(word) or parser.declares(ks, "error") or parser.declares(ks, "enum")
+  return "impl " + ks.map(k => k.show())[1..ks.len() - 1].join(" ") if parser.declares(ks, "impl")
+  ""
+struct Parts:
+  defs: [Def] = []
+  rest: [Node] = []
+fn split(top: Node, all: Bool) -> Parts | Error:
+  var out = Parts()
+  var before: [Node] = []
+  for g in top.kids:
+    if g.kids[0].is_op("@"):
+      before.push!(g)
+      continue
+    if g.kids[0].text == "test" and g.kids.len() > 1 and g.kids[1].kind == reader.STR:
+      return reader.fail("E100", g.pos, "tests belong into a file; `water test file.water` runs them")
+    var key = key_of(g)
+    if key == "" and (all or not before.is_empty()):
+      key = "use " + g.kids[0..min(2, g.kids.len())].map(k => k.show()).join(" ")
+    if key == "":
+      out.rest.push!(g)
+    else:
+      return reader.fail("E122", g.pos, "in a session the inputs are `main`; this function needs another name") if key == "name main"
+      before.push!(g)
+      out.defs.push!(Def(key: key, nodes: before))
+      before = []
+  return reader.fail("G001", before[0].pos, "an attribute stands before the item that it changes") if not before.is_empty()
+  out
+fn with_defs(old: [Def], new: [Def]) -> [Def]:
+  var out = old
+  for d in new:
+    let at = reader.last(out, x => x.key == d.key)
+    if at < 0:
+      out.push!(d)
+    else:
+      out[at] = d
+  out
+
+# ------------------------------------------------------------- compiling
+
+struct Made:
+  code: Str
+  from: driver.Loader
+  out: gen.Output
+
+# A program from definitions and the statements of the last input
+fn compile(s: Session, defs: [Def], vars: [prog.Var], rest: [Node], first: Bool, shows: Bool, from: inout driver.Loader, sys: cap driver.System) -> gen.Output | Error:
+  var l = s.base
+  l.p.first = first
+  l.p.vars = vars
+  l.modules = s.modules
+  l.slot = s.slots
+  l.shows = shows
+  let file = driver.add_source(&l, "water i", s.header)
+  for i in 0..s.inputs.len():
+    driver.add_source(&l, "input {i + 1}", s.inputs[i])
+  from = l
+  var top = reader.read(s.header, file)?
+  if not rest.is_empty():
+    let ks = top.kids[0].kids
+    top.kids[0].kids[ks.len() - 1].kids = rest
+  for d in defs:
+    top.kids.append!(d.nodes)
+  l.top = [top]
+  let done = finish(&l, file)
+  for r in l.host.running.values():
+    sys.proc.stop(r.child)
+  from = l
+  done
+fn finish(l: inout driver.Loader, file: Int, sys: cap driver.System) -> gen.Output | Error:
+  driver.module(&l, "main", "", file, "", "")?
+  driver.typed(&l)?
+  driver.loaded(&l, gen.MAIN, false, driver.NO_INFO)
+
+# Starts the process for the code. The compiler ran `sh` to get here, so that numbers 3 and 4 are the real input and output.
+fn begin(flags: [Str], limit: Int, allowed: [Str]?, sys: cap driver.System) -> Session | IoError:
+  var l = driver.loader(flags, limit)
+  l.host.in_memory = true
+  l.p.session = true
+  l.held = allowed
+  let ready = driver.load_session(&l) else(e):
+    return IoError(msg: l.show(e))
+  let eval_file = driver.eval_name() ?? ""
+  let child = sys.proc.start([driver.helper(sys.env), "repl", eval_file]) else(e):
+    return IoError(msg: e.msg)
+  var s = Session(base: l, runner: driver.Running(child: child), eval_file: eval_file)
+  s.header = "fn main({ready}):\n  ()\n"
+  var from = l
+  let first = compile(s, [], [], [], true, true, &from) else(e):
+    return IoError(msg: from.show(e))
+  let said = send(&s, "L", first.ir, from)?
+  return IoError(msg: "the session cannot start") if said != "ok"
+  s
+# Runs code, and gives what the process says about its end.
+fn send(s: inout Session, kind: Str, code: Str, from: driver.Loader, sys: cap driver.System) -> Str | IoError:
+  # The code may need the program behind `eval`, which gets made only then.
+  let library = driver.shared_library(code, driver.link_flags(from)?)?
+  if code.contains("\n\tcall $rt_eval_run("):
+    let _ = driver.eval_program()?
+  let lines = if library == "" then "\n" else library + "\n\n"
+  let said = driver.ask(&s.runner, kind + lines + code, FOREVER, FOREVER) else:
+    return IoError(msg: "the process of the session is gone")
+  said
+# An input may take as long as it wants.
+const FOREVER = 1 << 60
+
+# What to say after an input
+struct Said:
+  text: Str = ""
+  failed: Bool = false
+
+# Compiles and runs one input.
+fn run(s: inout Session, text: Str, sys: cap driver.System) -> Said | IoError:
+  return Said() if text.trim() == ""
+  s.inputs.push!(text)
+  # `water i` is in front of the inputs.
+  let file = s.base.sources.len() + s.inputs.len()
+  var from = s.base
+  driver.add_source(&from, "water i", s.header)
+  for i in 0..s.inputs.len():
+    driver.add_source(&from, "input {i + 1}", s.inputs[i])
+  let top = reader.read(text, file) else(e):
+    return Said(text: shown(from, e), failed: true)
+  return Said() if top.kids.is_empty()
+  var parts = split(top, false) else(e):
+    return Said(text: shown(from, e), failed: true)
+  # A definition in place of a variable
+  var vars = s.vars.filter(v => not parts.defs.any(d => d.key == "name " + v.name))
+  var notes = ""
+  while true:
+    let defs = with_defs(s.defs, parts.defs)
+    match compile(s, defs, vars, parts.rest, false, true, &from):
+      m: gen.Output:
+        let gone = m.lost.filter(x => vars.any(v => v.slot == x.slot))
+        return finish_input(&s, defs, vars, m, from, notes) if gone.is_empty()
+        for x in gone:
+          notes += gone_text(x)
+        vars = vars.filter(v => not gone.any(x => x.slot == v.slot))
+      e: Error:
+        # The type of a variable is not there any more.
+        if e.pos.file == 0 and e.pos.line == 0 and e.pos.col > 0 and e.pos.col <= vars.len():
+          let gone = vars[e.pos.col - 1]
+          notes += gone_text(gone)
+          vars = vars.filter(v => v.slot != gone.slot)
+          continue
+        let why = Said(text: notes + shown(from, e), failed: true)
+        return why if parts.rest.is_empty()
+        # The branches of an `if` may have nothing to show, and a macro may make definitions.
+        var other = from
+        let quiet = compile(s, defs, vars, parts.rest, false, false, &other)
+        return finish_input(&s, defs, vars, quiet, other, notes) if quiet is gen.Output
+        let whole = split(top, true) else:
+          return why
+        let made = compile(s, with_defs(s.defs, whole.defs), vars, [], false, true, &other)
+        return why if made is Error
+        parts = whole
+  Said()
+# An error, and how the session can get what is missing
+fn shown(from: driver.Loader, e: Error) -> Str:
+  var x = e
+  let at = e.msg.find("; for the capability, add `") ?? -1
+  if at >= 0:
+    let name = e.msg[(e.msg.find(": cap ") ?? 0) + 6..].split("`")[0]
+    x.msg = e.msg[0..at] + "; `water i --allow {name}` gives this capability to the session"
+  else if e.code == "E134":
+    x.msg += "; `:caps` shows what the session may use, and `water i --allow` can give it more"
+  from.show(x)
+fn gone_text(v: prog.Var) -> Str:
+  "`{v.name}` is gone, because `{v.shown}` is another type now\n"
+fn finish_input(s: inout Session, defs: [Def], vars: [prog.Var], m: gen.Output, from: driver.Loader, before: Str, sys: cap driver.System) -> Said | IoError:
+  let said = send(&s, "R", m.ir, from)?
+  if said != "ok":
+    let n = said[(said.find(" ") ?? 0) + 1..].parse_int() ?? 0
+    # A panic and an error have said what they are.
+    let how = if said == "signal 2" then "stopped" else if said == "signal 11" or said == "signal 10" then "the input crashed, perhaps because it recursed too deeply" else if said.starts_with("signal") then "signal {n} ended the input" else if n != 1 and n != 101 then "the input ended with code {n}" else ""
+    return Said(text: how, failed: true)
+  s.defs = defs
+  s.vars = vars
+  s.modules = m.modules
+  var notes = before
+  for v in m.keeps:
+    s.vars = s.vars.filter(x => x.name != v.name)
+    s.vars.push!(v)
+    s.slots = max(s.slots, v.slot + 1)
+  for v in m.lost:
+    notes += "`{v.name}` ends with this input, because a `{v.shown}` cannot stay\n"
+  Said(text: notes.trim())
+
+# ------------------------------------------------------------- the terminal
+
+const HELP = "Definitions, imports and variables stay. The value of the last line is shown with its type.\nA block ends with an empty line. Ctrl+C stops what runs, or drops what stands there. Ctrl+D ends the session.\n\n  :caps   what this session may use; `water i --help` says how to allow more\n  :vars   the variables\n  :help   this text\n  :quit   the end"
+
+# Lines from the terminal, with a history, or from a file or a pipe
+struct Lines:
+  terminal: Bool
+  normal: Str = ""  # the settings of the terminal
+  typed: Str = ""  # what has come and is not used yet
+  ended: Bool = false
+  history: [Str] = []
+  ahead: Str? = None
+
+const LINE = 0
+const STOPPED = 1  # with Ctrl+C
+const OVER = 2
+
+struct Got:
+  end: Int
+  text: Str = ""
+
+fn next(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
+  if not l.terminal:
+    let had = l.ahead
+    l.ahead = None
+    return Got(end: LINE, text: had) if had is Str
+    let line = io.read_line() else:
+      return Got(end: OVER)
+    return Got(end: LINE, text: line)
+  let _ = proc.run(["stty", "-icanon", "-echo", "-isig", "min", "1", "time", "0"])
+  let got = edit(&l, prompt)
+  let _ = proc.run(["stty", l.normal])
+  got
+
+# The number of bytes that `typed` needs for the next key, or 0 if they are not all there
+fn key_len(s: Str) -> Int:
+  return 0 if s == ""
+  let c = Int(s[0])
+  if c == 27:
+    return 0 if s.len() < 2
+    return 2 if Int(s[1]) != 91 and Int(s[1]) != 79
+    for i in 2..s.len():
+      return i + 1 if Int(s[i]) >= 64 and Int(s[i]) <= 126
+    return 0
+  let n = if c < 0xc0 then 1 else if c < 0xe0 then 2 else if c < 0xf0 then 3 else 4
+  if s.len() < n then 0 else n
+# The next place in the text before or after `at`
+fn left_of(s: Str, at: Int) -> Int:
+  var i = max(at - 1, 0)
+  while i > 0 and Int(s[i]) & 0xc0 == 0x80:
+    i -= 1
+  i
+fn right_of(s: Str, at: Int) -> Int:
+  var i = min(at + 1, s.len())
+  while i < s.len() and Int(s[i]) & 0xc0 == 0x80:
+    i += 1
+  i
+fn columns(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    n += Int(Int(s[i]) & 0xc0 != 0x80)
+  n
+fn edit(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
+  let size = proc.capture(["sh", "-c", "stty size <&3"], "")
+  var width = 80
+  if size is Output:
+    width = max((size.out.trim().split(" ").get(1) ?? "80").parse_int() ?? 80, 20)
+  var s = ""
+  var at = 0
+  var past = l.history.len()
+  var kept = ""  # the new line, while an old one is there
+  while true:
+    # Only what fits into the line, around the cursor
+    let room = width - prompt.len() - 1
+    var from = 0
+    while columns(s[from..at]) > room:
+      from = right_of(s, from)
+    var to = s.len()
+    while columns(s[from..to]) > room:
+      to = left_of(s, to)
+    let places = prompt.len() + columns(s[from..at])
+    if key_len(l.typed) == 0 or Int(l.typed[0]) == 13 or Int(l.typed[0]) == 10:
+      let _ = io.write("\r{prompt}{s[from..to]}\x1b[K\r\x1b[{places}C")
+    while key_len(l.typed) == 0:
+      let more = io.read(4096) ?? ""
+      if more == "":
+        return Got(end: OVER)
+      l.typed += more
+    let n = key_len(l.typed)
+    let key = l.typed[0..n]
+    l.typed = l.typed[n..]
+    let code = if n == 1 then Int(key[0]) else 0
+    if code == 13 or code == 10:
+      let _ = io.write("\n")
+      if s.trim() != "" and (l.history.is_empty() or l.history[l.history.len() - 1] != s):
+        l.history.push!(s)
+      return Got(end: LINE, text: s)
+    else if code == 3:
+      let _ = io.write("^C\n")
+      return Got(end: STOPPED)
+    else if code == 4 and s == "":
+      let _ = io.write("\n")
+      return Got(end: OVER)
+    else if code == 127 or code == 8:
+      let k = left_of(s, at)
+      s = s[0..k] + s[at..]
+      at = k
+    else if code == 4 or key == "\x1b[3~":
+      s = s[0..at] + s[right_of(s, at)..]
+    else if code == 1 or key == "\x1b[H" or key == "\x1bOH" or key == "\x1b[1~":
+      at = 0
+    else if code == 5 or key == "\x1b[F" or key == "\x1bOF" or key == "\x1b[4~":
+      at = s.len()
+    else if code == 2 or key == "\x1b[D" or key == "\x1bOD":
+      at = left_of(s, at)
+    else if code == 6 or key == "\x1b[C" or key == "\x1bOC":
+      at = right_of(s, at)
+    else if code == 11:
+      s = s[0..at]
+    else if code == 21:
+      s = s[at..]
+      at = 0
+    else if code == 23:
+      var k = at
+      while k > 0 and Int(s[k - 1]) == 32:
+        k -= 1
+      while k > 0 and Int(s[k - 1]) != 32:
+        k -= 1
+      s = s[0..k] + s[at..]
+      at = k
+    else if code == 12:
+      let _ = io.write("\x1b[H\x1b[2J")
+    else if code == 16 or key == "\x1b[A" or key == "\x1bOA":
+      if past > 0:
+        if past == l.history.len():
+          kept = s
+        past -= 1
+        s = l.history[past]
+        at = s.len()
+    else if code == 14 or key == "\x1b[B" or key == "\x1bOB":
+      if past < l.history.len():
+        past += 1
+        s = if past == l.history.len() then kept else l.history[past]
+        at = s.len()
+    else if code == 9:
+      s = s[0..at] + "  " + s[at..]
+      at += 2
+    else if n > 1 and Int(key[0]) != 27 or code >= 32:
+      s = s[0..at] + key + s[at..]
+      at += n
+  Got(end: OVER)
+
+# One input, which can have several lines
+fn input(l: inout Lines, io: cap Stdio, proc: cap Proc) -> Got:
+  var text = ""
+  while true:
+    let got = next(&l, if text == "" then "> " else ". ")
+    if got.end == STOPPED:
+      return got
+    if got.end == OVER:
+      return if text == "" then got else Got(end: LINE, text: text)
+    # In a file, no empty line has to end a block.
+    if not l.terminal and text != "" and got.text != "" and not got.text.starts_with(" ") and ends_before(text, got.text):
+      l.ahead = got.text
+      return Got(end: LINE, text: text)
+    text += got.text + "\n"
+    return Got(end: LINE, text: text) if not goes_on(text)
+  Got(end: OVER)
+fn ends_before(text: Str, line: Str) -> Bool:
+  let ls = text.trim().lines()
+  return false if reader.read(text, 0) is Error or ls[ls.len() - 1].starts_with("@")
+  return false if ls.any(x => x.starts_with("with "))
+  for w in ["else", ")", "]", "}}"]:
+    return false if line.starts_with(w)
+  true
+
+# The whole session. What it says itself goes to the error output, so the output has only values and what the code prints. Gives the exit code: 1 if an input from a file failed.
+fn session(flags: [Str], limit: Int, allowed: [Str]?, version: Str, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  var s = begin(flags, limit, allowed)?
+  var l = Lines(terminal: io.stream(0).is_terminal and io.stream(1).is_terminal)
+  if l.terminal:
+    l.normal = sys.proc.output(["sh", "-c", "stty -g <&3"]).value_or("sane").trim()
+    io.eprint("water {version}, :help for help")
+  var code = 0
+  while true:
+    let got = input(&l)
+    if got.end == OVER:
+      break
+    if got.end == STOPPED:
+      continue
+    match got.text.trim():
+      ":quit" | ":q":
+        break
+      ":help":
+        io.eprint(HELP)
+      ":caps":
+        let all = s.header[8..s.header.find("):\n") ?? 8]
+        io.eprint(if s.base.p.open then "everything, without limits" else all.split(": cap ").join("  ").replace(", ", "\n"))
+      ":vars":
+        for v in s.vars:
+          io.eprint("{if v.changes then "var" else "let"} {v.name}: {v.shown}")
+      t: _ if t.starts_with(":"):
+        io.eprint("there is no `{t}`; :help lists what there is")
+      _:
+        let said = run(&s, got.text)?
+        if said.failed:
+          code = 1
+        if said.text != "":
+          io.eprint(said.text)
+  let _ = sys.proc.stop(s.runner.child)
+  if l.terminal then 0 else code

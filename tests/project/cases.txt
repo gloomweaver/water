@@ -1803,3 +1803,155 @@ Look at these places yourself:
   src/main.water:8: `[say(0)]` runs before `helper.show(1)` now, and ran after it
 
 2 files would change; `--write` changes them
+=== without handrails, functions use capabilities that nobody passes
+fn load() -> Str:
+  fs.read("data.txt") ?? "nothing"
+
+fn main():
+  io.print(load().trim())
+
+test "load":
+  assert load().trim() == "some data"
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- run --no-handrails
+some data
+=== the same with `water i`
+fn load() -> Str:
+  fs.read("data.txt") ?? "nothing"
+
+fn main():
+  io.print(load().trim())
+
+test "load":
+  assert load().trim() == "some data"
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- i --no-handrails src/main.water
+some data
+=== tests without handrails
+fn load() -> Str:
+  fs.read("data.txt") ?? "nothing"
+
+fn main():
+  io.print(load().trim())
+
+test "load":
+  assert load().trim() == "some data"
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- test --no-handrails src/main.water
+ok    load
+1 passed, 0 failed
+=== with handrails, the same is an error
+fn load() -> Str:
+  fs.read("data.txt") ?? "nothing"
+
+fn main():
+  io.print(load().trim())
+
+test "load":
+  assert load().trim() == "some data"
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- check
+src/main.water:2:3: error[E101]: no variable or function named `fs`; for the capability, add `fs: cap Fs` to the parameters
+=== without handrails, a limit that somebody wrote still holds
+fn load(fs: cap Fs.limit(read: "other/**")) -> Str | FsError:
+  fs.read("data" + ".txt")
+
+fn main():
+  io.print(str(load() is FsError.Denied))
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- run --no-handrails
+true
+=== without handrails, a library still says what it needs
+import greet
+
+fn main():
+  greet.greet()
+--- file libs/greet/project.water
+project:
+  name: "greet"
+  version: "1.0.0"
+  main: "greet.water"
+--- file libs/greet/greet.water
+fn greet():
+  io.print("from the library")
+--- file project.water
+project:
+  main: "src/main.water"
+libs:
+  greet:
+    version: "1"
+    caps: [Stdio]
+--- run --no-handrails
+libs/greet/greet.water:2:3: error[E101]: no variable or function named `io`; for the capability, add `io: cap Stdio` to the parameters
+=== a library that says it gets it
+import greet
+
+fn main():
+  greet.greet()
+--- file libs/greet/project.water
+project:
+  name: "greet"
+  version: "1.0.0"
+  main: "greet.water"
+--- file libs/greet/greet.water
+fn greet(io: cap Stdio):
+  io.print("from the library")
+--- file project.water
+project:
+  main: "src/main.water"
+libs:
+  greet:
+    version: "1"
+    caps: [Stdio]
+--- run --no-handrails
+from the library
+=== `water i` gives only what is harmless
+fn main(io: cap Stdio, fs: cap Fs.limit(read: "data.txt")):
+  io.print(fs.read("data.txt").value_or("nothing").trim())
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- i src/main.water
+src/main.water:1:24: error[E135]: `main` asks for `cap Fs.limit(read: "data.txt")`; allow it with `--allow 'Fs.limit(read: "data.txt")'`, or everything with `--allow-all`
+=== `water i --allow` gives one capability
+fn main(io: cap Stdio, fs: cap Fs.limit(read: "data.txt")):
+  io.print(fs.read("data.txt").value_or("nothing").trim())
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- i --allow Fs src/main.water
+some data
+=== `water i --allow-all`
+fn main(io: cap Stdio, fs: cap Fs.limit(read: "data.txt")):
+  io.print(fs.read("data.txt").value_or("nothing").trim())
+--- file data.txt
+some data
+--- file project.water
+project:
+  main: "src/main.water"
+--- i --allow-all src/main.water
+some data

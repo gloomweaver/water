@@ -4000,7 +4000,7 @@ int rt_consts_serve(void (**fns)(void), int64_t n) {
 
 // Asks the system to hold the whole program, C code included, to what `main` takes. `rules` has entries that end in a zero byte, and an
 // empty one at the end. The first character says what is allowed: `R` reading all files, `W` changing all files, `N` all of the network,
-// `X` starting any program, `C` that there is C code, `B` that this is a part of a build, `r` and `w` the files of one rule, `x` one program, `c` and `l` connecting to
+// `X` starting any program, `F` making copies of itself, `C` that there is C code, `B` that this is a part of a build, `r` and `w` the files of one rule, `x` one program, `c` and `l` connecting to
 // a port and listening on it, where `*` is every port.
 static int lock_building;
 static void lock_failed(const char *what) {
@@ -4174,13 +4174,14 @@ static void lock_calls(const char *rules) {
   refuse((int[]){425, 426, 427, -2}, ENOSYS);  // io_uring
   refuse((int[]){SYS_bpf, SYS_perf_event_open, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot, SYS_unshare, SYS_setns, SYS_kexec_load, SYS_init_module, SYS_finit_module, SYS_delete_module, SYS_add_key, SYS_request_key, SYS_keyctl, SYS_open_by_handle_at, SYS_swapon, SYS_swapoff, SYS_reboot, SYS_userfaultfd, 428, 429, 430, 431, 432, 433, 438, 442, -2}, EPERM);
   if (!run) {
+    int copies = allows(rules, 'F');
     refuse((int[]){SYS_execve, SYS_execveat,
 #ifdef SYS_fork
-      SYS_fork, SYS_vfork,
+      SYS_vfork, copies ? SYS_vfork : SYS_fork,
 #endif
       SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, 424, -2}, EACCES);
     refuse((int[]){435, -2}, ENOSYS);  // clone3, whose flags a filter cannot see. The C library then uses clone.
-    refuse((int[]){SYS_clone, -2}, ONLY_THREADS);
+    if (!copies) refuse((int[]){SYS_clone, -2}, ONLY_THREADS);
     refuse((int[]){SYS_kill, SYS_tgkill, SYS_rt_sigqueueinfo, SYS_rt_tgsigqueueinfo, -2}, ONLY_SELF);
   }
   if (!net) refuse((int[]){SYS_socket, -2}, some_net ? ONLY_INTERNET : EACCES);
@@ -4267,7 +4268,7 @@ void rt_lock(const char *rules) {
   // Where whoever starts the program says that the certificates are
   if (!all_r && (net || some_net) && getenv("SSL_CERT_FILE")) sb_add(SB_READ, getenv("SSL_CERT_FILE"), "\"))");
   if (!net) sb_add("(deny network*)", 0, some_net ? "(allow network-outbound (literal \"/private/var/run/mDNSResponder\") (remote udp \"*:53\") (remote tcp \"*:53\"))" : "");
-  if (!run) sb_add("(deny process-exec*)(deny process-fork)(deny signal)(allow signal (target self))", 0, "");
+  if (!run) sb_add(allows(rules, 'F') ? "(deny process-exec*)(deny signal)(allow signal (target self))" : "(deny process-exec*)(deny process-fork)(deny signal)(allow signal (target self))", 0, "");
   for (const char *r = rules; *r; r += strlen(r) + 1) {
     if (*r == 'r' || *r == 'w') { char *p = *r == 'r' ? lock_read(rules, r + 1) : lock_folder(r + 1); sb_add(*r == 'r' ? SB_READ : SB_WRITE, p, "\"))"); free(p); }
     if (*r == 'x' && strchr(r, '/')) sb_add(SB_READ, r + 1, "\"))");

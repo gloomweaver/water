@@ -207,6 +207,36 @@ The compiler holds Water code to its capabilities. The operating system holds th
 * **If the system cannot do it, the program does not start** and says so. `water build --no-lockdown` makes a program without one. Linux needs Landlock, which came with 5.13.
 * **Cost:** about 0.1 ms when a program starts (measured on Linux), and nothing if there is nothing to hold.
 
+## `water i`: only what you allow
+
+A file or a session in `water i` gets `Stdio`, `Clock`, `Rand`, `Sync` and the arguments without a word. These cannot read or change anything outside of the program. The rest needs an option:
+
+* **`--allow`** gives one more capability, with limits if you want: `water i --allow 'Fs.limit(read: "data/**")' --allow Net main.water`. If `main` asks for more, nothing runs, and the
+  error has the option to add. The lockdown has the same rules.
+* **`--allow-all`** gives everything that `main` asks for, as `water run` does.
+* The `caps` in `project.water` hold a file as always. They do not count for a session, which is no program of the project.
+* A session with C code can read the folder where the compiler keeps its files, because the libraries for that code are there.
+
+## `--no-handrails`: without declaring anything
+
+For small scripts and for trying things. With this option of `build`, `run`, `check`, `test`, `ir`, `lint` and `i`, every function can use `io`, `fs`, `net`, `env`, `proc`, `clock`, `rand`, `sync` and `ffi`
+(`Ffi.Unsafe`) without a parameter:
+
+```water
+fn load() -> Str:
+  fs.read("notes.txt") ?? ""
+
+fn main():
+  io.print(load())
+```
+
+* **There is no lockdown**, as with `--no-lockdown`.
+* **What the code declares still counts.** A parameter `fs: cap Fs.limit(read: "data/**")` takes the place of `fs`, and its limit holds.
+* **A declaration or import with one of these names hides the capability** in its file, so after `import std.path as io` a function has to take the terminal as a parameter.
+* **Libraries** in `libs/` and the standard library still declare what they use, and `project.water` still says what a library and the program may have.
+* **Without the option the same code is an error.** Nothing in a file or in `project.water` can turn it on.
+* `with fs = ...` replaces only the parameters of functions that take `fs`, not what others use without one.
+
 ## `eval`: code from outside
 
 ```water

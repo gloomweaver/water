@@ -1,0 +1,172 @@
+=== the last value is shown with its type
+1 + 2
+"a" + "b"
+()
+None
+[1, 2].map(x => x * 2)
+--- 
+3  # Int
+"ab"  # Str
+None  # None
+[2, 4]  # [Int]
+=== variables stay, and change
+let a = 1
+var xs = [a]
+xs.push!(2)
+xs
+a = 3
+let a = "other"
+a
+--- 
+[1, 2]  # [Int]
+input 5:1:1: error[E104]: `a` cannot change; declare it with `var`, or take it as `inout`
+  a = 3
+  ^
+"other"  # Str
+=== a new definition takes the place of the old one
+fn f(n: Int) -> Int:
+  n * 2
+fn g(n: Int) -> Int:
+  f(n) + 1
+g(1)
+fn f(n: Int) -> Int:
+  n * 10
+g(1)
+--- 
+3  # Int
+11  # Int
+=== a value of a type that has changed is gone, and no other
+struct P:
+  a: Int
+struct Q<T>:
+  v: T
+let p = P(a: 1)
+let q = Q(v: 2)
+let m = Mutex.new(3)
+let r: Int | FsError = 4
+struct P:
+  a: Str
+q
+r
+p
+--- 
+`p` is gone, because `P` is another type now
+Q<Int>(v: 2)  # Q<Int>
+4  # Int | FsError
+input 10:1:1: error[E101]: no variable or function named `p`
+  p
+  ^
+=== blocks, attributes and branches
+import std.json
+@json
+struct S:
+  a: Int
+S(a: 1).to_json()
+if true:
+  io.print("yes")
+else:
+  io.print("no")
+for i in 0..2:
+  io.print("{i}")
+--- 
+"{\"a\":1}"  # Str
+yes
+0
+1
+=== a mistake ends nothing, and changes nothing
+var n = 1
+n = 2 / (n - 1)
+n
+nope
+"x".parse_int()?
+fn deep(n: Int) -> Int:
+  deep(n + 1) + 1
+deep(0)
+n
+--- 
+input 2:1:7: panic: division by zero
+1  # Int
+input 4:1:1: error[E101]: no variable or function named `nope`
+  nope
+  ^
+error: ParseError(msg: "not an integer: `x`")
+the input crashed, perhaps because it recursed too deeply
+1  # Int
+=== tasks end with the input
+with s = Scope.default()
+s.spawn(() => io.print("task"))
+io.print("first")
+
+2
+--- 
+first
+task
+2  # Int
+=== a capability that nobody gave
+fs.read("a")
+env.args()
+env.get("HOME")
+:caps
+--- 
+input 1:1:1: error[E101]: no variable or function named `fs`; `water i --allow Fs` gives this capability to the session
+  fs.read("a")
+  ^
+[]  # [Str]
+input 3:1:1: error[E134]: the limit of this capability has no `read`, which `get` needs; `:caps` shows what the session may use, and `water i --allow` can give it more
+  env.get("HOME")
+  ^
+io  Stdio
+clock  Clock
+rand  Rand
+sync  Sync
+env  Env.limit(args: true)
+=== a limit $ --allow|Fs.limit(read: "tests/session/*")
+fs.read("tests/session/cases.txt") is FsError
+fs.read("tests/" + "all.water")
+--- 
+false  # Bool
+FsError.Denied(msg: "tests/all.water: the limit of this capability does not allow it", path: "tests/all.water")  # Str | FsError
+=== C code under the lockdown $ --allow|Ffi.Unsafe|--allow|Fs.limit(read: "tests/session/*")
+#import "tests/run/util/calls.h" as c
+c.try_write("tests/session/cases.txt", ffi)
+c.try_start(ffi)
+fs.read("tests/session/cases.txt") is FsError
+--- 
+0  # Int
+0  # Int
+false  # Bool
+=== eval keeps working $ --allow|Eval
+eval<Int>("1 + 2", env: {}, caps: [])
+eval<Str>("s + s", env: {s: "ab"}, caps: [])
+--- 
+3  # Int | EvalError
+"abab"  # Str | EvalError
+=== without handrails $ --no-handrails
+fn read() -> Bool:
+  fs.read("tests/session/cases.txt") is FsError
+read()
+fn narrow(fs: cap Fs.limit(read: "docs/**")) -> Str | FsError:
+  fs.read("tests/" + "all.water")
+narrow()
+--- 
+false  # Bool
+FsError.Denied(msg: "tests/all.water: the limit of this capability does not allow it", path: "tests/all.water")  # Str | FsError
+=== what a session does not have
+fn main():
+  1
+return 1
+test "x":
+  ()
+:nope
+:vars
+--- 
+input 1:1:1: error[E122]: in a session the inputs are `main`; this function needs another name
+  fn main():
+  ^
+input 2:1:1: error[E112]: an input cannot return
+  return 1
+  ^
+input 3:1:1: error[E100]: tests belong into a file; `water test file.water` runs them
+  test "x":
+  ^
+there is no `:nope`; :help lists what there is

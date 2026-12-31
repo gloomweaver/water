@@ -5,6 +5,7 @@ import manifest
 import lsp
 import migrate
 import profile
+import repl
 import tidy
 import fmt
 import gen
@@ -14,7 +15,7 @@ import reader
 # The only place with the version. CHANGELOG.md says what it means.
 const VERSION = "0.5.0"
 
-const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  migrate VERSION [--write]   show what changes in code of an older Water, such as 0.4, or change it\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  profile file.samples        say where a program from `build --profile` spent its time\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name, or with build, check and ir also after it:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --profile, with build or run, notes where the time goes, by function and line. It needs clang, and on Linux llvm-symbolizer.\n  --no-sandbox runs macros, constants and the C compiler for `c_libs` without the sandbox of the operating system.\n  --no-proofs leaves out what `@proof` of `std.proof` checks.\n  --macro-timeout=SECONDS changes how long one macro call or one constant may run (10)."
+const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  i [file.water] [args...]    without a file, a session: type code and see what it gives; with one, run it without making a program\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  migrate VERSION [--write]   show what changes in code of an older Water, such as 0.4, or change it\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  profile file.samples        say where a program from `build --profile` spent its time\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name, or with build, check and ir also after it:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --no-handrails lets every function use `io`, `fs`, `net`, `env`, `proc`, `clock`, `rand`, `sync` and `ffi` without taking them, and has no lockdown.\n  --allow NAME, with i, gives the code one more capability, such as `--allow Net` or `--allow 'Fs.limit(read: \"data/**\")'`. --allow-all gives all of them.\n  --profile, with build or run, notes where the time goes, by function and line. It needs clang, and on Linux llvm-symbolizer.\n  --no-sandbox runs macros, constants and the C compiler for `c_libs` without the sandbox of the operating system.\n  --no-proofs leaves out what `@proof` of `std.proof` checks.\n  --macro-timeout=SECONDS changes how long one macro call or one constant may run (10)."
 
 # The programs that it starts for `water run` may need the network. They are held to what this one has.
 fn main(io: cap Stdio, sys: cap driver.System, net: cap Net) -> Int:
@@ -82,7 +83,7 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     "test" -> gen.TESTS
     "check" | "lint" -> gen.CHECK
     "build" if tests -> gen.TESTS
-    "build" | "run" | "ir" -> gen.MAIN
+    "build" | "run" | "ir" | "i" -> gen.MAIN
     _:
       return bad(USAGE)
   # Options for the C compiler go before the file name, so that `run` can pass on everything after it.
@@ -96,6 +97,8 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     return bad("--debug needs clang") if not driver.installed("clang")
     backend = driver.LLVM
   var bin = ""
+  var allowed = []  # for `water i`
+  var all_caps = false
   var i = 1
   while i < a.len():
     if a[i] == "--bin" and command != "lint":
@@ -107,14 +110,20 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
       limit = a[i][16..a[i].len()].parse_int().value_or(0)
       if limit < 1 or limit > 0xffffffff:
         return bad("--macro-timeout needs a whole number of seconds, such as --macro-timeout=30")
+    else if a[i] == "--allow" and command == "i":
+      i += 1
+      return bad("--allow needs capabilities, such as `--allow Net` or `--allow 'Fs.limit(read: \"data/**\")'`") if i == a.len()
+      allowed.push!(a[i])
+    else if a[i] == "--allow-all" and command == "i":
+      all_caps = true
     else if a[i] == "--profile" and command == "run":
       profiled = true
-    else if a[i].starts_with("--backend="):
+    else if a[i].starts_with("--backend=") and command != "i":
       backend = driver.backend(a[i][10..a[i].len()])
       if backend < 0:
         return bad("--backend must be `qbe`, `cranelift` or `llvm`")
       return bad("--debug works only with the LLVM backend") if debug and backend != driver.LLVM
-    else if driver.is_c_flag(a[i]) or a[i] == "--no-lockdown" or a[i] == "--no-sandbox" or a[i] == "--no-proofs" or a[i] == "--internal" or a[i] == "--live" and (command == "test" or tests):
+    else if driver.is_c_flag(a[i]) or a[i] == "--no-lockdown" or a[i] == "--no-handrails" or a[i] == "--no-sandbox" or a[i] == "--no-proofs" or a[i] == "--internal" or a[i] == "--live" and (command == "test" or tests):
       flags.push!(a[i])
     else:
       break
@@ -122,6 +131,18 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   if command == "test" and i == a.len():
     let all = if bin == "" then driver.tests_in()? else driver.tests_of(driver.main_file(bin)?.file, flags, limit * 1000000000)?
     return test_all(all, flags, limit * 1000000000, backend)
+  return bad("--allow-all already gives what --allow names") if all_caps and not allowed.is_empty()
+  return bad("--no-handrails already gives what --allow names") if flags.contains("--no-handrails") and not allowed.is_empty()
+  all_caps = all_caps or flags.contains("--no-handrails")
+  if command == "i" and i == a.len() and bin == "":
+    if sys.env.get("WATER_SESSION").value_or("") == "":
+      # The process that runs the inputs needs the real input and output, but its usual ones are for talking to it. So they get numbers of their own.
+      var words = ["env", "WATER_SESSION=1", "sh", "-c", "exec \"$0\" \"$@\" 3<&0 4>&1", sys.env.program() ?? "water"]
+      words.append!(all)
+      let code = sys.proc.run(words) else(e):
+        return bad(e.msg)
+      return code
+    return repl.session(flags, limit * 1000000000, if all_caps then None else allowed, VERSION)
   var file = a.get(i) ?? ""
   var rest = a[min(i + 1, a.len())..]
   var made = file[0..file.len() - path.name(file).len()] + path.stem(file)
@@ -141,6 +162,9 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     let q = driver.Question(sym: "$" + given[1], file: given[2], at: at, kind: given[5], build: given[6], text: given[7])
     io.print(driver.answer_in(file, q, entry, flags, limit * 1000000000).write())
     return 0
+  if command == "i":
+    let program = driver.compile_in_memory(file, flags, limit * 1000000000, if all_caps then None else allowed)?
+    return driver.run_in_memory(program.code, program.from, file, rest)
   if profiled:
     return bad("--profile needs clang") if not driver.installed("clang")
     # Better now than after the program has run

@@ -100,6 +100,8 @@ struct Open:
   module: Int
   name: Str
 
+fn path_to(name: Str, args: [ast.Ty], mark: Int) -> ast.Ty:
+  ast.Ty(kind: ast.Path(pos: Pos(), name: name, args: args, mark: mark))
 fn round_up(n: Int, to: Int) -> Int:
   (n + to - 1) / to * to
 
@@ -495,6 +497,52 @@ struct Types:
         made.set!(name, out)
         name
       _ -> NoSource(why: "`" + name + "` holds something that only works in this program")
+  # The type for the next inputs of a session, or None if a variable of it cannot stay. The numbers here end with this program, so a declared
+  # type has its name, and a mark that stands for its module: -1000 - its place in `homes`.
+  fn lasting(self, p: Prog, t: Int, homes: inout [Str]) -> ast.Ty?:
+    let i = self.all[t]
+    var parts: [ast.Ty] = []
+    for x in i.parts:
+      let y = self.lasting(p, x, &homes) else:
+        return None
+      parts.push!(y)
+    let n = ast.Ty(kind: ast.Number(text: str(i.n)))
+    match i.kind:
+      SCALAR | INTEGER -> if t == ARENA or t == AST or t == NEVER then None else ast.Ty(kind: t)
+      LIST -> ast.Ty(kind: ast.Slice(of: parts))
+      SOA -> path_to("SoA", parts, prog.SYSTEM)
+      CHAN -> path_to("Chan", parts, prog.SYSTEM)
+      ARRAY -> path_to("Array", [parts[0], n], prog.SYSTEM)
+      SIMD -> path_to(if i.flag then "Mask" else "Simd", [parts[0], ast.Ty(kind: ast.Number(text: str(16 / self.size(i.parts[0]))))], prog.SYSTEM)
+      UNION -> ast.Ty(kind: ast.Union(members: parts))
+      FN:
+        var ps: [ast.ParamType] = []
+        for k in 0..parts.len() - 1:
+          ps.push!(ast.ParamType(mode: i.modes[k], ty: parts[k]))
+        ast.Ty(kind: ast.FnType(params: ps, ret: [parts[parts.len() - 1]]))
+      STRUCT:
+        return ast.Ty(kind: t) if t == NONE
+        let name = i.id[(i.id.find("::") ?? 0) + 2..]
+        # A name that only one expansion of a macro knows
+        return None if name.contains("'")
+        let home = p.mods[i.module].name
+        var at = reader.last(homes, x => x == home)
+        if at < 0:
+          at = homes.len()
+          homes.push!(home)
+        path_to(name, parts, -1000 - at)
+      _ -> None
+  # Everything about a type that code for its values counts on
+  fn layout(self, t: Int, seen: inout [Int]) -> Str:
+    let i = self.all[t]
+    return i.key if seen.contains(t) or i.kind == SCALAR or i.kind == INTEGER
+    seen.push!(t)
+    var out = i.key + "{{"
+    for x in i.parts:
+      out += self.layout(x, &seen) + ","
+    for f in i.fields:
+      out += "{f.name} {f.off} " + self.layout(f.ty, &seen) + ","
+    out + "}} {i.size}"
   # Whether the bytes of a value are all of it, so that another process can have a copy
   fn can_send(self, t: Int) -> Bool:
     var seen = []
