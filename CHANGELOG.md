@@ -129,6 +129,10 @@ fixes things.
 
 **Fixed:**
 
+* `assert -x < 0` and `assert [1, 2] == xs` were the error "no variable or function named `assert`".
+* A condition with 200 parts such as `a == 1 and b == 2 and ...` took seconds to compile, because each part looked at all others again.
+* `build`, `check` and `ir` take options after the file, too: `water build main.water --release`. They showed the usage.
+* `"x".repeat(n)` copies memory in large pieces. It added one text after the other.
 * A variable that only the condition of a `while` used was empty from the second round on, if the condition stored it in a struct or a list, as in
   `while more(Note(text: x)):`.
 * A variable was empty in the branches of an `if` or `match` whose condition, value or guard has an `if` of its own that stores the variable, as in

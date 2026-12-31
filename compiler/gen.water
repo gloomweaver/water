@@ -2041,14 +2041,23 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
 # What `cond` says about variables when it is `yes`: from here on, they have the types that `is` found. `us` is what the code that
 # follows uses. A variable that changes there or in the condition keeps its type.
 fn narrow(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Error:
+  return if not says_type(cond, yes)
+  var all = us
+  all.append!(walk.of(cond))
+  narrow_by(&g, p, cond, yes, all)
+# Whether there is an `is` that counts. Without this, a long chain of `and` would list what it uses again for each part of it.
+fn says_type(cond: Expr, yes: Bool) -> Bool:
   match cond.kind:
-    u: ast.Un if u.op == "not" -> narrow(&g, p, u.of[0], not yes, us)
+    u: ast.Un if u.op == "not" -> says_type(u.of[0], not yes)
+    b: ast.Bin if b.op == (if yes then "and" else "or") -> says_type(b.sides[1], yes) or says_type(b.sides[0], yes)
+    ast.TypeTest -> true
+    _ -> false
+fn narrow_by(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Error:
+  match cond.kind:
+    u: ast.Un if u.op == "not" -> narrow_by(&g, p, u.of[0], not yes, us)
     b: ast.Bin if b.op == (if yes then "and" else "or"):
-      # Neither side may change the variable.
-      var all = us
-      all.append!(walk.of(cond))
-      narrow(&g, p, b.sides[0], yes, all)?
-      narrow(&g, p, b.sides[1], yes, all)
+      narrow_by(&g, p, b.sides[0], yes, us)?
+      narrow_by(&g, p, b.sides[1], yes, us)
     t: ast.TypeTest:
       let n = t.of[0].kind
       if n is Name:

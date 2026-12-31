@@ -4223,7 +4223,7 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
       if (!r->failed) printf("ok    %s\n", t[shown].name);
       else {
         bad++;
-        if (t[shown].kind == 1 && r->failed == 1) printf("FAIL  %s  (after %d inputs, shrunk to:)\n", t[shown].name, r->runs); else printf("FAIL  %s\n", t[shown].name);
+        if (t[shown].kind == 1 && r->failed == 1) printf("FAIL  %s  (after %d input%s, shrunk to:)\n", t[shown].name, r->runs, r->runs == 1 ? "" : "s"); else printf("FAIL  %s\n", t[shown].name);
         copy_out(out, r->mid, r->to); printf("      %s\n", r->why);
       }
       shown++; continue;

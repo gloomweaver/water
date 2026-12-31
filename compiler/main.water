@@ -12,7 +12,7 @@ import reader
 # The only place with the version. CHANGELOG.md says what it means.
 const VERSION = "0.4.0"
 
-const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  profile file.samples        say where a program from `build --profile` spent its time\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --profile, with build or run, notes where the time goes, by function and line. It needs clang, and on Linux llvm-symbolizer.\n  --no-sandbox runs macros, constants and the C compiler for `c_libs` without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one constant may run (10)."
+const USAGE = "usage: water <command> [options] [file.water]\n\n  init folder                 start a project; `.` is this folder\n  build file.water [-o out]   compile to a native program\n  run file.water [args...]    compile and run\n  check file.water            report errors without building\n  test file.water [name...]   run the file's tests, or only those with these names\n  ir file.water               print the IR, which docs/ir.md describes\n  fmt [--check] file.water... format files, or only name those that need it; `-` is standard input\n  lint file.water...          report all errors, and what is probably a mistake\n  fetch                       download the `c_libs` of project.water; no other command downloads anything\n  profile file.samples        say where a program from `build --profile` spent its time\n  config                      print what project.water and the environment allow\n  lsp [--no-macros]           answer an editor over standard input and output; with --no-macros it starts no other program\n  lldb                        print where the script is with which LLDB shows Water values\n  --version                   print the version\n\n  Without a file, `build`, `run`, `check` and `ir` take `main` of project.water in this folder or above, and `test` every file with tests.\n  --bin NAME before the program's own arguments takes another program of the project, from `bins`. `test` then runs the tests in the files that it uses.\n\n  --release, with build or check, rejects `dbg`.\n  --debug, with build, makes a program for a debugger such as lldb. It needs clang.\n  --test, with build, makes a program that runs the file's tests. It takes names as `test` does.\n  Before the file name, or with build, check and ir also after it:\n  --live, with test, also runs the tests that take capabilities.\n  -lNAME, -LDIR and -IDIR are for C libraries that the program uses.\n  --backend=cranelift, --backend=llvm or --backend=qbe chooses what makes the machine code. Cranelift is quickest at it, and\n  the programs of LLVM run fastest. `build --release` uses LLVM if clang is there, and everything else Cranelift. Without clang, it uses QBE if that is there, and else Cranelift.\n  --no-lockdown makes a program that the operating system does not hold to the capabilities of `main`.\n  --profile, with build or run, notes where the time goes, by function and line. It needs clang, and on Linux llvm-symbolizer.\n  --no-sandbox runs macros, constants and the C compiler for `c_libs` without the sandbox of the operating system.\n  --macro-timeout=SECONDS changes how long one macro call or one constant may run (10)."
 
 # The programs that it starts for `water run` may need the network. They are held to what this one has.
 fn main(io: cap Stdio, sys: cap driver.System, net: cap Net) -> Int:
@@ -72,6 +72,8 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     a = a.filter(x => x != "--debug" and x != "--test" and x != "--profile")
     return bad("--debug and --profile exclude each other") if debug and profiled
     return bad("--debug and --release exclude each other") if debug and release
+  if command == "build" or command == "check" or command == "ir":
+    a = options_first(a)
   let entry = match command:
     "test" -> gen.TESTS
     "check" | "lint" -> gen.CHECK
@@ -159,6 +161,26 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
       0
     _ if profiled -> profile_run(code, driver.link_flags(program.from)?, rest, path.stem(file) + ".pprof")?
     _ -> start(code, driver.link_flags(program.from)?, backend, rest)?
+# `build file.water --debug -o out` as `build --debug file.water -o out`. The words behind the file of `run` and `test` are not options.
+fn options_first(a: [Str]) -> [Str]:
+  var options = [a[0]]
+  var files = []
+  var out = []
+  var i = 1
+  while i < a.len():
+    let n = if a[i] == "-o" or a[i] == "--bin" then 2 else 1
+    let part = a[i..min(i + n, a.len())]
+    if a[i] == "-o":
+      out.append!(part)
+    else if a[i].starts_with("-") and a[i] != "-" and a[i] != "--":
+      options.append!(part)
+    else:
+      files.append!(part)
+    i += n
+  options.append!(files)
+  options.append!(out)
+  options
+
 # Runs a program, and says where its time went.
 fn profile_run(code: Str, flags: [Str], args: [Str], to: Str, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())

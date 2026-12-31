@@ -266,7 +266,7 @@ for user in users:
     names.push!(user.name)
 ```
 
-* `assert x == 1` is `assert(x == 1)`. The word is not reserved: this form needs a value or a name right after it, or brackets with an operator, `is`, `and` or `or` behind them. So `assert (a or b) and c` takes the whole condition, and `assert = 3` is an assignment. `[choice]`
+* `assert x == 1` is `assert(x == 1)`. The word is not reserved: this form needs a value, a name or a `-` right after it, or brackets with an operator, `is`, `and` or `or` behind them. So `assert (a or b) and c` takes the whole condition, and `assert = 3` is an assignment. `[choice]`
 * Such a use stores or compares an element, or gives the variable to something with a known type: a parameter, a field, a result, or another variable. It is the first one in the order of the text, whether or not it runs, and all others must agree with it.
 * In front of that use, only `len`, `is_empty`, `clear` and conversion to text are allowed. Anything that needs the elements is an error there, and so is a block that ends without such a use (`E113`).
 * `None`, function literals and generic structs other than `Map` still need a type if their value does not say it: `var best: Int? = None`. The parameters and the result of a function and the fields of a struct always have written types.
