@@ -589,17 +589,27 @@ struct Mock:
   fn hear(self, call: Str):
     self.heard.use(h => h.calls.push!(call))
     let _ = self.news.try_send(true)
-  # Whether this line can answer once more. That counts as used.
-  fn use(self, line: Int) -> Bool:
+  # Whether this line can answer once more. Then the call is written down and the line counts as used, in one step, so a `reset` comes before or after both.
+  fn use(self, line: Int, call: Str) -> Bool:
     let most = self.lines[line].most
-    self.heard.use(fn(h: inout Heard) -> Bool:
+    let mine = self.heard.use(fn(h: inout Heard) -> Bool:
       return false if h.used[line] >= most
       h.used[line] += 1
+      h.calls.push!(call)
       true
     )
+    if mine:
+      let _ = self.news.try_send(true)
+    mine
   # The first line that was not used often enough
   fn missed(self) -> Str?:
-    let used = self.heard.use(h => h.used)
+    self.short(self.heard.use(h => h.used))
+  # The same, and starts again
+  fn reset(self) -> Str?:
+    let old = self.heard.take()
+    self.heard.put(Heard(used: [0].repeat(self.lines.len())))
+    self.short(old.used)
+  fn short(self, used: [Int]) -> Str?:
     for i in 0..used.len():
       return "`{self.lines[i].text}` {came(used[i])}" if used[i] < self.lines[i].least
     None
@@ -647,6 +657,7 @@ macro mock(head, body):
   let state = state_of(name)
   let kind = nodes(head, 2, head.len())
   let refuse = quote:
+    $state.hear(call)
     panic("`" + $title + "` did not expect " + call)
   var funs: [Fun] = []
   var expected: [Ast] = []
@@ -671,7 +682,7 @@ macro mock(head, body):
     let number = expected.len()
     let gives = l.gives
     var answer = quote:
-      if $fits and $state.use($number):
+      if $fits and $state.use($number, call):
         return $gives
     if l.most == 0:
       answer = quote:
@@ -707,6 +718,15 @@ macro next_call(mock_):
   let state = state_of(mock_)
   quote:
     $state.next()
+# Forgets all calls, so each line of the mock counts from 0 again. The test fails here if one was not used often enough until now.
+macro reset(mock_):
+  let state = state_of(mock_)
+  let title = mock_.text()
+  let stop = Ast.ident("panic", ctx: call_site)
+  quote:
+    let missed = $state.reset()
+    if missed is Str:
+      $stop($title + ": " + missed + " before this `reset`")
 
 struct Fun:
   name: Ast
@@ -777,7 +797,6 @@ fn handler(f: Fun, state: Ast, refuse: Ast) -> Ast:
   quote:
     fn $name($..params):
       let call = $call + ")"
-      $state.hear(call)
       $..answers
       $refuse
 

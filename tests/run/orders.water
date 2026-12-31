@@ -15,7 +15,7 @@ fn buy(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
 fn two_buyers(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
   with scope = Scope.default()
   for _ in 0..2:
-    scope.spawn(() => buy(stock, sold))
+    scope.spawn buy(stock, sold)
 
 test "sold once" (sync: cap Sync):
   orders 100:
@@ -104,7 +104,7 @@ test "several workers":
     scope.spawn(fn():
       with inner = Scope.default()
       for _ in 0..20:
-        inner.spawn(() => clock.sleep(1.s))
+        inner.spawn clock.sleep(1.s)
     )
   assert clock.now() == 1.s
 
@@ -143,6 +143,41 @@ test "asks again":
   assert next_call(mail) == "send(\"Ada\", \"open\")"
   assert next_call(mail) == "send(\"Ada\", \"again\")"
 
+test "starts again":
+  mock mail = Mail:
+    send("Ada", _) once -> 1
+    send(_, _)          -> 2
+  assert remind(["Ada", "Ada"])? == 3
+  reset(mail)
+  assert calls(mail) == []
+  assert remind(["Ada", "Bo", "Bo"])? == 5
+  assert calls(mail).len() == 3
+  assert next_call(mail) == "send(\"Ada\", \"open\")"
+test "a line has to be used again after `reset`":
+  mock mail = Mail:
+    send("Ada", _) once -> 1
+  let _ = remind(["Ada"])
+  reset(mail)
+test "`reset` hides no missing call":
+  mock mail = Mail:
+    send("Ada", _) 2 times -> 1
+  let _ = remind(["Ada"])
+  reset(mail)
+  let _ = remind(["Ada", "Ada"])
+# A call counts before or after it, never half.
+test "`reset` while tasks still call":
+  orders 100:
+    mock mail = Mail:
+      send(_, _) once -> 1
+      send(_, _)      -> 2
+    let _ = mail.send("Ada", "")
+    if true:
+      with scope = Scope.default()
+      scope.spawn:
+        let _ = mail.send("Bo", "")
+      reset(mail)
+    let after = calls(mail).len()
+    assert(mail.send("Cy", "")? == 1) == (after == 0)
 test "a call that is missing":
   mock mail = Mail:
     send("Ada", _) 3 times -> 1

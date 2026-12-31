@@ -280,6 +280,8 @@ Each line is a call, how often it comes, and after `->` what it gives. Without `
 * **Without a number**, a line answers any number of calls, also none.
 * **A call that no line fits** makes the test fail, and so does a function that no line names.
 * **`calls(mail)`** gives all calls so far as text, such as `["send(\"Ada\", \"Hello\")"]`. **`next_call(mail)`** gives the next one, and waits for it if a [task](#tasks) still has to make it.
+* **`reset(mail)`** forgets all calls, for a test with several parts: `calls(mail)` is empty, and each line counts from 0 again. If a line was not used often enough until then, the
+  test fails there.
 * What a mock is for can also be a capability of the system, of a library or a generic one: `mock store = Store<Int>:`. A function with an `inout` parameter needs a stand-in [of your own](#your-own).
 * Like everything that `with` binds, a mock is passed on by itself, and lasts until the end of the block.
 

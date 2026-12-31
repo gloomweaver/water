@@ -35,7 +35,7 @@ Programs for 0.5.0 compile as before. `water migrate 0.5` lists the places to lo
 ### Tests and proofs
 
 * `mock mail = Mail:` in a test makes a stand-in for any capability from lines such as `send("Ada", _) once -> true`. A call that is missing or that no line fits makes the test
-  fail. `calls(mail)` lists the calls, and `next_call(mail)` waits for one. See [docs/tests.md](docs/tests.md#mocks).
+  fail. `calls(mail)` lists the calls, `next_call(mail)` waits for one, and `reset(mail)` starts to count again. See [docs/tests.md](docs/tests.md#mocks).
 * `orders 100:` runs a block of a test in 100 orders of its tasks. A failure names the order and shows which task ran when, and a test whose tasks all wait for each other fails.
   See [docs/tests.md](docs/tests.md#tasks).
 * In tasks with a scheduler of their own, as in `orders`, `FakeClock.sleep` waits for the other tasks, so that tasks can sleep at the same time.
