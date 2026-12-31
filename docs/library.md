@@ -25,7 +25,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of 
 | Function | Result |
 | --- | --- |
 | `len()`, `is_empty()`, `contains(x)` | |
-| `get(i)` | the item, or `None`. `xs[i]` stops the program if there is none |
+| `get(i)`, `last()` | the item, or `None`. `xs[i]` stops the program if there is none |
 | `xs[a..b]`, `xs[a..]` | a part of the list, without a copy |
 | `map(f)`, `filter(f)`, `fold(start, f)`, `each(f)` | |
 | `any(f)`, `all(f)` | whether `f` is true for one item, or for all |

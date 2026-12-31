@@ -5016,8 +5016,8 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     let n = g.cell!(l.addr, 8)
     let r = g.flag!("ceql {n}, 0")
     return V(t: BOOL, r: r)
-  return unsettled(g, t, pos) if open and (m == "pop" or m == "get" or m == "swap")
-  if m == "pop" or m == "get":
+  return unsettled(g, t, pos) if open and (m == "pop" or m == "get" or m == "last" or m == "swap")
+  if m == "pop" or m == "get" or m == "last":
     marked(m, m == "pop", amp, pos)?
     return pop_or_get(&g, p, l, b, m, args, pos)
   if m == "swap":
@@ -5067,9 +5067,10 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
   g.store_int!(g.l!("add {n}, 1"), np)
   ()
 
+# `pop`, `get` and `last` of a list, and `get` of a map
 fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
   let pop = m == "pop"
-  takes(if pop then 0 else 1, args, m, pos)?
+  takes(Int(m == "get"), args, m, pos)?
   let x = if pop then place_for_change(&g, p, b)? else l
   let map = g.ts.is_map(x.t)
   let e = g.ts.part(x.t, Int(map))
@@ -5077,16 +5078,16 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   let n = g.l!("loadl " + np)
   var i = ""
   var c = ""
-  if pop:
-    i = g.l!("sub {n}, 1")
-    c = g.op!("w", "cnel {n}, 0")
-  else if map:
+  if map:
     let key = expr_ty(&g, p, args[0].value, g.ts.part(x.t, 0))?
     i = g.map_call!(p, x.t, "find", [x.addr, key.r])
     c = g.op!("w", "csgel {i}, 0")
-  else:
+  else if m == "get":
     i = expr_ty(&g, p, args[0].value, INT)?.r
     c = g.op!("w", "cultl {i}, {n}")
+  else:
+    i = g.l!("sub {n}, 1")
+    c = g.op!("w", "cnel {n}, 0")
   let yes = g.label!()
   let no = g.label!()
   let end = g.label!()
