@@ -272,12 +272,13 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
         return field_place(&g, b, m.name, e.pos)
     i: ast.Index:
       if not walk.is_range(i.sides[1]):
-        let b = loc_at(&g, p, i.sides[0], ixs, &next)?
+        var b = loc_at(&g, p, i.sides[0], ixs, &next)?
         var v = unit()
         if next < ixs.len():
           v = ixs[next]
           next += 1
         else:
+          b = kept(&g, b, i.sides[0], i.sides[1])
           let is_map = g.ts.is_map(b.t)
           let parts = g.ts.all[b.t].parts
           v = if is_map then expr_ty(&g, p, i.sides[1], parts[0])? else position(&g, p, i.sides[1])?
@@ -287,6 +288,15 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
   let v = value(&g, p, e, ANY)?
   let addr = g.at_home!(v.t, v.r)
   Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
+
+# A part of a variable, such as `(if c then xs else ys)`, that `next` runs after. It becomes a copy if `next` changes the variable.
+fn kept(g: inout Gen, l: Loc, e: Expr, next: Expr) -> Loc:
+  let us = walk.of(next)
+  if l.share != OWN and walk.of(e).any(u => walk.changes(us, u.name)):
+    let r = g.read!(l)
+    let v = g.own!(r)
+    return Loc(t: v.t, addr: g.at_home!(v.t, v.r), reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.whole and v.life > 0)
+  l
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
   let kind = g.ts.kind(b.t)

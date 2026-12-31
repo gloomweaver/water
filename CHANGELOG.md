@@ -107,6 +107,7 @@ fixes things.
   `while more(Note(text: x)):`.
 * A variable was empty in the branches of an `if` or `match` whose condition, value or guard has an `if` of its own that stores the variable, as in
   `match (if n > 1 then Note(text: a) else none):` with `a` in an arm.
+* An index that changes a list could read freed memory, if a part of an expression came from the same list, as in `(if c then xs else ys)[grow(&xs)]`.
 * Writing to a pipe that nobody reads any more, such as `/dev/stdout` or a named pipe, is an error that the program can handle. It ended the program.
 * Several compilers that started at once with an empty cache could stop with "File exists". `path.make_dirs` accepts a folder that another program just made.
 * `out += x` and `join` in a function that was called with `in: a` copied the whole text for each piece, and all copies stayed until the arena ended. 80,000 pieces of
