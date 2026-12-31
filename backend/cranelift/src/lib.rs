@@ -178,6 +178,9 @@ fn order(f: &Fun) -> Vec<usize> {
     out
 }
 
+/// Whether a copy is one of a few words, such as a text or a list. Those can stay in registers.
+fn by_words(n: u32) -> bool { n <= 32 && n % 8 == 0 }
+
 impl<'a> Tr<'a, '_> {
     /// Finds the stack memory that can live in registers.
     fn slots(&mut self, f: &Fun<'a>) {
@@ -195,18 +198,19 @@ impl<'a> Tr<'a, '_> {
                     Ins::Bin(r, _, _, x, y) => if at[*r as usize].is_none() { escape(x); escape(y); },
                     Ins::Un(_, _, _, x) => escape(x),
                     Ins::Vec(_, _, _, _, x, y) => { escape(x); if let Some(y) = y { escape(y); } }
-                    Ins::Load(_, _, m, a) => uses.push((a, *m)),
-                    Ins::Store(m, v, a) => { escape(v); uses.push((a, *m)); }
+                    Ins::Load(_, _, m, a) => uses.push((a, 0, width(*m))),
+                    Ins::Store(m, v, a) => { escape(v); uses.push((a, 0, width(*m))); }
+                    Ins::Blit(a, b, n) if by_words(*n) => for o in (0..*n as i32).step_by(8) { uses.push((a, o, types::I64)); uses.push((b, o, types::I64)); },
                     Ins::Blit(a, b, _) => { escape(a); escape(b); }
                     Ins::Call(_, to, xs) => { escape(to); for x in xs { escape(&x.1); } }
                 }
             }
             match &b.end { End::Ret(Some(v)) | End::Jnz(v, ..) => escape(v), _ => {} }
         }
-        for (a, m) in uses {
+        for (a, more, t) in uses {
             let Val::Reg(r) = a else { continue };
             let Some((s, o)) = at[*r as usize] else { continue };
-            let (s, t) = (&mut self.slots[s as usize], width(m));
+            let (s, o) = (&mut self.slots[s as usize], o + more);
             if s.memory || s.parts.iter().any(|p| p.0 == o && p.1 == t) { continue; }
             let clash = s.parts.iter().any(|p| o < p.0 + p.1.bytes() as i32 && p.0 < o + t.bytes() as i32);
             if clash || o < 0 || o as u32 + t.bytes() > s.size { s.memory = true; } else { s.parts.push((o, t, None)); }
@@ -298,9 +302,10 @@ impl<'a> Tr<'a, '_> {
         if let Val::Reg(r) = v { if let Held::Plus(v, o) = self.held[*r as usize] { return (v, o); } }
         (self.val(v, types::I64), 0)
     }
-    fn part(&self, a: &Val, t: Type) -> Option<Variable> {
+    fn part(&self, a: &Val, more: i32, t: Type) -> Option<Variable> {
         let Val::Reg(r) = a else { return None };
         let Held::Slot(s, o) = self.held[*r as usize] else { return None };
+        let o = o + more;
         self.slots[s as usize].parts.iter().find(|p| p.0 == o && p.1 == t).and_then(|p| p.2)
     }
     fn set(&mut self, r: u32, v: Value) { self.held[r as usize] = Held::Value(v); }
@@ -350,6 +355,8 @@ impl<'a> Tr<'a, '_> {
                     self.held[*r as usize] = Held::Flag(v);
                     return Ok(());
                 }
+                // The place of a byte in a list
+                if let (Bin::Mul, Class::L, Val::Num(1)) = (op, c, y) { let v = self.val(x, t); self.set(*r, v); return Ok(()); }
                 let (a, b) = (self.val(x, t), self.val(y, if matches!(op, Bin::Shl | Bin::Shr | Bin::Sar) { types::I32 } else { t }));
                 let i = self.b.ins();
                 let v = match (op, t.is_float()) {
@@ -433,15 +440,20 @@ impl<'a> Tr<'a, '_> {
             }
             Ins::Load(r, c, m, a) => {
                 let (t, w) = (class(*c), width(*m));
-                let v = match self.part(a, w) { Some(x) => self.b.use_var(x), None => { let (a, o) = self.addr(a); self.b.ins().load(w, flags, a, o) } };
+                let v = match self.part(a, 0, w) { Some(x) => self.b.use_var(x), None => { let (a, o) = self.addr(a); self.b.ins().load(w, flags, a, o) } };
                 let v = match m { _ if w == t => v, Mem::B(true) | Mem::H(true) | Mem::W(true) => self.b.ins().sextend(t, v), _ => self.b.ins().uextend(t, v) };
                 self.set(*r, v);
             }
             Ins::Store(m, v, a) => {
                 let w = width(*m);
                 let v = if matches!(m, Mem::B(_) | Mem::H(_)) { let v = self.val(v, types::I32); self.b.ins().ireduce(w, v) } else { self.val(v, w) };
-                match self.part(a, w) { Some(x) => self.b.def_var(x, v), None => { let (a, o) = self.addr(a); self.b.ins().store(flags, v, a, o); } }
+                match self.part(a, 0, w) { Some(x) => self.b.def_var(x, v), None => { let (a, o) = self.addr(a); self.b.ins().store(flags, v, a, o); } }
             }
+            // By words, as they were stored. Reading two of them at once makes the processor wait until both have left for the cache.
+            Ins::Blit(from, to, n) if by_words(*n) => for at in (0..*n as i32).step_by(8) {
+                let v = match self.part(from, at, types::I64) { Some(x) => self.b.use_var(x), None => { let (a, o) = self.addr(from); self.b.ins().load(types::I64, flags, a, o + at) } };
+                match self.part(to, at, types::I64) { Some(x) => self.b.def_var(x, v), None => { let (b, o) = self.addr(to); self.b.ins().store(flags, v, b, o + at); } }
+            },
             Ins::Blit(from, to, n) => {
                 let ((a, x), (b, y)) = (self.addr(from), self.addr(to));
                 let mut at = 0;
