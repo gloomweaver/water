@@ -50,6 +50,7 @@ fixes things.
   stays another name for `Int`. See [docs/syntax.md](docs/syntax.md#types-of-your-own-from-others).
 * **`water test --changed`** runs only the tests that the last changes reach, and those that did not pass the last time. The compiler knows from the program what each test uses, so you list
   nothing. A comment above a function does not count. See [docs/tests.md](docs/tests.md#after-a-change).
+* **Fix:** If the time of the solver ended between two questions, a proof failed with "the solver does not understand this: unsat", or assumptions that contradict each other passed.
 * **Texts in proofs:** A proof can use `Str` and `Char`, with `+`, `"{x}"`, indexes, `find`, `split`, `trim`, `parse_int` and others. If it is wrong, the error shows the text for
   which it is, and `water test` runs with that text. See [docs/library.md](docs/library.md#proofs-stdproof).
 * **What a call takes, in every editor:** the parameters show for everything that can be called: the fields of a new struct or error, functions in variables, all that the language

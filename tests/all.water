@@ -157,6 +157,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         jobs.push!(Job(kind: "project", name: "proof: " + part[0..line], src: part[line + 1..part.len()]))
       jobs.push!(Job(kind: "proved", name: "proofs that held before"))
       jobs.push!(Job(kind: "live", name: "proofs in the background of an editor"))
+      jobs.push!(Job(kind: "slow-solver", name: "proofs with a solver that has no time for all questions"))
       jobs.push!(Job(kind: "quiet", name: "an editor where no proof runs"))
     else:
       sys.stdio.print("no z3 here, so nothing tests std.proof")
@@ -294,6 +295,7 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "kept" -> kept(set)
     "proved" -> proved(set, w)
     "proofs" -> proofs(j, set)
+    "slow-solver" -> slow_solver(set)
     "live" -> live(set)
     "quiet" -> quiet(set)
     "archive" -> fetched(j, set)
@@ -1114,6 +1116,25 @@ fn proved(set: Setup, w: Int, sys: cap System) -> Str | Fail:
   sys.fs.write(file, "import std.proof\n@proof\ntest \"byte\" (s: Str):\n  assert not (s.len() == 1 and s[0] == 255)\n")?
   let byte = water(set, [], ["test", file], "")?
   if byte.out.contains("(with values from the proof:)") then "" else "  {byte.out}{byte.err}"
+
+# The time of the solver ends after each first question of several.
+fn slow_solver(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/slow-solver"
+  path.make_dirs(dir + "/bin")?
+  path.make_dirs(dir + "/.git")?
+  sys.fs.write(dir + "/project.water", "macros:\n  proof:\n    caps: [Proc.limit(exec: \"z3\")]\n")?
+  let old = sys.env.get("PATH") ?? ""
+  let cut = "PATH='{old}' z3 \"$@\" | PATH='{old}' awk '/^#$/ && ++n == 2 {{ print \"timeout\"; exit }} {{ print }}'"
+  sys.fs.write(dir + "/bin/z3", "#!/bin/sh\n{cut}\n")?
+  sys.proc.output(["chmod", "+x", dir + "/bin/z3"])?
+  let file = dir + "/main.water"
+  let head = "import std.proof\nfn twice(n: Int) -> Int:\n  n * 2\n@proof(twice)\nfn grows(n: Int):\n  assume(0 < n < 100)\n"
+  sys.fs.write(file, head + "  assert twice(n) > n\n  assert twice(n) < 200\n  assert twice(n) != 7\n")?
+  let good = water(set, ["PATH={dir}/bin:{old}"], ["check", file], "")?
+  return "  {good.err}" if good.code != 0
+  sys.fs.write(file, head + "  assume(n > 200)\n  assert twice(n) > n\n  assert twice(n) == 7\n")?
+  let bad = water(set, ["PATH={dir}/bin:{old}"], ["check", file], "")?
+  if bad.err.contains("no input is left") then "" else "  assumptions that contradict each other passed\n{bad.err}"
 
 # A conversation with the language server about one file
 struct Talk:
