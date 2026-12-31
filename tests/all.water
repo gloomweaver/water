@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [migrate] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile] [heap] [apps]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [migrate] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [changed] [c_libs] [debug] [tls] [profile] [heap] [apps]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -135,6 +135,12 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for part in parts[1..parts.len()]:
       let line = part.find("\n") ?? 0
       jobs.push!(Job(kind: "project", name: part[0..line], src: part[line + 1..part.len()]))
+  if wanted(parts, "changed"):
+    let parts = sys.fs.read("tests/changed/cases.txt")?.split("\n=== ")
+    for i in 1..parts.len():
+      let line = parts[i].find("\n") ?? 0
+      jobs.push!(Job(kind: "changed", name: parts[i][0..line], src: parts[i][line + 1..], want: str(i)))
+    jobs.push!(Job(kind: "kept", name: "the results of tests that `water test --changed` keeps"))
   if wanted(parts, "proofs"):
     for f in tests_in("tests/proofs", ".water")?:
       if path.name(f) != "project.water":
@@ -278,6 +284,8 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "option" -> option(j, set, w)
     "deep" -> deep(j, set, w)
     "project" -> in_project(j, set, w)
+    "changed" -> changed(j, set)
+    "kept" -> kept(set)
     "proved" -> proved(set, w)
     "proofs" -> proofs(j, set)
     "live" -> live(set)
@@ -984,6 +992,71 @@ fn in_project(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   # Solvers find different examples.
   return "" if want.ends_with(" ...") and got.starts_with(want[0..want.len() - 3])
   differs(want, got.trim(), o.err)
+
+# The steps of a case in `tests/changed/cases.txt`, in a folder of its own
+fn changed(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/changed{j.want}"
+  path.make_dirs(dir + "/.git")?
+  for step in ("file main.water\n" + j.src).split("\n--- "):
+    let line = step.find("\n") ?? step.len()
+    let words = step[0..line].split(" ")
+    let text = step[min(line + 1, step.len())..]
+    match words[0]:
+      "file":
+        let file = path.join(dir, words[1])
+        path.make_dirs(path.parent(file))?
+        sys.fs.write(file, text + "\n")?
+      "swap":
+        let file = path.join(dir, words[1])
+        let old = sys.fs.read(file)?
+        let parts = text.split("\n=>\n")
+        return "  {words[1]} does not have {parts[0]}" if not old.contains(parts[0])
+        sys.fs.write(file, old.replace(parts[0], parts[1]))?
+      _:
+        let o = sys.proc.execute(Command(words: [set.water, ..words], dir: dir, env: ["WATER_VERIFY=1"]))?
+        let why = differs(text.trim(), (o.out + o.err).trim(), "")
+        return "  {step[0..line]}\n{why}" if why != ""
+  ""
+# Nothing is left out if the results are damaged or from another compiler.
+fn kept(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/kept"
+  let cache = dir + "/cache/water"
+  path.make_dirs(cache)?
+  let file = dir + "/main.water"
+  sys.fs.write(file, "test \"one\":\n  assert true\ntest \"two\":\n  assert true\n")?
+  let all = "ok    one\nok    two\n2 passed, 0 failed\n"
+  let none = "0 passed, 0 failed, 2 not run again\n"
+  let own = dir + "/water"
+  for f in ["", "-cranelift"]:
+    return "  cannot copy the compiler" if sys.proc.run(["cp", set.water + f, own + f])? != 0
+  let vars = ["XDG_CACHE_HOME={dir}/cache", "WATER_CRANELIFT={own}-cranelift"]
+  let mine = Setup(water: own, dir: set.dir, backends: set.backends, mac: set.mac)
+  for want in [all, none]:
+    let o = water(mine, vars, ["test", "--changed", file], "")?
+    return differs(want, o.out, o.err) if o.out != want
+  let names = sys.fs.list(cache)?.filter(n => n.starts_with("tests-"))
+  return "  {names.len()} files with results" if names.len() != 1
+  let results = path.join(cache, names[0])
+  let text = sys.fs.read(results)?
+  # Each of these makes all tests run once, and the next run knows the new results.
+  for what in ["empty", "cut", "strange", "gone", "compiler", "backend"]:
+    match what:
+      "empty" -> sys.fs.write(results, "")?
+      "cut" -> sys.fs.write(results, text.lines().map(l => l[0..5]).join("\n"))?
+      "strange" -> sys.proc.run(["sh", "-c", "printf '\\377\\000\\n one' >\"$0\"", results])?
+      "gone" -> sys.fs.remove(results)?
+      "compiler" -> touch(own)?
+      _ -> touch(own + "-cranelift")?
+    for want in [all, none]:
+      let o = water(mine, vars, ["test", "--changed", file], "")?
+      return "  {what}\n{differs(want, o.out, o.err)}" if o.out != want
+  # A test that never ended did not pass, although it did so before with the same code.
+  sys.fs.write(file, "fn wait():\n  while true:\n    ()\ntest \"one\":\n  assert true\ntest \"two\":\n  wait()\n")?
+  let stopped = sys.proc.capture(["env", ..vars, "timeout", "-s", "KILL", "5", own, "test", file], "")?
+  let left = sys.fs.read(results)?
+  if left == "" then "" else "  after a run that was stopped, these are still there: {left}"
+fn touch(file: Str, proc: cap Proc) -> () | Fail:
+  let done = proc.run(["touch", file])?
 
 # A proof is kept until something that it is about changes.
 # Tests with `@proof`. Without a solver, they only try their 200 inputs.

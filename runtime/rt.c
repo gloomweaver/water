@@ -4715,6 +4715,8 @@ int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const ch
 }
 // `rules` are for `rt_lock`, or 0 without a lockdown: for tests without capabilities, and for live ones.
 int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
+  int64_t same = (int64_t)t[n].name;  // how many tests `water test --changed` has left out
+  const char *ended = getenv("WATER_ENDED"); unsetenv("WATER_ENDED");
   t = chosen(t, &n); int64_t lives = 0, bad = 0; long cores = sysconf(_SC_NPROCESSORS_ONLN);
   for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
   Result *rs = mmap(0, (n + 1) * sizeof *rs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (rs == MAP_FAILED) die_oom();
@@ -4722,6 +4724,9 @@ int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char
   if (count > 0) bad += run_kind(t, rs, n, 0, count, rules);
   if (live && lives) bad += run_kind(t, rs, n, 1, 1, live_rules);
   if (!live) for (int64_t k = 0; k < n; k++) if (t[k].kind == 2) printf("skip  %s\n", t[k].name);
+  // For `water test`: how each test ended
+  FILE *f = ended ? fopen(ended, "w") : 0;
+  if (f) { for (int64_t k = 0; k < n; k++) putc(rs[k].state != TESTED ? 's' : fails(&t[k], &rs[k]) ? 'F' : '.', f); fclose(f); }
   if (!live) n -= lives;
   printf("%lld passed, %lld failed", (long long)(n - bad), (long long)bad);
   if (!live && lives) printf(", %lld skipped (`water test --live` runs them)", (long long)lives);
@@ -4729,6 +4734,7 @@ int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char
   for (int64_t k = 0; k < n + (live ? 0 : lives); k++) if (t[k].proof && (live || t[k].kind != 2)) { if (t[k].proof->state & PROVEN) proven++; else open++; }
   if (proven) printf(", %lld proven", (long long)proven);
   if (open) printf(", %lld not proven", (long long)open);
+  if (same) printf(", %lld not run again", (long long)same);
   puts(""); return bad != 0;
 }
 

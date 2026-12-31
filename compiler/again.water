@@ -1,0 +1,240 @@
+# Which tests have to run again. Each gets a digest of all the IR that it reaches, so it changes with everything that can change how the test
+# ends. If a test has passed with the same digest the last time, it would pass again.
+import std.path
+import driver
+import ir
+import reader
+import types
+
+struct Case:
+  name: Str
+  cells: Str = ""  # its part of the table that the runtime reads
+  live: Bool = false
+  key: Str = ""  # the digest, or empty if the test has to run each time
+  runs: Bool = true
+
+# The tests of a file
+struct Plan:
+  code: Str  # the program with those that run
+  cases: [Case]
+  file: Str  # what passed the last time: a digest and a name in each line
+  same: Int = 0  # how many do not run again
+  skipped: [Str] = []  # the live ones, without `--live`
+
+  # Whether the program has nothing to do
+  fn is_empty(self) -> Bool:
+    self.same > 0 and self.cases.filter(x => x.runs).len() == self.skipped.len()
+  # What the program would print then
+  fn summary(self) -> Str:
+    let live = self.skipped.len()
+    self.skipped.map(n => "skip  {n}\n").join("") + "0 passed, 0 failed" + (if live == 0 then "" else ", {live} skipped (`water test --live` runs them)") + ", {self.same} not run again"
+
+# `names` are those that were asked for, or none for all.
+fn plan(c: driver.Compiled, backend: Int, names: [Str], changed: Bool, sys: cap driver.System) -> Plan | IoError:
+  let p = c.from.p
+  let last = p.mods[p.mods.len() - 1]
+  var cases = tests(c.code, last.tests.map(t => reader.unescape(t.name)))
+  for n in names:
+    return IoError(msg: "there is no test \"{n}\"") if not cases.any(x => x.name == n)
+  # Without handrails, any test can read files.
+  if not p.open:
+    let keys = digests(c.code, cases, p.c_funs.map(f => "$" + f.sym), context(c.code, backend))
+    for i in 0..cases.len():
+      if not cases[i].live:
+        cases[i].key = keys[i]
+  let main = sys.fs.real_path(c.from.sources[1].path) else(e):
+    return IoError(msg: e.msg)
+  var out = Plan(code: c.code, cases: [], file: path.join(driver.cache()?, "tests-" + driver.fnv(main)))
+  let before = passed(out.file)
+  for x in cases:
+    var one = x
+    one.runs = names.is_empty() or names.contains(x.name)
+    if one.runs and one.live and not p.live:
+      out.skipped.push!(x.name)
+    else if one.runs and changed and x.key != "" and before.has(line(x)):
+      one.runs = false
+      out.same += 1
+    out.cases.push!(one)
+  if out.cases.any(x => not x.runs):
+    out.code = without(c.code, out.cases, out.same)
+  # What runs now has not passed before it ends.
+  save(out, "")?
+  out
+# Writes down which tests have passed. `ended` has a letter for each one that ran, and `.` for passed.
+fn save(p: Plan, ended: Str, sys: cap driver.System) -> () | IoError:
+  let before = passed(p.file)
+  var lines: [Str] = []
+  var k = 0
+  for x in p.cases:
+    var good = false
+    if x.runs:
+      good = x.key != "" and k < ended.len() and ended[k] == U8('.')
+      k += 1
+    if good:
+      lines.push!(line(x))
+    else if not x.runs:
+      lines.append!(before.keys().filter(l => l[(l.find(" ") ?? 0)..] == line(Case(name: x.name))))
+  let text = lines.join("\n")
+  return if text == before.keys().join("\n")
+  let new = "{p.file}-{driver.unique()}"
+  driver.write(new, text)?
+  driver.rename(new, p.file)
+fn line(x: Case) -> Str:
+  "{x.key} {x.name.replace("\n", " ")}"
+fn passed(file: Str, fs: cap Fs) -> Map<Str, Bool>:
+  var out = Map<Str, Bool>()
+  for l in (driver.read(file) ?? "").lines():
+    out.set!(l, true)
+  out
+
+# ------------------------------------------------------------- the table of the tests
+
+const TABLE = "\ndata $tests = align 8 {{ "
+const RUN = "\n\t%r =w call $rt_run_tests(l $tests, l "
+# In a text of the program, a line end is `\012`, so these are only found where they belong.
+struct Range:
+  from: Int
+  to: Int
+fn table(code: Str) -> Range:
+  let from = code.find(TABLE).expect("the tests") + TABLE.len()
+  Range(from: from, to: from + code[from..].find(" }}").expect("the end of the tests"))
+fn tests(code: Str, names: [Str]) -> [Case]:
+  let at = table(code)
+  let cells = code[at.from..at.to].split(", ")
+  let n = (cells.len() - 1) / max(names.len(), 1)
+  var out: [Case] = []
+  for i in 0..names.len():
+    let mine = cells[i * n..i * n + n]
+    out.push!(Case(name: names[i], cells: mine.join(", "), live: mine[2] == "l 2"))
+  out
+# The program without the tests that do not run. The number behind the last one is for the report.
+fn without(code: Str, cases: [Case], same: Int) -> Str:
+  let at = table(code)
+  let left = cases.filter(x => x.runs)
+  let cells = left.map(x => x.cells + ", ").join("")
+  let all = code[0..at.from] + cells + "l {same}" + code[at.to..]
+  let call = all.find(RUN).expect("the call that runs the tests") + RUN.len()
+  let end = call + all[call..].find(",").expect("the next argument")
+  ir.reachable("{all[0..call]}{left.len()}{all[end..]}")
+
+# ------------------------------------------------------------- digests
+
+# What counts for all tests: the compiler with its runtime, the programs that it needs, and what the tests are held to
+fn context(code: Str, backend: Int, sys: cap driver.System) -> U64:
+  let tools = [sys.env.program() ?? "", driver.helper(), "qbe", "clang", sys.env.get("CC") ?? "cc"]
+  let at = code.find(RUN).expect("the call that runs the tests")
+  let args = code[at..at + code[at..].find(")").expect("its end")].split(", ")
+  # The rules for tests without capabilities
+  let rules = args[3][2..]
+  var held = rules
+  if rules.starts_with("$"):
+    let from = code.find("\ndata {rules} =").expect("the rules")
+    held = code[from + 7 + rules.len()..ir.line_end(code, from + 1)]
+  var start = ""
+  let main = code.find("\nexport function w $water_main() {{\n").expect("the start")
+  for l in code[main..at].lines():
+    if l.starts_with("\tcall "):
+      start += l
+  hash(hash(0, "{backend} {sys.env.platform()} {driver.tools_key(tools)}"), held + start)
+
+# What a function or a constant is, without the names in it. The compiler numbers them, and the numbers change with any code before them.
+struct Part:
+  hash: U64 = 1
+  to: [Int] = []  # the part behind each name in it
+  outside: Bool = false  # whether it needs C code
+  catches: Bool = false
+  place: Bool = false  # a place in the source, for the message of a crash
+fn digests(code: Str, cases: [Case], in_c: [Str], start: U64) -> [Str]:
+  let pieces = ir.pieces(code)
+  var by_name = Map<Str, Int>()
+  for k in 0..pieces.len():
+    if pieces[k].name != "":
+      by_name.set!(pieces[k].name, k)
+  # -1 is C code, which can do and read anything.
+  for n in in_c:
+    by_name.set!(n, -1)
+  # Nothing refers to the lines of C, and C has other rules for texts.
+  let parts = pieces.map(x => if code[x.from..].starts_with("c ") then Part() else part(code, x, by_name))
+  var out: [Str] = []
+  # The number that each part has for the test with this number
+  var number = parts.map(x => 0)
+  var mark = parts.map(x => -1)
+  for i in 0..cases.len():
+    let cells = cases[i].cells.split(", ").map(c => c[2..])
+    # The kind of the test counts, and the rest is code, data or its time limit. A test that was quick enough stays so.
+    var h = hash(start, cells[2])
+    var todo: [Int] = []
+    for c in cells[1..]:
+      let k = by_name.get(c) else:
+        continue
+      mark[k] = i
+      number[k] = todo.len()
+      todo.push!(k)
+    var at = 0
+    var outside = false
+    var catches = false
+    while at < todo.len():
+      let x = parts[todo[at]]
+      at += 1
+      outside = outside or x.outside
+      catches = catches or x.catches
+      for k in x.to:
+        if mark[k] != i:
+          mark[k] = i
+          number[k] = todo.len()
+          todo.push!(k)
+    # A program sees the place of a crash only through `catch`.
+    for k in todo:
+      let x = parts[k]
+      h = step(h, if x.place and not catches then 0 else x.hash)
+      for y in x.to:
+        h = types.hash_step(h ^ U64(number[y]))
+    out.push!(if outside then "" else driver.hex(h))
+  out
+fn part(code: Str, x: ir.Piece, by_name: Map<Str, Int>) -> Part:
+  var out = Part(place: x.name.starts_with("$at"))
+  var own = Map<Str, Int>()  # its registers and blocks, in their order
+  var h = out.hash
+  var at = x.from
+  while at < x.to:
+    let from = at
+    let c = code[at]
+    at += 1
+    if c == 34:
+      # A text. A quote in it is `\042`.
+      while code[at] != 34:
+        at += 1
+      h = hash(h, code[from..at])
+      at += 1
+      continue
+    h = types.hash_step(h ^ U64(c))
+    continue if c != 36 and c != 37 and c != 64
+    at = ir.name_end(code, from)
+    let s = code[from..at]
+    let k = if c == 36 then by_name.get(s) else own.get(s)
+    if k is Int:
+      if k < 0:
+        out.outside = true
+      else if c == 36:
+        out.to.push!(k)
+      else:
+        h = types.hash_step(h ^ U64(k))
+    else if c == 36:
+      h = hash(h, s)
+      out.outside = out.outside or not s.starts_with("$rt_") and s != "$memset" and s != "$memmove"
+      out.catches = out.catches or s == "$rt_catch"
+    else:
+      h = types.hash_step(h ^ U64(own.len()))
+      own.set!(s, own.len())
+  out.hash = h
+  out
+fn hash(from: U64, s: Str) -> U64:
+  var h = from
+  for i in 0..s.len():
+    h = types.hash_step(h ^ U64(s[i]))
+  step(h, U64(s.len()))
+fn step(from: U64, n: U64) -> U64:
+  var h = from
+  for i in 0..8:
+    h = types.hash_step(h ^ (n >> U64(i * 8) & 255))
+  h

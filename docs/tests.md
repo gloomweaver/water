@@ -26,6 +26,7 @@ FAIL  rounds down
 | `water test file.water` | the tests in this file |
 | `water test file.water "rounds down"` | those with this name. More names can follow |
 | `water test --live` | also the [live tests](#live-tests) |
+| `water test --changed` | only the tests that [a change reaches](#after-a-change), and those that did not pass the last time |
 | `water test --timeout=60` | the same tests, each for at most 60 seconds instead of 10. See [below](#time-limit) |
 | `water test --require-proofs` | the same tests, but one with [`@proof`](library.md#a-test-that-is-also-a-proof) fails if it is not proven |
 
@@ -85,6 +86,29 @@ ok    doubles
 * **All inputs** of a test with [random values](#random-values) share the time, and the values with which it was stopped stand in the report. If the time ends while Water looks for smaller values
   that fail, it shows the smallest ones so far.
 * **It is real time**, also with a `FakeClock`. A proof has the limit of its solver instead, and nothing is stopped under a debugger.
+
+## After a change
+
+`water test --changed` leaves out a test if it has passed the last time and nothing that it uses is different now. With the file from above, where
+`rounds down` still fails:
+
+```
+FAIL  rounds down
+      try.water:8:3: assertion failed: 1 == 2
+0 passed, 1 failed, 1 not run again
+```
+
+What a test uses comes from the compiled program: every function and constant that it reaches, also through other files, generic functions with the types it needs,
+functions as values, stand-ins, and what macros made, for example from a file that they read. You list nothing, and nothing has to run in the background.
+
+* **A comment or a new line** changes nothing, although it moves the lines below. Only a test that uses `catch` or `orders` runs again then, if the lines that it reaches have
+  moved, because such a test can read the place of a crash.
+* **These always run:** a test that failed or was [stopped](#time-limit), [live tests](#live-tests), and all tests with `--no-handrails`.
+* **Everything runs once** with another compiler, backend or C compiler, with `--no-lockdown`, or when the results are gone. Another time limit is no reason, and neither is another `@timeout`. `water` keeps the results in its cache folder, `~/.cache/water`, for each file,
+  also those of `water test` without `--changed`.
+* **Without a file**, it goes through all files of the project, and names only those where something runs.
+* **It saves the time of the tests, not of the compiler,** which still has to look at each file. If all tests of a file are left out, it makes no program for it.
+* **Tasks** can run in another order each time. A mistake that shows only now and then may hide in a test that is left out. So run all tests before a commit and in CI.
 
 ## Random values
 
