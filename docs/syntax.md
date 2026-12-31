@@ -746,7 +746,7 @@ with site = http.App:
 
 A handler for a generic capability names its type arguments: `with s = Store<Int>:`.
 
-`with NAME = value` binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. With a type, `with NAME: Cap = value`, it becomes that capability. A struct needs the type, because it can implement several: `with mailer: Mailer = FakeMailer.new()`. The value may be a parameter, a bundle's member (`with clock = svc.clock`), or `Scope.default()` (section 2.9).
+`with NAME = value` binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. With a type, `with NAME: Cap = value`, it becomes that capability. A struct needs the type, because it can implement several: `with mailer: Mailer = FakeMailer.new()`. What `limit` gives does not: `with out = fs.limit(write: "out/**")`. The value may be a parameter, a bundle's member (`with clock = svc.clock`), or `Scope.default()` (section 2.9).
 
 #### Guarantees Provided
 
