@@ -1298,7 +1298,7 @@ typedef struct Poll {
 typedef struct Runner {
   _Alignas(128) _Atomic(Task *) soon;  // what the running task made ready last. It goes next, because its data is still near
   _Atomic int calm;  // how many times it may fill `soon` before it wakes somebody again
-  Queue q;  // the others that are ready
+  Queue q; int ahead;  // the others that are ready, and how many of them go before `soon`
   Task *stacks; int stack_count;  // used last here, so they are still near
   _Atomic(Poll *) poll; Queue *into;  // `into` is set while it looks at `poll` or at the timers
   void *sp; Task *now; pthread_mutex_t *unlock; Task *dead, *again;  // what to do after the switch away from a task
@@ -1491,6 +1491,24 @@ static Task *steal(Queue *from, int all, Queue *to) {
   }
   pthread_mutex_unlock(&from->lock);
   if (n > 1) push(to, rest, end, n - 1);
+  return t;
+}
+// Takes the share of one worker from `outside`. Those tasks go before all that `w` has, and then one of its own does. Behind them they would wait for a
+// whole round, which can take long if pairs of tasks keep waking each other.
+static Task *take_share(Runner *w) {
+  if (!outside.count) return 0;
+  pthread_mutex_lock(&outside.lock);
+  int64_t n = (outside.count + cores - 1) / cores; if (n > 128) n = 128;
+  Task *t = outside.first, *end = t; for (int64_t i = 1; i < n; i++) end = end->next;
+  if (t) { outside.first = end->next; if (!outside.first) outside.last = 0; outside.count -= n; }
+  pthread_mutex_unlock(&outside.lock);
+  if (n > 1) {
+    pthread_mutex_lock(&w->q.lock);
+    end->next = w->q.first; if (!end->next) w->q.last = end;
+    w->q.first = t->next; w->q.count += n - 1;
+    pthread_mutex_unlock(&w->q.lock);
+  }
+  if (t) w->ahead = n;
   return t;
 }
 // Gives all of them to anybody.
@@ -2086,7 +2104,8 @@ static Task *next_task(Runner *w) {
   for (;;) {
     // From time to time in another order, so that nobody waits forever. Not only every 128 turns, because 128 long ones can take most of a second.
     int room = active <= cores; Task *t;
-    if (w->turn % 128 == 0 || w->look) { w->look = 0; timers_run(); look_own(w, 0); if ((t = steal(&outside, 1, &w->q)) || (room && ((t = pop_own(w)) || (t = pop(&w->q))))) return t; }
+    if (w->turn % 128 == 0 || w->look) { w->look = 0; timers_run(); look_own(w, 0); if ((t = take_share(w)) || (room && ((t = pop_own(w)) || (t = pop(&w->q))))) return t; }
+    if (w->ahead && room) { w->ahead--; if ((t = pop(&w->q))) return t; }
     t = take_soon(w);
     if (t && !room) { push(&w->q, t, t, 1); t = 0; }
     if (t || (room && ((t = pop(&w->q)) || (t = pop_own(w))))) return t;

@@ -1,19 +1,22 @@
-# A task whose time is up gets its turn soon, also when each core has tasks that compute for a few milliseconds and are ready again at once
-fn compute(ms: Int, clock: cap Clock) -> Int:
-  let end = clock.monotonic() + ms * 1_000_000
+# A task whose time is up gets its turn soon, also when each core has tasks that compute and are ready again at once
+fn compute(ns: Int, clock: cap Clock) -> Int:
+  let end = clock.monotonic() + ns
   var x = 1
   while clock.monotonic() < end:
-    for i in 0..5_000:
+    for i in 0..100:
       x = x *% 31 +% i
   x
 
-# How many times the others computed while one task woke up `wakes` times. It ends early after more than `most`.
+# How many times the others computed while `sleepers` tasks woke up `wakes` times each. It ends early after more than `most`.
 #
 # The others are pairs, and one of each is always ready: it computes, wakes the other one, and waits for it. So no core is ever without work,
 # which would make it look at the clock.
-fn turns(pairs: Int, wakes: Int, most: Int, clock: cap Clock) -> Int:
+fn turns(pairs: Int, ns: Int, sleepers: Int, wakes: Int, most: Int, clock: cap Clock) -> Int:
   let done = AtomicInt.new(0)
   let over = AtomicInt.new(0)
+  # What `done` was when the last sleeper began. Before that, the others only start, which takes long with many cores.
+  let begun = AtomicInt.new(0)
+  let there_are = AtomicInt.new(0)
   with scope = Scope.default()
   for _ in 0..pairs:
     let there = Chan.new<()>(1)
@@ -25,29 +28,45 @@ fn turns(pairs: Int, wakes: Int, most: Int, clock: cap Clock) -> Int:
         let other = if first then back else there
         while over.load() == 0:
           let _ = mine.recv()
-          assert compute(3) != 0
-          if done.add(1) >= most:
+          assert compute(ns) != 0
+          let n = done.add(1)
+          let from = begun.load()
+          if from > 0 and n - from >= most:
             over.store(1)
           let _ = other.try_send(())
         let _ = other.try_send(())
       )
-  let woken = Chan.new<Int>(1)
+  let woken = Chan.new<()>(sleepers)
   # `main` is no task and would have a thread of its own.
-  scope.spawn(fn():
-    for _ in 0..wakes:
-      clock.sleep(1.ms)
-    let _ = woken.send(done.load())
-  )
-  let n = woken.recv() ?? 0
+  for _ in 0..sleepers:
+    scope.spawn(fn():
+      let _ = there_are.add(1)
+      if there_are.load() == sleepers:
+        begun.store(done.load() + 1)
+      for _ in 0..wakes:
+        clock.sleep(1.ms)
+      let _ = woken.send(())
+    )
+  for _ in 0..sleepers:
+    let _ = woken.recv()
+  let n = done.load() - begun.load()
   over.store(1)
   n
 
-fn main(io: cap Stdio, clock: cap Clock, env: cap Env):
-  # For each time it woke up, each core did 5 to 75 turns, fewer with more cores. Now it does about 1. On a very busy machine it can be 3, so
-  # there are three tries.
-  let most = env.cores() * 30 * 3
-  var in_time = false
+# There are three tries, because a very busy machine can stop the thread that runs the task.
+fn in_time(pairs: Int, ns: Int, sleepers: Int, wakes: Int, most: Int, clock: cap Clock) -> Str:
   for _ in 0..3:
-    if not in_time:
-      in_time = turns(env.cores() * 4, 30, most) < most
-  io.print(if in_time then "in time" else "late")
+    return "in time" if turns(pairs, ns, sleepers, wakes, most) < most
+  "late"
+
+fn main(io: cap Stdio, clock: cap Clock, env: cap Env):
+  let cores = env.cores()
+  # Long turns: here something has to remind the threads of the clock. For each time the task woke up, each core did 5 to 75 turns, fewer with
+  # more cores. Now it does about 1.
+  io.print("long turns: {in_time(cores * 4, 3_000_000, 1, 30, cores * 30 * 3)}")
+  # Short turns and many tasks: here a thread nearly always sees by itself that the time is up. The task was behind all others of that thread
+  # then, for about 25,000 turns of each core. Now there are 100 to 1,000, which is the time that it sleeps.
+  io.print("short turns: {in_time(cores * 400, 2_000, 1, 20, cores * 20 * 2_500)}")
+  # Many that wake up together: a thread that took several of them ran one, and put the rest behind its other tasks. Until the last one was
+  # through, each core did 2,700 to 7,400 turns for each time. Now there are 20 to 110. With one core this was never late.
+  io.print("together: {in_time(cores * 400, 20_000, 32, 5, cores * 5 * 500)}")
