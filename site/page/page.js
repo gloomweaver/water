@@ -13,7 +13,7 @@ const live = async (name, args, files) => {
 
 // Code
 const KEY =
-  /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|enum|const|macro|import|inout|quote|is|or|and|not|true|false|break|continue)$/;
+  /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|enum|const|type|macro|import|routes|catch|inout|quote|is|or|and|not|true|false|break|continue)$/;
 const picture = (s) => /^\s*[.#o]{9,}$/.test(s);
 const paint = (s) =>
   picture(s)
@@ -509,6 +509,7 @@ function errhtml(s) {
     .replace(/\^/g, "<b>^</b>");
 }
 
+for (const e of $$("[data-out]")) e.innerHTML = errhtml(REC[e.dataset.out]);
 for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.said]);
 
 // Errors
@@ -535,13 +536,14 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
 {
   const T = [
     ["water run hello.water", "a small program. <b>run it.</b>"],
-    ["water check hello.water", "the same one with a typo. <b>see what the compiler says.</b>"],
+    ["water check tap.water", "<code>match</code> has to know every name of an enum. <b>see what the compiler says.</b>"],
     ["water test hello.water", "tests sit next to the code. <b>run them.</b>"],
     ["water lint depth.water", "it compiles, but it could be better. <b>ask for advice.</b>"],
     ["water fmt ugly.water", "an unhappy file. <b>format it.</b>"],
   ];
   on.tool = (i) => {
     $("#tooltry").innerHTML = T[i][1];
+    $("#tools .app span").textContent = T[i][0].split(" ")[2].split(".")[0];
     $("#term").innerHTML = `<b>$</b> <s>${T[i][0]}</s>\n` + (i == 4 ? `<b>$</b> <s>cat ugly.water</s>\n` : "") + errhtml(ERR["tool" + i]);
   };
 }
@@ -557,6 +559,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
       h: "the first five of a random list",
     },
     { a: ["41", "60"], lv: REC.tank.min, run: ["tank", "41", "60"], h: "after shrinking" },
+    { a: ["41", "60"], lv: REC.tank.fix, run: ["tank_fixed", "41", "60"], h: "the same two buckets" },
     { a: ["41", "60"], lv: REC.tank.fix, run: ["tank_fixed", "41", "60"], h: "the same two buckets" },
   ];
   const st = film($("#tank canvas"), "tank", () => {
@@ -587,6 +590,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
       stamp("fails") + "the fifth bucket takes the level to 103. five numbers are more than anyone wants to debug.",
       stamp("fails") + "amounts = [41, 60]. assertion failed: 101 &lt;= 100",
       stamp("passes") + "the tank stops at 100, and so do the random ones.",
+      stamp("holds") + "for every level and every amount. before the fix, the proof named the same two: level = 41, amount = 60.",
     ][i];
     touch();
   };
@@ -874,6 +878,7 @@ addEventListener("load", async () => {
   let at = now();
   const N = ["kettle", "bath", "pool"],
     E = [300, 900, 1500],
+    ADD = ["2", "150", "40,000"],
     MAX = 1700,
     box = $("#lanes"),
     G = () => (box.clientWidth < 560 ? [74, 84] : [100, 150]);
@@ -893,15 +898,17 @@ addEventListener("load", async () => {
     $("#lanes .steps").innerHTML =
       N.map(
         (n, i) =>
-          `<span style="left:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)">${n}</span><span data-ms="${E[i]}" style="right:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)" class="${cur.task == 1 && !i ? "bad" : ""}">${cur.task == 1 ? (i ? "too late" : "first") : E[i] + " ms"}</span>`,
+          `<span style="left:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)">${n}</span><span data-ms="${E[i]}" style="right:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)" class="${cur.task == 1 && !i ? "bad" : ""}">${cur.task == 2 ? "+" + ADD[i] : cur.task == 1 ? (i ? "too late" : "first") : E[i] + " ms"}</span>`,
       ).join("") + (cur.task == 1 ? line(300, "recv") + line(1500, "return") : line(1500, "return"));
   };
   on.task = (i) => {
     at = now();
     lay();
-    $("#tasksay").innerHTML = i
-      ? stamp('returns "kettle"') + "recv takes the first result. nothing cancels a task, so the scope still waits for the pool."
-      : stamp("prints") + esc(REC.tasks.slice(0, 4).join(", "));
+    $("#tasksay").innerHTML = [
+      stamp("prints") + esc(REC.tasks.slice(0, 4).join(", ")),
+      stamp('returns "kettle"') + "recv takes the first result. the scope still waits for the pool.",
+      stamp("prints") + esc(REC.litres) + ". one task at a time can change the number.",
+    ][i];
     touch();
   };
   again.task = () => on.task(cur.task);
