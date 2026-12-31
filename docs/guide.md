@@ -184,8 +184,31 @@ b
 done
 ```
 
+When something is one of a few things, give them names with `enum`:
+
+```water
+enum Size:
+  Small
+  Medium
+  Large
+
+fn price(s: Size) -> Int:
+  match s:
+    Size.Small -> 3
+    Size.Medium -> 4
+    Size.Large -> 5
+
+fn main(io: cap Stdio):
+  let s = Size.Medium
+  io.print("{s} costs {price(s)}")
+```
+
+```
+Size.Medium costs 4
+```
+
 * `if` and `match` have a value. On one line it is `if c then a else b`, always with `else`.
-* A `match` has to cover everything. `_` is for the rest.
+* A `match` has to cover everything. `_` is for the rest. Without `_`, a name that you add to an `enum` later is an error in every `match` that forgets it.
 * `5..8` ends before 8, and `5..=8` includes it.
 * `return`, `break` and `continue` can have an `if` behind them. This is the only short form: `if c: return` on one line is an error.
 * A condition is a `Bool`. A number or a list is not one, so write `xs.len() > 0`. The words are `and`, `or` and `not`.

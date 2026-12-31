@@ -20,6 +20,7 @@ const lines = [
   ['  fs.read(p, in: scratch)', { in: 'variable.parameter' }],
   ['#import "sqlite3.h"', { '#import': 'keyword.control.directive', sqlite3: 'string' }],
   ['error FsError:', { error: 'storage.type', FsError: 'entity.name.type' }],
+  ['enum When:', { enum: 'storage.type', When: 'entity.name.type' }],
   ['  log.error("x")', { error: 'entity.name.function.call' }],
   ['  let q = sql"select {id} from t"', { sql: 'entity.name.function.macro', id: 'variable.other.water', select: 'meta.embedded.block.sql' }],
   ['  let p = html!:', { let: 'storage.type', html: 'entity.name.function.macro' }],
@@ -38,7 +39,8 @@ const lines = [
   ['  private n: Int = 0', { private: 'storage.modifier', n: 'variable', Int: 'support.type' }],
   ['  let private = 1', { private: 'variable.other.definition' }],
   ['  fs.read(p) else(e):', { else: 'keyword.control', e: 'variable' }],
-  ['  return FsError.Denied(msg: "x")', { FsError: 'type', Denied: 'type' }]
+  ['  return FsError.Denied(msg: "x")', { FsError: 'type', Denied: 'type' }],
+  ['  let enum = When.Auto', { enum: 'variable.other.definition', When: 'type' }]
 ]
 
 async function main() {

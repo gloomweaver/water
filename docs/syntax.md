@@ -182,13 +182,13 @@ true     type     var      while    with
 
 ```
 
-Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). `comptime` belonged to an older version, and only leads to an error that says what to write. They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
+Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). `comptime` belonged to an older version, and only leads to an error that says what to write. They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `enum` works in the same way. `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
 
 ### 2.2 Items
 
 ```ebnf
 file      = {item}
-item      = import | cimport | fn | struct | error | impl | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
+item      = import | cimport | fn | struct | error | enum | impl | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME] [BLOCK('blocking' ':' '[' [NAME {',' NAME}] ']')]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -198,6 +198,7 @@ mode      = 'let' | 'inout' | 'sink'
 struct    = 'struct' NAME [generics] BLOCK(member)
 error     = 'error' NAME [generics] [BLOCK(member | case)]
 case      = NAME [BLOCK(field)]
+enum      = 'enum' NAME BLOCK(NAME)
 member    = field | fn | attribute
 field     = ['private'] NAME ':' type ['=' expr]
 impl      = 'impl' path ['<' {typearg} '>'] 'for' NAME BLOCK(fn)
@@ -220,6 +221,7 @@ path      = NAME {'.' NAME}
 * A `test` with parameters is a property test; the runner generates arguments and shrinks failures. `[choice]`
 * An `error` is a struct that `?`, `??` and `else` treat as a failure (2.6). Without a `Block` it has no fields, and its name alone is its value: `return NotFound`.
 * An `error` with a `case` is a group of errors (2.6).
+* An `enum` is a type with a few names as its values (2.6). A line with anything but one name is an error (`G007`).
 * `private` and `impl` are ordinary names everywhere else. What they mean is in [permissions.md](permissions.md).
 * An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
@@ -472,6 +474,29 @@ fn title(path: Str) -> Str | FsError:
 * **Shared fields** can be used without knowing the member: `e.path`. This works for every union whose members are structs that have a field with the same name and type at the same place.
 * A member with a single field can be made without its name: `MailError.Transport(err)`.
 * A group has no type parameters and no functions, and its members are not groups.
+
+#### Enums
+
+```water
+enum When:
+  Auto
+  Never
+  Always
+
+struct Options:
+  color: When = When.Auto
+
+fn colored(o: Options, is_terminal: Bool) -> Bool:
+  match o.color:
+    When.Auto -> is_terminal
+    When.Never -> false
+    When.Always -> true
+```
+
+* **A value** is one of the names, always written with the name of the type, and from another module with the module too: `args.When.Auto`. It has no fields and no parentheses, and it is converted to text as it is written: `When.Auto`.
+* `match` has to cover every name or have a `_`. A type of its own keeps out plain numbers and the names of another `enum`.
+* `==`, `is`, constants, default values, `When?` and keys of a `Map` work as for other types. `<` does not, and there are no numbers behind the names. A `match` gives a number or a text where one is needed.
+* The type is the union of its names, so `When | Str` and `When.Auto | When.Never` are types too. For alternatives that carry values, use a union of structs.
 
 `x is T` tests whether a union holds a `T`, which may itself be a union: `result is NotFound | BadLine`. A test that is always true (`E102`) or never true (`E100`) is an error. Where the answer is known, a variable has the type that was found:
 

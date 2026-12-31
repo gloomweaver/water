@@ -388,12 +388,10 @@ fn is_macro_shaped(ns: [Node]) -> Bool:
 fn is_else(n: Node) -> Bool:
   n.kind == reader.ID and n.text == "else"
 
-# Whether an item declares an error type. The word is not reserved, so `log.error(...)` and the like still work.
-fn is_error(ns: [Node]) -> Bool:
-  ns.len() > 1 and ns[0].text == "error" and ns[0].kind == reader.ID and ns[1].kind == reader.ID
-
-fn is_impl(ns: [Node]) -> Bool:
-  ns.len() > 1 and ns[0].text == "impl" and ns[0].kind == reader.ID and ns[1].kind == reader.ID
+# Whether an item begins with `word` and a name. `error`, `enum` and `impl` are not reserved, so `log.error(...)` and the like
+# still work.
+fn declares(ns: [Node], word: Str) -> Bool:
+  ns.len() > 1 and ns[0].text == word and ns[0].kind == reader.ID and ns[1].kind == reader.ID
 
 # `name(args):` is a function call if there is no macro with that name.
 fn is_call_shaped(ns: [Node]) -> Bool:
@@ -426,6 +424,19 @@ fn hole_at(ns: [Node], i: Int) -> HoleAt?:
   let k = i + (if many then 2 else 1)
   return None if k >= ns.len() or ns[k].kind != reader.ID and ns[k].kind != reader.PARENS
   HoleAt(used: k + 1 - i, many: many)
+
+# `enum When:` with a name on each line
+fn enum_decl(gs: [Node], at: inout At) -> ast.StructDecl | Error:
+  let n = name(gs, &at)?
+  block(gs, &at)?
+  let inner = gs[at.i].kids[at.p - 1].kids
+  var ms: [ast.Field | Fun | ast.Attribute | ast.Case] = []
+  for i in 0..inner.len():
+    var q = at_group(inner, i)
+    if inner[i].kids.len() > 1 or inner[i].kids[0].kind != reader.ID:
+      return wrong(inner, q, "G007", "an `enum` has one name on each line, and nothing else")
+    ms.push!(ast.Case(name: name(inner, &q)?, fields: []))
+  ast.StructDecl(name: n, generics: [], members: ms, names: true)
 
 # ---------------------------------------------------------------- grammar
 
@@ -460,7 +471,7 @@ struct Parser:
         return false
       else:
         into.push!(Item(kind: a))
-    else if self.expands and is_macro_shaped(gs[i].kids) and not is_error(gs[i].kids) and not is_impl(gs[i].kids):
+    else if self.expands and is_macro_shaped(gs[i].kids) and not ["error", "enum", "impl"].any(w => declares(gs[i].kids, w)):
       let b = self.expand_block_call!(gs[i])?
       self.items!(b.kids, &into)?
       self.depth -= 1
@@ -780,11 +791,15 @@ struct Parser:
     return reader.fail("G001", t.pos, "expected a top-level item") if t.kind != reader.ID
     at.p = 1
     return Item(kind: self.fun!(gs, &at)?) if t.text == "fn"
-    if is_error(gs[at.i].kids):
+    if declares(gs[at.i].kids, "enum"):
+      let d = enum_decl(gs, &at)?
+      done(gs, at)?
+      return Item(kind: d)
+    if declares(gs[at.i].kids, "error"):
       let d = self.struct_decl!(gs, &at, true)?
       done(gs, at)?
       return Item(kind: d)
-    if is_impl(gs[at.i].kids):
+    if declares(gs[at.i].kids, "impl"):
       let of = self.path!(gs, &at)?
       return wrong(gs, at, "G005", "expected `for` and the name of a struct") if not eat(gs, &at, "for")
       let on = name(gs, &at)?

@@ -33,7 +33,7 @@ function silent(line) {
   return inside.at(-1) === '"';
 }
 // Where a new name is made up, there is nothing to suggest.
-const NEW = /(?:\b(?:let|var|fn|struct|cap|type|const|error|macro|for|as)\s+|^\s*test\b.*)\w*$/;
+const NEW = /(?:\b(?:let|var|fn|struct|cap|type|const|error|enum|macro|for|as)\s+|^\s*test\b.*)\w*$/;
 
 function suggest() {
   if (broken) return;

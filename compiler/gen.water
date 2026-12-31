@@ -2217,13 +2217,18 @@ fn no_name(s: Str) -> Str:
   let hint = if of == "" then "" else "; for the capability, add `{s}: cap {of}` to the parameters"
   "no variable or function named `{s}`" + hint
 
-# An error without fields is written like a constant.
+# An error without fields and a name of an `enum` are written like a constant.
 fn bare_error(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V | Error:
   let s = p.structs[at]
+  if s.whole >= 0:
+    # The value has the type of the whole `enum`, so that a variable can change to another name.
+    let t = g.ts.ty_in!(p, p.aliases[s.whole].ty, Env(module: m), pos)?
+    let v = construct(&g, p, m, at, name, [], [], ANY, pos)?
+    return g.conv!(p, v, t, pos)
   return construct(&g, p, m, at, name, [], [], ANY, pos) if s.fails and s.fields.is_empty() and s.generics.is_empty()
   fail("E101", pos, "`{name}` is a type, not a value")
 
-# The name of an error in a group, `FsError.Denied` or `files.FsError.Denied`, or an empty one
+# A name with a dot that is declared so, such as `FsError.Denied`, `files.FsError.Denied` or `When.Auto` of an `enum`, or an empty one
 fn in_group(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
   let none = Name(s: "", mark: 0, pos: Pos())
   var n = none
@@ -2238,9 +2243,12 @@ fn in_group(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
         return none if is_local(&g, first)?
     _ -> ()
   return none if n.s == "" or is_local(&g, n)?
+  let group = p.find(g.fs[g.top].env.module, n.s, n.mark)
   n.s += "." + m.name
   let found = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
-    return none
+    let names: [Str] = if group is prog.Found then p.names_in(group) else []
+    return none if names.is_empty()
+    return fail("E101", m.of[0].pos, "no `{m.name}` in this type, only " + names.map(x => "`{x}`").join(", "))
   # Anything else with a dot is the member of a module.
   if found.name.contains(".") then n else none
 fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
@@ -5635,6 +5643,7 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
       prog.C_FUN:
         return c_call(&g, p, n.s, p.c_funs[d.decl.at], args, mem, pos)
       prog.STRUCT:
+        return fail("E118", pos, "`{n.s}` is a value already, so leave out the parentheses") if p.structs[d.decl.at].whole >= 0
         return construct(&g, p, d.module, d.decl.at, d.name, types, args, want, pos)
       prog.ALIAS:
         let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: [], mark: n.mark)), n.pos)?
