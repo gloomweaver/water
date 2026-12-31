@@ -1,6 +1,7 @@
 # Code in both forms, and code that has to stay as it is. tests/all.water formats it with `handlers` and `calls` short and full, and all
 # of these print the same.
 import std.http
+import std.test
 import shapes
 import shapes as other
 
@@ -47,6 +48,12 @@ fn caught(f: fn() -> Int | Crash) -> Int:
   let n = f() else:
     return 7
   n
+fn given_to(n: Int) -> Int:
+  n + 1
+fn less(a: Int, f: fn() -> Int) -> Int:
+  a - f()
+fn sum(a: Int, b: Int, f: fn() -> Int) -> Int:
+  a * 100 + b * 10 + f()
 fn list(n: Int) -> [Int]:
   [n]
 fn one() -> Int:
@@ -68,6 +75,7 @@ fn otherwise() -> Int:
 fn shadow(later: fn(fn() -> Int) -> Int) -> Int:
   later(() => one())
 
+# `std.test` has a macro with this name.
 fn calls(io: cap Stdio, scope: cap Scope):
   let a = [later(() => one()), later one(), later(() => later(() => one())), later later one()]
   let b = [both(1, () => list(2)), both(1) list(2), both(a: 1, f: () => list(2)), both(a: 1) list(2), both(f: () => list(2), a: 1)]
@@ -118,6 +126,21 @@ fn calls(io: cap Stdio, scope: cap Scope):
   scope.on_exit io.print("the end")
   io.print("{a} {b} {c} {d}\n{e} {f} {g}\n{h} {i} {j} {box.n}\n{k} {l} {m} {n} {o} {p}\n{t.join()} {u.join()}")
 
+# A step of a pipe ends with its brackets, so no call can follow it.
+fn pipes(io: cap Stdio):
+  let box = Box(n: 2)
+  let a = [later(() => one()) |> given_to, later one() |> given_to, later(() => 3 |> given_to), later(() => one() |> given_to)]
+  let b = [3 |> sum(4, () => one()), 3 |> sum(4, _, () => one()), 3 |> sum(b: 4, f: () => one()), 3 |> sum(_, 4, f: () => one())]
+  let c = [3 |> less(f: () => one()), 3 |> less(_, () => one()) |> given_to, less(3, () => one()) |> less(_, () => one())]
+  let d = [box |> .times(3, () => one()), box |> .plain(() => one()), 3 |> sum(later(() => one()), _, () => later(() => one()))]
+  let e = later(() => one())
+      |> given_to
+      |> less(_, () => one())
+  let f = [5].map(x => x |> less(_, () => one()))
+  let g = later(() => (3 |> less(_, () => one())))
+  let h = (3 |> less(_, () => one())) + later(() => one())
+  io.print("{a} {b} {c} {d} {e} {f} {g} {h}")
+
 fn show(io: cap Stdio, store: cap Store<Int>, shapes_: cap shapes.Shapes, h: cap http.App):
   store.put("a", 1)
   io.print("{store.get("a")} {shapes_.all().len()} {shapes_.each(s => s.sides)}")
@@ -131,6 +154,7 @@ fn opened(v: cap shapes.Vault) -> Int:
 fn main(io: cap Stdio):
   with scope = Scope.default()
   calls()
+  pipes()
   with store = Store<Int>:
     fn get(key: Str) -> Int?:
       key.len()
@@ -169,3 +193,39 @@ fn main(io: cap Stdio):
     fn read(path: Str) -> Str | FsError:
       path
   io.print("{fs.read("x")}")
+
+fn adds(n: Int, out: Mutex<Int>, sync: cap Sync):
+  sync.lock(out, fn(k: inout Int):
+    k += n
+  )
+fn work(out: Mutex<Int>, sync: cap Sync):
+  with scope = Scope.default()
+  scope.spawn(() => adds(1, out))
+  scope.spawn adds(2, out)
+fn counted(c: cap Counter) -> Int:
+  c.add(1)
+
+# `orders` and `mock` are macros, so what is in their blocks stays.
+test "orders" (sync: cap Sync):
+  orders 20:
+    let out = Mutex.new(0)
+    work(out)
+    with scope = Scope.default()
+    let t = scope.spawn(() => one())
+    let u = scope.spawn one()
+    assert sync.lock(out, n => n) == 3
+    assert t.join() + u.join() + later(() => one()) + later one() == 4
+  assert later(() => one()) == later one()
+test "a mock":
+  mock c = Counter:
+    add(_) once -> later(() => one())
+    add(_)      -> later one()
+  assert counted() + counted() == 2
+  assert later(() => one()) == 1
+test "a handler":
+  with c = Counter:
+    fn add(n: Int) -> Int:
+      later(() => one()) + n
+    fn note(s):
+      s
+  assert counted() == 2

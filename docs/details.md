@@ -441,8 +441,8 @@ fmt:
 * `@fmt` before a macro [decides about the blocks of its calls](syntax.md#attributes), whatever the project wants.
 * `handlers` and `calls` make a project consistent, and never change what the code does. `water fmt` knows no types, so it looks up each name in the file, in all modules that it
   imports, and in the library. It leaves the code as it is if one of the imports is missing, if functions with the same name differ in what counts here, if a comment or a line break
-  would get lost, and inside of macro calls, `quote:` and texts such as `"{f(() => g())}"`. A function that only a macro makes, under a name that it puts together, is unknown to it.
-* Only a call can be written in the short form: `f(() => g() + 1)` stays. So do blocks, `f:` and `f(fn():`, because their last line is the value in one and not in the other.
+  would get lost, and inside of macro calls (also `orders` and `mock` of `std.test`), `quote:` and texts such as `"{f(() => g())}"`. A function that only a macro makes, under a name that it puts together, is unknown to it.
+* Only a call can be written in the short form: `f(() => g() + 1)` stays. So does a step of a pipe, `x |> f(_, () => g())`, because nothing can follow its brackets. So do blocks, `f:` and `f(fn():`, because their last line is the value in one and not in the other.
 * A type that nobody writes any more may leave an `import` without a use, which `water lint` reports.
 * After an error in `fmt:`, no file is changed. Errors elsewhere in `project.water` do not matter here.
 
