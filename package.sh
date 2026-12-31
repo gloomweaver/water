@@ -12,7 +12,7 @@ cp "$from/water" "$from/water-cranelift" "$from/libwater_jit.a" "$from/libwater_
 # The licenses of the packages in the backend. The list has to fit the versions that are used.
 sed -n 's/^\([a-z0-9_-]*\) \([0-9.]*\) (.*/\1 \2/p' backend/licenses.txt | while read -r package number; do
   grep -A 1 -Fx "name = \"$package\"" backend/jit/Cargo.lock | grep -Fxq "version = \"$number\"" ||
-    { echo "backend/licenses.txt is old: $package $number. Run backend/licenses.py" >&2; exit 1; }
+    { echo "backend/licenses.txt is old: $package $number. Run backend/licenses.water" >&2; exit 1; }
 done
 cp backend/licenses.txt "$to/$name/"
 # The runtime and the library are inside the compiler, which puts them into programs.
