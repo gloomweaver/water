@@ -79,6 +79,7 @@ typedef struct Here {
   struct Hold *held_;  // the lock that this task has, see `rt_lock_enter`
   struct Chan *promised_; struct Scope *turn_;  // the results whose tasks are about to start, see `rt_task_new`; and the scope with `at_once` in which this task has a place
   int quiet_, last_;  // in a cleanup, which may wait even while all else ends; and in `main`, which ends after the others
+  int assuming_;  // in a condition of `assume`, in tests
   const char *place_;  // of the `scope.spawn` that comes next, in tests
   struct Runner *runner_; struct Home *home_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
@@ -599,6 +600,7 @@ typedef struct Hold { struct Chan *lock; int64_t changes; Str *at; Side side; Ar
 static NOINLINE _Noreturn void held_fail(const char *what);
 static inline void may_wait(const char *what) { if (__builtin_expect(here()->held_ != 0, 0)) held_fail(what); }
 
+static _Atomic int skipped;  // whether `assume` left out the input of the test that runs
 void rt_fail(const char *pos, const char *msg, int64_t n) {
   Here *h = here(); Hold *k = h->held_; if (k && k->side.c && !catch_of(h)) side_back(k->side);  // the crash is for the catch around the lock
   if (catchable(here())) crash(pos, msg, n);
@@ -1838,6 +1840,7 @@ static int line_wait_as(Line *l, pthread_mutex_t *m, Wait *w) {
 static int line_wait_turn(Line *l, pthread_mutex_t *m, int64_t *turn) { Wait w = {0}; line_in_turn(l, &w, turn); return line_wait_as(l, m, &w); }
 static char *kept_text(const char *p, int64_t n) { char *c = malloc(n + 1); if (!c) die_oom(); memcpy(c, p, n); c[n] = 0; return c; }
 static _Noreturn void crash(const char *pos, const char *msg, int64_t n) {
+  if (here()->assuming_) { here()->assuming_ = 0; skipped = 1; }
   Catch *c = catch_of(here());
   pthread_mutex_lock(&c->lock);
   int first = !c->crashed; if (first) { c->msg = kept_text(msg, n); c->len = n; c->at = kept_text(pos, strlen(pos)); c->crashed = some_end = 1; }
@@ -3709,9 +3712,14 @@ static int verbose_args;
 // `assume` in a test leaves out inputs. What the test does on its way out then does not count, such as a `mock` that
 // misses a call. `order` says to sort the lists of numbers that are made up, and with 2 also to drop what is there twice.
 enum { FINE, FAILED, SKIPPED };
-static int assuming, skipped, order, lists;
-void rt_assume(int64_t on) { assuming = on; }
-void rt_assumed(int64_t yes) { assuming = 0; if (!yes) skipped = 1; }
+static int order, lists;
+void rt_assume(int64_t on) { here()->assuming_ = on; }
+void rt_assumed(int64_t yes) { here()->assuming_ = 0; if (!yes) skipped = 1; }
+// Outside of the test's own lines, a crash ends what runs. A task that no `catch` is around cannot end the test this way.
+void rt_left_out(const char *pos) {
+  const char *msg = catchable(here()) || catcher ? "`assume` leaves out this input" : "`assume` is false in a task. Write it before the task starts, or start the task in `orders`";
+  rt_fail(pos, msg, strlen(msg));
+}
 static int64_t number_in(List *l, int64_t i, int64_t size, int64_t sign) {
   uint64_t v = 0; memcpy(&v, l->p + i * size, size); int off = 64 - 8 * size; return sign ? (int64_t)(v << off) >> off : (int64_t)v;
 }
@@ -3754,8 +3762,8 @@ enum { PROVEN = 1, SURE = 2, STRICT = 4 };
 typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; } Proof;
 typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; } Test;  // 0, 1 for a property test, 2 for a live one
 static int run_once(Test *t) {
-  jmp_buf j; pos_ = 0; skipped = lists = 0;
-  if (setjmp(j)) { Here *h = here(); memset(h, 0, offsetof(Here, runner_)); int left_out = assuming || skipped; assuming = 0; return left_out ? SKIPPED : FAILED; }
+  jmp_buf j; pos_ = 0; skipped = lists = here()->assuming_ = 0;
+  if (setjmp(j)) { Here *h = here(); int left_out = h->assuming_ || skipped; memset(h, 0, offsetof(Here, runner_)); return left_out ? SKIPPED : FAILED; }
   catcher = &j; t->fn(); catcher = 0; return skipped ? SKIPPED : FINE;
 }
 static int try_choices(Test *t, uint64_t *c, int n) {

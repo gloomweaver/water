@@ -145,7 +145,8 @@ ok    the first is the smallest
 * An input for which a condition crashes does not fit either.
 * If an input does not fit, Water sorts its lists of integers and tries again, and then without the numbers that are there twice. So sorted lists of any length come up.
 * After 20,000 inputs, it stops. If fewer than 20 did fit, the test fails and says so. If fewer than 200 did, the report has their number.
-* `assume` counts only in the test itself. In a function that it calls, nothing of it runs, and in a `catch` it is an error.
+* `assume` also counts in the functions that the test calls, in `catch` and in [`orders`](#tasks). In a task without one of these two around it, it stops the test with an error
+  if it is false. Outside of `water test`, nothing of it runs.
 * `@proof` in front of such a test shows that it holds for all values, if the solver Z3 is there. See [`std.proof`](library.md#a-test-that-is-also-a-proof).
 
 ### Shrinking
@@ -360,7 +361,6 @@ The report shows where each task was started, and which of them ran one after th
 * **The orders are the same in each run.** `orders 7..8:` runs only order 7, for a closer look.
 * **It tries orders, not all of them.** A mistake that needs a rare order can stay hidden.
 * **If all tasks wait and nothing can wake them**, the test fails and says so. Without `orders`, it would never end.
-* **`assume` of `std.proof` goes before `orders`**, because it counts only in the test itself.
 * **The block runs from the start for each order**, so make the values in it. It can read variables from outside, but not change them.
 
 ### Time

@@ -6082,9 +6082,9 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       return V(t: BOOL, r: r)
     "assume":
       let pos = args[0].value.pos
-      if g.fs[g.top].closed == "a test":
-        # The test ends if it is false. A crash in it also leaves out the input.
-        return fail("E112", pos, "`assume` does not work inside of a `catch`") if g.fs[g.top].back != ""
+      if g.testing:
+        # A crash in it also leaves out the input. If it is false, the test itself just ends, and everything else crashes.
+        let own = g.fs[g.top].closed == "a test" and g.fs[g.top].back == ""
         g.o!("call $rt_assume(l 1)")
         let from = g.fs[g.top].cleanups.len()
         let fits = expr_ty(&g, p, args[0].value, BOOL)?
@@ -6094,8 +6094,13 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
         let no = g.label!()
         g.jnz!(c.r, yes, no)
         g.place!(no)
-        g.cleanup!(0, 0)
-        g.o!("ret")
+        if own:
+          g.cleanup!(0, 0)
+          g.o!("ret")
+        else:
+          let at = g.at!(p, pos)
+          g.o!("call $rt_left_out(l {at})")
+          g.o!("hlt")
         g.place!(yes)
         return unit()
       let check = Expr(pos: pos, kind: ast.Call(of: [system(pos, "assert")], args: args))
