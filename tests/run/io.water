@@ -1,5 +1,6 @@
 import std.io as sio
 import std.mem
+import std.path
 
 struct Node:
   name: Str
@@ -64,19 +65,19 @@ fn pieces(text: Str, step: Int) -> Str | IoError:
 fn files_(dir: Str, io: cap Stdio, fs: cap Fs) -> () | FsError | IoError:
   fs.make_dir(dir)?
   io.print(str(fs.list(dir)))
-  let path = sio.join(dir, "log.txt")
-  let f = fs.create(path)?
+  let log = path.join(dir, "log.txt")
+  let f = fs.create(log)?
   with to: sio.Sink = sio.FileSink(file: f, fs: fs)
   var w = sio.Writer(size: 1000)
   for i in 0..5000:
     w.write!("line " + str(i) + "\n", to)?
   w.flush!(to)?
   fs.close(f)
-  let g = fs.append(path)?
+  let g = fs.append(log)?
   fs.write_part(g, "end")?
   fs.close(g)
 
-  let h = fs.open(path)?
+  let h = fs.open(log)?
   with from: sio.Source = sio.FileSource(file: h, fs: fs)
   var r = sio.Reader(size: 100)
   var n = 0
@@ -92,13 +93,13 @@ fn files_(dir: Str, io: cap Stdio, fs: cap Fs) -> () | FsError | IoError:
         return e
   fs.close(h)
   io.print(str(n, last))
-  let again = fs.open(path)?
+  let again = fs.open(log)?
   var text = "ab"
   var all = text
   while fs.read_next(again, &text, text.len() - 1, 7)? > 0:
     all += text[1..text.len()]
   fs.close(again)
-  io.print("{all == "ab" + fs.read(path)?} {text.len()}")
+  io.print("{all == "ab" + fs.read(log)?} {text.len()}")
   match fs.read_next(again, &text, 0, 7):
     Int -> io.print("?")
     e: FsError -> io.print(e.msg.replace(dir, "DIR"))
@@ -106,24 +107,19 @@ fn files_(dir: Str, io: cap Stdio, fs: cap Fs) -> () | FsError | IoError:
     Str -> io.print("?")
     e: FsError -> io.print(e.msg.replace(dir, "DIR"))
 
-  fs.make_dir(sio.join(dir, "a"))?
-  fs.rename(path, sio.join(dir, "b"))?
-  io.print(str(fs.list(dir), fs.info(sio.join(dir, "b"))?.size, fs.info(dir)?.is_dir, fs.info(dir)?.modified > 0))
+  fs.make_dir(path.join(dir, "a"))?
+  fs.rename(log, path.join(dir, "b"))?
+  io.print(str(fs.list(dir), fs.info(path.join(dir, "b"))?.size, fs.info(dir)?.is_dir, fs.info(dir)?.modified > 0))
   match fs.remove(dir):
     () -> io.print("?")
     FsError.Exists -> io.print("not empty")
     e: FsError -> io.print(e.msg)
-  match fs.open(path):
+  match fs.open(log):
     File -> io.print("?")
     e: FsError -> io.print(e.msg.replace(dir, "DIR"))
   for x in fs.list(dir)?:
-    fs.remove(sio.join(dir, x))?
+    fs.remove(path.join(dir, x))?
   fs.remove(dir)
-
-fn paths(io: cap Stdio):
-  for p in ["a/b/c.txt", "/a", "a", "/", "", "a//b//", ".config", "x.tar.gz", "a.b/c"]:
-    io.print(str([p], [sio.parent(p)], [sio.name(p)], [sio.extension(p)]))
-  io.print(str([sio.join("a", "b"), sio.join("a/", "b"), sio.join("a", "/b"), sio.join("", "b"), sio.join("a", "")]))
 
 fn main(io: cap Stdio, fs: cap Fs, clock: cap Clock, env: cap Env) -> () | FsError | IoError:
   pools(io)
@@ -131,8 +127,7 @@ fn main(io: cap Stdio, fs: cap Fs, clock: cap Clock, env: cap Env) -> () | FsErr
   for step in [1, 2, 7, 1000]:
     io.print(str(pieces("abcdef\r\n\n\rx\nlast", step)))
   io.print(str(pieces("abc" + "x".repeat(50), 7)))
-  paths(io)
   let tmp = match env.get("TMPDIR"):
     s: Str -> s
     _ -> "/tmp"
-  files_(sio.join(tmp, "water-io-" + str(clock.now())), io)
+  files_(path.join(tmp, "water-io-" + str(clock.now())), io)

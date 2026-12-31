@@ -9,6 +9,7 @@ fixes things.
 
 * `NetError` has a new member, `Untrusted`. A `match` that names every member needs it too.
 * An expression can have at most 500 operators. More than about 900 crashed the compiler.
+* `std.io` has no `join`, `name`, `parent` and `extension` any more. They are in `std.path`, where `extension` is `ext`. `path.parent("a")` is `.`, and not an empty text.
 
 **New:**
 
