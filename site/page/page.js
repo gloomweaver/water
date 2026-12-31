@@ -578,7 +578,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
 // Proofs. A search for 10, the list with which the compiler shows what is wrong, and the two numbers that Z3 finds
 {
   const BAD = ERR.sorted_bad.match(/xs = \[(.*?)\]\s+x = (-?\d+)/),
-    PAIR = ["x1", "x2"].map((x) => ERR.middle.match(`\\(${x} (\\d+)\\)`)[1]),
+    PAIR = ["x1", "x2"].map((x) => ERR.middle[0].match(`\\(${x} (\\d+)\\)`)[1]),
     LIST = [2, 3, 5, 7, 9, 12, 14, 17],
     few = BAD[1].split(", ").map(Number),
     // The list, what is looked for, and where low, high and mid are
@@ -590,47 +590,69 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
       // Not to scale, or the first one could not be seen
       [[5, 85, 92], 85, 3, 3],
     ],
+    // With `fix it`, the last glass has a number between the two
+    LAST = [92, 45],
     names = [`a = ${PAIR[0]}`, `b = ${PAIR[1]}`, "a + b"],
+    fix = $("#fix"),
     // The number at the bottom, so that glasses for negative ones have a height, too
     base = (xs, x) => (Math.min(...xs, x) > 0 ? 0 : Math.min(...xs, x) - 3),
     sign = (n) => ("" + n).replace("-", "\u2212"),
     box = $("#stairs .steps");
-  let full = [], // when each glass began to fill
+  let fixed = 0,
+    last = LAST[0],
+    full = [], // when each glass began to fill
     was;
-  const st = film($("#stairs canvas"), "stairs", () => {
+  const st = film($("#stairs canvas"), "stairs", (dt) => {
     const [xs, x] = AT[cur.proof],
       high = (v) => (v - base(xs, x)) / (Math.max(...xs, x) - base(xs, x));
+    last = calm.matches ? LAST[fixed] : mix(last, LAST[fixed], 1 - Math.exp(-6 * dt));
+    if (cur.proof == 4) return [3, high(85), ...xs.flatMap((v, k) => [high(k == 2 ? last : v), prog(full[k], 0.6)])];
     return [xs.length + (xs == few), high(x), ...xs.flatMap((v, k) => [high(v), prog(full[k], 0.6)])];
   }, 2400);
+  const broken = '<span class="stamp broken">broken</span>';
   const SAY = [
     stamp("true") + "nothing was looked at. both sides are empty, so nothing in them is wrong.",
     stamp("still true") + "9 is less than 10. the list is sorted, so all before it are less, too. low goes behind it.",
     stamp("true at the end") + "the sides meet, and 10 is in neither. so <code>None</code> is right, for every sorted list.",
     stamp("fails") + `one character too much. when low and high meet, the loop goes on and wants xs[${few.length}], which is not there.`,
-    stamp("sat") + "found two. with <code>a + (b - a) / 2</code>, each question like this gets <code>unsat</code>: there are none. that is the proof.",
+    broken + "these two numbers are too large together.",
+    stamp("proven") + "no numbers break it.",
   ];
   $("#proofsay").innerHTML = SAY.map((s) => `<p class="say">${s}</p>`).join("");
   $("#prooferr").innerHTML = errhtml(ERR.sorted_bad).replace("FAIL", "<b>$&</b>");
   for (const e of $$(".proven")) e.innerHTML = errhtml(ERR.sorted).replace("(proven)", "<b>$&</b>");
-  const [version, ...asked] = ERR.middle.split("\n");
-  $("#proofs .app span").textContent = version;
-  $("#z3").innerHTML = lines(esc(asked.join("\n"))
+  $("#proofs .app span").textContent = ERR.middle[0].split("\n")[0];
+  $$("#z3 pre").forEach((e, k) => (e.innerHTML = lines(esc(ERR.middle[k].replace(/.*\n/, ""))
     // Broken where one would do it by hand
     .replace(/(\(assert \(not \(and) (\(.*?\d\) \w+\)) /, "$1\n  $2\n  ")
-    .replace(/^;.*|\u2026/gm, '<i class="note">$&</i>')
-    .replace(/^sat$/m, stamp("sat")));
+    .replace(/^sat$/m, '<b>$&</b>  <i class="note">; yes, these two break it</i>')
+    .replace(/^unsat$/m, '<b>$&</b>  <i class="note">; no such numbers</i>')
+    .replace(/^;.*|\u2026/gm, '<i class="note">$&</i>'))));
+  // The line changes in the code, and all that follows from it in the picture, the question and the answer
+  fix.onclick = () => {
+    fixed = 1 - fixed;
+    fix.textContent = fixed ? "break it again" : "fix it";
+    for (const e of [$("#middle"), $("#z3")]) [...e.children].forEach((it, k) => (it.hidden = k != fixed));
+    $("#middle").classList.add("changed");
+    on.proof(4);
+  };
   on.proof = (i) => {
     const [xs, x, low, high, mid] = AT[i],
       places = xs.length + (xs == few),
       left = (k) => 4.5 + (91 * k) / places,
       known = (k) => k < low || k >= high;
+    names[2] = fixed ? "a + (b \u2212 a) / 2" : "a + b";
     if (xs != was) {
       full = [];
-      box.innerHTML = xs.map((v, k) => `<span style="left:${left(k + 0.5)}%;top:82%" class="${i == 4 && k == 2 ? "bad" : ""}">${i == 4 ? names[k] : sign(v)}</span>`).join("") +
+      box.innerHTML = xs.map((v, k) => `<span style="left:${left(k + 0.5)}%;top:82%" class="${i == 4 && k == 2 ? (fixed ? "third" : "third bad") : ""}">${i == 4 ? names[k] : sign(v)}</span>`).join("") +
         (xs == few ? `<span class="bad" style="left:${left(few.length + 0.5)}%;top:82%">?</span>` : "") +
         `<span class="want" style="left:${left(0)}%;top:${78 - (62 * (x - base(xs, x))) / (Math.max(...xs, x) - base(xs, x))}%">${i == 4 ? "the largest Int" : "x = " + sign(x)}</span>` +
         '<span class="mid"></span><span class="at"></span><span class="at high"></span>';
       was = xs;
+    } else if (i == 4) {
+      const e = $$("span", box)[2];
+      e.textContent = names[2];
+      e.classList.toggle("bad", !fixed);
     }
     // One after another, from the outside to where the sides end
     const start = now() + 0.35;
@@ -645,7 +667,7 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     m.textContent = mid == null ? "" : "mid";
     m.style.cssText = `left:${left((mid ?? 0) + 0.5)}%;top:91%`;
     m.classList.toggle("bad", i == 3);
-    $$("#proofsay p").forEach((p, k) => (p.style.visibility = k == i ? "" : "hidden"));
+    $$("#proofsay p").forEach((p, k) => (p.style.visibility = k == (i == 4 ? i + fixed : i) ? "" : "hidden"));
     touch();
   };
   st.first = () => on.proof(cur.proof);
@@ -976,8 +998,43 @@ addEventListener("load", async () => {
   cv.onkeyup = free;
 }
 
-// Arena
+// Memory. In the first three tabs a bubble is a value, which goes from one place to the next as the program does with it (`water ir` shows
+// that). In the others it is a letter
 {
+  // Each stop is when it is there, and x and y as parts of the picture. A value ends at `end`
+  const SCENES = [
+    {
+      rooms: [0.66, 0.72],
+      tags: [["greeting", 0.33, 0], ["caller", 0.86, 0]],
+      all: [
+        { name: "parts", at: [[0.2, 0.14, 0.54]], end: 4.3 },
+        { name: "line", at: [[1, 0.33, 0.54]], end: 3.7 },
+        { name: "result", at: [[1.8, 0.52, 0.54], [2.6, 0.52, 0.54], [3.3, 0.86, 0.54]], end: 6.4 },
+      ],
+      long: 7.6,
+    },
+    {
+      rooms: [0.7, 0.76],
+      tags: [["crew", 0.14, 1], ["race", 0.35, 1], ["trip", 0.56, 1], ["count", 0.88, 1]],
+      all: [
+        { name: "Ada Bo", at: [[0.2, 0.14, 0.46], [1.1, 0.14, 0.46], [1.8, 0.88, 0.46], [2.5, 0.88, 0.46], [3.2, 0.14, 0.46], [4.9, 0.14, 0.46], [5.6, 0.56, 0.46]], end: 7 },
+        { name: "Ada Bo", born: true, at: [[3.7, 0.14, 0.46], [4.4, 0.35, 0.46]], end: 7.5 },
+      ],
+      long: 8.8,
+    },
+    {
+      rooms: [0.3, 0.7],
+      tags: [["letters", 0.15, 0], ["words", 0.85, 0], ["", 0.5, 1]],
+      all: [
+        { name: "text", at: [[0.2, 0.5, 0.46]], end: 5.6 },
+        { name: "", small: true, born: true, at: [[1.1, 0.5, 0.46], [1.8, 0.15, 0.54]], end: 3.6 },
+        { name: "", small: true, born: true, at: [[1.5, 0.5, 0.46], [2.2, 0.85, 0.54]], end: 4.6 },
+      ],
+      // How many handles there are, since when
+      count: [[0.4, 1], [1.1, 2], [1.5, 3], [3.6, 2], [4.6, 1], [5.6, 0]],
+      long: 7,
+    },
+  ];
   const TX = Object.keys(REC.longest);
   let k = 0,
     at = now(),
@@ -989,6 +1046,28 @@ addEventListener("load", async () => {
     $$("i", box).forEach((e) => e.remove());
     letters = [];
     if (!st) return;
+    const scene = SCENES[cur.mem];
+    $$(".tag", box).forEach((e) => e.remove());
+    if (scene) {
+      const W = box.clientWidth,
+        H = box.clientHeight,
+        big = Math.min(38, W * 0.084);
+      for (const [name, x, low] of scene.tags) {
+        const e = document.createElement("span");
+        e.className = "tag";
+        e.textContent = name;
+        e.style.cssText = `left:${x * 100}%;${low ? "bottom" : "top"}:16px`;
+        box.append(e);
+      }
+      letters = scene.all.map((v, n) => {
+        const e = document.createElement("i");
+        e.className = "name";
+        e.textContent = v.name;
+        box.append(e);
+        return { ...v, n, e, r: v.small ? big * 0.42 : big, W, H };
+      });
+      return;
+    }
     const words = TX[k].split(" "),
       W = box.clientWidth,
       H = box.clientHeight,
@@ -1032,14 +1111,40 @@ addEventListener("load", async () => {
     $("canvas", box),
     "bubbles",
     (dt) => {
-      const esc = cur.arena == 1,
+      const esc = cur.mem == 4,
+        scene = SCENES[cur.mem],
         a = calm.matches ? 1.5 : now() - at,
         t = calm.matches ? 2 : now(),
         T = 3.4,
         soft = 1 - Math.exp(-7.7 * dt);
       // Then it starts again
-      if (a > T + 2.2 && !esc) at = now();
+      if (a > (scene?.long ?? T + 2.2) && !esc && !calm.matches) at = now();
+      if (scene) {
+        // Without motion: what there is before anything ends
+        const when = calm.matches ? scene.all.at(-1).at.at(-1)[0] : now() - at;
+        if (scene.count) $(".tag:last-of-type", box).textContent = ((n) => n + (n == 1 ? " handle" : " handles"))(scene.count.findLast(([t]) => t <= when)?.[1] ?? 0);
+        return [
+          scene.rooms[0] * box.clientWidth,
+          scene.rooms[1] * box.clientWidth,
+          ...letters.flatMap((l) => {
+            const up = l.born ? +(when >= l.at[0][0]) : clamp((when - l.at[0][0]) / 0.5),
+              pop = clamp((when - l.end) / 0.6),
+              k = Math.max(0, l.at.findLastIndex(([t]) => t <= when)),
+              from = l.at[k],
+              to = l.at[k + 1] ?? from,
+              part = to == from ? 0 : step(0, 1, (when - from[0]) / (to[0] - from[0])),
+              x = mix(from[1], to[1], part) * l.W + Math.sin(t * 0.9 + l.n * 2.1) * 1.6,
+              y = mix(from[2], to[2], part) * l.H + (1 - step(0, 1, up)) * 60 - Math.sin(part * Math.PI) * 16 * Math.sign(Math.abs(to[1] - from[1])) + Math.sin(t * 1.6 + l.n) * 2.4;
+            l.e.style.left = x + "px";
+            l.e.style.top = y + "px";
+            l.e.style.opacity = pop > 0 || up <= 0 ? 0 : up;
+            return up <= 0 ? [] : [x, y, l.r, pop];
+          }),
+        ];
+      }
       return [
+        box.clientWidth,
+        box.clientWidth,
         ...letters.flatMap((l) => {
           const up = clamp((a - l.n * 0.035) / 0.5),
             pop = esc || calm.matches ? 0 : clamp((a - T - 0.25 * ((l.n * 0.618) % 1)) / 0.6),
@@ -1060,29 +1165,33 @@ addEventListener("load", async () => {
     },
     2400,
   );
-  st.first = () => (at = now());
   new ResizeObserver(lay).observe(box);
-  lay();
-  on.arena = async (i) => {
+  $("#buberr").innerHTML = errhtml(ERR.arena_bad);
+  const long = async () => stamp("returns " + ((await live("longest", [TX[k]])) ?? REC.longest[TX[k]])) + "the number leaves. the words are freed together.",
+    SAY = [
+      stamp(`returns "${REC.memory[0]}"`) + "the result goes to the caller. <code>line</code> and <code>parts</code> are freed at the end of the function.",
+      stamp("one copy") + "<code>count</code> only reads, so it looks at the list itself. <code>race</code> gets a copy, since <code>crew</code> is needed again. <code>trip</code> takes it: after that, nobody needs it.",
+      stamp("one text, three handles") + "tasks share no variables, but they can read what is in an <code>Arc</code>. the last handle frees it.",
+      "",
+      stamp("does not compile") + "the words would be gone before anyone read them.",
+    ];
+  $("#bubsay").innerHTML = SAY.map((s) => `<p class="say">${s}</p>`).join("");
+  const says = $$("#bubsay p");
+  on.mem = async (i) => {
     at = now();
-    const e = $("#buberr");
-    e.hidden = !i;
-    e.innerHTML = errhtml(ERR.arena_bad);
-    $("#lifetimes .again").hidden = i == 1;
-    $("#lifetimes .try").innerHTML = i
-      ? "<code>words</code> tries to return them."
-      : "<code>longest</code> splits a text into words. <b>watch where they go.</b>";
-    $("#bubsay").innerHTML = i
-      ? stamp("does not compile") + "the words would be gone before anyone read them."
-      : stamp("returns " + ((await live("longest", [TX[k]])) ?? REC.longest[TX[k]])) + "the number leaves. the words are freed together.";
-    touch();
-  };
-  again.arena = () => {
-    k = (k + 1) % TX.length;
+    says.forEach((p, n) => (p.style.visibility = n == i ? "" : "hidden"));
+    const b = $("#lifetimes .again");
+    b.style.visibility = i == 4 ? "hidden" : "";
+    b.textContent = i == 3 ? "next" : "replay";
     lay();
-    on.arena(0);
+    touch();
+    if (i == 3) says[3].innerHTML = await long();
   };
-  st.first = () => on.arena(cur.arena);
+  again.mem = () => {
+    if (cur.mem == 3) k = (k + 1) % TX.length;
+    on.mem(cur.mem);
+  };
+  st.first = () => on.mem(cur.mem);
 }
 
 // Tasks. The times are the ones in tasks.water: 300, 900 and 1500 ms
@@ -1298,6 +1407,91 @@ ready.then(() => {
   strip("ripple", 320, 28, 48, "--ripple");
   strip("ring", 88, 88, 20, "--ring");
 });
+// Under the pointer or the focus, this water moves by itself: `swell` in ripple.water, drawn over the word's own strip while it lasts
+{
+  const cv = document.createElement("canvas"),
+    MORE = 9,
+    Z = Math.min(devicePixelRatio, 2);
+  cv.className = "swell";
+  cv.ariaHidden = "true";
+  let on, w, h, began, last, open,
+    held = false,
+    force = 0,
+    from = 0,
+    x = 0,
+    y = 0,
+    to = [0, 0];
+  const frame = async () => {
+    const t = now(),
+      dt = Math.min(0.05, t - last),
+      soft = 1 - Math.exp(-12 * dt);
+    last = t;
+    force = mix(force, +held, 1 - Math.exp(-(held ? 9 : 4.5) * dt));
+    x = mix(x, to[0], soft);
+    y = mix(y, to[1], soft);
+    if (!held && force < 0.02) {
+      on.classList.remove("awake");
+      cv.remove();
+      on = null;
+      return;
+    }
+    requestAnimationFrame(frame);
+    if (open) return;
+    open = true;
+    const wide = w + 2 * MORE,
+      size = [Math.round(wide * Z), Math.round((h + 2 * MORE) * Z)],
+      whose = on,
+      done = await art.draw(-1, { pic: "swell", w: size[0], h: size[1], wide, t: 0, numbers: [MORE, ((t / 3.6) % 1) * 2 * Math.PI, x, y, force, from, t - began] });
+    open = false;
+    if (!done?.pixels || on != whose) return;
+    if (cv.width != size[0] || cv.height != size[1]) [cv.width, cv.height] = size;
+    cv.getContext("2d").putImageData(new ImageData(done.pixels, ...size), 0, 0);
+    if (!cv.parentNode) on.append(cv);
+    on.classList.add("awake");
+  };
+  const enter = (m, px, py) => {
+    const r = m.getBoundingClientRect(),
+      idle = !on;
+    if (on != m) {
+      on?.classList.remove("awake");
+      cv.remove();
+      force = 0;
+    }
+    [w, h] = [r.width, r.height];
+    to = [px - r.left, py - r.top];
+    [x, y] = to;
+    from = x;
+    began = now();
+    held = true;
+    on = m;
+    if (idle) {
+      last = began;
+      requestAnimationFrame(frame);
+    }
+  };
+  const at = (e) => (calm.matches ? null : e.target.closest?.(".stamp,mark,#key"));
+  document.addEventListener("pointerover", (e) => {
+    const m = at(e);
+    if (m && !m.contains(e.relatedTarget)) enter(m, e.clientX, e.clientY);
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (!held || !on.contains(e.target)) return;
+    const r = on.getBoundingClientRect();
+    to = [e.clientX - r.left, e.clientY - r.top];
+  }, { passive: true });
+  document.addEventListener("pointerout", (e) => {
+    if (on?.contains(e.target) && !on.contains(e.relatedTarget)) held = false;
+  });
+  document.addEventListener("focusin", (e) => {
+    const m = at(e);
+    if (!m?.matches(":focus-visible")) return;
+    const r = m.getBoundingClientRect();
+    enter(m, r.left + r.width / 2, r.top + r.height / 2);
+  });
+  document.addEventListener("focusout", (e) => {
+    if (on?.contains(e.target)) held = false;
+  });
+}
 document.addEventListener("pointerover", (e) => {
   const m = e.target.closest?.(".stamp,mark,#key");
   if (!m || calm.matches || m.contains(e.relatedTarget)) return;

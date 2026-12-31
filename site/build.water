@@ -146,7 +146,7 @@ fn built(set: Setup, compiler: Str, sys: cap System) -> [json.Member] | common.F
   work.push!(Work(source: "{compiler}/live.water", runtime: "site/wasm/wasm.c", options: ["-O2"], stack: 8))
   work.push!(Work(source: "site/wasm/alone.c"))
   work.append!(live.map(n => Work(source: "{set.programs}/{n}.water")))
-  for n in ["tasks", "waves", "uploads", "guard_d", "litres", "notes"]:
+  for n in ["tasks", "waves", "uploads", "guard_d", "litres", "notes", "owner", "lent", "shared"]:
     work.push!(Work(source: "{set.programs}/{n}.water"))
   path.make_dirs("{set.out}/bin")?
   with scope = Scope.default()
@@ -247,6 +247,9 @@ fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
       if m >> i & 1 == 1:
         args.append!(drinks[i])
     menu.push!(common.member("{m}", run(set, "menu", args, [])?))
+  var memory = []
+  for name in ["owner", "lent", "shared"]:
+    memory.push!(run(set, name, [], [])?)
   var longest = []
   for line in ["still waters run deep", "a drop in the ocean", "come hell or high water"]:
     longest.push!(common.member(line, run(set, "longest", [line], [])?))
@@ -267,6 +270,7 @@ fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
       json.Member(key: "min", value: numbers(set, "tank", "41 60")?),
       json.Member(key: "fix", value: numbers(set, "tank_fixed", "41 60")?)
     ]),
+    json.Member(key: "memory", value: common.list(memory)),
     common.member("longest", longest),
     json.Member(key: "tasks", value: common.list(run(set, "tasks", [], [])?.split("\n"))),
     common.member("errs", [
@@ -385,13 +389,14 @@ fn says(set: Setup, command: Str, name: Str, shown: Str, fs: cap Fs, proc: cap P
 
 fn messages(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> json.Json | common.Fail:
   let ugly = "{set.out}/ugly.water"
+  fs.write("{set.programs}/middle_fixed.water", fs.read("site/programs/middle.water")?.replace("(a + b) / 2", "a + (b - a) / 2"))?
   fs.write(ugly, region(set, "ugly", "ugly")? + "\n")?
   let _ = proc.output([set.water, "fmt", ugly])?
   json.Json(value: [
     common.member("menu_b", says(set, "check", "menu_b", "menu")?),
     common.member("duck_bad", says(set, "check", "duck_bad", "duck")?),
     common.member("arena_bad", says(set, "check", "arena_bad", "words")?),
-    common.member("middle", questions(set)?),
+    json.Member(key: "middle", value: common.list([questions(set, "middle", 1, "a + b")?, questions(set, "middle_fixed", 4, "b - a, half of it, and a + that")?])),
     common.member("tool0", says(set, "run", "hello", "")?),
     common.member("tool1", says(set, "check", "tap", "tap")?),
     common.member("tool2", says(set, "test", "hello", "")?),
@@ -433,7 +438,6 @@ fn proofs(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail
   let bad = fs.read("site/programs/sorted_bad.txt")?.trim()
   if proc.capture(["z3", "--version"], "") is Output:
     # As the page says, `middle` holds without the sum
-    fs.write("{set.programs}/middle_fixed.water", fs.read("site/programs/middle.water")?.replace("(a + b) / 2", "a + (b - a) / 2"))?
     for name in ["tank_proof", "middle_fixed"]:
       let text = says(set, "test", name, "")?
       return common.Failed(msg: text) if not text.contains("(proven)")
@@ -450,9 +454,10 @@ fn tested(set: Setup, name: Str, fs: cap Fs, proc: cap Proc) -> Str | common.Fai
   "$ water test search.water\n{says(set, "test", name, "search")?}"
 fn same(file: Str, old: Str, new: Str) -> () | common.Fail:
   return common.Failed(msg: "{file} has changed:\n{new}") if new != old
-# What the compiler asks Z3 about `a + b`, and the answer, from middle.txt. With Z3 it looks if that is still so.
-fn questions(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> Str | common.Fail:
-  let text = fs.read("site/programs/middle.txt")?.trim()
+# One of the questions of the compiler to Z3 about a program, and the answer, from middle.txt or middle_fixed.txt. With Z3 it looks if that is
+# still so. `sums` says what is worked out before the question.
+fn questions(set: Setup, name: Str, number: Int, sums: Str, fs: cap Fs, proc: cap Proc, env: cap Env) -> Str | common.Fail:
+  let text = fs.read("site/programs/{name}.txt")?.trim()
   let version = proc.capture(["z3", "--version"], "") else(_):
     return text
   # A program in the place of Z3 that only says what it was asked. `water test` shows that.
@@ -460,36 +465,41 @@ fn questions(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> Str | comm
   path.make_dirs(dir)?
   fs.write("{dir}/z3", "#!/bin/sh\ncat >&2\n")?
   let _ = proc.output(["chmod", "+x", "{dir}/z3"])?
-  let asked = proc.execute(Command(words: [set.water, "test", "middle.water"], dir: set.programs, env: ["PATH={dir}:{env.get("PATH") ?? ""}"]))?
+  let asked = proc.execute(Command(words: [set.water, "test", "{name}.water"], dir: set.programs, env: ["PATH={dir}:{env.get("PATH") ?? ""}"]))?
   let all = "{asked.out}{asked.err}"
   let from = all.find("(set-option") ?? 0
   let input = all[from..(all.find("(echo \"#end\")") ?? from)]
   let answer = proc.capture(["z3", "-in", "-smt2"], input)?.out
-  let new = shorter(version.out, input, answer)
+  let new = shorter(version.out, input, answer, number, sums)
   let numbers = re"^Z3 .*|\(x\d+ \d+\)"
   if numbers.replace(new, "") != numbers.replace(text, ""):
-    return common.Failed(msg: "middle.txt has changed:\n{new}")
+    return common.Failed(msg: "{name}.txt has changed:\n{new}")
   text
-# The first question of a proof: what it is about, without the lines that say how large an `Int` can be, and the answer. `…` is where something is left out.
-fn shorter(version: Str, input: Str, answer: Str) -> Str:
+# A question of a proof: what it is about, without the lines that say how large an `Int` can be and the questions before, and the answer. `…` is
+# where something is left out.
+fn shorter(version: Str, input: Str, answer: Str, number: Int, sums: Str) -> Str:
   let lines = input.split("\n")
-  let values = lines.filter(l => l.starts_with("(declare-const "))
-  let ask = lines.position(l => l.contains("(echo \"#1\")")) ?? 0
-  let known = lines[(lines.position(l => l.contains("(declare-const x2")) ?? 0) + 2..ask].filter(l => not l.starts_with("(push)"))
-  let question = lines[ask].replace("(push)(echo \"#1\")", "").replace("(check-sat)", "")
-  let said = answer[(answer.find("#1\n") ?? 0) + 3..]
+  let ask = lines.position(l => l.contains("(echo \"#{number}\")")) ?? 0
+  var known = []
+  for l in lines[lines.position(l => l.starts_with("(declare-const ")) ?? 0..ask]:
+    if l.starts_with("(declare-") or l.starts_with("(define-") or l.starts_with("(assert (and t3 "):
+      known.push!(l)
+    else if known.len() > 0 and l.starts_with("(assert ") and not known[known.len() - 1].ends_with("…"):
+      known[known.len() - 1] += " …"
+  let question = lines[ask].replace("(push)(echo \"#{number}\")", "").replace("(check-sat)", "")
+  let said = answer[(answer.find("#{number}\n") ?? 0) + 3..]
   [
     version.split(" ")[0..3].join(" ").replace(" version", ""),
     "; a and b",
-    values.join(" …\n") + " …",
+    ..known[0..2],
     "; what `assume` says",
-    known[0..known.len() - 1].join("\n"),
-    "; a + b",
-    known[known.len() - 1],
+    ..known[2..4],
+    "; {sums}",
+    ..known[4..],
     "; can it be too large or too small?",
     question,
     "(check-sat)\n",
-    said[0..(said.find("))") ?? 0) + 2]
+    if said.starts_with("unsat") then "unsat" else said[0..(said.find("))") ?? 0) + 2]
   ].join("\n")
 
 # ------------------------------------------------------------- the page
@@ -593,7 +603,7 @@ fn body(set: Setup, fs: cap Fs) -> Str | common.Fail:
 
 # How many letters of code fit into a line at every width of a computer's window, in columns and next to a terminal
 fn room(from: Str) -> Int:
-  if from.contains("side said") then 66 else if from.contains("wire") then 72 else if from.contains("both") or from.contains("class=\"side\"") then 56 else 104
+  if from.contains("side said") then 66 else if from.contains("wire") then 72 else if from.contains("plumb") then 62 else if from.contains("both") or from.contains("class=\"side\"") then 56 else 104
 fn fits(name: Str, block: Str, room: Int) -> () | common.Fail:
   for line in block[(block.find(">") ?? 0) + 1..].replace("</pre>", "").split("\n"):
     let wide = line.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", " ").replace("&amp;", "&").len()

@@ -49,3 +49,57 @@ struct Ring:
         let ring = maths.fade(d * d) + 0.5 * maths.fade((d + 2.0) * (d + 2.0))
         pixels.push!(see_through(0.4, ring * (1.0 - age) * 0.16 * maths.smooth(1.0, 0.9, far)))
     pixels
+
+# The strip under the pointer. It comes alive: a wave starts where the pointer came in, and the surface leans toward it. `more` is how much
+# room there is around the strip
+@numbers
+struct Swell:
+  more: F64
+  turn: F64
+  # The pointer, and how much it does
+  x: F64
+  y: F64
+  force: F64
+  # Where the wave began, and when
+  from: F64
+  age: F64
+
+  fn paint(self, s: ink.Sheet) -> [U32]:
+    let high = s.h - 2.0 * self.more
+    let wide = s.w - 2.0 * self.more
+    let turn = self.turn
+    let front = self.age * 330.0
+    let fading = maths.fade(self.age * 1.5) * 4.6
+    # What only depends on the place from left to right: the two surfaces, and the light
+    var tops = []
+    var bottoms = []
+    var lights = []
+    for i in 0..s.wide:
+      let x = (F64(i) + 0.5) / s.z - self.more
+      let a = x / 320.0 * 6.2831853
+      let far = maths.abs(x - self.from)
+      let wave = if far < front then fading * maths.wave((front - far) * 0.13) * maths.smooth(0.0, 26.0, front - far) else 0.0
+      let near = maths.fade((x - self.x) * (x - self.x) / 900.0) * self.force
+      let calm = self.force * 0.9 * maths.wave(x * 0.09 - turn * 5.0)
+      let up = 1.0 - maths.hold(self.y / high, 0.0, 1.0)
+      let sides = maths.smooth(0.0, 9.0, x) * maths.smooth(0.0, 9.0, wide - x)
+      tops.push!(1.6 + 0.9 * maths.wave(a * 9.0 + turn) + 0.6 * maths.wave(a * 23.0 - turn * 2.0) - sides * (wave + calm + near * (2.0 + 5.0 * up)))
+      bottoms.push!(high - 1.6 - 0.9 * maths.wave(a * 8.0 - turn) - 0.6 * maths.wave(a * 21.0 + turn * 2.0) + sides * (near * (7.0 - 5.0 * up) - wave * 0.8 - calm))
+      lights.push!(0.3 * near + 0.07 * maths.abs(wave) + 0.1 * self.force)
+    var pixels = []
+    for j in 0..s.tall:
+      let y = (F64(j) + 0.5) / s.z - self.more
+      for i in 0..s.wide:
+        let x = (F64(i) + 0.5) / s.z - self.more
+        let edge = min(min(y - tops[i], bottoms[i] - y), min(x + 0.5, wide + 0.5 - x))
+        if edge <= 0.0:
+          pixels.push!(U32(0))
+          continue
+        let a = x / 320.0 * 6.2831853
+        let bend = maths.wave(a * 7.0 + y * 0.21 - turn) + 0.8 * maths.wave(a * 12.0 - y * 0.3 + turn * 2.0)
+        let ray = 1.0 - maths.abs(maths.wave(a * 5.0 + y * 0.13 + 1.25 * bend + turn))
+        let line = ray * ray * ray * ray
+        let rim = maths.smooth(2.6, 0.4, min(y - tops[i], bottoms[i] - y))
+        let light = lights[i]
+        pixels.push!(see_through((0.22 + light) * line + 0.6 * rim + 0.3 * light, maths.hold(edge * s.z, 0.0, 1.0) * (0.36 + light * 0.6 + 0.16 * line + 0.3 * rim)))
+    pixels

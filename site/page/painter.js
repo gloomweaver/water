@@ -1,6 +1,6 @@
 // The pictures come from art.water, compiled to WebAssembly. This part only passes numbers in and pixels out. It runs in the page,
 // and in workers, which are started with the same text.
-const PICTURES = "sea liquid glasses pipe tubes tank lanes clock disk bubbles tape lift stairs duck plumbing ripple ring".split(" ");
+const PICTURES = "sea liquid glasses pipe tubes tank lanes clock disk bubbles tape lift stairs duck plumbing ripple ring swell".split(" ");
 // One canvas for all pictures that can be seen, so that they and the page are in the same frame. Water writes the program for the GPU,
 // too, and tells which shapes are in a picture
 function webgl(cv) {
