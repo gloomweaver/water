@@ -1092,8 +1092,8 @@ addEventListener("load", async () => {
     e.innerHTML = e.innerHTML.split("\n").map((l) => `<span class="line">${l}</span>`).join("\n");
     return $$(".line", e);
   });
-  // Editors show this behind a line that copies, with the same word
-  code[3][6].classList.add("copies");
+  // Editors show this behind a value that is copied, with the same word
+  $("i:last-of-type", code[3][6]).insertAdjacentHTML("beforebegin", '<b class="copies"></b>');
   // Lights up the one that runs, `when` seconds after the start
   const light = (lines, when) => {
     const runs = calm.matches ? -1 : (lines.findLast(([t]) => t <= when)?.[1] ?? -1);
