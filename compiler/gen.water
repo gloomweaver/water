@@ -630,6 +630,11 @@ fn is_branch(e: Expr) -> Bool:
   match e.kind:
     ast.If | ast.Match | ast.Catch -> true
     _ -> false
+# Sets `tail` of the statement, and gives what it was. A condition or the subject of a `match` can have blocks of its own, and the others
+# run after them.
+fn ends(g: inout Gen, yes: Bool) -> Bool:
+  let n = g.fs[g.top].uses.len()
+  if n == 0 then false else replace(&g.fs[g.top].uses[n - 1].tail, yes)
 fn declares(s: Stmt) -> Bool:
   match s.kind:
     ast.Let | ast.With | ast.WithValue -> true
@@ -1829,7 +1834,9 @@ fn chooses_last(b: [Stmt]) -> Bool:
 fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
   let mix = takes_mix(&g, want)
   let from = g.fs[g.top].cleanups.len()
+  let tail = ends(&g, false)
   let cond = expr_ty(&g, p, i.cond[0], BOOL)?
+  ends(&g, tail)
   let c = g.close!(from, cond)
   var w = want
   if i.other.is_empty():
@@ -2869,7 +2876,9 @@ fn payload(g: inout Gen, v: V, t: Int) -> V:
 
 fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Error:
   let mix = takes_mix(&g, w)
+  let tail = ends(&g, false)
   var v = expr(&g, p, m.of[0], ANY)?
+  ends(&g, tail)
   return v if v.t == NEVER
   if v.shared == VAR:
     v = settle(&g, v, m.of[0], walk.of_arms(m.arms))
@@ -2900,7 +2909,9 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       of.reg = 0
       of = g.temp!(of)
     test_pattern(&g, p, a.pat, pats[i], of, tag, ms, nexts[i])?
+    ends(&g, false)
     test_guard(&g, p, a.guard, nexts[i])?
+    ends(&g, tail)
     var r = unit()
     let _ = debug.part(&g, p, a.body.pos)
     if not a.block and a.role == 0 and g.probe.step > 0 and g.fs[g.top].sym == g.probe.sym:
