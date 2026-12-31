@@ -22,6 +22,9 @@ fixes things.
   Completion has the names of arguments, `true` and `false`, the members of an `enum`, capabilities behind `cap`, and units such as `10.ms`. Every one of them says what it does.
 * **Macros in editors:** `note.to_json()` and all else that a macro makes shows in completion, with its parameters and "Made by `@json`", and "go to definition" leads to the `@json`.
   Inside of a macro such as `routes`, completion has your own names first, and none that only the code of the macro uses.
+* **Words of a macro:** `@keywords("GET", "POST")` before a `macro` names what can start a line in the blocks of its calls. Editors suggest these words, color them as keywords and show
+  the comment next to each. `routes` and `command` have it. See [docs/syntax.md](docs/syntax.md#attributes).
+* Completion of an imported module said "SPDX-License-Identifier" in place of what the module is for.
 * The error for a `limit` without a rule shows a whole one, such as `clock.limit(monotonic_only: true)`. A capability in a calculation says so.
 * `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
 * **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,

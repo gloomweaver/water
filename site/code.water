@@ -6,6 +6,18 @@ import std.regex
 const ANYWHERE = "fn let var if else then for in while return match with cap catch inout sink quote is or and not true false break continue comptime as impl private"
 # Of a line. Elsewhere they are names.
 const AT_THE_START = "struct error enum type const macro import routes test mock orders"
+# The words that `@keywords` gives to macros of the library. They count at the start of a line, right below a call.
+fn library() -> Map<Str, [Str]>:
+  var all = Map<Str, [Str]>()
+  all.set!("routes", "GET POST PUT PATCH DELETE HEAD OPTIONS ANY".split(" "))
+  all.set!("command", "flag arg on var".split(" "))
+  all
+# The same with the macros in the text itself
+fn line_words(text: Str) -> Map<Str, [Str]>:
+  var all = library()
+  for m in re"@keywords\(((?:\s*\x22\w+\x22,?(?: *#.*)?)+)\s*\)\s*(?:@.*\s+)*macro\s+(\w+)".all(text):
+    all.set!(common.group(m, 2), re"\w+".all(re"#.*".replace(common.group(m, 1), "")).map(w => w.text))
+  all
 
 fn plain(html: Str) -> Str:
   html.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
@@ -33,12 +45,13 @@ fn comments(words: regex.Regex, text: Str) -> Str:
   )
 
 fn water(text: Str) -> Str:
-  var p = Painter(text: text)
+  var p = Painter(text: text, words: line_words(text))
   p.code!(false)
   p.out
 
 struct Painter:
   text: Str
+  words: Map<Str, [Str]> = Map()
   at: Int = 0
   out: Str = ""
 
@@ -71,6 +84,20 @@ struct Painter:
     self.out += common.escape(self.text[self.at..])
     self.at = self.text.len()
 
+  # Whether `word` at `at` starts a line in the block of a macro that has it. `head` is what stands before it.
+  fn starts_line(self, word: Str, at: Int, head: Str) -> Bool:
+    return false if head == "" or head.trim() != "" or not self.words.values().any(w => w.contains(word))
+    let above = self.text[0..at - head.len()].split("\n")
+    var i = above.len() - 2
+    while i >= 0:
+      let s = above[i]
+      if s.trim() != "" and indent_of(s) < head.len():
+        for m in [re"^\s*(\w+)\b.*:\s*(?:#.*)?$".find(s), re"[^\w.](\w+)(?:\([^()]*\))?:\s*(?:#.*)?$".find(s)]:
+          if m is regex.Match:
+            return true if (self.words.get(common.group(m, 1)) ?? []).contains(word)
+        return false
+      i -= 1
+    false
   fn word(self: inout Self, word: Str, head: Str):
     let after = self.text[self.at..]
     let member = head.ends_with(".") and not head.ends_with("..")
@@ -79,7 +106,7 @@ struct Painter:
     # `all i in 0..n:`. Elsewhere it is a name.
     let each = (word == "all" or word == "any") and re"^ +[A-Za-z_]\w* +in\b".matches(after)
     let name = re"\bfn +$|^ *macro +$".matches(head) or re"^(?:\(|<[\w\[(][^()\s=]*>\()".matches(after)
-    self.out += if not member and not label and (starts or each or ANYWHERE.split(" ").contains(word)) then span("k", word) else if name then span("f", word) else common.escape(word)
+    self.out += if not member and not label and (starts or each or self.starts_line(word, self.at - word.len(), head) or ANYWHERE.split(" ").contains(word)) then span("k", word) else if name then span("f", word) else common.escape(word)
 
   # Text with holes from `start`, up to `end` or to the end of the text
   fn quoted(self: inout Self, start: Int, end: Str):

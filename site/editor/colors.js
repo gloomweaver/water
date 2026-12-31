@@ -2,6 +2,9 @@
 // macros. Punctuation is p.
 const ANYWHERE = new Set("fn let var if else then for in while return match with cap catch inout sink quote is or and not true false break continue comptime as impl private".split(" "));
 const AT_THE_START = new Set("struct error enum type const macro import routes test mock orders".split(" ")); // of a line, elsewhere they are names
+// The words that `@keywords` gives to macros of the library. They count at the start of a line, right below a call.
+const LINES = { routes: "GET POST PUT PATCH DELETE HEAD OPTIONS ANY", command: "flag arg on var" };
+const OWN = /@keywords\(((?:\s*"\w+",?(?:[ ]*#.*)?)+)\s*\)\s*(?:@.*\s+)*macro\s+(\w+)/g;
 const EACH = /^[ ]+[A-Za-z_]\w*[ ]+in\b/; // behind `all` and `any`, which are names elsewhere
 const RAW = /\b[A-Za-z_]\w*!:[ ]*$/; // the block under it is text with holes
 const WORDS = /(?<c>#(?![A-Za-z_]).*)|(?<k>#[A-Za-z]\w*)|(?<open>")|(?<s>'(?:\\.[^'\n]*|[^'\\\n])')|(?<n>\b\d\w*(?:\.\d\w*)?)|(?<f>@\w+|\b[A-Za-z_]\w*!(?=[(:]))|(?<word>[A-Za-z_]\w*)|(?<brace>[{}])/g;
@@ -25,8 +28,27 @@ function quoted(text, at, end) {
   at = Math.min(at + (text[at] === end ? 1 : 0), text.length);
   return [out + say(text.slice(start, at)), at];
 }
+// The words for each macro, also for those in the text itself
+function lineWords(text) {
+  const all = Object.entries(LINES).map(([name, words]) => [name, new Set(words.split(" "))]);
+  if (text.includes("@keywords(")) for (const [, words, name] of text.matchAll(OWN)) all.push([name, new Set(words.replace(/#.*/g, "").match(/\w+/g))]);
+  return new Map(all);
+}
+// Whether the word at `at` starts a line in the block of a macro that has it. `line` is what stands before it.
+function startsLine(all, text, at, line, word) {
+  if (!line || line.trim() || ![...all.values()].some((words) => words.has(word))) return false;
+  const above = text.slice(0, at - line.length).split("\n");
+  for (let i = above.length - 2; i >= 0; i--) {
+    const s = above[i];
+    if (!s.trim() || s.search(/\S/) >= line.length) continue;
+    const head = s.match(/^\s*(\w+)\b.*:\s*(?:#.*)?$/), value = s.match(/[^\w.](\w+)(?:\([^()]*\))?:\s*(?:#.*)?$/);
+    return [head, value].some((m) => !!m && !!all.get(m[1])?.has(word));
+  }
+  return false;
+}
 // To the end, or to the `}` of a hole
 function water(text, at = 0, hole = false) {
+  const own = hole ? null : lineWords(text);
   const out = [];
   let deep = 0;
   while (at < text.length) {
@@ -51,7 +73,7 @@ function water(text, at = 0, hole = false) {
       const line = text.slice(text.lastIndexOf("\n", m.index - 1) + 1, m.index), rest = text.slice(at, at + 200);
       const member = line.endsWith(".") && !line.endsWith("..");
       const label = /^:[ ]+\S/.test(rest) && word !== "true" && word !== "false";
-      const key = !member && !label && (ANYWHERE.has(word) || (AT_THE_START.has(word) && !line.trim() && /^[ ]+[A-Za-z0-9_"$]/.test(rest)) || (/^a(?:ll|ny)$/.test(word) && EACH.test(rest)));
+      const key = !member && !label && (ANYWHERE.has(word) || (AT_THE_START.has(word) && !line.trim() && /^[ ]+[A-Za-z0-9_"$]/.test(rest)) || (/^a(?:ll|ny)$/.test(word) && EACH.test(rest)) || (!!own && startsLine(own, text, m.index, line, word)));
       const name = /\bfn[ ]+$|^[ ]*macro[ ]+$/.test(line) || /^\(|^<[\w[(][^()\s=]*>\(/.test(rest);
       out.push(key ? span("k", word) : name ? span("f", word) : word);
     } else out.push(span(g.c ? "c" : g.k ? "k" : g.s ? "s" : g.n ? "n" : "f", word));

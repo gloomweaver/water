@@ -27,6 +27,8 @@ fn cases() -> [Case]:
     Case(code: "mock.send(mock)", want: "mock.[f send](mock)"),
     Case(code: "  orders 100:", want: "  [k orders] [s 100]:"),
     Case(code: "routes app(req: http.Request) -> Answer:", want: "[k routes] [f app](req: http.Request) -> Answer:"),
+    Case(code: "routes app(r: Req):\n  GET \"/\":\n    GET\n\n  # Both\n  POST \"/\" -> a", want: "[k routes] [f app](r: Req):\n  [k GET] [s \"/\"]:\n    GET\n\n  [c # Both]\n  [k POST] [s \"/\"] -> a"),
+    Case(code: "@fmt(raw)\n@keywords(\n  \"say\",  # Not \"cry\"\n  \"on\"\n)\nmacro talk(b):\n  b\nlet x = talk(1):\n  say 1\n  cry on\n  on 2", want: "[f @fmt](raw)\n[f @keywords](\n  [s \"say\"],  [c # Not \"cry\"]\n  [s \"on\"]\n)\n[k macro] [f talk](b):\n  b\n[k let] x = [f talk]([s 1]):\n  [k say] [s 1]\n  cry on\n  [k on] [s 2]"),
     Case(code: "all i in 0..n, j in i..n: xs.all(any)", want: "[k all] i [k in] [s 0]..n, j [k in] i..n: xs.[f all](any)"),
     Case(code: "assert not any x in xs: x > all", want: "assert [k not] [k any] x [k in] xs: x > all")
   ]
@@ -35,6 +37,21 @@ fn cases() -> [Case]:
 fn short(html: Str) -> Str:
   let same = re"(?s)<i class=\x22p\x22>(.*?)</i>".replace_with(html, m => common.group(m, 1)).replace("class=\"n\"", "class=\"s\"")
   code.plain(re"(?s)<(?:span|i) class=\x22(\w)\x22>(.*?)</(?:span|i)>".replace_with(same, m => "[{common.group(m, 1)} {common.group(m, 2)}]"))
+
+# `@keywords` in the library says the same as `library` in code.water and `LINES` in colors.js.
+fn missed(script: Str, fs: cap Fs) -> [Str] | FsError:
+  var out = []
+  var known = Map<Str, [Str]>()
+  for f in path.walk("std")?.filter(f => f.ends_with(".water")):
+    for e in code.line_words(fs.read(f)?).entries:
+      known.set!(e.key, e.value)
+  let table = script[script.find("const LINES = ") ?? 0..]
+  let line = table[0..table.find("\n") ?? 0]
+  for e in known.entries:
+    let words = code.library().get(e.key) ?? []
+    if words != e.value or not line.contains("{e.key}: \"{words.join(" ")}\""):
+      out.push!("{e.key}: {e.value.join(" ")}")
+  out
 
 fn main(io: cap Stdio, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
   let hard = cases()
@@ -52,6 +69,9 @@ fn main(io: cap Stdio, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
   let command = Command(words: ["node", "-e", script, "site/editor/colors.js", "site/page/code.js"], input: common.list(texts).write())
   let out = json.parse(proc.output(command)?)?.items()
   var bad = 0
+  for m in missed(fs.read("site/editor/colors.js")?)?:
+    bad += 1
+    io.print("code.water or colors.js does not have the words of {m}")
   for i in 0..texts.len():
     let docs = short(code.water(texts[i]))
     let want = if i < hard.len() then hard[i].want else docs

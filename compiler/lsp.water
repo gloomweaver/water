@@ -353,7 +353,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
   let known_method = match method:
     "textDocument/formatting" | "textDocument/hover" | "textDocument/definition" | "textDocument/typeDefinition" | "textDocument/references" | "textDocument/documentHighlight" -> true
     "textDocument/prepareRename" | "textDocument/rename" | "textDocument/documentSymbol" | "textDocument/inlayHint" | "textDocument/completion" -> true
-    "textDocument/signatureHelp" | "textDocument/codeAction" | "textDocument/codeLens" | "water/expandMacro" | "water/completeExpression" -> true
+    "textDocument/signatureHelp" | "textDocument/codeAction" | "textDocument/codeLens" | "water/expandMacro" | "water/completeExpression" | "textDocument/semanticTokens/full" -> true
     _ -> false
   if not known_method:
     refuse(id, -32601, "`{method}` is not known here")
@@ -393,6 +393,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
   match method:
     "textDocument/hover" -> answer(id, hover(st, v, pos))
     "water/expandMacro" -> answer(id, expanded(v, pos))
+    "textDocument/semanticTokens/full" -> answer(id, tokens(v))
     "textDocument/definition" -> answer(id, definition(st, v, pos))
     "textDocument/typeDefinition" -> answer(id, type_definition(st, v, pos))
     "textDocument/documentSymbol" -> answer(id, outline(v))
@@ -428,6 +429,7 @@ fn abilities() -> Json:
       m("codeActionProvider", obj([m("codeActionKinds", list([s("quickfix")]))])),
       m("completionProvider", obj([m("triggerCharacters", list([s("."), s("@")]))])),
       m("signatureHelpProvider", obj([m("triggerCharacters", list([s("("), s(",")])), m("retriggerCharacters", list([s(":"), s(")")]))])),
+      m("semanticTokensProvider", obj([m("legend", obj([m("tokenTypes", list([s("keyword")])), m("tokenModifiers", list([]))])), m("full", b(true))])),
       m("workspace", obj([m("workspaceFolders", obj([m("supported", b(true)), m("changeNotifications", b(true))]))])),
     ])),
     m("serverInfo", obj([m("name", s("water"))])),
@@ -674,8 +676,15 @@ fn comment(i: look.Index, p: Pos) -> Str:
   return "" if p.line < 1 or p.line > lines.len()
   let own = look.indent(lines[p.line - 1])
   var from = p.line - 1
-  while from > 0 and look.indent(lines[from - 1]) == own and lines[from - 1].trim().starts_with("@"):
-    from -= 1
+  while from > 0:
+    var k = from - 1
+    if lines[k].trim() == ")":
+      # The attribute can have several lines.
+      while k > 0 and (lines[k - 1].trim() == "" or look.indent(lines[k - 1]) > own):
+        k -= 1
+      k -= 1
+    break if k < 0 or look.indent(lines[k]) != own or not lines[k].trim().starts_with("@")
+    from = k
   let end = from
   while from > 0 and look.indent(lines[from - 1]) == own and is_comment(lines[from - 1].trim()):
     from -= 1
@@ -905,10 +914,66 @@ fn c_file(m: prog.Module) -> Str:
     return f if f == header or f.ends_with("/" + header)
   ""
 
+# A macro with `@keywords`, and the lines in the block of a call of it
+struct Block:
+  name: Str
+  words: [reader.Node]
+  lines: [reader.Node]
+fn block_of(v: View, name: Str, groups: [reader.Node]) -> Block?:
+  let m = v.x.l.last.macros.get(name)?
+  return None if m.words.is_empty() or groups.len() != 1
+  let last = groups[0].kids[groups[0].kids.len() - 1]
+  if last.kind == reader.BLOCK then Block(name: name, words: m.words, lines: last.kids) else None
+# The one where `p` starts a line
+fn block_at(v: View, p: Pos) -> Block?:
+  let c = expand.call_at(v.x.l.last.top, v.x.l.last.macros, p)?
+  let b = block_of(v, c.name.text, c.groups)?
+  if b.lines.any(g => g.kids[0].pos == p) then b else None
+fn find_word(b: Block, n: reader.Node) -> reader.Node?:
+  for w in b.words:
+    return w if n.kind == reader.ID and reader.unescape(w.text) == n.text
+  None
+# What a word does: a comment says it, if the word has a line of its own.
+fn word_text(v: View, b: Block, w: reader.Node) -> Str:
+  let alone = [w.text, w.text + ","].contains(code_of(v.i.line(w.pos)))
+  let own = if alone then comment(v.i, w.pos) else ""
+  "{own}{if own == "" then "" else "\n\n"}Starts a line of `{b.name}`."
+# These words in the whole file, for editors that color them. Each has its distance from the one before.
+fn tokens(v: View) -> Json:
+  var found: [reader.Node] = []
+  colored(v, v.x.l.last.top, &found)
+  var out = []
+  var line = 0
+  var col = 0
+  for w in found:
+    let to = place(v.i, w.pos)
+    let l = int_at(to, "line")
+    let c = int_at(to, "character")
+    out.append!([n(l - line), n(if l == line then c - col else c), n(w.text.len()), n(0), n(0)])
+    line = l
+    col = c
+  obj([m("data", list(out))])
+fn colored(v: View, g: reader.Node, out: inout [reader.Node]):
+  let c = if g.kind == reader.GROUP then expand.block_call(g, v.x.l.last.macros) else None
+  let b = if c is reader.Node then block_of(v, c.text, [g]) else None
+  if b is Block:
+    for l in b.lines:
+      if find_word(b, l.kids[0]) is reader.Node:
+        out.push!(l.kids[0])
+      colored(v, l, &out)
+    return
+  for k in g.kids:
+    colored(v, k, &out)
+
 fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
   let more = preview(st, v, p)
   let t = target(v.i, p) else:
     return if more is Str then obj([m("contents", obj([m("kind", s("markdown")), m("value", s(more))]))]) else Json()
+  let own_block = block_at(v, t.pos)
+  if own_block is Block:
+    let w = find_word(own_block, reader.Node(kind: reader.ID, text: word(v.i, t), pos: t.pos))
+    if w is reader.Node:
+      return obj([m("contents", obj([m("kind", s("markdown")), m("value", s("```water\n{word(v.i, t)}\n```\n\n{word_text(v, own_block, w)}"))])), m("range", range(v.i, t.pos, t.len))])
   let given = v.x.g.notes.given.get(notes.key(t.pos))
   let c = c_at(v, p)
   if c is look.FromC:
@@ -954,7 +1019,10 @@ fn given_names(v: View, g: notes.Given, whole: Bool) -> Str:
 fn opening(v: View, module: Int) -> Str:
   return "" if module < 0 or module >= v.x.l.homes.len() or v.x.l.homes[module] < 0
   var out = []
-  for l in v.i.lines[v.x.l.homes[module]]:
+  let lines = v.i.lines[v.x.l.homes[module]]
+  # The license is not what the file is about.
+  let licensed = lines[0].starts_with("# SPDX")
+  for l in lines[if licensed then min(2, lines.len()) else 0..]:
     break if not is_comment(l.trim())
     out.push!(bare(l))
   out.join("\n")
@@ -1666,6 +1734,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   let open = help.open_at(lines, row, from)
   return list([]) if help.is_in_text(open)
   let want = help.wanted(lines, row, from, open)
+  let starts = before.trim() == ""
   let call = help.call_in(open, lines)
   lines[row] = l[0..end] + (if step then "zz_()" else "zz_") + l[end..]
   lines = help.mended(lines, row, end + 3 + 2 * Int(step))
@@ -1684,8 +1753,14 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     else:
       statics(v, before[0..from - 1], l[from..end], want == help.CAP, &out)
     return list(out)
-  let k = v.i.scope.len()
   var seen = Map<Str, Bool>()
+  let block = if starts then block_at(v, at) else None
+  if block is Block:
+    # The words of a macro come first.
+    for i in 0..block.words.len():
+      let w = block.words[i]
+      seen.set!(reader.unescape(w.text), true)
+      out.push!(entry(reader.unescape(w.text), 14, "", word_text(v, block, w), " {i / 10}{i % 10}"))
   var scope = v.i.scope
   if not v.i.found:
     # The line could not be read. What stands above in the same item is a good guess.
@@ -1727,7 +1802,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   for w in known.names(known.KEYWORDS):
     if want == help.VALUE or w == "cap" or w == "fn":
       # What `arguments` has found comes first, and nothing twice.
-      if not (["true", "false"].contains(w) and out.any(e => text_at(e, "label") == w)):
+      if not seen.has(w) and not (["true", "false"].contains(w) and out.any(e => text_at(e, "label") == w)):
         out.push!(known_entry(known.row(known.KEYWORDS, w), 14, "4"))
   for w in known.names(known.TYPES):
     if not seen.has(w):

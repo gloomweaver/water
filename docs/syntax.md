@@ -821,7 +821,7 @@ macro json(options, item):
 * **Members:** Attributes also stand before fields and functions in a struct. The struct's own attributes run first and see them in the tree, so `json` can read `@skip` and take it out. Those that remain are then macro calls that get the member and return members.
 * **Generated methods** go into the struct: the macro returns the struct with one more `fn` in its `Block`. A method that a quote adds belongs to the struct under its plain name, because member names have no scope.
 
-Two attributes are built in. Before a `test`, `@timeout(60.s)` says [how long it may take](tests.md#time-limit), and other attributes can stand above or below it. Before a `macro`, `@fmt` tells `water fmt` how to treat the blocks of its calls: `@fmt(raw)` moves a block as a whole and changes nothing inside, and `@fmt(align: "->")` puts the first `->` of neighbouring lines below each other. Raw text is always `raw`. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.
+Three attributes are built in. Before a `test`, `@timeout(60.s)` says [how long it may take](tests.md#time-limit), and other attributes can stand above or below it. Before a `macro`, `@fmt` tells `water fmt` how to treat the blocks of its calls: `@fmt(raw)` moves a block as a whole and changes nothing inside, and `@fmt(align: "->")` puts the first `->` of neighbouring lines below each other. Raw text is always `raw`. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.
 
 `@fmt(with: tidy)` leaves the blocks to `tidy`, a function in the module of the macro:
 
@@ -840,6 +840,39 @@ fn clauses(block: Str) -> Str:
 * It may only move things. Code has to keep its tokens and comments. In raw text, only line breaks and the spaces at the start and end of lines may change. When it gets its own result, it has to give the same text again.
 * It runs like a macro, but without any capabilities: no files, no network, and at most 10 seconds for a block, or 3 in an editor. An editor that may not run macros leaves such blocks alone.
 * If it breaks a rule, crashes or takes too long, the block stays as it is, and `water fmt` prints a warning.
+
+**`@keywords`** before a `macro` names the words that can start a line in the blocks of its calls. With words of its own, such a macro makes a small language, a DSL:
+
+```water
+@keywords(
+  "say",  # One line, as it is.
+  "shout",  # The same in capital letters.
+)
+macro talk(io, body):
+  var out = []
+  for line in body.groups():
+    let text = line.at(1)
+    out.push!(match line.at(0).text():
+      "say":
+        quote:
+          $io.print($text)
+      "shout":
+        quote:
+          $io.print($text.upper())
+      _ -> Ast.error(line, "expected `say` or `shout`")
+    )
+  quote:
+    $..out
+
+fn main(io: cap Stdio):
+  talk(io):
+    say "hello"
+    shout "hello"
+```
+
+* Editors suggest these words at the start of a line and color them like the keywords of Water. They stay ordinary names everywhere else.
+* If a word has a line of its own, as above, a comment behind or above it is what editors say about the word.
+* It changes nothing about what a program means. The macro itself decides what it takes, and says what is wrong. `routes` of `std.web` and `command` of `std.cli` have such words.
 
 #### Quasiquoting & Splicing (`quote:`)
 
