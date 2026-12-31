@@ -59,7 +59,9 @@ macro proof(..about, f: Typed, proc: cap Proc):
     any
   let wait = quote:
     timeout
-  var p = Prover(all: every, any: some, timeout: wait)
+  let call = quote:
+    all()
+  var p = Prover(all: every, any: some, timeout: wait, nothing: parts(call.groups()[0])[1])
   prove(&p, f)
   for name in about:
     let item = Ast.resolve(name)
@@ -333,6 +335,7 @@ struct Prover:
   all: Ast
   any: Ast
   timeout: Ast
+  nothing: Ast  # the parentheses of a call without arguments
   out: [Str] = []
   count: Int = 0
   sorts: Map<Str, Type> = Map()
@@ -355,6 +358,7 @@ struct Prover:
   test: Bool = false  # whether this is a test, which an error ends
   inputs: Int = 0  # how many of `shown` are the parameters
   shown: [Var] = []
+  piped: [Val] = []  # what the next call gets from the pipe in front of it
 
   fn fresh(self: inout Self, prefix: Str) -> Str:
     self.count += 1
@@ -685,7 +689,36 @@ struct Prover:
   fn condition(self: inout Self, ns: [Ast]) -> Str:
     let v = self.value!(ns, KIND_BOOL)
     v.s
+  # Operators of level `lowest` and above. Level 0 has the pipes, too.
   fn expr(self: inout Self, ns: [Ast], i: inout Int, lowest: Int, want: Type?) -> Val:
+    return self.operators!(ns, &i, lowest, want) if lowest > 0 or find_word(ns, i, "|>") < 0
+    var v = self.operators!(ns, &i, 0, None)
+    while is_word(ns, i, "|>"):
+      i += 1
+      v = self.step!(ns, &i, v)
+    v
+  # `f`, `f(a, _)` or `.f(a)` behind a pipe, and then any `?`
+  fn step(self: inout Self, ns: [Ast], i: inout Int, v: Val) -> Val:
+    let first = ns[i]
+    self.piped = [self.keep!(v)]
+    var end = i + 1
+    while is_word(ns, end, "."):
+      end += 2
+    if is_kind(ns, end, "angles"):
+      end += 1
+    var row = ns
+    let short = not is_word(ns, i, ".") and not is_kind(ns, end, "parens")
+    if short:
+      row = ns[0..end]
+      row.push!(self.nothing)
+      row.append!(ns[end..])
+    let out = self.postfix!(row, &i, None)
+    if short:
+      i -= 1
+    if not self.piped.is_empty():
+      no(first, "this step of a pipe")
+    out
+  fn operators(self: inout Self, ns: [Ast], i: inout Int, lowest: Int, want: Type?) -> Val:
     if i >= ns.len():
       Ast.error(ns[ns.len() - 1], "a proof expects a value after this")
     if is_word(ns, i, "not"):
@@ -862,6 +895,9 @@ struct Prover:
     if k == "number":
       i += 1
       v = self.number!(n, want)
+    else if is_word(ns, i, ".") and not self.piped.is_empty():
+      # `x |> .f()`
+      v = self.piped.pop!().expect("a value")
     else if k == "parens":
       i += 1
       let gs = n.groups()
@@ -953,6 +989,7 @@ struct Prover:
     let v = list_from(t, s, "{items.len()}")
     self.keep!(v)
   fn args(self: inout Self, n: Ast) -> [Arg]:
+    var piped = replace(&self.piped, [])
     var out = []
     for g in n.groups():
       var ns = parts(g)
@@ -960,14 +997,19 @@ struct Prover:
       if ns.len() > 2 and ns[0].kind() == "ident" and is_word(ns, 1, ":"):
         label = ns[0].text()
         ns = ns[2..]
-      if is_word(ns, 0, "&"):
+      if ns.len() == 1 and is_word(ns, 0, "_") and not piped.is_empty():
+        out.push!(Arg(label: label, v: piped.pop!().expect("a value"), place: Place(at: -1)))
+      else if is_word(ns, 0, "&"):
         let place = self.place!(ns[1..])
         let v = self.at_place!(place, ns[1])
         out.push!(Arg(label: label, v: v, place: place))
       else:
         let v = self.value!(ns, None)
         out.push!(Arg(label: label, v: v, place: Place(at: -1)))
-    out
+    # Without a `_`, it is the first argument.
+    var all = piped.map(v => Arg(label: "", v: v, place: Place(at: -1)))
+    all.append!(out)
+    all
   # A name that is no variable, with the arguments behind it
   fn name(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
     let n = ns[i]
