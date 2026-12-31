@@ -13,6 +13,11 @@ fixes things.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * `import std.` lists all modules of the library in an editor, and not only eight of them.
 
+**Faster:**
+
+* A program with constants that need code to run (`const TABLE = build(256)`) compiles faster, most of all after a change. The compiler made a second program of the whole
+  source to compute them, and now takes only what they need.
+
 ## 0.5.0
 
 **This version stops programs that worked before.** Most need a few changes, and each error shows what to write:
