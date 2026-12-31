@@ -381,6 +381,7 @@ scope.spawn:
 * **What can be called this way:** a name, a member such as `scope.spawn`, or a call of one. Not an element (`fs[0] g()`) or something in parentheses.
 * **Macros first:** `name:` and `name(args):` are macro calls if there is a macro with that name (2.8). A call of a method is always a function call.
 * **In headers:** the `Block` behind `if`, `while`, `for` and `match` belongs to that statement (above), so there only `f g(x)` works: `if any_of(3) check(url):`.
+* **One form:** `water fmt` writes `f(() => g(x))` as `f g(x)`, or the other way round if the project [wants that](details.md#how-water-fmt-formats).
 
 `catch` looks the same and is part of the language, because `return` and `?` in its `Block` leave the function around it. In a function that runs later, they cannot.
 
@@ -741,6 +742,7 @@ with site = http.App:
 * **All or none `[choice]`:** `fn handle(req: http.Request):` and `fn handle(req) -> http.Response:` are errors. `fn now():` has no types to write, so its result is the one of the capability.
 * **What stays written:** A function with an `inout` parameter or a capability as a parameter needs its types (`E105`), because these say what else it can change or reach.
 * **Only here:** Functions of an `impl` and all others have their types.
+* **One form:** `water fmt` leaves the types out, or writes them if the project [wants that](details.md#how-water-fmt-formats).
 
 A handler for a generic capability names its type arguments: `with s = Store<Int>:`.
 

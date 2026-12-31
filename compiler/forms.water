@@ -1,0 +1,514 @@
+# `water fmt`: code that can be written in a short and in a full form gets the one that the project wants.
+#
+#   handlers: `fn handle(req):` in a `with`, or with the types of the capability
+#   calls: `f g(x)`, or `f(() => g(x))`
+#
+# Only text and trees are known here, no types. So it looks up what the names mean in the file and all that it imports. Where that does not
+# settle it, the code stays as it is: neither form may change what a program does, or whether it compiles.
+import driver
+import fmt
+import parser
+import reader
+
+type Node = reader.Node
+type Pos = reader.Pos
+
+fn apply(file: Str, text: Str, open: Map<Str, Str>, prefs: fmt.Prefs, fs: cap Fs) -> Str:
+  return text if prefs.keeps
+  let read = reader.read_events(text, 0) else:
+    return text
+  return text if not maybe(read.top.kids)
+  let around = known(file, text, read.top.kids, open) else:
+    # An import cannot be found, so nobody knows what is in it.
+    return text
+  var w = Work(prefs: prefs, src: source(text, read.log), known: around)
+  w.groups!(read.top.kids)
+  let new = w.src.changed(w.edits)
+  return text if new == text or not (reader.read(new, 0) is Node)
+  new
+
+# Whether something could change, so that most files need no look at others
+fn maybe(gs: [Node]) -> Bool:
+  for g in gs:
+    let ks = g.kids
+    for i in 0..ks.len():
+      return true if ks[i].is_op("=>") and i > 0 and is_empty(ks[i - 1]) or i + 1 < ks.len() and juxtaposed(ks, i)
+      return true if ks[i].kind != reader.TEXT and maybe(ks[i].kids)
+    return true if is_stand_in(ks)
+  false
+fn is_empty(n: Node) -> Bool:
+  n.kind == reader.PARENS and n.kids.is_empty()
+fn is_name(n: Node) -> Bool:
+  n.kind == reader.ID and not parser.is_reserved(n.text)
+# `f g`, `f(a) g` or `f<T> g`
+fn juxtaposed(ks: [Node], i: Int) -> Bool:
+  let next = ks[i + 1]
+  return false if next.kind != reader.ID or parser.is_reserved(next.text) and next.text != "catch"
+  is_name(ks[i]) or i > 0 and (ks[i].kind == reader.PARENS or ks[i].kind == reader.ANGLES)
+# `with name = Cap:`
+fn is_stand_in(ks: [Node]) -> Bool:
+  ks.len() > 4 and ks[0].text == "with" and ks[2].is_op("=") and ks[ks.len() - 1].kind == reader.BLOCK
+
+# ------------------------------------------------------------- the source
+
+struct Edit:
+  from: Int
+  to: Int
+  new: Str = ""
+
+struct Source:
+  text: Str
+  lines: [Int]
+  ends: Map<Int, Int> = Map()  # where each token, bracket and text ends, by where it begins
+
+  fn at(self, p: Pos) -> Int:
+    var i = self.lines[p.line - 1]
+    var col = 1
+    while col < p.col:
+      i += 1
+      while i < self.text.len() and Int(self.text[i]) & 0xc0 == 0x80:
+        i += 1
+      col += 1
+    i
+  fn start(self, n: Node) -> Int:
+    if (n.kind == reader.GROUP or n.kind == reader.BLOCK) and n.kids.len() > 0 then self.start(n.kids[0]) else self.at(n.pos)
+  fn end(self, n: Node) -> Int:
+    return self.end(n.kids[n.kids.len() - 1]) if (n.kind == reader.GROUP or n.kind == reader.BLOCK) and n.kids.len() > 0
+    self.ends.get(self.at(n.pos)) ?? -1
+  # Whether nothing but tokens on one line is between two places
+  fn is_plain(self, from: Int, to: Int) -> Bool:
+    from >= 0 and to >= from and not self.text[from..to].contains("\n") and not self.text[from..to].contains("#")
+  fn changed(self, edits: [Edit]) -> Str:
+    var all: [Edit] = []
+    # In the order of the text. At the same place, what only adds text comes first: it belongs to the call that ends there.
+    for e in edits:
+      var i = all.len()
+      while i > 0 and (all[i - 1].from > e.from or all[i - 1].from == e.from and all[i - 1].to > e.to):
+        i -= 1
+      all = [..all[0..i], e, ..all[i..]]
+    var out = ""
+    var done = 0
+    for e in all:
+      return self.text if e.from < done
+      out += self.text[done..e.from] + e.new
+      done = e.to
+    out + self.text[done..]
+
+fn source(text: Str, log: [reader.Seen]) -> Source:
+  var lines = [0]
+  for i in 0..text.len():
+    if text[i] == 10:
+      lines.push!(i + 1)
+  var out = Source(text: text, lines: lines)
+  var open: [Int] = []
+  var piece = 0
+  for x in log:
+    match x.event:
+      a: reader.Atom:
+        let i = out.at(x.pos)
+        out.ends.set!(i, i + a.text.len())
+      reader.Open -> open.push!(out.at(x.pos))
+      reader.Close:
+        let from = open.pop!() ?? 0
+        out.ends.set!(from, out.at(x.pos) + 1)
+      p: reader.Piece:
+        let i = out.at(x.pos)
+        if p.first:
+          piece = i
+        if p.last:
+          out.ends.set!(piece, i + p.text.len())
+      _ -> ()
+  out
+
+# ------------------------------------------------------------- what the names mean
+
+struct Module:
+  path: Str
+  top: [Node]
+  imports: Map<Str, Str> = Map()  # the path of each, by its name in this module
+  types: Map<Str, Bool> = Map()
+struct Def:
+  params: [Str]  # without `self` and capabilities
+  later: Bool  # whether the last of them is a function without parameters
+struct Known:
+  modules: [Module] = []  # the file itself is the first one, and the prelude the second
+  defs: Map<Str, [Def]> = Map()
+  macros: Map<Str, Bool> = Map()
+  caps: Map<Str, Bool> = Map()  # other names for capabilities
+
+  fn add(self: inout Self, m: Module):
+    var mine = m
+    for g in m.top:
+      continue if g.kids.len() < 2 or g.kids[0].kind != reader.ID
+      let name = g.kids[1].text
+      match g.kids[0].text:
+        "macro":
+          self.macros.set!(name, true)
+        "struct" | "error" | "enum" | "type" | "cap" | "const":
+          mine.types.set!(name, true)
+          if g.kids[0].text == "type" and has_word(g, "cap"):
+            self.caps.set!(name, true)
+        _ -> ()
+    self.modules.push!(mine)
+    self.functions!(m.top)
+  # Functions and methods, also in the code that a macro gives
+  fn functions(self: inout Self, gs: [Node]):
+    for g in gs:
+      let ks = g.kids
+      for i in 0..ks.len():
+        if ks[i].kind == reader.ID and ks[i].text == "fn" and i + 2 < ks.len() and ks[i + 1].kind == reader.ID:
+          let at = if ks[i + 2].kind == reader.ANGLES then i + 3 else i + 2
+          if at < ks.len() and ks[at].kind == reader.PARENS:
+            let d = def(ks[at].kids)
+            if d is Def:
+              self.defs.set!(ks[i + 1].text, [..self.defs.get(ks[i + 1].text) ?? [], d])
+        if ks[i].kind != reader.TEXT and not ks[i].kids.is_empty():
+          self.functions!(ks[i].kids)
+
+  fn module(self, path: Str) -> Module?:
+    for m in self.modules:
+      return m if m.path == path
+    None
+
+const PRELUDE = "std/prelude.water"
+fn known(file: Str, text: Str, top: [Node], open: Map<Str, Str>, fs: cap Fs) -> Known?:
+  var out = Known()
+  out.defs.set!("on_exit", [Def(params: ["f"], later: true)])
+  out.add!(Module(path: file, top: top))
+  out.add!(Module(path: PRELUDE, top: driver.groups(driver.library_text("") ?? "")))
+  var i = 0
+  while i < out.modules.len():
+    for g in out.modules[i].top:
+      continue if g.kids[0].text != "import" or g.kids[0].kind != reader.ID or g.kids.len() < 2
+      var name = ""
+      var short = ""
+      for k in 1..g.kids.len():
+        let word = g.kids[k].text
+        if word == "as":
+          short = if k + 1 < g.kids.len() then g.kids[k + 1].text else ""
+          break
+        name += word
+        short = word
+      continue if name == "project"
+      let h = driver.module_home(out.modules[i].path, name, open)?
+      out.modules[i].imports.set!(short, h.path)
+      if not out.module(h.path).has_value():
+        let its = reader.read(h.text, 0) else:
+          return None
+        out.add!(Module(path: h.path, top: its.kids))
+    i += 1
+  out
+
+fn has_word(n: Node, word: Str) -> Bool:
+  n.kind == reader.ID and n.text == word or n.kids.any(k => has_word(k, word))
+fn is_label(ks: [Node]) -> Bool:
+  ks.len() > 2 and ks[0].kind == reader.ID and ks[1].is_op(":")
+# None for a function of a handler that leaves out its types
+fn def(ps: [Node]) -> Def?:
+  var out = Def(params: [], later: false)
+  for p in ps:
+    let ks = p.kids
+    continue if ks[0].text == "self"
+    return None if not is_label(ks)
+    continue if ks[2].text == "cap"
+    let i = if ks[2].text == "sink" then 3 else 2
+    let after = i + 2 == ks.len() or i + 2 < ks.len() and (ks[i + 2].is_op("->") or ks[i + 2].is_op("="))
+    out.later = after and ks[i].text == "fn" and is_empty(ks[i + 1])
+    out.params.push!(ks[0].text)
+  out
+
+# ------------------------------------------------------------- what changes
+
+struct Work:
+  prefs: fmt.Prefs
+  src: Source
+  known: Known
+  edits: [Edit] = []
+
+  # Macros can read the code that they get, so that stays as it is.
+  fn groups(self: inout Self, gs: [Node]):
+    var skips = false
+    for i in 0..gs.len():
+      let ks = gs[i].kids
+      if ks[0].is_op("@"):
+        skips = skips or not fmt.is_rule(gs, i)
+        continue
+      if skips:
+        skips = false
+        continue
+      self.group!(ks)
+  fn group(self: inout Self, ks: [Node]):
+    if is_stand_in(ks) and not (ks.len() == 5 and self.known.macros.has(ks[3].text)):
+      for g in ks[ks.len() - 1].kids:
+        self.handler!(ks[3..ks.len() - 1], g)
+    for i in 0..ks.len():
+      let next = i + 1 < ks.len()
+      return if ks[i].kind == reader.ID and (ks[i].text == "quote" and next and ks[i + 1].kind == reader.BLOCK or self.is_macro(ks, i))
+      if ks[i].kind == reader.PARENS and not self.prefs.full_calls:
+        self.shorten!(ks, i)
+      if next and self.prefs.full_calls and juxtaposed(ks, i):
+        self.lengthen!(ks, i)
+      if ks[i].kind != reader.TEXT and ks[i].kind != reader.ANGLES and not ks[i].kids.is_empty():
+        self.groups!(ks[i].kids)
+  fn is_macro(self, ks: [Node], i: Int) -> Bool:
+    ks[i].kind == reader.ID and self.known.macros.has(ks[i].text) and not (i + 1 < ks.len() and ks[i + 1].is_op("."))
+
+  # ---- calls
+
+  # The call that starts at `from` and can run later: where it ends, or -1
+  fn chain(self, ks: [Node], from: Int) -> Int:
+    var i = from
+    return -1 if i >= ks.len() or ks[i].kind != reader.ID
+    if ks[i].text == "catch":
+      return self.chain(ks, i + 1)
+    return -1 if not is_name(ks[i]) or self.is_macro(ks, i)
+    var called = false
+    i += 1
+    while i < ks.len():
+      let k = ks[i]
+      if k.is_op(".") and i + 1 < ks.len() and ks[i + 1].kind == reader.ID:
+        return -1 if self.is_macro(ks, i + 1)
+        i += 1
+        if i + 2 < ks.len() and ks[i + 1].is_op("!") and ks[i + 2].kind == reader.PARENS:
+          i += 1
+      else if k.kind == reader.PARENS:
+        called = true
+      else if k.kind == reader.ANGLES or k.kind == reader.BRACKETS or k.is_op("?"):
+        ()
+      else:
+        break
+      i += 1
+    if i < ks.len() and juxtaposed(ks, i - 1):
+      return self.chain(ks, i)
+    return -1 if i < ks.len() and ks[i].kind == reader.TEXT
+    if called then i else -1
+  # Whether what stands at `i` leaves the call `e` before it as it is, in both forms. An `else` could go to a `catch` in it.
+  fn ends(self, ks: [Node], i: Int, e: [Node]) -> Bool:
+    return true if i >= ks.len()
+    let t = ks[i]
+    return not (t.is_op(".") or t.is_op("?") or t.is_op("!")) if t.kind == reader.OP
+    return parser.is_reserved(t.text) and not (t.text == "else" and e.any(n => has_word(n, "catch"))) if t.kind == reader.ID
+    let first = ks[0].text
+    t.kind == reader.BLOCK and i == ks.len() - 1 and (first == "if" or first == "while" or first == "for" or first == "match" or first == "else" and ks[1].text == "if")
+  # Where the name of the function is whose arguments are at `i`, or -1
+  fn callee(self, ks: [Node], i: Int) -> Int:
+    var p = i - 1
+    if p > 0 and ks[p].is_op("!"):
+      p -= 1
+    if p > 0 and ks[p].kind == reader.ANGLES:
+      p -= 1
+    return -1 if p < 0 or ks[p].kind != reader.ID or self.is_macro(ks, p)
+    let member = p > 0 and ks[p - 1].is_op(".")
+    return -1 if not member and (parser.is_reserved(ks[p].text) or p > 0 and ks[p - 1].text == "fn")
+    # The old form `&x.f(...)` changes elsewhere.
+    var from = p
+    while from > 1 and ks[from - 1].is_op("."):
+      from -= 2
+      while from > 0 and (ks[from].kind == reader.PARENS or ks[from].kind == reader.BRACKETS or ks[from].kind == reader.ANGLES or ks[from].is_op("?") or ks[from].is_op("!")):
+        from -= 1
+    if from > 0 and ks[from - 1].is_op("&") then -1 else p
+
+  # The label for the function that goes with the arguments `given`, or "" if it needs none. `has` is the one that it has. None if nobody knows
+  # which parameter it goes to.
+  fn label(self, name: Str, given: [Node], has: Str?) -> Str?:
+    let defs = self.known.defs.get(name)?
+    return None if not defs.all(d => d.later)
+    let last = defs[0].params[defs[0].params.len() - 1..].join("")
+    var fits = true  # whether it goes there without a label
+    var same = true  # whether that parameter has one name
+    for d in defs:
+      return None if given.len() >= d.params.len()
+      for g in given:
+        return None if g.kids[0].is_op("..") or is_label(g.kids) and not d.params[0..d.params.len() - 1].contains(g.kids[0].text)
+      fits = fits and given.len() + 1 == d.params.len()
+      same = same and d.params[d.params.len() - 1] == last
+    if has is Str and has == "":
+      return if fits then "" else None
+    if has is Str:
+      return if same and has == last then last else None
+    return "" if fits and not given.any(g => is_label(g.kids))
+    if same then last else None
+
+  fn shorten(self: inout Self, ks: [Node], i: Int):
+    let args = ks[i].kids
+    return if args.is_empty()
+    let a = args[args.len() - 1].kids
+    let from = if is_label(a) then 2 else 0
+    return if from + 2 >= a.len() or not is_empty(a[from]) or not a[from + 1].is_op("=>")
+    let p = self.callee(ks, i)
+    return if p < 0 or self.chain(a, from + 2) != a.len() or not self.ends(ks, i + 1, a[from + 2..])
+    let given = args[0..args.len() - 1]
+    let bare = given.is_empty() and not ks[i - 1].is_op("!")
+    let _ = self.label(ks[p].text, given, if from > 0 then a[0].text else "") else:
+      return
+    let start = if given.is_empty() then self.src.start(ks[i]) + Int(not bare) else self.src.end(given[given.len() - 1])
+    let body = self.src.start(a[from + 2])
+    let end = self.src.end(a[a.len() - 1])
+    let close = self.src.end(ks[i]) - 1
+    return if not self.src.is_plain(start, body) or not self.src.is_plain(end, close) or not self.is_joined(a[from + 2..])
+    self.edits.push!(Edit(from: start, to: body, new: if bare then " " else ") "))
+    self.edits.push!(Edit(from: end, to: close + 1))
+  # Whether lines only break inside of brackets
+  fn is_joined(self, ks: [Node]) -> Bool:
+    for i in 1..ks.len():
+      return false if not self.src.is_plain(self.src.end(ks[i - 1]), self.src.start(ks[i]))
+    true
+
+  fn lengthen(self: inout Self, ks: [Node], i: Int):
+    let called = ks[i].kind == reader.PARENS
+    let p = self.callee(ks, if called then i else i + 1)
+    let end = self.chain(ks, i + 1)
+    return if p < 0 or end < 0 or not self.ends(ks, end, ks[i + 1..end])
+    let given: [Node] = if called then ks[i].kids else []
+    let label = self.label(ks[p].text, given, None) else:
+      return
+    let start = self.src.end(ks[i]) - Int(called)
+    let body = self.src.start(ks[i + 1])
+    return if not self.src.is_plain(start, body) or not self.is_joined(ks[i + 1..end])
+    let open = (if not called then "(" else if given.is_empty() then "" else ", ") + (if label == "" then "" else label + ": ") + "() => "
+    self.edits.push!(Edit(from: start, to: body, new: open))
+    let to = self.src.end(ks[end - 1])
+    self.edits.push!(Edit(from: to, to: to, new: ")"))
+
+  # ---- handlers
+
+  fn handler(self: inout Self, path: [Node], g: Node):
+    let ks = g.kids
+    return if ks.len() < 4 or ks[0].text != "fn" or ks[1].kind != reader.ID or ks[2].kind != reader.PARENS or ks[ks.len() - 1].kind != reader.BLOCK
+    let bare = ks.len() == 4 and ks[2].kids.all(p => p.kids.len() == 1 and is_name(p.kids[0]) and p.kids[0].text != "self")
+    let of = self.declared(path, ks[1].text)
+    if self.prefs.full_handlers:
+      if bare and of is Decl:
+        self.add_types!(ks, of)
+    else if not bare:
+      self.drop_types!(ks, of)
+
+  fn drop_types(self: inout Self, ks: [Node], of: Decl?):
+    let result: [Node] = if ks.len() > 4 then ks[4..ks.len() - 1] else []
+    if of is Decl:
+      return if of.params.len() != ks[2].kids.len() or not is_nothing(of.result) and is_nothing(result) or of.params.any(p => is_fixed(p) or self.is_cap(p[0]))
+    else:
+      # Without a result, this may be a mistake that the short form would hide.
+      return if is_nothing(result)
+    return if ks.len() > 4 and not ks[3].is_op("->")
+    for p in ks[2].kids:
+      let k = p.kids
+      return if not is_label(k) or not is_name(k[0]) or k[0].text == "self" or is_fixed(k[2..]) or k.any(x => x.is_op("=")) or self.is_cap(p)
+    let start = self.src.start(ks[2])
+    let end = self.src.end(ks[ks.len() - 2])
+    return if start < 0 or end < start or self.src.text[start..end].contains("#")
+    for p in ks[2].kids:
+      self.edits.push!(Edit(from: self.src.end(p.kids[0]), to: self.src.end(p)))
+    self.edits.push!(Edit(from: self.src.end(ks[2]), to: end))
+  fn is_cap(self, n: Node) -> Bool:
+    n.kind == reader.ID and self.known.caps.has(n.text) or n.kids.any(k => self.is_cap(k))
+
+  fn add_types(self: inout Self, ks: [Node], of: Decl):
+    let ps = ks[2].kids
+    return if ps.len() != of.params.len()
+    var new: [Edit] = []
+    for i in 0..ps.len():
+      let t = self.type_text(of.params[i], of) else:
+        return
+      let at = self.src.end(ps[i])
+      new.push!(Edit(from: at, to: at, new: ": " + t))
+    if not is_nothing(of.result):
+      let t = self.type_text(of.result, of) else:
+        return
+      let at = self.src.end(ks[2])
+      new.push!(Edit(from: at, to: at, new: " -> " + t))
+    self.edits.append!(new)
+
+  # The function `name` of the capability at `path`
+  fn declared(self, path: [Node], name: Str) -> Decl?:
+    var ps = path
+    if ps.len() > 3 and ps[ps.len() - 1].kind == reader.PARENS and ps[ps.len() - 2].text == "limit":
+      ps = ps[0..ps.len() - 3]
+    var args: [Str] = []
+    if ps[ps.len() - 1].kind == reader.ANGLES:
+      let a = ps[ps.len() - 1]
+      args = a.kids.map(k => self.src.text[self.src.start(k)..self.src.end(k)])
+      ps = ps[0..ps.len() - 1]
+    let own = self.known.modules[0]
+    let two = ps.len() == 3 and ps[1].is_op(".")
+    return None if ps.len() != 1 and not two
+    let first = ps[0].text
+    let home = if two then self.known.module(own.imports.get(first)?)? else if own.types.has(first) then own else self.known.modules[1]
+    let cap_ = ps[ps.len() - 1].text
+    for g in home.top:
+      let ks = g.kids
+      continue if ks.len() < 3 or ks[0].text != "cap" or ks[1].text != cap_ or ks[ks.len() - 1].kind != reader.BLOCK
+      let names: [Str] = if ks[2].kind == reader.ANGLES then ks[2].kids.map(k => k.kids[0].text) else []
+      return None if names.len() != args.len()
+      for f in ks[ks.len() - 1].kids:
+        let fs = f.kids
+        continue if fs.len() < 3 or fs[0].text != "fn" or fs[1].text != name
+        return None if fs[2].kind != reader.PARENS
+        var out = Decl(home: home, names: names, args: args)
+        for p in fs[2].kids:
+          return None if not is_label(p.kids)
+          out.params.push!(p.kids[2..])
+        if fs.len() > 4 and fs[3].is_op("->"):
+          out.result = if fs[fs.len() - 1].kind == reader.BLOCK then fs[4..fs.len() - 1] else fs[4..]
+        return out
+    None
+
+  # A type of the capability in the words of this file, or None if it has none
+  fn type_text(self, ns: [Node], of: Decl) -> Str?:
+    var out = ""
+    let own = self.known.modules[0]
+    for i in 0..ns.len():
+      let n = ns[i]
+      let member = i > 0 and ns[i - 1].is_op(".")
+      let tight = member or i == 0
+      match n.kind:
+        reader.ID:
+          var word = n.text
+          if not member and not parser.is_reserved(word):
+            let k = place(of.names, word)
+            if k >= 0:
+              word = of.args[k]
+            else if i + 1 < ns.len() and ns[i + 1].is_op("."):
+              word = self.import_of(of.home.imports.get(word)?)?
+            else if of.home.path == own.path:
+              ()
+            else if of.home.path != PRELUDE and of.home.types.has(word):
+              word = "{self.import_of(of.home.path)?}.{word}"
+            else:
+              # A name of the language, unless this file has its own
+              return None if own.types.has(word)
+          out += (if tight then "" else " ") + word
+        reader.OP:
+          out += if n.text == "." or n.text == "?" then n.text else " " + n.text
+        reader.PARENS | reader.BRACKETS | reader.ANGLES:
+          var parts: [Str] = []
+          for g in n.kids:
+            parts.push!(self.type_text(g.kids, of)?)
+          let inner = parts.join(", ")
+          let after_word = i > 0 and ns[i - 1].kind == reader.ID and (n.kind == reader.ANGLES or ns[i - 1].text == "fn")
+          out += if tight or after_word then "" else " "
+          out += if n.kind == reader.PARENS then "({inner})" else if n.kind == reader.BRACKETS then "[{inner}]" else "<{inner}>"
+        _:
+          return None
+    out
+  fn import_of(self, path: Str) -> Str?:
+    let all = self.known.modules[0].imports
+    for k in all.keys():
+      return k if all[k] == path
+    None
+
+struct Decl:
+  home: Module
+  names: [Str]  # of its type parameters
+  args: [Str]
+  params: [[Node]] = []
+  result: [Node] = []
+fn place(names: [Str], name: Str) -> Int:
+  for i in 0..names.len():
+    return i if names[i] == name
+  -1
+fn is_nothing(result: [Node]) -> Bool:
+  result.is_empty() or result.len() == 1 and is_empty(result[0])
+# Whether a parameter needs its type
+fn is_fixed(ns: [Node]) -> Bool:
+  ns.any(n => has_word(n, "cap") or has_word(n, "inout"))

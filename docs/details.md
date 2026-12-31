@@ -401,7 +401,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `ir`, `llvm` | the IR for QBE and its checks, and the LLVM backend |
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
-| `fmt` | the formatter |
+| `fmt`, `tidy`, `forms` | the formatter, blocks that a function of the project formats, code that has a short and a full form |
 | `migrate`, `change`, `from_0_4` | `water migrate`, edits that keep the rest of a text, and what 0.5 changed |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `cshow` | how an editor shows what comes from a C header |
@@ -423,6 +423,8 @@ fmt:
   indent: 4
   blank_lines: 2
   align: ["->", "#"]
+  handlers: "full"
+  calls: "full"
 ```
 
 | Setting | Does | Without it |
@@ -430,12 +432,21 @@ fmt:
 | `indent` | how many spaces a block is indented by, from 2 to 8. A line that continues another one gets twice as many | 2 |
 | `blank_lines` | how many blank lines in a row stay, from 1 to 3. It never adds any | 1 |
 | `align` | what stands below each other in neighbouring lines: `"->"` for the arms of a `match`, `"#"` for comments behind code | nothing |
+| `handlers` | whether the functions of a [handler](syntax.md#lexical-handlers-with) have their types: `"short"` for `fn handle(req):`, `"full"` for `fn handle(req: http.Request) -> http.Response:` | `"short"` |
+| `calls` | how to write a function that [runs later](syntax.md#calls-without-parentheses): `"short"` for `scope.spawn load(url)`, `"full"` for `scope.spawn(() => load(url))` | `"short"` |
 
 * The nearest `project.water` around a file counts, so a library in `libs/` keeps its own look. For standard input (`water fmt -`), it is the one around the current folder. Editors format
   in the same way, and VS Code also indents new lines like that.
 * A line that is over 20 characters longer or shorter than its neighbours begins a new column, so that it does not move all others.
 * `@fmt` before a macro [decides about the blocks of its calls](syntax.md#attributes), whatever the project wants.
+* `handlers` and `calls` make a project consistent, and never change what the code does. `water fmt` knows no types, so it looks up each name in the file, in all modules that it
+  imports, and in the library. It leaves the code as it is if one of the imports is missing, if functions with the same name differ in what counts here, if a comment or a line break
+  would get lost, and inside of macro calls, `quote:` and texts such as `"{f(() => g())}"`. A function that only a macro makes, under a name that it puts together, is unknown to it.
+* Only a call can be written in the short form: `f(() => g() + 1)` stays. So do blocks, `f:` and `f(fn():`, because their last line is the value in one and not in the other.
+* A type that nobody writes any more may leave an `import` without a use, which `water lint` reports.
 * After an error in `fmt:`, no file is changed. Errors elsewhere in `project.water` do not matter here.
+
+The last release builds the compiler and the site, so their code cannot use forms that are newer. With `WATER_FORMS=keep` in the environment, `water fmt` leaves both forms as they are: use that for the code in this repository. The tests check it in the same way.
 
 ## Tests
 

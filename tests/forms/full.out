@@ -1,0 +1,171 @@
+# Code in both forms, and code that has to stay as it is. tests/all.water formats it with `handlers` and `calls` short and full, and all
+# of these print the same.
+import std.http
+import shapes
+import shapes as other
+
+cap Store<T>:
+  fn get(key: Str) -> T?
+  fn put(key: Str, value: T)
+cap Counter:
+  fn add(n: Int) -> Int
+  fn note(s: sink Str) -> Str
+type Tally = cap Counter
+cap Uses:
+  fn total(c: Tally) -> Int
+# The same name as in shapes.water
+struct Secret:
+  s: Str
+struct Box:
+  n: Int
+  fn times(self, k: Int, f: fn() -> Int) -> Int:
+    self.n * k * f()
+  fn swell(self: inout Self, k: Int, f: fn() -> Int):
+    self.n += k * f()
+  fn widen(self: inout Self, f: fn() -> Int):
+    self.n += f()
+  fn plain(self, f: fn() -> Int) -> Int:
+    self.n + f()
+
+macro same(x):
+  quote:
+    $x
+fn later<T>(f: fn() -> T) -> T:
+  f()
+fn both(a: Int, f: fn() -> [Int]) -> [Int]:
+  [a, ..f()]
+fn timed(name: Str, f: fn() -> Int) -> Int:
+  name.len() + f()
+fn told(name: Str, f: fn() -> Int, io: cap Stdio) -> Int:
+  io.print(name)
+  f()
+fn first(f: fn() -> Int, n: Int) -> Int:
+  f() + n
+fn given(f: fn(Int) -> Int) -> Int:
+  f(1)
+fn caught(f: fn() -> Int | Crash) -> Int:
+  let n = f() else:
+    return 7
+  n
+fn list(n: Int) -> [Int]:
+  [n]
+fn one() -> Int:
+  1
+fn bad() -> Int:
+  let xs: [Int] = []
+  xs[0]
+fn tried() -> Int:
+  let c = catch later(() => bad()) else(e):
+    return 5
+  let d = catch later(() => bad()) else(e):
+    return c
+  d
+fn otherwise() -> Int:
+  # The `else` would go to the inner `catch`.
+  let n = later(() => catch one()) else:
+    return 0
+  n
+fn shadow(later: fn(fn() -> Int) -> Int) -> Int:
+  later(() => one())
+
+fn calls(io: cap Stdio, scope: cap Scope):
+  let a = [later(() => one()), later(() => one()), later(() => later(() => one())), later(() => later(() => one()))]
+  let b = [both(1, () => list(2)), both(1, () => list(2)), both(a: 1, f: () => list(2)), both(a: 1, f: () => list(2)), both(f: () => list(2), a: 1)]
+  let c = [timed("a", () => one()), timed("a", () => one()), other.timed("ab", () => one()), other.timed("ab", () => one())]
+  let d = [told("told", () => one()), told("told", () => one()), told("told", () => one(), io)]
+  let e = [first(() => one(), 1), given(n => later(() => one()) + n), given(n => later(() => one()) + n)]
+  let f = [caught(() => catch bad()), caught(() => catch bad()), later(() => caught(() => catch bad())), tried(), otherwise()]
+  let g = [later<Int>(() => one()), later<Int>(() => one()), both(1, () => list(2))[1], later(() => both(1, () => list(2)))[1]]
+  # What is not only a call
+  let h = [later(() => one() + 1), later(() => -one()), later(() => 1), later(() => (one())), later(() => if one() == 1 then one() else 2)]
+  # What goes on after the call
+  let i = [later(() => list(3))[0], later(() => list(3)).len(), later(() => list(3).len()), later(() => one()) - 1, -later(() => one()) * 2]
+  var box = Box(n: 2)
+  let j = [box.times(3, () => one()), box.times(3, () => one()), box.plain(() => one()), box.plain(() => one())]
+  box.swell!(2, () => one())
+  box.swell!(2, () => one())
+  box.widen!(() => one())
+  box.widen!(() => one())
+  let late: [fn(fn() -> Int) -> Int] = [f => f()]
+  let k = [(later)(() => one()), late[0](() => one()), shadow(f => f() + 5), same(later(() => one())), same(later one())]
+  let l = later(  # a note
+    () => one())
+  let m = later(() =>
+      one())
+  let n = later(() => list(
+    one(),
+  ))
+  let o = later(fn() -> Int:
+    one()
+  )
+  let p = later:
+    one()
+  if later(() => one()) == 1 and later(() => one()) == 1:
+    io.print("if")
+  for x in both(3, () => list(4)):
+    io.print("for {x}")
+  match later(() => one()):
+    1 -> io.print("match {later(() => one())}")
+    _ -> ()
+  while later(() => one()) == 2:
+    break
+  let t = scope.spawn(() => one())
+  let u = scope.spawn(() => one())
+  scope.spawn(fn():
+    let _ = one()
+  )
+  scope.on_exit(() => io.print("bye"))
+  scope.on_exit(() => io.print("the end"))
+  io.print("{a} {b} {c} {d}\n{e} {f} {g}\n{h} {i} {j} {box.n}\n{k} {l} {m} {n} {o} {p}\n{t.join()} {u.join()}")
+
+fn show(io: cap Stdio, store: cap Store<Int>, shapes_: cap shapes.Shapes, h: cap http.App):
+  store.put("a", 1)
+  io.print("{store.get("a")} {shapes_.all().len()} {shapes_.each(s => s.sides)}")
+  match shapes_.find(3):
+    s: shapes.Shape -> io.print("{s.sides}")
+    e: shapes.Lost -> io.print("lost {e.id}")
+fn count(c: cap Counter) -> Int:
+  c.add(1) + c.note("abc").len()
+fn opened(v: cap shapes.Vault) -> Int:
+  shapes.number(v.open(4))
+fn main(io: cap Stdio):
+  with scope = Scope.default()
+  calls()
+  with store = Store<Int>:
+    fn get(key: Str) -> Int?:
+      key.len()
+    fn put(key: Str, value: Int):
+      io.print("{key} {value}")
+  with shapes_ = shapes.Shapes:
+    fn find(id: Int) -> shapes.Shape | shapes.Lost:
+      if id == 3 then shapes.Lost(id: id) else shapes.Shape(sides: id)
+    fn all() -> [shapes.Shape]:
+      []
+    fn each(f: fn(shapes.Shape) -> Int) -> [Int]:
+      [f(shapes.Shape(sides: 6))]
+  with h = http.App:
+    fn handle(req: http.Request) -> http.Response:
+      http.Response(body: req.url)
+  show()
+  with c = Counter:
+    fn add(n: Int) -> Int:
+      n + 1
+    fn note(s: sink Str) -> Str:  # a note behind it
+      s
+  io.print("{count()}")
+  with d = Counter:
+    fn add(
+      n: Int,  # a note in between
+    ) -> Int:
+      n
+    fn note(s: sink Str) -> Str:
+      s
+  io.print("{count(d)}")
+  with v = shapes.Vault:
+    fn open(n: Int) -> shapes.Secret:
+      shapes.secret(n)
+  io.print("{opened()}")
+  with fs = Fs.limit(read: "x"):
+    fn read(path: Str) -> Str | FsError:
+      path
+  io.print("{fs.read("x")}")

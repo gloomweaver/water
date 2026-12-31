@@ -50,7 +50,8 @@ fixes things.
 * `import std.` lists all modules of the library in an editor, and not only eight of them.
 * The language server crashed when `project.water` was open in an editor, but not on disk, for example after it was deleted.
 * `fmt:` in `project.water` says how `water fmt` and editors format a project: `indent`, `blank_lines`, and `align` for the arrows of a `match` and for comments behind code.
-  Without it, nothing changes. See [docs/details.md](docs/details.md#how-water-fmt-formats).
+  `handlers` and `calls` choose between the short and the full form of code that has two: `fn handle(req):` or with its types, and `scope.spawn load(url)` or
+  `scope.spawn(() => load(url))`. Both are `"short"` without a setting, so `water fmt` changes such code once. See [docs/details.md](docs/details.md#how-water-fmt-formats).
 
 **Faster:**
 

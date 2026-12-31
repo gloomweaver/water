@@ -83,7 +83,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         # The page shows what `water fmt` makes of this one.
         if f != "site/programs/ugly.water":
           let text = sys.fs.read(f)?
-          jobs.push!(Job(kind: "fmt", name: f, src: text, want: text))
+          jobs.push!(Job(kind: if d == "std" then "fmt" else "fmt, forms stay", name: f, src: text, want: text))
     # So is the code in the documentation.
     var docs = tests_in("docs", ".md")?
     docs.push!("README.md")
@@ -91,9 +91,11 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       let parts = sys.fs.read(f)?.split("\n```water\n")
       for n in 1..parts.len():
         let text = parts[n].split("\n```")[0] + "\n"
-        jobs.push!(Job(kind: "fmt", name: f + ", example {n}", src: text, want: text))
+        jobs.push!(Job(kind: "fmt, forms stay", name: f + ", example {n}", src: text, want: text))
     for i in 0..STYLES.len():
       jobs.push!(Job(kind: "styled", name: str(i), src: sys.fs.read("tests/styles/all.in")?, want: sys.fs.read("tests/styles/{i}.out")?))
+    for form in ["short", "full"]:
+      jobs.push!(Job(kind: "forms", name: form))
     # What a project prefers only moves things: with other settings and then with the usual ones, the same text comes out again.
     for d in ["std", "examples", "tests", "compiler", "apps"]:
       for f in tests_in(d, ".water")?:
@@ -292,7 +294,9 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "heap" -> heap(j, set)
     "table" -> table(set)
     "app" -> app(j, set)
-    "fmt" -> formatted(j, set)
+    "fmt" -> formatted(j, set, [])
+    "fmt, forms stay" -> formatted(j, set, KEEP)
+    "forms" -> in_form(j, set)
     "damaged" -> stable(j, set)
     "not on disk" -> not_on_disk(j, set)
     "styled" -> as_styled(j, set)
@@ -501,7 +505,7 @@ fn migrated(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   if not fails:
     let checked = water(set, [], ["check", file], "")?
     return checked.err if checked.code != 0
-    let tidy = water(set, [], ["fmt", "--check", file], "")?
+    let tidy = water(set, KEEP, ["fmt", "--check", file], "")?
     # The formatter writes no CR.
     return "  the new code is not formatted" if tidy.code != 0 and not want.contains("\r")
   let again = sys.proc.execute(run)?
@@ -1344,8 +1348,10 @@ fn tokens(s: Str) -> [Str]:
 
 # ------------------------------------------------------------- the formatter
 
-fn formatted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
-  let o = water(set, [], ["fmt", "-"], j.src)?
+# The last release builds the compiler and the site, and does not know the short forms. The documentation shows both, and so do the tests.
+const KEEP = ["WATER_FORMS=keep"]
+fn formatted(j: Job, set: Setup, vars: [Str], sys: cap System) -> Str | Fail:
+  let o = water(set, vars, ["fmt", "-"], j.src)?
   return o.err if o.code != 0
   if o.out == j.want then "" else "  run `water fmt {j.name}`"
 
@@ -1366,6 +1372,7 @@ const STYLES = [
   "indent: 3\n  blank_lines: 3\n  align: [\"#\"]",
   "indent: 8\n  align: [\"->\"]",
   "blank_lines: 2\n  align: [\"->\", \"#\"]",
+  "handlers: \"full\"\n  calls: \"full\"",
 ]
 # Formats a text in a folder, which may have a project.water.
 fn styled(set: Setup, dir: Str, text: Str, sys: cap System) -> Output | Fail:
@@ -1373,6 +1380,22 @@ fn styled(set: Setup, dir: Str, text: Str, sys: cap System) -> Output | Fail:
 fn as_styled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let o = styled(set, "{set.dir}/style{j.name}", j.src)?
   differs(j.want, o.out, o.err)
+# Whatever form the code has, it gets the one of the project, which stays when it is formatted again. It still does the same.
+fn in_form(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/{j.name}"
+  path.make_dirs(dir + "/.git")?
+  sys.fs.write(dir + "/project.water", if j.name == "full" then "fmt:\n  handlers: \"full\"\n  calls: \"full\"\n" else "")?
+  sys.fs.write(dir + "/shapes.water", sys.fs.read("tests/forms/shapes.water")?)?
+  let want = sys.fs.read("tests/forms/{j.name}.out")?
+  let printed = sys.fs.read("tests/forms/printed.out")?
+  let file = dir + "/all.water"
+  for from in ["all.water", "short.out", "full.out"]:
+    sys.fs.write(file, sys.fs.read("tests/forms/" + from)?)?
+    let o = water(set, [], ["fmt", file], "")?
+    let got = sys.fs.read(file)?
+    return "  from {from}\n{differs(want, got, o.err)}" if o.code != 0 or got != want
+  let run = water(set, [], ["run", file], "")?
+  differs(printed, run.out, run.err)
 fn there_and_back(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let was = water(set, [], ["fmt", "-"], j.src)?
   for i in 0..STYLES.len():
