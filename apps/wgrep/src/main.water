@@ -15,6 +15,9 @@ import walk
 const PIECE = 16  # how many files of a folder are given away together
 const ENOUGH = 65536  # how much output is collected
 
+# What searching may use, in `main` with only some programs that `Proc` can start
+cap Search = Stdio + Fs + Clock + Proc + pcre.Pcre
+
 # What all tasks share
 struct Shared:
   jobs: Chan<Batch>
@@ -77,15 +80,15 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
   let sh = Shared(jobs: Chan.new<Batch>(256), turn: Chan.new<Int>(1), stats: Chan.new<output.Stats>(tasks))
   let _ = sh.turn.send(0)
   if a.sort != "" and (a.sort != "path" or a.reverse):
-    sorted(p, o, sh, io, fs, clock, proc)
+    sorted(p, o, sh)
   else if tasks == 1:
     var me = Worker(out: output.Output(alone: true))
     var w = p.re.work()
     var buf = ""  # what is read from the files, one after the other
-    in_order(p, o, sh, &me, &w, &buf, io, fs, clock, proc)
+    in_order(p, o, sh, &me, &w, &buf)
     finish(p, sh, &me, io)
   else:
-    at_once(p, o, sh, tasks, io, fs, clock, proc)
+    at_once(p, o, sh, tasks)
   if p.bare and a.mode < args.LIST_FILES and sh.searched.load() == 0:
     sh.failed.store(1)
     if not a.no_messages:
@@ -106,25 +109,25 @@ fn say(text: Str, io: cap Stdio) -> Int:
 
 # ---- the order
 
-fn in_order(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
+fn in_order(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, sys: cap Search):
   for path in p.paths:
-    let job = begin(p, o, sh, &me, &w, &buf, path, io, fs, clock, proc)
+    let job = begin(p, o, sh, &me, &w, &buf, path)
     if job is walk.Job:
-      folder(p, o, sh, &me, &w, &buf, job, io, fs, clock, proc)
+      folder(p, o, sh, &me, &w, &buf, job)
     return if sh.stop.load() == 1
-fn folder(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, job: walk.Job, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
+fn folder(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, job: walk.Job, sys: cap Search):
   with here = Arena.new()
-  let all = walk.open(o, job, fs, io, in: here)
+  let all = walk.open(o, job, in: here)
   if not all.entries.is_empty():
-    me.chain.go!(o, job, all.marks, true, fs, io)
-  let v = walk.choose(o, me.chain, job, all, fs, io, in: here)
+    me.chain.go!(o, job, all.marks, true)
+  let v = walk.choose(o, me.chain, job, all, in: here)
   if v.failed:
     sh.failed.store(1)
   for i in v.items:
     if i.is_dir:
-      folder(p, o, sh, &me, &w, &buf, walk.deeper(o, job, v.marks, i), io, fs, clock, proc)
+      folder(p, o, sh, &me, &w, &buf, walk.deeper(o, job, v.marks, i))
     else:
-      one(p, sh, &me, &w, &buf, i.shown, false, io, fs, clock, proc)
+      one(p, sh, &me, &w, &buf, i.shown, false)
     return if sh.stop.load() == 1
 
 struct Dated:
@@ -132,36 +135,36 @@ struct Dated:
   named: Bool
   key: Str
 # All files have to be known before the first is searched.
-fn sorted(p: plan.Plan, o: walk.Options, sh: Shared, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
+fn sorted(p: plan.Plan, o: walk.Options, sh: Shared, sys: cap Search):
   var chain = walk.Chain()
   var all: [Dated] = []
   for path in p.paths:
-    let info = fs.info(path)
+    let info = sys.fs.info(path)
     if info is FileInfo and info.is_dir:
-      var left = [walk.root(o, if p.bare then "" else path, info, fs)]
+      var left = [walk.root(o, if p.bare then "" else path, info)]
       while left.len() > 0:
         let job = left.pop!() else:
           break
-        let v_ = walk.open(o, job, fs, io)
-        chain.go!(o, job, v_.marks, true, fs, io)
-        let v = walk.choose(o, chain, job, v_, fs, io)
+        let v_ = walk.open(o, job)
+        chain.go!(o, job, v_.marks, true)
+        let v = walk.choose(o, chain, job, v_)
         if v.failed:
           sh.failed.store(1)
         for i in v.items:
           if i.is_dir:
             left.push!(walk.deeper(o, job, v.marks, i))
           else:
-            all.push!(Dated(path: i.shown, named: false, key: key(o.a.sort, i.shown, fs)))
+            all.push!(Dated(path: i.shown, named: false, key: key(o.a.sort, i.shown)))
     else:
-      all.push!(Dated(path: path, named: true, key: key(o.a.sort, path, fs)))
+      all.push!(Dated(path: path, named: true, key: key(o.a.sort, path)))
   all = all.sort_by((x, y) => if o.a.reverse then y.key < x.key else x.key < y.key)
   var me = Worker(out: output.Output(alone: true))
   var w = p.re.work()
   var buf = ""  # what is read from the files, one after the other
   for d in all:
-    one(p, sh, &me, &w, &buf, d.path, d.named, io, fs, clock, proc)
+    one(p, sh, &me, &w, &buf, d.path, d.named)
     break if sh.stop.load() == 1
-  finish(p, sh, &me, io)
+  finish(p, sh, &me)
 fn key(by: Str, path: Str, fs: cap Fs) -> Str:
   return path.replace("/", "\0") if by == "path"
   let i = fs.info(path) else:
@@ -169,28 +172,28 @@ fn key(by: Str, path: Str, fs: cap Fs) -> Str:
   let n = str(if by == "modified" then i.modified else if by == "accessed" then i.accessed else i.created)
   "0".repeat(20 - n.len()) + n
 
-fn at_once(p: plan.Plan, o: walk.Options, sh: Shared, tasks: Int, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
+fn at_once(p: plan.Plan, o: walk.Options, sh: Shared, tasks: Int, sys: cap Search):
   var me = Worker(out: output.Output(alone: false))
   var w = p.re.work()
   var buf = ""  # what is read from the files, one after the other
   var first: [Batch] = []
   for path in p.paths:
-    let job = begin(p, o, sh, &me, &w, &buf, path, io, fs, clock, proc)
+    let job = begin(p, o, sh, &me, &w, &buf, path)
     if job is walk.Job:
       first.push!(Batch(folder: [job]))
     break if sh.stop.load() == 1
-  finish(p, sh, &me, io)
+  finish(p, sh, &me)
   return if first.is_empty() or sh.stop.load() == 1
   sh.pending.store(first.len())
   with scope: Scope = Scope.threads()  # quicker here than light tasks when much is printed
   for t in 0..tasks:
     let mine: [Batch] = if t == 0 then first else []
     scope.spawn(fn():
-      work(p, o, sh, mine, io, fs, clock, proc)
+      work(p, o, sh, mine)
     )
 
 # One of the tasks: does what is in its own list, and gives away from it while others have nothing to do.
-fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: [Batch], io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
+fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: [Batch], sys: cap Search):
   var me = Worker(out: output.Output(alone: false))
   var w = p.re.work()
   var buf = ""  # what is read from the files, one after the other
@@ -207,13 +210,13 @@ fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: [Batch], io: cap Stdio,
       break
     if sh.stop.load() == 0:
       for path in next.files:
-        one(p, sh, &me, &w, &buf, path, false, io, fs, clock, proc)
+        one(p, sh, &me, &w, &buf, path, false)
       for job in next.folder:
         with here = Arena.new()
-        let all = walk.open(o, job, fs, io, in: here)
+        let all = walk.open(o, job, in: here)
         if not all.entries.is_empty():
-          me.chain.go!(o, job, all.marks, true, fs, io)
-        let v = walk.choose(o, me.chain, job, all, fs, io, in: here)
+          me.chain.go!(o, job, all.marks, true)
+        let v = walk.choose(o, me.chain, job, all, in: here)
         if v.failed:
           sh.failed.store(1)
         for i in v.items:
@@ -224,17 +227,17 @@ fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: [Batch], io: cap Stdio,
         for i in v.items:
           continue if i.is_dir
           if sh.idle.load() == 0:
-            one(p, sh, &me, &w, &buf, i.shown, false, io, fs, clock, proc)
+            one(p, sh, &me, &w, &buf, i.shown, false)
             continue
           files.push!(i.shown)
           if files.len() == PIECE:
             give(sh, &list, Batch(files: files))
             files = []
         for path in files:
-          one(p, sh, &me, &w, &buf, path, false, io, fs, clock, proc)
+          one(p, sh, &me, &w, &buf, path, false)
     if sh.pending.sub(1) == 1:
       sh.jobs.close()
-  finish(p, sh, &me, io)
+  finish(p, sh, &me)
 fn give(sh: Shared, list: inout [Batch], b: Batch):
   sh.pending.add(1)
   if sh.idle.load() > 0:
@@ -253,20 +256,20 @@ fn mark(flag: AtomicInt):
 # ---- files
 
 # Searches a path from the command line, or returns the folder it is.
-fn begin(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre) -> walk.Job?:
+fn begin(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, sys: cap Search) -> walk.Job?:
   if path != "-":
-    let info = fs.info(path) else(e):
+    let info = sys.fs.info(path) else(e):
       sh.failed.store(1)
       if not p.a.no_messages:
-        io.eprint("wgrep: {e.msg}")
+        sys.stdio.eprint("wgrep: {e.msg}")
       return None
-    return walk.root(o, if p.bare then "" else path, info, fs) if info.is_dir
-  one(p, sh, &me, &w, &buf, path, true, io, fs, clock, proc)
+    return walk.root(o, if p.bare then "" else path, info) if info.is_dir
+  one(p, sh, &me, &w, &buf, path, true)
   None
 
-fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, named: Bool, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
+fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, named: Bool, sys: cap Search):
   let shown = if path == "-" then "<stdin>" else if p.a.path_separator != "" then path.replace("/", p.a.path_separator) else path
-  let url = if p.link == "" or path == "-" then "" else p.link.replace("{{path}}", encoded(fs.real_path(path).value_or("")))
+  let url = if p.link == "" or path == "-" then "" else p.link.replace("{{path}}", encoded(sys.fs.real_path(path).value_or("")))
   if p.mode == args.LIST_FILES:
     mark(sh.matched)
     if p.a.quiet:
@@ -275,21 +278,21 @@ fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: ino
     me.out.begin!(p, shown, url)
     me.out.line_for!(p, -1)
     if me.out.text.len() > ENOUGH:
-      me.stats.printed += flush(p, sh, &me.out, io)
+      me.stats.printed += flush(p, sh, &me.out)
     return
   mark(sh.searched)
-  let start = if p.stats() then clock.monotonic() else 0
+  let start = if p.stats() then sys.clock.monotonic() else 0
   me.out.begin!(p, shown, url)
-  let found = opened(p, sh, &me, &w, &buf, path, named, io, fs, proc) else(e):
+  let found = opened(p, sh, &me, &w, &buf, path, named) else(e):
     sh.failed.store(1)
     if not p.a.no_messages:
-      io.eprint("wgrep: {e.msg}")
+      sys.stdio.eprint("wgrep: {e.msg}")
     return
   let hit = found and w.failed == ""
   if w.failed != "":
     sh.failed.store(1)
     if not p.a.no_messages:
-      io.eprint("wgrep: {path}: {w.failed}")
+      sys.stdio.eprint("wgrep: {path}: {w.failed}")
     w.failed = ""
     return
   if hit:
@@ -297,12 +300,12 @@ fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: ino
     if p.quit_early:
       sh.stop.store(1)
   if p.stats():
-    me.out.stats.time = clock.monotonic() - start
+    me.out.stats.time = sys.clock.monotonic() - start
     if p.mode == args.JSON and not p.a.quiet:
       me.out.json_end!(me.out.zero)
     me.stats.add!(me.out.stats)
   if me.out.text.len() > ENOUGH or p.a.line_buffered or p.heading:
-    me.stats.printed += flush(p, sh, &me.out, io)
+    me.stats.printed += flush(p, sh, &me.out)
 
 fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, named: Bool, io: cap Stdio, fs: cap Fs, proc: cap Proc, c: cap pcre.Pcre) -> Bool | FsError | IoError:
   var input = Source()
