@@ -393,6 +393,9 @@ fn map_place(g: inout Gen, p: Prog, m: Loc, key: V, pos: Pos) -> Loc | Error:
   g.show!(key.t, key.r, true)
   g.show_crash!(p, pos)
   g.place!(ok)
+  map_value(&g, m, k)
+# The value of the entry `k`
+fn map_value(g: inout Gen, m: Loc, k: Str) -> Loc:
   let entry = g.ts.part(entries_of(g, m.t), 0)
   let x = g.ts.all[entry].fields[g.ts.field(entry, "value")]
   let addr = g.add!(g.element_of!(entry, m.addr, k), x.off)
@@ -4722,6 +4725,10 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   let t = l.t
   g.notes.owner_at!(e.at, t)
   let kind = g.ts.kind(t)
+  # `Map.get` of the library gives a copy. This one gives the value where it is, like `get` of a list.
+  if m == "get" and g.ts.is_map(t) and not amp and not g.notes.on and types.is_empty() and args.len() == 1 and args[0].label == "":
+    let to = g.ts.part(t, 1)
+    return pop_or_get(&g, p, l, b, m, args, pos) if g.ts.heap(to) and not g.ts.open(t) and not g.ts.any_same(g.ts.members(to), NONE)
   let f = g.struct_fn(p, t, m)
   return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos) if f is emit.FnRef
   if kind == CAP:
@@ -5054,7 +5061,8 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   let pop = m == "pop"
   takes(if pop then 0 else 1, args, m, pos)?
   let x = if pop then place_for_change(&g, p, b)? else l
-  let e = g.ts.part(x.t, 0)
+  let map = g.ts.is_map(x.t)
+  let e = g.ts.part(x.t, Int(map))
   let np = g.add!(x.addr, 8)
   let n = g.l!("loadl " + np)
   var i = ""
@@ -5062,6 +5070,10 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   if pop:
     i = g.l!("sub {n}, 1")
     c = g.op!("w", "cnel {n}, 0")
+  else if map:
+    let key = expr_ty(&g, p, args[0].value, g.ts.part(x.t, 0))?
+    i = g.map_call!(p, x.t, "find", [x.addr, key.r])
+    c = g.op!("w", "csgel {i}, 0")
   else:
     i = expr_ty(&g, p, args[0].value, INT)?.r
     c = g.op!("w", "cultl {i}, {n}")
@@ -5074,7 +5086,7 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   var both = fork(&g)
   if pop:
     g.store_int!(i, np)
-  let addr = g.element_of!(e, x.addr, i)
+  let addr = if map then map_value(&g, x, i).addr else g.element_of!(e, x.addr, i)
   var v = unit()
   if pop:
     # The popped value left the list, so its memory belongs to nothing else.
