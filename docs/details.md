@@ -44,7 +44,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 ### Code of an older version
 
 `water migrate 0.4` shows what this version changes in the code of a project that was written for 0.4, and changes nothing. With `--write` it writes the files.
-It takes all files of the project around the current folder with those in `libs/`, or those that you name.
+It takes all files of the project around the current folder with those in `libs/`, or those that you name. For code of 0.5, `water migrate 0.5` changes nothing and lists the places that do something else now.
 
 ```
 $ water migrate 0.4
@@ -409,7 +409,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
 | `fmt`, `tidy`, `forms` | the formatter, blocks that a function of the project formats, code that has a short and a full form |
-| `migrate`, `change`, `from_0_4` | `water migrate`, edits that keep the rest of a text, and what 0.5 changed |
+| `migrate`, `change`, `from_0_4`, `from_0_5` | `water migrate`, edits that keep the rest of a text, and what 0.5 and 0.6 changed |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `cshow` | how an editor shows what comes from a C header |
 | `repair`, `known` | reading unfinished text, a list of the built-in names |

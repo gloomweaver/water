@@ -1,0 +1,66 @@
+# What Water 0.6 changed for code of 0.5, for `water migrate`. All of that code still compiles, and little of it does something else now. Only a
+# person can say if that is right, so this changes nothing.
+import files
+import change
+import std.path
+import reader
+
+type Node = reader.Node
+type File = change.File
+type Found = change.Found
+type Note = change.Note
+
+fn find(all: [File]) -> [Found]:
+  all.map(f => in_file(f, all))
+
+fn in_file(f: File, all: [File]) -> Found:
+  var notes: [Note] = []
+  var hidden: [Str] = []  # macros that the file imports
+  var proofs = false
+  let gs = f.top.kids
+  for g in gs:
+    if g.kids[0].text == "import":
+      let name = module(g)
+      proofs = proofs or name == "std.proof"
+      hidden.append!(macros(name, all))
+  for i in 0..gs.len():
+    let ks = gs[i].kids
+    if ks[0].text == "fn" and ks.len() > 1 and hidden.contains(ks[1].text):
+      notes.push!(Note(pos: ks[1].pos, msg: "calls of `{ks[1].text}` mean this function now, and meant the macro that the file imports before"))
+    # What has an attribute in front is a proof, where `assume` is as before.
+    if proofs and not ks[0].is_op("@") and not (i > 0 and gs[i - 1].kids[0].is_op("@")):
+      assumes(gs[i], &notes)
+  Found(notes: notes)
+
+# `a.b` of `import a.b as c`
+fn module(g: Node) -> Str:
+  var out = ""
+  for k in g.kids[1..]:
+    if k.text == "as":
+      break
+    out += k.text
+  out
+fn macros(name: Str, all: [File]) -> [Str]:
+  # Its macros are new.
+  return [] if name == "std.test"
+  var top: [Node] = []
+  let text = files.library(name)
+  if text is Str:
+    let read = reader.read(text, 0) else:
+      return []
+    top = read.kids
+  else:
+    for f in all:
+      if path.stem(f.path) == name.split(".").last() ?? "":
+        top.append!(f.top.kids)
+  top.filter(g => g.kids.len() > 1 and g.kids[0].text == "macro").map(g => g.kids[1].text)
+
+# `assume` of `std.proof` did nothing outside of proofs. In a test, it leaves out inputs now.
+fn assumes(n: Node, notes: inout [Note]):
+  for i in 0..n.kids.len():
+    let k = n.kids[i]
+    let before = if i > 0 then n.kids[i - 1].text else ""
+    let next = i + 1 < n.kids.len() and (n.kids[i + 1].kind == reader.PARENS or n.kids[i + 1].is_op(":"))
+    if k.kind == reader.ID and k.text == "assume" and next and before != "." and before != "fn":
+      notes.push!(Note(pos: k.pos, msg: "when tests run, this `assume` leaves out the inputs that do not fit, and did nothing before"))
+    assumes(k, &notes)

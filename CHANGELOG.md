@@ -3,42 +3,37 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
-## Unreleased
+## 0.6.0
 
-* `water i` starts a session: type code and see what it gives. Definitions and variables stay, and a mistake ends nothing. `water i main.water` runs a file without making a program. The code gets only the
-  terminal, the clock, random numbers and its arguments, and `--allow Net`, `--allow 'Fs.limit(read: "data/**")'` or `--allow-all` gives it more. See [docs/details.md](docs/details.md#a-session).
-* `--no-handrails` lets every function use `io`, `fs`, `net` and the other capabilities without taking them as parameters, and turns the lockdown off. In VS Code, "Water: Switch Handrails Off" does it for a folder.
-  See [docs/permissions.md](docs/permissions.md#--no-handrails-without-declaring-anything).
+Programs for 0.5.0 compile as before. `water migrate 0.5` lists the places to look at.
+
+**Can change what programs do:**
+
+* `assume` of `std.proof` did nothing outside of proofs. When tests run, it now leaves out the inputs that do not fit. A test fails if fewer than 20 inputs are left.
+* `invariant` of `std.proof` is checked when tests run, so a test can fail because of a wrong one. Before, only a proof looked at it.
+* A function of your own hides a macro with the same name from a module that the file imports. It was the other way round.
+* `water fmt` writes handlers and calls in their short form, so it changes such code once. `handlers: "full"` and `calls: "full"` in `project.water` keep the full one.
+
+### The language
+
 * **Results of tasks:** `let a = scope.spawn load(url)` gives a `Task` with the result, and `a.join()` waits for it. A task that nobody asks for its result costs nothing extra.
   See [docs/syntax.md](docs/syntax.md#results-of-tasks).
 * **`at_once`:** `Scope.default(at_once: 4)` and `Scope.threads(at_once: 4)` run at most 4 tasks of the scope at the same time. The others wait for a place, and `spawn` does not.
 * **Calls without parentheses:** A function that takes another function last can be called as `f g(x)`, which means `f(() => g(x))`, or with a block: `scope.spawn:`,
   `timed("load"):`. It reaches as far as `catch` does. This works for all functions, so `scope.on_exit file.close()` is possible, too. `name:` without a macro of this name is a call now, and an
   unknown name is the error `E101` instead of `E091`. See [docs/syntax.md](docs/syntax.md#calls-without-parentheses).
-* Completion after a scope offers `on_exit` and `cancel`.
 * `x |> f(a)` is another way to write `f(x, a)`, so calls can stand in the order in which they run: `req.body |> notes.add |> .to_json() |> web.json`. `_` puts the value in another
   place, as in `x |> f(a, _)`, and a method has a dot in front. It costs nothing. See [docs/syntax.md](docs/syntax.md#pipes).
-* `water migrate 0.4` shows what 0.5 changes in the code of a project, and `water migrate 0.4 --write` changes it. It lists places that do something else now, and those that it
-  cannot change. See [docs/details.md](docs/details.md#code-of-an-older-version).
-* Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types
-  in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
-  no header is read.
-* `invariant:` and `assume:` of `std.proof` take a block with one condition in each line, and an error names the line that is wrong. `invariant(x)` still works.
 * `0 <= x < n` works, with any number of comparisons in one direction. Each part runs once, and the first comparison that is false ends it. See
   [docs/syntax.md](docs/syntax.md#25-expressions).
 * `all x in xs: x > 0` and `any i in 0..n, j in i..n: f(i, j)` ask about all items of a list or numbers of a range. They stop at the first answer, and proofs understand them.
   `all` and `any` stay ordinary names everywhere else. See [docs/syntax.md](docs/syntax.md#all-and-any).
-* `@proof(search)` says which function a proof is about. It has to exist, and the proof has to call it. Editors show the proof above the function, and lead there and back.
-* `@proof` can stand in front of a test with parameters. With Z3, `water test` shows that the test holds for all values, or runs it with the values for which it does not.
-  Without Z3, it runs with random ones as before and says that it is not proven. `--require-proofs` makes that a failure. See
-  [docs/library.md](docs/library.md#a-test-that-is-also-a-proof).
-* A proof can use methods of structs with type parameters, such as `Pool<Int>`, and `Int(x)` of a `Bool`.
-* Errors about an `invariant` name it: "the invariant `low <= high` is not always true when the loop starts".
-* `water test` checks each `invariant` of `std.proof` while the loop runs, and a wrong one makes the test fail with its line and values. Programs still leave them out. See
-  [docs/library.md](docs/library.md#proofs-stdproof).
-* `assume` of `std.proof` works in tests: inputs that do not fit are left out, and others are tried. Before, it did nothing there. See
-  [docs/tests.md](docs/tests.md#which-values).
+* A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
+  or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
 * A macro with a `Typed` parameter can take any number of arguments before it, as in `macro proof(..about, f: Typed)`, and `Ast.resolve` finds functions in structs.
+
+### Tests and proofs
+
 * `mock mail = Mail:` in a test makes a stand-in for any capability from lines such as `send("Ada", _) once -> true`. A call that is missing or that no line fits makes the test
   fail. `calls(mail)` lists the calls, and `next_call(mail)` waits for one. See [docs/tests.md](docs/tests.md#mocks).
 * `orders 100:` runs a block of a test in 100 orders of its tasks. A failure names the order and shows which task ran when, and a test whose tasks all wait for each other fails.
@@ -46,23 +41,48 @@ fixes things.
 * In tasks with a scheduler of their own, as in `orders`, `FakeClock.sleep` waits for the other tasks, so that tasks can sleep at the same time.
 * In a test, a handler can leave out functions of any capability, and not only of the system's.
 * `?` works in a task that a test starts directly. An error makes the test fail.
-* A function of your own hides a macro with the same name from a module that the file imports. It was the other way round.
-* The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
-* A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
-  or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
-* `import std.` lists all modules of the library in an editor, and not only eight of them.
-* The language server crashed when `project.water` was open in an editor, but not on disk, for example after it was deleted.
+* `@proof` can stand in front of a test with parameters. With Z3, `water test` shows that the test holds for all values, or runs it with the values for which it does not.
+  Without Z3, it runs with random ones as before and says that it is not proven. `--require-proofs` makes that a failure. See
+  [docs/library.md](docs/library.md#a-test-that-is-also-a-proof).
+* `@proof(search)` says which function a proof is about. It has to exist, and the proof has to call it. Editors show the proof above the function, and lead there and back.
+* `invariant:` and `assume:` of `std.proof` take a block with one condition in each line, and an error names the line that is wrong. `invariant(x)` still works.
+* `water test` checks each `invariant` of `std.proof` while the loop runs, and a wrong one makes the test fail with its line and values. Programs still leave them out. See
+  [docs/library.md](docs/library.md#proofs-stdproof).
+* `assume` of `std.proof` works in tests: inputs that do not fit are left out, and others are tried. Before, it did nothing there. See
+  [docs/tests.md](docs/tests.md#which-values).
+* Errors about an `invariant` name it: "the invariant `low <= high` is not always true when the loop starts".
+* A proof can use methods of structs with type parameters, such as `Pool<Int>`, and `Int(x)` of a `Bool`.
+
+### Tools
+
+* `water i` starts a session: type code and see what it gives. Definitions and variables stay, and a mistake ends nothing. `water i main.water` runs a file without making a program. The code gets only the
+  terminal, the clock, random numbers and its arguments, and `--allow Net`, `--allow 'Fs.limit(read: "data/**")'` or `--allow-all` gives it more. See [docs/details.md](docs/details.md#a-session).
+* `--no-handrails` lets every function use `io`, `fs`, `net` and the other capabilities without taking them as parameters, and turns the lockdown off. In VS Code, "Water: Switch Handrails Off" does it for a folder.
+  See [docs/permissions.md](docs/permissions.md#--no-handrails-without-declaring-anything).
 * `fmt:` in `project.water` says how `water fmt` and editors format a project: `indent`, `blank_lines`, and `align` for the arrows of a `match` and for comments behind code.
   `handlers` and `calls` choose between the short and the full form of code that has two: `fn handle(req):` or with its types, and `scope.spawn load(url)` or
   `scope.spawn(() => load(url))`. Both are `"short"` without a setting, so `water fmt` changes such code once. See [docs/details.md](docs/details.md#how-water-fmt-formats).
-* `water fmt` rejected a file with `F001` if a raw text had a hole with only a number and a comma, as in `re"a{2, }"`.
+* `water migrate 0.5` lists the places in the code of a project where this version does something else, and `water migrate 0.4 --write` also changes what 0.5 changed.
+  See [docs/details.md](docs/details.md#code-of-an-older-version).
+* Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types
+  in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
+  no header is read.
+* The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
+* Completion after a scope offers `on_exit` and `cancel`.
+* `import std.` lists all modules of the library in an editor, and not only eight of them.
 
-**Faster:**
+### Faster
 
 * `build --release` links large programs with ThinLTO of LLVM if clang and the linker can do that together. Some were slower in 0.5.0, because it compiles them in parts: code
   that calls a function of another part in a loop is up to a third faster now. A build without ThinLTO says why, and what helps. See [docs/details.md](docs/details.md).
 * A program with constants that need code to run (`const TABLE = build(256)`) compiles faster, most of all after a change. The compiler made a second program of the whole
   source to compute them, and now takes only what they need.
+
+### Fixed
+
+* The language server crashed when `project.water` was open in an editor, but not on disk, for example after it was deleted.
+* `water fmt` rejected a file with `F001` if a raw text had a hole with only a number and a comma, as in `re"a{2, }"`.
+* If a function that a proof calls had an `assume` that no input fits, every proof counted as proven. It is an error now, so run such proofs again.
 
 ## 0.5.0
 
