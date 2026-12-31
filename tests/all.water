@@ -100,6 +100,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       jobs.push!(Job(kind: "lint", name: c.name, src: c.src, want: c.want))
     for c in cases(sys.fs.read("tests/editor/answers.txt")?):
       jobs.push!(Job(kind: "answer", name: c.name, src: c.src, want: c.want))
+    for f in ["project.water", "project.local.water"]:
+      jobs.push!(Job(kind: "not on disk", name: f + " is open and not on disk", src: f))
     jobs.push!(Job(kind: "library answers", name: "the headers of `c_libs` in an editor"))
     for c in cases(sys.fs.read("tests/editor/still.txt")?):
       jobs.push!(Job(kind: "still", name: c.name, src: c.src, want: c.want))
@@ -277,6 +279,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "app" -> app(j, set)
     "fmt" -> formatted(j, set)
     "damaged" -> stable(j, set)
+    "not on disk" -> not_on_disk(j, set)
     _ -> syntax(j, set)
   let why = done else(e):
     return e.msg
@@ -1268,6 +1271,22 @@ fn library_answers(j: Job, set: Setup, sys: cap System) -> Str | Fail:
     let bad = asked(Job(kind: "", name: "", src: c[0], want: c[1]), set, dir)?
     return bad if bad != ""
   ""
+
+fn not_on_disk(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/nothing"
+  path.make_dirs(dir + "/.git")?
+  let doc = "\"textDocument\":{{\"uri\":\"file://{dir}/{j.src}\""
+  let range = "\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":0,\"character\":0}}}}"
+  var input = ""
+  for m in [
+    "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}",
+    "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{{doc},\"version\":1,\"text\":\"let a = 1\"}}}}}}",
+    "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":{{{doc}}},{range},\"context\":{{\"diagnostics\":[{{\"code\":\"W005\",\"message\":\"\",{range}}}]}}}}}}",
+    "{{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}}",
+  ]:
+    input += "Content-Length: {m.len()}\r\n\r\n{m}"
+  let o = water(set, [], ["lsp"], input)?
+  if o.code == 0 and o.out.contains("\"id\":2,\"result\":[]") then "" else "  code {o.code}\n{o.out}\n{o.err}"
 
 # ------------------------------------------------------------- syntax
 

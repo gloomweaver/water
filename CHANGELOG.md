@@ -16,6 +16,7 @@ fixes things.
   no header is read.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * `import std.` lists all modules of the library in an editor, and not only eight of them.
+* The language server crashed when `project.water` was open in an editor, but not on disk, for example after it was deleted.
 
 **Faster:**
 
