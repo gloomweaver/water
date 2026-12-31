@@ -359,7 +359,7 @@ struct Parser:
     let end = self.p
     self.p = from
     var out = []
-    let r = self.member_list!(key, end - 1, &out)
+    let r = self.member_list!(key, end - 1, out!)
     self.p = end
     match r:
       () -> Record(members: out, why: if out.is_empty() then ", which has no members" else "")
@@ -561,17 +561,17 @@ struct Parser:
   # The value of an integer constant expression
   fn eval(self, t: [Tok], depth: Int) -> Num?:
     var i = 0
-    let v = self.binary(t, &i, 0, depth)?
+    let v = self.binary(t, i!, 0, depth)?
     return v if i == t.len()
     None
   fn binary(self, t: [Tok], i: inout Int, lv: Int, depth: Int) -> Num?:
     return None if depth > 60
-    return self.unary(t, &i, depth) if lv == 10
-    var a = self.binary(t, &i, lv + 1, depth)?
+    return self.unary(t, i!, depth) if lv == 10
+    var a = self.binary(t, i!, lv + 1, depth)?
     while i < t.len() and t[i].kind == OP and level(t[i].s) == lv:
       let op = t[i].s
       i += 1
-      let b = self.binary(t, &i, lv + 1, depth)?
+      let b = self.binary(t, i!, lv + 1, depth)?
       a = apply(op, a, b)?
     a
   fn unary(self, t: [Tok], i: inout Int, depth: Int) -> Num?:
@@ -590,13 +590,13 @@ struct Parser:
         None
       OP:
         match x.s:
-          "-" -> minus(self.unary(t, &i, depth + 1)?)
-          "+" -> self.unary(t, &i, depth + 1)
+          "-" -> minus(self.unary(t, i!, depth + 1)?)
+          "+" -> self.unary(t, i!, depth + 1)
           # Wide enough for an int; the type of the operand is not tracked.
-          "~" -> plus(minus(self.unary(t, &i, depth + 1)?), num(-1))
-          "!" -> truth(self.unary(t, &i, depth + 1)?.n == 0)
+          "~" -> plus(minus(self.unary(t, i!, depth + 1)?), num(-1))
+          "!" -> truth(self.unary(t, i!, depth + 1)?.n == 0)
           "(":
-            let v = self.binary(t, &i, 0, depth + 1)?
+            let v = self.binary(t, i!, 0, depth + 1)?
             i += 1
             return v if i <= t.len() and t[i - 1].kind == OP and t[i - 1].s == ")"
             None
@@ -823,9 +823,9 @@ fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos:
     let errors = out.err.lines().filter(l => l.contains("error"))
     return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
   var c = Parser(t: [], keep: keep)
-  let order = read_lines(&c, out.out, owners)
+  let order = read_lines(c!, out.out, owners)
   c.all!(env.platform().starts_with("macos"))
-  add_all(&p, c, order, home, pos)
+  add_all(p!, c, order, home, pos)
 
 # Splits the output of the preprocessor into code and definitions, and returns the names of the latter in order.
 fn read_lines(c: inout Parser, s: Str, owners: [Owner]) -> [Str]:
@@ -892,35 +892,35 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
       out.set!(t.name, prog.Decl(kind: prog.STRUCT, at: p.structs.len() - 1))
       if c.keep:
         # `typedef struct { ... } name;` has its name at the end.
-        copy_place(c, if e.key.contains("#") then t.name else e.key, t.name, &places)
+        copy_place(c, if e.key.contains("#") then t.name else e.key, t.name, places!)
         for m in e.value.members:
-          copy_place(c, e.key + "." + m.name, t.name + "." + m.name, &places)
+          copy_place(c, e.key + "." + m.name, t.name + "." + m.name, places!)
   for n in types:
     let to = names.water(c.types[n])
     if to != "" and to != n:
       p.aliases.push!(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
       out.set!(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
-      copy_place(c, n, n, &places)
+      copy_place(c, n, n, places!)
   for e in c.consts.entries:
     let v = integer(e.value)
     if v is Value:
-      add_const(&p, &out, e.key, v, pos)
-      copy_place(c, e.key, e.key, &places)
+      add_const(p!, out!, e.key, v, pos)
+      copy_place(c, e.key, e.key, places!)
   # A `#define` may give a function another name.
   for n in order:
     if c.defines.has(n):
       let d = c.defines[n]
       match c.constant(d, 0):
         v: Value:
-          add_const(&p, &out, n, v, pos)
-          copy_place(c, "#" + n, n, &places)
+          add_const(p!, out!, n, v, pos)
+          copy_place(c, "#" + n, n, places!)
         None:
           if d.len() == 1 and d[0].kind == ID and c.funs.has(d[0].s):
-            add_fun(&p, &out, n, c.funs[d[0].s], names, home)
-            copy_place(c, "#" + n, n, &places)
+            add_fun(p!, out!, n, c.funs[d[0].s], names, home)
+            copy_place(c, "#" + n, n, places!)
   for e in c.funs.entries:
-    add_fun(&p, &out, e.key, e.value, names, home)
-    copy_place(c, e.key, e.key, &places)
+    add_fun(p!, out!, e.key, e.value, names, home)
+    copy_place(c, e.key, e.key, places!)
   prog.Module(name: home, decls: out, places: places, files: c.files)
 # The declaration `key` is known as `name` in Water.
 fn copy_place(c: Parser, key: Str, name: Str, places: inout Map<Str, prog.Place>):

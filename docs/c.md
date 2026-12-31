@@ -175,7 +175,7 @@ a program can be:
 
 fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
   var b = c.box(width: 3, height: 4)
-  c.grow(&b, 1)
+  c.grow(b!, 1)
   io.print("{b} has an area of {c.area(b)}")
 ```
 
@@ -199,7 +199,7 @@ box(width: 4, height: 5) has an area of 20
 | `double`, `float` | `F64`, `F32` |
 | `const char *` as a parameter | a `Str`, or `ffi.view(text)`, see [below](#text) |
 | any pointer as a result | `CPtr` |
-| any pointer as a parameter | a `CPtr`, `None` for null, a `Str`, `&x` for a number or struct, a list or `Array` of numbers |
+| any pointer as a parameter | a `CPtr`, `None` for null, a `Str`, `x!` for a number or struct, a list or `Array` of numbers |
 | a struct | a struct with the same fields: `c.box(width: 3, height: 4)` |
 | a function pointer | a function, see [callbacks](#callbacks) |
 
@@ -247,7 +247,7 @@ not set
 
 ### Places that C writes to
 
-A `&` before a variable gives C its address:
+A `!` behind a variable gives C its address:
 
 ```water
 #import "stdlib.h" as c
@@ -255,11 +255,11 @@ A `&` before a variable gives C its address:
 
 fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
   var end = CPtr.null()
-  let n = c.strtol("42 fish", &end, 10)
+  let n = c.strtol("42 fish", end!, 10)
   io.print("{n}, then{ffi.text(end) ?? ""}")
 
   var buffer = Array<U8, 16>.new(0)
-  let len = out.snprintf(&buffer, 16, "%d liters", n)
+  let len = out.snprintf(buffer!, 16, "%d liters", n)
   io.print(buffer.list()[0..len].text())
 ```
 
@@ -304,7 +304,7 @@ fn by_size(a: CPtr, b: CPtr, ffi: cap Ffi.Unsafe) -> Int:
 
 fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
   var xs: [I32] = [5, 3, 9, 1]
-  c.qsort(&xs, 4, 4, by_size)
+  c.qsort(xs!, 4, 4, by_size)
   io.print("{xs}")
 ```
 
@@ -481,7 +481,7 @@ The rest of the header can still be used. A function that needs one of these typ
 | `` no library has the C function `shape_area` `` | `-l` is missing, or the library has no such function |
 | `` `zstd` is not downloaded; run `water fetch` `` | the project is new on this machine, or the cache was deleted |
 | `` there is no C library `sqlite3` where the linker looks `` | the library is not installed, or `-L` is missing |
-| `this C function may change the list; pass a variable with &` | the parameter is not `const` in C |
+| `this C function may change the list; pass a variable with !` | the parameter is not `const` in C |
 | `expected Int, found U64` | a `size_t`: write `Int(c.strlen(s))` |
 | `... does not fit in this C parameter` | a number that is too large for a C `int`, while the program runs |
 | C finds no file, although it is there | `main` does not take `Fs`, or its limit is too narrow |

@@ -178,12 +178,12 @@ struct Crowd:
         let drag = sticky * q2
         ax += dx * away + (Simd.splat<F32, 4>(self.vx[j]) - vx) * drag
         ay += dy * away + (Simd.splat<F32, 4>(self.vy[j]) - vy) * drag
-    ax.store(&self.ax, at: i)
-    ay.store(&self.ay, at: i)
+    ax.store(self.ax!, at: i)
+    ay.store(self.ay!, at: i)
     let new = (density - four(2.68)) * four(0.35 * stiff)
-    new.store(&self.push2, at: i)
+    new.store(self.push2!, at: i)
     let new2 = close * four(0.46 * stiff)
-    new2.store(&self.near2, at: i)
+    new2.store(self.near2!, at: i)
 
   fn follow(self: inout Self, d: Drop):
     for i in 0..self.count:
@@ -227,12 +227,12 @@ struct Crowd:
       let slow = one / (one + (vx * vx + vy * vy) * four(0.006 * dt)).sqrt()
       let newx = vx * slow
       let newy = vy * slow
-      newx.store(&self.vx, at: i)
-      newy.store(&self.vy, at: i)
+      newx.store(self.vx!, at: i)
+      newy.store(self.vy!, at: i)
       let tox = (px + newx * time).max(four(wall)).min(four(WIDE - wall))
       let toy = (py + newy * time).max(four(wall)).min(four(HIGH - wall))
-      tox.store(&self.x, at: i)
-      toy.store(&self.y, at: i)
+      tox.store(self.x!, at: i)
+      toy.store(self.y!, at: i)
       i += 4
     self.close!()
 
@@ -341,22 +341,22 @@ struct Liquid:
     var dense = maths.many(CELLS, F32(0.0))
     if self.count() > self.usual:
       # Small ones go to the four points around them, and get as wide as the larger ones together
-      scatter(self.body, &dense, 9.97 * F64(self.usual) / F64(self.count()))
+      scatter(self.body, dense!, 9.97 * F64(self.usual) / F64(self.count()))
       for _ in 0..3:
-        soften(&dense, &spare)
+        soften(dense!, spare!)
     else:
-      spread(self.body, &dense, self.fine())
-      soften(&dense, &spare)
+      spread(self.body, dense!, self.fine())
+      soften(dense!, spare!)
     for some in self.spray:
-      spread(some, &dense, self.reach)
+      spread(some, dense!, self.reach)
     self.dense = dense
-    soften(&self.dense, &spare)
-    soften(&self.dense, &spare)
+    soften(self.dense!, spare!)
+    soften(self.dense!, spare!)
     for i in 0..CELLS:
       self.field[i] = min(max((self.dense[i] - 0.5) * 0.25, 0.0), 1.0)
     for stride in [8, 8, 8, 8, 8, 6, 5, 4, 3, 3, 2, 2, 1, 1]:
-      relax(&self.field, CELLS, 2 * CELLS, stride)
-      relax(&self.field, 2 * CELLS, CELLS, stride)
+      relax(self.field!, CELLS, 2 * CELLS, stride)
+      relax(self.field!, 2 * CELLS, CELLS, stride)
 
   # @move
   fn move(self: inout Self, hand: Hand, dt: F64):
@@ -384,7 +384,7 @@ struct Liquid:
         s.balls!(some.x, some.y, some.count, size, self.reach * size * 0.28)
       return
     var spare = maths.many(CELLS, F32(0.0))
-    self.cover!(&spare)
+    self.cover!(spare!)
     # Which way the surface looks. Around the liquid it looks away from it, so that the light on the edge is right
     var nx = maths.many(CELLS, F32(0.0))
     var ny = maths.many(CELLS, F32(0.0))
@@ -398,11 +398,11 @@ struct Liquid:
       let k = four(1.0) / (x * x + y * y + up).sqrt()
       let newx = x * k
       let newy = y * k
-      newx.store(&nx, at: i)
-      newy.store(&ny, at: i)
+      newx.store(nx!, at: i)
+      newy.store(ny!, at: i)
       i += 4
-    soften(&nx, &spare)
-    soften(&ny, &spare)
+    soften(nx!, spare!)
+    soften(ny!, spare!)
     s.field.wide = COLS
     var cells = maths.many(4 * CELLS, F32(0.0))
     for i in 0..CELLS:
@@ -503,13 +503,13 @@ fn spread(all: Crowd, dense: inout [F32], reach: F64):
         let q = (row - far * far * wide).max(none)
         let at = j *% COLS +% i
         let new = Simd.load<F32, 4>(dense, at: at) + q * q * q
-        new.store(&dense, at: at)
+        new.store(dense!, at: at)
         i += 4
 
 # Mixes every point with its neighbours, first beside it, then above and below
 fn soften(field: inout [F32], spare: inout [F32]):
-  mix(field, &spare, 1)
-  mix(spare, &field, COLS)
+  mix(field, spare!, 1)
+  mix(spare, field!, COLS)
 
 fn mix(from: [F32], to: inout [F32], step: Int):
   let half = Simd.splat<F32, 4>(0.5)
@@ -517,7 +517,7 @@ fn mix(from: [F32], to: inout [F32], step: Int):
   var i = COLS
   while i < CELLS - COLS:
     let new = Simd.load<F32, 4>(from, at: i) * half + (Simd.load<F32, 4>(from, at: i - step) + Simd.load<F32, 4>(from, at: i + step)) * quarter
-    new.store(&to, at: i)
+    new.store(to!, at: i)
     i += 4
 
 # Every point becomes the middle of its four neighbours, and a bit higher
@@ -530,5 +530,5 @@ fn relax(field: inout [F32], from: Int, to: Int, stride: Int):
     let v = Simd.load<F32, 4>(field, at: from + i - dy) + Simd.load<F32, 4>(field, at: from + i + dy)
     let h = Simd.load<F32, 4>(field, at: from + i - stride) + Simd.load<F32, 4>(field, at: from + i + stride)
     let new = ((h + v) * quarter + lift) * Simd.load<F32, 4>(field, at: i)
-    new.store(&field, at: to + i)
+    new.store(field!, at: to + i)
     i += 4

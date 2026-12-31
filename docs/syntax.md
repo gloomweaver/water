@@ -310,7 +310,7 @@ Precedence from loosest (0) to tightest (14):
 | 10 | `<<` `>>` | left |
 | 11 | `+` `-` `+%` `-%` | left |
 | 12 | `*` `/` `%` `*%` | left |
-| 13 | `-` `~` `&` `catch` | prefix |
+| 13 | `-` `~` `catch` | prefix |
 | 14 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
 
 **Comparisons in a row:** `0 <= x < n` means `0 <= x and x < n`, but `x` runs only once. The parts run from left to right, and the first comparison that is false ends it, so what comes after it does not run. Any number can follow each other if all go in one direction: `<` with `<=`, or `>` with `>=`. Everything else is an error (`G010`): `a < b > c` is hard to read, and `a == b == c` could also compare a `Bool` with `c`. Write `and`, or parentheses. It works for all types that have an order: numbers, `Char` and `Str`. A failed `assert 0 <= x < n` shows the two values that did not fit. `[choice]`
@@ -325,7 +325,7 @@ primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | 
           | if | match | lambda | short | quote | macrovalue | catch
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
-arg       = [LABEL ':'] (expr | ['&'] '_')
+arg       = [LABEL ':'] (expr | '_') ['!']
 call      = expr '(' {arg} ')' [BLOCK(stmt) | later | short] | path (BLOCK(stmt) | later | short)
 path      = NAME | expr '.' NAME | path '<' {type} '>'
 later     = call | macrovalue | catch
@@ -349,9 +349,9 @@ quote     = 'quote' BLOCK(any)
 * **Lists in a list:** In `[a, ..xs, b]`, `..xs` stands for all items of the list `xs`. Any expression can follow the `..`, and it goes to the end of the item: `["ls", ..if all then ["-a"] else [], dir]`. `xs` has to be a list of the same type, and stays as it is. The items move if nothing uses `xs` afterwards, and are copied otherwise. The rules of a [limit](permissions.md) are written one by one.
 * **Text:** The value of a `text` node is a `Str`. Each hole is converted as `str(value)` does it, from left to right. There are no format options; call a function for that. Test names, `#import` and patterns take strings without holes.
 * **Short functions:** `xs.map(x => x.name)`, `xs.fold(0, (sum, x) => sum + x)`, `run(() => tick(clock))`. The parameter types come from the function type that is expected there, and it is an error if there is none. The result type comes from there too, or from the body where a generic function leaves it open; such a body cannot use `?`. Everything else is as for `fn` literals, including what they may capture. A body with statements needs the `fn` form.
-* **In-place mutation `[choice]`:** `&` marks an argument that the call changes: `parse_line(&cfg, line)`. For mutating methods (`self: inout Self`), `!` stands between the name and the arguments: `items.push!(3)`, `reader.next!(buffer)?`. It is an error for other methods. The receiver is a variable or a part of one, or a temporary value, so that `builder().row!().cell!("a")` works. The old form `&items.push(3)` is an error (`G014`), and `water fmt` rewrites it.
+* **In-place mutation `[choice]`:** `!` at the end of an argument marks what the call changes: `parse_line(cfg!, line)`, `fill(user.tags!, 3)`, `grow(x: xs[0]!)`. In front of it is a variable, or a field or an element of one (`E104`), and nothing follows it in the argument (`G005`). For mutating methods (`self: inout Self`), `!` stands between the name and the arguments: `items.push!(3)`, `reader.next!(buffer)?`. It is an error for other methods. The receiver is a variable or a part of one, or a temporary value, so that `builder().row!().cell!("a")` works. The old forms `parse_line(&cfg, line)` and `&items.push(3)` are errors (`G014`). `water migrate 0.6` rewrites the first and `water fmt` the second. `&` is only the operator for bits.
 * **Left to right:** The parts of an expression run in the order in which they are written, also arguments with labels. In `a[f()] = g()`, `a[f()] += g()` and `a[f()].push!(g())`, `f` runs before `g`. The item `a[...]` is looked up after both, so `g` may change the list, and an index out of range stops the program after `g` ran. For `+=`, it is read then too.
-* **One change at a time:** If one part of an expression changes a variable, no other part may use it (`E106`), so the reader never has to know the order: `x.next!() + x.n` and `f(&x, &x)` are errors. A call that changes a variable runs after its arguments, which allows three more forms:
+* **One change at a time:** If one part of an expression changes a variable, no other part may use it (`E106`), so the reader never has to know the order: `x.next!() + x.n` and `f(x!, x!)` are errors. A call that changes a variable runs after its arguments, which allows three more forms:
   * The arguments may read the variable: `out.put!(out.len())`. What they give must be finished, that is, no part of the variable any more. A number, a new string or a copy is; `out.put!(out.name)` and `xs.push!(xs[0])` are errors, and so is a function that uses the variable.
   * The last part of a call that uses a variable may give it to a `sink` parameter: `parts[x.id % 2].put!(x)` and `store(x.id, x)`. The parts before it must be finished with it in the same way, so `store(x.name, x)` is an error, and so is `store(x, x.id)`, where a later part still needs it.
   * One argument may change it, if no other argument mentions it: `out.line!(out.next!())`. The call must then change the variable itself or a field of it, not an element.
@@ -403,7 +403,7 @@ let row = Row(id: 7, text: _)
 * **What it is:** a function value like any other, `fn(Int) -> Int` for `add_one`. Each `_` is a parameter, from left to right: `add(_, _)` has two. A `_` can have a label.
 * **Types:** the called function says what `_` is, so a `let` needs no type. If that depends on a type parameter, the other arguments or the place where the function goes can say it. Otherwise it is an error (`E113`), as in `let f = first(_)`.
 * **The other arguments** run once, from left to right, when the function is made, and a value in front of a method too: `add(next(), _)` calls `next` once, however often the function runs. A `?` in them leaves the function around it. The function keeps copies, so a variable that changes later does not matter.
-* **What it cannot do** is the same as for other function values. It gets no capabilities from outside (`E105`, `E108`) and changes nothing there, so `xs.push!(_)` and `f(&x, _)` are errors (`E104`). For an `inout` parameter, write `f(&_, 1)`. A parameter that is `sink` gets a copy.
+* **What it cannot do** is the same as for other function values. It gets no capabilities from outside (`E105`, `E108`) and changes nothing there, so `xs.push!(_)` and `f(x!, _)` are errors (`E104`). For an `inout` parameter, write `f(_!, 1)`. A parameter that is `sink` gets a copy.
 * **Only whole arguments:** `f(_ + 1)` is an error (`E101`). To do something with the value, name it: `x => f(x + 1)`. The `_` belongs to the call whose parentheses it stands in: `f(g(_))` gives `f` a function.
 * **In a pipe,** the `_` in the parentheses of a step is the place of the value: `x |> add(1, _)` is `add(1, x)`. Calls inside of these have open arguments: `xs |> .map(add(1, _))`.
 * **No other way:** without the `_`, a missing argument stays an error (`E118`).
@@ -454,7 +454,7 @@ let note = req.body
 * **`_`** is one whole argument. A second one is an error (`G017`), and so is a part of one, as in `f(_ + 1)` (`E101`). In a call inside of an argument, it is an [open argument](#open-arguments) of that call: `x |> f(g(_))` is `f(x, y => g(y))`.
 * **A step ends with its call** and any `?`. An operator, a member, an index or another call after it is an error (`G017`), because `x |> f + 1` could be read in two ways. Parentheses go on with the value: `(x |> f) + 1`. In front of the first `|>`, everything belongs to the value: `a ?? b |> f` is `f(a ?? b)`, and `catch f() |> g` is `g(catch f())`. In `if c then a else b |> f`, the pipe belongs to `b`.
 * **A function without parentheses** goes up to the next `|>`: `xs |> .map x => x + 1 |> .filter x => x > 2` is `xs.map(x => x + 1).filter(x => x > 2)`. A pipe that belongs to the function needs parentheses, as in `xs.map(x => x |> f)`. The method in front of it needs none.
-* A step is a function, and no macro, function literal or method with `!`. `&x |> f` is an error (`G017`): a pipe passes a value on.
+* A step is a function, and no macro, function literal or method with `!`. `x! |> f` is an error (`G005`): a pipe passes a value on.
 
 **Units:** `16.mb` is a number of bytes, and `50.ms` a time, a `Duration`. `kb`, `mb` and `gb` count by 1024, and times have `ns`, `us`, `ms`, `s`, `m` and `h`. They stand directly after a whole decimal number in the source, also in a pattern; `x.ms` is a field and `5.s()` a call.
 
@@ -811,7 +811,7 @@ test "expires old sessions":
       ()
     fn warn(msg: Str):
       ()
-  let n = expire_sessions(&store, clk, log)
+  let n = expire_sessions(store!, clk, log)
   assert(n == 2)
 ```
 
@@ -1189,7 +1189,7 @@ let ch = Chan.new<Int>(capacity: 8)
 * **Order:** Values come out in the order in which they went in.
 * **Closing:** Closing again does nothing. After it, `send` and `try_send` return `ClosedErr`, also in tasks that are already waiting. `recv` and `try_recv` first hand out the values still in the buffer, then return `ClosedErr`.
 * **Ownership:** `send` takes its value like a `sink` parameter, and drops it if the channel is closed. `recv` gives the value to the receiver. `try_send` leaves the variable with the caller, so that it can be sent again after `FullErr`. `[choice]`
-* **Shared handles:** Water's variables are otherwise independent of each other, but a `Chan<T>` is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no `&`.
+* **Shared handles:** Water's variables are otherwise independent of each other, but a `Chan<T>` is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no `!`.
 * **Memory:** The channel is freed with its last handle, together with the values nobody received. A circle is never freed: a channel with a message that holds the same channel, two channels that hold each other, or one with a function that captured it. The same goes for a `Mutex` or `RwLock` whose value holds the lock itself. Taking the value out, or `sync.set` with another one, breaks the circle.
 * **Element types:** `T` cannot be `ClosedErr` or `EmptyErr`, or a union with one of them, because the result of `recv` would be ambiguous. Such an error can be sent inside a struct, such as `Some<T>`. Capabilities and arenas cannot be sent.
 
@@ -1282,7 +1282,7 @@ fn main(io: cap Stdio, sync: cap Sync):
 ```
 
 * **A value like others:** Copying an `Arc` copies a handle, whatever is in it. It still behaves like every other value in Water: whoever changes theirs changes nobody else's. So it needs no `Sync` and no lock, and tasks, channels and structs can have one.
-* **Changing it:** `a.value` is a place like a field, so `a.value.issues[1].title = "new"`, `a.value.issues.push!(x)` and `f(&a.value)` work if `a` is a `var` or `inout`. If others have the value, too, it is copied first, and only then. An `Arc` in a `let` cannot change (`E104`).
+* **Changing it:** `a.value` is a place like a field, so `a.value.issues[1].title = "new"`, `a.value.issues.push!(x)` and `f(a.value!)` work if `a` is a `var` or `inout`. If others have the value, too, it is copied first, and only then. An `Arc` in a `let` cannot change (`E104`).
 * **One `Arc` for each part, not for each item:** A change copies the part that it is in, if a snapshot has it, and the list of the handles. So a list with 50,000 issues in one `Arc` is slow to change, and so is a list of 50,000 `Arc`s with one issue each. Put what belongs together into one, such as a project with its issues, or a few hundred items.
 * **What a copy costs:** `let old = a` in front of a change makes that change copy. Leave out copies that you do not need.
 * **Comparing:** `a.is_same(b)` tells whether two are handles of one value, without looking at it. To compare what is in them, write `a.value == b.value`.
@@ -1363,7 +1363,7 @@ else(crash):
 * **How far it reaches:** `catch` in front of an expression covers all of it, also the arguments and every call in `a.b(c()).d()`. It binds like the sign in `-x`, so `catch f(x) ?? 0` is `(catch f(x)) ?? 0`, and in `catch f(x)?` the `?` sees only the errors of `f`. `(catch f(x))?` passes on a `Crash`, too.
 * **Two kinds of `else`:** On the line of the expression, it is the `else` of section 2.6, whose `Block` has to leave. After the `Block` of a `catch`, it is the other branch, as after an `if`: it can go on, and its last line is the value.
 * **`return`, `break`, `continue` and `?`** in the `Block` leave it as they leave any other. That is no crash, and what they return is not caught.
-* **Variables from outside** can be read inside, but not changed: no assignment, no `&x` and no `x.f!()`. A crash could leave them half changed. The value of the `Block` is the way out. A `sink` parameter gets a copy, so `job` is still there after `catch run(job)`. For capabilities the same rule holds as in tasks: a handler that changes a variable from outside is rejected.
+* **Variables from outside** can be read inside, but not changed: no assignment, no `f(x!)` and no `x.f!()`. A crash could leave them half changed. The value of the `Block` is the way out. A `sink` parameter gets a copy, so `job` is still there after `catch run(job)`. For capabilities the same rule holds as in tasks: a handler that changes a variable from outside is rejected.
 * **Tasks** that were started inside belong to the `catch`. If one of them crashes, everything inside ends. The other tasks end at the next place where they may wait, such as a channel, a connection or the clock. One that computes goes on until then, and one that waits for a file or for C code until that is done. `catch` goes on after all of them have ended. A task that was started in a scope from outside is not inside.
 * **Cleanups:** Once the tasks of a scope have ended, its cleanups run, the last one that was registered first. If one of them crashes, the others still run, and the first crash is the result.
 * **Nested:** A crash ends the innermost `catch` around it.
@@ -1397,7 +1397,7 @@ else(crash):
 | `G011` | Reserved word used as a name |
 | `G012` | Expected a name |
 | `G013` | Left side cannot be assigned to |
-| `G014` | `&x.f()`, the old form of `x.f!()` |
+| `G014` | `f(&x)` and `&x.f()`, the old forms of `f(x!)` and `x.f!()` |
 | `G015` | A limit that is not `name: "rule"`, a list of rules, or `name: true` |
 | `G016` | `comptime`, which older versions had |
 | `G017` | A pipe with something that is no step, with two `_`, or with something after a step |
@@ -1442,11 +1442,12 @@ Grammar test tree notation:
 | `(let x (: T) e)` | Declaration (`(: T)` omitted when untyped) |
 | `(call f a (: label b))` | Call |
 | `(call (! (. x f)) a)` | Call that changes its receiver |
+| `(call f (! a))` | Call that changes its argument |
 | `(call f a (block (do s ...)))` | Call with a block or another call that runs later as its last argument |
 | `(call f a (block (=> (x ...) (do e))))` | Call with a short function behind it, without parentheses |
 | `(\|> x f a _)`, `(\|> x f)` | Pipe, with the place of `x` unless it is the first |
 | `(=> (x ...) (do e))` | Short function |
-| `(call f a _)`, `(call f (& _))` | Call with an open argument, which is a function |
+| `(call f a _)`, `(call f (! _))` | Call with an open argument, which is a function |
 | `(text "a" e ...)` | Text with values |
 | `(inst F T ...)` | Type application |
 | `(error NAME [(generics T ...)] member ...)` | Error type |
@@ -1471,7 +1472,7 @@ Grammar test tree notation:
 2. Angle brackets as a fourth bracket shape (`Map<Str, Int>`; `a<b` without spaces is `R009`; integer `typearg` cannot be first).
 3. Continuation lines must start with an operator atom.
 4. Parameter modes follow the colon (`cfg: inout Config`).
-5. Calls of mutating methods are marked with `!` (`items.push!(3)`), and changed arguments with `&`.
+5. Calls of mutating methods are marked with `!` (`items.push!(3)`), and so are changed arguments (`grow(name!)`).
 6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` to macros and to holes in text.
 7. Tasks are started with `scope.spawn work()`, where `scope: Scope`. `with scope = Scope.default()` waits for them at the end of its block.
 8. Match arms use `pattern -> expr` or a block, and a bare name is a declared type or constant, never a binding.

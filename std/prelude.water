@@ -91,7 +91,7 @@ error SandboxError:
 
 fn sandbox_run<F, V, R>(value: V, job: F, memory: Int, time: Duration) -> R | SandboxError:
   var out = ""
-  let state = __box_run<Int, F, V, R>(job, __send<Str>(value), memory, time, &out)
+  let state = __box_run<Int, F, V, R>(job, __send<Str>(value), memory, time, out!)
   return SandboxError.OutOfMemory if state == 1
   return SandboxError.TimedOut if state == 2
   return SandboxError.Crashed(msg: out) if state == 3
@@ -697,13 +697,13 @@ fn native_Fs_write(path: Str, data: Str) -> () | FsError:
 fn native_FfiUnsafe_text(p: CPtr) -> Str?:
   return None if p.is_null()
   var s = ""
-  __ffi_text<()>(p, &s)
+  __ffi_text<()>(p, s!)
   s
 
 fn native_FfiUnsafe_bytes(p: CPtr, n: Int) -> [U8]:
   var out = []
   if n > 0:
-    __ffi_bytes<()>(p, n, &out)
+    __ffi_bytes<()>(p, n, out!)
   out
 
 fn native_Clock_now() -> Duration:
@@ -793,7 +793,7 @@ fn native_Fs_read_part(f: File, max: Int) -> Str | FsError:
   text
 
 fn native_Fs_read_next(f: File, text: inout Str, keep: Int, max: Int) -> Int | FsError:
-  let n = __file_next<Int>(&text, f.id, keep, max)
+  let n = __file_next<Int>(text!, f.id, keep, max)
   fs_error(f.path)?
   n
 
@@ -856,7 +856,7 @@ fn native_Stdio_eprint(text: Str):
 
 fn native_Stdio_read_line() -> Str?:
   var line = ""
-  return line if __io_read_line<Bool>(&line)
+  return line if __io_read_line<Bool>(line!)
   None
 
 fn native_Stdio_write(data: Str) -> () | IoError:
@@ -900,7 +900,7 @@ fn native_Proc_send(c: Child, data: Str) -> () | ProcError:
 
 fn native_Proc_receive(c: Child, max: Int, wait: Duration) -> Str? | ProcError:
   var out = ""
-  let came = __child_receive<Bool>(c.id, max, wait, &out)
+  let came = __child_receive<Bool>(c.id, max, wait, out!)
   proc_error(c.name)?
   return out if came
   None
@@ -930,7 +930,7 @@ fn proc_run(c: Command, capture: Bool) -> Output | ProcError:
   var out = ""
   var err = ""
   let env = if c.env.is_empty() then "" else c.env.join("\0") + "\0"
-  let code = __process<Int>(words, c.words.len(), c.input, capture, c.dir + "\0", env, c.env.len(), &out, &err)
+  let code = __process<Int>(words, c.words.len(), c.input, capture, c.dir + "\0", env, c.env.len(), out!, err!)
   proc_error(name)?
   return ProcError.Other(program: name, msg: "{name}: there is no folder {c.dir} to start in") if code < 0
   Output(code: code, out: out, err: err)
@@ -1072,7 +1072,7 @@ impl Fs for FsLimit:
   fn read_part(self, f: File, max: Int) -> Str | FsError:
     self.inner.read_part(f, max)
   fn read_next(self, f: File, text: inout Str, keep: Int, max: Int) -> Int | FsError:
-    self.inner.read_next(f, &text, keep, max)
+    self.inner.read_next(f, text!, keep, max)
   fn write_part(self, f: File, data: Str) -> () | FsError:
     self.inner.write_part(f, data)
   fn close(self, f: File):
@@ -1317,7 +1317,7 @@ fn str_upper(s: Str) -> Str:
 # Changes the 26 letters from `first` on.
 fn other_case(s: Str, first: U8) -> Str:
   var out: [U8] = []
-  __room<(), U8>(&out, s.len())
+  __room<(), U8>(out!, s.len())
   for i in 0..s.len():
     out[i] = if s[i] >= first and s[i] < first + 26 then s[i] ^ 32 else s[i]
   out.text()
@@ -1325,11 +1325,11 @@ fn other_case(s: Str, first: U8) -> Str:
 # Large tables for std, which would need the same room on the stack if they were made as an `Array` first
 fn zeros_u8(n: Int) -> [U8]:
   var out: [U8] = []
-  __room<(), U8>(&out, max(0, n))
+  __room<(), U8>(out!, max(0, n))
   let zero = Simd.splat<U8, 16>(0)
   var i = 0
   while i + 16 <= out.len():
-    zero.store(&out, at: i)
+    zero.store(out!, at: i)
     i += 16
   while i < out.len():
     out[i] = 0
@@ -1337,11 +1337,11 @@ fn zeros_u8(n: Int) -> [U8]:
   out
 fn zeros_u32(n: Int) -> [U32]:
   var out: [U32] = []
-  __room<(), U32>(&out, max(0, n))
+  __room<(), U32>(out!, max(0, n))
   let zero = Simd.splat<U32, 4>(0)
   var i = 0
   while i + 4 <= out.len():
-    zero.store(&out, at: i)
+    zero.store(out!, at: i)
     i += 4
   while i < out.len():
     out[i] = 0
@@ -1350,24 +1350,24 @@ fn zeros_u32(n: Int) -> [U32]:
 # One array in a list. In a function that gets it as an `inout` parameter, places below N need no checks.
 fn zeros_32768() -> [Array<U16, 32768>]:
   var out: [Array<U16, 32768>] = []
-  __room<(), Array<U16, 32768>>(&out, 1)
-  clear_32768(&out[0])
+  __room<(), Array<U16, 32768>>(out!, 1)
+  clear_32768(out[0]!)
   out
 fn clear_32768(xs: inout Array<U16, 32768>):
   for i in 0..32768:
     xs[i] = 0
 fn zeros_short() -> [Array<U16, 4096>]:
   var out: [Array<U16, 4096>] = []
-  __room<(), Array<U16, 4096>>(&out, 1)
-  clear_short(&out[0])
+  __room<(), Array<U16, 4096>>(out!, 1)
+  clear_short(out[0]!)
   out
 fn clear_short(xs: inout Array<U16, 4096>):
   for i in 0..4096:
     xs[i] = 0
 fn zeros_4096() -> [Array<U32, 4096>]:
   var out: [Array<U32, 4096>] = []
-  __room<(), Array<U32, 4096>>(&out, 1)
-  clear_4096(&out[0])
+  __room<(), Array<U32, 4096>>(out!, 1)
+  clear_4096(out[0]!)
   out
 fn clear_4096(xs: inout Array<U32, 4096>):
   for i in 0..4096:
@@ -1572,38 +1572,38 @@ fn taken_sort_by<T>(xs: sink [T], before: fn(T, T) -> Bool) -> [T]:
   return v if v.len() < 2
   # While two parts are merged, `half` has items that `v` has too.
   var half: [T] = []
-  __room<(), T>(&half, v.len() / 2)
-  sort_part(&v, &half, before, 0, v.len())
-  __forget<()>(&half)
+  __room<(), T>(half!, v.len() / 2)
+  sort_part(v!, half!, before, 0, v.len())
+  __forget<()>(half!)
   v
 
 fn sort_part<T>(v: inout [T], half: inout [T], before: fn(T, T) -> Bool, from: Int, to: Int):
   if to - from <= 8:
     for i in from + 1..to:
       if before(v[i], v[i - 1]):
-        __move_item<(), T>(&half, 0, &v, i)
+        __move_item<(), T>(half!, 0, v!, i)
         var j = i
         while j > from and before(half[0], v[j - 1]):
-          __shift_item<(), T>(&v, j, j - 1)
+          __shift_item<(), T>(v!, j, j - 1)
           j -= 1
-        __move_item<(), T>(&v, j, &half, 0)
+        __move_item<(), T>(v!, j, half!, 0)
     return ()
   let mid = from + (to - from) / 2
-  sort_part(&v, &half, before, from, mid)
-  sort_part(&v, &half, before, mid, to)
+  sort_part(v!, half!, before, from, mid)
+  sort_part(v!, half!, before, mid, to)
   return () if not before(v[mid], v[mid - 1])
   let n = mid - from
   for i in 0..n:
-    __move_item<(), T>(&half, i, &v, from + i)
+    __move_item<(), T>(half!, i, v!, from + i)
   var i = 0
   var j = mid
   var k = from
   while i < n:
     if j < to and before(v[j], half[i]):
-      __shift_item<(), T>(&v, k, j)
+      __shift_item<(), T>(v!, k, j)
       j += 1
     else:
-      __move_item<(), T>(&v, k, &half, i)
+      __move_item<(), T>(v!, k, half!, i)
       i += 1
     k += 1
 
@@ -1624,7 +1624,7 @@ fn max<T>(a: T, b: T) -> T:
 
 # Puts a new value into a place, and gives the old one without copying it.
 fn replace<T>(place: inout T, new: sink T) -> T:
-  __replace<T>(&place, new)
+  __replace<T>(place!, new)
 
 # A key and its value, as `for e in map` gives them.
 struct Entry<K, V>:
@@ -1760,7 +1760,7 @@ struct Map<K, V>:
     var slots: [U64] = []
     for _ in 0..max(8, self.slots.len() * 2):
       slots.push!(0)
-    for s in replace(&self.slots, slots):
+    for s in replace(self.slots!, slots):
       if s != 0:
         self.place!(s >> 32, Int(s & 0xffffffff) - 1)
   fn same(self, other: Map<K, V>) -> Int:

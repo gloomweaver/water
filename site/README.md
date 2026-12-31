@@ -8,7 +8,7 @@ npm install --prefix target binaryen marked
 WASM_OPT=target/node_modules/.bin/wasm-opt target/bootstrap/water run site/build.water
 ```
 
-It runs in the top folder of the repository, with the compiler of the repository, because the release may not have all that the scripts use. The programs of the page are built by the release.
+It runs in the top folder of the repository, with the compiler of the repository, because the release may not have all that the scripts use. The programs of the page are built by the release, those from `page/` after `bootstrap.sed` wrote them in its words.
 It also needs `node`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER`, `CLANG` and `WASM_LD` name others.
 
 `npx wrangler deploy` in this folder puts `public/` online as a Cloudflare Worker without a script; `wrangler.jsonc` has its name.

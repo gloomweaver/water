@@ -785,23 +785,23 @@ struct Gen:
   fn noted(self) -> Noted:
     Noted(wants: self.wants.len(), missed: self.missed.len(), edges: self.edges.len(), calls: self.calls.len(), said: self.said.len(), reached: self.reached.len(), handed: self.handed.len(), crossed: self.crossed.len())
   fn back_to(self: inout Self, n: Noted):
-    cut(&self.wants, n.wants)
-    cut(&self.missed, n.missed)
-    cut(&self.edges, n.edges)
-    cut(&self.calls, n.calls)
-    cut(&self.said, n.said)
-    cut(&self.reached, n.reached)
-    cut(&self.handed, n.handed)
-    cut(&self.crossed, n.crossed)
+    cut(self.wants!, n.wants)
+    cut(self.missed!, n.missed)
+    cut(self.edges!, n.edges)
+    cut(self.calls!, n.calls)
+    cut(self.said!, n.said)
+    cut(self.reached!, n.reached)
+    cut(self.handed!, n.handed)
+    cut(self.crossed!, n.crossed)
   # Notes an error and forgets everything since `s`. Gives the error back if the first one has to end the work.
   fn go_on(self: inout Self, p: Prog, e: Error, s: Start) -> () | Error:
     return e if not self.notes.on
     self.notes.error!(e)
-    cut(&self.fs, s.top + 1)
+    cut(self.fs!, s.top + 1)
     self.top = s.top
-    cut(&self.opens, s.opens)
-    cut(&self.open_calls, s.open_calls)
-    cut(&self.busy, s.busy)
+    cut(self.opens!, s.opens)
+    cut(self.open_calls!, s.open_calls)
+    cut(self.busy!, s.busy)
     self.call_mark = s.mark
     self.hint = []
     self.hint_modes = []
@@ -813,16 +813,16 @@ struct Gen:
     self.ts.finish!(p)
     return if s.top < 0
     let f = s.top
-    cut(&self.fs[f].locals, s.locals)
-    cut(&self.fs[f].cleanups, s.cleanups)
-    cut(&self.fs[f].loops, s.loops)
-    cut(&self.fs[f].blocks, s.blocks)
-    cut(&self.fs[f].firsts, s.blocks)
-    cut(&self.fs[f].uses, s.uses)
-    cut(&self.fs[f].pins, s.pins)
-    cut(&self.fs[f].multi, s.multi)
-    cut(&self.fs[f].busy, s.multi)
-    cut(&self.fs[f].last, s.multi)
+    cut(self.fs[f].locals!, s.locals)
+    cut(self.fs[f].cleanups!, s.cleanups)
+    cut(self.fs[f].loops!, s.loops)
+    cut(self.fs[f].blocks!, s.blocks)
+    cut(self.fs[f].firsts!, s.blocks)
+    cut(self.fs[f].uses!, s.uses)
+    cut(self.fs[f].pins!, s.pins)
+    cut(self.fs[f].multi!, s.multi)
+    cut(self.fs[f].busy!, s.multi)
+    cut(self.fs[f].last!, s.multi)
     self.fs[f].depth = s.depth
     self.fs[f].moved = s.moved
     self.fs[f].dead = false
@@ -1018,7 +1018,7 @@ struct Gen:
   fn close(self: inout Self, from: Int, value: sink V) -> V:
     var v = value
     if self.fs[self.top].dead or self.fs[self.top].cleanups.len() <= from:
-      cut(&self.fs[self.top].cleanups, from)
+      cut(self.fs[self.top].cleanups!, from)
       return v
     let first = self.fs[self.top].cleanups[from].id
     let in_arena = reader.any(self.fs[self.top].cleanups[from..self.fs[self.top].cleanups.len()], c => c.kind == IN_ARENA)
@@ -1032,15 +1032,15 @@ struct Gen:
     let inside = v.life >= first
     if not inside:
       self.cleanup!(from, 0)
-      cut(&self.fs[self.top].cleanups, from)
+      cut(self.fs[self.top].cleanups!, from)
       return v
     if v.whole:
       self.cleanup!(from, v.life)
-      cut(&self.fs[self.top].cleanups, from)
+      cut(self.fs[self.top].cleanups!, from)
       return self.temp!(v)
     let c = self.copy!(v)
     self.cleanup!(from, 0)
-    cut(&self.fs[self.top].cleanups, from)
+    cut(self.fs[self.top].cleanups!, from)
     self.temp!(c)
   fn close_all(self: inout Self, from: Int):
     self.close!(from, V(t: UNIT, r: "0"))
@@ -2205,7 +2205,7 @@ struct Gen:
     if not self.made.has(key):
       var cells = ""
       var at = 0
-      self.cells!(t, bytes, &at, &cells)
+      self.cells!(t, bytes, at!, cells!)
       let d = self.data!()
       self.out += "data " + d + " = align 8 {{ " + cells + "b 0 }}\n"
       self.made.set!(key, d)
@@ -2217,7 +2217,7 @@ struct Gen:
     let i = self.ts.all[t]
     let size = self.ts.size(t)
     if t == STR:
-      let n = take_int(b, &at)
+      let n = take_int(b, at!)
       let d = self.text!(b[at..at + n])
       at += n
       out += "l " + d + ", l " + str(n) + ", l 0, "
@@ -2225,28 +2225,28 @@ struct Gen:
     match i.kind:
       ARRAY:
         for _ in 0..i.n:
-          self.cells!(i.parts[0], b, &at, &out)
+          self.cells!(i.parts[0], b, at!, out!)
       STRUCT:
         var end = 0
         for f in i.fields:
           if f.off > end:
             out += "z " + str(f.off - end) + ", "
-          self.cells!(f.ty, b, &at, &out)
+          self.cells!(f.ty, b, at!, out!)
           end = f.off + self.ts.size(f.ty)
         if size > end:
           out += "z " + str(size - end) + ", "
       UNION:
-        let m = i.parts[take_int(b, &at)]
+        let m = i.parts[take_int(b, at!)]
         out += "l " + self.tag!(m) + ", "
-        self.cells!(m, b, &at, &out)
+        self.cells!(m, b, at!, out!)
         let pad = size - 8 - self.ts.size(m)
         if pad > 0:
           out += "z " + str(pad) + ", "
       LIST:
-        let n = take_int(b, &at)
+        let n = take_int(b, at!)
         var xs = ""
         for _ in 0..n:
-          self.cells!(i.parts[0], b, &at, &xs)
+          self.cells!(i.parts[0], b, at!, xs!)
         let d = self.data!()
         self.out += "data " + d + " = align 8 {{ " + xs + "b 0 }}\n"
         out += "l " + d + ", l " + str(n) + ", l 0, "
@@ -2258,7 +2258,7 @@ struct Gen:
   # Whether a value can leave the program that made it.
   fn can_dump(self, t: Int) -> Bool:
     var seen = []
-    self.ts.all_parts(t, &seen, fn(i: types.Info, t: Int) -> Bool:
+    self.ts.all_parts(t, seen!, fn(i: types.Info, t: Int) -> Bool:
       t != ARENA and t != AST and t != PTR and i.kind != SOA and i.kind != FN and i.kind != CAP and i.kind != CAPS and i.kind != CHAN
     )
 

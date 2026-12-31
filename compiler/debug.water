@@ -26,7 +26,7 @@ fn file(g: inout Gen, p: Prog, n: Int) -> Int:
   let path = p.files[max(n, 0)]
   # The files of the library are in the compiler. A copy is in its cache.
   let dir = if path.starts_with("std/") then g.debug.std else g.debug.dir
-  let id = describe(&g, "file " + emit.quoted(path) + ", " + emit.quoted(dir))
+  let id = describe(g!, "file " + emit.quoted(path) + ", " + emit.quoted(dir))
   g.debug.files.set!(n, id)
   id
 
@@ -35,8 +35,8 @@ fn file(g: inout Gen, p: Prog, n: Int) -> Int:
 fn begin(g: inout Gen, p: Prog, sym: Str, name: Str, pos: Pos):
   g.fs[g.top].sym = sym
   return if not g.debug.on or not shown(g, pos) or not g.debug.places and p.files[pos.file].ends_with("std/prelude.water")
-  let f = file(&g, p, pos.file)
-  let id = describe(&g, "fun {emit.quoted(name)}, {f}, {pos.line}")
+  let f = file(g!, p, pos.file)
+  let id = describe(g!, "fun {emit.quoted(name)}, {f}, {pos.line}")
   g.fs[g.top].debug = true
   g.fs[g.top].title = name
   g.o!("dbgfun {id}")
@@ -56,16 +56,16 @@ fn active(g: Gen) -> Bool:
 # The code from here on belongs to this place in the source.
 fn at(g: inout Gen, p: Prog, pos: Pos):
   return if not active(g) or not shown(g, pos)
-  let f = file(&g, p, pos.file)
-  go_back(&g, "dbgloc {f}, {pos.line}, {pos.col}")
+  let f = file(g!, p, pos.file)
+  go_back(g!, "dbgloc {f}, {pos.line}, {pos.col}")
 # The same for a part of a statement, which is only worth a place of its own in another line. Gives the place before.
 fn part(g: inout Gen, p: Prog, pos: Pos) -> Str:
   return "" if not active(g) or not shown(g, pos)
   let place = g.fs[g.top].place
   let words = place.split(", ")
   # A macro can bring code from another file.
-  return "" if words.len() != 3 or words[1] == str(pos.line) or words[0] != "dbgloc {file(&g, p, pos.file)}"
-  at(&g, p, pos)
+  return "" if words.len() != 3 or words[1] == str(pos.line) or words[0] != "dbgloc {file(g!, p, pos.file)}"
+  at(g!, p, pos)
   place
 # Goes on at the place that `Fx.place` had before.
 fn go_back(g: inout Gen, place: Str):
@@ -84,12 +84,12 @@ fn close(g: inout Gen):
 # A variable from its declaration on. `arg` is its place among the parameters from 1 on, or 0.
 fn variable(g: inout Gen, l: Local, arg: Int):
   if active(g) and not g.debug.places and shows(g, l):
-    let id = seen(&g, l, arg)
+    let id = seen(g!, l, arg)
     g.o!("dbgvar {l.addr}, {id}")
 # A variable from around the function `level`, which gets its address at the start
 fn captured(g: inout Gen, level: Int, l: Local):
   if g.debug.on and not g.debug.places and g.fs[level].debug and shows(g, l):
-    let id = seen(&g, l, 0)
+    let id = seen(g!, l, 0)
     g.fs[level].allocs += "\tdbgvar {l.addr}, {id}\n"
 fn seen(g: inout Gen, l: Local, arg: Int) -> Int:
   g.debug.n += 1
@@ -97,8 +97,8 @@ fn seen(g: inout Gen, l: Local, arg: Int) -> Int:
   g.debug.n
 # All that was described, when the types of all variables are known
 fn lines(g: inout Gen) -> Str:
-  for x in replace(&g.debug.vars, []):
-    let t = type_of(&g, x.t)
+  for x in replace(g.debug.vars!, []):
+    let t = type_of(g!, x.t)
     g.debug.lines += "dbg {x.id} var {emit.quoted(x.name)}, {t}, {x.arg}\n"
   g.debug.lines
 # Nobody wrote the names that the compiler makes up.
@@ -116,14 +116,14 @@ fn type_of(g: inout Gen, of: Int) -> Int:
   g.debug.types.set!(t, id)
   let name = emit.quoted(g.ts.show(t))
   let size = g.ts.size(t)
-  let form = shape(&g, t)
+  let form = shape(g!, t)
   g.debug.lines += "dbg {id} type {name}, {size}, {form}\n"
   id
 fn pointer(g: inout Gen, to: Int) -> Int:
   let t = g.ts.canon(to)
   return g.debug.pointers[t] if g.debug.pointers.has(t)
-  let of = type_of(&g, t)
-  let id = describe(&g, "type \"\", 8, pointer {of}")
+  let of = type_of(g!, t)
+  let id = describe(g!, "type \"\", 8, pointer {of}")
   g.debug.pointers.set!(t, id)
   id
 
@@ -146,42 +146,42 @@ fn shape(g: inout Gen, t: Int) -> Str:
         CHAR -> "char"
         SINGLE | DOUBLE -> "float"
         STR:
-          let bytes = pointer(&g, UINT8)
-          let n = type_of(&g, INT)
+          let bytes = pointer(g!, UINT8)
+          let n = type_of(g!, INT)
           parts([Part(name: "data", t: bytes, off: 0), Part(name: "len", t: n, off: 8)])
         UNIT | NEVER -> "struct"
         _ -> "address"
     INTEGER -> if i.flag then "int" else "uint"
     LIST | SOA:
-      let data = pointer(&g, i.parts[0])
-      let n = type_of(&g, INT)
+      let data = pointer(g!, i.parts[0])
+      let n = type_of(g!, INT)
       parts([Part(name: "data", t: data, off: 0), Part(name: "len", t: n, off: 8), Part(name: "cap", t: n, off: 16)])
     ARRAY | SIMD:
-      let of = type_of(&g, i.parts[0])
+      let of = type_of(g!, i.parts[0])
       let n = i.size / max(g.ts.size(i.parts[0]), 1)
       "array {of} {n}"
     STRUCT:
       var ps = []
       for f in i.fields:
-        let x = type_of(&g, f.ty)
+        let x = type_of(g!, f.ty)
         ps.push!(Part(name: f.name, t: x, off: f.off))
       parts(ps)
     UNION:
       var out = "union"
       for m in i.parts:
-        let x = type_of(&g, m)
+        let x = type_of(g!, m)
         let tag = g.ts.tag!(m)
         out += ", {emit.quoted(g.ts.show(m))} {x} {tag}"
       out
     FN:
-      let a = type_of(&g, PTR)
+      let a = type_of(g!, PTR)
       parts([Part(name: "code", t: a, off: 0), Part(name: "env", t: a, off: 8)])
     CAPS:
       # The value is the address of a list with one for each.
       var ps = []
       for k in 0..i.parts.len():
-        let x = type_of(&g, i.parts[k])
+        let x = type_of(g!, i.parts[k])
         ps.push!(Part(name: i.names[k], t: x, off: 8 * k))
-      let list = describe(&g, "type \"\", {8 * ps.len()}, {parts(ps)}")
+      let list = describe(g!, "type \"\", {8 * ps.len()}, {parts(ps)}")
       "address {list}"
     _ -> "address"

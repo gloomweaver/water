@@ -110,9 +110,9 @@ fn compile(s: Session, defs: [Def], vars: [prog.Var], rest: [Node], first: Bool,
   l.modules = s.modules
   l.slot = s.slots
   l.shows = shows
-  let file = driver.add_source(&l, "water i", s.header)
+  let file = driver.add_source(l!, "water i", s.header)
   for i in 0..s.inputs.len():
-    driver.add_source(&l, "input {i + 1}", s.inputs[i])
+    driver.add_source(l!, "input {i + 1}", s.inputs[i])
   from = l
   var top = reader.read(s.header, file)?
   if not rest.is_empty():
@@ -121,15 +121,15 @@ fn compile(s: Session, defs: [Def], vars: [prog.Var], rest: [Node], first: Bool,
   for d in defs:
     top.kids.append!(d.nodes)
   l.top = [top]
-  let done = finish(&l, file)
+  let done = finish(l!, file)
   for r in l.host.running.values():
     sys.proc.stop(r.child)
   from = l
   done
 fn finish(l: inout driver.Loader, file: Int, sys: cap driver.System) -> gen.Output | Error:
-  driver.module(&l, "main", "", file, "", "")?
-  driver.typed(&l)?
-  driver.loaded(&l, gen.MAIN, false, driver.NO_INFO)
+  driver.module(l!, "main", "", file, "", "")?
+  driver.typed(l!)?
+  driver.loaded(l!, gen.MAIN, false, driver.NO_INFO)
 
 # Starts the process for the code. The compiler ran `sh` to get here, so that numbers 3 and 4 are the real input and output.
 fn begin(flags: [Str], limit: Duration, allowed: [Str]?, sys: cap driver.System) -> Session | IoError:
@@ -137,7 +137,7 @@ fn begin(flags: [Str], limit: Duration, allowed: [Str]?, sys: cap driver.System)
   l.host.in_memory = true
   l.p.session = true
   l.held = allowed
-  let ready = driver.load_session(&l) else(e):
+  let ready = driver.load_session(l!) else(e):
     return IoError(msg: l.show(e))
   let eval_file = driver.eval_name() ?? ""
   let child = sys.proc.start([driver.helper(sys.env), "repl", eval_file]) else(e):
@@ -145,9 +145,9 @@ fn begin(flags: [Str], limit: Duration, allowed: [Str]?, sys: cap driver.System)
   var s = Session(base: l, runner: driver.Running(child: child), eval_file: eval_file)
   s.header = "fn main({ready}):\n  ()\n"
   var from = l
-  let first = compile(s, [], [], [], true, true, &from) else(e):
+  let first = compile(s, [], [], [], true, true, from!) else(e):
     return IoError(msg: from.show(e))
-  let said = send(&s, "L", first.ir, from)?
+  let said = send(s!, "L", first.ir, from)?
   return IoError(msg: "the session cannot start") if said != "ok"
   s
 # Runs code, and gives what the process says about its end.
@@ -157,7 +157,7 @@ fn send(s: inout Session, kind: Str, code: Str, from: driver.Loader, sys: cap dr
   if code.contains("\n\tcall $rt_eval_run("):
     let _ = driver.eval_program()?
   let lines = if library == "" then "\n" else library + "\n\n"
-  let said = driver.ask(&s.runner, kind + lines + code, FOREVER, FOREVER, driver.Host()) else:
+  let said = driver.ask(s.runner!, kind + lines + code, FOREVER, FOREVER, driver.Host()) else:
     return IoError(msg: "the process of the session is gone")
   said
 # An input may take as long as it wants.
@@ -175,9 +175,9 @@ fn run(s: inout Session, text: Str, sys: cap driver.System) -> Said | IoError:
   # `water i` is in front of the inputs.
   let file = s.base.sources.len() + s.inputs.len()
   var from = s.base
-  driver.add_source(&from, "water i", s.header)
+  driver.add_source(from!, "water i", s.header)
   for i in 0..s.inputs.len():
-    driver.add_source(&from, "input {i + 1}", s.inputs[i])
+    driver.add_source(from!, "input {i + 1}", s.inputs[i])
   let top = reader.read(text, file) else(e):
     return Said(text: shown(from, e), failed: true)
   return Said() if top.kids.is_empty()
@@ -188,10 +188,10 @@ fn run(s: inout Session, text: Str, sys: cap driver.System) -> Said | IoError:
   var notes = ""
   while true:
     let defs = with_defs(s.defs, parts.defs)
-    match compile(s, defs, vars, parts.rest, false, true, &from):
+    match compile(s, defs, vars, parts.rest, false, true, from!):
       m: gen.Output:
         let gone = m.lost.filter(x => vars.any(v => v.slot == x.slot))
-        return finish_input(&s, defs, vars, m, from, notes) if gone.is_empty()
+        return finish_input(s!, defs, vars, m, from, notes) if gone.is_empty()
         for x in gone:
           notes += gone_text(x)
         vars = vars.filter(v => not gone.any(x => x.slot == v.slot))
@@ -206,11 +206,11 @@ fn run(s: inout Session, text: Str, sys: cap driver.System) -> Said | IoError:
         return why if parts.rest.is_empty()
         # The branches of an `if` may have nothing to show, and a macro may make definitions.
         var other = from
-        let quiet = compile(s, defs, vars, parts.rest, false, false, &other)
-        return finish_input(&s, defs, vars, quiet, other, notes) if quiet is gen.Output
+        let quiet = compile(s, defs, vars, parts.rest, false, false, other!)
+        return finish_input(s!, defs, vars, quiet, other, notes) if quiet is gen.Output
         let whole = split(top, true) else:
           return why
-        let made = compile(s, with_defs(s.defs, whole.defs), vars, [], false, true, &other)
+        let made = compile(s, with_defs(s.defs, whole.defs), vars, [], false, true, other!)
         return why if made is Error
         parts = whole
   Said()
@@ -227,7 +227,7 @@ fn shown(from: driver.Loader, e: Error) -> Str:
 fn gone_text(v: prog.Var) -> Str:
   "`{v.name}` is gone, because `{v.shown}` is another type now\n"
 fn finish_input(s: inout Session, defs: [Def], vars: [prog.Var], m: gen.Output, from: driver.Loader, before: Str, sys: cap driver.System) -> Said | IoError:
-  let said = send(&s, "R", m.ir, from)?
+  let said = send(s!, "R", m.ir, from)?
   if said != "ok":
     let n = said[(said.find(" ") ?? 0) + 1..].parse_int() ?? 0
     # A panic and an error have said what they are.
@@ -275,7 +275,7 @@ fn next(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
       return Got(end: OVER)
     return Got(end: LINE, text: line)
   let _ = proc.run(["stty", "-icanon", "-echo", "-isig", "min", "1", "time", "0"])
-  let got = edit(&l, prompt)
+  let got = edit(l!, prompt)
   let _ = proc.run(["stty", l.normal])
   got
 
@@ -401,7 +401,7 @@ fn edit(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
 fn input(l: inout Lines, io: cap Stdio, proc: cap Proc) -> Got:
   var text = ""
   while true:
-    let got = next(&l, if text == "" then "> " else ". ")
+    let got = next(l!, if text == "" then "> " else ". ")
     if got.end == STOPPED:
       return got
     if got.end == OVER:
@@ -430,7 +430,7 @@ fn session(flags: [Str], limit: Duration, allowed: [Str]?, version: Str, io: cap
     io.eprint("water {version}, :help for help")
   var code = 0
   while true:
-    let got = input(&l)
+    let got = input(l!)
     if got.end == OVER:
       break
     if got.end == STOPPED:
@@ -449,7 +449,7 @@ fn session(flags: [Str], limit: Duration, allowed: [Str]?, version: Str, io: cap
       t: _ if t.starts_with(":"):
         io.eprint("there is no `{t}`; :help lists what there is")
       _:
-        let said = run(&s, got.text)?
+        let said = run(s!, got.text)?
         if said.failed:
           code = 1
         if said.text != "":

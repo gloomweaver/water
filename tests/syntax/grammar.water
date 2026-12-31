@@ -107,7 +107,7 @@ struct Parser:
       self.g = g
       self.used = g
       self.i = 0
-      out.push!(f(&self)?)
+      out.push!(f(self!)?)
     out.join(" ")
   # The same, where an `if` may have used up the next group
   fn each_whole(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
@@ -115,7 +115,7 @@ struct Parser:
     while self.used < self.groups.len():
       self.g = self.used
       self.i = 0
-      out.push!(f(&self)?)
+      out.push!(f(self!)?)
       self.used += 1
     out.join(" ")
   # The groups of the block or the brackets here
@@ -133,14 +133,14 @@ struct Parser:
   fn list(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
     var p = self.inner!()
     p.each!(fn(p: inout Parser) -> Str | reader.Err:
-      whole(&p, f)
+      whole(p!, f)
     )
   # The same for brackets that hold one group
   fn only(self: inout Self, code: Str, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
     let pos = self.pos()
     var p = self.inner!()
     return reader.Err(code: code, pos: pos) if p.groups.len() != 1
-    whole(&p, f)
+    whole(p!, f)
 
   fn name(self: inout Self) -> Str | reader.Err:
     return self.fail("G012") if not self.has("id")
@@ -579,7 +579,7 @@ struct Parser:
 
   # In front of a block that is not its own
   fn header(self: inout Self) -> Str | reader.Err:
-    let was = replace(&self.head, true)
+    let was = replace(self.head!, true)
     let out = self.expr!()?
     self.head = was
     out
@@ -596,7 +596,7 @@ struct Parser:
   fn last_short(self: inout Self) -> Str | reader.Err:
     let from = self.i
     let g = self.g
-    let was = replace(&self.stops, true)
+    let was = replace(self.stops!, true)
     let out = self.short!()?
     self.stops = was
     let nodes = self.groups[g].kids
@@ -606,10 +606,8 @@ struct Parser:
     "(block {out})"
   # `x |> f(a, _)`
   fn pipe(self: inout Self) -> Str | reader.Err:
-    let start = self.pos()
     var out = self.level!(0)?
     return out if self.stops
-    return reader.Err(code: "G017", pos: start) if self.at("|>") and is_change(out)
     while self.eat!("|>"):
       let is_method = self.eat!(".")
       return self.fail("G012") if is_method and not self.has("id")
@@ -695,12 +693,7 @@ struct Parser:
   fn prefix(self: inout Self) -> Str | reader.Err:
     return "(neg {self.prefix!()?})" if self.eat!("-")
     return "(~ {self.prefix!()?})" if self.eat!("~")
-    if self.eat!("&"):
-      let from = self.i
-      let out = self.prefix!()?
-      let nodes = self.groups[self.g].kids[from..self.i]
-      return reader.Err(code: "G014", pos: nodes[0].pos) if is_method_call(nodes)
-      return "(& {out})"
+    return self.fail("G014") if self.at("&")
     return self.postfix!() if not self.eat!("catch")
     let most = if self.at(".") then self.most!()? else ""
     return "(catch{most} {self.prefix!()?})" if self.head or not self.has("block")
@@ -719,12 +712,12 @@ struct Parser:
   fn branch(self: inout Self, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
     let next = self.used + 1
     return "" if self.more() or next == self.groups.len()
-    let g = replace(&self.g, next)
-    let i = replace(&self.i, 0)
-    let used = replace(&self.used, next)
+    let g = replace(self.g!, next)
+    let i = replace(self.i!, 0)
+    let used = replace(self.used!, next)
     var out = ""
     if self.at("else"):
-      out = f(&self)?
+      out = f(self!)?
       self.done()?
     else:
       self.used = used
@@ -791,7 +784,7 @@ struct Parser:
         out = "(. {out} {self.take!().text})"
         free = true
         changes = self.eat!("!")
-        return self.fail("G007") if changes and not self.has("parens")
+        return self.fail("G007") if changes and (not self.has("parens") or self.at_short())
       else:
         break
     self.ran = ran
@@ -812,15 +805,21 @@ struct Parser:
     let _ = self.groups[self.g].kids.pop!()
     "(.. {self.level!(5)?})"
   fn arg(self: inout Self) -> Str | reader.Err:
-    return self.expr!() if not self.has_label()
+    return self.changed!() if not self.has_label()
     let label = self.take!().text
     self.i += 1
-    return "(: {label} {self.expr!()?})" if label != "env" or not self.has("braces")
+    return "(: {label} {self.changed!()?})" if label != "env" or not self.has("braces")
     let values = self.groups[self.g].kids[self.i].kids
     let out = self.list!(p => p.arg!())?
     for v in values:
       return reader.Err(code: "G005", pos: v.kids[0].pos) if not Parser(groups: [v]).has_label()
     "(: env (env {out}))"
+  # A value, or `x!` for a variable that the call changes
+  fn changed(self: inout Self) -> Str | reader.Err:
+    let n = self.count()
+    return self.expr!() if n < self.i + 2 or not self.has_at(n - 1 - self.i, "op") or self.word(n - 1 - self.i) != "!"
+    let _ = self.groups[self.g].kids.pop!()
+    "(! {self.expr!()?})"
   fn has_label(self) -> Bool:
     self.has("id") and self.word(1) == ":"
 
@@ -862,7 +861,7 @@ struct Parser:
       if part.kind == "braces":
         # One expression, whose `else` groups come after it
         var p = Parser(groups: part.kids)
-        let value = whole(&p, p => p.expr!())?
+        let value = whole(p!, p => p.expr!())?
         return reader.Err(code: "G008", pos: p.groups[p.used + 1].pos) if p.used + 1 < p.groups.len()
         out.push!(value)
       else if joins:
@@ -954,7 +953,7 @@ struct Parser:
     if self.eat!(":") then "(: {name} {self.pattern!()?})" else name
 
 fn whole(p: inout Parser, f: fn(inout Parser) -> Str | reader.Err) -> Str | reader.Err:
-  let out = f(&p)?
+  let out = f(p!)?
   p.done()?
   out
 
@@ -974,38 +973,14 @@ fn place_end(nodes: [reader.Node]) -> Int:
   k
 fn is_place(nodes: [reader.Node]) -> Bool:
   nodes[0].kind == "id" and not reserved(nodes[0].text) and place_end(nodes) == nodes.len()
-fn is_method_call(nodes: [reader.Node]) -> Bool:
-  return false if nodes[0].kind == "op" or reserved(nodes[0].text)
-  var n = nodes.len()
-  while nodes[n - 1].text == "?":
-    n -= 1
-  # Without parentheses: what the function calls later follows
-  var bare = false
-  for k in 1..n:
-    if nodes[k].kind == "id" and (nodes[k - 1].kind == "id" or nodes[k - 1].kind == "parens"):
-      n = k
-      bare = true
-      break
-    if nodes[k].text == "=>" and nodes[k].kind == "op":
-      n = k - 1
-      bare = true
-      break
-  while n > 1 and nodes[n - 1].kind == "block":
-    n -= 1
-    bare = true
-  return true if bare and n > 2 and nodes[n - 1].kind == "id" and nodes[n - 2].text == "."
-  return false if n < 4 or nodes[n - 1].kind != "parens"
-  n -= if nodes[n - 2].text == "!" then 2 else 1
-  nodes[n - 1].kind == "id" and nodes[n - 2].text == "."
-
 # `_` or `label: _`
 fn is_hole(nodes: [reader.Node]) -> Bool:
   let last = nodes[nodes.len() - 1]
   last.kind == "id" and last.text == "_" and (nodes.len() == 1 or nodes.len() == 3 and nodes[0].kind == "id" and nodes[1].text == ":")
 
-# The same, or `&_`
+# The same, or with a `!` behind it
 fn is_open(nodes: [reader.Node]) -> Bool:
-  is_hole(nodes) or nodes.len() > 1 and nodes[nodes.len() - 2].text == "&" and is_hole(nodes[nodes.len() - 1..])
+  is_hole(nodes) or nodes.len() > 1 and nodes[nodes.len() - 1].text == "!" and is_hole(nodes[0..nodes.len() - 1])
 
 # Where a node ends, if its lines break as `water fmt` writes them
 fn last_line(n: reader.Node) -> Int:
@@ -1015,21 +990,3 @@ fn last_line(n: reader.Node) -> Int:
   end + Int(apart)
 fn first_line(n: reader.Node) -> Int:
   if n.kids.is_empty() or n.kind != "group" then n.pos.line else first_line(n.kids[0])
-
-# `(& a)`, and not `(& a b)`
-fn is_change(tree: Str) -> Bool:
-  return false if not tree.starts_with("(& ")
-  var depth = 0
-  var quoted = false
-  var i = 3
-  while i < tree.len():
-    let c = tree[i..i + 1]
-    if c == "\\":
-      i += 1
-    else if c == "\"":
-      quoted = not quoted
-    else if not quoted:
-      return false if c == " " and depth == 0
-      depth += if c == "(" then 1 else if c == ")" then -1 else 0
-    i += 1
-  true

@@ -13,6 +13,7 @@ const lines = [
   // code, then pieces of it with a scope that each must have
   ['fn area(self, by: Int) -> Int:', { fn: 'storage.type.function', area: 'entity.name.function.water', by: 'variable.parameter', Int: 'support.type' }],
   ['  let n = xs.len()  # how many', { let: 'storage.type', n: 'variable.other.definition', len: 'entity.name.function.call', 'how many': 'comment' }],
+  ['  grow(name!, by: 2)', { grow: 'entity.name.function.call', name: 'variable.other.water', '!': 'keyword.operator', 2: 'constant.numeric' }],
   ['  xs.push!(3)', { push: 'entity.name.function.call', '!': 'keyword.operator.mutate', 3: 'constant.numeric' }],
   ['  "a {b.c + 1} {{d}} \\n"', { 'a ': 'string', '+': 'keyword.operator', c: 'variable.other.property', '{{': 'constant.character.escape', '\\n': 'constant.character.escape' }],
   ['  f("{g("x")}", y)', { x: 'string', y: 'variable.other.water' }],

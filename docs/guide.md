@@ -278,7 +278,7 @@ fn main(io: cap Stdio):
   b.push!(2)
   io.print("{a} {b}")
 
-  add_all(&a, b)
+  add_all(a!, b)
   io.print("{a}")
 ```
 
@@ -287,7 +287,7 @@ fn main(io: cap Stdio):
 [1, 1, 2]
 ```
 
-* A parameter can only be read. With `inout`, the function changes the variable of its caller, and the call shows that with `&`.
+* A parameter can only be read. With `inout`, the function changes the variable of its caller, and the call shows that with `!`.
 * A function that wants to keep a value takes it with `sink`. Then nothing has to be copied, and the caller cannot use the variable any more:
 
 ```water

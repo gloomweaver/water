@@ -1,8 +1,10 @@
-# What Water 0.7 changed for code of 0.6, for `water migrate`: `10.s` and what the clock gives are a `Duration`, and no `Int` any more.
+# What Water 0.7 changed for code of 0.6, for `water migrate`: an argument that the call changes is written `x!` and not `&x`, and `10.s`
+# and what the clock gives are a `Duration`, and no `Int` any more.
 #
-# Only the checker knows what is a time. So this follows its errors and the types that it finds, and every change keeps the value: a time
+# The first is a change to the text. For the second, only the checker knows what is a time. So this follows its errors and the types that it finds, and every change keeps the value: a time
 # becomes the number of nanoseconds that it was, and a number becomes that many nanoseconds.
 import change
+import fmt
 import reader
 
 type Node = reader.Node
@@ -21,18 +23,63 @@ struct Facts:
   errors: [reader.Error] = []
   values: Map<Int, Value> = Map()  # by `change.key`
 
+# `f(&x)` becomes `f(x!)`. This comes first, because the checker cannot read the old form.
+fn marks(all: [File]) -> [Found]:
+  all.map(f => Found(changes: marks_of(f)))
+fn marks_of(f: File) -> [Change]:
+  var out = []
+  marks_in(f, f.top, out!)
+  out
+fn marks_in(f: File, n: Node, out: inout [Change]):
+  for k in n.kids:
+    if n.kind == reader.PARENS:
+      let mark = marked(f, k)
+      if mark is Change:
+        out.push!(mark)
+    marks_in(f, k, out!)
+# An argument `&x`, with or without a label. Behind the `&` stands a variable or a part of one, and nothing else.
+fn marked(f: File, arg: Node) -> Change?:
+  let ks = arg.kids
+  let i = value_at(ks)
+  return None if arg.kind != reader.GROUP or not ks[i].is_op("&") or not is_place(ks, i + 1)
+  let to = f.after(ks[ks.len() - 1])
+  Change(edits: [Edit(from: f.at(ks[i].pos), to: f.at(ks[i + 1].pos), new: ""), Edit(from: to, to: to, new: "!")])
+# Behind the label of an argument
+fn value_at(ks: [Node]) -> Int:
+  if ks.len() > 2 and ks[1].is_op(":") then 2 else 0
+# Whether all from `i` on is a variable or a part of one. `x.f()` is none, and `&x.f()` is even older than `&x`.
+fn is_place(ks: [Node], i: Int) -> Bool:
+  let end = ks.len() - 1
+  return false if i > end or ks[i].kind == reader.OP and not ks[i].is_op("$")
+  let called = ks[end].kind == reader.PARENS and end > i and not ks[end - 1].is_op("$")
+  not called and fmt.chain_end(ks, i) == end + 1
+
+# For editors: what turns the argument that starts at `at` into `x!`, whether it is `&x` or `x`
+fn mark_at(f: File, n: Node, at: Int) -> [Edit]:
+  for k in n.kids:
+    if n.kind == reader.PARENS and k.kind == reader.GROUP:
+      let i = value_at(k.kids)
+      if f.at(k.kids[i].pos) == at:
+        let old = marked(f, k)
+        return old.edits if old is Change
+        let to = f.after(k.kids[k.kids.len() - 1])
+        return [Edit(from: to, to: to, new: "!")] if is_place(k.kids, i)
+    let inner = mark_at(f, k, at)
+    return inner if not inner.is_empty()
+  []
+
 fn find(all: [File], facts: Map<Str, Facts>) -> [Found]:
   all.map(f => in_file(f, facts.get(f.path) ?? Facts()))
 fn in_file(f: File, facts: Facts) -> Found:
   # One after the other, because each can be about what the one before has just changed.
   var out: [Change] = []
-  divisions(f, facts, f.top, &out)
+  divisions(f, facts, f.top, out!)
   if out.is_empty():
     for e in facts.errors:
-      at_error(f, e, f.top, &out)
+      at_error(f, e, f.top, out!)
   var notes = []
   if out.is_empty():
-    texts(f, facts, f.top, &out, &notes)
+    texts(f, facts, f.top, out!, notes!)
   Found(changes: out, notes: notes)
 
 fn put(out: inout [Change], edits: [Edit]):
@@ -49,8 +96,8 @@ fn divisions(f: File, facts: Facts, n: Node, out: inout [Change]):
       let left = ks[start_of(ks, i)..i]
       let unit = unit_of(ks[i + 1])
       if unit != "" and value(f, facts, left).time:
-        put(&out, [replaced(f, ks[i + 1], unit)])
-    divisions(f, facts, k, &out)
+        put(out!, [replaced(f, ks[i + 1], unit)])
+    divisions(f, facts, k, out!)
 
 # A time prints as `1.5s` now, and as its nanoseconds before.
 fn texts(f: File, facts: Facts, n: Node, out: inout [Change], notes: inout [change.Note]):
@@ -59,17 +106,17 @@ fn texts(f: File, facts: Facts, n: Node, out: inout [Change], notes: inout [chan
     let k = ks[i]
     if k.kind == reader.PARENS and i > 0 and ks[i - 1].text == "str" and not (i > 1 and ks[i - 2].is_op(".")):
       for a in k.kids:
-        printed(f, facts, a, &out, &notes)
+        printed(f, facts, a, out!, notes!)
     if n.kind == reader.TEXT and k.kids.len() == 1 and k.kids[0].kind == reader.BRACES:
       for a in k.kids[0].kids:
-        printed(f, facts, a, &out, &notes)
-    texts(f, facts, k, &out, &notes)
+        printed(f, facts, a, out!, notes!)
+    texts(f, facts, k, out!, notes!)
 fn printed(f: File, facts: Facts, g: Node, out: inout [Change], notes: inout [change.Note]):
   let v = value(f, facts, g.kids)
   if v.inside:
     notes.push!(change.Note(pos: g.kids[0].pos, msg: "the times in this print as `1.5s` now, not as their nanoseconds"))
   if v.time:
-    put(&out, turned(f, g.kids, " / 1.ns"))
+    put(out!, turned(f, g.kids, " / 1.ns"))
 
 # Not while there is an error in it, because the whole has no type then. Only one about the type of the whole stands at its start.
 fn value(f: File, facts: Facts, ks: [Node]) -> Value:
@@ -92,9 +139,9 @@ fn at_error(f: File, e: reader.Error, n: Node, out: inout [Change]):
     let k = n.kids[i]
     # A group and its first node stand at the same place.
     if k.pos.line == e.pos.line and k.pos.col == e.pos.col and k.kind != reader.GROUP and k.kind != reader.BLOCK:
-      repair(f, e.msg, n.kids, i, &out)
+      repair(f, e.msg, n.kids, i, out!)
       return
-    at_error(f, e, k, &out)
+    at_error(f, e, k, out!)
 
 fn repair(f: File, msg: Str, ks: [Node], i: Int, out: inout [Change]):
   let words = msg.split("`")
@@ -102,9 +149,9 @@ fn repair(f: File, msg: Str, ks: [Node], i: Int, out: inout [Change]):
   if msg.starts_with("expected `") and ks[i].kind == reader.OP and level(ks[i].text) == 3:
     # The type that was found is that of the left side.
     if words[3] == "Duration" and words[1] == "Int":
-      put(&out, to_time(f, ks[i + 1..end_of(ks, i)]))
+      put(out!, to_time(f, ks[i + 1..end_of(ks, i)]))
     else if words[3] == "Int" and words[1] == "Duration":
-      put(&out, to_time(f, ks[start_of(ks, i)..i]))
+      put(out!, to_time(f, ks[start_of(ks, i)..i]))
   else if msg.starts_with("expected `"):
     let want = words[1].split(" | ")
     # The error stands at the start of the value.
@@ -116,18 +163,18 @@ fn repair(f: File, msg: Str, ks: [Node], i: Int, out: inout [Change]):
     if words[3] == "Int" and want.contains("Duration"):
       # The only time that was in seconds
       let seconds = from > 1 and ks[from - 1].is_op(":") and ks[from - 2].text == "max_age"
-      put(&out, if seconds then in_seconds(f, all) else to_time(f, all))
+      put(out!, if seconds then in_seconds(f, all) else to_time(f, all))
     else if words[3] == "Duration" and want.contains("Int"):
-      put(&out, turned(f, all, " / 1.ns"))
+      put(out!, turned(f, all, " / 1.ns"))
   else if msg.contains("` does not work on `") and words.len() > 5 and ks[i].kind == reader.OP:
     if words[3] == "Duration" and words[5] == "Int":
-      put(&out, to_time(f, ks[i + 1..end_of(ks, i)]))
+      put(out!, to_time(f, ks[i + 1..end_of(ks, i)]))
     else if words[3] == "Int" and words[5] == "Duration":
-      put(&out, to_time(f, ks[start_of(ks, i)..i]))
+      put(out!, to_time(f, ks[start_of(ks, i)..i]))
   else if msg.contains("` must have the type `"):
     let edits = signature(f, words[3], ks)
     if not edits.is_empty():
-      put(&out, edits)
+      put(out!, edits)
 
 # `fn sleep(ns: Int)` of a stand-in, which has to be as in `(fn(Duration) -> ())`
 fn signature(f: File, want: Str, ks: [Node]) -> [Edit]:

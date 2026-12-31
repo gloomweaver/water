@@ -46,7 +46,7 @@ fn first_long(names: [Str], n: Int) -> Str?:
 ```
 
 `Map<K, V>()` is a hash map: `set!(key, value)`, `get(key)`, `has(key)`, `remove!(key)`, `len()`, `keys()`, `values()`, `clear!()`. `min`, `max` and
-`replace(&place, new)`, which gives the old value, work with any type. Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`.
+`replace(place!, new)`, which gives the old value, work with any type. Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`.
 `Array<T, N>`, `Simd<T, N>` and the functions for bits are in [details.md](details.md#rules-the-syntax-specification-does-not-cover).
 
 `x.copy()` is the same value with memory of its own, for every type but capabilities. You rarely need it, because Water copies by itself where a value has to
@@ -83,7 +83,7 @@ Everything here can fail with an `FsError`, except `close`.
 | `map(path, in: scratch)` | a whole file as a part of the memory, without a copy of it, until the [arena](#arenas) ends |
 | `open(path)`, `create(path)`, `append(path)` | give a `File` for the functions below |
 | `read_part(file, max)` | the next bytes. An empty text means the end |
-| `read_next(file, &text, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
+| `read_next(file, text!, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
 | `write_part(file, data)`, `close(file)` | |
 | `list(path)` | the names in a folder, sorted |
 | `entries(path)` | the names and what each one is, in no order. Quicker than `list` and `info` |

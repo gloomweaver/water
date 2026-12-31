@@ -30,7 +30,7 @@ fn find(all: [File]) -> [Found]:
     if g.kids[0].text == "fn":
       names.acts.set!(g.kids[1].text, false)
   for f in all:
-    note_names(f.top, &names)
+    note_names(f.top, names!)
     if names.tasks == "" and f.text.contains("Scope.default"):
       names.tasks = f.path
   all.map(f => in_file(f, names))
@@ -40,7 +40,7 @@ fn find(all: [File]) -> [Found]:
 fn note_names(n: Node, names: inout Names):
   for i in 0..n.kids.len():
     let k = n.kids[i]
-    note_names(k, &names)
+    note_names(k, names!)
     let before = if i > 0 then n.kids[i - 1].text else ""
     if k.kind == reader.DIR and k.text == "#import":
       names.c = true
@@ -118,11 +118,11 @@ fn in_file(f: File, names: Names) -> Found:
       let i = reader.last(g.kids, k => k.is_op("="))
       if i > 0 and i + 1 < g.kids.len():
         s.made.set!(f.source(g.kids[i + 1..]), g.kids[1].text)
-  renamed(&s)
-  paths(&s)
+  renamed(s!)
+  paths(s!)
   for g in f.top.kids:
-    group(&s, g, Around(top: g.pos), false)
-    order(&s, g, caps_in(g))
+    group(s!, g, Around(top: g.pos), false)
+    order(s!, g, caps_in(g))
   s.found
 
 fn mentions(n: Node, name: Str) -> Bool:
@@ -132,7 +132,7 @@ fn mentions(n: Node, name: Str) -> Bool:
 fn renamed(s: inout Search):
   for word in s.names.taken:
     var at = []
-    places(s.f.top, word, &at)
+    places(s.f.top, word, at!)
     continue if at.is_empty()
     let new = word + "_"
     if mentions(s.f.top, new):
@@ -144,7 +144,7 @@ fn places(n: Node, word: Str, out: inout [Pos]):
   if n.kind == reader.ID and n.text == word:
     out.push!(n.pos)
   for k in n.kids:
-    places(k, word, &out)
+    places(k, word, out!)
 
 # ---- std.io and std.path
 
@@ -165,7 +165,7 @@ struct Use:
 fn uses(n: Node, name: Str, out: inout [Use]):
   for i in 0..n.kids.len():
     let k = n.kids[i]
-    uses(k, name, &out)
+    uses(k, name, out!)
     if k.kind == reader.ID and k.text == name and i + 2 < n.kids.len() and n.kids[i + 1].is_op(".") and not (i > 0 and n.kids[i - 1].is_op(".")):
       out.push!(Use(of: k, member: n.kids[i + 2]))
 # Whether a variable or field may have this name in `n`
@@ -187,7 +187,7 @@ fn paths(s: inout Search):
   for g in s.f.top.kids:
     continue if g.kids[0].text == "import"
     var all = []
-    uses(g, old.name, &all)
+    uses(g, old.name, all!)
     for u in all:
       let new = match u.member.text:
         "join" | "name" | "parent" -> u.member.text
@@ -228,23 +228,23 @@ fn inner(s: inout Search, n: Node, a: Around):
   for i in 0..n.kids.len():
     let k = n.kids[i]
     if k.kind == reader.GROUP:
-      group(&s, k, a, n.kind == reader.BLOCK and i == n.kids.len() - 1)
+      group(s!, k, a, n.kind == reader.BLOCK and i == n.kids.len() - 1)
     else:
-      inner(&s, k, a)
+      inner(s!, k, a)
 
 fn group(s: inout Search, g: Node, around: Around, last: Bool):
   let ks = g.kids
   let block = ks[ks.len() - 1]
   let blocky = block.kind == reader.BLOCK
-  raw_counts(&s, g)
+  raw_counts(s!, g)
   if ks[0].kind == reader.ID and blocky:
     if ks[0].text == "with":
-      stand_in(&s, ks)
+      stand_in(s!, ks)
     if ks[0].text == "arena" and ks.len() > 2 and ks.len() < 5 and not s.macros.contains("arena"):
-      old_arena(&s, g, around, last)
+      old_arena(s!, g, around, last)
   for i in 0..ks.len():
     if ks[i].kind == reader.ID and ks[i].text == "comptime" and not (i > 0 and ks[i - 1].is_op(".")):
-      computed(&s, g, i, around, last)
+      computed(s!, g, i, around, last)
   if s.names.c and s.names.tasks == s.f.path and ks.len() > 2 and not s.tasks:
     for i in 0..ks.len() - 2:
       if not s.tasks and ks[i].text == "Scope" and ks[i + 1].is_op(".") and ks[i + 2].text == "default":
@@ -262,7 +262,7 @@ fn group(s: inout Search, g: Node, around: Around, last: Bool):
   a.body = ""
   a.arms = false
   for i in 0..ks.len() - Int(blocky):
-    inner(&s, ks[i], a)
+    inner(s!, ks[i], a)
   if blocky:
     let words = ks.filter(k => k.kind == reader.ID).map(k => k.text)
     a.arms = words.contains("match")
@@ -275,7 +275,7 @@ fn group(s: inout Search, g: Node, around: Around, last: Bool):
     # The value of a macro goes into other code.
     if words.contains("quote"):
       a.ends = false
-    inner(&s, block, a)
+    inner(s!, block, a)
 
 # `with fake: Fs:`
 fn stand_in(s: inout Search, ks: [Node]):
@@ -428,10 +428,10 @@ fn caps_in(n: Node) -> [Str]:
 
 fn order(s: inout Search, n: Node, caps: [Str]):
   if n.kind == reader.GROUP:
-    ordered(&s, n.kids, caps)
-    served(&s, n)
+    ordered(s!, n.kids, caps)
+    served(s!, n)
   for k in n.kids:
-    order(&s, k, caps)
+    order(s!, k, caps)
 
 # Everything runs from left to right now. Four forms did not.
 fn ordered(s: inout Search, ks: [Node], caps: [Str]):
@@ -439,7 +439,7 @@ fn ordered(s: inout Search, ks: [Node], caps: [Str]):
   if set > 0 and ks[0].text != "let" and ks[0].text != "var" and ks[0].text != "const" and set + 1 < ks.len():
     for k in ks[0..set]:
       if k.kind == reader.BRACKETS:
-        swapped(&s, [k], ks[set + 1..], k.pos, caps)
+        swapped(s!, [k], ks[set + 1..], k.pos, caps)
   for i in 0..ks.len():
     let k = ks[i]
     let start = operand(ks, i)
@@ -447,10 +447,10 @@ fn ordered(s: inout Search, ks: [Node], caps: [Str]):
     if k.kind == reader.PARENS and i > 1 and ks[i - 1].is_op("!"):
       for b in ks[start..i]:
         if b.kind == reader.BRACKETS:
-          swapped(&s, [b], [k], b.pos, caps)
+          swapped(s!, [b], [k], b.pos, caps)
     # `text()[f()..g()]`
     if k.kind == reader.BRACKETS and i > start and k.kids.len() == 1 and k.kids[0].kids.any(x => x.is_op("..") or x.is_op("..=")):
-      swapped(&s, ks[start..i], [k], k.pos, caps)
+      swapped(s!, ks[start..i], [k], k.pos, caps)
     # `f(b: g(), a: h())`
     if k.kind == reader.PARENS and i > 0 and ks[i - 1].kind == reader.ID and not (i > 1 and ks[i - 2].text == "fn"):
       let want = s.names.params.get(key(ks, i - 1, s.imports)) ?? []
@@ -460,7 +460,7 @@ fn ordered(s: inout Search, ks: [Node], caps: [Str]):
           let a = given[x]
           let b = given[y]
           if place(want, a) > place(want, b):
-            swapped(&s, a.kids[2..], b.kids[2..], a.pos, caps)
+            swapped(s!, a.kids[2..], b.kids[2..], a.pos, caps)
 fn place(names: [Str], arg: Node) -> Int:
   reader.last(names, x => x == arg.kids[0].text)
 fn is_assignment(t: Str) -> Bool:
@@ -524,7 +524,7 @@ fn path_at(ks: [Node], i: Int) -> Str:
   out
 fn effect(ns: [Node], s: Search, caps: [Str]) -> Effect:
   var e = Effect()
-  add_effect(ns, s, caps, &e)
+  add_effect(ns, s, caps, e!)
   e
 fn add_effect(ks: [Node], s: Search, caps: [Str], e: inout Effect):
   for i in 0..ks.len():
@@ -544,7 +544,7 @@ fn add_effect(ks: [Node], s: Search, caps: [Str], e: inout Effect):
       # Something small that is not a function here can be a value that does anything.
       let known = s.names.acts.get(key(ks, i, s.imports)) ?? (not member and k.text.lower() == k.text)
       e.acts = e.acts or on_cap or known
-    add_effect(k.kids, s, caps, &e)
+    add_effect(k.kids, s, caps, e!)
 
 # Servers, and errors of the command line as text
 fn served(s: inout Search, g: Node):
@@ -559,7 +559,7 @@ fn served(s: inout Search, g: Node):
     for i in 0..ks.len():
       if ks[i].text == "UsageErr" and i > 3 and ks[i - 2].text == cli.name and ks[i - 3].is_op(":") and ks[i - 4].kind == reader.ID:
         var all = []
-        as_text(g, ks[i - 4].text, &all)
+        as_text(g, ks[i - 4].text, all!)
         for p in all:
           s.note!(p, "a `UsageErr` as text shows more fields now. `{ks[i - 4].text}.msg` is the message alone")
 # Where the whole variable becomes text: `str(e)`, or a hole
@@ -570,4 +570,4 @@ fn as_text(n: Node, name: Str, out: inout [Pos]):
     let call = k.kind == reader.PARENS and i > 0 and n.kids[i - 1].text == "str"
     if (hole or call) and k.kids.any(a => a.kids.len() == 1 and a.kids[0].text == name):
       out.push!(k.pos)
-    as_text(k, name, &out)
+    as_text(k, name, out!)

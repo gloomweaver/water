@@ -5,6 +5,10 @@ fixes things.
 
 ## Unreleased
 
+* **`!` in place of `&` for what a call changes:** `grow(&name)` is `grow(name!)` now, and so are `fill(user.tags!, 3)`, `grow(x: xs[0]!)`, `bump(_!)` and the arguments of C functions, as in
+  `c.strtol("42", end!, 10)`. So `!` means "this changes" everywhere, as in `xs.push!(4)`, which stays. `&` is only the operator for bits. The old form is an error (`G014`) that shows the new one, editors
+  can repair it, and `water migrate 0.6` rewrites a whole project. See [docs/syntax.md](docs/syntax.md#25-expressions).
+* **Fix:** `a.b! (x) => x` passed for `a.b (x) => x`, and the `!` was ignored. It is an error (`G007`), as it was without the parentheses.
 * **Functions without parentheses:** A short function that is the last argument needs none, in pipes and in every other call: `data |> .map x => x + 1 |> .filter x => x > 2`,
   `users.map user => user.name` and `xs.fold(0) (sum, x) => sum + x`. It ends at the next `|>`, or with the line. `water fmt` writes this form, or keeps the parentheses with `calls: "full"` in
   `project.water`. See [docs/syntax.md](docs/syntax.md#calls-without-parentheses).

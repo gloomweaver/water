@@ -65,6 +65,7 @@ Look at these places yourself:
 
 | In 0.6 | Becomes |
 | --- | --- |
+| `grow(&name)`, `fill(x: &user.tags)` | `grow(name!)`, `fill(x: user.tags!)` |
 | `clock.sleep(5000000)`, `timeout: 0` | `clock.sleep(5.ms)`, `timeout: 0.s` |
 | `clock.sleep(n)` of an `Int` | `clock.sleep(n * 1.ns)` |
 | a time where a number has to be, such as `let n: Int = 5.s` | `5.s / 1.ns` |
@@ -91,7 +92,7 @@ places. It does not see what a macro of yours makes.
 * **What it does not see:** a `cli.UsageErr` that becomes text without a type next to it, and code in texts, such as for `eval`.
 * **Errors:** It checks the new code, and prints the errors that are left, such as a `match` that does not cover a new member of `NetError`. The exit code is then 1.
 * Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.
-* For 0.4, it changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
+* For 0.4, and for `&name` of 0.6, it changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
 
 ### Capabilities that are only passed on
 
@@ -285,10 +286,10 @@ bundles and auto-threading, tasks with
   A `catch` gives back what was taken in it, see [below](#the-heap-of-a-catch).
 - Passing a local variable that owns memory to a `sink` parameter moves it. Using it afterwards is an error until it gets a
   new value. Parameters, captured variables, fields and elements are copied instead, and numbers are never used up.
-- If a `with` handler changes a captured variable, reading that variable copies it, and `f(&x, log)` is an error.
+- If a `with` handler changes a captured variable, reading that variable copies it, and `f(x!, log)` is an error.
 - `Simd<T, N>` holds 128 bits of numbers: `Simd<U8, 16>`, `Simd<I16, 8>`, `Simd<F32, 4>`, `Simd<F64, 2>` and so on; no other N is
   allowed. `Simd.splat<U8, 16>(x)` repeats a value, and `Simd.load<U8, 16>(list, at: i)` reads from a list, or bytes from a `Str`.
-  `v.store(&list, at: i)` writes. Both stop the program if the list ends too early. `+ - *` work on each lane and wrap around, `/` is for
+  `v.store(list!, at: i)` writes. Both stop the program if the list ends too early. `+ - *` work on each lane and wrap around, `/` is for
   floats, `& | ^` and `not()` for integers; there are no shifts. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
   `& | ^`, `not()` and `pick(a, b)`. `sum()` adds the lanes of integers up to an `Int`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
   operation is a call into the runtime, which is slow, so use it for correctness only.
@@ -296,7 +297,7 @@ bundles and auto-threading, tasks with
 - `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on
   the stack. `Array<U8, 16>.new(0)` repeats a value, and `[1, 2]` works where an array is expected. `list()` copies it into a
-  list. A function cannot be generic over `N`. In a call to C, `&a` passes the address of the first value.
+  list. A function cannot be generic over `N`. In a call to C, `a!` passes the address of the first value.
 - `Map<K, V>()` is a hash map with value semantics, like a list. `m.set!(key, value)`, `m.get(key)` (the value or `None`), `m.has(key)`,
   `m.remove!(key)`, `len`, `keys`, `values` and `clear` do what they say, and `Map<K, V>.from(entries)` builds one from a list.
   `m[key]` is the value of a key that must exist, so `m[key] += 1` and `m[key].push!(x)` work, and a missing key stops the program.
@@ -309,7 +310,7 @@ bundles and auto-threading, tasks with
   a `match` arm or an `else` gives to a value nobody else has, and for the items of a list that only the `for` uses.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   errors and `None` are failures, wherever they stand. `other` is computed in any case.
-- One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error. `f(&x, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.
+- One expression cannot both change a variable and use it elsewhere: `f(x!, x)` is an error. `f(x!, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.
 - `cap Stdio` has `print`, `eprint` and `read_line`, and `write` and `read` for exact bytes. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
 - An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
   `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`
@@ -318,9 +319,9 @@ bundles and auto-threading, tasks with
 - Importing a module makes its macros available by their plain names.
 - Code for macros and `eval` computes the constants that it uses itself, each time it uses them.
 - A C function takes the `cap Ffi.Unsafe` token last, and like any capability it can be left out: `c.strlen("abc")`. No handler can stand in for `Ffi`.
-- C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
-  `&` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
-- A C struct is a Water struct with the same field names: `c.point(x: 1, y: 2)`. `&p` passes its address. If its tag is also
+- C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `x!` for a number, and a list of numbers (with
+  `!` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
+- A C struct is a Water struct with the same field names: `c.point(x: 1, y: 2)`. `p!` passes its address. If its tag is also
   the name of a function, it is called `struct_name`.
 - A Water function can be passed where C wants a function pointer. Pointers arrive as `CPtr`, integers of up to 32 bits may be
   `Int`, and it may take `ffi: cap Ffi.Unsafe` last. A function that captures something can only be called until the C function that

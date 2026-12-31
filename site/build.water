@@ -87,13 +87,24 @@ fn copy(from: Str, to: Str, fs: cap Fs) -> () | FsError:
 
 # ------------------------------------------------------------- sources
 
-fn sources(set: Setup, fs: cap Fs) -> () | FsError:
+# The release makes the programs, so the ones from `page/` are written in its words.
+fn sources(set: Setup, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+  let page = "{set.out}/page"
+  if exists(page):
+    path.remove_all(page)?
+  let _ = proc.output(["cp", "-R", "site/page", page])?
+  for name in fs.list(page)?.filter(n => n.ends_with(".water")):
+    in_old_words("{page}/{name}")?
   fresh_folder(set.programs)?
   for f in path.walk("site/programs")?:
     copy(f, set.programs)?
   copy("examples/html.water", set.programs)?
   for name in ["liquid", "pixels", "duck", "maths", "shader", "shapes"]:
-    copy("site/page/{name}.water", set.programs)?
+    copy("{page}/{name}.water", set.programs)?
+
+# As in bootstrap.sh
+fn in_old_words(file: Str, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+  fs.write(file, proc.output(["sed", "-E", "-f", "bootstrap.sed", file])?)?
 
 # For the editor: the compiler of this repository, which has `std.web`, and the page says so. The C code that it adds to native programs
 # stays out: 600 of 2600 KB.
@@ -109,8 +120,7 @@ fn compiler_of_the_editor(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | commo
     if name == "files.water":
       fs.write(file, re"(?m)^const (RUNTIME|EVAL|TLS|PROBE|UNPACK|LOCKED|LLDB) = \x22.*\x22$".replace_with(fs.read(file)?, m => "const {common.group(m, 1)} = \"\""))?
     else:
-      # As in bootstrap.sh
-      fs.write(file, proc.output(["sed", "-E", "-f", "bootstrap.sed", file])?)?
+      in_old_words(file)?
   dir
 
 # ------------------------------------------------------------- programs, native and as WebAssembly
@@ -131,7 +141,7 @@ fn module_of(set: Setup, name: Str) -> Str:
 fn built(set: Setup, compiler: Str, sys: cap System) -> [json.Member] | common.Fail:
   let live = LIVE.split(" ")
   var work = live.map(n => Work(source: "{set.programs}/{n}.water", runtime: "site/wasm/wasm.c", options: ["-Oz"]))
-  work.push!(Work(source: "site/page/art.water", runtime: "site/page/art.c", options: ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]))
+  work.push!(Work(source: "{set.out}/page/art.water", runtime: "site/page/art.c", options: ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]))
   let shown = work.map(w => path.stem(w.source))
   work.push!(Work(source: "{compiler}/live.water", runtime: "site/wasm/wasm.c", options: ["-O2"], stack: 8))
   work.push!(Work(source: "site/wasm/alone.c"))
@@ -305,7 +315,7 @@ fn waves(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
   optimize(set, "{d}/waves.wasm", ["-O3", "-S"], "{d}/waves.wat")?
   let words = re"\(|\)|\x22[^\x22]*\x22|[^\s()]+".all(re";;.*".replace(fs.read("{d}/waves.wat")?, "")).map(m => m.text)
   var at = 0
-  let module = lists(words, &at)[0]
+  let module = lists(words, at!)[0]
   module.kids.filter(f => f.name() == "func").map(f => f.show()).join("\n\n")
 
 # The text form of WebAssembly: a word, or a list
@@ -350,7 +360,7 @@ fn lists(words: [Str], at: inout Int) -> [Wat]:
   while at < words.len() and words[at] != ")":
     let word = words[at]
     at += 1
-    out.push!(if word == "(" then Wat(kids: lists(words, &at)) else Wat(word: word))
+    out.push!(if word == "(" then Wat(kids: lists(words, at!)) else Wat(word: word))
   at += 1
   out
 

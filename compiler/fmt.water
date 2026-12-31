@@ -124,7 +124,7 @@ fn blocks(n: reader.Node, all: Rules, into: inout Rules):
     if r is Rule:
       into.set!(place(n.kids[last].pos.line, n.kids[last].pos.col), r)
   for k in n.kids:
-    blocks(k, all, &into)
+    blocks(k, all, into!)
 
 # Brackets with the names of a function behind a call, as in `f (a, b) => a + b`
 fn names(n: reader.Node, into: inout Map<Str, Bool>):
@@ -132,7 +132,7 @@ fn names(n: reader.Node, into: inout Map<Str, Bool>):
     let k = n.kids[i]
     if i > 0 and i + 1 < n.kids.len() and k.kind == reader.PARENS and n.kids[i + 1].is_op("=>"):
       into.set!(place(k.pos.line, k.pos.col), true)
-    names(k, &into)
+    names(k, into!)
 
 # `rules` are those of the macros from other modules.
 fn format(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
@@ -140,9 +140,9 @@ fn format(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
   while prefs.max_line > 0:
     let was = reader.read_events(out, 0)?
     var all = others
-    rules(was.top.kids, -1, &all)
+    rules(was.top.kids, -1, all!)
     var places: Rules = Map()
-    blocks(was.top, all, &places)
+    blocks(was.top, all, places!)
     var raw = Map<Str, Bool>()
     for k in places.keys():
       if places[k].raw or places[k].with_ != "":
@@ -163,11 +163,11 @@ fn once(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
   let src = new_calls(source)?
   let was = reader.read_events(src, 0)?
   var all = others
-  rules(was.top.kids, -1, &all)
+  rules(was.top.kids, -1, all!)
   var o = Out(prefs: prefs)
-  names(was.top, &o.names)
+  names(was.top, o.names!)
   if all.len() > 0:
-    blocks(was.top, all, &o.rules)
+    blocks(was.top, all, o.rules!)
     o.lines = src.split("\n")
   for e in was.log:
     o.event!(e.pos, e.event)
@@ -185,7 +185,7 @@ fn new_calls(src: Str) -> Str | Error:
   let top = reader.read(src, 0)?
   # What to do at a line and column: remove `&`, or put `!` in front of a bracket.
   var edits = Map()
-  old_calls(top, &edits)
+  old_calls(top, edits!)
   var line = 1
   var col = 1
   var skips = false
@@ -223,7 +223,7 @@ fn old_calls(n: reader.Node, edits: inout Map<Str, Str>):
       if end >= i + 4 and n.kids[end - 1].kind == reader.PARENS and n.kids[end - 2].kind == reader.ID and n.kids[end - 3].is_op("."):
         edits.set!(place(k.pos.line, k.pos.col), "&")
         edits.set!(place(n.kids[end - 1].pos.line, n.kids[end - 1].pos.col), "!")
-    old_calls(k, &edits)
+    old_calls(k, edits!)
 fn is_prefix(ns: [reader.Node], i: Int) -> Bool:
   return true if i == 0
   let n = ns[i - 1]
@@ -304,7 +304,7 @@ struct Out:
     match e:
       b: reader.BlockStart:
         let f = self.around(1)
-        let rule = replace(&self.rule, Rule())
+        let rule = replace(self.rule!, Rule())
         let arms = rule.align == "" and (f.arms or rule.plain) and self.prefs.arrows
         let align = if arms then "->" else rule.align
         self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + self.prefs.indent else 0, align: align, arms: arms, code: arms and not f.arms))
@@ -422,7 +422,7 @@ struct Out:
     self.text = out
   # The same for comments behind code, in lines that follow each other and are indented equally
   fn line_up_comments(self: inout Self):
-    let tails = replace(&self.tails, [])
+    let tails = replace(self.tails!, [])
     let starts = tails.map(at => line_start(self.text, at))
     let cols = tails.map(at => wrap.width(self.text[line_start(self.text, at)..at]))
     var runs: [Int] = []
@@ -595,7 +595,7 @@ struct Out:
   fn flush(self: inout Self, more: Bool, col: Int, indent: Int, closer: Bool):
     return if self.comments.is_empty()
     let open = self.stack.filter(f => f.kind == BLOCK).len()
-    for c in replace(&self.comments, []):
+    for c in replace(self.comments!, []):
       var to = if closer then indent + self.prefs.indent else indent
       for b in c.blocks[min(open, c.blocks.len())..]:
         if b.col <= c.pos.col and b.col > col:

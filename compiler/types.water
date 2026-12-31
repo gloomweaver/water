@@ -441,28 +441,28 @@ struct Types:
   fn all_parts(self, t: Int, seen: inout [Int], ok: fn(Info, Int) -> Bool) -> Bool:
     let i = self.all[t]
     match i.kind:
-      LIST | SOA | ARRAY -> ok(i, t) and self.all_parts(i.parts[0], &seen, ok)
+      LIST | SOA | ARRAY -> ok(i, t) and self.all_parts(i.parts[0], seen!, ok)
       UNION:
         for m in i.parts:
-          return false if not self.all_parts(m, &seen, ok)
+          return false if not self.all_parts(m, seen!, ok)
         true
       STRUCT:
         # A struct that contains itself in a list is as good as its other parts.
         return true if seen.contains(i.canon)
         seen.push!(i.canon)
         for f in i.fields:
-          return false if not self.all_parts(f.ty, &seen, ok)
+          return false if not self.all_parts(f.ty, seen!, ok)
         true
       _ -> ok(i, t)
   fn can_compare(self, t: Int) -> Bool:
     var seen = []
-    self.all_parts(t, &seen, fn(i: Info, t: Int) -> Bool:
+    self.all_parts(t, seen!, fn(i: Info, t: Int) -> Bool:
       t != ARENA and i.kind != FN and i.kind != CHAN and i.kind != CAP and i.kind != CAPS
     )
   # Whether a value may have the address of something on the stack
   fn on_stack(self, t: Int) -> Bool:
     var seen = []
-    not self.all_parts(t, &seen, fn(i: Info, t: Int) -> Bool:
+    not self.all_parts(t, seen!, fn(i: Info, t: Int) -> Bool:
       t != ARENA and i.kind != FN and i.kind != CAP and i.kind != CAPS
     )
   # Why a type cannot be the key of a map, or nothing
@@ -475,11 +475,11 @@ struct Types:
       return "" if seen.contains(i.canon)
       seen.push!(i.canon)
       for f in i.fields:
-        let why = self.no_key(f.ty, &seen)
+        let why = self.no_key(f.ty, seen!)
         return why if why != ""
       return ""
     for m in i.parts:
-      let why = self.no_key(m, &seen)
+      let why = self.no_key(m, seen!)
       return why if why != ""
     ""
 
@@ -495,17 +495,17 @@ struct Types:
     return NoSource(why: "`" + name + "` holds something that only works in this program") if t == ARENA or t == AST or t == PTR or t == NEVER
     match i.kind:
       SCALAR | INTEGER -> name
-      LIST -> "[" + self.spelled(p, i.parts[0], &made)? + "]"
-      ARRAY -> "Array<" + self.spelled(p, i.parts[0], &made)? + ", {i.n}>"
+      LIST -> "[" + self.spelled(p, i.parts[0], made!)? + "]"
+      ARRAY -> "Array<" + self.spelled(p, i.parts[0], made!)? + ", {i.n}>"
       UNION:
         var out = []
         for x in i.parts:
-          out.push!(self.spelled(p, x, &made)?)
+          out.push!(self.spelled(p, x, made!)?)
         out.sort().join(" | ")
       STRUCT:
         if self.is_map(t):
-          let key = self.spelled(p, i.parts[0], &made)?
-          return "Map<" + key + ", " + self.spelled(p, i.parts[1], &made)? + ">"
+          let key = self.spelled(p, i.parts[0], made!)?
+          return "Map<" + key + ", " + self.spelled(p, i.parts[1], made!)? + ">"
         return NoSource(why: "`" + name + "` has type arguments") if not i.parts.is_empty()
         return NoSource(why: "`" + name + "` belongs to a group of errors") if name.contains(".") and i.module != 0
         let d = p.structs[i.decl]
@@ -515,12 +515,12 @@ struct Types:
         # A struct can contain itself.
         made.set!(name, "")
         if i.wraps:
-          let inner = self.spelled(p, i.fields[0].ty, &made)?
+          let inner = self.spelled(p, i.fields[0].ty, made!)?
           made.set!(name, "type " + name + " = new " + inner + "\n")
           return name
         var out = (if i.flag then "error " else "struct ") + name + ":\n"
         for f in i.fields:
-          out += "  " + f.name + ": " + self.spelled(p, f.ty, &made)? + "\n"
+          out += "  " + f.name + ": " + self.spelled(p, f.ty, made!)? + "\n"
         made.set!(name, out)
         name
       _ -> NoSource(why: "`" + name + "` holds something that only works in this program")
@@ -530,7 +530,7 @@ struct Types:
     let i = self.all[t]
     var parts: [ast.Ty] = []
     for x in i.parts:
-      let y = self.lasting(p, x, &homes) else:
+      let y = self.lasting(p, x, homes!) else:
         return None
       parts.push!(y)
     let n = ast.Ty(kind: ast.Number(text: str(i.n)))
@@ -566,14 +566,14 @@ struct Types:
     seen.push!(t)
     var out = i.key + "{{"
     for x in i.parts:
-      out += self.layout(x, &seen) + ","
+      out += self.layout(x, seen!) + ","
     for f in i.fields:
-      out += "{f.name} {f.off} " + self.layout(f.ty, &seen) + ","
+      out += "{f.name} {f.off} " + self.layout(f.ty, seen!) + ","
     out + "}} {i.size}"
   # Whether the bytes of a value are all of it, so that another process can have a copy
   fn can_send(self, t: Int) -> Bool:
     var seen = []
-    self.all_parts(t, &seen, fn(i: Info, t: Int) -> Bool:
+    self.all_parts(t, seen!, fn(i: Info, t: Int) -> Bool:
       t != ARENA and t != AST and t != PTR and [SCALAR, INTEGER, LIST, ARRAY].contains(i.kind)
     )
   # The members of a union in the order of their source text, which is the same in every program
@@ -581,7 +581,7 @@ struct Types:
     var made = Map<Str, Str>()
     var names = []
     for x in self.all[t].parts:
-      names.push!(self.spelled(p, x, &made) ?? "")
+      names.push!(self.spelled(p, x, made!) ?? "")
     var out = []
     for n in names.sort():
       for k in 0..names.len():
@@ -813,7 +813,7 @@ struct Types:
           if o.module == f.module and o.name == f.name:
             return reader.fail("E110", path.pos, "the bundle `" + f.name + "` contains itself")
         # An error inside the other bundle is reported there. A clash between the two is reported here.
-        self.bundle!(p, f.module, f.name, &open, &inner)?
+        self.bundle!(p, f.module, f.name, open!, inner!)?
         # A name for a single capability with limits is also the name of the member.
         if inner.len() == 1 and not self.all[inner[0].t].limits.is_empty():
           inner[0].name = snake(short(f.name))
@@ -883,7 +883,7 @@ struct Types:
         return reader.fail("E111", c.pos, "`" + f.name + "` takes 0 type argument(s)") if c.args.len() > 0
         var ts: [Member] = []
         var open = []
-        self.bundle!(p, f.module, f.name, &open, &ts)?
+        self.bundle!(p, f.module, f.name, open!, ts!)?
         return self.limited!(ts[0].t, c) if ts.len() == 1 and not self.all[ts[0].t].limits.is_empty()
         return reader.fail("E133", c.pos, "a bundle has no limits; limit its members") if c.limited
         # Few enough for a simple sort
@@ -975,7 +975,7 @@ struct Types:
   fn check_parts(self: inout Self, p: Prog, t: Int, pos: Pos) -> () | Error:
     let kind = self.all[t].kind
     if self.stops(t):
-      return () if replace(&self.told, true)
+      return () if replace(self.told!, true)
       return endless_error(pos)
     if kind == STRUCT:
       if self.is_map(t):
@@ -985,7 +985,7 @@ struct Types:
         self.check!(p, of, pos)?
         return reader.fail("E105", pos, "a map cannot hold `" + self.show(of) + "`") if self.scoped(of) or self.holds(of)
         var seen = []
-        let why = self.no_key(k, &seen)
+        let why = self.no_key(k, seen!)
         if why != "":
           return reader.fail("E111", pos, "`" + self.show(k) + "` cannot be the key of a map, because " + why)
       if t != NONE:
@@ -1029,7 +1029,7 @@ struct Types:
     let c = self.canon(t)
     return if self.all[c].finite
     if self.stops(t):
-      return () if replace(&self.told, true)
+      return () if replace(self.told!, true)
       return endless_error(pos)
     if kind == STRUCT:
       if seen.contains(c):

@@ -133,7 +133,7 @@ fn main(io: cap Stdio, fs: cap Fs.limit(read: "pages/**")):
 3. **The operating system** gets the capabilities of `main` before the program starts, through Landlock and seccomp on Linux and the sandbox of macOS. So a
    C library, or a program that yours starts, is held to them too. How far that goes is in [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
 
-**Values.** Assigning a list or struct gives you your own copy. A function that changes its argument says `inout`, and the call shows `&`.
+**Values.** Assigning a list or struct gives you your own copy. A function that changes its argument says `inout`, and the call shows `!`.
 
 ```water
 fn add_twice(xs: inout [Int], x: Int):
@@ -142,7 +142,7 @@ fn add_twice(xs: inout [Int], x: Int):
 
 fn numbers() -> [Int]:
   var xs = []
-  add_twice(&xs, 7)
+  add_twice(xs!, 7)
   xs
 ```
 

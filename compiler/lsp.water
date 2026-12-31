@@ -24,6 +24,8 @@ import limits
 import fmt
 import expand
 import files
+import change
+import from_0_6
 
 type Json = json.Json
 type Pos = reader.Pos
@@ -167,7 +169,7 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
   while not st.ended:
     var batch: [Str | driver.Judged] = []
     if st.pending.is_empty():
-      let job = next_proofs(&st)
+      let job = next_proofs(st!)
       if job is Job:
         scope.spawn(fn():
           prove(job, ch)
@@ -182,13 +184,13 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
     if batch.is_empty():
       let p = st.pending[0]
       st.pending = st.pending[1..]
-      publish(&st, p)
+      publish(st!, p)
       continue
     var all: [Json] = []
     for x in batch:
       match x:
         text: Str -> all.push!(json.parse(text) ?? Json())
-        j: driver.Judged -> learned(&st, j)
+        j: driver.Judged -> learned(st!, j)
     for k in 0..all.len():
       let j = all[k]
       let method = text_at(j, "method")
@@ -198,15 +200,15 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
         if stale(all, k, method):
           refuse(id, -32801, "the text has changed")
         else:
-          request(&st, id, method, at(j, "params"))
+          request(st!, id, method, at(j, "params"))
       else:
-        notice(&st, method, at(j, "params"))
+        notice(st!, method, at(j, "params"))
   # Z3 must not go on without the editor.
   st.now.store(-1)
   while st.proving != "":
     match ch.recv():
       j: driver.Judged:
-        learned(&st, j)
+        learned(st!, j)
       Str -> ()
       ClosedErr:
         break
@@ -249,7 +251,7 @@ fn prove(j: Job, out: Inbox, sys: cap driver.System):
   let _ = out.send(driver.Judged(key: "", turn: j.turn))
 fn learned(st: inout State, j: driver.Judged, to: cap Editor):
   if j.key == "":
-    let file = replace(&st.proving, "")
+    let file = replace(st.proving!, "")
     if j.turn == st.tick and st.docs.has(file):
       show_marks(st, file)
     return
@@ -310,7 +312,7 @@ fn notice(st: inout State, method: Str, p: Json, to: cap Editor):
     "workspace/didChangeWatchedFiles":
       st.changed!("")
     "workspace/didChangeConfiguration":
-      options(&st, at(p, "settings.water"))
+      options(st!, at(p, "settings.water"))
       st.changed!("")
     "workspace/didChangeWorkspaceFolders":
       for f in at(p, "event.removed").items():
@@ -336,7 +338,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
       st.folders.push!(path_of(text_at(f, "uri")))
     if st.folders.is_empty() and text_at(p, "rootUri") != "":
       st.folders.push!(path_of(text_at(p, "rootUri")))
-    options(&st, at(p, "initializationOptions"))
+    options(st!, at(p, "initializationOptions"))
     st.marks = at(p, "capabilities.workspace.codeLens.refreshSupport").bool() ?? false
     st.offsets = at(p, "capabilities.textDocument.signatureHelp.signatureInformation.parameterInformation.labelOffsetSupport").bool() ?? false
     answer(id, abilities())
@@ -375,11 +377,11 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
       return
     "textDocument/signatureHelp":
       let row = int_at(p, "position.line")
-      let v = view_for_call(&st, file, row, int_at(p, "position.character"))
+      let v = view_for_call(st!, file, row, int_at(p, "position.character"))
       answer(id, signature(v, st.offsets, pos_in(v.i, 1, at(p, "position"))))
       return
     "textDocument/codeAction":
-      refresh(&st, file)
+      refresh(st!, file)
       answer(id, actions(st, file, p))
       return
     "textDocument/codeLens" if st.views.has(file):
@@ -389,7 +391,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
         if q.waits != "" and driver.exists(q.waits, sys.fs):
           st.views[file].tick = -1
     _ -> ()
-  refresh(&st, file)
+  refresh(st!, file)
   let v = st.views[file]
   let pos = pos_in(v.i, 1, at(p, "position"))
   match method:
@@ -518,7 +520,7 @@ fn refresh(st: inout State, file: Str, sys: cap driver.System):
 
 fn publish(st: inout State, file: Str, to: cap Editor, sys: cap driver.System):
   return if not st.docs.has(file)
-  refresh(&st, file)
+  refresh(st!, file)
   let d = st.docs[file]
   let v = st.views[file]
   var out = []
@@ -953,7 +955,7 @@ fn word_text(v: View, b: Block, w: reader.Node) -> Str:
 # These words in the whole file, for editors that color them. Each has its distance from the one before.
 fn tokens(v: View) -> Json:
   var found: [reader.Node] = []
-  colored(v, v.x.l.last.top, &found)
+  colored(v, v.x.l.last.top, found!)
   var out = []
   var line = 0
   var col = 0
@@ -972,10 +974,10 @@ fn colored(v: View, g: reader.Node, out: inout [reader.Node]):
     for l in b.lines:
       if find_word(b, l.kids[0]) is reader.Node:
         out.push!(l.kids[0])
-      colored(v, l, &out)
+      colored(v, l, out!)
     return
   for k in g.kids:
-    colored(v, k, &out)
+    colored(v, k, out!)
 
 fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
   let more = preview(st, v, p)
@@ -1037,7 +1039,7 @@ fn ways_of(v: View, f: Int) -> Str:
   # `narrow` adds types.
   var all = v.x.g
   let texts = driver.lines_of(v.x.l)
-  let its = needs.of(v.x.l.p, &all, f)
+  let its = needs.of(v.x.l.p, all!, f)
   its.map(x => "`{all.ts.show(x.t)[4..]}`{provided(v, all, f, x.t)}:\n```" + needs.stack(v.x.l.p, texts, needs.way(v.x.l.p, all, f, x.t)) + "\n```").join("\n\n")
 const SOME = 3  # how many places a list has at most
 fn provided(v: View, g: emit.Gen, f: Int, t: Int) -> Str:
@@ -1189,7 +1191,7 @@ fn type_definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
   let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
   return Json() if ty < 0
   var out = []
-  add_types(st, v, ty, &out)
+  add_types(st, v, ty, out!)
   list(out)
 fn add_types(st: State, v: View, t: Int, out: inout [Json], fs: cap Fs):
   let i = v.x.g.ts.all[t]
@@ -1205,7 +1207,7 @@ fn add_types(st: State, v: View, t: Int, out: inout [Json], fs: cap Fs):
           out.push!(location(st, v, k, 1))
     types.LIST | types.SOA | types.ARRAY | types.UNION | types.CHAN | types.CAPS:
       for x in i.parts:
-        add_types(st, v, x, &out)
+        add_types(st, v, x, out!)
     _ -> ()
 fn last_colon(id: Str) -> Int:
   var k = id.len()
@@ -1297,7 +1299,7 @@ fn hints(st: State, v: View, r: Json) -> Json:
   for f in 0..v.x.l.p.funs.len():
     let at = v.x.l.p.funs[f].name.pos
     continue if at.file != 1 or at.line < from or at.line > to
-    let its = needs.of(v.x.l.p, &all, f)
+    let its = needs.of(v.x.l.p, all!, f)
     continue if its.is_empty()
     let ls = v.i.lines[1]
     var last = at.line
@@ -1390,7 +1392,7 @@ fn view_for_call(st: inout State, file: Str, row: Int, character: Int, sys: cap 
   if row < lines.len():
     let to = help.mended(help.filled(lines, row, look.byte_at(lines[row], col_at(lines[row], character))), row, look.byte_at(lines[row], col_at(lines[row], character)))
     return analyse(st, file, to.join("\n"), Pos()) if to != lines
-  refresh(&st, file)
+  refresh(st!, file)
   st.views[file]
 
 fn signature(v: View, offsets: Bool, p: Pos, fs: cap Fs) -> Json:
@@ -1583,7 +1585,7 @@ fn arguments(v: View, call: help.Open, out: inout [Json], fs: cap Fs) -> Bool:
   let at = current(x, call)
   if at < x.params.len() and not (limit and label == ""):
     for t in x.params[at].of.split("|"):
-      values(v, x.module, t.trim(), &out)
+      values(v, x.module, t.trim(), out!)
   limit and label == ""
 fn put_as(e: Json, text: Str) -> Json:
   match e.value:
@@ -1652,13 +1654,13 @@ fn everywhere(st: State, v: View, def: Int, whole: Bool, sys: cap driver.System)
   let home = v.x.l.sources[d.pos.file].path
   var out = []
   var seen = Map<Str, Bool>()
-  collect(st, v, def, whole, &seen, &out)
+  collect(st, v, def, whole, seen!, out!)
   var all = []
   var folders = st.folders
   if folders.is_empty():
     folders.push!(v.x.l.root)
   for f in folders:
-    driver.add_files(f, 0, &all)
+    driver.add_files(f, 0, all!)
   for f in all:
     continue if seen.has(f)
     let text = if st.docs.has(f) then st.docs[f].text else sys.fs.read(f) ?? ""
@@ -1668,7 +1670,7 @@ fn everywhere(st: State, v: View, def: Int, whole: Bool, sys: cap driver.System)
       if w.x.l.sources[k].path == home:
         let e = w.i.def_at.get(notes.key(Pos(file: k, line: d.pos.line, col: d.pos.col)))
         if e is Int:
-          collect(st, w, e, whole, &seen, &out)
+          collect(st, w, e, whole, seen!, out!)
   out
 fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>, out: inout [Found], fs: cap Fs):
   for k in 0..v.x.l.sources.len():
@@ -1769,7 +1771,7 @@ fn can_look(e: Json) -> Bool:
 # `name` with everything behind its dots, for two of them
 fn paths_of(v: View, name: Str, t: Int, deep: Int, out: inout [Json]):
   var found = []
-  members(v, t, &found)
+  members(v, t, found!)
   for e in found:
     let full = name + "." + text_at(e, "label")
     out.push!(entry(full, int_at(e, "kind"), text_at(e, "detail"), "", "0"))
@@ -1777,7 +1779,7 @@ fn paths_of(v: View, name: Str, t: Int, deep: Int, out: inout [Json]):
   if deep > 0 and i.kind == types.STRUCT and i.decl >= 0:
     for f in i.fields:
       if has_type(v, f.ty):
-        paths_of(v, name + "." + f.name, f.ty, deep - 1, &out)
+        paths_of(v, name + "." + f.name, f.ty, deep - 1, out!)
 
 fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: Bool, sys: cap driver.System) -> Json:
   var lines = text.split("\n")
@@ -1810,11 +1812,11 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
       return list(known.names(known.UNITS).map(u => known_entry(known.row(known.UNITS, u), 11, "0")))
     let owner = v.x.g.notes.owners.get(notes.key(at))
     if owner is Int:
-      members(v, owner, &out)
+      members(v, owner, out!)
       # Only a call can follow there, and no field.
       return list(out.filter(e => int_at(e, "kind") != 5)) if piped
     else:
-      statics(v, before[0..from - 1], l[from..end], want == help.CAP, &out)
+      statics(v, before[0..from - 1], l[from..end], want == help.CAP, out!)
     return list(out)
   var seen = Map<Str, Bool>()
   let block = if starts then block_at(v, at) else None
@@ -1840,7 +1842,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     continue if want != help.VALUE and (want != help.TYPE or d.kind != look.TYPE)
     out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
     if paths and d.kind != look.TYPE and has_type(v, t):
-      paths_of(v, d.name, t, 1, &out)
+      paths_of(v, d.name, t, 1, out!)
   for d in v.i.defs:
     continue if d.pos.file > 1 or d.parent >= 0 or is_inner(d) and d.kind != look.MODULE or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
     continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name))
@@ -1861,7 +1863,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   return list(out) if want == help.CAP or want == help.ATTRIBUTE
   if want == help.VALUE and call is help.Open:
     # Nothing but its own names and rules can stand in a limit.
-    return list(out) if arguments(v, call, &out)
+    return list(out) if arguments(v, call, out!)
   for w in known.names(known.KEYWORDS):
     let fits = if w == "new" then l[0..from].starts_with("type ") and l[0..from].ends_with("= ") else want == help.VALUE or w == "cap" or w == "fn"
     if fits:
@@ -1938,20 +1940,20 @@ fn members(v: View, t: Int, out: inout [Json]):
           out.push!(entry(f.name.s, 5, cshow.field(f), "", "0"))
           continue
         continue if f.private and i.module != p.mods.len() - 1 or is_inner_part(i.id, f.name.s)
-        add_def(v, f.name.pos, "0", &out)
+        add_def(v, f.name.pos, "0", out!)
       for f in d.funs.values():
         let x = p.funs[f]
         continue if is_inner_part(i.id, x.name.s)
         # The others are called on the type.
         if not x.params.is_empty() and x.params[0].name.s == "self":
-          add_fun(v, f, "1", &out)
-      known_methods(v, t, &out)
+          add_fun(v, f, "1", out!)
+      known_methods(v, t, out!)
     types.CAP:
       # Programs do not call `allow` themselves.
       for f in p.caps[i.decl].funs:
         if i.id != "::Sync" and i.id != limits.SANDBOX_ID:
-          add_def(v, f.name.pos, "0", &out)
-      known_methods(v, t, &out)
+          add_def(v, f.name.pos, "0", out!)
+      known_methods(v, t, out!)
     types.CAPS:
       for c in i.parts:
         out.push!(entry(types.snake(types.short(v.x.g.ts.all[c].id)), 5, shown(v, c), "", "0"))
@@ -1965,7 +1967,7 @@ fn members(v: View, t: Int, out: inout [Json]):
         for f in look.funs_of(v.x, t).values():
           let ps = p.funs[f].params
           if not ps.is_empty() and ps[0].name.s == "self":
-            add_fun(v, f, "1", &out)
+            add_fun(v, f, "1", out!)
       let head = look.prefix(v.x, t)
       if head != "":
         for name in p.mods[0].decls.keys():
@@ -1975,14 +1977,14 @@ fn members(v: View, t: Int, out: inout [Json]):
             let how = look.member_pos(v.x, t, name[head.len()..])
             if how is Pos:
               out.push!(entry(name[head.len()..], 2, method_head(v, how), comment(v.i, how), "1"))
-      known_methods(v, t, &out)
+      known_methods(v, t, out!)
 fn known_methods(v: View, t: Int, out: inout [Json]):
   let of = family(v, t)
   let copies = t != types.AST and not v.x.g.ts.holds(t) and not v.x.g.ts.scoped(t)
   for x in known.all():
     if x.of == of and of != "" or x.of == "any" and copies:
       out.push!(known_entry(x, 2, "1"))
-  limit_entries(system_cap(v, t), &out)
+  limit_entries(system_cap(v, t), out!)
 # `limit`, and for the terminal its short forms
 fn limit_entries(id: Str, out: inout [Json]):
   for name in ["limit", "stdin", "stdout", "stderr"]:
@@ -2019,7 +2021,7 @@ fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json], fs: 
     k -= 1
   let name = before[k..end]
   return if name == ""
-  limit_entries(named_cap(v, name), &out)
+  limit_entries(named_cap(v, name), out!)
   if name == "Ffi":
     out.push!(entry("Unsafe", 8, "cap " + prog.FFI, comment(v.i, cap_place(v, prog.FFI)), "0"))
     out.push!(entry("Sandbox", 8, "cap " + prog.SANDBOX, comment(v.i, cap_place(v, prog.SANDBOX)), "0"))
@@ -2028,7 +2030,7 @@ fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json], fs: 
   let m = p.mods[me].imports.get(name)
   if m is Int:
     if p.mods[m].is_c():
-      c_names(v, m, typed, &out)
+      c_names(v, m, typed, out!)
       return
     # The fakes of a test, and not what makes them
     let has_fakes = p.mods[m].name == "std.test" and p.marks.has(prog.FAKES)
@@ -2051,20 +2053,20 @@ fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json], fs: 
       for g in p.structs[f.decl.at].funs.values():
         let x = p.funs[g]
         if x.params.is_empty() or x.params[0].name.s != "self":
-          add_fun(v, g, "0", &out)
+          add_fun(v, g, "0", out!)
   if named is prog.Found:
     if named.decl.kind == prog.ALIAS:
       for g in p.aliases[named.decl.at].funs.values():
         let ps = p.funs[g].params
         if ps.is_empty() or ps[0].name.s != "self":
-          add_fun(v, g, "1", &out)
+          add_fun(v, g, "1", out!)
     # Members of a group of errors
     let own = name.split(".")
     for key in p.mods[named.module].decls.keys():
       if key.starts_with(own[own.len() - 1] + "."):
         let q = v.i.heads.get(str(named.module) + " " + key)
         if q is Pos:
-          add_def(v, q, "0", &out)
+          add_def(v, q, "0", out!)
   for x in known.all():
     if x.of == name:
       out.push!(known_entry(x, 3, "0"))
@@ -2107,6 +2109,13 @@ fn actions(st: State, file: Str, p: Json, fs: cap Fs) -> Json:
         if k is Int:
           let u = units(l, look.width(l[0..k]) + 1)
           out.push!(action("Change `var` to `let`", uri, obj([m("start", point(row, u)), m("end", point(row, u + 3))]), "let", d))
+      # `f(&x)` or `f(x)` for `f(x!)`
+      "G014" | "E104":
+        let f = change.open("", st.docs[file].text, []) else:
+          continue
+        let edits = from_0_6.mark_at(f, f.top, f.starts[row] + look.byte_at(l, col_at(l, int_at(d, "range.start.character"))))
+        if not edits.is_empty():
+          out.push!(repair("Mark the argument with `!`", [m(uri, list(edits.map(e => obj([m("range", obj([m("start", spot(f, e.from)), m("end", spot(f, e.to))])), m("newText", s(e.new))]))))], d))
       "W005" if st.views.has(file):
         let v = st.views[file]
         for w in look.warnings(v.x, v.i, 1):
@@ -2114,6 +2123,10 @@ fn actions(st: State, file: Str, p: Json, fs: cap Fs) -> Json:
             out.push!(repair(if w.faded then "Remove this parameter" else "Ask for `{w.fix[0].new.split("cap ").last() ?? ""}` only", edits_of(st, v, w.fix), d))
       _ -> ()
   list(out)
+# A place in the text of a file
+fn spot(f: change.File, at: Int) -> Json:
+  let row = f.line_at(at) - 1
+  point(row, units(f.line(row + 1), look.width(f.text[f.starts[row]..at]) + 1))
 fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
   repair(title, [m(uri, list([obj([m("range", where), m("newText", s(new))])]))], d)
 # `changes` has a list of edits for each file.

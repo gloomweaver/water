@@ -70,12 +70,12 @@ struct Regex:
   fn matches(self, text: Str) -> Bool:
     let p = plan(self.code, false, text.len())
     var w = Work()
-    p.any(self.code, &w, text)
+    p.any(self.code, w!, text)
 
   fn find(self, text: Str) -> Match?:
     let p = plan(self.code, true, text.len())
     var w = Work()
-    return None if not p.next(self.code, &w, text, 0)
+    return None if not p.next(self.code, w!, text, 0)
     p.found(self.code, w, text)
 
   # A match that is empty and stands right behind another one does not count.
@@ -84,7 +84,7 @@ struct Regex:
     var w = Work(remember: true)
     var out: [Match] = []
     var at = 0
-    while p.following(self.code, &w, text, &at):
+    while p.following(self.code, w!, text, at!):
       out.push!(p.found(self.code, w, text))
     out
 
@@ -95,7 +95,7 @@ struct Regex:
     var out = ""
     var at = 0
     var done = 0
-    while p.following(self.code, &w, text, &at):
+    while p.following(self.code, w!, text, at!):
       out += text[done..w.from]
       out += new
       done = w.to
@@ -108,7 +108,7 @@ struct Regex:
     var out = ""
     var at = 0
     var done = 0
-    while p.following(self.code, &w, text, &at):
+    while p.following(self.code, w!, text, at!):
       out += text[done..w.from]
       done = w.to
       out += new(p.found(self.code, w, text))
@@ -123,7 +123,7 @@ struct Regex:
     var at = 0
     var done = 0
     var last = -1
-    while p.following(self.code, &w, text, &at):
+    while p.following(self.code, w!, text, at!):
       if w.to > 0:
         out.push!(text[done..w.from])
       done = w.to
@@ -200,7 +200,7 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   var head = [p.names.len(), flags, names.len(), only.len()]
   var out: [U8] = []
   for x in only:
-    put(&out, x, 4)
+    put(out!, x, 4)
   if ahead is engine.Dfa and behind is engine.Dfa:
     for d in [ahead, behind]:
       head.push!(d.width)
@@ -211,24 +211,24 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
         out.push!(c)
       for x in d.table:
         let v = Int(x)
-        put(&out, if v == engine.DEAD then 0 else if v <= engine.MATCHED then HIT + (engine.MATCHED - v) * d.width else v, 2)
+        put(out!, if v == engine.DEAD then 0 else if v <= engine.MATCHED then HIT + (engine.MATCHED - v) * d.width else v, 2)
     # Only groups need the automaton now.
     if p.names.len() > 1:
-      put_nfa(&out, &head, n)
+      put_nfa(out!, head!, n)
   else:
     for _ in 0..16:
       head.push!(0)
-    put_nfa(&out, &head, n)
-    put_nfa(&out, &head, back)
+    put_nfa(out!, head!, n)
+    put_nfa(out!, head!, back)
     for r in n.words:
-      put(&out, r.lo, 4)
-      put(&out, r.hi, 4)
+      put(out!, r.lo, 4)
+      put(out!, r.hi, 4)
   while head.len() < HEADER - 1:
     head.push!(0)
   head.push!(n.words.len())
   var start: [U8] = []
   for x in head:
-    put(&start, x, 4)
+    put(start!, x, 4)
   start.text() + names + out.text()
 
 # The whole table, or None if it is too large
@@ -266,13 +266,13 @@ fn put_nfa(out: inout [U8], head: inout [Int], n: engine.Nfa):
   if head.len() < 24:
     head.push!(n.loop)
   for s in n.states:
-    put(&out, s.kind, 1)
-    put(&out, s.first, 2)
-    put(&out, s.count, 2)
+    put(out!, s.kind, 1)
+    put(out!, s.first, 2)
+    put(out!, s.count, 2)
   for s in n.steps:
-    put(&out, s.lo, 1)
-    put(&out, s.hi, 1)
-    put(&out, s.to, 2)
+    put(out!, s.lo, 1)
+    put(out!, s.hi, 1)
+    put(out!, s.to, 2)
 
 # ------------------------------------------------------------- searching
 
@@ -309,7 +309,7 @@ struct Plan:
   fn following(self, code: Str, w: inout Work, text: Str, at: inout Int) -> Bool:
     while at <= text.len():
       let last = w.to
-      return false if not self.next(code, &w, text, at)
+      return false if not self.next(code, w!, text, at)
       at = if w.to > w.from then w.to else after(text, w.to)
       return true if w.to > w.from or w.from != last
       w.to = -1
@@ -318,7 +318,7 @@ struct Plan:
   # Puts the first match from `from` on into `w`.
   fn next(self, code: Str, w: inout Work, text: Str, from: Int) -> Bool:
     var at = from
-    while at <= text.len() and self.one(code, &w, text, at):
+    while at <= text.len() and self.one(code, w!, text, at):
       let inside = self.flags & ODD != 0 and w.from == w.to and w.from < text.len() and text[w.from] & 0xc0 == 0x80
       return true if not inside
       at = w.from + 1
@@ -326,7 +326,7 @@ struct Plan:
   fn one(self, code: Str, w: inout Work, text: Str, start: Int) -> Bool:
     var from = start
     if self.needle.len() > 0:
-      return false if not self.has_needle(&w, text, from)
+      return false if not self.has_needle(w!, text, from)
       if self.flags & EXACT != 0:
         w.from = w.needle
         w.to = w.needle + self.needle[0].bytes.len()
@@ -334,7 +334,7 @@ struct Plan:
       if self.flags & LEADS != 0:
         from = w.needle
     if self.ahead.width > 0:
-      let end = ends(code, self.ahead, &w, text, from, false)
+      let end = ends(code, self.ahead, w!, text, from, false)
       return false if end < 0
       w.to = end
       w.from = starts(code, self.behind, text, end, from)
@@ -358,9 +358,9 @@ struct Plan:
     return true if self.groups == 1
     if self.ahead.width > 0:
       if self.states * (w.to - w.from + 1) <= SMALL:
-        self.follow(code, &w, text)
+        self.follow(code, w!, text)
         return true
-      var n = replace(&w.nfa, engine.Nfa())
+      var n = replace(w.nfa!, engine.Nfa())
       if n.states.is_empty():
         n = automaton(code, 20, self.at)
         w.matcher.push!(engine.Matcher.new(n))
@@ -435,12 +435,12 @@ struct Plan:
 
   # Whether there is a match
   fn any(self, code: Str, w: inout Work, text: Str) -> Bool:
-    return self.next(code, &w, text, 0) if self.flags & ODD != 0
+    return self.next(code, w!, text, 0) if self.flags & ODD != 0
     if self.needle.len() > 0:
-      return false if not self.has_needle(&w, text, 0)
+      return false if not self.has_needle(w!, text, 0)
       return true if self.flags & EXACT != 0
     let from = if self.flags & LEADS != 0 and self.needle.len() > 0 then w.needle else 0
-    return ends(code, self.ahead, &w, text, from, true) >= 0 if self.ahead.width > 0
+    return ends(code, self.ahead, w!, text, from, true) >= 0 if self.ahead.width > 0
     w.prepare!(self)
     let end = w.ahead[0].find!(self.nfa, text, from, true, false)
     return end >= 0 if end != engine.UNSURE
