@@ -827,8 +827,8 @@ With `a + (b - a) / 2` it holds.
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
 * **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
 * **In the program, nothing is left.** A proof is not a part of it, and `invariant` and `assume` do not run. Checks such as those of an index stay.
-* **What a proof can use:** `Bool`, integers, lists, structs, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
-  texts, floats, maps, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
+* **What a proof can use:** `Bool`, integers, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
+  texts, floats, maps, groups of errors, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
 * **Time:** Z3 thinks about each question for up to 5 seconds. `proof.timeout(seconds: 30)` as the first line of a proof changes that. The time limit for macros holds for
   the whole proof, so `--macro-timeout=60` may be needed as well. If Z3 cannot decide, the proof fails. An `assert` for a step on the way often helps, because what
   has been shown once counts for the lines after it.
