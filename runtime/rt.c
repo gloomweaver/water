@@ -4488,7 +4488,7 @@ static void test_one(Test *t, Result *r) {
   }
   if (!failed) {
     failed = try_inputs(t, r);
-    if (failed && property) { shrink(t); choices = nchoice; }
+    if (failed && property) { shrink(t); choices = nchoice; r->given = 0; }
     else if (!failed && r->runs < (property ? FEW : 1) && !(p && p->state & PROVEN)) {
       failed = 3; wrong = b;
       if (property) snprintf(b, sizeof b, "only %d of %d made-up inputs fit what `assume` asks for. Make values that fit from random ones", r->runs, TRIES);
