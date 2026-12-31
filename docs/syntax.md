@@ -317,7 +317,7 @@ Precedence from loosest (0) to tightest (14):
 
 A [call without parentheses](#calls-without-parentheses), `f g(x)`, is a prefix too: `f` reaches as far as `catch` in its place would.
 
-Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
+Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`. `a && b` and `a || b` are errors (`G002`) that say to write `and` or `or`, and `!a` one that says `not`.
 
 ```ebnf
 each      = ('all' | 'any') NAME 'in' expr {',' NAME 'in' expr} ':' expr
