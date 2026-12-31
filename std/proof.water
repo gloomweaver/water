@@ -86,6 +86,7 @@ struct Type:
   names: [Str] = []  # of the fields
   defaults: [Ast] = []  # their values, or `()`
   item: [Ast] = []  # of a struct: its declaration
+  given: [Type] = []  # of a struct: what stands for its type parameters
   low: Str = ""
   high: Str = ""
   fails: Bool = false  # `None` or an error
@@ -553,7 +554,7 @@ struct Prover:
     if self.making.contains(key):
       no(n, "`{name}`, which can hold itself,")
     self.making.push!(key)
-    var t = Type(kind: STRUCT, key: key, sort: "", item: [item], fails: what == "error")
+    var t = Type(kind: STRUCT, key: key, sort: "", item: [item], given: given, fails: what == "error")
     if i < ns.len() and is_block(ns[i]):
       for g in ns[i].groups():
         var fs = parts(g)
@@ -990,6 +991,7 @@ struct Prover:
       if t is Type:
         i += 1
         let args = self.args!(call)
+        return Val(t: t, s: ite(args[0].v.s, "1", "0")) if args.len() == 1 and args[0].v.t.kind == BOOL
         if args.len() != 1 or args[0].v.t.kind != INT:
           no(n, "this conversion")
         return self.fitting!(n, t, args[0].v.s, "the number can be too large or too small for `{name}`")
@@ -1062,6 +1064,8 @@ struct Prover:
       _ -> no(n, "`{name}`")
   fn build(self: inout Self, item: Ast, args: [Arg], given: [Type], want: Type?, n: Ast) -> Val:
     var types = given
+    if types.is_empty() and want is Type and want.kind == STRUCT and want.item[0] == item:
+      types = want.given
     if types.is_empty() and is_kind(parts(item), 2, "angles"):
       # The type parameters come from the fields.
       var binds = []
@@ -1295,6 +1299,9 @@ struct Prover:
     let name = ns[1].text()
     var i = 2
     var names: [Bind] = own.map(t => Bind(name: "Self", t: t))
+    for t in own:
+      for k in 0..t.given.len():
+        names.push!(Bind(name: parts(parts(t.item[0])[2].groups()[k])[0].text(), t: t.given[k]))
     var binds = []
     if is_kind(ns, i, "angles"):
       let gs = ns[i].groups()
@@ -1859,8 +1866,8 @@ fn learn(binds: inout [Bind], ns: [Ast], t: Type):
         binds[i].t = t
   else if ns.len() == 1 and n.kind() == "brackets" and t.kind == LIST:
     learn(&binds, parts(n.groups()[0]), t.parts[0])
-  else if ns.len() == 2 and is_word(ns, 1, "?") and t.kind == UNION:
-    let left = t.parts.filter(x => x.key != "None")
+  else if ns.len() == 2 and is_word(ns, 1, "?") and t.key != "None":
+    let left = if t.kind == UNION then t.parts.filter(x => x.key != "None") else [t]
     if left.len() == 1:
       learn(&binds, ns[0..1], left[0])
 # One name of an `enum`. Two with the same name in different modules differ in their text.
