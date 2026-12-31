@@ -3052,7 +3052,9 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
       v = own_of(&g, v, a)
   let ret = g.fs[g.top].ret
   let rest = g.union!(p, fails)
-  if g.fs[g.top].closed == "a test" or g.fs[g.top].closed == INPUT:
+  # A task that a test starts itself. If it crashes, a `catch` around it takes that, such as the one of `orders`.
+  let task = g.fs[g.top].closed == "" and g.fs[g.top].outer == emit.TASK and ret == UNIT and g.fs.any(f => f.closed == "a test")
+  if g.fs[g.top].closed == "a test" or g.fs[g.top].closed == INPUT or task:
     # An error makes the test or the input fail.
     let tag = g.l!("loadl " + v.r)
     let ok = g.unless!(has_tag(&g, tag, ts))
@@ -3065,7 +3067,8 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
       g.o!("call $rt_repl_failed()")
     else:
       let at = g.at!(p, pos)
-      g.o!("call $rt_show_fail(l {at})")
+      let how = if task then "crash" else "fail"
+      g.o!("call $rt_show_{how}(l {at})")
     g.o!("hlt")
     g.place!(ok)
     return kept_part(&g, v, ts, kept)
@@ -3950,7 +3953,8 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
         at = i
         count += 1
     # The system's capabilities are wide, so a handler for one can leave functions out. They stop the program.
-    let absent = count == 0 and g.ts.all[t].module == 0
+    # So can one in a test, which fails then.
+    let absent = count == 0 and (g.ts.all[t].module == 0 or g.fs.any(f => f.closed == "a test"))
     return fail("E105", pos, "this handler needs exactly one `fn " + op.name + "`") if count != 1 and not absent
     let env = g.env()
     let bare = not absent and x.funs[at].bare.has_value()
@@ -5397,6 +5401,8 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
   let env = g.l!("loadl " + rec)
   let code = g.cell!(rec, 8 + 8 * k)
   let old = arena_on(&g, mem)
+  if spawn and g.fs[g.top].env.module != 0:
+    place_of(&g, p, pos)
   let r = g.emit_call!(code, env, xs, ret)
   if g.ts.holds(ret):
     # It may also hold what the capability itself uses.
@@ -5415,6 +5421,11 @@ fn task_needs(g: inout Gen, t: Int, rec: Str, pos: Pos):
         g.needs.push!(emit.Need(by: "a task", what: c, scope: -1, name: u.name, pos: pos))
         for s in to:
           g.needs.push!(emit.Need(by: "a task", what: c, scope: s, name: u.name, pos: pos))
+# In tests, a task knows where it was started. The `spawn` in the prelude says nothing, because `spawn_for` has told the place of the call.
+fn place_of(g: inout Gen, p: Prog, pos: Pos):
+  if g.testing:
+    let at = g.at!(p, pos)
+    g.o!("call $rt_place(l {at})")
 # `scope.spawn(f)` where something uses the `Task`. The function may return anything then.
 fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) -> V | Error:
   let e = args[0].value
@@ -5432,6 +5443,7 @@ fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) 
   let mark = g.fs[g.top].locals.len()
   let n = Name(s: "work", mark: prog.SYSTEM, pos: pos)
   bind_value(&g, n, f)
+  place_of(&g, p, pos)
   let out = run(&g, p, std_fn(p, "task_spawn").expect("the prelude has it"), parts, None, NO_EXPR, [ast.Arg(value: Expr(pos: pos, kind: n)), ast.Arg(value: b)], NO_ARENA, pos)?
   emit.cut(&g.fs[g.top].locals, mark)
   out
@@ -5859,7 +5871,7 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
   if p.session and n.mark == prog.SYSTEM:
     return keep_variable(&g, p, args) if n.s == "__keep"
     return show_result(&g, p, args[0].value) if n.s == "__show"
-  let inside = module == 0 or n.s == "__assume" and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
+  let inside = module == 0 or n.s == "__assume" and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.test" and ["__pool_idle", "__pool_place", "__panic_at"].contains(n.s) or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
   return intrinsic(&g, p, n.s[2..], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
@@ -6053,7 +6065,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
         return unit()
       let check = Expr(pos: pos, kind: ast.Call(of: [system(pos, "assert")], args: args))
       return expr(&g, p, Expr(pos: pos, kind: ast.If(cond: [Expr(pos: pos, kind: false)], body: [Stmt(pos: pos, kind: check)], other: [])), ANY)
-    "pool_new" | "pool_told" | "pool_take" | "pool_wait" | "pool_enter" | "pool_leave" | "pool_tell" | "pool_run":
+    "pool_new" | "pool_told" | "pool_take" | "pool_wait" | "pool_enter" | "pool_leave" | "pool_tell" | "pool_run" | "pool_idle":
       var given = []
       for a in args:
         let n = expr_ty(&g, p, a.value, INT)?
@@ -6062,6 +6074,12 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       return V(t: ret, r: g.l!(call)) if ret != UNIT
       g.o!(call)
       return unit()
+    "pool_place":
+      let n = expr_ty(&g, p, args[0].value, INT)?
+      let s = g.slot!(24)
+      g.o!("call $rt_pool_place(l {s}, l {n.r})")
+      let v = g.val(STR, s, 0)
+      return g.temp!(v)
     "chan_send":
       let ch = expr(&g, p, args[0].value, ANY)?
       let x = expr_ty(&g, p, args[1].value, ret)?
@@ -7696,6 +7714,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   if p.open:
     # The first origin lives longer than all others: the program itself, which gives capabilities to functions that take none.
     let _ = g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: false))
+  g.testing = entry == TESTS
   let settled = check_grants(&g, p)
   if settled is Error:
     return settled if not g.notes.on

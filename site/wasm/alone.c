@@ -25,8 +25,8 @@ static inline void stack_set(char *p) { __asm__ volatile("local.get %0\nglobal.s
 // Others run while `what` does, and leave their own stack and arena behind.
 #define AWAY(what) do { char *stack = stack_now(); Arena *arena = current; struct Task *task = now; what; stack_set(stack); current = arena; now = task; } while (0)
 static struct Task *now;  // the one that runs, or 0 in `main`
-static void leave(void), back(void);
-void rt_clock_sleep(int64_t ns) { fflush(stdout); if (ns > 0) { leave(); AWAY(host_sleep(ns)); back(); } }
+static void leave(void), back(void), outside(int n);
+void rt_clock_sleep(int64_t ns) { fflush(stdout); if (ns > 0) { outside(1); leave(); AWAY(host_sleep(ns)); outside(-1); back(); } }
 
 // A stack starts at a multiple of its size, so that a function can see how much is left. The translated ones look.
 enum { STACK = 1 << 17 };
@@ -52,7 +52,8 @@ static Task *first, **behind = &first;  // those that wait for their start, if t
 // ---- schedulers written in Water, as in runtime/rt.c. A worker is a task that asks the scheduler, and `rt_pool_run` lets the chosen one go on until that
 // waits or ends. So a task of such a scheduler goes on only when what it waited for is there, and then a worker says so.
 typedef struct { Task *first, **behind; } Queue;
-typedef struct Pool { Queue ready, handed; int64_t told; int closed; int64_t users; } Pool;
+typedef struct Pool { Queue ready, handed; int64_t told; int closed; int64_t users, sleeping, outside; char idle[2]; } Pool;
+static void outside(int n) { if (now && now->pool) now->pool->outside += n; }
 static Queue waiters = {0, &waiters.first};
 static void queue_add(Queue *q, Task *t) { t->next = 0; *q->behind = t; q->behind = &t->next; }
 static Task *queue_take(Queue *q, Task **at) { Task *t = *at; if (t && !(*at = t->next)) q->behind = at; return t; }
@@ -74,7 +75,16 @@ int64_t rt_pool_take(Pool *p) { Task *t = queue_take(&p->ready, &p->ready.first)
 int64_t rt_pool_told(Pool *p) { return p->told; }
 void rt_pool_tell(Pool *p) { p->told++; host_wake(); }
 int64_t rt_pool_wait(Pool *p, int64_t told) {
-  while (!p->ready.first && !p->closed && p->told == told) AWAY(host_park());
+  p->sleeping++;
+  while (!p->ready.first && !p->closed && p->told == told) {
+    // The last worker that finds nothing to do lets those go on that wait for that, see `rt_pool_idle`.
+    if (p->sleeping == p->users && !p->outside && !p->handed.first) {
+      wake(&p->idle[0], 1); if (!p->ready.first) wake(&p->idle[1], 1);
+      if (p->ready.first) break;
+    }
+    AWAY(host_park());
+  }
+  p->sleeping--;
   return p->ready.first || !p->closed;
 }
 void rt_pool_run(Pool *p, int64_t id) {
@@ -121,6 +131,13 @@ static __attribute__((noinline)) void park(void *what) {
   if (!(first = t->next)) behind = &first;
   Arena *arena = current; Task *task = now; current = 0; now = t; run(t); current = arena; now = task;
 }
+int64_t rt_pool_idle(int64_t last) {
+  if (!now || !now->pool) return 0;
+  arrive(); park(&now->pool->idle[last]); return 1;
+}
+// Only `water test` knows where a task was started.
+void rt_pool_place(Str *o, int64_t id) { (void)id; *o = (Str){"", 0, 0}; }
+void rt_place(const char *at) { (void)at; }
 static void make_room(Chan *c) {
   if (host_turns()) return;
   char *p = malloc(c->cap * 2 * c->size + 1); if (!p) die_oom();
@@ -147,7 +164,7 @@ void rt_scope_end(Exits *s) {
   Scope *t = s->tasks;
   for (;;) {
     // A cleanup may start tasks and register more cleanups.
-    while (t && t->running) park(t);
+    if (t && t->running) { int far = now && t->pool != now->pool; outside(far); while (t->running) park(t); outside(-far); }
     Exit *e = s->last; if (!e) break;
     s->last = e->next;
     Arena *old = rt_arena_set(0); e->run(&e->f); rt_fn_drop(&e->f); rt_arena_set(old); free(e);
@@ -177,7 +194,8 @@ void rt_task_join(Chan **a, void *o, void (*copy)(void *, void *), Str *at) {
   may_wait("`join` can wait");
   Chan *c = *a; Scope *s = now && now->placed && !c->n && c->word == (int64_t)now->in ? now->in : 0;
   if (s) { Task *k = place_free(now); if (k) begin(k); }
-  arrive(); while (!c->n && !c->closed) park(c);
+  int far = now && !c->n && c->word && ((Scope *)c->word)->pool != now->pool;
+  arrive(); outside(far); while (!c->n && !c->closed) park(c); outside(-far);
   if (!c->n) { const char *why = "this task did not run to its end, so it has no result"; rt_fail(at->p, why, __builtin_strlen(why)); }
   if (c->handles == 1 + !c->closed) { memcpy(o, c->slots, c->size); c->n = 0; }
   else if (copy) { Arena *old = rt_arena_set(0); copy(o, c->slots); rt_arena_set(old); }

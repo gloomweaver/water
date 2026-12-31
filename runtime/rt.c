@@ -79,6 +79,7 @@ typedef struct Here {
   struct Hold *held_;  // the lock that this task has, see `rt_lock_enter`
   struct Chan *promised_; struct Scope *turn_;  // the results whose tasks are about to start, see `rt_task_new`; and the scope with `at_once` in which this task has a place
   int quiet_, last_;  // in a cleanup, which may wait even while all else ends; and in `main`, which ends after the others
+  const char *place_;  // of the `scope.spawn` that comes next, in tests
   struct Runner *runner_; struct Home *home_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
 } Here;
@@ -1316,13 +1317,14 @@ void __sanitizer_finish_switch_fiber(void *fake, const void **bottom, size_t *si
 typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued, changes; int64_t turn; } Wait;
 typedef struct Line { Wait *first, *last; int64_t turns; } Line;
 
-// `most` is how many tasks run at once, or 0, and `busy` how many do. The others are in `later`. A task that waits for the result of another one in `back` needs a place again.
-typedef struct Later { struct Later *next; void (*run)(Fn *); Fn f; int quiet, last; struct Chan *result; } Later;
-typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; int64_t most, busy; Line back; Later *later, **later_end; } Scope;
+// `from` is the scheduler of the task that opened the scope. `most` is how many tasks run at once, or 0, and `busy` how many do. The others are in `later`. A task that waits for the result of another one in `back` needs a place again.
+typedef struct Later { struct Later *next; void (*run)(Fn *); Fn f; int quiet, last; struct Chan *result; const char *place; } Later;
+typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool, *from; struct Thread *done; int64_t most, busy; Line back; Later *later, **later_end; } Scope;
 // Stands at the top of its own stack.
 typedef struct Task {
   struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; int quiet, last; struct Chan *result; _Atomic(struct Held *) held;
   int64_t conn; struct Desc *desc; int fd, again, why, keeps; int64_t limit, gives;  // for a task that has a connection, see `rt_net_again`
+  const char *place;  // where it was started, in tests
   char mine[offsetof(Here, runner_)];
 #ifdef FIBER_ASAN
   void *fake;
@@ -1717,6 +1719,16 @@ static void line_wait(Line *l, pthread_mutex_t *m) {
 static void line_wake(Line *l) { Wait *w = l->first; if (!w) return; line_take(l, w); if (w->task) ready(w->task); else pthread_cond_signal(w->cond); }
 static void line_wake_all(Line *l) { while (l->first) line_wake(l); }
 
+// See `std.sched` below.
+typedef struct Pool {
+  pthread_mutex_t lock; pthread_cond_t wake; Task *first, *last; _Atomic int64_t told; _Atomic int sleeping; int closed, users, left;
+  // Those that wait until no other task can go on, and those that wait until these cannot either. `outside` counts the tasks that wait for the
+  // system, `away` the scopes in them whose tasks run elsewhere, and `handed` those that the scheduler has.
+  pthread_mutex_t idle_lock; Line idle[2]; _Atomic int outside, away, handed;
+} Pool;
+static void count_out(Task *t, int n) { if (t && t->pool) t->pool->outside += n; }
+static int elsewhere(Scope *s, Pool *p) { return p && (s->threads || s->pool != p); }
+
 // ---- crashes: a wait that begins inside a catch is in its list, so that a crash there can end it
 
 enum { H_OFF, H_SET, H_FIRING };
@@ -1922,9 +1934,9 @@ static int line_wait_until(Task *me, Line *l, pthread_mutex_t *m, int64_t end) {
   w.task = me; line_add(l, &w); Held h;
   if (hold(&h, l, m, &w)) pthread_mutex_unlock(m);
   else {
-    if (end != INT64_MAX) timer_set(&t);
+    if (end != INT64_MAX) { count_out(me, 1); timer_set(&t); }
     park(me, m);
-    if (end != INT64_MAX) timer_end(&t);
+    if (end != INT64_MAX) { timer_end(&t); count_out(me, -1); }
   }
   unhold(&h); pthread_mutex_lock(m);
   return h.ended ? 2 : !t.up;
@@ -2064,7 +2076,7 @@ static void desc_time(Desc *d, int64_t now) {
 static int desc_wait(Task *me, Desc *d, int64_t end) {
   Wait w = {0}; Held h; int late = 0; w.task = me; line_add(&d->line[0], &w);
   if (hold(&h, &d->line[0], &d->lock, &w)) { pthread_mutex_unlock(&d->lock); unhold(&h); pthread_mutex_lock(&d->lock); }
-  else { desc_until(d, &w, end); park(me, &d->lock); unhold(&h); pthread_mutex_lock(&d->lock); late = d->late; d->reader = 0; }
+  else { desc_until(d, &w, end); count_out(me, 1); park(me, &d->lock); count_out(me, -1); unhold(&h); pthread_mutex_lock(&d->lock); late = d->late; d->reader = 0; }
   return h.ended ? 2 : !late;
 }
 // Waits until reading (or, with `out`, writing) may work. 1: try again. 0: the time is up. -1: closed. -2: this is no task, so the thread has to wait.
@@ -2952,9 +2964,6 @@ uint64_t rt_random(void) {
 // The threads of such a scheduler run a loop in Water. It takes the tasks that became ready from here, tells the scheduler about them, asks it for
 // the next one, and has it run here. The scheduler has only numbers, and what it does with them cannot do harm: a number is good for one run, and
 // only between the moment when the scheduler got it and that run.
-typedef struct Pool {
-  pthread_mutex_t lock; pthread_cond_t wake; Task *first, *last; _Atomic int64_t told; _Atomic int sleeping; int closed, users, left;
-} Pool;
 enum { AWAY, IN_POOL, HANDED, RUNNING, SLOTS = 1024, SLOT_BITS = 26 };
 // `word` is the number of the task and one of the states above. A slot stays forever, and gives each task another number.
 typedef struct { _Atomic int64_t word; Task *task; int64_t next; } Slot;
@@ -2994,7 +3003,7 @@ Pool *rt_pool_new(int64_t workers) {
   // One of our own threads waits for the system on behalf of all tasks.
   pthread_mutex_lock(&idle_lock); if (!runner_count) runner_new(); pthread_mutex_unlock(&idle_lock);
   Pool *p = calloc(1, sizeof *p); if (!p) die_oom();
-  pthread_mutex_init(&p->lock, 0); pthread_cond_init(&p->wake, 0); p->users = workers; return p;
+  pthread_mutex_init(&p->lock, 0); pthread_mutex_init(&p->idle_lock, 0); pthread_cond_init(&p->wake, 0); p->users = workers; return p;
 }
 void rt_pool_enter(Pool *p) {
   Runner *w = runner_alloc();
@@ -3003,13 +3012,13 @@ void rt_pool_enter(Pool *p) {
 void rt_pool_leave(Pool *p) {
   Runner *w = runner(); here()->runner_ = 0; __asm__ volatile("" : : : "memory"); free(w);
   pthread_mutex_lock(&p->lock); int last = ++p->left == p->users; pthread_mutex_unlock(&p->lock);
-  if (last) { pthread_mutex_destroy(&p->lock); pthread_cond_destroy(&p->wake); free(p); }
+  if (last) { pthread_mutex_destroy(&p->lock); pthread_mutex_destroy(&p->idle_lock); pthread_cond_destroy(&p->wake); free(p); }
 }
 // The next task that the scheduler has to hear about, or -1
 int64_t rt_pool_take(Pool *p) {
   pthread_mutex_lock(&p->lock);
   Task *t = p->first; int64_t id = -1;
-  if (t) { p->first = t->next; if (!p->first) p->last = 0; id = t->id; slot_of(id)->word = id << 2 | HANDED; }
+  if (t) { p->first = t->next; if (!p->first) p->last = 0; id = t->id; slot_of(id)->word = id << 2 | HANDED; p->handed++; }
   pthread_mutex_unlock(&p->lock);
   return id;
 }
@@ -3021,17 +3030,40 @@ void rt_pool_tell(Pool *p) {
 }
 // Sleeps until a task becomes ready, or the scheduler heard more than when `told` was asked for. 0 when all is done.
 int64_t rt_pool_wait(Pool *p, int64_t told) {
-  pthread_mutex_lock(&p->lock); p->sleeping++;
+  pthread_mutex_lock(&p->lock);
+  // The last worker that finds nothing to do
+  if (p->sleeping == p->users - 1 && !p->first && !p->closed && p->told == told && !p->outside && !p->handed) {
+    pthread_mutex_unlock(&p->lock); pthread_mutex_lock(&p->idle_lock);
+    // A task elsewhere may still wake one of these, so only time can go on.
+    int last = !p->idle[0].first; if (!last || !p->away) line_wake_all(&p->idle[last]);
+    pthread_mutex_unlock(&p->idle_lock); pthread_mutex_lock(&p->lock);
+  }
+  p->sleeping++;
   while (!p->first && !p->closed && p->told == told) pthread_cond_wait(&p->wake, &p->lock);
   p->sleeping--; int on = p->first || !p->closed;
   pthread_mutex_unlock(&p->lock); return on;
 }
+// Waits until no other task of the same scheduler can go on, and with `last` until those that called this without it cannot either. 0 if this is no such task.
+int64_t rt_pool_idle(int64_t last) {
+  Task *me = parkable(); if (!me || !me->pool) return 0;
+  Pool *p = me->pool; pthread_mutex_lock(&p->idle_lock);
+  int r = line_wait_until(me, &p->idle[last], &p->idle_lock, INT64_MAX); pthread_mutex_unlock(&p->idle_lock);
+  if (r == 2) raise_crash();
+  return 1;
+}
+// Where a task that the scheduler has was started. Only tests know it.
+void rt_pool_place(Str *o, int64_t id) {
+  Slot *s = slot_of(id); const char *at = s && !(id >> 60) && s->word == (id << 2 | HANDED) && s->task->place ? s->task->place : "";
+  Str e = {(char *)at, strlen(at), 0}; rt_str_copy(o, &e);
+}
+void rt_place(const char *at) { here()->place_ = at; }
 void rt_pool_run(Pool *p, int64_t id) {
   Slot *s = slot_of(id); int64_t want = id << 2 | HANDED;
   if (!s || id >> 60 || !atomic_compare_exchange_strong(&s->word, &want, id << 2 | RUNNING))
     rt_fail("std.sched", "the scheduler gave a task that is not ready", 43);
   // The number was good, so the task is there, and nobody else runs it.
   Task *t = s->task; if (t->pool != p) rt_fail("std.sched", "the scheduler gave a task of another one", 40);
+  p->handed--;
   // The task brings a state of its own, and the scheduler goes on with the one from before.
   char mine[offsetof(Here, runner_)]; memcpy(mine, here(), sizeof mine); run_task(runner(), t); memcpy(here(), mine, sizeof mine);
 }
@@ -3053,6 +3085,12 @@ static NOINLINE int run_top(void (*run)(Fn *), Fn *f, Catch *c, int quiet, int l
   if (k) { pthread_mutex_lock(&c->table_lock); k->idle = c->idle; c->idle = k; pthread_mutex_unlock(&c->table_lock); }
   return done;
 }
+// Under the lock of the scope
+static void task_gone(Scope *s) {
+  if (--s->running) return;
+  if (elsewhere(s, s->from)) { s->from->away--; rt_pool_tell(s->from); }
+  line_wake_all(&s->ended);
+}
 static void *thread_main(void *p) {
   Thread *t = p; Scope *s = t->in;
   if (rt_thread_begins) rt_thread_begins();
@@ -3063,7 +3101,7 @@ static void *thread_main(void *p) {
   free(sb); free(io); free(spare); pages_leave();
   if (rt_thread_ends) rt_thread_ends();
   pthread_mutex_lock(&s->lock);
-  t->next = s->done; s->done = t; if (!--s->running) line_wake_all(&s->ended);
+  t->next = s->done; s->done = t; task_gone(s);
   pthread_mutex_unlock(&s->lock);
   return 0;
 }
@@ -3088,14 +3126,14 @@ static void task_main(Task *t) {
   if (here()->turn_) place_free(t->in);
   leave_task(t); Scope *s = t->in; r = runner();
   pthread_mutex_lock(&s->lock);
-  if (!--s->running) line_wake_all(&s->ended);
+  task_gone(s);
   r->unlock = &s->lock; r->dead = t;
   switch_out(t, 1);
 }
 Scope *rt_scope_new(void) {
   Scope *s = calloc(1, sizeof *s); if (!s) die_oom();
   pthread_mutex_init(&s->lock, 0); s->in = here()->catch_;
-  Runner *w = runner(); if (w && w->now) s->pool = w->now->pool;  // tasks of a task stay with its scheduler
+  Runner *w = runner(); if (w && w->now) s->pool = s->from = w->now->pool;  // tasks of a task stay with its scheduler
   return s;
 }
 Scope *rt_scope_threads(void) { Scope *s = rt_scope_new(); s->threads = 1; return s; }
@@ -3118,17 +3156,17 @@ static void launch(Scope *s, Later *x) {
   if (s->threads) { thread_new(s, x); return; }
   Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
   Task *me = parkable(); if (me && me->gives) { t->conn = me->gives; me->gives = 0; }
-  t->f = x->f; t->run = x->run; t->in = s; t->pool = s->pool; t->quiet = x->quiet; t->last = x->last; t->result = x->result; if (t->pool) t->id = slot_new(t);
+  t->f = x->f; t->run = x->run; t->in = s; t->pool = s->pool; t->quiet = x->quiet; t->last = x->last; t->result = x->result; t->place = x->place; if (t->pool) t->id = slot_new(t);
   t->sp = first_frame((char *)t, t, task_main, rt_task_entry);
   ready(t);
 }
 // The task gets its own copy of everything the function captured.
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   for (Catch *c = s->in; c; c = c->outer) c->shared = 1;
-  Later x = {.run = run, .quiet = here()->quiet_, .last = late(), .result = result_of(f, s)};
+  Later x = {.run = run, .quiet = here()->quiet_, .last = late(), .result = result_of(f, s), .place = here()->place_}; here()->place_ = 0;
   Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); rt_fn_copy(&x.f, f); side_back(here_); rt_arena_set(old);
   if (!s->threads) pthread_once(&tasks_once, tasks_start);
-  pthread_mutex_lock(&s->lock); s->running++;
+  pthread_mutex_lock(&s->lock); if (!s->running++ && elsewhere(s, s->from)) s->from->away++;
   int wait = s->most && s->busy == s->most;
   if (wait) {
     Later *k = malloc(sizeof *k); if (!k) die_oom();
@@ -3160,7 +3198,11 @@ static void place_take(Scope *s) {
 }
 static void wait_for_tasks(Scope *s) {
   pthread_mutex_lock(&s->lock);
+  // Tasks of others count as something outside of the scheduler.
+  Task *me = parkable(); if (me && !elsewhere(s, me->pool)) me = 0;
+  count_out(me, 1);
   while (s->running) line_wait(&s->ended, &s->lock);
+  count_out(me, -1);
   Thread *done = s->done; s->done = 0;
   pthread_mutex_unlock(&s->lock); join_all(done);
 }
@@ -3422,11 +3464,14 @@ void rt_task_join(Chan **a, void *o, void (*copy)(void *, void *), Str *at) {
   Chan *c = *a; Scope *s = here()->turn_; const char *why = 0;
   pthread_mutex_lock(&c->lock);
   if (!c->n && s && c->word == (int64_t)s) { pthread_mutex_unlock(&c->lock); place_free(s); pthread_mutex_lock(&c->lock); } else s = 0;
+  Task *me = parkable(); if (me && (c->n || !c->word || !elsewhere((Scope *)c->word, me->pool))) me = 0;
+  count_out(me, 1);  // for the result of a task that another scheduler has, as in `wait_for_tasks`
   while (!c->n && !why) {
     if (c->closed) why = "this task did not run to its end, so it has no result";
     else if (c->handles == 1) why = "this task did not run to its end, so it has no result";
-    else { Wait w = {0}; line_add(&c->not_empty, &w); if (line_wait_as(&c->not_empty, &c->lock, &w)) { pthread_mutex_unlock(&c->lock); raise_crash(); } }
+    else { Wait w = {0}; line_add(&c->not_empty, &w); if (line_wait_as(&c->not_empty, &c->lock, &w)) { pthread_mutex_unlock(&c->lock); count_out(me, -1); raise_crash(); } }
   }
+  count_out(me, -1);
   int last = c->handles == 1 + c->waits;
   if (!why && !last) { here()->loose_++; Arena *old = rt_arena_set(0); if (copy) copy(o, c->slots); else memcpy(o, c->slots, c->size); rt_arena_set(old); here()->loose_--; }
   if (!why && last) { memcpy(o, c->slots, c->size); c->n = 0; }
@@ -3661,7 +3706,8 @@ int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_
 enum { MAXC = 8192 };
 static uint64_t choice[MAXC], best[MAXC]; static int nchoice, pos_; static int replay; static uint64_t rng = 0x9E3779B97F4A7C15u;
 static int verbose_args;
-// `assume` in a test leaves out inputs. `order` says to sort the lists of numbers that are made up, and with 2 also to drop what is there twice.
+// `assume` in a test leaves out inputs. What the test does on its way out then does not count, such as a `mock` that
+// misses a call. `order` says to sort the lists of numbers that are made up, and with 2 also to drop what is there twice.
 enum { FINE, FAILED, SKIPPED };
 static int assuming, skipped, order, lists;
 void rt_assume(int64_t on) { assuming = on; }
@@ -3709,7 +3755,7 @@ typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; }
 typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; } Test;  // 0, 1 for a property test, 2 for a live one
 static int run_once(Test *t) {
   jmp_buf j; pos_ = 0; skipped = lists = 0;
-  if (setjmp(j)) { Here *h = here(); memset(h, 0, offsetof(Here, runner_)); int left_out = assuming; assuming = 0; return left_out ? SKIPPED : FAILED; }
+  if (setjmp(j)) { Here *h = here(); memset(h, 0, offsetof(Here, runner_)); int left_out = assuming || skipped; assuming = 0; return left_out ? SKIPPED : FAILED; }
   catcher = &j; t->fn(); catcher = 0; return skipped ? SKIPPED : FINE;
 }
 static int try_choices(Test *t, uint64_t *c, int n) {

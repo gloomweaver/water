@@ -10,6 +10,8 @@
 # Each is a handle: a copy refers to the same files or connections. So a test can look at them after it has passed them on.
 import std.log
 import std.path
+import std.random
+import std.sched
 
 # A value that all copies share. Whoever takes it has to put it back.
 struct Shared<T>:
@@ -332,13 +334,15 @@ impl Net for FakeNet:
 
 # ---- the rest
 
-# A clock that only moves when somebody sleeps or calls `advance`
+# A clock that only moves when somebody sleeps or calls `advance`. In tasks of `orders`, or of another scheduler from `std.sched`, `sleep` waits. When no task
+# can go on, the time moves to the end of the shortest sleep.
 struct FakeClock:
   private ns: AtomicInt
+  private asleep: Shared<[Int]>
 
   # `at` is in nanoseconds since 1970.
   fn new(at: Int) -> FakeClock:
-    FakeClock(ns: AtomicInt.new(at))
+    FakeClock(ns: AtomicInt.new(at), asleep: shared<[Int]>([]))
   fn advance(self, ns: Int):
     let _ = self.ns.add(ns)
 impl Clock for FakeClock:
@@ -347,7 +351,25 @@ impl Clock for FakeClock:
   fn monotonic(self) -> Int:
     self.ns.load()
   fn sleep(self, ns: Int):
-    self.advance(ns)
+    let until = self.ns.load() + max(ns, 0)
+    self.asleep.use(all => all.push!(until))
+    while self.ns.load() < until:
+      let before = self.ns.load()
+      if __pool_idle<Int>(0) == 0:
+        # There is nobody to wait for.
+        self.advance(until - before)
+      else:
+        # Of all who sleep, the first one to get here moves the time.
+        self.asleep.use(fn(all: inout [Int]):
+          let first = all.fold(until, (a, b) => min(a, b))
+          if self.ns.load() == before and first > before:
+            self.advance(first - before)
+        )
+    self.asleep.use(fn(all: inout [Int]):
+      let at = all.position(t => t == until).expect("this sleep")
+      all.swap!(at, all.len() - 1)
+      all.pop!()
+    )
 
 # Numbers that look random, and are the same for the same `seed`
 struct FakeRand:
@@ -440,3 +462,349 @@ impl log.Log for FakeLog:
     true
   fn write(self, e: log.Entry):
     self.state.use(s => s.push!(e))
+
+# ---- tasks
+
+# One order of the tasks, which `seed` decides. It also writes down what ran.
+struct Order:
+  private ran: Shared<Ran>
+  private seed: Int
+struct Ran:
+  rng: random.Rng
+  tasks: [sched.Task] = []
+  # A number for each task, in the order in which they ran first. 0 is the block of `orders`.
+  numbers: Map<Int, Int> = Map()
+  places: [Str] = []
+  steps: [Int] = []
+  over: Bool = false
+  # From then on, tasks only run to end.
+  stuck: Bool = false
+
+fn order(seed: Int) -> Order:
+  Order(ran: shared(Ran(rng: random.Rng(state: U64.wrap(seed)))), seed: seed)
+
+impl sched.Scheduler for Order:
+  fn ready(self, task: sched.Task):
+    self.ran.use(s => s.tasks.push!(task))
+  fn next(self, worker: Int) -> sched.Task?:
+    var s = self.ran.take()
+    let next = any_of(&s)
+    self.ran.put(s)
+    next
+fn any_of(s: inout Ran) -> sched.Task?:
+  return None if s.tasks.is_empty()
+  let last = s.tasks.len() - 1
+  s.tasks.swap!(s.rng.below!(last + 1), last)
+  let task = s.tasks.pop!()?
+  return task if s.stuck
+  let n = s.numbers.get(task.id) ?? s.places.len()
+  if n == s.places.len():
+    s.numbers.set!(task.id, n)
+    s.places.push!(__pool_place<Str>(task.id))
+  s.steps.push!(n)
+  task
+
+# Waits until no task can go on. False if the block of `orders` had ended then.
+fn stuck(o: Order) -> Bool:
+  let _ = __pool_idle<Int>(1)
+  o.ran.use(fn(s: inout Ran):
+    s.stuck = not s.over
+  )
+  o.ran.use(s => s.stuck)
+fn finish(o: Order):
+  o.ran.use(fn(s: inout Ran):
+    s.over = true
+  )
+
+# Crashes again, at the same place, and says which order it was.
+fn failed(o: Order, crash: Crash, tried: Str):
+  let s = o.ran.take()
+  var names = ["test"]
+  var tasks = ""
+  for place in s.places[1..]:
+    # The other task that starts where `orders` stands is the one that waits in `stuck`.
+    let name = if place == s.places[0] then "" else str(names.filter(n => n != "").len())
+    if name != "":
+      tasks += "\n        task {name}: {place}"
+    names.push!(name)
+  var steps: [Str] = []
+  for n in s.steps:
+    if names[n] != "" and (steps.last() ?? "") != names[n]:
+      steps.push!(names[n])
+  let more = if steps.len() > 40 then "... " else ""
+  let ran = steps[max(steps.len() - 40, 0)..].join(" ")
+  let again = "in order {o.seed} of `orders {tried}`. `orders {o.seed}..{o.seed + 1}` runs only this one"
+  __panic_at<()>(crash.at, "{crash.msg}\n      {again}{tasks}\n        ran: {more}{ran}")
+
+# Runs a block in many orders of its tasks:
+#
+#   test "the last one is sold once":
+#     orders 100:
+#       ...
+#
+# After each wait, any task that is ready goes on, and only one runs at a time. `orders 7..8:` runs only order 7. If all tasks wait and nothing can wake
+# them, the test fails.
+macro orders(which, body):
+  let tried = source(which)
+  let seeds = if tried.contains("..") then which else quote:
+    0..$which
+  let stop = Ast.ident("panic", ctx: call_site)
+  quote:
+    for seed in $seeds:
+      let this = order(seed)
+      let end = catch:
+        with scope = sched.scope(this, 1)
+        scope.spawn(fn():
+          with inner = Scope.default()
+          inner.spawn(fn():
+            if stuck(this):
+              $stop("every task waits, and nothing can wake them")
+          )
+          $body
+          finish(this)
+        )
+      if end is Crash:
+        failed(this, end, $tried)
+
+# ---- mocks
+
+# A line of a mock, and how often it has to be used
+struct Expected:
+  text: Str
+  least: Int
+  most: Int
+# What a mock heard, and how often each line was used. `given` calls went out through `next_call`.
+struct Heard:
+  calls: [Str] = []
+  used: [Int]
+  given: Int = 0
+# What the macros below need. Programs do not.
+struct Mock:
+  private lines: [Expected]
+  private heard: Shared<Heard>
+  private news: Chan<Bool>
+
+  fn new(lines: [Expected]) -> Mock:
+    Mock(lines: lines, heard: shared(Heard(used: [0].repeat(lines.len()))), news: Chan.new<Bool>(1))
+  fn hear(self, call: Str):
+    self.heard.use(h => h.calls.push!(call))
+    let _ = self.news.try_send(true)
+  # Whether this line can answer once more. That counts as used.
+  fn use(self, line: Int) -> Bool:
+    let most = self.lines[line].most
+    self.heard.use(fn(h: inout Heard) -> Bool:
+      return false if h.used[line] >= most
+      h.used[line] += 1
+      true
+    )
+  # The first line that was not used often enough
+  fn missed(self) -> Str?:
+    let used = self.heard.use(h => h.used)
+    for i in 0..used.len():
+      return "`{self.lines[i].text}` {came(used[i])}" if used[i] < self.lines[i].least
+    None
+  fn calls(self) -> [Str]:
+    self.heard.use(h => h.calls)
+  fn next(self) -> Str:
+    while true:
+      var h = self.heard.take()
+      let at = h.given
+      let there = at < h.calls.len()
+      let call = if there then h.calls[at] else ""
+      if there:
+        h.given += 1
+      let more = h.given < h.calls.len()
+      self.heard.put(h)
+      if more:
+        # Somebody else may wait, too.
+        let _ = self.news.try_send(true)
+      return call if there
+      let _ = self.news.recv()
+fn came(n: Int) -> Str:
+  if n == 0 then "never came" else if n == 1 then "came only once" else "came only {n} times"
+# A value as the source of a program shows it
+fn shown<T>(x: T) -> Str:
+  let s = str([x])
+  s[1..s.len() - 1]
+fn same<T>(a: T, b: T) -> Bool:
+  a == b
+
+# A stand-in for a capability, which says what each call gives and how often it has to come:
+#
+#   mock mail = Mail:
+#     send("Ada", _) once -> true
+#     send(_, _)          -> false
+#     close() never
+#
+# The first line that fits and is not used up answers. `once` and `3 times` are used up after that, and the test fails if they were not used that often.
+# A line without a number can be used any number of times, or not at all. A call that no line fits is a crash.
+@fmt(align: "->")
+macro mock(head, body):
+  if head.len() < 3 or not is_name(head.at(0)) or not says(head.at(1), "="):
+    Ast.error(head, "write `mock name = Capability:`")
+  let name = head.at(0)
+  let title = name.text()
+  let state = state_of(name)
+  let kind = nodes(head, 2, head.len())
+  let refuse = quote:
+    panic("`" + $title + "` did not expect " + call)
+  var funs: [Fun] = []
+  var expected: [Ast] = []
+  for g in body.groups():
+    let l = line(g)
+    let at = funs.position(f => f.name.text() == l.name.text()) ?? funs.len()
+    if at == funs.len():
+      var params: [Ast] = []
+      for i in 0..l.args.len():
+        params.push!(Ast.ident("a{i}", ctx: call_site))
+      funs.push!(Fun(name: l.name, params: params, answers: []))
+    if l.args.len() != funs[at].params.len():
+      Ast.error(g, "`{l.name.text()}` has {funs[at].params.len()} argument(s) in the line above")
+    var fits = quote:
+      true
+    for i in 0..l.args.len():
+      if not says(l.args.at(i), "_"):
+        let param = funs[at].params[i]
+        let want = l.args.at(i)
+        fits = quote:
+          $fits and same($param, $want)
+    let number = expected.len()
+    let gives = l.gives
+    var answer = quote:
+      if $fits and $state.use($number):
+        return $gives
+    if l.most == 0:
+      answer = quote:
+        if $fits:
+          $refuse
+    funs[at].answers.push!(answer)
+    let text = l.text
+    let least = l.least
+    let most = l.most
+    expected.push!(quote:
+      Expected(text: $text, least: $least, most: $most)
+    )
+  let handlers = funs.map(f => handler(f, state, refuse))
+  let stop = Ast.ident("panic", ctx: call_site)
+  quote:
+    let $state = Mock.new([$..expected])
+    with scope = Scope.default()
+    scope.on_exit(fn():
+      let missed = $state.missed()
+      if missed is Str:
+        $stop($title + ": " + missed)
+    )
+    with $name = $..kind:
+      $..handlers
+
+# All calls that a mock got, as text: `["send(\"Ada\", \"Hello\")"]`
+macro calls(mock_):
+  let state = state_of(mock_)
+  quote:
+    $state.calls()
+# The next call that a mock got, as text. Waits for it if there is none that this has not given yet.
+macro next_call(mock_):
+  let state = state_of(mock_)
+  quote:
+    $state.next()
+
+struct Fun:
+  name: Ast
+  params: [Ast]
+  answers: [Ast]
+struct Line:
+  name: Ast
+  args: Ast
+  least: Int
+  most: Int
+  gives: Ast
+  text: Str
+
+# The variable behind a mock
+fn state_of(mock_: Ast) -> Ast:
+  if not is_name(mock_):
+    Ast.error(mock_, "expected the name of a mock")
+  Ast.ident("mock_" + mock_.text(), ctx: call_site)
+
+const HINT = "write a call, how often it comes, and what it gives, such as `send(\"Ada\", _) once -> true`"
+
+fn line(g: Ast) -> Line:
+  if g.len() < 2 or not is_name(g.at(0)) or g.at(1).kind() != "parens":
+    Ast.error(g, HINT)
+  var at = 2
+  var least = 0
+  var most = 9_223_372_036_854_775_807
+  if at < g.len() and (says(g.at(at), "once") or says(g.at(at), "never")):
+    most = if says(g.at(at), "once") then 1 else 0
+    least = most
+    at += 1
+  else if at + 1 < g.len() and says(g.at(at + 1), "times"):
+    most = number(g.at(at))
+    least = most
+    at += 2
+  let text = source(Ast.group(nodes(g, 0, at)))
+  var gives = quote:
+    ()
+  if at < g.len():
+    if not says(g.at(at), "->") or at + 1 == g.len():
+      Ast.error(g.at(at), HINT)
+    gives = Ast.group(nodes(g, at + 1, g.len()))
+  Line(name: g.at(0), args: g.at(1), least: least, most: most, gives: gives, text: text)
+fn nodes(g: Ast, from: Int, to: Int) -> [Ast]:
+  var out = []
+  for i in from..to:
+    out.push!(g.at(i))
+  out
+fn number(x: Ast) -> Int:
+  let n = if x.kind() == "number" then x.text().parse_int() else None
+  match n:
+    n: Int -> n
+    _ -> Ast.error(x, "expected a number, as in `3 times`")
+
+# One function of the handler
+fn handler(f: Fun, state: Ast, refuse: Ast) -> Ast:
+  let start = f.name.text() + "("
+  var call = quote:
+    $start
+  for i in 0..f.params.len():
+    let gap = if i == 0 then "" else ", "
+    let param = f.params[i]
+    call = quote:
+      $call + $gap + shown($param)
+  let name = f.name
+  let params = f.params
+  let answers = f.answers
+  quote:
+    fn $name($..params):
+      let call = $call + ")"
+      $state.hear(call)
+      $..answers
+      $refuse
+
+# ---- code as text
+
+fn is_atom(x: Ast) -> Bool:
+  not ["group", "parens", "brackets", "braces", "angles", "block"].contains(x.kind())
+fn is_name(x: Ast) -> Bool:
+  x.kind() == "ident"
+fn says(x: Ast, s: Str) -> Bool:
+  is_atom(x) and x.text() == s
+# Code on one line, about as somebody would write it
+fn source(x: Ast) -> Str:
+  let kind = x.kind()
+  if is_atom(x):
+    return if kind == "string" then shown(x.text()) else if kind == "char" then "'{x.text()}'" else x.text()
+  var out = ""
+  for i in 0..x.len():
+    if i > 0:
+      out += if kind != "group" then ", " else if joined(x.at(i - 1), x.at(i)) then "" else " "
+    out += source(x.at(i))
+  match kind:
+    "parens" -> "({out})"
+    "brackets" -> "[{out}]"
+    "braces" -> "{{{out}}}"
+    "angles" -> "<{out}>"
+    _ -> out
+fn joined(a: Ast, b: Ast) -> Bool:
+  let tight = [".", "..", "?"]
+  tight.any(s => says(a, s) or says(b, s)) or ["parens", "brackets", "angles"].contains(b.kind()) and not (is_atom(a) and a.kind() == "operator")

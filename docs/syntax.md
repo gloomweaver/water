@@ -697,7 +697,7 @@ test "expires old sessions":
   assert(n == 2)
 ```
 
-A handler for a capability of the system (`Fs`, `Net` and so on) can leave functions out. Calling one of them stops the program. Every other handler needs all functions of its capability.
+A handler for a capability of the system (`Fs`, `Net` and so on) can leave functions out. Calling one of them stops the program. In a test, a handler for any capability can. Every other handler needs all functions of its capability.
 
 A function of a handler can leave out its types. They are then those of the capability:
 

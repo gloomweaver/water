@@ -160,7 +160,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.random` | a fast generator that can repeat its numbers, and `shuffle`. Not for keys and passwords, which `std.crypto` is for |
 | `std.sched` | `scope(s, workers)` runs tasks in an order that your own code decides, see [below](#schedulers-stdsched) |
 | `std.mem` | `Pool<T>`, for values that refer to each other by keys |
-| `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv`, `FakeStdio` and `FakeLog`, for tests |
+| `std.test` | `MemFs`, `FakeNet`, `FakeClock`, `FakeRand`, `FakeEnv`, `FakeStdio` and `FakeLog`, `mock` and `orders`, for [tests](tests.md#stand-ins-of-the-library) |
 
 ```water
 import std.json
@@ -297,7 +297,7 @@ test "a payment is in the log":
 ```
 
 * **Levels:** `debug`, `info`, `warn` and `error` are macros, and the log comes first. If the log does not want the level, neither the message nor the
-  values are computed. They hide functions of your own with the same names.
+  values are computed. A function of your own with the same name hides the macro in that file.
 * **Values** are a `Str`, `Int`, `F64`, `Bool` or `None`. Anything else is a compile error. Write `err: "{e}"` for an error, so that no struct gets into
   the log with more than you meant to write. `time`, `level` and `msg` are taken.
 * **`context(log, name: value)`** is a log that adds these values to each entry, also in the functions that get it. If an entry has a value with the same
@@ -756,7 +756,8 @@ FAIL  the last one is sold once  (after 5 inputs, shrunk to:)
 ```
 
 * **One worker, and one task that starts the others**, as `two_buyers` does here. What is started from outside comes in while the worker already runs, so its order can differ.
-* **What waits for the time or the network** is ready when those say so, in whatever order that is. The fakes of `std.test` do not wait.
+* **What waits for the time or the network** is ready when those say so, in whatever order that is. The other fakes of `std.test` do not wait. A `FakeClock` waits in such tasks until no other can go on, see [tests.md](tests.md#time).
+* **`orders 100:` from `std.test` does all of this**, and shows what ran when an order fails: see [tests.md](tests.md#tasks).
 * **It tries orders, not all of them.** A mistake that needs a rare order can stay hidden.
 
 ## Proofs: `std.proof`

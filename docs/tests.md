@@ -31,7 +31,7 @@ FAIL  rounds down
 If a test fails, the command ends with the code 1. A program that is built has no tests in it.
 
 * `assert` takes any `Bool`. For a single comparison, such as `==` or `<`, the message shows both sides.
-* `?` works in a test: an error makes the test fail, and the message shows the error. So `assert load(fs)? == "dark mode"` needs no `match`.
+* `?` works in a test: an error makes the test fail, and the message shows the error. So `assert load(fs)? == "dark mode"` needs no `match`. This also holds for a task that the test starts itself.
 * Everything else that stops a program makes a test fail too, such as an index out of range. The other tests go on.
 * `assert catch average([]) is Crash` says that something has to crash.
 * Nothing stops a test that never ends.
@@ -212,7 +212,7 @@ ok    waits two seconds
 3 passed, 0 failed
 ```
 
-The last test takes no time, because the clock only moves when somebody sleeps or calls `advance`.
+The last test takes no time, because the clock only moves when somebody sleeps or calls `advance`. How tasks share it is [below](#time).
 
 | Stand-in | Made with | For the test |
 | --- | --- | --- |
@@ -225,6 +225,62 @@ The last test takes no time, because the clock only moves when somebody sleeps o
 | `FakeRand` | `new(seed)` | gives the same numbers for the same seed |
 
 They have to stand in the call, as in `greet("name.txt", io, fs)`, because a variable made with `let` is not passed on by itself.
+
+### Mocks
+
+`mock` makes a stand-in for any capability, from the calls that a test expects:
+
+```water
+import std.test
+
+error Busy:
+  msg: Str
+cap Mail:
+  fn send(to: Str, text: Str) -> () | Busy
+
+fn remind(names: [Str], mail: cap Mail) -> () | Busy:
+  for name in names:
+    if mail.send(name, "The pond is open.") is Busy:
+      mail.send(name, "The pond is open.")?
+
+test "asks again when the mail is busy":
+  mock mail = Mail:
+    send("Ada", _) once -> Busy(msg: "later")
+    send("Ada", _) once
+    send("Bo", _) once
+  remind(["Ada", "Bo"])?
+
+test "forgets Bo":
+  mock mail = Mail:
+    send("Ada", _) once
+    send("Bo", _) once
+  remind(["Ada"])?
+
+test "writes to somebody else":
+  mock mail = Mail:
+    send("Ada", _) once
+  remind(["Ada", "Cy"])?
+```
+
+```
+ok    asks again when the mail is busy
+FAIL  forgets Bo
+      try.water:21:3: mail: `send("Bo", _) once` never came
+FAIL  writes to somebody else
+      try.water:27:3: `mail` did not expect send("Cy", "The pond is open.")
+1 passed, 2 failed
+```
+
+Each line is a call, how often it comes, and after `->` what it gives. Without `->` it gives nothing.
+
+* **Arguments** are compared with `==`, and `_` stands for any value. They and the results have the types of the capability, so a wrong one is a compile error.
+* **`once` and `3 times`:** the line answers that often. After that, the next line that fits does. At the end of its block, the mock makes the test fail if a line was used less often.
+* **`never`:** such a call makes the test fail at once, also if a line below would fit.
+* **Without a number**, a line answers any number of calls, also none.
+* **A call that no line fits** makes the test fail, and so does a function that no line names.
+* **`calls(mail)`** gives all calls so far as text, such as `["send(\"Ada\", \"Hello\")"]`. **`next_call(mail)`** gives the next one, and waits for it if a [task](#tasks) still has to make it.
+* What a mock is for can also be a capability of the system, of a library or a generic one: `mock store = Store<Int>:`. A function with an `inout` parameter needs a stand-in [of your own](#your-own).
+* Like everything that `with` binds, a mock is passed on by itself, and lasts until the end of the block.
 
 ### Your own
 
@@ -254,8 +310,84 @@ ok    one mail for each
 
 * The functions can also leave out their types: `fn send(to, text):`. They are then those of the capability.
 * What is bound by `with` is passed on by itself, so `remind` needs no second argument here.
-* A stand-in for a capability of the system can leave functions out: `with fs = Fs:` with only `fn read`. If the code calls another one, the test fails and says which.
-  For your own capabilities, all functions have to be there.
+* A stand-in in a test can leave functions out: `with fs = Fs:` with only `fn read`. If the code calls another one, the test fails and says which. Outside of tests, only
+  stand-ins for capabilities of the system can do that.
+
+## Tasks
+
+The order of tasks is different each time, so a mistake can hide for long. `orders 100:` runs its block in 100 orders:
+
+```water
+import std.test
+
+# The mistake: it looks and takes in two steps.
+fn buy(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  if sync.lock(stock, n => n) > 0:
+    sync.lock(stock, fn(n: inout Int):
+      n -= 1
+    )
+    sync.lock(sold, fn(n: inout Int):
+      n += 1
+    )
+
+fn two_buyers(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  with scope = Scope.default()
+  for _ in 0..2:
+    scope.spawn buy(stock, sold)
+
+test "the last one is sold once" (sync: cap Sync):
+  orders 100:
+    let stock = Mutex.new(1)
+    let sold = Mutex.new(0)
+    two_buyers(stock, sold)
+    assert sync.lock(sold, n => n) == 1
+```
+
+```
+FAIL  the last one is sold once  (after 1 input, shrunk to:)
+      try.water:23:5: assertion failed: 2 == 1
+      in order 0 of `orders 100`. `orders 0..1` runs only this one
+        task 1: try.water:16:5
+        task 2: try.water:16:5
+        ran: test 1 2 1 2 1 test
+0 passed, 1 failed
+```
+
+The report shows where each task was started, and which of them ran one after the other. Here task 2 looked at the stock before task 1 had taken the last one.
+
+* **One task runs at a time.** After each wait and before each use of a lock, any task that is ready goes on. The tested code needs no change: `Scope.default()` inside the block
+  belongs to the same order.
+* **The orders are the same in each run.** `orders 7..8:` runs only order 7, for a closer look.
+* **It tries orders, not all of them.** A mistake that needs a rare order can stay hidden.
+* **If all tasks wait and nothing can wake them**, the test fails and says so. Without `orders`, it would never end.
+* **`assume` of `std.proof` goes before `orders`**, because it counts only in the test itself.
+* **The block runs from the start for each order**, so make the values in it. It can read variables from outside, but not change them.
+
+### Time
+
+In `orders`, the tasks share the time of a `FakeClock`: `sleep` waits, and when no task can go on, the clock moves to the end of the shortest sleep. So the time says what ran side by side:
+
+```water
+import std.test
+
+fn load_all(urls: [Str], clock: cap Clock):
+  with scope = Scope.default(at_once: 2)
+  for _ in urls:
+    scope.spawn clock.sleep(1.s)
+
+test "at most two at once":
+  orders 100:
+    let clock = test.FakeClock.new(0)
+    load_all(["a", "b", "c", "d", "e", "f"], clock)
+    assert clock.now() == 3.s
+```
+
+```
+ok    at most two at once
+1 passed, 0 failed
+```
+
+Outside of `orders`, `sleep` moves the clock at once, and two tasks that sleep a second each take two.
 
 ## Live tests
 

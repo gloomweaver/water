@@ -34,6 +34,14 @@ fixes things.
 * `assume` of `std.proof` works in tests: inputs that do not fit are left out, and others are tried. Before, it did nothing there. See
   [docs/tests.md](docs/tests.md#which-values).
 * A macro with a `Typed` parameter can take any number of arguments before it, as in `macro proof(..about, f: Typed)`, and `Ast.resolve` finds functions in structs.
+* `mock mail = Mail:` in a test makes a stand-in for any capability from lines such as `send("Ada", _) once -> true`. A call that is missing or that no line fits makes the test
+  fail. `calls(mail)` lists the calls, and `next_call(mail)` waits for one. See [docs/tests.md](docs/tests.md#mocks).
+* `orders 100:` runs a block of a test in 100 orders of its tasks. A failure names the order and shows which task ran when, and a test whose tasks all wait for each other fails.
+  See [docs/tests.md](docs/tests.md#tasks).
+* In tasks with a scheduler of their own, as in `orders`, `FakeClock.sleep` waits for the other tasks, so that tasks can sleep at the same time.
+* In a test, a handler can leave out functions of any capability, and not only of the system's.
+* `?` works in a task that a test starts directly. An error makes the test fail.
+* A function of your own hides a macro with the same name from a module that the file imports. It was the other way round.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
   or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).

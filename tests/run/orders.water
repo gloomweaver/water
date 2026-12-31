@@ -1,0 +1,308 @@
+# `orders`, `mock` and the clock that tasks share. Some of these tests fail on purpose, to show the report.
+import std.log
+import std.proof
+import std.sched
+import std.test
+
+fn buy(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  if sync.lock(stock, n => n) > 0:
+    sync.lock(stock, fn(n: inout Int):
+      n -= 1
+    )
+    sync.lock(sold, fn(n: inout Int):
+      n += 1
+    )
+fn two_buyers(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
+  with scope = Scope.default()
+  for _ in 0..2:
+    scope.spawn(() => buy(stock, sold))
+
+test "sold once" (sync: cap Sync):
+  orders 100:
+    let stock = Mutex.new(1)
+    let sold = Mutex.new(0)
+    two_buyers(stock, sold)
+    assert sync.lock(sold, n => n) == 1
+
+test "only order 3" (sync: cap Sync):
+  let tried = Mutex.new<[Str]>([])
+  orders 3..4:
+    sync.lock(tried, x => x.push!("again"))
+  assert sync.lock(tried, x => x) == ["again"]
+
+test "all tasks wait":
+  orders 100:
+    let a = Chan.new<Int>(1)
+    let b = Chan.new<Int>(1)
+    with scope = Scope.default()
+    scope.spawn(fn():
+      let _ = a.recv()
+    )
+    let _ = b.recv()
+
+test "an error is a failure":
+  orders 5:
+    let x: Int | FsError = FsError.NotFound(msg: "gone", path: "x")
+    assert x? == 1
+
+test "orders in orders":
+  orders 5:
+    let all = AtomicInt.new(0)
+    orders 5:
+      let _ = all.add(1)
+    assert all.load() == 5
+
+test "threads can take their time":
+  orders 5:
+    let c = Chan.new<Int>(1)
+    if true:
+      with scope = Scope.threads()
+      scope.spawn(fn():
+        var n = 0
+        for i in 0..3_000_000:
+          n = (n +% i) ^ 5
+        let _ = c.send(n & 0)
+      )
+    assert c.recv() ?? 1 == 0
+
+fn load_all(urls: [Str], clock: cap Clock):
+  let places = Chan.new<Int>(2)
+  with scope = Scope.default()
+  for _ in urls:
+    scope.spawn(fn():
+      let _ = places.send(1)
+      clock.sleep(1.s)
+      let _ = places.recv()
+    )
+
+test "two at once":
+  orders 100:
+    let clock = test.FakeClock.new(0)
+    load_all(["a", "b", "c", "d", "e"], clock)
+    assert clock.now() == 3.s
+
+test "who sleeps shorter is first":
+  orders 50:
+    let clock = test.FakeClock.new(5)
+    let out = Chan.new<Int>(9)
+    if true:
+      with scope = Scope.default()
+      for n in [3, 1, 2, 0, 2]:
+        scope.spawn(fn():
+          clock.sleep(n)
+          let _ = out.send(n * 100 + clock.now())
+        )
+    for want in [5, 106, 207, 207, 308]:
+      assert out.recv() ?? 0 == want
+    clock.advance(10)
+    assert clock.now() == 18
+
+test "several workers":
+  let clock = test.FakeClock.new(0)
+  if true:
+    with scope = sched.scope(sched.Random.new(1), 3)
+    scope.spawn(fn():
+      with inner = Scope.default()
+      for _ in 0..20:
+        inner.spawn(() => clock.sleep(1.s))
+    )
+  assert clock.now() == 1.s
+
+test "without tasks nobody waits":
+  let clock = test.FakeClock.new(0)
+  clock.sleep(2.s)
+  clock.sleep(-1)
+  assert clock.now() == 2.s
+
+error Busy:
+  msg: Str
+cap Mail:
+  fn send(to: Str, text: Str) -> Int | Busy
+  fn close()
+cap Store<T>:
+  fn get(key: Str) -> T?
+  fn put(key: Str, value: T)
+
+fn remind(names: [Str], mail: cap Mail) -> Int | Busy:
+  var n = 0
+  for name in names:
+    match mail.send(name, "open"):
+      k: Int:
+        n += k
+      Busy:
+        n += mail.send(name, "again")?
+  n
+
+test "asks again":
+  mock mail = Mail:
+    send("Ada", _) once -> Busy(msg: "later")
+    send("Ada", _) once -> 7
+    send(_, _)          -> 1
+  assert remind(["Ada", "Bo", "Bo"])? == 9
+  assert calls(mail) == ["send(\"Ada\", \"open\")", "send(\"Ada\", \"again\")", "send(\"Bo\", \"open\")", "send(\"Bo\", \"open\")"]
+  assert next_call(mail) == "send(\"Ada\", \"open\")"
+  assert next_call(mail) == "send(\"Ada\", \"again\")"
+
+test "a call that is missing":
+  mock mail = Mail:
+    send("Ada", _) 3 times -> 1
+  let _ = remind(["Ada"])
+test "a call that never comes":
+  mock mail = Mail:
+    send("Ada", _) once -> 1
+    close()
+test "a call too many":
+  mock mail = Mail:
+    send("Ada", _) once -> 1
+  let _ = remind(["Ada", "Ada"])
+test "never":
+  mock mail = Mail:
+    close() never
+    close()
+  mail.close()
+test "a function that no line has":
+  mock mail = Mail:
+    send(_, _) -> 1
+  mail.close()
+test "the first problem counts":
+  mock mail = Mail:
+    send("Ada", "a" + "b") once -> 1
+  assert 1 == 2
+test "a handler with a gap":
+  with mail = Mail:
+    fn close():
+      ()
+  mail.close()
+  let _ = mail.send("Ada", "")
+
+# The mock misses its call when the input is left out.
+test "assume after a mock" (n: Int):
+  mock mail = Mail:
+    send(_, _) once -> 1
+  assume(n > 3)
+  assert remind(["Ada"])? == 1
+
+test "generic, of the system and of another module":
+  mock store = Store<Int>:
+    get("price") -> 5
+    put("seen", 5) once
+  mock fs = Fs:
+    read("a.txt") once -> "x"
+    read(_)            -> FsError.NotFound(msg: "no", path: "")
+  mock out = log.Log:
+    wants(_) -> true
+    write(_) 2 times
+  store.put("seen", store.get("price") ?? 0)
+  assert fs.read("a.txt")? == "x"
+  assert fs.read("a.txt") is FsError.NotFound
+  info(out, "a", n: 1)
+  info(out, "b")
+
+fn later(name: Str, mail: cap Mail, clock: cap Clock):
+  clock.sleep(60.s)
+  let _ = mail.send(name, "open")
+
+test "waits for a call":
+  orders 50:
+    let clock = test.FakeClock.new(0)
+    mock mail = Mail:
+      send(_, _) 2 times -> 1
+    with scope = Scope.default()
+    for name in ["Ada", "Bo"]:
+      scope.spawn(() => later(name, clock: clock))
+    assert next_call(mail).starts_with("send(")
+    assert clock.now() == 60.s
+    assert next_call(mail).starts_with("send(")
+test "two wait for calls":
+  orders 50:
+    mock mail = Mail:
+      send(_, _) 2 times -> 1
+    with scope = Scope.default()
+    for _ in 0..2:
+      scope.spawn(fn():
+        assert next_call(mail).len() > 5
+      )
+    let _ = remind(["Ada", "Bo"])
+test "waits in vain":
+  orders 5:
+    mock mail = Mail:
+      close()
+    assert next_call(mail) == ""
+
+# ---- results of tasks, and tasks that wait for a place
+
+fn part(n: Int, log: Chan<Int>) -> Int:
+  let _ = log.send(n)
+  assert n != 3
+  n
+test "a late task fails":
+  orders 20:
+    let log = Chan.new<Int>(3)
+    with scope = Scope.default(at_once: 1)
+    scope.spawn:
+      let _ = part(1, log)
+    scope.spawn:
+      let _ = part(2, log)
+    scope.spawn:
+      let _ = part(3, log)
+test "a late task fails, and somebody wants its result":
+  orders 20:
+    let log = Chan.new<Int>(3)
+    with scope = Scope.default(at_once: 1)
+    let a = scope.spawn part(1, log)
+    let b = scope.spawn part(2, log)
+    let c = scope.spawn part(3, log)
+    assert a.join() + b.join() + c.join() == 6
+# The first task has the only place, and waits for what the second one would send.
+test "no place for the one that could help":
+  orders 5:
+    let log = Chan.new<Int>(1)
+    with scope = Scope.default(at_once: 1)
+    let a = scope.spawn log.recv()
+    let b = scope.spawn log.send(1)
+    assert a.join() is Int
+    let _ = b.join()
+test "two at once take three rounds for six":
+  orders 50:
+    let clock = test.FakeClock.new(0)
+    with scope = Scope.default(at_once: 2)
+    var all = []
+    for _ in 0..6:
+      all.push!(scope.spawn clock.sleep(1.s))
+    for t in all:
+      t.join()
+    assert clock.now() == 3.s
+# Each task gives its place away while it waits for a result, and then waits for one.
+fn tree(n: Int, scope: cap Scope, clock: cap Clock) -> Int:
+  clock.sleep(1.s)
+  return 1 if n == 0
+  let a = scope.spawn tree(n - 1)
+  let b = scope.spawn tree(n - 1)
+  a.join() + b.join()
+test "waits for a place again":
+  orders 50:
+    with clock: Clock = test.FakeClock.new(0)
+    with scope = Scope.default(at_once: 2)
+    assert tree(3) == 8
+# The scheduler does not see threads, but they can still wake its tasks.
+fn slow(n: Int) -> Int:
+  var x = n
+  for i in 0..20_000_000:
+    x = (x *% 31 +% i) & 1023
+  if x > 1023 then x else n
+test "threads can still answer":
+  orders 2:
+    with scope = Scope.threads()
+    let a = scope.spawn slow(3)
+    assert a.join() == 3
+    let log = Chan.new<Int>(1)
+    scope.spawn:
+      let _ = log.send(slow(4))
+    assert log.recv() is Int
+test "a thread ends without an answer":
+  orders 2:
+    let log = Chan.new<Int>(1)
+    with scope = Scope.threads()
+    scope.spawn:
+      let _ = slow(5)
+    assert log.recv() is Int
