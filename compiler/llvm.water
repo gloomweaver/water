@@ -41,6 +41,9 @@ struct Llvm:
   debug: dwarf.Info = dwarf.Info()
   # In a program for a profile, tools that show only symbols get names from the source, such as `Map<Str, Int>.set#12`.
   names: Map<Str, Str> = Map()
+  # What the calls of a function to itself call, in `copies`: its name and the name of a copy
+  own: Str = ""
+  other: Str = ""
 
   fn global(self, n: Str) -> Str:
     if self.names.has(n) then self.names[n] else global(n)
@@ -202,7 +205,8 @@ struct Llvm:
 
   # ---- functions
 
-  fn function(self: inout Self, fun: Fun):
+  # `copy` is the number of a copy that is inlined, or 0.
+  fn function(self: inout Self, fun: Fun, copy: Int):
     let s = self.sigs[fun.name]
     var params = ""
     var first = ""
@@ -220,8 +224,8 @@ struct Llvm:
     self.debug.enter!(fun)
     let shown = self.debug.label()
     # C code calls what is exported. It has no debug info, so the places of what goes into it would be lost.
-    let inline = if self.debug.fast and fun.export then " noinline" else if (shown == "" or self.debug.fast) and is_step(fun) then " alwaysinline" else ""
-    self.out += "define {linkage}{gives} {self.global(fun.name)}({params}) #0{inline}{shown} {{\n"
+    let inline = if self.debug.fast and fun.export then " noinline" else if copy > 0 or (shown == "" or self.debug.fast) and is_step(fun) then " alwaysinline" else ""
+    self.out += "define {linkage}{gives} {self.global(copy_name(fun.name, copy))}({params}) #0{inline}{shown} {{\n"
     self.temps = 0
     first = self.debug.places!(fun) + first
     for b in fun.blocks:
@@ -439,7 +443,8 @@ struct Llvm:
       let x = self.typed!(i.args[k], c)
       args += (if k > 1 then ", " else "") + x
     let gives = self.passes(s, s.classes.len())
-    let to = self.val!(f, "p")
+    let callee = if f == self.own then self.other + "" else f
+    let to = self.val!(callee, "p")
     let code = "call {name(gives)} {to}({args})"
     if i.to == "":
       self.line!(code)
@@ -650,7 +655,12 @@ fn translate(code: Str, fast: Bool) -> Str | IoError:
     known.set!(d, true)
   for k in 0..m.funs.len():
     g.enter!(m.funs[k], firsts[k])
-    g.function!(m.funs[k])
+    # A function that calls itself has some copies of itself inside, so there are fewer calls.
+    let n = if m.debug.is_empty() then copies(m.funs[k]) else 0
+    for c in 0..n + 1:
+      g.own = m.funs[k].name
+      g.other = copy_name(g.own, if c < n then c + 1 else 0)
+      g.function!(m.funs[k], c)
   for n in g.sigs.keys():
     let s = g.sigs[n]
     if not s.here and not known.has(n):
@@ -659,6 +669,40 @@ fn translate(code: Str, fast: Bool) -> Str | IoError:
         params += (if k > 0 then ", " else "") + name(g.passes(s, k))
       g.out += "declare {name(g.passes(s, s.classes.len()))} {g.global(n)}({params}) #0\n"
   g.out + ENDING + (if m.debug.is_empty() then "attributes #0 = {{ nounwind }}\n" else g.debug.ending())
+
+fn copy_name(name: Str, copy: Int) -> Str:
+  if copy == 0 then name else "{name}.in{copy}"
+# How many levels of calls to itself go into a function. Such a call is as expensive as all that a small function does, and LLVM puts no
+# function into itself. With a loop around the calls, it mostly made programs slower. LLVM makes a loop itself if they come last.
+const LEVELS = 3
+const MOST = 500  # instructions, with all copies
+fn copies(fun: Fun) -> Int:
+  var seen: [Str] = []
+  var size = 0
+  var calls = 0
+  var last = 0
+  for b in fun.blocks:
+    seen.push!(b.label)
+    size += b.ins.len()
+    return 0 if size > MOST / 2
+    for k in 0..b.ins.len():
+      let i = b.ins[k]
+      if i.op == "call" and i.args[0] == fun.name:
+        calls += 1
+        last += Int(k + 1 < b.ins.len() and b.ins[k + 1].op == "ret")
+      if i.op.starts_with("j"):
+        for a in i.args:
+          return 0 if seen.contains(a)
+  return 0 if fun.export or calls == last
+  var n = 0
+  var all = size
+  var more = size
+  while n < LEVELS:
+    more *= calls
+    all += more
+    return n if all > MOST
+    n += 1
+  n
 
 # Whether a function is one step of a loop over vectors: it has some, no loop, and calls nothing but the runtime. Its checks make it
 # look long, but most of them go away where the length of a slice is known.
