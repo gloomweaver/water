@@ -222,7 +222,7 @@ bundles and auto-threading, tasks with
   does its job, and a thread keeps one block of the last arena for the next one.
 - `AtomicInt` is a number that tasks share. There are no other atomic types. For all other values there are `Mutex` and `RwLock`.
 - `water fmt` also rewrites `&x.f()`, the old form of `x.f!()`. It rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
-  blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.
+  blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones. A project can [choose a few things](#how-water-fmt-formats).
 - `std.json`: `json.parse(text)` gives a tree, and `write()` and `pretty()` turn it back into text. `json.Reader` walks through
   a text without building or copying anything, but the text must be in memory as a whole. `json.Stream` reads from a file or connection
   and holds only the current token.
@@ -413,6 +413,29 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 makes one program of all definitions and the new input, and `runtime/run.c` runs it in a copy of the process, which goes on if the input ends well.
 `backend/jit` makes machine code in memory for `eval`, `compiler/worker.water` and `runtime/worker.c` are the process that runs it and
 `runtime/eval.c` its other end, `runtime/box.c` runs C code for `Ffi.Sandbox`, `runtime/rt.c` the C runtime, `runtime/profile.c` what takes notes for `--profile`, and `std/prelude.water` has the built-in names written in Water.
+
+## How `water fmt` formats
+
+Without settings, a block is indented by 2 spaces, and at most one blank line stays between two others. `fmt:` in [`project.water`](permissions.md#projectwater) changes that for a project:
+
+```water
+fmt:
+  indent: 4
+  blank_lines: 2
+  align: ["->", "#"]
+```
+
+| Setting | Does | Without it |
+| --- | --- | --- |
+| `indent` | how many spaces a block is indented by, from 2 to 8. A line that continues another one gets twice as many | 2 |
+| `blank_lines` | how many blank lines in a row stay, from 1 to 3. It never adds any | 1 |
+| `align` | what stands below each other in neighbouring lines: `"->"` for the arms of a `match`, `"#"` for comments behind code | nothing |
+
+* The nearest `project.water` around a file counts, so a library in `libs/` keeps its own look. For standard input (`water fmt -`), it is the one around the current folder. Editors format
+  in the same way, and VS Code also indents new lines like that.
+* A line that is over 20 characters longer or shorter than its neighbours begins a new column, so that it does not move all others.
+* `@fmt` before a macro [decides about the blocks of its calls](syntax.md#attributes), whatever the project wants.
+* After an error in `fmt:`, no file is changed. Errors elsewhere in `project.water` do not matter here.
 
 ## Tests
 

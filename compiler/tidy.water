@@ -20,9 +20,9 @@ struct Spot:
   rule: fmt.Rule
 
 # Formats a file. Without `starts`, no function runs, and its blocks stay as they are.
-fn format(file: Str, old: Str, open: Map<Str, Str>, limit: Int, starts: Bool, sys: cap driver.System) -> Done | reader.Error:
+fn format(file: Str, old: Str, open: Map<Str, Str>, limit: Int, starts: Bool, prefs: fmt.Prefs, sys: cap driver.System) -> Done | reader.Error:
   let style = driver.known_rules(file, old, open)
-  var out = Done(text: fmt.format(old, style.rules)?)
+  var out = Done(text: fmt.format(old, style.rules, prefs)?)
   var all = style.rules
   fmt.rules(driver.groups(old), -1, &all)
   return out if not starts or not all.values().any(r => r.with_ != "")
@@ -46,7 +46,7 @@ fn format(file: Str, old: Str, open: Map<Str, Str>, limit: Int, starts: Bool, sy
           notes.push!("{file}:{s.pos.line}: warning: this block stays as it is, because `{name}` cannot run: {e.msg}")
           continue
     var t = ready.remove!(key).expect("a function")
-    match tidied(out.text, s, style.rules, &t):
+    match tidied(out.text, s, style.rules, prefs, &t):
       new: Str:
         out.text = new
         ready.set!(key, t)
@@ -68,7 +68,7 @@ error Wrong:
   over: Bool = false  # whether it makes no sense to ask again
 
 # The whole text with a new block, or what is wrong with it
-fn tidied(text: Str, s: Spot, rules: fmt.Rules, t: inout driver.Tidier, sys: cap driver.System) -> Str | Wrong:
+fn tidied(text: Str, s: Spot, rules: fmt.Rules, prefs: fmt.Prefs, t: inout driver.Tidier, sys: cap driver.System) -> Str | Wrong:
   let lines = text.split("\n")
   var body = lines[s.pos.line..s.end]
   let whole_ = lines[s.end - 1]
@@ -92,7 +92,7 @@ fn tidied(text: Str, s: Spot, rules: fmt.Rules, t: inout driver.Tidier, sys: cap
     return Wrong(why: "gives a text that cannot be read: " + e.msg)
   if shape(a.top, s.pos) != shape(b.top, s.pos) or fmt.comments(a) != fmt.comments(b):
     return Wrong(why: if s.raw then "changes a hole, or where the block ends" else "changes more than the places of things")
-  let again = fmt.format(whole, rules) else:
+  let again = fmt.format(whole, rules, prefs) else:
     return Wrong(why: "gives a text that `water fmt` cannot format")
   return Wrong(why: "formats a hole in another way than `water fmt`") if again != whole
   return Wrong(why: "changes its own result when it runs again") if ask(&t, new)? != new

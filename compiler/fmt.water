@@ -2,6 +2,13 @@
 # author wants them.
 import reader
 
+# What a project prefers: `fmt:` in project.water
+struct Prefs:
+  indent: Int = 2
+  blank_lines: Int = 1  # how many in a row stay
+  arrows: Bool = false  # whether the `->` of a `match` stand below each other
+  comments: Bool = false  # the same for comments behind code
+
 type Pos = reader.Pos
 type Error = reader.Error
 
@@ -29,6 +36,7 @@ struct Frame:
   kind: Int
   indent: Int = 0
   thens: Int = 0  # how many wait for their `else`
+  arms: Bool = false  # of a group: whether it is a `match`, and of a block: whether its arrows are lined up because the project wants it
   col: Int = 0  # of a block in the source
   begun: Bool = false  # whether a group has a token already
   other: Bool = false  # of a group: whether it is an `else` in a hole, which stands below its `if`
@@ -108,18 +116,19 @@ fn blocks(n: reader.Node, all: Rules, into: inout Rules):
     blocks(k, all, &into)
 
 # `rules` are those of the macros from other modules.
-fn format(source: Str, others: Rules) -> Str | Error:
+fn format(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
   let src = new_calls(source)?
   let was = reader.read_events(src, 0)?
   var all = others
   rules(was.top.kids, -1, &all)
-  var o = Out()
+  var o = Out(prefs: prefs)
   if all.len() > 0:
     blocks(was.top, all, &o.rules)
     o.lines = src.split("\n")
   for e in was.log:
     o.event!(e.pos, e.event)
   o.flush!(false, 1, 0, false)
+  o.line_up_comments!()
   if o.text != "":
     o.text += "\n"
   # The formatter must never change what a program means.
@@ -210,6 +219,7 @@ fn end_of(x: reader.Seen, old: Int) -> Int:
     _ -> old
 
 struct Out:
+  prefs: Prefs
   text: Str = ""
   stack: [Frame] = []
   indent: Int = 0
@@ -229,6 +239,7 @@ struct Out:
   end: Int = 0
   width: Int = 0  # of the last line up to its last token, or 0 for all of it
   base: Int = 0  # how far the line is indented that a raw text would belong to. Lines of raw texts do not count, only those in their holes.
+  tails: [Int] = []  # where the code before each comment ends, if comments are lined up
   most: Int = -1  # if a raw text has just ended: how far the next line may be indented without becoming part of it
 
   fn around(self, k: Int) -> Frame:
@@ -242,7 +253,9 @@ struct Out:
       b: reader.BlockStart:
         let f = self.around(1)
         let rule = replace(&self.rule, Rule())
-        self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + 2 else 0, align: rule.align))
+        let arms = rule.align == "" and f.arms and self.prefs.arrows
+        let align = if arms then "->" else rule.align
+        self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + self.prefs.indent else 0, align: align, arms: arms))
         if rule.raw or rule.with_ != "":
           self.skips = 1
           self.colon = self.line
@@ -261,13 +274,15 @@ struct Out:
         self.line = pos.line
         self.text += "\n"
         if l.indent >= 0:
-          self.indent = self.around(1).text + 2 + l.indent
+          self.indent = self.around(1).text + self.prefs.indent + l.indent
           self.text += " ".repeat(self.indent)
           self.opener = false
         self.last = TIGHT
       c: reader.Comment:
         let c = trim_end(c.text)
         if pos.line == self.line:
+          if self.prefs.comments:
+            self.tails.push!(self.text.len())
           self.text += "  " + c
           return ()
         let blocks = self.stack.filter(f => f.kind == BLOCK)
@@ -331,24 +346,54 @@ struct Out:
     self.opener = false
 
   # Adds spaces, so that all marks of a run are in one column.
-  fn line_up(self: inout Self, marks: [Mark]):
-    var i = marks.len()
-    while i > 0:
-      let run = marks[i - 1].run
-      let same = marks.filter(m => m.run == run)
-      let col = same.map(m => m.col).fold(0, (a, b) => max(a, b))
-      for k in 1..same.len() + 1:
-        let m = same[same.len() - k]
-        self.text = self.text[0..m.at] + " ".repeat(col - m.col) + self.text[m.at..]
-      i -= same.len()
+  fn line_up(self: inout Self, marks: [Mark], spread: Int):
+    return if marks.is_empty()
+    # Comments behind the first mark move with the text.
+    var tail = self.tails.len()
+    while tail > 0 and self.tails[tail - 1] >= marks[0].at:
+      tail -= 1
+    var out = self.text[0..marks[0].at]
+    let cols = marks.map(m => m.col)
+    let to = columns(cols, marks.map(m => m.run), spread)
+    var added = 0
+    for i in 0..marks.len():
+      let m = marks[i]
+      let end = if i + 1 < marks.len() then marks[i + 1].at else self.text.len()
+      added += to[i] - m.col
+      out += " ".repeat(to[i] - m.col) + self.text[m.at..end]
+      while tail < self.tails.len() and (self.tails[tail] < end or i + 1 == marks.len()):
+        self.tails[tail] += added
+        tail += 1
+    self.text = out
+  # The same for comments behind code, in lines that follow each other and are indented equally
+  fn line_up_comments(self: inout Self):
+    let tails = replace(&self.tails, [])
+    let starts = tails.map(at => line_start(self.text, at))
+    let cols = tails.map(at => width(self.text[line_start(self.text, at)..at]))
+    var runs: [Int] = []
+    for i in 0..tails.len():
+      let run = runs.last() ?? 0
+      runs.push!(if i > 0 and self.follows(starts[i - 1], starts[i]) then run else run + 1)
+    let to = columns(cols, runs, SPREAD)
+    var out = ""
+    var done = 0
+    for i in 0..tails.len():
+      out += self.text[done..tails[i]] + " ".repeat(to[i] - cols[i])
+      done = tails[i]
+    self.text = out + self.text[done..]
+  # Whether the line at `b` is the next one after that at `a`, and begins in the same column
+  fn follows(self, a: Int, b: Int) -> Bool:
+    var i = 0
+    while self.text[a + i] == 32:
+      i += 1
+    return false if self.text[b..b + i].trim() != "" or self.text[b + i] == 32
+    self.text[a..b].find("\n") == b - a - 1
   # Remembers a token that a rule lines up. It has just been written.
   fn note(self: inout Self, t: Str):
     let n = self.stack.len()
     return if n < 2 or self.stack[n - 2].align != t or self.stack[n - 1].kind != GROUP
     let at = self.text.len() - t.len()
-    var start = at
-    while start > 0 and self.text[start - 1] != 10:
-      start -= 1
+    let start = line_start(self.text, at)
     # Spaces before the first token of a line would change its indentation.
     return if self.text[start..at].trim() == ""
     let col = width(self.text[start..at])
@@ -395,7 +440,7 @@ struct Out:
         self.ended = self.stack.pop!().expect("an open group").indent
       "end block":
         let f = self.stack.pop!().expect("an open block")
-        self.line_up!(f.marks)
+        self.line_up!(f.marks, if f.arms then SPREAD else 1 << 40)
       _ -> ()
 
   fn atom(self: inout Self, pos: Pos, a: reader.Atom):
@@ -412,6 +457,8 @@ struct Out:
     # The `else` of a `let` has no `then` before it, and is written `else(err):`.
     let n = self.stack.len() - 1
     var word = a.kind == reader.ID and not member and takes_operand(t)
+    if word and t == "match":
+      self.stack[n].arms = true
     if word and t == "then":
       self.stack[n].thens += 1
     if word and t == "else":
@@ -449,11 +496,11 @@ struct Out:
     let n = self.stack.len() - 1
     let f = self.stack[n]
     let around = self.around(2)
-    var indent = f.indent + 4
+    var indent = f.indent + 2 * self.prefs.indent
     if f.other and not f.begun:
       indent = f.indent
     else if not f.begun:
-      indent = around.indent + (if around.kind == BRACKET then 2 else 0)
+      indent = around.indent + (if around.kind == BRACKET then self.prefs.indent else 0)
     self.token!(pos, false, indent, space)
     if not f.begun:
       self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true, base: self.base)
@@ -472,10 +519,10 @@ struct Out:
     self.dot = false
     self.op = ""
   fn new_line(self: inout Self, line: Int, indent: Int, closer: Bool):
-    # At most one blank line, and none at the start or the end of a block or bracket
+    # No blank lines at the start or the end of a block or bracket
     if self.text != "":
-      let blank = line > self.line + 1 and not self.opener and not closer
-      self.text += if blank then "\n\n" else "\n"
+      let blank = if self.opener or closer then 0 else min(line - self.line - 1, self.prefs.blank_lines)
+      self.text += "\n".repeat(max(blank, 0) + 1)
     self.text += " ".repeat(indent)
     self.line = line
     self.opener = false
@@ -485,13 +532,36 @@ struct Out:
     return if self.comments.is_empty()
     let open = self.stack.filter(f => f.kind == BLOCK).len()
     for c in replace(&self.comments, []):
-      var to = if closer then indent + 2 else indent
+      var to = if closer then indent + self.prefs.indent else indent
       for b in c.blocks[min(open, c.blocks.len())..]:
         if b.col <= c.pos.col and b.col > col:
           to = b.indent
       self.new_line!(c.pos.line, if self.most < 0 then to else min(to, self.most), false)
       self.text += c.text
 
+# If a line is this much longer than another one, a new column begins, so that one long line does not move all others.
+const SPREAD = 20
+# The column for each thing that stands at `cols`: the last one of those in its run. Runs also end where `cols` differ by more than `spread`.
+fn columns(cols: [Int], runs: [Int], spread: Int) -> [Int]:
+  var out: [Int] = []
+  var i = 0
+  while i < cols.len():
+    var low = cols[i]
+    var high = cols[i]
+    var end = i + 1
+    while end < cols.len() and runs[end] == runs[i] and max(high, cols[end]) - min(low, cols[end]) <= spread:
+      low = min(low, cols[end])
+      high = max(high, cols[end])
+      end += 1
+    out.append!([high].repeat(end - i))
+    i = end
+  out
+# Where the line around `at` begins
+fn line_start(s: Str, at: Int) -> Int:
+  var i = at
+  while i > 0 and s[i - 1] != 10:
+    i -= 1
+  i
 # In characters: the first byte of each one counts.
 fn width(s: Str) -> Int:
   var n = 0

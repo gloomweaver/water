@@ -162,6 +162,9 @@ macros:
     caps: [Fs.limit(read: "schema/**")]
   embed:
     caps: [Fs.limit(read: "{assets}/**")]
+
+fmt:
+  indent: 4
 ```
 
 The file is optional, stands in the project's top folder, and **is data that never runs**. Anything but the above is an error. The compiler looks for it from the main file upwards.
@@ -172,6 +175,7 @@ The file is optional, stands in the project's top folder, and **is data that nev
 * **Ceiling of a library:** No function of it that the program uses may ask for more than `caps`, whatever the caller holds. A plain `cap Net` asks for all of `Net`. Without `caps` the library is pure. The error names the function, what it asks for and the line to add. Only the project's own file decides, also for a library that a library uses. `std`, and capabilities that programs declare themselves, need no entry.
 * **`c_libs`:** The C libraries of the project, see [c.md](c.md#libraries-of-a-project). Only the project's own file counts here too: what a library in `libs/` needs has to stand in it.
 * **`macros`:** A macro asks for a capability at the end of its parameters, `macro sql_check(query, fs: cap Fs):`, and gets it with the limits from here. A macro of a library is `stripe.schema:`. Only `Fs` with `read`, and `Proc` with `exec`, are possible, and no rule can lead out of the project's folder, where its paths start. `std.embed` has macros that put files into the program. `[choice]`
+* **`fmt`:** how `water fmt` and editors format the files of the project, see [details.md](details.md#how-water-fmt-formats).
 * **`env("NAME", default: "text")`** is read when building, and its value is plain text in a rule. `..` and absolute paths are errors.
 * `project.local.water`, which git should ignore, may replace `let` lines. `WATER_DENY="Proc, Fs.write"` takes away for one build. `water config` prints the result as JSON.
 * **Without a file name**, `water build`, `run`, `check`, `test` and `ir` take `main` from here, and the program gets the name of the project. `water test` runs the tests of all files, and `water test --bin worker` those in the files that `worker` uses.

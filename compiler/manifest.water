@@ -2,6 +2,7 @@
 # but is data: nothing in it runs.
 import std.path
 import ast
+import fmt
 import parser
 import prog
 import reader
@@ -58,6 +59,7 @@ struct Project:
   libs: [Entry] = []
   macros: [Entry] = []
   c_libs: [CLib] = []
+  prefs: fmt.Prefs? = None  # for `water fmt`
 
   fn lib(self, name: Str) -> Entry?:
     for x in self.libs:
@@ -129,10 +131,54 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env)
           return bad(x.name.pos, "the name of a C library has no dots and no `-`") if x.more.len() > 0
           return bad(x.name.pos, "`{x.name.text}` stands here twice") if out.c_libs.map(y => y.name).contains(x.name.text)
           out.c_libs.push!(c_lib(x.name, lines(x.value[0], false)?)?)
+      "fmt":
+        return bad(pos, "`fmt` stands here twice") if out.prefs.has_value()
+        out.prefs = style(section(g, false)?)?
       _:
-        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
+        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `fmt:`, `let` and `cap`, not `{ks[0].text}`")
   distinct(out)?
   out
+
+# Only `fmt:`, so that `water fmt` also works while something else in the file is wrong
+fn prefs(text: Str) -> fmt.Prefs | Error:
+  let top = reader.read(text, 0) else(e):
+    # Without the section, nothing here is about formatting.
+    return if text.lines().any(l => l.starts_with("fmt")) then e else fmt.Prefs()
+  var out: fmt.Prefs? = None
+  for g in top.kids:
+    continue if g.kids[0].text != "fmt"
+    return bad(g.kids[0].pos, "`fmt` stands here twice") if out.has_value()
+    out = style(section(g, false)?)?
+  out ?? fmt.Prefs()
+fn style(all: [Line]) -> fmt.Prefs | Error:
+  var out = fmt.Prefs()
+  var names: [Str] = []
+  for x in all:
+    let key = x.name.text
+    return bad(x.name.pos, "`{key}` stands here twice") if names.contains(key)
+    names.push!(key)
+    match key:
+      "indent":
+        out.indent = number(x, 2, 8)?
+      "blank_lines":
+        out.blank_lines = number(x, 1, 3)?
+      "align":
+        let wrong = bad(x.name.pos, "`align` needs a list with `\"->\"`, `\"#\"` or both, such as `[\"->\", \"#\"]`")
+        return wrong if x.value.len() != 1 or x.value[0].kind != reader.BRACKETS
+        for g in x.value[0].kids:
+          match g.kids[0].text:
+            "\"->\"" if g.kids.len() == 1:
+              out.arrows = true
+            "\"#\"" if g.kids.len() == 1:
+              out.comments = true
+            _:
+              return wrong
+      _:
+        return bad(x.name.pos, "`fmt` has `indent`, `blank_lines` and `align`, not `{key}`")
+  out
+fn number(x: Line, low: Int, high: Int) -> Int | Error:
+  let n = if x.value.len() == 1 and x.value[0].kind == reader.NUM then x.value[0].text.parse_int() ?? -1 else -1
+  if n >= low and n <= high then n else bad(x.name.pos, "`{x.name.text}` needs a whole number from {low} to {high}")
 
 # Two programs with one name would be written to the same file, and two with one `main` could have different `caps`.
 fn distinct(out: Project) -> () | Error:

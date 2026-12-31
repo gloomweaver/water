@@ -83,6 +83,23 @@ exports.run = async () => {
       await vscode.workspace.fs.delete(file)
       editor = await vscode.window.showTextDocument(doc)
     },
+    async 'new lines are indented as project.water says'() {
+      const settings = vscode.Uri.file(path.join(folder, 'project.water'))
+      const save = async text => {
+        await vscode.workspace.fs.writeFile(settings, Buffer.from('project:\n  name: "a"\n'))
+        const file = await vscode.workspace.openTextDocument(settings)
+        const e = await vscode.window.showTextDocument(file)
+        await e.edit(b => b.insert(new vscode.Position(2, 0), text))
+        await file.save()
+        await run('workbench.action.closeActiveEditor')
+        editor = await vscode.window.showTextDocument(doc)
+      }
+      await save('fmt:\n  indent: 4\n')
+      await until('4 spaces', () => editor.options.tabSize === 4)
+      await save('')
+      await until('2 spaces', () => editor.options.tabSize === 2)
+      await vscode.workspace.fs.delete(settings)
+    },
     async 'warnings, and a repair'() {
       const d = await code('W003')
       const actions = await run('vscode.executeCodeActionProvider', uri, d.range)

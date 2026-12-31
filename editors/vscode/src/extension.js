@@ -100,9 +100,17 @@ async function stop() {
 // The server takes new options while it runs.
 const tell = () => client?.sendNotification('workspace/didChangeConfiguration', { settings: { water: options() } })
 
+// Enter and Tab indent as far as `fmt:` in project.water says. Compilers that do not know the question keep the usual 2.
+async function indent(editor) {
+  if (!client || editor?.document.languageId !== 'water' || editor.document.uri.scheme !== 'file') return
+  const size = await client.sendRequest('water/indent', { textDocument: { uri: editor.document.uri.toString() } }).catch(() => null)
+  if (size) editor.options = { tabSize: size, indentSize: size, insertSpaces: true }
+}
+const indentAll = () => Promise.all(vscode.window.visibleTextEditors.map(indent))
+
 // One start or stop at a time
 let last = Promise.resolve()
-const restart = () => (last = last.then(stop).then(start))
+const restart = () => (last = last.then(stop).then(start).then(indentAll))
 
 exports.activate = async context => {
   output = vscode.window.createOutputChannel('Water', { log: true })
@@ -110,6 +118,10 @@ exports.activate = async context => {
     output,
     vscode.commands.registerCommand('water.restart', restart),
     vscode.workspace.onDidGrantWorkspaceTrust(restart),
+    vscode.window.onDidChangeVisibleTextEditors(indentAll),
+    vscode.workspace.onDidSaveTextDocument(doc => {
+      if (doc.fileName.endsWith('project.water')) indentAll()
+    }),
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('water.path')) restart()
       else if (e.affectsConfiguration('water')) tell()
