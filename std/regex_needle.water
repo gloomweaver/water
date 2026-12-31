@@ -246,6 +246,32 @@ fn bytes_of(s: Str) -> [Int]:
     out.push!(Int(s[i]))
   out
 
+# Like `fixed`, but it may fit more than that: other letters than English in either case, where both take two bytes, such as `ж` and `Ж`
+fn near(n: syntax.Node) -> [Int]:
+  match n.kind:
+    syntax.SET:
+      let f = fixed(n)
+      let s = n.set
+      return f if not f.is_empty() or n.bytes or s.len() > 2 or s.is_empty()
+      # Two letters, in two ranges or next to each other in one
+      let x = s[0].lo
+      let y = s[s.len() - 1].hi
+      return [] if x < 128 or y > 0x7ff or (if s.len() == 1 then y != x + 1 else s[0].hi != x or s[1].lo != y)
+      let a = bytes_of(syntax.utf8(x))
+      let b = bytes_of(syntax.utf8(y))
+      let first = b[0] - a[0]
+      return [a[0], a[1] + WIDE] if first == 0 and b[1] == a[1] + 1
+      if first <= 1 and a[1] ^ b[1] == 32 then [a[0] + first * WIDE, (a[1] | 32) + FOLD] else []
+    syntax.GROUP -> near(n.kids[0])
+    syntax.ALL:
+      var out: [Int] = []
+      for k in n.kids:
+        let f = near(k)
+        return [] if f.is_empty()
+        out.append!(f)
+      out
+    _ -> fixed(n)
+
 # How often a search for one of these stops for nothing: the lower, the better
 fn cost(all: [[Int]]) -> Int:
   var sum = 0
@@ -258,7 +284,7 @@ fn cost(all: [[Int]]) -> Int:
 fn required(n: syntax.Node) -> [[Int]]:
   match n.kind:
     syntax.TEXT | syntax.SET:
-      let f = fixed(n)
+      let f = near(n)
       if f.is_empty() then [] else [f]
     syntax.GROUP -> required(n.kids[0])
     syntax.REPEAT -> if n.least > 0 then required(n.kids[0]) else []
@@ -275,7 +301,7 @@ fn required(n: syntax.Node) -> [[Int]]:
       for i in 0..n.kids.len() + 1:
         # Of something that repeats, the first one belongs to what is before it, and the last one to what follows.
         let again = i < n.kids.len() and n.kids[i].kind == syntax.REPEAT and n.kids[i].least > 0
-        let f: [Int] = if again then fixed(n.kids[i].kids[0]) else if i < n.kids.len() then fixed(n.kids[i]) else []
+        let f: [Int] = if again then near(n.kids[i].kids[0]) else if i < n.kids.len() then near(n.kids[i]) else []
         run.append!(f)
         continue if not f.is_empty() and not again
         if run.len() > 0:
