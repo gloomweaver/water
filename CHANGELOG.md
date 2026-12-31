@@ -116,7 +116,7 @@ fixes things.
   `while more(Note(text: x)):`.
 * A variable was empty in the branches of an `if` or `match` whose condition, value or guard has an `if` of its own that stores the variable, as in
   `match (if n > 1 then Note(text: a) else none):` with `a` in an arm.
-* An index that changes a list could read freed memory, if a part of an expression came from the same list, as in `(if c then xs else ys)[grow(&xs)]`.
+* An index that changes a list could read freed memory, if a part of an expression came from the same list, as in `(if c then xs else ys)[grow(&xs)]`. So could a key, as in `m[ks[0]].xs[grow(&ks)]`.
 * A struct of numbers, or an `Array` of them, could change inside of a function that only borrows it, if a `with` handler changed the variable meanwhile.
   Values with texts or lists were right already.
 * Writing to a pipe that nobody reads any more, such as `/dev/stdout` or a named pipe, is an error that the program can handle. It ended the program.
