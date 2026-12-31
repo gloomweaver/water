@@ -117,6 +117,10 @@ fn is_simple(n: Node, params: [Str]) -> Bool:
       return false
   true
 
+# The names of functions that a call gets without a word for them: from its block, and from `f g(x)`. Errors say how to write it.
+const BLOCK = "block"
+const LATE = "late"
+
 fn is_reserved(s: Str) -> Bool:
   match s:
     "and" | "as" | "break" | "cap" | "catch" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
@@ -420,9 +424,13 @@ fn is_else(n: Node) -> Bool:
 fn declares(ns: [Node], word: Str) -> Bool:
   ns.len() > 1 and ns[0].text == word and ns[0].kind == reader.ID and ns[1].kind == reader.ID
 
-# `name(args):` is a function call if there is no macro with that name.
+# `name(args):`, `name:` and `a.name:` are function calls if there is no macro with that name.
 fn is_call_shaped(ns: [Node]) -> Bool:
-  ns.len() == 3 and ns[1].kind == reader.PARENS
+  let last = ns.len() - 1
+  var k = 1
+  while k + 1 < last and ns[k].is_op(".") and ns[k + 1].kind == reader.ID:
+    k += 2
+  k == last or k == 1 and last == 2 and ns[1].kind == reader.PARENS
 
 fn whole(g: Node) -> ast.MacroUse:
   ast.MacroUse(call: Node(kind: reader.GROUP, pos: g.pos, kids: g.kids))
@@ -635,6 +643,7 @@ struct Parser:
     let parens = kind_at(gs, at, 1, reader.PARENS)
     let k = if parens then 2 else 1
     let raw = kind_at(gs, at, k, reader.TEXT)
+    return None if self.expands and not raw and not known
     let body = raw or not at.head and kind_at(gs, at, k, reader.BLOCK) and (known or not parens)
     let whole_ = Node(kind: reader.GROUP, pos: n.pos, kids: gs[at.i].kids[at.p..min(at.p + k + 1, at.end)])
     if body:
@@ -1359,12 +1368,18 @@ struct Parser:
     return a if not more(at)
     let t = gs[at.i].kids[at.p]
     let pos = a.pos
+    match self.late!(gs, &at, a):
+      None -> ()
+      e: Error:
+        return e
+      e: Expr:
+        return e
     if t.kind == reader.PARENS:
       at.p += 1
       let changes = at.p > 1 and gs[at.i].kids[at.p - 2].is_op("!")
       var args = self.args!(t.kids)?
       if not at.head and is_kind(gs, at, reader.BLOCK):
-        let f = Fun(name: Name(s: "fn", pos: pos), body: self.body!(gs, &at)?)
+        let f = Fun(name: Name(s: BLOCK, pos: pos), body: self.body!(gs, &at)?)
         args.push!(ast.Arg(value: Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true)), block: true))
       return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Call(of: [a], args: args, changes: changes, at: t.pos)))
     if t.kind == reader.BRACKETS:
@@ -1388,6 +1403,35 @@ struct Parser:
         return wrong(gs, at, "G007", "`!` marks a call that changes its receiver: `x.name!(...)`")
       return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Member(of: [a], name: member.text, at: member.pos)))
     a
+
+  # `f g(x)` and `f(a) g(x)`, where `f` gets `() => g(x)` as its last argument, and `f:` with a block. This is how far `catch` reaches, too.
+  fn late(self: inout Self, gs: [Node], at: inout At, f: Expr, out: cap Expansion) -> Expr? | Error:
+    let called = f.kind is ast.Call
+    return None if not (called or f.kind is Name or f.kind is ast.Member or f.kind is ast.Inst)
+    # Not `(f) g(x)`
+    let before = gs[at.i].kids[at.p - 1]
+    let open = match f.kind:
+      c: ast.Call -> c.at == before.pos
+      _ -> before.kind != reader.PARENS
+    return None if not open
+    let t = gs[at.i].kids[at.p]
+    var args = []
+    if not called and not at.head and t.kind == reader.BLOCK and t.mark == 0:
+      let g = Fun(name: Name(s: BLOCK, pos: f.pos), body: self.body!(gs, &at)?)
+      args.push!(ast.Arg(value: Expr(pos: f.pos, kind: ast.Lambda(fun: [g], short: true)), block: true))
+    else:
+      return None if t.kind != reader.ID or is_reserved(t.text) and t.text != "catch"
+      let from = at.p
+      let e = self.prefix!(gs, &at)?
+      if not runs(e):
+        at.p = from
+        return wrong(gs, at, "G005", "what follows a function without parentheses is a call that it makes later, as in `f g(x)`; write `f(x)` to pass a value")
+      let g = Fun(name: Name(s: LATE, pos: e.pos), body: [Stmt(pos: e.pos, kind: e)])
+      args.push!(ast.Arg(value: Expr(pos: e.pos, kind: ast.Lambda(fun: [g], short: true)), block: true))
+    let c = f.kind
+    if c is ast.Call:
+      return Expr(pos: f.pos, kind: ast.Call(of: c.of, args: [..c.args, ..args], changes: c.changes, at: c.at))
+    Expr(pos: f.pos, kind: ast.Call(of: [f], args: args, at: f.pos))
 
   fn args(self: inout Self, gs: [Node], out: cap Expansion) -> [ast.Arg] | Error:
     var out_ = []
@@ -1620,6 +1664,15 @@ struct Parser:
       done(inner, q)?
       fields.push!(ast.FieldPat(name: f, pat: pat))
     ast.Pat(kind: ast.Apart(name: n, ty: ty, fields: fields))
+
+# Whether an expression is a call, or a part of what one gives
+fn runs(e: Expr) -> Bool:
+  match e.kind:
+    ast.Call | ast.Catch | ast.Do | ast.MacroUse -> true
+    m: ast.Member -> runs(m.of[0])
+    i: ast.Index -> runs(i.sides[0])
+    t: ast.Try -> runs(t.of[0])
+    _ -> false
 
 # What an editor has in place of a statement with an error. The variable that it declares stays known.
 fn unread(g: Node) -> Stmt:

@@ -280,6 +280,11 @@ typedef struct Scope Scope;
 Scope *rt_scope_new(void) { return 0; }
 Scope *rt_scope_threads(void) { return 0; }
 void rt_scope_end(Scope *s) { (void)s; }
+void rt_scope_most(Scope *s, const char *pos, int64_t n) { (void)s; (void)pos; (void)n; }
+void rt_task_new(Chan **o, int64_t size, void (*drop)(void *)) { *o = 0; }  // `rt_spawn` ends the program
+void rt_task_told(Chan **a) {}
+void rt_task_give(Chan **a, void *v) {}
+void rt_task_join(Chan **a, void *o, void (*copy)(void *, void *), Str *at) {}
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) { (void)s; (void)run; (void)f; fflush(stdout); fputs("tasks do not run in WebAssembly yet\n", stderr); exit(101); }
 #endif
 // Nothing here can leave the functions that crashed, so a crash ends the program in a `catch`, too. `rt_fail` says so.

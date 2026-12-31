@@ -51,6 +51,7 @@ struct Parser:
   g: Int = 0  # the group
   used: Int = 0  # the last group that belongs to what is read
   i: Int = 0  # the node in it
+  ran: Bool = false  # whether the last operand calls something
   head: Bool = false  # in front of a block that belongs to somebody else
 
   fn count(self) -> Int:
@@ -670,20 +671,33 @@ struct Parser:
 
   fn postfix(self: inout Self) -> Str | reader.Err:
     let start = self.pos()
-    var out = if self.at_macro() then self.macro_value!() else self.primary!()?
+    let macro_ = self.at_macro()
+    var free = not macro_ and self.at_name()  # a function without parentheses
+    var ran = macro_
+    var out = if macro_ then self.macro_value!() else self.primary!()?
     var changes = false  # after `.name!`
     while self.more():
       if self.has("parens"):
         var args = self.list!(p => p.arg!())?
         if not self.head and self.has("block"):
           args += " (block {self.body!()?})"
+        else if self.late():
+          args += " (block {self.later!()?})"
         out = "(call {if changes then "(! {out})" else out} {args})"
         changes = false
+        free = false
+        ran = true
+      else if free and (self.late() or not self.head and self.has("block")):
+        out = "(call {out} (block {if self.has("block") then self.body!()? else self.later!()?}))"
+        free = false
+        ran = true
       else if self.has("brackets"):
+        free = false
         out = "(index {out} {self.only!("G007", p => p.index!())?})"
       else if self.has("angles"):
         out = self.applied!(out)?
       else if self.eat!("?"):
+        free = false
         out = "(? {out})"
       else if self.eat!("."):
         return self.fail("G012") if not self.has("id")
@@ -695,11 +709,22 @@ struct Parser:
           out = str(n)
           continue
         out = "(. {out} {self.take!().text})"
+        free = true
         changes = self.eat!("!")
         return self.fail("G007") if changes and not self.has("parens")
       else:
         break
+    self.ran = ran
     out
+  # What a function without parentheses calls later
+  fn late(self) -> Bool:
+    self.at("catch") or self.at_name()
+  fn later(self: inout Self) -> Str | reader.Err:
+    let start = self.pos()
+    let caught = self.at("catch")
+    let out = self.prefix!()?
+    return reader.Err(code: "G005", pos: start) if not caught and not self.ran
+    "(do {out})"
   # `a..` goes to the end, and only stands in an index.
   fn index(self: inout Self) -> Str | reader.Err:
     let n = self.count()
@@ -864,8 +889,17 @@ fn is_method_call(nodes: [reader.Node]) -> Bool:
   var n = nodes.len()
   while nodes[n - 1].text == "?":
     n -= 1
+  # Without parentheses: what the function calls later follows
+  var bare = false
+  for k in 1..n:
+    if nodes[k].kind == "id" and (nodes[k - 1].kind == "id" or nodes[k - 1].kind == "parens"):
+      n = k
+      bare = true
+      break
   while n > 1 and nodes[n - 1].kind == "block":
     n -= 1
+    bare = true
+  return true if bare and n > 2 and nodes[n - 1].kind == "id" and nodes[n - 2].text == "."
   return false if n < 4 or nodes[n - 1].kind != "parens"
   n -= if nodes[n - 2].text == "!" then 2 else 1
   nodes[n - 1].kind == "id" and nodes[n - 2].text == "."

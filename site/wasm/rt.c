@@ -386,7 +386,7 @@ void rt_show_fail(const char *pos) { rt_show_crash(pos); }
 
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
 
-typedef struct {
+typedef struct Chan {
   _Atomic int64_t handles; int64_t arc;  // one more than the size of the value of an `Arc`, and 0 in a channel
   pthread_mutex_t lock; pthread_cond_t not_full, not_empty;
   _Atomic int64_t word;  // for AtomicInt

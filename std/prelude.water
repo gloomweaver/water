@@ -395,11 +395,30 @@ cap Env:
 
 # Starts tasks. `with scope = Scope.default()` runs them on as many threads as there are cores, and waits for all of them when
 # the block around the `with` ends. `Scope.threads()` gives each a thread of its own, and `std.sched` is for schedulers of your own.
+# With `at_once: 4`, both run at most 4 of the tasks at the same time, and the others wait for a place.
 #
 # `scope.on_exit(cleanup)` runs a function when that block ends, for what was opened in it. All tasks have ended then. The last one that was registered
 # runs first.
 cap Scope:
+  # Starts a task: `scope.spawn work()`, or `scope.spawn:` with a block. Where something uses its value, that is a `Task` with the result:
+  # `let a = scope.spawn work()`, and `a.join()` when it is needed.
   fn spawn(task: fn())
+
+# What `scope.spawn` gives: the result of a task, as soon as it is there
+struct Task<T>:
+  private cell: Chan<Some<T>>
+  # Waits for the result. Stops the program if there is none, because the task crashed or was ended by `scope.cancel()`.
+  fn join(self: sink Self, at: Str) -> T:
+    __task_join<T>(self.cell, at)
+
+# What `scope.spawn` calls when something uses its result
+fn task_spawn<T>(work: fn() -> T, scope: cap Scope) -> Task<T>:
+  let task = Task<T>(cell: __task_new<T>())
+  let run = fn():
+    __task_give<T>(task.cell, work())
+  scope.spawn(run)
+  __task_told<()>(task.cell)
+  task
 
 # What `scope.on_exit` gives. Whatever has one belongs to the scope, so it cannot leave the block of the scope, and after `sink` it is gone.
 struct Cleanup:

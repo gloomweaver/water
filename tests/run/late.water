@@ -1,0 +1,91 @@
+# Calls without parentheses around the function: `f g(x)`, `f(a) g(x)` and `f:` with a block. How far they reach is in tests/syntax/grammar.
+error Down:
+  name: Str
+
+struct Counter:
+  n: Int
+  fn count<T>(self: inout Self, f: fn() -> T) -> T:
+    self.n += 1
+    f()
+  fn twice(self, f: fn() -> Int) -> Int:
+    f() + f() + self.n
+
+macro unless(c, body):
+  quote:
+    if not $c:
+      $body
+macro eight(body):
+  quote:
+    8
+
+fn twice<T>(f: fn() -> T) -> [T]:
+  [f(), f()]
+fn times<T>(n: Int, f: fn() -> T) -> [T]:
+  var out = []
+  for _ in 0..n:
+    out.push!(f())
+  out
+fn timed<T>(name: Str, f: fn() -> T, io: cap Stdio) -> T:
+  io.print("{name} starts")
+  let out = f()
+  io.print("{name} ends")
+  out
+fn both(f: fn() -> Int) -> [[Int]]:
+  [twice(f), twice f()]
+fn seven() -> Int:
+  7
+fn load(name: Str) -> Str | Down:
+  return Down(name: name) if name == "b"
+  name + "!"
+fn loaded(name: Str, io: cap Stdio) -> Str | Down:
+  let text = (timed("load {name}") load(name))?
+  text + "?"
+fn head(xs: [Int]) -> Int:
+  xs[0]
+
+fn main(io: cap Stdio):
+  io.print("{times(3) seven()} {twice seven() == [7, 7]} {twice times(2) seven()}")
+  # What is called later includes everything behind it, as for `catch`.
+  io.print("{twice times(2, seven).len()}")
+  # A block
+  let x = twice:
+    let a = seven()
+    a + 1
+  let said = Chan.new<Str>(2)
+  let _ = times(2):
+    let _ = said.send("again")
+  io.print("{x} {said.recv()} {said.recv()}")
+  # With an argument whose name is the parameter's
+  io.print("{times(n: 1) seven()}")
+  # `catch` can run later, and around it
+  let y = twice catch head([])
+  io.print("{y[0] is Crash}")
+  let z = catch timed("bad") head([])
+  io.print("{z is Crash}")
+  let safe = times(1) catch:
+    head([])
+  else:
+    -1
+  io.print("{safe}")
+  # Methods, also ones that change what they are called on
+  var c = Counter(n: 0)
+  let a = c.count!() seven()
+  io.print("{a} {c.n} {c.twice seven()}")
+  # In front of a block that belongs to an `if`
+  if twice seven() == [7, 7]:
+    io.print("an if")
+  # A macro with the name comes first.
+  unless a == 8:
+    io.print("a macro")
+  let m = eight:
+    7
+  io.print("{m}")
+  # A cleanup
+  with scope = Scope.default()
+  scope.on_exit io.print("last")
+  scope.on_exit:
+    io.print("first")
+  io.print("{both seven()}")
+  match loaded("a"):
+    s: Str -> io.print(s)
+    Down(name) -> io.print("down {name}")

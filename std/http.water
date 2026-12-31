@@ -144,7 +144,7 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   let conn = if to.secure then net.connect_tls(to.host, to.port, limits.timeout)? else net.connect(to.host, to.port, limits.timeout)?
   # Closes it also if this task is ended.
   with scope = Scope.default()
-  scope.on_exit(() => net.close(conn))
+  scope.on_exit net.close(conn)
   exchange(conn, head, req, limits, net)
 
 fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
@@ -210,14 +210,13 @@ fn serve(l: Listener, limits: Limits, app: cap App, net: cap Net) -> () | NetErr
   # The runtime knows a listener by this number.
   let id = -1 - l.number()
   __serving<()>(id, limits.finish)
-  scope.on_exit(() => __served<()>(id))
+  scope.on_exit __served<()>(id)
   # Also a task, so that it takes turns with those that answer.
-  scope.spawn(fn():
+  scope.spawn:
     with inner = Scope.default()
     # `finish` may be over before the last answer, and then all in here ends.
-    inner.on_exit(() => end.send(None))
+    inner.on_exit end.send(None)
     end.send(accept_all(l, limits, app, net))
-  )
   match end.recv():
     e: NetError -> e
     _ -> ()
@@ -239,14 +238,13 @@ fn accept_all(l: Listener, limits: Limits, app: cap App, net: cap Net) -> NetErr
         lines.push!(line)
         count.open.add(1)
         let _ = __net_task<Int>(1 + conn.number())
-        scope.spawn(fn():
+        scope.spawn:
           # If this has to end early, the runtime closes the connection, and the whole server ends.
           if not answer_all(line, limits, count, app, net):
             line.state.store(GONE)
             count.open.sub(1)
             net.close(line.conn)
             slots.recv()
-        )
       None:
         # A task that has just finished an answer looks at `stop` after it says that it waits, so none is missed.
         count.stop.store(1)

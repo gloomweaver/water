@@ -9,6 +9,13 @@ fixes things.
   terminal, the clock, random numbers and its arguments, and `--allow Net`, `--allow 'Fs.limit(read: "data/**")'` or `--allow-all` gives it more. See [docs/details.md](docs/details.md#a-session).
 * `--no-handrails` lets every function use `io`, `fs`, `net` and the other capabilities without taking them as parameters, and turns the lockdown off. In VS Code, "Water: Switch Handrails Off" does it for a folder.
   See [docs/permissions.md](docs/permissions.md#--no-handrails-without-declaring-anything).
+* **Results of tasks:** `let a = scope.spawn load(url)` gives a `Task` with the result, and `a.join()` waits for it. A task that nobody asks for its result costs nothing extra.
+  See [docs/syntax.md](docs/syntax.md#results-of-tasks).
+* **`at_once`:** `Scope.default(at_once: 4)` and `Scope.threads(at_once: 4)` run at most 4 tasks of the scope at the same time. The others wait for a place, and `spawn` does not.
+* **Calls without parentheses:** A function that takes another function last can be called as `f g(x)`, which means `f(() => g(x))`, or with a block: `scope.spawn:`,
+  `timed("load"):`. It reaches as far as `catch` does. This works for all functions, so `scope.on_exit file.close()` is possible, too. `name:` without a macro of this name is a call now, and an
+  unknown name is the error `E101` instead of `E091`. See [docs/syntax.md](docs/syntax.md#calls-without-parentheses).
+* Completion after a scope offers `on_exit` and `cancel`.
 * `water migrate 0.4` shows what 0.5 changes in the code of a project, and `water migrate 0.4 --write` changes it. It lists places that do something else now, and those that it
   cannot change. See [docs/details.md](docs/details.md#code-of-an-older-version).
 * Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types

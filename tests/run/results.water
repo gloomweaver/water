@@ -1,0 +1,248 @@
+# `scope.spawn` gives a `Task` with the result, and `at_once` says how many tasks of a scope run at the same time.
+import std.sched
+
+error Down:
+  region: Str
+
+struct Item:
+  name: Str
+  tags: [Str]
+
+fn fetch(region: Str, clock: cap Clock) -> Str | Down:
+  clock.sleep(1.ms)
+  return Down(region: region) if region == "Mars"
+  "{region} ok"
+
+fn three(third: Str, clock: cap Clock) -> [Str] | Down:
+  with scope = Scope.default(at_once: 2)
+  let a = scope.spawn fetch("East")
+  let b = scope.spawn fetch("West")
+  let c = scope.spawn fetch(third)
+  [a.join()?, b.join()?, c.join()?]
+
+# Tasks in a list, joined in another order than they started
+fn listed(names: [Str], clock: cap Clock) -> [Str] | Down:
+  with scope = Scope.default(at_once: 3)
+  var tasks = []
+  for name in names:
+    tasks.push!(scope.spawn fetch(name))
+  var out = []
+  for i in 0..tasks.len():
+    out.push!(tasks[tasks.len() - 1 - i].copy().join()?)
+  out
+
+# An error leaves the block. The other tasks still run to their end.
+fn others(done: Chan<Str>, clock: cap Clock) -> Str | Down:
+  with scope = Scope.default()
+  scope.spawn:
+    clock.sleep(5.ms)
+    let _ = done.send("the other task is done")
+  let bad = scope.spawn fetch("Mars")
+  bad.join()?
+
+# The most tasks that ran at the same time
+fn most(limit: Int, threads: Bool, clock: cap Clock) -> Int:
+  let log = Chan.new<Int>(100)
+  if threads:
+    with scope = Scope.threads(at_once: limit)
+    start(log)
+  else:
+    with scope = Scope.default(at_once: limit)
+    start(log)
+  log.close()
+  var now = 0
+  var top = 0
+  while true:
+    let n = log.recv() else:
+      break
+    now += n
+    top = max(top, now)
+  assert now == 0
+  top
+fn start(log: Chan<Int>, scope: cap Scope, clock: cap Clock):
+  for _ in 0..20:
+    scope.spawn:
+      let _ = log.send(1)
+      clock.sleep(200.us)
+      let _ = log.send(-1)
+
+# Each task waits for two of the same scope, and only two have a place.
+fn tree(n: Int, scope: cap Scope) -> Int:
+  return 1 if n == 0
+  let a = scope.spawn tree(n - 1)
+  let b = scope.spawn tree(n - 1)
+  a.join() + b.join()
+
+# In a list first, so that a result which nobody takes is freed as well
+fn ignored(clock: cap Clock):
+  with scope = Scope.default()
+  var tasks = []
+  for name in ["a", "b", "Mars"]:
+    tasks.push!(scope.spawn fetch(name))
+  let _ = scope.spawn fetch("Mars")
+  let _ = scope.spawn text(20)
+
+fn in_arena(n: Int) -> [Item]:
+  with scope = Scope.default()
+  let one = scope.spawn:
+    with b = Arena.new()
+    let tags = "x y z".split(" ", in: b)
+    Item(name: "item {n}", tags: tags.copy())
+  let two = scope.spawn Item(name: text(3), tags: [])
+  with a = Arena.new()
+  let both = [one.join(), two.join(in: a)].copy(in: a)
+  both.copy()
+
+fn limited() -> Int:
+  let big = catch.limit(max_bytes: 10_000_000) lengths(3) else:
+    return -1
+  big
+fn lengths(n: Int) -> Int:
+  with scope = Scope.default(at_once: 1)
+  var tasks = []
+  for i in 0..n:
+    tasks.push!(scope.spawn text(1000 * (i + 1)))
+  var sum = 0
+  for t in tasks:
+    sum += t.join().len()
+  sum
+
+# ---- tasks without a result
+
+fn cancelled(clock: cap Clock) -> Str:
+  with scope = Scope.default(at_once: 1)
+  let a = scope.spawn slow()
+  let b = scope.spawn slow()
+  scope.cancel()
+  b.join() + a.join()
+fn slow(clock: cap Clock) -> Str:
+  clock.sleep(100.s)
+  "slow"
+fn crashes(n: Int) -> Int:
+  with scope = Scope.default()
+  let a = scope.spawn at([1, 2], n)
+  a.join()
+fn no_place() -> Int:
+  with scope = Scope.default(at_once: 0)
+  1
+
+# ---- other handlers for `Scope`
+
+fn never() -> Int:
+  with scope = Scope:
+    fn spawn(task: fn()):
+      ()
+  let a = scope.spawn number(3)
+  a.join()
+fn at_once() -> [Str]:
+  with scope = Scope:
+    fn spawn(task: fn()):
+      task()
+  let a = scope.spawn list("ran in place")
+  a.join()
+fn threads() -> [Str]:
+  with outer = Scope.threads(at_once: 1)
+  with scope = Scope:
+    fn spawn(task: fn()):
+      outer.spawn(task)
+  let a = scope.spawn list("ran in a thread")
+  a.join()
+# The handler starts a task of its own first. It must not get the place for the result.
+fn another_first(log: Chan<Str>) -> Str:
+  with outer = Scope.default()
+  with scope = Scope:
+    fn spawn(task: fn()):
+      outer.spawn(fn():
+        let _ = log.send("before")
+      )
+      outer.spawn(task)
+  let a = scope.spawn list("after")[0]
+  a.join()
+# A task that starts tasks, in the place of the call
+fn nested() -> Int:
+  with outer = Scope.default()
+  with scope = Scope:
+    fn spawn(task: fn()):
+      task()
+  let a = scope.spawn:
+    let b = outer.spawn number(2)
+    outer.spawn number(5)
+    b.join() + 1
+  a.join()
+# The function runs in the place of the call and starts a task there, before the handler goes on.
+fn in_between() -> [Int]:
+  with outer = Scope.default()
+  with scope = Scope:
+    fn spawn(task: fn()):
+      let other = outer.spawn number(1)
+      outer.spawn(task)
+      let _ = other.join()
+  let a = scope.spawn number(6)
+  let b = scope.spawn number(7)
+  [a.join(), b.join()]
+fn crash_in_the_place() -> Int:
+  with outer = Scope.default()
+  with scope = Scope:
+    fn spawn(task: fn()):
+      task()
+      outer.spawn(task)
+  let a = scope.spawn at([1], 3)
+  a.join()
+fn number(n: Int) -> Int:
+  n
+fn list(s: Str) -> [Str]:
+  [s]
+fn text(n: Int) -> Str:
+  "x".repeat(n)
+fn at(xs: [Int], i: Int) -> Int:
+  xs[i]
+
+struct InOrder:
+  waiting: Chan<sched.Task>
+impl sched.Scheduler for InOrder:
+  fn ready(self, task: sched.Task):
+    let _ = self.waiting.send(task)
+  fn next(self, worker: Int) -> sched.Task?:
+    match self.waiting.try_recv():
+      t: sched.Task -> t
+      _ -> None
+fn own_scheduler() -> Str:
+  with scope = sched.scope(InOrder(waiting: Chan.new(64)), 1)
+  let a = scope.spawn list("by its own scheduler")[0]
+  a.join()
+
+fn main(io: cap Stdio, clock: cap Clock):
+  io.print("{three("North")}")
+  io.print("{three("Mars")}")
+  io.print("{listed(["a", "b", "c", "d", "e"])}")
+  let done = Chan.new<Str>(1)
+  io.print("{others(done)}, {done.try_recv()}")
+  io.print("at once: {most(1, false)} {most(3, false)} {most(2, true)}")
+  if true:
+    with scope = Scope.default(at_once: 2)
+    io.print("tree: {tree(8)}")
+  if true:
+    with scope = Scope.threads(at_once: 2)
+    io.print("tree of threads: {tree(4)}")
+  ignored()
+  io.print("{in_arena(1)}")
+  io.print("limited: {limited()}")
+  io.print("{catch cancelled()}")
+  io.print("{catch crashes(1)}")
+  io.print("{catch crashes(5)}")
+  io.print("{catch no_place()}")
+  io.print("{catch never()}")
+  io.print("{at_once()} {threads()}")
+  let log = Chan.new<Str>(1)
+  io.print("{another_first(log)} {log.recv()}")
+  io.print("nested: {nested()} {in_between()}")
+  io.print("{catch crash_in_the_place()} {nested()}")
+  io.print(own_scheduler())
+  let unit = if true:
+    with scope = Scope.default()
+    let t = scope.spawn io.print("a task without a value")
+    t.join()
+    "joined"
+  else:
+    ""
+  io.print(unit)

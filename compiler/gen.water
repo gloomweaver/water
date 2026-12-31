@@ -939,7 +939,16 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       var v = unit()
       let kind = system_scope(&g, p, x.value)?
       if kind != "":
+        var most = ""
+        let c = x.value.kind
+        if c is ast.Call and not c.args.is_empty():
+          let n = expr_ty(&g, p, c.args[0].value, INT)?
+          most = n.r
         let made = new_scope(&g, p, x.name.s, "call $rt_scope_{kind}()")
+        if most != "":
+          let tasks = g.l!("loadl " + made.r)
+          let at = g.at!(p, x.value.pos)
+          g.o!("call $rt_scope_most(l {tasks}, l {at}, l {most})")
         v = if t < 0 then made else g.conv!(p, made, t, x.value.pos)?
       else if own_scheduler(&g, p, x.value)?:
         let made = scheduled(&g, p, b, x)?
@@ -3763,6 +3772,7 @@ struct Expected:
   params: [Param]
   ret: Int
 fn expected(g: inout Gen, f: ast.Fun, w: Int) -> Expected | Error:
+  let made = f.name.s == parser.BLOCK or f.name.s == parser.LATE
   var modes = replace(&g.hint_modes, [])
   var parts = replace(&g.hint, [])
   if parts.is_empty() and w >= 0:
@@ -3770,9 +3780,15 @@ fn expected(g: inout Gen, f: ast.Fun, w: Int) -> Expected | Error:
       if parts.is_empty() and g.ts.kind(t) == FN:
         modes = g.ts.all[t].modes
         parts = g.ts.all[t].parts
+  if parts.is_empty() and made:
+    let want = if w >= 0 then "`{g.ts.show(w)}`" else "something else"
+    return fail("E100", f.name.pos, "a block after a call is a function, and {want} is expected here") if f.name.s == parser.BLOCK
+    return fail("E100", f.name.pos, "`f g(x)` gives `f` a function that calls `g` later, and {want} is expected here; write `f(g(x))`")
   if parts.is_empty():
     return fail("E113", f.name.pos, "nothing here says what the parameters of this function are; write `fn(name: Type)` and a block")
   let n = parts.len() - 1
+  if made and n > 0:
+    return fail("E118", f.name.pos, "this function gets {n} value(s), so it needs names for them: write `x => ...` or `fn(...):` in the parentheses of the call")
   if f.params.len() != n:
     return fail("E118", f.name.pos, "a function with " + str(n) + " parameter(s) is expected here, not " + str(f.params.len()))
   var ps = []
@@ -3798,7 +3814,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
   let sym = "$lambda" + str(g.id!())
   var fresh = g.fx(ret, env, if task then emit.TASK else emit.BY_VAL)
   if ret < 0:
-    fresh.closed = "a function without a known result type"
+    fresh.closed = if f.name.s == parser.LATE then "a call that runs later (write `(f g(x))?` if it belongs to `f`)" else "a function without a known result type"
   g.push_fx!(fresh)
   debug.begin(&g, p, sym, debug.inner(g), f.body[0].pos)
   let sig = fun_body(&g, p, ps, ret, f.body, true, "")?
@@ -4010,9 +4026,12 @@ fn system_scope(g: inout Gen, p: Prog, e: Expr) -> Str | Error:
     let m = c.of[0].kind
     if m is ast.Member:
       let n = m.of[0].kind
-      if n is Name and c.args.is_empty() and (m.name == "default" or m.name == "threads") and n.s == "Scope":
+      if n is Name and (m.name == "default" or m.name == "threads") and n.s == "Scope":
         let here = is_local(&g, n)?
-        return (if m.name == "default" then "new" else m.name) if not here and is_system_cap(g, p, n)
+        return "" if here or not is_system_cap(g, p, n)
+        let fits = c.args.is_empty() or c.args.len() == 1 and c.args[0].label == "at_once"
+        return fail("E118", e.pos, "`Scope.{m.name}` takes nothing but `at_once: Int`") if not fits
+        return if m.name == "default" then "new" else m.name
   ""
 # Whether an expression is `Arena.new()`
 fn is_new_arena(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
@@ -4340,7 +4359,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
         last -= 1
       k = last - skip
       if k < 0:
-        return fail("E118", at, "`" + fun.name.s + "` takes no block")
+        return fail("E118", at, "`" + fun.name.s + "` takes no " + (if is_late(args[i].value) then "function" else "block"))
     else if labelled:
       return fail("E118", at, "an argument without a label cannot follow one with a label")
     return fail("E118", at, "`" + fun.name.s + "` takes " + str(slots.len()) + " argument(s)") if k >= slots.len()
@@ -4897,7 +4916,7 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
   if amp:
     changed.append!(late(m.of[0], 0))
   exclusive_call(&g, parts, changed)?
-  method(&g, p, m, types, args, amp, mem, pos)
+  method(&g, p, m, types, args, amp, mem, w, pos)
 
 # Calls a function value.
 fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Bool, pos: Pos) -> V | Error:
@@ -5222,7 +5241,15 @@ fn marked(m: Str, change: Bool, amp: Bool, pos: Pos) -> () | Error:
   return fail("E104", pos, "`{m}` does not change its receiver; remove the `!`") if amp and not change
   ()
 
-fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
+fn is_late(e: Expr) -> Bool:
+  let l = e.kind
+  l is ast.Lambda and l.fun[0].name.s == parser.LATE
+
+# The place of a call, for the functions of the prelude that need it as `at`
+fn here(p: Prog, pos: Pos) -> ast.Arg:
+  ast.Arg(label: "at", value: Expr(pos: pos, kind: ast.Text(text: "\"" + emit.place_of(p, pos).replace("\\", "\\\\") + "\"")))
+
+fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, w: Int, pos: Pos) -> V | Error:
   let b = e.of[0]
   let m = e.name
   let n = b.kind
@@ -5247,10 +5274,12 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   if m == "set" and g.ts.is_map(t) and not g.ts.open(t) and amp and not g.notes.on and types.is_empty() and not mem.found() and args.len() == 2 and walk.root(b).has_value():
     return map_set(&g, p, t, b, args, pos) if args.all(a => a.label == "" and not a.block)
   let f = g.struct_fn(p, t, m)
-  return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos) if f is emit.FnRef
+  if f is emit.FnRef:
+    let given = if m == "join" and g.ts.all[t].id == "::Task" then [..args, here(p, pos)] else args
+    return struct_method(&g, p, f, l, b, m, types, given, amp, mem, pos)
   if kind == CAP:
     marked(m, false, amp, pos)?
-    return cap_method(&g, p, l, b, m, types, args, mem, pos)
+    return cap_method(&g, p, l, b, m, types, args, mem, w, pos)
   if kind == CAPS:
     return fail("E101", pos, "`" + g.ts.show(t) + "` is a bundle; name the member first, as in `." + g.ts.all[g.ts.part(t, 0)].name + "." + m + "(...)`")
   let field = if kind == STRUCT then g.ts.field(t, m) else -1
@@ -5271,8 +5300,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     ts.push!(g.union!(p, rest))
     if m == "expect":
       takes(1, args, m, pos)?
-      let at = "\"" + emit.place_of(p, pos).replace("\\", "\\\\") + "\""
-      all.push!(ast.Arg(label: "at", value: Expr(pos: pos, kind: ast.Text(text: at))))
+      all.push!(here(p, pos))
   let prefix = match kind:
     UNION -> "union_"
     CHAN -> "chan_"
@@ -5323,7 +5351,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
     recv = done_with(&g, v, b)
   run(&g, p, f, types, recv, b, args, mem, pos)
 
-fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, w: Int, pos: Pos) -> V | Error:
   let t = l.t
   return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
   return fail("E101", pos, "`ffi.view(text)` can only stand directly in the call of a C function, because the pointer is only good as long as the text") if g.is_id(t, prog.FFI_ID) and m == "view"
@@ -5351,6 +5379,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
   if m == "map" and not mem.found() and g.ts.all[t].id == "::Fs" and g.fs[g.top].env.module != 0:
     return fail("E138", pos, "a mapped file needs an arena, which says how long it stays: `fs.map(path, in: name)`. `read` gives a copy")
   let spawn = g.is_scope(t)
+  return spawn_for(&g, p, l, b, args, pos) if spawn and args.len() == 1 and (w == ANY or w >= 0 and g.ts.members(w).any(x => g.ts.all[x].id == "::Task"))
   if spawn and args.len() == 1:
     match args[0].value.kind:
       ast.Lambda:
@@ -5364,13 +5393,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
   let xs = indirect_args(&g, p, args, modes, ts, m, pos)?
   let rec = g.load!(t, l.addr)
   if spawn:
-    let to = (g.origin_of!(t, rec))[0]
-    for u in replace(&g.task_uses, []):
-      for from in u.from:
-        for c in from:
-          g.needs.push!(emit.Need(by: "a task", what: c, scope: -1, name: u.name, pos: pos))
-          for s in to:
-            g.needs.push!(emit.Need(by: "a task", what: c, scope: s, name: u.name, pos: pos))
+    task_needs(&g, t, rec, pos)
   let env = g.l!("loadl " + rec)
   let code = g.cell!(rec, 8 + 8 * k)
   let old = arena_on(&g, mem)
@@ -5382,6 +5405,36 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
     g.origin.set!(r, [all])
   arena_off(&g, old)
   after_call(&g, r, ret, mem)
+
+# What the function for a task of the scope at `rec` uses
+fn task_needs(g: inout Gen, t: Int, rec: Str, pos: Pos):
+  let to = (g.origin_of!(t, rec))[0]
+  for u in replace(&g.task_uses, []):
+    for from in u.from:
+      for c in from:
+        g.needs.push!(emit.Need(by: "a task", what: c, scope: -1, name: u.name, pos: pos))
+        for s in to:
+          g.needs.push!(emit.Need(by: "a task", what: c, scope: s, name: u.name, pos: pos))
+# `scope.spawn(f)` where something uses the `Task`. The function may return anything then.
+fn spawn_for(g: inout Gen, p: Prog, l: Loc, b: Expr, args: [ast.Arg], pos: Pos) -> V | Error:
+  let e = args[0].value
+  let k = e.kind
+  if k is ast.Lambda:
+    g.task = true
+    if k.short:
+      g.hint = [-1]
+      g.hint_modes = []
+  g.task_uses = []
+  let f = expr(&g, p, e, ANY)?
+  let parts: [Int] = if g.ts.kind(f.t) == FN then g.ts.all[f.t].parts else []
+  return fail("E100", e.pos, "`spawn` needs a function without parameters, not `{g.ts.show(f.t)}`") if parts.len() != 1
+  task_needs(&g, l.t, g.load!(l.t, l.addr), pos)
+  let mark = g.fs[g.top].locals.len()
+  let n = Name(s: "work", mark: prog.SYSTEM, pos: pos)
+  bind_value(&g, n, f)
+  let out = run(&g, p, std_fn(p, "task_spawn").expect("the prelude has it"), parts, None, NO_EXPR, [ast.Arg(value: Expr(pos: pos, kind: n)), ast.Arg(value: b)], NO_ARENA, pos)?
+  emit.cut(&g.fs[g.top].locals, mark)
+  out
 
 # `ffi.run(value, f, memory: 64.mb, time: 2.s)` of `Ffi.Sandbox`. The function runs in another process, where only its code is.
 fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
@@ -5449,8 +5502,7 @@ fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], arg
     return fail("E100", args[0].value.pos, "`{m}` needs {of}, not `{g.ts.show(lock.t)}`{other}")
   var all = [args[1]]
   if m != "set":
-    let at = "\"" + emit.place_of(p, pos).replace("\\", "\\\\") + "\""
-    all.push!(ast.Arg(value: Expr(pos: pos, kind: ast.Text(text: at))))
+    all.push!(ast.Arg(value: here(p, pos).value))
   all.push!(ast.Arg(value: b))
   let f = std_fn(p, "sync_" + m + (if m == "set" and id == "::RwLock" then "_rwlock" else "")).expect("the prelude has it")
   run(&g, p, f, types, lock, args[0].value, all, mem, pos)
@@ -6060,6 +6112,43 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.o!("call $rt_lock_leave(l {held}, l {s}, l {drop})")
       let back = g.load!(ret, s)
       let v = g.val(ret, back, 0)
+      return g.temp!(v)
+    # The result of a task, see `Task`
+    "task_new":
+      let t = g.ts.chan!(g.ts.struct_of!(p, 0, "Some", [ret]))
+      g.ts.check!(p, t, Pos())?
+      g.ts.finish!(p)
+      let c = g.slot!(8)
+      let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
+      g.o!("call $rt_task_new(l {c}, l {g.ts.size(ret)}, l {drop})")
+      let made = g.val(t, c, 0)
+      return g.temp!(made)
+    "task_told":
+      let ch = expr(&g, p, args[0].value, ANY)?
+      g.o!("call $rt_task_told(l {ch.r})")
+      return unit()
+    "task_give":
+      let x = expr_ty(&g, p, args[1].value, ret)?
+      let v = consume(&g, x, args[1].value)?
+      g.take!(v)
+      let s = g.slot_for!(ret)
+      if ret != UNIT:
+        g.store!(ret, v.r, s)
+        let old = g.l!("call $rt_arena_set(l 0)")
+        g.leave_arena!(ret, s)
+        g.o!("call $rt_arena_set(l {old})")
+      let ch = expr(&g, p, args[0].value, ANY)?
+      g.o!("call $rt_task_give(l {ch.r}, l {s})")
+      return unit()
+    "task_join":
+      let ch = expr(&g, p, args[0].value, ANY)?
+      let at = expr_ty(&g, p, args[1].value, STR)?
+      let copy = if g.ts.heap(ret) then g.copier!(ret) else "0"
+      let s = g.slot_for!(ret)
+      g.o!("call $rt_task_join(l {ch.r}, l {s}, l {copy}, l {at.r})")
+      return unit() if ret == UNIT
+      let r = g.load!(ret, s)
+      let v = g.val(ret, r, 0)
       return g.temp!(v)
     "chan_recv":
       let ch = expr(&g, p, args[0].value, ANY)?

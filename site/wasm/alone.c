@@ -39,9 +39,11 @@ static char *stack_take(void) {
   }
   char *p = stacks; stacks = *(char **)p; return p;
 }
-typedef struct Scope { int64_t running; struct Pool *pool; int owner; } Scope;
+// `at_once`: how many tasks may run at the same time, or 0 for all, how many do, those without a place, and how many want theirs back
+typedef struct Scope { int64_t running; struct Pool *pool; int owner; int64_t most, busy, back; struct Task *later, **behind; } Scope;
 typedef struct Task {
   struct Task *next; Scope *in; void (*run)(Fn *); Fn f; char *stack;
+  struct Chan *result, *promised; int placed;  // see `rt_task_new`, and whether it has one of the places of its scope
   // The rest is for tasks of a scheduler written in Water: where the worker that runs this one sees that it stopped, and what it waits for.
   struct Pool *pool; int64_t id; int started, go, *stopped; void *waits; int64_t place;
 } Task;
@@ -91,9 +93,21 @@ static void wake(void *what, int all) {
   }
   host_wake();
 }
-static __attribute__((noinline)) void run(Task *t) {
+static void result_end(Chan *c);
+static Task *place_free(Task *t) {
+  Scope *s = t->in; Task *k = s->back ? 0 : s->later; t->placed = 0;
+  if (!k) { s->busy--; wake(&s->busy, 1); return 0; }
+  if (!(s->later = k->next)) s->behind = &s->later;
+  k->placed = 1; if (!k->pool) return k;
+  pool_ready(k); return 0;
+}
+// Gives the task that has the place now, if it has to be started.
+static __attribute__((noinline)) Task *run(Task *t) {
   t->run(&t->f); rt_fn_drop(&t->f); if (t->pool) *t->stopped = 1;
+  if (t->result) result_end(t->result);
+  Task *k = t->placed ? place_free(t) : 0;
   Scope *s = t->in; free(t); if (!--s->running) wake(s, 1); else host_wake();
+  return k;
 }
 static __attribute__((noinline)) void park(void *what) {
   if (what && now && now->pool) {
@@ -141,18 +155,53 @@ void rt_scope_end(Exits *s) {
   if (t && t->owner) { t->pool->closed = 1; host_wake(); }
   free(t);
 }
+void rt_scope_most(Scope *s, const char *pos, int64_t n) {
+  if (n < 1) { char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "`at_once` must be at least 1, not %lld", (long long)n)); }
+  if (host_turns()) { s->most = n; s->behind = &s->later; }  // otherwise only one runs at a time anyway
+}
+
+// The result of a task, as in runtime/rt.c. `closed` says that the task has ended, and gave back its handle.
+static Chan *promised_to_main;
+static Chan **promised(void) { return now ? &now->promised : &promised_to_main; }
+void rt_task_new(Chan **o, int64_t size, void (*drop)(void *)) { rt_chan_new(o, "", 1, size, drop); Chan *c = *o; c->handles = 2; c->head = (int64_t)*promised(); *promised() = c; }
+void rt_task_told(Chan **a) { Chan *c = *a; *promised() = (Chan *)c->head; c->head = 0; if (!c->word) result_end(c); }
+static Chan *result_of(Fn *f, Scope *s) {
+  for (Chan *c = *promised(); c && f->env; c = (Chan *)c->head)
+    if (!c->word) for (int64_t i = 0; i < f->env->type->size / 8; i++) if (((void **)f->env)[i] == c) { c->word = (int64_t)s; return c; }
+  return 0;
+}
+static void result_end(Chan *c) { c->closed = 1; wake(c, 1); rt_chan_drop(&c); }
+void rt_task_give(Chan **a, void *v) { Chan *c = *a; *a = 0; memcpy(c->slots, v, c->size); c->n = 1; wake(c, 1); rt_chan_drop(&c); }
+static void begin(Task *t);
+void rt_task_join(Chan **a, void *o, void (*copy)(void *, void *), Str *at) {
+  may_wait("`join` can wait");
+  Chan *c = *a; Scope *s = now && now->placed && !c->n && c->word == (int64_t)now->in ? now->in : 0;
+  if (s) { Task *k = place_free(now); if (k) begin(k); }
+  arrive(); while (!c->n && !c->closed) park(c);
+  if (!c->n) { const char *why = "this task did not run to its end, so it has no result"; rt_fail(at->p, why, __builtin_strlen(why)); }
+  if (c->handles == 1 + !c->closed) { memcpy(o, c->slots, c->size); c->n = 0; }
+  else if (copy) { Arena *old = rt_arena_set(0); copy(o, c->slots); rt_arena_set(old); }
+  else memcpy(o, c->slots, c->size);
+  if (s) { s->back++; while (s->busy >= s->most) park(&s->busy); s->back--; s->busy++; now->placed = 1; }
+}
+static void begin(Task *t) { t->stack = stack_take(); AWAY(host_start(ADDR(t))); }
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   Task *t = calloc(1, sizeof *t); if (!t) die_oom();
   Arena *old = rt_arena_set(0); rt_fn_copy(&t->f, f); rt_arena_set(old);
-  t->run = run; t->in = s; s->running++;
-  if (s->pool) { static int64_t ids; t->pool = s->pool; t->id = ++ids; pool_ready(t); return; }
+  t->run = run; t->in = s; t->result = result_of(f, s); s->running++;
+  if (s->pool) { static int64_t ids; t->pool = s->pool; t->id = ++ids; }
+  if (s->most) {
+    if (s->busy >= s->most || s->back) { *s->behind = t; s->behind = &t->next; return; }
+    s->busy++; t->placed = 1;
+  }
+  if (s->pool) { pool_ready(t); return; }
   if (!host_turns()) { *behind = t; behind = &t->next; return; }
-  t->stack = stack_take();
-  AWAY(host_start(ADDR(t)));
+  begin(t);
 }
 EXPORT(task) void task(int32_t at) {
   Task *t = (Task *)(uintptr_t)(uint32_t)at;
-  stack_set(t->stack + STACK - 16); current = 0; now = t;
-  char *stack = t->stack; run(t);
+  stack_set(t->stack + STACK - 16);
+  char *stack = t->stack;
+  for (; t; t = run(t)) { t->stack = stack; current = 0; now = t; }
   *(char **)stack = stacks; stacks = stack;
 }

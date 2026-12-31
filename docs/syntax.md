@@ -312,6 +312,8 @@ Precedence from loosest (0) to tightest (14):
 
 **Comparisons in a row:** `0 <= x < n` means `0 <= x and x < n`, but `x` runs only once. The parts run from left to right, and the first comparison that is false ends it, so what comes after it does not run. Any number can follow each other if all go in one direction: `<` with `<=`, or `>` with `>=`. Everything else is an error (`G010`): `a < b > c` is hard to read, and `a == b == c` could also compare a `Bool` with `c`. Write `and`, or parentheses. It works for all types that have an order: numbers, `Char` and `Str`. A failed `assert 0 <= x < n` shows the two values that did not fit. `[choice]`
 
+A [call without parentheses](#calls-without-parentheses), `f g(x)`, is a prefix too: `f` reaches as far as `catch` in its place would.
+
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
 ```ebnf
@@ -321,7 +323,9 @@ primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | 
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
 arg       = [LABEL ':'] expr
-call      = expr '(' {arg} ')' [BLOCK(stmt)]
+call      = expr '(' {arg} ')' [BLOCK(stmt) | later] | path (BLOCK(stmt) | later)
+path      = NAME | expr '.' NAME | path '<' {type} '>'
+later     = call | macrovalue | catch
 if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
 else      = 'else' BLOCK(stmt) | 'else' if
 match     = 'match' expr BLOCK(arm)
@@ -345,15 +349,36 @@ quote     = 'quote' BLOCK(any)
   * The arguments may read the variable: `out.put!(out.len())`. What they give must be finished, that is, no part of the variable any more. A number, a new string or a copy is; `out.put!(out.name)` and `xs.push!(xs[0])` are errors, and so is a function that uses the variable.
   * The last part of a call that uses a variable may give it to a `sink` parameter: `parts[x.id % 2].put!(x)` and `store(x.id, x)`. The parts before it must be finished with it in the same way, so `store(x.name, x)` is an error, and so is `store(x, x.id)`, where a later part still needs it.
   * One argument may change it, if no other argument mentions it: `out.line!(out.next!())`. The call must then change the variable itself or a field of it, not an element.
-* **A block as the last argument:** A call that ends in `:` and a `Block` passes the block as a function without parameters. It goes to the last parameter that is not a capability, and captures variables like any function literal:
+* **Blocks in headers:** After `if`, `while`, `for` and `match`, the `Block` belongs to that statement and never to a call or macro in the expression. Parentheses change that.
+* **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
+
+#### Calls without Parentheses
+
+A function that takes another function as its last argument can be called without the parentheses around that one. What stands behind it runs when the function that is called decides so:
+
 ```water
+timed("load") read_all(files)  # timed("load", () => read_all(files))
+let page = scope.spawn load(url)
+
 column(gap: 8):
   label("Name")
   field.input!(name)
+
+scope.spawn:
+  log.info("in the background")
 ```
-  `name(args):` is a macro call if there is a macro with that name (2.8), and a function call otherwise. A method call is always a function call.
-* **Blocks in headers:** After `if`, `while`, `for` and `match`, the `Block` belongs to that statement and never to a call or macro in the expression. Parentheses change that.
-* **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
+
+* **`f g(x)`:** behind `f` or `f(args)` stands a call, a macro call that has a `Block` or text, or a `catch`. It becomes a function without parameters that gives the value of the call. All of it runs later, also the arguments: `f g(h())` calls `h` when `f` calls its function.
+* **Only calls:** `f x` and `f 1` are errors (`G005`), because nothing in them could run later. To pass a value or a function that is there already, write `f(x)`.
+* **How far it reaches:** as far as `catch` does. `f g(x).h()[1]` is `f(() => g(x).h()[1])`, and `f g(x) + 1` is `f(() => g(x)) + 1`. A `?` belongs to the call that runs later, too. For the result of `f`, write `(f g(x))?`, or give it a name first. Behind it, no further argument can follow.
+* **`f:` with a `Block`:** the `Block` is the function, and its last line is the value.
+* **Which parameter:** the last one that is not a capability. It has to be a function without parameters. One that gets values needs names for them, so `xs.map(x => x.name)` keeps its parentheses (`E118`).
+* **What it may use:** the same as a function literal in the same place. It gets copies of the variables outside, so it cannot change them, and it can use capabilities only in `scope.spawn` and `scope.on_exit`.
+* **What can be called this way:** a name, a member such as `scope.spawn`, or a call of one. Not an element (`fs[0] g()`) or something in parentheses.
+* **Macros first:** `name:` and `name(args):` are macro calls if there is a macro with that name (2.8). A call of a method is always a function call.
+* **In headers:** the `Block` behind `if`, `while`, `for` and `match` belongs to that statement (above), so there only `f g(x)` works: `if any_of(3) check(url):`.
+
+`catch` looks the same and is part of the language, because `return` and `?` in its `Block` leave the function around it. In a function that runs later, they cannot.
 
 #### `all` and `any`
 
@@ -712,7 +737,7 @@ macrovalue = NAME BLOCK(any) | NAME '(' {any} ')' BLOCK(any) | NAME ['(' {any} '
 
 A statement or item starting with an unreserved name and ending in a `Block` is a macro call, unless it begins with `place assignop` (so `x = match a:` is an assignment, while `with_lock(mu):` or `unless ready:` is a macro call). The compiler also expands `name(args)` in expression, type, or statement position when `name` resolves to a macro.
 
-Two forms look like a macro call and may be function calls: `name(args):`, if no macro has that name, and `ui.name(args):`, always. The unexpanded tree shows the first as a `macrocall`.
+Some forms look like a macro call and may be [function calls](#calls-without-parentheses): `name:` and `name(args):`, if no macro has that name, and so may `scope.on_exit:`. `ui.name(args):` always is one. The unexpanded tree shows the others as a `macrocall`.
 
 **As a value**, a macro call stands wherever an expression can: `let config = table:`, `return html!:`, `db.query(sql"...")`. The value is the last expression that the macro returns. Its other arguments stand in parentheses; the free form (`unless x > 3:`) is for statements.
 
@@ -904,16 +929,14 @@ cap Scope:
 fn fetch_all(urls: [Str], out: Chan<Str>):
   with scope = Scope.default()
   for url in urls:
-    scope.spawn(fn():
-      out.send(render(url))
-    )
+    scope.spawn out.send(render(url))
 ```
 
 * **Lifetime:** Leaving the block around the `with` waits until every task of the scope has finished, whether the block ends normally, through `return`, `break` or `continue`, or through `?`. A task never outlives its scope.
 * **Signatures:** A function that starts tasks in its caller's scope takes `scope: cap Scope`, which can be auto-threaded. A function that binds `Scope.default()` itself needs no parameter, because all of its tasks end before it returns.
 * **Captures:** A task is an ordinary function value. It gets its own copy of every variable it uses, `var` or not, so tasks never share a variable. Channels and locks are the way to share something (below).
-* **Capabilities:** The function literal written directly in `scope.spawn(...)` may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7), except the one in `scope.on_exit(...)`. The rules are below.
-* **Results:** `spawn` returns `()`. Results travel through channels.
+* **Capabilities:** The function written directly behind `scope.spawn`, with or without parentheses, may use capabilities from outside, by name or through auto-threading. No other function value may (section 2.7), except the one in `scope.on_exit(...)`. The rules are below.
+* **Results:** `spawn` gives a `Task` with the result, see [below](#results-of-tasks). What a task finds on its way travels through channels.
 * **Threads:** Tasks are light, so a program can have many thousands. They share a few threads of the system, as many as there are cores. A task that waits for a channel, a connection or the clock makes room for others, and may go on in another thread. One that computes for long, or waits for a file or for C code, does not hold up the rest: another thread takes over.
 * **Stack:** A task has 1 MiB for its calls. One that goes deeper stops the program. The 1 MiB is only an address range: the system gives memory to a stack when the task first uses it, in pages of 4 KiB on most Linux systems and 16 KiB on macOS. A task that waits therefore takes at least one page, and keeps every page that its deepest call has touched until it ends. The stack of a task that ended is used again by the next one. Up to 256 unused stacks stay ready, and the memory of the others goes back to the system within a few seconds. None of these numbers can be set.
 * **`Scope.threads()`:** gives every task a thread of its own, with the stack that the system gives to threads. It stands in the same place as `Scope.default()`, and is for C libraries that insist on one thread, and for calls that go very deep.
@@ -921,15 +944,32 @@ fn fetch_all(urls: [Str], out: Chan<Str>):
 * **Scopes in tasks:** `Scope.default()` inside a task uses the scheduler of that task.
 * **Other handlers:** `Scope` can be handled like any capability. A handler whose `spawn` calls `task()` runs the tasks one after the other, which makes tests repeatable.
 
+#### Results of Tasks
+
+```water
+fn prices(net: cap Net) -> Int | http.HttpErr:
+  with scope = Scope.default(at_once: 2)
+  let hotel = scope.spawn price("hotel")
+  let flight = scope.spawn price("flight")
+  let car = scope.spawn price("car")
+  hotel.join()? + flight.join()? + car.join()?
+```
+
+* **`Task<T>`:** what `scope.spawn` gives if something uses its value. `T` is the type that the function gives, with its errors. Without a use, as in `scope.spawn work()` on a line of its own, there is no `Task` and nothing is kept.
+* **`join()`** waits until the task has its result, and moves it out. So it can be called once, and a second call is an error (`E106`, `E107`). Tasks can be put into a list, passed on and returned.
+* **Errors:** An error of a task is part of its result, and nothing happens by itself. `a.join()?` leaves the block, and the end of the scope waits for the other tasks, which run to their end. `scope.cancel()` in front of the `return` ends them early. A task whose result can be an error has to be used, as any such value (`E139`); `let _ = scope.spawn work()` ignores it.
+* **No result:** A task that crashed inside a `catch`, or that `scope.cancel()` ended, has none. `join` crashes then, and says so.
+* **`at_once: n`:** At most `n` tasks of the scope run at the same time. `Scope.default(at_once: n)` and `Scope.threads(at_once: n)` take it, and any `Int` from 1 works. `spawn` never waits: tasks above the limit start in the order of their `spawn` when others end. They have no stack until then.
+* **Waiting for each other:** A task that waits in `join` for a task of the same scope lends its place to another one, so tasks can start tasks and join them with any limit. Every other wait keeps the place, such as one for a channel, or for a task of a scope inside. With a limit, a task must not wait in this way for one that has not started.
+* **Other handlers:** A `Task` gets its result however the handler runs the function. If a handler does not run it at all, `join` crashes.
+
 #### Capabilities in Tasks
 
 ```water
 fn serve(jobs: [Job], io: cap Stdio):
   with scope = Scope.default()
   for job in jobs:
-    scope.spawn(fn():
-      io.print(run(job))
-    )
+    scope.spawn io.print(run(job))
 ```
 
 Two rules keep this safe. Both are checked at compile time, and both follow a capability through parameters, auto-threading, bundles, `with name = value` and other handlers:
@@ -1104,13 +1144,11 @@ Leaving a scope waits for its tasks. `scope.cancel()` ends them, when their resu
 fn quick_page(url: Str, limit: Int, net: cap Net, clock: cap Clock) -> Str?:
   let found = Chan.new<Str?>(2)
   with scope = Scope.default()
-  scope.spawn(fn():
+  scope.spawn:
     let _ = found.send(page(url))
-  )
-  scope.spawn(fn():
+  scope.spawn:
     clock.sleep(limit)
     let _ = found.send(None)
-  )
   let first = found.recv() ?? None
   scope.cancel()  # the slower one is not needed any more
   first
@@ -1250,7 +1288,7 @@ Grammar test tree notation:
 | `(let x (: T) e)` | Declaration (`(: T)` omitted when untyped) |
 | `(call f a (: label b))` | Call |
 | `(call (! (. x f)) a)` | Call that changes its receiver |
-| `(call f a (block (do s ...)))` | Call with a block as its last argument |
+| `(call f a (block (do s ...)))` | Call with a block or another call that runs later as its last argument |
 | `(=> (x ...) (do e))` | Short function |
 | `(text "a" e ...)` | Text with values |
 | `(inst F T ...)` | Type application |
@@ -1278,7 +1316,7 @@ Grammar test tree notation:
 4. Parameter modes follow the colon (`cfg: inout Config`).
 5. Calls of mutating methods are marked with `!` (`items.push!(3)`), and changed arguments with `&`.
 6. Struct construction uses labeled calls (`Point(x: 1, y: 2)`), leaving `{ }` to macros and to holes in text.
-7. Tasks are started with `scope.spawn(...)`, where `scope: Scope`. `with scope = Scope.default()` waits for them at the end of its block.
+7. Tasks are started with `scope.spawn work()`, where `scope: Scope`. `with scope = Scope.default()` waits for them at the end of its block.
 8. Match arms use `pattern -> expr` or a block, and a bare name is a declared type or constant, never a binding.
 9. Property tests use `test "name" (xs: [Int]):`.
 10. Scoped capabilities (`cap` + `with`) are parameters, never ambient dynamic scope, so every signature shows its effects. A call may leave out trailing capabilities, which are then found by lexical scope (2.7). Call sites therefore do not always show them.

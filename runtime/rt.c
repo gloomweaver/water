@@ -77,6 +77,7 @@ typedef struct Here {
   // For `catch`: the innermost one, where a crash goes, the heap of this task, the open scopes and arenas, and what the functions below need
   struct Catch *catch_; struct Base *base_; struct Nest *nest_; struct Exits *scopes_; Arena *arenas_; struct Move *move_; int abroad_, ended_, loose_;
   struct Hold *held_;  // the lock that this task has, see `rt_lock_enter`
+  struct Chan *promised_; struct Scope *turn_;  // the results whose tasks are about to start, see `rt_task_new`; and the scope with `at_once` in which this task has a place
   int quiet_, last_;  // in a cleanup, which may wait even while all else ends; and in `main`, which ends after the others
   struct Runner *runner_; struct Home *home_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
   const char *took_from_; int64_t took_left_, took_room_; int took_ok_, took_depth_; char failure_[4096];
@@ -1315,10 +1316,12 @@ void __sanitizer_finish_switch_fiber(void *fake, const void **bottom, size_t *si
 typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued, changes; int64_t turn; } Wait;
 typedef struct Line { Wait *first, *last; int64_t turns; } Line;
 
-typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; } Scope;
+// `most` is how many tasks run at once, or 0, and `busy` how many do. The others are in `later`. A task that waits for the result of another one in `back` needs a place again.
+typedef struct Later { struct Later *next; void (*run)(Fn *); Fn f; int quiet, last; struct Chan *result; } Later;
+typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; int64_t most, busy; Line back; Later *later, **later_end; } Scope;
 // Stands at the top of its own stack.
 typedef struct Task {
-  struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; int quiet, last; _Atomic(struct Held *) held;
+  struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; int quiet, last; struct Chan *result; _Atomic(struct Held *) held;
   int64_t conn; struct Desc *desc; int fd, again, why, keeps; int64_t limit, gives;  // for a task that has a connection, see `rt_net_again`
   char mine[offsetof(Here, runner_)];
 #ifdef FIBER_ASAN
@@ -3036,7 +3039,8 @@ static void pool_close(Pool *p) { pthread_mutex_lock(&p->lock); p->closed = 1; p
 
 // ---- scopes
 
-typedef struct Thread { struct Thread *next; pthread_t th; struct Scope *in; void (*run)(Fn *); Fn f; int quiet, last; } Thread;
+typedef struct Thread { struct Thread *next; pthread_t th; struct Scope *in; void (*run)(Fn *); Fn f; int quiet, last; struct Chan *result; } Thread;
+static void result_end(struct Chan *c); static struct Chan *result_of(Fn *f, Scope *s); static void promises_end(struct Chan *last); static void place_free(Scope *s);
 static NOINLINE int begins_again(Fn *f) { Runner *w = runner(); return w && w->now && f == &w->now->f && w->now->again; }
 static NOINLINE void run_fn(void (*run)(Fn *), Fn *f) { run(f); if (!begins_again(f)) rt_fn_drop(f); }
 // What a task does. Its own scopes end here if it crashes inside a catch, or has to end. Returns 0 then.
@@ -3044,7 +3048,7 @@ static NOINLINE int run_top(void (*run)(Fn *), Fn *f, Catch *c, int quiet, int l
   if (!c && !stoppable) { run_fn(run, f); return 1; }
   volatile int done = 0; Base b; b.calls = 0; b.scopes = 0; b.arenas = b.arena = 0; b.dirs = 0; b.held = 0; b.quiet = quiet;
   Here *h = here(); h->catch_ = c; h->base_ = &b; h->quiet_ = quiet; h->last_ = last;
-  if (!must_end(h) && !_setjmp(b.at)) { run_fn(run, f); done = 1; }
+  if (!must_end(h) && !_setjmp(b.at)) { run_fn(run, f); done = 1; } else promises_end(0);
   h = here(); Nest *k = h->nest_; h->catch_ = 0; h->base_ = 0; h->nest_ = 0; h->quiet_ = h->last_ = 0;
   if (k) { pthread_mutex_lock(&c->table_lock); k->idle = c->idle; c->idle = k; pthread_mutex_unlock(&c->table_lock); }
   return done;
@@ -3052,7 +3056,11 @@ static NOINLINE int run_top(void (*run)(Fn *), Fn *f, Catch *c, int quiet, int l
 static void *thread_main(void *p) {
   Thread *t = p; Scope *s = t->in;
   if (rt_thread_begins) rt_thread_begins();
-  run_top(t->run, &t->f, s->in, t->quiet, t->last); free(sb); free(io); free(spare); pages_leave();
+  here()->turn_ = s->most ? s : 0;
+  run_top(t->run, &t->f, s->in, t->quiet, t->last);
+  if (t->result) result_end(t->result);
+  if (here()->turn_) place_free(s);
+  free(sb); free(io); free(spare); pages_leave();
   if (rt_thread_ends) rt_thread_ends();
   pthread_mutex_lock(&s->lock);
   t->next = s->done; s->done = t; if (!--s->running) line_wake_all(&s->ended);
@@ -3060,7 +3068,7 @@ static void *thread_main(void *p) {
   return 0;
 }
 static void task_main(Task *t) {
-  switched_in(t); Runner *r;
+  switched_in(t); Runner *r; here()->turn_ = t->in->most ? t->in : 0;
   if (t->desc) { unhold(&t->desc->held); atomic_store_explicit(&t->desc->reader, 0, memory_order_relaxed); t->why = t->desc->late ? 2 : 1; t->keeps = 1; }
   for (int go = 1; go;) {
     t->again = 0;
@@ -3076,6 +3084,8 @@ static void task_main(Task *t) {
     break;
   }
   if (t->keeps) { t->keeps = 0; sock_put(t->conn); }
+  if (t->result) result_end(t->result);
+  if (here()->turn_) place_free(t->in);
   leave_task(t); Scope *s = t->in; r = runner();
   pthread_mutex_lock(&s->lock);
   if (!--s->running) line_wake_all(&s->ended);
@@ -3093,29 +3103,60 @@ Scope *rt_scope_pool(Pool *p) { Scope *s = rt_scope_new(); s->threads = 0; s->po
 static void join_all(Thread *t) { while (t) { Thread *k = t->next; pthread_join(t->th, 0); free(t); t = k; } }
 // What `main` starts after the other tasks had to end may go on as long as `main` itself.
 static int late(void) { return stopping == 1 && here()->last_; }
-static void thread_new(Scope *s, void (*run)(Fn *), Fn *f) {
+static void thread_new(Scope *s, Later *x) {
   Thread *t = calloc(1, sizeof *t); if (!t) die_oom();
-  t->f = *f; t->run = run; t->in = s; t->quiet = here()->quiet_; t->last = late();
+  t->f = x->f; t->run = x->run; t->in = s; t->quiet = x->quiet; t->last = x->last; t->result = x->result;
   pthread_mutex_lock(&s->lock);
-  Thread *done = s->done; s->done = 0; s->running++;
+  Thread *done = s->done; s->done = 0;
   // Under the lock, so that nobody joins the thread before `th` is set.
   int e = pthread_create(&t->th, 0, thread_main, t);
   if (e) { fprintf(stderr, "cannot start a task: %s\n", strerror(e)); exit(1); }
   pthread_mutex_unlock(&s->lock);
   join_all(done);
 }
+static void launch(Scope *s, Later *x) {
+  if (s->threads) { thread_new(s, x); return; }
+  Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
+  Task *me = parkable(); if (me && me->gives) { t->conn = me->gives; me->gives = 0; }
+  t->f = x->f; t->run = x->run; t->in = s; t->pool = s->pool; t->quiet = x->quiet; t->last = x->last; t->result = x->result; if (t->pool) t->id = slot_new(t);
+  t->sp = first_frame((char *)t, t, task_main, rt_task_entry);
+  ready(t);
+}
 // The task gets its own copy of everything the function captured.
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   for (Catch *c = s->in; c; c = c->outer) c->shared = 1;
-  Fn mine; Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); rt_fn_copy(&mine, f); side_back(here_); rt_arena_set(old);
-  if (s->threads) { thread_new(s, run, &mine); return; }
-  pthread_once(&tasks_once, tasks_start);
-  Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
-  Task *me = parkable(); if (me && me->gives) { t->conn = me->gives; me->gives = 0; }
-  t->f = mine; t->run = run; t->in = s; t->pool = s->pool; t->quiet = here()->quiet_; t->last = late(); if (t->pool) t->id = slot_new(t);
-  t->sp = first_frame((char *)t, t, task_main, rt_task_entry);
-  pthread_mutex_lock(&s->lock); s->running++; pthread_mutex_unlock(&s->lock);
-  ready(t);
+  Later x = {.run = run, .quiet = here()->quiet_, .last = late(), .result = result_of(f, s)};
+  Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); rt_fn_copy(&x.f, f); side_back(here_); rt_arena_set(old);
+  if (!s->threads) pthread_once(&tasks_once, tasks_start);
+  pthread_mutex_lock(&s->lock); s->running++;
+  int wait = s->most && s->busy == s->most;
+  if (wait) {
+    Later *k = malloc(sizeof *k); if (!k) die_oom();
+    *k = x; if (!s->later) s->later_end = &s->later;
+    *s->later_end = k; s->later_end = &k->next;
+  } else if (s->most) s->busy++;
+  pthread_mutex_unlock(&s->lock);
+  if (!wait) launch(s, &x);
+}
+void rt_scope_most(Scope *s, const char *pos, int64_t n) {
+  if (n < 1) { char b[80]; rt_fail(pos, b, snprintf(b, sizeof b, "`at_once` must be at least 1, not %lld", (long long)n)); }
+  s->most = n;
+}
+// A task ended, or waits for the result of another one. Those that had a place before come first.
+static void place_free(Scope *s) {
+  here()->turn_ = 0; pthread_mutex_lock(&s->lock);
+  Later *k = 0;
+  if (s->back.first) line_wake(&s->back);
+  else if ((k = s->later)) s->later = k->next;
+  else s->busy--;
+  pthread_mutex_unlock(&s->lock);
+  if (k) { launch(s, k); free(k); }
+}
+static void place_take(Scope *s) {
+  pthread_mutex_lock(&s->lock); Wait w = {0}; int ended = 0;
+  if (s->busy < s->most) s->busy++; else { line_add(&s->back, &w); ended = line_wait_as(&s->back, &s->lock, &w); }
+  pthread_mutex_unlock(&s->lock); if (ended) raise_crash();
+  here()->turn_ = s;
 }
 static void wait_for_tasks(Scope *s) {
   pthread_mutex_lock(&s->lock);
@@ -3340,6 +3381,60 @@ void rt_chan_recv(Chan **a, void *o, int64_t wait) {
   pthread_mutex_unlock(&c->lock);
   if (got && c->drop && here()->catch_) move_value(c->drop, o, &(Move){.in = 1});
 }
+// The result of a task: a channel for one value, which is never empty again while there is a second handle. The task has a handle as long as `waits` is 1,
+// and `word` is its scope, once it has started. Until `rt_task_told`, `head` is the result that was promised before: a handler for `Scope` may start other tasks first,
+// or run the function in its place.
+void rt_task_new(Chan **o, int64_t size, void (*drop)(void *)) {
+  rt_chan_new(o, "", 1, size, drop); Chan *c = *o;
+  c->handles = 2; c->waits = 1; Here *h = here(); c->head = (int64_t)h->promised_; h->promised_ = c;
+}
+// What a handler for `Scope` did not start has nobody to tell when it ends. After a crash in the handler, this is for all that came after `last`.
+static void promises_end(Chan *last) {
+  Here *h = here();
+  for (Chan *c; (c = h->promised_) != last;) { h->promised_ = (Chan *)c->head; c->head = 0; if (!c->word) result_end(c); }
+}
+void rt_task_told(Chan **a) { promises_end((Chan *)(*a)->head); }
+// The result that the function brings: it has a handle.
+static Chan *result_of(Fn *f, Scope *s) {
+  for (Chan *c = here()->promised_; c && f->env; c = (Chan *)c->head)
+    if (!c->word) for (int64_t i = 0; i < f->env->type->size / 8; i++) if (((void **)f->env)[i] == c) { c->word = (int64_t)s; return c; }
+  return 0;
+}
+// The end of the task. If it had to end early, there is no result.
+static void result_end(Chan *c) {
+  pthread_mutex_lock(&c->lock);
+  c->waits = 0; c->closed = 1; line_wake_all(&c->not_empty); int64_t left = --c->handles;
+  pthread_mutex_unlock(&c->lock);
+  if (!left) { c->handles = 1; chan_leave(c); }
+}
+// Moves the value at `v` into the result. The handle at `a` is gone then, so that the last `join` can take the value and needs no copy.
+void rt_task_give(Chan **a, void *v) {
+  Chan *c = *a; if (!c) return;
+  Catch *k = here()->catch_; *a = 0;
+  if (k) { if (c->drop) move_value(c->drop, v, &(Move){0}); forgotten(k, (uintptr_t)c | 1); }
+  pthread_mutex_lock(&c->lock);
+  memcpy(c->slots, v, c->size); c->n = 1; line_wake_all(&c->not_empty); int64_t left = --c->handles;
+  pthread_mutex_unlock(&c->lock);
+  if (!left) { c->handles = 1; chan_leave(c); }
+}
+void rt_task_join(Chan **a, void *o, void (*copy)(void *, void *), Str *at) {
+  may_wait("`join` can wait"); may_end_now();
+  Chan *c = *a; Scope *s = here()->turn_; const char *why = 0;
+  pthread_mutex_lock(&c->lock);
+  if (!c->n && s && c->word == (int64_t)s) { pthread_mutex_unlock(&c->lock); place_free(s); pthread_mutex_lock(&c->lock); } else s = 0;
+  while (!c->n && !why) {
+    if (c->closed) why = "this task did not run to its end, so it has no result";
+    else if (c->handles == 1) why = "this task did not run to its end, so it has no result";
+    else { Wait w = {0}; line_add(&c->not_empty, &w); if (line_wait_as(&c->not_empty, &c->lock, &w)) { pthread_mutex_unlock(&c->lock); raise_crash(); } }
+  }
+  int last = c->handles == 1 + c->waits;
+  if (!why && !last) { here()->loose_++; Arena *old = rt_arena_set(0); if (copy) copy(o, c->slots); else memcpy(o, c->slots, c->size); rt_arena_set(old); here()->loose_--; }
+  if (!why && last) { memcpy(o, c->slots, c->size); c->n = 0; }
+  pthread_mutex_unlock(&c->lock);
+  if (why) rt_fail(at->p, why, strlen(why));
+  if (last && c->drop && here()->catch_) move_value(c->drop, o, &(Move){.in = 1});
+  if (s) place_take(s);
+}
 int64_t rt_chan_state(void) { return chan_state; }
 void rt_chan_close(Chan **a) {
   Chan *c = *a;
@@ -3456,7 +3551,7 @@ void rt_lock_set(Chan **a, void *v) {
 // ---- catch
 
 static NOINLINE int64_t run_caught(Caught *x, int shield) {
-  Catch c; Base b; Here *h = here(); Catch *outer = h->catch_; Base *base = h->base_; Nest *nest = h->nest_;
+  Catch c; Base b; Here *h = here(); Catch *outer = h->catch_; Base *base = h->base_; Nest *nest = h->nest_; struct Chan *promised = h->promised_;
   catch_begin(&c, outer, shield, x->max, x->where);
   b.calls = h->callbacks_; b.scopes = h->scopes_; b.arenas = h->arenas_; b.arena = h->current_; b.dirs = h->frames_; b.held = h->held_; b.quiet = h->quiet_;
   int64_t how; Move m = {0, outer, nest};
@@ -3466,7 +3561,7 @@ static NOINLINE int64_t run_caught(Caught *x, int shield) {
     void (*drop)(void *) = how == 0 ? x->drop_out : how == 2 ? x->drop_back : 0;
     if (drop) move_value(drop, how ? x->back : x->out, &m);
     nest = m.nest;
-  } else { how = 1; nest = m.nest; }
+  } else { how = 1; nest = m.nest; promises_end(promised); }
   catch_end(&c); h = here();
   h->catch_ = outer; h->base_ = base; h->nest_ = nest;
   // If the crash was further outside, or all has to end, it goes on there.
