@@ -558,6 +558,80 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
   st.first = again.tank = () => on.tank(cur.tank);
 }
 
+// Proofs. A search for 10, the list with which the compiler shows what is wrong, and the two numbers that Z3 finds
+{
+  const BAD = ERR.sorted_bad.match(/xs = \[(.*?)\]\s+x = (-?\d+)/),
+    PAIR = ["x1", "x2"].map((x) => ERR.middle.match(`\\(${x} (\\d+)\\)`)[1]),
+    LIST = [2, 3, 5, 7, 9, 12, 14, 17],
+    few = BAD[1].split(", ").map(Number),
+    // The list, what is looked for, and where low, high and mid are
+    AT = [
+      [LIST, 10, 0, 8],
+      [LIST, 10, 5, 8, 4],
+      [LIST, 10, 5, 5],
+      [few, +BAD[2], few.length, few.length, few.length],
+      // Not to scale, or the first one could not be seen
+      [[5, 85, 92], 85, 3, 3],
+    ],
+    names = [`a = ${PAIR[0]}`, `b = ${PAIR[1]}`, "a + b"],
+    // The number at the bottom, so that glasses for negative ones have a height, too
+    base = (xs, x) => (Math.min(...xs, x) > 0 ? 0 : Math.min(...xs, x) - 3),
+    sign = (n) => ("" + n).replace("-", "\u2212"),
+    box = $("#stairs .steps");
+  let full = [], // when each glass began to fill
+    was;
+  const st = film($("#stairs canvas"), "stairs", () => {
+    const [xs, x] = AT[cur.proof],
+      high = (v) => (v - base(xs, x)) / (Math.max(...xs, x) - base(xs, x));
+    return [xs.length + (xs == few), high(x), ...xs.flatMap((v, k) => [high(v), prog(full[k], 0.6)])];
+  }, 2400);
+  const SAY = [
+    stamp("true") + "nothing was looked at. both sides are empty, so nothing in them is wrong.",
+    stamp("still true") + "9 is less than 10. the list is sorted, so all before it are less, too. low goes behind it.",
+    stamp("true at the end") + "the sides meet, and 10 is in neither. so <code>None</code> is right, for every sorted list.",
+    stamp("fails") + `one character too much. when low and high meet, the loop goes on and wants xs[${few.length}], which is not there.`,
+    stamp("sat") + "found two. with <code>a + (b - a) / 2</code>, each question like this gets <code>unsat</code>: there are none. that is the proof.",
+  ];
+  $("#proofsay").innerHTML = SAY.map((s) => `<p class="say">${s}</p>`).join("");
+  $("#prooferr").innerHTML = errhtml(ERR.sorted_bad).replace("FAIL", "<b>$&</b>");
+  for (const e of $$(".proven")) e.innerHTML = errhtml(ERR.sorted).replace("(proven)", "<b>$&</b>");
+  const [version, ...asked] = ERR.middle.split("\n");
+  $("#proofs .app span").textContent = version;
+  $("#z3").innerHTML = esc(asked.join("\n"))
+    .replace(/^;.*|\u2026/gm, '<i class="note">$&</i>')
+    .replace(/^sat$/m, stamp("sat"));
+  on.proof = (i) => {
+    const [xs, x, low, high, mid] = AT[i],
+      places = xs.length + (xs == few),
+      left = (k) => 4.5 + (91 * k) / places,
+      known = (k) => k < low || k >= high;
+    if (xs != was) {
+      full = [];
+      box.innerHTML = xs.map((v, k) => `<span style="left:${left(k + 0.5)}%;top:82%" class="${i == 4 && k == 2 ? "bad" : ""}">${i == 4 ? names[k] : sign(v)}</span>`).join("") +
+        (xs == few ? `<span class="bad" style="left:${left(few.length + 0.5)}%;top:82%">?</span>` : "") +
+        `<span class="want" style="left:${left(0)}%;top:${78 - (62 * (x - base(xs, x))) / (Math.max(...xs, x) - base(xs, x))}%">${i == 4 ? "the largest Int" : "x = " + sign(x)}</span>` +
+        '<span class="mid"></span><span class="at"></span><span class="at high"></span>';
+      was = xs;
+    }
+    // One after another, from the outside to where the sides end
+    const start = now() + 0.35;
+    xs.forEach((_, k) => (full[k] = known(k) ? Math.min(full[k] ?? Infinity, start + 0.09 * (k < low ? k : xs.length - 1 - k)) : Infinity));
+    const [a, b] = $$(".at", box);
+    a.hidden = b.hidden = i == 4;
+    a.textContent = "low";
+    b.textContent = "high";
+    a.style.left = left(low) + "%";
+    b.style.left = left(high) + "%";
+    const m = $(".mid", box);
+    m.textContent = mid == null ? "" : "mid";
+    m.style.cssText = `left:${left((mid ?? 0) + 0.5)}%;top:91%`;
+    m.classList.toggle("bad", i == 3);
+    $$("#proofsay p").forEach((p, k) => (p.style.visibility = k == i ? "" : "hidden"));
+    touch();
+  };
+  st.first = () => on.proof(cur.proof);
+}
+
 // Capabilities
 {
   const D = $$(".dev span"),

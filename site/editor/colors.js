@@ -2,6 +2,7 @@
 // macros. Punctuation is p.
 const ANYWHERE = new Set("fn let var if else then for in while return match with cap catch inout sink quote is or and not true false break continue comptime as impl private".split(" "));
 const AT_THE_START = new Set("struct error enum type const macro import routes test".split(" ")); // of a line, elsewhere they are names
+const EACH = /^[ ]+[A-Za-z_]\w*[ ]+in\b/; // behind `all` and `any`, which are names elsewhere
 const RAW = /\b[A-Za-z_]\w*!:[ ]*$/; // the block under it is text with holes
 const WORDS = /(?<c>#(?![A-Za-z_]).*)|(?<k>#[A-Za-z]\w*)|(?<open>")|(?<s>'(?:\\.[^'\n]*|[^'\\\n])')|(?<n>\b\d\w*(?:\.\d\w*)?)|(?<f>@\w+|\b[A-Za-z_]\w*!(?=[(:]))|(?<word>[A-Za-z_]\w*)|(?<brace>[{}])/g;
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
@@ -50,7 +51,7 @@ function water(text, at = 0, hole = false) {
       const line = text.slice(text.lastIndexOf("\n", m.index - 1) + 1, m.index), rest = text.slice(at, at + 200);
       const member = line.endsWith(".") && !line.endsWith("..");
       const label = /^:[ ]+\S/.test(rest) && word !== "true" && word !== "false";
-      const key = !member && !label && (ANYWHERE.has(word) || (AT_THE_START.has(word) && !line.trim() && /^[ ]+[A-Za-z_"$]/.test(rest)));
+      const key = !member && !label && (ANYWHERE.has(word) || (AT_THE_START.has(word) && !line.trim() && /^[ ]+[A-Za-z_"$]/.test(rest)) || (/^a(?:ll|ny)$/.test(word) && EACH.test(rest)));
       const name = /\bfn[ ]+$|^[ ]*macro[ ]+$/.test(line) || /^\(|^<[\w[(][^()\s=]*>\(/.test(rest);
       out.push(key ? span("k", word) : name ? span("f", word) : word);
     } else out.push(span(g.c ? "c" : g.k ? "k" : g.s ? "s" : g.n ? "n" : "f", word));

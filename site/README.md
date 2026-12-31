@@ -15,6 +15,7 @@ It also needs `node`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER`, 
 
 * `programs/` has the code on the page. An excerpt is what stands between `# @name` and `# @end`. Some of the programs run in the page.
   What the compiler, the tests and the tasks print is recorded by `build.water`.
+  `sorted.txt` and `sorted_bad.txt` have what `water test` prints with Z3, and `middle.txt` what the compiler asks it. If `z3` is there, the build checks that both and the proofs are still right.
 * `page/` has the text, the style and the script. `art.water` draws the pictures, one after another, whenever the page asks for one.
   * A picture is a list of shapes, a `Sheet` of `ink.water`, which also has the light, the grain and the materials. `liquid.water` moves the liquid.
   * `shapes.water` has a function for each shape that gives the color of a pixel. `@shader`, a macro in `shader.water`, makes a program for the GPU of them, in GLSL for WebGL and in WGSL for WebGPU.

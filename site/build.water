@@ -367,7 +367,7 @@ fn says(set: Setup, command: Str, name: Str, shown: Str, fs: cap Fs, proc: cap P
     if common.group(m, 1) == name then "{shown}.water:{line - skip}" else m.text
   )
 
-fn messages(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
+fn messages(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> json.Json | common.Fail:
   let ugly = "{set.out}/ugly.water"
   fs.write(ugly, region(set, "ugly", "ugly")? + "\n")?
   let _ = proc.output([set.water, "fmt", ugly])?
@@ -375,12 +375,80 @@ fn messages(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
     common.member("menu_b", says(set, "check", "menu_b", "menu")?),
     common.member("duck_bad", says(set, "check", "duck_bad", "duck")?),
     common.member("arena_bad", says(set, "check", "arena_bad", "words")?),
+    common.member("middle", questions(set)?),
     common.member("tool0", says(set, "run", "hello", "")?),
     common.member("tool1", says(set, "check", "tap", "tap")?),
     common.member("tool2", says(set, "test", "hello", "")?),
     common.member("tool3", says(set, "lint", "lint_demo", "depth")?),
-    common.member("tool4", fs.read(ugly)?.trim())
+    common.member("tool4", fs.read(ugly)?.trim()),
+    ..proofs(set)?
   ])
+
+# What `water test` says about the search and the wrong one, from sorted.txt and sorted_bad.txt. With Z3 it looks if that is still so, and if the
+# other proofs of the page hold.
+fn proofs(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
+  let good = fs.read("site/programs/sorted.txt")?.trim()
+  let bad = fs.read("site/programs/sorted_bad.txt")?.trim()
+  if proc.capture(["z3", "--version"], "") is Output:
+    # As the page says, `middle` holds without the sum
+    fs.write("{set.programs}/middle_fixed.water", fs.read("site/programs/middle.water")?.replace("(a + b) / 2", "a + (b - a) / 2"))?
+    for name in ["tank_proof", "middle_fixed"]:
+      let text = says(set, "test", name, "")?
+      return common.Failed(msg: text) if not text.contains("(proven)")
+    same("sorted.txt", good, tested(set, "sorted")?)?
+    # Another Z3 can find other values, and with some of them the wrong search never ends. So this looks first which ones it finds.
+    let form = fs.read("site/programs/sorted_bad.water")?.replace("test \"search is right\" (", "fn search_is_right(")
+    fs.write("{set.programs}/sorted_look.water", form)?
+    let found = says(set, "check", "sorted_look", "")?
+    return common.Failed(msg: found) if not found.contains("the index can be outside of the list")
+    if found.contains(re"\n +x = ".replace(re"xs = .*\n +x = \S+".find(bad).expect("has values").text, ", x = ")):
+      same("sorted_bad.txt", bad, tested(set, "sorted_bad")?)?
+  [common.member("sorted", good), common.member("sorted_bad", bad)]
+fn tested(set: Setup, name: Str, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
+  "$ water test search.water\n{says(set, "test", name, "search")?}"
+fn same(file: Str, old: Str, new: Str) -> () | common.Fail:
+  return common.Failed(msg: "{file} has changed:\n{new}") if new != old
+# What the compiler asks Z3 about `a + b`, and the answer, from middle.txt. With Z3 it looks if that is still so.
+fn questions(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> Str | common.Fail:
+  let text = fs.read("site/programs/middle.txt")?.trim()
+  let version = proc.capture(["z3", "--version"], "") else(_):
+    return text
+  # A program in the place of Z3 that only says what it was asked. `water test` shows that.
+  let dir = "{set.out}/ask"
+  path.make_dirs(dir)?
+  fs.write("{dir}/z3", "#!/bin/sh\ncat >&2\n")?
+  let _ = proc.output(["chmod", "+x", "{dir}/z3"])?
+  let asked = proc.execute(Command(words: [set.water, "test", "middle.water"], dir: set.programs, env: ["PATH={dir}:{env.get("PATH") ?? ""}"]))?
+  let all = "{asked.out}{asked.err}"
+  let from = all.find("(set-option") ?? 0
+  let input = all[from..(all.find("(echo \"#end\")") ?? from)]
+  let answer = proc.capture(["z3", "-in", "-smt2"], input)?.out
+  let new = shorter(version.out, input, answer)
+  let numbers = re"^Z3 .*|\(x\d+ \d+\)"
+  if numbers.replace(new, "") != numbers.replace(text, ""):
+    return common.Failed(msg: "middle.txt has changed:\n{new}")
+  text
+# The first question of a proof: what it is about, without the lines that say how large an `Int` can be, and the answer. `…` is where something is left out.
+fn shorter(version: Str, input: Str, answer: Str) -> Str:
+  let lines = input.split("\n")
+  let values = lines.filter(l => l.starts_with("(declare-const "))
+  let ask = lines.position(l => l.contains("(echo \"#1\")")) ?? 0
+  let known = lines[(lines.position(l => l.contains("(declare-const x2")) ?? 0) + 2..ask].filter(l => not l.starts_with("(push)"))
+  let question = lines[ask].replace("(push)(echo \"#1\")", "").replace("(check-sat)", "")
+  let said = answer[(answer.find("#1\n") ?? 0) + 3..]
+  [
+    version.split(" ")[0..3].join(" ").replace(" version", ""),
+    "; a and b",
+    values.join(" …\n") + " …",
+    "; what `assume` says",
+    known[0..known.len() - 1].join("\n"),
+    "; a + b",
+    known[known.len() - 1],
+    "; can it be too large or too small?",
+    question,
+    "(check-sat)\n",
+    said[0..(said.find("))") ?? 0) + 2]
+  ].join("\n")
 
 # ------------------------------------------------------------- the page
 
