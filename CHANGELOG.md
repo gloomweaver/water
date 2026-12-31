@@ -106,6 +106,8 @@ fixes things.
 * `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files
   itself, in the sandbox of the operating system. `copies` gives a file the name that a build script would give it. `water fetch` downloads them,
   and is the only command that downloads anything. See [docs/c.md](docs/c.md#libraries-of-a-project).
+* C functions that wait can be named below the import, as in `#import "sqlite3.h" as sql:` and `blocking: [sqlite3_step]`. Then another thread runs the other
+  tasks meanwhile. See [docs/c.md](docs/c.md#c-functions-that-wait).
 * `ffi.view(text)` as an argument of a C function gives C the text itself and not a copy. See [docs/c.md](docs/c.md#text).
 * The names of programs in `bins:` can have a `-`.
 * Fewer values are copied. A field that nobody uses again is moved, and so is what a `match`, an `else` or a `for` takes out of a value that nobody else has. `from_json` of

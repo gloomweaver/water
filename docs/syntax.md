@@ -190,7 +190,7 @@ Reserved words cannot name a variable, type, function, or field in a declaration
 file      = {item}
 item      = import | cimport | fn | struct | error | impl | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
-cimport   = '#import' STRING ['as' NAME]
+cimport   = '#import' STRING ['as' NAME] [BLOCK('blocking' ':' '[' [NAME {',' NAME}] ']')]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
 generics  = '<' NAME {NAME} '>'
 param     = 'self' | NAME ':' [mode] type

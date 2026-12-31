@@ -2359,7 +2359,7 @@ void rt_line_wait(void *line, pthread_mutex_t *m, int64_t end) {
   if (w.queued) line_take(l, &w);
   pthread_cond_destroy(&c);
 }
-void rt_block(int on) { if (on) block_begin(); else block_end(); }
+void rt_block(int on) { int e = errno; if (on) block_begin(); else block_end(); errno = e; }
 void rt_net_failed(int e, const char *msg) { fail_with(e, msg); }
 // `d` belongs to the socket from here on.
 int64_t rt_net_add(int fd, const Tls *how, void *tls, void *d) {

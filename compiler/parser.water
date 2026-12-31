@@ -328,6 +328,28 @@ fn alias_name(gs: [Node], at: inout At, into: inout Name?) -> () | Error:
     into = name(gs, &at)?
   ()
 
+# The block of an `#import`, with `blocking: [name, name]`
+fn blocking(gs: [Node], at: inout At) -> [Name] | Error:
+  if not is_kind(gs, at, reader.BLOCK):
+    return []
+  let lines = gs[at.i].kids[at.p].kids
+  at.p += 1
+  var out = []
+  for i in 0..lines.len():
+    var q = at_group(lines, i)
+    if i > 0 or not (is_at(lines, q, 0, "blocking") and is_at(lines, q, 1, ":")):
+      return wrong(lines, q, "G007", "the block of an `#import` has one line: `blocking: [name, name]`")
+    q.p += 2
+    return wrong(lines, q, "G007", "expected a list of C functions") if not is_kind(lines, q, reader.BRACKETS)
+    let names = lines[i].kids[q.p].kids
+    q.p += 1
+    done(lines, q)?
+    for k in 0..names.len():
+      var one = at_group(names, k)
+      out.push!(name(names, &one)?)
+      done(names, one)?
+  out
+
 # `name header: block`, which is a macro call unless the header starts an assignment. `ui.column(gap: 8):` is a method call. Raw
 # blocks stand after a name, or after a name and its arguments. No macro can be called `test`.
 fn is_macro_shaped(ns: [Node]) -> Bool:
@@ -715,8 +737,9 @@ struct Parser:
       at.p += 1
       var alias: Name? = None
       alias_name(gs, &at, &alias)?
+      let waits = blocking(gs, &at)?
       done(gs, at)?
-      return Item(kind: ast.Import(pos: t.pos, path: path, alias: alias, c: true))
+      return Item(kind: ast.Import(pos: t.pos, path: path, alias: alias, c: true, blocking: waits))
     return reader.fail("G001", t.pos, "expected a top-level item") if t.kind != reader.ID
     at.p = 1
     return Item(kind: self.fun!(gs, &at)?) if t.text == "fn"

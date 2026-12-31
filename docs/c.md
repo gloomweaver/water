@@ -294,6 +294,41 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
 
 If C calls from several threads, or several tasks call C, the C code has to be made for that.
 
+## C functions that wait
+
+Tasks share a few threads, one for each core. A C function that waits, for a disk, a lock or the network, keeps its thread meanwhile. Name such functions in a
+block below the import, and another thread runs the other tasks for as long as the call takes:
+
+```water
+#import "unistd.h" as c:
+  blocking: [usleep]
+
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  wait()
+  io.print("done")
+
+fn wait(ffi: cap Ffi.Unsafe):
+  with scope = Scope.default()
+  for _ in 0..200:
+    scope.spawn(fn():
+      c.usleep(100_000)
+    )
+```
+
+```
+done
+```
+
+All 200 tasks wait at the same time, so this takes 0.1 seconds.
+
+* **What to name:** functions that may wait for a tenth of a millisecond or longer, such as `sqlite3_step`. A listed call costs a little more than another one, so
+  leave out those that only compute for a moment.
+* **What happens without it:** nothing breaks. The runtime notices after a few milliseconds that a thread is held up, and moves the other tasks then.
+* The list holds for the whole program, also for other files that import the same function.
+* The function runs in the thread of its task, so it may call back into Water.
+* Each call that waits needs a thread of its own. If thousands of tasks may wait in C at once, limit them, for example with a channel.
+* It makes no difference in tasks that `sched.scope` runs.
+
 ## What C code can reach
 
 The operating system holds the whole program to the capabilities of `main`, C code included. This program does not take `Fs`, so C cannot open the file either:

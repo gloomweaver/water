@@ -1,0 +1,39 @@
+# C functions in a `blocking` list wait without holding up other tasks.
+#import "unistd.h" as c:
+  blocking: [usleep, getpid]
+#import "stdlib.h" as lib:
+  blocking: [qsort]
+
+fn main(io: cap Stdio, clock: cap Clock, ffi: cap Ffi.Unsafe):
+  # 800 tasks that wait 50 times for 5 ms each take about as long as one, and not 200 s shared by the cores. How long 5 ms are depends on the
+  # system: some machines make 40 of them. A busy one gets three tries.
+  var alone = 0
+  var took = 0
+  for _ in 0..3:
+    alone = waits(1)
+    took = waits(800)
+    break if took < alone * 2 + 500.ms
+  io.print(if took < alone * 2 + 500.ms then "together" else "late: {took / 1_000_000} ms, and {alone / 1_000_000} alone")
+  # The result comes back, and C may call back into Water while it counts as waiting.
+  io.print("{c.getpid() > 0}")
+  var xs: [I32] = [5, 3, 9, 1]
+  lib.qsort(&xs, 4, 4, slowly)
+  io.print("{xs}")
+
+# How long it takes until as many tasks have waited
+fn waits(tasks: Int, clock: cap Clock, ffi: cap Ffi.Unsafe) -> Int:
+  let start = clock.monotonic()
+  many(tasks)
+  clock.monotonic() - start
+fn many(tasks: Int, ffi: cap Ffi.Unsafe):
+  with scope = Scope.default()
+  for _ in 0..tasks:
+    scope.spawn(fn():
+      for _ in 0..50:
+        c.usleep(5_000)
+    )
+
+# A task that C has called cannot leave its thread, so it waits there.
+fn slowly(a: CPtr, b: CPtr, ffi: cap Ffi.Unsafe) -> Int:
+  c.usleep(100)
+  Int(ffi.load<I32>(a)) - Int(ffi.load<I32>(b))
