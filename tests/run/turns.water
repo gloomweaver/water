@@ -1,0 +1,35 @@
+# A task whose time is up gets its turn soon, also when each core has tasks that compute for a few milliseconds and are ready again at once
+fn compute(ms: Int, clock: cap Clock) -> Int:
+  let end = clock.monotonic() + ms * 1_000_000
+  var x = 1
+  while clock.monotonic() < end:
+    for i in 0..5_000:
+      x = x *% 31 +% i
+  x
+
+# How many times each of the others computed, on average, while one task woke up `wakes` times
+fn rounds(others: Int, wakes: Int, clock: cap Clock) -> Int:
+  let done = AtomicInt.new(0)
+  let over = AtomicInt.new(0)
+  with scope = Scope.default()
+  for _ in 0..others:
+    scope.spawn(fn():
+      while over.load() == 0:
+        assert compute(3) != 0
+        let _ = done.add(1)
+        clock.sleep(1)
+    )
+  let woken = Chan.new<Int>(1)
+  scope.spawn(fn():
+    for _ in 0..wakes:
+      clock.sleep(1.ms)
+    let _ = woken.send(done.load())
+  )
+  let n = woken.recv() ?? 0
+  over.store(1)
+  n / others
+
+fn main(io: cap Stdio, clock: cap Clock, env: cap Env):
+  # It was about 12 for each time it woke up, and is about 2.
+  let n = rounds(env.cores(), 30)
+  io.print(if n < 180 then "in time" else "late: {n} rounds for 30 times")

@@ -24,6 +24,7 @@ fixes things.
   waited. `Scope.threads()` still gives each task a thread.
 * On macOS, a program that already runs inside the sandbox of something else prints a warning, because the system then does not hold it to its own capabilities. See
   [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
+* A task whose time is up, or whose data came, gets its turn within a few milliseconds, also next to tasks that compute for a few milliseconds each.
 * Each thread watches the connections of its own tasks, so a server with many open connections uses all cores and answers more requests.
 * A connection of `http.serve` that waits for its next request needs no stack: 10,000 of them take about 20 MB in place of 140, and busy ones are answered faster. See
   [docs/details.md](docs/details.md#connections-that-wait).

@@ -1253,7 +1253,7 @@ typedef struct Runner {
   Task *stacks; int stack_count;  // used last here, so they are still near
   _Atomic(Poll *) poll; Queue *into;  // `into` is set while it looks at `poll`
   void *sp; Task *now; pthread_mutex_t *unlock; Task *dead, *again;  // what to do after the switch away from a task
-  _Atomic int64_t turn; int64_t seen; int same; _Atomic int stuck;  // for the watcher
+  _Atomic int64_t turn; int64_t seen; int same; _Atomic int stuck, look;  // for the watcher. `look` asks to look at everything that is ready
   pthread_cond_t wake; struct Runner *asleep; int woken, number; uint32_t dice;
   struct Pool *pool;  // of a thread that asks a scheduler written in Water
 #ifdef FIBER_ASAN
@@ -1543,7 +1543,7 @@ static void *watch(void *p) {
     int on = 0, late = 0; Poll *all[16];
     pthread_mutex_lock(&idle_lock);
     for (int i = 0, n = runner_count; i < n; i++) {
-      Runner *w = runners[i]; int64_t turn = w->turn; int no = 0, was = w->stuck; Poll *k = w->poll;
+      Runner *w = runners[i]; w->look = 1; int64_t turn = w->turn; int no = 0, was = w->stuck; Poll *k = w->poll;
       w->same = turn & 1 && turn == w->seen ? w->same + 1 : 0; w->seen = turn;
       if (k && was && w->same) { w->poll = 0; give(&k->q); poll_leave(k); }
       else if (k && w->same && late < 16) all[late++] = k;
@@ -2025,9 +2025,9 @@ static void rest(Runner *w) {
 }
 static Task *next_task(Runner *w) {
   for (;;) {
-    // From time to time in another order, so that nobody waits forever.
+    // From time to time in another order, so that nobody waits forever. Not only every 128 turns, because 128 long ones can take most of a second.
     int room = active <= cores; Task *t;
-    if (w->turn % 128 == 0) { timers_run(); look_own(w, 0); if ((t = steal(&outside, 1, &w->q)) || (room && ((t = pop_own(w)) || (t = pop(&w->q))))) return t; }
+    if (w->turn % 128 == 0 || w->look) { w->look = 0; timers_run(); look_own(w, 0); if ((t = steal(&outside, 1, &w->q)) || (room && ((t = pop_own(w)) || (t = pop(&w->q))))) return t; }
     t = take_soon(w);
     if (t && !room) { push(&w->q, t, t, 1); t = 0; }
     if (t || (room && ((t = pop(&w->q)) || (t = pop_own(w))))) return t;
