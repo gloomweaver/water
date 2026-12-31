@@ -1,4 +1,4 @@
-// Colors for Water code, as `water` in ../docs.py gives them: k keywords, s strings, n numbers, c comments, f names of functions and
+// Colors for Water code, as `water` in ../code.water gives them: k keywords, s strings, n numbers, c comments, f names of functions and
 // macros. Punctuation is p.
 const ANYWHERE = new Set("fn let var if else then for in while return match with cap arena inout sink quote is or and not true false break continue comptime as impl private".split(" "));
 const AT_THE_START = new Set("struct error type const macro import test".split(" ")); // of a line, elsewhere they are names

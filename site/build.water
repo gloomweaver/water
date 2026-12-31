@@ -1,0 +1,526 @@
+# Makes the page in site/public, from what it puts into target/site: water run site/build.water
+#
+# Run it from the top folder of the repository. README.md says what it needs.
+import common
+import docs
+import editor
+import std.encoding
+import std.json
+import std.path
+import std.regex
+
+# The release that the page is about
+const VERSION = "0.4.0"
+const PUBLIC = "site/public"
+# Some sites need it to find the picture for a link.
+const ADDRESS = "https://water-lang.org"
+const ABOUT = "Water is a small programming language that compiles to native programs, without a garbage collector, a borrow checker or lifetimes to write down."
+const ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-9 0 58 58'%3E%3Cpath fill='%232f8fe3' d='M20 1.5C22 1.5 23.2 4 24.6 6.8 29.6 16.6 40 26.4 40 38.2A20 19.8 0 0 1 0 38.2C0 26.4 10.4 16.6 15.4 6.8 16.8 4 18 1.5 20 1.5Z'/%3E%3C/svg%3E"
+# The programs that run in the page
+const LIVE = "menu search longest tank tank_fixed errs cap"
+const TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
+
+# `water` gives LLVM text, and clang makes wasm64 of it, because Water's addresses have 64 bits. Binaryen turns that into wasm32.
+const TARGET = "--target=wasm64-unknown-unknown -mbulk-memory -msimd128 -mnontrapping-fptoint -msign-ext -O2"
+const FEATURES = "--enable-memory64 --enable-bulk-memory --enable-bulk-memory-opt --enable-simd --enable-nontrapping-float-to-int --enable-sign-ext --enable-mutable-globals --memory64-lowering"
+const LINK = "-mwasm64 --no-entry --gc-sections --strip-all --fatal-warnings --stack-first"
+
+cap System = Fs + Proc + Env + Stdio
+
+# The programs that it needs, and the folders as whole paths, because some programs run in other ones
+struct Setup:
+  water: Str
+  clang: Str
+  wasm_ld: Str
+  wasm_opt: Str
+  root: Str
+  # What it makes on the way
+  out: Str
+  # With the library for HTML from the examples next to them
+  programs: Str
+
+fn main(sys: cap System) -> () | common.Fail:
+  let root = sys.fs.real_path(".")?
+  let kind = common.must(["./platform.sh"], "")?.trim()
+  let set = Setup(
+    water: sys.env.get("WATER") ?? "{root}/target/bootstrap/water-{VERSION}-{kind}/water",
+    clang: sys.env.get("CLANG") ?? "clang",
+    wasm_ld: sys.env.get("WASM_LD") ?? "wasm-ld",
+    wasm_opt: sys.env.get("WASM_OPT") ?? "wasm-opt",
+    root: root,
+    out: "{root}/target/site",
+    programs: "{root}/target/site/programs"
+  )
+  if not exists(set.water):
+    return common.Failed(msg: "no Water {VERSION} at {set.water}: run ./bootstrap.sh, which downloads it, or set WATER")
+  sources(set)?
+  let compiler = compiler_of_the_editor(set)?
+  let modules = built(set, compiler)?
+  let html = page(set, record(set)?, messages(set)?, modules)?
+
+  fresh_folder(PUBLIC)?
+  sys.fs.write("{PUBLIC}/index.html", html)?
+  sys.fs.write("{PUBLIC}/preview.jpg", sys.fs.read("site/page/preview.jpg")?)?
+  docs.write("{PUBLIC}/docs", "/", VERSION, "")?
+  let fonts = [face("OpenMono Kinky", "openmono-kinky-400", 400)?, face("OpenMono Cond", "openmono-cond-500", 500)?, face("Anton", "anton", 400)?]
+  editor.Editor(
+    site: "site",
+    public: PUBLIC,
+    compiler: sys.fs.read(module_of(set, "live"))?,
+    runtime: module_of(set, "alone"),
+    fonts: fonts.join("\n"),
+    icon: ICON,
+    address: ADDRESS,
+    version: "from the main branch, after {VERSION}"
+  ).write()?
+  sys.stdio.print("{PUBLIC}/index.html: {html.len() / 1024} KB")
+
+fn exists(file: Str, fs: cap Fs) -> Bool:
+  fs.info(file) is FileInfo
+fn fresh_folder(dir: Str, fs: cap Fs) -> () | FsError:
+  if exists(dir):
+    path.remove_all(dir)?
+  path.make_dirs(dir)
+fn copy(from: Str, to: Str, fs: cap Fs) -> () | FsError:
+  fs.write(path.join(to, path.name(from)), fs.read(from)?)
+# A program that runs in another folder
+fn in_folder(dir: Str, command: [Str], proc: cap Proc) -> Output | ProcError:
+  var all = ["sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "sh", dir]
+  all.append!(command)
+  proc.capture(all, "")
+
+# ------------------------------------------------------------- sources
+
+fn sources(set: Setup, fs: cap Fs) -> () | FsError:
+  fresh_folder(set.programs)?
+  for f in path.walk("site/programs")?:
+    copy(f, set.programs)?
+  copy("examples/html.water", set.programs)?
+  for name in ["liquid", "pixels", "duck", "maths", "shader", "shapes"]:
+    copy("site/page/{name}.water", set.programs)?
+
+# For the editor: the compiler of this repository, which has `std.web`, and the page says so. The C code that it adds to native programs
+# stays out: 600 of 2600 KB.
+fn compiler_of_the_editor(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
+  let all = "{set.out}/editor"
+  fresh_folder(all)?
+  let _ = common.must(["cp", "-R", "compiler", "std", "runtime", all], "")?
+  let made = in_folder(all, [set.water, "run", "compiler/embed.water"])?
+  return common.Failed(msg: made.err) if made.code != 0
+  let dir = "{all}/compiler"
+  copy("site/editor/live.water", dir)?
+  for name in fs.list(dir)?.filter(n => n.ends_with(".water")):
+    let file = "{dir}/{name}"
+    if name == "files.water":
+      fs.write(file, re"(?m)^const (RUNTIME|EVAL|TLS|PROBE|UNPACK|LOCKED|LLDB) = \x22.*\x22$".replace_with(fs.read(file)?, m => "const {common.group(m, 1)} = \"\""))?
+    else:
+      # As in bootstrap.sh
+      fs.write(file, common.must(["sed", "-E", "-f", "bootstrap.sed", file], "")?)?
+  dir
+
+# ------------------------------------------------------------- programs, native and as WebAssembly
+
+struct Work:
+  # What to make from: a program, or C code for programs that the compiler in the page makes
+  source: Str
+  # The runtime in C, or none for a native program
+  runtime: Str = ""
+  options: [Str] = []
+  # In MB
+  stack: Int = 1
+
+struct Done:
+  result: () | common.Fail
+
+fn module_of(set: Setup, name: Str) -> Str:
+  "{set.out}/wasm/{name}/out.wasm"
+
+# Makes all of them at the same time. Gives the modules of the page: what is in them, by name.
+fn built(set: Setup, compiler: Str, sys: cap System) -> [json.Member] | common.Fail:
+  let live = LIVE.split(" ")
+  var work = live.map(n => Work(source: "{set.programs}/{n}.water", runtime: "site/wasm/wasm.c", options: ["-Oz"]))
+  work.push!(Work(source: "site/page/art.water", runtime: "site/page/art.c", options: ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]))
+  let shown = work.map(w => path.stem(w.source))
+  work.push!(Work(source: "{compiler}/live.water", runtime: "site/wasm/wasm.c", options: ["-O2"], stack: 8))
+  work.push!(Work(source: "site/wasm/alone.c"))
+  work.append!(live.map(n => Work(source: "{set.programs}/{n}.water")))
+  for n in ["tasks", "waves"]:
+    work.push!(Work(source: "{set.programs}/{n}.water"))
+  path.make_dirs("{set.out}/bin")?
+  with scope = Scope.default()
+  let done = Chan.new<Done>(work.len())
+  for w in work:
+    scope.spawn(() => done.send(Done(result: make(set, w))).expect("open"))
+  for _ in work:
+    done.recv().expect("one for each").result?
+  var out = []
+  for n in shown:
+    out.push!(common.member(n, encoding.base64(sys.fs.read(module_of(set, n))?)))
+  out
+fn make(set: Setup, w: Work, sys: cap System) -> () | common.Fail:
+  if w.source.ends_with(".c"):
+    alone(set, w.source)
+  else if w.runtime == "":
+    native(set, path.stem(w.source), [])
+  else:
+    wasm(set, w)
+
+fn native(set: Setup, name: Str, options: [Str], proc: cap Proc) -> () | common.Fail:
+  var command = ["env", "LIBRARY_PATH={set.out}", set.water, "build", "--release"]
+  command.append!(options)
+  command.append!(["{set.programs}/{name}.water", "-o", "{set.out}/bin/{name}"])
+  let _ = common.must(command, "")?
+
+fn wasm(set: Setup, w: Work, sys: cap System) -> () | common.Fail:
+  let d = "{set.out}/wasm/{path.stem(w.source)}"
+  fresh_folder(d)?
+  # The native program is not needed, and the one of the pictures cannot be linked. The LLVM text stays in the cache folder.
+  # Its panic messages have the path as it is given here, so it is given without a folder.
+  let log = in_folder(path.parent(w.source), ["env", "WATER_KEEP=1", "XDG_CACHE_HOME={d}", set.water, "build", "--release", "--backend=llvm", path.name(w.source), "-o", "{d}/native"])?
+  let text = llvm_text(d)?
+  return common.Failed(msg: log.out + log.err) if text == ""
+  clang(set, ["-ffreestanding", "-Wall", "-Wno-unused-function", "-emit-llvm", "-c", w.runtime, "-o", "{d}/rt.bc"])?
+  clang(set, ["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", "{d}/rt.bc", "-c", "-o", "{d}/p.o", text])?
+  link(set, ["-z", "stack-size={w.stack << 20}", "-o", "{d}/p.wasm", "{d}/p.o"])?
+  optimize(set, "{d}/p.wasm", w.options, "{d}/out.wasm")
+fn llvm_text(dir: Str, fs: cap Fs) -> Str | FsError:
+  path.walk(dir)?.filter(f => path.name(f) == "out.ll").get(0) ?? ""
+
+# The runtime alone, for programs that the compiler in the page makes
+fn alone(set: Setup, source: Str, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+  let d = "{set.out}/wasm/alone"
+  fresh_folder(d)?
+  clang(set, ["-ffreestanding", "-Wall", "-Wno-unused-function", "-c", source, "-o", "{d}/a.o"])?
+  var options = ["-z", "stack-size={4 << 20}", "--max-memory={512 << 20}", "--export-table", "--growable-table", "--export=__stack_pointer"]
+  for name in common.must(["llvm-nm", "--defined-only", "--extern-only", "--format=just-symbols", "{d}/a.o"], "")?.lines():
+    if name.starts_with("rt_") or name.starts_with("mem"):
+      options.push!("--export={name}")
+  options.append!(["-o", "{d}/a.wasm", "{d}/a.o"])
+  link(set, options)?
+  optimize(set, "{d}/a.wasm", ["-O2"], "{d}/out.wasm")
+
+fn clang(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
+  tool(set.clang, TARGET, options)
+fn link(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
+  tool(set.wasm_ld, LINK, options)
+fn optimize(set: Setup, from: Str, options: [Str], to: Str, proc: cap Proc) -> () | common.Fail:
+  var all = [from]
+  all.append!(options)
+  all.append!(["-o", to])
+  tool(set.wasm_opt, FEATURES, all)
+fn tool(name: Str, usual: Str, options: [Str], proc: cap Proc) -> () | common.Fail:
+  var command = [name]
+  command.append!(usual.split(" "))
+  command.append!(options)
+  let _ = common.must(command, "")?
+
+# ------------------------------------------------------------- what the programs print, from the native ones
+
+struct Given:
+  path: Str
+  text: Str
+
+# In a new folder with these files. Gives the output and the errors in the order in which they were printed.
+fn run(set: Setup, name: Str, args: [Str], files: [Given], fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
+  let d = "{set.out}/run"
+  fresh_folder(d)?
+  for f in files:
+    path.make_dirs(path.parent("{d}/{f.path}"))?
+    fs.write("{d}/{f.path}", f.text)?
+  var command = ["sh", "-c", "exec \"$@\" 2>&1", "sh", "{set.out}/bin/{name}"]
+  command.append!(args)
+  in_folder(d, command)?.out.trim().replace("{set.programs}/", "")
+
+fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
+  let drinks = [["tap", "0"], ["<fizz>", "3"], ["rain & ice", "2"]]
+  var letters: [Str] = []
+  for i in 0..TEXT.len():
+    if not letters.contains(TEXT[i..i + 1]):
+      letters.push!(TEXT[i..i + 1])
+  var count = []
+  for c in letters.sort():
+    count.push!(common.member(c, run(set, "search", [TEXT, c], [])?))
+  var trap = []
+  for i in TEXT.len() - 15..TEXT.len() + 1:
+    trap.push!(common.member("{i}", run(set, "search", [TEXT, "e", "{i}"], [])?))
+  var menu = []
+  for m in 0..8:
+    var args = []
+    for i in 0..drinks.len():
+      if m >> i & 1 == 1:
+        args.append!(drinks[i])
+    menu.push!(common.member("{m}", run(set, "menu", args, [])?))
+  var longest = []
+  for line in ["still waters run deep", "a drop in the ocean", "come hell or high water"]:
+    longest.push!(common.member(line, run(set, "longest", [line], [])?))
+  json.Json(value: [
+    json.Member(key: "bench", value: json.parse(fs.read("site/bench.json")?)?),
+    common.member("text", TEXT),
+    common.member("count", count),
+    common.member("trap", trap),
+    common.member("menu", menu),
+    common.member("tank", [
+      # From the failing test
+      json.Member(key: "fail", value: numbers(set, "tank", "-1818393969145124894 1 435 -18 508874107201110095")?),
+      json.Member(key: "min", value: numbers(set, "tank", "41 60")?),
+      json.Member(key: "fix", value: numbers(set, "tank_fixed", "41 60")?)
+    ]),
+    common.member("longest", longest),
+    json.Member(key: "tasks", value: common.list(run(set, "tasks", [], [])?.split("\n"))),
+    common.member("errs", [
+      common.member("ok", run(set, "errs", [], [Given(path: "name.txt", text: "Ada\n")])?),
+      common.member("missing", run(set, "errs", [], [])?),
+      common.member("empty", run(set, "errs", [], [Given(path: "name.txt", text: "\n")])?)
+    ]),
+    common.member("save", run(set, "cap", [], [])?),
+    common.member("guards", guards(set)?),
+    common.member("shader", shaders(set)?),
+    common.member("captest", says(set, "test", "cap", "")?)
+  ])
+fn numbers(set: Setup, name: Str, args: Str, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
+  common.list(re"\s+".split(run(set, name, args.split(" "), [])?))
+# Three programs that want a key, although they may only read notes. The compiler stops the first, the library the second, and
+# the system the third, whose C code asks neither of them
+fn guards(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
+  let _ = common.must([set.clang, "-c", "{set.programs}/words.c", "-o", "{set.out}/words.o"], "")?
+  let _ = common.must(["ar", "rcs", "{set.out}/libwords.a", "{set.out}/words.o"], "")?
+  native(set, "guard_b", [])?
+  native(set, "guard_c", ["-lwords"])?
+  let files = [Given(path: "notes/today.txt", text: "still waters run deep\n"), Given(path: "keys/ssh.txt", text: "secret\n")]
+  let b = run(set, "guard_b", ["keys/ssh.txt"], files)?
+  let c = run(set, "guard_c", [], files)?
+  assert b.contains("FsError.Denied")
+  assert re"the key: (Permission denied|Operation not permitted)".matches(c)
+  [common.member("a", says(set, "check", "guard_a", "guard")?), common.member("b", b), common.member("c", c)]
+
+fn shaders(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
+  let both = run(set, "waves", [], [])?.split("\n\n")
+  [common.member("webgpu", lines_of(both[1])), common.member("webgl", lines_of(both[0])), common.member("cpu", waves(set)?)]
+# The same text, with a line for each statement
+fn lines_of(shader: Str) -> Str:
+  re"; (\w)".replace_with(shader, m => ";\n  {common.group(m, 1)}").replace("{{ ", "{{\n  ").replace("; }}", ";\n}}").replace("}}\n", "}}\n\n")
+
+# The same two functions as WebAssembly, for the processor. They come from the pictures' LLVM text, but are kept apart from their callers
+fn waves(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
+  let all = fs.read(llvm_text("{set.out}/wasm/art")?)?
+  let define = re"define internal (double) @w_(wave|runs)_\d+\((.*?)\) #0"
+  assert define.all(all).len() == 2
+  let apart = define.replace_with(all, m => "define double @{common.group(m, 2)}({common.group(m, 3)}) noinline")
+  let d = "{set.out}/waves"
+  path.make_dirs(d)?
+  fs.write("{d}/waves.ll", re"@w_(wave|runs)_\d+\(".replace_with(apart, m => "@{common.group(m, 1)}("))?
+  clang(set, ["-Wno-override-module", "-c", "-o", "{d}/waves.o", "{d}/waves.ll"])?
+  let _ = common.must([set.wasm_ld, "-mwasm64", "--no-entry", "--gc-sections", "--allow-undefined", "--export=wave", "--export=runs", "-o", "{d}/waves.wasm", "{d}/waves.o"], "")?
+  optimize(set, "{d}/waves.wasm", ["-O3", "-S"], "{d}/waves.wat")?
+  let words = re"\(|\)|\x22[^\x22]*\x22|[^\s()]+".all(re";;.*".replace(fs.read("{d}/waves.wat")?, "")).map(m => m.text)
+  var at = 0
+  let module = lists(words, &at)[0]
+  module.kids.filter(f => f.name() == "func").map(f => f.show()).join("\n\n")
+
+# The text form of WebAssembly: a word, or a list
+struct Wat:
+  word: Str = ""
+  kids: [Wat] = []
+
+  # The first word of a list
+  fn name(self) -> Str:
+    if self.kids.is_empty() then "" else self.kids[0].word
+  # Its words, without the lists in it
+  fn words(self) -> Str:
+    self.kids.filter(k => k.word != "").map(k => k.word).join(" ")
+  # A function, one instruction after another, with what only fetches a number in front of the next one
+  fn show(self) -> Str:
+    var head = []
+    var out = Instructions()
+    for k in self.kids[1..]:
+      if k.word != "":
+        head.push!(k.word)
+      else if k.name() == "param" or k.name() == "result":
+        head.push!("({k.words()})")
+      else if k.name() != "local" and k.name() != "type":
+        out.put!(k)
+    "func {head.join(" ")}\n{out.lines.join("\n")}"
+struct Instructions:
+  lines: [Str] = []
+  now: [Str] = []
+
+  fn put(self: inout Self, x: Wat):
+    for k in x.kids:
+      if k.word == "":
+        self.put!(k)
+    self.now.push!(x.words())
+    if x.name() != "local.get" and x.name() != "f64.const":
+      self.lines.push!("  {self.now.join("  ")}")
+      self.now.clear!()
+
+# Up to the `)` that ends the list around
+fn lists(words: [Str], at: inout Int) -> [Wat]:
+  var out = []
+  while at < words.len() and words[at] != ")":
+    let word = words[at]
+    at += 1
+    out.push!(if word == "(" then Wat(kids: lists(words, &at)) else Wat(word: word))
+  at += 1
+  out
+
+# ------------------------------------------------------------- what the compiler says
+
+# If the page shows the program under another name, a line number counts from the start of the excerpt there.
+fn says(set: Setup, command: Str, name: Str, shown: Str, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
+  let done = in_folder(set.programs, [set.water, command, "{name}.water"])?
+  let text = "{done.out}{done.err}".trim()
+  return text if shown == ""
+  let skip = 1 + (fs.read("{set.programs}/{name}.water")?.lines().position(l => l.starts_with("# @")) ?? 0)
+  re"(\w+)\.water:(\d+)".replace_with(text, fn(m: regex.Match) -> Str:
+    let line = common.group(m, 2).parse_int() ?? 0
+    if common.group(m, 1) == name then "{shown}.water:{line - skip}" else m.text
+  )
+
+fn messages(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
+  let ugly = "{set.out}/ugly.water"
+  fs.write(ugly, region(set, "ugly", "ugly")? + "\n")?
+  let _ = common.must([set.water, "fmt", ugly], "")?
+  json.Json(value: [
+    common.member("menu_b", says(set, "check", "menu_b", "menu")?),
+    common.member("duck_bad", says(set, "check", "duck_bad", "duck")?),
+    common.member("arena_bad", says(set, "check", "arena_bad", "words")?),
+    common.member("tool0", says(set, "run", "hello", "")?),
+    common.member("tool1", says(set, "check", "hello_bad", "hello")?),
+    common.member("tool2", says(set, "test", "hello", "")?),
+    common.member("tool3", says(set, "lint", "lint_demo", "depth")?),
+    common.member("tool4", fs.read(ugly)?.trim())
+  ])
+
+# ------------------------------------------------------------- the page
+
+# The lines between `# @part` and `# @end`, or a shader
+fn region(set: Setup, name: Str, part: Str, fs: cap Fs) -> Str | common.Fail:
+  let text = fs.read("{set.programs}/{name}{if name.contains(".") then "" else ".water"}")?
+  let shader = text.find("\n@shader\nfn {part}(")
+  if shader is Int:
+    let rest = text[shader + 1..]
+    return rest[0..rest.find("\n\n") ?? rest.len()]
+  let lines = text.split("\n")
+  let from = lines.position(l => is_mark(l, part)) else:
+    return common.Failed(msg: "{name} has no part {part}")
+  let after = lines[from + 1..]
+  let some = after[0..after.position(l => is_mark(l, "end")) ?? after.len()]
+  let depth = some.filter(l => l.trim() != "").map(l => l.len() - "{l}.".trim().len() + 1).fold(1000, (a, b) => min(a, b))
+  some.map(l => if l.trim() == "" then "" else l[depth..]).join("\n").trim()
+fn is_mark(line: Str, part: Str) -> Bool:
+  line.trim() == "# @{part}" or line.trim() == "// @{part}"
+
+# `%%code:program:part:id=..|mark=..|note=..%%`
+fn code(set: Setup, what: Str, fs: cap Fs) -> Str | common.Fail:
+  let parts = what.split(":")
+  var out = "<pre class=\"src\" data-code tabindex=\"0\""
+  if parts.len() > 2:
+    for option in parts[2..].join(":").split("|"):
+      let n = option.find("=") ?? option.len()
+      let value = option[n + 1..]
+      out += if option[0..n] == "id" then " id=\"{value}\"" else " data-{option[0..n]}=\"{common.escape(value)}\""
+  "{out}>{common.escape(region(set, parts[0], parts[1])?)}</pre>"
+
+struct Instruction:
+  name: Str
+  args: Str? = None
+  note: Str? = None
+
+  fn show(self) -> Str:
+    let args = self.args else:
+      return self.name
+    let note = if self.note is None then "" else "<i class=\"note\">{self.note ?? ""}</i>"
+    "  <span class=\"f\">{self.name}{" ".repeat(9 - self.name.len())}</span>{args}{note}"
+
+# The loop of `count` in search.water, as `--release` makes it on x86-64
+fn loop_of_count() -> [Instruction]:
+  [
+    Instruction(name: ".loop:"),
+    Instruction(name: "test", args: "rsi, rsi"),
+    Instruction(name: "js", args: ".panic"),
+    Instruction(name: "cmp", args: "rsi, rcx", note: "bounds check"),
+    Instruction(name: "jg", args: ".panic"),
+    Instruction(name: "movdqu", args: "xmm1, [r15+rsi]", note: "16 bytes"),
+    Instruction(name: "pcmpeqb", args: "xmm1, xmm0", note: "compared at once"),
+    Instruction(name: "pmovmskb", args: "eax, xmm1"),
+    Instruction(name: "...", args: "", note: "17 instructions count the bits in eax"),
+    Instruction(name: "add", args: "rdi, rax"),
+    Instruction(name: "lea", args: "rax, [rsi+16]"),
+    Instruction(name: "add", args: "rsi, 32"),
+    Instruction(name: "cmp", args: "rsi, r14", note: "loop condition"),
+    Instruction(name: "mov", args: "rsi, rax"),
+    Instruction(name: "jle", args: ".loop")
+  ]
+
+fn face(name: Str, file: Str, weight: Int, fs: cap Fs) -> Str | FsError:
+  let data = encoding.base64(fs.read("site/fonts/{file}.woff2")?)
+  "@font-face{{font-family:\"{name}\";font-weight:{weight};font-display:swap;src:url(data:font/woff2;base64,{data})format(\"woff2\")}}"
+
+# What the page itself writes of bench.json. The rest is up to its script.
+@json
+struct Bench:
+  tabs: [Tab]
+  notes: [Str]
+
+  # Of `wgrep`, in the first row
+  fn time(self) -> Str:
+    self.tabs[0].rows.items()[0].items()[1].items()[0].write()
+@json
+struct Tab:
+  name: Str
+  rows: json.Json
+
+fn body(set: Setup, fs: cap Fs) -> Str | common.Fail:
+  let text = fs.read("site/page/body.html")?
+  var out = ""
+  var at = 0
+  for m in re"%%code:(.*?)%%".all(text):
+    out += text[at..m.from] + code(set, common.group(m, 1))?
+    at = m.to
+  out += text[at..]
+  let numbers = Bench.from_json(fs.read("site/bench.json")?)?
+  let tabs = numbers.tabs.map(t => ">{t.name}</button>").join("<button role=\"tab\"")
+  let notes = numbers.notes.map(n => "<p class=\"live\">{n}</p>").join("")
+  # The address is there as soon as the program is
+  let port = if exists("apps/wgrep") then "<a href=\"{common.GITHUB}/tree/main/apps/wgrep\">wgrep</a>" else "wgrep"
+  out.replace("%%ASM%%", loop_of_count().map(i => i.show()).join("\n")).replace("%%GH%%", common.GITHUB)
+      .replace("%%WGREP%%", port).replace("%%BENCH%%", "<button role=\"tab\" aria-selected=\"true\"{tabs}").replace("%%NOTES%%", notes).replace("%%TIME%%", numbers.time())
+
+fn page(set: Setup, rec: json.Json, err: json.Json, modules: [json.Member], fs: cap Fs) -> Str | common.Fail:
+  # The license of the liquid goes into the page, too.
+  let liquid = fs.read("site/page/liquid.water")?
+  let license = liquid[liquid.find("# MIT License") ?? 0..]
+  let notice = license[2..license.find("\n\n") ?? license.len()].replace("\n# ", "\n").replace("\n#", "\n")
+  let fonts = [
+    face("OpenMono Kinky", "openmono-kinky-400", 400)?,
+    face("OpenMono Kinky", "openmono-brand-700", 700)?,
+    face("OpenMono Cond", "openmono-cond-500", 500)?,
+    face("Anton", "anton", 400)?
+  ]
+  text!:
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8"><title>Water language</title>
+    <meta name="description" content="{ABOUT}"><link rel="canonical" href="{ADDRESS}/">
+    <meta property="og:type" content="website"><meta property="og:url" content="{ADDRESS}/"><meta property="og:title" content="Water language"><meta property="og:description" content="{ABOUT}">
+    <meta property="og:image" content="{ADDRESS}/preview.jpg">
+    <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630"><meta name="twitter:card" content="summary_large_image">
+    <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="{ICON}">
+    <!-- Fonts: OpenMono (c) Renzhi Li, Ahmed Hatem, Anomaly. Anton (c) The Anton Project Authors. Both under the SIL Open Font License 1.1, https://openfontlicense.org -->
+    <!-- The liquid follows a program under this license:
+    {notice} -->
+    <style>{fonts.join("\n")}
+    {fs.read("site/page/style.css")?}</style></head><body>
+    {body(set)?}
+    <script id="painter">
+    {fs.read("site/wasm/water.js")?}
+    {fs.read("site/page/painter.js")?}
+    </script>
+    <script>
+    // What the programs and the compiler print
+    const REC = {common.script(rec)};
+    const ERR = {common.script(err)};
+    // Water programs, compiled to WebAssembly
+    const WASM = {common.script(json.Json(value: modules))};
+    {fs.read("site/page/art.js")?}
+    {fs.read("site/page/page.js")?}
+    </script></body></html>

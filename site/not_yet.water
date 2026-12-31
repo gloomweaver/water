@@ -1,0 +1,196 @@
+# What the pages of the docs say in another way than the files that they are made from. See `docs.water`.
+
+const SYNTAX = "docs/syntax.md"
+const DETAILS = "docs/details.md"
+const RULES = "docs/permissions.md"
+const LIBRARY = "docs/library.md"
+const README = "README.md"
+const CODE = "editors/vscode/README.md"
+const GUIDE = "docs/guide.md"
+const TESTS = "docs/tests.md"
+const C = "docs/c.md"
+
+# Takes a part out of `file` and puts `new` there: from `from` up to the first of `ends` that follows, or just `from` if there are none.
+struct Edit:
+  file: Str
+  from: Str
+  ends: [Str] = []
+  # Whether the end goes, too
+  whole: Bool = false
+  new: Str = ""
+
+  fn apply(self, text: Str) -> Str:
+    let at = text.find(self.from) else:
+      panic("{self.file} has changed: {self.from}")
+    let start = at + self.from.len()
+    let to = if self.ends.is_empty() then start else self.end(text, start)
+    "{text[0..at]}{self.new}{text[to..]}"
+  fn end(self, text: Str, start: Int) -> Int:
+    var best: Int? = None
+    for e in self.ends:
+      let i = (if e == "" then text.len() - start else text[start..].find(e)) else:
+        continue
+      let to = start + i + (if self.whole then e.len() else 0)
+      best = min(best ?? to, to)
+    best ?? panic("{self.file} has changed: nothing ends {self.from}")
+
+fn swap(file: Str, old: Str, new: Str) -> Edit:
+  Edit(file: file, from: old, new: new)
+fn span(file: Str, from: Str, end: Str, new: Str) -> Edit:
+  Edit(file: file, from: from, ends: [end], whole: true, new: new)
+fn until(file: Str, from: Str, next: Str, new: Str) -> Edit:
+  Edit(file: file, from: from, ends: [next], new: new)
+# A section with the ones inside of it, up to the next of its level or the end of the file
+fn section(file: Str, title: Str) -> Edit:
+  let level = title.split(" ")[0]
+  Edit(file: file, from: "\n{title}\n", ends: ["\n{level} ", ""])
+fn line(file: Str, start: Str) -> Edit:
+  Edit(file: file, from: start, ends: ["\n"], whole: true)
+# An item of a list, which can have several lines
+fn item(file: Str, start: Str) -> Edit:
+  Edit(file: file, from: "\n{start}", ends: ["\n* ", "\n\n"])
+
+fn on_the_site() -> [Edit]:
+  [span(README, "| Program | Water, `--release` |", "without\n`--release`.\n", "Compiling is quick: hello world takes 13 ms and makes a program of 157 KiB, and the compiler, about 18,000 lines of Water, compiles itself in 0.3 s\nwithout `--release`. How fast programs are is on the [first page](https://water-lang.org/#numbers), and the benchmarks will be published soon.\n")]
+
+# What the docs in the repository say and the release does not have. After the next release: nothing
+fn not_yet() -> [Edit]:
+  [
+    span(SYNTAX, "`s[a..]` goes to the end. A part is no copy. A place outside stops the program. A range without an end", "\n", "A part is no copy. A place outside stops the program.\n"),
+    swap(SYNTAX, " `(index a (.. i))`,", ""),
+    swap(LIBRARY, "`s[a..b]` a part of the text without a copy, and `s[a..]` the part from `a` to the end.", "and `s[a..b]` a part of the text without a copy."),
+    swap(LIBRARY, "`get(i)`, `last()`", "`get(i)`"),
+    swap(LIBRARY, "`xs[a..b]`, `xs[a..]`", "`xs[a..b]`"),
+    line(LIBRARY, "| `repeat(n)` | a new list"),
+    swap(LIBRARY, " `append!(ys)`,", ""),
+    line(GUIDE, "* `names[1..]` is the list from"),
+    swap("std/bytes.water", "text[i..]", "text[i..text.len()]"),
+    swap("std/io.water", "for each one.", "for each one, and functions for paths."),
+    until("std/cli.water", "#   command Serve", "\n# The user asked", "#   command Serve \"serve\" \"Serves a folder over HTTP.\":\n#     arg root \"the folder to serve\": Str\n#     arg extra \"more folders\": [Str]\n#     flag port 'p' \"the port to listen on\": Int = 8080\n#     flag verbose 'v' \"print every request\": Bool\n#     flag log_file \"where to write the log\": Str?\n#\n# This makes `struct Serve` with these fields and `Serve.parse(args: [Str]) -> Serve | Help | UsageErr`.\n#\n# - `arg` is found by its position, `flag` by its name: `--port 80`, `--port=80`, `-p 80` or `-p80`; `-vp80` is `-v -p80`.\n# - The letter, the help text and the default can be left out. The types are `Str`, `Int`, `F64`, `Bool` (flags only),\n#   a list of one of these, or one of these with `?`.\n# - What has no default must be given, except `Bool` (false), a list (empty) and `?` (None).\n# - A list as `arg` takes everything that is left, so it comes last. A list as `flag` can be given several times. For any\n#   other flag that is given several times the last one counts.\n# - After `--` everything is an `arg`. `-h` and `--help` give `Help`.\n"),
+    section(LIBRARY, "## JSON for structs: `@json`"),
+    section(LIBRARY, "## Web backends: `std.web`"),
+    swap(README, "`python3`, `openssl` and", "`python3` and"),
+    swap(README, "`water run bench/run.water` repeats", "`python3 bench/run.py` repeats"),
+    span("std/http.water", "# HTTP/1.1 over `cap Net`.\n", "slow clients.\n", "# HTTP/1.1 over `cap Net`. There is no TLS, so `https:` addresses are an error. Use this inside a trusted network, or behind\n# a server that handles TLS and slow clients.\n#\n# A client:\n#\n#   let res = http.get(\"http://example.com/\", net)?\n"),
+    swap("std/http.water", "# The client uses a new connection for each request.", "# Every message uses its own connection."),
+    swap(LIBRARY, ", `remove_all`. `temp_dir` makes a folder that is removed at the end of the scope", ""),
+    swap(RULES, "A field cannot hold a `Scope` itself, only the `Cleanup` of `scope.on_exit`, and gets", "A field cannot hold a `Scope`, and gets"),
+    swap(RULES, "except directly in `scope.spawn` and `scope.on_exit`.", "except directly in `scope.spawn`."),
+    section(SYNTAX, "#### Cleanups"),
+    swap(SYNTAX, " (section 2.7), except the one in `scope.on_exit(...)`.", " (section 2.7)."),
+    swap(LIBRARY, " `connect_tls` is\n  a `connect` that encrypts, see [below](#https).", " No TLS."),
+    swap(LIBRARY, "an HTTP/1.1 client, also for `https:`, and a server without TLS.", "an HTTP/1.1 client and server, without TLS."),
+    span(LIBRARY, "\n## HTTPS\n", "cannot change to it.\n", ""),
+    swap(RULES, ", and the certificates of the system.", "."),
+    swap(README, "HTTP/1.1,\n  HTTPS for clients, and command lines", "HTTP/1.1\n  and command lines"),
+    swap(README, "no TLS for servers", "no TLS"),
+    line(LIBRARY, "| `std.log` "),
+    swap(LIBRARY, ", `FakeStdio` and `FakeLog`, for tests", " and `FakeStdio`, for tests"),
+    section(LIBRARY, "## Logging"),
+    line(TESTS, "| `FakeLog` "),
+    until("std/log.water", "", "import std.io", ""),
+    line(LIBRARY, "| `std.time` "),
+    swap(LIBRARY, " `std.time` turns them into dates.", ""),
+    section(LIBRARY, "## Dates and times: `std.time`"),
+    until("std/time.water", "", "error TimeError", ""),
+    line(LIBRARY, "| `std.encoding` "),
+    line(LIBRARY, "| `std.csv` "),
+    line(LIBRARY, "| `std.crypto` "),
+    swap(LIBRARY, "Not for keys and passwords, which `std.crypto` is for", "Not for keys and passwords"),
+    section(LIBRARY, "## Tables: `std.csv`"),
+    section(LIBRARY, "## Keys and passwords: `std.crypto`"),
+    until("std/encoding.water", "", "error EncodingErr", ""),
+    until("std/csv.water", "", "import std.bytes", ""),
+    until("std/crypto.water", "", "import std.encoding", ""),
+    swap("std/random.water", "need `std.crypto`.", "need `cap Rand` itself."),
+    swap(SYNTAX, "| 'with' NAME '=' path ['<' {{typearg}} '>'] BLOCK(fn)\n          | 'with' NAME [':' path ['<' {{typearg}} '>']] '=' expr", "| 'with' NAME ':' path ['<' {{typearg}} '>'] (BLOCK(fn) | '=' expr)"),
+    swap(SYNTAX, "  with out = fs.limit", "  with out: Fs = fs.limit"),
+    swap(SYNTAX, "`with NAME = value` binds", "`with NAME: Cap = value` binds"),
+    span(SYNTAX, " With a type, `with NAME: Cap = value`, it becomes", "FakeMailer.new()`.", ""),
+    swap(SYNTAX, "`with clock = svc.clock`", "`with clock: Clock = svc.clock`"),
+    swap(SYNTAX, "bundles, `with name = value` and", "bundles, `with name: Cap = value` and"),
+    swap(RULES, "`with local = net.limit", "`with local: Net = net.limit"),
+    line(LIBRARY, "| `std.regex` "),
+    section(LIBRARY, "## Regular expressions: `std.regex`"),
+    until("std/regex.water", "", "import std.regex_engine", ""),
+    span(SYNTAX, " `{{2,3}}` and `{{2,}}`, with nothing but digits", "for them.", ""),
+    swap(SYNTAX, "`@name`, `@name(args)` or `@name\"raw text\"` on a line", "`@name` or `@name(args)` on a line"),
+    swap(SYNTAX, "arguments, or its raw text as one, then", "arguments, then"),
+    swap(SYNTAX, "['(' {{any}} ')' | text]", "['(' {{any}} ')']"),
+    line(LIBRARY, "| `std.gzip` "),
+    section(LIBRARY, "## Packed data: `std.gzip`"),
+    until("std/gzip.water", "", "import std.io", ""),
+    line(LIBRARY, "| `std.html` "),
+    section(LIBRARY, "## Pages: `std.html`"),
+    until("std/html.water", "", "import std.bytes", ""),
+    swap(SYNTAX, "`Scope.default()` is the usual one.", "`Scope.default()` is the system's handler."),
+    until(SYNTAX, "* **Threads:** Tasks are light", "* **Other handlers:", ""),
+    span(SYNTAX, "A task is a stack of its own that", "goes first.", "Each task is an operating system thread. A channel is a ring buffer with a mutex and two condition variables, `not_full` and `not_empty`."),
+    span(LIBRARY, " `read(conn, max)` gives at most 1 MiB at once.", "of `max` bytes.", ""),
+    span(DETAILS, "- Tasks: only waits are places where", "not such waits.", "- Tasks: every `scope.spawn` starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing\n  cancels a task, so a scope that is left while a task waits on an open channel never ends."),
+    span(DETAILS, "\n  A `catch` gives back what was taken in it", ".\n", "\n"),
+    swap(DETAILS, "A panic in a callback ends the program, also inside a `catch`.", "A panic in a callback ends the program."),
+    until(SYNTAX, "Leaving a scope waits for its tasks. `scope.cancel()` ends them", "\n\n#### ", "Nothing cancels a task. A task that waits on a channel goes on when another task uses or closes that channel, and leaving a scope waits for it. So a scope that is left while one of its tasks waits on an open channel **never ends**. Close the channel on every way out:\n\n```water\nfn first_line(path: Str) -> Str | ClosedErr | EmptyErr:\n  let lines = Chan.new<Str>(1)\n  with scope: Scope = Scope.default()\n  scope.spawn(fn():\n    produce(lines)\n  )\n  let first = lines.recv()\n  lines.close()  # `produce` may be waiting in `send`; it now gets ClosedErr\n  let line = first?\n  if line.len() == 0:\n    return EmptyErr(msg: \"no text\")\n  line\n\n```\n"),
+    section(SYNTAX, "#### When the System Stops the Program"),
+    section(SYNTAX, "#### Shared Values (`cap Sync`)"),
+    section(SYNTAX, "#### Snapshots (`Arc<T>`)"),
+    swap(SYNTAX, "Channels and locks are the way to share something (below).", "A channel is the one exception (below)."),
+    swap(SYNTAX, ", or keep it in a [`Mutex`](#shared-values-cap-sync).", "."),
+    line(SYNTAX, "| `Sync` "),
+    line(RULES, "| `Sync` "),
+    swap(RULES, "`Clock`, `Rand` and `Sync` bind Water", "`Clock` and `Rand` bind Water"),
+    span(LIBRARY, "* **`cap Sync`:**", "(syntax.md#shared-values-cap-sync).\n", ""),
+    swap(DETAILS, "There are no other atomic types. For all other values there are `Mutex` and `RwLock`.", "There are no other atomic types."),
+    swap(DETAILS, "function values, channels and locks.", "function values and channels."),
+    section(DETAILS, "## How locks work"),
+    swap(TESTS, "Function values, channels and locks cannot", "Function values and channels cannot"),
+    span(TESTS, "gets the real one. This is about all of them but", "random values, too.", "gets the real one:"),
+    span(RULES, "* **Inside another sandbox on macOS**", "\n", "* On macOS a sandbox cannot stand in another one. A program that already runs in one stays in that and gets none of its own.\n"),
+    section(DETAILS, "## Which thread runs a task"),
+    section(DETAILS, "## How memory works"),
+    section(DETAILS, "## How `catch` works"),
+    swap(C, "ends the program, also inside a `catch`, because the C code below it cannot be left halfway.", "ends the program."),
+    line(TESTS, "* `assert catch average([]) is Crash` says"),
+    swap(SYNTAX, "and      arena    as       break    cap      catch    comptime const    continue\nelse     false    fn       for      if       import   in       inout    is\nlet      macro    match    not      or       quote    return   sink     struct\nthen     true     type     var      while    with\n", "and      arena    as       break    cap      comptime const    continue else\nfalse    fn       for      if       import   in       inout    is       let\nmacro    match    not      or       quote    return   sink     struct   then\ntrue     type     var      while    with\n"),
+    swap(SYNTAX, "`-` `~` `&` `catch` | prefix", "`-` `~` `&` | prefix"),
+    swap(SYNTAX, " | macrovalue | catch\n", " | macrovalue\n"),
+    line(SYNTAX, "catch     = 'catch' expr"),
+    line(SYNTAX, "* **`else` after a `catch` block**"),
+    until(SYNTAX, "\n#### Crashes and `catch`\n", "\n#### ", "\nA task that fails an assertion or panics stops the whole program.\n"),
+    swap(README, "the syntax can change.", "the syntax can change. Every task is a whole thread."),
+    line(LIBRARY, "| `std.sched` "),
+    section(LIBRARY, "## Schedulers: `std.sched`"),
+    until("std/sched.water", "", "cap Scheduler:", ""),
+    swap(SYNTAX, ", and in a hole also an `else` (1.7)", ""),
+    span(SYNTAX, " After a `Block`, a line that starts with `else` goes on in the same hole", "\n```\n", "\n"),
+    span(DETAILS, " The braces hold one group, ", " takes both.", ""),
+    swap(LIBRARY, ". `@json` is for structs, see [below](#json-for-structs-json)", ""),
+    line(LIBRARY, "| `std.web` "),
+    span(DETAILS, "without TLS in the server, and without redirects.\n", "#web-backends-stdweb).", "without TLS, redirects\n  or connections that are used again. Bodies are held in memory. See the start of `std/http.water` and `examples/server.water`."),
+    until("std/web.water", "", "import std.html", ""),
+    swap("std/json.water", " `@json` before a struct makes functions that turn it into JSON and back.", ""),
+    item(C, "* `#import` finds a header next to the Water file first."),
+    until(C, "`test` takes the same options.\n\n### Libraries of a project\n", "\n### Your own C code\n", "`test` takes the same options. `project.water` has no place for them.\n"),
+    swap(C, "a `Str`, or `ffi.view(text)`, see [below](#text) |", "a `Str` |"),
+    until(C, "For a long text, `ffi.view(text)` in the call", "Text from C is a `CPtr`", ""),
+    span(C, "In a project, `path:` compiles it:\n", "Without a project, make a library of it first.", "Water does not compile C files. Make a library of them first."),
+    line(C, "| `` `zstd` is not downloaded; "),
+    span(C, "| `` no library has the C function ", "\n", "| `undefined reference to ...` | `-l` is missing. It says \"This is a bug in the Water compiler\", which is wrong here |\n"),
+    swap(C, "| `` there is no C library `sqlite3` where the linker looks `` |", "| `cannot find -lsqlite3` |"),
+    line(README, "| `water fetch` "),
+    line(DETAILS, "| `water fetch` "),
+    item(RULES, "* **`c_libs`:** "),
+    span(RULES, "* The C compiler is not in the sandbox when it reads", "its result.\n", "* The C compiler, which reads headers and links programs, is not in the sandbox.\n"),
+    swap(RULES, ", which can have `-` in it, as in `shop-worker`.", "."),
+    swap(RULES, "`LOGNAME`, `PWD`,", "`LOGNAME`,"),
+    item(SYNTAX, "* **Depth `[choice]`:** "),
+    line(SYNTAX, "| `R017` "),
+    span(README, "**Profiling.** ", "\n\n", ""),
+    swap(README, " And [apps/wgrep](apps/wgrep) searches in files, with the flags of ripgrep.", ""),
+    line(DETAILS, "| `water run --profile "),
+    line(DETAILS, "| `water profile "),
+    swap(DETAILS, ". With `--no-macros` it starts no other program, for projects that nobody trusts yet |", " |"),
+    span(DETAILS, "### Where the time goes\n", "### Debugging\n\n", ""),
+    span(CODE, "So in a folder that you do\nnot trust, ", "only highlighting.", "So the extension starts the compiler only in folders\nthat you trust. In others there is only highlighting."),
+    swap(CODE, "For projects that you do not trust,\nuse `water lsp --no-macros`. The request", "The request"),
+  ]

@@ -1,0 +1,114 @@
+# Makes public/try.html, an editor whose errors come from the compiler, and public/compiler.wasm, which it loads when somebody reaches for the code.
+import common
+import std.crypto
+import std.encoding
+import std.json
+import std.path
+
+# What the page and its workers may load: only `compiler.wasm`. Programs of visitors reach nothing but the functions in wasm/water.js, and
+# this holds even if that has a mistake.
+const POLICY = "default-src 'none'; connect-src 'self'; worker-src blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval' blob:; style-src 'unsafe-inline'; font-src data:; img-src 'self' data:; base-uri 'none'; form-action 'none'"
+const ABOUT = "Write and run Water in the browser, with the real compiler."
+
+struct Example:
+  file: Str
+  tab: Str
+  # What to do with it
+  hint: Str
+
+fn examples() -> [Example]:
+  [
+    Example(file: "caps", tab: "caps", hint: "run it. then take a cap away from main, or ask for Net."),
+    Example(file: "limit", tab: "limit", hint: "only notes/ is open. with **, the secret comes out."),
+    Example(file: "tasks", tab: "tasks", hint: "tasks take turns here. at home, each one has a thread."),
+    Example(file: "serve", tab: "server", hint: "run it, sign the wall, and look at what it wrote into its folder."),
+    Example(file: "ask", tab: "client", hint: "the limit refuses one address. allow it, or change what the other one answers."),
+    Example(file: "rain", tab: "canvas", hint: "run it and move the pointer. then change the rain."),
+    Example(file: "overflow", tab: "overflow", hint: "run it and see where it stops. *% lets the number wrap."),
+    Example(file: "dropped", tab: "error", hint: "a full disk gets lost. pass it on with ?, or drop it with let _ =."),
+    Example(file: "arm", tab: "match", hint: "nobody said what rain costs. add an arm, or take it off the menu.")
+  ]
+
+struct Editor:
+  # The folders of the sources and of the finished site
+  site: Str
+  public: Str
+  # The compiler, and what programs need to run, as modules
+  compiler: Str
+  runtime: Str
+  # What the style says about them
+  fonts: Str
+  icon: Str
+  address: Str
+  version: Str
+
+  fn read(self, name: Str, fs: cap Fs) -> Str | FsError:
+    fs.read("{self.site}/{name}")
+  # The script that runs the compiler, with the files next to `main.water`
+  fn compiling(self, fs: cap Fs) -> Str | common.Fail:
+    var files = []
+    for f in path.walk("{self.site}/editor/modules")?:
+      files.push!(common.member("/{path.name(f)}", fs.read(f)?))
+    files.push!(common.member("/screen.water", self.read("editor/screen.water")?))
+    "const MODULES = {common.script(json.Json(value: files))};\n{self.read("editor/compile.js")?}"
+  # What the module says about the code, run as the page does
+  fn recorded(self, code: Str, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
+    let script = text!:
+      globalThis.fs = require("fs"); for (const at of [1, 2]) eval(fs.readFileSync(process.argv[at], "utf8"));
+      eval(process.argv[3] + "; globalThis.compile = compile");
+      const module = (at) => new WebAssembly.Module(fs.readFileSync(process.argv[at]));
+      const r = compile(module(4), module(5), fs.readFileSync(0, "utf8"), ["check", ...process.argv.slice(6)], new Map());
+      if (r.stopped) throw new Error(r.stopped); process.stdout.write(r.out)
+    var command = ["node", "-e", script, "{self.site}/wasm/water.js", "{self.site}/wasm/alone.js", self.compiling()?, "{self.public}/compiler.wasm", self.runtime]
+    command.append!(json.parse(self.read("editor/table.json")?)?.members().map(m => m.key))
+    json.parse(common.must(command, code)?)?.members()
+
+  fn write(self, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+    fs.write("{self.public}/compiler.wasm", self.compiler)?
+    var shown = []
+    for e in examples():
+      let code = self.read("editor/{e.file}.water")?.trim()
+      var about = [common.member("code", code), common.member("hint", e.hint)]
+      about.append!(self.recorded(code)?)
+      shown.push!(json.Json(value: about))
+    let size = common.must(["gzip", "-9c", "{self.public}/compiler.wasm"], "")?.len()
+    let tabs = examples().map(e => "<button role=\"tab\">{common.escape(e.tab)}</button>").join("")
+    let body = self.read("editor/body.html")?.replace("%%GH%%", common.GITHUB).replace("%%VERSION%%", self.version)
+        .replace("%%SIZE%%", "{(size + 5000) / 10000 * 10} KB").replace("%%TABS%%", tabs)
+    fs.write("{self.public}/try.html", text!:
+      <!DOCTYPE html>
+      <html lang="en"><head><meta charset="utf-8"><title>Try Water</title>
+      <meta name="description" content="{ABOUT}"><link rel="canonical" href="{self.address}/try">
+      <meta property="og:type" content="website"><meta property="og:url" content="{self.address}/try"><meta property="og:title" content="Try Water"><meta property="og:description" content="{ABOUT}">
+      <meta property="og:image" content="{self.address}/preview.jpg"><meta name="twitter:card" content="summary_large_image">
+      <meta http-equiv="content-security-policy" content="{POLICY}">
+      <meta name="viewport" content="width=device-width,initial-scale=1"><link rel="icon" href="{self.icon}">
+      <!-- Fonts: OpenMono (c) Renzhi Li, Ahmed Hatem, Anomaly. Anton (c) The Anton Project Authors. Both under the SIL Open Font License 1.1, https://openfontlicense.org -->
+      <style>{self.fonts}
+      {self.read("editor/style.css")?}</style></head><body>
+      {body}
+      <script type="text/plain" id="host">
+      {self.read("wasm/water.js")?}{self.read("wasm/alone.js")?}
+      </script>
+      <script type="text/plain" id="compiler">
+      {self.compiling()?}{self.read("editor/worker.js")?}
+      </script>
+      <script type="text/plain" id="runner">
+      {self.read("editor/net.js")?}{self.read("editor/screen.js")?}{self.read("editor/runner.js")?}
+      </script>
+      <script>
+      const COMPILER = "compiler.wasm?{encoding.hex(crypto.sha256(self.compiler))[0..8]}"; // so that no older copy in a cache is taken for it
+      const RUNTIME = "{encoding.base64(fs.read(self.runtime)?)}";
+      const EXAMPLES = {common.script(json.Json(value: shown))};
+      const TABLE = {common.script(json.parse(self.read("editor/table.json")?)?)}; // what the made-up addresses answer at first
+      {self.read("editor/colors.js")?}
+      {self.read("editor/editor.js")?}
+      {self.read("editor/assist.js")?}
+      {self.read("editor/run.js")?}
+      {self.read("editor/network.js")?}
+      {self.read("editor/canvas.js")?}
+      to("");
+      fresh();
+      open(0);
+      </script></body></html>
+    )?

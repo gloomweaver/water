@@ -1,5 +1,5 @@
 // Runtime for compiled Water programs. Linked into every binary.
-// The parts of runtime/rt.c that need no operating system, as in the version in build.py. wasm.c includes this file.
+// The parts of runtime/rt.c that need no operating system, as in the version in build.water. wasm.c includes this file.
 #include <stdatomic.h>
 
 // Heap memory has one owner, which frees it. `own` is the block to free, or 0 for text that lives in the

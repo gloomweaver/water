@@ -1,0 +1,328 @@
+# Makes the plain pages in site/public/docs from the README, docs/ and the comments in std/: HTML and a little style, no scripts.
+import code
+import common
+import not_yet
+import std.json
+import std.path
+import std.regex
+
+const MARKED = "const {{marked}} = require('./target/node_modules/marked'); console.log(JSON.stringify(JSON.parse(require('fs').readFileSync(0, 'utf8')).map(t => marked.parse(t))))"
+
+# What a page is made of: a file, with the sections to take from it, or none for all of it
+struct Source:
+  file: Str
+  sections: [Str] = []
+struct Page:
+  # Its address
+  slug: Str
+  title: Str
+  about: Str
+  sources: [Source]
+
+  fn link(self, word: Str, end: Str) -> Str:
+    "{word}: <a href=\"{self.slug}{end}\">{self.title}</a>"
+struct Part:
+  file: Str
+  level: Int
+  title: Str
+  text: Str
+
+fn pages() -> [Page]:
+  [
+    Page(slug: "guide", title: "Guide", about: "learn the language, up to a small program with tests", sources: [Source(file: not_yet.GUIDE)]),
+    Page(slug: "start", title: "Getting started", about: "install Water, and run a first program", sources: [Source(file: not_yet.README, sections: ["Install"])]),
+    Page(slug: "tour", title: "A tour", about: "the language in short examples", sources: [Source(file: not_yet.README, sections: ["Water", "What is in it"])]),
+    Page(slug: "language", title: "The language", about: "declarations, types, statements, expressions and match", sources: [
+      Source(file: not_yet.SYNTAX, sections: ["2.1 ", "2.2", "2.3", "2.4", "2.5", "2.6"]),
+      Source(file: not_yet.DETAILS, sections: ["Rules the"])
+    ]),
+    Page(slug: "errors", title: "Errors and optional values", about: "<code>None</code>, <code>error</code>, <code>?</code>, <code>??</code> and <code>else</code>", sources: [
+      Source(file: not_yet.SYNTAX, sections: ["Optional Values", "Groups of Errors"])
+    ]),
+    Page(slug: "capabilities", title: "Capabilities", about: "what a function may touch, and how a test replaces it", sources: [Source(file: not_yet.SYNTAX, sections: ["2.7"])]),
+    Page(slug: "permissions", title: "Limits and permissions", about: "<code>project.water</code>, the sandbox, the lockdown, and <code>eval</code>", sources: [Source(file: not_yet.RULES)]),
+    Page(slug: "macros", title: "Macros", about: "code that makes code, and values computed while compiling", sources: [Source(file: not_yet.SYNTAX, sections: ["2.8"])]),
+    Page(slug: "concurrency", title: "Concurrency", about: "scopes, tasks and channels", sources: [Source(file: not_yet.SYNTAX, sections: ["2.9"])]),
+    Page(slug: "tests", title: "Tests", about: "tests, random values, and stand-ins for the system", sources: [Source(file: not_yet.TESTS)]),
+    Page(slug: "c", title: "C libraries", about: "import a header, call it, and what C code can reach", sources: [Source(file: not_yet.C)]),
+    Page(slug: "library", title: "The library", about: "the capabilities of the system, and the modules of <code>std</code>", sources: [Source(file: not_yet.LIBRARY)]),
+    Page(slug: "tools", title: "Tools and debugging", about: "commands, options, VS Code and LLDB", sources: [
+      Source(file: not_yet.DETAILS, sections: ["Building and"]),
+      Source(file: not_yet.CODE, sections: ["Water for", "Install", "Debugging", "Safety", "Other editors"])
+    ]),
+    Page(slug: "status", title: "What works, and what does not", about: "platforms, limits and numbers", sources: [
+      Source(file: not_yet.README, sections: ["What works", "Numbers"]),
+      Source(file: not_yet.DETAILS, sections: ["State"])
+    ]),
+    Page(slug: "reader", title: "From text to a tree", about: "lines, blocks, names, numbers and text, for whoever writes macros or tools", sources: [
+      Source(file: not_yet.SYNTAX, sections: ["1. ", "2.10"])
+    ])
+  ]
+# The page for links to a whole file
+fn page_of(file: Str) -> Str?:
+  match file:
+    not_yet.README -> "tour"
+    not_yet.SYNTAX -> "language"
+    not_yet.DETAILS -> "status"
+    not_yet.RULES -> "permissions"
+    not_yet.LIBRARY -> "library"
+    not_yet.CODE -> "tools"
+    not_yet.GUIDE -> "guide"
+    not_yet.TESTS -> "tests"
+    not_yet.C -> "c"
+    _ -> None
+
+# As GitHub names a heading
+fn slug_of(title: Str) -> Str:
+  re"(?u)[^\w\- ]".replace(title.lower(), "").replace(" ", "-")
+# How a heading is called on its page
+fn shown(title: Str) -> Str:
+  match title:
+    "Rules the syntax specification does not cover" -> "More rules"
+    "State" -> "In detail"
+    _ -> re"(?s)^[\d.]+ | \(.*".replace(title, "")
+
+# ------------------------------------------------------------- the files
+
+fn read(file: Str, fs: cap Fs) -> Str | FsError:
+  var text = fs.read(file)?
+  var edits = not_yet.on_the_site()
+  edits.append!(not_yet.not_yet())
+  for e in edits.filter(e => e.file == file):
+    text = e.apply(text)
+  # 0.4.0 has the older form of `with`.
+  text = re"\b(with [a-z_]+) = ([A-Z][A-Za-z_.]*(?:<.*?>)?|[a-z]+\.[A-Z][A-Za-z]*):(\n|`)".replace_with(text, m => "{common.group(m, 1)}: {common.group(m, 2)}:{common.group(m, 3)}")
+  text = re"\b(with [a-z_]+) = (Scope\.|sched\.scope)".replace_with(text, m => "{common.group(m, 1)}: Scope = {common.group(m, 2)}")
+  # The short examples of the README become sections, too.
+  if file == not_yet.README:
+    text = re"(?m)^\*\*([^*\n]+)\.\*\* ".replace_with(text, m => "### {common.group(m, 1)}\n\n")
+  text
+
+# The headings of a file, each with the text up to the next one
+fn outline(file: Str, fs: cap Fs) -> [Part] | FsError:
+  var parts = [Part(file: file, level: 0, title: "", text: "")]
+  var fenced = false
+  for line in read(file)?.split("\n"):
+    if line.trim().starts_with("```"):
+      fenced = not fenced
+    let head = re"^(#+) (.+)".find(line)
+    if head is regex.Match and not fenced:
+      parts.push!(Part(file: file, level: common.group(head, 1).len(), title: common.group(head, 2), text: ""))
+    else if fenced or line != "---":
+      parts[parts.len() - 1].text += "{line}\n"
+  parts
+
+# What `page` takes from `from`. Sections that another page has are left out.
+fn sections(from: Source, all: [Page], fs: cap Fs) -> [Part] | FsError:
+  let parts = outline(from.file)?
+  return parts.filter(p => p.title != "" or p.text.trim() != "") if from.sections.is_empty()
+  var others = []
+  for page in all:
+    for s in page.sources:
+      if s.file == from.file:
+        others.append!(s.sections.filter(w => not from.sections.contains(w)))
+  var found = []
+  for want in from.sections:
+    let at = parts.position(p => p.title.starts_with(want)) ?? panic("{from.file} has no section {want}")
+    let top = parts[at].level
+    var skipped: Int? = None
+    for i in at..parts.len():
+      let p = parts[i]
+      break if i > at and (p.level <= top or top == 1)  # of the title, only what is in front of the first section
+      if p.level <= (skipped ?? 0):
+        skipped = None
+      if skipped is None and others.any(o => p.title.starts_with(o)):
+        skipped = p.level
+      if skipped is None:
+        found.push!(p)
+  found
+
+# The comments at the start of the files in std/, which show how to use them
+fn modules(fs: cap Fs) -> [Part] | FsError:
+  var out = []
+  for name in fs.list("std")?.sort():
+    # `regex_sets` and so on are parts of `std.regex`.
+    continue if name == "prelude.water" or name.contains("_") or not name.ends_with(".water")
+    let head = re"^(?:# SPDX.*\n|# .*MIT-0.*\n|\n)*((?:#.*\n)+)".find(read("std/{name}")?) else:
+      continue
+    let lines = common.group(head, 1).trim().split("\n").map(l => l[min(2, l.len())..]).map(l => if l.starts_with("  ") then "  {l}" else l)
+    out.push!(Part(file: not_yet.README, level: 2, title: "std.{name.replace(".water", "")}", text: "{lines.join("\n")}\n"))
+  out
+
+fn made_of(page: Page, all: [Page], fs: cap Fs) -> [Part] | FsError:
+  var parts = []
+  for s in page.sources:
+    parts.append!(sections(s, all)?)
+  if page.slug == "library":
+    parts.append!(modules()?)
+  parts = parts.filter(p => p.title != page.title or p.text.trim() != "")
+  for i in 0..parts.len():
+    if parts[i].file == not_yet.CODE:
+      parts[i].level += 1
+    if parts[i].title == page.title:
+      parts[i].level = 1
+      parts[i].title = ""
+  # The sections of each file start at level 2. One that is alone says what the title of the page says, so it has no heading: level 1
+  var tops = Map<Str, Int>()
+  for p in parts:
+    if p.level > 1:
+      tops.set!(p.file, min(p.level, tops.get(p.file) ?? p.level))
+  for i in 0..parts.len():
+    if parts[i].level > 1:
+      parts[i].level += 2 - tops[parts[i].file]
+  if parts.filter(p => p.level == 2).len() == 1:
+    for i in 0..parts.len():
+      parts[i].level = max(1, parts[i].level - 1)
+  parts
+
+# ------------------------------------------------------------- links
+
+struct Place:
+  # Of the page
+  slug: Str
+  title: Str
+  level: Int
+
+struct Site:
+  titles: Map<Str, Str>
+  # Where each heading went, by `file#name of the heading`, and the sections of the syntax by their numbers, too
+  places: Map<Str, Place>
+  version: Str
+  # What addresses end with where no server adds it
+  end: Str
+
+  fn address(self, to: Str, file: Str) -> Str:
+    let hash = to.find("#") ?? to.len()
+    let part = to[min(hash + 1, to.len())..]
+    let target = if hash == 0 then file else path.clean(path.join(path.parent(file), to[0..hash]))
+    if self.places.get("{target}#{part}") is Place:
+      let p = self.places["{target}#{part}"]
+      return "{p.slug}{self.end}{if p.level > 1 then "#" + slug_of(shown(p.title)) else ""}"
+    match page_of(target):
+      page: Str -> "{page}{self.end}"
+      None -> "{common.GITHUB}/blob/v{self.version}/{target}"
+  fn section(self, number: Str) -> Str:
+    let slug = self.places[number].slug
+    "[{self.titles[slug]}](@{slug})"
+
+  fn linked(self, prose: Str, file: Str) -> Str:
+    var out = re"(?s) `\[choice\]`( marks decisions .*?\.)?".replace(prose, "")
+    out = re"\[syntax\.md\]\(syntax\.md\) (\d+\.\d+)|\bsection (\d+\.\d+)".replace_with(out, m => self.section(m.group(1) ?? common.group(m, 2)))
+    out = re"\((\d+\.\d+)\)".replace_with(out, m => "({self.section(common.group(m, 1))})")
+    out = re"(\[[^\]\n]*\])\(([^)\s]+)\)".replace_with(out, fn(m: regex.Match) -> Str:
+      let to = common.group(m, 2)
+      if re"^(https?:|@)".matches(to):
+        m.text
+      else:
+        "{common.group(m, 1)}({self.address(to, file)})"
+    )
+    out = re"\(@(\w+)\)".replace_with(out, m => "({common.group(m, 1)}{self.end})")
+    # A link that shows the name of a file shows the title of the page instead.
+    re"\[(?:syntax|permissions|details|library|guide|tests|c)\.md\]\((\w+)".replace_with(out, fn(m: regex.Match) -> Str:
+      let slug = common.group(m, 1)
+      "[{self.titles[slug]}]({slug}"
+    )
+  # Code stays as it is.
+  fn prepared(self, text: Str, file: Str) -> Str:
+    var out = ""
+    var at = 0
+    for block in re"(?ms)^ *```.*?^ *```".all(text):
+      out += self.linked(text[at..block.from], file) + block.text
+      at = block.to
+    out + self.linked(text[at..], file)
+
+# ------------------------------------------------------------- the pages
+
+fn markdown(texts: [Str], proc: cap Proc) -> [Str] | common.Fail:
+  json.parse(common.must(["node", "-e", MARKED], common.list(texts).write())?)?.items().map(x => x.text() ?? "")
+
+# The page goes to the folder `to`, and `home` leads back to the first page of the site.
+fn write(to: Str, home: Str, version: Str, end: Str, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+  fs.make_dir(to)?
+  let all = pages()
+  var site = Site(titles: Map<Str, Str>(), places: Map<Str, Place>(), version: version, end: end)
+  var made = []
+  for page in all:
+    site.titles.set!(page.slug, page.title)
+    let parts = made_of(page, all)?
+    for p in parts:
+      let place = Place(slug: page.slug, title: p.title, level: p.level)
+      let name = "{p.file}#{slug_of(p.title)}"
+      if not site.places.has(name):
+        site.places.set!(name, place)
+      let number = re"^\d+\.\d+".find(p.title)
+      if number is regex.Match:
+        site.places.set!(number.text, place)
+    made.push!(parts)
+  var texts = []
+  for parts in made:
+    texts.append!(parts.map(p => site.prepared(p.text, p.file)))
+  let done = markdown(texts)?
+  var at = 0
+  for i in 0..all.len():
+    let end_at = at + made[i].len()
+    var around = []
+    if i > 0:
+      around.push!(all[i - 1].link("before", end))
+    if i + 1 < all.len():
+      around.push!(all[i + 1].link("next", end))
+    let body = content(made[i], done[at..end_at])
+    let nav = if body.contents == "" then "" else "<nav aria-label=\"On this page\"><ul>{body.contents}</ul></nav>\n"
+    fs.write("{to}/{all[i].slug}.html", whole(all[i].title, all[i].about, version, text!:
+      <nav><a href="{home}">Water</a> / <a href="{if end == "" then "./" else "index" + end}">docs</a></nav>
+      <h1>{all[i].title}</h1>
+      {nav}<main>
+      {body.html}</main>
+      <nav><p>{around.join(" · ")}</p></nav>
+    ))?
+    at = end_at
+  let list = all.map(p => "<li><a href=\"{p.slug}{end}\">{p.title}</a><br>{p.about}</li>\n").join("")
+  fs.write("{to}/index.html", whole("Docs", "The docs of the Water programming language", version, text!:
+    <nav><a href="{home}">Water</a></nav>
+    <h1>Water, the plain version</h1>
+    <p>A small language that compiles to native programs. No garbage collector, no borrow checker, and no lifetimes to write down. It is an experiment, and nobody has audited it.</p>
+    <p>These pages describe Water {version}. To see what the compiler says about your own code, <a href="{home}try{end}">write some in the browser</a>.</p>
+    <main><ul>
+    {list}</ul></main>
+  ))?
+
+struct Content:
+  html: Str = ""
+  contents: Str = ""
+
+fn content(parts: [Part], texts: [Str]) -> Content:
+  var out = Content()
+  var used = []
+  for i in 0..parts.len():
+    let p = parts[i]
+    if p.title != "" and p.level > 1:
+      var at = slug_of(shown(p.title))
+      while used.contains(at):
+        at += "-more"
+      used.push!(at)
+      let label = re"`(.*?)`".replace_with(common.escape(shown(p.title)), m => "<code>{common.group(m, 1)}</code>")
+      let n = min(4, p.level)
+      out.html += "<h{n} id=\"{at}\"><a href=\"#{at}\">{label}</a></h{n}>"
+      if n == 2:
+        out.contents += "<li><a href=\"#{at}\">{label}</a></li>"
+    out.html += code.colored(texts[i].replace(" align=\"left\"", ""), if p.title.starts_with("std.") then "water" else "")
+  out
+
+fn whole(title: Str, about: Str, version: Str, body: Str) -> Str:
+  text!:
+    <!DOCTYPE html>
+    <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>{title} - Water</title><meta name="description" content="{re"<[^>]*>".replace(about, "")}"><style>
+    :root{{color-scheme:light dark}}
+    body{{max-width:46rem;margin:2rem auto 5rem;padding:0 1rem;font:1.05rem/1.6 system-ui,sans-serif}}
+    h1{{line-height:1.2}}h2{{margin-top:2.6em}}h3{{margin-top:2em}}h1,h2,h3,h4{{text-wrap:balance}}
+    h2>a,h3>a,h4>a{{color:inherit;text-decoration:none}}h2>a:hover,h3>a:hover,h4>a:hover{{text-decoration:underline}}
+    code,pre{{font:.9em/1.5 ui-monospace,Menlo,Consolas,monospace}}
+    pre{{overflow-x:auto;padding:.8em 1em;color:light-dark(#2f353b,#e3e1dd);background:light-dark(#f3f5f7,#1b1e21)}}pre code{{font-size:inherit}}
+    pre .k{{color:light-dark(#1761ab,#53a9f7)}}pre .s{{color:light-dark(#76580a,#d3c48f)}}pre .c{{color:light-dark(#626a72,#979ca1);font-style:italic}}pre .f{{color:light-dark(#000,#fff);font-weight:600}}
+    :not(pre)>code{{background:light-dark(#eef1f4,#23272b);padding:.1em .3em;overflow-wrap:anywhere}}
+    table{{display:block;overflow-x:auto;border-collapse:collapse}}td,th{{border:1px solid light-dark(#ccd2d8,#3a4046);padding:.35em .7em;text-align:left;vertical-align:top}}
+    nav ul{{padding-left:1.2em}}footer{{margin-top:4rem;border-top:1px solid light-dark(#ccd2d8,#3a4046);padding-top:1rem}}
+    </style></head><body>
+    {body}<footer><p>Water {version}. Made from the <a href="{common.GITHUB}/tree/v{version}/docs">docs in the repository</a>.</p></footer>
+    </body></html>

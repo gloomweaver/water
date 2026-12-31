@@ -1,0 +1,131 @@
+# Colors for code in the docs, the same as on the page: k keywords, s strings and numbers, c comments, f names of functions and macros
+import common
+import std.bytes
+import std.regex
+
+const ANYWHERE = "fn let var if else then for in while return match with cap arena inout sink quote is or and not true false break continue comptime as impl private"
+# Of a line. Elsewhere they are names.
+const AT_THE_START = "struct error type const macro import test"
+
+fn plain(html: Str) -> Str:
+  html.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&#x27;", "'").replace("&amp;", "&")
+fn span(kind: Str, text: Str) -> Str:
+  if text == "" or kind == "" then common.escape(text) else "<span class=\"{kind}\">{common.escape(text)}</span>"
+
+# `usual` is the language of blocks that do not name one.
+fn colored(page: Str, usual: Str) -> Str:
+  re"(?s)<pre><code(?: class=\x22language-(\w+)\x22)?>(.*?)</code></pre>".replace_with(page, fn(m: regex.Match) -> Str:
+    let text = plain(common.group(m, 2))
+    let new = match m.group(1) ?? usual:
+      "water" -> water(text)
+      "c" -> comments(re"(?m)(?<s>\x22(?:[^\x22\\\n]|\\.)*\x22)|(?<c>//.*)|[^\x22/#]+|.", text)
+      "sh" -> comments(re"(?m)(?<s>\x22(?:[^\x22\\\n]|\\.)*\x22)|(?:^|[ \t])(?<c>#.*)|[^\x22/#\s]+|\s|.", text)
+      _ -> common.escape(text)
+    assert plain(re"<[^>]*>".replace(new, "")) == text
+    "<pre><code>{new}</code></pre>"
+  )
+# C and commands
+fn comments(words: regex.Regex, text: Str) -> Str:
+  words.replace_with(text, fn(m: regex.Match) -> Str:
+    let c = common.group(m, "c")
+    let s = common.group(m, "s")
+    common.escape(m.text[0..m.text.len() - c.len() - s.len()]) + span("s", s) + span("c", c)
+  )
+
+fn water(text: Str) -> Str:
+  var p = Painter(text: text)
+  p.code!(false)
+  p.out
+
+struct Painter:
+  text: Str
+  at: Int = 0
+  out: Str = ""
+
+  # To the end, or behind the `}` of a hole
+  fn code(self: inout Self, hole: Bool):
+    var deep = 0
+    while true:
+      let m = words().find(self.text[self.at..]) else:
+        break
+      let start = self.at + m.from
+      self.out += common.escape(self.text[self.at..start])
+      self.at = start + m.text.len()
+      let head = self.text[line_start(self.text, start)..start]
+      if m.text == "\"":
+        self.quoted!(start, "\"")
+      else if m.text == "{{" or m.text == "}}":
+        deep += if m.text == "{{" then 1 else -1
+        self.out += m.text
+        return if hole and deep < 0
+      else if m.group("word") is Str:
+        self.word!(m.text, head)
+      else if m.group("call") is Str or m.text.starts_with("@"):
+        # The character after the `!` is not part of the name.
+        let name = m.group("call") ?? m.text
+        self.at = start + name.len()
+        self.out += span("f", name)
+        self.raw_block!(head)
+      else:
+        self.out += span(if m.group("k") is Str then "k" else if m.group("s") is Str then "s" else "c", m.text)
+    self.out += common.escape(self.text[self.at..])
+    self.at = self.text.len()
+
+  fn word(self: inout Self, word: Str, head: Str):
+    let after = self.text[self.at..]
+    let member = head.ends_with(".") and not head.ends_with("..")
+    let label = re"^: +\S".matches(after) and word != "true" and word != "false"
+    let starts = AT_THE_START.split(" ").contains(word) and head.trim() == "" and re"^ +[A-Za-z_\x22$]".matches(after)
+    let name = re"\bfn +$|^ *macro +$".matches(head) or re"^(?:\(|<[\w\[(][^()\s=]*>\()".matches(after)
+    self.out += if not member and not label and (starts or ANYWHERE.split(" ").contains(word)) then span("k", word) else if name then span("f", word) else common.escape(word)
+
+  # Text with holes from `start`, up to `end` or to the end of the text
+  fn quoted(self: inout Self, start: Int, end: Str):
+    let color = if end == "" then "" else "s"
+    var from = start
+    while self.at < self.text.len() and (end == "" or self.text[self.at] != end[0]):
+      let two = self.text[self.at..min(self.at + 2, self.text.len())]
+      if two.starts_with("\\") or two == "{{{{" or two == "}}}}":
+        self.at += 2
+      else if two.starts_with("{{"):
+        self.out += span(color, self.text[from..self.at]) + "{{"
+        self.at += 1
+        self.code!(true)
+        from = self.at
+      else:
+        self.at += 1
+    self.at = min(self.at + end.len(), self.text.len())
+    self.out += span(color, self.text[from..self.at])
+
+  # The block under `html!:` and others is text with holes.
+  fn raw_block(self: inout Self, head: Str):
+    let n = self.text[self.at..].find("\n") else:
+      return
+    let end = self.at + n
+    return if not re"\b(?:html|svg|xml|sql|pixels)!: *$".matches(head + self.text[line_start(self.text, self.at) + head.len()..end])
+    let indent = indent_of(head)
+    var to = end
+    while to < self.text.len():
+      let rest = self.text[to + 1..]
+      let line = rest[0..rest.find("\n") ?? rest.len()]
+      break if if line.trim() == "" then line.len() == rest.len() else indent_of(line) <= indent
+      to += 1 + line.len()
+    var block = Painter(text: self.text[end..to])
+    block.quoted!(0, "")
+    self.out += common.escape(self.text[self.at..end]) + block.out
+    self.at = to
+
+fn words() -> regex.Regex:
+  re!:
+    (?m)
+    (?<c> \# [^A-Za-z_\n] .* | \# $ ) | (?<k> \# [A-Za-z] \w* ) | "
+    | (?<s> ' (?: \\ . [^']* | [^'\\] ) ' | \b \d \w* (?: \. \d \w* )? )
+    | @ \w+ | \b (?<call> [A-Za-z_] \w* ! ) [(:] | (?<word> [A-Za-z_] \w* ) | [{{}}]
+
+fn line_start(text: Str, at: Int) -> Int:
+  (bytes.rfind(text[0..at], 10) ?? -1) + 1
+fn indent_of(line: Str) -> Int:
+  var n = 0
+  while n < line.len() and line[n] == 32:
+    n += 1
+  n
