@@ -64,7 +64,8 @@ exports.run = async () => {
       const [h] = await run('vscode.executeHoverProvider', file, place)
       assert(h.contents[0].value.includes('abs'), h.contents[0].value)
       const [to] = await run('vscode.executeDefinitionProvider', file, place)
-      assert.equal(path.basename((to.uri || to.targetUri).fsPath), 'stdlib.h')
+      // Newer SDKs of macOS have it in `_stdlib.h`, which `stdlib.h` includes.
+      assert.match(path.basename((to.uri || to.targetUri).fsPath), /^_?stdlib\.h$/)
       await run('workbench.action.closeActiveEditor')
       await vscode.workspace.fs.delete(file)
       editor = await vscode.window.showTextDocument(doc)
