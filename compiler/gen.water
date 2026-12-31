@@ -4916,7 +4916,9 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   # `Map.get` of the library gives a copy. This one gives the value where it is, like `get` of a list.
   if m == "get" and g.ts.is_map(t) and not amp and not g.notes.on and types.is_empty() and args.len() == 1 and args[0].label == "":
     let to = g.ts.part(t, 1)
-    return pop_or_get(&g, p, l, b, m, args, pos) if g.ts.heap(to) and not g.ts.open(t) and not g.ts.any_same(g.ts.members(to), NONE)
+    return pop_or_get(&g, p, l, b, m, args, pos) if (g.ts.heap(to) or known_at(g, b, args[0].value) != "") and not g.ts.open(t) and not g.ts.any_same(g.ts.members(to), NONE)
+  if m == "set" and g.ts.is_map(t) and not g.ts.open(t) and amp and not g.notes.on and types.is_empty() and not mem.found() and args.len() == 2 and walk.root(b).has_value():
+    return map_set(&g, p, t, b, args, pos) if args.all(a => a.label == "" and not a.block)
   let f = g.struct_fn(p, t, m)
   return struct_method(&g, p, f, l, b, m, types, args, amp, mem, pos) if f is emit.FnRef
   if kind == CAP:
@@ -5287,8 +5289,10 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   var i = ""
   var c = ""
   if map:
-    let key = expr_ty(&g, p, args[0].value, g.ts.part(x.t, 0))?
-    i = g.map_call!(p, x.t, "find", [x.addr, key.r])
+    i = known_at(g, b, args[0].value)
+    if i == "":
+      let key = expr_ty(&g, p, args[0].value, g.ts.part(x.t, 0))?
+      i = g.map_call!(p, x.t, "find", [x.addr, key.r])
     c = g.op!("w", "csgel {i}, 0")
   else if m == "get":
     i = expr_ty(&g, p, args[0].value, INT)?.r
@@ -5322,6 +5326,81 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
   end_branch(&g, &both, v, ut, no)
   end_branch(&g, &both, V(t: NONE, r: "0"), ut, "")
   merge(&g, p, both, end, ut, pos)
+
+# `m.set!(key, value)`. In `m.set!(k, (m.get(k) ?? 0) + 1)`, the entry is looked up once.
+fn map_set(g: inout Gen, p: Prog, t: Int, b: Expr, args: [ast.Arg], pos: Pos) -> V | Error:
+  unshared(&g, true, b, args)?
+  let place = place_to_pass(&g, p, b)?
+  done_with_place(&g, b)
+  let k = args[0].value
+  let of = args[1].value
+  let read = argument(&g, p, k, ast.SINK, g.ts.part(t, 0))?
+  var key = g.conv!(p, read, g.ts.part(t, 0), k.pos)?
+  var at = "-2"
+  let n = g.known.len()
+  let still = gets(of, b, k) and is_still_here(&g, b, of)
+  if still and is_still_here(&g, k, of):
+    at = g.map_call!(p, t, "find", [place.addr, key.r])
+    g.known.push!(emit.Known(top: g.top, names: g.fs[g.top].locals.len(), of: b, key: k, at: at))
+  let made = argument(&g, p, of, ast.SINK, g.ts.part(t, 1))
+  emit.cut(&g.known, n)
+  let given = g.conv!(p, made?, g.ts.part(t, 1), of.pos)?
+  let root = walk.root(k)
+  # A new entry gets a copy of the key. The value may move what the key is a part of, so then the copy comes first.
+  let moves = g.ts.heap(given.t) and root is Name and walk.of(of).any(u => u.name.s == root.s and u.name.mark == root.mark)
+  let copies = key.shared != OWN and g.ts.heap(key.t)
+  let free = copies and gives_away(&g, key, k)
+  let lends = not moves and (at != "-2" or copies and not free)
+  if not lends:
+    key = sink_arg(&g, key, k, true)?
+  let v = sink_arg(&g, given, of, true)?
+  let to = make_own(&g, p, g.val(t, place.addr, 0))?
+  if not lends:
+    g.take!(key)
+  g.take!(v)
+  let f = g.struct_fn(p, t, if lends then "set_at" else "set").expect("a function of Map")
+  var xs = [emit.Pass(t: ARENA, r: to.r), emit.Pass(t: key.t, r: key.r), emit.Pass(t: v.t, r: v.r)]
+  if lends:
+    xs.push!(emit.Pass(t: INT, r: at))
+  let sym = g.instance!(p, f)
+  g.emit_call!(sym, "", xs, UNIT)
+  unit()
+# Whether the place `e` stays as it is while `next` runs
+fn is_still_here(g: inout Gen, e: Expr, next: Expr) -> Bool:
+  return true if e.kind is ast.Text or e.kind is ast.Num
+  return false if not walk.is_fixed(e)
+  let n = walk.root(e) else:
+    return false
+  let l = local_of(&g, n)
+  l is Local and l.found() and l.lent != CHANGES and not walk.changes(walk.of(next), n)
+# Whether `e` has a `m.get(key)`
+fn gets(e: Expr, m: Expr, key: Expr) -> Bool:
+  match e.kind:
+    b: ast.Bin -> gets(b.sides[0], m, key) or gets(b.sides[1], m, key)
+    c: ast.Call:
+      let f = c.of[0].kind
+      if f is ast.Member:
+        return true if f.name == "get" and c.args.len() == 1 and same_place(f.of[0], m) and same_place(c.args[0].value, key)
+        return true if gets(f.of[0], m, key)
+      c.args.any(a => gets(a.value, m, key))
+    _ -> false
+fn same_place(a: Expr, b: Expr) -> Bool:
+  let x = a.kind
+  let y = b.kind
+  return x.s == y.s and x.mark == y.mark if x is Name and y is Name
+  return x.name == y.name and same_place(x.of[0], y.of[0]) if x is ast.Member and y is ast.Member
+  return x.text == y.text if x is ast.Text and y is ast.Text
+  x is ast.Num and y is ast.Num and x.text == y.text
+fn known_at(g: Gen, m: Expr, key: Expr) -> Str:
+  for x in g.known:
+    if x.top == g.top and same_place(x.of, m) and same_place(x.key, key):
+      # An arm or a block inside of the value may have its own variable with one of these names.
+      let locals = g.fs[g.top].locals
+      let since = locals[x.names..]
+      return x.at if not is_named(since, walk.root(m)) and not is_named(since, walk.root(key))
+  ""
+fn is_named(locals: [Local], n: Name?) -> Bool:
+  n is Name and locals.any(l => l.named(n.s, n.mark))
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
   let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)

@@ -1,0 +1,92 @@
+# `set!` with a value that comes from `get` of the same key, and with keys that are still used
+struct Item:
+  name: Str
+  tags: [Str]
+  n: Int
+struct Box:
+  m: Map<Str, Int> = Map()
+  l: Map<Str, [Int]> = Map()
+fn twice(x: Int) -> Int:
+  x * 2
+fn with_item(xs: [Int], n: Int) -> [Int]:
+  var out = xs
+  out.push!(n)
+  out
+fn eat(x: sink Str) -> Str:
+  x + "!"
+fn more(m: inout Map<Str, Int>) -> Int:
+  for i in 0..50:
+    m.set!("n{i}", i)
+  1
+fn count(m: inout Map<Str, Int>, k: Str):
+  m.set!(k, (m.get(k) ?? 0) + 1)
+fn main(io: cap Stdio):
+  let words = "one two three two one a longer word that is on the heap for sure, two".split(" ")
+  var by = Map<Str, Int>()
+  for w in words:
+    by.set!(w, (by.get(w) ?? 0) + 1)
+  for w in words:
+    count(&by, w)
+  io.print("{by}")
+  var b = Box()
+  for w in words:
+    b.m.set!(w, twice(b.m.get(w) ?? 1))
+    b.l.set!(w, with_item(b.l.get(w) ?? [], w.len()))
+  io.print("{b}")
+  # The value may be gone from the variable that the key is in.
+  var items = Map<Str, Item>()
+  for i in 0..3:
+    let x = Item(name: "the item with the number {i}", tags: ["t{i}"], n: i)
+    items.set!(x.name, x)
+  for i in 0..3:
+    let x = Item(name: "the item with the number {i}", tags: ["u{i}"], n: i)
+    items.set!(x.name, Item(name: eat(x.name), tags: x.tags, n: (items.get(x.name) ?? x).n + 1))
+  io.print("{items}")
+  var t = Map<Str, Str>()
+  for i in 0..4:
+    let k = "a key that is long {i % 2}"
+    t.set!(k, (t.get(k) ?? "") + k)
+    t.set!("last", k)
+  io.print("{t}")
+  # Something else in the value changes the map.
+  by.set!("one", more(&by))
+  io.print("{by.len()} {by["one"]}")
+  var ks = ["x", "y"]
+  var at = 0
+  let k = ks[0]
+  by.set!(k, by.get(k) ?? by.get("two") ?? 0)
+  by.set!("two", if at == 0 then (by.get("two") ?? 0) + 5 else 0)
+  by.set!("new", (by.get("new") ?? 7) + (by.get("two") ?? 0))
+  io.print("{by.get("x") ?? -1} {by.get("two") ?? -1} {by.get("new") ?? -1}")
+  var n = Map<Int, Int>()
+  for i in 0..20:
+    n.set!(i % 3, (n.get(i % 3) ?? 0) + i)
+    let j = i % 4
+    n.set!(j, (n.get(j) ?? 0) + i)
+  io.print("{n}")
+  var all = [Map<Str, Int>(), Map<Str, Int>()]
+  all[1].set!("a", (all[1].get("a") ?? 1) + 1)
+  io.print("{all}")
+  let m = Map<Str, Int>.from([Entry(key: "a", value: 1)])
+  var c = m
+  c.set!("a", (m.get("a") ?? 0) + 1)
+  c.set!("b", (c.get("a") ?? 0) + 1)
+  io.print("{m} {c}")
+  # Another `k` and another `d` in an arm or a function are not those of the call.
+  var d = Map<Int, Int>.from([Entry(key: 1, value: 10), Entry(key: 2, value: 200)])
+  let e = Map<Int, Int>.from([Entry(key: 5, value: 5), Entry(key: 1, value: 7)])
+  let one = 1
+  let two: Int | None = 2
+  let other: Map<Int, Int> | None = e
+  d.set!(one, (d.get(one) ?? 0) + (match two:
+    one: Int -> d.get(one) ?? 0
+    None -> 0
+  ))
+  io.print("{d}")
+  d.set!(one, (d.get(one) ?? 0) + (match other:
+    d: Map<Int, Int> -> d.get(one) ?? 0
+    None -> 0
+  ))
+  io.print("{d}")
+  d.set!(one, (d.get(one) ?? 0) + [2, 3].map(one => e.get(one) ?? 1000).fold(0, (a, b) => a + b))
+  io.print("{d}")
