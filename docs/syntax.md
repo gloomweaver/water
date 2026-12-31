@@ -497,6 +497,7 @@ fn colored(o: Options, is_terminal: Bool) -> Bool:
 * **A value** is one of the names, always written with the name of the type, and from another module with the module too: `args.When.Auto`. It has no fields and no parentheses, and it is converted to text as it is written: `When.Auto`.
 * `match` has to cover every name or have a `_`. A type of its own keeps out plain numbers and the names of another `enum`.
 * `==`, `is`, constants, default values, `When?` and keys of a `Map` work as for other types. `<` does not, and there are no numbers behind the names. A `match` gives a number or a text where one is needed.
+* `@json` before an `enum` turns it into JSON and back, see [library.md](library.md#json-for-structs-json).
 * The type is the union of its names, so `When | Str` and `When.Auto | When.Never` are types too. For alternatives that carry values, use a union of structs.
 
 `x is T` tests whether a union holds a `T`, which may itself be a union: `result is NotFound | BadLine`. A test that is always true (`E102`) or never true (`E100`) is an error. Where the answer is known, a variable has the type that was found:

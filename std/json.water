@@ -592,14 +592,15 @@ fn close(out: inout Str, n: Int, depth: Int, end: Str):
 #   note.to_json()           # {"id":1,"text":"hi","tags":[],"createdAt":null}
 #   Note.from_json(text)?    # a Note, or a JsonErr that says what is wrong and where
 #
-# - The types are `Str`, `Bool`, `Int`, `F64`, `Json` for anything, structs with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these.
+# - The types are `Str`, `Bool`, `Int`, `F64`, `Json` for anything, structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these.
 # - A map is an object. Its keys come in the order in which the map has them, which is the one in which they were added.
 # - A key that is missing gives the default of the field, or None for a `T?`. Without either it is an error. Keys without a field are skipped.
 # - `@key("name")` gives a field another name. `@skip` leaves a field out, and so does `private`. If such a field has no default, there is no
 #   `from_json`.
 macro json(item):
+  return names_json(item) if item.len() == 3 and item.at(0).kind() == "ident" and item.at(0).text() == "enum"
   if item.len() < 3 or item.at(0).kind() != "ident" or item.at(0).text() != "struct":
-    Ast.error(item, "`@json` stands before a struct with fields")
+    Ast.error(item, "`@json` stands before a struct with fields or an `enum`")
   let name = item.at(1)
   if item.len() > 3:
     Ast.error(name, "`@json` cannot stand before a struct with type parameters")
@@ -719,6 +720,49 @@ macro json(item):
       fn write_json(self, out: inout Str):
         $..puts
       $..reads
+
+# For an `enum`, whose values are texts with their name
+fn names_json(item: Ast) -> Ast:
+  let name = item.at(1)
+  let members = item.block().groups()
+  var names = []
+  var puts = []
+  var arms = []
+  for m in members:
+    if m.len() != 1 or m.at(0).kind() != "ident":
+      Ast.error(m, "an `enum` has one name on each line, and nothing else")
+    let n = m.at(0)
+    let text = n.text()
+    let json = quoted(text)
+    names.push!(json)
+    puts.push!(quote:
+      $name.$n -> $json
+    )
+    arms.push!(quote:
+      $text -> $name.$n
+    )
+  let last = names[names.len() - 1]
+  let all = if names.len() == 1 then last else names[0..names.len() - 1].join(", ") + " or " + last
+  let wrong = "expected " + all
+  quote:
+    enum $name:
+      $..members
+      fn to_json(self) -> Str:
+        match self:
+          $..puts
+      fn write_json(self, out: inout Str):
+        out += self.to_json()
+      fn from_json(text: Str) -> Self | JsonErr:
+        var r = Reader()
+        let t = r.next!(text)?
+        let value = $name.read_json(t, &r, text)?
+        r.next!(text)?
+        value
+      fn read_json(t: Token, r: inout Reader, text: Str) -> Self | JsonErr:
+        return error_at(text, t.start, $wrong) if t.kind != 's'
+        match unescape(text[t.start..t.end]):
+          $..arms
+          _ -> error_at(text, t.start, $wrong)
 
 fn is_op(x: Ast, s: Str) -> Bool:
   x.kind() == "operator" and x.text() == s
@@ -953,7 +997,7 @@ fn type_name(ty: [Ast]) -> Str:
   let last = ty[ty.len() - 1]
   let in_module = ty.len() == 3 and ty[0].kind() == "ident" and is_op(ty[1], ".")
   if last.kind() != "ident" or ty.len() != 1 and not in_module:
-    Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Json`, structs with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these")
+    Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Json`, structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these")
   last.text()
 
 fn read_text(t: Token, text: Str, what: Str) -> Str | JsonErr:

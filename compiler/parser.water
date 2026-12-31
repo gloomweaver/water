@@ -425,19 +425,6 @@ fn hole_at(ns: [Node], i: Int) -> HoleAt?:
   return None if k >= ns.len() or ns[k].kind != reader.ID and ns[k].kind != reader.PARENS
   HoleAt(used: k + 1 - i, many: many)
 
-# `enum When:` with a name on each line
-fn enum_decl(gs: [Node], at: inout At) -> ast.StructDecl | Error:
-  let n = name(gs, &at)?
-  block(gs, &at)?
-  let inner = gs[at.i].kids[at.p - 1].kids
-  var ms: [ast.Field | Fun | ast.Attribute | ast.Case] = []
-  for i in 0..inner.len():
-    var q = at_group(inner, i)
-    if inner[i].kids.len() > 1 or inner[i].kids[0].kind != reader.ID:
-      return wrong(inner, q, "G007", "an `enum` has one name on each line, and nothing else")
-    ms.push!(ast.Case(name: name(inner, &q)?, fields: []))
-  ast.StructDecl(name: n, generics: [], members: ms, names: true)
-
 # ---------------------------------------------------------------- grammar
 
 struct Parser:
@@ -792,7 +779,7 @@ struct Parser:
     at.p = 1
     return Item(kind: self.fun!(gs, &at)?) if t.text == "fn"
     if declares(gs[at.i].kids, "enum"):
-      let d = enum_decl(gs, &at)?
+      let d = self.enum_decl!(gs, &at)?
       done(gs, at)?
       return Item(kind: d)
     if declares(gs[at.i].kids, "error"):
@@ -856,6 +843,22 @@ struct Parser:
     var ms = []
     self.members!(inner, fails, &ms)?
     ast.StructDecl(name: n, generics: g, members: ms, fails: fails)
+  # `enum When:` with a name on each line. Only a macro of the library, such as `@json`, can add functions.
+  fn enum_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.StructDecl | Error:
+    let n = name(gs, &at)?
+    block(gs, &at)?
+    let inner = gs[at.i].kids[at.p - 1].kids
+    var ms: [ast.Field | Fun | ast.Attribute | ast.Case] = []
+    for i in 0..inner.len():
+      var q = at_group(inner, i)
+      let first = inner[i].kids[0]
+      if first.mark != 0 and eat(inner, &q, "fn"):
+        ms.push!(self.fun!(inner, &q)?)
+        continue
+      if inner[i].kids.len() > 1 or first.kind != reader.ID:
+        return wrong(inner, q, "G007", "an `enum` has one name on each line, and nothing else")
+      ms.push!(ast.Case(name: name(inner, &q)?, fields: []))
+    ast.StructDecl(name: n, generics: [], members: ms, names: true)
   fn members(self: inout Self, gs: [Node], fails: Bool, into: inout [ast.Field | Fun | ast.Attribute | ast.Case], out: cap Expansion) -> () | Error:
     for i in 0..gs.len():
       let depth = self.depth

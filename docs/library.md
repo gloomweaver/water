@@ -339,7 +339,8 @@ fn copy(note: Note) -> Note | json.JsonErr:
 
 `@json` adds the functions `to_json()` and `from_json(text)` to the struct. For lists there are `json.list(notes)` and `json.read_list<Note>(text)`.
 
-* **Types:** `Str`, `Bool`, `Int`, `F64`, `json.Json` for anything, other structs with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these. A map is an object, and its keys come in the order in which they were added.
+* **Types:** `Str`, `Bool`, `Int`, `F64`, `json.Json` for anything, other structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these. A map is an object, and its keys come in the order in which they were added.
+* **An `enum`** with `@json` before it is a text with the name, such as `"Auto"` for `When.Auto`. Any other text is an error that lists the names: `expected "Auto", "Never" or "Always"`.
 * **Missing keys** give the default of the field, or `None` for a `T?`. Without either, it is an error. Keys that the struct does not have are skipped.
 * **Errors** say what is wrong and where: `` `id` must be a whole number`` with `line` and `col`.
 * **`@skip`** before a field leaves it out, and so does `private`. If such a field has no default, the struct can only be written, and there is no `from_json`.

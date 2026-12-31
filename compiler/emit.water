@@ -1399,10 +1399,26 @@ struct Gen:
     s
   fn instance(self: inout Self, p: Prog, f: FnRef) -> Str:
     self.version!(p, f, false)
+  # The function `name` of the `enum` whose names are the types `ts`, all of them and nothing else
+  fn enum_fn(self, p: Prog, ts: [Int], name: Str) -> Int?:
+    let first = self.ts.all[ts[0]].decl
+    return None if self.ts.kind(ts[0]) != STRUCT or first < 0
+    let s = p.structs[first]
+    return None if s.whole < 0 or s.group != ts.len()
+    for t in ts:
+      let at = self.ts.all[t].decl
+      return None if self.ts.kind(t) != STRUCT or at < 0 or p.structs[at].whole != s.whole
+    p.aliases[s.whole].funs.get(name)
   fn struct_fn(self, p: Prog, t: Int, name: Str) -> FnRef?:
     let i = self.ts.all[t]
+    if i.kind == UNION:
+      let at = self.enum_fn(p, i.parts, name)
+      return if at is Int then FnRef(module: self.ts.all[i.parts[0]].module, own: t, fun: at) else None
     return None if i.kind != STRUCT or t == NONE or i.decl < 0
-    return None if not p.structs[i.decl].funs.has(name)
+    if not p.structs[i.decl].funs.has(name):
+      # An `enum` with one name
+      let at = self.enum_fn(p, [t], name)
+      return if at is Int then FnRef(module: i.module, own: t, fun: at) else None
     FnRef(module: i.module, own: t, names: p.structs[i.decl].generics, types: i.parts, fun: p.structs[i.decl].funs[name])
 
   fn emit_call(self: inout Self, sym: Str, env: Str, args: [Pass], ret: Int) -> Str:
