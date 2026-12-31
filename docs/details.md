@@ -220,6 +220,7 @@ bundles and auto-threading, tasks with
 `Scope.default()` has one thread for each core (`runtime/rt.c`, "who runs where").
 
 * **Tasks that other tasks wake**, through a channel or a new scope, stay in the thread that woke them, unless another thread has nothing to do and takes some.
+* **Waiting at a channel:** Tasks wait in the order in which they came. Whoever comes to a channel that has something takes it at once, also when others wait, because waking a task takes longer. A woken task that then finds nothing gets its old place in the line back.
 * **Sockets:** Each thread asks the system only about its own connections, with an epoll or kqueue of its own, and runs the tasks that wait for them. A new connection goes to the thread that first waits for it, or to another one if that one has clearly fewer.
 * **A task that computes for long** holds up nobody. After one to two milliseconds, the other tasks of its thread go to those that are free, with the news of its connections. After ten, another thread takes over the connections. The same happens when a task waits in C code, for a file or for a program.
 

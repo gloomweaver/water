@@ -1269,8 +1269,8 @@ void __sanitizer_finish_switch_fiber(void *fake, const void **bottom, size_t *si
 #endif
 
 // One end of a wait. It stands on the stack of whoever waits, in the line that it waits in, until somebody takes it out.
-typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued, changes; } Wait;
-typedef struct Line { Wait *first, *last; } Line;
+typedef struct Wait { struct Wait *next, *prev; struct Task *task; pthread_cond_t *cond; int queued, changes; int64_t turn; } Wait;
+typedef struct Line { Wait *first, *last; int64_t turns; } Line;
 
 typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t running; int threads, owner; struct Pool *pool; struct Thread *done; } Scope;
 // Stands at the top of its own stack.
@@ -1628,6 +1628,13 @@ static NOINLINE void park(Task *t, pthread_mutex_t *m) { leave_task(t); runner()
 
 static void line_add(Line *l, Wait *w) { w->next = 0; w->prev = l->last; if (l->last) l->last->next = w; else l->first = w; l->last = w; w->queued = 1; }
 static void line_first(Line *l, Wait *w) { w->prev = 0; w->next = l->first; if (l->first) l->first->prev = w; else l->last = w; l->first = w; w->queued = 1; }
+// Behind those who came earlier. `turn` says when `w` came, and is 0 the first time. Whoever wakes up and finds that somebody else was faster keeps its turn.
+static void line_in_turn(Line *l, Wait *w, int64_t *turn) {
+  if (!*turn) { w->turn = *turn = ++l->turns; line_add(l, w); return; }
+  Wait *next = l->first; w->turn = *turn; while (next && next->turn < w->turn) next = next->next;
+  if (!next) { line_add(l, w); return; }
+  w->next = next; w->prev = next->prev; if (next->prev) next->prev->next = w; else l->first = w; next->prev = w; w->queued = 1;
+}
 static void line_take(Line *l, Wait *w) {
   if (w->prev) w->prev->next = w->next; else l->first = w->next;
   if (w->next) w->next->prev = w->prev; else l->last = w->prev;
@@ -1741,16 +1748,16 @@ static void end_all(int level) {
     end_wait(h); h->own = 0;
   }
 }
-// Like `line_wait`, but returns 1 if a crash or a stop ended the wait. `changes` is for locks, and `first` for one who has waited before.
-static int line_wait_as(Line *l, pthread_mutex_t *m, int changes, int first) {
-  Wait w = {0}; Held h; w.task = parkable(); w.changes = changes; if (first) line_first(l, &w); else line_add(l, &w);
-  pthread_cond_t c = PTHREAD_COND_INITIALIZER; if (!w.task) w.cond = &c;
-  if (hold(&h, l, m, &w)) pthread_mutex_unlock(m);
-  else if (w.task) park(w.task, m);
-  else { block_begin(); while (w.queued) pthread_cond_wait(&c, m); block_end(); pthread_mutex_unlock(m); }
+// Like `line_wait`, but returns 1 if a crash or a stop ended the wait. The caller has put `w` into the line.
+static int line_wait_as(Line *l, pthread_mutex_t *m, Wait *w) {
+  Held h;
+  pthread_cond_t c = PTHREAD_COND_INITIALIZER; w->task = parkable(); if (!w->task) w->cond = &c;
+  if (hold(&h, l, m, w)) pthread_mutex_unlock(m);
+  else if (w->task) park(w->task, m);
+  else { block_begin(); while (w->queued) pthread_cond_wait(&c, m); block_end(); pthread_mutex_unlock(m); }
   unhold(&h); pthread_mutex_lock(m); return h.ended;
 }
-static int line_wait_caught(Line *l, pthread_mutex_t *m) { return line_wait_as(l, m, 0, 0); }
+static int line_wait_turn(Line *l, pthread_mutex_t *m, int64_t *turn) { Wait w = {0}; line_in_turn(l, &w, turn); return line_wait_as(l, m, &w); }
 static char *kept_text(const char *p, int64_t n) { char *c = malloc(n + 1); if (!c) die_oom(); memcpy(c, p, n); c[n] = 0; return c; }
 static _Noreturn void crash(const char *pos, const char *msg, int64_t n) {
   Catch *c = catch_of(here());
@@ -3176,10 +3183,10 @@ static void chan_leave(Chan *c) {
 int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
   if (wait) may_wait("`send` can wait");
   may_end_now();
-  Chan *c = *a; int r = CHAN_OK, own = c->drop && here()->catch_;
+  Chan *c = *a; int64_t turn = 0; int r = CHAN_OK, own = c->drop && here()->catch_;
   if (own) move_value(c->drop, v, &(Move){0});
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && c->n == c->cap) if (line_wait_caught(&c->not_full, &c->lock)) {
+  while (wait && !c->closed && c->n == c->cap) if (line_wait_turn(&c->not_full, &c->lock, &turn)) {
     pthread_mutex_unlock(&c->lock); if (own) move_value(c->drop, v, &(Move){.in = 1}); raise_crash();
   }
   if (c->closed) r = CHAN_CLOSED;
@@ -3193,9 +3200,9 @@ int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
 void rt_chan_recv(Chan **a, void *o, int64_t wait) {
   if (wait) may_wait("`recv` can wait");
   may_end_now();
-  Chan *c = *a;
+  Chan *c = *a; int64_t turn = 0;
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && !c->n) if (line_wait_caught(&c->not_empty, &c->lock)) { pthread_mutex_unlock(&c->lock); raise_crash(); }
+  while (wait && !c->closed && !c->n) if (line_wait_turn(&c->not_empty, &c->lock, &turn)) { pthread_mutex_unlock(&c->lock); raise_crash(); }
   int got = c->n > 0;
   if (got) {
     memcpy(o, c->slots + c->head * c->size, c->size); c->head = (c->head + 1) % c->cap; c->n--;
@@ -3253,7 +3260,8 @@ static NOINLINE int lock_wait(Chan *c, int changes) {
     int first = waited || !c->not_empty.first, readers = changes && !(c->word & L_HELD);
     if (!shut && first && now - since > (readers ? READERS_GO_ON : LONG_WAIT) && !(atomic_fetch_or(&c->word, L_SHUT) & L_SHUT)) { shut = 1; continue; }
     if (first) c->waits = changes && !shut ? since : 0;
-    if ((ended = line_wait_as(shut ? &c->not_full : &c->not_empty, &c->lock, changes, waited))) { if (shut) c->word &= ~(int64_t)L_SHUT; lock_wake(c); break; }
+    Line *l = shut ? &c->not_full : &c->not_empty; Wait me = {.changes = changes}; if (waited) line_first(l, &me); else line_add(l, &me);
+    if ((ended = line_wait_as(l, &c->lock, &me))) { if (shut) c->word &= ~(int64_t)L_SHUT; lock_wake(c); break; }
     waited = 1;
   }
   // A reader opens the lock again as soon as it is in. Nobody else wakes those who came to the line meanwhile, if other reads always overlap.
