@@ -1,7 +1,7 @@
 # What functions need through the ones they call: capabilities that their signatures do not list.
 #
 # `gen` notes where a call finds nothing to pass on. Here these needs go up through the callers, as hidden parameters whose names start
-# with `$`, and here the way down to the use becomes text for errors.
+# with `$`, and here the way down to the use becomes text for errors, editors and `water check --needs`.
 import reader
 import ast
 import prog
@@ -191,6 +191,20 @@ fn hidden(x: ast.Param) -> Int:
   let t = ty.kind
   if t is Int and x.name.s.starts_with("$") then t else -1
 # All that the function `f` needs through others, and through which
+struct Through:
+  t: Int
+  to: Int
+fn of(p: Prog, g: inout emit.Gen, f: Int) -> [Through]:
+  var out = []
+  for x in p.funs[f].params:
+    let t = hidden(x)
+    continue if t < 0
+    for w in p.why:
+      if w.fun == f and (g.ts.same(w.t, t) or p.settled and g.ts.all[w.t].id == g.ts.all[t].id):
+        out.push!(Through(t: reach.narrow(&g, f, t), to: w.to))
+        break
+  out.sort_by((a, b) => g.ts.show(a.t) < g.ts.show(b.t))
+  out
 # The way from the function `f` down to the use of `t`
 fn way(p: Prog, g: emit.Gen, f: Int, t: Int) -> [Frame]:
   var out = []
@@ -245,6 +259,28 @@ fn frames(p: Prog, g: emit.Gen, e: reader.Error) -> [Frame]:
       out.append!(down)
       return out
   []
+# Where the capability `t` that the function `f` gets from its callers comes from: the names and places that provide it
+fn origins(p: Prog, g: emit.Gen, f: Int, t: Int) -> [Frame]:
+  var out: [Frame] = []
+  var todo = [f]
+  var seen = [f]
+  while not todo.is_empty():
+    let at = (todo.pop!()).expect("one more")
+    for x in g.edges:
+      continue if x.to != at or g.ts.all[x.t].id != g.ts.all[t].id
+      if not x.name.starts_with("$"):
+        if not out.any(o => o.pos == x.at):
+          out.push!(Frame(name: x.name, pos: x.at))
+      else if x.by >= 0 and not seen.contains(x.by):
+        seen.push!(x.by)
+        todo.push!(x.by)
+  out
+# The number of the function whose body has the place, or that has its name there; -1 if there is none
+fn fun_at(p: Prog, at: Pos) -> Int:
+  let name = around(p, at).pos
+  for i in 0..p.funs.len():
+    return i if p.funs[i].name.pos == name
+  -1
 # The function or test that a place is in, and where that begins
 fn around(p: Prog, at: Pos) -> Frame:
   var out = Frame(name: "", pos: Pos())
@@ -311,3 +347,37 @@ fn explained(p: Prog, g: emit.Gen, texts: [[Str]], e: reader.Error) -> reader.Er
         msg += "\n  " + (if fs[0].name == "test" then "P" else "Add `{name}: cap {c}` to `{fs[0].name}`, or p") + "ut `with {name} = ...` in front of the call."
       return reader.fail(e.code, e.pos, msg)
   plain
+# What `water check --needs` prints: all functions of the program that need something through others
+fn list(p: Prog, g: inout emit.Gen) -> Str:
+  var rows = []
+  var wide = [0, 0]
+  for f in 0..p.funs.len():
+    let at = p.funs[f].name.pos
+    let needs = of(p, &g, f)
+    continue if needs.is_empty() or p.files[at.file].starts_with("std/")
+    rows.push!(["{p.files[at.file]}:{at.line}", p.funs[f].name.s, needs_text(p, g.ts, f, needs)])
+  for r in rows:
+    for k in 0..2:
+      wide[k] = max(wide[k], r[k].len())
+  var out = ""
+  for r in rows:
+    out += r[0] + " ".repeat(wide[0] - r[0].len() + 2) + r[1] + " ".repeat(wide[1] - r[1].len() + 2) + r[2] + "\n"
+  out
+# `needs Fs (through save), Net (through http.get)`
+fn called(p: Prog, by: Int, to: Int) -> Str:
+  let name = p.funs[to].name
+  # A method has no module in front.
+  for m in p.mods:
+    if name.pos.file != p.funs[by].name.pos.file and m.decls.has(name.s) and m.decls[name.s].kind == prog.FUN and m.decls[name.s].at == to:
+      return (m.name.split(".").last() ?? "") + "." + name.s
+  name.s
+fn needs_text(p: Prog, ts: types.Types, f: Int, needs: [Through]) -> Str:
+  var by: [Int] = []
+  for x in needs:
+    if not by.contains(x.to):
+      by.push!(x.to)
+  var parts = []
+  for to in by:
+    let caps = needs.filter(x => x.to == to).map(x => reach.show(ts, x.t))
+    parts.push!("{caps.join(", ")} (through {called(p, f, to)})")
+  "needs " + parts.join(", ")

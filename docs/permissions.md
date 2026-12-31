@@ -79,6 +79,7 @@ fn main(fs: cap Fs):
 
 * **Where it comes from:** the innermost place that has one, which is a `with`, then a parameter, then whoever called the function. If nobody has one, it is an error when compiling (`E108`) that shows every call on the way to the use.
 * **`main`** lists everything the program needs.
+* **What a function needs through others** is shown by editors at the end of its signature, `needs Fs (through save)`, and printed by `water check --needs`.
 * **As narrow as the code:** `http.get("https://api.stripe.com/v1/{id}")` needs `Net.limit(connect: "api.stripe.com:443")`. Texts, constants and parameters count, also through several calls. What only the running program knows is any address or any path.
 * **What cannot ask its callers:** a function of an `impl`, a function used as a value and a constant, because their signatures say all that anybody knows of them. A test has no callers and gets [fakes](tests.md) for what its functions need, also through others. `cap Scope`, `Ffi` and `Eval` are always written down, and so is a limit such as `cap Fs.limit(read: "data/**")`, which makes less of what the callers have.
 * **To choose another one** for a single call, name it in the call if the function lists it, or bind it in front with `with`.

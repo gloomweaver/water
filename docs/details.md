@@ -30,7 +30,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water run file.water [args...]` | compile and run |
 | `water i [--allow CAPABILITY] [file.water] [args...]` | without a file, start [a session](#a-session). With one, run it without making a program |
 | `water run --profile file.water [args...]` | run, and then say where the time went. `water build --profile` makes a program that takes notes itself, see below |
-| `water check file.water` | report errors only |
+| `water check [--needs] file.water` | report errors only. `--needs` also prints what each function needs through the ones it calls, see [permissions.md](permissions.md#from-the-scope) |
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water migrate 0.4 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
@@ -422,8 +422,8 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
 | `fmt`, `tidy`, `forms`, `wrap` | the formatter, blocks that a function of the project formats, code that has a short and a full form, lines that are too long |
-| `needs`, `reach`, `record` | what functions need through others, how much of it their code can reach, and `project.needs.water` |
 | `migrate`, `change`, `from_0_4`, `from_0_5` | `water migrate`, edits that keep the rest of a text, and what 0.5 and 0.6 changed |
+| `needs`, `reach`, `record` | what functions need through others, how much of it their code can reach, and `project.needs.water` |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `cshow` | how an editor shows what comes from a C header |
 | `repair`, `known` | reading unfinished text, a list of the built-in names |

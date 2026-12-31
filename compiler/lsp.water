@@ -13,6 +13,8 @@ import types
 import notes
 import driver
 import look
+import emit
+import needs
 import tidy
 import known
 import help
@@ -533,7 +535,7 @@ fn publish(st: inout State, file: Str, to: cap Editor, sys: cap driver.System):
   else if not is_std(st, file):
     for e in v.x.g.notes.errors:
       if e.pos.file == 1:
-        out.push!(problem(v.i, e.pos, token_len(v.i, e.pos), 1, e.code, e.msg, false))
+        out.push!(located(st, v, e))
     var missing = false
     for q in v.x.l.host.links:
       continue if not is_shown(q)
@@ -560,6 +562,16 @@ fn problem(i: look.Index, p: Pos, len: Int, how: Int, code: Str, msg: Str, faded
   if faded:
     ms.push!(m("tags", list([n(1)])))
   obj(ms)
+# An error with the way to where it comes from, as places to jump to
+fn located(st: State, v: View, e: reader.Error, sys: cap driver.System) -> Json:
+  let ways = needs.frames(v.x.l.p, v.x.g, e)
+  let len = token_len(v.i, e.pos)
+  return problem(v.i, e.pos, len, 1, e.code, e.msg, false) if ways.is_empty()
+  var ms = []
+  for f in ways:
+    let text = "{f.name}: {v.i.line(f.pos).trim()}" + (if f.note == "" then "" else "  ({f.note})")
+    ms.push!(obj([m("location", location(st, v, f.pos, 1, sys.fs)), m("message", s(text))]))
+  obj([m("range", range(v.i, e.pos, len)), m("severity", n(1)), m("code", s(e.code)), m("source", s("water")), m("message", s(e.msg)), m("relatedInformation", list(ms))])
 # How much of the line belongs to the thing at a place
 fn token_len(i: look.Index, p: Pos) -> Int:
   let t = i.line(p)
@@ -977,7 +989,7 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
   let given = v.x.g.notes.given.get(notes.key(t.pos))
   let c = c_at(v, p)
   if c is look.FromC:
-    let gets = if given is notes.Given then "\n\nGets " + given_names(v, given, true) + " without naming it." else ""
+    let gets = if given is notes.Given and given_names(v, given, true) != "" then "\n\nGets " + given_names(v, given, true) + " without naming it." else ""
     return obj([m("contents", obj([m("kind", s("markdown")), m("value", s(c_hover(v, c) + gets))])), m("range", range(v.i, t.pos, t.len))])
   var how = ""
   var what = ""
@@ -1004,14 +1016,41 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
       let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
       return Json() if not has_type(v, ty)
       how = name + ": " + shown(v, ty)
-  if given is notes.Given:
+  if given is notes.Given and given_names(v, given, true) != "":
     what += (if what == "" then "" else "\n\n") + "Gets " + given_names(v, given, true) + " without naming it."
+  if given is notes.Given:
+    for k in 0..given.names.len():
+      if given.names[k].starts_with("$"):
+        what += (if what == "" then "" else "\n\n") + "Gets `{shown(v, given.types[k]).replace("cap ", "")}` from its callers{provided(v, v.x.g, needs.fun_at(v.x.l.p, t.pos), given.types[k])}."
+  if t.def >= 0:
+    let pos = v.i.defs[t.def].pos
+    let f = needs.fun_at(v.x.l.p, pos)
+    if f >= 0 and v.x.l.p.funs[f].name.pos == pos:
+      let ways = ways_of(v, f)
+      if ways != "":
+        what += (if what == "" then "" else "\n\n") + "Needs, through others:\n\n" + ways
   if more is Str:
     what += (if what == "" then "" else "\n\n") + more
   obj([m("contents", obj([m("kind", s("markdown")), m("value", s("```water\n{how.replace("FfiUnsafe", prog.FFI).replace("FfiSandbox", prog.SANDBOX)}\n```" + (if what == "" then "" else "\n\n{what}")))])), m("range", range(v.i, t.pos, t.len))])
+# What the function `f` needs through others, each with the way to its use
+fn ways_of(v: View, f: Int) -> Str:
+  # `narrow` adds types.
+  var all = v.x.g
+  let texts = driver.lines_of(v.x.l)
+  let its = needs.of(v.x.l.p, &all, f)
+  its.map(x => "`{all.ts.show(x.t)[4..]}`{provided(v, all, f, x.t)}:\n```" + needs.stack(v.x.l.p, texts, needs.way(v.x.l.p, all, f, x.t)) + "\n```").join("\n\n")
+const SOME = 3  # how many places a list has at most
+fn provided(v: View, g: emit.Gen, f: Int, t: Int) -> Str:
+  return "" if f < 0
+  let from = needs.origins(v.x.l.p, g, f, t)
+  return "" if from.is_empty()
+  let some = from[0..min(from.len(), SOME)].map(o => "`{o.name}` at {needs.spot(v.x.l.p, o.pos)}").join(", ")
+  ", provided by {some}" + (if from.len() > SOME then " and {from.len() - SOME} more" else "")
 fn given_names(v: View, g: notes.Given, whole: Bool) -> Str:
   var out = []
   for k in 0..g.names.len():
+    # What a function needs without saying so is shown there, at its signature.
+    continue if g.names[k].starts_with("$")
     let t = shown(v, g.types[k]).replace("cap ", "")
     out.push!(if whole then "`{g.names[k]}: cap {t}`" else g.names[k])
   out.join(if whole then " and " else ", ")
@@ -1253,10 +1292,24 @@ fn hints(st: State, v: View, r: Json) -> Json:
       continue if r.pos.file != 1 or r.pos.line < from or r.pos.line > to or not has_type(v, r.t)
       let whole = shown(v, r.t)
       out.push!(obj([m("position", place(v.i, r.pos)), m("label", s(" -> " + brief(whole))), m("kind", n(1)), m("tooltip", s(whole))]))
+  # `narrow` adds types.
+  var all = v.x.g
+  for f in 0..v.x.l.p.funs.len():
+    let at = v.x.l.p.funs[f].name.pos
+    continue if at.file != 1 or at.line < from or at.line > to
+    let its = needs.of(v.x.l.p, &all, f)
+    continue if its.is_empty()
+    let ls = v.i.lines[1]
+    var last = at.line
+    while last < ls.len() and not ls[last - 1].trim().ends_with(":"):
+      last += 1
+    let ways = ways_of(v, f)
+    let at_end = Pos(file: 1, line: last, col: look.width(ls[last - 1]) + 1)
+    out.push!(obj([m("position", place(v.i, at_end)), m("label", s("  " + needs.needs_text(v.x.l.p, all.ts, f, its))), m("tooltip", obj([m("kind", s("markdown")), m("value", s(ways))]))]))
   if st.hints_given:
     for e in v.x.g.notes.given.entries:
       let g = e.value
-      continue if g.pos.file != 1 or g.pos.line < from or g.pos.line > to
+      continue if g.pos.file != 1 or g.pos.line < from or g.pos.line > to or given_names(v, g, false) == ""
       let l = v.i.line(g.pos)
       # Capabilities come last, so this stands where the argument would.
       var k = look.byte_at(l, g.pos.col)
