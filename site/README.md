@@ -34,4 +34,5 @@ It also needs `node`, and `clang` and `wasm-ld` from LLVM 18 or newer. `WATER`, 
   them with `wasm.water`. `editor/modules/` has what programs can import only there. For a `main` that asks for `cap canvas.Canvas`,
   `live.water` puts the one of `editor/screen.water` around it, and `editor/screen.js` draws.
 * `wasm/` runs programs as WebAssembly. `wasm.c` is the runtime without an operating system, and `water.js` is what a program reaches of the page.
+  `tests.water` makes a page that builds and runs the programs of the tests as the editor does, and shows which of them print something else. Try it after a change here.
 * `fonts/` has OpenMono and Anton with their license, the SIL Open Font License 1.1.

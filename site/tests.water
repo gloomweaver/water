@@ -1,0 +1,36 @@
+# Makes target/site/tests, a page that builds and runs the programs of tests/run/ and examples/ as the editor does, and compares what they print.
+#
+#   water run site/build.water && water run site/tests.water
+#   python3 -m http.server --directory target/site/tests
+#
+# A program that needs what a page does not have differs, and the page says how: other programs, C, `catch` and `cancel`, threads that run at the same time.
+import common
+import std.json
+import std.path
+
+const OUT = "target/site/tests"
+
+fn main(io: cap Stdio, fs: cap Fs) -> () | common.Fail:
+  var tests = []
+  var modules = [common.member("/screen.water", fs.read("site/editor/screen.water")?)]
+  for f in path.walk("site/editor/modules")?:
+    modules.push!(common.member("/{path.name(f)}", fs.read(f)?))
+  for f in path.walk("tests/run/util")?.filter(f => f.ends_with(".water")):
+    modules.push!(common.member("/util/{path.name(f)}", fs.read(f)?))
+  for dir in ["tests/run", "examples"]:
+    for f in fs.list(dir)?.filter(n => n.ends_with(".water")):
+      let code = fs.read("{dir}/{f}")?
+      let printed = fs.read("{dir}/{path.stem(f)}.out") else(_):
+        continue
+      tests.push!(json.Json(value: [common.member("name", f), common.member("code", code), common.member("printed", printed)]))
+      modules.push!(common.member("/{f}", code))
+  var worker = ""
+  for f in ["wasm/water.js", "wasm/alone.js", "editor/net.js", "editor/compile.js"]:
+    worker += fs.read("site/{f}")?
+  path.make_dirs(OUT)?
+  fs.write("{OUT}/worker.js", "const MODULES = {common.script(json.Json(value: modules))};\n{worker}{fs.read("site/wasm/tests.js")?}")?
+  fs.write("{OUT}/tests.json", json.Json(value: tests).write())?
+  fs.write("{OUT}/compiler.wasm", fs.read("site/public/compiler.wasm")?)?
+  fs.write("{OUT}/alone.wasm", fs.read("target/site/wasm/alone/out.wasm")?)?
+  fs.write("{OUT}/index.html", fs.read("site/wasm/tests.html")?)?
+  io.print("{OUT}/index.html: {tests.len()} programs")

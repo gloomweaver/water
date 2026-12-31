@@ -123,7 +123,8 @@ static void missing(const char *msg) { fail_with(MISSING, msg); }
 #define NO_PROC missing("a program in WebAssembly cannot start others")
 #ifdef ALONE
 // The host stands for the network, too. What has nothing to give yet says LATER, and then other tasks run until something has changed.
-static void park(void);
+// `park(0)` stands between `leave` and `back`.
+static void park(void *what), leave(void), back(void);
 static int64_t address(int what, Str *host, int64_t port) {
   int64_t r = ask(what, host, 0, port); if (r == -NO_FILE) last_msg = "Name or service not known"; return r < 0 ? 0 : r;
 }
@@ -131,12 +132,13 @@ int64_t rt_net_connect(Str *host, int64_t port, int64_t ns) { (void)ns; return a
 int64_t rt_tls_connect(Str *host, int64_t port, int64_t ns) { (void)ns; return address(CONNECT_TLS, host, port); }
 int64_t rt_net_listen(Str *host, int64_t port) { return address(LISTEN, host, port); }
 int64_t rt_net_accept(int64_t id, int64_t ns) {
-  (void)ns; int64_t r; fflush(stdout); while ((r = ask(ACCEPT, 0, 0, id)) == -LATER) park(); return r < 0 ? 0 : r;
+  (void)ns; int64_t r; fflush(stdout); leave(); while ((r = ask(ACCEPT, 0, 0, id)) == -LATER) park(0); back(); return r < 0 ? 0 : r;
 }
 void rt_net_read(Str *o, int64_t id, int64_t max) {
   if (bad_max(o, max)) return;
   int64_t r, n = id << 24 | (max > 1 << 20 ? 1 << 20 : max);
-  while ((r = ask_text(o, RECEIVE, 0, n)) == -LATER) park();
+  leave(); while ((r = ask_text(o, RECEIVE, 0, n)) == -LATER) park(0);
+  back();
   if (r == -BAD_FILE) last_msg = "the connection is closed";
 }
 void rt_net_write(int64_t id, Str *data) { if (ask(SEND, data, 0, id) == -BAD_FILE) last_msg = "the connection is closed"; }
@@ -270,6 +272,7 @@ void rt_scope_open(void *s) { (void)s; may_wait("a scope waits for its tasks"); 
 void rt_scope_group(void *s) { (void)s; }
 void rt_scope_cancel(void *s) { (void)s; fflush(stdout); fputs("`scope.cancel()` does not work in the browser yet\n", stderr); exit(101); }
 void rt_cancels(void) {}
+void rt_eval_start(void) { fflush(stdout); fputs("`eval` does not work in the browser yet\n", stderr); exit(101); }
 // A page has no signals.
 void rt_stoppable(void) {}
 void rt_serving(int64_t id, int64_t finish) { (void)id; (void)finish; }

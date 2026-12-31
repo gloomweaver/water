@@ -158,10 +158,10 @@ typedef int pthread_mutex_t, pthread_cond_t, jmp_buf[1];
 #define pthread_cond_init(c, a) ((void)(c))
 #define pthread_cond_destroy(c) ((void)(c))
 #ifdef ALONE  // tasks take turns, see alone.c
-static void park(void), wake(void);
-#define pthread_cond_signal(c) wake()
-#define pthread_cond_broadcast(c) wake()
-#define pthread_cond_wait(c, m) park()
+static void park(void *what), wake(void *what, int all);
+#define pthread_cond_signal(c) wake(c, 0)
+#define pthread_cond_broadcast(c) wake(c, 1)
+#define pthread_cond_wait(c, m) park(c)
 #else
 #define pthread_cond_signal(c) ((void)(c))
 #define pthread_cond_broadcast(c) ((void)(c))

@@ -422,7 +422,9 @@ void rt_chan_drop(Chan **a) {
   free(c->slots); free(c);
 }
 #ifdef ALONE
-static void make_room(Chan *c);
+static void make_room(Chan *c), leave(void), back(void), arrive(void);
+#else
+static void arrive(void) {}
 #endif
 // Where the program opened the lock whose function runs. Such a function never waits.
 static Str *held;
@@ -439,7 +441,7 @@ int64_t rt_chan_send(Chan **a, void *v, int64_t wait) {
 #ifdef ALONE
   if (wait && !c->closed && c->n == c->cap) make_room(c);
 #endif
-  while (wait && !c->closed && c->n == c->cap) pthread_cond_wait(&c->not_full, &c->lock);
+  arrive(); while (wait && !c->closed && c->n == c->cap) pthread_cond_wait(&c->not_full, &c->lock);
   if (c->closed) r = CHAN_CLOSED;
   else if (c->n == c->cap) r = CHAN_FULL;
   else { memcpy(c->slots + (c->head + c->n++) % c->cap * c->size, v, c->size); pthread_cond_signal(&c->not_empty); }
@@ -451,7 +453,7 @@ void rt_chan_recv(Chan **a, void *o, int64_t wait) {
   if (wait) may_wait("`recv` can wait");
   Chan *c = *a;
   pthread_mutex_lock(&c->lock);
-  while (wait && !c->closed && !c->n) pthread_cond_wait(&c->not_empty, &c->lock);
+  arrive(); while (wait && !c->closed && !c->n) pthread_cond_wait(&c->not_empty, &c->lock);
   if (c->n) {
     memcpy(o, c->slots + c->head * c->size, c->size); c->head = (c->head + 1) % c->cap; c->n--;
     chan_state = CHAN_OK; pthread_cond_signal(&c->not_full);
@@ -475,7 +477,11 @@ int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) { (void)h; (void)s; (void)k;
 void rt_lock_new(Chan **o, void *v, int64_t size, void (*drop)(void *)) { rt_chan_new(o, "", 1, size, drop); memcpy((*o)->slots, v, size); (*o)->n = 1; }
 // What a changing function makes stays in the lock, so its memory comes from no arena.
 void *rt_lock_enter(Arena **around, Chan **a, int64_t changes, Str *at) {
-  may_wait("taking another lock can wait"); held = at; *around = changes ? rt_arena_set(0) : current; return (*a)->slots;
+  may_wait("taking another lock can wait");
+#ifdef ALONE
+  leave(); back();  // here another task of a scheduler written in Water may go first
+#endif
+  held = at; *around = changes ? rt_arena_set(0) : current; return (*a)->slots;
 }
 void rt_lock_leave(Arena **around, void *out, void (*drop)(void *)) { (void)out; (void)drop; held = 0; rt_arena_set(*around); }
 void rt_lock_set(Chan **a, void *v) {

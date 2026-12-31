@@ -1,0 +1,25 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Water's tests in the browser</title><p id="sum">running</p><pre id="rest"></pre>
+<script>
+const LIMIT = 20000; // ms
+(async () => {
+  const get = async (name) => WebAssembly.compile(await (await fetch(name)).arrayBuffer());
+  const compiler = await get("compiler.wasm"), runtime = await get("alone.wasm"), tests = await (await fetch("tests.json")).json();
+  let at = 0, same = 0, differ = 0;
+  const line = (t, out) => { const a = t.printed.split("\n"), b = out.split("\n"), i = b.findIndex((x, i) => x !== a[i]); return `prints ${JSON.stringify(b[i])} instead of ${JSON.stringify(a[i])}`; };
+  const run = (t) => new Promise((done) => {
+    const w = new Worker("worker.js");
+    const end = (r) => {
+      clearTimeout(timer); w.terminate();
+      if (r.out === t.printed) same++;
+      else { differ++; rest.append(`${t.name}: ${r.err.trim().split("\n")[0] || line(t, r.out)}\n`); }
+      sum.textContent = `${same + differ} of ${tests.length} programs: ${same} print the same, ${differ} differ`;
+      done();
+    };
+    const timer = setTimeout(end, LIMIT, { err: "does not end" });
+    w.onmessage = ({ data }) => end(data); w.onerror = (e) => end({ err: e.message });
+    w.postMessage({ compiler, runtime, code: t.code });
+  });
+  await Promise.all(Array.from({ length: 6 }, async () => { while (at < tests.length) await run(tests[at++]); }));
+  sum.append(", done");
+})();
+</script>
