@@ -15,6 +15,8 @@ fixes things.
   in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
   no header is read.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
+* A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
+  or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
 * `import std.` lists all modules of the library in an editor, and not only eight of them.
 * The language server crashed when `project.water` was open in an editor, but not on disk, for example after it was deleted.
 * `fmt:` in `project.water` says how `water fmt` and editors format a project: `indent`, `blank_lines`, and `align` for the arrows of a `match` and for comments behind code.

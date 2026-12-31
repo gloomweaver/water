@@ -189,6 +189,26 @@ struct Parser:
   fn method(self: inout Self) -> Str | reader.Err:
     self.need!("fn", "G007")?
     self.function!()
+  # In a handler: `fn name(a, b):`, or a function with all its types
+  fn handler_method(self: inout Self) -> Str | reader.Err:
+    let nodes = self.groups[self.g].kids[self.i..]
+    if not re"^id id( angles)? parens".matches(nodes.map(n => n.kind).join(" ")):
+      return self.method!()
+    let i = if nodes[2].kind == "parens" then 2 else 3
+    let ps = nodes[i].kids
+    let names = ps.filter(p => p.kids.len() == 1 and p.kids[0].kind == "id" and p.kids[0].text != "self")
+    let ends = i + 2 == nodes.len() and nodes[i + 1].kind == "block"
+    if names.is_empty():
+      return self.method!()
+    return reader.Err(code: "G007", pos: names[0].kids[0].pos) if names.len() != ps.len() or not ends
+    self.i += 1
+    let head = self.declared!()?
+    let params = self.list!(fn(p: inout Parser) -> Str | reader.Err:
+      "({p.name!()?})"
+    )?
+    let body = self.body!()?
+    self.done()?
+    "(fn {head} (params {params}) () {body})"
   fn operation(self: inout Self) -> Str | reader.Err:
     self.need!("fn", "G007")?
     let name = self.name!()?
@@ -506,7 +526,7 @@ struct Parser:
       if self.at_name() and re"^id( \. id)*( angles| \. id parens)? block$".matches(shape):
         let capability = self.capability!()?
         var b = self.block!()?
-        return "(with {name} {capability} {b.each!(p => p.method!())?})"
+        return "(with {name} {capability} {b.each!(p => p.handler_method!())?})"
       return "(with {name} {self.expr!()?})"
     self.need!(":", "G005")?
     return self.fail("G005") if not self.has("id")

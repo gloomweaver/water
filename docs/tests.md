@@ -222,6 +222,7 @@ ok    one mail for each
 1 passed, 0 failed
 ```
 
+* The functions can also leave out their types: `fn send(to, text):`. They are then those of the capability.
 * What is bound by `with` is passed on by itself, so `remind` needs no second argument here.
 * A stand-in for a capability of the system can leave functions out: `with fs = Fs:` with only `fn read`. If the code calls another one, the test fails and says which.
   For your own capabilities, all functions have to be there.

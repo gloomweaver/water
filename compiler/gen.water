@@ -3822,6 +3822,27 @@ fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
     out.push!(Op(name: f.name.s, params: ps, ret: ret))
   out
 
+# The parameters of `op` under the names that the function `f` of a handler gives them. What changes a variable of the caller or brings a
+# capability has to be written.
+fn named(g: inout Gen, op: Op, f: ast.Fun) -> [Param] | Error:
+  let ps = op.params
+  let modes = ["", "", "inout ", "sink "]
+  let shown = ps.map(x => "{x.name.s}: {modes[x.mode]}{g.ts.show(x.t)}").join(", ")
+  let whole = "`fn {op.name}({shown})" + (if op.ret == UNIT then "`" else " -> {g.ts.show(op.ret)}`")
+  if ps.len() != f.params.len():
+    return fail("E100", f.name.pos, "`{op.name}` has {ps.len()} parameter(s) in the capability, not {f.params.len()}: {whole}")
+  var out = []
+  for i in 0..ps.len():
+    let n = f.params[i].name
+    if ps[i].mode == ast.INOUT or g.ts.is_cap(ps[i].t):
+      let why = if ps[i].mode == ast.INOUT then "is `inout`" else "is a capability"
+      return fail("E105", n.pos, "`{n.s}` {why}, so this function needs its types: {whole}")
+    out.push!(Param(name: n, mode: ps[i].mode, t: ps[i].t))
+  let at = f.bare
+  if at is Pos and f.name.mark == 0 and op.ret != UNIT:
+    g.notes.result_at!(at, op.ret)
+  out
+
 # `with name = Cap:`. The handler's functions reach the enclosing variables by reference, which is safe because the handler cannot
 # leave this block.
 fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
@@ -3856,8 +3877,9 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     let absent = count == 0 and g.ts.all[t].module == 0
     return fail("E105", pos, "this handler needs exactly one `fn " + op.name + "`") if count != 1 and not absent
     let env = g.env()
-    let ps = if absent then op.params else param_types(&g, p, x.funs[at], env)?
-    let ret = if absent then op.ret else ret_type(&g, p, x.funs[at], env)?
+    let bare = not absent and x.funs[at].bare.has_value()
+    let ps = if absent then op.params else if bare then named(&g, op, x.funs[at])? else param_types(&g, p, x.funs[at], env)?
+    let ret = if absent or bare then op.ret else ret_type(&g, p, x.funs[at], env)?
     let have = fn_type(&g, ps, ret)
     let want = fn_type(&g, op.params, op.ret)
     if not g.ts.same(have, want):

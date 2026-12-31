@@ -324,6 +324,23 @@ fn block(gs: [Node], at: inout At) -> () | Error:
   return reader.fail("G006", gs[at.i].pos, "expected `:` and an indented block") if not more(at)
   wrong(gs, at, "G006", if sees(gs, at, ":") then "the body goes on its own indented lines below the `:`" else "expected `:` and an indented block")
 
+# If the function of a handler from here on has no types at all, as in `fn handle(req):`, `to` becomes the place where `->` would stand.
+# Some without the others are an error.
+fn no_types(gs: [Node], from: At, to: inout Pos?) -> () | Error:
+  var at = from
+  at.p += 1
+  if is_kind(gs, at, reader.ANGLES):
+    at.p += 1
+  return if not is_kind(gs, at, reader.PARENS)
+  let ps = gs[at.i].kids[at.p].kids
+  at.p += 1
+  let names = ps.filter(p => p.kids.len() == 1 and p.kids[0].kind == reader.ID and p.kids[0].text != "self")
+  if is_kind(gs, at, reader.BLOCK) and names.len() == ps.len():
+    to = gs[at.i].kids[at.p].pos
+    return
+  return if names.is_empty()
+  reader.fail("G007", names[0].pos, "a function of a handler has all its types or none; without them, it is written `fn name(a, b):`")
+
 fn generics(gs: [Node], at: inout At) -> [Name] | Error:
   var out = []
   if is_kind(gs, at, reader.ANGLES):
@@ -718,14 +735,14 @@ struct Parser:
     block(gs, &at)?
     self.stmts!(gs[at.i].kids[at.p - 1].kids)
 
-  fn params(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [ast.Param] | Error:
+  fn params(self: inout Self, gs: [Node], at: inout At, bare: Bool, out: cap Expansion) -> [ast.Param] | Error:
     return wrong(gs, at, "G007", "expected a parameter list") if not is_kind(gs, at, reader.PARENS)
     let inner = gs[at.i].kids[at.p].kids
     at.p += 1
     var ps = []
     for i in 0..inner.len():
       var q = at_group(inner, i)
-      if q.end == 1 and sees(inner, q, "self"):
+      if bare or q.end == 1 and sees(inner, q, "self"):
         ps.push!(ast.Param(name: name(inner, &q)?))
         continue
       not_reserved(inner, q)?
@@ -752,10 +769,10 @@ struct Parser:
     return self.ty!(gs, &at) if eat(gs, &at, "->")
     Ty(kind: ())
 
-  fn fun(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Fun | Error:
+  fn fun(self: inout Self, gs: [Node], at: inout At, bare: Bool, out: cap Expansion) -> Fun | Error:
     let n = name(gs, &at)?
     let g = generics(gs, &at)?
-    let ps = self.params!(gs, &at)?
+    let ps = self.params!(gs, &at, bare)?
     let ret = self.result!(gs, &at)?
     let body = self.body!(gs, &at)?
     done(gs, at)?
@@ -777,7 +794,7 @@ struct Parser:
       return Item(kind: ast.Import(pos: t.pos, path: path, alias: alias, c: true, blocking: waits))
     return reader.fail("G001", t.pos, "expected a top-level item") if t.kind != reader.ID
     at.p = 1
-    return Item(kind: self.fun!(gs, &at)?) if t.text == "fn"
+    return Item(kind: self.fun!(gs, &at, false)?) if t.text == "fn"
     if declares(gs[at.i].kids, "enum"):
       let d = self.enum_decl!(gs, &at)?
       done(gs, at)?
@@ -790,7 +807,7 @@ struct Parser:
       let of = self.path!(gs, &at)?
       return wrong(gs, at, "G005", "expected `for` and the name of a struct") if not eat(gs, &at, "for")
       let on = name(gs, &at)?
-      let d = ast.Impl(of: of, name: on, funs: self.handler_funs!(gs, &at)?)
+      let d = ast.Impl(of: of, name: on, funs: self.handler_funs!(gs, &at, false)?)
       done(gs, at)?
       return Item(kind: d)
     return Item(kind: whole(gs[at.i])) if not is_reserved(t.text) and is_macro_shaped(gs[at.i].kids)
@@ -825,7 +842,7 @@ struct Parser:
         at.p += 1
         var ps = []
         if is_kind(gs, at, reader.PARENS):
-          ps = self.params!(gs, &at)?
+          ps = self.params!(gs, &at, false)?
         let title = gs[at.i].kids[1].text
         ast.Test(pos: t.pos, name: title, params: ps, body: self.body!(gs, &at)?)
       _:
@@ -853,7 +870,7 @@ struct Parser:
       var q = at_group(inner, i)
       let first = inner[i].kids[0]
       if first.mark != 0 and eat(inner, &q, "fn"):
-        ms.push!(self.fun!(inner, &q)?)
+        ms.push!(self.fun!(inner, &q, false)?)
         continue
       if inner[i].kids.len() > 1 or first.kind != reader.ID:
         return wrong(inner, q, "G007", "an `enum` has one name on each line, and nothing else")
@@ -877,7 +894,7 @@ struct Parser:
         return false
       into.push!(a)
     else if eat(gs, &q, "fn"):
-      into.push!(self.fun!(gs, &q)?)
+      into.push!(self.fun!(gs, &q, false)?)
     else if fails and is_kind(gs, q, reader.ID) and (gs[i].kids.len() == 1 or kind_at(gs, q, 1, reader.BLOCK)):
       # One error of a group, such as `Denied` or `Other:` with fields of its own
       let n = name(gs, &q)?
@@ -915,7 +932,7 @@ struct Parser:
       var q = at_group(inner, i)
       return wrong(inner, q, "G007", "a capability holds only functions") if not eat(inner, &q, "fn")
       let f = name(inner, &q)?
-      let ps = self.params!(inner, &q)?
+      let ps = self.params!(inner, &q, false)?
       fs.push!(Fun(name: f, params: ps, ret: self.result!(inner, &q)?))
       done(inner, q)?
     fs
@@ -1083,7 +1100,7 @@ struct Parser:
         if eat(gs, &at, "="):
           if self.is_stand_in(gs, at):
             let c = self.cap_path!(gs, &at)?
-            ast.With(name: n, of: c, funs: self.handler_funs!(gs, &at)?)
+            ast.With(name: n, of: c, funs: self.handler_funs!(gs, &at, true)?)
           else:
             ast.WithValue(name: n, of: None, value: self.expr!(gs, &at, 0)?)
         else:
@@ -1138,14 +1155,20 @@ struct Parser:
       k += 1
     k + 1 == at.end
 
-  fn handler_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
+  # With `bare`, a function can leave out all its types.
+  fn handler_funs(self: inout Self, gs: [Node], at: inout At, bare: Bool, out: cap Expansion) -> [Fun] | Error:
     block(gs, &at)?
     let inner = gs[at.i].kids[at.p - 1].kids
     var fs = []
     for i in 0..inner.len():
       var q = at_group(inner, i)
       return wrong(inner, q, "G007", "only functions can stand here") if not eat(inner, &q, "fn")
-      fs.push!(self.fun!(inner, &q)?)
+      var to: Pos? = None
+      if bare:
+        no_types(inner, q, &to)?
+      var f = self.fun!(inner, &q, to is Pos)?
+      f.bare = to
+      fs.push!(f)
     fs
 
   # ---- expressions
@@ -1398,7 +1421,7 @@ struct Parser:
         block(gs, &at)?
         ast.Match(of: [e], arms: self.arms!(gs[at.i].kids[at.p - 1].kids)?)
       "fn":
-        let ps = self.params!(gs, &at)?
+        let ps = self.params!(gs, &at, false)?
         let ret = self.result!(gs, &at)?
         let body = self.body!(gs, &at)?
         ast.Lambda(fun: [Fun(name: Name(s: "fn", pos: t.pos), params: ps, ret: ret, body: body)])

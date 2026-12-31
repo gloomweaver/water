@@ -248,11 +248,12 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | ('return' [expr] | 'break' | 'continue') ['if' expr]
           | 'while' expr BLOCK(stmt)
           | 'for' NAME 'in' expr BLOCK(stmt)
-          | 'with' NAME '=' path ['<' {typearg} '>'] BLOCK(fn)
+          | 'with' NAME '=' path ['<' {typearg} '>'] BLOCK(fn | barefn)
           | 'with' NAME [':' path ['<' {typearg} '>']] '=' expr
           | macrocall
           | 'assert' expr
           | expr ['else' ['(' NAME ')'] BLOCK(stmt)]
+barefn    = 'fn' NAME [generics] '(' {NAME} ')' BLOCK(stmt)
 assignop  = '=' | '+=' | '-=' | '*=' | '/=' | '%=' | '&=' | '|=' | '^=' | '<<=' | '>>=' | '+%=' | '-%=' | '*%='
 place     = NAME | place '.' NAME | place '[' expr ']'
 
@@ -648,6 +649,18 @@ test "expires old sessions":
 ```
 
 A handler for a capability of the system (`Fs`, `Net` and so on) can leave functions out. Calling one of them stops the program. Every other handler needs all functions of its capability.
+
+A function of a handler can leave out its types. They are then those of the capability:
+
+```water
+with site = http.App:
+  fn handle(req):
+    web.text("hello")
+```
+
+* **All or none `[choice]`:** `fn handle(req: http.Request):` and `fn handle(req) -> http.Response:` are errors. `fn now():` has no types to write, so its result is the one of the capability.
+* **What stays written:** A function with an `inout` parameter or a capability as a parameter needs its types (`E105`), because these say what else it can change or reach.
+* **Only here:** Functions of an `impl` and all others have their types.
 
 A handler for a generic capability names its type arguments: `with s = Store<Int>:`.
 
