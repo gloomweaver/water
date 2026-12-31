@@ -107,7 +107,7 @@ fixes things.
 * `std.log`: a log with levels and named values, for people or as JSON. It is a capability, and `test.FakeLog` keeps the entries for a test.
 * `std.web`: a `routes` block for web backends becomes an ordinary function, whose signature says what requests may touch. There are helpers for responses, JSON bodies,
   files from a folder and a log. See [docs/library.md](docs/library.md#web-backends-stdweb).
-* `@json` before a struct adds `to_json()` and `from_json(text)`.
+* `@json` before a struct adds `to_json()` and `from_json(text)`. A field can be a `Map<Str, T>`.
 * `std.http`: requests have `form` and `cookie`, and responses `with_status`, `with_header` and `with_cookie`. An `HttpErr` can carry headers.
 * `http.serve` keeps connections open for more requests, which makes small ones several times faster. Clients that wait for the end of the connection have to
   send `Connection: close`, or use the `Content-Length`.

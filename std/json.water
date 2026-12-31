@@ -592,7 +592,8 @@ fn close(out: inout Str, n: Int, depth: Int, end: Str):
 #   note.to_json()           # {"id":1,"text":"hi","tags":[],"createdAt":null}
 #   Note.from_json(text)?    # a Note, or a JsonErr that says what is wrong and where
 #
-# - The types are `Str`, `Bool`, `Int`, `F64`, `Json` for anything, structs with `@json`, and `[T]` and `T?` of these.
+# - The types are `Str`, `Bool`, `Int`, `F64`, `Json` for anything, structs with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these.
+# - A map is an object. Its keys come in the order in which the map has them, which is the one in which they were added.
 # - A key that is missing gives the default of the field, or None for a `T?`. Without either it is an error. Keys without a field are skipped.
 # - `@key("name")` gives a field another name. `@skip` leaves a field out, and so does `private`. If such a field has no default, there is no
 #   `from_json`.
@@ -821,6 +822,29 @@ struct Writer:
       )
       self.text!("]")
       return
+    let values = in_map(ty)
+    if not values.is_empty():
+      self.text!("\x7b")
+      var one = Writer()
+      one.named!(quote:
+        if i > 0 then ",\"" else "\""
+      )
+      one.named!(quote:
+        if is_plain(key) then key else escaped(key)
+      )
+      one.text!("\":")
+      one.value!(values, quote:
+        x
+      )
+      let put = one.end!()
+      self.statement!(quote:
+        for i in 0..$v.len():
+          let key = $v.entries[i].key
+          let x = $v.entries[i].value
+          $..put
+      )
+      self.text!("\x7d")
+      return
     match type_name(ty):
       "Str":
         self.text!("\"")
@@ -882,6 +906,14 @@ fn read_code(ty: [Ast], what: Str) -> Ast:
       read_items<$of>(v, &r, text, $what, fn(v: Token, r: inout Reader, text: Str) -> $of | JsonErr:
         $one
       )?
+  let values = in_map(ty)
+  if not values.is_empty():
+    let of = Ast.group(values)
+    let one = read_code(values, "what stands in " + what)
+    return quote:
+      read_map<$of>(v, &r, text, $what, fn(v: Token, r: inout Reader, text: Str) -> $of | JsonErr:
+        $one
+      )?
   match type_name(ty):
     "Str":
       quote:
@@ -903,12 +935,25 @@ fn read_code(ty: [Ast], what: Str) -> Ast:
       quote:
         $struct_.read_json(v, &r, text)?
 
-# The name of a type that is not a list and not optional
+# The type `T` of `Map<Str, T>`, or nothing for other types
+fn in_map(ty: [Ast]) -> [Ast]:
+  return [] if ty.len() != 2 or ty[1].kind() != "angles" or ty[0].text() != "Map"
+  let of = ty[1]
+  if of.len() != 2 or of.at(0).text() != "Str":
+    Ast.error(ty[0], "the keys of an object are texts, so `@json` needs a `Map<Str, T>`")
+  let value = of.at(1)
+  return [value] if value.kind() != "group"
+  var out = []
+  for i in 0..value.len():
+    out.push!(value.at(i))
+  out
+
+# The name of a type that is not a list, not a map and not optional
 fn type_name(ty: [Ast]) -> Str:
   let last = ty[ty.len() - 1]
   let in_module = ty.len() == 3 and ty[0].kind() == "ident" and is_op(ty[1], ".")
   if last.kind() != "ident" or ty.len() != 1 and not in_module:
-    Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Json`, structs with `@json`, and `[T]` and `T?` of these")
+    Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Json`, structs with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these")
   last.text()
 
 fn read_text(t: Token, text: Str, what: Str) -> Str | JsonErr:
@@ -937,6 +982,20 @@ fn read_items<T>(t: Token, r: inout Reader, text: Str, what: Str, f: fn(Token, i
       e: JsonErr:
         return e
       x: T -> out.push!(x)
+  out
+
+fn read_map<T>(t: Token, r: inout Reader, text: Str, what: Str, f: fn(Token, inout Reader, Str) -> T | JsonErr) -> Map<Str, T> | JsonErr:
+  return error_at(text, t.start, what + " must be an object") if t.kind != '\x7b'
+  return error_at(text, t.start, "nested too deeply") if r.open.len() > MAX_DEPTH
+  var out = Map<Str, T>()
+  while true:
+    let k = r.next!(text)?
+    break if k.kind == '\x7d'
+    let v = r.next!(text)?
+    match f(v, &r, text):
+      e: JsonErr:
+        return e
+      x: T -> out.set!(unescape(text[k.start..k.end]), x)
   out
 
 # Skips the value that starts with the token `t`.

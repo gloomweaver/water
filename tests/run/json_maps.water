@@ -1,0 +1,50 @@
+# `Map<Str, T>` in structs with `@json`
+import std.json
+
+@json
+struct Point:
+  x: Int
+
+@json
+struct Table:
+  names: Map<Str, Str>
+  points: Map<Str, Point> = Map()
+  lists: Map<Str, [Int?]> = Map()
+  maps: Map<Str, Map<Str, Bool>>?
+  any: Map<Str, json.Json> = Map()
+  rows: [Map<Str, F64>] = []
+
+fn main(io: cap Stdio) -> () | json.JsonErr:
+  var t = Table(names: Map(), maps: None)
+  io.print(t.to_json())
+  # The order is the one in which the keys were added, so it is the same each time.
+  for word in ["zebra", "a\"b", "", "ü", "apple", "\n"]:
+    t.names.set!(word, word + "!")
+  t.names.set!("zebra", "again")
+  t.points.set!("start", Point(x: 1))
+  t.points.set!("end", Point(x: 2))
+  t.lists.set!("none", [])
+  t.lists.set!("some", [1, None])
+  var inner = Map<Str, Bool>()
+  inner.set!("yes", true)
+  inner.set!("no", false)
+  var outer = Map<Str, Map<Str, Bool>>()
+  outer.set!("inner", inner)
+  outer.set!("empty", Map())
+  t.maps = outer
+  t.any.set!("n", json.Json(value: 1.5))
+  var row = Map<Str, F64>()
+  row.set!("half", 0.5)
+  t.rows = [row, Map()]
+  let text = t.to_json()
+  io.print(text)
+  let back = Table.from_json(text)?
+  io.print("{back.to_json() == text} {back.names.get("a\"b") == "a\"b!"} {back.points["end"].x}")
+  # The last of several values for a key counts.
+  io.print(Table.from_json("{{\"names\": {{\"\\u0061\": \"1\", \"b\": \"2\", \"a\": \"3\"}}, \"maps\": null}}")?.to_json())
+  for bad in ["{{}}", "{{\"names\": []}}", "{{\"names\": {{\"a\": 1}}}}", "{{\"names\": {{\"a\"}}}}", "{{\"names\": {{}}, \"points\": {{\"p\": {{}}}}}}", "{{\"names\": {{}}, \"maps\": {{\"p\": {{\"q\": 1}}}}}}"]:
+    match Table.from_json(bad):
+      e: json.JsonErr -> io.print("{e.col}: {e.msg}")
+      _ -> io.print("fine?")
+  let deep = "{{\"names\": {{}}, \"x\": " + "{{\"a\":".repeat(100000)
+  io.print("{Table.from_json(deep) is json.JsonErr}")
