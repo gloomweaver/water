@@ -1616,6 +1616,8 @@ static void *watch(void *p) {
       else if (k && w->same && late < 16) all[late++] = k;
       if (w->same >= 10 && atomic_compare_exchange_strong(&w->stuck, &no, 1)) { active--; w->calm = vain = 0; }
       if (w->stuck && w->poll) on = 1;
+      // The same for the tasks behind this one: at full load nobody would come to take them.
+      if (was && w->same) { Task *t = take_soon(w); if (t) push(&outside, t, t, 1); give(&w->q); }
     }
     if (!on && !active && hot_count <= HOT_STACKS && page_count <= KEEP_LONG && !any_ready()) { watcher_rests = 1; while (watcher_rests) pthread_cond_wait(&watcher, &idle_lock); }
     pthread_mutex_unlock(&idle_lock);
@@ -2079,7 +2081,9 @@ static void look_own(Runner *w, int64_t ns) {
 static Task *pop_own(Runner *w) { Poll *p = w->poll; Task *t = p ? pop(&p->q) : 0; if (t) p->ran++; return t; }
 // Sleeps until there may be work.
 static void rest(Runner *w) {
+  // With one runner too many there may still be tasks here. At full load nobody looks for them, and they would wait until this one wakes up.
   Poll *p = w->poll; if (p) give(&p->q);
+  give(&w->q);
   pthread_mutex_lock(&idle_lock);
   resting++; active--;
   if (any_ready() && active < cores) { resting--; active++; pthread_mutex_unlock(&idle_lock); return; }

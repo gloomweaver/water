@@ -59,6 +59,45 @@ fn in_time(pairs: Int, ns: Int, sleepers: Int, wakes: Int, most: Int, clock: cap
     return "in time" if turns(pairs, ns, sleepers, wakes, most) < most
   "late"
 
+# The most turns that all others had between two turns of one of the pairs, until there were `all`.
+fn longest_wait(pairs: Int, long_ones: Int, all: Int, most: AtomicInt, clock: cap Clock):
+  let done = AtomicInt.new(0)
+  with scope = Scope.default()
+  # From time to time one of these computes for so long that another thread takes its place. When it is through, there is one thread too many,
+  # and one of them has to rest.
+  for _ in 0..long_ones:
+    scope.spawn(fn():
+      while done.load() < all:
+        assert compute(400_000_000) != 0
+        clock.sleep(1.ms)
+    )
+  for _ in 0..pairs:
+    let there = Chan.new<()>(1)
+    let back = Chan.new<()>(1)
+    let _ = there.send(())
+    for first in [true, false]:
+      scope.spawn(fn():
+        let mine = if first then there else back
+        let other = if first then back else there
+        var last = done.load()
+        while done.load() < all:
+          let _ = mine.recv()
+          assert compute(20_000) != 0
+          let n = done.add(1)
+          if n - last > most.load():
+            most.store(n - last)
+          last = n
+          let _ = other.try_send(())
+        let _ = other.try_send(())
+      )
+
+fn none_forgotten(cores: Int, clock: cap Clock) -> Str:
+  for _ in 0..3:
+    let most = AtomicInt.new(0)
+    longest_wait(cores * 10, (cores + 1) / 2, cores * 40_000, most)
+    return "in time" if most.load() < cores * 9_000
+  "late"
+
 fn main(io: cap Stdio, clock: cap Clock, env: cap Env):
   let cores = env.cores()
   # Long turns: here something has to remind the threads of the clock. For each time the task woke up, each core did 5 to 75 turns, fewer with
@@ -70,3 +109,6 @@ fn main(io: cap Stdio, clock: cap Clock, env: cap Env):
   # Many that wake up together: a thread that took several of them ran one, and put the rest behind its other tasks. Until the last one was
   # through, each core did 2,700 to 7,400 turns for each time. Now there are 20 to 110. With one core this was never late.
   io.print("together: {in_time(cores * 400, 20_000, 32, 5, cores * 5 * 500)}")
+  # Two ways to forget a task while all cores are busy: it was behind one that computed for long, or in the queue of a thread that had to rest.
+  # It waited for 11,000 to 40,000 of the 40,000 turns of each core, also with only one of the two. Now it is 800 to 6,300.
+  io.print("none forgotten: {none_forgotten(cores)}")
