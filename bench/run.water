@@ -27,22 +27,16 @@ struct Cost:
 fn main(sys: cap System, rand: cap Rand) -> () | Fail:
   with scope = Scope.default()
   let set = Setup(water: sys.env.args().get(0) ?? COMPILER, dir: path.temp_dir("/tmp")?)
-  must(["cc", "-O2", "-o", "{set.dir}/measure", "bench/measure.c"])?
+  sys.proc.output(["cc", "-O2", "-o", "{set.dir}/measure", "bench/measure.c"])?
   let compiler = size(set.water)?
-  must(["strip", "-o", "{set.dir}/stripped", set.water])?
+  sys.proc.output(["strip", "-o", "{set.dir}/stripped", set.water])?
   sys.stdio.print("compiler {right(compiler, 23, 0)} KiB, stripped {right(size("{set.dir}/stripped")?, 0, 0)} KiB")
   builds(set)?
   memory(set)?
   programs(set)
 
-fn must(command: [Str], proc: cap Proc) -> Str | Fail:
-  let done = proc.capture(command, "")?
-  return Failed(msg: "failed: {command.join(" ")}\n{done.err}") if done.code != 0
-  done.out
 fn once(set: Setup, command: [Str], proc: cap Proc) -> Cost | Fail:
-  var measured = ["{set.dir}/measure"]
-  measured.append!(command)
-  let done = proc.capture(measured, "")?
+  let done = proc.capture(["{set.dir}/measure", ..command], "")?
   return Failed(msg: "failed: {command.join(" ")}\n{done.err}") if done.code != 0
   let numbers = (done.err.lines().last() ?? "").split(" ")
   Cost(s: numbers[0].parse_float()?, mib: numbers[1].parse_float()? / 1024.0)
@@ -75,38 +69,33 @@ fn builds(set: Setup, sys: cap System) -> () | Fail:
   sys.fs.write("{d}/hello.water", HELLO)?
   let runtime = ["{d}/rt.o", "{d}/tls.o"]
   for o in runtime:
-    must(["cc", "-O2", "-c", "-o", o, "runtime/{path.stem(o)}.c"])?
+    sys.proc.output(["cc", "-O2", "-c", "-o", o, "runtime/{path.stem(o)}.c"])?
   # What QBE gets: a stand-in keeps a copy.
-  let qbe = must(["sh", "-c", "command -v qbe"])?.trim()
+  let qbe = sys.proc.output(["sh", "-c", "command -v qbe"])?.trim()
   sys.fs.make_dir("{d}/bin")?
   sys.fs.write("{d}/bin/qbe", "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\ncp \"$last\" {d}/x.ssa\nexec {qbe} \"$@\"\n")?
-  must(["chmod", "+x", "{d}/bin/qbe"])?
+  sys.proc.output(["chmod", "+x", "{d}/bin/qbe"])?
   for file in ["{d}/hello.water", "examples/sqlite.water", "examples/server.water", "tests/run/json.water"]:
     let name = path.stem(file)
     let flags: [Str] = if name == "sqlite" then ["-lsqlite3"] else []
     var whole = []
     var sizes = []
     for b in BACKENDS:
-      let build = command([set.water, "build", "--backend={b}"], flags, [file, "-o", "{d}/{name}-{b}"])
+      let build = [set.water, "build", "--backend={b}", ..flags, file, "-o", "{d}/{name}-{b}"]
       once(set, build)?  # fills the cache with the runtime
       whole.push!(best(set, build, 15)?)
       sizes.push!(size("{d}/{name}-{b}")?)
-    let to_ir = command([set.water, "ir"], flags, [file])
+    let to_ir = [set.water, "ir", ..flags, file]
     let front = best(set, to_ir, 15)?
-    sys.fs.write("{d}/x.ir", must(to_ir)?)?
-    must(command(["env", "PATH={d}/bin:{sys.env.get("PATH") ?? ""}", set.water, "build", "--backend=qbe"], flags, [file, "-o", "{d}/x"]))?
+    sys.fs.write("{d}/x.ir", sys.proc.output(to_ir)?)?
+    sys.proc.output(Command(words: [set.water, "build", "--backend=qbe", ..flags, file, "-o", "{d}/x"], env: ["PATH={d}/bin:{sys.env.get("PATH") ?? ""}"]))?
     let to_text = best(set, ["qbe", "-o", "{d}/x.s", "{d}/x.ssa"], 15)?
     let to_code = best(set, ["as", "-o", "{d}/x.q.o", "{d}/x.s"], 15)?
     let cranelift = best(set, [path.join(path.parent(set.water), "water-cranelift"), "{d}/x.ir", "{d}/x.o"], 15)?
-    let link = best(set, command(["cc", "-o", "{d}/x", "{d}/x.o"], runtime, command(flags, ["-lpthread", "-lm"], [])), 15)?
+    let link = best(set, ["cc", "-o", "{d}/x", "{d}/x.o", ..runtime, ..flags, "-lpthread", "-lm"], 15)?
     let lines = sys.fs.read(file)?.lines().len()
     let label = if name == "json" then "json test" else name
     sys.stdio.print("{left(label, 12)} {pad(str(lines), 7, " ")} {ms(front, 7)} {ms(Cost(s: to_text.s + to_code.s, mib: 0.0), 8)} {ms(cranelift, 10)} {ms(link, 5)} {ms(whole[0], 12)} {ms(whole[1], 10)} {right(front.mib, 14, 1)} {right(sizes[0], 10, 0)} {right(sizes[1], 10, 0)}")
-fn command(program: [Str], flags: [Str], rest: [Str]) -> [Str]:
-  var out = program
-  out.append!(flags)
-  out.append!(rest)
-  out
 fn ms(c: Cost, width: Int) -> Str:
   right(c.s * 1000.0, width, 1)
 
@@ -152,16 +141,16 @@ fn programs(set: Setup, sys: cap System) -> () | Fail:
     let exe = "{set.dir}/{name}"
     var all = []
     for b in ["qbe", "cranelift", "llvm"]:
-      must([set.water, "build", "--backend={b}", "bench/{name}.water", "-o", "{exe}-{b}"])?
+      sys.proc.output([set.water, "build", "--backend={b}", "bench/{name}.water", "-o", "{exe}-{b}"])?
       all.push!("{exe}-{b}")
     for c in [["cc", "-O0"], ["cc", "-O2"], ["clang", "-O2"]]:
       let to = exe + c.join("")
-      must(command(c, ["-o", to], ["bench/{name}.c"]))?
+      sys.proc.output([..c, "-o", to, "bench/{name}.c"])?
       all.push!(to)
     var line = left(name, 10)
-    let want = must([all[0]])?
+    let want = sys.proc.output([all[0]])?
     for program in all:
-      return Failed(msg: "{name}: the programs do not agree") if must([program])? != want
+      return Failed(msg: "{name}: the programs do not agree") if sys.proc.output([program])? != want
       let c = best(set, [program], 7)?
       line += "{right(c.s, 9, 3)} {right(c.mib, 5, 1)}M"
     sys.stdio.print(line)

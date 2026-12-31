@@ -41,7 +41,7 @@ struct Setup:
 
 fn main(sys: cap System) -> () | common.Fail:
   let root = sys.fs.real_path(".")?
-  let kind = common.must(["./platform.sh"], "")?.trim()
+  let kind = sys.proc.output(["./platform.sh"])?.trim()
   let set = Setup(
     water: sys.env.get("WATER") ?? "{root}/target/bootstrap/water-{VERSION}-{kind}/water",
     clang: sys.env.get("CLANG") ?? "clang",
@@ -83,11 +83,6 @@ fn fresh_folder(dir: Str, fs: cap Fs) -> () | FsError:
   path.make_dirs(dir)
 fn copy(from: Str, to: Str, fs: cap Fs) -> () | FsError:
   fs.write(path.join(to, path.name(from)), fs.read(from)?)
-# A program that runs in another folder
-fn in_folder(dir: Str, command: [Str], proc: cap Proc) -> Output | ProcError:
-  var all = ["sh", "-c", "cd \"$1\" && shift && exec \"$@\"", "sh", dir]
-  all.append!(command)
-  proc.capture(all, "")
 
 # ------------------------------------------------------------- sources
 
@@ -104,9 +99,8 @@ fn sources(set: Setup, fs: cap Fs) -> () | FsError:
 fn compiler_of_the_editor(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
   let all = "{set.out}/editor"
   fresh_folder(all)?
-  let _ = common.must(["cp", "-R", "compiler", "std", "runtime", all], "")?
-  let made = in_folder(all, [set.water, "run", "compiler/embed.water"])?
-  return common.Failed(msg: made.err) if made.code != 0
+  let _ = proc.output(["cp", "-R", "compiler", "std", "runtime", all])?
+  let _ = proc.output(Command(words: [set.water, "run", "compiler/embed.water"], dir: all))?
   let dir = "{all}/compiler"
   copy("site/editor/live.water", dir)?
   for name in fs.list(dir)?.filter(n => n.ends_with(".water")):
@@ -115,7 +109,7 @@ fn compiler_of_the_editor(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | commo
       fs.write(file, re"(?m)^const (RUNTIME|EVAL|TLS|PROBE|UNPACK|LOCKED|LLDB) = \x22.*\x22$".replace_with(fs.read(file)?, m => "const {common.group(m, 1)} = \"\""))?
     else:
       # As in bootstrap.sh
-      fs.write(file, common.must(["sed", "-E", "-f", "bootstrap.sed", file], "")?)?
+      fs.write(file, proc.output(["sed", "-E", "-f", "bootstrap.sed", file])?)?
   dir
 
 # ------------------------------------------------------------- programs, native and as WebAssembly
@@ -166,17 +160,16 @@ fn make(set: Setup, w: Work, sys: cap System) -> () | common.Fail:
     wasm(set, w)
 
 fn native(set: Setup, name: Str, options: [Str], proc: cap Proc) -> () | common.Fail:
-  var command = ["env", "LIBRARY_PATH={set.out}", set.water, "build", "--release"]
-  command.append!(options)
-  command.append!(["{set.programs}/{name}.water", "-o", "{set.out}/bin/{name}"])
-  let _ = common.must(command, "")?
+  let command = [set.water, "build", "--release", ..options, "{set.programs}/{name}.water", "-o", "{set.out}/bin/{name}"]
+  let _ = proc.output(Command(words: command, env: ["LIBRARY_PATH={set.out}"]))?
 
 fn wasm(set: Setup, w: Work, sys: cap System) -> () | common.Fail:
   let d = "{set.out}/wasm/{path.stem(w.source)}"
   fresh_folder(d)?
   # The native program is not needed, and the one of the pictures cannot be linked. The LLVM text stays in the cache folder.
   # Its panic messages have the path as it is given here, so it is given without a folder.
-  let log = in_folder(path.parent(w.source), ["env", "WATER_KEEP=1", "XDG_CACHE_HOME={d}", set.water, "build", "--release", "--backend=llvm", path.name(w.source), "-o", "{d}/native"])?
+  let build = [set.water, "build", "--release", "--backend=llvm", path.name(w.source), "-o", "{d}/native"]
+  let log = sys.proc.execute(Command(words: build, dir: path.parent(w.source), env: ["WATER_KEEP=1", "XDG_CACHE_HOME={d}"]))?
   let text = llvm_text(d)?
   return common.Failed(msg: log.out + log.err) if text == ""
   clang(set, ["-ffreestanding", "-Wall", "-Wno-unused-function", "-emit-llvm", "-c", w.runtime, "-o", "{d}/rt.bc"])?
@@ -192,11 +185,10 @@ fn alone(set: Setup, source: Str, fs: cap Fs, proc: cap Proc) -> () | common.Fai
   fresh_folder(d)?
   clang(set, ["-ffreestanding", "-Wall", "-Wno-unused-function", "-c", source, "-o", "{d}/a.o"])?
   var options = ["-z", "stack-size={4 << 20}", "--max-memory={512 << 20}", "--export-table", "--growable-table", "--export=__stack_pointer"]
-  for name in common.must(["llvm-nm", "--defined-only", "--extern-only", "--format=just-symbols", "{d}/a.o"], "")?.lines():
+  for name in proc.output(["llvm-nm", "--defined-only", "--extern-only", "--format=just-symbols", "{d}/a.o"])?.lines():
     if name.starts_with("rt_") or name.starts_with("mem"):
       options.push!("--export={name}")
-  options.append!(["-o", "{d}/a.wasm", "{d}/a.o"])
-  link(set, options)?
+  link(set, [..options, "-o", "{d}/a.wasm", "{d}/a.o"])?
   optimize(set, "{d}/a.wasm", ["-O2"], "{d}/out.wasm")
 
 fn clang(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
@@ -204,15 +196,9 @@ fn clang(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
 fn link(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
   tool(set.wasm_ld, LINK, options)
 fn optimize(set: Setup, from: Str, options: [Str], to: Str, proc: cap Proc) -> () | common.Fail:
-  var all = [from]
-  all.append!(options)
-  all.append!(["-o", to])
-  tool(set.wasm_opt, FEATURES, all)
+  tool(set.wasm_opt, FEATURES, [from, ..options, "-o", to])
 fn tool(name: Str, usual: Str, options: [Str], proc: cap Proc) -> () | common.Fail:
-  var command = [name]
-  command.append!(usual.split(" "))
-  command.append!(options)
-  let _ = common.must(command, "")?
+  let _ = proc.output([name, ..usual.split(" "), ..options])?
 
 # ------------------------------------------------------------- what the programs print, from the native ones
 
@@ -227,9 +213,7 @@ fn run(set: Setup, name: Str, args: [Str], files: [Given], fs: cap Fs, proc: cap
   for f in files:
     path.make_dirs(path.parent("{d}/{f.path}"))?
     fs.write("{d}/{f.path}", f.text)?
-  var command = ["sh", "-c", "exec \"$@\" 2>&1", "sh", "{set.out}/bin/{name}"]
-  command.append!(args)
-  in_folder(d, command)?.out.trim().replace("{set.programs}/", "")
+  proc.execute(Command(words: ["sh", "-c", "exec \"$@\" 2>&1", "sh", "{set.out}/bin/{name}", ..args], dir: d))?.out.trim().replace("{set.programs}/", "")
 
 fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
   let drinks = [["tap", "0"], ["<fizz>", "3"], ["rain & ice", "2"]]
@@ -282,8 +266,8 @@ fn numbers(set: Setup, name: Str, args: Str, fs: cap Fs, proc: cap Proc) -> json
 # Three programs that want a key, although they may only read notes. The compiler stops the first, the library the second, and
 # the system the third, whose C code asks neither of them
 fn guards(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
-  let _ = common.must([set.clang, "-c", "{set.programs}/words.c", "-o", "{set.out}/words.o"], "")?
-  let _ = common.must(["ar", "rcs", "{set.out}/libwords.a", "{set.out}/words.o"], "")?
+  let _ = proc.output([set.clang, "-c", "{set.programs}/words.c", "-o", "{set.out}/words.o"])?
+  let _ = proc.output(["ar", "rcs", "{set.out}/libwords.a", "{set.out}/words.o"])?
   native(set, "guard_b", [])?
   native(set, "guard_c", ["-lwords"])?
   let files = [Given(path: "notes/today.txt", text: "still waters run deep\n"), Given(path: "keys/ssh.txt", text: "secret\n")]
@@ -310,7 +294,7 @@ fn waves(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
   path.make_dirs(d)?
   fs.write("{d}/waves.ll", re"@w_(wave|runs)_\d+\(".replace_with(apart, m => "@{common.group(m, 1)}("))?
   clang(set, ["-Wno-override-module", "-c", "-o", "{d}/waves.o", "{d}/waves.ll"])?
-  let _ = common.must([set.wasm_ld, "-mwasm64", "--no-entry", "--gc-sections", "--allow-undefined", "--export=wave", "--export=runs", "-o", "{d}/waves.wasm", "{d}/waves.o"], "")?
+  let _ = proc.output([set.wasm_ld, "-mwasm64", "--no-entry", "--gc-sections", "--allow-undefined", "--export=wave", "--export=runs", "-o", "{d}/waves.wasm", "{d}/waves.o"])?
   optimize(set, "{d}/waves.wasm", ["-O3", "-S"], "{d}/waves.wat")?
   let words = re"\(|\)|\x22[^\x22]*\x22|[^\s()]+".all(re";;.*".replace(fs.read("{d}/waves.wat")?, "")).map(m => m.text)
   var at = 0
@@ -367,7 +351,7 @@ fn lists(words: [Str], at: inout Int) -> [Wat]:
 
 # If the page shows the program under another name, a line number counts from the start of the excerpt there.
 fn says(set: Setup, command: Str, name: Str, shown: Str, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
-  let done = in_folder(set.programs, [set.water, command, "{name}.water"])?
+  let done = proc.execute(Command(words: [set.water, command, "{name}.water"], dir: set.programs))?
   let text = "{done.out}{done.err}".trim()
   return text if shown == ""
   let skip = 1 + (fs.read("{set.programs}/{name}.water")?.lines().position(l => l.starts_with("# @")) ?? 0)
@@ -379,7 +363,7 @@ fn says(set: Setup, command: Str, name: Str, shown: Str, fs: cap Fs, proc: cap P
 fn messages(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
   let ugly = "{set.out}/ugly.water"
   fs.write(ugly, region(set, "ugly", "ugly")? + "\n")?
-  let _ = common.must([set.water, "fmt", ugly], "")?
+  let _ = proc.output([set.water, "fmt", ugly])?
   json.Json(value: [
     common.member("menu_b", says(set, "check", "menu_b", "menu")?),
     common.member("duck_bad", says(set, "check", "duck_bad", "duck")?),

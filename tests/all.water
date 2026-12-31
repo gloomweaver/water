@@ -263,13 +263,7 @@ fn differs(want: Str, got: Str, err: Str) -> Str:
 
 # The compiler with these variables set
 fn water(set: Setup, vars: [Str], args: [Str], input: Str, sys: cap System) -> Output | Fail:
-  var command = ["env", "WATER_VERIFY=1"]
-  for v in vars:
-    command.push!(v)
-  command.push!(set.water)
-  for a in args:
-    command.push!(a)
-  sys.proc.capture(command, input)
+  sys.proc.execute(Command(words: [set.water, ..args], input: input, env: ["WATER_VERIFY=1", ..vars]))
 
 # ------------------------------------------------------------- programs
 
@@ -316,12 +310,7 @@ fn old_system(j: Job, set: Setup, sys: cap System) -> Str | Fail:
 # macOS does not put a sandbox into another one. The program says so, and goes on.
 fn inside(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let exe = "{set.dir}/inside{j.src}"
-  var args = ["build"]
-  if j.src != "":
-    args.push!(j.src)
-  for a in ["tests/run/basics.water", "-o", exe]:
-    args.push!(a)
-  let built = water(set, [], args, "")?
+  let built = water(set, [], ["build", ..if j.src == "" then [] else [j.src], "tests/run/basics.water", "-o", exe], "")?
   return built.err if built.code != 0
   let alone = sys.proc.capture([exe], "")?
   let o = sys.proc.capture(["sandbox-exec", "-p", "(version 1)(allow default)", exe], "")?
@@ -379,11 +368,7 @@ fn encrypted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
       sys.proc.stop(servers)
       return "  the servers do not start"
     ports += more
-  var command = ["env", "SSL_CERT_FILE={dir}/ca.pem", exe]
-  for l in ports.lines():
-    for word in l.split(" "):
-      command.push!(word)
-  let o = sys.proc.capture(command, "")
+  let o = sys.proc.execute(Command(words: [exe, ..ports.trim().replace("\n", " ").split(" ")], env: ["SSL_CERT_FILE={dir}/ca.pem"]))
   sys.proc.stop(servers)
   let done = o?
   return "  with {j.src}: code {done.code}\n{done.err}{done.out}" if done.code != 0
@@ -458,9 +443,7 @@ fn usage(set: Setup, sys: cap System) -> Str | Fail:
   let file = set.dir + "/order.water"
   sys.fs.write(file, "fn main(io: cap Stdio):\n  io.print(\"built\")\n")?
   for words in [["--release", file, "-o", file + ".exe"], [file, "-o", file + ".exe", "--no-lockdown"], ["-o", file + ".exe", file, "--backend=cranelift"]]:
-    var args = ["build"]
-    args.append!(words)
-    let built = water(set, [], args, "")?
+    let built = water(set, [], ["build", ..words], "")?
     return "  {words}: {built.err}" if built.code != 0
     let ran = sys.proc.capture([file + ".exe"], "")?
     return "  {words}: {ran.out}{ran.err}" if ran.out != "built\n"
@@ -565,7 +548,7 @@ fn init(set: Setup, sys: cap System) -> Str | Fail:
   # In the folder itself, with a `.gitignore`
   sys.fs.remove(file)?
   sys.fs.write(dir + "/.gitignore", "mine")?
-  let here = sys.proc.capture(["sh", "-c", "w=$(realpath \"$0\") && cd \"$1\" && \"$w\" init .", set.water, dir], "")?
+  let here = sys.proc.execute(Command(words: [set.water, "init", "."], dir: dir))?
   return "  `init .`: code {here.code}\n{here.err}" if here.code != 0 or here.out.contains("cd ") or not sys.fs.info(file).has_value()
   return "  overwrites .gitignore" if sys.fs.read(dir + "/.gitignore")? != "mine"
   for args in [["init"], ["init", "--help"], ["init", "a", "b"]]:
@@ -642,7 +625,7 @@ fn profiled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let exe = set.dir + "/profiled-" + path.stem(j.name)
   let built = water(set, [], ["build", "--profile", j.name, "-o", exe], "")?
   return "  {built.err}" if built.code != 0
-  let o = sys.proc.capture(["env", "WATER_PROFILE=" + exe + ".samples", exe], "")?
+  let o = sys.proc.execute(Command(words: [exe], env: ["WATER_PROFILE={exe}.samples"]))?
   let code = if j.name.ends_with("panics.water") then 101 else 0
   return "  code {o.code}\n{o.out}{o.err}" if o.code != code
   let read = water(set, [], ["profile", "--json", exe + ".samples"], "")?
@@ -659,15 +642,15 @@ fn profiled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
 fn table(set: Setup, sys: cap System) -> Str | Fail:
   let file = set.dir + "/table.water"
   sys.fs.write(file, sys.fs.read("tests/profile/places.water")?)?
-  let water = if set.water.starts_with("/") then set.water else (sys.proc.capture(["pwd"], "")?).out.trim() + "/" + set.water
-  let o = sys.proc.capture(["sh", "-c", "cd {set.dir} && {water} run --profile table.water"], "")?
+  let command = Command(words: [set.water, "run", "--profile", "table.water"], dir: set.dir)
+  let o = sys.proc.execute(command)?
   return "  code {o.code}\n{o.err}" if o.code != 0 or o.out != "true\n"
   for want in [" of work in ", "own           all        function", "spin                             table.water", "table.pprof has all of it"]:
     return "  no `{want}` in\n{o.err}" if not o.err.contains(want)
   return "  no `spin` in table.pprof" if not sys.fs.read(set.dir + "/table.pprof")?.contains("spin")
   # Tasks that only wait for each other
   sys.fs.write(file, "fn pass(a: Chan<Int>, b: Chan<Int>):\n  for _ in 0..50000:\n    b.send(a.recv() ?? 0)\nfn main():\n  let a = Chan.new<Int>(1)\n  let b = Chan.new<Int>(1)\n  with scope = Scope.default()\n  for _ in 0..4:\n    scope.spawn(() => pass(a, b))\n    scope.spawn(() => pass(b, a))\n  a.send(1)\n")?
-  let busy = sys.proc.capture(["sh", "-c", "cd {set.dir} && {water} run --profile table.water"], "")?
+  let busy = sys.proc.execute(command)?
   if busy.code == 0 and busy.err.contains("%  switching tasks\n") then "" else "  code {busy.code}, no `switching tasks` in\n{busy.err}"
 
 # ------------------------------------------------------------- debugging
@@ -794,17 +777,9 @@ fn in_project(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
     sys.fs.write(file, part[min(line + 1, part.len())..part.len()])?
   let last = parts[parts.len() - 1]
   let line = last.find("\n") ?? last.len()
-  let here = sys.env.get("PWD") ?? "."
-  let full = if set.water.starts_with("/") then set.water else path.join(here, set.water)
-  var command = ["sh", "-c", "cd \"$0\" && exec env \"$@\"", dir, "WATER_VERIFY=1"]
   let words = last[0..line].split(" ")
   let vars = words.filter(x => x.contains("="))
-  for x in vars:
-    command.push!(x)
-  command.push!(full)
-  for x in words[vars.len()..words.len()]:
-    command.push!(x)
-  let o = sys.proc.capture(command, "")?
+  let o = sys.proc.execute(Command(words: [set.water, ..words[vars.len()..]], dir: dir, env: ["WATER_VERIFY=1", ..vars]))?
   let got = o.out + (if o.code == 0 then "" else o.err.lines().get(0) ?? "")
   let want = last[line..last.len()].trim()
   # Solvers find different examples.
@@ -835,11 +810,10 @@ fn proved(set: Setup, w: Int, sys: cap System) -> Str | Fail:
 
 # The tests of a program in `apps/`, and one search with it
 fn app(j: Job, set: Setup, sys: cap System) -> Str | Fail:
-  let here = sys.env.get("PWD") ?? "."
-  let full = if set.water.starts_with("/") then set.water else path.join(here, set.water)
   let program = set.dir + "/" + path.name(j.name)
-  let o = sys.proc.capture(["sh", "-c", "cd \"$0\" && \"$1\" test && \"$1\" build -o \"$2\"", j.name, full, program], "")?
-  return "{o.out}{o.err}" if o.code != 0
+  for words in [["test"], ["build", "-o", program]]:
+    let o = sys.proc.execute(Command(words: [set.water, ..words], dir: j.name))?
+    return "{o.out}{o.err}" if o.code != 0
   let found = sys.proc.capture([program, "--no-config", "-n", "-w", "NAME", j.name + "/project.water", "-i"], "")?
   differs("2:  name: \"wgrep\"\n", found.out, found.err)
 
@@ -962,11 +936,8 @@ fn downloads(set: Setup, sys: cap System) -> () | Fail:
   return IoError(msg: "cannot make {curl} a program") if sys.proc.run(["chmod", "+x", curl])? != 0
 # Runs the compiler in the folder of a project, with a cache of its own: the one of the memory tests has a runtime made by another C compiler.
 fn water_in(dir: Str, set: Setup, args: [Str], sys: cap System) -> Output | Fail:
-  let full = if set.water.starts_with("/") then set.water else path.join(sys.env.get("PWD") ?? ".", set.water)
-  var command = ["sh", "-c", "cd \"$0\" && PATH=\"$1:$PATH\" SERVED=. XDG_CACHE_HOME=$2 && export PATH SERVED XDG_CACHE_HOME && shift 2 && exec \"$@\"", dir, set.dir + "/bin", set.dir + "/c-cache", full]
-  for a in args:
-    command.push!(a)
-  sys.proc.capture(command, "")
+  let env = ["PATH={set.dir}/bin:{sys.env.get("PATH") ?? ""}", "SERVED=.", "XDG_CACHE_HOME={set.dir}/c-cache"]
+  sys.proc.execute(Command(words: [set.water, ..args], dir: dir, env: env))
 fn c_project(dir: Str, packed: Str, lines: Str, sys: cap System) -> () | Fail:
   path.make_dirs(dir + "/.git")?
   sys.fs.write(dir + "/download", packed)?
