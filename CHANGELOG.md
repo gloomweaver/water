@@ -38,6 +38,8 @@ see the fixes at the end.
 * **Fewer copies:** A value also moves in place of being copied if its variable gets a new value before anybody reads it again, if only a `return` stands behind it, if it is the last value of a
   branch, if other fields of the same struct are still needed, and out of a list that only a `for` still needs. `rest = rest[5..]` of a text only moves its start, so eating a text of 3 MB byte by byte
   takes milliseconds in place of minutes.
+* `std.regex` looks for words of other letters than English by the bytes that are rare in such a text, so `Шерлок Холмс` in a Russian text is found many times as fast. The same goes for either case, as in
+  `(?i)жук`.
 * A function of a handler or an `impl` can return a part of what its capability says, such as `-> Int` for `-> Int?`. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
 * `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.
 * **Words of a macro:** `@keywords("GET", "POST")` before a `macro` names what can start a line in the blocks of its calls. Editors suggest these words, color them as keywords and show
