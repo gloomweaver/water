@@ -210,9 +210,10 @@ fn new(pattern: Str, case: Bool, slash: Bool, loose: Bool) -> Glob | BadGlob:
 
 # ---- a list of globs as in `.gitignore`, where the last one that fits decides
 
-const NONE = 0
-const IGNORE = 1
-const KEEP = 2
+enum Answer:
+  None  # no glob fits
+  Ignore
+  Keep
 
 struct Rule:
   glob: Glob
@@ -263,12 +264,12 @@ struct Rules:
     self.all.push!(Rule(glob: g, keep: keep, only_dirs: dirs, name: name and not line.contains("/")))
     self.keeps += Int(keep)
   # `path` is relative to the root.
-  fn decide(self, path: Str, name: Str, is_dir: Bool) -> Int:
+  fn decide(self, path: Str, name: Str, is_dir: Bool) -> Answer:
     var best = -1
     if name != "" and not self.by_last.is_empty():
       best = self.last_fit(self.by_last[Int(name[name.len() - 1])], -1, path, name, is_dir)
     best = self.last_fit(self.others, best, path, name, is_dir)
-    if best < 0 then NONE else if self.all[best].keep then KEEP else IGNORE
+    if best < 0 then Answer.None else if self.all[best].keep then Answer.Keep else Answer.Ignore
   # The last of these rules that fits, if it comes after `best`
   fn last_fit(self, rules: [Int], best: Int, path: Str, name: Str, is_dir: Bool) -> Int:
     var k = rules.len()
@@ -281,11 +282,11 @@ struct Rules:
     best
 
   # The other way round, as for `-g`: `x` is what to take, and `!x` what not. Of files, only what fits is left.
-  fn choose(self, cwd: Str, shown: Str, name: Str, is_dir: Bool) -> Int:
+  fn choose(self, cwd: Str, shown: Str, name: Str, is_dir: Bool) -> Answer:
     match self.decide(relative(cwd, shown), name, is_dir):
-      KEEP -> IGNORE
-      IGNORE -> KEEP
-      _ -> if self.all.len() > self.keeps and not is_dir then IGNORE else NONE
+      Answer.Keep -> Answer.Ignore
+      Answer.Ignore -> Answer.Keep
+      Answer.None -> if self.all.len() > self.keeps and not is_dir then Answer.Ignore else Answer.None
 
 fn relative(cwd: Str, shown: Str) -> Str:
   return shown[2..] if shown.starts_with("./")
@@ -298,7 +299,7 @@ fn trim_end(s: Str) -> Str:
     n -= 1
   s[0..n]
 
-fn says(rule: Str, p: Str, is_dir: Bool) -> Int:
+fn says(rule: Str, p: Str, is_dir: Bool) -> Answer:
   var r = Rules()
   for line in rule.split("|"):
     r.add!(line, false, true).expect("a rule")
@@ -313,18 +314,18 @@ test "globs":
   assert not new("a?[!b-d]", false, true, false)?.fits("axc")
   assert new("[a", false, true, false) is BadGlob
 test "rules":
-  assert says("*.o", "x/y.o", false) == IGNORE
-  assert says("*.o|!y.o", "x/y.o", false) == KEEP
-  assert says("/a", "a", false) == IGNORE
-  assert says("/a", "b/a", false) == NONE
-  assert says("a/b", "x/a/b", false) == NONE
-  assert says("**/a/b", "x/a/b", false) == IGNORE
-  assert says("a/**/b", "a/b", false) == IGNORE
-  assert says("a/**/b", "a/x/y/b", false) == IGNORE
-  assert says("vendor/**", "vendor", true) == NONE
-  assert says("vendor/**", "vendor/x", false) == IGNORE
-  assert says("a/*", "a/b/c", false) == NONE
-  assert says("build/", "x/build", true) == IGNORE
-  assert says("build/", "x/build", false) == NONE
-  assert says("\\!x", "!x", false) == IGNORE
-  assert says("**", "a/b", false) == IGNORE
+  assert says("*.o", "x/y.o", false) == Answer.Ignore
+  assert says("*.o|!y.o", "x/y.o", false) == Answer.Keep
+  assert says("/a", "a", false) == Answer.Ignore
+  assert says("/a", "b/a", false) == Answer.None
+  assert says("a/b", "x/a/b", false) == Answer.None
+  assert says("**/a/b", "x/a/b", false) == Answer.Ignore
+  assert says("a/**/b", "a/b", false) == Answer.Ignore
+  assert says("a/**/b", "a/x/y/b", false) == Answer.Ignore
+  assert says("vendor/**", "vendor", true) == Answer.None
+  assert says("vendor/**", "vendor/x", false) == Answer.Ignore
+  assert says("a/*", "a/b/c", false) == Answer.None
+  assert says("build/", "x/build", true) == Answer.Ignore
+  assert says("build/", "x/build", false) == Answer.None
+  assert says("\\!x", "!x", false) == Answer.Ignore
+  assert says("**", "a/b", false) == Answer.Ignore

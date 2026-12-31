@@ -19,17 +19,20 @@ const VERSION = 11
 const PCRE2_VERSION = 12
 
 # The engines for the pattern
-const OWN = 0
-const PCRE2 = 1
-const BOTH = 2  # PCRE2 for what the own one does not know
+enum Engine:
+  Own
+  Pcre2
+  Both  # PCRE2 for what the own one does not know
 
-const CASE = 0
-const NO_CASE = 1
-const SMART = 2
+enum Case:
+  Exact
+  Ignore
+  Smart
 
-const AUTO = 0
-const NEVER = 1
-const ALWAYS = 2
+enum When:
+  Auto
+  Never
+  Always
 
 const NO_SORT = ""
 
@@ -37,12 +40,14 @@ error Wrong:
   msg: Str
 
 struct Change:
-  how: Int  # what happens to a file type: one of the next four
+  how: How
   text: Str
-const CLEAR = 0
-const ADD = 1
-const SELECT = 2
-const NEGATE = 3
+# What happens to a file type
+enum How:
+  Clear
+  Add
+  Select
+  Negate
 
 # `file` is set for a pattern from `-f`.
 struct Source:
@@ -110,13 +115,13 @@ command Args:
     self.around = -1
 
   # The pattern
-  var case: Int = CASE
+  var case: Case = Case.Exact
   on case_sensitive 's':
-    self.case = CASE
+    self.case = Case.Exact
   on ignore_case 'i':
-    self.case = NO_CASE
+    self.case = Case.Ignore
   on smart_case 'S':
-    self.case = SMART
+    self.case = Case.Smart
   flag fixed 'F' "--fixed-strings" no: Bool
   flag invert 'v' "--invert-match" no: Bool
   flag unicode "--unicode" "--pcre2-unicode" no: Bool = true
@@ -149,13 +154,13 @@ command Args:
   on null_data:
     self.null_data = true
     self.crlf = false
-  flag engine by engine_of: Int = OWN
+  flag engine by engine_of: Engine = Engine.Own
   on pcre2 'P':
-    self.engine = PCRE2
+    self.engine = Engine.Pcre2
   on auto_hybrid_regex:
-    self.engine = BOTH
+    self.engine = Engine.Both
   on no_pcre2 "--no-pcre2" "--no-auto-hybrid-regex":
-    self.engine = OWN
+    self.engine = Engine.Own
   flag size_limit "--regex-size-limit" by size: Int = -1
   on dfa_size_limit _ by size:
     ()
@@ -182,11 +187,11 @@ command Args:
   flag ignore_no_case "--ignore-file-case-insensitive" no: Bool
   flag max_depth 'd' "--max-depth" "--maxdepth" by number: Int = -1
   flag max_filesize by size: Int = -1
-  var mmap: Int = AUTO  # files as a whole or in parts, which changes where zeros are looked for
+  var mmap: When = When.Auto  # files as a whole or in parts, which changes where zeros are looked for
   on mmap:
-    self.mmap = ALWAYS
+    self.mmap = When.Always
   on no_mmap:
-    self.mmap = NEVER
+    self.mmap = When.Never
   flag no_dot "--no-ignore-dot" no: Bool
   flag no_exclude "--no-ignore-exclude" no: Bool
   flag no_files "--no-ignore-files" no: Bool
@@ -213,13 +218,13 @@ command Args:
   flag one_file_system no: Bool
   var types: [Change] = []
   on type 't' name:
-    self.types.push!(Change(how: SELECT, text: name))
+    self.types.push!(Change(how: How.Select, text: name))
   on type_not 'T' name:
-    self.types.push!(Change(how: NEGATE, text: name))
+    self.types.push!(Change(how: How.Negate, text: name))
   on type_add rule:
-    self.types.push!(Change(how: ADD, text: rule))
+    self.types.push!(Change(how: How.Add, text: rule))
   on type_clear name:
-    self.types.push!(Change(how: CLEAR, text: name))
+    self.types.push!(Change(how: How.Clear, text: name))
   var pre: Str = ""  # the program that turns files into text
   var search_zip: Bool = false
   on pre program:
@@ -236,7 +241,7 @@ command Args:
 
   # The output
   flag byte_offset 'b' no: Bool
-  flag color by when: Int = AUTO
+  flag color by when: When = When.Auto
   flag colors: [Str]
   flag column no: Bool?
   flag separator "--context-separator" by unescape: Str? = "--"
@@ -257,7 +262,7 @@ command Args:
   flag only_matching 'o': Bool
   flag path_separator by one_byte: Str = ""
   on pretty 'p':
-    self.color = ALWAYS
+    self.color = When.Always
     self.heading = true
     self.line_number = true
   flag quiet 'q': Bool
@@ -328,11 +333,11 @@ fn size(s: Str) -> Int | cli.UsageErr:
 
 fn no_choice(s: Str) -> cli.UsageErr:
   cli.UsageErr(msg: "choice '{s}' is unrecognized")
-fn when(s: Str) -> Int | cli.UsageErr:
+fn when(s: Str) -> When | cli.UsageErr:
   match s:
-    "never" -> NEVER
-    "auto" -> AUTO
-    "always" | "ansi" -> ALWAYS
+    "never" -> When.Never
+    "auto" -> When.Auto
+    "always" | "ansi" -> When.Always
     _ -> no_choice(s)
 fn order_of(s: Str) -> Str | cli.UsageErr:
   match s:
@@ -341,11 +346,11 @@ fn order_of(s: Str) -> Str | cli.UsageErr:
     _ -> no_choice(s)
 fn known_kind(s: Str) -> Str | cli.UsageErr:
   if generate.KINDS.contains(s) then s else no_choice(s)
-fn engine_of(s: Str) -> Int | cli.UsageErr:
+fn engine_of(s: Str) -> Engine | cli.UsageErr:
   match s:
-    "default" -> OWN
-    "pcre2" -> PCRE2
-    "auto" -> BOTH
+    "default" -> Engine.Own
+    "pcre2" -> Engine.Pcre2
+    "auto" -> Engine.Both
     _ -> cli.UsageErr(msg: "unrecognized regex engine '{s}'")
 fn encoding_of(s: Str) -> Str | cli.UsageErr:
   encodings.known(s) ?? cli.UsageErr(msg: "grep config error: unknown encoding: {s}")
@@ -394,7 +399,7 @@ fn hex(s: Str) -> Int:
 
 test "flags":
   let a = parse(["-in", "-A2", "-C", "1", "--color=always", "foo", "--", "-x"])?
-  assert a.case == NO_CASE and a.after == 2 and a.around == 1 and a.color == ALWAYS
+  assert a.case == Case.Ignore and a.after == 2 and a.around == 1 and a.color == When.Always
   assert a.rest == ["foo", "-x"]
   assert a.line_number == true
   assert parse(["-e"]) is Wrong
