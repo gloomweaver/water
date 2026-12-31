@@ -128,6 +128,23 @@ fn deep(levels: Int, s: Str, r: inout random.Rng) -> Bool | IoError | gzip.GzipE
   room[s.len() & 8191] += 1
   good and Int(room[levels]) <= levels + 1
 
+# What a writer gives that was used before, and whose end did not get through
+fn after_failure(s: Str) -> Str | IoError | gzip.GzipError:
+  var out = ""
+  var broken = true
+  with to = sio.Sink:
+    fn write(data: Str) -> () | IoError:
+      return IoError(msg: "full") if broken
+      out += data
+  var z = gzip.Writer()
+  z.write!("short", to)?
+  let sent = z.finish!(to)
+  if sent is IoError:
+    broken = false
+  z.write!(s, to)?
+  z.finish!(to)?
+  gzip.unpack(out)
+
 fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   # From others
   io.print(str(gzip.unpack(bytes(FULL)) == lake(), from_parts(bytes(FULL), gzip.GZIP, 1, 7) == lake()))
@@ -196,6 +213,16 @@ fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   for _ in 0..100000:
     noise.push!(U8(r.below!(256)))
   io.print(str(gzip.pack(noise.text()).len() < 100100))
+  # Texts up to 4,096 bytes get smaller tables.
+  bad = 0
+  for size in [1, 2, 100, 4095, 4096, 4097, 5000, 16384, 16385]:
+    for s in [noise[0..size].text(), "a".repeat(size), data(size, &r)[0..size]]:
+      for level in 1..=3:
+        bad += Int(gzip.unpack(gzip.Writer(level: level).pack(s)) != s)
+        bad += Int(gzip.Reader(format: gzip.ZLIB).unpack(in_parts(s, level, gzip.ZLIB, &r)?) != s)
+  io.print(str(bad))
+  let long = noise.text()
+  io.print(str(after_failure(long) == long))
 
   let done = Chan.new<Bool>(1)
   with scope: Scope = Scope.default()
