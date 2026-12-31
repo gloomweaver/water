@@ -884,6 +884,8 @@ ok    the middle is between  (proven)
 
 * **`water test` asks Z3.** `build`, `run` and `check` do not, and so need no Z3 for such tests. They only look whether the names in front of the test exist.
 * **If Z3 finds values for which the test is false**, the test runs with exactly these, and you see what the program really does.
+* **It can pass with these values**, and then the report says why. A proof knows about a loop only what its `invariant` lines say, so it may think of steps that never happen. And
+  it looks at all numbers of an `all` or `any`, which stop at the first answer when they run.
 * **Without a proof, the test runs as any other,** with 200 random inputs, and the report says why it is not proven: Z3 is not installed, `project.water` does not allow it, a loop
   needs an `invariant`, or the test uses something that a proof cannot, such as texts.
 * **A test that passes often needs more to be proven.** Where Z3 gives up, an `assert` for each step of a calculation helps, or an `invariant` in a loop.

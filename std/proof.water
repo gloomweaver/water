@@ -67,6 +67,11 @@ macro proof(..about, f: Typed, proc: cap Proc):
     let item = Ast.resolve(name)
     if item is Ast and not p.used.contains("{item}"):
       Ast.error(name, "this proof never calls `{joined(name)}`")
+  let last = p.inner
+  if last is Ast:
+    # Every question holds if a called function leaves out all inputs.
+    p.asks.push!(Ask(node: last, what: "", shown: [], loops: false, possible: true))
+    p.out.push!("(push)(echo \"#{p.asks.len() - 1}\")(check-sat)(pop)")
   solve(p, f, proc)
 
 # ------------------------------------------------------------- types
@@ -134,6 +139,8 @@ struct Ask:
   what: Str
   shown: [Var]
   loops: Bool  # whether a loop came before it
+  rule: Bool = false  # whether it is in an `invariant`, which does not run
+  every: Bool = false  # whether it is about each number of an `all` or `any`, which stop at the first answer when they run
   inside: Bool = false  # whether it is in a function that the proof calls
   possible: Bool = false  # asks whether any input is left, not whether something is always true
 
@@ -344,6 +351,8 @@ struct Prover:
   wait: Int = 5
   loops: Bool = false
   stepped: Int = 0  # how many loops ran with any number of steps
+  inner: Ast? = None  # an `assume` in a function that the proof calls
+  ruling: Bool = false  # in an `invariant`
   assuming: Bool = false  # while what would be a question is taken as given
   bounds: [Bound] = []  # of the quantifiers around the current code
   now: State = State()
@@ -412,7 +421,7 @@ struct Prover:
     let s = self.everywhere(cond)
     return if s == "true"
     let i = self.asks.len()
-    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, inside: self.depth > 0))
+    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, rule: self.ruling, every: not self.bounds.is_empty(), inside: self.depth > 0))
     self.out.push!("(push)(echo \"#{i}\")(assert (not {s}))(check-sat)")
     self.out.push!("{self.values()}(assert {self.all_small()})(check-sat){self.values()}(pop)")
     self.out.push!("(assert {s})")
@@ -1535,6 +1544,8 @@ struct Prover:
           let i = self.asks.len()
           self.asks.push!(Ask(node: ns[1], what: "", shown: [], loops: false, possible: true))
           self.out.push!("(push)(echo \"#{i}\")(assert {self.now.live})(check-sat)(pop)")
+        else:
+          self.inner = ns[1]
         unit()
       "invariant" if is_rule(ns, "invariant"):
         Ast.error(n, "`invariant` stands at the start of a loop")
@@ -1820,7 +1831,7 @@ struct Prover:
     let counts = over is Val and over.t.kind == INT
     if counts:
       self.now.vars.push!(Var(name: name, v: Val(t: over.expect("a number").t, s: from)))
-    self.rules!(rules, "this is not always true when the loop starts")
+    self.rules!(rules, "when the loop starts")
     self.loops = true
     self.stepped += 1
     var names = []
@@ -1857,18 +1868,38 @@ struct Prover:
     if self.now.live != "false":
       if counts:
         self.now.vars.push!(Var(name: name, v: Val(t: over.expect("a number").t, s: "(+ {i} 1)")))
-      self.rules!(rules, "this is not always true after a step of the loop")
+      self.rules!(rules, "after a step of the loop")
     self.now = after
     self.out_of!(k, n)
-  fn rules(self: inout Self, rules: [Ast], what: Str):
+  fn rules(self: inout Self, rules: [Ast], where: Str):
     let before = replace(&self.assuming, false)
+    let ruling = replace(&self.ruling, true)
     for r in rules:
       let c = self.condition!(parts(r))
-      self.must!(r, c, what)
+      let ns = parts(r)
+      let text = written(if ns.len() == 1 and ns[0].kind() == "parens" then parts(ns[0].groups()[0]) else ns)
+      self.must!(r, c, "{if text.len() > 80 or text.contains("?") then "this `invariant`" else "the invariant `{text}`"} is not always true {where}")
     self.assuming = before
+    self.ruling = ruling
 
 # ------------------------------------------------------------- helpers
 
+# A condition as text. What seldom stands in one becomes "?".
+fn written(ns: [Ast]) -> Str:
+  var out = ""
+  for i in 0..ns.len():
+    let kind = ns[i].kind()
+    let text = match kind:
+      "parens" -> "({ns[i].groups().map(g => written(parts(g))).join(", ")})"
+      "brackets" -> "[{ns[i].groups().map(g => written(parts(g))).join(", ")}]"
+      "group" -> written(parts(ns[i]))
+      "ident" | "number" | "operator" -> ns[i].text()
+      _ -> "?"
+    let last = if i > 0 then ns[i - 1] else ns[i]
+    let is_call = (kind == "parens" or kind == "brackets") and (last.kind() == "parens" or last.kind() == "brackets" or last.kind() == "ident" and not ["in", "and", "or", "not"].contains(last.text()))
+    let is_close = i == 0 or is_call or [".", "..", "..=", ",", ":", "?"].contains(text) or last.kind() == "operator" and [".", "..", "..="].contains(last.text())
+    out += if is_close then text else " " + text
+  out
 # Whether `all x in` or `any x in` is at `i`
 fn is_each(ns: [Ast], i: Int) -> Bool:
   (is_word(ns, i, "all") or is_word(ns, i, "any")) and i + 2 < ns.len() and ns[i + 1].kind() == "ident" and is_word(ns, i + 2, "in")
@@ -2123,7 +2154,10 @@ fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
     var out = []
     for x in ask.shown:
       out.push!("{x.name} = {read_back(x.v.t, 2, values, &k)}")
-    let hint = if ask.loops then ". A proof only knows about a loop what its `invariant` lines say" else ""
+    # Why the program can do something else with these values
+    var hint = if ask.loops then ". A proof only knows about a loop what its `invariant` lines say" else ""
+    if ask.every:
+      hint += ". A proof looks at all of them, but `all` and `any` stop at the first answer when they run"
     let example = if out.is_empty() then "" else ", for example with {out.join(", ")}"
     let what = "{ask.what}{who}{example}{hint}"
     if not p.test:
@@ -2135,7 +2169,7 @@ fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
       all += exact(x.v.t, 2, values, &k)
     if all.contains("?"):
       all = "?"
-    let sure = not ask.loops
+    let sure = not (ask.loops or ask.rule or ask.every)
     return quote:
       $(ask.node)
       $what

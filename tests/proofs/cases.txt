@@ -333,7 +333,7 @@ macros:
   proof:
     caps: [Proc.limit(exec: "z3")]
 --- check src/main.water
-src/main.water:6:14: error[E094]: this is not always true when the loop starts in a call from `p`, for example with ...
+src/main.water:6:14: error[E094]: the invariant `0 <= i and i <= n` is not always true when the loop starts in a call from `p`, for example with ...
 === an `invariant` that is wrong after a step
 import std.proof
 
@@ -355,7 +355,7 @@ macros:
   proof:
     caps: [Proc.limit(exec: "z3")]
 --- check src/main.water
-src/main.water:6:14: error[E094]: this is not always true after a step of the loop in a call from `p`, for example with ...
+src/main.water:6:14: error[E094]: the invariant `0 <= i and i <= n` is not always true after a step of the loop in a call from `p`, for example with ...
 === a claim about one kind of value
 import std.proof
 
@@ -749,7 +749,7 @@ macros:
   proof:
     caps: [Proc.limit(exec: "z3")]
 --- check src/main.water
-src/main.water:8:7: error[E094]: this is not always true when the loop starts in a call from `p`, for example with ...
+src/main.water:8:7: error[E094]: the invariant `i > 0` is not always true when the loop starts in a call from `p`, for example with ...
 === the line of a block that is wrong after a step
 import std.proof
 
@@ -773,7 +773,7 @@ macros:
   proof:
     caps: [Proc.limit(exec: "z3")]
 --- check src/main.water
-src/main.water:8:7: error[E094]: this is not always true after a step of the loop in a call from `p`, for example with ...
+src/main.water:8:7: error[E094]: the invariant `i <= n` is not always true after a step of the loop in a call from `p`, for example with ...
 === a line of a block that is no condition
 import std.proof
 
@@ -1110,7 +1110,109 @@ ok    texts  (200 inputs, not proven)
       not proven: src/main.water:9:15: a proof cannot use values of the type `Str` yet
 ok    a loop  (159 inputs, not proven)
       not proven: src/main.water:14:10: this is not always true, for example with n = 3. A proof only knows about a loop what its `invariant` lines say
+      With these values, the test passes.
 2 passed, 0 failed, 2 not proven
+=== values from the solver with which a test passes, although the prover is right
+import std.proof
+
+fn count(n: Int) -> Int:
+  var i = 0
+  while i < n:
+    invariant:
+      i <= n
+      i > 0
+    i += 1
+  i
+@proof(count)
+test "false before the loop" (n: Int):
+  assume(n == 3)
+  assert count(n) == 3
+
+@proof
+test "false after a step" (n: Int):
+  assume(n == 3)
+  var i = 0
+  while i < n:
+    invariant(not (i > min(1, n)))
+    i += 1
+
+@proof
+test "true but too weak" (n: Int):
+  assume(n == 3)
+  var i = 0
+  while i < n:
+    invariant(i <= n + 5)
+    i += 1
+  assert i == n
+
+@proof
+test "an assert in a loop" (n: Int):
+  assume(n == 3)
+  var i = 0
+  while i < n:
+    invariant(i <= n)
+    assert i >= 0
+    i += 1
+
+@proof
+test "an invariant that cannot run" (xs: [Int]):
+  assume(xs.is_empty())
+  for x in xs:
+    invariant(xs[0] == 1)
+
+@proof
+test "`all` stops early" (n: Int):
+  assume(n == 3)
+  let xs = [n]
+  let small = all i in 0..2: xs[i] < 0
+  assert not small
+
+@proof
+test "a real mistake in a loop with few steps" (n: Int):
+  for i in 0..3:
+    assert n != 70000
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- test src/main.water
+ok    false before the loop  (159 inputs, not proven)
+      not proven: src/main.water:8:7: the invariant `i > 0` is not always true when the loop starts in a call from this test, for example with n = 3
+      With these values, the test passes.
+ok    false after a step  (159 inputs, not proven)
+      not proven: src/main.water:21:14: the invariant `not (i > min(1, n))` is not always true after a step of the loop, for example with n = 3, i = 0. A proof only knows about a loop what its `invariant` lines say
+      With these values, the test passes.
+ok    true but too weak  (159 inputs, not proven)
+      not proven: src/main.water:31:10: this is not always true, for example with n = 3, i = 0. A proof only knows about a loop what its `invariant` lines say
+      With these values, the test passes.
+ok    an assert in a loop  (159 inputs, not proven)
+      not proven: src/main.water:39:12: this is not always true, for example with n = 3, i = 0. A proof only knows about a loop what its `invariant` lines say
+      With these values, the test passes.
+ok    an invariant that cannot run  (200 inputs, not proven)
+      not proven: src/main.water:46:17: the index can be outside of the list, for example with xs = []
+      With these values, the test passes.
+ok    `all` stops early  (159 inputs, not proven)
+      not proven: src/main.water:52:32: the index can be outside of the list, for example with n = 3, xs = [3]. A proof looks at all of them, but `all` and `any` stop at the first answer when they run
+      With these values, the test passes.
+FAIL  a real mistake in a loop with few steps  (with values from the proof:)
+      n = 70000
+      src/main.water:58:5: assertion failed: 70000 != 70000
+6 passed, 1 failed, 7 not proven
+=== a function that leaves out all inputs proves nothing
+import std.proof
+
+fn none(n: Int) -> Int:
+  assume(n > 5 and n < 3)
+  n
+@proof
+fn wrong(n: Int):
+  assert none(n) == 70
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:4:9: error[E094]: no input is left, because the assumptions up to here contradict each other
 === a test that has to have a proof
 import std.proof
 

@@ -33,6 +33,7 @@ fixes things.
   Without Z3, it runs with random ones as before and says that it is not proven. `--require-proofs` makes that a failure. See
   [docs/library.md](docs/library.md#a-test-that-is-also-a-proof).
 * A proof can use methods of structs with type parameters, such as `Pool<Int>`, and `Int(x)` of a `Bool`.
+* Errors about an `invariant` name it: "the invariant `low <= high` is not always true when the loop starts".
 * `assume` of `std.proof` works in tests: inputs that do not fit are left out, and others are tried. Before, it did nothing there. See
   [docs/tests.md](docs/tests.md#which-values).
 * A macro with a `Typed` parameter can take any number of arguments before it, as in `macro proof(..about, f: Typed)`, and `Ast.resolve` finds functions in structs.

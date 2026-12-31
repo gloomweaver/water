@@ -3759,6 +3759,8 @@ int64_t rt_gen_verbose(void) { return verbose_args; }
 // What `@proof` in front of a test found out: whether it is proven, whether it has to fail with the values, and whether it fails without a proof;
 // why it is not proven; and the choices that make the values with which it is false.
 enum { PROVEN = 1, SURE = 2, STRICT = 4 };
+// How a test ended with the values from its proof
+enum { BAD = 1, GOOD = 2 };
 typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; } Proof;
 typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; } Test;  // 0, 1 for a property test, 2 for a live one
 static int run_once(Test *t) {
@@ -4474,8 +4476,8 @@ static void test_one(Test *t, Result *r) {
   rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200];
   if (p && p->n && property) {
     choices = p->n; memcpy(best, p->values, p->n * sizeof *best); memcpy(choice, best, p->n * sizeof *best); nchoice = p->n; replay = 1;
-    failed = run_once(t) == FAILED; r->given = failed || p->state & SURE;
-    if (!failed && r->given) { failed = 1; wrong = "it passed, although the solver says that it fails with these values. That is a mistake in `std.proof`"; }
+    int how = run_once(t); failed = how == FAILED; r->given = failed ? BAD : how == FINE ? GOOD : 0;
+    if (r->given == GOOD && p->state & SURE) { failed = 1; wrong = "it passed, although the solver says that it fails with these values. That is a mistake in `std.proof`"; }
   }
   if (!failed) {
     failed = try_inputs(t, r);
@@ -4508,7 +4510,8 @@ static void show_why(Test *t, Result *r) {
   Proof *p = t->proof;
   if (r->failed) printf("      %s\n", r->why);
   if (p && r->failed && p->state & PROVEN) puts("      this is proven, so the mistake is in `std.proof`, or it is about memory or time, which a proof leaves out");
-  if (p && !(p->state & PROVEN) && !r->given) printf("      not proven: %s\n", p->why);
+  if (p && !(p->state & PROVEN) && r->given != BAD) printf("      not proven: %s\n", p->why);
+  if (!r->failed && r->given == GOOD) puts("      With these values, the test passes.");
 }
 static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Atomic int64_t *next, int kind, const char *rules) {
   int p[2];
