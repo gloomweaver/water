@@ -113,6 +113,7 @@ fixes things.
 * The compiler and the language server crashed on code that is nested very deeply, and on expressions with about 1,000 operators. Now the limit is 500 levels,
   and the error `R017` says so. [docs/syntax.md](docs/syntax.md) has what counts.
 * A missing C library or function was called a bug in the Water compiler. Now the error names it, and says that `-l` or `c_libs:` is missing.
+* The compiler and the language server crashed on an error without fields from a group in another module, such as `files.Fault.Late`.
 * `water fmt` wrote `x is[A]` for `x is [A]`.
 * A program in a folder below that of another program of `bins:` could not import the files beside it, unless it came first in the list.
 * A C header next to the Water file, with the same name as a library's, included itself with `#include <name.h>`. Now `<` and `>` look in the libraries first.
