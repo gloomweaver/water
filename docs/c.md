@@ -336,9 +336,7 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
 fn wait(ffi: cap Ffi.Unsafe):
   with scope = Scope.default()
   for _ in 0..200:
-    scope.spawn(fn():
-      c.usleep(100_000)
-    )
+    scope.spawn c.usleep(100_000)
 ```
 
 ```
@@ -458,7 +456,7 @@ fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
 
 test "five for each":
   with shapes = Shapes:
-    fn area(width: Int, height: Int) -> Int:
+    fn area(width, height):
       10
   assert cost(1, 1) == 50
 ```

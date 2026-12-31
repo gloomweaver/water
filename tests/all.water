@@ -84,7 +84,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         # The page shows what `water fmt` makes of this one.
         if f != "site/programs/ugly.water":
           let text = sys.fs.read(f)?
-          jobs.push!(Job(kind: if d == "std" then "fmt" else "fmt, forms stay", name: f, src: text, want: text))
+          jobs.push!(Job(kind: if d == "compiler" then "fmt, forms stay" else "fmt", name: f, src: text, want: text))
     # So is the code in the documentation.
     var docs = tests_in("docs", ".md")?
     docs.push!("README.md")
@@ -92,7 +92,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       let parts = sys.fs.read(f)?.split("\n```water\n")
       for n in 1..parts.len():
         let text = parts[n].split("\n```")[0] + "\n"
-        jobs.push!(Job(kind: "fmt, forms stay", name: f + ", example {n}", src: text, want: text))
+        jobs.push!(Job(kind: "fmt", name: f + ", example {n}", src: text, want: text))
     for i in 0..STYLES.len():
       let from = if STYLES[i].contains("max_line") then "long" else "all"
       jobs.push!(Job(kind: "styled", name: str(i), src: sys.fs.read("tests/styles/{from}.in")?, want: sys.fs.read("tests/styles/{i}.out")?))
@@ -237,19 +237,17 @@ fn run_all(jobs: [Job], set: Setup, sys: cap System) -> Int:
   let results = Chan.new<Str>(64)
   let workers = ((sys.env.get("WATER_JOBS") ?? "8").parse_int()).value_or(8)
   with scope = Scope.default()
-  scope.spawn(fn():
+  scope.spawn:
     for j in jobs:
       todo.send(j).expect("an open channel")
     todo.close()
-  )
   for w in 0..workers:
-    scope.spawn(fn():
+    scope.spawn:
       while true:
         let j = todo.recv() else:
           return
         let why = run(j, set, w)
         results.send(if why == "" then "" else "FAILED {j.kind} {j.name}\n{why}").expect("an open channel")
-    )
   var failed = 0
   for _ in jobs:
     let r = results.recv().expect("a result")
@@ -1773,7 +1771,7 @@ fn tokens(s: Str) -> [Str]:
 
 # ------------------------------------------------------------- the formatter
 
-# The last release builds the compiler and the site, and does not know the short forms. The documentation shows both, and so do the tests.
+# The last release builds the compiler, whose code can wait with newer forms. The tests for `water migrate` have both.
 const KEEP = ["WATER_FORMS=keep"]
 fn formatted(j: Job, set: Setup, vars: [Str], sys: cap System) -> Str | Fail:
   let o = water(set, vars, ["fmt", "-"], j.src)?

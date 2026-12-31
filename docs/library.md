@@ -702,9 +702,7 @@ impl sched.Scheduler for RoundRobin:
 fn main(io: cap Stdio):
   with scope = sched.scope(RoundRobin.new(), 1)
   for name in ["a", "b", "c"]:
-    scope.spawn(fn():
-      io.print(name)
-    )
+    scope.spawn io.print(name)
 ```
 
 * **`ready(task)`:** the task can go on. This is called when it starts, and each time when what it waited for is there.
@@ -737,11 +735,11 @@ fn buy(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
 fn two_buyers(stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
   with scope = Scope.default()
   for _ in 0..2:
-    scope.spawn(() => buy(stock, sold))
+    scope.spawn buy(stock, sold)
 
 fn run(seed: Int, stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
   with scope = sched.scope(sched.Random.new(seed), 1)
-  scope.spawn(() => two_buyers(stock, sold))
+  scope.spawn two_buyers(stock, sold)
 
 test "the last one is sold once" (seed: Int, sync: cap Sync):
   let stock = Mutex.new(1)

@@ -782,7 +782,7 @@ Auto-threading only fills in arguments. The callee's signature still shows every
 test "expires old sessions":
   var store = Store.with_sample_data()
   with clk = Clock:
-    fn now() -> Timestamp:
+    fn now():
       Timestamp.from_unix(1_700_000_000)
   with log = Log:
     fn info(msg: Str):
@@ -1126,9 +1126,8 @@ struct Db:
 
   fn open(path: Str, ffi: cap Ffi.Unsafe, scope: cap Scope) -> Db | DbError:
     let raw = connect(path)?
-    let cleanup = scope.on_exit(fn():
+    let cleanup = scope.on_exit:
       let _ = c.sqlite3_close(raw, ffi)
-    )
     Db(raw: raw, ffi: ffi, cleanup: cleanup)
 
   fn close(self: sink Self) -> () | DbError:
@@ -1200,9 +1199,8 @@ fn main(io: cap Stdio, sync: cap Sync):
 fn fill(issues: RwLock<[Issue]>, sync: cap Sync):
   with scope = Scope.default()
   for n in 0..10:
-    scope.spawn(fn():
+    scope.spawn:
       let _ = add(issues, "Issue {n}")
-    )
 ```
 
 | Operation | For | The function gets | At the same time |
@@ -1307,7 +1305,7 @@ Without `cancel()`, a scope that is left while one of its tasks waits on an open
 fn main(io: cap Stdio, net: cap Net) -> () | NetError:
   let db = open_db()
   with scope = Scope.default()
-  scope.on_exit(() => db.close())
+  scope.on_exit db.close()
   http.serve(net.listen("0.0.0.0", 8080)?, http.Limits(finish: 20.s), app, net)?
   io.print("all answers are out")
 ```

@@ -111,9 +111,9 @@ fn load(fs: cap Fs) -> Str | FsError:
 
 test "works without a disk":
   with fs = Fs:
-    fn read(path: Str) -> Str | FsError:
+    fn read(path):
       "dark mode"
-    fn write(path: Str, data: Str) -> () | FsError:
+    fn write(path, data):
       FsError.Denied(path: path, msg: "read-only")
   assert load(fs) == "dark mode"
 ```
@@ -160,8 +160,8 @@ fn longest(text: Str) -> Int:
 ```water
 fn both(io: cap Stdio):
   with scope = Scope.default()
-  scope.spawn(() => io.print("one"))
-  scope.spawn(() => io.print("two"))
+  scope.spawn io.print("one")
+  scope.spawn io.print("two")
 ```
 
 **Macros.** They are written in Water and work on code as a tree.

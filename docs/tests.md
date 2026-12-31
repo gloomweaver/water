@@ -447,7 +447,7 @@ fn remind(names: [Str], mail: cap Mail):
 test "one mail for each":
   var sent = []
   with mail = Mail:
-    fn send(to: Str, text: Str):
+    fn send(to, text):
       sent.push!(to)
   remind(["Ada", "Bo"])
   assert sent == ["Ada", "Bo"]

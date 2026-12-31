@@ -14,17 +14,15 @@ impl sched.Scheduler for InOrder:
 
 fn waits(name: Str, begun: Chan<Bool>, io: cap Stdio, clock: cap Clock):
   with scope = Scope.default()
-  scope.on_exit(fn():
+  scope.on_exit:
     # A cleanup can wait.
     clock.sleep(2.ms)
     io.print("  cleanup of {name}")
-  )
-  scope.spawn(fn():
+  scope.spawn:
     with inner = Scope.default()
-    inner.on_exit(() => io.print("  inside {name}"))
+    inner.on_exit io.print("  inside {name}")
     let _ = begun.send(true)
     clock.sleep(100.s)
-  )
   let _ = Chan.new<Int>(1).recv()
   io.print("  not this")
 
@@ -32,10 +30,9 @@ fn fastest(clock: cap Clock) -> Str | ClosedErr:
   let found = Chan.new<Str>(2)
   with scope = Scope.default()
   for ms in [100_000, 5, 200_000]:
-    scope.spawn(fn():
+    scope.spawn:
       clock.sleep(ms * 1.ms)
       let _ = found.send("{ms} ms")
-    )
   let first = found.recv()
   scope.cancel()
   first
@@ -44,23 +41,20 @@ fn block(io: cap Stdio, clock: cap Clock):
   let begun = Chan.new<Bool>(1)
   let go = Chan.new<Bool>(1)
   with scope = Scope.default()
-  scope.on_exit(fn():
+  scope.on_exit:
     io.print("  a cleanup may start tasks")
-    scope.spawn(() => io.print("  such as this"))
-  )
-  scope.spawn(fn():
+    scope.spawn io.print("  such as this")
+  scope.spawn:
     with inner = Scope.default()
-    inner.on_exit(fn():
+    inner.on_exit:
       let _ = go.recv()
       io.print("  cleanup of a task")
-    )
     let _ = begun.send(true)
     clock.sleep(100.s)
-  )
   let _ = begun.recv()
   scope.cancel()
   scope.cancel()
-  scope.spawn(() => io.print("  not started"))
+  scope.spawn io.print("  not started")
   io.print("  the block goes on")
   let _ = go.send(true)
 
@@ -68,29 +62,27 @@ fn block(io: cap Stdio, clock: cap Clock):
 fn others(io: cap Stdio, clock: cap Clock):
   let ch = Chan.new<Int>(1)
   with scope = Scope.default()
-  scope.spawn(fn():
+  scope.spawn:
     match ch.recv():
       n: Int -> io.print("  got {n}")
       ClosedErr -> io.print("  closed")
-  )
   canceled()
   let _ = ch.send(7)
   ch.close()
 
 fn canceled(clock: cap Clock):
   with scope = Scope.default()
-  scope.spawn(() => clock.sleep(100.s))
+  scope.spawn clock.sleep(100.s)
   scope.cancel()
 
 # A `catch` in a canceled task does not hold it.
 fn caught(io: cap Stdio, clock: cap Clock):
   with scope = Scope.default()
-  scope.on_exit(() => io.print("  all ended"))
-  scope.spawn(fn():
+  scope.on_exit io.print("  all ended")
+  scope.spawn:
     catch clock.sleep(100.s) else(crash):
       return io.print("  not this")
     io.print("  nor this")
-  )
   clock.sleep(5.ms)
   scope.cancel()
 
@@ -98,12 +90,11 @@ fn caught(io: cap Stdio, clock: cap Clock):
 fn crashes(io: cap Stdio, clock: cap Clock):
   let r = catch:
     with scope = Scope.default()
-    scope.on_exit(() => io.print("  its cleanup"))
-    scope.spawn(() => clock.sleep(100.s))
-    scope.spawn(fn():
+    scope.on_exit io.print("  its cleanup")
+    scope.spawn clock.sleep(100.s)
+    scope.spawn:
       clock.sleep(150.ms)
       panic("oh")
-    )
     clock.sleep(100.s)
     scope.cancel()
     1
@@ -114,26 +105,25 @@ fn crashes(io: cap Stdio, clock: cap Clock):
 fn on_threads(io: cap Stdio, clock: cap Clock):
   let begun = Chan.new<Bool>(1)
   with scope = Scope.threads()
-  scope.spawn(() => waits("a thread", begun))
+  scope.spawn waits("a thread", begun)
   let _ = begun.recv()
   scope.cancel()
 
 fn in_order(io: cap Stdio, clock: cap Clock):
   let begun = Chan.new<Bool>(1)
   with scope = sched.scope(InOrder(waiting: Chan.new<sched.Task>(100)), 2)
-  scope.spawn(() => waits("my own order", begun))
+  scope.spawn waits("my own order", begun)
   let _ = begun.recv()
   scope.cancel()
 
 # This one never has to wait, because its channel always has room or a value.
 fn busy(clock: cap Clock):
   with scope = Scope.default()
-  scope.spawn(fn():
+  scope.spawn:
     let ch = Chan.new<Int>(1)
     while true:
       let _ = ch.send(1)
       let _ = ch.recv()
-  )
   clock.sleep(2.ms)
   scope.cancel()
 
@@ -142,11 +132,10 @@ fn many(io: cap Stdio, clock: cap Clock):
   let text = "x".repeat(20_000)
   for i in 0..3000:
     with scope = Scope.default()
-    scope.spawn(fn():
+    scope.spawn:
       let mine = text + str(i)
       clock.sleep(100.s)
       io.print("  {mine.len()}")
-    )
     scope.cancel()
 
 fn main(io: cap Stdio, clock: cap Clock):
