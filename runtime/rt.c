@@ -732,8 +732,10 @@ static __attribute__((noinline, cold)) void grow(List *l, int64_t n, int64_t siz
   if (l->n) memcpy(p, l->p, l->n * size);
   list_free(l); list_set(l, p, cap);
 }
-// Small enough to become part of the loop that calls it.
-void rt_grow(List *l, int64_t size) { if (l->n >= l->cap >> 1) grow(l, l->n + 1, size); }
+typedef struct { char *p; int64_t cap; } Room;
+static __attribute__((noinline, cold)) Room more(char *p, int64_t n, int64_t cap, int64_t size) { List l = {p, n, cap}; grow(&l, n + 1, size); return (Room){l.p, l.cap}; }
+// Small enough to become part of the loop that calls it. `more` never sees where the list is, so a loop can keep all of it in registers.
+void rt_grow(List *l, int64_t size) { if (l->n >= l->cap >> 1) { Room r = more(l->p, l->n, l->cap, size); l->p = r.p; l->cap = r.cap; } }
 // The items of `v` behind those of `l`. If they move, only the memory of the list `v` is left.
 void rt_list_append(List *l, List *v, int64_t size, int64_t moves) {
   int64_t n = l->n + v->n;

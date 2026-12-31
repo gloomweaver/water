@@ -54,6 +54,7 @@ fixes things.
 * Lists whose items are all known when the program is compiled, such as a `const` table, are a part of the program. Before, each use made such a list again.
 * `build --release` is several times faster for large programs, and faster still after a small change: it compiles a program in parts, and only those that changed. See
   [docs/details.md](docs/details.md).
+* `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
 * A small function that calls itself, such as a recursive `fib`, is up to 2.5 times as fast in release builds, and its calls can go deeper.
 * `text.replace` is more than twice as fast, `upper` and `lower` even more on long texts, and a `Map` grows faster.
 * `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
