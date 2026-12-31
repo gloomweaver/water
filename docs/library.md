@@ -31,6 +31,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of 
 | `any(f)`, `all(f)` | whether `f` is true for one item, or for all |
 | `position(f)` | the first place where `f` is true, or `None` |
 | `sort()`, `sort_by(before)`, `reverse()` | a new list |
+| `repeat(n)` | a new list, `n` times the same items: `[0].repeat(100)` |
 | `join(sep)` | for texts: all in one |
 | `text()` | for bytes: the text |
 | `push!(x)`, `append!(ys)`, `pop!()`, `swap!(i, j)`, `clear!()` | change the list itself |

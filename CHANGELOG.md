@@ -15,6 +15,7 @@ fixes things.
 * `s[a..]` is the part of a text or a list from `a` to the end.
 * `xs.last()` is the last item of a list, or `None`.
 * `xs.append!(ys)` adds all items of another list. Numbers go in as one copy of memory, which is several times faster than a loop.
+* `[x].repeat(n)` is a list with `n` times the same item, and works with longer lists too.
 * `catch run(job) else(crash):`, or `catch:` with a block, keeps a crash inside, such as an index out of range. Tasks in it end, cleanups run, and its memory is given back.
   `catch` is a reserved word now. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
 * `SIGTERM` and Ctrl+C end a program cleanly: `http.serve` finishes its answers and returns, all tasks end the next time they wait, and the cleanups of `scope.on_exit` run.
