@@ -1296,7 +1296,7 @@ typedef struct Runner {
   _Atomic int calm;  // how many times it may fill `soon` before it wakes somebody again
   Queue q;  // the others that are ready
   Task *stacks; int stack_count;  // used last here, so they are still near
-  _Atomic(Poll *) poll; Queue *into;  // `into` is set while it looks at `poll`
+  _Atomic(Poll *) poll; Queue *into;  // `into` is set while it looks at `poll` or at the timers
   void *sp; Task *now; pthread_mutex_t *unlock; Task *dead, *again;  // what to do after the switch away from a task
   _Atomic int64_t turn; int64_t seen; int same; _Atomic int stuck, look;  // for the watcher. `look` asks to look at everything that is ready
   pthread_cond_t wake; struct Runner *asleep; int woken, number; uint32_t dice;
@@ -1827,6 +1827,8 @@ static void desc_time(struct Desc *d, int64_t now);
 static void timers_run(void) {
   if (no_timer == INT64_MAX) return;
   int64_t now = rt_clock_mono(); if (no_timer > now) return;
+  // Whoever is free first runs them. In the queue of one runner they would wait behind its long tasks.
+  Runner *w = runner(); Queue up = {.lock = PTHREAD_MUTEX_INITIALIZER}; if (w) w->into = &up;
   for (struct Heap *h = heaps; h < heaps + 16; h++) while (h->next <= now) {
     pthread_mutex_lock(&h->lock);
     Timer *t = h->count && h->all[0]->at <= now ? h->all[0] : 0;
@@ -1838,6 +1840,7 @@ static void timers_run(void) {
     if (t->wait->queued) { t->up = 1; line_take(t->line, t->wait); ready(t->wait->task); }
     pthread_mutex_unlock(m); t->state = T_OFF;
   }
+  if (w) { w->into = 0; if (up.count) { give(&up); wake_one(); } }
   no_timer = INT64_MAX; timer_from(timer_next());  // a timer that comes in between is seen by one of the two
 }
 // Like `line_wait` for a task, but not longer than until `end`. Returns 0 when the time is up, and 2 if a crash or a stop ended the wait.
