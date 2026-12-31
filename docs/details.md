@@ -253,7 +253,9 @@ waits, and whether the lock is broken (`runtime/rt.c`, "locks").
   on many cores hold each other up a little.
 * **Not free:** A task looks again a few times. Then it goes into a line and makes room for other tasks, as at a channel. Whoever leaves the lock wakes the first one, or all readers at the front of the line together.
 * **Overtaking:** A task that comes while the lock is free takes it before the one that was just woken. Waking takes much longer than most functions have the lock, so the lock would stand empty otherwise. The first one
-  in line can shut the lock for everybody else: after a millisecond, or at once if it wants to change the value and only readers are inside.
+  in line can shut the lock for everybody else after a millisecond.
+* **A change that waits for readers** lets more readers in for 3 milliseconds, and then shuts the lock. One long read would hold up all other readers otherwise, because the change has to wait for its end
+  anyway. So a change waits for these 3 milliseconds and for the reads that run then. That is a balance: with a longer time, readers wait less, and the slowest changes take longer.
 * **Memory:** The value lives outside of every arena and every `catch`. While a function may change it, everything is allocated outside, too, and the result is moved in afterwards. A function that only reads
   allocates where the code around it does.
 * **Crashes:** The runtime knows which lock a task has. When a crash ends the function, it gives the lock back before the stack is gone, and marks it as broken if the function could change the value.

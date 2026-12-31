@@ -921,7 +921,7 @@ fn fill(issues: RwLock<[Issue]>, sync: cap Sync):
 * **Two steps are two locks:** Between two calls, others may change the value. Look and change in the same `f`.
 * **A crash in `lock` or `write`** that a [`catch`](#crashes-and-catch) stops leaves the value half changed, perhaps. So it breaks the lock: each use after it crashes too, with the place of the first crash, until `sync.set` puts in a new value. What the old one held in memory is not given back then.
 * **A crash in `read`** breaks nothing, because `read` changes nothing. The lock is free again for the others.
-* **Order:** Who asks first does not always go first: a task that finds the lock free takes it, even if others are waiting. Nobody waits forever: when the first one in line has waited for a millisecond, or wants to change the value while others keep reading, nobody else gets in before it.
+* **Order:** Who asks first does not always go first: a task that finds the lock free takes it, even if others are waiting. Nobody waits forever: when the first one in line has waited for a millisecond, nobody else gets in before it. Only `write` lets more readers in for 3 milliseconds while it waits for readers, so that one long `read` does not hold up all others.
 * **Cancellation:** A task that waits for a lock ends there after `scope.cancel()` or a signal. `f` itself always runs to its end, so this never breaks a lock.
 * **Element types:** as in a channel, so no capabilities.
 * **Numbers:** For a counter, `AtomicInt` is enough: `AtomicInt.new(0)` with `load`, `store`, `add` and others. It needs no `Sync`.

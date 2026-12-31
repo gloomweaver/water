@@ -45,7 +45,7 @@ fixes things.
 * `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
 * `Mutex<T>` and `RwLock<T>` hold values that tasks share and change. The new `cap Sync` opens them for the time of a function: `sync.lock(m, f)`, `sync.read(m, f)`,
   `sync.write(m, f)` and `sync.set(m, value)`. A second lock inside of `f`, printing and sleeping do not compile. A crash in `lock` or `write` breaks the lock until `set`, and one in
-  `read` does not. See [docs/syntax.md](docs/syntax.md#shared-values-cap-sync).
+  `read` does not. One long `read` does not hold up the others when a change waits. See [docs/syntax.md](docs/syntax.md#shared-values-cap-sync).
 * `sched.Random.new(seed)` runs tasks in a random order that the same seed gives again, for tests that look for mistakes between tasks. See
   [docs/library.md](docs/library.md#finding-the-order-that-goes-wrong).
 * `scope.on_exit(cleanup)` runs a function when the block of the scope ends, also after `return` and `?`: after all tasks, and the last one that was

@@ -3055,7 +3055,7 @@ static NOINLINE _Noreturn void raise_crash(void) {
 
 typedef struct Chan {
   _Atomic int64_t handles; pthread_mutex_t lock; Line not_full, not_empty;
-  _Atomic int64_t word;  // for AtomicInt and locks
+  _Atomic int64_t word, waits;  // for AtomicInt and locks
   int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
   char *broken;  // where a crash left the value of a lock half changed
 } Chan;
@@ -3133,9 +3133,10 @@ void rt_chan_close(Chan **a) {
 // `word` has these bits, and above them how many readers are inside.
 //
 // Whoever finds the lock free takes it, also if others wait in the line, because waking a task takes much longer than most tasks have the lock. So that nobody
-// waits forever, a task at the head of the line can shut the lock: then nobody else gets in before it. A task that changes the value does so as soon as only
-// readers are in its way, and every other one after `LONG_WAIT`.
-enum { L_HELD = 1, L_LINE = 2, L_SHUT = 4, L_BROKEN = 8, L_READER = 16, LONG_WAIT = 1000000, LOCK_SPINS = 40 };
+// waits forever, a task at the head of the line can shut the lock after `LONG_WAIT`: then nobody else gets in before it. A task that wants to change the
+// value while only readers are in its way does so after `READERS_GO_ON`. A single long read would hold up all readers otherwise, since the change has to wait
+// for its end anyway. `waits` is the time since when such a task is at the head, or 0. Readers that leave look at it.
+enum { L_HELD = 1, L_LINE = 2, L_SHUT = 4, L_BROKEN = 8, L_READER = 16, LONG_WAIT = 1000000, READERS_GO_ON = 3000000, LOCK_SPINS = 40 };
 static _Noreturn void held_fail(const char *what) {
   char b[160]; Str *at = here()->held_->at; rt_fail(cstr(at), b, snprintf(b, sizeof b, "%s, and the function that opens this lock must not: take what you need out of the lock first", what)); __builtin_unreachable();
 }
@@ -3165,16 +3166,20 @@ static NOINLINE int lock_wait(Chan *c, int changes) {
     // From here on, whoever leaves the lock looks at the line.
     c->word |= L_LINE; if (lock_try(c, changes, shut)) break;
     int64_t now = rt_clock_mono(); if (!since) since = now;
-    if (!shut && (waited || !c->not_empty.first) && ((changes && !(c->word & L_HELD)) || now - since > LONG_WAIT) && !(atomic_fetch_or(&c->word, L_SHUT) & L_SHUT)) { shut = 1; continue; }
+    int first = waited || !c->not_empty.first, readers = changes && !(c->word & L_HELD);
+    if (!shut && first && now - since > (readers ? READERS_GO_ON : LONG_WAIT) && !(atomic_fetch_or(&c->word, L_SHUT) & L_SHUT)) { shut = 1; continue; }
+    if (first) c->waits = changes && !shut ? since : 0;
     if ((ended = line_wait_as(shut ? &c->not_full : &c->not_empty, &c->lock, changes, waited))) { if (shut) c->word &= ~(int64_t)L_SHUT; lock_wake(c); break; }
     waited = 1;
   }
-  if (!c->not_empty.first && !c->not_full.first) c->word &= ~(int64_t)L_LINE;
+  if (!c->not_empty.first && !c->not_full.first) { c->word &= ~(int64_t)L_LINE; c->waits = 0; }
   pthread_mutex_unlock(&c->lock); return ended;
 }
+// Others still read. Wakes the one who has waited for long enough, so that it shuts the lock.
+static NOINLINE void lock_look(Chan *c) { int64_t t = c->waits; if (t && rt_clock_mono() - t > READERS_GO_ON) lock_wake_next(c); }
 static inline void lock_leave(Chan *c, int changes) {
   int64_t w = changes ? atomic_fetch_and(&c->word, ~(int64_t)L_HELD) : atomic_fetch_sub(&c->word, L_READER);
-  if (__builtin_expect(w & L_LINE, 0) && (changes || w / L_READER == 1)) lock_wake_next(c);
+  if (__builtin_expect(w & L_LINE, 0)) { if (changes || w / L_READER == 1) lock_wake_next(c); else lock_look(c); }
 }
 // With a scheduler written in Water, each lock is a place where another task can go first.
 static NOINLINE void give_way(Task *t) { leave_task(t); runner()->again = t; switch_out(t, 0); switched_in(t); }

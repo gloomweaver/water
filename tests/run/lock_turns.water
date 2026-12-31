@@ -1,0 +1,68 @@
+# An `RwLock` with a long read, a change that waits for it, and others who want to read: they may go on for a while, and the change comes in the end
+
+# Reads until `over` is set.
+fn long_read(x: RwLock<Int>, inside: AtomicInt, over: AtomicInt, sync: cap Sync):
+  let _ = sync.read(x, fn(n: Int) -> Int:
+    inside.store(1)
+    while over.load() == 0:
+      ()
+    n
+  )
+
+fn change(x: RwLock<Int>, sync: cap Sync):
+  sync.write(x, fn(n: inout Int):
+    n += 1
+  )
+
+# For how many microseconds others got in after a change began to wait, while the long read still ran
+fn went_on(x: RwLock<Int>, sync: cap Sync, clock: cap Clock) -> Int:
+  let inside = AtomicInt.new(0)
+  let over = AtomicInt.new(0)
+  let began = AtomicInt.new(0)
+  let last = AtomicInt.new(0)
+  with scope = Scope.threads()
+  scope.spawn(() => long_read(x, inside, over))
+  while inside.load() == 0:
+    clock.sleep(10)
+  scope.spawn(fn():
+    began.store(clock.monotonic())
+    change(x)
+  )
+  scope.spawn(fn():
+    while over.load() == 0:
+      let _ = sync.read(x, n => n)
+      if over.load() == 0:
+        last.store(clock.monotonic())
+  )
+  clock.sleep(8.ms)
+  over.store(1)
+  let from = began.load()
+  if from == 0 then 0 else (last.load() - from) / 1000
+
+# Reads that overlap all the time, so that the lock is never empty by itself. Without a limit no change would ever get in.
+fn crowd(x: RwLock<Int>, changes: Int, sync: cap Sync):
+  let over = AtomicInt.new(0)
+  with scope = Scope.threads()
+  for _ in 0..6:
+    scope.spawn(fn():
+      while over.load() == 0:
+        let _ = sync.read(x, fn(n: Int) -> Int:
+          var sum = n
+          for i in 0..200_000:
+            sum = sum *% 31 +% i
+          sum
+        )
+    )
+  for _ in 0..changes:
+    change(x)
+  over.store(1)
+
+fn main(io: cap Stdio, sync: cap Sync, clock: cap Clock):
+  let x = RwLock.new(0)
+  var kind = 0
+  for _ in 0..20:
+    if went_on(x) > 1_000:
+      kind += 1
+  io.print(if kind >= 10 then "others went on reading" else "others had to wait: {kind} of 20")
+  crowd(x, 20)
+  io.print("{sync.read(x, n => n)} changes")
