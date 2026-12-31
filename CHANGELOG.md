@@ -52,6 +52,7 @@ fixes things.
 * `fmt:` in `project.water` says how `water fmt` and editors format a project: `indent`, `blank_lines`, and `align` for the arrows of a `match` and for comments behind code.
   `handlers` and `calls` choose between the short and the full form of code that has two: `fn handle(req):` or with its types, and `scope.spawn load(url)` or
   `scope.spawn(() => load(url))`. Both are `"short"` without a setting, so `water fmt` changes such code once. See [docs/details.md](docs/details.md#how-water-fmt-formats).
+* `water fmt` rejected a file with `F001` if a raw text had a hole with only a number and a comma, as in `re"a{2, }"`.
 
 **Faster:**
 
