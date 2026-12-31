@@ -631,16 +631,16 @@ fn both(page: Str) -> Str | gzip.GzipError:
 
 | Option | Values |
 | --- | --- |
-| `Writer(level:)` | `FAST`, `NORMAL` or `SMALL`. `NORMAL` if it is left out |
-| `Writer(format:)`, `Reader(format:)` | `GZIP`, `ZLIB`, which HTTP calls `deflate`, or `DEFLATE` for the packed data alone. `GZIP` if it is left out |
+| `Writer(level:)` | `Level.Fast`, `Level.Normal` or `Level.Small`. `Normal` if it is left out |
+| `Writer(format:)`, `Reader(format:)` | `Format.Gzip`, `Format.Zlib`, which HTTP calls `deflate`, or `Format.Deflate` for the packed data alone. `Gzip` if it is left out |
 | `Reader(max:)` | the longest result in bytes, 64 MB if it is left out |
 
 ```water
 import std.gzip
 
 fn options(page: Str) -> Str | gzip.GzipError:
-  let small = gzip.Writer(level: gzip.SMALL, format: gzip.ZLIB).pack(page)
-  gzip.Reader(max: 1.gb, format: gzip.ZLIB).unpack(small)
+  let small = gzip.Writer(level: gzip.Level.Small, format: gzip.Format.Zlib).pack(page)
+  gzip.Reader(max: 1.gb, format: gzip.Format.Zlib).unpack(small)
 ```
 
 1 KB from outside can become 1 MB, so `max` counts everywhere, and more is `GzipError.TooLarge`. Data that was changed or cut off is `GzipError.Damaged`.

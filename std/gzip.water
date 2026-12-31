@@ -12,7 +12,7 @@
 #   z.write!(part, to)?
 #   z.finish!(to)?
 #
-# Their fields are the options. `gzip.Writer(level: gzip.SMALL).pack(page)` and `gzip.Reader(max: 1.gb).unpack(data)` take
+# Their fields are the options. `gzip.Writer(level: gzip.Level.Small).pack(page)` and `gzip.Reader(max: 1.gb).unpack(data)` take
 # them for a whole text.
 #
 # Whoever unpacks data from outside should know that 1 KB can become 1 MB. So `max` limits the result, and more is an error.
@@ -27,16 +27,18 @@ error GzipError:
   TooLarge
 
 # How hard `Writer` looks for a shorter result
-const FAST = 1
-const NORMAL = 2
-const SMALL = 3
+enum Level:
+  Fast
+  Normal
+  Small
 
 # What is around the packed data
-const GZIP = 1
-# Also what HTTP calls `deflate`
-const ZLIB = 2
-# Nothing, as inside of a zip file
-const DEFLATE = 3
+enum Format:
+  Gzip
+  # Also what HTTP calls `deflate`
+  Zlib
+  # Nothing, as inside of a zip file
+  Deflate
 
 fn pack(text: Str) -> Str:
   Writer().pack(text)
@@ -46,8 +48,8 @@ fn unpack(data: Str) -> Str | GzipError:
 
 # Packs what it is given. Call `finish` at the end: the result is damaged otherwise.
 struct Writer:
-  level: Int = NORMAL
-  format: Int = GZIP
+  level: Level = Level.Normal
+  format: Format = Format.Gzip
   private buf: Str = ""
   # Where what is not packed yet starts in `buf`. The part before it is there for repetitions.
   private at: Int = 0
@@ -96,7 +98,7 @@ struct Writer:
 # Unpacks what it reads. `max` limits the whole result. `size` is how much it asks for at once.
 struct Reader:
   max: Int = 67108864
-  format: Int = GZIP
+  format: Format = Format.Gzip
   size: Int = 65536
   private buf: Str = ""
   private at: Int = 0
@@ -192,14 +194,14 @@ fn low(n: Int) -> U64:
 
 # Checksums: CRC-32 for gzip and Adler-32 for zlib
 struct Check:
-  format: Int
+  format: Format
   sum: U32
   # What a byte does to the CRC when 0 to 7 bytes follow it, and then when 24 to 31 follow it
   table: [Array<U32, 4096>] = []
 
-  fn new(format: Int) -> Check:
+  fn new(format: Format) -> Check:
     var check = Check(format: format, sum: start(format))
-    if format == GZIP:
+    if format == Format.Gzip:
       check.table = zeros_4096()
       fill(&check.table[0])
     check
@@ -207,7 +209,7 @@ struct Check:
     self.sum = start(self.format)
   # The sum after `s`
   fn after<T>(self, s: T) -> U32:
-    if self.format == GZIP then self.crc(s) else if self.format == ZLIB then self.adler(s) else 0
+    if self.format == Format.Gzip then self.crc(s) else if self.format == Format.Zlib then self.adler(s) else 0
   fn crc<T>(self, s: T) -> U32:
     crc_after(self.table[0], self.sum, s)
   fn adler<T>(self, s: T) -> U32:
@@ -291,11 +293,8 @@ fn leap(table: Array<U32, 4096>, x: U64) -> U32:
   let c = table[2816 + Int(x >> 32 & 255)] ^ table[2560 + Int(x >> 40 & 255)]
   a ^ b ^ c ^ table[2304 + Int(x >> 48 & 255)] ^ table[2048 + Int(x >> 56)]
 
-fn start(format: Int) -> U32:
-  if format == ZLIB then 1 else 0
-fn check_format(format: Int):
-  if format < GZIP or format > DEFLATE:
-    panic("`format` is gzip.GZIP, gzip.ZLIB or gzip.DEFLATE")
+fn start(format: Format) -> U32:
+  if format == Format.Zlib then 1 else 0
 
 # The order in which a block has the lengths of the codes for lengths
 const ORDER: Array<Int, 19> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
@@ -346,7 +345,7 @@ fn damaged(msg: Str) -> GzipError.Damaged:
   GzipError.Damaged(msg: "damaged data: " + msg)
 
 struct Unpacker:
-  format: Int
+  format: Format
   state: Int
   # The flags in the header of gzip
   flags: Int = 0
@@ -371,10 +370,9 @@ struct Unpacker:
   far: Array<U32, 402>
   lens: Array<U8, 320>
 
-  fn new(format: Int) -> Unpacker:
-    check_format(format)
+  fn new(format: Format) -> Unpacker:
     let out = zeros_u8(ROOM)
-    Unpacker(format: format, state: if format == DEFLATE then BLOCK else HEAD, check: Check.new(format), out: out, long: Array<U32, 2342>.new(0), far: Array<U32, 402>.new(0), lens: Array<U8, 320>.new(0))
+    Unpacker(format: format, state: if format == Format.Deflate then BLOCK else HEAD, check: Check.new(format), out: out, long: Array<U32, 2342>.new(0), far: Array<U32, 402>.new(0), lens: Array<U8, 320>.new(0))
   fn ready(self) -> Int:
     self.at - self.given
   fn take(self: inout Self, most: Int) -> Str:
@@ -478,7 +476,7 @@ struct Unpacker:
     let rest = data.len() - at
     match self.state:
       HEAD:
-        if self.format == ZLIB:
+        if self.format == Format.Zlib:
           return STARVED if rest < 2
           let a = Int(data[at])
           let b = Int(data[at + 1])
@@ -531,10 +529,10 @@ struct Unpacker:
   fn tail(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
     self.bits = 0
     self.n = 0
-    if self.format == DEFLATE:
+    if self.format == Format.Deflate:
       self.state = OVER
       return DONE
-    if self.format == ZLIB:
+    if self.format == Format.Zlib:
       return STARVED if data.len() - at < 4
       let p = data[at..at + 4]
       at += 4
@@ -913,8 +911,8 @@ struct Effort:
   enough: Int
 
 struct Packer:
-  format: Int
-  level: Int
+  format: Format
+  level: Level
   started: Bool = false
   check: Check
   size: Int = 0
@@ -941,23 +939,20 @@ struct Packer:
 
   # `most` is how many bytes there are in all, or `CHUNK` if there can be more. For a short text, getting and clearing large tables would
   # take longer than packing it.
-  fn new(level: Int, format: Int, most: Int) -> Packer:
-    check_format(format)
-    if level < FAST or level > SMALL:
-      panic("`level` is gzip.FAST, gzip.NORMAL or gzip.SMALL")
+  fn new(level: Level, format: Format, most: Int) -> Packer:
     Packer(format: format, level: level, check: Check.new(format), head: zeros_32768(), before: if most > SHORT then zeros_32768() else [], short: if most > SHORT then [] else zeros_short(), tokens: zeros_u32(min(TOKENS, most)), longs: Array<U32, 288>.new(0), fars: Array<U32, 32>.new(0), long: Array<U32, 288>.new(0), far: Array<U32, 32>.new(0), out: zeros_u8(min(ROOM, most + 1024)))
 
   # Packs what follows `from`, and adds the result to `out`. Repetitions can refer to the part before it.
   fn put(self: inout Self, data: Str, from: Int, how: Int, out: inout Str):
     if not self.started:
       self.started = true
-      if self.format == GZIP:
+      if self.format == Format.Gzip:
         # No name, no time, and an unknown system
-        for b in [31, 139, 8, 0, 0, 0, 0, 0, if self.level == SMALL then 2 else if self.level == FAST then 4 else 0, 255]:
+        for b in [31, 139, 8, 0, 0, 0, 0, 0, if self.level == Level.Small then 2 else if self.level == Level.Fast then 4 else 0, 255]:
           self.write!(U64(b), 8)
-      else if self.format == ZLIB:
+      else if self.format == Format.Zlib:
         self.write!(0x78, 8)
-        self.write!(if self.level == SMALL then 0xda else if self.level == FAST then 0x01 else 0x9c, 8)
+        self.write!(if self.level == Level.Small then 0xda else if self.level == Level.Fast then 0x01 else 0x9c, 8)
     self.check.sum = self.check.after(data[from..])
     self.size += data.len() - from
     var i = from
@@ -967,7 +962,7 @@ struct Packer:
     var short = replace(&self.short, [])
     while i < data.len():
       let start = i
-      i = if self.level == FAST then self.find_fast!(data, i, &head[0]) else if before.is_empty() then self.find!(data, i, &head[0], &short[0]) else self.find!(data, i, &head[0], &before[0])
+      i = if self.level == Level.Fast then self.find_fast!(data, i, &head[0]) else if before.is_empty() then self.find!(data, i, &head[0], &short[0]) else self.find!(data, i, &head[0], &before[0])
       self.block!(data[start..i], how == LAST and i == data.len(), &out)
     self.head = head
     self.before = before
@@ -976,10 +971,10 @@ struct Packer:
       if from == data.len():
         self.block!("", true, &out)
       self.align!()
-      if self.format == GZIP:
+      if self.format == Format.Gzip:
         self.write!(U64(self.check.sum), 32)
         self.write!(U64(self.size & 0xffffffff), 32)
-      else if self.format == ZLIB:
+      else if self.format == Format.Zlib:
         for k in 0..4:
           self.write!(U64(self.check.sum >> U32(24 - 8 * k) & 255), 8)
     else if how == FLUSH:
@@ -1055,7 +1050,7 @@ struct Packer:
   # The same with a look at several places, and at the next byte before a repetition is taken
   fn find<T>(self: inout Self, data: Str, from: Int, head: inout Array<U16, 32768>, before: inout T) -> Int:
     let s = data[0..]
-    let effort = if self.level == SMALL then Effort(tries: 1024, lazy: 258, enough: 258) else Effort(tries: 32, lazy: 24, enough: 128)
+    let effort = if self.level == Level.Small then Effort(tries: 1024, lazy: 258, enough: 258) else Effort(tries: 32, lazy: 24, enough: 128)
     let base = self.base
     var i = from
     var k = 0

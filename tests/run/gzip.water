@@ -49,7 +49,7 @@ fn data(size: Int, r: inout random.Rng) -> Str:
   out.text()
 
 # With parts of any size, and some of them sent at once
-fn in_parts(s: Str, level: Int, format: Int, r: inout random.Rng) -> Str | IoError:
+fn in_parts(s: Str, level: gzip.Level, format: gzip.Format, r: inout random.Rng) -> Str | IoError:
   var out = ""
   with to = sio.Sink:
     fn write(data: Str) -> () | IoError:
@@ -66,7 +66,7 @@ fn in_parts(s: Str, level: Int, format: Int, r: inout random.Rng) -> Str | IoErr
   out
 
 # `step` bytes at a time, and `most` bytes of the result
-fn from_parts(s: Str, format: Int, step: Int, most: Int) -> Str | IoError | gzip.GzipError:
+fn from_parts(s: Str, format: gzip.Format, step: Int, most: Int) -> Str | IoError | gzip.GzipError:
   var at = 0
   with from = sio.Source:
     fn read(max: Int) -> Str | IoError:
@@ -120,8 +120,8 @@ fn lines(packed: Str, io: cap Stdio) -> () | IoError:
 fn deep(levels: Int, s: Str, r: inout random.Rng) -> Bool | IoError | gzip.GzipError:
   if levels == 0:
     let small = gzip.pack(s)
-    let parts = in_parts(s, gzip.SMALL, gzip.ZLIB, &r)?
-    return gzip.unpack(small)? == s and from_parts(parts, gzip.ZLIB, 1000, 5000) == s
+    let parts = in_parts(s, gzip.Level.Small, gzip.Format.Zlib, &r)?
+    return gzip.unpack(small)? == s and from_parts(parts, gzip.Format.Zlib, 1000, 5000) == s
   # Used after the call too, so that it stays on the stack
   var room = Array<U8, 8192>.new(U8(levels))
   let good = deep(levels - 1, s, &r)?
@@ -147,18 +147,18 @@ fn after_failure(s: Str) -> Str | IoError | gzip.GzipError:
 
 fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   # From others
-  io.print(str(gzip.unpack(bytes(FULL)) == lake(), from_parts(bytes(FULL), gzip.GZIP, 1, 7) == lake()))
+  io.print(str(gzip.unpack(bytes(FULL)) == lake(), from_parts(bytes(FULL), gzip.Format.Gzip, 1, 7) == lake()))
   io.print(show(gzip.unpack(bytes(THREE))))
-  io.print(show(gzip.Reader(format: gzip.ZLIB).unpack(bytes(STORED))))
-  io.print(show(gzip.Reader(format: gzip.DEFLATE).unpack(bytes(FIXED))))
+  io.print(show(gzip.Reader(format: gzip.Format.Zlib).unpack(bytes(STORED))))
+  io.print(show(gzip.Reader(format: gzip.Format.Deflate).unpack(bytes(FIXED))))
   lines(bytes(FULL))?
   lines(bytes(FULL)[0..150])?
 
   # What is wrong
   for s in ["", "hello", bytes(FULL)[0..20], bytes(THREE) + "x"]:
     io.print(show(gzip.unpack(s)))
-  io.print(show(gzip.Reader(format: gzip.ZLIB).unpack(bytes(DICTIONARY))))
-  io.print(show(gzip.Reader(format: gzip.DEFLATE).unpack(bytes(FIXED) + "x")))
+  io.print(show(gzip.Reader(format: gzip.Format.Zlib).unpack(bytes(DICTIONARY))))
+  io.print(show(gzip.Reader(format: gzip.Format.Deflate).unpack(bytes(FIXED) + "x")))
   # A changed bit is an error, unless it means nothing, as those for the time in the header. The text is never a wrong one.
   let good = gzip.pack(lake())
   var wrong = 0
@@ -182,7 +182,7 @@ fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
     var b: [U8] = [U8(r.below!(8))]
     for _ in 0..r.below!(60):
       b.push!(U8(r.below!(256)))
-    fine += Int(gzip.Reader(format: gzip.DEFLATE).unpack(b.text()).has_value())
+    fine += Int(gzip.Reader(format: gzip.Format.Deflate).unpack(b.text()).has_value())
   io.print(str(fine < 200))
 
   # Limits
@@ -193,11 +193,13 @@ fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   io.print(str(stubborn(zeros, 30000) <= 30000, stubborn(good[0..good.len() - 8] + "12345678", 1000000) <= lake().len()))
 
   # There and back
+  let levels = [gzip.Level.Fast, gzip.Level.Normal, gzip.Level.Small]
+  let formats = [gzip.Format.Gzip, gzip.Format.Zlib, gzip.Format.Deflate]
   var bad = 0
   for i in 0..60:
     let s = data(if i < 4 then i else 1 << r.below!(if i % 20 == 19 then 19 else 15), &r)
-    let level = 1 + i % 3
-    let format = 1 + r.below!(3)
+    let level = levels[i % 3]
+    let format = formats[r.below!(3)]
     let whole = gzip.Writer(level: level, format: format).pack(s)
     let parts = in_parts(s, level, format, &r)?
     bad += Int(gzip.Reader(format: format).unpack(whole) != s)
@@ -206,7 +208,7 @@ fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
     bad += Int(from_parts(parts, format, step, 1 + r.below!(5000)) != s)
   io.print(str(bad))
   let text = lake().repeat(20)
-  let sizes = [1, 2, 3].map(n => gzip.Writer(level: n).pack(text).len())
+  let sizes = levels.map(l => gzip.Writer(level: l).pack(text).len())
   io.print(str(sizes[0] < text.len() / 8, sizes[2] <= sizes[0]))
   # What does not get shorter stays as it is.
   var noise: [U8] = []
@@ -217,9 +219,9 @@ fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   bad = 0
   for size in [1, 2, 100, 4095, 4096, 4097, 5000, 16384, 16385]:
     for s in [noise[0..size].text(), "a".repeat(size), data(size, &r)[0..size]]:
-      for level in 1..=3:
+      for level in levels:
         bad += Int(gzip.unpack(gzip.Writer(level: level).pack(s)) != s)
-        bad += Int(gzip.Reader(format: gzip.ZLIB).unpack(in_parts(s, level, gzip.ZLIB, &r)?) != s)
+        bad += Int(gzip.Reader(format: gzip.Format.Zlib).unpack(in_parts(s, level, gzip.Format.Zlib, &r)?) != s)
   io.print(str(bad))
   let long = noise.text()
   io.print(str(after_failure(long) == long))
