@@ -1232,9 +1232,18 @@ struct Parser:
 
   # After `catch`. An `else` in the group after a block belongs to it, and moves the cursor there.
   fn caught(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Catch | Error:
+    var limit = []
+    if eat(gs, &at, "."):
+      let how = "a `catch` with a limit is written `catch.limit(max_bytes: 16.mb) f()`, or with a block"
+      return wrong(gs, at, "G005", how) if not is_at(gs, at, 0, "limit") or not kind_at(gs, at, 1, reader.PARENS)
+      at.p += 1
+      let given = self.args!(gs[at.i].kids[at.p].kids)?
+      return wrong(gs, at, "G005", how) if given.len() != 1 or given[0].label != "max_bytes"
+      limit.push!(given[0].value)
+      at.p += 1
     if at.head or not is_kind(gs, at, reader.BLOCK) or gs[at.i].kids[at.p].mark != 0:
       let e = self.prefix!(gs, &at)?
-      return ast.Catch(body: [Stmt(pos: e.pos, kind: e)], block: false, other: [])
+      return ast.Catch(body: [Stmt(pos: e.pos, kind: e)], limit: limit, block: false, other: [])
     let body = self.body!(gs, &at)?
     var other = []
     if at.joins and not more(at) and at.i + 1 < gs.len():
@@ -1244,7 +1253,7 @@ struct Parser:
         other = [self.other!(gs, &q, pos)?]
         done(gs, q)?
         at = q
-    ast.Catch(body: body, block: true, other: other)
+    ast.Catch(body: body, limit: limit, block: true, other: other)
 
   # Calls, indexes, members and `?` after `a`
   fn postfix(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:

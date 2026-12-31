@@ -410,6 +410,8 @@ request is an `App` around an `App`, as `web.Logged` is.
 
 * `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256, finish: 8.s)` limits the size of a body, each wait for a client, how many connections are open at once, and the time for the last answers. There is no limit for
   the time that a handler takes.
+* `http.Limits(memory: 16.mb)` limits what the handler may have in memory for one request. Over it, the client gets the status 500, as after any other crash in a handler, and all other requests go on. The
+  request itself does not count. Without `memory` there is no limit. See [`catch.limit`](syntax.md#crashes-and-catch) for what counts.
 * **Memory:** a connection that waits for its next request takes about 2 KiB. It has no stack and no buffer, and the text of the last request is gone. A task takes over, with a stack
   ([syntax.md](syntax.md#29-structured-concurrency-cap-scope-and-chant)), as soon as something arrives, so memory depends on how many requests are answered at the same time. With a scheduler of
   your own, or in `Scope.threads()`, a waiting connection keeps its stack. While the handler runs, the request is in memory once: its texts are parts of what was read, without copies. What a

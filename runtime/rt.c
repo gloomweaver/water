@@ -67,7 +67,7 @@ typedef struct { char *p; int64_t n, cap; } List;
 typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
 // A file that is part of the memory until its arena ends
 typedef struct Mapping { struct Mapping *next, *all; char *p; size_t n; char *name; } Mapping;
-typedef struct Arena { Chunk *head; pthread_mutex_t lock; Mapping *maps; struct Arena *outer; int64_t blocks, bytes; } Arena;
+typedef struct Arena { Chunk *head; pthread_mutex_t lock; Mapping *maps; struct Arena *outer; int64_t blocks, bytes, held; struct Catch *in; } Arena;
 
 // ---- what each thread has of its own
 
@@ -75,7 +75,7 @@ typedef struct Arena { Chunk *head; pthread_mutex_t lock; Mapping *maps; struct 
 typedef struct Here {
   Arena *current_; jmp_buf *catcher_; struct Callback *callbacks_; struct Frame *frames_; int last_errno_; const char *last_msg_;
   // For `catch`: the innermost one, where a crash goes, the heap of this task, the open scopes and arenas, and what the functions below need
-  struct Catch *catch_; struct Base *base_; struct Nest *nest_; struct Exits *scopes_; Arena *arenas_; struct Move *move_; int abroad_, ended_;
+  struct Catch *catch_; struct Base *base_; struct Nest *nest_; struct Exits *scopes_; Arena *arenas_; struct Move *move_; int abroad_, ended_, loose_;
   struct Hold *held_;  // the lock that this task has, see `rt_lock_enter`
   int quiet_, last_;  // in a cleanup, which may wait even while all else ends; and in `main`, which ends after the others
   struct Runner *runner_; struct Home *home_; struct Page *pages_; int page_count_; Chunk *spare_; char *sb_, *io_; size_t sn_, sc_; int chan_state_, table_, from_port_; char from_host_[128]; struct stat stat__;
@@ -167,6 +167,7 @@ typedef struct Catch {
   struct Catch *outer, *kids, *next; int group; int shield;  // a cleanup that runs after a crash has one with a shield: what happens around it does not reach it
   pthread_mutex_t lock, table_lock; _Atomic int crashed, shared;  // `shared` once there are tasks inside
   struct Held *waits; struct Nest *nests, *idle; Entry *all, few[32]; int64_t used, room; char *msg, *at; int64_t len;
+  int64_t max; _Atomic int64_t spent; int counts; const char *where;  // the limit of `catch.limit`, or -1, and what is in use if this one or one around it has a limit
 } Catch;
 enum { PAGE_BITS = 14, PAGE_ = 1 << PAGE_BITS, KINDS_ = 66, KEEP = 32, KEEP_ALL = 1024, KEEP_LONG = 64 };  // pages that a thread, the program, and the program after a while keep ready
 #ifdef WORKER
@@ -365,14 +366,35 @@ static inline void heap_free(void *p) { free(p); }
 static inline void *heap_grow(void *p, size_t n) { return realloc(p, n); }
 #endif
 
+// Memory for `catch.limit`: whole pages, larger blocks and the parts of arenas. So small blocks cost nothing extra.
+static NOINLINE void spend(Catch *c, int64_t n) { for (; c && c->counts; c = c->outer) c->spent += n; }
+void rt_fail(const char *pos, const char *msg, int64_t n);
+static NOINLINE _Noreturn void over_limit(Catch *c) {
+  int64_t n = c->max; const char *unit = "bytes"; if (n && !(n & 0xfffff)) { n >>= 20; unit = "MB"; } else if (n && !(n & 1023)) { n >>= 10; unit = "KB"; }
+  char b[96]; int k = snprintf(b, sizeof b, "out of memory: this `catch` may use %lld %s", (long long)n, unit);
+  rt_fail(c->where, b, k); __builtin_unreachable();
+}
+// The catch that `n` more bytes are too much for
+static Catch *full(Catch *c, int64_t n) {
+  for (; c && c->counts; c = c->outer) if (c->max >= 0 && (n > c->max || c->spent > c->max - n)) return c;
+  return 0;
+}
+// Crashes if `n` more bytes are too much. Where a crash would leave something half done, `loose_` or a move puts that off until the next time.
+static void room_for(Here *h, Catch *in, int64_t n) {
+  if (!in || !in->counts || h->loose_ || h->move_ || h->abroad_) return;
+  Catch *c = full(in, n); if (c) over_limit(c);
+}
+// The same for a function that has a file open, which it closes first
+static Catch *no_room(int64_t n) { Here *h = here(); return full(h->current_ ? h->current_->in : h->catch_, n); }
 static NOINLINE Nest *nest_new(Here *h) {
-  Catch *c = h->catch_; int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock);
+  Catch *c = h->catch_; int all = c->shared; if (c->counts && !c->idle) room_for(h, c, PAGE_);
+  if (all) pthread_mutex_lock(&c->table_lock);
   Nest *k = c->idle;
   if (k) c->idle = k->idle;
   else {
     Page *p = page_new();
     if (p) {
-      k = (Nest *)(p + 1); SHOW(k, sizeof *k); memset(k, 0, sizeof *k); p->of = k; p->next = 0; k->first = k->last = p;
+      spend(c, PAGE_); k = (Nest *)(p + 1); SHOW(k, sizeof *k); memset(k, 0, sizeof *k); p->of = k; p->next = 0; k->first = k->last = p;
       k->at = (char *)(((uintptr_t)(k + 1) + 15) & ~(uintptr_t)15); k->end = (char *)p + PAGE_; k->next = c->nests; c->nests = k;
     }
   }
@@ -397,8 +419,9 @@ static NOINLINE void *small_slow(Nest *k, size_t kind) {
     void *n = *(void **)f; size_t q = ((int64_t *)f)[-1]; *(void **)f = k->freed[q]; k->freed[q] = f; HIDE((char *)f + 8, q * 16 - 16); f = n;
   }
   void *f = reuse(k, kind); if (f || (f = cut(k, kind))) return f;
+  Here *h = here(); room_for(h, h->catch_, PAGE_);
   Page *p = page_new(); if (!p) return 0;
-  p->of = k; p->next = 0; k->last->next = p; k->last = p; k->at = (char *)(p + 1); k->end = (char *)p + PAGE_; return cut(k, kind);
+  spend(h->catch_, PAGE_); p->of = k; p->next = 0; k->last->next = p; k->last = p; k->at = (char *)(p + 1); k->end = (char *)p + PAGE_; return cut(k, kind);
 }
 static inline void *small_new(Here *h, size_t n) {
   Nest *k = h->nest_; if (!k && !(k = nest_new(h))) return 0;
@@ -442,13 +465,14 @@ static int table_take(Catch *c, uintptr_t what) {
   }
   all[i].what = 0; c->used--; return 1;
 }
-static void known(Catch *c, uintptr_t what) { int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock); table_put(c, what, 1); if (all) pthread_mutex_unlock(&c->table_lock); }
+static void known(Catch *c, uintptr_t what) { if (c->counts && !(what & 1)) spend(c, size_of((void *)what)); int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock); table_put(c, what, 1); if (all) pthread_mutex_unlock(&c->table_lock); }
 static void forgotten(Catch *c, uintptr_t what) {
-  for (int hit = 0; c && !hit; c = c->outer) { int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock); hit = table_take(c, what); if (all) pthread_mutex_unlock(&c->table_lock); }
+  for (int hit = 0; c && !hit; c = c->outer) { int all = c->shared; if (all) pthread_mutex_lock(&c->table_lock); hit = table_take(c, what); if (all) pthread_mutex_unlock(&c->table_lock); if (hit && c->counts && !(what & 1)) spend(c, -(int64_t)size_of((void *)what)); }
 }
 
 static NOINLINE void *caught_new(Here *h, size_t n) {
   void *p = (int64_t)n <= SMALL && !h->abroad_ ? small_new(h, n) : 0;
+  if (!p) room_for(h, h->catch_, n);
   if (!p && (p = heap_new(n))) known(h->catch_, (uintptr_t)p);
   return p;
 }
@@ -456,6 +480,7 @@ static NOINLINE void caught_free(Here *h, void *p) { if (in_page(p)) { small_fre
 static NOINLINE void *caught_grow(Here *h, void *p, size_t n) {
   if (!p) return caught_new(h, n);
   if (in_page(p)) { size_t k = size_of(p); void *q = caught_new(h, n); if (q) { memcpy(q, p, k < n ? k : n); small_free(h, p); } return q; }
+  if (h->catch_->counts) { int64_t more = n - size_of(p); if (more > 0) room_for(h, h->catch_, more); }
   forgotten(h->catch_, (uintptr_t)p); p = heap_grow(p, n); if (p) known(h->catch_, (uintptr_t)p);
   return p;
 }
@@ -499,10 +524,11 @@ void *rt_alloc(int64_t n) {
     size_t size = c ? c->size * 2 : 4096;
     if (size > 1 << 24) size = 1 << 24;
     if (size < (size_t)n) size = n;
+    if (a->in && a->in->counts) { pthread_mutex_unlock(&a->lock); room_for(h, a->in, size); pthread_mutex_lock(&a->lock); }
     Chunk *k = h->spare_;
     if (k && k->size >= size) { h->spare_ = 0; size = k->size; }
     else if (!(k = malloc(sizeof(Chunk) + 16 + size))) die_oom();
-    k->next = c; k->used = 0; k->size = size;
+    k->next = c; k->used = 0; k->size = size; a->held += size; if (a->in) spend(a->in, size);
     a->head = c = k;
   }
   char *p = (char *)(((uintptr_t)(c + 1) + 15) & ~(uintptr_t)15) + c->used;
@@ -513,13 +539,14 @@ void *rt_alloc(int64_t n) {
 Arena *rt_arena_new(void) {
   Arena *a = calloc(1, sizeof *a);
   if (!a) die_oom();
-  pthread_mutex_init(&a->lock, 0); a->outer = here()->arenas_; here()->arenas_ = a;
+  pthread_mutex_init(&a->lock, 0); a->outer = here()->arenas_; here()->arenas_ = a; a->in = here()->catch_;
   return a;
 }
 static void unmap(Mapping *m);
 void rt_arena_free(Arena *a) {
   Arena **at = &here()->arenas_; while (*at && *at != a) at = &(*at)->outer;
   if (*at) *at = a->outer;
+  if (a->in) spend(a->in, -a->held);
   if (a->maps) unmap(a->maps);
   for (Chunk *c = a->head; c;) {
     Chunk *n = c->next;
@@ -639,6 +666,9 @@ void rt_str_join(Str *o, Str **all, int64_t k) {
   *o = r;
 }
 void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
+// These are for functions that have something open or locked: the limit of a `catch` is looked at later, when the next memory is taken.
+static Str new_str_loose(int64_t n) { Here *h = here(); h->loose_++; Str r = new_str(n); h->loose_--; return r; }
+void rt_str_out(Str *o, Str *a) { Here *h = here(); h->loose_++; rt_str_copy(o, a); h->loose_--; }
 void rt_str_drop(Str *s) {
   if (!s->own) return;
   if (moving()) { char *q = moved(s->own); s->p = q + (s->p - s->own); s->own = q; return; }
@@ -974,7 +1004,7 @@ int64_t rt_io_read_line(Str *o) {
     memcpy(b + n, p, k); n += k;
   }
   pthread_mutex_unlock(&in_lock);
-  if (any) { Str s = {b, n, 0}; rt_str_copy(o, &s); }
+  if (any) { Str s = {b, n, 0}; rt_str_out(o, &s); }
   free(b); may_end(); return any;
 }
 void rt_io_read(Str *o, int64_t max) {
@@ -983,7 +1013,7 @@ void rt_io_read(Str *o, int64_t max) {
   pthread_mutex_lock(&in_lock);
   if (in_fill()) {
     Str s = {in_buf + in_at, in_end - in_at < max ? in_end - in_at : max, 0};
-    rt_str_copy(o, &s); in_at += s.n;
+    rt_str_out(o, &s); in_at += s.n;
   }
   pthread_mutex_unlock(&in_lock); may_end();
 }
@@ -1110,7 +1140,8 @@ void rt_fs_read(Str *o, Str *path) {
   int fd = at_open(path, O_RDONLY); if (fd < 0) return;
   size_t n = 0, cap = 0; char *b = 0; struct stat st;
   if (!fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0) {  // the usual case, with nothing to copy
-    Str r = new_str(st.st_size);
+    Catch *c = no_room(st.st_size); if (c) { close(fd); over_limit(c); }
+    Str r = new_str_loose(st.st_size);
 #ifdef MADV_HUGEPAGE
     // Large pages: otherwise the system interrupts the copy at every 4 KB of new memory.
     if (r.n >= 8 << 20) { uintptr_t a = ((uintptr_t)r.p + 4095) & ~4095UL; madvise((void *)a, ((uintptr_t)r.p + r.n - a) & ~4095UL, MADV_HUGEPAGE); }
@@ -1124,12 +1155,15 @@ void rt_fs_read(Str *o, Str *path) {
     return;
   }
   for (;;) {
-    if (cap - n < 65536) { cap = cap * 2 + 65536; b = realloc(b, cap); if (!b) die_oom(); }
+    if (cap - n < 65536) {
+      cap = cap * 2 + 65536; Catch *c = no_room(cap); if (c) { close(fd); free(b); over_limit(c); }
+      b = realloc(b, cap); if (!b) die_oom();
+    }
     ssize_t k = read(fd, b + n, cap - n);
     if (k > 0) n += k; else if (!k) break; else if (errno != EINTR) { last_errno = errno; break; }
   }
   close(fd);
-  if (!last_errno) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
+  if (!last_errno) { Str r = {b, n, 0}; rt_str_out(o, &r); }
   free(b);
 }
 // All files that are mapped at the moment, for the signal handler. `all` links them.
@@ -1229,7 +1263,7 @@ void rt_env_program(Str *o) {
 #else
   p = realpath("/proc/self/exe", 0);
 #endif
-  Str s = {p ? p : "", p ? strlen(p) : 0, 0}; rt_str_copy(o, &s); free(p);
+  Str s = {p ? p : "", p ? strlen(p) : 0, 0}; rt_str_out(o, &s); free(p);
 }
 void rt_env_platform(Str *o) {
 #ifdef __APPLE__
@@ -2447,7 +2481,7 @@ void rt_net_read(Str *o, int64_t id, int64_t max) {
     int e = errno; free(own); own = 0; errno = e;
     if (!sock_again(&s, 0, &end)) break;
   }
-  if (n >= 0) { Str r = {b, n, 0}; rt_str_copy(o, &r); }
+  if (n >= 0) { Str r = {b, n, 0}; rt_str_out(o, &r); }
   free(own); sock_put(id);
 }
 static int again_ready(Task *t) {
@@ -2482,10 +2516,10 @@ int64_t rt_net_port(int64_t id, int64_t kind) {
 void rt_net_peer(Str *o, int64_t id) {
   *o = (Str){"", 0, 0};
   Sock s = sock_get(id, CONN); if (s.fd < 0) return;
-  if (s.tls && s.how->peer) { const char *c = s.how->peer(s.tls); Str r = {(char *)c, strlen(c), 0}; rt_str_copy(o, &r); sock_put(id); return; }
+  if (s.tls && s.how->peer) { const char *c = s.how->peer(s.tls); Str r = {(char *)c, strlen(c), 0}; rt_str_out(o, &r); sock_put(id); return; }
   struct sockaddr_storage a; socklen_t n = sizeof a; char h[128], p[8], b[150];
   if (!getpeername(s.fd, (struct sockaddr *)&a, &n) && !getnameinfo((struct sockaddr *)&a, n, h, sizeof h, p, sizeof p, NI_NUMERICHOST | NI_NUMERICSERV)) {
-    Str r = {b, snprintf(b, sizeof b, strchr(h, ':') ? "[%s]:%s" : "%s:%s", h, p), 0}; rt_str_copy(o, &r);
+    Str r = {b, snprintf(b, sizeof b, strchr(h, ':') ? "[%s]:%s" : "%s:%s", h, p), 0}; rt_str_out(o, &r);
   }
   sock_put(id);
 }
@@ -2538,7 +2572,7 @@ void rt_udp_recv(Str *o, int64_t id, int64_t ns) {
     if (n < 0) { if (errno == EINTR) continue; last_errno = errno; break; }
     if (getnameinfo((struct sockaddr *)&a, m, from_host, sizeof from_host, port, sizeof port, NI_NUMERICHOST | NI_NUMERICSERV)) continue;
     from_port = atoi(port);
-    Str r = {b, n, 0}; rt_str_copy(o, &r); break;
+    Str r = {b, n, 0}; rt_str_out(o, &r); break;
   }
   sock_put(id);
 }
@@ -2563,11 +2597,11 @@ void rt_file_read(Str *o, int64_t id, int64_t max) {
   Sock s = sock_get(id, FILE_);
   if (s.fd < 0) { fail_with(EBADF, "the file is closed"); return; }
   if (max > 1 << 20) max = 1 << 20;
-  Str r = new_str(max);
+  Str r = new_str_loose(max);
   ssize_t n;
   do n = read(s.fd, r.p, max); while (n < 0 && errno == EINTR);
   if (n < 0) last_errno = errno;
-  if (n < max / 2) { if (n > 0) { Str part = {r.p, n, 0}; rt_str_copy(o, &part); } rt_str_drop(&r); }  // a short one keeps no memory it does not need
+  if (n < max / 2) { if (n > 0) { Str part = {r.p, n, 0}; rt_str_out(o, &part); } rt_str_drop(&r); }  // a short one keeps no memory it does not need
   else { r.n = n; *o = r; }
   sock_put(id);
 }
@@ -2581,7 +2615,7 @@ int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {
   if (max > 1 << 20) max = 1 << 20;
   int64_t left = s->n - keep;
   if (s->own && size_of(s->own) >= (size_t)(left + max)) { memmove(s->own, s->p + keep, left); s->p = s->own; }
-  else { Str r = new_str(left + max); memcpy(r.p, s->p + keep, left); rt_str_drop(s); *s = r; }
+  else { Str r = new_str_loose(left + max); memcpy(r.p, s->p + keep, left); rt_str_drop(s); *s = r; }
   s->n = left;
   ssize_t n;
   do n = read(f.fd, s->p + left, max); while (n < 0 && errno == EINTR);
@@ -2651,7 +2685,7 @@ static void dir_read(Str *o, Str *path, int kinds) {
   for (struct dirent *e; errno = 0, e = readdir(d);) dir_entry(&b, fd, e->d_name, e->d_type, kinds);
   last_errno = errno; closedir(d);
 #endif
-  if (!last_errno) { Str r = {b.p ? b.p : "", b.n, 0}; rt_str_copy(o, &r); }
+  if (!last_errno) { Str r = {b.p ? b.p : "", b.n, 0}; rt_str_out(o, &r); }
   free(b.p);
 }
 void rt_dir_list(Str *o, Str *path) { dir_read(o, path, 0); }
@@ -2679,7 +2713,7 @@ void rt_path_real(Str *o, Str *path) {
   char name[40]; snprintf(name, sizeof name, "/proc/self/fd/%d", fd);
   ssize_t n = readlink(name, to, sizeof to - 1);
 #endif
-  if (n < 0) last_errno = errno; else { Str r = {to, n, 0}; rt_str_copy(o, &r); }
+  if (n < 0) last_errno = errno; else { Str r = {to, n, 0}; rt_str_out(o, &r); }
   close(fd);
 }
 int64_t rt_stream(int64_t n) { if (fstat((int)n, &stat_)) memset(&stat_, 0, sizeof stat_); return isatty((int)n); }
@@ -2782,8 +2816,8 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
       if (ps[1].revents && !buf_read(&bo, o)) { close(o); o = -1; }
       if (ps[2].revents && !buf_read(&be, e)) { close(e); e = -1; }
     }
-    Str r = {bo.p ? bo.p : "", bo.n, 0}; rt_str_copy(out, &r);
-    r = (Str){be.p ? be.p : "", be.n, 0}; rt_str_copy(err, &r);
+    Str r = {bo.p ? bo.p : "", bo.n, 0}; rt_str_out(out, &r);
+    r = (Str){be.p ? be.p : "", be.n, 0}; rt_str_out(err, &r);
     free(bo.p); free(be.p);
   }
   int st;
@@ -2845,7 +2879,7 @@ int64_t rt_child_receive(int64_t id, int64_t max, int64_t ns, Str *out) {
   if (max > 1 << 20) max = 1 << 20;
   char *b = malloc(max + 1); if (!b) die_oom();
   ssize_t n; while ((n = read(c.out, b, max)) < 0 && errno == EINTR) {}
-  if (n < 0) last_errno = errno; else { Str r = {b, n, 0}; rt_str_drop(out); rt_str_copy(out, &r); }
+  if (n < 0) last_errno = errno; else { Str r = {b, n, 0}; rt_str_drop(out); rt_str_out(out, &r); }
   free(b); return n >= 0;
 }
 int64_t rt_child_stop(int64_t id) {
@@ -3051,16 +3085,25 @@ typedef struct Exits { Scope *tasks; Exit *last; int64_t ids; struct Exits *oute
 static _Atomic int64_t cleanups;  // how many are registered
 static int cancels;  // whether the program ends the tasks of a scope anywhere
 void rt_scope_open(Exits *s) { may_wait("a scope waits for its tasks"); Here *h = here(); s->outer = h->scopes_; s->in = h->catch_; s->group = 0; h->scopes_ = s; }
-static void catch_begin(Catch *c, Catch *outer, int shield) {
+static void catch_begin(Catch *c, Catch *outer, int shield, int64_t max, const char *where) {
   if (!atomic_load_explicit(&caught_once, memory_order_relaxed)) caught_once = 1;
   c->outer = outer; c->kids = c->next = 0; c->group = 0; c->shield = shield; c->crashed = c->shared = 0; c->waits = 0; c->nests = c->idle = 0; c->all = 0; c->used = c->room = 0; c->msg = c->at = 0;
+  c->max = max == INT64_MAX ? -1 : max < 0 ? 0 : max; c->where = where; c->spent = 0; c->counts = !shield && (c->max >= 0 || (outer && outer->counts));
   pthread_mutex_init(&c->lock, 0); pthread_mutex_init(&c->table_lock, 0);
   if (outer && !shield) { pthread_mutex_lock(&tree_lock); c->next = outer->kids; outer->kids = c; pthread_mutex_unlock(&tree_lock); }
 }
 static void chan_leave(struct Chan *c); static void hold_end(Hold *k, int crashed);
 // Gives back all memory in it, and the handles of channels.
 static void catch_end(Catch *c) {
-  if (c->outer && !c->shield) { pthread_mutex_lock(&tree_lock); Catch **at = &c->outer->kids; while (*at != c) at = &(*at)->next; *at = c->next; pthread_mutex_unlock(&tree_lock); }
+#ifdef __SANITIZE_ADDRESS__
+  if (c->counts) {  // for the tests: what `catch.limit` has counted is what is there
+    int64_t n = 0;
+    for (Nest *k = c->nests; k; k = k->next) for (Page *p = k->first; p; p = p->next) n += PAGE_;
+    for (int64_t i = 0; i < c->room; i++) if (c->all[i].what && !(c->all[i].what & 1)) n += size_of((void *)c->all[i].what);
+    if (n != c->spent) { fprintf(stderr, "a catch has %lld bytes, and counted %lld\n", (long long)n, (long long)c->spent); abort(); }
+  }
+#endif
+  if (c->outer && !c->shield) { if (c->counts) spend(c->outer, -c->spent); pthread_mutex_lock(&tree_lock); Catch **at = &c->outer->kids; while (*at != c) at = &(*at)->next; *at = c->next; pthread_mutex_unlock(&tree_lock); }
   Here *h = here(); h->catch_ = 0; h->base_ = 0; h->nest_ = 0;
   for (int64_t i = 0; i < c->room; i++) {
     uintptr_t what = c->all[i].what; if (!what) continue;
@@ -3073,7 +3116,7 @@ static void catch_end(Catch *c) {
 void rt_scope_group(Exits *s) {
   if (!cancels || !s->tasks) return;
   Catch *g = malloc(sizeof *g); if (!g) die_oom();
-  catch_begin(g, s->in, 0); g->group = g->shared = 1; s->group = s->tasks->in = g;
+  catch_begin(g, s->in, 0, INT64_MAX, 0); g->group = g->shared = 1; s->group = s->tasks->in = g;
 }
 static void group_end(Exits *s) {
   Catch *g = s->group; if (!g) return;
@@ -3086,7 +3129,7 @@ static void stops_start(void);
 static pthread_mutex_t exit_lock = PTHREAD_MUTEX_INITIALIZER;
 int64_t rt_on_exit(Exits *s, void (*run)(Fn *), Fn *f) {
   Exit *e = malloc(sizeof *e); if (!e) die_oom();
-  Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); rt_fn_copy(&e->f, f); side_back(here_); rt_arena_set(old);
+  Arena *old = rt_arena_set(0); Side here_ = side_to(s->in); here()->loose_++; rt_fn_copy(&e->f, f); here()->loose_--; side_back(here_); rt_arena_set(old);
   e->run = run; if (stoppable) stops_start();
   cleanups++; pthread_mutex_lock(&exit_lock);
   int64_t id = e->id = ++s->ids; e->next = s->last; s->last = e;
@@ -3104,7 +3147,7 @@ int64_t rt_exit_cancel(Exits *s, int64_t id) {
 }
 typedef struct { Str msg, at; } Crash;
 // What a catch runs: the code, with the places for its result and for the value of a `return`, and how to free these
-typedef struct { int64_t (*run)(void *, void *, void *); void *env, *out, *back; void (*drop_out)(void *), (*drop_back)(void *); Crash *why; } Caught;
+typedef struct { int64_t (*run)(void *, void *, void *); void *env, *out, *back; void (*drop_out)(void *), (*drop_back)(void *); Crash *why; int64_t max; const char *where; } Caught;
 static int64_t run_caught(Caught *x, int shield);
 static int64_t run_exit(void *e, void *a, void *b) { (void)a; (void)b; ((Exit *)e)->run(&((Exit *)e)->f); return 0; }
 // After a crash, each cleanup gets a catch of its own, and what its function captured goes with the heap that ends.
@@ -3121,7 +3164,7 @@ static void scope_end(Exits *s, int crashed) {
     if (!e) break;
     Exit x = *e; free(e); Arena *old = rt_arena_set(0);
     here()->quiet_++;
-    if (crashed) run_caught(&(Caught){.run = run_exit, .env = &x}, 1); else run_fn(x.run, &x.f);
+    if (crashed) run_caught(&(Caught){.run = run_exit, .env = &x, .max = INT64_MAX}, 1); else run_fn(x.run, &x.f);
     here()->quiet_--; cleanups--; rt_arena_set(old);
   }
   here()->scopes_ = s->outer; group_end(s);
@@ -3130,7 +3173,7 @@ static void scope_end(Exits *s, int crashed) {
 void rt_scope_end(Exits *s) { scope_end(s, 0); }
 // This runs on top of the frames that crashed. They are still in place, and the scopes in them with all that their cleanups use.
 static NOINLINE _Noreturn void raise_crash(void) {
-  Here *h = here(); Base *b = h->base_; h->current_ = 0; h->move_ = 0; h->ended_ = 0;
+  Here *h = here(); Base *b = h->base_; h->current_ = 0; h->move_ = 0; h->ended_ = 0; h->loose_ = 0;
   if (h->held_ && h->held_ != b->held) hold_end(h->held_, 1);
   while (h->frames_ != b->dirs) rt_fs_leave();
   while (here()->scopes_ != b->scopes) scope_end(here()->scopes_, 1);
@@ -3370,7 +3413,7 @@ void rt_lock_set(Chan **a, void *v) {
 
 static NOINLINE int64_t run_caught(Caught *x, int shield) {
   Catch c; Base b; Here *h = here(); Catch *outer = h->catch_; Base *base = h->base_; Nest *nest = h->nest_;
-  catch_begin(&c, outer, shield);
+  catch_begin(&c, outer, shield, x->max, x->where);
   b.calls = h->callbacks_; b.scopes = h->scopes_; b.arenas = h->arenas_; b.arena = h->current_; b.dirs = h->frames_; b.held = h->held_; b.quiet = h->quiet_;
   int64_t how; Move m = {0, outer, nest};
   if (!_setjmp(b.at)) {
@@ -3386,7 +3429,7 @@ static NOINLINE int64_t run_caught(Caught *x, int shield) {
   int over = how == 1 && !shield && leavable(h) && (is_over(outer) || !c.crashed);
   if (how == 1 && x->why && !over) {
     if (!c.at) { c.msg = kept_text("the tasks around this have ended", 32); c.len = 32; c.at = kept_text("", 0); }
-    Str p = {c.msg, c.len, 0}, q = {c.at, strlen(c.at), 0}; rt_str_copy(&x->why->msg, &p); rt_str_copy(&x->why->at, &q);
+    Str p = {c.msg, c.len, 0}, q = {c.at, strlen(c.at), 0}; rt_str_out(&x->why->msg, &p); rt_str_out(&x->why->at, &q);
   }
   free(c.msg); free(c.at);
   if (over) raise_crash();

@@ -1,0 +1,155 @@
+# `catch.limit`: what counts, what does not, and that nothing stays counted that is gone. The memory tests also compare the count with what is
+# there at the end of each `catch`.
+struct Item:
+  name: Str
+  tags: [Str]
+
+fn item(i: Int) -> Item:
+  Item(name: "item {i}", tags: ["x".repeat(3000), "y{i}"])
+
+# Small values without end
+fn grows() -> Int:
+  var all: [[Str]] = []
+  while true:
+    all.push!(["some text {all.len()}", "more"])
+  0
+
+fn small(n: Int) -> Int:
+  var all = []
+  for i in 0..n:
+    all.push!("text {i}")
+  all.len()
+
+# Takes much more than the limit, but never at once
+fn churns() -> Int:
+  var n = 0
+  for i in 0..30_000:
+    let xs = ["text {i}", "x".repeat(2000)]
+    n += xs[1].len()
+  n
+
+fn in_an_arena() -> Int:
+  with a = Arena.new()
+  var n = 0
+  while true:
+    n += "abc".repeat(100, in: a).len()
+  n
+
+fn in_many_arenas() -> Int:
+  var n = 0
+  for _ in 0..200:
+    with a = Arena.new()
+    n += "abc".repeat(10_000, in: a).len()
+  n
+
+fn from_tasks() -> Int:
+  with scope = Scope.default()
+  for _ in 0..4:
+    scope.spawn(fn():
+      let _ = grows()
+    )
+  0
+
+fn show(name: Str, f: fn() -> Int, io: cap Stdio):
+  let n = catch.limit(max_bytes: 1.mb) f() else(crash):
+    io.print("{name}: {crash.msg}")
+    return ()
+  io.print("{name}: {n}")
+
+# The crash belongs to the innermost `catch`, and what is outside of it goes on.
+fn nested() -> Str:
+  let outer = catch.limit(max_bytes: 2.mb):
+    let keep = small(100)
+    let r = catch grows() else(crash):
+      return "{keep} inner: {crash.msg}, then {small(1000)}"
+    "{r}"
+  else(crash):
+    "outer: {crash.msg}"
+  outer
+
+# Values go in and out through results, channels, an `Arc` and a cancelled scope, many times. What has left does not count.
+fn moves(io: cap Stdio):
+  let ch = Chan.new<Item>(4)
+  let gone = Chan.new<Arc<Item>>(4)
+  let total = catch.limit(max_bytes: 1.mb):
+    var n = 0
+    for i in 0..3000:
+      let x = catch item(i) else(crash):
+        panic(crash.msg)
+      let _ = ch.send(x)
+      let back = catch ch.recv()
+      if back is Item:
+        n += back.tags[0].len()
+      let shared = Arc.new(item(i))
+      let _ = gone.send(shared)
+      let there = gone.recv()
+      if there is Arc<Item>:
+        n += there.value.tags.len()
+      if i % 100 == 0:
+        with scope = Scope.default()
+        let never = Chan.new<Int>(1)
+        scope.spawn(fn():
+          let kept = item(1)
+          let _ = never.recv()
+          let _ = kept
+        )
+        scope.cancel()
+    n
+  io.print("moves: {total}")
+  # What a channel keeps belongs to no `catch`.
+  let many = Chan.new<Str>(100)
+  let sent = catch.limit(max_bytes: 1.mb):
+    for _ in 0..100:
+      let _ = many.send("x".repeat(100_000))
+    "sent"
+  io.print("{sent}")
+  # Taking all of them is too much.
+  let taken = catch.limit(max_bytes: 1.mb):
+    var all = []
+    for _ in 0..100:
+      all.push!(many.recv())
+    all.len()
+  io.print("{taken is Crash}")
+
+# After the crash a cleanup has memory, although the limit is reached.
+fn cleaned() -> Int:
+  let said = Chan.new<Int>(1)
+  let r = catch.limit(max_bytes: 1.mb):
+    with scope = Scope.default()
+    scope.on_exit(fn():
+      let _ = said.send(small(1000))
+    )
+    grows()
+  assert r is Crash
+  said.recv() ?? 0
+
+# A large file, and one without an end. They are closed again, or there would be no numbers left for more.
+fn files(io: cap Stdio, fs: cap Fs, rand: cap Rand) -> () | FsError:
+  let at = "/tmp/water-limit-{rand.bits()}"
+  fs.write(at, "x".repeat(3_000_000))?
+  var crashes = 0
+  for i in 0..2000:
+    let r = catch.limit(max_bytes: 1.mb) fs.read(if i % 100 == 0 then "/dev/zero" else at)
+    crashes += Int(r is Crash)
+  fs.remove(at)?
+  io.print("files: {crashes}")
+  ()
+
+fn main(io: cap Stdio, fs: cap Fs, rand: cap Rand) -> () | FsError:
+  show("grows", grows)
+  show("small", () => small(1000))
+  show("churns", churns)
+  show("one large text", () => "x".repeat(100_000_000).len())
+  show("larger than there is", () => "x".repeat(1_000_000_000_000_000).len())
+  show("an arena", in_an_arena)
+  show("arenas", in_many_arenas)
+  show("tasks", from_tasks)
+  io.print(nested())
+  moves()
+  io.print("cleanup: {cleaned()}")
+  files()?
+  let place = catch.limit(max_bytes: 0) small(1) else(crash):
+    io.print("{crash.msg} {crash.at}")
+    return ()
+  io.print("{place}")
+  ()

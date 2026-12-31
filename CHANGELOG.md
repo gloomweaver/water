@@ -38,6 +38,8 @@ fixes things.
 * `[x].repeat(n)` is a list with `n` times the same item, and works with longer lists too.
 * `catch run(job) else(crash):`, or `catch:` with a block, keeps a crash inside, such as an index out of range. Tasks in it end, cleanups run, and its memory is given back.
   `catch` is a reserved word now. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
+* `catch.limit(max_bytes: 16.mb) f(x) else(crash):`, or with a block, crashes when the code inside has more than that in memory at the same time. `http.Limits(memory: 16.mb)` does the same for
+  each request of a server, and answers with the status 500. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
 * `SIGTERM` and Ctrl+C end a program cleanly: `http.serve` finishes its answers and returns, all tasks end the next time they wait, and the cleanups of `scope.on_exit` run.
   `finish` in `http.Limits` says how long the answers may take. The exit code stays that of the signal. See
   [docs/syntax.md](docs/syntax.md#when-the-system-stops-the-program).

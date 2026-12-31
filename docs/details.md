@@ -303,6 +303,8 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
   Functions for tasks and cleanups of a scope outside are copied to the outside at once.
 * **Which task may touch it:** Each task inside a `catch` has a heap of its own, so allocating needs no lock. A task that frees a block of another one puts it into a list there, with one atomic operation, and the
   other task takes it from the list when it runs out of blocks. The heap of a task that ended goes to the next one in the same `catch`. All of them are dropped together, after the last task has ended.
+* **With a limit**, the runtime counts whole pages, large blocks and the parts of arenas, each time one of them is taken or given back, and also for each `catch` with a limit around it. Small blocks are not counted one
+  by one, so they take as long as without a limit. A function of the runtime that has a file or a lock in use takes what it needs, and the crash comes with the next allocation.
 * **Outside of a `catch`** nothing changes. Each allocation and each free looks whether there is a `catch`.
 
 ### Ending tasks without a crash

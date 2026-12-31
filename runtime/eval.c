@@ -17,6 +17,7 @@
 
 typedef struct { char *p; int64_t n; char *own; } Str;
 void rt_str_copy(Str *o, Str *a);
+void rt_str_out(Str *o, Str *a);
 void water_eval_main(int control);
 
 enum { DONE, INVALID, OUT_OF_FUEL, OUT_OF_MEMORY, TIMED_OUT, CRASHED, NO_SANDBOX };
@@ -122,7 +123,7 @@ void rt_eval_run(Str *o, Str *job) {
   if (ok == 1) { b = malloc(a.n + 1); if (!b) ok = -1; }
   if (ok == 1) ok = move(w, b, a.n, end, 0);
   give_worker(w, ok == 1 && a.state != TIMED_OUT && a.state != NO_SANDBOX);
-  if (ok == 1) { Str t = {b, a.n, 0}; rt_str_copy(o, &t); state = a.state; line = a.line; }
+  if (ok == 1) { Str t = {b, a.n, 0}; rt_str_out(o, &t); state = a.state; line = a.line; }
   else say(o, ok ? CRASHED : TIMED_OUT, ok ? "the worker stopped, maybe because the code is nested too deeply" : "");
   free(b);
 }

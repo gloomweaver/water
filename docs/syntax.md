@@ -318,7 +318,8 @@ call      = expr '(' {arg} ')' [BLOCK(stmt)]
 if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
 else      = 'else' BLOCK(stmt) | 'else' if
 match     = 'match' expr BLOCK(arm)
-catch     = 'catch' expr | 'catch' BLOCK(stmt) ['else' ['(' NAME ')'] BLOCK(stmt)]
+catch     = 'catch' [most] expr | 'catch' [most] BLOCK(stmt) ['else' ['(' NAME ')'] BLOCK(stmt)]
+most      = '.' 'limit' '(' 'max_bytes' ':' expr ')'
 lambda    = 'fn' '(' {param} ')' ['->' type] BLOCK(stmt)
 quote     = 'quote' BLOCK(any)
 
@@ -1093,8 +1094,9 @@ else(crash):
 * **Cleanups:** Once the tasks of a scope have ended, its cleanups run, the last one that was registered first. If one of them crashes, the others still run, and the first crash is the result.
 * **Nested:** A crash ends the innermost `catch` around it.
 * **Memory** that was taken inside is given back, all at once.
+* **A limit for the memory:** `catch.limit(max_bytes: 16.mb) f(x)`, or `catch.limit(max_bytes: 16.mb):` with a `Block`, crashes when the code inside has more than that at the same time. `crash.at` is the place of the `catch` then. What was freed does not count any more, so a loop can take any amount in total. It counts all values, arenas that begin inside, and everything of tasks and other `catch` inside. It does not count what channels and locks keep, mapped files, stacks, and values from outside. Memory is counted in steps of 16 KiB, so a limit below 100 KiB says little.
 * **What stays:** What went out before the crash stays there: values in channels, files, and what was sent. A task that took a value out of a channel in order to put it back, and crashed before it did, leaves the others waiting. A cleanup can put a value there or close the channel. A crash while a function changes the value of a lock [breaks the lock](#shared-values-cap-sync).
-* **What no `catch` stops:** a stack that is full, memory that is used up, a crash in C code, a crash in a Water function that C called, and the lockdown. They end the program.
+* **What no `catch` stops:** a stack that is full, memory that is used up in the whole system, a crash in C code, a crash in a Water function that C called, and the lockdown. They end the program.
 
 `catch` is for mistakes that should not take everything else along, such as one request of a server. What can go wrong in a correct program is an error in the result type.
 

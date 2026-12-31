@@ -45,11 +45,13 @@ struct Cookie:
 
 # `timeout` is in nanoseconds, and limits each wait for the other side, not the whole exchange. `tasks` is how many requests
 # a server answers at the same time. `finish` is how long, in nanoseconds, a server goes on with answers after the system asked the program to stop.
+# `memory` is how many bytes the handler of a server may have in memory for one request. Over it, the answer is 500.
 struct Limits:
   body: Int = 16777216
   timeout: Int = 30000000000
   tasks: Int = 256
   finish: Int = 8000000000
+  memory: Int? = None
 
 # In a client, `url` is a whole address. In a server it is what the client asked for, such as `/find?q=x`.
 struct Request:
@@ -277,7 +279,7 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
     match read_request(&from, limits, net):
       req: Request:
         let head_only = req.method == "HEAD"
-        let res = guarded(req, app)
+        let res = guarded(req, limits.memory ?? NO_LIMIT, app)
         # From here on `req` must not be used: what it points into goes, so a quiet client holds no memory.
         from.head = ""
         if from.at == from.buf.len():
@@ -303,9 +305,10 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
         return false
       return false if not more or not line.state.compare_swap(WAITS, BUSY)
 
+const NO_LIMIT = 9223372036854775807
 # A crash in the handler ends only this request. The reason is for whoever runs the server, not for the client.
-fn guarded(req: Request, app: cap App) -> Response:
-  catch app.handle(req) else(crash):
+fn guarded(req: Request, memory: Int, app: cap App) -> Response:
+  catch.limit(max_bytes: memory) app.handle(req) else(crash):
     __crash_print<()>(crash.at, crash.msg)
     return crashed()
 
