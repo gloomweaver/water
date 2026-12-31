@@ -237,12 +237,12 @@ Best of several runs, in a Linux arm64 virtual machine. `water run bench/run.wat
 
 | Program | Water, `--release` | C, `gcc -O2` |
 | --- | --- | --- |
-| `fib`: many small calls | 0.59 s | 0.20 s |
-| `sieve`: loops over a list, every index checked | 0.32 s | 0.18 s |
-| `nbody`: floating point | 0.18 s | 0.17 s |
-| `words`: a million small strings, sorted | 0.15 s, 44 MiB | 0.17 s, 47 MiB |
+| `fib`: many small calls | 0.26 s | 0.21 s |
+| `sieve`: loops over a list, every index checked | 0.20 s | 0.18 s |
+| `nbody`: floating point | 0.18 s | 0.18 s |
+| `words`: a million small strings, sorted | 0.15 s, 44 MiB | 0.16 s, 47 MiB |
 
-So C is up to 3 times as fast. `fib` is the worst case, because it does little except add, and Water checks that every sum fits. Compiling is
+So C is up to 1.3 times as fast. `fib` is the worst case, because it does little except add, and Water checks that every sum fits. Compiling is
 quick: hello world takes 15 ms and makes a program of 91 KiB, and the compiler, about 24,000 lines of Water, compiles itself in 0.3 s without
 `--release`.
 
