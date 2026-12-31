@@ -4257,6 +4257,7 @@ fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
           let last = g.fs[g.top].last[k].filter(x => x.key == key)
           if last.is_empty():
             return fail("E106", e.pos, "`{n.s}` is passed to a `sink` parameter by this expression, so it cannot be used in it again")
+          continue if last[0].id != l.id
           if not last[0].at.contains(e.pos):
             return fail("E106", e.pos, "`{n.s}` is passed to a `sink` parameter here, and a later part of the call uses it; let that part come first, or put it into a variable")
           if last[0].held or last[0].open > 0:
@@ -4425,6 +4426,7 @@ fn exclusive_call(g: inout Gen, parts: [[Use]], late: [Late]) -> () | Error:
   exclusive(&g, parts, late)?
   let n = g.fs[g.top].multi.len() - 1
   for key in g.fs[g.top].multi[n]:
+    let id = id_of(g, parts, key)
     var users = []
     for i in 0..parts.len():
       if parts[i].any(u => u.key() == key):
@@ -4438,7 +4440,14 @@ fn exclusive_call(g: inout Gen, parts: [[Use]], late: [Late]) -> () | Error:
         # Names from a macro may all stand at the same place.
         apart = apart and not (u.key() == key and (u.change or i != users[users.len() - 1] and at.contains(u.name.pos)))
     if apart:
-      g.fs[g.top].last[n].push!(emit.LastPart(key: key, at: at, all: all, open: users.len() - 1))
+      g.fs[g.top].last[n].push!(emit.LastPart(key: key, id: id, at: at, all: all, open: users.len() - 1))
+fn id_of(g: Gen, parts: [[Use]], key: Str) -> Int:
+  for us in parts:
+    for u in us:
+      if u.key() == key:
+        let i = g.find_local(u.name.s, u.name.mark)
+        return if i < 0 then 0 else g.fs[g.top].locals[i].id
+  0
 # The value of a part of a call. If it still is a part of a variable, no later part can give that variable away.
 fn done_with(g: inout Gen, value: sink V, e: Expr) -> V:
   var v = value
