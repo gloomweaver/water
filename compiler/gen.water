@@ -164,8 +164,8 @@ fn bind_part(g: inout Gen, n: Name, v: V, loose: Bool):
     g.fs[g.top].locals[mark].own = true
     let addr = g.fs[g.top].locals[mark].addr
     g.homes.set!(addr, v.r)
-# Notes where the names from `start` on are used, all of which is in `us`. `tail` is as in `Uses`.
-fn note_names(g: inout Gen, us: [Use], start: Int, tail: Bool):
+# Notes where the names from `start` on are used, all of which is in `us`. `tail` and `names` are as in `Uses`.
+fn note_names(g: inout Gen, us: [Use], start: Int, tail: Bool, names: Bool):
   var last = Map<Str, emit.Last>()
   for u in us:
     let k = u.key()
@@ -174,7 +174,7 @@ fn note_names(g: inout Gen, us: [Use], start: Int, tail: Bool):
       last.entries[at].value.paths.push!(u.path)
     else:
       last.set!(k, emit.Last(at: 0, paths: [u.path]))
-  g.fs[g.top].uses.push!(emit.Uses(last: last, at: 0, tail: tail, start: start, names: true))
+  g.fs[g.top].uses.push!(emit.Uses(last: last, at: 0, tail: tail, start: start, names: names))
 # Makes the newest variable usable for calls that leave out a capability.
 fn give_out(g: inout Gen, n: Name):
   if n.s != "_":
@@ -1138,7 +1138,7 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
     item = l.part(et, addr)
   let v = g.read!(item)
   if loose:
-    note_names(&g, walk.of_block(x.body), g.fs[g.top].locals.len(), true)
+    note_names(&g, walk.of_block(x.body), g.fs[g.top].locals.len(), true, true)
   bind_part(&g, x.name, v, loose)
   let moved = g.fs[g.top].moved
   begin_loop(&g, end, next, moved, mark)
@@ -1926,7 +1926,11 @@ fn if_value(g: inout Gen, p: Prog, i: ast.If, want: Int, pos: Pos) -> V | Error:
     g.fs[g.top].mix = if chooses(i.other[0]) then mix else -1
     b = match i.other[0].kind:
       d: ast.Do -> block(&g, p, d.body, w)?
-      _ -> expr(&g, p, i.other[0], w)?
+      _:
+        note_names(&g, walk.of(i.other[0]), g.fs[g.top].locals.len(), is_branch(i.other[0]), false)
+        let x = expr(&g, p, i.other[0], w)?
+        g.fs[g.top].uses.pop!()
+        x
     drops(g, b, w, i.other[0].pos)?
   emit.cut(&g.fs[g.top].locals, mark)
   debug.close(&g)
@@ -2943,16 +2947,20 @@ fn payload(g: inout Gen, v: V, t: Int) -> V:
 # Whether an arm may pass on what its pattern takes out of the value, so that it pays to move the value. If an arm gives the value itself,
 # the others have to leave: a borrow of one arm would become a copy next to a value of its own.
 fn gives_parts(arms: [ast.Arm]) -> Bool:
+  let others = arms.filter(a => not leaves(a))
+  return true if not others.is_empty() and others.all(gives_all)
   for a in arms:
     match a.pat.kind:
       b: ast.Bind if b.name.s != "_":
-        if is_name(a.body, b.name):
-          return true if arms.filter(x => not leaves(x)).len() == 1
-          continue
+        continue if gives_all(a)
         for u in walk.of(a.body):
           return true if not u.part and not u.change and u.name.s == b.name.s and u.name.mark == b.name.mark
       _ -> ()
   false
+fn gives_all(a: ast.Arm) -> Bool:
+  match a.pat.kind:
+    b: ast.Bind -> b.name.s != "_" and is_name(a.body, b.name)
+    _ -> false
 # The last statement of an arm, if it is an expression
 fn is_name(e: Expr, n: Name) -> Bool:
   match e.kind:
@@ -3015,8 +3023,10 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     test_guard(&g, p, a.guard, nexts[i])?
     ends(&g, tail)
     g.fs[g.top].pins.pop!()
-    if loose:
-      note_names(&g, walk.of(a.body), start, a.block or is_branch(a.body))
+    # A block notes the names around it itself.
+    let notes = loose or not a.block
+    if notes:
+      note_names(&g, walk.of(a.body), start, a.block or is_branch(a.body), a.block)
     var r = unit()
     let _ = debug.part(&g, p, a.body.pos)
     if not a.block and a.role == 0 and g.probe.step > 0 and g.fs[g.top].sym == g.probe.sym:
@@ -3041,7 +3051,7 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       let y = expr(&g, p, a.body, w)?
       drops(g, y, w, a.body.pos)?
       r = g.as_want!(p, y, w, a.body.pos)?
-    if loose:
+    if notes:
       g.fs[g.top].uses.pop!()
     emit.cut(&g.fs[g.top].locals, mark)
     stays(g, r, first, a.body.pos)?
