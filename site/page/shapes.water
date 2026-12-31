@@ -9,7 +9,7 @@ numbered A:
   SEA PIPE LEVEL POUR WALL DASHES OUTLINE BOWL DISK ROOM
   BUBBLE STRIP LENS FOUND TILE LAKE SHADOW WATER ICE GLASS
   SPOT FORM LID BYTE HOSE
-  FITTING JAR
+  FITTING JAR RUN PANE
 
 # A surface that looks toward x, y. The color comes from a table, and its last number says how much of the grain it takes
 @shader
@@ -579,6 +579,20 @@ fn hose(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, to: F64, much: F
   let a = runs(y - 190.0 * t, w) * height(w)
   onto(glass, face(w * 0.95 + 0.16 * a, front * 0.8 + 0.26 * a, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain))
 
+# A tube that lies, with water in it from `low` to `high` that runs away from `mid`
+@shader
+fn run(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, mid: F64, r: F64, low: F64, high: F64, much: F64, tint: shader.Table, grain: shader.Table) -> shader.Color:
+  let u = y / r
+  return nothing() if maths.abs(u) >= 1.0
+  let glass: shader.Color = gleam(tube_light(u), maths.hold((1.0 - maths.abs(u)) * r * z, 0.0, 1.0), i, j, grain)
+  let inner = r * 0.84 * much
+  let w = y / (inner + 0.001)
+  let front = max(0.0, max(x - high, low - x) + inner) / (inner + 0.001)
+  let edge = 1.0 - front * front - w * w
+  return glass if edge <= 0.0 or high <= low
+  let a = runs(maths.abs(x - mid) - 190.0 * t, w) * height(w)
+  onto(glass, face((if x < mid then -0.26 else 0.26) * a, w * 0.95 + 0.16 * a, maths.hold(edge * inner * z * 0.6, 0.0, 1.0), i, j, tint, grain))
+
 # A short piece of tube with a collar at each end. `pinch` is how narrow it gets in its middle
 @shader
 fn fitting(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, half: F64, pinch: F64, much: F64, tint: shader.Table, bone: shader.Table, grain: shader.Table) -> shader.Color:
@@ -641,6 +655,16 @@ fn jar(x: F64, y: F64, z: F64, t: F64, i: Int, j: Int, r: F64, tall: F64, surfac
   let water: shader.Color = face(u / 0.92 * side * 0.95 + 0.2 * swirl * deep, maths.mix(-0.88, 0.12 + 0.24 * swirl + 0.6 * low, deep), maths.hold(d * z, 0.0, 1.0) * maths.hold((1.0 - inner) * wide * z * 0.6, 0.0, 1.0), i, j, tint, grain)
   onto(glass, water)
 
+# A pane of glass that one can see through, with a bright edge
+@shader
+fn pane(x: F64, y: F64, z: F64, i: Int, j: Int, a: F64, b: F64, grain: shader.Table) -> shader.Color:
+  let d = -maths.box(x, y, 0.0, 0.0, a, b, 7.0)
+  return nothing() if d <= 0.0
+  # Light falls on it in two broad lines
+  let slant = maths.wrap(x + y * 0.7 + 400.0, 173.0)
+  let gloss = maths.smooth(20.0, 26.0, slant) * maths.smooth(74.0, 68.0, slant) + maths.smooth(82.0, 86.0, slant) * maths.smooth(98.0, 94.0, slant)
+  gleam(0.075 + 0.03 * gloss + 0.42 * maths.smooth(1.8, 0.6, d) * (0.75 - 0.25 * y / b), maths.hold(d * z, 0.0, 1.0), i, j, grain)
+
 # ---- all of them
 
 @shader
@@ -670,8 +694,7 @@ fn paint(sort: Int, i: Int, j: Int, z: F64, t: F64, a: F64, b: F64, c: F64, d: F
   return gleam(b - 0.6 * maths.abs((x - a) / 1.5 - 1.0), 1.0, i, j, grain) if sort == A_WALL
   return white(if maths.wrap(x - a, 9.0) < 5.0 then 0.85 else 0.0) if sort == A_DASHES
   return outline(x, y, z, t, i, j, a, b, c, d, tint, grain) if sort == A_OUTLINE
-  return bowl(x - a, y - b, z, t, i, j, c, d, e, tint, grain) if sort == A_BOWL
-  return disk(x - a, y - b, z, t, i, j, c, d, tint, bone, grain) if sort == A_DISK
+  return pane(x - a, y - b, z, i, j, c, d, grain) if sort == A_PANE
   return room(x - a, y, z, t, i, j, b, c, grain) if sort == A_ROOM
   return bubble(x - a, y - b, z, t, i, j, c, d, e, sheen, grain) if sort == A_BUBBLE
   return strip(x - a, y, i, j, b, c, d, grain) if sort == A_STRIP
@@ -693,12 +716,7 @@ fn paint(sort: Int, i: Int, j: Int, z: F64, t: F64, a: F64, b: F64, c: F64, d: F
     return form(u, v, 1.0 / a, i, j, Int(b), Int(c), d, e, tint, grain, field)
   return lid((x - a) / c, (y - b) / c, z, i, j, c, d, e, bone, grain) if sort == A_LID
   return byte(x - a, y - b, z, t, i, j, c, d, tint, grain) if sort == A_BYTE
-  if sort == A_HOSE:
-    return hose(x - a, y, z, t, i, j, d, e, f, bone, grain) if g > 0.5
-    return hose(x - a, y, z, t, i, j, d, e, f, tint, grain)
-  if sort == A_FITTING:
-    return fitting(x - a, y - b, z, t, i, j, c, d, e, f, bone, bone, grain) if g > 0.5
-    return fitting(x - a, y - b, z, t, i, j, c, d, e, f, tint, bone, grain)
-  # The last number of a jar is its form, and 10 more for one with white water
-  return jar(x - a, y - b, z, t, i, j, c, d, e, f, h - 10.0, g, bone, grain) if h > 5.0
+  return hose(x - a, y, z, t, i, j, d, e, f, tint, grain) if sort == A_HOSE
+  return fitting(x - a, y - b, z, t, i, j, c, d, e, f, tint, bone, grain) if sort == A_FITTING
+  return run(x, y - b, z, t, i, j, a, c, d, e, f, tint, grain) if sort == A_RUN
   jar(x - a, y - b, z, t, i, j, c, d, e, f, h, g, tint, grain)

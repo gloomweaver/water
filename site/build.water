@@ -17,7 +17,7 @@ const ADDRESS = "https://water-lang.org"
 const ABOUT = "A small language. Native programs. Macros to take any shape, sealed unless you open it. Be like water."
 const ICON = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='-9 0 58 58'%3E%3Cpath fill='%232f8fe3' d='M20 1.5C22 1.5 23.2 4 24.6 6.8 29.6 16.6 40 26.4 40 38.2A20 19.8 0 0 1 0 38.2C0 26.4 10.4 16.6 15.4 6.8 16.8 4 18 1.5 20 1.5Z'/%3E%3C/svg%3E"
 # The programs that run in the page
-const LIVE = "menu search longest tank tank_fixed errs cap"
+const LIVE = "menu search longest tank tank_fixed errs"
 const TEXT = "still waters run deep, and this one is read sixteen bytes at a time."
 
 # `water` gives LLVM text, and clang makes wasm64 of it, because Water's addresses have 64 bits. Binaryen turns that into wasm32.
@@ -39,7 +39,7 @@ struct Setup:
   # With the library for HTML from the examples next to them
   programs: Str
 
-# A program that this one starts can do no more than it, and notes.water sends requests to its own server.
+# A program that this one starts can do no more than it, and visit.water sends requests to the server in notes.water.
 fn main(sys: cap System, local: cap Net.limit(connect: "127.0.0.1:*", listen: "127.0.0.1:*")) -> () | common.Fail:
   let root = sys.fs.real_path(".")?
   let kind = sys.proc.output(["./platform.sh"])?.trim()
@@ -99,6 +99,8 @@ fn sources(set: Setup, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
   for f in path.walk("site/programs")?:
     copy(f, set.programs)?
   copy("examples/html.water", set.programs)?
+  # The server as the page shows it, only with a port that nobody else uses
+  fs.write("{set.programs}/notes_run.water", fs.read("site/programs/notes.water")?.replace("8080", "38417"))?
   for name in ["liquid", "pixels", "duck", "maths", "shader", "shapes"]:
     copy("{page}/{name}.water", set.programs)?
 
@@ -146,7 +148,7 @@ fn built(set: Setup, compiler: Str, sys: cap System) -> [json.Member] | common.F
   work.push!(Work(source: "{compiler}/live.water", runtime: "site/wasm/wasm.c", options: ["-O2"], stack: 8))
   work.push!(Work(source: "site/wasm/alone.c"))
   work.append!(live.map(n => Work(source: "{set.programs}/{n}.water")))
-  for n in ["tasks", "waves", "uploads", "guard_d", "litres", "notes", "owner", "lent", "shared"]:
+  for n in ["tasks", "waves", "uploads", "guard_d", "litres", "visit", "owner", "lent", "given", "copied", "shared"]:
     work.push!(Work(source: "{set.programs}/{n}.water"))
   path.make_dirs("{set.out}/bin")?
   with scope = Scope.default()
@@ -248,16 +250,16 @@ fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
         args.append!(drinks[i])
     menu.push!(common.member("{m}", run(set, "menu", args, [])?))
   var memory = []
-  for name in ["owner", "lent", "shared"]:
+  for name in ["owner", "lent", "given", "copied", "shared"]:
     memory.push!(run(set, name, [], [])?)
   var longest = []
   for line in ["still waters run deep", "a drop in the ocean", "come hell or high water"]:
     longest.push!(common.member(line, run(set, "longest", [line], [])?))
-  let photos = run(set, "uploads", [], [photo("boat", 640, 480, 640 * 480), photo("dry", 0, 480, 0), photo("ocean", 90_000, 90_000, 100), photo("pond", 800, 400, 800 * 400)])?
-  assert photos.contains("dry.pgm: division by zero") and photos.contains("ocean.pgm: out of memory") and photos.contains("pond.pgm: 64 x 32")
-  let notes = run(set, "notes", [], [])?
-  let crash = run(set, "notes", ["crash"], [])?
-  assert notes.contains("405") and crash.contains("500")
+  let photos = run(set, "uploads", [], [photo("boat", 640, 480, 640 * 480), photo("dry", 0, 480, 0), photo("half", 640, 480, 9000), photo("pond", 800, 400, 800 * 400)])?
+  assert photos.contains("dry.pgm: division by zero") and photos.contains("half.pgm: index 9015 is out of range for length 9015") and photos.contains("pond.pgm: 64 x 32")
+  let notes = run(set, "visit", [], [])?
+  let crash = run(set, "visit", ["crash"], [])?.replace("notes_run.water", "notes.water")
+  assert notes.contains("404 not found") and crash.contains("500")
   json.Json(value: [
     json.Member(key: "bench", value: json.parse(fs.read("site/bench.json")?)?),
     common.member("text", TEXT),
@@ -278,15 +280,13 @@ fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
       common.member("missing", run(set, "errs", [], [])?),
       common.member("empty", run(set, "errs", [], [Given(path: "name.txt", text: "\n")])?)
     ]),
-    common.member("save", run(set, "cap", [], [])?),
     common.member("guards", guards(set)?),
     common.member("shader", shaders(set)?),
     common.member("uploads", photos),
     common.member("litres", run(set, "litres", [], [])?),
     common.member("notes", notes),
     common.member("notes_test", "$ water test notes.water\n" + says(set, "test", "notes", "")?),
-    common.member("notes_crash", crash),
-    common.member("captest", says(set, "test", "cap", "")?)
+    common.member("notes_crash", crash)
   ])
 fn numbers(set: Setup, name: Str, args: Str, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
   common.list(re"\s+".split(run(set, name, args.split(" "), [])?))
@@ -406,18 +406,18 @@ fn messages(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> json.Json |
     ..proofs(set)?
   ])
 
-# order.water with an empty line in the place of a piece, as the page shows it: without the file, without the limit, and without the fake. The
+# order.water with an empty line in the place of a piece, as the page shows it: without the file, without the limit, and without the full disk. The
 # last one is a try for another server than the limit allows.
 fn plumbing(set: Setup, fs: cap Fs, proc: cap Proc) -> [Str] | common.Fail:
   let whole = fs.read("{set.programs}/order.water")?
   let file = "  fs: cap Fs,\n"
-  let limit = "  with net = net.limit(connect: \"bank:443\")\n"
-  let fake = "  with fs: Fs = test.MemFs.new()\n"
+  let limit = "  with net = net.limit(connect: [\"bank:443\", \"post:25\"])\n"
+  let fake = "  mock fs = Fs:\n    write(_, _) -> FsError.Other(path: \"\", msg: \"full\")\n"
   for piece in [file, limit, fake]:
     assert whole.contains(piece)
   let wide = whole.replace(limit, "\n")
   # Only the test and what it uses, so that the lines are counted from there
-  let test = "import std.test\n\n# @test\n{region(set, "order", "test")?}\n\n{region(set, "order", "save")?}\n".replace(fake, "\n")
+  let test = "import std.test\n\ntype Fail = FsError | NetError\n\n# @test\n{region(set, "order", "test")?}\n\n{region(set, "order", "between")?}\n\n{region(set, "order", "save")?}\n".replace(fake, "\n\n")
   let ads = whole.replace("\"bank\", 443,", "\"ads\", 443,")
   for it in [
     Given(path: "dry", text: wide.replace(file, "\n")),
@@ -460,34 +460,34 @@ fn questions(set: Setup, name: Str, number: Int, sums: Str, fs: cap Fs, proc: ca
   let text = fs.read("site/programs/{name}.txt")?.trim()
   let version = proc.capture(["z3", "--version"], "") else(_):
     return text
-  # A program in the place of Z3 that only says what it was asked. `water test` shows that.
+  # A program in the place of Z3 that only says what it was asked, packed, because `water test` shows no long texts.
   let dir = "{set.out}/ask"
   path.make_dirs(dir)?
-  fs.write("{dir}/z3", "#!/bin/sh\ncat >&2\n")?
+  fs.write("{dir}/z3", "#!/bin/sh\ngzip -c | base64 | tr -d '\\n' >&2\n")?
   let _ = proc.output(["chmod", "+x", "{dir}/z3"])?
   let asked = proc.execute(Command(words: [set.water, "test", "{name}.water"], dir: set.programs, env: ["PATH={dir}:{env.get("PATH") ?? ""}"]))?
-  let all = "{asked.out}{asked.err}"
-  let from = all.find("(set-option") ?? 0
-  let input = all[from..(all.find("(echo \"#end\")") ?? from)]
-  let answer = proc.capture(["z3", "-in", "-smt2"], input)?.out
-  let new = shorter(version.out, input, answer, number, sums)
+  let packed = re"[A-Za-z0-9+/=]{400,}".find("{asked.out}{asked.err}").expect("a question about {name}").text
+  let lines = proc.capture(["sh", "-c", "base64 -d | gunzip"], packed)?.out.split("\n")
+  var ask = -1
+  for _ in 0..number + 1:
+    ask += 1 + lines[ask + 1..].position(l => l.contains("(echo \"#\")")).expect("a question {number} about {name}")
+  let input = [..lines[0..ask], lines[ask].replace("(check-sat)", "(check-sat)(get-value (x1 x2))")].join("\n")
+  let answer = proc.capture(["z3", "-in", "-smt2"], input)?.out.split("#\n")
+  let new = shorter(version.out, lines, ask, answer[answer.len() - 1], sums)
   let numbers = re"^Z3 .*|\(x\d+ \d+\)"
   if numbers.replace(new, "") != numbers.replace(text, ""):
     return common.Failed(msg: "{name}.txt has changed:\n{new}")
   text
 # A question of a proof: what it is about, without the lines that say how large an `Int` can be and the questions before, and the answer. `…` is
 # where something is left out.
-fn shorter(version: Str, input: Str, answer: Str, number: Int, sums: Str) -> Str:
-  let lines = input.split("\n")
-  let ask = lines.position(l => l.contains("(echo \"#{number}\")")) ?? 0
+fn shorter(version: Str, lines: [Str], ask: Int, said: Str, sums: Str) -> Str:
   var known = []
-  for l in lines[lines.position(l => l.starts_with("(declare-const ")) ?? 0..ask]:
+  for l in lines[lines.position(l => l.starts_with("(declare-const x")) ?? 0..ask]:
     if l.starts_with("(declare-") or l.starts_with("(define-") or l.starts_with("(assert (and t3 "):
       known.push!(l)
     else if known.len() > 0 and l.starts_with("(assert ") and not known[known.len() - 1].ends_with("…"):
       known[known.len() - 1] += " …"
-  let question = lines[ask].replace("(push)(echo \"#{number}\")", "").replace("(check-sat)", "")
-  let said = answer[(answer.find("#{number}\n") ?? 0) + 3..]
+  let question = re"^.*?\(push\)|\(echo.*".replace(lines[ask], "")
   [
     version.split(" ")[0..3].join(" ").replace(" version", ""),
     "; a and b",
@@ -603,7 +603,7 @@ fn body(set: Setup, fs: cap Fs) -> Str | common.Fail:
 
 # How many letters of code fit into a line at every width of a computer's window, in columns and next to a terminal
 fn room(from: Str) -> Int:
-  if from.contains("side said") then 66 else if from.contains("wire") then 72 else if from.contains("plumb") then 62 else if from.contains("both") or from.contains("class=\"side\"") then 56 else 104
+  if from.contains("side said") then 66 else if from.contains("plumb") then 62 else if from.contains("both") or from.contains("class=\"side\"") then 56 else 104
 fn fits(name: Str, block: Str, room: Int) -> () | common.Fail:
   for line in block[(block.find(">") ?? 0) + 1..].replace("</pre>", "").split("\n"):
     let wide = line.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", " ").replace("&amp;", "&").len()

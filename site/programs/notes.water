@@ -32,40 +32,18 @@ test "a note comes back as JSON":
 # @end
 
 # @server
-fn run(
-  at: Listener,
-  net: cap Net,
-  notes: cap Notes,
-) -> () | NetError:
-  with site = http.App:
-    fn handle(req):
-      match app(req):
-        res: http.Response -> res
-        e: http.HttpErr -> web.failed(e)
-  http.serve(at, http.Limits(), site, net)
-# @end
-
-fn show(at: Listener, method: Str, path: Str, body: Str, io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
-  let res = http.send(http.Request(method: method, url: "http://127.0.0.1:{at.port}{path}", body: body), http.Limits(), net)?
-  io.print("{method} {path}\n{res.status} {res.body.trim()}\n")
-
-# Sends requests to its own server. With an argument, one of them crashes.
-fn main(io: cap Stdio, env: cap Env, net: cap Net) -> () | http.HttpErr | NetError:
-  let texts = ["water the plants"].repeat(8)
+fn main(net: cap Net, sync: cap Sync) -> () | NetError:
+  let all = RwLock.new(["water the plants"])
   with notes = Notes:
     fn find(id):
-      Note(id: id, text: texts[id])
+      Note(id: id, text: sync.read(all, xs => xs[id]))
     fn add(text):
-      Note(id: 8, text: text)
-  let at = net.listen("127.0.0.1", 0)?
-  with scope = Scope.default()
-  scope.spawn run(at).expect("a server")
-  if env.args().is_empty():
-    show(at, "GET", "/notes/7", "")?
-    show(at, "POST", "/notes", "fix the tap")?
-    show(at, "GET", "/notes/first", "")?
-    show(at, "DELETE", "/notes/7", "")?
-  else:
-    show(at, "GET", "/notes/99", "")?
-    show(at, "GET", "/notes/7", "")?
-  scope.cancel()
+      sync.write(all, fn(xs: inout [Str]) -> Note:
+        xs.push!(text)
+        Note(id: xs.len() - 1, text: text)
+      )
+  with site = http.App:
+    fn handle(req):
+      app(req)
+  http.serve(net.listen("127.0.0.1", 8080)?, http.Limits())
+# @end

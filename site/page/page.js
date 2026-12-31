@@ -678,17 +678,21 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
 {
   const box = $("#plumbing"),
     knob = $("button", box),
-    [FS, NET, SHELF, SAVE, CHARGE, HINT] = $$(".tag", box),
-    // Where each piece belongs, where it waits, what it is, and its line in the code
+    [FS, NET, SHELF, HINT] = $$(".tag", box),
+    // The pieces: where each belongs, what it is, and its lines in the code. The first round has none
     PIECE = [
-      { to: [0.24, 158], rest: [0.5, 208], name: "the tube", says: "fs: cap Fs", line: /fs: cap Fs,/ },
-      { to: [0.76, 236], rest: [0.5, 236], name: "the narrow tube", says: "net.limit", line: /net\.limit/ },
-      { to: [0.24, 62], rest: [0.5, 62], name: "the jug", says: "MemFs", line: /MemFs/ },
+      { x: 0.25 },
+      { x: 0.25, name: "the tube", says: "fs: cap Fs", line: /fs: cap Fs,/ },
+      { x: 0.75, name: "the narrow tube", says: "net.limit", line: /net\.limit/ },
+      { x: 0.25, name: "the closed tube", says: "mock fs", line: /mock fs|write\(_/ },
     ],
-    is = [false, false, false],
+    // Where they wait, and how high the shelf is
+    REST = [0.51, 58],
+    SHELFY = 158,
+    is = [true, false, false, false],
     at = { x: 0, y: 0 },
     // How far the water has come, how full the glasses are, and how much runs over
-    water = { left: 0, right: 1, save: 0, charge: 0.62, flood: 0 };
+    water = { left: 0, right: 0, save: 0, charge: 0, flood: 0 };
   let hold = null,
     touched = false,
     seen = 0,
@@ -703,39 +707,48 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
       .split("\n")
       .map((l) => {
         const text = l.replace(/<[^>]*>/g, ""),
-          k = PIECE.findIndex((p) => p.line.test(text));
-        return k < 0 ? l : `<span class="gap" data-k="${k}" style="--in:${text.search(/\S/)}ch">${l}</span>`;
+          k = PIECE.findIndex((p) => p.line?.test(text));
+        return k < 0 ? `<span class="line">${l}</span>` : `<span class="gap" data-k="${k}" style="--in:${text.search(/\S/)}ch">${l}</span>`;
       })
       .join("\n");
   }
   for (const e of $$(".gap")) gaps[e.dataset.k].push(e);
-  const next = (k) => `<button data-next="${k}">${["", "next: too much water", "next: a test"][k]}</button>`,
+  // The lines that run while the water of the first round comes down, and the one where it arrives
+  const RUNS = [/^  checkout\(/, /^  store\(/, /^  save\(/, /^fn save\(/].map((find) => $$(".plumb .line").find((e) => find.test(e.textContent)));
+  let runs = null;
+  const light = (e) => {
+    if (e == runs) return;
+    runs?.classList.remove("runs");
+    e?.classList.add("runs");
+    runs = e;
+  };
+  const next = (k) => `<button data-next="${k}">${["", "next: main has no files", "next: too much water", "next: a full disk"][k]}</button>`,
     out = '<button data-out>take it out</button>',
     [missing, denied, untested, tested] = ERR.order;
   const SAY = [
+    "",
+    `<p class="say">${stamp("compiles")}<code>checkout</code>, <code>store</code> and <code>pay</code> never mention it. ${next(1)}</p>`,
     `<pre class="err">${errhtml(missing)}</pre>`,
-    `<p class="say">${stamp("compiles")}<code>main</code> says that it uses files, and <code>save</code> gets them. ${next(1)}</p>`,
-    `<p class="say">${stamp("too much")}this compiles, but <code>charge</code> can reach every server there is.</p>`,
-    `<p class="say">${stamp("enough")}the bank and nothing else. a try for <code>ads:443</code> gives <code>${esc(denied.match(/NetError\.\w+/)[0])}</code>. ${next(2)}</p>`,
+    `<p class="say">${stamp("compiles")}one line in <code>main</code>, and nothing else had to change. ${next(2)}</p>`,
+    `<p class="say">${stamp("too much")}this compiles, but both can reach every server there is.</p>`,
+    `<p class="say">${stamp("enough")}the bank and the post, nothing else. a try for <code>ads:443</code> gives <code>${esc(denied.match(/NetError\.\w+/)[0])}</code>. ${next(3)}</p>`,
     `<pre class="err">${errhtml(untested)}</pre>`,
-    `<p class="say">${stamp("ok")}${esc(tested.split("\n")[0].slice(2).trim())}. the jug is a disk in memory, and <code>save</code> can't tell. ${out}</p>`,
+    `<p class="say">${stamp("ok")}${esc(tested.split("\n")[0].slice(2).trim())}. <code>save</code> gets the disk of the test, three calls below. ${out}</p>`,
   ];
   $("#plumbsay").innerHTML = SAY.map((s) => `<div>${s}</div>`).join("");
   const show = () => {
     const k = i(),
-      there = is[k],
-      test = k == 2;
+      there = is[k];
     [...$("#plumbsay").children].forEach((e, n) => (e.hidden = n != 2 * k + there));
-    // Before the second round there is no hole for its piece
-    gaps.forEach((list, n) => list.forEach((e) => (e.classList.toggle("out", n >= k && !is[n]), (e.style.display = n == 1 && k == 0 ? "none" : ""))));
+    // Before its round a piece leaves no hole: the first is in its place, and the limit isn't there yet
+    gaps.forEach((list, n) => list.forEach((e) => (e.classList.toggle("gone", k > 0 && n >= k && !is[n]), (e.style.display = n == 2 && k < 2 ? "none" : ""))));
+    knob.hidden = !k;
     knob.setAttribute("aria-label", (there ? "take out " : "put in ") + PIECE[k].name);
-    SHELF.textContent = test ? "test" : "main";
-    FS.textContent = test ? (there ? "fake" : "no Fs") : "Fs";
-    FS.style.left = test && there ? "11%" : "24%";
-    HINT.style.top = test ? "178px" : "";
-    NET.textContent = test ? "no Net" : "Net";
-    CHARGE.hidden = test;
-    HINT.innerHTML = `<b>${PIECE[k].says}</b><br>tap or drag`;
+    SHELF.textContent = k == 3 ? "test" : "main";
+    FS.textContent = k == 3 ? "fake" : "Fs";
+    NET.textContent = k == 3 ? "fake" : "Net";
+    box.parentNode.dataset.round = k;
+    HINT.innerHTML = `<b>${PIECE[k].says}</b><br>tap<span class="wide"> or drag</span>`;
     HINT.hidden = there;
     touch();
   };
@@ -753,12 +766,12 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     const k = i(),
       p = PIECE[k],
       there = is[k],
-      home = place(p.to),
-      rest = place(p.rest);
+      home = place([p.x, SHELFY]),
+      rest = place(REST);
     if (!hold) {
       // It looks to where it belongs now and then, and goes there by itself when nobody does anything for a while
       seen += dt;
-      if (!touched && !k && !there && seen > 9) put(true);
+      if (!touched && k == 1 && !there && seen > 9) put(true);
       const look = there || touched || calm.matches ? 0 : 0.2 * Math.max(0, Math.sin(seen * 2.1)) ** 6,
         want = is[k] ? home : { x: mix(rest.x, home.x, look), y: mix(rest.y, home.y, look) },
         s = calm.matches ? 1 : 1 - Math.exp(-dt * 13);
@@ -769,21 +782,25 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     if (fits) Object.assign(at, home);
     near = mix(near, hold?.moved && far(home) < 90 ? 1 : 0, calm.matches ? 1 : 1 - Math.exp(-dt * 12));
     knob.style.transform = `translate(${at.x}px,${at.y}px)`;
-    const fs = k == 1 || fits;
-    go("left", fs ? 1 : 0, 2.4, 5, dt);
+    const stops = k == 3 && fits,
+      fs = !stops && (k != 1 || fits),
+      slow = k ? 1.5 : 0.3;
+    go("left", fs ? 1 : 0, slow, 4, dt);
+    go("right", stops ? 0 : 1, slow, 4, dt);
     go("save", fs && water.left == 1 ? 0.8 : fs ? water.save : 0, 0.55, 1.1, dt);
-    go("charge", k != 1 || fits ? 0.62 : 1, 0.4, 0.3, dt);
+    go("charge", stops ? 0 : water.right < 1 ? water.charge : k != 2 || fits ? 0.62 : 1, 0.4, stops ? 1 : 0.3, dt);
     go("flood", water.charge == 1 ? 1 : 0, 0.8, 1.6, dt);
+    light(k || calm.matches ? null : RUNS[Math.floor(water.left * 3)]);
     return [k, at.x, at.y, fits, water.left, water.right, water.save, water.charge, water.flood, near];
   };
   film($("canvas", box), "plumbing", numbers, 1400);
   on.plumb = (k) => {
-    // The first piece stays in for the second round
-    if (k == 1) Object.assign(water, { left: 1, save: 0.8 });
-    else if (!is[k]) Object.assign(water, { left: 0, save: 0 });
-    // The second round begins with a glass that is nearly empty
-    Object.assign(water, { charge: k == 1 && !is[1] ? 0.06 : 0.62, flood: 0 });
-    Object.assign(at, place(is[k] ? PIECE[k].to : PIECE[k].rest));
+    // In the first round it begins to run, and in the third the glasses are nearly empty
+    const on = k == 0 ? 0 : 1,
+      fs = k == 1 && !is[1] ? 0 : on;
+    Object.assign(water, { left: fs, right: on, save: 0.8 * fs, charge: k == 2 && !is[2] ? 0.06 : 0.62 * on, flood: 0 });
+    if (k == 3 && is[3]) Object.assign(water, { left: 0, right: 0, save: 0, charge: 0 });
+    Object.assign(at, place(k && is[k] ? [PIECE[k].x, SHELFY] : REST));
     hold = null;
     show();
   };
@@ -807,12 +824,12 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     hold.moved = dragged = true;
     at.x = clamp(p.x + hold.dx, 20, box.clientWidth - 20);
     at.y = clamp(p.y + hold.dy, 20, box.clientHeight - 20);
-    if (is[i()] && far(place(PIECE[i()].to)) > 30) put(false);
+    if (is[i()] && far(place([PIECE[i()].x, SHELFY])) > 30) put(false);
     touch();
   };
   const drop = (e) => {
     if (!hold) return;
-    if (hold.moved) put(e.type == "pointerup" && far(place(PIECE[i()].to)) < 90);
+    if (hold.moved) put(e.type == "pointerup" && far(place([PIECE[i()].x, SHELFY])) < 90);
     hold = null;
     touch();
   };
@@ -831,50 +848,6 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     else put(false);
     knob.focus({ preventScroll: true });
   };
-}
-
-// Capabilities
-{
-  const D = $$(".dev span"),
-    S = $$(".dev small"),
-    svg = $(".wire>svg"),
-    src = $("#savesrc");
-  film($("#clock"), "clock", () => [+(cur.cap > 0)], 800);
-  film($("#disk"), "disk", () => [cur.cap], 800);
-  const wires = () => {
-    const o = svg.getBoundingClientRect(),
-      L = $$("span", src).filter((l) => /clock\.now|fs\.write/.test(l.textContent));
-    if (!o.width) return;
-    svg.innerHTML = ["#clock", "#disk"]
-      .map((d, i) => {
-        const r = document.createRange();
-        r.selectNodeContents(L[i]);
-        const a = r.getBoundingClientRect(),
-          b = $(d).getBoundingClientRect(),
-          x = a.right - o.left + 10,
-          y = a.top + a.height / 2 - o.top,
-          X = b.left - o.left + (i ? 18 : 20),
-          Y = b.top + b.height / 2 - o.top,
-          k = (X - x) * 0.55;
-        return `<path d="M${x} ${y}C${x + k} ${y + (i ? 0 : -6)} ${X - k * (i ? 0.75 : 1)} ${Y + (i ? 0 : 5)} ${X} ${Y}" fill="none" stroke="#2f8fe3" stroke-width="2.2" ${cur.cap ? 'stroke-dasharray="7 5"' : ""} filter="url(#ink)"/><circle cx="${x}" cy="${y}" r="3" fill="#53a9f7"/><circle cx="${X}" cy="${Y}" r="5" fill="#090909" stroke="#e2e6ea" stroke-width="1.4"/><circle cx="${X}" cy="${Y}" r="2" fill="#53a9f7"/>`;
-      })
-      .join("");
-  };
-  const CAP = ["Clock", "Fs"];
-  on.cap = (i) => {
-    D[0].textContent = i ? "1234" : "system clock";
-    D[1].textContent = ["disk", "saves nothing", "says it is full"][i];
-    S.forEach((s, k) => (s.textContent = i ? `${i == 2 ? "mock" : "with"} ${CAP[k].toLowerCase()}: ${CAP[k]}` : `cap ${CAP[k]}`));
-    $("#capsay").innerHTML = i ? stamp("ok") + esc(REC.captest.split("\n")[i - 1].slice(6)) : stamp("prints") + REC.save;
-    if (!i)
-      live("cap", [], {}).then((o) => {
-        if (o && !cur.cap) $("#capsay").innerHTML = stamp("prints") + esc(o);
-      });
-    wires();
-    touch();
-  };
-  new ResizeObserver(wires).observe($(".wire"));
-  document.fonts?.ready.then(wires);
 }
 
 // How many stars the repository has. GitHub answers without a key, and the browser keeps the number for an hour. Without an answer there is
@@ -1000,14 +973,15 @@ addEventListener("load", async () => {
   cv.onkeyup = free;
 }
 
-// Memory. In the first three tabs a bubble is a value, which goes from one place to the next as the program does with it (`water ir` shows
+// Memory. In the first five tabs a bubble is a value, which goes from one place to the next as the program does with it (`water ir` shows
 // that). In the others it is a letter
 {
-  // Each stop is when it is there, and x and y as parts of the picture. A value ends at `end`
+  // Each stop is when it is there, and x and y as parts of the picture. A value ends at `end`. `lines` says when which line of the code runs
   const SCENES = [
     {
       rooms: [0.66, 0.72],
       tags: [["greeting", 0.33, 0], ["caller", 0.86, 0]],
+      lines: [[0.2, 1], [1, 2], [1.8, 3]],
       all: [
         { name: "parts", at: [[0.2, 0.14, 0.54]], end: 4.3 },
         { name: "line", at: [[1, 0.33, 0.54]], end: 3.7 },
@@ -1016,31 +990,64 @@ addEventListener("load", async () => {
       long: 7.6,
     },
     {
-      rooms: [0.7, 0.76],
-      tags: [["crew", 0.14, 1], ["race", 0.35, 1], ["trip", 0.56, 1], ["count", 0.88, 1]],
+      rooms: [0.44, 0.52],
+      tags: [["invite", 0.22, 0], ["text", 0.22, 1, 6.2], ["count", 0.65, 1], ["shout", 0.87, 1]],
+      lines: [[0.2, 1], [1.2, 2], [3.3, 3], [5.4, 4]],
+      look: [[0.22, 0.65, 1.2, 3.1], [0.22, 0.87, 3.3, 5.2]],
+      all: [{ name: "text", at: [[0.2, 0.22, 0.46]], end: 6.2 }],
+      long: 7.6,
+    },
+    {
+      rooms: [0.66, 0.72],
+      tags: [["invite", 0.33, 0], ["text", 0.17, 1, 1.6], ["letter", 0.48, 1, 3.6], ["caller", 0.86, 0]],
+      lines: [[0.2, 5], [1.6, 6]],
+      all: [{ name: "text", at: [[0.2, 0.17, 0.46], [1.6, 0.17, 0.46], [2.6, 0.48, 0.46], [3.6, 0.48, 0.46], [4.6, 0.86, 0.46]], end: 6.6 }],
+      long: 7.8,
+    },
+    {
+      rooms: [0.58, 0.64],
+      tags: [["invite", 0.29, 0], ["text", 0.11, 1, 3.4], ["for Ada", 0.29, 1, 5.4], ["for Bo", 0.47, 1, 5.4], ["caller", 0.82, 0]],
+      lines: [[0.2, 5], [1.4, 6], [3.4, 7], [5.4, 8]],
       all: [
-        { name: "Ada Bo", at: [[0.2, 0.14, 0.46], [1.1, 0.14, 0.46], [1.8, 0.88, 0.46], [2.5, 0.88, 0.46], [3.2, 0.14, 0.46], [4.9, 0.14, 0.46], [5.6, 0.56, 0.46]], end: 7 },
-        { name: "Ada Bo", born: true, at: [[3.7, 0.14, 0.46], [4.4, 0.35, 0.46]], end: 7.5 },
+        { name: "text", at: [[0.2, 0.11, 0.46], [3.4, 0.11, 0.46], [4.4, 0.47, 0.46], [5.4, 0.47, 0.46], [6.4, 0.9, 0.46]], end: 8.2 },
+        { name: "copy", part: 0.8, born: true, at: [[1.4, 0.11, 0.46], [2.4, 0.29, 0.46], [5.4, 0.29, 0.46], [6.4, 0.73, 0.46]], end: 8.2 },
       ],
-      long: 8.8,
+      long: 9.6,
     },
     {
       rooms: [0.3, 0.7],
       tags: [["letters", 0.15, 0], ["words", 0.85, 0], ["", 0.5, 1]],
+      lines: [[0.2, 1], [1.1, 3], [1.7, 4], [2.8, 5]],
       all: [
         { name: "text", at: [[0.2, 0.5, 0.46]], end: 5.6 },
-        { name: "", small: true, born: true, at: [[1.1, 0.5, 0.46], [1.8, 0.15, 0.54]], end: 3.6 },
-        { name: "", small: true, born: true, at: [[1.5, 0.5, 0.46], [2.2, 0.85, 0.54]], end: 4.6 },
+        { name: "", part: 0.42, born: true, at: [[1.1, 0.5, 0.46], [1.8, 0.15, 0.54]], end: 3.6 },
+        { name: "", part: 0.42, born: true, at: [[1.7, 0.5, 0.46], [2.4, 0.85, 0.54]], end: 4.6 },
       ],
       // How many handles there are, since when
-      count: [[0.4, 1], [1.1, 2], [1.5, 3], [3.6, 2], [4.6, 1], [5.6, 0]],
+      count: [[0.4, 1], [1.1, 2], [1.7, 3], [3.6, 2], [4.6, 1], [5.6, 0]],
       long: 7,
     },
   ];
   const TX = Object.keys(REC.longest);
   let k = 0,
     at = now(),
+    line = -1,
     letters = [];
+  // The lines of the code in each tab
+  const code = SCENES.concat(0, 0).map((_, n) => {
+    const e = $(`#lifetimes [data-mem="${n}"] .src`);
+    e.innerHTML = e.innerHTML.split("\n").map((l) => `<span class="line">${l}</span>`).join("\n");
+    return $$(".line", e);
+  });
+  // Editors show this behind a line that copies, with the same word
+  code[3][6].classList.add("copies");
+  // Lights up the one that runs, `when` seconds after the start
+  const light = (lines, when) => {
+    const runs = calm.matches ? -1 : (lines.findLast(([t]) => t <= when)?.[1] ?? -1);
+    if (runs == line) return;
+    line = runs;
+    code[cur.mem].forEach((e, n) => e.classList.toggle("runs", n == line));
+  };
   const box = $("#bub");
   let st,
     hand = null;
@@ -1054,11 +1061,12 @@ addEventListener("load", async () => {
       const W = box.clientWidth,
         H = box.clientHeight,
         big = Math.min(38, W * 0.084);
-      for (const [name, x, low] of scene.tags) {
+      for (const [name, x, low, till] of scene.tags) {
         const e = document.createElement("span");
         e.className = "tag";
         e.textContent = name;
         e.style.cssText = `left:${x * 100}%;${low ? "bottom" : "top"}:16px`;
+        if (till) e.dataset.till = till;
         box.append(e);
       }
       letters = scene.all.map((v, n) => {
@@ -1066,7 +1074,7 @@ addEventListener("load", async () => {
         e.className = "name";
         e.textContent = v.name;
         box.append(e);
-        return { ...v, n, e, r: v.small ? big * 0.42 : big, W, H };
+        return { ...v, n, e, r: big * (v.part ?? 1), W, H };
       });
       return;
     }
@@ -1113,7 +1121,7 @@ addEventListener("load", async () => {
     $("canvas", box),
     "bubbles",
     (dt) => {
-      const esc = cur.mem == 4,
+      const esc = cur.mem == 6,
         scene = SCENES[cur.mem],
         a = calm.matches ? 1.5 : now() - at,
         t = calm.matches ? 2 : now(),
@@ -1125,9 +1133,16 @@ addEventListener("load", async () => {
         // Without motion: what there is before anything ends
         const when = calm.matches ? scene.all.at(-1).at.at(-1)[0] : now() - at;
         if (scene.count) $(".tag:last-of-type", box).textContent = ((n) => n + (n == 1 ? " handle" : " handles"))(scene.count.findLast(([t]) => t <= when)?.[1] ?? 0);
+        light(scene.lines, when);
+        // A place that its value has left
+        for (const e of $$("[data-till]", box)) e.classList.toggle("empty", when > +e.dataset.till);
+        const W = box.clientWidth,
+          [from, to, since, till] = scene.look?.findLast(([, , t]) => t <= when) ?? [0, 0, 0, 0];
         return [
-          scene.rooms[0] * box.clientWidth,
-          scene.rooms[1] * box.clientWidth,
+          ...scene.rooms.map((x) => x * W),
+          from * W,
+          to * W,
+          calm.matches ? 0 : step(since, since + 0.3, when) * (1 - step(till - 0.3, till, when)),
           ...letters.flatMap((l) => {
             const up = l.born ? +(when >= l.at[0][0]) : clamp((when - l.at[0][0]) / 0.5),
               pop = clamp((when - l.end) / 0.6),
@@ -1144,9 +1159,10 @@ addEventListener("load", async () => {
           }),
         ];
       }
+      light([[0, 1], [0.3, 2], [2, 3]], now() - at);
       return [
-        box.clientWidth,
-        box.clientWidth,
+        ...[1, 1, 0, 0].map((x) => x * box.clientWidth),
+        0,
         ...letters.flatMap((l) => {
           const up = clamp((a - l.n * 0.035) / 0.5),
             pop = esc || calm.matches ? 0 : clamp((a - T - 0.25 * ((l.n * 0.618) % 1)) / 0.6),
@@ -1172,7 +1188,9 @@ addEventListener("load", async () => {
   const long = async () => stamp("returns " + ((await live("longest", [TX[k]])) ?? REC.longest[TX[k]])) + "the number leaves. the words are freed together.",
     SAY = [
       stamp(`returns "${REC.memory[0]}"`) + "the result goes to the caller. <code>line</code> and <code>parts</code> are freed at the end of the function.",
-      stamp("one copy") + "<code>count</code> only reads, so it looks at the list itself. <code>race</code> gets a copy, since <code>crew</code> is needed again. <code>trip</code> takes it: after that, nobody needs it.",
+      stamp("no copy") + "a call borrows, and you write nothing for it. <code>count</code> and <code>shout</code> look at the text where it is, however long it is.",
+      stamp("no copy") + "this is the last use of <code>text</code>, so the letter takes it. the text stays where it is in memory, and has another owner.",
+      stamp("one copy") + "Ada's letter is stored while <code>text</code> is still needed, so it gets a copy. Bo's is the last use and takes it. editors show the <code>copy</code>, too.",
       stamp("one text, three handles") + "tasks share no variables, but they can read what is in an <code>Arc</code>. the last handle frees it.",
       "",
       stamp("does not compile") + "the words would be gone before anyone read them.",
@@ -1181,16 +1199,18 @@ addEventListener("load", async () => {
   const says = $$("#bubsay p");
   on.mem = async (i) => {
     at = now();
+    line = -1;
+    for (const e of $$("#lifetimes .runs")) e.classList.remove("runs");
     says.forEach((p, n) => (p.style.visibility = n == i ? "" : "hidden"));
     const b = $("#lifetimes .again");
-    b.style.visibility = i == 4 ? "hidden" : "";
-    b.textContent = i == 3 ? "next" : "replay";
+    b.style.visibility = i == 6 ? "hidden" : "";
+    b.textContent = i == 5 ? "next" : "replay";
     lay();
     touch();
-    if (i == 3) says[3].innerHTML = await long();
+    if (i == 5) says[5].innerHTML = await long();
   };
   again.mem = () => {
-    if (cur.mem == 3) k = (k + 1) % TX.length;
+    if (cur.mem == 5) k = (k + 1) % TX.length;
     on.mem(cur.mem);
   };
   st.first = () => on.mem(cur.mem);
@@ -1428,7 +1448,7 @@ ready.then(() => {
       dt = Math.min(0.05, t - last),
       soft = 1 - Math.exp(-12 * dt);
     last = t;
-    force = mix(force, +held, 1 - Math.exp(-(held ? 9 : 4.5) * dt));
+    force = mix(force, +held, 1 - Math.exp(-(held ? 5 : 4) * dt));
     x = mix(x, to[0], soft);
     y = mix(y, to[1], soft);
     if (!held && force < 0.02) {
@@ -1459,12 +1479,14 @@ ready.then(() => {
       cv.remove();
       force = 0;
     }
-    [w, h] = [r.width, r.height];
     to = [px - r.left, py - r.top];
+    held = true;
+    // It was only away for a moment, and is still moving
+    if (on == m) return;
+    [w, h] = [r.width, r.height];
     [x, y] = to;
     from = x;
     began = now();
-    held = true;
     on = m;
     if (idle) {
       last = began;
