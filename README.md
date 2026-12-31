@@ -233,7 +233,7 @@ There is more in [examples/](examples): a config reader, a web server, checked H
 
 ## Numbers
 
-Best of several runs, in a Linux arm64 virtual machine. `python3 bench/run.py` repeats them.
+Best of several runs, in a Linux arm64 virtual machine. `water run bench/run.water` repeats them.
 
 | Program | Water, `--release` | C, `gcc -O2` |
 | --- | --- | --- |

@@ -339,5 +339,5 @@ a second reader and parser, and compares them with the compiler on damaged input
 
 ## Benchmarks
 
-After `./bootstrap.sh`, `python3 bench/run.py` measures build times, sizes, memory, and four programs against the same work in C.
+After `./bootstrap.sh`, `water run bench/run.water` measures build times, sizes, memory, and four programs against the same work in C.
 Run it again after a change to a backend, on the same idle machine, and compare.

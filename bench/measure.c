@@ -1,5 +1,5 @@
 // measure PROGRAM ARGS...: runs a program without its output, and prints its seconds and its largest resident memory in KiB
-// to stderr. A process keeps the memory record of the one that started it, so Python is too big to do this itself.
+// to stderr. A process keeps the memory record of the one that started it, so this has to be a small program of its own.
 #include <fcntl.h>
 #include <stdio.h>
 #include <sys/resource.h>

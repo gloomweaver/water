@@ -27,6 +27,7 @@ NOT_YET = [
     (LIBRARY, r"\n## JSON for structs: `@json`\n.*?(?=\n## |\Z)", ""),
     (LIBRARY, r"\n## Web backends: `std\.web`\n.*?(?=\n## |\Z)", ""),
     (README, r"`python3`, `openssl` and", "`python3` and"),
+    (README, r"`water run bench/run\.water` repeats", "`python3 bench/run.py` repeats"),
     ("std/http.water", r"# HTTP/1\.1 over `cap Net`\.\n.*?slow clients\.\n", "# HTTP/1.1 over `cap Net`. There is no TLS, so `https:` addresses are an error. Use this inside a trusted network, or behind\n# a server that handles TLS and slow clients.\n#\n# A client:\n#\n#   let res = http.get(\"http://example.com/\", net)?\n"),
     ("std/http.water", r"# The client uses a new connection for each request\.", "# Every message uses its own connection."),
     (LIBRARY, r", `remove_all`\. `temp_dir` makes a folder that is removed at the end of the scope", ""),

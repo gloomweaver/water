@@ -1,0 +1,167 @@
+# Measures the compiler and compiled programs: water run bench/run.water [path of the compiler]
+#
+# Run it from the top folder of the repository, after `./bootstrap.sh`. Every time is the best of several runs, because other work only
+# makes a run slower.
+import std.http
+import std.path
+import std.regex
+
+const COMPILER = "target/bootstrap/water"
+const HELLO = "fn main(io: cap Stdio):\n  io.print(\"hello\")\n"
+const BACKENDS = ["qbe", "cranelift"]
+
+error Failed:
+  msg: Str
+type Fail = Failed | FsError | ProcError | ParseError
+
+cap System = Fs + Proc + Env + Stdio + Net + Clock
+
+struct Setup:
+  water: Str
+  dir: Str
+# The seconds and the largest memory in MiB, of a program or of one that it started
+struct Cost:
+  s: F64
+  mib: F64
+
+fn main(sys: cap System, rand: cap Rand) -> () | Fail:
+  with scope = Scope.default()
+  let set = Setup(water: sys.env.args().get(0) ?? COMPILER, dir: path.temp_dir("/tmp")?)
+  must(["cc", "-O2", "-o", "{set.dir}/measure", "bench/measure.c"])?
+  let compiler = size(set.water)?
+  must(["strip", "-o", "{set.dir}/stripped", set.water])?
+  sys.stdio.print("compiler {right(compiler, 23, 0)} KiB, stripped {right(size("{set.dir}/stripped")?, 0, 0)} KiB")
+  builds(set)?
+  memory(set)?
+  programs(set)
+
+fn must(command: [Str], proc: cap Proc) -> Str | Fail:
+  let done = proc.capture(command, "")?
+  return Failed(msg: "failed: {command.join(" ")}\n{done.err}") if done.code != 0
+  done.out
+fn once(set: Setup, command: [Str], proc: cap Proc) -> Cost | Fail:
+  var measured = ["{set.dir}/measure"]
+  measured.append!(command)
+  let done = proc.capture(measured, "")?
+  return Failed(msg: "failed: {command.join(" ")}\n{done.err}") if done.code != 0
+  let numbers = (done.err.lines().last() ?? "").split(" ")
+  Cost(s: numbers[0].parse_float()?, mib: numbers[1].parse_float()? / 1024.0)
+fn best(set: Setup, command: [Str], runs: Int, proc: cap Proc) -> Cost | Fail:
+  var out = once(set, command)?
+  for _ in 1..runs:
+    let c = once(set, command)?
+    out = Cost(s: min(out.s, c.s), mib: min(out.mib, c.mib))
+  out
+# In KiB
+fn size(file: Str, fs: cap Fs) -> F64 | Fail:
+  F64((fs.info(file)?).size) / 1024.0
+
+# `x` with so many digits after the point, at the right of `width` characters
+fn right(x: F64, width: Int, digits: Int) -> Str:
+  let scale = "1{"0".repeat(digits)}".parse_int() ?? 1
+  let n = Int((x * F64(scale) + 0.5).floor())
+  let rest = if digits == 0 then "" else ".{pad(str(n % scale), digits, "0")}"
+  pad("{n / scale}{rest}", width, " ")
+fn pad(s: Str, width: Int, with_what: Str) -> Str:
+  with_what.repeat(max(0, width - s.len())) + s
+fn left(s: Str, width: Int) -> Str:
+  s + " ".repeat(max(0, width - s.len()))
+
+# ---- how long each step of a build takes
+
+fn builds(set: Setup, sys: cap System) -> () | Fail:
+  let d = set.dir
+  sys.stdio.print("\nms             lines   to IR   qbe+as  cranelift  link   build: qbe  cranelift   compiler MiB   KiB: qbe  cranelift")
+  sys.fs.write("{d}/hello.water", HELLO)?
+  let runtime = ["{d}/rt.o", "{d}/tls.o"]
+  for o in runtime:
+    must(["cc", "-O2", "-c", "-o", o, "runtime/{path.stem(o)}.c"])?
+  # What QBE gets: a stand-in keeps a copy.
+  let qbe = must(["sh", "-c", "command -v qbe"])?.trim()
+  sys.fs.make_dir("{d}/bin")?
+  sys.fs.write("{d}/bin/qbe", "#!/bin/sh\nfor a in \"$@\"; do last=\"$a\"; done\ncp \"$last\" {d}/x.ssa\nexec {qbe} \"$@\"\n")?
+  must(["chmod", "+x", "{d}/bin/qbe"])?
+  for file in ["{d}/hello.water", "examples/sqlite.water", "examples/server.water", "tests/run/json.water"]:
+    let name = path.stem(file)
+    let flags: [Str] = if name == "sqlite" then ["-lsqlite3"] else []
+    var whole = []
+    var sizes = []
+    for b in BACKENDS:
+      let build = command([set.water, "build", "--backend={b}"], flags, [file, "-o", "{d}/{name}-{b}"])
+      once(set, build)?  # fills the cache with the runtime
+      whole.push!(best(set, build, 15)?)
+      sizes.push!(size("{d}/{name}-{b}")?)
+    let to_ir = command([set.water, "ir"], flags, [file])
+    let front = best(set, to_ir, 15)?
+    sys.fs.write("{d}/x.ir", must(to_ir)?)?
+    must(command(["env", "PATH={d}/bin:{sys.env.get("PATH") ?? ""}", set.water, "build", "--backend=qbe"], flags, [file, "-o", "{d}/x"]))?
+    let to_text = best(set, ["qbe", "-o", "{d}/x.s", "{d}/x.ssa"], 15)?
+    let to_code = best(set, ["as", "-o", "{d}/x.q.o", "{d}/x.s"], 15)?
+    let cranelift = best(set, [path.join(path.parent(set.water), "water-cranelift"), "{d}/x.ir", "{d}/x.o"], 15)?
+    let link = best(set, command(["cc", "-o", "{d}/x", "{d}/x.o"], runtime, command(flags, ["-lpthread", "-lm"], [])), 15)?
+    let lines = sys.fs.read(file)?.lines().len()
+    let label = if name == "json" then "json test" else name
+    sys.stdio.print("{left(label, 12)} {pad(str(lines), 7, " ")} {ms(front, 7)} {ms(Cost(s: to_text.s + to_code.s, mib: 0.0), 8)} {ms(cranelift, 10)} {ms(link, 5)} {ms(whole[0], 12)} {ms(whole[1], 10)} {right(front.mib, 14, 1)} {right(sizes[0], 10, 0)} {right(sizes[1], 10, 0)}")
+fn command(program: [Str], flags: [Str], rest: [Str]) -> [Str]:
+  var out = program
+  out.append!(flags)
+  out.append!(rest)
+  out
+fn ms(c: Cost, width: Int) -> Str:
+  right(c.s * 1000.0, width, 1)
+
+# ---- how much memory programs take
+
+fn memory(set: Setup, sys: cap System) -> () | Fail:
+  sys.stdio.print("\nrunning              memory MiB")
+  for name in ["hello", "sqlite"]:
+    sys.stdio.print("{left(name, 20)} {right(best(set, ["{set.dir}/{name}-cranelift"], 10)?.mib, 6, 1)}")
+  # The shell says its number, and becomes the server.
+  let server = sys.proc.start(["sh", "-c", "echo $$; exec \"$0\" 2>/dev/null", "{set.dir}/server-cranelift"])?
+  let done = visits(server)
+  let _ = sys.proc.stop(server)
+  done
+fn visits(server: Child, sys: cap System) -> () | Fail:
+  let id = match sys.proc.receive(server, 100, 5.s):
+    text: Str -> text.trim()
+    None -> ""
+    e: ProcError -> e.msg
+  for _ in 0..100:
+    break if sys.net.connect("127.0.0.1", 8080, 5.s) is Conn
+    sys.clock.sleep(50.ms)
+  let linux = sys.env.platform().starts_with("linux")
+  if linux:
+    sys.stdio.print("server, idle         {right(resident(id)?, 6, 1)}")
+  for _ in 0..2000:
+    let answer = http.get("http://127.0.0.1:8080/greet/Ada", sys.net) else(e):
+      return Failed(msg: "the server does not answer: {e}")
+    return Failed(msg: "the server answers {answer.status}") if answer.status != 200
+  if linux:
+    sys.stdio.print("server, 2000 requests{right(resident(id)?, 6, 1)}")
+# The most that the process ever had, in MiB
+fn resident(id: Str, fs: cap Fs) -> F64 | Fail:
+  let m = re"VmHWM:\s+(\d+) kB".find(fs.read("/proc/{id}/status")?) else:
+    return Failed(msg: "no memory in /proc/{id}/status")
+  (m.group(1) ?? "").parse_float()? / 1024.0
+
+# ---- how fast programs are, against C
+
+fn programs(set: Setup, sys: cap System) -> () | Fail:
+  sys.stdio.print("\nseconds, MiB    Water, QBE     Cranelift       LLVM           C -O0          C -O2          clang -O2")
+  for name in ["fib", "sieve", "nbody", "words"]:
+    let exe = "{set.dir}/{name}"
+    var all = []
+    for b in ["qbe", "cranelift", "llvm"]:
+      must([set.water, "build", "--backend={b}", "bench/{name}.water", "-o", "{exe}-{b}"])?
+      all.push!("{exe}-{b}")
+    for c in [["cc", "-O0"], ["cc", "-O2"], ["clang", "-O2"]]:
+      let to = exe + c.join("")
+      must(command(c, ["-o", to], ["bench/{name}.c"]))?
+      all.push!(to)
+    var line = left(name, 10)
+    let want = must([all[0]])?
+    for program in all:
+      return Failed(msg: "{name}: the programs do not agree") if must([program])? != want
+      let c = best(set, [program], 7)?
+      line += "{right(c.s, 9, 3)} {right(c.mib, 5, 1)}M"
+    sys.stdio.print(line)
