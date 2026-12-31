@@ -376,7 +376,13 @@ fn add_source(l: inout Loader, path: Str, s: Str) -> Int:
   l.p.files.push!(path)
   l.sources.len() - 1
 
-fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys: cap System) -> Int | Error:
+# A module before its own macro calls run
+struct Begun:
+  top: Node
+  m: prog.Module
+  macros: Macros
+  own: Macros
+fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys: cap System) -> Begun | Error:
   var top = Node(kind: reader.TOP, pos: Pos())
   if l.host.loose:
     let r = repair.read(s, file)
@@ -394,10 +400,31 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
       return done if not l.host.skip!(done, g)
       let last = if g.kids[g.kids.len() - 1].kind == reader.BLOCK then g.kids.len() - 2 else g.kids.len() - 1
       l.host.broken.push!(g.kids[last].text)
-  let me = l.p.mods.len()
-  let own = parser.collect_macros(top, me)
+  let own = parser.collect_macros(top, l.p.mods.len())
   for e in own.entries:
     macros.set!(e.key, e.value)
+  let wrong = missing_tidy(top.kids)
+  if wrong is Error:
+    return wrong if not l.host.loose
+    l.host.errors.push!(wrong)
+  Begun(top: top, m: m, macros: macros, own: own)
+# `@fmt(with: tidy)` needs a function `tidy` in the same module.
+fn missing_tidy(gs: [Node]) -> Error?:
+  for i in 0..gs.len():
+    continue if not gs[i].kids[0].is_op("@") or gs[i].kids.len() != 3 or not fmt.is_rule(gs, i)
+    let r = fmt.rule(gs[i].kids[2].kids) else:
+      continue
+    if r.with_ != "" and not gs.any(g => g.kids.len() > 1 and g.kids[0].text == "fn" and g.kids[1].text == r.with_):
+      return fail("E101", gs[i].kids[2].kids[0].kids[2].pos, "there is no function `{r.with_}` in this module")
+  None
+
+fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys: cap System) -> Int | Error:
+  let b = begin(&l, name, lib, file, path, s)?
+  let top = b.top
+  let macros = b.macros
+  let own = b.own
+  var m = b.m
+  let me = l.p.mods.len()
   if l.host.loose:
     l.last = Parsed(top: top, me: m, macros: macros)
   let items = expand(&l, top, m, macros)?
@@ -1044,6 +1071,49 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
     gen.encode(x.tree[0], &hole, &out)
     message = out.text()
 
+# The function of a module that `@fmt(with: ...)` names. It becomes a macro without capabilities, so it is locked like one.
+struct Tidier:
+  l: Loader
+  of: Begun
+  call: Node
+fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Int, sys: cap System) -> Tidier | Error:
+  var macro_ = "fmt_" + name
+  while home.text.contains(macro_):
+    macro_ += "_"
+  let text = home.text + "\n\nmacro {macro_}(block):\n  let text: Str = {name}(block.text())\n  quote:\n    $text\n"
+  var l = loader([], limit)
+  l.host.open = open
+  l.host.open.set!(home.path, text)
+  let core = files.library("").expect("the prelude")
+  let first = add_source(&l, "std/prelude.water", core)
+  module(&l, "", "", first, "std/prelude.water", core)?
+  let file = add_source(&l, home.path, text)
+  load_project(&l, folder(home.path), "")?
+  l.own = folder(home.path)
+  l.root = l.project.home(l.own) ?? (if home.root == "" then l.own else home.root)
+  let b = begin(&l, "main", "", file, home.path, text)?
+  Tidier(l: l, of: b, call: Node(kind: reader.ID, pos: Pos(file: file, line: 1, col: 1), text: macro_))
+fn tidy(t: inout Tidier, block: Str, sys: cap System) -> Str | Error:
+  let arg = Node(kind: reader.STR, pos: t.call.pos, text: reader.piece(t.call.pos, doubled(block), true).kids[0].text)
+  let given = Node(kind: reader.GROUP, pos: t.call.pos, kids: [arg])
+  let of = t.of
+  let call = t.call
+  let limit = t.l.limit
+  var host = replace(&t.l.host, Host())
+  var p = replace(&t.l.p, Prog())
+  let out = run_macro(&host, &p, of.top, of.m, of.macros, limit, call, of.macros[call.text], [given], 0, 0, None)
+  t.l.host = host
+  t.l.p = p
+  var n = out?
+  while not n.is_atom() and n.kids.len() == 1:
+    n = n.kids[0]
+  reader.unescape(n.text)
+fn doubled(s: Str) -> Str:
+  s.replace("{{", "{{{{").replace("}}", "}}}}")
+fn stop_tidier(t: Tidier, proc: cap Proc):
+  for r in t.l.host.running.values():
+    proc.stop(r.child)
+
 fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro, sys: cap System) -> Running | Error:
   return fail(NOT_RUN, call.pos, "`{call.text}` did not run, because this folder is not trusted. So only errors in the syntax are shown here") if host.still
   return fail("E130", call.pos, "code for `eval` cannot use `{call.text}`, because that macro runs code itself") if host.inside
@@ -1116,38 +1186,49 @@ fn truncate(p: inout Prog, n: [Int]):
 
 # ------------------------------------------------------------- formatting rules
 
+# A module that has macros with rules: its file, its text and the folder where its imports start
+struct Home:
+  path: Str
+  text: Str
+  root: Str = ""
+struct Style:
+  rules: fmt.Rules = Map<Str, fmt.Rule>()
+  homes: [Home] = []
 # The rules of the macros that `path` imports. What cannot be found or read has none.
-fn known_rules(path_: Str, text: Str, open: Map<Str, Str>, fs: cap Fs) -> fmt.Rules:
-  var out = Map()
+fn known_rules(path_: Str, text: Str, open: Map<Str, Str>, fs: cap Fs) -> Style:
+  var out = Style()
   for g in groups(text):
     continue if g.kids[0].text != "import" or g.kids.len() < 2
     var name = ""
     for k in g.kids[1..]:
       break if k.text == "as"
       name += k.text
-    let s = module_text(path_, name, open)
-    if s is Str:
-      fmt.rules(groups(s), &out)
+    let h = module_home(path_, name, open)
+    if h is Home:
+      fmt.rules(groups(h.text), out.homes.len(), &out.rules)
+      out.homes.push!(h)
   out
 fn groups(text: Str) -> [reader.Node]:
   match reader.read(text, 0):
     n: reader.Node -> n.kids
     reader.Error -> []
 # Paths start at the folder of the main file, which can be the one of this file or any around it.
-fn module_text(from: Str, name: Str, open: Map<Str, Str>, fs: cap Fs) -> Str?:
+fn module_home(from: Str, name: Str, open: Map<Str, Str>, fs: cap Fs) -> Home?:
   let s = files.library(name)
-  return s if s is Str
+  return Home(path: name.replace(".", "/") + ".water", text: s) if s is Str
   var dir = folder(from)
   let head = name[0..name.find(".") ?? name.len()]
   while true:
-    let s = read_open(open, path.join(dir, name.replace(".", "/") + ".water"))
-    return s if s is Str
+    let own = path.join(dir, name.replace(".", "/") + ".water")
+    let s = read_open(open, own)
+    return Home(path: own, text: s, root: dir) if s is Str
     let lib = path.join(dir, "libs/" + head)
     let its = read_open(open, "{lib}/{PROJECT}")
     if its is Str:
       let main = main_in(its)
       let file = if head == name then main else path.join(folder(main), name[head.len() + 1..].replace(".", "/") + ".water")
-      return read_open(open, path.join(lib, file)) ?? "" if main != ""
+      let whole = path.join(lib, file)
+      return Home(path: whole, text: read_open(open, whole) ?? "", root: folder(whole)) if main != ""
     return None if dir == "" or dir == "/"
     dir = folder(dir[0..dir.len() - 1])
   None

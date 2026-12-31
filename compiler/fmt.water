@@ -48,10 +48,12 @@ struct Comment:
   blocks: [Frame]  # those around it
 
 # How `water fmt` treats the blocks of a macro: `@fmt(raw)` only moves them, and `@fmt(align: "->")` puts these tokens below each
-# other.
+# other. `@fmt(with: tidy)` leaves them to a function, see tidy.water. Here, its blocks of code only move as well.
 struct Rule:
   raw: Bool = false
   align: Str = ""
+  with_: Str = ""
+  home: Int = -1  # the module of the macro, as a place in `driver.Style.homes`, or -1 for the file itself
 type Rules = Map<Str, Rule>
 
 # What the arguments of `@fmt` say, or None if they are wrong
@@ -61,6 +63,8 @@ fn rule(args: [reader.Node]) -> Rule?:
   return Rule(raw: true) if ks.len() == 1 and ks[0].text == "raw"
   if ks.len() == 3 and ks[0].text == "align" and ks[1].is_op(":") and ks[2].kind == reader.STR and ks[2].text.len() > 2:
     return Rule(align: reader.unescape(ks[2].text))
+  if ks.len() == 3 and ks[0].text == "with" and ks[1].is_op(":") and ks[2].kind == reader.ID:
+    return Rule(with_: ks[2].text)
   None
 # Whether the attribute at `i` is for the formatter, which is so if a macro follows.
 fn is_rule(gs: [reader.Node], i: Int) -> Bool:
@@ -70,7 +74,7 @@ fn is_rule(gs: [reader.Node], i: Int) -> Bool:
   let ks = gs[i].kids
   ks.len() > 1 and ks[1].text == "fmt" and k < gs.len() and gs[k].kids[0].kind == reader.ID and gs[k].kids[0].text == "macro"
 # The rules for the macros that a module defines
-fn rules(gs: [reader.Node], into: inout Rules):
+fn rules(gs: [reader.Node], home: Int, into: inout Rules):
   var found = Rule()
   for i in 0..gs.len():
     let ks = gs[i].kids
@@ -78,13 +82,18 @@ fn rules(gs: [reader.Node], into: inout Rules):
       if ks.len() == 3 and is_rule(gs, i):
         found = rule(ks[2].kids) ?? found
       continue
-    if (found.raw or found.align != "") and ks.len() > 1:
-      into.set!(ks[1].text, found)
+    if ks.len() > 1 and ks[0].text == "macro":
+      found.home = home
+      if found.raw or found.align != "" or found.with_ != "":
+        into.set!(ks[1].text, found)
+      else if into.has(ks[1].text):
+        # It hides one from another module.
+        let _ = into.remove!(ks[1].text)
     found = Rule()
-# The rule for each block of a macro, by the position of its `:`
+# The rule for each block of a macro, by the position of its `:` or `!:`
 fn blocks(n: reader.Node, all: Rules, into: inout Rules):
   let calls = n.kind == reader.GROUP and n.kids.len() > 1 and n.kids[0].text != "macro" and n.kids[0].text != "fn"
-  if calls and n.kids[n.kids.len() - 1].kind == reader.BLOCK:
+  if calls and (n.kids[n.kids.len() - 1].kind == reader.BLOCK or n.kids[n.kids.len() - 1].kind == reader.TEXT):
     let last = n.kids.len() - 1
     let head = n.kids[0]
     var name = head.text
@@ -103,7 +112,7 @@ fn format(source: Str, others: Rules) -> Str | Error:
   let src = new_calls(source)?
   let was = reader.read_events(src, 0)?
   var all = others
-  rules(was.top.kids, &all)
+  rules(was.top.kids, -1, &all)
   var o = Out()
   if all.len() > 0:
     blocks(was.top, all, &o.rules)
@@ -191,6 +200,15 @@ fn trim_end(s: Str) -> Str:
   let t = ("|" + s).trim()
   t[1..]
 
+# The last column of a token that can end a block, 0 for one after which the rest of the line belongs to the block, or else `old`
+fn end_of(x: reader.Seen, old: Int) -> Int:
+  match x.event:
+    reader.Close -> x.pos.col
+    a: reader.Atom -> x.pos.col + width(a.text) - 1
+    p: reader.Piece if p.last -> x.pos.col + width(p.text) - 1
+    reader.Piece | reader.RawLine | reader.Comment -> 0
+    _ -> old
+
 struct Out:
   text: Str = ""
   stack: [Frame] = []
@@ -225,7 +243,7 @@ struct Out:
         let f = self.around(1)
         let rule = replace(&self.rule, Rule())
         self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + 2 else 0, align: rule.align))
-        if rule.raw:
+        if rule.raw or rule.with_ != "":
           self.skips = 1
           self.colon = self.line
           self.end = self.line
@@ -286,12 +304,7 @@ struct Out:
   fn skip(self: inout Self, pos: Pos, e: reader.Event):
     if pos.line >= self.end:
       self.end = pos.line
-      self.width = match e:
-        reader.Close -> pos.col
-        a: reader.Atom -> pos.col + width(a.text) - 1
-        p: reader.Piece if p.last -> pos.col + width(p.text) - 1
-        reader.Piece | reader.RawLine | reader.Comment -> 0
-        _ -> self.width
+      self.width = end_of(reader.Seen(pos: pos, event: e), self.width)
     match e:
       reader.BlockStart:
         self.skips += 1
@@ -371,7 +384,7 @@ struct Out:
           self.stack[self.stack.len() - 1].text = max(self.around(1).indent, self.indent)
         self.last = LOOSE
         self.opener = true
-        if self.lines.len() > 0:
+        if what == ":" and self.lines.len() > 0:
           self.rule = self.rules.get(place(pos.line, pos.col)).value_or(Rule())
       "raw":
         self.stack[self.stack.len() - 1].raw = true

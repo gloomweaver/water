@@ -711,6 +711,24 @@ macro json(options, item):
 
 One attribute is built in. Before a `macro`, `@fmt` tells `water fmt` how to treat the blocks of its calls: `@fmt(raw)` moves a block as a whole and changes nothing inside, and `@fmt(align: "->")` puts the first `->` of neighbouring lines below each other. Raw text is always `raw`. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.
 
+`@fmt(with: tidy)` leaves the blocks to `tidy`, a function in the module of the macro:
+
+```water
+@fmt(with: clauses)
+macro sql(query):
+  quote:
+    run($query)
+
+# Each clause on a line of its own
+fn clauses(block: Str) -> Str:
+  block.replace(" from ", "\n  from ").replace(" where ", "\n  where ")
+```
+
+* It gets the block as text, without the indentation of the block and with its comments. `water fmt` formats the holes of raw text first, and indents the result.
+* It may only move things. Code has to keep its tokens and comments. In raw text, only line breaks and the spaces at the start and end of lines may change. When it gets its own result, it has to give the same text again.
+* It runs like a macro, but without any capabilities: no files, no network, and at most 10 seconds for a block, or 3 in an editor. An editor that may not run macros leaves such blocks alone.
+* If it breaks a rule, crashes or takes too long, the block stays as it is, and `water fmt` prints a warning.
+
 #### Quasiquoting & Splicing (`quote:`)
 
 Inside `quote:`, code is written in normal Water surface syntax and evaluates to a reader tree (`Ast`):

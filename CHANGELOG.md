@@ -74,6 +74,8 @@ fixes things.
 * `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
 * The branches of an `if` or a `match` share their room on the stack, because only one of them runs. A function with hundreds of branches needs no more than one with a few, so
   tasks take less memory, and a server with many `routes` makes a smaller program.
+* `@fmt(with: tidy)` before a macro names a function that formats the blocks of its calls, for example SQL. It can only move things: if it changes more, crashes or
+  takes too long, the block stays as it is and `water fmt` says why. See [docs/syntax.md](docs/syntax.md#attributes).
 * `std.proof` shows that something is true for all inputs, with the solver Z3. `@proof` stands above a function that says what, `invariant` says what a loop
   keeps true, and a claim that is wrong comes with values that show it. See [docs/library.md](docs/library.md#proofs-stdproof).
 * `Ast.resolve(name)` gives a macro with `Typed` the function, struct or constant that a name stands for.

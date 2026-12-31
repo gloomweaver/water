@@ -37,7 +37,7 @@ not mean that somebody tried to break it.
   operating system holds them to that, and a time limit stops them. They get a few harmless variables of your environment, such as `PATH`, and no
   tokens. On macOS, a program that a macro starts can still ask the system for the environment of your other programs. All of this is young. `project.water` belongs to the project, so
   look at its `macros:` before you build something that you do not trust, or use a container or a virtual machine. In a folder that you
-  do not trust, the VS Code extension uses `water lsp --no-macros`, which starts no other program. `water fmt` runs nothing. The C compiler, which reads headers and links programs, is not in a sandbox.
+  do not trust, the VS Code extension uses `water lsp --no-macros`, which starts no other program. `water fmt` only runs the functions that `@fmt(with: ...)` names, in the same sandbox as macros and without capabilities. The C compiler, which reads headers and links programs, is not in a sandbox.
 - **`cap Ffi.Unsafe` is everything that the program has.** C code can read and write all memory, so it can use each capability that `main`
   takes. The operating system holds the program to those (Landlock and seccomp on Linux, the sandbox on macOS), but only to single files, whole folders and
   ports. [docs/permissions.md](docs/permissions.md) says what else it does not see. Water checks the types of a call against the C header,
