@@ -261,6 +261,14 @@ waits, and whether the lock is broken (`runtime/rt.c`, "locks").
 * **Crashes:** The runtime knows which lock a task has. When a crash ends the function, it gives the lock back before the stack is gone, and marks it as broken if the function could change the value.
 * **Waiting inside:** `send`, `recv` and scopes look whether their task has a lock, and stop the program, even if they would not have to wait this time.
 
+An `Arc` is one block of memory: how many handles there are, and then the value. Copying a handle and giving one back are one atomic operation each.
+
+* **Changes:** The compiler asks the runtime before each change through `.value`. If there is a second handle, this one gets a block of its own with a copy of the value. Otherwise the value changes in place.
+  What the statement has read from the old value before stays until its end.
+* **Moves:** Code that moves a field or an item at its last use copies it if it is in an `Arc`, because others may have the same value.
+* **In a `catch`:** What code in a `catch` puts into an `Arc` is in the heap of the `catch`, as long as there is one handle. It moves out when the handle is copied or leaves the `catch`. After a crash, the
+  runtime gives back the handles that the code had.
+
 ## How `catch` works
 
 The code inside a `catch` is a function of its own, which reads the variables around it where they are. The runtime calls it (`run_caught` in `runtime/rt.c`), and it returns a number that

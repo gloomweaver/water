@@ -111,6 +111,14 @@ struct Part:
   t: Int
   loose: Bool = false
 
+# A place in the value of an `Arc` that a call is going to change. `addr` is where it is before the other arguments run. They may copy the
+# `Arc`, so only after them the value is made one that nobody else has.
+struct Shared:
+  top: Int
+  addr: Str
+  place: ast.Expr
+  ixs: [V]
+
 # A place in memory. A whole element of an SoA has no single address, but a list and an index: `row` and `at`.
 struct Loc:
   t: Int
@@ -126,9 +134,10 @@ struct Loc:
   lent: Int = NOTHING
   still: Int = -1  # as in `V`
   loose: Bool = false  # whether it is in a temporary, which nothing else can reach
+  counted: Bool = false  # whether it is in an `Arc`, whose value others may have as well
 
   fn part(self, t: Int, addr: Str) -> Loc:
-    Loc(t: t, addr: addr, reg: self.reg, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent, loose: self.loose)
+    Loc(t: t, addr: addr, reg: self.reg, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent, loose: self.loose, counted: self.counted)
   fn in_row(self, t: Int, row: Str, at: Str) -> Loc:
     var l = self.part(t, "")
     l.row = row
@@ -446,6 +455,9 @@ struct Gen:
   out: Str = ""
   fs: [Fx] = []
   top: Int = -1  # the last one in `fs`
+  # Whether the place that is being looked for is about to change. The value of an `Arc` on the way to it must have no other owner then.
+  change: Bool = false
+  shared: [Shared] = []
   n: Int = 0
   insts: Map<Str, Str> = Map()
   jobs: [Job] = []
@@ -1110,7 +1122,7 @@ struct Gen:
       r = self.load!(l.t, l.addr)
     var v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
     v.still = l.still
-    if l.row == "" and v.life > 0 and not v.whole and self.ts.agg(v.t):
+    if l.row == "" and v.life > 0 and not v.whole and not l.counted and self.ts.agg(v.t):
       self.parts.set!(r, Part(addr: r, t: l.t, loose: l.loose))
     # Any call may run a handler that changes this variable, so a borrow could end at any time.
     return self.own!(v) if l.lent == CHANGES
@@ -1136,19 +1148,17 @@ struct Gen:
 
   # Copies the value at `s` to `d`, with its own heap memory.
   fn copy_part(self: inout Self, t: Int, d: Str, s: Str):
-    let kind = self.ts.kind(t)
-    let ends = "(l {d}, l {s})"
-    if t == STR:
-      self.o!("call $rt_str_copy" + ends)
-    else if kind == FN:
-      self.o!("call $rt_fn_copy" + ends)
-    else if kind == CHAN:
-      self.o!("call $rt_chan_copy" + ends)
-    else if self.ts.heap(t):
-      let h = self.helper!("copy", t)
-      self.o!("call {h}{ends}")
+    if self.ts.heap(t):
+      let h = self.copier!(t)
+      self.o!("call {h}(l {d}, l {s})")
     else:
       self.store!(t, self.load!(t, s), d)
+  # What copies a value with memory of its own
+  fn copier(self: inout Self, t: Int) -> Str:
+    return "$rt_str_copy" if t == STR
+    return "$rt_fn_copy" if self.ts.kind(t) == FN
+    return "$rt_chan_copy" if self.ts.kind(t) == CHAN
+    self.helper!("copy", t)
   fn leave_arena(self: inout Self, t: Int, a: Str):
     return if not self.ts.heap(t) or self.ts.kind(t) == CHAN
     var f = ""

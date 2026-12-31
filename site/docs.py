@@ -106,6 +106,7 @@ fn first_line(path: Str) -> Str | ClosedErr | EmptyErr:
 '''),
     (SYNTAX, r"\n#### When the System Stops the Program\n.*?(?=\n#### )", ""),
     (SYNTAX, r"\n#### Shared Values \(`cap Sync`\)\n.*?(?=\n#### )", ""),
+    (SYNTAX, r"\n#### Snapshots \(`Arc<T>`\)\n.*?(?=\n#### )", ""),
     (SYNTAX, r"Channels and locks are the way to share something \(below\)\.", "A channel is the one exception (below)."),
     (SYNTAX, r", or keep it in a \[`Mutex`\]\(#shared-values-cap-sync\)\.", "."),
     (SYNTAX, r"\| `Sync` .*?\n", ""),

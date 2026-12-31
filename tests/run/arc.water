@@ -1,0 +1,244 @@
+# `Arc`: a copy is a handle, and whoever changes theirs changes nobody else's
+
+struct Issue:
+  id: Int
+  title: Str
+  tags: [Str] = []
+struct Project:
+  name: Str
+  issues: [Issue]
+  by_name: Map<Str, Issue> = Map()
+  last: Issue? = None
+
+fn project(name: Str) -> Arc<Project>:
+  var p = Project(name: name, issues: [])
+  for i in 0..3:
+    let x = Issue(id: i, title: "{name} {i}", tags: ["tag {i}", "all"])
+    p.issues.push!(x)
+    p.by_name.set!("key {i}", x)
+    p.last = x
+  Arc.new(p)
+fn show(a: Arc<Project>) -> Str:
+  let p = a.value
+  let of = p.issues.map(x => "{x.title}{x.tags}").join(" ")
+  "{p.name}: {of} {p.by_name.len()} {(p.by_name.get("key 1") ?? Issue(id: -1, title: "")).title} {if p.last is Issue then "last" else "none"}"
+
+# Every way to change what is in it. After each, the other handle still has the old value.
+fn changes(io: cap Stdio):
+  let old = project("a")
+  let before = show(old)
+  var a = old
+  a.value.name = "b"
+  assert show(old) == before and a.value.name == "b"
+  a = old
+  a.value.name += " and more"
+  a.value.issues[1].title += "!"
+  assert show(old) == before
+  a = old
+  a.value.issues.push!(Issue(id: 9, title: "new"))
+  assert a.value.issues.len() == 4 and show(old) == before
+  a = old
+  a.value.issues[0].tags[1] = "other"
+  assert show(old) == before
+  a = old
+  a.value.by_name.set!("key 1", Issue(id: 8, title: "eight"))
+  a.value.last = None
+  io.print(show(a))
+  assert show(old) == before
+  a = old
+  rename(&a.value.issues[2], "through inout")
+  rename_all(&a, "all of them")
+  io.print(show(a))
+  assert show(old) == before
+  a = old
+  let was = replace(&a.value.issues, [])
+  assert was.len() == 3 and a.value.issues.is_empty() and show(old) == before
+  a = old
+  a.value = Project(name: "whole", issues: [])
+  assert show(old) == before
+  a = old
+  let popped = a.value.issues.pop!()
+  assert(popped ?? Issue(id: -1, title: "")).id == 2 and show(old) == before
+  a = old
+  # The right side reads from the value that the left side is about to leave.
+  a.value.issues[0].title = a.value.issues[1].title + a.value.name
+  a.value.issues[1] = a.value.issues[0]
+  io.print(show(a))
+  assert show(old) == before
+  # Loops over what they change
+  a = old
+  for x in a.value.issues:
+    a.value.issues.push!(Issue(id: x.id + 10, title: x.title))
+  assert a.value.issues.len() == 6 and show(old) == before
+  a = old
+  var sum = 0
+  for i in 0..a.value.issues.len():
+    a.value.issues[i].id = i * 7
+    sum += a.value.issues[i].id
+  assert sum == 21 and show(old) == before
+  io.print(show(old))
+fn rename(x: inout Issue, title: Str):
+  x.title = title
+fn rename_all(a: inout Arc<Project>, title: Str):
+  for i in 0..a.value.issues.len():
+    a.value.issues[i].title = "{title} {i}"
+
+# Code that would take a part out of a value of its own at the last use must copy it here, because another handle still has the value.
+fn takes(io: cap Stdio):
+  let old = project("taken")
+  let before = show(old)
+  let a = old
+  let issues = a.value.issues
+  assert issues.len() == 3 and show(old) == before
+  let title = one(old).value.issues[0].title
+  let last = one(old).value.last
+  assert title == "taken 0" and last is Issue and show(old) == before
+  let b = old
+  let found = match b.value.last:
+    x: Issue -> x
+    None -> Issue(id: -1, title: "")
+  assert found.title == "taken 2" and show(old) == before
+  let c = old
+  let some = c.value.last ?? Issue(id: -1, title: "")
+  let d = old
+  let key = d.value.by_name.get("key 1") ?? Issue(id: -1, title: "")
+  let key2 = one(old).value.by_name["key 2"]
+  assert some.tags[0] == "tag 2" and key.title == "taken 1" and key2.title == "taken 2" and show(old) == before
+  var all = []
+  let e = old
+  for x in e.value.issues:
+    all.push!(x)
+  for x in one(old).value.issues:
+    all.push!(x)
+  assert all.len() == 6 and all[5].title == "taken 2" and show(old) == before
+  let made = Project(name: one(old).value.name, issues: one(old).value.issues)
+  assert made.issues[2].tags.len() == 2 and show(old) == before
+  let f = may(old, true)
+  if f is Arc<Project>:
+    assert take(f.value.issues) == 3
+  assert show(old) == before
+  assert(first(old) ?? "none") == "taken" and show(old) == before
+  let g = old
+  let part: [Issue] = if g.value.issues.len() > 1 then g.value.issues else []
+  assert part.len() == 3 and show(old) == before
+  io.print(show(old))
+fn one(a: Arc<Project>) -> Arc<Project>:
+  a
+fn may(a: Arc<Project>, yes: Bool) -> Arc<Project>?:
+  if yes then a else None
+fn first(a: Arc<Project>) -> Str?:
+  let name = may(a, true)?.value.name
+  name
+fn take(xs: sink [Issue]) -> Int:
+  xs.len()
+
+# One without another handle changes in place, and `is_same` tells whether two are one.
+fn same(io: cap Stdio):
+  var a = Arc.new([1, 2, 3])
+  let b = a
+  let first = a.is_same(b)
+  a.value.push!(4)
+  let c = a
+  io.print("{first} {a.is_same(b)} {a.is_same(c)} {a.value} {b.value}")
+  # In lists, maps, structs and each other
+  var parts = [Arc.new(["x"]), Arc.new(["y"])]
+  let same_parts = parts
+  let all = Arc.new(same_parts)
+  parts[1].value.push!("z")
+  io.print("{all.value[1].value} {parts[1].value} {all.value[0].is_same(parts[0])} {all.value[1].is_same(parts[1])}")
+  var deep = Arc.new(Arc.new(Arc.new("deep")))
+  let other = deep
+  deep.value.value.value += "er"
+  io.print("{deep.value.value.value} {other.value.value.value}")
+  var m = Map<Str, Arc<Int>>()
+  m.set!("n", Arc.new(1))
+  let n = m
+  m.set!("n", Arc.new(m["n"].value + 1))
+  io.print("{m["n"].value} {n["n"].value}")
+  let none: Arc<[Str]> = Arc.new([])
+  let small = Arc<Int?>.new(None)
+  io.print("{none.value.len()} {small.value ?? 0}")
+
+fn crashes(io: cap Stdio):
+  var a = project("kept")
+  let old = a
+  for i in 0..60:
+    let mine = a
+    let next = catch step(mine, i) else(c):
+      assert c.msg.contains("index")
+      continue
+    a = next
+  io.print("{a.value.issues.len()} {a.value.issues[a.value.issues.len() - 1].title} {show(old)}")
+fn step(from: Arc<Project>, i: Int) -> Arc<Project>:
+  var a = from
+  a.value.issues[0].title += "."
+  let before = a
+  a.value.issues.push!(Issue(id: i, title: "step {i}"))
+  if i % 3 == 1:
+    a.value.name = a.value.issues[1_000].title
+  if i % 5 == 0:
+    # A crash further inside leaves what this one has.
+    let inner = catch step(a, i * 3 + 1)
+    assert inner is Crash
+  return before if i % 4 == 0
+  a
+
+fn arenas(io: cap Stdio):
+  var a = Arc.new(["one"])
+  let old = a
+  arena s:
+    let long = "in an arena".replace("a", "aa", in: s)
+    a.value.push!("{long}!")
+    a.value[0] += long
+    let inside = Arc.new([long])
+    let too = inside
+    assert too.value[0].len() == a.value[1].len() - 1
+  io.print("{a.value} {old.value}")
+
+# Snapshots of a value that others change meanwhile. Both numbers and the text always belong together.
+struct Pair:
+  a: Int
+  b: Int
+  text: Str
+fn shared(threads: Bool, sync: cap Sync, io: cap Stdio):
+  let bad = AtomicInt.new(0)
+  var parts = []
+  for i in 0..8:
+    parts.push!(Arc.new(Pair(a: 0, b: 0, text: "number 0")))
+  let all = RwLock.new(parts)
+  let handed = Chan.new<Arc<Pair>>(4)
+  if threads:
+    with scope = Scope.threads()
+    work(all, handed, bad, 300)
+  else:
+    with scope = Scope.default()
+    work(all, handed, bad, 1500)
+  let sum = sync.read(all, xs => xs.fold(0, (n, x) => n + x.value.a))
+  io.print("{bad.load()} wrong, {sum} changes")
+fn work(all: RwLock<[Arc<Pair>]>, handed: Chan<Arc<Pair>>, bad: AtomicInt, each: Int, sync: cap Sync, scope: cap Scope):
+  for t in 0..8:
+    scope.spawn(fn():
+      for i in 0..each:
+        let k = (i * 7 + t) % 8
+        if i % 3 == 0:
+          sync.write(all, fn(xs: inout [Arc<Pair>]):
+            xs[k].value.a += 1
+            xs[k].value.text = "number {xs[k].value.a}"
+            xs[k].value.b += 1
+          )
+        else:
+          let mine = if i % 3 == 1 then sync.read(all, xs => xs[k]) else handed.try_recv() ?? sync.read(all, xs => xs[0])
+          let p = mine.value
+          if p.a != p.b or p.text != "number {p.a}":
+            let _ = bad.add(1)
+          let _ = handed.try_send(mine)
+    )
+
+fn main(io: cap Stdio, sync: cap Sync):
+  changes()
+  takes()
+  same()
+  crashes()
+  arenas()
+  shared(false)
+  shared(true)

@@ -385,7 +385,8 @@ void rt_show_fail(const char *pos) { rt_show_crash(pos); }
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
 
 typedef struct {
-  _Atomic int64_t handles; pthread_mutex_t lock; pthread_cond_t not_full, not_empty;
+  _Atomic int64_t handles; int64_t arc;  // one more than the size of the value of an `Arc`, and 0 in a channel
+  pthread_mutex_t lock; pthread_cond_t not_full, not_empty;
   _Atomic int64_t word;  // for AtomicInt
   int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
 } Chan;
@@ -399,10 +400,23 @@ void rt_chan_new(Chan **o, const char *pos, int64_t cap, int64_t size, void (*dr
   pthread_mutex_init(&c->lock, 0); pthread_cond_init(&c->not_full, 0); pthread_cond_init(&c->not_empty, 0);
   *o = c;
 }
+// The value of an `Arc`. Its handles are those of channels.
+typedef struct { _Atomic int64_t handles; int64_t arc; _Alignas(8) void (*drop)(void *); _Alignas(8) int64_t none; char value[]; } Arc;
+_Static_assert(__builtin_offsetof(Arc, value) == 32, "the compiler counts on this place");
+static Arc *arc_alloc(int64_t size, void (*drop)(void *)) { Arc *c = malloc(sizeof *c + size); if (!c) die_oom(); c->handles = 1; c->arc = size + 1; c->drop = drop; return c; }
+void rt_arc_new(Chan **o, void *v, int64_t size, void (*drop)(void *)) { Arc *c = arc_alloc(size, drop); memcpy(c->value, v, size); *o = (Chan *)c; }
+int64_t rt_arc_same(Chan **a, Chan **b) { return *a == *b; }
+void rt_arc_own(Chan **a, void (*copy)(void *, void *), Chan **old) {
+  Arc *c = (Arc *)*a; *old = 0; if (c->handles == 1) return;
+  Arc *n = arc_alloc(c->arc - 1, c->drop);
+  if (c->drop) { Arena *arena = rt_arena_set(0); copy(n->value, c->value); rt_arena_set(arena); } else memcpy(n->value, c->value, c->arc - 1);
+  *a = (Chan *)n; *old = (Chan *)c;
+}
 void rt_chan_copy(Chan **o, Chan **a) { Chan *c = *a; if (c) c->handles++; *o = c; }
 void rt_chan_drop(Chan **a) {
   Chan *c = *a;
   if (!c || --c->handles) return;
+  if (c->arc) { Arc *v = (Arc *)c; if (v->drop) v->drop(v->value); free(v); return; }
   if (c->drop) for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size);
   pthread_mutex_destroy(&c->lock); pthread_cond_destroy(&c->not_full); pthread_cond_destroy(&c->not_empty);
   free(c->slots); free(c);

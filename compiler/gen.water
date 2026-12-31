@@ -224,14 +224,18 @@ fn module_of(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
 
 # Finds a place. Its indexes are computed first, because they may run code that moves the place.
 fn loc(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
+  let ixs = first_indexes(&g, p, e)?
+  var next = 0
+  loc_at(&g, p, e, ixs, &next)
+
+fn first_indexes(g: inout Gen, p: Prog, e: Expr) -> [V] | Error:
   var ixs = []
   # Only variables can move. A constant is a new value at each use.
   let n = walk.root(e)
   if n is Name:
     if is_local(&g, n)?:
       indexes(&g, p, e, &ixs)?
-  var next = 0
-  loc_at(&g, p, e, ixs, &next)
+  ixs
 
 fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [V]) -> () | Error:
   match e.kind:
@@ -286,6 +290,19 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
   let kind = g.ts.kind(b.t)
+  if name == "value" and kind == STRUCT and g.ts.all[b.t].id == "::Arc":
+    let of = g.ts.part(b.t, 0)
+    if g.change and b.mutable:
+      let copy = if g.ts.heap(of) then g.copier!(of) else "0"
+      # What this statement has read from the old value stays until its end.
+      let old = g.slot!(8)
+      g.o!("call $rt_arc_own(l {b.addr}, l {copy}, l {old})")
+      g.temp!(g.val(g.ts.all[b.t].fields[0].ty, old, 0))
+    let cell = g.l!("loadl " + b.addr)
+    # After what `Arc` in runtime/rt.c has in front of the value
+    var l = b.part(of, g.add!(cell, 32))
+    l.counted = true
+    return l
   if kind == CAPS:
     let i = g.ts.member(b.t, name)
     if i >= 0:
@@ -416,6 +433,7 @@ fn place_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
     m: ast.Member:
       let t = place_type(&g, p, m.of[0])?
       g.notes.owner_at!(m.at, t)
+      return g.ts.part(t, 0) if m.name == "value" and g.ts.kind(t) == STRUCT and g.ts.all[t].id == "::Arc"
       let i = g.ts.field(t, m.name)
       return g.ts.all[t].fields[i].ty if i >= 0
       let k = g.ts.member(t, m.name)
@@ -1000,7 +1018,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
     # The parts go straight to the end of the text.
     let vs = parts_of(&g, p, text.parts)?
     return () if vs.len() < text.parts.len()
-    let l = loc(&g, p, a.target)?
+    let l = loc_to_change(&g, p, a.target)?
     if l.mutable and vs.all(v => v.t == STR or v.t == INT):
       # One text or number after the other: where its bytes are and how many, or the number and -1
       let all = g.slot!(16 * vs.len())
@@ -1034,7 +1052,11 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
         let n = g.fs[g.top].moved.len()
         g.fs[g.top].moved.swap!(i, n - 1)
         g.fs[g.top].moved.pop!()
-  let l = loc(&g, p, a.target)?
+    else if v.shared != OWN and v.t != STR and g.ts.heap(v.t):
+      # A copy of what the target is in, such as `n.kids.value[0] = n`, has to be made before the change.
+      if in_arc(&g, p, a.target):
+        v = own_of(&g, v, a.value)
+  let l = loc_to_change(&g, p, a.target)?
   if not l.mutable:
     return match walk.root(a.target):
       n: Name -> fail("E104", pos, "`" + n.s + "` cannot change; declare it with `var`, or take it as `inout`")
@@ -3824,7 +3846,7 @@ fn new_chan(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, pos
   let v = g.val(t, s, 0)
   g.temp!(v)
 
-# `Mutex.new(value)`, where the type can come from the value or from what the surrounding code expects
+# `Mutex.new(value)`, or the same of an `RwLock` or `Arc`, where the type can come from the value or from what the surrounding code expects
 fn new_lock(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
   return fail("E118", pos, "`{name}.new` takes 1 argument(s)") if args.len() != 1
   return fail("E118", args[0].value.pos, "`{name}.new` has no parameter `{args[0].label}`") if args[0].label != ""
@@ -3839,7 +3861,7 @@ fn new_lock(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg], wan
     v: V:
       # For an editor, the mistakes in std itself do not count.
       let of = g.ts.part(v.t, 0)
-      return fail("E105", args[0].value.pos, "a lock cannot hold `{g.ts.show(of)}`") if g.ts.scoped(of) or g.ts.holds(of)
+      return fail("E105", args[0].value.pos, (if name == "Arc" then "an `Arc`" else "a lock") + " cannot hold `{g.ts.show(of)}`") if g.ts.scoped(of) or g.ts.holds(of)
       v
 fn held(e: Error, pos: Pos) -> Error:
   if e.msg.starts_with("a channel cannot") then fail(e.code, pos, e.msg.replace("a channel", "a lock")) else e
@@ -4098,6 +4120,9 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
           vs[i] = sink_arg(&g, vs[i], re, in_map)?
         else if at >= 0:
           vs[i] = sink_arg(&g, vs[i], args[at].value, in_map)?
+  for i in 0..want.len():
+    if want[i].mode == ast.INOUT:
+      vs[i] = make_own(&g, p, vs[i])?
   # Nothing can leave this function between here and the call.
   for i in 0..want.len():
     if want[i].mode == ast.SINK:
@@ -4191,7 +4216,7 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
     u: ast.Un:
       if u.op == "&":
         if mode == ast.INOUT:
-          let l = place_for_change(&g, p, u.of[0])?
+          let l = place_to_pass(&g, p, u.of[0])?
           return g.val(l.t, l.addr, 0)
         match u.of[0].kind:
           ast.Call | ast.Try -> ()
@@ -4203,10 +4228,53 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
   return fail("E104", a.pos, "this parameter is `inout`; mark the argument with `&`") if mode == ast.INOUT
   let v = if want >= 0 then expr_ty(&g, p, a, want)? else expr(&g, p, a, ANY)?
   finished(&g, v, a)
+# An `&` argument that the code changes right after it
+fn changed(g: inout Gen, p: Prog, a: Expr) -> V | Error:
+  let v = argument(&g, p, a, ast.INOUT, ANY)?
+  make_own(&g, p, v)
+fn loc_to_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
+  let ixs = first_indexes(&g, p, e)?
+  owned(&g, p, e, ixs)
+fn owned(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
+  let before = replace(&g.change, true)
+  var next = 0
+  let l = loc_at(&g, p, e, ixs, &next)
+  g.change = before
+  l
 fn place_for_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
+  let ixs = first_indexes(&g, p, e)?
+  can_change(owned(&g, p, e, ixs)?, e)
+# The same for an argument, while others are still to come. `make_own` follows them.
+fn place_to_pass(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
+  let ixs = first_indexes(&g, p, e)?
+  var next = 0
+  let l = can_change(loc_at(&g, p, e, ixs, &next)?, e)?
+  if l.counted:
+    g.shared.push!(emit.Shared(top: g.top, addr: l.addr, place: e, ixs: ixs))
+  l
+fn make_own(g: inout Gen, p: Prog, v: sink V) -> V | Error:
+  var x = v
+  for i in 0..g.shared.len():
+    if g.shared[i].top == g.top and g.shared[i].addr == x.r:
+      let s = g.shared[i]
+      x.r = (owned(&g, p, s.place, s.ixs)?).addr
+      g.shared.swap!(i, g.shared.len() - 1)
+      g.shared.pop!()
+      break
+  x
+# Whether the place is in the value of an `Arc`
+fn in_arc(g: inout Gen, p: Prog, e: Expr) -> Bool:
+  match e.kind:
+    m: ast.Member:
+      return true if in_arc(&g, p, m.of[0])
+      return false if m.name != "value"
+      let t = place_type(&g, p, m.of[0])
+      t is Int and g.ts.kind(t) == STRUCT and g.ts.all[t].id == "::Arc"
+    i: ast.Index -> in_arc(&g, p, i.sides[0])
+    _ -> false
+fn can_change(l: Loc, e: Expr) -> Loc | Error:
   let n = walk.root(e) else:
     return fail("E104", e.pos, "`&` needs a variable, field or element")
-  let l = loc(&g, p, e)?
   if not l.mutable:
     return fail("E104", e.pos, "`" + n.s + "` cannot change; declare it with `var`, or take it as `inout`")
   if l.row != "":
@@ -4401,7 +4469,7 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
             no_amp(amp, pos)?
             g.call_mark = mark
             return new_chan(&g, p, types, args, w, pos)
-          if (n.s == "Mutex" or n.s == "RwLock") and m.name == "new" and known is prog.Found and known.module == 0:
+          if (n.s == "Mutex" or n.s == "RwLock" or n.s == "Arc") and m.name == "new" and known is prog.Found and known.module == 0:
             no_amp(amp, pos)?
             g.call_mark = mark
             return new_lock(&g, p, n.s, types, args, w, mem, pos)
@@ -4618,6 +4686,9 @@ fn indirect_args(g: inout Gen, p: Prog, args: [ast.Arg], modes: [Int], ts: [Int]
       vs[i] = consume(&g, vs[i], args[i].value)?
   for i in args.len()..ts.len():
     vs.push!(thread(&g, p, ts[i], what, pos)?)
+  for i in 0..args.len():
+    if modes[i] == ast.INOUT:
+      vs[i] = make_own(&g, p, vs[i])?
   var out = []
   for i in 0..vs.len():
     if modes[i] == ast.SINK:
@@ -4789,7 +4860,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
     recv = own
     recv.r = g.at_home!(own.t, own.r)
   else if changes:
-    let x = place_for_change(&g, p, b)?
+    let x = place_to_pass(&g, p, b)?
     if mem.found() and g.ts.ptr(x.t):
       join(&g, x.root, mem.reg, pos)?
     recv = g.val(x.t, x.addr, 0)
@@ -5295,7 +5366,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.jmp!(sent)
       g.place!(sent)
       return V(t: INT, r: r)
-    "lock_new" | "lock_set":
+    "lock_new" | "lock_set" | "arc_new":
       let at = args.len() - 1
       let x = expr_ty(&g, p, args[at].value, ret)?
       let v = consume(&g, x, args[at].value)?
@@ -5314,10 +5385,15 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       g.ts.finish!(p)
       let c = g.slot!(8)
       let drop = if g.ts.heap(ret) then g.helper!("drop", ret) else "0"
-      g.o!("call $rt_lock_new(l {c}, l {s}, l {g.ts.size(ret)}, l {drop})")
+      let make = if name == "arc_new" then "arc" else "lock"
+      g.o!("call $rt_{make}_new(l {c}, l {s}, l {g.ts.size(ret)}, l {drop})")
       let made = g.val(t, c, 0)
       return g.temp!(made)
     # Calls the function `args[1]` with the value of the lock `args[0]`. It takes the value `inout` if it may change it.
+    "arc_same":
+      let a = expr(&g, p, args[0].value, ANY)?
+      let b = expr(&g, p, args[1].value, ANY)?
+      return V(t: BOOL, r: g.l!("call $rt_arc_same(l {a.r}, l {b.r})"))
     "lock_run":
       let ch = expr(&g, p, args[0].value, ANY)?
       let f = expr(&g, p, args[1].value, ANY)?
@@ -5388,7 +5464,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let x = expr_ty(&g, p, args[1].value, ret)?
       let v = consume(&g, x, args[1].value)?
       g.take!(v)
-      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let l = changed(&g, p, args[0].value)?
       # The place of the variable, once more for its arena: the argument above only has the address.
       let root = place_root(&g, args[0].value)?
       var old = g.load!(ret, l.r)
@@ -5402,25 +5478,25 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       return g.temp!(out)
     # These four are for sorting: they move the bytes of an item, and nobody counts who owns it.
     "move_item":
-      let to = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let to = changed(&g, p, args[0].value)?
       let j = expr_ty(&g, p, args[1].value, INT)?
-      let from = argument(&g, p, args[2].value, ast.INOUT, ANY)?
+      let from = changed(&g, p, args[2].value)?
       let i = expr_ty(&g, p, args[3].value, INT)?
       return move_item(&g, types[1], to.r, j.r, from.r, i.r)
     "shift_item":
-      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let l = changed(&g, p, args[0].value)?
       let j = expr_ty(&g, p, args[1].value, INT)?
       let i = expr_ty(&g, p, args[2].value, INT)?
       return move_item(&g, types[1], l.r, j.r, l.r, i.r)
     # `n` items that are not there yet
     "room":
-      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let l = changed(&g, p, args[0].value)?
       let n = expr_ty(&g, p, args[1].value, INT)?
       g.o!("call $rt_list_new(l {l.r}, l {n.r}, l {str(g.ts.size(types[1]))})")
       return unit()
     # The list keeps its memory, but has no items any more.
     "forget":
-      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let l = changed(&g, p, args[0].value)?
       g.store_int!("0", g.add!(l.r, 8))
       return unit()
     "hash":
@@ -5435,7 +5511,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let v = expr(&g, p, a.value, ANY)?
       xs.push!(emit.Pass(t: v.t, r: v.r))
     else:
-      let v = argument(&g, p, a.value, ast.INOUT, ANY)?
+      let v = changed(&g, p, a.value)?
       xs.push!(emit.Pass(t: ARENA, r: v.r))
   let r = g.emit_call!("$rt_" + name, "", xs, ret)
   let v = g.val(ret, r, 0)
@@ -5718,7 +5794,7 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
       takes(2, args, m, pos)?
       return fail("E118", pos, "write `v.store(&list, at: i)`") if args[1].label != "" and args[1].label != "at"
       let i = expr_ty(&g, p, args[1].value, INT)?
-      let l = argument(&g, p, args[0].value, ast.INOUT, ANY)?
+      let l = changed(&g, p, args[0].value)?
       if g.ts.kind(l.t) != LIST or not g.ts.same(g.ts.part(l.t, 0), e):
         return fail("E100", args[0].value.pos, "`" + g.ts.show(t) + "` stores into `[" + g.ts.show(e) + "]`, not into `" + g.ts.show(l.t) + "`")
       let q = lanes_at(&g, p, l.r, i.r, t, pos)

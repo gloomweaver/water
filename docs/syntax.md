@@ -926,7 +926,45 @@ fn fill(issues: RwLock<[Issue]>, sync: cap Sync):
 * **Element types:** as in a channel, so no capabilities.
 * **Numbers:** For a counter, `AtomicInt` is enough: `AtomicInt.new(0)` with `load`, `store`, `add` and others. It needs no `Sync`.
 
-A channel fits better when values go from one task to another. A lock fits when many tasks look at the same data.
+A channel fits better when values go from one task to another. A lock fits when many tasks look at the same data. When they look for long, let them take an `Arc` out of the lock:
+
+#### Snapshots (`Arc<T>`)
+
+An `Arc<T>` has a value that many can have at the same time without copying it. `Arc.new(value)` makes one, and `a.value` is the value:
+
+```water
+struct Issue:
+  id: Int
+  title: Str
+struct Project:
+  issues: [Issue]
+
+# Takes a handle under the lock, and searches outside of it. No change waits for the search.
+fn search(id: Int, word: Str, projects: RwLock<[Arc<Project>]>, sync: cap Sync) -> [Int]:
+  let p = sync.read(projects, all => all[id])
+  p.value.issues.filter(x => x.title.contains(word)).map(x => x.id)
+
+# If a search still has this project, this copies the project, and the search goes on with the old one.
+fn rename(id: Int, at: Int, title: Str, projects: RwLock<[Arc<Project>]>, sync: cap Sync):
+  sync.write(projects, fn(all: inout [Arc<Project>]):
+    all[id].value.issues[at].title = title
+  )
+
+fn main(io: cap Stdio, sync: cap Sync):
+  let site = Project(issues: [Issue(id: 1, title: "slow search"), Issue(id: 2, title: "wrong color")])
+  let projects = RwLock.new([Arc.new(site)])
+  let before = sync.read(projects, all => all[0])
+  rename(0, 1, "slow color", projects)
+  io.print("{search(0, "slow", projects)}")  # [1, 2]
+  io.print(before.value.issues[1].title)  # wrong color
+```
+
+* **A value like others:** Copying an `Arc` copies a handle, whatever is in it. It still behaves like every other value in Water: whoever changes theirs changes nobody else's. So it needs no `Sync` and no lock, and tasks, channels and structs can have one.
+* **Changing it:** `a.value` is a place like a field, so `a.value.issues[1].title = "new"`, `a.value.issues.push!(x)` and `f(&a.value)` work if `a` is a `var` or `inout`. If others have the value, too, it is copied first, and only then. An `Arc` in a `let` cannot change (`E104`).
+* **One `Arc` for each part, not for each item:** A change copies the part that it is in, if a snapshot has it, and the list of the handles. So a list with 50,000 issues in one `Arc` is slow to change, and so is a list of 50,000 `Arc`s with one issue each. Put what belongs together into one, such as a project with its issues, or a few hundred items.
+* **What a copy costs:** `let old = a` in front of a change makes that change copy. Leave out copies that you do not need.
+* **Comparing:** `a.is_same(b)` tells whether two are handles of one value, without looking at it. To compare what is in them, write `a.value == b.value`.
+* **Memory:** The value is freed with the last handle. As long as a task has a snapshot, the old value stays, next to the new one.
 
 #### Waiting and Cancellation
 

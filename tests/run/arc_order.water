@@ -1,0 +1,78 @@
+# What an argument shares while a call is being prepared stays as it was, also when the call changes the same `Arc`.
+struct Node:
+  name: Str
+  kids: Arc<[Node]>
+struct Bag:
+  words: Map<Str, Str>
+  list: [Str]
+  fn put(self: inout Bag, s: Str, n: Int):
+    self.list.push!("{s} {n}")
+fn text(n: Int) -> Str:
+  "a text that is not short, number {n}"
+fn bag() -> Bag:
+  var words = Map<Str, Str>()
+  words.set!("one", text(1))
+  Bag(words: words, list: [text(2)])
+fn all(b: Bag) -> Str:
+  "{b.words["one"]}, {b.words.len()}, {b.list}"
+# Gives a copy away.
+fn keep<T>(a: Arc<T>, to: Chan<Arc<T>>) -> Int:
+  let _ = to.send(a)
+  7
+fn add(xs: inout [Str], n: Int):
+  xs.push!(text(n))
+fn note(b: inout Bag, xs: [Str], n: Int):
+  b.list = xs
+  b.list.push!(text(n))
+fn show(n: Node) -> Str:
+  "{n.name}({n.kids.value.map(show).join(" ")})"
+fn put(xs: inout [Node], x: sink Node):
+  xs.push!(x)
+fn work() -> Str:
+  let to = Chan.new<Arc<Bag>>(1)
+  var out = []
+  var a = Arc.new(bag())
+  let first = all(a.value)
+  a.value.words.set!("two", text(keep(a, to)))
+  out.push!("map {all((to.recv() ?? a).value) == first} {a.value.words.len()}")
+  a = Arc.new(bag())
+  a.value.words["one"] = text(keep(a, to))
+  out.push!("item {all((to.recv() ?? a).value) == first} {a.value.words["one"]}")
+  a = Arc.new(bag())
+  a.value.put!(text(3), keep(a, to))
+  out.push!("method {all((to.recv() ?? a).value) == first} {a.value.list.len()}")
+  a = Arc.new(bag())
+  add(&a.value.list, keep(a, to))
+  out.push!("argument {all((to.recv() ?? a).value) == first} {a.value.list.len()}")
+  a = Arc.new(bag())
+  let f = fn(xs: inout [Str], n: Int) -> ():
+    add(&xs, n)
+  f(&a.value.list, keep(a, to))
+  out.push!("function {all((to.recv() ?? a).value) == first} {a.value.list.len()}")
+  a = Arc.new(bag())
+  let xs = a.value.list
+  let b = a
+  note(&a.value, xs, keep(a, to))
+  out.push!("both {all((to.recv() ?? a).value) == first} {all(b.value) == first} {a.value.list.len()} {xs.len()}")
+  a = Arc.new(bag())
+  a.value.list.push!(text(keep(a, to)))
+  a.value.list[keep(Arc.new(bag()), Chan.new<Arc<Bag>>(1)) - 7] += "!"
+  out.push!("push {all((to.recv() ?? a).value) == first} {a.value.list}")
+  # A value that goes into itself is a copy of what it was.
+  var n = Node(name: "a", kids: Arc.new([]))
+  let m = n
+  n.kids.value.push!(m)
+  out.push!(show(n))
+  n.kids.value[0] = n
+  out.push!(show(n))
+  let k = n
+  put(&n.kids.value, k)
+  out.push!(show(n))
+  out.join("\n")
+fn main(io: cap Stdio):
+  io.print(work())
+  let again = catch:
+    work()
+  else(crash):
+    crash.msg
+  io.print("in a catch {again == work()}")

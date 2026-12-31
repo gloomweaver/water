@@ -3089,7 +3089,8 @@ static NOINLINE _Noreturn void raise_crash(void) {
 // ---- channels: a ring buffer that tasks share. A Water value is a handle, and the last one frees the channel.
 
 typedef struct Chan {
-  _Atomic int64_t handles; pthread_mutex_t lock; Line not_full, not_empty;
+  _Atomic int64_t handles; int64_t arc;  // as in `Arc`
+  pthread_mutex_t lock; Line not_full, not_empty;
   _Atomic int64_t word, waits;  // for AtomicInt and locks
   int closed; int64_t cap, head, n, size; void (*drop)(void *); char *slots;
   char *broken;  // where a crash left the value of a lock half changed
@@ -3105,19 +3106,64 @@ void rt_chan_new(Chan **o, const char *pos, int64_t cap, int64_t size, void (*dr
   pthread_mutex_init(&c->lock, 0);
   *o = c;
 }
-void rt_chan_copy(Chan **o, Chan **a) { Chan *c = *a; if (c) { c->handles++; Catch *k = here()->catch_; if (k) known(k, (uintptr_t)c | 1); } *o = c; }
+
+// The value of an `Arc`. Its handles are those of channels, and `arc` tells the two apart: one more than the size of the value, and 0 in a channel.
+//
+// The value never changes while there is a second handle, so nobody needs a lock. `home` is the catch whose heap has the memory of the value, or 0 if that is
+// outside of all. Only a value with a single handle can have a home, and it leaves it before there is a second one.
+typedef struct { _Atomic int64_t handles; int64_t arc; void (*drop)(void *); Catch *home; char value[]; } Arc;
+_Static_assert(__builtin_offsetof(Arc, value) == 32, "the compiler counts on this place");
+static Arc *arc_alloc(int64_t size, void (*drop)(void *)) {
+  Arc *c = heap_new(sizeof *c + size); if (!c) die_oom();
+  c->handles = 1; c->arc = size + 1; c->drop = drop; c->home = drop ? here()->catch_ : 0;
+  Catch *k = here()->catch_; if (k) known(k, (uintptr_t)c | 1);
+  return c;
+}
+static NOINLINE void arc_leave_home(Arc *c) { Side side = side_to(c->home); move_value(c->drop, c->value, &(Move){0}); side_back(side); c->home = 0; }
+// Moves the value at `v` into a new one.
+void rt_arc_new(Chan **o, void *v, int64_t size, void (*drop)(void *)) { Arc *c = arc_alloc(size, drop); memcpy(c->value, v, size); *o = (Chan *)c; }
+int64_t rt_arc_same(Chan **a, Chan **b) { return *a == *b; }
+// Before a change through the handle at `a`: if others have the value, too, this handle gets a copy of it. The old handle goes to `old`, because the statement
+// may still use what it has read from the old value.
+void rt_arc_own(Chan **a, void (*copy)(void *, void *), Chan **old) {
+  Arc *c = (Arc *)*a; *old = 0;
+  // A value from outside of this catch cannot change in place, because a crash would leave parts of this heap in it.
+  if (c->handles == 1 && (!c->drop || c->home == here()->catch_)) return;
+  Arc *n = arc_alloc(c->arc - 1, c->drop);
+  if (c->drop) { Arena *arena = rt_arena_set(0); copy(n->value, c->value); rt_arena_set(arena); } else memcpy(n->value, c->value, c->arc - 1);
+  *a = (Chan *)n; *old = (Chan *)c;
+}
+static void arc_free(Arc *c) {
+  if (c->drop && !c->home) { Side side = side_to(0); c->drop(c->value); side_back(side); }
+  // In the heap of another catch, everything goes at its end.
+  else if (c->drop && c->home == here()->catch_) c->drop(c->value);
+  heap_free(c);
+}
+
+void rt_chan_copy(Chan **o, Chan **a) {
+  Chan *c = *a; *o = c; if (!c) return;
+  if (c->arc && ((Arc *)c)->home) arc_leave_home((Arc *)c);
+  c->handles++; Catch *k = here()->catch_; if (k) known(k, (uintptr_t)c | 1);
+}
 void rt_chan_drop(Chan **a) {
   Chan *c = *a; if (!c) return;
   Here *h = here(); Catch *k = h->catch_;
   if (k) {
     Move *m = h->move_; uintptr_t me = (uintptr_t)c | 1;
-    if (m) { if (m->in) known(k, me); else { forgotten(k, me); if (m->to) known(m->to, me); } return; }
+    if (m && m->in) { known(k, me); return; }
+    if (m) {
+      forgotten(k, me); if (m->to) known(m->to, me);
+      // What is in it moves along.
+      Arc *v = (Arc *)c; if (c->arc && v->home) { v->drop(v->value); v->home = m->to; }
+      return;
+    }
     forgotten(k, me);
   }
   chan_leave(c);
 }
 static void chan_leave(Chan *c) {
   if (--c->handles) return;
+  if (c->arc) { arc_free((Arc *)c); return; }
   // What is in a channel belongs to no catch.
   if (c->drop && c->n && !c->broken) { Side here_ = side_to(0); for (int64_t i = 0; i < c->n; i++) c->drop(c->slots + (c->head + i) % c->cap * c->size); side_back(here_); }
   pthread_mutex_destroy(&c->lock);

@@ -148,7 +148,7 @@ void rt_worker_add(Str *key, Str *ir) {
   current_code = -1;
   if (!f) {
     // Only functions that need something outside are not in the list.
-    const char *what = strstr(why, "$rt_chan") ? "channels" : strstr(why, "$rt_ast") ? "code as a tree" : "what belongs to files, programs or the network"; char said[200];
+    const char *what = strstr(why, "$rt_chan") || strstr(why, "$rt_arc") ? "channels or an `Arc`" : strstr(why, "$rt_ast") ? "code as a tree" : "what belongs to files, programs or the network"; char said[200];
     int n = snprintf(said, sizeof said, "code for `eval` cannot use %s", what);
     timer(0); answer(client, INVALID, 0, said, n); return;
   }
