@@ -18,6 +18,8 @@ fixes things.
   `project.water` can be as narrow, and stays the limit. Water writes the needs of each function to `project.needs.water`, which belongs into git, and says so if an update needs more.
   See [docs/permissions.md](docs/permissions.md#projectwater).
 * `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part.
+* **Fix:** `web.failed(e)` showed visitors the message of an error that came from `http.get`, `post` or `send`, which can have the whole address of another server in it, and gave it the status 400. The answer
+  is now the status 502 and `Bad Gateway`. The program still gets the message. This was so in 0.6.0 and before.
 * **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
   holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
 * **Types of your own from others:** `type UserId = new Int` makes a type that is no `Int`. `UserId(7)` makes a value, `id.value` is what is inside, and `load(7)` and `load(OrderId(7))` are errors. Comparing,

@@ -22,11 +22,19 @@
 # The client uses a new connection for each request. Bodies are held in memory as a whole. Redirects are not followed.
 
 # `status` is what a server answers when a request is at fault.
-# `headers` go into that answer.
+# `headers` go into that answer. One that comes from `get`, `post` or `send` is about another server, so its `msg` is for the program, and
+# a visitor only gets the status 502.
 error HttpErr:
   msg: Str
   status: Int = 400
   headers: [Header] = []
+  private inner: Bool = false
+
+  # What a server answers with this error
+  fn response(self) -> Response:
+    let kind = Header(name: "Content-Type", value: "text/plain; charset=utf-8")
+    return Response(status: self.status, headers: [kind], body: "Bad Gateway\n") if self.inner
+    Response(status: self.status, headers: [kind, ..self.headers], body: self.msg + "\n")
 
 struct Header:
   name: Str
@@ -132,6 +140,12 @@ fn post(url: Str, body: Str, kind: Str, net: cap Net) -> Response | HttpErr | Ne
 
 # Any status is a success here, also 404 and 500.
 fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
+  match sent(req, limits):
+    e: HttpErr -> HttpErr(msg: e.msg, status: 502, inner: true)
+    e: NetError -> e
+    res: Response -> res
+
+fn sent(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   let to = parse_url(req.url)?
   return HttpErr(msg: "not a method: `" + req.method + "`") if not is_token(req.method)
   var headers = [Header(name: "Host", value: to.authority)]
