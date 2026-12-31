@@ -836,13 +836,17 @@ With `a + (b - a) / 2` it holds.
 * **[`all i in 0..n: ...`](syntax.md#all-and-any)** says that something is true for each number, or each item of a list, and `any` that it is for one of them. `xs.all(...)`,
   `xs.any(...)` and `xs.contains(x)` say it about a list, and `proof.all(0, n, i => ...)` and `proof.any` about numbers.
 * **All pairs or only neighbors:** `is_sorted` above compares every pair. The solver often needs that: with `all i in 0..xs.len() - 1: xs[i] <= xs[i + 1]` it would first have to find
-  out that this goes on from neighbor to neighbor, and gives up. In the running program it is the other way round: all pairs take long for a long list. In an `assume`
-  or `invariant`, nothing runs.
+  out that this goes on from neighbor to neighbor, and gives up. Code that runs is the other way round: all pairs take long for a long list. That
+  counts in an `assert`, and in `assume` and `invariant` only in tests.
 * **Loops:** a proof knows about a loop only what each `invariant` at the top level of its body says. Each has to be true when the loop starts, and still be true
   after a step if it was before. In a `for i in a..b`, that is so with `i = a` first and with the next `i` after each step, so it can say `out.len() == i`. A `for` that
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
 * **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
 * **In the program, nothing is left.** A proof is not a part of it, and `invariant` and `assume` do not run. Checks such as those of an index stay.
+* **`water test` checks each `invariant`,** also without Z3 and without a proof: at the start of every step, and once more when the loop's condition is false or its
+  items are used up. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
+  `return` it is not checked. An `invariant` with `all` looks at the whole range in every step. With 10,000 items that takes 0.1 s, and with 50,000 already 1.4 s, so
+  give such a loop short lists in tests.
 * **What a proof can use:** `Bool`, integers, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
   texts, floats, maps, groups of errors, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
 * **Time:** Z3 thinks about each question for up to 5 seconds. `proof.timeout(seconds: 30)` as the first line of a proof changes that. The time limit for macros holds for

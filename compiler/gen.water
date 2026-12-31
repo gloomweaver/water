@@ -903,12 +903,18 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       let locals = g.fs[g.top].locals.len()
       let c = expr_ty(&g, p, x.cond, BOOL)?
       let done = g.close!(from, c)
-      g.jnz!(done.r, body, end)
+      let rules = invariants(g, x.body)
+      let last = if rules.is_empty() then end else g.label!()
+      g.jnz!(done.r, body, last)
       g.place!(body)
       begin_loop(&g, end, top, before, locals)
       block(&g, p, x.body, DROP)?
       let broke = end_loop(&g)?
       g.jmp!(top)
+      if last != end:
+        g.place!(last)
+        block(&g, p, rules, DROP)?
+        g.jmp!(end)
       g.place!(end)
       let forever = match x.cond.kind:
         yes: Bool -> yes and not broke
@@ -1165,6 +1171,25 @@ fn next_round(g: Gen) -> () | Error:
     if at >= 0 and emit.moved_at(g.fs[g.top].loops[k].before, id) < 0:
       return fail("E107", ms[at].pos, "`" + g.fs[g.top].locals[i].name + "` is passed to a `sink` parameter in a loop, so the next round would find no value in it")
 
+# In a test: the lines with an `invariant` at the start of a loop's body, which also have to be true after its last step.
+# Those behind other lines can name what only these make.
+fn invariants(g: Gen, body: [Stmt]) -> [Stmt]:
+  var n = 0
+  while g.testing and n < body.len() and is_invariant(body[n]):
+    n += 1
+  body[0..n]
+fn is_invariant(s: Stmt) -> Bool:
+  let e = s.kind
+  if e is Expr:
+    let c = e.kind
+    if c is ast.Call:
+      let f = c.of[0].kind
+      return f is Name and f.s == "__invariant"
+    # A macro that gives one line
+    if c is ast.Do:
+      return c.body.len() == 1 and is_invariant(c.body[0])
+  false
+
 fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   let place = g.fs[g.top].place
   let top = g.label!()
@@ -1204,7 +1229,10 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   g.place!(top)
   let i = g.l!("loadl " + k)
   let n = g.cell!(head, 8)
-  g.jnz!(g.op!("w", "cultl {i}, {n}"), body, end)
+  # The item is only there during a step.
+  let rules = invariants(g, x.body).filter(r => not walk.of_block([r]).any(u => u.name.s == x.name.s))
+  let last = if rules.is_empty() then end else g.label!()
+  g.jnz!(g.op!("w", "cultl {i}, {n}"), body, last)
   g.place!(body)
   var item = l
   if info.kind == SOA:
@@ -1229,6 +1257,11 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   let j = g.l!("loadl " + k)
   g.store_int!(g.l!("add {j}, 1"), k)
   g.jmp!(top)
+  emit.cut(&g.fs[g.top].locals, mark)
+  if last != end:
+    g.place!(last)
+    block(&g, p, rules, DROP)?
+    g.jmp!(end)
   g.place!(end)
   emit.cut(&g.fs[g.top].locals, mark)
   ()
@@ -1247,7 +1280,9 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   let cmp = if open then "lt" else "le"
   g.store_int!(lo.r, k)
   let c = g.op!("w", "c{sign}{cmp}l {lo.r}, {hi.r}")
-  g.jnz!(c, body, end)
+  let rules = invariants(g, x.body)
+  let after = if rules.is_empty() then end else g.label!()
+  g.jnz!(c, body, after)
   g.place!(body)
   let i = g.l!("loadl " + k)
   bind_value(&g, x.name, V(t: lo.t, r: i))
@@ -1261,9 +1296,20 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   let j = g.l!("loadl " + k)
   let last = if open then g.l!("sub {hi.r}, 1") else hi.r
   g.store_int!(g.l!("add {j}, 1"), k)
-  g.jnz!(g.op!("w", "c{sign}ltl {j}, {last}"), body, end)
-  g.place!(end)
+  g.jnz!(g.op!("w", "c{sign}ltl {j}, {last}"), body, after)
   emit.cut(&g.fs[g.top].locals, mark)
+  if after != end:
+    # The number is now the next one, or still the first one if there was no step. Nothing comes after the largest of all.
+    g.place!(after)
+    if not open:
+      let some = g.label!()
+      g.jnz!(g.op!("w", "ceql {hi.r}, {if sign == "s" then "9223372036854775807" else "-1"}"), end, some)
+      g.place!(some)
+    bind_value(&g, x.name, V(t: lo.t, r: g.l!("loadl " + k)))
+    block(&g, p, rules, DROP)?
+    emit.cut(&g.fs[g.top].locals, mark)
+    g.jmp!(end)
+  g.place!(end)
   ()
 
 # The values of two operands. A bare number takes its type from the other side. With `strict` the types must agree.
@@ -5906,7 +5952,7 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
   if p.session and n.mark == prog.SYSTEM:
     return keep_variable(&g, p, args) if n.s == "__keep"
     return show_result(&g, p, args[0].value) if n.s == "__show"
-  let inside = module == 0 or n.s == "__assume" and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.test" and ["__pool_idle", "__pool_place", "__panic_at"].contains(n.s) or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
+  let inside = module == 0 or (n.s == "__assume" or n.s == "__invariant") and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.test" and ["__pool_idle", "__pool_place", "__panic_at"].contains(n.s) or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
   return intrinsic(&g, p, n.s[2..], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
@@ -6103,8 +6149,11 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
           g.o!("hlt")
         g.place!(yes)
         return unit()
-      let check = Expr(pos: pos, kind: ast.Call(of: [system(pos, "assert")], args: args))
-      return expr(&g, p, Expr(pos: pos, kind: ast.If(cond: [Expr(pos: pos, kind: false)], body: [Stmt(pos: pos, kind: check)], other: [])), ANY)
+      return never_run(&g, p, args)
+    "invariant":
+      return never_run(&g, p, args) if not g.testing
+      assertion(&g, p, args[0].value, args[0].value.pos, "invariant")?
+      return unit()
     "pool_new" | "pool_told" | "pool_take" | "pool_wait" | "pool_enter" | "pool_leave" | "pool_tell" | "pool_run" | "pool_idle":
       var given = []
       for a in args:
@@ -6482,11 +6531,17 @@ fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos
       never()
     "assert":
       takes(1, args, n.s, pos)?
-      assertion(&g, p, args[0].value, pos)?
+      assertion(&g, p, args[0].value, pos, "assertion")?
       unit()
     _ -> cast(&g, p, n, args, pos)
 
-fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
+# Checks that a condition is a `Bool`, and leaves nothing of it in the program.
+fn never_run(g: inout Gen, p: Prog, args: [ast.Arg]) -> V | Error:
+  let pos = args[0].value.pos
+  let check = Expr(pos: pos, kind: ast.Call(of: [system(pos, "assert")], args: args))
+  expr(&g, p, Expr(pos: pos, kind: ast.If(cond: [Expr(pos: pos, kind: false)], body: [Stmt(pos: pos, kind: check)], other: [])), ANY)
+# `what` failed if it is false: an assertion or an invariant.
+fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos, what: Str) -> () | Error:
   let ok = g.label!()
   let bad = g.label!()
   # Show both sides when a comparison fails.
@@ -6506,7 +6561,7 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
       let c = compare(&g, b.ops[i], z[0], z[1], a.pos)?
       g.jnz!(c.r, good, wrong)
       g.place!(wrong)
-      failed(&g, p, b.ops[i], z, pos)
+      failed(&g, p, what, b.ops[i], z, pos)
       g.place!(good)
     g.leave_call!()
     return ()
@@ -6522,13 +6577,13 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
     let c = expr_ty(&g, p, a, BOOL)?
     g.jnz!(c.r, ok, bad)
   g.place!(bad)
-  failed(&g, p, op, sides, pos)
+  failed(&g, p, what, op, sides, pos)
   g.place!(ok)
   ()
-# Ends the program after an `assert`, and shows both sides of the comparison `op` if there is one.
-fn failed(g: inout Gen, p: Prog, op: Str, sides: [V], pos: Pos):
+# Ends the program after an `assert` or `invariant`, and shows both sides of the comparison `op` if there is one.
+fn failed(g: inout Gen, p: Prog, what: Str, op: Str, sides: [V], pos: Pos):
   g.show_begin!()
-  g.show_lit!("assertion failed")
+  g.show_lit!("{what} failed")
   if op != "":
     g.show_lit!(": ")
     g.show!(sides[0].t, sides[0].r, true)

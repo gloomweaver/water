@@ -34,6 +34,8 @@ fixes things.
   [docs/library.md](docs/library.md#a-test-that-is-also-a-proof).
 * A proof can use methods of structs with type parameters, such as `Pool<Int>`, and `Int(x)` of a `Bool`.
 * Errors about an `invariant` name it: "the invariant `low <= high` is not always true when the loop starts".
+* `water test` checks each `invariant` of `std.proof` while the loop runs, and a wrong one makes the test fail with its line and values. Programs still leave them out. See
+  [docs/library.md](docs/library.md#proofs-stdproof).
 * `assume` of `std.proof` works in tests: inputs that do not fit are left out, and others are tried. Before, it did nothing there. See
   [docs/tests.md](docs/tests.md#which-values).
 * A macro with a `Typed` parameter can take any number of arguments before it, as in `macro proof(..about, f: Typed)`, and `Ast.resolve` finds functions in structs.
