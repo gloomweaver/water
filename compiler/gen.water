@@ -241,10 +241,13 @@ fn is_variable(g: inout Gen, e: Expr) -> Bool | Error:
 
 # The indexes of a place that `next` runs after, and may change what they came from
 fn settled_indexes(g: inout Gen, p: Prog, e: Expr, next: Expr) -> [V] | Error:
-  var ixs = first_indexes(&g, p, e)?
+  let ixs = first_indexes(&g, p, e)?
+  if walk.calls(next) then settled(&g, ixs) else ixs
+fn settled(g: inout Gen, given: sink [V]) -> [V]:
+  var ixs = given
   for i in 0..ixs.len():
     let v = ixs[i]
-    if g.ts.agg(v.t) and walk.calls(next):
+    if g.ts.agg(v.t):
       if g.ts.heap(v.t):
         ixs[i] = g.own!(v)
       else:
@@ -4248,9 +4251,16 @@ fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
         return g.own!(v)
       return g.own!(v) if l.id == 0 or l.lent != emit.NOTHING or not g.ts.heap(l.t)
       let key = prog.marked(n.s, n.mark)
-      for m in g.fs[g.top].multi:
+      for k in 0..g.fs[g.top].multi.len():
+        let m = g.fs[g.top].multi[k]
         if m.contains(key):
-          return fail("E106", e.pos, "`" + n.s + "` is passed to a `sink` parameter by this expression, so it cannot be used in it again")
+          let last = g.fs[g.top].last[k].filter(x => x.key == key)
+          if last.is_empty():
+            return fail("E106", e.pos, "`{n.s}` is passed to a `sink` parameter by this expression, so it cannot be used in it again")
+          if not last[0].at.contains(e.pos):
+            return fail("E106", e.pos, "`{n.s}` is passed to a `sink` parameter here, and a later part of the call uses it; let that part come first, or put it into a variable")
+          if last[0].held or last[0].open > 0:
+            return fail("E106", e.pos, "`{n.s}` is passed to a `sink` parameter here, and an earlier part of the call is still a part of it; put a copy into a variable first")
       let borrowed = g.borrowed(l.life, l.id)
       emit.add_moved(&g.fs[g.top].moved, [emit.Moved(id: l.id, pos: e.pos)])
       return g.own!(v) if not l.own or borrowed
@@ -4274,7 +4284,8 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
     _ -> ()
   return fail("E104", a.pos, "this parameter is `inout`; mark the argument with `&`") if mode == ast.INOUT
   let v = if want >= 0 then expr_ty(&g, p, a, want)? else expr(&g, p, a, ANY)?
-  finished(&g, v, a)
+  let x = done_with(&g, v, a)
+  finished(&g, x, a)
 # An `&` argument that the code changes right after it
 fn changed(g: inout Gen, p: Prog, a: Expr) -> V | Error:
   let v = argument(&g, p, a, ast.INOUT, ANY)?
@@ -4293,7 +4304,10 @@ fn place_at(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
   can_change(owned(&g, p, e, ixs)?, e)
 # The same for an argument, while others are still to come. `make_own` follows them.
 fn place_to_pass(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
-  let ixs = first_indexes(&g, p, e)?
+  var ixs = first_indexes(&g, p, e)?
+  let n = g.fs[g.top].last.len()
+  if n > 0 and not g.fs[g.top].last[n - 1].is_empty():
+    ixs = settled(&g, ixs)
   var next = 0
   let l = can_change(loc_at(&g, p, e, ixs, &next)?, e)?
   if l.counted:
@@ -4356,6 +4370,7 @@ fn exclusive(g: inout Gen, parts: [[Use]], late: [Late]) -> () | Error:
             busy.push!(k)
   g.fs[g.top].multi.push!(multi)
   g.fs[g.top].busy.push!(busy)
+  g.fs[g.top].last.push!([])
   ()
 struct Late:
   part: Int
@@ -4404,6 +4419,57 @@ fn finished(g: inout Gen, v: sink V, a: Expr) -> V | Error:
         return g.val(v.t, s, 0)
       return v
   v
+# Notes which variables the last part of a call may give away: those that nothing in the call changes. `done_with` has to follow
+# for each earlier part.
+fn exclusive_call(g: inout Gen, parts: [[Use]], late: [Late]) -> () | Error:
+  exclusive(&g, parts, late)?
+  let n = g.fs[g.top].multi.len() - 1
+  for key in g.fs[g.top].multi[n]:
+    var users = []
+    for i in 0..parts.len():
+      if parts[i].any(u => u.key() == key):
+        users.push!(i)
+    let at = parts[users[users.len() - 1]].filter(u => u.key() == key).map(u => u.name.pos)
+    var apart = true
+    for i in users:
+      for u in parts[i]:
+        # Names from a macro may all stand at the same place.
+        apart = apart and not (u.key() == key and (u.change or i != users[users.len() - 1] and at.contains(u.name.pos)))
+    if apart:
+      g.fs[g.top].last[n].push!(emit.LastPart(key: key, at: at, open: users.len() - 1))
+# The value of a part of a call. If it still is a part of a variable, no later part can give that variable away.
+fn done_with(g: inout Gen, value: sink V, e: Expr) -> V:
+  var v = value
+  let n = g.fs[g.top].last.len() - 1
+  return v if n < 0 or g.fs[g.top].last[n].is_empty()
+  let us = walk.of(e)
+  for i in 0..g.fs[g.top].last[n].len():
+    let x = g.fs[g.top].last[n][i]
+    if us.any(u => u.key() == x.key and not x.at.contains(u.name.pos)):
+      g.fs[g.top].last[n][i].open -= 1
+      if (g.ts.kind(v.t) == FN or g.ts.heap(v.t) and v.shared != OWN) and may_be_part(e, x.key):
+        g.fs[g.top].last[n][i].held = true
+      else if g.ts.agg(v.t) and not g.ts.heap(v.t):
+        let s = g.slot_for!(v.t)
+        g.store!(v.t, v.r, s)
+        v.r = s
+  v
+# The same for a receiver that is a place
+fn done_with_place(g: inout Gen, e: Expr):
+  let n = g.fs[g.top].last.len() - 1
+  return if n < 0 or g.fs[g.top].last[n].is_empty()
+  let us = walk.of(e)
+  for i in 0..g.fs[g.top].last[n].len():
+    let x = g.fs[g.top].last[n][i]
+    if us.any(u => u.key() == x.key and not x.at.contains(u.name.pos)):
+      g.fs[g.top].last[n][i].open -= 1
+      g.fs[g.top].last[n][i].held = x.held or may_be_part(e, x.key)
+# Whether a value that is not new may be a part of the variable `key`
+fn may_be_part(e: Expr, key: Str) -> Bool:
+  match e.kind:
+    m: ast.Member -> may_be_part(m.of[0], key)
+    i: ast.Index -> may_be_part(i.sides[0], key)
+    _ -> walk.of(e).any(u => u.key() == key)
 fn other_use(parts: [[Use]], but: Int, n: Name) -> Pos:
   for i in 0..parts.len():
     if i != but:
@@ -4505,7 +4571,7 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
         v = call_function(&g, p, f, args, mem, amp, pos)?
       else:
         no_amp(amp, pos)?
-        exclusive(&g, uses_of(args), late_of(args, 0))?
+        exclusive_call(&g, uses_of(args), late_of(args, 0))?
         v = global(&g, p, module, n, types, args, w, mem, pos)?
     m: ast.Member:
       let n = m.of[0].kind
@@ -4541,19 +4607,19 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
   let one = in_group(&g, p, m)?
   if one.s != "":
     no_amp(amp, pos)?
-    exclusive(&g, uses_of(args), late_of(args, 0))?
+    exclusive_call(&g, uses_of(args), late_of(args, 0))?
     return global(&g, p, g.fs[g.top].env.module, one, types, args, w, mem, pos)
   let k = module_of(&g, p, m.of[0])?
   if k >= 0:
     no_amp(amp, pos)?
-    exclusive(&g, uses_of(args), late_of(args, 0))?
+    exclusive_call(&g, uses_of(args), late_of(args, 0))?
     if not p.mods[k].decls.has(m.name) or k == 0 and g.fs[g.top].env.module != 0 and m.name.starts_with("native_"):
       return fail("E101", base.pos, "no function named `" + m.name + "` in that module")
     return global(&g, p, k, Name(s: m.name, mark: 0, pos: base.pos), types, args, w, mem, pos)
   let t = type_name(&g, p, m.of[0])?
   if t >= 0:
     no_amp(amp, pos)?
-    exclusive(&g, uses_of(args), late_of(args, 0))?
+    exclusive_call(&g, uses_of(args), late_of(args, 0))?
     return static_call(&g, p, t, m.name, types, args, mem, pos)
   var parts = [walk.of(m.of[0])]
   if amp:
@@ -4565,7 +4631,7 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
   var changed = late_of(args, 1)
   if amp:
     changed.append!(late(m.of[0], 0))
-  exclusive(&g, parts, changed)?
+  exclusive_call(&g, parts, changed)?
   method(&g, p, m, types, args, amp, mem, pos)
 
 # Calls a function value.
@@ -4574,14 +4640,15 @@ fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, am
   var parts = [walk.of(f)]
   for a in args:
     parts.push!(walk.of(a.value))
-  exclusive(&g, parts, late_of(args, 1))?
+  exclusive_call(&g, parts, late_of(args, 1))?
   g.task_ok = false
   let n = f.kind
   if n is Name:
     let l = local_of(&g, n)?
     g.task_ok = l.found() and l.task
   let v = expr(&g, p, f, ANY)?
-  call_value(&g, p, v, args, mem, pos)
+  let x = done_with(&g, v, f)
+  call_value(&g, p, x, args, mem, pos)
 
 # What a binding can give to calls around it
 struct Giver:
@@ -4906,13 +4973,16 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
     let own = g.own!(g.read!(l))
     recv = own
     recv.r = g.at_home!(own.t, own.r)
+    done_with_place(&g, b)
   else if changes:
     let x = place_to_pass(&g, p, b)?
     if mem.found() and g.ts.ptr(x.t):
       join(&g, x.root, mem.reg, pos)?
     recv = g.val(x.t, x.addr, 0)
+    done_with_place(&g, b)
   else:
-    recv = g.read!(l)
+    let v = g.read!(l)
+    recv = done_with(&g, v, b)
   run(&g, p, f, types, recv, b, args, mem, pos)
 
 fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
@@ -4950,6 +5020,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
         let x = local_of(&g, n)?
         g.task_ok = x.found() and x.task
       _ -> ()
+  done_with_place(&g, b)
   g.task_uses = []
   let xs = indirect_args(&g, p, args, modes, ts, m, pos)?
   let rec = g.load!(t, l.addr)
@@ -5331,7 +5402,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
       let t = g.ts.ty_in!(p, ty, vars.env(m, -1), a.pos)?
       v = expr_ty(&g, p, a, t)?
     unify(&g, p, ty, v.t, &vars, m)
-    vs.push!(v)
+    vs.push!(done_with(&g, v, a))
   let open = vars.missing()
   return fail("E113", pos, "cannot tell what `{open}` is; write `{name}<...>(...)`") if open != ""
   let t = g.ts.struct_of!(p, m, name, vars.types)

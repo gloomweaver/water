@@ -19,6 +19,8 @@ fixes things.
 
 **New:**
 
+* The last part of a call can give a variable away that the parts before it have read, as in `parts[x.id % 2].put!(x)`. It was the error `E106`. See
+  [docs/syntax.md](docs/syntax.md).
 * `s[a..]` is the part of a text or a list from `a` to the end.
 * A line of `command` in `std.cli` can say more: `"--name"` for other or several names of a flag, `no` for the opposite such as `--no-color`, and `by size` for a function of yours that reads the value.
   `on name:` runs code for a flag that is no field, `var` is a field that only this code changes, and `Bool?` tells a flag that was not given from one that is off. `cli.UsageErr` says what is wrong
