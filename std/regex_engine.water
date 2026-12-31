@@ -2,6 +2,7 @@
 
 # What `std.regex` searches with: a pattern's tree becomes an automaton that reads bytes (`Nfa`). `Dfa` finds where a match ends or
 # starts with one table lookup for each byte, and `Matcher` finds its groups.
+import std.bytes
 import std.regex_sets as ranges
 import std.regex_syntax as syntax
 
@@ -409,7 +410,7 @@ fn all_dead(n: Nfa, text: Str) -> Dead:
   d
 
 struct Dfa:
-  classes: [U8]  # of each byte. Bytes of a class do the same everywhere.
+  classes: Array<U8, 256>  # of each byte. Bytes of a class do the same everywhere.
   samples: [Int]  # one byte of each class, and -1 for the end of the text
   width: Int
   table: [I32] = []
@@ -427,6 +428,7 @@ struct Dfa:
   remember: Bool = false  # for many searches in one text
   dead: Dead = Dead()
   stop: Int = -1  # the byte at which `find` gave up
+  near: Bool = false  # whether `find_line` found the last match soon
 
   fn new(n: Nfa, back: Bool) -> Dfa:
     var edge: [Bool] = []
@@ -438,12 +440,12 @@ struct Dfa:
     if n.places:
       for c in [10, 11, 13, 14, 48, 58, 65, 91, 95, 96, 97, 123, 128]:
         edge[c] = true
-    var classes: [U8] = []
+    var classes = Array<U8, 256>.new(0)
     var samples = [0]
     for c in 0..256:
       if c > 0 and edge[c]:
         samples.push!(c)
-      classes.push!(U8(samples.len() - 1))
+      classes[c] = U8(samples.len() - 1)
     samples.push!(-1)
     var d = Dfa(classes: classes, samples: samples, width: samples.len(), seen: n.states.map(_ => 0), back: back)
     d.reset!()
@@ -614,6 +616,87 @@ struct Dfa:
     self.dead.keep!()
     last
 
+  # `find` with `early`, for a pattern that never matches a newline and a `from` where a line starts. Where matches are rare, it reads four places
+  # at once, because each step has to wait for the one before.
+  fn find_line(self: inout Self, n: Nfa, text: Str, from: Int) -> Int:
+    let e = if self.near then self.find!(n, text, from, true, false) else self.find_far!(n, text, from)
+    self.near = e != NONE and (if e == UNSURE then self.stop else e) - from < LANE
+    e
+  fn find_far(self: inout Self, n: Nfa, text: Str, from: Int) -> Int:
+    var at = from
+    var ends = [line_after(text, at)]
+    while ends[ends.len() - 1] >= 0:
+      if self.is_full():
+        self.reset!()
+      let width = self.width
+      let first = self.start!(n, if at == 0 then FIRST else NEWLINE, false) * width
+      let other = self.start!(n, NEWLINE, false) * width
+      var states = [first, other, other, other]
+      var i = 0
+      if ends.len() == 4:
+        let len = min(min(ends[0] - at, ends[1] - ends[0]), min(ends[2] - ends[1], ends[3] - ends[2]))
+        i = self.four!(n, text[at..at + len], text[ends[0]..ends[0] + len], text[ends[1]..ends[1] + len], text[ends[2]..ends[2] + len], &states)
+      # The rest of each, in order
+      for k in 0..ends.len():
+        let start = if k == 0 then at else ends[k - 1]
+        let v = self.quiet!(n, text, start + i, ends[k], states[k])
+        continue if v >= 0
+        return self.stop if v <= MATCHED
+        return UNSURE if v == QUIT
+        let before = bytes.rfind(text[start..self.stop], 10)
+        return self.find!(n, text, if before is Int then start + before + 1 else start, true, false)
+      at = ends[ends.len() - 1]
+      let b = line_after(text, at)
+      let c = line_after(text, b)
+      let d = line_after(text, c)
+      ends = [b, c, d, line_after(text, d)]
+    self.find!(n, text, at, true, false)
+  # Reads four texts of the same length up to the first byte at which something else happens than going to the next state, and returns its number.
+  fn four(self: inout Self, n: Nfa, a: Str, b: Str, c: Str, d: Str, states: inout [Int]) -> Int:
+    var u = states[0]
+    var v = states[1]
+    var w = states[2]
+    var x = states[3]
+    var i = 0
+    while i < a.len():
+      let iu = u +% Int(self.classes[Int(a[i])])
+      let iv = v +% Int(self.classes[Int(b[i])])
+      let iw = w +% Int(self.classes[Int(c[i])])
+      let ix = x +% Int(self.classes[Int(d[i])])
+      var nu = Int(self.table[iu])
+      var nv = Int(self.table[iv])
+      var nw = Int(self.table[iw])
+      var nx = Int(self.table[ix])
+      if nu | nv | nw | nx < 0:
+        nu = self.next!(n, iu)
+        nv = self.next!(n, iv)
+        nw = self.next!(n, iw)
+        nx = self.next!(n, ix)
+        break if nu | nv | nw | nx < 0
+      u = nu
+      v = nv
+      w = nw
+      x = nx
+      i += 1
+    states = [u, v, w, x]
+    i
+  # The same for one text. Returns what happened, or 0 at the end. `stop` says where.
+  fn quiet(self: inout Self, n: Nfa, text: Str, from: Int, to: Int, state: Int) -> Int:
+    var s = state
+    for i in from..to:
+      let k = s +% Int(self.classes[Int(text[i])])
+      s = Int(self.table[k])
+      if s < 0:
+        s = self.next!(n, k)
+        if s < 0:
+          self.stop = i
+          return s
+    0
+  # What the entry at this place of the table is, once it is known. If there are too many states, it stays unknown.
+  fn next(self: inout Self, n: Nfa, i: Int) -> Int:
+    let v = Int(self.table[i])
+    if v == UNKNOWN and not self.is_full() then self.entry!(n, i / self.width, i % self.width) else v
+
   # Where the longest match that ends at `end` starts, but not before `least`. NONE and UNSURE are as for `find`.
   fn find_back(self: inout Self, n: Nfa, text: Str, end: Int, least: Int) -> Int:
     if self.is_full():
@@ -639,6 +722,14 @@ struct Dfa:
       id = v / self.width
       i -= 1
     last
+
+const LANE = 1024  # how much `find_line` reads at each of its places
+# Where the first line starts after the next `LANE` bytes, or -1 if that is not near
+fn line_after(text: Str, i: Int) -> Int:
+  let from = i + LANE
+  return -1 if i < 0 or from >= text.len()
+  let k = bytes.find(text[from..min(text.len(), from + 4 * LANE)], 10)
+  if k is Int then from + k + 1 else -1
 
 fn kind_of(c: Int) -> Int:
   if c == 10 then NEWLINE else if c == 13 then RETURN else if c > 127 then FOREIGN else if is_word(c) then WORD else OTHER
