@@ -68,6 +68,37 @@ fn visit(l: Listener, way: Str, signs: Signs, net: cap Net) -> Str | NetError | 
   net.stop(other)
   said + "{fine} others"
 
+# The server is cancelled when it has just accepted a connection, so the task for it never begins. The connection closes all the same.
+fn cancelled(l: Listener, net: cap Net) -> Str | NetError:
+  let real = net
+  let accepted = AtomicInt.new(0)
+  let over = AtomicInt.new(0)
+  let c = net.connect("127.0.0.1", l.port, 5.s)?
+  with scope = Scope.default()
+  scope.spawn(fn():
+    with net = Net:
+      fn accept(l: Listener, timeout: Int) -> Conn | None | NetError:
+        let c = real.accept(l, timeout)
+        accepted.store(1)
+        # Waiting in any other way would end this task here.
+        while over.load() == 0:
+          ()
+        c
+      fn stop(l: Listener):
+        real.stop(l)
+    with app = http.App:
+      fn handle(req: http.Request) -> http.Response:
+        http.Response(body: "hello")
+    let _ = http.serve(l, http.Limits(tasks: 100, timeout: 20.s), app, net)
+  )
+  while accepted.load() == 0:
+    ()
+  scope.cancel()
+  over.store(1)
+  let end = net.read(c, 1000)
+  net.close(c)
+  if end? == "" then "closed" else "an answer"
+
 fn main(io: cap Stdio, net: cap Net) -> () | NetError:
   let real = net
   for way in ["close", "twice", "finish"]:
@@ -100,3 +131,5 @@ fn main(io: cap Stdio, net: cap Net) -> () | NetError:
         let _ = signs.go.recv()
         http.Response(body: "hello")
     http.serve(l, http.Limits(tasks: 100, timeout: 20.s), app, net)?
+  let l = net.listen("127.0.0.1", 0)?
+  io.print("cancelled: {cancelled(l)}")

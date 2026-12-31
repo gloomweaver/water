@@ -1282,7 +1282,7 @@ typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t runn
 // Stands at the top of its own stack.
 typedef struct Task {
   struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; int quiet, last; _Atomic(struct Held *) held;
-  int64_t conn; struct Desc *desc; int fd, again, why, keeps; int64_t limit;  // for a task that has a connection, see `rt_net_again`
+  int64_t conn; struct Desc *desc; int fd, again, why, keeps; int64_t limit, gives;  // for a task that has a connection, see `rt_net_again`
   char mine[offsetof(Here, runner_)];
 #ifdef FIBER_ASAN
   void *fake;
@@ -2044,7 +2044,8 @@ static int task_wait_fd(int fd, Desc *d, int out, int64_t end) {
 
 // Only `std.http` calls these two. This task has the connection, which gets closed if the task has to end early. Returns 0 the first time, then 1 if
 // there is something to read, or it is worth a try, and 2 if the time limit of the connection was over.
-int64_t rt_net_task(int64_t id) { Task *t = parkable(); if (!t) return 0; t->conn = id; return t->why; }
+// With a negative number, the next task that this one spawns gets the connection, also if it has to end before it begins.
+int64_t rt_net_task(int64_t id) { Task *t = parkable(); if (!t) return 0; if (id < 0) { t->gives = -id; return 0; } t->conn = id; return t->why; }
 static int again_ready(Task *t);
 // After its function returned, this task begins again with the same one, as soon as there is something to read. Returns 0 where that does not work.
 int64_t rt_net_again(void) { Task *t = parkable(); return t && !t->pool && again_ready(t); }
@@ -3030,6 +3031,7 @@ void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) {
   if (s->threads) { thread_new(s, run, &mine); return; }
   pthread_once(&tasks_once, tasks_start);
   Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
+  Task *me = parkable(); if (me && me->gives) { t->conn = me->gives; me->gives = 0; }
   t->f = mine; t->run = run; t->in = s; t->pool = s->pool; t->quiet = here()->quiet_; t->last = late(); if (t->pool) t->id = slot_new(t);
   t->sp = first_frame((char *)t, t, task_main, rt_task_entry);
   pthread_mutex_lock(&s->lock); s->running++; pthread_mutex_unlock(&s->lock);

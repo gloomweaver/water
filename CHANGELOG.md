@@ -69,6 +69,7 @@ fixes things.
 * `Mutex<T>` and `RwLock<T>` hold values that tasks share and change. The new `cap Sync` opens them for the time of a function: `sync.lock(m, f)`, `sync.read(m, f)`,
   `sync.write(m, f)` and `sync.set(m, value)`. A second lock inside of `f`, printing and sleeping do not compile. A crash in `lock` or `write` breaks the lock until `set`, and one in
   `read` does not. One long `read` does not hold up the others when a change waits. See [docs/syntax.md](docs/syntax.md#shared-values-cap-sync).
+* `scope.cancel()` or a crash around `http.serve` left connections open whose task had not begun yet.
 * While all cores were busy, a ready task could be forgotten for seconds: behind a task that computes for long, or in the queue of a thread that went to rest. Now other threads take it.
 * A task that waits at a channel keeps its place when it wakes up and somebody else was faster. It went to the end of the line before, so an unlucky one waited several rounds.
 * Tasks that write to standard error at the same time no longer wait for each other. A line is one system call in place of two.
