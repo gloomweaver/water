@@ -74,6 +74,7 @@ fn in_file(f: File, facts: Facts) -> Found:
   # One after the other, because each can be about what the one before has just changed.
   var out: [Change] = []
   divisions(f, facts, f.top, out!)
+  branches(f, facts, f.top, out!)
   if out.is_empty():
     for e in facts.errors:
       at_error(f, e, f.top, out!)
@@ -98,6 +99,24 @@ fn divisions(f: File, facts: Facts, n: Node, out: inout [Change]):
       if unit != "" and value(f, facts, left).time:
         put(out!, [replaced(f, ks[i + 1], unit)])
     divisions(f, facts, k, out!)
+
+# `if on then clock.now() else 0` was a number, and would be a `Duration | Int`. A `0` in one branch is a time if another branch is one.
+fn branches(f: File, facts: Facts, n: Node, out: inout [Change]):
+  let ks = n.kids
+  var all: [[Node]] = []
+  for i in 0..ks.len():
+    branches(f, facts, ks[i], out!)
+    if ks[i].kind == reader.ID and (ks[i].text == "then" or ks[i].text == "else"):
+      var to = i + 1
+      while to < ks.len() and (binds(ks[to]) > 0 or is_sign(ks, to)):
+        to += 1
+      if to > i + 1:
+        all.push!(ks[i + 1..to])
+  if all.any(b => value(f, facts, b).time):
+    for b in all:
+      let n = b[b.len() - 1]
+      if b.len() == 1 and is_whole(n) or b.len() > 2 and b[b.len() - 2].is_op("*") and unit_of(n) != "" and not value(f, facts, b).time:
+        put(out!, to_time(f, b))
 
 # A time prints as `1.5s` now, and as its nanoseconds before.
 fn texts(f: File, facts: Facts, n: Node, out: inout [Change], notes: inout [change.Note]):
