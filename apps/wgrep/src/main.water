@@ -21,6 +21,7 @@ cap Search = Stdio + Fs + Clock + Proc + pcre.Pcre
 
 # What all tasks share
 struct Shared:
+  threads: Int
   jobs: Chan<Batch>
   pending: AtomicInt = AtomicInt.new(0)  # batches that are not finished
   idle: AtomicInt = AtomicInt.new(0)  # tasks that wait for a batch
@@ -77,8 +78,9 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
   let p = settings.settle(a, io, fs, env, proc)?
   let o = walk.options(p.a, p.cwd, io.stream(1), fs, env, io)?
   return 1 if not p.possible
-  let tasks = if a.sort != "" or p.one then 1 else if a.threads > 0 then a.threads else min(env.cores(), 12)
-  let sh = Shared(jobs: Chan.new<Batch>(256), turn: Chan.new<Int>(1), stats: Chan.new<output.Stats>(tasks + 1))
+  let threads = if a.threads > 0 then a.threads else min(env.cores(), 12)
+  let tasks = if a.sort != "" or p.one then 1 else threads
+  let sh = Shared(threads: threads, jobs: Chan.new<Batch>(256), turn: Chan.new<Int>(1), stats: Chan.new<output.Stats>(tasks + 1))
   let _ = sh.turn.send(0)
   if a.sort != "" and (a.sort != "path" or a.reverse):
     sorted(p, o, sh)
@@ -328,23 +330,31 @@ fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: 
   if p.map:
     with whole = Arena.new()
     let text = fs.map(path, in: whole)?
-    return mapped(p, sh, me!, w!, text, named, io)
+    return mapped(p, sh, me!, w!, text, path, named, io, fs)
+  if p.split and sh.threads > 1:
+    let info = fs.info(path)?
+    if info.is_file and info.size >= SPLIT:
+      with whole = Arena.new()
+      let text = fs.map(path, in: whole)?
+      # With a zero, it matters how the file is read.
+      if not encodings.is_coded(p.a.encoding, text) and (p.a.as_text or bytes.find(text, 0) is None):
+        return mapped(p, sh, me!, w!, text, path, named, io, fs)
   let f = fs.open(path)?
   input.file = f
   let hit = file(p, sh, me!, w!, buf!, input!, named, io, fs)
   fs.close(f)
   hit
-fn mapped(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: Str, named: Bool, io: cap Stdio, c: cap pcre.Pcre) -> Bool:
+fn mapped(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: Str, path: Str, named: Bool, io: cap Stdio, fs: cap Fs, c: cap pcre.Pcre) -> Bool:
   let coded = encodings.is_coded(p.a.encoding, text)
   return search.all_of(p, w!, me.out!, if coded then encodings.decoded(p.a.encoding, text) else text, named) if p.multi or coded
   var s = search.start(p, named)
   let zero = s.zero_in!(me.out!, text[0..min(search.PART, text.len())], 0)
   # In steps, so that what was found can be printed in between
   var end = if zero is Int and s.quit then text.len() else 0
+  if p.split and sh.threads > 1 and zero is None and text.len() >= SPLIT:
+    end = split(p, sh, me!, s!, text, path, named, io, fs)
   while end < text.len():
-    let next = min(text.len(), end + WHOLE)
-    let more = bytes.find(text[next..], p.term)
-    end = if more is Int then next + more + 1 else text.len()
+    end = next_end(p, text, end)
     break if not s.step!(p, w!, me.out!, text[0..end])
     if me.out.alone and me.out.text.len() > ENOUGH:
       me.out.gone += me.out.text.len() - me.out.start
@@ -352,6 +362,110 @@ fn mapped(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text:
       me.out.start = 0
       break if sh.stop.load() == 1
   search.finish(p, me.out!, s)
+fn next_end(p: plan.Plan, text: Str, from: Int) -> Int:
+  let next = min(text.len(), from + WHOLE)
+  let more = bytes.find(text[next..], p.term)
+  if more is Int then next + more + 1 else text.len()
+
+# ---- one file for several tasks, with `--split-files`
+
+const SPLIT = 4.mb  # Smaller files are not worth it.
+
+# Some whole lines of a file
+struct Part:
+  n: Int
+  from: Int
+  to: Int
+  # The number of its first line comes from the task that has the part before, and that of the next part goes to the task that has it.
+  first: Chan<Int>
+  next: Chan<Int>
+struct Done:
+  part: Part
+  s: search.Search
+  out: output.Output
+  same: Bool
+  more: Bool
+
+# Searches a file from its start with several tasks, and puts together what they find. Returns how far it got: after a zero, the rest is for one task.
+fn split(p: plan.Plan, sh: Shared, me: inout Worker, s: inout search.Search, text: Str, path: Str, named: Bool, io: cap Stdio, fs: cap Fs, c: cap pcre.Pcre) -> Int:
+  let ahead = 2 * sh.threads  # how many parts there are at a time, so that not all of the output is in memory
+  let parts = Chan.new<Part>(ahead)
+  let done = Chan.new<Done>(ahead)
+  let size = text.len()
+  let shown = me.out.path
+  let url = me.out.url
+  let over = AtomicInt.new(0)
+  var early: [Done] = []  # parts for which one before is missing
+  var number = Chan.new<Int>(1)
+  let _ = number.send(1)
+  var given = 0
+  var taken = 0
+  var from = 0
+  var end = 0
+  var tasks = 0
+  with scope: Scope = Scope.threads()
+  while true:
+    # In a folder, the other tasks have files of their own until they are idle.
+    let free = if sh.pending.load() == 0 then sh.threads else sh.idle.load() + 1
+    while tasks < min(min(free, sh.threads), size / WHOLE + 1):
+      scope.spawn search_parts(p, path, size, shown, url, named, parts, done, over)
+      tasks += 1
+    while given < taken + ahead and from < text.len() and over.load() == 0:
+      let next = Chan.new<Int>(1)
+      let to = next_end(p, text, from)
+      let _ = parts.send(Part(n: given, from: from, to: to, first: number, next: next))
+      number = next
+      from = to
+      given += 1
+    break if taken == given
+    let new = done.recv() else:
+      break
+    early.push!(new)
+    while true:
+      let i = early.position(d => d.part.n == taken) else:
+        break
+      early.swap!(i, early.len() - 1)
+      let d = early.pop!() else:
+        break
+      taken += 1
+      if not d.same:
+        over.store(1)  # One task goes on, with the text that is there already.
+      continue if over.load() == 1
+      me.out.join!(p, d.out)
+      s.join!(d.s, d.part.from)
+      end = if d.more then d.part.to else text.len()
+      if me.out.alone and me.out.text.len() > ENOUGH:
+        me.out.gone += me.out.text.len() - me.out.start
+        me.stats.printed += flush(p, sh, me.out!, io)
+        me.out.start = 0
+      if not d.more or s.zero >= 0 or sh.stop.load() == 1:
+        over.store(1)
+  parts.close()
+  if sh.stop.load() == 1 then text.len() else end
+fn search_parts(p: plan.Plan, path: Str, size: Int, shown: Str, url: Str, named: Bool, parts: Chan<Part>, done: Chan<Done>, over: AtomicInt, fs: cap Fs, c: cap pcre.Pcre):
+  var w = p.re.work()
+  # Every task has the file in its memory by itself, because a text that belongs to an arena would be copied.
+  with whole = Arena.new()
+  let all = fs.map(path, in: whole)
+  let text = if all is Str then all else ""
+  while true:
+    let part = parts.recv() else:
+      break
+    let same = text.len() == size  # nobody has changed the file
+    let piece = if same then text[part.from..part.to] else ""
+    var s = search.start(p, named)
+    var next = 1
+    if p.numbers:
+      let lines = bytes.count(piece, p.term)
+      s.number = part.first.recv() ?? 1
+      next = s.number + lines
+      let _ = part.next.send(next)
+    s.base = part.from
+    var out = output.Output(path: shown, url: url, fresh: false, begun: true)
+    let more = over.load() == 0 and same and s.step!(p, w!, out!, piece)
+    s.number = next
+    let _ = done.send(Done(part: part, s: s, out: out, same: same, more: more))
+
 # Searches a file, or the input, usually part by part.
 fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: inout Str, f: inout Source, named: Bool, io: cap Stdio, fs: cap Fs, c: cap pcre.Pcre) -> Bool | FsError | IoError:
   var rest = ""  # what was read already
@@ -488,3 +602,16 @@ test "statistics of files and folders":
   test.fs.put("f", "foo\n")
   for _ in 0..20:
     assert printed(["--stats", "-j2", "foo", "f", "d"], test.fs)?.contains("\n40001 matches\n")
+
+test "several tasks for one file":
+  # Lines with a match, without one, and some that are longer than others, so that the cuts are anywhere
+  let some = "a foo\nbar\n\nfoo foo é\n" + "x".repeat(97) + "\n"
+  let text = some.repeat(5.mb / some.len())
+  test.fs.put("plain", text + "last foo")
+  test.fs.put("zero", text + "foo\0foo\n" + text)
+  # The first part takes the longest here, so the others have to wait for it.
+  test.fs.put("uneven", "foo\n".repeat(1.mb / 4) + ("x".repeat(9999) + "\nfoo 2\n").repeat(500))
+  for flags in [["-n"], ["-c"], ["-b", "-o"], ["-v", "-n"], ["--stats"], ["--json"], ["-l"], ["-n", "-A1"], ["-m3"], ["-a", "-n"]]:
+    for file in ["plain", "zero", "uneven"]:
+      let words = [..flags, "foo", file]
+      assert printed(["-j3", "--split-files", ..words], test.fs)? == printed(words, test.fs)?

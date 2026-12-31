@@ -310,6 +310,8 @@ _wgrep() {
       ansi\:"always use ANSI colors (even on Windows)"
     ))'
     '*--colors=[specify color and style settings]: :->colorspec'
+    "--split-files[search a large file with several threads]"
+    $no"--no-split-files[search every file with one thread]"
     '--context-separator=[specify string used to separate non-continuous context lines in output]:separator'
     $no"--no-context-separator[don't print context separators]"
     '--debug[show debug messages]'
