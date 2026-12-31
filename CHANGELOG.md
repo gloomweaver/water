@@ -80,6 +80,7 @@ fixes things.
   a struct with texts no longer copies each of them.
 * Programs are smaller, because the linker leaves out the parts of the runtime that they do not use: hello world has 91 KiB, and 73 KiB with `--release`, in place of 157 and
   155 on ARM Linux. With `--debug`, everything stays in.
+* `std.json` and `from_json` read texts 16 bytes at a time.
 * `water run --profile` runs a program at almost full speed and says which functions and lines take the most time, with a file for `go tool pprof` and
   speedscope. `water build --profile` makes a program that takes such notes itself. In VS Code, "Profile" above `fn main` shows the times behind the lines.
 * `water lsp --no-macros` runs no macros and no C compiler. The VS Code extension uses it in folders that you do not trust, where it showed only
