@@ -3766,12 +3766,31 @@ enum { PROVEN = 1, SURE = 2, STRICT = 4 };
 // How a test ended with the values from its proof
 enum { BAD = 1, GOOD = 2 };
 typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; } Proof;
-typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; } Test;  // 0, 1 for a property test, 2 for a live one
+typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; const char *fakes; } Test;  // 0, 1 for a property test, 2 for a live one
 // Whether the solver has shown that every `invariant` at the start of a loop holds in the test that runs. Then those that can take long do not run.
 static int proven_;
 int rt_proven(void) { return proven_; }
+// What the test printed to its own fakes, for the case that it fails: the end of it, if it is long
+enum { PRINTED = 4000 };
+static char printed[2 * PRINTED]; static int64_t printed_n, printed_all; static pthread_mutex_t printed_lock = PTHREAD_MUTEX_INITIALIZER;
+void rt_test_printed(Str *s) {
+  pthread_mutex_lock(&printed_lock); int64_t n = s->n < PRINTED ? s->n : PRINTED;
+  if (printed_n + n > 2 * PRINTED) { memmove(printed, printed + printed_n - PRINTED, PRINTED); printed_n = PRINTED; }
+  memcpy(printed + printed_n, s->p + s->n - n, n); printed_n += n; printed_all += s->n;
+  pthread_mutex_unlock(&printed_lock);
+}
+static void show_printed(void) {
+  if (!printed_n) return;
+  int64_t at = printed_n > PRINTED ? printed_n - PRINTED : 0;
+  if (printed_all > printed_n - at) while (at < printed_n && printed[at++] != '\n') {}
+  printf("      it printed%s:\n", printed_all > printed_n - at ? ", at the end" : "");
+  while (at < printed_n) {
+    char *end = memchr(printed + at, '\n', printed_n - at); int64_t n = (end ? end : printed + printed_n) - printed - at;
+    printf("        %.*s\n", (int)n, printed + at); at += n + 1;
+  }
+}
 static int run_once(Test *t) {
-  jmp_buf j; pos_ = 0; skipped = lists = here()->assuming_ = 0;
+  jmp_buf j; pos_ = 0; printed_n = printed_all = 0; skipped = lists = here()->assuming_ = 0;
   if (setjmp(j)) { Here *h = here(); int left_out = h->assuming_ || skipped; memset(h, 0, offsetof(Here, runner_)); return left_out ? SKIPPED : FAILED; }
   catcher = &j; t->fn(); catcher = 0; return skipped ? SKIPPED : FINE;
 }
@@ -4465,7 +4484,7 @@ void rt_lock(const char *rules) {
 
 // What a worker writes down about a test, in memory that the main process sees too. The test's output is in the worker's file: `from`
 // to `mid` came before the last run, and `mid` to `to` with it.
-typedef struct { _Atomic int state; int failed, runs, worker, given; off_t from, mid, to; char why[1000]; } Result;
+typedef struct { _Atomic int state; int failed, runs, worker, given; off_t from, mid, to, end; char why[1000]; } Result;
 typedef struct { pid_t pid; int done, out; } Worker;
 // Runs a test with made-up inputs until enough of them fit, or one fails. If one does not fit, the same with sorted lists may.
 enum { ENOUGH = 200, FEW = 20, TRIES = 20000 };
@@ -4478,7 +4497,8 @@ static int try_inputs(Test *t, Result *r) {
   }
   return 0;
 }
-static void test_one(Test *t, Result *r) {
+// `alone` is for a debugger: then nobody puts the parts of the output in order.
+static void test_one(Test *t, Result *r, int alone) {
   int property = t->kind == 1, failed = 0, choices = 0; Proof *p = t->proof;
   rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200]; proven_ = p && p->state & PROVEN;
   if (p && p->n && property) {
@@ -4498,6 +4518,8 @@ static void test_one(Test *t, Result *r) {
   fflush(stdout); r->mid = lseek(1, 0, SEEK_CUR);
   if (failed && failed != 3 && property) { verbose_args = 1; memcpy(choice, best, choices * sizeof *best); nchoice = choices; replay = 1; run_once(t); verbose_args = 0; }
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR);
+  if (failed && !alone) { show_printed(); fflush(stdout); }
+  r->end = lseek(1, 0, SEEK_CUR);
   if (failed) snprintf(r->why, sizeof r->why, "%.999s", wrong ? wrong : why_failed);
   order = 0; r->failed = failed;
 }
@@ -4516,6 +4538,7 @@ static void show_result(Test *t, Result *r) {
 static void show_why(Test *t, Result *r) {
   Proof *p = t->proof;
   if (r->failed) printf("      %s\n", r->why);
+  if (r->failed && *t->fakes) printf("      fakes: %s\n", t->fakes);
   if (p && r->failed && p->state & PROVEN) puts("      this is proven, so the mistake is in `std.proof`, or it is about memory or time, which a proof leaves out");
   if (p && !(p->state & PROVEN) && r->given != BAD) printf("      not proven: %s\n", p->why);
   if (!r->failed && r->given == GOOD) puts("      With these values, the test passes.");
@@ -4538,7 +4561,7 @@ static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Ato
   for (int64_t k; (k = atomic_fetch_add(next, 1)) < n;) {
     if ((t[k].kind == 2) != kind) continue;
     rs[k].worker = me; fflush(stdout); rs[k].from = lseek(1, 0, SEEK_CUR); atomic_store(&rs[k].state, 1);
-    test_one(&t[k], &rs[k]);
+    test_one(&t[k], &rs[k], 0);
     atomic_store(&rs[k].state, 2);
     if (write(p[1], "", 1) != 1) break;
   }
@@ -4564,7 +4587,8 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
       int out = w[r->worker].out; copy_out(out, r->from, r->mid);
       show_result(&t[shown], r);
       if (r->failed) copy_out(out, r->mid, r->to);
-      show_why(&t[shown], r); bad += fails(&t[shown], r);
+      show_why(&t[shown], r); if (r->failed) copy_out(out, r->to, r->end);
+      bad += fails(&t[shown], r);
       shown++; continue;
     }
     fflush(stdout);
@@ -4574,7 +4598,7 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
       int st = 0, me = who[i]; while (waitpid(w[me].pid, &st, 0) < 0 && errno == EINTR) {}
       close(f[i].fd); f[i].fd = -1; int lost = 0;
       for (int64_t k = 0; k < n; k++) if ((t[k].kind == 2) == kind && rs[k].worker == me && atomic_load(&rs[k].state) == 1) {
-        struct stat s; fstat(w[me].out, &s); rs[k].mid = rs[k].from; rs[k].to = s.st_size; rs[k].failed = 2; lost = 1;
+        struct stat s; fstat(w[me].out, &s); rs[k].mid = rs[k].from; rs[k].to = rs[k].end = s.st_size; rs[k].failed = 2; lost = 1;
         if (WIFSIGNALED(st)) snprintf(rs[k].why, sizeof rs[k].why, "the test was stopped by signal %d (%s)", WTERMSIG(st), strsignal(WTERMSIG(st)));
         else snprintf(rs[k].why, sizeof rs[k].why, "the test ended its program with the code %d", WEXITSTATUS(st));
         atomic_store(&rs[k].state, 2);
@@ -4609,8 +4633,8 @@ int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const ch
   if (rules) rt_lock(rules);
   for (int64_t k = 0; k < n; k++) {
     if (t[k].kind == 2 && !live) { printf("skip  %s\n", t[k].name); continue; }
-    Result r = {0}; test_one(&t[k], &r); bad += fails(&t[k], &r);
-    show_result(&t[k], &r); show_why(&t[k], &r);
+    Result r = {0}; test_one(&t[k], &r, 1); bad += fails(&t[k], &r);
+    show_result(&t[k], &r); show_why(&t[k], &r); if (r.failed) show_printed();
   }
   return bad != 0;
 }

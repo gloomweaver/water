@@ -175,10 +175,8 @@ test "ten has two digits":
 
 ## Without the system
 
-A test without capabilities cannot reach files, the network or the clock. The operating system holds it to that, C code included. A function that needs a
-capability gets a stand-in from the test.
-
-### Stand-ins of the library
+A test cannot reach files, the network or the clock. The operating system holds it to that, C code included. When its code needs one of them, it gets a *fake* from
+`std.test`, which only exists in memory:
 
 ```water
 import std.test
@@ -190,42 +188,59 @@ fn wait(clock: cap Clock):
   clock.sleep(2.s)
 
 test "greets":
-  let io = test.FakeStdio.new("")
-  let fs = test.MemFs.new()
-  fs.put("name.txt", "Ada\n")
-  greet("name.txt", io, fs)?
-  assert io.out() == "Hello, Ada!\n"
+  test.fs.put("name.txt", "Ada\n")
+  greet("name.txt")?
+  assert test.io.out() == "Hello, Ada!\n"
 
 test "says what is missing":
-  let io = test.FakeStdio.new("")
-  assert greet("name.txt", io, test.MemFs.new()) is FsError.NotFound
+  assert greet("name.txt") is FsError.NotFound
 
 test "waits two seconds":
-  let clock = test.FakeClock.new(0)
-  wait(clock)
-  assert clock.now() == 2.s
+  wait()
+  assert test.clock.now() == 2.s
+
+test "greets everybody":
+  greet("names.txt")?
 ```
 
 ```
 ok    greets
 ok    says what is missing
 ok    waits two seconds
-3 passed, 0 failed
+FAIL  greets everybody
+      try.water:22:3: error: FsError.NotFound(msg: "names.txt: No such file or directory", path: "names.txt")
+      fakes: greet (io, fs)
+3 passed, 1 failed
 ```
 
-The last test takes no time, because the clock only moves when somebody sleeps or calls `advance`. How tasks share it is [below](#time).
+* **The calls name no capability**, as in the program itself. The fake has the name `test.fs`, `test.net`, `test.clock`, `test.io`, `test.env`, `test.rand` or `test.log`. This needs
+  `import std.test`; a test that only needs a fake and does not look into it works without.
+* **Each test starts with new ones**, and so does each input of a test with parameters: no files, nobody in the network, the time 0, nothing to read from the terminal, no
+  arguments or variables, and the same random numbers.
+* **A test that fails** says which functions got fakes, and shows the last lines that were printed or logged. If a function stands there that should not need files, that is worth a look.
+* **What the test binds itself comes first:** a parameter, `with fs = ...` or `mock fs = Fs:`, for this capability only.
+* **For the real ones,** a test takes them as parameters: `test "reads notes" (fs: cap Fs)`. It is a [live test](#live-tests) then, and gets fakes for the rest.
+* `Proc`, `Eval` and C code have no fake. A test whose code needs one of them does not compile until it binds it or takes it as a parameter.
+* With [`--no-handrails`](permissions.md#--no-handrails-without-declaring-anything), tests get the real ones, as all other code does.
+* `test.fs` works in the test itself, and in the functions without a name inside of it. Another function can take it as a parameter: `fn prepare(fs: test.MemFs)`.
+
+The clock only moves when somebody sleeps or calls `advance`, so the third test takes no time. How tasks share it is [below](#time).
+
+### Stand-ins of the library
+
+What a test can do with its fakes. `new` makes one more, for two folders that know nothing of each other or a clock that starts at another time:
 
 | Stand-in | Made with | For the test |
 | --- | --- | --- |
 | `MemFs` | `new()` | `put(path, data)`, `text(path)`, and `deny(path)`, after which everything with this path is `Denied` |
 | `FakeNet` | `new()` | `on("example.com:80", reply)` answers, `visit(port, data)` connects to a server, `sent(address)` is what the program wrote |
-| `FakeStdio` | `new(input)` | `out()` and `err()`, all that was printed |
+| `FakeStdio` | `new(input)` | `input(text)` is what somebody types next, `out()` and `err()` give all that was printed |
 | `FakeLog` | `new()` | `entries()`, and `lines()`, a text for each: `"INFO order paid order=17"`. For [`std.log`](library.md#logging) |
 | `FakeClock` | `new(ns)` | `advance(ns)` |
-| `FakeEnv` | `new(args)` | `set(name, value)` |
+| `FakeEnv` | `new(args)` | `set(name, value)`, `set_args(args)` |
 | `FakeRand` | `new(seed)` | gives the same numbers for the same seed |
 
-They have to stand in the call, as in `greet("name.txt", io, fs)`, because a variable made with `let` is not passed on by itself.
+One made with `new` has to stand in the call, as in `greet("name.txt", io, fs)`, because a variable made with `let` is not passed on by itself.
 
 ### Mocks
 

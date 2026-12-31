@@ -387,15 +387,19 @@ impl Rand for FakeRand:
 # Arguments and variables
 struct FakeEnv:
   private vars: Shared<Map<Str, Str>>
-  private words: [Str]
+  private words: Shared<[Str]>
 
   fn new(args: [Str]) -> FakeEnv:
-    FakeEnv(vars: shared(Map<Str, Str>()), words: args)
+    FakeEnv(vars: shared(Map<Str, Str>()), words: shared(args))
   fn set(self, name: Str, value: Str):
     self.vars.use(s => s.set!(name, value))
+  fn set_args(self, args: [Str]):
+    self.words.use(fn(w: inout [Str]):
+      w = args
+    )
 impl Env for FakeEnv:
   fn args(self) -> [Str]:
-    self.words
+    self.words.use(w => w)
   fn program(self) -> Str?:
     "/test/program"
   fn platform(self) -> Str:
@@ -413,8 +417,16 @@ struct Screen:
 struct FakeStdio:
   private state: Shared<Screen>
 
+  # Whether a test that fails shows what was printed
+  private shown: Bool = false
+
   fn new(input: Str) -> FakeStdio:
     FakeStdio(state: shared(Screen(input: input)))
+  # What somebody types next
+  fn input(self, text: Str):
+    self.state.use(fn(s: inout Screen):
+      s.input += text
+    )
   fn out(self) -> Str:
     self.state.use(s => s.out)
   fn err(self) -> Str:
@@ -428,10 +440,14 @@ impl Stdio for FakeStdio:
   fn print(self, text: Str):
     let _ = self.write(text + "\n")
   fn eprint(self, text: Str):
+    if self.shown:
+      __test_printed<()>(text + "\n")
     self.state.use(fn(s: inout Screen):
       s.err += text + "\n"
     )
   fn write(self, data: Str) -> () | IoError:
+    if self.shown:
+      __test_printed<()>(data)
     self.state.use(fn(s: inout Screen):
       s.out += data
     )
@@ -450,6 +466,7 @@ impl Stdio for FakeStdio:
 # A log that keeps its entries. `lines()` is short to compare: `["INFO order paid order=17"]`.
 struct FakeLog:
   private state: Shared<[log.Entry]>
+  private shown: Bool = false
 
   fn new() -> FakeLog:
     FakeLog(state: shared<[log.Entry]>([]))
@@ -461,7 +478,26 @@ impl log.Log for FakeLog:
   fn wants(self, level: Int) -> Bool:
     true
   fn write(self, e: log.Entry):
+    if self.shown:
+      __test_printed<()>(e.line() + "\n")
     self.state.use(s => s.push!(e))
+
+# ---- the fakes that each test gets, `test.fs` and so on
+
+fn new_fs() -> MemFs:
+  MemFs.new()
+fn new_net() -> FakeNet:
+  FakeNet.new()
+fn new_clock() -> FakeClock:
+  FakeClock.new(0)
+fn new_rand() -> FakeRand:
+  FakeRand.new(1)
+fn new_env() -> FakeEnv:
+  FakeEnv.new([])
+fn new_io() -> FakeStdio:
+  FakeStdio(state: shared(Screen(input: "")), shown: true)
+fn new_log() -> FakeLog:
+  FakeLog(state: shared<[log.Entry]>([]), shown: true)
 
 # ---- tasks
 

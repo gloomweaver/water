@@ -8,6 +8,11 @@ fixes things.
 * **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
   holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
 * `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
+* **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,
+  `test.fs` and `test.clock` look into them, and a test that fails says which functions got fakes and what they printed. The real ones still need a parameter and `--live`. Before, such a
+  call was the error `E108`. See [docs/tests.md](docs/tests.md#without-the-system).
+* `FakeStdio.input(text)` and `FakeEnv.set_args(args)` change what the program reads next.
+* Editors know the types in tests of a file that uses generic code. Before, hover and completion found nothing there.
 * `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.
 * A test that Z3 has proven leaves out each `invariant` that can take long, such as one with `all`.
 * A proof about a function in a struct, as `@proof(Range.size)`, is remembered as others are. Before, it ran again each time.

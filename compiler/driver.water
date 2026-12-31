@@ -173,6 +173,8 @@ struct Loader:
   project: manifest.Project = manifest.Project()
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
   tests: Bool = false  # whether the program is for `water test`, so that its proofs count
+  # False where tests are left out, so that nothing is loaded for them
+  fakes: Bool = true
   inside: Bool = false  # whether this is code for `eval`, which can import only `std`
   owners: [cimport.Owner] = []  # of the headers of the `c_libs`
   held: [Str]? = None  # for `water i`: what `--allow` gives to `main`
@@ -505,6 +507,11 @@ fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys
   for g in top.kids:
     if g.kids.len() > 1 and g.kids[0].text == "fn":
       macros.remove!(g.kids[1].text)
+  # A test gets fakes for the capabilities that its code needs.
+  if name == "main" and l.fakes and top.kids.any(g => g.kids.len() > 1 and g.kids[0].text == "test"):
+    if s.contains("cap ") or l.p.funs.any(f => f.name.pos.file > 0 and f.params.any(x => takes_cap(x))):
+      let at = import_module(&l, "std.test", "", Pos())?
+      l.p.marks.set!(prog.FAKES, at)
   let own = parser.collect_macros(top, l.p.mods.len())
   for e in own.entries:
     macros.set!(e.key, e.value)
@@ -513,6 +520,9 @@ fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys
     return wrong if not l.host.loose
     l.host.errors.push!(wrong)
   Begun(top: top, m: m, macros: macros, own: own)
+fn takes_cap(x: ast.Param) -> Bool:
+  let t = x.ty
+  t is ast.Ty and t.kind is ast.CapOf
 # `@fmt(with: tidy)` needs a function `tidy` in the same module.
 fn missing_tidy(gs: [Node]) -> Error?:
   for i in 0..gs.len():
@@ -1842,6 +1852,7 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
 
 fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Str | Error:
   l.tests = entry == gen.TESTS
+  l.fakes = entry != gen.MAIN
   load(&l, main)?
   let code = loaded(&l, entry, release, info)?.ir
   if info == DEBUG then code + built_with(l) else code

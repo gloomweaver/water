@@ -288,6 +288,8 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
           reg = if g.ts.ptr(l.t) then g.vregs[l.root.id] else 0
         return Loc(t: l.t, addr: l.addr, reg: reg, root: l.root, mutable: l.mutable, share: if l.mutable then VAR else FIXED, life: l.life, whole: l.whole, lent: l.lent, still: l.still)
     m: ast.Member:
+      let fake = fake_of(&g, p, m)?
+      return loc_at(&g, p, fake, [], &next) if not fake.kind is ()
       let one = in_group(&g, p, m)?
       if one.s == "" and module_of(&g, p, m.of[0])? < 0:
         let b = loc_at(&g, p, m.of[0], ixs, &next)?
@@ -1564,6 +1566,7 @@ fn thunk(g: inout Gen, sym: Str, o: Op) -> Str:
   # A debugger finds the function by this name.
   let name = "$impl" + str(g.id!()) + "_" + sym[1..]
   g.helpers.set!(key, name)
+  g.written.push!(key)
   thunk_as(&g, sym, o, name)
   name
 fn thunk_as(g: inout Gen, sym: Str, o: Op, name: Str):
@@ -2348,6 +2351,8 @@ fn in_group(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
   # Anything else with a dot is the member of a module.
   if found.name.contains(".") then n else none
 fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
+  let fake = fake_of(&g, p, m)?
+  return expr(&g, p, fake, ANY) if not fake.kind is ()
   let one = in_group(&g, p, m)?
   return name(&g, p, one, Expr(pos: e.pos, kind: one)) if one.s != ""
   let k = module_of(&g, p, m.of[0])?
@@ -4151,6 +4156,7 @@ const TASK_RUN = "function $task_run(l %f) {{\n@start\n\t%c =l loadl %f\n\t%p =l
 fn task_run(g: inout Gen):
   if not g.helpers.has("task_run"):
     g.helpers.set!("task_run", "$task_run")
+    g.written.push!("task_run")
     g.out += TASK_RUN
 # What the runtime knows about a `Scope`: its tasks, or 0 for a handler, and its cleanups. The end of the block waits for the tasks, and then
 # runs the cleanups. Every `Scope` has the address of this behind its functions.
@@ -4167,6 +4173,7 @@ fn new_scope(g: inout Gen, p: Prog, name: Str, make: Str) -> V:
   task_run(&g)
   if not g.helpers.has("scope"):
     g.helpers.set!("scope", "$scope_spawn")
+    g.written.push!("scope")
     g.out += SPAWN
   let rec = g.slot!(24)
   let a = g.l!(make)
@@ -5057,6 +5064,61 @@ fn bind_roots(g: inout Gen, p: Prog) -> () | Error:
       g.origin.set!(at, [[0]])
     g.fs[g.top].locals.push!(Local(name: x.name, addr: g.roots[x.name], t: t))
   ()
+# ---- the fakes of `std.test`, for what a test does not take or bind itself
+
+fn in_test(g: Gen) -> Bool:
+  g.fs.any(f => f.closed == "a test")
+# Writes down that the test needs this fake. False if it does not have it yet; then the test is compiled once more, and has it.
+fn has_fake(g: inout Gen, k: Int, by: Str) -> Bool:
+  var at = g.fakes.position(f => f.kind == k) ?? -1
+  let new = at < 0
+  if new:
+    at = g.fakes.len()
+    g.fakes.push!(emit.Fake(kind: k))
+  if by != "" and not g.fakes[at].by.contains(by):
+    g.fakes[at].by.push!(by)
+  # In the first attempt it is new for everything that asks.
+  let there = lookup(&g, g.top, prog.STANDS[k].name, prog.FAKES)
+  let ready = there is Local and there.found()
+  if not ready:
+    g.changed = true
+  ready
+fn new_fake(k: Int) -> Expr:
+  let make = Name(s: "new_" + prog.STANDS[k].name, mark: prog.FAKES, pos: Pos())
+  Expr(pos: Pos(), kind: ast.Call(of: [Expr(pos: Pos(), kind: make)], args: []))
+# What stands in front of the lines of a test: `let fs = new_fs()` and `with test.fs: Fs = fs`
+fn with_fakes(g: Gen, body: [Stmt]) -> [Stmt]:
+  var out: [Stmt] = []
+  for f in g.fakes:
+    let x = prog.STANDS[f.kind]
+    let name = Name(s: x.name, mark: prog.FAKES, pos: Pos())
+    out.push!(Stmt(pos: Pos(), kind: ast.Let(changes: false, name: name, ty: None, value: new_fake(f.kind))))
+    out.push!(Stmt(pos: Pos(), kind: ast.WithValue(name: given_fake(f.kind), of: ast.Path(pos: Pos(), name: x.path, mark: prog.FAKES), value: Expr(pos: Pos(), kind: name))))
+  out.append!(body)
+  out
+fn given_fake(k: Int) -> Name:
+  Name(s: "test." + prog.STANDS[k].name, mark: prog.FAKES, pos: Pos())
+# `test.fs`, or `NO_EXPR` for everything else
+fn fake_of(g: inout Gen, p: Prog, m: ast.Member) -> Expr | Error:
+  let k = prog.STANDS.position(x => x.name == m.name) else:
+    return NO_EXPR
+  let at = module_of(&g, p, m.of[0])?
+  return NO_EXPR if at < 0 or p.mods[at].name != "std.test"
+  return fail("E101", m.at, "`test.{m.name}` only works in a test itself; a function can take it as a parameter") if not in_test(g) or not p.marks.has(prog.FAKES)
+  return new_fake(k) if not has_fake(&g, k, "")
+  let there = lookup(&g, g.top, m.name, prog.FAKES)
+  if there is Local:
+    g.notes.type_at!(m.at, 0, there.t)
+  Expr(pos: m.at, kind: Name(s: m.name, mark: prog.FAKES, pos: m.at))
+# For the report of a test that fails: which functions asked for fakes, and for which. `save (fs, clock), hello (io)`
+fn fakes_text(g: Gen) -> Str:
+  var names: [Str] = []
+  for f in g.fakes:
+    for s in f.by:
+      if not names.contains(s):
+        names.push!(s)
+  names.map(s => "{s} ({g.fakes.filter(f => f.by.contains(s)).map(f => prog.STANDS[f.kind].name).join(", ")})").join(", ")
+
 # The one that has everything in `need`, or -1
 fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
   var hits = []
@@ -5127,6 +5189,20 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
         let why = refused(&g, p, "app", x)?
         return fail("E135", pos, "this program may not use `{g.ts.show(x)}`; {why}") if why != ""
       none = []
+  if not none.is_empty() and not sealed and in_test(g) and p.marks.has(prog.FAKES):
+    var ready = true
+    for i in 0..need.len():
+      if not from[i].has_value():
+        let k = prog.STANDS.position(x => x.of == g.ts.all[need[i]].id) else:
+          continue
+        ready = has_fake(&g, k, callee) and ready
+        from[i] = given_fake(k)
+    none = still_missing(need, from)
+    if none.is_empty() and not ready:
+      # Only for the types: this code is thrown away.
+      let s = g.slot!(8 * need.len())
+      g.origin.set!(s, need.map(x => [0]))
+      return if g.ts.kind(t) == CAP then V(t: t, r: s) else g.val(t, s, 0)
   if not none.is_empty():
     return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
   let taken = still_missing(need, from)
@@ -5960,7 +6036,7 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
   if p.session and n.mark == prog.SYSTEM:
     return keep_variable(&g, p, args) if n.s == "__keep"
     return show_result(&g, p, args[0].value) if n.s == "__show"
-  let inside = module == 0 or (n.s == "__assume" or n.s == "__invariant") and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.test" and ["__pool_idle", "__pool_place", "__panic_at"].contains(n.s) or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
+  let inside = module == 0 or (n.s == "__assume" or n.s == "__invariant") and p.mods[p.home(module, n.mark)].name == "std.proof" or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.test" and ["__pool_idle", "__pool_place", "__panic_at", "__test_printed"].contains(n.s) or p.mods[module].name == "std.crypto" and n.s == "__sha256" or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
   return intrinsic(&g, p, n.s[2..], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
@@ -6180,6 +6256,10 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let call = "call $rt_{name}({given.join(", ")})"
       return V(t: ret, r: g.l!(call)) if ret != UNIT
       g.o!(call)
+      return unit()
+    "test_printed":
+      let s = expr_ty(&g, p, args[0].value, STR)?
+      g.o!("call $rt_test_printed(l {s.r})")
       return unit()
     "pool_place":
       let n = expr_ty(&g, p, args[0].value, INT)?
@@ -7287,6 +7367,7 @@ fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
   g.vregs = []
   let cut = g.out.len()
   let sites = g.sites.len()
+  let written = g.written.len()
   while true:
     g.vnext = 0
     g.changed = false
@@ -7302,6 +7383,9 @@ fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
     break if not g.changed
     g.out = g.out[0..cut]
     emit.cut(&g.sites, sites)
+    for k in g.written[written..]:
+      g.helpers.remove!(k)
+    emit.cut(&g.written, written)
     # Data made during the discarded attempt is gone too.
     g.made.clear!()
 fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
@@ -7322,7 +7406,9 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   let sig = fun_body(&g, p, ps, ret, f.body, j.by_address, j.sym)?
   g.finish!(j.sym, sig, ret)
   ()
-fn top_test(g: inout Gen, p: Prog, t: ast.Test, module: Int, sym: Str) -> () | Error:
+fn top_test(g: inout Gen, p: Prog, test: ast.Test, module: Int, sym: Str) -> () | Error:
+  var t = test
+  t.body = with_fakes(g, test.body)
   var fx = g.fx(UNIT, Env(module: module), emit.NO_OUTER)
   fx.closed = "a test"
   g.push_fx!(fx)
@@ -7840,7 +7926,12 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
     var held = []
     for i in 0..tests.len():
       let sym = "$test" + str(g.id!())
+      g.fakes = []
+      # The function before can be generic code.
+      g.notes.types_count = true
+      g.notes.errors_count = true
       attempt(&g, p, TestCase(module: m, at: i), sym)?
+      let fakes = g.text!(fakes_text(g))
       let d = g.text!(reader.unescape(tests[i].name))
       var kind = if tests[i].params.is_empty() then "0" else "1"
       let live = is_live(&g, p, tests[i], m)?
@@ -7858,7 +7949,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
         g.o!("ret")
         close_export(&g, "function {sym}()")
       let proof = proof_data(&g, p, tests[i], m)
-      table += "l {d}, l {sym}, l {kind}, l {proof}, "
+      table += "l {d}, l {sym}, l {kind}, l {proof}, l {fakes}, "
     drain(&g, p)?
     if entry == TESTS:
       let n = str(tests.len())

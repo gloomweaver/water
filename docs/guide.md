@@ -475,16 +475,15 @@ error: FsError.Denied(msg: "/etc/passwd: the limit of this capability does not a
 
 ## A test without files
 
-A test can give `load` a stand-in for the file system. Add this to `main.water`:
+In a test, `load` gets a file system that only exists in memory, and `test.fs` is its name. Add this to `main.water`:
 
 ```water
 import std.test
 
 test "reads a file":
-  let fs = test.MemFs.new()
-  fs.put("day.txt", "reading 40")
-  assert load("day.txt", fs)? == [sheet.Entry(what: "reading", minutes: 40)]
-  assert load("night.txt", fs) is FsError.NotFound
+  test.fs.put("day.txt", "reading 40")
+  assert load("day.txt")? == [sheet.Entry(what: "reading", minutes: 40)]
+  assert load("night.txt") is FsError.NotFound
 ```
 
 `water test` runs the tests of all files:

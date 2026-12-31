@@ -1,0 +1,87 @@
+import std.log
+import std.path
+import std.test
+
+cap Files = Fs + Clock
+
+fn save(name: Str, text: Str, fs: cap Fs, clock: cap Clock, io: cap Stdio) -> () | FsError:
+  match fs.write(name, text):
+    () -> ()
+    FsError:
+      io.eprint("trying again")
+      clock.sleep(1.s)
+      fs.write(name, text)?
+fn both(x: cap Files) -> Int:
+  let _ = x.fs.write("a", "b")
+  x.clock.now()
+fn limited(fs: cap Fs.limit(read: "data/**")) -> Str | FsError:
+  fs.read("data/x")
+fn noisy(log: cap log.Log, io: cap Stdio, env: cap Env, rand: cap Rand):
+  info(log, "hello", n: 1)
+  io.print("args {env.args()} {rand.bits() % 10}")
+fn dial(net: cap Net) -> Conn | NetError:
+  net.connect("example.org", 80, 1.s)
+fn runs(proc: cap Proc) -> Int | ProcError:
+  proc.run(["ls"])
+fn ask(io: cap Stdio) -> Str:
+  io.read_line() ?? "nothing"
+
+test "saves":
+  save("a.txt", "drip")?
+  assert test.fs.text("a.txt") == "drip"
+test "fresh each time" (n: U8):
+  assert test.fs.text("a.txt") is None
+  test.fs.put("a.txt", "x")
+  save("b.txt", "drip")?
+  assert test.clock.now() == 0
+test "bundle":
+  test.clock.advance(5)
+  assert both() == 5
+  assert test.fs.text("a") == "b"
+test "limited":
+  test.fs.put("data/x", "y")
+  assert limited()? == "y"
+test "net":
+  assert dial() is NetError
+test "fails":
+  noisy()
+  assert 1 == 2
+test "fails with values" (n: Int):
+  noisy()
+  save("x", "y")?
+  assert n < 5
+test "asks":
+  test.io.input("Ada\n")
+  assert ask() == "Ada"
+test "in tasks":
+  with scope = Scope.default()
+  scope.spawn:
+    let _ = save("t.txt", "1")
+  let b = scope.spawn ask()
+  assert b.join() == "nothing"
+test "in orders":
+  orders 20:
+    with scope = Scope.default()
+    let a = scope.spawn save("t.txt", "1")
+    let b = scope.spawn save("u.txt", "1")
+    a.join()?
+    b.join()?
+    assert test.fs.text("t.txt") == "1"
+test "mine comes first":
+  mock fs = Fs:
+    write(_, _) once -> FsError.Other(msg: "full", path: "")
+    write(_, _)
+  save("a", "b")?
+  assert test.clock.now() == 1.s
+  assert test.io.err() == "trying again\n"
+test "in a closure":
+  let xs = ["a", "b"].map(n => test.fs.text(n) ?? "-")
+  assert xs == ["-", "-"]
+test "own names":
+  let test = "x"
+  let fs = 3
+  save("a", "b")?
+  assert test.len() + fs == 4
+test "std":
+  test.fs.put("d/a.txt", "")
+  assert path.walk("d")?.len() == 1
