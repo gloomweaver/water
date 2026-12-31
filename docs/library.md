@@ -50,7 +50,7 @@ fn first_long(names: [Str], n: Int) -> Str?:
 `Array<T, N>`, `Simd<T, N>` and the functions for bits are in [details.md](details.md#rules-the-syntax-specification-does-not-cover).
 
 `x.copy()` is the same value with memory of its own, for every type but capabilities. You rarely need it, because Water copies by itself where a value has to
-stay, except to take something [out of an arena](#arenas). Copies of channels, locks and an `Arc` lead to the same value as before.
+stay, except to take something [out of an arena](#arenas). It costs no more than the copy that Water would make, and says that you [meant it](details.md#copies). Copies of channels, locks and an `Arc` lead to the same value as before.
 
 ## Arenas
 

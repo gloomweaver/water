@@ -1,0 +1,163 @@
+# Each of these has 3 or 4 MB, and no room for the same again.
+struct Letter:
+  text: Str
+  n: Int
+fn big() -> Str:
+  "x".repeat(3.mb)
+fn early(n: Int) -> Letter:
+  let s = big()
+  if n > 3:
+    return Letter(text: s, n: 1)
+  for i in 0..n:
+    if i == 2:
+      return Letter(text: s, n: 2)
+  Letter(text: s, n: 3)
+fn new_value(n: Int) -> [Str]:
+  var out = []
+  var part = big()
+  for i in 0..n:
+    out.push!(part)
+    part = str(i)
+  out.push!(part)
+  out
+# A `continue` goes around the new value, so this one has to copy.
+fn goes_around(xs: [Str]) -> [Str]:
+  var out = []
+  var part = "a"
+  for x in xs:
+    if x == "b":
+      out.push!(part)
+      continue
+    part = x
+  out
+# This would take minutes if each round copied the rest.
+fn cut() -> Int:
+  var rest = big()
+  var n = 0
+  while rest.len() > 1:
+    rest = rest[1..]
+    n += 1
+  rest += "end"
+  rest = rest[0..rest.len() - 1]
+  n + rest.len()
+# Most of the text goes, and with it its memory.
+fn cut_much() -> [Str]:
+  var out = []
+  for i in 0..4:
+    var rest = big()
+    rest = rest[rest.len() - i - 1..]
+    out.push!(rest)
+  out
+# Only `n` changes while the loop reads the list.
+struct Team:
+  ids: [Int]
+  n: Int
+fn other_field() -> Int:
+  var t = Team(ids: [1].repeat(512.kb), n: 0)
+  for x in t.ids:
+    t.n += x
+  # Here the list itself changes.
+  for x in t.ids[0..2]:
+    t.ids[1] += x
+  t.n + t.ids[1]
+# Each field goes to another place.
+struct Pair:
+  a: [Int]
+  b: [Int]
+  name: Str = "a pair of lists"
+error Bad:
+  why: Str
+type Thing = Pair | [Int] | None
+fn list() -> [Int]:
+  [1].repeat(256.kb)
+fn pair() -> Pair:
+  Pair(a: list(), b: list())
+fn may(n: Int) -> Pair | Bad:
+  if n > 9 then Bad(why: "too large") else pair()
+fn apart(p: sink Pair) -> [[Int]]:
+  var out = []
+  out.push!(p.a)
+  let b = p.b
+  out.push!(b)
+  out.push!([p.name.len()])
+  out
+fn swapped() -> Pair:
+  let p = pair()
+  Pair(a: p.b, b: p.a, name: p.name)
+fn of_result(n: Int) -> [Int] | Bad:
+  let a = may(n)?.a
+  let p = pair()
+  if n > 5 then a else p.b
+# The value of a branch
+fn chosen(n: Int) -> Thing:
+  let p = pair()
+  if n == 1:
+    None
+  else if n == 2:
+    p.a
+  else:
+    p
+fn matched(n: Int) -> Thing:
+  let p = pair()
+  let q = match n:
+    1 -> p.a
+    2 -> p.b
+    _ -> [n]
+  q
+# The list belongs to the loop alone, so its items can go.
+fn items(xs: sink [[Int]]) -> [[Int]]:
+  var out = []
+  for x in xs:
+    out.push!(x)
+  out
+struct Holder:
+  thing: Thing
+fn unpacked(h: sink Holder) -> [Int]:
+  match h.thing:
+    p: Pair -> p.b
+    xs: [Int] -> xs
+    None -> []
+# Nothing after the `if` runs, so what stands there does not count.
+fn returns(n: Int) -> [[Int]]:
+  let p = pair()
+  if n == 1:
+    let out = [p.a]
+    return out
+  [p.b, p.a]
+# The `continue` goes around the new value.
+fn jumps() -> Str:
+  var l = Letter(text: "a text for the heap, long enough", n: 1)
+  var out = []
+  for i in 0..3:
+    let t = l.text
+    out.push!(t)
+    continue if i < 2
+    l = Letter(text: str(l.n), n: 2)
+    out.push!(t)
+  "{out} {l}"
+fn show(name: Str, most: Int, f: fn() -> Str, io: cap Stdio):
+  let r = catch.limit(max_bytes: most) f()
+  io.print("{name}: {r ?? "copied"}")
+fn main(io: cap Stdio):
+  for i in [1, 3, 9]:
+    show("returned early", 5.mb) str(early(i).n)
+  show("before a new value", 5.mb) str(new_value(2).len())
+  io.print("{goes_around(["b", "c", "b", "b"])}")
+  show("cut", 5.mb) str(cut())
+  show("cut much", 5.mb) str(cut_much())
+  show("other field", 7.mb) str(other_field())
+  show("apart", 7.mb) str(apart(pair()).map x => x.len())
+  show("swapped", 7.mb) swapped().name
+  show("a field of a result", 9.mb) str((of_result(7) ?? []).len())
+  for i in [1, 2, 3]:
+    show("a branch", 7.mb) size(chosen(i))
+    show("an arm", 7.mb) size(matched(i))
+    show("returns", 7.mb) str(returns(i).map x => x.len())
+  show("items", 7.mb) str(items([list(), list()]).len())
+  show("unpacked", 7.mb) str(unpacked(Holder(thing: pair())).len())
+  io.print(jumps())
+fn size(t: Thing) -> Str:
+  match t:
+    p: Pair -> str(p.a.len() + p.b.len())
+    xs: [Int] -> str(xs.len())
+    None -> "nothing"

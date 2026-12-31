@@ -148,6 +148,11 @@ void rt_str_set(Str *s, Str *b) {
   if (n && have >= n && have / 4 <= n + 64) { memmove(s->own, b->p, n); s->p = s->own; s->n = n; return; }
   Str r; rt_str_copy(&r, b); rt_str_drop(s); *s = r;
 }
+// `s` becomes `b`, which is a part of it. The memory stays, unless most of it would be for nothing.
+void rt_str_cut(Str *s, Str *b) {
+  if (s->own && SIZE_OF(s->own) / 4 > (size_t)b->n + 64) { rt_str_set(s, b); return; }
+  s->p = b->p; s->n = b->n;
+}
 // The `leave` functions move what is in an arena to the heap. They run with no arena selected.
 void rt_str_leave(Str *s) { if (!s->own) rt_str_copy(s, s); }
 void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`

@@ -12,6 +12,7 @@ struct Use:
   change: Bool
   part: Bool = false
   path: Str = ""
+  at: Str = ""  # if it changes the variable: the fields that lead to what changes, as in `fields_to`
 
   fn key(self) -> Str:
     prog.marked(self.name.s, self.name.mark)
@@ -37,6 +38,8 @@ struct Walk:
   given: [Str] = []
   calls: [Called] = []
   out: [Use] = []
+  sets: [Name] = []  # variables that get a new value as a whole
+  jumps: Bool = false  # whether there is a `break` or `continue`
 
   fn name(self: inout Self, n: Name, change: Bool):
     return if self.all
@@ -52,9 +55,14 @@ struct Walk:
   fn reads(self: inout Self, es: [Expr]):
     for e in es:
       self.read!(e)
-  fn change(self: inout Self, n: Name?):
+  # Something changes the place `e`, or what is in it.
+  fn change(self: inout Self, e: Expr):
+    let n = root(e)
     if n is Name:
+      let k = self.out.len()
       self.name!(n, true)
+      if self.out.len() > k:
+        self.out[k].at = fields_to(e)
   fn exprs(self: inout Self, es: [Expr]):
     for e in es:
       self.expr!(e)
@@ -78,7 +86,7 @@ struct Walk:
       i: ast.Index -> self.reads!(i.sides)
       u: ast.Un:
         if u.op == "!":
-          self.change!(root(u.of[0]))
+          self.change!(u.of[0])
         self.expr!(u.of[0])
       m: ast.Member:
         let n = self.out.len()
@@ -96,8 +104,9 @@ struct Walk:
       c: ast.Call:
         if self.all:
           self.called!(c, e)
-        if c.changes:
-          self.change!(changed(e))
+        let of = c.of[0].kind
+        if c.changes and of is ast.Member:
+          self.change!(of.of[0])
         # A function of a value can use all of it.
         match c.of[0].kind:
           m: ast.Member -> self.read!(m.of[0])
@@ -205,7 +214,10 @@ struct Walk:
         self.bound.push!(l.name)
         self.kind!(l.name, l.ty, l.value)
       a: ast.Assign:
-        self.change!(root(a.target))
+        let n = a.target.kind
+        if n is Name and a.op == "=":
+          self.sets.push!(n)
+        self.change!(a.target)
         self.expr!(a.target)
         self.expr!(a.value)
       r: ast.Return:
@@ -231,6 +243,8 @@ struct Walk:
         self.bound.push!(w.name)
         self.given.push!(w.of.name.split(".").last() ?? "")
       e: Expr -> self.expr!(e)
+      ast.Jump:
+        self.jumps = true
       _ -> ()
 
 # `lib.Type` for `lib.Type` and `lib.Type.new`, `f()` and `lib.f()` for functions, and otherwise an empty text
@@ -300,6 +314,17 @@ fn is_fixed(e: Expr) -> Bool:
     m: ast.Member -> is_fixed(m.of[0])
     _ -> false
 
+# Whether both are the same variable, or the same field of one
+fn is_same_place(a: Expr, b: Expr) -> Bool:
+  match a.kind:
+    n: Name:
+      let m = b.kind
+      m is Name and m.s == n.s and m.mark == n.mark
+    m: ast.Member:
+      let o = b.kind
+      o is ast.Member and o.name == m.name and is_same_place(m.of[0], o.of[0])
+    _ -> false
+
 # The variable that the call `e` changes
 fn changed(e: Expr) -> Name?:
   match e.kind:
@@ -318,6 +343,24 @@ fn changes(us: [Use], n: Name) -> Bool:
   for u in us:
     return true if u.change and u.name.mark == n.mark and u.name.s == n.s
   false
+
+# Whether something changes the place `e`, what is in it or what it is in. Other fields of the same variable can change.
+fn changes_place(us: [Use], e: Expr) -> Bool:
+  let n = root(e) else:
+    return true
+  let own = fields_to(e) + "."
+  us.any(u => u.change and u.name.mark == n.mark and u.name.s == n.s and (own.starts_with(u.at + ".") or (u.at + ".").starts_with(own)))
+# The fields that lead from a variable to a place, each with a dot in front, as far as each of them has memory of its own: up to the first index,
+# and not into an `Arc`, because a change of one part can copy all of its value.
+fn fields_to(e: Expr) -> Str:
+  let all = fields_in(e)
+  all[0..all.find(STOP) ?? all.len()]
+const STOP = "["
+fn fields_in(e: Expr) -> Str:
+  match e.kind:
+    m: ast.Member -> fields_in(m.of[0]) + (if m.name == "value" then STOP else "." + m.name)
+    i: ast.Index -> fields_in(i.sides[0]) + STOP
+    _ -> ""
 
 fn is_range(e: Expr) -> Bool:
   match e.kind:

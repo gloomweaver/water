@@ -12,6 +12,7 @@ import reach
 import notes
 import driver
 import walk
+import emit
 
 type Pos = reader.Pos
 type Expr = ast.Expr
@@ -1175,6 +1176,11 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     let s = i.line(q)
     if q.file == file and not s.trim().is_empty() and not reader.any(calls, l => l == q.line):
       out.push!(Warning(code: "W004", pos: q, len: max(width(s) - q.col + 1, 1), msg: "this never runs", faded: true))
+  for c in copied(x, file):
+    # Most texts are short, such as a name that goes into many structs. One that grows is not.
+    if c.again() and (x.g.ts.is_long(c.t) or c.grows and c.t == types.STR):
+      let more = if c.grows then "" else ", and an `Arc` would share it"
+      out.push!(Warning(code: "W006", pos: c.pos, len: width(c.what), msg: "each round of this loop copies `{c.what}`, because {c.why}; `.copy()` says that this is meant{more}", faded: false, fix: if c.kept then [] else [Edit(pos: behind(i, c), len: 0, new: ".copy()")]))
   let all = wide(x, i)
   for w in all:
     let d = i.defs[w.def]
@@ -1188,6 +1194,80 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
   if x.g.notes.errors.is_empty():
     out.append!(too_wide(x, file))
   out.sort_by((a, b) => a.pos.line < b.pos.line or a.pos.line == b.pos.line and a.pos.col < b.pos.col)
+# The copies in a file that nobody asked for, each place once
+fn copied(x: Look, file: Int) -> [emit.Copied]:
+  var seen = Map<Str, Bool>()
+  var out = []
+  for c in x.g.copied:
+    let k = "{notes.key(c.end)} {if c.kept then c.what else ""}"
+    continue if c.pos.file != file or seen.has(k)
+    seen.set!(k, true)
+    out.push!(c)
+  out
+# Where the last argument of a call ends, or its opening bracket if there is none. The bracket is at `from` in the line `line`.
+struct Spot:
+  line: Int
+  at: Int
+fn last_argument(lines: [Str], line: Int, from: Int) -> Spot:
+  var end = Spot(line: line, at: from)
+  # What is open: brackets, texts, and the holes in texts
+  var open: [U8] = []
+  var n = line
+  var i = from
+  while n <= lines.len():
+    let l = lines[n - 1]
+    while i < l.len():
+      let c = l[i]
+      let top = open.last() ?? U8(0)
+      if top == 34:
+        if c == 92:
+          i += 1
+        else if c == 34:
+          open.pop!()
+        else if c == 123 and i + 1 < l.len() and l[i + 1] == 123:
+          i += 1
+        else if c == 123:
+          open.push!(c)
+      else if c == 35:
+        break
+      else if c == 39:
+        # A character, which can be a quote or a bracket
+        i += if i + 1 < l.len() and l[i + 1] == 92 then 2 else 1
+        while i + 1 < l.len() and l[i + 1] != 39:
+          i += 1
+        i += 1
+      else if c == 34 or c == 40 or c == 91 or c == 123:
+        open.push!(c)
+      else if c == 41 or c == 93 or c == 125:
+        open.pop!()
+        return end if open.is_empty()
+      if c != 32:
+        end = Spot(line: n, at: min(i, l.len() - 1))
+      i += 1
+    n += 1
+    i = 0
+  # The bracket has no end yet.
+  Spot(line: line, at: from)
+# Where the value ends that is copied: the place behind it
+fn behind(i: Index, c: emit.Copied) -> Pos:
+  let l = i.line(c.end)
+  let at = byte_at(l, c.end.col)
+  if at < l.len() and (l[at] == U8('(') or l[at] == U8('[')):
+    let ls = i.lines[c.end.file]
+    let end = last_argument(ls, c.end.line, at)
+    var n = end.line
+    var k = end.at + 1
+    while n <= ls.len():
+      let row = ls[n - 1]
+      while k < row.len():
+        return Pos(file: c.end.file, line: n, col: width(row[0..k]) + 2) if row[k] == U8(')') or row[k] == U8(']')
+        k += 1
+      n += 1
+      k = 0
+  var k = at
+  while k < l.len() and (reader.id_char(l[k]) or l[k] == U8('?')):
+    k += 1
+  Pos(file: c.end.file, line: c.end.line, col: width(l[0..k]) + 1)
 # Where `main` in this file asks for more than the program can use
 fn too_wide(x: Look, file: Int) -> [Warning]:
   var out = []

@@ -5,6 +5,7 @@ Everything except the colors comes from the compiler itself, which the extension
 * Errors and warnings while you type, with repairs for some of them
 * Go to definition, also into the standard library; references and rename
 * The type of every variable that does not say it, and the capabilities that a call gets by itself: `total(items, log)`
+* `copy` behind each value that is [copied](../../docs/details.md#copies) although nobody wrote `.copy()`, with the reason. The setting `water.hints.copies` switches this off
 * Hover, completion, the parameters of a call with their explanation, the outline. All but the outline also work for the names of C headers
 * Proofs of `std.proof` run while you edit, after a short pause and only if their code has changed. Each says above it whether it holds, and so does the function that it is about, with a
   way to it. A wrong one is an error with values for which it fails. The setting `water.proofs.background` switches this off

@@ -308,7 +308,8 @@ try.water:9:14: error[E107]: `words` was passed to a `sink` parameter at 8:19, s
                ^
 ```
 
-You rarely need `sink`. It is for making large values without copies.
+You rarely need `sink`. It is for making large values without copies. An editor shows `copy` where Water copies a value, and
+[details.md](details.md#copies) says when it does.
 
 Memory is freed when the variable that has it goes away. There is nothing to free by hand, and no garbage collector.
 

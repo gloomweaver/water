@@ -35,7 +35,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water migrate 0.4 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
 | `water migrate scope [--write] [file.water...]` | take capabilities out of functions that only pass them on, see [below](#capabilities-that-are-only-passed-on) |
-| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles) |
+| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles), a loop that [copies the same list each time](#copies) |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output. With `--no-macros` it starts no other program, for projects that nobody trusts yet |
 | `water fetch` | download the `c_libs` of `project.water`, see [c.md](c.md#libraries-of-a-project) |
@@ -142,6 +142,50 @@ What a session does not do:
 
 With a file, `water i main.water` compiles into memory and runs that. It saves the time for making a program: with small programs that is about half of what `water run` takes, and with large ones almost nothing. The machine
 code is the same. A program that starts itself again through `env.program()` finds `water-cranelift` there.
+
+### Copies
+
+A value has one owner. Reading it, and passing it to a function, lends it and copies nothing. If something keeps the value, such as a field, a list or a
+`sink` parameter, it moves there if nobody needs it any more, and is copied otherwise:
+
+```water
+struct Letter:
+  text: Str
+
+fn letters(name: Str) -> [Letter]:
+  let text = "Dear " + name
+  let first = Letter(text: text)
+  let second = Letter(text: text)
+  [first, second]
+```
+
+`first` gets a copy, because `text` is used again in the next line. `second` gets `text` itself, and the list gets both letters without a copy.
+
+* **In an editor,** `copy` stands behind each value that is copied although nobody wrote `.copy()`. When you point at it, it says why: ``This is a copy of the `Str`, because
+  `text` is used again on line 7.`` The setting `hints.copies` turns this off.
+* **In a loop,** `water lint` and the editor warn (`W006`) if each round copies the same value with a list in it, because that takes longer and longer as the list grows:
+
+```water
+fn count(words: [Str]) -> Int:
+  var log: [Str] = []
+  var seen = 0
+  for w in words:
+    let old = log
+    log.push!(w)
+    seen += old.len()
+  seen
+```
+
+```
+count.water:5:15: warning[W006]: each round of this loop copies `log`, because `log` is used again on line 6; `.copy()` says that this is meant
+```
+
+  Here `let old = log.len()` is enough. If the copy is meant, `log.copy()` says so, and the warning and the hint are gone. It costs the same. For a large value that many keep and nobody
+  changes, an [`Arc`](syntax.md#snapshots-arct) copies only a handle.
+* **Without a copy:** `rest = rest[5..]` of a text only moves its start. `rows[i].count += 1` and `m[key].push!(x)` change the value where it is, while `var r = rows[i]`, a change and
+  `rows[i] = r` copy the row each time.
+* **Still a copy:** an item of a list, as in `Letter(text: names[0])`, because the list stays whole. A part of a parameter that is not `sink`, because it belongs to the caller.
+  `xs = xs[1..]` of a list.
 
 ### Where the time goes
 
@@ -306,8 +350,9 @@ bundles and auto-threading, tasks with
 - `xs.sort_by(before)` sorts with a function, `xs.swap!(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
 - A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
   A smaller type of integers then has to hold that number, or the program stops.
-- Storing a variable copies its value, unless the variable is never used again. The same goes for a field of a variable, for a name that
-  a `match` arm or an `else` gives to a value nobody else has, and for the items of a list that only the `for` uses.
+- Storing a variable copies its value, unless the variable is never used again, or gets a new value first. The same goes for a field of a
+  variable, for a name that a `match` arm or an `else` gives to a value nobody else has, for the value of a branch of an `if` or `match`, and
+  for the items of a list that only the `for` uses. [Copies](#copies) has more.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   errors and `None` are failures, wherever they stand. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(x!, x)` is an error. `f(x!, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.

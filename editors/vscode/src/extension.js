@@ -12,7 +12,7 @@ let client
 let output
 
 const settings = () => vscode.workspace.getConfiguration('water')
-const options = () => ({ links: true, flags: handrails.flags(), proofs: { background: settings().get('proofs.background') }, hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities') } })
+const options = () => ({ links: true, flags: handrails.flags(), proofs: { background: settings().get('proofs.background') }, hints: { types: settings().get('hints.types'), capabilities: settings().get('hints.capabilities'), copies: settings().get('hints.copies') } })
 
 // In a folder that nobody trusts, the server gets this option and starts no other program. Compilers that do not know it would ignore
 // it and run the macros, so there they do not start at all.

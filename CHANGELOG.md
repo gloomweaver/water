@@ -9,6 +9,12 @@ fixes things.
   `c.strtol("42", end!, 10)`. So `!` means "this changes" everywhere, as in `xs.push!(4)`, which stays. `&` is only the operator for bits. The old form is an error (`G014`) that shows the new one, editors
   can repair it, and `water migrate 0.6` rewrites a whole project. See [docs/syntax.md](docs/syntax.md#25-expressions).
 * **Fix:** `a.b! (x) => x` passed for `a.b (x) => x`, and the `!` was ignored. It is an error (`G007`), as it was without the parentheses.
+* **Copies that you can see:** Editors show `copy` behind each value that Water copies although nobody wrote `.copy()`, and say why when you point at it. `water lint` and editors warn (`W006`) if
+  each round of a loop copies the same list, and `.copy()` says that it is meant. `hints.copies` turns the hint off.
+  See [docs/details.md](docs/details.md#copies).
+* **Fewer copies:** A value also moves in place of being copied if its variable gets a new value before anybody reads it again, if only a `return` stands behind it, if it is the last value of a
+  branch, if other fields of the same struct are still needed, and out of a list that only a `for` still needs. `rest = rest[5..]` of a text only moves its start, so eating a text of 3 MB byte by byte
+  takes milliseconds in place of minutes.
 * The errors for `a && b` and `a || b` say to write `and` and `or`.
 * **Functions without parentheses:** A short function that is the last argument needs none, in pipes and in every other call: `data |> .map x => x + 1 |> .filter x => x > 2`,
   `users.map user => user.name` and `xs.fold(0) (sum, x) => sum + x`. It ends at the next `|>`, or with the line. `water fmt` writes this form, or keeps the parentheses with `calls: "full"` in

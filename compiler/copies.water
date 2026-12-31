@@ -1,0 +1,152 @@
+# Notes where the compiler puts in a copy that the program does not ask for, and why. An editor shows all of them, and `water check` and
+# `water lint` warn where a loop copies the same thing in each round. `gen.water` calls `note` before each copy that stands for a value in the
+# source. Only a check of a program does this, not a build.
+import ast
+import prog
+import walk
+import types
+import emit
+import notes
+
+type Expr = ast.Expr
+type Name = ast.Name
+type Pos = ast.Pos
+type Gen = emit.Gen
+type V = emit.V
+
+# `v` is the value of `e`, which something is about to keep, and nothing can give it away.
+fn note(g: inout Gen, v: V, e: Expr):
+  if g.watches and v.shared != emit.OWN and g.ts.heap(v.t) and not is_handle(g, v.t):
+    note_in(g!, v, e)
+# A copy of a channel or a lock is only one more handle, and so is one of an `Arc`.
+fn is_handle(g: Gen, t: Int) -> Bool:
+  g.ts.kind(t) == types.CHAN or g.ts.kind(t) == types.STRUCT and g.ts.all[t].id == "::Arc"
+
+fn note_in(g: inout Gen, v: V, e: Expr):
+  match e.kind:
+    # The branch that gives the value says more.
+    b: ast.Bin if b.op == "??" -> note_in(g!, v, b.sides[0])
+    i: ast.If:
+      last(g!, v, i.body)
+      for x in i.other:
+        note_in(g!, v, x)
+    d: ast.Do -> last(g!, v, d.body)
+    m: ast.Match:
+      for a in m.arms:
+        note_in(g!, v, a.body)
+    n: Name if n.s == "None" -> ()
+    n: Name -> add(g!, v, e, n, false)
+    ast.Member | ast.Index | ast.Call:
+      let n = owner(e)
+      if n is Name:
+        add(g!, v, e, n, false)
+    # What stands in the program itself
+    _ -> ()
+fn last(g: inout Gen, v: V, b: [ast.Stmt]):
+  if not b.is_empty():
+    let e = b[b.len() - 1].kind
+    if e is Expr:
+      note_in(g!, v, e)
+# The variable that a value is a part of. Only the compiler's own methods, such as `xs.last()`, give a part of something.
+fn owner(e: Expr) -> Name?:
+  match e.kind:
+    n: Name -> n
+    m: ast.Member -> owner(m.of[0])
+    i: ast.Index -> owner(i.sides[0])
+    c: ast.Call:
+      match c.of[0].kind:
+        m: ast.Member -> owner(m.of[0])
+        _ -> None
+    t: ast.Try -> owner(t.of[0])
+    _ -> None
+
+fn add(g: inout Gen, v: V, e: Expr, n: Name, kept: Bool):
+  # What a macro made has no place of its own.
+  return if n.mark != 0 or e.pos.line < 1 or n.pos.line < 1
+  let k = g.fs[g.top].loops.len()
+  let same = g.fs[g.top].loops.map(l => repeats(g, e, l))
+  let grows = g.fs[g.top].loops.any(l => walk.changes_place(l.body, e))
+  g.copied.push!(emit.Copied(pos: e.pos, end: ends_at(e), what: text(e), why: why(g, e, n), t: v.t, loops: k, same: same, grows: grows, kept: kept))
+# The place of the node that only this value ends with
+fn ends_at(e: Expr) -> Pos:
+  match e.kind:
+    c: ast.Call -> c.at
+    i: ast.Index -> i.at
+    t: ast.Try -> t.at
+    m: ast.Member -> m.at
+    l: ast.Lambda -> if l.at.line > 0 then l.at else e.pos
+    _ -> e.pos
+
+# Whether each round of the loop copies the same thing, or what the rounds before made of it.
+fn repeats(g: Gen, e: Expr, l: emit.Loop) -> Bool:
+  let n = walk.root(e) else:
+    return false
+  for u in walk.of(e):
+    # A variable from inside of the loop, or one that is something else in the next round
+    let i = g.find_local(u.name.s, u.name.mark)
+    return false if i >= l.locals
+    return false if l.sets.any(s => s.s == u.name.s and s.mark == u.name.mark)
+    if u.name.s != n.s or u.name.mark != n.mark:
+      return false if walk.changes(l.body, u.name)
+  walk.is_fixed(e) or is_range(e) or not walk.changes_place(l.body, e)
+# `xs[a..b]`. Other items can be another one in each round, as in `todo[0]`.
+fn is_range(e: Expr) -> Bool:
+  match e.kind:
+    i: ast.Index -> walk.is_range(i.sides[1])
+    _ -> false
+
+# The function at `pos` keeps the variable `from`, and nothing in it says so. The variable's name inside of the function is where it is used.
+fn capture(g: inout Gen, v: V, from: emit.Local, pos: Pos):
+  return if not g.watches or v.shared == emit.OWN or not g.ts.heap(v.t) or is_handle(g, v.t) or from.mark != 0
+  let n = Name(s: from.name, mark: from.mark, pos: pos)
+  add(g!, v, Expr(pos: pos, kind: n), n, true)
+
+fn why(g: Gen, e: Expr, n: Name) -> Str:
+  let i = g.find_local(n.s, n.mark)
+  let f = g.fs[g.top]
+  # A part goes with its variable only if that is a plain field.
+  return "`{n.s}` stays whole" if not walk.is_fixed(e)
+  if i < 0:
+    return if f.captures.any(c => c.local.named(n.s, n.mark)) then "`{n.s}` is from outside of this function" else "`{n.s}` is a constant"
+  let l = f.locals[i]
+  return "a handler uses `{n.s}`" if l.lent != emit.NOTHING
+  return "`{n.s}` belongs to the caller" if not l.own and (l.at.line > 0 or l.root.id == emit.THE_CALLER)
+  return "what `{n.s}` is a part of stays whole" if not l.own
+  # From the inside out: the next statement that needs it, or a loop that comes around again
+  var u = f.uses.len() - 1
+  while u >= 0:
+    let us = f.uses[u]
+    let x = us.last.get(us.key(prog.marked(n.s, n.mark), us.at))
+    if x is emit.Last and x.at > us.at:
+      let line = x.uses[x.uses.len() - 1].pos.line
+      return if line == n.pos.line then "`{n.s}` is used again" else "`{n.s}` is used again on line {line}"
+    u -= 1
+  return "the next round of the loop needs `{n.s}` again" if not f.loops.is_empty() and i < f.loops[f.loops.len() - 1].locals
+  "`{n.s}` is still needed"
+
+# `x.f`, `xs[...]` and `m.get(...)`
+fn text(e: Expr) -> Str:
+  match e.kind:
+    n: Name -> n.s
+    m: ast.Member -> text(m.of[0]) + "." + m.name
+    i: ast.Index:
+      let k = match i.sides[1].kind:
+        x: ast.Num -> x.text
+        Name -> text(i.sides[1])
+        _ -> if walk.is_range(i.sides[1]) then "..." else ".."
+      "{text(i.sides[0])}[{k}]"
+    c: ast.Call -> text(c.of[0]) + (if c.args.is_empty() then "()" else "(...)")
+    t: ast.Try -> text(t.of[0]) + "?"
+    _ -> "..."
+
+# What stands after a `return` or `break` runs once, however many rounds a loop has. `from` is the first note of the block `b`.
+fn leaves(g: inout Gen, b: [ast.Stmt], from: Int):
+  return if not g.watches or b.is_empty()
+  let k = g.fs[g.top].loops.len()
+  let left = match b[b.len() - 1].kind:
+    ast.Return -> k
+    j: ast.Jump -> if j.out then 1 else 0
+    _ -> 0
+  for i in from..g.copied.len():
+    if left > 0 and g.copied[i].loops > k - left:
+      g.copied[i].loops = k - left

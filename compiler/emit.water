@@ -11,6 +11,7 @@
 import reader
 import ast
 import prog
+import walk
 import types
 import builtin
 import limits
@@ -188,24 +189,61 @@ struct Loop:
   before: [Moved]
   after: [Moved]
   locals: Int
+  body: [walk.Use] = []  # what it changes, and in `sets` what it gives a new value, for `copies.water`
+  sets: [ast.Name] = []
 
-# For one open block: the last statement that mentions each name, and where in it. `at` is the statement being compiled.
-# `tail` is set when nothing in that statement runs after the blocks in it, and none of them runs twice.
+# A copy that the program does not ask for by name, see `copies.water`.
+struct Copied:
+  pos: Pos
+  end: Pos  # the place of the node that ends the value
+  what: Str  # the value as it is written, or something close to that
+  why: Str
+  t: Int
+  loops: Int  # how many loops run it again and again
+  same: [Bool]  # for each of them, whether every round copies the same thing, or what the rounds before made of it
+  grows: Bool  # whether a loop also changes it
+  kept: Bool = false  # whether the function at this place keeps a variable from around it
+
+  # Whether the innermost loop does the same work again and again
+  fn again(self) -> Bool:
+    self.loops > 0 and self.same[self.loops - 1]
+
+# For one open block: what mentions each name, in the order of the statements. `at` is the last statement that does, or -1 if that runs
+# again after its last mention, as the condition of a loop does.
 struct Last:
   at: Int
-  paths: [Str]  # of each mention, as in `walk.Use`
+  uses: [Mention]
+  ends: Bool = false  # whether the next thing that happens to the variable is that it gets a new value,
+  jump: Int = -1  # if the statement is behind this one, which could go around that
 
-  # Whether nothing else in the statement mentions what is at `path`, or something in it or around it
-  fn only(self, path: Str) -> Bool:
-    self.paths.filter(p => (p + ".").starts_with(path + ".") or (path + ".").starts_with(p + ".")).len() == 1
+  # Whether nothing after the statement `now` mentions what is at `path`, or something in it or around it. `one` says that `now` itself
+  # may do it only once.
+  fn over(self, path: Str, now: Int, one: Bool) -> Bool:
+    var n = 0
+    var i = self.uses.len() - 1
+    while i >= 0 and self.uses[i].at >= now:
+      let u = self.uses[i]
+      if path == "" or u.path == "" or u.path == path or u.path.starts_with(path + ".") or path.starts_with(u.path + "."):
+        return false if u.at > now or u.again
+        n += 1
+      i -= 1
+    not one or n == 1
+struct Mention:
+  at: Int
+  path: Str  # as in `walk.Use`
+  pos: Pos
+  again: Bool = false  # whether it is in the condition of a loop
+# `at` is the statement being compiled. `tail` is set when nothing in that statement runs after the blocks in it, and none of them runs twice.
 struct Uses:
   last: Map<Str, Last>
   at: Int
   tail: Bool
   start: Int
+  leaves: Bool = false  # whether that statement is a `return`
+  returns: Bool = false  # whether the last one is, and no `break` or `continue` goes around it, so nothing outside of the block runs next
   names: Bool = false  # not a block, but the code that can use the names of a pattern or a loop
-  # The statements that declare a name which is in use already. What they and those before them mention is another variable than what
-  # those after them do.
+  # The statements that declare a name which is in use already, or give the variable a new value. What they and those before them mention
+  # is another variable than what those after them do, or another value.
   again: Map<Str, [Int]> = Map()
 
   # The key of a name in `last`, for a mention in the statement `at`
@@ -666,6 +704,8 @@ struct Gen:
   lent_fns: [LentFn] = []
   c_token: Int = -1  # the type of the token that a call of C names, or -1 if it is passed on by itself
   notes: notes.Notes = notes.Notes()
+  watches: Bool = false  # whether `copied` counts
+  copied: [Copied] = []
   debug: Debug = Debug()
   probe: Probe = Probe()
   call_at: Pos = Pos()  # the name that is called
@@ -953,10 +993,12 @@ struct Gen:
       continue if self.fs[k].uses[u].names and self.fs[k].uses[u].start > i
       let now = self.fs[k].uses[u].key(key, self.fs[k].uses[u].at)
       return false if not self.fs[k].uses[u].last.has(now)
+      let at = self.fs[k].uses[u].at
       let last = self.fs[k].uses[u].last[now]
-      if last.at != self.fs[k].uses[u].at or first and not last.only(path) and not self.is_done(id, last.paths.len()) or not first and not self.fs[k].uses[u].tail:
-        return false
-      return true if self.fs[k].uses[u].start <= i
+      return false if not first and not self.fs[k].uses[u].tail
+      if not last.over(path, at, first):
+        return false if not first or not last.over(path, at, false) or not self.is_done(id, last.uses.filter(x => x.at == at).len())
+      return true if self.fs[k].uses[u].start <= i or last.ends and at > last.jump or self.fs[k].uses[u].leaves or self.fs[k].uses[u].returns
       first = false
     # A parameter
     true

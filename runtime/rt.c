@@ -685,10 +685,16 @@ void rt_str_set(Str *s, Str *b) {
   if (n && have >= n && have / 4 <= n + 64) { memmove(s->own, b->p, n); s->p = s->own; s->n = n; return; }
   Str r; rt_str_copy(&r, b); rt_str_drop(s); *s = r;
 }
+// `s` becomes `b`, which is a part of it. The memory stays, unless most of it would be for nothing.
+void rt_str_cut(Str *s, Str *b) {
+  if (s->own && size_of(s->own) / 4 > (size_t)b->n + 64) { rt_str_set(s, b); return; }
+  s->p = b->p; s->n = b->n;
+}
 // The `leave` functions move what is in an arena to the heap. They run with no arena selected.
 void rt_str_leave(Str *s) { if (!s->own) rt_str_copy(s, s); }
 void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   if (!b->n) return;
+  if (s->own && s->p != s->own && size_of(s->own) >= (size_t)(s->p - s->own + s->n + b->n)) { memcpy(s->p + s->n, b->p, b->n); s->n += b->n; return; }
   if (!s->own || s->p != s->own) {
     // This goes to the heap even if an arena is selected. A text in an arena does not know how much room it has, so each addition would copy it.
     Arena *a = current; current = 0;
@@ -723,7 +729,8 @@ static int within(Str *s, Piece *a, int64_t k) {
 void rt_str_add(Str *s, Piece *a, int64_t k) {
   size_t need = s->n; char *old = 0, *p = s->own;
   for (int64_t i = 0; i < k; i++) need += a[i].n < 0 ? 20 : a[i].n;
-  if (!p || p != s->p || size_of(p) < need) {
+  if (p && p != s->p && size_of(p) >= s->p - p + need) p = s->p;
+  else if (!p || p != s->p || size_of(p) < need) {
     size_t more = need / 2;
 #ifdef WORKER
     if ((int64_t)(need + more) > memory_left) more = 0;
@@ -739,7 +746,8 @@ void rt_str_add(Str *s, Piece *a, int64_t k) {
     if (v < 0) *--d = '-';
     w = put_piece(w, d, b + 20 - d);
   }
-  s->p = s->own = p; s->n = w - p; mem_free(old);
+  if (p != s->p) s->p = s->own = p;
+  s->n = w - p; mem_free(old);
 }
 int64_t rt_str_find(Str *a, Str *b) {
   if (!b->n) return 0;
