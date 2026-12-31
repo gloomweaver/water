@@ -60,6 +60,7 @@ fixes things.
 * `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
 * A small function that calls itself, such as a recursive `fib`, is up to 2.5 times as fast in release builds, and its calls can go deeper.
 * Programs of `water run` and `build` are faster where they pass on texts and slices, because Cranelift keeps small values in registers.
+* `std.regex` and SHA-512 check once where they read several bytes next to each other, which makes them 10 to 20% faster in release builds.
 * `text.replace` is more than twice as fast, `upper` and `lower` even more on long texts, and a `Map` grows faster.
 * `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
 * `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
