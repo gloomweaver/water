@@ -19,7 +19,8 @@
 
 enum { SLOTS = 1 << 17, WORDS = 1 << 23, DEEP = 400, EVERY = 1000000 };  // a sample for each millisecond
 // `at` is where the addresses of a stack start in `words`, the innermost first. A slot is taken when it has a hash.
-typedef struct { _Atomic uint64_t hash; uint64_t at, n; _Atomic uint64_t ns; } Slot;
+// `copied` is how many bytes of values were copied there.
+typedef struct { _Atomic uint64_t hash; uint64_t at, n; _Atomic uint64_t ns, copied; } Slot;
 typedef struct {
   char magic[8]; uint64_t slots, words, slide, wall;  // `wall` is up to date with each sample, in case the program is stopped
   _Atomic uint64_t used, lost, samples; uint64_t low, high;
@@ -38,18 +39,19 @@ static uint64_t since(clockid_t c, const struct timespec *from) {
   struct timespec t; clock_gettime(c, &t);
   return (t.tv_sec - (from ? from->tv_sec : 0)) * 1000000000ull + t.tv_nsec - (from ? from->tv_nsec : 0);
 }
-static void note(const uint64_t *pc, int n, uint64_t ns) {
+static void note(const uint64_t *pc, int n, uint64_t ns, uint64_t copied) {
   uint64_t h = 1469598103934665603u;
   for (int i = 0; i < n; i++) h = (h ^ pc[i]) * 1099511628211u, h ^= h >> 29;
   if (!h) h = 1;
-  atomic_fetch_add_explicit(&head->samples, 1, memory_order_relaxed); head->wall = since(CLOCK_MONOTONIC, &began);
+  if (!copied) atomic_fetch_add_explicit(&head->samples, 1, memory_order_relaxed);
+  head->wall = since(CLOCK_MONOTONIC, &began);
   for (uint64_t k = h % SLOTS, tries = 0; tries < 64; k = (k + 1) % SLOTS, tries++) {
     uint64_t was = 0;
     if (atomic_compare_exchange_strong(&slots[k].hash, &was, h)) {
       uint64_t at = atomic_fetch_add(&head->used, n);
       if (at + n <= WORDS) { memcpy(words + at, pc, n * 8); slots[k].at = at; slots[k].n = n; }
     } else if (was != h) continue;
-    atomic_fetch_add_explicit(&slots[k].ns, ns, memory_order_relaxed);
+    atomic_fetch_add_explicit(&slots[k].ns, ns, memory_order_relaxed); atomic_fetch_add_explicit(&slots[k].copied, copied, memory_order_relaxed);
     return;
   }
   atomic_fetch_add_explicit(&head->lost, ns, memory_order_relaxed);
@@ -95,7 +97,7 @@ static void tick(int sig, siginfo_t *i, void *u) {
 #else
   int n = walk(pc, m->gregs[REG_RIP], m->gregs[REG_RSP], m->gregs[REG_RBP], 0, top_at(&stack, m->gregs[REG_RSP]));
 #endif
-  uint64_t now = since(CLOCK_THREAD_CPUTIME_ID, 0); note(pc, n, now - spent); spent = now; errno = e;
+  uint64_t now = since(CLOCK_THREAD_CPUTIME_ID, 0); note(pc, n, now - spent, 0); spent = now; errno = e;
 }
 static void thread_begins(void) {
   pthread_attr_t a; void *p; size_t n;
@@ -115,6 +117,7 @@ static int own(struct dl_phdr_info *i, size_t size, void *u) {
   }
   return 1;  // the program itself comes first
 }
+static uintptr_t my_top(uintptr_t sp) { return stack.top ? top_at(&stack, sp) : 0; }
 static void begin(void) {
   dl_iterate_phdr(own, 0);
   ssize_t n = readlink("/proc/self/exe", head->exe, sizeof head->exe - 1); (void)n;
@@ -170,12 +173,13 @@ static void *sampler(void *u) {
       if (!thread_get_state(p, x86_THREAD_STATE64, (thread_state_t)&s, &c)) n = walk(pc, s.__rip, s.__rsp, s.__rbp, 0, top_at(&threads[i].stack, s.__rsp));
 #endif
       thread_resume(p);
-      if (n) note(pc, n, step);
+      if (n) note(pc, n, step, 0);
     }
     pthread_mutex_unlock(&looks);
   }
   return 0;
 }
+static uintptr_t my_top(uintptr_t sp) { return mine >= 0 ? top_at(&threads[mine].stack, sp) : 0; }
 static void begin(void) {
   uint32_t n = sizeof head->exe; _NSGetExecutablePath(head->exe, &n);
   const struct mach_header_64 *h = (const void *)_dyld_get_image_header(0); unsigned long size = 0;
@@ -185,6 +189,21 @@ static void begin(void) {
 }
 #endif
 
+// Each large copy is noted. Of the small ones, about every 64 KB one is, and stands for all since the last: noting takes longer than copying.
+extern void (*rt_copies)(int64_t n);
+enum { COPIES = 1 << 16 };
+static __thread uint64_t small, next = COPIES, dice = 1;
+static __attribute__((noinline)) void copies(int64_t n) {
+  if (n < COPIES) {
+    small += n;
+    if (small < next) return;
+    // Another distance each time, or a loop with several copies would always show the same one.
+    dice = dice * 6364136223846793005u + 1442695040888963407u; next = COPIES / 2 + (dice >> 48);
+    n = small; small = 0;
+  }
+  uintptr_t *f = __builtin_frame_address(0); uint64_t pc[DEEP]; uintptr_t top = my_top((uintptr_t)f);
+  if (top) note(pc, walk(pc, (f[1] & 0x0000ffffffffffff) - 1, (uintptr_t)f, f[0], 0, top), 0, n);
+}
 __attribute__((constructor)) static void start(void) {
   const char *to = getenv("WATER_PROFILE"); char name[1024];
   if (!to || !*to) {
@@ -203,7 +222,7 @@ __attribute__((constructor)) static void start(void) {
   if (p == MAP_FAILED) { fprintf(stderr, "cannot write the profile to %s: %s\n", to, strerror(errno)); exit(1); }
   unsetenv("WATER_PROFILE");  // Programs that this one starts are not part of it.
   head = p; slots = (Slot *)(head + 1); words = (uint64_t *)(slots + SLOTS); head->slots = SLOTS; head->words = WORDS;
-  rt_thread_begins = thread_begins; rt_thread_ends = thread_ends;
-  clock_gettime(CLOCK_MONOTONIC, &began); begin(); head->low = low; head->high = high; memcpy(head->magic, "water-1", 8);
+  rt_thread_begins = thread_begins; rt_thread_ends = thread_ends; rt_copies = copies;
+  clock_gettime(CLOCK_MONOTONIC, &began); begin(); head->low = low; head->high = high; memcpy(head->magic, "water-2", 8);
 }
 __attribute__((destructor)) static void stop(void) { if (head) { thread_ends(); head->wall = since(CLOCK_MONOTONIC, &began); } }

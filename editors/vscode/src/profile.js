@@ -17,6 +17,7 @@ function draw(editor) {
   editor.setDecorations(style, lines.filter(l => share(l.all) >= 0.005 && l.line <= editor.document.lineCount).map(l => {
     const end = editor.document.lineAt(l.line - 1).range.end
     const hover = new vscode.MarkdownString(`${time(l.own)} in this line itself, ${time(l.all)} with the functions that it calls.`)
+    if (l.copied >= 1 << 20) hover.appendText(` It copied ${Math.round(l.copied / (1 << 20))} MB.`)
     if (l.mostly) hover.appendText(` Mostly ${l.mostly}.`)
     return {
       range: new vscode.Range(l.line - 1, 0, l.line - 1, end.character),

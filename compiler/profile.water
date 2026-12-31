@@ -10,17 +10,19 @@ struct Frame:
 struct Sample:
   frames: [Int]  # numbers in `Profile.frames`, the innermost first
   ns: Int
+  copied: Int  # bytes
 struct Profile:
   exe: Str = ""
   wall: Int = 0
   busy: Int = 0
+  copied: Int = 0
   lost: Int = 0
   count: Int = 0
   frames: [Frame] = []
   samples: [Sample] = []
 
 const HEAD = 4.kb
-const SLOT = 32
+const SLOT = 40
 
 fn number(s: Str, at: Int) -> Int:
   return 0 if at + 8 > s.len()
@@ -41,7 +43,7 @@ fn read_all(file: Str, fs: cap Fs) -> Str | IoError:
     break if more == ""
     s += more
     if not ready and s.len() >= HEAD:
-      return bad if not s.starts_with("water-1\0")
+      return bad if not s.starts_with("water-2\0")
       ready = true
       want = HEAD + number(s, 8) * SLOT + min(number(s, 40), number(s, 16)) * 8
   return bad if not ready
@@ -189,8 +191,10 @@ fn read(file: Str, sys: cap driver.System) -> Profile | IoError:
   for k in 0..slots:
     let at = HEAD + k * SLOT
     let ns = number(s, at + 24)
-    if ns > 0:
+    let copied = number(s, at + 32)
+    if ns > 0 or copied > 0:
       out.busy += ns
+      out.copied += copied
       var stack = []
       for i in 0..number(s, at + 16):
         # The address behind a call may already belong to the next line.
@@ -201,7 +205,7 @@ fn read(file: Str, sys: cap driver.System) -> Profile | IoError:
           known.set!(a, places.len())
           places.push!(a)
         stack.push!(known[a])
-      stacks.push!(Sample(frames: stack, ns: ns))
+      stacks.push!(Sample(frames: stack, ns: ns, copied: copied))
   var found = look_up(out.exe, places, "short")?
   find_names(out.exe, places, found!)?
   find_lines(out.exe, places, found!)?
@@ -233,7 +237,7 @@ fn read(file: Str, sys: cap driver.System) -> Profile | IoError:
     # A thread without a task looks for one, or waits.
     if frames.is_empty() and outer >= 0:
       frames.push!(outer)
-    out.samples.push!(Sample(frames: frames, ns: x.ns))
+    out.samples.push!(Sample(frames: frames, ns: x.ns, copied: x.copied))
   out
 
 # ------------------------------------------------------------- the table
@@ -255,6 +259,7 @@ struct Row:
   line: Int = 0
   own: Int = 0
   all: Int = 0
+  copied: Int = 0  # bytes, by the line itself
   seen: Int = -1
   # What the time without other functions of Water went to
   kinds: Map<Str, Int> = Map()
@@ -277,6 +282,13 @@ struct Rows:
       self.all[i].seen = sample
       self.all[i].all += ns
 
+  # Bytes that the line of the last `add` copied
+  fn copies(self: inout Self, f: Frame, line: Int, n: Int):
+    self.all[self.known["{f.name}\n{f.file}\n{line}"]].copied += n
+  # The rows that copy the most
+  fn copying(self, total: Int, count: Int) -> [Row]:
+    let sorted = self.all.sort_by((a, b) => a.copied > b.copied)
+    sorted[0..min(count, sorted.len())].filter(r => r.copied > 0 and r.copied * 100 >= total)
   # The rows that matter, the ones with the most time of their own first
   fn most(self, total: Int, count: Int) -> [Row]:
     let sorted = self.all.sort_by((a, b) => a.own > b.own)
@@ -310,6 +322,8 @@ fn tables(p: Profile) -> Tables:
         # Nobody can change the library, so its time belongs to the line that calls it.
         if f.line > 0 and not is_library(f):
           lines.add!(f, f.line, k, x.ns, line, if own then kind else short(p, x))
+          if line and x.copied > 0:
+            lines.copies!(f, f.line, x.copied)
           line = false
         own = false
     # Work between the tasks belongs to no function of the program.
@@ -328,9 +342,19 @@ fn show(p: Profile, fs: cap Fs) -> Str:
   for r in lines.most(p.busy, 15):
     let what = mostly(r)
     out += row(r, p.busy) + left("{path.name(r.file)}:{r.line}", 24) + " " + source(r) + (if what == "" then "" else "  # mostly " + what) + "\n"
+  if p.copied >= SHOWN:
+    out += "\n    copied        line\n"
+    for r in lines.copying(p.copied, 10):
+      out += "{right(bytes(r.copied), 10)} {right(percent(r.copied, p.copied), 4)}  " + left("{path.name(r.file)}:{r.line}", 24) + " " + source(r) + "\n"
   if p.lost > 0:
     out += "\n{seconds(p.lost * 1.ns)} had too many different stacks to be noted\n"
   out
+# Less is not worth a table.
+const SHOWN = 1.mb
+fn bytes(n: Int) -> Str:
+  let unit = if n >= 1.gb then 1.gb else if n >= 1.mb then 1.mb else 1.kb
+  let t = (n * 10 + unit / 2) / unit
+  "{t / 10}.{t % 10} {if unit == 1.gb then "GB" else if unit == 1.mb then "MB" else "KB"}"
 fn row(r: Row, total: Int) -> Str:
   "{right(seconds(r.own * 1.ns), 8)} {right(percent(r.own, total), 4)} {right(seconds(r.all * 1.ns), 8)} {right(percent(r.all, total), 4)}  "
 fn is_library(f: Frame) -> Bool:
@@ -392,11 +416,14 @@ fn pprof(p: Profile) -> Str:
   let nanos = names.id!("nanoseconds")
   var out = Proto()
   out.part!(1, pair(cpu, nanos))
+  let copied = names.id!("copied")
+  out.part!(1, pair(copied, names.id!("bytes")))
   for x in p.samples:
     var s = Proto()
     for f in x.frames:
       s.int!(1, f + 1)
     s.int!(2, x.ns)
+    s.int!(2, x.copied)
     out.part!(2, s)
   for i in 0..p.frames.len():
     let f = p.frames[i]
@@ -410,6 +437,8 @@ fn pprof(p: Profile) -> Str:
   out.int!(10, p.wall)
   out.part!(11, pair(cpu, nanos))
   out.int!(12, 1000000)
+  # What a viewer shows first
+  out.int!(14, cpu)
   for n in names.all:
     out.text!(6, n)
   out.b.text()
@@ -423,10 +452,12 @@ fn as_json(p: Profile) -> Str:
       json.Member(key: "line", value: json.Json(value: r.line)),
       json.Member(key: "own", value: json.Json(value: r.own)),
       json.Member(key: "all", value: json.Json(value: r.all)),
+      json.Member(key: "copied", value: json.Json(value: r.copied)),
       json.Member(key: "mostly", value: json.Json(value: mostly(r))),
     ]))
   json.Json(value: [
     json.Member(key: "busy", value: json.Json(value: p.busy)),
+    json.Member(key: "copied", value: json.Json(value: p.copied)),
     json.Member(key: "wall", value: json.Json(value: p.wall)),
     json.Member(key: "lines", value: json.Json(value: out)),
   ]).write()

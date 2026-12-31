@@ -655,6 +655,14 @@ OVER(saddo, int64_t, __builtin_add_overflow) OVER(ssubo, int64_t, __builtin_sub_
 OVER(uaddo, uint64_t, __builtin_add_overflow) OVER(usubo, uint64_t, __builtin_sub_overflow) OVER(umulo, uint64_t, __builtin_mul_overflow)
 void rt_div_zero(const char *pos) { rt_fail(pos, "division by zero", 16); }
 
+// With `--profile`, whoever wants to know gets the size of each copy of a value. The other programs have no code for it.
+#ifdef PROFILE
+void (*rt_copies)(int64_t n);
+#define COPIED(n) do { if (rt_copies) rt_copies(n); } while (0)
+#else
+#define COPIED(n) ((void)0)
+#endif
+
 // ---- strings
 
 static Str new_str(int64_t n) {
@@ -670,7 +678,7 @@ void rt_str_join(Str *o, Str **all, int64_t k) {
   Str r = new_str(n); char *p = r.p; for (int64_t i = 0; i < k; i++) { memcpy(p, all[i]->p, all[i]->n); p += all[i]->n; }
   *o = r;
 }
-void rt_str_copy(Str *o, Str *a) { Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
+void rt_str_copy(Str *o, Str *a) { COPIED(a->n); Str r = new_str(a->n); memcpy(r.p, a->p, a->n); *o = r; }
 // These are for functions that have something open or locked: the limit of a `catch` is looked at later, when the next memory is taken.
 static Str new_str_loose(int64_t n) { Here *h = here(); h->loose_++; Str r = new_str(n); h->loose_--; return r; }
 void rt_str_out(Str *o, Str *a) { Here *h = here(); h->loose_++; rt_str_copy(o, a); h->loose_--; }
@@ -682,7 +690,7 @@ void rt_str_drop(Str *s) {
 // `s` gets a copy of `b`, which may be a part of it. The memory that it has is used again if it fits.
 void rt_str_set(Str *s, Str *b) {
   size_t n = b->n, have = s->own ? size_of(s->own) : 0;
-  if (n && have >= n && have / 4 <= n + 64) { memmove(s->own, b->p, n); s->p = s->own; s->n = n; return; }
+  if (n && have >= n && have / 4 <= n + 64) { COPIED(b->n); memmove(s->own, b->p, n); s->p = s->own; s->n = n; return; }
   Str r; rt_str_copy(&r, b); rt_str_drop(s); *s = r;
 }
 // `s` becomes `b`, which is a part of it. The memory stays, unless most of it would be for nothing.
@@ -766,7 +774,7 @@ static void list_set(List *l, char *p, int64_t cap) { l->p = p; l->cap = cap * 2
 static void list_free(List *l) { if (!(l->cap & 1)) return; if (moving()) l->p = moved(l->p); else mem_free(l->p); }
 void rt_list_drop(List *l) { list_free(l); }
 void rt_list_new(List *l, int64_t n, int64_t size) { l->n = n; if (n) list_set(l, rt_alloc(n * size), n); else { l->p = 0; l->cap = 0; } }
-void rt_list_dup(List *o, List *l, int64_t size) { List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
+void rt_list_dup(List *o, List *l, int64_t size) { COPIED(l->n * size); List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
 // Room for `n` items, and for more of them later
 static __attribute__((noinline, cold)) void grow(List *l, int64_t n, int64_t size) {
   int64_t cap = l->cap >> 1;
@@ -808,6 +816,7 @@ void rt_soa_grow(List *l, int64_t *sizes, int64_t cols) {
 }
 void rt_soa_dup(List *o, List *l, int64_t total) {
   int64_t cap = l->cap >> 1; List r = {0, l->n, 0};
+  COPIED(cap * total);
   if (cap) { list_set(&r, rt_alloc(cap * total), cap); memcpy(r.p, l->p, cap * total); }
   *o = r;
 }

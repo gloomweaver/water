@@ -186,6 +186,7 @@ count.water:5:15: warning[W006]: each round of this loop copies `log`, because `
   `rows[i] = r` copy the row each time.
 * **Still a copy:** an item of a list, as in `Letter(text: names[0])`, because the list stays whole. A part of a parameter that is not `sink`, because it belongs to the caller.
   `xs = xs[1..]` of a list.
+* **How much:** a [profile](#where-the-time-goes) has the bytes that each line copied.
 
 ### Where the time goes
 
@@ -208,6 +209,14 @@ $ water run --profile hot.water
 * `own` is the time in the function or line itself, and `all` includes what it calls. A line's own time includes the library and the runtime,
   because no line in your files is closer to them.
 * The first number adds up all threads. Time in which a thread waits does not count.
+* If the program copied 1 MB or more, a third list has the lines that [copied](#copies) the most, and how much. Small copies are counted by samples, so their numbers are close, not exact:
+
+```
+    copied        line
+  381.4 MB  87%  hot.water:6              let old = log
+   59.2 MB  13%  hot.water:15             out.push!(name)
+```
+
 * `switching tasks` is the time in which threads look for the next task. Much of it means that tasks wait for each other more than they work.
 * The whole profile goes to `hot.pprof` in the current folder. `go tool pprof` and [speedscope.app](https://speedscope.app) open such files.
 * The program looks at each running thread every millisecond, which makes it up to 5% slower. What takes less than a few milliseconds in total
