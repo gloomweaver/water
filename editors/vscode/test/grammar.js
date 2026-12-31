@@ -42,6 +42,8 @@ const lines = [
   ['  let private = 1', { private: 'variable.other.definition' }],
   ['  fs.read(p) else(e):', { else: 'keyword.control', e: 'variable' }],
   ['  return FsError.Denied(msg: "x")', { FsError: 'type', Denied: 'type' }],
+  ['  let ok = all i in 0..n, j in i..n: xs.any(all)', { all: 'keyword.control', i: 'variable.other.definition', in: 'keyword.control', any: 'entity.name.function.call' }],
+  ['  let all = any(x)', { all: 'variable.other.definition', any: 'entity.name.function.call' }],
   ['  let enum = When.Auto', { enum: 'variable.other.definition', When: 'type' }]
 ]
 

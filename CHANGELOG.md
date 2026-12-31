@@ -17,6 +17,8 @@ fixes things.
 * `invariant:` and `assume:` of `std.proof` take a block with one condition in each line, and an error names the line that is wrong. `invariant(x)` still works.
 * `0 <= x < n` works, with any number of comparisons in one direction. Each part runs once, and the first comparison that is false ends it. See
   [docs/syntax.md](docs/syntax.md#25-expressions).
+* `all x in xs: x > 0` and `any i in 0..n, j in i..n: f(i, j)` ask about all items of a list or numbers of a range. They stop at the first answer, and proofs understand them.
+  `all` and `any` stay ordinary names everywhere else. See [docs/syntax.md](docs/syntax.md#all-and-any).
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
   or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).

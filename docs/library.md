@@ -772,8 +772,8 @@ fn search(xs: [Int], x: Int) -> Int?:
   while low < high:
     invariant:
       0 <= low <= high <= xs.len()
-      proof.all(0, low, i => xs[i] < x)
-      proof.all(high, xs.len(), i => xs[i] > x)
+      all i in 0..low: xs[i] < x
+      all i in high..xs.len(): xs[i] > x
     let mid = low + (high - low) / 2
     if xs[mid] == x:
       return mid
@@ -784,7 +784,7 @@ fn search(xs: [Int], x: Int) -> Int?:
   None
 
 fn is_sorted(xs: [Int]) -> Bool:
-  proof.all(0, xs.len(), i => proof.all(i, xs.len(), j => xs[i] <= xs[j]))
+  all i in 0..xs.len(), j in i..xs.len(): xs[i] <= xs[j]
 
 @proof
 fn search_is_right(xs: [Int], x: Int):
@@ -828,8 +828,11 @@ With `a + (b - a) / 2` it holds.
   type, no index outside of a list, no division by zero, no `expect` without a value and no `panic`.
 * **`assume(x)`** leaves out all inputs for which `x` is false or stops the program. If none are left, that is an error, because everything would be true then.
 * **With a block**, `invariant:` and `assume:` take one condition in each line, and all of them have to be true. An error names the line. `invariant(x)` is short for a single one.
-* **`proof.all(from, to, i => ...)`** says that something is true for each number from `from` up to, but not including, `to`, and `proof.any` that it is for one of them.
-  Both are ordinary functions, too. `xs.all(...)`, `xs.any(...)` and `xs.contains(x)` say it about the items of a list.
+* **[`all i in 0..n: ...`](syntax.md#all-and-any)** says that something is true for each number, or each item of a list, and `any` that it is for one of them. `xs.all(...)`,
+  `xs.any(...)` and `xs.contains(x)` say it about a list, and `proof.all(0, n, i => ...)` and `proof.any` about numbers.
+* **All pairs or only neighbors:** `is_sorted` above compares every pair. The solver often needs that: with `all i in 0..xs.len() - 1: xs[i] <= xs[i + 1]` it would first have to find
+  out that this goes on from neighbor to neighbor, and gives up. In the running program it is the other way round: all pairs take long for a long list. In an `assume`
+  or `invariant`, nothing runs.
 * **Loops:** a proof knows about a loop only what each `invariant` at the top level of its body says. Each has to be true when the loop starts, and still be true
   after a step if it was before. In a `for i in a..b`, that is so with `i = a` first and with the next `i` after each step, so it can say `out.len() == i`. A `for` that
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.

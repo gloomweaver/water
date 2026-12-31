@@ -168,18 +168,34 @@ fn depth_in(nodes: [Node]) -> Int | Error:
         if n.text == "." or n.text == "?":
           own += 1
         else:
-          ops += 1
+          # A comma is only here before one more name of an `all`, which is a loop in the one before.
+          ops += if n.text == "," then BLOCK_DEPTH else 1
           deepest = max(deepest, own + inner)
           own = 0
           inner = 0
       ID:
         if n.text == "if" or n.text == "not":
           ops += 1
+        else if is_each(nodes, i):
+          ops += BLOCK_DEPTH
       NUM | STR | CHAR | DIR -> ()
       _:
         own += if n.kind == BLOCK then BLOCK_DEPTH else BRACKET_DEPTH
         inner = max(inner, if n.kind == GROUP then depth_of(nodes[i..i + 1])? else depth_of(n.kids)?)
   ops + max(deepest, own + inner)
+
+# Whether `all x in` or `any x in` is at `i`. Both words are ordinary names everywhere else.
+fn is_each(ns: [Node], i: Int) -> Bool:
+  return false if i + 2 >= ns.len() or ns[i].kind != ID or ns[i].text != "all" and ns[i].text != "any"
+  return false if i > 0 and ns[i - 1].is_op(".")
+  ns[i + 1].kind == ID and ns[i + 2].kind == ID and ns[i + 2].text == "in"
+# Whether the last `all` or `any` still waits for its `:`
+fn in_each(ns: [Node]) -> Bool:
+  var i = ns.len() - 1
+  while i >= 0 and not ns[i].is_op(":"):
+    return true if is_each(ns, i)
+    i -= 1
+  false
 
 fn is_ascii(s: Str) -> Bool:
   for i in 0..s.len():
@@ -355,7 +371,10 @@ struct Reader:
       if inside and self.at_closer():
         closer = true
         break
-      return fail("R011", self.pos(), "a comma is only allowed inside brackets") if self.at(0) == 44
+      if self.at(0) == 44:
+        return fail("R011", self.pos(), "a comma is only allowed inside brackets") if not in_each(nodes)
+        self.comma!(&nodes)
+        continue
       if self.term!(&nodes, base, open, inside)?:
         closer = inside and self.at_closer()
         break
@@ -439,6 +458,11 @@ struct Reader:
         return true
     self.atom!(&nodes, OP, pos, op)
     false
+  # The comma between two names of an `all` or `any` is a part of the line.
+  fn comma(self: inout Self, nodes: inout [Node]):
+    let pos = self.pos()
+    self.i += 1
+    self.atom!(&nodes, OP, pos, ",")
   # Logs a mark before the comment on the same line, which is at `k` in the log if there is one.
   fn mark_before(self: inout Self, k: Int, pos: Pos, what: Str):
     if self.logs:
@@ -490,6 +514,9 @@ struct Reader:
       if c == 44:
         let at = self.pos()
         return fail("R012", at, "nothing before this comma") if nodes.is_empty()
+        if in_each(nodes):
+          self.comma!(&nodes)
+          continue
         groups.push!(Node(kind: GROUP, pos: gpos, kids: replace(&nodes, [])))
         self.saw!(at, Mark(what: "end group"))
         self.saw!(at, Mark(what: ","))

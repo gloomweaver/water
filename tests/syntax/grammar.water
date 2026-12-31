@@ -572,6 +572,7 @@ struct Parser:
     "(=> ({params}) (do {self.expr!()?}))"
   fn level(self: inout Self, level: Int) -> Str | reader.Err:
     return self.prefix!() if level == PREFIX
+    return self.each_item!() if level < 3 and reader.is_each(self.groups[self.g].kids, self.i)
     let ops = operators(level)
     if ops.is_empty():
       return self.level!(level + 1) if not self.eat!("not")
@@ -602,6 +603,22 @@ struct Parser:
     for i in 0..ops.len():
       out += " ({ops[i]} {sides[i]})"
     out + ")"
+  # `all x in items, y in others: condition`
+  fn each_item(self: inout Self) -> Str | reader.Err:
+    let word = self.take!().text
+    var out = ""
+    var names = 0
+    while true:
+      out += "({word} {self.name!()?} "
+      names += 1
+      self.need!("in", "G005")?
+      if not self.head and self.groups[self.g].kids[self.count() - 1].kind == "block" and not self.groups[self.g].kids[self.i..].any(n => n.text == ":"):
+        self.i = self.count() - 1
+        return self.fail("G005")
+      out += self.level!(4)? + " "
+      break if not self.eat!(",")
+    self.need!(":", "G005")?
+    out + self.expr!()? + ")".repeat(names)
   fn prefix(self: inout Self) -> Str | reader.Err:
     return "(neg {self.prefix!()?})" if self.eat!("-")
     return "(~ {self.prefix!()?})" if self.eat!("~")

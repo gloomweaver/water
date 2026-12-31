@@ -49,18 +49,19 @@ fn depth(groups: [Node]) -> Int | Err:
     var best = 0
     var own = 0
     var inner = 0
-    for k in g.kids:
+    for i in 0..g.kids.len():
+      let k = g.kids[i]
       match k.kind:
         "op":
           if k.text == "." or k.text == "?":
             own += 1
           else:
-            ops += 1
+            ops += if k.text == "," then BLOCK else 1
             best = max(best, own + inner)
             own = 0
             inner = 0
         "id":
-          ops += Int(k.text == "if" or k.text == "not")
+          ops += if is_each(g.kids, i) then BLOCK else Int(k.text == "if" or k.text == "not")
         "num" | "str" | "char" | "dir" -> ()
         _:
           own += if k.kind == "block" then BLOCK else BRACKET
@@ -69,6 +70,17 @@ fn depth(groups: [Node]) -> Int | Err:
     return Err(code: "R017", pos: g.pos) if here > MAX
     most = max(most, here)
   most
+
+# `all x in` or `any x in`
+fn is_each(nodes: [Node], i: Int) -> Bool:
+  let start = nodes[i..min(i + 3, nodes.len())].map(n => if n.kind == "id" then n.text else "")
+  start.len() == 3 and ["all", "any"].contains(start[0]) and start[1] != "" and start[2] == "in" and (i == 0 or nodes[i - 1].text != ".")
+# Whether a comma here is one between the names of an `all` or `any`, whose `:` is still to come
+fn in_each(nodes: [Node]) -> Bool:
+  var open = false
+  for i in 0..nodes.len():
+    open = is_each(nodes, i) or open and not (nodes[i].kind == "op" and nodes[i].text == ":")
+  open
 
 fn is_word(s: Str) -> Bool:
   s != "" and "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".contains(s[0..1])
@@ -186,10 +198,16 @@ struct Reader:
         return Line(group: g, closed: true) if inside and self.any(")]}}")
         return self.fail("R006") if self.at("@") or not self.at_op()
       return Line(group: g, closed: true) if inside and self.any(")]}}")
-      return self.fail("R011") if self.at(",")
+      if self.at(","):
+        return self.fail("R011") if not in_each(g.kids)
+        g.kids.push!(self.comma!())
+        continue
       # After a block, the reader is at the next token.
       if self.term!(&g.kids, base, columns, inside)?:
         return Line(group: g, closed: inside and self.any(")]}}"))
+  fn comma(self: inout Self) -> Node:
+    self.i += 1
+    Node(kind: "op", pos: Pos(line: self.line, col: self.pos().col - 1), text: ",")
   fn at_op(self) -> Bool:
     for o in OPS:
       return true if self.at(o)
@@ -265,6 +283,9 @@ struct Reader:
         break
       if self.at(","):
         return self.fail("R012") if g.kids.is_empty()
+        if in_each(g.kids):
+          g.kids.push!(self.comma!())
+          continue
         groups.push!(replace(&g, Node(kind: "group", pos: pos)))
         ended = false
         commas = true

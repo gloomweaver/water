@@ -679,12 +679,43 @@ struct Prover:
       return self.rest!(ns, &i, lowest, boolean(not_(v.s)), want)
     if is_word(ns, i, "if"):
       return self.choice!(ns, &i, want)
+    if is_each(ns, i):
+      let all = is_word(ns, i, "all")
+      i += 1
+      return self.each!(ns, &i, all)
     if is_word(ns, i + 1, "=>"):
       let code = ns[i..]
       i = ns.len()
       return Val(t: KIND_FUN, code: code, around: self.now.vars)
     let v = self.prefix!(ns, &i, want)
     self.rest!(ns, &i, lowest, v, want)
+  # `all x in items: condition`, or `any`, from the name at `i` on. After a comma comes the next name, as if its own `all` stood there.
+  fn each(self: inout Self, ns: [Ast], i: inout Int, all: Bool) -> Val:
+    let name = ns[i]
+    i += 2
+    let q = self.fresh!("q")
+    let from = self.expr!(ns, &i, 5, None)
+    var x = Val(t: from.t, s: q)
+    var cond = ""
+    if is_word(ns, i, "..") or is_word(ns, i, "..="):
+      let below = if is_word(ns, i, "..") then "<" else "<="
+      i += 1
+      let to = self.expr!(ns, &i, 5, from.t)
+      cond = "(and (<= {from.s} {q}) ({below} {q} {to.s}))"
+    else:
+      if from.t.kind != LIST:
+        no(name, "`all` and `any` over a `{short(from.t)}`")
+      let list = self.keep!(from)
+      cond = inside(q, len_of(list))
+      x = item_of(list, q)
+    let vars = self.now.vars
+    self.quantify!(q, cond, x)
+    self.now.vars.push!(Var(name: name.text(), v: x))
+    let more = is_word(ns, i, ",")
+    i += 1
+    let v = if more then self.each!(ns, &i, all) else self.expr!(ns, &i, 0, KIND_BOOL)
+    self.now.vars = vars
+    self.quantified!(all, v)
   fn choice(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
     let at = ns[i]
     i += 1
@@ -1052,12 +1083,18 @@ struct Prover:
     let q = self.fresh!("q")
     self.for_each!(q, "(and (<= {args[0].v.s} {q}) (< {q} {args[1].v.s}))", args[2].v, int(q), n.text() == "all", n)
   fn for_each(self: inout Self, q: Str, cond: Str, f: Val, x: Val, all: Bool, n: Ast) -> Val:
+    self.quantify!(q, cond, x)
+    let v = self.apply!(f, [x], n)
+    self.quantified!(all, v)
+  # What comes now is about each number `q` that fits `cond`, and about `x`, which depends on it.
+  fn quantify(self: inout Self, q: Str, cond: Str, x: Val):
     self.bounds.push!(Bound(name: q, cond: cond))
     if x.t.kind != INT or x.s != q:
       self.fact!(well(x))
-    let v = self.apply!(f, [x], n)
-    self.bounds.pop!()
-    boolean(if all then "(forall (({q} Int)) {implies(cond, v.s)})" else "(exists (({q} Int)) {and_(cond, v.s)})")
+  # Whether `v` is true for all of them, or for one
+  fn quantified(self: inout Self, all: Bool, v: Val) -> Val:
+    let b = self.bounds.pop!().expect("a number")
+    boolean(if all then "(forall (({b.name} Int)) {implies(b.cond, v.s)})" else "(exists (({b.name} Int)) {and_(b.cond, v.s)})")
   fn apply(self: inout Self, f: Val, args: [Val], n: Ast) -> Val:
     if f.code.is_empty():
       no(n, "a function that is not written in the call")
@@ -1766,6 +1803,9 @@ struct Prover:
 
 # ------------------------------------------------------------- helpers
 
+# Whether `all x in` or `any x in` is at `i`
+fn is_each(ns: [Ast], i: Int) -> Bool:
+  (is_word(ns, i, "all") or is_word(ns, i, "any")) and i + 2 < ns.len() and ns[i + 1].kind() == "ident" and is_word(ns, i + 2, "in")
 # Whether a declaration is the one that a name in this file means
 fn is_same(item: Ast, name: Ast) -> Bool:
   let x = Ast.resolve(name)

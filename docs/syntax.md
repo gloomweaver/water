@@ -63,7 +63,7 @@ Comments therefore require a space or punctuation after `#` (`# like this`, `#!`
 `( )`, `[ ]`, and `{ }` hold `Group`s separated by commas. One trailing comma is allowed. An empty `Group`, such as `(a,,b)` or `(,)`, is an error (`R012`).
 
 Newlines and indentation inside these brackets are whitespace, except where a `Block` opens (1.6).
-An unclosed bracket is reported at its opener (`R009`). A mismatched closer is reported at the closer (`R010`). A comma not directly inside brackets is an error (`R011`).
+An unclosed bracket is reported at its opener (`R009`). A mismatched closer is reported at the closer (`R010`). A comma not directly inside brackets is an error (`R011`), except in `all i in a, j in b: c`: from `all` or `any`, a name and `in` up to the next `:`, a comma is an operator atom of the same `Group`, also inside brackets.
 
 **Angle brackets `[choice]`:** `<` opens an `(angles ...)` bracket when both hold:
 
@@ -294,6 +294,7 @@ Precedence from loosest (0) to tightest (14):
 | Level | Operators | Associativity / Fixity |
 | --- | --- | --- |
 | 0 | `=>` | takes everything to its right; not an operand |
+| 0 | `all x in xs:` `any x in xs:` | takes everything to its right; an operand of `or`, `and` and `not` |
 | 1 | `or` | left |
 | 2 | `and` | left |
 | 3 | `not` | prefix |
@@ -314,6 +315,7 @@ Precedence from loosest (0) to tightest (14):
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
 ```ebnf
+each      = ('all' | 'any') NAME 'in' expr {',' NAME 'in' expr} ':' expr
 primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {['..'] expr} ']'
           | if | match | lambda | short | quote | macrovalue | catch
 text      = 'text' of {STRING | '{' expr '}'}
@@ -332,7 +334,7 @@ quote     = 'quote' BLOCK(any)
 
 * **`else` attachment:** `else` is a separate `Group` immediately following a `Group` that ends in an `if` (including `let x = if ready:` or `return if ready:`). Inside brackets there is no following `Group`, so an `if` inside brackets cannot have an `else`.
 * **`else` after a `catch` block** is a `Group` of its own in the same way. Section 2.9 describes `catch`.
-* **One-line choice:** `if c then a else b` needs its `else`, which stands in the same `Group`. Only the chosen side runs. There are still no one-line blocks after `:`.
+* **One-line choice:** `if c then a else b` needs its `else`, which stands in the same `Group`. Only the chosen side runs. There are still no one-line blocks after `:`; the condition of [`all` and `any`](#all-and-any) is a value.
 * **Parts:** `s[a..b]` is the part of a text or a list from `a` up to `b`, without `b`, and `s[a..=b]` includes it. `s[a..]` goes to the end. A part is no copy. A place outside stops the program. A range without an end is only allowed as an index, and `a` can hold everything that binds tighter than `..`: `s[n + 1..]`.
 * **Lists in a list:** In `[a, ..xs, b]`, `..xs` stands for all items of the list `xs`. Any expression can follow the `..`, and it goes to the end of the item: `["ls", ..if all then ["-a"] else [], dir]`. `xs` has to be a list of the same type, and stays as it is. The items move if nothing uses `xs` afterwards, and are copied otherwise. The rules of a [limit](permissions.md) are written one by one.
 * **Text:** The value of a `text` node is a `Str`. Each hole is converted as `str(value)` does it, from left to right. There are no format options; call a function for that. Test names, `#import` and patterns take strings without holes.
@@ -352,6 +354,26 @@ column(gap: 8):
   `name(args):` is a macro call if there is a macro with that name (2.8), and a function call otherwise. A method call is always a function call.
 * **Blocks in headers:** After `if`, `while`, `for` and `match`, the `Block` belongs to that statement and never to a call or macro in the expression. Parentheses change that.
 * **Struct construction `[choice]`:** Structs are constructed with labeled calls: `Point(x: 1, y: 2)`. Braces `{ }` have no meaning in the core grammar and are reserved for macros.
+
+#### `all` and `any`
+
+`all x in xs: x > 0` is `true` if the condition holds for every item, and `any x in xs: x > 0` if it does for at least one:
+
+```water
+fn is_sorted(xs: [Int]) -> Bool:
+  all i in 0..xs.len() - 1: xs[i] <= xs[i + 1]
+
+fn has_pair(xs: [Int], sum: Int) -> Bool:
+  any i in 0..xs.len(), j in i + 1..xs.len(): xs[i] + xs[j] == sum
+```
+
+* **What it goes over** is what a `for` can: a range, a list, a map. Without items, `all` is `true` and `any` is `false`.
+* **It is a loop** that ends with the first answer, and no function value. So the condition can use capabilities and `?`, which leaves the function around it.
+* **Several names** are loops in each other, and a later one can use the names before it. `all i in a, j in b: c` is `all i in a: all j in b: c`.
+* **How far the condition goes:** to the end of the line, the item in brackets, or to `then`, `else` or the `Block` of an `if`. `all x in xs: a and b` is about `a and b`, and parentheses end it earlier: `(all x in xs: a) and b`.
+* **Where it stands:** where a value can start, and after `and`, `or` and `not`. Elsewhere it needs parentheses: `(any x in xs: x > 0) == found`.
+* **On one line `[choice]`:** This is the only `:` with something after it that is no label or type. What follows is one condition, not a `Block`, so statements cannot stand there, and nothing else gets such a form.
+* **Ordinary names:** `all` and `any` are not reserved. They only have this meaning in front of a name and `in`, so `xs.all(x => x > 0)` and a variable `all` still work.
 
 **Units:** `16.mb` is a number of bytes and `50.ms` one of nanoseconds. `kb`, `mb` and `gb` count by 1024, and there are `us`, `ms` and `s`. They stand directly after a whole decimal number in the source; `x.ms` is a field and `5.s()` a call.
 
@@ -1236,6 +1258,7 @@ Grammar test tree notation:
 | `(let x (: T) e (else [err] (do s ...)))` | Declaration with an `else` |
 | `(?? a b)`, `(is a T)` | Default value, type test |
 | `(chain a (< b) (<= c))` | Comparisons in a row |
+| `(all x xs c)`, `(any x xs (any y ys c))` | `all` and `any`, one for each name |
 | `(union A B)`, `(slice T)`, `(cap P)`, `(fntype (T ...) R)` | Types |
 | `(neg a)`, `(list a ...)`, `(list a (.. xs))`, `(index a i)`, `(index a (.. i))`, `(. a b)`, `(? a)` | Expressions |
 | `(arm pattern [(when e)] body)` | Match arm |

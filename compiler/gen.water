@@ -1559,6 +1559,7 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
       let v = binary(&g, p, b, w, e.pos)?
       g.leave_call!()
       v
+    x: ast.Each -> each(&g, p, x, w, e.pos)
     c: ast.Chain:
       exclusive(&g, c.sides.map(walk.of), [])?
       let s = both(&g, p, c.sides[0], c.sides[1], ANY, false)?
@@ -2775,6 +2776,28 @@ fn joined_sum(g: inout Gen, p: Prog, b: ast.Bin, pos: Pos) -> V | Error:
   g.o!("call $rt_str_join(l {s}, l {all}, l {vs.len()})")
   let out = g.val(STR, s, 0)
   g.temp!(out)
+
+# `all x in xs: c` is a loop that ends with the first answer:
+#   var result = true
+#   for x in xs:
+#     if not c:
+#       result = false
+#       break
+#   result
+fn each(g: inout Gen, p: Prog, x: ast.Each, w: Int, pos: Pos) -> V | Error:
+  let name = Name(s: "result {g.id!()}", mark: -1, pos: pos)
+  let result = Expr(pos: pos, kind: name)
+  let first = Expr(pos: pos, kind: x.all)
+  let last = Expr(pos: pos, kind: not x.all)
+  let c = x.cond[0]
+  let found = if x.all then Expr(pos: c.pos, kind: ast.Un(op: "not", of: [c])) else c
+  let stop = [Stmt(pos: pos, kind: ast.Assign(op: "=", target: result, value: last)), Stmt(pos: pos, kind: ast.Jump(out: true))]
+  let test = Stmt(pos: c.pos, kind: Expr(pos: c.pos, kind: ast.If(cond: [found], body: stop, other: [])))
+  block(&g, p, [
+    Stmt(pos: pos, kind: ast.Let(changes: true, name: name, ty: None, value: first)),
+    Stmt(pos: pos, kind: ast.For(name: x.name, items: x.items[0], body: [test])),
+    Stmt(pos: pos, kind: result)
+  ], w)
 
 fn is_comparison(o: Str) -> Bool:
   match o:

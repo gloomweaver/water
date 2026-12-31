@@ -295,6 +295,9 @@ fn with_limits(gs: [Node], at: inout At, path: sink ast.Path) -> ast.Path | Erro
   p
 
 fn done(gs: [Node], at: At) -> () | Error:
+  if at.p > 0 and at.p < at.end and reader.is_each(gs[at.i].kids, at.p - 1):
+    let w = gs[at.i].kids[at.p - 1].text
+    return wrong(gs, at, "G005", "`{w} x in items: condition` needs parentheses around it here")
   if more(at):
     let n = gs[at.i].kids[at.p]
     return reader.fail("G005", n.pos, if n.is_atom() then "unexpected `" + n.text + "`" else "unexpected token")
@@ -565,6 +568,8 @@ struct Parser:
       if name.text == "arena" and g.kids.len() == 3 and g.kids[1].kind == reader.ID:
         let n = g.kids[1].text
         return reader.fail("G016", name.pos, "`arena {n}:` is gone; write `with {n} = Arena.new()`, which lasts until the end of the block around it")
+      if reader.is_each(g.kids, 0):
+        return reader.fail("G005", g.kids[g.kids.len() - 1].pos, "the condition of `{name.text}` stands in the same line, after the `:`")
       return reader.fail("E091", name.pos, "no macro named `" + name.text + "`")
     let want = self.macros[name.text].params.len()
     return reader.fail("E092", name.pos, "macro `" + name.text + "` takes no block") if want == 0
@@ -1246,7 +1251,28 @@ struct Parser:
       let pos = here(gs, at)
       at.p += 1
       return self.binary!(gs, &at, lv, NOT, Expr(pos: pos, kind: ast.Un(op: "not", of: [self.expr!(gs, &at, NOT)?])))
+    return self.each!(gs, &at) if lv <= NOT and reader.is_each(gs[at.i].kids, at.p)
     self.binary!(gs, &at, lv, PREFIX, self.prefix!(gs, &at)?)
+
+  # `all x in items: condition`, or `any`, also with several names. The condition takes everything to its right.
+  fn each(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+    let word = gs[at.i].kids[at.p]
+    at.p += 1
+    self.each_name!(gs, &at, word)
+  fn each_name(self: inout Self, gs: [Node], at: inout At, word: Node, out: cap Expansion) -> Expr | Error:
+    let how = "`{word.text}` is written `{word.text} x in items: condition`, in one line"
+    let n = name(gs, &at)?
+    return wrong(gs, at, "G005", how) if not eat(gs, &at, "in")
+    let ns = gs[at.i].kids
+    if not at.head and at.end == ns.len() and ns[at.end - 1].kind == reader.BLOCK and not reader.any(ns[at.p..], n => n.is_op(":")):
+      return reader.fail("G005", ns[at.end - 1].pos, "the condition of `{word.text}` stands in the same line, after the `:`")
+    let items = self.expr!(gs, &at, RANGE)?
+    let cond = if eat(gs, &at, ","):
+      self.each_name!(gs, &at, word)?
+    else:
+      return wrong(gs, at, "G005", how) if not eat(gs, &at, ":")
+      self.expr!(gs, &at, 0)?
+    Expr(pos: word.pos, kind: ast.Each(all: word.text == "all", name: n, items: [items], cond: [cond]))
 
   # Goes on after `a`, which is an operand of level `have`, while there are operators of level `lv` and above.
   fn binary(self: inout Self, gs: [Node], at: inout At, lv: Int, have: Int, a: sink Expr, out: cap Expansion) -> Expr | Error:
