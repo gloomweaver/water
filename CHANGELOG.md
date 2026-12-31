@@ -18,6 +18,7 @@ fixes things.
   `project.water` can be as narrow, and stays the limit. Water writes the needs of each function to `project.needs.water`, which belongs into git, and says so if an update needs more.
   See [docs/permissions.md](docs/permissions.md#projectwater).
 * `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part.
+* A function of a handler or an `impl` can return a part of what its capability says, such as `-> Int` for `-> Int?`. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
 * **Fix:** `web.failed(e)` showed visitors the message of an error that came from `http.get`, `post` or `send`, which can have the whole address of another server in it, and gave it the status 400. The answer
   is now the status 502 and `Bad Gateway`. The program still gets the message. This was so in 0.6.0 and before.
 * **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it

@@ -1419,7 +1419,8 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
     let whole = implemented(&g, p, v, base, pos)?
     return g.project!(p, whole, t)
   let ops = cap_ops(&g, p, t)?
-  let syms = impl_of(&g, p, v.t, t, ops, pos)?
+  var rets: [Int] = []
+  let syms = impl_of(&g, p, v.t, t, ops, pos, &rets)?
   let rec = g.slot!(8 + 8 * ops.len())
   g.store_int!(g.at_home!(v.t, v.r), rec)
   let limit = limit_name(g, v.t)
@@ -1427,7 +1428,7 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
     g.uses_limit!(limit)
   let uses = g.sources!(v.t, v.r)
   for k in 0..ops.len():
-    let code = if limit == "" then thunk(&g, syms[k], ops[k], v.t) else limit_fn(limit, ops[k].name)
+    let code = if limit == "" then thunk(&g, p, syms[k], ops[k], v.t, rets[k])? else limit_fn(limit, ops[k].name)
     g.store_int!(code, g.add!(rec, 8 + 8 * k))
     if g.ts.holds(v.t):
       if reader.any(ops[k].params, x => g.ts.holds(x.t)):
@@ -1452,7 +1453,8 @@ fn limit_funs(g: inout Gen, p: Prog, name: Str) -> () | Error:
   let s = g.ts.struct_of!(p, 0, name + "Limit", [])
   g.ts.finish!(p)
   let ops = cap_ops(&g, p, t)?
-  let syms = impl_of(&g, p, s, t, ops, Pos())?
+  var rets: [Int] = []
+  let syms = impl_of(&g, p, s, t, ops, Pos(), &rets)?
   for k in 0..ops.len():
     thunk_as(&g, syms[k], ops[k], limit_fn(name, ops[k].name), -1)
   ()
@@ -1587,7 +1589,8 @@ fn known_text(e: Expr) -> Str?:
     _ -> plain_text(e)
 
 # The functions of the struct `s` that implement `t`, after a check that they fit
-fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos) -> [Str] | Error:
+# `rets` gets what each function returns, which can be a part of what the capability says.
+fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos, rets: inout [Int]) -> [Str] | Error:
   let i = g.ts.all[s]
   let env = g.ts.env_of(p, s)
   for x in p.structs[i.decl].impls:
@@ -1607,19 +1610,34 @@ fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos) -> [Str] 
         let ret = ret_type(&g, p, fun, env)?
         let have = fn_type(&g, ps[1..], ret)
         let want = fn_type(&g, o.params, o.ret)
-        return fail("E100", fun.name.pos, "`" + o.name + "` must have the type `" + g.ts.show(want) + "` after `self`") if not g.ts.same(have, want)
+        let part = gives_part(&g, ps[1..], ret, o)
+        return fail("E100", fun.name.pos, "`" + o.name + "` must have the type `" + g.ts.show(want) + "` after `self`" + less(g, ret, o.ret)) if not part and not g.ts.same(have, want)
+        rets.push!(ret)
         out.push!(g.instance!(p, f))
       return out
   fail("E100", pos, "`" + g.ts.show(s) + "` does not implement `" + g.ts.show(t) + "`")
-# A function with the shape of a handler's that calls the function `sym` of the struct `own`
-fn thunk(g: inout Gen, sym: Str, o: Op, own: Int) -> Str:
-  let key = "impl " + sym
+# Whether a function with the parameters `ps` can stand for the function `o` of a capability, although it returns less, such as `Int` where
+# the capability has `Int?`
+fn gives_part(g: inout Gen, ps: [Param], ret: Int, o: Op) -> Bool:
+  let have = fn_type(&g, ps, o.ret)
+  let want = fn_type(&g, o.params, o.ret)
+  g.ts.kind(o.ret) == UNION and ret != NEVER and g.ts.same(have, want) and g.fits_in(ret, o.ret)
+# For the error if it returns something else
+fn less(g: Gen, ret: Int, want: Int) -> Str:
+  if g.ts.kind(want) == UNION and not g.fits_in(ret, want) then "; it may return a part of `{g.ts.show(want)}`, and `{g.ts.show(ret)}` is not one" else ""
+# A function with the shape of a handler's that calls the function `sym` of the struct `own`, which returns a `ret`. Without a struct, `sym` is
+# a function of a handler, and gets the same things.
+fn thunk(g: inout Gen, p: Prog, sym: Str, o: Op, own: Int, ret: Int) -> Str | Error:
+  let key = "impl {sym} {g.ts.canon(o.ret)}"
   return g.helpers[key] if g.helpers.has(key)
   # A debugger finds the function by this name.
   let name = "$impl" + str(g.id!()) + "_" + sym[1..]
   g.helpers.set!(key, name)
   g.written.push!(key)
-  thunk_as(&g, sym, o, name, own)
+  if g.ts.same(ret, o.ret):
+    thunk_as(&g, sym, o, name, own)
+  else:
+    wider(&g, p, sym, o, name, own, ret)?
   name
 fn thunk_as(g: inout Gen, sym: Str, o: Op, name: Str, own: Int):
   var sig = ["l %env"]
@@ -1632,17 +1650,49 @@ fn thunk_as(g: inout Gen, sym: Str, o: Op, name: Str, own: Int):
   let loads = own >= 0 and not g.ts.agg(of)
   args.push!(if loads then g.class(of) + " %self" else "l %env")
   let start = if loads then "\t%self ={g.class(of)} {emit.load_op(of)} %env\n" else ""
-  for i in 0..o.params.len():
-    let x = o.params[i]
-    if x.t != UNIT:
-      let c = if x.mode == ast.INOUT then "l" else g.class(x.t)
-      sig.push!("{c} %a{i}")
-      args.push!("{c} %a{i}")
+  for c in passed_as(g, o):
+    sig.push!(c)
+    args.push!(c)
   let call = "call {sym}(" + args.join(", ") + ")"
   let plain = g.ts.agg(o.ret) or o.ret == UNIT or o.ret == NEVER
   let c = if plain then "" else g.class(o.ret) + " "
   let body = if plain then "\t{call}\n\tret\n" else "\t%r ={c}{call}\n\tret %r\n"
   g.out += "function {c}{name}(" + sig.join(", ") + ") {{\n@start\n{start}{body}}}\n"
+# The parameters of `o` as its caller passes them
+fn passed_as(g: Gen, o: Op) -> [Str]:
+  var out = []
+  for i in 0..o.params.len():
+    let x = o.params[i]
+    if x.t != UNIT:
+      out.push!("{if x.mode == ast.INOUT then "l" else g.class(x.t)} %a{i}")
+  out
+# The same for a function whose result is a part of what `o` returns
+fn wider(g: inout Gen, p: Prog, sym: Str, o: Op, name: Str, own: Int, ret: Int) -> () | Error:
+  let ps = passed_as(g, o)
+  g.begin!()
+  let of = g.ts.bare(own)
+  var me = "l %env"
+  if own >= 0 and not g.ts.agg(of):
+    let c = g.class(of)
+    let r = g.op!(c, emit.load_op(of) + " %env")
+    me = "{c} {r}"
+  var r = "0"
+  if g.ts.agg(ret):
+    r = g.slot_for!(ret)
+    # A handler gets its variables first, and a struct's function the place for the result.
+    let front = if own >= 0 then ["l " + r, me] else [me, "l " + r]
+    g.o!("call {sym}({[..front, ..ps].join(", ")})")
+  else if ret == UNIT:
+    g.o!("call {sym}({[me, ..ps].join(", ")})")
+  else:
+    let c = g.class(ret)
+    r = g.op!(c, "call {sym}({[me, ..ps].join(", ")})")
+  # What the result owns goes on to the caller as it is.
+  let v = g.conv!(p, V(t: ret, r: r), o.ret, Pos())?
+  g.store!(o.ret, v.r, "%ret")
+  g.o!("ret")
+  g.finish!(name, ["l %env", "l %ret", ..ps].join(", "), o.ret)
+  ()
 
 fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   # What can stop the program or be stepped into says where it is, if the statement has more than one line.
@@ -4156,8 +4206,10 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     let ret = if absent or bare then op.ret else ret_type(&g, p, x.funs[at], env)?
     let have = fn_type(&g, ps, ret)
     let want = fn_type(&g, op.params, op.ret)
-    if not g.ts.same(have, want):
-      return fail("E100", x.funs[at].name.pos, "`" + op.name + "` must have the type `" + g.ts.show(want) + "`")
+    let equal = g.ts.same(have, want)
+    let part = if equal then false else gives_part(&g, ps, ret, op)
+    if not equal and not part:
+      return fail("E100", x.funs[at].name.pos, "`" + op.name + "` must have the type `" + g.ts.show(want) + "`" + less(g, ret, op.ret))
     let does = if absent and rest >= 0 then passed_on(g, t, op, x.funs[rest]) else if absent then stops("this handler for `{g.ts.show(t)}` has no `fn {op.name}`", pos) else x.funs[at].body
     let sym = "$handler" + str(g.id!())
     var fx = g.fx(ret, env, emit.BY_REF)
@@ -4183,7 +4235,8 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     let done = g.finish!(sym, sig, ret)
     captures = done.captures
     size = done.cap_size
-    g.store_int!(sym, g.add!(rec, 8 + 8 * k))
+    let code = if part then thunk(&g, p, sym, op, -1, ret)? else sym
+    g.store_int!(code, g.add!(rec, 8 + 8 * k))
   let env = g.slot!(size)
   var changing = ""
   var uses = []
@@ -8014,7 +8067,8 @@ fn check_impl(g: inout Gen, p: Prog, t: Int, x: prog.Impl, pos: Pos) -> () | Err
   let own = g.ts.all[t].module == 0 or p.mods[g.ts.all[t].module].name == "std.test"
   let root = not own and g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
   return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or limits.is_c(g.ts.all[c].id)
-  impl_of(&g, p, t, c, ops, pos)?
+  var rets: [Int] = []
+  impl_of(&g, p, t, c, ops, pos, &rets)?
   ()
 fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error:
   match d.kind:

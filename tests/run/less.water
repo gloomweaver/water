@@ -1,0 +1,126 @@
+# A function of a handler or an `impl` can return a part of what its capability says.
+error Bad:
+  msg: Str
+struct Note:
+  text: Str
+  tags: [Str]
+type Id = new Int
+cap Store:
+  fn load(id: Int) -> Note | Str | Bad
+  fn count(xs: [Int]) -> Int?
+  fn save(note: sink Note, n: inout Int) -> () | Bad
+  fn name() -> Str?
+cap Clocks = Store + Clock
+
+struct Memory:
+  notes: [Note]
+impl Store for Memory:
+  fn load(self, id: Int) -> Note | Bad:
+    return Bad(msg: "no {id}") if id >= self.notes.len()
+    self.notes[id]
+  fn count(self, xs: [Int]) -> Int:
+    self.notes.len() + xs.len()
+  fn save(self, note: sink Note, n: inout Int):
+    n += note.tags.len()
+  fn name(self) -> Str:
+    "memory of {self.notes.len()}"
+impl Store for Id:
+  fn load(self, id: Int) -> Str:
+    "text {self.value + id}"
+  fn count(self, _xs: [Int]) -> Int:
+    self.value
+  fn save(self, note: sink Note, _n: inout Int) -> Bad:
+    Bad(msg: note.text + "!")
+  fn name(self) -> None:
+    None
+
+fn show(io: cap Stdio, store: cap Store):
+  for i in 0..3:
+    match store.load(i):
+      n: Note -> io.print("note {n.text} {n.tags}")
+      s: Str -> io.print("text {s}")
+      e: Bad -> io.print("bad {e.msg}")
+  var n = 1
+  let saved = store.save(Note(text: "x".repeat(3), tags: ["a", "b"]), &n)
+  io.print("{store.count([1, 2]) ?? -1} {saved} {n} {store.name() ?? "nobody"}")
+fn both(all: cap Clocks) -> Str:
+  all.clock.sleep(0.s)
+  all.store.name() ?? "nobody"
+
+cap Say:
+  fn say(s: Str)
+struct Holder:
+  say: cap Say
+  name: Str
+cap Make<T>:
+  fn make(n: Int, say: cap Say) -> Holder | Bad
+  fn item(x: T) -> T | Bad | None
+  fn run(n: Int) -> fn() -> Int | Str
+  fn tag() -> Bool | None
+struct Maker:
+  n: Int
+impl Make<Str> for Maker:
+  fn make(self, n: Int, say: cap Say) -> Holder:
+    Holder(say: say, name: "h{n + self.n}")
+  fn item(self, x: Str) -> Str:
+    x + x
+  fn run(self, n: Int) -> fn() -> Int | Str:
+    () => n
+  fn tag(self) -> Bool:
+    true
+fn use_all(m: cap Make<Str>, say: cap Say, io: cap Stdio):
+  match m.make(1):
+    h: Holder:
+      h.say.say(h.name)
+    e: Bad -> io.print(e.msg)
+  match m.item("ab"):
+    s: Str -> io.print(s)
+    Bad -> io.print("bad")
+    None -> io.print("none")
+  io.print("{m.tag()}")
+fn others(io: cap Stdio):
+  with say = Say:
+    fn say(s):
+      io.print("<{s}>")
+  if true:
+    with m: Make<Str> = Maker(n: 3)
+    use_all()
+  with m = Make<Str>:
+    fn make(n: Int, say: cap Say) -> Holder:
+      Holder(say: say, name: "k{n}")
+    fn item(x):
+      None
+    fn run(n):
+      () => n
+    fn tag():
+      None
+  use_all()
+
+fn main(io: cap Stdio, clock: cap Clock):
+  let memory = Memory(notes: [Note(text: "one", tags: ["t{1}"]), Note(text: "two", tags: [])])
+  if true:
+    with store: Store = memory
+    show()
+    io.print(both())
+  if true:
+    with store: Store = Id(7)
+    show()
+    io.print(both())
+  var seen = 0
+  with store = Store:
+    fn load(id):
+      seen += 1
+      Note(text: "made {id}", tags: ["{seen}"].repeat(seen))
+    fn count(xs):
+      xs.len()
+    fn save(note: sink Note, n: inout Int):
+      n = note.text.len()
+    fn name():
+      "handler " + "h".repeat(seen)
+  show()
+  io.print(both())
+  io.print("{seen}")
+  # Called directly, a function gives what it says.
+  let own: Int = memory.count([])
+  io.print("{own}")
+  others()

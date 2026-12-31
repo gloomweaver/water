@@ -806,6 +806,8 @@ with site = http.App:
 * **All or none `[choice]`:** `fn handle(req: http.Request):` and `fn handle(req) -> http.Response:` are errors. `fn now():` has no types to write, so its result is the one of the capability.
 * **What stays written:** A function with an `inout` parameter or a capability as a parameter needs its types (`E105`), because these say what else it can change or reach.
 * **Only here:** Functions of an `impl` and all others have their types.
+* **Less than the capability says:** A function of a handler or an `impl` that writes its result can return a part of the capability's union. Where the capability has `-> Response | HttpErr`, `-> Response` is
+  enough, and so is `-> Int` for `-> Int?`. Whoever calls it through the capability still has to expect all of it. The parameters are the same, and a function as a value needs exactly its type.
 * **One form:** `water fmt` leaves the types out, or writes them if the project [wants that](details.md#how-water-fmt-formats).
 
 A handler for a generic capability names its type arguments: `with s = Store<Int>:`.
