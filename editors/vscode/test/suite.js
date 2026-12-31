@@ -52,6 +52,23 @@ exports.run = async () => {
     async 'the language is known'() {
       assert.equal(doc.languageId, 'water')
     },
+    async 'names of a C header'() {
+      const file = vscode.Uri.file(path.join(folder, 'c.water'))
+      const text = '#import "stdlib.h" as c\n\nfn main(ffi: cap Ffi.Unsafe):\n  let _ = c.abs(-1)\n'
+      await vscode.workspace.fs.writeFile(file, Buffer.from(text))
+      const other = await vscode.workspace.openTextDocument(file)
+      await vscode.window.showTextDocument(other)
+      const place = other.positionAt(text.indexOf('c.abs') + 2)
+      const item = await until('the names', async () => (await run('vscode.executeCompletionItemProvider', file, place, '.')).items.find(i => (i.label.label || i.label) === 'abs'))
+      assert(item.detail.startsWith('fn abs('), JSON.stringify(item))
+      const [h] = await run('vscode.executeHoverProvider', file, place)
+      assert(h.contents[0].value.includes('abs'), h.contents[0].value)
+      const [to] = await run('vscode.executeDefinitionProvider', file, place)
+      assert.equal(path.basename((to.uri || to.targetUri).fsPath), 'stdlib.h')
+      await run('workbench.action.closeActiveEditor')
+      await vscode.workspace.fs.delete(file)
+      editor = await vscode.window.showTextDocument(doc)
+    },
     async 'warnings, and a repair'() {
       const d = await code('W003')
       const actions = await run('vscode.executeCodeActionProvider', uri, d.range)
