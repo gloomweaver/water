@@ -3,6 +3,11 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+* `water migrate 0.4` shows what 0.5 changes in the code of a project, and `water migrate 0.4 --write` changes it. It lists places that do something else now, and those that it
+  cannot change. See [docs/details.md](docs/details.md#code-of-an-older-version).
+
 ## 0.5.0
 
 **This version stops programs that worked before.** Most need a few changes, and each error shows what to write:

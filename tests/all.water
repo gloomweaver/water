@@ -1,4 +1,4 @@
-# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile] [heap] [apps]
+# Runs all tests of the compiler: water run tests/all.water [programs] [memory] [check] [migrate] [options] [stop] [syntax] [fmt] [damaged] [editor] [project] [c_libs] [debug] [tls] [profile] [heap] [apps]
 #
 # Run it from the top folder of the repository. It tests the compiler that WATER_BIN names, or the one that `bootstrap.sh` made.
 # WATER_BACKENDS says which backends the programs go through, and WATER_JOBS how many tests run at once.
@@ -55,6 +55,11 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for f in tests_in("tests/check", ".txt")?:
       for c in cases(sys.fs.read(f)?):
         jobs.push!(Job(kind: "check", name: f + ": " + c.name, src: c.src, want: c.want))
+  if wanted(parts, "migrate"):
+    for f in tests_in("tests/migrate", ".txt")?:
+      for c in cases(sys.fs.read(f)?):
+        jobs.push!(Job(kind: "migrate", name: "{path.name(f)}: {c.name}", src: c.src.replace("␍", "\r"), want: c.want.replace("␍", "\r")))
+    jobs.push!(Job(kind: "steps from old versions", name: "`water migrate` knows the version before this one"))
   if wanted(parts, "options"):
     options(&jobs, set)
   if wanted(parts, "stop"):
@@ -225,6 +230,8 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "program" -> program(j, set)
     "memory" -> memory(j, set)
     "check" -> check(j, set, w)
+    "migrate" -> migrated(j, set, w)
+    "steps from old versions" -> knows_last(set)
     "lint" -> lint(j, set, w)
     "init" -> init(set)
     "usage" -> usage(set)
@@ -419,6 +426,43 @@ fn verdict(o: Output) -> Str:
   let k = line.find(": error[") ?? -1
   return "error {line[k + 8..k + 12]} {line[i + 7..k]}" if i >= 0 and k > i
   if o.code == 0 then "ok" else "crash {o.code}"
+
+# Code of an older version: what it becomes, and that this compiles and stays as it is
+fn migrated(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/old{w}"
+  path.make_dirs(dir + "/.git")?
+  let version = path.stem(j.name[0..j.name.find(": ") ?? 0])
+  let file = dir + "/a.water"
+  sys.fs.write(file, j.src + "\n")?
+  let run = Command(words: [set.water, "migrate", version, "--write", "a.water"], dir: dir)
+  let o = sys.proc.execute(run)?
+  let new = sys.fs.read(file)?.trim()
+  let parts = j.want.split("\n--- says\n")
+  let want = parts[0]["new\n".len()..].trim()
+  let last = o.out.trim().split("\n\n")
+  let says = (if new == j.src.trim() then last[0..last.len() - 1] else last[1..last.len() - 1]).join("\n\n")
+  return differs(want, new, o.err) if new != want
+  return differs(parts.get(1) ?? "", says, o.err) if says != parts.get(1) ?? ""
+  let fails = says.contains("The new code has errors")
+  return "  code {o.code}\n{o.err}" if o.code != Int(fails)
+  if not fails:
+    let checked = water(set, [], ["check", file], "")?
+    return checked.err if checked.code != 0
+    let tidy = water(set, [], ["fmt", "--check", file], "")?
+    # The formatter writes no CR.
+    return "  the new code is not formatted" if tidy.code != 0 and not want.contains("\r")
+  let again = sys.proc.execute(run)?
+  if sys.fs.read(file)?.trim() == want then "" else "  a second time:\n{again.out}"
+# Each version that can break programs says what to change, also if that is nothing. See compiler/migrate.water.
+fn knows_last(set: Setup, sys: cap System) -> Str | Fail:
+  let now = water(set, [], ["--version"], "")?.out.trim().split(" ")[1].split(".")
+  let last = "{now[0]}.{(now[1].parse_int() ?? 0) - 1}"
+  let file = set.dir + "/last.water"
+  sys.fs.write(file, "fn main():\n  ()\n")?
+  let o = water(set, [], ["migrate", last, file], "")?
+  return "  {last}: {o.err}{o.out}" if o.code != 0 or o.out != "nothing to change in 1 file\n"
+  let same = water(set, [], ["migrate", now[0..2].join("."), file], "")?
+  if same.code == 0 and water(set, [], ["migrate", "0.3", file], "")?.code == 1 then "" else "  {same.out}{same.err}"
 
 fn options(jobs: inout [Job], set: Setup):
   let spin = "macro spin(x):\n  while true:\n    ()\n  x\nfn main():\n  let _ = spin(1)\n"

@@ -73,6 +73,7 @@ In a project with a `project.water`, which `water init` writes, `build`, `run`, 
 | `water test file.water` | run the tests in the file, or in the whole project without one |
 | `water fmt file.water` | format the file |
 | `water lint file.water` | report all errors, and what is unused or never runs |
+| `water migrate 0.4` | show what this version changes in code of an older one; add `--write` to change it |
 | `water fetch` | download the C libraries that `project.water` names |
 | `water config` | print what the project and the environment allow |
 

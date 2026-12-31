@@ -1,0 +1,221 @@
+# Changes to source text for `water migrate`: places in a text by the nodes of its tree, and edits that keep everything else as it is.
+import reader
+
+type Pos = reader.Pos
+type Node = reader.Node
+type Error = reader.Error
+
+# New text for the bytes from `from` to `to`
+struct Edit:
+  from: Int
+  to: Int
+  new: Str
+# Something that a person has to look at
+struct Note:
+  pos: Pos
+  msg: Str
+# Edits that only make sense together, and what to say when they are made
+struct Change:
+  edits: [Edit]
+  notes: [Note] = []
+# What a step finds in a file. `notes` are about code that stays as it is.
+struct Found:
+  changes: [Change] = []
+  notes: [Note] = []
+
+# A source file with its tree, and for each line the one that it comes from in the file as it was
+struct File:
+  path: Str
+  text: Str
+  top: Node
+  lines: [Int]
+  starts: [Int]  # where each line begins
+  ends: Map<Int, Int>  # behind each bracket and each text with holes, by `key` of its start
+
+  # The place of a node in the text
+  fn at(self, pos: Pos) -> Int:
+    var i = self.starts[pos.line - 1]
+    for _ in 1..pos.col:
+      i += 1
+      while i < self.text.len() and self.text[i] >= 128 and self.text[i] < 192:
+        i += 1
+    i
+  # Behind a node
+  fn after(self, n: Node) -> Int:
+    match n.kind:
+      reader.BLOCK | reader.GROUP -> self.after(n.kids[n.kids.len() - 1])
+      _ if n.is_atom() -> self.at(n.pos) + n.text.len()
+      _ -> self.ends.get(key(n.pos)) ?? self.at(n.pos)
+  # The source of the nodes `ns`, which stand next to each other
+  fn source(self, ns: [Node]) -> Str:
+    self.text[self.at(ns[0].pos)..self.after(ns[ns.len() - 1])]
+  fn line(self, n: Int) -> Str:
+    let end = if n < self.starts.len() then self.starts[n] else self.text.len()
+    self.text[self.starts[n - 1]..end].replace("\n", "").replace("\r", "")
+  fn eol(self) -> Str:
+    if self.text.contains("\r\n") then "\r\n" else "\n"
+  # The first line of a block, which can be a comment
+  fn first_line(self, block: Node) -> Int:
+    block.pos.line + 1
+  # The last line that belongs to a block, with the comments at its end
+  fn last_line(self, block: Node) -> Int:
+    let col = block.kids[0].pos.col
+    var last = self.line_at(self.after(block))
+    var i = last + 1
+    while i <= self.starts.len():
+      let s = self.line(i)
+      if s.trim() != "":
+        break if indent(s) + 1 < col
+        last = i
+      i += 1
+    last
+  fn line_at(self, at: Int) -> Int:
+    var low = 0
+    var high = self.starts.len()
+    while high - low > 1:
+      let mid = (low + high) / 2
+      if self.starts[mid] <= at:
+        low = mid
+      else:
+        high = mid
+    low + 1
+  # Where something new can go above an item, so that comments and attributes stay with it
+  fn above(self, item: Pos) -> Int:
+    var n = item.line
+    while n > 1:
+      let s = self.line(n - 1)
+      break if indent(s) + 1 != item.col
+      let c = s[indent(s)..]
+      break if not (c.starts_with("@") or c == "#" or c.starts_with("# "))
+      n -= 1
+    self.starts[n - 1]
+  # Edits that move the lines of a block to the left
+  fn dedent(self, block: Node, by: Int) -> [Edit]:
+    var out = []
+    for n in self.first_line(block)..self.last_line(block) + 1:
+      let from = self.starts[n - 1]
+      out.push!(Edit(from: from, to: from + min(by, indent(self.line(n))), new: ""))
+    out
+  # The lines of a block with another indentation
+  fn moved(self, block: Node, to: Int) -> Str:
+    let col = block.kids[0].pos.col - 1
+    var out = ""
+    for n in self.first_line(block)..self.last_line(block) + 1:
+      let s = self.line(n)
+      out += (if s.trim() == "" then "" else " ".repeat(to) + s[min(col, indent(s))..]) + self.eol()
+    out
+
+fn key(pos: Pos) -> Int:
+  pos.line * 1000000 + pos.col
+fn indent(s: Str) -> Int:
+  var i = 0
+  while i < s.len() and s[i] == 32:
+    i += 1
+  i
+
+fn open(path: Str, text: Str, lines: [Int]) -> File | Error:
+  let all = reader.read_events(text, 0)?
+  var starts = [0]
+  for i in 0..text.len():
+    if text[i] == 10:
+      starts.push!(i + 1)
+  var f = File(path: path, text: text, top: all.top, lines: lines, starts: starts, ends: Map())
+  # The start of each bracket and text that is still open
+  var around: [Int] = []
+  for s in all.log:
+    match s.event:
+      reader.Open -> around.push!(key(s.pos))
+      reader.Close:
+        let end = f.at(s.pos) + 1
+        f.ends.set!(around.pop!().expect("an open bracket"), end)
+      p: reader.Piece:
+        if p.first:
+          around.push!(key(s.pos))
+        if p.last:
+          let end = f.at(s.pos) + p.text.len()
+          f.ends.set!(around.pop!().expect("an open text"), end)
+      _ -> ()
+  if f.lines.is_empty():
+    for i in 0..starts.len():
+      f.lines.push!(i + 1)
+  f
+
+struct Applied:
+  file: File
+  notes: [Note]
+
+# Makes those changes that do not get into each other's way. The others have to wait for the next round.
+fn apply(f: File, all: [Change]) -> Applied | Error:
+  var edits: [Edit] = []
+  var notes: [Note] = []
+  for c in all:
+    continue if c.edits.any(a => edits.any(b => meets(a, b)))
+    edits.append!(c.edits)
+    notes.append!(c.notes.map(n => Note(pos: Pos(line: f.lines[n.pos.line - 1], col: n.pos.col), msg: n.msg)))
+  # Those at the same place keep their order.
+  let sorted = edits.sort_by((a, b) => a.from < b.from)
+  var out = ""
+  var lines: [Int] = []
+  var at = 0
+  for e in sorted:
+    add(f, f.text[at..e.from], at, &out, &lines)
+    add_new(f, e, &out, &lines)
+    at = e.to
+  add(f, f.text[at..], at, &out, &lines)
+  if out == "" or out.ends_with("\n"):
+    lines.push!(f.lines[f.lines.len() - 1])
+  Applied(file: open(f.path, out, lines)?, notes: notes)
+fn meets(a: Edit, b: Edit) -> Bool:
+  a.from < b.to and b.from < a.to or a.from == a.to and a.from > b.from and a.from < b.to or b.from == b.to and b.from > a.from and b.from < a.to
+# Text that stays, from `at` in the source
+fn add(f: File, s: Str, at: Int, out: inout Str, lines: inout [Int]):
+  return if s == ""
+  var n = f.line_at(at) - 1
+  if out == "" or out.ends_with("\n"):
+    lines.push!(f.lines[n])
+  for i in 0..s.len() - 1:
+    if s[i] == 10:
+      n += 1
+      lines.push!(f.lines[n])
+  out += s
+fn add_new(f: File, e: Edit, out: inout Str, lines: inout [Int]):
+  return if e.new == ""
+  let n = f.lines[f.line_at(e.from) - 1]
+  if out == "" or out.ends_with("\n"):
+    lines.push!(n)
+  for i in 0..e.new.len() - 1:
+    if e.new[i] == 10:
+      lines.push!(n)
+  out += e.new
+
+# The changes of a file as lines, the old ones and then the new ones
+fn shown(old: Str, f: File) -> Str:
+  let was = old.replace("\r", "").split("\n")
+  let now = f.text.replace("\r", "").split("\n")
+  var out = ""
+  var minus: [Str] = []
+  var plus: [Str] = []
+  var k = 0
+  let wide = str(was.len()).len()
+  for i in 0..was.len():
+    var new = []
+    while k < now.len() and k < f.lines.len() and f.lines[k] <= i + 1:
+      new.push!(now[k])
+      k += 1
+    let same = new.len() > 0 and new[new.len() - 1] == was[i]
+    if same:
+      let _ = new.pop!()
+    if same and new.is_empty() or same and not minus.is_empty():
+      flush(&minus, &plus, &out)
+    for s in new:
+      plus.push!("  {" ".repeat(wide)} +{if s == "" then "" else " " + s}\n")
+    if same:
+      flush(&minus, &plus, &out)
+    else:
+      minus.push!("  {" ".repeat(wide - str(i + 1).len())}{i + 1} -{if was[i] == "" then "" else " " + was[i]}\n")
+  flush(&minus, &plus, &out)
+  out
+fn flush(minus: inout [Str], plus: inout [Str], out: inout Str):
+  out += minus.join("") + plus.join("")
+  minus = []
+  plus = []

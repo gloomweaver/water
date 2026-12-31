@@ -1,0 +1,584 @@
+# What `water migrate 0.4` makes of code, after `--- new`, and what it says about places that need a person, after `--- says`. The new code has to compile
+# if it says nothing about errors, and a second run changes nothing.
+=== a stand-in for a capability
+cap Log:
+  fn add(s: Str)
+
+fn main(io: cap Stdio):
+  with log: Log:  # keeps "é"
+    fn add(s: Str):
+      io.print(s)
+  with scope: Scope = Scope.default()
+  log.add("é")
+--- new
+cap Log:
+  fn add(s: Str)
+
+fn main(io: cap Stdio):
+  with log = Log:  # keeps "é"
+    fn add(s: Str):
+      io.print(s)
+  with scope: Scope = Scope.default()
+  log.add("é")
+=== an arena at the end of a function, with everything in it moved
+fn f(n: Int) -> Int:
+  arena a:  # short
+    # first
+    let s = str(n, in: a)
+
+    arena b:
+      let t = s + str(1, in: b)
+      t.len()
+      # last
+fn main(io: cap Stdio):
+  io.print(str(f(3)))
+--- new
+fn f(n: Int) -> Int:
+  with a = Arena.new()  # short
+  # first
+  let s = str(n, in: a)
+
+  with b = Arena.new()
+  let t = s + str(1, in: b)
+  t.len()
+  # last
+fn main(io: cap Stdio):
+  io.print(str(f(3)))
+=== an arena that something follows
+fn main(io: cap Stdio):
+  for i in 0..2:
+    arena a:
+      io.print(str(i, in: a))
+    arena b:
+      io.print(str(i, in: b))
+  arena c:
+    # one
+    io.print(str(1, in: c))
+  io.print("end")
+--- new
+fn main(io: cap Stdio):
+  for i in 0..2:
+    if true:
+      with a = Arena.new()
+      io.print(str(i, in: a))
+    with b = Arena.new()
+    io.print(str(i, in: b))
+  if true:
+    with c = Arena.new()
+    # one
+    io.print(str(1, in: c))
+  io.print("end")
+=== an arena in a macro ends before the code around the call goes on
+macro short(io, x):
+  quote:
+    arena a:
+      $io.print(str($x, in: a))
+
+fn main(io: cap Stdio):
+  short(io, 1)
+  io.print("end")
+--- new
+macro short(io, x):
+  quote:
+    if true:
+      with a = Arena.new()
+      $io.print(str($x, in: a))
+
+fn main(io: cap Stdio):
+  short(io, 1)
+  io.print("end")
+=== an arena in a match, a lambda and a block of a call
+fn twice(f: fn() -> Int) -> Int:
+  f() + f()
+fn main(io: cap Stdio):
+  let n = twice():
+    arena a:
+      str(1, in: a).len()
+  let m = twice(fn() -> Int:
+    arena b:
+      str(20, in: b).len()
+  )
+  io.print(str(n, m))
+  match 3:
+    3:
+      arena c:
+        io.print(str(3, in: c))
+    _ -> ()
+--- new
+fn twice(f: fn() -> Int) -> Int:
+  f() + f()
+fn main(io: cap Stdio):
+  let n = twice():
+    with a = Arena.new()
+    str(1, in: a).len()
+  let m = twice(fn() -> Int:
+    with b = Arena.new()
+    str(20, in: b).len()
+  )
+  io.print(str(n, m))
+  match 3:
+    3:
+      with c = Arena.new()
+      io.print(str(3, in: c))
+    _ -> ()
+=== an `Arena` of somebody's own
+struct Arena:
+  n: Int
+fn main(io: cap Stdio):
+  arena a:
+    io.print(str(Arena(n: 1), in: a))
+--- new
+struct Arena:
+  n: Int
+fn main(io: cap Stdio):
+  arena a:
+    io.print(str(Arena(n: 1), in: a))
+--- says
+Look at these places yourself:
+  a.water:4: `arena a:` is `with a = Arena.new()` now, but this file has an `Arena` of its own, which needs another name first
+
+The new code has errors, which need you:
+  a.water:4:3: error[G016]: `arena a:` is gone; write `with a = Arena.new()`, which lasts until the end of the block around it
+      arena a:
+      ^
+=== comptime in constants
+# Squares
+const A: [Int] = comptime(squares(3))
+const B = comptime(squares(2).map(fn(n: Int) -> Int:
+  n + 1
+))
+const C = comptime(squares(2)).len()
+# Two
+const D: [Int] = comptime:
+  var x = squares(1)
+  x.push!(9)
+  # end
+  x
+
+fn squares(n: Int) -> [Int]:
+  var out = []
+  for i in 0..n:
+    out.push!(i * i)
+  out
+fn main(io: cap Stdio):
+  io.print(str(A, B, C, D))
+--- new
+# Squares
+const A: [Int] = squares(3)
+const B = squares(2).map(fn(n: Int) -> Int:
+  n + 1
+)
+const C = squares(2).len()
+fn make_d() -> [Int]:
+  var x = squares(1)
+  x.push!(9)
+  # end
+  x
+
+# Two
+const D: [Int] = make_d()
+
+fn squares(n: Int) -> [Int]:
+  var out = []
+  for i in 0..n:
+    out.push!(i * i)
+  out
+fn main(io: cap Stdio):
+  io.print(str(A, B, C, D))
+=== comptime in functions
+fn squares(n: Int) -> [Int]:
+  [n, n * n]
+
+# Says it
+fn all() -> [Int]:
+  comptime:
+    let x = squares(4)
+    x
+fn columns<T>() -> Str:
+  comptime:
+    var s = ""
+    for f in fields_of<T>():
+      s += f.name
+    s
+fn width<T>() -> Int:
+  comptime(fields_of<T>().fold(0, fn(a: Int, f: TypeInfo) -> Int:
+    a + f.size
+  ))
+struct P:
+  x: Int
+fn main(io: cap Stdio):
+  let a = comptime(squares(3))
+  let b: [Int] = comptime(squares(3))
+  let c: [Int] = comptime:
+    squares(5)
+  io.print(str(a, b, c, all(), columns<P>(), width<P>(), comptime(squares(3)).len(), comptime(P(x: 1))))
+--- new
+fn squares(n: Int) -> [Int]:
+  [n, n * n]
+
+fn make_all() -> [Int]:
+  let x = squares(4)
+  x
+
+const ALL: [Int] = make_all()
+
+# Says it
+fn all() -> [Int]:
+  ALL
+fn columns<T>() -> Str:
+  var s = ""
+  for f in fields_of<T>():
+    s += f.name
+  s
+fn width<T>() -> Int:
+  fields_of<T>().fold(0, fn(a: Int, f: TypeInfo) -> Int:
+    a + f.size
+  )
+struct P:
+  x: Int
+const SQUARES = squares(3)
+
+fn make_c() -> [Int]:
+  squares(5)
+
+const C: [Int] = make_c()
+
+const VALUE = P(x: 1)
+
+fn main(io: cap Stdio):
+  let a = SQUARES
+  let b: [Int] = SQUARES
+  let c: [Int] = C
+  io.print(str(a, b, c, all(), columns<P>(), width<P>(), SQUARES.len(), VALUE))
+=== comptime in macros
+macro number(name, body):
+  quote:
+    const $name: Int = comptime:
+      $body
+macro both(x):
+  quote:
+    comptime(twice($x))
+fn twice(n: Int) -> Int:
+  n * 2
+number eight:
+  8
+fn main(io: cap Stdio):
+  io.print(str(eight, both(4)))
+--- new
+macro number(name, body):
+  quote:
+    fn make_name() -> Int:
+      $body
+    const $name: Int = make_name()
+macro both(x):
+  quote:
+    twice($x)
+fn twice(n: Int) -> Int:
+  n * 2
+number eight:
+  8
+fn main(io: cap Stdio):
+  io.print(str(eight, both(4)))
+--- says
+Look at these places yourself:
+  a.water:8: this ran while the program was compiled, and runs each time now. If that is slow, give the value to a `const`
+=== comptime that only checks something
+const A = comptime([1, 2])
+fn main():
+  comptime:
+    assert(A.len() == 2)
+  ()
+--- new
+const A = [1, 2]
+fn main():
+  comptime:
+    assert(A.len() == 2)
+  ()
+--- says
+Look at these places yourself:
+  a.water:3: `comptime` is gone. Move this into a function, and give its value to a `const` outside of functions, or do checks in a `test`
+
+The new code has errors, which need you:
+  a.water:3:3: error[G016]: `comptime` is gone; write `const NAME = ...` outside of functions, which is computed when the program is compiled. `fields_of<T>()` works everywhere
+      comptime:
+      ^
+=== names of paths
+import std.io
+import std.test
+fn show(file: Str) -> Str:
+  io.join(io.parent(file), io.name(file)) + io.extension(file)
+fn main(out: cap Stdio):
+  out.print(show("a/b.txt"))
+  out.print(str(["a/b"].map(io.name)))
+--- new
+import std.path
+import std.test
+fn show(file: Str) -> Str:
+  path.join(path.parent(file), path.name(file)) + path.ext(file)
+fn main(out: cap Stdio):
+  out.print(show("a/b.txt"))
+  out.print(str(["a/b"].map(path.name)))
+--- says
+Look at these places yourself:
+  a.water:4: `join` with an empty second part ends in `/` now
+  a.water:4: `parent` of a name alone, such as `a.txt`, is `.` now, and was an empty text
+=== names of paths next to a variable `path`, with other uses of `std.io`
+import std.io as sio  # files
+fn show(path: Str) -> Str:
+  sio.name(path)
+fn lines(from: cap sio.Source) -> Str | IoError:
+  sio.name("a/b")
+fn main(io: cap Stdio):
+  io.print(show("a/b.txt"))
+--- new
+import std.io as sio  # files
+import std.path as paths
+fn show(path: Str) -> Str:
+  paths.name(path)
+fn lines(from: cap sio.Source) -> Str | IoError:
+  paths.name("a/b")
+fn main(io: cap Stdio):
+  io.print(show("a/b.txt"))
+=== `std.path` is there already
+import std.io
+import std.path as p
+fn main(out: cap Stdio):
+  out.print(io.name("a/b") + p.name("a/c"))
+--- new
+import std.path as p
+fn main(out: cap Stdio):
+  out.print(p.name("a/b") + p.name("a/c"))
+=== `catch` as a name
+struct Net_:
+  catch: Int
+  fn size(self) -> Int:
+    self.catch
+fn catch(n: Int) -> Int:
+  n
+fn main(io: cap Stdio):
+  let n = Net_(catch: catch(3))
+  io.print(str(n.catch, n.size()))
+--- new
+struct Net_:
+  catch_: Int
+  fn size(self) -> Int:
+    self.catch_
+fn catch_(n: Int) -> Int:
+  n
+fn main(io: cap Stdio):
+  let n = Net_(catch_: catch_(3))
+  io.print(str(n.catch_, n.size()))
+--- says
+Look at these places yourself:
+  a.water:2: `catch` is a word of the language now, so the name is `catch_`. Texts that contain it stay, and a file or flag of this name needs a look
+=== a macro `enum`
+macro enum(name, body):
+  quote:
+    const $name: Int = 3
+enum Color:
+  Red
+fn main(io: cap Stdio):
+  io.print(str(Color))
+--- new
+macro enum_(name, body):
+  quote:
+    const $name: Int = 3
+enum_ Color:
+  Red
+fn main(io: cap Stdio):
+  io.print(str(Color))
+--- says
+Look at these places yourself:
+  a.water:1: `enum` is a word of the language now, so the name is `enum_`. Texts that contain it stay, and a file or flag of this name needs a look
+=== the order of what runs
+fn say(n: Int, io: cap Stdio) -> Int:
+  io.print(str(n))
+  n
+fn next(i: inout Int) -> Int:
+  i += 1
+  i
+fn two(a: Int, b: Int) -> Int:
+  a * 10 + b
+fn text() -> Str:
+  "abc"
+struct S:
+  xs: [Int]
+  at: [Int]
+  fn go(self: inout Self) -> Int:
+    self.xs[self.at.len()] = self.at.pop!() ?? 0
+    self.xs[self.at.len()] = self.xs.pop!() ?? 0
+    1
+fn main(io: cap Stdio):
+  var a = [0, 0, 0]
+  var i = 0
+  a[say(1)] = say(2)
+  a[say(1)] = 2
+  a[i] = next(&i)
+  a[i] = i + 1
+  a[say(0)] += say(1)
+  var all = [[0], [0]]
+  all[say(0)].push!(say(1))
+  all[text().len() - 3].push!(say(1))
+  let _ = two(b: say(1), a: say(2))
+  let _ = two(a: say(1), b: say(2))
+  let _ = two(b: text().len(), a: say(2))
+  io.print(text()[say(0)..say(1)])
+  io.print(str(a, all))
+--- new
+fn say(n: Int, io: cap Stdio) -> Int:
+  io.print(str(n))
+  n
+fn next(i: inout Int) -> Int:
+  i += 1
+  i
+fn two(a: Int, b: Int) -> Int:
+  a * 10 + b
+fn text() -> Str:
+  "abc"
+struct S:
+  xs: [Int]
+  at: [Int]
+  fn go(self: inout Self) -> Int:
+    self.xs[self.at.len()] = self.at.pop!() ?? 0
+    self.xs[self.at.len()] = self.xs.pop!() ?? 0
+    1
+fn main(io: cap Stdio):
+  var a = [0, 0, 0]
+  var i = 0
+  a[say(1)] = say(2)
+  a[say(1)] = 2
+  a[i] = next(&i)
+  a[i] = i + 1
+  a[say(0)] += say(1)
+  var all = [[0], [0]]
+  all[say(0)].push!(say(1))
+  all[text().len() - 3].push!(say(1))
+  let _ = two(b: say(1), a: say(2))
+  let _ = two(a: say(1), b: say(2))
+  let _ = two(b: text().len(), a: say(2))
+  io.print(text()[say(0)..say(1)])
+  io.print(str(a, all))
+--- says
+Look at these places yourself:
+  a.water:15: `[self.at.len()]` runs before `self.at.pop!() ?? 0` now, and ran after it
+  a.water:21: `[say(1)]` runs before `say(2)` now, and ran after it
+  a.water:23: `[i]` runs before `next(&i)` now, and ran after it
+  a.water:25: `[say(0)]` runs before `say(1)` now, and ran after it
+  a.water:27: `[say(0)]` runs before `(say(1))` now, and ran after it
+  a.water:29: `say(1)` runs before `say(2)` now, and ran after it
+=== an error of the command line as text
+import std.cli
+command Args "a" "b":
+  flag n: Int = 1  # a number
+fn main(io: cap Stdio, env: cap Env):
+  match Args.parse(env.args()):
+    a: Args -> io.print(str(a))
+    h: cli.Help -> io.print(h.text)
+    e: cli.UsageErr -> io.print("error: {e.msg} {e}")
+--- new
+import std.cli
+command Args "a" "b":
+  flag n: Int = 1  # a number
+fn main(io: cap Stdio, env: cap Env):
+  match Args.parse(env.args()):
+    a: Args -> io.print(str(a))
+    h: cli.Help -> io.print(h.text)
+    e: cli.UsageErr -> io.print("error: {e.msg} {e}")
+--- says
+Look at these places yourself:
+  a.water:8: a `UsageErr` as text shows more fields now. `e.msg` is the message alone
+
+The new code has errors, which need you:
+  a.water:7:29: error[E101]: `Help` has no field `text`
+        h: cli.Help -> io.print(h.text)
+                                ^
+=== a `match` that names every error
+fn why(e: NetError) -> Str:
+  match e:
+    NetError.Denied | NetError.NotFound | NetError.Refused | NetError.Closed | NetError.Timeout | NetError.Other -> "no"
+fn main():
+  ()
+--- new
+fn why(e: NetError) -> Str:
+  match e:
+    NetError.Denied | NetError.NotFound | NetError.Refused | NetError.Closed | NetError.Timeout | NetError.Other -> "no"
+fn main():
+  ()
+--- says
+The new code has errors, which need you:
+  a.water:2:3: error[E102]: `match` does not cover `NetError.Untrusted`
+      match e:
+      ^
+=== code for this version stays as it is
+import std.path
+const A = [1]
+fn main(io: cap Stdio):
+  with a = Arena.new()
+  let n = catch A[path.name("x").len()] else:
+    return
+  let _ = catch:
+    io.print(str(n, in: a))
+  let arena = 3
+  with fake = Fs:
+    fn read(path: Str) -> Str | FsError:
+      "x"
+  with scope: Scope = Scope.default()
+  io.print(str(arena))
+--- new
+import std.path
+const A = [1]
+fn main(io: cap Stdio):
+  with a = Arena.new()
+  let n = catch A[path.name("x").len()] else:
+    return
+  let _ = catch:
+    io.print(str(n, in: a))
+  let arena = 3
+  with fake = Fs:
+    fn read(path: Str) -> Str | FsError:
+      "x"
+  with scope: Scope = Scope.default()
+  io.print(str(arena))
+=== a stand-in in a macro
+cap Log:
+  fn add(s: Str)
+macro quiet(name, body):
+  quote:
+    with $name: Log:
+      fn add(s: Str):
+        ()
+    $body
+fn main(io: cap Stdio):
+  quiet log:
+    log.add("x")
+  io.print("end")
+--- new
+cap Log:
+  fn add(s: Str)
+macro quiet(name, body):
+  quote:
+    with $name = Log:
+      fn add(s: Str):
+        ()
+    $body
+fn main(io: cap Stdio):
+  quiet log:
+    log.add("x")
+  io.print("end")
+=== lines that end in CR and LF␍
+fn main(io: cap Stdio):␍
+  for i in 0..2:␍
+    arena a:␍
+      io.print(str(i, in: a))␍
+    io.print("next")␍
+  arena b:␍
+    io.print(str(1, in: b))␍
+--- new
+fn main(io: cap Stdio):␍
+  for i in 0..2:␍
+    if true:␍
+      with a = Arena.new()␍
+      io.print(str(i, in: a))␍
+    io.print("next")␍
+  with b = Arena.new()␍
+  io.print(str(1, in: b))␍

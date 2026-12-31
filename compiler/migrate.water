@@ -1,0 +1,129 @@
+# `water migrate 0.4`: brings code of an older version to this one. Each version that breaks programs has a module of its own, such as
+# `from_0_4`, with a function `find`. It gets all files and says what to change, again and again until it finds nothing more.
+#
+# A new version 0.N needs a line for 0.N-1 in `find`, also if nothing has to change, and its number in `VERSIONS`. A test looks for that.
+# Then `water migrate 0.4` goes through all steps from there on. The reader has to go on reading what a step looks for.
+import driver
+import lsp
+import change
+import reader
+import from_0_4
+
+# From the oldest one on
+const VERSIONS = ["0.4"]
+fn find(version: Str, all: [change.File]) -> [change.Found]:
+  match version:
+    "0.4" -> from_0_4.find(all)
+    _ -> []
+
+const USAGE = "usage: water migrate VERSION [--write] [file.water...]\n\n  Shows what this version of Water changes in code of an older one, such as 0.4, and lists what it cannot change by itself.\n  --write makes the changes. Without files, it takes all of the project around this folder, with its `libs`."
+
+# Prints what changes, and makes the changes with `--write`. `now` is the version of this compiler, and `limit` is for macros, which run
+# when the new code is checked.
+fn run(given: [Str], now: Str, limit: Int, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  let writes = given.contains("--write")
+  let words = given.filter(x => x != "--write")
+  return IoError(msg: USAGE) if words.is_empty() or words.any(x => x.starts_with("-"))
+  let parts = words[0].split(".")
+  let version = parts[0..min(2, parts.len())].join(".")
+  if now.starts_with(version + "."):
+    io.print("this is Water {now}, so there is nothing to change")
+    return 0
+  let first = VERSIONS.position(v => v == version) else:
+    return IoError(msg: "this is Water {now}, which can change code of {VERSIONS.join(", ")}, and not of `{words[0]}`")
+  let paths = if words.len() > 1 then words[1..] else driver.sources_in()?
+  var old: [Str] = []
+  var files: [change.File] = []
+  # What a person has to look at
+  var notes: [Seen] = []
+  var bad = 0
+  for p in paths:
+    let text = driver.read(p)?
+    match change.open(p, text, []):
+      f: change.File:
+        files.push!(f)
+        old.push!(text)
+      e: reader.Error:
+        io.print(driver.show(p, text, e))
+        bad += 1
+  for v in VERSIONS[first..]:
+    files = step(v, files, &notes)?
+  var changed = 0
+  var open = Map<Str, Str>()
+  for i in 0..files.len():
+    open.set!(files[i].path, files[i].text)
+    if files[i].text != old[i]:
+      changed += 1
+      io.print("{files[i].path}\n{change.shown(old[i], files[i])}")
+  let errors = wrong(files, open, limit)
+  if writes:
+    for i in 0..files.len():
+      if files[i].text != old[i]:
+        driver.write(files[i].path, files[i].text)?
+  if not notes.is_empty():
+    io.print("Look at these places yourself:")
+    for f in files:
+      for n in notes.filter(n => n.path == f.path).sort_by((a, b) => a.note.pos.line < b.note.pos.line):
+        # Lines of the file as it is after this command
+        let line = if writes then (f.lines.position(l => l == n.note.pos.line) ?? 0) + 1 else n.note.pos.line
+        io.print("  {f.path}:{line}: {n.note.msg}")
+    io.print("")
+  if not errors.is_empty():
+    io.print("The new code has errors, which need you:")
+    for e in errors:
+      io.print("  " + e.replace("\n", "\n  "))
+    io.print("")
+  let s = if changed == 1 then "" else "s"
+  if changed == 0:
+    io.print("nothing to change in {paths.len()} file{if paths.len() == 1 then "" else "s"}")
+  else:
+    io.print(if writes then "changed {changed} file{s}" else "{changed} file{s} would change; `--write` changes them")
+  if errors.is_empty() and bad == 0 then 0 else 1
+
+struct Seen:
+  path: Str
+  note: change.Note
+
+# All changes of one version
+fn step(version: Str, all: [change.File], notes: inout [Seen]) -> [change.File] | IoError:
+  var files = all
+  # Each round can be about what the one before has made, such as an `arena` in another one.
+  for _ in 0..200:
+    let found = find(version, files)
+    var changed = false
+    for i in 0..files.len():
+      continue if found[i].changes.is_empty()
+      changed = true
+      let path = files[i].path
+      let done = change.apply(files[i], found[i].changes) else(e):
+        return IoError(msg: "{path} could not be read after a change, so nothing was changed. This is a bug in `water migrate`: {e.msg}")
+      for n in done.notes:
+        notes.push!(Seen(path: path, note: n))
+      files[i] = done.file
+    if not changed:
+      for i in 0..files.len():
+        for n in found[i].notes:
+          let line = files[i].lines[n.pos.line - 1]
+          notes.push!(Seen(path: files[i].path, note: change.Note(pos: reader.Pos(line: line, col: n.pos.col), msg: n.msg)))
+      return files
+  IoError(msg: "this does not end. It is a bug in `water migrate`, and nothing was changed")
+
+# The errors in the new code, each one once
+fn wrong(files: [change.File], open: Map<Str, Str>, limit: Int, sys: cap driver.System) -> [Str]:
+  var out: [Str] = []
+  # A check covers what a file imports, except for the tests there. So programs come first, and most of the others need no check of
+  # their own.
+  var done = Map<Str, Bool>()
+  let programs = files.filter(f => f.text.starts_with("fn main(") or f.text.contains("\nfn main("))
+  var all = programs
+  all.append!(files.filter(f => not programs.any(p => p.path == f.path)))
+  for f in all:
+    continue if done.has(f.path) and not f.text.contains("\ntest \"")
+    let x = driver.look(f.path, lsp.root_of(f.path, f.text, open), [], limit, open, false)
+    for used in x.l.sources:
+      done.set!(used.path, true)
+    for e in x.g.notes.errors:
+      let s = x.l.show(e)
+      if open.has(x.l.sources[e.pos.file].path) and not out.contains(s):
+        out.push!(s)
+  out

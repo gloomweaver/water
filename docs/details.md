@@ -16,7 +16,8 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 
 ### Releases
 
-* Versions are `0.MINOR.PATCH`. A new minor version may break programs, and [CHANGELOG.md](../CHANGELOG.md) says how. A new patch version only fixes things.
+* Versions are `0.MINOR.PATCH`. A new minor version may break programs, and [CHANGELOG.md](../CHANGELOG.md) says how. `water migrate` then has a step for it: a module such as
+  `compiler/from_0_4.water` and cases in `tests/migrate/`. The start of `compiler/migrate.water` says how to add one, and a test fails without it. A new patch version only fixes things.
 * The version is in `compiler/main.water`. A tag with the same version, such as `v0.1.0`, starts `.github/workflows/release.yml`. It builds and tests on
   every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. `editors/vscode/package.json` has the same version.
 * After a release, its version and the checksums of its archives go to the top of `bootstrap.sh`. **Until then, `compiler/` can only use what is new in the language if
@@ -31,12 +32,51 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water check file.water` | report errors only |
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
+| `water migrate 0.4 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles) |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output. With `--no-macros` it starts no other program, for projects that nobody trusts yet |
 | `water fetch` | download the `c_libs` of `project.water`, see [c.md](c.md#libraries-of-a-project) |
 | `water profile file.samples` | say where a program from `water build --profile` spent its time |
 | `water lldb` | print where the script is with which LLDB shows Water values |
+
+### Code of an older version
+
+`water migrate 0.4` shows what this version changes in the code of a project that was written for 0.4, and changes nothing. With `--write` it writes the files.
+It takes all files of the project around the current folder with those in `libs/`, or those that you name.
+
+```
+$ water migrate 0.4
+src/main.water
+   7 -   with fake: Fs:
+     +   with fake = Fs:
+  12 -   arena a:
+  13 -     load(name, in: a).len()
+     +   with a = Arena.new()
+     +   load(name, in: a).len()
+
+Look at these places yourself:
+  src/main.water:21: `[next(io)]` runs before `ask(io)` now, and ran after it
+
+1 file would change; `--write` changes them
+```
+
+| In 0.4 | Becomes |
+| --- | --- |
+| `with fake: Fs:` with functions | `with fake = Fs:` |
+| `arena a:` at the end of a block | `with a = Arena.new()`, and its lines move to the left |
+| `arena a:` with something after it | the same inside of `if true:`, so that the arena ends where it did |
+| `const X = comptime(f())` | `const X = f()` |
+| `comptime(f())` in a function | a new `const F = f()` above the function. With type parameters, `f()` stays where it is and runs each time |
+| `io.join`, `io.name`, `io.parent`, `io.extension` of `std.io` | `path.join`, `path.name`, `path.parent`, `path.ext`, with the import |
+| the names `catch`, and `enum` of a macro | `catch_` and `enum_` |
+
+* **What it only names:** code whose order changed, if both parts do something that the other one or somebody outside can see; `parent` and `join` with parts that can be empty;
+  `http.serve`; a `cli.UsageErr` as text; tasks in a program with C code; and `comptime:` blocks whose value has no type in the source.
+* **What it does not see:** a `cli.UsageErr` that becomes text without a type next to it, and code in texts, such as for `eval`.
+* **Errors:** It checks the new code, and prints the errors that are left, such as a `match` that does not cover a new member of `NetError`. The exit code is then 1.
+* Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.
+* It changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
 
 ### Where the time goes
 
@@ -330,6 +370,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
 | `fmt` | the formatter |
+| `migrate`, `change`, `from_0_4` | `water migrate`, edits that keep the rest of a text, and what 0.5 changed |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `repair`, `known` | reading unfinished text, a list of the built-in names |
 | `embed` | writes the library and the runtime into the compiler |
@@ -340,7 +381,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 
 ## Tests
 
-`water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected) and
+`water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected), `tests/migrate` (code of older versions) and
 `tests/run` (programs and their output), and `tests/editor` (what `water lint` and `water lsp` say). The programs also run with
 AddressSanitizer, which finds leaks and uses of freed memory. `tests/heap` tests the heap of the runtime alone, with many threads. The part `apps` builds [apps/wgrep](../apps/wgrep) and runs its tests. `water run tests/syntax/check.water` checks the syntax suite with
 a second reader and parser, and compares them with the compiler on damaged input.
