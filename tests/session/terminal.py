@@ -43,5 +43,12 @@ os.write(fd, b"io.read_line()\r"); wait("\n")
 time.sleep(0.5)
 send("typed\r", '"typed"  # Str | None')
 os.write(fd, b"\x04")
+# On macOS the session only ends once somebody has read all that it wrote.
+end = time.time() + 30
+while True:
+    if time.time() > end or not select.select([fd], [], [], 30)[0]: fail("the end")
+    try:
+        if not os.read(fd, 65536): break
+    except OSError: break
 _, state = os.waitpid(pid, 0)
 print("fine" if state == 0 else f"it ended with {state}")
