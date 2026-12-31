@@ -231,10 +231,26 @@ fn loc(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
 fn first_indexes(g: inout Gen, p: Prog, e: Expr) -> [V] | Error:
   var ixs = []
   # Only variables can move. A constant is a new value at each use.
-  let n = walk.root(e)
-  if n is Name:
-    if is_local(&g, n)?:
-      indexes(&g, p, e, &ixs)?
+  if is_variable(&g, e)?:
+    indexes(&g, p, e, &ixs)?
+  ixs
+fn is_variable(g: inout Gen, e: Expr) -> Bool | Error:
+  let n = walk.root(e) else:
+    return false
+  is_local(&g, n)
+
+# The indexes of a place that `next` runs after, and may change what they came from
+fn settled_indexes(g: inout Gen, p: Prog, e: Expr, next: Expr) -> [V] | Error:
+  var ixs = first_indexes(&g, p, e)?
+  for i in 0..ixs.len():
+    let v = ixs[i]
+    if g.ts.agg(v.t) and walk.calls(next):
+      if g.ts.heap(v.t):
+        ixs[i] = g.own!(v)
+      else:
+        let s = g.slot_for!(v.t)
+        g.store!(v.t, v.r, s)
+        ixs[i].r = s
   ixs
 
 fn indexes(g: inout Gen, p: Prog, e: Expr, out: inout [V]) -> () | Error:
@@ -1024,11 +1040,13 @@ fn type_test(g: inout Gen, p: Prog, t: ast.TypeTest, pos: Pos) -> V | Error:
 fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
   let t = place_type(&g, p, a.target)?
   let text = a.value.kind
+  # From left to right: the indexes of the target and then the value, which may move the target or change its size
+  let ixs = settled_indexes(&g, p, a.target, a.value)?
   if a.op == "+=" and t == STR and text is ast.Joined and is_path(a.target):
     # The parts go straight to the end of the text.
     let vs = parts_of(&g, p, text.parts)?
     return () if vs.len() < text.parts.len()
-    let l = loc_to_change(&g, p, a.target)?
+    let l = owned(&g, p, a.target, ixs)?
     if l.mutable and vs.all(v => v.t == STR or v.t == INT):
       # One text or number after the other: where its bytes are and how many, or the number and -1
       let all = g.slot!(16 * vs.len())
@@ -1051,7 +1069,6 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
         g.show!(v.t, v.r, false)
       g.o!("call $rt_show_add(l {l.addr})")
       return ()
-  # The value comes first, but its type may come from the target.
   var v = expr_ty(&g, p, a.value, t)?
   if a.op == "=":
     let n = a.target.kind
@@ -1066,7 +1083,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
       # A copy of what the target is in, such as `n.kids.value[0] = n`, has to be made before the change.
       if in_arc(&g, p, a.target):
         v = own_of(&g, v, a.value)
-  let l = loc_to_change(&g, p, a.target)?
+  let l = owned(&g, p, a.target, ixs)?
   if not l.mutable:
     return match walk.root(a.target):
       n: Name -> fail("E104", pos, "`" + n.s + "` cannot change; declare it with `var`, or take it as `inout`")
@@ -2451,13 +2468,22 @@ fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
 # With only one bound, the end of the list is the other one.
 fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> V | Error:
   let open = bounds.len() == 1
-  # The bounds come first, because they may run code that moves the list.
+  # A variable is looked up after the bounds, because they may run code that moves the list.
+  let ixs = first_indexes(&g, p, of)?
+  var l = Loc(t: UNIT)
+  let moves = is_variable(&g, of)?
+  if not moves:
+    l = loc(&g, p, of)?
+    for x in bounds:
+      l = kept(&g, l, of, x)
   let lo = position(&g, p, bounds[0])?
   var hi = if open then lo else position(&g, p, bounds[1])?
   let end = hi.r
   if op == "..=":
     hi.r = g.l!("add {hi.r}, 1")
-  let l = loc(&g, p, of)?
+  if moves:
+    var next = 0
+    l = loc_at(&g, p, of, ixs, &next)?
   return unsettled(g, l.t, pos) if g.ts.open(l.t)
   let kind = g.ts.kind(l.t)
   return fail("E100", pos, "an array cannot be sliced; slice the copy that `.list()` gives") if kind == ARRAY
@@ -4041,6 +4067,8 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
   var slots = []
   for _ in skip..ps.len():
     slots.push!(-1)
+  # The parameter of each argument
+  var to = []
   var labelled = false
   for i in 0..args.len():
     let at = args[i].value.pos
@@ -4067,6 +4095,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     return fail("E118", at, "`" + fun.name.s + "` takes " + str(slots.len()) + " argument(s)") if k >= slots.len()
     return fail("E118", at, "this argument is given twice") if slots[k] >= 0
     slots[k] = i
+    to.push!(k)
   # Capabilities at the end of the parameter list may be left out.
   let given = vars.env(f.module, f.own)
   let threads = slots.contains(-1)
@@ -4082,22 +4111,28 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     if t is ast.Ty:
       unify(&g, p, t, recv.t, &vars, f.module)
     vs.push!(recv)
-  for k in 0..slots.len():
-    if slots[k] < 0:
-      vs.push!(unit())
+  for _ in slots:
+    vs.push!(unit())
+  # In the order in which they are written. Short functions with labels come last, because the others say what they get.
+  var order = []
+  for late in [false, true]:
+    for i in 0..args.len():
+      if (labelled and is_short(args[i].value)) == late:
+        order.push!(i)
+  for i in order:
+    let k = to[i]
+    let x = ps[skip + k]
+    let a = args[i].value
+    let ty = x.ty else:
+      return fail("E118", a.pos, "call `" + fun.name.s + "` as a method")
+    var want = ANY
+    if vars.missing() == "" or not vars.unknown(ty):
+      want = g.ts.ty_in!(p, ty, vars.env(f.module, f.own), a.pos)?
     else:
-      let x = ps[skip + k]
-      let a = args[slots[k]].value
-      let ty = x.ty else:
-        return fail("E118", a.pos, "call `" + fun.name.s + "` as a method")
-      var want = ANY
-      if vars.missing() == "" or not vars.unknown(ty):
-        want = g.ts.ty_in!(p, ty, vars.env(f.module, f.own), a.pos)?
-      else:
-        hint(&g, p, a, ty, vars, f)?
-      let v = argument(&g, p, a, x.mode, want)?
-      unify(&g, p, ty, v.t, &vars, f.module)
-      vs.push!(v)
+      hint(&g, p, a, ty, vars, f)?
+    let v = argument(&g, p, a, x.mode, want)?
+    unify(&g, p, ty, v.t, &vars, f.module)
+    vs[skip + k] = v
   if vars.missing() != "":
     return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
   for i in 0..vars.types.len():
@@ -4155,11 +4190,8 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
 
 # Says what a short function literal for a parameter of type `ty` gets, when some type parameters are not known yet.
 fn hint(g: inout Gen, p: Prog, a: Expr, ty: ast.Ty, vars: Vars, f: emit.FnRef) -> () | Error:
-  let short = match a.kind:
-    l: ast.Lambda -> l.short
-    _ -> false
   match ty.kind:
-    x: ast.FnType if short:
+    x: ast.FnType if is_short(a):
       let env = vars.env(f.module, f.own)
       var modes = []
       var parts = []
@@ -4173,6 +4205,11 @@ fn hint(g: inout Gen, p: Prog, a: Expr, ty: ast.Ty, vars: Vars, f: emit.FnRef) -
       g.hint = parts
     _ -> ()
   ()
+
+fn is_short(e: Expr) -> Bool:
+  match e.kind:
+    l: ast.Lambda -> l.short
+    _ -> false
 
 # Like `push`, a map copies a variable that is still used later.
 fn sink_arg(g: inout Gen, v: sink V, e: Expr, in_map: Bool) -> V | Error:
@@ -4242,9 +4279,6 @@ fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
 fn changed(g: inout Gen, p: Prog, a: Expr) -> V | Error:
   let v = argument(&g, p, a, ast.INOUT, ANY)?
   make_own(&g, p, v)
-fn loc_to_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
-  let ixs = first_indexes(&g, p, e)?
-  owned(&g, p, e, ixs)
 fn owned(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
   let before = replace(&g.change, true)
   var next = 0
@@ -4253,6 +4287,9 @@ fn owned(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
   l
 fn place_for_change(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   let ixs = first_indexes(&g, p, e)?
+  place_at(&g, p, e, ixs)
+# The same with indexes that are there already, because something ran after them
+fn place_at(g: inout Gen, p: Prog, e: Expr, ixs: [V]) -> Loc | Error:
   can_change(owned(&g, p, e, ixs)?, e)
 # The same for an argument, while others are still to come. `make_own` follows them.
 fn place_to_pass(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
@@ -5101,9 +5138,10 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
   if m == "swap":
     marked(m, true, amp, pos)?
     takes(2, args, m, pos)?
+    let ixs = first_indexes(&g, p, b)?
     let x = expr_ty(&g, p, args[0].value, INT)?
     let y = expr_ty(&g, p, args[1].value, INT)?
-    let xs = place_for_change(&g, p, b)?
+    let xs = place_at(&g, p, b, ixs)?
     let at = g.at!(p, pos)
     let n = str(g.ts.size(i.parts[0]))
     g.o!("call $rt_list_swap(l {at}, l {xs.addr}, l {x.r}, l {y.r}, l {n})")
@@ -5114,11 +5152,12 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
 fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -> () | Error:
   let rows = g.ts.kind(t) == SOA
   let item = g.ts.part(t, 0)
+  let ixs = settled_indexes(&g, p, b, a)?
   let read = expr_ty(&g, p, a, item)?
   let given = finished(&g, read, a)?
   # The value may have settled the type.
   let e = g.ts.real(item)
-  let l = place_for_change(&g, p, b)?
+  let l = place_at(&g, p, b, ixs)?
   let old = arena_on(&g, mem)
   let v = keep(&g, given, l.root, a)?
   if mem.reg > 0:
@@ -5147,13 +5186,14 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
 
 # `xs.append!(ys)`, for a list of the type `t`. The items of `ys` move if nothing uses it afterwards.
 fn append(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -> () | Error:
+  let ixs = settled_indexes(&g, p, b, a)?
   let read = expr_ty(&g, p, a, t)?
   let of = walk.root(b)
   # `xs.append!(xs)`: the copy is there before the list changes.
   let given = if of is Name and walk.of(a).any(u => u.name.s == of.s and u.name.mark == of.mark) then g.own!(read) else finished(&g, read, a)?
   # The items may have settled the type.
   let e = g.ts.real(g.ts.part(t, 0))
-  let l = place_for_change(&g, p, b)?
+  let l = place_at(&g, p, b, ixs)?
   return () if g.ts.open(e)
   let old = arena_on(&g, mem)
   let free = gives_away(&g, given, a)

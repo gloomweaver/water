@@ -12,6 +12,11 @@ fixes things.
 * `cli.UsageErr` has more fields, such as `kind` and `flag`. `str(e)` shows them, and `e.msg` is still the message alone.
 * `std.io` has no `join`, `name`, `parent` and `extension` any more. They are in `std.path`, where `extension` is `ext`. `path.parent("a")` is `.`, and not an empty text.
 
+**Can change what programs do:**
+
+* Everything runs from left to right. In `a[f()] = g()`, `a[f()] += g()`, `a[f()].push!(g())`, `append!` and `swap!`, `g` ran before `f`, in `text()[f()..g()]` the
+  ends ran before `text`, and arguments with labels ran in the order of the parameters. See [docs/syntax.md](docs/syntax.md).
+
 **New:**
 
 * `s[a..]` is the part of a text or a list from `a` to the end.
