@@ -3767,6 +3767,9 @@ enum { PROVEN = 1, SURE = 2, STRICT = 4 };
 enum { BAD = 1, GOOD = 2 };
 typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; } Proof;
 typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; } Test;  // 0, 1 for a property test, 2 for a live one
+// Whether the solver has shown that every `invariant` at the start of a loop holds in the test that runs. Then those that can take long do not run.
+static int proven_;
+int rt_proven(void) { return proven_; }
 static int run_once(Test *t) {
   jmp_buf j; pos_ = 0; skipped = lists = here()->assuming_ = 0;
   if (setjmp(j)) { Here *h = here(); int left_out = h->assuming_ || skipped; memset(h, 0, offsetof(Here, runner_)); return left_out ? SKIPPED : FAILED; }
@@ -4477,7 +4480,7 @@ static int try_inputs(Test *t, Result *r) {
 }
 static void test_one(Test *t, Result *r) {
   int property = t->kind == 1, failed = 0, choices = 0; Proof *p = t->proof;
-  rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200];
+  rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200]; proven_ = p && p->state & PROVEN;
   if (p && p->n && property) {
     choices = p->n; memcpy(best, p->values, p->n * sizeof *best); memcpy(choice, best, p->n * sizeof *best); nchoice = p->n; replay = 1;
     int how = run_once(t); failed = how == FAILED; r->given = failed ? BAD : how == FINE ? GOOD : 0;

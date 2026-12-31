@@ -904,6 +904,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       # They count before the condition, which can change something itself.
       let rules = invariants(g, x.body)
       if not rules.is_empty():
+        g.leads = rules.len()
         block(&g, p, rules, DROP)?
       let c = expr_ty(&g, p, x.cond, BOOL)?
       let done = g.close!(from, c)
@@ -1229,7 +1230,8 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   let i = g.l!("loadl " + k)
   let n = g.cell!(head, 8)
   # The item is only there during a step.
-  let rules = invariants(g, x.body).filter(r => not walk.of_block([r]).any(u => u.name.s == x.name.s))
+  let all = invariants(g, x.body)
+  let rules = all.filter(r => not walk.of_block([r]).any(u => u.name.s == x.name.s))
   let last = if rules.is_empty() then end else g.label!()
   g.jnz!(g.op!("w", "cultl {i}, {n}"), body, last)
   g.place!(body)
@@ -1244,6 +1246,7 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
     note_names(&g, walk.of_block(x.body), g.fs[g.top].locals.len(), true, true)
   bind_part(&g, x.name, v, loose)
   let moved = g.fs[g.top].moved
+  g.leads = if rules.len() == all.len() then all.len() else 0
   begin_loop(&g, end, next, moved, mark)
   block(&g, p, x.body, DROP)?
   end_loop(&g)?
@@ -1259,6 +1262,7 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
   emit.cut(&g.fs[g.top].locals, mark)
   if last != end:
     g.place!(last)
+    g.leads = if rules.len() == all.len() then all.len() else 0
     block(&g, p, rules, DROP)?
     g.jmp!(end)
   g.place!(end)
@@ -1286,6 +1290,7 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
   let i = g.l!("loadl " + k)
   bind_value(&g, x.name, V(t: lo.t, r: i))
   let moved = g.fs[g.top].moved
+  g.leads = rules.len()
   begin_loop(&g, end, next, moved, mark)
   block(&g, p, x.body, DROP)?
   end_loop(&g)?
@@ -1305,6 +1310,7 @@ fn count_loop(g: inout Gen, p: Prog, x: ast.For, b: ast.Bin, k: Str, body: Str, 
       g.jnz!(g.op!("w", "ceql {hi.r}, {if sign == "s" then "9223372036854775807" else "-1"}"), end, some)
       g.place!(some)
     bind_value(&g, x.name, V(t: lo.t, r: g.l!("loadl " + k)))
+    g.leads = rules.len()
     block(&g, p, rules, DROP)?
     emit.cut(&g.fs[g.top].locals, mark)
     g.jmp!(end)
@@ -6151,7 +6157,17 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       return never_run(&g, p, args)
     "invariant":
       return never_run(&g, p, args) if not g.testing
+      # A proof takes each one as if it stood at the start of the loop, so it says nothing about where the others run.
+      let lead = g.leads > 0
+      g.leads = max(0, g.leads - 1)
+      let done = g.label!()
+      if lead and walk.takes_long(args[0].value):
+        let check = g.label!()
+        g.jnz!(g.op!("w", "call $rt_proven()"), done, check)
+        g.place!(check)
       assertion(&g, p, args[0].value, args[0].value.pos, "invariant")?
+      g.jmp!(done)
+      g.place!(done)
       return unit()
     "pool_new" | "pool_told" | "pool_take" | "pool_wait" | "pool_enter" | "pool_leave" | "pool_tell" | "pool_run" | "pool_idle":
       var given = []

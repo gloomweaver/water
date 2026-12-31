@@ -843,10 +843,10 @@ With `a + (b - a) / 2` it holds.
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
 * **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
 * **In the program, nothing is left.** A proof is not a part of it, and `invariant` and `assume` do not run. Checks such as those of an index stay.
-* **`water test` checks each `invariant`,** also without Z3 and without a proof: before every step, and once more after the last one. In a
-  `while`, that is each time before its condition runs. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
+* **`water test` checks each `invariant`,** also without Z3 and without a proof: before every step, and once more after the last one. In a `while`, that is each time before
+  its condition runs. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
   `return` it is not checked. An `invariant` with `all` looks at the whole range in every step. With 10,000 items that takes 0.1 s, and with 50,000 already 1.4 s, so
-  give such a loop short lists in tests.
+  give such a loop short lists in tests, or let Z3 [prove the test](#a-test-that-is-also-a-proof).
 * **What a proof can use:** `Bool`, integers, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
   texts, floats, maps, groups of errors, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
 * **Time:** Z3 thinks about each question for up to 5 seconds. `proof.timeout(seconds: 30)` as the first line of a proof changes that. The time limit for macros holds for
@@ -908,5 +908,6 @@ ok    the middle is between  (proven)
 * **A test that passes often needs more to be proven.** Where Z3 gives up, an `assert` for each step of a calculation helps, or an `invariant` in a loop.
 * **`water test --require-proofs`** makes such a test fail if it is not proven. That is for the place where a proof has to be there, such as the tests before a release.
 * **A proven test runs too.** That costs little, and shows what a proof leaves out, such as a loop that never ends. If it fails, the report says that the mistake may be in
-  `std.proof`.
+  `std.proof`. An `invariant` at the start of a loop is not checked again if it can take long, because it has `all`, `any` or a call. This is only for the proven test: another
+  one that calls the same function checks it, since a proof counts only for the inputs that its `assume` lets through.
 * **`?`** makes a test fail on an error, so the proof has to show that there is none.
