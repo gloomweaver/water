@@ -9,6 +9,7 @@ import programs
 import regex
 import search
 import settings
+import std.test
 import types
 import walk
 
@@ -77,7 +78,7 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
   let o = walk.options(p.a, p.cwd, io.stream(1), fs, env, io)?
   return 1 if not p.possible
   let tasks = if a.sort != "" or p.one then 1 else if a.threads > 0 then a.threads else min(env.cores(), 12)
-  let sh = Shared(jobs: Chan.new<Batch>(256), turn: Chan.new<Int>(1), stats: Chan.new<output.Stats>(tasks))
+  let sh = Shared(jobs: Chan.new<Batch>(256), turn: Chan.new<Int>(1), stats: Chan.new<output.Stats>(tasks + 1))
   let _ = sh.turn.send(0)
   if a.sort != "" and (a.sort != "path" or a.reverse):
     sorted(p, o, sh)
@@ -470,3 +471,20 @@ fn summary(p: plan.Plan, s: output.Stats, total: Duration) -> Str:
   if p.mode == args.JSON:
     return "{{\"data\":{{\"elapsed_total\":{{\"human\":\"{output.seconds(total)}s\",\"nanos\":{total % 1.s / 1.ns},\"secs\":{total / 1.s}}},\"stats\":{{\"bytes_printed\":{s.printed},\"bytes_searched\":{s.searched},\"elapsed\":{{\"human\":\"{t}s\",\"nanos\":{s.time % 1.s / 1.ns},\"secs\":{s.time / 1.s}}},\"matched_lines\":{s.lines},\"matches\":{s.matches},\"searches\":{s.files},\"searches_with_match\":{s.found}}}}},\"type\":\"summary\"}}\n"
   "\n{s.matches} matches\n{s.lines} matched lines\n{s.found} files contained matches\n{s.files} files searched\n{s.printed} bytes printed\n{s.searched} bytes searched\n{t} seconds spent searching\n{output.seconds(total)} seconds total\n"
+
+# What the program prints with these arguments
+fn printed(words: [Str], fs: test.MemFs) -> Str | args.Wrong:
+  with fs: Fs = fs
+  let env = test.FakeEnv.new(words)
+  let io = test.FakeStdio.new("")
+  mock proc = Proc:
+    stop(_) -> 0
+  let _ = run(io, fs, env, test.FakeClock.new(0.s), proc, pcre.Missing())?
+  io.out()
+
+test "statistics of files and folders":
+  for i in 0..40:
+    test.fs.put("d/{i}", "foo\n".repeat(1000))
+  test.fs.put("f", "foo\n")
+  for _ in 0..20:
+    assert printed(["--stats", "-j2", "foo", "f", "d"], test.fs)?.contains("\n40001 matches\n")
