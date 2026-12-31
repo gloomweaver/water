@@ -683,9 +683,9 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     CHARGE = [0.75, 348],
     // The pieces: in which round, where they belong, where they wait on the shelf, what they are, and their lines in the code
     PIECE = [
-      { round: 0, home: SAVE, rest: [0.52, 56], name: "the tube for files", says: "fs: cap Fs", line: /^  fs: cap Fs,/ },
-      { round: 0, home: CHARGE, rest: [0.81, 56], name: "the tube for the network", says: "net: cap Net", line: /^  net: cap Net,/ },
-      { round: 1, home: CHARGE, rest: [0.66, 56], name: "the narrow tube", says: "net.limit", line: /net\.limit/ },
+      { round: 0, home: SAVE, rest: [0.52, 56], name: "the tube for files", says: "with fs", line: /^  with fs$/ },
+      { round: 0, home: CHARGE, rest: [0.81, 56], name: "the tube for the network", says: "with net", line: /^  with net$/ },
+      { round: 1, home: CHARGE, rest: [0.66, 56], name: "the narrow tube", says: "net.limit", line: /^  with net = / },
       { round: 2, home: SAVE, rest: [0.66, 56], name: "the closed tube", says: "mock fs", line: /mock fs|write\(_/ },
     ].map((p) => ({ ...p, is: false, at: { x: 0, y: 0 }, near: 0, gaps: [] })),
     // How far the water has come, how full the glasses are, and how much runs over
@@ -737,12 +737,15 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
       // The compiler tells about the first gap first, whatever is in the second one
       said = k ? 2 * k + 1 + mine[0].is : mine[0].is ? 1 + mine[1].is : 0;
     [...$("#plumbsay").children].forEach((e, n) => (e.hidden = n != said));
-    // Before its round, the limit isn't there
+    // The limit stands where `with net` was
+    const [, open, limit] = PIECE,
+      tight = k == 1 && limit.is,
+      away = (p) => (p == limit && !tight) || (p == open && tight);
     for (const p of PIECE)
       for (const e of p.gaps) {
         e.classList.toggle("now", p.round == k);
         e.classList.toggle("gone", p.round == k && !p.is);
-        e.parentNode.style.display = p.round > k ? "none" : "";
+        e.parentNode.style.display = away(p) ? "none" : "";
       }
     [ONE, TWO].forEach((e, n) => {
       const p = mine[n];
