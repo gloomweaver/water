@@ -189,7 +189,8 @@ bundles and auto-threading, tasks with
 - `xs.sort_by(before)` sorts with a function, `xs.swap!(i, j)` swaps two items, and `min` and `max` work for anything with `<`.
 - A float becomes the integer toward zero. If it does not fit into 64 bits, it becomes the nearest number that does, and a NaN becomes 0.
   A smaller type of integers then has to hold that number, or the program stops.
-- Storing a variable copies its value, unless the variable is never used again.
+- Storing a variable copies its value, unless the variable is never used again. The same goes for a field of a variable, for a name that
+  a `match` arm or an `else` gives to a value nobody else has, and for the items of a list that only the `for` uses.
 - Every union has `x.has_value()`, `x.value_or(other)` and `x.expect("message")`, which stops the program if there is no value. As with `?`,
   errors and `None` are failures, wherever they stand. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(&x, x)` is an error. `f(&x, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.

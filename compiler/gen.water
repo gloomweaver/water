@@ -155,6 +155,26 @@ fn bind_value(g: inout Gen, n: Name, v: V):
   let s = g.spill!(v.t, v.r)
   let id = g.id!()
   bind(&g, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.tied(), whole: v.whole, still: v.still))
+# The same for all of `v`, or for one member of it. If `loose`, nothing but this name can use the memory of `v`, so the name can give its
+# value away.
+fn bind_part(g: inout Gen, n: Name, v: V, loose: Bool):
+  let mark = g.fs[g.top].locals.len()
+  bind_value(&g, n, v)
+  if loose and g.ts.heap(v.t) and g.ts.agg(v.t) and g.fs[g.top].locals.len() > mark:
+    g.fs[g.top].locals[mark].own = true
+    let addr = g.fs[g.top].locals[mark].addr
+    g.homes.set!(addr, v.r)
+# Notes where the names from `start` on are used, all of which is in `us`. `tail` is as in `Uses`.
+fn note_names(g: inout Gen, us: [Use], start: Int, tail: Bool):
+  var last = Map<Str, emit.Last>()
+  for u in us:
+    let k = u.key()
+    let at = last.find(k)
+    if at >= 0:
+      last.entries[at].value.paths.push!(u.path)
+    else:
+      last.set!(k, emit.Last(at: 0, paths: [u.path]))
+  g.fs[g.top].uses.push!(emit.Uses(last: last, at: 0, tail: tail, start: start, names: true))
 # Makes the newest variable usable for calls that leave out a capability.
 fn give_out(g: inout Gen, n: Name):
   if n.s != "_":
@@ -262,7 +282,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
     _ -> ()
   let v = value(&g, p, e, ANY)?
   let addr = g.at_home!(v.t, v.r)
-  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still)
+  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
   let kind = g.ts.kind(b.t)
@@ -435,10 +455,29 @@ fn own_of(g: inout Gen, v: sink V, e: Expr) -> V:
   let n = e.kind
   if v.shared != OWN and n is Name:
     return g.move_out!(v, n.s, n.mark) if may_move(&g, v, e)
-  g.own!(v)
+  if is_free(g, v, e) then g.move_part!(v) else g.own!(v)
+# Whether nothing uses a part of something afterwards: a field of a variable at its last use, or anything in a temporary
+fn is_free(g: Gen, v: V, e: Expr) -> Bool:
+  return false if v.life == 0 or v.shared == OWN or v.whole or not g.parts.has(v.r) or not g.ts.heap(v.t)
+  return true if g.parts[v.r].loose
+  return false if e.kind is Name or not walk.is_fixed(e)
+  let us = walk.of(e)
+  return false if us.len() != 1
+  let n = us[0].name
+  return false if not g.last_use(n.s, n.mark, v, us[0].path)
+  let i = g.find_local(n.s, n.mark)
+  not g.homes.has(g.fs[g.top].locals[i].addr)
 fn may_move(g: inout Gen, v: V, e: Expr) -> Bool:
   let n = e.kind
-  n is Name and (v.whole or is_mixed(g, n)) and g.last_use(n.s, n.mark, v)
+  n is Name and (v.whole or is_mixed(g, n) or is_item(g, n)) and g.last_use(n.s, n.mark, v, "")
+# Whether `own_of` copies nothing
+fn gives_away(g: inout Gen, v: V, e: Expr) -> Bool:
+  return true if may_move(&g, v, e)
+  is_free(g, v, e)
+# An item of a list that only the `for` has. The name owns the item, but not all that the cleanup of the list frees.
+fn is_item(g: Gen, n: Name) -> Bool:
+  let i = g.find_local(n.s, n.mark)
+  i >= 0 and not g.fs[g.top].locals[i].whole and g.homes.has(g.fs[g.top].locals[i].addr)
 fn is_mixed(g: Gen, n: Name) -> Bool:
   let i = g.find_local(n.s, n.mark)
   i >= 0 and g.fs[g.top].locals[i].mixed
@@ -446,6 +485,10 @@ fn is_mixed(g: Gen, n: Name) -> Bool:
 fn leaving(g: inout Gen, v: sink V, e: Expr) -> V:
   let n = e.kind
   if v.t == STR and n is Name and is_mixed(g, n) then own_of(&g, v, e) else v
+# The same for a part of something that ends with the block or function. `first` is its first cleanup.
+fn leaving_part(g: inout Gen, v: sink V, e: Expr, first: Int) -> V:
+  return v if g.cleanup_at(v.life) < first or v.life == 0
+  if v.whole or not gives_away(&g, v, e) then v else own_of(&g, v, e)
 
 # Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has to store it right
 # away.
@@ -460,7 +503,7 @@ fn keep(g: inout Gen, value: sink V, root: Root, e: Expr) -> V | Error:
 
 fn write(g: inout Gen, p: Prog, l: Loc, value: sink V, e: Expr) -> () | Error:
   let c = g.conv!(p, value, l.t, e.pos)?
-  if l.t == STR and l.row == "" and c.shared != OWN and c.reg == 0 and not may_move(&g, c, e):
+  if l.t == STR and l.row == "" and c.shared != OWN and c.reg == 0 and not gives_away(&g, c, e):
     g.o!("call $rt_str_set(l {l.addr}, l {c.r})")
     return ()
   let v = keep(&g, c, l.root, e)?
@@ -557,6 +600,7 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   let from = g.fs[g.top].cleanups.len()
   let first = g.origins.len()
   g.fs[g.top].blocks.push!(n)
+  g.fs[g.top].firsts.push!(from)
   g.hold_texts!()
   debug.open(&g)
   let opens = g.opens.len()
@@ -565,6 +609,7 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     return fail("E113", x.pos, "nothing here says what `{x.name}` holds; give it a type") if g.ts.open(x.t)
   emit.cut(&g.opens, opens)
   g.fs[g.top].blocks.pop!()
+  g.fs[g.top].firsts.pop!()
   if g.ts.scoped(v.t):
     for i in n..g.fs[g.top].locals.len():
       if g.fs[g.top].locals[i].gives:
@@ -597,22 +642,30 @@ fn lasts(g: Gen, v: V, pos: Pos) -> () | Error:
   ()
 
 fn stmts(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
-  var last = Map<Str, emit.Last>()
+  let n = g.fs[g.top].blocks.len()
+  let start = (if n == 0 then [0] else g.fs[g.top].blocks)[max(n - 1, 0)]
+  var all = emit.Uses(last: Map(), at: 0, tail: false, start: start)
   for i in 0..b.len():
     var x = walk.Walk()
     x.stmt!(b[i])
     # The condition of a loop runs again, so nothing in it is the last use.
     let place = if b[i].kind is ast.While then -1 else i
     for u in x.out:
-      let k = u.key()
-      let at = last.find(k)
-      if at >= 0 and last.entries[at].value.at == place:
-        last.entries[at].value.count += 1
+      let k = all.key(u.key(), i)
+      let at = all.last.find(k)
+      if at >= 0 and all.last.entries[at].value.at == place:
+        all.last.entries[at].value.paths.push!(u.path)
       else:
-        last.set!(k, emit.Last(at: place, count: 1))
-  let n = g.fs[g.top].blocks.len()
-  let start = (if n == 0 then [0] else g.fs[g.top].blocks)[max(n - 1, 0)]
-  g.fs[g.top].uses.push!(emit.Uses(last: last, at: 0, tail: false, start: start))
+        all.last.set!(k, emit.Last(at: place, paths: [u.path]))
+    match b[i].kind:
+      l: ast.Let:
+        let k = prog.marked(l.name.s, l.name.mark)
+        if all.last.has(all.key(k, i)):
+          var at = all.again.get(k) ?? []
+          at.push!(i)
+          all.again.set!(k, at)
+      _ -> ()
+  g.fs[g.top].uses.push!(all)
   let v = stmts_in(&g, p, b, w)?
   g.fs[g.top].uses.pop!()
   v
@@ -675,6 +728,8 @@ fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V 
     let e = b[i].kind
     if e is Expr:
       v = leaving(&g, v, e)
+      let n = g.fs[g.top].blocks.len()
+      v = leaving_part(&g, v, e, if n == 1 then 0 else g.fs[g.top].firsts[n - 1])
     v = g.as_want!(p, v, want, b[i].pos)?
   # Declarations have ended their statement already, and their cleanups last as long as the block.
   if dead or not declares(b[i]):
@@ -763,7 +818,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       match r.value:
         e: Expr:
           let v = expr_ty(&g, p, e, t)?
-          give_back(&g, p, leaving(&g, v, e), e.pos)?
+          give_back(&g, p, leaving_part(&g, leaving(&g, v, e), e, 0), e.pos)?
         None:
           give_back(&g, p, unit(), s.pos)?
       never()
@@ -1057,9 +1112,10 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
     l.whole = v.whole
     l.lent = emit.NOTHING
   return unsettled(g, l.t, x.items.pos) if g.ts.open(l.t)
+  let loose = l.share == OWN and l.life > 0 and l.whole and g.ts.kind(l.t) == LIST
   if g.ts.is_map(l.t):
     l = l.part(entries_of(g, l.t), l.addr)
-  g.fs[g.top].pins.push!(l.life)
+  g.fs[g.top].pins.push!(if loose then 0 else l.life)
   let head = g.slot!(24)
   let info = g.ts.all[l.t]
   return fail("E100", x.items.pos, "loop over `s.lines()`, or over `0..s.len()` for bytes") if l.t == STR
@@ -1081,11 +1137,15 @@ fn for_loop(g: inout Gen, p: Prog, x: ast.For) -> () | Error:
     let addr = g.element_of!(et, head, i)
     item = l.part(et, addr)
   let v = g.read!(item)
-  bind_value(&g, x.name, v)
+  if loose:
+    note_names(&g, walk.of_block(x.body), g.fs[g.top].locals.len(), true)
+  bind_part(&g, x.name, v, loose)
   let moved = g.fs[g.top].moved
   begin_loop(&g, end, next, moved, mark)
   block(&g, p, x.body, DROP)?
   end_loop(&g)?
+  if loose:
+    g.fs[g.top].uses.pop!()
   g.fs[g.top].pins.pop!()
   g.jmp!(next)
   g.place!(next)
@@ -2100,6 +2160,7 @@ struct Aside:
   locals: [Local]
   outer: Int
   blocks: [Int]
+  firsts: [Int]
   uses: [emit.Uses]
   captures: [emit.Capture]
 # Code of another module, which sees no variables, comes next.
@@ -2109,15 +2170,17 @@ fn aside(g: inout Gen, m: Int) -> Aside:
   let outer = replace(&g.fs[top].outer, emit.NO_OUTER)
   let locals = replace(&g.fs[top].locals, [])
   let blocks = replace(&g.fs[top].blocks, [])
+  let firsts = replace(&g.fs[top].firsts, [])
   let uses = replace(&g.fs[top].uses, [])
   let captures = replace(&g.fs[top].captures, [])
-  Aside(env: env, locals: locals, outer: outer, blocks: blocks, uses: uses, captures: captures)
+  Aside(env: env, locals: locals, outer: outer, blocks: blocks, firsts: firsts, uses: uses, captures: captures)
 fn back(g: inout Gen, a: sink Aside):
   let top = g.top
   g.fs[top].env = a.env
   g.fs[top].locals = a.locals
   g.fs[top].outer = a.outer
   g.fs[top].blocks = a.blocks
+  g.fs[top].firsts = a.firsts
   g.fs[top].uses = a.uses
   g.fs[top].captures = a.captures
 fn constant_in(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr, want: Int) -> V | Error:
@@ -2689,11 +2752,14 @@ fn resized(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
   V(t: t, r: v.r)
 
 fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
-  let v = expr(&g, p, a, ANY)?
+  var v = expr(&g, p, a, ANY)?
   return v if v.t == NEVER
   let ts = sides(g, v.t, "?", pos)?
   let fails = g.ts.side(v.t, false)
   let kept = g.union!(p, ts)
+  if v.shared != OWN and g.ts.heap(kept):
+    if may_move(&g, v, a):
+      v = own_of(&g, v, a)
   let ret = g.fs[g.top].ret
   let rest = g.union!(p, fails)
   if g.fs[g.top].closed == "a test":
@@ -2874,20 +2940,53 @@ fn payload(g: inout Gen, v: V, t: Int) -> V:
   g.inherit!(t, r, v.t, v.r)
   g.lent(t, r, v.reg, v.shared, v.tied(), v.whole)
 
+# Whether an arm may pass on what its pattern takes out of the value, so that it pays to move the value. If an arm gives the value itself,
+# the others have to leave: a borrow of one arm would become a copy next to a value of its own.
+fn gives_parts(arms: [ast.Arm]) -> Bool:
+  for a in arms:
+    match a.pat.kind:
+      b: ast.Bind if b.name.s != "_":
+        if is_name(a.body, b.name):
+          return true if arms.filter(x => not leaves(x)).len() == 1
+          continue
+        for u in walk.of(a.body):
+          return true if not u.part and not u.change and u.name.s == b.name.s and u.name.mark == b.name.mark
+      _ -> ()
+  false
+# The last statement of an arm, if it is an expression
+fn is_name(e: Expr, n: Name) -> Bool:
+  match e.kind:
+    x: Name -> x.s == n.s and x.mark == n.mark
+    d: ast.Do:
+      let last = d.body[d.body.len() - 1].kind
+      last is Expr and is_name(last, n)
+    _ -> false
+fn leaves(a: ast.Arm) -> Bool:
+  match a.body.kind:
+    d: ast.Do:
+      match d.body[d.body.len() - 1].kind:
+        ast.Return | ast.Jump -> true
+        _ -> a.role == ast.LEAVES
+    _ -> a.role == ast.LEAVES
+
 fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Error:
   let mix = takes_mix(&g, w)
   let tail = ends(&g, false)
   var v = expr(&g, p, m.of[0], ANY)?
   ends(&g, tail)
   return v if v.t == NEVER
+  if v.shared != OWN and g.ts.heap(v.t) and gives_parts(m.arms):
+    if may_move(&g, v, m.of[0]):
+      v = own_of(&g, v, m.of[0])
   if v.shared == VAR:
     v = settle(&g, v, m.of[0], walk.of_arms(m.arms))
   # A temporary is freed at the end of each arm, unless the arm's value is the whole of it.
   let last = g.fs[g.top].cleanups.len() - 1
   let owned = v.shared == OWN and v.life > 0 and last >= 0 and g.cleanup_at(v.life) == last
+  let loose = owned and v.whole
   if v.life > 0:
     v.shared = FIXED
-  g.fs[g.top].pins.push!(v.life)
+  g.fs[g.top].pins.push!(if loose then 0 else v.life)
   let ms = g.ts.members(v.t)
   let tag = if g.ts.kind(v.t) == UNION then g.l!("loadl " + v.r) else ""
   let pats = patterns(&g, p, m.arms, v.t, ms, pos)?
@@ -2908,10 +3007,16 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       of = g.copy!(v)
       of.reg = 0
       of = g.temp!(of)
-    test_pattern(&g, p, a.pat, pats[i], of, tag, ms, nexts[i])?
+    let start = g.fs[g.top].locals.len()
+    test_pattern(&g, p, a.pat, pats[i], of, tag, ms, nexts[i], loose and of.life == v.life)?
+    # If the guard says no, the next arm needs the value.
+    g.fs[g.top].pins.push!(v.life)
     ends(&g, false)
     test_guard(&g, p, a.guard, nexts[i])?
     ends(&g, tail)
+    g.fs[g.top].pins.pop!()
+    if loose:
+      note_names(&g, walk.of(a.body), start, a.block or is_branch(a.body))
     var r = unit()
     let _ = debug.part(&g, p, a.body.pos)
     if not a.block and a.role == 0 and g.probe.step > 0 and g.fs[g.top].sym == g.probe.sym:
@@ -2936,6 +3041,8 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
       let y = expr(&g, p, a.body, w)?
       drops(g, y, w, a.body.pos)?
       r = g.as_want!(p, y, w, a.body.pos)?
+    if loose:
+      g.fs[g.top].uses.pop!()
     emit.cut(&g.fs[g.top].locals, mark)
     stays(g, r, first, a.body.pos)?
     if owned:
@@ -3176,8 +3283,8 @@ fn as_member(g: inout Gen, v: V, tag: Str, t: Int) -> V:
     return x
   payload(&g, v, t)
 
-# Jumps to `next` unless the pattern fits, and binds its names.
-fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, ms: [Int], next: Str) -> () | Error:
+# Jumps to `next` unless the pattern fits, and binds its names. `loose` is as in `bind_part`.
+fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, ms: [Int], next: Str, loose: Bool) -> () | Error:
   let t = x.t
   if t >= 0 and tag != "":
     let named = g.ts.members(t)
@@ -3210,13 +3317,13 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
           if g.ts.kind(part) == UNION:
             kind = g.l!("loadl " + r)
           let options = g.ts.members(part)
-          test_pattern(&g, p, a.fields[i].pat[0], x.fields[i].inner[0], y, kind, options, next)?
+          test_pattern(&g, p, a.fields[i].pat[0], x.fields[i].inner[0], y, kind, options, next, false)?
     b: ast.Bind:
       if t >= 0:
         let x = as_member(&g, v, tag, t)
-        bind_value(&g, b.name, x)
+        bind_part(&g, b.name, x, loose and x.whole)
       else:
-        bind_value(&g, b.name, v)
+        bind_part(&g, b.name, v, loose and v.whole)
     _ -> ()
   if not x.values.is_empty():
     let yes = g.label!()
@@ -4057,7 +4164,7 @@ fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
       emit.add_moved(&g.fs[g.top].moved, [emit.Moved(id: l.id, pos: e.pos)])
       return g.own!(v) if not l.own or borrowed
       g.move_out!(v, n.s, n.mark)
-    _ -> g.own!(v)
+    _ -> own_of(&g, v, e)
 
 # One argument. For `inout`, the value's `r` is the address of the variable. `want` is a type or ANY.
 fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:

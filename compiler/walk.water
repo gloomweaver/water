@@ -5,10 +5,13 @@ import prog
 type Expr = ast.Expr
 type Name = ast.Name
 
-# One mention of a variable. `change` is set where the code changes it.
+# One mention of a variable. `change` is set where the code changes it, and `part` where the code around it keeps nothing of it, or only a
+# part. `path` has the fields behind the name, each with a dot in front.
 struct Use:
   name: Name
   change: Bool
+  part: Bool = false
+  path: Str = ""
 
   fn key(self) -> Str:
     prog.marked(self.name.s, self.name.mark)
@@ -21,6 +24,15 @@ struct Walk:
     for b in self.bound:
       return if b.mark == n.mark and b.s == n.s
     self.out.push!(Use(name: n, change: change))
+  # An expression of which the code around it keeps nothing, or only a part
+  fn read(self: inout Self, e: Expr):
+    let n = self.out.len()
+    self.expr!(e)
+    if root(e) is Name and is_fixed(e) and self.out.len() > n:
+      self.out[n].part = true
+  fn reads(self: inout Self, es: [Expr]):
+    for e in es:
+      self.read!(e)
   fn change(self: inout Self, n: Name?):
     if n is Name:
       self.name!(n, true)
@@ -35,18 +47,22 @@ struct Walk:
     match e.kind:
       n: Name -> self.name!(n, false)
       l: ast.ListOf -> self.exprs!(l.items)
-      j: ast.Joined -> self.exprs!(j.parts)
+      j: ast.Joined -> self.reads!(j.parts)
       v: ast.Env -> self.exprs!(v.args.map(a => a.value))
-      b: ast.Bin -> self.exprs!(b.sides)
-      i: ast.Index -> self.exprs!(i.sides)
+      b: ast.Bin -> if b.op == "??" then self.exprs!(b.sides) else self.reads!(b.sides)
+      i: ast.Index -> self.reads!(i.sides)
       u: ast.Un:
         if u.op == "&":
           self.change!(root(u.of[0]))
         self.expr!(u.of[0])
-      m: ast.Member -> self.expr!(m.of[0])
+      m: ast.Member:
+        let n = self.out.len()
+        self.read!(m.of[0])
+        if is_fixed(e) and self.out.len() > n:
+          self.out[n].path += "." + m.name
       i: ast.Inst -> self.expr!(i.of[0])
       t: ast.Try -> self.expr!(t.of[0])
-      t: ast.TypeTest -> self.expr!(t.of[0])
+      t: ast.TypeTest -> self.read!(t.of[0])
       c: ast.Comptime -> self.expr!(c.of[0])
       c: ast.Catch:
         self.block!(c.body)
@@ -54,7 +70,10 @@ struct Walk:
       c: ast.Call:
         if c.changes:
           self.change!(changed(e))
-        self.expr!(c.of[0])
+        # A function of a value can use all of it.
+        match c.of[0].kind:
+          m: ast.Member -> self.read!(m.of[0])
+          _ -> self.expr!(c.of[0])
         self.args!(c.args)
       i: ast.If:
         self.expr!(i.cond[0])

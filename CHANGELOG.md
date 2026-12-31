@@ -76,6 +76,8 @@ fixes things.
   and is the only command that downloads anything. See [docs/c.md](docs/c.md#libraries-of-a-project).
 * `ffi.view(text)` as an argument of a C function gives C the text itself and not a copy. See [docs/c.md](docs/c.md#text).
 * The names of programs in `bins:` can have a `-`.
+* Fewer values are copied. A field that nobody uses again is moved, and so is what a `match`, an `else` or a `for` takes out of a value that nobody else has. `from_json` of
+  a struct with texts no longer copies each of them.
 * Programs are smaller, because the linker leaves out the parts of the runtime that they do not use: hello world has 91 KiB, and 73 KiB with `--release`, in place of 157 and
   155 on ARM Linux. With `--debug`, everything stays in.
 * `water run --profile` runs a program at almost full speed and says which functions and lines take the most time, with a file for `go tool pprof` and

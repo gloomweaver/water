@@ -105,6 +105,12 @@ struct Mixed:
   on: Bool = false
   lives: [Int] = []
 
+# Where a part of something stands, and its type there. `loose` is as in `Loc`.
+struct Part:
+  addr: Str
+  t: Int
+  loose: Bool = false
+
 # A place in memory. A whole element of an SoA has no single address, but a list and an index: `row` and `at`.
 struct Loc:
   t: Int
@@ -119,9 +125,10 @@ struct Loc:
   whole: Bool = false
   lent: Int = NOTHING
   still: Int = -1  # as in `V`
+  loose: Bool = false  # whether it is in a temporary, which nothing else can reach
 
   fn part(self, t: Int, addr: Str) -> Loc:
-    Loc(t: t, addr: addr, reg: self.reg, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent)
+    Loc(t: t, addr: addr, reg: self.reg, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent, loose: self.loose)
   fn in_row(self, t: Int, row: Str, at: Str) -> Loc:
     var l = self.part(t, "")
     l.row = row
@@ -163,16 +170,32 @@ struct Loop:
   after: [Moved]
   locals: Int
 
-# For one open block: the last statement that mentions each name, and how often it does. `at` is the statement being compiled.
+# For one open block: the last statement that mentions each name, and where in it. `at` is the statement being compiled.
 # `tail` is set when nothing in that statement runs after the blocks in it, and none of them runs twice.
 struct Last:
   at: Int
-  count: Int
+  paths: [Str]  # of each mention, as in `walk.Use`
+
+  # Whether nothing else in the statement mentions what is at `path`, or something in it or around it
+  fn only(self, path: Str) -> Bool:
+    self.paths.filter(p => (p + ".").starts_with(path + ".") or (path + ".").starts_with(p + ".")).len() == 1
 struct Uses:
   last: Map<Str, Last>
   at: Int
   tail: Bool
   start: Int
+  names: Bool = false  # not a block, but the code that can use the names of a pattern or a loop
+  # The statements that declare a name which is in use already. What they and those before them mention is another variable than what
+  # those after them do.
+  again: Map<Str, [Int]> = Map()
+
+  # The key of a name in `last`, for a mention in the statement `at`
+  fn key(self, name: Str, at: Int) -> Str:
+    var from = -1
+    for i in self.again.get(name) ?? []:
+      if i < at:
+        from = i
+    if from < 0 then name else "{name} {from}"
 
 # A function being compiled.
 struct Fx:
@@ -207,6 +230,7 @@ struct Fx:
   mixed: Mixed = Mixed()
   # Where the variables of each open block start in `locals`.
   blocks: [Int] = []
+  firsts: [Int] = []  # and where their cleanups do
   # How the open blocks use variables.
   uses: [Uses] = []
   debug: Bool = false  # whether a debugger gets to see it
@@ -468,6 +492,11 @@ struct Gen:
   # their registers
   sums: Map<Str, Str> = Map()
   small: Map<Str, Bool> = Map()
+  # The parts of something that were read, by their registers, which `conv` can change
+  parts: Map<Str, Part> = Map()
+  # Where the value of a variable stands in the memory that its cleanup frees, by the address of the variable. This is for a name that a
+  # pattern or a loop took from a value of nobody else.
+  homes: Map<Str, Str> = Map()
   # Lines of C that go with the program, and the names of what they define.
   cdefs: Str = ""
   cnames: Map<Str, Str> = Map()
@@ -602,6 +631,7 @@ struct Gen:
     cut(&self.fs[f].cleanups, s.cleanups)
     cut(&self.fs[f].loops, s.loops)
     cut(&self.fs[f].blocks, s.blocks)
+    cut(&self.fs[f].firsts, s.blocks)
     cut(&self.fs[f].uses, s.uses)
     cut(&self.fs[f].pins, s.pins)
     cut(&self.fs[f].multi, s.multi)
@@ -717,7 +747,7 @@ struct Gen:
     self.copy_part!(v.t, s, v.r)
     self.inherit!(v.t, s, v.t, v.r)
     V(t: v.t, r: s, reg: v.reg)
-  fn last_use(self, name: Str, mark: Int, v: V) -> Bool:
+  fn last_use(self, name: Str, mark: Int, v: V, path: Str) -> Bool:
     let i = self.find_local(name, mark)
     return false if i < 0
     let k = self.top
@@ -727,13 +757,17 @@ struct Gen:
       return false
     let key = prog.marked(name, mark)
     let n = self.fs[k].uses.len()
+    var first = true
     for depth in 0..n:
       let u = n - 1 - depth
-      return false if not self.fs[k].uses[u].last.has(key)
-      let last = self.fs[k].uses[u].last[key]
-      if last.at != self.fs[k].uses[u].at or depth == 0 and last.count != 1 or depth > 0 and not self.fs[k].uses[u].tail:
+      continue if self.fs[k].uses[u].names and self.fs[k].uses[u].start > i
+      let now = self.fs[k].uses[u].key(key, self.fs[k].uses[u].at)
+      return false if not self.fs[k].uses[u].last.has(now)
+      let last = self.fs[k].uses[u].last[now]
+      if last.at != self.fs[k].uses[u].at or first and not last.only(path) or not first and not self.fs[k].uses[u].tail:
         return false
       return true if self.fs[k].uses[u].start <= i
+      first = false
     # A parameter
     true
   # Whether other code still counts on what the variable `id` owns.
@@ -749,17 +783,28 @@ struct Gen:
       return i if self.fs[self.top].locals[i].mark == mark and self.fs[self.top].locals[i].name == name
       i -= 1
     -1
+  # Takes the value out of its home. That is a part of something whose cleanup still runs, and must find nothing to free there.
+  fn move_part(self: inout Self, v: sink V) -> V:
+    let s = self.slot_for!(v.t)
+    self.store!(v.t, v.r, s)
+    let home = self.parts[v.r]
+    let n = self.ts.size(home.t)
+    self.o!("call $memset(l {home.addr}, w 0, l {n})")
+    var x = v
+    x.r = s
+    self.temp!(x)
   # Takes the value out of a variable. Its cleanup still runs, and must find nothing to free.
   fn move_out(self: inout Self, v: sink V, name: Str, mark: Int) -> V:
     let i = self.find_local(name, mark)
     let s = self.slot_for!(v.t)
     self.store!(v.t, v.r, s)
-    let addr = self.fs[self.top].locals[i].addr
-    let n = self.ts.size(self.fs[self.top].locals[i].t)
+    let l = self.fs[self.top].locals[i]
+    let addr = self.homes.get(l.addr) ?? l.addr
+    let n = self.ts.size(l.t)
     # A constant stays: it owns nothing, and the next call of this function needs it.
     if not addr.starts_with("$"):
       self.o!("call $memset(l " + addr + ", w 0, l " + str(n) + ")")
-    if self.fs[self.top].locals[i].mixed:
+    if l.mixed:
       self.o!("call $rt_str_leave(l {s})")
     var x = v
     x.r = s
@@ -938,6 +983,9 @@ struct Gen:
         self.store!(x.t, x.r, self.add!(s, 8))
       if x.shared == OWN and x.life > 0:
         self.rehold!(x.life, t, s)
+      let part = self.parts.get(x.r)
+      if part is Part:
+        self.parts.set!(s, part)
       # A member without capabilities brings none.
       self.inherit!(t, s, x.t, x.r)
       x.t = t
@@ -1062,6 +1110,8 @@ struct Gen:
       r = self.load!(l.t, l.addr)
     var v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
     v.still = l.still
+    if l.row == "" and v.life > 0 and not v.whole and self.ts.agg(v.t):
+      self.parts.set!(r, Part(addr: r, t: l.t, loose: l.loose))
     # Any call may run a handler that changes this variable, so a borrow could end at any time.
     return self.own!(v) if l.lent == CHANGES
     v
