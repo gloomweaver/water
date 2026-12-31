@@ -272,6 +272,7 @@ void rt_scope_open(void *s) { (void)s; may_wait("a scope waits for its tasks"); 
 void rt_scope_group(void *s) { (void)s; }
 void rt_scope_cancel(void *s) { (void)s; fflush(stdout); fputs("`scope.cancel()` does not work in the browser yet\n", stderr); exit(101); }
 void rt_cancels(void) {}
+void rt_box_start(void) { fflush(stdout); fputs("`Ffi.Sandbox` does not work in the browser yet\n", stderr); exit(101); }
 void rt_eval_start(void) { fflush(stdout); fputs("`eval` does not work in the browser yet\n", stderr); exit(101); }
 // A page has no signals.
 void rt_stoppable(void) {}

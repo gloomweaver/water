@@ -1,0 +1,62 @@
+# C code in a process of its own: what goes in and out, and what it cannot do there
+#import "stdlib.h" as lib
+#import "string.h" as text
+#import "unistd.h" as sys
+#import "fcntl.h" as files
+#import "util/calls.h" as c
+
+struct Job:
+  name: Str
+  counts: [Int]
+struct Done:
+  name: Str
+  total: Int
+  seen: Map<Str, Int>
+error Bad:
+  why: Str
+
+const LIMIT = 3
+
+fn sum(j: Job, ffi: cap Ffi.Unsafe) -> Done | Bad:
+  return Bad(why: "nothing to add") if j.counts.is_empty()
+  var total = 0
+  for n in j.counts:
+    total += Int(lib.abs(I32(n)))
+  var seen = Map<Str, Int>()
+  seen.set!(j.name, Int(text.strlen(j.name)))
+  seen.set!("limit", LIMIT)
+  Done(name: j.name.upper(), total: total, seen: seen)
+fn secret(name: Str, ffi: cap Ffi.Unsafe) -> Str?:
+  ffi.text(lib.getenv(name))
+fn outside(n: Int, ffi: cap Ffi.Unsafe) -> [Bool]:
+  [files.open("/etc/hosts", 0) < 0, sys.fork() < 0, sys.unlink("/tmp/water-not-there") < 0, sys.close(77) < 0 and n == 0, c.spy() == 0]
+fn bang(s: Str, ffi: cap Ffi.Unsafe) -> Str:
+  s + "!"
+fn count(n: Int, ffi: cap Ffi.Unsafe) -> Int:
+  Int(lib.rand()) * 0 + n
+
+fn main(io: cap Stdio, env: cap Env, ffi: cap Ffi.Sandbox):
+  io.print("{ffi.run(Job(name: "ab", counts: [1, -2, 3]), sum)}")
+  io.print("{ffi.run(Job(name: "ab", counts: []), sum)}")
+  io.print("{ffi.run(1, count, memory: 0)} {ffi.run(1, count, time: 0)}")
+  # The program has a PATH, and the other process does not.
+  io.print("{env.get("PATH") is Str} {ffi.run("PATH", secret)}")
+  io.print("{ffi.run(0, outside)}")
+  let big = "0123456789".repeat(1_000_000)
+  io.print("{ffi.run(big, bang) == big + "!"}")
+  # A function without a name works too, if it uses nothing from here.
+  let twice = ffi.run(21, fn(n: Int, ffi: cap Ffi.Unsafe) -> Int:
+    2 * Int(lib.abs(I32(n)))
+  )
+  io.print("{twice}")
+  # Many at once
+  let out = Chan.new<Int>(40)
+  with scope = Scope.default()
+  for i in 0..40:
+    scope.spawn(fn():
+      let _ = out.send(ffi.run(i, count) ?? -1)
+    )
+  var total = 0
+  for i in 0..40:
+    total += out.recv() ?? 0
+  io.print("{total}")

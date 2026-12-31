@@ -58,6 +58,48 @@ cap FfiUnsafe:
   fn text(p: CPtr) -> Str?
   fn bytes(p: CPtr, n: Int) -> [U8]
 
+# The key to C code that runs in a process of its own, without files, network and the data of the program.
+#
+#   ffi.run(value, function, memory: 64.mb, time: 1.s)
+#
+# copies the value into that process, calls the function there, which takes the value and `Ffi.Unsafe`, and copies the result back. The function
+# captures nothing. Each run starts fresh. `allow` is only for the compiler.
+cap FfiSandbox:
+  fn allow()
+
+fn native_FfiSandbox_allow():
+  ()
+
+# Why `ffi.run` of `Ffi.Sandbox` has no result
+error SandboxError:
+  # Water code found no memory within the limit, or on macOS the process used more. C code that gets no memory decides itself what to do.
+  OutOfMemory
+  TimedOut
+  Crashed:
+    msg: Str
+  # The system has none, so nothing ran.
+  NoSandbox
+
+fn sandbox_run<F, V, R>(value: V, job: F, memory: Int, time: Int) -> R | SandboxError:
+  var out = ""
+  let state = __box_run<Int, F, V, R>(job, __send<Str>(value), memory, time, &out)
+  return SandboxError.OutOfMemory if state == 1
+  return SandboxError.TimedOut if state == 2
+  return SandboxError.Crashed(msg: out) if state == 3
+  return SandboxError.NoSandbox if state == 4
+  let result = __take<R>(out, max(memory, 65_536))
+  return SandboxError.Crashed(msg: "the result cannot be read") if not __take_ok<Bool>()
+  result
+# What the locked process does
+fn sandbox_main<F, V, R>():
+  let result = catch:
+    let value = __take<V>(__box_value<Str>(), 9_223_372_036_854_775_807)
+    __send<Str>(__box_call<R, F>(value))
+  else(crash):
+    __box_crashed<()>("{crash.at}: {crash.msg}")
+    ""
+  __box_give<()>(result)
+
 # What `fields_of<T>()` says about each field.
 struct TypeInfo:
   name: Str

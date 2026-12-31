@@ -42,6 +42,8 @@ not mean that somebody tried to break it.
   takes. The operating system holds the program to those (Landlock and seccomp on Linux, the sandbox on macOS), but only to single files, whole folders and
   ports. [docs/permissions.md](docs/permissions.md) says what else it does not see. Water checks the types of a call against the C header,
   but not lengths, lifetimes, or whether the library may be called from several threads.
+- **`cap Ffi.Sandbox` runs C code in a process of its own,** without files, network, other processes and the data of the program. What comes back is checked to be
+  a value of its type, but the C code decides which one. A mistake in the kernel could let it out, and it can measure time.
 - **`cap Fs` is all files.** `fs.limit(read: "data/**")` and `cap Fs.limit(...)` in a type limit it, and links cannot lead out. The
   limits are checks inside the program, so they hold for Water code and not for C code.
 - **UDP senders can be forged.** The address in a `Packet` proves nothing, so an answer may go to someone who never asked.

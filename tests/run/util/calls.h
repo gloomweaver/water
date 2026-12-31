@@ -59,4 +59,5 @@ int try_thread(void);
 void *view(int n);
 int sum_bytes(const unsigned char *p, int n);
 int same_place(const void *a, const void *b);
+int spy(void);
 #endif

@@ -124,6 +124,8 @@ fixes things.
   tasks meanwhile. See [docs/c.md](docs/c.md#c-functions-that-wait).
 * `Ffi.Unsafe.limit(lib: "sqlite")` allows only the functions of one of the `c_libs`, in `caps`, in signatures and as `ffi.limit(...)`. `headers:` says which
   files belong to an installed library. See [docs/c.md](docs/c.md#only-one-library).
+* `Ffi.Sandbox` runs C code in a process of its own, without files, network and the data of the program: `ffi.run(file, decode, memory: 64.mb, time: 1.s)`. If the C code
+  crashes, that is an error and not the end of the program. See [docs/c.md](docs/c.md#c-code-in-a-sandbox).
 * `ffi.view(text)` as an argument of a C function gives C the text itself and not a copy. See [docs/c.md](docs/c.md#text).
 * The names of programs in `bins:` can have a `-`.
 * Fewer values are copied. A field that nobody uses again is moved, and so is what a `match`, an `else` or a `for` takes out of a value that nobody else has. `from_json` of

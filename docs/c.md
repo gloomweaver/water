@@ -380,6 +380,44 @@ With `fs: cap Fs.limit(read: "/etc/hostname")` in `main`, it can. `main` does no
 
 [permissions.md](permissions.md#the-lockdown-of-the-finished-program) has the whole list.
 
+## C code in a sandbox
+
+`Ffi.Sandbox` runs C code in a process of its own. A mistake in it cannot touch the memory of the program, and a crash there is only an error here:
+
+```water
+#import "stdlib.h" as c
+
+fn main(io: cap Stdio, ffi: cap Ffi.Sandbox):
+  io.print("{ffi.run("42 apples", number)}")
+  io.print("{ffi.run("42 apples", broken)}")
+
+# These two run in the other process, so they have `Ffi.Unsafe`.
+fn number(text: Str, ffi: cap Ffi.Unsafe) -> Int:
+  Int(c.atoi(text))
+fn broken(text: Str, ffi: cap Ffi.Unsafe) -> Int:
+  c.abort()
+  0
+```
+
+```
+42
+SandboxError.Crashed(msg: "stopped by signal 6 (Aborted)")
+```
+
+* **`ffi.run(value, function, memory: 64.mb, time: 1.s)`** copies the value into the process, calls the function there and copies the result back. Without them, the limits are the ones
+  that stand here.
+* **The function** takes the value and `Ffi.Unsafe`. It cannot use variables from around it, so all that it knows is in the value. For several values, use a struct.
+* **What it can reach:** no files, no network, no other processes, and nothing of the program: no values, arguments or environment. What C prints goes nowhere, and it cannot start threads.
+* **The result** is that of the function, or a `SandboxError`: `OutOfMemory`, `TimedOut`, `Crashed` with a message, or `NoSandbox` if the system has none. Then nothing ran.
+* **`OutOfMemory`** comes from Water code. On Linux, C code gets no more memory from `malloc` and decides itself what to do. On macOS, the process ends when it uses more than
+  allowed, which can take a few milliseconds to notice.
+* **Each run starts fresh,** so C keeps nothing from one call to the next. A run costs about 0.2 ms on Linux and 0.3 ms on macOS, and more for large values. Give it a whole job, such as decoding a picture, and not each call of C.
+* As many runs as the computer has cores go at the same time, and the others wait. The other tasks go on meanwhile.
+* Pointers, channels, locks, functions and capabilities cannot be copied to another process.
+* `Ffi.Sandbox.limit(lib: "shape")` allows only one library, and then the function takes `Ffi.Unsafe.limit(lib: "shape")`.
+* `main` needs no `Ffi.Unsafe` for this, and in `project.water`, `caps` has `Ffi.Sandbox`. `--no-lockdown` does not turn this sandbox off.
+* On macOS, a program that already runs inside of another sandbox gets `NoSandbox`.
+
 ## Tests
 
 No stand-in can take the place of `Ffi.Unsafe`. So a test that calls C is a [live test](tests.md#live-tests), and runs with `water test --live -L. -lshape main.water`:

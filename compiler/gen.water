@@ -1362,7 +1362,7 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
   let i = g.ts.all[t]
   let id = if i.kind == CAP then i.id else "::" + limit_name(g, t)
   let known = limits.slots(id)
-  return c_limit(&g, p, m.of[0], t, given, pos) if id == limits.FFI_ID and not short
+  return c_limit(&g, p, m.of[0], t, given, pos) if limits.is_c(id) and not short
   return NO_METHOD if known.is_empty() or short and id != "::Stdio"
   let args = if short then [ast.Arg(label: m.name, value: Expr(pos: pos, kind: true))] else given
   let fields = p.structs[g.ts.all[g.ts.struct_of!(p, 0, id[2..] + "Limit", [])].decl].fields
@@ -3785,7 +3785,7 @@ fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
 fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
   let pos = x.name.pos
   let t = g.ty!(p, ast.Ty(kind: ast.CapOf(path: x.of)), pos)?
-  return fail("E105", pos, "`Ffi.Unsafe` has no handler: a made-up token would open the door to C") if g.is_id(t, prog.FFI_ID)
+  return fail("E105", pos, "`{g.ts.show(t)}` has no handler: a made-up token would open the door to C") if limits.is_c(g.ts.all[t].id)
   return fail("E105", pos, "`Sync` has no handler, because one made up inside a lock could take a second one. Take `sync: cap Sync`, and put a capability of your own in front to watch or replace it") if g.is_id(t, "::Sync")
   if g.ts.kind(t) == CAPS:
     return fail("E105", pos, "`" + g.ts.show(t) + "` is a bundle; bind a handler for each of " + g.list_of(g.ts.all[t].parts))
@@ -5141,6 +5141,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
   let t = l.t
   return c_memory(&g, p, m, types, args, pos) if g.is_id(t, prog.FFI_ID) and (m == "load" or m == "store")
   return fail("E101", pos, "`ffi.view(text)` can only stand directly in the call of a C function, because the pointer is only good as long as the text") if g.is_id(t, prog.FFI_ID) and m == "view"
+  return sandbox_method(&g, p, t, m, args, mem, pos) if g.is_id(t, limits.SANDBOX_ID) and (m != "allow" or g.fs[g.top].env.module != 0)
   return sync_method(&g, p, t, b, m, types, args, mem, pos) if g.is_id(t, "::Sync") and (m != "allow" or g.fs[g.top].env.module != 0)
   let ops = cap_ops(&g, p, t)?
   return on_exit(&g, p, l, ops[0].params, args, pos) if m == "on_exit" and g.is_scope(t)
@@ -5195,6 +5196,53 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
     g.origin.set!(r, [all])
   arena_off(&g, old)
   after_call(&g, r, ret, mem)
+
+# `ffi.run(value, f, memory: 64.mb, time: 2.s)` of `Ffi.Sandbox`. The function runs in another process, where only its code is.
+fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
+  if m != "run":
+    let more = if m == "load" or m == "store" or m == "text" or m == "bytes" then "; that works in the function that `run` calls, which has `Ffi.Unsafe`" else ""
+    return fail("E101", pos, "`{g.ts.show(t)}` has no function `{m}`{more}")
+  let plain = args.filter(a => a.label == "")
+  return fail("E118", pos, "`run` takes a value and a function, as in `ffi.run(file, decode, memory: 64.mb, time: 1.s)`") if plain.len() != 2
+  return fail("E105", pos, "`in: {mem.name}` has no effect here, because the value comes from another process") if mem.found()
+  var all: [ast.Arg] = []
+  for a in args:
+    if a.label != "":
+      return fail("E118", a.value.pos, "`run` has no parameter `{a.label}`; it has `memory` and `time`") if a.label != "memory" and a.label != "time"
+      all.push!(a)
+  # 64 MiB and one second
+  for d in [["memory", "67108864"], ["time", "1000000000"]]:
+    if not all.any(a => a.label == d[0]):
+      all.push!(ast.Arg(label: d[0], value: Expr(pos: pos, kind: ast.Num(text: d[1]))))
+  let at = plain[1].value.pos
+  let f = expr(&g, p, plain[1].value, ANY)?
+  let form = "`run` needs a function that takes the value and `cap Ffi.Unsafe`"
+  return fail("E100", at, "{form}, not `{g.ts.show(f.t)}`") if g.ts.kind(f.t) != FN
+  let parts = g.ts.all[f.t].parts
+  let fine = parts.len() == 3 and g.is_id(parts[1], prog.FFI_ID) and g.ts.all[f.t].modes[0] != ast.INOUT
+  return fail("E100", at, "{form}, and nothing else; this one is `{g.ts.show(f.t)}`") if not fine
+  return fail("E105", at, "this function runs in another process, so it cannot use variables from here; put them into the value") if not g.code.has(f.r)
+  # It may do in there what this capability allows.
+  var has = g.ts.cap_of!(p, 0, prog.FFI, [])
+  let ls = g.ts.all[t].limits
+  if not ls.is_empty():
+    has = g.ts.with_limits!(has, ls)
+  g.ts.finish!(p)
+  if g.ts.source([has], parts[1]) < 0:
+    return fail("E134", at, "this function takes `{g.ts.show(parts[1])}`, and `{g.ts.show(t)}` gives it only `{g.ts.show(has)}`")
+  let v = expr_ty(&g, p, plain[0].value, parts[0])?
+  return fail("E137", plain[0].value.pos, "a `{g.ts.show(parts[0])}` cannot be copied to another process") if not g.ts.can_send(parts[0])
+  return fail("E137", at, "the result, a `{g.ts.show(parts[2])}`, cannot be copied from another process") if not g.ts.can_send(parts[2])
+  let mark = g.fs[g.top].locals.len()
+  var given: [ast.Arg] = []
+  for x in [v, f]:
+    let n = Name(s: "sandbox{given.len()}", mark: prog.SYSTEM, pos: pos)
+    bind_value(&g, n, x)
+    given.push!(ast.Arg(value: Expr(pos: pos, kind: n)))
+  given.append!(all)
+  let out = run(&g, p, std_fn(p, "sandbox_run").expect("the prelude has it"), [f.t, parts[0], parts[2]], None, NO_EXPR, given, mem, pos)?
+  emit.cut(&g.fs[g.top].locals, mark)
+  out
 
 # `sync.lock(m, f)` and the like, where `b` is the capability. The prelude has a function for each of them.
 fn sync_method(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
@@ -5801,6 +5849,29 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
     "send":
       let v = expr(&g, p, args[0].value, ANY)?
       return packed(&g, v)
+    # Runs the function `args[0]` for the value whose bytes are `args[1]` in a locked process. `types` are the result, and what `sandbox_main` needs.
+    "box_run":
+      let f = expr(&g, p, args[0].value, ANY)?
+      let bytes = expr_ty(&g, p, args[1].value, STR)?
+      let memory = expr_ty(&g, p, args[2].value, INT)?
+      let time = expr_ty(&g, p, args[3].value, INT)?
+      let out = changed(&g, p, args[4].value)?
+      var main = std_fn(p, "sandbox_main").expect("the prelude has it")
+      main.names = p.funs[main.fun].generics.map(n => n.s)
+      main.types = types[1..]
+      let sym = g.instance!(p, main)
+      let code = g.l!("loadl " + f.r)
+      return V(t: INT, r: g.l!("call $rt_box_run(l {code}, l {sym}, l {bytes.r}, l {memory.r}, l {time.r}, l {out.r})"))
+    # Calls that function in the locked process. It captures nothing.
+    "box_call":
+      # The editor looks at this with types that stand for all.
+      return V(t: ret, r: "0") if g.ts.kind(types[1]) != FN
+      let v = expr(&g, p, args[0].value, ANY)?
+      let code = g.l!("call $rt_box_code()")
+      let token = g.ts.part(types[1], 1)
+      let r = g.emit_call!(code, "0", [emit.Pass(t: v.t, r: v.r), emit.Pass(t: token, r: native_of(&g, p, token, Pos(), "")?)], ret)
+      let out = g.val(ret, r, 0)
+      return g.temp!(out)
     "eval_run":
       let v = expr_ty(&g, p, args[0].value, STR)?
       let s = g.slot!(24)
@@ -6928,7 +6999,7 @@ fn check_impl(g: inout Gen, p: Prog, t: Int, x: prog.Impl, pos: Pos) -> () | Err
   let ops = cap_ops(&g, p, c)?
   let own = g.ts.all[t].module == 0 or p.mods[g.ts.all[t].module].name == "std.test"
   let root = not own and g.ts.all[c].module == 0 and not ops.is_empty() and std_fn(p, "native_" + types.short(g.ts.all[c].id).replace(".", "") + "_" + ops[0].name).has_value()
-  return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or g.is_id(c, prog.FFI_ID)
+  return fail("E105", x.of.pos, "`" + g.ts.show(c) + "` comes from the system, so no struct can implement it") if root or g.is_id(c, "::Scope") or limits.is_c(g.ts.all[c].id)
   impl_of(&g, p, t, c, ops, pos)?
   ()
 fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error:
@@ -6986,7 +7057,7 @@ fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
   var grants = p.grants
   if (whom == "app" or whom == "test") and not p.deny.is_empty() and not reader.any(grants, x => x.whom == whom):
     # Without a list, `main` may use everything that `WATER_DENY` does not take away.
-    let all = ["Fs", "Net", "Stdio", "Env", "Proc", "Clock", "Rand", "Sync", prog.FFI].map(n => ast.Path(pos: Pos(), name: n, mark: prog.SYSTEM))
+    let all = ["Fs", "Net", "Stdio", "Env", "Proc", "Clock", "Rand", "Sync", prog.FFI, prog.SANDBOX].map(n => ast.Path(pos: Pos(), name: n, mark: prog.SYSTEM))
     grants = [prog.Grant(whom: whom, pos: Pos(), caps: all)]
   for x in grants:
     if x.whom == whom:
@@ -6996,7 +7067,7 @@ fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
         for t in g.ts.caps(whole):
           let i = g.ts.all[t]
           return fail("E136", path.pos, "`{g.ts.show(t)}` belongs to the program and needs no entry") if i.module != 0 or i.id == "::Scope"
-          if i.id == prog.FFI_ID:
+          if limits.is_c(i.id):
             for l in i.limits:
               for r in l.rules:
                 return fail("E136", path.pos, "`c_libs` has no library `{r}`") if not p.c_libs.contains(r)
@@ -7101,7 +7172,7 @@ fn given_cap(g: inout Gen, p: Prog, t: Int, whom: Str) -> Int | Error:
 fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var cells = []
   var i = g.ts.all[t]
-  if i.kind == CAP and not i.limits.is_empty() and i.id != prog.FFI_ID:
+  if i.kind == CAP and not i.limits.is_empty() and not limits.is_c(i.id):
     let ls = replace(&i.limits, [])
     let name = i.id[2..]
     g.uses_limit!(name)
@@ -7342,7 +7413,7 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
   var first = ""
   # The process that starts workers has to be there before the lockdown.
   # With what stands before a call, because the compiler has these names in its own texts.
-  for x in [["\n\t", "$rt_eval_run(", "eval_start"], ["=l ", "$rt_on_exit(", "stoppable"], ["\n\t", "$rt_scope_cancel(", "cancels"]]:
+  for x in [["\n\t", "$rt_eval_run(", "eval_start"], ["=l ", "$rt_box_run(", "box_start"], ["=l ", "$rt_on_exit(", "stoppable"], ["\n\t", "$rt_scope_cancel(", "cancels"]]:
     if code.contains(x[0] + "call " + x[1]):
       first += "\tcall $rt_{x[2]}()\n"
   if first != "":

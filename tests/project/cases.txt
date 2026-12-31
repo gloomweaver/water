@@ -1361,6 +1361,78 @@ c_libs:
     headers: ["math.h", "bits/mathcalls.h"]
 --- check
 src/main.water:3:14: error[E134]: `system` needs all of `Ffi.Unsafe`, which `cap Ffi.Unsafe.limit(lib: "shape")` does not allow; no header of the `c_libs` in project.water declares it
+=== one C library in a process of its own, which starts fresh each time
+#import "shape.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Sandbox.limit(lib: "shape")):
+  io.print("{ffi.run(3, square)} {ffi.run(4, square)} {less()}")
+fn less(ffi: cap Ffi.Sandbox.limit(lib: "shape")) -> Int | SandboxError:
+  ffi.run(5, square, time: 5.s)
+fn square(n: Int, ffi: cap Ffi.Unsafe.limit(lib: "shape")) -> Int:
+  c.area(n, n)
+--- file c/shape/shape.h
+int area(int w, int h);
+--- file c/shape/shape.c
+#include "shape.h"
+static int calls;
+int area(int w, int h) { return w * h + calls++; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Sandbox.limit(lib: "shape")]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+    include: ["."]
+--- run
+9 16 25
+=== a sandbox for one C library gives no more
+#import "shape.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Sandbox.limit(lib: "shape")):
+  io.print("{ffi.run(3, square)}")
+fn square(n: Int, ffi: cap Ffi.Unsafe) -> Int:
+  c.area(n, n)
+--- file c/shape/shape.h
+int area(int w, int h);
+--- file c/shape/shape.c
+#include "shape.h"
+static int calls;
+int area(int w, int h) { return w * h + calls++; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Sandbox.limit(lib: "shape")]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+    include: ["."]
+--- check
+src/main.water:3:25: error[E134]: this function takes `cap Ffi.Unsafe`, and `cap Ffi.Sandbox.limit(lib: "shape")` gives it only `cap Ffi.Unsafe.limit(lib: "shape")`
+=== project.water allows the sandbox and not `Ffi.Unsafe`
+#import "shape.h" as c
+fn main(ffi: cap Ffi.Unsafe):
+  let _ = c.area(1, 2)
+--- file c/shape/shape.h
+int area(int w, int h);
+--- file c/shape/shape.c
+#include "shape.h"
+static int calls;
+int area(int w, int h) { return w * h + calls++; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Sandbox.limit(lib: "shape")]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+    include: ["."]
+--- check
+src/main.water:2:9: error[E135]: this program may not use `cap Ffi.Unsafe`; add `Ffi.Unsafe` to the `caps` of `app` in project.water
 === a header of the program that the library's header includes
 #import "shape.h" as c
 fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):

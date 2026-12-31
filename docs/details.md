@@ -336,7 +336,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 
 `docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
 `backend/jit` makes machine code in memory for `eval`, `compiler/worker.water` and `runtime/worker.c` are the process that runs it and
-`runtime/eval.c` its other end, `runtime/rt.c` the C runtime, `runtime/profile.c` what takes notes for `--profile`, and `std/prelude.water` has the built-in names written in Water.
+`runtime/eval.c` its other end, `runtime/box.c` runs C code for `Ffi.Sandbox`, `runtime/rt.c` the C runtime, `runtime/profile.c` what takes notes for `--profile`, and `std/prelude.water` has the built-in names written in Water.
 
 ## Tests
 

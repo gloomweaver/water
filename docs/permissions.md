@@ -23,6 +23,7 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 | `Clock` | the time, `sleep` | `Clock.limit(monotonic_only: true)` | none |
 | `Rand` | random numbers of the system | none | none |
 | `Ffi.Unsafe` | C code inside the program | `Ffi.Unsafe.limit(lib: NAMES)` | those of the C code |
+| `Ffi.Sandbox` | C code in a [process of its own](c.md#c-code-in-a-sandbox) | `Ffi.Sandbox.limit(lib: NAMES)` | `SandboxError` |
 | `Eval` | `eval`, code from outside | none | `EvalError` |
 | `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
 | `Sync` | values that tasks share, [syntax.md](syntax.md#shared-values-cap-sync) | `Sync.limit(read: true)`, `Sync.limit(write: true)` | none |
@@ -262,7 +263,7 @@ The language gives the code no way to reach anything. Nobody has audited the com
 
 ## What this does not protect against
 
-* **C code:** With `Ffi.Unsafe` it can read and change all memory of the program, and use everything that `main` was given.
+* **C code:** With `Ffi.Unsafe` it can read and change all memory of the program, and use everything that `main` was given. With [`Ffi.Sandbox`](c.md#c-code-in-a-sandbox) it can do neither.
 * **Macros of a library** write code into your functions. They cannot use your capabilities by themselves, but a macro that makes the name of one of
   your variables on purpose, with `Ast.ident`, can. Look at the macros of a library before you use them.
 * **Speed as a signal:** Code in `eval` can take longer or shorter, and whoever measures that learns something about its values.

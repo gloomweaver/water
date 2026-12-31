@@ -70,3 +70,15 @@ int try_thread(void) { pthread_t t; return pthread_create(&t, 0, same, 0) == 0 &
 int sum_bytes(const unsigned char *p, int n) { int all = 0; for (int i = 0; i < n; i++) all += p[i]; return all; }
 int same_place(const void *a, const void *b) { return a == b; }
 void *view(int n) { return n == 3 ? 0 : &errno; }
+// How many ways this process has to learn something about others
+#ifdef __APPLE__
+#include <libproc.h>
+#include <sys/sysctl.h>
+int spy(void) {
+  static char b[1 << 20]; int other = getppid(), args[3] = {CTL_KERN, KERN_PROCARGS2, other}, all[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+  size_t n = sizeof b, m = sizeof b, k = sizeof b;
+  return !sysctl(args, 3, b, &n, 0, 0) + !sysctl(all, 3, b, &m, 0, 0) + !sysctlbyname("kern.hostname", b, &k, 0, 0) + (proc_listpids(1, 0, b, 4096) > 0) + (proc_pidpath(other, b, 4096) > 0) + !kill(other, 0);
+}
+#else
+int spy(void) { return (open("/proc/1/cmdline", O_RDONLY) >= 0) + (open("/proc/self/environ", O_RDONLY) >= 0) + !kill(1, 0) + !kill(getpid(), 0) + (getppid() > 0); }
+#endif

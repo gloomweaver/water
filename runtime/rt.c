@@ -139,7 +139,8 @@ static void *counted_realloc(void *p, size_t n) {
 #define free counted_free
 #endif
 
-static void die_oom(void) { fputs("out of memory\n", stderr); exit(1); }
+void (*rt_no_room)(void);  // for `box.c`
+static void die_oom(void) { if (rt_no_room) rt_no_room(); fputs("out of memory\n", stderr); exit(1); }
 
 // ---- the heaps
 
@@ -2765,6 +2766,11 @@ static int pipe_new(int p[2]) {
 #endif
 }
 extern char **environ;
+// Overwrites the arguments and the environment, for a process that must not know them
+void rt_forget(void) {
+  for (int k = 0; k < 2; k++) for (char **p = k ? environ : g_argv; p && *p; p++) { memset(*p, 0, strlen(*p)); *p = 0; }
+  g_argc = 0;
+}
 // `words` has a zero after each word.
 static char **words_argv(Str *words, int64_t count) {
   char **argv = calloc(count + 1, sizeof *argv); if (!argv) die_oom();
