@@ -110,7 +110,7 @@ from others, so the program is as fast as one that was compiled whole. If there 
 `build --release` uses QBE, and if there is no `qbe` either, Cranelift. All three read the language in [ir.md](ir.md), and the
 test suite, which needs all of them, runs every program with each.
 
-`--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one piece of `comptime` code may run. The
+`--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one constant may take. The
 default is 10 seconds.
 
 Options for C libraries go before the file: `water run -lsqlite3 examples/sqlite.water` (also `-L` and `-I`; that example
@@ -121,7 +121,7 @@ needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 **Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
 `sink`, lists, strings, `SoA<T>`, `Array<T, N>`, function values, `arena` with escape checks, capabilities with `with` handlers,
 bundles and auto-threading, tasks with
-`cap Scope` and `Chan<T>`, modules, tests with generated inputs, hygienic macros, `comptime` with `fields_of<T>()`, and `#import` of C headers.
+`cap Scope` and `Chan<T>`, modules, tests with generated inputs, hygienic macros, constants that functions compute, `fields_of<T>()`, and `#import` of C headers.
 
 **Partial**
 
@@ -204,8 +204,7 @@ bundles and auto-threading, tasks with
   node are its parts: a `string` or `braces` each. The braces hold one group, or several for an `if` with an `else`. With
   `let body = Ast.block(hole.groups())`, the line `let value = $body` in a quote takes both. `examples/html.water` is a macro that checks HTML.
 - Importing a module makes its macros available by their plain names.
-- `comptime` code sees constants, functions and type parameters, but no variables. Functions, capabilities, `SoA` and
-  addresses cannot be its result.
+- Code for macros and `eval` computes the constants that it uses itself, each time it uses them.
 - A C function takes the `cap Ffi.Unsafe` token last, and like any capability it can be left out: `c.strlen("abc")`. No handler can stand in for `Ffi`.
 - C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `&x` for a number, and a list of numbers (with
   `&` if C may write to it). The copy of a `Str` that C receives is freed at the end of the block with the call. `ffi.text(p)` and `ffi.bytes(p, n)` copy C memory into Water values.
@@ -248,7 +247,7 @@ addresses, so one comparison tells where a block is from. Memory that a C librar
   a few blocks in each. Some of that stays: a page is free only when its last block is.
 * **Back to the system:** Pages without blocks are kept for any size, up to 16 MiB in the whole program and 512 KiB in each thread. What is above goes back at once, and a part of the rest when nobody has needed it for a
   while: within a few seconds in a program with tasks, and in others as they go on freeing.
-* **Tools:** Under AddressSanitizer, and in the processes of `eval`, all blocks come from `malloc`. Other tools that watch `malloc`, such as Valgrind, do not see the small blocks.
+* **Tools:** Under AddressSanitizer, and in the processes of `eval`, all blocks come from `malloc`. Other tools that watch `malloc`, such as Valgrind, do not see the small blocks. Valgrind also needs `--leak-check=no`, or it searches the whole room of the heap at the end, which takes a minute.
 
 ## How locks work
 

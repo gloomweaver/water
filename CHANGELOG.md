@@ -11,9 +11,12 @@ fixes things.
 * An expression can have at most 500 operators. More than about 900 crashed the compiler.
 * `cli.UsageErr` has more fields, such as `kind` and `flag`. `str(e)` shows them, and `e.msg` is still the message alone.
 * `std.io` has no `join`, `name`, `parent` and `extension` any more. They are in `std.path`, where `extension` is `ext`. `path.parent("a")` is `.`, and not an empty text.
+* `comptime` is gone. `const TABLE = build(256)` computes the value while the program is compiled, without another word, and an error shows what to write in place of the
+  old form. `fields_of<T>()` works in every function, and code for `eval` can have such constants. See [docs/syntax.md](docs/syntax.md#constants).
 
 **Can change what programs do:**
 
+* A constant whose value a function computes is computed once, while the program is compiled. Before, the function ran at each use of the constant.
 * Everything runs from left to right. In `a[f()] = g()`, `a[f()] += g()`, `a[f()].push!(g())`, `append!` and `swap!`, `g` ran before `f`, in `text()[f()..g()]` the
   ends ran before `text`, and arguments with labels ran in the order of the parameters. See [docs/syntax.md](docs/syntax.md).
 

@@ -182,7 +182,7 @@ then     true     type     var      while    with
 
 ```
 
-Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
+Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). `comptime` belonged to an older version, and only leads to an error that says what to write. They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
 
 ### 2.2 Items
 
@@ -249,7 +249,6 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | 'arena' NAME BLOCK(stmt)
           | 'with' NAME '=' path ['<' {typearg} '>'] BLOCK(fn)
           | 'with' NAME [':' path ['<' {typearg} '>']] '=' expr
-          | 'comptime' BLOCK(stmt)
           | macrocall
           | 'assert' expr
           | expr ['else' ['(' NAME ')'] BLOCK(stmt)]
@@ -312,10 +311,9 @@ Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0
 
 ```ebnf
 primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {expr} ']'
-          | if | match | lambda | short | quote | comptime_expr | macrovalue | catch
+          | if | match | lambda | short | quote | macrovalue | catch
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
-comptime_expr = 'comptime' '(' expr ')' | 'comptime' BLOCK(stmt)
 arg       = [LABEL ':'] expr
 call      = expr '(' {arg} ')' [BLOCK(stmt)]
 if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
@@ -637,7 +635,7 @@ A handler for a generic capability names its type arguments: `with s = Store<Int
 
 ### 2.8 Metaprogramming, Macros & Comptime
 
-Water's metaprogramming has two complementary layers: **hygienic reader-tree macros** (operating on syntax before typechecking) and **`comptime` evaluation** (operating on typed values and types during compilation).
+Water's metaprogramming has two complementary layers: **hygienic reader-tree macros** (operating on syntax before typechecking) and **constants** (values that ordinary functions compute during compilation).
 
 #### Macro Invocation Forms
 
@@ -751,12 +749,22 @@ macro protocol(name, body):
 * **Source span preservation:** Every `Ast` node spliced from a caller retains its original `file:line:col` span. Type errors inside macro-generated code point back to the caller's offending expression, with a secondary note showing the macro definition.
 * **Macro-defined diagnostics:** Macros can emit custom compile errors anchored to any input node via `Ast.error(node, "duplicate route")`. With `at: n`, the error points at byte `n` of `node.text()`, such as a place inside a row of raw text.
 
-#### `comptime` Evaluation
+#### Constants
 
-For type-aware metaprogramming (serialization, reflection, lookup tables, static assertions), `comptime` runs pure Water code after typechecking:
+A `const` can have any value that code without capabilities can compute. If functions compute it, they run once, while the program is compiled, and the result is a part of the program:
 
-* `comptime:` blocks and `comptime(expr)` expressions evaluate at compile time and fold to constants.
-* `comptime` functions can inspect struct fields via `TypeInfo` (`fields_of<T>()`) to generate zero-overhead serializers, hashers, or `SoA<T>` layouts without writing string-based code generators.
+```water
+const PRIMES = primes(1000)
+
+fn primes(n: Int) -> [Int]:
+  (2..n).filter(x => is_prime(x))
+```
+
+* The value may use other constants, in any order. One that needs itself, also through a function, is an error (`E116`).
+* A crash or an endless loop in such a function is a compile error at the constant (`E130`), also if nothing uses the constant.
+* A value that a function computed cannot hold functions, capabilities, `SoA`, channels or addresses (`E131`).
+* A constant of literals, constructors and operators starts no other program.
+* `fields_of<T>()` lists the fields of a struct as `TypeInfo`, in any function, so one function can write, hash or compare structs of all types. It costs no time when the program runs.
 
 ---
 
@@ -1080,6 +1088,7 @@ else(crash):
 | `G013` | Left side cannot be assigned to |
 | `G014` | `&x.f()`, the old form of `x.f!()` |
 | `G015` | A limit that is not `name: "rule"`, a list of rules, or `name: true` |
+| `G016` | `comptime`, which older versions had |
 
 Errors point at the first offending node. If a `Group` ends prematurely, the error points at the last node of the `Group`. A missing body (`G006`) or invalid arm (`G004`) points at the start of the `Group`.
 
@@ -1136,7 +1145,6 @@ Grammar test tree notation:
 | `(attribute NAME (parens ...))` | Attribute |
 | `(macrocall name (group ...) (block ...))` | Unexpanded macro call |
 | `(with NAME path value)`, `(with NAME value)` | `with` that binds an existing capability, with and without a type |
-| `(comptime (do s ...))` | Compile-time block |
 
 ---
 

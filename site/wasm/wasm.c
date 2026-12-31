@@ -248,7 +248,7 @@ int rt_macro_serve(void **fns) {
 }
 void rt_ct_begin(void) { sn = 0; w32(0); }
 void rt_ct_end(void) { ct_send(); }
-int rt_comptime_serve(void (**fns)(void), int64_t n) {
+int rt_consts_serve(void (**fns)(void), int64_t n) {
   ct_start();
   for (int64_t i = 0; i < n; i++) { call_line = i; fns[i](); }
   return 0;

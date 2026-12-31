@@ -177,7 +177,7 @@ The file is optional, stands in the project's top folder, and **is data that nev
 
 ## The sandbox while building
 
-Programs that run **while building** run in a sandbox of the operating system: macros and `comptime` code. That is Landlock and seccomp on Linux, and the sandbox that `sandbox-exec` uses on macOS.
+Programs that run **while building** run in a sandbox of the operating system: macros and constants that functions compute. That is Landlock and seccomp on Linux, and the sandbox that `sandbox-exec` uses on macOS.
 
 * A macro can read what its entry says, and has no network. The system knows files and folders, but no patterns. So the sandbox opens the folder in front of the first `*`, and the capability itself checks the rest.
 * A program that a macro starts is in the same sandbox. It can also read what programs need to work: `/usr`, `/etc` and the like, and the folders in `PATH`.
@@ -218,7 +218,7 @@ fn main(io: cap Stdio, eval: cap Eval):
 * **The code** is a `Str`: an expression, a block whose last line is the result, or a module with a `main`. Such a `main` takes the values of `env` that it needs by their names: `fn main(cpu: Int) -> Bool:`.
 * **The type of the result** is a rule for the code, checked before anything runs. It can be left out where it is expected anyway.
 * **`env`** gives names to values. The code sees them with the types they have at the call, and nothing else of the caller. Values and result are copied, and must be plain data: numbers, `Bool`, `Str`, and lists, maps, structs and unions of these (`E137`). The code can use the struct types that appear there by name. Structs with private fields cannot be given.
-* **`caps: []`** has to be written and has to be empty. The code cannot use C, `comptime`, or macros that compute, and `import` finds only `std`.
+* **`caps: []`** has to be written and has to be empty. The code cannot use C or macros that compute, and `import` finds only `std`.
 * **`cap Eval`** is needed for the call and can be left out like any other. So no library can run code unnoticed, and `project.water` can forbid it.
 
 ### Limits

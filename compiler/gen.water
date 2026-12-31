@@ -1523,7 +1523,6 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     l: ast.Lambda -> lambda(&g, p, l, w)
     d: ast.Do -> block(&g, p, d.body, w)
     q: ast.Quote -> quoted(&g, p, q)
-    c: ast.Comptime -> comptime_value(&g, p, c, w, e.pos)
     c: ast.Catch -> catch_value(&g, p, c, w, e.pos)
 
 # The values in a text. There are fewer than parts if one never comes.
@@ -2253,10 +2252,72 @@ fn constant_in(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr, want: Int) -> V | Er
   expr(&g, p, e, ANY)
 fn const_value(g: inout Gen, p: Prog, m: Int, at: Int) -> V | Error:
   let c = p.consts[at]
+  if calls(c.value) and not g.at_once:
+    match computed(&g, p, m, at):
+      None -> ()
+      v: V | Error:
+        return v
   let v = constant(&g, p, m, c.ty, c.value, -1, "const " + str(at))?
   if g.ts.holds_chan(v.t):
     return fail("E116", c.value.pos, "each use of a constant gives a value of its own, so it cannot hold a channel or a lock")
   v
+# Whether an expression calls something, or is one that may. A name with a capital letter makes a value.
+fn calls(e: Expr) -> Bool:
+  match e.kind:
+    Name | ast.Num | ast.Text | ast.Chr | Bool | () -> false
+    l: ast.ListOf -> l.items.any(calls)
+    b: ast.Bin -> b.sides.any(calls)
+    u: ast.Un -> u.of.any(calls)
+    c: ast.Call:
+      let n = c.of[0].kind
+      not (n is Name and is_big(n.s)) or c.args.any(a => calls(a.value))
+    _ -> true
+# The value of a constant that takes functions of Water to compute, or None for one without them. The first time, it becomes a function of its own,
+# and the output is a program that runs it. The second time, the result is known.
+fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
+  let key = "const " + str(at)
+  if g.results.has(key):
+    let r = g.results[key]
+    return g.materialize!(r.ty, r.bytes, key)
+  let c = p.consts[at]
+  return fail("E116", c.value.pos, "this constant depends on itself") if g.busy.contains(key)
+  g.busy.push!(key)
+  let sym = "$const_{at}_{g.id!()}"
+  let from = g.out.len()
+  var fx = g.fx(UNIT, Env(module: m), emit.NO_OUTER)
+  fx.closed = "a constant"
+  g.push_fx!(fx)
+  let v = constant_in(&g, p, c.ty, c.value, -1)?
+  let made = if v.t == NEVER then UNIT else v.t
+  if not g.fs[g.top].dead:
+    let x = g.own!(v)
+    let early = g.ts.size(x.t) > 0 and not g.ts.heap(x.t)
+    if early:
+      g.store!(x.t, x.r, "%out")
+    g.cleanup!(0, x.life)
+    if g.ts.size(x.t) > 0 and not early:
+      g.store!(x.t, x.r, "%out")
+    g.o!("ret")
+  g.finish!(sym, "l %out", UNIT)
+  g.busy.pop!()
+  return None if not g.out[from..].contains("call $w_") or g.ts.holds_chan(made)
+  return fail("E131", c.value.pos, "a function computes this constant when the program is compiled, so it cannot hold a `" + g.ts.show(made) + "`") if not g.can_dump(made)
+  let n = max(g.ts.size(made), 8)
+  if not g.sites.any(s => s.key == key):
+    let fx = g.fx(UNIT, Env(module: m), emit.NO_OUTER)
+    g.push_fx!(fx)
+    let s = g.slot!(n)
+    g.o!("call {sym}(l {s})")
+    g.o!("call $rt_ct_begin()")
+    g.dump_part!(made, s)
+    g.o!("call $rt_ct_end()")
+    g.end_unit!(sym + "s", "")
+    g.sites.push!(emit.Site(key: key, ty: made, pos: c.value.pos, sym: sym))
+  # Another constant may need this one, so this computes the value as well.
+  let s = g.slot!(n)
+  g.o!("call {sym}(l {s})")
+  let r = g.load!(made, s)
+  g.temp!(V(t: made, r: r))
 
 # ---- compile time
 
@@ -2400,55 +2461,6 @@ fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) 
       g.o!("call $rt_ast_text(l {s}, l {at}, l {a})")
       g.temp!(V(t: STR, r: s))
     _ -> fail("E101", pos, "`Ast` has no function `{m}`")
-
-fn comptime_value(g: inout Gen, p: Prog, c: ast.Comptime, want: Int, pos: Pos) -> V | Error:
-  let env = g.env()
-  var ks = []
-  for i in 0..env.names.len():
-    ks.push!(env.names[i] + "=" + g.ts.all[env.types[i]].key)
-  let key = str(c.id) + " " + ks.sort().join(",")
-  if g.results.has(key):
-    let r = g.results[key]
-    return g.materialize!(r.ty, r.bytes, key)
-  # The code sees constants, functions and type parameters, but not the variables around it.
-  let sym = "$comptime" + str(g.id!())
-  var fx = g.fx(UNIT, env, emit.NO_OUTER)
-  fx.closed = "`comptime`"
-  g.push_fx!(fx)
-  let w = if want == DROP then ANY else want
-  var v = expr(&g, p, c.of[0], w)?
-  v = if v.t == NEVER then unit() else g.as_want!(p, v, w, pos)?
-  let made = v.t
-  return fail("E131", pos, "a `" + g.ts.show(v.t) + "` cannot be the result of `comptime`") if not g.can_dump(v.t)
-  if not g.fs[g.top].dead:
-    let x = g.own!(v)
-    let early = g.ts.size(x.t) > 0 and not g.ts.heap(x.t)
-    if early:
-      g.store!(x.t, x.r, "%out")
-    g.cleanup!(0, x.life)
-    if g.ts.size(x.t) > 0 and not early:
-      g.store!(x.t, x.r, "%out")
-    g.o!("ret")
-  g.finish!(sym, "l %out", UNIT)
-  let n = max(g.ts.size(made), 8)
-  var known = false
-  for s in g.sites:
-    known = known or s.key == key
-  if not known:
-    let fx = g.fx(UNIT, env, emit.NO_OUTER)
-    g.push_fx!(fx)
-    let s = g.slot!(n)
-    g.o!("call {sym}(l {s})")
-    g.o!("call $rt_ct_begin()")
-    g.dump_part!(made, s)
-    g.o!("call $rt_ct_end()")
-    g.end_unit!(sym + "s", "")
-    g.sites.push!(emit.Site(key: key, ty: made, pos: pos, sym: sym + "s"))
-  # Other `comptime` code may run through here, so this also computes the value.
-  let s = g.slot!(n)
-  g.o!("call {sym}(l {s})")
-  let r = g.load!(made, s)
-  g.temp!(V(t: made, r: r))
 
 fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
   return fail("E100", pos, "`fields_of` needs a struct, not `" + g.ts.show(t) + "`") if g.ts.kind(t) != STRUCT
@@ -6963,12 +6975,13 @@ const TESTS = 1
 const CHECK = 2
 const EVAL = 3
 
-# The IR of a program, and the `comptime` code in it that still has no result. With such code, the program is one that computes it.
+# The IR of a program, and the constants in it that still have no value. With such ones, the program is one that computes them.
 struct Output:
   ir: Str
   sites: [emit.Site]
 
 fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
+  g.at_once = g.at_once or entry == EVAL
   let settled = check_grants(&g, p)
   if settled is Error:
     return settled if not g.notes.on
@@ -7148,15 +7161,19 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
   tasks.check(&g)?
   return Output(ir: "", sites: []) if g.notes.on
   if not g.sites.is_empty():
-    # Swap the entry point for one that computes the `comptime` values.
+    # One that needs itself through a function would never end.
+    for s in g.sites:
+      if ir.reaches(g.out, s.sym, "$const_" + s.key[6..]):
+        return fail("E116", s.pos, "this constant depends on itself: a function that computes it uses it")
+    # Swap the entry point for one that computes the constants.
     g.out = g.out.replace("function w $water_main()", "function w $unused_main()")
     var list = ""
     for s in g.sites:
-      list += "l {s.sym}, "
+      list += "l {s.sym}s, "
     let n = str(g.sites.len())
     g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
     let locked = lock(&g, p, [], "macro ")?
-    serve(&g, locked, "call $rt_comptime_serve(l $sites, l {n})")
+    serve(&g, locked, "call $rt_consts_serve(l $sites, l {n})")
   if g.sites.is_empty() and g.probe.step == emit.BUILDS:
     probe_program(&g, p)?
   let seen = debug.lines(&g)
@@ -7175,6 +7192,7 @@ fn output(g: inout Gen, p: Prog) -> Output | Error:
 # A program that waits for calls of one macro and answers with trees. It holds only what the macro uses.
 fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Error:
   g.for_macro = true
+  g.at_once = true
   let name = call.text
   let at = p.mods[m].decls["macro!" + name].at
   let ps = param_types(&g, p, p.funs[at], Env(module: m))?
@@ -7203,8 +7221,6 @@ fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Erro
     g.out += "function l $with_caps({first}) {{\n@start\n\t%r =l call {sym}({list})\n\tret %r\n}}\n"
     sym = "$with_caps"
   drain(&g, p)?
-  if not g.sites.is_empty():
-    return fail("E130", g.sites[0].pos, "code that macros run cannot use `comptime`; it already runs at compile time")
   g.out += "data $macros = align 8 {{ l {sym} }}\n"
   let locked = lock(&g, p, held, "macro " + whole)?
   serve(&g, start + locked, "call $rt_macro_serve(l $macros)")
