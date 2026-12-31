@@ -7,97 +7,199 @@
 #     arg extra "more folders": [Str]
 #     flag port 'p' "the port to listen on": Int = 8080
 #     flag verbose 'v' "print every request": Bool
-#     flag log_file "where to write the log": Str?
+#     flag color no "color the log": Bool = true
+#     flag log_file "--log" "--log-file" "where to write the log": Str?
+#     flag body by size "the largest body to accept": Int = 1048576
+#     flag host: Str = "localhost"
+#     on public "listen on all addresses, without color":
+#       self.host = "0.0.0.0"
+#       self.color = false
 #
 # This makes `struct Serve` with these fields and `Serve.parse(args: [Str]) -> Serve | Help | UsageErr`.
 #
-# - `arg` is found by its position, `flag` by its name: `--port 80`, `--port=80`, `-p 80` or `-p80`; `-vp80` is `-v -p80`.
+# - `arg` is found by its position, `flag` by its name: `--port 80`, `--port=80`, `-p 80`, `-p80` or `-p=80`; `-vp80` is
+#   `-v -p80`.
 # - The letter, the help text and the default can be left out. The types are `Str`, `Int`, `F64`, `Bool` (flags only),
 #   a list of one of these, or one of these with `?`.
 # - What has no default must be given, except `Bool` (false), a list (empty) and `?` (None).
 # - A list as `arg` takes everything that is left, so it comes last. A list as `flag` can be given several times. For any
 #   other flag that is given several times the last one counts.
-# - After `--` everything is an `arg`. `-h` and `--help` give `Help`.
+# - A flag is called like its field, with `-` for `_`. Texts such as `"--log"` are its names in place of that.
+# - `no` adds the opposite, here `--no-color`. For a flag `--no-x` it is `--x`. It makes a `Bool` false, and gives any other
+#   flag its default back. A letter and names of its own can follow: `flag number 'n' no 'N' "--plain": Bool?`.
+# - `by f` reads the value with a function of yours: `fn size(text: Str) -> Int | cli.UsageErr`. Then the type can be any
+#   that has a default. `by` works for an `arg` too.
+# - `on` runs code for a flag that is no field, in the order of the command line. `self` is the struct so far, in which a
+#   required field that did not come yet is empty. A name after the others takes the value: `on level 'l' text:` a `Str`,
+#   and `on level 'l' n by number:` what `number` makes of it. The code can `return cli.UsageErr(msg: "...")`.
+# - `var name: Type = default` is a field that is not on the command line, for `on` to change.
+# - After `--` everything is an `arg`, and so is `-5`, unless a flag has a digit as its letter.
+# - `-h` and `--help` give `Help`. With an `on help:` of your own, the two texts after the name can be left out, and `parse`
+#   does not return `Help`.
 
 # The user asked for help. `msg` is the help text. It counts as an error, because there is nothing to go on with.
 error Help:
   msg: Str
 
+# `msg` is the whole message, and the rest is for a program with words of its own. A function after `by` and the code of an
+# `on` only set `msg`, which becomes the `reason`.
 error UsageErr:
   msg: Str
+  kind: Int = BAD_VALUE  # one of the next five
+  flag: Str = ""  # as it was given, `-p` or `--port`, or `<name>` for an `arg`
+  value: Str = ""
+  reason: Str = ""  # what is wrong with the value
 
+const BAD_VALUE = 0
+const UNKNOWN = 1
+const NO_VALUE = 2  # nothing follows a flag that takes a value
+const EXTRA_VALUE = 3  # `--verbose=1`
+const WRONG_ARGS = 4  # one too many, or something required is missing
+
+# One text for all names, so that a table of these is a constant.
 struct Spec:
-  flag: Bool
-  name: Str
-  short: Str
-  help: Str
-  type_name: Str
+  names: Str  # `-p --port`, or nothing for an `arg`
+  off: Str
+  value: Str  # what the help calls it, or nothing if there is none
   many: Bool
   required: Bool
+  help: Str
   default: Str
 
-macro command(head, body):
-  if head.len() != 3 or head.at(1).kind() != "string" or head.at(2).kind() != "string":
-    Ast.error(head, "write `command Name \"program\" \"what it does\":`")
-  let name = head.at(0)
-  var fields = []
-  var specs = []
-  var lets = []
-  var values = []
-  var shorts = ["h"]
-  var open = true
-  for line in body.groups():
-    let i = specs.len()
-    let word = line.at(0).text()
-    if line.len() < 4 or word != "flag" and word != "arg":
-      Ast.error(line, "write `flag name: Type` or `arg name: Type`")
-    let is_flag = word == "flag"
+# A flag or an `arg` that was given
+struct Given:
+  spec: Int
+  flag: Str
+  value: Str = ""
+  off: Bool = false
+  first: Bool = false
+
+struct Scanned:
+  given: [Given] = []
+  # Why it ended early. The values before that are read all the same, so that the first mistake is the one to tell.
+  stop: UsageErr? = None
+
+# ------------------------------------------------------------- while the program is compiled
+
+struct Name:
+  text: Str
+  at: Ast
+
+# What stands before the `:` of a line
+struct Line:
+  names: [Name] = []
+  off: [Name] = []
+  value: Ast? = None  # the name for it after `on`
+  by: [Ast] = []
+  help: Str = ""
+  end: Int  # where the `:` is
+
+  fn add(self: inout Self, name: Name, off: Bool):
+    if off:
+      self.off.push!(name)
+    else:
+      self.names.push!(name)
+
+struct Made:
+  # What the code of an `on` calls the struct
+  me: Ast
+  own_help: Bool
+  used: [Str]
+  open: Bool = true
+  fields: [Ast] = []
+  start: [Ast] = []  # the required fields, empty
+  specs: [Ast] = []
+  arms: [Ast] = []
+
+  # No name twice
+  fn claim(self: inout Self, l: Line):
+    for names in [l.names, l.off]:
+      for n in names:
+        if self.used.contains(n.text):
+          Ast.error(n.at, "`{n.text}` is taken already")
+        self.used.push!(n.text)
+
+  fn add(self: inout Self, l: Line, value: Str, many: Bool, required: Bool, default: Ast, arm: Ast):
+    let i = self.specs.len()
+    # Without a help text of its own, the program needs neither these nor the defaults.
+    let help = if self.own_help then "" else l.help
+    let names = l.names.map(n => n.text).join(" ")
+    let off = l.off.map(n => n.text).join(" ")
+    self.specs.push!(quote:
+      Spec(names: $names, off: $off, value: $value, many: $many, required: $required, help: $help, default: $default)
+    )
+    self.arms.push!(quote:
+      $i:
+        $arm
+    )
+
+  fn on(self: inout Self, line: Ast):
+    let code = line.block()
+    let l = read(line, line.len() - 1)
+    if l.names.is_empty() or l.off.len() > 0 or l.end < line.len() - 1:
+      Ast.error(line, "write `on name:`, `on name value:` or `on name value by function:`")
+    self.claim!(l)
+    let value = l.value else:
+      if l.by.len() > 0:
+        Ast.error(line, "the value needs a name before `by`")
+      self.add!(l, "", false, false, literal(""), code)
+      return
+    let read = call(l.by, "Str")
+    self.add!(l, if l.by.is_empty() then value.text() else last(l.by), false, false, literal(""), quote:
+      let $value = checked($read)?
+      $code
+    )
+
+  fn field(self: inout Self, line: Ast, word: Str):
+    if line.len() < 4 or line.at(1).kind() != "ident":
+      Ast.error(line, "write `{word} name: Type`")
     let field = line.at(1)
-    let long = field.text().replace("_", "-")
-    if is_flag and long == "help":
-      Ast.error(field, "`--help` is always there")
-    var at = 2
-    var short = ""
-    if line.at(at).kind() == "char":
-      short = line.at(at).text()
-      if not is_flag or short.len() != 1 or short == "-" or shorts.contains(short):
-        Ast.error(line.at(at), "a flag's letter must be a single ASCII letter that is still free")
-      shorts.push!(short)
-      at += 1
-    var help = ""
-    if line.at(at).kind() == "string":
-      help = line.at(at).text()
-      at += 1
-    if at + 1 >= line.len() or line.at(at).kind() == "string" or line.at(at).text() != ":":
-      Ast.error(line, "expected `: Type` after the name, the letter and the help text")
+    let l = read(line, line.len())
     var ty = []
     var default = []
     var in_type = true
-    for k in at + 1..line.len():
-      if in_type and line.at(k).kind() == "operator" and line.at(k).text() == "=":
+    for k in l.end + 1..line.len():
+      if in_type and is_token(line.at(k), "operator", "="):
         in_type = false
       else if in_type:
         ty.push!(line.at(k))
       else:
         default.push!(line.at(k))
     if ty.is_empty() or not in_type and default.is_empty():
-      Ast.error(line, "write `flag name: Type` or `flag name: Type = default`")
-    let many = ty.len() == 1 and ty[0].kind() == "brackets"
-    let long_form = ty.len() == 3 and ty[1].kind() == "operator" and ty[2].kind() == "ident" and ty[2].text() == "None"
-    let optional = long_form or ty.len() == 2 and ty[1].kind() == "operator" and ty[1].text() == "?"
-    let base = if many and ty[0].len() == 1 then ty[0].at(0).at(0) else ty[0]
-    if base.kind() != "ident" or not ["Str", "Int", "F64", "Bool"].contains(base.text()) or ty.len() != 1 and not optional:
-      Ast.error(ty[0], "the type must be `Str`, `Int`, `F64`, `Bool`, a list of these, or one of these with `?`")
-    let t = base.text()
-    if t == "Bool" and (many or optional or not is_flag):
-      Ast.error(base, "`Bool` is only for flags, without a list and without `None`")
-    if not is_flag:
-      if not open:
-        Ast.error(line, "nothing can follow an `arg` that takes everything that is left")
-      open = not many
-    let has_default = default.len() > 0
+      Ast.error(line, "write `{word} name: Type` or `{word} name: Type = default`")
     let whole = Ast.group(ty)
-    let start = if has_default:
+    if word == "var":
+      if in_type or l.end != 2:
+        Ast.error(line, "write `var name: Type = default`")
+      let first = Ast.group(default)
+      self.fields.push!(quote:
+        $field: $whole = $first
+      )
+      return
+    let is_flag = word == "flag"
+    let n = ty.len()
+    let many = n == 1 and ty[0].kind() == "brackets"
+    let optional = n == 2 and is_token(ty[1], "operator", "?") or n > 2 and is_token(ty[n - 1], "ident", "None")
+    let base = if many and ty[0].len() == 1 then ty[0].at(0).at(0) else ty[0]
+    let t = if base.kind() == "ident" then base.text() else ""
+    let known = ["Str", "Int", "F64", "Bool"].contains(t) and (n == 1 or optional and n < 4)
+    if l.by.is_empty() and not known:
+      Ast.error(ty[0], "the type must be `Str`, `Int`, `F64`, `Bool`, a list of these, or one of these with `?`; `by` reads other types")
+    let switch = t == "Bool" and l.by.is_empty()
+    if switch and (many or not is_flag):
+      Ast.error(base, "`Bool` is only for flags, and not for a list")
+    if is_flag:
+      self.claim!(l)
+    else:
+      if l.names.len() + l.off.len() > 0:
+        Ast.error(line, "an `arg` has no letter and no other names")
+      if not self.open:
+        Ast.error(line, "nothing can follow an `arg` that takes everything that is left")
+      self.open = not many
+    let required = in_type and not many and not optional and t != "Bool"
+    if required and (not known or l.off.len() > 0):
+      Ast.error(line, if known then "`no` gives a flag its default back, and there is none" else "this type needs a default")
+    let first = if not in_type:
       Ast.group(default)
     else if many:
       quote:
@@ -106,160 +208,299 @@ macro command(head, body):
       quote:
         None
     else:
-      quote:
-        false
-    let required = not has_default and not many and not optional and t != "Bool"
-    let shown = if has_default:
-      quote:
-        str($start)
-    else:
-      quote:
-        ""
-    let decl = if required:
-      quote:
+      match t:
+        "Bool" -> literal(false)
+        "Int" -> literal(0)
+        "Str" -> literal("")
+        _:
+          quote:
+            0.0
+    if required:
+      self.fields.push!(quote:
         $field: $whole
+      )
+      self.start.push!(quote:
+        $field: $first
+      )
+    else:
+      self.fields.push!(quote:
+        $field: $whole = $first
+      )
+    let me = self.me
+    # With the type and the place of the caller's function, a mistake in it is shown there.
+    let one = if many then ty[0].at(0) else if optional then Ast.group(ty[0..if n == 2 then 1 else n - 2]) else whole
+    let read = quote:
+      let value: $one | UsageErr = $(call(l.by, t))
+    let set = if switch:
+      quote:
+        $me.$field = not given.off
+    else if many:
+      quote:
+        $read
+        if given.first:
+          $me.$field = []
+        $me.$field.push!(value?)
     else:
       quote:
-        $field: $whole = $start
-    fields.push!(decl)
-    specs.push!(quote:
-      Spec(flag: $is_flag, name: $long, short: $short, help: $help, type_name: $t, many: $many, required: $required, default: $shown)
-    )
-    let read = Ast.ident("read_" + t)
-    let value = if many:
-      quote:
-        read_all(specs[$i], given[$i], $read)?
+        $read
+        $me.$field = value?
+    let arm = if switch or l.off.is_empty():
+      set
     else:
       quote:
-        $read(specs[$i], given[$i][given[$i].len() - 1])?
-    let binding = if required:
-      quote:
-        let $field: $whole = $value
+        if given.off:
+          $me.$field = $first
+        else:
+          $set
+    let shown = if in_type or self.own_help or is_empty_list(default):
+      literal("")
     else:
       quote:
-        let $field: $whole = if given[$i].is_empty() then $start else $value
-    lets.push!(binding)
-    values.push!(quote:
-      $field: $field
-    )
+        str($first)
+    let value = if not is_flag then "<" + field.text() + ">" else if switch then "" else if l.by.len() > 0 then last(l.by) else t.lower()
+    self.add!(l, value, many, required, shown, arm)
+
+macro command(head, body):
+  let lines = body.groups()
+  let own_help = lines.any(l => is_token(l.at(0), "ident", "on") and read(l, l.len() - 1).names.any(n => n.text == "--help"))
+  let texts = head.len() == 3 and head.at(1).kind() == "string" and head.at(2).kind() == "string"
+  if not texts and not (own_help and head.len() == 1):
+    Ast.error(head, "write `command Name \"program\" \"what it does\":`")
+  var made = Made(me: Ast.ident("self", ctx: call_site), own_help: own_help, used: if own_help then [] else ["-h", "--help"])
+  for line in lines:
+    let word = line.at(0).text()
+    match word:
+      "on" -> made.on!(line)
+      "flag" | "arg" | "var" -> made.field!(line, word)
+      _ -> Ast.error(line, "expected `flag`, `arg`, `on` or `var`")
+  let name = head.at(0)
+  let me = made.me
+  let specs = made.specs
+  let result = if own_help:
+    quote:
+      Self | UsageErr
+  else:
+    quote:
+      Self | Help | UsageErr
+  let ask = if own_help:
+    quote:
+      ()
+  else:
+    quote:
+      return Help(msg: help($(head.at(1)), $(head.at(2)), specs)) if asks_help(scanned.stop)
   quote:
     struct $name:
-      $..fields
-      fn parse(args: [Str]) -> Self | Help | UsageErr:
+      $..(made.fields)
+      fn parse(args: [Str]) -> $result:
         let specs: [Spec] = [$..specs]
-        let given = scan($(head.at(1)), $(head.at(2)), specs, args)?
-        $..lets
-        $name($..values)
+        let scanned = scan(specs, args)
+        $ask
+        var out = $name($..(made.start))
+        for given in scanned.given:
+          out.read_given!(given) else(e):
+            return explained(e, given)
+        let stop = scanned.stop
+        return stop if stop is UsageErr
+        out
+      fn read_given($me: inout Self, given: Given) -> () | UsageErr:
+        match given.spec:
+          $..(made.arms)
+          _ -> ()
+        ()
 
-# The texts given for each entry of `specs`.
-fn scan(program: Str, about: Str, specs: [Spec], args: [Str]) -> [[Str]] | Help | UsageErr:
-  var out: [[Str]] = specs.map(fn(s: Spec) -> [Str]:
-    []
-  )
-  var i = 0
+fn is_token(a: Ast, kind: Str, text: Str) -> Bool:
+  a.kind() == kind and a.text() == text
+
+fn is_empty_list(all: [Ast]) -> Bool:
+  all.len() == 1 and all[0].kind() == "brackets" and all[0].len() == 0
+
+fn literal(v: Str | Int | Bool) -> Ast:
+  match v:
+    s: Str:
+      quote:
+        $s
+    n: Int:
+      quote:
+        $n
+    b: Bool:
+      quote:
+        $b
+
+fn last(by: [Ast]) -> Str:
+  by[by.len() - 1].text()
+
+# Reads a value, with the function after `by` if there is one
+fn call(by: [Ast], ty: Str) -> Ast:
+  var out = if by.is_empty() then [Ast.ident("read_" + ty)] else by
+  let text = quote:
+    given.value
+  out.push!(Ast.parens([text]))
+  Ast.group(out)
+
+# `line` up to its `:` or to `end`
+fn read(line: Ast, end: Int) -> Line:
+  var l = Line(end: end)
+  var off = false
+  let of_code = line.at(0).text() == "on"
+  let plain = 1 < end and line.at(1).kind() == "ident"
+  var i = if plain then 2 else 1
+  while i < end:
+    let a = line.at(i)
+    i += 1
+    let text = if ["ident", "char", "string", "operator"].contains(a.kind()) then a.text() else ""
+    match a.kind():
+      "char":
+        if text.len() != 1 or text <= " " or text == "-" or text == "=":
+          Ast.error(a, "a flag's letter must be a single ASCII character, and not `-` or `=`")
+        l.add!(Name(text: "-" + text, at: a), off)
+      "string" if text.starts_with("--") and not text.contains(" "):
+        if text.len() == 2 or text.contains("="):
+          Ast.error(a, "a name such as `--port` has no `=`")
+        l.add!(Name(text: text, at: a), off)
+      "string" if l.help == "":
+        l.help = text
+      "ident" if text == "no" and not off and not of_code:
+        off = true
+      "ident" if text == "by" and l.by.is_empty():
+        while i < end and (line.at(i).kind() == "ident" or is_token(line.at(i), "operator", ".")):
+          l.by.push!(line.at(i))
+          i += 1
+        if l.by.is_empty():
+          Ast.error(a, "`by` needs a function")
+      "ident" if of_code and l.value is None:
+        l.value = a
+      "operator" if text == ":" and not of_code:
+        l.end = i - 1
+        break
+      _:
+        Ast.error(a, "this does not belong here; see the start of `std.cli` for what a line can say")
+  if not of_code and l.end == end:
+    Ast.error(line, "expected `: Type` after the name")
+  # The names from the field
+  if plain and not l.names.any(n => n.text.starts_with("--")) and line.at(0).text() != "arg":
+    l.names.push!(Name(text: "--" + line.at(1).text().replace("_", "-"), at: line.at(1)))
+  if off and not l.off.any(n => n.text.starts_with("--")):
+    for n in l.names:
+      if n.text.starts_with("--"):
+        l.off.push!(Name(text: if n.text.starts_with("--no-") then "--" + n.text[5..] else "--no-" + n.text[2..], at: n.at))
+  l
+
+# ------------------------------------------------------------- while the program runs
+
+# The flags and values in `args`, and which entry of `specs` each belongs to
+fn scan(specs: [Spec], args: [Str]) -> Scanned:
+  var out = Scanned()
+  var seen = [false].repeat(specs.len())
+  let digits = specs.any(s => (s.names + " " + s.off).split(" ").any(n => n.len() == 2 and is_digit(n[1])))
   var flags = true
+  var i = 0
   while i < args.len():
     let a = args[i]
     i += 1
     if flags and a == "--":
       flags = false
-    else if flags and a.starts_with("--"):
-      let eq = a.find("=") ?? a.len()
-      let name = a[2..eq]
-      return Help(msg: help(program, about, specs)) if name == "help"
-      let k = specs.position(s => s.flag and s.name == name) else:
-        return UsageErr(msg: "there is no `--" + name + "`")
-      if specs[k].type_name == "Bool":
-        return UsageErr(msg: "`--" + name + "` takes no value") if eq < a.len()
-        out[k].push!("true")
-      else if eq < a.len():
-        out[k].push!(a[eq + 1..])
-      else if i < args.len():
-        out[k].push!(args[i])
-        i += 1
-      else:
-        return UsageErr(msg: "`--" + name + "` needs a value")
-    else if flags and a.len() > 1 and a.starts_with("-") and not (a[1] >= 48 and a[1] <= 57):
+    else if flags and a.len() > 1 and a[0] == 45 and (digits or not is_digit(a[1])):
+      let long = a[1] == 45
       var at = 1
       while at < a.len():
-        # Whole characters, so that the message stays readable
-        var end = at + 1
-        while end < a.len() and a[end] >= 128 and a[end] < 192:
+        # One name. Whole characters, so that the message stays readable
+        var end = if long then a.find("=") ?? a.len() else at + 1
+        while not long and end < a.len() and a[end] >= 128 and a[end] < 192:
           end += 1
-        let short = a[at..end]
+        let flag = if long then a[0..end] else "-" + a[at..end]
         at = end
-        let k = specs.position(s => s.short == short) else:
-          return Help(msg: help(program, about, specs)) if short == "h"
-          return UsageErr(msg: "there is no `-" + short + "`")
-        if specs[k].type_name == "Bool":
-          out[k].push!("true")
+        let k = specs.position(s => has(s.names, flag) or has(s.off, flag)) else:
+          out.stop = UsageErr(msg: "there is no `{flag}`", kind: UNKNOWN, flag: flag)
+          return out
+        let off = not has(specs[k].names, flag)
+        var given = Given(spec: k, flag: flag, off: off, first: not seen[k])
+        if off or specs[k].value == "":
+          if at < a.len() and a[at] == 61:
+            out.stop = UsageErr(msg: "`{flag}` takes no value", kind: EXTRA_VALUE, flag: flag, value: a[at + 1..])
+            return out
         else if at < a.len():
-          out[k].push!(a[at..])
-          break
+          given.value = a[if a[at] == 61 then at + 1 else at..]
+          at = a.len()
         else if i < args.len():
-          out[k].push!(args[i])
+          given.value = args[i]
           i += 1
         else:
-          return UsageErr(msg: "`-" + short + "` needs a value")
+          out.stop = UsageErr(msg: "`{flag}` needs a value", kind: NO_VALUE, flag: flag)
+          return out
+        seen[k] = not off
+        out.given.push!(given)
     else:
       var k = 0
-      while k < specs.len() and (specs[k].flag or not specs[k].many and out[k].len() > 0):
+      while k < specs.len() and (specs[k].names != "" or seen[k] and not specs[k].many):
         k += 1
-      return UsageErr(msg: "unexpected `" + a + "`") if k == specs.len()
-      out[k].push!(a)
+      if k == specs.len():
+        out.stop = UsageErr(msg: "unexpected `{a}`", kind: WRONG_ARGS, value: a)
+        return out
+      out.given.push!(Given(spec: k, flag: specs[k].value, value: a, first: not seen[k]))
+      seen[k] = true
   for k in 0..specs.len():
-    return UsageErr(msg: "missing " + title(specs[k])) if specs[k].required and out[k].is_empty()
+    if specs[k].required and not seen[k]:
+      let name = if specs[k].names == "" then specs[k].value else specs[k].names.split(" ").last() ?? ""
+      out.stop = UsageErr(msg: "missing " + title(name), kind: WRONG_ARGS, flag: name)
+      return out
   out
 
-fn title(s: Spec) -> Str:
-  if s.flag then "`--" + s.name + "`" else "<" + s.name + ">"
+fn has(names: Str, flag: Str) -> Bool:
+  names.split(" ").contains(flag)
 
-fn read_Str(s: Spec, text: Str) -> Str | UsageErr:
+fn is_digit(c: U8) -> Bool:
+  c >= 48 and c <= 57
+
+fn title(flag: Str) -> Str:
+  if flag.starts_with("-") then "`{flag}`" else flag
+
+# An error of a function that read a value, with the flag in front
+fn explained(e: UsageErr, given: Given) -> UsageErr:
+  UsageErr(msg: title(given.flag) + ": " + e.msg, flag: given.flag, value: given.value, reason: e.msg)
+
+# Makes `T | UsageErr` of a function that cannot fail, too.
+fn checked<T>(value: T | UsageErr) -> T | UsageErr:
+  value
+
+fn read_Str(text: Str) -> Str:
   text
 
-fn read_Bool(s: Spec, text: Str) -> Bool | UsageErr:
-  true
-
-fn read_Int(s: Spec, text: Str) -> Int | UsageErr:
+fn read_Int(text: Str) -> Int | UsageErr:
   text.parse_int() else(e):
-    return UsageErr(msg: title(s) + ": " + e.msg)
+    return UsageErr(msg: e.msg)
 
-fn read_F64(s: Spec, text: Str) -> F64 | UsageErr:
+fn read_F64(text: Str) -> F64 | UsageErr:
   text.parse_float() else(e):
-    return UsageErr(msg: title(s) + ": " + e.msg)
+    return UsageErr(msg: e.msg)
 
-fn read_all<T>(s: Spec, given: [Str], f: fn(Spec, Str) -> T | UsageErr) -> [T] | UsageErr:
-  var out = []
-  for text in given:
-    out.push!(f(s, text)?)
-  out
+# No line declares `--help`, so it ends the scan like a flag that does not exist.
+fn asks_help(stop: UsageErr?) -> Bool:
+  stop is UsageErr and stop.kind == UNKNOWN and (stop.flag == "-h" or stop.flag == "--help")
 
 fn help(program: Str, about: Str, specs: [Spec]) -> Str:
   var usage = "usage: " + program + " [options]"
   var left = []
   var right = []
-  for round in 0..2:
+  for flags in [false, true]:
     for s in specs:
-      continue if s.flag != (round == 1)
-      var l = title(s)
-      if s.flag:
-        l = if s.short == "" then "    --" else "-" + s.short + ", --"
-        l += s.name
-        if s.type_name != "Bool":
-          l += " <" + s.type_name.lower() + ">"
+      let is_flag = s.names != ""
+      continue if is_flag != flags
+      var l = s.value
+      var notes: [Str] = []
+      if is_flag:
+        l = (if s.names.starts_with("--") then "    " else "") + s.names.replace(" ", ", ")
+        if s.value != "":
+          l += " <" + s.value + ">"
+        if s.required:
+          notes.push!("required")
       else:
         usage += if s.required then " " + l else if s.many then " [" + l + "...]" else " [" + l + "]"
-      var r = s.help
-      let note = if s.flag and s.required:
-        "required"
-      else if s.default != "" and s.default != "false":
-        "default: " + s.default
-      else:
-        ""
-      if note != "":
-        r += if r == "" then "(" + note + ")" else " (" + note + ")"
+      if s.default != "" and s.default != "false" and s.default != "None":
+        notes.push!("default: " + s.default)
+      if s.off != "":
+        notes.push!("opposite: " + s.off.replace(" ", ", "))
       left.push!(l)
-      right.push!(r)
+      right.push!((s.help + (if notes.is_empty() then "" else " (" + notes.join("; ") + ")")).trim())
   left.push!("-h, --help")
   right.push!("show this text")
   let width = left.fold(0, (w, l) => max(w, l.len()))

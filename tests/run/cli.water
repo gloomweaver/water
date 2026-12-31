@@ -21,6 +21,59 @@ command Login "login" "Needs a flag.":
 command Nothing "nothing" "Takes nothing.":
   flag specs: Bool
 
+# Flags of all kinds
+command All "all" "Has flags of all kinds.":
+  arg to by path_of "where to write": Str?
+  flag invert 'v' "--invert-match" no "the other lines": Bool
+  flag no_config no 'c': Bool
+  flag color no: Bool = true
+  flag number 'n' no 'N' "--plain" "--bare": Bool?
+  flag depth 'd' "--max-depth" "--maxdepth" no by count: Int = -1
+  flag size by cli_size: U64 = 5
+  flag names 'x' no: [Str] = ["a", "b"]
+  flag sizes by count: [Int]
+  flag null '0': Bool
+  flag must: Int
+  var around: Int = 0
+  var all: Bool = false
+  # `self` has what came before, and the caller's names mean what they mean here.
+  on context 'C' "--context" "--around" n by count "lines around a match":
+    self.around = n + EXTRA
+    self.all = false
+  on everything "no limit":
+    self.all = true
+    self.around = self.must
+  on level text "one of a, b":
+    return cli.UsageErr(msg: "no level `{text}`") if text != "a" and text != "b"
+    self.names.push!(text)
+
+const EXTRA = 100
+
+fn count(text: Str) -> Int | cli.UsageErr:
+  let n = text.parse_int() ?? -1
+  return cli.UsageErr(msg: "`{text}` is no count") if n < 0
+  n
+# One that cannot fail
+fn cli_size(text: Str) -> U64:
+  U64(text.len())
+fn path_of(text: Str) -> Str:
+  "./" + text
+
+# With its own help, and so without a text for it
+command Own:
+  arg rest: [Str]
+  var help: Str = ""
+  on help:
+    self.help = "long"
+  on 'h':
+    self.help = "short"
+
+fn all(line: Str) -> Str:
+  match All.parse(if line == "" then [] else line.split(" ")):
+    a: All -> str(a)
+    h: cli.Help -> h.msg
+    e: cli.UsageErr -> str(e)
+
 fn show(line: Str) -> Str:
   match Serve.parse(line.split(" ")):
     s: Serve -> str(s)
@@ -35,3 +88,7 @@ fn main(io: cap Stdio):
   io.print(str(Login.parse([]), Login.parse(["-u", "me"]), Login.parse(["x"])))
   io.print(str(Login.parse(["--help"])))
   io.print(str(Nothing.parse([]), Nothing.parse(["--specs"])))
+  io.print("")
+  for line in ["--must 1", "", "--must 1 -v --no-color -c x", "--must 1 -v --no-invert-match --no-config --config", "--must 1 -n", "--must 1 -nN", "--must 1 --plain -n --bare", "--must=1 --maxdepth=3 -C5", "--must 1 -d=3 --no-max-depth --size four", "--must 1 -xc --names d", "--must 1 -xc --no-names", "--must 1 -xc --no-names -xe", "--must 1 --sizes 1 --sizes 2", "--must 1 -0", "--must 1 -5", "--must 1 --around 2 --everything", "--everything --must 7", "--must 1 --level a --level b", "--must 1 --level c", "--must 1 -C -1", "--must 1 -C=x", "--must 1 -v=1", "--must 1 -nv=1", "--no-color=1", "--nope --size", "--size x --nope", "-C x --nope", "--size", "--must 1 a b", "-C x --help", "--must 1 --config x -- -v", "--help"]:
+    io.print(all(line))
+  io.print(str(Own.parse(["a", "-h"]), Own.parse(["--help", "b"]), Own.parse(["-x"]), Own.parse([])))

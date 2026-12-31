@@ -9,11 +9,15 @@ fixes things.
 
 * `NetError` has a new member, `Untrusted`. A `match` that names every member needs it too.
 * An expression can have at most 500 operators. More than about 900 crashed the compiler.
+* `cli.UsageErr` has more fields, such as `kind` and `flag`. `str(e)` shows them, and `e.msg` is still the message alone.
 * `std.io` has no `join`, `name`, `parent` and `extension` any more. They are in `std.path`, where `extension` is `ext`. `path.parent("a")` is `.`, and not an empty text.
 
 **New:**
 
 * `s[a..]` is the part of a text or a list from `a` to the end.
+* A line of `command` in `std.cli` can say more: `"--name"` for other or several names of a flag, `no` for the opposite such as `--no-color`, and `by size` for a function of yours that reads the value.
+  `on name:` runs code for a flag that is no field, `var` is a field that only this code changes, and `Bool?` tells a flag that was not given from one that is off. `cli.UsageErr` says what is wrong
+  with which flag, for programs with messages of their own. `-p=80` works like `-p80`, and a flag can have a digit as its letter. The start of `std/cli.water` shows it all.
 * `xs.last()` is the last item of a list, or `None`.
 * `xs.append!(ys)` adds all items of another list. Numbers go in as one copy of memory, which is several times faster than a loop.
 * `[x].repeat(n)` is a list with `n` times the same item, and works with longer lists too.
