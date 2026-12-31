@@ -47,8 +47,8 @@ There are programs for Linux (arm64 and x86-64, with glibc 2.39 or newer) and ma
 `xcode-select --install` on macOS. With `clang`, `--release` makes faster programs.
 
 ```sh
-name=water-0.4.0-linux-arm64    # or water-0.4.0-linux-x86-64, or water-0.4.0-macos-arm64
-curl -LO https://github.com/gloomweaver/water/releases/download/v0.4.0/$name.tar.gz
+name=water-0.5.0-linux-arm64    # or water-0.5.0-linux-x86-64, or water-0.5.0-macos-arm64
+curl -LO https://github.com/gloomweaver/water/releases/download/v0.5.0/$name.tar.gz
 tar -xzf $name.tar.gz
 export PATH="$PWD/$name:$PATH"
 ```
@@ -243,8 +243,8 @@ Best of several runs, in a Linux arm64 virtual machine. `water run bench/run.wat
 | `words`: a million small strings, sorted | 0.15 s, 44 MiB | 0.16 s, 47 MiB |
 
 So C is up to 1.3 times as fast. `fib` is the worst case, because it does little except add, and Water checks that every sum fits. Compiling is
-quick: hello world takes 15 ms and makes a program of 91 KiB, and the compiler, about 24,000 lines of Water, compiles itself in 0.3 s without
-`--release`.
+quick: hello world takes 16 ms, and the compiler, about 27,000 lines of Water, compiles itself in 0.4 s without `--release`. With it, hello
+world is a program of 73 KiB.
 
 ## What works, and what does not
 

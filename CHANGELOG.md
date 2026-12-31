@@ -3,130 +3,125 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
-## Unreleased
+## 0.5.0
+
+**This version stops programs that worked before.** Most need a few changes, and each error shows what to write:
+
+| Before | Now |
+| --- | --- |
+| `with fake: Fs:` | `with fake = Fs:` |
+| `const TABLE = comptime(build(256))` | `const TABLE = build(256)` |
+| `arena a:` with a block | `with a = Arena.new()` |
+| `io.join(dir, name)` with `import std.io` | `path.join(dir, name)` with `import std.path` |
 
 **Can stop existing programs from compiling:**
 
+* `with fake: Fs:` is an error. The new form is `with fake = Fs:`, and a capability that exists already needs no type: `with scope = Scope.default()`.
+* `comptime` is gone. `const TABLE = build(256)` computes the value while the program is compiled, without another word, and an error shows what to write in place of the
+  old form. `fields_of<T>()` works in every function, and code for `eval` can have such constants. See [docs/syntax.md](docs/syntax.md#constants).
+* `arena a:` with a block is gone. `with a = Arena.new()` makes an arena that lasts until the end of the block around it, and `in: a` works as before. An error shows what to
+  write, and `arena` is an ordinary name now. See [docs/library.md](docs/library.md#arenas).
+* `catch` is a reserved word, so nothing can have this name any more.
 * `NetError` has a new member, `Untrusted`. A `match` that names every member needs it too.
 * `ProcError` has a new member, `Failed`, for `proc.output`. A `match` that names every member needs it too.
 * An expression can have at most 500 operators. More than about 900 crashed the compiler.
 * `cli.UsageErr` has more fields, such as `kind` and `flag`. `str(e)` shows them, and `e.msg` is still the message alone.
 * `std.io` has no `join`, `name`, `parent` and `extension` any more. They are in `std.path`, where `extension` is `ext`. `path.parent("a")` is `.`, and not an empty text.
-* `comptime` is gone. `const TABLE = build(256)` computes the value while the program is compiled, without another word, and an error shows what to write in place of the
-  old form. `fields_of<T>()` works in every function, and code for `eval` can have such constants. See [docs/syntax.md](docs/syntax.md#constants).
-* `arena a:` with a block is gone. `with a = Arena.new()` makes an arena that lasts until the end of the block around it, and `in: a` works as before. An error shows what to
-  write, and `arena` is an ordinary name now. See [docs/library.md](docs/library.md#arenas).
 
 **Can change what programs do:**
 
 * A constant whose value a function computes is computed once, while the program is compiled. Before, the function ran at each use of the constant.
 * Everything runs from left to right. In `a[f()] = g()`, `a[f()] += g()`, `a[f()].push!(g())`, `append!` and `swap!`, `g` ran before `f`, in `text()[f()..g()]` the
   ends ran before `text`, and arguments with labels ran in the order of the parameters. See [docs/syntax.md](docs/syntax.md).
+* A task has 1 MiB of stack, and may go on in another thread after it waited. C code that keeps something for each thread needs `Scope.threads()`.
+* `http.serve` keeps connections open, and a crash in a handler no longer ends the server. `SIGTERM` and Ctrl+C let its answers finish first.
+* In raw text, `{2,3}` and `{2,}` stand for themselves. They were holes.
 
-**New:**
+### The language
 
-* `x.copy()` is the same value with memory of its own, for example to take it out of an arena. The error for a value that would leave its arena says so, and names the arena.
-* `a.blocks()` and `a.bytes()` say how much an arena has given out, for tests.
-* The last part of a call can give a variable away that the parts before it have read, as in `parts[x.id % 2].put!(x)`. It was the error `E106`. See
-  [docs/syntax.md](docs/syntax.md).
-* `xs[x.id % 2].push!(x)` and `m.set!(x.id, x)` move `x` if nothing uses it afterwards. They copied it, because the index or the key mentions it.
+* **`with fs = Fs:`** is the new form of `with fs: Fs:`, with the functions of a stand-in below it. The old one is an error that shows the new one. A capability that exists already
+  needs no type any more: `with scope = Scope.default()`, `with api = net.limit(connect: "example.com:443")`.
 * `enum When:` with `Auto`, `Never` and `Always` on lines of their own is a type for one of a few names. `match` has to cover all of them, and plain numbers do
   not fit in. See [docs/syntax.md](docs/syntax.md#enums). With `@json` before it, a value is its name as text in JSON.
-* `water lint` and the editor warn when a function takes a bundle of capabilities and uses only one of them, or takes a capability and uses nothing of it. The editor
-  can narrow the signature and everything that has to change with it.
+* A macro whose last parameter is `f: Typed` runs after the item below it has been checked. `node.type()` gives the type of any value in it, as code. See
+  [docs/syntax.md](docs/syntax.md#macros-that-know-types).
+* `Ast.resolve(name)` gives a macro with `Typed` the function, struct or constant that a name stands for.
+* `@fmt(with: tidy)` before a macro names a function that formats the blocks of its calls, for example SQL. It can only move things: if it changes more, crashes or
+  takes too long, the block stays as it is and `water fmt` says why. See [docs/syntax.md](docs/syntax.md#attributes).
 * `s[a..]` is the part of a text or a list from `a` to the end.
-* A line of `command` in `std.cli` can say more: `"--name"` for other or several names of a flag, `no` for the opposite such as `--no-color`, and `by size` for a function of yours that reads the value.
-  `on name:` runs code for a flag that is no field, `var` is a field that only this code changes, and `Bool?` tells a flag that was not given from one that is off. `cli.UsageErr` says what is wrong
-  with which flag, for programs with messages of their own. `-p=80` works like `-p80`, and a flag can have a digit as its letter. The start of `std/cli.water` shows it all.
-* `proc.output(["git", "log"])?` gives what a program writes, and an error with its message if it fails. `Command(words: ..., dir: ..., env: [...])` starts one in
-  another folder or with more in its environment, for `output` and for the new `proc.execute`. See [docs/library.md](docs/library.md#the-rest-of-the-system).
 * `[a, ..xs, b]` is a list with all items of `xs` between two others. See [docs/syntax.md](docs/syntax.md#25-expressions).
-* `xs.last()` is the last item of a list, or `None`.
-* `xs.append!(ys)` adds all items of another list. Numbers go in as one copy of memory, which is several times faster than a loop.
-* `[x].repeat(n)` is a list with `n` times the same item, and works with longer lists too.
 * `catch run(job) else(crash):`, or `catch:` with a block, keeps a crash inside, such as an index out of range. Tasks in it end, cleanups run, and its memory is given back.
   `catch` is a reserved word now. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
 * `catch.limit(max_bytes: 16.mb) f(x) else(crash):`, or with a block, crashes when the code inside has more than that in memory at the same time. `http.Limits(memory: 16.mb)` does the same for
   each request of a server, and answers with the status 500. See [docs/syntax.md](docs/syntax.md#crashes-and-catch).
+* `xs.last()` is the last item of a list, or `None`.
+* `x.copy()` is the same value with memory of its own, for example to take it out of an arena. The error for a value that would leave its arena says so, and names the arena.
+* `a.blocks()` and `a.bytes()` say how much an arena has given out, for tests.
+* `xs.append!(ys)` adds all items of another list. Numbers go in as one copy of memory, which is several times faster than a loop.
+* `[x].repeat(n)` is a list with `n` times the same item, and works with longer lists too.
+* The last part of a call can give a variable away that the parts before it have read, as in `parts[x.id % 2].put!(x)`. It was the error `E106`. See
+  [docs/syntax.md](docs/syntax.md).
+* In raw text, `{2,3}` and `{2,}` stand for themselves and need no doubled braces. An attribute can take raw text: `@name"..."`.
+* In a hole of a raw text, such as `html!:`, an `if` with a block can have an `else`. A macro sees each `else` as a further group in the braces of the hole.
+
+### Tasks
+
+* Tasks are light. `Scope.default()` runs them on as many threads as there are cores, so starting one and switching between them takes well under a microsecond. Before,
+  every task was a thread of the system. Programs stay as they are, with two differences: a task has 1 MiB of stack, and it may go on in another thread after it
+  waited. `Scope.threads()` still gives each task a thread.
+* `Mutex<T>` and `RwLock<T>` hold values that tasks share and change. The new `cap Sync` opens them for the time of a function: `sync.lock(m, f)`, `sync.read(m, f)`,
+  `sync.write(m, f)` and `sync.set(m, value)`. A second lock inside of `f`, printing and sleeping do not compile. A crash in `lock` or `write` breaks the lock until `set`, and one in
+  `read` does not. One long `read` does not hold up the others when a change waits. See [docs/syntax.md](docs/syntax.md#shared-values-cap-sync).
+* `Arc<T>` has a value that many tasks can have without copying it: `Arc.new(value)`, `a.value` and `a.is_same(b)`. A change copies the value first if others have it, too, so a search can go on with
+  the old one while the new one is in the lock already. See [docs/syntax.md](docs/syntax.md#snapshots-arct).
 * `SIGTERM` and Ctrl+C end a program cleanly: `http.serve` finishes its answers and returns, all tasks end the next time they wait, and the cleanups of `scope.on_exit` run.
   `finish` in `http.Limits` says how long the answers may take. The exit code stays that of the signal. See
   [docs/syntax.md](docs/syntax.md#when-the-system-stops-the-program).
 * `scope.cancel()` ends the tasks of a scope the next time they wait, with everything in them, and their cleanups run.
-* `http.serve` answers a request whose handler crashes with the status 500 and goes on. Before, the whole server ended.
-* Tasks are light. `Scope.default()` runs them on as many threads as there are cores, so starting one and switching between them takes well under a microsecond. Before,
-  every task was a thread of the system. Programs stay as they are, with two differences: a task has 1 MiB of stack, and it may go on in another thread after it
-  waited. `Scope.threads()` still gives each task a thread.
-* On macOS, a program that already runs inside the sandbox of something else prints a warning, because the system then does not hold it to its own capabilities. See
-  [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
-* A task whose time is up, or whose data came, gets its turn within a few milliseconds, also next to tasks that compute for a few milliseconds each.
-* Each thread watches the connections of its own tasks, so a server with many open connections uses all cores and answers more requests.
-* A connection of `http.serve` that waits for its next request needs no stack: 10,000 of them take about 20 MB in place of 140, and busy ones are answered faster. See
-  [docs/details.md](docs/details.md#connections-that-wait).
-* A connection that waits has no buffer any more, neither in `net.read` nor in `http.serve`, and the stacks of tasks that ended go back to the system as a whole. How
-  much memory a task and a connection take is in [docs/syntax.md](docs/syntax.md#29-structured-concurrency-cap-scope-and-chant) and
-  [docs/library.md](docs/library.md#web-backends-stdweb).
-* Small values come from a heap of Water's own in place of the system's `malloc`. Programs that make many of them are faster, most need less memory, and more of it goes back to
-  the system after a peak. See [docs/details.md](docs/details.md#how-memory-works).
-* `replace`, and `pop!()` on an `inout` parameter, take the same short time for a value of any size, unless an arena is open.
-* Lists whose items are all known when the program is compiled, such as a `const` table, are a part of the program. Before, each use made such a list again.
-* `build --release` is several times faster for large programs, and faster still after a small change: it compiles a program in parts, and only those that changed. See
-  [docs/details.md](docs/details.md).
-* `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
-* The branches of an `if` or a `match` share their room on the stack, because only one of them runs. A function with hundreds of branches needs no more than one with a few, so
-  tasks take less memory, and a server with many `routes` makes a smaller program.
-* `@fmt(with: tidy)` before a macro names a function that formats the blocks of its calls, for example SQL. It can only move things: if it changes more, crashes or
-  takes too long, the block stays as it is and `water fmt` says why. See [docs/syntax.md](docs/syntax.md#attributes).
-* `std.proof` shows that something is true for all inputs, with the solver Z3. `@proof` stands above a function that says what, `invariant` says what a loop
-  keeps true, and a claim that is wrong comes with values that show it. See [docs/library.md](docs/library.md#proofs-stdproof).
-* `Ast.resolve(name)` gives a macro with `Typed` the function, struct or constant that a name stands for.
-* A macro whose last parameter is `f: Typed` runs after the item below it has been checked. `node.type()` gives the type of any value in it, as code. See
-  [docs/syntax.md](docs/syntax.md#macros-that-know-types).
-* A small function that calls itself, such as a recursive `fib`, is up to 2.5 times as fast in release builds, and its calls can go deeper.
-* Programs of `water run` and `build` are faster where they pass on texts and slices, because Cranelift keeps small values in registers.
-* `std.regex` and SHA-512 check once where they read several bytes next to each other, which makes them 10 to 20% faster in release builds.
-* `text.replace` is more than twice as fast, `upper` and `lower` even more on long texts, and a `Map` grows faster.
-* `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
-* `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
-* `Mutex<T>` and `RwLock<T>` hold values that tasks share and change. The new `cap Sync` opens them for the time of a function: `sync.lock(m, f)`, `sync.read(m, f)`,
-  `sync.write(m, f)` and `sync.set(m, value)`. A second lock inside of `f`, printing and sleeping do not compile. A crash in `lock` or `write` breaks the lock until `set`, and one in
-  `read` does not. One long `read` does not hold up the others when a change waits. See [docs/syntax.md](docs/syntax.md#shared-values-cap-sync).
-* `scope.cancel()` or a crash around `http.serve` left connections open whose task had not begun yet.
-* While all cores were busy, a ready task could be forgotten for seconds: behind a task that computes for long, or in the queue of a thread that went to rest. Now other threads take it.
-* A task that waits at a channel keeps its place when it wakes up and somebody else was faster. It went to the end of the line before, so an unlucky one waited several rounds.
-* Tasks that write to standard error at the same time no longer wait for each other. A line is one system call in place of two.
-* `Arc<T>` has a value that many tasks can have without copying it: `Arc.new(value)`, `a.value` and `a.is_same(b)`. A change copies the value first if others have it, too, so a search can go on with
-  the old one while the new one is in the lock already. See [docs/syntax.md](docs/syntax.md#snapshots-arct).
-* `sched.Random.new(seed)` runs tasks in a random order that the same seed gives again, for tests that look for mistakes between tasks. See
-  [docs/library.md](docs/library.md#finding-the-order-that-goes-wrong).
 * `scope.on_exit(cleanup)` runs a function when the block of the scope ends, also after `return` and `?`: after all tasks, and the last one that was
   registered first. It gives a `Cleanup`, whose `cancel()` takes the function out again. A struct with a `Cleanup` cannot be used any more after
   a `sink` parameter took it, so nothing is closed twice.
-* `path.temp_dir("/tmp")` makes a folder that is removed at the end of the scope, and `path.remove_all` removes a folder with everything in it.
-* HTTPS: `http.get("https://...")`, `post` and `send` check the server's certificate and name. `net.connect_tls` is an encrypted connection for other protocols.
-  Both use the system's own TLS, so programs contain none: the Network framework on macOS, and OpenSSL 3 or 4 on Linux, which has to be installed there. See
-  [docs/library.md](docs/library.md#https).
-* `std.http` sends `User-Agent: water`, unless the request has a header of that name.
+* `std.sched`: `sched.scope(s, workers)` runs tasks in an order that your own code decides. See [docs/library.md](docs/library.md#schedulers-stdsched).
+* `sched.Random.new(seed)` runs tasks in a random order that the same seed gives again, for tests that look for mistakes between tasks. See
+  [docs/library.md](docs/library.md#finding-the-order-that-goes-wrong).
+* A task whose time is up, or whose data came, gets its turn within a few milliseconds, also next to tasks that compute for a few milliseconds each.
+* A task that waits at a channel keeps its place when it wakes up and somebody else was faster. It went to the end of the line before, so an unlucky one waited several rounds.
+* Tasks that write to standard error at the same time no longer wait for each other. A line is one system call in place of two.
+
+### The library
+
+* `std.regex`: regular expressions. `re"\d{4}"` is checked while the program is compiled, `@re"..."` before a struct fills its fields from groups, and `regex.compile` is for
+  patterns from outside, which cannot make a search take forever. See [docs/library.md](docs/library.md#regular-expressions-stdregex).
 * `std.html`: `html!:` writes pages. Tags are checked while the program is compiled, values are escaped for the place where they stand, and what cannot be made
   safe there does not compile. `html.raw` is the way around that. See [docs/library.md](docs/library.md#pages-stdhtml).
-* `std.log`: a log with levels and named values, for people or as JSON. It is a capability, and `test.FakeLog` keeps the entries for a test.
 * `std.web`: a `routes` block for web backends becomes an ordinary function, whose signature says what requests may touch. There are helpers for responses, JSON bodies,
   files from a folder and a log. See [docs/library.md](docs/library.md#web-backends-stdweb).
 * `@json` before a struct adds `to_json()` and `from_json(text)`. A field can be a `Map<Str, T>`.
-* `std.http`: requests have `form` and `cookie`, and responses `with_status`, `with_header` and `with_cookie`. An `HttpErr` can carry headers.
+* HTTPS: `http.get("https://...")`, `post` and `send` check the server's certificate and name. `net.connect_tls` is an encrypted connection for other protocols.
+  Both use the system's own TLS, so programs contain none: the Network framework on macOS, and OpenSSL 3 or 4 on Linux, which has to be installed there. See
+  [docs/library.md](docs/library.md#https).
+* `http.serve` answers a request whose handler crashes with the status 500 and goes on. Before, the whole server ended.
 * `http.serve` keeps connections open for more requests, which makes small ones several times faster. Clients that wait for the end of the connection have to
   send `Connection: close`, or use the `Content-Length`.
+* `std.http`: requests have `form` and `cookie`, and responses `with_status`, `with_header` and `with_cookie`. An `HttpErr` can carry headers.
+* `std.http` sends `User-Agent: water`, unless the request has a header of that name.
+* `std.log`: a log with levels and named values, for people or as JSON. It is a capability, and `test.FakeLog` keeps the entries for a test.
 * `std.time`: moments, dates, spans, formats such as `[day].[month].[year]`, RFC 3339, the dates of HTTP, and time zones.
 * `std.crypto` has SHA-256, SHA-512, HMAC, random bytes, hashes of passwords with Argon2id, and signed values, for cookies. SHA-256 uses the
   instructions that most ARM and newer x86-64 processors have for it.
 * `std.encoding` has hex and base64, and `std.csv` reads and writes tables.
 * `std.gzip` packs and unpacks gzip, zlib and deflate, whole texts and step by step. See [docs/library.md](docs/library.md#packed-data-stdgzip).
-* **`with fs = Fs:`** is the new form of `with fs: Fs:`, with the functions of a stand-in below it. The old one is an error that shows the new one. A capability that exists already
-  needs no type any more: `with scope = Scope.default()`, `with api = net.limit(connect: "example.com:443")`.
-* `std.regex`: regular expressions. `re"\d{4}"` is checked while the program is compiled, `@re"..."` before a struct fills its fields from groups, and `regex.compile` is for
-  patterns from outside, which cannot make a search take forever. See [docs/library.md](docs/library.md#regular-expressions-stdregex).
-* In raw text, `{2,3}` and `{2,}` stand for themselves and need no doubled braces. An attribute can take raw text: `@name"..."`.
-* In a hole of a raw text, such as `html!:`, an `if` with a block can have an `else`. A macro sees each `else` as a further group in the braces of the hole.
-* `water fmt` formats raw text on a line that continues another one, also with blocks in its holes. It left such files alone.
+* `std.proof` shows that something is true for all inputs, with the solver Z3. `@proof` stands above a function that says what, `invariant` says what a loop
+  keeps true, and a claim that is wrong comes with values that show it. See [docs/library.md](docs/library.md#proofs-stdproof).
+* `proc.output(["git", "log"])?` gives what a program writes, and an error with its message if it fails. `Command(words: ..., dir: ..., env: [...])` starts one in
+  another folder or with more in its environment, for `output` and for the new `proc.execute`. See [docs/library.md](docs/library.md#the-rest-of-the-system).
+* A line of `command` in `std.cli` can say more: `"--name"` for other or several names of a flag, `no` for the opposite such as `--no-color`, and `by size` for a function of yours that reads the value.
+  `on name:` runs code for a flag that is no field, `var` is a field that only this code changes, and `Bool?` tells a flag that was not given from one that is off. `cli.UsageErr` says what is wrong
+  with which flag, for programs with messages of their own. `-p=80` works like `-p80`, and a flag can have a digit as its letter. The start of `std/cli.water` shows it all.
+* `path.temp_dir("/tmp")` makes a folder that is removed at the end of the scope, and `path.remove_all` removes a folder with everything in it.
+
+### C
+
 * `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files
   itself, in the sandbox of the operating system. `copies` gives a file the name that a build script would give it. `water fetch` downloads them,
   and is the only command that downloads anything. See [docs/c.md](docs/c.md#libraries-of-a-project).
@@ -137,20 +132,52 @@ fixes things.
 * `Ffi.Sandbox` runs C code in a process of its own, without files, network and the data of the program: `ffi.run(file, decode, memory: 64.mb, time: 1.s)`. If the C code
   crashes, that is an error and not the end of the program. See [docs/c.md](docs/c.md#c-code-in-a-sandbox).
 * `ffi.view(text)` as an argument of a C function gives C the text itself and not a copy. See [docs/c.md](docs/c.md#text).
-* The names of programs in `bins:` can have a `-`.
-* Fewer values are copied. A field that nobody uses again is moved, and so is what a `match`, an `else` or a `for` takes out of a value that nobody else has. `from_json` of
-  a struct with texts no longer copies each of them.
-* Programs are smaller, because the linker leaves out the parts of the runtime that they do not use: hello world has 91 KiB, and 73 KiB with `--release`, in place of 157 and
-  155 on ARM Linux. With `--debug`, everything stays in.
-* `std.json` and `from_json` read texts 16 bytes at a time.
-* `m.get(key)` of a map no longer copies the value, unless it is stored or the map changes while it is in use.
-* `m.set!(key, (m.get(key) ?? 0) + 1)` looks the key up once, and `set!` copies the key only for a new entry. Counting texts takes less than half the time.
+
+### Tools
+
 * `water run --profile` runs a program at almost full speed and says which functions and lines take the most time, with a file for `go tool pprof` and
   speedscope. `water build --profile` makes a program that takes such notes itself. In VS Code, "Profile" above `fn main` shows the times behind the lines.
+* `water lint` and the editor warn when a function takes a bundle of capabilities and uses only one of them, or takes a capability and uses nothing of it. The editor
+  can narrow the signature and everything that has to change with it.
 * `water lsp --no-macros` runs no macros and no C compiler. The VS Code extension uses it in folders that you do not trust, where it showed only
   colors before. Now errors, formatting and definitions work there as well, and a note says which macro did not run.
+* `water fmt` formats raw text on a line that continues another one, also with blocks in its holes. It left such files alone.
+* The names of programs in `bins:` can have a `-`.
+* On macOS, a program that already runs inside the sandbox of something else prints a warning, because the system then does not hold it to its own capabilities. See
+  [docs/permissions.md](docs/permissions.md#the-lockdown-of-the-finished-program).
 
-**Fixed:**
+### Speed, memory and size
+
+* Programs are smaller, because the linker leaves out the parts of the runtime that they do not use: hello world with `--release` has 73 KiB in
+  place of 155 on ARM Linux. With `--debug`, everything stays in.
+* Small values come from a heap of Water's own in place of the system's `malloc`. Programs that make many of them are faster, most need less memory, and more of it goes back to
+  the system after a peak. See [docs/details.md](docs/details.md#how-memory-works).
+* `build --release` is several times faster for large programs, and faster still after a small change: it compiles a program in parts, and only those that changed. See
+  [docs/details.md](docs/details.md).
+* `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
+* A small function that calls itself, such as a recursive `fib`, is up to 2.5 times as fast in release builds, and its calls can go deeper.
+* Programs of `water run` and `build` are faster where they pass on texts and slices, because Cranelift keeps small values in registers.
+* Fewer values are copied. A field that nobody uses again is moved, and so is what a `match`, an `else` or a `for` takes out of a value that nobody else has. `from_json` of
+  a struct with texts no longer copies each of them.
+* `xs[x.id % 2].push!(x)` and `m.set!(x.id, x)` move `x` if nothing uses it afterwards. They copied it, because the index or the key mentions it.
+* `m.get(key)` of a map no longer copies the value, unless it is stored or the map changes while it is in use.
+* `m.set!(key, (m.get(key) ?? 0) + 1)` looks the key up once, and `set!` copies the key only for a new entry. Counting texts takes less than half the time.
+* `replace`, and `pop!()` on an `inout` parameter, take the same short time for a value of any size, unless an arena is open.
+* Lists whose items are all known when the program is compiled, such as a `const` table, are a part of the program. Before, each use made such a list again.
+* The branches of an `if` or a `match` share their room on the stack, because only one of them runs. A function with hundreds of branches needs no more than one with a few, so
+  tasks take less memory, and a server with many `routes` makes a smaller program.
+* `std.regex` and SHA-512 check once where they read several bytes next to each other, which makes them 10 to 20% faster in release builds.
+* `std.json` and `from_json` read texts 16 bytes at a time.
+* `text.replace` is more than twice as fast, `upper` and `lower` even more on long texts, and a `Map` grows faster.
+* Each thread watches the connections of its own tasks, so a server with many open connections uses all cores and answers more requests.
+* A connection of `http.serve` that waits for its next request needs no stack: 10,000 of them take about 20 MB in place of 140, and busy ones are answered faster. See
+  [docs/details.md](docs/details.md#connections-that-wait).
+* A connection that waits has no buffer any more, neither in `net.read` nor in `http.serve`, and the stacks of tasks that ended go back to the system as a whole. How
+  much memory a task and a connection take is in [docs/syntax.md](docs/syntax.md#29-structured-concurrency-cap-scope-and-chant) and
+  [docs/library.md](docs/library.md#web-backends-stdweb).
+* `http.serve` reads a request without copying it: method, address, headers and body are parts of what was read, for as long as the handler runs.
+
+### Fixed
 
 * `assert -x < 0` and `assert [1, 2] == xs` were the error "no variable or function named `assert`".
 * A condition with 200 parts such as `a == 1 and b == 2 and ...` took seconds to compile, because each part looked at all others again.
@@ -168,6 +195,8 @@ fixes things.
 * `out += x` and `join` in a function that was called with `in: a` copied the whole text for each piece, and all copies stayed until the arena ended. 80,000 pieces of
   one letter took 3 GB.
 * `eval` on macOS sometimes said that the worker stopped, for code without a mistake.
+* `scope.cancel()` or a crash around `http.serve` left connections open whose task had not begun yet.
+* While all cores were busy, a ready task could be forgotten for seconds: behind a task that computes for long, or in the queue of a thread that went to rest. Now other threads take it.
 * The compiler and the language server crashed on a generic function or struct that uses itself with a larger type each time, such as
   `fn f<T>(x: T)` with `f([x])` in it. Now this is the error `E119`.
 * The compiler and the language server crashed on code that is nested very deeply, and on expressions with about 1,000 operators. Now the limit is 500 levels,
