@@ -324,10 +324,32 @@ fn stops(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
     return IoError(msg: built.err) if built.code != 0
     for c in cases(sys.fs.read("tests/stop/cases.txt")?):
       jobs.push!(Job(kind: "stop", name: "{c.name} after {c.src.trim()}, {b}", src: "{b}\n{c.name}\n{c.src.trim()}", want: c.want))
+# Sends the signals once the program is ready.
 fn stopped(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let words = j.src.split("\n")
-  let o = sys.proc.capture(["python3", "tests/stop/stop.py", "{set.dir}/stops-{words[0]}", words[1], words[2]], "")?
-  differs(j.want, o.out.trim(), o.err)
+  # The inner shell prints its number and becomes the program, and the outer one prints the code.
+  let script = "sh -c 'echo $$; exec \"$0\" \"$1\" 2>&1' \"$0\" \"$1\" 2>/dev/null; echo \"code $?\""
+  let program = sys.proc.start(["sh", "-c", script, "{set.dir}/stops-{words[0]}", words[1]])?
+  var out = ""
+  while not out.ends_with("\nready\n"):
+    let more = sys.proc.receive(program, 1000, 60.s) else:
+      return "  it is not ready"
+    return "  it ends before it is ready: {out}" if more == ""
+    out += more
+  let id = out.lines()[0]
+  out = ""
+  sys.clock.sleep(100.ms)
+  for signal in words[2].split(" "):
+    let _ = sys.proc.run(["kill", "-{signal}", id])
+    sys.clock.sleep(200.ms)
+  while true:
+    let more = sys.proc.receive(program, 1000, 60.s) else:
+      return "  it does not end"
+    break if more == ""
+    out += more
+  sys.proc.stop(program)
+  let code = out.find("code ") ?? 0
+  differs(j.want, "{out[code..]}{out[0..code]}".trim(), "")
 
 # The certificates of the servers come from a root that only this client is told about.
 fn encrypted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
