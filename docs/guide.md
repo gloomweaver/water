@@ -442,8 +442,7 @@ And this is the new `main.water`:
 import sheet
 
 fn load(path: Str, fs: cap Fs) -> [sheet.Entry] | FsError | sheet.BadLine:
-  let text = fs.read(path)?
-  sheet.parse(text)
+  fs.read(path)? |> sheet.parse
 
 fn main(io: cap Stdio, fs: cap Fs) -> () | FsError | sheet.BadLine:
   let entries = load("minutes.txt")?
@@ -452,6 +451,7 @@ fn main(io: cap Stdio, fs: cap Fs) -> () | FsError | sheet.BadLine:
 ```
 
 * `import sheet` loads `sheet.water` from the same folder. Its names are used with `sheet.` in front. Modules of the library are imported as `std.json`.
+* `x |> f` is the same as `f(x)`, so calls stand in the order in which they run: `load` reads the file and gives its text to `sheet.parse`.
 * `()` is the type for "nothing". If `main` returns an error, the program prints it and ends with the code 1.
 
 ## Capabilities

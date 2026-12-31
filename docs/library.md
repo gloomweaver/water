@@ -379,11 +379,11 @@ routes app(req: http.Request, svc: cap Service) -> http.Response | NoNote | http
   GET "/static/{path..}" -> web.file("static", path, req, svc.static)
 
 fn show(id: Int, notes: cap Notes) -> http.Response | NoNote:
-  web.json(notes.find(id)?.to_json())
+  notes.find(id)?.to_json() |> web.json
 
 fn add(req: http.Request, notes: cap Notes) -> http.Response | http.HttpErr:
   let new = web.read<NewNote>(req)?
-  web.json(notes.add(new.text).to_json()).with_status(201)
+  new.text |> notes.add |> .to_json() |> web.json |> .with_status(201)
 
 fn answer(req: http.Request, svc: cap Service) -> http.Response:
   match app(req):
@@ -590,7 +590,7 @@ strangers wrote.
 | `Key.new()`, `Key.from_text(text)`, `key.text()` | a key for signed values, to store as text |
 | `key.sign(name, value, lasts)`, `key.open(name, signed)` | a value that others keep but cannot change, such as a cookie. Both need `cap Clock` |
 
-Hashes and random bytes are bytes, so `encoding.hex(crypto.sha256(data))` is the way to print one.
+Hashes and random bytes are bytes, so `data |> crypto.sha256 |> encoding.hex` is the way to print one.
 
 ```water
 import std.crypto

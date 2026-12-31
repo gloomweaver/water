@@ -21,20 +21,20 @@ struct Sum:
   sum: Int
 
 routes app(req: http.Request) -> http.Response | http.HttpErr:
-  GET "/greet/{name}" -> greet(name, req)
-  POST "/sum" -> sum(req)
+  GET "/greet/{name}" -> greet(name, req) |> .to_json() |> web.json
+  POST "/sum" -> web.read<Numbers>(req)? |> sum? |> .to_json() |> web.json
 
-fn greet(name: Str, req: http.Request) -> http.Response:
+fn greet(name: Str, req: http.Request) -> Greeting:
   let times = (req.query("times") ?? "").parse_int() ?? 1
-  web.json(Greeting(hello: name, times: times).to_json())
+  Greeting(hello: name, times: times)
 
-fn sum(req: http.Request) -> http.Response | http.HttpErr:
+fn sum(of: Numbers) -> Sum | http.HttpErr:
   var sum = 0
-  for n in web.read<Numbers>(req)?.numbers:
+  for n in of.numbers:
     let more = sum.add(n) else:
       return http.HttpErr(msg: "the sum is too large")
     sum = more
-  web.json(Sum(sum: sum).to_json())
+  Sum(sum: sum)
 
 fn answer(req: http.Request) -> http.Response:
   match app(req):
@@ -52,7 +52,7 @@ fn main(io: cap Stdio, net: cap Net, clock: cap Clock) -> () | NetError:
   http.serve(l, http.Limits(), app, net)
 
 test "adds numbers":
-  let res = answer(http.Request(method: "POST", url: "/sum", body: Numbers(numbers: [1, 2, 3]).to_json()))
+  let res = http.Request(method: "POST", url: "/sum", body: Numbers(numbers: [1, 2, 3]).to_json()) |> answer
   assert Sum.from_json(res.body)?.sum == 6
 
 test "says what is wrong":
