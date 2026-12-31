@@ -329,7 +329,7 @@ fn read_project(l: inout Loader, dir: Str, values: [manifest.Value], sys: cap Sy
     return fail("E136", Pos(file: file, line: 1, col: 1), e.msg)
   let file = add_source(l!, dir + PROJECT, s)
   manifest.read(dir + PROJECT, dir, s, file, values, sys.env)
-fn add_module(l: inout Loader, m: prog.Module, items: [ast.Item], file: Int, own: Macros):
+fn add_module(l: inout Loader, m: sink prog.Module, items: sink [ast.Item], file: Int, own: sink Macros):
   l.p.mods.push!(m)
   if l.host.loose:
     l.items.push!(items)
@@ -573,12 +573,13 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
     for it in items:
       let i = it.kind
       if i is ast.Impl:
-        let done = add_impl(l.p!, m!, i)
+        let done = add_impl(l.p!, m, i)
         if done is Error:
           l.host.errors.push!(done)
+    add_module(l!, m, items, file, own)
   else:
     add_items(l.p!, m!, items)?
-  add_module(l!, m, items, file, own)
+    add_module(l!, m, [], file, own)
   me
 
 # The code of an input takes the variables of those before it, shows its value, and keeps its own variables.
@@ -744,15 +745,19 @@ fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap Syst
   l.done.set!(name, k)
   k
 
-fn add_items(p: inout Prog, m: inout prog.Module, items: [ast.Item]) -> () | Error:
+fn add_items(p: inout Prog, m: inout prog.Module, items: sink [ast.Item]) -> () | Error:
+  var impls = []
   for it in items:
-    add_item(p!, m!, it)?
+    if it.kind is ast.Impl:
+      impls.push!(it)
+    else:
+      add_item(p!, m!, it)?
   # Their structs may stand below them.
-  for it in items:
-    let i = it.kind
-    if i is ast.Impl:
-      add_impl(p!, m!, i)?
-fn add_impl(p: inout Prog, m: inout prog.Module, i: ast.Impl) -> () | Error:
+  for it in impls:
+    match it.kind:
+      i: ast.Impl -> add_impl(p!, m, i)?
+      _ -> ()
+fn add_impl(p: inout Prog, m: prog.Module, i: sink ast.Impl) -> () | Error:
   let name = spelling(i.name)
   let d = m.decls.get(name) else:
     return fail("E101", i.name.pos, "this module declares no struct `{i.name.s}`")
@@ -766,7 +771,7 @@ fn add_impl(p: inout Prog, m: inout prog.Module, i: ast.Impl) -> () | Error:
     prog.in_order(f)?
 
 # Adds one declaration to a module.
-fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
+fn add_item(p: inout Prog, m: inout prog.Module, it: sink ast.Item) -> () | Error:
   match it.kind:
     ast.Import | ast.Impl -> ()
     t: ast.Test -> m.tests.push!(t)
@@ -792,10 +797,11 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
       p.funs.push!(ast.Fun(name: x.name, params: params, ret: tree, body: body))
       m.decls.set!(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
     x: ast.Fun:
+      let k = p.funs.len()
       p.funs.push!(x)
-      declare(m!, x.name, prog.FUN, p.funs.len() - 1)?
+      declare(m!, p.funs[k].name, prog.FUN, k)?
       # Last, so that an editor knows the function anyway
-      return prog.in_order(x)
+      return prog.in_order(p.funs[k])
     c: ast.CapDecl:
       p.caps.push!(prog.Cap(generics: c.generics.map(spelling), funs: c.funs))
       var n = c.name
@@ -824,8 +830,8 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
             add_field(fields!, y)?
           y: ast.Fun:
             return fail("E122", y.name.pos, "function `{y.name.s}` is declared twice") if funs.has(y.name.s)
+            funs.set!(y.name.s, p.funs.len())
             p.funs.push!(y)
-            funs.set!(y.name.s, p.funs.len() - 1)
           y: ast.Attribute:
             return fail("E091", y.call.pos, "no such macro")
           ast.Case -> ()
@@ -953,15 +959,16 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
       g.notes.error!(e)
     var stuck: [Later] = []
     var why: [Error] = []
+    var about = Known(g: g, tops: tops, homes: l.homes, typed_at: l.host.typed_at)
     for x in waiting:
+      about.typed_at = l.host.typed_at
       let item = x.args[x.args.len() - 1]
       let proves = l.p.mods[x.m.module].name == PROOFS
-      let bad = reader.last(g.notes.errors, e => is_in(item, e.pos))
+      let bad = reader.last(about.g.notes.errors, e => is_in(item, e.pos))
       if bad >= 0:
-        why.push!(g.notes.errors[bad])
+        why.push!(about.g.notes.errors[bad])
         stuck.push!(x)
         continue
-      let about = Known(g: g, tops: tops, homes: l.homes, typed_at: l.host.typed_at)
       if proves:
         # Users of a library trust it, as they do without proofs, and need no solver.
         continue if l.p.mods[x.module].lib != ""
@@ -1171,7 +1178,7 @@ fn add_typed(l: inout Loader, about: Known, x: Later, sys: cap System) -> () | E
       l.host.later[i].from = x.from
   let items = made?
   var m = l.p.mods[x.module]
-  add_items(l.p!, m!, items)?
+  add_items(l.p!, m!, items.copy())?
   l.p.mods[x.module] = m
   if x.module < l.items.len():
     for it in items:
@@ -1754,7 +1761,7 @@ fn probe(l: inout Loader, main: Str, q: Question, entry: Int, sys: cap System) -
   let sites = made.done?
   var results = Map()
   if not sites.sites.is_empty():
-    results = run_sites(l!, sites)?
+    results = run_sites(l, sites)?
   # Compiled like the program itself, so that its functions have the same names.
   var probe = emit.Probe(step: emit.FINDS, sym: q.sym, at: q.at, body: before)
   var ts = replace(g.ts!, types.Types())
@@ -1963,7 +1970,7 @@ fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System
   # Compute the constants, then compile again with their values as data. Only then is there debug info.
   var results = Map()
   if not first.sites.is_empty():
-    results = run_sites(l!, first)?
+    results = run_sites(l, first)?
   var ts = replace(g.ts!, types.Types())
   ts.restart!()
   var again = emit.new(ts, results, release)
@@ -1976,7 +1983,7 @@ fn built_with(l: Loader, env: cap Env) -> Str:
   var all = [env.program() ?? "", env.get("PWD") ?? "", stamp(l)]
   all.append!(env.args())
   "data $water_built = align 8 {{ b {emit.quoted(all.join("\n"))}, b 0 }}\n"
-fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
+fn run_sites(l: Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
   var results = Map()
   let where = first.sites[0].pos
   var r = start(first.ir, l.host.in_memory, false) else(e):

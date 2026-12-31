@@ -189,12 +189,13 @@ fn at_once(p: plan.Plan, o: walk.Options, sh: Shared, tasks: Int, sys: cap Searc
   return if first.is_empty() or sh.stop.load() == 1
   sh.pending.store(first.len())
   with scope: Scope = Scope.threads()  # quicker here than light tasks when much is printed
-  for t in 0..tasks:
-    let mine: [Batch] = if t == 0 then first else []
+  for _ in 0..tasks:
+    # The first task gets them all.
+    let mine = replace(first!, [])
     scope.spawn work(p, o, sh, mine)
 
 # One of the tasks: does what is in its own list, and gives away from it while others have nothing to do.
-fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: [Batch], sys: cap Search):
+fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: sink [Batch], sys: cap Search):
   var me = Worker(out: output.Output(alone: false))
   var w = p.re.work()
   var buf = ""  # what is read from the files, one after the other
@@ -346,7 +347,8 @@ fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: 
   hit
 fn mapped(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: Str, path: Str, named: Bool, io: cap Stdio, fs: cap Fs, c: cap pcre.Pcre) -> Bool:
   let coded = encodings.is_coded(p.a.encoding, text)
-  return search.all_of(p, w!, me.out!, if coded then encodings.decoded(p.a.encoding, text) else text, named) if p.multi or coded
+  return search.all_of(p, w!, me.out!, encodings.decoded(p.a.encoding, text), named) if coded
+  return search.all_of(p, w!, me.out!, text, named) if p.multi
   var s = search.start(p, named)
   let zero = s.zero_in!(me.out!, text[0..min(search.PART, text.len())], 0)
   # In steps, so that what was found can be printed in between
@@ -474,7 +476,8 @@ fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: i
   if p.multi or coded:
     while not last:
       last = more(text!, f!, 0, 1.mb, io, fs)? == 0
-    return search.all_of(p, w!, me.out!, if coded then encodings.decoded(p.a.encoding, text) else text, named)
+    return search.all_of(p, w!, me.out!, text, named) if not coded
+    return search.all_of(p, w!, me.out!, encodings.decoded(p.a.encoding, text), named)
   # A small file is searched as a whole.
   if f.file is File and not last and text.len() < search.PART:
     last = more(text!, f!, 0, search.PART - text.len(), io, fs)? == 0
@@ -613,5 +616,5 @@ test "several tasks for one file":
   test.fs.put("uneven", "foo\n".repeat(1.mb / 4) + ("x".repeat(9999) + "\nfoo 2\n").repeat(500))
   for flags in [["-n"], ["-c"], ["-b", "-o"], ["-v", "-n"], ["--stats"], ["--json"], ["-l"], ["-n", "-A1"], ["-m3"], ["-a", "-n"]]:
     for file in ["plain", "zero", "uneven"]:
-      let words = [..flags, "foo", file]
+      let words = [..flags.copy(), "foo", file]
       assert printed(["-j3", "--split-files", ..words], test.fs)? == printed(words, test.fs)?
