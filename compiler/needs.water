@@ -1,0 +1,300 @@
+# What functions need through the ones they call: capabilities that their signatures do not list.
+#
+# `gen` notes where a call finds nothing to pass on. Here these needs go up through the callers, as hidden parameters whose names start
+# with `$`, and here the way down to the use becomes text for errors.
+import reader
+import ast
+import prog
+import types
+import emit
+import reach
+import notes
+import walk
+
+type Pos = reader.Pos
+type Prog = prog.Prog
+
+# One line of the way to a use
+struct Frame:
+  name: Str  # of the function around it
+  pos: Pos
+  note: Str = ""
+# Gives the functions in `g.wants` and their callers one more parameter each, up to wherever something gives it.
+fn spread(p: inout Prog, g: inout emit.Gen):
+  var callers = Map<Int, [Int]>()
+  for i in 0..g.calls.len():
+    let to = g.calls[i].to
+    if not callers.has(to):
+      callers.set!(to, [])
+    callers[to].push!(i)
+  var todo = replace(&g.wants, [])
+  p.why.append!(todo.map(w => prog.Why(fun: w.fun, t: w.t, to: w.to, pos: w.pos)))
+  while not todo.is_empty():
+    let w = (todo.pop!()).expect("one more")
+    continue if not add_param(&p, g.ts, w)
+    for i in callers.get(w.fun) ?? []:
+      let c = g.calls[i]
+      if not c.have.any(h => g.ts.covers(h, w.t) or g.ts.too_much(h, w.t) != ""):
+        p.why.push!(prog.Why(fun: c.by, t: w.t, to: c.to, pos: c.pos))
+        todo.push!(emit.Want(fun: c.by, t: w.t, to: c.to, pos: c.pos))
+# Most functions in between can be found without types: they call another one by its name. Doing that first saves going through the
+# whole program once more. Says whether there was any; `right` says afterwards whether all of it was true.
+fn guess(p: inout Prog, g: inout emit.Gen) -> Bool:
+  # The module of each function that may ask its callers, or -1
+  var home = [-1].repeat(p.funs.len())
+  var own = [-1].repeat(p.funs.len())  # its struct
+  var fixed = [true].repeat(p.funs.len())
+  for m in 0..p.mods.len():
+    for d in p.mods[m].decls.entries:
+      match d.value.kind:
+        prog.FUN:
+          home[d.value.at] = m
+          fixed[d.value.at] = d.key == "main"
+        prog.STRUCT if m > 0:
+          let s = p.structs[d.value.at]
+          for f in s.funs.entries:
+            home[f.value] = m
+            own[f.value] = d.value.at
+            fixed[f.value] = s.impls.any(i => i.names.any(x => x.s == f.key))
+        _ -> ()
+  var have: [[Int]] = []
+  var todo: [emit.Want] = []
+  for f in 0..p.funs.len():
+    var its = []
+    if home[f] > 0:
+      for x in p.funs[f].params:
+        let ty = x.ty else:
+          continue
+        let k = ty.kind
+        if k is ast.CapOf:
+          let t = g.ts.ty_in!(p, ty, types.Env(module: home[f]), x.name.pos)
+          if t is Int and t >= 0:
+            its.append!(g.ts.caps(t))
+    have.push!(its)
+    for t in its:
+      if g.ts.all[t].id != "::Scope" and g.ts.all[t].parts.is_empty():
+        todo.push!(emit.Want(fun: f, t: t, pos: p.funs[f].name.pos))
+  return false if todo.is_empty()
+  var some = false
+  var callers = Map<Int, [emit.Call]>()
+  var given = Map<Int, [Str]>()
+  for f in 0..p.funs.len():
+    continue if home[f] <= 0 or fixed[f]
+    for c in walk.calls_in(p.funs[f]):
+      let to = called_fun(p, home[f], own[f], c) else:
+        continue
+      if not callers.has(to):
+        callers.set!(to, [])
+      callers[to].push!(emit.Call(by: f, to: to, have: have[f], pos: c.pos))
+      given.set!(notes.key(c.pos), c.given)
+  while not todo.is_empty():
+    let w = (todo.pop!()).expect("one more")
+    let name = types.short(g.ts.all[w.t].id)
+    for c in callers.get(w.fun) ?? []:
+      let around = given.get(notes.key(c.pos)) ?? []
+      continue if around.contains("?") or around.contains(name)
+      continue if c.have.any(h => g.ts.covers(h, w.t) or g.ts.too_much(h, w.t) != "")
+      let up = emit.Want(fun: c.by, t: w.t, to: w.fun, pos: c.pos)
+      p.why.push!(prog.Why(fun: c.by, t: w.t, to: w.fun, pos: c.pos))
+      if add_param(&p, g.ts, up):
+        some = true
+        todo.push!(up)
+  some
+fn path_of(ty: ast.Ty) -> Str:
+  match ty.kind:
+    k: ast.Path -> k.name
+    _ -> ""
+fn called_fun(p: Prog, home: Int, own: Int, c: walk.Called) -> Int?:
+  return None if c.name.mark != 0
+  var name = c.name.s
+  let m = c.module
+  if m is ast.Name:
+    if m.s == "self" or c.of != "":
+      var at = own
+      var module = home
+      if m.s != "self":
+        var of = c.of
+        if of.ends_with("()"):
+          let made = p.find(home, of[0..of.len() - 2], 0) else:
+            return None
+          return None if made.decl.kind != prog.FUN
+          of = path_of(p.funs[made.decl.at].ret)
+          module = made.module
+          return None if of == ""
+        let d = p.find(module, of, 0) else:
+          return None
+        return None if d.decl.kind != prog.STRUCT
+        at = d.decl.at
+        module = d.module
+      for f in c.fields:
+        return None if at < 0
+        let x = p.structs[at].fields.position(x => x.name.s == f) else:
+          return None
+        let ty = match p.structs[at].fields[x].ty.kind:
+          k: ast.Path -> k
+          _:
+            return None
+        let d = p.find(module, ty.name, 0) else:
+          return None
+        return None if d.decl.kind != prog.STRUCT
+        at = d.decl.at
+        module = d.module
+      return if at < 0 or module == 0 then None else p.structs[at].funs.get(name)
+    return None if not c.fields.is_empty()
+    name = m.s + "." + name
+  let d = p.find(home, name, 0) else:
+    return None
+  if d.decl.kind == prog.FUN and d.module > 0 then d.decl.at else None
+# Whether each function passes on all that `guess` gave it
+fn right(p: Prog, g: emit.Gen) -> Bool:
+  var used = Map<Str, Bool>()
+  for e in g.edges:
+    if e.name.starts_with("$"):
+      used.set!("{e.by} {e.name}", true)
+  for x in g.owned:
+    return false if x.name.starts_with("$") and not used.has("{x.fun} {x.name}")
+  true
+# Takes back all of `guess`.
+fn forget(p: inout Prog):
+  p.why = []
+  for f in 0..p.funs.len():
+    if p.funs[f].params.any(x => x.name.s.starts_with("$")):
+      p.funs[f].params = p.funs[f].params.filter(x => not x.name.s.starts_with("$"))
+fn add_param(p: inout Prog, ts: types.Types, w: emit.Want) -> Bool:
+  var ps: [ast.Param] = []
+  for x in p.funs[w.fun].params:
+    let t = hidden(x)
+    # The wider one of two is enough.
+    return false if t >= 0 and ts.wider(t, w.t)
+    continue if t >= 0 and ts.wider(w.t, t)
+    ps.push!(x)
+  ps.push!(ast.Param(name: ast.Name(s: "$" + ts.show(w.t), mark: 0, pos: w.pos), ty: ast.Ty(kind: w.t)))
+  p.funs[w.fun].params = ps
+  true
+# The type of a parameter that no signature lists, or -1
+fn hidden(x: ast.Param) -> Int:
+  let ty = x.ty else:
+    return -1
+  let t = ty.kind
+  if t is Int and x.name.s.starts_with("$") then t else -1
+# All that the function `f` needs through others, and through which
+# The way from the function `f` down to the use of `t`
+fn way(p: Prog, g: emit.Gen, f: Int, t: Int) -> [Frame]:
+  var out = []
+  let ss = reach.trace(g, f, t)
+  if not ss.is_empty():
+    for i in 0..ss.len():
+      out.push!(Frame(name: p.funs[ss[i].fun].name.s, pos: ss[i].at, note: if i == ss.len() - 1 then "needs `{g.ts.show(t)[4..]}`" else ""))
+    return out
+  var at = f
+  var seen: [Int] = []
+  while at >= 0 and not seen.contains(at):
+    seen.push!(at)
+    var next = -1
+    for w in p.why:
+      if w.fun == at and g.ts.wider(w.t, t):
+        out.push!(Frame(name: p.funs[at].name.s, pos: w.pos))
+        next = w.to
+        break
+    if next < 0:
+      out.push!(Frame(name: p.funs[at].name.s, pos: use_of(p, g.ts, at, t), note: "needs `{g.ts.show(t)[4..]}`"))
+    at = next
+  out
+# Where the function `f` uses `t` for the first time. If its code does not name it, that is where it lists it.
+fn use_of(p: Prog, ts: types.Types, f: Int, t: Int) -> Pos:
+  let fun = p.funs[f]
+  var ps = []
+  for x in fun.params:
+    let ty = x.ty else:
+      continue
+    let k = ty.kind
+    if k is Int and not x.name.s.starts_with("$") and ts.kind(k) == types.CAP and ts.all[k].id == ts.all[t].id:
+      return used_at(p, f, x.name)
+    if k is ast.CapOf:
+      let own = types.short(ts.all[t].id)
+      # A bundle has a name of its own.
+      ps = if k.path.name == own or k.path.name.ends_with("." + own) then [x] else if ps.is_empty() then [x] else ps
+  if ps.is_empty() then fun.name.pos else used_at(p, f, ps[0].name)
+fn used_at(p: Prog, f: Int, n: ast.Name) -> Pos:
+  for u in walk.of_block(p.funs[f].body):
+    return u.name.pos if u.name.s == n.s
+  n.pos
+# The way of an error, or nothing if it is not about a call
+fn frames(p: Prog, g: emit.Gen, e: reader.Error) -> [Frame]:
+  for m in g.missed:
+    if m.pos == e.pos:
+      let down = way(p, g, m.to, m.t)
+      return [] if down.is_empty()
+      var out = []
+      if m.from.line > 0:
+        out.push!(Frame(name: around(p, m.from).name, pos: m.from, note: "allows `{g.ts.show(m.have).replace("cap ", "")}`"))
+      out.push!(Frame(name: around(p, e.pos).name, pos: e.pos))
+      out.append!(down)
+      return out
+  []
+# The function or test that a place is in, and where that begins
+fn around(p: Prog, at: Pos) -> Frame:
+  var out = Frame(name: "", pos: Pos())
+  for f in p.funs:
+    if f.name.pos.file == at.file and f.name.pos.line <= at.line and f.name.pos.line > out.pos.line:
+      out = Frame(name: f.name.s, pos: f.name.pos)
+  for m in p.mods:
+    for t in m.tests:
+      if t.pos.file == at.file and t.pos.line <= at.line and t.pos.line > out.pos.line:
+        out = Frame(name: "test", pos: t.pos)
+  out
+const FIRST = 4  # how many lines of a long way stay in front of the gap
+const LAST = 3
+# A line of the program, for people
+fn spot(p: Prog, at: Pos) -> Str:
+  let file = p.files[at.file]
+  "{if p.near != "" and file.starts_with(p.near) then file[p.near.len()..] else file}:{at.line}"
+# The way as lines: place, function and code. `texts` are the lines of each file.
+fn stack(p: Prog, texts: [[Str]], fs: [Frame]) -> Str:
+  var cells = []
+  for f in fs:
+    var code = (texts[f.pos.file].get(f.pos.line - 1) ?? "").trim()
+    if code.len() > 60:
+      var end = 57
+      # Not in the middle of a character
+      while end > 0 and code[end] & 0xc0 == 0x80:
+        end -= 1
+      code = code[0..end] + "..."
+    cells.push!([spot(p, f.pos), f.name, code, f.note])
+  let gap = if fs.len() > FIRST + LAST + 1 then fs.len() - FIRST - LAST else 0
+  var wide = [0, 0]
+  for i in 0..cells.len():
+    if gap == 0 or i < FIRST or i >= FIRST + gap:
+      for k in 0..2:
+        wide[k] = max(wide[k], cells[i][k].len())
+  var out = ""
+  for i in 0..cells.len():
+    if gap > 0 and i == FIRST:
+      out += "\n  ... {gap} more calls ..."
+    if gap == 0 or i < FIRST or i >= FIRST + gap:
+      let c = cells[i]
+      out += "\n  " + c[0] + " ".repeat(wide[0] - c[0].len() + 2) + c[1] + " ".repeat(wide[1] - c[1].len() + 2) + c[2]
+      if c[3] != "":
+        out += "   # " + c[3]
+  out
+# An error with the way to the use
+fn explained(p: Prog, g: emit.Gen, texts: [[Str]], e: reader.Error) -> reader.Error:
+  let plain = reader.fail(e.code, e.pos, e.msg.replace("$cap ", ""))
+  let fs = frames(p, g, e)
+  return plain if fs.is_empty()
+  return reader.fail(e.code, e.pos, plain.msg + stack(p, texts, fs)) if e.code == "E135"
+  for m in g.missed:
+    if m.pos == e.pos:
+      let user = fs[fs.len() - 1].name
+      let c = g.ts.show(m.t)[4..]
+      let name = if c.starts_with("Stdio") then "io" else g.ts.all[m.t].name
+      var msg = if m.from.line > 0 then "`{user}` needs more than `{m.name.replace("$cap ", "")}` allows here: `{c}`" else "nobody provides `{c}`, which `{user}` needs"
+      msg += stack(p, texts, fs)
+      if m.from.line == 0:
+        for x in g.edges:
+          if x.name.starts_with("$") == false and g.ts.wider(x.t, m.t) and (x.to == m.to or p.why.any(w => w.to == x.to and fs.any(f => f.pos == w.pos))):
+            msg += "\n  Another call of `{p.funs[x.to].name.s}` gets it from `{x.name}` at {spot(p, x.at)}."
+            break
+        msg += "\n  " + (if fs[0].name == "test" then "P" else "Add `{name}: cap {c}` to `{fs[0].name}`, or p") + "ut `with {name} = ...` in front of the call."
+      return reader.fail(e.code, e.pos, msg)
+  plain

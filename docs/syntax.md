@@ -769,10 +769,10 @@ fn handle_signup(url: Str, svc: cap Service) -> () | NetErr:
 * **Bundle parameters:** If one source has every member still missing, it gives them all. Otherwise the block's sources give single members, and the search goes on outwards for the rest. So a `with clk = Clock:` inside a function that has `svc: cap Service` replaces the clock, and `svc` still gives the rest. `[choice]`
 * **Explicit arguments:** An argument that is written always wins. With labels, any of the trailing capabilities can be given and the others left out.
 * **Ambiguity:** If two sources in the deciding block fit, the call is an error and must name one.
-* **Missing capability:** If no source fits, the error names the missing capability.
+* **Missing capability:** If no source fits and no caller has one either, the error names the missing capability and every call on the way to its use.
 * **Hygiene:** Sources follow the rules for names in macros (section 2.8). A handler that a macro's template binds is not a source for the caller's code, and the caller's capabilities are not sources for calls in the template.
 
-Auto-threading only fills in arguments. The callee's signature still shows every capability, and so does the caller's, because the capability must come from there or from a `with` in its body.
+If the function has no source, it asks its own callers in the same way, without listing the capability. `main` lists all of them. See [permissions.md](permissions.md#from-the-scope).
 
 #### Lexical Handlers (`with`)
 

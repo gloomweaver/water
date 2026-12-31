@@ -1,0 +1,156 @@
+# What functions can reach with the system's capabilities: the addresses, paths and programs in their own code and in the functions they
+# call.
+#
+# `gen` notes each use with the text of its arguments, and each call with the texts it passes on. A text is as in the source, except
+# that `HOLE number END` stands for a parameter of the function, `OPEN` for what only the running program knows, and `URL` at the start
+# says that the rest is a web address. Here the texts go up through the calls. What is not certain becomes `OPEN`, so the result never
+# says less than the truth.
+import emit
+import limits
+import prog
+import rules
+import walk
+import notes
+import reader
+
+type Pos = reader.Pos
+
+const HOLE = "\x01"
+const END = "\x02"
+const OPEN = "\x03"
+const URL = "\x04"
+# The key of a capability that goes somewhere the compiler does not follow
+const ALL = "*"
+const MANY = 16  # how many addresses or paths one capability may have before it counts as any
+
+type Term = emit.Term
+type Reach = emit.Reach
+
+fn hole(k: Int) -> Str:
+  HOLE + str(k) + END
+
+fn solve(p: prog.Prog, g: emit.Gen) -> Reach:
+  var out = Reach(uses: g.reached, calls: g.handed)
+  for x in g.reached:
+    add(&out, x.fun, Term(id: x.id, key: x.key, text: x.text, rule: x.rule))
+  for x in g.owned:
+    for u in walk.of_block(p.funs[x.fun].body):
+      if u.name.s == x.name and u.name.mark == x.mark and not g.fine.has(notes.key(u.name.pos)):
+        for id in x.ids:
+          add(&out, x.fun, Term(id: id, key: ALL, text: "", rule: false))
+  var callers = Map<Int, [Int]>()
+  for i in 0..g.handed.len():
+    let to = g.handed[i].to
+    if not callers.has(to):
+      callers.set!(to, [])
+    callers[to].push!(i)
+  var todo = out.of.keys()
+  while not todo.is_empty():
+    let f = (todo.pop!()).expect("one more")
+    let terms = out.of.get(f) ?? []
+    for i in callers.get(f) ?? []:
+      let c = g.handed[i]
+      var more = false
+      for t in terms:
+        if c.ids.contains(t.id):
+          more = add(&out, c.by, Term(id: t.id, key: t.key, text: filled(t.text, c.args), rule: t.rule)) or more
+      if more:
+        todo.push!(c.by)
+  out
+# Whether that is new
+fn add(r: inout Reach, f: Int, x: Term) -> Bool:
+  var all = r.of.get(f) ?? []
+  var t = x
+  var n = 0
+  for y in all:
+    return false if y.same(t)
+    if y.id == t.id and y.key == t.key:
+      # Nothing says more than that.
+      return false if y.text == OPEN
+      n += 1
+  if n >= MANY or t.text.len() > 300:
+    t.text = OPEN
+    all = all.filter(y => y.id != t.id or y.key != t.key)
+  all.push!(t)
+  r.of.set!(f, all)
+  true
+# A text of a called function, as its caller sees it
+fn filled(text: Str, args: [Str]) -> Str:
+  return text if not text.contains(HOLE)
+  var out = ""
+  var first = true
+  for part in text.split(HOLE):
+    if first:
+      out += part
+      first = false
+      continue
+    let end = part.find(END) ?? 0
+    let k = part[0..end].parse_int() ?? -1
+    out += (args.get(k) ?? OPEN) + part[end + 1..]
+  out
+
+# One step on the way to a use: in the function `fun`
+struct Step:
+  fun: Int
+  at: Pos
+# The way from `f` to the use that made `t` need its limits: the first with the widest of its rules. Nothing if no single use did.
+fn trace(g: emit.Gen, f: Int, t: Int) -> [Step]:
+  let i = g.ts.all[t]
+  for wide in [true, false]:
+    for l in i.limits:
+      let kind = limits.kind_of(i.id, l.key)
+      for r in l.rules:
+        continue if (r == any(kind)) != wide
+        for x in g.reach.of.get(f) ?? []:
+          if x.id == i.id and x.key == l.key:
+            let rule = rule_of(kind, x)
+            if (if rule == "" then any(kind) else rule) == r:
+              var seen = []
+              let out = steps(g, f, x, &seen)
+              return out if not out.is_empty()
+  []
+fn steps(g: emit.Gen, f: Int, x: Term, seen: inout [Str]) -> [Step]:
+  let key = "{f} {x.text}"
+  return [] if seen.contains(key)
+  seen.push!(key)
+  for u in g.reach.uses:
+    return [Step(fun: f, at: u.at)] if u.fun == f and x.same(Term(id: u.id, key: u.key, text: u.text, rule: u.rule))
+  for c in g.reach.calls:
+    if c.by == f and c.ids.contains(x.id):
+      for y in g.reach.of.get(c.to) ?? []:
+        if x.same(Term(id: y.id, key: y.key, text: filled(y.text, c.args), rule: y.rule)):
+          let more = steps(g, c.to, y, &seen)
+          return [Step(fun: f, at: c.at), ..more] if not more.is_empty()
+  []
+fn any(kind: Int) -> Str:
+  match kind:
+    rules.RULE_PATH -> "/**"
+    rules.RULE_HOST -> "*:*"
+    limits.SWITCH -> "true"
+    _ -> ""
+# The rule for one text, or nothing if any value is possible
+fn rule_of(kind: Int, x: Term) -> Str:
+  return "true" if kind == limits.SWITCH
+  var text = if x.text.starts_with(URL) then address(x.text[1..]) else x.text
+  if text.contains(HOLE) or text.contains(OPEN):
+    # The host may be certain, and only the port open.
+    return "" if kind != rules.RULE_HOST or x.rule
+    let at = text.find(":") ?? 0
+    return "" if at == 0 or text[0..at].contains(HOLE) or text[0..at].contains(OPEN)
+    text = text[0..at] + ":*"
+  else if not x.rule and text.contains("*"):
+    return ""
+  return "" if text == "" or kind == rules.RULE_PATH and text.contains("..")
+  let rule = limits.plain(kind, text)
+  if rules.rule_error(kind, rule) == "" then rule else ""
+# `host:port` of a web address whose host is certain
+fn address(url: Str) -> Str:
+  let secure = url.starts_with("https://")
+  return OPEN if not secure and not url.starts_with("http://")
+  let rest = url[(if secure then 8 else 7)..]
+  var end = 0
+  while end < rest.len() and rest[end] != 47 and rest[end] != 63 and rest[end] != 35:
+    end += 1
+  let host = rest[0..end]
+  return OPEN if host == "" or host.contains("@") or host.contains("[") or host.contains(HOLE) or host.contains(OPEN)
+  if host.contains(":") then host else host + (if secure then ":443" else ":80")

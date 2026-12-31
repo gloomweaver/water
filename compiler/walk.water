@@ -16,11 +16,30 @@ struct Use:
   fn key(self) -> Str:
     prog.marked(self.name.s, self.name.mark)
 
+# A call of a function by its name, or by the name of a module or `self` and its own. If a value stands there, `of` is its type, and
+# `fields` lead from it to the one that has the function. `given` has the capabilities that `with` binds around it.
+struct Called:
+  module: Name?
+  of: Str = ""
+  fields: [Str] = []
+  name: Name
+  pos: ast.Pos
+  given: [Str]
+
+# What type a variable seems to have, from `x: T`, `let x = T(...)` or `let x = T.new(...)`
+struct Kind:
+  name: Str
+  of: Str
 struct Walk:
+  all: Bool = false  # whether to look for calls, and not for names
+  kinds: [Kind] = []
   bound: [Name] = []
+  given: [Str] = []
+  calls: [Called] = []
   out: [Use] = []
 
   fn name(self: inout Self, n: Name, change: Bool):
+    return if self.all
     for b in self.bound:
       return if b.mark == n.mark and b.s == n.s
     self.out.push!(Use(name: n, change: change))
@@ -75,6 +94,8 @@ struct Walk:
         self.block!(c.body)
         self.others!(c.other)
       c: ast.Call:
+        if self.all:
+          self.called!(c, e)
         if c.changes:
           self.change!(changed(e))
         # A function of a value can use all of it.
@@ -96,6 +117,42 @@ struct Walk:
       d: ast.Do -> self.block!(d.body)
       _ -> ()
 
+  fn kind(self: inout Self, n: Name, ty: ast.Ty?, value: Expr?):
+    return if not self.all
+    if ty is ast.Ty:
+      let k = ty.kind
+      if k is ast.Path:
+        self.kinds.push!(Kind(name: n.s, of: k.name))
+    else if value is Expr:
+      let c = value.kind
+      if c is ast.Call:
+        let of = type_named(c.of[0])
+        if of != "":
+          self.kinds.push!(Kind(name: n.s, of: of))
+  fn called(self: inout Self, c: ast.Call, e: Expr):
+    let of = match c.of[0].kind:
+      i: ast.Inst -> i.of[0].kind
+      k: _ -> k
+    match of:
+      n: Name:
+        if not self.bound.any(b => b.mark == n.mark and b.s == n.s):
+          self.calls.push!(Called(module: None, name: n, pos: e.pos, given: self.given))
+      m: ast.Member:
+        return if not is_fixed(m.of[0])
+        let n = root(m.of[0]) else:
+          return
+        var of = ""
+        if self.bound.any(b => b.mark == n.mark and b.s == n.s):
+          for k in self.kinds:
+            # The last one is the closest.
+            if k.name == n.s:
+              of = k.of
+          return if of == "" and n.s != "self"
+        var fields = []
+        path(m.of[0], &fields)
+        let name = Name(s: m.name, mark: n.mark, pos: m.at)
+        self.calls.push!(Called(module: n, of: of, fields: fields, name: name, pos: e.pos, given: self.given))
+      _ -> ()
   fn others(self: inout Self, es: [ast.Else]):
     for e in es:
       let k = self.bound.len()
@@ -129,19 +186,24 @@ struct Walk:
     let k = self.bound.len()
     for p in f.params:
       self.bound.push!(p.name)
+      self.kind!(p.name, p.ty, None)
     self.block!(f.body)
     self.leave!(k)
   fn block(self: inout Self, b: [ast.Stmt]):
     let k = self.bound.len()
+    let n = self.given.len()
     for s in b:
       self.stmt!(s)
     self.leave!(k)
+    while self.given.len() > n:
+      self.given.pop!()
   fn stmt(self: inout Self, s: ast.Stmt):
     match s.kind:
       l: ast.Let:
         self.expr!(l.value)
         self.others!(l.other)
         self.bound.push!(l.name)
+        self.kind!(l.name, l.ty, l.value)
       a: ast.Assign:
         self.change!(root(a.target))
         self.expr!(a.target)
@@ -162,13 +224,49 @@ struct Walk:
       w: ast.WithValue:
         self.expr!(w.value)
         self.bound.push!(w.name)
+        self.given.push!(what_it_makes(w))
       w: ast.With:
         for f in w.funs:
           self.fun!(f)
         self.bound.push!(w.name)
+        self.given.push!(w.of.name.split(".").last() ?? "")
       e: Expr -> self.expr!(e)
       _ -> ()
 
+# `lib.Type` for `lib.Type` and `lib.Type.new`, `f()` and `lib.f()` for functions, and otherwise an empty text
+fn type_named(e: Expr) -> Str:
+  match e.kind:
+    n: Name -> if is_type(n.s) then n.s else n.s + "()"
+    m: ast.Member:
+      let front = m.of[0].kind
+      if front is Name:
+        return front.s if is_type(front.s)
+        return front.s + "." + m.name + (if is_type(m.name) then "" else "()")
+      type_named(m.of[0])
+    _ -> ""
+fn is_type(s: Str) -> Bool:
+  s[0] >= 65 and s[0] <= 90
+# The capability that `with name = value` binds, or `?`
+fn what_it_makes(w: ast.WithValue) -> Str:
+  let of = w.of
+  return of.name.split(".").last() ?? "" if of is ast.Path
+  let c = w.value.kind
+  if c is ast.Call:
+    let m = c.of[0].kind
+    if m is ast.Member:
+      let n = m.of[0].kind
+      return n.s if n is Name and (n.s == "Scope" or n.s == "Arena")
+  "?"
+fn path(e: Expr, out: inout [Str]):
+  match e.kind:
+    m: ast.Member:
+      path(m.of[0], &out)
+      out.push!(m.name)
+    _ -> ()
+fn calls_in(f: ast.Fun) -> [Called]:
+  var w = Walk(all: true)
+  w.fun!(f)
+  w.calls
 fn of(e: Expr) -> [Use]:
   var w = Walk()
   w.expr!(e)

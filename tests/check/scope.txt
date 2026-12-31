@@ -1,0 +1,275 @@
+=== nobody wires it
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn main():
+  save()
+--- error E108 4:3
+=== nobody wires it, four calls further down
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn c():
+  save()
+fn b():
+  c()
+fn a():
+  b()
+fn main(io: cap Stdio):
+  a()
+--- error E108 10:3
+=== wired in main, four calls further down
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn b():
+  save()
+fn a():
+  b()
+fn main(fs: cap Fs):
+  a()
+--- ok
+=== only one of two ways has it
+cap Log:
+  fn add(s: Str)
+fn save(log: cap Log):
+  log.add("a")
+fn handle():
+  save()
+fn one():
+  with log = Log:
+    fn add(s: Str):
+      ()
+  handle()
+fn two():
+  handle()
+fn main():
+  one()
+  two()
+--- error E108 16:3
+=== the narrower one in between holds
+fn save(fs: cap Fs.limit(read: "all/**")):
+  let _ = fs.read("all/a")
+fn handle():
+  save()
+fn main(fs: cap Fs):
+  with fs: Fs.limit(read: "data/**") = fs
+  handle()
+--- error E134 7:3
+=== a narrower parameter in between holds
+fn save(fs: cap Fs.limit(read: "all/**")):
+  let _ = fs.read("all/a")
+fn handle(fs: cap Fs.limit(read: "data/**")):
+  let _ = fs.read("data/a")
+  save()
+fn main(fs: cap Fs):
+  handle()
+--- error E134 5:3
+=== a narrower one in a function without a caller
+fn save(fs: cap Fs.limit(read: "all/**")):
+  let _ = fs.read("all/a")
+fn handle(fs: cap Fs.limit(read: "data/**")):
+  save()
+--- error E134 4:3
+=== main has too little
+fn save(fs: cap Fs.limit(read: "all/**")):
+  let _ = fs.read("all/a")
+fn handle():
+  save()
+fn main(fs: cap Fs.limit(read: "data/**")):
+  handle()
+--- error E134 6:3
+=== a function value cannot ask
+fn save(s: Str, fs: cap Fs):
+  let _ = fs.read(s)
+fn main(fs: cap Fs):
+  ["a"].each(s => save(s))
+--- error E108 4:19
+=== a function that needs something is no plain function value
+fn save(s: Str, fs: cap Fs):
+  let _ = fs.read(s)
+fn handle(s: Str):
+  save(s)
+fn main(fs: cap Fs):
+  ["a"].each(handle)
+--- error E100 6:14
+=== a handler takes it from around the `with`
+cap Mail:
+  fn send(s: Str)
+fn save(s: Str, fs: cap Fs):
+  let _ = fs.read(s)
+fn post(mail: cap Mail):
+  mail.send("a")
+fn handle():
+  with mail = Mail:
+    fn send(s: Str):
+      save(s)
+  post()
+fn main():
+  handle()
+--- error E108 13:3
+=== an impl has no callers to ask
+cap Mail:
+  fn send(s: Str)
+struct Disk:
+  n: Int
+fn save(s: Str, fs: cap Fs):
+  let _ = fs.read(s)
+impl Mail for Disk:
+  fn send(self, s: Str):
+    save(s)
+fn main(fs: cap Fs):
+  with mail: Mail = Disk(n: 1)
+  mail.send("a")
+--- error E108 9:5
+=== a task
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn handle():
+  with scope = Scope.default()
+  scope.spawn save()
+fn main():
+  handle()
+--- error E108 7:3
+=== a task asks for a handler that ends too early
+cap Log:
+  fn add(s: Str)
+fn save(log: cap Log):
+  log.add("a")
+fn handle(scope: cap Scope):
+  scope.spawn save()
+fn main():
+  with scope = Scope.default()
+  with log = Log:
+    fn add(s: Str):
+      ()
+  handle()
+--- error E125 12:3
+=== a task and a handler that changes a variable
+cap Log:
+  fn add(s: Str)
+fn save(log: cap Log):
+  log.add("a")
+fn handle():
+  with scope = Scope.default()
+  scope.spawn save()
+fn main():
+  var n = 0
+  with log = Log:
+    fn add(s: Str):
+      n += 1
+  handle()
+--- error E125 13:3
+=== recursion
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn even(n: Int):
+  return if n == 0
+  odd(n - 1)
+fn odd(n: Int):
+  save()
+  even(n - 1)
+fn main():
+  even(4)
+--- error E108 10:3
+=== a generic function
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn each<T>(xs: [T]):
+  for _ in xs:
+    save()
+fn main():
+  each([1])
+--- error E108 7:3
+=== a macro that writes the call
+macro twice(body):
+  quote:
+    $body
+    $body
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn handle():
+  twice:
+    save()
+fn main():
+  handle()
+--- error E108 11:3
+=== after its block
+cap Log:
+  fn add(s: Str)
+fn save(log: cap Log):
+  log.add("a")
+fn handle():
+  if true:
+    with log = Log:
+      fn add(s: Str):
+        ()
+    save()
+  save()
+fn main():
+  handle()
+--- error E108 13:3
+=== hidden by another name
+fn save(fs: cap Fs):
+  let _ = fs.read("a")
+fn handle(fs: cap Fs):
+  let fs = 1
+  save()
+fn main(fs: cap Fs):
+  handle()
+--- error E108 5:3
+=== a use has to be written
+fn handle():
+  let _ = fs.read("a")
+fn main(fs: cap Fs):
+  handle()
+--- error E101 2:11
+=== so has eval
+fn handle() -> Int:
+  eval<Int>("1", caps: []) ?? 0
+fn main(eval: cap Eval):
+  handle()
+--- error E108 2:3
+=== and C
+#import "string.h" as c
+fn handle():
+  let _ = c.strlen("a")
+fn main(ffi: cap Ffi.Unsafe):
+  handle()
+--- error E108 3:11
+=== a scope for tasks
+fn work():
+  ()
+fn begin(scope: cap Scope):
+  scope.spawn work()
+fn handle():
+  begin()
+fn main():
+  handle()
+--- error E108 6:3
+=== a test, which has no fake for programs
+fn save(proc: cap Proc):
+  let _ = proc.run(["a"])
+fn handle():
+  save()
+test "handle":
+  handle()
+--- error E108 6:3
+=== a constant
+fn save(fs: cap Fs) -> Int:
+  let _ = fs.read("a")
+  1
+fn handle() -> Int:
+  save()
+const N = handle()
+fn main(fs: cap Fs):
+  let _ = N
+--- error E108 6:11
+=== the wider one of two needs
+fn one(fs: cap Fs.limit(read: "data/**")):
+  let _ = fs.read("data/a")
+fn all(fs: cap Fs):
+  let _ = fs.read("all/a")
+fn handle():
+  one()
+  all()
+fn main(fs: cap Fs.limit(read: "data/**")):
+  handle()
+--- ok

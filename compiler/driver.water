@@ -11,6 +11,8 @@ import manifest
 import types
 import emit
 import notes
+import needs
+import reach
 import gen
 import cimport
 import clibs
@@ -183,6 +185,7 @@ struct Loader:
   # places from `slot` on, and whether the value of the input is shown
   top: [Node] = []
   modules: [Str] = []
+  values: Bool = false  # whether an editor asks for the types of all values
   slot: Int = 0
   shows: Bool = true
   c_ready: Bool = false  # whether `flags` has what the `c_libs` of the project need
@@ -197,6 +200,8 @@ struct Loader:
     for x in self.host.log:
       if x.call == e.pos:
         note = "\n" + place(self.p, x.m.pos) + ": note: macro `" + x.name + "` is defined here"
+    # The way of a capability has this line too.
+    return place(self.p, e.pos) + ": " + kind + "[" + e.code + "]: " + e.msg + note if e.msg.contains("\n  " + self.p.files[e.pos.file] + ":")
     place(self.p, e.pos) + ": " + kind + "[" + e.code + "]: " + e.msg + "\n  " + line + "\n  " + " ".repeat(max(e.pos.col - 1, 0)) + "^" + note
 
 fn place(p: Prog, pos: Pos) -> Str:
@@ -934,12 +939,9 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
     tops.push!(if file < 0 then empty else if tops.len() == l.homes.len() - 1 and not l.top.is_empty() then l.top[0] else reader.read(l.sources[file].text, file).value_or(empty))
   while not l.host.later.is_empty():
     let waiting = replace(&l.host.later, [])
-    var ts = types.new()
-    ts.loose = true
-    var g = emit.new(ts, Map<Str, emit.Result>(), false)
-    g.notes.on = true
-    g.notes.all_values = true
-    let done = gen.program(&g, l.p, gen.CHECK)
+    let made = checked(&l, gen.CHECK, false, true)
+    let done = made.done
+    var g = made.g
     if done is Error:
       g.notes.error!(done)
     for e in g.ts.errors:
@@ -1740,8 +1742,9 @@ fn probe(l: inout Loader, main: Str, q: Question, entry: Int, sys: cap System) -
   let list = ast.Expr(pos: from, kind: ast.ListOf(items: [first]))
   let shown = ast.Call(of: [ast.Expr(pos: from, kind: ast.Name(s: "str", mark: prog.SYSTEM, pos: from))], args: [ast.Arg(value: list)])
   before.push!(ast.Stmt(pos: from, kind: if q.kind == "text" then first else ast.Expr(pos: from, kind: shown)))
-  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
-  let sites = gen.program(&g, l.p, entry)?
+  let made = checked(&l, entry, false, false)
+  var g = made.g
+  let sites = made.done?
   var results = Map()
   if not sites.sites.is_empty():
     results = run_sites(&l, sites)?
@@ -1814,6 +1817,8 @@ fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, S
   var l = loader(flags, limit)
   l.root = root
   l.host = Host(loose: true, open: open, still: still, later_proofs: judged is Map<Str, Judged>, judged: judged ?? Map())
+  l.values = values
+  l.p.near = if main.starts_with("/") then folder(main) else ""
   let file = path.name(main)
   let settings = file == PROJECT or file == "project.local.water"
   if settings:
@@ -1830,22 +1835,76 @@ fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, S
   for r in l.host.running.values():
     sys.proc.stop(r.child)
   l.host.running = Map()
-  var ts = types.new()
-  ts.loose = true
-  var g = emit.new(ts, Map<Str, emit.Result>(), false)
-  g.notes.on = true
-  g.notes.all_values = values
-  for e in l.host.errors:
-    g.notes.error!(e)
-  for n in l.host.broken:
-    g.notes.broken.set!(n, true)
-  if l.p.mods.len() > 0 and not settings:
-    let done = gen.program(&g, l.p, gen.CHECK)
-    if done is Error:
-      g.notes.error!(done)
+  if l.p.mods.is_empty() or settings:
+    return Look(l: l, g: fresh(l, types.new(), false, false))
+  let made = checked(&l, gen.CHECK, false, false)
+  let done = made.done
+  var g = made.g
+  g.reach = reach.solve(l.p, g)
+  if done is Error:
+    g.notes.error!(done)
   for e in g.ts.errors:
     g.notes.error!(e)
+  var told: [Str] = []
+  var kept = []
+  for e in g.notes.errors:
+    # One function that lacks one capability is one mistake, however many calls need it.
+    var same = false
+    for m in g.missed:
+      if m.pos == e.pos and m.from.line == 0:
+        let home = needs.around(l.p, m.pos)
+        let what = "{home.pos.file} {home.pos.line} {m.t}"
+        same = told.contains(what)
+        told.push!(what)
+        break
+    if not same:
+      kept.push!(needs.explained(l.p, g, lines_of(l), e))
+  g.notes.errors = kept
   Look(l: l, g: g)
+
+# What the compiler makes of the program, once it is known what each function needs
+struct Checked:
+  g: emit.Gen
+  done: gen.Output | Error
+# With `typed`, for macros that want to know types, mistakes are only noted.
+fn checked(l: inout Loader, entry: Int, release: Bool, typed: Bool) -> Checked:
+  var g = fresh(l, types.new(), release, typed)
+  let guessed = needs.guess(&l.p, &g)
+  var done = gen.program(&g, l.p, entry)
+  # A mistake in the program can also come from a wrong guess.
+  var sure = not guessed or done is gen.Output and needs.right(l.p, g)
+  while not sure or not g.wants.is_empty():
+    if sure:
+      # What has nothing to do with capabilities stays wrong. It may have left half a type behind.
+      break if stays(g, done)
+      needs.spread(&l.p, &g)
+      g = fresh(l, replace(&g.ts, types.Types()), release, typed)
+    else:
+      needs.forget(&l.p)
+      sure = true
+      g = fresh(l, types.new(), release, typed)
+    done = gen.program(&g, l.p, entry)
+  if done is Error and not g.notes.on and not l.host.inside:
+    return Checked(g: g, done: needs.explained(l.p, g, lines_of(l), done))
+  Checked(g: g, done: done)
+fn stays(g: emit.Gen, done: gen.Output | Error) -> Bool:
+  done is Error and not ["E105", "E108", "E109", "E134", "E135"].contains(done.code) or g.ts.errors.any(e => e.code == "E119") or g.notes.errors.any(e => e.code == "E119")
+fn fresh(l: Loader, from: sink types.Types, release: Bool, typed: Bool) -> emit.Gen:
+  var ts = from
+  ts.loose = typed or l.host.loose
+  ts.restart!()
+  var g = emit.new(ts, Map<Str, emit.Result>(), release)
+  g.modules = l.modules
+  g.notes.on = typed or l.host.loose
+  g.notes.all_values = typed or l.values
+  if l.host.loose and not typed:
+    for e in l.host.errors:
+      g.notes.error!(e)
+    for n in l.host.broken:
+      g.notes.broken.set!(n, true)
+  g
+fn lines_of(l: Loader) -> [[Str]]:
+  l.sources.map(x => x.text.lines())
 
 # Asks the solver about the proofs of a program that is open in an editor. `host` has their keys and where the answers go.
 fn prove(host: Host, root: Str, flags: [Str], limit: Duration, sys: cap System):
@@ -1873,9 +1932,9 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sy
   if info == DEBUG then code + built_with(l) else code
 # The code of the modules in `l`
 fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System) -> gen.Output | Error:
-  var g = emit.new(types.new(), Map<Str, emit.Result>(), release)
-  g.modules = l.modules
-  let first = gen.program(&g, l.p, entry)?
+  let made = checked(&l, entry, release, false)
+  var g = made.g
+  let first = made.done?
   return first if first.sites.is_empty() and info == NO_INFO
   # Compute the constants, then compile again with their values as data. Only then is there debug info.
   var results = Map()
@@ -2074,8 +2133,7 @@ fn helper_code(l: inout Loader, file: Str, source: Str, sys: cap System) -> Str 
   module(&l, "", "", first, "std/prelude.water", core)?
   let at = add_source(&l, file, source)
   module(&l, "main", "", at, file, source)?
-  var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
-  let made = gen.program(&g, l.p, gen.MAIN)?
+  let made = checked(&l, gen.MAIN, false, false).done?
   let code = made.ir
   code
 

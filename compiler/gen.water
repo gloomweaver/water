@@ -6,6 +6,7 @@ import prog
 import types
 import builtin
 import limits
+import reach
 import rules
 import emit
 import ir
@@ -115,6 +116,13 @@ fn local_of(g: inout Gen, n: Name) -> Local | Error:
     l: Local if l.t == NEVER -> fail("", n.pos, "")
     l: Local -> l
 fn is_local(g: inout Gen, n: Name) -> Bool | Error:
+  # Most are, and then nothing has to be copied to know it.
+  var i = g.fs[g.top].locals.len() - 1
+  while i >= 0:
+    if g.fs[g.top].locals[i].mark == n.mark and g.fs[g.top].locals[i].name == n.s:
+      return true if g.fs[g.top].locals[i].found() and g.fs[g.top].locals[i].t != NEVER
+      break
+    i -= 1
   local_of(&g, n)?.found()
 
 # Records what handlers do with a variable.
@@ -179,6 +187,7 @@ fn note_names(g: inout Gen, us: [Use], start: Int, tail: Bool, names: Bool):
 fn give_out(g: inout Gen, n: Name):
   if n.s != "_":
     g.fs[g.top].locals[(g.fs[g.top].locals.len() - 1)].gives = true
+    g.fs[g.top].locals[(g.fs[g.top].locals.len() - 1)].at = n.pos
 
 # `let` and `var`: ends the statement that began at cleanup `from`, and gives its value to a variable.
 fn declare(g: inout Gen, n: Name, value: sink V, from: Int, changes: Bool):
@@ -1036,7 +1045,11 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
     g.opens.push!(emit.Opened(name: l.name.s, t: v.t, pos: l.value.pos))
   let n = g.fs[g.top].locals.len()
   let life = v.life
+  let said = if not l.changes and l.other.is_empty() then said_of(g, p, l.value) else ""
   declare(&g, l.name, v, from, l.changes)
+  if said != "" and said != reach.OPEN and g.fs[g.top].locals.len() > n:
+    g.fs[g.top].locals[n].said = g.said.len()
+    g.said.push!(said)
   if mixed.on and g.fs[g.top].locals.len() > n:
     g.fs[g.top].locals[n].whole = false
     g.fs[g.top].locals[n].mixed = true
@@ -1489,6 +1502,14 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
   if i.kind == CAP and not fixed.is_empty():
     let more = limits.excess(id, limits.read(id, fixed, pos)?, i.limits)
     return fail("E134", pos, "this needs {more}, which `{g.ts.show(t)}` does not allow") if more != ""
+  let root = walk.root(m.of[0])
+  if root is Name:
+    g.fine.set!(notes.key(root.pos), true)
+  let by = owner_of(g)
+  for a in args:
+    let x = a.value.kind
+    for r in if x is ast.ListOf then x.items else [a.value]:
+      g.reached.push!(emit.Used(fun: by, id: id, key: a.label, text: if x is Bool then "true" else said_of(g, p, r), rule: true, at: r.pos))
   made.push!(ast.Arg(label: "inner", value: m.of[0]))
   g.making = true
   expr(&g, p, Expr(pos: pos, kind: ast.Call(of: [system(pos, id[2..] + "Limit")], args: made)), ANY)
@@ -3889,6 +3910,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
         else if x.mode != ast.SINK or not g.ts.closes(x.t):
           l.id = 0
         l.gives = g.ts.is_cap(x.t)
+        l.at = x.name.pos
         l.task = task
     bind_as(&g, l, g.fs[g.top].locals.len() + 1)
     g.notes.type_at!(x.name.pos, x.name.mark, x.t)
@@ -4538,9 +4560,21 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     return fail("E118", at, "this argument is given twice") if slots[k] >= 0
     slots[k] = i
     to.push!(k)
+  if g.call_mark == 0:
+    var k = g.top
+    while k > 0 and g.fs[k].outer != emit.NO_OUTER and g.fs[k].outer != emit.BY_VAL:
+      k -= 1
+    if g.fs[k].fun >= 0 and g.fs[k].outer != emit.BY_VAL:
+      var have = []
+      for i in k..g.top + 1:
+        for l in g.fs[i].locals:
+          if l.gives and not l.name.starts_with("$"):
+            have.push!(l.t)
+      g.calls.push!(emit.Call(by: g.fs[k].fun, to: f.fun, have: have, pos: pos))
   # Capabilities at the end of the parameter list may be left out.
   let given = vars.env(f.module, f.own)
   let threads = slots.contains(-1)
+  var taken: [emit.Edge] = []  # what the call gets without naming it
   if threads:
     var ends = ps.len()
     while ends > 0 and takes_cap(&g, p, ps[ends - 1], given):
@@ -4591,7 +4625,15 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
         no_handler_changes(&g, walk.changed_arg(args[slots[k]].value))?
     for k in 0..slots.len():
       if slots[k] < 0:
+        # What the language itself needs, such as `eval`, is a use.
+        g.asks = f.module != 0
+        g.for_call = f.fun
         vs[skip + k] = thread(&g, p, want[skip + k].t, ps[skip + k].name.pos, fun.name.s, pos)?
+        for x in replace(&g.gave, []):
+          taken.push!(x)
+          g.edges.push!(emit.Edge(by: owner_of(g), to: f.fun, t: x.t, name: x.name, at: x.at, param: x.param))
+  if not g.for_macro:
+    pass_on(&g, p, f, args, slots, skip, want, taken, pos)
   let in_map = f.own >= 0 and g.ts.is_map(f.own)
   for i in 0..want.len():
     let t = want[i].t
@@ -5141,6 +5183,8 @@ fn call_function(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, am
   let x = done_with(&g, v, f)
   call_value(&g, p, x, args, mem, pos)
 
+fn spot(p: Prog, at: Pos) -> Str:
+  "{p.files[at.file]}:{at.line}"
 # What a binding can give to calls around it
 struct Giver:
   name: Name
@@ -5248,6 +5292,8 @@ fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
 # that one; otherwise its bindings give one capability each. Like a name, a binding is seen only by calls with the same hygiene mark.
 # `to` is where the parameter is declared, if the callee is known.
 fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | Error:
+  let asks = replace(&g.asks, false)
+  let to_fun = replace(&g.for_call, -1)
   let need = g.ts.caps(t)
   var from: [Name?] = []
   for _ in need:
@@ -5267,7 +5313,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
         if g.fs[level].locals[i].mark == g.call_mark and not hidden.contains(g.fs[level].locals[i].name):
           let l = g.fs[level].locals[i]
           hidden.push!(l.name)
-          if l.gives:
+          if l.gives and (not l.name.starts_with("$") or need.any(n => g.ts.wider(l.t, n))):
             s.push!(Giver(name: Name(s: l.name, mark: l.mark, pos: pos), t: l.t))
         i -= 1
       end = start
@@ -5290,7 +5336,9 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
   if not none.is_empty():
     for l in g.fs[g.top].locals:
       let more = if l.gives then g.ts.too_much(l.t, none[0]) else ""
-      return fail("E134", pos, "`{callee}` cannot use `{l.name}`: " + more) if more != ""
+      if more != "" and to_fun >= 0:
+        g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: none[0], from: l.at, name: l.name, have: l.t))
+      return fail("E134", pos, "`{callee}` cannot use `{l.name}`" + (if l.at.line > 0 then " from {spot(p, l.at)}" else "") + ": " + more) if more != ""
     if is_open(g, p, g.fs[g.top].env.module) and not none.any(x => not is_root(g, x)):
       for x in none:
         let why = refused(&g, p, "app", x)?
@@ -5310,6 +5358,23 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
       let s = g.slot!(8 * need.len())
       g.origin.set!(s, need.map(x => [0]))
       return if g.ts.kind(t) == CAP then V(t: t, r: s) else g.val(t, s, 0)
+  if not none.is_empty() and asks and not sealed and not none.any(x => g.is_id(x, "::Scope")) and g.call_mark == 0 and g.fs[level].fun >= 0:
+    for k in level..g.top + 1:
+      for l in g.fs[k].locals:
+        for x in none:
+          continue if not l.gives or l.name.starts_with("$")
+          let more = g.ts.too_much(l.t, x)
+          if more != "":
+            g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: x, from: l.at, name: l.name, have: l.t))
+          return fail("E134", pos, "`{callee}` cannot use `{l.name}` from {spot(p, l.at)}: " + more) if more != ""
+          return fail("E108", pos, "`{callee}` needs `{g.ts.show(x)}`, and `{l.name}` from {spot(p, l.at)} is hidden here by another `{l.name}`") if g.ts.covers(l.t, x)
+    for x in none:
+      g.wants.push!(emit.Want(fun: g.fs[level].fun, t: x, to: to_fun, pos: pos))
+    # This round is thrown away, so any value will do.
+    g.origin.set!("0", need.map(_ => [0]))
+    return V(t: t, r: "0")
+  if not none.is_empty() and to_fun >= 0 and not sealed:
+    g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: none[0]))
   if not none.is_empty():
     return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
   let taken = still_missing(need, from)
@@ -5334,6 +5399,17 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
     g.origin.set!(s, origins)
     return g.val(t, s, 0)
   let names = from.map(n => n.expect("a binding"))
+  for i in 0..names.len():
+    var k = level
+    while k <= g.top:
+      for l in g.fs[k].locals:
+        if l.gives and l.name == names[i].s and l.mark == names[i].mark:
+          g.gave = g.gave.filter(x => x.t != need[i])
+          g.gave.push!(emit.Edge(by: -1, to: -1, t: need[i], name: l.name, at: l.at, param: false))
+          if to_fun < 0:
+            # A function value, or a handler's own capability: nobody knows what it does.
+            g.reached.push!(emit.Used(fun: owner_of(g), id: g.ts.all[need[i]].id, key: "*", text: ""))
+      k += 1
   if g.notes.on and g.notes.types_count:
     let k = notes.key(g.call_at)
     if not g.notes.passes.has(k):
@@ -5635,6 +5711,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
   return fail("E101", pos, "`ffi.view(text)` can only stand directly in the call of a C function, because the pointer is only good as long as the text") if g.is_id(t, prog.FFI_ID) and m == "view"
   return sandbox_method(&g, p, t, m, args, mem, pos) if g.is_id(t, limits.SANDBOX_ID) and (m != "allow" or g.fs[g.top].env.module != 0)
   return sync_method(&g, p, t, b, m, types, args, mem, pos) if g.is_id(t, "::Sync") and (m != "allow" or g.fs[g.top].env.module != 0)
+  follow(&g, p, t, b, m, args)
   let ops = cap_ops(&g, p, t)?
   return on_exit(&g, p, l, ops[0].params, args, pos) if m == "on_exit" and g.is_scope(t)
   if m == "cancel" and g.is_scope(t):
@@ -7501,6 +7578,122 @@ fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
     emit.cut(&g.written, written)
     # Data made during the discarded attempt is gone too.
     g.made.clear!()
+# The text of an expression, as in `reach`
+fn said_of(g: Gen, p: Prog, e: Expr) -> Str:
+  match e.kind:
+    x: ast.Text -> reader.unescape(x.text)
+    x: ast.Num -> x.text
+    x: ast.Joined -> x.parts.map(y => said_of(g, p, y)).join("")
+    x: ast.Bin if x.op == "+" -> said_of(g, p, x.sides[0]) + said_of(g, p, x.sides[1])
+    n: Name:
+      var k = g.top
+      while true:
+        var i = g.fs[k].locals.len() - 1
+        while i >= 0:
+          let l = g.fs[k].locals[i]
+          if l.named(n.s, n.mark):
+            return reach.OPEN if l.mutable
+            return g.said[l.said] if l.said >= 0
+            let by = owner_of(g)
+            return reach.OPEN if by < 0
+            let ps = p.funs[by].params
+            for j in 0..ps.len():
+              return reach.hole(j) if ps[j].name.pos == l.at and ps[j].mode != ast.INOUT
+            return reach.OPEN
+          i -= 1
+        break if k == 0 or g.fs[k].outer == emit.NO_OUTER
+        k -= 1
+      let d = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
+        return reach.OPEN
+      return reach.OPEN if d.decl.kind != prog.CONST
+      match p.consts[d.decl.at].value.kind:
+        x: ast.Text -> reader.unescape(x.text)
+        x: ast.Num -> x.text
+        _ -> reach.OPEN
+    _ -> reach.OPEN
+# Notes what an operation of the system's capability `t` reaches.
+fn follow(g: inout Gen, p: Prog, t: Int, b: Expr, m: Str, args: [ast.Arg]):
+  let root = walk.root(b)
+  if root is Name:
+    g.fine.set!(notes.key(root.pos), true)
+  let by = owner_of(g)
+  let id = g.ts.all[t].id
+  return if by < 0
+  if root is Name:
+    # One that `with` binds is a limit, whose rules count already, or a handler.
+    let at = where_from(g, root)
+    return if at.line > 0 and not p.funs[by].params.any(x => x.name.pos == at)
+  for n in limits.needs(id, m):
+    var words = []
+    for i in n.args:
+      let e = (if i < args.len() then args[i].value else NO_EXPR).kind
+      words.push!(if i >= args.len() then reach.OPEN else if e is ast.ListOf then (if e.items.is_empty() then reach.OPEN else said_of(g, p, e.items[0])) else said_of(g, p, args[i].value))
+    for key in n.keys:
+      g.reached.push!(emit.Used(fun: by, id: id, key: key, text: words.join(":"), at: b.pos))
+# Where the capability with this name comes from, or nothing if that is not clear
+fn where_from(g: Gen, n: Name) -> Pos:
+  var k = g.top
+  while true:
+    var i = g.fs[k].locals.len() - 1
+    while i >= 0:
+      return g.fs[k].locals[i].at if g.fs[k].locals[i].named(n.s, n.mark)
+      i -= 1
+    return Pos() if k == 0 or g.fs[k].outer == emit.NO_OUTER
+    k -= 1
+  Pos()
+# Notes what a call of a function gives to it.
+fn pass_on(g: inout Gen, p: Prog, f: emit.FnRef, args: [ast.Arg], slots: [Int], skip: Int, want: [Param], taken: [emit.Edge], pos: Pos):
+  let by = owner_of(g)
+  var mine: [Pos] = []
+  if by >= 0:
+    mine = p.funs[by].params.map(x => x.name.pos)
+  var ids = []
+  for k in 0..slots.len():
+    continue if slots[k] < 0
+    let e = args[slots[k]].value
+    let t = want[skip + k].t
+    continue if not g.ts.is_cap(t)
+    let root = walk.root(e) else:
+      continue
+    g.fine.set!(notes.key(root.pos), true)
+    let at = where_from(g, root)
+    if at.line == 0 or mine.contains(at):
+      ids.append!(g.ts.caps(t).map(c => g.ts.all[c].id))
+  for x in taken:
+    if mine.contains(x.at):
+      ids.push!(g.ts.all[x.t].id)
+  if by >= 0 and not ids.is_empty():
+    var said = [reach.OPEN].repeat(want.len())
+    for k in 0..slots.len():
+      if slots[k] >= 0 and not g.ts.is_cap(want[skip + k].t):
+        said[skip + k] = said_of(g, p, args[slots[k]].value)
+    if p.mods[f.module].name == "std.http" and p.funs[f.fun].name.s == "send" and ids.contains("::Net"):
+      # It only connects to the host of `url`.
+      ids = ids.filter(x => x != "::Net")
+      var url = reach.OPEN
+      let req = args[max(slots[0], 0)].value.kind
+      if req is ast.Call:
+        for a in req.args:
+          if a.label == "url":
+            url = said_of(g, p, a.value)
+      g.reached.push!(emit.Used(fun: by, id: "::Net", key: "connect", text: reach.URL + url, at: args[max(slots[0], 0)].value.pos))
+    g.handed.push!(emit.Handed(by: by, to: f.fun, ids: ids, args: said, at: pos))
+fn owner_of(g: Gen) -> Int:
+  var k = g.top
+  while k > 0 and g.fs[k].outer != emit.NO_OUTER and g.fs[k].outer != emit.BY_VAL:
+    k -= 1
+  g.fs[k].owner
+# Whether callers of a function can give it capabilities that its signature does not list
+fn can_ask(g: Gen, p: Prog, f: emit.FnRef) -> Bool:
+  let m = p.mods[f.module]
+  return false if g.for_macro or f.module == 0
+  let name = p.funs[f.fun].name.s
+  return false if name == "main" and f.own < 0
+  # A function of an `impl` is called through its capability, whose signature is fixed.
+  if f.own >= 0 and g.ts.kind(f.own) == STRUCT:
+    for x in p.structs[g.ts.all[f.own].decl].impls:
+      return false if x.names.any(n => n.s == name)
+  true
 fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   let f = p.funs[j.f.fun]
   let env = Env(module: j.f.module, names: j.f.names, types: j.f.types, own: j.f.own)
@@ -7511,6 +7704,12 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   var fx = g.fx(ret, env, emit.NO_OUTER)
   if p.session and f.name.s == "main" and j.f.module == p.mods.len() - 1:
     fx.closed = INPUT
+  fx.owner = j.f.fun
+  for x in ps:
+    if g.ts.is_cap(x.t):
+      g.owned.push!(emit.Owned(fun: j.f.fun, name: x.name.s, mark: x.name.mark, ids: g.ts.caps(x.t).map(c => g.ts.all[c].id), t: x.t, lib: p.mods[j.f.module].lib, free: can_ask(g, p, j.f)))
+  if can_ask(g, p, j.f):
+    fx.fun = j.f.fun
   g.push_fx!(fx)
   if g.debug.on or g.probe.step > 0:
     let own = if j.f.own >= 0 then g.ts.show(j.f.own) + "." else ""
@@ -8034,9 +8233,8 @@ struct Output:
 
 fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
   g.at_once = g.at_once or entry == EVAL
-  if p.open:
-    # The first origin lives longer than all others: the program itself, which gives capabilities to functions that take none.
-    let _ = g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: false))
+  # The first origin lives longer than all others: the program itself, which gives capabilities to functions that take none.
+  let _ = g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: false))
   g.testing = entry == TESTS
   let settled = check_grants(&g, p)
   if settled is Error:

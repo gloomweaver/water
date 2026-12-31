@@ -57,6 +57,32 @@ fn fetch_config(path: Str, fs: cap Fs.limit(read: "config/**"), net: cap Net.lim
 * Bundles (`+`), auto-threading and `with` handlers work with limits too. Two limits of one capability are two members of a bundle, so they need names.
 * `get` and the like are functions of `std.http` on top of `Net`.
 
+### From the scope
+
+> One with to rule them all,\
+> One scope to find them,\
+> One main to bring them all,\
+> And in the water bind them.
+
+A function lists the capabilities that its own code uses. One that only calls it lists nothing:
+
+```water
+fn save(n: Note, fs: cap Fs) -> () | FsError:
+  fs.write("{n.name}.txt", n.text)
+
+fn handle(n: Note) -> () | FsError:
+  save(n)
+
+fn main(fs: cap Fs):
+  let _ = handle(Note(name: "a", text: "drip"))
+```
+
+* **Where it comes from:** the innermost place that has one, which is a `with`, then a parameter, then whoever called the function. If nobody has one, it is an error when compiling (`E108`) that shows every call on the way to the use.
+* **`main`** lists everything the program needs.
+* **What cannot ask its callers:** a function of an `impl`, a function used as a value and a constant, because their signatures say all that anybody knows of them. A test has no callers and gets [fakes](tests.md) for what its functions need, also through others. `cap Scope`, `Ffi` and `Eval` are always written down, and so is a limit such as `cap Fs.limit(read: "data/**")`, which makes less of what the callers have.
+* **To choose another one** for a single call, name it in the call if the function lists it, or bind it in front with `with`.
+* **Older code** that passes capabilities on by hand stays valid.
+
 ### Passing
 
 When a capability with the limit H is passed to a parameter with the limit W:
