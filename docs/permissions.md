@@ -22,7 +22,7 @@ What a program, a library and a macro may do, and what holds them to it. The syn
 | `Proc` | other programs, `exit` | `Proc.limit(exec: PROGRAMS)` | `ProcError` |
 | `Clock` | the time, `sleep` | `Clock.limit(monotonic_only: true)` | none |
 | `Rand` | random numbers of the system | none | none |
-| `Ffi.Unsafe` | C code inside the program | none | those of the C code |
+| `Ffi.Unsafe` | C code inside the program | `Ffi.Unsafe.limit(lib: NAMES)` | those of the C code |
 | `Eval` | `eval`, code from outside | none | `EvalError` |
 | `Scope` | tasks, [syntax.md](syntax.md) 2.9 | none | none |
 | `Sync` | values that tasks share, [syntax.md](syntax.md#shared-values-cap-sync) | `Sync.limit(read: true)`, `Sync.limit(write: true)` | none |
@@ -63,6 +63,7 @@ When a capability with the limit H is passed to a parameter with the limit W:
 * W has no limit: allowed. The function takes whatever it gets, and H stays in force.
 * W is narrower than H, or equal: allowed. The function gets W.
 * Otherwise the call is an error, because the function asks for more than the caller has.
+* `Ffi.Unsafe` is different: a function without the limit gets no capability with one, because nothing looks at the limit while the program runs.
 
 ### Checked when compiling
 

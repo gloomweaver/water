@@ -2,6 +2,7 @@
 #
 # Functions, structs of plain members, enum values, simple `#define` constants and names of scalar types come through. Everything
 # else is skipped, and a function that needs something unsupported says so when it is called.
+import std.path
 import reader
 import ast
 import prog
@@ -205,6 +206,7 @@ struct Parser:
   consts: Map<Str, Num> = Map()
   defines: Map<Str, [Tok]> = Map()
   funs: Map<Str, prog.CFun> = Map()
+  lib: Str = ""  # that the header here belongs to
 
   fn is_at(self, s: Str, k: Int) -> Bool:
     let i = self.p + k
@@ -480,7 +482,7 @@ struct Parser:
         else if mac and sym.starts_with("_"):
           sym = sym[1..]
         let all = d.ty.inner
-        self.funs.set!(d.name, prog.CFun(home: "", sym: sym, params: all[1..], ret: all[0], variadic: d.ty.flag))
+        self.funs.set!(d.name, prog.CFun(home: "", sym: sym, params: all[1..], ret: all[0], variadic: d.ty.flag, lib: self.lib))
       if self.sees("{{"):
         self.skip_group!()
         return ()
@@ -495,6 +497,10 @@ struct Parser:
       if self.eat!("__water_pack"):
         self.packed = self.sees("on")
         self.p += 1
+        continue
+      if self.eat!("__water_lib"):
+        self.lib = if self.eat!(";") then "" else self.id()
+        self.p += Int(self.lib != "")
         continue
       match self.declaration!(mac):
         () -> ()
@@ -741,28 +747,50 @@ fn scalar(t: CTy) -> Str:
 
 # ------------------------------------------------------------- headers
 
+# Whose headers are in these folders, or in a file with this name
+struct Owner:
+  lib: Str
+  dirs: [Str]
+  header: Str
+
+  fn has(self, file: Str) -> Bool:
+    let f = path.clean(file)
+    for d in self.dirs:
+      return true if f.starts_with(path.clean(d) + "/") or d == "." and not f.starts_with("/") and not f.starts_with("..")
+    self.header != "" and path.name(f) == self.header
+fn owner(all: [Owner], file: Str) -> Str:
+  for o in all:
+    return o.lib if o.has(file)
+  ""
+
 # Adds the declarations in a header to the tables of the program. `flags` may hold `-I` folders and `-D` definitions.
 # The folder `dir` of the program comes first for `"name.h"` and last for `<name.h>`, so that its headers can include others of the same name.
-fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: Pos, env: cap Env, proc: cap Proc) -> Map<Str, prog.Decl> | IoError:
+fn load(p: inout prog.Prog, header: Str, dir: Str, flags: [Str], home: Str, pos: Pos, owners: [Owner], env: cap Env, proc: cap Proc) -> Map<Str, prog.Decl> | IoError:
   let here = if dir == "" then "." else dir
-  var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c", "-iquote", here, "-idirafter", here]
+  var command = [env.get("CC").value_or("cc"), "-E", "-dD", "-x", "c"]
+  # A header next to the Water code could give any function the name of one from a library. So it says nothing about who has a function, and is not
+  # even found when a library's own header is read.
+  if owners.is_empty():
+    command.append!(["-iquote", here, "-idirafter", here])
   for x in flags:
     if x.starts_with("-I") or x.starts_with("-D"):
       command.push!(x)
   command.push!("-")
-  let out = proc.capture(command, "#include \"{header}\"\n") else(e):
+  let line = if owners.is_empty() then "#include \"{header}\"\n" else "#include <{header}>\n"
+  let out = proc.capture(command, line) else(e):
     return IoError(msg: "cannot run " + e.msg)
   if out.code != 0:
     let errors = out.err.lines().filter(l => l.contains("error"))
     return IoError(msg: "cannot read C header: " + errors.get(0).value_or("the preprocessor failed"))
   var c = Parser(t: [])
-  let order = read_lines(&c, out.out)
+  let order = read_lines(&c, out.out, owners)
   c.all!(env.platform().starts_with("macos"))
   add_all(&p, c, order, home, pos)
 
 # Splits the output of the preprocessor into code and definitions, and returns the names of the latter in order.
-fn read_lines(c: inout Parser, s: Str) -> [Str]:
+fn read_lines(c: inout Parser, s: Str, owners: [Owner]) -> [Str]:
   var order = []
+  var lib = ""
   var code = ""
   for l in s.lines():
     if not l.starts_with("#"):
@@ -775,6 +803,12 @@ fn read_lines(c: inout Parser, s: Str) -> [Str]:
       if n == d.len() or d[n] != 40:
         c.defines.set!(d[0..n], lex(d[n..]))
         order.push!(d[0..n])
+    else if l.starts_with("# ") and not owners.is_empty():
+      let file = l.split("\"")
+      let now = if file.len() > 1 then owner(owners, file[1]) else lib
+      if now != lib:
+        lib = now
+        code += "__water_lib {if lib == "" then ";" else lib}\n"
     else if l.starts_with("#undef "):
       c.defines.remove!(l[7..].trim())
     else if l.starts_with("#pragma pack"):
@@ -839,5 +873,5 @@ fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Valu
   out.set!(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
 fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):
   let params = f.params.map(t => names.fix(t))
-  p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic))
+  p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic, lib: f.lib))
   out.set!(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))

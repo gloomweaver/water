@@ -1339,6 +1339,7 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
   let i = g.ts.all[t]
   let id = if i.kind == CAP then i.id else "::" + limit_name(g, t)
   let known = limits.slots(id)
+  return c_limit(&g, p, m.of[0], t, given, pos) if id == limits.FFI_ID and not short
   return NO_METHOD if known.is_empty() or short and id != "::Stdio"
   let args = if short then [ast.Arg(label: m.name, value: Expr(pos: pos, kind: true))] else given
   let fields = p.structs[g.ts.all[g.ts.struct_of!(p, 0, id[2..] + "Limit", [])].decl].fields
@@ -1375,6 +1376,26 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
   made.push!(ast.Arg(label: "inner", value: m.of[0]))
   g.making = true
   expr(&g, p, Expr(pos: pos, kind: ast.Call(of: [system(pos, id[2..] + "Limit")], args: made)), ANY)
+# `ffi.limit(lib: "sqlite")` only changes the type.
+fn c_limit(g: inout Gen, p: Prog, of: Expr, t: Int, given: [ast.Arg], pos: Pos) -> V | Error:
+  var ls = []
+  for a in given:
+    var rs = []
+    let x = a.value.kind
+    for r in if x is ast.ListOf then x.items else [a.value]:
+      match r.kind:
+        text: ast.Text -> rs.push!(text.text)
+        _:
+          return fail("E133", r.pos, "the compiler checks this limit, so it needs the name of the library as a text")
+    ls.push!(ast.Limit(name: Name(s: a.label, mark: 0, pos: a.value.pos), rules: rs, on: false))
+  let i = g.ts.all[t]
+  let made = limits.read(i.id, ls, pos)?
+  let more = limits.excess(i.id, made, i.limits)
+  return fail("E134", pos, "this needs {more}, which `{g.ts.show(t)}` does not allow") if more != ""
+  let to = g.ts.with_limits!(t, made)
+  var v = expr(&g, p, of, t)?
+  v.t = to
+  v
 fn system(pos: Pos, name: Str) -> Expr:
   Expr(pos: pos, kind: Name(s: name, mark: prog.SYSTEM, pos: pos))
 fn text_of(pos: Pos, s: Str) -> Expr:
@@ -6135,15 +6156,22 @@ fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem:
   let n = f.params.len()
   # The token comes last. Like any capability, it can be left out.
   var args = given
-  if not given.is_empty() and is_token(&g, p, given[given.len() - 1].value)?:
+  var ffi = g.ts.cap_of!(p, 0, prog.FFI, [])
+  if f.lib != "":
+    ffi = g.ts.with_limits!(ffi, [limits.Limit(key: "lib", rules: [f.lib])])
+  g.ts.finish!(p)
+  var token = if given.is_empty() then -1 else token_type(&g, p, given[given.len() - 1].value)?
+  if token >= 0:
     args = given[0..given.len() - 1]
   else:
-    let ffi = g.ts.cap_of!(p, 0, prog.FFI, [])
-    g.ts.finish!(p)
     thread(&g, p, ffi, name, pos)?
   if args.len() < n or args.len() > n and not f.variadic:
     return fail("E118", pos, "`" + name + "` takes " + (if f.variadic then "at least " else "") + str(n) + " argument(s), and then `ffi`")
+  if token >= 0 and g.ts.source([token], ffi) < 0:
+    let why = if f.lib == "" then "; no header of the `c_libs` in project.water declares it" else ""
+    return fail("E134", pos, "`{name}` needs {limits.excess(prog.FFI_ID, g.ts.all[ffi].limits, g.ts.all[token].limits)}, which `{g.ts.show(token)}` does not allow{why}")
   let outer = replace(&g.lent_fns, [])
+  let before = replace(&g.c_token, token)
   var xs = []
   var capable = false
   for i in 0..args.len():
@@ -6161,6 +6189,7 @@ fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem:
     for a in args:
       no_handler_changes(&g, walk.changed_arg(a.value))?
   let lent = replace(&g.lent_fns, outer)
+  g.c_token = before
   for x in lent:
     g.o!("call $rt_cb_push(l {x.slot}, l {str(x.site)}, l {x.value})")
   let waits = p.waits.has(f.sym)
@@ -6198,10 +6227,13 @@ fn is_view(g: inout Gen, p: Prog, m: ast.Member) -> Bool | Error:
   return false if m.name != "view" or not is_place(&g, m.of[0])?
   is_token(&g, p, m.of[0])
 fn is_token(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
+  token_type(&g, p, e)? >= 0
+# The type of a token for C, or -1 for something else
+fn token_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
   let n = e.kind
-  return false if not (n is Name and n.s != "None" or n is ast.Member)
+  return -1 if not (n is Name and n.s != "None" or n is ast.Member)
   let v = expr(&g, p, e, ANY)?
-  g.is_id(v.t, prog.FFI_ID)
+  if g.is_id(v.t, prog.FFI_ID) then v.t else -1
 
 fn call_direct(g: inout Gen, f: prog.CFun, xs: [CArg]) -> V:
   let args = xs.map(x => x.class + " " + x.r).join(", ")
@@ -6319,6 +6351,11 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   if sig.flag or cret < 0 or cs.contains(-1):
     return fail("E132", pos, "this C function pointer has a type that Water cannot offer")
   let skip = if parts.len() > 1 and g.is_id(parts[parts.len() - 2], prog.FFI_ID) then 1 else 0
+  # What C calls gets no more than the function has that calls C.
+  if skip == 1 and g.c_token < 0:
+    thread(&g, p, parts[parts.len() - 2], "a function that C calls", pos)?
+  else if skip == 1 and g.ts.source([g.c_token], parts[parts.len() - 2]) < 0:
+    return fail("E134", pos, "this function takes `{g.ts.show(parts[parts.len() - 2])}`, and the call of C has only `{g.ts.show(g.c_token)}`")
   # An `Int` can hold every C integer up to 32 bits.
   var ok = parts.len() - 1 - skip == n and (g.ts.same(cret, ret) or g.ts.is_int(cret) and g.ts.is_int(ret))
   if ok:
@@ -6846,6 +6883,10 @@ fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
         for t in g.ts.caps(whole):
           let i = g.ts.all[t]
           return fail("E136", path.pos, "`{g.ts.show(t)}` belongs to the program and needs no entry") if i.module != 0 or i.id == "::Scope"
+          if i.id == prog.FFI_ID:
+            for l in i.limits:
+              for r in l.rules:
+                return fail("E136", path.pos, "`c_libs` has no library `{r}`") if not p.c_libs.contains(r)
           var k = 0
           while k < out.caps.len() and g.ts.all[out.caps[k]].id != i.id:
             k += 1
@@ -6947,7 +6988,7 @@ fn given_cap(g: inout Gen, p: Prog, t: Int, whom: Str) -> Int | Error:
 fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var cells = []
   var i = g.ts.all[t]
-  if i.kind == CAP and not i.limits.is_empty():
+  if i.kind == CAP and not i.limits.is_empty() and i.id != prog.FFI_ID:
     let ls = replace(&i.limits, [])
     let name = i.id[2..]
     g.uses_limit!(name)

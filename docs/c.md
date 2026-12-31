@@ -115,6 +115,31 @@ Nobody has to trust an archive for unpacking and compiling it:
 
 **The finished program runs that C code**, with everything that [C code can reach](#what-c-code-can-reach).
 
+#### Only one library
+
+`Ffi.Unsafe.limit(lib: "shape")` allows the functions of that entry in `c_libs`, and no others. It works in `caps`, in signatures, and as
+`ffi.limit(lib: "shape")`:
+
+```water
+libs:
+  drawing:
+    caps: [Ffi.Unsafe.limit(lib: "shape")]
+```
+
+```water
+#import "shape.h" as c
+
+fn area(w: Int, h: Int, ffi: cap Ffi.Unsafe.limit(lib: "shape")) -> Int:
+  c.area(w, h)
+```
+
+* **It only binds Water code.** The C code of the library can still do everything that [C code can do](#what-c-code-can-reach), and `ffi.store` writes to any
+  address.
+* The compiler checks each call, so nothing is left to do when the program runs. Such a capability cannot be passed on as a whole `Ffi.Unsafe`.
+* **Which functions a library has:** those that its own headers declare. For an installed library, this is the one with its name, such as
+  `sqlite3.h` for `system: "sqlite3"`.
+* A header of your own next to the Water file does not count, even if it includes that of the library. What it declares needs all of `Ffi.Unsafe`.
+
 ### Your own C code
 
 In a project, `path:` compiles it:

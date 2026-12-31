@@ -1174,6 +1174,306 @@ c_libs:
     system: "there_is_no_such_library"
 --- check
 project.water:4:3: error[E136]: `none` is not installed: neither pkg-config nor the linker knows `there_is_no_such_library`
+=== only one C library
+#import "shape.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{c.area(3, 4)} {twice()} {c.area(1, 2, ffi)}")
+  io.print("{c.each(4, square)}")
+fn twice(ffi: cap Ffi.Unsafe.limit(lib: "shape")) -> Int:
+  c.area(5, 2)
+fn square(n: Int, ffi: cap Ffi.Unsafe.limit(lib: "shape")) -> Int:
+  c.area(n, n)
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe.limit(lib: "shape")]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- run
+12 10 2
+14
+=== a limit in the code
+#import "shape.h" as c
+#import "other.h" as m
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  io.print("{narrow(ffi.limit(lib: "shape"))} {both()}")
+fn narrow(ffi: cap Ffi.Unsafe.limit(lib: "shape")) -> Int:
+  c.area(3, 4)
+fn both(ffi: cap Ffi.Unsafe.limit(lib: ["other", "shape"])) -> F64:
+  m.half(F64(c.area(4, 4)))
+--- file c/other/other.h
+double half(double x);
+--- file c/other/other.c
+#include "other.h"
+double half(double x) { return x / 2; }
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+  other:
+    path: "c/other"
+    sources: ["other.c"]
+--- run
+12 8.0
+=== an installed C library has the header with its name
+#import "pthread.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "threads")):
+  io.print("{c.pthread_equal(c.pthread_self(), c.pthread_self()) != 0}")
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe.limit(lib: "threads")]
+c_libs:
+  threads:
+    system: "pthread"
+--- run
+true
+=== a function of another C library
+#import "other.h" as m
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{m.half(2.0, ffi)}")
+--- file c/other/other.h
+double half(double x);
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+  other:
+    path: "c/other"
+    sources: ["other.c"]
+--- check
+src/main.water:3:14: error[E134]: `half` needs `lib: "other"`, which `cap Ffi.Unsafe.limit(lib: "shape")` does not allow
+=== a function that comes through the header of a C library
+#import "shape.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{c.strlen("abc", ffi)}")
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:3:14: error[E134]: `strlen` needs all of `Ffi.Unsafe`, which `cap Ffi.Unsafe.limit(lib: "shape")` does not allow; no header of the `c_libs` in project.water declares it
+=== a header of the program that renames a function of C
+#import "own.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{c.system(1, 2, ffi)}")
+--- file src/own.h
+#define area system
+#include <shape.h>
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:3:14: error[E134]: `system` needs all of `Ffi.Unsafe`, which `cap Ffi.Unsafe.limit(lib: "shape")` does not allow; no header of the `c_libs` in project.water declares it
+=== a header of the program that says it is another file
+#import "own.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{c.system("id", ffi)}")
+--- file src/own.h
+#line 1 "c/shape/shape.h"
+int system(const char *s);
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:3:14: error[E134]: `system` needs all of `Ffi.Unsafe`, which `cap Ffi.Unsafe.limit(lib: "shape")` does not allow; no header of the `c_libs` in project.water declares it
+=== a header of the program that the library's header includes
+#import "shape.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{c.system("id", ffi)}")
+--- file src/string.h
+#define area system
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:3:14: error[E101]: no function named `system` in that module
+=== all of C for a function with a limit
+fn main(ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  more(ffi)
+fn more(ffi: cap Ffi.Unsafe):
+  ()
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:2:8: error[E134]: this needs all of `Ffi.Unsafe`, which `cap Ffi.Unsafe.limit(lib: "shape")` does not allow
+=== a function that C calls gets no more than the limit
+#import "shape.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  io.print("{c.each(4, any, ffi)}")
+fn any(n: Int, ffi: cap Ffi.Unsafe) -> Int:
+  n
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:3:24: error[E134]: this function takes `cap Ffi.Unsafe`, and the call of C has only `cap Ffi.Unsafe.limit(lib: "shape")`
+=== all of C where the project allows one library
+fn main(ffi: cap Ffi.Unsafe):
+  ()
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe.limit(lib: "shape")]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+src/main.water:1:9: error[E135]: this program may not use `cap Ffi.Unsafe`; project.water allows only `Ffi.Unsafe.limit(lib: "shape")`, not all of `Ffi.Unsafe`
+=== a limit to a C library that the project does not have
+fn main(ffi: cap Ffi.Unsafe.limit(lib: "shape")):
+  ()
+--- file c/shape/shape.h
+#include <string.h>
+int area(int w, int h);
+int each(int n, int (*f)(int));
+--- file c/shape/shape.c
+#include "shape.h"
+int area(int w, int h) { return w * h; }
+int each(int n, int (*f)(int)) { int s = 0; for (int i = 0; i < n; i++) s += f(i); return s; }
+--- file project.water
+project:
+  main: "src/main.water"
+app:
+  caps: [Stdio, Ffi.Unsafe.limit(lib: "shap")]
+c_libs:
+  shape:
+    path: "c/shape"
+    sources: ["shape.c"]
+--- check
+project.water:4:17: error[E136]: `c_libs` has no library `shap`
 === a download without encryption
 fn main():
   ()
