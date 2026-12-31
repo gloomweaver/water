@@ -125,10 +125,10 @@ fn reply(body: Str, kind: Str) -> Response:
   Response(headers: [Header(name: "Content-Type", value: kind)], body: body)
 
 fn get(url: Str, net: cap Net) -> Response | HttpErr | NetError:
-  send(Request(url: url), Limits(), net)
+  send(Request(url: url), Limits())
 
 fn post(url: Str, body: Str, kind: Str, net: cap Net) -> Response | HttpErr | NetError:
-  send(Request(method: "POST", url: url, headers: [Header(name: "Content-Type", value: kind)], body: body), Limits(), net)
+  send(Request(method: "POST", url: url, headers: [Header(name: "Content-Type", value: kind)], body: body), Limits())
 
 # Any status is a success here, also 404 and 500.
 fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
@@ -146,14 +146,14 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   # Closes it also if this task is ended.
   with scope = Scope.default()
   scope.on_exit net.close(conn)
-  exchange(conn, head, req, limits, net)
+  exchange(conn, head, req, limits)
 
-fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
+fn exchange(conn: Conn, head: Str, req: Request, limits: Limits) -> Response | HttpErr | NetError:
   # A server may answer and close before it has read everything. Its answer counts then.
   var out = head
-  let sent = send_all(conn, &out, req.body, net)
+  let sent = send_all(conn, &out, req.body)
   var from = Input(conn: conn)
-  match read_response(&from, req.method, limits, net):
+  match read_response(&from, req.method, limits):
     res: Response -> res
     e: HttpErr -> e
     e: NetError:
@@ -172,7 +172,7 @@ fn send_all(conn: Conn, out: inout Str, body: Str, net: cap Net) -> () | NetErro
 fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -> Response | HttpErr | NetError:
   while true:
     var headers = []
-    let head = match read_head(&from, &headers, net):
+    let head = match read_head(&from, &headers):
       h: Head -> h
       None:
         return HttpErr(msg: "the server closed the connection without an answer")
@@ -195,8 +195,8 @@ fn read_response(from: inout Input, method: Str, limits: Limits, net: cap Net) -
         body = match body_length(own, limits.body):
           e: HttpErr:
             return e
-          n: Int -> if n < 0 then read_chunks(&from, limits.body, net)? else take(&from, n, net)?
-          None -> read_rest(&from, limits.body, net)?
+          n: Int -> if n < 0 then read_chunks(&from, limits.body)? else take(&from, n)?
+          None -> read_rest(&from, limits.body)?
       return Response(status: status, headers: own, body: body)
   HttpErr(msg: "unreachable")
 
@@ -344,7 +344,7 @@ fn write_response(conn: Conn, res: Response, head_only: Bool, keep: Bool, net: c
 # What a handler keeps of it is a copy, as always.
 fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | HttpErr | NetError:
   var headers = []
-  let head = read_head(&from, &headers, net)?
+  let head = read_head(&from, &headers)?
   let start = from.at - head.size
   let first = request_line(from.buf[start..start + head.line])?
   let minor = first.minor
@@ -377,12 +377,12 @@ fn read_request(from: inout Input, limits: Limits, net: cap Net) -> Request? | H
   let _ = parse_head(from.head[0..head.size - 4], &again)?
   var body = ""
   if length < 0:
-    body = read_chunks(&from, limits.body, net)?
+    body = read_chunks(&from, limits.body)?
     if from.at == from.buf.len():
       from.buf = ""
       from.at = 0
   else:
-    wait_for(&from, length, net)?
+    wait_for(&from, length)?
     from.at += length
     body = __view<Str>(from.buf[from.at - length..from.at])
   Request(method: __view<Str>(from.head[0..first.method]), url: __view<Str>(from.head[first.method + 1..first.url]), headers: again, body: body)
@@ -451,8 +451,8 @@ fn before(from: inout Input, end: Str, max: Int, net: cap Net) -> Int? | HttpErr
   None
 
 # Adds the headers to `headers`. Their texts point into `buf` of `from`.
-fn read_head(from: inout Input, headers: inout [Header], net: cap Net) -> Head? | HttpErr | NetError:
-  let n = before(&from, "\r\n\r\n", MAX_HEAD, net)?
+fn read_head(from: inout Input, headers: inout [Header]) -> Head? | HttpErr | NetError:
+  let n = before(&from, "\r\n\r\n", MAX_HEAD)?
   let head = parse_head(from.buf[from.at..from.at + n], &headers)
   from.at += n + 4
   head
@@ -510,42 +510,42 @@ fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
   n
 
 # Everything until the end.
-fn read_rest(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | NetError:
-  while more(&from, net)?:
+fn read_rest(from: inout Input, max: Int) -> Str | HttpErr | NetError:
+  while more(&from)?:
     return HttpErr(msg: "the body is too long", status: 413) if from.buf.len() - from.at > max
   from.buf[from.at..]
 
 # Reads until there are `n` bytes.
-fn wait_for(from: inout Input, n: Int, net: cap Net) -> () | HttpErr | NetError:
+fn wait_for(from: inout Input, n: Int) -> () | HttpErr | NetError:
   while from.buf.len() - from.at < n:
-    return HttpErr(msg: "the message is cut off") if not more(&from, net)?
+    return HttpErr(msg: "the message is cut off") if not more(&from)?
 
-fn take(from: inout Input, n: Int, net: cap Net) -> Str | HttpErr | NetError:
-  wait_for(&from, n, net)?
+fn take(from: inout Input, n: Int) -> Str | HttpErr | NetError:
+  wait_for(&from, n)?
   from.at += n
   from.buf[from.at - n..from.at]
 
-fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | NetError:
+fn read_chunks(from: inout Input, max: Int) -> Str | HttpErr | NetError:
   var out = ""
   while true:
-    let l = line(&from, net)?
+    let l = line(&from)?
     let n = number(l[0..l.find(";") ?? l.len()].trim(), 16) else:
       return HttpErr(msg: "bad chunk size")
     return HttpErr(msg: "the body is too long", status: 413) if n > max or out.len() + n > max
     break if n == 0
-    out += take(&from, n, net)?
-    return HttpErr(msg: "bad chunk") if take(&from, 2, net)? != "\r\n"
+    out += take(&from, n)?
+    return HttpErr(msg: "bad chunk") if take(&from, 2)? != "\r\n"
   # Headers after the body are skipped.
   var size = 0
   while true:
-    let l = line(&from, net)?
+    let l = line(&from)?
     size += l.len()
     return HttpErr(msg: "the header is too long", status: 431) if size > MAX_HEAD
     break if l.is_empty()
   out
 
-fn line(from: inout Input, net: cap Net) -> Str | HttpErr | NetError:
-  match before(&from, "\r\n", 4.kb, net):
+fn line(from: inout Input) -> Str | HttpErr | NetError:
+  match before(&from, "\r\n", 4.kb):
     n: Int:
       let l = from.buf[from.at..from.at + n]
       from.at += n + 2

@@ -197,7 +197,7 @@ fn wanted(parts: [Str], name: Str) -> Bool:
   parts.is_empty() or parts.contains(name)
 
 # The files in a folder and below it
-fn tests_in(dir: Str, end: Str, fs: cap Fs) -> [Str] | Fail:
+fn tests_in(dir: Str, end: Str) -> [Str] | Fail:
   let all = path.walk(dir)?
   all.filter(f => f.ends_with(end) and path.name(f) != "files.water").sort()
 
@@ -257,7 +257,7 @@ fn run_all(jobs: [Job], set: Setup, sys: cap System) -> Int:
   failed
 
 # Empty if all is well. `w` is the number of the worker, for names of files that nobody else uses.
-fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
+fn run(j: Job, set: Setup, w: Int) -> Str:
   let done = match j.kind:
     "program" -> program(j, set)
     "memory" -> memory(j, set)
@@ -361,7 +361,7 @@ fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
 # Whether a file is for `water test`
 fn is_tests(f: Str) -> Bool:
   ["proptest", "fakes", "times", "catch", "lock_crashes", "orders", "given_fakes", "mock_rest", "too_long"].contains(path.stem(f))
-fn program(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn program(j: Job, set: Setup) -> Str | Fail:
   let fails = ["proptest", "orders", "given_fakes", "too_long"].contains(path.stem(j.name))
   let more: [Str] = if path.stem(j.name) == "too_long" then ["--live", "--timeout=1"] else []
   let o = water(set, ["WATER_BACKEND=" + j.src], [if is_tests(j.name) then "test" else "run", ..more, "-L" + set.dir, "-lcalls", j.name], "")?
@@ -378,7 +378,7 @@ fn in_memory(jobs: inout [Job], sys: cap System) -> () | Fail:
   for c in cases(sys.fs.read("tests/session/cases.txt")?):
     jobs.push!(Job(kind: "session", name: "water i: " + c.name, src: c.src, want: c.want))
   jobs.push!(Job(kind: "terminal", name: "water i on a terminal"))
-fn interpreted(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn interpreted(j: Job, set: Setup) -> Str | Fail:
   let o = water(set, [], ["i", "--allow-all", "-L" + set.dir, "-lcalls", j.src], "")?
   if o.code != 0 then "  code {o.code}\n{o.err}{o.out[max(0, o.out.len() - 1500)..]}" else differs(j.want, o.out, o.err)
 # Options stand behind ` $ ` in the name of the case, with `|` between them.
@@ -392,7 +392,7 @@ fn terminal(set: Setup, sys: cap System) -> Str | Fail:
   if o.out == "fine\n" then "" else "  {o.out}{o.err}"
 
 # An older system has the same lockdown for files. One that cannot do it runs nothing of the program, and says why.
-fn old_system(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn old_system(j: Job, set: Setup) -> Str | Fail:
   let o = water(set, ["LD_PRELOAD={set.dir}/old.so", "OLD=" + j.src], ["run", "-L" + set.dir, "-lcalls", "tests/run/lockdown/old.water"], "")?
   return differs(j.want, o.out, o.err) if j.src.parse_int().has_value()
   if o.code == 1 and o.out == "" and o.err.contains("this system cannot hold the program to its capabilities: ") then "" else "  code {o.code}\n{o.out}{o.err}"
@@ -477,7 +477,7 @@ fn memory(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   return "  code {o.code}\n{o.err}" if o.code != 0
   differs(want, o.out, o.err)
 
-fn check(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+fn check(j: Job, set: Setup, w: Int) -> Str | Fail:
   let o = water(set, [], ["check", placed(j, set, w)?], "")?
   differs(j.want, verdict(o), o.err)
 # Writes the source of a case and its modules, and gives the path of the main file.
@@ -727,7 +727,7 @@ fn page(fs: cap Fs) -> Str | Fail:
       why += "site/wasm has no {l[at..at + end]}\n"
   why
 # The page, the editor and the docs of the site color code alike
-fn colors(set: Setup, sys: cap System) -> Str | Fail:
+fn colors(set: Setup) -> Str | Fail:
   let o = water(set, [], ["run", "site/colors.water"], "")?
   if o.code == 0 then "" else o.out + o.err
 # The linker leaves out what a program does not use of the runtime. LLVM also sees which methods of a capability nothing calls, so there
@@ -930,7 +930,7 @@ fn stops_in(file: Str, fs: cap Fs) -> [Int] | Fail:
     if lines[i].contains("  # stop"):
       out.push!(i + 1)
   out
-fn shown(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn shown(j: Job, set: Setup) -> Str | Fail:
   let file = "tests/debug/shown.water"
   let want = water(set, [], ["run", file], "")?.out.replace("end\n", "")
   let all = "lldb.frame.FindVariable('all').GetNonSyntheticValue()"
@@ -961,9 +961,9 @@ fn steps(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   return "  stops outside of the source\n{out}" if out.contains("`impl")
   if out.contains(" value = ") then "  shows a variable that is not in the source\n{out}" else ""
 # `tests/debug/look.py` compares.
-fn look(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn look(j: Job, set: Setup) -> Str | Fail:
   let file = j.name.split(" ")[0]
-  let out = session(j, set, "tests/debug/" + file, ["script import sys; sys.path.insert(0, 'tests/debug'); import look; look.look('{file}')"], sys)?
+  let out = session(j, set, "tests/debug/" + file, ["script import sys; sys.path.insert(0, 'tests/debug'); import look; look.look('{file}')"])?
   if out.contains("\nall ") and out.contains(" fine\n") then "" else out
 fn in_lldb(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let exe = set.dir + "/values"
@@ -1120,7 +1120,7 @@ struct Talk:
   fn tell(self, text: Str, proc: cap Proc) -> () | Fail:
     let j = "{{\"jsonrpc\":\"2.0\",{text}}}"
     proc.send(self.child, "Content-Length: {j.len()}\r\n\r\n{j}")?
-  fn write(self: inout Self, code: Str, proc: cap Proc) -> () | Fail:
+  fn write(self: inout Self, code: Str) -> () | Fail:
     self.version += 1
     let doc = "\"uri\":\"file://{self.file}\",\"version\":{self.version}"
     let text = json.Json(value: code).write()
@@ -1167,7 +1167,7 @@ fn live(set: Setup, sys: cap System) -> Str | Fail:
   let why = live_steps(&t, mark, set.mac)
   let code = sys.proc.stop(t.child)
   why
-fn live_steps(t: inout Talk, mark: Str, mac: Bool, sys: cap System) -> Str | Fail:
+fn live_steps(t: inout Talk, mark: Str, mac: Bool) -> Str | Fail:
   t.write!(LIVE)?
   for want in [
     # An earlier run may have proven the other one.
@@ -1475,12 +1475,12 @@ fn found(o: Output, file: Str) -> [Str]:
       let at = line[file.len() + 1..line.len()].split(": ")[0]
       out.push!("{line[k + 1..i]} {at}")
   out
-fn lint(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+fn lint(j: Job, set: Setup, w: Int) -> Str | Fail:
   let file = placed(j, set, w)?
   let o = water(set, [], ["lint", file], "")?
   let all = found(o, file)
   differs(j.want, if all.is_empty() and o.code == 0 then "ok" else all.join(", "), o.err)
-fn same(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+fn same(j: Job, set: Setup, w: Int) -> Str | Fail:
   let file = placed(j, set, w)?
   let o = water(set, [], ["lint", file], "")?
   return "  crash {o.code}\n{o.err}" if o.code > 1
@@ -1491,7 +1491,7 @@ fn same(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   if errors.contains(want) or not o.out.contains(file + ":") then "" else "  want {want}\n  got  {errors.join(", ")}"
 
 # What the server says about a document if it may start nothing. There must be all of these texts, and as many problems.
-fn still(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn still(j: Job, set: Setup) -> Str | Fail:
   let text = json.Json(value: j.src).write()
   var input = ""
   for m in [
@@ -1511,10 +1511,10 @@ fn still(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   "  no problems were published: {o.out}"
 
 # Opens a document and asks one question about it. A line `without ...` says what the answer must not have.
-fn answer(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn answer(j: Job, set: Setup) -> Str | Fail:
   asked(j, set, set.dir)
 # The document is in the folder `dir`.
-fn asked(j: Job, set: Setup, dir: Str, sys: cap System) -> Str | Fail:
+fn asked(j: Job, set: Setup, dir: Str) -> Str | Fail:
   let line = j.src.find("\n") ?? 0
   let question = j.src[0..line].split(" ")
   let marked = j.src[line + 1..j.src.len()]
@@ -1616,7 +1616,7 @@ const RECEIVERS = [
   "| x: Task<Int>", "| x: Cleanup", "| x: Chan<Int>", "| x: Arc<Int>", "| x: AtomicInt", "| x: Char", "| x: Bool",
 ]
 # Asks one server about many documents. Each has a `¦`, and the answers come in the same order.
-fn answers(set: Setup, method: Str, docs: [Str], sys: cap System) -> [json.Json] | Fail:
+fn answers(set: Setup, method: Str, docs: [Str]) -> [json.Json] | Fail:
   var input = ""
   var messages = ["{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{{}}}}"]
   for i in 0..docs.len():
@@ -1660,7 +1660,7 @@ fn help(set: Setup, sys: cap System) -> Str | Fail:
   let stands = sys.fs.read("compiler/prog.water")?.lines().filter(l => l.starts_with("  Stand(")).map(l => l.split("\"")[1])
   for name in stands:
     docs.push!("{test}test.{name}.¦\n")
-  let lists = answers(set, "completion", docs, sys)?
+  let lists = answers(set, "completion", docs)?
   let rows = sys.fs.read("compiler/known.water")?.lines().filter(l => l.starts_with("  \"")).map(l => l[3..].split(" | ")).filter(k => k.len() == 4 and k[0] != "error")
   var why = ""
   var calls = []
@@ -1698,7 +1698,7 @@ fn help(set: Setup, sys: cap System) -> Str | Fail:
     let known = of == "" or of == "arena" or of == "catch" or of[0] < 97 or RECEIVERS.any(r => r.starts_with(of + " |"))
     if not known:
       why += "  `RECEIVERS` in tests/all.water has nothing for `{of}`\n"
-  let shown = answers(set, "signatureHelp", calls, sys)?
+  let shown = answers(set, "signatureHelp", calls)?
   for i in 0..calls.len():
     let one = (shown[i].get("signatures") ?? json.Json()).items()
     let line = calls[i].split("\n").filter(l => l.contains("¦"))[0].trim()
@@ -1724,7 +1724,7 @@ fn library_answers(j: Job, set: Setup, sys: cap System) -> Str | Fail:
     return bad if bad != ""
   ""
 
-fn not_on_disk(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn not_on_disk(j: Job, set: Setup) -> Str | Fail:
   let dir = set.dir + "/nothing"
   path.make_dirs(dir + "/.git")?
   let doc = "\"textDocument\":{{\"uri\":\"file://{dir}/{j.src}\""
@@ -1742,7 +1742,7 @@ fn not_on_disk(j: Job, set: Setup, sys: cap System) -> Str | Fail:
 
 # ------------------------------------------------------------- syntax
 
-fn syntax(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn syntax(j: Job, set: Setup) -> Str | Fail:
   let o = water(set, [], ["syntax-outcomes", j.kind], j.src)?
   if tokens(o.out) == tokens(j.want) then "" else differs(j.want, o.out, o.err)
 # Trees are compared without their spaces.
@@ -1774,18 +1774,18 @@ fn tokens(s: Str) -> [Str]:
 
 # The last release builds the compiler, whose code can wait with newer forms. The tests for `water migrate` have both.
 const KEEP = ["WATER_FORMS=keep"]
-fn formatted(j: Job, set: Setup, vars: [Str], sys: cap System) -> Str | Fail:
+fn formatted(j: Job, set: Setup, vars: [Str]) -> Str | Fail:
   let o = water(set, vars, ["fmt", "-"], j.src)?
   return o.err if o.code != 0
   if o.out == j.want then "" else "  run `water fmt {j.name}`"
 
 # Whatever the reader accepts does not change a second time. The formatter itself checks that it keeps the tree and the comments.
 # Each text is formatted with the usual settings, and with one of the others.
-fn stable(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn stable(j: Job, set: Setup) -> Str | Fail:
   let usual = stable_in(j, set, "")?
   return usual if usual != ""
   stable_in(j, set, "{set.dir}/style{(j.name.parse_int() ?? 0) % STYLES.len()}")
-fn stable_in(j: Job, set: Setup, dir: Str, sys: cap System) -> Str | Fail:
+fn stable_in(j: Job, set: Setup, dir: Str) -> Str | Fail:
   let once = styled(set, dir, j.src)?
   if once.code != 0:
     return if once.err.contains("error[R") then "" else "{once.err}\nfrom:\n{j.src}"
@@ -1802,7 +1802,7 @@ const STYLES = [
 # Formats a text in a folder, which may have a project.water.
 fn styled(set: Setup, dir: Str, text: Str, sys: cap System) -> Output | Fail:
   sys.proc.execute(Command(words: [set.water, "fmt", "-"], input: text, dir: dir, env: ["WATER_VERIFY=1"]))
-fn as_styled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn as_styled(j: Job, set: Setup) -> Str | Fail:
   let o = styled(set, "{set.dir}/style{j.name}", j.src)?
   differs(j.want, o.out, o.err)
 # Whatever form the code has, it gets the one of the project, which stays when it is formatted again. It still does the same.
@@ -1823,7 +1823,7 @@ fn in_form(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   return differs(printed, run.out, run.err) if run.out != printed
   let tests = water(set, [], ["test", file], "")?
   if tests.code == 0 then "" else tests.out + tests.err
-fn there_and_back(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn there_and_back(j: Job, set: Setup) -> Str | Fail:
   let was = water(set, [], ["fmt", "-"], j.src)?
   for i in 0..STYLES.len():
     let other = styled(set, "{set.dir}/style{i}", j.src)?
