@@ -48,6 +48,7 @@ fixes things.
 * A proof about a function in a struct, as `@proof(Range.size)`, is remembered as others are. Before, it ran again each time.
 * A proof took an `invariant` behind other lines of its loop as if it stood first. It is an error now.
 * A test that failed with random values could say "with values from the proof".
+* The template of a macro can hold a call with a block, such as `scope.spawn:`, and a `catch:` with an `else`. Both were errors where the macro was used.
 
 ## 0.6.0
 
