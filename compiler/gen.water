@@ -154,7 +154,7 @@ fn bind_value(g: inout Gen, n: Name, v: V):
   g.notes.type_at!(n.pos, n.mark, v.t)
   let s = g.spill!(v.t, v.r)
   let id = g.id!()
-  bind(&g, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.tied(), whole: v.whole))
+  bind(&g, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.tied(), whole: v.whole, still: v.still))
 # Makes the newest variable usable for calls that leave out a capability.
 fn give_out(g: inout Gen, n: Name):
   if n.s != "_":
@@ -205,7 +205,7 @@ fn module_of(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
 # Finds a place. Its indexes are computed first, because they may run code that moves the place.
 fn loc(g: inout Gen, p: Prog, e: Expr) -> Loc | Error:
   var ixs = []
-  # Only variables can move. Constants are computed where they are used.
+  # Only variables can move. A constant is a new value at each use.
   let n = walk.root(e)
   if n is Name:
     if is_local(&g, n)?:
@@ -240,7 +240,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
         var reg = l.reg
         if l.root.id >= 0:
           reg = if g.ts.ptr(l.t) then g.vregs[l.root.id] else 0
-        return Loc(t: l.t, addr: l.addr, reg: reg, root: l.root, mutable: l.mutable, share: if l.mutable then VAR else FIXED, life: l.life, whole: l.whole, lent: l.lent)
+        return Loc(t: l.t, addr: l.addr, reg: reg, root: l.root, mutable: l.mutable, share: if l.mutable then VAR else FIXED, life: l.life, whole: l.whole, lent: l.lent, still: l.still)
     m: ast.Member:
       if module_of(&g, p, m.of[0])? < 0:
         let b = loc_at(&g, p, m.of[0], ixs, &next)?
@@ -262,7 +262,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
     _ -> ()
   let v = value(&g, p, e, ANY)?
   let addr = g.at_home!(v.t, v.r)
-  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole)
+  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still)
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
   let kind = g.ts.kind(b.t)
@@ -1472,6 +1472,12 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
         return array(&g, p, m, xs, pos) if g.ts.kind(m) == ARRAY
   # In a union with several lists, the first element decides.
   var et = if lists.len() == 1 or lists.len() > 1 and xs.is_empty() then lists[0] else -1
+  if not xs.is_empty() and lists.len() < 2 and (w < 0 or g.ts.kind(w) == LIST) and not g.notes.on and xs.all(is_still):
+    let x = still_list(&g, p, xs, et)
+    if x is Still:
+      let d = g.data!()
+      g.out += "data {d} = align 8 {{ {cells(x.words)} }}\n"
+      return V(t: x.t, r: d, shared: FIXED, still: if no_lists(g, g.ts.part(x.t, 0)) then x.t else -1)
   exclusive(&g, xs.map(walk.of), [])?
   var vs = []
   for x in xs:
@@ -1499,6 +1505,181 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
   g.leave_call!()
   let v = g.val(t, l, reg)
   g.temp!(v)
+
+# A value that is known when the program is compiled, as it is in memory. Lists of such values are a part of the program and are not made
+# again each time. What this cannot do goes the usual way, which also has the error messages.
+struct Still:
+  t: Int
+  words: [Word]
+# Eight bytes: a number, or the address of `at`
+struct Word:
+  n: U64 = 0
+  at: Str = ""
+
+fn cells(ws: [Word]) -> Str:
+  ws.map(w => if w.at == "" then "l {as_signed(w.n)}" else "l " + w.at).join(", ")
+
+# Whether it is worth a try
+fn is_still(e: Expr) -> Bool:
+  match e.kind:
+    Bool | ast.Num | ast.Chr | ast.Text -> true
+    u: ast.Un -> u.op == "neg" and u.of[0].kind is ast.Num
+    l: ast.ListOf -> not l.items.is_empty() and l.items.all(is_still)
+    n: Name -> is_big(n.s)
+    c: ast.Call:
+      let n = c.of[0].kind
+      n is Name and is_big(n.s) and not c.changes and c.args.all(a => a.label != "" and not a.block and is_still(a.value))
+    _ -> false
+fn is_big(s: Str) -> Bool:
+  s != "" and s[0] >= 65 and s[0] <= 90
+
+fn still(g: inout Gen, p: Prog, e: Expr, w: Int) -> Still?:
+  let found = match e.kind:
+    b: Bool -> Still(t: BOOL, words: [Word(n: U64(Int(b)))])
+    n: ast.Num -> still_number(&g, n.text, w, e.pos)
+    c: ast.Chr -> Still(t: CHAR, words: [Word(n: U64(first_char(reader.unescape(c.text))))])
+    u: ast.Un:
+      let n = u.of[0].kind
+      if n is ast.Num then still_number(&g, "-" + n.text, w, e.pos) else None
+    t: ast.Text:
+      let s = reader.unescape(t.text)
+      Still(t: STR, words: [Word(at: g.text!(s)), Word(n: U64(s.len())), Word()])
+    l: ast.ListOf:
+      return None if w >= 0 and g.ts.kind(w) != LIST
+      still_list(&g, p, l.items, if w < 0 then -1 else g.ts.part(w, 0))
+    n: Name -> still_const(&g, p, n)
+    c: ast.Call -> still_struct(&g, p, c)
+    _ -> None
+  let x = found else:
+    return None
+  let real = if w < 0 then x.t else g.ts.real(w)
+  return x if g.ts.same(x.t, real)
+  return None if g.ts.kind(real) != UNION or g.ts.kind(x.t) == UNION or not g.ts.any_same(g.ts.members(real), x.t)
+  var ws = [Word(n: U64(g.ts.tag!(x.t)))]
+  for a in x.words:
+    ws.push!(a)
+  while ws.len() * 8 < g.ts.size(real):
+    ws.push!(Word())
+  Still(t: real, words: ws)
+
+fn still_number(g: inout Gen, text: Str, w: Int, pos: Pos) -> Still?:
+  let k = number_kind(g, text, w)
+  if g.float(k):
+    let f = float_of(text) else:
+      return None
+    return Still(t: k, words: [Word(n: float_bits(f, k == SINGLE, text.starts_with("-")))])
+  let v = number(&g, text, w, pos) else:
+    return None
+  Still(t: v.t, words: [Word(n: cimport.bits(cimport.num(v.r.parse_int() ?? 0)))])
+
+fn still_const(g: inout Gen, p: Prog, n: Name) -> Still?:
+  return Still(t: NONE, words: []) if n.s == "None"
+  let l = local_of(&g, n) else:
+    return None
+  return None if l.found()
+  let x = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
+    return None
+  let key = "const " + str(x.decl.at)
+  return None if x.decl.kind != prog.CONST or g.busy.contains(key) or not is_still(p.consts[x.decl.at].value)
+  let c = p.consts[x.decl.at]
+  g.busy.push!(key)
+  let around = aside(&g, x.module)
+  let v = still_as(&g, p, c.ty, c.value)
+  back(&g, around)
+  g.busy.pop!()
+  v
+fn still_as(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr) -> Still?:
+  var want = -1
+  if ty is ast.Ty:
+    let t = g.ty!(p, ty, e.pos) else:
+      return None
+    want = t
+  still(&g, p, e, want)
+
+fn still_struct(g: inout Gen, p: Prog, c: ast.Call) -> Still?:
+  let of = c.of[0].kind
+  let n = match of:
+    n: Name -> n
+    _:
+      return None
+  let d = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
+    return None
+  return None if d.decl.kind != prog.STRUCT
+  let s = p.structs[d.decl.at]
+  return None if not s.generics.is_empty()
+  let inside = d.module == g.fs[g.top].env.module
+  let t = g.ts.struct_of!(p, d.module, d.name, [])
+  let _ = g.ts.check!(p, t, n.pos) else:
+    return None
+  g.ts.finish!(p)
+  return None if g.ts.holds(t) or g.ts.closes(t) or g.ts.scoped(t)
+  var ws = []
+  while ws.len() * 8 < g.ts.size(t):
+    ws.push!(Word())
+  var given = 0
+  for k in 0..s.fields.len():
+    return None if s.fields[k].private and not inside
+    let x = g.ts.all[t].fields[k]
+    var v: Still? = None
+    let mine = c.args.filter(a => a.label == x.name)
+    if mine.len() == 1:
+      given += 1
+      v = still(&g, p, mine[0].value, x.ty)
+    else:
+      let e = s.fields[k].default else:
+        return None
+      return None if not is_still(e) or not mine.is_empty()
+      let around = aside(&g, d.module)
+      v = still(&g, p, e, x.ty)
+      back(&g, around)
+    let cell = v else:
+      return None
+    put(&ws, x.off, g.ts.size(x.ty), cell.words)
+  if given == c.args.len() then Still(t: t, words: ws) else None
+
+# The header of a list. Its capacity says that nobody has to free the items.
+fn still_list(g: inout Gen, p: Prog, xs: [Expr], of: Int) -> Still?:
+  var et = of
+  var ws = []
+  var size = 0
+  for i in 0..xs.len():
+    let v = still(&g, p, xs[i], et) else:
+      return None
+    if i == 0:
+      et = v.t
+      size = g.ts.size(et)
+      for _ in 0..(xs.len() * size + 7) / 8:
+        ws.push!(Word())
+    put(&ws, i * size, size, v.words)
+  return None if size == 0
+  let t = g.ts.list!(et)
+  let _ = g.ts.check!(p, t, xs[0].pos) else:
+    return None
+  g.ts.finish!(p)
+  let d = g.data!()
+  g.out += "data {d} = align 8 {{ {cells(ws)} }}\n"
+  Still(t: t, words: [Word(at: d), Word(n: U64(xs.len())), Word(n: U64(xs.len() * 2))])
+
+# Whether a value has no list in it. The items of a list can be changed where they are, so a list in a list needs memory of its own.
+fn no_lists(g: Gen, t: Int) -> Bool:
+  match g.ts.kind(t):
+    STRUCT -> g.ts.all[t].fields.all(f => no_lists(g, f.ty))
+    UNION -> g.ts.members(t).all(m => no_lists(g, m))
+    LIST -> false
+    _ -> true
+
+# Writes a value of `size` bytes at an offset.
+fn put(ws: inout [Word], at: Int, size: Int, v: [Word]):
+  if at % 8 == 0:
+    for k in 0..v.len():
+      if size - k * 8 >= 8:
+        ws[at / 8 + k] = v[k]
+      else if size > k * 8:
+        ws[at / 8 + k].n = ws[at / 8 + k].n | v[k].n & cimport.MOST >> U64(64 - (size - k * 8) * 8)
+    return ()
+  for b in 0..size:
+    let x = v[b / 8].n >> U64(b % 8 * 8) & 255
+    ws[(at + b) / 8].n = ws[(at + b) / 8].n | x << U64((at + b) % 8 * 8)
 
 # Which of several element types a value fits best, or -1
 fn list_for(g: Gen, lists: [Int], t: Int) -> Int:
@@ -1740,24 +1921,10 @@ fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
   let whole = literal.replace("_", "")
   let neg = whole.starts_with("-")
   let s = whole[(if neg then 1 else 0)..whole.len()]
-  let float = not s.starts_with("0x") and (s.contains(".") or s.contains("e") or s.contains("E"))
-  var t = if float then DOUBLE else INT
-  if w >= 0:
-    var best = -1
-    for m in g.ts.members(w):
-      if best < 0 and (g.float(m) and float or g.ts.is_int(m) and not float):
-        best = m
-    if best < 0:
-      for m in g.ts.members(w):
-        if best < 0 and g.float(m):
-          best = m
-    if best >= 0:
-      t = best
+  let t = number_kind(g, literal, w)
   if g.float(t):
-    let v = match s.parse_float():
-      v: F64 -> v
-      ParseError -> 1e308 * 10.0
-    return fail("E115", pos, "this number does not fit") if v > 1.7976931348623157e308
+    let v = float_of(literal) else:
+      return fail("E115", pos, "this number does not fit")
     # A constant cannot always be an operand, so give it a register.
     let r = g.op!(emit.class_of(t), "copy " + str(float_bits(v, t == SINGLE, neg)))
     return V(t: t, r: r)
@@ -1773,6 +1940,21 @@ fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
     most = 0
   return fail("E115", pos, whole + " does not fit in `" + g.ts.show(t) + "`") if not d.fits or d.n > most
   V(t: t, r: written_int(cimport.signed(neg, d.n)))
+
+# The type of a number where `w` is expected
+fn number_kind(g: Gen, s: Str, w: Int) -> Int:
+  let float = not s.starts_with("0x") and not s.starts_with("-0x") and (s.contains(".") or s.contains("e") or s.contains("E"))
+  if w >= 0:
+    for m in g.ts.members(w):
+      return m if g.float(m) and float or g.ts.is_int(m) and not float
+    for m in g.ts.members(w):
+      return m if g.float(m)
+  if float then DOUBLE else INT
+# Without its sign, or `None` if it is too large
+fn float_of(s: Str) -> F64?:
+  let v = s.replace("_", "")
+  let x = (if v.starts_with("-") then v[1..v.len()] else v).parse_float()
+  if x is F64 and x <= 1.7976931348623157e308 then x else None
 
 # How a number of 64 or 32 bits is stored.
 fn float_bits(x: F64, single: Bool, neg: Bool) -> U64:
@@ -1900,23 +2082,37 @@ fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V |
 fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key: Str) -> V | Error:
   return fail("E116", e.pos, "this constant depends on itself") if g.busy.contains(key)
   g.busy.push!(key)
+  let around = aside(&g, m)
+  let v = constant_in(&g, p, ty, e, want)
+  back(&g, around)
+  g.busy.pop!()
+  v
+# What the function being compiled has around an expression
+struct Aside:
+  env: Env
+  locals: [Local]
+  outer: Int
+  blocks: [Int]
+  uses: [emit.Uses]
+  captures: [emit.Capture]
+# Code of another module, which sees no variables, comes next.
+fn aside(g: inout Gen, m: Int) -> Aside:
   let top = g.top
   let env = replace(&g.fs[top].env, Env(module: m))
+  let outer = replace(&g.fs[top].outer, emit.NO_OUTER)
   let locals = replace(&g.fs[top].locals, [])
-  let outer = g.fs[top].outer
   let blocks = replace(&g.fs[top].blocks, [])
   let uses = replace(&g.fs[top].uses, [])
   let captures = replace(&g.fs[top].captures, [])
-  g.fs[top].outer = emit.NO_OUTER
-  let v = constant_in(&g, p, ty, e, want)
-  g.fs[top].env = env
-  g.fs[top].locals = locals
-  g.fs[top].outer = outer
-  g.fs[top].blocks = blocks
-  g.fs[top].uses = uses
-  g.fs[top].captures = captures
-  g.busy.pop!()
-  v
+  Aside(env: env, locals: locals, outer: outer, blocks: blocks, uses: uses, captures: captures)
+fn back(g: inout Gen, a: sink Aside):
+  let top = g.top
+  g.fs[top].env = a.env
+  g.fs[top].locals = a.locals
+  g.fs[top].outer = a.outer
+  g.fs[top].blocks = a.blocks
+  g.fs[top].uses = a.uses
+  g.fs[top].captures = a.captures
 fn constant_in(g: inout Gen, p: Prog, ty: ast.Ty?, e: Expr, want: Int) -> V | Error:
   return expr_ty(&g, p, e, want) if want >= 0
   return expr_ty(&g, p, e, g.ty!(p, ty, e.pos)?) if ty is ast.Ty
@@ -1925,7 +2121,7 @@ fn const_value(g: inout Gen, p: Prog, m: Int, at: Int) -> V | Error:
   let c = p.consts[at]
   let v = constant(&g, p, m, c.ty, c.value, -1, "const " + str(at))?
   if g.ts.holds_chan(v.t):
-    return fail("E116", c.value.pos, "a constant is computed again at every use, so it cannot hold a channel or a lock")
+    return fail("E116", c.value.pos, "each use of a constant gives a value of its own, so it cannot hold a channel or a lock")
   v
 
 # ---- compile time

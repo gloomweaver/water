@@ -1323,7 +1323,7 @@ static NOINLINE Task *parkable(void) { Here *h = here(); return h->runner_ && !h
 
 // ---- stacks
 
-static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot; static int hot_count, hot_least;
+static pthread_mutex_t stack_lock = PTHREAD_MUTEX_INITIALIZER; static Task *hot; static _Atomic int hot_count; static int hot_least;
 static char **chunks; static int chunk_count, chunk_room;  // all of them, `STACKS` at a time
 static char **cold; static int64_t cold_count, cold_room;  // the lower ends of stacks without memory
 static Task *top_of(char *low) { return (Task *)(((uintptr_t)low + STACK - sizeof(Task)) & ~(uintptr_t)63); }

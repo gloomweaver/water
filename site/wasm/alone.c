@@ -55,6 +55,7 @@ static void make_room(Chan *c) {
   free(c->slots); c->slots = p; c->head = 0; c->cap *= 2;
 }
 Scope *rt_scope_new(void) { Scope *s = calloc(1, sizeof *s); if (!s) die_oom(); return s; }
+Scope *rt_scope_threads(void) { return rt_scope_new(); }
 // What `scope.on_exit` keeps until the block of the scope ends. `tasks` is 0 for a handler.
 typedef struct Exit { struct Exit *next; int64_t id; void (*run)(Fn *); Fn f; } Exit;
 typedef struct { Scope *tasks; Exit *last; int64_t ids; } Exits;

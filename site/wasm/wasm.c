@@ -260,6 +260,7 @@ static void ct_fail(const char *pos, const char *msg, int64_t n) { (void)pos; (v
 #ifndef ALONE
 typedef struct Scope Scope;
 Scope *rt_scope_new(void) { return 0; }
+Scope *rt_scope_threads(void) { return 0; }
 void rt_scope_end(Scope *s) { (void)s; }
 void rt_spawn(Scope *s, void (*run)(Fn *), Fn *f) { (void)s; (void)run; (void)f; fflush(stdout); fputs("tasks do not run in WebAssembly yet\n", stderr); exit(101); }
 #endif

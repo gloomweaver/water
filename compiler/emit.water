@@ -67,6 +67,7 @@ struct V:
   life: Int = 0
   whole: Bool = false
   near: Int = 0  # the cleanup that frees the memory around a value which has none of its own, such as a struct of numbers in a list
+  still: Int = -1  # the type of a list that is a part of the program, so that a copy only needs new memory for the list itself
 
   # The cleanup after which the value is gone
   fn tied(self) -> Int:
@@ -91,6 +92,7 @@ struct Local:
   gives: Bool = false
   task: Bool = false
   mixed: Bool = false  # see `Mixed`
+  still: Int = -1  # as in `V`
 
   fn named(self, name: Str, mark: Int) -> Bool:
     self.mark == mark and self.name == name
@@ -116,6 +118,7 @@ struct Loc:
   life: Int = 0
   whole: Bool = false
   lent: Int = NOTHING
+  still: Int = -1  # as in `V`
 
   fn part(self, t: Int, addr: Str) -> Loc:
     Loc(t: t, addr: addr, reg: self.reg, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent)
@@ -708,6 +711,9 @@ struct Gen:
   fn copy(self: inout Self, v: V) -> V:
     return V(t: v.t, r: v.r, reg: v.reg) if not self.ts.heap(v.t)
     let s = self.slot_for!(v.t)
+    if v.still == v.t:
+      self.o!("call $rt_list_dup(l {s}, l {v.r}, l {self.ts.size(self.ts.part(v.t, 0))})")
+      return V(t: v.t, r: s)
     self.copy_part!(v.t, s, v.r)
     self.inherit!(v.t, s, v.t, v.r)
     V(t: v.t, r: s, reg: v.reg)
@@ -1054,7 +1060,8 @@ struct Gen:
         self.store!(f.ty, x, self.add!(r, f.off))
     else:
       r = self.load!(l.t, l.addr)
-    let v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
+    var v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
+    v.still = l.still
     # Any call may run a handler that changes this variable, so a borrow could end at any time.
     return self.own!(v) if l.lent == CHANGES
     v
