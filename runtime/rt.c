@@ -3713,8 +3713,9 @@ int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_
 enum { MAXC = 8192, PRINTED = 4000, MOST_LINES = 20 };
 // What stands here is still needed after a test was stopped, so a worker has it in memory that the main process sees, too. `place` is the last
 // one in the source that the test came to, and `phase` is TRYING until an input fails. `best` has the choices that made it, `best_n` of them.
+// `solved` says that the test runs with the values from its proof.
 typedef struct {
-  const char *place; _Atomic int64_t test, began; int phase, order, nchoice, best_n; int64_t printed_n, printed_all;
+  const char *place; _Atomic int64_t test, began; int phase, order, solved, nchoice, best_n; int64_t printed_n, printed_all;
   uint64_t choice[MAXC], best[MAXC]; char printed[2 * PRINTED];
 } Inside;
 enum { TRYING, FOUND };
@@ -3764,8 +3765,9 @@ int64_t rt_gen_int(void) {  // zigzag, so small choices are small numbers
 double rt_gen_f64(void) { int64_t a = rt_gen_int() % 1000000, b = rt_gen_below(8); return a + b / 8.0; }
 int64_t rt_gen_char(void) { static const char s[] = "abcxyz019 _-.,\"\n"; int64_t k = rt_gen_below(20); return k < 16 ? s[k] : k == 16 ? 0xE9 : k == 17 ? 0x4E2D : k == 18 ? 0x1F4A7 : 'A'; }
 void rt_gen_str(Str *o) {
-  char b[4096]; int n = 0;
-  while (n < 4000 && rt_gen_more()) n += utf8(rt_gen_char(), b + n);
+  char b[4096]; int n = 0; int64_t more;
+  // The values from a proof have any bytes, each as a choice above 1.
+  while (n < 4000 && (more = draw(rnd() % 8 ? 1 : 0))) { if (in->solved && more > 1) b[n++] = more - 2; else n += utf8(rt_gen_char(), b + n); }
   Str s = {b, n, 0}; rt_str_copy(o, &s);
 }
 int64_t rt_gen_verbose(void) { return verbose_args; }
@@ -4535,7 +4537,7 @@ static void test_one(Test *t, Result *r, int alone) {
   rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200]; proven_ = p && p->state & PROVEN;
   if (p && p->n && property) {
     choices = p->n; memcpy(in->best, p->values, p->n * sizeof *in->best); memcpy(in->choice, in->best, p->n * sizeof *in->best); in->nchoice = p->n; replay = 1;
-    int how = run_once(t); failed = how == FAILED; r->given = failed ? BAD : how == FINE ? GOOD : 0;
+    in->solved = 1; int how = run_once(t); in->solved = 0; failed = how == FAILED; r->given = failed ? BAD : how == FINE ? GOOD : 0;
     if (r->given == GOOD && p->state & SURE) { failed = 1; wrong = "it passed, although the solver says that it fails with these values. That is a mistake in `std.proof`"; }
   }
   if (!failed) {
@@ -4548,7 +4550,7 @@ static void test_one(Test *t, Result *r, int alone) {
     }
   }
   fflush(stdout); r->mid = lseek(1, 0, SEEK_CUR);
-  if (failed && failed != NONE_FIT && property) { verbose_args = 1; memcpy(in->choice, in->best, choices * sizeof *in->best); in->nchoice = choices; replay = 1; run_once(t); verbose_args = 0; }
+  if (failed && failed != NONE_FIT && property) { verbose_args = 1; in->solved = r->given != 0; memcpy(in->choice, in->best, choices * sizeof *in->best); in->nchoice = choices; replay = 1; run_once(t); verbose_args = in->solved = 0; }
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR);
   if (failed && !alone) { show_printed(); fflush(stdout); }
   r->end = lseek(1, 0, SEEK_CUR);
@@ -4559,18 +4561,18 @@ static void test_one(Test *t, Result *r, int alone) {
 static void test_again(Test *t, Result *r, const Inside *old) {
   int failure = old->phase == FOUND && r->tries == 1, n = failure || old->phase == FOUND ? old->best_n : old->nchoice;
   memcpy(in->choice, old->phase == FOUND ? old->best : old->choice, n * sizeof *in->choice); memcpy(in->best, in->choice, n * sizeof *in->best);
-  in->nchoice = in->best_n = n; in->order = old->order; in->phase = old->phase; replay = 1; r->mid = r->from; proven_ = t->proof && t->proof->state & PROVEN;
+  in->nchoice = in->best_n = n; in->order = old->order; in->phase = old->phase; in->solved = old->solved; r->given = old->solved ? BAD : 0; replay = 1; r->mid = r->from; proven_ = t->proof && t->proof->state & PROVEN;
   verbose_args = failure ? 1 : ONLY_ARGS; int how = run_once(t); verbose_args = 0;
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR); if (failure && how == FAILED) { show_printed(); fflush(stdout); } r->end = lseek(1, 0, SEEK_CUR);
   if (failure && how == FAILED) { snprintf(r->why, sizeof r->why, "%.999s", why_failed); r->failed = FAILURE; r->given = 0; } else too_late(r, old->place, t);
-  in->order = 0;
+  in->order = in->solved = 0;
 }
 static int fails(Test *t, Result *r) { return r->failed || (t->proof && (t->proof->state & (PROVEN | STRICT)) == STRICT); }
 // What stands behind the name of a test, and below it
 static void show_result(Test *t, Result *r) {
   Proof *p = t->proof; int proven = p && p->state & PROVEN, strict = p && !proven && p->state & STRICT, shrunk = t->kind == 1 && r->failed == FAILURE;
   printf("%s  %s", r->failed || strict ? "FAIL" : "ok  ", t->name);
-  if (shrunk && r->given) printf("  (with values from the proof:)");
+  if (r->given && (shrunk || r->failed == TOO_LATE)) printf("  (with values from the proof:)");
   else if (shrunk) printf("  (after %d input%s, shrunk to:)", r->runs, r->runs == 1 ? "" : "s");
   else if (proven && !r->failed) printf("  (proven)");
   else if (p && !r->failed) { if (t->kind == 1) printf("  (%d inputs, not proven)", r->runs); else printf("  (not proven)"); }
@@ -4582,7 +4584,7 @@ static void show_why(Test *t, Result *r) {
   if (r->failed) printf("      %s\n", r->why);
   if (r->failed && *t->fakes) printf("      fakes: %s\n", t->fakes);
   if (p && r->failed && p->state & PROVEN) puts("      this is proven, so the mistake is in `std.proof`, or it is about memory or time, which a proof leaves out");
-  if (p && !(p->state & PROVEN) && r->given != BAD) printf("      not proven: %s\n", p->why);
+  if (p && !(p->state & PROVEN) && !(r->given == BAD && r->failed == FAILURE)) printf("      not proven: %s\n", p->why);
   if (!r->failed && r->given == GOOD) puts("      With these values, the test passes.");
 }
 // `again` is a test that was too late, or -1, and `old` what its worker had.
@@ -4676,7 +4678,7 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
         Result *x = &rs[late]; if (!x->tries++) x->printed = x->from;
         x->was = me; lost = 1;
         if (t[late].kind == 1 && x->tries < 3) again = late;
-        else { x->mid = x->to = x->end = x->from; too_late(x, w[me].in->place, &t[late]); atomic_store(&x->state, TESTED); }
+        else { x->mid = x->to = x->end = x->from; x->given = 0; too_late(x, w[me].in->place, &t[late]); atomic_store(&x->state, TESTED); }
       }
       if (!lost && st) { fprintf(stderr, "cannot run the tests\n"); struct stat s; fstat(w[me].out, &s); copy_out(w[me].out, 0, s.st_size); fflush(stdout); exit(1); }
       if (!lost) continue;

@@ -847,8 +847,12 @@ With `a + (b - a) / 2` it holds.
   its condition runs. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
   `return` it is not checked. An `invariant` with `all` looks at the whole range in every step. With 10,000 items that takes 0.1 s, and with 50,000 already 1.4 s, so
   give such a loop short lists in tests, or let Z3 [prove the test](#a-test-that-is-also-a-proof).
-* **What a proof can use:** `Bool`, integers, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
-  texts, floats, maps, groups of errors, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
+* **What a proof can use:** `Bool`, integers, `Char`, texts, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
+  floats, maps, arrays of a fixed size, groups of errors, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
+* **Texts** are bytes for a proof, as they are for the program: `s.len()` counts bytes, and `s` can have some that are no characters. In the values of an error, such a byte looks like `<ff>`.
+  A proof knows `+`, `"{x}"`, `str(...)`, `s[i]`, `s[a..b]`, `==`, `len`, `is_empty`, `starts_with`, `ends_with`, `contains`, `find`, `trim`, `lower`, `upper`, `repeat`, `split`, `parse_int` and
+  `text()` of a list of bytes. Others, such as `replace`, `join` and `<`, not yet. `split`, `parse_int` and several texts that are put together are the hardest for the solver, so
+  give each of them its own proof. Z3 4.8.12, 4.13.3 and 5.5 are tested, and a newer one decides more questions about texts.
 * **Time:** Z3 thinks about each question for up to 5 seconds. `proof.timeout(seconds: 30)` as the first line of a proof changes that. The time limit for macros holds for
   the whole proof, so `--macro-timeout=60` may be needed as well. If Z3 cannot decide, the proof fails. An `assert` for a step on the way often helps, because what
   has been shown once counts for the lines after it.
@@ -904,7 +908,7 @@ ok    the middle is between  (proven)
 * **It can pass with these values**, and then the report says why. A proof knows about a loop only what its `invariant` lines say, so it may think of steps that never happen. And
   it looks at all numbers of an `all` or `any`, which stop at the first answer when they run.
 * **Without a proof, the test runs as any other,** with 200 random inputs, and the report says why it is not proven: Z3 is not installed, `project.water` does not allow it, a loop
-  needs an `invariant`, or the test uses something that a proof cannot, such as texts.
+  needs an `invariant`, or the test uses something that a proof cannot, such as floats.
 * **A test that passes often needs more to be proven.** Where Z3 gives up, an `assert` for each step of a calculation helps, or an `invariant` in a loop.
 * **`water test --require-proofs`** makes such a test fail if it is not proven. That is for the place where a proof has to be there, such as the tests before a release.
 * **A proven test runs too.** That costs little, and shows what a proof leaves out, such as a loop that never ends. If it fails, the report says that the mistake may be in

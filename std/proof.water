@@ -57,7 +57,9 @@ macro proof(..about, f: Typed, proc: cap Proc):
     timeout
   let call = quote:
     all()
-  var p = Prover(all: every, any: some, timeout: wait, nothing: parts(call.groups()[0])[1])
+  let parse = quote:
+    ParseError
+  var p = Prover(all: every, any: some, timeout: wait, nothing: parts(call.groups()[0])[1], parse_error: parse)
   prove(&p, f)
   for name in about:
     let item = Ast.resolve(name)
@@ -66,8 +68,7 @@ macro proof(..about, f: Typed, proc: cap Proc):
   let last = p.inner
   if last is Ast:
     # Every question holds if a called function leaves out all inputs.
-    p.asks.push!(Ask(node: last, what: "", shown: [], loops: false, possible: true))
-    p.out.push!("(push)(echo \"#{p.asks.len() - 1}\")(check-sat)(pop)")
+    p.asks.push!(Ask(node: last, what: "", shown: [], loops: false, at: p.out.len(), cond: "true", possible: true))
   solve(p, f, proc)
 
 # ------------------------------------------------------------- types
@@ -79,6 +80,7 @@ const LIST = 3
 const STRUCT = 4
 const UNION = 5
 const FUN = 6
+const TEXT = 7  # a list of `U8` with its own methods
 
 # `key` is the same for equal types. `sort` is its name in the questions.
 struct Type:
@@ -137,6 +139,8 @@ struct Ask:
   loops: Bool  # whether a loop came before it
   every: Bool = false  # whether it is about each number of an `all` or `any`, which stop at the first answer when they run
   inside: Bool = false  # whether it is in a function that the proof calls
+  at: Int  # how many lines of `out` come before it
+  cond: Str  # is it false for some inputs?
   possible: Bool = false  # asks whether any input is left, not whether something is always true
 
 const KIND_INT = Type(kind: INT, key: "Int", sort: "Int", low: "(- 9223372036854775808)", high: "9223372036854775807")
@@ -144,6 +148,9 @@ const KIND_BOOL = Type(kind: BOOL, key: "Bool", sort: "Bool")
 const KIND_NONE = Type(kind: NIL, key: "None", sort: "Nil", fails: true)
 const KIND_UNIT = Type(kind: NIL, key: "()", sort: "Nil")
 const KIND_FUN = Type(kind: FUN, key: "fn", sort: "")
+const KIND_BYTE = Type(kind: INT, key: "U8", sort: "Int", low: "0", high: "255")
+const KIND_CHAR = Type(kind: INT, key: "Char", sort: "Int", low: "0", high: "1114111")
+const KIND_TEXT = Type(kind: TEXT, key: "Str", sort: "T", parts: [KIND_BYTE])
 
 fn int_type(name: Str) -> Type?:
   let low = match name:
@@ -151,7 +158,7 @@ fn int_type(name: Str) -> Type?:
     "I8" -> "(- 128)"
     "I16" -> "(- 32768)"
     "I32" -> "(- 2147483648)"
-    "U8" | "U16" | "U32" | "U64" -> "0"
+    "U8" | "U16" | "U32" | "U64" | "Char" -> "0"
     _ -> ""
   let high = match name:
     "Int" -> "9223372036854775807"
@@ -162,6 +169,7 @@ fn int_type(name: Str) -> Type?:
     "U16" -> "65535"
     "U32" -> "4294967295"
     "U64" -> "18446744073709551615"
+    "Char" -> "1114111"
     _ -> ""
   if low == "" then None else Type(kind: INT, key: name, sort: "Int", low: low, high: high)
 
@@ -237,7 +245,7 @@ fn changed(n: Ast, out: inout [Str]):
       if ns[i].kind() == "ident" and (changes(ns, i) or i > 0 and is_word(ns, i - 1, "&")) and not out.contains(ns[i].text()):
         out.push!(ns[i].text())
       changed(ns[i], &out)
-  else if ["parens", "brackets", "braces", "angles", "block"].contains(k):
+  else if ["parens", "brackets", "braces", "angles", "block", "text"].contains(k):
     for g in n.groups():
       changed(g, &out)
 fn no(n: Ast, what: Str) -> Never:
@@ -284,6 +292,17 @@ fn index_in(t: Type, key: Str) -> Int:
   for i in 0..t.parts.len():
     return i if t.parts[i].key == key
   -1
+fn has_items(t: Type) -> Bool:
+  t.kind == LIST or t.kind == TEXT
+# Up to this many bytes are compared one by one, which is easier for the solver than a condition for all numbers.
+const MANY = 64
+# Whether the bytes of `s` stand in `v` from `at` on
+fn same_bytes(v: Val, at: Str, s: Str) -> Str:
+  var out = "true"
+  for i in 0..s.len():
+    let k = if at == "0" then "{i}" else "(+ {at} {i})"
+    out = and_(out, "(= {item_of(v, k).s} {s[i]})")
+  out
 fn unit() -> Val:
   Val(t: KIND_UNIT, s: "nil")
 fn boolean(s: Str) -> Val:
@@ -298,7 +317,7 @@ fn inside(s: Str, n: Str) -> Str:
 fn well(v: Val) -> Str:
   match v.t.kind:
     INT -> between(v.t.low, v.s, v.t.high)
-    LIST -> between("0", len_of(v), KIND_INT.high)
+    LIST | TEXT -> between("0", len_of(v), KIND_INT.high)
     STRUCT:
       var out = "true"
       for i in 0..v.t.parts.len():
@@ -319,6 +338,11 @@ fn small(v: Val) -> Str:
       for i in 0..4:
         out = and_(out, small(item_of(v, "{i}")))
       out
+    TEXT:
+      var out = "(<= {len_of(v)} 6)"
+      for i in 0..6:
+        out = and_(out, "(readable {item_of(v, "{i}").s})")
+      out
     STRUCT:
       var out = "true"
       for i in 0..v.t.parts.len():
@@ -338,9 +362,16 @@ struct Prover:
   any: Ast
   timeout: Ast
   nothing: Ast  # the parentheses of a call without arguments
+  parse_error: Ast
   out: [Str] = []
   count: Int = 0
   sorts: Map<Str, Type> = Map()
+  texts: Map<Str, Str> = Map()  # the name of each text in the code
+  words: Map<Str, Str> = Map()  # and the text of each name
+  bytes: Map<Str, Str> = Map()  # and the text of each list of bytes that is written in the code
+  solids: Map<Str, Str> = Map()
+  terms: Map<Str, Str> = Map()
+  numbers_of: Map<Str, Str> = Map()  # for a text that shows a number: the number
   making: [Str] = []  # structs whose fields are being read
   asks: [Ask] = []
   wait: Int = 5
@@ -366,10 +397,14 @@ struct Prover:
   fn fresh(self: inout Self, prefix: Str) -> Str:
     self.count += 1
     "{prefix}{self.count}"
-  # A short name for a long term
+  # A short name for a long term, and the same one if the term comes again. So the solver sees that two calls give the same.
   fn named(self: inout Self, sort: Str, s: Str) -> Str:
     return s if is_plain(s) or not self.bounds.is_empty()
+    let key = sort + " " + plain_names(s)
+    let known = self.terms.get(key)
+    return known if known is Str
     let n = self.fresh!("t")
+    self.terms.set!(key, n)
     self.out.push!("(define-fun {n} () {sort} {s})")
     n
   fn live(self: inout Self) -> Str:
@@ -414,26 +449,13 @@ struct Prover:
   fn must(self: inout Self, n: Ast, cond: Str, what: Str):
     let s = self.everywhere(cond)
     return if s == "true"
-    let i = self.asks.len()
-    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, every: not self.bounds.is_empty(), inside: self.depth > 0))
-    self.out.push!("(push)(echo \"#{i}\")(assert (not {s}))(check-sat)")
-    self.out.push!("{self.values()}(assert {self.all_small()})(check-sat){self.values()}(pop)")
+    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, every: not self.bounds.is_empty(), inside: self.depth > 0, at: self.out.len(), cond: not_(s)))
     self.out.push!("(assert {s})")
-  fn all_small(self) -> Str:
-    var s = "true"
-    for x in self.shown:
-      s = and_(s, small(x.v))
-    s
-  fn values(self) -> Str:
-    var terms = []
-    for x in self.shown:
-      looks(x.v, 2, &terms)
-    if terms.is_empty() then "" else "(get-value ({terms.join(" ")}))"
 
   # ---- types
 
   fn type_error(self, n: Ast, name: Str) -> Never:
-    no(n, "values of the type `{name}`")
+    no(n, if name.starts_with("(") then "arrays of a fixed size" else "values of the type `{name}`")
   fn list_type(self: inout Self, of: Type) -> Type:
     let key = "[{of.key}]"
     let known = self.sorts.get(key)
@@ -505,6 +527,7 @@ struct Prover:
     let whole = int_type(name)
     return whole if whole is Type
     return KIND_BOOL if name == "Bool"
+    return KIND_TEXT if name == "Str"
     return KIND_NONE if name == "None"
     return KIND_UNIT if name == "Never"
     for b in self.names:
@@ -643,13 +666,33 @@ struct Prover:
     self.as_type!(v, t, n)
   fn equal(self: inout Self, a: Val, b: Val) -> Str:
     match a.t.kind:
-      LIST:
+      LIST | TEXT:
         let x = self.keep!(a)
         let y = self.keep!(b)
+        let n = self.numbers_of.get(x.s)
+        let m = self.numbers_of.get(y.s)
+        return "(= {n} {m})" if n is Str and m is Str
+        for p in [x, y]:
+          let k = if p.s == x.s then m else n
+          let written = self.words.get(p.s)
+          if k is Str and written is Str:
+            let i = written.parse_int() else:
+              return "false"
+            return if "{i}" == written then "(= {k} {decimal(written)})" else "false"
+        for p in [x, y]:
+          let s = self.words.get(p.s)
+          if s is Str and s.len() <= MANY:
+            return and_("(= {len_of(x)} {len_of(y)})", same_bytes(if p.s == x.s then y else x, "0", s))
         let q = self.fresh!("q")
+        # Nothing outside can have a name for a part that depends on `q`.
+        self.bounds.push!(Bound(name: q, cond: inside(q, len_of(x))))
         let same = self.equal!(item_of(x, q), item_of(y, q))
+        let _ = self.bounds.pop!()
+        let every = "(and (= {len_of(x)} {len_of(y)}) (forall (({q} Int)) (=> {inside(q, len_of(x))} {same})))"
+        # With `=` for a part of a text, the solver would find no examples.
+        return every if a.t.kind == TEXT
         # The first half says nothing new, but the solver finds examples with it.
-        "(or (= {x.s} {y.s}) (and (= {len_of(x)} {len_of(y)}) (forall (({q} Int)) (=> {inside(q, len_of(x))} {same}))))"
+        "(or (= {x.s} {y.s}) {every})"
       STRUCT:
         var s = "true"
         for i in 0..a.t.parts.len():
@@ -849,6 +892,7 @@ struct Prover:
       let two = self.keep!(y)
       let same = self.equal!(one, two)
       return boolean(if w == "==" then same else not_(same))
+    return self.joined!(a, b) if w == "+" and a.t.kind == TEXT and b.t.kind == TEXT
     # The bare numbers in `0 < 5 < x` can have another type than `x`.
     let compares = level(w) == 3
     if a.t.kind != INT or b.t.kind != INT or b.t.key != a.t.key and not compares:
@@ -911,6 +955,15 @@ struct Prover:
     else if k == "brackets":
       i += 1
       v = self.list!(n, want)
+    else if k == "string":
+      i += 1
+      v = self.literal!(n.text())
+    else if k == "char":
+      i += 1
+      v = Val(t: KIND_CHAR, s: "{code_of(n.text())}")
+    else if k == "text":
+      i += 1
+      v = self.filled!(n)
     else if k == "ident":
       let name = n.text()
       let at = self.local(name)
@@ -924,7 +977,7 @@ struct Prover:
       else:
         v = self.name!(ns, &i, want)
     else:
-      no(n, if k == "string" then "texts" else "`{n}` here")
+      no(n, "`{n}` here")
     while i < ns.len():
       let x = ns[i]
       if x.kind() == "brackets":
@@ -990,7 +1043,11 @@ struct Prover:
     for i in 0..items.len():
       s = "(store {s} {i} {items[i].s})"
     let v = list_from(t, s, "{items.len()}")
-    self.keep!(v)
+    let out = self.keep!(v)
+    let bytes = items.map(x => x.s.parse_int() ?? -1)
+    if e.key == "U8" and bytes.all(b => 0 <= b <= 255):
+      self.bytes.set!(out.s, bytes.map(b => U8(b)).text())
+    out
   fn args(self: inout Self, n: Ast) -> [Arg]:
     var piped = replace(&self.piped, [])
     var out = []
@@ -1044,6 +1101,16 @@ struct Prover:
         i += 1
         let args = self.args!(call)
         return args[0].v
+      if name == "str":
+        i += 1
+        var out = self.literal!("")
+        for a in self.args!(call):
+          let s = self.shown_as!(a.v, n)
+          if self.words.get(out.s) != "":
+            let space = self.literal!(" ")
+            out = self.joined!(out, space)
+          out = self.joined!(out, s)
+        return out
       if name == "panic":
         i += 1
         self.check!(n, "false", "this `panic` can be reached")
@@ -1200,8 +1267,9 @@ struct Prover:
     out
   # `v[i]` or `v[a..b]`
   fn indexed(self: inout Self, n: Ast, v: Val, place: inout Place) -> Val:
-    if v.t.kind != LIST:
+    if not has_items(v.t):
       no(n, "an index into a `{short(v.t)}`")
+    let what = if v.t.kind == TEXT then "text" else "list"
     let ns = parts(n.groups()[0])
     let list = self.keep!(v)
     let size = len_of(list)
@@ -1210,7 +1278,7 @@ struct Prover:
       if k.t.kind != INT:
         no(n, "this index")
       let i = self.keep!(k)
-      self.check!(n, inside(i.s, size), "the index can be outside of the list")
+      self.check!(n, inside(i.s, size), "the index can be outside of the {what}")
       place.steps.push!(Step(field: "", index: i))
       return self.read!(list, i.s)
     place.at = -1
@@ -1225,10 +1293,13 @@ struct Prover:
     if i < ns.len():
       let b = self.expr!(ns, &i, 5, None)
       to = self.named!("Int", if closed then "(+ {b.s} 1)" else b.s)
-    self.check!(n, "(and (<= 0 {from}) (<= {from} {to}) (<= {to} {size}))", "the range can be outside of the list")
+    self.check!(n, "(and (<= 0 {from}) (<= {from} {to}) (<= {to} {size}))", "the range can be outside of the {what}")
     return list_from(v.t, "({v.t.sort}_at {list.s})", to) if from == "0"
+    self.part!(list, from, to)
+  # The items from `from` to `to`
+  fn part(self: inout Self, v: Val, from: Str, to: Str) -> Val:
     let q = self.fresh!("q")
-    let out = list_from(v.t, "(lambda (({q} Int)) {item_of(list, "(+ {q} {from})").s})", "(- {to} {from})")
+    let out = list_from(v.t, "(lambda (({q} Int)) {item_of(v, "(+ {q} {from})").s})", "(- {to} {from})")
     self.keep!(out)
   fn at_place(self: inout Self, p: Place, n: Ast) -> Val:
     var v = self.now.vars[p.at].v
@@ -1267,6 +1338,8 @@ struct Prover:
     return v if m == "copy" and args.is_empty() and v.t.kind != FUN
     if v.t.kind == LIST:
       return self.list_method!(name, m, self.keep!(v), place, args)
+    if v.t.kind == TEXT:
+      return self.text_method!(name, m, self.keep!(v), args)
     if v.t.kind == INT and args.len() == 1 and ["add", "sub", "mul"].contains(m):
       no(name, "`{m}`")
     if v.t.kind == UNION:
@@ -1330,9 +1403,220 @@ struct Prover:
         let x = self.as_type!(args[0].v, of, name)
         let one = self.keep!(x)
         let q = self.fresh!("q")
+        self.bounds.push!(Bound(name: q, cond: inside(q, size)))
         let same = self.equal!(item_of(v, q), one)
+        let _ = self.bounds.pop!()
         boolean("(exists (({q} Int)) (and {inside(q, size)} {same}))")
+      "text" if of.key == "U8":
+        let known = self.bytes.get(v.s)
+        if known is Str then self.literal!(known) else list_from(KIND_TEXT, cells, size)
       _ -> no(name, "`{m}` of a list")
+
+  # ---- texts
+
+  # Each text that is written in the code has one name, by which `words` finds it again.
+  fn literal(self: inout Self, s: Str) -> Val:
+    let known = self.texts.get(s)
+    return Val(t: KIND_TEXT, s: known) if known is Str
+    let name = self.fresh!("w")
+    var cells = "nothing"
+    for i in 0..s.len():
+      cells = "(store {cells} {i} {s[i]})"
+    self.out.push!("(define-fun {name} () T (T_ {cells} {s.len()}))")
+    self.texts.set!(s, name)
+    self.words.set!(name, s)
+    Val(t: KIND_TEXT, s: name)
+  fn joined(self: inout Self, x: Val, y: Val) -> Val:
+    return y if self.words.get(x.s) == ""
+    let a = self.keep!(x)
+    let b = self.keep!(y)
+    let n = len_of(a)
+    let size = "(+ {n} {len_of(b)})"
+    # Memory ends long before the numbers do.
+    self.fact!("(<= {size} {KIND_INT.high})")
+    let s = self.words.get(b.s)
+    let before = self.words.get(a.s)
+    return self.literal!(before + s) if before is Str and s is Str
+    var cells = "(T_at {a.s})"
+    if s is Str and s.len() <= MANY:
+      for i in 0..s.len():
+        cells = "(store {cells} (+ {n} {i}) {s[i]})"
+    else:
+      let q = self.fresh!("q")
+      cells = "(lambda (({q} Int)) (ite (< {q} {n}) {item_of(a, q).s} {item_of(b, "(- {q} {n})").s}))"
+    self.keep!(list_from(KIND_TEXT, cells, size))
+  # A text with holes
+  fn filled(self: inout Self, n: Ast) -> Val:
+    var out = self.literal!("")
+    for p in n.groups():
+      if p.kind() == "string":
+        let v = self.literal!(p.text())
+        out = self.joined!(out, v)
+      else:
+        let v = self.value!(parts(p.at(0)), None)
+        let s = self.shown_as!(v, p)
+        out = self.joined!(out, s)
+    out
+  # A value as `str` and a hole write it
+  fn shown_as(self: inout Self, v: Val, n: Ast) -> Val:
+    match v.t.kind:
+      TEXT -> v
+      BOOL:
+        let yes = self.literal!("true")
+        let no = self.literal!("false")
+        self.keep!(Val(t: KIND_TEXT, s: ite(v.s, yes.s, no.s)))
+      INT if v.t.key == "Char":
+        let x = self.keep!(v)
+        self.keep!(Val(t: KIND_TEXT, s: "(utf8 {x.s})"))
+      INT:
+        let x = self.keep!(v)
+        let s = "(digits {x.s})"
+        let out = self.keep!(Val(t: KIND_TEXT, s: s))
+        self.numbers_of.set!(out.s, x.s)
+        out
+      _ -> no(n, "a `{short(v.t)}` in a text")
+  # The same text as a constant of the solver, not as an expression, so that it can look for terms with it
+  fn solid(self: inout Self, v: Val) -> Val:
+    return v if v.s.starts_with("x") or v.s.starts_with("c") or not self.bounds.is_empty()
+    let known = self.solids.get(v.s)
+    return Val(t: v.t, s: known) if known is Str
+    let s = self.fresh!("c")
+    self.solids.set!(v.s, s)
+    let text = self.words.get(v.s)
+    let q = self.fresh!("q")
+    let out = Val(t: v.t, s: s)
+    # Byte by byte, because older versions of Z3 give up on two arrays that are equal if one is a `lambda`
+    let same = "(= {len_of(out)} {len_of(v)}))(assert (forall (({q} Int)) (! (=> {inside(q, len_of(v))} (= {item_of(out, q).s} {item_of(v, q).s})) :pattern ({item_of(out, q).s})))"
+    self.out.push!("(declare-const {s} {v.t.sort})(assert {if text is Str then "(= {s} {v.s})" else same})")
+    if text is Str:
+      self.words.set!(s, text)
+    out
+  # How long a text is, as a number if it is known
+  fn length(self, v: Val) -> Str:
+    let s = self.words.get(v.s)
+    if s is Str then "{s.len()}" else len_of(v)
+  # Whether `p` stands in `v` from `at` on. The caller knows that there is enough room.
+  fn stands(self: inout Self, v: Val, at: Str, p: Val) -> Str:
+    let s = self.words.get(p.s)
+    return same_bytes(v, at, s) if s is Str and s.len() <= MANY
+    let q = self.fresh!("q")
+    "(forall (({q} Int)) (=> {inside(q, len_of(p))} (= {item_of(v, "(+ {at} {q})").s} {item_of(p, q).s})))"
+  fn text_method(self: inout Self, name: Ast, m: Str, v: Val, args: [Arg]) -> Val:
+    let size = self.length(v)
+    let given = args.map(a => a.v)
+    match m:
+      "len" -> int(size)
+      "is_empty" -> boolean("(= {size} 0)")
+      "starts_with" | "ends_with":
+        let p = self.keep!(given[0])
+        let at = if m == "starts_with" then "0" else "(- {size} {self.length(p)})"
+        let same = self.stands!(v, at, p)
+        boolean("(and (<= {self.length(p)} {size}) {same})")
+      "contains":
+        let p = self.keep!(given[0])
+        let q = self.fresh!("q")
+        let same = self.stands!(v, q, p)
+        boolean("(exists (({q} Int)) (and (<= 0 {q}) (<= {q} (- {size} {self.length(p)})) {same}))")
+      "find":
+        let kept = self.keep!(given[0])
+        let p = self.solid!(kept)
+        let v = self.solid!(v)
+        let r = "(T_find {v.s} {p.s})"
+        let q = self.fresh!("q")
+        let last = "(- {size} {self.length(p)})"
+        let here = self.stands!(v, r, p)
+        let there = self.stands!(v, q, p)
+        self.fact!("(or (= {r} (- 1)) (and (<= 0 {r}) (<= {r} {last}) {here}))")
+        self.fact!("(forall (({q} Int)) (=> (and (<= 0 {q}) (<= {q} {last}) (or (= {r} (- 1)) (< {q} {r}))) (not {there})))")
+        let out = self.either!("(= {r} (- 1))", Val(t: KIND_NONE, s: "nil"), int(r), name)
+        self.keep!(out)
+      "trim":
+        let v = self.solid!(v)
+        let a = "(T_left {v.s})"
+        let b = "(T_right {v.s})"
+        let q = self.fresh!("q")
+        self.fact!("(and (<= 0 {a}) (<= {a} {b}) (<= {b} {size}) (=> (= {a} {b}) (= {a} {size})))")
+        # These two follow from the rest, but the solver would have to find them.
+        self.fact!("(or (= {size} 0) (space {item_of(v, "0").s}) (= {a} 0))")
+        self.fact!("(or (= {size} 0) (space {item_of(v, "(- {size} 1)").s}) (= {b} {size}))")
+        self.fact!("(=> (< {a} {b}) (not (or (space {item_of(v, a).s}) (space {item_of(v, "(- {b} 1)").s}))))")
+        self.fact!("(forall (({q} Int)) (=> (and (<= 0 {q}) (< {q} {size}) (or (< {q} {a}) (<= {b} {q}))) (space {item_of(v, q).s})))")
+        self.part!(v, a, b)
+      "lower" | "upper":
+        let q = self.fresh!("q")
+        let from = if m == "lower" then 65 else 97
+        let by = if m == "lower" then "(+ {item_of(v, q).s} 32)" else "(- {item_of(v, q).s} 32)"
+        self.keep!(list_from(v.t, "(lambda (({q} Int)) (ite {between("{from}", item_of(v, q).s, "{from + 25}")} {by} {item_of(v, q).s}))", size))
+      "repeat":
+        let n = self.keep!(given[0])
+        let all = self.named!("Int", ite("(< {n.s} 1)", "0", "(* {n.s} {size})"))
+        self.fact!("(<= {all} {KIND_INT.high})")
+        let q = self.fresh!("q")
+        self.keep!(list_from(v.t, "(lambda (({q} Int)) {item_of(v, "(mod {q} {size})").s})", all))
+      "split":
+        let kept = self.keep!(given[0])
+        let p = self.solid!(kept)
+        let v = self.solid!(v)
+        let n = self.length(p)
+        self.check!(name, "(not (= {n} 0))", "`split` needs a separator that is not empty")
+        let q = self.fresh!("q")
+        let k = self.fresh!("q")
+        let count = "(T_parts {v.s} {p.s})"
+        let last = self.named!("Int", "(- {count} 1)")
+        let from = "(T_from {v.s} {p.s} {q})"
+        let to = "(T_to {v.s} {p.s} {q})"
+        let here = self.stands!(v, to, p)
+        let there = self.stands!(v, k, p)
+        self.fact!("(and (<= 1 {count}) (<= {count} (+ {size} 1)) (= (T_from {v.s} {p.s} 0) 0) (= (T_to {v.s} {p.s} (- {count} 1)) {size}))")
+        self.fact!("(forall (({q} Int)) (! (=> {inside(q, count)} (and (<= 0 {from}) (<= {from} {to}) (<= {to} {size}))) :pattern ({from}) :pattern ({to})))")
+        self.fact!("(forall (({q} Int)) (! (=> {inside(q, last)} (and (<= (+ {to} {n}) {size}) (= (T_from {v.s} {p.s} (+ {q} 1)) (+ {to} {n})) {here})) :pattern ({to})))")
+        # The first place counts, so none before `to` fits, also not one that overlaps it.
+        self.fact!("(forall (({q} Int) ({k} Int)) (=> (and {inside(q, count)} (<= {from} {k}) (< {k} {to}) (<= (+ {k} {n}) {size})) (not {there})))")
+        let t = self.list_type!(KIND_TEXT)
+        let j = self.fresh!("q")
+        let one = "(T_ (lambda (({j} Int)) {item_of(v, "(+ {j} {from})").s}) (- {to} {from}))"
+        self.keep!(list_from(t, "(lambda (({q} Int)) {one})", count))
+      "parse_int":
+        let item = Ast.resolve(self.parse_error) else:
+          no(name, "`parse_int`")
+        let t = self.declared!(item, [], name)
+        # What is written as a number is read as the same one.
+        let number = self.numbers_of.get(v.s)
+        if number is Str:
+          return self.either!(between(KIND_INT.low, number, KIND_INT.high), int(number), self.unknown!(t, name), name)
+        let known = self.words.get(v.s)
+        if known is Str:
+          let n = known.parse_int() else(e):
+            let msg = self.literal!(e.msg)
+            return Val(t: t, s: "({t.sort}_ {msg.s})")
+          return int(decimal("{n}"))
+        let v = self.solid!(v)
+        let r = "(T_int {v.s})"
+        let good = "(T_number {v.s})"
+        let q = self.fresh!("q")
+        let c = item_of(v, q).s
+        # The digits begin at `from`, and those before `at` are 0.
+        let from = self.named!("Int", "(ite (and (< 0 {size}) (= {item_of(v, "0").s} 45)) 1 0)")
+        let at = "(T_zeros {v.s})"
+        let whole = "(ite (= {from} 1) (- {r}) {r})"
+        let shape = "(and (< {from} {size}) (forall (({q} Int)) (=> (and (<= {from} {q}) (< {q} {size})) (and (<= 48 {c}) (<= {c} 57)))))"
+        self.fact!("(and (<= {from} {at}) (<= {at} {size}) (or (= {at} {size}) (not (= {item_of(v, at).s} 48))))")
+        self.fact!("(forall (({q} Int)) (=> (and (<= {from} {q}) (< {q} {at})) (= {c} 48)))")
+        self.fact!("(=> {good} {shape})")
+        self.fact!("(=> (and {shape} (< (- {size} {at}) 20)) (and (<= 0 {whole}) (= (size {whole}) (ite (= {at} {size}) 1 (- {size} {at}))) (=> (= {at} {size}) (= {r} 0))))")
+        # The same as a sum, which the solver can do when it knows the digits
+        self.fact!("(=> (and {shape} (< (- {size} {at}) 20)) (= {whole} {sum(v, at, size)}))")
+        self.fact!("(=> {shape} (= {good} (and (< (- {size} {at}) 20) {between(KIND_INT.low, r, KIND_INT.high)})))")
+        let large = self.literal!("integer out of range: ")
+        let odd = self.literal!("not an integer: `")
+        let end = self.literal!("`")
+        let one = self.joined!(large, v)
+        let other = self.joined!(odd, v)
+        let two = self.joined!(other, end)
+        let e = Val(t: t, s: "({t.sort}_ {ite(shape, one.s, two.s)})")
+        let out = self.either!(good, int(r), e, name)
+        self.keep!(out)
+      _ -> no(name, "`{m}` of a text")
   fn item_or_none(self: inout Self, v: Val, i: Str, n: Ast) -> Val:
     let ok = self.named!("Bool", inside(i, len_of(v)))
     let x = self.read!(v, i)
@@ -1528,16 +1812,23 @@ struct Prover:
         self.now.live = if at > 0 then and_(live, not_(c)) else "false"
         unit()
       "assert":
-        let c = self.condition!(ns[1..])
-        self.check!(ns[1], c, "this is not always true")
+        # What `and` joins is asked one by one. The solver finds that much more often than all at once.
+        var i = 1
+        if ["or", "|>", "if", "match", "=>"].all(w => find_word(ns, 1, w) < 0):
+          while find_word(ns, i, "and") > i:
+            let from = i
+            let v = self.expr!(ns, &i, 2, KIND_BOOL)
+            self.check!(ns[from], v.s, "this is not always true")
+            return unit() if i == ns.len()
+            i += 1
+        let c = self.condition!(ns[i..])
+        self.check!(ns[i], c, "this is not always true")
         unit()
       "assume" if is_rule(ns, "assume"):
         for c in conditions(ns[1]):
           self.assume!(c)
         if self.depth == 0 and self.bounds.is_empty():
-          let i = self.asks.len()
-          self.asks.push!(Ask(node: ns[1], what: "", shown: [], loops: false, possible: true))
-          self.out.push!("(push)(echo \"#{i}\")(assert {self.now.live})(check-sat)(pop)")
+          self.asks.push!(Ask(node: ns[1], what: "", shown: [], loops: false, at: self.out.len(), cond: self.now.live, possible: true))
         else:
           self.inner = ns[1]
         unit()
@@ -1966,6 +2257,14 @@ fn decimal(s: Str) -> Str:
     let d = if c >= 97 then Int(c) - 87 else if c >= 65 then Int(c) - 55 else Int(c) - 48
     n = n *% U64(base) +% U64(d)
   "{n}"
+# The number of the character in `'a'`
+fn code_of(s: Str) -> Int:
+  let c = Int(s[0])
+  let n = s.len()
+  var out = if n == 1 then c else if n == 2 then c - 192 else if n == 3 then c - 224 else c - 240
+  for i in 1..n:
+    out = out * 64 + Int(s[i]) - 128
+  out
 fn number_in(s: Str) -> Int?:
   let minus = s.starts_with("(- ")
   let digits = if minus then s[3..s.len() - 1] else s
@@ -2003,6 +2302,9 @@ fn prove(p: inout Prover, f: Ast):
     p.inputs = -1
   p.block!(ns[ns.len() - 1], false)
 
+# How many bytes of a text an example shows. There are fewer inside of a list.
+fn letters(depth: Int) -> Int:
+  if depth == 2 then 12 else 6
 # The terms that show a value. `read_back` reads the answers in the same order.
 fn looks(v: Val, depth: Int, out: inout [Str]):
   match v.t.kind:
@@ -2012,6 +2314,10 @@ fn looks(v: Val, depth: Int, out: inout [Str]):
       if depth > 0:
         for i in 0..6:
           looks(item_of(v, "{i}"), depth - 1, &out)
+    TEXT:
+      out.push!(len_of(v))
+      for i in 0..letters(depth):
+        out.push!(item_of(v, "{i}").s)
     STRUCT:
       for i in 0..v.t.parts.len():
         looks(field_of(v, i), depth, &out)
@@ -2038,6 +2344,14 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
         items.push!("..")
       let more = if n > 6 and n < 99 then " with {n} items" else ""
       "[{items.join(", ")}]{more}"
+    TEXT:
+      let n = number_in(from.get(i) ?? "") ?? 99
+      var bytes = []
+      for k in 0..min(n, letters(depth)):
+        bytes.push!(U8.wrap(number_in(from.get(i + 1 + k) ?? "") ?? 63))
+      i += 1 + letters(depth)
+      let more = if n <= letters(depth) then "" else if n == 99 then " and more" else " and more, {n} bytes"
+      shown_text(bytes) + more
     STRUCT:
       var fields = []
       for k in 0..t.parts.len():
@@ -2070,6 +2384,13 @@ fn exact(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
           if k < n:
             out += x
       out
+    TEXT:
+      let n = number_in(from.get(i) ?? "") ?? 99
+      var out = if n > letters(depth) then "? " else "{n} "
+      for k in 0..min(n, letters(depth)):
+        out += (from.get(i + 1 + k) ?? "?") + " "
+      i += 1 + letters(depth)
+      out
     STRUCT:
       var out = ""
       for x in t.parts:
@@ -2085,6 +2406,38 @@ fn exact(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
           out = "{short(x).replace(" ", "")} {one}"
       out
     _ -> ""
+# A text as it stands in code. Bytes that are no characters become `<ff>`, because no text in code can have them.
+fn shown_text(bytes: [U8]) -> Str:
+  var out = "\""
+  var i = 0
+  while i < bytes.len():
+    let c = bytes[i]
+    let long = character(bytes[i..])
+    if long > 1:
+      out += bytes[i..i + long].text()
+    else:
+      out += match c:
+        10 -> "\\n"
+        13 -> "\\r"
+        9 -> "\\t"
+        34 -> "\\\""
+        92 -> "\\\\"
+        123 -> "{{{{"
+        125 -> "}}}}"
+        _ -> if c >= 128 then "<{hex(c)}>" else if c < 32 or c == 127 then "\\x{hex(c)}" else [c].text()
+    i += max(long, 1)
+  out + "\""
+fn hex(c: U8) -> Str:
+  let all = "0123456789abcdef"
+  all[Int(c) / 16..Int(c) / 16 + 1] + all[Int(c) % 16..Int(c) % 16 + 1]
+# How many bytes the character at the start has, or 0 if there is none
+fn character(xs: [U8]) -> Int:
+  let c = xs[0]
+  let n = if c < 128 then 1 else if c >= 0xc3 and c < 0xe0 then 2 else if c > 0xe0 and c < 0xed then 3 else if c > 0xf0 and c < 0xf4 then 4 else 0
+  return 0 if n > xs.len()
+  for k in 1..n:
+    return 0 if xs[k] < 128 or xs[k] >= 192
+  n
 fn shown_number(s: Str) -> Str:
   if s.starts_with("(- ") then "-{s[3..s.len() - 1]}" else s
 
@@ -2109,39 +2462,136 @@ fn values_in(s: Str) -> [Str]:
         from = i + 1
   out
 
+# What the questions about texts need. `digits` is how a number looks in a text: `(tens k)` is how many numbers have at most `k` digits.
+const TEXTS = [
+  "(declare-datatypes ((T 0)) (((T_ (T_at (Array Int Int)) (T_len Int)))))",
+  "(declare-const nothing (Array Int Int))",
+  "(declare-fun T_find (T T) Int)",
+  "(declare-fun T_left (T) Int)",
+  "(declare-fun T_right (T) Int)",
+  "(define-fun readable ((c Int)) Bool (or (and (<= 97 c) (<= c 122)) (= c 32) (and (<= 44 c) (<= c 58)) (= c 10)))",
+  "(declare-fun T_parts (T T) Int)",
+  "(declare-fun T_from (T T Int) Int)",
+  "(declare-fun T_to (T T Int) Int)",
+  "(declare-fun T_int (T) Int)",
+  "(declare-fun T_zeros (T) Int)",
+  "(declare-fun T_number (T) Bool)",
+  "(define-fun more ((c Int) (by Int)) Int (+ 128 (mod (div c by) 64)))",
+  "(define-fun utf8 ((c Int)) T (ite (< c 128) (T_ (store nothing 0 c) 1) (ite (< c 2048) (T_ (store (store nothing 0 (+ 192 (div c 64))) 1 (more c 1)) 2) (ite (< c 65536) (T_ (store (store (store nothing 0 (+ 224 (div c 4096))) 1 (more c 64)) 2 (more c 1)) 3) (T_ (store (store (store (store nothing 0 (+ 240 (div c 262144))) 1 (more c 4096)) 2 (more c 64)) 3 (more c 1)) 4)))))",
+  "(define-fun space ((c Int)) Bool (or (= c 32) (and (<= 9 c) (<= c 13))))",
+]
 const HEAD = "(define-fun quot ((a Int) (b Int)) Int (ite (>= a 0) (div a b) (- (div (- a) b))))\n(define-fun rest ((a Int) (b Int)) Int (- a (* b (quot a b))))\n(declare-datatypes ((Nil 0)) (((nil))))\n"
 
+# A term in which `q12`, the first name of this kind, is `q0`, the second is `q1` and so on
+fn plain_names(s: Str) -> Str:
+  var names: Map<Str, Int> = Map()
+  let words = s.split("q")
+  var out = words[0]
+  for w in words[1..]:
+    var end = 0
+    while end < w.len() and w[end] >= 48 and w[end] <= 57:
+      end += 1
+    let name = w[0..end]
+    if names.get(name) is None:
+      names.set!(name, names.len())
+    out += if end == 0 then "q" else "q{names.get(name) ?? 0}"
+    out += w[end..]
+  out
+# The number whose digits stand in `v` from `at` up to `end`
+fn sum(v: Val, at: Str, end: Str) -> Str:
+  var out = "(+"
+  var ten = "1"
+  for k in 0..19:
+    out += " (ite (<= {at} (- {end} {k + 1})) (* {ten} (- {item_of(v, "(- {end} {k + 1})").s} 48)) 0)"
+    ten += "0"
+  out + ")"
+
+# How many digits a number has, and which one is where. All is written out, because a power with a variable is too much for the solver.
+fn digits() -> Str:
+  var one = "0"
+  var ten = "1"
+  for k in 1..21:
+    # `ten` has k - 1 zeros.
+    one = "(ite (= k {k - 1}) (mod (div n {ten}) 10) {one})"
+    ten += "0"
+  var out = "(define-fun size ((n Int)) Int {sized()})\n(define-fun digit ((n Int) (k Int)) Int {one})\n"
+  out += "(define-fun digits ((n Int)) T (ite (>= n 0) (T_ (lambda ((i Int)) (+ 48 (digit n (- (size n) i 1)))) (size n)) "
+  out + "(T_ (lambda ((i Int)) (ite (= i 0) 45 (+ 48 (digit (- n) (- (size (- n)) i))))) (+ (size (- n)) 1))))"
+fn sized() -> Str:
+  var out = "20"
+  var ten = "10000000000000000000"
+  for k in 0..19:
+    out = "(ite (< n {ten}) {19 - k} {out})"
+    ten = ten[0..ten.len() - 1]
+  out
+
+# Asks one question, and says what its answer is and which values belong to it. With `easy`, only inputs count that are pleasant to read.
+fn ask_one(p: Prover, k: Int, easy: Bool, f: Ast, proc: cap Proc) -> Answer:
+  let ask = p.asks[k]
+  var terms = []
+  var only = ""
+  for x in ask.shown:
+    looks(x.v, 2, &terms)
+    only += "(assert {small(x.v)})"
+  let values = if terms.is_empty() then "" else "(get-value ({terms.join(" ")}))"
+  let text = "{p.out[0..ask.at].join("\n")}\n(assert {ask.cond}){if easy then only else ""}\n(check-sat){values}"
+  # All of it has to fit into the 10 seconds that a macro has.
+  let out = if easy then run(min(p.wait * 1000, 1500), 2, text, f, proc) else run(p.wait * 1000, p.wait + 1, text, f, proc)
+  let end = out.find("\n") ?? out.len()
+  Answer(said: out[0..end], values: out[end..])
+struct Answer:
+  said: Str
+  values: Str
+# `wait` is the time for each question in milliseconds, and `all` the time for everything in seconds.
+fn run(wait: Int, all: Int, text: Str, f: Ast, proc: cap Proc) -> Str:
+  let done = proc.capture(["z3", "-T:{all}", "-in", "-smt2"], "(set-option :warning false)(set-option :timeout {wait})\n{HEAD}{TEXTS.join("\n")}\n{digits()}\n{text}\n(echo \"#end\")\n") else(e):
+    Ast.error(f, "cannot start the solver `z3`: {e.msg}")
+  if not done.out.contains("#end") and not done.out.contains("timeout"):
+    Ast.error(f, "the solver `z3` stopped: {done.out[0..min(done.out.len(), 300)]}{done.err}")
+  done.out
+
+const QUICK = 2
+# First, all questions get a second each. Most proofs end with that. The first one with another answer gets all the time and an example.
 fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
   let nothing = Ast.block([])
-  return nothing if p.asks.is_empty()
-  let text = "(set-option :timeout {p.wait * 1000})\n{HEAD}{p.out.join("\n")}\n(echo \"#end\")\n"
-  let done = proc.capture(["z3", "-in", "-smt2"], text) else(e):
-    Ast.error(f, "cannot start the solver `z3`: {e.msg}")
-  let answers = done.out.split("#")
-  if not done.out.contains("#end"):
-    Ast.error(f, "the solver `z3` stopped: {done.out[0..min(done.out.len(), 300)]}{done.err}")
-  for i in 0..p.asks.len():
-    let ask = p.asks[i]
-    # What it says to all inputs, and to small ones
-    var said = []
-    var blocks = []
-    for line in answers[i + 1].split("\n")[1..]:
-      if line == "sat" or line == "unsat" or line == "unknown":
-        said.push!(line)
-        blocks.push!("")
-      else if not said.is_empty():
-        blocks[blocks.len() - 1] += line + "\n"
-    let first = said.get(0) ?? answers[i + 1]
-    if ask.possible:
-      if first == "unsat":
-        Ast.error(ask.node, "no input is left, because the assumptions up to here contradict each other")
+  var from = 0
+  while from < p.asks.len():
+    var text = ""
+    var at = 0
+    for i in 0..p.asks.len():
+      let ask = p.asks[i]
+      text += p.out[at..ask.at].join("\n")
+      at = ask.at
+      if i >= from:
+        # Whether the assumptions contradict each other shows at once, and that they do not can take long.
+        let ms = if ask.possible then 300 else 1000
+        text += "\n(set-option :timeout {ms})(push)(assert {ask.cond})(echo \"#\")(check-sat)(pop)\n"
+    let answers = run(1000, QUICK, text, f, proc).split("#")
+    var k = from
+    # The time may have ended before the last questions. They get another run, without those before them.
+    while k < p.asks.len() and k - from + 1 < answers.len() and (answers[k - from + 1].trim() == "unsat") != p.asks[k].possible and answers[k - from + 1].trim() != "timeout":
+      k += 1
+    return nothing if k == p.asks.len()
+    let late = k - from + 1 >= answers.len() or answers[k - from + 1].trim() == "timeout"
+    if late and k > from:
+      from = k
       continue
-    continue if first == "unsat"
-    let second = said.get(1) ?? ""
+    let ask = p.asks[k]
+    if ask.possible and late:
+      from = k + 1
+      continue
+    if ask.possible:
+      Ast.error(ask.node, "no input is left, because the assumptions up to here contradict each other")
+    let first = if late then "unknown" else answers[k - from + 1].trim()
     if first != "sat" and first != "unknown":
-      Ast.error(ask.node, "the solver does not understand this: {first.trim()}")
+      Ast.error(ask.node, "the solver does not understand this: {first}")
+    let easy = ask_one(p, k, true, f, proc)
+    let any = if easy.said == "sat" then easy else ask_one(p, k, false, f, proc)
+    if any.said == "unsat":
+      from = k + 1
+      continue
     let who = if not ask.inside then "" else if p.test then " in a call from this test" else " in a call from `{parts(f)[1].text()}`"
-    if first == "unknown" and second != "sat":
+    if any.said != "sat":
       let what = "{ask.what}{who}, or the solver could not decide it in {p.wait} second{if p.wait == 1 then "" else "s"}. An `assert` or `invariant` for a step on the way can help, and so can `proof.timeout(seconds: ...)`"
       return quote:
         $(ask.node)
@@ -2149,7 +2599,7 @@ fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
         "?"
         false
         false
-    let values = values_in(blocks[Int(second == "sat")])
+    let values = values_in(any.values)
     var k = 0
     var out = []
     for x in ask.shown:

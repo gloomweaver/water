@@ -1086,6 +1086,81 @@ FAIL  an error  (with values from the proof:)
       n = 100000
       src/main.water:24:10: error: Bad(n: 100000)
 0 passed, 2 failed, 2 not proven
+=== texts, and the values with which a claim about them is wrong
+import std.proof
+
+fn first_word(s: Str) -> Str:
+  match s.find(" "):
+    i: Int -> s[0..i]
+    None -> s
+
+@proof(first_word)
+test "no space in it" (s: Str):
+  assert not first_word(s).contains(" ")
+
+@proof(first_word)
+test "never empty" (s: Str):
+  assume(s.len() == 1)
+  assert not first_word(s).is_empty()
+
+@proof
+test "bytes above 127" (s: Str, xs: [Str]):
+  assert not (s.len() == 3 and s[0] == 65 and s.ends_with("é") and xs == ["a", ""])
+
+@proof
+test "a list of texts" (xs: [Str], x: Str):
+  assume(xs.contains(x) and x.len() > 3)
+  assert xs != [] and xs != [""] and any y in xs: y == x
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- test src/main.water
+ok    no space in it  (proven)
+FAIL  never empty  (with values from the proof:)
+      s = " "
+      src/main.water:15:3: assertion failed
+FAIL  bytes above 127  (with values from the proof:)
+      s = "Aé"
+      xs = ["a", ""]
+      src/main.water:19:3: assertion failed
+ok    a list of texts  (proven)
+2 passed, 2 failed, 2 proven, 2 not proven
+=== the values from the proof, when the time limit stops the test
+import std.proof
+
+fn spin(s: Str):
+  var i = 0
+  while i == 0 and s == "é":
+    i = 0
+
+@proof(spin)
+test "never ends" (s: Str):
+  spin(s)
+  assert s != "é"
+
+@proof
+test "never ends with others" (s: Str):
+  var i = 0
+  while i == 0 and s.len() == 3:
+    i = 0
+  assert s != "x" or i == 0
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+tests:
+  timeout: 5.s
+--- test src/main.water
+FAIL  never ends  (with values from the proof:)
+      s = "é"
+      src/main.water:5:3: stopped after 5 s
+      not proven: src/main.water:11:10: this is not always true, for example with s = "é". A proof only knows about a loop what its `invariant` lines say
+FAIL  never ends with others
+      s = "éy"
+      src/main.water:16:3: stopped after 5 s. 13 inputs before passed
+      not proven: src/main.water:18:10: this is not always true, for example with s = "x", i = 0. A proof only knows about a loop what its `invariant` lines say
+0 passed, 2 failed, 2 not proven
 === a test without a proof still runs, and says why there is none
 import std.proof
 
@@ -1095,8 +1170,8 @@ fn count(n: Int) -> Int:
     i += 1
   i
 @proof
-test "texts" (s: Str):
-  assert s.len() >= 0
+test "floats" (x: F64):
+  assert x == x or x != x
 @proof(count)
 test "a loop" (n: Int):
   assume(n == 3)
@@ -1106,8 +1181,8 @@ macros:
   proof:
     caps: [Proc.limit(exec: "z3")]
 --- test src/main.water
-ok    texts  (200 inputs, not proven)
-      not proven: src/main.water:9:15: a proof cannot use values of the type `Str` yet
+ok    floats  (200 inputs, not proven)
+      not proven: src/main.water:9:16: a proof cannot use values of the type `F64` yet
 ok    a loop  (159 inputs, not proven)
       not proven: src/main.water:14:10: this is not always true, for example with n = 3. A proof only knows about a loop what its `invariant` lines say
       With these values, the test passes.
@@ -1283,19 +1358,57 @@ macros:
     caps: [Proc.limit(exec: "z3")]
 --- check src/main.water
 src/main.water:4:9: error[E094]: no input is left, because the assumptions up to here contradict each other
+=== an index outside of a text
+import std.proof
+
+@proof
+fn second(s: Str, i: Int):
+  assume(s == "," and i >= 0 and i <= 1)
+  let c = s[i]
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:6:12: error[E094]: the index can be outside of the text, for example with s = ",", i = 1
+=== a claim about texts that is wrong
+import std.proof
+
+@proof
+fn same(a: Str, b: Str):
+  assume(a == "a" and b.len() == 1 and b[0] == 200)
+  assert a + b == b + a
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:6:10: error[E094]: this is not always true, for example with a = "a", b = "<c8>"
+=== a proof about an array
+import std.proof
+
+@proof
+fn arrays(xs: Array<Int, 4>):
+  assert xs[0] == xs[0]
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:4:11: error[E094]: a proof cannot use arrays of a fixed size yet
 === a test that has to have a proof
 import std.proof
 
 @proof
-test "texts" (s: Str):
-  assert s.len() >= 0
+test "floats" (x: F64):
+  assert x == x or x != x
 --- file project.water
 macros:
   proof:
     caps: [Proc.limit(exec: "z3")]
 --- test --require-proofs src/main.water
-FAIL  texts  (200 inputs, not proven)
-      not proven: src/main.water:4:15: a proof cannot use values of the type `Str` yet
+FAIL  floats  (200 inputs, not proven)
+      not proven: src/main.water:4:16: a proof cannot use values of the type `F64` yet
 0 passed, 1 failed, 1 not proven
 === a proof never calls the function that it names
 import std.proof
