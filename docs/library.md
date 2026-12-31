@@ -113,6 +113,10 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
 * **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(ns)`. All are nanoseconds, so `clock.sleep(50.ms)` works. `std.time` turns them into dates.
 * **`cap Proc`:** `run(command)`, and `capture(command, input)` for the output. `start`, `send`, `receive` and `stop` are for a program that runs next to
   this one. A command is a list such as `["git", "status"]`, and there is no shell in between. `exit(code)` ends this program.
+  * `output(command)` gives only what the program writes, and is an error if the program fails: `let log = proc.output(["git", "log"])?`. The message of
+    `ProcError.Failed` has the command, its code and what it wrote to its error output.
+  * `Command(words: ["make", "all"], dir: "lib", env: ["CC=clang"])` is a command with a folder to start in and with more in its environment, and `input` is
+    what it reads. `output` takes it in place of a list, and `execute(command)` gives the code and both outputs, as `capture` does.
 * **`cap Net`:** TCP with `connect`, `listen`, `accept`, `read`, `write` and `close`, and UDP with `open_udp`, `send_to`, `receive` and `close_udp`. `connect_tls` is
   a `connect` that encrypts, see [below](#https). `read(conn, max)` gives at most 1 MiB at once. A task that waits in it holds no buffer, except for an encrypted
   connection, where it holds one of `max` bytes.

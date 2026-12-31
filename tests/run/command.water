@@ -1,0 +1,61 @@
+# Programs with a folder and an environment of their own, and the error for one that fails
+type Fail = ProcError | FsError
+
+fn main(io: cap Stdio, proc: cap Proc, fs: cap Fs, rand: cap Rand) -> () | Fail:
+  io.print(proc.output(["echo", "one", "two"])?.trim())
+  io.print(proc.output(Command(words: ["cat"], input: "through"))?)
+  io.print(show(proc.output(["sh", "-c", "echo out; echo why >&2; exit 3"])))
+  io.print(show(proc.output(["sh", "-c", "echo only out; exit 1"])))
+  io.print(show(proc.output(["false"])))
+  io.print(show(proc.output(["no-such-program"])))
+  io.print(show(proc.output([])))
+
+  # This test can run several times at once.
+  let at = "target/tests-command-{rand.bits()}"
+  make(at)?
+  make("{at}/inner")?
+  io.print("{proc.output(Command(words: ["pwd"], dir: at))?.trim().ends_with(at)}")
+  # This program stays where it is.
+  io.print("{proc.output(["pwd"])?.trim().ends_with(at)}")
+  io.print(show(proc.output(Command(words: ["pwd"], dir: "{at}/missing"))).replace(at, "FOLDER"))
+  fs.write("{at}/text", "x")?
+  io.print(show(proc.output(Command(words: ["pwd"], dir: "{at}/text"))).replace(at, "FOLDER"))
+
+  # The path of a program starts here, and not in its folder.
+  script("{at}/tool", "outer")?
+  make("{at}/inner/{at}")?
+  script("{at}/inner/{at}/tool", "inner")?
+  io.print(proc.output(Command(words: ["{at}/tool"], dir: "{at}/inner"))?.trim())
+
+  # `PWD` says the folder, as after a `cd`, unless `env` says something else.
+  io.print("{proc.output(Command(words: ["env"], dir: "{at}/inner"))?.contains("{at}/inner\n")} {proc.output(Command(words: ["env"], dir: at, env: ["PWD=/x"]))?.contains("PWD=/x\n")}")
+
+  # An entry takes the place of the one with the same name, and the last of several wins. The others stay.
+  let c = Command(words: ["sh", "-c", "echo $A-$B-$AB; test -n \"$PATH\"; echo $?; env | grep -c '^A='"], env: ["A=0", "A=1 2", "B=", "AB=x=y"])
+  io.print(proc.output(c)?.trim())
+  io.print(proc.output(Command(words: ["sh", "-c", "echo $HOME"], env: ["HOME=/other"]))?.trim())
+  io.print(show(proc.output(Command(words: ["env"], env: ["A"]))))
+  io.print(show(proc.output(Command(words: ["env"], env: ["=1"]))))
+  io.print(show(proc.output(Command(words: ["env"], env: ["A=\0"]))))
+  io.print(show(proc.output(Command(words: ["env"], dir: "a\0b"))))
+
+  let done = proc.execute(Command(words: ["sh", "-c", "cat; pwd >&2; echo $A; exit 4"], input: "in ", dir: at, env: ["A=1"]))?
+  io.print("{done.code} {done.out.trim()} {done.err.trim().ends_with(at)}")
+
+  let some = proc.limit(exec: ["pwd", "{at}/tool"])
+  io.print("{some.output(["pwd"])? != ""} {some.output(Command(words: ["{at}/tool"], dir: "{at}/inner"))?.trim()} {some.execute(Command(words: ["pwd"], dir: at))?.code}")
+  let word = "env"
+  io.print("{some.output([word]) is ProcError.Denied} {some.output(Command(words: ["env"])) is ProcError.Denied} {some.execute(Command(words: ["env"])) is ProcError.Denied}")
+  let _ = proc.output(["rm", "-r", at])?
+
+fn show(r: Str | ProcError) -> Str:
+  match r:
+    s: Str -> "wrote {s.trim()}"
+    e: ProcError.Failed -> "failed, {e.program}: {e.msg}"
+    e: ProcError.NotFound -> "not found: {e.program}"
+    e: ProcError -> "error: {e.msg.replace("\0", "?")}"
+fn make(dir: Str, proc: cap Proc) -> () | ProcError:
+  let _ = proc.output(["mkdir", "-p", dir])?
+fn script(file: Str, says: Str, fs: cap Fs, proc: cap Proc) -> () | Fail:
+  fs.write(file, "#!/bin/sh\necho {says}\n")?
+  let _ = proc.output(["chmod", "+x", file])?

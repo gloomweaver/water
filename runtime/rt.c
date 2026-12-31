@@ -2778,10 +2778,34 @@ static char **words_argv(Str *words, int64_t count) {
   for (int64_t i = 0; i < count; i++) { argv[i] = w; w += strlen(w) + 1; }
   return argv;
 }
+// The environment of this program, then `pwd` if there is one, and the `count` entries of `more`. The last of those with one name counts.
+static char **env_with(Str *more, int64_t count, char *pwd) {
+  int64_t old = 0; while (environ[old]) old++;
+  int64_t n = old + (pwd != 0) + count, k = 0;
+  char **mine = words_argv(more, count), **all = calloc(n + 1, sizeof *all); if (!all) die_oom();
+  memcpy(all, environ, old * sizeof *all); if (pwd) all[old] = pwd;
+  memcpy(all + n - count, mine, count * sizeof *all); free(mine);
+  for (int64_t i = 0; i < n; i++) {
+    size_t name = strcspn(all[i], "=") + 1; int again = 0;
+    for (int64_t j = i < old ? old : i + 1; j < n && !again; j++) again = !strncmp(all[i], all[j], name);
+    if (!again) all[k++] = all[i];
+  }
+  all[k] = 0; return all;
+}
+// A path of a program means the same wherever the program starts, so that a limit on programs checks the one that runs.
+static char *path_from_here(char *p) {
+  char here[4097];
+  if (!strchr(p, '/') || *p == '/' || !getcwd(here, sizeof here)) return 0;
+  char *all = malloc(strlen(here) + strlen(p) + 2); if (!all) die_oom();
+  sprintf(all, "%s/%s", here, p); return all;
+}
 static _Atomic pid_t runs_now; static _Atomic int runs_asked;
 static void pass_on(int sig) { pid_t p = runs_now; if (p) kill(p, sig); else runs_asked = sig; }
-int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *out, Str *err) {
+int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *dir, Str *env, int64_t envs, Str *out, Str *err) {
   last_errno = 0; last_msg = 0; fflush(stdout);
+  // -1 stands for a folder that is not there. The system would say the same as for a missing program.
+  struct stat folder;
+  if (*dir->p && (stat(dir->p, &folder) || !S_ISDIR(folder.st_mode))) return -1;
   char **argv = words_argv(words, count);
   // `water run` lets its program end by itself when the system asks both to stop.
   int runs = count > 2 && !strcmp(argv[0], "env") && !strcmp(argv[1], "WATER_RUN=");
@@ -2799,7 +2823,21 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
     no.sa_handler = SIG_IGN; sigaction(SIGINT, &no, &was);
     if (runs) { no.sa_handler = pass_on; sigaction(SIGTERM, &no, &term); }
   }
-  if (!last_errno) last_errno = posix_spawnp(&pid, argv[runs * 2], &a, &at, argv + runs * 2, environ);
+  char *path = 0, *pwd = 0, **with = environ;
+  if (*dir->p) {
+    path = path_from_here(argv[0]);
+    // Programs look here for the folder they are in, as after a `cd`.
+    char *real = realpath(dir->p, 0);
+    if (real) { pwd = malloc(strlen(real) + 5); if (!pwd) die_oom(); sprintf(pwd, "PWD=%s", real); free(real); }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    int e = posix_spawn_file_actions_addchdir_np(&a, dir->p); if (!last_errno) last_errno = e;
+#pragma clang diagnostic pop
+  }
+  if (envs || pwd) with = env_with(env, envs, pwd);
+  if (!last_errno) last_errno = posix_spawnp(&pid, path ? path : argv[runs * 2], &a, &at, argv + runs * 2, with);
+  if (with != environ) free(with);
+  free(path); free(pwd);
   if (runs && !last_errno) { runs_now = pid; if (runs_asked) kill(pid, runs_asked); }
   posix_spawnattr_destroy(&at);
   posix_spawn_file_actions_destroy(&a); free(argv);

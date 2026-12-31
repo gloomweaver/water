@@ -160,8 +160,8 @@ void rt_udp_send(int64_t id, Str *host, int64_t port, Str *data) { (void)id; (vo
 void rt_udp_recv(Str *o, int64_t id, int64_t ns) { (void)id; (void)ns; *o = (Str){"", 0, 0}; NO_NET; }
 void rt_udp_host(Str *o) { *o = (Str){"", 0, 0}; }
 int64_t rt_udp_port(void) { return -1; }
-int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *out, Str *err) {
-  (void)words; (void)count; (void)input;
+int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *dir, Str *env, int64_t envs, Str *out, Str *err) {
+  (void)words; (void)count; (void)input; (void)dir; (void)env; (void)envs;
   if (capture) { *out = (Str){"", 0, 0}; *err = (Str){"", 0, 0}; }
   NO_PROC; return 0;
 }

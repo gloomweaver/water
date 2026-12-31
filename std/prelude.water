@@ -43,6 +43,8 @@ error ProcError:
   program: Str
   Denied
   NotFound
+  # The program ended with a code other than 0. Only `output` says that.
+  Failed
   Other
 
 error EnvError:
@@ -282,6 +284,16 @@ struct Output:
   out: Str
   err: Str
 
+# A program to start, for `output` and `execute`
+struct Command:
+  words: [Str]
+  # What the program reads from its input
+  input: Str = ""
+  # The folder that it starts in, which `PWD` says too. Without one it is that of this program. The path of a program, as in `./tool`, does not depend on it.
+  dir: Str = ""
+  # As in `["LANG=C"]`, in front of what this program has in its own environment
+  env: [Str] = []
+
 # A program that `start` started
 struct Child:
   private id: Int
@@ -301,6 +313,11 @@ cap Proc:
   fn run(command: [Str]) -> Int | ProcError
   # Gives it `input`, and returns what it writes.
   fn capture(command: [Str], input: Str) -> Output | ProcError
+  # The same for a command that has a folder or an environment of its own.
+  fn execute(command: Command) -> Output | ProcError
+  # What the program writes, if it ends with the code 0. Otherwise the message of the error has the command, the code and what the program
+  # wrote to its error output.
+  fn output(command: [Str] | Command) -> Str | ProcError
   # Starts a program to talk to while it runs. Its errors go where those of this program go. It runs until `stop`.
   fn start(command: [Str]) -> Child | ProcError
   fn send(c: Child, data: Str) -> () | ProcError
@@ -792,10 +809,20 @@ fn native_Stdio_stream(number: Int) -> Stream:
   Stream(is_terminal: terminal, is_file: kind == 102, is_pipe: kind == 112, device: __path_device<Int>(), inode: __path_inode<Int>())
 
 fn native_Proc_run(command: [Str]) -> Int | ProcError:
-  proc_run(command, "", false)?.code
+  proc_run(Command(words: command), false)?.code
 
 fn native_Proc_capture(command: [Str], input: Str) -> Output | ProcError:
-  proc_run(command, input, true)
+  proc_run(Command(words: command, input: input), true)
+
+fn native_Proc_execute(command: Command) -> Output | ProcError:
+  proc_run(command, true)
+
+fn native_Proc_output(command: [Str] | Command) -> Str | ProcError:
+  let c = proc_command(command)
+  let done = proc_run(c, true)?
+  return done.out if done.code == 0
+  let said = if done.err.trim() == "" then done.out.trim() else done.err.trim()
+  ProcError.Failed(program: c.words[0], msg: "{c.words.join(" ")}: ended with the code {done.code}{if said == "" then "" else "\n" + said}")
 
 fn native_Proc_start(command: [Str]) -> Child | ProcError:
   let id = __child_start<Int>(proc_words(command)?, command.len())
@@ -823,11 +850,24 @@ fn proc_words(command: [Str]) -> Str | ProcError:
       return ProcError.Other(program: command[0], msg: command[0] + ": a word of a command cannot contain a zero byte")
   command.join("\0") + "\0"
 
-fn proc_run(command: [Str], input: Str, capture: Bool) -> Output | ProcError:
+fn proc_command(command: [Str] | Command) -> Command:
+  match command:
+    c: Command -> c
+    words: [Str] -> Command(words: words)
+
+fn proc_run(c: Command, capture: Bool) -> Output | ProcError:
+  let words = proc_words(c.words)?
+  let name = c.words[0]
+  return ProcError.Other(program: name, msg: name + ": the path of a folder cannot contain a zero byte") if c.dir.contains("\0")
+  for e in c.env:
+    if e.find("=") ?? 0 == 0 or e.contains("\0"):
+      return ProcError.Other(program: name, msg: name + ": `env` needs entries like `NAME=value`, without a zero byte")
   var out = ""
   var err = ""
-  let code = __process<Int>(proc_words(command)?, command.len(), input, capture, &out, &err)
-  proc_error(command[0])?
+  let env = if c.env.is_empty() then "" else c.env.join("\0") + "\0"
+  let code = __process<Int>(words, c.words.len(), c.input, capture, c.dir + "\0", env, c.env.len(), &out, &err)
+  proc_error(name)?
+  return ProcError.Other(program: name, msg: "{name}: there is no folder {c.dir} to start in") if code < 0
   Output(code: code, out: out, err: err)
 
 fn native_Proc_exit(code: Int) -> Never:
@@ -1091,6 +1131,12 @@ impl Proc for ProcLimit:
   fn capture(self, command: [Str], input: Str) -> Output | ProcError:
     limit_program(command, self.execs)?
     self.inner.capture(command, input)
+  fn execute(self, command: Command) -> Output | ProcError:
+    limit_program(command.words, self.execs)?
+    self.inner.execute(command)
+  fn output(self, command: [Str] | Command) -> Str | ProcError:
+    limit_program(proc_command(command).words, self.execs)?
+    self.inner.output(command)
   fn start(self, command: [Str]) -> Child | ProcError:
     limit_program(command, self.execs)?
     self.inner.start(command)
