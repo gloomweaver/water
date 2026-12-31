@@ -608,7 +608,7 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   debug.open(&g)
   let opens = g.opens.len()
   let v = stmts(&g, p, b, w)?
-  for x in g.opens[opens..g.opens.len()]:
+  for x in g.opens[opens..]:
     return fail("E113", x.pos, "nothing here says what `{x.name}` holds; give it a type") if g.ts.open(x.t)
   emit.cut(&g.opens, opens)
   g.fs[g.top].blocks.pop!()
@@ -929,7 +929,7 @@ fn let_stmt(g: inout Gen, p: Prog, l: ast.Let, b: [Stmt], k: Int, from: Int) -> 
   if l.changes:
     v = own_of(&g, v, l.value)
   else if v.shared == VAR:
-    v = settle(&g, v, l.value, walk.of_block(b[k + 1..b.len()]))
+    v = settle(&g, v, l.value, walk.of_block(b[k + 1..]))
   if g.ts.open(v.t):
     g.opens.push!(emit.Opened(name: l.name.s, t: v.t, pos: l.value.pos))
   let n = g.fs[g.top].locals.len()
@@ -1232,7 +1232,7 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
   if not g.ts.all[t].limits.is_empty():
     # The struct implements the capability itself, and the limits of the type go around that.
     let id = str(g.ts.all[t].id)
-    let base = g.ts.cap_of!(p, 0, id[2..id.len()], [])
+    let base = g.ts.cap_of!(p, 0, id[2..], [])
     let whole = implemented(&g, p, v, base, pos)?
     return g.project!(p, whole, t)
   let ops = cap_ops(&g, p, t)?
@@ -1286,14 +1286,14 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
   let known = limits.slots(id)
   return NO_METHOD if known.is_empty() or short and id != "::Stdio"
   let args = if short then [ast.Arg(label: m.name, value: Expr(pos: pos, kind: true))] else given
-  let fields = p.structs[g.ts.all[g.ts.struct_of!(p, 0, id[2..id.len()] + "Limit", [])].decl].fields
+  let fields = p.structs[g.ts.all[g.ts.struct_of!(p, 0, id[2..] + "Limit", [])].decl].fields
   var fixed = []
   var made = []
   for a in args:
     let at = limits.place(known, a.label)
     if at < 0:
       let keys = known.map(s => "`" + s.key + "`").join(", ")
-      return fail("E133", a.value.pos, "a limit of `" + id[2..id.len()] + "` names what stays allowed: {keys}")
+      return fail("E133", a.value.pos, "a limit of `" + id[2..] + "` names what stays allowed: {keys}")
     var parts = []
     var rs = []
     var on = false
@@ -1319,7 +1319,7 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
     return fail("E134", pos, "this needs {more}, which `{g.ts.show(t)}` does not allow") if more != ""
   made.push!(ast.Arg(label: "inner", value: m.of[0]))
   g.making = true
-  expr(&g, p, Expr(pos: pos, kind: ast.Call(of: [system(pos, id[2..id.len()] + "Limit")], args: made)), ANY)
+  expr(&g, p, Expr(pos: pos, kind: ast.Call(of: [system(pos, id[2..] + "Limit")], args: made)), ANY)
 fn system(pos: Pos, name: Str) -> Expr:
   Expr(pos: pos, kind: Name(s: name, mark: prog.SYSTEM, pos: pos))
 fn text_of(pos: Pos, s: Str) -> Expr:
@@ -1387,7 +1387,7 @@ fn impl_of(g: inout Gen, p: Prog, s: Int, t: Int, ops: [Op], pos: Pos) -> [Str] 
         if ps.is_empty() or fun.params[0].name.s != "self" or ps[0].mode != ast.LET or not fun.generics.is_empty():
           return fail("E100", fun.name.pos, "a function that implements a capability takes `self` first, and has no type parameters")
         let ret = ret_type(&g, p, fun, env)?
-        let have = fn_type(&g, ps[1..ps.len()], ret)
+        let have = fn_type(&g, ps[1..], ret)
         let want = fn_type(&g, o.params, o.ret)
         return fail("E100", fun.name.pos, "`" + o.name + "` must have the type `" + g.ts.show(want) + "` after `self`") if not g.ts.same(have, want)
         out.push!(g.instance!(p, f))
@@ -1398,7 +1398,7 @@ fn thunk(g: inout Gen, sym: Str, o: Op) -> Str:
   let key = "impl " + sym
   return g.helpers[key] if g.helpers.has(key)
   # A debugger finds the function by this name.
-  let name = "$impl" + str(g.id!()) + "_" + sym[1..sym.len()]
+  let name = "$impl" + str(g.id!()) + "_" + sym[1..]
   g.helpers.set!(key, name)
   thunk_as(&g, sym, o, name)
   name
@@ -1628,8 +1628,7 @@ fn still(g: inout Gen, p: Prog, e: Expr, w: Int) -> Still?:
   return x if g.ts.same(x.t, real)
   return None if g.ts.kind(real) != UNION or g.ts.kind(x.t) == UNION or not g.ts.any_same(g.ts.members(real), x.t)
   var ws = [Word(n: U64(g.ts.tag!(x.t)))]
-  for a in x.words:
-    ws.push!(a)
+  ws.append!(x.words)
   while ws.len() * 8 < g.ts.size(real):
     ws.push!(Word())
   Still(t: real, words: ws)
@@ -1952,8 +1951,7 @@ fn narrow(g: inout Gen, p: Prog, cond: Expr, yes: Bool, us: [Use]) -> () | Error
     b: ast.Bin if b.op == (if yes then "and" else "or"):
       # Neither side may change the variable.
       var all = us
-      for u in walk.of(cond):
-        all.push!(u)
+      all.append!(walk.of(cond))
       narrow(&g, p, b.sides[0], yes, all)?
       narrow(&g, p, b.sides[1], yes, all)
     t: ast.TypeTest:
@@ -1998,7 +1996,7 @@ fn digits(s: Str) -> Digits:
 fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
   let whole = literal.replace("_", "")
   let neg = whole.starts_with("-")
-  let s = whole[(if neg then 1 else 0)..whole.len()]
+  let s = whole[(if neg then 1 else 0)..]
   let t = number_kind(g, literal, w)
   if g.float(t):
     let v = float_of(literal) else:
@@ -2031,7 +2029,7 @@ fn number_kind(g: Gen, s: Str, w: Int) -> Int:
 # Without its sign, or `None` if it is too large
 fn float_of(s: Str) -> F64?:
   let v = s.replace("_", "")
-  let x = (if v.starts_with("-") then v[1..v.len()] else v).parse_float()
+  let x = (if v.starts_with("-") then v[1..] else v).parse_float()
   if x is F64 and x <= 1.7976931348623157e308 then x else None
 
 # How a number of 64 or 32 bits is stored.
@@ -3121,7 +3119,7 @@ fn is_float(n: Str) -> Bool:
   not n.contains("x") and (n.contains(".") or n.contains("e") or n.contains("E"))
 fn number_key(n: Str) -> Str:
   if n.starts_with("-"):
-    let k = number_key(n[1..n.len()])
+    let k = number_key(n[1..])
     return if k == "0" then k else "-" + k
   var s = n
   if is_float(n):
@@ -3131,7 +3129,7 @@ fn number_key(n: Str) -> Str:
   else if n.starts_with("0x") or n.starts_with("0b") or n.starts_with("0o"):
     s = str(digits(n).n)
   while s.len() > 1 and s.starts_with("0") and not s.contains("."):
-    s = s[1..s.len()]
+    s = s[1..]
   s
 
 # Checks every pattern and coverage first, so that errors point at the match.
@@ -3683,8 +3681,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
       changing = c.local.name
     if g.ts.holds(c.local.t):
       for from in g.origin_of!(c.from.t, c.from.addr):
-        for o in from:
-          uses.push!(o)
+        uses.append!(from)
   g.store_int!(env, rec)
   let scope = g.is_scope(t)
   if scope:
@@ -4110,8 +4107,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
   var out = []
   for i in 0..want.len():
     if g.ts.is_cap(want[i].t):
-      for o in g.origin_of!(want[i].t, vs[i].r):
-        caps.push!(o)
+      caps.append!(g.origin_of!(want[i].t, vs[i].r))
     else if g.ts.holds(want[i].t):
       let all = g.sources!(want[i].t, vs[i].r)
       caps.push!(all)
@@ -4272,8 +4268,7 @@ fn late_of(args: [ast.Arg], from: Int) -> [Late]:
   for i in 0..args.len():
     let u = args[i].value.kind
     if u is ast.Un and u.op == "&":
-      for l in late(u.of[0], from + i):
-        out.push!(l)
+      out.append!(late(u.of[0], from + i))
   out
 fn late(place: Expr, part: Int) -> [Late]:
   let n = walk.root(place) else:
@@ -4454,8 +4449,7 @@ fn call_member(g: inout Gen, p: Prog, base: Expr, m: ast.Member, types: [Int], a
     parts.push!(walk.of(a.value))
   var changed = late_of(args, 1)
   if amp:
-    for l in late(m.of[0], 0):
-      changed.push!(l)
+    changed.append!(late(m.of[0], 0))
   exclusive(&g, parts, changed)?
   method(&g, p, m, types, args, amp, mem, pos)
 
@@ -4566,8 +4560,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
     let whole = variable(&g, p, names[i])?
     let v = g.project!(p, whole, need[i])
     g.store_int!(v.r, g.add!(s, 8 * i))
-    for o in g.origin_of!(need[i], v.r):
-      origins.push!(o)
+    origins.append!(g.origin_of!(need[i], v.r))
   g.origin.set!(s, origins)
   g.val(t, s, 0)
 fn still_missing(need: [Int], from: [Name?]) -> [Int]:
@@ -4857,8 +4850,7 @@ fn cap_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, types: [Int], args
   if g.ts.holds(ret):
     # It may also hold what the capability itself uses.
     var all = g.sources!(ret, r)
-    for o in g.sources!(t, rec):
-      all.push!(o)
+    all.append!(g.sources!(t, rec))
     g.origin.set!(r, [all])
   arena_off(&g, old)
   after_call(&g, r, ret, mem)
@@ -5141,7 +5133,7 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
 
 fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.Arg], want: Int, mem: Local, pos: Pos) -> V | Error:
   let inside = module == 0 or p.internal and module == p.mods.len() - 1 or p.mods[module].name == "std.sched" and n.s.starts_with("__pool_") or p.mods[module].name == "std.http" and ["__crash_print", "__serving", "__served", "__net_task", "__net_again", "__view"].contains(n.s)
-  return intrinsic(&g, p, n.s[2..n.s.len()], types, args) if inside and n.s.starts_with("__")
+  return intrinsic(&g, p, n.s[2..], types, args) if inside and n.s.starts_with("__")
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
     match d.decl.kind:
@@ -5245,8 +5237,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
     v = g.own!(v)
     g.take!(v)
     reg = max(reg, v.reg)
-    for o in g.sources!(x.ty, v.r):
-      held.push!(o)
+    held.append!(g.sources!(x.ty, v.r))
     g.store!(x.ty, v.r, g.add!(slot, x.off))
   if g.ts.holds(t):
     g.origin.set!(slot, [held])
@@ -6008,7 +5999,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
     cs.push!(c_type(&g, p, c, home))
   # The result comes first in `inner`.
   let cret = cs[0]
-  cs = cs[1..cs.len()]
+  cs = cs[1..]
   if sig.flag or cret < 0 or cs.contains(-1):
     return fail("E132", pos, "this C function pointer has a type that Water cannot offer")
   let skip = if parts.len() > 1 and g.is_id(parts[parts.len() - 2], prog.FFI_ID) then 1 else 0
@@ -6030,7 +6021,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   g.begin!()
   let at = g.at!(p, pos)
   var params = []
-  let direct = c_direct(sig.inner[1..sig.inner.len()], sig.inner[0], false)
+  let direct = c_direct(sig.inner[1..], sig.inner[0], false)
   for i in 0..n:
     let w = parts[i]
     var r = ""
@@ -6300,7 +6291,7 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   g.push_fx!(fx)
   if g.debug.on or g.probe.step > 0:
     let own = if j.f.own >= 0 then g.ts.show(j.f.own) + "." else ""
-    let inner = j.f.types[j.f.types.len() - f.generics.len()..j.f.types.len()].map(t => g.ts.show(t)).join(", ")
+    let inner = j.f.types[j.f.types.len() - f.generics.len()..].map(t => g.ts.show(t)).join(", ")
     debug.begin(&g, p, j.sym, own + f.name.s + (if inner == "" then "" else "<" + inner + ">"), f.name.pos)
   let sig = fun_body(&g, p, ps, ret, f.body, j.by_address, j.sym)?
   g.finish!(j.sym, sig, ret)
@@ -6507,7 +6498,7 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
       let i = n.find("'")
       if i is Int:
         name.s = n[0..i]
-        name.mark = n[i + 1..n.len()].parse_int() ?? 0
+        name.mark = n[i + 1..].parse_int() ?? 0
       attempt(&g, p, ConstUse(module: m, name: name), sym)?
     prog.BUNDLE:
       var open = []
@@ -6561,7 +6552,7 @@ fn granted(g: inout Gen, p: Prog, whom: Str) -> emit.Granted | Error:
       let i = g.ts.all[t]
       if i.id != name:
         if name.starts_with(i.id + "."):
-          let left = limits.without(i.id, i.limits, d[i.id.len() - 1..d.len()])?
+          let left = limits.without(i.id, i.limits, d[i.id.len() - 1..])?
           if not left.is_empty():
             kept.push!(g.ts.with_limits!(t, left))
         else:
@@ -6577,7 +6568,7 @@ fn check_grants(g: inout Gen, p: Prog) -> () | Error:
 # The same as texts, for `water config`
 fn allowed(g: inout Gen, p: Prog, whom: Str) -> [Str] | Error:
   let all = granted(&g, p, whom)?.caps
-  all.map(t => g.ts.show(t)).map(s => s[4..s.len()])
+  all.map(t => g.ts.show(t)).map(s => s[4..])
 # Why a part of the project may not use the capability `t`, or an empty text
 fn refused(g: inout Gen, p: Prog, whom: Str, t: Int) -> Str | Error:
   let i = g.ts.all[t]
@@ -6587,7 +6578,7 @@ fn refused(g: inout Gen, p: Prog, whom: Str, t: Int) -> Str | Error:
   for d in p.deny:
     return "`WATER_DENY` takes it away" if "::" + d == i.id
   let name = g.ts.show(t)
-  var short = name[4..name.len()]
+  var short = name[4..]
   if whom.starts_with("macro ") and short == "Fs":
     short = "Fs.limit(read: \"folder/**\")"
   else if whom.starts_with("macro ") and short == "Proc":
@@ -6642,7 +6633,7 @@ fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   var i = g.ts.all[t]
   if i.kind == CAP and not i.limits.is_empty():
     let ls = replace(&i.limits, [])
-    let name = i.id[2..i.id.len()]
+    let name = i.id[2..]
     g.uses_limit!(name)
     var state = "l " + native_of(&g, p, g.ts.cap_of!(p, 0, name, []), pos, whom)?
     for s in limits.slots(i.id):
@@ -6659,7 +6650,7 @@ fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   else if i.kind == CAP:
     cells.push!("l 0")
     for op in cap_ops(&g, p, t)?:
-      let name = if i.id.starts_with("::") then "native_" + i.id[2..i.id.len()].replace(".", "") + "_" + op.name else ""
+      let name = if i.id.starts_with("::") then "native_" + i.id[2..].replace(".", "") + "_" + op.name else ""
       let f = std_fn(p, name) else:
         return fail("E105", pos, "the system has no `" + g.ts.show(t) + "` to give to `main`; bind it with `with`")
       cells.push!("l " + g.version!(p, f, true))
@@ -6800,7 +6791,7 @@ fn lock_text(g: inout Gen, p: Prog, caps: [Int], whom: Str) -> Str | Error:
           out += "N\0"
         for l in i.limits:
           for r in l.rules:
-            out += l.key[0..1] + r[(rules.rule_colon(r)) + 1..r.len()] + "\0"
+            out += l.key[0..1] + r[(rules.rule_colon(r)) + 1..] + "\0"
       "::Proc":
         if all:
           out += "X\0"
@@ -6903,7 +6894,7 @@ fn macro_program(g: inout Gen, p: Prog, m: Int, call: ast.Node) -> Output | Erro
     var args: [Str] = []
     for i in 0..trees:
       args.push!("l %a" + str(i))
-    for x in ps[trees..ps.len()]:
+    for x in ps[trees..]:
       for t in g.ts.caps(x.t):
         let why = refused(&g, p, "macro " + whole, t)?
         held.push!(t)

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Builds the Water compiler: the last release builds compiler/, and the result builds it again. So the one in
-# target/bootstrap/water was made by the current code, and compiler/ can only use what the last release understands.
+# target/bootstrap/water was made by the current code, and compiler/ can only use what the last release understands, or what
+# bootstrap.sed turns into that.
 #
 #   --backend   builds what is in Rust with cargo, even if the release has it from the same source
 set -eu
@@ -55,12 +56,12 @@ export WATER_CRANELIFT="$PWD/$out/water-cranelift"
 
 # The library and the runtime become part of the compiler.
 "$release/water" run compiler/embed.water
-# 0.4.0 has `with a: B:` for `with a = B:`, and wants the type of a scope. The next release will not need this.
+# In the words of 0.4.0. The next release will not need this.
 rm -rf "$out/source"
 mkdir "$out/source"
-for f in compiler/*.water; do
-  sed -E 's/^( *with [a-z_]+) = ([A-Za-z_.]+):$/\1: \2:/; s/^( *with [a-z_]+) = Scope\./\1: Scope = Scope./' "$f" >"$out/source/${f#compiler/}"
-done
+for f in compiler/*.water; do sed -E -f bootstrap.sed "$f" >"$out/source/${f#compiler/}"; done
+# The library in it is for the new compiler, so it stays as it is.
+cp compiler/files.water "$out/source/"
 # Quick to make, and only used once
 "$release/water" build "$out/source/main.water" -o "$out/first"
 rm -r "$out/source"

@@ -21,6 +21,7 @@ NOT_YET = [
     (LIBRARY, r"\| `repeat\(n\)` \| a new list.*?\n", ""),
     (LIBRARY, r" `append!\(ys\)`,", ""),
     (GUIDE, r"\* `names\[1\.\.\]` is the list from.*?\n", ""),
+    ("std/bytes.water", r"text\[i\.\.\]", "text[i..text.len()]"),
     ("std/io.water", r"for each one\.", "for each one, and functions for paths."),
     (LIBRARY, r"\n## JSON for structs: `@json`\n.*?(?=\n## |\Z)", ""),
     (LIBRARY, r"\n## Web backends: `std\.web`\n.*?(?=\n## |\Z)", ""),

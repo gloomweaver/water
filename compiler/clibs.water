@@ -123,8 +123,7 @@ fn installed(x: CLib, sys: cap System) -> Installed | IoError:
   if sys.env.platform().starts_with("macos") and there("/opt/homebrew/lib", sys.fs):
     flags = ["-I/opt/homebrew/include", "-L/opt/homebrew/lib", "-l" + x.from]
   var command = [sys.env.get("CC") ?? "cc", "-o", "/dev/null", "-x", "c", "-"]
-  for f in flags:
-    command.push!(f)
+  command.append!(flags)
   let out = sys.proc.capture(command, "int main(void) {{ return 0; }}\n") else(e):
     return bad("cannot run " + e.msg)
   return bad("`{x.name}` is not installed: neither pkg-config nor the linker knows `{x.from}`") if out.code != 0
@@ -178,7 +177,7 @@ fn fits(name: Str, pattern: Str) -> Bool:
   for p in parts[1..parts.len() - 1]:
     let i = rest.find(p) else:
       return false
-    rest = rest[i + p.len()..rest.len()]
+    rest = rest[i + p.len()..]
   true
 
 # The commands for `locked.water`: one for each file, which it finds below `src`. Its results are numbered, because two files can have
@@ -203,10 +202,8 @@ fn commands(x: CLib, files: [Str], cc: Str) -> [Str]:
       words.push!("-I" + path.join("src", d))
     for d in x.defines:
       words.push!("-D" + d)
-    for f in x.flags:
-      words.push!(f)
-    for w in ["-c", path.join(if copy then COPIES else "src", files[i]), "-o", object(i)]:
-      words.push!(w)
+    words.append!(x.flags)
+    words.append!(["-c", path.join(if copy then COPIES else "src", files[i]), "-o", object(i)])
     out.push!(words.join("\t"))
   out
 # The start of the name of a compiled library. The ones of the project's own code change often, so old ones are removed.
@@ -254,12 +251,10 @@ fn with_git(x: CLib, to: Str, proc: cap Proc) -> () | IoError:
   for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_TEMPLATE_DIR", "GIT_ALLOW_PROTOCOL", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF"]:
     clean.push!("-u")
     clean.push!(v)
-  for w in ["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "credential.helper="]:
-    clean.push!(w)
+  clean.append!(["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "credential.helper="])
   for step in [["init", "--quiet", "--bare", "--template=", repo], ["--git-dir=" + repo, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", x.from, x.pin], ["--git-dir=" + repo, "archive", "--format=tar", "--output=" + to, x.pin + "^{{commit}}"]]:
     var command = clean
-    for w in step:
-      command.push!(w)
+    command.append!(step)
     let out = proc.capture(command, "") else:
       return bad("`water fetch` needs `git`")
     return bad("cannot get commit {x.pin} of {x.from}: " + last_line(out.err)) if out.code != 0

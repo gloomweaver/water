@@ -533,7 +533,7 @@ fn total(text: Str) -> F64 | csv.CsvErr | ParseError:
   let rows = csv.parse(text)?
   let price = rows[0].position(name => name == "price") ?? 0
   var sum = 0.0
-  for row in rows[1..rows.len()]:
+  for row in rows[1..]:
     sum += row[price].parse_float()?
   sum
 ```

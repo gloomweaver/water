@@ -340,7 +340,8 @@ must(WATER, "run", "compiler/embed.water", cwd=EDITOR)
 COMPILER = EDITOR / "compiler"
 shutil.copy(HERE / "editor/live.water", COMPILER)
 for path in COMPILER.glob("*.water"):  # as in bootstrap.sh
-    path.write_text(re.sub(r"(?m)^( *with [a-z_]+) = ([A-Za-z_.]+):$", r"\1: \2:", re.sub(r"(?m)^( *with [a-z_]+) = Scope\.", r"\1: Scope = Scope.", path.read_text())))
+    if path.name != "files.water":
+        path.write_text(must("sed", "-E", "-f", ROOT / "bootstrap.sed", path))
 (COMPILER / "files.water").write_text(re.sub(r'(?m)^const (RUNTIME|EVAL|TLS|PROBE|UNPACK|LOCKED|LLDB) = ".*"$', r'const \1 = ""', (COMPILER / "files.water").read_text()))
 with ThreadPoolExecutor() as pool:
     jobs = {n: pool.submit(wasm, PROGRAMS / f"{n}.water", HERE / "wasm/wasm.c", "-Oz") for n in LIVE}

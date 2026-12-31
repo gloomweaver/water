@@ -19,8 +19,8 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 * Versions are `0.MINOR.PATCH`. A new minor version may break programs, and [CHANGELOG.md](../CHANGELOG.md) says how. A new patch version only fixes things.
 * The version is in `compiler/main.water`. A tag with the same version, such as `v0.1.0`, starts `.github/workflows/release.yml`. It builds and tests on
   every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. `editors/vscode/package.json` has the same version.
-* After a release, its version and the checksums of its archives go to the top of `bootstrap.sh`. **Until then, `compiler/` cannot use anything new in the language.** A new feature
-  is released first, and the compiler uses it afterwards.
+* After a release, its version and the checksums of its archives go to the top of `bootstrap.sh`. **Until then, `compiler/` can only use what is new in the language if
+  `bootstrap.sed` can write it in the old way.** Its rules go after a release.
 
 | Command | Does |
 | --- | --- |

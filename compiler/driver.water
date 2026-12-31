@@ -362,8 +362,7 @@ fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sy
   if l.host.loose:
     let r = repair.read(s, file)
     top = r.top
-    for e in r.errors:
-      l.host.errors.push!(e)
+    l.host.errors.append!(r.errors)
   else:
     top = reader.read(s, file)?
   # Imports come first, because macros from other modules decide how the rest parses.
@@ -437,8 +436,7 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   let home = "#{header}#" + str(k)
   var flags = l.flags
   if l.c_ready and not exists(path.join(dir, header)):
-    for d in clibs.own_defines(header, l.project.c_libs, l.project.dir, cache() ?? ""):
-      flags.push!(d)
+    flags.append!(clibs.own_defines(header, l.project.c_libs, l.project.dir, cache() ?? ""))
   let decls = cimport.load(&l.p, header, dir, flags, home, pos, sys.env, sys.proc) else(e):
     return fail("E123", pos, e.msg)
   add_module(&l, prog.Module(name: home, decls: decls), [], -1, Macros())
@@ -455,8 +453,7 @@ fn find_c_libs(l: inout Loader, sys: cap System) -> () | Error:
     let copies = path.join(dir, "c/copies-" + fnv(sys.fs.real_path(home).value_or(home) + "\n" + str(x.copies)))
     let more = clibs.options(x, l.project.dir, dir, copies, unique()) else(e):
       return fail("E136", x.pos, e.msg)
-    for f in more:
-      l.flags.push!(f)
+    l.flags.append!(more)
   l.c_ready = true
 
 fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap System) -> Int | Error:
@@ -467,7 +464,7 @@ fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap Syst
       return 0
     _ -> ()
   let head = given[0..given.find(".") ?? given.len()]
-  let rest = if head == given then "" else given[head.len() + 1..given.len()]
+  let rest = if head == given then "" else given[head.len() + 1..]
   if given == "project" and l.p.project >= 0:
     return fail("E123", pos, "a library cannot use the project that it is in") if from != ""
     return l.p.project
@@ -536,8 +533,7 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
     x: ast.MacroDecl:
       let tree = ast.Ty(kind: ast.Path(pos: x.name.pos, name: "Ast", args: [], mark: 0))
       var params = x.params.map(n => ast.Param(name: n, ty: tree))
-      for c in x.caps:
-        params.push!(c)
+      params.append!(x.caps)
       var body = x.body
       if x.many:
         # The rest comes as one block.
@@ -546,8 +542,7 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: ast.Item) -> () | Error:
         let call = ast.Call(of: [ast.Expr(pos: n.pos, kind: of)], args: [])
         let list = ast.Let(changes: false, name: n, ty: None, value: ast.Expr(pos: n.pos, kind: call))
         body = [ast.Stmt(pos: n.pos, kind: list)]
-        for s in x.body:
-          body.push!(s)
+        body.append!(x.body)
       let key = "macro!" + x.name.s
       return fail("E122", x.name.pos, "macro `{x.name.s}` is declared twice") if m.decls.has(key)
       p.funs.push!(ast.Fun(name: x.name, params: params, ret: tree, body: body))
@@ -823,7 +818,7 @@ fn known_rules(path_: Str, text: Str, open: Map<Str, Str>, fs: cap Fs) -> fmt.Ru
   for g in groups(text):
     continue if g.kids[0].text != "import" or g.kids.len() < 2
     var name = ""
-    for k in g.kids[1..g.kids.len()]:
+    for k in g.kids[1..]:
       break if k.text == "as"
       name += k.text
     let s = module_text(path_, name, open)
@@ -847,7 +842,7 @@ fn module_text(from: Str, name: Str, open: Map<Str, Str>, fs: cap Fs) -> Str?:
     let its = read_open(open, "{lib}/{PROJECT}")
     if its is Str:
       let main = main_in(its)
-      let file = if head == name then main else path.join(folder(main), name[head.len() + 1..name.len()].replace(".", "/") + ".water")
+      let file = if head == name then main else path.join(folder(main), name[head.len() + 1..].replace(".", "/") + ".water")
       return read_open(open, path.join(lib, file)) ?? "" if main != ""
     return None if dir == "" or dir == "/"
     dir = folder(dir[0..dir.len() - 1])
@@ -900,7 +895,7 @@ fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -
         return IoError(msg: "did not finish within " + str(n) + " second{s}; `--macro-timeout=SECONDS` changes the limit")
   let n = 4 + number_at(r.got, 0)
   let out = r.got[4..n]
-  r.got = r.got[n..r.got.len()]
+  r.got = r.got[n..]
   out
 fn number_at(s: Str, at: Int) -> Int:
   var n = 0
@@ -909,8 +904,8 @@ fn number_at(s: Str, at: Int) -> Int:
   n
 # The payload of an answer (0) or a request (2), or where and why the program stopped (1)
 fn answer(s: Str) -> Str | Error:
-  return s[4..s.len()] if number_at(s, 0) != 1
-  fail("E094", Pos(file: number_at(s, 4), line: number_at(s, 8), col: number_at(s, 12)), s[16..s.len()])
+  return s[4..] if number_at(s, 0) != 1
+  fail("E094", Pos(file: number_at(s, 4), line: number_at(s, 8), col: number_at(s, 12)), s[16..])
 fn decode(s: Str, at: inout Int) -> Node:
   let kind = number_at(s, at)
   let pos = Pos(file: number_at(s, at + 4), line: number_at(s, at + 8), col: number_at(s, at + 12))
@@ -1132,8 +1127,7 @@ fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sy
 # How this program is built and from what, so that a debugger can ask the same compiler about it
 fn built_with(l: Loader, sys: cap System) -> Str:
   var all = [sys.env.program() ?? "", sys.env.get("PWD") ?? "", stamp(l)]
-  for a in sys.env.args():
-    all.push!(a)
+  all.append!(sys.env.args())
   "data $water_built = align 8 {{ b {emit.quoted(all.join("\n"))}, b 0 }}\n"
 fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
   var results = Map()
@@ -1233,7 +1227,7 @@ fn fetch_into(work: Str, x: manifest.CLib, home: Str, unlocked: Bool, sys: cap S
   if moved is IoError:
     # Another `water fetch` can have been quicker.
     return moved if not exists(home)
-  let host = x.from[8..x.from.len()].split("/")[0]
+  let host = x.from[8..].split("/")[0]
   let what = if git then "downloaded commit {x.pin[0..12]} from {host}" else "downloaded {megabytes(size.size)} from {host}, the checksum is right"
   what + "\nunpacked {counts[1]} file" + (if counts[1] == "1" then "" else "s") + (if counts[2] == "0" then "" else ", left out {counts[2]} link" + (if counts[2] == "1" then "" else "s"))
 fn megabytes(n: Int) -> Str:
@@ -1254,8 +1248,7 @@ fn link_flags(l: Loader, sys: cap System) -> [Str] | IoError:
   joined(out, l.flags)
 fn joined(a: [Str], b: [Str]) -> [Str]:
   var out = a
-  for x in b:
-    out.push!(x)
+  out.append!(b)
   out
 # Compiles a library, and gives its name for the linker.
 fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
@@ -1280,11 +1273,11 @@ fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str
     if done is IoError:
       clibs.remove_all(work)
       # The path in the place of the link that the C compiler saw, and the name that `copies` gives
-      let lines = done.msg.lines().map(s => if s.starts_with("src/") then path.join(home, s[4..s.len()]) else s.replace(clibs.COPIES + "/", "copies: "))
+      let lines = done.msg.lines().map(s => if s.starts_with("src/") then path.join(home, s[4..]) else s.replace(clibs.COPIES + "/", "copies: "))
       return IoError(msg: "the C library `{x.name}` does not compile:\n" + lines.join("\n"))
     rename(path.join(work, "out/all.a"), out)?
     clibs.remove_all(work)
-  name[3..name.len()]
+  name[3..]
 fn compile_c(work: Str, real: Str, commands: [Str], unlocked: Bool, sys: cap System) -> () | IoError:
   let exe = helper_program("locked", files.LOCKED, unlocked)?
   tool(["ln", "-s", real, path.join(work, "src")])?
@@ -1482,10 +1475,8 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     let text = path.join(dir, "out.ll")
     write(text, llvm.translate(code, info == PROFILE)?)?
     var command = ["clang", "-O2"]
-    for x in APART:
-      command.push!(x)
-    for x in ["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text]:
-      command.push!(x)
+    command.append!(APART)
+    command.append!(["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt, "-c", "-o", made, text])
     tool(command)?
   else:
     write(source, code)?
@@ -1506,16 +1497,14 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
         return IoError(msg: "this program uses `eval`, which needs {part}, a file that comes with Water")
       parts.push!(part)
   var command = [cc, "-o", exe, made]
-  for x in parts:
-    command.push!(x)
+  command.append!(parts)
   if not whole:
     command.push!(rt)
   # A debugger can call any function of the runtime, so there it stays whole.
   if info != DEBUG:
     command.push!(if sys.env.platform().starts_with("macos") then "-Wl,-dead_strip" else "-Wl,--gc-sections")
   # `flags` may come from outside, so only the harmless ones count.
-  for x in flags.filter(is_c_flag):
-    command.push!(x)
+  command.append!(flags.filter(is_c_flag))
   if lazy:
     command.push!(if sys.env.platform().starts_with("macos") then "-Wl,-undefined,dynamic_lookup" else "-Wl,--unresolved-symbols=ignore-all")
   if tls:
@@ -1569,12 +1558,9 @@ fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System)
     let made = path.join(dir, name + ".o")
     write(source, c)?
     var command = [cc]
-    for x in APART:
-      command.push!(x)
-    for x in options:
-      command.push!(x)
-    for x in ["-c", "-o", made, source]:
-      command.push!(x)
+    command.append!(APART)
+    command.append!(options)
+    command.append!(["-c", "-o", made, source])
     tool(command)?
     rename(made, out)?
   out

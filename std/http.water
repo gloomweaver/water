@@ -67,7 +67,7 @@ struct Request:
   # A value after `?`, decoded. `/find?q=x+y` has `x y` for `q`.
   fn query(self, name: Str) -> Str?:
     let i = self.url.find("?")?
-    find_value(self.url[i + 1..self.url.len()], name)
+    find_value(self.url[i + 1..], name)
   # A value of a form that a page has sent with `method="post"`, decoded. Not for forms with files (`multipart/form-data`).
   fn form(self, name: Str) -> Str?:
     find_value(self.body, name)
@@ -77,7 +77,7 @@ struct Request:
       continue if not same_name(h.name, "cookie")
       for part in h.value.split(";"):
         let c = part.trim()
-        return decode(c[name.len() + 1..c.len()]) if c.starts_with(name + "=")
+        return decode(c[name.len() + 1..]) if c.starts_with(name + "=")
     None
 
 # `name` in a text like `name=Ada&text=Hi+there`
@@ -86,7 +86,7 @@ fn find_value(text: Str, name: Str) -> Str?:
     let at = part.find("=") ?? part.len()
     if decode(part[0..at]) == name:
       return "" if at == part.len()
-      return decode(part[at + 1..part.len()])
+      return decode(part[at + 1..])
   None
 
 struct Response:
@@ -135,8 +135,7 @@ fn send(req: Request, limits: Limits, net: cap Net) -> Response | HttpErr | NetE
   # Some servers, such as api.github.com, refuse requests that do not name a program.
   if req.header("User-Agent") is None:
     headers.push!(Header(name: "User-Agent", value: "water"))
-  for h in req.headers:
-    headers.push!(h)
+  headers.append!(req.headers)
   let length = req.body.len() > 0 or req.method == "POST" or req.method == "PUT" or req.method == "PATCH"
   var head = "{req.method} {to.target} HTTP/1.1\r\n"
   put_headers(&head, headers, if length then req.body.len() else None, false)?
@@ -396,9 +395,9 @@ fn request_line(l: Str) -> First | HttpErr:
   var b = a + 1
   while b < l.len() and l[b] != 32:
     b += 1
-  if a == 0 or b >= l.len() or l[a] != 32 or b == a + 1 or l[b + 1..l.len()].contains(" "):
+  if a == 0 or b >= l.len() or l[a] != 32 or b == a + 1 or l[b + 1..].contains(" "):
     return HttpErr(msg: "bad request line")
-  let minor = version(l[b + 1..l.len()]) else:
+  let minor = version(l[b + 1..]) else:
     return HttpErr(msg: "only HTTP/1.0 and HTTP/1.1 are supported", status: 505)
   First(method: a, url: b, minor: minor)
 
@@ -427,7 +426,7 @@ fn more(from: inout Input, net: cap Net) -> Bool | NetError:
     from.buf = s
   else:
     if from.at > 0:
-      from.buf = from.buf[from.at..from.buf.len()]
+      from.buf = from.buf[from.at..]
     from.buf += s
   from.at = 0
   some
@@ -437,7 +436,7 @@ fn before(from: inout Input, end: Str, max: Int, net: cap Net) -> Int? | HttpErr
   var seen = 0
   while true:
     let skip = if seen > end.len() then seen - end.len() else 0
-    let i = from.buf[from.at + skip..from.buf.len()].find(end)
+    let i = from.buf[from.at + skip..].find(end)
     if i is Int:
       return HttpErr(msg: "the header is too long", status: 431) if skip + i > max
       return skip + i
@@ -511,7 +510,7 @@ fn body_length(headers: [Header], max: Int) -> Int? | HttpErr:
 fn read_rest(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | NetError:
   while more(&from, net)?:
     return HttpErr(msg: "the body is too long", status: 413) if from.buf.len() - from.at > max
-  from.buf[from.at..from.buf.len()]
+  from.buf[from.at..]
 
 # Reads until there are `n` bytes.
 fn wait_for(from: inout Input, n: Int, net: cap Net) -> () | HttpErr | NetError:
@@ -649,12 +648,12 @@ fn parse_url(url: Str) -> Url | HttpErr:
   for i in 0..url.len():
     if url[i] <= 32 or url[i] >= 127:
       return HttpErr(msg: "an address has only printable ASCII characters; encode others with `http.encode`")
-  let whole = url[(if secure then 8 else 7)..url.len()].split("#")[0]
+  let whole = url[(if secure then 8 else 7)..].split("#")[0]
   var end = 0
   while end < whole.len() and whole[end] != 47 and whole[end] != 63:
     end += 1
   let authority = whole[0..end]
-  var target = whole[end..whole.len()]
+  var target = whole[end..]
   if not target.starts_with("/"):
     target = "/" + target
   if authority.contains("@") or authority.contains("\\"):
@@ -663,10 +662,10 @@ fn parse_url(url: Str) -> Url | HttpErr:
   var port = if secure then 443 else 80
   # The `:` of a port comes after the `]` of an IPv6 address.
   let from = (authority.find("]") ?? -1) + 1
-  let colon = authority[from..authority.len()].find(":")
+  let colon = authority[from..].find(":")
   if colon is Int:
     host = authority[0..from + colon]
-    port = number(authority[from + colon + 1..authority.len()], 10) ?? -1
+    port = number(authority[from + colon + 1..], 10) ?? -1
   if host.starts_with("[") and host.ends_with("]"):
     host = host[1..host.len() - 1]
   if host.is_empty() or host.contains("[") or host.contains("]") or port < 1 or port > 65535:
