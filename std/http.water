@@ -47,10 +47,10 @@ struct Cookie:
 # a server answers at the same time. `finish` is how long, in nanoseconds, a server goes on with answers after the system asked the program to stop.
 # `memory` is how many bytes the handler of a server may have in memory for one request. Over it, the answer is 500.
 struct Limits:
-  body: Int = 16777216
-  timeout: Int = 30000000000
+  body: Int = 16.mb
+  timeout: Int = 30.s
   tasks: Int = 256
-  finish: Int = 8000000000
+  finish: Int = 8.s
   memory: Int? = None
 
 # In a client, `url` is a whole address. In a server it is what the client asked for, such as `/find?q=x`.
@@ -162,7 +162,7 @@ fn exchange(conn: Conn, head: Str, req: Request, limits: Limits, net: cap Net) -
 # Sends `out` and then `body`.
 fn send_all(conn: Conn, out: inout Str, body: Str, net: cap Net) -> () | NetError:
   # Small messages go out in one piece.
-  if body.len() < 65536:
+  if body.len() < 64.kb:
     out += body
     return net.write(conn, out)
   net.write(conn, out)?
@@ -320,9 +320,9 @@ fn refuse(conn: Conn, e: HttpErr, net: cap Net) -> () | NetError:
   write_response(conn, Response(status: e.status, headers: headers, body: e.msg + "\n"), false, false, net)?
   # The client may still be sending. Closing now could destroy the answer before it is read.
   net.finish(conn)
-  var left = 4194304
+  var left = 4.mb
   while left > 0:
-    let s = net.read(conn, 65536)?
+    let s = net.read(conn, 64.kb)?
     break if s.is_empty()
     left -= s.len()
 
@@ -418,11 +418,11 @@ struct Head:
   size: Int  # of the text, with the empty line at the end
   line: Int  # how much of it is the first line
 
-const MAX_HEAD: Int = 65536
+const MAX_HEAD: Int = 64.kb
 
 # Reads some more bytes. False at the end.
 fn more(from: inout Input, net: cap Net) -> Bool | NetError:
-  let s = net.read(from.conn, 65536)?
+  let s = net.read(from.conn, 64.kb)?
   let some = not s.is_empty()
   if from.at == from.buf.len():
     from.buf = s
@@ -544,7 +544,7 @@ fn read_chunks(from: inout Input, max: Int, net: cap Net) -> Str | HttpErr | Net
   out
 
 fn line(from: inout Input, net: cap Net) -> Str | HttpErr | NetError:
-  match before(&from, "\r\n", 4096, net):
+  match before(&from, "\r\n", 4.kb, net):
     n: Int:
       let l = from.buf[from.at..from.at + n]
       from.at += n + 2
