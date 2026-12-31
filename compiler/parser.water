@@ -119,7 +119,7 @@ fn is_simple(n: Node, params: [Str]) -> Bool:
 
 fn is_reserved(s: Str) -> Bool:
   match s:
-    "and" | "arena" | "as" | "break" | "cap" | "catch" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
+    "and" | "as" | "break" | "cap" | "catch" | "comptime" | "const" | "continue" | "else" | "false" | "fn" | "for" | "if" -> true
     "import" | "in" | "inout" | "is" | "let" | "macro" | "match" | "not" | "or" | "quote" | "return" | "sink" | "struct" -> true
     "then" | "true" | "type" | "var" | "while" | "with" -> true
     _ -> false
@@ -539,7 +539,11 @@ struct Parser:
   # Expands `name header: block`. The caller parses the result and then lowers `depth`.
   fn expand_block_call(self: inout Self, g: Node, out: cap Expansion) -> Node | Error:
     let name = g.kids[0]
-    return reader.fail("E091", name.pos, "no macro named `" + name.text + "`") if not self.macros.has(name.text)
+    if not self.macros.has(name.text):
+      if name.text == "arena" and g.kids.len() == 3 and g.kids[1].kind == reader.ID:
+        let n = g.kids[1].text
+        return reader.fail("G016", name.pos, "`arena {n}:` is gone; write `with {n} = Arena.new()`, which lasts until the end of the block around it")
+      return reader.fail("E091", name.pos, "no macro named `" + name.text + "`")
     let want = self.macros[name.text].params.len()
     return reader.fail("E092", name.pos, "macro `" + name.text + "` takes no block") if want == 0
     let end = g.kids.len() - 1
@@ -1056,10 +1060,6 @@ struct Parser:
         return wrong(gs, at, "G005", "expected `in`") if not eat(gs, &at, "in")
         let items = self.header!(gs, &at)?
         ast.For(name: n, items: items, body: self.body!(gs, &at)?)
-      "arena":
-        return reader.fail("G012", t.pos, "an arena needs a name") if not is_kind(gs, at, reader.ID)
-        let n = name(gs, &at)?
-        ast.Arena(name: n, body: self.body!(gs, &at)?)
       "with":
         let n = name(gs, &at)?
         if eat(gs, &at, "="):

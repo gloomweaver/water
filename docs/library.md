@@ -47,6 +47,30 @@ fn first_long(names: [Str], n: Int) -> Str?:
 `replace(&place, new)`, which gives the old value, work with any type. Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`.
 `Array<T, N>`, `Simd<T, N>` and the functions for bits are in [details.md](details.md#rules-the-syntax-specification-does-not-cover).
 
+`x.copy()` is the same value with memory of its own, for every type but capabilities. You rarely need it, because Water copies by itself where a value has to
+stay, except to take something [out of an arena](#arenas). Copies of channels, locks and an `Arc` lead to the same value as before.
+
+## Arenas
+
+`with scratch = Arena.new()` makes an arena for the rest of the block. A call with `in: scratch` takes its memory from there, also in all functions that it calls,
+and the end of the block frees all of it at once:
+
+```water
+fn longest_words(text: Str) -> [Str]:
+  with scratch = Arena.new()
+  let words = text.split(" ", in: scratch)
+  let longest = words.fold(0, (best, word) => max(best, word.len()))
+  let found = words.filter(word => word.len() == longest, in: scratch)
+  found.copy()
+```
+
+* **`in:`** works with every call. Calls without it take their memory from the usual place, also after the `with`.
+* **Nothing gets out.** `found` in place of `found.copy()` is the error `E103`, and so is storing it in a variable from before the arena. Numbers may leave.
+* **What it is for:** many small values that all end together, such as the parts of a text. For a few values it makes no difference. A program that keeps making and
+  dropping values should not use one, because an arena never uses memory again before it ends.
+* **In a test**, `scratch.blocks()` says how many blocks of memory it has given out, and `scratch.bytes()` how many bytes those are together. A text that grows with
+  `+=`, locks and channels have memory of their own and do not count.
+
 ## Files: `cap Fs`
 
 Everything here can fail with an `FsError`, except `close`.
@@ -54,7 +78,7 @@ Everything here can fail with an `FsError`, except `close`.
 | Function | Does |
 | --- | --- |
 | `read(path)`, `write(path, data)` | a whole file |
-| `map(path, in: arena)` | a whole file as a part of the memory, without a copy of it |
+| `map(path, in: scratch)` | a whole file as a part of the memory, without a copy of it, until the [arena](#arenas) ends |
 | `open(path)`, `create(path)`, `append(path)` | give a `File` for the functions below |
 | `read_part(file, max)` | the next bytes. An empty text means the end |
 | `read_next(file, &text, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
@@ -76,9 +100,9 @@ makes it shorter, looking at what is gone stops the program, except on macOS, wh
 
 ```water
 fn count(path: Str, fs: cap Fs) -> Int | FsError:
-  arena scratch:
-    let text = fs.map(path, in: scratch)?
-    text.split("\n", in: scratch).len()
+  with scratch = Arena.new()
+  let text = fs.map(path, in: scratch)?
+  text.split("\n", in: scratch).len()
 ```
 
 ## The rest of the system

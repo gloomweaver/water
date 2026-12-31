@@ -113,19 +113,19 @@ fn in_order(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inou
       folder(p, o, sh, &me, &w, &buf, job, io, fs, clock, proc)
     return if sh.stop.load() == 1
 fn folder(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, job: walk.Job, io: cap Stdio, fs: cap Fs, clock: cap Clock, proc: cap Proc, c: cap pcre.Pcre):
-  arena here:
-    let all = walk.open(o, job, fs, io, in: here)
-    if not all.entries.is_empty():
-      me.chain.go!(o, job, all.marks, true, fs, io)
-    let v = walk.choose(o, me.chain, job, all, fs, io, in: here)
-    if v.failed:
-      sh.failed.store(1)
-    for i in v.items:
-      if i.is_dir:
-        folder(p, o, sh, &me, &w, &buf, walk.deeper(o, job, v.marks, i), io, fs, clock, proc)
-      else:
-        one(p, sh, &me, &w, &buf, i.shown, false, io, fs, clock, proc)
-      return if sh.stop.load() == 1
+  with here = Arena.new()
+  let all = walk.open(o, job, fs, io, in: here)
+  if not all.entries.is_empty():
+    me.chain.go!(o, job, all.marks, true, fs, io)
+  let v = walk.choose(o, me.chain, job, all, fs, io, in: here)
+  if v.failed:
+    sh.failed.store(1)
+  for i in v.items:
+    if i.is_dir:
+      folder(p, o, sh, &me, &w, &buf, walk.deeper(o, job, v.marks, i), io, fs, clock, proc)
+    else:
+      one(p, sh, &me, &w, &buf, i.shown, false, io, fs, clock, proc)
+    return if sh.stop.load() == 1
 
 struct Dated:
   path: Str
@@ -209,29 +209,29 @@ fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: [Batch], io: cap Stdio,
       for path in next.files:
         one(p, sh, &me, &w, &buf, path, false, io, fs, clock, proc)
       for job in next.folder:
-        arena here:
-          let all = walk.open(o, job, fs, io, in: here)
-          if not all.entries.is_empty():
-            me.chain.go!(o, job, all.marks, true, fs, io)
-          let v = walk.choose(o, me.chain, job, all, fs, io, in: here)
-          if v.failed:
-            sh.failed.store(1)
-          for i in v.items:
-            if i.is_dir:
-              give(sh, &list, Batch(folder: [walk.deeper(o, job, v.marks, i)]))
-          # Those that nobody else has time for are done here.
-          var files: [Str] = []
-          for i in v.items:
-            continue if i.is_dir
-            if sh.idle.load() == 0:
-              one(p, sh, &me, &w, &buf, i.shown, false, io, fs, clock, proc)
-              continue
-            files.push!(i.shown)
-            if files.len() == PIECE:
-              give(sh, &list, Batch(files: files))
-              files = []
-          for path in files:
-            one(p, sh, &me, &w, &buf, path, false, io, fs, clock, proc)
+        with here = Arena.new()
+        let all = walk.open(o, job, fs, io, in: here)
+        if not all.entries.is_empty():
+          me.chain.go!(o, job, all.marks, true, fs, io)
+        let v = walk.choose(o, me.chain, job, all, fs, io, in: here)
+        if v.failed:
+          sh.failed.store(1)
+        for i in v.items:
+          if i.is_dir:
+            give(sh, &list, Batch(folder: [walk.deeper(o, job, v.marks, i)]))
+        # Those that nobody else has time for are done here.
+        var files: [Str] = []
+        for i in v.items:
+          continue if i.is_dir
+          if sh.idle.load() == 0:
+            one(p, sh, &me, &w, &buf, i.shown, false, io, fs, clock, proc)
+            continue
+          files.push!(i.shown)
+          if files.len() == PIECE:
+            give(sh, &list, Batch(files: files))
+            files = []
+        for path in files:
+          one(p, sh, &me, &w, &buf, path, false, io, fs, clock, proc)
     if sh.pending.sub(1) == 1:
       sh.jobs.close()
   finish(p, sh, &me, io)
@@ -324,9 +324,9 @@ fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: 
       e: IoError:
         return e
   if p.map:
-    arena whole:
-      let text = fs.map(path, in: whole)?
-      return mapped(p, sh, &me, &w, text, named, io)
+    with whole = Arena.new()
+    let text = fs.map(path, in: whole)?
+    return mapped(p, sh, &me, &w, text, named, io)
   let f = fs.open(path)?
   input.file = f
   let hit = file(p, sh, &me, &w, &buf, &input, named, io, fs)

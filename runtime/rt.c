@@ -67,7 +67,7 @@ typedef struct { char *p; int64_t n, cap; } List;
 typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
 // A file that is part of the memory until its arena ends
 typedef struct Mapping { struct Mapping *next, *all; char *p; size_t n; char *name; } Mapping;
-typedef struct Arena { Chunk *head; pthread_mutex_t lock; Mapping *maps; struct Arena *outer; } Arena;
+typedef struct Arena { Chunk *head; pthread_mutex_t lock; Mapping *maps; struct Arena *outer; int64_t blocks, bytes; } Arena;
 
 // ---- what each thread has of its own
 
@@ -506,7 +506,7 @@ void *rt_alloc(int64_t n) {
     a->head = c = k;
   }
   char *p = (char *)(((uintptr_t)(c + 1) + 15) & ~(uintptr_t)15) + c->used;
-  c->used += n;
+  c->used += n; a->blocks++; a->bytes += n;
   pthread_mutex_unlock(&a->lock);
   return p;
 }
@@ -528,6 +528,8 @@ void rt_arena_free(Arena *a) {
   }
   free(a);
 }
+int64_t rt_arena_blocks(Arena *a) { return a->blocks; }
+int64_t rt_arena_bytes(Arena *a) { return a->bytes; }
 int rt_arenas(void) { return here()->arenas_ != 0; }  // whether this task has an arena open
 Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 

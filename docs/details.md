@@ -119,7 +119,7 @@ needs the SQLite headers, `libsqlite3-dev` on Ubuntu).
 ## State
 
 **Works:** functions, structs with methods, generics, unions with `match` and `?`, value semantics with `let` / `inout` /
-`sink`, lists, strings, `SoA<T>`, `Array<T, N>`, function values, `arena` with escape checks, capabilities with `with` handlers,
+`sink`, lists, strings, `SoA<T>`, `Array<T, N>`, function values, arenas with escape checks, capabilities with `with` handlers,
 bundles and auto-threading, tasks with
 `cap Scope` and `Chan<T>`, modules, tests with generated inputs, hygienic macros, constants that functions compute, `fields_of<T>()`, and `#import` of C headers.
 
@@ -146,7 +146,7 @@ bundles and auto-threading, tasks with
   missing stops the program. A handler for any other capability needs all of its functions.
 - `std.io`: `Reader` and `Writer` read lines and collect small writes, over anything with a handler for `io.Source` or
   `io.Sink`. A `Writer` loses what was not flushed. There are functions for paths, too.
-- `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `arena`
+- `std.mem`: `Pool<T>` keeps values and gives out keys, for data that refers to each other. There is no `Scratch` type: `Arena.new()`
   does its job, and a thread keeps one block of the last arena for the next one.
 - `AtomicInt` is a number that tasks share. There are no other atomic types. For all other values there are `Mutex` and `RwLock`.
 - `water fmt` also rewrites `&x.f()`, the old form of `x.f!()`. It rewrites files in place, and `water fmt --check` only names those that need it. It sets indentation, spaces and
@@ -165,7 +165,8 @@ bundles and auto-threading, tasks with
 
 - `?` returns the members of a union that are errors, and `None`, wherever they stand, and goes on with the others.
 - `?` copies an error out of any arena it leaves. Everything else in an arena must stay there.
-- `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena.
+- `f(x, in: scratch)` works for every call. Whatever the call allocates goes into that arena, except for a text that grows with `+=`, which
+  has memory of its own.
 - A function value cannot use a capability from the scope around it, because its type would hide that. Only a function
   literal written directly in `scope.spawn(...)` can, under the rules of section 2.9.
 - Memory outside an arena is freed when the variable or temporary that owns it goes away, or when its value is replaced.

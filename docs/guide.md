@@ -492,4 +492,4 @@ This makes one file, `minutes`, which runs without Water. `water fmt main.water`
 * [tests.md](tests.md): tests with random values, and stand-ins for the network and the clock
 * [library.md](library.md): JSON, HTTP, command lines and the rest
 * [examples/](../examples): a config reader, a web server, checked HTML, and SQLite
-* [syntax.md](syntax.md): arenas, tasks, macros, and everything above in full
+* [syntax.md](syntax.md): tasks, macros, and everything above in full

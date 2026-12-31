@@ -11,7 +11,7 @@ typedef struct { char *p; int64_t n, cap; } List;
 // ---- memory: a bump arena, or malloc when no arena is selected
 
 typedef struct Chunk { struct Chunk *next; size_t used, size; } Chunk;
-typedef struct { Chunk *head; pthread_mutex_t lock; } Arena;
+typedef struct { Chunk *head; pthread_mutex_t lock; int64_t blocks, bytes; } Arena;
 static __thread Arena *current;
 
 // One block of an arena that ended, so that an arena in a loop or a busy function does not ask the system each time.
@@ -41,7 +41,7 @@ void *rt_alloc(int64_t n) {
     current->head = c = k;
   }
   char *p = (char *)(((uintptr_t)(c + 1) + 15) & ~(uintptr_t)15) + c->used;
-  c->used += n;
+  c->used += n; current->blocks++; current->bytes += n;
   pthread_mutex_unlock(&current->lock);
   return p;
 }
@@ -61,6 +61,8 @@ void rt_arena_free(Arena *a) {
   }
   free(a);
 }
+int64_t rt_arena_blocks(Arena *a) { return a->blocks; }
+int64_t rt_arena_bytes(Arena *a) { return a->bytes; }
 int rt_arenas(void) { return arenas != 0; }
 Arena *rt_arena_set(Arena *a) { Arena *old = current; current = a; return old; }
 
@@ -150,7 +152,7 @@ void rt_str_set(Str *s, Str *b) {
 void rt_str_leave(Str *s) { if (!s->own) rt_str_copy(s, s); }
 void rt_str_append(Str *s, Str *b) {  // `b` may be part of `s`
   if (!b->n) return;
-  if (!s->own || s->p != s->own) { Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; return; }
+  if (!s->own || s->p != s->own) { Arena *a = current; current = 0; Str r; rt_str_concat(&r, s, b); rt_str_drop(s); *s = r; current = a; return; }
   int inside = b->p >= s->p && b->p < s->p + s->n; int64_t at = inside ? b->p - s->p : 0, n = b->n;
   char *p = realloc(s->own, s->n + n); if (!p) die_oom();
   memcpy(p + s->n, inside ? p + at : b->p, n); s->p = s->own = p; s->n += n;

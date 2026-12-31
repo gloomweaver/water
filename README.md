@@ -144,13 +144,13 @@ fn numbers() -> [Int]:
   xs
 ```
 
-**Arenas.** Everything made inside is freed at once at the end. The compiler checks that nothing escapes.
+**Arenas.** Everything made `in: scratch` is freed at once at the end of the block. The compiler checks that nothing escapes.
 
 ```water
 fn longest(text: Str) -> Int:
-  arena scratch:
-    let lines = text.split("\n", in: scratch)
-    lines.fold(0, (best, line) => max(best, line.len()))
+  with scratch = Arena.new()
+  let lines = text.split("\n", in: scratch)
+  lines.fold(0, (best, line) => max(best, line.len()))
 ```
 
 **Tasks.** They belong to a scope, and the scope waits for all of them.

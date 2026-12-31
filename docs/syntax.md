@@ -175,10 +175,10 @@ The core grammar operates on reader trees, not raw text. Notation: `'x'` is an a
 ### 2.1 Reserved Words
 
 ```text
-and      arena    as       break    cap      catch    comptime const    continue
-else     false    fn       for      if       import   in       inout    is
-let      macro    match    not      or       quote    return   sink     struct
-then     true     type     var      while    with
+and      as       break    cap      catch    comptime const    continue else
+false    fn       for      if       import   in       inout    is       let
+macro    match    not      or       quote    return   sink     struct   then
+true     type     var      while    with
 
 ```
 
@@ -246,7 +246,6 @@ stmt      = ('let' | 'var') NAME [':' type] '=' expr ['else' ['(' NAME ')'] BLOC
           | ('return' [expr] | 'break' | 'continue') ['if' expr]
           | 'while' expr BLOCK(stmt)
           | 'for' NAME 'in' expr BLOCK(stmt)
-          | 'arena' NAME BLOCK(stmt)
           | 'with' NAME '=' path ['<' {typearg} '>'] BLOCK(fn)
           | 'with' NAME [':' path ['<' {typearg} '>']] '=' expr
           | macrocall
@@ -602,7 +601,7 @@ Auto-threading only fills in arguments. The callee's signature still shows every
 
 #### Lexical Handlers (`with`)
 
-`with` is a binding statement, like `let`. It binds a capability handler for the rest of the enclosing block, and its own `Block` holds the handler's functions. The handler cannot escape the enclosing block (enforced by the same escape analysis used for lexical arenas):
+`with` is a binding statement, like `let`. It binds a capability handler for the rest of the enclosing block, and its own `Block` holds the handler's functions. The handler cannot escape the enclosing block (enforced by the same escape analysis used for [arenas](library.md#arenas)):
 
 ```water
 test "expires old sessions":

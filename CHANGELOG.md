@@ -13,6 +13,8 @@ fixes things.
 * `std.io` has no `join`, `name`, `parent` and `extension` any more. They are in `std.path`, where `extension` is `ext`. `path.parent("a")` is `.`, and not an empty text.
 * `comptime` is gone. `const TABLE = build(256)` computes the value while the program is compiled, without another word, and an error shows what to write in place of the
   old form. `fields_of<T>()` works in every function, and code for `eval` can have such constants. See [docs/syntax.md](docs/syntax.md#constants).
+* `arena a:` with a block is gone. `with a = Arena.new()` makes an arena that lasts until the end of the block around it, and `in: a` works as before. An error shows what to
+  write, and `arena` is an ordinary name now. See [docs/library.md](docs/library.md#arenas).
 
 **Can change what programs do:**
 
@@ -22,6 +24,8 @@ fixes things.
 
 **New:**
 
+* `x.copy()` is the same value with memory of its own, for example to take it out of an arena. The error for a value that would leave its arena says so, and names the arena.
+* `a.blocks()` and `a.bytes()` say how much an arena has given out, for tests.
 * The last part of a call can give a variable away that the parts before it have read, as in `parts[x.id % 2].put!(x)`. It was the error `E106`. See
   [docs/syntax.md](docs/syntax.md).
 * `xs[x.id % 2].push!(x)` and `m.set!(x.id, x)` move `x` if nothing uses it afterwards. They copied it, because the index or the key mentions it.

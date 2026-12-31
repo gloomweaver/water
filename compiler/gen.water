@@ -487,17 +487,24 @@ fn place_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
 fn join(g: inout Gen, root: Root, reg: Int, pos: Pos) -> () | Error:
   if root.id >= 0:
     if reg >= 2 and reg - 1 > root.depth:
-      return fail("E103", pos, "this value lives in an arena that ends before the variable it is stored in")
+      return in_arena(g, reg, pos, "the variable it is stored in")
     if reg > g.vregs[root.id]:
       g.vregs[root.id] = reg
       g.changed = true
     return ()
-  return fail("E103", pos, "this value lives in an arena, and would escape to the caller") if reg >= 2
+  return in_arena(g, reg, pos, "what the caller has") if reg >= 2
   ()
+# The error for a value in the arena of region `reg` that goes somewhere else
+fn in_arena(g: Gen, reg: Int, pos: Pos, what: Str) -> Error:
+  var name = ""
+  for l in g.fs[g.top].locals:
+    if l.t == ARENA and l.reg == reg:
+      name = l.name
+  fail("E103", pos, "this value lives in the arena `{name}`, which ends before {what}. Make it without `in: {name}`, or take a `.copy()` of it")
 
 # Makes a value safe to hand to the caller, who will have to free it.
 fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
-  return fail("E103", pos, "this value lives in an arena that ends before " + what) if v.reg >= 2
+  return in_arena(g, v.reg, pos, what) if v.reg >= 2
   # Memory in an arena outside a handler is copied even if this value is its only user.
   if v.reg == 1:
     var c = g.copy!(v)
@@ -654,6 +661,7 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
   let n = g.fs[g.top].locals.len()
   let from = g.fs[g.top].cleanups.len()
   let first = g.origins.len()
+  let depth = g.fs[g.top].depth
   g.fs[g.top].blocks.push!(n)
   g.fs[g.top].firsts.push!(from)
   g.hold_texts!()
@@ -670,6 +678,10 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
       if g.fs[g.top].locals[i].gives:
         return fail("E105", b[b.len() - 1].pos, "`" + g.ts.show(v.t) + "` cannot leave a block that binds a handler")
   stays(g, v, first, b[b.len() - 1].pos)?
+  # Values from the arenas of this block end with it.
+  if v.reg > depth + 1 and v.t != NEVER:
+    return in_arena(g, v.reg, b[b.len() - 1].pos, "the block does")
+  g.fs[g.top].depth = depth
   let out = g.close!(from, v)
   debug.close(&g)
   emit.cut(&g.fs[g.top].locals, n)
@@ -907,25 +919,19 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
       for_loop(&g, p, x)?
       debug.close(&g)
       unit()
-    a: ast.Arena:
-      let slot = g.slot!(8)
-      g.store_int!(g.l!("call $rt_arena_new()"), slot)
-      g.hold!(emit.IN_ARENA, ARENA, slot)
-      g.fs[g.top].depth += 1
-      let locals = g.fs[g.top].locals.len()
-      let depth = g.fs[g.top].depth
-      bind(&g, Local(name: a.name.s, mark: a.name.mark, addr: slot, t: ARENA, reg: depth + 1))
-      let v = block(&g, p, a.body, w)?
-      if v.reg > depth and v.t != NEVER:
-        return fail("E103", a.body[a.body.len() - 1].pos, "this value lives in the arena that ends here")
-      let out = g.close!(from, v)
-      g.fs[g.top].depth -= 1
-      emit.cut(&g.fs[g.top].locals, locals)
-      out
     x: ast.With:
       handler(&g, p, x)?
       unit()
     x: ast.WithValue:
+      if is_new_arena(&g, p, x.value)?:
+        return fail("E100", x.name.pos, "an arena is no capability; write `with {x.name.s} = Arena.new()`") if x.of.has_value()
+        let slot = g.slot!(8)
+        g.store_int!(g.l!("call $rt_arena_new()"), slot)
+        g.hold!(emit.IN_ARENA, ARENA, slot)
+        g.fs[g.top].depth += 1
+        g.notes.type_at!(x.name.pos, x.name.mark, ARENA)
+        bind(&g, Local(name: x.name.s, mark: x.name.mark, addr: slot, t: ARENA, reg: g.fs[g.top].depth + 1))
+        return unit()
       let t = match x.of:
         c: ast.Path -> g.ty!(p, ast.Ty(kind: ast.CapOf(path: c)), x.name.pos)?
         None -> -1
@@ -3880,6 +3886,17 @@ fn system_scope(g: inout Gen, p: Prog, e: Expr) -> Str | Error:
         let here = is_local(&g, n)?
         return (if m.name == "default" then "new" else m.name) if not here and is_system_cap(g, p, n)
   ""
+# Whether an expression is `Arena.new()`
+fn is_new_arena(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
+  let c = e.kind
+  if c is ast.Call:
+    let m = c.of[0].kind
+    if m is ast.Member:
+      let n = m.of[0].kind
+      if n is Name and n.s == "Arena" and m.name == "new" and c.args.is_empty():
+        let here = is_local(&g, n)?
+        return not here and not p.find(g.fs[g.top].env.module, n.s, n.mark).has_value()
+  false
 # Whether an expression is `sched.scope(...)`
 fn own_scheduler(g: inout Gen, p: Prog, e: Expr) -> Bool | Error:
   let c = e.kind
@@ -4702,6 +4719,8 @@ fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [as
             return new_lock(&g, p, n.s, types, args, w, mem, pos)
           if n.s == "Scope" and (m.name == "default" or m.name == "threads") and is_system_cap(g, p, n):
             return fail("E117", pos, "`Scope.{m.name}()` ends with a block, so it can only be the value of a `with`: `with scope = Scope.{m.name}()`")
+          if is_new_arena(&g, p, Expr(pos: pos, kind: ast.Call(of: [base], args: args)))?:
+            return fail("E117", pos, "`Arena.new()` ends with a block, so it can only be the value of a `with`: `with scratch = Arena.new()`")
           if own_scheduler(&g, p, Expr(pos: pos, kind: ast.Call(of: [base], args: args)))?:
             return fail("E117", pos, "`sched.scope(...)` ends with a block, so it can only be the value of a `with`: `with scope = sched.scope(s, 1)`")
       v = call_member(&g, p, base, m, types, args, mem, amp, w, pos)?
@@ -5016,6 +5035,10 @@ fn marked(m: Str, change: Bool, amp: Bool, pos: Pos) -> () | Error:
 fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
   let b = e.of[0]
   let m = e.name
+  let n = b.kind
+  if n is Name:
+    let a = local_of(&g, n)?
+    return arena_method(&g, a, m, args, amp, pos) if a.t == ARENA
   let limited = limit_call(&g, p, e, args, pos)?
   return limited if limited.t >= 0
   # With `&`, the place is computed after the arguments, because they may run code that moves it.
@@ -5075,6 +5098,15 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   marked(m, false, amp, pos)?
   unshared(&g, false, b, args)?
   run(&g, p, f, ts, v, b, all, mem, pos)
+
+# What an arena has given out, for tests
+fn arena_method(g: inout Gen, a: Local, m: Str, args: [ast.Arg], amp: Bool, pos: Pos) -> V | Error:
+  return no_function(g, ARENA, m, pos) if m != "blocks" and m != "bytes"
+  marked(m, false, amp, pos)?
+  takes(0, args, m, pos)?
+  let q = g.l!("loadl " + a.addr)
+  let r = g.l!("call $rt_arena_{m}(l {q})")
+  V(t: INT, r: r)
 
 fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, types: [Int], args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
   let ps = p.funs[f.fun].params
@@ -5223,6 +5255,18 @@ fn rounds(m: Str) -> Bool:
 fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], amp: Bool, mem: Local, pos: Pos) -> V | Error:
   let t = l.t
   let i = g.ts.all[t]
+  if m == "copy" and t != AST and not g.ts.holds(t) and not g.ts.scoped(t):
+    marked(m, false, amp, pos)?
+    takes(0, args, m, pos)?
+    let v = g.read!(l)
+    let old = arena_on(&g, mem)
+    var c = g.copy!(v)
+    arena_off(&g, old)
+    if g.ts.agg(t) and not g.ts.heap(t):
+      c.r = g.slot_for!(t)
+      g.store!(t, v.r, c.r)
+    c.reg = mem.reg
+    return g.temp!(c)
   if t == PTR and m == "add" and args.len() == 1:
     marked(m, false, amp, pos)?
     let a = g.load!(t, l.addr)
