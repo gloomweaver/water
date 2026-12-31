@@ -1,0 +1,79 @@
+# The keys of `mem.Pool`, for every pool that `add`, `set` and `remove` can make: `water test`
+import std.mem
+import std.proof
+
+# What is true for a pool between two calls
+fn is_sound(p: mem.Pool<Int>) -> Bool:
+  (all i in p.free: 0 <= i < p.slots.len() and not p.slots[i].used) and all i in 0..p.free.len(), j in i + 1..p.free.len(): p.free[i] != p.free[j]
+# Makes a sound pool from any other. A sound one stays as it is, so the proofs are about all of these, and random values fit, too.
+fn sound(any_pool: mem.Pool<Int>) -> mem.Pool<Int>:
+  var p = mem.Pool<Int>(slots: any_pool.slots)
+  for x in any_pool.free:
+    invariant:
+      is_sound(p)
+      p.slots.len() == any_pool.slots.len()
+    if not p.slots.is_empty():
+      let i = place(x, p.slots.len())
+      if not p.free.contains(i):
+        p.slots[i].used = false
+        p.free.push!(i)
+  p
+# Numbers from 0 up to `n` stay as they are.
+fn place(x: Int, n: Int) -> Int:
+  if 0 <= x < n then x else abs_rest(x, n)
+fn abs_rest(x: Int, n: Int) -> Int:
+  let r = x % n
+  if r < 0 then r + n else r
+# Any key, or one that fits a place of the pool
+fn key(p: mem.Pool<Int>, k: mem.Key, fits: Bool) -> mem.Key:
+  return k if not fits or p.slots.is_empty()
+  let i = place(k.index, p.slots.len())
+  mem.Key(index: i, version: p.slots[i].version)
+# At a million new values each second, it takes 30,000 years to get here.
+const MANY = 1_000_000_000_000_000_000
+fn is_young(p: mem.Pool<Int>) -> Bool:
+  p.slots.len() < MANY and p.free.len() < MANY and all s in p.slots: s.version < MANY
+
+@proof(mem.Pool.add, mem.Pool.get, mem.Pool.has)
+test "a new value is there, and the others stay" (from: mem.Pool<Int>, value: Int, k: mem.Key, fits: Bool):
+  let old = sound(from)
+  assume(is_young(old))
+  let other = key(old, k, fits)
+  var p = old
+  let new = p.add!(value)
+  assert is_sound(p)
+  assert p.get(new) == value and not old.has(new) and p.len() == old.len() + 1
+  assert new == other or p.get(other) == old.get(other)
+
+@proof(mem.Pool.set)
+test "a changed value changes no other" (from: mem.Pool<Int>, value: Int, a: mem.Key, b: mem.Key, fits: Bool):
+  let old = sound(from)
+  let k = key(old, a, fits)
+  let other = key(old, b, fits)
+  var p = old
+  assert p.set!(k, value) == old.has(k)
+  assert is_sound(p)
+  assert p.get(k) == (if old.has(k) then value else None) and p.len() == old.len()
+  assert k == other or p.get(other) == old.get(other)
+
+@proof(mem.Pool.remove)
+test "a removed value is gone, and the others stay" (from: mem.Pool<Int>, a: mem.Key, b: mem.Key, fits: Bool):
+  let old = sound(from)
+  let k = key(old, a, fits)
+  let other = key(old, b, fits)
+  var p = old
+  assert p.remove!(k) == old.get(k)
+  assert is_sound(p)
+  assert not p.has(k) and p.len() == old.len() - Int(old.has(k))
+  assert k == other or p.get(other) == old.get(other)
+
+@proof(mem.Pool.add, mem.Pool.remove)
+test "an old key never finds a new value" (from: mem.Pool<Int>, a: mem.Key, value: Int):
+  let old = sound(from)
+  assume(is_young(old))
+  let k = key(old, a, true)
+  assume(old.has(k))
+  var p = old
+  p.remove!(k)
+  let new = p.add!(value)
+  assert new != k and not p.has(k)
