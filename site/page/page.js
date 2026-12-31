@@ -662,8 +662,8 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
   const CAP = ["Clock", "Fs"];
   on.cap = (i) => {
     D[0].textContent = i ? "1234" : "system clock";
-    D[1].textContent = ["disk", "says yes, saves nothing", "says it is full"][i];
-    S.forEach((s, k) => (s.textContent = i ? `with ${CAP[k].toLowerCase()}: ${CAP[k]}` : `cap ${CAP[k]}`));
+    D[1].textContent = ["disk", "saves nothing", "says it is full"][i];
+    S.forEach((s, k) => (s.textContent = i ? `${i == 2 ? "mock" : "with"} ${CAP[k].toLowerCase()}: ${CAP[k]}` : `cap ${CAP[k]}`));
     $("#capsay").innerHTML = i ? stamp("ok") + esc(REC.captest.split("\n")[i - 1].slice(6)) : stamp("prints") + REC.save;
     if (!i)
       live("cap", [], {}).then((o) => {
@@ -912,7 +912,9 @@ addEventListener("load", async () => {
 {
   let at = now();
   const N = ["kettle", "bath", "pool"],
-    E = [300, 900, 1500],
+    // With two at once, the kettle begins when the bath is full
+    B = () => [cur.task == 1 ? 900 : 0, 0, 0],
+    E = () => [cur.task == 1 ? 1200 : 300, 900, 1500],
     ADD = ["2", "150", "40,000"],
     MAX = 1700,
     box = $("#lanes"),
@@ -921,11 +923,12 @@ addEventListener("load", async () => {
     const [a, b] = G(),
       ms = calm.matches ? MAX : Math.min(MAX, (now() - at) * 1000 * 0.8);
     $$("#lanes [data-ms]").forEach((e) => (e.style.opacity = ms >= +e.dataset.ms ? 1 : 0));
-    return [a, st.w - b, ms / MAX, ...E.map((e) => e / MAX)];
+    return [a, st.w - b, ms / MAX, ...E().flatMap((e, i) => [B()[i] / MAX, e / MAX])];
   }, 2400);
   const lay = () => {
     const [a, b] = G(),
       W = box.clientWidth,
+      T = E(),
       x = (ms) => a + (ms / MAX) * (W - a - b),
       H = 100 / 3.7,
       line = (ms, l, s = "") =>
@@ -933,14 +936,15 @@ addEventListener("load", async () => {
     $("#lanes .steps").innerHTML =
       N.map(
         (n, i) =>
-          `<span style="left:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)">${n}</span><span data-ms="${E[i]}" style="right:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)" class="${cur.task == 1 && !i ? "bad" : ""}">${cur.task == 2 ? "+" + ADD[i] : cur.task == 1 ? (i ? "too late" : "first") : E[i] + " ms"}</span>`,
-      ).join("") + (cur.task == 1 ? line(300, "recv") + line(1500, "return") : line(1500, "return"));
+          `<span style="left:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)">${n}</span><span data-ms="${T[i]}" style="right:0;top:${H * (i + 1.25)}%;transform:translateY(-50%)" class="${cur.task == 2 && !i ? "bad" : ""}">${cur.task == 3 ? "+" + ADD[i] : cur.task == 2 ? (i ? "too late" : "first") : T[i] + " ms"}</span>`,
+      ).join("") + (cur.task == 2 ? line(300, "recv") + line(1500, "return") : line(1500, "return"));
   };
   on.task = (i) => {
     at = now();
     lay();
     $("#tasksay").innerHTML = [
       stamp("prints") + esc(REC.tasks.slice(0, 4).join(", ")),
+      stamp(`returns "${esc(REC.tasks[5])}"`) + "in the order of join. only two run at once, so the kettle waits for the bath.",
       stamp('returns "kettle"') + "recv takes the first result. the scope still waits for the pool.",
       stamp("prints") + esc(REC.litres) + ". one task at a time can change the number.",
     ][i];
