@@ -302,7 +302,17 @@ struct Parser:
         self.i += 1
         let head = self.declared!()?
         self.need!("=", "G005")?
-        return "(type {head} {self.type_of!()?})"
+        # `new` is an ordinary name if no type follows.
+        let own = self.word(0) == "new" and ["id", "parens", "brackets"].any(k => self.has_at(1, k))
+        return "(type {head} {self.type_of!()?})" if not own
+        self.i += 1
+        let of = self.type_of!()?
+        return "(new {head} (field value {of}))" if not self.has("block")
+        var b = self.block!()?
+        let members = b.each!(p => p.member!(false))?
+        for g in b.groups:
+          return reader.Err(code: "G007", pos: g.pos) if g.kids.len() > 1 and g.kids[0].kind == "id" and g.kids[1].text == ":"
+        return "(new {head} (field value {of}) {members})"
       "const":
         self.i += 1
         return "(const {self.decl!()?})"
@@ -878,13 +888,23 @@ struct Parser:
     var out = []
     while true:
       if self.at_value():
-        out.push!(if self.eat!("-") then "-" + self.take!().text else self.take!().text)
+        let sign = if self.eat!("-") then "-" else ""
+        out.push!(sign + self.sized_literal!())
       else if self.at_name():
         out.push!(self.path!()?)
       else:
         return self.fail("G004")
       break if not self.eat!("|")
     if out.len() == 1 then out[0] else "(alt {out.join(" ")})"
+  # A literal, perhaps with a unit: `10.s`
+  fn sized_literal(self: inout Self) -> Str:
+    let text = self.take!().text
+    let name = self.word(1)
+    let size = if self.at(".") and self.has_at(1, "id") then unit(name) else None
+    let n = if size is Int then sized(text, size) else None
+    return text if not (n is Int)
+    self.i += 2
+    if name.ends_with("b") then str(n) else "{n}ns"
   fn pattern(self: inout Self) -> Str | reader.Err:
     return "_" if self.eat!("_")
     return self.values!() if self.at_values()
