@@ -13,6 +13,8 @@ fixes things.
   call was the error `E108`. See [docs/tests.md](docs/tests.md#without-the-system).
 * `_ -> other` as the last line of a `mock` gives all calls that no line fits to another stand-in: `_ -> test.fs`, or `_ -> mail` for the mock from before. See
   [docs/tests.md](docs/tests.md#only-some-calls).
+* **Time limit for tests:** A test that takes longer than 10 seconds is stopped and has failed, also in an endless loop, in a task that hangs or in C code. The report has the place and the
+  made-up values, and the other tests go on. `timeout: 60.s` below `tests:` in `project.water` or `water test --timeout=60` gives them more. See [docs/tests.md](docs/tests.md#time-limit).
 * `FakeStdio.input(text)` and `FakeEnv.set_args(args)` change what the program reads next.
 * Editors know the types in tests of a file that uses generic code. Before, hover and completion found nothing there.
 * `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.

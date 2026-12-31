@@ -772,6 +772,8 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     let from = g.fs[g.top].cleanups.len()
     let want = if last then w else DROP
     debug.at(&g, p, b[i].pos)
+    if g.testing and can_wait(b[i]):
+      note_place(&g, p, b[i].pos)
     if g.probe.step > 0 and g.fs[g.top].sym == g.probe.sym:
       probe(&g, p, b[i].pos)?
     if g.notes.on:
@@ -787,6 +789,26 @@ fn stmts_in(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
     let v = stmt_in(&g, p, b, i, want, from)?
     return v if last
   unit()
+# Whether a statement can take long. The others are over at once, so the place before them says enough.
+fn can_wait(s: Stmt) -> Bool:
+  match s.kind:
+    x: ast.Let -> long_value(x.value) or not x.other.is_empty()
+    x: ast.Assign -> long_value(x.value) or walk.calls(x.target)
+    ast.Jump -> false
+    x: Expr -> long_value(x)
+    _ -> true
+# The blocks in it have places of their own.
+fn long_value(e: Expr) -> Bool:
+  match e.kind:
+    x: ast.If -> walk.calls(x.cond[0]) or x.other.any(long_value)
+    ast.Do -> false
+    x: ast.Match -> walk.calls(x.of[0])
+    _ -> walk.calls(e)
+# Tells `water test` where a test is, for the case that it does not end. In the library, the place that called it says more.
+fn note_place(g: inout Gen, p: Prog, pos: Pos):
+  return if pos.line < 1 or pos.file < 1 or p.files[pos.file].starts_with("std/")
+  let text = g.text!(emit.place_of(p, pos))
+  g.o!("call $rt_test_at(l {text})")
 fn stmt_in(g: inout Gen, p: Prog, b: [Stmt], i: Int, want: Int, from: Int) -> V | Error:
   var v = stmt(&g, p, b, i, want)?
   let dead = g.fs[g.top].dead
@@ -7490,6 +7512,7 @@ fn top_test(g: inout Gen, p: Prog, test: ast.Test, module: Int, sym: Str) -> () 
       g.show_lit!("      " + t.params[i].name.s + " = ")
       g.show_inner!(vs[i].t, g.load!(vs[i].t, vs[i].r))
       g.o!("call $rt_show_print()")
+    g.o!("call $rt_gen_shown()")
     g.jmp!(no)
     g.place!(no)
   if whole.is_empty():
@@ -7986,7 +8009,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
       let live = if p.live then "1" else "0"
       # A debugger stays with one process, so there the tests run one by one in the program itself.
       let run = if g.debug.on then "$rt_debug_tests" else "$rt_run_tests"
-      serve(&g, "", "call {run}(l $tests, l {n}, l {live}, l {none}, l {some})")
+      serve(&g, "", "call {run}(l $tests, l {n}, l {live}, l {none}, l {some}, l {str(p.timeout)})")
       return output(&g, p)
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
   return output(&g, p) if at < 0 and entry == CHECK

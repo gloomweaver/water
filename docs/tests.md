@@ -26,6 +26,7 @@ FAIL  rounds down
 | `water test file.water` | the tests in this file |
 | `water test file.water "rounds down"` | those with this name. More names can follow |
 | `water test --live` | also the [live tests](#live-tests) |
+| `water test --timeout=60` | the same tests, each for at most 60 seconds instead of 10. See [below](#time-limit) |
 | `water test --require-proofs` | the same tests, but one with [`@proof`](library.md#a-test-that-is-also-a-proof) fails if it is not proven |
 
 If a test fails, the command ends with the code 1. A program that is built has no tests in it.
@@ -34,8 +35,46 @@ If a test fails, the command ends with the code 1. A program that is built has n
 * `?` works in a test: an error makes the test fail, and the message shows the error. So `assert load(fs)? == "dark mode"` needs no `match`. This also holds for a task that the test starts itself.
 * Everything else that stops a program makes a test fail too, such as an index out of range. The other tests go on.
 * `assert catch average([]) is Crash` says that something has to crash.
-* Nothing stops a test that never ends.
+* A test that takes longer than 10 seconds is [stopped](#time-limit) and has failed.
 * `dbg(x)` prints a value and its place. `build --release` refuses a program with a `dbg` in it.
+
+### Time limit
+
+A test may take 10 seconds. Then it is stopped, whatever it does: a loop that never ends, a task or a thread that hangs, C code. The other tests go on.
+
+```water
+fn half(n: Int) -> Int:
+  var x = n
+  while x != 1:
+    x = x / 2 + 1
+  x
+
+test "halves until one is left":
+  assert half(9) == 1
+
+test "doubles":
+  assert 2 * 2 == 4
+```
+
+```
+FAIL  halves until one is left
+      try.water:3:3: stopped after 10 s
+ok    doubles
+1 passed, 1 failed
+```
+
+* **The place** is the last loop or call that the test came to, outside of the standard library. If several threads run, it can be in any of them.
+* **For all tests of a project**, `project.water` says how long, such as `10.s` or `500.ms`:
+
+  ```water
+  tests:
+    timeout: 60.s
+  ```
+
+  `water test --timeout=60` replaces this for one run, in whole seconds.
+* **All inputs** of a test with [random values](#random-values) share the time, and the values with which it was stopped stand in the report. If the time ends while Water looks for smaller values
+  that fail, it shows the smallest ones so far.
+* **It is real time**, also with a `FakeClock`. A proof has the limit of its solver instead, and nothing is stopped under a debugger.
 
 ## Random values
 

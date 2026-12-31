@@ -190,7 +190,7 @@ If there is no `clang`, `build --release` uses QBE, and if there is no `qbe` eit
 test suite, which needs all of them, runs every program with each.
 
 `--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one constant may take. The
-default is 10 seconds.
+default is 10 seconds. For the time of a test, see [tests.md](tests.md#time-limit).
 
 Options for C libraries go before the file: `water run -lsqlite3 examples/sqlite.water` (also `-L` and `-I`; that example
 needs the SQLite headers, `libsqlite3-dev` on Ubuntu).

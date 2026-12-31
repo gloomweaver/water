@@ -3710,13 +3710,23 @@ int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_
 
 // ---- tests: property inputs come from a recorded sequence of choices, and shrinking edits that sequence
 
-enum { MAXC = 8192 };
-static uint64_t choice[MAXC], best[MAXC]; static int nchoice, pos_; static int replay; static uint64_t rng = 0x9E3779B97F4A7C15u;
+enum { MAXC = 8192, PRINTED = 4000, MOST_LINES = 20 };
+// What stands here is still needed after a test was stopped, so a worker has it in memory that the main process sees, too. `place` is the last
+// one in the source that the test came to, and `phase` is TRYING until an input fails. `best` has the choices that made it, `best_n` of them.
+typedef struct {
+  const char *place; _Atomic int64_t test, began; int phase, order, nchoice, best_n; int64_t printed_n, printed_all;
+  uint64_t choice[MAXC], best[MAXC]; char printed[2 * PRINTED];
+} Inside;
+enum { TRYING, FOUND };
+static Inside own_inside = {.test = -1}, *in = &own_inside;
+// The code of a test says where it is.
+void rt_test_at(const char *place) { in->place = place; }
+static int pos_, replay; static uint64_t rng = 0x9E3779B97F4A7C15u;
 static int verbose_args;
 // `assume` in a test leaves out inputs. What the test does on its way out then does not count, such as a `mock` that
 // misses a call. `order` says to sort the lists of numbers that are made up, and with 2 also to drop what is there twice.
 enum { FINE, FAILED, SKIPPED };
-static int order, lists;
+static int lists;
 void rt_assume(int64_t on) { here()->assuming_ = on; }
 void rt_assumed(int64_t yes) { here()->assuming_ = 0; if (!yes) skipped = 1; }
 // Outside of the test's own lines, a crash ends what runs. A task that no `catch` is around cannot end the test this way.
@@ -3729,12 +3739,12 @@ static int64_t number_in(List *l, int64_t i, int64_t size, int64_t sign) {
 }
 void rt_gen_order(List *l, int64_t size, int64_t sign) {
   if (l->n > 1) lists = 1;
-  if (!order) return;
+  if (!in->order) return;
   int64_t kept = 0;
   for (int64_t i = 0; i < l->n; i++) {
     int64_t x = number_in(l, i, size, sign), k = kept, y = 0;
     for (; k > 0; k--) { y = number_in(l, k - 1, size, sign); if (sign ? y <= x : (uint64_t)y <= (uint64_t)x) break; }
-    if (order == 2 && k > 0 && y == x) continue;
+    if (in->order == 2 && k > 0 && y == x) continue;
     memmove(l->p + (k + 1) * size, l->p + k * size, (kept - k) * size); memcpy(l->p + k * size, &x, size); kept++;
   }
   l->n = kept;
@@ -3742,8 +3752,8 @@ void rt_gen_order(List *l, int64_t size, int64_t sign) {
 static uint64_t rnd(void) { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; }
 static uint64_t draw(uint64_t fresh) {
   if (pos_ >= MAXC) return 0;
-  if (replay) return pos_ < nchoice ? choice[pos_++] : (pos_++, 0);
-  choice[pos_++] = fresh; nchoice = pos_; return fresh;
+  if (replay) return pos_ < in->nchoice ? in->choice[pos_++] : (pos_++, 0);
+  in->choice[pos_++] = fresh; in->nchoice = pos_; return fresh;
 }
 int64_t rt_gen_below(int64_t n) { return draw(rnd() % n) % n; }
 int64_t rt_gen_more(void) { return draw(rnd() % 8 ? 1 : 0) != 0; }
@@ -3759,6 +3769,9 @@ void rt_gen_str(Str *o) {
   Str s = {b, n, 0}; rt_str_copy(o, &s);
 }
 int64_t rt_gen_verbose(void) { return verbose_args; }
+// After the values. With ONLY_ARGS, that is all, because the test itself would not end.
+enum { ONLY_ARGS = 2 };
+void rt_gen_shown(void) { if (verbose_args == ONLY_ARGS) longjmp(*catcher, 1); }
 
 // What `@proof` in front of a test found out: whether it is proven, whether it has to fail with the values, and whether it fails without a proof;
 // why it is not proven; and the choices that make the values with which it is false.
@@ -3771,58 +3784,58 @@ typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof;
 static int proven_;
 int rt_proven(void) { return proven_; }
 // What the test printed to its own fakes, for the case that it fails: the end of it, if it is long
-enum { PRINTED = 4000 };
-static char printed[2 * PRINTED]; static int64_t printed_n, printed_all; static pthread_mutex_t printed_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t printed_lock = PTHREAD_MUTEX_INITIALIZER;
 void rt_test_printed(Str *s) {
   pthread_mutex_lock(&printed_lock); int64_t n = s->n < PRINTED ? s->n : PRINTED;
-  if (printed_n + n > 2 * PRINTED) { memmove(printed, printed + printed_n - PRINTED, PRINTED); printed_n = PRINTED; }
-  memcpy(printed + printed_n, s->p + s->n - n, n); printed_n += n; printed_all += s->n;
+  if (in->printed_n + n > 2 * PRINTED) { memmove(in->printed, in->printed + in->printed_n - PRINTED, PRINTED); in->printed_n = PRINTED; }
+  memcpy(in->printed + in->printed_n, s->p + s->n - n, n); in->printed_n += n; in->printed_all += s->n;
   pthread_mutex_unlock(&printed_lock);
 }
 static void show_printed(void) {
-  if (!printed_n) return;
-  int64_t at = printed_n > PRINTED ? printed_n - PRINTED : 0;
-  if (printed_all > printed_n - at) while (at < printed_n && printed[at++] != '\n') {}
-  printf("      it printed%s:\n", printed_all > printed_n - at ? ", at the end" : "");
-  while (at < printed_n) {
-    char *end = memchr(printed + at, '\n', printed_n - at); int64_t n = (end ? end : printed + printed_n) - printed - at;
-    printf("        %.*s\n", (int)n, printed + at); at += n + 1;
+  if (!in->printed_n) return;
+  int64_t at = in->printed_n > PRINTED ? in->printed_n - PRINTED : 0;
+  if (in->printed_all > in->printed_n - at) while (at < in->printed_n && in->printed[at++] != '\n') {}
+  int lines = 0; for (int64_t i = in->printed_n - 1; i > at; i--) if (in->printed[i - 1] == '\n' && ++lines == MOST_LINES) at = i;
+  printf("      it printed%s:\n", in->printed_all > in->printed_n - at ? ", at the end" : "");
+  while (at < in->printed_n) {
+    char *end = memchr(in->printed + at, '\n', in->printed_n - at); int64_t n = (end ? end : in->printed + in->printed_n) - in->printed - at;
+    printf("        %.*s\n", (int)n, in->printed + at); at += n + 1;
   }
 }
 static int run_once(Test *t) {
-  jmp_buf j; pos_ = 0; printed_n = printed_all = 0; skipped = lists = here()->assuming_ = 0;
+  jmp_buf j; pos_ = 0; in->printed_n = in->printed_all = 0; skipped = lists = here()->assuming_ = 0;
   if (setjmp(j)) { Here *h = here(); int left_out = h->assuming_ || skipped; memset(h, 0, offsetof(Here, runner_)); return left_out ? SKIPPED : FAILED; }
   catcher = &j; t->fn(); catcher = 0; return skipped ? SKIPPED : FINE;
 }
 static int try_choices(Test *t, uint64_t *c, int n) {
-  if (n) memcpy(choice, c, n * sizeof *c);
-  nchoice = n; replay = 1; return run_once(t) == FAILED;
+  if (n) memcpy(in->choice, c, n * sizeof *c);
+  in->nchoice = n; replay = 1; return run_once(t) == FAILED;
 }
 static void shrink(Test *t) {
-  static uint64_t c[MAXC]; int n = nchoice, budget = 4000, again = 1;
-  memcpy(best, choice, n * sizeof *best);
+  static uint64_t c[MAXC]; int n = in->nchoice, budget = 4000, again = 1;
+  memcpy(in->best, in->choice, n * sizeof *in->best); in->best_n = n; in->phase = FOUND;
   while (again && budget > 0) {
     again = 0;
     for (int w = 8; w > 0; w /= 2)
       for (int i = n - w; i >= 0 && budget > 0; i--, budget--) {
         if (i + w > n) continue;
-        memcpy(c, best, i * sizeof *c); memcpy(c + i, best + i + w, (n - i - w) * sizeof *c);
-        if (try_choices(t, c, n - w)) { n -= w; memcpy(best, c, n * sizeof *c); again = 1; }
+        memcpy(c, in->best, i * sizeof *c); memcpy(c + i, in->best + i + w, (n - i - w) * sizeof *c);
+        if (try_choices(t, c, n - w)) { n -= w; memcpy(in->best, c, n * sizeof *c); in->best_n = n; again = 1; }
       }
     for (int i = 0; i < n && budget > 0; i++)
       for (uint64_t bit = 0; bit < 2; bit++) {  // integers keep their sign in the low bit, so bisect each sign alone
-        uint64_t lo = 0, hi = best[i] >> 1;
+        uint64_t lo = 0, hi = in->best[i] >> 1;
         while (budget-- > 0) {
           uint64_t mid = lo + (hi - lo) / 2, v = mid << 1 | bit;
-          if (v < best[i]) {
-            memcpy(c, best, n * sizeof *c); c[i] = v;
-            if (try_choices(t, c, n)) { best[i] = v; hi = mid; again = 1; } else lo = mid + 1;
+          if (v < in->best[i]) {
+            memcpy(c, in->best, n * sizeof *c); c[i] = v;
+            if (try_choices(t, c, n)) { in->best[i] = v; hi = mid; again = 1; } else lo = mid + 1;
           } else lo = mid + 1;
-          if (lo > hi || (lo == hi && (hi << 1 | bit) >= best[i])) break;
+          if (lo > hi || (lo == hi && (hi << 1 | bit) >= in->best[i])) break;
         }
       }
   }
-  nchoice = n;
+  in->nchoice = n;
 }
 // ---- syntax trees, for macros. Nodes never change, so they are shared freely and never freed.
 
@@ -4484,49 +4497,79 @@ void rt_lock(const char *rules) {
 
 // What a worker writes down about a test, in memory that the main process sees too. The test's output is in the worker's file: `from`
 // to `mid` came before the last run, and `mid` to `to` with it.
-typedef struct { _Atomic int state; int failed, runs, worker, given; off_t from, mid, to, end; char why[1000]; } Result;
-typedef struct { pid_t pid; int done, out; } Worker;
+// `state` goes from UNTESTED to TESTING to TESTED. The main process makes it LATE when the time is over, and only one of the two can end TESTING.
+// Then `was` is the worker that had the test, `tries` how often that happened, and `printed` where its output starts.
+enum { UNTESTED, TESTING, TESTED, LATE };
+// How a test failed: a failure of its own, with the smallest values that were found; the end of its process; what `assume` left out; too late
+enum { FAILURE = 1, GONE, NONE_FIT, TOO_LATE };
+typedef struct { _Atomic int state; int failed, runs, worker, given, was, tries; off_t from, mid, to, end, printed; char why[1000]; } Result;
+typedef struct { pid_t pid; int done, out; Inside *in; } Worker;
+static int64_t time_for_test;
+static int64_t awake_ns(void) {
+  struct timespec s;
+#ifdef __APPLE__
+  clock_gettime(CLOCK_UPTIME_RAW, &s);
+#else
+  clock_gettime(CLOCK_MONOTONIC, &s);
+#endif
+  return s.tv_sec * 1000000000ll + s.tv_nsec;
+}
+// Only to say what a worker had that did not get to the end
+static void too_late(Result *r, const char *place, int property) {
+  char more[60] = ""; if (property && r->runs) snprintf(more, sizeof more, ". %d input%s before passed", r->runs, r->runs == 1 ? "" : "s");
+  snprintf(r->why, sizeof r->why, "%.900s%sstopped after %g s%s", place ? place : "", place ? ": " : "", time_for_test / 1e9, more); r->failed = TOO_LATE;
+}
 // Runs a test with made-up inputs until enough of them fit, or one fails. If one does not fit, the same with sorted lists may.
 enum { ENOUGH = 200, FEW = 20, TRIES = 20000 };
 static int try_inputs(Test *t, Result *r) {
   int property = t->kind == 1, enough = property ? ENOUGH : 1;
   for (int tries = 0; r->runs < enough && tries < (property ? TRIES : 1); tries++) {
-    order = replay = nchoice = 0; int how = run_once(t);
-    while (how == SKIPPED && lists && order < 2) { order++; replay = 1; how = run_once(t); }
+    in->order = replay = in->nchoice = 0; int how = run_once(t);
+    while (how == SKIPPED && lists && in->order < 2) { in->order++; replay = 1; how = run_once(t); }
     r->runs += how != SKIPPED; if (how == FAILED) return 1;
   }
   return 0;
 }
 // `alone` is for a debugger: then nobody puts the parts of the output in order.
 static void test_one(Test *t, Result *r, int alone) {
-  int property = t->kind == 1, failed = 0, choices = 0; Proof *p = t->proof;
+  int property = t->kind == 1, failed = 0, choices = 0; Proof *p = t->proof; in->phase = TRYING;
   rng = 0x9E3779B97F4A7C15u; const char *wrong = 0; char b[200]; proven_ = p && p->state & PROVEN;
   if (p && p->n && property) {
-    choices = p->n; memcpy(best, p->values, p->n * sizeof *best); memcpy(choice, best, p->n * sizeof *best); nchoice = p->n; replay = 1;
+    choices = p->n; memcpy(in->best, p->values, p->n * sizeof *in->best); memcpy(in->choice, in->best, p->n * sizeof *in->best); in->nchoice = p->n; replay = 1;
     int how = run_once(t); failed = how == FAILED; r->given = failed ? BAD : how == FINE ? GOOD : 0;
     if (r->given == GOOD && p->state & SURE) { failed = 1; wrong = "it passed, although the solver says that it fails with these values. That is a mistake in `std.proof`"; }
   }
   if (!failed) {
     failed = try_inputs(t, r);
-    if (failed && property) { shrink(t); choices = nchoice; r->given = 0; }
+    if (failed && property) { shrink(t); choices = in->nchoice; r->given = 0; }
     else if (!failed && r->runs < (property ? FEW : 1) && !(p && p->state & PROVEN)) {
-      failed = 3; wrong = b;
+      failed = NONE_FIT; wrong = b;
       if (property) snprintf(b, sizeof b, "only %d of %d made-up inputs fit what `assume` asks for. Make values that fit from random ones", r->runs, TRIES);
       else snprintf(b, sizeof b, "what `assume` asks for is false, so nothing was tested");
     }
   }
   fflush(stdout); r->mid = lseek(1, 0, SEEK_CUR);
-  if (failed && failed != 3 && property) { verbose_args = 1; memcpy(choice, best, choices * sizeof *best); nchoice = choices; replay = 1; run_once(t); verbose_args = 0; }
+  if (failed && failed != NONE_FIT && property) { verbose_args = 1; memcpy(in->choice, in->best, choices * sizeof *in->best); in->nchoice = choices; replay = 1; run_once(t); verbose_args = 0; }
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR);
   if (failed && !alone) { show_printed(); fflush(stdout); }
   r->end = lseek(1, 0, SEEK_CUR);
   if (failed) snprintf(r->why, sizeof r->why, "%.999s", wrong ? wrong : why_failed);
-  order = 0; r->failed = failed;
+  in->order = 0; r->failed = failed;
+}
+// Shows the values of a test that another worker was stopped with: those that failed, or those with which it did not end.
+static void test_again(Test *t, Result *r, const Inside *old) {
+  int failure = old->phase == FOUND && r->tries == 1, n = failure || old->phase == FOUND ? old->best_n : old->nchoice;
+  memcpy(in->choice, old->phase == FOUND ? old->best : old->choice, n * sizeof *in->choice); memcpy(in->best, in->choice, n * sizeof *in->best);
+  in->nchoice = in->best_n = n; in->order = old->order; in->phase = old->phase; replay = 1; r->mid = r->from; proven_ = t->proof && t->proof->state & PROVEN;
+  verbose_args = failure ? 1 : ONLY_ARGS; int how = run_once(t); verbose_args = 0;
+  fflush(stdout); r->to = lseek(1, 0, SEEK_CUR); if (failure && how == FAILED) { show_printed(); fflush(stdout); } r->end = lseek(1, 0, SEEK_CUR);
+  if (failure && how == FAILED) { snprintf(r->why, sizeof r->why, "%.999s", why_failed); r->failed = FAILURE; r->given = 0; } else too_late(r, old->place, 1);
+  in->order = 0;
 }
 static int fails(Test *t, Result *r) { return r->failed || (t->proof && (t->proof->state & (PROVEN | STRICT)) == STRICT); }
 // What stands behind the name of a test, and below it
 static void show_result(Test *t, Result *r) {
-  Proof *p = t->proof; int proven = p && p->state & PROVEN, strict = p && !proven && p->state & STRICT, shrunk = t->kind == 1 && r->failed == 1;
+  Proof *p = t->proof; int proven = p && p->state & PROVEN, strict = p && !proven && p->state & STRICT, shrunk = t->kind == 1 && r->failed == FAILURE;
   printf("%s  %s", r->failed || strict ? "FAIL" : "ok  ", t->name);
   if (shrunk && r->given) printf("  (with values from the proof:)");
   else if (shrunk) printf("  (after %d input%s, shrunk to:)", r->runs, r->runs == 1 ? "" : "s");
@@ -4543,8 +4586,10 @@ static void show_why(Test *t, Result *r) {
   if (p && !(p->state & PROVEN) && r->given != BAD) printf("      not proven: %s\n", p->why);
   if (!r->failed && r->given == GOOD) puts("      With these values, the test passes.");
 }
-static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Atomic int64_t *next, int kind, const char *rules) {
-  int p[2];
+// `again` is a test that was too late, or -1, and `old` what its worker had.
+static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Atomic int64_t *next, int kind, const char *rules, int64_t again, const Inside *old) {
+  int p[2]; w->in = mmap(0, sizeof *w->in, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (w->in == MAP_FAILED) die_oom();
+  atomic_store(&w->in->test, -1);
 #ifdef __linux__
   w->out = syscall(SYS_memfd_create, "output", 1);
 #else
@@ -4557,12 +4602,16 @@ static void start_worker(Worker *w, int me, Test *t, Result *rs, int64_t n, _Ato
   prctl(PR_SET_PDEATHSIG, SIGKILL);
 #endif
   dup2(w->out, 1); dup2(w->out, 2);
+  in = w->in;
   if (rules) rt_lock(rules);
-  for (int64_t k; (k = atomic_fetch_add(next, 1)) < n;) {
+  for (int64_t k; (k = again >= 0 ? again : atomic_fetch_add(next, 1)) < n;) {
     if ((t[k].kind == 2) != kind) continue;
-    rs[k].worker = me; fflush(stdout); rs[k].from = lseek(1, 0, SEEK_CUR); atomic_store(&rs[k].state, 1);
-    test_one(&t[k], &rs[k], 0);
-    atomic_store(&rs[k].state, 2);
+    rs[k].worker = me; fflush(stdout); rs[k].from = lseek(1, 0, SEEK_CUR);
+    in->place = 0; atomic_store(&in->began, awake_ns()); atomic_store(&rs[k].state, TESTING); atomic_store(&in->test, k);
+    if (again >= 0) test_again(&t[k], &rs[k], old); else test_one(&t[k], &rs[k], 0);
+    again = -1; atomic_store(&in->test, -1);
+    // The main process stops this one.
+    int was = TESTING; if (!atomic_compare_exchange_strong(&rs[k].state, &was, TESTED)) for (;;) pause();
     if (write(p[1], "", 1) != 1) break;
   }
   _exit(0);
@@ -4573,44 +4622,71 @@ static void copy_out(int fd, off_t from, off_t to) {
 }
 // Runs the tests of one kind with `count` workers, and prints the results in the order of the file. A test that takes its worker down
 // has failed, and a new worker does the rest.
+// Nobody reads the output of a test that never ended from the start.
+static void copy_end(int fd, off_t from, off_t to) {
+  char c = 0; if (to - from > 2000) { from = to - 2000; while (from < to && pread(fd, &c, 1, from++) == 1 && c != '\n') {} puts("      ..."); }
+  copy_out(fd, from, to);
+}
+// The milliseconds until one of the workers is too late, or until then for a test that starts now
+static int time_left(Worker *w, int *who, struct pollfd *f, int count) {
+  int64_t now = awake_ns(), least = time_for_test;
+  for (int i = 0; i < count; i++) if (f[i].fd >= 0 && atomic_load(&w[who[i]].in->test) >= 0) {
+    int64_t left = atomic_load(&w[who[i]].in->began) + time_for_test - now; if (left < least) least = left;
+  }
+  return least < 0 ? 0 : least / 1000000 >= INT_MAX ? INT_MAX : least / 1000000 + 1;
+}
 static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, const char *rules) {
   _Atomic int64_t *next = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (next == MAP_FAILED) die_oom();
   // Files of workers that ended are kept, because their tests may not be printed yet.
   int room = count, used = count; int64_t bad = 0, shown = 0;
   Worker *w = calloc(room, sizeof *w); struct pollfd *f = calloc(count, sizeof *f); int *who = calloc(count, sizeof *who); if (!w || !f || !who) die_oom();
   fflush(stdout);
-  for (int i = 0; i < count; i++) { start_worker(&w[i], i, t, rs, n, next, kind, rules); f[i] = (struct pollfd){w[i].done, POLLIN, 0}; who[i] = i; }
+  for (int i = 0; i < count; i++) { start_worker(&w[i], i, t, rs, n, next, kind, rules, -1, 0); f[i] = (struct pollfd){w[i].done, POLLIN, 0}; who[i] = i; }
   while (shown < n) {
     if ((t[shown].kind == 2) != kind) { shown++; continue; }
     Result *r = &rs[shown];
-    if (atomic_load(&r->state) == 2) {
+    if (atomic_load(&r->state) == TESTED) {
       int out = w[r->worker].out; copy_out(out, r->from, r->mid);
       show_result(&t[shown], r);
       if (r->failed) copy_out(out, r->mid, r->to);
+      if (r->tries && r->failed == TOO_LATE) { struct stat s; fstat(w[r->was].out, &s); copy_end(w[r->was].out, r->printed, s.st_size); }
       show_why(&t[shown], r); if (r->failed) copy_out(out, r->to, r->end);
+      if (r->tries && r->failed == TOO_LATE) { Inside *mine = in; in = w[r->was].in; show_printed(); in = mine; }
       bad += fails(&t[shown], r);
       shown++; continue;
     }
     fflush(stdout);
-    while (poll(f, count, -1) < 0 && errno == EINTR) {}
+    if (poll(f, count, time_left(w, who, f, count)) < 0) for (int i = 0; i < count; i++) f[i].revents = 0;
+    int64_t now = awake_ns();
     for (int i = 0; i < count; i++) {
-      char b[64]; if (!f[i].revents || read(f[i].fd, b, sizeof b) > 0) continue;
-      int st = 0, me = who[i]; while (waitpid(w[me].pid, &st, 0) < 0 && errno == EINTR) {}
+      if (f[i].fd < 0) continue;
+      int st = 0, me = who[i], was = TESTING; int64_t late = atomic_load(&w[me].in->test);
+      if (late >= 0 && (now - atomic_load(&w[me].in->began) < time_for_test || !atomic_compare_exchange_strong(&rs[late].state, &was, LATE))) late = -1;
+      if (late >= 0) kill(w[me].pid, SIGKILL);
+      char b[64]; if (late < 0 && (!f[i].revents || read(f[i].fd, b, sizeof b) > 0)) continue;
+      while (waitpid(w[me].pid, &st, 0) < 0 && errno == EINTR) {}
       close(f[i].fd); f[i].fd = -1; int lost = 0;
-      for (int64_t k = 0; k < n; k++) if ((t[k].kind == 2) == kind && rs[k].worker == me && atomic_load(&rs[k].state) == 1) {
-        struct stat s; fstat(w[me].out, &s); rs[k].mid = rs[k].from; rs[k].to = rs[k].end = s.st_size; rs[k].failed = 2; lost = 1;
+      for (int64_t k = 0; k < n; k++) if ((t[k].kind == 2) == kind && rs[k].worker == me && atomic_load(&rs[k].state) == TESTING) {
+        struct stat s; fstat(w[me].out, &s); rs[k].mid = rs[k].from; rs[k].to = rs[k].end = s.st_size; rs[k].failed = GONE; lost = 1;
         if (WIFSIGNALED(st)) snprintf(rs[k].why, sizeof rs[k].why, "the test was stopped by signal %d (%s)", WTERMSIG(st), strsignal(WTERMSIG(st)));
         else snprintf(rs[k].why, sizeof rs[k].why, "the test ended its program with the code %d", WEXITSTATUS(st));
-        atomic_store(&rs[k].state, 2);
+        atomic_store(&rs[k].state, TESTED);
+      }
+      int64_t again = -1;
+      if (late >= 0) {
+        Result *x = &rs[late]; if (!x->tries++) x->printed = x->from;
+        x->was = me; lost = 1;
+        if (t[late].kind == 1 && x->tries < 3) again = late;
+        else { x->mid = x->to = x->end = x->from; too_late(x, w[me].in->place, t[late].kind == 1); atomic_store(&x->state, TESTED); }
       }
       if (!lost && st) { fprintf(stderr, "cannot run the tests\n"); struct stat s; fstat(w[me].out, &s); copy_out(w[me].out, 0, s.st_size); fflush(stdout); exit(1); }
       if (!lost) continue;
       if (used == room) { room *= 2; w = realloc(w, room * sizeof *w); if (!w) die_oom(); }
-      start_worker(&w[used], used, t, rs, n, next, kind, rules); f[i].fd = w[used].done; who[i] = used++;
+      start_worker(&w[used], used, t, rs, n, next, kind, rules, again, w[me].in); f[i].fd = w[used].done; who[i] = used++;
     }
   }
   for (int i = 0; i < count; i++) if (f[i].fd >= 0) { while (waitpid(w[who[i]].pid, 0, 0) < 0 && errno == EINTR) {} close(f[i].fd); }
-  for (int i = 0; i < used; i++) close(w[i].out);
+  for (int i = 0; i < used; i++) { close(w[i].out); munmap(w[i].in, sizeof *w[i].in); }
   free(w); free(f); free(who); munmap((void *)next, 4096); return bad;
 }
 // Only the tests that the arguments name, or all.
@@ -4626,7 +4702,8 @@ static Test *chosen(Test *t, int64_t *n) {
   free(seen); *n = kept; return some;
 }
 // For a debugger: one after the other, in this process.
-int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
+int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules, int64_t limit) {
+  (void)limit;
   t = chosen(t, &n); int64_t bad = 0, lives = 0;
   if (live) for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
   if (lives) rules = live_rules;
@@ -4639,7 +4716,9 @@ int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const ch
   return bad != 0;
 }
 // `rules` are for `rt_lock`, or 0 without a lockdown: for tests without capabilities, and for live ones.
-int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
+// `limit` is how long one test may take, in nanoseconds.
+int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules, int64_t limit) {
+  time_for_test = limit;
   t = chosen(t, &n); int64_t lives = 0, bad = 0; long cores = sysconf(_SC_NPROCESSORS_ONLN);
   for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
   Result *rs = mmap(0, (n + 1) * sizeof *rs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (rs == MAP_FAILED) die_oom();

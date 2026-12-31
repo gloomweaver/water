@@ -60,6 +60,7 @@ struct Project:
   macros: [Entry] = []
   c_libs: [CLib] = []
   prefs: fmt.Prefs? = None  # for `water fmt`
+  timeout: Int? = None  # how long one test may take, in nanoseconds
 
   fn lib(self, name: Str) -> Entry?:
     for x in self.libs:
@@ -134,8 +135,13 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env)
       "fmt":
         return bad(pos, "`fmt` stands here twice") if out.prefs.has_value()
         out.prefs = style(section(g, false)?)?
+      "tests":
+        for x in section(g, false)?:
+          return bad(x.name.pos, "`tests` has only `timeout`, not `{x.name.text}`") if x.name.text != "timeout"
+          return bad(x.name.pos, "`timeout` stands here twice") if out.timeout.has_value()
+          out.timeout = duration(x)?
       _:
-        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `fmt:`, `let` and `cap`, not `{ks[0].text}`")
+        return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `tests:`, `fmt:`, `let` and `cap`, not `{ks[0].text}`")
   distinct(out)?
   out
 
@@ -183,6 +189,12 @@ fn style(all: [Line]) -> fmt.Prefs | Error:
 fn is_full(x: Line) -> Bool | Error:
   let s = if x.value.len() == 1 and x.value[0].kind == reader.STR then x.value[0].text else ""
   if s == "\"full\"" or s == "\"short\"" then s == "\"full\"" else bad(x.name.pos, "`{x.name.text}` is `\"short\"` or `\"full\"`")
+# `10.s` or `500.ms`
+fn duration(x: Line) -> Int | Error:
+  let words = x.value.map(v => v.text).join("").split(".")
+  let one = (if words.len() == 2 and words[1].ends_with("s") then parser.unit_size(words[1]) else None) ?? 0
+  let n = words[0].replace("_", "").parse_int() ?? 0
+  if one > 0 and n > 0 and n <= 1000000.s / one then n * one else bad(x.name.pos, "`{x.name.text}` needs a time, such as `10.s` or `500.ms`")
 fn number(x: Line, low: Int, high: Int) -> Int | Error:
   let n = if x.value.len() == 1 and x.value[0].kind == reader.NUM then x.value[0].text.parse_int() ?? -1 else -1
   if n >= low and n <= high then n else bad(x.name.pos, "`{x.name.text}` needs a whole number from {low} to {high}")
