@@ -493,8 +493,16 @@ fn small(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   sys.fs.write(exe + ".water", "fn main(io: cap Stdio):\n  io.print(\"Hello, world!\")\n")?
   let o = water(set, [], ["build", "--backend=" + j.src, exe + ".water", "-o", exe], "")?
   return o.err if o.code != 0
+  # On ARM, GNU ld starts the data on a new 64 KB page for systems with such pages, and sometimes adds 4 KB against a bug of the Cortex-A53.
+  # So a few bytes of code can make the file 64 KB longer. What counts there is what is in it; the file may only not be far too long.
   let size = (sys.fs.info(exe)?).size
-  return "  {size} bytes" if size > 120_000
+  return "  {size} bytes" if size > (if set.mac then 120_000 else 200_000)
+  if not set.mac:
+    let parts = sys.proc.capture(["size", exe], "")?
+    return "  {parts.err}" if parts.code != 0
+    # Code and constants, and then data, are the first two numbers of the second line.
+    let numbers = parts.out.lines()[1].split("\t").map(x => x.trim().parse_int() ?? 1_000_000)
+    return "  {numbers[0] + numbers[1]} bytes of code and data" if numbers[0] + numbers[1] > 90_000
   let names = sys.proc.capture(["nm", exe], "")?
   return "  {names.err}" if names.code != 0
   if j.src == "llvm" and names.out.contains("runner_main") then "  has the scheduler" else ""
