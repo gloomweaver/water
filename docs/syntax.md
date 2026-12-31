@@ -326,12 +326,12 @@ primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | 
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
 arg       = [LABEL ':'] expr
-call      = expr '(' {arg} ')' [BLOCK(stmt) | later] | path (BLOCK(stmt) | later)
+call      = expr '(' {arg} ')' [BLOCK(stmt) | later | short] | path (BLOCK(stmt) | later | short)
 path      = NAME | expr '.' NAME | path '<' {type} '>'
 later     = call | macrovalue | catch
 pipe      = expr '|>' step
-step      = path ['<' {typearg} '>'] ['(' {arg | [LABEL ':'] '_'} ')'] {'?'}
-          | '.' NAME ['<' {typearg} '>'] '(' {arg} ')' {'?'}
+step      = path ['<' {typearg} '>'] ['(' {arg | [LABEL ':'] '_'} ')'] ({'?'} | short)
+          | '.' NAME ['<' {typearg} '>'] ('(' {arg} ')' {'?'} | ['(' {arg} ')'] short)
 if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
 else      = 'else' BLOCK(stmt) | 'else' if
 match     = 'match' expr BLOCK(arm)
@@ -365,6 +365,7 @@ A function that takes another function as its last argument can be called withou
 ```water
 timed("load") read_all(files)  # timed("load", () => read_all(files))
 let page = scope.spawn load(url)
+let names = users.map user => user.name  # users.map(user => user.name)
 
 column(gap: 8):
   label("Name")
@@ -375,15 +376,16 @@ scope.spawn:
 ```
 
 * **`f g(x)`:** behind `f` or `f(args)` stands a call, a macro call that has a `Block` or text, or a `catch`. It becomes a function without parameters that gives the value of the call. All of it runs later, also the arguments: `f g(h())` calls `h` when `f` calls its function.
-* **Only calls:** `f x` and `f 1` are errors (`G005`), because nothing in them could run later. To pass a value or a function that is there already, write `f(x)`.
+* **`f x => value`:** a [short function](#25-expressions) stands there, as in `xs.fold(0) (sum, x) => sum + x`. It takes everything to its right, as it does inside of parentheses: `xs.map x => x + 1` is `xs.map(x => x + 1)`. It ends at a [`|>`](#pipes), and where the expression does: at a bracket that closes, a comma, a `then` or `else`, or the `Block` of an `if`, `while`, `for` or `match`. It stays on one line, except inside of brackets; an operator or a `.` at the start of the next line is an error (`G005`).
+* **Nothing else:** `f x` and `f 1` are errors (`G005`), because nothing in them could run later. To pass a value or a function that is there already, write `f(x)`.
 * **How far it reaches:** as far as `catch` does. `f g(x).h()[1]` is `f(() => g(x).h()[1])`, and `f g(x) + 1` is `f(() => g(x)) + 1`. A `?` belongs to the call that runs later, too. For the result of `f`, write `(f g(x))?`, or give it a name first. Behind it, no further argument can follow.
 * **`f:` with a `Block`:** the `Block` is the function, and its last line is the value.
-* **Which parameter:** the last one that is not a capability. It has to be a function without parameters. One that gets values needs names for them, so `xs.map(x => x.name)` keeps its parentheses (`E118`).
+* **Which parameter:** the last one that is not a capability. For `f g(x)`, it has to be a function without parameters (`E118`). One that gets values needs names for them, as in `xs.map x => f(x)`.
 * **What it may use:** the same as a function literal in the same place. It gets copies of the variables outside, so it cannot change them, and it can use capabilities only in `scope.spawn` and `scope.on_exit`.
 * **What can be called this way:** a name, a member such as `scope.spawn`, or a call of one. Not an element (`fs[0] g()`) or something in parentheses.
 * **Macros first:** `name:` and `name(args):` are macro calls if there is a macro with that name (2.8). A call of a method is always a function call.
-* **In headers:** the `Block` behind `if`, `while`, `for` and `match` belongs to that statement (above), so there only `f g(x)` works: `if any_of(3) check(url):`.
-* **One form:** `water fmt` writes `f(() => g(x))` as `f g(x)`, or the other way round if the project [wants that](details.md#how-water-fmt-formats).
+* **In headers:** the `Block` behind `if`, `while`, `for` and `match` belongs to that statement (above), so there only the forms without one work: `if any_of(3) check(url):` and `if xs.any x => x > 2:`.
+* **One form:** `water fmt` writes `f(() => g(x))` as `f g(x)` and `f(x => x + 1)` as `f x => x + 1`, or the other way round if the project [wants that](details.md#how-water-fmt-formats).
 
 `catch` looks the same and is part of the language, because `return` and `?` in its `Block` leave the function around it. In a function that runs later, they cannot.
 
@@ -429,9 +431,10 @@ let note = req.body
 | `x \|> f?` | `f(x)?` |
 
 * **The value runs first,** and once, wherever its place is. There is no function value and no other cost, and everything else is as in the call: types, labels, `sink`, and capabilities that are left out. A value that may be an error is one for the next step too, so it usually needs its `?`.
-* **Methods** have a dot in front and always parentheses: `text |> .trim() |> .split(",")` is `text.trim().split(",")`. A name without a dot is never a method, so a new function cannot change what a step calls. `[choice]`
+* **Methods** have a dot in front, and parentheses or a function: `text |> .trim() |> .split(",")` is `text.trim().split(",")`. A name without a dot is never a method, so a new function cannot change what a step calls. `[choice]`
 * **`_`** is one whole argument. Inside of an argument, as in `f(g(_))`, it is an error (`E101`), and so is a second one (`G017`).
 * **A step ends with its call** and any `?`. An operator, a member, an index or another call after it is an error (`G017`), because `x |> f + 1` could be read in two ways. Parentheses go on with the value: `(x |> f) + 1`. In front of the first `|>`, everything belongs to the value: `a ?? b |> f` is `f(a ?? b)`, and `catch f() |> g` is `g(catch f())`. In `if c then a else b |> f`, the pipe belongs to `b`.
+* **A function without parentheses** goes up to the next `|>`: `xs |> .map x => x + 1 |> .filter x => x > 2` is `xs.map(x => x + 1).filter(x => x > 2)`. A pipe that belongs to the function needs parentheses, as in `xs.map(x => x |> f)`. The method in front of it needs none.
 * A step is a function, and no macro, function literal or method with `!`. `&x |> f` is an error (`G017`): a pipe passes a value on.
 
 **Units:** `16.mb` is a number of bytes, and `50.ms` a time, a `Duration`. `kb`, `mb` and `gb` count by 1024, and times have `ns`, `us`, `ms`, `s`, `m` and `h`. They stand directly after a whole decimal number in the source, also in a pattern; `x.ms` is a field and `5.s()` a call.
@@ -1421,6 +1424,7 @@ Grammar test tree notation:
 | `(call f a (: label b))` | Call |
 | `(call (! (. x f)) a)` | Call that changes its receiver |
 | `(call f a (block (do s ...)))` | Call with a block or another call that runs later as its last argument |
+| `(call f a (block (=> (x ...) (do e))))` | Call with a short function behind it, without parentheses |
 | `(\|> x f a _)`, `(\|> x f)` | Pipe, with the place of `x` unless it is the first |
 | `(=> (x ...) (do e))` | Short function |
 | `(text "a" e ...)` | Text with values |

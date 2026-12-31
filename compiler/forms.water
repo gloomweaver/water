@@ -1,12 +1,13 @@
 # `water fmt`: code that can be written in a short and in a full form gets the one that the project wants.
 #
 #   handlers: `fn handle(req):` in a `with`, or with the types of the capability
-#   calls: `f g(x)`, or `f(() => g(x))`
+#   calls: `f g(x)` and `f x => x + 1`, or `f(() => g(x))` and `f(x => x + 1)`
 #
 # Only text and trees are known here, no types. So it looks up what the names mean in the file and all that it imports. Where that does not
 # settle it, the code stays as it is: neither form may change what a program does, or whether it compiles.
 import driver
 import fmt
+import known as lang
 import parser
 import reader
 
@@ -22,7 +23,7 @@ fn apply(file: Str, text: Str, open: Map<Str, Str>, prefs: fmt.Prefs, fs: cap Fs
     # An import cannot be found, so nobody knows what is in it.
     return text
   var w = Work(prefs: prefs, src: source(text, read.log), known: around)
-  w.groups!(read.top.kids)
+  w.groups!(read.top.kids, false)
   let new = w.src.changed(w.edits)
   return text if new == text or not (reader.read(new, 0) is Node)
   new
@@ -32,7 +33,7 @@ fn maybe(gs: [Node]) -> Bool:
   for g in gs:
     let ks = g.kids
     for i in 0..ks.len():
-      return true if ks[i].is_op("=>") and i > 0 and is_empty(ks[i - 1]) or i + 1 < ks.len() and juxtaposed(ks, i)
+      return true if ks[i].is_op("=>") and i > 0 or i + 1 < ks.len() and juxtaposed(ks, i)
       return true if ks[i].kind != reader.TEXT and maybe(ks[i].kids)
     return true if is_stand_in(ks)
   false
@@ -130,6 +131,7 @@ struct Module:
 struct Def:
   params: [Str]  # without `self` and capabilities
   later: Bool  # whether the last of them is a function without parameters
+  plain: [Bool]  # for each, whether its type is one that no function has
 struct Known:
   modules: [Module] = []  # the file itself is the first one, and the prelude the second
   defs: Map<Str, [Def]> = Map()
@@ -161,9 +163,15 @@ struct Known:
           if at < ks.len() and ks[at].kind == reader.PARENS:
             let d = def(ks[at].kids)
             if d is Def:
-              self.defs.set!(ks[i + 1].text, [..self.defs.get(ks[i + 1].text) ?? [], d])
+              self.define!(ks[i + 1].text, d)
+              # `xs.map(f)` calls `list_map(xs, f)`.
+              if ks[i + 1].text.starts_with("list_") and self.modules.len() == 2 and d.params.len() > 0:
+                self.define!(ks[i + 1].text[5..], Def(params: d.params[1..], later: d.later, plain: d.plain[1..]))
         if ks[i].kind != reader.TEXT and not ks[i].kids.is_empty():
           self.functions!(ks[i].kids)
+
+  fn define(self: inout Self, name: Str, d: Def):
+    self.defs.set!(name, [..self.defs.get(name) ?? [], d])
 
   fn module(self, path: Str) -> Module?:
     for m in self.modules:
@@ -173,7 +181,10 @@ struct Known:
 const PRELUDE = "std/prelude.water"
 fn known(file: Str, text: Str, top: [Node], open: Map<Str, Str>, fs: cap Fs) -> Known?:
   var out = Known()
-  out.defs.set!("on_exit", [Def(params: ["f"], later: true)])
+  out.defs.set!("on_exit", [Def(params: ["f"], later: true, plain: [false])])
+  # `sync.lock(m, x => ...)`
+  for name in ["lock", "read", "write"]:
+    out.defs.set!(name, [Def(params: ["m", "use"], later: false, plain: [false, false])])
   out.add!(Module(path: file, top: top))
   out.add!(Module(path: PRELUDE, top: driver.groups(driver.library_text("") ?? "")))
   var i = 0
@@ -205,15 +216,17 @@ fn is_label(ks: [Node]) -> Bool:
   ks.len() > 2 and ks[0].kind == reader.ID and ks[1].is_op(":")
 # None for a function of a handler that leaves out its types
 fn def(ps: [Node]) -> Def?:
-  var out = Def(params: [], later: false)
+  var out = Def(params: [], later: false, plain: [])
   for p in ps:
     let ks = p.kids
     continue if ks[0].text == "self"
     return None if not is_label(ks)
     continue if ks[2].text == "cap"
     let i = if ks[2].text == "sink" then 3 else 2
+    return None if i >= ks.len()
     let after = i + 2 == ks.len() or i + 2 < ks.len() and (ks[i + 2].is_op("->") or ks[i + 2].is_op("="))
     out.later = after and ks[i].text == "fn" and is_empty(ks[i + 1])
+    out.plain.push!(ks[i].kind != reader.ID or lang.TYPES.contains(ks[i].text))
     out.params.push!(ks[0].text)
   out
 
@@ -226,7 +239,8 @@ struct Work:
   edits: [Edit] = []
 
   # Macros can read the code that they get, so that stays as it is.
-  fn groups(self: inout Self, gs: [Node]):
+  # `several` says that commas are between them.
+  fn groups(self: inout Self, gs: [Node], several: Bool):
     var skips = false
     for i in 0..gs.len():
       let ks = gs[i].kids
@@ -236,20 +250,34 @@ struct Work:
       if skips:
         skips = false
         continue
-      self.group!(ks)
-  fn group(self: inout Self, ks: [Node]):
+      self.group!(ks, several)
+  # `comma` says that it is one of several between commas. There a function has brackets, so that everybody sees where it ends.
+  fn group(self: inout Self, ks: [Node], comma: Bool):
     if is_stand_in(ks) and not (ks.len() == 5 and self.known.macros.has(ks[3].text)):
       for g in ks[ks.len() - 1].kids:
         self.handler!(ks[3..ks.len() - 1], g)
+    var done = 0
     for i in 0..ks.len():
+      continue if i < done
       let next = i + 1 < ks.len()
+      var several = ks[i].kids.len() > 1 and ks[i].kind != reader.BLOCK
       return if ks[i].kind == reader.ID and (ks[i].text == "quote" and next and ks[i + 1].kind == reader.BLOCK or self.is_macro(ks, i) and not (i > 0 and ks[i - 1].text == "fn"))
       if ks[i].kind == reader.PARENS and not self.prefs.full_calls:
-        self.shorten!(ks, i)
-      if next and self.prefs.full_calls and juxtaposed(ks, i):
+        # Without its brackets, the function ends where the call does.
+        if self.shorten!(ks, i, comma):
+          several = comma or not is_clear(ks, i, i + 1)
+      if i + 2 < ks.len() and is_names(ks, i + 1):
+        let end = self.add_brackets!(ks, i, comma)
+        if end >= 0:
+          # What is in the new brackets is a group of its own, next to the other arguments.
+          let more = ks[i].kind == reader.PARENS and not ks[i].kids.is_empty()
+          several = several or more
+          self.group!(ks[i + 1..end], more)
+          done = end
+      else if next and self.prefs.full_calls and juxtaposed(ks, i):
         self.lengthen!(ks, i)
       if ks[i].kind != reader.TEXT and ks[i].kind != reader.ANGLES and not ks[i].kids.is_empty():
-        self.groups!(ks[i].kids)
+        self.groups!(ks[i].kids, several)
   fn is_macro(self, ks: [Node], i: Int) -> Bool:
     ks[i].kind == reader.ID and self.known.macros.has(ks[i].text) and not (i + 1 < ks.len() and ks[i + 1].is_op("."))
 
@@ -264,7 +292,8 @@ struct Work:
     return -1 if not is_name(ks[i]) or self.is_macro(ks, i)
     var called = false
     i += 1
-    while i < ks.len():
+    # In `f () => x`, the brackets are not those of a call.
+    while i < ks.len() and not is_names(ks, i):
       let k = ks[i]
       if k.is_op(".") and i + 1 < ks.len() and ks[i + 1].kind == reader.ID:
         return -1 if self.is_macro(ks, i + 1)
@@ -278,6 +307,7 @@ struct Work:
       else:
         break
       i += 1
+    return short_end(ks, i + 2) if is_names(ks, i)
     if i < ks.len() and juxtaposed(ks, i - 1):
       return self.chain(ks, i)
     return -1 if i < ks.len() and ks[i].kind == reader.TEXT
@@ -288,10 +318,9 @@ struct Work:
     let t = ks[i]
     return not (t.is_op(".") or t.is_op("?") or t.is_op("!")) if t.kind == reader.OP
     return parser.is_reserved(t.text) and not (t.text == "else" and e.any(n => has_word(n, "catch"))) if t.kind == reader.ID
-    let first = ks[0].text
-    t.kind == reader.BLOCK and i == ks.len() - 1 and (first == "if" or first == "while" or first == "for" or first == "match" or first == "else" and ks[1].text == "if")
+    is_header(ks, i)
   # Where the name of the function is whose arguments are at `i`, or -1
-  fn callee(self, ks: [Node], i: Int) -> Int:
+  fn callee(self, ks: [Node], i: Int, short: Bool) -> Int:
     var p = i - 1
     if p > 0 and ks[p].is_op("!"):
       p -= 1
@@ -307,22 +336,31 @@ struct Work:
       while from > 0 and (ks[from].kind == reader.PARENS or ks[from].kind == reader.BRACKETS or ks[from].kind == reader.ANGLES or ks[from].is_op("?") or ks[from].is_op("!")):
         from -= 1
     return -1 if from > 0 and ks[from - 1].is_op("&")
-    # A step of a pipe, `x |> f(...)` or `x |> .f(...)`, ends with its brackets.
-    if ks[from].is_op("|>") or from > 0 and ks[from - 1].is_op("|>") then -1 else p
+    # Behind the brackets of a step, `x |> f(...)` or `x |> .f(...)`, only a function with a `=>` can stand.
+    if not short and (ks[from].is_op("|>") or from > 0 and ks[from - 1].is_op("|>")) then -1 else p
+  # How many arguments `x |> f(...)` gives to `f` without showing them. `p` is where the name is.
+  fn piped(self, ks: [Node], p: Int, given: [Node]) -> Int:
+    var from = p
+    while from > 1 and ks[from - 1].is_op("."):
+      from -= 2
+    Int(from > 0 and ks[from - 1].is_op("|>") and not given.any(g => g.kids[g.kids.len() - 1].text == "_" and (g.kids.len() == 1 or is_label(g.kids) and g.kids.len() == 3)))
 
   # The label for the function that goes with the arguments `given`, or "" if it needs none. `has` is the one that it has. None if nobody knows
   # which parameter it goes to.
-  fn label(self, name: Str, given: [Node], has: Str?) -> Str?:
-    let defs = self.known.defs.get(name)?
-    return None if not defs.all(d => d.later)
+  # `more` is how many come from a pipe, and `short` is set for a function with a `=>`.
+  fn label(self, name: Str, given: [Node], more: Int, has: Str?, short: Bool) -> Str?:
+    let count = given.len() + more
+    # Where a parameter cannot be a function, it is another function with the same name.
+    let defs = (self.known.defs.get(name)?).filter(d => not short or count < d.params.len() and not d.plain[d.params.len() - 1])
+    return None if defs.is_empty() or not short and not defs.all(d => d.later)
     let last = defs[0].params[defs[0].params.len() - 1..].join("")
     var fits = true  # whether it goes there without a label
     var same = true  # whether that parameter has one name
     for d in defs:
-      return None if given.len() >= d.params.len()
+      return None if count >= d.params.len()
       for g in given:
         return None if g.kids[0].is_op("..") or is_label(g.kids) and not d.params[0..d.params.len() - 1].contains(g.kids[0].text)
-      fits = fits and given.len() + 1 == d.params.len()
+      fits = fits and count + 1 == d.params.len()
       same = same and d.params[d.params.len() - 1] == last
     if has is Str and has == "":
       return if fits then "" else None
@@ -331,25 +369,32 @@ struct Work:
     return "" if fits and not given.any(g => is_label(g.kids))
     if same then last else None
 
-  fn shorten(self: inout Self, ks: [Node], i: Int):
+  # Whether the function has no brackets then
+  fn shorten(self: inout Self, ks: [Node], i: Int, comma: Bool) -> Bool:
     let args = ks[i].kids
-    return if args.is_empty()
+    return false if args.is_empty() or is_names(ks, i)
     let a = args[args.len() - 1].kids
     let from = if is_label(a) then 2 else 0
-    return if from + 2 >= a.len() or not is_empty(a[from]) or not a[from + 1].is_op("=>")
-    let p = self.callee(ks, i)
-    return if p < 0 or self.chain(a, from + 2) != a.len() or not self.ends(ks, i + 1, a[from + 2..])
+    return false if from + 2 >= a.len() or not is_names(a, from)
+    if not is_empty(a[from]) or self.chain(a, from + 2) != a.len():
+      return false if comma
+      return self.drop_brackets!(ks, i, a, from)
+    let p = self.callee(ks, i, false)
+    return false if p < 0 or not self.ends(ks, i + 1, a[from + 2..])
+    # A function at its end would take what follows.
+    return false if a[from + 2..].any(k => k.is_op("=>")) and (comma or not is_clear(ks, i, i + 1))
     let given = args[0..args.len() - 1]
     let bare = given.is_empty() and not ks[i - 1].is_op("!")
-    let _ = self.label(ks[p].text, given, if from > 0 then a[0].text else "") else:
-      return
+    let _ = self.label(ks[p].text, given, 0, if from > 0 then a[0].text else "", false) else:
+      return false
     let start = if given.is_empty() then self.src.start(ks[i]) + Int(not bare) else self.src.end(given[given.len() - 1])
     let body = self.src.start(a[from + 2])
     let end = self.src.end(a[a.len() - 1])
     let close = self.src.end(ks[i]) - 1
-    return if not self.src.is_plain(start, body) or not self.src.is_plain(end, close) or not self.is_joined(a[from + 2..])
+    return false if not self.src.is_plain(start, body) or not self.src.is_plain(end, close) or not self.is_joined(a[from + 2..])
     self.edits.push!(Edit(from: start, to: body, new: if bare then " " else ") "))
     self.edits.push!(Edit(from: end, to: close + 1))
+    true
   # Whether lines only break inside of brackets
   fn is_joined(self, ks: [Node]) -> Bool:
     for i in 1..ks.len():
@@ -358,11 +403,11 @@ struct Work:
 
   fn lengthen(self: inout Self, ks: [Node], i: Int):
     let called = ks[i].kind == reader.PARENS
-    let p = self.callee(ks, if called then i else i + 1)
+    let p = self.callee(ks, if called then i else i + 1, false)
     let end = self.chain(ks, i + 1)
     return if p < 0 or end < 0 or not self.ends(ks, end, ks[i + 1..end])
     let given: [Node] = if called then ks[i].kids else []
-    let label = self.label(ks[p].text, given, None) else:
+    let label = self.label(ks[p].text, given, 0, None, false) else:
       return
     let start = self.src.end(ks[i]) - Int(called)
     let body = self.src.start(ks[i + 1])
@@ -371,6 +416,44 @@ struct Work:
     self.edits.push!(Edit(from: start, to: body, new: open))
     let to = self.src.end(ks[end - 1])
     self.edits.push!(Edit(from: to, to: to, new: ")"))
+
+  # `f(a, x => b)` to `f(a) x => b`, if nothing follows that the function would take. `a` is its argument, from the name at `from` on.
+  fn drop_brackets(self: inout Self, ks: [Node], i: Int, a: [Node], from: Int) -> Bool:
+    let given = ks[i].kids[0..ks[i].kids.len() - 1]
+    let bare = given.is_empty()
+    let p = self.callee(ks, i, true)
+    return false if p < 0 or bare and ks[i - 1].is_op("!") or a.any(n => n.is_op("|>") or n.kind == reader.BLOCK)
+    return false if not is_clear(ks, i, i + 1) or i + 1 < ks.len() and ks[i + 1].text == "else" and a.any(n => has_word(n, "catch"))
+    let _ = self.label(ks[p].text, given, self.piped(ks, p, given), if from > 0 then a[0].text else "", true) else:
+      return false
+    let start = if bare then self.src.start(ks[i]) else self.src.end(given[given.len() - 1])
+    let names = self.src.start(a[from])
+    let end = self.src.end(a[a.len() - 1])
+    let close = self.src.end(ks[i]) - 1
+    return false if not self.src.is_plain(start, names) or not self.src.is_plain(end, close) or not self.is_joined(a[from..])
+    self.edits.push!(Edit(from: start, to: names, new: if bare then " " else ") "))
+    self.edits.push!(Edit(from: end, to: close + 1))
+    true
+  # The other way round, for the function whose names are at `i + 1`. In the short form too, where the other one would keep them.
+  # Where the function ends that got brackets, or -1
+  fn add_brackets(self: inout Self, ks: [Node], i: Int, comma: Bool) -> Int:
+    let called = ks[i].kind == reader.PARENS
+    return -1 if not called and not is_name(ks[i]) and ks[i].kind != reader.ANGLES
+    let p = self.callee(ks, if called then i else i + 1, true)
+    let end = short_end(ks, i + 3)
+    return -1 if not self.prefs.full_calls and not comma and is_clear(ks, i, end)
+    return -1 if p < 0 or end < ks.len() and ks[end].kind == reader.BLOCK and not is_header(ks, end)
+    let given: [Node] = if called then ks[i].kids else []
+    let label = self.label(ks[p].text, given, self.piped(ks, p, given), None, true) else:
+      return -1
+    let start = self.src.end(ks[i]) - Int(called)
+    let names = self.src.start(ks[i + 1])
+    return -1 if not self.src.is_plain(start, names) or not self.is_joined(ks[i + 1..end])
+    let open = if not called then "(" else if given.is_empty() then "" else ", "
+    self.edits.push!(Edit(from: start, to: names, new: open + (if label == "" then "" else label + ": ")))
+    let to = self.src.end(ks[end - 1])
+    self.edits.push!(Edit(from: to, to: to, new: ")"))
+    end
 
   # ---- handlers
 
@@ -498,6 +581,29 @@ struct Work:
     for k in all.keys():
       return k if all[k] == path
     None
+
+# `x =>`, `(x, y) =>` or `() =>`
+fn is_names(ks: [Node], i: Int) -> Bool:
+  i + 1 < ks.len() and ks[i + 1].is_op("=>") and (ks[i].kind == reader.ID or ks[i].kind == reader.PARENS)
+# Whether the block at `i` belongs to an `if`, `while`, `for` or `match` at the start of the line
+fn is_header(ks: [Node], i: Int) -> Bool:
+  let first = ks[0].text
+  ks[i].kind == reader.BLOCK and i == ks.len() - 1 and (first == "if" or first == "while" or first == "for" or first == "match" or first == "else" and ks[1].text == "if")
+# Whether everybody sees where a function without brackets ends, in a call at `i` with `end` behind it. Not in `if ... then ... else ...`
+fn is_clear(ks: [Node], i: Int, end: Int) -> Bool:
+  return false if ks[0..i].any(k => k.kind == reader.ID and k.text == "then")
+  end >= ks.len() or ks[end].is_op("|>") or is_header(ks, end) or ks[end].kind == reader.ID and ks[end].text == "else"
+# Where a function without brackets ends whose value starts at `from`
+fn short_end(ks: [Node], from: Int) -> Int:
+  var ifs = 0
+  for i in from..ks.len():
+    let k = ks[i]
+    return i if k.is_op("|>") or k.kind == reader.BLOCK
+    if k.kind == reader.ID and (k.text == "then" or k.text == "else"):
+      return i if ifs == 0
+      ifs -= Int(k.text == "else")
+    ifs += Int(k.kind == reader.ID and k.text == "if")
+  ks.len()
 
 struct Decl:
   home: Module

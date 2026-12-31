@@ -48,7 +48,9 @@ const lines = [
   ['type Id<T> = new [Str]', { Id: 'entity.name.type', T: 'type', new: 'storage.type.new', Str: 'support.type' }],
   ['  let new = Chan.new()', { new: 'variable.other.definition', Chan: 'type' }],
   ['  let enum = When.Auto', { enum: 'variable.other.definition', When: 'type' }],
-  ['  req.body |> notes.add |> twice |> .show() |> f(_)', { '|>': 'keyword.operator.arrow', notes: 'variable.other', add: 'entity.name.function.call', twice: 'entity.name.function.call', show: 'entity.name.function.call', f: 'entity.name.function.call' }]
+  ['  req.body |> notes.add |> twice |> .show() |> f(_)', { '|>': 'keyword.operator.arrow', notes: 'variable.other', add: 'entity.name.function.call', twice: 'entity.name.function.call', show: 'entity.name.function.call', f: 'entity.name.function.call' }],
+  ['  let b = xs.map x => x + 1 |> .filter (y) => y > 2', { map: 'entity.name.function.call', x: 'variable.other', filter: 'entity.name.function.call', '=>': 'keyword.operator.arrow' }],
+  ['  let c = if ok then x => x else y => y', { then: 'keyword.control', else: 'keyword.control' }]
 ]
 
 async function main() {

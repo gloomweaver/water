@@ -475,7 +475,7 @@ fmt:
 | `align` | what stands below each other in neighbouring lines: `"->"` for the arms of a `match` and for the lines in a block of a macro, such as `routes`, `"#"` for comments behind code | nothing |
 | `max_line` | how long a line may be, from 40 to 1000 characters. Longer ones are broken, and shorter ones never joined | no limit |
 | `handlers` | whether the functions of a [handler](syntax.md#lexical-handlers-with) have their types: `"short"` for `fn handle(req):`, `"full"` for `fn handle(req: http.Request) -> http.Response:` | `"short"` |
-| `calls` | how to write a function that [runs later](syntax.md#calls-without-parentheses): `"short"` for `scope.spawn load(url)`, `"full"` for `scope.spawn(() => load(url))` | `"short"` |
+| `calls` | how to write a function that is the [last argument](syntax.md#calls-without-parentheses): `"short"` for `scope.spawn load(url)` and `xs.map x => x + 1`, `"full"` for `scope.spawn(() => load(url))` and `xs.map(x => x + 1)` | `"short"` |
 
 * The nearest `project.water` around a file counts, so a library in `libs/` keeps its own look. For standard input (`water fmt -`), it is the one around the current folder. Editors format
   in the same way, and VS Code also indents new lines like that.
@@ -483,15 +483,18 @@ fmt:
 * With `max_line`, a line that is too long breaks around the arguments of a call, the parameters of a function or the items of a list, so that each has its own line, and before each `|>`
   of a pipe. The outermost comes first, and what is inside only if its line is still too long. Numbers of a list fill their lines. Nothing else breaks: texts with what is in their holes, comments, types in `<...>`,
   operators, and blocks of macros with `@fmt(raw)`. A comment behind the code does not count.
+  The names of a function, as in `(sum, x) =>`, stay together.
 * `@fmt` before a macro [decides about the blocks of its calls](syntax.md#attributes), whatever the project wants.
 * `handlers` and `calls` make a project consistent, and never change what the code does. `water fmt` knows no types, so it looks up each name in the file, in all modules that it
   imports, and in the library. It leaves the code as it is if one of the imports is missing, if functions with the same name differ in what counts here, if a comment or a line break
   would get lost, and inside of macro calls (also `orders` and `mock` of `std.test`), `quote:` and texts such as `"{f(() => g())}"`. A function that only a macro makes, under a name that it puts together, is unknown to it.
-* Only a call can be written in the short form: `f(() => g() + 1)` stays. So does a step of a pipe, `x |> f(_, () => g())`, because nothing can follow its brackets. So do blocks, `f:` and `f(fn():`, because their last line is the value in one and not in the other.
+* Only a call can stand without a `=>`: `f(() => g() + 1)` becomes `f () => g() + 1`. In a step of a pipe, `x |> f(_, () => g())` stays. So do blocks, `f:` and `f(fn():`, because their last line is the value in one and not in the other.
+* A function with a `=>` keeps its parentheses in the short form, or gets them, where something else than the end of the line, `|>`, a bracket, the `:` of a header or the `else` of a `let` follows,
+  between commas, in `if ... then ... else ...`, and if a pipe or a line break is in it. So `xs.map(x => x + 1).len()` and `[f(x => x), 1]` stay.
 * A type that nobody writes any more may leave an `import` without a use, which `water lint` reports.
 * After an error in `fmt:`, no file is changed. Errors elsewhere in `project.water` do not matter here.
 
-The last release builds the compiler, so its code cannot use forms that are newer. With `WATER_FORMS=keep` in the environment, `water fmt` leaves both forms as they are: use that for `compiler/`. The tests check it in the same way.
+The last release builds the compiler and the site, and has to run what is in `apps/` and `examples/`, so their code cannot use forms that are newer. With `WATER_FORMS=keep` in the environment, `water fmt` leaves both forms as they are: use that for these folders and for the documentation. The tests check it in the same way.
 
 ## Tests
 

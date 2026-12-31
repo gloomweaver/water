@@ -5,6 +5,9 @@ fixes things.
 
 ## Unreleased
 
+* **Functions without parentheses:** A short function that is the last argument needs none, in pipes and in every other call: `data |> .map x => x + 1 |> .filter x => x > 2`,
+  `users.map user => user.name` and `xs.fold(0) (sum, x) => sum + x`. It ends at the next `|>`, or with the line. `water fmt` writes this form, or keeps the parentheses with `calls: "full"` in
+  `project.water`. See [docs/syntax.md](docs/syntax.md#calls-without-parentheses).
 * **Times have a type:** `10.s`, `clock.now()`, timeouts and the times of files are a `Duration` and no `Int` any more, so `clock.sleep(64.kb)` and `clock.sleep(5)` do not compile. `n * 1.ms` makes a time
   of a number, and `t / 1.ms` a number of a time. There are new units: `1.ns`, `5.m` and `2.h`. A time prints as `1m 30s`, `"1m 30s".parse_duration()` reads that, and `std.cli`, `std.log` and `@json`
   take times too. Sizes such as `16.mb` stay an `Int`. `max_age` of `http.Cookie` was in seconds and is a `Duration` too. `water migrate 0.6` changes old code.

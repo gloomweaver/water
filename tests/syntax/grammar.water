@@ -55,6 +55,7 @@ struct Parser:
   used: Int = 0  # the last group that belongs to what is read
   i: Int = 0  # the node in it
   ran: Bool = false  # whether the last operand calls something
+  stops: Bool = false  # whether a pipe ends the function that this is in
   head: Bool = false  # in front of a block that belongs to somebody else
 
   fn count(self) -> Int:
@@ -196,11 +197,11 @@ struct Parser:
   # In a handler: `fn name(a, b):`, or a function with all its types
   fn handler_method(self: inout Self) -> Str | reader.Err:
     let nodes = self.groups[self.g].kids[self.i..]
-    if not re"^id id( angles)? parens".matches(nodes.map(n => n.kind).join(" ")):
+    if nodes[0].text != "fn" or not re"^id id( angles)? parens".matches(nodes.map(n => n.kind).join(" ")):
       return self.method!()
     let i = if nodes[2].kind == "parens" then 2 else 3
     let ps = nodes[i].kids
-    let names = ps.filter(p => p.kids.len() == 1 and p.kids[0].kind == "id" and p.kids[0].text != "self")
+    let names = ps.filter p => p.kids.len() == 1 and p.kids[0].kind == "id" and p.kids[0].text != "self"
     let ends = i + 2 == nodes.len() and nodes[i + 1].kind == "block"
     if names.is_empty():
       return self.method!()
@@ -406,7 +407,7 @@ struct Parser:
     if out.len() == 1 then out[0] else "(union {out.join(" ")})"
   fn one_type(self: inout Self) -> Str | reader.Err:
     if self.has("parens"):
-      return self.only_or_unit!("G003", p => p.type_of!())
+      return self.only_or_unit!("G003") p => p.type_of!()
     if self.has("brackets") and self.groups[self.g].kids[self.i].kids.len() == 1:
       return "(slice {self.only!("G003", p => p.type_of!())?})"
     if self.eat!("cap"):
@@ -584,36 +585,54 @@ struct Parser:
     out
   fn expr(self: inout Self) -> Str | reader.Err:
     return self.pipe!() if self.word(1) != "=>" or not self.has("id") and not self.has("parens")
+    self.short!()
+  fn short(self: inout Self) -> Str | reader.Err:
     let params = if self.has("id") then self.name!()? else self.list!(p => p.name!())?
     self.i += 1
     "(=> ({params}) (do {self.expr!()?}))"
+  # `x => value` or `(x, y) => value` behind a call
+  fn at_short(self) -> Bool:
+    self.word(1) == "=>" and (self.has("id") or self.has("parens"))
+  fn last_short(self: inout Self) -> Str | reader.Err:
+    let from = self.i
+    let g = self.g
+    let was = replace(&self.stops, true)
+    let out = self.short!()?
+    self.stops = was
+    let nodes = self.groups[g].kids
+    for k in from + 1..if self.g == g then self.i else nodes.len():
+      let atom = ["id", "num", "str", "char", "op"].contains(nodes[k].kind)
+      return reader.Err(code: "G005", pos: nodes[k].pos) if atom and nodes[k].pos.line > last_line(nodes[k - 1])
+    "(block {out})"
   # `x |> f(a, _)`
   fn pipe(self: inout Self) -> Str | reader.Err:
     let start = self.pos()
     var out = self.level!(0)?
+    return out if self.stops
     return reader.Err(code: "G017", pos: start) if self.at("|>") and is_change(out)
     while self.eat!("|>"):
       let is_method = self.eat!(".")
       return self.fail("G012") if is_method and not self.has("id")
-      return self.fail("G017") if not self.has("id") or not is_method and self.at("_")
+      return self.fail("G017") if not self.has("id") or not is_method and (self.at("_") or self.at_short())
       var f = if is_method then "(. {out} {self.take!().text})" else self.name!()?
       while not is_method and self.eat!("."):
         return self.fail("G012") if not self.has("id")
         f = "(. {f} {self.take!().text})"
       if self.has("angles"):
         f = self.applied!(f)?
-      return self.fail("G017") if is_method and not self.has("parens")
+      return self.fail("G017") if is_method and not self.has("parens") and not self.at_short()
       var args = ""
       if is_method:
-        out = "(call {f} {self.list!(p => p.arg!())?})"
-      else if self.has("parens"):
+        args = if self.at_short() then "" else self.list!(p => p.arg!())?
+      else if self.has("parens") and not self.at_short():
         let given = self.groups[self.g].kids[self.i].kids
         args = self.list!(p => p.arg!())?
         # `_` is a whole argument, and only one of them.
-        let holes = given.filter(g => is_hole(g.kids)).map(g => g.kids[g.kids.len() - 1].pos)
+        let holes = given.filter(g => is_hole(g.kids)).map g => g.kids[g.kids.len() - 1].pos
         return reader.Err(code: "G017", pos: holes[1]) if holes.len() > 1
-      if not is_method:
-        out = "(|> {out} {f} {args})"
+      if self.at_short():
+        args += " " + self.last_short!()?
+      out = if is_method then "(call {f} {args})" else "(|> {out} {f} {args})"
       while self.eat!("?"):
         out = "(? {out})"
       if self.more():
@@ -647,7 +666,7 @@ struct Parser:
     var sides: [Str] = []
     while operators(3).contains(self.word(0)):
       if not ops.is_empty():
-        let way = [["<", "<="], [">", ">="]].filter(w => w.contains(ops[0]))
+        let way = [["<", "<="], [">", ">="]].filter w => w.contains(ops[0])
         return self.fail("G010") if way.is_empty() or not way[0].contains(self.word(0))
       ops.push!(self.take!().text)
       sides.push!(if ops[ops.len() - 1] == "is" then self.type_of!()? else self.level!(4)?)
@@ -730,14 +749,20 @@ struct Parser:
     var out = if macro_ then self.macro_value!() else self.primary!()?
     var changes = false  # after `.name!`
     while self.more():
-      if self.has("parens"):
+      if self.has("parens") and not (free and self.at_short()):
         var args = self.list!(p => p.arg!())?
-        if not self.head and self.has("block"):
+        if self.at_short():
+          args += " " + self.last_short!()?
+        else if not self.head and self.has("block"):
           args += " (block {self.body!()?})"
         else if self.late():
           args += " (block {self.later!()?})"
         out = "(call {if changes then "(! {out})" else out} {args})"
         changes = false
+        free = false
+        ran = true
+      else if free and self.at_short():
+        out = "(call {out} {self.last_short!()?})"
         free = false
         ran = true
       else if free and (self.late() or not self.head and self.has("block")):
@@ -863,7 +888,7 @@ struct Parser:
   fn arm(self: inout Self) -> Str | reader.Err:
     let nodes = self.groups[self.g].kids
     let n = nodes.len()
-    let arrow = nodes.position(x => x.kind == "op" and x.text == "->")
+    let arrow = nodes.position x => x.kind == "op" and x.text == "->"
     return reader.Err(code: "G004", pos: self.start()) if arrow is None and nodes[n - 1].kind != "block"
     var p = Parser(groups: [reader.Node(kind: "group", pos: self.start(), kids: nodes[0..arrow ?? n - 1])])
     let pattern = p.pattern!()?
@@ -959,6 +984,10 @@ fn is_method_call(nodes: [reader.Node]) -> Bool:
       n = k
       bare = true
       break
+    if nodes[k].text == "=>" and nodes[k].kind == "op":
+      n = k - 1
+      bare = true
+      break
   while n > 1 and nodes[n - 1].kind == "block":
     n -= 1
     bare = true
@@ -971,6 +1000,15 @@ fn is_method_call(nodes: [reader.Node]) -> Bool:
 fn is_hole(nodes: [reader.Node]) -> Bool:
   let last = nodes[nodes.len() - 1]
   last.kind == "id" and last.text == "_" and (nodes.len() == 1 or nodes.len() == 3 and nodes[0].kind == "id" and nodes[1].text == ":")
+
+# Where a node ends, if its lines break as `water fmt` writes them
+fn last_line(n: reader.Node) -> Int:
+  return n.pos.line if n.kids.is_empty()
+  let end = last_line(n.kids[n.kids.len() - 1])
+  let apart = ["parens", "brackets", "braces", "angles", "text"].contains(n.kind) and first_line(n.kids[0]) > n.pos.line
+  end + Int(apart)
+fn first_line(n: reader.Node) -> Int:
+  if n.kids.is_empty() or n.kind != "group" then n.pos.line else first_line(n.kids[0])
 
 # `(& a)`, and not `(& a b)`
 fn is_change(tree: Str) -> Bool:

@@ -264,6 +264,7 @@ struct At:
   end: Int
   joins: Bool = false
   head: Bool = false  # A block after an expression belongs to the statement around it.
+  stops: Bool = false  # A pipe goes on after the function without parentheses that this is in.
 
 fn at_group(gs: [Node], i: Int) -> At:
   At(i: i, end: gs[i].kids.len())
@@ -1329,7 +1330,7 @@ struct Parser:
   fn expr(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
     let pos = here(gs, at)
     let e = self.operators!(gs, &at, lv)?
-    return e if lv > 0 or not sees(gs, at, "|>")
+    return e if lv > 0 or at.stops or not sees(gs, at, "|>")
     self.steps!(gs, &at, e, pos)
   fn operators(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
     if lv == 0:
@@ -1339,16 +1340,38 @@ struct Parser:
         e: Error:
           return e
         ps: [ast.Param]:
-          let arrow = gs[at.i].kids[at.p - 1].pos
-          let e = self.expr!(gs, &at, 0)?
-          let f = Fun(name: Name(s: "fn", pos: pos), params: ps, body: [Stmt(pos: e.pos, kind: e)])
-          return Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true, at: arrow))
+          return self.short!(gs, &at, ps, pos)
     if lv <= NOT and sees(gs, at, "not"):
       let pos = here(gs, at)
       at.p += 1
       return self.binary!(gs, &at, lv, NOT, Expr(pos: pos, kind: ast.Un(op: "not", of: [self.expr!(gs, &at, NOT)?])))
     return self.each!(gs, &at) if lv <= NOT and reader.is_each(gs[at.i].kids, at.p)
     self.binary!(gs, &at, lv, PREFIX, self.prefix!(gs, &at)?)
+
+  # `value` after `x =>`
+  fn short(self: inout Self, gs: [Node], at: inout At, ps: [ast.Param], pos: Pos, out: cap Expansion) -> Expr | Error:
+    let arrow = gs[at.i].kids[at.p - 1].pos
+    let e = self.expr!(gs, &at, 0)?
+    let f = Fun(name: Name(s: "fn", pos: pos), params: ps, body: [Stmt(pos: e.pos, kind: e)])
+    Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true, at: arrow))
+  # `x => value` as the last argument of the call in front of it. It ends in front of a `|>`.
+  fn short_arg(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [ast.Arg] | Error:
+    let pos = here(gs, at)
+    let ns = gs[at.i].kids
+    let from = at.p
+    match self.short_params(gs, &at):
+      None -> []
+      e: Error -> e
+      ps: [ast.Param]:
+        let i = at.i
+        let was = replace(&at.stops, true)
+        let e = self.short!(gs, &at, ps, pos)?
+        at.stops = was
+        for k in from + 1..if at.i == i then at.p else ns.len():
+          # Such a line starts with an operator. What a macro made has a mark, and no lines.
+          if ns[k].kind <= reader.OP and ns[k].mark == 0 and ns[k].pos.line > reader.last_line(ns[k - 1]):
+            return reader.fail("G005", ns[k].pos, "a function without parentheses stays on one line; write `f(x => ...)`, or start this line with `|>` to go on with the value of the call")
+        [ast.Arg(value: e, block: true)]
 
   # `all x in items: condition`, or `any`, also with several names. The condition takes everything to its right.
   fn each(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
@@ -1387,7 +1410,7 @@ struct Parser:
     if eat(gs, &at, "."):
       let e = self.dot_step!(gs, &at, a)?
       return tried(gs, &at, e)
-    if not is_kind(gs, at, reader.ID) or sees(gs, at, "_"):
+    if not is_kind(gs, at, reader.ID) or sees(gs, at, "_") or is_at(gs, at, 1, "=>"):
       return wrong(gs, at, "G017", "a step of a pipe is a function, as in `x |> f`, `x |> f(a)` or `x |> f(a, _)`, or a method: `x |> .f()`")
     let first = gs[at.i].kids[at.p]
     var of = Expr(pos: first.pos, kind: name(gs, &at)?)
@@ -1401,7 +1424,7 @@ struct Parser:
     if is_kind(gs, at, reader.ANGLES):
       of = Expr(pos: first.pos, kind: ast.Inst(of: [of], types: self.ty_args!(gs, &at)?))
     var c = ast.Call(of: [of], args: [ast.Arg(value: a)], at: pipe, piped: ast.FIRST)
-    if is_kind(gs, at, reader.PARENS):
+    if is_kind(gs, at, reader.PARENS) and not is_at(gs, at, 1, "=>"):
       let t = gs[at.i].kids[at.p]
       at.p += 1
       c.at = t.pos
@@ -1415,6 +1438,7 @@ struct Parser:
           c.args[0].at = given[i].at
           continue
         c.args.push!(given[i])
+    c.args.append!(self.short_arg!(gs, &at)?)
     tried(gs, &at, Expr(pos: first.pos, kind: c))
   # `.f(b)`, a method of `a`. The dot is behind the cursor.
   fn dot_step(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:
@@ -1424,10 +1448,18 @@ struct Parser:
     var of = Expr(pos: m.pos, kind: ast.Member(of: [a], name: m.text, at: m.pos))
     if is_kind(gs, at, reader.ANGLES):
       of = Expr(pos: m.pos, kind: ast.Inst(of: [of], types: self.ty_args!(gs, &at)?))
-    return wrong(gs, at, "G017", "a method in a pipe is called with parentheses, and changes nothing: `x |> .f()`") if not is_kind(gs, at, reader.PARENS)
-    let t = gs[at.i].kids[at.p]
-    at.p += 1
-    Expr(pos: m.pos, kind: ast.Call(of: [of], args: self.args!(t.kids)?, at: t.pos))
+    var c = ast.Call(of: [of], args: [], at: m.pos)
+    let called = is_kind(gs, at, reader.PARENS) and not is_at(gs, at, 1, "=>")
+    if called:
+      let t = gs[at.i].kids[at.p]
+      at.p += 1
+      c.at = t.pos
+      c.args = self.args!(t.kids)?
+    let last = self.short_arg!(gs, &at)?
+    if not called and last.is_empty():
+      return wrong(gs, at, "G017", "a method in a pipe is called with parentheses, and changes nothing: `x |> .f()`")
+    c.args.append!(last)
+    Expr(pos: m.pos, kind: c)
 
   # Goes on after `a`, which is an operand of level `have`, while there are operators of level `lv` and above.
   fn binary(self: inout Self, gs: [Node], at: inout At, lv: Int, have: Int, a: sink Expr, out: cap Expansion) -> Expr | Error:
@@ -1551,7 +1583,7 @@ struct Parser:
       return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Member(of: [a], name: member.text, at: member.pos)))
     a
 
-  # `f g(x)` and `f(a) g(x)`, where `f` gets `() => g(x)` as its last argument, and `f:` with a block. This is how far `catch` reaches, too.
+  # `f x => value`, `f g(x)` and `f(a) g(x)`, where `f` gets `() => g(x)` as its last argument, and `f:` with a block. This is how far `catch` reaches, too.
   fn late(self: inout Self, gs: [Node], at: inout At, f: Expr, out: cap Expansion) -> Expr? | Error:
     let called = f.kind is ast.Call
     return None if not (called or f.kind is Name or f.kind is ast.Member or f.kind is ast.Inst)
@@ -1562,8 +1594,10 @@ struct Parser:
       _ -> before.kind != reader.PARENS
     return None if not open
     let t = gs[at.i].kids[at.p]
-    var args = []
-    if not called and not at.head and t.kind == reader.BLOCK:
+    var args = self.short_arg!(gs, &at)?
+    if not args.is_empty():
+      ()
+    else if not called and not at.head and t.kind == reader.BLOCK:
       let g = Fun(name: Name(s: BLOCK, pos: f.pos), body: self.body!(gs, &at)?)
       args.push!(ast.Arg(value: Expr(pos: f.pos, kind: ast.Lambda(fun: [g], short: true)), block: true))
     else:
@@ -1572,7 +1606,7 @@ struct Parser:
       let e = self.prefix!(gs, &at)?
       if not runs(e):
         at.p = from
-        return wrong(gs, at, "G005", "what follows a function without parentheses is a call that it makes later, as in `f g(x)`; write `f(x)` to pass a value")
+        return wrong(gs, at, "G005", "what follows a function without parentheses is a function, as in `f x => x + 1`, or a call that it makes later, as in `f g(x)`; write `f(x)` to pass a value")
       let g = Fun(name: Name(s: LATE, pos: e.pos), body: [Stmt(pos: e.pos, kind: e)])
       args.push!(ast.Arg(value: Expr(pos: e.pos, kind: ast.Lambda(fun: [g], short: true)), block: true))
     let c = f.kind

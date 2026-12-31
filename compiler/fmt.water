@@ -126,6 +126,14 @@ fn blocks(n: reader.Node, all: Rules, into: inout Rules):
   for k in n.kids:
     blocks(k, all, &into)
 
+# Brackets with the names of a function behind a call, as in `f (a, b) => a + b`
+fn names(n: reader.Node, into: inout Map<Str, Bool>):
+  for i in 0..n.kids.len():
+    let k = n.kids[i]
+    if i > 0 and i + 1 < n.kids.len() and k.kind == reader.PARENS and n.kids[i + 1].is_op("=>"):
+      into.set!(place(k.pos.line, k.pos.col), true)
+    names(k, &into)
+
 # `rules` are those of the macros from other modules.
 fn format(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
   var out = once(source, others, prefs)?
@@ -157,6 +165,7 @@ fn once(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
   var all = others
   rules(was.top.kids, -1, &all)
   var o = Out(prefs: prefs)
+  names(was.top, &o.names)
   if all.len() > 0:
     blocks(was.top, all, &o.rules)
     o.lines = src.split("\n")
@@ -275,6 +284,7 @@ struct Out:
   rules: Rules = Map<Str, Rule>()
   lines: [Str] = []  # of the source, if there are rules
   rule: Rule = Rule()  # for the next block
+  names: Map<Str, Bool> = Map()  # where brackets are that no call has
   # While `skips` is not 0, a block that only moves is open: how many blocks are, the line of the first `:` and the last line.
   skips: Int = 0
   colon: Int = 0
@@ -347,7 +357,7 @@ struct Out:
         let space = match self.last:
           # `{ {` must not become `{{`, which stands for a brace in a text.
           TIGHT -> self.opener and t == "{{" and self.text.ends_with("{{")
-          NAME | CLOSER | NUM_DOT -> false
+          NAME | CLOSER | NUM_DOT -> self.names.has(place(pos.line, pos.col))
           TEXT -> t != "[" and t != "<"
           _ -> t != "<"
         self.inner!(pos, space)

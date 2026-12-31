@@ -22,7 +22,7 @@ test "a crash in read breaks nothing" (sync: cap Sync):
   for _ in 0..3:
     assert why(catch peek(words, 5)) == "index 5 is out of range for length 1"
   assert sync.read(words, xs => xs) == ["one 1"]
-  sync.write(words, xs => xs.push!("two"))
+  sync.write(words) xs => xs.push!("two")
   assert sync.read(words, xs => xs.len()) == 2
 
 test "a crash in write breaks the lock until set" (sync: cap Sync):
@@ -33,7 +33,7 @@ test "a crash in write breaks the lock until set" (sync: cap Sync):
     assert why(catch half(words, 0)).contains("`sync.set` puts in a new one")
   sync.set(words, ["new {3}"])
   assert sync.read(words, xs => xs) == ["new 3"]
-  sync.write(words, xs => xs.push!("more"))
+  sync.write(words) xs => xs.push!("more")
   assert sync.read(words, xs => xs.len()) == 2
 
 test "the same for lock" (sync: cap Sync):
@@ -43,7 +43,7 @@ test "the same for lock" (sync: cap Sync):
     panic("on purpose")
   )
   assert why(r) == "on purpose"
-  assert why(catch sync.lock(n, xs => xs.len())).starts_with("the value in this lock may be half changed")
+  assert why(catch sync.lock(n) xs => xs.len()).starts_with("the value in this lock may be half changed")
   sync.set(n, [5])
   assert sync.lock(n, xs => xs) == [5]
 
@@ -78,13 +78,13 @@ fn sends(ch: Chan<Int>):
   let _ = ch.send(1)
 fn starts():
   with scope = Scope.default()
-  scope.spawn(() => ())
+  scope.spawn () => ()
 test "waiting inside is a crash, also when it would not wait" (sync: cap Sync):
   let ch = Chan.new<Int>(5)
   let n = RwLock.new(1)
-  assert why(catch sync.read(n, x => sends(ch))).starts_with("`send` can wait, and the function that opens this lock must not")
-  assert why(catch sync.read(n, x => ch.recv() ?? 0)).starts_with("`recv` can wait")
-  assert why(catch sync.read(n, x => starts())).starts_with("a scope waits for its tasks")
+  assert why(catch sync.read(n) x => sends(ch)).starts_with("`send` can wait, and the function that opens this lock must not")
+  assert why(catch sync.read(n) x => ch.recv() ?? 0).starts_with("`recv` can wait")
+  assert why(catch sync.read(n) x => starts()).starts_with("a scope waits for its tasks")
   assert sync.read(n, fn(x: Int) -> Bool:
     ch.try_send(x) is ()
   )
@@ -123,14 +123,14 @@ fn sold(seed: Int, at_once: Bool, sync: cap Sync) -> Int:
   let stock = Mutex.new(1)
   let sold = Mutex.new(0)
   two(seed, at_once, stock, sold)
-  sync.lock(sold, n => n)
+  sync.lock(sold) n => n
 fn two(seed: Int, at_once: Bool, stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
   with scope = sched.scope(sched.Random.new(seed), 1)
   scope.spawn both(at_once, stock, sold)
 fn both(at_once: Bool, stock: Mutex<Int>, sold: Mutex<Int>, sync: cap Sync):
   with scope = Scope.default()
   for _ in 0..2:
-    scope.spawn(() => if at_once then buy_at_once(stock, sold) else buy(stock, sold))
+    scope.spawn () => if at_once then buy_at_once(stock, sold) else buy(stock, sold)
 
 # This takes 3 seconds, and much longer beside many other programs.
 @timeout(300.s)

@@ -565,7 +565,7 @@ struct Prover:
   fn names_type(self: inout Self, item: Ast, path: [Str]) -> Type:
     let ns = parts(item)
     let of = ns[1].text()
-    let all = ns[ns.len() - 1].groups().map(g => name_type(item, of, parts(g)[0].text()))
+    let all = ns[ns.len() - 1].groups().map g => name_type(item, of, parts(g)[0].text())
     for t in all:
       return t if path.len() > 1 and path[path.len() - 2] == of and t.names[0] == "{of}.{path[path.len() - 1]}"
     self.union_type!(all)
@@ -670,13 +670,13 @@ struct Prover:
     s
   fn without_failures(self: inout Self, v: Val, n: Ast) -> Val:
     return v if v.t.kind != UNION
-    let left = v.t.parts.filter(x => not x.fails)
+    let left = v.t.parts.filter x => not x.fails
     return unit() if left.is_empty()
     let t = self.union_type!(left)
     self.as_type!(v, t, n)
   fn only_failures(self: inout Self, v: Val, n: Ast) -> Val:
     return v if v.t.kind != UNION
-    let left = v.t.parts.filter(x => x.fails)
+    let left = v.t.parts.filter x => x.fails
     return unit() if left.is_empty()
     let t = self.union_type!(left)
     self.as_type!(v, t, n)
@@ -740,9 +740,10 @@ struct Prover:
 
   # ---- expressions
 
-  fn value(self: inout Self, ns: [Ast], want: Type?) -> Val:
-    if ns.is_empty():
-      Ast.error(Ast.group(ns), "a proof expects a value here")
+  fn value(self: inout Self, line: [Ast], want: Type?) -> Val:
+    if line.is_empty():
+      Ast.error(Ast.group(line), "a proof expects a value here")
+    let ns = with_brackets(line)
     var i = 0
     let v = self.expr!(ns, &i, 0, want)
     if i < ns.len():
@@ -951,7 +952,7 @@ struct Prover:
     if t.key == "Duration":
       t = KIND_INT
     if t.kind == UNION:
-      let ints = t.parts.filter(x => x.kind == INT)
+      let ints = t.parts.filter x => x.kind == INT
       t = if ints.len() == 1 then ints[0] else KIND_INT
     Val(t: if t.kind == INT then t else KIND_INT, s: decimal(s))
   fn local(self, name: Str) -> Int:
@@ -1076,7 +1077,7 @@ struct Prover:
       s = "(store {s} {i} {items[i].s})"
     let v = list_from(t, s, "{items.len()}")
     let out = self.keep!(v)
-    let bytes = items.map(x => x.s.parse_int() ?? -1)
+    let bytes = items.map x => x.s.parse_int() ?? -1
     if e.key == "U8" and bytes.all(b => 0 <= b <= 255):
       self.bytes.set!(out.s, bytes.map(b => U8(b)).text())
     out
@@ -1099,7 +1100,7 @@ struct Prover:
         let v = self.value!(ns, None)
         out.push!(Arg(label: label, v: v, place: Place(at: -1)))
     # Without a `_`, it is the first argument.
-    var all = piped.map(v => Arg(label: "", v: v, place: Place(at: -1)))
+    var all = piped.map v => Arg(label: "", v: v, place: Place(at: -1))
     all.append!(out)
     all
   # A name that is no variable, with the arguments behind it
@@ -1221,7 +1222,7 @@ struct Prover:
         for a in args:
           if (is_word(fs, 0, a.label) or a.label == "") and is_word(fs, 1, ":"):
             learn(&binds, fs[2..], a.v.t)
-      types = binds.map(b => b.t)
+      types = binds.map b => b.t
       if types.any(t => t.kind == FUN):
         no(n, "a value whose type parameters nothing shows")
     let t = self.declared!(item, types, n)
@@ -1535,7 +1536,7 @@ struct Prover:
     "(forall (({q} Int)) (=> {inside(q, len_of(p))} (= {item_of(v, "(+ {at} {q})").s} {item_of(p, q).s})))"
   fn text_method(self: inout Self, name: Ast, m: Str, v: Val, args: [Arg]) -> Val:
     let size = self.length(v)
-    let given = args.map(a => a.v)
+    let given = args.map a => a.v
     match m:
       "len" -> int(size)
       "is_empty" -> boolean("(= {size} 0)")
@@ -1659,7 +1660,7 @@ struct Prover:
     let ns = parts(item)
     let name = ns[1].text()
     var i = 2
-    var names: [Bind] = own.map(t => Bind(name: "Self", t: t))
+    var names: [Bind] = own.map t => Bind(name: "Self", t: t)
     for t in own:
       for k in 0..t.given.len():
         names.push!(Bind(name: parts(parts(t.item[0])[2].groups()[k])[0].text(), t: t.given[k]))
@@ -1697,7 +1698,7 @@ struct Prover:
       let colon = find_word(ps, 0, ":")
       if colon >= 0:
         learn(&binds, type_part(ps[colon + 1..]), args[at].v.t)
-    names.append!(binds.filter(b => b.t.kind != FUN))
+    names.append!(binds.filter b => b.t.kind != FUN)
     let before = self.names
     self.names = names
     var vars = []
@@ -2220,6 +2221,32 @@ fn written(ns: [Ast]) -> Str:
 # Whether `all x in` or `any x in` is at `i`
 fn is_each(ns: [Ast], i: Int) -> Bool:
   (is_word(ns, i, "all") or is_word(ns, i, "any")) and i + 2 < ns.len() and ns[i + 1].kind() == "ident" and is_word(ns, i + 2, "in")
+# `f(a) x => b |> g` as `f(a, x => b) |> g`
+fn with_brackets(ns: [Ast]) -> [Ast]:
+  var row = ns
+  var i = 1
+  while i + 1 < row.len():
+    let called = is_kind(row, i - 1, "parens")
+    let before = row[i - 1]
+    let calls = called and i > 1 or before.kind() == "angles" or before.kind() == "ident" and not ["then", "else", "and", "or", "not", "in", "is", "return"].contains(before.text())
+    if calls and is_word(row, i + 1, "=>") and (row[i].kind() == "ident" or is_kind(row, i, "parens")):
+      let end = short_end(row, i + 2)
+      var args: [Ast] = if called then before.groups() else []
+      args.push!(Ast.group(row[i..end]))
+      row = [..row[0..if called then i - 1 else i], Ast.parens(args), ..row[end..]]
+    i += 1
+  row
+# Where the value of a function without brackets ends, which begins at `from`
+fn short_end(ns: [Ast], from: Int) -> Int:
+  var ifs = 0
+  for i in from..ns.len():
+    let w = word(ns[i])
+    return i if w == "|>" or ifs == 0 and (w == "then" or w == "else")
+    if w == "if":
+      ifs += 1
+    else if w == "else":
+      ifs -= 1
+  ns.len()
 # Whether a declaration is the one that a name in this file means
 fn is_same(item: Ast, name: Ast) -> Bool:
   let x = Ast.resolve(name)
