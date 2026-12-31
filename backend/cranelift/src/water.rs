@@ -30,6 +30,9 @@ pub enum Lane { B, H, W, L, S, D }
 #[allow(dead_code)]
 pub enum Ins<'a> {
     Alloc(u32, u32),
+    /// The use of what `Alloc` gave begins or ends.
+    Begin(u32),
+    End(u32),
     Bin(u32, Class, Bin, Val<'a>, Val<'a>),
     Un(u32, Class, Un, Val<'a>),
     Vec(u32, Class, Vop, Lane, Val<'a>, Option<Val<'a>>),
@@ -265,6 +268,11 @@ fn instruction<'a>(p: &mut P<'a>, f: &mut F<'a>, ins: &mut Vec<Ins<'a>>, ret: Op
     }
     Ok(Some(match p.word() {
         "call" => { let (to, args) = call(p, f)?; ins.push(Ins::Call(None, to, args)); return Ok(None); }
+        op @ ("begin" | "end") => {
+            let Val::Reg(r) = f.val(p)? else { return p.err(format!("`{op}` needs what `alloc8` gave")); };
+            ins.push(if op == "begin" { Ins::Begin(r) } else { Ins::End(r) });
+            return Ok(None);
+        }
         "blit" => { let a = f.val(p)?; p.need(b',')?; let b = f.val(p)?; p.need(b',')?; let n = p.size()?; ins.push(Ins::Blit(a, b, n)); return Ok(None); }
         "ret" => { p.blank(); let v = if p.peek() == b'\n' { None } else { Some(f.val(p)?) }; if v.is_some() != ret.is_some() { return p.err("this `ret` does not fit the function"); } End::Ret(v) }
         "hlt" => End::Hlt,

@@ -95,6 +95,8 @@ A block without one of them continues with the next.
 ## Memory
 
 - `%p =l alloc8 N`: `N` bytes on the stack, aligned to 8, until the function returns. Only in `@start`. The content is unknown.
+- `begin %p`, `end %p`: the function uses the bytes at `%p`, which `alloc8` gave, only between these two, and they are unknown again after `begin`. The code between
+  them stands in one piece. Another `end` may follow for code that jumps over the first one. A backend can give the same bytes to several of them, or ignore this.
 - `loadsb` `loadub` `loadsh` `loaduh` `loadsw` `loaduw` `loadl` `loads` `loadd`: the smaller ones extend to the class of the result.
 - `loadn`: like `loadl`, for a length. It is from 0 to 2^47 - 1, and a backend can use that.
 - `storeb` `storeh` `storew` `storel` `stores` `stored` `VALUE, ADDRESS`: the smaller ones store the lowest bits.

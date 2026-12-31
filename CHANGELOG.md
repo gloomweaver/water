@@ -58,6 +58,8 @@ fixes things.
 * `build --release` is several times faster for large programs, and faster still after a small change: it compiles a program in parts, and only those that changed. See
   [docs/details.md](docs/details.md).
 * `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
+* The branches of an `if` or a `match` share their room on the stack, because only one of them runs. A function with hundreds of branches needs no more than one with a few, so
+  tasks take less memory, and a server with many `routes` makes a smaller program.
 * A small function that calls itself, such as a recursive `fib`, is up to 2.5 times as fast in release builds, and its calls can go deeper.
 * Programs of `water run` and `build` are faster where they pass on texts and slices, because Cranelift keeps small values in registers.
 * `std.regex` and SHA-512 check once where they read several bytes next to each other, which makes them 10 to 20% faster in release builds.

@@ -1871,6 +1871,7 @@ struct Branch:
   v: V
   dead: Bool
   after: Str  # the label behind it
+  slots: [Str]
 struct Fork:
   pre: Str
   place: Str  # what a debugger shows for the code between the branches
@@ -1878,13 +1879,15 @@ struct Fork:
   moved: [emit.Moved]
   after: [emit.Moved]
   mix: Int = -1  # as in `emit.Gen`
+  slots: [Str]  # of the code before
   done: [Branch] = []
 
 fn fork(g: inout Gen) -> Fork:
   let pre = replace(&g.fs[g.top].body, "")
   g.fs[g.top].dead = false
   let moved = g.fs[g.top].moved
-  Fork(pre: pre, place: g.fs[g.top].place, cleanups: g.fs[g.top].cleanups, moved: moved, after: moved)
+  let slots = replace(&g.fs[g.top].slots, [])
+  Fork(pre: pre, place: g.fs[g.top].place, cleanups: g.fs[g.top].cleanups, moved: moved, after: moved, slots: slots)
 # Ends one alternative. The code since the last call belongs to it.
 fn end_branch(g: inout Gen, x: inout Fork, value: sink V, w: Int, after: Str):
   let dead = g.fs[g.top].dead or value.t == NEVER
@@ -1895,7 +1898,8 @@ fn end_branch(g: inout Gen, x: inout Fork, value: sink V, w: Int, after: Str):
   g.fs[g.top].cleanups = x.cleanups
   g.fs[g.top].moved = x.moved
   let body = replace(&g.fs[g.top].body, "")
-  x.done.push!(Branch(body: body, v: v, dead: dead, after: after))
+  let slots = replace(&g.fs[g.top].slots, [])
+  x.done.push!(Branch(body: body, v: v, dead: dead, after: after, slots: slots))
   debug.go_back(&g, x.place)
   g.fs[g.top].dead = false
 fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Error:
@@ -1923,10 +1927,15 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
       if not d.dead and d.v.life > 0 and d.v.life != life:
         g.fs[g.top].tied.push!(d.v.life)
   let empty = t == UNIT or t == NEVER
+  g.fs[g.top].slots = x.slots
   let slot = if not empty then g.slot_for!(t) else "0"
   g.fs[g.top].body = x.pre
   var reg = 0
+  # Only one branch runs, so they can share their places on the stack, unless the result has an address of one.
+  let share = empty or not g.ts.on_stack(t)
   for d in x.done:
+    if share:
+      marks(&g, "begin", d.slots)
     g.fs[g.top].body += d.body
     if not d.dead and not empty:
       if g.fs[g.top].mixed.on and d.v.t == STR and t != STR and d.v.shared == OWN and d.v.life > 0:
@@ -1945,10 +1954,16 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
       g.store!(t, v.r, slot)
       if borrows:
         g.store_int!("0", g.add!(slot, 16))
+    if share and not d.dead:
+      marks(&g, "end", d.slots)
     g.jmp!(end)
-    if d.after != "":
-      g.place!(d.after)
-  g.place!(end)
+    g.place!(if d.after != "" then d.after else end)
+    # Code that leaves the branch in its middle comes here, too.
+    if share:
+      marks(&g, "end", d.slots)
+    else:
+      for s in d.slots:
+        g.fs[g.top].slots.push!(s)
   debug.go_back(&g, x.place)
   g.fs[g.top].dead = all_dead
   return never() if all_dead
@@ -1957,6 +1972,11 @@ fn merge(g: inout Gen, p: Prog, x: Fork, end: Str, w: Int, pos: Pos) -> V | Erro
     let v = g.val(t, r, reg)
     return g.temp!(v)
   g.lent(t, r, reg, shared, life, false)
+
+# Says where the use of these places on the stack begins or ends.
+fn marks(g: inout Gen, what: Str, slots: [Str]):
+  for s in slots:
+    g.o!("{what} {s}")
 
 # What a `let` around this said about `Mixed`, for its own branches only
 fn takes_mix(g: inout Gen, want: Int) -> Int:

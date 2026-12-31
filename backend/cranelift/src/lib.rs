@@ -194,7 +194,7 @@ impl<'a> Tr<'a, '_> {
         for b in &f.blocks {
             for i in &b.ins {
                 match i {
-                    Ins::Alloc(..) => {}
+                    Ins::Alloc(..) | Ins::Begin(_) | Ins::End(_) => {}
                     Ins::Bin(r, _, _, x, y) => if at[*r as usize].is_none() { escape(x); escape(y); },
                     Ins::Un(_, _, _, x) => escape(x),
                     Ins::Vec(_, _, _, _, x, y) => { escape(x); if let Some(y) = y { escape(y); } }
@@ -215,7 +215,26 @@ impl<'a> Tr<'a, '_> {
             let clash = s.parts.iter().any(|p| o < p.0 + p.1.bytes() as i32 && p.0 < o + t.bytes() as i32);
             if clash || o < 0 || o as u32 + t.bytes() > s.size { s.memory = true; } else { s.parts.push((o, t, None)); }
         }
+        // Slots that are never in use at the same time share a room. The code between a `Begin` and its first `End` stands in one piece.
+        let mut rooms: Vec<(u32, Vec<usize>)> = vec![];
+        let (mut free, mut open): (Vec<usize>, HashMap<u32, usize>) = (vec![], HashMap::new());
+        for i in f.blocks.iter().flat_map(|b| &b.ins) {
+            let (Ins::Begin(r) | Ins::End(r)) = i else { continue };
+            let Some((s, 0)) = at[*r as usize] else { continue };
+            if !self.slots[s as usize].memory { continue; }
+            if let Ins::End(_) = i { free.extend(open.remove(&s)); continue; }
+            let size = self.slots[s as usize].size;
+            // The smallest one that is large enough, or else the largest one grows.
+            let best = (0..free.len()).min_by_key(|k| { let n = rooms[free[*k]].0; if n >= size { (0, n) } else { (1, u32::MAX - n) } });
+            let k = match best { Some(k) => free.swap_remove(k), None => { rooms.push((0, vec![])); rooms.len() - 1 } };
+            rooms[k].0 = rooms[k].0.max(size); rooms[k].1.push(s as usize); open.insert(s, k);
+        }
+        for (size, all) in rooms {
+            let room = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+            for s in all { self.slots[s].slot = Some(room); }
+        }
         for s in &mut self.slots {
+            if s.slot.is_some() { continue; }
             if s.memory { s.slot = Some(self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, s.size, 3))); }
             else { for p in &mut s.parts { p.2 = Some(self.b.declare_var(p.1)); } }
         }
@@ -316,7 +335,7 @@ impl<'a> Tr<'a, '_> {
         flags.set_notrap();
         let exact = self.exact.take();
         match i {
-            Ins::Alloc(..) => {}
+            Ins::Alloc(..) | Ins::Begin(_) | Ins::End(_) => {}
             Ins::Bin(r, c, op, x, y) => {
                 let t = class(*c);
                 if let Bin::Over(k, signed) = op {

@@ -222,53 +222,17 @@ macro routes(head, body):
     for k in 0..lines.len() - 1 - at:
       lines.swap!(lines.len() - 1 - k, lines.len() - 2 - k)
   var top = []
-  var gives = []
   for i in 0..head.len():
     top.push!(head.at(i))
-    if i > 2:
-      gives.push!(head.at(i))
-  # What a handler takes, and how it is passed on. Capabilities come last.
-  var takes = []
-  var gets = []
-  var caps = []
-  var cap_names = []
-  for g in head.at(1).groups():
-    let mode = if g.len() > 2 then g.at(2).text() else ""
-    if mode == "cap":
-      caps.push!(g)
-      cap_names.push!(g.at(0))
-    else:
-      takes.push!(g)
-      gets.push!(if mode == "inout" then changed(g.at(0)) else g.at(0))
-  # A function keeps room on the stack for the values of all its handlers, although only one of them runs. So a few of them share one.
-  let size = 16
-  var groups = []
-  var tops = []
-  var from = 0
-  while from < lines.len():
-    let end = min(from + size, lines.len())
-    var arms = []
-    for i in from..end:
-      let l = lines[i]
-      let lets = l.lets
-      let value = l.value
-      arms.push!(quote:
-        $i:
-          $..lets
-          $value
-      )
-    let k = tops.len()
-    let name = Ast.ident("handlers{k + 1}")
-    groups.push!(quote:
-      fn $name(route: Int, $..takes, path: Str, coded: Bool, $..caps) -> $..gives:
-        match route:
-          $..arms
-          _ -> panic("a route is missing")
+  var arms = []
+  for i in 0..lines.len():
+    let lets = lines[i].lets
+    let value = lines[i].value
+    arms.push!(quote:
+      $i:
+        $..lets
+        $value
     )
-    tops.push!(quote:
-      $k -> $name(route, $..gets, path, coded, $..cap_names)
-    )
-    from = end
   var at = []
   for i in 0..lines.len():
     at.push!(i)
@@ -280,20 +244,15 @@ macro routes(head, body):
       let end = 0
       $..tests
       no_route(method, allow)
-    $..groups
     fn $..top:
       # `path` and the holes are not copied, unless something has to be decoded.
       let length = plain_end($req.url)
       let coded = length < 0
       let path = if coded then plain($req.url) else $req.url[0..length]
       let route = choose(path, $req.method)?
-      match route / $size:
-        $..tops
+      match route:
+        $..arms
         _ -> panic("a route is missing")
-
-fn changed(x: Ast) -> Ast:
-  quote:
-    &$x
 
 # Statements that look at part `n` and those after it. All of `lines` have the same parts before that, and `end` is where these end. A check that
 # fails goes on to the next one, which is less specific, and that is why nothing here needs an `else`.

@@ -215,6 +215,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "init" -> init(set)
     "usage" -> usage(set)
     "missing" -> missing(j, set)
+    "arms" -> many_arms(j, set, w)
     "size" -> size(set, w)
     "parts" -> in_parts(set)
     "small" -> small(j, set)
@@ -437,10 +438,22 @@ fn options(jobs: inout [Job], set: Setup):
   jobs.push!(Job(kind: "usage", name: "water without a command"))
   for b in set.backends:
     jobs.push!(Job(kind: "missing", name: "a C library that is missing", src: b))
+    if b != "qbe":
+      jobs.push!(Job(kind: "arms", name: "a `match` with many arms needs little stack", src: b))
 # The extension for VS Code looks for `lsp` in this text. It has to come without a project too.
 fn usage(set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, [], [], "")?
   if (o.out + o.err).contains("\n  lsp ") then "" else "  {o.out}{o.err}"
+# Only one arm of a `match` runs, so 100 of them need no more of the stack than one. A task has 1 MiB, which is enough for 200 calls then.
+fn many_arms(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let file = "{set.dir}/arms{w}.water"
+  var src = "struct R:\n  a: Int\n  s: Str\n  t: Str\nfn make(n: Int, s: Str) -> R:\n  R(a: n, s: s, t: \"{{n}}\")\nfn pick(k: Int, s: Str) -> Str:\n  match k:\n"
+  for i in 0..100:
+    src += "    {i}:\n      let r = make({i}, s)\n      let q = make(r.a + 1, r.t)\n      \"{{r.s}}{{q.t}}\"\n"
+  src += "    _ -> pick(k - 1, s)[0..1] + \"!\"\nfn main(io: cap Stdio):\n  with scope = Scope.default()\n  scope.spawn(fn():\n    io.print(pick(300, \"a\"))\n  )\n"
+  sys.fs.write(file, src)?
+  let o = water(set, [], ["run", "--backend=" + j.src, file], "")?
+  if o.code == 0 and o.out == "a!\n" then "" else "  got {o.code} {o.out}{o.err}"
 # The linker's own words say little to somebody who forgot `-l`.
 fn missing(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/missing-" + j.src
