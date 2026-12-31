@@ -34,6 +34,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of 
 | `repeat(n)` | a new list, `n` times the same items: `[0].repeat(100)` |
 | `join(sep)` | for texts: all in one |
 | `text()` | for bytes: the text |
+| `[a, ..xs, b]` | a new list with all items of `xs` between two others |
 | `push!(x)`, `append!(ys)`, `pop!()`, `swap!(i, j)`, `clear!()` | change the list itself |
 
 ```water

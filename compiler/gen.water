@@ -1441,6 +1441,7 @@ fn limit_rule(kind: Int, e: Expr) -> Expr | Error:
     let why = rules.rule_error(kind, reader.unescape(x.text))
     return fail("E133", e.pos, why + ": " + x.text) if why != ""
     return e
+  return fail("E133", e.pos, "a limit says each of its rules, so `..` cannot stand here") if is_all_of(e)
   var parts = [e]
   if x is ast.Joined:
     parts = x.parts
@@ -1631,6 +1632,7 @@ fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> V | Error:
       fail("E104", pos, "`&` marks an argument that a call changes")
 
 fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
+  return joined_lists(&g, p, xs, w, pos) if xs.any(is_all_of)
   var lists = []
   if w >= 0:
     let ms = g.ts.members(w)
@@ -1675,6 +1677,29 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
   g.leave_call!()
   let v = g.val(t, l, reg)
   g.temp!(v)
+
+fn is_all_of(e: Expr) -> Bool:
+  let x = e.kind
+  x is ast.Un and x.op == ".."
+# `[a, ..xs, b]` is a block: a variable with `[a]`, then `append!(xs)` and `push!(b)`, and the variable as its value.
+fn joined_lists(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
+  var lists: [Int] = []
+  if w >= 0:
+    lists = g.ts.members(w).filter(m => g.ts.kind(m) == LIST)
+  let first = xs.position(is_all_of) ?? 0
+  # The name stands in the error for a list that nothing says the type of.
+  let n = Name(s: "[]", mark: -1, pos: pos)
+  let made = Expr(pos: pos, kind: n)
+  let ty = if lists.len() == 1 then ast.Ty(kind: lists[0]) else None
+  var body = [Stmt(pos: pos, kind: ast.Let(changes: true, name: n, ty: ty, value: Expr(pos: pos, kind: ast.ListOf(items: xs[0..first]))))]
+  for x in xs[first..xs.len()]:
+    let k = x.kind
+    let all = k is ast.Un and k.op == ".."
+    let what = if k is ast.Un and all then k.of[0] else x
+    let to = Expr(pos: x.pos, kind: ast.Member(of: [made], name: if all then "append" else "push", at: x.pos))
+    body.push!(Stmt(pos: x.pos, kind: Expr(pos: x.pos, kind: ast.Call(of: [to], args: [ast.Arg(value: what)], changes: true))))
+  body.push!(Stmt(pos: pos, kind: made))
+  block(&g, p, body, w)
 
 # A value that is known when the program is compiled, as it is in memory. Lists of such values are a part of the program and are not made
 # again each time. What this cannot do goes the usual way, which also has the error messages.

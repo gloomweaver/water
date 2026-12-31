@@ -311,7 +311,7 @@ Precedence from loosest (0) to tightest (14):
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
 ```ebnf
-primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {expr} ']'
+primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | '[' {['..'] expr} ']'
           | if | match | lambda | short | quote | macrovalue | catch
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
@@ -331,6 +331,7 @@ quote     = 'quote' BLOCK(any)
 * **`else` after a `catch` block** is a `Group` of its own in the same way. Section 2.9 describes `catch`.
 * **One-line choice:** `if c then a else b` needs its `else`, which stands in the same `Group`. Only the chosen side runs. There are still no one-line blocks after `:`.
 * **Parts:** `s[a..b]` is the part of a text or a list from `a` up to `b`, without `b`, and `s[a..=b]` includes it. `s[a..]` goes to the end. A part is no copy. A place outside stops the program. A range without an end is only allowed as an index, and `a` can hold everything that binds tighter than `..`: `s[n + 1..]`.
+* **Lists in a list:** In `[a, ..xs, b]`, `..xs` stands for all items of the list `xs`. Any expression can follow the `..`, and it goes to the end of the item: `["ls", ..if all then ["-a"] else [], dir]`. `xs` has to be a list of the same type, and stays as it is. The items move if nothing uses `xs` afterwards, and are copied otherwise. The rules of a [limit](permissions.md) are written one by one.
 * **Text:** The value of a `text` node is a `Str`. Each hole is converted as `str(value)` does it, from left to right. There are no format options; call a function for that. Test names, `#import` and patterns take strings without holes.
 * **Short functions:** `xs.map(x => x.name)`, `xs.fold(0, (sum, x) => sum + x)`, `run(() => tick(clock))`. The parameter types come from the function type that is expected there, and it is an error if there is none. The result type comes from there too, or from the body where a generic function leaves it open; such a body cannot use `?`. Everything else is as for `fn` literals, including what they may capture. A body with statements needs the `fn` form.
 * **In-place mutation `[choice]`:** `&` marks an argument that the call changes: `parse_line(&cfg, line)`. For mutating methods (`self: inout Self`), `!` stands between the name and the arguments: `items.push!(3)`, `reader.next!(buffer)?`. It is an error for other methods. The receiver is a variable or a part of one, or a temporary value, so that `builder().row!().cell!("a")` works. The old form `&items.push(3)` is an error (`G014`), and `water fmt` rewrites it.
@@ -1200,7 +1201,7 @@ Grammar test tree notation:
 | `(let x (: T) e (else [err] (do s ...)))` | Declaration with an `else` |
 | `(?? a b)`, `(is a T)` | Default value, type test |
 | `(union A B)`, `(slice T)`, `(cap P)`, `(fntype (T ...) R)` | Types |
-| `(neg a)`, `(list a ...)`, `(index a i)`, `(index a (.. i))`, `(. a b)`, `(? a)` | Expressions |
+| `(neg a)`, `(list a ...)`, `(list a (.. xs))`, `(index a i)`, `(index a (.. i))`, `(. a b)`, `(? a)` | Expressions |
 | `(arm pattern [(when e)] body)` | Match arm |
 | `(is T)`, `(bind x T)`, `(alt 1 2)`, `_` | Patterns |
 | `(apart [whole] T a (: b pattern))` | Pattern that takes a struct apart (`[whole]` omitted without a name) |

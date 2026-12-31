@@ -38,6 +38,7 @@ fixes things.
   with which flag, for programs with messages of their own. `-p=80` works like `-p80`, and a flag can have a digit as its letter. The start of `std/cli.water` shows it all.
 * `proc.output(["git", "log"])?` gives what a program writes, and an error with its message if it fails. `Command(words: ..., dir: ..., env: [...])` starts one in
   another folder or with more in its environment, for `output` and for the new `proc.execute`. See [docs/library.md](docs/library.md#the-rest-of-the-system).
+* `[a, ..xs, b]` is a list with all items of `xs` between two others. See [docs/syntax.md](docs/syntax.md#25-expressions).
 * `xs.last()` is the last item of a list, or `None`.
 * `xs.append!(ys)` adds all items of another list. Numbers go in as one copy of memory, which is several times faster than a loop.
 * `[x].repeat(n)` is a list with `n` times the same item, and works with longer lists too.
