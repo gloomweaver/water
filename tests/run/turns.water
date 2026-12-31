@@ -7,19 +7,32 @@ fn compute(ms: Int, clock: cap Clock) -> Int:
       x = x *% 31 +% i
   x
 
-# How many times each of the others computed, on average, while one task woke up `wakes` times
-fn rounds(others: Int, wakes: Int, clock: cap Clock) -> Int:
+# How many times the others computed while one task woke up `wakes` times. It ends early after more than `most`.
+#
+# The others are pairs, and one of each is always ready: it computes, wakes the other one, and waits for it. So no core is ever without work,
+# which would make it look at the clock.
+fn turns(pairs: Int, wakes: Int, most: Int, clock: cap Clock) -> Int:
   let done = AtomicInt.new(0)
   let over = AtomicInt.new(0)
   with scope = Scope.default()
-  for _ in 0..others:
-    scope.spawn(fn():
-      while over.load() == 0:
-        assert compute(3) != 0
-        let _ = done.add(1)
-        clock.sleep(1)
-    )
+  for _ in 0..pairs:
+    let there = Chan.new<()>(1)
+    let back = Chan.new<()>(1)
+    let _ = there.send(())
+    for first in [true, false]:
+      scope.spawn(fn():
+        let mine = if first then there else back
+        let other = if first then back else there
+        while over.load() == 0:
+          let _ = mine.recv()
+          assert compute(3) != 0
+          if done.add(1) >= most:
+            over.store(1)
+          let _ = other.try_send(())
+        let _ = other.try_send(())
+      )
   let woken = Chan.new<Int>(1)
+  # `main` is no task and would have a thread of its own.
   scope.spawn(fn():
     for _ in 0..wakes:
       clock.sleep(1.ms)
@@ -27,9 +40,14 @@ fn rounds(others: Int, wakes: Int, clock: cap Clock) -> Int:
   )
   let n = woken.recv() ?? 0
   over.store(1)
-  n / others
+  n
 
 fn main(io: cap Stdio, clock: cap Clock, env: cap Env):
-  # It was about 12 for each time it woke up, and is about 2.
-  let n = rounds(env.cores(), 30)
-  io.print(if n < 180 then "in time" else "late: {n} rounds for 30 times")
+  # For each time it woke up, each core did 5 to 75 turns, fewer with more cores. Now it does about 1. On a very busy machine it can be 3, so
+  # there are three tries.
+  let most = env.cores() * 30 * 3
+  var in_time = false
+  for _ in 0..3:
+    if not in_time:
+      in_time = turns(env.cores() * 4, 30, most) < most
+  io.print(if in_time then "in time" else "late")
