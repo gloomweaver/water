@@ -13,6 +13,15 @@ const live = async (name, args, files) => {
 
 // Code
 for (const e of $$(".src[data-code]")) e.innerHTML = colored(e.textContent, e.dataset);
+// Shows where a line goes on
+{
+  const look = (e) => e.classList.toggle("more-right", e.scrollWidth - e.clientWidth - e.scrollLeft > 2),
+    sizes = new ResizeObserver((all) => all.forEach((it) => look(it.target)));
+  for (const e of $$("pre")) {
+    e.addEventListener("scroll", () => look(e), { passive: true });
+    sizes.observe(e);
+  }
+}
 
 // Tabs
 const on = {},
@@ -431,7 +440,7 @@ for (const b of $$(".cmd"))
   ready.then(() => $("[data-tabs=by]").pick(ALL.indexOf(art.by)));
   on.by = async (i) => {
     const way = ALL[i];
-    $("#made").textContent = REC.shader[way];
+    $("#made").innerHTML = lines(esc(REC.shader[way]));
     $("#made").scrollTop = 0;
     if (way != art.by && !ways[way]) {
       const cv = document.createElement("canvas");
@@ -464,10 +473,18 @@ for (const b of $$(".cmd"))
     if (WRONG[i]) e.innerHTML = errhtml(ERR[WRONG[i]]);
   };
 }
+// What a terminal shows. A line that is too long goes on further in than it began
+const lines = (html) =>
+  html
+    .split("\n")
+    .map((l) => `<span class="ln" style="--in:${l.search(/\S|$/)}ch">${l || "\n"}</span>`)
+    .join("");
 function errhtml(s) {
-  return esc(s)
+  return lines(
+    esc(s)
     .replace(/(error|warning)\[\w+\]|FsError\.Denied|Permission denied|Operation not permitted/g, "<b>$&</b>")
-    .replace(/\^/g, "<b>^</b>");
+    .replace(/\^/g, "<b>^</b>"),
+  );
 }
 
 for (const e of $$("[data-out]")) e.innerHTML = errhtml(REC[e.dataset.out]);
@@ -597,9 +614,11 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
   for (const e of $$(".proven")) e.innerHTML = errhtml(ERR.sorted).replace("(proven)", "<b>$&</b>");
   const [version, ...asked] = ERR.middle.split("\n");
   $("#proofs .app span").textContent = version;
-  $("#z3").innerHTML = esc(asked.join("\n"))
+  $("#z3").innerHTML = lines(esc(asked.join("\n"))
+    // Broken where one would do it by hand
+    .replace(/(\(assert \(not \(and) (\(.*?\d\) \w+\)) /, "$1\n  $2\n  ")
     .replace(/^;.*|\u2026/gm, '<i class="note">$&</i>')
-    .replace(/^sat$/m, stamp("sat"));
+    .replace(/^sat$/m, stamp("sat")));
   on.proof = (i) => {
     const [xs, x, low, high, mid] = AT[i],
       places = xs.length + (xs == few),
