@@ -4431,12 +4431,14 @@ fn exclusive_call(g: inout Gen, parts: [[Use]], late: [Late]) -> () | Error:
         users.push!(i)
     let at = parts[users[users.len() - 1]].filter(u => u.key() == key).map(u => u.name.pos)
     var apart = true
+    var all = 0
     for i in users:
       for u in parts[i]:
+        all += Int(u.key() == key)
         # Names from a macro may all stand at the same place.
         apart = apart and not (u.key() == key and (u.change or i != users[users.len() - 1] and at.contains(u.name.pos)))
     if apart:
-      g.fs[g.top].last[n].push!(emit.LastPart(key: key, at: at, open: users.len() - 1))
+      g.fs[g.top].last[n].push!(emit.LastPart(key: key, at: at, all: all, open: users.len() - 1))
 # The value of a part of a call. If it still is a part of a variable, no later part can give that variable away.
 fn done_with(g: inout Gen, value: sink V, e: Expr) -> V:
   var v = value
@@ -5226,6 +5228,7 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
   let rows = g.ts.kind(t) == SOA
   let item = g.ts.part(t, 0)
   let ixs = settled_indexes(&g, p, b, a)?
+  done_with_place(&g, b)
   let read = expr_ty(&g, p, a, item)?
   let given = finished(&g, read, a)?
   # The value may have settled the type.
@@ -5260,6 +5263,7 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
 # `xs.append!(ys)`, for a list of the type `t`. The items of `ys` move if nothing uses it afterwards.
 fn append(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -> () | Error:
   let ixs = settled_indexes(&g, p, b, a)?
+  done_with_place(&g, b)
   let read = expr_ty(&g, p, a, t)?
   let of = walk.root(b)
   # `xs.append!(xs)`: the copy is there before the list changes.
@@ -5353,6 +5357,9 @@ fn map_set(g: inout Gen, p: Prog, t: Int, b: Expr, args: [ast.Arg], pos: Pos) ->
   let lends = not moves and (at != "-2" or copies and not free)
   if not lends:
     key = sink_arg(&g, key, k, true)?
+    let level = g.fs[g.top].last.len() - 1
+    for i in 0..g.fs[g.top].last[level].len():
+      g.fs[g.top].last[level][i].held = false
   let v = sink_arg(&g, given, of, true)?
   let to = make_own(&g, p, g.val(t, place.addr, 0))?
   if not lends:
