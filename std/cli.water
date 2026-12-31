@@ -45,16 +45,17 @@ error Help:
 # `on` only set `msg`, which becomes the `reason`.
 error UsageErr:
   msg: Str
-  kind: Int = BAD_VALUE  # one of the next five
+  kind: Fault = Fault.BadValue
   flag: Str = ""  # as it was given, `-p` or `--port`, or `<name>` for an `arg`
   value: Str = ""
   reason: Str = ""  # what is wrong with the value
 
-const BAD_VALUE = 0
-const UNKNOWN = 1
-const NO_VALUE = 2  # nothing follows a flag that takes a value
-const EXTRA_VALUE = 3  # `--verbose=1`
-const WRONG_ARGS = 4  # one too many, or something required is missing
+enum Fault:
+  BadValue
+  Unknown
+  NoValue  # nothing follows a flag that takes a value
+  ExtraValue  # `--verbose=1`
+  WrongArgs  # one too many, or something required is missing
 
 # One text for all names, so that a table of these is a constant.
 struct Spec:
@@ -410,13 +411,13 @@ fn scan(specs: [Spec], args: [Str]) -> Scanned:
         let flag = if long then a[0..end] else "-" + a[at..end]
         at = end
         let k = specs.position(s => has(s.names, flag) or has(s.off, flag)) else:
-          out.stop = UsageErr(msg: "there is no `{flag}`", kind: UNKNOWN, flag: flag)
+          out.stop = UsageErr(msg: "there is no `{flag}`", kind: Fault.Unknown, flag: flag)
           return out
         let off = not has(specs[k].names, flag)
         var given = Given(spec: k, flag: flag, off: off, first: not seen[k])
         if off or specs[k].value == "":
           if at < a.len() and a[at] == 61:
-            out.stop = UsageErr(msg: "`{flag}` takes no value", kind: EXTRA_VALUE, flag: flag, value: a[at + 1..])
+            out.stop = UsageErr(msg: "`{flag}` takes no value", kind: Fault.ExtraValue, flag: flag, value: a[at + 1..])
             return out
         else if at < a.len():
           given.value = a[if a[at] == 61 then at + 1 else at..]
@@ -425,7 +426,7 @@ fn scan(specs: [Spec], args: [Str]) -> Scanned:
           given.value = args[i]
           i += 1
         else:
-          out.stop = UsageErr(msg: "`{flag}` needs a value", kind: NO_VALUE, flag: flag)
+          out.stop = UsageErr(msg: "`{flag}` needs a value", kind: Fault.NoValue, flag: flag)
           return out
         seen[k] = not off
         out.given.push!(given)
@@ -434,14 +435,14 @@ fn scan(specs: [Spec], args: [Str]) -> Scanned:
       while k < specs.len() and (specs[k].names != "" or seen[k] and not specs[k].many):
         k += 1
       if k == specs.len():
-        out.stop = UsageErr(msg: "unexpected `{a}`", kind: WRONG_ARGS, value: a)
+        out.stop = UsageErr(msg: "unexpected `{a}`", kind: Fault.WrongArgs, value: a)
         return out
       out.given.push!(Given(spec: k, flag: specs[k].value, value: a, first: not seen[k]))
       seen[k] = true
   for k in 0..specs.len():
     if specs[k].required and not seen[k]:
       let name = if specs[k].names == "" then specs[k].value else specs[k].names.split(" ").last() ?? ""
-      out.stop = UsageErr(msg: "missing " + title(name), kind: WRONG_ARGS, flag: name)
+      out.stop = UsageErr(msg: "missing " + title(name), kind: Fault.WrongArgs, flag: name)
       return out
   out
 
@@ -475,7 +476,7 @@ fn read_F64(text: Str) -> F64 | UsageErr:
 
 # No line declares `--help`, so it ends the scan like a flag that does not exist.
 fn asks_help(stop: UsageErr?) -> Bool:
-  stop is UsageErr and stop.kind == UNKNOWN and (stop.flag == "-h" or stop.flag == "--help")
+  stop is UsageErr and stop.kind == Fault.Unknown and (stop.flag == "-h" or stop.flag == "--help")
 
 fn help(program: Str, about: Str, specs: [Spec]) -> Str:
   var usage = "usage: " + program + " [options]"
