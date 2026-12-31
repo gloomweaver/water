@@ -141,6 +141,19 @@ fn is_reserved(s: Str) -> Bool:
 fn is_exit_if(ns: [Node], at: Int) -> Bool:
   ns[at].kind == reader.ID and ns[at].text == "if" and ns[ns.len() - 1].kind != reader.BLOCK and not reader.any(ns, n => n.kind == reader.ID and n.text == "then")
 
+# Any `?` after the step of a pipe
+fn tried(gs: [Node], at: inout At, step: sink Expr) -> Expr:
+  var e = step
+  while sees(gs, at, "?"):
+    e = Expr(pos: e.pos, kind: ast.Try(of: [e], at: here(gs, at)))
+    at.p += 1
+  e
+# Whether this would go on with the value of the step of a pipe before it, which could be read in two ways
+fn goes_on(n: Node) -> Bool:
+  return n.text == "." or n.text == "!" or n.text != "|>" and level(n) >= 0 if n.kind == reader.OP
+  return level(n) >= 0 or not is_reserved(n.text) if n.kind == reader.ID
+  n.kind != reader.BLOCK and n.kind != reader.DIR
+
 fn is_assignment(n: Node) -> Bool:
   return false if n.kind != reader.OP
   match n.text:
@@ -1248,8 +1261,13 @@ struct Parser:
     at.p += 1
     ps
 
-  # Operators of level `lv` and above
+  # Operators of level `lv` and above. Level 0 has the pipes, too.
   fn expr(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
+    let pos = here(gs, at)
+    let e = self.operators!(gs, &at, lv)?
+    return e if lv > 0 or not sees(gs, at, "|>")
+    self.steps!(gs, &at, e, pos)
+  fn operators(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
     if lv == 0:
       let pos = here(gs, at)
       match self.short_params(gs, &at):
@@ -1287,6 +1305,65 @@ struct Parser:
       return wrong(gs, at, "G005", how) if not eat(gs, &at, ":")
       self.expr!(gs, &at, 0)?
     Expr(pos: word.pos, kind: ast.Each(all: word.text == "all", name: n, items: [items], cond: [cond]))
+  # The steps after `a`: `|> f`, `|> f(b)`, `|> f(b, _)` and `|> .f(b)`
+  fn steps(self: inout Self, gs: [Node], at: inout At, a: sink Expr, pos: Pos, out: cap Expansion) -> Expr | Error:
+    let u = a.kind
+    if u is ast.Un and u.op == "&":
+      return reader.fail("G017", pos, "a pipe passes a value on; to change a variable, write the call: `f(&x)`")
+    var e = a
+    while true:
+      let pipe = here(gs, at)
+      return e if not eat(gs, &at, "|>")
+      e = self.step!(gs, &at, e, pipe)?
+      if more(at) and goes_on(gs[at.i].kids[at.p]):
+        return wrong(gs, at, "G017", "a step of a pipe ends here; to go on with its value, put the pipe in parentheses: `(x |> f) + 1`")
+    e
+  # `f`, `a.f`, `f<T>` or one of them with arguments, or `.f(b)`, and then any `?`
+  fn step(self: inout Self, gs: [Node], at: inout At, a: sink Expr, pipe: Pos, out: cap Expansion) -> Expr | Error:
+    if eat(gs, &at, "."):
+      let e = self.dot_step!(gs, &at, a)?
+      return tried(gs, &at, e)
+    if not is_kind(gs, at, reader.ID) or sees(gs, at, "_"):
+      return wrong(gs, at, "G017", "a step of a pipe is a function, as in `x |> f`, `x |> f(a)` or `x |> f(a, _)`, or a method: `x |> .f()`")
+    let first = gs[at.i].kids[at.p]
+    var of = Expr(pos: first.pos, kind: name(gs, &at)?)
+    if self.expands and self.macros.has(first.text) and not sees(gs, at, "."):
+      return reader.fail("G017", first.pos, "`{first.text}` is a macro, and a step of a pipe is a function")
+    while eat(gs, &at, "."):
+      return wrong(gs, at, "G012", "expected a member name") if not is_kind(gs, at, reader.ID)
+      let m = gs[at.i].kids[at.p]
+      at.p += 1
+      of = Expr(pos: first.pos, kind: ast.Member(of: [of], name: m.text, at: m.pos))
+    if is_kind(gs, at, reader.ANGLES):
+      of = Expr(pos: first.pos, kind: ast.Inst(of: [of], types: self.ty_args!(gs, &at)?))
+    var c = ast.Call(of: [of], args: [ast.Arg(value: a)], at: pipe, piped: ast.FIRST)
+    if is_kind(gs, at, reader.PARENS):
+      let t = gs[at.i].kids[at.p]
+      at.p += 1
+      c.at = t.pos
+      let given = self.args!(t.kids)?
+      for i in 0..given.len():
+        let n = given[i].value.kind
+        if n is Name and n.s == "_":
+          return reader.fail("G017", n.pos, "`_` stands for the value once; give the value a name to use it twice") if c.piped != ast.FIRST
+          c.piped = i + 1
+          c.args[0].label = given[i].label
+          c.args[0].at = given[i].at
+          continue
+        c.args.push!(given[i])
+    tried(gs, &at, Expr(pos: first.pos, kind: c))
+  # `.f(b)`, a method of `a`. The dot is behind the cursor.
+  fn dot_step(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:
+    return wrong(gs, at, "G012", "expected a member name") if not is_kind(gs, at, reader.ID)
+    let m = gs[at.i].kids[at.p]
+    at.p += 1
+    var of = Expr(pos: m.pos, kind: ast.Member(of: [a], name: m.text, at: m.pos))
+    if is_kind(gs, at, reader.ANGLES):
+      of = Expr(pos: m.pos, kind: ast.Inst(of: [of], types: self.ty_args!(gs, &at)?))
+    return wrong(gs, at, "G017", "a method in a pipe is called with parentheses, and changes nothing: `x |> .f()`") if not is_kind(gs, at, reader.PARENS)
+    let t = gs[at.i].kids[at.p]
+    at.p += 1
+    Expr(pos: m.pos, kind: ast.Call(of: [of], args: self.args!(t.kids)?, at: t.pos))
 
   # Goes on after `a`, which is an operand of level `have`, while there are operators of level `lv` and above.
   fn binary(self: inout Self, gs: [Node], at: inout At, lv: Int, have: Int, a: sink Expr, out: cap Expansion) -> Expr | Error:

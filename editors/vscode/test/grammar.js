@@ -44,7 +44,8 @@ const lines = [
   ['  return FsError.Denied(msg: "x")', { FsError: 'type', Denied: 'type' }],
   ['  let ok = all i in 0..n, j in i..n: xs.any(all)', { all: 'keyword.control', i: 'variable.other.definition', in: 'keyword.control', any: 'entity.name.function.call' }],
   ['  let all = any(x)', { all: 'variable.other.definition', any: 'entity.name.function.call' }],
-  ['  let enum = When.Auto', { enum: 'variable.other.definition', When: 'type' }]
+  ['  let enum = When.Auto', { enum: 'variable.other.definition', When: 'type' }],
+  ['  req.body |> notes.add |> twice |> .show() |> f(_)', { '|>': 'keyword.operator.arrow', notes: 'variable.other', add: 'entity.name.function.call', twice: 'entity.name.function.call', show: 'entity.name.function.call', f: 'entity.name.function.call' }]
 ]
 
 async function main() {

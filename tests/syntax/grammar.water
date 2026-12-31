@@ -570,10 +570,47 @@ struct Parser:
     self.head = was
     out
   fn expr(self: inout Self) -> Str | reader.Err:
-    return self.level!(0) if self.word(1) != "=>" or not self.has("id") and not self.has("parens")
+    return self.pipe!() if self.word(1) != "=>" or not self.has("id") and not self.has("parens")
     let params = if self.has("id") then self.name!()? else self.list!(p => p.name!())?
     self.i += 1
     "(=> ({params}) (do {self.expr!()?}))"
+  # `x |> f(a, _)`
+  fn pipe(self: inout Self) -> Str | reader.Err:
+    let start = self.pos()
+    var out = self.level!(0)?
+    return reader.Err(code: "G017", pos: start) if self.at("|>") and is_change(out)
+    while self.eat!("|>"):
+      let is_method = self.eat!(".")
+      return self.fail("G012") if is_method and not self.has("id")
+      return self.fail("G017") if not self.has("id") or not is_method and self.at("_")
+      var f = if is_method then "(. {out} {self.take!().text})" else self.name!()?
+      while not is_method and self.eat!("."):
+        return self.fail("G012") if not self.has("id")
+        f = "(. {f} {self.take!().text})"
+      if self.has("angles"):
+        f = self.applied!(f)?
+      return self.fail("G017") if is_method and not self.has("parens")
+      var args = ""
+      if is_method:
+        out = "(call {f} {self.list!(p => p.arg!())?})"
+      else if self.has("parens"):
+        let given = self.groups[self.g].kids[self.i].kids
+        args = self.list!(p => p.arg!())?
+        # `_` is a whole argument, and only one of them.
+        let holes = given.filter(g => is_hole(g.kids)).map(g => g.kids[g.kids.len() - 1].pos)
+        return reader.Err(code: "G017", pos: holes[1]) if holes.len() > 1
+      if not is_method:
+        out = "(|> {out} {f} {args})"
+      while self.eat!("?"):
+        out = "(? {out})"
+      if self.more():
+        let word = self.word(0)
+        var operator = false
+        for l in 0..PREFIX:
+          operator = operator or operators(l).contains(word)
+        let value = not self.has("op") and not self.has("dir") and not self.has("block") and not self.at_reserved()
+        return self.fail("G017") if operator or value or self.has("op") and [".", "!"].contains(word)
+    out
   fn level(self: inout Self, level: Int) -> Str | reader.Err:
     return self.prefix!() if level == PREFIX
     return self.each_item!() if level < 3 and reader.is_each(self.groups[self.g].kids, self.i)
@@ -906,3 +943,26 @@ fn is_method_call(nodes: [reader.Node]) -> Bool:
   return false if n < 4 or nodes[n - 1].kind != "parens"
   n -= if nodes[n - 2].text == "!" then 2 else 1
   nodes[n - 1].kind == "id" and nodes[n - 2].text == "."
+
+# `_` or `label: _`
+fn is_hole(nodes: [reader.Node]) -> Bool:
+  let last = nodes[nodes.len() - 1]
+  last.kind == "id" and last.text == "_" and (nodes.len() == 1 or nodes.len() == 3 and nodes[0].kind == "id" and nodes[1].text == ":")
+
+# `(& a)`, and not `(& a b)`
+fn is_change(tree: Str) -> Bool:
+  return false if not tree.starts_with("(& ")
+  var depth = 0
+  var quoted = false
+  var i = 3
+  while i < tree.len():
+    let c = tree[i..i + 1]
+    if c == "\\":
+      i += 1
+    else if c == "\"":
+      quoted = not quoted
+    else if not quoted:
+      return false if c == " " and depth == 0
+      depth += if c == "(" then 1 else if c == ")" then -1 else 0
+    i += 1
+  true

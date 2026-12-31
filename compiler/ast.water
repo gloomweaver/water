@@ -220,12 +220,17 @@ struct Member:
   of: [Expr]  # one
   name: Str
   at: Pos = Pos()  # of the name
+const UNPIPED = -1
+const FIRST = 0
 # `changes` marks `x.f!()`, which changes its receiver.
 struct Call:
   of: [Expr]  # one
   args: [Arg]
   changes: Bool = false
   at: Pos = Pos()  # of the arguments
+  # In `x |> f(a, _)`, the first of `args` is `x`, and this is the number of the argument that it stands for, from 1. FIRST for
+  # `x |> f(a)`, and UNPIPED for every other call.
+  piped: Int = UNPIPED
 # `block` marks an indented block, which belongs to the last parameter.
 struct Arg:
   label: Str = ""
@@ -489,6 +494,7 @@ fn show_expr(e: Expr) -> Str:
     m: Member -> form(".", [show_expr(m.of[0]), m.name])
     c: Call:
       let f = show_expr(c.of[0])
+      return show_step(f, c) if c.piped != UNPIPED
       form("call", with_first(if c.changes then "(! " + f + ")" else f, c.args.map(fn(a: Arg) -> Str:
         if a.block:
           let l = a.value.kind
@@ -516,6 +522,18 @@ fn show_expr(e: Expr) -> Str:
         return form(head, [if e is Expr then show_expr(e) else ""])
       form(head, with_first(show_block(c.body), c.other.map(show_else)))
     d: Do -> show_block(d.body)
+
+# `(|> x f a _)`
+fn show_step(f: Str, c: Call) -> Str:
+  var parts = [show_expr(c.args[0].value), f]
+  for i in 1..c.args.len() + 1:
+    if i == c.piped:
+      let l = c.args[0].label
+      parts.push!(if l == "" then "_" else form(":", [l, "_"]))
+    if i < c.args.len():
+      let a = c.args[i]
+      parts.push!(if a.label == "" then show_expr(a.value) else form(":", [a.label, show_expr(a.value)]))
+  form("|>", parts)
 
 fn show_arm(a: Arm) -> Str:
   let guard = match a.guard:

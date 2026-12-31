@@ -4798,8 +4798,43 @@ fn no_handler_changes(g: inout Gen, n: Name?) -> () | Error:
   return shared_error(n) if handler_changes(&g, n)?
   ()
 
+# `x |> f(a, _)`
+fn piped(g: inout Gen, p: Prog, c: ast.Call, w: Int, pos: Pos) -> V | Error:
+  let e = unpiped(c, pos)?
+  let n = c.of[0].kind
+  value_of(&g, p, e, w) else(err):
+    if n is Name and err.code == "E101" and err.pos == n.pos:
+      return fail("E101", err.pos, "{err.msg}; a method is written `|> .{n.s}(...)`")
+    return err
+# The call that it stands for, or a block with that call at its end
+fn unpiped(c: ast.Call, pos: Pos) -> Expr | Error:
+  for a in c.args[1..]:
+    for u in walk.of(a.value):
+      return fail("E101", u.name.pos, "`_` stands for a whole argument: `x |> f(a, _)`; to use the value inside of one, give it a name") if u.name.s == "_"
+  var to = c
+  to.piped = ast.UNPIPED
+  return Expr(pos: pos, kind: to) if c.piped == ast.FIRST
+  let x = c.args[0]
+  let before = c.args[1..c.piped]
+  to.args = before
+  to.args.push!(x)
+  to.args.append!(c.args[c.piped..])
+  return Expr(pos: pos, kind: to) if is_quiet(x.value) or before.all(a => is_quiet(a.value))
+  # `x` runs before the arguments in front of its place.
+  let name = Name(s: "value", mark: -1, pos: x.value.pos)
+  to.args[c.piped - 1].value = Expr(pos: x.value.pos, kind: name)
+  let first = ast.Let(changes: false, name: name, ty: None, value: x.value)
+  Expr(pos: pos, kind: ast.Do(body: [Stmt(pos: x.value.pos, kind: first), Stmt(pos: pos, kind: Expr(pos: pos, kind: to))]))
+# Whether nobody can tell when this runs
+fn is_quiet(e: Expr) -> Bool:
+  match e.kind:
+    Name | ast.Num | ast.Text | ast.Chr | Bool | () | ast.Lambda -> true
+    m: ast.Member -> is_quiet(m.of[0])
+    _ -> false
+
 # `amp` is set when the call has a `&` in front.
 fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> V | Error:
+  return piped(&g, p, c, w, pos) if c.piped != ast.UNPIPED
   var with_arena = false
   for a in c.args:
     with_arena = with_arena or a.label == "in"

@@ -50,7 +50,7 @@ Comments therefore require a space or punctuation after `#` (`# like this`, `#!`
 * **Operators:** Fixed table, longest match (except `>` inside angle brackets; see 1.5):
 ```text
 <<=  >>=  ..=  +%=  -%=  *%=
-->   =>   ==   !=   <=   >=   <<   >>   ??   ..   +=   -=   *=   /=   %=   &=   |=   ^=   +%   -%   *%
+->   =>   |>   ==   !=   <=   >=   <<   >>   ??   ..   +=   -=   *=   /=   %=   &=   |=   ^=   +%   -%   *%
 +    -    *    /    %    =    <    >    !    &    |    ^    ~    .    ?    $    :    @
 
 ```
@@ -295,6 +295,7 @@ Precedence from loosest (0) to tightest (14):
 | --- | --- | --- |
 | 0 | `=>` | takes everything to its right; not an operand |
 | 0 | `all x in xs:` `any x in xs:` | takes everything to its right; an operand of `or`, `and` and `not` |
+| 0 | `\|>` | left; a step follows, and not an operand |
 | 1 | `or` | left |
 | 2 | `and` | left |
 | 3 | `not` | prefix |
@@ -326,6 +327,9 @@ arg       = [LABEL ':'] expr
 call      = expr '(' {arg} ')' [BLOCK(stmt) | later] | path (BLOCK(stmt) | later)
 path      = NAME | expr '.' NAME | path '<' {type} '>'
 later     = call | macrovalue | catch
+pipe      = expr '|>' step
+step      = path ['<' {typearg} '>'] ['(' {arg | [LABEL ':'] '_'} ')'] {'?'}
+          | '.' NAME ['<' {typearg} '>'] '(' {arg} ')' {'?'}
 if        = 'if' expr BLOCK(stmt) [else] | 'if' expr 'then' expr 'else' expr
 else      = 'else' BLOCK(stmt) | 'else' if
 match     = 'match' expr BLOCK(arm)
@@ -399,6 +403,33 @@ fn has_pair(xs: [Int], sum: Int) -> Bool:
 * **Where it stands:** where a value can start, and after `and`, `or` and `not`. Elsewhere it needs parentheses: `(any x in xs: x > 0) == found`.
 * **On one line `[choice]`:** This is the only `:` with something after it that is no label or type. What follows is one condition, not a `Block`, so statements cannot stand there, and nothing else gets such a form.
 * **Ordinary names:** `all` and `any` are not reserved. They only have this meaning in front of a name and `in`, so `xs.all(x => x > 0)` and a variable `all` still work.
+
+#### Pipes
+
+`x |> f` is another way to write `f(x)`. It lets calls stand in the order in which they run:
+
+```water
+let note = req.body
+    |> Draft.from_json?
+    |> check(limits, _)?
+    |> notes.add
+```
+
+| Step | Call |
+| --- | --- |
+| `x \|> f` | `f(x)` |
+| `x \|> f(a)` | `f(x, a)` |
+| `x \|> f(a, _)` | `f(a, x)`, but `x` runs before `a` |
+| `x \|> Note(id: 1, text: _)` | `Note(id: 1, text: x)` |
+| `x \|> web.read<Note>` | `web.read<Note>(x)` |
+| `x \|> .f(a)` | `x.f(a)` |
+| `x \|> f?` | `f(x)?` |
+
+* **The value runs first,** and once, wherever its place is. There is no function value and no other cost, and everything else is as in the call: types, labels, `sink`, and capabilities that are left out. A value that may be an error is one for the next step too, so it usually needs its `?`.
+* **Methods** have a dot in front and always parentheses: `text |> .trim() |> .split(",")` is `text.trim().split(",")`. A name without a dot is never a method, so a new function cannot change what a step calls. `[choice]`
+* **`_`** is one whole argument. Inside of an argument, as in `f(g(_))`, it is an error (`E101`), and so is a second one (`G017`).
+* **A step ends with its call** and any `?`. An operator, a member, an index or another call after it is an error (`G017`), because `x |> f + 1` could be read in two ways. Parentheses go on with the value: `(x |> f) + 1`. In front of the first `|>`, everything belongs to the value: `a ?? b |> f` is `f(a ?? b)`, and `catch f() |> g` is `g(catch f())`. In `if c then a else b |> f`, the pipe belongs to `b`.
+* A step is a function, and no macro, function literal or method with `!`. `&x |> f` is an error (`G017`): a pipe passes a value on.
 
 **Units:** `16.mb` is a number of bytes and `50.ms` one of nanoseconds. `kb`, `mb` and `gb` count by 1024, and there are `us`, `ms` and `s`. They stand directly after a whole decimal number in the source; `x.ms` is a field and `5.s()` a call.
 
@@ -1248,6 +1279,7 @@ else(crash):
 | `G014` | `&x.f()`, the old form of `x.f!()` |
 | `G015` | A limit that is not `name: "rule"`, a list of rules, or `name: true` |
 | `G016` | `comptime`, which older versions had |
+| `G017` | A pipe with something that is no step, with two `_`, or with something after a step |
 
 Errors point at the first offending node. If a `Group` ends prematurely, the error points at the last node of the `Group`. A missing body (`G006`) or invalid arm (`G004`) points at the start of the `Group`.
 
@@ -1290,6 +1322,7 @@ Grammar test tree notation:
 | `(call f a (: label b))` | Call |
 | `(call (! (. x f)) a)` | Call that changes its receiver |
 | `(call f a (block (do s ...)))` | Call with a block or another call that runs later as its last argument |
+| `(\|> x f a _)`, `(\|> x f)` | Pipe, with the place of `x` unless it is the first |
 | `(=> (x ...) (do e))` | Short function |
 | `(text "a" e ...)` | Text with values |
 | `(inst F T ...)` | Type application |
@@ -1329,5 +1362,6 @@ Grammar test tree notation:
 16. Of several attributes, the next one gets the first item that the one above returned.
 17. `error` types and `None` are failures wherever a union lists them, and nothing else is. `T?` is `T | None`, not a type of its own.
 18. `??` binds between ranges and `|`.
+19. A step of a pipe that is a method has a dot in front: `x |> .f()`.
 
 **Not in the language:** tuples, multi-shot continuations, task cancellation, unbuffered channels, and non-ASCII identifiers.

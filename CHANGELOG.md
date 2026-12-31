@@ -16,6 +16,8 @@ fixes things.
   `timed("load"):`. It reaches as far as `catch` does. This works for all functions, so `scope.on_exit file.close()` is possible, too. `name:` without a macro of this name is a call now, and an
   unknown name is the error `E101` instead of `E091`. See [docs/syntax.md](docs/syntax.md#calls-without-parentheses).
 * Completion after a scope offers `on_exit` and `cancel`.
+* `x |> f(a)` is another way to write `f(x, a)`, so calls can stand in the order in which they run: `req.body |> notes.add |> .to_json() |> web.json`. `_` puts the value in another
+  place, as in `x |> f(a, _)`, and a method has a dot in front. It costs nothing. See [docs/syntax.md](docs/syntax.md#pipes).
 * `water migrate 0.4` shows what 0.5 changes in the code of a project, and `water migrate 0.4 --write` changes it. It lists places that do something else now, and those that it
   cannot change. See [docs/details.md](docs/details.md#code-of-an-older-version).
 * Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types

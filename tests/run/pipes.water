@@ -1,0 +1,128 @@
+# `x |> f(a, _)`
+import std.http
+import std.json
+import std.web
+
+error Bad:
+  why: Str
+
+@json
+struct Note:
+  id: Int
+  text: Str
+
+cap Notes:
+  fn add(text: Str) -> Note
+  fn find(id: Int) -> Note | Bad
+
+routes app(req: http.Request, notes: cap Notes) -> http.Response | http.HttpErr | Bad:
+  GET "/notes/{id: Int}" -> notes.find(id)?.to_json() |> web.json
+  POST "/notes" -> req.body |> notes.add |> .to_json() |> web.json
+
+struct Doubling:
+  by: Int
+  fn new(by: Int) -> Doubling:
+    Doubling(by: by)
+  fn of(self, n: Int) -> Int:
+    n * self.by
+
+const SIX = 3 |> twice
+
+fn twice(n: Int) -> Int:
+  n * 2
+fn less(a: Int, b: Int) -> Int:
+  a - b
+fn say(s: Str, io: cap Stdio) -> Str:
+  io.print("say {s}")
+  s
+fn both(a: Str, b: Str, c: Str) -> Str:
+  "{a}{b}{c}"
+fn keep(s: sink Str, all: sink [Str]) -> [Str]:
+  var out = all
+  out.push!(s)
+  out
+fn filled<T>(x: T, n: Int) -> [T]:
+  [x].repeat(n)
+fn half(n: Int) -> Int | Bad:
+  return Bad(why: "{n} is odd") if n % 2 == 1
+  n / 2
+fn quarter(n: Int) -> Int | Bad:
+  let q = n |> half? |> half? |> less(_, 0)
+  q
+fn show(id: Int, notes: cap Notes) -> Str | Bad:
+  id |> notes.find? |> .to_json()
+
+macro shout(x):
+  quote:
+    $x |> .upper() |> both("<", _, ">")
+
+fn main(io: cap Stdio):
+  # Each form
+  SIX |> str |> io.print
+  5 |> less(2) |> str |> io.print
+  5 |> less(2, _) |> str |> io.print
+  5 |> less(b: 1, a: _) |> str |> io.print
+  5 |> less(b: 1) |> str |> io.print
+  "a b" |> .split(" ") |> .map(w => w |> .upper()) |> .join("+") |> io.print
+  7 |> Note(id: _, text: "x") |> str |> io.print
+  3 |> Doubling.new |> .of(4) |> str |> io.print
+  2 |> filled<Int>(3) |> str |> io.print
+  300 |> U8.wrap |> str |> io.print
+  let less_one: fn(Int) -> Int = n => n |> less(1)
+  4 |> less_one |> str |> io.print
+  "ab" |> shout_it |> io.print
+
+  # The value runs first, wherever it goes, and once.
+  say("x") |> both(say("y"), say("z")) |> io.print
+  say("x") |> both(say("y"), _, say("z")) |> io.print
+  say("x") |> both(say("y"), say("z"), _) |> io.print
+  say("x") |> both(say("y") |> both(say("1"), say("2"), _), say("z"), _) |> io.print
+  say("x") |> both(c: say("y"), b: say("z"), a: _) |> io.print
+
+  # Around a pipe
+  io.print("{4 |> twice} {if true then 1 |> twice else 9} {(1 |> twice) + 1}")
+  let sum = 1 + 2 |> twice
+  io.print(str(sum))
+  for x in [3, 1, 2] |> .sort():
+    x |> str |> io.print
+  match 1 |> twice:
+    2 -> "two" |> io.print
+    _ -> "else" |> io.print
+  let long = "a,b"
+      |> .split(",")
+      |> keep("c", _)
+      |> .len()
+  io.print(str(long))
+
+  # Moves and copies
+  let name = "name".repeat(2)
+  name |> both("(", _, ")") |> io.print
+  name |> keep(["k"]) |> str |> io.print
+  "new".repeat(2) |> keep([say("r")]) |> str |> io.print
+  ["l"] |> keep(say("s"), _) |> str |> io.print
+  ["l".repeat(3)].map(x => x + "!") |> keep(say("t"), _) |> str |> io.print
+
+  # Errors
+  for n in [12, 6, 3]:
+    n |> quarter |> str |> io.print
+  let h = 3 |> half else(e):
+    io.print(e.why)
+    return after()
+  io.print(str(h))
+
+fn shout_it(s: Str) -> Str:
+  shout(s)
+
+fn after(io: cap Stdio):
+  with notes = Notes:
+    fn add(text: Str) -> Note:
+      Note(id: 8, text: text)
+    fn find(id: Int) -> Note | Bad:
+      if id == 7 then Note(id: id, text: "found") else Bad(why: "none")
+  "fix" |> notes.add |> .to_json() |> io.print
+  7 |> show |> str |> io.print
+  8 |> show |> str |> io.print
+  for req in [http.Request(url: "/notes/7"), http.Request(url: "/notes/8"), http.Request(method: "POST", url: "/notes", body: "fix")]:
+    match app(req):
+      res: http.Response -> io.print("{res.status} {res.body}")
+      e: http.HttpErr | Bad -> e |> str |> io.print
