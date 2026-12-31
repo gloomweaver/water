@@ -3256,6 +3256,8 @@ static NOINLINE int lock_wait(Chan *c, int changes) {
     if ((ended = line_wait_as(shut ? &c->not_full : &c->not_empty, &c->lock, changes, waited))) { if (shut) c->word &= ~(int64_t)L_SHUT; lock_wake(c); break; }
     waited = 1;
   }
+  // A reader opens the lock again as soon as it is in. Nobody else wakes those who came to the line meanwhile, if other reads always overlap.
+  if (shut && !changes && !ended) lock_wake(c);
   if (!c->not_empty.first && !c->not_full.first) { c->word &= ~(int64_t)L_LINE; c->waits = 0; }
   pthread_mutex_unlock(&c->lock); return ended;
 }
