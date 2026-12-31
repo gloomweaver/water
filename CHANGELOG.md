@@ -15,6 +15,7 @@ fixes things.
 * **Fewer copies:** A value also moves in place of being copied if its variable gets a new value before anybody reads it again, if only a `return` stands behind it, if it is the last value of a
   branch, if other fields of the same struct are still needed, and out of a list that only a `for` still needs. `rest = rest[5..]` of a text only moves its start, so eating a text of 3 MB byte by byte
   takes milliseconds in place of minutes.
+* `water lint` and editors warn (`W007`) about an `inout` parameter that never changes.
 * The errors for `a && b` and `a || b` say to write `and` and `or`.
 * **Functions without parentheses:** A short function that is the last argument needs none, in pipes and in every other call: `data |> .map x => x + 1 |> .filter x => x > 2`,
   `users.map user => user.name` and `xs.fold(0) (sum, x) => sum + x`. It ends at the next `|>`, or with the line. `water fmt` writes this form, or keeps the parentheses with `calls: "full"` in

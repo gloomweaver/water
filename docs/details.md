@@ -35,7 +35,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water migrate 0.4 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
 | `water migrate scope [--write] [file.water...]` | take capabilities out of functions that only pass them on, see [below](#capabilities-that-are-only-passed-on) |
-| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles), a loop that [copies the same list each time](#copies) |
+| `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles), a loop that [copies the same list each time](#copies), an `inout` that changes nothing |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output. With `--no-macros` it starts no other program, for projects that nobody trusts yet |
 | `water fetch` | download the `c_libs` of `project.water`, see [c.md](c.md#libraries-of-a-project) |

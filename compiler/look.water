@@ -98,6 +98,7 @@ struct Index:
   scope: [Int] = []
   # While walking
   asked: Map<Int, Asked> = Map<Int, Asked>()  # by the place in `defs`
+  inouts: Map<Int, Asked> = Map<Int, Asked>()  # the parameters with `inout`, in the same way
   values: [Int] = []  # functions that are used as values
   free: Bool = false  # whether the function that comes next may have any signature
   called: Int = 0  # the name that is being called
@@ -497,6 +498,8 @@ struct Index:
       self.ty_if!(x, y.ty)
       self.bind!(y.name, Def(name: "", kind: PARAM, pos: y.name.pos, typed: not short and not f.bare.has_value()))
       let t = x.g.notes.types.get(notes.key(y.name.pos))
+      if y.mode == ast.INOUT and y.name.mark == 0 and not y.name.s.starts_with("_"):
+        self.inouts.set!(self.bound[self.bound.len() - 1].def, Asked(t: t ?? -1, open: open, parent: self.parent))
       if t is Int and x.g.ts.is_cap(t) and y.name.mark == 0 and y.name.s != "_":
         self.asked.set!(self.bound[self.bound.len() - 1].def, Asked(t: t, open: open and not y.name.s.starts_with("_"), parent: self.parent))
     self.ty!(x, f.ret)
@@ -1181,6 +1184,14 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     if c.again() and (x.g.ts.is_long(c.t) or c.grows and c.t == types.STR):
       let more = if c.grows then "" else ", and an `Arc` would share it"
       out.push!(Warning(code: "W006", pos: c.pos, len: width(c.what), msg: "each round of this loop copies `{c.what}`, because {c.why}; `.copy()` says that this is meant{more}", faded: false, fix: if c.kept then [] else [Edit(pos: behind(i, c), len: 0, new: ".copy()")]))
+  for e in i.inouts.entries:
+    let d = i.defs[e.key]
+    # What a macro does with it stands in no reference.
+    continue if d.pos.file != file or d.writes > 0 or not is_open(x, i, e.key, e.value)
+    let from = head(lines, d.pos.line)
+    let to = foot(lines, from)
+    continue if reader.any(calls, l => l >= from and l <= to)
+    out.push!(Warning(code: "W007", pos: d.pos, len: width(d.name), msg: "`{d.name}` never changes, so it needs no `inout`, and calls need no `!`", faded: false))
   let all = wide(x, i)
   for w in all:
     let d = i.defs[w.def]
