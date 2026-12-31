@@ -123,6 +123,7 @@ Each needs an `import`, such as `import std.json`.
 | `std.regex` | regular expressions, which the compiler checks if they stand in the source, see [below](#regular-expressions-stdregex) |
 | `std.gzip` | `pack` and `unpack` for gzip, zlib and deflate, `Writer` and `Reader` for data of any size. See [below](#packed-data-stdgzip) |
 | `std.embed` | `embed("assets/logo.png")` puts a file into the program, `embed_dir("assets")` a folder. `project.water` says which ones they may read |
+| `std.proof` | `@proof` shows that something is true for all inputs, with the solver Z3, see [below](#proofs-stdproof) |
 | `std.time` | moments, dates, spans and time zones, and texts of them, see [below](#dates-and-times-stdtime) |
 | `std.encoding` | `hex`, `base64` and `base64_url`, and `from_hex` and so on for the way back |
 | `std.csv` | `parse(text)` gives a list of rows, `write(rows)` a text. `Reader` reads a large file row by row |
@@ -725,3 +726,85 @@ FAIL  the last one is sold once  (after 5 inputs, shrunk to:)
 * **One worker, and one task that starts the others**, as `two_buyers` does here. What is started from outside comes in while the worker already runs, so its order can differ.
 * **What waits for the time or the network** is ready when those say so, in whatever order that is. The fakes of `std.test` do not wait.
 * **It tries orders, not all of them.** A mistake that needs a rare order can stay hidden.
+
+## Proofs: `std.proof`
+
+A test tries some inputs. A proof is about all of them:
+
+```water
+import std.proof
+
+fn search(xs: [Int], x: Int) -> Int?:
+  var low = 0
+  var high = xs.len()
+  while low < high:
+    invariant(0 <= low and low <= high and high <= xs.len())
+    invariant(proof.all(0, low, i => xs[i] < x))
+    invariant(proof.all(high, xs.len(), i => xs[i] > x))
+    let mid = low + (high - low) / 2
+    if xs[mid] == x:
+      return mid
+    if xs[mid] < x:
+      low = mid + 1
+    else:
+      high = mid
+  None
+
+fn is_sorted(xs: [Int]) -> Bool:
+  proof.all(0, xs.len(), i => proof.all(i, xs.len(), j => xs[i] <= xs[j]))
+
+@proof
+fn search_is_right(xs: [Int], x: Int):
+  assume(is_sorted(xs))
+  match search(xs, x):
+    i: Int:
+      assert xs[i] == x
+    None:
+      assert not xs.contains(x)
+```
+
+The compiler turns the function and all that it calls into questions for [Z3](https://github.com/Z3Prover/z3), a program that you install yourself. `project.water` has to
+allow it:
+
+```water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+```
+
+`build`, `run`, `check` and `test` then stop if a proof fails, and mostly say for which values:
+
+```water
+fn middle(a: Int, b: Int) -> Int:
+  (a + b) / 2
+
+@proof
+fn middle_is_between(a: Int, b: Int):
+  assume(0 <= a and a <= b)
+  let m = middle(a, b)
+  assert a <= m and m <= b
+```
+
+```
+main.water:4:6: error[E094]: the result can be too large or too small for `Int` in a call from `middle_is_between`, for example with a = 1, b = 9223372036854775807
+```
+
+With `a + (b - a) / 2` it holds.
+
+* **What is shown:** each `assert` in the proof and in the functions that it calls, and that nothing there stops the program: no result that does not fit into its
+  type, no index outside of a list, no division by zero, no `expect` without a value and no `panic`.
+* **`assume(x)`** leaves out all inputs for which `x` is false or stops the program. If none are left, that is an error, because everything would be true then.
+* **`proof.all(from, to, i => ...)`** says that something is true for each number from `from` up to, but not including, `to`, and `proof.any` that it is for one of them.
+  Both are ordinary functions, too. `xs.all(...)`, `xs.any(...)` and `xs.contains(x)` say it about the items of a list.
+* **Loops:** a proof knows about a loop only what the `invariant` lines at the top level of its body say. Each has to be true when the loop starts, and still be true
+  after a step if it was before. In a `for i in a..b`, that is so with `i = a` first and with the next `i` after each step, so it can say `out.len() == i`. A `for` that
+  counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
+* **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
+* **In the program, nothing is left.** A proof is not a part of it, and `invariant` and `assume` do not run. Checks such as those of an index stay.
+* **What a proof can use:** `Bool`, integers, lists, structs, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
+  texts, floats, maps, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
+* **Time:** Z3 thinks about each question for up to 5 seconds. `proof.timeout(seconds: 30)` as the first line of a proof changes that. The time limit for macros holds for
+  the whole proof, so `--macro-timeout=60` may be needed as well. If Z3 cannot decide, the proof fails. An `assert` for a step on the way often helps, because what
+  has been shown once counts for the lines after it.
+* **Again and again:** a proof that held is not repeated until it, something that it uses, or Z3 changes. `--no-proofs` leaves all of them out. Proofs in a library count
+  only when you work on the library itself.

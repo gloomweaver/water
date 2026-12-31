@@ -1,0 +1,589 @@
+Proofs, in the format of `tests/project/cases.txt`. They need the solver Z3.
+=== what is true for all inputs
+import std.proof
+
+error Broken:
+  why: Int
+struct Range:
+  from: Int
+  to: Int = 0
+
+  fn size(self) -> Int:
+    self.to - self.from
+  fn grow(self: inout Self, by: Int):
+    self.to += by
+struct Pair<A, B>:
+  a: A
+  b: B
+
+const LIMIT = 100
+const ALSO = LIMIT * 2
+
+fn is_sorted(xs: [Int]) -> Bool:
+  proof.all(0, xs.len(), i => proof.all(i, xs.len(), j => xs[i] <= xs[j]))
+
+fn search(xs: [Int], x: Int) -> Int?:
+  var low = 0
+  var high = xs.len()
+  while low < high:
+    invariant(0 <= low and low <= high and high <= xs.len())
+    invariant(proof.all(0, low, i => xs[i] < x))
+    invariant(proof.all(high, xs.len(), i => xs[i] > x))
+    let mid = low + (high - low) / 2
+    if xs[mid] == x:
+      return mid
+    if xs[mid] < x:
+      low = mid + 1
+    else:
+      high = mid
+  None
+
+@proof
+fn search_is_right(xs: [Int], x: Int):
+  assume(is_sorted(xs))
+  match search(xs, x):
+    i: Int:
+      assert xs[i] == x
+    None:
+      assert not xs.contains(x)
+
+fn highest(xs: [Int]) -> Int?:
+  var best = xs.get(0)?
+  for i in 1..xs.len():
+    invariant(proof.all(0, i, k => xs[k] <= best))
+    invariant(proof.any(0, i, k => xs[k] == best))
+    best = max(best, xs[i])
+  best
+
+@proof
+fn highest_is_right(xs: [Int]):
+  let h = highest(xs) else:
+    assert xs.is_empty()
+    return
+  assert xs.all(x => x <= h) and xs.any(x => x == h)
+
+fn zeros(n: Int) -> [U8]:
+  var out: [U8] = []
+  for i in 0..n:
+    invariant(out.len() == i)
+    invariant(out.all(x => x == 0))
+    out.push!(0)
+  out
+@proof
+fn zeros_are_zeros(n: Int):
+  assume(n >= 0)
+  let xs = zeros(n)
+  assert xs.len() == n and xs.all(x => x == 0)
+
+@proof
+fn structs(r: Range, n: Int):
+  assume(0 <= r.from and r.from <= r.to and r.to < 1000 and 0 <= n and n < LIMIT)
+  var q = r
+  q.grow!(n)
+  assert q.size() == r.size() + n
+  assert q.from == r.from and (q == r) == (n == 0)
+  q.to = ALSO
+  assert q == Range(from: r.from, to: 200)
+  let p = Pair(a: n, b: r)
+  assert p.b.to == r.to and p.a == n
+
+fn check(n: Int) -> Int | Broken:
+  return Broken(why: n) if n < 0
+  n
+fn twice(n: Int) -> Int | Broken:
+  let m = check(n)?
+  return m if m > 1_000_000
+  m * 2
+@proof
+fn errors(n: Int):
+  let t = twice(n) else(e):
+    assert n < 0 and e.why == n
+    return
+  assert t >= n
+  assert (check(n) ?? 5) >= 0
+
+fn name(n: Int) -> Int:
+  match n:
+    1 | 2 -> 10
+    LIMIT -> 20
+    -1 -> 5
+    _ if n > 50 -> 30
+    _ -> 40
+@proof
+fn arms(n: Int):
+  let r = name(n)
+  assert (r == 10) == (n == 1 or n == 2)
+  assert (r == 30) == (n > 50 and n != 100)
+
+fn sum_to(n: Int) -> Int:
+  var sum = 0
+  for i in 0..=n:
+    invariant(sum * 2 == i * (i - 1))
+    sum += i
+  sum
+@proof
+fn gauss(n: Int):
+  assume(0 <= n and n < 1_000_000)
+  assert sum_to(n) == n * (n + 1) / 2
+
+fn bytes(x: U8, y: U8) -> U8:
+  x +% y
+@proof
+fn wraps(x: U8, y: U8):
+  let z = bytes(x, y)
+  assert Int(z) == (Int(x) + Int(y)) % 256
+  assert 0 == 0 and -7 / 2 == -3 and -7 % 2 == -1 and 7 / -2 == -3 and 7 % -2 == 1
+
+fn power(x: Int) -> Int:
+  var p = 1
+  for _ in 0..3:
+    p = p * x
+  p
+@proof
+fn unrolled(x: Int):
+  assume(x > -100 and x < 100)
+  assert power(x) == x * x * x
+
+fn swapped(xs: [Int], i: Int, j: Int) -> [Int]:
+  var ys = xs
+  ys.swap!(i, j)
+  ys
+@proof
+fn swaps(xs: [Int], i: Int, j: Int):
+  assume(0 <= i and i < j and j < xs.len())
+  let ys = swapped(xs, i, j)
+  assert ys[i] == xs[j] and ys[j] == xs[i]
+  assert xs[i..j].len() == j - i
+  let part = xs[i..j]
+  assert part[0] == xs[i]
+
+fn skip(xs: [Int]) -> Int:
+  var n = 0
+  for x in xs:
+    invariant(0 <= n)
+    continue if x < 0
+    break if n > 1000
+    n += 1
+  n
+@proof
+fn skips(xs: [Int]):
+  assert skip(xs) >= 0
+
+# These once gave the wrong answer.
+fn left_early(n: Int, o: Int?) -> Int:
+  let m = o else:
+    return n
+  if o is Int and m > n:
+    return m
+  n - m
+fn over_zero() -> Int:
+  var n = 0
+  for i in -1..2:
+    if i == 0:
+      ()
+    else:
+      n += i
+  n
+fn both_ways(n: Int) -> Int:
+  for i in 0..3:
+    if n > i:
+      return 1
+    else:
+      return 2
+  3
+@proof
+fn ways_out():
+  assert left_early(7, None) == 7 and left_early(7, 8) == 8 and left_early(7, 3) == 4
+  assert over_zero() == 0
+  assert both_ways(1) == 1 and both_ways(0) == 2
+
+fn main(io: cap Stdio):
+  io.print("{search([1, 3, 5], 3)} {highest([4, 9, 2])} {zeros(2)} {sum_to(4)}")
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- run src/main.water
+1 9 [0, 0] 10
+=== a claim that is wrong, with an example
+import std.proof
+
+fn bigger(a: Int, b: Int) -> Int:
+  if a > b then a else a
+@proof
+fn p(a: Int, b: Int):
+  assert bigger(a, b) >= b
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:7:10: error[E094]: this is not always true, for example with ...
+=== a number that gets too large, in a function that the proof calls
+import std.proof
+
+fn mid(a: Int, b: Int) -> Int:
+  (a + b) / 2
+@proof
+fn p(a: Int, b: Int):
+  assume(0 <= a and a <= b)
+  let m = mid(a, b)
+  assert a <= m and m <= b
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:4:6: error[E094]: the result can be too large or too small for `Int` in a call from `p`, for example with ...
+=== an index outside of a list
+import std.proof
+
+fn first(xs: [Int]) -> Int:
+  xs[0]
+@proof
+fn p(xs: [Int]):
+  let x = first(xs)
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:4:5: error[E094]: the index can be outside of the list in a call from `p`, for example with ...
+=== a division by zero
+import std.proof
+
+@proof
+fn p(a: Int, b: Int):
+  let x = a / b
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:5:13: error[E094]: this can divide by zero, for example with ...
+=== assumptions that no input fits
+import std.proof
+
+@proof
+fn p(a: Int):
+  assume(a > 3)
+  assume(a < 2)
+  assert false
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:6:9: error[E094]: no input is left, because the assumptions up to here contradict each other
+=== a loop without `invariant`
+import std.proof
+
+fn count(n: Int) -> Int:
+  var i = 0
+  while i < n:
+    i += 1
+  i
+@proof
+fn p(n: Int):
+  assume(n >= 0)
+  assert count(n) == n
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:11:10: error[E094]: this is not always true, for example with ...
+=== an `invariant` that is wrong at first
+import std.proof
+
+fn count(n: Int) -> Int:
+  var i = 1
+  while i < n:
+    invariant(0 <= i and i <= n)
+    i += 1
+  i
+@proof
+fn p(n: Int):
+  assume(n >= 0)
+  assert count(n) == n
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:6:14: error[E094]: this is not always true when the loop starts in a call from `p`, for example with ...
+=== an `invariant` that is wrong after a step
+import std.proof
+
+fn count(n: Int) -> Int:
+  var i = 0
+  while i < n:
+    invariant(0 <= i and i <= n)
+    i += 2
+  i
+@proof
+fn p(n: Int):
+  assume(n >= 0 and n < 100)
+  assert count(n) == n
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:6:14: error[E094]: this is not always true after a step of the loop in a call from `p`, for example with ...
+=== a claim about one kind of value
+import std.proof
+
+fn half(n: Int) -> Int?:
+  if n % 2 == 0 then n / 2 else None
+@proof
+fn p(n: Int):
+  match half(n):
+    h: Int:
+      assert h * 2 == n
+      assert h != 21
+    None:
+      assert n % 2 == 1
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:10:14: error[E094]: this is not always true, for example with n = 42
+=== an example with structs, unions and lists
+import std.proof
+
+struct P:
+  x: Int
+  ys: [U8] = []
+@proof
+fn p(a: P, b: P?):
+  assume(a.x > 5 and a.ys.len() == 2)
+  assert b != a
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:9:10: error[E094]: this is not always true, for example with ...
+=== a `panic` that can be reached
+import std.proof
+
+fn f(n: Int):
+  if n == 7:
+    panic("no")
+@proof
+fn p(a: Int):
+  f(a)
+
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:5:5: error[E094]: this `panic` can be reached in a call from `p`, for example with a = 7
+=== what comes after a loop and a call is not true by itself
+import std.proof
+
+fn is_sorted(xs: [Int]) -> Bool:
+  proof.all(0, xs.len(), i => proof.all(i, xs.len(), j => xs[i] <= xs[j]))
+
+fn search(xs: [Int], x: Int) -> Int?:
+  var low = 0
+  var high = xs.len()
+  while low < high:
+    invariant(0 <= low and low <= high and high <= xs.len())
+    invariant(proof.all(0, low, i => xs[i] < x))
+    invariant(proof.all(high, xs.len(), i => xs[i] > x))
+    let mid = low + (high - low) / 2
+    if xs[mid] == x:
+      return mid
+    if xs[mid] < x:
+      low = mid + 1
+    else:
+      high = mid
+  None
+
+@proof
+fn end(xs: [Int], x: Int):
+  assume(is_sorted(xs))
+  let i = search(xs, x)
+  assert i is Int
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:26:10: error[E094]: this is not always true, for example with ...
+=== a function that calls itself
+import std.proof
+
+fn down(n: Int) -> Int:
+  if n <= 0 then 0 else down(n - 1)
+@proof
+fn p(n: Int):
+  assert down(n) == 0
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:4:25: error[E094]: a proof cannot use functions that call themselves yet, such as `down`
+=== a type that proofs do not know
+import std.proof
+
+@proof
+fn p(x: F64):
+  assert x == x
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:4:6: error[E094]: a proof cannot use values of the type `F64` yet
+=== a claim about whole numbers that need more than the solver has
+import std.proof
+
+@proof
+fn p(a: Int, b: Int, c: Int):
+  proof.timeout(seconds: 1)
+  assume(a > 0 and b > 0 and c > 0 and a < 2000 and b < 2000 and c < 2000)
+  assert a * a * a + b * b * b != c * c * c
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:7:10: error[E094]: this is not always true, or the solver could not decide it in 1 second. An `assert` or `invariant` for a step on the way can help, and so can `proof.timeout(seconds: ...)`
+=== the project does not allow the solver
+import std.proof
+
+fn one() -> Int:
+  2
+@proof
+fn p():
+  assert one() == 1
+fn main(io: cap Stdio):
+  io.print("runs")
+--- file project.water
+app:
+  caps: [Stdio]
+--- check src/main.water
+src/main.water:5:2: error[E135]: the macro `proof` may not use `cap Proc`; add `Proc.limit(exec: "name")` to the `caps` of `proof` in project.water
+=== `--no-proofs` leaves them out
+import std.proof
+
+fn one() -> Int:
+  2
+@proof
+fn p():
+  assert one() == 1
+fn main(io: cap Stdio):
+  io.print("runs")
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- run --no-proofs src/main.water
+runs
+=== the proofs of a library are not checked
+import lib
+fn main(io: cap Stdio):
+  io.print(str(lib.one()))
+--- file libs/lib/project.water
+project:
+  main: "lib.water"
+--- file libs/lib/lib.water
+import std.proof
+
+fn one() -> Int:
+  2
+@proof
+fn p():
+  assert one() == 1
+--- file project.water
+libs:
+  lib:
+    caps: []
+--- run src/main.water
+2
+=== a function that a macro changes
+import std.proof
+
+macro twice(f):
+  let name = f.at(1)
+  quote:
+    fn $name() -> Int:
+      2
+@twice
+fn one() -> Int:
+  1
+@proof
+fn p():
+  assert one() == 1
+fn main():
+  ()
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- check src/main.water
+src/main.water:13:10: error[E094]: a proof cannot use `one` yet
+=== `invariant` and `assume` cost nothing and check nothing in the program
+import std.proof
+
+fn count(n: Int) -> Int:
+  var i = 0
+  while i < n:
+    invariant(i > 100)
+    i += 1
+  i
+fn main(io: cap Stdio):
+  assume(count(3) == 4)
+  io.print("{count(3)}")
+--- file project.water
+macros:
+  proof:
+    caps: [Proc.limit(exec: "z3")]
+--- run src/main.water
+3

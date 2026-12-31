@@ -1,0 +1,1935 @@
+# SPDX-License-Identifier: MIT-0
+
+# Proofs that hold for all inputs, not only for those that a test tries:
+#
+#   @proof
+#   fn search_is_right(xs: [Int], x: Int):
+#     assume(proof.all(0, xs.len() - 1, i => xs[i] <= xs[i + 1]))
+#     ...
+#     assert ...
+#
+# The macro turns the function and all that it calls into questions for the solver Z3. `project.water` has to allow that:
+#
+#   macros:
+#     proof:
+#       caps: [Proc.limit(exec: "z3")]
+#
+# How it works: the function runs once with names in place of values. `live` is the condition for getting to the current line, a variable
+# holds a term, and where two ways meet, its new term is `(ite condition one other)`. Each `assert`, and all that could stop the program,
+# becomes a question whether there are inputs for which it is false.
+
+# Whether `f` is true for each number from `from` up to, but not including, `to`.
+fn all(from: Int, to: Int, f: fn(Int) -> Bool) -> Bool:
+  for i in from..to:
+    return false if not f(i)
+  true
+# Whether `f` is true for one of these numbers.
+fn any(from: Int, to: Int, f: fn(Int) -> Bool) -> Bool:
+  for i in from..to:
+    return true if f(i)
+  false
+# In a proof: how long the solver may think about each question. 5 seconds are usual.
+fn timeout(seconds: Int):
+  ()
+
+# In a proof: only inputs count for which this runs and is true.
+macro assume(cond):
+  quote:
+    if false:
+      assert $cond
+# At the start of a loop: what is true before each step and after the last one. Costs nothing when the program runs.
+macro invariant(cond):
+  quote:
+    if false:
+      assert $cond
+
+macro proof(f: Typed, proc: cap Proc):
+  let every = quote:
+    all
+  let some = quote:
+    any
+  let wait = quote:
+    timeout
+  var p = Prover(all: every, any: some, timeout: wait)
+  prove(&p, f)
+  solve(p, f, proc)
+  Ast.block([])
+
+# ------------------------------------------------------------- types
+
+const INT = 0
+const BOOL = 1
+const NIL = 2  # `None` and `()`
+const LIST = 3
+const STRUCT = 4
+const UNION = 5
+const FUN = 6
+
+# `key` is the same for equal types. `sort` is its name in the questions.
+struct Type:
+  kind: Int
+  key: Str
+  sort: Str
+  parts: [Type] = []
+  names: [Str] = []  # of the fields
+  defaults: [Ast] = []  # their values, or `()`
+  item: [Ast] = []  # of a struct: its declaration
+  low: Str = ""
+  high: Str = ""
+  fails: Bool = false  # `None` or an error
+
+# A term with its type, or a function literal with the variables around it
+struct Val:
+  t: Type
+  s: Str = ""
+  code: [Ast] = []
+  around: [Var] = []
+struct Var:
+  name: Str
+  v: Val
+# Where a value is: a variable, and the way from there
+struct Step:
+  field: Str
+  index: Val
+struct Place:
+  at: Int  # the variable, or -1
+  steps: [Step] = []
+struct Arg:
+  label: Str
+  v: Val
+  place: Place
+struct State:
+  vars: [Var] = []
+  live: Str = "true"
+struct Exit:
+  state: State
+  v: Val
+struct Loop:
+  depth: Int
+  breaks: [State] = []
+  nexts: [State] = []
+struct Bound:
+  name: Str
+  cond: Str
+struct Bind:
+  name: Str
+  t: Type
+struct Ask:
+  node: Ast
+  what: Str
+  shown: [Var]
+  loops: Bool  # whether a loop came before it
+  inside: Bool = false  # whether it is in a function that the proof calls
+  possible: Bool = false  # asks whether any input is left, not whether something is always true
+
+const KIND_INT = Type(kind: INT, key: "Int", sort: "Int", low: "(- 9223372036854775808)", high: "9223372036854775807")
+const KIND_BOOL = Type(kind: BOOL, key: "Bool", sort: "Bool")
+const KIND_NONE = Type(kind: NIL, key: "None", sort: "Nil", fails: true)
+const KIND_UNIT = Type(kind: NIL, key: "()", sort: "Nil")
+const KIND_FUN = Type(kind: FUN, key: "fn", sort: "")
+
+fn int_type(name: Str) -> Type?:
+  let low = match name:
+    "Int" -> "(- 9223372036854775808)"
+    "I8" -> "(- 128)"
+    "I16" -> "(- 32768)"
+    "I32" -> "(- 2147483648)"
+    "U8" | "U16" | "U32" | "U64" -> "0"
+    _ -> ""
+  let high = match name:
+    "Int" -> "9223372036854775807"
+    "I8" -> "127"
+    "I16" -> "32767"
+    "I32" -> "2147483647"
+    "U8" -> "255"
+    "U16" -> "65535"
+    "U32" -> "4294967295"
+    "U64" -> "18446744073709551615"
+    _ -> ""
+  if low == "" then None else Type(kind: INT, key: name, sort: "Int", low: low, high: high)
+
+# ------------------------------------------------------------- trees
+
+# The parts of a line, or the node itself
+fn parts(n: Ast) -> [Ast]:
+  return [n] if n.kind() != "group"
+  var out = []
+  for i in 0..n.len():
+    out.push!(n.at(i))
+  out
+fn word(n: Ast) -> Str:
+  let k = n.kind()
+  if k == "ident" or k == "operator" then n.text() else ""
+fn is_word(ns: [Ast], i: Int, w: Str) -> Bool:
+  i < ns.len() and word(ns[i]) == w
+# `kind` looks through a block with one line.
+fn is_block(n: Ast) -> Bool:
+  "{n}".starts_with("(block")
+fn is_kind(ns: [Ast], i: Int, k: Str) -> Bool:
+  i < ns.len() and ns[i].kind() == k and (i < ns.len() - 1 or not is_block(ns[i]))
+fn find_word(ns: [Ast], from: Int, w: Str) -> Int:
+  for i in from..ns.len():
+    return i if word(ns[i]) == w
+  -1
+# `if` at the end of `return x if c`, or -1
+fn late_if(ns: [Ast]) -> Int:
+  let i = find_word(ns, 1, "if")
+  if i > 0 and find_word(ns, i, "then") < 0 then i else -1
+fn is_assign(w: Str) -> Bool:
+  w == "=" or w.len() > 1 and w.ends_with("=") and not ["==", "!=", "<=", ">="].contains(w)
+fn level(w: Str) -> Int:
+  match w:
+    "or" -> 0
+    "and" -> 1
+    "==" | "!=" | "<" | "<=" | ">" | ">=" | "is" -> 3
+    ".." | "..=" -> 4
+    "??" -> 5
+    "|" -> 6
+    "^" -> 7
+    "&" -> 8
+    "<<" | ">>" -> 9
+    "+" | "-" | "+%" | "-%" -> 10
+    "*" | "/" | "%" | "*%" -> 11
+    _ -> -1
+# Whether a name follows by a way to a part of it, and then by a change
+fn changes(ns: [Ast], i: Int) -> Bool:
+  var k = i + 1
+  while k < ns.len():
+    if is_kind(ns, k, "brackets"):
+      k += 1
+    else if is_word(ns, k, "."):
+      k += 2
+    else:
+      break
+  is_word(ns, k, "!") or is_assign(if k < ns.len() then word(ns[k]) else "")
+# Adds the names of the variables that some code can change.
+fn changed(n: Ast, out: inout [Str]):
+  let k = n.kind()
+  if k == "group":
+    let ns = parts(n)
+    for i in 0..ns.len():
+      if ns[i].kind() == "ident" and (changes(ns, i) or i > 0 and is_word(ns, i - 1, "&")) and not out.contains(ns[i].text()):
+        out.push!(ns[i].text())
+      changed(ns[i], &out)
+  else if ["parens", "brackets", "braces", "angles", "block"].contains(k):
+    for g in n.groups():
+      changed(g, &out)
+fn no(n: Ast, what: Str) -> Never:
+  Ast.error(n, "a proof cannot use {what} yet")
+
+# ------------------------------------------------------------- terms
+
+fn is_plain(s: Str) -> Bool:
+  not s.contains(" ")
+fn and_(a: Str, b: Str) -> Str:
+  return b if a == "true" or b == "false"
+  return a if b == "true" or a == "false"
+  "(and {a} {b})"
+fn or_(a: Str, b: Str) -> Str:
+  return b if a == "false" or b == "true"
+  return a if b == "false" or a == "true"
+  "(or {a} {b})"
+fn not_(a: Str) -> Str:
+  return "false" if a == "true"
+  return "true" if a == "false"
+  return a[5..a.len() - 1] if a.starts_with("(not ")
+  "(not {a})"
+fn implies(a: Str, b: Str) -> Str:
+  return b if a == "true"
+  return "true" if b == "true" or a == "false"
+  "(=> {a} {b})"
+fn ite(c: Str, a: Str, b: Str) -> Str:
+  return a if a == b or c == "true"
+  return b if c == "false"
+  "(ite {c} {a} {b})"
+fn len_of(v: Val) -> Str:
+  "({v.t.sort}_len {v.s})"
+fn item_of(v: Val, i: Str) -> Val:
+  Val(t: v.t.parts[0], s: "(select ({v.t.sort}_at {v.s}) {i})")
+fn field_of(v: Val, i: Int) -> Val:
+  Val(t: v.t.parts[i], s: "({v.t.sort}_{i} {v.s})")
+fn is_member(v: Val, i: Int) -> Str:
+  "((_ is {v.t.sort}_m{i}) {v.s})"
+fn member_of(v: Val, i: Int) -> Val:
+  Val(t: v.t.parts[i], s: "({v.t.sort}_v{i} {v.s})")
+fn list_from(t: Type, at: Str, n: Str) -> Val:
+  Val(t: t, s: "({t.sort}_ {at} {n})")
+fn index_in(t: Type, key: Str) -> Int:
+  for i in 0..t.parts.len():
+    return i if t.parts[i].key == key
+  -1
+fn unit() -> Val:
+  Val(t: KIND_UNIT, s: "nil")
+fn boolean(s: Str) -> Val:
+  Val(t: KIND_BOOL, s: s)
+fn int(s: Str) -> Val:
+  Val(t: KIND_INT, s: s)
+fn between(low: Str, s: Str, high: Str) -> Str:
+  "(and (<= {low} {s}) (<= {s} {high}))"
+fn inside(s: Str, n: Str) -> Str:
+  "(and (<= 0 {s}) (< {s} {n}))"
+# What is true for each value of a type. For the items of a list, this is said when one is read.
+fn well(v: Val) -> Str:
+  match v.t.kind:
+    INT -> between(v.t.low, v.s, v.t.high)
+    LIST -> between("0", len_of(v), KIND_INT.high)
+    STRUCT:
+      var out = "true"
+      for i in 0..v.t.parts.len():
+        out = and_(out, well(field_of(v, i)))
+      out
+    UNION:
+      var out = "true"
+      for i in 0..v.t.parts.len():
+        out = and_(out, implies(is_member(v, i), well(member_of(v, i))))
+      out
+    _ -> "true"
+# For a first try: numbers and lists that are pleasant to read
+fn small(v: Val) -> Str:
+  match v.t.kind:
+    INT -> "(and (<= (- 9) {v.s}) (<= {v.s} 9))"
+    LIST:
+      var out = "(<= {len_of(v)} 4)"
+      for i in 0..4:
+        out = and_(out, small(item_of(v, "{i}")))
+      out
+    STRUCT:
+      var out = "true"
+      for i in 0..v.t.parts.len():
+        out = and_(out, small(field_of(v, i)))
+      out
+    UNION:
+      var out = "true"
+      for i in 0..v.t.parts.len():
+        out = and_(out, implies(is_member(v, i), small(member_of(v, i))))
+      out
+    _ -> "true"
+
+# ------------------------------------------------------------- running with terms
+
+struct Prover:
+  all: Ast
+  any: Ast
+  timeout: Ast
+  out: [Str] = []
+  count: Int = 0
+  sorts: Map<Str, Type> = Map()
+  making: [Str] = []  # structs whose fields are being read
+  asks: [Ask] = []
+  wait: Int = 5
+  loops: Bool = false
+  stepped: Int = 0  # how many loops ran with any number of steps
+  assuming: Bool = false  # while what would be a question is taken as given
+  bounds: [Bound] = []  # of the quantifiers around the current code
+  now: State = State()
+  # Of the current function
+  depth: Int = 0
+  names: [Bind] = []  # its type parameters
+  exits: [Exit] = []
+  gives: Type = KIND_UNIT
+  around: [Loop] = []
+  calls: [Str] = []
+  shown: [Var] = []
+
+  fn fresh(self: inout Self, prefix: Str) -> Str:
+    self.count += 1
+    "{prefix}{self.count}"
+  # A short name for a long term
+  fn named(self: inout Self, sort: Str, s: Str) -> Str:
+    return s if is_plain(s) or not self.bounds.is_empty()
+    let n = self.fresh!("t")
+    self.out.push!("(define-fun {n} () {sort} {s})")
+    n
+  fn live(self: inout Self) -> Str:
+    let s = self.now.live
+    self.named!("Bool", s)
+  # Joins a way that ended here with the current one.
+  fn join_way(self: inout Self, s: State, n: Ast):
+    let now = self.now
+    self.now = self.meet!(s, now, n)
+  fn keep(self: inout Self, v: Val) -> Val:
+    return v if v.t.kind == FUN
+    let s = self.named!(v.t.sort, v.s)
+    Val(t: v.t, s: s)
+  fn unknown(self: inout Self, t: Type, n: Ast) -> Val:
+    if t.kind == FUN:
+      no(n, "a function value that changes")
+    if not self.bounds.is_empty():
+      Ast.error(n, "a loop cannot run inside a condition for all items or numbers")
+    let s = self.fresh!("x")
+    self.out.push!("(declare-const {s} {t.sort})")
+    let v = Val(t: t, s: s)
+    let w = well(v)
+    if w != "true":
+      self.out.push!("(assert {w})")
+    v
+  fn everywhere(self, cond: Str) -> Str:
+    var s = implies(self.now.live, cond)
+    for b in self.bounds.reverse():
+      if s != "true":
+        s = "(forall (({b.name} Int)) {implies(b.cond, s)})"
+    s
+  fn fact(self: inout Self, cond: Str):
+    let s = self.everywhere(cond)
+    if s != "true":
+      self.out.push!("(assert {s})")
+  fn check(self: inout Self, n: Ast, cond: Str, what: Str):
+    if self.assuming:
+      self.fact!(cond)
+      return
+    self.must!(n, cond, what)
+  # A question, also while others are taken as given
+  fn must(self: inout Self, n: Ast, cond: Str, what: Str):
+    let s = self.everywhere(cond)
+    return if s == "true"
+    let i = self.asks.len()
+    self.asks.push!(Ask(node: n, what: what, shown: self.shown, loops: self.loops, inside: self.depth > 0))
+    self.out.push!("(push)(echo \"#{i}\")(assert (not {s}))(check-sat)")
+    self.out.push!("{self.values()}(assert {self.all_small()})(check-sat){self.values()}(pop)")
+    self.out.push!("(assert {s})")
+  fn all_small(self) -> Str:
+    var s = "true"
+    for x in self.shown:
+      s = and_(s, small(x.v))
+    s
+  fn values(self) -> Str:
+    var terms = []
+    for x in self.shown:
+      looks(x.v, 2, &terms)
+    if terms.is_empty() then "" else "(get-value ({terms.join(" ")}))"
+
+  # ---- types
+
+  fn type_error(self, n: Ast, name: Str) -> Never:
+    no(n, "values of the type `{name}`")
+  fn list_type(self: inout Self, of: Type) -> Type:
+    let key = "[{of.key}]"
+    let known = self.sorts.get(key)
+    return known if known is Type
+    let s = self.fresh!("L")
+    self.out.push!("(declare-datatypes (({s} 0)) ((({s}_ ({s}_at (Array Int {of.sort})) ({s}_len Int)))))")
+    let t = Type(kind: LIST, key: key, sort: s, parts: [of])
+    self.sorts.set!(key, t)
+    t
+  fn union_type(self: inout Self, all: [Type]) -> Type:
+    var flat: [Type] = []
+    for t in all:
+      for x in if t.kind == UNION then t.parts else [t]:
+        if not flat.any(y => y.key == x.key):
+          flat.push!(x)
+    return flat[0] if flat.len() == 1
+    let keys = flat.map(x => x.key).sort()
+    let key = keys.join("|")
+    let known = self.sorts.get(key)
+    return known if known is Type
+    var sorted = []
+    for k in keys:
+      for x in flat:
+        if x.key == k:
+          sorted.push!(x)
+    let s = self.fresh!("U")
+    var cases = ""
+    for i in 0..sorted.len():
+      cases += "({s}_m{i} ({s}_v{i} {sorted[i].sort}))"
+    self.out.push!("(declare-datatypes (({s} 0)) (({cases})))")
+    let t = Type(kind: UNION, key: key, sort: s, parts: sorted)
+    self.sorts.set!(key, t)
+    t
+  # A type as it is written. `n` is where to say what is wrong.
+  fn type_from(self: inout Self, ns: [Ast], n: Ast) -> Type:
+    var i = 0
+    let t = self.types!(ns, &i, n)
+    if i != ns.len():
+      self.type_error(n, "{Ast.group(ns)}")
+    t
+  fn types(self: inout Self, ns: [Ast], i: inout Int, n: Ast) -> Type:
+    var all = []
+    while true:
+      all.push!(self.one_type!(ns, &i, n))
+      if is_word(ns, i, "?"):
+        i += 1
+        all.push!(KIND_NONE)
+      break if not is_word(ns, i, "|")
+      i += 1
+    if all.len() == 1 then all[0] else self.union_type!(all)
+  fn one_type(self: inout Self, ns: [Ast], i: inout Int, n: Ast) -> Type:
+    if i >= ns.len():
+      self.type_error(n, "?")
+    let x = ns[i]
+    i += 1
+    let k = x.kind()
+    if k == "brackets" and x.len() == 1:
+      let of = self.type_from!(parts(x.groups()[0]), n)
+      return self.list_type!(of)
+    if k == "parens":
+      return KIND_UNIT if x.len() == 0
+      return self.type_from!(parts(x.groups()[0]), n) if x.len() == 1
+    if k != "ident":
+      self.type_error(n, "{x}")
+    let name = x.text()
+    if name == "fn":
+      i = ns.len()
+      return KIND_FUN
+    let whole = int_type(name)
+    return whole if whole is Type
+    return KIND_BOOL if name == "Bool"
+    return KIND_NONE if name == "None"
+    return KIND_UNIT if name == "Never"
+    for b in self.names:
+      return b.t if b.name == name
+    var path = [x]
+    while is_word(ns, i, "."):
+      path.append!(ns[i..i + 2])
+      i += 2
+    var given = []
+    if is_kind(ns, i, "angles"):
+      for g in ns[i].groups():
+        given.push!(self.type_from!(parts(g), n))
+      i += 1
+    let item = Ast.resolve(Ast.group(path)) else:
+      self.type_error(n, name)
+    self.declared!(item, given, n)
+  # The type that a declaration makes
+  fn declared(self: inout Self, item: Ast, given: [Type], n: Ast) -> Type:
+    let ns = parts(item)
+    let what = word(ns[0])
+    let name = ns[1].text()
+    var binds = []
+    var i = 2
+    if is_kind(ns, i, "angles"):
+      let gs = ns[i].groups()
+      if gs.len() != given.len():
+        self.type_error(n, name)
+      for k in 0..gs.len():
+        binds.push!(Bind(name: parts(gs[k])[0].text(), t: given[k]))
+      i += 1
+    let before = self.names
+    self.names = binds
+    if what == "type":
+      let t = self.type_from!(ns[find_word(ns, i, "=") + 1..], n)
+      self.names = before
+      return t
+    if what != "struct" and what != "error":
+      self.type_error(n, name)
+    # Two structs with the same name in different modules differ in their text.
+    let key = "{name}<{given.map(t => t.key).join(",")}>{item}"
+    let known = self.sorts.get(key)
+    if known is Type:
+      self.names = before
+      return known
+    if self.making.contains(key):
+      no(n, "`{name}`, which can hold itself,")
+    self.making.push!(key)
+    var t = Type(kind: STRUCT, key: key, sort: "", item: [item], fails: what == "error")
+    if i < ns.len() and is_block(ns[i]):
+      for g in ns[i].groups():
+        var fs = parts(g)
+        continue if is_word(fs, 0, "fn") or is_word(fs, 0, "@") or is_word(fs, 0, "(")
+        if is_word(fs, 0, "private"):
+          fs = fs[1..]
+        continue if fs.len() < 3
+        if not is_word(fs, 1, ":"):
+          self.type_error(n, name)
+        let eq = find_word(fs, 2, "=")
+        t.names.push!(fs[0].text())
+        t.parts.push!(self.type_from!(fs[2..if eq < 0 then fs.len() else eq], n))
+        t.defaults.push!(if eq < 0 then Ast.parens([]) else Ast.group(fs[eq + 1..]))
+    self.making.pop!()
+    self.names = before
+    let s = self.fresh!("S")
+    t.sort = s
+    var fields = ""
+    for k in 0..t.parts.len():
+      if t.parts[k].kind == FUN:
+        self.type_error(n, name)
+      fields += " ({s}_{k} {t.parts[k].sort})"
+    self.out.push!("(declare-datatypes (({s} 0)) ((({s}_{fields}))))")
+    self.sorts.set!(key, t)
+    t
+  # What the compiler knows about a value, or None
+  fn told(self: inout Self, n: Ast) -> Type?:
+    let t = n.type()?
+    self.type_from!(parts(t), n)
+
+  # ---- values
+
+  # The same value as another type: a member of a union as the union, and the other way round where the program has tested it
+  fn as_type(self: inout Self, v: Val, t: Type, n: Ast) -> Val:
+    return v if v.t.key == t.key or v.t.kind == FUN or t.kind == FUN
+    if t.kind == UNION and v.t.kind != UNION:
+      let i = index_in(t, v.t.key)
+      return Val(t: t, s: "({t.sort}_m{i} {v.s})") if i >= 0
+    if v.t.kind == UNION and t.kind != UNION:
+      let i = index_in(v.t, t.key)
+      return member_of(v, i) if i >= 0
+    if v.t.kind == UNION and t.kind == UNION:
+      let one = self.keep!(v)
+      var s = ""
+      for i in 0..v.t.parts.len():
+        let k = index_in(t, v.t.parts[i].key)
+        continue if k < 0
+        let x = "({t.sort}_m{k} {member_of(one, i).s})"
+        s = if s == "" then x else "(ite {is_member(one, i)} {x} {s})"
+      return Val(t: t, s: s) if s != ""
+    no(n, "a value of the type `{short(v.t)}` as `{short(t)}`")
+  # Two values as the type that holds both
+  fn join(self: inout Self, a: Val, b: Val) -> Type:
+    if a.t.key == b.t.key then a.t else self.union_type!([a.t, b.t])
+  fn either(self: inout Self, c: Str, a: Val, b: Val, n: Ast) -> Val:
+    return a if a.t.kind == FUN
+    let t = self.join!(a, b)
+    let x = self.as_type!(a, t, n)
+    let y = self.as_type!(b, t, n)
+    Val(t: t, s: ite(c, x.s, y.s))
+  fn is_failure(self, v: Val) -> Str:
+    return if v.t.fails then "true" else "false" if v.t.kind != UNION
+    var s = "false"
+    for i in 0..v.t.parts.len():
+      if v.t.parts[i].fails:
+        s = or_(s, is_member(v, i))
+    s
+  fn without_failures(self: inout Self, v: Val, n: Ast) -> Val:
+    return v if v.t.kind != UNION
+    let left = v.t.parts.filter(x => not x.fails)
+    return unit() if left.is_empty()
+    let t = self.union_type!(left)
+    self.as_type!(v, t, n)
+  fn only_failures(self: inout Self, v: Val, n: Ast) -> Val:
+    return v if v.t.kind != UNION
+    let left = v.t.parts.filter(x => x.fails)
+    return unit() if left.is_empty()
+    let t = self.union_type!(left)
+    self.as_type!(v, t, n)
+  fn equal(self: inout Self, a: Val, b: Val) -> Str:
+    match a.t.kind:
+      LIST:
+        let x = self.keep!(a)
+        let y = self.keep!(b)
+        let q = self.fresh!("q")
+        let same = self.equal!(item_of(x, q), item_of(y, q))
+        # The first half says nothing new, but the solver finds examples with it.
+        "(or (= {x.s} {y.s}) (and (= {len_of(x)} {len_of(y)}) (forall (({q} Int)) (=> {inside(q, len_of(x))} {same}))))"
+      STRUCT:
+        var s = "true"
+        for i in 0..a.t.parts.len():
+          let same = self.equal!(field_of(a, i), field_of(b, i))
+          s = and_(s, same)
+        s
+      UNION:
+        var s = "false"
+        for i in 0..a.t.parts.len():
+          let same = self.equal!(member_of(a, i), member_of(b, i))
+          s = or_(s, and_(and_(is_member(a, i), is_member(b, i)), same))
+        s
+      NIL -> "true"
+      _ -> "(= {a.s} {b.s})"
+  # An item that is read has all that its type says.
+  fn read(self: inout Self, v: Val, i: Str) -> Val:
+    let x = item_of(v, i)
+    self.fact!(well(x))
+    x
+  # A number that has to fit into its type
+  fn fitting(self: inout Self, n: Ast, t: Type, s: Str, what: Str) -> Val:
+    let v = Val(t: t, s: self.named!("Int", s))
+    self.check!(n, between(t.low, v.s, t.high), what)
+    v
+  fn wrapped(self: inout Self, t: Type, s: Str) -> Val:
+    let v = self.named!("Int", s)
+    let size = "(+ (- {t.high} {t.low}) 1)"
+    Val(t: t, s: if t.low == "0" then "(mod {v} {size})" else "(+ (mod (- {v} {t.low}) {size}) {t.low})")
+
+  # ---- expressions
+
+  fn value(self: inout Self, ns: [Ast], want: Type?) -> Val:
+    if ns.is_empty():
+      Ast.error(Ast.group(ns), "a proof expects a value here")
+    var i = 0
+    let v = self.expr!(ns, &i, 0, want)
+    if i < ns.len():
+      no(ns[i], "`{ns[i]}` here")
+    if want is Type then self.as_type!(v, want, ns[0]) else v
+  fn condition(self: inout Self, ns: [Ast]) -> Str:
+    let v = self.value!(ns, KIND_BOOL)
+    v.s
+  fn expr(self: inout Self, ns: [Ast], i: inout Int, lowest: Int, want: Type?) -> Val:
+    if i >= ns.len():
+      Ast.error(ns[ns.len() - 1], "a proof expects a value after this")
+    if is_word(ns, i, "not"):
+      i += 1
+      let v = self.expr!(ns, &i, 2, KIND_BOOL)
+      return self.rest!(ns, &i, lowest, boolean(not_(v.s)), want)
+    if is_word(ns, i, "if"):
+      return self.choice!(ns, &i, want)
+    if is_word(ns, i + 1, "=>"):
+      let code = ns[i..]
+      i = ns.len()
+      return Val(t: KIND_FUN, code: code, around: self.now.vars)
+    let v = self.prefix!(ns, &i, want)
+    self.rest!(ns, &i, lowest, v, want)
+  fn choice(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
+    let at = ns[i]
+    i += 1
+    let c = self.expr!(ns, &i, 0, KIND_BOOL)
+    let cond = self.named!("Bool", c.s)
+    if not is_word(ns, i, "then"):
+      no(at, "this `if`")
+    i += 1
+    let live = self.now.live
+    self.now.live = and_(live, cond)
+    let a = self.expr!(ns, &i, 0, want)
+    if not is_word(ns, i, "else"):
+      no(at, "`then` without `else`")
+    i += 1
+    self.now.live = and_(live, not_(cond))
+    let b = self.expr!(ns, &i, 0, want)
+    self.now.live = live
+    self.either!(cond, a, b, at)
+  fn rest(self: inout Self, ns: [Ast], i: inout Int, lowest: Int, first: Val, want: Type?) -> Val:
+    var a = first
+    while i < ns.len():
+      let o = ns[i]
+      let w = word(o)
+      let l = level(w)
+      break if l < lowest or l < 0 or l == 4
+      i += 1
+      if w == "and" or w == "or":
+        let left = self.named!("Bool", a.s)
+        let live = self.now.live
+        self.now.live = and_(live, if w == "and" then left else not_(left))
+        let b = self.expr!(ns, &i, l + 1, KIND_BOOL)
+        self.now.live = live
+        a = boolean(if w == "and" then and_(left, b.s) else or_(left, b.s))
+        continue
+      if w == "is":
+        let t = self.types!(ns, &i, o)
+        let v = self.keep!(a)
+        a = boolean(self.is_type(v, t))
+        continue
+      if w == "??":
+        let v = self.keep!(a)
+        let bad = self.is_failure(v)
+        let good = self.without_failures!(v, o)
+        let live = self.now.live
+        self.now.live = and_(live, bad)
+        let b = self.expr!(ns, &i, l, want)
+        self.now.live = live
+        a = if v.t.kind == UNION then self.either!(bad, b, good, o) else if v.t.fails then b else v
+        continue
+      let b = self.expr!(ns, &i, l + 1, if l == 3 then a.t else a.t)
+      a = self.operator!(o, w, a, b)
+    a
+  fn is_type(self, v: Val, t: Type) -> Str:
+    return if index_in(t, v.t.key) >= 0 or v.t.key == t.key then "true" else "false" if v.t.kind != UNION
+    var s = "false"
+    for i in 0..v.t.parts.len():
+      if v.t.parts[i].key == t.key or t.kind == UNION and index_in(t, v.t.parts[i].key) >= 0:
+        s = or_(s, is_member(v, i))
+    s
+  fn operator(self: inout Self, o: Ast, w: Str, a: Val, b: Val) -> Val:
+    if w == "==" or w == "!=":
+      let t = self.join!(a, b)
+      let x = self.as_type!(a, t, o)
+      let y = self.as_type!(b, t, o)
+      let one = self.keep!(x)
+      let two = self.keep!(y)
+      let same = self.equal!(one, two)
+      return boolean(if w == "==" then same else not_(same))
+    if a.t.kind != INT or b.t.key != a.t.key:
+      no(o, "`{w}` with these values")
+    let t = a.t
+    let x = a.s
+    let y = b.s
+    match w:
+      "<" | "<=" | ">" | ">=" -> boolean("({w} {x} {y})")
+      "+" | "-" | "*" -> self.fitting!(o, t, "({w} {x} {y})", "the result can be too large or too small for `{t.key}`")
+      "+%" | "-%" | "*%" -> self.wrapped!(t, "({w[0..1]} {x} {y})")
+      "/" | "%":
+        self.check!(o, "(not (= {y} 0))", "this can divide by zero")
+        if w == "/" then self.fitting!(o, t, "(quot {x} {y})", "the result can be too large for `{t.key}`") else Val(t: t, s: "(rest {x} {y})")
+      _ -> no(o, "`{w}`")
+  fn prefix(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
+    if is_word(ns, i, "-"):
+      let o = ns[i]
+      i += 1
+      if is_kind(ns, i, "number") and not is_word(ns, i + 1, "."):
+        let v = self.number!(ns[i], want)
+        i += 1
+        return Val(t: v.t, s: "(- {v.s})")
+      let v = self.prefix!(ns, &i, want)
+      return self.fitting!(o, v.t, "(- {v.s})", "the result can be too large for `{v.t.key}`")
+    self.postfix!(ns, &i, want)
+  fn number(self: inout Self, n: Ast, want: Type?) -> Val:
+    let s = n.text().replace("_", "")
+    if s.contains(".") or s.contains("e") and not s.starts_with("0x"):
+      no(n, "numbers with a point")
+    var t = self.told!(n) ?? want ?? KIND_INT
+    if t.kind == UNION:
+      let ints = t.parts.filter(x => x.kind == INT)
+      t = if ints.len() == 1 then ints[0] else KIND_INT
+    Val(t: if t.kind == INT then t else KIND_INT, s: decimal(s))
+  fn local(self, name: Str) -> Int:
+    var k = self.now.vars.len() - 1
+    while k >= 0:
+      return k if self.now.vars[k].name == name
+      k -= 1
+    -1
+  fn postfix(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
+    let n = ns[i]
+    let k = n.kind()
+    var place = Place(at: -1)
+    var v = unit()
+    if k == "number":
+      i += 1
+      v = self.number!(n, want)
+    else if k == "parens":
+      i += 1
+      let gs = n.groups()
+      if gs.len() == 1:
+        v = self.value!(parts(gs[0]), None)
+      else if gs.len() > 1:
+        no(n, "this")
+    else if k == "brackets":
+      i += 1
+      v = self.list!(n, want)
+    else if k == "ident":
+      let name = n.text()
+      let at = self.local(name)
+      if at >= 0 and not is_kind(ns, i + 1, "parens"):
+        i += 1
+        place.at = at
+        v = self.now.vars[at].v
+        let t = if v.t.kind == FUN then None else self.told!(n)
+        if t is Type and is_reachable(v.t, t):
+          v = self.as_type!(v, t, n)
+      else:
+        v = self.name!(ns, &i, want)
+    else:
+      no(n, if k == "string" then "texts" else "`{n}` here")
+    while i < ns.len():
+      let x = ns[i]
+      if x.kind() == "brackets":
+        i += 1
+        v = self.indexed!(x, v, &place)
+      else if is_word(ns, i, "?"):
+        i += 1
+        let one = self.keep!(v)
+        let bad = self.named!("Bool", self.is_failure(one))
+        let live = self.now.live
+        self.now.live = and_(live, bad)
+        let out = self.only_failures!(one, x)
+        self.leave!(out, x)
+        self.now.live = and_(live, not_(bad))
+        v = self.without_failures!(one, x)
+        place.at = -1
+      else if is_word(ns, i, ".") and i + 1 < ns.len():
+        let name = ns[i + 1]
+        i += 2
+        let change = is_word(ns, i, "!")
+        if change:
+          i += 1
+        if is_kind(ns, i, "parens"):
+          let args = self.args!(ns[i])
+          i += 1
+          v = self.method!(name, v, place, args, change)
+          place.at = -1
+        else:
+          let f = field_named(v.t, name.text())
+          if f < 0:
+            no(name, "`.{name.text()}` of a `{short(v.t)}`")
+          v = field_of(v, f)
+          place.steps.push!(Step(field: name.text(), index: unit()))
+          let t = self.told!(name)
+          if t is Type and is_reachable(v.t, t):
+            v = self.as_type!(v, t, name)
+      else:
+        break
+    v
+  fn list(self: inout Self, n: Ast, want: Type?) -> Val:
+    var of: Type? = None
+    let told = self.told!(n)
+    for t in [told, want]:
+      if t is Type and t.kind == LIST and of is None:
+        of = t.parts[0]
+    var items = []
+    for g in n.groups():
+      if is_word(parts(g), 0, "..") or find_word(parts(g), 0, "..") >= 0:
+        no(g, "`..` in a list")
+      let v = self.value!(parts(g), of)
+      if of is None:
+        of = v.t
+      items.push!(v)
+    let e = of else:
+      Ast.error(n, "a proof does not know what this list holds; give it a type")
+    let t = self.list_type!(e)
+    var s = "{t.sort}_nothing"
+    if not self.sorts.has(s):
+      self.out.push!("(declare-const {s} (Array Int {e.sort}))")
+      self.sorts.set!(s, t)
+    for i in 0..items.len():
+      s = "(store {s} {i} {items[i].s})"
+    let v = list_from(t, s, "{items.len()}")
+    self.keep!(v)
+  fn args(self: inout Self, n: Ast) -> [Arg]:
+    var out = []
+    for g in n.groups():
+      var ns = parts(g)
+      var label = ""
+      if ns.len() > 2 and ns[0].kind() == "ident" and is_word(ns, 1, ":"):
+        label = ns[0].text()
+        ns = ns[2..]
+      if is_word(ns, 0, "&"):
+        let place = self.place!(ns[1..])
+        let v = self.at_place!(place, ns[1])
+        out.push!(Arg(label: label, v: v, place: place))
+      else:
+        let v = self.value!(ns, None)
+        out.push!(Arg(label: label, v: v, place: Place(at: -1)))
+    out
+  # A name that is no variable, with the arguments behind it
+  fn name(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
+    let n = ns[i]
+    let name = n.text()
+    i += 1
+    match name:
+      "true" | "false" -> return_bool(name)
+      "None" -> Val(t: KIND_NONE, s: "nil")
+      _ -> self.other_name!(ns, &i, n, want)
+  fn other_name(self: inout Self, ns: [Ast], i: inout Int, n: Ast, want: Type?) -> Val:
+    let name = n.text()
+    if is_kind(ns, i, "parens"):
+      let at = self.local(name)
+      let call = ns[i]
+      if at >= 0:
+        i += 1
+        let args = self.args!(call)
+        let f = self.now.vars[at].v
+        return self.apply!(f, args.map(a => a.v), n)
+      let t = int_type(name)
+      if t is Type:
+        i += 1
+        let args = self.args!(call)
+        if args.len() != 1 or args[0].v.t.kind != INT:
+          no(n, "this conversion")
+        return self.fitting!(n, t, args[0].v.s, "the number can be too large or too small for `{name}`")
+      if name == "dbg":
+        i += 1
+        let args = self.args!(call)
+        return args[0].v
+      if name == "panic":
+        i += 1
+        self.check!(n, "false", "this `panic` can be reached")
+        self.now.live = "false"
+        return unit()
+    if int_type(name) is Type and is_word(ns, i, ".") and is_word(ns, i + 1, "wrap") and is_kind(ns, i + 2, "parens"):
+      let args = self.args!(ns[i + 2])
+      i += 3
+      let t = int_type(name) ?? KIND_INT
+      if args.len() != 1 or args[0].v.t.kind != INT:
+        no(n, "this conversion")
+      return self.wrapped!(t, args[0].v.s)
+    var path = [n]
+    var found = Ast.resolve(n)
+    if found is None and is_word(ns, i, ".") and i + 1 < ns.len():
+      path.append!(ns[i..i + 2])
+      i += 2
+      found = Ast.resolve(Ast.group(path))
+    let item = found else:
+      no(n, "`{path.map(x => x.text()).join("")}`")
+    let of = parts(item)
+    var given = []
+    if is_kind(ns, i, "angles"):
+      for g in ns[i].groups():
+        given.push!(self.type_from!(parts(g), n))
+      i += 1
+    match word(of[0]):
+      "const":
+        let eq = find_word(of, 2, "=")
+        let vars = self.now.vars
+        self.now.vars = []
+        let v = self.value!(of[eq + 1..], None)
+        self.now.vars = vars
+        v
+      "fn":
+        if not is_kind(ns, i, "parens"):
+          no(n, "a function as a value")
+        let args = self.args!(ns[i])
+        i += 1
+        let last = path[path.len() - 1]
+        if is_same(item, self.all) or is_same(item, self.any):
+          return self.numbers!(args, last)
+        if is_same(item, self.timeout):
+          let s = if args.len() == 1 then args[0].v.s else ""
+          self.wait = number_in(s) ?? 0
+          if self.wait < 1:
+            Ast.error(n, "write the seconds as a plain number")
+          return unit()
+        self.call!(item, args, given, [], last)
+      "struct" | "error":
+        var args = []
+        if is_kind(ns, i, "parens"):
+          args = self.args!(ns[i])
+          i += 1
+        self.build!(item, args, given, want, n)
+      _ -> no(n, "`{name}`")
+  fn build(self: inout Self, item: Ast, args: [Arg], given: [Type], want: Type?, n: Ast) -> Val:
+    var types = given
+    if types.is_empty() and is_kind(parts(item), 2, "angles"):
+      # The type parameters come from the fields.
+      var binds = []
+      let of = parts(item)
+      for g in of[2].groups():
+        binds.push!(Bind(name: parts(g)[0].text(), t: KIND_FUN))
+      for g in of[of.len() - 1].groups():
+        let fs = parts(g)
+        for a in args:
+          if is_word(fs, 0, a.label) and is_word(fs, 1, ":"):
+            learn(&binds, fs[2..], a.v.t)
+      types = binds.map(b => b.t)
+      if types.any(t => t.kind == FUN):
+        no(n, "a value whose type parameters nothing shows")
+    let t = self.declared!(item, types, n)
+    var s = ""
+    for k in 0..t.parts.len():
+      var x: Val? = None
+      for a in args:
+        if a.label == t.names[k]:
+          x = self.as_type!(a.v, t.parts[k], n)
+      if x is None:
+        let vars = self.now.vars
+        self.now.vars = []
+        x = self.value!(parts(t.defaults[k]), t.parts[k])
+        self.now.vars = vars
+      let y = x.expect("a value")
+      s += " {y.s}"
+    let v = Val(t: t, s: if s == "" then "{t.sort}_" else "({t.sort}_{s})")
+    self.keep!(v)
+  # `proof.all` and `proof.any`
+  fn numbers(self: inout Self, args: [Arg], n: Ast) -> Val:
+    if args.len() != 3:
+      no(n, "this call")
+    let q = self.fresh!("q")
+    self.for_each!(q, "(and (<= {args[0].v.s} {q}) (< {q} {args[1].v.s}))", args[2].v, int(q), n.text() == "all", n)
+  fn for_each(self: inout Self, q: Str, cond: Str, f: Val, x: Val, all: Bool, n: Ast) -> Val:
+    self.bounds.push!(Bound(name: q, cond: cond))
+    if x.t.kind != INT or x.s != q:
+      self.fact!(well(x))
+    let v = self.apply!(f, [x], n)
+    self.bounds.pop!()
+    boolean(if all then "(forall (({q} Int)) {implies(cond, v.s)})" else "(exists (({q} Int)) {and_(cond, v.s)})")
+  fn apply(self: inout Self, f: Val, args: [Val], n: Ast) -> Val:
+    if f.code.is_empty():
+      no(n, "a function that is not written in the call")
+    let vars = self.now.vars
+    self.now.vars = f.around
+    let first = f.code[0]
+    let names = if first.kind() == "parens" then first.groups().map(g => parts(g)[0]) else [first]
+    if names.len() != args.len():
+      no(n, "this function")
+    for k in 0..names.len():
+      self.now.vars.push!(Var(name: names[k].text(), v: args[k]))
+    let v = self.value!(f.code[2..], None)
+    self.now.vars = vars
+    v
+
+  # ---- places
+
+  fn place(self: inout Self, ns: [Ast]) -> Place:
+    let at = self.local(ns[0].text())
+    if at < 0:
+      no(ns[0], "a change of this")
+    var out = Place(at: at)
+    var v = self.now.vars[at].v
+    var i = 1
+    while i < ns.len():
+      if ns[i].kind() == "brackets":
+        v = self.indexed!(ns[i], v, &out)
+        i += 1
+      else if is_word(ns, i, ".") and i + 1 < ns.len():
+        let f = field_named(v.t, ns[i + 1].text())
+        if f < 0:
+          no(ns[i + 1], "a change of this")
+        v = field_of(v, f)
+        out.steps.push!(Step(field: ns[i + 1].text(), index: unit()))
+        i += 2
+      else:
+        no(ns[i], "a change of this")
+    out
+  # `v[i]` or `v[a..b]`
+  fn indexed(self: inout Self, n: Ast, v: Val, place: inout Place) -> Val:
+    if v.t.kind != LIST:
+      no(n, "an index into a `{short(v.t)}`")
+    let ns = parts(n.groups()[0])
+    let list = self.keep!(v)
+    let size = len_of(list)
+    if find_word(ns, 0, "..") < 0 and find_word(ns, 0, "..=") < 0:
+      let k = self.value!(ns, None)
+      if k.t.kind != INT:
+        no(n, "this index")
+      let i = self.keep!(k)
+      self.check!(n, inside(i.s, size), "the index can be outside of the list")
+      place.steps.push!(Step(field: "", index: i))
+      return self.read!(list, i.s)
+    place.at = -1
+    var i = 0
+    var from = "0"
+    if not is_word(ns, 0, "..") and not is_word(ns, 0, "..="):
+      let a = self.expr!(ns, &i, 5, None)
+      from = self.named!("Int", a.s)
+    let closed = is_word(ns, i, "..=")
+    i += 1
+    var to = size
+    if i < ns.len():
+      let b = self.expr!(ns, &i, 5, None)
+      to = self.named!("Int", if closed then "(+ {b.s} 1)" else b.s)
+    self.check!(n, "(and (<= 0 {from}) (<= {from} {to}) (<= {to} {size}))", "the range can be outside of the list")
+    return list_from(v.t, "({v.t.sort}_at {list.s})", to) if from == "0"
+    let q = self.fresh!("q")
+    let out = list_from(v.t, "(lambda (({q} Int)) {item_of(list, "(+ {q} {from})").s})", "(- {to} {from})")
+    self.keep!(out)
+  fn at_place(self: inout Self, p: Place, n: Ast) -> Val:
+    var v = self.now.vars[p.at].v
+    for x in p.steps:
+      v = if x.field == "" then self.read!(v, x.index.s) else field_of(v, field_named(v.t, x.field))
+    v
+  fn put(self: inout Self, p: Place, new: Val, n: Ast):
+    if p.at < 0:
+      no(n, "a change of something that is no variable")
+    let old = self.now.vars[p.at].v
+    let v = self.with_part!(old, p.steps, new, n)
+    let kept = self.keep!(v)
+    self.now.vars[p.at].v = kept
+  # The value with one part of it replaced
+  fn with_part(self: inout Self, v: Val, steps: [Step], new: Val, n: Ast) -> Val:
+    return new if steps.is_empty() and v.t.kind == FUN
+    return self.as_type!(new, v.t, n) if steps.is_empty()
+    let x = steps[0]
+    let one = self.keep!(v)
+    if x.field == "":
+      let part = self.with_part!(item_of(one, x.index.s), steps[1..], new, n)
+      return list_from(v.t, "(store ({v.t.sort}_at {one.s}) {x.index.s} {part.s})", len_of(one))
+    let f = field_named(v.t, x.field)
+    var s = ""
+    for i in 0..v.t.parts.len():
+      let old = field_of(one, i)
+      let part = if i == f then self.with_part!(old, steps[1..], new, n) else old
+      s += " {part.s}"
+    Val(t: v.t, s: "({v.t.sort}_{s})")
+
+  # ---- calls
+
+  fn method(self: inout Self, name: Ast, v: Val, place: Place, args: [Arg], change: Bool) -> Val:
+    let m = name.text()
+    if v.t.kind == LIST:
+      return self.list_method!(name, m, self.keep!(v), place, args)
+    if v.t.kind == INT and args.len() == 1 and ["add", "sub", "mul"].contains(m):
+      no(name, "`{m}`")
+    if v.t.kind == UNION:
+      let one = self.keep!(v)
+      let bad = self.named!("Bool", self.is_failure(one))
+      match m:
+        "has_value" -> return_value(boolean(not_(bad)))
+        "expect":
+          self.check!(name, not_(bad), "there can be no value here")
+          self.without_failures!(one, name)
+        "value_or":
+          let good = self.without_failures!(one, name)
+          self.either!(bad, args[0].v, good, name)
+        _ -> no(name, "`{m}` of a union")
+    else if v.t.kind == STRUCT:
+      let of = parts(v.t.item[0])
+      let body = of[of.len() - 1]
+      if is_block(body):
+        for g in body.groups():
+          if is_word(parts(g), 0, "fn") and is_word(parts(g), 1, m):
+            var all = [Arg(label: "", v: v, place: place)]
+            all.append!(args)
+            return self.call!(g, all, [], [v.t], name)
+      no(name, "the method `{m}`, which the struct itself does not have,")
+    else:
+      no(name, "`{m}` of a `{short(v.t)}`")
+  fn list_method(self: inout Self, name: Ast, m: Str, v: Val, place: Place, args: [Arg]) -> Val:
+    let size = len_of(v)
+    let of = v.t.parts[0]
+    let cells = "({v.t.sort}_at {v.s})"
+    match m:
+      "len" -> int(size)
+      "is_empty" -> boolean("(= {size} 0)")
+      "push":
+        let x = self.as_type!(args[0].v, of, name)
+        # Memory ends long before the numbers do.
+        self.fact!("(< {size} {KIND_INT.high})")
+        self.put!(place, list_from(v.t, "(store {cells} {size} {x.s})", "(+ {size} 1)"), name)
+        unit()
+      "clear":
+        self.put!(place, list_from(v.t, cells, "0"), name)
+        unit()
+      "pop":
+        let last = self.item_or_none!(v, "(- {size} 1)", name)
+        self.put!(place, list_from(v.t, cells, ite("(= {size} 0)", "0", "(- {size} 1)")), name)
+        last
+      "last" -> self.item_or_none!(v, "(- {size} 1)", name)
+      "get":
+        let i = self.keep!(args[0].v)
+        self.item_or_none!(v, i.s, name)
+      "swap":
+        let i = self.keep!(args[0].v)
+        let j = self.keep!(args[1].v)
+        self.check!(name, and_(inside(i.s, size), inside(j.s, size)), "the index can be outside of the list")
+        self.put!(place, list_from(v.t, "(store (store {cells} {i.s} {item_of(v, j.s).s}) {j.s} {item_of(v, i.s).s})", size), name)
+        unit()
+      "any" | "all":
+        let q = self.fresh!("q")
+        self.for_each!(q, inside(q, size), args[0].v, item_of(v, q), m == "all", name)
+      "contains":
+        let x = self.as_type!(args[0].v, of, name)
+        let one = self.keep!(x)
+        let q = self.fresh!("q")
+        let same = self.equal!(item_of(v, q), one)
+        boolean("(exists (({q} Int)) (and {inside(q, size)} {same}))")
+      _ -> no(name, "`{m}` of a list")
+  fn item_or_none(self: inout Self, v: Val, i: Str, n: Ast) -> Val:
+    let ok = self.named!("Bool", inside(i, len_of(v)))
+    let x = self.read!(v, i)
+    let out = self.either!(ok, x, Val(t: KIND_NONE, s: "nil"), n)
+    self.keep!(out)
+  # Runs a function of the program
+  fn call(self: inout Self, item: Ast, args: [Arg], given: [Type], own: [Type], n: Ast) -> Val:
+    let ns = parts(item)
+    let name = ns[1].text()
+    var i = 2
+    var names: [Bind] = own.map(t => Bind(name: "Self", t: t))
+    var binds = []
+    if is_kind(ns, i, "angles"):
+      let gs = ns[i].groups()
+      for k in 0..gs.len():
+        binds.push!(Bind(name: parts(gs[k])[0].text(), t: given.get(k) ?? KIND_FUN))
+      i += 1
+    if not is_kind(ns, i, "parens"):
+      no(n, "`{name}`")
+    let id = "{item}"
+    if self.calls.contains(id):
+      Ast.error(n, "a proof cannot use functions that call themselves yet, such as `{name}`")
+    # The parameters get their arguments, which also show the type parameters.
+    let params = ns[i].groups()
+    var from: [Int] = []
+    var next = 0
+    for q in params:
+      let ps = parts(q)
+      if find_word(ps, 0, "cap") >= 0:
+        Ast.error(n, "a proof can only use functions without capabilities, and `{name}` needs one")
+      var at = -1
+      for k in 0..args.len():
+        if args[k].label != "" and is_word(ps, 0, args[k].label):
+          at = k
+      if at < 0:
+        while next < args.len() and args[next].label != "":
+          next += 1
+        if next == args.len():
+          no(n, "this call of `{name}`")
+        at = next
+        next += 1
+      from.push!(at)
+      let colon = find_word(ps, 0, ":")
+      if colon >= 0:
+        learn(&binds, type_part(ps[colon + 1..]), args[at].v.t)
+    names.append!(binds.filter(b => b.t.kind != FUN))
+    let before = self.names
+    self.names = names
+    var vars = []
+    for k in 0..params.len():
+      let ps = parts(params[k])
+      let colon = find_word(ps, 0, ":")
+      let a = args[from[k]]
+      let who = ps[if colon > 0 then colon - 1 else ps.len() - 1].text()
+      var v = a.v
+      if colon >= 0 and v.t.kind != FUN and who != "self":
+        let t = self.type_from!(type_part(ps[colon + 1..]), n)
+        v = self.as_type!(v, t, n)
+      vars.push!(Var(name: who, v: self.keep!(v)))
+    let arrow = find_word(ns, i + 1, "->")
+    let gives = if arrow < 0 then KIND_UNIT else self.type_from!(ns[arrow + 1..ns.len() - 1], n)
+    let old = self.now
+    let stepped = self.stepped
+    let exits = replace(&self.exits, [])
+    let around = replace(&self.around, [])
+    let gave = replace(&self.gives, copy_of(gives))
+    self.calls.push!(id)
+    self.depth += 1
+    self.now.vars = vars
+    let end = self.block!(ns[ns.len() - 1], gives.kind != NIL or gives.fails)
+    if self.now.live != "false":
+      let v = if gives.kind == NIL then unit() else self.as_type!(end, gives, n)
+      self.exits.push!(Exit(state: self.now, v: Val(t: gives, s: v.s)))
+    self.depth -= 1
+    self.calls.pop!()
+    # The ways out become one.
+    var state = State(live: "false")
+    var v = Val(t: gives, s: "")
+    for k in 0..self.exits.len():
+      let e = self.exits[self.exits.len() - 1 - k]
+      if v.s == "":
+        v = e.v
+        state = State(vars: e.state.vars[0..params.len()])
+      else:
+        let c = self.named!("Bool", e.state.live)
+        v = self.either!(c, e.v, v, n)
+        for j in 0..params.len():
+          state.vars[j].v = self.either!(c, e.state.vars[j].v, state.vars[j].v, n)
+    # A step of a loop may lead nowhere: neither back out of the function nor on to its end. Then nothing here is live.
+    var ends = "false"
+    for e in self.exits:
+      ends = or_(ends, e.state.live)
+    self.exits = exits
+    self.around = around
+    self.gives = gave
+    self.names = before
+    self.now = old
+    if state.live == "false" and state.vars.is_empty() and v.s == "":
+      # It never comes back.
+      self.now.live = "false"
+      return Val(t: gives, s: self.default!(gives))
+    if self.stepped > stepped:
+      self.now.live = self.named!("Bool", ends)
+    for k in 0..params.len():
+      let a = args[from[k]]
+      if find_word(parts(params[k]), 0, "inout") >= 0 and not state.vars.is_empty():
+        self.put!(a.place, state.vars[k].v, n)
+    if gives.kind == NIL then Val(t: gives, s: "nil") else self.keep!(v)
+  fn default(self: inout Self, t: Type) -> Str:
+    let s = self.fresh!("x")
+    self.out.push!("(declare-const {s} {t.sort})")
+    s
+  fn leave(self: inout Self, v: Val, n: Ast):
+    if self.now.live != "false":
+      if self.depth > 0:
+        let t = self.gives
+        let x = if t.kind == NIL then Val(t: t, s: "nil") else self.as_type!(v, t, n)
+        let kept = self.keep!(x)
+        self.now.live = self.live!()
+        self.exits.push!(Exit(state: self.now, v: kept))
+    self.now.live = "false"
+
+  # ---- statements
+
+  # Runs a block. `valued` says whether its last line is a value.
+  fn block(self: inout Self, b: Ast, valued: Bool) -> Val:
+    self.lines!(b.groups(), valued)
+  fn lines(self: inout Self, gs: [Ast], valued: Bool) -> Val:
+    let base = self.now.vars.len()
+    let shown = self.shown
+    var v = unit()
+    var i = 0
+    while i < gs.len() and self.now.live != "false":
+      var to = i + 1
+      if is_word(parts(gs[i]), 0, "if"):
+        while to < gs.len() and is_word(parts(gs[to]), 0, "else"):
+          to += 1
+      v = self.statement!(gs[i..to], valued and to == gs.len())
+      i = to
+    if self.now.vars.len() > base:
+      self.now.vars = self.now.vars[0..base]
+    self.shown = shown
+    v
+  fn statement(self: inout Self, gs: [Ast], valued: Bool) -> Val:
+    let ns = parts(gs[0])
+    let n = ns[0]
+    let w = word(n)
+    let end = ns[ns.len() - 1]
+    match w:
+      "let" | "var":
+        self.binding!(ns)
+        unit()
+      "if":
+        # As a value, it stands in one line.
+        if is_block(end):
+          return self.branches!(gs, valued)
+        self.value!(ns, None)
+      "match":
+        if not is_block(end):
+          no(n, "this `match`")
+        self.arms!(ns, valued)
+      "while" | "for":
+        self.loop!(ns)
+        unit()
+      "return" | "break" | "continue":
+        let at = late_if(ns)
+        let live = self.now.live
+        var c = "true"
+        if at > 0:
+          let s = self.condition!(ns[at + 1..])
+          c = self.named!("Bool", s)
+          self.now.live = and_(live, c)
+        if w == "return":
+          let what = ns[1..if at > 0 then at else ns.len()]
+          let want: Type? = if self.depth > 0 and self.gives.kind != NIL then self.gives else None
+          let v = if what.is_empty() then unit() else self.value!(what, want)
+          self.leave!(v, n)
+        else:
+          if self.around.is_empty():
+            no(n, "`{w}` here")
+          let k = self.around.len() - 1
+          var s = self.now
+          s.vars = s.vars[0..self.around[k].depth]
+          s.live = self.named!("Bool", s.live)
+          if w == "break":
+            self.around[k].breaks.push!(s)
+          else:
+            self.around[k].nexts.push!(s)
+        self.now.live = if at > 0 then and_(live, not_(c)) else "false"
+        unit()
+      "assert":
+        let c = self.condition!(ns[1..])
+        self.check!(ns[1], c, "this is not always true")
+        unit()
+      "assume" if is_kind(ns, 1, "parens") and ns.len() == 2:
+        self.assume!(ns[1])
+        if self.depth == 0 and self.bounds.is_empty():
+          let i = self.asks.len()
+          self.asks.push!(Ask(node: ns[1], what: "", shown: [], loops: false, possible: true))
+          self.out.push!("(push)(echo \"#{i}\")(assert {self.now.live})(check-sat)(pop)")
+        unit()
+      "invariant" if is_kind(ns, 1, "parens") and ns.len() == 2:
+        Ast.error(n, "`invariant` stands at the start of a loop")
+      "with" | "catch" -> no(n, "`{w}`")
+      _:
+        var at = -1
+        for k in 1..ns.len():
+          if at < 0 and is_assign(word(ns[k])):
+            at = k
+        return self.value_of_line!(ns) if at < 0
+        self.assign!(ns, at)
+        unit()
+  fn value_of_line(self: inout Self, ns: [Ast]) -> Val:
+    self.value!(ns, None)
+  fn assume(self: inout Self, n: Ast):
+    let before = replace(&self.assuming, true)
+    let c = self.condition!([n])
+    self.fact!(c)
+    self.assuming = before
+  fn right_side(self: inout Self, ns: [Ast], want: Type?) -> Val:
+    if is_word(ns, 0, "match"):
+      let v = self.arms!(ns, true)
+      return if want is Type then self.as_type!(v, want, ns[0]) else v
+    self.value!(ns, want)
+  fn binding(self: inout Self, ns: [Ast]):
+    let name = ns[1]
+    let eq = find_word(ns, 2, "=")
+    if eq < 0:
+      no(name, "a variable without a value")
+    var to = find_word(ns, eq, "else")
+    let block = ns[ns.len() - 1]
+    # `if a then b else c` has an `else`, too.
+    if to >= 0 and (not is_block(block) or to < ns.len() - 3):
+      to = -1
+    let written = if is_word(ns, 2, ":") then self.type_from!(ns[3..eq], name) else None
+    let known = written ?? self.told!(name)
+    if to < 0:
+      let v = self.right_side!(ns[eq + 1..], if known is Type and known.kind == FUN then None else known)
+      let kept = self.keep!(v)
+      self.bind!(name.text(), kept)
+      return
+    let got = self.value!(ns[eq + 1..to], None)
+    let v = self.keep!(got)
+    let c = self.named!("Bool", self.is_failure(v))
+    let before = self.now
+    self.now.live = and_(before.live, c)
+    if is_kind(ns, to + 1, "parens"):
+      let e = self.only_failures!(v, name)
+      self.now.vars.push!(Var(name: parts(ns[to + 1].groups()[0])[0].text(), v: e))
+    self.block!(block, false)
+    # The block leaves, so only the other way goes on.
+    self.now = before
+    self.now.live = and_(before.live, not_(c))
+    let good = self.without_failures!(v, name)
+    self.bind!(name.text(), good)
+  fn bind(self: inout Self, name: Str, v: Val):
+    self.now.vars.push!(Var(name: name, v: v))
+    if self.depth == 0 and self.bounds.is_empty() and v.t.kind != FUN and name != "_":
+      self.shown.push!(Var(name: name, v: v))
+  fn assign(self: inout Self, ns: [Ast], at: Int):
+    let w = word(ns[at])
+    if w == "=":
+      if at == 1 and ns[0].text() == "_":
+        self.value!(ns[2..], None)
+        return
+      let place = self.place!(ns[0..at])
+      let old = self.at_place!(place, ns[0])
+      let v = self.right_side!(ns[at + 1..], old.t)
+      self.put!(place, v, ns[0])
+      return
+    let place = self.place!(ns[0..at])
+    let old = self.at_place!(place, ns[0])
+    let v = self.value!(ns[at + 1..], old.t)
+    let new = self.operator!(ns[at], w[0..w.len() - 1], old, v)
+    self.put!(place, new, ns[0])
+  # Two ways meet. Only one of them is live.
+  fn meet(self: inout Self, a: State, b: State, n: Ast) -> State:
+    return a if b.live == "false" and (a.live != "false" or b.vars.is_empty())
+    return b if a.live == "false"
+    let c = self.named!("Bool", a.live)
+    var out = State(live: self.named!("Bool", or_(c, b.live)))
+    for i in 0..a.vars.len():
+      let x = a.vars[i].v
+      let y = b.vars[i].v
+      if x.t.kind == FUN or x.s == y.s and x.t.key == y.t.key:
+        out.vars.push!(a.vars[i])
+      else:
+        let v = self.either!(c, x, y, n)
+        let kept = self.keep!(v)
+        out.vars.push!(Var(name: a.vars[i].name, v: kept))
+    out
+  fn branches(self: inout Self, gs: [Ast], valued: Bool) -> Val:
+    let n = parts(gs[0])[0]
+    var out = State(live: "false")
+    var v: Val? = None
+    var open = true
+    for g in gs:
+      var ns = parts(g)
+      if is_word(ns, 0, "else"):
+        ns = ns[1..]
+      let body = ns[ns.len() - 1]
+      var before = self.now
+      if is_word(ns, 0, "if"):
+        let s = self.condition!(ns[1..ns.len() - 1])
+        let c = self.named!("Bool", s)
+        before = self.now
+        self.now.live = self.named!("Bool", and_(before.live, c))
+        before.live = self.named!("Bool", and_(before.live, not_(c)))
+      else:
+        open = false
+        before.live = "false"
+      let x = self.block!(body, valued)
+      v = self.add_way!(v, x, valued, n)
+      let way = self.now
+      out = self.meet!(way, out, n)
+      self.now = before
+    if open:
+      let way = self.now
+      out = self.meet!(way, out, n)
+    self.now = out
+    v ?? unit()
+  # The value of one more way, whose condition is still in `now`
+  fn add_way(self: inout Self, v: Val?, x: Val, valued: Bool, n: Ast) -> Val?:
+    return v if not valued or self.now.live == "false"
+    if v is Val:
+      let c = self.live!()
+      let both = self.either!(c, x, v, n)
+      return self.keep!(both)
+    x
+  fn arms(self: inout Self, ns: [Ast], valued: Bool) -> Val:
+    let n = ns[0]
+    let got = self.value!(ns[1..ns.len() - 1], None)
+    let of = self.keep!(got)
+    var out = State(live: "false")
+    var v: Val? = None
+    var left = self.now
+    for g in ns[ns.len() - 1].groups():
+      let all = parts(g)
+      let arrow = find_word(all, 0, "->")
+      let to = if arrow < 0 then all.len() - 1 else arrow
+      let when = find_word(all, 0, "if")
+      let end = if when > 0 and when < to then when else to
+      self.now = left
+      let base = self.now.vars.len()
+      let c = self.pattern!(all[0..end], of)
+      var cond = self.named!("Bool", c)
+      self.now.live = and_(left.live, cond)
+      if end < to:
+        let s = self.condition!(all[when + 1..to])
+        cond = self.named!("Bool", and_(cond, s))
+        self.now.live = and_(left.live, cond)
+      self.now.live = self.live!()
+      let x = if arrow < 0 then self.block!(all[to], valued) else self.statement!([Ast.group(all[arrow + 1..])], valued)
+      self.now.vars = self.now.vars[0..base]
+      v = self.add_way!(v, x, valued, n)
+      let way = self.now
+      out = self.meet!(way, out, n)
+      left.live = self.named!("Bool", and_(left.live, not_(cond)))
+    self.now = out
+    v ?? unit()
+  # The condition for a pattern. Adds the names that it binds.
+  fn pattern(self: inout Self, ns: [Ast], v: Val) -> Str:
+    let n = ns[0]
+    if ns.len() == 1 and word(n) == "_":
+      return "true"
+    if ns.len() > 2 and n.kind() == "ident" and is_word(ns, 1, ":"):
+      if ns.len() == 3 and is_word(ns, 2, "_"):
+        self.now.vars.push!(Var(name: n.text(), v: v))
+        return "true"
+      let t = self.pattern_type!(ns[2..])
+      let c = self.pattern!(ns[2..], v)
+      let x = if is_reachable(v.t, t) then self.as_type!(v, t, n) else v
+      self.now.vars.push!(Var(name: n.text(), v: x))
+      return c
+    if is_kind(ns, ns.len() - 1, "parens") and ns.len() > 1:
+      let t = self.type_from!(ns[0..ns.len() - 1], n)
+      let whole = self.as_type!(v, t, n)
+      let x = self.keep!(whole)
+      var c = self.is_type(v, t)
+      for g in ns[ns.len() - 1].groups():
+        let fs = parts(g)
+        let f = field_named(t, fs[0].text())
+        if f < 0:
+          no(n, "this pattern")
+        if fs.len() == 1:
+          self.now.vars.push!(Var(name: fs[0].text(), v: field_of(x, f)))
+        else:
+          let more = self.pattern!(fs[2..], field_of(x, f))
+          c = and_(c, more)
+      return c
+    # Values, or a type
+    let first = if n.kind() == "ident" and word(n) != "true" and word(n) != "false" and word(n) != "None" then Ast.resolve(n) else None
+    let is_const = first is Ast and is_word(parts(first), 0, "const")
+    if n.kind() == "ident" and word(n) != "true" and word(n) != "false" and not is_const and not is_module(ns):
+      let t = self.type_from!(ns, n)
+      return self.is_type(v, t)
+    var c = "false"
+    var from = 0
+    for i in 0..ns.len() + 1:
+      if i == ns.len() or is_word(ns, i, "|"):
+        let x = self.value!(ns[from..i], if v.t.kind == INT then v.t else None)
+        let one = self.operator!(n, "==", v, x)
+        c = or_(c, one.s)
+        from = i + 1
+    c
+  fn pattern_type(self: inout Self, ns: [Ast]) -> Type:
+    let to = if is_kind(ns, ns.len() - 1, "parens") and ns.len() > 1 then ns.len() - 1 else ns.len()
+    self.type_from!(ns[0..to], ns[0])
+
+  # ---- loops
+
+  fn loop(self: inout Self, ns: [Ast]):
+    let n = ns[0]
+    let body = ns[ns.len() - 1].groups()
+    var rules = []
+    var code = []
+    for g in body:
+      let gs = parts(g)
+      if gs.len() == 2 and is_word(gs, 0, "invariant") and is_kind(gs, 1, "parens"):
+        rules.push!(gs[1])
+      else:
+        code.push!(g)
+    let base = self.now.vars.len()
+    let shown = self.shown
+    self.around.push!(Loop(depth: base))
+    if n.text() == "while":
+      self.steps!(n, ns[ns.len() - 1], code, rules, ns[1..ns.len() - 1], "", "", "", None)
+    else:
+      self.for_loop!(ns, code, rules)
+    self.around.pop!()
+    self.now.vars = self.now.vars[0..base]
+    self.shown = shown
+  fn for_loop(self: inout Self, ns: [Ast], code: [Ast], rules: [Ast]):
+    let n = ns[0]
+    let name = ns[1].text()
+    if not is_word(ns, 2, "in"):
+      no(ns[1], "this `for`")
+    let head = ns[3..ns.len() - 1]
+    let block = ns[ns.len() - 1]
+    let open = find_word(head, 0, "..")
+    let closed = find_word(head, 0, "..=")
+    if open < 0 and closed < 0:
+      let got = self.value!(head, None)
+      if got.t.kind != LIST:
+        no(ns[3], "a loop over a `{short(got.t)}`")
+      let list = self.keep!(got)
+      self.steps!(n, block, code, rules, [], name, "0", len_of(list), list)
+      return
+    let at = max(open, closed)
+    let a = self.value!(head[0..at], None)
+    let b = self.value!(head[at + 1..], a.t)
+    let from = self.named!("Int", a.s)
+    let to = self.named!("Int", if closed >= 0 then "(+ {b.s} 1)" else b.s)
+    let first = number_in(a.s)
+    let last = number_in(b.s)
+    if rules.is_empty() and first is Int and last is Int and last - first <= 32:
+      # So few steps can all run.
+      let k = self.around.len() - 1
+      let base = self.now.vars.len()
+      for i in first..last + Int(closed >= 0):
+        self.now.vars.push!(Var(name: name, v: Val(t: a.t, s: decimal("{i}"))))
+        self.lines!(code, false)
+        self.now.vars = self.now.vars[0..base]
+        self.next!(k, n)
+      self.out_of!(k, n)
+      return
+    self.steps!(n, block, code, rules, [], name, from, to, Val(t: a.t))
+  # What `continue` left joins the end of a step.
+  fn next(self: inout Self, k: Int, n: Ast):
+    let nexts = replace(&self.around[k].nexts, [])
+    for s in nexts:
+      self.join_way!(s, n)
+  fn out_of(self: inout Self, k: Int, n: Ast):
+    let breaks = replace(&self.around[k].breaks, [])
+    for s in breaks:
+      self.join_way!(s, n)
+  # Any number of steps: the rules hold before the first one, and after each one if they did before it. In between, all that the loop
+  # changes can be anything that fits the rules. With `name`, there is a number that counts from `from` to `to`, which is the variable
+  # itself, or the place in the list `over`.
+  fn steps(self: inout Self, n: Ast, block: Ast, code: [Ast], rules: [Ast], cond: [Ast], name: Str, from: Str, to: Str, over: Val?):
+    let k = self.around.len() - 1
+    let base = self.now.vars.len()
+    let counts = over is Val and over.t.kind == INT
+    if counts:
+      self.now.vars.push!(Var(name: name, v: Val(t: over.expect("a number").t, s: from)))
+    self.rules!(rules, "this is not always true when the loop starts")
+    self.loops = true
+    self.stepped += 1
+    var names = []
+    changed(block, &names)
+    if not cond.is_empty():
+      changed(Ast.group(cond), &names)
+    for i in 0..base:
+      if names.contains(self.now.vars[i].name):
+        let t = self.now.vars[i].v.t
+        let v = self.unknown!(t, n)
+        self.now.vars[i].v = v
+    var i = ""
+    if name != "":
+      let v = self.unknown!(KIND_INT, n)
+      i = v.s
+      self.fact!("(and (<= {from} {i}) (or (<= {i} {to}) (= {i} {from})))")
+    if counts:
+      self.now.vars[base].v.s = i
+    for r in rules:
+      self.assume!(r)
+    let test = if name == "" then self.condition!(cond) else "(< {i} {to})"
+    let c = self.named!("Bool", test)
+    var after = self.now
+    after.vars = after.vars[0..base]
+    after.live = self.named!("Bool", and_(after.live, not_(c)))
+    self.now.live = self.named!("Bool", and_(self.now.live, c))
+    if over is Val and not counts:
+      let x = self.read!(over, i)
+      self.now.vars.push!(Var(name: name, v: x))
+    # A step may change its own copy of the number, but not the count.
+    self.lines!(code, false)
+    self.now.vars = self.now.vars[0..base]
+    self.next!(k, n)
+    if self.now.live != "false":
+      if counts:
+        self.now.vars.push!(Var(name: name, v: Val(t: over.expect("a number").t, s: "(+ {i} 1)")))
+      self.rules!(rules, "this is not always true after a step of the loop")
+    self.now = after
+    self.out_of!(k, n)
+  fn rules(self: inout Self, rules: [Ast], what: Str):
+    let before = replace(&self.assuming, false)
+    for r in rules:
+      let c = self.condition!([r])
+      self.must!(r, c, what)
+    self.assuming = before
+
+# ------------------------------------------------------------- helpers
+
+# Whether a declaration is the one that a name in this file means
+fn is_same(item: Ast, name: Ast) -> Bool:
+  let x = Ast.resolve(name)
+  x is Ast and x == item
+fn copy_of(t: Type) -> Type:
+  t
+fn return_bool(s: Str) -> Val:
+  boolean(s)
+fn return_value(v: Val) -> Val:
+  v
+fn field_named(t: Type, name: Str) -> Int:
+  for i in 0..t.names.len():
+    return i if t.names[i] == name
+  -1
+# Whether a value of the type `a` can be seen as `b`
+fn is_reachable(a: Type, b: Type) -> Bool:
+  return a.parts.any(x => index_in(b, x.key) >= 0) if a.kind == UNION and b.kind == UNION
+  return index_in(a, b.key) >= 0 if a.kind == UNION
+  b.kind == UNION and index_in(b, a.key) >= 0
+fn is_module(ns: [Ast]) -> Bool:
+  ns.len() > 2 and is_word(ns, 1, ".") and is_const_item(Ast.resolve(Ast.group(ns[0..3])))
+fn is_const_item(n: Ast?) -> Bool:
+  n is Ast and is_word(parts(n), 0, "const")
+# The type of a parameter, without how it is passed
+fn type_part(ns: [Ast]) -> [Ast]:
+  if is_word(ns, 0, "inout") or is_word(ns, 0, "sink") then ns[1..] else ns
+# Finds type parameters by comparing a written type with a real one.
+fn learn(binds: inout [Bind], ns: [Ast], t: Type):
+  return if ns.is_empty() or t.kind == FUN
+  let n = ns[0]
+  if ns.len() == 1 and n.kind() == "ident":
+    for i in 0..binds.len():
+      if binds[i].name == n.text() and binds[i].t.kind == FUN:
+        binds[i].t = t
+  else if ns.len() == 1 and n.kind() == "brackets" and t.kind == LIST:
+    learn(&binds, parts(n.groups()[0]), t.parts[0])
+  else if ns.len() == 2 and is_word(ns, 1, "?") and t.kind == UNION:
+    let left = t.parts.filter(x => x.key != "None")
+    if left.len() == 1:
+      learn(&binds, ns[0..1], left[0])
+# The name of a type for people
+fn short(t: Type) -> Str:
+  match t.kind:
+    LIST -> "[{short(t.parts[0])}]"
+    UNION -> t.parts.map(x => short(x)).join(" | ")
+    STRUCT -> parts(t.item[0])[1].text()
+    _ -> t.key
+# A number as the solver reads it: `0xff` and `1_000` become plain
+fn decimal(s: Str) -> Str:
+  return "(- {s[1..]})" if s.starts_with("-")
+  var base = 10
+  if s.starts_with("0x"):
+    base = 16
+  else if s.starts_with("0b"):
+    base = 2
+  else if s.starts_with("0o"):
+    base = 8
+  else:
+    return s
+  var n: U64 = 0
+  for i in 2..s.len():
+    let c = s[i]
+    let d = if c >= 97 then Int(c) - 87 else if c >= 65 then Int(c) - 55 else Int(c) - 48
+    n = n *% U64(base) +% U64(d)
+  "{n}"
+fn number_in(s: Str) -> Int?:
+  let minus = s.starts_with("(- ")
+  let digits = if minus then s[3..s.len() - 1] else s
+  return None if digits == "" or digits.len() > 18
+  var n = 0
+  for i in 0..digits.len():
+    let c = digits[i]
+    return None if c < 48 or c > 57
+    n = n * 10 + Int(c) - 48
+  if minus then -n else n
+
+# ------------------------------------------------------------- questions and answers
+
+fn prove(p: inout Prover, f: Ast):
+  let ns = parts(f)
+  if not is_word(ns, 0, "fn") or ns.len() < 4:
+    Ast.error(f, "`@proof` stands above a function")
+  let params = ns[2]
+  if params.kind() != "parens":
+    Ast.error(ns[1], "a proof has no type parameters")
+  for g in params.groups():
+    let ps = parts(g)
+    if find_word(ps, 0, "cap") >= 0 or find_word(ps, 0, "inout") >= 0:
+      Ast.error(g, "a proof takes plain values, no capabilities and nothing that it changes")
+    let t = p.type_from!(type_part(ps[2..]), ps[0])
+    if t.kind == FUN:
+      no(ps[0], "functions as inputs")
+    let v = p.unknown!(t, ps[0])
+    p.bind!(ps[0].text(), v)
+  p.block!(ns[ns.len() - 1], false)
+
+# The terms that show a value. `read_back` reads the answers in the same order.
+fn looks(v: Val, depth: Int, out: inout [Str]):
+  match v.t.kind:
+    INT | BOOL -> out.push!(v.s)
+    LIST:
+      out.push!(len_of(v))
+      if depth > 0:
+        for i in 0..6:
+          looks(item_of(v, "{i}"), depth - 1, &out)
+    STRUCT:
+      for i in 0..v.t.parts.len():
+        looks(field_of(v, i), depth, &out)
+    UNION:
+      for i in 0..v.t.parts.len():
+        out.push!(is_member(v, i))
+        looks(member_of(v, i), depth, &out)
+    _ -> ()
+fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
+  match t.kind:
+    INT | BOOL:
+      i += 1
+      shown_number(from.get(i - 1) ?? "?")
+    LIST:
+      i += 1
+      let n = number_in(from.get(i - 1) ?? "") ?? 99
+      var items = []
+      if depth > 0:
+        for k in 0..6:
+          let x = read_back(t.parts[0], depth - 1, from, &i)
+          if k < n:
+            items.push!(x)
+      if n > items.len():
+        items.push!("..")
+      let more = if n > 6 and n < 99 then " with {n} items" else ""
+      "[{items.join(", ")}]{more}"
+    STRUCT:
+      var fields = []
+      for k in 0..t.parts.len():
+        let x = read_back(t.parts[k], depth, from, &i)
+        fields.push!("{t.names[k]}: {x}")
+      if fields.is_empty() then short(t) else "{short(t)}({fields.join(", ")})"
+    UNION:
+      var out = "?"
+      for k in 0..t.parts.len():
+        i += 1
+        let here = from.get(i - 1) ?? ""
+        let x = read_back(t.parts[k], depth, from, &i)
+        if here == "true":
+          out = x
+      out
+    _ -> t.key
+fn shown_number(s: Str) -> Str:
+  if s.starts_with("(- ") then "-{s[3..s.len() - 1]}" else s
+
+# The values in `((term value) (term value))`
+fn values_in(s: Str) -> [Str]:
+  var out = []
+  var depth = 0
+  var from = 0  # of the last part of a pair
+  for i in 0..s.len():
+    let c = s[i]
+    if c == 40:
+      if depth == 2:
+        from = i
+      depth += 1
+    else if c == 41:
+      depth -= 1
+      if depth == 1:
+        out.push!(s[from..i].trim())
+      return out if depth == 0
+    else if depth == 2 and (c == 32 or c == 10):
+      if i + 1 < s.len() and s[i + 1] != 40:
+        from = i + 1
+  out
+
+const HEAD = "(define-fun quot ((a Int) (b Int)) Int (ite (>= a 0) (div a b) (- (div (- a) b))))\n(define-fun rest ((a Int) (b Int)) Int (- a (* b (quot a b))))\n(declare-datatypes ((Nil 0)) (((nil))))\n"
+
+fn solve(p: Prover, f: Ast, proc: cap Proc):
+  return if p.asks.is_empty()
+  let text = "(set-option :timeout {p.wait * 1000})\n{HEAD}{p.out.join("\n")}\n(echo \"#end\")\n"
+  let done = proc.capture(["z3", "-in", "-smt2"], text) else(e):
+    Ast.error(f, "cannot start the solver `z3`: {e.msg}")
+  let answers = done.out.split("#")
+  if not done.out.contains("#end"):
+    Ast.error(f, "the solver `z3` stopped: {done.out[0..min(done.out.len(), 300)]}{done.err}")
+  for i in 0..p.asks.len():
+    let ask = p.asks[i]
+    # What it says to all inputs, and to small ones
+    var said = []
+    var blocks = []
+    for line in answers[i + 1].split("\n")[1..]:
+      if line == "sat" or line == "unsat" or line == "unknown":
+        said.push!(line)
+        blocks.push!("")
+      else if not said.is_empty():
+        blocks[blocks.len() - 1] += line + "\n"
+    let first = said.get(0) ?? answers[i + 1]
+    if ask.possible:
+      if first == "unsat":
+        Ast.error(ask.node, "no input is left, because the assumptions up to here contradict each other")
+      continue
+    continue if first == "unsat"
+    let second = said.get(1) ?? ""
+    if first != "sat" and first != "unknown":
+      Ast.error(ask.node, "the solver does not understand this: {first}")
+    let who = if ask.inside then " in a call from `{parts(f)[1].text()}`" else ""
+    if first == "unknown" and second != "sat":
+      Ast.error(ask.node, "{ask.what}{who}, or the solver could not decide it in {p.wait} second{if p.wait == 1 then "" else "s"}. An `assert` or `invariant` for a step on the way can help, and so can `proof.timeout(seconds: ...)`")
+    let values = values_in(blocks[Int(second == "sat")])
+    var k = 0
+    var out = []
+    for x in ask.shown:
+      out.push!("{x.name} = {read_back(x.v.t, 2, values, &k)}")
+    let hint = if ask.loops then ". A proof only knows about a loop what its `invariant` lines say" else ""
+    let example = if out.is_empty() then "" else ", for example with {out.join(", ")}"
+    Ast.error(ask.node, "{ask.what}{who}{example}{hint}")

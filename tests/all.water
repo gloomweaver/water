@@ -106,6 +106,15 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for part in parts[1..parts.len()]:
       let line = part.find("\n") ?? 0
       jobs.push!(Job(kind: "project", name: part[0..line], src: part[line + 1..part.len()]))
+  if wanted(parts, "proofs"):
+    if sys.proc.capture(["z3", "--version"], "") is Output:
+      let parts = sys.fs.read("tests/proofs/cases.txt")?.split("\n=== ")
+      for part in parts[1..parts.len()]:
+        let line = part.find("\n") ?? 0
+        jobs.push!(Job(kind: "project", name: "proof: " + part[0..line], src: part[line + 1..part.len()]))
+      jobs.push!(Job(kind: "proved", name: "proofs that held before"))
+    else:
+      sys.stdio.print("no z3 here, so nothing tests std.proof")
   if wanted(parts, "debug"):
     for f in tests_in("tests/run", ".water")?:
       if not is_tests(f):
@@ -225,6 +234,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "option" -> option(j, set, w)
     "deep" -> deep(j, set, w)
     "project" -> in_project(j, set, w)
+    "proved" -> proved(set, w)
     "archive" -> fetched(j, set)
     "zip" -> fetched(j, set)
     "c library" -> with_c(set)
@@ -796,7 +806,32 @@ fn in_project(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
     command.push!(x)
   let o = sys.proc.capture(command, "")?
   let got = o.out + (if o.code == 0 then "" else o.err.lines().get(0) ?? "")
-  differs(last[line..last.len()].trim(), got.trim(), o.err)
+  let want = last[line..last.len()].trim()
+  # Solvers find different examples.
+  return "" if want.ends_with(" ...") and got.starts_with(want[0..want.len() - 3])
+  differs(want, got.trim(), o.err)
+
+# A proof is kept until something that it is about changes.
+fn proved(set: Setup, w: Int, sys: cap System) -> Str | Fail:
+  let dir = "{set.dir}/proved{w}"
+  path.make_dirs(dir + "/.git")?
+  sys.fs.write(dir + "/project.water", "macros:\n  proof:\n    caps: [Proc.limit(exec: \"z3\")]\n")?
+  sys.fs.write(dir + "/other.water", "const FAR = 7\nstruct Step:\n  by: Int = FAR\n")?
+  let head = "import std.proof\nimport other\nfn go(s: other.Step) -> Int:\n  s.by + 1\n@proof\nfn goes():\n"
+  let file = dir + "/main.water"
+  sys.fs.write(file, head + "  assert go(other.Step()) == 8\n")?
+  let first = water(set, [], ["check", file], "")?
+  return "  {first.err}" if first.code != 0
+  # Without a solver, only what is kept can pass.
+  let again = water(set, ["PATH=/nowhere"], ["check", file], "")?
+  return "  it passed without a solver, but another solver may say something else\n" if again.code == 0
+  sys.fs.write(dir + "/other.water", "const FAR = 8\nstruct Step:\n  by: Int = FAR\n")?
+  let changed = water(set, [], ["check", file], "")?
+  return "  a constant in another module changed, and the old proof counted\n" if changed.code == 0
+  sys.fs.write(dir + "/other.water", "const FAR = 7\nstruct Step:\n  by: Int = 9\n")?
+  let field = water(set, [], ["check", file], "")?
+  return "  the value of a field changed, and the old proof counted\n" if field.code == 0
+  ""
 
 # The tests of a program in `apps/`, and one search with it
 fn app(j: Job, set: Setup, sys: cap System) -> Str | Fail:

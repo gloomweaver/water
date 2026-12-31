@@ -3728,14 +3728,32 @@ void rt_ast_error_at(const char *pos, Ast *a, Str *msg, int64_t at) {
   ct_error(a->file, a->line, col, "", msg->p, msg->n);
 }
 static int read_all(char *p, size_t n) { while (n) { ssize_t k = read(0, p, n); if (k <= 0) return 0; p += k; n -= k; } return 1; }
-// The compiler expands the tree and sends it back. If that fails, it stops this program.
+static char *read_message(uint32_t *n) {
+  if (!read_all((char *)n, 4)) return 0;
+  char *b = malloc(*n + 1); if (!b) die_oom();
+  if (!read_all(b, *n)) exit(1);
+  return b;
+}
+// Sends a tree to the compiler, which answers with another one. If it cannot, it stops this program.
+static char *ct_ask(uint32_t what, Ast *a) {
+  sn = 0; w32(what); encode(a); ct_send(); uint32_t n; char *b = read_message(&n); if (!b) exit(1);
+  return b;
+}
+static void read_types(char **p, Ast *a) {
+  uint32_t n = u32(p); Ast **t = calloc(n + 1, sizeof *t); if (!t) die_oom();
+  for (uint32_t i = 0; i < n; i++) t[i] = decode(p);
+  decode_types(p, t, a); free(t);
+}
 Ast *rt_ast_expand(Ast *a) {
   if (!ct_fd) rt_fail("macro", "`Ast.expand` only works in a macro", 34);
-  sn = 0; w32(2); encode(a); ct_send(); uint32_t len;
-  if (!read_all((char *)&len, 4)) exit(1);
-  char *b = malloc(len), *p = b; if (!b) die_oom();
-  if (!read_all(b, len)) exit(1);
-  a = decode(&p); free(b); return a;
+  char *b = ct_ask(2, a), *p = b; a = decode(&p); free(b); return a;
+}
+// The item that a name stands for, with its types, or 0
+Ast *rt_ast_resolve(Ast *a) {
+  if (!ct_fd) rt_fail("macro", "`Ast.resolve` only works in a macro", 35);
+  char *b = ct_ask(3, a), *p = b; a = 0;
+  if (u32(&p)) { a = decode(&p); read_types(&p, a); }
+  free(b); return a;
 }
 // The folder where the paths of a macro start
 void rt_start_in(Str *dir) {
@@ -3745,18 +3763,13 @@ void rt_start_in(Str *dir) {
   free(c);
 }
 int rt_macro_serve(void **fns) {
-  ct_start(); uint32_t len;
-  while (read_all((char *)&len, 4)) {
-    char *b = malloc(len), *p = b; if (!b) die_oom();
-    if (!read_all(b, len)) return 1;
+  ct_start(); uint32_t len; char *b;
+  while ((b = read_message(&len))) {
+    char *p = b;
     uint32_t k = u32(&p); mark_ = u32(&p); call_mark = u32(&p); call_file = u32(&p); call_line = u32(&p); call_col = u32(&p);
     uint32_t n = u32(&p); Ast *a[8] = {0};
     for (uint32_t i = 0; i < n; i++) a[i] = decode(&p);
-    if (p < b + len) {
-      uint32_t types = u32(&p); Ast **t = calloc(types + 1, sizeof *t); if (!t) die_oom();
-      for (uint32_t i = 0; i < types; i++) t[i] = decode(&p);
-      decode_types(&p, t, a[n - 1]); free(t);
-    }
+    if (p < b + len) read_types(&p, a[n - 1]);
     Ast *r = ((Ast * (*)(Ast *, Ast *, Ast *, Ast *, Ast *, Ast *, Ast *, Ast *)) fns[k])(a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]);
     if (r->kind != BLOCK) { Ast *g = as_group(r); r = wrap(BLOCK, g); }
     sn = 0; w32(0); encode(r); ct_send(); free(b);

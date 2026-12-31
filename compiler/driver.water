@@ -70,6 +70,9 @@ struct Host:
   log: [Expanded] = []
   running: Map<Str, Running> = Map()
   later: [Later] = []
+  typed_at: Map<Int, Bool> = Map()  # the places of all calls of such macros
+  # What the current macro has asked about with `Ast.resolve`: a module, a name and the digest of the answer in each line
+  asked: [Str] = []
   # An editor goes on after errors, and collects them here with the names whose declarations have one.
   loose: Bool = false
   errors: [Error] = []
@@ -83,6 +86,9 @@ struct Host:
   kept: [Kept] = []
   replay: Int = NEVER
 
+  fn wait_for(self: inout Self, name: Node, m: parser.Macro, args: [Node]):
+    self.typed_at.set!(notes.key(name.pos), true)
+    self.later.push!(Later(name: name, m: m, args: args))
   fn keep(self: inout Self, name: Node, args: [Node], tree: Node | Error):
     if self.loose and name.pos.file == 1:
       self.kept.push!(Kept(name: name, args: args, tree: tree))
@@ -701,7 +707,7 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       h = replace(&host, h)
       var q = Prog()
       q = replace(&p, q)
-      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark, depth, [])
+      let out = run_macro(&h, &q, top, me, macros, limit, call, m, args, mark, depth, None)
       host = h
       p = q
       out
@@ -713,7 +719,7 @@ fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
       host.keep!(name, args, tree)
     fn later(name: Node, m: parser.Macro, args: [Node]) -> () | Error:
       return fail("E092", name.pos, "`Ast.expand` cannot expand `@{name.text}`, because its argument needs types") if not whole
-      host.later.push!(Later(name: name, m: m, args: args))
+      host.wait_for!(name, m, args)
   match part:
     n: Node -> Made(tree: [parser.expand_tree(n, macros, depth)?])
     None -> Made(items: parser.parse(top, macros, true)?)
@@ -724,6 +730,12 @@ fn note_call(host: inout Host, p: inout Prog, mark: Int, call: Pos, name: Str, m
 # Runs the macros with `Typed`. Each round checks the program and runs those whose argument has no errors, because what they add may be
 # what another argument needs.
 fn typed(l: inout Loader, sys: cap System) -> () | Error:
+  return () if l.host.later.is_empty()
+  # Each module as it is written
+  var tops = []
+  for file in l.homes:
+    let empty = Node(kind: reader.TOP, pos: Pos())
+    tops.push!(if file < 0 then empty else reader.read(l.sources[file].text, file).value_or(empty))
   while not l.host.later.is_empty():
     let waiting = replace(&l.host.later, [])
     var ts = types.new()
@@ -745,10 +757,23 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
         why.push!(g.notes.errors[bad])
         stuck.push!(x)
         continue
-      let added = add_typed(&l, g, x)
+      let about = Known(g: g, tops: tops, homes: l.homes, typed_at: l.host.typed_at)
+      var proof = ""
+      if l.p.mods[x.m.module].name == PROOFS:
+        # Users of a library trust it, as they do without proofs, and need no solver.
+        continue if l.p.unproved or l.p.mods[x.module].lib != ""
+        proof = proof_file(about, item)
+        l.host.asked = []
+        if is_proved(l.p, about, proof):
+          l.host.keep!(x.name, x.args, Node(kind: reader.BLOCK, pos: x.name.pos))
+          continue
+      let added = add_typed(&l, about, x)
       if added is Error:
         return added if not l.host.loose
         l.host.errors.push!(added)
+      else if proof != "":
+        # If it cannot be kept, the proof runs again the next time.
+        let kept = keep_proof(proof, l.host.asked.join("\n"))
     if stuck.len() == waiting.len():
       let e = why[0]
       # An editor shows the errors of the item itself.
@@ -756,15 +781,49 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
       return e if e.code != "E101"
       return Error(code: e.code, pos: e.pos, msg: "{e.msg}; what `@{stuck[0].name.text}` adds can only be used elsewhere, because it runs after this is checked")
     l.host.later.append!(stuck)
+# A proof that held once holds until its text, what it asked about, the library or the solver changes. The file for it has the lines of
+# `Host.asked`. Its name comes from the rest.
+const PROOFS = "std.proof"
+fn proof_file(about: Known, item: Node, sys: cap System) -> Str:
+  let dir = cache() ?? ""
+  return "" if dir == ""
+  var solver = ""
+  for at in (sys.env.get("PATH") ?? "").split(":"):
+    let i = sys.fs.info(path.join(at, "z3"))
+    if solver == "" and at != "" and i is FileInfo:
+      solver = "{at} {i.size} {i.modified}"
+  path.join(dir, "proof-" + fnv(digest(about.g, item) + solver + (files.library(PROOFS) ?? "")))
+fn is_proved(p: Prog, about: Known, file: Str, sys: cap System) -> Bool:
+  let text = read(file) else:
+    return false
+  for line in text.lines():
+    let part = line.split(" ")
+    return false if part.len() != 3
+    let module = reader.last(p.mods, m => "{m.name}." == part[0])
+    return false if module < 0
+    let item = item_named(p, about, module, part[1], 0)
+    return false if part[2] != answer_digest(about, item)
+  true
+fn keep_proof(file: Str, text: Str, sys: cap System) -> () | IoError:
+  let new = "{file}-{unique()}"
+  write(new, text)?
+  rename(new, file)
+fn answer_digest(about: Known, item: Node?) -> Str:
+  if item is Node then digest(about.g, item) else "nothing"
+# Changes with the code of an item and the types in it, but not with its place
+fn digest(g: emit.Gen, item: Node) -> Str:
+  var t = Table()
+  t.node!(g, item)
+  fnv("{item.show()} {t.types.map(x => g.ts.show(x)).join(" ")} {t.of}")
 fn is_in(item: Node, p: Pos) -> Bool:
   item.pos.file == p.file and item.pos.line <= p.line and p.line <= last_line(item)
 fn last_line(n: Node) -> Int:
   n.kids.fold(n.pos.line, (l, k) => max(l, last_line(k)))
 # Runs one of them, and adds what it gives to the module.
-fn add_typed(l: inout Loader, g: emit.Gen, x: Later, sys: cap System) -> () | Error:
+fn add_typed(l: inout Loader, about: Known, x: Later, sys: cap System) -> () | Error:
   var host = replace(&l.host, Host())
   var p = replace(&l.p, Prog())
-  let made = typed_items(&host, &p, g, x, l.limit)
+  let made = typed_items(&host, &p, about, x, l.limit)
   l.host = host
   l.p = p
   for i in 0..l.host.later.len():
@@ -778,12 +837,24 @@ fn add_typed(l: inout Loader, g: emit.Gen, x: Later, sys: cap System) -> () | Er
   if x.module < l.items.len():
     for it in items:
       l.items[x.module].push!(it)
-fn typed_items(host: inout Host, p: inout Prog, g: emit.Gen, x: Later, limit: Int, sys: cap System) -> [ast.Item] | Error:
+# What a macro with `Typed` can ask about: the checked program, the text of each module and its file, and `Host.typed_at`
+struct Known:
+  g: emit.Gen
+  tops: [Node]
+  homes: [Int]
+  typed_at: Map<Int, Bool>
+fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Int, sys: cap System) -> [ast.Item] | Error:
   host.marks += 1
   let mark = host.marks
   note_call(&host, &p, mark, x.name.pos, x.name.text, x.m)
+  let tree = run_macro(&host, &p, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, about)?
+  host.keep!(x.name, x.args, tree)
+  let made = expand_with(&host, &p, Node(kind: reader.TOP, pos: x.name.pos, kids: tree.kids), x.from.me, x.from.macros, limit, None, 1)?
+  made.items
+# The types of the values in a tree, as the macro's program reads them
+fn types_in(host: inout Host, p: inout Prog, g: emit.Gen, n: Node) -> [U8]:
   var t = Table()
-  t.node!(g, x.args[x.args.len() - 1])
+  t.node!(g, n)
   # The names of types mean what they mean in the module that declares them.
   for m in t.marks.keys():
     host.marks += 1
@@ -796,10 +867,49 @@ fn typed_items(host: inout Host, p: inout Prog, g: emit.Gen, x: Later, limit: In
     gen.encode(type_tree(g, t.marks, k), &hole, &b)
   for k in t.of:
     emit.put_int(&b, k, 4)
-  let tree = run_macro(&host, &p, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, b)?
-  host.keep!(x.name, x.args, tree)
-  let made = expand_with(&host, &p, Node(kind: reader.TOP, pos: x.name.pos, kids: tree.kids), x.from.me, x.from.macros, limit, None, 1)?
-  made.items
+  b
+# For `Ast.resolve`: the item that a name stands for, with its types. `name` can be `other.thing`, too.
+fn resolved(host: inout Host, p: inout Prog, about: Known, name: Node) -> [U8]:
+  var out = []
+  let got = item_of(p, about, name)
+  var first = name
+  while first.kids.len() > 0:
+    first = first.kids[0]
+  let text = plain(name)
+  host.asked.push!("{p.mods[module_of(p, about, first)].name}. {text} {answer_digest(about, got)}")
+  let item = got else:
+    emit.put_int(&out, 0, 4)
+    return out
+  emit.put_int(&out, 1, 4)
+  var hole = -1
+  gen.encode(item, &hole, &out)
+  out.append!(types_in(&host, &p, about.g, item))
+  out
+fn plain(n: Node) -> Str:
+  if n.is_atom() then n.text else n.kids.map(k => plain(k)).join("")
+fn item_of(p: Prog, about: Known, name: Node) -> Node?:
+  # A quote with a name is a block with a line.
+  return item_of(p, about, name.kids[0]) if name.kids.len() == 1
+  let parts = if name.is_atom() then [name] else name.kids
+  return None if parts.is_empty() or parts.any(n => not n.is_atom())
+  # The name of a type has no place, and its mark says which module it is from.
+  item_named(p, about, module_of(p, about, parts[0]), parts.map(n => n.text).join(""), parts[0].mark)
+# The module whose names count at a node
+fn module_of(p: Prog, about: Known, n: Node) -> Int:
+  p.home(max(reader.last(about.homes, f => f == n.pos.file), 0), n.mark)
+fn item_named(p: Prog, about: Known, module: Int, name: Str, mark: Int) -> Node?:
+  let found = p.find(module, name, mark)?
+  let top = about.tops.get(found.module)?
+  var same = true
+  for item in top.kids:
+    if item.kids[0].is_op("@"):
+      # The program has what this macro made of the item. Only those with `Typed` leave it as it is.
+      same = same and about.typed_at.has(notes.key(item.kids[1].pos))
+      continue
+    if item.kids.len() > 1 and item.kids[1].text == found.name and ["fn", "struct", "error", "const", "type"].contains(item.kids[0].text):
+      return if same then item else None
+    same = true
+  None
 # The types in a tree, and which of them each node has, from 1. 0 is none.
 struct Table:
   types: [Int] = []
@@ -879,7 +989,7 @@ fn expanded_once(l: Loader, name: Node) -> [Node]?:
     return t.kids if is_same(k.name, name) and t is Node
   None
 
-fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, types: [U8], sys: cap System) -> Node | Error:
+fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, about: Known?, sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
   return fail(NOT_SEEN, call.pos, "") if host.replay == ONLY
   let key = str(m.module) + " " + call.text
@@ -892,7 +1002,8 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
   for a in args:
     var hole = -1
     gen.encode(a, &hole, &b)
-  b.append!(types)
+  if about is Known:
+    b.append!(types_in(&host, &p, about.g, args[args.len() - 1]))
   var r = (host.running.remove!(key)).expect("the macro")
   var message = b.text()
   var left = limit
@@ -908,13 +1019,17 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
     let s = done else(e):
       sys.proc.stop(r.child)
       return e
-    if number_at(got.value_or(""), 0) != 2:
+    let what = number_at(got.value_or(""), 0)
+    if what < 2:
       if host.running.has(key):
         # `Ast.expand` needed the same macro again and started another one.
         sys.proc.stop(host.running[key].child)
       host.running.set!(key, r)
       return decode(s, &at)
     let tree = decode(s, &at)
+    if what == 3:
+      message = if about is Known then resolved(&host, &p, about, tree).text() else "\0\0\0\0"
+      continue
     let x = expand_with(&host, &p, top, me, macros, limit, tree, depth) else(e):
       sys.proc.stop(r.child)
       return e
@@ -1239,6 +1354,7 @@ fn loader(flags: [Str], limit: Int) -> Loader:
   l.p.unlocked = flags.contains("--no-lockdown")
   l.p.unboxed = flags.contains("--no-sandbox")
   l.p.live = flags.contains("--live")
+  l.p.unproved = flags.contains("--no-proofs")
   l.p.internal = flags.contains("--internal")
   l
 fn is_c_flag(a: Str) -> Bool:
@@ -1560,7 +1676,7 @@ fn prune(dir: Str, sys: cap System):
   let week = 7 * 86400 * 1000000000
   let now = sys.clock.now()
   for name in sys.fs.list(dir).value_or([]):
-    if name.starts_with("ct-") or name.starts_with("run-") or name.starts_with("part-"):
+    if name.starts_with("ct-") or name.starts_with("run-") or name.starts_with("part-") or name.starts_with("proof-"):
       let file = path.join(dir, name)
       let i = sys.fs.info(file)
       if i is FileInfo and now - i.modified > week:

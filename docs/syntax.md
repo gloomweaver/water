@@ -746,6 +746,9 @@ fn half() -> F64:
 * The item stays as it is. What the macro gives is added to the module, so it can declare functions, structs, constants and tests. Everything else can use them, but not the item itself: that would need the type of something that needs the type.
 * Attributes that change the item come before this one.
 * In a generic function, the type of `x: T` is `T`.
+* `Ast.resolve(name)` is an `Ast?`: the function, struct, error, constant or type alias that a name in the item stands for, as it is written, also in another module.
+  Its values know their types too, so a macro can go on from there. `name` can be `other.thing` or a type from `node.type()`. There is nothing (`None`) for a
+  variable, for something that is built in, and for an item that another macro makes or changes.
 
 `Ast.expand(node)` gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. `node` can be an expression, statements or items.
 

@@ -60,6 +60,9 @@ fixes things.
 * `push!` in a loop is up to six times as fast in release builds, because the list stays in registers.
 * The branches of an `if` or a `match` share their room on the stack, because only one of them runs. A function with hundreds of branches needs no more than one with a few, so
   tasks take less memory, and a server with many `routes` makes a smaller program.
+* `std.proof` shows that something is true for all inputs, with the solver Z3. `@proof` stands above a function that says what, `invariant` says what a loop
+  keeps true, and a claim that is wrong comes with values that show it. See [docs/library.md](docs/library.md#proofs-stdproof).
+* `Ast.resolve(name)` gives a macro with `Typed` the function, struct or constant that a name stands for.
 * A macro whose last parameter is `f: Typed` runs after the item below it has been checked. `node.type()` gives the type of any value in it, as code. See
   [docs/syntax.md](docs/syntax.md#macros-that-know-types).
 * A small function that calls itself, such as a recursive `fib`, is up to 2.5 times as fast in release builds, and its calls can go deeper.

@@ -1270,9 +1270,13 @@ fn expr(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   let v = value(&g, p, e, known)?
   return never() if g.fs[g.top].dead
   return unsettled(g, v.t, e.pos) if g.ts.kind(v.t) == LATER
-  if g.notes.all_values:
+  if g.notes.all_values and not is_made(e):
     g.notes.value_at!(ends_at(e), v.t)
   v
+# Whether this is a name that only the compiler uses, such as the one for the value in `let x = f() else:`
+fn is_made(e: Expr) -> Bool:
+  let n = e.kind
+  n is Name and n.mark == -1
 # The place of the node that only this value ends with
 fn ends_at(e: Expr) -> Pos:
   match e.kind:
@@ -2468,6 +2472,10 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
       let a = expr_ty(&g, p, args[0].value, AST)?
       let r = g.l!("call $rt_ast_expand(l {a.r})")
       V(t: AST, r: r)
+    "resolve":
+      takes(1, args, "Ast." + m, pos)?
+      let a = expr_ty(&g, p, args[0].value, AST)?
+      maybe_ast(&g, p, "call $rt_ast_resolve(l {a.r})", pos)
     "ident":
       var at_call = "0"
       if args.len() == 2 and args[1].label == "ctx":
@@ -2496,6 +2504,19 @@ fn ast_static(g: inout Gen, p: Prog, m: Str, args: [ast.Arg], pos: Pos) -> V | E
       never()
     _ -> fail("E101", pos, "`Ast` has no function `{m}`")
 
+# A tree that the runtime gives, or `None` for 0
+fn maybe_ast(g: inout Gen, p: Prog, call: Str, pos: Pos) -> V | Error:
+  let r = g.l!(call)
+  let ut = g.union!(p, [AST, NONE])
+  let yes = g.label!()
+  let no = g.label!()
+  let end = g.label!()
+  g.jnz!(g.op!("w", "cnel {r}, 0"), yes, no)
+  g.place!(yes)
+  var both = fork(&g)
+  end_branch(&g, &both, V(t: AST, r: r), ut, no)
+  end_branch(&g, &both, V(t: NONE, r: "0"), ut, "")
+  merge(&g, p, both, end, ut, pos)
 fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
   takes(if m == "at" then 1 else 0, args, m, pos)?
   let at = g.at!(p, pos)
@@ -2520,17 +2541,7 @@ fn ast_method(g: inout Gen, p: Prog, a: Str, m: Str, args: [ast.Arg], pos: Pos) 
       g.o!("call $rt_ast_kind(l {s}, l {a})")
       V(t: STR, r: s)
     "type":
-      let r = g.l!("call $rt_ast_type(l {a})")
-      let ut = g.union!(p, [AST, NONE])
-      let yes = g.label!()
-      let no = g.label!()
-      let end = g.label!()
-      g.jnz!(g.op!("w", "cnel {r}, 0"), yes, no)
-      g.place!(yes)
-      var both = fork(&g)
-      end_branch(&g, &both, V(t: AST, r: r), ut, no)
-      end_branch(&g, &both, V(t: NONE, r: "0"), ut, "")
-      merge(&g, p, both, end, ut, pos)
+      maybe_ast(&g, p, "call $rt_ast_type(l {a})", pos)
     "text":
       let s = g.slot!(24)
       g.o!("call $rt_ast_text(l {s}, l {at}, l {a})")
