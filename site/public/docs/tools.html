@@ -23,11 +23,11 @@ the current compiler, which then builds itself, so the result does not depend on
 <p>The first compiler was written in Rust, and is only in the history now (tag <code>rust-compiler</code>).</p>
 <p>Building programs needs a C compiler, <code>clang</code> on the PATH for LLVM, and <code>qbe</code> for QBE.</p>
 <h3 id="releases"><a href="#releases">Releases</a></h3><ul>
-<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.4.0/CHANGELOG.md">CHANGELOG.md</a> says how. A new patch version only fixes things.</li>
+<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.5.0/CHANGELOG.md">CHANGELOG.md</a> says how. A new patch version only fixes things.</li>
 <li>The version is in <code>compiler/main.water</code>. A tag with the same version, such as <code>v0.1.0</code>, starts <code>.github/workflows/release.yml</code>. It builds and tests on
 every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. <code>editors/vscode/package.json</code> has the same version.</li>
-<li>After a release, its version and the checksums of its archives go to the top of <code>bootstrap.sh</code>. <strong>Until then, <code>compiler/</code> cannot use anything new in the language.</strong> A new feature
-is released first, and the compiler uses it afterwards.</li>
+<li>After a release, its version and the checksums of its archives go to the top of <code>bootstrap.sh</code>. <strong>Until then, <code>compiler/</code> can only use what is new in the language if
+<code>bootstrap.sed</code> can write it in the old way.</strong> Its rules go after a release.</li>
 </ul>
 <table>
 <thead>
@@ -49,6 +49,10 @@ is released first, and the compiler uses it afterwards.</li>
 <td>compile and run</td>
 </tr>
 <tr>
+<td><code>water run --profile file.water [args...]</code></td>
+<td>run, and then say where the time went. <code>water build --profile</code> makes a program that takes notes itself, see below</td>
+</tr>
+<tr>
 <td><code>water check file.water</code></td>
 <td>report errors only</td>
 </tr>
@@ -62,7 +66,7 @@ is released first, and the compiler uses it afterwards.</li>
 </tr>
 <tr>
 <td><code>water lint file.water...</code></td>
-<td>report every error instead of the first, and warnings: unused variables and imports, a <code>var</code> that never changes, code that never runs</td>
+<td>report every error instead of the first, and warnings: unused variables and imports, a <code>var</code> that never changes, code that never runs, a function that asks for <a href="capabilities#capability-bundles">more capabilities than it uses</a></td>
 </tr>
 <tr>
 <td><code>--bin NAME</code></td>
@@ -70,14 +74,49 @@ is released first, and the compiler uses it afterwards.</li>
 </tr>
 <tr>
 <td><code>water lsp</code></td>
-<td>answer the questions of an editor, over standard input and output</td>
+<td>answer the questions of an editor, over standard input and output. With <code>--no-macros</code> it starts no other program, for projects that nobody trusts yet</td>
+</tr>
+<tr>
+<td><code>water fetch</code></td>
+<td>download the <code>c_libs</code> of <code>project.water</code>, see <a href="c#libraries-of-a-project">C libraries</a></td>
+</tr>
+<tr>
+<td><code>water profile file.samples</code></td>
+<td>say where a program from <code>water build --profile</code> spent its time</td>
 </tr>
 <tr>
 <td><code>water lldb</code></td>
 <td>print where the script is with which LLDB shows Water values</td>
 </tr>
 </tbody></table>
-<p><code>water build --debug</code> needs <code>clang</code>. It optimizes nothing and describes the program in DWARF, so that <code>lldb</code> knows lines, functions and variables. On
+<h3 id="where-the-time-goes"><a href="#where-the-time-goes">Where the time goes</a></h3><p><code>water run --profile</code> runs a program at almost full speed and then lists its functions and lines, the most expensive first:</p>
+<pre><code>$ water run --profile hot.water
+303 ms of work in 305 ms
+
+     own           all        function
+  207 ms  68%   207 ms  68%  is_prime                         hot.water
+   42 ms  14%    83 ms  28%  words                            hot.water
+
+     own           all        line
+  118 ms  39%   118 ms  39%  hot.water:3              while i * i &lt;= n:
+   62 ms  21%    62 ms  21%  hot.water:11             m.set!(key, (m.get(key) ?? 0) + 1)
+   21 ms   7%    21 ms   7%  hot.water:10             let key = &quot;word {i % 5000}&quot;  # mostly the system
+</code></pre>
+<ul>
+<li><code>own</code> is the time in the function or line itself, and <code>all</code> includes what it calls. A line&#39;s own time includes the library and the runtime,
+because no line in your files is closer to them.</li>
+<li>The first number adds up all threads. Time in which a thread waits does not count.</li>
+<li><code>switching tasks</code> is the time in which threads look for the next task. Much of it means that tasks wait for each other more than they work.</li>
+<li>The whole profile goes to <code>hot.pprof</code> in the current folder. <code>go tool pprof</code> and <a href="https://speedscope.app">speedscope.app</a> open such files.</li>
+<li>The program looks at each running thread every millisecond, which makes it up to 5% slower. What takes less than a few milliseconds in total
+can be missing.</li>
+<li>The program gets all optimizations of <code>--release</code>, so the time of a line can land on a line next to it.</li>
+<li>The lockdown stays on. A program that you stop with Ctrl+C, or that panics, still gives a profile.</li>
+</ul>
+<p><code>water build --profile hot.water -o hot</code> makes a program that writes <code>hot.samples</code> in the folder where it starts, or the file that <code>WATER_PROFILE</code> names.
+<code>water profile hot.samples</code> makes the lists from it, and needs the same program in the same place. <code>water profile --json</code> prints the lines for other tools.
+In VS Code, &quot;Profile&quot; above <code>fn main</code> shows the times behind the lines. All of this needs <code>clang</code>, and on Linux <code>llvm-symbolizer</code>, which comes with LLVM.</p>
+<h3 id="debugging"><a href="#debugging">Debugging</a></h3><p><code>water build --debug</code> needs <code>clang</code>. It optimizes nothing and describes the program in DWARF, so that <code>lldb</code> knows lines, functions and variables. On
 macOS that part goes into a folder <code>NAME.dSYM</code> next to the program. The <a href="tools#debugging">extension for VS Code</a> does all of this by itself. In a terminal:</p>
 <pre><code>water build --debug app.water -o app
 lldb -o &quot;command script import $(water lldb)&quot; ./app
@@ -95,14 +134,18 @@ lldb -o &quot;command script import $(water lldb)&quot; ./app
 </code></pre>
 <p>The compiler that built the program makes a small program of the expression, which takes about 40 ms the first time. It runs beside the one that is being debugged, without
 any capability, and gets copies of the memory that it asks for. So an expression cannot change anything, and a panic or an endless loop in it ends only itself, the
-latter after five seconds. What exists only inside of the program does not work: function values and channels. <code>frame variable</code> shows a capability with its
+latter after five seconds. What exists only inside of the program does not work: function values, channels and locks. <code>frame variable</code> shows a capability with its
 limits and where it comes from, such as <code>Fs, read &quot;config/**&quot;</code> or <code>Log, handler at main.water:12</code>.</p>
 <p><code>--backend=cranelift</code>, <code>--backend=llvm</code> or <code>--backend=qbe</code>, before the file name, chooses what makes the machine code; <code>WATER_BACKEND</code> does the same for all
-commands. Cranelift is the default except for <code>build --release</code>, because it is the quickest at building. LLVM makes the fastest programs
-and is the default for <code>build --release</code>. It optimizes the C runtime together with the program. If there is no <code>clang</code>,
-<code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.4.0/docs/ir.md">ir.md</a>, and the
+commands. Cranelift is the default except for <code>build --release</code>, because it is the quickest at building. It uses all instructions of the processor
+that it runs on, so such a program may not run on an older one. With <code>--release</code> it runs on every processor of its kind. LLVM makes the fastest programs
+and is the default for <code>build --release</code>. It optimizes the C runtime together with the program. A program of more than about 6,000 lines of LLVM&#39;s
+IR is split into up to 16 parts, which are compiled at the same time and stay in <code>~/.cache/water</code> for a week. So after a small change only the parts with it are
+compiled again. A function that only one other calls is in the same part, at least if a loop calls it, and each part has copies of the short functions that it uses
+from others, so the program is as fast as one that was compiled whole. If there is no <code>clang</code>,
+<code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.5.0/docs/ir.md">ir.md</a>, and the
 test suite, which needs all of them, runs every program with each.</p>
-<p><code>--macro-timeout=SECONDS</code>, before the file name, changes how long one macro call or one piece of <code>comptime</code> code may run. The
+<p><code>--macro-timeout=SECONDS</code>, before the file name, changes how long one macro call or one constant may take. The
 default is 10 seconds.</p>
 <p>Options for C libraries go before the file: <code>water run -lsqlite3 examples/sqlite.water</code> (also <code>-L</code> and <code>-I</code>; that example
 needs the SQLite headers, <code>libsqlite3-dev</code> on Ubuntu).</p>
@@ -118,14 +161,14 @@ needs the SQLite headers, <code>libsqlite3-dev</code> on Ubuntu).</p>
 <li>Syntax highlighting</li>
 </ul>
 <h3 id="install"><a href="#install">Install</a></h3><ol>
-<li><a href="start">Install Water</a>, 0.4.0 or newer.</li>
+<li><a href="start">Install Water</a>, 0.5.0 or newer.</li>
 <li>Download <a href="https://github.com/gloomweaver/water/releases/latest/download/water.vsix">water.vsix</a> from the latest release.</li>
 <li><code>code --install-extension water.vsix</code>, or &quot;Extensions: Install from VSIX...&quot; in the command palette (⇧⌘P or Ctrl+Shift+P).</li>
 </ol>
 <p>If VS Code does not find <code>water</code>, put its path into the setting <code>water.path</code>. The extension is not in the marketplace, so it does not
 update by itself.</p>
 <p>To build it instead, with Node.js 22 or newer: <code>cd editors/vscode &amp;&amp; npm ci &amp;&amp; npm run package</code>.</p>
-<h3 id="debugging"><a href="#debugging">Debugging</a></h3><p>Click left of a line number for a breakpoint, and press F5. Above <code>main</code> and each test there are also &quot;Run&quot; and &quot;Debug&quot;. No <code>launch.json</code> is needed.</p>
+<h3 id="debugging-more"><a href="#debugging-more">Debugging</a></h3><p>Click left of a line number for a breakpoint, and press F5. Above <code>main</code> and each test there are also &quot;Run&quot; and &quot;Debug&quot;. No <code>launch.json</code> is needed.</p>
 <p>It needs <code>clang</code> and <code>lldb-dap</code>, both from LLVM:</p>
 <ul>
 <li><strong>macOS:</strong> <code>xcode-select --install</code> has both.</li>
@@ -154,11 +197,15 @@ what it reads. If a condition cannot be decided, because of a mistake in it or a
 <li>&quot;Capabilities&quot; in the Variables view lists what a function may do: where each capability comes from, and its limits.</li>
 <li>In the debug console, a line that starts with a backtick is a command for LLDB.</li>
 </ul>
-<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.4.0/SECURITY.md">SECURITY.md</a>). So the extension starts the compiler only in folders
-that you trust. In others there is only highlighting.</p>
-<h3 id="other-editors"><a href="#other-editors">Other editors</a></h3><p>Any editor with support for language servers can run <code>water lsp</code>, which speaks over standard input and output. The request <code>water/expandMacro</code> takes
+<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.5.0/SECURITY.md">SECURITY.md</a>). So in a folder that you do
+not trust, the extension starts it with <code>--no-macros</code>. Then it starts no other program: macros that compute do not run, and the C compiler reads no
+headers. Files that need neither show all errors, and formatting and definitions work. The others show errors in the syntax, and a note says what did not
+run. There is no &quot;Run&quot;, &quot;Debug&quot; and &quot;Profile&quot;, and the folder&#39;s settings cannot say which compiler or debugger to use. Compilers up to 0.3.0 do not know
+<code>--no-macros</code>, so with them there is only highlighting.</p>
+<h3 id="other-editors"><a href="#other-editors">Other editors</a></h3><p>Any editor with support for language servers can run <code>water lsp</code>, which speaks over standard input and output. For projects that you do not trust,
+use <code>water lsp --no-macros</code>. The request <code>water/expandMacro</code> takes
 <code>{ textDocument, position }</code> and answers <code>{ name, expansion }</code>, or <code>null</code> where no macro is called.</p>
 </main>
 <nav><p>before: <a href="library">The library</a> · next: <a href="status">What works, and what does not</a></p></nav>
-<footer><p>Water 0.4.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.4.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

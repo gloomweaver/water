@@ -14,7 +14,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </style></head><body>
 <nav><a href="/">Water</a> / <a href="./">docs</a></nav>
 <h1>C libraries</h1>
-<nav aria-label="On this page"><ul><li><a href="#libraries">Libraries</a></li><li><a href="#values">Values</a></li><li><a href="#callbacks">Callbacks</a></li><li><a href="#what-c-code-can-reach">What C code can reach</a></li><li><a href="#tests">Tests</a></li><li><a href="#what-does-not-work">What does not work</a></li><li><a href="#common-errors">Common errors</a></li></ul></nav>
+<nav aria-label="On this page"><ul><li><a href="#libraries">Libraries</a></li><li><a href="#values">Values</a></li><li><a href="#callbacks">Callbacks</a></li><li><a href="#c-functions-that-wait">C functions that wait</a></li><li><a href="#what-c-code-can-reach">What C code can reach</a></li><li><a href="#c-code-in-a-sandbox">C code in a sandbox</a></li><li><a href="#tests">Tests</a></li><li><a href="#what-does-not-work">What does not work</a></li><li><a href="#common-errors">Common errors</a></li></ul></nav>
 <main>
 <p>Import the header, and call its functions.</p>
 <pre><code><span class="k">#import</span> <span class="s">&quot;math.h&quot;</span> <span class="k">as</span> c
@@ -25,6 +25,8 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <pre><code>1.4142135623730951 3.141592653589793
 </code></pre>
 <ul>
+<li><code>#import</code> finds a header next to the Water file first. That one can add to a library&#39;s header of the same name, with <code>#include &lt;name.h&gt;</code>: <code>&lt;</code> and <code>&gt;</code> look in
+the libraries first.</li>
 <li><code>#import</code> has no space after the <code>#</code>. Without <code>as c</code>, the name is that of the file: <code>math.sqrt</code>.</li>
 <li><strong><code>cap Ffi.Unsafe</code></strong> is needed for every call into C, because C code can read and change all memory of the program. So a signature shows who uses C. Like
 other capabilities it is passed on by itself. If it is written, it comes last: <code>c.sqrt(2.0, ffi)</code>.</li>
@@ -55,8 +57,117 @@ water build -lsqlite3 --release main.water -o notes
 <td>headers are also in this folder. The folder of the file with the <code>#import</code> is searched anyway</td>
 </tr>
 </tbody></table>
-<p>What the C library itself needs, such as <code>math.h</code>, is always linked. <code>test</code> takes the same options. <code>project.water</code> has no place for them.</p>
-<h3 id="your-own-c-code"><a href="#your-own-c-code">Your own C code</a></h3><p>Water does not compile C files. Make a library of them first. With this <code>shape.h</code>:</p>
+<p>What the C library itself needs, such as <code>math.h</code>, is always linked. <code>test</code> takes the same options.</p>
+<h3 id="libraries-of-a-project"><a href="#libraries-of-a-project">Libraries of a project</a></h3><p><code>c_libs:</code> in <code>project.water</code> takes the place of these options:</p>
+<pre><code>project:
+  name: <span class="s">&quot;packer&quot;</span>
+  version: <span class="s">&quot;0.1.0&quot;</span>
+  main: <span class="s">&quot;main.water&quot;</span>
+
+app:
+  caps: [Stdio, Ffi.Unsafe]
+
+c_libs:
+  zstd:  <span class="c"># downloaded, and compiled into the program</span>
+    url: <span class="s">&quot;https://github.com/facebook/zstd/releases/download/v1.5.7/zstd-1.5.7.tar.gz&quot;</span>
+    sha256: <span class="s">&quot;eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1b7ee09e6fa3&quot;</span>
+    sources: [<span class="s">&quot;lib/common/*.c&quot;</span>, <span class="s">&quot;lib/compress/*.c&quot;</span>, <span class="s">&quot;lib/decompress/*.c&quot;</span>]
+    include: [<span class="s">&quot;lib&quot;</span>]
+    defines: [<span class="s">&quot;ZSTD_DISABLE_ASM=1&quot;</span>]
+  sqlite:  <span class="c"># installed on the machine</span>
+    system: <span class="s">&quot;sqlite3&quot;</span>
+    version: <span class="s">&quot;3&quot;</span>
+</code></pre>
+<pre><code>$ water fetch
+zstd: downloaded 2.3 MiB from github.com, the checksum is right
+zstd: unpacked 637 files, left out 2 links
+sqlite: 3.45.1 is installed
+$ water run
+</code></pre>
+<p>Each library comes from one place:</p>
+<table>
+<thead>
+<tr>
+<th>Line</th>
+<th>Where from</th>
+<th>Goes with</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>url:</code></td>
+<td>a <code>.tar.gz</code> or <code>.zip</code> over <code>https:</code>. The address can have any ending</td>
+<td><code>sha256:</code>. Without it, <code>water fetch</code> unpacks nothing and prints the line to add</td>
+</tr>
+<tr>
+<td><code>git:</code></td>
+<td>a repository over <code>https:</code> that everybody can read</td>
+<td><code>rev:</code>, a whole commit. Tags and branches can change, so they are errors</td>
+</tr>
+<tr>
+<td><code>path:</code></td>
+<td>a folder of the project</td>
+<td></td>
+</tr>
+<tr>
+<td><code>system:</code></td>
+<td>installed on the machine. <code>pkg-config</code> finds it, or else the linker</td>
+<td><code>version:</code>, if you want: the installed one has to begin with it. <code>headers:</code> for <a href="c#only-one-library">the limit to one library</a></td>
+</tr>
+</tbody></table>
+<p>The first three are compiled from <code>sources</code>. <code>*</code> stands for any part of a name, and an entry with <code>!</code> leaves out what the others have:
+<code>[&quot;src/*.c&quot;, &quot;!src/*_test.c&quot;]</code>. Without <code>sources</code>, a library has only headers.</p>
+<ul>
+<li><strong><code>include</code></strong> has the folders with headers. Without it, that is the top folder of the library.</li>
+<li><strong><code>copies</code></strong> gives files a second name, for libraries that say &quot;first copy this file&quot;: <code>[&quot;src/config.h.generic -&gt; src/config.h&quot;]</code>. Headers and <code>sources</code> then
+find the new name as if it were in the library. The library itself stays as it is, and a name that it already has is an error.</li>
+<li><strong><code>defines</code></strong> are <code>NAME</code> or <code>NAME=value</code>, as after <code>-D</code>. They count for the C files, and for every header that the program imports. If two libraries define the same
+name, a header gets the value of the library that it belongs to, and a header of your own the last one.</li>
+<li><strong><code>flags</code></strong> takes <code>-O...</code> (<code>-O2</code> without it), <code>-std=...</code>, <code>-fno-...</code> and features of the processor, such as <code>-mavx2</code>. Other flags could load or start something.</li>
+</ul>
+<p>The first build compiles the library and keeps the result, until its lines, its files or the C compiler change. A program that imports no header needs none
+of the libraries. A <code>libs/</code> library can have <code>c_libs:</code> for working on it by itself, but in a project only the project&#39;s own file counts. If something is
+missing there, the error shows the lines.</p>
+<p>Water runs no <code>configure</code>, <code>make</code> or <code>cmake</code>. A library that needs them, such as OpenSSL, has to be installed.</p>
+<h4 id="downloads"><a href="#downloads">Downloads</a></h4><p><strong>Only <code>water fetch</code> downloads.</strong> It needs <code>curl</code>, or <code>git</code> for a repository. The files go to <code>~/.cache/water/c/</code>, or below <code>XDG_CACHE_HOME</code>, in a folder with
+the name of the checksum or commit. Projects share it, and the project itself does not change. If you delete it, <code>water fetch</code> brings it back.</p>
+<p>Nobody has to trust an archive for unpacking and compiling it:</p>
+<ul>
+<li>An archive with another checksum is not unpacked. The limits are 256 MiB for the download, 1 GiB unpacked, and 100,000 entries. What <code>git</code> loads
+is only measured afterwards.</li>
+<li>A path that leads out of the folder, a device, a control character in a name, or two names that differ only in capital letters refuse the whole archive.</li>
+<li>Links are left out, and no file can be run.</li>
+<li><code>git</code> checks nothing out, so no hooks, filters or submodules run. It does not see your settings, and so no passwords either.</li>
+<li>The operating system holds the program that unpacks, and the C compiler on <code>sources</code>, to the folder of the library and one for the result. They have no
+network. <code>--no-sandbox</code> turns this off, for a system that has no such means.</li>
+<li>Headers are read without the sandbox, by every command that checks a program.</li>
+</ul>
+<p><strong>The finished program runs that C code</strong>, with everything that <a href="c#what-c-code-can-reach">C code can reach</a>.</p>
+<h4 id="only-one-library"><a href="#only-one-library">Only one library</a></h4><p><code>Ffi.Unsafe.limit(lib: &quot;shape&quot;)</code> allows the functions of that entry in <code>c_libs</code>, and no others. It works in <code>caps</code>, in signatures, and as
+<code>ffi.limit(lib: &quot;shape&quot;)</code>:</p>
+<pre><code>libs:
+  drawing:
+    caps: [Ffi.Unsafe.<span class="f">limit</span>(lib: <span class="s">&quot;shape&quot;</span>)]
+</code></pre>
+<pre><code><span class="k">#import</span> <span class="s">&quot;shape.h&quot;</span> <span class="k">as</span> c
+
+<span class="k">fn</span> <span class="f">area</span>(w: Int, h: Int, ffi: <span class="k">cap</span> Ffi.Unsafe.<span class="f">limit</span>(lib: <span class="s">&quot;shape&quot;</span>)) -&gt; Int:
+  c.<span class="f">area</span>(w, h)
+</code></pre>
+<ul>
+<li><strong>It only binds Water code.</strong> The C code of the library can still do everything that <a href="c#what-c-code-can-reach">C code can do</a>, and <code>ffi.store</code> writes to any
+address.</li>
+<li>The compiler checks each call, so nothing is left to do when the program runs. Such a capability cannot be passed on as a whole <code>Ffi.Unsafe</code>.</li>
+<li><strong>Which functions a library has:</strong> those that its own headers declare. For an installed library these are the files that <code>headers</code> names, such as
+<code>headers: [&quot;curl/*&quot;]</code>. Without <code>headers</code>, it is one file with the name of the library, such as <code>sqlite3.h</code> for <code>system: &quot;sqlite3&quot;</code>.</li>
+<li>A header of your own next to the Water file does not count, even if it includes that of the library. What it declares needs all of <code>Ffi.Unsafe</code>.</li>
+</ul>
+<h3 id="your-own-c-code"><a href="#your-own-c-code">Your own C code</a></h3><p>In a project, <code>path:</code> compiles it:</p>
+<pre><code>c_libs:
+  shape:
+    path: <span class="s">&quot;shape&quot;</span>
+    sources: [<span class="s">&quot;*.c&quot;</span>]
+</code></pre>
+<p>Without a project, make a library of it first. With this <code>shape.h</code>:</p>
 <pre><code>typedef struct { int width, height; } box;
 long area(box b);
 void grow(box *b, int by);
@@ -105,7 +216,7 @@ water run -L. -lshape main.water
 </tr>
 <tr>
 <td><code>const char *</code> as a parameter</td>
-<td>a <code>Str</code></td>
+<td>a <code>Str</code>, or <code>ffi.view(text)</code>, see <a href="c#text">below</a></td>
 </tr>
 <tr>
 <td>any pointer as a result</td>
@@ -127,6 +238,22 @@ water run -L. -lshape main.water
 <p>The fields of a struct are not converted. If they come from an <code>Int</code>, write <code>c.box(width: I32(w), height: I32(h))</code>. That stops the program if the number does not fit.</p>
 <h3 id="text"><a href="#text">Text</a></h3><p>A <code>Str</code> can be passed as it is. C gets a copy with a zero at the end, which is freed at the end of the block with the call. If C keeps the pointer for
 longer, it needs a copy of its own.</p>
+<p>For a long text, <code>ffi.view(text)</code> in the call gives C the text itself, without a copy:</p>
+<pre><code><span class="k">#import</span> <span class="s">&quot;string.h&quot;</span> <span class="k">as</span> c
+
+<span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio, ffi: <span class="k">cap</span> Ffi.Unsafe):
+  <span class="k">let</span> text = <span class="s">&quot;one\0two\n&quot;</span>
+  <span class="k">let</span> end = c.<span class="f">memchr</span>(ffi.<span class="f">view</span>(text), <span class="s">10</span>, text.<span class="f">len</span>())
+  io.<span class="f">print</span>(<span class="f">str</span>(end.<span class="f">is_null</span>()))
+</code></pre>
+<pre><code>false
+</code></pre>
+<ul>
+<li><strong>There is no zero at the end</strong>, so C has to get the length too. A function such as <code>strlen</code> would read on behind the text.</li>
+<li>The text can have zero bytes in it. With a copy, they stop the program.</li>
+<li>C must not keep the pointer. It is good only during the call.</li>
+<li>The parameter has to be <code>const</code>, and <code>void *</code> or a pointer to bytes. <code>ffi.view(text)</code> can only stand directly in the call.</li>
+</ul>
 <p>Text from C is a <code>CPtr</code>. <code>ffi.text(p)</code> copies it, and is <code>None</code> for null:</p>
 <pre><code><span class="k">#import</span> <span class="s">&quot;stdlib.h&quot;</span> <span class="k">as</span> c
 
@@ -187,9 +314,37 @@ longer, it needs a copy of its own.</p>
 <li>A function that uses variables from outside works only until the C function that got it returns, and only on the same thread. A later call stops the
 program. C can keep a function without such variables.</li>
 <li>A literal that stands directly in the call may use capabilities from outside, such as <code>io</code>.</li>
-<li>A panic in a callback ends the program.</li>
+<li>A panic in a callback ends the program, also inside a <code>catch</code>, because the C code below it cannot be left halfway.</li>
 </ul>
 <p>If C calls from several threads, or several tasks call C, the C code has to be made for that.</p>
+<h2 id="c-functions-that-wait"><a href="#c-functions-that-wait">C functions that wait</a></h2><p>Tasks share a few threads, one for each core. A C function that waits, for a disk, a lock or the network, keeps its thread meanwhile. Name such functions in a
+block below the import, and another thread runs the other tasks for as long as the call takes:</p>
+<pre><code><span class="k">#import</span> <span class="s">&quot;unistd.h&quot;</span> <span class="k">as</span> c:
+  blocking: [usleep]
+
+<span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio, ffi: <span class="k">cap</span> Ffi.Unsafe):
+  <span class="f">wait</span>()
+  io.<span class="f">print</span>(<span class="s">&quot;done&quot;</span>)
+
+<span class="k">fn</span> <span class="f">wait</span>(ffi: <span class="k">cap</span> Ffi.Unsafe):
+  <span class="k">with</span> scope = Scope.<span class="f">default</span>()
+  <span class="k">for</span> _ <span class="k">in</span> <span class="s">0</span>..<span class="s">200</span>:
+    scope.<span class="f">spawn</span>(<span class="k">fn</span>():
+      c.<span class="f">usleep</span>(<span class="s">100_000</span>)
+    )
+</code></pre>
+<pre><code>done
+</code></pre>
+<p>All 200 tasks wait at the same time, so this takes 0.1 seconds.</p>
+<ul>
+<li><strong>What to name:</strong> functions that may wait for a tenth of a millisecond or longer, such as <code>sqlite3_step</code>. A listed call costs a little more than another one, so
+leave out those that only compute for a moment.</li>
+<li><strong>What happens without it:</strong> nothing breaks. The runtime notices after a few milliseconds that a thread is held up, and moves the other tasks then.</li>
+<li>The list holds for the whole program, also for other files that import the same function.</li>
+<li>The function runs in the thread of its task, so it may call back into Water.</li>
+<li>Each call that waits needs a thread of its own. If thousands of tasks may wait in C at once, limit them, for example with a channel.</li>
+<li>It makes no difference in tasks that <code>sched.scope</code> runs.</li>
+</ul>
 <h2 id="what-c-code-can-reach"><a href="#what-c-code-can-reach">What C code can reach</a></h2><p>The operating system holds the whole program to the capabilities of <code>main</code>, C code included. This program does not take <code>Fs</code>, so C cannot open the file either:</p>
 <pre><code><span class="k">#import</span> <span class="s">&quot;stdio.h&quot;</span> <span class="k">as</span> c
 
@@ -208,6 +363,38 @@ program. C can keep a function without such variables.</li>
 <li><code>water build --no-lockdown</code> turns this off.</li>
 </ul>
 <p><a href="permissions#the-lockdown-of-the-finished-program">Limits and permissions</a> has the whole list.</p>
+<h2 id="c-code-in-a-sandbox"><a href="#c-code-in-a-sandbox">C code in a sandbox</a></h2><p><code>Ffi.Sandbox</code> runs C code in a process of its own. A mistake in it cannot touch the memory of the program, and a crash there is only an error here:</p>
+<pre><code><span class="k">#import</span> <span class="s">&quot;stdlib.h&quot;</span> <span class="k">as</span> c
+
+<span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio, ffi: <span class="k">cap</span> Ffi.Sandbox):
+  io.<span class="f">print</span>(<span class="s">&quot;</span>{ffi.<span class="f">run</span>(<span class="s">&quot;42 apples&quot;</span>, number)}<span class="s">&quot;</span>)
+  io.<span class="f">print</span>(<span class="s">&quot;</span>{ffi.<span class="f">run</span>(<span class="s">&quot;42 apples&quot;</span>, broken)}<span class="s">&quot;</span>)
+
+<span class="c"># These two run in the other process, so they have `Ffi.Unsafe`.</span>
+<span class="k">fn</span> <span class="f">number</span>(text: Str, ffi: <span class="k">cap</span> Ffi.Unsafe) -&gt; Int:
+  <span class="f">Int</span>(c.<span class="f">atoi</span>(text))
+<span class="k">fn</span> <span class="f">broken</span>(text: Str, ffi: <span class="k">cap</span> Ffi.Unsafe) -&gt; Int:
+  c.<span class="f">abort</span>()
+  <span class="s">0</span>
+</code></pre>
+<pre><code>42
+SandboxError.Crashed(msg: &quot;stopped by signal 6 (Aborted)&quot;)
+</code></pre>
+<ul>
+<li><strong><code>ffi.run(value, function, memory: 64.mb, time: 1.s)</code></strong> copies the value into the process, calls the function there and copies the result back. Without them, the limits are the ones
+that stand here.</li>
+<li><strong>The function</strong> takes the value and <code>Ffi.Unsafe</code>. It cannot use variables from around it, so all that it knows is in the value. For several values, use a struct.</li>
+<li><strong>What it can reach:</strong> no files, no network, no other processes, and nothing of the program: no values, arguments or environment. What C prints goes nowhere, and it cannot start threads.</li>
+<li><strong>The result</strong> is that of the function, or a <code>SandboxError</code>: <code>OutOfMemory</code>, <code>TimedOut</code>, <code>Crashed</code> with a message, or <code>NoSandbox</code> if the system has none. Then nothing ran.</li>
+<li><strong><code>OutOfMemory</code></strong> comes from Water code. On Linux, C code gets no more memory from <code>malloc</code> and decides itself what to do. On macOS, the process ends when it uses more than
+allowed, which can take a few milliseconds to notice.</li>
+<li><strong>Each run starts fresh,</strong> so C keeps nothing from one call to the next. A run costs about 0.2 ms on Linux and 0.3 ms on macOS, and more for large values. Give it a whole job, such as decoding a picture, and not each call of C.</li>
+<li>As many runs as the computer has cores go at the same time, and the others wait. The other tasks go on meanwhile.</li>
+<li>Pointers, channels, locks, functions and capabilities cannot be copied to another process.</li>
+<li><code>Ffi.Sandbox.limit(lib: &quot;shape&quot;)</code> allows only one library, and then the function takes <code>Ffi.Unsafe.limit(lib: &quot;shape&quot;)</code>.</li>
+<li><code>main</code> needs no <code>Ffi.Unsafe</code> for this, and in <code>project.water</code>, <code>caps</code> has <code>Ffi.Sandbox</code>. <code>--no-lockdown</code> does not turn this sandbox off.</li>
+<li>On macOS, a program that already runs inside of another sandbox gets <code>NoSandbox</code>.</li>
+</ul>
 <h2 id="tests"><a href="#tests">Tests</a></h2><p>No stand-in can take the place of <code>Ffi.Unsafe</code>. So a test that calls C is a <a href="tests#live-tests">live test</a>, and runs with <code>water test --live -L. -lshape main.water</code>:</p>
 <pre><code><span class="k">#import</span> <span class="s">&quot;shape.h&quot;</span> <span class="k">as</span> c
 
@@ -239,7 +426,7 @@ test <a href="tests#your-own">binds another one</a>:</p>
   io.<span class="f">print</span>(<span class="s">&quot;</span>{<span class="f">cost</span>(<span class="s">3</span>, <span class="s">4</span>, shapes)}<span class="s">&quot;</span>)
 
 <span class="k">test</span> <span class="s">&quot;five for each&quot;</span>:
-  <span class="k">with</span> shapes: Shapes:
+  <span class="k">with</span> shapes = Shapes:
     <span class="k">fn</span> <span class="f">area</span>(width: Int, height: Int) -&gt; Int:
       <span class="s">10</span>
   assert <span class="f">cost</span>(<span class="s">1</span>, <span class="s">1</span>) == <span class="s">50</span>
@@ -268,11 +455,15 @@ test <a href="tests#your-own">binds another one</a>:</p>
 <td>the library&#39;s headers are not installed (<code>libsqlite3-dev</code> on Ubuntu), or <code>-I</code> is missing</td>
 </tr>
 <tr>
-<td><code>undefined reference to ...</code></td>
-<td><code>-l</code> is missing. It says &quot;This is a bug in the Water compiler&quot;, which is wrong here</td>
+<td><code>no library has the C function `shape_area`</code></td>
+<td><code>-l</code> is missing, or the library has no such function</td>
 </tr>
 <tr>
-<td><code>cannot find -lsqlite3</code></td>
+<td><code>`zstd` is not downloaded; run `water fetch`</code></td>
+<td>the project is new on this machine, or the cache was deleted</td>
+</tr>
+<tr>
+<td><code>there is no C library `sqlite3` where the linker looks</code></td>
 <td>the library is not installed, or <code>-L</code> is missing</td>
 </tr>
 <tr>
@@ -292,8 +483,8 @@ test <a href="tests#your-own">binds another one</a>:</p>
 <td><code>main</code> does not take <code>Fs</code>, or its limit is too narrow</td>
 </tr>
 </tbody></table>
-<p><a href="https://github.com/gloomweaver/water/blob/v0.4.0/examples/sqlite.water">examples/sqlite.water</a> is a whole program with a C library.</p>
+<p><a href="https://github.com/gloomweaver/water/blob/v0.5.0/examples/sqlite.water">examples/sqlite.water</a> is a whole program with a C library.</p>
 </main>
 <nav><p>before: <a href="tests">Tests</a> · next: <a href="library">The library</a></p></nav>
-<footer><p>Water 0.4.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.4.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

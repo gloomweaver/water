@@ -91,19 +91,17 @@ An unclosed bracket is reported at its opener (<code>R009</code>). A mismatched 
 <pre><code><span class="k">let</span> total = subtotal
     + tax
     - discount
-
 </code></pre>
 <ul>
-<li><strong>Blocks inside brackets:</strong> The same <code>:</code> rule applies inside <code>( )</code>, <code>[ ]</code>, and <code>{ }</code>, allowing function literals as arguments. The <code>Block</code> ends at a line indented less than its column or at the closing bracket, wherever that stands. After the <code>Block</code>, only <code>,</code> or the closing bracket may follow (<code>R013</code>). A <code>Block</code> cannot be empty, so the closing bracket cannot come first (<code>R008</code>):</li>
+<li><strong>Depth:</strong> Code can be nested up to 500 levels (<code>R017</code>), so that no input exhausts the stack. A bracket, or a text with holes, takes 3 levels, and a <code>Block</code> 5. In a <code>Group</code>, each operator atom, <code>if</code> and <code>not</code> takes 1, because <code>a + b + c</code> is <code>(a + b) + c</code>; <code>.</code>, <code>?</code> and brackets only count for the operand that they belong to, and only the deepest operand counts. A <code>Group</code> that starts with <code>else</code> is one level below the one before it, if that starts with <code>else</code> too.</li>
+<li><strong>Blocks inside brackets:</strong> The same <code>:</code> rule applies inside <code>( )</code>, <code>[ ]</code>, and <code>{ }</code>, allowing function literals as arguments. The <code>Block</code> ends at a line indented less than its column or at the closing bracket, wherever that stands. After the <code>Block</code>, only <code>,</code> or the closing bracket may follow (<code>R013</code>), and in a hole also an <code>else</code> (<a href="reader">From text to a tree</a>). A <code>Block</code> cannot be empty, so the closing bracket cannot come first (<code>R008</code>):</li>
 </ul>
 <pre><code>xs.<span class="f">each</span>(<span class="k">fn</span>(x: Int):
   <span class="f">dbg</span>(x)
 )
-
 </code></pre>
 <h2 id="text-with-values-inside"><a href="#text-with-values-inside">Text with Values Inside</a></h2><p><code>{</code> in a string opens a <strong>hole</strong>, which holds one expression and ends at its <code>}</code>:</p>
 <pre><code><span class="s">&quot;  </span>{dst}<span class="s"> = add </span>{left}<span class="s">, </span>{self.<span class="f">name</span>(right)}<span class="s">&quot;</span>
-
 </code></pre>
 <ul>
 <li><strong>Escape:</strong> <code>{{</code> and <code>}}</code> stand for <code>{</code> and <code>}</code>, everywhere text can have holes. A lone <code>}</code>, an empty <code>{}</code> and a hole with a comma are errors (<code>R016</code>), so a forgotten escape never changes a program silently.</li>
@@ -121,12 +119,20 @@ An unclosed bracket is reported at its opener (<code>R009</code>). A mismatched 
   &lt;/ul&gt;
 
 <span class="k">let</span> rows = db.<span class="f">query</span>(sql<span class="s">&quot;select * from users where id = </span>{id}<span class="s">&quot;</span>)
-
 </code></pre>
 <ul>
-<li><strong>Raw means raw:</strong> Backslashes, quotes and <code>#</code> are plain text. Only <code>{</code>, <code>{{</code>, <code>}</code> and <code>}}</code> are special.</li>
+<li><strong>Raw means raw:</strong> Backslashes, quotes and <code>#</code> are plain text. Only <code>{</code>, <code>{{</code>, <code>}</code> and <code>}}</code> are special. <code>{2,3}</code> and <code>{2,}</code>, with nothing but digits and a comma, stand for themselves, so a pattern of <code>std.regex</code> needs no doubled braces for them.</li>
 <li><strong>Indentation:</strong> The smallest indentation of the block&#39;s text lines is removed from each line; lines that begin inside a hole do not count. Blank lines stay as empty lines, except at the end. Every line ends with <code>\n</code>.</li>
-<li><strong>Holes</strong> in a raw block may span lines and hold <code>Block</code>s, so <code>if</code> and <code>for</code> fit, and so does another raw block.</li>
+<li><strong>Holes</strong> in a raw block may span lines and hold <code>Block</code>s, so <code>if</code> and <code>for</code> fit, and so does another raw block. After a <code>Block</code>, a line that starts with <code>else</code> goes on in the same hole, as a <code>Group</code> of its own like in a <code>Block</code>. The word must stand in the hole itself, not in brackets inside it:</li>
+</ul>
+<pre><code><span class="k">let</span> page = <span class="f">html!</span>:
+  {<span class="k">if</span> items.<span class="f">is_empty</span>():
+    html<span class="s">&quot;&lt;p&gt;Nothing here&lt;/p&gt;&quot;</span>
+  <span class="k">else</span>:
+    <span class="f">list</span>(items)
+  }
+</code></pre>
+<ul>
 <li><strong>Tree:</strong> The same <code>text</code> node, after the name: <code>(group let page = html (text ...))</code>. Each line starts a new string, so every string has an exact source position. The short form is always a <code>text</code> node, even without holes, which keeps text and code apart: a <code>sql</code> macro can pass every hole as a parameter.</li>
 </ul>
 <h2 id="round-trip-guarantee"><a href="#round-trip-guarantee">Round-Trip Guarantee</a></h2><p>Printing a reader tree and reading it back produces an identical tree. To preserve this invariant, the printer emits whitespace around operator <code>&lt;</code> and no whitespace between an identifier and <code>(angles ...)</code>, separates <code>#</code> comments from directives, writes <code>! :</code> when a <code>Block</code> follows the operator <code>!</code>, and puts the closing bracket on a line of its own after a raw block. The test runner verifies round-tripping on every passing reader test.</p>
@@ -201,6 +207,10 @@ An unclosed bracket is reported at its opener (<code>R009</code>). A mismatched 
 <td><code>R016</code></td>
 <td>A hole in a text is empty, holds more than one expression, or is not open</td>
 </tr>
+<tr>
+<td><code>R017</code></td>
+<td>Nested too deeply, or too many operators in one expression</td>
+</tr>
 </tbody></table>
 <p>The reader stops at the first error. Positions are 1-based <code>line:column</code>, with columns counted in Unicode scalar values.</p>
 <h2 id="grammar-errors"><a href="#grammar-errors">Grammar Errors</a></h2><table>
@@ -270,9 +280,13 @@ An unclosed bracket is reported at its opener (<code>R009</code>). A mismatched 
 <td><code>G015</code></td>
 <td>A limit that is not <code>name: &quot;rule&quot;</code>, a list of rules, or <code>name: true</code></td>
 </tr>
+<tr>
+<td><code>G016</code></td>
+<td><code>comptime</code>, which older versions had</td>
+</tr>
 </tbody></table>
 <p>Errors point at the first offending node. If a <code>Group</code> ends prematurely, the error points at the last node of the <code>Group</code>. A missing body (<code>G006</code>) or invalid arm (<code>G004</code>) points at the start of the <code>Group</code>.</p>
 </main>
 <nav><p>before: <a href="status">What works, and what does not</a></p></nav>
-<footer><p>Water 0.4.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.4.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

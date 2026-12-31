@@ -14,9 +14,9 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </style></head><body>
 <nav><a href="/">Water</a> / <a href="./">docs</a></nav>
 <h1>Macros</h1>
-<nav aria-label="On this page"><ul><li><a href="#macro-invocation-forms">Macro Invocation Forms</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#quasiquoting--splicing">Quasiquoting &amp; Splicing</a></li><li><a href="#hygiene--controlled-capture">Hygiene &amp; Controlled Capture</a></li><li><a href="#inspecting--transforming-reader-trees">Inspecting &amp; Transforming Reader Trees</a></li><li><a href="#expansion-order--error-reporting">Expansion Order &amp; Error Reporting</a></li><li><a href="#comptime-evaluation"><code>comptime</code> Evaluation</a></li></ul></nav>
+<nav aria-label="On this page"><ul><li><a href="#macro-invocation-forms">Macro Invocation Forms</a></li><li><a href="#attributes">Attributes</a></li><li><a href="#quasiquoting--splicing">Quasiquoting &amp; Splicing</a></li><li><a href="#hygiene--controlled-capture">Hygiene &amp; Controlled Capture</a></li><li><a href="#inspecting--transforming-reader-trees">Inspecting &amp; Transforming Reader Trees</a></li><li><a href="#macros-that-know-types">Macros That Know Types</a></li><li><a href="#expansion-order--error-reporting">Expansion Order &amp; Error Reporting</a></li><li><a href="#constants">Constants</a></li></ul></nav>
 <main>
-<p>Water&#39;s metaprogramming has two complementary layers: <strong>hygienic reader-tree macros</strong> (operating on syntax before typechecking) and <strong><code>comptime</code> evaluation</strong> (operating on typed values and types during compilation).</p>
+<p>Water&#39;s metaprogramming has two complementary layers: <strong>hygienic reader-tree macros</strong> (operating on syntax before typechecking) and <strong>constants</strong> (values that ordinary functions compute during compilation).</p>
 <h2 id="macro-invocation-forms"><a href="#macro-invocation-forms">Macro Invocation Forms</a></h2><pre><code>macrocall  = NAME {any} BLOCK(any) | NAME [&#x27;(&#x27; {any} &#x27;)&#x27;] text
 macrovalue = NAME BLOCK(any) | NAME &#x27;(&#x27; {any} &#x27;)&#x27; BLOCK(any) | NAME [&#x27;(&#x27; {any} &#x27;)&#x27;] text
 
@@ -32,7 +32,7 @@ macrovalue = NAME BLOCK(any) | NAME &#x27;(&#x27; {any} &#x27;)&#x27; BLOCK(any)
 <li><strong>2+ other parameters:</strong> The line must hold a single <code>( )</code> containing one <code>Group</code> per parameter.</li>
 </ul>
 <p><code>macro list_of(first, ..rest):</code> takes any number of arguments. <code>rest</code> can only come last and holds the remaining arguments as <code>[Ast]</code>, possibly none. A <code>Block</code> is the last argument, so it ends up in <code>rest</code>.</p>
-<h2 id="attributes"><a href="#attributes">Attributes</a></h2><p><code>@name</code> or <code>@name(args)</code> on a line before an item hands that item to a macro, which returns what takes its place:</p>
+<h2 id="attributes"><a href="#attributes">Attributes</a></h2><p><code>@name</code>, <code>@name(args)</code> or <code>@name&quot;raw text&quot;</code> on a line before an item hands that item to a macro, which returns what takes its place:</p>
 <pre><code><span class="f">@json</span>(rename: <span class="s">&quot;camel&quot;</span>)
 <span class="k">struct</span> User:
   <span class="f">@skip</span>
@@ -41,15 +41,30 @@ macrovalue = NAME BLOCK(any) | NAME &#x27;(&#x27; {any} &#x27;)&#x27; BLOCK(any)
 
 <span class="k">macro</span> <span class="f">json</span>(options, item):
   ...
-
 </code></pre>
 <ul>
-<li><strong>Arguments:</strong> The attribute&#39;s arguments, then the item&#39;s <code>Group</code>. The macro returns one item or several.</li>
+<li><strong>Arguments:</strong> The attribute&#39;s arguments, or its raw text as one, then the item&#39;s <code>Group</code>. The macro returns one item or several.</li>
 <li><strong>Order:</strong> From top to bottom, as outer macros run before inner ones. The next attribute gets the first item that the one above returned.</li>
 <li><strong>Members:</strong> Attributes also stand before fields and functions in a struct. The struct&#39;s own attributes run first and see them in the tree, so <code>json</code> can read <code>@skip</code> and take it out. Those that remain are then macro calls that get the member and return members.</li>
 <li><strong>Generated methods</strong> go into the struct: the macro returns the struct with one more <code>fn</code> in its <code>Block</code>. A method that a quote adds belongs to the struct under its plain name, because member names have no scope.</li>
 </ul>
 <p>One attribute is built in. Before a <code>macro</code>, <code>@fmt</code> tells <code>water fmt</code> how to treat the blocks of its calls: <code>@fmt(raw)</code> moves a block as a whole and changes nothing inside, and <code>@fmt(align: &quot;-&gt;&quot;)</code> puts the first <code>-&gt;</code> of neighbouring lines below each other. Raw text is always <code>raw</code>. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.</p>
+<p><code>@fmt(with: tidy)</code> leaves the blocks to <code>tidy</code>, a function in the module of the macro:</p>
+<pre><code><span class="f">@fmt</span>(with: clauses)
+<span class="k">macro</span> <span class="f">sql</span>(query):
+  <span class="k">quote</span>:
+    <span class="f">run</span>($query)
+
+<span class="c"># Each clause on a line of its own</span>
+<span class="k">fn</span> <span class="f">clauses</span>(block: Str) -&gt; Str:
+  block.<span class="f">replace</span>(<span class="s">&quot; from &quot;</span>, <span class="s">&quot;\n  from &quot;</span>).<span class="f">replace</span>(<span class="s">&quot; where &quot;</span>, <span class="s">&quot;\n  where &quot;</span>)
+</code></pre>
+<ul>
+<li>It gets the block as text, without the indentation of the block and with its comments. <code>water fmt</code> formats the holes of raw text first, and indents the result.</li>
+<li>It may only move things. Code has to keep its tokens and comments. In raw text, only line breaks and the spaces at the start and end of lines may change. When it gets its own result, it has to give the same text again.</li>
+<li>It runs like a macro, but without any capabilities: no files, no network, and at most 10 seconds for a block, or 3 in an editor. An editor that may not run macros leaves such blocks alone.</li>
+<li>If it breaks a rule, crashes or takes too long, the block stays as it is, and <code>water fmt</code> prints a warning.</li>
+</ul>
 <h2 id="quasiquoting--splicing"><a href="#quasiquoting--splicing">Quasiquoting &amp; Splicing</a></h2><p>Inside <code>quote:</code>, code is written in normal Water surface syntax and evaluates to a reader tree (<code>Ast</code>):</p>
 <ul>
 <li><code>$name</code> splices a single <code>Ast</code> node (<code>Atom</code>, <code>Group</code>, <code>Brackets</code>, or <code>Block</code>).</li>
@@ -63,7 +78,6 @@ macrovalue = NAME BLOCK(any) | NAME &#x27;(&#x27; {any} &#x27;)&#x27; BLOCK(any)
   <span class="k">quote</span>:
     <span class="k">if</span> <span class="k">not</span> $cond:
       $body
-
 </code></pre>
 <h2 id="hygiene--controlled-capture"><a href="#hygiene--controlled-capture">Hygiene &amp; Controlled Capture</a></h2><p>Macros are <strong>hygienic by default</strong> using lexical scope sets (Racket-style):</p>
 <ul>
@@ -76,6 +90,35 @@ macrovalue = NAME BLOCK(any) | NAME &#x27;(&#x27; {any} &#x27;)&#x27; BLOCK(any)
 <li><strong>Capabilities:</strong> A macro can ask for some after its other parameters, <code>macro embed(path, fs: cap Fs):</code>. Calls do not mention them. The project has to allow them under <code>macros:</code> in <code>project.water</code>, and the limits there apply. Only <code>Fs</code> with <code>read</code>, and <code>Proc</code> with <code>exec</code>, are possible. Paths start at the folder of <code>project.water</code>.</li>
 <li><strong>Resource limit:</strong> Macro processes are terminated if execution exceeds a timeout, 10 seconds by default. The build option <code>--macro-timeout=SECONDS</code> changes it, and <code>run</code>, <code>check</code> and <code>test</code> accept it too. The timeout is wall-clock time, so a heavy macro can fail on a slower machine.</li>
 <li><strong>Sandbox:</strong> The operating system holds these processes to the same capabilities, so they have no network and see no files but what <code>project.water</code> allows. <a href="permissions">Limits and permissions</a> has the details.</li>
+</ul>
+<h2 id="macros-that-know-types"><a href="#macros-that-know-types">Macros That Know Types</a></h2><p>If the last parameter is <code>f: Typed</code>, the macro is an attribute that runs after the item below it has been checked. Each part of the item that is a value then knows its type:</p>
+<pre><code><span class="k">macro</span> <span class="f">checked</span>(f: Typed):
+  <span class="k">let</span> last = f.<span class="f">block</span>().<span class="f">at</span>(f.<span class="f">block</span>().<span class="f">len</span>() - <span class="s">1</span>)
+  <span class="k">let</span> t = last.<span class="f">type</span>() <span class="k">else</span>:
+    Ast.<span class="f">error</span>(last, <span class="s">&quot;this line has no value&quot;</span>)
+  <span class="k">let</span> name = Ast.<span class="f">ident</span>(<span class="s">&quot;many_&quot;</span> + f.<span class="f">at</span>(<span class="s">1</span>).<span class="f">text</span>(), ctx: call_site)
+  <span class="k">let</span> one = f.<span class="f">at</span>(<span class="s">1</span>)
+  <span class="k">quote</span>:
+    <span class="k">fn</span> $<span class="f">name</span>(n: Int) -&gt; [$t]:
+      <span class="k">var</span> out = []
+      <span class="k">for</span> _ <span class="k">in</span> <span class="s">0</span>..n:
+        out.<span class="f">push!</span>($<span class="f">one</span>())
+      out
+
+<span class="f">@checked</span>
+<span class="k">fn</span> <span class="f">half</span>() -&gt; F64:
+  <span class="s">1.0</span> / <span class="s">2.0</span>
+</code></pre>
+<ul>
+<li><code>node.type()</code> is an <code>Ast?</code>: the type as code, which can go into a quote. It means the same type there, also if the module has no name for it.</li>
+<li>A name, a literal, a member and an operator have the type of the value that ends there. In <code>a.b(c) * d</code>, that is <code>a</code> at <code>a</code>, the result of the call at <code>(c)</code>, and the product at <code>*</code>. A line and an argument have the type of their whole value.</li>
+<li>There is no type (<code>None</code>) for everything else, such as a keyword or the name of a function, and for code that another macro has put there.</li>
+<li>The item stays as it is. What the macro gives is added to the module, so it can declare functions, structs, constants and tests. Everything else can use them, but not the item itself: that would need the type of something that needs the type.</li>
+<li>Attributes that change the item come before this one.</li>
+<li>In a generic function, the type of <code>x: T</code> is <code>T</code>.</li>
+<li><code>Ast.resolve(name)</code> is an <code>Ast?</code>: the function, struct, error, <code>enum</code>, constant or type alias that a name in the item stands for, as it is written, also in another module. <code>When.Auto</code> gives all of <code>When</code>.
+Its values know their types too, so a macro can go on from there. <code>name</code> can be <code>other.thing</code> or a type from <code>node.type()</code>. There is nothing (<code>None</code>) for a
+variable, for something that is built in, and for an item that another macro makes or changes.</li>
 </ul>
 <p><code>Ast.expand(node)</code> gives the tree after all macro calls in it are expanded, from the outside in, with the scopes and source positions they would get anyway. <code>node</code> can be an expression, statements or items.</p>
 <ul>
@@ -99,19 +142,29 @@ macrovalue = NAME BLOCK(any) | NAME &#x27;(&#x27; {any} &#x27;)&#x27; BLOCK(any)
     <span class="k">for</span> tr <span class="k">in</span> transitions.<span class="f">groups</span>():
       out.<span class="f">push!</span>(<span class="f">build_transition</span>(state_name, tr))
   Ast.<span class="f">block</span>(out)
-
 </code></pre>
 <h2 id="expansion-order--error-reporting"><a href="#expansion-order--error-reporting">Expansion Order &amp; Error Reporting</a></h2><ul>
 <li><strong>Outside-in expansion:</strong> Outer macros expand before inner macros, allowing an outer DSL macro (like <code>router</code> or <code>packet</code>) to inspect or rewrite its entire body before inner macros run.</li>
 <li><strong>Source span preservation:</strong> Every <code>Ast</code> node spliced from a caller retains its original <code>file:line:col</code> span. Type errors inside macro-generated code point back to the caller&#39;s offending expression, with a secondary note showing the macro definition.</li>
 <li><strong>Macro-defined diagnostics:</strong> Macros can emit custom compile errors anchored to any input node via <code>Ast.error(node, &quot;duplicate route&quot;)</code>. With <code>at: n</code>, the error points at byte <code>n</code> of <code>node.text()</code>, such as a place inside a row of raw text.</li>
 </ul>
-<h2 id="comptime-evaluation"><a href="#comptime-evaluation"><code>comptime</code> Evaluation</a></h2><p>For type-aware metaprogramming (serialization, reflection, lookup tables, static assertions), <code>comptime</code> runs pure Water code after typechecking:</p>
+<h2 id="constants"><a href="#constants">Constants</a></h2><p>A <code>const</code> can have any value that code without capabilities can compute. If functions compute it, they run once, while the program is compiled, and the result is a part of the program:</p>
+<pre><code><span class="k">const</span> SQUARES = <span class="f">squares</span>(<span class="s">1000</span>)
+
+<span class="k">fn</span> <span class="f">squares</span>(n: Int) -&gt; [Int]:
+  <span class="k">var</span> out = []
+  <span class="k">for</span> i <span class="k">in</span> <span class="s">0</span>..n:
+    out.<span class="f">push!</span>(i * i)
+  out
+</code></pre>
 <ul>
-<li><code>comptime:</code> blocks and <code>comptime(expr)</code> expressions evaluate at compile time and fold to constants.</li>
-<li><code>comptime</code> functions can inspect struct fields via <code>TypeInfo</code> (<code>fields_of&lt;T&gt;()</code>) to generate zero-overhead serializers, hashers, or <code>SoA&lt;T&gt;</code> layouts without writing string-based code generators.</li>
+<li>The value may use other constants, in any order. One that needs itself, also through a function, is an error (<code>E116</code>).</li>
+<li>A crash or an endless loop in such a function is a compile error at the constant (<code>E130</code>), also if nothing uses the constant.</li>
+<li>A value that a function computed cannot hold functions, capabilities, <code>SoA</code>, channels or addresses (<code>E131</code>).</li>
+<li>A constant of literals, constructors and operators starts no other program.</li>
+<li><code>fields_of&lt;T&gt;()</code> lists the fields of a struct as <code>TypeInfo</code>, in any function, so one function can write, hash or compare structs of all types. It costs no time when the program runs.</li>
 </ul>
 </main>
 <nav><p>before: <a href="permissions">Limits and permissions</a> · next: <a href="concurrency">Concurrency</a></p></nav>
-<footer><p>Water 0.4.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.4.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

@@ -18,22 +18,21 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <main>
 <ul>
 <li><strong>Tested:</strong> Linux on arm64 and x86-64, and macOS on arm64. Every change builds the compiler and runs all tests on the three.</li>
-<li><strong>Works:</strong> the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1
-and command lines.</li>
-<li><strong>Limits:</strong> There is no TLS, no HTTP/2 and no package manager, and the syntax can change. Every task is a whole thread.</li>
-<li><strong>Be careful:</strong> building a program runs its macros. They run in a sandbox, but that is new. Do not build code you do not trust. See <a href="https://github.com/gloomweaver/water/blob/v0.4.0/SECURITY.md">SECURITY.md</a>.</li>
+<li><strong>Works:</strong> the language features above, a formatter, property tests, and a library with lists, maps, files, JSON, TCP, UDP, HTTP/1.1,
+HTTPS for clients, and command lines.</li>
+<li><strong>Limits:</strong> There is no TLS for servers, no HTTP/2 and no package manager, and the syntax can change.</li>
+<li><strong>Be careful:</strong> building a program runs its macros. They run in a sandbox, but that is new. Do not build code you do not trust. See <a href="https://github.com/gloomweaver/water/blob/v0.5.0/SECURITY.md">SECURITY.md</a>.</li>
 </ul>
-<h2 id="numbers"><a href="#numbers">Numbers</a></h2><p>Best of several runs, in a Linux arm64 virtual machine. <code>python3 bench/run.py</code> repeats them.</p>
-<p>Compiling is quick: hello world takes 13 ms and makes a program of 157 KiB, and the compiler, about 18,000 lines of Water, compiles itself in 0.3 s
-without <code>--release</code>. How fast programs are is on the <a href="https://water-lang.org/#numbers">first page</a>, and the benchmarks will be published soon.</p>
+<h2 id="numbers"><a href="#numbers">Numbers</a></h2><p>Best of several runs, in a Linux arm64 virtual machine. <code>water run bench/run.water</code> repeats them.</p>
+<p>Compiling is quick: hello world takes 16 ms, and the compiler, about 27,000 lines of Water, compiles itself in 0.4 s without <code>--release</code>. With it, hello
+world is a program of 73 KiB. How fast programs are is on the <a href="https://water-lang.org/#numbers">first page</a>, and the benchmarks will be published soon.</p>
 <h2 id="in-detail"><a href="#in-detail">In detail</a></h2><p><strong>Works:</strong> functions, structs with methods, generics, unions with <code>match</code> and <code>?</code>, value semantics with <code>let</code> / <code>inout</code> /
-<code>sink</code>, lists, strings, <code>SoA&lt;T&gt;</code>, <code>Array&lt;T, N&gt;</code>, function values, <code>arena</code> with escape checks, capabilities with <code>with</code> handlers,
+<code>sink</code>, lists, strings, <code>SoA&lt;T&gt;</code>, <code>Array&lt;T, N&gt;</code>, function values, arenas with escape checks, capabilities with <code>with</code> handlers,
 bundles and auto-threading, tasks with
-<code>cap Scope</code> and <code>Chan&lt;T&gt;</code>, modules, tests with generated inputs, hygienic macros, <code>comptime</code> with <code>fields_of&lt;T&gt;()</code>, and <code>#import</code> of C headers.</p>
+<code>cap Scope</code> and <code>Chan&lt;T&gt;</code>, modules, tests with generated inputs, hygienic macros, constants that functions compute, <code>fields_of&lt;T&gt;()</code>, and <code>#import</code> of C headers.</p>
 <p><strong>Partial</strong></p>
 <ul>
-<li>Tasks: every <code>scope.spawn</code> starts a thread, and the scope joins them all. A panic in a task stops the program. Nothing
-cancels a task, so a scope that is left while a task waits on an open channel never ends.
+<li>Tasks: only waits are places where a task can be ended from outside, by <code>scope.cancel()</code>, a crash in the same <code>catch</code> or a signal. Files, other programs and C code are not such waits.
 C code reached through <code>cap Ffi.Unsafe</code> must be safe to call from several threads.</li>
 <li>Macros that compute run as separate native processes with a time limit, in a sandbox of the operating system, and with only
 the capabilities that <code>project.water</code> gives them. Such a macro cannot use code that itself needs a macro
@@ -50,20 +49,20 @@ else stops the program, or is a compile error for a constant. To clear the lowes
 <li>The library is small. <a href="library">The library</a> lists what there is.</li>
 <li>The functions of <code>Fs</code>, <code>Net</code>, <code>Proc</code> and <code>Env</code> fail with <code>FsError</code>, <code>NetError</code>, <code>ProcError</code> and <code>EnvError</code>. Each is a group:
 <code>FsError.NotFound</code>, <code>FsError.Denied</code> and so on, all with <code>msg</code> and what it was about. <code>Stdio</code>, <code>io.Source</code> and <code>io.Sink</code> have <code>IoError</code>.</li>
-<li>A handler for a capability of the system can leave functions out: <code>with fs: Fs:</code> with only <code>fn read</code>. Calling one that is
+<li>A handler for a capability of the system can leave functions out: <code>with fs = Fs:</code> with only <code>fn read</code>. Calling one that is
 missing stops the program. A handler for any other capability needs all of its functions.</li>
 <li><code>std.io</code>: <code>Reader</code> and <code>Writer</code> read lines and collect small writes, over anything with a handler for <code>io.Source</code> or
 <code>io.Sink</code>. A <code>Writer</code> loses what was not flushed. There are functions for paths, too.</li>
-<li><code>std.mem</code>: <code>Pool&lt;T&gt;</code> keeps values and gives out keys, for data that refers to each other. There is no <code>Scratch</code> type: <code>arena</code>
+<li><code>std.mem</code>: <code>Pool&lt;T&gt;</code> keeps values and gives out keys, for data that refers to each other. There is no <code>Scratch</code> type: <code>Arena.new()</code>
 does its job, and a thread keeps one block of the last arena for the next one.</li>
-<li><code>AtomicInt</code> is a number that tasks share. There are no other atomic types.</li>
+<li><code>AtomicInt</code> is a number that tasks share. There are no other atomic types. For all other values there are <code>Mutex</code> and <code>RwLock</code>.</li>
 <li><code>water fmt</code> also rewrites <code>&amp;x.f()</code>, the old form of <code>x.f!()</code>. It rewrites files in place, and <code>water fmt --check</code> only names those that need it. It sets indentation, spaces and
 blank lines. It keeps your line breaks, so it neither splits long lines nor joins short ones.</li>
 <li><code>std.json</code>: <code>json.parse(text)</code> gives a tree, and <code>write()</code> and <code>pretty()</code> turn it back into text. <code>json.Reader</code> walks through
 a text without building or copying anything, but the text must be in memory as a whole. <code>json.Stream</code> reads from a file or connection
 and holds only the current token.</li>
-<li><code>cap Net</code>: TCP connections and listeners, and UDP sockets without broadcast and multicast. <code>std.http</code> is an HTTP/1.1 client and server on top of it, without TLS, redirects
-or connections that are used again. Bodies are held in memory. See the start of <code>std/http.water</code> and <code>examples/server.water</code>.</li>
+<li><code>cap Net</code>: TCP connections and listeners, and UDP sockets without broadcast and multicast. <code>std.http</code> is an HTTP/1.1 client and server on top of it, without TLS in the server, and without redirects.
+The server keeps connections open, and the client uses a new one for each request. Bodies are held in memory. <code>std.web</code> has routes and more for a backend, see <a href="library#web-backends-stdweb">The library</a>.</li>
 <li><code>eval(code, env: {name: value}, caps: [])</code> runs code from outside. <a href="permissions">Limits and permissions</a> has its limits. Files that it needs, <code>libwater_jit.a</code> and <code>libwater_eval.a</code>,
 stand next to <code>water-cranelift</code>.</li>
 <li><code>std.cli</code>: a <code>command</code> block makes a struct and its <code>parse</code> function, with <code>--help</code>. There are no subcommands. See the
@@ -71,5 +70,5 @@ start of <code>std/cli.water</code>.</li>
 </ul>
 </main>
 <nav><p>before: <a href="tools">Tools and debugging</a> · next: <a href="reader">From text to a tree</a></p></nav>
-<footer><p>Water 0.4.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.4.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.5.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.5.0/docs">docs in the repository</a>.</p></footer>
 </body></html>
