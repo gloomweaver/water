@@ -214,6 +214,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "lint" -> lint(j, set, w)
     "init" -> init(set)
     "usage" -> usage(set)
+    "missing" -> missing(j, set)
     "size" -> size(set, w)
     "small" -> small(j, set)
     "same" -> same(j, set, w)
@@ -409,10 +410,22 @@ fn options(jobs: inout [Job], set: Setup):
   for b in set.backends:
     jobs.push!(Job(kind: "small", name: "hello world is small", src: b))
   jobs.push!(Job(kind: "usage", name: "water without a command"))
+  for b in set.backends:
+    jobs.push!(Job(kind: "missing", name: "a C library that is missing", src: b))
 # The extension for VS Code looks for `lsp` in this text. It has to come without a project too.
 fn usage(set: Setup, sys: cap System) -> Str | Fail:
   let o = water(set, [], [], "")?
   if (o.out + o.err).contains("\n  lsp ") then "" else "  {o.out}{o.err}"
+# The linker's own words say little to somebody who forgot `-l`.
+fn missing(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/missing-" + j.src
+  path.make_dirs(dir)?
+  sys.fs.write(dir + "/far.h", "int far_away(int);\n")?
+  sys.fs.write(dir + "/a.water", "#import \"far.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.far_away(1)))\n")?
+  for c in [["", "no library has the C function `far_away`. "], ["-lfar-away", "there is no C library `far-away` where the linker looks. "]]:
+    let o = water(set, [], ["build", "--backend=" + j.src, c[0], dir + "/a.water", "-o", dir + "/a"].filter(w => w != ""), "")?
+    return "  want: {c[1]}\n  got {o.code}: {o.err}" if o.code != 1 or not o.err.starts_with(c[1]) or o.err.contains("bug")
+  ""
 # A program carries the compiler and the JIT only if `main` takes `cap Eval`. A function that nothing calls adds no byte.
 fn size(set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let file = "{set.dir}/s{w}"

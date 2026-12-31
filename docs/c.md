@@ -381,9 +381,9 @@ The rest of the header can still be used. A function that needs one of these typ
 | --- | --- |
 | `` `sqrt` needs `cap Ffi.Unsafe`, and nothing here gives it `` | add `ffi: cap Ffi.Unsafe` to the function, and to those that call it |
 | `cannot read C header: ... No such file or directory` | the library's headers are not installed (`libsqlite3-dev` on Ubuntu), or `-I` is missing |
-| `undefined reference to ...` | `-l` is missing. It says "This is a bug in the Water compiler", which is wrong here |
+| `` no library has the C function `shape_area` `` | `-l` is missing, or the library has no such function |
 | `` `zstd` is not downloaded; run `water fetch` `` | the project is new on this machine, or the cache was deleted |
-| `cannot find -lsqlite3` | the library is not installed, or `-L` is missing |
+| `` there is no C library `sqlite3` where the linker looks `` | the library is not installed, or `-L` is missing |
 | `this C function may change the list; pass a variable with &` | the parameter is not `const` in C |
 | `expected Int, found U64` | a `size_t`: write `Int(c.strlen(s))` |
 | `... does not fit in this C parameter` | a number that is too large for a C `int`, while the program runs |

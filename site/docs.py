@@ -145,6 +145,8 @@ true     type     var      while    with
     (C, r"For a long text, `ffi\.view\(text\)` in the call.*?(?=Text from C is a `CPtr`)", ""),
     (C, r"In a project, `path:` compiles it:\n.*?Without a project, make a library of it first\.", "Water does not compile C files. Make a library of them first."),
     (C, r"\| `` `zstd` is not downloaded; .*?\n", ""),
+    (C, r"\| `` no library has the C function .*?\n", '| `undefined reference to ...` | `-l` is missing. It says "This is a bug in the Water compiler", which is wrong here |\n'),
+    (C, r"\| `` there is no C library `sqlite3` where the linker looks `` \|", "| `cannot find -lsqlite3` |"),
     (README, r"\| `water fetch` .*?\n", ""),
     (DETAILS, r"\| `water fetch` .*?\n", ""),
     (RULES, r"\* \*\*`c_libs`:\*\* .*?\n(?=\* |\n)", ""),

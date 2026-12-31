@@ -1523,11 +1523,44 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     command.push!("-ldl")
   command.push!("-lpthread")
   command.push!("-lm")
-  tool(command)?
+  let linked = sys.proc.capture(command, "") else(e):
+    return IoError(msg: "cannot run " + e.msg)
+  if linked.code != 0:
+    let missing = not_linked(linked.err)
+    return IoError(msg: missing.join("\n")) if not missing.is_empty()
+    return bug(cc, linked.err)
   if info != NO_INFO and sys.env.platform().starts_with("mac"):
     # There the program only says in which object files its debug info is, and those are gone soon.
     tool(["dsymutil", "-o", exe + ".dSYM", exe])?
   ()
+# What a linker says is missing, for a program that does not name all C libraries it needs. Each linker has words of its own.
+fn not_linked(err: Str) -> [Str]:
+  var out: [Str] = []
+  for line in err.lines():
+    var said = ""
+    for before in ["cannot find -l", "library not found for -l", "unable to find library -l", "library '"]:
+      let name = word_after(line, before)
+      if name != "" and (before != "library '" or line.contains("' not found")):
+        said = "there is no C library `{name}` where the linker looks. Is it installed? `-L` adds a folder"
+    for before in ["undefined reference to `", "undefined reference to '", "undefined symbol: ", "  \"_"]:
+      let name = word_after(line, before)
+      # The runtime's own names begin like this. If one is missing, the compiler is wrong.
+      if name != "" and not name.starts_with("rt_") and (before != "  \"_" or line.contains("\", referenced from:")):
+        said = "no library has the C function `{name}`. Name the one with it: `-lNAME`, or `c_libs:` in project.water"
+    if said != "" and not out.contains(said):
+      out.push!(said)
+  out
+# The name that follows `before` in a line, or nothing
+fn word_after(line: Str, before: Str) -> Str:
+  let i = line.find(before) else:
+    return ""
+  let from = i + before.len()
+  var to = from
+  while to < line.len() and (cimport.is_word(line[to]) or line[to] == U8('-') or line[to] == U8('.') or line[to] == U8('+')):
+    to += 1
+  let name = line[from..to]
+  if name.ends_with(":") then name[0..name.len() - 1] else name
+
 # Compiles C, or finds the result in the cache.
 fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System) -> Str | IoError:
   let out = path.join(cache()?, name + "-" + fnv(APART.join(" ") + " " + options.join(" ")) + ".o")
