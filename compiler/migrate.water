@@ -13,6 +13,7 @@ import notes
 import from_0_4
 import from_0_5
 import from_0_6
+import to_scope
 
 # From the oldest one on
 const VERSIONS = ["0.4", "0.5", "0.6"]
@@ -23,7 +24,7 @@ fn find(version: Str, all: [change.File], limit: Duration, sys: cap driver.Syste
     "0.6" -> from_0_6.find(all, facts(all, limit))
     _ -> all.map(f => change.Found())
 
-const USAGE = "usage: water migrate VERSION [--write] [file.water...]\n\n  Shows what this version of Water changes in code of an older one, such as 0.4, and lists what it cannot change by itself.\n  --write makes the changes. Without files, it takes all of the project around this folder, with its `libs`."
+const USAGE = "usage: water migrate VERSION [--write] [file.water...]\n\n  Shows what this version of Water changes in code of an older one, such as 0.4, and lists what it cannot change by itself.\n  With `scope` in place of the version, functions no longer take the capabilities that they only pass on.\n  --write makes the changes. Without files, it takes all of the project around this folder, with its `libs`."
 
 # Prints what changes, and makes the changes with `--write`. `now` is the version of this compiler, and `limit` is for macros, which run
 # when the new code is checked.
@@ -37,7 +38,8 @@ fn run(given: [Str], now: Str, limit: Duration, io: cap Stdio, sys: cap driver.S
   if now.starts_with(version + ".") and not VERSIONS.contains(version):
     io.print("this is Water {now}, so there is nothing to change")
     return 0
-  let first = VERSIONS.position(v => v == version) else:
+  let short = version == to_scope.NAME
+  let first = if short then VERSIONS.len() else VERSIONS.position(v => v == version) else:
     return IoError(msg: "this is Water {now}, which can change code of {VERSIONS.join(", ")}, and not of `{words[0]}`")
   let paths = if words.len() > 1 then words[1..] else driver.sources_in()?
   var old: [Str] = []
@@ -56,6 +58,8 @@ fn run(given: [Str], now: Str, limit: Duration, io: cap Stdio, sys: cap driver.S
         bad += 1
   for v in VERSIONS[first..]:
     files = step(v, files, limit, &notes)?
+  if short:
+    files = to_scope.run(files, limit)?
   var changed = 0
   var open = Map<Str, Str>()
   for i in 0..files.len():
@@ -124,8 +128,8 @@ fn facts(files: [change.File], limit: Duration, sys: cap driver.System) -> Map<S
     open.set!(f.path, f.text)
     out.set!(f.path, from_0_6.Facts())
   var done = Map<Str, Bool>()
-  for f in in_order(files):
-    continue if done.has(f.path) and not f.text.contains("\ntest \"")
+  for f in to_scope.in_order(files):
+    continue if to_scope.is_done(f, done)
     let x = driver.look_at(f.path, lsp.root_of(f.path, f.text, open), [], limit, open, false, None, true)
     for i in 0..x.l.sources.len():
       let path = x.l.sources[i].path
@@ -145,24 +149,14 @@ fn facts(files: [change.File], limit: Duration, sys: cap driver.System) -> Map<S
 fn holds_time(ts: types.Types, t: Int) -> Bool:
   let k = ts.kind(t)
   (k == types.LIST or k == types.UNION) and ts.all[t].parts.any(p => p == types.DURATION or holds_time(ts, p))
-# Programs come first, because a check covers what a file imports.
-fn in_order(files: [change.File]) -> [change.File]:
-  let programs = files.filter(f => f.text.starts_with("fn main(") or f.text.contains("\nfn main("))
-  var all = programs
-  all.append!(files.filter(f => not programs.any(p => p.path == f.path)))
-  all
 
 # The errors in the new code, each one once
 fn wrong(files: [change.File], open: Map<Str, Str>, limit: Duration, sys: cap driver.System) -> [Str]:
   var out: [Str] = []
-  # A check covers what a file imports, except for the tests there. So programs come first, and most of the others need no check of
-  # their own.
   var done = Map<Str, Bool>()
-  for f in in_order(files):
-    continue if done.has(f.path) and not f.text.contains("\ntest \"")
-    let x = driver.look(f.path, lsp.root_of(f.path, f.text, open), [], limit, open, false, None)
-    for used in x.l.sources:
-      done.set!(used.path, true)
+  for f in to_scope.in_order(files):
+    continue if to_scope.is_done(f, done)
+    let x = to_scope.checked(f, open, limit, &done)
     for e in x.g.notes.errors:
       let s = x.l.show(e)
       if open.has(x.l.sources[e.pos.file].path) and not out.contains(s):

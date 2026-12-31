@@ -4663,6 +4663,9 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     else:
       if at >= 0 and g.notes.on and g.notes.types_count and g.ts.is_cap(t):
         let n = args[at].value.kind
+        let root = walk.root(args[at].value)
+        let from = if root is Name then notes.key(where_from(g, root)) else 0
+        g.notes.named.push!(notes.Named(at: args[at].value.pos, call: pos, to: notes.key(ps[i].name.pos), from: from, alone: is_alone(g, args[at].value, t)))
         if n is Name:
           g.notes.handed.set!(notes.key(n.pos), notes.Pass(name: n, needs: g.ts.caps(t), to: notes.key(ps[i].name.pos)))
       vs[i] = g.conv!(p, vs[i], t, where)?
@@ -7659,6 +7662,21 @@ fn where_from(g: Gen, n: Name) -> Pos:
     return Pos() if k == 0 or g.fs[k].outer == emit.NO_OUTER
     k -= 1
   Pos()
+# Whether the capability `t` that `e` names is the only one around that a call can get by itself
+fn is_alone(g: Gen, e: Expr, t: Int) -> Bool:
+  let n = walk.root(e) else:
+    return false
+  let ids = g.ts.caps(t).map(c => g.ts.all[c].id)
+  var some = false
+  var k = g.top
+  while true:
+    for l in g.fs[k].locals:
+      if l.gives and g.ts.caps(l.t).any(c => ids.contains(g.ts.all[c].id)):
+        return false if not l.named(n.s, n.mark)
+        some = true
+    return some if k == 0 or g.fs[k].outer == emit.NO_OUTER or g.fs[k].outer == emit.BY_VAL
+    k -= 1
+  some
 # Whether a call goes into a library from outside of it
 fn crosses(g: Gen, p: Prog, f: emit.FnRef) -> Bool:
   p.mods[f.module].lib != "" and p.mods[f.module].lib != p.mods[g.fs[g.top].env.module].lib

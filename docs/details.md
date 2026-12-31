@@ -34,6 +34,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water test file.water [name...]` | run the file's tests, or those with these names, shrinking failures of property tests. Without a file, those of every file of the project except its libraries. `--live` also runs tests that take capabilities |
 | `water fmt [--check] file.water...` | format files, or name those that are not formatted |
 | `water migrate 0.4 [--write] [file.water...]` | show what this version changes in code of an older one, or change it, see [below](#code-of-an-older-version) |
+| `water migrate scope [--write] [file.water...]` | take capabilities out of functions that only pass them on, see [below](#capabilities-that-are-only-passed-on) |
 | `water lint file.water...` | report every error instead of the first, and warnings: unused variables and imports, a `var` that never changes, code that never runs, a function that asks for [more capabilities than it uses](syntax.md#capability-bundles) |
 | `--bin NAME` | with `build`, `run`, `check`, `test` and `ir`: take another program of the project, from `bins` in [`project.water`](permissions.md#projectwater) |
 | `water lsp` | answer the questions of an editor, over standard input and output. With `--no-macros` it starts no other program, for projects that nobody trusts yet |
@@ -91,6 +92,24 @@ places. It does not see what a macro of yours makes.
 * **Errors:** It checks the new code, and prints the errors that are left, such as a `match` that does not cover a new member of `NetError`. The exit code is then 1.
 * Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.
 * For 0.4, it changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
+
+### Capabilities that are only passed on
+
+A function that only passes a capability on does not have to list it, see [permissions.md](permissions.md#from-the-scope). `water migrate scope` rewrites code that does:
+
+```
+$ water migrate scope
+src/main.water
+   4 - fn handle(n: Note, fs: cap Fs) -> () | FsError:
+   5 -   save(n, fs)
+     + fn handle(n: Note) -> () | FsError:
+     +   save(n)
+
+1 file would change; `--write` changes them
+```
+
+Nobody has to do that. It leaves a parameter alone if its function uses it, has another source of the same capability or is used as a value, if a call names one that it would not get by itself, and if the
+parameter has a limit. In a library, it also changes functions that programs call from outside, and a program that names the capability in such a call has to stop that. So look at those yourself.
 
 ### A session
 
@@ -422,7 +441,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
 | `fmt`, `tidy`, `forms`, `wrap` | the formatter, blocks that a function of the project formats, code that has a short and a full form, lines that are too long |
-| `migrate`, `change`, `from_0_4`, `from_0_5` | `water migrate`, edits that keep the rest of a text, and what 0.5 and 0.6 changed |
+| `migrate`, `change`, `from_0_4`, `from_0_5`, `to_scope` | `water migrate`, edits that keep the rest of a text, what 0.5 and 0.6 changed, and `water migrate scope` |
 | `needs`, `reach`, `record` | what functions need through others, how much of it their code can reach, and `project.needs.water` |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `cshow` | how an editor shows what comes from a C header |

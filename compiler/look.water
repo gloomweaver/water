@@ -4,6 +4,7 @@
 # to is a matter of types, so that comes from the checker's notes.
 import reader
 import ast
+import change
 import prog
 import types
 import limits
@@ -981,6 +982,22 @@ fn still_needed(x: Look, i: Index, used: Map<Int, [Int]>, q: notes.Pass) -> [Int
     k: _:
       let c = x.g.ts.caps(a.t)[k]
       q.needs.filter(n => x.g.ts.same(n, c))
+# The first line of the function around a line, and its last one
+fn head(lines: [Str], line: Int) -> Int:
+  var n = line
+  while n > 1:
+    let s = lines[n - 1].trim()
+    break if (s.starts_with("fn ") or s.starts_with("private fn ")) and (n == line or change.indent(lines[n - 1]) < change.indent(lines[line - 1]))
+    n -= 1
+  n
+fn foot(lines: [Str], from: Int) -> Int:
+  let col = change.indent(lines[from - 1])
+  var n = from
+  while n < lines.len():
+    let s = lines[n].trim()
+    break if s != "" and change.indent(lines[n]) <= col and not s.starts_with(")")
+    n += 1
+  n
 fn is_open(x: Look, i: Index, def: Int, a: Asked) -> Bool:
   let d = i.defs[def]
   let own = module_at(x, d.pos.file)
@@ -988,8 +1005,8 @@ fn is_open(x: Look, i: Index, def: Int, a: Asked) -> Bool:
   # Other people's signatures stay as they are.
   return false if d.pos.file != 1 and (own == 0 or x.l.p.mods[own].lib != "" or x.l.p.mods[own].name.starts_with("std."))
   # Without all of the code nobody knows.
-  let from = first_line(i.lines[d.pos.file], d.pos.line)
-  let to = last_line(i.lines[d.pos.file], from)
+  let from = head(i.lines[d.pos.file], d.pos.line)
+  let to = foot(i.lines[d.pos.file], from)
   let inside = fn(q: Pos) -> Bool:
     q.file == d.pos.file and q.line >= from and q.line <= to
   not x.g.notes.errors.any(e => inside(e.pos)) and not x.g.notes.never.any(q => inside(q))
@@ -998,6 +1015,41 @@ struct Edit:
   pos: Pos
   len: Int
   new: Str
+
+# The parameters with capabilities that their functions only pass on, by the places of their names. The others that code of the project
+# declares are in `stays`.
+struct Drilled:
+  gone: [Pos] = []
+  stays: [Pos] = []
+fn drilled(x: Look, i: Index) -> Drilled:
+  var out = Drilled()
+  for e in i.asked.entries:
+    let d = i.defs[e.key]
+    let a = e.value
+    continue if d.pos.file == 0 or not i.def_at.has(notes.key(d.pos))
+    let caps = x.g.ts.caps(a.t)
+    let plain = caps.all(c => x.g.ts.all[c].limits.is_empty() and not ["::Scope", "::Eval", limits.FFI_ID, limits.SANDBOX_ID].contains(x.g.ts.all[c].id))
+    let refs = i.refs.filter(r => r.def == e.key)
+    let only = is_open(x, i, e.key, a) and plain and a.uses.is_empty() and not a.passes.is_empty() and refs.len() == d.reads + d.writes and refs.all(r => x.g.notes.handed.has(notes.key(r.pos)) or is_label(i, r.pos))
+    if only and not has_other(x, i, e.key, caps) then out.gone.push!(d.pos) else out.stays.push!(d.pos)
+  out
+# Whether the name is that of a parameter in a call, as in `f(fs: fs)`
+fn is_label(i: Index, pos: Pos) -> Bool:
+  let line = i.line(pos)
+  var k = byte_at(line, pos.col)
+  while k < line.len() and reader.id_char(line[k]):
+    k += 1
+  k < line.len() and line[k] == U8(':')
+# Whether the function of the parameter `def` has another source for one of `caps`
+fn has_other(x: Look, i: Index, def: Int, caps: [Int]) -> Bool:
+  let d = i.defs[def]
+  for k in 0..i.defs.len():
+    let o = i.defs[k]
+    continue if k == def or o.pos.file != d.pos.file or o.parent != d.parent or o.kind != GIVEN and not i.asked.has(k)
+    let t = x.g.notes.types.get(notes.key(o.pos)) else:
+      return true
+    return true if x.g.ts.caps(t).any(c => caps.any(b => x.g.ts.all[c].id == x.g.ts.all[b].id))
+  false
 
 # What makes the parameter as narrow as its use, together with those that it is passed on to; `None` if that is not clear
 fn narrower(x: Look, i: Index, all: [Wide], w: Wide) -> [Edit]?:

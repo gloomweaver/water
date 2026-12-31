@@ -1,0 +1,186 @@
+# `water migrate scope`: takes capabilities out of functions that only pass them on, and out of the calls that name them. Old code stays
+# valid, so nobody has to do this.
+#
+# A parameter goes if every use of it is an argument for another function, if nothing else in its function gives the same capability, and if
+# every call would get the same one by itself.
+import change
+import driver
+import look
+import lsp
+import reader
+
+type Node = reader.Node
+type Pos = reader.Pos
+type Error = reader.Error
+
+const NAME = "scope"
+
+# A place in a file, as `path:line:col`
+fn place(l: driver.Loader, pos: Pos) -> Str:
+  "{l.sources[pos.file].path}:{pos.line}:{pos.col}"
+fn number(l: driver.Loader, key: Int) -> Str:
+  place(l, Pos(file: key >> 44, line: key >> 20 & 0xffffff, col: key & 0xfffff))
+
+struct Seen:
+  errors: Map<Str, Bool> = Map<Str, Bool>()  # those from before
+  gone: Map<Str, Bool> = Map<Str, Bool>()
+  stays: Map<Str, Bool> = Map<Str, Bool>()
+  args: Map<Str, [Arg]> = Map<Str, [Arg]>()  # what each call names
+  calls: Map<Str, [Str]> = Map<Str, [Str]>()  # the calls that each parameter is in, on one side or the other
+# The argument at `at` is for the parameter `to`, and names the variable `from`.
+struct Arg:
+  at: Str
+  to: Str
+  from: Str
+  alone: Bool
+
+fn run(files: [change.File], limit: Duration, sys: cap driver.System) -> [change.File] | IoError:
+  var open = Map<Str, Str>()
+  for f in files:
+    open.set!(f.path, f.text)
+  var seen = Seen()
+  var done = Map<Str, Bool>()
+  for f in in_order(files):
+    if not is_done(f, done):
+      collect(checked(f, open, limit, &done), &seen)
+  decide(&seen)
+  for _ in 0..100:
+    var out: [change.File] = []
+    for f in files:
+      let edits = edits_in(f, seen)
+      if edits.is_empty():
+        out.push!(f)
+        continue
+      let done = change.apply(f, [change.Change(edits: edits)]) else(e):
+        return IoError(msg: "{f.path} could not be read after a change, so nothing was changed. This is a bug in `water migrate`: {e.msg}")
+      out.push!(done.file)
+    return out if out.all(f => f.text == open.get(f.path) ?? "")
+    # Whatever does not work stays as it was.
+    return out if not keeps(files, out, &seen, limit)
+  files
+fn collect(x: look.Look, seen: inout Seen):
+  let i = look.index(x, Pos())
+  let d = look.drilled(x, i)
+  for e in x.g.notes.errors:
+    seen.errors.set!(e.msg, true)
+  for p in d.gone:
+    seen.gone.set!(place(x.l, p), true)
+  for p in d.stays:
+    seen.stays.set!(place(x.l, p), true)
+  for c in x.g.notes.named:
+    let call = place(x.l, c.call)
+    let a = Arg(at: place(x.l, c.at), to: number(x.l, c.to), from: number(x.l, c.from), alone: c.alone)
+    if not seen.args.has(call):
+      seen.args.set!(call, [])
+    continue if seen.args[call].any(b => b.at == a.at)
+    seen.args[call].push!(a)
+    for p in [a.to, a.from]:
+      if not seen.calls.has(p):
+        seen.calls.set!(p, [])
+      seen.calls[p].push!(call)
+fn decide(seen: inout Seen):
+  for e in seen.args.entries:
+    let all = e.value.all(a => a.alone)
+    for a in e.value:
+      if not a.alone:
+        seen.stays.set!(a.to, true)
+      # Those behind it would move to the place of another one.
+      if not all:
+        seen.stays.set!(a.from, true)
+# Takes the parameters back that new errors are about, and says whether there were any.
+fn keeps(old: [change.File], new: [change.File], seen: inout Seen, limit: Duration, sys: cap driver.System) -> Bool:
+  var open = Map<Str, Str>()
+  for f in new:
+    open.set!(f.path, f.text)
+  var some = false
+  var done = Map<Str, Bool>()
+  for n in in_order(new):
+    continue if is_done(n, done)
+    let x = checked(n, open, limit, &done)
+    for e in x.g.notes.errors:
+      continue if seen.errors.has(e.msg)
+      let path = x.l.sources[e.pos.file].path
+      let f = old.position(f => f.path == path) else:
+        continue
+      let line = new[f].lines[e.pos.line - 1]
+      let lines = old[f].text.split("\n")
+      let from = look.head(lines, line)
+      let to = look.foot(lines, from)
+      for g in seen.gone.keys():
+        continue if seen.stays.has(g)
+        let inside = within(g, path, from, to) or (seen.calls.get(g) ?? []).any(c => within(c, path, line, line))
+        if inside:
+          seen.stays.set!(g, true)
+          some = true
+  some
+fn within(at: Str, path: Str, from: Int, to: Int) -> Bool:
+  return false if not at.starts_with(path + ":")
+  let line = at[path.len() + 1..].split(":")[0].parse_int() ?? 0
+  line >= from and line <= to
+
+fn edits_in(f: change.File, seen: Seen) -> [change.Edit]:
+  var places: [Pos] = []
+  for g in seen.gone.keys():
+    if not seen.stays.has(g):
+      add_place(f, g, &places)
+      for c in seen.calls.get(g) ?? []:
+        let args = seen.args[c]
+        let all = args.all(a => a.alone)
+        for a in args:
+          if all or a.to == g:
+            add_place(f, a.at, &places)
+  var out: [change.Edit] = []
+  if not places.is_empty():
+    for g in f.top.kids:
+      in_node(f, g, places, &out)
+  out
+fn add_place(f: change.File, at: Str, places: inout [Pos]):
+  return if not at.starts_with(f.path + ":")
+  let parts = at[f.path.len() + 1..].split(":")
+  if parts.len() == 2:
+    places.push!(Pos(line: parts[0].parse_int() ?? 0, col: parts[1].parse_int() ?? 0))
+fn in_node(f: change.File, n: Node, places: [Pos], out: inout [change.Edit]):
+  if n.kind == reader.PARENS:
+    # Each has a group of its own.
+    let parts = n.kids
+    var kept = -1
+    for i in 0..parts.len():
+      if parts[i].kind == reader.GROUP and parts[i].kids.any(k => k.is_atom() and places.any(p => p.line == k.pos.line and p.col == k.pos.col)):
+        let end = f.after(parts[i])
+        if kept >= 0 and f.text[f.after(parts[i - 1])..f.at(parts[i].pos)].contains("#"):
+          out.push!(own_line(f, parts[i - 1], parts[i]))
+        else if kept >= 0:
+          out.push!(change.Edit(from: f.after(parts[i - 1]), to: end, new: ""))
+        else:
+          out.push!(change.Edit(from: f.at(parts[i].pos), to: if i + 1 < parts.len() then f.at(parts[i + 1].pos) else end, new: ""))
+      else:
+        kept = i
+  for k in n.kids:
+    in_node(f, k, places, &out)
+# The edit that takes out `n` and leaves the comment behind `last`
+fn own_line(f: change.File, last: Node, n: Node) -> change.Edit:
+  var from = f.at(n.pos)
+  while f.text[from - 1] == 32:
+    from -= 1
+  var to = f.after(n)
+  if to < f.text.len() and f.text[to] == U8(','):
+    to += 1
+  let rest = f.text[to..]
+  # A bracket cannot stand in the comment.
+  change.Edit(from: if rest[0..rest.find("\n") ?? 0].trim() == "" then from - 1 else from, to: to, new: "")
+
+# ---- all programs
+
+# Programs first. A check covers what a file imports, except for the tests there, so most of the others need none of their own.
+fn in_order(files: [change.File]) -> [change.File]:
+  let first = files.filter(is_program)
+  [..first, ..files.filter(f => not is_program(f))]
+fn is_program(f: change.File) -> Bool:
+  f.text.starts_with("fn main(") or f.text.contains("\nfn main(")
+fn is_done(f: change.File, done: Map<Str, Bool>) -> Bool:
+  done.has(f.path) and not f.text.contains("\ntest \"")
+fn checked(f: change.File, open: Map<Str, Str>, limit: Duration, done: inout Map<Str, Bool>, sys: cap driver.System) -> look.Look:
+  let x = driver.look(f.path, lsp.root_of(f.path, f.text, open), [], limit, open, false, None)
+  for used in x.l.sources:
+    done.set!(used.path, true)
+  x
