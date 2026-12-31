@@ -5,6 +5,11 @@ const vscode = require('vscode')
 const debug = require('./debug')
 
 const run = (command, ...args) => vscode.commands.executeCommand(command, ...args)
+// VS Code gives up a question if the text or its problems change meanwhile. Then `until` asks again.
+const canceled = e => {
+  if (e.message !== 'Canceled') throw e
+  return []
+}
 async function until(what, get) {
   for (let i = 0; i < 150; i++) {
     const x = await get()
@@ -104,7 +109,7 @@ exports.run = async () => {
     async 'warnings, and a repair'() {
       const d = await code('W003')
       const fix = await until('a repair', async () =>
-        (await run('vscode.executeCodeActionProvider', uri, d.range)).find(a => a.title.includes('let')))
+        (await run('vscode.executeCodeActionProvider', uri, d.range).then(all => all, canceled)).find(a => a.title.includes('let')))
       await vscode.workspace.applyEdit(fix.edit)
       await until('the repair', () => !errors().some(x => x.code === 'W003'))
       assert(doc.getText().includes('let same'))
