@@ -190,6 +190,7 @@ fn give_out(g: inout Gen, n: Name):
   if n.s != "_":
     g.fs[g.top].locals[(g.fs[g.top].locals.len() - 1)].gives = true
     g.fs[g.top].locals[(g.fs[g.top].locals.len() - 1)].at = n.pos
+    g.fs[g.top].locals[(g.fs[g.top].locals.len() - 1)].opened = n.pos
 
 # `let` and `var`: ends the statement that began at cleanup `from`, and gives its value to a variable.
 fn declare(g: inout Gen, n: Name, value: sink V, from: Int, changes: Bool):
@@ -1087,6 +1088,7 @@ fn opened(g: inout Gen, p: Prog, n: Name) -> () | Error:
     let known = l.found() or p.find(g.fs[g.top].env.module, n.s, n.mark).has_value()
     return fail(if known then "E100" else "E101", n.pos, "`with {n.s}` opens a capability for the calls below, and " + (if known then "`{n.s}` is none" else "there is no `{n.s}` here"))
   l.shut = false
+  l.opened = n.pos
   l.id = 0
   l.life = 0
   l.own = false
@@ -5729,15 +5731,19 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
   let names = from.map(n => n.expect("a binding"))
   for i in 0..names.len():
     var k = level
+    var of = Pos()
     while k <= g.top:
       for l in g.fs[k].locals:
         if l.gives and l.name == names[i].s and l.mark == names[i].mark:
           g.gave = g.gave.filter(x => x.t != need[i])
+          of = l.opened
           g.gave.push!(emit.Edge(by: -1, to: -1, t: need[i], name: l.name, at: l.at, param: false))
           if to_fun < 0:
             # A function value, or a handler's own capability: nobody knows what it does.
             g.reached.push!(emit.Used(fun: owner_of(g), id: g.ts.all[need[i]].id, key: "*", text: ""))
       k += 1
+    if g.notes.on and of.line > 0:
+      g.takes.push!(emit.Taken(of: of, id: g.ts.all[need[i]].id, call: pos, to: to_fun, deep: deep))
   if g.notes.on and g.notes.types_count:
     let k = notes.key(g.call_at)
     if not g.notes.passes.has(k):

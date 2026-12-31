@@ -95,13 +95,15 @@ fn narrow(g: inout emit.Gen, f: Int, t: Int) -> Int:
   let ls = lines(g.reach, g.ts, f, t)
   if ls.is_empty() then t else g.ts.with_limits!(t, ls)
 fn lines(r: Reach, ts: types.Types, f: Int, t: Int) -> [limits.Limit]:
+  lines_of(r.of.get(f) ?? [], ts, t)
+fn lines_of(terms: [Term], ts: types.Types, t: Int) -> [limits.Limit]:
   let i = ts.all[t]
   let known = limits.slots(i.id)
   return [] if known.is_empty() or limits.is_c(i.id) or i.id == "::Clock" or i.id == "::Sync"
   var out: [limits.Limit] = []
   for s in known:
     var rs = []
-    for x in r.of.get(f) ?? []:
+    for x in terms:
       continue if x.id != i.id
       return [] if x.key == ALL
       if x.key == s.key:
@@ -166,12 +168,29 @@ fn steps(g: emit.Gen, f: Int, x: Term, seen: inout [Str]) -> [Step]:
           let more = steps(g, c.to, y, seen!)
           return [Step(fun: f, at: c.at), ..more] if not more.is_empty()
   []
-# What `f` can do with all of `Net`, `Fs` or `Proc`, if some of it is certain, as in `Net.limit(listen: "127.0.0.1:8080")`
+# What `f` can do with all of `Net`, `Fs` or `Proc`, if some of it is certain, as in `Net.limit(listen: "127.0.0.1:8080")`. The same for one with
+# a limit that is no real one, such as `read: "**"`.
 fn certain(g: emit.Gen, f: Int, t: Int) -> Str:
-  let i = g.ts.all[t]
-  return "" if not i.limits.is_empty() or i.id != "::Net" and i.id != "::Fs" and i.id != "::Proc"
-  let ls = lines(g.reach, g.ts, f, t)
-  if ls.any(l => l.rules != [any(limits.kind_of(i.id, l.key))] and l.rules != ["true"]) then i.id[2..] + limits.show(i.id, ls) else ""
+  certain_of(g.reach.of.get(f) ?? [], g.ts, t)
+fn certain_of(terms: [Term], ts: types.Types, t: Int) -> Str:
+  let i = ts.all[t]
+  return "" if i.id != "::Net" and i.id != "::Fs" and i.id != "::Proc"
+  let ls = lines_of(terms, ts, t)
+  let open = if i.limits.is_empty() then ls.any(l => not all_of(limits.kind_of(i.id, l.key), l.rules)) else i.limits.any(l => all_of(limits.kind_of(i.id, l.key), l.rules) and ls.any(x => x.key == l.key and not all_of(limits.kind_of(i.id, l.key), x.rules)))
+  if open then i.id[2..] + limits.show(i.id, ls) else ""
+# Whether rules allow everything of their kind
+fn all_of(kind: Int, rs: [Str]) -> Bool:
+  kind == limits.SWITCH or rs.any(r => r == any(kind) or r == "**")
+# What the functions behind the calls `takes` can do with the capability `id`
+fn under(g: emit.Gen, takes: [emit.Taken], id: Str) -> [Term]:
+  var out: [Term] = []
+  for x in takes:
+    let h = g.handed.position(h => h.at == x.call and h.to == x.to) else:
+      return [Term(id: id, key: ALL, text: "", rule: false)]
+    for y in g.reach.of.get(x.to) ?? []:
+      if y.id == id:
+        out.push!(Term(id: id, key: y.key, text: filled(y.text, g.handed[h].args), rule: y.rule))
+  out
 fn any(kind: Int) -> Str:
   match kind:
     rules.RULE_PATH -> "/**"

@@ -88,7 +88,11 @@ fn main(fs: cap Fs):
 * **As narrow as the code:** `http.get("https://api.stripe.com/v1/{id}")` needs `Net.limit(connect: "api.stripe.com:443")`. Texts, constants and parameters count, also through several calls. What only the running program knows is any address or any path.
 * **What cannot ask its callers:** a function of an `impl`, a function used as a value and a constant, because their signatures say all that anybody knows of them. A test has no callers and gets [fakes](tests.md) for what its functions need, also through others. `cap Scope`, `Ffi` and `Eval` are always written down, and so is a limit such as `cap Fs.limit(read: "data/**")`, which makes less of what the callers have.
 * **To choose another one** for a single call, name it in the call if the function lists it, or bind it in front with `with`.
-* **`main` with too much:** `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part, and offer the narrow line.
+* **`main` with too much:** `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part, and offer the narrow line. A limit that allows everything, such as `read: "**"`, counts as all.
+* **`with` with too much:** They also warn about a `with` in `main`
+  * that stays open to the end though only some lines need it, or that nothing further down needs (`W008`). Editors put the block around these lines.
+  * that opens all of `Net`, `Fs` or `Proc`, or a whole bundle, though the calls below need a certain part (`W005`).
+  * that lists three names or more, the same names as another one, or exactly the members of a bundle in this file (`W009`). One name for them, such as `cap Shop = Fs + Net`, is easier to read.
 * **Older code** that passes capabilities on by hand stays valid. `water migrate scope` [takes that out](details.md#capabilities-that-are-only-passed-on).
 
 ### Passing

@@ -2090,11 +2090,11 @@ fn actions(st: State, file: Str, p: Json, fs: cap Fs) -> Json:
         let edit = look.opening(v.x, lines, Pos(file: 1, line: row + 1, col: col_at(l, int_at(d, "range.start.character")))) else:
           continue
         out.push!(repair("Add `{edit.new.trim()}`", edits_of(st, v, [edit]), d))
-      "W005" | "W006" if st.views.has(file):
+      "W005" | "W006" | "W008" if st.views.has(file):
         let v = st.views[file]
         for w in look.warnings(v.x, v.i, 1):
           if w.code == code and w.pos.line == row + 1 and units(l, w.pos.col) == int_at(d, "range.start.character") and not w.fix.is_empty():
-            out.push!(repair(if code == "W006" then "Say `.copy()`" else if w.faded then "Remove this parameter" else "Ask for `{w.fix[0].new.split("cap ").last() ?? ""}` only", edits_of(st, v, w.fix), d))
+            out.push!(repair(if w.title != "" then w.title else if code == "W006" then "Say `.copy()`" else if w.faded then "Remove this parameter" else "Ask for `{w.fix[0].new.split("cap ").last() ?? ""}` only", edits_of(st, v, w.fix), d))
       _ -> ()
   list(out)
 # A place in the text of a file
@@ -2111,7 +2111,7 @@ fn edits_of(st: State, v: View, edits: [look.Edit], fs: cap Fs) -> [json.Member]
   for k in 0..v.x.l.sources.len():
     let own = edits.filter(e => e.pos.file == k)
     if not own.is_empty():
-      out.push!(m(uri_in(st, v, k), list(own.map(e => obj([m("range", range(v.i, e.pos, e.len)), m("newText", s(e.new))])))))
+      out.push!(m(uri_in(st, v, k), list(own.map(e => obj([m("range", if e.len == look.WHOLE then obj([m("start", point(e.pos.line - 1, 0)), m("end", point(e.pos.line, 0))]) else range(v.i, e.pos, e.len)), m("newText", s(e.new))])))))
   out
 
 # ---- `water lint`
@@ -2130,7 +2130,8 @@ fn lint(file: Str, flags: [Str], limit: Duration, io: cap Stdio, sys: cap driver
   if i.lines.len() > 1:
     for w in look.warnings(x, i, 1):
       io.print(x.l.show_as("warning", reader.fail(w.code, w.pos, w.msg)))
-      if not w.fix.is_empty():
+      # Some also change other lines.
+      if not w.fix.is_empty() and w.fix.all(e => e.len != look.WHOLE and e.pos.line == w.pos.line):
         io.print("  fix: " + look.edited(i.line(w.pos), w.pos, w.fix).trim())
       count += 1
   count

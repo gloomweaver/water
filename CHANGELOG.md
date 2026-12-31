@@ -36,6 +36,8 @@ fixes things.
   `project.water` can be as narrow, and stays the limit. Water writes the needs of each function to `project.needs.water`, which belongs into git, and says so if an update needs more.
   See [docs/permissions.md](docs/permissions.md#projectwater).
 * `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part.
+* They also warn about a `with` in `main` that stays open for lines that do not need it, or that nothing needs (`W008`), that opens more than the calls below can use (`W005`), and that lists names which a bundle could
+  have one name for (`W009`). See [docs/permissions.md](docs/permissions.md#from-the-scope).
 * **Servers without `match`:** `handle` of `http.App` can return an `http.HttpErr`, and the server answers with its status, headers and message. So `fn handle(req):` with `app(req)` is a whole handler. One
   that only returns a `Response` stays as it is. Code that calls `app.handle(req)` itself has to look at the error. See [docs/library.md](docs/library.md#web-backends-stdweb).
 * A function of a handler or an `impl` can return a part of what its capability says, such as `-> Int` for `-> Int?`. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
