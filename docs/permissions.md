@@ -83,6 +83,7 @@ fn main(fs: cap Fs):
 * **As narrow as the code:** `http.get("https://api.stripe.com/v1/{id}")` needs `Net.limit(connect: "api.stripe.com:443")`. Texts, constants and parameters count, also through several calls. What only the running program knows is any address or any path.
 * **What cannot ask its callers:** a function of an `impl`, a function used as a value and a constant, because their signatures say all that anybody knows of them. A test has no callers and gets [fakes](tests.md) for what its functions need, also through others. `cap Scope`, `Ffi` and `Eval` are always written down, and so is a limit such as `cap Fs.limit(read: "data/**")`, which makes less of what the callers have.
 * **To choose another one** for a single call, name it in the call if the function lists it, or bind it in front with `with`.
+* **`main` with too much:** `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part, and offer the narrow line.
 * **Older code** that passes capabilities on by hand stays valid.
 
 ### Passing

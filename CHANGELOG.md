@@ -17,6 +17,7 @@ fixes things.
 * **What a library needs is worked out from its code,** as narrow as that is: `Net.limit(connect: "api.stripe.com:443")` where `Net` stood before. Its functions get no more than that. `caps` in
   `project.water` can be as narrow, and stays the limit. Water writes the needs of each function to `project.needs.water`, which belongs into git, and says so if an update needs more.
   See [docs/permissions.md](docs/permissions.md#projectwater).
+* `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part.
 * **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
   holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
 * **Types of your own from others:** `type UserId = new Int` makes a type that is no `Int`. `UserId(7)` makes a value, `id.value` is what is inside, and `load(7)` and `load(OrderId(7))` are errors. Comparing,

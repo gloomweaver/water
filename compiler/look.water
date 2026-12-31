@@ -6,6 +6,8 @@ import reader
 import ast
 import prog
 import types
+import limits
+import reach
 import notes
 import driver
 import walk
@@ -1131,7 +1133,25 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     let what = "`{f}` takes `{cap_text(x, t)}`" + (if caps.len() > 1 then " ({caps.join(" + ")})" else "")
     let msg = what + (if w.only < 0 then " and uses nothing of it; `_` in front of `{d.name}` says that this is meant" else ", but only uses `{caps[w.only]}`")
     out.push!(Warning(code: "W005", pos: d.pos, len: width(d.name), msg: msg, faded: w.only < 0, fix: narrower(x, i, all, w) ?? []))
+  if x.g.notes.errors.is_empty():
+    out.append!(too_wide(x, file))
   out.sort_by((a, b) => a.pos.line < b.pos.line or a.pos.line == b.pos.line and a.pos.col < b.pos.col)
+# Where `main` in this file asks for more than the program can use
+fn too_wide(x: Look, file: Int) -> [Warning]:
+  var out = []
+  for o in x.g.owned:
+    let f = x.l.p.funs[o.fun]
+    continue if f.name.s != "main" or f.name.pos.file != file or o.ids.len() != 1
+    let text = reach.certain(x.g, o.fun, o.t)
+    continue if text == ""
+    for p in f.params:
+      let ty = p.ty else:
+        continue
+      let k = ty.kind
+      if p.name.s == o.name and k is ast.CapOf:
+        let edit = Edit(pos: k.path.pos, len: width(k.path.name), new: text)
+        out.push!(Warning(code: "W005", pos: p.name.pos, len: width(o.name), msg: "`main` takes all of `{k.path.name}`, but the program only uses `{text}`", faded: false, fix: [edit]))
+  out
 # Where the item around a line begins
 fn first_line(lines: [Str], line: Int) -> Int:
   var n = line
