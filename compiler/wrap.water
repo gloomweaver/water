@@ -1,0 +1,227 @@
+# `max_line` of `fmt:`: breaks lines that are too long. The text is formatted already, and is again after this, which indents the new lines.
+#
+# Breaks are possible around the things in a pair of brackets, and before the `|>` of a pipe. What is further out breaks first, and the rest
+# only if a line is still too long. Nothing joins lines, so a text without anything left to break stays as it is.
+import reader
+
+type Seen = reader.Seen
+type Pos = reader.Pos
+
+# A pair of brackets, or a group with pipes
+struct Unit:
+  pipe: Bool
+  depth: Int
+  from: Pos
+  to: Pos? = None  # the closing bracket
+  kind: Int = 0
+  numbers: Int = 0
+  parts: Int = 0  # how many things are between the brackets
+  cuts: [Pos] = []  # the tokens that can begin a line, and do not yet
+struct Frame:
+  unit: Int = -1
+  group: Bool = false
+  still: Bool = false  # whether nothing in it may move
+struct Line:
+  units: [Int] = []
+
+# The text with some more line breaks, or None if no line needs one. `raw` has the places of each `:` whose block only moves.
+fn broken(text: Str, log: [Seen], raw: Map<Str, Bool>, max_: Int, indent: Int) -> Str?:
+  let lines = text.split("\n")
+  return None if lines.all(l => width(l) <= max_)
+  let units = found(log, raw)
+  # The end of the code in lines with a comment. That cannot break, so it does not count.
+  var ends = Map<Int, Int>()
+  var on = Map<Int, Line>()
+  for x in log:
+    if x.event is reader.Comment:
+      ends.set!(x.pos.line, x.pos.col - 1)
+  for i in 0..units.len():
+    for c in units[i].cuts:
+      var l = on.get(c.line) ?? Line()
+      if not l.units.contains(i):
+        l.units.push!(i)
+        on.set!(c.line, l)
+  # How far to indent what begins at each of these places
+  var cuts = Map<Int, [Cut]>()
+  for n in 1..lines.len() + 1:
+    let here = on.get(n) else:
+      continue
+    let end = width(trim_end(first(lines[n - 1], ends.get(n) ?? 1 << 40)))
+    continue if end <= max_
+    let lead = spaces(lines[n - 1])
+    let k = choice(here.units.map(i => units[i]), n, end, lead, max_, indent)
+    continue if k < 0
+    let u = units[here.units[k]]
+    # Numbers of a list fill their lines, all others get one each.
+    let fills = u.kind == reader.BRACKETS and u.numbers == u.parts and u.parts > 0
+    let last = filled(u.cuts.filter(c => c.line == n), max_)
+    for c in u.cuts:
+      let closes = same(u.to, c)
+      continue if c.line != n and not (closes and u.from.line == n)
+      continue if fills and not (if u.from.line == n then closes or same(u.cuts[0], c) else same(last, c))
+      cuts.set!(c.line, [..cuts.get(c.line) ?? [], Cut(col: c.col, lead: lead + Int(not closes))])
+  return None if cuts.len() == 0
+  var out: [Str] = []
+  for n in 1..lines.len() + 1:
+    let all = (cuts.get(n) ?? []).sort_by((a, b) => a.col < b.col)
+    let line = lines[n - 1]
+    var from = 0
+    var s = ""
+    for c in all:
+      let to = first(line, c.col - 1).len()
+      continue if to <= from
+      s += trim_end(line[from..to]) + "\n" + " ".repeat(c.lead)
+      from = to
+    out.push!(s + line[from..])
+  out.join("\n")
+# The last place that leaves a line short enough, or the first one
+fn filled(cuts: [Pos], max_: Int) -> Pos?:
+  var out = cuts.get(0)
+  for c in cuts:
+    if c.col - 2 <= max_:
+      out = c
+  out
+struct Cut:
+  col: Int
+  lead: Int
+fn same(a: Pos?, b: Pos) -> Bool:
+  a is Pos and a.line == b.line and a.col == b.col
+
+fn found(log: [Seen], raw: Map<Str, Bool>) -> [Unit]:
+  var units: [Unit] = []
+  var stack: [Frame] = []
+  var texts = 0  # how many are open
+  var moves = false  # whether the next block only moves
+  var next = -1  # the brackets that the next token is a new part of
+  var line = 0  # of the last token, or 0 behind a `:`, which would begin a block at the end of a line
+  for x in log:
+    let top = stack.last() ?? Frame()
+    let still = top.still or texts > 0
+    match x.event:
+      a: reader.Atom:
+        cut(&units, &next, x.pos, line)
+        let around = (stack.get(stack.len() - 2) ?? Frame()).unit
+        if a.kind == reader.NUM and top.group and around >= 0 and not still:
+          units[around].numbers += 1
+        if a.kind == reader.OP and a.text == "|>" and top.group and not still:
+          var u = top.unit
+          if u < 0:
+            u = units.len()
+            units.push!(Unit(pipe: true, depth: stack.len(), from: x.pos))
+            stack[stack.len() - 1].unit = u
+          if x.pos.line == line:
+            units[u].cuts.push!(x.pos)
+        line = if a.kind == reader.OP and a.text == ":" then 0 else x.pos.line
+      p: reader.Piece:
+        if p.first:
+          cut(&units, &next, x.pos, line)
+          texts += 1
+        if p.last:
+          texts -= 1
+        line = x.pos.line
+      o: reader.Open:
+        cut(&units, &next, x.pos, line)
+        line = x.pos.line
+        if still or o.kind == reader.ANGLES:
+          stack.push!(Frame(still: true))
+        else:
+          next = units.len()
+          stack.push!(Frame(unit: next))
+          units.push!(Unit(pipe: false, depth: stack.len(), from: x.pos, kind: o.kind))
+      reader.Close:
+        next = -1
+        let f = stack.pop!() ?? Frame()
+        if f.unit >= 0:
+          units[f.unit].to = x.pos
+          if x.pos.line == line and units[f.unit].parts > 0:
+            units[f.unit].cuts.push!(x.pos)
+        line = x.pos.line
+      reader.BlockStart:
+        stack.push!(Frame(still: still or moves))
+        moves = false
+      m: reader.Mark:
+        match m.what:
+          "group" | "else":
+            if not top.group and top.unit >= 0:
+              units[top.unit].parts += 1
+            stack.push!(Frame(group: true, still: still))
+          "end group" | "end block":
+            let _ = stack.pop!()
+          ",":
+            line = x.pos.line
+            next = top.unit
+          ":" | "!:":
+            moves = raw.has("{x.pos.line}:{x.pos.col}")
+          "raw":
+            texts += 1
+          "end raw":
+            texts -= 1
+          _ -> ()
+      reader.Comment | reader.RawLine -> ()
+  units
+fn cut(units: inout [Unit], next: inout Int, pos: Pos, line: Int):
+  if next >= 0 and pos.line == line:
+    units[next].cuts.push!(pos)
+  next = -1
+
+# Which of `units` to break in line `n`, whose code ends at `end`, or -1
+fn choice(units: [Unit], n: Int, end: Int, lead: Int, max_: Int, indent: Int) -> Int:
+  var depths = units.map(u => u.depth).sort()
+  for d in depths:
+    var best = -1
+    var widest = 0
+    var fits = false
+    var inside = 0
+    for i in 0..units.len():
+      let u = units[i]
+      continue if u.depth != d or not u.pipe and u.parts < 2
+      return i if u.pipe
+      let from = if u.from.line == n then u.from.col else 0
+      let to = closed(u, n) ?? end + 1
+      let w = to - from - 1
+      inside += w
+      # Whether this alone is enough for what stands around it
+      let ok = from <= max_ and lead + 1 + end - to <= max_
+      if best < 0 or ok and not fits or ok == fits and w > widest:
+        best = i
+        widest = w
+        fits = ok
+    return best if best >= 0 and (fits or end - inside <= max_)
+  # A single argument only gets its own line if it fits there, and if next to nothing follows it: `a(\n  0\n).b == c` is hard to read.
+  var best = -1
+  for i in 0..units.len():
+    let u = units[i]
+    let to = closed(u, n) else:
+      continue
+    continue if u.pipe or u.kind != reader.PARENS or u.parts != 1 or u.from.line != n
+    let ok = u.from.col <= max_ and end - to <= 3 and lead + indent + to - u.from.col - 1 <= max_
+    if ok and (best < 0 or u.depth < units[best].depth):
+      best = i
+  best
+fn closed(u: Unit, n: Int) -> Int?:
+  let to = u.to?
+  if to.line == n then to.col else None
+
+fn spaces(s: Str) -> Int:
+  var i = 0
+  while i < s.len() and s[i] == 32:
+    i += 1
+  i
+fn trim_end(s: Str) -> Str:
+  var i = s.len()
+  while i > 0 and s[i - 1] == 32:
+    i -= 1
+  s[0..i]
+# In characters: the first byte of each one counts.
+fn width(s: Str) -> Int:
+  var n = 0
+  for i in 0..s.len():
+    n += Int(Int(s[i]) & 0xc0 != 0x80)
+  n
+fn first(s: Str, n: Int) -> Str:
+  var left = n
+  for i in 0..s.len():
+    if Int(s[i]) & 0xc0 != 0x80:
+      return s[0..i] if left == 0
+      left -= 1
+  s

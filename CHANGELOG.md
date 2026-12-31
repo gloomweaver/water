@@ -28,6 +28,8 @@ fixes things.
 * `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.
 * `align: ["->"]` of `fmt:` in `project.water` also lines up the arrows in blocks of macros, such as `routes`, and not only those of a `match`. What `@fmt` says before a macro still counts first.
   See [docs/details.md](docs/details.md#how-water-fmt-formats).
+* `max_line: 100` of `fmt:` in `project.water` lets `water fmt` break longer lines, around the arguments of a call, parameters and items of a list, and before each `|>`. Without it, all lines
+  stay as they are. See [docs/details.md](docs/details.md#how-water-fmt-formats).
 * A test that Z3 has proven leaves out each `invariant` that can take long, such as one with `all`.
 * A proof about a function in a struct, as `@proof(Range.size)`, is remembered as others are. Before, it ran again each time.
 * A proof took an `invariant` behind other lines of its loop as if it stood first. It is an error now.

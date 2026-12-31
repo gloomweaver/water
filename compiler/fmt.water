@@ -1,6 +1,7 @@
 # `water fmt`: indentation, spaces and blank lines. It never joins or splits lines, because the tree does not say where a macro's
 # author wants them.
 import reader
+import wrap
 
 # What a project prefers: `fmt:` in project.water
 struct Prefs:
@@ -11,6 +12,7 @@ struct Prefs:
   # Which form code gets that has two, see forms.water. The short one is usual.
   full_handlers: Bool = false
   full_calls: Bool = false
+  max_line: Int = 0  # breaks longer lines, see wrap.water, or none if this is 0
   keeps: Bool = false  # whether it keeps the one that it has
 
 type Pos = reader.Pos
@@ -123,6 +125,30 @@ fn blocks(n: reader.Node, all: Rules, into: inout Rules):
 
 # `rules` are those of the macros from other modules.
 fn format(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
+  var out = once(source, others, prefs)?
+  while prefs.max_line > 0:
+    let was = reader.read_events(out, 0)?
+    var all = others
+    rules(was.top.kids, -1, &all)
+    var places: Rules = Map()
+    blocks(was.top, all, &places)
+    var raw = Map<Str, Bool>()
+    for k in places.keys():
+      if places[k].raw or places[k].with_ != "":
+        raw.set!(k, true)
+    let more = wrap.broken(out, was.log, raw, prefs.max_line, prefs.indent) else:
+      break
+    # Each round adds lines and no other one takes any away, so this ends.
+    let now = reader.read_events(more, 0) else:
+      break
+    break if now.top.show() != was.top.show() or comments(now) != comments(was)
+    let new = once(more, others, prefs) else:
+      break
+    break if new.split("\n").len() <= out.split("\n").len()
+    out = new
+  out
+# Without breaking lines
+fn once(source: Str, others: Rules, prefs: Prefs) -> Str | Error:
   let src = new_calls(source)?
   let was = reader.read_events(src, 0)?
   var all = others
@@ -226,8 +252,8 @@ fn trim_end(s: Str) -> Str:
 fn end_of(x: reader.Seen, old: Int) -> Int:
   match x.event:
     reader.Close -> x.pos.col
-    a: reader.Atom -> x.pos.col + width(a.text) - 1
-    p: reader.Piece if p.last -> x.pos.col + width(p.text) - 1
+    a: reader.Atom -> x.pos.col + wrap.width(a.text) - 1
+    p: reader.Piece if p.last -> x.pos.col + wrap.width(p.text) - 1
     reader.Piece | reader.RawLine | reader.Comment -> 0
     _ -> old
 
@@ -346,7 +372,7 @@ struct Out:
     return if self.skips > 0
     let f = self.stack.pop!().expect("an open block")
     if self.width > 0:
-      self.lines[self.end - 1] = first_chars(self.lines[self.end - 1], self.width)
+      self.lines[self.end - 1] = wrap.first(self.lines[self.end - 1], self.width)
     for line in self.lines[self.colon..self.end]:
       var from = 0
       while from < line.len() and line[from] == 32:
@@ -385,7 +411,7 @@ struct Out:
   fn line_up_comments(self: inout Self):
     let tails = replace(&self.tails, [])
     let starts = tails.map(at => line_start(self.text, at))
-    let cols = tails.map(at => width(self.text[line_start(self.text, at)..at]))
+    let cols = tails.map(at => wrap.width(self.text[line_start(self.text, at)..at]))
     var runs: [Int] = []
     for i in 0..tails.len():
       let run = runs.last() ?? 0
@@ -413,7 +439,7 @@ struct Out:
     let start = line_start(self.text, at)
     # Spaces before the first token of a line would change its indentation.
     return if self.text[start..at].trim() == ""
-    let col = width(self.text[start..at])
+    let col = wrap.width(self.text[start..at])
     let marks = self.stack[n - 2].marks
     var run = 0
     if marks.len() > 0:
@@ -581,18 +607,6 @@ fn line_start(s: Str, at: Int) -> Int:
   while i > 0 and s[i - 1] != 10:
     i -= 1
   i
-# In characters: the first byte of each one counts.
-fn width(s: Str) -> Int:
-  var n = 0
-  for i in 0..s.len():
-    n += Int(Int(s[i]) & 0xc0 != 0x80)
-  n
-fn first_chars(s: Str, n: Int) -> Str:
-  var end = 0
-  while end < s.len() and width(s[0..end + 1]) <= n:
-    end += 1
-  s[0..end]
-
 fn bracket(kind: Int, all: Str) -> Str:
   let i = match kind:
     reader.PARENS -> 0

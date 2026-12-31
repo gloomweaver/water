@@ -93,7 +93,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         let text = parts[n].split("\n```")[0] + "\n"
         jobs.push!(Job(kind: "fmt, forms stay", name: f + ", example {n}", src: text, want: text))
     for i in 0..STYLES.len():
-      jobs.push!(Job(kind: "styled", name: str(i), src: sys.fs.read("tests/styles/all.in")?, want: sys.fs.read("tests/styles/{i}.out")?))
+      let from = if STYLES[i].contains("max_line") then "long" else "all"
+      jobs.push!(Job(kind: "styled", name: str(i), src: sys.fs.read("tests/styles/{from}.in")?, want: sys.fs.read("tests/styles/{i}.out")?))
     for form in ["short", "full"]:
       jobs.push!(Job(kind: "forms", name: form))
     # What a project prefers only moves things: with other settings and then with the usual ones, the same text comes out again.
@@ -1780,6 +1781,7 @@ const STYLES = [
   "indent: 8\n  align: [\"->\"]",
   "blank_lines: 2\n  align: [\"->\", \"#\"]",
   "handlers: \"full\"\n  calls: \"full\"",
+  "max_line: 60\n  align: [\"->\"]",
 ]
 # Formats a text in a folder, which may have a project.water.
 fn styled(set: Setup, dir: Str, text: Str, sys: cap System) -> Output | Fail:
@@ -1809,6 +1811,11 @@ fn there_and_back(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let was = water(set, [], ["fmt", "-"], j.src)?
   for i in 0..STYLES.len():
     let other = styled(set, "{set.dir}/style{i}", j.src)?
+    # Lines that were broken stay so, and are not broken again.
+    if STYLES[i].contains("max_line"):
+      let again = styled(set, "{set.dir}/style{i}", other.out)?
+      return "  not stable with\n  {STYLES[i]}\n{again.err}" if again.out != other.out
+      continue
     return "  {STYLES[i]}\n{other.err}" if other.code != 0
     let back = water(set, [], ["fmt", "-"], other.out)?
     return "  not the same after\n  {STYLES[i]}\n{back.err}" if back.out != was.out

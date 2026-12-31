@@ -408,7 +408,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `ir`, `llvm` | the IR for QBE and its checks, and the LLVM backend |
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
-| `fmt`, `tidy`, `forms` | the formatter, blocks that a function of the project formats, code that has a short and a full form |
+| `fmt`, `tidy`, `forms`, `wrap` | the formatter, blocks that a function of the project formats, code that has a short and a full form, lines that are too long |
 | `migrate`, `change`, `from_0_4`, `from_0_5` | `water migrate`, edits that keep the rest of a text, and what 0.5 and 0.6 changed |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `cshow` | how an editor shows what comes from a C header |
@@ -430,6 +430,7 @@ fmt:
   indent: 4
   blank_lines: 2
   align: ["->", "#"]
+  max_line: 100
   handlers: "full"
   calls: "full"
 ```
@@ -439,12 +440,16 @@ fmt:
 | `indent` | how many spaces a block is indented by, from 2 to 8. A line that continues another one gets twice as many | 2 |
 | `blank_lines` | how many blank lines in a row stay, from 1 to 3. It never adds any | 1 |
 | `align` | what stands below each other in neighbouring lines: `"->"` for the arms of a `match` and for the lines in a block of a macro, such as `routes`, `"#"` for comments behind code | nothing |
+| `max_line` | how long a line may be, from 40 to 1000 characters. Longer ones are broken, and shorter ones never joined | no limit |
 | `handlers` | whether the functions of a [handler](syntax.md#lexical-handlers-with) have their types: `"short"` for `fn handle(req):`, `"full"` for `fn handle(req: http.Request) -> http.Response:` | `"short"` |
 | `calls` | how to write a function that [runs later](syntax.md#calls-without-parentheses): `"short"` for `scope.spawn load(url)`, `"full"` for `scope.spawn(() => load(url))` | `"short"` |
 
 * The nearest `project.water` around a file counts, so a library in `libs/` keeps its own look. For standard input (`water fmt -`), it is the one around the current folder. Editors format
   in the same way, and VS Code also indents new lines like that.
 * A line that is over 20 characters longer or shorter than its neighbours begins a new column, so that it does not move all others.
+* With `max_line`, a line that is too long breaks around the arguments of a call, the parameters of a function or the items of a list, so that each has its own line, and before each `|>`
+  of a pipe. The outermost comes first, and what is inside only if its line is still too long. Numbers of a list fill their lines. Nothing else breaks: texts with what is in their holes, comments, types in `<...>`,
+  operators, and blocks of macros with `@fmt(raw)`. A comment behind the code does not count.
 * `@fmt` before a macro [decides about the blocks of its calls](syntax.md#attributes), whatever the project wants.
 * `handlers` and `calls` make a project consistent, and never change what the code does. `water fmt` knows no types, so it looks up each name in the file, in all modules that it
   imports, and in the library. It leaves the code as it is if one of the imports is missing, if functions with the same name differ in what counts here, if a comment or a line break
