@@ -71,8 +71,9 @@ fixes things.
 * In a hole of a raw text, such as `html!:`, an `if` with a block can have an `else`. A macro sees each `else` as a further group in the braces of the hole.
 * `water fmt` formats raw text on a line that continues another one, also with blocks in its holes. It left such files alone.
 * `c_libs:` in `project.water` names C libraries: downloaded with a checksum or commit, from a folder of the project, or installed. Water compiles their C files
-  itself, in the sandbox of the operating system. `water fetch` downloads them, and is the only command that downloads anything. See
-  [docs/c.md](docs/c.md#libraries-of-a-project).
+  itself, in the sandbox of the operating system. `copies` gives a file the name that a build script would give it. `water fetch` downloads them,
+  and is the only command that downloads anything. See [docs/c.md](docs/c.md#libraries-of-a-project).
+* The names of programs in `bins:` can have a `-`.
 * Programs are smaller, because the linker leaves out the parts of the runtime that they do not use: hello world has 91 KiB, and 73 KiB with `--release`, in place of 157 and
   155 on ARM Linux. With `--debug`, everything stays in.
 * `water run --profile` runs a program at almost full speed and says which functions and lines take the most time, with a file for `go tool pprof` and

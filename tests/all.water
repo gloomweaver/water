@@ -223,6 +223,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "deep" -> deep(j, set, w)
     "project" -> in_project(j, set, w)
     "archive" -> fetched(j, set)
+    "zip" -> fetched(j, set)
     "c library" -> with_c(set)
     "old" -> old_system(j, set)
     "inside" -> inside(j, set)
@@ -738,6 +739,29 @@ fn record(text: Str) -> Str:
 fn extended(text: Str) -> Str:
   entry("more", "x", text, octal(text.len(), 11))
 
+# A zip archive. Each file has its name, what is in it, and its kind on Unix: 8 for a file, 4 for a folder, 10 for a link.
+struct Zipped:
+  name: Str
+  data: Str
+  kind: Int = 8
+  packed: Bool = true
+  size: Int = -1  # what the archive says, if that is not true
+fn low(n: Int, bytes: Int) -> Str:
+  var out: [U8] = []
+  for k in 0..bytes:
+    out.push!(U8.wrap(n >> 8 * k))
+  out.text()
+fn zip(files: [Zipped]) -> Str:
+  var out = ""
+  var list = ""
+  for f in files:
+    let body = if f.packed then gzip.Writer(format: gzip.DEFLATE).pack(f.data) else f.data
+    let sizes = low(Int(gzip.Check.new(gzip.GZIP).crc(f.data)), 4) + low(body.len(), 4) + low(if f.size < 0 then f.data.len() else f.size, 4) + low(f.name.len(), 2)
+    let how = low(0, 2) + low(if f.packed then 8 else 0, 2) + low(0, 4)
+    list += "PK\x01\x02" + low(3 * 256 + 20, 2) + low(20, 2) + how + sizes + low(0, 8) + low(f.kind << 28, 4) + low(out.len(), 4) + f.name
+    out += "PK\x03\x04" + low(20, 2) + how + sizes + low(0, 2) + f.name + body
+  out + list + "PK\x05\x06" + low(0, 4) + low(files.len(), 2) + low(files.len(), 2) + low(list.len(), 4) + low(out.len(), 4) + low(0, 2)
+
 # `src` is the archive before it is packed, and `want` what `water fetch` says about it.
 fn c_libs(jobs: inout [Job]):
   let end = "\0".repeat(1024)
@@ -770,6 +794,31 @@ fn c_libs(jobs: inout [Job]):
     ["no archive", "hello", "cannot unpack `lib`: this is not a tar archive"]
   ]:
     jobs.push!(Job(kind: "archive", name: c[0], src: c[1], want: c[2]))
+  let first = Zipped(name: "top/a.c", data: "int a(void) {{ return 1; }}\n".repeat(50))
+  let fine = zip([first])
+  let broken = "cannot unpack `lib`: the zip archive is damaged"
+  for c in [
+    ["a good one", zip([Zipped(name: "top/", data: "", kind: 4, packed: false), first, Zipped(name: "top/b/c.c", data: "x", packed: false)]), "unpacked 2 files"],
+    ["a comment at the end", fine[0..fine.len() - 2] + low(5, 2) + "hello", "unpacked 1 file"],
+    ["links are left out", zip([first, Zipped(name: "top/x", data: "/etc", kind: 10)]), "unpacked 1 file, left out 1 link"],
+    ["a file through a link", zip([first, Zipped(name: "top/x", data: "/etc", kind: 10), Zipped(name: "top/x/evil", data: "x")]), refused + "two entries with the name \"top/x\""],
+    ["a path outside", zip([first, Zipped(name: "top/../../evil", data: "x")]), refused + "a path that leads out of its folder: \"top/../../evil\""],
+    ["an absolute path", zip([first, Zipped(name: "/tmp/evil", data: "x")]), refused + "an absolute path: \"/tmp/evil\""],
+    ["a backslash", zip([first, Zipped(name: "top\\..\\evil", data: "x")]), refused + "a name with a control character or a backslash: \"top\\\\..\\\\evil\""],
+    ["names that differ in one letter's size", zip([first, Zipped(name: "top/A.c", data: "x")]), refused + "names that are the same on some systems: \"top/a.c\" and \"top/A.c\""],
+    ["a pipe", zip([first, Zipped(name: "top/pipe", data: "", kind: 1)]), refused + "something that is neither a file nor a folder: \"top/pipe\""],
+    ["more than it says", zip([first, Zipped(name: "top/b", data: "x".repeat(100000), size: 10)]), "cannot unpack `lib`: the result is longer than 10 bytes"],
+    ["less than it says", zip([first, Zipped(name: "top/b", data: "x", size: 10)]), broken],
+    ["a size that is too large", zip([first, Zipped(name: "top/b", data: "x", size: 2147483648)]), refused + "more than 1 GiB"],
+    ["other bytes than it says", zip([Zipped(name: "top/a.c", data: "one", packed: false)]).replace("one", "two"), broken],
+    ["two names for a file", fine[0..36] + "b" + fine[37..fine.len()], broken],
+    ["without a start", fine[1..fine.len()], "cannot unpack `lib`: this has to be a `.tar.gz` or a `.zip`, but it is neither of the two"],
+    ["without an end", fine[0..fine.len() - 1], broken],
+    ["nothing in it", zip([]), refused + "no files"],
+    ["a page", "<html>", "cannot unpack `lib`: this has to be a `.tar.gz` or a `.zip`, but it is neither of the two"],
+    ["bzip2", "BZh91AY", "cannot unpack `lib`: this has to be a `.tar.gz` or a `.zip`, but it is packed with bzip2"]
+  ]:
+    jobs.push!(Job(kind: "zip", name: c[0], src: c[1], want: c[2]))
   jobs.push!(Job(kind: "c library", name: "from its download to a program"))
 
 # In place of `curl`: a program that gives out files of the folder `$SERVED`
@@ -787,14 +836,14 @@ fn water_in(dir: Str, set: Setup, args: [Str], sys: cap System) -> Output | Fail
   sys.proc.capture(command, "")
 fn c_project(dir: Str, packed: Str, lines: Str, sys: cap System) -> () | Fail:
   path.make_dirs(dir + "/.git")?
-  sys.fs.write(dir + "/lib.tar.gz", packed)?
-  sys.fs.write(dir + "/project.water", "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    url: \"https://example.com/lib.tar.gz\"\n    sources: [\"*.c\"]\n{lines}")?
+  sys.fs.write(dir + "/download", packed)?
+  sys.fs.write(dir + "/project.water", "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    url: \"https://example.com/download\"\n    sources: [\"*.c\"]\n{lines}")?
 fn sum_line(packed: Str) -> Str:
   "    sha256: \"{encoding.hex(crypto.sha256(packed))}\"\n"
 fn fetched(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   # Each has a checksum of its own, and so a place of its own in the cache.
-  let dir = "{set.dir}/archive-" + j.name.replace(" ", "-").replace("'", "")
-  let packed = gzip.pack(j.src)
+  let dir = "{set.dir}/{j.kind}-" + j.name.replace(" ", "-").replace("'", "")
+  let packed = if j.kind == "zip" then j.src else gzip.pack(j.src)
   c_project(dir, packed, sum_line(packed))?
   let o = water_in(dir, set, ["fetch"])?
   let left = sys.fs.info("{set.dir}/c-cache/water/c/{encoding.hex(crypto.sha256(packed))}").has_value()
@@ -854,6 +903,26 @@ fn with_c(set: Setup, sys: cap System) -> Str | Fail:
     return "  a header with the name of the library's: want 255 17, got {o.out}{o.err}" if o.out != "255 17\n"
   sys.fs.remove(dir + "/a.h")?
   sys.fs.write(dir + "/main.water", "#import \"a.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.a()))\n")?
+  # Files that have to be copied under another name first, in and next to what includes them, and files that are left out
+  let named = "a.h.generic -> a.h\", \"src/config.h.generic -> src/config.h\", \"src/table.c.dist -> src/x_table.c"
+  let raw = gzip.pack(file("top/a.h.generic", "#include \"more.h\"\n") + file("top/more.h", "int a(void);\n") + file("top/src/config.h.generic", "#define N 6\n") + file("top/src/x_a.c", "#include \"config.h\"\nextern int table;\nint a(void) {{ return N * table; }}\n") + file("top/src/table.c.dist", "#include \"inner.h\"\nint table = INNER;\n") + file("top/src/inner.h", "#define INNER 7\n") + file("top/src/x_part.c", "this is no C file\n") + file("top/src/x_test.c", "int main(void) {{ return 1; }}\n") + end)
+  let all = "    copies: [\"{named}\"]\n{sum_line(raw)}"
+  let less = "\"src/x_*.c\", \"!src/x_part.c\", \"!src/*_test.c\""
+  for step in [
+    ["fetch", all, less, "unpacked 8 files"],
+    ["run", all, less, "42\n"],
+    ["run --backend=llvm", all, less, "42\n"],
+    ["run", all, "\"src/x_*.c\"", "x_part.c:1:1: error"],
+    ["run", all, less + ", \"!src/y.c\"", "`sources` of `lib` leaves out `src/y.c`, but there is no such file in it"],
+    ["run", all, "\"src/x_a.c\", \"!src/*.c\"", "`sources` of `lib` leaves out all files"],
+    ["run", all.replace("a.h.generic ->", "b.h ->"), less, "`lib` has no file `b.h`, which `copies` names"],
+    ["run", all.replace("-> a.h", "-> more.h"), less, "`lib` already has a file `more.h`, so `copies` cannot make it"]
+  ]:
+    c_project(dir, raw, step[1])?
+    let text = sys.fs.read(dir + "/project.water")?
+    sys.fs.write(dir + "/project.water", text.replace("\"*.c\"", step[2]))?
+    let o = water_in(dir, set, step[0].split(" "))?
+    return "  {step[0]} with copies: want {step[3]}\n  got {o.code} {o.out}{o.err}" if not (o.out + o.err).contains(step[3])
   # Code of the project itself, which is compiled again when it changes
   let own = "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    path: \"own\"\n    sources: [\"src/a*.c\"]\n"
   sys.fs.write(dir + "/project.water", own)?
@@ -863,6 +932,16 @@ fn with_c(set: Setup, sys: cap System) -> Str | Fail:
     sys.fs.write(dir + "/own/src/a1.c", "int a(void) {{ return {n}; }}\n")?
     let o = water_in(dir, set, ["run"])?
     return "  own code: want {n}, got {o.out}{o.err}" if o.out != n + "\n"
+  # A copy changes with its file, and a link cannot bring in a file from outside.
+  sys.fs.write(dir + "/project.water", own + "    copies: [\"a.h.in -> b.h\"]\n")?
+  sys.fs.write(dir + "/main.water", "#import \"b.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(c.B))\n")?
+  for n in ["5", "6"]:
+    sys.fs.write(dir + "/own/a.h.in", "#define B {n}\n")?
+    let o = water_in(dir, set, ["run"])?
+    return "  a copy of own code: want {n}, got {o.out}{o.err}" if o.out != n + "\n"
+  sys.proc.run(["ln", "-sf", "../secret.h", dir + "/own/a.h.in"])?
+  let out = water_in(dir, set, ["run"])?
+  return "  a copy of a file from outside: {out.out}{out.err}" if not out.err.contains("`lib`: `a.h.in` in `copies` leads out of the library")
   ""
 
 # ------------------------------------------------------------- editors

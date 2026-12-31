@@ -1,7 +1,7 @@
 # Checks and unpacks an archive that nobody has looked at yet. `water fetch` builds this program when it needs it, and starts it in a new
 # folder with the file `archive` in it. The operating system holds it to that folder.
 #
-#   unpack CHECKSUM    a packed archive with this SHA-256. With `-`, it only prints the one that it has
+#   unpack CHECKSUM    a tar archive packed with gzip, or a zip archive, with this SHA-256. With `-`, it only prints the one that it has
 #   unpack tar         an archive that is not packed, and has been checked
 #
 # It writes to `out/`, and prints `sum CHECKSUM` and `done FILES LINKS`.
@@ -28,10 +28,19 @@ fn run(want: Str, out: cap Stdio, fs: cap Fs.limit(read: ["archive", "out/**"], 
     let sum = encoding.hex(crypto.sha256(fs.read("archive")?))
     out.print("sum {sum}")
     return 0 if sum != want
+  var all = Archive(packed: want != "tar", from: gzip.Reader(max: MAX_SIZE))
   let file = fs.open("archive")?
-  with raw: io.Source = io.FileSource(file: file, fs: fs)
-  var all = Tar(packed: want != "tar", from: gzip.Reader(max: MAX_SIZE))
-  all.unpack!(raw)?
+  let start = fs.read_part(file, 6)?
+  fs.close(file)
+  if want == "tar" or start.len() > 1 and start[0] == 0x1f and start[1] == 0x8b:
+    let again = fs.open("archive")?
+    with raw: io.Source = io.FileSource(file: again, fs: fs)
+    all.unpack!(raw)?
+  else if start.starts_with("PK"):
+    all.unzip!(fs.read("archive")?)?
+  else:
+    let what = if start.len() == 6 and start[1..6] == "7zXZ\0" then "it is packed with xz" else if start.starts_with("BZh") then "it is packed with bzip2" else "it is neither of the two"
+    return Bad(msg: "this has to be a `.tar.gz` or a `.zip`, but {what}")
   out.print("done {all.files} {all.links}")
   0
 
@@ -43,7 +52,7 @@ struct Seen:
   path: Str
   kind: Int
 
-struct Tar:
+struct Archive:
   packed: Bool
   from: gzip.Reader
   buf: Str = ""
@@ -135,6 +144,63 @@ struct Tar:
         return Bad(msg: "the archive has something that is neither a file nor a folder: {shown(full)}")
     if self.files == 0 then Bad(msg: "the archive has no files") else ()
 
+  # A zip archive has a list of its files at the end, and each file has a header of its own. Both have to say the same.
+  fn unzip(self: inout Self, data: Str, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
+    let bad = Bad(msg: "the zip archive is damaged")
+    let end = zip_end(data) else:
+      return bad
+    let many = pair(data, end + 10)
+    return Bad(msg: "the archive has more than {MAX_ENTRIES} entries, or needs the larger kind of zip, which Water cannot unpack") if many == 65535 or four(data, end + 12) == 0xffffffff or four(data, end + 16) == 0xffffffff
+    var at = four(data, end + 16)
+    return bad if at + four(data, end + 12) != end or pair(data, end + 4) != 0 or pair(data, end + 8) != many
+    for _ in 0..many:
+      return bad if at + 46 > end or data[at..at + 4] != "PK\x01\x02"
+      let made = pair(data, at + 4)
+      let flags = pair(data, at + 8)
+      let how = pair(data, at + 10)
+      let packed = four(data, at + 20)
+      let size = four(data, at + 24)
+      let name_end = at + 46 + pair(data, at + 28)
+      let next = name_end + pair(data, at + 30) + pair(data, at + 32)
+      return bad if next > end
+      let full = data[at + 46..name_end]
+      let path = checked(full)?
+      # Unix has the kind of a file in the upper half.
+      let kind = if made >> 8 == 3 or made >> 8 == 19 then pair(data, at + 40) >> 12 else 0
+      let own = four(data, at + 42)
+      let crc = four(data, at + 16)
+      at = next
+      return Bad(msg: "the archive has a file with a password: {shown(full)}") if flags & 1 != 0
+      if full.ends_with("/") or kind == 4:
+        return Bad(msg: "the archive has a folder with content: {shown(full)}") if size != 0
+        if path != "":
+          self.folder!(path)?
+        continue
+      if kind == 10:
+        self.add!(path, LINK)?
+        self.links += 1
+        continue
+      return Bad(msg: "the archive has something that is neither a file nor a folder: {shown(full)}") if kind != 0 and kind != 8
+      return Bad(msg: "the archive has more than 1 GiB") if size > MAX_SIZE - self.total
+      return bad if own + 30 > end or data[own..own + 4] != "PK\x03\x04" or pair(data, own + 8) != how
+      let from = own + 30 + pair(data, own + 26)
+      return bad if from > end or data[own + 30..from] != full
+      let begin = from + pair(data, own + 28)
+      return bad if begin + packed > end
+      let body = data[begin..begin + packed]
+      return Bad(msg: "the archive has a file that is packed in an unusual way: {shown(full)}") if how != 0 and how != 8
+      let text = if how == 0 then body else gzip.Reader(max: size, format: gzip.DEFLATE).unpack(body)?
+      return bad if text.len() != size or Int(gzip.Check.new(gzip.GZIP).crc(text)) != crc
+      let above = path[0..last_slash(path)]
+      if above != "":
+        self.folder!(above)?
+      self.add!(path, FILE)?
+      self.files += 1
+      self.total += size
+      fs.write("out/" + path, text)?
+    return bad if at != end
+    if self.files == 0 then Bad(msg: "the archive has no files") else ()
+
   # Makes a folder and those above it.
   fn folder(self: inout Self, path: Str, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
     let old = self.seen.get(path.lower())
@@ -182,6 +248,18 @@ fn shown(path: Str) -> Str:
 
 fn until_zero(s: Str) -> Str:
   s[0..s.find("\0") ?? s.len()]
+# Two and four bytes of a zip archive, the lowest first
+fn pair(s: Str, i: Int) -> Int:
+  Int(s[i]) + Int(s[i + 1]) * 256
+fn four(s: Str, i: Int) -> Int:
+  pair(s, i) + pair(s, i + 2) * 65536
+# Where the last part of a zip archive starts. Only a comment can follow it.
+fn zip_end(s: Str) -> Int?:
+  var i = s.len() - 22
+  while i >= max(0, s.len() - 22 - 65535):
+    return i if s[i] == U8('P') and s[i..i + 4] == "PK\x05\x06" and i + 22 + pair(s, i + 20) == s.len()
+    i -= 1
+  None
 # The sum of all bytes, with spaces in place of the sum itself
 fn is_header(h: Str) -> Bool:
   var sum = 0

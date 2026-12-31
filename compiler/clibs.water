@@ -20,17 +20,23 @@ fn home(x: CLib, dir: Str, cache: Str) -> Str:
 fn is_download(x: CLib) -> Bool:
   x.kind == manifest.C_URL or x.kind == manifest.C_GIT
 
-# What the C compiler needs to read the headers of a library, and to link it if it is installed
-fn options(x: CLib, dir: Str, cache: Str, sys: cap System) -> [Str] | IoError:
+# What the C compiler needs to read the headers of a library, and to link it if it is installed. `copies` is a folder of its own
+# for the ones that the library has, and `id` is for making it.
+fn options(x: CLib, dir: Str, cache: Str, copies: Str, id: Str, sys: cap System) -> [Str] | IoError:
   return installed(x)?.flags if x.kind == manifest.C_SYSTEM
   return bad("`{x.name}` has no checksum; run `water fetch`, which prints it") if x.pin == "" and x.kind == manifest.C_URL
   let at = home(x, dir, cache)
   return bad(if is_download(x) then "`{x.name}` is not downloaded; run `water fetch`" else "`{x.name}`: there is no folder {at}") if not there(at, sys.fs)
+  copy_for_headers(x, at, copies, id)?
   var out: [Str] = []
   for i in x.include:
     let p = path.clean(path.join(at, i))
-    return bad("`{x.name}` has no folder `{i}`, which `include` names") if not there(p, sys.fs)
-    out.push!("-I" + p)
+    let has = there(p, sys.fs)
+    return bad("`{x.name}` has no folder `{i}`, which `include` names") if not has and not has_copy(x, i)
+    if has_copy(x, i):
+      out.push!("-I" + path.clean(path.join(copies, i)))
+    if has:
+      out.push!("-I" + p)
   for d in x.defines:
     out.push!("-D" + d)
   out
@@ -38,8 +44,65 @@ fn options(x: CLib, dir: Str, cache: Str, sys: cap System) -> [Str] | IoError:
 fn own_defines(header: Str, all: [CLib], dir: Str, cache: Str, fs: cap Fs) -> [Str]:
   for x in all:
     for i in x.include:
-      return x.defines.map(d => "-D" + d) if there(path.join(path.join(home(x, dir, cache), i), header))
+      return x.defines.map(d => "-D" + d) if there(path.join(path.join(home(x, dir, cache), i), header)) or is_copy(x, path.join(i, header))
   []
+
+# ------------------------------------------------------------- copies
+
+fn is_copy(x: CLib, file: Str) -> Bool:
+  x.copies.map(c => c.to).contains(path.clean(file))
+# Whether a copy is in this folder or below it
+fn has_copy(x: CLib, folder: Str) -> Bool:
+  let f = path.clean(folder)
+  for c in x.copies:
+    return true if f == "." or c.to.starts_with(f + "/")
+  false
+# The folder of a file, or `.`
+fn above(file: Str) -> Str:
+  let i = path.last(file)
+  if i == 0 then "." else file[0..i - 1]
+# Makes the folder `to` with the copies for `#import`, unless it is there and right. The library itself never changes, because other projects
+# use the same download.
+fn copy_for_headers(x: CLib, at: Str, to: Str, id: Str, fs: cap Fs) -> () | IoError:
+  return if x.copies.is_empty()
+  let texts = copy_texts(x, at)?
+  return if has_copies(x, texts, to)
+  let new = path.join(above(to), "new-" + id)
+  let done = write_copies(x, texts, new)
+  if not (done is IoError):
+    remove_all(to)
+    let _ = fs.rename(new, to)
+  remove_all(new)
+  done?
+  # Another compiler can have been quicker.
+  if has_copies(x, texts, to) then () else bad("cannot write to {to}")
+fn has_copies(x: CLib, texts: [Str], dir: Str, fs: cap Fs) -> Bool:
+  for i in 0..texts.len():
+    return false if fs.read(path.join(dir, x.copies[i].to)).value_or("") != texts[i] or texts[i] == "" and not there(path.join(dir, x.copies[i].to))
+  true
+# What is in the files that `copies` names
+fn copy_texts(x: CLib, at: Str, fs: cap Fs) -> [Str] | IoError:
+  let root = fs.real_path(at) else(e):
+    return bad(e.msg)
+  var out: [Str] = []
+  for c in x.copies:
+    let real = fs.real_path(path.join(at, c.from)) else:
+      return bad("`{x.name}` has no file `{c.from}`, which `copies` names")
+    # The C compiler sees nothing outside of the library, so a link must not bring it in.
+    return bad("`{x.name}`: `{c.from}` in `copies` leads out of the library") if not real.starts_with(root + "/")
+    return bad("`{x.name}` already has a file `{c.to}`, so `copies` cannot make it") if there(path.join(at, c.to))
+    let text = fs.read(real) else(e):
+      return bad(e.msg)
+    out.push!(text)
+  out
+fn write_copies(x: CLib, texts: [Str], to: Str, fs: cap Fs) -> () | IoError:
+  for i in 0..texts.len():
+    let file = path.join(to, x.copies[i].to)
+    let _ = path.make_dirs(above(file)) else(e):
+      return bad(e.msg)
+    let _ = fs.write(file, texts[i]) else(e):
+      return bad(e.msg)
+  ()
 
 # ------------------------------------------------------------- installed libraries
 
@@ -70,7 +133,7 @@ fn installed(x: CLib, sys: cap System) -> Installed | IoError:
 
 # ------------------------------------------------------------- compiling
 
-# The C files that `sources` names, below the folder of the library
+# The C files that `sources` names, below the folder of the library, with the copies and without what has a `!`
 fn sources(x: CLib, at: Str, fs: cap Fs) -> [Str] | IoError:
   var out: [Str] = []
   for s in x.sources:
@@ -86,11 +149,25 @@ fn sources(x: CLib, at: Str, fs: cap Fs) -> [Str] | IoError:
         else if there(path.join(at, path.join(f, part))):
           next.push!(path.join(f, part))
       found = next
+    for c in x.copies:
+      if fits_path(c.to, s):
+        found.push!(c.to)
     return bad("`{x.name}` has no file `{s}`, which `sources` names" + (if is_download(x) then ". Links in an archive are left out" else "")) if found.is_empty()
     for f in found:
       if not out.contains(f):
         out.push!(f)
-  out
+  for s in x.leave_out:
+    let n = out.len()
+    out = out.filter(f => not fits_path(f, s))
+    return bad("`sources` of `{x.name}` leaves out `{s}`, but there is no such file in it") if out.len() == n
+  if out.is_empty() then bad("`sources` of `{x.name}` leaves out all files") else out
+fn fits_path(file: Str, pattern: Str) -> Bool:
+  let a = path.clean(file).split("/")
+  let b = path.clean(pattern).split("/")
+  return false if a.len() != b.len()
+  for i in 0..a.len():
+    return false if not fits(a[i], b[i]) or a[i].starts_with(".") and a[i] != b[i]
+  true
 # Whether a name fits a pattern in which `*` stands for any letters
 fn fits(name: Str, pattern: Str) -> Bool:
   let parts = pattern.split("*")
@@ -111,19 +188,32 @@ fn commands(x: CLib, files: [Str], cc: Str) -> [Str]:
   for i in 0..files.len():
     # The C compiler has temporary files.
     var words = ["env", "TMPDIR=out", cc, "-O2", "-w"]
+    # A file finds what is next to it, whether it is a copy or not.
+    let next = above(files[i])
+    let copy = is_copy(x, files[i])
+    if copy:
+      words.push!("-iquote")
+      words.push!(path.join("src", next))
+    else if has_copy(x, next):
+      words.push!("-iquote")
+      words.push!(path.join(COPIES, next))
     for d in x.include:
+      if has_copy(x, d):
+        words.push!("-I" + path.join(COPIES, d))
       words.push!("-I" + path.join("src", d))
     for d in x.defines:
       words.push!("-D" + d)
     for f in x.flags:
       words.push!(f)
-    for w in ["-c", path.join("src", files[i]), "-o", object(i)]:
+    for w in ["-c", path.join(if copy then COPIES else "src", files[i]), "-o", object(i)]:
       words.push!(w)
     out.push!(words.join("\t"))
   out
 # The start of the name of a compiled library. The ones of the project's own code change often, so old ones are removed.
 const OWN = "libwater-own-"
 const MADE = "libwater-c-"
+# Where the copies are while a library is compiled
+const COPIES = "out/copies"
 fn object(i: Int) -> Str:
   "out/{i}.o"
 

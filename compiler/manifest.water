@@ -27,6 +27,8 @@ struct CLib:
   # The checksum of a download, the commit of a repository, or the version that an installed one has to begin with
   pin: Str = ""
   sources: [Str] = []
+  leave_out: [Str] = []  # what stands in `sources` with a `!`, without it
+  copies: [Copy] = []
   include: [Str] = []
   defines: [Str] = []
   flags: [Str] = []
@@ -34,6 +36,10 @@ const C_URL = 1
 const C_GIT = 2
 const C_PATH = 3
 const C_SYSTEM = 4
+# A file of a library that also gets another name
+struct Copy:
+  from: Str
+  to: Str
 # A name for text: `let NAME = "..."`, or what `env` found
 struct Value:
   name: Str
@@ -87,7 +93,7 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env)
             _:
               return bad(pos, "write `cap Name = Fs.limit(...)`; capabilities with functions belong into code")
       "project":
-        for x in section(g)?:
+        for x in section(g, false)?:
           let s = text_of(x)?
           match x.name.text:
             "name":
@@ -101,26 +107,27 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value], env: cap Env)
               return bad(x.name.pos, "a project has `name`, `version` and `main`, not `{x.name.text}`")
       "app":
         return bad(pos, "`app` stands here twice") if out.app.has_value()
-        out.app = entry("app", pos, section(g)?, "app", out.values)?
+        out.app = entry("app", pos, section(g, false)?, "app", out.values)?
       "bins" | "libs" | "macros":
-        for x in section(g)?:
+        for x in section(g, true)?:
           return bad(x.name.pos, "a name is followed by `:` and an indented block with `{if ks[0].text == "bins" then "main" else "caps"}`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
-          let e = entry(dotted(x), x.name.pos, lines(x.value[0])?, ks[0].text, out.values)?
+          let e = entry(dotted(x), x.name.pos, lines(x.value[0], false)?, ks[0].text, out.values)?
+          return bad(e.pos, "`{e.name}` is a name for code, so it has no `-`") if ks[0].text != "bins" and e.name.contains("-")
           let all = if ks[0].text == "libs" then out.libs else if ks[0].text == "bins" then out.bins else out.macros
           return bad(e.pos, "`{e.name}` stands here twice") if all.map(y => y.name).contains(e.name)
           match ks[0].text:
             "libs" -> out.libs.push!(e)
             "macros" -> out.macros.push!(e)
             _:
-              return bad(e.pos, "the name of a program has no dots") if x.more.len() > 0
+              return bad(e.pos, "the name of a program has no dots") if e.name.contains(".")
               return bad(e.pos, "`{e.name}` does not say what its `main` is") if e.main == ""
               out.bins.push!(e)
       "c_libs":
-        for x in section(g)?:
+        for x in section(g, true)?:
           return bad(x.name.pos, "a name is followed by `:` and an indented block with `url`, `git`, `path` or `system`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
-          return bad(x.name.pos, "the name of a C library has no dots") if x.more.len() > 0
+          return bad(x.name.pos, "the name of a C library has no dots and no `-`") if x.more.len() > 0
           return bad(x.name.pos, "`{x.name.text}` stands here twice") if out.c_libs.map(y => y.name).contains(x.name.text)
-          out.c_libs.push!(c_lib(x.name, lines(x.value[0])?)?)
+          out.c_libs.push!(c_lib(x.name, lines(x.value[0], false)?)?)
       _:
         return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `let` and `cap`, not `{ks[0].text}`")
   distinct(out)?
@@ -140,28 +147,33 @@ fn found(all: [Value], name: Str) -> Str?:
     return v.text if v.name == name
   None
 
-# `name: value` in a section. The name of a macro in a library has dots.
+# `name: value` in a section. The name of a macro in a library has dots, and that of a program can have `-`.
 struct Line:
   name: Node
   more: [Node] = []
   value: [Node] = []
 fn dotted(x: Line) -> Str:
   x.name.text + x.more.map(n => n.text).join("")
-fn section(g: Node) -> [Line] | Error:
+# `names` says whether these are names that somebody chose. Others have neither dots nor `-`.
+fn section(g: Node, names: Bool) -> [Line] | Error:
   let ks = g.kids
   # The reader puts the block of `name:` behind the name.
-  if ks.len() == 2 and ks[1].kind == reader.BLOCK then lines(ks[1]) else bad(ks[0].pos, "`{ks[0].text}:` needs an indented block")
-fn lines(block: Node) -> [Line] | Error:
+  if ks.len() == 2 and ks[1].kind == reader.BLOCK then lines(ks[1], names) else bad(ks[0].pos, "`{ks[0].text}:` needs an indented block")
+fn lines(block: Node, names: Bool) -> [Line] | Error:
   var out: [Line] = []
   for g in block.kids:
     let ks = g.kids
     var i = 1
-    while i + 1 < ks.len() and ks[i].is_op(".") and ks[i + 1].kind == reader.ID:
+    while names and i + 1 < ks.len() and (ks[i].is_op(".") and ks[i + 1].kind == reader.ID or is_dash(ks, i)):
       i += 2
     let block_ = i < ks.len() and ks[i].kind == reader.BLOCK
     return bad(ks[0].pos, "expected `name: value`") if ks[0].kind != reader.ID or i >= ks.len() or not (block_ or ks[i].is_op(":"))
     out.push!(Line(name: ks[0], more: ks[1..i], value: ks[(if block_ then i else i + 1)..ks.len()]))
   out
+# Whether a `-` at `i` belongs to a name: nothing stands between it and what is around it.
+fn is_dash(ks: [Node], i: Int) -> Bool:
+  let next = ks[i + 1]
+  ks[i].is_op("-") and (next.kind == reader.ID or next.kind == reader.NUM and is_name(next.text)) and ks[i].pos.col == ks[i - 1].pos.col + ks[i - 1].text.len() and next.pos.col == ks[i].pos.col + 1
 fn text_of(x: Line) -> Str | Error:
   return bad(x.name.pos, "`{x.name.text}` needs a text") if x.value.len() != 1 or x.value[0].kind != reader.STR
   reader.unescape(x.value[0].text)
@@ -203,7 +215,6 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
         out.kind = if key == "url" then C_URL else if key == "git" then C_GIT else if key == "path" then C_PATH else C_SYSTEM
         let why = if out.kind < C_PATH then bad_address(out.from) else if out.kind == C_PATH then bad_path(out.from, false) else bad_name(out.from)
         return bad(pos, why) if why != ""
-        return bad(pos, "`url` needs a `.tar.gz` file; for a repository, write `git` and `rev`") if key == "url" and not (out.from.ends_with(".tar.gz") or out.from.ends_with(".tgz"))
       "sha256" | "rev" | "version":
         pinned = key
         out.pin = text_of(x)?
@@ -212,16 +223,34 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
           return bad(pos, "`sha256` needs the 64 digits of a SHA-256 checksum") if key == "sha256" and not is_hex(out.pin, 64)
           return bad(pos, "`rev` needs a whole commit with 40 digits; tags, branches and short commits can change") if key == "rev" and not is_hex(out.pin, 40)
       "sources" | "include":
-        let list = texts_of(x)?
-        for s in list:
+        var list: [Str] = []
+        for t in texts_of(x)?:
+          let not_this = key == "sources" and t.starts_with("!")
+          let s = if not_this then t[1..t.len()] else t
           let why = bad_path(s, key == "sources")
           return bad(pos, why) if why != ""
+          if not_this:
+            out.leave_out.push!(s)
+          else:
+            list.push!(s)
           if key == "sources":
             return bad(pos, "`{s}` is not a C file; `sources` takes names that end in `.c`, `.s` or `.S`") if not (s.ends_with(".c") or s.ends_with(".s") or s.ends_with(".S"))
         if key == "sources":
+          return bad(pos, "`sources` only says what to leave out") if list.is_empty()
           out.sources = list
         else:
           out.include = list
+      "copies":
+        for s in texts_of(x)?:
+          let parts = s.split(" -> ").map(p => p.trim())
+          return bad(pos, "`{s}` is not `FILE -> NEW NAME`") if parts.len() != 2 or parts.contains("")
+          for p in parts:
+            let why = bad_path(p, false)
+            return bad(pos, if why.contains("`*`") then "`*` is not possible in `copies`" else why) if why != ""
+          let to = path.clean(parts[1])
+          return bad(pos, "`{parts[1]}` is not the name of a file") if to == "." or parts[1].ends_with("/")
+          return bad(pos, "two copies have the name `{to}`") if out.copies.map(c => c.to).contains(to)
+          out.copies.push!(Copy(from: path.clean(parts[0]), to: to))
       "defines":
         out.defines = texts_of(x)?
         for s in out.defines:
@@ -232,7 +261,7 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
         for s in out.flags:
           return bad(pos, "`{s}` is not possible here; `flags` takes `-O...`, `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`") if not is_flag(s)
       _:
-        return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version`, and `sources`, `include`, `defines` and `flags`, not `{key}`")
+        return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version`, and `sources`, `include`, `copies`, `defines` and `flags`, not `{key}`")
   let k = out.kind
   return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if k == 0
   let fits = pinned == "" or pinned == "sha256" and k == C_URL or pinned == "rev" and k == C_GIT or pinned == "version" and k == C_SYSTEM

@@ -76,14 +76,17 @@ Each library comes from one place:
 
 | Line | Where from | Goes with |
 | --- | --- | --- |
-| `url:` | a `.tar.gz` over `https:` | `sha256:`. Without it, `water fetch` unpacks nothing and prints the line to add |
+| `url:` | a `.tar.gz` or `.zip` over `https:`. The address can have any ending | `sha256:`. Without it, `water fetch` unpacks nothing and prints the line to add |
 | `git:` | a repository over `https:` that everybody can read | `rev:`, a whole commit. Tags and branches can change, so they are errors |
 | `path:` | a folder of the project | |
 | `system:` | installed on the machine. `pkg-config` finds it, or else the linker | `version:`, if you want: the installed one has to begin with it |
 
-The first three are compiled from `sources`. `*` stands for any part of a name. Without `sources`, a library has only headers.
+The first three are compiled from `sources`. `*` stands for any part of a name, and an entry with `!` leaves out what the others have:
+`["src/*.c", "!src/*_test.c"]`. Without `sources`, a library has only headers.
 
 * **`include`** has the folders with headers. Without it, that is the top folder of the library.
+* **`copies`** gives files a second name, for libraries that say "first copy this file": `["src/config.h.generic -> src/config.h"]`. Headers and `sources` then
+  find the new name as if it were in the library. The library itself stays as it is, and a name that it already has is an error.
 * **`defines`** are `NAME` or `NAME=value`, as after `-D`. They count for the C files, and for every header that the program imports. If two libraries define the same
   name, a header gets the value of the library that it belongs to, and a header of your own the last one.
 * **`flags`** takes `-O...` (`-O2` without it), `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`. Other flags could load or start something.

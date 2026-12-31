@@ -147,6 +147,7 @@ true     type     var      while    with
     (DETAILS, r"\| `water fetch` .*?\n", ""),
     (RULES, r"\* \*\*`c_libs`:\*\* .*?\n(?=\* |\n)", ""),
     (RULES, r"\* The C compiler is not in the sandbox when it reads.*?its result\.\n", "* The C compiler, which reads headers and links programs, is not in the sandbox.\n"),
+    (RULES, r", which can have `-` in it, as in `shop-worker`\.", "."),
     (RULES, r"`LOGNAME`, `PWD`,", "`LOGNAME`,"),
     (SYNTAX, r"\* \*\*Depth `\[choice\]`:\*\* .*?\n(?=\* |\n)", ""),
     (SYNTAX, r"\| `R017` .*?\n", ""),

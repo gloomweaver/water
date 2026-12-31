@@ -451,7 +451,9 @@ fn find_c_libs(l: inout Loader, sys: cap System) -> () | Error:
   let dir = cache() else(e):
     return fail("E136", l.project.c_libs[0].pos, e.msg)
   for x in l.project.c_libs:
-    let more = clibs.options(x, l.project.dir, dir) else(e):
+    let home = clibs.home(x, l.project.dir, dir)
+    let copies = path.join(dir, "c/copies-" + fnv(sys.fs.real_path(home).value_or(home) + "\n" + str(x.copies)))
+    let more = clibs.options(x, l.project.dir, dir, copies, unique()) else(e):
       return fail("E136", x.pos, e.msg)
     for f in more:
       l.flags.push!(f)
@@ -1266,17 +1268,19 @@ fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str
   let files_ = clibs.sources(x, home) else(e):
     return IoError(msg: "{dir}{PROJECT}: {e.msg}")
   let commands = clibs.commands(x, files_, cc)
+  let texts = clibs.copy_texts(x, home)?
   let own = x.kind == manifest.C_PATH
-  let key = fnv([real, if own then clibs.state(home, 0) else x.pin, version.out, commands.join("\n"), files.LOCKED].join("\n"))
+  let key = fnv([real, if own then clibs.state(home, 0) else x.pin, version.out, commands.join("\n"), str(x.copies), files.LOCKED].join("\n"))
   let name = (if own then clibs.OWN else clibs.MADE) + x.name + "-" + key
   let out = path.join(cache()?, "c/" + name + ".a")
   if not exists(out):
     let work = clibs.workshop(cache()?, unique())?
+    clibs.write_copies(x, texts, path.join(work, clibs.COPIES))?
     let done = compile_c(work, real, commands, unlocked)
     if done is IoError:
       clibs.remove_all(work)
-      # The path in the place of the link that the C compiler saw
-      let lines = done.msg.lines().map(s => if s.starts_with("src/") then path.join(home, s[4..s.len()]) else s)
+      # The path in the place of the link that the C compiler saw, and the name that `copies` gives
+      let lines = done.msg.lines().map(s => if s.starts_with("src/") then path.join(home, s[4..s.len()]) else s.replace(clibs.COPIES + "/", "copies: "))
       return IoError(msg: "the C library `{x.name}` does not compile:\n" + lines.join("\n"))
     rename(path.join(work, "out/all.a"), out)?
     clibs.remove_all(work)
