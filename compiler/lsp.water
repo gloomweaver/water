@@ -435,7 +435,7 @@ fn token_len(i: look.Index, p: Pos) -> Int:
 
 # ---- formatting
 
-fn formatted(st: State, file: Str, sys: cap driver.System) -> Json:
+fn formatted(st: State, file: Str, fs: cap Fs) -> Json:
   let old = st.docs[file].text
   # Text with an error stays as it is. The error is on the screen already.
   let new = fmt.format(old, driver.known_rules(file, old, texts(st))) else:
@@ -705,18 +705,18 @@ fn family(v: View, t: Int) -> Str:
     _ -> ""
 
 # Where a file of the program is. The standard library is part of the compiler, so its files are written down to be read.
-fn uri_in(st: State, v: View, file: Int, sys: cap driver.System) -> Str:
+fn uri_in(st: State, v: View, file: Int, fs: cap Fs) -> Str:
   let source = v.x.l.sources[file]
   return st.docs[source.path].uri if st.docs.has(source.path)
   return uri_of(source.path) if source.path.starts_with("/") or st.cache == ""
   let p = path.join(st.cache, source.path)
-  if sys.fs.read(p).value_or("") != source.text:
+  if fs.read(p).value_or("") != source.text:
     path.make_dirs(path.parent(p)) ?? ()
-    sys.fs.write(p, source.text) ?? ()
+    fs.write(p, source.text) ?? ()
   uri_of(p)
-fn location(st: State, v: View, p: Pos, len: Int, sys: cap driver.System) -> Json:
+fn location(st: State, v: View, p: Pos, len: Int, fs: cap Fs) -> Json:
   obj([m("uri", s(uri_in(st, v, p.file))), m("range", range(v.i, p, len))])
-fn definition(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
+fn definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
   let t = target(v.i, p) else:
     return Json()
   return Json() if t.def < 0
@@ -725,7 +725,7 @@ fn definition(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
     let home = if d.at >= 0 then v.x.l.homes[d.at] else -1
     return location(st, v, Pos(file: home, line: 1, col: 1), 0) if home >= 0
   location(st, v, d.pos, look.width(d.name))
-fn type_definition(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
+fn type_definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
   let t = target(v.i, p) else:
     return Json()
   let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
@@ -733,7 +733,7 @@ fn type_definition(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
   var out = []
   add_types(st, v, ty, &out)
   list(out)
-fn add_types(st: State, v: View, t: Int, out: inout [Json], sys: cap driver.System):
+fn add_types(st: State, v: View, t: Int, out: inout [Json], fs: cap Fs):
   let i = v.x.g.ts.all[t]
   match i.kind:
     types.STRUCT | types.CAP:
@@ -1025,7 +1025,7 @@ fn everywhere(st: State, v: View, def: Int, whole: Bool, sys: cap driver.System)
         if e is Int:
           collect(st, w, e, whole, &seen, &out)
   out
-fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>, out: inout [Found], sys: cap driver.System):
+fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>, out: inout [Found], fs: cap Fs):
   for k in 0..v.x.l.sources.len():
     let p = v.x.l.sources[k].path
     continue if seen.has(p)
@@ -1342,7 +1342,7 @@ const LIBRARY = "bytes cli http io json mem path random"
 
 # ---- repairs for warnings
 
-fn actions(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
+fn actions(st: State, file: Str, p: Json, fs: cap Fs) -> Json:
   let uri = st.docs[file].uri
   let lines = st.docs[file].text.split("\n")
   var out = []
@@ -1373,7 +1373,7 @@ fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
 # `changes` has a list of edits for each file.
 fn repair(title: Str, changes: [json.Member], d: Json) -> Json:
   obj([m("title", s(title)), m("kind", s("quickfix")), m("isPreferred", b(true)), m("diagnostics", list([d])), m("edit", obj([m("changes", obj(changes))]))])
-fn edits_of(st: State, v: View, edits: [look.Edit], sys: cap driver.System) -> [json.Member]:
+fn edits_of(st: State, v: View, edits: [look.Edit], fs: cap Fs) -> [json.Member]:
   var out = []
   for k in 0..v.x.l.sources.len():
     let own = edits.filter(e => e.pos.file == k)
