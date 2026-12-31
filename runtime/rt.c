@@ -1282,7 +1282,7 @@ typedef struct Scope { Catch *in; pthread_mutex_t lock; Line ended; int64_t runn
 // Stands at the top of its own stack.
 typedef struct Task {
   struct Task *next; void *sp; char *low; Scope *in; struct Pool *pool; int64_t id; void (*run)(Fn *); Fn f; int quiet, last; _Atomic(struct Held *) held;
-  int64_t conn; struct Desc *desc; int fd, again, why; int64_t limit;  // for a task that has a connection, see `rt_net_again`
+  int64_t conn; struct Desc *desc; int fd, again, why, keeps; int64_t limit;  // for a task that has a connection, see `rt_net_again`
   char mine[offsetof(Here, runner_)];
 #ifdef FIBER_ASAN
   void *fake;
@@ -1901,10 +1901,10 @@ static int task_sleep(int64_t ns) {
 
 // These are never given back, only used again, so that a late event finds one. At worst it makes somebody try once more.
 typedef struct Desc {
-  pthread_mutex_t lock; Line line[2]; int ready[2]; int added, closed; Poll *poll; struct Desc *next, *all;
+  pthread_mutex_t lock; Line line[2]; int ready[2]; int added; _Atomic int closed; Poll *poll; struct Desc *next, *all;
   _Atomic int over, dry;  // the other side sends nothing more; and the last read took all there was, so the next one has to wait first
   // Whoever waits for reading, and until when. `late` says that the time was up. `timer` fires at that time or before it.
-  Wait *reader; int64_t until; int late; Timer timer;
+  Wait *_Atomic reader; int64_t until; int late; Timer timer;
   // While a task waits without a stack, see `rt_net_again`, this stands for it. It has no `sp`.
   Task stub; Wait wait; Held held;
 } Desc;
@@ -2054,7 +2054,7 @@ static NOINLINE int again_wait(Task *t) {
   if (!desc_added(d, t->fd) || d->closed || d->over) return 0;
   // An event may be older than the last read.
   if (d->ready[0]) { d->ready[0] = 0; if (recv(t->fd, &c, 1, MSG_PEEK | MSG_DONTWAIT) >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) return 0; }
-  Task *s = &d->stub; s->in = t->in; s->run = t->run; s->f = t->f; s->quiet = t->quiet; s->last = t->last; s->conn = t->conn; s->held = 0;
+  Task *s = &d->stub; s->in = t->in; s->run = t->run; s->f = t->f; s->quiet = t->quiet; s->last = t->last; s->conn = t->conn; s->fd = t->fd; s->limit = t->limit; s->held = 0;
   d->wait = (Wait){.task = s}; line_add(&d->line[0], &d->wait);
   Catch *k = t->in->in; if (!k && !stoppable) d->held = (Held){0}; else if (hold_in(&d->held, &d->line[0], &d->lock, &d->wait, k, t->quiet, t->last)) return -1;
   desc_until(d, &d->wait, t->limit > 0 ? rt_clock_mono() + t->limit : INT64_MAX); return 1;
@@ -2062,7 +2062,7 @@ static NOINLINE int again_wait(Task *t) {
 static void task_main(Task *t);
 static Task *stub_task(Task *s) {
   Task *t = stack_new(); char *low = t->low; memset(t, 0, sizeof *t); t->low = low;
-  t->in = s->in; t->run = s->run; t->f = s->f; t->quiet = s->quiet; t->last = s->last; t->conn = s->conn; t->desc = (Desc *)((char *)s - offsetof(Desc, stub));
+  t->in = s->in; t->run = s->run; t->f = s->f; t->quiet = s->quiet; t->last = s->last; t->conn = s->conn; t->fd = s->fd; t->limit = s->limit; t->desc = (Desc *)((char *)s - offsetof(Desc, stub));
   t->sp = first_frame((char *)t, t, task_main, rt_task_entry); return t;
 }
 
@@ -2212,8 +2212,13 @@ static NOINLINE int64_t sock_add(int fd, int *wake, char kind) {
   pthread_mutex_unlock(&t->lock);
   return id;
 }
+// The task that runs here, if it is the one of this connection and holds its socket from one request to the next. That saves it the lock of
+// the table each time. Others can still close the socket: then `desc` says so, and it goes away when the task gives it back.
+static NOINLINE Task *keeper(int64_t id) { Runner *w = runner(); Task *t = w ? w->now : 0; return t && t->keeps && t->conn == id ? t : 0; }
 // Returns a copy that stays usable until `sock_put`, or one with `fd` -1.
-static Sock sock_get(int64_t id, char kind) {
+static NOINLINE Sock sock_get(int64_t id, char kind) {
+  Task *of = kind == CONN ? keeper(id) : 0;
+  if (of) return (Sock){.id = id, .fd = of->desc->closed ? -1 : of->fd, .kind = CONN, .wake = {-1, -1}, .desc = of->desc, .ns = of->limit};
   Sock r = {0}; r.fd = -1;
   struct Socks *t = sock_lock(id);
   Sock *s = sock_at(t, id);
@@ -2238,7 +2243,8 @@ static void sock_close(Sock s) {
   }
   close(s.fd); desc_free(s.desc);
 }
-static void sock_put(int64_t id) {
+static NOINLINE void sock_put(int64_t id) {
+  if (keeper(id)) { end_here(); return; }
   int e = errno; Sock old = {0}; old.fd = -1;
   struct Socks *t = sock_lock(id);
   Sock *s = sock_at(t, id);
@@ -2248,6 +2254,7 @@ static void sock_put(int64_t id) {
   errno = e; end_here();
 }
 void rt_net_close(int64_t id, int64_t kind) {
+  Task *of = kind == CONN ? keeper(id) : 0; if (of) { of->keeps = of->again = 0; sock_put(id); }
   Sock old = {0}; old.fd = -1;
   struct Socks *t = sock_lock(id);
   Sock *s = sock_at(t, id);
@@ -2302,6 +2309,7 @@ static struct addrinfo *resolve(Str *host, int64_t port, int flags) {
 // How long each wait for the other side may take
 static int64_t sock_limit(int64_t id, int64_t ns) {
   struct Socks *t = sock_lock(id); Sock *s = sock_at(t, id); if (s) s->ns = ns;
+  Task *of = keeper(id); if (of) of->limit = ns;
   pthread_mutex_unlock(&t->lock); return id;
 }
 static int64_t sock_end(Sock *s) { return s->ns > 0 ? rt_clock_mono() + s->ns : 0; }
@@ -2442,7 +2450,7 @@ void rt_net_read(Str *o, int64_t id, int64_t max) {
 static int again_ready(Task *t) {
   Sock s = sock_get(t->conn, CONN); if (s.fd < 0) return 0;
   if (s.tls) { sock_put(t->conn); return 0; }
-  t->desc = s.desc; t->fd = s.fd; t->limit = s.ns; return t->again = 1;  // `sock_put` comes when it begins again
+  t->desc = s.desc; t->fd = s.fd; t->limit = s.ns; t->keeps = 1; return t->again = 1;
 }
 void rt_net_write(int64_t id, Str *data) {
   may_end_now();
@@ -2972,20 +2980,21 @@ static void *thread_main(void *p) {
 }
 static void task_main(Task *t) {
   switched_in(t); Runner *r;
-  if (t->desc) { unhold(&t->desc->held); t->desc->reader = 0; t->why = t->desc->late ? 2 : 1; sock_put(t->conn); }
+  if (t->desc) { unhold(&t->desc->held); atomic_store_explicit(&t->desc->reader, 0, memory_order_relaxed); t->why = t->desc->late ? 2 : 1; t->keeps = 1; }
   for (int go = 1; go;) {
     t->again = 0;
-    if (!run_top(t->run, &t->f, t->in->in, t->quiet, t->last)) { if (t->again) sock_put(t->conn); go = -1; }
+    if (!run_top(t->run, &t->f, t->in->in, t->quiet, t->last)) go = -1;
     else if (!t->again) break;
     else {
       Desc *d = t->desc; pthread_mutex_lock(&d->lock); go = again_wait(t);
       if (go > 0) { leave_task(t); r = runner(); r->unlock = &d->lock; r->dead = t; switch_out(t, 1); }
       pthread_mutex_unlock(&d->lock); if (go < 0) unhold(&d->held);
-      sock_put(t->conn); t->why = 1; if (!go) { go = 1; continue; }
+      t->why = 1; if (!go) { go = 1; continue; }
     }
     if (t->conn) rt_net_close(t->conn, CONN);
     break;
   }
+  if (t->keeps) { t->keeps = 0; sock_put(t->conn); }
   leave_task(t); Scope *s = t->in; r = runner();
   pthread_mutex_lock(&s->lock);
   if (!--s->running) line_wake_all(&s->ended);

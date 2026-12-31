@@ -1,0 +1,102 @@
+# A task of `http.serve` keeps its socket from one request to the next. Here somebody else closes the connection while the handler still works.
+import std.http
+
+const ASK: Str = "GET / HTTP/1.1\r\nHost: x\r\n\r\n"
+
+struct Signs:
+  conns: Chan<Conn>  # what the server accepted
+  begun: Chan<()>  # a handler works
+  go: Chan<()>  # and may go on
+
+struct Pair:
+  a: Conn
+  b: Conn
+
+# The answer is in several pieces if the client is quick.
+fn answer(c: Conn, net: cap Net) -> Str | NetError:
+  var got = ""
+  while not got.ends_with("hello"):
+    let s = net.read(c, 1000)?
+    return got + "[closed]" if s.is_empty()
+    got += s
+  "hello"
+
+fn visit(l: Listener, way: Str, signs: Signs, net: cap Net) -> Str | NetError | ClosedErr:
+  let c = net.connect("127.0.0.1", l.port, 20.s)?
+  var said = ""
+  # From the second request on, the task has the socket.
+  for _ in 0..2:
+    net.write(c, ASK)?
+    signs.begun.recv()?
+    signs.go.send(())?
+    said += answer(c)? + " "
+  net.write(c, ASK)?
+  signs.begun.recv()?
+  let theirs = signs.conns.recv()?
+  let other = net.listen("127.0.0.1", 0)?
+  match way:
+    "close" -> net.close(theirs)
+    "twice":
+      net.close(theirs)
+      net.close(theirs)
+    _ -> net.finish(theirs)
+  # These would get the number of the socket if it was free already, and then the late answer.
+  var pairs = []
+  for _ in 0..8:
+    let a = net.connect("127.0.0.1", other.port, 20.s)?
+    let b = net.accept(other, 20.s)
+    if b is Conn:
+      pairs.push!(Pair(a: a, b: b))
+  said += answer(c)? + " "
+  signs.go.send(())?
+  # The next connection to the server gets its answer, so the one before is through with its own.
+  let next = net.connect("127.0.0.1", l.port, 20.s)?
+  net.write(next, ASK)?
+  signs.begun.recv()?
+  signs.go.send(())?
+  said += answer(next)? + " "
+  let _ = signs.conns.recv()?
+  net.close(next)
+  net.close(c)
+  var fine = 0
+  for p in pairs:
+    net.write(p.a, "to b")?
+    net.write(p.b, "to a")?
+    fine += Int(net.read(p.a, 1000)? == "to a" and net.read(p.b, 1000)? == "to b")
+    net.close(p.a)
+    net.close(p.b)
+  net.stop(other)
+  said + "{fine} others"
+
+fn main(io: cap Stdio, net: cap Net) -> () | NetError:
+  let real = net
+  for way in ["close", "twice", "finish"]:
+    let l = net.listen("127.0.0.1", 0)?
+    let signs = Signs(conns: Chan.new<Conn>(10), begun: Chan.new<()>(1), go: Chan.new<()>(1))
+    with scope = Scope.default()
+    scope.spawn(fn():
+      io.print("{way}: {visit(l, way, signs)}")
+      net.stop(l)
+    )
+    with net = Net:
+      fn accept(l: Listener, timeout: Int) -> Conn | None | NetError:
+        let c = real.accept(l, timeout)
+        if c is Conn:
+          let _ = signs.conns.send(c)
+        c
+      fn read(c: Conn, max: Int) -> Str | NetError:
+        real.read(c, max)
+      fn write(c: Conn, data: Str) -> () | NetError:
+        real.write(c, data)
+      fn finish(c: Conn):
+        real.finish(c)
+      fn close(c: Conn):
+        real.close(c)
+      fn stop(l: Listener):
+        real.stop(l)
+    with app = http.App:
+      fn handle(req: http.Request) -> http.Response:
+        let _ = signs.begun.send(())
+        let _ = signs.go.recv()
+        http.Response(body: "hello")
+    http.serve(l, http.Limits(tasks: 100, timeout: 20.s), app, net)?
