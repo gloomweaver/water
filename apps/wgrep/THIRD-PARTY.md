@@ -102,8 +102,8 @@ written authorization of the copyright holder.
 
 ## PCRE2
 
-Only the program `wgrep_pcre2` contains it, in version 10.46. This repository does not: `water fetch` downloads it from the
-[pcre2](https://github.com/BurntSushi/rust-pcre2) package for Rust, where it is as its authors made it. [PCRE2](https://github.com/PCRE2Project/pcre2) is under this license:
+Only the program `wgrep_pcre2` contains it, in version 10.46. This repository does not: `water fetch` downloads what its
+authors published. [PCRE2](https://github.com/PCRE2Project/pcre2) is under this license:
 
 ```text
 PCRE is a library of functions to support regular expressions whose syntax

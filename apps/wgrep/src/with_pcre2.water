@@ -1,5 +1,5 @@
 # `wgrep` with PCRE2, a library in C, for `-P`. Everything else is the program in `main.water`.
-#import "linked.h" as c
+#import "pcre2.h" as c
 import main as wgrep
 import pcre
 
@@ -28,7 +28,7 @@ impl pcre.Pcre for Linked:
       flags |= c.PCRE2_UTF | c.PCRE2_UCP | c.PCRE2_MATCH_INVALID_UTF
     var error: I32 = 0
     var at: U64 = 0
-    let code = c.pcre2_compile_8(bytes(pattern), pattern.len(), flags, &error, &at, how, ffi)
+    let code = c.pcre2_compile_8(ffi.view(pattern), pattern.len(), flags, &error, &at, how, ffi)
     return pcre.Wrong(msg: "PCRE2: error compiling pattern at offset {at}: {reason(Int(error), ffi)}") if code.is_null()
     # Where the system does not allow it, PCRE2 does without.
     let _ = c.pcre2_jit_compile_8(code, c.PCRE2_JIT_COMPLETE, ffi)
@@ -40,14 +40,11 @@ impl pcre.Pcre for Linked:
     c.pcre2_jit_stack_assign_8(context, None, c.pcre2_jit_stack_create_8(32768, STACK, None, ffi), ffi)
     pcre.Room(data: c.pcre2_match_data_create_from_pattern_8(p.code, None, ffi), context: context)
 
-  fn place(self, text: [U8]) -> CPtr:
-    if text.is_empty() then CPtr.null() else c.memchr(text, Int(text[0]), 1, self.ffi)
-
-  fn has_match(self, p: pcre.Pattern, room: pcre.Room, text: CPtr, len: Int) -> Bool | pcre.Wrong:
-    match_at(p, room, text, len, 0, self.ffi)? > 0
-  fn find(self, p: pcre.Pattern, room: pcre.Room, text: CPtr, len: Int, at: Int, n: Int) -> [Int] | pcre.Wrong:
+  fn has_match(self, p: pcre.Pattern, room: pcre.Room, text: Str) -> Bool | pcre.Wrong:
+    match_at(p, room, text, 0, self.ffi)? > 0
+  fn find(self, p: pcre.Pattern, room: pcre.Room, text: Str, at: Int, n: Int) -> [Int] | pcre.Wrong:
     let ffi = self.ffi
-    let r = match_at(p, room, text, len, at, ffi)?
+    let r = match_at(p, room, text, at, ffi)?
     return [] if r == 0
     let found = c.pcre2_get_ovector_pointer_8(room.data, ffi)
     var out: [Int] = []
@@ -56,16 +53,11 @@ impl pcre.Pcre for Linked:
     out
 
 # How many groups a match has, counted up to the last one that took part, or 0 for no match
-fn match_at(p: pcre.Pattern, room: pcre.Room, text: CPtr, len: Int, at: Int, ffi: cap Ffi.Unsafe) -> Int | pcre.Wrong:
-  let r = c.pcre2_match_8(p.code, text, len, at, 0, room.data, room.context, ffi)
+fn match_at(p: pcre.Pattern, room: pcre.Room, text: Str, at: Int, ffi: cap Ffi.Unsafe) -> Int | pcre.Wrong:
+  let r = c.pcre2_match_8(p.code, ffi.view(text), text.len(), at, 0, room.data, room.context, ffi)
   return pcre.Wrong(msg: "PCRE2: error matching: {reason(r, ffi)}") if r < 0 and r != c.PCRE2_ERROR_NOMATCH
   max(r, 0)
 
-fn bytes(s: Str) -> [U8]:
-  var out: [U8] = []
-  for i in 0..s.len():
-    out.push!(s[i])
-  out
 fn reason(code: Int, ffi: cap Ffi.Unsafe) -> Str:
   var text = Array<U8, 256>.new(0)
   let n = c.pcre2_get_error_message_8(code, &text, 256, ffi)
