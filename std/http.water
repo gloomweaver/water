@@ -15,9 +15,11 @@
 # task, so the handler cannot change variables:
 #
 #   with app = http.App:
-#     fn handle(req: http.Request) -> http.Response:
+#     fn handle(req):
 #       http.reply("hello\n", "text/plain")
-#   http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)?
+#   http.serve(net.listen("127.0.0.1", 8080)?, http.Limits())?
+#
+# The handler can also return an `HttpErr`, which the client gets as an answer with its status, headers and message.
 #
 # The client uses a new connection for each request. Bodies are held in memory as a whole. Redirects are not followed.
 
@@ -127,7 +129,7 @@ struct Response:
     self.with_header("Set-Cookie", text)
 
 cap App:
-  fn handle(req: Request) -> Response
+  fn handle(req: Request) -> Response | HttpErr
 
 fn reply(body: Str, kind: Str) -> Response:
   Response(headers: [Header(name: "Content-Type", value: kind)], body: body)
@@ -321,9 +323,13 @@ fn answer_all(line: Line, limits: Limits, count: Count, app: cap App, net: cap N
 const NO_LIMIT = 9223372036854775807
 # A crash in the handler ends only this request. The reason is for whoever runs the server, not for the client.
 fn guarded(req: Request, memory: Int, app: cap App) -> Response:
-  catch.limit(max_bytes: memory) app.handle(req) else(crash):
-    __crash_print<()>(crash.at, crash.msg)
-    return crashed()
+  let done = catch.limit(max_bytes: memory) app.handle(req)
+  match done:
+    r: Response -> r
+    e: HttpErr -> e.response()
+    crash: Crash:
+      __crash_print<()>(crash.at, crash.msg)
+      crashed()
 
 # The answer to a request whose handler crashed
 fn crashed() -> Response:

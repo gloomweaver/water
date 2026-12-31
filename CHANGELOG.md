@@ -18,6 +18,8 @@ fixes things.
   `project.water` can be as narrow, and stays the limit. Water writes the needs of each function to `project.needs.water`, which belongs into git, and says so if an update needs more.
   See [docs/permissions.md](docs/permissions.md#projectwater).
 * `water lint` and editors warn (`W005`) if `main` takes all of `Net`, `Fs` or `Proc` and the program can only use a certain part.
+* **Servers without `match`:** `handle` of `http.App` can return an `http.HttpErr`, and the server answers with its status, headers and message. So `fn handle(req):` with `app(req)` is a whole handler. One
+  that only returns a `Response` stays as it is. Code that calls `app.handle(req)` itself has to look at the error. See [docs/library.md](docs/library.md#web-backends-stdweb).
 * A function of a handler or an `impl` can return a part of what its capability says, such as `-> Int` for `-> Int?`. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).
 * **Fix:** `web.failed(e)` showed visitors the message of an error that came from `http.get`, `post` or `send`, which can have the whole address of another server in it, and gave it the status 400. The answer
   is now the status 502 and `Bad Gateway`. The program still gets the message. This was so in 0.6.0 and before.

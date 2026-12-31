@@ -1,0 +1,58 @@
+# What a server answers when its handler returns an error, and handlers that return none
+import std.http
+import std.test
+import std.web
+
+struct Fixed:
+  text: Str
+impl http.App for Fixed:
+  fn handle(self, req: http.Request) -> http.Response:
+    web.text("{self.text} {req.path()}")
+
+fn number(req: http.Request) -> Int | http.HttpErr:
+  req.body.parse_int() ?? http.HttpErr(msg: "not a number: {req.body}")
+fn proxy(url: Str) -> http.Response | http.HttpErr:
+  match http.get(url):
+    e: NetError -> http.HttpErr(msg: "the other server is away", status: 503)
+    res: http.Response -> res
+    e: http.HttpErr -> e
+routes app(req: http.Request) -> http.Response | http.HttpErr:
+  GET "/" -> web.text("home")
+  POST "/n" -> number(req)? |> str |> web.text
+  GET "/tea" -> http.HttpErr(msg: "no tea", status: 418, headers: [http.Header(name: "X-Pot", value: "empty")])
+  GET "/inner" -> proxy("http://example.org:99999999/?token=secret")
+
+fn ask(l: Listener, lines: [Str], io: cap Stdio) -> () | http.HttpErr | NetError:
+  for line in lines:
+    let p = line.split(" ")
+    let res = http.send(http.Request(method: p[0], url: "http://127.0.0.1:{l.port}{p[1]}", body: p.get(2) ?? ""), http.Limits())?
+    let more = ["Allow", "X-Pot"].map(n => res.header(n) ?? "-").join(" ")
+    io.print("{line}: {res.status} {more} {[res.body]}")
+fn during(l: Listener, lines: [Str], app: cap http.App, net: cap Net) -> () | http.HttpErr | NetError:
+  with scope = Scope.default()
+  let asked = scope.spawn:
+    let r = ask(l, lines)
+    net.stop(l)
+    r
+  http.serve(l, http.Limits(timeout: 5.s))?
+  asked.join()
+
+fn main(io: cap Stdio, net: cap Net) -> () | http.HttpErr | NetError:
+  let kept = test.FakeLog.new()
+  let clock = test.FakeClock.new(0.s)
+  if true:
+    with site = http.App:
+      fn handle(req):
+        app(req)
+    with logged: http.App = web.Logged.new(site, kept, clock)
+    let l = net.listen("127.0.0.1", 0)?
+    during(l, ["GET /", "HEAD /none", "GET /none", "PUT /", "POST /n 7", "POST /n x", "GET /tea", "GET /inner"], logged)?
+  for line in kept.lines():
+    io.print(line)
+  if true:
+    with site: http.App = Fixed(text: "fixed")
+    during(net.listen("127.0.0.1", 0)?, ["GET /a"])?
+  with site = http.App:
+    fn handle(req):
+      web.text("typed {req.path()}")
+  during(net.listen("127.0.0.1", 0)?, ["GET /b"])

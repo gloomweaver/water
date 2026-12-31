@@ -385,11 +385,14 @@ fn add(req: http.Request, notes: cap Notes) -> http.Response | http.HttpErr:
   let new = web.read<NewNote>(req)?
   new.text |> notes.add |> .to_json() |> web.json |> .with_status(201)
 
-fn answer(req: http.Request, svc: cap Service) -> http.Response:
-  match app(req):
-    res: http.Response -> res
-    e: NoNote -> web.text("there is no note {e.id}\n").with_status(404)
-    e: http.HttpErr -> web.failed(e)
+fn run(net: cap Net, svc: cap Service) -> () | NetError:
+  with site = http.App:
+    fn handle(req):
+      match app(req):
+        res: http.Response -> res
+        e: NoNote -> http.HttpErr(msg: "there is no note {e.id}", status: 404)
+        e: http.HttpErr -> e
+  http.serve(net.listen("127.0.0.1", 8080)?, http.Limits())
 ```
 
 A `routes` block becomes an ordinary function. So its signature says what the requests may touch, each handler gets the capabilities that it asks for, and a test
@@ -399,13 +402,13 @@ calls it with `app(http.Request(url: "/notes/7"))`, without a network. [examples
 * **Holes:** `{name}` is one part of the path between slashes, decoded and not empty. `{id: Int}` fits only whole numbers. `{path..}` is everything that is left.
 * **The most specific route is taken**, wherever it stands: `/notes/new` goes before `/notes/{id: Int}`, and that before `/notes/{name}`. Two routes that fit the same
   path are an error of the compiler if neither is more specific.
-* **No route** is an `http.HttpErr` with the status 404, or 405 with an `Allow` header if another method would fit. So one `match` turns all errors into responses.
+* **No route** is an `http.HttpErr` with the status 404, or 405 with an `Allow` header if another method would fit. A handler for `http.App` can return it as it is, so without errors of your own, `app(req)` is all that `handle` needs.
 
 | Function | Does |
 | --- | --- |
 | `web.text(s)`, `web.html(page)`, `web.json(s)` | a response. `json` takes finished JSON: `note.to_json()`, `json.list(notes)` or `doc.write()` |
 | `web.redirect(to)` | sends the browser on with a `GET`, for the answer to a form |
-| `web.failed(e)` | an `HttpErr` as a plain text with its status and headers |
+| `web.failed(e)` | an `HttpErr` as a plain text with its status and headers, as the server answers one. For an answer of your own, use `match` |
 | `web.read<T>(req)` | the body as a struct with `@json`, or an `HttpErr` with the status 400 |
 | `web.file(dir, path, req, fs)` | a file from a folder, with its type and an `ETag`, so that a browser loads it only once. Folders give their `index.html`, and names that start with a dot are not found |
 | `web.Logged.new(app, log, clock)` | an `http.App` that writes an entry into the [log](#logging) for each request, with its method, path, status and time |
@@ -414,8 +417,11 @@ calls it with `app(http.Request(url: "/notes/7"))`, without a network. [examples
 `with_cookie(http.Cookie(name: "theme", value: "dark"))`. Cookies are `HttpOnly` and `SameSite=Lax` if you do not say otherwise, and `max_age: 24.h` lets one
 stay when the browser closes.
 
-The server runs with `http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)`, where `app` is a handler for `http.App`. What should happen around every
+`http.serve(net.listen("127.0.0.1", 8080)?, http.Limits())` runs the server. It gets the handler for `http.App` and `net` from around the call. What should happen around every
 request is an `App` around an `App`, as `web.Logged` is.
+
+* **Errors:** `handle` returns a `Response` or an `http.HttpErr`, which the client gets with its status, headers and message. One that comes from a request to another server, by `http.get`, `post` or `send`, is
+  a 502 without the message, which can have an address in it that is nobody's business. `web.Logged` writes it into the log as `reason`.
 
 * `http.Limits(body: 1.mb, timeout: 10.s, tasks: 256, finish: 8.s)` limits the size of a body, each wait for a client, how many connections are open at once, and the time for the last answers. There is no limit for
   the time that a handler takes.

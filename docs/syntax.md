@@ -1308,7 +1308,7 @@ fn main(io: cap Stdio, net: cap Net) -> () | NetError:
   let db = open_db()
   with scope = Scope.default()
   scope.on_exit db.close()
-  http.serve(net.listen("0.0.0.0", 8080)?, http.Limits(finish: 20.s), app, net)?
+  http.serve(net.listen("0.0.0.0", 8080)?, http.Limits(finish: 20.s))?
   io.print("all answers are out")
 ```
 
