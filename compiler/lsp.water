@@ -26,6 +26,10 @@ type Json = json.Json
 type Pos = reader.Pos
 
 const LIMIT = 3000000000  # nanoseconds for a macro call
+const PROOF_LIMIT = 10.s  # the same for a proof, for which nobody waits
+const PAUSE = 300.ms  # how long nobody has to type before proofs run
+
+type Inbox = Chan<Str | driver.Judged>
 
 struct Doc:
   uri: Str
@@ -49,12 +53,21 @@ struct State:
   links: Bool = false  # whether the editor has the command `water.expandMacro`
   still: Bool = false  # whether nothing may start, as in `driver.Host`
   ended: Bool = false
+  # Proofs run in a task of their own, one document after the other. It ends when `now` is not the tick for which it began, and says so.
+  proofs: Bool = true
+  proving: Str = ""  # the document
+  asked: [Str] = []  # those that have had their turn in this tick
+  judged: Map<Str, driver.Judged> = Map()
+  now: AtomicInt = AtomicInt.new(0)
+  marks: Bool = false  # whether the editor can be told that the lines above functions have changed
 
   fn wait_for(self: inout Self, p: Str):
     if not self.pending.contains(p):
       self.pending.push!(p)
   fn changed(self: inout Self, first: Str):
     self.tick += 1
+    self.now.store(self.tick)
+    self.asked = []
     let old = self.pending
     self.pending = []
     if self.docs.has(first):
@@ -104,7 +117,7 @@ fn tell(method: Str, params: Json, to: cap Editor):
   send(obj([m("jsonrpc", s("2.0")), m("method", s(method)), m("params", params)]))
 
 # Takes messages apart until the input ends or says `exit`.
-fn read_all(from: File, out: Chan<Str>, fs: cap Fs):
+fn read_all(from: File, out: Inbox, fs: cap Fs):
   var got = ""
   var need = -1
   while true:
@@ -136,7 +149,7 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
     return IoError(msg: e.msg)
   let output = sys.fs.append("/dev/stdout") else(e):
     return IoError(msg: e.msg)
-  let ch = Chan.new<Str>(1024)
+  let ch: Inbox = Chan.new<Str | driver.Judged>(1024)
   var st = State(still: still)
   st.cache = driver.cache() ?? ""
   with to = Editor:
@@ -148,8 +161,13 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
     read_all(input, ch)
   )
   while not st.ended:
-    var batch = []
+    var batch: [Str | driver.Judged] = []
     if st.pending.is_empty():
+      let job = next_proofs(&st)
+      if job is Job:
+        scope.spawn(fn():
+          prove(job, ch)
+        )
       let first = ch.recv() else:
         break
       batch.push!(first)
@@ -162,7 +180,11 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
       st.pending = st.pending[1..]
       publish(&st, p)
       continue
-    let all = batch.map(t => json.parse(t) ?? Json())
+    var all: [Json] = []
+    for x in batch:
+      match x:
+        text: Str -> all.push!(json.parse(text) ?? Json())
+        j: driver.Judged -> learned(&st, j)
     for k in 0..all.len():
       let j = all[k]
       let method = text_at(j, "method")
@@ -175,8 +197,84 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
           request(&st, id, method, at(j, "params"))
       else:
         notice(&st, method, at(j, "params"))
+  # Z3 must not go on without the editor.
+  st.now.store(-1)
+  while st.proving != "":
+    match ch.recv():
+      j: driver.Judged:
+        learned(&st, j)
+      Str -> ()
+      ClosedErr:
+        break
   ch.close()
   0
+
+# ---- proofs
+
+struct Job:
+  file: Str
+  root: Str
+  flags: [Str]
+  open: Map<Str, Str>
+  judged: Map<Str, driver.Judged>
+  wants: [Str]
+  turn: Int
+  now: AtomicInt
+# Whether a document shows something about a proof: it has the proof, or a function that the proof names
+fn is_shown(q: driver.Link) -> Bool:
+  q.by.file == 1 or q.of.any(p => p.file == 1)
+fn next_proofs(st: inout State) -> Job?:
+  return None if not st.proofs or st.still or st.proving != "" or st.ended
+  for file in st.docs.keys():
+    continue if st.asked.contains(file) or not st.views.has(file)
+    st.asked.push!(file)
+    let v = st.views[file]
+    let wants = v.x.l.host.links.filter(q => q.how == driver.WAITS and is_shown(q) and q.key != "").map(q => q.key)
+    continue if v.tick != st.tick or wants.is_empty() or v.x.l.p.unproved
+    st.proving = file
+    return Job(file: file, root: v.x.l.root, flags: st.flags, open: texts(st), judged: st.judged, wants: wants, turn: st.tick, now: st.now)
+  None
+fn prove(j: Job, out: Inbox, sys: cap driver.System):
+  var waited = 0
+  while waited < PAUSE and j.now.load() == j.turn:
+    sys.clock.sleep(20.ms)
+    waited += 20.ms
+  if j.now.load() == j.turn:
+    driver.prove(driver.Host(loose: true, open: j.open, later_proofs: true, judged: j.judged, main: j.file, wants: j.wants, turn: j.turn, now: j.now, out: out), j.root, j.flags, PROOF_LIMIT)
+  # An answer about no proof says that this is the end.
+  let _ = out.send(driver.Judged(key: "", turn: j.turn))
+fn learned(st: inout State, j: driver.Judged, to: cap Editor):
+  if j.key == "":
+    let file = replace(&st.proving, "")
+    if j.turn == st.tick and st.docs.has(file):
+      show_marks(st, file)
+    return
+  if st.judged.entries.len() > 1000:
+    st.judged = Map()
+  st.judged.set!(j.key, j)
+  return if j.turn != st.tick
+  for file in st.docs.keys():
+    let v = st.views.get(file) else:
+      continue
+    if v.x.l.host.links.any(q => q.key == j.key and q.how == driver.WAITS):
+      # The next check finds the answer and its place.
+      st.views[file].tick = -1
+      st.wait_for!(file)
+fn show_marks(st: State, file: Str, to: cap Editor):
+  if st.marks and st.views[file].x.l.host.links.any(q => is_shown(q)):
+    send(obj([m("jsonrpc", s("2.0")), m("id", s("marks")), m("method", s("workspace/codeLens/refresh"))]))
+fn is_running(st: State, file: Str, q: driver.Link) -> Bool:
+  st.proofs and not st.still and q.how == driver.WAITS and q.key != "" and (st.proving == file or not st.asked.contains(file))
+# What an editor shows about a proof in a few words
+fn state_of(st: State, file: Str, q: driver.Link) -> Str:
+  match q.how:
+    driver.HOLDS -> "proven"
+    driver.WRONG -> "wrong"
+    driver.UNSURE | driver.OPEN -> "not proven"
+    driver.UNREAD -> "not provable yet"
+    driver.MISSING -> "not proven, Z3 is not installed"
+    _ -> if is_running(st, file, q) then "proving ..." else "not proven yet"
+
 # Whether a later message changes the text that this question is about. The editor asks these again by itself.
 fn stale(all: [Json], k: Int, method: Str) -> Bool:
   match method:
@@ -225,6 +323,7 @@ fn options(st: inout State, o: Json):
     st.flags = f.items().map(x => x.text() ?? "")
   st.hints_types = at(o, "hints.types").bool() ?? st.hints_types
   st.hints_given = at(o, "hints.capabilities").bool() ?? st.hints_given
+  st.proofs = at(o, "proofs.background").bool() ?? st.proofs
   st.links = at(o, "links").bool() ?? st.links
 
 fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys: cap driver.System):
@@ -234,6 +333,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
     if st.folders.is_empty() and text_at(p, "rootUri") != "":
       st.folders.push!(path_of(text_at(p, "rootUri")))
     options(&st, at(p, "initializationOptions"))
+    st.marks = at(p, "capabilities.workspace.codeLens.refreshSupport").bool() ?? false
     answer(id, abilities())
     return
   if method == "shutdown":
@@ -289,7 +389,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
     "textDocument/typeDefinition" -> answer(id, type_definition(st, v, pos))
     "textDocument/documentSymbol" -> answer(id, outline(v))
     "textDocument/inlayHint" -> answer(id, hints(st, v, at(p, "range")))
-    "textDocument/codeLens" -> answer(id, lenses(st, v))
+    "textDocument/codeLens" -> answer(id, lenses(st, file, v))
     "textDocument/signatureHelp" -> answer(id, signature(v, pos))
     "textDocument/documentHighlight" -> answer(id, highlights(v, pos))
     "textDocument/references":
@@ -372,7 +472,7 @@ fn after(p: Pos, len: Int) -> Pos:
 fn analyse(st: State, main: Str, text: Str, want: Pos, sys: cap driver.System) -> View:
   var open = texts(st)
   open.set!(main, text)
-  let x = driver.look(main, root_of(main, text, open), st.flags, LIMIT, open, st.still)
+  let x = driver.look(main, root_of(main, text, open), st.flags, LIMIT, open, st.still, st.judged)
   let i = look.index(x, want)
   View(tick: st.tick, x: x, i: i)
 # What the editor has open, saved or not
@@ -425,9 +525,24 @@ fn publish(st: inout State, file: Str, to: cap Editor, sys: cap driver.System):
     for e in v.x.g.notes.errors:
       if e.pos.file == 1:
         out.push!(problem(v.i, e.pos, token_len(v.i, e.pos), 1, e.code, e.msg, false))
+    var missing = false
+    for q in v.x.l.host.links:
+      continue if not is_shown(q)
+      if q.how == driver.MISSING and not missing and q.by.file == 1:
+        missing = true
+        out.push!(problem(v.i, q.by, token_len(v.i, q.by), 3, "E094", "the solver Z3 is not installed, so nothing here is proven", false))
+      continue if q.msg == ""
+      let test = q.item.kids[0].text == "test"
+      # A test that is not proven still runs. A function with a proof stops the build.
+      let how = if q.how == driver.WRONG or q.how == driver.UNSURE and not test then 1 else if q.how == driver.UNREAD and test then 3 else 2
+      if q.at.file == 1:
+        out.push!(problem(v.i, q.at, token_len(v.i, q.at), how, "E094", q.msg, false))
+      else if q.by.file == 1:
+        out.push!(problem(v.i, q.by, token_len(v.i, q.by), how, "E094", "{driver.place(v.x.l.p, q.at)}: {q.msg}", false))
     for w in look.warnings(v.x, v.i, 1):
       out.push!(problem(v.i, w.pos, w.len, if w.faded then 4 else 2, w.code, w.msg, w.faded))
   tell("textDocument/publishDiagnostics", obj([m("uri", s(d.uri)), m("version", n(d.version)), m("diagnostics", list(out))]))
+  show_marks(st, file)
 # The prelude may do what no other file may, and copies of the standard library are only there to be read.
 fn is_std(st: State, file: Str) -> Bool:
   file.ends_with("/std/prelude.water") or st.cache != "" and file.starts_with(st.cache)
@@ -933,14 +1048,16 @@ fn symbol(v: View, k: Int) -> Json:
 # A type as a hint in the line shows it
 fn brief(t: Str) -> Str:
   if t.len() > 40 then cut_text(t, 37) + "..." else t
-# Above a function that a proof names: a way to that proof, and whether it held for exactly this code
-fn lenses(st: State, v: View, fs: cap Fs) -> Json:
+# Above a proof whether it holds, and above a function that it names also the way to it
+fn lenses(st: State, file: Str, v: View, fs: cap Fs) -> Json:
   var out = []
   for q in v.x.l.host.links:
+    if q.by.file == 1:
+      out.push!(obj([m("range", range(v.i, q.by, 1)), m("command", obj([m("title", s(state_of(st, file, q))), m("command", s(""))]))]))
     let to = q.item.kids[1]
     for p in q.of:
       continue if p.file != 1
-      let what = "{if q.proven then "proven by" else "not proven yet:"} {link_name(q)}"
+      let what = "{state_of(st, file, q)}{if q.proven then " by" else ":"} {link_name(q)}"
       let go = obj([m("title", s(what)), m("command", s("water.goto")), m("arguments", list([s(uri_in(st, v, to.pos.file)), point(to.pos.line - 1, units(v.i.line(to.pos), to.pos.col))]))])
       out.push!(obj([m("range", range(v.i, p, 1)), m("command", go)]))
   list(out)
@@ -948,7 +1065,7 @@ fn link_name(q: driver.Link) -> Str:
   if q.item.kids[0].text == "test" then "test {q.item.kids[1].text}" else q.item.kids[1].text
 # What a hover says about the proofs of the function that is declared at `p`
 fn proofs_of(v: View, p: Pos) -> Str:
-  v.x.l.host.links.filter(q => q.of.any(x => notes.key(x) == notes.key(p))).map(q => "\n\n{if q.proven then "Proven by" else "Not proven yet:"} `{link_name(q)}`").join("")
+  v.x.l.host.links.filter(q => q.of.any(x => notes.key(x) == notes.key(p))).map(q => "\n\n{if q.proven then "Proven by" else if q.how == driver.WRONG then "Wrong:" else "Not proven yet:"} `{link_name(q)}`").join("")
 
 fn hints(st: State, v: View, r: Json) -> Json:
   let from = int_at(r, "start.line") + 1
@@ -1592,7 +1709,7 @@ fn edits_of(st: State, v: View, edits: [look.Edit], fs: cap Fs) -> [json.Member]
 # Prints errors and warnings of a file and gives how many there are.
 fn lint(file: Str, flags: [Str], limit: Int, io: cap Stdio, sys: cap driver.System) -> Int:
   let text = sys.fs.read(file) ?? ""
-  let x = driver.look(file, root_of(file, text, Map()), flags, limit, Map(), false)
+  let x = driver.look(file, root_of(file, text, Map()), flags, limit, Map(), false, None)
   let i = look.index(x, Pos())
   var count = 0
   let std = file == "std/prelude.water" or file.ends_with("/std/prelude.water")

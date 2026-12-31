@@ -145,6 +145,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
         let line = part.find("\n") ?? 0
         jobs.push!(Job(kind: "project", name: "proof: " + part[0..line], src: part[line + 1..part.len()]))
       jobs.push!(Job(kind: "proved", name: "proofs that held before"))
+      jobs.push!(Job(kind: "live", name: "proofs in the background of an editor"))
+      jobs.push!(Job(kind: "quiet", name: "an editor where no proof runs"))
     else:
       sys.stdio.print("no z3 here, so nothing tests std.proof")
   if wanted(parts, "debug"):
@@ -278,6 +280,8 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "project" -> in_project(j, set, w)
     "proved" -> proved(set, w)
     "proofs" -> proofs(j, set)
+    "live" -> live(set)
+    "quiet" -> quiet(set)
     "archive" -> fetched(j, set)
     "zip" -> fetched(j, set)
     "c library" -> with_c(set)
@@ -1005,6 +1009,119 @@ fn proved(set: Setup, w: Int, sys: cap System) -> Str | Fail:
   sys.fs.write(dir + "/other.water", "const FAR = 7\nstruct Step:\n  by: Int = 9\n")?
   let field = water(set, [], ["check", file], "")?
   return "  the value of a field changed, and the old proof counted\n" if field.code == 0
+  ""
+
+# A conversation with the language server about one file
+struct Talk:
+  child: Child
+  file: Str
+  got: Str = ""
+  version: Int = 0
+
+  fn tell(self, text: Str, proc: cap Proc) -> () | Fail:
+    let j = "{{\"jsonrpc\":\"2.0\",{text}}}"
+    proc.send(self.child, "Content-Length: {j.len()}\r\n\r\n{j}")?
+  fn write(self: inout Self, code: Str, proc: cap Proc) -> () | Fail:
+    self.version += 1
+    let doc = "\"uri\":\"file://{self.file}\",\"version\":{self.version}"
+    let text = json.Json(value: code).write()
+    self.got = ""
+    if self.version == 1:
+      self.tell("\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{{doc},\"text\":{text}}}}}")?
+    else:
+      self.tell("\"method\":\"textDocument/didChange\",\"params\":{{\"textDocument\":{{{doc}}},\"contentChanges\":[{{\"text\":{text}}}]}}")?
+  # Asks for the lines above functions until all of `want` stand there. The answer is empty then, and otherwise what is there instead.
+  fn above(self: inout Self, want: [Str], sys: cap System) -> Str | Fail:
+    let end = sys.clock.now() + 20.s
+    while true:
+      self.got = ""
+      self.tell("\"id\":7,\"method\":\"textDocument/codeLens\",\"params\":{{\"textDocument\":{{\"uri\":\"file://{self.file}\"}}}}")?
+      let why = self.said!("\"id\":7,\"result\"")?
+      return why if why != ""
+      let all = self.got.replace("\\\"", "'")
+      return "" if want.all(w => all.contains("\"title\":\"{w}\""))
+      return "  want {want}\n  got  {all}" if sys.clock.now() > end
+      sys.clock.sleep(10.ms)
+    ""
+  # Waits until the server has said this.
+  fn said(self: inout Self, want: Str, sys: cap System) -> Str | Fail:
+    let end = sys.clock.now() + 20.s
+    while not self.got.contains(want):
+      let more = sys.proc.receive(self.child, 1 << 20, 20.s) else:
+        return "  want {want}\n  got  {self.got}"
+      return "  want {want}\n  got  {self.got}" if more == "" or sys.clock.now() > end
+      self.got += more
+    ""
+fn talk(set: Setup, name: Str, before: [Str], args: [Str], options: Str, sys: cap System) -> Talk | Fail:
+  let dir = "{set.dir}/{name}"
+  path.make_dirs(dir + "/.git")?
+  sys.fs.write(dir + "/project.water", "macros:\n  proof:\n    caps: [Proc.limit(exec: \"z3\")]\n")?
+  let t = Talk(child: sys.proc.start([..before, set.water, "lsp", ..args])?, file: dir + "/main.water")
+  t.tell("\"id\":1,\"method\":\"initialize\",\"params\":{{\"capabilities\":{{\"workspace\":{{\"codeLens\":{{\"refreshSupport\":true}}}}}},\"initializationOptions\":{{{options}}}}}")?
+  t
+const LIVE = "import std.proof\nfn low(n: Int) -> Int:\n  if n > 5 then 5 else n\nfn twice(n: Int) -> Int:\n  n * 2\n@proof(low)\ntest \"low\" (n: Int):\n  assert low(n) <= 5\n@proof(twice)\nfn grows(n: Int):\n  assume(n > 0)\n  assert twice(n) > n\n@proof\ntest \"a float\" (x: F64):\n  assert x == x\n"
+const HARD = "import std.proof\nfn cube(n: Int) -> Int:\n  n * n * n\n@proof(cube)\nfn fermat(a: Int, b: Int, c: Int):\n  assume(0 < a < 1000 and 0 < b < 1000 and 0 < c < 1000)\n  assert cube(a) + cube(b) != cube(c)\n"
+fn live(set: Setup, sys: cap System) -> Str | Fail:
+  # Z3 has this folder in its environment, so that no other one counts.
+  let mark = set.dir + "/only-here"
+  var t = talk(set, "live", ["env", "PATH={mark}:{sys.env.get("PATH") ?? ""}"], [], "")?
+  let why = live_steps(&t, mark, set.mac)
+  let code = sys.proc.stop(t.child)
+  why
+fn live_steps(t: inout Talk, mark: Str, mac: Bool, sys: cap System) -> Str | Fail:
+  t.write!(LIVE)?
+  for want in [
+    # An earlier run may have proven the other one.
+    ["proving ...", "proving ...: grows"],
+    ["proven", "proven by test 'low'", "wrong", "wrong: grows", "not provable yet"]
+  ]:
+    let bad = t.above!(want)?
+    return bad if bad != ""
+  t.write!(LIVE.replace("n > 0", "n > 1"))?
+  # What did not change is not asked again.
+  let bad = t.above!(["proven by test 'low'", "proving ...: grows"])?
+  return bad if bad != ""
+  let bad = t.said!("the result can be too large or too small for `Int` in a call from `grows`, for example with n = ")?
+  return bad if bad != ""
+  t.write!(LIVE.replace("n > 0", "0 < n < 100"))?
+  let bad = t.above!(["proven by test 'low'", "proven by grows"])?
+  return bad if bad != ""
+  return "  an old error stays\n{t.got}" if t.got.contains("wrong")
+  t.write!(HARD)?
+  let bad = t.above!(["proving ...: fermat"])?
+  return bad if bad != ""
+  return "  Z3 does not run" if not is_solving(mark, true, mac)?
+  t.write!(LIVE.replace("n > 0", "0 < n < 100"))?
+  let bad = t.above!(["proven by grows"])?
+  return bad if bad != ""
+  return "  Z3 still runs after a change" if not is_solving(mark, false, mac)?
+  t.write!(HARD)?
+  return "  Z3 does not run again" if not is_solving(mark, true, mac)?
+  t.tell("\"method\":\"exit\"")?
+  if is_solving(mark, false, mac)? then "" else "  Z3 still runs without the editor"
+# Whether a solver runs within two seconds, or none does
+fn is_solving(mark: Str, want: Bool, mac: Bool, sys: cap System) -> Bool | Fail:
+  for _ in 0..100:
+    let all = sys.proc.output(["ps", if mac then "axEww" else "axeww", "-o", "command"])?
+    return true if all.lines().any(p => p.starts_with("z3 ") and p.contains(mark)) == want
+    sys.clock.sleep(20.ms)
+  false
+fn quiet(set: Setup, sys: cap System) -> Str | Fail:
+  for c in [
+    ["off", "", "\"proofs\":{{\"background\":false}}", "not proven yet: grows", ""],
+    ["still", "--no-macros", "", "not proven yet: grows", ""],
+    ["none", "", "", "not proven, Z3 is not installed: grows", "the solver Z3 is not installed, so nothing here is proven"]
+  ]:
+    let before: [Str] = if c[0] == "none" then ["env", "PATH=/nowhere"] else []
+    let args: [Str] = if c[1] == "" then [] else [c[1]]
+    var t = talk(set, "quiet-" + c[0], before, args, c[2])?
+    t.write!(LIVE)?
+    let first = t.said!(if c[4] == "" then "publishDiagnostics" else c[4])?
+    # Longer than the pause after which a proof would start
+    sys.clock.sleep(600.ms)
+    let bad = first + t.above!([c[3]])?
+    let code = sys.proc.stop(t.child)
+    return "  {c[0]}\n{bad}" if bad != ""
   ""
 
 # The tests of a program in `apps/`, and one search with it

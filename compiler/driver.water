@@ -72,6 +72,29 @@ struct Link:
   of: [Pos] = []  # where each of them is declared
   proven: Bool = false  # for exactly this code
   waits: Str = ""  # the file that is there once `water test` has proven it
+  key: Str = ""  # changes with the code of the proof, as `Judged.key`
+  how: Int = WAITS
+  msg: Str = ""
+  at: Pos = Pos()  # what `msg` is about
+# What is known about a proof
+const WAITS = 0
+const HOLDS = 1
+const WRONG = 2  # there are values for which it is false
+const UNSURE = 3  # the same, but a loop came before, about which an `invariant` may say too little
+const OPEN = 4  # the solver could not decide it
+const UNREAD = 5  # it uses something that proofs cannot
+const MISSING = 6  # there is no solver
+# What the solver said about a proof, for an editor. It counts as long as the code is the same, which `asked` tells as in the file of a proof.
+struct Judged:
+  key: Str
+  main: Str = ""  # the file that is open in the editor
+  turn: Int = 0
+  how: Int = WAITS
+  msg: Str = ""
+  asked: [Str] = []
+  # What `msg` is about: a place in the proof if `item` is -1, or in the answer to that question of `asked`. `way` leads there from its first word.
+  item: Int = -1
+  way: [Int] = []
 # What macro calls change
 struct Host:
   marks: Int = 0
@@ -96,6 +119,15 @@ struct Host:
   # The calls in the text that is open in the editor, and whether to answer from them, only from them, or not at all
   kept: [Kept] = []
   replay: Int = NEVER
+  # For an editor: proofs do not run while it waits. `judged` has what is known about them by `Judged.key`, and another task finds out the rest.
+  # There, `wants` has the keys of those that it asks about, `out` gets the answers, and it ends when `now` is not `turn` any more.
+  later_proofs: Bool = false
+  judged: Map<Str, Judged> = Map()
+  main: Str = ""
+  wants: [Str] = []
+  turn: Int = 0
+  now: AtomicInt? = None
+  out: Chan<Str | Judged>? = None
 
   fn wait_for(self: inout Self, name: Node, m: parser.Macro, args: [Node]):
     self.typed_at.set!(notes.key(name.pos), true)
@@ -925,6 +957,21 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
         let proof = proof_file(about, x)
         l.host.asked = []
         link.proven = is_proved(l.p, about, proof)
+        if l.host.later_proofs:
+          link.key = proof
+          link.how = if link.proven then HOLDS else if l.p.unproved then WAITS else if solver() == "" then MISSING else WAITS
+          if link.how == WAITS and l.host.wants.contains(proof):
+            return () if is_late(l.host)
+            judge(&l, about, x, proof)
+          let known = l.host.judged.get(proof)
+          if link.how == WAITS and known is Judged and is_same_code(l.p, about, known.asked):
+            link.how = known.how
+            link.proven = known.how == HOLDS
+            link.msg = known.msg
+            link.at = place_at(if known.item < 0 then item else asked_item(l.p, about, known.asked[known.item]) ?? item, known.way)
+          link.waits = if link.proven or exists(proof) then "" else proof
+          l.host.links.push!(link)
+          continue
         if item.kids[0].text == "test":
           link.waits = if link.proven or sys.fs.info(proof) is FileInfo then "" else proof
           l.host.links.push!(link)
@@ -937,12 +984,12 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
           if link.proven:
             l.host.keep!(x.name, x.args, Node(kind: reader.BLOCK, pos: x.name.pos))
           continue
-        let added = add_typed(&l, about, x)
-        link.proven = not (added is Error)
+        let failed = wrong_in(run_proof(&l, about, x))
+        link.proven = failed is None
         l.host.links.push!(link)
-        if added is Error:
-          return added if not l.host.loose
-          l.host.errors.push!(added)
+        if failed is Error:
+          return failed if not l.host.loose
+          l.host.errors.push!(failed)
         else:
           # If it cannot be kept, the proof runs again the next time.
           let kept = keep_proof(proof, l.host.asked.join("\n"))
@@ -980,15 +1027,78 @@ fn proof_of(p: Prog, about: Known, name: Node) -> Node | Error:
     let known = p.find(module_of(p, about, name.kids[0]), text, name.kids[0].mark)
     return fail("E101", name.pos, if known is prog.Found and known.decl.kind == prog.FUN then "another macro makes or changes `{text}`, so there is no proof about it" else "there is no function `{text}`")
   if item.kids[0].text == "fn" then item else fail("E101", name.pos, "`{text}` is no function")
-# Asks the solver about a test. What it cannot prove runs as a test anyway, so only a wrong name is an error.
-fn prove_test(l: inout Loader, about: Known, x: Later, file: Str, sys: cap System) -> prog.Proof | Error:
-  return prog.Proof(why: "`--no-proofs` leaves them out") if l.p.unproved
-  return prog.Proof(why: "the solver Z3 is not installed") if solver() == ""
+# Lets `std.proof` ask the solver. The block that it gives is empty if the proof holds. Otherwise it has the code that it is about, what is wrong,
+# values for a test, whether they have to be wrong, and whether the solver has decided it at all.
+fn run_proof(l: inout Loader, about: Known, x: Later, sys: cap System) -> Node | Error:
   var host = replace(&l.host, Host())
   var p = replace(&l.p, Prog())
   let made = run_typed(&host, &p, about, x, l.limit)
   l.host = host
   l.p = p
+  made
+fn wrong_in(made: Node | Error) -> Error?:
+  let tree = made else(e):
+    return e
+  return None if tree.kids.is_empty()
+  fail("E094", tree.kids[0].pos, said(tree, 1))
+fn said(tree: Node, i: Int) -> Str:
+  reader.unescape(tree.kids[i].kids[0].text)
+# Whether an editor waits for something else by now
+fn is_late(h: Host) -> Bool:
+  let now = h.now
+  now is AtomicInt and now.load() != h.turn
+# Runs a proof for an editor, and tells it the answer.
+fn judge(l: inout Loader, about: Known, x: Later, file: Str, sys: cap System):
+  let made = run_proof(&l, about, x)
+  # An answer that came because it was stopped is none.
+  return if is_late(l.host)
+  let item = x.args[x.args.len() - 1]
+  var out = Judged(key: file, main: l.host.main, turn: l.host.turn, asked: l.host.asked)
+  var at = item.kids[1].pos
+  match made:
+    e: Error:
+      out.how = UNREAD
+      out.msg = e.msg
+      at = if is_at(e.pos, x.name.pos) then at else e.pos
+    tree: Node:
+      if tree.kids.is_empty():
+        out.how = HOLDS
+        let kept = keep_proof(file, l.host.asked.join("\n"))
+      else:
+        out.how = if tree.kids[4].kids[0].text != "true" then OPEN else if tree.kids[3].kids[0].text != "true" then UNSURE else WRONG
+        out.msg = said(tree, 1)
+        at = tree.kids[0].pos
+  for i in -1..out.asked.len():
+    let of = if i < 0 then item else asked_item(l.p, about, out.asked[i])
+    if of is Node:
+      let way = way_to(of, at)
+      if way is [Int]:
+        out.item = i
+        out.way = way
+        break
+  l.host.judged.set!(file, out)
+  let to = l.host.out
+  if to is Chan<Str | Judged>:
+    let _ = to.send(out)
+# The way to the first part of a tree that begins at `p`
+fn way_to(n: Node, p: Pos) -> [Int]?:
+  return [] if is_at(n.pos, p)
+  if not n.is_atom():
+    for i in 0..n.kids.len():
+      let more = way_to(n.kids[i], p)
+      return [i, ..more] if more is [Int]
+  None
+fn place_at(n: Node, way: [Int]) -> Pos:
+  var at = n
+  for i in way:
+    return at.pos if at.is_atom() or i >= at.kids.len()
+    at = at.kids[i]
+  at.pos
+# Asks the solver about a test. What it cannot prove runs as a test anyway, so only a wrong name is an error.
+fn prove_test(l: inout Loader, about: Known, x: Later, file: Str, sys: cap System) -> prog.Proof | Error:
+  return prog.Proof(why: "`--no-proofs` leaves them out") if l.p.unproved
+  return prog.Proof(why: "the solver Z3 is not installed") if solver() == ""
+  let made = run_proof(&l, about, x)
   let tree = made else(e):
     return e if x.args[0].kids.any(n => is_at(n.pos, e.pos))
     # An error at the attribute is about the solver, not about the code.
@@ -996,22 +1106,24 @@ fn prove_test(l: inout Loader, about: Known, x: Later, file: Str, sys: cap Syste
   if tree.kids.is_empty():
     let kept = keep_proof(file, l.host.asked.join("\n"))
     return prog.Proof(proven: true)
-  let all = tree.kids
-  let what = "{emit.place_of(l.p, all[0].pos)}: {reader.unescape(all[1].kids[0].text)}"
-  prog.Proof(why: what, values: reader.unescape(all[2].kids[0].text), sure: all[3].kids[0].text == "true")
+  prog.Proof(why: "{emit.place_of(l.p, tree.kids[0].pos)}: {said(tree, 1)}", values: said(tree, 2), sure: tree.kids[3].kids[0].text == "true")
 fn is_at(a: Pos, b: Pos) -> Bool:
   a.file == b.file and a.line == b.line and a.col == b.col
 fn is_proved(p: Prog, about: Known, file: Str, fs: cap Fs) -> Bool:
   let text = read(file) else:
     return false
-  for line in text.lines():
+  is_same_code(p, about, text.lines())
+fn is_same_code(p: Prog, about: Known, asked: [Str]) -> Bool:
+  for line in asked:
     let part = line.split(" ")
-    return false if part.len() != 3
-    let module = reader.last(p.mods, m => "{m.name}." == part[0])
-    return false if module < 0
-    let item = item_named(p, about, module, part[1], 0)
-    return false if part[2] != answer_digest(about, item)
+    return false if part.len() != 3 or not p.mods.any(m => "{m.name}." == part[0])
+    return false if part[2] != answer_digest(about, asked_item(p, about, line))
   true
+# What a line of `asked` was about
+fn asked_item(p: Prog, about: Known, line: Str) -> Node?:
+  let part = line.split(" ")
+  let module = reader.last(p.mods, m => "{m.name}." == part[0])
+  if module < 0 then None else thing_named(p, about, module, part[1], 0)
 fn keep_proof(file: Str, text: Str, sys: cap System) -> () | IoError:
   let new = "{file}-{unique()}"
   write(new, text)?
@@ -1086,7 +1198,9 @@ fn resolved(host: inout Host, p: inout Prog, about: Known, name: Node) -> [U8]:
   while first.kids.len() > 0:
     first = first.kids[0]
   let text = plain(name)
-  host.asked.push!("{p.mods[module_of(p, about, first)].name}. {text} {answer_digest(about, got)}")
+  let line = "{p.mods[module_of(p, about, first)].name}. {text} {answer_digest(about, got)}"
+  if not host.asked.contains(line):
+    host.asked.push!(line)
   let item = got else:
     emit.put_int(&out, 0, 4)
     return out
@@ -1104,13 +1218,17 @@ fn item_of(p: Prog, about: Known, name: Node) -> Node?:
   return None if parts.is_empty() or parts.any(n => not n.is_atom())
   # The name of a type has no place, and its mark says which module it is from.
   let home = module_of(p, about, parts[0])
-  let found = item_named(p, about, home, parts.map(n => n.text).join(""), parts[0].mark)
-  return found if found is Node or parts.len() < 3
-  # `Range.size` is a function in a struct.
-  let own = item_named(p, about, home, parts[0..parts.len() - 2].map(n => n.text).join(""), parts[0].mark)?
-  return None if own.kids[own.kids.len() - 1].kind != reader.BLOCK
-  for g in own.kids[own.kids.len() - 1].kids:
-    return g if g.kids.len() > 1 and g.kids[0].text == "fn" and g.kids[1].text == parts[parts.len() - 1].text
+  thing_named(p, about, home, parts.map(n => n.text).join(""), parts[0].mark)
+# The same as `item_named`, but `Range.size` can also be a function in a struct.
+fn thing_named(p: Prog, about: Known, module: Int, name: Str, mark: Int) -> Node?:
+  let found = item_named(p, about, module, name, mark)
+  let parts = name.split(".")
+  return found if found is Node or parts.len() < 2
+  let of = item_named(p, about, module, parts[0..parts.len() - 1].join("."), mark)?
+  let own = of.kids[of.kids.len() - 1]
+  return None if own.kind != reader.BLOCK
+  for g in own.kids:
+    return g if g.kids.len() > 1 and g.kids[0].text == "fn" and g.kids[1].text == parts[parts.len() - 1]
   None
 # The module whose names count at a node
 fn module_of(p: Prog, about: Known, n: Node) -> Int:
@@ -1230,7 +1348,7 @@ fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros
   var left = limit
   while true:
     let from = sys.clock.now()
-    let got = ask(&r, message, left, limit)
+    let got = ask(&r, message, left, limit, host)
     # Time for `Ast.expand` is not this macro's.
     left -= sys.clock.now() - from
     let done = match got:
@@ -1329,7 +1447,7 @@ fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macr
   truncate(&p, before)
   match made:
     o: gen.Output:
-      match start(o.ir, host.in_memory):
+      match start(o.ir, host.in_memory, host.now is AtomicInt):
         r: Running -> r
         e: IoError -> fail("E094", call.pos, e.msg)
     e: Error:
@@ -1437,8 +1555,10 @@ fn exists(path: Str, fs: cap Fs) -> Bool:
   fs.info(path).has_value()
 
 # Builds a compile-time program, or finds it in the cache, and starts it.
-fn start(code: Str, in_memory: Bool, sys: cap System) -> Running | IoError:
+fn start(code: Str, in_memory: Bool, group: Bool, sys: cap System) -> Running | IoError:
   let dir = cache()?
+  # In a group, it stops together with the programs that it has started, see `rt_child_start`.
+  let env: [Str] = if group then ["env", "WATER_GROUP="] else []
   if in_memory:
     let file = path.join(dir, "ct-" + fnv(code) + ".ir")
     if not exists(file):
@@ -1446,7 +1566,7 @@ fn start(code: Str, in_memory: Bool, sys: cap System) -> Running | IoError:
       let tmp = path.join(dir, "ct-new-" + unique())
       write(tmp, code)?
       rename(tmp, file)?
-    let child = sys.proc.start([helper(), "run", "--lazy", file, "water"]) else(e):
+    let child = sys.proc.start([..env, helper(), "run", "--lazy", file, "water"]) else(e):
       return IoError(msg: e.msg)
     return Running(child: child)
   let exe = path.join(dir, "ct-" + fnv(code) + "-" + fnv(files.RUNTIME))
@@ -1456,12 +1576,12 @@ fn start(code: Str, in_memory: Bool, sys: cap System) -> Running | IoError:
     # Constants cannot call C, but the rest of the program may mention C libraries.
     let _ = build(code, tmp, [], quick(), NO_INFO, true)?
     rename(tmp, exe)?
-  let child = sys.proc.start([exe]) else(e):
+  let child = sys.proc.start([..env, exe]) else(e):
     return IoError(msg: e.msg)
   Running(child: child)
 
 # Sends a message, unless it is empty, and waits for an answer.
-fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -> Str | IoError:
+fn ask(r: inout Running, message: Str, left: Int, limit: Int, host: Host, sys: cap System) -> Str | IoError:
   if message != "":
     var size = []
     emit.put_int(&size, message.len(), 4)
@@ -1469,11 +1589,14 @@ fn ask(r: inout Running, message: Str, left: Int, limit: Int, sys: cap System) -
     let sent = sys.proc.send(r.child, size.text() + message)
   let end = sys.clock.now() + left
   while r.got.len() < 4 or r.got.len() < 4 + number_at(r.got, 0):
-    match sys.proc.receive(r.child, 1 << 20, max(end - sys.clock.now(), 0)):
+    let rest = max(end - sys.clock.now(), 0)
+    match sys.proc.receive(r.child, 1 << 20, if host.now is AtomicInt then min(rest, 20.ms) else rest):
       s: Str if s != "":
         r.got += s
       Str | ProcError:
         return IoError(msg: "crashed, perhaps because it recursed too deeply")
+      None if sys.clock.now() < end:
+        return IoError(msg: "was stopped") if is_late(host)
       None:
         let n = limit / 1000000000
         let s = if n == 1 then "" else "s"
@@ -1663,10 +1786,10 @@ struct Look:
   l: Loader
   g: emit.Gen
 # `root` is the folder that imports start from, or empty for the one of `main`. With `still`, nothing starts.
-fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, still: Bool, sys: cap System) -> Look:
+fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?, sys: cap System) -> Look:
   var l = loader(flags, limit)
   l.root = root
-  l.host = Host(loose: true, open: open, still: still)
+  l.host = Host(loose: true, open: open, still: still, later_proofs: judged is Map<Str, Judged>, judged: judged ?? Map())
   let file = path.name(main)
   let settings = file == PROJECT or file == "project.local.water"
   if settings:
@@ -1698,6 +1821,15 @@ fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sti
   for e in g.ts.errors:
     g.notes.error!(e)
   Look(l: l, g: g)
+
+# Asks the solver about the proofs of a program that is open in an editor. `host` has their keys and where the answers go.
+fn prove(host: Host, root: Str, flags: [Str], limit: Int, sys: cap System):
+  var l = loader(flags, limit)
+  l.root = root
+  l.host = host
+  let _ = load(&l, host.main)
+  for r in l.host.running.values():
+    sys.proc.stop(r.child)
 
 # Reads a `project.water` by itself, as an editor shows it.
 fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
@@ -1738,7 +1870,7 @@ fn built_with(l: Loader, env: cap Env) -> Str:
 fn run_sites(l: inout Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Result> | Error:
   var results = Map()
   let where = first.sites[0].pos
-  var r = start(first.ir, l.host.in_memory) else(e):
+  var r = start(first.ir, l.host.in_memory, false) else(e):
     return fail("E130", where, e.msg)
   let failed = compute(&r, first.sites, l.limit, &results)
   sys.proc.stop(r.child)
@@ -1764,7 +1896,7 @@ fn library_copy(p: prog.Prog, sys: cap System) -> Str | IoError:
   dir
 fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
   for s in sites:
-    let b = ask(&r, "", limit, limit) else(e):
+    let b = ask(&r, "", limit, limit, Host()) else(e):
       return fail("E130", s.pos, "this code " + e.msg)
     let b = answer(b) else(e):
       return fail("E130", s.pos, e.msg)

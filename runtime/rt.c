@@ -2890,7 +2890,7 @@ int64_t rt_process(Str *words, int64_t count, Str *input, int64_t capture, Str *
   return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }
 // Programs that run next to this one. An entry stays until `rt_child_stop`, so that its number never means another program.
-typedef struct Child { struct Child *next; int64_t id; pid_t pid; int in, out; } Child;
+typedef struct Child { struct Child *next; int64_t id; pid_t pid; int in, out, group; } Child;
 static Child *children; static int64_t child_ids; static pthread_mutex_t child_lock = PTHREAD_MUTEX_INITIALIZER;
 static int child_at(int64_t id, Child *c) {
   pthread_mutex_lock(&child_lock);
@@ -2901,21 +2901,25 @@ static int child_at(int64_t id, Child *c) {
 }
 int64_t rt_child_start(Str *words, int64_t count) {
   last_errno = 0; last_msg = 0; fflush(stdout);
-  int in[2] = {-1, -1}, out[2] = {-1, -1}; pid_t pid = 0;
+  int in[2] = {-1, -1}, out[2] = {-1, -1}, group = 0; pid_t pid = 0;
   if (pipe_new(in) || pipe_new(out)) last_errno = errno;
   else {
     char **argv = words_argv(words, count);
+    // The language server stops a macro together with the solver that it started. Elsewhere, Ctrl+C has to reach both, so they stay in one group.
+    group = count > 2 && !strcmp(argv[0], "env") && !strcmp(argv[1], "WATER_GROUP=");
+    posix_spawnattr_t at; posix_spawnattr_init(&at);
+    if (group) { posix_spawnattr_setpgroup(&at, 0); posix_spawnattr_setflags(&at, POSIX_SPAWN_SETPGROUP); }
     posix_spawn_file_actions_t a; posix_spawn_file_actions_init(&a);
     posix_spawn_file_actions_adddup2(&a, in[0], 0); posix_spawn_file_actions_adddup2(&a, out[1], 1);
-    last_errno = posix_spawnp(&pid, argv[0], &a, 0, argv, environ);
-    posix_spawn_file_actions_destroy(&a); free(argv);
+    last_errno = posix_spawnp(&pid, argv[group * 2], &a, &at, argv + group * 2, environ);
+    posix_spawn_file_actions_destroy(&a); posix_spawnattr_destroy(&at); free(argv);
   }
   if (in[0] >= 0) close(in[0]);
   if (out[1] >= 0) close(out[1]);
   if (last_errno) { if (in[1] >= 0) close(in[1]); if (out[0] >= 0) close(out[0]); return 0; }
   Child *c = malloc(sizeof *c); if (!c) die_oom();
   pthread_mutex_lock(&child_lock);
-  *c = (Child){children, ++child_ids, pid, in[1], out[0]}; children = c;
+  *c = (Child){children, ++child_ids, pid, in[1], out[0], group}; children = c;
   pthread_mutex_unlock(&child_lock);
   return c->id;
 }
@@ -2952,7 +2956,7 @@ int64_t rt_child_stop(int64_t id) {
   if (!c) return 0;
   int st; pid_t pid = c->pid;
   // The pipes are closed last: many programs end by themselves when their input does, and the code would be a matter of luck.
-  if (waitpid(pid, &st, WNOHANG) == 0) { kill(pid, SIGKILL); while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
+  if (waitpid(pid, &st, WNOHANG) == 0) { kill(c->group ? -pid : pid, SIGKILL); while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {} }
   close(c->in); close(c->out); free(c);
   return WIFSIGNALED(st) ? 128 + WTERMSIG(st) : WEXITSTATUS(st);
 }

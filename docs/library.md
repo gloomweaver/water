@@ -855,6 +855,19 @@ With `a + (b - a) / 2` it holds.
 * **Again and again:** a proof that held is not repeated until it, something that it uses, or Z3 changes. `--no-proofs` leaves all of them out. Proofs in a library count
   only when you work on the library itself.
 
+### Proofs in an editor
+
+The language server runs proofs by itself, those in front of functions and those in front of tests:
+
+* **When:** about 0.3 seconds after the last change, one after the other. Only those run whose code has changed, or something that they use. If you type on, Z3 stops at once, and completion and
+  errors do not wait for it.
+* **Above each proof**, and above each function that it names, an editor shows `proving ...`, `proven`, `wrong`, `not proven` if Z3 could not decide it, or `not provable yet` if the
+  proof uses something that proofs cannot.
+* **A wrong proof** is an error at its place in the code, with values. One that is undecided is a warning. A test that cannot be a proof still runs, so that is only a note.
+* **Without Z3**, one note at the first proof of the file says so.
+* **Off:** `water.proofs.background` in the settings of VS Code. Another editor sends `{"proofs": {"background": false}}` as `initializationOptions`, or in `water` with
+  `workspace/didChangeConfiguration`. In a folder that is not trusted, and with `water lsp --no-macros`, no proof runs.
+
 ### A test that is also a proof
 
 `@proof` can stand in front of a [test with random values](tests.md#random-values), too:
