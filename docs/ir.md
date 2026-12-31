@@ -146,6 +146,9 @@ or `.s` and `.d` for floats. Lane 0 is at the lowest address. Each lane follows 
 - `vsqrt` `vfloor` `vceil` `vtrunc` `vabs` with floats, each with one operand.
 - `vand` `vor` `vxor` `vnot`: all 128 bits, without lanes.
 - `vceq` with any lanes, `vcslt` and `vcult` with integers, `vclt` and `vcle` with floats: a lane gets all ones for true, and zeros for false.
+- `vshr` and `vsar` with integers, as in `%v =v vshr.b V, W`: every lane shifted by the same count, of which only the bits that fit the lane matter.
+  `vsar` repeats the sign.
+- `%v =v vat TABLE, V`: for each lane of 8 bits in `V` the byte of `TABLE` at that place. Only the lowest 4 bits of a place count.
 - `%m =w vbits.b V`: the highest bit of each lane, with lane 0 in bit 0. For `.b`, `.h`, `.w` and `.l`.
 - `%n =l vsum.b V`: the sum of all lanes, as numbers without a sign. For `.b`, `.h`, `.w` and `.l`.
 - `%m =w vany V`: 1 if any bit is set, otherwise 0.

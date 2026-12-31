@@ -345,8 +345,9 @@ bundles and auto-threading, tasks with
 - `Simd<T, N>` holds 128 bits of numbers: `Simd<U8, 16>`, `Simd<I16, 8>`, `Simd<F32, 4>`, `Simd<F64, 2>` and so on; no other N is
   allowed. `Simd.splat<U8, 16>(x)` repeats a value, and `Simd.load<U8, 16>(list, at: i)` reads from a list, or bytes from a `Str`.
   `v.store(list!, at: i)` writes. Both stop the program if the list ends too early. `+ - *` work on each lane and wrap around, `/` is for
-  floats, `& | ^` and `not()` for integers; there are no shifts. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
-  `& | ^`, `not()` and `pick(a, b)`. `sum()` adds the lanes of integers up to an `Int`. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
+  floats, `& | ^` and `not()` for integers. `v >> 4` shifts each integer by the same count; there is no `<<`. `eq ne lt le gt ge` give a `Mask<T, N>` with `any all first count bits`,
+  `& | ^`, `not()` and `pick(a, b)`. `sum()` adds the lanes of integers up to an `Int`. `table.at(indexes)`,
+  both `Simd<U8, 16>`, looks up 16 bytes at once: lane k is `table[indexes[k] & 15]`, so only the lowest 4 bits of an index count. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
   operation is a call into the runtime, which is slow, so use it for correctness only.
 - Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, and so do vectors of floats, for each lane. The square root of a number below 0 is NaN.
 - `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.

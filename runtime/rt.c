@@ -845,6 +845,8 @@ int64_t rt_popcnt(uint64_t x) { return __builtin_popcountll(x); }
   void rt_vmul_##k(V##k *r, V##k *a, V##k *b) { *r = *a * *b; } \
   void rt_vceq_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a == *b); }
 #define INTS(k, elem, arg, mask) LANES(k, elem, arg, mask) \
+  void rt_vshr_##k(V##k *r, V##k *a, uint32_t n) { *r = *a >> (elem)(n & (8 * sizeof(elem) - 1)); } \
+  void rt_vsar_##k(M##k *r, M##k *a, uint32_t n) { *r = *a >> (mask)(n & (8 * sizeof(elem) - 1)); } \
   void rt_vcult_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a < *b); } \
   void rt_vcslt_##k(M##k *r, M##k *a, M##k *b) { *r = (M##k)(*a < *b); } \
   int64_t rt_vsum_##k(V##k *a) { int64_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r += (*a)[i]; return r; } \
@@ -861,6 +863,30 @@ ROUND(s, float, sqrt, __builtin_sqrtf) ROUND(s, float, floor, __builtin_floorf) 
 ROUND(s, float, trunc, __builtin_truncf) ROUND(s, float, abs, __builtin_fabsf)
 ROUND(d, double, sqrt, __builtin_sqrt) ROUND(d, double, floor, __builtin_floor) ROUND(d, double, ceil, __builtin_ceil)
 ROUND(d, double, trunc, __builtin_trunc) ROUND(d, double, abs, __builtin_fabs)
+// Looks up 16 bytes at once: those of `t` at the places in `i`, of which the lowest 4 bits count. Release builds put this right into the loop around
+// it. The first x86-64 processors do not have the instruction. Asking what this one can do once at the start leaves one comparison here.
+typedef uint8_t Bytes __attribute__((vector_size(16)));
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#elif defined(__x86_64__)
+#include <cpuid.h>
+int rt_has_pshufb;
+__attribute__((constructor)) static void look_at_processor(void) { unsigned a, b, c, d; rt_has_pshufb = __get_cpuid(1, &a, &b, &c, &d) && c >> 9 & 1; }
+__attribute__((noinline, cold)) static Bytes table_slowly(Bytes t, Bytes i) { Bytes r; for (int k = 0; k < 16; k++) r[k] = t[i[k]]; return r; }
+#endif
+__attribute__((always_inline)) inline Bytes rt_table(Bytes t, Bytes i) {
+  i &= 15;
+#if defined(__x86_64__)
+  if (__builtin_expect(!rt_has_pshufb, 0)) return table_slowly(t, i);
+  __asm__("pshufb %1, %0" : "+x"(t) : "x"(i)); return t;
+#elif defined(__aarch64__)
+  return (Bytes)vqtbl1q_u8((uint8x16_t)t, (uint8x16_t)i);
+#else
+  Bytes r; for (int k = 0; k < 16; k++) r[k] = t[i[k]]; return r;
+#endif
+}
+extern Bytes rt_table(Bytes t, Bytes i);
+void rt_vat(Vb *r, Vb *t, Vb *i) { *r = rt_table(*t, *i); }
 void rt_vand(Vl *r, Vl *a, Vl *b) { *r = *a & *b; }
 void rt_vor(Vl *r, Vl *a, Vl *b) { *r = *a | *b; }
 void rt_vxor(Vl *r, Vl *a, Vl *b) { *r = *a ^ *b; }
@@ -4162,7 +4188,6 @@ __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint
   vst1q_u32(h, vaddq_u32(a, a0)); vst1q_u32(h + 4, vaddq_u32(e, e0));
 }
 #elif defined(__x86_64__)
-#include <cpuid.h>
 #include <immintrin.h>
 static int sha256_known(void) {
   unsigned a, b, c, d;

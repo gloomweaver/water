@@ -3,6 +3,11 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+* **Lookups in `Simd`:** `table.at(indexes)` on a `Simd<U8, 16>` picks 16 bytes by their place at once, and `v >> 4` shifts all lanes of integers. See
+  [docs/details.md](docs/details.md#rules-the-syntax-specification-does-not-cover).
+
 ## 0.7.0
 
 Some code for 0.6.0 has to change. `water migrate 0.6` shows it, and `water migrate 0.6 --write` rewrites a project. Everybody who runs a server should update, because of `web.failed`,

@@ -23,7 +23,7 @@ pub enum Un { Copy, Neg, Extsb, Extub, Extsh, Extuh, Extsw, Extuw, Exts, Truncd,
 pub enum Mem { B(bool), H(bool), W(bool), L, S, D, V }
 /// Operations on vectors, and the lanes they work with. Those that work on all bits at once have `Lane::B`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Vop { Splat, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Sum, Any, Sqrt, Floor, Ceil, Trunc, Abs }
+pub enum Vop { Splat, At, Shr, Sar, Add, Sub, Mul, Div, And, Or, Xor, Not, Eq, Lt, Ult, Le, Bits, Sum, Any, Sqrt, Floor, Ceil, Trunc, Abs }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Lane { B, H, W, L, S, D }
 #[derive(Debug)]
@@ -300,12 +300,12 @@ fn call<'a>(p: &mut P<'a>, f: &mut F<'a>) -> R<(Val<'a>, Vec<(Class, Val<'a>)>)>
     Ok((to, args))
 }
 fn vector(op: &str) -> Option<(Vop, Lane)> {
-    let Some((op, k)) = op.split_once('.') else { return Some((match op { "vand" => Vop::And, "vor" => Vop::Or, "vxor" => Vop::Xor, "vnot" => Vop::Not, "vany" => Vop::Any, _ => return None }, Lane::B)) };
+    let Some((op, k)) = op.split_once('.') else { return Some((match op { "vand" => Vop::And, "vor" => Vop::Or, "vxor" => Vop::Xor, "vat" => Vop::At, "vnot" => Vop::Not, "vany" => Vop::Any, _ => return None }, Lane::B)) };
     let k = match k { "b" => Lane::B, "h" => Lane::H, "w" => Lane::W, "l" => Lane::L, "s" => Lane::S, "d" => Lane::D, _ => return None };
     let float = matches!(k, Lane::S | Lane::D);
     Some((match (op, float) {
         ("splat", _) => Vop::Splat, ("vadd", _) => Vop::Add, ("vsub", _) => Vop::Sub, ("vmul", _) => Vop::Mul, ("vdiv", true) => Vop::Div, ("vceq", _) => Vop::Eq,
-        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, ("vsum", false) => Vop::Sum,
+        ("vcslt", false) | ("vclt", true) => Vop::Lt, ("vcult", false) => Vop::Ult, ("vshr", false) => Vop::Shr, ("vsar", false) => Vop::Sar, ("vcle", true) => Vop::Le, ("vbits", false) => Vop::Bits, ("vsum", false) => Vop::Sum,
         ("vsqrt", true) => Vop::Sqrt, ("vfloor", true) => Vop::Floor, ("vceil", true) => Vop::Ceil, ("vtrunc", true) => Vop::Trunc, ("vabs", true) => Vop::Abs, _ => return None,
     }, k))
 }

@@ -1222,7 +1222,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
       g.o!("call $rt_show_add(l {l.addr})")
       return ()
   # `distance *= 2`
-  let scales = (g.ts.all[t].wraps or t == DURATION) and (a.op == "*=" or a.op == "/=")
+  let scales = (g.ts.all[t].wraps or t == DURATION) and (a.op == "*=" or a.op == "/=") or a.op == ">>=" and g.ts.kind(t) == SIMD
   var v = if not scales then expr_ty(g!, p, a.value, t)? else if t == DURATION then expr_ty(g!, p, a.value, INT)? else expr(g!, p, a.value, t)?
   if a.op == "=":
     let n = a.target.kind
@@ -3147,6 +3147,12 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`" + hint) if gives == ANY
     let v = arith(g!, p, o, V(t: INT, r: x.r), V(t: INT, r: y.r), pos)?
     return V(t: gives, r: v.r)
+  if o == ">>" and g.ts.kind(x.t) == SIMD and not g.ts.all[x.t].flag and g.ts.is_int(g.ts.part(x.t, 0)) and y.t == INT:
+    # The same count for each lane
+    let e = g.ts.part(x.t, 0)
+    can_shift(g!, p, e, y.r, pos)?
+    let v = g.vec!(x.r)
+    return g.vec_value!(x.t, g.op!("v", (if g.ts.all[e].flag then "vsar." else "vshr.") + g.ts.lane(x.t) + " {v}, {y.r}"))
   if not g.ts.same(x.t, y.t):
     return fail("E100", pos, "`{o}` needs two values of one type, not `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`")
   let t = x.t
@@ -3217,15 +3223,7 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
       let bad = g.op!("w", "and {one}, {least}")
       stop_if(g!, p, bad, "$rt_overflow", ", l 47, l 3, l {x.r}, l -1", pos)
   if o == "<<" or o == ">>":
-    let size = g.ts.all[t].n
-    if by.starts_with("%"):
-      # A count below zero is a very large one here.
-      let bad = g.op!("w", "cugel {by}, {size}")
-      stop_if(g!, p, bad, "$rt_bad_shift", ", l {int_kind(g, t)}, l {by}", pos)
-    else:
-      let n = int_of(g, t, by)
-      if n.neg or n.n >= U64(size):
-        return fail("E115", pos, "`" + g.ts.show(t) + "` has {size} bits, so it cannot be shifted by " + shown_int(g, t, by))
+    can_shift(g!, p, t, by, pos)?
   var r = g.op!(class, "{op} {x.r}, {by}")
   if o == "/" and signed and g.ts.all[t].n < 64:
     # Only the smallest number divided by -1 does not fit.
@@ -3235,6 +3233,18 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
   else if op == "shl" or wraps:
     r = g.wrap!(t, r)
   V(t: t, r: r)
+
+# Checks how far an integer of type `t` is shifted.
+fn can_shift(g: inout Gen, p: Prog, t: Int, by: Str, pos: Pos) -> () | Error:
+  let size = g.ts.all[t].n
+  if by.starts_with("%"):
+    # A count below zero is a very large one here.
+    let bad = g.op!("w", "cugel {by}, {size}")
+    stop_if(g!, p, bad, "$rt_bad_shift", ", l {int_kind(g, t)}, l {by}", pos)
+  else:
+    let n = int_of(g, t, by)
+    if n.neg or n.n >= U64(size):
+      return fail("E115", pos, "`" + g.ts.show(t) + "` has {size} bits, so it cannot be shifted by " + shown_int(g, t, by))
 
 # The same if at least one of the types is made with `new`. If that is from a number, two values of the type can be added, and one can be
 # multiplied with a plain number. The quotient of two is a plain number. For a `Duration`, the plain number is an `Int`.
@@ -7301,6 +7311,12 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
       g.vec_value!(t, g.pick!(g.lanes!(t, if m == "min" then "lt" else "gt", y.r, x.r), y.r, x.r))
+    "at" if e == types.UINT8:
+      takes(1, args, m, pos)?
+      let y = expr_ty(g!, p, args[0].value, t)?
+      let table = g.vec!(x.r)
+      let v = g.vec!(y.r)
+      g.vec_value!(t, g.op!("v", "vat {table}, {v}"))
     "sum" if g.ts.is_int(e):
       takes(0, args, m, pos)?
       let k = g.ts.lane(t)

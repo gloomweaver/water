@@ -279,6 +279,8 @@ int64_t rt_popcnt(uint64_t x) { return __builtin_popcountll(x); }
   void rt_vmul_##k(V##k *r, V##k *a, V##k *b) { *r = *a * *b; } \
   void rt_vceq_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a == *b); }
 #define INTS(k, elem, arg, mask) LANES(k, elem, arg, mask) \
+  void rt_vshr_##k(V##k *r, V##k *a, uint32_t n) { *r = *a >> (elem)(n & (8 * sizeof(elem) - 1)); } \
+  void rt_vsar_##k(M##k *r, M##k *a, uint32_t n) { *r = *a >> (mask)(n & (8 * sizeof(elem) - 1)); } \
   void rt_vcult_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a < *b); } \
   void rt_vcslt_##k(M##k *r, M##k *a, M##k *b) { *r = (M##k)(*a < *b); } \
   int32_t rt_vbits_##k(M##k *a) { int32_t r = 0; for (int i = 0; i < (int)(16 / sizeof(elem)); i++) r |= ((*a)[i] < 0) << i; return r; }
@@ -288,6 +290,9 @@ int64_t rt_popcnt(uint64_t x) { return __builtin_popcountll(x); }
   void rt_vcle_##k(M##k *r, V##k *a, V##k *b) { *r = (M##k)(*a <= *b); }
 INTS(b, uint8_t, uint32_t, int8_t) INTS(h, uint16_t, uint32_t, int16_t) INTS(w, uint32_t, uint32_t, int32_t) INTS(l, uint64_t, uint64_t, int64_t)
 FLOATS(s, float, int32_t) FLOATS(d, double, int64_t)
+typedef uint8_t Bytes __attribute__((vector_size(16)));
+Bytes rt_table(Bytes t, Bytes i) { return (Bytes)__builtin_wasm_swizzle_i8x16((__attribute__((vector_size(16))) signed char)t, (__attribute__((vector_size(16))) signed char)(i & 15)); }
+void rt_vat(Vb *r, Vb *t, Vb *i) { *r = rt_table(*t, *i); }
 void rt_vand(Vl *r, Vl *a, Vl *b) { *r = *a & *b; }
 void rt_vor(Vl *r, Vl *a, Vl *b) { *r = *a | *b; }
 void rt_vxor(Vl *r, Vl *a, Vl *b) { *r = *a ^ *b; }

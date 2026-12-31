@@ -159,7 +159,9 @@ struct Slot { size: u32, memory: bool, parts: Vec<(i32, Type, Option<Variable>)>
 
 struct Tr<'a, 'b> { b: FunctionBuilder<'b>, names: &'a HashMap<&'a str, Name>, held: Vec<Held>, slots: Vec<Slot>, funs: HashMap<&'a str, ir::FuncRef>, datas: HashMap<&'a str, ir::GlobalValue>, conv: CallConv, fuel: Option<i64>,
     /// The operation that the last instruction checked, and its result
-    exact: Option<(Bin, Val<'a>, Val<'a>, Value)> }
+    exact: Option<(Bin, Val<'a>, Val<'a>, Value)>,
+    /// Whether the processor is an x86-64 that can look up 16 bytes at once
+    pshufb: bool }
 
 /// `fuel` is the address of a number that each call and each round of a loop makes smaller. The code stops with a trap below 0.
 pub fn function<'a>(fuel: Option<i64>, f: &Fun<'a>, names: &'a HashMap<&'a str, Name>, isa: &dyn TargetIsa, cx: &mut Context, fcx: &mut FunctionBuilderContext) -> R<Compiled> {
@@ -167,7 +169,7 @@ pub fn function<'a>(fuel: Option<i64>, f: &Fun<'a>, names: &'a HashMap<&'a str, 
     cx.clear();
     cx.func.signature = sig.clone();
     cx.func.name = UserFuncName::user(0, id.as_u32());
-    let mut t = Tr { b: FunctionBuilder::new(&mut cx.func, fcx), names, held: vec![Held::None; f.regs.len()], slots: vec![], funs: HashMap::new(), datas: HashMap::new(), conv: isa.default_call_conv(), fuel, exact: None };
+    let mut t = Tr { b: FunctionBuilder::new(&mut cx.func, fcx), names, held: vec![Held::None; f.regs.len()], slots: vec![], funs: HashMap::new(), datas: HashMap::new(), conv: isa.default_call_conv(), fuel, exact: None, pshufb: isa.isa_flags().iter().any(|f| f.name == "has_ssse3" && f.as_bool() == Some(true)) };
     t.body(f)?;
     t.b.finalize();
     let c = cx.compile(isa, &mut ControlPlane::default()).map_err(|e| format!("{:?}", e.inner))?;
@@ -316,6 +318,27 @@ impl<'a> Tr<'a, '_> {
         self.b.ins().global_value(types::I64, g)
     }
     /// An operand. `t` may be smaller than the register.
+    /// The bytes of `a` at the places in `i`, of which the lowest 4 bits count
+    fn table(&mut self, a: Value, i: Value) -> Value {
+        let low = self.b.ins().iconst(types::I8, 15);
+        let low = self.b.ins().splat(types::I8X16, low);
+        let i = self.b.ins().band(i, low);
+        if !cfg!(target_arch = "x86_64") { return self.b.ins().swizzle(a, i); }
+        if self.pshufb { return self.b.ins().x86_pshufb(a, i); }
+        // The first processors do not have the instruction, so this goes through memory.
+        let s = self.b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 48, 4));
+        self.b.ins().stack_store(a, s, 0);
+        self.b.ins().stack_store(i, s, 16);
+        let from = self.b.ins().stack_addr(types::I64, s, 0);
+        for k in 0..16 {
+            let n = self.b.ins().stack_load(types::I8, s, 16 + k);
+            let n = self.b.ins().uextend(types::I64, n);
+            let at = self.b.ins().iadd(from, n);
+            let x = self.b.ins().load(types::I8, MemFlags::trusted(), at, 0);
+            self.b.ins().stack_store(x, s, 32 + k);
+        }
+        self.b.ins().stack_load(types::I8X16, s, 32)
+    }
     fn val(&mut self, v: &Val<'a>, t: Type) -> Value {
         let x = match v {
             Val::Num(n) => return match t { types::F32 => self.b.ins().f32const(ir::immediates::Ieee32::with_bits(*n as u32)), types::F64 => self.b.ins().f64const(ir::immediates::Ieee64::with_bits(*n as u64)), types::I32 => self.b.ins().iconst(t, *n as u32 as i64), _ => self.b.ins().iconst(t, *n) },
@@ -423,6 +446,14 @@ impl<'a> Tr<'a, '_> {
                     let x = self.val(x, match k { Lane::B | Lane::H | Lane::W => types::I32, _ => t.lane_type() });
                     let x = if matches!(k, Lane::B | Lane::H) { self.b.ins().ireduce(t.lane_type(), x) } else { x };
                     self.b.ins().splat(t, x)
+                } else if matches!(op, Vop::Shr | Vop::Sar) {
+                    let a = self.val(x, types::I8X16);
+                    let a = if t == types::I8X16 { a } else { self.b.ins().bitcast(t, bytes, a) };
+                    let n = self.val(y.as_ref().unwrap(), types::I32);
+                    if *op == Vop::Shr { self.b.ins().ushr(a, n) } else { self.b.ins().sshr(a, n) }
+                } else if *op == Vop::At {
+                    let (a, i) = (self.val(x, t), self.val(y.as_ref().unwrap(), t));
+                    self.table(a, i)
                 } else {
                     let vec = |g: &mut Self, v: &Val<'a>| { let v = g.val(v, types::I8X16); if t == types::I8X16 { v } else { g.b.ins().bitcast(t, bytes, v) } };
                     let a = vec(self, x);
@@ -464,7 +495,7 @@ impl<'a> Tr<'a, '_> {
                             return Ok(());
                         }
                         Vop::Any => { let v = i.vany_true(a); self.held[*r as usize] = Held::Flag(v); return Ok(()); }
-                        Vop::Splat => unreachable!(),
+                        Vop::Splat | Vop::At | Vop::Shr | Vop::Sar => unreachable!(),
                     }
                 };
                 let v = if self.b.func.dfg.value_type(v) == types::I8X16 { v } else { self.b.ins().bitcast(types::I8X16, bytes, v) };
