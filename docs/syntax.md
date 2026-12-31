@@ -804,7 +804,7 @@ macro json(options, item):
 * **Members:** Attributes also stand before fields and functions in a struct. The struct's own attributes run first and see them in the tree, so `json` can read `@skip` and take it out. Those that remain are then macro calls that get the member and return members.
 * **Generated methods** go into the struct: the macro returns the struct with one more `fn` in its `Block`. A method that a quote adds belongs to the struct under its plain name, because member names have no scope.
 
-One attribute is built in. Before a `macro`, `@fmt` tells `water fmt` how to treat the blocks of its calls: `@fmt(raw)` moves a block as a whole and changes nothing inside, and `@fmt(align: "->")` puts the first `->` of neighbouring lines below each other. Raw text is always `raw`. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.
+Two attributes are built in. Before a `test`, `@timeout(60.s)` says [how long it may take](tests.md#time-limit), and other attributes can stand above or below it. Before a `macro`, `@fmt` tells `water fmt` how to treat the blocks of its calls: `@fmt(raw)` moves a block as a whole and changes nothing inside, and `@fmt(align: "->")` puts the first `->` of neighbouring lines below each other. Raw text is always `raw`. The formatter looks for the macro in the file and in the modules that it imports, and formats as usual if it is not there.
 
 `@fmt(with: tidy)` leaves the blocks to `tidy`, a function in the module of the macro:
 

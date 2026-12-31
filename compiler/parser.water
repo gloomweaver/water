@@ -488,6 +488,7 @@ struct Parser:
   macros: Map<Str, Macro>
   expands: Bool
   depth: Int = 0
+  timeout: Int? = None  # for the test that comes next
 
   fn items(self: inout Self, gs: [Node], into: inout [Item], out: cap Expansion) -> () | Error:
     var i = 0
@@ -509,6 +510,14 @@ struct Parser:
         let k = gs[i].kids[1]
         if gs[i].kids.len() < 3 or not fmt.rule(gs[i].kids[2].kids).has_value():
           return reader.fail("G007", k.pos, "write `@fmt(raw)`, `@fmt(align: \"->\")` or `@fmt(with: name)`")
+      else if self.expands and is_timeout(gs, i):
+        if gs[i + 1].kids[0].is_op("@"):
+          return reader.fail("G007", gs[i + 1].kids[1].pos, "`@timeout` stands here twice") if gs[i + 1].kids[1].text == "timeout"
+          # Another attribute may change the test or need it right below, so this one goes last.
+          let k = item_below(gs, i)
+          self.items!([..gs[i + 1..k], gs[i], ..gs[k..]], &into)?
+          return false
+        self.timeout = timeout(gs[i])?
       else if self.expands:
         self.items!(self.expand_attribute!(gs, i)?, &into)?
         self.depth -= 1
@@ -531,14 +540,17 @@ struct Parser:
     while k < gs.len() and gs[k].kids[0].is_op("@"):
       k += 1
     let ks = gs[i].kids
-    return reader.fail("E091", ks[1].pos, "no macro named `" + ks[1].text + "`") if not self.macros.has(ks[1].text)
+    if not self.macros.has(ks[1].text):
+      let what = if ks[1].text == "timeout" then "; `@timeout` is only for a `test`" else ""
+      return reader.fail("E091", ks[1].pos, "no macro named `{ks[1].text}`{what}")
     var args: [Node] = if ks.len() < 3 then [] else if ks[2].kind == reader.TEXT then [ks[2]] else ks[2].kids
     return reader.fail("G001", gs[k - 1].pos, "an attribute stands before the item that it changes") if k == gs.len()
     args.push!(gs[k])
     let m = self.macros[ks[1].text]
     if m.typed:
       # The item stays as it is, so nothing may change it afterwards.
-      return reader.fail("E092", gs[i + 1].kids[1].pos, "`@{ks[1].text}` needs types, so it comes last, right before the item") if k > i + 1
+      for j in i + 1..k:
+        return reader.fail("E092", gs[j].kids[1].pos, "`@{ks[1].text}` needs types, so it comes last, right before the item") if not is_timeout(gs, j)
       self.fits(ks[1], m, args)?
       args = packed(ks[1], m, args)
       self.depth += 1
@@ -550,7 +562,7 @@ struct Parser:
           return e
         None -> ()
       out.later(ks[1], m, args)?
-      return gs[k..]
+      return gs[i + 1..]
     let b = self.expand!(ks[1], args)?
     var list = gs[i + 1..k]
     list.append!(b.kids)
@@ -698,6 +710,9 @@ struct Parser:
     for i in 0..gs.len():
       let ks = gs[i].kids
       var got = []
+      if ks[0].is_op("@") and is_timeout(gs, i):
+        list.push!(gs[i])
+        continue
       if ks[0].is_op("@"):
         got = self.expand_attribute!(gs, i)?
       else if is_macro_shaped(ks) and (self.macros.has(ks[0].text) or not is_call_shaped(ks)):
@@ -883,7 +898,8 @@ struct Parser:
         if is_kind(gs, at, reader.PARENS):
           ps = self.params!(gs, &at, false)?
         let title = gs[at.i].kids[1].text
-        ast.Test(pos: t.pos, name: title, params: ps, body: self.body!(gs, &at)?)
+        let timeout = replace(&self.timeout, None)
+        ast.Test(pos: t.pos, name: title, params: ps, body: self.body!(gs, &at)?, timeout: timeout)
       _:
         return reader.fail("G001", t.pos, "expected a top-level item")
     )
@@ -1777,6 +1793,27 @@ fn attribute(gs: [Node], i: Int) -> ast.Attribute | Error:
     at.p += 1
   done(gs, at)?
   ast.Attribute(call: gs[i])
+
+fn item_below(gs: [Node], i: Int) -> Int:
+  var k = i + 1
+  while k < gs.len() and gs[k].kids[0].is_op("@"):
+    k += 1
+  k
+# Whether the attribute at `i` is the time of a test, which is so if a test follows.
+fn is_timeout(gs: [Node], i: Int) -> Bool:
+  let k = item_below(gs, i)
+  gs[i].kids[1].text == "timeout" and k < gs.len() and gs[k].kids[0].kind == reader.ID and gs[k].kids[0].text == "test"
+fn timeout(g: Node) -> Int | Error:
+  let args: [Node] = if g.kids.len() == 3 and g.kids[2].kind == reader.PARENS then g.kids[2].kids else []
+  let n = (if args.len() == 1 then duration(args[0].kids) else None) else:
+    return reader.fail("G007", g.kids[1].pos, "`@timeout` needs a time, such as `@timeout(60.s)`")
+  n
+# The nanoseconds of `10.s` or `500.ms`
+fn duration(ns: [Node]) -> Int?:
+  let words = ns.map(n => n.text).join("").split(".")
+  let one = (if words.len() == 2 and words[1].ends_with("s") then unit_size(words[1]) else None) ?? 0
+  let n = words[0].replace("_", "").parse_int() ?? 0
+  if one > 0 and n > 0 and n <= 1000000.s / one then n * one else None
 
 # What `16.mb` and `50.ms` count: bytes and nanoseconds
 fn unit_size(name: Str) -> Int?:

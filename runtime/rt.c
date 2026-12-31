@@ -3779,7 +3779,7 @@ enum { PROVEN = 1, SURE = 2, STRICT = 4 };
 // How a test ended with the values from its proof
 enum { BAD = 1, GOOD = 2 };
 typedef struct { int64_t state; const char *why; int64_t n; uint64_t values[]; } Proof;
-typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; const char *fakes; } Test;  // 0, 1 for a property test, 2 for a live one
+typedef struct { const char *name; void (*fn)(void); int64_t kind; Proof *proof; const char *fakes; int64_t limit; } Test;  // 0, 1 for a property test, 2 for a live one. `limit` is how long it may take, in nanoseconds.
 // Whether the solver has shown that every `invariant` at the start of a loop holds in the test that runs. Then those that can take long do not run.
 static int proven_;
 int rt_proven(void) { return proven_; }
@@ -4504,7 +4504,6 @@ enum { UNTESTED, TESTING, TESTED, LATE };
 enum { FAILURE = 1, GONE, NONE_FIT, TOO_LATE };
 typedef struct { _Atomic int state; int failed, runs, worker, given, was, tries; off_t from, mid, to, end, printed; char why[1000]; } Result;
 typedef struct { pid_t pid; int done, out; Inside *in; } Worker;
-static int64_t time_for_test;
 static int64_t awake_ns(void) {
   struct timespec s;
 #ifdef __APPLE__
@@ -4515,9 +4514,9 @@ static int64_t awake_ns(void) {
   return s.tv_sec * 1000000000ll + s.tv_nsec;
 }
 // Only to say what a worker had that did not get to the end
-static void too_late(Result *r, const char *place, int property) {
-  char more[60] = ""; if (property && r->runs) snprintf(more, sizeof more, ". %d input%s before passed", r->runs, r->runs == 1 ? "" : "s");
-  snprintf(r->why, sizeof r->why, "%.900s%sstopped after %g s%s", place ? place : "", place ? ": " : "", time_for_test / 1e9, more); r->failed = TOO_LATE;
+static void too_late(Result *r, const char *place, const Test *t) {
+  char more[60] = ""; if (t->kind == 1 && r->runs) snprintf(more, sizeof more, ". %d input%s before passed", r->runs, r->runs == 1 ? "" : "s");
+  snprintf(r->why, sizeof r->why, "%.900s%sstopped after %g s%s", place ? place : "", place ? ": " : "", t->limit / 1e9, more); r->failed = TOO_LATE;
 }
 // Runs a test with made-up inputs until enough of them fit, or one fails. If one does not fit, the same with sorted lists may.
 enum { ENOUGH = 200, FEW = 20, TRIES = 20000 };
@@ -4563,7 +4562,7 @@ static void test_again(Test *t, Result *r, const Inside *old) {
   in->nchoice = in->best_n = n; in->order = old->order; in->phase = old->phase; replay = 1; r->mid = r->from; proven_ = t->proof && t->proof->state & PROVEN;
   verbose_args = failure ? 1 : ONLY_ARGS; int how = run_once(t); verbose_args = 0;
   fflush(stdout); r->to = lseek(1, 0, SEEK_CUR); if (failure && how == FAILED) { show_printed(); fflush(stdout); } r->end = lseek(1, 0, SEEK_CUR);
-  if (failure && how == FAILED) { snprintf(r->why, sizeof r->why, "%.999s", why_failed); r->failed = FAILURE; r->given = 0; } else too_late(r, old->place, 1);
+  if (failure && how == FAILED) { snprintf(r->why, sizeof r->why, "%.999s", why_failed); r->failed = FAILURE; r->given = 0; } else too_late(r, old->place, t);
   in->order = 0;
 }
 static int fails(Test *t, Result *r) { return r->failed || (t->proof && (t->proof->state & (PROVEN | STRICT)) == STRICT); }
@@ -4628,10 +4627,10 @@ static void copy_end(int fd, off_t from, off_t to) {
   copy_out(fd, from, to);
 }
 // The milliseconds until one of the workers is too late, or until then for a test that starts now
-static int time_left(Worker *w, int *who, struct pollfd *f, int count) {
-  int64_t now = awake_ns(), least = time_for_test;
-  for (int i = 0; i < count; i++) if (f[i].fd >= 0 && atomic_load(&w[who[i]].in->test) >= 0) {
-    int64_t left = atomic_load(&w[who[i]].in->began) + time_for_test - now; if (left < least) least = left;
+static int time_left(Test *t, int64_t n, Worker *w, int *who, struct pollfd *f, int count) {
+  int64_t now = awake_ns(), least = INT64_MAX, k; for (k = 0; k < n; k++) if (t[k].limit < least) least = t[k].limit;
+  for (int i = 0; i < count; i++) if (f[i].fd >= 0 && (k = atomic_load(&w[who[i]].in->test)) >= 0) {
+    int64_t left = atomic_load(&w[who[i]].in->began) + t[k].limit - now; if (left < least) least = left;
   }
   return least < 0 ? 0 : least / 1000000 >= INT_MAX ? INT_MAX : least / 1000000 + 1;
 }
@@ -4656,12 +4655,12 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
       shown++; continue;
     }
     fflush(stdout);
-    if (poll(f, count, time_left(w, who, f, count)) < 0) for (int i = 0; i < count; i++) f[i].revents = 0;
+    if (poll(f, count, time_left(t, n, w, who, f, count)) < 0) for (int i = 0; i < count; i++) f[i].revents = 0;
     int64_t now = awake_ns();
     for (int i = 0; i < count; i++) {
       if (f[i].fd < 0) continue;
       int st = 0, me = who[i], was = TESTING; int64_t late = atomic_load(&w[me].in->test);
-      if (late >= 0 && (now - atomic_load(&w[me].in->began) < time_for_test || !atomic_compare_exchange_strong(&rs[late].state, &was, LATE))) late = -1;
+      if (late >= 0 && (now - atomic_load(&w[me].in->began) < t[late].limit || !atomic_compare_exchange_strong(&rs[late].state, &was, LATE))) late = -1;
       if (late >= 0) kill(w[me].pid, SIGKILL);
       char b[64]; if (late < 0 && (!f[i].revents || read(f[i].fd, b, sizeof b) > 0)) continue;
       while (waitpid(w[me].pid, &st, 0) < 0 && errno == EINTR) {}
@@ -4677,7 +4676,7 @@ static int64_t run_kind(Test *t, Result *rs, int64_t n, int kind, int count, con
         Result *x = &rs[late]; if (!x->tries++) x->printed = x->from;
         x->was = me; lost = 1;
         if (t[late].kind == 1 && x->tries < 3) again = late;
-        else { x->mid = x->to = x->end = x->from; too_late(x, w[me].in->place, t[late].kind == 1); atomic_store(&x->state, TESTED); }
+        else { x->mid = x->to = x->end = x->from; too_late(x, w[me].in->place, &t[late]); atomic_store(&x->state, TESTED); }
       }
       if (!lost && st) { fprintf(stderr, "cannot run the tests\n"); struct stat s; fstat(w[me].out, &s); copy_out(w[me].out, 0, s.st_size); fflush(stdout); exit(1); }
       if (!lost) continue;
@@ -4702,8 +4701,7 @@ static Test *chosen(Test *t, int64_t *n) {
   free(seen); *n = kept; return some;
 }
 // For a debugger: one after the other, in this process.
-int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules, int64_t limit) {
-  (void)limit;
+int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
   t = chosen(t, &n); int64_t bad = 0, lives = 0;
   if (live) for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
   if (lives) rules = live_rules;
@@ -4716,9 +4714,7 @@ int rt_debug_tests(Test *t, int64_t n, int64_t live, const char *rules, const ch
   return bad != 0;
 }
 // `rules` are for `rt_lock`, or 0 without a lockdown: for tests without capabilities, and for live ones.
-// `limit` is how long one test may take, in nanoseconds.
-int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules, int64_t limit) {
-  time_for_test = limit;
+int rt_run_tests(Test *t, int64_t n, int64_t live, const char *rules, const char *live_rules) {
   t = chosen(t, &n); int64_t lives = 0, bad = 0; long cores = sysconf(_SC_NPROCESSORS_ONLN);
   for (int64_t k = 0; k < n; k++) lives += t[k].kind == 2;
   Result *rs = mmap(0, (n + 1) * sizeof *rs, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0); if (rs == MAP_FAILED) die_oom();

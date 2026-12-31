@@ -72,6 +72,16 @@ ok    doubles
   ```
 
   `water test --timeout=60` replaces this for one run, in whole seconds.
+* **For one test**, `@timeout` stands above it:
+
+  ```water
+  @timeout(60.s)
+  test "a very long text" (parts: [Str]):
+    assert unpack(pack(parts.join(""))) == parts.join("")
+  ```
+
+  It counts instead of the time in `project.water`, whether it is longer or shorter. If `--timeout` is there too, the longer of the two counts, so a quick run with `--timeout=2` does not stop a
+  test that is known to be slow.
 * **All inputs** of a test with [random values](#random-values) share the time, and the values with which it was stopped stand in the report. If the time ends while Water looks for smaller values
   that fail, it shows the smallest ones so far.
 * **It is real time**, also with a `FakeClock`. A proof has the limit of its solver instead, and nothing is stopped under a debugger.
