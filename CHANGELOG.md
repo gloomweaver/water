@@ -15,6 +15,8 @@ fixes things.
   in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
   no header is read.
 * `invariant:` and `assume:` of `std.proof` take a block with one condition in each line, and an error names the line that is wrong. `invariant(x)` still works.
+* `0 <= x < n` works, with any number of comparisons in one direction. Each part runs once, and the first comparison that is false ends it. See
+  [docs/syntax.md](docs/syntax.md#25-expressions).
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
   or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).

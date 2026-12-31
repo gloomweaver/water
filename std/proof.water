@@ -734,9 +734,23 @@ struct Prover:
         self.now.live = live
         a = if v.t.kind == UNION then self.either!(bad, b, good, o) else if v.t.fails then b else v
         continue
-      let b = self.expr!(ns, &i, l + 1, if l == 3 then a.t else a.t)
-      a = self.operator!(o, w, a, b)
+      let b = self.expr!(ns, &i, l + 1, a.t)
+      a = if l == 3 then self.compared!(ns, &i, o, a, b) else self.operator!(o, w, a, b)
     a
+  # `a < b`, and what follows it in `a < b < c`
+  fn compared(self: inout Self, ns: [Ast], i: inout Int, o: Ast, a: Val, b: Val) -> Val:
+    return self.operator!(o, word(o), a, b) if level(if i < ns.len() then word(ns[i]) else "") != 3
+    let mid = self.keep!(b)
+    let first = self.operator!(o, word(o), a, mid)
+    let left = self.named!("Bool", first.s)
+    let live = self.now.live
+    self.now.live = and_(live, left)
+    let next = ns[i]
+    i += 1
+    let c = self.expr!(ns, &i, 4, mid.t)
+    let rest = self.compared!(ns, &i, next, mid, c)
+    self.now.live = live
+    boolean(and_(left, rest.s))
   fn is_type(self, v: Val, t: Type) -> Str:
     return if index_in(t, v.t.key) >= 0 or v.t.key == t.key then "true" else "false" if v.t.kind != UNION
     var s = "false"
@@ -753,7 +767,9 @@ struct Prover:
       let two = self.keep!(y)
       let same = self.equal!(one, two)
       return boolean(if w == "==" then same else not_(same))
-    if a.t.kind != INT or b.t.key != a.t.key:
+    # The bare numbers in `0 < 5 < x` can have another type than `x`.
+    let compares = level(w) == 3
+    if a.t.kind != INT or b.t.kind != INT or b.t.key != a.t.key and not compares:
       no(o, "`{w}` with these values")
     let t = a.t
     let x = a.s

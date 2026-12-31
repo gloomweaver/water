@@ -771,7 +771,7 @@ fn search(xs: [Int], x: Int) -> Int?:
   var high = xs.len()
   while low < high:
     invariant:
-      0 <= low and low <= high and high <= xs.len()
+      0 <= low <= high <= xs.len()
       proof.all(0, low, i => xs[i] < x)
       proof.all(high, xs.len(), i => xs[i] > x)
     let mid = low + (high - low) / 2
@@ -813,9 +813,9 @@ fn middle(a: Int, b: Int) -> Int:
 
 @proof
 fn middle_is_between(a: Int, b: Int):
-  assume(0 <= a and a <= b)
+  assume(0 <= a <= b)
   let m = middle(a, b)
-  assert a <= m and m <= b
+  assert a <= m <= b
 ```
 
 ```

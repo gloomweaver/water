@@ -1525,7 +1525,7 @@ fn thunk_as(g: inout Gen, sym: Str, o: Op, name: Str):
 fn value(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   # What can stop the program or be stepped into says where it is, if the statement has more than one line.
   let place = match e.kind:
-    ast.Call | ast.Index | ast.Bin | ast.Try -> debug.part(&g, p, e.pos)
+    ast.Call | ast.Index | ast.Bin | ast.Chain | ast.Try -> debug.part(&g, p, e.pos)
     _ -> ""
   let v = value_of(&g, p, e, w)?
   debug.go_back(&g, place)
@@ -1557,6 +1557,12 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     b: ast.Bin:
       exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
       let v = binary(&g, p, b, w, e.pos)?
+      g.leave_call!()
+      v
+    c: ast.Chain:
+      exclusive(&g, c.sides.map(walk.of), [])?
+      let s = both(&g, p, c.sides[0], c.sides[1], ANY, false)?
+      let v = chained(&g, p, c, 0, s, e.pos)?
       g.leave_call!()
       v
     c: ast.Call -> call(&g, p, c, c.changes, w, e.pos)
@@ -2374,6 +2380,7 @@ fn calls(e: Expr) -> Bool:
     Name | ast.Num | ast.Text | ast.Chr | Bool | () -> false
     l: ast.ListOf -> l.items.any(calls)
     b: ast.Bin -> b.sides.any(calls)
+    c: ast.Chain -> c.sides.any(calls)
     u: ast.Un -> u.of.any(calls)
     c: ast.Call:
       let n = c.of[0].kind
@@ -2691,11 +2698,41 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
   let y = s[1]
   return never() if x.t == NEVER or y.t == NEVER
   return arith(&g, p, o, x, y, pos) if not compares
-  if g.ts.kind(x.t) == UNION:
-    let z = g.conv!(p, y, x.t, pos)?
-    return compare(&g, o, x, z, pos)
-  let z = g.conv!(p, x, y.t, pos)?
-  compare(&g, o, z, y, pos)
+  let z = alike(&g, p, s, pos)?
+  compare(&g, o, z[0], z[1], pos)
+
+# Two values to compare, as one type
+fn alike(g: inout Gen, p: Prog, s: [V], pos: Pos) -> [V] | Error:
+  return [s[0], g.conv!(p, s[1], s[0].t, pos)?] if g.ts.kind(s[0].t) == UNION
+  [g.conv!(p, s[0], s[1].t, pos)?, s[1]]
+
+# The comparison `i` of `a < b < c`, whose sides have the values `s`, and those after it if it is true
+fn chained(g: inout Gen, p: Prog, c: ast.Chain, i: Int, s: [V], pos: Pos) -> V | Error:
+  return never() if s[0].t == NEVER or s[1].t == NEVER
+  let z = alike(&g, p, s, pos)?
+  let x = compare(&g, c.ops[i], z[0], z[1], pos)?
+  return x if i + 1 == c.ops.len()
+  let out = g.slot!(8)
+  let from = g.fs[g.top].cleanups.len()
+  g.store_int!(x.r, out)
+  let more = g.label!()
+  let end = g.label!()
+  g.jnz!(x.r, more, end)
+  g.place!(more)
+  let next = next_pair(&g, p, c, i, s[1])?
+  let y = chained(&g, p, c, i + 1, next, pos)?
+  let v = g.close!(from, y)
+  g.store_int!(v.r, out)
+  g.jmp!(end)
+  g.place!(end)
+  g.fs[g.top].dead = false
+  let r = g.l!("loadl " + out)
+  V(t: BOOL, r: r)
+# Both sides of the comparison after `i`. `x` is the left one, which does not run again. If there were only bare numbers up to here, the
+# next side says what type they have.
+fn next_pair(g: inout Gen, p: Prog, c: ast.Chain, i: Int, x: V) -> [V] | Error:
+  return both(&g, p, c.sides[i + 1], c.sides[i + 2], ANY, false) if c.sides[0..i + 2].all(walk.is_lit)
+  [x, expr(&g, p, c.sides[i + 2], x.t)?]
 
 # Whether a text without values, or with them, is one of the parts of `a + "/" + b`. Then all of them have to be texts.
 fn is_text(e: Expr) -> Bool:
@@ -6266,14 +6303,28 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
   var op = ""
   var sides = []
   let b = a.kind
+  if b is ast.Chain:
+    # The first comparison that is false ends it, so the sides of each are only shown there.
+    exclusive(&g, b.sides.map(walk.of), [])?
+    var s = both(&g, p, b.sides[0], b.sides[1], ANY, false)?
+    for i in 0..b.ops.len():
+      if i > 0:
+        s = next_pair(&g, p, b, i - 1, s[1])?
+      let good = g.label!()
+      let wrong = g.label!()
+      let z = alike(&g, p, s, a.pos)?
+      let c = compare(&g, b.ops[i], z[0], z[1], a.pos)?
+      g.jnz!(c.r, good, wrong)
+      g.place!(wrong)
+      failed(&g, p, b.ops[i], z, pos)
+      g.place!(good)
+    g.leave_call!()
+    return ()
   if b is ast.Bin and is_comparison(b.op):
     op = b.op
     exclusive(&g, [walk.of(b.sides[0]), walk.of(b.sides[1])], [])?
     sides = both(&g, p, b.sides[0], b.sides[1], ANY, false)?
-    if g.ts.kind(sides[0].t) == UNION:
-      sides[1] = g.conv!(p, sides[1], sides[0].t, a.pos)?
-    else:
-      sides[0] = g.conv!(p, sides[0], sides[1].t, a.pos)?
+    sides = alike(&g, p, sides, a.pos)?
     let c = compare(&g, op, sides[0], sides[1], a.pos)?
     g.jnz!(c.r, ok, bad)
     g.leave_call!()
@@ -6281,6 +6332,11 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
     let c = expr_ty(&g, p, a, BOOL)?
     g.jnz!(c.r, ok, bad)
   g.place!(bad)
+  failed(&g, p, op, sides, pos)
+  g.place!(ok)
+  ()
+# Ends the program after an `assert`, and shows both sides of the comparison `op` if there is one.
+fn failed(g: inout Gen, p: Prog, op: Str, sides: [V], pos: Pos):
   g.show_begin!()
   g.show_lit!("assertion failed")
   if op != "":
@@ -6291,8 +6347,6 @@ fn assertion(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> () | Error:
   let at = g.at!(p, pos)
   g.o!("call $rt_show_crash(l {at})")
   g.o!("hlt")
-  g.place!(ok)
-  ()
 
 # `Int(x)` and the like
 fn cast(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], pos: Pos) -> V | Error:

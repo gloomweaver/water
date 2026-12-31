@@ -156,6 +156,13 @@ fn level(n: Node) -> Int:
     "*" | "/" | "%" | "*%" -> 11
     _ -> -1
 
+# Comparisons in one direction can stand in a row, as in `0 <= x < n`.
+fn direction(op: Str) -> Int:
+  match op:
+    "<" | "<=" -> 1
+    ">" | ">=" -> -1
+    _ -> 0
+
 # ------------------------------------------------------------- templates
 
 # `fill` in runtime/rt.c does the same for compiled macros.
@@ -1248,13 +1255,29 @@ struct Parser:
     let l = level(o)
     return a if l < lv or l < 0 or l > have
     if l == have and (l == COMPARE or l == RANGE):
-      return wrong(gs, at, "G010", "`" + o.text + "` cannot be chained; add parentheses")
+      let way = direction(o.text)
+      match a.kind:
+        c: ast.Chain if way != 0 and way == direction(c.ops[0]):
+          return self.link!(gs, &at, lv, c, a.pos)
+        b: ast.Bin if way != 0 and way == direction(b.op):
+          return self.link!(gs, &at, lv, ast.Chain(ops: [b.op], sides: b.sides), a.pos)
+        _ -> ()
+      let how = if l == RANGE then "add parentheses" else "only `<` with `<=`, or `>` with `>=`, as in `0 <= x < n`; add parentheses, or write `and`"
+      return wrong(gs, at, "G010", "`" + o.text + "` cannot be chained here: " + how)
     at.p += 1
     if o.text == "is":
       let ty = self.ty!(gs, &at)?
       return self.binary!(gs, &at, lv, l, Expr(pos: o.pos, kind: ast.TypeTest(of: [a], ty: [ty])))
     let b = self.expr!(gs, &at, if l == DEFAULT then l else l + 1)?
     self.binary!(gs, &at, lv, l, Expr(pos: o.pos, kind: ast.Bin(op: o.text, sides: [a, b])))
+
+  # One more comparison after `a < b`
+  fn link(self: inout Self, gs: [Node], at: inout At, lv: Int, chain: sink ast.Chain, pos: Pos, out: cap Expansion) -> Expr | Error:
+    var c = chain
+    c.ops.push!(gs[at.i].kids[at.p].text)
+    at.p += 1
+    c.sides.push!(self.expr!(gs, &at, COMPARE + 1)?)
+    self.binary!(gs, &at, lv, COMPARE, Expr(pos: pos, kind: c))
 
   fn prefix(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
     let pos = here(gs, at)

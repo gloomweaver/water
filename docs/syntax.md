@@ -297,7 +297,7 @@ Precedence from loosest (0) to tightest (14):
 | 1 | `or` | left |
 | 2 | `and` | left |
 | 3 | `not` | prefix |
-| 4 | `==` `!=` `<` `<=` `>` `>=` `is` | none (`G010`); a type follows `is` |
+| 4 | `==` `!=` `<` `<=` `>` `>=` `is` | none (`G010`), but `a < b <= c` is a row; a type follows `is` |
 | 5 | `..` `..=` | none (`G010`) |
 | 6 | `??` | right |
 | 7 | `|` | left |
@@ -308,6 +308,8 @@ Precedence from loosest (0) to tightest (14):
 | 12 | `*` `/` `%` `*%` | left |
 | 13 | `-` `~` `&` `catch` | prefix |
 | 14 | `.name` `(args)` `.name!(args)` `[index]` `<types>` `?` | postfix |
+
+**Comparisons in a row:** `0 <= x < n` means `0 <= x and x < n`, but `x` runs only once. The parts run from left to right, and the first comparison that is false ends it, so what comes after it does not run. Any number can follow each other if all go in one direction: `<` with `<=`, or `>` with `>=`. Everything else is an error (`G010`): `a < b > c` is hard to read, and `a == b == c` could also compare a `Bool` with `c`. Write `and`, or parentheses. It works for all types that have an order: numbers, `Char` and `Str`. A failed `assert 0 <= x < n` shows the two values that did not fit. `[choice]`
 
 Unlike C, bitwise operators bind tighter than comparisons, so `flags & MASK == 0` parses as `(flags & MASK) == 0`.
 
@@ -1178,7 +1180,7 @@ else(crash):
 | `G007` | Malformed parameter, field, or argument |
 | `G008` | `else` without a matching `if` |
 | `G009` | `$` outside `quote:` |
-| `G010` | Operator cannot be chained |
+| `G010` | Operator cannot be chained, or comparisons in a row go in two directions |
 | `G011` | Reserved word used as a name |
 | `G012` | Expected a name |
 | `G013` | Left side cannot be assigned to |
@@ -1233,6 +1235,7 @@ Grammar test tree notation:
 | `(error NAME [(generics T ...)] member ...)` | Error type |
 | `(let x (: T) e (else [err] (do s ...)))` | Declaration with an `else` |
 | `(?? a b)`, `(is a T)` | Default value, type test |
+| `(chain a (< b) (<= c))` | Comparisons in a row |
 | `(union A B)`, `(slice T)`, `(cap P)`, `(fntype (T ...) R)` | Types |
 | `(neg a)`, `(list a ...)`, `(list a (.. xs))`, `(index a i)`, `(index a (.. i))`, `(. a b)`, `(? a)` | Expressions |
 | `(arm pattern [(when e)] body)` | Match arm |

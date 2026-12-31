@@ -576,18 +576,32 @@ struct Parser:
     if ops.is_empty():
       return self.level!(level + 1) if not self.eat!("not")
       return "(not {self.level!(level)?})"
+    return self.compared!() if level == 3
     var out = self.level!(level + 1)?
     var n = 0
     while ops.contains(self.word(0)):
-      return self.fail("G010") if n > 0 and (level == 3 or level == 4)
+      return self.fail("G010") if n > 0 and level == 4
       n += 1
       let op = self.take!().text
-      let right = match op:
-        "is" -> self.type_of!()?
-        "??" -> self.level!(level)?
-        _ -> self.level!(level + 1)?
-      out = "({op} {out} {right})"
+      out = "({op} {out} {self.level!(if op == "??" then level else level + 1)?})"
     out
+  # One comparison, or several in one direction
+  fn compared(self: inout Self) -> Str | reader.Err:
+    let first = self.level!(4)?
+    var ops: [Str] = []
+    var sides: [Str] = []
+    while operators(3).contains(self.word(0)):
+      if not ops.is_empty():
+        let way = [["<", "<="], [">", ">="]].filter(w => w.contains(ops[0]))
+        return self.fail("G010") if way.is_empty() or not way[0].contains(self.word(0))
+      ops.push!(self.take!().text)
+      sides.push!(if ops[ops.len() - 1] == "is" then self.type_of!()? else self.level!(4)?)
+    return first if ops.is_empty()
+    return "({ops[0]} {first} {sides[0]})" if ops.len() == 1
+    var out = "(chain {first}"
+    for i in 0..ops.len():
+      out += " ({ops[i]} {sides[i]})"
+    out + ")"
   fn prefix(self: inout Self) -> Str | reader.Err:
     return "(neg {self.prefix!()?})" if self.eat!("-")
     return "(~ {self.prefix!()?})" if self.eat!("~")
