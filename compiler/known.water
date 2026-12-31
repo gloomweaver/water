@@ -7,8 +7,90 @@ struct Known:
   how: Str
   what: Str
 
-const KEYWORDS = "and as break cap catch comptime const continue else enum error false fn for if impl import in inout is let macro match not or private quote return self sink struct test then true type var while with"
-const TYPES = "Arena Array Ast Bool Bytes CPtr Chan Char F32 F64 I8 I16 I32 Int Mask Never Self Simd SoA Str Task U8 U16 U32 U64"
+# Words of the language. Each has its form and what it does. The ones that no program can use as a name are in `parser.is_reserved`.
+const KEYWORDS = [
+  "and | a and b | Whether both are true. If `a` is false, `b` does not run.",
+  "as | import std.json as j | Gives an import another name in this file.",
+  "break | break | Ends the loop around it. `break if done` does so only if the condition is true.",
+  "cap | cap Clock | A capability: what a function can reach outside of itself. In front of a parameter's type it asks for one. At the start of a line it declares one.",
+  "catch | catch f() else(crash): | Runs code that can crash, and goes on behind `else` if it does. `crash.msg` and `crash.at` say what happened and where.",
+  "const | const LIMIT = 10 | A value that is computed when the program is compiled.",
+  "continue | continue | Goes on with the next turn of the loop. `continue if x == 0` does so only if the condition is true.",
+  "else | if a then b else c | What happens otherwise: after `if`, after a value that can be `None` or an error, and after `catch`.",
+  "enum | enum Mode: | A type with a few names as its values, one in each line below. `Mode.Fast` is a value.",
+  "error | error Failed: | A struct that says what went wrong. A function gives it back as in `-> Int | Failed`, and `?` passes it on.",
+  "false | false | The `Bool` that is not true.",
+  "fn | fn name(a: Int) -> Int: | A function. The last line of its body is the result.",
+  "for | for x in xs: | Runs the block for each item of a list or a map, or each number of a range: `for i in 0..10:`.",
+  "if | if a: | Runs the block if the condition is true. `if a then b else c` is a value, and `return x if a` returns only then.",
+  "impl | impl Mailer for Smtp: | Gives a struct the functions of a capability, so that it can stand in for it.",
+  "import | import std.json | Makes another file or a part of the library available under the last part of its name.",
+  "in | for x in xs: | What a loop goes through. As an argument, `in: scratch` puts the result into an arena.",
+  "inout | fn add(xs: inout [Int]) | A parameter that the function can change. The call says so with `&`: `add(&xs)`.",
+  "is | x is Str | Whether a value has this type. The compiler then knows it in the block below.",
+  "let | let x = 1 | A name for a value that does not change.",
+  "macro | macro name(body): | A function that gets code and gives back other code, while the program is compiled.",
+  "match | match x: | Goes to the first pattern below that fits, as in `0 -> \"none\"`. Every case has to be covered. `_` fits everything.",
+  "not | not a | True if `a` is false.",
+  "or | a or b | Whether one of them is true. If `a` is true, `b` does not run.",
+  "private | private name: Str | A field that only this file can use.",
+  "quote | quote: | Code as a value, for a macro. `$x` puts another piece of code in.",
+  "return | return x | Ends the function with this result. `return x if a` does so only if the condition is true.",
+  "self | fn area(self) -> Int: | The value that a method is called on. `self: inout Self` can change it.",
+  "sink | fn keep(xs: sink [Int]) | A parameter that the function takes over. The caller cannot use the value afterwards.",
+  "struct | struct Point: | A type with fields, one in each line below. `Point(x: 1, y: 2)` makes a value.",
+  "test | test \"adds up\": | A test, which `water test` runs. `assert` in it says what has to be true.",
+  "then | if a then b else c | The value if the condition is true.",
+  "true | true | The `Bool` that is true.",
+  "type | type Id = Int | Another name for a type.",
+  "var | var n = 0 | A name for a value that can change.",
+  "while | while a: | Runs the block again and again, as long as the condition is true.",
+  "with | with fs = fs.limit(read: \"notes/**\") | Gives a capability to everything that the rest of the block calls. With a capability and `:`, as in `with log = Log:`, its functions stand below.",
+]
+# Types without a declaration, and how a value of them is made or written
+const TYPES = [
+  "Arena | with scratch = Arena.new() | Memory that is freed all at once. `in: scratch` puts a result there.",
+  "Array | Array<Int, 3> | A fixed number of values, without memory of its own. `Array<Int, 3>.new(0)` makes one.",
+  "Ast | Ast | A piece of code, as macros get and give it.",
+  "Bool | Bool | `true` or `false`.",
+  "CPtr | CPtr | An address in memory, for C functions.",
+  "Chan | Chan<Int> | A queue between tasks. `Chan.new<Int>(10)` makes one with room for 10 values.",
+  "Char | Char | One Unicode character, as in `'a'`.",
+  "F32 | F32 | A number with a fraction, in 4 bytes.",
+  "F64 | F64 | A number with a fraction, such as `2.5`.",
+  "I8 | I8 | A whole number from -128 to 127.",
+  "I16 | I16 | A whole number from -32,768 to 32,767.",
+  "I32 | I32 | A whole number from -2,147,483,648 to 2,147,483,647.",
+  "I64 | I64 | Another name for `Int`.",
+  "Int | Int | A whole number with 64 bits.",
+  "Mask | Mask<I32, 4> | One `Bool` for each lane of a `Simd`.",
+  "Never | fn stop() -> Never | The result of a function that does not return.",
+  "None | None | There is no value. `Int?` is short for `Int | None`.",
+  "Self | Self | The struct whose declaration this is in.",
+  "Simd | Simd<I32, 4> | A few numbers that the processor works on at once.",
+  "SoA | SoA<Point> | A list of structs that keeps each field in a list of its own. `SoA<Point>.new()` makes one.",
+  "Str | Str | A text in UTF-8, or any other bytes. `\"{{x}}\"` puts a value in.",
+  "U8 | U8 | A whole number from 0 to 255, as each byte of a text.",
+  "U16 | U16 | A whole number from 0 to 65,535.",
+  "U32 | U32 | A whole number from 0 to 4,294,967,295.",
+  "U64 | U64 | A whole number from 0 to 2^64 - 1.",
+]
+# What can stand behind a whole number, as in `16.mb`. `parser.unit_size` has the sizes.
+const UNITS = [
+  "kb | 16.kb | Kibibytes: this many times 1,024 bytes.",
+  "mb | 16.mb | Mebibytes: this many times 1,024 KB.",
+  "gb | 2.gb | Gibibytes: this many times 1,024 MB.",
+  "us | 500.us | Microseconds, as nanoseconds.",
+  "ms | 50.ms | Milliseconds, as nanoseconds.",
+  "s | 10.s | Seconds, as nanoseconds.",
+]
+# What can stand behind `@` without a macro of this name
+const ATTRIBUTES = [
+  "fmt | @fmt(raw) | Before a `macro`: how `water fmt` treats the blocks of its calls. `raw` changes nothing inside, and `align: \"->\"` puts the arrows of neighbouring lines below each other.",
+  "timeout | @timeout(60.s) | Above a `test`: how long it may take before it is stopped and has failed. Without it, a test has 10 seconds, or what `timeout` in project.water says.",
+]
+# Functions of the prelude that only the compiler or the prelude itself calls. They are not suggested.
+const INNER = "Map.set_at Map.add Map.find Map.find_hash Map.slot_of Map.place Map.grow Map.same Map.slots Map.seed AtomicInt.cell Eval.run"
 
 fn all() -> [Known]:
   var out = []
@@ -22,11 +104,33 @@ fn find(of: Str, name: Str) -> Known?:
     return k if k.of == of and k.name == name
   None
 
+# A row of `KEYWORDS`, `TYPES` or `UNITS`
+fn row(table: [Str], name: Str) -> Known?:
+  for line in table:
+    if line.starts_with(name + " | "):
+      let rest = line[name.len() + 3..]
+      let k = rest.find(" | ") ?? 0
+      return Known(of: "", name: name, how: rest[0..k], what: rest[k + 3..])
+  None
+fn names(table: [Str]) -> [Str]:
+  table.map(line => line.split(" | ")[0])
+# What makes a value of a built-in type from another one, as in `Int(x)`
+fn conversion(name: Str) -> Known?:
+  let what = match name:
+    "Int" | "I64" -> "From another number, a `Char` or a `Bool`. The program stops if the number does not fit, and what is behind the point goes."
+    "I8" | "I16" | "I32" | "U8" | "U16" | "U32" | "U64" -> "From another number. The program stops if it does not fit, and `{name}.wrap(x)` takes the lowest bits instead."
+    "F64" | "F32" -> "From another number."
+    "Char" -> "From the number of a character."
+    _:
+      return None
+  Known(of: "", name: name, how: "{name}(value) -> {name}", what: what)
+
 const TABLE = [
   " | str | str(value, ...) -> Str | Any values as text, with spaces in between.",
   " | dbg | dbg(value) | Writes the value and its place to standard error, and gives it back. A release build rejects it.",
   " | panic | panic(msg: Str) | Stops the program.",
-  " | eval | eval<T>(code: Str, env: {{name: value}}, caps: [], arena: Arena.limit(max_bytes: 16.mb), fuel: Int = 1_000_000, timeout: Int = 1.s, eval: cap Eval) -> T|EvalError | Compiles code and runs it in a locked process of its own.",
+  " | fields_of | fields_of<T>() -> [TypeInfo] | The fields of a struct: `name`, `type_name`, `offset` and `size` of each.",
+  " | eval | eval<T>(code: Str, env: {{name: value}}, caps: [], arena: Arena.limit(max_bytes: 16.mb), fuel: Int = 1_000_000, timeout: Int = 1.s) -> T|EvalError | Compiles code and runs it in a locked process of its own.",
   " | assert | assert(condition: Bool) | Stops the program, or fails the test, if the condition is false. A comparison shows both sides.",
   "any | copy | fn copy(self) -> Self | The same value with memory of its own, for example to take it out of an arena. Everything but a capability has it.",
   "arena | blocks | fn blocks(self) -> Int | How many blocks of memory the arena has given out so far, for tests.",
@@ -40,6 +144,7 @@ const TABLE = [
   "list | last | fn last(self) -> T? | The last item, or `None` if there is none.",
   "list | swap! | fn swap(self: inout Self, i: Int, j: Int) | Swaps two items.",
   "list | clear! | fn clear(self: inout Self) | Takes all items out.",
+  "SoA | new | SoA<T>.new() -> SoA<T> | An empty one.",
   "soa | len | fn len(self) -> Int | The number of items.",
   "soa | is_empty | fn is_empty(self) -> Bool | Whether there are no items.",
   "soa | push! | fn push(self: inout Self, item: sink T) | Adds an item at the end.",
@@ -60,9 +165,16 @@ const TABLE = [
   "float | ceil | fn ceil(self) -> Self | The next whole number above.",
   "float | trunc | fn trunc(self) -> Self | Without what is behind the point.",
   "float | abs | fn abs(self) -> Self | Without the sign.",
+  "CPtr | null | CPtr.null() -> CPtr | A pointer to nothing.",
+  "CPtr | from_int | CPtr.from_int(address: Int) -> CPtr | A pointer to this address.",
+  "ffi | load | fn load<T>(self, p: CPtr) -> T | Reads a number, a `Bool`, a `CPtr` or a struct of these from memory: `ffi.load<I32>(p)`.",
+  "ffi | store | fn store(self, p: CPtr, value: T) | Writes such a value into memory.",
+  "ffi | view | fn view(self, text: Str) -> CPtr | The text itself for a C function, without a copy. It can only stand directly in the call of that function.",
   "pointer | add | fn add(self, bytes: Int) -> CPtr | A pointer further on.",
   "pointer | is_null | fn is_null(self) -> Bool | Whether it points to nothing.",
-  "simd | store! | fn store(self, list: inout [T], at: Int) | Writes the lanes into a list.",
+  "simd | len | fn len(self) -> Int | The number of lanes.",
+  "simd | list | fn list(self) -> [T] | The lanes as a list.",
+  "simd | store | fn store(self, list: inout [T], at: Int) | Writes the lanes into a list.",
   "simd | sum | fn sum(self) -> Int | All lanes added up. For integers.",
   "simd | sqrt | fn sqrt(self) -> Self | The square root of each lane. For floats, as are `floor`, `ceil`, `trunc` and `abs`.",
   "simd | floor | fn floor(self) -> Self | The next whole number below, in each lane.",
@@ -87,11 +199,12 @@ const TABLE = [
   "mask | pick | fn pick(self, a: Simd, b: Simd) -> Simd | Lanes of `a` where the mask is true, and of `b` elsewhere.",
   "ast | kind | fn kind(self) -> Str | What the tree is, such as `ident` or `group`.",
   "ast | text | fn text(self) -> Str | The text of a name, number, string or operator.",
+  "ast | type | fn type(self) -> Ast? | The type of a value, as code. Only for macros with `Typed`.",
   "ast | len | fn len(self) -> Int | The number of parts.",
   "ast | at | fn at(self, i: Int) -> Ast | One part.",
   "ast | groups | fn groups(self) -> [Ast] | The parts as a list.",
   "ast | block | fn block(self) -> Ast | The block at the end.",
-  "Ast | ident | Ast.ident(name: Str) -> Ast | A name that only code from this macro sees.",
+  "Ast | ident | Ast.ident(name: Str, ctx: call_site) -> Ast | A name that only code from this macro sees, or with `ctx: call_site` one that the code around the call sees, too.",
   "Ast | expand | Ast.expand(tree: Ast) -> Ast | The tree after its macros ran.",
   "Ast | resolve | Ast.resolve(name: Ast) -> Ast? | The function, struct, constant or type alias that a name stands for, with its types. Only for macros with `Typed`.",
   "Ast | error | Ast.error(tree: Ast, msg: Str, at: Int) | Stops with an error at the place of the tree, or with `at` at this byte of its `text()`.",
@@ -100,7 +213,6 @@ const TABLE = [
   "Ast | parens | Ast.parens(parts: [Ast]) -> Ast | `( ... )` from groups.",
   "Ast | brackets | Ast.brackets(parts: [Ast]) -> Ast | `[ ... ]` from groups.",
   "Ast | braces | Ast.braces(parts: [Ast]) -> Ast | `{{ ... }}` from groups.",
-  "cap | limit | fn limit(self, ...) -> cap | The same capability for less, such as `fs.limit(read: \"data/**\")`. What it does not name is not allowed.",
   "Int | wrap | Int.wrap(value) -> Int | The lowest bits of any integer. `Int(value)` stops the program if the number does not fit. Every type of integers has it.",
   "Arena | new | Arena.new() | Memory for `in:`, as in `with scratch = Arena.new()`. The end of the block frees all of it at once.",
   "Simd | splat | Simd.splat<T, N>(value: T) -> Simd<T, N> | The same value in each lane.",
@@ -110,12 +222,10 @@ const TABLE = [
   "scope | on_exit | fn on_exit(self, cleanup: fn()) -> Cleanup | Runs the function when the block of the scope ends, after all tasks, and last registered first.",
   "scope | cancel | fn cancel(self) | Ends the tasks of the scope the next time they wait. Their cleanups run, and the block goes on.",
   "sandbox | run | fn run<T, R>(self, value: T, use: fn(T, cap Ffi.Unsafe) -> R, memory: Int = 64.mb, time: Int = 1.s) -> R|SandboxError | Calls the function with a copy of the value in a locked process of its own, and gives a copy of its result.",
-  "sandbox | limit | fn limit(self, lib: Str) -> cap | The same capability for less: `ffi.limit(lib: \"png\")` allows only the functions of that library.",
   "sync | lock | fn lock<T, R>(self, m: Mutex<T>, use: fn(inout T) -> R) -> R | Calls the function with the value, which no other task can use until it ends. What it returns is the result.",
   "sync | read | fn read<T, R>(self, m: RwLock<T>, use: fn(T) -> R) -> R | Calls the function with the value, which many tasks can read at the same time.",
   "sync | write | fn write<T, R>(self, m: RwLock<T>, use: fn(inout T) -> R) -> R | Calls the function with the value, which no other task can use until it ends.",
   "sync | set | fn set<T>(self, m: Mutex<T>|RwLock<T>, value: T) | Puts in a new value. Also after a crash in `lock` or `write`.",
-  "sync | limit | fn limit(self, ...) -> cap | The same capability for less: `sync.limit(read: true)` or `sync.limit(write: true)`.",
-  "Scope | default | Scope.default() | The usual scope, as in `with scope = Scope.default()`. Its tasks share a few threads. With `at_once: 4`, at most 4 of them run at the same time.",
-  "Scope | threads | Scope.threads() | A scope where each task has a thread of its own, as in `with scope = Scope.threads()`. With `at_once: 4`, at most 4 of them run at the same time.",
+  "Scope | default | Scope.default(at_once: Int) | The usual scope, as in `with scope = Scope.default()`. Its tasks share a few threads. With `at_once: 4`, at most 4 of them run at the same time.",
+  "Scope | threads | Scope.threads(at_once: Int) | A scope where each task has a thread of its own, as in `with scope = Scope.threads()`. With `at_once: 4`, at most 4 of them run at the same time.",
 ]

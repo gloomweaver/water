@@ -11,6 +11,10 @@ fixes things.
   nothing. A comment above a function does not count. See [docs/tests.md](docs/tests.md#after-a-change).
 * **Texts in proofs:** A proof can use `Str` and `Char`, with `+`, `"{x}"`, indexes, `find`, `split`, `trim`, `parse_int` and others. If it is wrong, the error shows the text for
   which it is, and `water test` runs with that text. See [docs/library.md](docs/library.md#proofs-stdproof).
+* **What a call takes, in every editor:** the parameters show for everything that can be called: the fields of a new struct or error, functions in variables, all that the language
+  brings, and `limit` with what this capability can limit, as in `fs.limit(read: "notes/**", write: "notes/**")`, also in a type. It works while brackets have no end yet.
+  Completion has the names of arguments, `true` and `false`, the members of an `enum`, capabilities behind `cap`, and units such as `10.ms`. Every one of them says what it does.
+* The error for a `limit` without a rule shows a whole one, such as `clock.limit(monotonic_only: true)`. A capability in a calculation says so.
 * `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
 * **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,
   `test.fs` and `test.clock` look into them, and a test that fails says which functions got fakes and what they printed. The real ones still need a parameter and `--live`. Before, such a

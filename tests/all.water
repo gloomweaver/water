@@ -114,6 +114,8 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       jobs.push!(Job(kind: "answer", name: c.name, src: c.src, want: c.want))
     for f in ["project.water", "project.local.water"]:
       jobs.push!(Job(kind: "not on disk", name: f + " is open and not on disk", src: f))
+    jobs.push!(Job(kind: "texts", name: "every name of the language has a text"))
+    jobs.push!(Job(kind: "help", name: "an editor explains everything that it suggests"))
     jobs.push!(Job(kind: "library answers", name: "the headers of `c_libs` in an editor"))
     jobs.push!(Job(kind: "indent", name: "an editor formats as project.water says"))
     for c in cases(sys.fs.read("tests/editor/still.txt")?):
@@ -279,6 +281,8 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "colors" -> colors(set)
     "same" -> same(j, set, w)
     "answer" -> answer(j, set)
+    "texts" -> texts()
+    "help" -> help(set)
     "library answers" -> library_answers(j, set)
     "still" -> still(j, set)
     "option" -> option(j, set, w)
@@ -1532,6 +1536,159 @@ fn asked(j: Job, set: Setup, dir: Str, sys: cap System) -> Str | Fail:
     return ""
   "  no answer"
 
+# What an editor says about a name without a declaration comes from compiler/known.water, and about the others from the comments in the prelude. A
+# name that is missing there would have nothing to say, so this looks for all of them where the compiler knows them.
+fn texts(fs: cap Fs) -> Str | Fail:
+  let known = fs.read("compiler/known.water")?.lines().filter(l => l.starts_with("  \"")).map(l => l[3..].split(" | "))
+  let prelude = fs.read("std/prelude.water")?.lines()
+  # The errors about these say what to use in their place.
+  var names = ["print"]
+  var words = ["comptime"]
+  var why = ""
+  for k in known:
+    words.push!(k[0])
+    if k.len() == 4:
+      names.push!(k[1].replace("!", ""))
+      if k[2].contains("...") and k[1] != "str":
+        why += "  compiler/known.water: `{k[1]}` does not say what it takes: {k[2]}\n"
+  for l in prelude:
+    if l.trim().starts_with("fn ") and l.contains("("):
+      let name = l.trim()[3..].split("(")[0].split("<")[0]
+      names.push!(name)
+      # `list_sort` is the method `sort`.
+      names.push!(name[(name.find("_") ?? -1) + 1..])
+  # The functions that get the name of a method compare it with all that they know.
+  var inside = false
+  for l in fs.read("compiler/gen.water")?.lines():
+    if l.starts_with("fn "):
+      inside = l.contains(" m: Str") or l.starts_with("fn builtin_call(")
+    continue if not inside
+    var found = []
+    for sign in ["m == \"", "m != \""]:
+      let parts = l.split(sign)
+      for part in parts[1..]:
+        found.push!(part.split("\"")[0])
+    if l.trim().starts_with("\""):
+      found.append!(l.split("->")[0].split("\"").filter(t => t != "" and t.trim() == t and t != ":"))
+    for name in found:
+      # Shorter ones are types of the backends.
+      if name.len() > 1 and not names.contains(name):
+        why += "  compiler/known.water has no `{name}`, which compiler/gen.water knows: {l.trim()}\n"
+  for l in fs.read("compiler/parser.water")?.lines():
+    let parts = l.split(".kids[1].text == \"")
+    for part in parts[1..]:
+      if not words.contains(part.split("\"")[0]):
+        why += "  compiler/known.water has no `@{part.split("\"")[0]}`\n"
+  for start in ["fn is_reserved(", "fn unit_size("]:
+    let code = fs.read("compiler/parser.water")?
+    let from = code.find(start) else:
+      return "  compiler/parser.water has no `{start}`"
+    for l in code[from..].split("\nfn ")[0].lines():
+      continue if not l.trim().starts_with("\"")
+      for word in l.split("->")[0].split("\""):
+        if word.trim() != "" and word.trim() != "|" and not words.contains(word):
+          why += "  compiler/known.water has no `{word}`\n"
+  why
+
+# What stands in front of a dot, and the group of its functions in compiler/known.water if it has one
+const RECEIVERS = [
+  "list | x: [Int]", "list | x: [Str]", "list | x: [U8]", "soa | x: SoA<Pair>", "str | x: Str", "array | x: Array<Int, 3>", "int | x: Int", "float | x: F64",
+  "pointer | x: CPtr", "simd | x: Simd<I32, 4>", "simd | x: Simd<F32, 4>", "mask | x: Mask<I32, 4>", "ast | x: Ast", "scope | x: cap Scope", "sync | x: cap Sync",
+  "sandbox | x: cap Ffi.Sandbox", "ffi | x: cap Ffi.Unsafe", "any | x: Pair", "| x: cap Fs", "| x: cap Stdio", "| x: cap Clock", "| x: cap Net", "| x: cap Proc",
+  "| x: cap Rand", "| x: cap Env", "| x: cap Eval", "| x: Map<Str, Int>", "| x: Int?", "| x: Int | IoError", "| x: File", "| x: Stream", "| x: Conn", "| x: Listener", "| x: UdpSocket", "| x: Child",
+  "| x: Task<Int>", "| x: Cleanup", "| x: Chan<Int>", "| x: Arc<Int>", "| x: AtomicInt", "| x: Char", "| x: Bool",
+]
+# Asks one server about many documents. Each has a `¦`, and the answers come in the same order.
+fn answers(set: Setup, method: Str, docs: [Str], sys: cap System) -> [json.Json] | Fail:
+  var input = ""
+  var messages = ["{{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{{}}}}"]
+  for i in 0..docs.len():
+    let uri = "file://{set.dir}/help{i}.water"
+    let before = docs[i][0..docs[i].find("¦") ?? 0].split("\n")
+    messages.push!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"version\":1,\"text\":{json.Json(value: docs[i].replace("¦", "")).write()}}}}}}}")
+    messages.push!("{{\"jsonrpc\":\"2.0\",\"id\":{i + 1},\"method\":\"textDocument/{method}\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":{before.len() - 1},\"character\":{before[before.len() - 1].len()}}}}}}}")
+    messages.push!("{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}}}}}}")
+  messages.push!("{{\"jsonrpc\":\"2.0\",\"method\":\"exit\"}}")
+  for m in messages:
+    input += "Content-Length: {m.len()}\r\n\r\n{m}"
+  let o = water(set, [], ["lsp"], input)?
+  return IoError(msg: "code {o.code}\n{o.err}") if o.code != 0
+  var out = []
+  for part in o.out.split("Content-Length: "):
+    let r = json.parse(part[part.find("{{") ?? part.len()..]) else(_):
+      continue
+    let id = r.get("id") ?? json.Json()
+    if (id.int() ?? 0) > 0:
+      out.push!(r.get("result") ?? json.Json())
+  if out.len() == docs.len() then out else IoError(msg: "{docs.len()} questions got {out.len()} answers")
+fn text_at(j: json.Json, keys: [Str]) -> Str:
+  var at = j
+  for k in keys:
+    at = at.get(k) ?? json.Json()
+  at.text() ?? ""
+
+# Everything that is suggested says what it is, and every call shows its parameters.
+fn help(set: Setup, sys: cap System) -> Str | Fail:
+  let program = "struct Pair:\n  a: Int\nfn go("
+  var docs = ["fn main():\n  ¦\n", "fn main():\n  let a = 10.¦\n", "fn go(a: cap ¦):\n  ()\n", "fn main():\n  Scope.¦\n", "fn main():\n  Arena.¦\n", "fn main():\n  Simd.¦\n", "fn main():\n  Ast.¦\n"]
+  let fixed = docs.len()
+  for r in RECEIVERS:
+    docs.push!("{program}{r[(r.find("|") ?? 0) + 2..]}):\n  x.¦\n")
+  docs.push!("fn main():\n  with x = Arena.new()\n  x.¦\n")
+  let plain = docs.len()
+  # What `std.test` brings, and the fakes of a test
+  let test = "import std.test\ntest \"a\":\n  "
+  docs.push!("@¦\n")
+  docs.push!(test + "test.¦\n")
+  let stands = sys.fs.read("compiler/prog.water")?.lines().filter(l => l.starts_with("  Stand(")).map(l => l.split("\"")[1])
+  for name in stands:
+    docs.push!("{test}test.{name}.¦\n")
+  let lists = answers(set, "completion", docs, sys)?
+  let rows = sys.fs.read("compiler/known.water")?.lines().filter(l => l.starts_with("  \"")).map(l => l[3..].split(" | ")).filter(k => k.len() == 4 and k[0] != "error")
+  var why = ""
+  var calls = []
+  for i in 0..docs.len():
+    let place = docs[i].split("\n").filter(l => l.contains("¦") or l.contains("x: "))
+    let items = lists[i].items()
+    if items.is_empty():
+      why += "  nothing is suggested in {place}\n"
+    var names = []
+    for item in items:
+      let name = text_at(item, ["label"])
+      let how = text_at(item, ["detail"])
+      names.push!(name.replace("!", ""))
+      # What the document declares itself has no comment here.
+      continue if ["main", "go", "Pair", "a"].contains(name)
+      # The library has functions for itself, which it does not explain. They come last.
+      continue if i == plain + 1 and text_at(item, ["sortText"]).starts_with("2")
+      if how == "" or how.contains("...") and name != "str" or text_at(item, ["documentation", "value"]) == "":
+        why += "  {place}: `{name}` says too little: {item.write()}\n"
+      if how.starts_with("fn {name.replace("!", "")}") and not how.contains("()") or how.starts_with(name + "("):
+        calls.push!(docs[i].replace("¦", name + "(¦)"))
+    if i == plain + 1:
+      for name in stands:
+        if not names.contains(name):
+          why += "  {place}: `{name}` is not suggested\n"
+    let of = if i < fixed or i >= plain then "" else if i == plain - 1 then "arena" else RECEIVERS[i - fixed].split("|")[0].trim()
+    for k in rows:
+      if k[0].trim() == of and of != "" and not names.contains(k[1].replace("!", "")):
+        # Some lanes are integers and others are not.
+        if of != "simd" or not k[3].contains("For "):
+          why += "  {place}: `{k[1]}` is not suggested\n"
+  # A group without a receiver above would not be looked at.
+  for k in rows:
+    let of = k[0].trim()
+    let known = of == "" or of == "arena" or of == "catch" or of[0] < 97 or RECEIVERS.any(r => r.starts_with(of + " |"))
+    if not known:
+      why += "  `RECEIVERS` in tests/all.water has nothing for `{of}`\n"
+  let shown = answers(set, "signatureHelp", calls, sys)?
+  for i in 0..calls.len():
+    let one = (shown[i].get("signatures") ?? json.Json()).items()
+    let line = calls[i].split("\n").filter(l => l.contains("¦"))[0].trim()
+    if one.is_empty() or (one[0].get("parameters") ?? json.Json()).items().is_empty() or text_at(one[0], ["documentation", "value"]) == "":
+      why += "  {line} shows too little: {shown[i].write()}\n"
+  why
+
 # The headers of `c_libs` answer as others do.
 fn library_answers(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/editor-project"
@@ -1696,6 +1853,7 @@ fn damaged(jobs: inout [Job], sys: cap System) -> () | Fail:
       let to = whole(s, min(i + r.below!(3), s.len()))
       s = s[0..i] + bits[r.below!(bits.len())] + s[to..s.len()]
     jobs.push!(Job(kind: "damaged", name: str(k), src: s))
+  jobs.push!(Job(kind: "damaged", name: "an attribute without a name", src: "thenn f():\n  if (g(@):\n    a\n  ):\n    b\n"))
 # The next place that is not inside a character
 fn whole(s: Str, at: Int) -> Int:
   var i = at

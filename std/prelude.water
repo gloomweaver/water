@@ -2,9 +2,11 @@
 
 # Names that every Water module can use without an import.
 
+# Reading or writing failed. `msg` says why.
 error IoError:
   msg: Str
 
+# A text is not what it should be, such as a number.
 error ParseError:
   msg: Str
 
@@ -23,6 +25,7 @@ error FsError:
   Exists
   Other
 
+# What can go wrong in the network. `msg` is the whole message, with the address.
 error NetError:
   msg: Str
   addr: Str
@@ -38,6 +41,7 @@ error NetError:
   Untrusted
   Other
 
+# What can go wrong with other programs. `msg` is the whole message, with the name of the program.
 error ProcError:
   msg: Str
   program: Str
@@ -47,6 +51,7 @@ error ProcError:
   Failed
   Other
 
+# A variable of the environment that is missing or not allowed
 error EnvError:
   msg: Str
   name: Str
@@ -57,7 +62,9 @@ error EnvError:
 # `text` and `bytes` copy memory that belongs to C. A bad address or length crashes the program.
 # The compiler adds `load<T>(p)` and `store(p, value)`, for numbers, `Bool`, `CPtr` and structs of these.
 cap FfiUnsafe:
+  # A copy of the text at `p`, up to its 0 byte. None if `p` points to nothing.
   fn text(p: CPtr) -> Str?
+  # A copy of `n` bytes from `p` on
   fn bytes(p: CPtr, n: Int) -> [U8]
 
 # The key to C code that runs in a process of its own, without files, network and the data of the program.
@@ -112,7 +119,7 @@ struct TypeInfo:
 # An open file. Reading and writing continue where the last one stopped.
 struct File:
   private id: Int
-  path: Str
+  path: Str  # as it was given to `open` or `create`
 
   # For stand-ins in tests. The system knows no `File` like this.
   fn fake(n: Int, path: Str) -> File:
@@ -147,7 +154,9 @@ cap Fs:
   # A whole file as part of the memory, without copying it: `fs.map(path, in: scratch)`. The text ends with the arena.
   # If somebody makes the file shorter in the meantime, reading what is gone stops the program.
   fn map(path: Str) -> Str | FsError
+  # Makes a file with this content, or replaces what it had.
   fn write(path: Str, data: Str) -> () | FsError
+  # Opens a file for `read_part` and `read_next`.
   fn open(path: Str) -> File | FsError
   # Starts with an empty file, also if there was one before.
   fn create(path: Str) -> File | FsError
@@ -158,15 +167,19 @@ cap Fs:
   # Reads into a text that is there already, which needs no new memory: keeps what it has from position `keep` on, and adds the next bytes of
   # the file, at most `max`. Returns how many there were, and 0 at the end.
   fn read_next(f: File, text: inout Str, keep: Int, max: Int) -> Int | FsError
+  # Writes everything to an open file.
   fn write_part(f: File, data: Str) -> () | FsError
+  # An open file stays open until this, also when nothing refers to it any more.
   fn close(f: File)
   # The names in a folder, sorted.
   fn list(path: Str) -> [Str] | FsError
   # What is in a folder, in no order. This is quicker than `list` and `info`.
   fn entries(path: Str) -> [DirEntry] | FsError
+  # How large a file is, when it changed, and whether it is a folder. Links are followed.
   fn info(path: Str) -> FileInfo | FsError
   # Where a path leads, from the root and without links.
   fn real_path(path: Str) -> Str | FsError
+  # Makes one folder. The one around it has to be there.
   fn make_dir(path: Str) -> () | FsError
   # A file or an empty folder.
   fn remove(path: Str) -> () | FsError
@@ -175,8 +188,9 @@ cap Fs:
 
 # The terminal, or what the program was connected to instead
 cap Stdio:
-  # Both add a line end.
+  # Writes the text and a line end.
   fn print(text: Str)
+  # The same, to the output for errors.
   fn eprint(text: Str)
   # Exactly these bytes, or why they could not be written
   fn write(data: Str) -> () | IoError
@@ -186,14 +200,20 @@ cap Stdio:
   fn read(max: Int) -> Str | IoError
   # What the input (0), the output (1) or the errors (2) are connected to
   fn stream(number: Int) -> Stream
+# What an input or output is connected to
 struct Stream:
+  # Somebody can type or read there
   is_terminal: Bool = false
+  # It comes from a file, or goes to one
   is_file: Bool = false
   # A pipe or a socket
   is_pipe: Bool = false
+  # Together with `inode`, which file it is, as in `FileInfo`
   device: Int = 0
+  # Together with `device`, which file it is, as in `FileInfo`
   inode: Int = 0
 
+# The time, for reading, measuring and waiting
 cap Clock:
   # Nanoseconds since 1970. Somebody can set this clock back.
   fn now() -> Int
@@ -205,7 +225,7 @@ cap Clock:
 # An open connection. `peer` is the address of the other side, such as `127.0.0.1:5123`.
 struct Conn:
   private id: Int
-  peer: Str
+  peer: Str  # the address of the other side
 
   # For stand-ins in tests. The system knows no `Conn` like this.
   fn fake(n: Int, peer: Str) -> Conn:
@@ -214,9 +234,10 @@ struct Conn:
   fn number(self) -> Int:
     -1 - self.id
 
+# A port that waits for connections, from `net.listen`
 struct Listener:
   private id: Int
-  port: Int
+  port: Int  # the one that the system chose, if it was 0
 
   # For stand-ins in tests. The system knows no `Listener` like this.
   fn fake(n: Int, port: Int) -> Listener:
@@ -225,9 +246,10 @@ struct Listener:
   fn number(self) -> Int:
     -1 - self.id
 
+# A port for UDP, from `net.open_udp`
 struct UdpSocket:
   private id: Int
-  port: Int
+  port: Int  # the one that the system chose, if it was 0
 
   # For stand-ins in tests. The system knows no `UdpSocket` like this.
   fn fake(n: Int, port: Int) -> UdpSocket:
@@ -263,6 +285,7 @@ cap Net:
   fn finish(c: Conn)
   # These also wake tasks that wait in `read`, `write` or `accept`.
   fn close(c: Conn)
+  # Takes no more connections. Those that are open stay open.
   fn stop(l: Listener)
 
   # UDP. Messages can get lost, arrive twice or in another order, and the address of the sender can be forged.
@@ -297,7 +320,7 @@ struct Command:
 # A program that `start` started
 struct Child:
   private id: Int
-  name: Str
+  name: Str  # the program, as in the command
 
   # For stand-ins in tests. The system knows no `Child` like this.
   fn fake(n: Int, name: Str) -> Child:
@@ -320,6 +343,7 @@ cap Proc:
   fn output(command: [Str] | Command) -> Str | ProcError
   # Starts a program to talk to while it runs. Its errors go where those of this program go. It runs until `stop`.
   fn start(command: [Str]) -> Child | ProcError
+  # Writes this to the input of the program.
   fn send(c: Child, data: Str) -> () | ProcError
   # At most `max` bytes of what it writes. An empty text means that it writes no more, and None that nothing came within
   # `ns` nanoseconds.
@@ -331,6 +355,7 @@ cap Proc:
 
 # Runs code from outside. Use `eval`, which checks types.
 cap Eval:
+  # What `eval` calls
   fn run(job: EvalJob) -> Str | EvalError
 # `takes` names the values and their types, `types` declares the structs among them, and `gives` is the type of the result.
 struct EvalJob:
@@ -343,6 +368,7 @@ struct EvalJob:
   fuel: Int
   timeout: Int  # in nanoseconds
 
+# Why `eval` has no result
 error EvalError:
   # The code does not compile, or its result has another type.
   Invalid:
@@ -381,9 +407,12 @@ fn native_Eval_run(job: EvalJob) -> Str | EvalError:
 
 # Unpredictable numbers from the system. See `std.random` for what to do with them.
 cap Rand:
+  # 64 random bits. `Int(rand.bits() % 6) + 1` is a die.
   fn bits() -> U64
 
+# What the program was started with: its arguments and the variables of its environment
 cap Env:
+  # The words behind the name of the program
   fn args() -> [Str]
   # The path of this program
   fn program() -> Str?
@@ -391,6 +420,7 @@ cap Env:
   fn platform() -> Str
   # How many tasks can run at the same moment
   fn cores() -> Int
+  # A variable of the environment
   fn get(name: Str) -> Str | EnvError
 
 # Starts tasks. `with scope = Scope.default()` runs them on as many threads as there are cores, and waits for all of them when
@@ -437,9 +467,11 @@ error Crash:
 error ClosedErr:
   msg: Str
 
+# There is no room in the channel right now. Only `try_send` says that.
 error FullErr:
   msg: Str
 
+# There is nothing in the channel right now. Only `try_recv` says that.
 error EmptyErr:
   msg: Str
 
@@ -458,12 +490,14 @@ fn int_mul<T>(a: T, b: T) -> T | OverflowError:
 struct Some<T>:
   value: T
 
-# Helpers for unions with `None` or errors: `x.has_value()`, `x.value_or(other)` and `x.expect(msg)`. The value is everything else,
-# as with `?`.
+# Helpers for unions with `None` or errors. The value is everything else, as with `?`.
+
+# Whether there is a value, and not `None` or an error
 fn union_has_value<T, E>(x: T | E) -> Bool:
   match x:
     T -> true
     E -> false
+# The value, or `other` if there is none. `x ?? other` is the short form.
 fn union_value_or<T, E>(x: T | E, other: T) -> T:
   match x:
     v: T -> v
@@ -488,6 +522,7 @@ fn native_Sync_allow(changes: Bool):
 struct Mutex<T>:
   private cell: Chan<T>
 
+  # With its first value, as in `let total = Mutex.new(0)`
   fn new(value: sink T) -> Mutex<T>:
     new_mutex(value)
 
@@ -495,6 +530,7 @@ struct Mutex<T>:
 struct RwLock<T>:
   private cell: Chan<T>
 
+  # With its first value
   fn new(value: sink T) -> RwLock<T>:
     new_rwlock(value)
 
@@ -504,6 +540,7 @@ struct Arc<T>:
   # A handle as that of a channel, but with the value behind it. The compiler knows `value`.
   private cell: Chan<T>
 
+  # Puts a value where many can have it.
   fn new(value: sink T) -> Arc<T>:
     new_arc(value)
   # Whether both are handles of one value, so that nothing has to be compared. Two that are not may still be equal.
@@ -539,20 +576,25 @@ fn sync_set_rwlock<T>(m: RwLock<T>, value: sink T, sync: cap Sync):
 struct AtomicInt:
   cell: Chan<Int>
 
+  # With its first number
   fn new(n: Int) -> AtomicInt:
     let a = AtomicInt(cell: Chan.new<Int>(1))
     a.store(n)
     a
+  # The number as it is now
   fn load(self) -> Int:
     __atomic_load<Int>(self.cell)
+  # Puts in another number.
   fn store(self, n: Int):
     __atomic_swap<Int>(self.cell, n)
     ()
-  # These three return the number from before.
+  # Puts in another number, and returns the one from before.
   fn swap(self, n: Int) -> Int:
     __atomic_swap<Int>(self.cell, n)
+  # Adds `n`, and returns the number from before.
   fn add(self, n: Int) -> Int:
     __atomic_add<Int>(self.cell, n)
+  # Takes `n` away, and returns the number from before.
   fn sub(self, n: Int) -> Int:
     __atomic_add<Int>(self.cell, 0 -% n)
   # Stores `new` only if the number is `old`, and says whether it did.
@@ -562,22 +604,25 @@ struct AtomicInt:
 fn chan_closed() -> ClosedErr:
   ClosedErr(msg: "the channel is closed")
 
+# Puts a value into the channel. Waits while it is full.
 fn chan_send<T>(ch: Chan<T>, val: sink T) -> () | ClosedErr:
   return if __chan_send<T>(ch, val, true) == 0
   chan_closed()
 
-# `val` is not a `sink`, so that the caller still has it when the channel is full.
+# Puts a value into the channel, or gives an error if it is full. Never waits. `val` is not a `sink`, so that the caller still has it then.
 fn chan_try_send<T>(ch: Chan<T>, val: T) -> () | FullErr | ClosedErr:
   match __chan_send<T>(ch, val, false):
     0 -> ()
     1 -> chan_closed()
     _ -> FullErr(msg: "the channel is full")
 
+# Takes the next value out. Waits until there is one, and gives an error once the channel is closed and empty.
 fn chan_recv<T>(ch: Chan<T>) -> T | ClosedErr:
   let x = __chan_recv<T>(ch, true)
   return x if __chan_state<Int>() == 0
   chan_closed()
 
+# The next value, or an error if there is none right now. Never waits.
 fn chan_try_recv<T>(ch: Chan<T>) -> T | EmptyErr | ClosedErr:
   let x = __chan_recv<T>(ch, false)
   match __chan_state<Int>():
@@ -585,6 +630,7 @@ fn chan_try_recv<T>(ch: Chan<T>) -> T | EmptyErr | ClosedErr:
     1 -> chan_closed()
     _ -> EmptyErr(msg: "the channel is empty")
 
+# No more values can go in. Those that are in the channel can still come out.
 fn chan_close<T>(ch: Chan<T>):
   __chan_close<()>(ch)
 
@@ -1186,23 +1232,29 @@ impl Clock for ClockLimit:
 
 # Methods of Str. `s.lines()` calls `str_lines(s)`.
 
+# Whether there is nothing in it
 fn str_is_empty(s: Str) -> Bool:
   s.len() == 0
 
+# Whether the text begins with `prefix`
 fn str_starts_with(s: Str, prefix: Str) -> Bool:
   s.len() >= prefix.len() and s[0..prefix.len()] == prefix
 
+# Whether the text ends with `suffix`
 fn str_ends_with(s: Str, suffix: Str) -> Bool:
   s.len() >= suffix.len() and s[s.len() - suffix.len()..] == suffix
 
+# The byte where `part` begins for the first time, or `None`
 fn str_find(s: Str, part: Str) -> Int?:
   let i = __str_find<Int>(s, part)
   return None if i < 0
   i
 
+# Whether `part` is somewhere in the text
 fn str_contains(s: Str, part: Str) -> Bool:
   __str_find<Int>(s, part) >= 0
 
+# The parts between each `sep`. An empty `sep` stops the program.
 fn str_split(s: Str, sep: Str) -> [Str]:
   var out = []
   if sep.len() == 0:
@@ -1216,6 +1268,7 @@ fn str_split(s: Str, sep: Str) -> [Str]:
   out.push!(s[start..])
   out
 
+# The lines, without what ends them
 fn str_lines(s: Str) -> [Str]:
   var out = s.split("\n")
   if out[out.len() - 1] == "":
@@ -1225,6 +1278,7 @@ fn str_lines(s: Str) -> [Str]:
       out[i] = out[i][0..out[i].len() - 1]
   out
 
+# The text without spaces, tabs and line ends at both ends
 fn str_trim(s: Str) -> Str:
   var a = 0
   var b = s.len()
@@ -1237,6 +1291,7 @@ fn str_trim(s: Str) -> Str:
 fn is_space(c: U8) -> Bool:
   c == 32 or c >= 9 and c <= 13
 
+# The text with `new` in place of each `part`
 fn str_replace(s: Str, part: Str, new: Str) -> Str:
   if part.is_empty():
     panic("split needs a separator")
@@ -1251,10 +1306,11 @@ fn str_replace(s: Str, part: Str, new: Str) -> Str:
   return s if start == 0
   out + s[start..]
 
-# These two only change the letters A to Z.
+# The text in small letters. Only A to Z change.
 fn str_lower(s: Str) -> Str:
   other_case(s, 65)
 
+# The text in capital letters. Only a to z change.
 fn str_upper(s: Str) -> Str:
   other_case(s, 97)
 
@@ -1317,6 +1373,7 @@ fn clear_4096(xs: inout Array<U32, 4096>):
   for i in 0..4096:
     xs[i] = 0
 
+# The text `n` times in a row
 fn str_repeat(s: Str, n: Int) -> Str:
   return "" if n < 1 or s == ""
   let all = s.len() * n
@@ -1327,6 +1384,7 @@ fn str_repeat(s: Str, n: Int) -> Str:
     out += more
   out
 
+# The text as a whole number, such as `-12`. Nothing else may be in it.
 fn str_parse_int(s: Str) -> Int | ParseError:
   let neg = s.starts_with("-")
   let start = if neg then 1 else 0
@@ -1342,6 +1400,7 @@ fn str_parse_int(s: Str) -> Int | ParseError:
   return ParseError(msg: "integer out of range: " + s) if n == -9223372036854775808
   -n
 
+# The text as a number, such as `2.5` or `1e6`. Nothing else may be in it.
 fn str_parse_float(s: Str) -> F64 | ParseError:
   let x = __parse_f64<F64>(s)
   return ParseError(msg: "not a number: `" + s + "`") if __failed<Bool>()
@@ -1349,19 +1408,23 @@ fn str_parse_float(s: Str) -> F64 | ParseError:
 
 # Methods of lists. `xs.map(f)` calls `list_map(xs, f)`.
 
+# Whether there are no items
 fn list_is_empty<T>(xs: [T]) -> Bool:
   xs.len() == 0
 
+# Calls `f` with each item.
 fn list_each<T>(xs: [T], f: fn(T)):
   for x in xs:
     f(x)
 
+# What `f` makes of each item: `xs.map(x => x * 2)`
 fn list_map<T, U>(xs: [T], f: fn(T) -> U) -> [U]:
   var out = []
   for x in xs:
     out.push!(f(x))
   out
 
+# The items for which `keep` is true: `xs.filter(x => x > 0)`
 fn list_filter<T>(xs: [T], keep: fn(T) -> Bool) -> [T]:
   var out = []
   for x in xs:
@@ -1385,17 +1448,20 @@ fn list_position<T>(xs: [T], test: fn(T) -> Bool) -> Int?:
     return i if test(xs[i])
   None
 
+# Goes through the items with a result that `f` changes: `xs.fold(0, (sum, x) => sum + x)`
 fn list_fold<T, A>(xs: [T], start: A, f: fn(A, T) -> A) -> A:
   var acc = start
   for x in xs:
     acc = f(acc, x)
   acc
 
+# Whether one of the items is equal to `x`
 fn list_contains<T>(xs: [T], x: T) -> Bool:
   for y in xs:
     return true if x == y
   false
 
+# The items from the last to the first
 fn list_reverse<T>(xs: [T]) -> [T]:
   var out = []
   for i in 0..xs.len():
@@ -1414,6 +1480,7 @@ fn list_repeat<T>(xs: [T], n: Int) -> [T]:
     out.append!(more)
   out
 
+# All texts as one, with `sep` between them
 fn list_join(xs: [Str], sep: Str) -> Str:
   var out = ""
   for i in 0..xs.len():
@@ -1426,6 +1493,7 @@ fn list_join(xs: [Str], sep: Str) -> Str:
 fn list_text(xs: [U8]) -> Str:
   __bytes_text<Str>(xs)
 
+# A sorted copy, with the smallest item first. The list itself stays as it is.
 fn list_sort<T>(xs: [T]) -> [T]:
   taken_sort(xs)
 
@@ -1483,10 +1551,12 @@ fn first_bit(bits: Int) -> Int?:
   return None if bits == 0
   bits.trailing_zeros()
 
+# The smaller of the two
 fn min<T>(a: T, b: T) -> T:
   return b if b < a
   a
 
+# The larger of the two
 fn max<T>(a: T, b: T) -> T:
   return b if a < b
   a
@@ -1504,6 +1574,7 @@ struct Entry<K, V>:
 # into the gap. `m[key]` is the value of a key that the map has, and stops the program if there is none.
 # Keys can be anything that `==` compares, except floats and what contains them.
 struct Map<K, V>:
+  # The keys and values, in the order in which they came in. `remove` puts the last one where a gap would be.
   entries: [Entry<K, V>] = []
   # Where each entry is, by the hash of its key: the position plus 1 in the lower half, and the hash in the upper half. 0 is
   # a free slot. The number of slots is a power of two, and at least a quarter of them are free.
@@ -1516,21 +1587,27 @@ struct Map<K, V>:
     for e in entries:
       m.set!(e.key, e.value)
     m
+  # How many keys there are
   fn len(self) -> Int:
     self.entries.len()
+  # Whether there are no keys
   fn is_empty(self) -> Bool:
     self.entries.len() == 0
+  # Whether the map has this key
   fn has(self, key: K) -> Bool:
     self.find(key) >= 0
+  # The value of a key, or `None` if the map does not have it
   fn get(self, key: K) -> V?:
     let i = self.find(key)
     return None if i < 0
     self.entries[i].value
+  # All keys, in the order of the entries
   fn keys(self) -> [K]:
     var out = []
     for e in self.entries:
       out.push!(e.key)
     out
+  # All values, in the order of the entries
   fn values(self) -> [V]:
     var out = []
     for e in self.entries:
@@ -1584,6 +1661,7 @@ struct Map<K, V>:
     match self.entries.pop!():
       e: Entry<K, V> -> e.value
       None -> None
+  # Takes everything out.
   fn clear(self: inout Self):
     self.entries.clear!()
     self.slots.clear!()

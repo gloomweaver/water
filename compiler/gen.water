@@ -1450,6 +1450,7 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
   let i = g.ts.all[t]
   let id = if i.kind == CAP then i.id else "::" + limit_name(g, t)
   let known = limits.slots(id)
+  g.notes.owner_at!(m.at, t)
   return c_limit(&g, p, m.of[0], t, given, pos) if limits.is_c(id) and not short
   return NO_METHOD if known.is_empty() or short and id != "::Stdio"
   let args = if short then [ast.Arg(label: m.name, value: Expr(pos: pos, kind: true))] else given
@@ -1460,14 +1461,14 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
     let at = limits.place(known, a.label)
     if at < 0:
       let keys = known.map(s => "`" + s.key + "`").join(", ")
-      return fail("E133", a.value.pos, "a limit of `" + id[2..] + "` names what stays allowed: {keys}")
+      return fail("E133", a.value.pos, "a limit of `" + id[2..] + "` names what stays allowed, {keys}, as in {limits.advice(id, said(m.of[0], id))}")
     var parts = []
     var rs = []
     var on = false
     let x = a.value.kind
     if known[at].kind == limits.SWITCH:
       on = x is Bool and x
-      return fail("E133", a.value.pos, "write `{a.label}: true`") if not on
+      return fail("E133", a.value.pos, "write `{said(m.of[0], id)}.limit({a.label}: true)`") if not on
       parts.push!(text_of(pos, "true"))
     else:
       for r in if x is ast.ListOf then x.items else [a.value]:
@@ -1480,13 +1481,17 @@ fn limit_call(g: inout Gen, p: Prog, m: ast.Member, given: [ast.Arg], pos: Pos) 
     if on or not rs.is_empty():
       fixed.push!(ast.Limit(name: Name(s: a.label, mark: 0, pos: a.value.pos), rules: rs, on: on))
     made.push!(ast.Arg(label: fields[at + 1].name.s, value: if parts.len() == 1 then parts[0] else Expr(pos: pos, kind: ast.Joined(parts: parts))))
-  return fail("E133", pos, "say what stays allowed: " + known.map(s => "`" + s.key + "`").join(", ")) if args.is_empty()
+  return fail("E133", pos, "say what stays allowed: {limits.advice(id, said(m.of[0], id))}") if args.is_empty()
   if i.kind == CAP and not fixed.is_empty():
     let more = limits.excess(id, limits.read(id, fixed, pos)?, i.limits)
     return fail("E134", pos, "this needs {more}, which `{g.ts.show(t)}` does not allow") if more != ""
   made.push!(ast.Arg(label: "inner", value: m.of[0]))
   g.making = true
   expr(&g, p, Expr(pos: pos, kind: ast.Call(of: [system(pos, id[2..] + "Limit")], args: made)), ANY)
+# The name of a capability in the code, or a usual one
+fn said(e: Expr, id: Str) -> Str:
+  let n = e.kind
+  if n is Name then n.s else types.snake(id[2..])
 # `ffi.limit(lib: "sqlite")` only changes the type.
 fn c_limit(g: inout Gen, p: Prog, of: Expr, t: Int, given: [ast.Arg], pos: Pos) -> V | Error:
   var ls = []
@@ -2928,6 +2933,10 @@ fn compare(g: inout Gen, o: Str, x: V, y: V, pos: Pos) -> V | Error:
   V(t: BOOL, r: r)
 
 fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
+  for v in [x, y]:
+    if g.ts.is_cap(v.t) or g.ts.show(v.t).starts_with("limited "):
+      let side = if v.r == x.r then "left" else "right"
+      return fail("E100", pos, "`{o}` needs values, but its {side} side is a capability (`" + g.ts.show(v.t) + "`). Call one of its functions there")
   if not g.ts.same(x.t, y.t):
     return fail("E100", pos, "`{o}` needs two values of one type, not `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`")
   let t = x.t
@@ -5473,7 +5482,9 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
   let n = b.kind
   if n is Name:
     let a = local_of(&g, n)?
-    return arena_method(&g, a, m, args, amp, pos) if a.t == ARENA
+    if a.t == ARENA:
+      g.notes.owner_at!(e.at, ARENA)
+      return arena_method(&g, a, m, args, amp, pos)
   let limited = limit_call(&g, p, e, args, pos)?
   return limited if limited.t >= 0
   # With `&`, the place is computed after the arguments, because they may run code that moves it.

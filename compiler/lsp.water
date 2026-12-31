@@ -15,6 +15,7 @@ import driver
 import look
 import tidy
 import known
+import help
 import cshow
 import manifest
 import limits
@@ -59,6 +60,7 @@ struct State:
   asked: [Str] = []  # those that have had their turn in this tick
   judged: Map<Str, driver.Judged> = Map()
   now: AtomicInt = AtomicInt.new(0)
+  offsets: Bool = false  # whether it can take the place of a parameter in a signature, and not only its text
   marks: Bool = false  # whether the editor can be told that the lines above functions have changed
 
   fn wait_for(self: inout Self, p: Str):
@@ -334,6 +336,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
       st.folders.push!(path_of(text_at(p, "rootUri")))
     options(&st, at(p, "initializationOptions"))
     st.marks = at(p, "capabilities.workspace.codeLens.refreshSupport").bool() ?? false
+    st.offsets = at(p, "capabilities.textDocument.signatureHelp.signatureInformation.parameterInformation.labelOffsetSupport").bool() ?? false
     answer(id, abilities())
     return
   if method == "shutdown":
@@ -368,6 +371,11 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
     "water/completeExpression":
       answer(id, in_debugger(st, file, p))
       return
+    "textDocument/signatureHelp":
+      let row = int_at(p, "position.line")
+      let v = view_for_call(&st, file, row, int_at(p, "position.character"))
+      answer(id, signature(v, st.offsets, pos_in(v.i, 1, at(p, "position"))))
+      return
     "textDocument/codeAction":
       refresh(&st, file)
       answer(id, actions(st, file, p))
@@ -390,7 +398,6 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
     "textDocument/documentSymbol" -> answer(id, outline(v))
     "textDocument/inlayHint" -> answer(id, hints(st, v, at(p, "range")))
     "textDocument/codeLens" -> answer(id, lenses(st, file, v))
-    "textDocument/signatureHelp" -> answer(id, signature(v, pos))
     "textDocument/documentHighlight" -> answer(id, highlights(v, pos))
     "textDocument/references":
       answer(id, references(st, v, pos, at(p, "context.includeDeclaration").bool() ?? true))
@@ -419,8 +426,8 @@ fn abilities() -> Json:
       m("inlayHintProvider", b(true)),
       m("codeLensProvider", obj([m("resolveProvider", b(false))])),
       m("codeActionProvider", obj([m("codeActionKinds", list([s("quickfix")]))])),
-      m("completionProvider", obj([m("triggerCharacters", list([s(".")]))])),
-      m("signatureHelpProvider", obj([m("triggerCharacters", list([s("("), s(",")]))])),
+      m("completionProvider", obj([m("triggerCharacters", list([s("."), s("@")]))])),
+      m("signatureHelpProvider", obj([m("triggerCharacters", list([s("("), s(",")])), m("retriggerCharacters", list([s(":"), s(")")]))])),
       m("workspace", obj([m("workspaceFolders", obj([m("supported", b(true)), m("changeNotifications", b(true))]))])),
     ])),
     m("serverInfo", obj([m("name", s("water"))])),
@@ -644,6 +651,9 @@ fn head(i: look.Index, p: Pos) -> Str:
     let t = lines[k]
     let end = code_end(t)
     let part = t[0..end].trim()
+    # The last parameter on a line of its own can have a comma.
+    if part.starts_with(")") and out.ends_with(","):
+      out = out[0..out.len() - 1]
     out += (if out == "" or part.starts_with(")") or out.ends_with("(") then "" else " ") + part
     for c in 0..end:
       depth += Int(t[c] == 40 or t[c] == 91) - Int(t[c] == 41 or t[c] == 93)
@@ -651,7 +661,8 @@ fn head(i: look.Index, p: Pos) -> Str:
   if p.file == 0 and out.starts_with("cap Ffi"):
     return "cap " + prog.dotted(out[4..out.len() - 1])
   # The compiler says where the call is.
-  return out.replace(", at: Str", "") if p.file == 0 and out.starts_with("fn join(")
+  if p.file == 0:
+    out = out.replace(", at: Str", "")
   if out.ends_with(":") then out[0..out.len() - 1] else out
 # A comment starts with `# ` or `#` alone.
 fn code_end(t: Str) -> Int:
@@ -660,7 +671,7 @@ fn code_end(t: Str) -> Int:
 # The comment right above a declaration, or at its end
 fn comment(i: look.Index, p: Pos) -> Str:
   let lines = i.lines[p.file]
-  return "" if p.line > lines.len()
+  return "" if p.line < 1 or p.line > lines.len()
   let own = look.indent(lines[p.line - 1])
   var from = p.line - 1
   while from > 0 and look.indent(lines[from - 1]) == own and lines[from - 1].trim().starts_with("@"):
@@ -673,7 +684,22 @@ fn comment(i: look.Index, p: Pos) -> Str:
   let k = code_end(t)
   if k < t.len():
     out.push!(t[k + 4..])
-  out.join("\n")
+  if out.is_empty() then of_the_cap(i, p, own) else out.join("\n")
+# A function in `impl Clock for FakeClock:` without a comment does what the capability says about it.
+fn of_the_cap(i: look.Index, p: Pos, own: Int) -> Str:
+  let lines = i.lines[p.file]
+  let t = lines[p.line - 1].trim()
+  return "" if own == 0 or not t.starts_with("fn ")
+  var n = p.line - 1
+  while n > 0 and (lines[n - 1].trim() == "" or look.indent(lines[n - 1]) >= own):
+    n -= 1
+  return "" if n == 0 or not lines[n - 1].trim().starts_with("impl ")
+  let name = lines[n - 1].trim()[5..].split(" ")[0].split(".")
+  for k in 0..i.defs.len():
+    if i.defs[k].kind == look.CAP and i.defs[k].name == name[name.len() - 1]:
+      for d in i.defs:
+        return comment(i, d.pos) if d.parent == k and d.pos != p and t[3..].split("(")[0] == d.name
+  ""
 fn is_comment(t: Str) -> Bool:
   t == "#" or t.starts_with("# ")
 fn bare(l: Str) -> Str:
@@ -691,6 +717,12 @@ fn head_of(v: View, d: look.Def) -> Str:
   for x in ["list_", "str_", "union_", "chan_"]:
     return h.replace("fn " + x, "fn ") if d.pos.file == 0 and d.name.starts_with(x)
   h
+# How a method reads in a call, without the value in front of the dot
+fn call_of(v: View, d: look.Def) -> Str:
+  let how = head_of(v, d)
+  return how if d.kind != look.METHOD and not (d.pos.file == 0 and is_method(d.name))
+  let ps = help.params(how)
+  if d.kind == look.METHOD and not (not ps.is_empty() and (ps[0] == "self" or ps[0].starts_with("self:"))) then how else help.called(how)
 # How a declaration reads, for the name at `at`
 fn described(v: View, def: Int, at: Pos) -> Str:
   let d = v.i.defs[def]
@@ -721,7 +753,11 @@ fn described(v: View, def: Int, at: Pos) -> Str:
       let lines = v.i.lines[d.pos.file]
       lines[d.pos.line - 1..look.last_line(lines, d.pos.line)].filter(l => l.trim() != "" and not is_comment(l.trim())).join("\n")
     _:
-      let h = head_of(v, d)
+      var h = head_of(v, d)
+      if d.pos.file == 0 and is_method(d.name):
+        let rest = help.called(h)
+        let k = rest.find("(") ?? 0
+        h = rest[0..k + 1] + (if rest[k + 1..].starts_with(")") then "self" else "self, ") + rest[k + 1..]
       return h if d.parent < 0
       "# " + v.i.defs[d.parent].name + "\n" + h
 
@@ -871,7 +907,11 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
     return obj([m("contents", obj([m("kind", s("markdown")), m("value", s(c_hover(v, c) + gets))])), m("range", range(v.i, t.pos, t.len))])
   var how = ""
   var what = ""
-  if t.def >= 0:
+  let own = if t.def >= 0 then instead(v, v.i.defs[t.def]) else None
+  if own is known.Known:
+    how = own.how
+    what = own.what
+  else if t.def >= 0:
     how = described(v, t.def, t.pos)
     let d = v.i.defs[t.def]
     match d.kind:
@@ -882,7 +922,7 @@ fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
         what = "{comment(v.i, d.pos)}{proofs_of(v, d.pos)}".trim()
   else:
     let name = word(v.i, t)
-    let k = built_in(v, t, name)
+    let k = built_in(v, t, name) ?? word_of(v, t, name)
     if k is known.Known:
       how = k.how
       what = k.what
@@ -914,6 +954,8 @@ fn opening(v: View, module: Int) -> Str:
 fn built_in(v: View, t: Target, name: Str) -> known.Known?:
   let owner = v.x.g.notes.owners.get(notes.key(t.pos))
   if owner is Int:
+    let limit = limit_of(system_cap(v, owner), name)
+    return limit if limit is known.Known
     let of = family(v, owner)
     let k = known.find(of, name)
     return k if k is known.Known
@@ -930,9 +972,53 @@ fn built_in(v: View, t: Target, name: Str) -> known.Known?:
     var a = k
     while a > 0 and reader.id_char(l[a - 1]):
       a -= 1
+    let whole = help.path_before(l, k)
+    let limit = limit_of(named_cap(v, whole), name)
+    return limit if limit is known.Known
     # All integers have `wrap`.
     return known.find(if name == "wrap" then "Int" else l[a..k], name)
   known.find("", name)
+# The prelude has some of them as functions with other parameters, which the compiler fills in.
+fn instead(v: View, d: look.Def) -> known.Known?:
+  if d.kind == look.FUN and d.pos.file == 0 then known.find("", d.name) else None
+# A word, a type or a unit of the language
+fn word_of(v: View, t: Target, name: Str) -> known.Known?:
+  let l = v.i.line(t.pos)
+  let from = look.byte_at(l, t.pos.col)
+  if from > 1 and l[from - 1] == 46:
+    return if reader.is_digit(l[from - 2]) and not named_before(l, from - 1) then known.row(known.UNITS, name) else None
+  # A label or a field with such a name
+  return None if from + name.len() < l.len() and l[from + name.len()] == 58 and not ["else", "quote", "catch"].contains(name)
+  return known.row(known.ATTRIBUTES, name) if from > 0 and l[from - 1] == 64
+  let k = known.row(known.TYPES, name)
+  return known.row(known.KEYWORDS, name) if not (k is known.Known)
+  if from + name.len() < l.len() and l[from + name.len()] == 40 then known.conversion(name) ?? k else k
+# `limit` of a capability, or `stdin` and the like
+fn limit_of(id: Str, name: Str) -> known.Known?:
+  let slots = limits.slots(id)
+  return None if slots.is_empty()
+  let of = prog.dotted(id[2..])
+  if id == "::Stdio" and slots.any(x => x.key == name):
+    let x = slots.filter(x => x.key == name)[0]
+    return known.Known(of: "cap", name: name, how: "fn {name}() -> cap {of}", what: "The same capability for this only: {x.what[0..1].lower()}{x.what[1..].split(" `io.")[0]}")
+  return None if name != "limit"
+  let some = "`{limits.usage(id, types.snake(short_id(id)))}`"
+  let how = "fn limit({slots.map(x => x.shown()).join(", ")}) -> cap {of}"
+  known.Known(of: "cap", name: name, how: how, what: "The same capability for less, as in {some}{if slots.len() > 1 then " or with only a part of that" else ""}. What it does not name is not allowed.")
+fn short_id(id: Str) -> Str:
+  if id.starts_with("::Ffi") then "Ffi" else id[2..]
+# The capability of the system that a type is, also after a `limit`, or an empty text
+fn system_cap(v: View, t: Int) -> Str:
+  let i = v.x.g.ts.all[t]
+  return i.id if i.kind == types.CAP and not limits.slots(i.id).is_empty()
+  if i.kind == types.STRUCT and i.module == 0 and i.id.ends_with("Limit") then i.id[0..i.id.len() - 5] else ""
+# The one that `Fs` stands for in a type, also with an alias for its limits
+fn named_cap(v: View, name: Str) -> Str:
+  return "::" + name if name == prog.FFI or name == prog.SANDBOX
+  let p = v.x.l.p
+  let f = p.find(p.mods.len() - 1, name, 0)
+  if f is prog.Found and f.module == 0 and f.decl.kind == prog.CAP and not limits.slots("::" + f.name).is_empty() then "::" + f.name else ""
+
 # The first column of `known.TABLE` for a type
 fn family(v: View, t: Int) -> Str:
   return "str" if t == types.STR
@@ -947,7 +1033,7 @@ fn family(v: View, t: Int) -> Str:
     types.ARRAY -> "array"
     types.INTEGER -> "int"
     types.SIMD -> if i.flag then "mask" else "simd"
-    types.CAP -> if i.id == "::Sync" then "sync" else if i.id == "::Scope" then "scope" else if i.id == limits.SANDBOX_ID then "sandbox" else if limits.slots(i.id).is_empty() then "" else "cap"
+    types.CAP -> if i.id == "::Sync" then "sync" else if i.id == "::Scope" then "scope" else if i.id == limits.SANDBOX_ID then "sandbox" else if i.id == limits.FFI_ID then "ffi" else ""
     _ -> ""
 
 # Where a file of the program is. The standard library is part of the compiler, so its files are written down to be read.
@@ -1153,136 +1239,233 @@ fn cut_text(t: Str, most: Int) -> Str:
 
 # ---- the call around a place
 
-fn signature(v: View, p: Pos, fs: cap Fs) -> Json:
-  # Backwards to the bracket that is still open
-  var line = p.line
-  var l = v.i.line(p)
-  var k = look.byte_at(l, p.col)
-  var depth = 0
-  var commas = 0
-  var steps = 0
-  while true:
-    if k == 0:
-      line -= 1
-      steps += 1
-      return Json() if line < 1 or steps > 30
-      l = v.i.lines[1][line - 1]
-      k = code_end(l)
-      continue
-    k -= 1
-    match Char(l[k]):
-      ')' | ']' | '}':
-        depth += 1
-      '[' | '{':
-        return Json() if depth == 0
-        depth -= 1
-      ',':
-        if depth == 0:
-          commas += 1
-      '(':
-        break if depth == 0
-        depth -= 1
-      '"':
-        # Over the text before it
-        while k > 0 and l[k - 1] != 34:
-          k -= 1
-        k = max(k - 1, 0)
-      _ -> ()
-  if k > 0 and l[k - 1] == 33:
-    k -= 1
-  if k > 0 and l[k - 1] == 62:
-    while k > 0 and l[k] != 60:
-      k -= 1
-  return Json() if k == 0
-  let t = target(v.i, Pos(file: 1, line: line, col: look.width(l[0..k]) + 1)) else:
+# What can be called, with its parameters. `label` is how it reads in a call, so a method has no `self`.
+struct Shape:
+  label: Str
+  what: Str
+  params: [help.Param]
+  skip: Int = 0  # how many arguments have a value already, as in `x |> f(`
+  module: Int = 0  # where names in the types of the parameters count
+fn shape_of(st: Str, what: Str) -> Shape:
+  Shape(label: st, what: what, params: help.params(st).map(x => help.param(x, "")))
+
+# The document as it is, or with the brackets closed that are open at the cursor
+fn view_for_call(st: inout State, file: Str, row: Int, character: Int, sys: cap driver.System) -> View:
+  let lines = st.docs[file].text.split("\n")
+  if row < lines.len():
+    let to = help.mended(help.filled(lines, row, look.byte_at(lines[row], col_at(lines[row], character))), row, look.byte_at(lines[row], col_at(lines[row], character)))
+    return analyse(st, file, to.join("\n"), Pos()) if to != lines
+  refresh(&st, file)
+  st.views[file]
+
+fn signature(v: View, offsets: Bool, p: Pos, fs: cap Fs) -> Json:
+  let lines = v.i.lines[1]
+  let row = p.line - 1
+  return Json() if row >= lines.len()
+  let call = help.call_in(help.open_at(lines, row, look.byte_at(lines[row], p.col)), lines) else:
     return Json()
-  var how = ""
-  var what = ""
-  var most = commas
+  let x = shape(v, call) else:
+    return Json()
+  var from = (x.label.find("(") ?? 0) + 1
+  var ps = []
+  for y in x.params:
+    # Its place, because the same text can stand elsewhere in the line
+    let k = from + (x.label[from..].find(y.text) ?? 0)
+    from = k + y.text.len()
+    let where = if offsets then list([n(units(x.label, 1 + look.width(x.label[0..k]))), n(units(x.label, 1 + look.width(x.label[0..from])))]) else s(y.text)
+    var ms = [m("label", where)]
+    if y.what != "":
+      ms.push!(m("documentation", markdown(y.what)))
+    ps.push!(obj(ms))
+  let at = current(x, call)
+  obj([m("signatures", list([obj([m("label", s(x.label)), m("documentation", markdown(x.what)), m("parameters", list(ps))])])), m("activeSignature", n(0)), m("activeParameter", n(at))])
+fn markdown(t: Str) -> Json:
+  obj([m("kind", s("markdown")), m("value", s(t))])
+# Which parameter the argument at the cursor is for. After the last one there is none, which is a number that no parameter has.
+fn current(x: Shape, call: help.Open) -> Int:
+  let label = call.label()
+  for k in 0..x.params.len():
+    return k if label != "" and x.params[k].name == label
+  # `...` takes all that follow. The capability of a C function comes after it, but is passed by itself.
+  for k in 0..x.params.len():
+    return k if x.params[k].text.contains("...") and call.args >= k
+  # What is left when all arguments with a label have found theirs
+  if call.given.any(g => g != ""):
+    let rest = open_params(x, call)
+    return rest[0] if not rest.is_empty()
+    return x.params.len()
+  min(call.args + x.skip, x.params.len())
+# The places of the parameters that have no argument yet
+fn open_params(x: Shape, call: help.Open) -> [Int]:
+  let plain = call.given.filter(g => g == "").len() + x.skip
+  var out = []
+  for k in 0..x.params.len():
+    if k >= plain and not call.given.contains(x.params[k].name) and x.params[k].name != "...":
+      out.push!(k)
+  out
+
+fn shape(v: View, call: help.Open, fs: cap Fs) -> Shape?:
+  let l = v.i.lines[1][call.line]
+  let end = help.name_end(l, call.at)
+  let t = target(v.i, Pos(file: 1, line: call.line + 1, col: look.width(l[0..end]) + 1))?
+  var out = called_at(v, t, l, end)?
+  # `x |> f(` has the first argument already, unless `_` says where it goes.
+  let before = l[0..end - help.path_before(l, end).len()].trim()
+  if before.ends_with("|>") and not l[0..end].contains("|> .") and not has_hole(l[call.at + 1..]):
+    out.skip = 1
+  out
+fn called_at(v: View, t: Target, l: Str, end: Int, fs: cap Fs) -> Shape?:
+  let p = v.x.l.p
   let c = c_at(v, t.pos)
   if c is look.FromC:
-    let p = v.x.l.p
     let decls = p.mods[c.module].decls
     var d = decls[c.name]
     if d.kind == prog.ALIAS:
       d = decls.get(cshow.type_name(p.aliases[d.at].ty)) ?? d
-    match d.kind:
-      prog.C_FUN:
-        how = c_shown(v, c)
-        if p.c_funs[d.at].variadic:
-          most = p.c_funs[d.at].params.len()
-      prog.STRUCT:
-        how = c.name + "(" + p.structs[d.at].fields.map(cshow.field).join(", ") + ")"
+    let how = match d.kind:
+      prog.C_FUN -> c_shown(v, c)
+      prog.STRUCT -> c.name + "(" + p.structs[d.at].fields.map(cshow.field).join(", ") + ")"
       _:
-        return Json()
+        return None
     let at = c_place(v, c)
-    if at is prog.Place:
-      what = cshow.comment(c_lines(v, c, at), at, c.name)
-  else if t.def >= 0:
-    let d = v.i.defs[t.def]
-    match d.kind:
-      look.FUN | look.METHOD | look.OP | look.MACRO:
-        how = head_of(v, d)
-      look.STRUCT:
-        how = d.name + "(" + fields(v, d) + ")"
-      _:
-        return Json()
-    what = comment(v.i, d.pos)
-  else:
-    let x = built_in(v, t, word(v.i, t)) else:
-      return Json()
-    how = x.how
-    what = x.what
-  var ps = params(how)
-  # `x |> f(` has the first argument already, unless `_` says where it goes.
-  let head = l[0..k]
-  var a = head.len()
-  while a > 0 and (reader.id_char(head[a - 1]) or head[a - 1] == 46):
-    a -= 1
-  let inserted = head[0..a].trim().ends_with("|>") and not has_hole(l[k..])
-  # A method does not name what it is called on.
-  let method = t.def >= 0 and v.i.defs[t.def].pos.file == 0 and is_helper(v.i.defs[t.def].name)
-  if ps.len() > 0 and (method or ps[0] == "self" or ps[0].starts_with("self:")):
-    ps = ps[1..]
-  else if inserted:
-    commas += 1
-    most += 1
-  obj([m("signatures", list([obj([m("label", s(how)), m("documentation", obj([m("kind", s("markdown")), m("value", s(what))])), m("parameters", list(ps.map(x => obj([m("label", s(x))]))))])])), m("activeSignature", n(0)), m("activeParameter", n(min(commas, most)))])
+    return shape_of(how, if at is prog.Place then cshow.comment(c_lines(v, c, at), at, c.name) else "")
+  let name = word(v.i, t)
+  if t.def < 0:
+    let k = built_in(v, t, name) ?? known.conversion(name)
+    if k is known.Known:
+      # How the parameters of a limit read is only clear with their own explanations.
+      var out = shape_of(if k.how.starts_with("fn ") and help.params(k.how).get(0).value_or("").starts_with("self") then help.called(k.how) else k.how, k.what)
+      if name == "limit":
+        let owner = v.x.g.notes.owners.get(notes.key(t.pos))
+        let id = if owner is Int then system_cap(v, owner) else named_cap(v, help.path_before(l, max(end - 6, 0)))
+        let slots = limits.slots(id)
+        if slots.len() == out.params.len():
+          for i in 0..slots.len():
+            out.params[i].what = slots[i].what
+      return out
+    # What a macro cannot read, it does not replace, and then nothing else knows its name.
+    let m = v.i.defs.position(d => d.kind == look.MACRO and d.name == name)
+    return shape_of(head_of(v, v.i.defs[m]), comment(v.i, v.i.defs[m].pos)) if m is Int
+    # A field with a function
+    return value_shape(v, name, v.x.g.notes.types.get(notes.key(t.pos)) ?? -1)
+  let d = v.i.defs[t.def]
+  let own = instead(v, d)
+  return shape_of(own.how, own.what) if own is known.Known
+  let what = comment(v.i, d.pos)
+  match d.kind:
+    look.LOCAL | look.PARAM:
+      value_shape(v, d.name, v.x.g.notes.types.get(notes.key(t.pos)) ?? v.x.g.notes.types.get(notes.key(d.pos)) ?? -1)
+    look.FUN | look.METHOD | look.OP | look.MACRO:
+      var out = shape_of(call_of(v, d), what)
+      out.module = module_of(v, d.pos.file)
+      # A parameter on a line of its own can have an explanation there.
+      for x in params_of(v, d):
+        if x.name.pos.line != d.pos.line and x.name.pos.file == d.pos.file:
+          for i in 0..out.params.len():
+            if out.params[i].name == x.name.s:
+              out.params[i].what = comment(v.i, x.name.pos)
+      out
+    look.STRUCT -> struct_shape(v, d, d.name, what)
+    look.ALIAS:
+      let f = look.follow(p, p.find(p.mods.len() - 1, help.path_before(l, end), 0))?
+      return None if f.decl.kind != prog.STRUCT
+      let q = v.i.heads.get(str(f.module) + " " + f.name)?
+      let k = v.i.def_of(q)
+      return None if k < 0
+      struct_shape(v, v.i.defs[k], d.name, if what == "" then comment(v.i, q) else what)
+    _ -> None
+fn struct_shape(v: View, d: look.Def, name: Str, what: Str) -> Shape?:
+  return None if d.at < 0
+  let own = d.pos.file == 1
+  var ps = []
+  for f in v.x.l.p.structs[d.at].fields:
+    continue if f.private and not own
+    continue if known.INNER.split(" ").contains(d.name + "." + f.name.s)
+    let text = code_of(v.i.line(f.name.pos))
+    ps.push!(help.param(if text.starts_with("private ") then text[8..] else text, comment(v.i, f.name.pos)))
+  # A map begins empty.
+  if d.name == "Map" and d.pos.file == 0:
+    ps = []
+  Shape(label: "{name}({ps.map(x => x.text).join(", ")})", what: what, params: ps, module: module_of(v, d.pos.file))
+# A function as a value: `f: fn(Int) -> Str`
+fn value_shape(v: View, name: Str, t: Int) -> Shape?:
+  return None if t < 0 or v.x.g.ts.kind(t) != types.FN
+  let how = shown(v, t)
+  shape_of(name + (if how.starts_with("(") then how[1..how.len() - 1] else how)[2..], "")
+fn module_of(v: View, file: Int) -> Int:
+  v.x.l.homes.position(f => f == file) ?? 0
+fn params_of(v: View, d: look.Def) -> [ast.Param]:
+  let p = v.x.l.p
+  return [] if d.at < 0
+  match d.kind:
+    look.FUN | look.METHOD -> p.funs[d.at].params
+    look.OP:
+      for f in p.caps[d.at].funs:
+        return f.params if f.name.s == d.name
+      []
+    _ -> []
 # Whether the arguments that begin here have a `_`
 fn has_hole(t: Str) -> Bool:
   for i in 0..t.len():
     if t[i] == 95 and (i == 0 or not reader.id_char(t[i - 1])) and (i + 1 == t.len() or not reader.id_char(t[i + 1])):
       return true
   false
-fn fields(v: View, d: look.Def) -> Str:
-  return "" if d.at < 0
-  var out = []
-  for f in v.x.l.p.structs[d.at].fields:
-    out.push!(code_of(v.i.line(f.name.pos)))
-  out.join(", ")
 fn code_of(l: Str) -> Str:
   l[0..code_end(l)].trim()
-# The parameters in the first brackets of a declaration
-fn params(how: Str) -> [Str]:
-  let start = how.find("(") else:
-    return []
-  var out = []
-  var from = start + 1
-  var depth = 0
-  for k in start + 1..how.len():
-    let c = how[k]
-    let end = c == 41 and depth == 0
-    if end or c == 44 and depth == 0:
-      let one = how[from..k].trim()
-      if one != "":
-        out.push!(one)
-      from = k + 1
-      break if end
-    else if c == 40 or c == 91 or c == 60:
-      depth += 1
-    else if c == 41 or c == 93 or c == 62 and how[k - 1] != 45:
-      depth -= 1
-  out
+
+# What can stand for an argument: the names of the parameters that are still open, and the values of a type that has only a few. Says whether this is
+# all that can stand there, and then nothing else is in the list.
+fn arguments(v: View, call: help.Open, out: inout [Json], fs: cap Fs) -> Bool:
+  let x = shape(v, call) else:
+    return false
+  let limit = x.label.starts_with("fn limit(")
+  let label = call.label()
+  let typed = call.value()
+  return false if typed != "" and not help.is_name(typed)
+  if limit:
+    out = []
+  if label == "" and typed == call.text.trim():
+    for k in open_params(x, call):
+      let q = x.params[k]
+      continue if not help.is_name(q.name) or q.of.starts_with("cap ")
+      # One value is all that a switch can have.
+      let whole = if q.of == "true" then q.name + ": true" else q.name + ":"
+      # A limit and a struct take nothing without a name. What has a default is rarely given in order, and what has none is needed.
+      let named = limit or not x.label.starts_with("fn ")
+      let order = if q.default then "/{200 + k}" else (if named then "/{100 + k}" else "0~{100 + k}")
+      out.push!(put_as(entry(whole, 5, q.text, q.what, order), if q.of == "true" then whole else whole + " "))
+  let at = current(x, call)
+  if at < x.params.len() and not (limit and label == ""):
+    for t in x.params[at].of.split("|"):
+      values(v, x.module, t.trim(), &out)
+  limit and label == ""
+fn put_as(e: Json, text: Str) -> Json:
+  match e.value:
+    ms: [json.Member] -> obj([..ms, m("insertText", s(text))])
+    _ -> e
+# `true` and `false`, or the names of an `enum`
+fn values(v: View, module: Int, of: Str, out: inout [Json]):
+  let t = if of.ends_with("?") then of[0..of.len() - 1] else of
+  if t == "Bool" or t == "true":
+    out.push!(entry("true", 14, "", "", "/0"))
+    if t == "Bool":
+      out.push!(entry("false", 14, "", "", "/1"))
+    return
+  let p = v.x.l.p
+  let f = p.find(module, t, 0) else:
+    return
+  let names = p.names_in(f)
+  # A group of errors is no choice.
+  let q = v.i.heads.get(str(f.module) + " " + f.name) ?? (if f.decl.kind == prog.ALIAS then p.aliases[f.decl.at].name.pos else Pos())
+  return if names.is_empty() or not v.i.line(q).trim().starts_with("enum ")
+  let me = p.mods.len() - 1
+  var of = f.name
+  if f.module != me and f.module != 0:
+    let k = p.mods[me].imports.values().position(m => m == f.module) else:
+      return
+    of = p.mods[me].imports.keys()[k] + "." + f.name
+  for name in names:
+    out.push!(entry(of + "." + name, 20, "enum " + f.name, "", "/"))
 
 # ---- all places with a name
 
@@ -1464,17 +1647,24 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   # The name is not finished, and could be a reserved word so far. This makes it an ordinary one.
   # A method in a pipe has parentheses.
   let step = from > 0 and l[from - 1] == 46 and before[0..from - 1].trim().ends_with("|>") and not l[end..].starts_with("(")
+  let open = help.open_at(lines, row, from)
+  return list([]) if help.is_in_text(open)
+  let want = help.wanted(lines, row, from, open)
+  let call = help.call_in(open, lines)
   lines[row] = l[0..end] + (if step then "zz_()" else "zz_") + l[end..]
+  lines = help.mended(lines, row, end + 3 + 2 * Int(step))
   let at = Pos(file: 1, line: row + 1, col: look.width(before) + 1)
   let v = analyse(st, file, lines.join("\n"), at)
   var out = []
   if from > 0 and l[from - 1] == 46:
-    return list([]) if from > 1 and l[from - 2] == 46 or from > 1 and reader.is_digit(l[from - 2]) and not named_before(l, from - 1)
+    return list([]) if from > 1 and l[from - 2] == 46
+    if from > 1 and reader.is_digit(l[from - 2]) and not named_before(l, from - 1):
+      return list(known.names(known.UNITS).map(u => known_entry(known.row(known.UNITS, u), 11, "0")))
     let owner = v.x.g.notes.owners.get(notes.key(at))
     if owner is Int:
       members(v, owner, &out)
     else:
-      statics(v, before[0..from - 1], l[from..end], &out)
+      statics(v, before[0..from - 1], l[from..end], want == help.CAP, &out)
     return list(out)
   let k = v.i.scope.len()
   var seen = Map<Str, Bool>()
@@ -1491,28 +1681,56 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     continue if seen.has(d.name)
     seen.set!(d.name, true)
     let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
+    continue if want != help.VALUE and (want != help.TYPE or d.kind != look.TYPE)
     out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
     if paths and d.kind != look.TYPE and has_type(v, t):
       paths_of(v, d.name, t, 1, &out)
   for d in v.i.defs:
     continue if d.pos.file > 1 or d.parent >= 0 or is_inner(d) and d.kind != look.MODULE or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
     continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name))
+    continue if not belongs(d, want) or d.pos.file == 0 and d.name.starts_with("Ffi")
     seen.set!(d.name, true)
-    out.push!(declared(v, d, if d.pos.file == 1 then "1" else "3"))
+    let own = instead(v, d)
+    out.push!(if own is known.Known then known_entry(own, 3, "3") else declared(v, d, if d.pos.file == 1 then "1" else "3"))
   # Macros of imported modules go by their plain names.
   for d in v.i.defs:
-    if d.kind == look.MACRO and d.pos.file > 1 and not seen.has(d.name):
+    if d.kind == look.MACRO and d.pos.file > 1 and not seen.has(d.name) and belongs(d, want):
       seen.set!(d.name, true)
       out.push!(declared(v, d, "2"))
-  for w in known.KEYWORDS.split(" "):
-    out.push!(entry(w, 14, "", "", "4"))
-  for w in known.TYPES.split(" "):
+  if want == help.CAP:
+    out.push!(entry(prog.FFI, 8, "cap " + prog.FFI, comment(v.i, cap_place(v, prog.FFI)), "3"))
+    out.push!(entry(prog.SANDBOX, 8, "cap " + prog.SANDBOX, comment(v.i, cap_place(v, prog.SANDBOX)), "3"))
+  if want == help.ATTRIBUTE:
+    out.append!(known.names(known.ATTRIBUTES).map(name => known_entry(known.row(known.ATTRIBUTES, name), 3, "3")))
+  return list(out) if want == help.CAP or want == help.ATTRIBUTE
+  if want == help.VALUE and call is help.Open:
+    # Nothing but its own names and rules can stand in a limit.
+    return list(out) if arguments(v, call, &out)
+  for w in known.names(known.KEYWORDS):
+    if want == help.VALUE or w == "cap" or w == "fn":
+      # What `arguments` has found comes first, and nothing twice.
+      if not (["true", "false"].contains(w) and out.any(e => text_at(e, "label") == w)):
+        out.push!(known_entry(known.row(known.KEYWORDS, w), 14, "4"))
+  for w in known.names(known.TYPES):
     if not seen.has(w):
-      out.push!(entry(w, 22, "", "", "3"))
+      out.push!(known_entry(if want == help.VALUE then known.conversion(w) ?? known.row(known.TYPES, w) else known.row(known.TYPES, w), 22, "3"))
   for x in known.all():
-    if x.of == "":
-      out.push!(entry(x.name, 3, x.how, x.what, "3"))
+    if x.of == "" and not seen.has(x.name) and want == help.VALUE:
+      out.push!(known_entry(x, 3, "3"))
   list(out)
+fn cap_place(v: View, name: Str) -> Pos:
+  v.i.heads.get("0 " + name) ?? Pos()
+fn known_entry(k: known.Known?, kind: Int, order: Str) -> Json:
+  match k:
+    x: known.Known -> entry(x.name, kind, if help.params(x.how).get(0).value_or("").starts_with("self") then help.called(x.how) else x.how, x.what, order)
+    None -> Json()
+# Whether a declaration can stand where a type, a capability or an attribute is wanted. A module leads to all of them.
+fn belongs(d: look.Def, want: Int) -> Bool:
+  match want:
+    help.CAP -> d.kind == look.CAP or d.kind == look.BUNDLE or d.kind == look.MODULE
+    help.TYPE -> d.kind == look.STRUCT or d.kind == look.ALIAS or d.kind == look.MODULE
+    help.ATTRIBUTE -> d.kind == look.MACRO
+    _ -> true
 fn in_comment(t: Str) -> Bool:
   t.trim().starts_with("# ") or t.trim() == "#" or t.contains("  # ")
 # `x1.` and not `1.`
@@ -1522,8 +1740,11 @@ fn named_before(l: Str, dot: Int) -> Bool:
     k -= 1
   k < dot and reader.id_start(l[k])
 # Functions of the prelude that are methods, or not for programs
+fn is_method(name: Str) -> Bool:
+  ["list_", "str_", "union_", "chan_"].any(x => name.starts_with(x))
 fn is_helper(name: Str) -> Bool:
-  for x in ["native_", "list_", "str_", "union_", "chan_", "rule_", "limit_", "zeros_", "clear_"]:
+  return true if is_method(name)
+  for x in ["native_", "int_", "sync_", "sandbox_", "new_", "task_", "rule_", "limit_", "zeros_", "clear_"]:
     return true if name.starts_with(x)
   name.ends_with("Limit") or name == "sort_part" or name.starts_with("taken_") or name == "first_bit" or name == "net_conn" or name == "file_open" or name == "path_error" or name == "fs_open" or name.starts_with("proc_") or name.ends_with("_error") or name == "words" or name == "process" or name == "is_space"
 
@@ -1537,7 +1758,7 @@ fn declared(v: View, d: look.Def, order: Str) -> Json:
     look.CONST -> 21
     look.MODULE -> 9
     _ -> 7
-  entry(d.name + (if changes(v, d) then "!" else ""), kind, head(v.i, d.pos), if d.kind == look.MODULE then opening(v, d.at) else comment(v.i, d.pos), order)
+  entry(d.name + (if changes(v, d) then "!" else ""), kind, call_of(v, d), if d.kind == look.MODULE then opening(v, d.at) else comment(v.i, d.pos), order)
 # Whether a call needs a `!`
 fn changes(v: View, d: look.Def) -> Bool:
   return false if d.kind != look.METHOD or d.at < 0
@@ -1556,13 +1777,15 @@ fn members(v: View, t: Int, out: inout [Json]):
         if p.mods[i.module].is_c():
           out.push!(entry(f.name.s, 5, cshow.field(f), "", "0"))
           continue
-        continue if f.private and i.module != p.mods.len() - 1
+        continue if f.private and i.module != p.mods.len() - 1 or is_inner_part(i.id, f.name.s)
         add_def(v, f.name.pos, "0", &out)
       for f in d.funs.values():
         let x = p.funs[f]
+        continue if is_inner_part(i.id, x.name.s)
         # The others are called on the type.
         if not x.params.is_empty() and x.params[0].name.s == "self":
           add_def(v, x.name.pos, "1", &out)
+      known_methods(v, t, &out)
     types.CAP:
       # Programs do not call `allow` themselves.
       for f in p.caps[i.decl].funs:
@@ -1582,7 +1805,9 @@ fn members(v: View, t: Int, out: inout [Json]):
       let head = look.prefix(v.x, t)
       if head != "":
         for name in p.mods[0].decls.keys():
-          if name.starts_with(head):
+          let d = p.mods[0].decls[name]
+          # What takes no value is no method.
+          if name.starts_with(head) and not (d.kind == prog.FUN and p.funs[d.at].params.is_empty()):
             let how = look.member_pos(v.x, t, name[head.len()..])
             if how is Pos:
               out.push!(entry(name[head.len()..], 2, method_head(v, how), comment(v.i, how), "1"))
@@ -1592,16 +1817,26 @@ fn known_methods(v: View, t: Int, out: inout [Json]):
   let copies = t != types.AST and not v.x.g.ts.holds(t) and not v.x.g.ts.scoped(t)
   for x in known.all():
     if x.of == of and of != "" or x.of == "any" and copies:
-      out.push!(entry(x.name, 2, x.how, x.what, "1"))
+      out.push!(known_entry(x, 2, "1"))
+  limit_entries(system_cap(v, t), &out)
+# `limit`, and for the terminal its short forms
+fn limit_entries(id: Str, out: inout [Json]):
+  for name in ["limit", "stdin", "stdout", "stderr"]:
+    let k = limit_of(id, name)
+    if k is known.Known:
+      out.push!(known_entry(k, 2, "1"))
+# Whether only the prelude uses it
+fn is_inner_part(id: Str, name: Str) -> Bool:
+  id.starts_with("::") and known.INNER.split(" ").contains("{id[2..].split("<")[0]}.{name}")
 fn method_head(v: View, p: Pos) -> Str:
   let d = v.i.def_of(p)
-  if d < 0 then "" else head_of(v, v.i.defs[d])
+  if d < 0 then "" else call_of(v, v.i.defs[d])
 fn add_def(v: View, p: Pos, order: Str, out: inout [Json]):
   let d = v.i.def_of(p)
   if d >= 0:
     out.push!(declared(v, v.i.defs[d], order))
 # What a module or a type has behind its `.`
-fn statics(v: View, before: Str, typed: Str, out: inout [Json], fs: cap Fs):
+fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json], fs: cap Fs):
   var k = before.len()
   # `Map<Int, Str>.`
   if k > 0 and before[k - 1] == 62:
@@ -1615,6 +1850,10 @@ fn statics(v: View, before: Str, typed: Str, out: inout [Json], fs: cap Fs):
     k -= 1
   let name = before[k..end]
   return if name == ""
+  limit_entries(named_cap(v, name), &out)
+  if name == "Ffi":
+    out.push!(entry("Unsafe", 8, "cap " + prog.FFI, comment(v.i, cap_place(v, prog.FFI)), "0"))
+    out.push!(entry("Sandbox", 8, "cap " + prog.SANDBOX, comment(v.i, cap_place(v, prog.SANDBOX)), "0"))
   let p = v.x.l.p
   let me = p.mods.len() - 1
   let m = p.mods[me].imports.get(name)
@@ -1624,13 +1863,17 @@ fn statics(v: View, before: Str, typed: Str, out: inout [Json], fs: cap Fs):
       return
     # The fakes of a test, and not what makes them
     let has_fakes = p.mods[m].name == "std.test" and p.marks.has(prog.FAKES)
-    if has_fakes:
+    if has_fakes and not caps:
       for x in prog.STANDS:
-        out.push!(entry(x.name, 5, x.fake, "The fake of this test", "0"))
+        let k = v.i.defs.position(d => d.name == x.fake and d.kind == look.STRUCT)
+        let what = if k is Int then "\n\n" + comment(v.i, v.i.defs[k].pos) else ""
+        out.push!(entry(x.name, 5, x.name + ": " + x.fake, "What this test gets for `cap {x.path}`." + what, "0"))
     for d in v.i.defs:
       continue if has_fakes and prog.STANDS.any(x => d.name == "new_" + x.name)
-      if d.pos.file == v.x.l.homes[m] and d.parent < 0 and d.kind != look.MODULE and d.kind != look.TEST and d.kind != look.MACRO:
-        out.push!(declared(v, d, "0"))
+      if d.pos.file == v.x.l.homes[m] and d.parent < 0 and d.kind != look.MODULE and d.kind != look.TEST and d.kind != look.MACRO and (not caps or d.kind == look.CAP or d.kind == look.BUNDLE):
+        # What a module of the library does not explain is mostly for itself.
+        let own = p.mods[m].name.starts_with("std.") and comment(v.i, d.pos) == ""
+        out.push!(declared(v, d, if own then "2" else "0"))
     return
   let named = p.find(me, name, 0)
   let f = look.follow(p, named)
@@ -1650,7 +1893,7 @@ fn statics(v: View, before: Str, typed: Str, out: inout [Json], fs: cap Fs):
           add_def(v, q, "0", &out)
   for x in known.all():
     if x.of == name:
-      out.push!(entry(x.name, 3, x.how, x.what, "0"))
+      out.push!(known_entry(x, 3, "0"))
 
 fn imports(root: Str, before: Str, fs: cap Fs) -> Json:
   var out = []

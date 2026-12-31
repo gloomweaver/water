@@ -5,7 +5,7 @@ Everything except the colors comes from the compiler itself, which the extension
 * Errors and warnings while you type, with repairs for some of them
 * Go to definition, also into the standard library; references and rename
 * The type of every variable that does not say it, and the capabilities that a call gets by itself: `total(items, log)`
-* Hover, completion, the parameters of a call, the outline. All but the outline also work for the names of C headers
+* Hover, completion, the parameters of a call with their explanation, the outline. All but the outline also work for the names of C headers
 * Proofs of `std.proof` run while you edit, after a short pause and only if their code has changed. Each says above it whether it holds, and so does the function that it is about, with a
   way to it. A wrong one is an error with values for which it fails. The setting `water.proofs.background` switches this off
 * What a macro stands for: "Water: Expand Macro" shows the code of the call at the cursor beside it, and hovering over the call shows the start

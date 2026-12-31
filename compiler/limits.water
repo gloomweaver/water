@@ -8,24 +8,58 @@ import rules
 struct Limit:
   key: Str
   rules: [Str]
-# What a capability can limit. `field` is the place in the struct, after the capability itself.
+# What a capability can limit. `field` is the place in the struct, after the capability itself. `sample` is a rule as somebody could write it, and
+# `what` says in an editor what the line keeps.
 struct Slot:
   key: Str
   kind: Int
+  sample: Str = ""
+  what: Str
+
+  # As it stands in a program: `read: "notes/**"`. A switch can only be turned on.
+  fn shown(self) -> Str:
+    if self.kind == SWITCH then "{self.key}: true" else "{self.key}: \"{self.sample}\""
 const SWITCH = 3
 
 # In the order of the fields in the prelude
 fn slots(id: Str) -> [Slot]:
   match id:
-    "::Fs" -> [Slot(key: "read", kind: rules.RULE_PATH), Slot(key: "write", kind: rules.RULE_PATH)]
-    "::Net" -> [Slot(key: "connect", kind: rules.RULE_HOST), Slot(key: "listen", kind: rules.RULE_HOST)]
-    "::Stdio" -> [Slot(key: "stdin", kind: SWITCH), Slot(key: "stdout", kind: SWITCH), Slot(key: "stderr", kind: SWITCH)]
-    "::Env" -> [Slot(key: "read", kind: rules.RULE_NAME), Slot(key: "args", kind: SWITCH)]
-    "::Proc" -> [Slot(key: "exec", kind: rules.RULE_NAME), Slot(key: "exit", kind: SWITCH)]
-    "::Clock" -> [Slot(key: "monotonic_only", kind: SWITCH)]
-    "::Sync" -> [Slot(key: "read", kind: SWITCH), Slot(key: "write", kind: SWITCH)]
-    FFI_ID | SANDBOX_ID -> [Slot(key: "lib", kind: rules.RULE_NAME)]
+    "::Fs" -> [
+      Slot(key: "read", kind: rules.RULE_PATH, sample: "notes/**", what: "What can be read. {PATHS}"),
+      Slot(key: "write", kind: rules.RULE_PATH, sample: "notes/**", what: "What can be made, changed and removed. {PATHS}"),
+    ]
+    "::Net" -> [
+      Slot(key: "connect", kind: rules.RULE_HOST, sample: "example.com:443", what: "Where connections can go. `\"*.example.com:443\"` is every name below that one, and `\"example.com:*\"` every port. {SEVERAL}"),
+      Slot(key: "listen", kind: rules.RULE_HOST, sample: "127.0.0.1:8080", what: "Where the program can wait for others. `\"127.0.0.1:*\"` is every port. {SEVERAL}"),
+    ]
+    "::Stdio" -> [
+      Slot(key: "stdin", kind: SWITCH, what: "The input, with `read` and `read_line`. `io.stdin()` is short for it."),
+      Slot(key: "stdout", kind: SWITCH, what: "The output, with `print` and `write`. `io.stdout()` is short for it."),
+      Slot(key: "stderr", kind: SWITCH, what: "The output for errors, with `eprint`. `io.stderr()` is short for it."),
+    ]
+    "::Env" -> [
+      Slot(key: "read", kind: rules.RULE_NAME, sample: "HOME", what: "Which variables can be read, by their exact names. {SEVERAL}"),
+      Slot(key: "args", kind: SWITCH, what: "The arguments of the program."),
+    ]
+    "::Proc" -> [
+      Slot(key: "exec", kind: rules.RULE_NAME, sample: "git", what: "Which programs can run, by their exact names. {SEVERAL}"),
+      Slot(key: "exit", kind: SWITCH, what: "Ending this program with `exit`."),
+    ]
+    "::Clock" -> [Slot(key: "monotonic_only", kind: SWITCH, what: "Keeps `monotonic` and `sleep`, and takes away `now`, the time of day.")]
+    "::Sync" -> [
+      Slot(key: "read", kind: SWITCH, what: "Looking at values, with `read`."),
+      Slot(key: "write", kind: SWITCH, what: "Changing values, with `lock`, `write` and `set`."),
+    ]
+    FFI_ID | SANDBOX_ID -> [Slot(key: "lib", kind: rules.RULE_NAME, sample: "sqlite3", what: "Which C libraries can be called, by their names. {SEVERAL}")]
     _ -> []
+const PATHS = "`\"notes/*.md\"` is every such file in the folder, and `\"notes/**\"` the folder with everything below it. {SEVERAL}"
+const SEVERAL = "A list allows several."
+# A call of `limit` with all that it can take, for the capability `of`: `fs.limit(read: "notes/**", write: "notes/**")`
+fn usage(id: Str, of: Str) -> Str:
+  "{of}.limit({slots(id).map(s => s.shown()).join(", ")})"
+# What to write in place of an empty limit
+fn advice(id: Str, of: Str) -> Str:
+  "`{usage(id, of)}`" + (if slots(id).len() > 1 then ", or only a part of that" else "")
 # Their limits exist only for the compiler, which knows every call of a C function. The program has nothing to check, and no struct for them.
 const FFI_ID = "::Ffi.Unsafe"
 const SANDBOX_ID = "::Ffi.Sandbox"
@@ -44,7 +78,7 @@ fn read(id: Str, given: [ast.Limit], pos: reader.Pos) -> [Limit] | reader.Error:
   let name = parts[parts.len() - 1]
   return reader.fail("E133", pos, "`{name}` has no limits") if known.is_empty()
   let names = known.map(s => "`" + s.key + "`").join(", ")
-  return reader.fail("E133", pos, "say what stays allowed: {names}") if given.is_empty()
+  return reader.fail("E133", pos, "say what stays allowed: {advice(id, name)}") if given.is_empty()
   for i in 0..given.len():
     let x = given[i]
     return reader.fail("E133", x.name.pos, "`{name}` can limit {names}, not `{x.name.s}`") if not known.map(s => s.key).contains(x.name.s)
@@ -53,7 +87,7 @@ fn read(id: Str, given: [ast.Limit], pos: reader.Pos) -> [Limit] | reader.Error:
   for s in known:
     for x in given:
       if x.name.s == s.key:
-        return reader.fail("E133", x.name.pos, "write `{s.key}: true`") if s.kind == SWITCH and not x.on
+        return reader.fail("E133", x.name.pos, "write `{name}.limit({s.key}: true)`") if s.kind == SWITCH and not x.on
         return reader.fail("E133", x.name.pos, "`{s.key}` needs a text, or a list of them") if s.kind != SWITCH and (x.on or x.rules.is_empty())
         var rs: [Str] = []
         for r in x.rules:

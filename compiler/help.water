@@ -1,0 +1,303 @@
+# Where a cursor stands in a text that is being written: in which call, at which argument, and whether a type or a capability belongs there.
+# This looks at the characters only, because such a text often has no end yet and cannot be parsed.
+import look
+import reader
+
+# Something that is open at the cursor: a bracket, a text or a hole in one
+struct Open:
+  mark: U8
+  line: Int  # from 0
+  at: Int  # the byte in the line
+  args: Int = 0  # how many arguments have ended
+  given: [Str] = []  # the labels of the arguments that have ended, or an empty text for those without one
+  text: Str = ""  # what the argument has so far
+
+  # The label of the argument at the cursor
+  fn label(self) -> Str:
+    let k = self.text.find(":") ?? 0
+    if is_name(self.text[0..k].trim()) then self.text[0..k].trim() else ""
+  # What stands behind the label
+  fn value(self) -> Str:
+    (if self.label() == "" then self.text else self.text[(self.text.find(":") ?? 0) + 1..]).trim()
+
+fn is_name(t: Str) -> Bool:
+  return false if t == "" or not reader.id_start(t[0])
+  for i in 0..t.len():
+    return false if not reader.id_char(t[i])
+  true
+
+# Goes through the text from the line `from` up to the byte `end` in the line `last`, and changes what is open. With `once` it stops when nothing
+# is, and says so.
+fn scan(lines: [Str], open: inout [Open], from: Int, last: Int, end: Int, once: Bool) -> Bool:
+  for n in from..last + 1:
+    let l = lines[n]
+    # A text ends with its line.
+    while open.any(o => o.mark == 34):
+      open.pop!()
+    let stop = if n == last then min(end, l.len()) else l.len()
+    var i = 0
+    while i < stop:
+      let c = l[i]
+      let k = open.len() - 1
+      let top = if k < 0 then U8(0) else open[k].mark
+      if top == 34:
+        if c == 92 or c == 123 and i + 1 < l.len() and l[i + 1] == 123:
+          i += 1
+        else if c == 34:
+          open.pop!()
+        else if c == 123:
+          open.push!(Open(mark: c, line: n, at: i))
+        i += 1
+        continue
+      break if c == 35 and (i + 1 == l.len() or l[i + 1] == 32)
+      if c == 39:
+        # A character, which can be a quote or a bracket
+        let first = i
+        i += if i + 1 < l.len() and l[i + 1] == 92 then 2 else 1
+        while i + 1 < l.len() and l[i + 1] != 39:
+          i += 1
+        i = min(i + 2, stop)
+        note(&open, l[first..max(first, i)])
+        continue
+      if c == 44 and top == 40:
+        open[k].given.push!(open[k].label())
+        open[k].args += 1
+        open[k].text = ""
+      else if closes(top, c):
+        open.pop!()
+        return true if once and open.is_empty()
+        note(&open, "()")
+      else if c == 34:
+        note(&open, "\"")
+        open.push!(Open(mark: c, line: n, at: i))
+      else if c == 40 or c == 91 or c == 123 or c == 60 and i > 0 and reader.id_char(l[i - 1]):
+        open.push!(Open(mark: c, line: n, at: i))
+      else:
+        note(&open, l[i..i + 1])
+      i += 1
+  false
+fn note(open: inout [Open], t: Str):
+  if not open.is_empty():
+    open[open.len() - 1].text += t
+fn closes(top: U8, c: U8) -> Bool:
+  top == 40 and c == 41 or top == 91 and c == 93 or top == 123 and c == 125 or top == 60 and c == 62
+
+# The first and the last line of the declaration around a line, from 0. A result that begins a line belongs to the parameters above it, whose `)` is
+# not written yet.
+fn first_of(lines: [Str], line: Int) -> Int:
+  var n = look.first_line(lines, line + 1) - 1
+  while n > 0 and lines[n].starts_with("->"):
+    n = look.first_line(lines, n) - 1
+  n
+fn last_of(lines: [Str], first: Int) -> Int:
+  var n = look.last_line(lines, first + 1) - 1
+  while n + 1 < lines.len() and lines[n + 1].starts_with("->"):
+    n = look.last_line(lines, n + 2) - 1
+  n
+
+# What is open at a place. Lines count from 0, and `at` is a byte.
+fn open_at(lines: [Str], line: Int, at: Int) -> [Open]:
+  var open: [Open] = []
+  return open if line >= lines.len()
+  let _ = scan(lines, &open, first_of(lines, line), line, at, false)
+  open
+fn is_in_text(open: [Open]) -> Bool:
+  not open.is_empty() and open[open.len() - 1].mark == 34
+# The call around the place: its bracket. A list or type arguments in an argument belong to it, and a hole in a text does not.
+fn call_in(open: [Open], lines: [Str]) -> Open?:
+  var k = open.len() - 1
+  while k >= 0:
+    let o = open[k]
+    return if name_end(lines[o.line], o.at) > 0 and not is_head(lines[o.line], o.at) then o else None if o.mark == 40
+    return None if o.mark == 123
+    k -= 1
+  None
+# Where the name of what is called ends, or 0: before `!` and the arguments for its types
+fn name_end(l: Str, bracket: Int) -> Int:
+  var k = bracket
+  if k > 0 and l[k - 1] == 33:
+    k -= 1
+  if k > 0 and l[k - 1] == 62:
+    var depth = 0
+    while k > 0:
+      k -= 1
+      depth += Int(l[k] == 62) - Int(l[k] == 60)
+      break if depth == 0
+  if k > 0 and reader.id_char(l[k - 1]) then k else 0
+# The name with the dots in front of it that ends at `k`: `fs.limit`
+fn path_before(l: Str, k: Int) -> Str:
+  var a = k
+  while a > 0 and (reader.id_char(l[a - 1]) or l[a - 1] == 46):
+    a -= 1
+  l[a..k]
+# Whether the bracket has the parameters of a declaration
+fn is_head(l: Str, bracket: Int) -> Bool:
+  let k = name_end(l, bracket)
+  return l.starts_with("test ") if k == 0
+  let name = path_before(l, k)
+  let word = l[0..k - name.len()].trim()
+  name == "fn" or word == "fn" or word == "macro"
+
+# ---- what belongs at a place
+
+# A capability, a type, an attribute, or anything else
+const CAP = 0
+const TYPE = 1
+const ATTRIBUTE = 2
+const VALUE = 3
+# `at` is where the word at the cursor begins, perhaps with a module and a dot in front of it.
+fn wanted(lines: [Str], line: Int, at: Int, open: [Open]) -> Int:
+  let l = lines[line]
+  let from = at - path_before(l, at).len()
+  let before = l[0..from]
+  let t = before.trim()
+  return ATTRIBUTE if t == "@"
+  return CAP if ends_with_word(t, "cap") and before.ends_with(" ") and t != "cap"
+  # `cap Service = Clock + `
+  return CAP if t.starts_with("cap ") and open.is_empty() and (t.ends_with("=") or t.ends_with("+"))
+  return TYPE if t.ends_with("->") and not in_match(t)
+  # Inside `[ ]` and `< >` of a type is one, too.
+  var k = open.len() - 1
+  while k >= 0 and (open[k].mark == 91 or open[k].mark == 60):
+    k -= 1
+  if k >= 0:
+    let o = open[k]
+    return if o.mark == 40 and is_head(lines[o.line], o.at) and o.text.contains(":") and not o.text.contains("=") then TYPE else VALUE
+  let one = l.trim()
+  if one.starts_with("let ") or one.starts_with("var "):
+    return if t.contains(":") and not t.contains("=") and is_name(t[4..t.find(":") ?? 4].trim()) then TYPE else VALUE
+  let first = lines[first_of(lines, line)]
+  let field = if t.starts_with("private ") then t[8..] else t
+  if (first.starts_with("struct ") or first.starts_with("error ")) and field.contains(":") and not field.contains("=") and is_name(field[0..field.find(":") ?? 0].trim()):
+    return if not is_in_function(lines, line) then TYPE else VALUE
+  VALUE
+fn ends_with_word(t: Str, word: Str) -> Bool:
+  t.ends_with(word) and (t.len() == word.len() or not reader.id_char(t[t.len() - word.len() - 1]))
+# `->` of an arm, and not of a function
+fn in_match(t: Str) -> Bool:
+  not (t.starts_with("fn ") or t.starts_with(")") or t.starts_with("->") or t.contains("fn("))
+# A line of a struct can also be one of its functions.
+fn is_in_function(lines: [Str], line: Int) -> Bool:
+  var n = line
+  var own = look.indent(lines[line])
+  while n > 0 and own > 0:
+    n -= 1
+    let l = lines[n]
+    if l.trim() != "" and look.indent(l) < own:
+      own = look.indent(l)
+      return true if l.trim().starts_with("fn ")
+  false
+
+# ---- texts without an end
+
+# The same lines with a name after the label of an argument that has no value yet: `f(size: )`
+fn filled(lines: [Str], line: Int, at: Int) -> [Str]:
+  let call = call_in(open_at(lines, line, at), lines) else:
+    return lines
+  return lines if call.label() == "" or call.value() != "" or not call.text.trim().ends_with(":")
+  var out = lines
+  out[line] = lines[line][0..at] + " zz_" + lines[line][at..]
+  out
+
+# The same lines with the brackets closed that are open at the cursor and have no end. Otherwise nothing below could be read, and nobody would know
+# what is called. The cursor stays where it is.
+fn mended(lines: [Str], line: Int, at: Int) -> [Str]:
+  return lines if line >= lines.len()
+  let first = first_of(lines, line)
+  let last = max(last_of(lines, first), line)
+  var out = lines
+  # The parameters of a function come first, because its body can only be read with them.
+  let head = lines[first]
+  if head.starts_with("fn "):
+    var n = first
+    while n <= last:
+      let open = open_at(out, n, out[n].len())
+      break if open.is_empty() and not (n < last and out[n + 1].starts_with("->"))
+      let next = if n < last then out[n + 1].trim() else ""
+      let own = out[n].trim()
+      # The body begins here, or the result stands here, and the bracket is still open.
+      let result = out[n].find(" -> ")
+      if next.starts_with("->"):
+        out[n] += closers(open) + " " + next
+        out[n + 1] = ""
+        break
+      if result is Int and open.len() == 1 and (n != line or result >= at) and not own.contains("fn("):
+        out[n] = out[n][0..result] + ")" + out[n][result..]
+        break
+      if own.ends_with(":") and open.len() == 1 and next != "" and not (n == line and at == out[n].len()):
+        out[n] = out[n][0..out[n].len() - 1] + "):"
+        break
+      n += 1
+  var open: [Open] = []
+  let _ = scan(out, &open, first, line, at, false)
+  return out if open.is_empty()
+  # What follows says whether they have an end. Blanks stand for the part in front of the cursor, which counts already.
+  let l = out[line]
+  var from = at
+  var all = open
+  if all[all.len() - 1].mark == 34:
+    while from < l.len() and l[from] != 34:
+      from += 1
+    from = min(from + 1, l.len())
+    all.pop!()
+  return out if all.is_empty()
+  var rest = out
+  rest[line] = " ".repeat(from) + l[from..]
+  return out if scan(rest, &all, line, last, rest[last].len(), true)
+  out[line] = l[0..at] + closers(open) + (if l.trim().ends_with(":") and l.len() > at then ":" else "")
+  out
+fn closers(open: [Open]) -> Str:
+  var close = ""
+  var k = open.len() - 1
+  while k >= 0:
+    close += match Char(open[k].mark):
+      '(' -> ")"
+      '[' -> "]"
+      '{' -> "}}"
+      '<' -> ">"
+      _ -> "\""
+    k -= 1
+  close
+# ---- parameters
+
+struct Param:
+  text: Str  # as it is written: `max: Int = 10`
+  name: Str
+  of: Str = ""  # the type, or a value that can only be this one, as in `monotonic_only: true`
+  what: Str = ""
+  default: Bool = false
+fn param(text: Str, what: Str) -> Param:
+  let k = text.find(":") else:
+    return Param(text: text, name: text.trim(), what: what)
+  let after = text[k + 1..].trim()
+  let e = after.find(" = ")
+  Param(text: text, name: text[0..k].trim(), of: if e is Int then after[0..e].trim() else after, what: what, default: e is Int)
+
+# The parameters in the first brackets of a declaration
+fn params(how: Str) -> [Str]:
+  let start = how.find("(") else:
+    return []
+  var out = []
+  var from = start + 1
+  var depth = 0
+  for k in start + 1..how.len():
+    let c = how[k]
+    let end = c == 41 and depth == 0
+    if end or c == 44 and depth == 0:
+      let one = how[from..k].trim()
+      if one != "":
+        out.push!(one)
+      from = k + 1
+      break if end
+    else if c == 40 or c == 91 or c == 60 or c == 123:
+      depth += 1
+    else if c == 41 or c == 93 or c == 125 or c == 62 and how[k - 1] != 45:
+      depth -= 1
+  out
+# A declaration without its first parameter, which stands in front of the dot in a call
+fn called(how: Str) -> Str:
+  let ps = params(how)
+  let at = how.find("(") ?? 0
+  return how if ps.is_empty()
+  let after = how[at + 1..].trim()[ps[0].len()..]
+  how[0..at + 1] + (if after.starts_with(",") then after[1..].trim() else after)
