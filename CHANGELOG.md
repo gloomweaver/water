@@ -3,6 +3,17 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version only
 fixes things.
 
+## Unreleased
+
+* **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
+  holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
+* `reset(mail)` forgets the calls of a mock, so its lines count from 0 again. See [docs/tests.md](docs/tests.md#mocks).
+* `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.
+* A test that Z3 has proven leaves out each `invariant` that can take long, such as one with `all`.
+* A proof about a function in a struct, as `@proof(Range.size)`, is remembered as others are. Before, it ran again each time.
+* A proof took an `invariant` behind other lines of its loop as if it stood first. It is an error now.
+* A test that failed with random values could say "with values from the proof".
+
 ## 0.6.0
 
 Programs for 0.5.0 compile as before. `water migrate 0.5` lists the places to look at.
@@ -35,7 +46,7 @@ Programs for 0.5.0 compile as before. `water migrate 0.5` lists the places to lo
 ### Tests and proofs
 
 * `mock mail = Mail:` in a test makes a stand-in for any capability from lines such as `send("Ada", _) once -> true`. A call that is missing or that no line fits makes the test
-  fail. `calls(mail)` lists the calls, `next_call(mail)` waits for one, and `reset(mail)` starts to count again. See [docs/tests.md](docs/tests.md#mocks).
+  fail. `calls(mail)` lists the calls, and `next_call(mail)` waits for one. See [docs/tests.md](docs/tests.md#mocks).
 * `orders 100:` runs a block of a test in 100 orders of its tasks. A failure names the order and shows which task ran when, and a test whose tasks all wait for each other fails.
   See [docs/tests.md](docs/tests.md#tasks).
 * In tasks with a scheduler of their own, as in `orders`, `FakeClock.sleep` waits for the other tasks, so that tasks can sleep at the same time.
