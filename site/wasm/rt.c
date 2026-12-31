@@ -503,7 +503,7 @@ int64_t rt_atomic_cas(Chan **a, int64_t old, int64_t v) { return atomic_compare_
 enum { ID, NUM, STR, CHR, OP, HASHID, PARENS, BRACKETS, BRACES, ANGLES, BLOCK, GROUP, TOP, TEXT, HOLE = 100, SPLICE = 101 };
 // `from` says where the text of an atom stands: MADE by a macro, in the source AS_IS, or as a PIECE of a longer text, without quotes and escapes.
 enum { MADE, AS_IS, PIECE };
-typedef struct Ast { uint32_t kind, file, line, col, mark, from; int64_t n; char *text; struct Ast **kids; } Ast;
+typedef struct Ast { uint32_t kind, file, line, col, mark, from; int64_t n; char *text; struct Ast **kids, *type; } Ast;
 static uint32_t mark_, call_mark, call_file, call_line, call_col;
 
 static Ast *node(uint32_t kind, int64_t n) {
@@ -523,6 +523,11 @@ static Ast *decode(char **p) {
   else { a = node(k, k >= HOLE ? 0 : n); if (k >= HOLE) a->n = n; else for (uint32_t i = 0; i < n; i++) a->kids[i] = decode(p); }
   if (k == TEXT) for (uint32_t i = 0; i < n; i++) if (a->kids[i]->n == 1 && a->kids[i]->kind == GROUP && a->kids[i]->kids[0]->from) a->kids[i]->kids[0]->from = PIECE;
   a->file = f; a->line = l; a->col = c; a->mark = m; a->from = m ? MADE : AS_IS; return a;
+}
+// After the arguments: how many types there are, the types, and for each node of the last argument which one it has, or 0
+static void decode_types(char **p, Ast **types, Ast *a) {
+  uint32_t k = u32(p); if (k) a->type = types[k - 1];
+  if (a->kind >= PARENS) for (int64_t i = 0; i < a->n; i++) decode_types(p, types, a->kids[i]);
 }
 static void w32(uint32_t v) { put((char *)&v, 4); }
 static void encode(Ast *a) {
@@ -599,6 +604,11 @@ Ast *rt_ast_block(const char *pos, Ast *a) {
   if (a->kind == BLOCK) return a;
   if (a->kind == GROUP && a->n && a->kids[a->n - 1]->kind == BLOCK) return a->kids[a->n - 1];
   ast_fail(pos, "this line does not end in a block"); return 0;
+}
+// The type of a value in a `Typed` argument, or 0
+Ast *rt_ast_type(Ast *a) {
+  while (!a->type && a->kind == GROUP && a->n == 1) a = a->kids[0];
+  return a->type;
 }
 void rt_ast_kind(Str *o, Ast *a) {
   static char *const names[] = {"ident", "number", "string", "char", "operator", "directive", "parens", "brackets", "braces", "angles", "block", "group", "top", "text"};

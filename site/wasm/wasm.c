@@ -210,14 +210,29 @@ static int read_all(char *p, size_t n) {
   while (n) { Str s; ask_text(&s, STDIN, 0, n); if (!s.n) return 0; memcpy(p, s.p, s.n); p += s.n; n -= s.n; rt_str_drop(&s); }
   return 1;
 }
-// The compiler expands the tree and sends it back. If that fails, it stops this program.
+// Sends a tree to the compiler, which answers with another one. If it cannot, it stops this program.
+static char *ct_ask(uint32_t what, Ast *a) {
+  sn = 0; w32(what); encode(a); ct_send(); uint32_t len;
+  if (!read_all((char *)&len, 4)) exit(1);
+  char *b = malloc(len); if (!b) die_oom();
+  if (!read_all(b, len)) exit(1);
+  return b;
+}
+static void read_types(char **p, Ast *a) {
+  uint32_t n = u32(p); Ast **t = calloc(n + 1, sizeof *t); if (!t) die_oom();
+  for (uint32_t i = 0; i < n; i++) t[i] = decode(p);
+  decode_types(p, t, a); free(t);
+}
 Ast *rt_ast_expand(Ast *a) {
   if (!ct_fd) rt_fail("macro", "`Ast.expand` only works in a macro", 34);
-  sn = 0; w32(2); encode(a); ct_send(); uint32_t len;
-  if (!read_all((char *)&len, 4)) exit(1);
-  char *b = malloc(len), *p = b; if (!b) die_oom();
-  if (!read_all(b, len)) exit(1);
-  a = decode(&p); free(b); return a;
+  char *b = ct_ask(2, a), *p = b; a = decode(&p); free(b); return a;
+}
+// The item that a name stands for, with its types, or 0
+Ast *rt_ast_resolve(Ast *a) {
+  if (!ct_fd) rt_fail("macro", "`Ast.resolve` only works in a macro", 35);
+  char *b = ct_ask(3, a), *p = b; a = 0;
+  if (u32(&p)) { a = decode(&p); read_types(&p, a); }
+  free(b); return a;
 }
 void rt_start_in(Str *dir) { (void)dir; }
 int rt_macro_serve(void **fns) {
@@ -228,6 +243,7 @@ int rt_macro_serve(void **fns) {
     uint32_t k = u32(&p); mark_ = u32(&p); call_mark = u32(&p); call_file = u32(&p); call_line = u32(&p); call_col = u32(&p);
     uint32_t n = u32(&p); Ast *a[8] = {0};
     for (uint32_t i = 0; i < n; i++) a[i] = decode(&p);
+    if (p < b + len) read_types(&p, a[n - 1]);
     // Here a call has to have as many arguments as the function.
     void *f = fns[k]; Ast *r;
 #define A Ast *

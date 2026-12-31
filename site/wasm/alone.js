@@ -84,7 +84,7 @@
     }
     tell(id, bytes) {
       const p = this.all.get(id); if (!p) return -ERR.BAD_FILE;
-      // An answer that starts with 2 asks for something, and the message belongs to the same call. Any other was the end of one.
+      // An answer that starts with 2 or 3 asks for something, and the message belongs to the same call. Any other was the end of one.
       if (p.ran >= 0 && !p.asks) { p.told = []; p.out = new Uint8Array(0); p.at = 0; }
       p.told.push(bytes); p.ran = -1; return 0;
     }
@@ -92,7 +92,7 @@
       const p = this.all.get(id); if (!p) return -ERR.BAD_FILE;
       if (p.ran < 0) { p.out = this.run(p); p.ran = p.told.length; }
       const part = p.out.slice(p.at, p.at + max);
-      if (part.length >= 8 && p.told.length) p.asks = new DataView(part.buffer).getUint32(4, true) === 2;
+      if (part.length >= 8 && p.told.length) p.asks = new DataView(part.buffer).getUint32(4, true) >= 2;
       p.at += part.length; return part;
     }
     halt(id) { this.all.delete(id); return 0; }
