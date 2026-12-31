@@ -3950,6 +3950,29 @@ fn stops(why: Str, pos: Pos) -> [Stmt]:
   let e = ast.Call(of: [Expr(pos: pos, kind: Name(s: "panic", pos: pos))], args: [ast.Arg(value: Expr(pos: pos, kind: ast.Text(text: str([why])[1..why.len() + 3])))])
   [Stmt(pos: pos, kind: Expr(pos: pos, kind: e))]
 
+# The body for the function `op`, from `fn __rest(call): shown, heard(call), other`. It writes down the call, and gives it to the handler `other`.
+fn passed_on(g: Gen, t: Int, op: Op, f: ast.Fun) -> [Stmt]:
+  let pos = f.name.pos
+  let of = f.body.map(s => s.kind).filter(k => k is Expr).map(k => if k is Expr then k else NO_EXPR)
+  var text = text_of(pos, op.name + "(")
+  var args = []
+  for i in 0..op.params.len():
+    let x = op.params[i]
+    let name = Expr(pos: pos, kind: x.name)
+    if i > 0:
+      text = plus(text, text_of(pos, ", "))
+    # Some values have no text.
+    let opaque = g.ts.is_cap(x.t) or g.ts.kind(x.t) == FN
+    text = plus(text, if opaque then text_of(pos, "_") else Expr(pos: pos, kind: ast.Call(of: [of[0]], args: [ast.Arg(value: name)])))
+    args.push!(ast.Arg(value: if x.mode == ast.INOUT then Expr(pos: pos, kind: ast.Un(op: "&", of: [name])) else name))
+  let call = ast.Let(changes: false, name: f.params[0].name, ty: None, value: plus(text, text_of(pos, ")")))
+  # A mapped file would need an arena. Handlers give a copy.
+  let name = if op.name == "map" and g.is_id(t, "::Fs") then "read" else op.name
+  let next = ast.Call(of: [Expr(pos: pos, kind: ast.Member(of: [of[2]], name: name, at: pos))], args: args)
+  [Stmt(pos: pos, kind: call), Stmt(pos: pos, kind: of[1]), Stmt(pos: pos, kind: Expr(pos: pos, kind: next))]
+fn plus(a: Expr, b: Expr) -> Expr:
+  Expr(pos: a.pos, kind: ast.Bin(op: "+", sides: [a, b]))
+
 fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
   let c = p.caps[g.ts.all[t].decl]
   let env = Env(module: g.ts.all[t].module, names: c.generics, types: g.ts.all[t].parts)
@@ -3991,7 +4014,11 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
   if g.ts.kind(t) == CAPS:
     return fail("E105", pos, "`" + g.ts.show(t) + "` is a bundle; bind a handler for each of " + g.list_of(g.ts.all[t].parts))
   let ops = cap_ops(&g, p, t)?
-  for f in x.funs:
+  # `mock` of `std.test` says so what happens with the functions that it does not name.
+  let rest = x.funs.position(f => f.name.s == "__rest") ?? -1
+  for i in 0..x.funs.len():
+    continue if i == rest
+    let f = x.funs[i]
     var known = false
     for o in ops:
       known = known or o.name == f.name.s
@@ -4023,7 +4050,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     let want = fn_type(&g, op.params, op.ret)
     if not g.ts.same(have, want):
       return fail("E100", x.funs[at].name.pos, "`" + op.name + "` must have the type `" + g.ts.show(want) + "`")
-    let does = if absent then stops("this handler for `{g.ts.show(t)}` has no `fn {op.name}`", pos) else x.funs[at].body
+    let does = if absent and rest >= 0 then passed_on(g, t, op, x.funs[rest]) else if absent then stops("this handler for `{g.ts.show(t)}` has no `fn {op.name}`", pos) else x.funs[at].body
     let sym = "$handler" + str(g.id!())
     var fx = g.fx(ret, env, emit.BY_REF)
     # The handler's functions share one environment, so later ones reuse earlier captures.

@@ -11,6 +11,8 @@ fixes things.
 * **Fakes without a word:** A test whose code needs `Fs`, `Net`, `Clock`, `Rand`, `Env`, `Stdio` or `Log` gets one that only exists in memory, new for each test and each input. Calls name none,
   `test.fs` and `test.clock` look into them, and a test that fails says which functions got fakes and what they printed. The real ones still need a parameter and `--live`. Before, such a
   call was the error `E108`. See [docs/tests.md](docs/tests.md#without-the-system).
+* `_ -> other` as the last line of a `mock` gives all calls that no line fits to another stand-in: `_ -> test.fs`, or `_ -> mail` for the mock from before. See
+  [docs/tests.md](docs/tests.md#only-some-calls).
 * `FakeStdio.input(text)` and `FakeEnv.set_args(args)` change what the program reads next.
 * Editors know the types in tests of a file that uses generic code. Before, hover and completion found nothing there.
 * `with out = fs.limit(read: "data/**")` works without the type, as the documentation says. The same goes for the limits of all other capabilities. `with out: Fs = ...` still works.

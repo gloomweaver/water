@@ -684,6 +684,7 @@ fn same<T>(a: T, b: T) -> Bool:
 #
 # The first line that fits and is not used up answers. `once` and `3 times` are used up after that, and the test fails if they were not used that often.
 # A line without a number can be used any number of times, or not at all. A call that no line fits is a crash.
+# `_ -> other` as the last line gives all other calls to `other`, such as `test.fs`, or the mock with the same name from before.
 @fmt(align: "->")
 macro mock(head, body):
   if head.len() < 3 or not is_name(head.at(0)) or not says(head.at(1), "="):
@@ -697,7 +698,15 @@ macro mock(head, body):
     panic("`" + $title + "` did not expect " + call)
   var funs: [Fun] = []
   var expected: [Ast] = []
+  var other: Ast? = None
   for g in body.groups():
+    if other is Ast:
+      Ast.error(g, "`_ -> ...` is for all calls that no line fits, so it is the last line")
+    if says(g.at(0), "_"):
+      if g.len() < 3 or not says(g.at(1), "->"):
+        Ast.error(g, "write `_ -> other`, with the capability that all other calls go to")
+      other = Ast.group(nodes(g, 2, g.len()))
+      continue
     let l = line(g)
     let at = funs.position(f => f.name.text() == l.name.text()) ?? funs.len()
     if at == funs.len():
@@ -731,7 +740,27 @@ macro mock(head, body):
     expected.push!(quote:
       Expected(text: $text, least: $least, most: $most)
     )
-  let handlers = funs.map(f => handler(f, state, refuse))
+  # A fake is for all other calls, also for the functions that no line names.
+  let rest = Ast.ident("rest")
+  var handlers = funs.map(fn(f: Fun) -> Ast:
+    let fun = f.name
+    let params = f.params
+    let end = if other is None then refuse else quote:
+      $state.hear(call)
+      $rest.$fun($..params)
+    handler(f, state, end)
+  )
+  var before: [Ast] = []
+  if other is Ast:
+    before.push!(quote:
+      with $rest: $..kind = $other
+    )
+    handlers.push!(quote:
+      fn __rest(call):
+        shown
+        $state.hear(call)
+        $rest
+    )
   let stop = Ast.ident("panic", ctx: call_site)
   quote:
     let $state = Mock.new([$..expected])
@@ -741,6 +770,7 @@ macro mock(head, body):
       if missed is Str:
         $stop($title + ": " + missed)
     )
+    $..before
     with $name = $..kind:
       $..handlers
 

@@ -294,11 +294,69 @@ Each line is a call, how often it comes, and after `->` what it gives. Without `
 * **`never`:** such a call makes the test fail at once, also if a line below would fit.
 * **Without a number**, a line answers any number of calls, also none.
 * **A call that no line fits** makes the test fail, and so does a function that no line names.
+* **`_ -> other`** as the last line gives all other calls to `other`, also those of functions that no line names. See [below](#only-some-calls).
 * **`calls(mail)`** gives all calls so far as text, such as `["send(\"Ada\", \"Hello\")"]`. **`next_call(mail)`** gives the next one, and waits for it if a [task](#tasks) still has to make it.
 * **`reset(mail)`** forgets all calls, for a test with several parts: `calls(mail)` is empty, and each line counts from 0 again. If a line was not used often enough until then, the
   test fails there.
-* What a mock is for can also be a capability of the system, of a library or a generic one: `mock store = Store<Int>:`. A function with an `inout` parameter needs a stand-in [of your own](#your-own).
+* What a mock is for can also be a capability of the system, of a library or a generic one: `mock store = Store<Int>:`. A line for a function with an `inout` parameter is not possible, only a stand-in [of your own](#your-own).
 * Like everything that `with` binds, a mock is passed on by itself, and lasts until the end of the block.
+
+#### Only some calls
+
+Often only one call has to go wrong, and the rest should work. `_ ->` names the stand-in for the rest, such as the fake of the test:
+
+```water
+import std.test
+
+fn save(name: Str, text: Str, fs: cap Fs) -> () | FsError:
+  fs.write(name + ".new", text)?
+  fs.rename(name + ".new", name)
+
+test "keeps the old file when the disk is full":
+  test.fs.put("notes.txt", "old")
+  mock fs = Fs:
+    write(_, _) once -> FsError.Other(msg: "no space left", path: "notes.txt.new")
+    _                -> test.fs
+  assert save("notes.txt", "new") is FsError
+  assert test.fs.text("notes.txt") == "old"
+  save("notes.txt", "new")?
+  assert test.fs.text("notes.txt") == "new"
+  assert calls(fs).len() == 3
+```
+
+```
+ok    keeps the old file when the disk is full
+1 passed, 0 failed
+```
+
+It can also be the mock from before. So a mock changes in the middle of a test:
+
+```water
+import std.test
+
+cap Mail:
+  fn send(to: Str) -> Bool
+
+fn tell(name: Str, mail: cap Mail) -> Bool:
+  mail.send(name)
+
+test "the mail stops working for Bo":
+  mock mail = Mail:
+    send(_) -> true
+  assert tell("Bo")
+  mock mail = Mail:
+    send("Bo") -> false
+    _          -> mail
+  assert not tell("Bo")
+  assert tell("Ada")
+```
+
+```
+ok    the mail stops working for Bo
+1 passed, 0 failed
+```
+
+`calls(mail)` has all calls of the new mock, with those that it gave on. A real capability is possible, too, if the test takes it as a parameter.
 
 ### Your own
 

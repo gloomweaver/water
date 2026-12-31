@@ -1,0 +1,118 @@
+import std.log
+import std.test
+cap Store<T>:
+  fn get(k: Str) -> T?
+  fn put(k: Str, x: T)
+  fn each(f: fn(T) -> Bool)
+  fn say(to: Str, io: cap Stdio)
+fn use(s: cap Store<Int>, io: cap Stdio) -> Int:
+  s.put("a", 1)
+  s.each(x => true)
+  s.say("me", io)
+  s.get("a") ?? 0
+fn all(net: cap Net, clock: cap Clock, rand: cap Rand, env: cap Env, io: cap Stdio, log: cap log.Log) -> Int:
+  clock.sleep(3)
+  let _ = net.connect("a", 1, 1.s)
+  let _ = rand.bits()
+  io.print("hi {env.args()}")
+  info(log, "x")
+  clock.now()
+test "generic":
+  with s = Store<Int>:
+    fn get(k):
+      4
+    fn put(k, x):
+      ()
+    fn each(f):
+      assert f(1)
+    fn say(to: Str, io: cap Stdio):
+      io.print(to)
+  mock s = Store<Int>:
+    get("a") -> 9
+    put(_, _) never
+    _ -> s
+  assert catch use() is Crash
+  assert calls(s) == ["put(\"a\", 1)"]
+test "generic, without never":
+  with s = Store<Int>:
+    fn get(k):
+      4
+    fn put(k, x):
+      ()
+    fn each(f):
+      assert f(1)
+    fn say(to: Str, io: cap Stdio):
+      io.print(to)
+  mock s = Store<Int>:
+    get("a") once -> 9
+    _             -> s
+  assert use() == 9
+  reset(s)
+  assert calls(s) == []
+  assert use() == 9
+  assert use() == 4
+  assert calls(s)[0..4] == ["put(\"a\", 1)", "each(_)", "say(\"me\", _)", "get(\"a\")"]
+test "all fakes":
+  mock net = Net:
+    _ -> test.net
+  mock clock = Clock:
+    now() once -> 77
+    _          -> test.clock
+  mock rand = Rand:
+    _ -> test.rand
+  mock env = Env:
+    args() -> ["z"]
+    _      -> test.env
+  mock io = Stdio:
+    _ -> test.io
+  mock log = log.Log:
+    _ -> test.log
+  assert all() == 77
+  assert test.clock.now() == 3
+  assert test.io.out() == "hi [\"z\"]\n"
+  assert test.log.lines() == ["INFO x"]
+  assert calls(io) == ["print(\"hi [\\\"z\\\"]\")"]
+cap Mail:
+  fn send(to: Str) -> Bool
+  fn count() -> Int
+  fn fill(to: inout Str, n: Int)
+fn go(mail: cap Mail) -> Bool:
+  mail.send("Ada")
+fn keep(fs: cap Fs) -> Str | FsError:
+  match fs.write("a", "1"):
+    () -> ()
+    FsError -> fs.write("a", "2")?
+  let f = fs.open("a")?
+  var t = ""
+  let _ = fs.read_next(f, &t, 0, 10)?
+  t
+test "all others go to the disk":
+  mock fs = Fs:
+    write(_, _) once -> FsError.Other(msg: "full", path: "a")
+    _                -> test.fs
+  assert keep()? == "2"
+  assert test.fs.text("a") == "2"
+  assert calls(fs)[0..3] == ["write(\"a\", \"1\")", "write(\"a\", \"2\")", "open(\"a\")"]
+  assert calls(fs).len() == 4
+test "changes in the middle":
+  with mail = Mail:
+    fn send(to):
+      true
+    fn count():
+      7
+    fn fill(to: inout Str, n: Int):
+      to += str(n)
+  mock mail = Mail:
+    send(_) -> true
+    _       -> mail
+  assert go()
+  mock mail = Mail:
+    send("Ada") once -> false
+    _                -> mail
+  assert not go()
+  assert go()
+  assert mail.count() == 7
+  var s = "a"
+  mail.fill(&s, 3)
+  assert s == "a3"
+  assert calls(mail) == ["send(\"Ada\")", "send(\"Ada\")", "count()", "fill(\"a\", 3)"]
