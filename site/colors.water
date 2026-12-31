@@ -1,0 +1,64 @@
+# Checks the colors of code: water run site/colors.water
+#
+# `code.water` colors the docs, `editor/colors.js` the editor, and with `page/code.js` the page. They have to give the same for the lines
+# below, and for every program of the site and the examples.
+import code
+import common
+import std.json
+import std.path
+import std.regex
+
+struct Case:
+  code: Str
+  # Each piece with a color in brackets, behind its kind
+  want: Str
+
+fn cases() -> [Case]:
+  [
+    Case(code: "io.print(\"{{ffi.run(\"42 apples\", number)}}\")", want: "io.[f print]([s \"]{{ffi.[f run]([s \"42 apples\"], number)}}[s \"])"),
+    Case(code: "f(\"a {{g(\"b {{h(\"c\")}} d\")}} e\", x)", want: "[f f]([s \"a ]{{[f g]([s \"b ]{{[f h]([s \"c\"])}}[s  d\"])}}[s  e\"], x)"),
+    Case(code: "\"{{if ok then \"yes\" else \"no\"}}\" + x", want: "[s \"]{{[k if] ok [k then] [s \"yes\"] [k else] [s \"no\"]}}[s \"] + x"),
+    Case(code: "\"\\\" {{b}}\" # {{c}}", want: "[s \"\\\" ]{{b}}[s \"] [c # {{c}}]"),
+    Case(code: "  text!:\n    it's \"raw\" {{f(\"x\")}}\n  let y = 1", want: "  [f text!]:\n    it's \"raw\" {{[f f]([s \"x\"])}}\n  [k let] y = [s 1]"),
+    Case(code: "let ml = catch pour(1) else(crash):", want: "[k let] ml = [k catch] [f pour]([s 1]) [k else](crash):"),
+    Case(code: "routes app(req: http.Request) -> Answer:", want: "[k routes] [f app](req: http.Request) -> Answer:")
+  ]
+
+# The tags as brackets. The JavaScript tells numbers and punctuation apart, too.
+fn short(html: Str) -> Str:
+  let same = re"(?s)<i class=\x22p\x22>(.*?)</i>".replace_with(html, m => common.group(m, 1)).replace("class=\"n\"", "class=\"s\"")
+  code.plain(re"(?s)<(?:span|i) class=\x22(\w)\x22>(.*?)</(?:span|i)>".replace_with(same, m => "[{common.group(m, 1)} {common.group(m, 2)}]"))
+
+fn main(io: cap Stdio, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+  let hard = cases()
+  var texts = hard.map(c => c.code)
+  var names = hard.map(c => c.code)
+  for dir in ["site/programs", "examples"]:
+    for f in path.walk(dir)?.filter(f => f.ends_with(".water")):
+      texts.push!(fs.read(f)?)
+      names.push!(f)
+  let script = text!:
+    const fs = require("fs"); const read = (at) => fs.readFileSync(process.argv[at], "utf8");
+    const [water, colored] = new Function(read(1) + read(2) + "return [water, colored]")();
+    const lines = (html) => html.replace(/<i class="px[^>]*>([^<]*)<\/i>/g, "$1").replace(/<span(?: class="art")?>|<\/span>/g, "");
+    console.log(JSON.stringify(JSON.parse(fs.readFileSync(0, "utf8")).map((t) => [water(t)[0], lines(colored(t))])));
+  let command = Command(words: ["node", "-e", script, "site/editor/colors.js", "site/page/code.js"], input: common.list(texts).write())
+  let out = json.parse(proc.output(command)?)?.items()
+  var bad = 0
+  for i in 0..texts.len():
+    let docs = short(code.water(texts[i]))
+    let want = if i < hard.len() then hard[i].want else docs
+    for got in [docs, short(out[i].items()[0].text() ?? ""), short(out[i].items()[1].text() ?? "")]:
+      if got != want:
+        bad += 1
+        io.print("{names[i]}\n  {difference(want, got)}")
+  io.print("colors: {texts.len()} pieces of code, {bad} wrong")
+  assert bad == 0
+
+fn difference(want: Str, got: Str) -> Str:
+  let a = want.lines()
+  let b = got.lines()
+  for i in 0..min(a.len(), b.len()):
+    if a[i] != b[i]:
+      return "should be {a[i]}\n  but is    {b[i]}"
+  "has {b.len()} lines in place of {a.len()}"

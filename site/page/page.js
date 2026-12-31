@@ -12,46 +12,7 @@ const live = async (name, args, files) => {
 };
 
 // Code
-const KEY =
-  /^(fn|let|var|if|else|then|for|in|while|return|match|with|test|cap|struct|error|enum|const|type|macro|import|routes|catch|inout|quote|is|or|and|not|true|false|break|continue)$/;
-const picture = (s) => /^\s*[.#o]{9,}$/.test(s);
-const paint = (s) =>
-  picture(s)
-    ? s.replace(/#+|o+/g, (m) => `<i class="${m[0] == "o" ? "px bone" : "px"}">${m}</i>`)
-    : /^\s*<h\d>/.test(s)
-    ? esc(s)
-    : s.replace(/(#[^\w].*)|("(?:[^"\\]|\\.)*")|(\d[\d_]*)|([A-Za-z_]\w*)(?=(!?\()?)|([^\sA-Za-z_0-9"]+)/g, (m, c, q, n, w, call, p) =>
-        c
-          ? `<i class="c">${esc(m)}</i>`
-          : q
-            ? `<i class="s" style="font-style:normal">${esc(m)}</i>`
-            : n
-              ? `<i class="n" style="font-style:normal">${m}</i>`
-              : w
-                ? KEY.test(w)
-                  ? `<i class="k" style="font-style:normal">${w}</i>`
-                  : call
-                    ? `<i class="f" style="font-style:normal">${w}</i>`
-                    : w
-                : `<i class="p" style="font-style:normal">${esc(p)}</i>`,
-      );
-for (const e of $$(".src[data-code]")) {
-  const mk = e.dataset.mark,
-    note = e.dataset.note;
-  const rows = e.textContent.split("\n"),
-    at = e.dataset.last ? rows.findLastIndex((l) => l.includes(mk)) : -1;
-  let done = false;
-  e.innerHTML = rows
-    .map((l, r) => {
-      const i = mk && !done && (at < 0 || at == r) ? l.lastIndexOf(mk) : -1;
-      if (i < 0) return `<span>${paint(l)}</span>`;
-      done = true;
-      return `<span>${paint(l.slice(0, i))}<mark>${paint(mk)}</mark>${paint(l.slice(i + mk.length))}${note ? `<i class="note">${note}</i>` : ""}</span>`;
-    })
-    // The rows of a picture get cells as wide as they are high
-    .map((s, r) => (picture(rows[r]) && !picture(rows[r - 1] ?? "") ? '<span class="art">' : "") + s + (picture(rows[r]) && !picture(rows[r + 1] ?? "") ? "</span>" : ""))
-    .join("\n");
-}
+for (const e of $$(".src[data-code]")) e.innerHTML = colored(e.textContent, e.dataset);
 
 // Tabs
 const on = {},

@@ -16,6 +16,8 @@ const lines = [
   ['  xs.push!(3)', { push: 'entity.name.function.call', '!': 'keyword.operator.mutate', 3: 'constant.numeric' }],
   ['  "a {b.c + 1} {{d}} \\n"', { 'a ': 'string', '+': 'keyword.operator', c: 'variable.other.property', '{{': 'constant.character.escape', '\\n': 'constant.character.escape' }],
   ['  f("{g("x")}", y)', { x: 'string', y: 'variable.other.water' }],
+  ['  io.print("{ffi.run("42 apples", number)}")', { ffi: 'source.water', run: 'entity.name.function.call', '42': 'string', apples: 'string', number: 'variable.other.water' }],
+  ['  f("a {g("b {h("c")} d")} e", x)', { a: 'string', g: 'entity.name.function.call', b: 'string', h: 'entity.name.function.call', c: 'string', d: 'string', e: 'string', x: 'variable.other.water' }],
   ["  c == '\"' or c == '{'", { or: 'keyword.operator.word' }],
   ['  fs.read(p, in: scratch)', { in: 'variable.parameter' }],
   ['#import "sqlite3.h"', { '#import': 'keyword.control.directive', sqlite3: 'string' }],

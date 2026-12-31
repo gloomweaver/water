@@ -1,8 +1,8 @@
 // Colors for Water code, as `water` in ../code.water gives them: k keywords, s strings, n numbers, c comments, f names of functions and
 // macros. Punctuation is p.
-const ANYWHERE = new Set("fn let var if else then for in while return match with cap inout sink quote is or and not true false break continue comptime as impl private".split(" "));
-const AT_THE_START = new Set("struct error enum type const macro import test".split(" ")); // of a line, elsewhere they are names
-const RAW = /\b(?:html|svg|xml|sql|pixels)!:[ ]*$/; // the block under it is text with holes
+const ANYWHERE = new Set("fn let var if else then for in while return match with cap catch inout sink quote is or and not true false break continue comptime as impl private".split(" "));
+const AT_THE_START = new Set("struct error enum type const macro import routes test".split(" ")); // of a line, elsewhere they are names
+const RAW = /\b[A-Za-z_]\w*!:[ ]*$/; // the block under it is text with holes
 const WORDS = /(?<c>#(?![A-Za-z_]).*)|(?<k>#[A-Za-z]\w*)|(?<open>")|(?<s>'(?:\\.[^'\n]*|[^'\\\n])')|(?<n>\b\d\w*(?:\.\d\w*)?)|(?<f>@\w+|\b[A-Za-z_]\w*!(?=[(:]))|(?<word>[A-Za-z_]\w*)|(?<brace>[{}])/g;
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
 const span = (kind, s) => (s ? `<i class="${kind}">${esc(s)}</i>` : "");
