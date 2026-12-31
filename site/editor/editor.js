@@ -6,6 +6,8 @@ let at = 0, mine = EXAMPLES.map((e) => e.code); // what stands in each tab
 // ---- the text
 
 let problems = [];
+let typing = false, pause; // new messages wait next to the code until the keys rest
+let known_notes = new Set(); // those that stand there
 function draw() {
   $("#text").innerHTML = water(input.value)[0] + "\n";
   marks();
@@ -16,16 +18,41 @@ function length(line, from) {
   const end = line.indexOf('"', from + 1);
   return (end < 0 ? line.length : end + 1) - from;
 }
+// The error or warning that a line shows, and the characters it is about
+function wrong(lines) {
+  const bad = new Map();
+  for (const p of problems) if (!bad.has(p.line) || (bad.get(p.line).warning && !p.warning)) bad.set(p.line, p);
+  for (const [n, p] of bad) {
+    const line = [...(lines[n - 1] ?? "")], from = Math.min(p.col - 1, line.length); // columns count characters
+    bad.set(n, { ...p, from, to: from + length(line, from) });
+  }
+  return bad;
+}
 function marks() {
-  const lines = input.value.split("\n"), bad = new Map();
-  for (const p of problems) if (!bad.has(p.line) || !p.warning) bad.set(p.line, p);
+  const lines = input.value.split("\n"), bad = wrong(lines), notes = new Set();
   $("#marks").innerHTML = lines.map((text, i) => {
-    const p = bad.get(i + 1);
+    const p = bad.get(i + 1), kind = p?.warning ? ' class="w"' : "", said = p && (p.note ?? p.text);
     if (!p) return esc(text);
-    const line = [...text], from = Math.min(p.col - 1, line.length), n = length(line, from); // columns count characters
-    return esc(line.slice(0, from).join("")) + `<u${p.warning ? ' class="w"' : ""}>${esc(line.slice(from, from + n).join("")) || " "}</u>` + esc(line.slice(from + n).join(""));
+    const line = [...text], part = (a, b) => esc(line.slice(a, b).join("")), shown = !typing || known_notes.has(said);
+    if (shown) notes.add(said);
+    return `${part(0, p.from)}<u${kind}>${part(p.from, p.to) || " "}</u>${part(p.to)}` + (shown ? `<i${kind}>${esc(said)}</i>` : "");
   }).join("\n") + "\n";
+  known_notes = notes;
   $("#rows").innerHTML = lines.map((_, i) => (bad.has(i + 1) && !bad.get(i + 1).warning ? `<b>${i + 1}</b>` : i + 1)).join("\n") + "\n";
+  remind(bad);
+}
+// Behind a long line the message cannot be seen. Then the first such error has it below the place, if nothing else is there.
+function remind(bad = wrong(input.value.split("\n"))) {
+  const note = $("#note"), lines = input.value.split("\n"), room = (scroll.clientWidth - $("#rows").offsetWidth) / measure();
+  const p = [...bad.values()].find((p) => !p.warning && [...lines[p.line - 1] ?? ""].length + 12 > room), said = p && (p.note ?? p.text);
+  const row = input.value.slice(0, input.selectionStart).split("\n").length;
+  note.hidden = !p || typing || !$("#popup").hidden || !$("#call").hidden || (row === p.line + 1 && document.activeElement === input);
+  if (note.hidden) return;
+  const high = parseFloat(getComputedStyle(input).lineHeight), pad = parseFloat(getComputedStyle(input).paddingTop);
+  note.replaceChildren(...error(p));
+  note.style.top = `${pad + p.line * high + 4}px`;
+  note.style.maxWidth = `${(room - 1) * measure()}px`;
+  note.style.left = `${Math.max(0, Math.min(p.from * measure(), scroll.scrollLeft + (room - 1) * measure() - note.offsetWidth))}px`;
 }
 
 // ---- what the compiler says
@@ -203,6 +230,7 @@ function open(i) {
   input.setSelectionRange(0, 0);
   scroll.scrollTo(0, 0);
   shut();
+  typing = false;
   halt(true);
   draw();
   // Until the compiler is there: what it said about this text when the page was made
@@ -230,6 +258,12 @@ $("#again").addEventListener("click", () => {
 const changed = () => {
   halt();
   mine[at] = input.value;
+  typing = true;
+  clearTimeout(pause);
+  pause = setTimeout(() => {
+    typing = false;
+    marks();
+  }, 900);
   // The old marks would stand at wrong places in lines that moved
   problems = problems.filter((p) => input.value.split("\n")[p.line - 1] !== undefined);
   draw();
@@ -270,7 +304,11 @@ function type(s) {
   input.setRangeText(s, input.selectionStart, input.selectionEnd, "end");
   changed();
 }
-document.addEventListener("selectionchange", () => document.activeElement === input && see());
+document.addEventListener("selectionchange", () => {
+  if (document.activeElement !== input) return;
+  see();
+  went();
+});
 input.addEventListener("blur", () => (leave = false));
 // Whoever reaches for the code gets the compiler
 for (const what of ["pointerenter", "touchstart", "focusin"]) $("#editor").addEventListener(what, start, { once: true, passive: true });
