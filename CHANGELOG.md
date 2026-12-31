@@ -110,6 +110,7 @@ fixes things.
   and the error `R017` says so. [docs/syntax.md](docs/syntax.md) has what counts.
 * A missing C library or function was called a bug in the Water compiler. Now the error names it, and says that `-l` or `c_libs:` is missing.
 * `water fmt` wrote `x is[A]` for `x is [A]`.
+* A program in a folder below that of another program of `bins:` could not import the files beside it, unless it came first in the list.
 * A C header next to the Water file, with the same name as a library's, included itself with `#include <name.h>`. Now `<` and `>` look in the libraries first.
 * `std.json` read a number that no `F64` can hold, such as `1e999`, as infinity, and wrote that as `null`. Now it is a `JsonErr`.
 * On Linux before 6.2, C code and started programs could empty files that the capabilities of `main` only let them read, or not even that. The lockdown now stops

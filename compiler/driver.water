@@ -99,7 +99,8 @@ struct Host:
 struct Loader:
   flags: [Str]
   limit: Int  # nanoseconds for one macro call or one `comptime` value
-  root: Str = ""
+  root: Str = ""  # the folder where imports start
+  own: Str = ""  # the folder of the main file
   p: Prog = Prog()
   sources: [Source] = []
   macros: [Macros] = []  # those that each module defines
@@ -154,10 +155,10 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
     return fail("E000", Pos(file: 1, line: 1, col: 1), e.msg)
   let file = add_source(&l, main, s)
   load_project(&l, folder(main), main)?
+  l.own = folder(main)
   if l.root == "":
     # Any file of a project can be the one to compile, and imports stay the same.
-    let own = folder(main)
-    l.root = l.project.home(own) ?? own
+    l.root = l.project.home(l.own) ?? l.own
   module(&l, "main", "", file, main, s)?
   ()
 
@@ -472,11 +473,16 @@ fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap Syst
   if head != "std":
     let its = if from == "" then l.project else l.parts[from]
     var beside = Place(name: given, file: path.join(l.root, at.file), lib: "")
-    # Tests can stand in a folder of their own.
-    if from == "" and its.main != "" and not its.lib(head).has_value() and not exists(beside.file, sys.fs):
-      let there = path.join(folder(path.join(its.dir, its.main)), at.file)
-      if exists(there, sys.fs):
-        beside.file = there
+    # A program can stand in a folder below another one, and tests in a folder of their own.
+    if from == "" and not its.lib(head).has_value() and not exists(beside.file, sys.fs):
+      var dirs = [l.own]
+      if its.main != "":
+        dirs.push!(folder(path.join(its.dir, its.main)))
+      for dir in dirs:
+        let there = path.join(dir, at.file)
+        if exists(there, sys.fs):
+          beside.file = there
+          break
     at = if its.lib(head).has_value() then in_library(&l, head, rest, pos)? else if from != "" then in_library(&l, from, given, pos)? else beside
   let name = at.name
   return l.done[name] if l.done.has(name)
