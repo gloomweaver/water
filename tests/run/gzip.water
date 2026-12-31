@@ -116,6 +116,18 @@ fn lines(packed: Str, io: cap Stdio) -> () | IoError:
         return
   io.print("{n} bytes in lines")
 
+# All of it in a task whose stack is nearly full: the tables have no room there.
+fn deep(levels: Int, s: Str, r: inout random.Rng) -> Bool | IoError | gzip.GzipError:
+  if levels == 0:
+    let small = gzip.pack(s)
+    let parts = in_parts(s, gzip.SMALL, gzip.ZLIB, &r)?
+    return gzip.unpack(small)? == s and from_parts(parts, gzip.ZLIB, 1000, 5000) == s
+  # Used after the call too, so that it stays on the stack
+  var room = Array<U8, 8192>.new(U8(levels))
+  let good = deep(levels - 1, s, &r)?
+  room[s.len() & 8191] += 1
+  good and Int(room[levels]) <= levels + 1
+
 fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   # From others
   io.print(str(gzip.unpack(bytes(FULL)) == lake(), from_parts(bytes(FULL), gzip.GZIP, 1, 7) == lake()))
@@ -184,3 +196,11 @@ fn main(io: cap Stdio) -> () | IoError | gzip.GzipError:
   for _ in 0..100000:
     noise.push!(U8(r.below!(256)))
   io.print(str(gzip.pack(noise.text()).len() < 100100))
+
+  let done = Chan.new<Bool>(1)
+  with scope: Scope = Scope.default()
+  scope.spawn(fn():
+    var own = random.Rng(state: 3)
+    done.send(deep(52, lake(), &own) == true)
+  )
+  io.print(str(done.recv()))

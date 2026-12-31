@@ -167,7 +167,7 @@ impl io.Source for Source:
 
 # How far back a repetition can be
 const WINDOW = 32768
-# The largest list that an array can become
+# How much room there is for the bytes that were unpacked or packed last
 const ROOM = 65536
 # How much `Writer` packs at once
 const CHUNK = 131072
@@ -194,75 +194,21 @@ struct Check:
   format: Int
   sum: U32
   # What a byte does to the CRC when 0 to 7 bytes follow it, and then when 24 to 31 follow it
-  table: Array<U32, 4096>
+  table: [Array<U32, 4096>] = []
 
   fn new(format: Int) -> Check:
-    var table = Array<U32, 4096>.new(0)
+    var check = Check(format: format, sum: start(format))
     if format == GZIP:
-      # The entry of a power of two, and then all sums of them
-      var c: U32 = 1
-      var bit = 128
-      while bit > 0:
-        c = c >> 1 ^ (if c & 1 == 1 then 0xedb88320 else 0)
-        sums(&table, 0, bit, c)
-        bit = bit >> 1
-      for i in 256..2048:
-        let before = table[i - 256]
-        table[i] = before >> 8 ^ table[Int(before & 255)]
-      for k in 0..8:
-        bit = 128
-        while bit > 0:
-          c = table[256 * k + bit]
-          # Eight more bytes, three times
-          for _ in 0..3:
-            c = table[1792 + Int(c & 255)] ^ table[1536 + Int(c >> 8 & 255)] ^ table[1280 + Int(c >> 16 & 255)] ^ table[1024 + Int(c >> 24)]
-          sums(&table, 2048 + 256 * k, bit, c)
-          bit = bit >> 1
-    Check(format: format, sum: start(format), table: table)
+      check.table = zeros_4096()
+      fill(&check.table[0])
+    check
   fn reset(self: inout Self):
     self.sum = start(self.format)
   # The sum after `s`
   fn after<T>(self, s: T) -> U32:
     if self.format == GZIP then self.crc(s) else if self.format == ZLIB then self.adler(s) else 0
   fn crc<T>(self, s: T) -> U32:
-    var c = self.sum ^ 0xffffffff
-    var i = 0
-    if s.len() >= 128:
-      # Four sums side by side, each of which leaps over the 24 bytes of the others. The processor works on all of them at once.
-      var c1: U32 = 0
-      var c2: U32 = 0
-      var c3: U32 = 0
-      while i + 64 <= s.len():
-        let p = s[i..i + 32]
-        c = self.leap(number(p, 0) ^ U64(c))
-        c1 = self.leap(number(p, 8) ^ U64(c1))
-        c2 = self.leap(number(p, 16) ^ U64(c2))
-        c3 = self.leap(number(p, 24) ^ U64(c3))
-        i += 32
-      let p = s[i..i + 32]
-      c = self.step(number(p, 0) ^ U64(c))
-      c = self.step(number(p, 8) ^ U64(c ^ c1))
-      c = self.step(number(p, 16) ^ U64(c ^ c2))
-      c = self.step(number(p, 24) ^ U64(c ^ c3))
-      i += 32
-    while i + 8 <= s.len():
-      c = self.step(number(s, i) ^ U64(c))
-      i += 8
-    while i < s.len():
-      c = c >> 8 ^ self.table[Int(c & 255 ^ U32(s[i]))]
-      i += 1
-    c ^ 0xffffffff
-  # Eight bytes, and eight bytes with 24 more behind them
-  fn step(self, x: U64) -> U32:
-    let a = self.table[1792 + Int(x & 255)] ^ self.table[1536 + Int(x >> 8 & 255)]
-    let b = self.table[1280 + Int(x >> 16 & 255)] ^ self.table[1024 + Int(x >> 24 & 255)]
-    let c = self.table[768 + Int(x >> 32 & 255)] ^ self.table[512 + Int(x >> 40 & 255)]
-    a ^ b ^ c ^ self.table[256 + Int(x >> 48 & 255)] ^ self.table[Int(x >> 56)]
-  fn leap(self, x: U64) -> U32:
-    let a = self.table[3840 + Int(x & 255)] ^ self.table[3584 + Int(x >> 8 & 255)]
-    let b = self.table[3328 + Int(x >> 16 & 255)] ^ self.table[3072 + Int(x >> 24 & 255)]
-    let c = self.table[2816 + Int(x >> 32 & 255)] ^ self.table[2560 + Int(x >> 40 & 255)]
-    a ^ b ^ c ^ self.table[2304 + Int(x >> 48 & 255)] ^ self.table[2048 + Int(x >> 56)]
+    crc_after(self.table[0], self.sum, s)
   fn adler<T>(self, s: T) -> U32:
     var a = Int(self.sum & 65535)
     var b = Int(self.sum >> 16)
@@ -277,12 +223,72 @@ struct Check:
       b = b % 65521
     U32(b << 16 | a)
 
+fn fill(table: inout Array<U32, 4096>):
+  # The entry of a power of two, and then all sums of them
+  var c: U32 = 1
+  var bit = 128
+  while bit > 0:
+    c = c >> 1 ^ (if c & 1 == 1 then 0xedb88320 else 0)
+    sums(&table, 0, bit, c)
+    bit = bit >> 1
+  for i in 256..2048:
+    let before = table[i - 256]
+    table[i] = before >> 8 ^ table[Int(before & 255)]
+  for k in 0..8:
+    bit = 128
+    while bit > 0:
+      c = table[256 * k + bit]
+      # Eight more bytes, three times
+      for _ in 0..3:
+        c = table[1792 + Int(c & 255)] ^ table[1536 + Int(c >> 8 & 255)] ^ table[1280 + Int(c >> 16 & 255)] ^ table[1024 + Int(c >> 24)]
+      sums(&table, 2048 + 256 * k, bit, c)
+      bit = bit >> 1
 # The entries for all numbers whose lowest bit is `bit`, once those for higher bits are there
 fn sums(table: inout Array<U32, 4096>, from: Int, bit: Int, x: U32):
   var k = 0
   while k < 256:
     table[from + bit + k] = table[from + k] ^ x
     k += 2 * bit
+fn crc_after<T>(table: Array<U32, 4096>, sum: U32, s: T) -> U32:
+  var c = sum ^ 0xffffffff
+  var i = 0
+  if s.len() >= 128:
+    # Four sums side by side, each of which leaps over the 24 bytes of the others. The processor works on all of them at once.
+    var c1: U32 = 0
+    var c2: U32 = 0
+    var c3: U32 = 0
+    while i + 64 <= s.len():
+      let p = s[i..i + 32]
+      c = leap(table, number(p, 0) ^ U64(c))
+      c1 = leap(table, number(p, 8) ^ U64(c1))
+      c2 = leap(table, number(p, 16) ^ U64(c2))
+      c3 = leap(table, number(p, 24) ^ U64(c3))
+      i += 32
+    let p = s[i..i + 32]
+    c = step(table, number(p, 0) ^ U64(c))
+    c = step(table, number(p, 8) ^ U64(c ^ c1))
+    c = step(table, number(p, 16) ^ U64(c ^ c2))
+    c = step(table, number(p, 24) ^ U64(c ^ c3))
+    i += 32
+  while i + 8 <= s.len():
+    c = step(table, number(s, i) ^ U64(c))
+    i += 8
+  while i < s.len():
+    c = c >> 8 ^ table[Int(c & 255 ^ U32(s[i]))]
+    i += 1
+  c ^ 0xffffffff
+# Eight bytes, and eight bytes with 24 more behind them
+fn step(table: Array<U32, 4096>, x: U64) -> U32:
+  let a = table[1792 + Int(x & 255)] ^ table[1536 + Int(x >> 8 & 255)]
+  let b = table[1280 + Int(x >> 16 & 255)] ^ table[1024 + Int(x >> 24 & 255)]
+  let c = table[768 + Int(x >> 32 & 255)] ^ table[512 + Int(x >> 40 & 255)]
+  a ^ b ^ c ^ table[256 + Int(x >> 48 & 255)] ^ table[Int(x >> 56)]
+fn leap(table: Array<U32, 4096>, x: U64) -> U32:
+  let a = table[3840 + Int(x & 255)] ^ table[3584 + Int(x >> 8 & 255)]
+  let b = table[3328 + Int(x >> 16 & 255)] ^ table[3072 + Int(x >> 24 & 255)]
+  let c = table[2816 + Int(x >> 32 & 255)] ^ table[2560 + Int(x >> 40 & 255)]
+  a ^ b ^ c ^ table[2304 + Int(x >> 48 & 255)] ^ table[2048 + Int(x >> 56)]
+
 fn start(format: Int) -> U32:
   if format == ZLIB then 1 else 0
 fn check_format(format: Int):
@@ -365,7 +371,7 @@ struct Unpacker:
 
   fn new(format: Int) -> Unpacker:
     check_format(format)
-    let out = Array<U8, 65536>.new(0).list()
+    let out = zeros_u8(ROOM)
     Unpacker(format: format, state: if format == DEFLATE then BLOCK else HEAD, check: Check.new(format), out: out, long: Array<U32, 2342>.new(0), far: Array<U32, 402>.new(0), lens: Array<U8, 320>.new(0))
   fn ready(self) -> Int:
     self.at - self.given
@@ -912,10 +918,10 @@ struct Packer:
   base: Int = 0
   # The last place with the same hash, and for each place the one before it. Both keep the lowest 16 bits. A place that is long gone
   # looks like a newer one, which does no harm: the bytes are compared in any case.
-  head: Array<U16, 32768>
-  before: Array<U16, 32768>
+  head: [Array<U16, 32768>]
+  before: [Array<U16, 32768>]
   # A byte, or a repetition: `REPEAT`, its length - 3 from bit 16 on, and its distance - 1
-  tokens: Array<U32, 16384>
+  tokens: [U32]
   count: Int = 0
   longs: Array<U32, 288>
   fars: Array<U32, 32>
@@ -931,7 +937,7 @@ struct Packer:
     check_format(format)
     if level < FAST or level > SMALL:
       panic("`level` is gzip.FAST, gzip.NORMAL or gzip.SMALL")
-    Packer(format: format, level: level, check: Check.new(format), head: Array<U16, 32768>.new(0), before: Array<U16, 32768>.new(0), tokens: Array<U32, 16384>.new(0), longs: Array<U32, 288>.new(0), fars: Array<U32, 32>.new(0), long: Array<U32, 288>.new(0), far: Array<U32, 32>.new(0), out: Array<U8, 65536>.new(0).list())
+    Packer(format: format, level: level, check: Check.new(format), head: zeros_32768(), before: zeros_32768(), tokens: zeros_u32(TOKENS), longs: Array<U32, 288>.new(0), fars: Array<U32, 32>.new(0), long: Array<U32, 288>.new(0), far: Array<U32, 32>.new(0), out: zeros_u8(ROOM))
 
   # Packs what follows `from`, and adds the result to `out`. Repetitions can refer to the part before it.
   fn put(self: inout Self, data: Str, from: Int, how: Int, out: inout Str):
@@ -947,10 +953,15 @@ struct Packer:
     self.check.sum = self.check.after(data[from..data.len()])
     self.size += data.len() - from
     var i = from
+    # Out of `self`, so that both can be changed at the same time
+    var head = replace(&self.head, [])
+    var before = replace(&self.before, [])
     while i < data.len():
       let start = i
-      i = if self.level == FAST then self.find_fast!(data, i) else self.find!(data, i)
+      i = if self.level == FAST then self.find_fast!(data, i, &head[0]) else self.find!(data, i, &head[0], &before[0])
       self.block!(data[start..i], how == LAST and i == data.len(), &out)
+    self.head = head
+    self.before = before
     if how == LAST:
       if from == data.len():
         self.block!("", true, &out)
@@ -992,7 +1003,7 @@ struct Packer:
 
   # Fills `tokens` with what starts at `from`, and returns where it stopped. This one looks at a single place, and takes larger steps where
   # nothing repeats.
-  fn find_fast(self: inout Self, data: Str, from: Int) -> Int:
+  fn find_fast(self: inout Self, data: Str, from: Int, head: inout Array<U16, 32768>) -> Int:
     let s = data[0..data.len()]
     var i = from
     var k = 0
@@ -1001,8 +1012,8 @@ struct Packer:
       let now = four(s, i)
       let h = hash(now)
       let place = i + self.base
-      let far = place - Int(self.head[h]) & 65535
-      self.head[h] = U16.wrap(place)
+      let far = place - Int(head[h]) & 65535
+      head[h] = U16.wrap(place)
       if far >= 1 and far <= WINDOW and far <= i and four(s, i - far) == now:
         let len = common(s, i, far, 4)
         self.tokens[k] = repetition(len, far)
@@ -1012,7 +1023,7 @@ struct Packer:
         i += len
         misses = 0
         if i + 8 <= s.len():
-          self.head[hash(four(s, i - 2))] = U16.wrap(i - 2 + self.base)
+          head[hash(four(s, i - 2))] = U16.wrap(i - 2 + self.base)
       else:
         let step = min(1 + (misses >> 5), 32)
         misses += 1
@@ -1032,15 +1043,16 @@ struct Packer:
     self.longs[Int(b)] += 1
 
   # The same with a look at several places, and at the next byte before a repetition is taken
-  fn find(self: inout Self, data: Str, from: Int) -> Int:
+  fn find(self: inout Self, data: Str, from: Int, head: inout Array<U16, 32768>, before: inout Array<U16, 32768>) -> Int:
     let s = data[0..data.len()]
     let effort = if self.level == SMALL then Effort(tries: 1024, lazy: 258, enough: 258) else Effort(tries: 32, lazy: 24, enough: 128)
+    let base = self.base
     var i = from
     var k = 0
     # What was found at `i`: the length from bit 16 on, and the distance
     var here = -1
     while i + 8 <= s.len() and k < TOKENS - 1:
-      let found = if here >= 0 then here else self.longest!(s, i, 3, effort.tries, effort.enough)
+      let found = if here >= 0 then here else longest(&head, &before, base, s, i, 3, effort.tries, effort.enough)
       here = -1
       let len = found >> 16
       if len < 4:
@@ -1050,7 +1062,7 @@ struct Packer:
         continue
       var known = i + 1
       if len < effort.lazy and i + 9 <= s.len():
-        let next = self.longest!(s, i + 1, len, if len >= 8 then effort.tries >> 2 else effort.tries, effort.enough)
+        let next = longest(&head, &before, base, s, i + 1, len, if len >= 8 then effort.tries >> 2 else effort.tries, effort.enough)
         known = i + 2
         if next >> 16 > len:
           self.byte!(k, s[i])
@@ -1066,7 +1078,7 @@ struct Packer:
       i += len
       let end = min(i, s.len() - 7)
       while known < end:
-        self.remember!(s, known)
+        let _ = remember(&head, &before, base, s, known)
         known += 1
     # A repetition that was found but did not fit anymore is found again: its place is already there, so it looks at older ones only.
     while i < s.len() and k < TOKENS and i + 8 > s.len():
@@ -1075,45 +1087,6 @@ struct Packer:
       i += 1
     self.count = k
     i
-  # Notes the place, and returns the one before with the same hash.
-  fn remember(self: inout Self, s: Str, i: Int) -> Int:
-    let h = hash(four(s, i))
-    let place = i + self.base
-    let old = self.head[h]
-    self.before[place & 32767] = old
-    self.head[h] = U16.wrap(place)
-    Int(old)
-  # The longest repetition at `i` that is longer than `least`, or 0
-  fn longest(self: inout Self, s: Str, i: Int, least: Int, tries: Int, enough: Int) -> Int:
-    var place = self.remember!(s, i)
-    let now = i + self.base
-    let start = four(s, i)
-    let limit = min(WINDOW, i)
-    let most = min(LONGEST, s.len() - i)
-    var best = least
-    return 0 if best >= most
-    # Only a longer one is of use, and that one has the same four bytes up to there.
-    var tail = four(s, i + best - 3)
-    var found = 0
-    var last = 0
-    var left = tries
-    while left > 0:
-      let far = now -% place & 65535
-      # Each place in the row is older than the one before. If not, the rest is long gone.
-      break if far <= last or far > limit
-      last = far
-      let there = i -% far
-      if four(s, there +% best -% 3) == tail and four(s, there) == start:
-        let len = common(s, i, far, 4)
-        if len > best:
-          best = len
-          found = len << 16 | far
-          break if len >= enough or len >= most
-          tail = four(s, i + best - 3)
-      place = Int(self.before[place & 32767])
-      left -%= 1
-    found
-
   # Writes the tokens as a block, in the shortest of the three ways. `data` is what they stand for.
   fn block(self: inout Self, data: Str, last: Bool, out: inout Str):
     # The start of a block has under 600 bytes.
@@ -1244,6 +1217,45 @@ struct Packer:
     self.n = n
     let c = self.long[256]
     self.write!(U64(c & 65535), Int(c >> 16))
+
+# Notes the place, and returns the one before with the same hash.
+fn remember(head: inout Array<U16, 32768>, before: inout Array<U16, 32768>, base: Int, s: Str, i: Int) -> Int:
+  let h = hash(four(s, i))
+  let place = i + base
+  let old = head[h]
+  before[place & 32767] = old
+  head[h] = U16.wrap(place)
+  Int(old)
+# The longest repetition at `i` that is longer than `least`, or 0
+fn longest(head: inout Array<U16, 32768>, before: inout Array<U16, 32768>, base: Int, s: Str, i: Int, least: Int, tries: Int, enough: Int) -> Int:
+  var place = remember(&head, &before, base, s, i)
+  let now = i + base
+  let start = four(s, i)
+  let limit = min(WINDOW, i)
+  let most = min(LONGEST, s.len() - i)
+  var best = least
+  return 0 if best >= most
+  # Only a longer one is of use, and that one has the same four bytes up to there.
+  var tail = four(s, i + best - 3)
+  var found = 0
+  var last = 0
+  var left = tries
+  while left > 0:
+    let far = now -% place & 65535
+    # Each place in the row is older than the one before. If not, the rest is long gone.
+    break if far <= last or far > limit
+    last = far
+    let there = i -% far
+    if four(s, there +% best -% 3) == tail and four(s, there) == start:
+      let len = common(s, i, far, 4)
+      if len > best:
+        best = len
+        found = len << 16 | far
+        break if len >= enough or len >= most
+        tail = four(s, i + best - 3)
+    place = Int(before[place & 32767])
+    left -%= 1
+  found
 
 const REPEAT: U32 = 0x80000000
 fn repetition(len: Int, far: Int) -> U32:
