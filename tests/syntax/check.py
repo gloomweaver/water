@@ -679,7 +679,11 @@ class P:
                 a = S("call", S("!", a) if bang else a, *args)
             elif t.kind == "brackets":
                 if len(t.kids) != 1: self.fail("G007")
-                self.p += 1; a = S("index", a, self.sub(t.kids[0], P.expr))
+                self.p += 1; ks = t.kids[0].kids
+                # `a..` goes to the end, and only stands in an index.
+                if len(ks) > 1 and ks[-1].text == ".." and ks[-1].kind == "op":
+                    q = P(ks[:-1], ks[-1].pos); from_ = q.expr(BIN.index(["..", "..="]) + 1); q.done(); a = S("index", a, S("..", from_))
+                else: a = S("index", a, self.sub(t.kids[0], P.expr))
             elif t.kind == "angles": a = S("inst", a, *self.typeargs())
             elif self.eat("?"): a = S("?", a)
             elif self.eat("."):

@@ -5,7 +5,7 @@ What is there without an `import`, and what the modules of `std` add. Editors sh
 
 ## Texts
 
-A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, and `s[a..b]` a part of the text without a copy.
+A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of the text without a copy, and `s[a..]` the part from `a` to the end.
 
 | Function | Result |
 | --- | --- |
@@ -26,6 +26,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, and `s[a..b]` a part
 | --- | --- |
 | `len()`, `is_empty()`, `contains(x)` | |
 | `get(i)` | the item, or `None`. `xs[i]` stops the program if there is none |
+| `xs[a..b]`, `xs[a..]` | a part of the list, without a copy |
 | `map(f)`, `filter(f)`, `fold(start, f)`, `each(f)` | |
 | `any(f)`, `all(f)` | whether `f` is true for one item, or for all |
 | `position(f)` | the first place where `f` is true, or `None` |

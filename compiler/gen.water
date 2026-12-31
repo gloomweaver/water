@@ -1443,8 +1443,12 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
     n: Name -> name(&g, p, n, e)
     m: ast.Member -> member(&g, p, m, e)
     i: ast.Index:
-      let b = i.sides[1].kind
-      return slice(&g, p, i.sides[0], b, e.pos) if b is ast.Bin and b.op.starts_with("..")
+      match i.sides[1].kind:
+        b: ast.Bin if b.op.starts_with(".."):
+          return slice(&g, p, i.sides[0], b.op, b.sides, e.pos)
+        u: ast.Un if u.op == "..":
+          return slice(&g, p, i.sides[0], u.op, u.of, e.pos)
+        _ -> ()
       let l = loc(&g, p, e)?
       g.read!(l)
     l: ast.ListOf -> list(&g, p, l.items, w, e.pos)
@@ -2414,12 +2418,14 @@ fn field_list(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
 
 # ---- operators
 
-fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
+# With only one bound, the end of the list is the other one.
+fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> V | Error:
+  let open = bounds.len() == 1
   # The bounds come first, because they may run code that moves the list.
-  let lo = position(&g, p, b.sides[0])?
-  var hi = position(&g, p, b.sides[1])?
+  let lo = position(&g, p, bounds[0])?
+  var hi = if open then lo else position(&g, p, bounds[1])?
   let end = hi.r
-  if b.op == "..=":
+  if op == "..=":
     hi.r = g.l!("add {hi.r}, 1")
   let l = loc(&g, p, of)?
   return unsettled(g, l.t, pos) if g.ts.open(l.t)
@@ -2428,9 +2434,13 @@ fn slice(g: inout Gen, p: Prog, of: Expr, b: ast.Bin, pos: Pos) -> V | Error:
   return fail("E100", pos, "`" + g.ts.show(l.t) + "` cannot be sliced") if kind != LIST and l.t != STR
   let size = if kind == LIST then g.ts.size((if kind == LIST then g.ts.all[l.t].parts else [UNIT])[0]) else 1
   let n = g.length!(l.addr)
-  let c1 = g.op!("w", "culel {lo.r}, {hi.r}")
-  let c2 = g.op!("w", "culel {hi.r}, {n}")
-  let ok = g.unless!(g.op!("w", "and {c1}, {c2}"))
+  if open:
+    hi.r = n
+  var fine = g.op!("w", "culel {lo.r}, {hi.r}")
+  if not open:
+    let below = g.op!("w", "culel {hi.r}, {n}")
+    fine = g.op!("w", "and {fine}, {below}")
+  let ok = g.unless!(fine)
   sum_fits(&g, lo.r)
   sum_fits(&g, end)
   let at = g.at!(p, pos)
