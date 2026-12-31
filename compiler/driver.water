@@ -157,7 +157,7 @@ struct Host:
     true
 struct Loader:
   flags: [Str]
-  limit: Int  # nanoseconds for one macro call or one constant
+  limit: Duration  # for one macro call or one constant
   root: Str = ""  # the folder where imports start
   own: Str = ""  # the folder of the main file
   p: Prog = Prog()
@@ -173,7 +173,7 @@ struct Loader:
   project: manifest.Project = manifest.Project()
   parts: Map<Str, manifest.Project> = Map()  # the files of the libraries
   tests: Bool = false  # whether the program is for `water test`, so that its proofs count
-  wait: Int? = None  # what `--timeout` says
+  wait: Duration? = None  # what `--timeout` says
   # False where tests are left out, so that nothing is loaded for them
   fakes: Bool = true
   inside: Bool = false  # whether this is code for `eval`, which can import only `std`
@@ -208,7 +208,7 @@ fn bug(name: Str, why: Str) -> IoError:
 
 # An error in a text that no program is made of
 fn show(path: Str, source: Str, e: Error) -> Str:
-  Loader(flags: [], limit: 0, p: Prog(files: [path]), sources: [Source(path: path, text: source)]).show(e)
+  Loader(flags: [], limit: 0.s, p: Prog(files: [path]), sources: [Source(path: path, text: source)]).show(e)
 
 # ------------------------------------------------------------- modules
 
@@ -389,7 +389,7 @@ fn in_project(fs: cap Fs) -> Bool:
 fn main_file(bin: Str, sys: cap System) -> Main | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "name a file; there is no {PROJECT} here or above")
-  var l = Loader(flags: [], limit: 0)
+  var l = Loader(flags: [], limit: 0.s)
   let its = read_project(&l, dir, []) else(e):
     return IoError(msg: l.show(e))
   let names = its.bins.map(x => "`{x.name}`").join(", ")
@@ -401,7 +401,7 @@ fn main_file(bin: Str, sys: cap System) -> Main | IoError:
     return IoError(msg: "{its.path} does not say what `main` is" + (if names == "" then "" else "; choose one of its `bins` with `--bin`: {names}"))
   Main(file: path.join(dir, its.main), out: dir + (if its.name == "" then path.stem(its.main) else its.name))
 # Those files with tests that a program uses
-fn tests_of(main: Str, flags: [Str], limit: Int, sys: cap System) -> [Str] | IoError:
+fn tests_of(main: Str, flags: [Str], limit: Duration, sys: cap System) -> [Str] | IoError:
   var l = loader(flags, limit)
   let done = load(&l, main)
   for r in l.host.running.values():
@@ -411,7 +411,7 @@ fn tests_of(main: Str, flags: [Str], limit: Int, sys: cap System) -> [Str] | IoE
   tests_in()?.filter(f => used.contains(path.clean(f)))
 # What `water config` prints: the project as this build sees it, with the environment, `project.local.water` and `WATER_DENY`
 fn config(sys: cap System) -> json.Json | IoError:
-  var l = Loader(flags: [], limit: 0)
+  var l = Loader(flags: [], limit: 0.s)
   let done = config_of(&l) else(e):
     return IoError(msg: l.show(e))
   json.Json(value: done)
@@ -889,7 +889,7 @@ fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap 
 struct Made:
   items: [ast.Item] = []
   tree: [Node] = []
-fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, part: Node?, depth: Int, sys: cap System) -> Made | Error:
+fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Duration, part: Node?, depth: Int, sys: cap System) -> Made | Error:
   let whole = part is None
   with out = parser.Expansion:
     fn mark() -> Int:
@@ -1175,12 +1175,12 @@ struct Known:
   tops: [Node]
   homes: [Int]
   typed_at: Map<Int, Bool>
-fn run_typed(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Int, sys: cap System) -> Node | Error:
+fn run_typed(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Duration, sys: cap System) -> Node | Error:
   host.marks += 1
   let mark = host.marks
   note_call(&host, &p, mark, x.name.pos, x.name.text, x.m)
   run_macro(&host, &p, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, about)
-fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Int, sys: cap System) -> [ast.Item] | Error:
+fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Duration, sys: cap System) -> [ast.Item] | Error:
   let tree = run_typed(&host, &p, about, x, limit)?
   host.keep!(x.name, x.args, tree)
   let made = expand_with(&host, &p, Node(kind: reader.TOP, pos: x.name.pos, kids: tree.kids), x.from.me, x.from.macros, limit, None, 1)?
@@ -1340,7 +1340,7 @@ fn expanded_once(l: Loader, name: Node) -> [Node]?:
     return t.kids if is_same(k.name, name) and t is Node
   None
 
-fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Int, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, about: Known?, sys: cap System) -> Node | Error:
+fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Duration, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, about: Known?, sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
   return fail(NOT_SEEN, call.pos, "") if host.replay == ONLY
   let key = str(m.module) + " " + call.text
@@ -1394,7 +1394,7 @@ struct Tidier:
   l: Loader
   of: Begun
   call: Node
-fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Int, sys: cap System) -> Tidier | Error:
+fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Duration, sys: cap System) -> Tidier | Error:
   var macro_ = "fmt_" + name
   while home.text.contains(macro_):
     macro_ += "_"
@@ -1593,7 +1593,7 @@ fn start(code: Str, in_memory: Bool, group: Bool, sys: cap System) -> Running | 
   Running(child: child)
 
 # Sends a message, unless it is empty, and waits for an answer.
-fn ask(r: inout Running, message: Str, left: Int, limit: Int, host: Host, sys: cap System) -> Str | IoError:
+fn ask(r: inout Running, message: Str, left: Duration, limit: Duration, host: Host, sys: cap System) -> Str | IoError:
   if message != "":
     var size = []
     emit.put_int(&size, message.len(), 4)
@@ -1601,7 +1601,7 @@ fn ask(r: inout Running, message: Str, left: Int, limit: Int, host: Host, sys: c
     let sent = sys.proc.send(r.child, size.text() + message)
   let end = sys.clock.now() + left
   while r.got.len() < 4 or r.got.len() < 4 + number_at(r.got, 0):
-    let rest = max(end - sys.clock.now(), 0)
+    let rest = max(end - sys.clock.now(), 0.s)
     match sys.proc.receive(r.child, 1.mb, if host.now is AtomicInt then min(rest, 20.ms) else rest):
       s: Str if s != "":
         r.got += s
@@ -1647,10 +1647,10 @@ struct Compiled:
   code: Str
   from: Loader
 # The program, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Int, sys: cap System) -> Compiled | IoError:
+fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Duration, sys: cap System) -> Compiled | IoError:
   compile_with(loader(flags, limit), main, entry, release, info)
 # `allowed` is what stood behind `--allow`, or None for `--allow-all`.
-fn compile_in_memory(main: Str, flags: [Str], limit: Int, allowed: [Str]?, sys: cap System) -> Compiled | IoError:
+fn compile_in_memory(main: Str, flags: [Str], limit: Duration, allowed: [Str]?, sys: cap System) -> Compiled | IoError:
   var l = loader(flags, limit)
   l.host.in_memory = true
   l.held = allowed
@@ -1673,7 +1673,7 @@ struct Question:
   kind: Str  # `condition`, `text` or `value`
   build: Str  # what `stamp` said when the program was built
 # A program that answers it, and the variables that it needs, as JSON for the script in LLDB. `water_lldb.py` starts it.
-fn answer_in(main: Str, q: Question, entry: Int, flags: [Str], limit: Int, sys: cap System) -> json.Json:
+fn answer_in(main: Str, q: Question, entry: Int, flags: [Str], limit: Duration, sys: cap System) -> json.Json:
   var l = loader(flags, limit)
   # The same sources as in `generate`, or the program counts as an older one.
   l.fakes = entry != gen.MAIN
@@ -1781,7 +1781,7 @@ fn stamp(l: Loader) -> Str:
     all += x.text
   fnv(all)
 
-fn loader(flags: [Str], limit: Int) -> Loader:
+fn loader(flags: [Str], limit: Duration) -> Loader:
   var l = Loader(flags: flags.filter(is_c_flag), limit: limit)
   l.p.unlocked = flags.contains("--no-lockdown")
   l.p.unboxed = flags.contains("--no-sandbox")
@@ -1807,7 +1807,10 @@ struct Look:
   l: Loader
   g: emit.Gen
 # `root` is the folder that imports start from, or empty for the one of `main`. With `still`, nothing starts.
-fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?, sys: cap System) -> Look:
+fn look(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?, sys: cap System) -> Look:
+  look_at(main, root, flags, limit, open, still, judged, false)
+# With `values`, the notes also have the type of every value.
+fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?, values: Bool, sys: cap System) -> Look:
   var l = loader(flags, limit)
   l.root = root
   l.host = Host(loose: true, open: open, still: still, later_proofs: judged is Map<Str, Judged>, judged: judged ?? Map())
@@ -1831,6 +1834,7 @@ fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sti
   ts.loose = true
   var g = emit.new(ts, Map<Str, emit.Result>(), false)
   g.notes.on = true
+  g.notes.all_values = values
   for e in l.host.errors:
     g.notes.error!(e)
   for n in l.host.broken:
@@ -1844,7 +1848,7 @@ fn look(main: Str, root: Str, flags: [Str], limit: Int, open: Map<Str, Str>, sti
   Look(l: l, g: g)
 
 # Asks the solver about the proofs of a program that is open in an editor. `host` has their keys and where the answers go.
-fn prove(host: Host, root: Str, flags: [Str], limit: Int, sys: cap System):
+fn prove(host: Host, root: Str, flags: [Str], limit: Duration, sys: cap System):
   var l = loader(flags, limit)
   l.root = root
   l.host = host
@@ -1916,7 +1920,7 @@ fn library_copy(p: prog.Prog, sys: cap System) -> Str | IoError:
       if read(copy).value_or("") != s ?? "":
         write(copy, s ?? "")?
   dir
-fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
+fn compute(r: inout Running, sites: [emit.Site], limit: Duration, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
   for s in sites:
     let b = ask(&r, "", limit, limit, Host()) else(e):
       return fail("E130", s.pos, "this code " + e.msg)
@@ -1930,7 +1934,7 @@ fn compute(r: inout Running, sites: [emit.Site], limit: Int, results: inout Map<
 fn fetch(unlocked: Bool, io: cap Stdio, sys: cap System) -> Int | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "there is no {PROJECT} here or above")
-  var l = Loader(flags: [], limit: 0)
+  var l = Loader(flags: [], limit: 0.s)
   let its = read_project(&l, dir, []) else(e):
     return IoError(msg: l.show(e))
   if its.c_libs.is_empty():

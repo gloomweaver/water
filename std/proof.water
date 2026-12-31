@@ -154,14 +154,14 @@ const KIND_TEXT = Type(kind: TEXT, key: "Str", sort: "T", parts: [KIND_BYTE])
 
 fn int_type(name: Str) -> Type?:
   let low = match name:
-    "Int" -> "(- 9223372036854775808)"
+    "Int" | "Duration" -> "(- 9223372036854775808)"
     "I8" -> "(- 128)"
     "I16" -> "(- 32768)"
     "I32" -> "(- 2147483648)"
     "U8" | "U16" | "U32" | "U64" | "Char" -> "0"
     _ -> ""
   let high = match name:
-    "Int" -> "9223372036854775807"
+    "Int" | "Duration" -> "9223372036854775807"
     "I8" -> "127"
     "I16" -> "32767"
     "I32" -> "2147483647"
@@ -172,6 +172,20 @@ fn int_type(name: Str) -> Type?:
     "Char" -> "1114111"
     _ -> ""
   if low == "" then None else Type(kind: INT, key: name, sort: "Int", low: low, high: high)
+
+# What `10.s` and `16.mb` count, or 0 for another word
+fn unit_size(name: Str) -> Int:
+  match name:
+    "kb" -> 1.kb
+    "mb" -> 1.mb
+    "gb" -> 1.gb
+    "ns" -> 1
+    "us" -> 1.us / 1.ns
+    "ms" -> 1.ms / 1.ns
+    "s" -> 1.s / 1.ns
+    "m" -> 1.m / 1.ns
+    "h" -> 1.h / 1.ns
+    _ -> 0
 
 # ------------------------------------------------------------- trees
 
@@ -895,9 +909,12 @@ struct Prover:
     return self.joined!(a, b) if w == "+" and a.t.kind == TEXT and b.t.kind == TEXT
     # The bare numbers in `0 < 5 < x` can have another type than `x`.
     let compares = level(w) == 3
-    if a.t.kind != INT or b.t.kind != INT or b.t.key != a.t.key and not compares:
+    # `2 * 10.s`, `t * n` and `t / n` are times, and `t / 1.ms` is a number.
+    let times = a.t.key == "Duration" or b.t.key == "Duration"
+    let scales = times and a.t.key != b.t.key and (w == "*" or w == "/")
+    if a.t.kind != INT or b.t.kind != INT or b.t.key != a.t.key and not compares and not scales:
       no(o, "`{w}` with these values")
-    let t = a.t
+    let t = if scales and w == "*" and b.t.key == "Duration" then b.t else if times and not scales and w == "/" then KIND_INT else a.t
     let x = a.s
     let y = b.s
     match w:
@@ -924,6 +941,8 @@ struct Prover:
     if s.contains(".") or s.contains("e") and not s.starts_with("0x"):
       no(n, "numbers with a point")
     var t = self.told!(n) ?? want ?? KIND_INT
+    if t.key == "Duration":
+      t = KIND_INT
     if t.kind == UNION:
       let ints = t.parts.filter(x => x.kind == INT)
       t = if ints.len() == 1 then ints[0] else KIND_INT
@@ -941,7 +960,13 @@ struct Prover:
     var v = unit()
     if k == "number":
       i += 1
-      v = self.number!(n, want)
+      let one = if is_word(ns, i, ".") and i + 1 < ns.len() then unit_size(word(ns[i + 1])) else 0
+      if one > 0:
+        let t = if word(ns[i + 1]).ends_with("b") then KIND_INT else int_type("Duration") ?? KIND_INT
+        v = Val(t: t, s: "(* {decimal(n.text().replace("_", ""))} {one})")
+        i += 2
+      else:
+        v = self.number!(n, want)
     else if is_word(ns, i, ".") and not self.piped.is_empty():
       # `x |> .f()`
       v = self.piped.pop!().expect("a value")
@@ -2330,7 +2355,9 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
   match t.kind:
     INT | BOOL:
       i += 1
-      shown_number(from.get(i - 1) ?? "?")
+      let n = shown_number(from.get(i - 1) ?? "?")
+      let ns = if t.key == "Duration" then n.parse_int() else None
+      if ns is Int then str(ns * 1.ns) else n
     LIST:
       i += 1
       let n = number_in(from.get(i - 1) ?? "") ?? 99

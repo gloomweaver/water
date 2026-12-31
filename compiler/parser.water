@@ -488,7 +488,7 @@ struct Parser:
   macros: Map<Str, Macro>
   expands: Bool
   depth: Int = 0
-  timeout: Int? = None  # for the test that comes next
+  timeout: Duration? = None  # for the test that comes next
 
   fn items(self: inout Self, gs: [Node], into: inout [Item], out: cap Expansion) -> () | Error:
     var i = 0
@@ -1498,7 +1498,7 @@ struct Parser:
       if n is ast.Num and not is_kind(gs, at, reader.PARENS):
         let one = unit_size(member.text)
         if one is Int:
-          return self.postfix!(gs, &at, scaled(n.text, one, pos)?)
+          return self.postfix!(gs, &at, scaled(n.text, one, member.text, pos)?)
       let marked = eat(gs, &at, "!")
       if marked and not is_kind(gs, at, reader.PARENS):
         return wrong(gs, at, "G007", "`!` marks a call that changes its receiver: `x.name!(...)`")
@@ -1577,7 +1577,7 @@ struct Parser:
       for i in 0..t.kids.len():
         items.push!(self.part!(t.kids, i)?)
       return Expr(pos: t.pos, kind: ast.ListOf(items: items))
-    literal(t, "")
+    literal(t)
 
   fn text_parts(self: inout Self, gs: [Node], out: cap Expansion) -> [Expr] | Error:
     var parts = []
@@ -1593,7 +1593,7 @@ struct Parser:
         parts.push!(Expr(pos: n.pos, kind: ast.Text(text: "\"" + all + "\"")))
         continue
       if n.kind != reader.BRACES:
-        parts.push!(literal(n, ""))
+        parts.push!(literal(n))
         continue
       var at = at_group(n.kids, 0)
       at.joins = true
@@ -1806,17 +1806,17 @@ fn item_below(gs: [Node], i: Int) -> Int:
 fn is_timeout(gs: [Node], i: Int) -> Bool:
   let k = item_below(gs, i)
   gs[i].kids.len() > 1 and gs[i].kids[1].text == "timeout" and k < gs.len() and gs[k].kids[0].kind == reader.ID and gs[k].kids[0].text == "test"
-fn timeout(g: Node) -> Int | Error:
+fn timeout(g: Node) -> Duration | Error:
   let args: [Node] = if g.kids.len() == 3 and g.kids[2].kind == reader.PARENS then g.kids[2].kids else []
   let n = (if args.len() == 1 then duration(args[0].kids) else None) else:
     return reader.fail("G007", g.kids[1].pos, "`@timeout` needs a time, such as `@timeout(60.s)`")
   n
-# The nanoseconds of `10.s` or `500.ms`
-fn duration(ns: [Node]) -> Int?:
+# The time in `10.s` or `500.ms`
+fn duration(ns: [Node]) -> Duration?:
   let words = ns.map(n => n.text).join("").split(".")
-  let one = (if words.len() == 2 and words[1].ends_with("s") then unit_size(words[1]) else None) ?? 0
+  let one = (if words.len() == 2 and not words[1].ends_with("b") then unit_size(words[1]) else None) ?? 0
   let n = words[0].replace("_", "").parse_int() ?? 0
-  if one > 0 and n > 0 and n <= 1000000.s / one then n * one else None
+  if one > 0 and n > 0 and n <= 1_000_000_000_000_000 / one then n * one * 1.ns else None
 
 # What `16.mb` and `50.ms` count: bytes and nanoseconds
 fn unit_size(name: Str) -> Int?:
@@ -1827,17 +1827,21 @@ fn unit_size(name: Str) -> Int?:
     "us" -> 1000
     "ms" -> 1000 * 1000
     "s" -> 1000 * 1000 * 1000
+    "ns" -> 1
+    "m" -> 60 * 1000 * 1000 * 1000
+    "h" -> 3600 * 1000 * 1000 * 1000
     _ -> None
-fn scaled(text: Str, one: Int, pos: Pos) -> Expr | Error:
+fn scaled(text: Str, one: Int, unit: Str, pos: Pos) -> Expr | Error:
   let n = text.replace("_", "").parse_int() else:
     return reader.fail("G007", pos, "a unit stands after a whole number, as in `16.mb` or `50.ms`")
   return reader.fail("G007", pos, "this number is too large") if n > 0x7fffffffffffffff / one
-  Expr(pos: pos, kind: ast.Num(text: str(n * one)))
+  # The end `ns` makes it a time.
+  Expr(pos: pos, kind: ast.Num(text: str(n * one) + (if unit.ends_with("b") then "" else "ns")))
 
 # A number, string, character or `()`
-fn literal(t: Node, sign: Str) -> Expr:
+fn literal(t: Node) -> Expr:
   Expr(pos: t.pos, kind: match t.kind:
-    reader.NUM -> ast.Num(text: sign + t.text)
+    reader.NUM -> ast.Num(text: t.text)
     reader.STR -> ast.Text(text: t.text)
     reader.CHAR -> ast.Chr(text: t.text)
     _ -> ()
@@ -1869,18 +1873,32 @@ fn value(gs: [Node], at: inout At) -> Expr?:
 # A literal in a pattern
 fn lit(gs: [Node], at: inout At) -> Expr?:
   return None if not more(at)
+  let from = gs[at.i].kids[at.p]
+  let minus = from.is_op("-") and kind_at(gs, at, 1, reader.NUM)
+  at.p += Int(minus)
   let t = gs[at.i].kids[at.p]
-  if t.is_op("-") and kind_at(gs, at, 1, reader.NUM):
-    let n = gs[at.i].kids[at.p + 1]
-    at.p += 2
-    var e = literal(n, "-")
-    e.pos = t.pos
-    return e
   let word = t.kind == reader.ID and (t.text == "true" or t.text == "false")
   return None if not word and t.kind != reader.NUM and t.kind != reader.STR and t.kind != reader.CHAR
   at.p += 1
   return Expr(pos: t.pos, kind: t.text == "true") if word
-  literal(t, "")
+  var e = with_unit(gs, t, &at) ?? literal(t)
+  let n = e.kind
+  if n is ast.Num and minus:
+    e = Expr(pos: from.pos, kind: ast.Num(text: "-" + n.text))
+  e
+# `10.s` or `16.mb` in a pattern, where `at` is behind the number
+fn with_unit(gs: [Node], n: Node, at: inout At) -> Expr?:
+  var to = at
+  return None if n.kind != reader.NUM or not eat(gs, &to, ".")
+  return None if not is_kind(gs, to, reader.ID)
+  let unit = gs[to.i].kids[to.p].text
+  let one = unit_size(unit) else:
+    return None
+  let e = scaled(n.text, one, unit, n.pos) else:
+    return None
+  to.p += 1
+  at = to
+  e
 
 # One line for the test suites: the tree, or the error code and position.
 fn outcome(layer: Str, src: Str) -> Str:

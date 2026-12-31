@@ -17,6 +17,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of 
 | `replace(part, new)`, `repeat(n)` | a new text |
 | `lower()`, `upper()` | changes only the letters A to Z |
 | `parse_int()`, `parse_float()` | the number, or `ParseError` |
+| `parse_duration()` | the time in `1h 30m` or `250ms`, or `ParseError` |
 
 `str(a, b)` makes a text of any values, with spaces in between, and `"{a}: {b}"` puts them into one.
 
@@ -111,7 +112,7 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
 * **`cap Stdio`:** `print(text)` and `eprint(text)` add a line end, `write(data)` does not. `read_line()` is `None` at the end, and `read(max)` reads
   bytes. `stream(1)` tells whether the output is a terminal, a file or a pipe; 0 is the input, and 2 the errors.
 * **`cap Env`:** `args()`, `get(name)`, `program()`, `platform()`, and `cores()`, how many tasks can run at the same moment. In a container with a CPU limit, that is the limit.
-* **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(ns)`. All are nanoseconds, so `clock.sleep(50.ms)` works. `std.time` turns them into dates.
+* **`cap Clock`:** `now()` since 1970, `monotonic()` for measuring, and `sleep(time)`. All are a [`Duration`](syntax.md#times-duration), as in `clock.sleep(50.ms)`. `std.time` makes dates of them.
 * **`cap Proc`:** `run(command)`, and `capture(command, input)` for the output. `start`, `send`, `receive` and `stop` are for a program that runs next to
   this one. A command is a list such as `["git", "status"]`, and there is no shell in between. `exit(code)` ends this program.
   * `output(command)` gives only what the program writes, and is an error if the program fails: `let log = proc.output(["git", "log"])?`. The message of
@@ -128,7 +129,7 @@ fn count(path: Str, fs: cap Fs) -> Int | FsError:
   [syntax.md](syntax.md#shared-values-cap-sync).
 
 ```water
-fn took(work: fn(), clock: cap Clock) -> Int:
+fn took(work: fn(), clock: cap Clock) -> Duration:
   let start = clock.monotonic()
   work()
   clock.monotonic() - start
@@ -298,7 +299,7 @@ test "a payment is in the log":
 
 * **Levels:** `debug`, `info`, `warn` and `error` are macros, and the log comes first. If the log does not want the level, neither the message nor the
   values are computed. A function of your own with the same name hides the macro in that file.
-* **Values** are a `Str`, `Int`, `F64`, `Bool` or `None`. Anything else is a compile error. Write `err: "{e}"` for an error, so that no struct gets into
+* **Values** are a `Str`, `Int`, `F64`, `Bool`, `Duration` or `None`. Anything else is a compile error. Write `err: "{e}"` for an error, so that no struct gets into
   the log with more than you meant to write. `time`, `level` and `msg` are taken.
 * **`context(log, name: value)`** is a log that adds these values to each entry, also in the functions that get it. If an entry has a value with the same
   name, that one counts.
@@ -339,7 +340,7 @@ fn copy(note: Note) -> Note | json.JsonErr:
 
 `@json` adds the functions `to_json()` and `from_json(text)` to the struct. For lists there are `json.list(notes)` and `json.read_list<Note>(text)`.
 
-* **Types:** `Str`, `Bool`, `Int`, `F64`, `json.Json` for anything, other structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these. A map is an object, and its keys come in the order in which they were added.
+* **Types:** `Str`, `Bool`, `Int`, `F64`, `Duration` as a text such as `"1h 30m"`, `json.Json` for anything, other structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these. A map is an object, and its keys come in the order in which they were added.
 * **An `enum`** with `@json` before it is a text with the name, such as `"Auto"` for `When.Auto`. Any other text is an error that lists the names: `expected "Auto", "Never" or "Always"`.
 * **Missing keys** give the default of the field, or `None` for a `T?`. Without either, it is an error. Keys that the struct does not have are skipped.
 * **Errors** say what is wrong and where: `` `id` must be a whole number`` with `line` and `col`.
@@ -409,7 +410,8 @@ calls it with `app(http.Request(url: "/notes/7"))`, without a network. [examples
 | `web.Logged.new(app, log, clock)` | an `http.App` that writes an entry into the [log](#logging) for each request, with its method, path, status and time |
 
 `http.Request` has `query(name)`, `form(name)` and `cookie(name)`, which are decoded, and `http.Response` has `with_status(n)`, `with_header(name, value)` and
-`with_cookie(http.Cookie(name: "theme", value: "dark"))`. Cookies are `HttpOnly` and `SameSite=Lax` if you do not say otherwise.
+`with_cookie(http.Cookie(name: "theme", value: "dark"))`. Cookies are `HttpOnly` and `SameSite=Lax` if you do not say otherwise, and `max_age: 24.h` lets one
+stay when the browser closes.
 
 The server runs with `http.serve(net.listen("127.0.0.1", 8080)?, http.Limits(), app, net)`, where `app` is a handler for `http.App`. What should happen around every
 request is an `App` around an `App`, as `web.Logged` is.
@@ -435,11 +437,11 @@ request is an `App` around an `App`, as `web.Logged` is.
 
 | Type | Is |
 | --- | --- |
-| `Moment` | a point in time, the same everywhere. `ns` counts from 1970, as `clock.now()` does |
+| `Moment` | a point in time, the same everywhere. `ns` is the number of nanoseconds since 1970 |
 | `Date` | a day in the calendar: `time.Date(year: 2026, month: 12, day: 30)` |
 | `DateTime` | what a calendar and a clock on the wall show, without saying where |
 | `Zone` | turns a `Moment` into a `DateTime` and back |
-| `Int` | a span in nanoseconds: `90.s`, `2 * time.HOUR` |
+| `Duration` | a span: `90.s`, `2.h`, see [syntax.md](syntax.md#times-duration) |
 
 ```water
 import std.time
@@ -449,7 +451,7 @@ fn invite(day: time.Date, zone: time.Zone) -> Str | time.TimeError:
   start.format("[weekday], [day plain] [month name], [hour]:[minute]", zone)
 
 fn is_fresh(made: time.Moment, clock: cap Clock) -> Bool:
-  time.now().since(made) < 10 * time.MINUTE
+  time.now().since(made) < 10.m
 
 test "in the evening":
   let berlin = time.rule_zone("CET-1CEST,M3.5.0,M10.5.0/3")?
@@ -479,7 +481,6 @@ then `zone.moment(...)`. A `Date` also has `weekday()`, `week()` and `day_of_yea
 * `time.parse` needs an `[offset]`, because without one a text does not say which moment it is. For such a text, use `zone.moment(time.parse_datetime(text, format)?)`.
 * `moment.rfc3339()` writes `2026-12-30T14:42:54Z`, and `time.parse_rfc3339(text)` reads it with any offset. `moment.format(time.RFC3339, zone)` writes it with the one of a zone.
 * `moment.http()` and `time.parse_http(text)` are for headers such as `Expires` and `Last-Modified`.
-* `time.show_span(n)` writes `1h 2m 3.5s`, and `time.parse_span` reads that and `90s` or `1.5h`.
 
 **Zones** by name come from the data of the system, so the signature has to say that:
 
@@ -498,7 +499,7 @@ fn shown(at: time.Moment, name: Str, fs: cap Fs.limit(read: "/usr/share/zoneinfo
   the first. `zone.moments(t)` gives all: none, one or two.
 * Each `time.zone` reads a file, so keep the `Zone`. Changes of the data arrive with the next one.
 
-**Limits.** Years go from 0 to 9999, and a `Moment` from 1677 to 2262, which is what an `Int` of nanoseconds has room for. Numbers and texts from outside give a `TimeError` if they do not fit:
+**Limits.** Years go from 0 to 9999, and a `Moment` from 1677 to 2262, which is what 64 bits of nanoseconds have room for. Numbers and texts from outside give a `TimeError` if they do not fit:
 `time.date(y, m, d)`, `time.from_unix(seconds)` and everything that reads. Calculating beyond the limits, or with a `Date` that does not exist, stops the program, like an `Int` that does not
 fit. Leap seconds are read as the second after them. Dates before 1582 go by today's calendar, not by the one of their time. Names of months and weekdays are English.
 

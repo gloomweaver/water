@@ -432,7 +432,24 @@ let note = req.body
 * **A step ends with its call** and any `?`. An operator, a member, an index or another call after it is an error (`G017`), because `x |> f + 1` could be read in two ways. Parentheses go on with the value: `(x |> f) + 1`. In front of the first `|>`, everything belongs to the value: `a ?? b |> f` is `f(a ?? b)`, and `catch f() |> g` is `g(catch f())`. In `if c then a else b |> f`, the pipe belongs to `b`.
 * A step is a function, and no macro, function literal or method with `!`. `&x |> f` is an error (`G017`): a pipe passes a value on.
 
-**Units:** `16.mb` is a number of bytes and `50.ms` one of nanoseconds. `kb`, `mb` and `gb` count by 1024, and there are `us`, `ms` and `s`. They stand directly after a whole decimal number in the source; `x.ms` is a field and `5.s()` a call.
+**Units:** `16.mb` is a number of bytes, and `50.ms` a time, a `Duration`. `kb`, `mb` and `gb` count by 1024, and times have `ns`, `us`, `ms`, `s`, `m` and `h`. They stand directly after a whole decimal number in the source, also in a pattern; `x.ms` is a field and `5.s()` a call.
+
+#### Times: `Duration`
+
+A `Duration` is a span of time. Everything in the library that waits, measures or has a timeout takes one, so `clock.sleep(64.kb)` and `clock.sleep(5)` do not compile.
+
+```water
+fn retry(attempt: Int, clock: cap Clock) -> Int:
+  let wait = min(attempt * 250.ms, 1.m)
+  let start = clock.monotonic()
+  clock.sleep(wait)
+  (clock.monotonic() - start) / 1.ms
+```
+
+* **In and out:** A number becomes a time with a unit, `n * 1.ms`, and a time becomes a number when it is divided by one: `t / 1.ms` is how many whole milliseconds it has.
+* **Calculating:** `+`, `-`, `%` and comparisons take two times. `*` and `/` also take a time and an `Int`: `2 * t`, `t / 4`. Everything else is an error (`E100`).
+* **As text** it is `1h 2m 3.5s`, `250ms` or `0s`. `"1h 30m".parse_duration()` reads that, and also `90s` or `1.5h`. It gives a `Duration` or a `ParseError`.
+* It is a whole number of nanoseconds in 64 bits, which is enough for 292 years in both directions. It costs the same as an `Int`, and an overflow stops the program.
 
 **Values for other code:** The argument `env:` can be a list of names with values in braces, `env: {cpu: 95, stage: "prod"}`. Only `eval` takes one. [permissions.md](permissions.md) describes it.
 
@@ -626,7 +643,7 @@ For debugging there is `dbg(x)`. It writes `x` with its source position to stand
 
 ```water
 fn expire_sessions(store: inout Store, clock: cap Clock, log: cap Log) -> Int:
-  let cutoff = clock.now() - 24 * 3600.s
+  let cutoff = clock.now() - 24.h
   let removed = store.purge_before!(cutoff)
   log.info("purged expired sessions")
   removed
@@ -1175,7 +1192,7 @@ Leaving a scope waits for its tasks. `scope.cancel()` ends them, when their resu
 
 ```water
 # The page, or None if it takes too long
-fn quick_page(url: Str, limit: Int, net: cap Net, clock: cap Clock) -> Str?:
+fn quick_page(url: Str, limit: Duration, net: cap Net, clock: cap Clock) -> Str?:
   let found = Chan.new<Str?>(2)
   with scope = Scope.default()
   scope.spawn:

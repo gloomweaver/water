@@ -43,8 +43,8 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 
 ### Code of an older version
 
-`water migrate 0.4` shows what this version changes in the code of a project that was written for 0.4, and changes nothing. With `--write` it writes the files.
-It takes all files of the project around the current folder with those in `libs/`, or those that you name. For code of 0.5, `water migrate 0.5` changes nothing and lists the places that do something else now.
+`water migrate 0.6` shows what this version changes in the code of a project that was written for 0.6, and changes nothing. With `--write` it writes the files.
+It takes all files of the project around the current folder with those in `libs/`, or those that you name. For older code, name that version: `water migrate 0.5` changes nothing and lists the places that do something else now.
 
 ```
 $ water migrate 0.4
@@ -62,6 +62,19 @@ Look at these places yourself:
 1 file would change; `--write` changes them
 ```
 
+| In 0.6 | Becomes |
+| --- | --- |
+| `clock.sleep(5000000)`, `timeout: 0` | `clock.sleep(5.ms)`, `timeout: 0.s` |
+| `clock.sleep(n)` of an `Int` | `clock.sleep(n * 1.ns)` |
+| a time where a number has to be, such as `let n: Int = 5.s` | `5.s / 1.ns` |
+| `(end - start) / 1_000_000` | `(end - start) / 1.ms` |
+| `"{clock.now()}"` | `"{clock.now() / 1.ns}"`, which prints the same as before |
+| `fn sleep(ns: Int):` of a stand-in | `fn sleep(ns: Duration):` |
+| `max_age: 3600` of a cookie | `max_age: 3600.s` |
+
+Each change keeps the value. Often a `Duration` in the signature of your own function is nicer than `/ 1.ns` at each call. Times in a list print as `1.5s` now, and the command names such
+places. It does not see what a macro of yours makes.
+
 | In 0.4 | Becomes |
 | --- | --- |
 | `with fake: Fs:` with functions | `with fake = Fs:` |
@@ -77,7 +90,7 @@ Look at these places yourself:
 * **What it does not see:** a `cli.UsageErr` that becomes text without a type next to it, and code in texts, such as for `eval`.
 * **Errors:** It checks the new code, and prints the errors that are left, such as a `match` that does not cover a new member of `NetError`. The exit code is then 1.
 * Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.
-* It changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
+* For 0.4, it changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, `with a: B:` changes, too. So look at the changes before `--write`.
 
 ### A session
 

@@ -1126,7 +1126,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
         g.show!(v.t, v.r, false)
       g.o!("call $rt_show_add(l {l.addr})")
       return ()
-  var v = expr_ty(&g, p, a.value, t)?
+  var v = expr_ty(&g, p, a.value, if t == DURATION and (a.op == "*=" or a.op == "/=") then INT else t)?
   if a.op == "=":
     let n = a.target.kind
     if n is Name:
@@ -1719,7 +1719,7 @@ fn unary(g: inout Gen, p: Prog, u: ast.Un, w: Int, pos: Pos) -> V | Error:
       let n = a.kind
       return number(&g, "-" + n.text, w, pos) if n is ast.Num
       let v = expr(&g, p, a, w)?
-      if not g.ts.is_int(v.t) and not g.float(v.t):
+      if not g.ts.is_int(v.t) and v.t != DURATION and not g.float(v.t):
         return fail("E100", pos, "`-` needs a number, not `" + g.ts.show(v.t) + "`")
       return checked(&g, p, v.t, "sub", U8('_'), "0", v.r, pos) if not g.float(v.t)
       let r = g.op!(emit.class_of(v.t), "neg " + v.r)
@@ -2247,7 +2247,7 @@ fn digits(s: Str) -> Digits:
   d
 
 fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
-  let whole = literal.replace("_", "")
+  let whole = literal.replace("_", "").replace("ns", "")
   let neg = whole.starts_with("-")
   let s = whole[(if neg then 1 else 0)..]
   let t = number_kind(g, literal, w)
@@ -2272,6 +2272,7 @@ fn number(g: inout Gen, literal: Str, w: Int, pos: Pos) -> V | Error:
 
 # The type of a number where `w` is expected
 fn number_kind(g: Gen, s: Str, w: Int) -> Int:
+  return DURATION if s.ends_with("ns")
   let float = not s.starts_with("0x") and not s.starts_with("-0x") and (s.contains(".") or s.contains("e") or s.contains("E"))
   if w >= 0:
     for m in g.ts.members(w):
@@ -2788,7 +2789,7 @@ fn binary(g: inout Gen, p: Prog, b: ast.Bin, want: Int, pos: Pos) -> V | Error:
     let left = b.sides[0].kind
     return joined_sum(&g, p, b, pos) if left is ast.Bin and left.op == "+" and (is_text(b.sides[1]) or adds_text(b.sides[0]))
   let compares = is_comparison(o)
-  let w = if want >= 0 and not compares and (g.ts.is_int(max(want, 0)) or g.float(want)) then want else ANY
+  let w = if want >= 0 and not compares and (g.ts.is_int(max(want, 0)) or want == DURATION or g.float(want)) then want else ANY
   let s = both(&g, p, b.sides[0], b.sides[1], w, false)?
   let x = s[0]
   let y = s[1]
@@ -2912,7 +2913,7 @@ fn compare(g: inout Gen, o: Str, x: V, y: V, pos: Pos) -> V | Error:
   var r = ""
   if g.float(t):
     r = g.flag!("c{name}{emit.class_of(t)} {x.r}, {y.r}")
-  else if g.ts.is_int(t) or t == CHAR or t == BOOL:
+  else if g.ts.is_int(t) or t == DURATION or t == CHAR or t == BOOL:
     let sign = if eq then "" else (if g.ts.all[t].flag then "s" else "u")
     r = g.flag!("c{sign}{name}l {x.r}, {y.r}")
   else if t == STR and not eq:
@@ -2937,6 +2938,17 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     if g.ts.is_cap(v.t) or g.ts.show(v.t).starts_with("limited "):
       let side = if v.r == x.r then "left" else "right"
       return fail("E100", pos, "`{o}` needs values, but its {side} side is a capability (`" + g.ts.show(v.t) + "`). Call one of its functions there")
+  if x.t == DURATION or y.t == DURATION:
+    let gives = match o:
+      "+" | "-" | "%" | "+%" | "-%" if x.t == y.t -> DURATION
+      "*" if x.t == INT or y.t == INT -> DURATION
+      "/" if y.t == INT -> DURATION
+      "/" if x.t == y.t -> INT
+      _ -> ANY
+    let hint = if x.t == y.t then "" else if o == "+" or o == "-" then "; " + types.TO_TIME else ""
+    return fail("E100", pos, "`{o}` does not work on `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`" + hint) if gives == ANY
+    let v = arith(&g, p, o, V(t: INT, r: x.r), V(t: INT, r: y.r), pos)?
+    return V(t: gives, r: v.r)
   if not g.ts.same(x.t, y.t):
     return fail("E100", pos, "`{o}` needs two values of one type, not `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`")
   let t = x.t
@@ -3476,7 +3488,7 @@ struct Value:
   fn member(self, g: Gen, ms: [Int]) -> Int:
     for m in ms:
       let hit = match self.lit.kind:
-        n: ast.Num -> g.float(m) or g.ts.is_int(m) and not is_float(n.text)
+        n: ast.Num -> g.float(m) or (if n.text.ends_with("ns") then m == DURATION else g.ts.is_int(m) and not is_float(n.text))
         ast.Text -> m == STR
         ast.Chr -> m == CHAR
         _ -> m == BOOL
@@ -3661,7 +3673,7 @@ fn pattern_value(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
   refused
 fn literal_type(e: Expr) -> Int:
   match e.kind:
-    n: ast.Num -> if is_float(n.text) then DOUBLE else INT
+    n: ast.Num -> if n.text.ends_with("ns") then DURATION else if is_float(n.text) then DOUBLE else INT
     ast.Text -> STR
     ast.Chr -> CHAR
     _ -> BOOL
@@ -5534,7 +5546,7 @@ fn method(g: inout Gen, p: Prog, e: ast.Member, types: [Int], args: [ast.Arg], a
     UNION -> "union_"
     CHAN -> "chan_"
     LIST -> "list_"
-    INTEGER -> "int_"
+    INTEGER if t != DURATION or m == "add" or m == "sub" -> "int_"
     _ -> if t == STR then "str_" else ""
   return no_function(g, t, m, pos) if prefix == ""
   let v = g.read!(l)
@@ -5686,7 +5698,7 @@ fn sandbox_method(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], mem: L
     if a.label != "":
       return fail("E118", a.value.pos, "`run` has no parameter `{a.label}`; it has `memory` and `time`") if a.label != "memory" and a.label != "time"
       all.push!(a)
-  for d in [["memory", str(64.mb)], ["time", str(1.s)]]:
+  for d in [["memory", str(64.mb)], ["time", "{1.s / 1.ns}ns"]]:
     if not all.any(a => a.label == d[0]):
       all.push!(ast.Arg(label: d[0], value: Expr(pos: pos, kind: ast.Num(text: d[1]))))
   let at = plain[1].value.pos
@@ -5808,7 +5820,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     marked(m, false, amp, pos)?
     let a = g.load!(t, l.addr)
     return ast_method(&g, p, a, m, args, pos)
-  if i.kind == INTEGER and i.n == 64:
+  if i.kind == INTEGER and i.n == 64 and t != DURATION:
     let op = match m:
       "count_ones" -> "popcnt "
       "trailing_zeros" -> "ctz "
@@ -6457,7 +6469,7 @@ fn intrinsic(g: inout Gen, p: Prog, name: Str, types: [Int], args: [ast.Arg]) ->
       let f = expr(&g, p, args[0].value, ANY)?
       let bytes = expr_ty(&g, p, args[1].value, STR)?
       let memory = expr_ty(&g, p, args[2].value, INT)?
-      let time = expr_ty(&g, p, args[3].value, INT)?
+      let time = expr_ty(&g, p, args[3].value, DURATION)?
       let out = changed(&g, p, args[4].value)?
       var main = std_fn(p, "sandbox_main").expect("the prelude has it")
       main.names = p.funs[main.fun].generics.map(n => n.s)
@@ -6609,7 +6621,7 @@ fn eval_args(g: inout Gen, p: Prog, types: [Int], args: [ast.Arg], want: Int, po
   return fail("E105", pos, "write what the code may use: `caps: []`, which is nothing") if not sealed
   for d in EVAL_LIMITS:
     if not reader.any(out, a => a.label == d.name):
-      out.push!(ast.Arg(label: d.name, value: Expr(pos: pos, kind: ast.Num(text: str(d.most)))))
+      out.push!(ast.Arg(label: d.name, value: Expr(pos: pos, kind: ast.Num(text: d.most))))
   out.push!(ast.Arg(label: "takes", value: literal_of(pos, names.join("\n"))))
   out.push!(ast.Arg(label: "gives", value: literal_of(pos, result)))
   out.push!(ast.Arg(label: "types", value: literal_of(pos, made.values().join("\n"))))
@@ -6621,8 +6633,8 @@ fn literal_of(pos: Pos, s: Str) -> Expr:
 # What `eval` allows if the call does not say it: bytes, calls and rounds of loops, and nanoseconds
 struct EvalLimit:
   name: Str
-  most: Int
-const EVAL_LIMITS = [EvalLimit(name: "max_bytes", most: 16.mb), EvalLimit(name: "fuel", most: 1000000), EvalLimit(name: "timeout", most: 1.s)]
+  most: Str
+const EVAL_LIMITS = [EvalLimit(name: "max_bytes", most: "16777216"), EvalLimit(name: "fuel", most: "1000000"), EvalLimit(name: "timeout", most: "1000000000ns")]
 struct EvalCall:
   t: Int
   args: [ast.Arg]
@@ -6753,10 +6765,12 @@ fn failed(g: inout Gen, p: Prog, what: Str, op: Str, sides: [V], pos: Pos):
 # `Int(x)` and the like
 fn cast(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], pos: Pos) -> V | Error:
   let t = types.prim(n.s)
-  if t < 0 or not g.ts.is_int(t) and not g.float(t) and t != CHAR:
+  if t < 0 or not g.ts.is_int(t) and not g.float(t) and t != CHAR and t != DURATION:
     return fail("E101", n.pos, "no function named `" + n.s + "`")
   takes(1, args, n.s, pos)?
   let v = expr(&g, p, args[0].value, ANY)?
+  return fail("E100", pos, types.TO_NUMBER) if v.t == DURATION
+  return fail("E100", pos, types.TO_TIME) if t == DURATION
   let from = g.ts.all[v.t]
   let to = g.ts.all[t]
   let class = emit.class_of(t)
@@ -7568,7 +7582,7 @@ fn choices(g: Gen, t: Int, words: [Str], at: inout Int, out: inout [U64]) -> Boo
   let w = words.get(at) else:
     return false
   at += 1
-  if g.ts.is_int(t):
+  if g.ts.is_int(t) or t == DURATION:
     let minus = w.starts_with("-")
     var n: U64 = 0
     for k in Int(minus)..w.len():
@@ -8019,7 +8033,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
         g.o!("ret")
         close_export(&g, "function {sym}()")
       let proof = proof_data(&g, p, tests[i], m)
-      table += "l {d}, l {sym}, l {kind}, l {proof}, l {fakes}, l {str(prog.time_of(p, tests[i]))}, "
+      table += "l {d}, l {sym}, l {kind}, l {proof}, l {fakes}, l {prog.time_of(p, tests[i]) / 1.ns}, "
     drain(&g, p)?
     if entry == TESTS:
       let n = str(tests.len())

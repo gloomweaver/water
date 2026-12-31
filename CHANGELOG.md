@@ -5,6 +5,12 @@ fixes things.
 
 ## Unreleased
 
+* **Times have a type:** `10.s`, `clock.now()`, timeouts and the times of files are a `Duration` and no `Int` any more, so `clock.sleep(64.kb)` and `clock.sleep(5)` do not compile. `n * 1.ms` makes a time
+  of a number, and `t / 1.ms` a number of a time. There are new units: `1.ns`, `5.m` and `2.h`. A time prints as `1m 30s`, `"1m 30s".parse_duration()` reads that, and `std.cli`, `std.log` and `@json`
+  take times too. Sizes such as `16.mb` stay an `Int`. `max_age` of `http.Cookie` was in seconds and is a `Duration` too. `water migrate 0.6` changes old code.
+  See [docs/syntax.md](docs/syntax.md#times-duration).
+* Units work in patterns: `10.s ->` and `16.mb ->` were syntax errors.
+* `--help` of a `command` shows the default of a time as `5s`.
 * **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
   holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
 * **`water test --changed`** runs only the tests that the last changes reach, and those that did not pass the last time. The compiler knows from the program what each test uses, so you list

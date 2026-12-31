@@ -1,5 +1,6 @@
 # `water migrate 0.4`: brings code of an older version to this one. Each version that breaks programs has a module of its own, such as
-# `from_0_4`, with a function `find`. It gets all files and says what to change, again and again until it finds nothing more.
+# `from_0_4`, with a function `find`. It gets all files and says what to change, again and again until it finds nothing more. One that
+# needs the types also gets what the checker says about the files.
 #
 # A new version 0.N needs a line for 0.N-1 in `find`, also if nothing has to change, and its number in `VERSIONS`. A test looks for that.
 # Then `water migrate 0.4` goes through all steps from there on. The reader has to go on reading what a step looks for.
@@ -7,28 +8,33 @@ import driver
 import lsp
 import change
 import reader
+import types
+import notes
 import from_0_4
 import from_0_5
+import from_0_6
 
 # From the oldest one on
-const VERSIONS = ["0.4", "0.5"]
-fn find(version: Str, all: [change.File]) -> [change.Found]:
+const VERSIONS = ["0.4", "0.5", "0.6"]
+fn find(version: Str, all: [change.File], limit: Duration, sys: cap driver.System) -> [change.Found]:
   match version:
     "0.4" -> from_0_4.find(all)
     "0.5" -> from_0_5.find(all)
-    _ -> []
+    "0.6" -> from_0_6.find(all, facts(all, limit))
+    _ -> all.map(f => change.Found())
 
 const USAGE = "usage: water migrate VERSION [--write] [file.water...]\n\n  Shows what this version of Water changes in code of an older one, such as 0.4, and lists what it cannot change by itself.\n  --write makes the changes. Without files, it takes all of the project around this folder, with its `libs`."
 
 # Prints what changes, and makes the changes with `--write`. `now` is the version of this compiler, and `limit` is for macros, which run
 # when the new code is checked.
-fn run(given: [Str], now: Str, limit: Int, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+fn run(given: [Str], now: Str, limit: Duration, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   let writes = given.contains("--write")
   let words = given.filter(x => x != "--write")
   return IoError(msg: USAGE) if words.is_empty() or words.any(x => x.starts_with("-"))
   let parts = words[0].split(".")
   let version = parts[0..min(2, parts.len())].join(".")
-  if now.starts_with(version + "."):
+  # The step for the version that is out is there before the next one is.
+  if now.starts_with(version + ".") and not VERSIONS.contains(version):
     io.print("this is Water {now}, so there is nothing to change")
     return 0
   let first = VERSIONS.position(v => v == version) else:
@@ -49,7 +55,7 @@ fn run(given: [Str], now: Str, limit: Int, io: cap Stdio, sys: cap driver.System
         io.print(driver.show(p, text, e))
         bad += 1
   for v in VERSIONS[first..]:
-    files = step(v, files, &notes)?
+    files = step(v, files, limit, &notes)?
   var changed = 0
   var open = Map<Str, Str>()
   for i in 0..files.len():
@@ -87,11 +93,11 @@ struct Seen:
   note: change.Note
 
 # All changes of one version
-fn step(version: Str, all: [change.File], notes: inout [Seen]) -> [change.File] | IoError:
+fn step(version: Str, all: [change.File], limit: Duration, notes: inout [Seen], sys: cap driver.System) -> [change.File] | IoError:
   var files = all
   # Each round can be about what the one before has made, such as an `arena` in another one.
   for _ in 0..200:
-    let found = find(version, files)
+    let found = find(version, files, limit)
     var changed = false
     for i in 0..files.len():
       continue if found[i].changes.is_empty()
@@ -110,16 +116,49 @@ fn step(version: Str, all: [change.File], notes: inout [Seen]) -> [change.File] 
       return files
   IoError(msg: "this does not end. It is a bug in `water migrate`, and nothing was changed")
 
+# What the checker says about each file. Of a file that several programs import, every program can know something else.
+fn facts(files: [change.File], limit: Duration, sys: cap driver.System) -> Map<Str, from_0_6.Facts>:
+  var out = Map<Str, from_0_6.Facts>()
+  var open = Map<Str, Str>()
+  for f in files:
+    open.set!(f.path, f.text)
+    out.set!(f.path, from_0_6.Facts())
+  var done = Map<Str, Bool>()
+  for f in in_order(files):
+    continue if done.has(f.path) and not f.text.contains("\ntest \"")
+    let x = driver.look_at(f.path, lsp.root_of(f.path, f.text, open), [], limit, open, false, None, true)
+    for i in 0..x.l.sources.len():
+      let path = x.l.sources[i].path
+      done.set!(path, true)
+      if out.has(path):
+        var mine = out[path]
+        for e in x.g.notes.errors:
+          if e.pos.file == i and not mine.errors.any(o => o.pos == e.pos):
+            mine.errors.push!(e)
+        out.set!(path, mine)
+    for v in x.g.notes.values.entries:
+      let pos = notes.pos_of(v.key)
+      let path = x.l.sources[pos.file].path
+      if out.has(path):
+        out[path].values.set!(change.key(pos), from_0_6.Value(time: v.value.t == types.DURATION, inside: holds_time(x.g.ts, v.value.t), turn: v.value.turn))
+  out
+fn holds_time(ts: types.Types, t: Int) -> Bool:
+  let k = ts.kind(t)
+  (k == types.LIST or k == types.UNION) and ts.all[t].parts.any(p => p == types.DURATION or holds_time(ts, p))
+# Programs come first, because a check covers what a file imports.
+fn in_order(files: [change.File]) -> [change.File]:
+  let programs = files.filter(f => f.text.starts_with("fn main(") or f.text.contains("\nfn main("))
+  var all = programs
+  all.append!(files.filter(f => not programs.any(p => p.path == f.path)))
+  all
+
 # The errors in the new code, each one once
-fn wrong(files: [change.File], open: Map<Str, Str>, limit: Int, sys: cap driver.System) -> [Str]:
+fn wrong(files: [change.File], open: Map<Str, Str>, limit: Duration, sys: cap driver.System) -> [Str]:
   var out: [Str] = []
   # A check covers what a file imports, except for the tests there. So programs come first, and most of the others need no check of
   # their own.
   var done = Map<Str, Bool>()
-  let programs = files.filter(f => f.text.starts_with("fn main(") or f.text.contains("\nfn main("))
-  var all = programs
-  all.append!(files.filter(f => not programs.any(p => p.path == f.path)))
-  for f in all:
+  for f in in_order(files):
     continue if done.has(f.path) and not f.text.contains("\ntest \"")
     let x = driver.look(f.path, lsp.root_of(f.path, f.text, open), [], limit, open, false, None)
     for used in x.l.sources:

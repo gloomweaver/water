@@ -166,6 +166,7 @@ A test runs with 200 inputs, or until it fails.
 | Type | Values |
 | --- | --- |
 | `Int` | small ones often, and also some with all 64 bits. Negative ones too |
+| `Duration` | the same as nanoseconds |
 | smaller integers | the same, but only the lowest bits are kept |
 | `F64`, `F32` | up to a million, in steps of an eighth. Never NaN or infinite |
 | `Bool`, `Char` | |
@@ -309,7 +310,7 @@ What a test can do with its fakes. `new` makes one more, for two folders that kn
 | `FakeNet` | `new()` | `on("example.com:80", reply)` answers, `visit(port, data)` connects to a server, `sent(address)` is what the program wrote |
 | `FakeStdio` | `new(input)` | `input(text)` is what somebody types next, `out()` and `err()` give all that was printed |
 | `FakeLog` | `new()` | `entries()`, and `lines()`, a text for each: `"INFO order paid order=17"`. For [`std.log`](library.md#logging) |
-| `FakeClock` | `new(ns)` | `advance(ns)` |
+| `FakeClock` | `new(now)` | `advance(time)` |
 | `FakeEnv` | `new(args)` | `set(name, value)`, `set_args(args)` |
 | `FakeRand` | `new(seed)` | gives the same numbers for the same seed |
 
@@ -525,7 +526,7 @@ fn load_all(urls: [Str], clock: cap Clock):
 
 test "at most two at once":
   orders 100:
-    let clock = test.FakeClock.new(0)
+    let clock = test.FakeClock.new(0.s)
     load_all(["a", "b", "c", "d", "e", "f"], clock)
     assert clock.now() == 3.s
 ```

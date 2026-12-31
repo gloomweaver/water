@@ -592,7 +592,7 @@ fn close(out: inout Str, n: Int, depth: Int, end: Str):
 #   note.to_json()           # {"id":1,"text":"hi","tags":[],"createdAt":null}
 #   Note.from_json(text)?    # a Note, or a JsonErr that says what is wrong and where
 #
-# - The types are `Str`, `Bool`, `Int`, `F64`, `Json` for anything, structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these.
+# - The types are `Str`, `Bool`, `Int`, `F64`, `Duration` as a text such as `"1h 30m"`, `Json` for anything, structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these.
 # - A map is an object. Its keys come in the order in which the map has them, which is the one in which they were added.
 # - A key that is missing gives the default of the field, or None for a `T?`. Without either it is an error. Keys without a field are skipped.
 # - `@key("name")` gives a field another name. `@skip` leaves a field out, and so does `private`. If such a field has no default, there is no
@@ -897,6 +897,10 @@ struct Writer:
         )
         self.text!("\"")
       "Int" -> self.part!(v)
+      "Duration":
+        self.text!("\"")
+        self.part!(v)
+        self.text!("\"")
       "Bool":
         self.named!(quote:
           if $v then "true" else "false"
@@ -968,6 +972,9 @@ fn read_code(ty: [Ast], what: Str) -> Ast:
     "Int":
       quote:
         read_int(v, text, $what)?
+    "Duration":
+      quote:
+        read_duration(v, text, $what)?
     "F64":
       quote:
         read_float(v, text, $what)?
@@ -997,7 +1004,7 @@ fn type_name(ty: [Ast]) -> Str:
   let last = ty[ty.len() - 1]
   let in_module = ty.len() == 3 and ty[0].kind() == "ident" and is_op(ty[1], ".")
   if last.kind() != "ident" or ty.len() != 1 and not in_module:
-    Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Json`, structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these")
+    Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Duration`, `Json`, structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these")
   last.text()
 
 fn read_text(t: Token, text: Str, what: Str) -> Str | JsonErr:
@@ -1010,6 +1017,11 @@ fn read_int(t: Token, text: Str, what: Str) -> Int | JsonErr:
   return error_at(text, t.start, what + " must be a whole number") if t.kind != 'i'
   text[t.start..t.end].parse_int() else:
     return error_at(text, t.start, what + " is too large")
+fn read_duration(t: Token, text: Str, what: Str) -> Duration | JsonErr:
+  let bad = what + " must be a time such as \"1h 30m\" or \"250ms\""
+  return error_at(text, t.start, bad) if t.kind != 's'
+  unescape(text[t.start..t.end]).parse_duration() else:
+    return error_at(text, t.start, bad)
 fn read_float(t: Token, text: Str, what: Str) -> F64 | JsonErr:
   return error_at(text, t.start, what + " must be a number") if t.kind != 'i' and t.kind != 'f'
   finite(text[t.start..t.end]) else:

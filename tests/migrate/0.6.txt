@@ -1,0 +1,184 @@
+# What `water migrate 0.6` makes of code, as in 0.4.txt
+=== a default of a field
+struct Retry:
+  every: Int = 250.ms
+  most: Int = 0
+fn main(io: cap Stdio, clock: cap Clock):
+  let r = Retry()
+  io.print("{r.every}")
+--- new
+struct Retry:
+  every: Int = 250.ms / 1.ns
+  most: Int = 0
+fn main(io: cap Stdio, clock: cap Clock):
+  let r = Retry()
+  io.print("{r.every}")
+=== a number for the clock, and a time for a function that takes a number
+const WAIT = 5.s
+fn pause(ns: Int, clock: cap Clock):
+  clock.sleep(ns)
+fn main(io: cap Stdio, clock: cap Clock):
+  pause(WAIT / 1_000_000_000)
+  pause(WAIT)
+--- new
+const WAIT = 5.s
+fn pause(ns: Int, clock: cap Clock):
+  clock.sleep(ns * 1.ns)
+fn main(io: cap Stdio, clock: cap Clock):
+  pause(WAIT / 1.s)
+  pause(WAIT / 1.ns)
+=== a stand-in for the clock
+cap Beat:
+  fn wait(ns: Int)
+fn late(a: Int, clock: cap Clock) -> Bool:
+  clock.now() > a
+fn main(io: cap Stdio):
+  with clock = Clock:
+    fn now() -> Int:
+      5
+    fn monotonic() -> Int:
+      let x = 5.s
+      x + 7
+    fn sleep(ns: Int):
+      ()
+  io.print(str(late(5)))
+--- new
+cap Beat:
+  fn wait(ns: Int)
+fn late(a: Int, clock: cap Clock) -> Bool:
+  clock.now() > a * 1.ns
+fn main(io: cap Stdio):
+  with clock = Clock:
+    fn now() -> Duration:
+      5.ns
+    fn monotonic() -> Duration:
+      let x = 5.s
+      x + 7.ns
+    fn sleep(ns: Duration):
+      ()
+  io.print(str(late(5)))
+=== what the clock gives, computed with
+fn half(clock: cap Clock) -> Int:
+  let a = clock.now()
+  let b = a / 2
+  b + 1
+fn took(clock: cap Clock) -> Int:
+  let start = clock.monotonic()
+  (clock.monotonic() - start) / 1_000_000
+fn main(io: cap Stdio, clock: cap Clock):
+  io.print("{half()} {took()}")
+--- new
+fn half(clock: cap Clock) -> Int:
+  let a = clock.now()
+  let b = a / 2
+  (b + 1.ns) / 1.ns
+fn took(clock: cap Clock) -> Int:
+  let start = clock.monotonic()
+  (clock.monotonic() - start) / 1.ms
+fn main(io: cap Stdio, clock: cap Clock):
+  io.print("{half()} {took()}")
+=== numbers next to a time
+fn main(io: cap Stdio, clock: cap Clock):
+  var left = 10.s
+  var sum = 3
+  left -= 100
+  sum += clock.now()
+  let us = left / 1000 / 1000 * 1000
+  if left > 0 and left % 1_000 == 0 or sum + 3 < clock.now():
+    clock.sleep(if sum > 3 then 5 else 6)
+  clock.sleep(1500 * 1_000_000)
+  clock.sleep(-5_000)  # none
+  clock.sleep(sum + 4)
+  clock.sleep(sum * 2)
+  io.print("{us}" + str(-left))
+--- new
+fn main(io: cap Stdio, clock: cap Clock):
+  var left = 10.s
+  var sum = 3
+  left -= 100.ns
+  sum += clock.now() / 1.ns
+  let us = left / 1000 / 1000 * 1000
+  if left > 0.s and left % 1.us == 0.s or (sum + 3) * 1.ns < clock.now():
+    clock.sleep(if sum > 3 then 5.ns else 6.ns)
+  clock.sleep(1500 * 1.ms)
+  clock.sleep(-5.us)  # none
+  clock.sleep((sum + 4) * 1.ns)
+  clock.sleep(sum * 2 * 1.ns)
+  io.print("{us / 1.ns}" + str(-left / 1.ns))
+=== times in texts keep printing their nanoseconds
+fn f(total: Int, io: cap Stdio):
+  io.print("{total % 1.s} {total / 1.s} {total}")
+fn g(io: cap Stdio, clock: cap Clock):
+  let a = clock.now()
+  io.print("{a % 1.s} {a} x {str(a)} {str(a, 3)} {a + 5}")
+fn main(io: cap Stdio, clock: cap Clock):
+  f(3)
+  g()
+--- new
+fn f(total: Int, io: cap Stdio):
+  io.print("{total * 1.ns % 1.s / 1.ns} {total * 1.ns / 1.s} {total}")
+fn g(io: cap Stdio, clock: cap Clock):
+  let a = clock.now()
+  io.print("{a % 1.s / 1.ns} {a / 1.ns} x {str(a / 1.ns)} {str(a / 1.ns, 3)} {(a + 5.ns) / 1.ns}")
+fn main(io: cap Stdio, clock: cap Clock):
+  f(3)
+  g()
+=== times in a list print differently
+fn main(io: cap Stdio):
+  let left = 10.s
+  let all = [1.s, 2.s]
+  io.print("{all} {max(left, 5)}")
+--- new
+fn main(io: cap Stdio):
+  let left = 10.s
+  let all = [1.s, 2.s]
+  io.print("{all} {max(left, 5.ns) / 1.ns}")
+--- says
+Look at these places yourself:
+  a.water:4: the times in this print as `1.5s` now, not as their nanoseconds
+=== a cookie counts in seconds
+import std.http
+
+fn main(io: cap Stdio):
+  let minutes = 5
+  let a = http.Cookie(name: "a", value: "b", max_age: 3600)
+  let b = http.Cookie(name: "a", value: "b", max_age: minutes * 60)
+  io.print(a.name + b.name)
+--- new
+import std.http
+
+fn main(io: cap Stdio):
+  let minutes = 5
+  let a = http.Cookie(name: "a", value: "b", max_age: 3600.s)
+  let b = http.Cookie(name: "a", value: "b", max_age: minutes * 60 * 1.s)
+  io.print(a.name + b.name)
+=== a type with the same name
+struct Duration:
+  s: Int
+fn main(io: cap Stdio):
+  io.print(str(Duration(s: 5).s))
+--- new
+struct Duration:
+  s: Int
+fn main(io: cap Stdio):
+  io.print(str(Duration(s: 5).s))
+--- says
+The new code has errors, which need you:
+  a.water:1:8: error[E122]: `Duration` is built in
+    struct Duration:
+           ^
+  a.water:4:16: error[E100]: a number becomes a time with a unit, as in `n * 1.ms`
+      io.print(str(Duration(s: 5).s))
+                   ^
+=== new code stays
+fn main(io: cap Stdio, clock: cap Clock):
+  let start = clock.monotonic()
+  clock.sleep(20.ms)
+  let took = (clock.monotonic() - start) / 1.ms
+  io.print("{took} {1.s / 1.us}")
+--- new
+fn main(io: cap Stdio, clock: cap Clock):
+  let start = clock.monotonic()
+  clock.sleep(20.ms)
+  let took = (clock.monotonic() - start) / 1.ms
+  io.print("{took} {1.s / 1.us}")

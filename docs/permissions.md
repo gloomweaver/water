@@ -269,7 +269,7 @@ fn main(io: cap Stdio, eval: cap Eval):
 | --- | --- | --- |
 | `fuel` | 1,000,000 | one for each call and each round of a loop, so the same code with the same values always stops at the same point |
 | `arena: Arena.limit(max_bytes: N)` | 16 MiB | all memory that the code takes |
-| `timeout` | 1 s | time on the clock in nanoseconds, for compiling and for running, each on its own |
+| `timeout` | 1 s | time on the clock, for compiling and for running, each on its own |
 
 A limit that is reached gives `EvalError.OutOfFuel`, `OutOfMemory` or `TimedOut`. `Invalid` has `msg` and `line` for code that does not compile or has another type, and `Crashed` a `msg` for a failed assertion, an index out of range and the like.
 

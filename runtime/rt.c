@@ -908,6 +908,25 @@ static void show_number(uint64_t v, int minus) {
 }
 void rt_show_int(int64_t v) { show_number(v < 0 ? -(uint64_t)v : (uint64_t)v, v < 0); }
 void rt_show_uint(uint64_t v) { show_number(v, 0); }
+static void show_part(uint64_t v, uint64_t one, const char *unit) {
+  show_number(v / one, 0);
+  uint64_t rest = v % one;
+  if (rest) { put(".", 1); while (rest) { one /= 10; char c = '0' + rest / one; put(&c, 1); rest %= one; } }
+  put(unit, strlen(unit));
+}
+// `1h 2m 3.5s`, `250ms` or `-2m`
+void rt_show_span(int64_t t) {
+  uint64_t v = t < 0 ? -(uint64_t)t : (uint64_t)t;
+  if (t < 0) put("-", 1);
+  if (!v) { put("0s", 2); return; }
+  if (v < 1000) { show_part(v, 1, "ns"); return; }
+  if (v < 1000000) { show_part(v, 1000, "us"); return; }
+  if (v < 1000000000) { show_part(v, 1000000, "ms"); return; }
+  uint64_t h = v / 3600000000000, m = v / 60000000000 % 60, s = v % 60000000000;
+  if (h) { show_part(h, 1, "h"); if (m || s) put(" ", 1); }
+  if (m) { show_part(m, 1, "m"); if (s) put(" ", 1); }
+  if (s) show_part(s, 1000000000, "s");
+}
 void rt_show_bool(int64_t v) { rt_show_lit(v ? "true" : "false"); }
 // The shortest text that gives the same number back. Exponents only for very large and small numbers.
 static void show_float(double v, int is32) {

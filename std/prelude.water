@@ -89,7 +89,7 @@ error SandboxError:
   # The system has none, so nothing ran.
   NoSandbox
 
-fn sandbox_run<F, V, R>(value: V, job: F, memory: Int, time: Int) -> R | SandboxError:
+fn sandbox_run<F, V, R>(value: V, job: F, memory: Int, time: Duration) -> R | SandboxError:
   var out = ""
   let state = __box_run<Int, F, V, R>(job, __send<Str>(value), memory, time, &out)
   return SandboxError.OutOfMemory if state == 1
@@ -128,15 +128,15 @@ struct File:
   fn number(self) -> Int:
     -1 - self.id
 
-# Times are in nanoseconds since 1970, or 0 if the system does not know them. `device` and `inode` together are the same for two paths
+# Times count from 1970, and are 0 if the system does not know them. `device` and `inode` together are the same for two paths
 # only if both lead to the same file.
 struct FileInfo:
   size: Int
   is_dir: Bool
-  modified: Int
+  modified: Duration
   is_file: Bool = false
-  accessed: Int = 0
-  created: Int = 0
+  accessed: Duration = 0.s
+  created: Duration = 0.s
   device: Int = 0
   inode: Int = 0
 
@@ -215,12 +215,12 @@ struct Stream:
 
 # The time, for reading, measuring and waiting
 cap Clock:
-  # Nanoseconds since 1970. Somebody can set this clock back.
-  fn now() -> Int
-  # Nanoseconds since some moment. It never goes back, so it is the one for measuring.
-  fn monotonic() -> Int
-  # Waits for this many nanoseconds.
-  fn sleep(ns: Int)
+  # The time since 1970. Somebody can set this clock back.
+  fn now() -> Duration
+  # The time since some moment. It never goes back, so it is the one for measuring.
+  fn monotonic() -> Duration
+  # Waits for this time.
+  fn sleep(t: Duration)
 
 # An open connection. `peer` is the address of the other side, such as `127.0.0.1:5123`.
 struct Conn:
@@ -266,16 +266,16 @@ struct Packet:
 
 # TCP and UDP. Only what goes through `connect_tls` is encrypted. A connection stays open until `close`, also when nothing refers to it any more.
 cap Net:
-  # Tries every address of the host. `timeout` in nanoseconds limits connecting, and later each `read` and `write`. With 0
+  # Tries every address of the host. `timeout` limits connecting, and later each `read` and `write`. With `0.s`
   # they wait forever. Looking up the name has no limit.
-  fn connect(host: Str, port: Int, timeout: Int) -> Conn | NetError
+  fn connect(host: Str, port: Int, timeout: Duration) -> Conn | NetError
   # The same, and encrypted: reads and writes give and take the plain text. The host has to prove its name with a certificate that
   # the system trusts, or nothing is sent and the error is `Untrusted`.
-  fn connect_tls(host: Str, port: Int, timeout: Int) -> Conn | NetError
+  fn connect_tls(host: Str, port: Int, timeout: Duration) -> Conn | NetError
   # `127.0.0.1` can be reached from this computer only, `0.0.0.0` from everywhere. With port 0 the system picks one.
   fn listen(host: Str, port: Int) -> Listener | NetError
   # Waits for the next connection. `timeout` limits its reads and writes. None after `stop`.
-  fn accept(l: Listener, timeout: Int) -> Conn? | NetError
+  fn accept(l: Listener, timeout: Duration) -> Conn? | NetError
   # Waits for some bytes and returns at most `max` of them. An empty text means that the other side has finished.
   fn read(c: Conn, max: Int) -> Str | NetError
   # Sends everything.
@@ -296,8 +296,8 @@ cap Net:
   # Sends one message. Around 1,200 bytes usually arrive in one piece; the system refuses more than about 65,000. Looks up the
   # host each time.
   fn send_to(s: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError
-  # Waits for the next message, at most `timeout` nanoseconds, or forever with 0. None when the time is up.
-  fn receive(s: UdpSocket, timeout: Int) -> Packet? | NetError
+  # Waits for the next message, at most `timeout`, or forever with `0.s`. None when the time is up.
+  fn receive(s: UdpSocket, timeout: Duration) -> Packet? | NetError
   # Also wakes tasks that wait in `receive`, with an error.
   fn close_udp(s: UdpSocket)
 
@@ -346,8 +346,8 @@ cap Proc:
   # Writes this to the input of the program.
   fn send(c: Child, data: Str) -> () | ProcError
   # At most `max` bytes of what it writes. An empty text means that it writes no more, and None that nothing came within
-  # `ns` nanoseconds.
-  fn receive(c: Child, max: Int, ns: Int) -> Str? | ProcError
+  # `wait`.
+  fn receive(c: Child, max: Int, wait: Duration) -> Str? | ProcError
   # Stops the program if it still runs, and returns its code.
   fn stop(c: Child) -> Int
   # Ends this program at once. Nothing that waits is finished first.
@@ -366,7 +366,7 @@ struct EvalJob:
   values: Str
   max_bytes: Int
   fuel: Int
-  timeout: Int  # in nanoseconds
+  timeout: Duration
 
 # Why `eval` has no result
 error EvalError:
@@ -389,7 +389,7 @@ error EvalError:
 #
 # The compiler turns `env`, `caps` and `arena` into the parameters here. It also adds the limits that are left out: 16 MiB, 1,000,000 and
 # one second.
-fn eval<T>(code: Str, takes: Str, gives: Str, types: Str, values: Str, max_bytes: Int, fuel: Int, timeout: Int, sys: cap Eval) -> T | EvalError:
+fn eval<T>(code: Str, takes: Str, gives: Str, types: Str, values: Str, max_bytes: Int, fuel: Int, timeout: Duration, sys: cap Eval) -> T | EvalError:
   let reply = sys.run(EvalJob(code: code, takes: takes, gives: gives, types: types, values: values, max_bytes: max_bytes, fuel: fuel, timeout: timeout))?
   let v = __take<T>(reply, max_bytes)
   return EvalError.Crashed(msg: "the answer cannot be read") if not __take_ok<Bool>()
@@ -706,24 +706,24 @@ fn native_FfiUnsafe_bytes(p: CPtr, n: Int) -> [U8]:
     __ffi_bytes<()>(p, n, &out)
   out
 
-fn native_Clock_now() -> Int:
-  __clock_now<Int>()
+fn native_Clock_now() -> Duration:
+  __clock_now<Duration>()
 
-fn native_Clock_monotonic() -> Int:
-  __clock_mono<Int>()
+fn native_Clock_monotonic() -> Duration:
+  __clock_mono<Duration>()
 
-fn native_Clock_sleep(ns: Int):
-  __clock_sleep<()>(ns)
+fn native_Clock_sleep(t: Duration):
+  __clock_sleep<()>(t)
 
 fn net_conn(id: Int) -> Conn:
   Conn(id: id, peer: __net_peer<Str>(id))
 
-fn native_Net_connect(host: Str, port: Int, timeout: Int) -> Conn | NetError:
+fn native_Net_connect(host: Str, port: Int, timeout: Duration) -> Conn | NetError:
   let id = __net_connect<Int>(host, port, timeout)
   net_error(host + ":" + str(port), host + ":" + str(port))?
   net_conn(id)
 
-fn native_Net_connect_tls(host: Str, port: Int, timeout: Int) -> Conn | NetError:
+fn native_Net_connect_tls(host: Str, port: Int, timeout: Duration) -> Conn | NetError:
   let id = __tls_connect<Int>(host, port, timeout)
   net_error(host + ":" + str(port), host + ":" + str(port))?
   net_conn(id)
@@ -733,7 +733,7 @@ fn native_Net_listen(host: Str, port: Int) -> Listener | NetError:
   net_error(host + ":" + str(port), host + ":" + str(port))?
   Listener(id: id, port: __net_port<Int>(id, 1))
 
-fn native_Net_accept(l: Listener, timeout: Int) -> Conn? | NetError:
+fn native_Net_accept(l: Listener, timeout: Duration) -> Conn? | NetError:
   let id = __net_accept<Int>(l.id, timeout)
   net_error("", "cannot accept connections")?
   return None if id == 0
@@ -824,7 +824,7 @@ fn native_Fs_entries(path: Str) -> [DirEntry] | FsError:
 fn native_Fs_info(path: Str) -> FileInfo | FsError:
   __path_stat<()>(path)
   fs_error(path)?
-  FileInfo(size: __path_size<Int>(), is_dir: __path_kind<Int>() == 100, modified: __path_time<Int>(0), is_file: __path_kind<Int>() == 102, accessed: __path_time<Int>(1), created: __path_time<Int>(2), device: __path_device<Int>(), inode: __path_inode<Int>())
+  FileInfo(size: __path_size<Int>(), is_dir: __path_kind<Int>() == 100, modified: __path_time<Duration>(0), is_file: __path_kind<Int>() == 102, accessed: __path_time<Duration>(1), created: __path_time<Duration>(2), device: __path_device<Int>(), inode: __path_inode<Int>())
 
 fn native_Fs_real_path(path: Str) -> Str | FsError:
   let real = __path_real<Str>(path)
@@ -898,9 +898,9 @@ fn native_Proc_send(c: Child, data: Str) -> () | ProcError:
   __child_send<()>(c.id, data)
   proc_error(c.name)
 
-fn native_Proc_receive(c: Child, max: Int, ns: Int) -> Str? | ProcError:
+fn native_Proc_receive(c: Child, max: Int, wait: Duration) -> Str? | ProcError:
   var out = ""
-  let came = __child_receive<Bool>(c.id, max, ns, &out)
+  let came = __child_receive<Bool>(c.id, max, wait, &out)
   proc_error(c.name)?
   return out if came
   None
@@ -951,7 +951,7 @@ fn native_Net_send_to(s: UdpSocket, host: Str, port: Int, data: Str) -> () | Net
   __udp_send<()>(s.id, host, port, data)
   net_error(host + ":" + str(port), host + ":" + str(port))
 
-fn native_Net_receive(s: UdpSocket, timeout: Int) -> Packet? | NetError:
+fn native_Net_receive(s: UdpSocket, timeout: Duration) -> Packet? | NetError:
   let data = __udp_recv<Str>(s.id, timeout)
   net_error("", "cannot receive")?
   return None if __udp_port<Int>() < 0
@@ -1111,16 +1111,16 @@ fn limit_address(host: Str, port: Int, rules: Str) -> () | NetError:
     return NetError.Denied(addr: addr, msg: addr + ": the limit of this capability does not allow it")
 
 impl Net for NetLimit:
-  fn connect(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+  fn connect(self, host: Str, port: Int, timeout: Duration) -> Conn | NetError:
     limit_address(host, port, self.connects)?
     self.inner.connect(host, port, timeout)
-  fn connect_tls(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+  fn connect_tls(self, host: Str, port: Int, timeout: Duration) -> Conn | NetError:
     limit_address(host, port, self.connects)?
     self.inner.connect_tls(host, port, timeout)
   fn listen(self, host: Str, port: Int) -> Listener | NetError:
     limit_address(host, port, self.listens)?
     self.inner.listen(host, port)
-  fn accept(self, l: Listener, timeout: Int) -> Conn? | NetError:
+  fn accept(self, l: Listener, timeout: Duration) -> Conn? | NetError:
     self.inner.accept(l, timeout)
   fn read(self, c: Conn, max: Int) -> Str | NetError:
     self.inner.read(c, max)
@@ -1140,7 +1140,7 @@ impl Net for NetLimit:
   fn send_to(self, s: UdpSocket, host: Str, port: Int, data: Str) -> () | NetError:
     limit_address(host, port, self.connects)?
     self.inner.send_to(s, host, port, data)
-  fn receive(self, s: UdpSocket, timeout: Int) -> Packet? | NetError:
+  fn receive(self, s: UdpSocket, timeout: Duration) -> Packet? | NetError:
     self.inner.receive(s, timeout)
   fn close_udp(self, s: UdpSocket):
     self.inner.close_udp(s)
@@ -1207,8 +1207,8 @@ impl Proc for ProcLimit:
     self.inner.start(command)
   fn send(self, c: Child, data: Str) -> () | ProcError:
     self.inner.send(c, data)
-  fn receive(self, c: Child, max: Int, ns: Int) -> Str? | ProcError:
-    self.inner.receive(c, max, ns)
+  fn receive(self, c: Child, max: Int, wait: Duration) -> Str? | ProcError:
+    self.inner.receive(c, max, wait)
   fn stop(self, c: Child) -> Int:
     self.inner.stop(c)
   fn exit(self, code: Int) -> Never:
@@ -1221,14 +1221,14 @@ impl Sync for SyncLimit:
     self.inner.allow(changes)
 
 impl Clock for ClockLimit:
-  fn now(self) -> Int:
+  fn now(self) -> Duration:
     if self.only != "":
       panic("the limit of this capability does not allow the time of day")
     self.inner.now()
-  fn monotonic(self) -> Int:
+  fn monotonic(self) -> Duration:
     self.inner.monotonic()
-  fn sleep(self, ns: Int):
-    self.inner.sleep(ns)
+  fn sleep(self, t: Duration):
+    self.inner.sleep(t)
 
 # Methods of Str. `s.lines()` calls `str_lines(s)`.
 
@@ -1406,6 +1406,67 @@ fn str_parse_float(s: Str) -> F64 | ParseError:
   return ParseError(msg: "not a number: `" + s + "`") if __failed<Bool>()
   x
 
+# Reads a time such as `90s`, `1h 30m`, `1.5h` or `-250ms`. The units are h, m, s, ms, us and ns, from large to small. A day is none.
+fn str_parse_duration(s: Str) -> Duration | ParseError:
+  let bad = ParseError(msg: "not a time such as `1h 30m` or `250ms`: `" + s + "`")
+  let large = ParseError(msg: "time out of range: " + s)
+  let minus = s.starts_with("-")
+  # Where the digits from `from` on end
+  let digits_end = fn(from: Int) -> Int:
+    var i = from
+    while i < s.len() and s[i] >= 48 and s[i] <= 57:
+      i += 1
+    i
+  var i = Int(minus)
+  # Counts below 0, where there is room for one more.
+  var sum = 0.s
+  var last = 2.h
+  while i < s.len():
+    let whole = s[i..digits_end(i)]
+    return bad if whole == ""
+    i += whole.len()
+    var fraction = ""
+    if i < s.len() and s[i] == U8('.'):
+      fraction = s[i + 1..digits_end(i + 1)]
+      return bad if fraction == ""
+      i += 1 + fraction.len()
+    let at = i
+    while i < s.len() and s[i] >= U8('a') and s[i] <= U8('z'):
+      i += 1
+    let unit = match s[at..i]:
+      "h" -> 1.h
+      "m" -> 1.m
+      "s" -> 1.s
+      "ms" -> 1.ms
+      "us" -> 1.us
+      "ns" -> 1.ns
+      _ -> 0.s
+    return bad if unit == 0.s or unit >= last
+    last = unit
+    let n = whole.parse_int() else:
+      return large
+    let part = n.mul(unit / 1.ns) else:
+      return large
+    let more = sum.sub(part * 1.ns) else:
+      return large
+    sum = more
+    var step = unit
+    for j in 0..fraction.len():
+      let digit = Int(fraction[j]) - 48
+      if step % 10.ns == 0.s:
+        step /= 10
+        let finer = sum.sub(digit * step) else:
+          return large
+        sum = finer
+      else:
+        return ParseError(msg: "finer than a nanosecond: `" + s + "`") if digit > 0
+    if i < s.len() and s[i] == U8(' '):
+      i += 1
+      return bad if i == s.len()
+  return bad if last > 1.h
+  return sum if minus
+  0.s.sub(sum) else:
+    return large
 # Methods of lists. `xs.map(f)` calls `list_map(xs, f)`.
 
 # Whether there are no items

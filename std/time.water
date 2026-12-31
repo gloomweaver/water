@@ -6,7 +6,7 @@
 #   Date        a day in the calendar
 #   DateTime    what a calendar and a clock on the wall show, without saying where
 #   Zone        turns one into the other
-#   Int         a span in nanoseconds: `90.s`, `2 * time.HOUR`. Days and months are not spans, because not all are equally long.
+#   Duration    a span: `90.s`, `2.h`. Days and months are not spans, because not all are equally long.
 #
 #   let sent = time.parse_rfc3339("2026-12-30T18:42:54+04:00")?
 #   let berlin = time.zone("Europe/Berlin", fs)?
@@ -34,6 +34,8 @@ error TimeError:
 const MINUTE = 60.s
 const HOUR = 3600.s
 const SECOND = 1.s
+# Nanoseconds in a second
+const WHOLE = 1_000_000_000
 
 # What `weekday()` gives
 const MONDAY = 1
@@ -67,20 +69,20 @@ struct Moment:
   ns: Int
 
   # Later by a span, or earlier if it is below 0
-  fn add(self, span: Int) -> Moment:
-    Moment(ns: self.ns + span)
+  fn add(self, span: Duration) -> Moment:
+    Moment(ns: self.ns + span / 1.ns)
   # The span from `other` to this one
-  fn since(self, other: Moment) -> Int:
-    self.ns - other.ns
+  fn since(self, other: Moment) -> Duration:
+    (self.ns - other.ns) * 1.ns
   fn before(self, other: Moment) -> Bool:
     self.ns < other.ns
   fn after(self, other: Moment) -> Bool:
     self.ns > other.ns
   # Whole seconds since 1970, rounded down
   fn unix(self) -> Int:
-    floor_div(self.ns, SECOND)
+    floor_div(self.ns, WHOLE)
   fn unix_ms(self) -> Int:
-    floor_div(self.ns, 1.ms)
+    floor_div(self.ns, 1_000_000)
   fn format(self, pattern: Str, zone: Zone) -> Str:
     let at = zone.period(self.unix()).offset
     return rfc3339_text(shown(self, at.seconds), at.seconds) if pattern == RFC3339
@@ -94,29 +96,29 @@ struct Moment:
 
 # The moment it is. Somebody can set this clock back, so use `start` to measure.
 fn now(clock: cap Clock) -> Moment:
-  Moment(ns: clock.now())
+  Moment(ns: clock.now() / 1.ns)
 
 # Such as from a database or a token
 fn from_unix(seconds: Int) -> Moment | TimeError:
   moment_at(seconds, 0)
 fn from_unix_ms(ms: Int) -> Moment | TimeError:
-  moment_at(floor_div(ms, 1000), floor_mod(ms, 1000) * 1.ms)
+  moment_at(floor_div(ms, 1000), floor_mod(ms, 1000) * 1_000_000)
 
 fn moment_at(seconds: Int, ns: Int) -> Moment | TimeError:
   # The first second that fits only does so in part.
   let up = Int(seconds < 0)
-  let whole = (seconds + up).mul(SECOND) else:
+  let whole = (seconds + up).mul(WHOLE) else:
     return TimeError(msg: "a moment lies between 1677 and 2262")
-  let all = whole.add(ns - up * SECOND) else:
+  let all = whole.add(ns - up * WHOLE) else:
     return TimeError(msg: "a moment lies between 1677 and 2262")
   Moment(ns: all)
 
 # Measures with the clock that never goes back.
 struct Stopwatch:
-  private from: Int
+  private from: Duration
 
   # The span since `start`
-  fn elapsed(self, clock: cap Clock.limit(monotonic_only: true)) -> Int:
+  fn elapsed(self, clock: cap Clock.limit(monotonic_only: true)) -> Duration:
     clock.monotonic() - self.from
 fn start(clock: cap Clock.limit(monotonic_only: true)) -> Stopwatch:
   Stopwatch(from: clock.monotonic())
@@ -225,7 +227,7 @@ struct DateTime:
   ns: Int = 0
 
   fn is_valid(self) -> Bool:
-    self.date.is_valid() and self.hour >= 0 and self.hour < 24 and self.minute >= 0 and self.minute < 60 and self.second >= 0 and self.second < 60 and self.ns >= 0 and self.ns < SECOND
+    self.date.is_valid() and self.hour >= 0 and self.hour < 24 and self.minute >= 0 and self.minute < 60 and self.second >= 0 and self.second < 60 and self.ns >= 0 and self.ns < WHOLE
   fn before(self, other: DateTime) -> Bool:
     wall(self) < wall(other) or wall(self) == wall(other) and self.ns < other.ns
   fn after(self, other: DateTime) -> Bool:
@@ -245,95 +247,18 @@ fn wall(t: DateTime) -> Int:
 fn shown(m: Moment, offset: Int) -> DateTime:
   let all = m.unix() + offset
   let s = floor_mod(all, DAY)
-  DateTime(date: civil(floor_div(all, DAY)), hour: s / 3600, minute: s / 60 % 60, second: s % 60, ns: floor_mod(m.ns, SECOND))
+  DateTime(date: civil(floor_div(all, DAY)), hour: s / 3600, minute: s / 60 % 60, second: s % 60, ns: floor_mod(m.ns, WHOLE))
 
 # ------------------------------------------------------------- spans
 
-# `1h 2m 3.5s`, `250ms` or `-2m`. `parse_span` reads all of these.
-fn show_span(span: Int) -> Str:
-  return "0s" if span == 0
-  let all = if span < 0 then 0 -% U64.wrap(span) else U64(span)
-  let sign = if span < 0 then "-" else ""
-  return sign + parts(Int(all), 1.ms, "ms") if all >= 1.ms and all < 1.s
-  return sign + parts(Int(all), 1.us, "us") if all >= 1.us and all < 1.ms
-  return "{sign}{all}ns" if all < 1.us
-  var out = []
-  let hours = all / 3600.s
-  let minutes = all / 60.s % 60
-  let rest = Int(all % 60.s)
-  if hours > 0:
-    out.push!("{hours}h")
-  if minutes > 0:
-    out.push!("{minutes}m")
-  if rest > 0:
-    out.push!(parts(rest, SECOND, "s"))
-  sign + out.join(" ")
+# `1h 2m 3.5s`, `250ms` or `-2m`, as a span always prints
+fn show_span(span: Duration) -> Str:
+  str(span)
 
-fn parts(n: Int, unit: Int, name: Str) -> Str:
-  let rest = n % unit
-  return "{n / unit}{name}" if rest == 0
-  "{n / unit}.{without_zeros(digits(rest, digits(unit, 1).len() - 1))}{name}"
-
-# Reads settings such as `90s`, `1h 30m` or `1.5h`. The units are h, m, s, ms, us and ns, from large to small. A day is none.
-fn parse_span(text: Str) -> Int | TimeError:
-  let bad = TimeError(msg: "`{text}` is not a span such as `1h 30m` or `250ms`")
-  let large = TimeError(msg: "the span `{text}` is too long")
-  let minus = text.starts_with("-")
-  var i = Int(minus)
-  # Counts below 0, where there is room for one more.
-  var sum = 0
-  var last = HOUR + 1
-  while i < text.len():
-    let from = i
-    while i < text.len() and is_digit(text[i]):
-      i += 1
-    let whole = text[from..i]
-    return bad if whole == ""
-    var fraction = ""
-    if i < text.len() and text[i] == U8('.'):
-      let at = i + 1
-      i = at
-      while i < text.len() and is_digit(text[i]):
-        i += 1
-      fraction = text[at..i]
-      return bad if fraction == ""
-    let at = i
-    while i < text.len() and text[i] >= U8('a') and text[i] <= U8('z'):
-      i += 1
-    let unit = match text[at..i]:
-      "h" -> HOUR
-      "m" -> MINUTE
-      "s" -> SECOND
-      "ms" -> 1.ms
-      "us" -> 1.us
-      "ns" -> 1
-      _ -> 0
-    return bad if unit == 0 or unit >= last
-    last = unit
-    let n = whole.parse_int() else:
-      return large
-    let part = n.mul(unit) else:
-      return large
-    let more = sum.sub(part) else:
-      return large
-    sum = more
-    var step = unit
-    for j in 0..fraction.len():
-      let digit = Int(fraction[j]) - 48
-      if step % 10 == 0:
-        step /= 10
-        let finer = sum.sub(digit * step) else:
-          return large
-        sum = finer
-      else:
-        return TimeError(msg: "`{text}` is finer than a nanosecond") if digit > 0
-    if i < text.len() and text[i] == U8(' '):
-      i += 1
-      return bad if i == text.len()
-  return bad if last > HOUR
-  return sum if minus
-  return large if sum == LEAST
-  -sum
+# Reads settings such as `90s`, `1h 30m` or `1.5h`, as `text.parse_duration()` does
+fn parse_span(text: Str) -> Duration | TimeError:
+  text.parse_duration() else(e):
+    return TimeError(msg: e.msg)
 
 # ------------------------------------------------------------- time zones
 
@@ -849,9 +774,9 @@ fn put_clock(out: inout Str, name: Str, t: DateTime, at: Offset?) -> Bool:
     "second":
       put_two(&out, t.second)
     "ms":
-      out += digits(t.ns / 1.ms, 3)
+      out += digits(t.ns / 1_000_000, 3)
     "us":
-      out += digits(t.ns / 1.us, 6)
+      out += digits(t.ns / 1000, 6)
     "ns":
       out += digits(t.ns, 9)
     "fraction":
@@ -1011,8 +936,8 @@ fn scan(text: Str, pattern: Str) -> Read?:
       "am" -> put(&r.half, half(&s))
       "minute" -> put(&r.minute, s.number!(2, 2))
       "second" -> put(&r.second, s.number!(2, 2))
-      "ms" -> put(&r.ns, scaled(s.number!(3, 3), 1.ms))
-      "us" -> put(&r.ns, scaled(s.number!(6, 6), 1.us))
+      "ms" -> put(&r.ns, scaled(s.number!(3, 3), 1_000_000))
+      "us" -> put(&r.ns, scaled(s.number!(6, 6), 1000))
       "ns" -> put(&r.ns, s.number!(9, 9))
       "fraction" -> put(&r.ns, fraction(&s))
       "offset" -> put_offset(&r, offset(&s, ":"))
@@ -1042,7 +967,7 @@ fn half(s: inout Scan) -> Int?:
 fn fraction(s: inout Scan) -> Int?:
   return 0 if not s.skip!(".")
   var n = 0
-  var step = SECOND
+  var step = WHOLE
   var some = false
   while not s.done() and is_digit(s.text[s.at]):
     step /= 10

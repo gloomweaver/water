@@ -1,0 +1,106 @@
+# `Duration`: the type of `10.s`, and of all times that the library takes and gives
+import std.cli
+import std.json
+import std.log
+import std.test
+import std.time
+
+const WAIT = 2 * 10.s
+const LINE = "{90.s} {15.ms}"
+
+@json
+struct Settings:
+  wait: Duration = 5.s
+  most: Duration? = None
+  steps: [Duration] = []
+
+# Takes times
+command Args "tool" "Waits.":
+  flag wait 'w' "how long": Duration = 5.s
+  flag most: Duration?
+  flag steps 's': [Duration]
+
+fn literals(io: cap Stdio):
+  io.print("{1.ns} {2.us} {3.ms} {4.s} {5.m} {6.h} {-1.s} {1_000.ms}")
+  io.print("{WAIT} {LINE}")
+  # Sizes are numbers.
+  io.print("{64.kb + 1}")
+  let n = 20
+  io.print("{n * 1.ms} {1.ms * n} {n * 1.ms / 1.us} {1.h / 1.m} {2500.ms / 1.s} {1.m / n} {2500.ms % 1.s}")
+  var t = 1.s
+  t += 500.ms
+  t *= 4
+  t /= 3
+  t -= 1.s
+  t %= 700.ms
+  io.print("{t} {-t} {t > 0.s} {max(t, 1.s)} {t == 300.ms} {[3.s, 1.s, 2.m].sort()}")
+  io.print("{1.s.add(2.s)} {(9_223_372_036_854_775_807 * 1.ns).add(1.ns)} {0.s.sub(1.ns)} {9_223_372_036_854_775_807 * 1.ns +% 1.ns}")
+fn printing(io: cap Stdio):
+  for t in [0.s, 1.ns, 1500.ns, 999_999.ns, 1.ms, 999.ms + 999_999.ns, 1.s, 59.s + 1.ns, 60.s, 3600.s, 3601.s, 25.h + 30.m + 1500.ms, -90.s, -1.ns, (-9_223_372_036_854_775_807 - 1) * 1.ns]:
+    let text = str(t)
+    io.print("{text} {text.parse_duration() == t}")
+  for text in ["1h30m", "1.5h", "0.25ms", "-1h 0.5s", "0s", "", "5", "1m 1h", "1m 1m", "1d", "1s ", "1.h", "0.5ns", "2562048h"]:
+    io.print(str(text.parse_duration()))
+fn matched(t: Duration) -> Str:
+  match t:
+    0.s -> "none"
+    250.ms | 1.s -> "short"
+    1.h -> "long"
+    -1.s -> "back"
+    _ if t > 1.h -> "very long"
+    _ -> "other"
+fn sized(n: Int) -> Str:
+  match n:
+    4.kb -> "a page"
+    1.mb -> "large"
+    _ -> "other"
+fn kind(x: Int | Duration | Str) -> Str:
+  match x:
+    n: Int -> "number {n}"
+    t: Duration -> "time {t}"
+    s: Str -> "text {s}"
+
+fn log_lines() -> Str | FsError:
+  let fs = test.MemFs.new()
+  let f = fs.create("a.log")?
+  let clock = test.FakeClock.new(0.s)
+  with l: log.Log = log.text_file(log.INFO, f, fs, clock)
+  info(l, "done", took: 1500.ms, limit: 1.h + 1.s)
+  let g = fs.create("b.log")?
+  with j: log.Log = log.json_file(log.INFO, g, fs, clock)
+  info(j, "done", took: 1500.ms)
+  (fs.text("a.log") ?? "") + (fs.text("b.log") ?? "")
+
+fn main(io: cap Stdio, clock: cap Clock):
+  literals()
+  printing()
+  io.print([0.s, 250.ms, 1000.ms, 60.m, -1.s, 2.h, 2.s].map(matched).join(", "))
+  io.print("{sized(4096)}, {sized(1.mb)}, {sized(1)}")
+  io.print("{kind(5)}, {kind(5.s)}, {kind("5s")}")
+  var seen = Map<Duration, Str>()
+  seen.set!(1000.ms, "a")
+  io.print(str(seen.get(1.s)))
+
+  let s = Settings(most: 1.h, steps: [250.ms, 0.s])
+  io.print(s.to_json())
+  io.print(str(Settings.from_json("{{\"wait\":\"1h 30m\",\"most\":null,\"steps\":[\"2s\"]}}")))
+  io.print(str(Settings.from_json("{{\"wait\":5}}")))
+  io.print(str(Settings.from_json("{{\"wait\":\"5\"}}")))
+
+  io.print(str(Args.parse([])))
+  io.print(str(Args.parse(["-w", "1.5m", "--most=3s", "-s", "1s", "-s2ms"])))
+  io.print(str(Args.parse(["--wait", "5"])))
+  io.print(str(Args.parse(["--help"])))
+
+  match log_lines():
+    e: FsError -> io.print(e.msg)
+    text: Str -> io.print(text)
+
+  let fake = test.FakeClock.new(1.h)
+  let watch = time.start(fake)
+  fake.sleep(1500.ms)
+  io.print("{watch.elapsed(fake)} {fake.now()} {time.now(fake).rfc3339()}")
+  let start = clock.monotonic()
+  clock.sleep(2.ms)
+  let took = clock.monotonic() - start
+  io.print("{took >= 2.ms} {took < 10.s}")

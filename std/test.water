@@ -143,7 +143,7 @@ fn about(s: MemFiles, name: Str) -> FileInfo | FsError:
   let p = allowed(s, name)?
   return missing(name) if not has(s, p)
   let x = if is_top(p) then MemNode(is_dir: true) else s.all[p]
-  FileInfo(size: x.data.len(), is_dir: x.is_dir, modified: 0, is_file: not x.is_dir)
+  FileInfo(size: x.data.len(), is_dir: x.is_dir, modified: 0.s, is_file: not x.is_dir)
 fn drop(s: inout MemFiles, name: Str) -> () | FsError:
   let p = allowed(s, name)?
   return missing(name) if not has(s, p)
@@ -287,10 +287,10 @@ fn hang_up(s: inout Wire, k: Int):
   s.talks[k].open = false
 
 impl Net for FakeNet:
-  fn connect(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+  fn connect(self, host: Str, port: Int, timeout: Duration) -> Conn | NetError:
     self.state.use(s => dial(&s, host, port))
   # Nothing is encrypted here, and `on` answers in the same way.
-  fn connect_tls(self, host: Str, port: Int, timeout: Int) -> Conn | NetError:
+  fn connect_tls(self, host: Str, port: Int, timeout: Duration) -> Conn | NetError:
     self.connect(host, port, timeout)
   fn listen(self, host: Str, port: Int) -> Listener | NetError:
     var s = self.state.take()
@@ -299,7 +299,7 @@ impl Net for FakeNet:
     self.state.put(s)
     Listener.fake(p, p)
   # The next visitor. None when all have come, so that a server ends.
-  fn accept(self, l: Listener, timeout: Int) -> Conn? | NetError:
+  fn accept(self, l: Listener, timeout: Duration) -> Conn? | NetError:
     self.state.use(s => welcome(&s, l.port))
   fn read(self, c: Conn, max: Int) -> Str | NetError:
     self.state.use(s => hear(&s, c, max))
@@ -324,7 +324,7 @@ impl Net for FakeNet:
       s.packets.push!(Packet(host: host, port: port, data: reply))
     self.state.put(s)
   # None if no message waits. It does not wait for one.
-  fn receive(self, u: UdpSocket, timeout: Int) -> Packet? | NetError:
+  fn receive(self, u: UdpSocket, timeout: Duration) -> Packet? | NetError:
     var s = self.state.take()
     let p = s.packets.get(0)
     if not s.packets.is_empty():
@@ -342,32 +342,31 @@ struct FakeClock:
   private ns: AtomicInt
   private asleep: Shared<[Int]>
 
-  # `at` is in nanoseconds since 1970.
-  # A clock that shows `at`, in nanoseconds since 1970
-  fn new(at: Int) -> FakeClock:
-    FakeClock(ns: AtomicInt.new(at), asleep: shared<[Int]>([]))
+  # A clock that shows `at`, the time since 1970
+  fn new(at: Duration) -> FakeClock:
+    FakeClock(ns: AtomicInt.new(at / 1.ns), asleep: shared<[Int]>([]))
   # Lets this time pass.
-  fn advance(self, ns: Int):
-    let _ = self.ns.add(ns)
+  fn advance(self, t: Duration):
+    let _ = self.ns.add(t / 1.ns)
 impl Clock for FakeClock:
-  fn now(self) -> Int:
-    self.ns.load()
-  fn monotonic(self) -> Int:
-    self.ns.load()
-  fn sleep(self, ns: Int):
-    let until = self.ns.load() + max(ns, 0)
+  fn now(self) -> Duration:
+    self.ns.load() * 1.ns
+  fn monotonic(self) -> Duration:
+    self.ns.load() * 1.ns
+  fn sleep(self, t: Duration):
+    let until = self.ns.load() + max(t / 1.ns, 0)
     self.asleep.use(all => all.push!(until))
     while self.ns.load() < until:
       let before = self.ns.load()
       if __pool_idle<Int>(0) == 0:
         # There is nobody to wait for.
-        self.advance(until - before)
+        self.advance((until - before) * 1.ns)
       else:
         # Of all who sleep, the first one to get here moves the time.
         self.asleep.use(fn(all: inout [Int]):
           let first = all.fold(until, (a, b) => min(a, b))
           if self.ns.load() == before and first > before:
-            self.advance(first - before)
+            self.advance((first - before) * 1.ns)
         )
     self.asleep.use(fn(all: inout [Int]):
       let at = all.position(t => t == until).expect("this sleep")
@@ -503,7 +502,7 @@ fn new_fs() -> MemFs:
 fn new_net() -> FakeNet:
   FakeNet.new()
 fn new_clock() -> FakeClock:
-  FakeClock.new(0)
+  FakeClock.new(0.s)
 fn new_rand() -> FakeRand:
   FakeRand.new(1)
 fn new_env() -> FakeEnv:
