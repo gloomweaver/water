@@ -6,6 +6,7 @@ const AT_THE_START = new Set("struct error enum type const macro import routes t
 const LINES = { routes: "GET POST PUT PATCH DELETE HEAD OPTIONS ANY", command: "flag arg on var" };
 const OWN = /@keywords\(((?:\s*"\w+",?(?:[ ]*#.*)?)+)\s*\)\s*(?:@.*\s+)*macro\s+(\w+)/g;
 const EACH = /^[ ]+[A-Za-z_]\w*[ ]+in\b/; // behind `all` and `any`, which are names elsewhere
+const MADE = /^[ ]*type .*=[ ]*$/; // before `new`, which is a name elsewhere
 const RAW = /\b[A-Za-z_]\w*!:[ ]*$/; // the block under it is text with holes
 const WORDS = /(?<c>#(?![A-Za-z_]).*)|(?<k>#[A-Za-z]\w*)|(?<open>")|(?<s>'(?:\\.[^'\n]*|[^'\\\n])')|(?<n>\b\d\w*(?:\.\d\w*)?)|(?<f>@\w+|\b[A-Za-z_]\w*!(?=[(:]))|(?<word>[A-Za-z_]\w*)|(?<brace>[{}])/g;
 const esc = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;");
@@ -73,7 +74,7 @@ function water(text, at = 0, hole = false) {
       const line = text.slice(text.lastIndexOf("\n", m.index - 1) + 1, m.index), rest = text.slice(at, at + 200);
       const member = line.endsWith(".") && !line.endsWith("..");
       const label = /^:[ ]+\S/.test(rest) && word !== "true" && word !== "false";
-      const key = !member && !label && (ANYWHERE.has(word) || (AT_THE_START.has(word) && !line.trim() && /^[ ]+[A-Za-z0-9_"$]/.test(rest)) || (/^a(?:ll|ny)$/.test(word) && EACH.test(rest)) || (!!own && startsLine(own, text, m.index, line, word)));
+      const key = !member && !label && (ANYWHERE.has(word) || (AT_THE_START.has(word) && !line.trim() && /^[ ]+[A-Za-z0-9_"$]/.test(rest)) || (/^a(?:ll|ny)$/.test(word) && EACH.test(rest)) || (word === "new" && MADE.test(line) && /^[ ]+[A-Za-z_([]/.test(rest)) || (!!own && startsLine(own, text, m.index, line, word)));
       const name = /\bfn[ ]+$|^[ ]*macro[ ]+$/.test(line) || /^\(|^<[\w[(][^()\s=]*>\(/.test(rest);
       out.push(key ? span("k", word) : name ? span("f", word) : word);
     } else out.push(span(g.c ? "c" : g.k ? "k" : g.s ? "s" : g.n ? "n" : "f", word));

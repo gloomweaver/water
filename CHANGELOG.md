@@ -13,6 +13,9 @@ fixes things.
 * `--help` of a `command` shows the default of a time as `5s`.
 * **Proofs while you edit:** The language server runs proofs in the background, a moment after a change and only those that it reaches. An editor shows above each whether it
   holds, and the values for which it is wrong as an error. Errors and completion no longer wait for Z3. See [docs/library.md](docs/library.md#proofs-in-an-editor).
+* **Types of your own from others:** `type UserId = new Int` makes a type that is no `Int`. `UserId(7)` makes a value, `id.value` is what is inside, and `load(7)` and `load(OrderId(7))` are errors. Comparing,
+  printing and keys of a `Map` work as before, and with a number inside also `+`, `-` and a plain factor. It works for any type, as in `new Int | Str`, and costs nothing when the program runs. `type A = Int`
+  stays another name for `Int`. See [docs/syntax.md](docs/syntax.md#types-of-your-own-from-others).
 * **`water test --changed`** runs only the tests that the last changes reach, and those that did not pass the last time. The compiler knows from the program what each test uses, so you list
   nothing. A comment above a function does not count. See [docs/tests.md](docs/tests.md#after-a-change).
 * **Texts in proofs:** A proof can use `Str` and `Char`, with `+`, `"{x}"`, indexes, `find`, `split`, `trim`, `parse_int` and others. If it is wrong, the error shows the text for

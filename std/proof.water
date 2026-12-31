@@ -557,6 +557,8 @@ struct Prover:
       i += 1
     let item = Ast.resolve(Ast.group(path)) else:
       self.type_error(n, name)
+    if is_word(parts(item), 0, "type") and is_new(item):
+      return self.declared!(opened(item) ?? item, given, n)
     return self.names_type!(item, path.map(p => p.text()).join("").split(".")) if is_word(parts(item), 0, "enum")
     self.declared!(item, given, n)
   # An `enum`, or only one of its names if the path goes that far
@@ -587,7 +589,7 @@ struct Prover:
       let t = self.type_from!(ns[find_word(ns, i, "=") + 1..], n)
       self.names = before
       return t
-    if what != "struct" and what != "error":
+    if what != "struct" and what != "error" and what != "new":
       self.type_error(n, name)
     # Two structs with the same name in different modules differ in their text.
     let key = "{name}<{given.map(t => t.key).join(",")}>{item}"
@@ -907,6 +909,10 @@ struct Prover:
       let same = self.equal!(one, two)
       return boolean(if w == "==" then same else not_(same))
     return self.joined!(a, b) if w == "+" and a.t.kind == TEXT and b.t.kind == TEXT
+    if wraps(a.t) or wraps(b.t):
+      let v = self.operator!(o, w, bare(a), bare(b))
+      return v if level(w) == 3 or w == "/" and wraps(b.t)
+      return wrapped_as(v, if wraps(a.t) then a.t else b.t)
     # The bare numbers in `0 < 5 < x` can have another type than `x`.
     let compares = level(w) == 3
     # `2 * 10.s`, `t * n` and `t / n` are times, and `t / 1.ms` is a number.
@@ -933,8 +939,9 @@ struct Prover:
         let v = self.number!(ns[i], want)
         i += 1
         return Val(t: v.t, s: "(- {v.s})")
-      let v = self.prefix!(ns, &i, want)
-      return self.fitting!(o, v.t, "(- {v.s})", "the result can be too large for `{v.t.key}`")
+      let whole = self.prefix!(ns, &i, want)
+      let v = bare(whole)
+      return wrapped_as(self.fitting!(o, v.t, "(- {v.s})", "the result can be too large for `{v.t.key}`"), whole.t)
     self.postfix!(ns, &i, want)
   fn number(self: inout Self, n: Ast, want: Type?) -> Val:
     let s = n.text().replace("_", "")
@@ -1154,7 +1161,7 @@ struct Prover:
       path.append!(ns[i..i + 2])
       i += 2
       found = Ast.resolve(Ast.group(path))
-    let item = found else:
+    let item = opened(found) else:
       no(n, "`{path.map(x => x.text()).join("")}`")
     let of = parts(item)
     var given = []
@@ -1192,7 +1199,7 @@ struct Prover:
         let one = name_type(item, whole, ns[i + 1].text())
         i += 2
         self.as_type!(Val(t: one, s: "nil"), self.names_type!(item, [whole]), n)
-      "struct" | "error":
+      "struct" | "error" | "new":
         var args = []
         if is_kind(ns, i, "parens"):
           args = self.args!(ns[i])
@@ -1212,7 +1219,7 @@ struct Prover:
       for g in of[of.len() - 1].groups():
         let fs = parts(g)
         for a in args:
-          if is_word(fs, 0, a.label) and is_word(fs, 1, ":"):
+          if (is_word(fs, 0, a.label) or a.label == "") and is_word(fs, 1, ":"):
             learn(&binds, fs[2..], a.v.t)
       types = binds.map(b => b.t)
       if types.any(t => t.kind == FUN):
@@ -1222,7 +1229,7 @@ struct Prover:
     for k in 0..t.parts.len():
       var x: Val? = None
       for a in args:
-        if a.label == t.names[k]:
+        if a.label == t.names[k] or a.label == "":
           x = self.as_type!(a.v, t.parts[k], n)
       if x is None:
         let vars = self.now.vars
@@ -1928,7 +1935,7 @@ struct Prover:
       return
     let place = self.place!(ns[0..at])
     let old = self.at_place!(place, ns[0])
-    let v = self.value!(ns[at + 1..], old.t)
+    let v = self.value!(ns[at + 1..], if wraps(old.t) then None else old.t)
     let new = self.operator!(ns[at], w[0..w.len() - 1], old, v)
     self.put!(place, new, ns[0])
   # Two ways meet. Only one of them is live.
@@ -2232,6 +2239,33 @@ fn is_reachable(a: Type, b: Type) -> Bool:
   return a.parts.any(x => index_in(b, x.key) >= 0) if a.kind == UNION and b.kind == UNION
   return index_in(a, b.key) >= 0 if a.kind == UNION
   b.kind == UNION and index_in(b, a.key) >= 0
+# Whether a declaration is a `type X = new T`
+fn is_new(item: Ast) -> Bool:
+  let ns = parts(item)
+  let eq = find_word(ns, 2, "=")
+  eq > 0 and is_word(ns, eq + 1, "new") and eq + 2 < ns.len() and ["ident", "parens", "brackets"].contains(ns[eq + 2].kind())
+# `type X = new T` as a struct with the field `value`, which starts with `new` in place of `struct`. Other declarations stay.
+fn opened(found: Ast?) -> Ast?:
+  let item = found?
+  return item if not is_word(parts(item), 0, "type") or not is_new(item)
+  let ns = parts(item)
+  let eq = find_word(ns, 2, "=")
+  let has_block = is_block(ns[ns.len() - 1])
+  let of = Ast.group(ns[eq + 2..if has_block then ns.len() - 1 else ns.len()])
+  let field = quote:
+    value: $of
+  var lines = [field]
+  if has_block:
+    lines.append!(ns[ns.len() - 1].groups())
+  Ast.group([ns[eq + 1], ..ns[1..eq], Ast.block(lines)])
+# Whether a type is made with `new`
+fn wraps(t: Type) -> Bool:
+  t.kind == STRUCT and is_word(parts(t.item[0]), 0, "new")
+# What such a value is made from
+fn bare(v: Val) -> Val:
+  if wraps(v.t) then bare(field_of(v, 0)) else v
+fn wrapped_as(v: Val, t: Type) -> Val:
+  if wraps(t) then Val(t: t, s: "({t.sort}_ {wrapped_as(v, t.parts[0]).s})") else v
 fn is_module(ns: [Ast]) -> Bool:
   ns.len() > 2 and is_word(ns, 1, ".") and is_const_item(Ast.resolve(Ast.group(ns[0..3])))
 fn is_const_item(n: Ast?) -> Bool:
@@ -2383,6 +2417,7 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
       var fields = []
       for k in 0..t.parts.len():
         let x = read_back(t.parts[k], depth, from, &i)
+        return x if wraps(t)
         fields.push!("{t.names[k]}: {x}")
       if fields.is_empty() then short(t) else "{short(t)}({fields.join(", ")})"
     UNION:

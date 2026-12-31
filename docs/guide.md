@@ -243,6 +243,26 @@ Item(name: "tea", cents: 250, count: 3)
 * A method has `self` first. One that changes the struct says `self: inout Self`, and is called with `!`.
 * Every struct can be printed and compared with `==`.
 
+Two numbers that mean different things can have types of their own, so that nobody mixes them up:
+
+```water
+type UserId = new Int
+type OrderId = new Int
+
+fn load(id: UserId) -> Str:
+  "user {id.value}"
+
+fn main(io: cap Stdio):
+  io.print(load(UserId(7)))
+```
+
+```
+user 7
+```
+
+* `load(7)` and `load(OrderId(7))` are errors. `id.value` is the number inside.
+* It costs nothing when the program runs. [syntax.md](syntax.md#types-of-your-own-from-others) says what works with such a type.
+
 ## Copies
 
 A variable has its value for itself. Nothing else can change it, also not through another variable:

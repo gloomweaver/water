@@ -714,6 +714,9 @@ struct Gen:
     ts.map(t => "`" + self.ts.show(t) + "`").join(", ")
   fn is_id(self, t: Int, id: Str) -> Bool:
     self.ts.all[t].kind == CAP and self.ts.all[t].id == id
+  # How the IR names the class of the values of a type
+  fn class(self, t: Int) -> Str:
+    class_of(self.ts.bare(t))
   fn float(self, t: Int) -> Bool:
     t == SINGLE or t == DOUBLE
 
@@ -877,7 +880,8 @@ struct Gen:
     let f = self.dropper!(t)
     self.o!("call {f}(l {addr})")
   # The function that frees a value of a type
-  fn dropper(self: inout Self, t: Int) -> Str:
+  fn dropper(self: inout Self, of: Int) -> Str:
+    let t = self.ts.bare(of)
     return "$rt_str_drop" if t == STR
     return "$rt_chan_drop" if self.ts.kind(t) == CHAN
     return "$rt_fn_drop" if self.ts.kind(t) == FN
@@ -935,7 +939,8 @@ struct Gen:
 
   # ---- memory
 
-  fn load(self: inout Self, t: Int, addr: Str) -> Str:
+  fn load(self: inout Self, of: Int, addr: Str) -> Str:
+    let t = self.ts.bare(of)
     return "0" if t == UNIT or t == NEVER
     return addr if self.ts.agg(t)
     let r = self.op!(class_of(t), "{load_op(t)} {addr}")
@@ -957,7 +962,8 @@ struct Gen:
             out.push!(o)
     out
   # Copies the bytes of a value to an address.
-  fn store(self: inout Self, t: Int, r: Str, addr: Str):
+  fn store(self: inout Self, of: Int, r: Str, addr: Str):
+    let t = self.ts.bare(of)
     return if t == UNIT or t == NEVER
     if self.ts.kind(t) == SIMD:
       let v = self.op!("v", "loadv " + r)
@@ -1012,7 +1018,8 @@ struct Gen:
   fn new_origin(self: inout Self, o: sink Origin) -> Int:
     self.origins.push!(o)
     self.origins.len() - 1
-  fn helper(self: inout Self, kind: Str, t: Int) -> Str:
+  fn helper(self: inout Self, kind: Str, of: Int) -> Str:
+    let t = self.ts.bare(of)
     let k = kind + " " + str(self.ts.canon(t))
     return self.helpers[k] if self.helpers.has(k)
     let s = "$h_" + kind + str(self.id!())
@@ -1058,8 +1065,20 @@ struct Gen:
     let hint = match t:
       types.DURATION if x.t == types.INT -> "; " + types.TO_TIME
       types.INT if x.t == types.DURATION -> "; " + types.TO_NUMBER
-      _ -> ""
+      _ -> self.new_hint(x, t)
     reader.fail("E100", pos, "expected `" + self.ts.show(t) + "`, found `" + self.ts.show(x.t) + "`" + hint)
+  # What to write where `v` is not a `t`, but one of them is a type made with `new` from the other
+  fn new_hint(self, v: V, t: Int) -> Str:
+    for m in self.ts.members(t):
+      let i = self.ts.all[m]
+      if i.wraps and not i.fields.is_empty() and self.fits_in(v.t, i.fields[0].ty):
+        let sample = if self.ts.is_int(v.t) and v.r.parse_int() is Int then v.r else "..."
+        return "; write `{self.ts.show(m)}({sample})`"
+    let i = self.ts.all[v.t]
+    if i.wraps and not i.fields.is_empty() and self.fits_in(i.fields[0].ty, t) then self.value_hint(v.t) else ""
+  # For an error about a type made with `new`, where the type that it is made from may work
+  fn value_hint(self, t: Int) -> Str:
+    if self.ts.all[t].wraps then "; use its `.value`" else ""
   # Whether every member of `a` is one of `b`
   fn fits_in(self, a: Int, b: Int) -> Bool:
     let bs = self.ts.members(b)
@@ -1214,12 +1233,14 @@ struct Gen:
     else:
       self.store!(t, self.load!(t, s), d)
   # What copies a value with memory of its own
-  fn copier(self: inout Self, t: Int) -> Str:
+  fn copier(self: inout Self, of: Int) -> Str:
+    let t = self.ts.bare(of)
     return "$rt_str_copy" if t == STR
     return "$rt_fn_copy" if self.ts.kind(t) == FN
     return "$rt_chan_copy" if self.ts.kind(t) == CHAN
     self.helper!("copy", t)
-  fn leave_arena(self: inout Self, t: Int, a: Str):
+  fn leave_arena(self: inout Self, of: Int, a: Str):
+    let t = self.ts.bare(of)
     return if not self.ts.heap(t) or self.ts.kind(t) == CHAN
     var f = ""
     if t == STR:
@@ -1243,7 +1264,8 @@ struct Gen:
     self.o!("call $rt_arena_set(l {old})")
     self.jmp!(end)
     self.place!(end)
-  fn eq_part(self: inout Self, t: Int, a: Str, b: Str, no: Str):
+  fn eq_part(self: inout Self, of: Int, a: Str, b: Str, no: Str):
+    let t = self.ts.bare(of)
     return if t == UNIT
     let x = self.load!(t, a)
     let y = self.load!(t, b)
@@ -1259,7 +1281,8 @@ struct Gen:
     self.jnz!(c, ok, no)
     self.place!(ok)
   # Mixes a value into the hash `h`.
-  fn hash_part(self: inout Self, t: Int, r: Str, h: Str) -> Str:
+  fn hash_part(self: inout Self, of: Int, r: Str, h: Str) -> Str:
+    let t = self.ts.bare(of)
     return h if t == UNIT
     var f = "$rt_hash_int"
     if t == STR:
@@ -1271,14 +1294,16 @@ struct Gen:
   fn hash_at(self: inout Self, t: Int, a: Str, h: Str):
     let x = self.load!(t, a)
     self.store_int!(self.hash_part!(t, x, self.l!("loadl " + h)), h)
-  fn dump_part(self: inout Self, t: Int, a: Str):
+  fn dump_part(self: inout Self, of: Int, a: Str):
+    let t = self.ts.bare(of)
     if self.ts.agg(t) and self.ts.kind(t) != SIMD:
       let h = self.helper!("dump", t)
       self.o!("call {h}(l {a})")
     else if self.ts.size(t) > 0:
       let size = self.ts.size(t)
       self.o!("call $rt_dump(l " + a + ", l " + str(size) + ")")
-  fn gen_part(self: inout Self, t: Int, d: Str):
+  fn gen_part(self: inout Self, of: Int, d: Str):
+    let t = self.ts.bare(of)
     return if t == UNIT
     var r = ""
     if self.ts.is_int(t) or t == DURATION:
@@ -1297,14 +1322,16 @@ struct Gen:
       return ()
     self.store!(t, r, d)
 
-  fn show(self: inout Self, t: Int, r: Str, quoted: Bool):
+  fn show(self: inout Self, of: Int, r: Str, quoted: Bool):
+    let t = self.ts.bare(of)
     if t == STR and not quoted:
       self.o!("call $rt_show_str(l {r})")
     else if t == CHAR and not quoted:
       self.o!("call $rt_show_char(l {r})")
     else:
       self.show_inner!(t, r)
-  fn show_inner(self: inout Self, t: Int, r: Str):
+  fn show_inner(self: inout Self, of: Int, r: Str):
+    let t = self.ts.bare(of)
     let i = self.ts.all[t]
     if t == DURATION:
       self.o!("call $rt_show_span(l {r})")
@@ -1399,7 +1426,7 @@ struct Gen:
     let f = self.pop_fx!()
     if self.probe.step == FINDS and sym == self.probe.sym:
       self.probe.uses = f.captures.map(c => c.from)
-    let r = if self.ts.agg(ret) or ret == UNIT or ret == NEVER then "" else class_of(ret) + " "
+    let r = if self.ts.agg(ret) or ret == UNIT or ret == NEVER then "" else self.class(ret) + " "
     self.out += "function " + r + sym + "(" + sig + ") {{\n@start\n"
     self.out += f.allocs
     self.out += f.body
@@ -1454,7 +1481,7 @@ struct Gen:
       a.push!("l " + slot)
     for x in args:
       if x.t != UNIT:
-        a.push!(class_of(x.t) + " " + x.r)
+        a.push!(self.class(x.t) + " " + x.r)
     let call = "call " + sym + "(" + a.join(", ") + ")"
     if slot != "":
       self.o!(call)
@@ -1468,7 +1495,7 @@ struct Gen:
     if ret == UNIT or ret == NEVER:
       self.o!(call)
       return "0"
-    self.op!(class_of(ret), call)
+    self.op!(self.class(ret), call)
   # Calls a function of `Map` in the prelude that returns a number.
   fn map_call(self: inout Self, p: Prog, t: Int, name: Str, args: [Str]) -> Str:
     let f = self.struct_fn(p, t, name).expect("a function of Map")
@@ -1896,8 +1923,9 @@ struct Gen:
         self.store_int!(self.l!("add {n}, 1"), np)
         self.jmp!(top)
         self.place!(end)
-        if self.ts.is_int(i.parts[0]):
-          let signed = Int(self.ts.all[i.parts[0]].flag)
+        let e = self.ts.bare(i.parts[0])
+        if self.ts.is_int(e):
+          let signed = Int(self.ts.all[e].flag)
           self.o!("call $rt_gen_order(l %d, l {self.ts.size(i.parts[0])}, l {signed})")
       _ -> self.o!("call $rt_gen_str(l %d)")
 
@@ -1946,7 +1974,8 @@ struct Gen:
     self.next!(k)
 
   # Reads what `send` wrote. The bytes can be anything, so each of them is checked. After a mistake, all that follows is zero.
-  fn take_part(self: inout Self, t: Int, d: Str):
+  fn take_part(self: inout Self, of: Int, d: Str):
+    let t = self.ts.bare(of)
     return if self.ts.size(t) == 0
     if self.ts.agg(t):
       let h = self.helper!("take", t)

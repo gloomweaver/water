@@ -913,7 +913,10 @@ struct Parser:
         let n = name(gs, &at)?
         let g = generics(gs, &at)?
         return wrong(gs, at, "G005", "expected `=`") if not eat(gs, &at, "=")
-        ast.Alias(name: n, generics: g, ty: self.ty!(gs, &at)?)
+        if self.starts_new(gs, at):
+          self.new_type!(gs, &at, n, g)?
+        else:
+          ast.Alias(name: n, generics: g, ty: self.ty!(gs, &at)?)
       "const":
         let d = self.decl!(gs, &at, false)?
         ast.Const(name: d.name, ty: d.ty, value: d.value)
@@ -942,6 +945,24 @@ struct Parser:
     var ms = []
     self.members!(inner, fails, &ms)?
     ast.StructDecl(name: n, generics: g, members: ms, fails: fails)
+  # Whether `new` makes a type here. It is an ordinary name otherwise, so `type A = new` is another name for the type `new`.
+  fn starts_new(self, gs: [Node], at: At) -> Bool:
+    return false if not is_at(gs, at, 0, "new") or self.macros.has("new")
+    [reader.ID, reader.PARENS, reader.BRACKETS].any(k => kind_at(gs, at, 1, k))
+  # `new T` after the `=` of a `type`, and perhaps a block with functions
+  fn new_type(self: inout Self, gs: [Node], at: inout At, n: Name, g: [Name], out: cap Expansion) -> ast.StructDecl | Error:
+    let pos = gs[at.i].kids[at.p].pos
+    at.p += 1
+    let of = ast.Field(name: Name(s: "value", mark: 0, pos: pos), ty: self.ty!(gs, &at)?)
+    var ms: [ast.Field | Fun | ast.Attribute | ast.Case] = []
+    if is_kind(gs, at, reader.BLOCK):
+      let inner = gs[at.i].kids[at.p].kids
+      at.p += 1
+      self.members!(inner, false, &ms)?
+      for m in ms:
+        if m is ast.Field:
+          return reader.fail("G007", m.name.pos, "a type made with `new` holds one value, so only functions can stand here")
+    ast.StructDecl(name: n, generics: g, members: [of, ..ms], wraps: true)
   # `enum When:` with a name on each line. Only a macro of the library, such as `@json`, can add functions.
   fn enum_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.StructDecl | Error:
     let n = name(gs, &at)?

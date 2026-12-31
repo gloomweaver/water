@@ -8,6 +8,7 @@ import std.encoding
 import std.gzip
 import std.json
 import std.random
+import std.regex
 
 # One test. `kind` says what to do with the texts.
 struct Job:
@@ -271,6 +272,7 @@ fn run(j: Job, set: Setup, w: Int, sys: cap System) -> Str:
     "missing" -> missing(j, set)
     "arms" -> many_arms(j, set, w)
     "size" -> size(set, w)
+    "free" -> free(set)
     "parts" -> in_parts(set)
     "thin" -> thin(j, set)
     "constants" -> constants(set)
@@ -554,6 +556,7 @@ fn options(jobs: inout [Job], set: Setup):
       jobs.push!(Job(kind: "deep", name: command, src: name))
   jobs.push!(Job(kind: "init", name: "water init"))
   jobs.push!(Job(kind: "size", name: "programs without `eval`"))
+  jobs.push!(Job(kind: "free", name: "a type made with `new` costs nothing"))
   for b in set.backends:
     jobs.push!(Job(kind: "small", name: "hello world is small", src: b))
   jobs.push!(Job(kind: "constants", name: "a constant is not computed again after a change elsewhere"))
@@ -612,6 +615,18 @@ fn size(set: Setup, w: Int, sys: cap System) -> Str | Fail:
     return o.err if o.code != 0
     sizes.push!((sys.fs.info(file)?).size)
   if sizes[0] == sizes[1] and sizes[0] < 1.mb and sizes[2] > 1.mb then "" else "  sizes {sizes}"
+# The program for a type made with `new` is the one for the type inside, apart from the numbers in names and places.
+fn free(set: Setup, sys: cap System) -> Str | Fail:
+  let file = set.dir + "/free.water"
+  let code = "type Id = new Int\nconst ALL = [Id(1), Id(2)]\nstruct User:\n  id: Id\nfn next(a: Id, u: User) -> Id:\n  a + u.id * 2\n"
+  let main = "fn main(io: cap Stdio):\n  var t = Id(1)\n  for x in [Id(1), Id(2)]:\n    t = next(t, User(id: x))\n  io.print(\"{{t}} {{ALL}} {{[t].contains(Id(2))}}\")\n"
+  var made: [Str] = []
+  for src in [code + main, (code + main).replace("new Int", "Int").replace("Id(1)", "1").replace("Id(2)", "2")]:
+    sys.fs.write(file, src)?
+    let o = water(set, [], ["ir", file], "")?
+    return o.err if o.code != 0
+    made.push!(re"[0-9]+".replace(o.out, "0"))
+  if made[0] == made[1] then "" else differs(made[1], made[0], "")
 # A release build of a large program compiles only the parts that changed. Here a part has 30 lines, so that a small program has several.
 fn in_parts(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/parts"
@@ -968,7 +983,7 @@ fn in_lldb(j: Job, set: Setup, sys: cap System) -> Str | Fail:
     args.push!(c)
   args.push!(exe)
   let o = sys.proc.capture(args, "")?
-  for want in ["double(p=Point(x: 2, y: 2.5), by=3) at values.water:{stop}", "main(io=Stdio) at values.water:", "p = Point(x: 2, y: 2.5)", "by = 3", "half = 6", "name = \"Ada\"", "small = 200", "letter = 'é'", "names = [\"one\", \"two\", \"Ada!\"]", "points = [Point(x: 1, y: 1.5), Point(x: 2, y: 2.5)]", "ages = {{\"Ada\": 36}}", "maybe = 7", "none = None"]:
+  for want in ["double(p=Point(x: 2, y: 2.5), by=3) at values.water:{stop}", "main(io=Stdio) at values.water:", "p = Point(x: 2, y: 2.5)", "by = 3", "half = 6", "name = \"Ada\"", "small = 200", "letter = 'é'", "names = [\"one\", \"two\", \"Ada!\"]", "points = [Point(x: 1, y: 1.5), Point(x: 2, y: 2.5)]", "ages = {{\"Ada\": 36}}", "maybe = 7", "none = None", "far = 1.5", "key = \"k\""]:
     return "  no `{want}` in\n{o.out}{o.err}" if not o.out.contains(want)
   ""
 

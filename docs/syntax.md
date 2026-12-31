@@ -182,13 +182,13 @@ true     type     var      while    with
 
 ```
 
-Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). `comptime` belonged to an older version, and only leads to an error that says what to write. They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `enum` works in the same way. `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
+Reserved words cannot name a variable, type, function, or field in a declaration (`G011`). `comptime` belonged to an older version, and only leads to an error that says what to write. They are permitted after `.` and as named argument labels (e.g., `fs.read(path, in: scratch)`). `self` and `Self` are contextual identifiers, not reserved words. So is `error`: it declares an error type at the start of an item if a name follows, and is an ordinary name everywhere else (`log.error("...")`). `enum` works in the same way. `new` only means something behind the `=` of a `type` with a type after it, so functions and variables can be called `new`. `test` starts a test at the start of an item, and is an ordinary name everywhere else (`test.MemFs.new()`).
 
 ### 2.2 Items
 
 ```ebnf
 file      = {item}
-item      = import | cimport | fn | struct | error | enum | impl | capdecl | capbundle | alias | const | macro | test | macrocall | attribute
+item      = import | cimport | fn | struct | error | enum | impl | capdecl | capbundle | alias | newtype | const | macro | test | macrocall | attribute
 import    = 'import' path ['as' NAME]
 cimport   = '#import' STRING ['as' NAME] [BLOCK('blocking' ':' '[' [NAME {',' NAME}] ']')]
 fn        = 'fn' NAME [generics] '(' {param} ')' ['->' type] BLOCK(stmt)
@@ -208,6 +208,7 @@ limits    = '.limit' '(' {NAME ':' (rule | '[' {rule} ']' | 'true')} ')' | ('.st
 rule      = STRING
 capsig    = 'fn' NAME '(' {param} ')' ['->' type]
 alias     = 'type' NAME [generics] '=' type
+newtype   = 'type' NAME [generics] '=' 'new' type [BLOCK(fn | attribute)]
 const     = 'const' NAME [':' type] '=' expr
 macro     = 'macro' NAME '(' {NAME} ['..' NAME] [NAME ':' 'Typed'] {NAME ':' captype} ')' BLOCK(stmt)   # captype: a type that starts with 'cap'
 attribute = '@' NAME ['(' {any} ')' | text]
@@ -222,6 +223,7 @@ path      = NAME {'.' NAME}
 * An `error` is a struct that `?`, `??` and `else` treat as a failure (2.6). Without a `Block` it has no fields, and its name alone is its value: `return NotFound`.
 * An `error` with a `case` is a group of errors (2.6).
 * An `enum` is a type with a few names as its values (2.6). A line with anything but one name is an error (`G007`).
+* `type A = Int` is another name for `Int`, and `type A = new Int` is a type of its own (2.6). `new` takes the whole type to its right, also `Int | Str`.
 * `private` and `impl` are ordinary names everywhere else. What they mean is in [permissions.md](permissions.md).
 * An `attribute` stands on a line of its own before the item or member that it changes (2.8). As the last `Group` it is an error (`G001`).
 
@@ -598,6 +600,51 @@ fn colored(o: Options, is_terminal: Bool) -> Bool:
 * `==`, `is`, constants, default values, `When?` and keys of a `Map` work as for other types. `<` does not, and there are no numbers behind the names. A `match` gives a number or a text where one is needed.
 * `@json` before an `enum` turns it into JSON and back, see [library.md](library.md#json-for-structs-json).
 * The type is the union of its names, so `When | Str` and `When.Auto | When.Never` are types too. For alternatives that carry values, use a union of structs.
+
+#### Types of Your Own from Others
+
+```water
+type UserId = new Int
+type OrderId = new Int
+type Key = new Int | Str
+
+fn load(id: UserId) -> Str:
+  "user {id.value}"
+fn shown(k: Key) -> Str:
+  match k.value:
+    n: Int -> "number {n}"
+    s: Str -> "name {s}"
+```
+
+`load(UserId(7))` compiles. `load(7)` and `load(OrderId(7))` are errors (`E100`), although all of them are an `Int` in memory. The program has no cost for it: at run time the value is
+what is inside, in the same register or the same bytes.
+
+* **A value** is made with the name of the type, and nothing becomes one by itself: `UserId(7)`, also for a literal, and `Key("a")` or `Key(7)`. **`.value`** is what is inside, and can be assigned in
+  a `var`. A pattern takes it apart, too: `UserId(value: 7) -> ...`.
+* **As before:** `==`, keys of a `Map`, and `<` and `sort()` if the values inside have an order. All of these take two values of the same type. A text shows only what is inside: `"{UserId(7)}"` is `7`.
+* **Calculating** works if a single type of numbers is inside. The table has `type Meters = new F64` as `m`:
+
+| Code | Result |
+|---|---|
+| `m + m`, `m - m`, `m % m`, `-m`, for integers `m +% m` and `m -% m` | `Meters` |
+| `m * 2.0`, `2.0 * m`, `m / 2.0` | `Meters` |
+| `m / m` | `F64` |
+| `m + 2.0`, `m * m`, `2.0 / m`, or `m` with another type made with `new` | an error |
+
+  With a `Duration` inside, the plain number is an `Int`. `+=`, `-=`, `*=` and `/=` follow from that. For anything else use the values inside: `a.value * b.value`. A `Str` or a union with a number has none of these operators.
+* **Functions** of the type inside are not there: `name.value.len()`, not `name.len()`. The type can have functions of its own in a `Block`, and an `impl`. A field there is an error (`G007`):
+
+```water
+type Celsius = new F64:
+  fn from_f(f: F64) -> Self:
+    Self((f - 32) / 1.8)
+  fn is_hot(self) -> Bool:
+    self > Self(30)
+```
+
+* **Inside** can be any type of values: lists, structs, functions, `Int?`, or another type made with `new`. A capability is an error (`E105`), and so is a type inside itself without a list (`E110`).
+* **Parameters:** `type Id<T> = new Int` has a parameter that it does not use, so that `Id<User>` and `Id<Order>` are two types. `Id<User>(7)` makes one, or `Id(7)` where the type is known.
+* `@json` before it reads and writes what is inside, see [library.md](library.md#json-for-structs-json). Random values in tests are made for what is inside, and shown like that.
 
 `x is T` tests whether a union holds a `T`, which may itself be a union: `result is NotFound | BadLine`. A test that is always true (`E102`) or never true (`E100`) is an error. Where the answer is known, a variable has the type that was found:
 

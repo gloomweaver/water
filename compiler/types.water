@@ -45,6 +45,7 @@ struct Info:
   kind: Int
   n: Int = 0  # bits, or values in an array
   flag: Bool = false  # signed, a mask, or declared with `error`
+  wraps: Bool = false  # made with `new`: a struct whose value is that of its field
   id: Str = ""  # `module::Name`
   module: Int = 0
   decl: Int = 0
@@ -226,7 +227,7 @@ struct Types:
   fn struct_of(self: inout Self, p: Prog, module: Int, name: Str, args: [Int]) -> Int:
     return NONE if module == 0 and name == "None"
     let at = p.mods[module].decls[name].at
-    self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, flag: p.structs[at].fails, n: p.structs[at].group))
+    self.make!(Info(kind: STRUCT, id: p.mods[module].name + "::" + name, module: module, decl: at, parts: args, flag: p.structs[at].fails, n: p.structs[at].group, wraps: p.structs[at].wraps))
   # Members that are unions themselves are taken apart.
   fn union(self: inout Self, of: [Int]) -> Int:
     var out = []
@@ -286,8 +287,17 @@ struct Types:
     self.all[t].kind == INTEGER and t != DURATION
   fn is_map(self, t: Int) -> Bool:
     self.all[t].kind == STRUCT and self.all[t].id == "::Map"
+  # What the values of a type made with `new` are at run time, and `t` itself for any other
+  fn bare(self, t: Int) -> Int:
+    var x = t
+    # A type that contains itself is an error, which an editor goes on after.
+    for _ in 0..MAX_NESTED:
+      break if x < 0 or not self.all[x].wraps or self.all[x].fields.is_empty()
+      x = self.all[x].fields[0].ty
+    x
   # Held in memory and passed by address, instead of in a register
-  fn agg(self, t: Int) -> Bool:
+  fn agg(self, of: Int) -> Bool:
+    let t = self.bare(of)
     let k = self.all[t].kind
     t == STR or k != SCALAR and k != INTEGER and k != CAP and k != CAPS
   # How the IR names the lanes of a vector
@@ -500,6 +510,10 @@ struct Types:
         return name if made.has(name) or i.module == 0
         # A struct can contain itself.
         made.set!(name, "")
+        if i.wraps:
+          let inner = self.spelled(p, i.fields[0].ty, &made)?
+          made.set!(name, "type " + name + " = new " + inner + "\n")
+          return name
         var out = (if i.flag then "error " else "struct ") + name + ":\n"
         for f in i.fields:
           out += "  " + f.name + ": " + self.spelled(p, f.ty, &made)? + "\n"
@@ -892,7 +906,7 @@ struct Types:
       return b if b >= 0
       return env.own if t.name == "Self" and env.own >= 0
     if t.name == "SoA" and args.len() == 1:
-      return reader.fail("E111", t.pos, "`SoA<T>` needs a struct") if self.kind(args[0]) != STRUCT
+      return reader.fail("E111", t.pos, "`SoA<T>` needs a struct") if self.kind(args[0]) != STRUCT or self.all[args[0]].wraps
       return self.soa!(args[0])
     return self.chan_of!(args[0], t.pos) if t.name == "Chan" and args.len() == 1
     let f = p.find(env.module, t.name, t.mark) else:
@@ -982,6 +996,8 @@ struct Types:
             self.depth = depth
             self.errors.push!(e)
             continue
+          if self.all[t].wraps and (x == NEVER or self.scoped(x)):
+            return reader.fail("E105", f.name.pos, "`new` needs a type of values, not `" + self.show(x) + "`")
           # The library's `Cleanup` has the scope that it belongs to.
           if self.no_field(x) and not (self.all[t].id == "::Cleanup" and self.all[x].id == "::Scope"):
             let why = if self.kind(x) == CAPS then "; give it a field for each capability" else ""

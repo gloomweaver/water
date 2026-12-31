@@ -342,6 +342,7 @@ fn copy(note: Note) -> Note | json.JsonErr:
 
 * **Types:** `Str`, `Bool`, `Int`, `F64`, `Duration` as a text such as `"1h 30m"`, `json.Json` for anything, other structs and `enum`s with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these. A map is an object, and its keys come in the order in which they were added.
 * **An `enum`** with `@json` before it is a text with the name, such as `"Auto"` for `When.Auto`. Any other text is an error that lists the names: `expected "Auto", "Never" or "Always"`.
+* **A type made with `new`** and `@json` before it is in JSON what is inside: `7` for `UserId(7)`. The error has its name: `` `UserId` must be a whole number``. It cannot have type parameters.
 * **Missing keys** give the default of the field, or `None` for a `T?`. Without either, it is an error. Keys that the struct does not have are skipped.
 * **Errors** say what is wrong and where: `` `id` must be a whole number`` with `line` and `col`.
 * **`@skip`** before a field leaves it out, and so does `private`. If such a field has no default, the struct can only be written, and there is no `from_json`.
@@ -848,7 +849,7 @@ With `a + (b - a) / 2` it holds.
   its condition runs. A wrong one makes the test fail with its line and both sides of a comparison, such as `main.water:8:7: invariant failed: 5 <= 4`. After `break` and
   `return` it is not checked. An `invariant` with `all` looks at the whole range in every step. With 10,000 items that takes 0.1 s, and with 50,000 already 1.4 s, so
   give such a loop short lists in tests, or let Z3 [prove the test](#a-test-that-is-also-a-proof).
-* **What a proof can use:** `Bool`, integers, `Char`, texts, lists, structs, `enum`s, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
+* **What a proof can use:** `Bool`, integers, `Char`, texts, lists, structs, `enum`s, types made with `new`, unions, `None` and errors, `match`, and functions without capabilities that do not call themselves. Not yet:
   floats, maps, arrays of a fixed size, groups of errors, `&`, `|`, `^` and shifts, functions as values that are not written in the call, and functions that another macro changes. The error says what it is.
 * **Texts** are bytes for a proof, as they are for the program: `s.len()` counts bytes, and `s` can have some that are no characters. In the values of an error, such a byte looks like `<ff>`.
   A proof knows `+`, `"{x}"`, `str(...)`, `s[i]`, `s[a..b]`, `==`, `len`, `is_empty`, `starts_with`, `ends_with`, `contains`, `find`, `trim`, `lower`, `upper`, `repeat`, `split`, `parse_int` and

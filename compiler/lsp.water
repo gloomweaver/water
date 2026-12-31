@@ -1032,6 +1032,7 @@ fn built_in(v: View, t: Target, name: Str) -> known.Known?:
   let owner = v.x.g.notes.owners.get(notes.key(t.pos))
   if owner is Int:
     let limit = limit_of(system_cap(v, owner), name)
+    return inner_value(v, owner) if name == "value" and v.x.g.ts.all[owner].wraps
     return limit if limit is known.Known
     let of = family(v, owner)
     let k = known.find(of, name)
@@ -1055,6 +1056,9 @@ fn built_in(v: View, t: Target, name: Str) -> known.Known?:
     # All integers have `wrap`.
     return known.find(if name == "wrap" then "Int" else l[a..k], name)
   known.find("", name)
+# The field that a type made with `new` has. Nobody wrote it.
+fn inner_value(v: View, t: Int) -> known.Known:
+  known.Known(of: "", name: "value", how: "value: " + shown(v, v.x.g.ts.all[t].fields[0].ty), what: "What is inside.")
 # The prelude has some of them as functions with other parameters, which the compiler fills in.
 fn instead(v: View, d: look.Def) -> known.Known?:
   if d.kind == look.FUN and d.pos.file == 0 then known.find("", d.name) else None
@@ -1462,6 +1466,12 @@ fn struct_shape(v: View, d: look.Def, name: Str, what: Str) -> Shape?:
   let own = d.pos.file == 1
   var ps = []
   for f in v.x.l.p.structs[d.at].fields:
+    if v.x.l.p.structs[d.at].wraps:
+      # The type stands behind the word `new`, where the field has its place.
+      let l = code_of(v.i.line(f.name.pos)[look.byte_at(v.i.line(f.name.pos), f.name.pos.col)..])
+      let of = (if l.ends_with(":") then l[0..l.len() - 1] else l)[3..].trim()
+      ps.push!(help.Param(text: of, name: "", of: of, what: ""))
+      break
     continue if f.private and not own
     continue if known.INNER.split(" ").contains(d.name + "." + f.name.s)
     let text = code_of(v.i.line(f.name.pos))
@@ -1800,7 +1810,8 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     # Nothing but its own names and rules can stand in a limit.
     return list(out) if arguments(v, call, &out)
   for w in known.names(known.KEYWORDS):
-    if want == help.VALUE or w == "cap" or w == "fn":
+    let fits = if w == "new" then l[0..from].starts_with("type ") and l[0..from].ends_with("= ") else want == help.VALUE or w == "cap" or w == "fn"
+    if fits:
       # What `arguments` has found comes first, and nothing twice.
       if not seen.has(w) and not (["true", "false"].contains(w) and out.any(e => text_at(e, "label") == w)):
         out.push!(known_entry(known.row(known.KEYWORDS, w), 14, "4"))
@@ -1866,6 +1877,9 @@ fn members(v: View, t: Int, out: inout [Json]):
       let d = p.structs[i.decl]
       if i.id == "::Arc":
         out.push!(entry("value", 5, shown(v, i.parts[0]), "The value. Changing it copies it first if others have it, too.", "0"))
+      if i.wraps:
+        let k = inner_value(v, t)
+        out.push!(entry(k.name, 5, k.how, k.what, "0"))
       for f in d.fields:
         if p.mods[i.module].is_c():
           out.push!(entry(f.name.s, 5, cshow.field(f), "", "0"))
