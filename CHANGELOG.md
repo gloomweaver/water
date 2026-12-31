@@ -14,6 +14,7 @@ fixes things.
 * Editors help with C headers as with Water code. After `#import "stdlib.h" as c`, `c.` lists the functions, constants, structs and types of the header, with their types
   in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
   no header is read.
+* `invariant:` and `assume:` of `std.proof` take a block with one condition in each line, and an error names the line that is wrong. `invariant(x)` still works.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
 * A function of a `with` handler can leave out its types, which are then those of the capability: `with site = http.App:` and `fn handle(req):`. It writes all of them
   or none, and has to write them if a parameter is `inout` or a capability. Editors show the types as hints. See [docs/syntax.md](docs/syntax.md#lexical-handlers-with).

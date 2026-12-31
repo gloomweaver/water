@@ -4,7 +4,7 @@
 #
 #   @proof
 #   fn search_is_right(xs: [Int], x: Int):
-#     assume(proof.all(0, xs.len() - 1, i => xs[i] <= xs[i + 1]))
+#     assume(is_sorted(xs))
 #     ...
 #     assert ...
 #
@@ -33,15 +33,19 @@ fn timeout(seconds: Int):
   ()
 
 # In a proof: only inputs count for which this runs and is true.
+# With a block, each line is a condition of its own, and all of them count.
 macro assume(cond):
-  quote:
-    if false:
-      assert $cond
+  unused(cond)
 # At the start of a loop: what is true before each step and after the last one. Costs nothing when the program runs.
 macro invariant(cond):
-  quote:
-    if false:
-      assert $cond
+  unused(cond)
+# Asks for a `Bool` in each line, and leaves nothing of it in the program
+fn unused(cond: Ast) -> Ast:
+  Ast.block(conditions(cond).map(fn(c: Ast) -> Ast:
+    quote:
+      if false:
+        assert $c
+  ))
 
 macro proof(f: Typed, proc: cap Proc):
   let every = quote:
@@ -191,6 +195,12 @@ fn level(w: Str) -> Int:
     "+" | "-" | "+%" | "-%" -> 10
     "*" | "/" | "%" | "*%" -> 11
     _ -> -1
+# The conditions of an `assume` or `invariant`: the lines of its block, or the one in its parentheses
+fn conditions(n: Ast) -> [Ast]:
+  if is_block(n) then n.groups() else [n]
+# Whether a line is `name(condition)`, or `name:` with a block
+fn is_rule(ns: [Ast], name: Str) -> Bool:
+  ns.len() == 2 and is_word(ns, 0, name) and (is_block(ns[1]) or ns[1].kind() == "parens")
 # Whether a name follows by a way to a part of it, and then by a change
 fn changes(ns: [Ast], i: Int) -> Bool:
   var k = i + 1
@@ -1399,14 +1409,15 @@ struct Prover:
         let c = self.condition!(ns[1..])
         self.check!(ns[1], c, "this is not always true")
         unit()
-      "assume" if is_kind(ns, 1, "parens") and ns.len() == 2:
-        self.assume!(ns[1])
+      "assume" if is_rule(ns, "assume"):
+        for c in conditions(ns[1]):
+          self.assume!(c)
         if self.depth == 0 and self.bounds.is_empty():
           let i = self.asks.len()
           self.asks.push!(Ask(node: ns[1], what: "", shown: [], loops: false, possible: true))
           self.out.push!("(push)(echo \"#{i}\")(assert {self.now.live})(check-sat)(pop)")
         unit()
-      "invariant" if is_kind(ns, 1, "parens") and ns.len() == 2:
+      "invariant" if is_rule(ns, "invariant"):
         Ast.error(n, "`invariant` stands at the start of a loop")
       "with" | "catch" -> no(n, "`{w}`")
       _:
@@ -1421,7 +1432,7 @@ struct Prover:
     self.value!(ns, None)
   fn assume(self: inout Self, n: Ast):
     let before = replace(&self.assuming, true)
-    let c = self.condition!([n])
+    let c = self.condition!(parts(n))
     self.fact!(c)
     self.assuming = before
   fn right_side(self: inout Self, ns: [Ast], want: Type?) -> Val:
@@ -1623,8 +1634,8 @@ struct Prover:
     var code = []
     for g in body:
       let gs = parts(g)
-      if gs.len() == 2 and is_word(gs, 0, "invariant") and is_kind(gs, 1, "parens"):
-        rules.push!(gs[1])
+      if is_rule(gs, "invariant"):
+        rules.append!(conditions(gs[1]))
       else:
         code.push!(g)
     let base = self.now.vars.len()
@@ -1733,7 +1744,7 @@ struct Prover:
   fn rules(self: inout Self, rules: [Ast], what: Str):
     let before = replace(&self.assuming, false)
     for r in rules:
-      let c = self.condition!([r])
+      let c = self.condition!(parts(r))
       self.must!(r, c, what)
     self.assuming = before
 

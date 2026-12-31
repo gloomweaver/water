@@ -770,9 +770,10 @@ fn search(xs: [Int], x: Int) -> Int?:
   var low = 0
   var high = xs.len()
   while low < high:
-    invariant(0 <= low and low <= high and high <= xs.len())
-    invariant(proof.all(0, low, i => xs[i] < x))
-    invariant(proof.all(high, xs.len(), i => xs[i] > x))
+    invariant:
+      0 <= low and low <= high and high <= xs.len()
+      proof.all(0, low, i => xs[i] < x)
+      proof.all(high, xs.len(), i => xs[i] > x)
     let mid = low + (high - low) / 2
     if xs[mid] == x:
       return mid
@@ -826,9 +827,10 @@ With `a + (b - a) / 2` it holds.
 * **What is shown:** each `assert` in the proof and in the functions that it calls, and that nothing there stops the program: no result that does not fit into its
   type, no index outside of a list, no division by zero, no `expect` without a value and no `panic`.
 * **`assume(x)`** leaves out all inputs for which `x` is false or stops the program. If none are left, that is an error, because everything would be true then.
+* **With a block**, `invariant:` and `assume:` take one condition in each line, and all of them have to be true. An error names the line. `invariant(x)` is short for a single one.
 * **`proof.all(from, to, i => ...)`** says that something is true for each number from `from` up to, but not including, `to`, and `proof.any` that it is for one of them.
   Both are ordinary functions, too. `xs.all(...)`, `xs.any(...)` and `xs.contains(x)` say it about the items of a list.
-* **Loops:** a proof knows about a loop only what the `invariant` lines at the top level of its body say. Each has to be true when the loop starts, and still be true
+* **Loops:** a proof knows about a loop only what each `invariant` at the top level of its body says. Each has to be true when the loop starts, and still be true
   after a step if it was before. In a `for i in a..b`, that is so with `i = a` first and with the next `i` after each step, so it can say `out.len() == i`. A `for` that
   counts over at most 33 numbers which stand in the source needs no `invariant`, because all its steps are looked at.
 * **That a loop ends is not shown.** Neither is how long something takes or how much memory it needs.
