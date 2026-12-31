@@ -422,7 +422,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 | `cimport` | C headers |
 | `driver`, `main` | modules, programs that run at compile time, linking, the command line |
 | `fmt`, `tidy`, `forms`, `wrap` | the formatter, blocks that a function of the project formats, code that has a short and a full form, lines that are too long |
-| `needs`, `reach` | what functions need through others, and how much of it their code can reach |
+| `needs`, `reach`, `record` | what functions need through others, how much of it their code can reach, and `project.needs.water` |
 | `migrate`, `change`, `from_0_4`, `from_0_5` | `water migrate`, edits that keep the rest of a text, and what 0.5 and 0.6 changed |
 | `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
 | `cshow` | how an editor shows what comes from a C header |

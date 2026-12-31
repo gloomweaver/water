@@ -9,6 +9,7 @@ import emit
 import limits
 import prog
 import rules
+import types
 import walk
 import notes
 import reader
@@ -89,6 +90,49 @@ fn filled(text: Str, args: [Str]) -> Str:
     out += (args.get(k) ?? OPEN) + part[end + 1..]
   out
 
+# The capability `t` with only what the function `f` can reach, or `t` itself if that is all of it, or if nobody can say
+fn narrow(g: inout emit.Gen, f: Int, t: Int) -> Int:
+  let ls = lines(g.reach, g.ts, f, t)
+  if ls.is_empty() then t else g.ts.with_limits!(t, ls)
+fn lines(r: Reach, ts: types.Types, f: Int, t: Int) -> [limits.Limit]:
+  let i = ts.all[t]
+  let known = limits.slots(i.id)
+  return [] if known.is_empty() or limits.is_c(i.id) or i.id == "::Clock" or i.id == "::Sync"
+  var out: [limits.Limit] = []
+  for s in known:
+    var rs = []
+    for x in r.of.get(f) ?? []:
+      continue if x.id != i.id
+      return [] if x.key == ALL
+      if x.key == s.key:
+        let rule = rule_of(s.kind, x)
+        let some = if rule == "" then any(s.kind) else rule
+        # An exact name has no form for `any`.
+        return [] if some == ""
+        if not i.limits.is_empty() and not limits.allows(s.kind, limits.at(i.limits, s.key), some):
+          for own in limits.at(i.limits, s.key):
+            if not rs.contains(own):
+              rs.push!(own)
+        else if not rs.contains(some):
+          rs.push!(some)
+    let all = rs
+    rs = rs.filter(a => not all.any(b => a != b and s.kind != limits.SWITCH and rules.rule_within(s.kind, a, b)))
+    if not rs.is_empty():
+      out.push!(limits.Limit(key: s.key, rules: rs.sort()))
+  return [] if out.is_empty()
+  # All of everything is the capability itself.
+  return [] if out.len() == known.len() and out.all(l => l.rules == [any(limits.kind_of(i.id, l.key))])
+  out
+# What of the capability `t` is not in `have`. That is `t` itself where rules cannot say it.
+fn beyond(g: inout emit.Gen, t: Int, have: [limits.Limit]) -> Int:
+  let i = g.ts.all[t]
+  return t if have.is_empty()
+  var out: [limits.Limit] = []
+  for l in i.limits:
+    let rs = l.rules.filter(r => not limits.allows(limits.kind_of(i.id, l.key), limits.at(have, l.key), r))
+    if not rs.is_empty():
+      out.push!(limits.Limit(key: l.key, rules: rs))
+  if out.is_empty() then t else g.ts.with_limits!(t, out)
 # One step on the way to a use: in the function `fun`
 struct Step:
   fun: Int

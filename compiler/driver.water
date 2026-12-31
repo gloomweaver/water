@@ -13,6 +13,7 @@ import emit
 import notes
 import needs
 import reach
+import record
 import gen
 import cimport
 import clibs
@@ -186,6 +187,8 @@ struct Loader:
   top: [Node] = []
   modules: [Str] = []
   values: Bool = false  # whether an editor asks for the types of all values
+  changed: Str = ""  # what libraries need now and did not before
+  found: [record.Lib] = []  # what the functions of libraries need
   slot: Int = 0
   shows: Bool = true
   c_ready: Bool = false  # whether `flags` has what the `c_libs` of the project need
@@ -379,7 +382,7 @@ fn add_files(dir: Str, depth: Int, out: inout [Str], fs: cap Fs):
   for name in fs.list(if dir == "" then "." else dir) ?? []:
     continue if name.starts_with(".") or name == "target" or name == "node_modules"
     let p = path.join(dir, name)
-    if name.ends_with(".water") and name != PROJECT and name != "project.local.water":
+    if name.ends_with(".water") and name != PROJECT and name != "project.local.water" and name != record.FILE:
       out.push!(p)
     else if depth < 12 and not name.contains("."):
       let i = fs.info(p)
@@ -1664,6 +1667,8 @@ fn compile_with(from: sink Loader, main: Str, entry: Int, release: Bool, info: I
     sys.proc.stop(r.child)
   let text = code else(e):
     return IoError(msg: l.show(e))
+  if l.project.path != "" and not l.host.in_memory:
+    l.changed = record.update(l.project, l.found)
   Compiled(code: text, from: l)
 
 # What a debugger asks: an expression, and the function and place where the program stopped
@@ -1820,7 +1825,7 @@ fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, S
   l.values = values
   l.p.near = if main.starts_with("/") then folder(main) else ""
   let file = path.name(main)
-  let settings = file == PROJECT or file == "project.local.water"
+  let settings = file == PROJECT or file == "project.local.water" or file == record.FILE
   if settings:
     let checked = check_project(&l, folder(main))
     if checked is Error:
@@ -1840,7 +1845,8 @@ fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, S
   let made = checked(&l, gen.CHECK, false, false)
   let done = made.done
   var g = made.g
-  g.reach = reach.solve(l.p, g)
+  if not l.p.settled:
+    g.reach = reach.solve(l.p, g)
   if done is Error:
     g.notes.error!(done)
   for e in g.ts.errors:
@@ -1883,6 +1889,16 @@ fn checked(l: inout Loader, entry: Int, release: Bool, typed: Bool) -> Checked:
       needs.forget(&l.p)
       sure = true
       g = fresh(l, types.new(), release, typed)
+    done = gen.program(&g, l.p, entry)
+  if not l.parts.is_empty() and not stays(g, done) and (g.notes.on or done is gen.Output):
+    # The functions of libraries get no more than they reach.
+    g.reach = reach.solve(l.p, g)
+    needs.settle(&l.p, &g)
+    let known = replace(&g.reach, emit.Reach())
+    let inside = replace(&g.inside, Map())
+    g = fresh(l, replace(&g.ts, types.Types()), release, typed)
+    g.reach = known
+    g.known_inside = inside
     done = gen.program(&g, l.p, entry)
   if done is Error and not g.notes.on and not l.host.inside:
     return Checked(g: g, done: needs.explained(l.p, g, lines_of(l), done))
@@ -1935,6 +1951,8 @@ fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System
   let made = checked(&l, entry, release, false)
   var g = made.g
   let first = made.done?
+  if not l.parts.is_empty():
+    l.found = record.found(l.p, &g, l.parts, lines_of(l), record.before(l.project))
   return first if first.sites.is_empty() and info == NO_INFO
   # Compute the constants, then compile again with their values as data. Only then is there debug info.
   var results = Map()

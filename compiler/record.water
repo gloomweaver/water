@@ -1,0 +1,196 @@
+# `project.needs.water`: what the functions of each library need, as the compiler worked it out. It writes the file itself, so that an
+# update of a library that suddenly needs more shows up, as a message and in the diff.
+import ast
+import emit
+import limits
+import manifest
+import needs
+import parser
+import prog
+import reach
+import reader
+
+const FILE = "project.needs.water"
+const TOP = "# What the functions of the libraries need, worked out by Water. It writes this file; keep it in git.\n"
+struct Fun:
+  name: Str
+  caps: [Cap]
+struct Cap:
+  text: Str
+  more: Str = ""  # what of it is new, with the way to the use
+struct Lib:
+  name: Str
+  version: Str
+  funs: [Fun] = []
+  all: [Str] = []  # the names of all its functions, also those that nothing calls
+
+fn position(all: [Lib], name: Str) -> Int?:
+  all.position(x => x.name == name)
+fn before(its: manifest.Project, fs: cap Fs) -> [Lib]:
+  read(fs.read(its.dir + FILE) ?? "")
+# What the program calls, and what of it is new since `old`
+fn found(p: prog.Prog, g: inout emit.Gen, parts: Map<Str, manifest.Project>, texts: [[Str]], old: [Lib]) -> [Lib]:
+  var out: [Lib] = []
+  for m in p.mods:
+    if m.lib != "":
+      let k = position(out, m.lib) ?? out.len()
+      if k == out.len():
+        out.push!(Lib(name: m.lib, version: if parts.has(m.lib) then parts[m.lib].version else ""))
+      for d in m.decls.entries:
+        if d.value.kind == prog.FUN:
+          out[k].all.push!(within(m, d.key))
+        else if d.value.kind == prog.STRUCT:
+          for f in p.structs[d.value.at].funs.entries:
+            out[k].all.push!(within(m, d.key + "." + f.key))
+  for x in g.crossed:
+    let m = p.mods[x.module]
+    let k = position(out, m.lib) ?? 0
+    let name = within(m, (if x.own == "" then "" else x.own + ".") + p.funs[x.to].name.s)
+    continue if out[k].funs.any(f => f.name == name)
+    var caps: [Cap] = []
+    let was = known(old, m.lib, name)
+    for t in x.caps:
+      let own = reach.narrow(&g, x.to, t)
+      let text = g.ts.show(own).replace("cap ", "")
+      if not caps.any(c => c.text == text):
+        var more = ""
+        if was is Fun:
+          let part = beyond(&g, own, text, was.caps)
+          if part >= 0:
+            more = "`{g.ts.show(part).replace("cap ", "")}`{if was.caps.is_empty() then ", and needed nothing before" else ""}" + needs.stack(p, texts, needs.way(p, g, x.to, part))
+        caps.push!(Cap(text: text, more: more))
+    caps = caps.sort_by((a, b) => a.text < b.text)
+    out[k].funs.push!(Fun(name: name, caps: caps))
+  out
+fn known(old: [Lib], lib: Str, name: Str) -> Fun?:
+  let k = position(old, lib)?
+  old[k].funs.get(old[k].funs.position(f => f.name == name)?)
+# What of the capability `t` was not needed before, or -1
+fn beyond(g: inout emit.Gen, t: Int, text: Str, before: [Cap]) -> Int:
+  return -1 if before.any(x => x.text == text)
+  let i = g.ts.all[t]
+  for x in before:
+    let its = path_of(x.text) else:
+      continue
+    if "::" + its.name == i.id:
+      return -1 if its.limits.is_empty()
+      let have = limits.read(i.id, its.limits, reader.Pos()) else:
+        return t
+      return t if i.limits.is_empty()
+      return -1 if limits.excess(i.id, i.limits, have) == ""
+      return reach.beyond(&g, t, have)
+  t
+fn path_of(text: Str) -> ast.Path?:
+  let made = reader.read("[{text}]", 0) else:
+    return None
+  var line = made
+  while line.kind != reader.BRACKETS:
+    line = line.kids.get(0)?
+  var at = parser.at_group(line.kids, 0)
+  let path = parser.cap_member(line.kids, &at)
+  if path is ast.Path then path else None
+# A function of a module next to the main one has that in front.
+fn within(m: prog.Module, name: Str) -> Str:
+  if m.name == m.lib then name else m.name[m.lib.len() + 1..] + "." + name
+
+# Brings the file up to date, and says what needs more than before.
+fn update(its: manifest.Project, now: [Lib], fs: cap Fs) -> Str:
+  let path = its.dir + FILE
+  let text = fs.read(path) ?? ""
+  let old = read(text)
+  return "" if now.is_empty() and old.is_empty()
+  var out: [Lib] = []
+  var said = ""
+  for l in old:
+    # What this program does not use may be from another one of the project.
+    if its.libs.any(x => x.name == l.name) and position(now, l.name) is None:
+      out.push!(l)
+  for l in now:
+    var lib = l
+    let k = position(old, l.name)
+    if k is Int:
+      var more = ""
+      for f in old[k].funs:
+        let i = l.funs.position(x => x.name == f.name) else:
+          if l.all.contains(f.name):
+            lib.funs.push!(f)
+          continue
+        for c in l.funs[i].caps:
+          if c.more != "":
+            more += "\n`{f.name}` now needs " + c.more
+      if more != "":
+        said += (if said == "" then "" else "\n") + "note: {l.name} {l.version} needs more than {if old[k].version == l.version then "before" else old[k].version + " did"}" + more
+    lib.funs = lib.funs.sort_by((a, b) => a.name < b.name)
+    out.push!(lib)
+  out = out.sort_by((a, b) => a.name < b.name)
+  let new = write(out)
+  var wide = ""
+  if new != text:
+    # Where nobody may write, the message still comes.
+    let _ = fs.write(path, new)
+    wide = too_wide(its, out)
+  if said != "":
+    said += "\nThis is in {path} now."
+  else if new != text:
+    said = "note: {path} has changed; it belongs into git"
+  if said == "" or wide == "" then said + wide else said + "\n" + wide
+# The libraries whose `caps` have all of something, although less is enough for what the project calls. Said once, when the file changes.
+fn too_wide(its: manifest.Project, all: [Lib]) -> Str:
+  var out = []
+  for x in its.libs:
+    let k = position(all, x.name) else:
+      continue
+    for c in x.caps:
+      continue if not c.limits.is_empty()
+      var texts: [Str] = []
+      var whole = false
+      for f in all[k].funs:
+        for t in f.caps:
+          # Any address and any path are no reason to change something.
+          whole = whole or t.text == c.name or t.text.contains("\"*:*\"") or t.text.contains("\"/**\"")
+          if t.text.starts_with(c.name + ".") and not texts.contains(t.text):
+            texts.push!(t.text)
+      if not whole and not texts.is_empty():
+        out.push!("note: `{x.name}` may use all of `{c.name}`, and less is enough in its `caps`: `{texts.sort().join(", ")}`")
+  out.join("\n")
+fn write(all: [Lib]) -> Str:
+  var out = TOP
+  for l in all:
+    out += "\n{l.name} \"{l.version}\":\n"
+    for f in l.funs:
+      out += "  {f.name}: [{f.caps.map(c => c.text).join(", ")}]\n"
+  out
+# Lines that are not as `write` makes them do not count.
+fn read(text: Str) -> [Lib]:
+  var out: [Lib] = []
+  for l in text.lines():
+    if l.ends_with("\":") and not l.starts_with(" "):
+      let parts = l.split("\"")
+      out.push!(Lib(name: parts[0].trim(), version: parts.get(1) ?? ""))
+    else if l.starts_with("  ") and l.ends_with("]") and not out.is_empty():
+      let at = l.find(": [") ?? 0
+      if at > 0:
+        out[out.len() - 1].funs.push!(Fun(name: l[2..at], caps: members(l[at + 3..l.len() - 1]).map(x => Cap(text: x))))
+  out
+# The parts between the commas that stand in no brackets and no text
+fn members(s: Str) -> [Str]:
+  var out = []
+  var from = 0
+  var depth = 0
+  var quoted = false
+  for i in 0..s.len():
+    let c = s[i]
+    if c == U8('"'):
+      quoted = not quoted
+    else if quoted:
+      continue
+    else if c == U8('(') or c == U8('['):
+      depth += 1
+    else if c == U8(')') or c == U8(']'):
+      depth -= 1
+    else if c == U8(',') and depth == 0:
+      out.push!(s[from..i].trim())
+      from = i + 1
+  if s[from..].trim() != "":
+    out.push!(s[from..].trim())
+  out

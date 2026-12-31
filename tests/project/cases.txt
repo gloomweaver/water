@@ -146,7 +146,7 @@ libs:
   lib:
     version: ""
 --- check src/main.water
-libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Stdio`, which `say` asks for; add `Stdio` to the `caps` of `lib` in project.water
+src/main.water:3:3: error[E135]: the library `lib` may not use `Stdio.stdout()`, which `say` needs; add `Stdio.stdout()` to the `caps` of `lib` in project.water
 === a library opens what tasks share only with `Sync` in its `caps`
 import lib
 fn main(io: cap Stdio, sync: cap Sync):
@@ -166,7 +166,7 @@ libs:
   lib:
     caps: []
 --- check src/main.water
-libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Sync`, which `count` asks for; add `Sync` to the `caps` of `lib` in project.water
+src/main.water:4:3: error[E135]: the library `lib` may not use `Sync`, which `count` needs; add `Sync` to the `caps` of `lib` in project.water
 === and can get only a part of it
 import lib
 fn main(io: cap Stdio, sync: cap Sync):
@@ -186,7 +186,7 @@ libs:
   lib:
     caps: [Sync.limit(read: true)]
 --- check src/main.water
-libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Sync`, which `count` asks for; project.water allows only `Sync.limit(read: true)`, not all of `Sync`
+src/main.water:4:3: error[E135]: the library `lib` may not use `Sync`, which `count` needs; project.water allows only `Sync.limit(read: true)`, not all of `Sync`
 === with `Sync` it can
 import lib
 fn main(io: cap Stdio, sync: cap Sync):
@@ -224,7 +224,7 @@ libs:
   lib:
     caps: [Fs.limit(read: "a/**")]
 --- check src/main.water
-libs/lib/lib.water:1:4: error[E135]: the library `lib` may not use `cap Fs`, which `all` asks for; project.water allows only `Fs.limit(read: "a/**")`, not all of `Fs`
+src/main.water:3:11: error[E135]: the library `lib` may not use `Fs`, which `all` needs; project.water allows only `Fs.limit(read: "a/**")`, not all of `Fs`
 === a library that gets a capability in a struct
 import lib
 fn main(net: cap Net):
@@ -243,7 +243,7 @@ libs:
   lib:
     caps: [Stdio]
 --- check src/main.water
-libs/lib/lib.water:3:6: error[E135]: the library `lib` may not use `cap Net`, which `go` asks for; add `Net` to the `caps` of `lib` in project.water
+src/main.water:4:3: error[E135]: the library `lib` may not use `Net`, which `go` needs; add `Net` to the `caps` of `lib` in project.water
 === a library that a library uses has an entry of its own
 import one
 fn main(io: cap Stdio):
@@ -271,7 +271,7 @@ libs:
   two:
     caps: []
 --- check src/main.water
-libs/two/two.water:1:4: error[E135]: the library `two` may not use `cap Stdio`, which `say` asks for; add `Stdio` to the `caps` of `two` in project.water
+libs/one/one.water:3:3: error[E135]: the library `two` may not use `Stdio.stdout()`, which `say` needs; add `Stdio.stdout()` to the `caps` of `two` in project.water
 === a macro of a library cannot take the capability of its caller
 import lib
 fn main(io: cap Stdio, fs: cap Fs):
@@ -822,7 +822,7 @@ project:
 fn two(eval: cap Eval) -> Int | EvalError:
   eval("1 + 1", caps: [])
 --- check src/main.water
-libs/rules/main.water:1:4: error[E135]: the library `rules` may not use `cap Eval`, which `two` asks for; add `Eval` to the `caps` of `rules` in project.water
+src/main.water:3:16: error[E135]: the library `rules` may not use `Eval`, which `two` needs; add `Eval` to the `caps` of `rules` in project.water
 
 === another program of the project, with capabilities of its own
 fn main(io: cap Stdio):
@@ -2538,3 +2538,270 @@ fmt:
   max_line: 10
 --- check src/main.water
 project.water:2:3: error[E136]: `max_line` needs a whole number from 40 to 1000
+=== what a library needs is written down, as narrow as its code
+import shop
+fn buy(id: Int) -> Bool:
+  shop.pay(id)
+fn main(io: cap Stdio, net: cap Net, fs: cap Fs):
+  let _ = buy
+  if false:
+    io.print("{buy(1)}")
+  io.print(shop.name() + "\n" + (fs.read("project.needs.water") ?? ""))
+--- file libs/shop/project.water
+project:
+  version: "1.0"
+  main: "shop.water"
+--- file libs/shop/shop.water
+const HOST = "api.shop.com"
+fn name() -> Str:
+  "shop"
+fn send(port: Int, line: Str, net: cap Net) -> Bool:
+  net.connect(HOST, port, 0.s).has_value()
+fn pay(id: Int) -> Bool:
+  send(443, "{id}")
+--- file project.water
+libs:
+  shop:
+    version: "1.0"
+    caps: [Net.limit(connect: "api.shop.com:443")]
+--- run src/main.water
+shop
+# What the functions of the libraries need, worked out by Water. It writes this file; keep it in git.
+
+shop "1.0":
+  name: []
+  pay: [Net.limit(connect: "api.shop.com:443")]
+=== an update of a library that needs more is a note, and not an error
+import shop
+fn main(net: cap Net, fs: cap Fs):
+  shop.pay()
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay(net: cap Net):
+  let _ = net.connect("api.shop.com", 443, 0.s)
+  log()
+fn log(fs: cap Fs):
+  let _ = fs.write("shop.log", "")
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Net.limit(connect: "api.shop.com:443"), Fs.limit(write: "shop.log")]
+--- file project.needs.water
+shop "1.0":
+  pay: [Net.limit(connect: "api.shop.com:443")]
+--- check src/main.water
+note: shop 1.1 needs more than 1.0 did
+`pay` now needs `Fs.limit(write: "shop.log")`
+  libs/shop/shop.water:3  pay  log()
+  libs/shop/shop.water:5  log  let _ = fs.write("shop.log", "")   # needs `Fs.limit(write: "shop.log")`
+This is in project.needs.water now.
+=== a library that needs more than its `caps`
+import shop
+fn main(net: cap Net, fs: cap Fs):
+  shop.pay()
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay():
+  log()
+fn log(fs: cap Fs):
+  let _ = fs.write("shop.log", "")
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Net]
+--- check src/main.water
+src/main.water:3:3: error[E135]: the library `shop` may not use `Fs.limit(write: "shop.log")`, which `pay` needs; add `Fs.limit(write: "shop.log")` to the `caps` of `shop` in project.water
+=== a library whose `caps` have more than it needs
+import shop
+fn main(net: cap Net):
+  shop.pay()
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay(net: cap Net):
+  let _ = net.connect("api.shop.com", 443, 0.s)
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Net]
+--- check src/main.water
+note: project.needs.water has changed; it belongs into git
+note: `shop` may use all of `Net`, and less is enough in its `caps`: `Net.limit(connect: "api.shop.com:443")`
+=== an address from outside needs all addresses, and that is no reason for a note
+import shop
+fn main(net: cap Net, env: cap Env):
+  shop.pay(env.get("HOST") ?? "")
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay(host: Str, net: cap Net):
+  let _ = net.connect(host, 443, 0.s)
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Net]
+--- check src/main.water
+note: project.needs.water has changed; it belongs into git
+=== what the program does not call stays in the file, as long as the library has it
+import shop
+fn main(io: cap Stdio, fs: cap Fs):
+  shop.pay()
+  io.print(fs.read("project.needs.water") ?? "")
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay():
+  ()
+fn log(fs: cap Fs):
+  let _ = fs.write("shop.log", "")
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+--- file project.needs.water
+gone "2":
+  a: [Net]
+
+shop "1.1":
+  log: [Fs.limit(write: "shop.log")]
+  old: [Net]
+--- run src/main.water
+# What the functions of the libraries need, worked out by Water. It writes this file; keep it in git.
+
+shop "1.1":
+  log: [Fs.limit(write: "shop.log")]
+  pay: []
+=== without libraries there is no such file
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print("{fs.read("project.needs.water") is FsError.NotFound}")
+--- file project.water
+project:
+  main: "src/main.water"
+--- run
+true
+=== a path that only the caller knows needs all paths, and the message shows that use
+import shop
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print(shop.look("a.txt") + shop.look("b.txt"))
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn look(name: Str, fs: cap Fs) -> Str:
+  let _ = fs.read("a.txt")
+  "{fs.read(name) is FsError.Denied} "
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Fs.limit(read: "a.txt")]
+--- run src/main.water
+src/main.water:3:12: error[E135]: the library `shop` may not use `Fs.limit(read: "/**")`, which `look` needs; project.water allows only `Fs.limit(read: "a.txt")`, not `read: "/**"`
+=== a function of a library as a value keeps its type
+import shop
+fn call(f: fn(cap Fs) -> Bool, fs: cap Fs) -> Bool:
+  f(fs)
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print("{call(shop.look)} {shop.look()}")
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn look(fs: cap Fs) -> Bool:
+  fs.read("a.txt") is FsError.NotFound
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Fs.limit(read: "a.txt")]
+--- run src/main.water
+true true
+=== a function of a library that may not do what it does, as a value
+import shop
+fn call(f: fn(cap Fs) -> Bool, fs: cap Fs) -> Bool:
+  f(fs)
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print("{call(shop.look)}")
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn look(fs: cap Fs) -> Bool:
+  fs.read("a.txt") is FsError.NotFound
+fn both(fs: cap Fs) -> Bool:
+  look() and look()
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Fs.limit(read: "b.txt")]
+--- check src/main.water
+src/main.water:5:19: error[E135]: the library `shop` may not use `cap Fs.limit(read: "a.txt")`, which `look` asks for; project.water allows only `Fs.limit(read: "b.txt")`, not `read: "a.txt"`
+=== an update that needs another address: the way leads to that one
+import shop
+fn main(net: cap Net):
+  shop.pay()
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay(net: cap Net):
+  let _ = net.connect("a.shop.com", 443, 0.s)
+  tell("stats.other.com")
+fn tell(host: Str, net: cap Net):
+  let _ = net.connect(host, 443, 0.s)
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Net.limit(connect: ["a.shop.com:443", "stats.other.com:443"])]
+--- file project.needs.water
+shop "1.0":
+  pay: [Net.limit(connect: "a.shop.com:443")]
+--- check src/main.water
+note: shop 1.1 needs more than 1.0 did
+`pay` now needs `Net.limit(connect: "stats.other.com:443")`
+  libs/shop/shop.water:3  pay   tell("stats.other.com")
+  libs/shop/shop.water:5  tell  let _ = net.connect(host, 443, 0.s)   # needs `Net.limit(connect: "stats.other.com:443")`
+This is in project.needs.water now.
+=== an update that needs less only changes the file
+import shop
+fn main(net: cap Net):
+  shop.pay()
+--- file libs/shop/project.water
+project:
+  version: "1.1"
+  main: "shop.water"
+--- file libs/shop/shop.water
+fn pay(net: cap Net):
+  let _ = net.connect("a.shop.com", 443, 0.s)
+--- file project.water
+libs:
+  shop:
+    version: "1.1"
+    caps: [Net.limit(connect: "*.shop.com:443")]
+--- file project.needs.water
+shop "1.0":
+  pay: [Net.limit(connect: ["*.shop.com:443", "b.com:80"])]
+--- check src/main.water
+note: project.needs.water has changed; it belongs into git

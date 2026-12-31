@@ -2442,7 +2442,13 @@ fn fun_value(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, pos: Pos) -> V |
     if t is ast.Ty:
       parts.push!(g.ts.ty_in!(p, t, env, x.name.pos)?)
   parts.push!(g.ts.ty_in!(p, fun.ret, env, fun.name.pos)?)
-  let sym = g.version!(p, emit.FnRef(module: m, fun: at), true)
+  let f = emit.FnRef(module: m, fun: at)
+  # Whoever calls it is not known.
+  let why = over_ceiling(&g, p, f, env)?
+  return fail("E135", pos, why) if why != ""
+  if p.mods[m].lib != "":
+    g.inside.set!(at, true)
+  let sym = g.version!(p, f, true)
   if not g.valued.has(sym):
     g.valued.set!(sym, pos)
   let s = g.slot!(16)
@@ -4634,6 +4640,18 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
           g.edges.push!(emit.Edge(by: owner_of(g), to: f.fun, t: x.t, name: x.name, at: x.at, param: x.param))
   if not g.for_macro:
     pass_on(&g, p, f, args, slots, skip, want, taken, pos)
+    if p.settled and crosses(g, p, f):
+      for c in g.crossed[g.crossed.len() - 1].caps:
+        let t = reach.narrow(&g, f.fun, c)
+        let why = refused(&g, p, "lib " + p.mods[f.module].lib, t)?
+        if why != "":
+          var more = t
+          for h in granted(&g, p, "lib " + p.mods[f.module].lib)?.caps:
+            if g.ts.all[h].id == g.ts.all[t].id:
+              let have = g.ts.all[h].limits
+              more = reach.beyond(&g, t, have)
+          g.missed.push!(emit.Missed(pos: pos, to: f.fun, t: more))
+          return fail("E135", pos, "the library `{p.mods[f.module].lib}` may not use `{g.ts.show(t)[4..]}`, which `{fun.name.s}` needs; {why}")
   let in_map = f.own >= 0 and g.ts.is_map(f.own)
   for i in 0..want.len():
     let t = want[i].t
@@ -5313,7 +5331,7 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
         if g.fs[level].locals[i].mark == g.call_mark and not hidden.contains(g.fs[level].locals[i].name):
           let l = g.fs[level].locals[i]
           hidden.push!(l.name)
-          if l.gives and (not l.name.starts_with("$") or need.any(n => g.ts.wider(l.t, n))):
+          if l.gives and (not l.name.starts_with("$") or p.settled or need.any(n => g.ts.wider(l.t, n))):
             s.push!(Giver(name: Name(s: l.name, mark: l.mark, pos: pos), t: l.t))
         i -= 1
       end = start
@@ -7641,6 +7659,9 @@ fn where_from(g: Gen, n: Name) -> Pos:
     return Pos() if k == 0 or g.fs[k].outer == emit.NO_OUTER
     k -= 1
   Pos()
+# Whether a call goes into a library from outside of it
+fn crosses(g: Gen, p: Prog, f: emit.FnRef) -> Bool:
+  p.mods[f.module].lib != "" and p.mods[f.module].lib != p.mods[g.fs[g.top].env.module].lib
 # Notes what a call of a function gives to it.
 fn pass_on(g: inout Gen, p: Prog, f: emit.FnRef, args: [ast.Arg], slots: [Int], skip: Int, want: [Param], taken: [emit.Edge], pos: Pos):
   let by = owner_of(g)
@@ -7678,6 +7699,16 @@ fn pass_on(g: inout Gen, p: Prog, f: emit.FnRef, args: [ast.Arg], slots: [Int], 
             url = said_of(g, p, a.value)
       g.reached.push!(emit.Used(fun: by, id: "::Net", key: "connect", text: reach.URL + url, at: args[max(slots[0], 0)].value.pos))
     g.handed.push!(emit.Handed(by: by, to: f.fun, ids: ids, args: said, at: pos))
+  let lib = p.mods[f.module].lib
+  if lib != "" and not crosses(g, p, f):
+    g.inside.set!(f.fun, true)
+  if crosses(g, p, f):
+    var seen = []
+    var all = []
+    for x in want:
+      asks(g, p, x.t, lib, &seen, &all)
+    let own = if f.own < 0 then "" else g.ts.show(f.own).split("<")[0].split(".").last() ?? ""
+    g.crossed.push!(emit.Crossed(to: f.fun, module: f.module, own: own, caps: all))
 fn owner_of(g: Gen) -> Int:
   var k = g.top
   while k > 0 and g.fs[k].outer != emit.NO_OUTER and g.fs[k].outer != emit.BY_VAL:
@@ -7697,7 +7728,8 @@ fn can_ask(g: Gen, p: Prog, f: emit.FnRef) -> Bool:
 fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   let f = p.funs[j.f.fun]
   let env = Env(module: j.f.module, names: j.f.names, types: j.f.types, own: j.f.own)
-  let why = over_ceiling(&g, p, j.f, env)?
+  # What only its own library calls is a part of the functions that others call, and those know more about its arguments.
+  let why = if g.known_inside.has(j.f.fun) then "" else over_ceiling(&g, p, j.f, env)?
   return fail("E135", f.name.pos, why) if why != ""
   let ps = param_types(&g, p, f, env)?
   let ret = ret_type(&g, p, f, env)?
@@ -8148,12 +8180,13 @@ fn asks(g: Gen, p: Prog, t: Int, lib: Str, seen: inout [Int], out: inout [Int]):
 # Why a function of a library may not be used, or an empty text
 fn over_ceiling(g: inout Gen, p: Prog, f: emit.FnRef, env: Env) -> Str | Error:
   let lib = p.mods[f.module].lib
-  return "" if lib == "" or g.for_macro
+  return "" if lib == "" or g.for_macro or not p.settled
   var seen = []
   var all = []
   for x in param_types(&g, p, p.funs[f.fun], env)?:
     asks(g, p, x.t, lib, &seen, &all)
-  for t in all:
+  for a in all:
+    let t = reach.narrow(&g, f.fun, a)
     let why = refused(&g, p, "lib " + lib, t)?
     return "the library `{lib}` may not use `{g.ts.show(t)}`, which `{p.funs[f.fun].name.s}` asks for; {why}" if why != ""
   ""
