@@ -11,6 +11,7 @@ fixes things.
   in Water. Hover shows the declaration in C and the comment above it, "go to definition" opens the header, and a call shows its parameters. In a folder that you do not trust,
   no header is read.
 * The name of a header without `as`, such as `math` after `#import "math.h"`, is known to editors, and `water lint` reports it if nothing uses it.
+* `import std.` lists all modules of the library in an editor, and not only eight of them.
 
 ## 0.5.0
 
