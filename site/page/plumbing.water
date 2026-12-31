@@ -1,158 +1,143 @@
-# Capabilities as plumbing. What a program gets from the system stands above, `main` is the shelf, and a capability in its signature is a tube
-# through it. The functions below it are glass: a tube runs through them to whoever asks for it. One piece can be put in or taken out: this
-# tube, a narrow one, or one that is closed.
+# Capabilities as plumbing: one pipe goes through all calls, in the order in which they come. Functions that only call others are glass, and
+# the pipe just runs through them. Where a function asks for a capability, the pipe has a gap. `main` is the shelf with the pieces for the
+# gaps. In the second round one can put in a narrow piece, and in a test one that is closed.
 import ink
 import maths
 import numbers
 import shapes
 
-# Where the shelf is, where the tubes fork, and where the glasses begin and end
-const SHELF = 158.0
-const FORK = 294.0
-const BRIM = 376.0
-const GROUND = 460.0
-# How far the water in a full glass is above its ground
+const SHELF = 96.0
+# The gap of `save`, its glass, the tube out of this glass, the gap of `charge` and its glass. page.js knows the gaps, too
+const SAVE = 180.0
+const FIRST = 226.0
+const DRAIN = 294.0
+const CHARGE = 348.0
+const SECOND = 394.0
+# How high a glass is, how far the water in a full one is above its ground, and half of a piece
+const TALL = 84.0
 const FULL = 70.0
-# Half of a piece, and how narrow each one is
 const HALF = 34.0
-const PINCH = [0.0, 0.0, 0.62, 0.98]
 
 @numbers
 struct Plumbing:
-  # 0 only shows how it runs. Then the piece is missing, or the narrow one, and in the last one it is a test
+  # 0 has both gaps, 1 the narrow piece, and 2 is a test with the closed one
   round: Int
-  # Where the piece is, and if it is in its place
+  # A piece that can be moved, if it is in its gap, and from 0 to 1 while it is close to it. In the first round these are both
   x: F64
   y: F64
   there: Bool
-  # How far the water of both has come behind the shelf, and how full their glasses are, from 0 to 1
-  left: F64
-  right: F64
+  near: F64
+  x2: F64
+  y2: F64
+  there2: Bool
+  near2: F64
+  # How far the water has come to the first gap, how full its glass is, how far it has come from there to the second gap, and how full that
+  # glass is, from 0 to 1
+  come: F64
   save: F64
+  on: F64
   charge: F64
   # How much runs over
   flood: F64
-  # From 0 to 1 while the piece is close to its place
-  near: F64
 
   fn paint(self, s: inout ink.Sheet):
-    let fs = s.w * 0.25
-    let net = s.w * 0.75
-    let r = min(58.0, s.w * 0.17)
-    let small = min(47.0, s.w * 0.1)
-    let tube = min(12.0, s.w * 0.034)
-    let test = self.round == 3
-    let shut = test and self.there
-    let dry = self.round == 1 and not self.there
+    let a = s.w * 0.26
+    let b = s.w * 0.75
+    let r = min(12.0, s.w * 0.034)
+    let wide = min(47.0, s.w * 0.115)
+    let first = self.round == 0
+    let fs = if first then self.there else true
+    let net = if first then self.there2 else true
+    let shut = self.round == 2 and self.there
+    let narrow = self.round == 1 and self.there
     s.dust!()
-    for x in [fs, net]:
-      if test:
-        jug(s!, x, min(r, s.w * 0.12), not shut)
-      else:
-        tank(s!, x, r)
-    pane(s!, s.w * 0.02, 200.0, s.w * 0.98, 356.0)
-    pane(s!, s.w * 0.045, 234.0, s.w * 0.485, 344.0)
-    pane(s!, s.w * 0.515, 234.0, s.w * 0.955, 344.0)
-    forks(s!, fs, s.w * 0.14, s.w * 0.36, tube, small, self.left, self.save, 0.8)
-    forks(s!, net, s.w * 0.64, s.w * 0.86, tube, small, self.right, self.charge, if self.round == 2 and self.there then 0.42 else 1.0)
-    for x in [s.w * 0.64, s.w * 0.86]:
-      self.over(s!, x, small)
-    if dry:
-      # No way through
-      s.shape!(shapes.A_POUR, fs - tube, 120.0, fs + tube, SHELF - 5.0, [fs, tube * 0.76 + 1.2, 0.012, 0.8, 1.0, 0.0])
+    pane(s!, s.w * 0.02, 116.0, s.w * 0.98, 522.0)
+    pane(s!, s.w * 0.05, 140.0, s.w * 0.49, 344.0)
+    pane(s!, s.w * 0.52, 262.0, s.w * 0.95, 514.0)
+    # The order comes from above
+    let big = min(44.0, s.w * 0.12)
+    s.shape!(shapes.A_JAR, a - big, 4.0, a + big, 90.0, [a, 47.0, big, 86.0, -20.0, 0.0, 1.2, 1.0])
     s.rod!(s.w * 0.02, SHELF - 7.0, s.w * 0.98, SHELF + 7.0, false, true)
-    if dry:
-      spill(s!, fs, tube)
-    for x in [fs, net]:
-      let mine = self.round > 0 and (x == net) == (self.round == 2)
-      if not (mine and dry):
-        fitting(s!, x, tube, if mine and self.there then PINCH[self.round] else 0.0, if shut then 0.0 else 1.0)
-    if self.round > 0 and not self.there:
-      self.loose(s!, if self.round == 2 then net else fs, tube)
+    let end = SAVE - HALF + 2.0
+    hose(s!, a, 86.0, end, r, maths.mix(86.0, end + r, self.come), 1.0)
+    # The first glass, and the way out of it
+    let runs = fs and not shut and self.come >= 1.0
+    if runs:
+      pour(s!, a, SAVE + HALF, FIRST, r, self.save, 0.8)
+    let out = a + wide * 0.8
+    let down = CHARGE - HALF + 2.0
+    let way = self.on * (b - out + down - DRAIN + r)
+    s.shape!(shapes.A_RUN, out, DRAIN - r, b, DRAIN + r, [out, DRAIN, r, out - r, min(b + r, out + way), if way <= 0.0 then 0.0 else 0.8])
+    glass(s!, a, FIRST, wide, self.save)
+    hose(s!, b, DRAIN, down, r, DRAIN + way - (b - out), if way <= b - out then 0.0 else 1.0)
+    s.ball!(b, DRAIN, r * 1.42, 1.0, true)
+    # The second one
+    let much = if narrow then 0.42 else 1.0
+    if net and self.on >= 1.0:
+      pour(s!, b, CHARGE + HALF, SECOND, r, self.charge, much)
+    glass(s!, b, SECOND, wide, self.charge)
+    self.over(s!, b, wide)
+    # The pieces that are in their gaps
+    if fs:
+      piece(s!, a, SAVE, r, if shut then 0.98 else 0.0, if runs then 1.0 else 0.0)
+    else if self.come >= 1.0:
+      waits(s!, a, end, r)
+    if net:
+      piece(s!, b, CHARGE, r, if narrow then 0.62 else 0.0, if self.on >= 1.0 then 1.0 else 0.0)
+    else if self.on >= 1.0:
+      waits(s!, b, down, r)
+    if first and not net:
+      loose(s!, self.x2, self.y2, b, CHARGE, r, 0.0, self.near2, fs)
+    if not self.there:
+      loose(s!, self.x, self.y, if self.round == 1 then b else a, if self.round == 1 then CHARGE else SAVE, r, [0.0, 0.62, 0.98][self.round], self.near, true)
 
   # It has more than it needs
   fn over(self, s: inout ink.Sheet, x: F64, r: F64):
     let k = self.flood
     return () if k <= 0.02
+    let low = SECOND + TALL
     for side in [-1.0, 1.0]:
       let at = x + side * (r * 0.97)
-      s.shape!(shapes.A_POUR, at - 8.0, BRIM + 1.0, at + 8.0, maths.mix(BRIM, GROUND, min(1.0, k * 2.0)), [at, 5.4, 0.004, 1.3, min(1.0, k * 2.0), 0.0])
+      s.shape!(shapes.A_POUR, at - 8.0, SECOND + 1.0, at + 8.0, maths.mix(SECOND, low, min(1.0, k * 2.0)), [at, 5.4, 0.004, 1.3, min(1.0, k * 2.0), 0.0])
       if k > 0.5:
-        s.spray!(at + side * 5.0, GROUND - 1.0, 17.0, 16.0, 9, 1.0, false)
+        s.spray!(at + side * 5.0, low - 1.0, 17.0, 16.0, 9, 1.0, false)
     let a = r * (0.9 + 0.62 * k)
-    s.shape!(shapes.A_PUDDLE, x - a, GROUND - 10.0, x + a, GROUND + 14.0, [x, GROUND + 2.0, a, 11.0 * k, k, 1.0, 0.0])
-    s.spray!(x, BRIM + 3.0, r * 1.1, 26.0 * k, 16, k, false)
+    s.shape!(shapes.A_PUDDLE, x - a, low - 10.0, x + a, low + 14.0, [x, low + 2.0, a, 11.0 * k, k, 1.0, 0.0])
+    s.spray!(x, SECOND + 3.0, r * 1.1, 26.0 * k, 16, k, false)
 
-  # The piece that waits. A line shows where it belongs, and small drops go there
-  fn loose(self, s: inout ink.Sheet, x: F64, tube: F64):
-    let k = self.near * 3.0
-    s.shape!(shapes.A_OUTLINE, x - tube * 1.9 - k, SHELF - 43.0 - k, x + tube * 1.9 + k, SHELF + 43.0 + k, [x, SHELF, tube * 1.5 + k, 38.0 + k])
-    if self.near < 0.5:
-      for n in 0..4:
-        let k = maths.wrap(s.t * 0.45 + F64(n) * 0.25, 1.0)
-        let part = 0.3 + 0.48 * k
-        s.ball!(maths.mix(self.x, x, part), maths.mix(self.y, SHELF, part), 3.4, min(1.0, 5.0 * k * (1.0 - k)), false)
-    piece(s!, self.x, self.y + 3.0 * maths.wave(s.t * 2.1), tube, PINCH[self.round], 0.0)
+# Water that cannot go on hangs at the end of a tube
+fn waits(s: inout ink.Sheet, x: F64, y: F64, r: F64):
+  s.ball!(x, y + r * 0.1 + 1.5 * maths.wave(s.t * 2.3), r * 0.78, 1.0, false)
 
-# What the system has
-fn tank(s: inout ink.Sheet, x: F64, r: F64):
-  s.shape!(shapes.A_JAR, x - r, 8.0, x + r, 124.0, [x, 66.0, r, 116.0, -28.0, 0.0, 1.3, 1.0])
-  for n in 0..5:
-    let up = maths.wrap(s.t * (13.0 + 9.0 * maths.hash(n, 2)) + 60.0 * maths.hash(n, 1), 60.0)
-    s.air!(x + (maths.hash(n, 3) - 0.5) * r * (1.4 - up * 0.004), 104.0 - up, 1.5 + 2.2 * maths.hash(n, 4), min(1.0, up * 0.06) * 0.8)
-
-# What a test has. It leans to pour out of its mouth and into the tube
-fn jug(s: inout ink.Sheet, x: F64, r: F64, pours: Bool):
-  let at = if pours then x + r * 0.62 else x
-  if pours:
-    s.shape!(shapes.A_POUR, x - 11.0, 62.0 - r * 0.345, x + 13.0, SHELF - 28.0, [x + 1.0, 7.6, 0.012, 0.7, 1.0, 0.0])
-  s.shape!(shapes.A_JAR, at - r * 1.35, 62.0 - r * 1.35, at + r * 1.35, 62.0 + r * 1.35, [at, 62.0, min(r * 0.72, s.w * 0.1), r * 1.62, if pours then -r * 0.32 else -r * 0.1, if pours then -0.62 else 0.0, 1.2, 2.0])
-
-# Water that finds no tube
-fn spill(s: inout ink.Sheet, x: F64, tube: F64):
-  s.shape!(shapes.A_PUDDLE, x - tube * 4.4, SHELF - 13.0, x + tube * 4.4, SHELF + 1.0, [x, SHELF - 6.0, tube * 4.4, 7.0, 1.0, 1.0, 0.0])
-  s.splash!(x, SHELF - 7.0, tube * 4.6, 34.0, 30, 1.0)
-  # It drops from the edge
-  for n in 0..7:
-    let k = maths.wrap(s.t * 0.8 + maths.hash(n, 8), 1.0)
-    s.ball!(x + tube * (maths.hash(n, 9) - 0.5) * 6.0, SHELF + 7.0 + 226.0 * k * k, 3.3 - 1.3 * k, 1.0 - k * k, false)
+# A piece on the shelf or in a hand. A line shows its gap, and if it is the next one that is needed, small drops go there
+fn loose(s: inout ink.Sheet, x: F64, y: F64, to: F64, gap: F64, r: F64, pinch: F64, near: F64, next: Bool):
+  let k = near * 3.0
+  s.shape!(shapes.A_OUTLINE, to - r * 1.9 - k, gap - 43.0 - k, to + r * 1.9 + k, gap + 43.0 + k, [to, gap, r * 1.5 + k, 38.0 + k])
+  if next and near < 0.5:
+    for n in 0..5:
+      let k = maths.wrap(s.t * 0.4 + F64(n) * 0.2, 1.0)
+      let part = 0.24 + 0.6 * k
+      s.ball!(maths.mix(x, to, part), maths.mix(y, gap, part), 3.2, min(1.0, 5.0 * k * (1.0 - k)), false)
+  piece(s!, x, y + 2.0 * maths.wave(s.t * 2.1 + x), r, pinch, 0.0)
 
 # A function that only calls others
 fn pane(s: inout ink.Sheet, x0: F64, y0: F64, x1: F64, y1: F64):
   s.shape!(shapes.A_PANE, x0, y0, x1, y1, [(x0 + x1) * 0.5, (y0 + y1) * 0.5, (x1 - x0) * 0.5, (y1 - y0) * 0.5])
 
-# The tubes from the shelf at x to both sides, and the two glasses at their ends. The water comes as far as `come`
-fn forks(s: inout ink.Sheet, x: F64, x0: F64, x1: F64, r: F64, wide: F64, come: F64, full: F64, much: F64):
-  let top = SHELF + HALF - 2.0
-  let end = BRIM - 12.0
-  let down = FORK - top
-  let way = come * (down + x1 - x + end - FORK + 8.0)
-  for to in [x0, x1]:
-    let after = way - down - maths.abs(to - x)
-    # Behind the glass, so that it falls into it
-    if come >= 1.0:
-      let y = GROUND - 7.0 - FULL * full
-      let half = r * much * 0.8
-      # Its thickness is counted from the top of the picture
-      s.shape!(shapes.A_POUR, to - half - 3.0, end - 4.0, to + half + 3.0, y + 4.0, [to, half + 0.012 * end, 0.012, 0.6, 1.0, 0.0])
-      s.spray!(to, y + 1.0, r * 1.7, 13.0 * much, 8, 1.0, false)
-    hose(s!, to, FORK, end, r, FORK + after, if after <= 0.0 then 0.0 else much)
-    glass(s!, to, wide, full)
-  hose(s!, x, top, FORK, r, top + way, if come <= 0.0 then 0.0 else much)
-  let far = way - down
-  s.shape!(shapes.A_RUN, x0, FORK - r, x1, FORK + r, [x, FORK, r, max(x0 - r, x - far), min(x1 + r, x + far), if far <= 0.0 then 0.0 else much])
-  # A ball of metal where tubes meet
-  for at in [x0, x, x1]:
-    s.ball!(at, FORK, r * 1.42, 1.0, true)
+# Out of a tube and into the glass below it
+fn pour(s: inout ink.Sheet, x: F64, from: F64, brim: F64, r: F64, full: F64, much: F64):
+  let y = brim + TALL - 7.0 - FULL * full
+  let half = r * much * 0.8
+  # Its thickness is counted from the top of the picture
+  s.shape!(shapes.A_POUR, x - half - 3.0, from - 4.0, x + half + 3.0, y + 4.0, [x, half + 0.012 * from, 0.012, 0.6, 1.0, 0.0])
+  s.spray!(x, y + 1.0, r * 1.7, 13.0 * much, 8, 1.0, false)
 
-fn glass(s: inout ink.Sheet, x: F64, r: F64, full: F64):
-  let half = (GROUND - BRIM) * 0.5
-  s.shape!(shapes.A_JAR, x - r, BRIM, x + r, GROUND, [x, BRIM + half, r, half * 2.0, if full <= 0.0 then 999.0 else half - 7.0 - FULL * full, 0.0, 1.5, 0.0])
+fn glass(s: inout ink.Sheet, x: F64, brim: F64, r: F64, full: F64):
+  let half = TALL * 0.5
+  s.shape!(shapes.A_JAR, x - r, brim, x + r, brim + TALL, [x, brim + half, r, TALL, if full <= 0.0 then 999.0 else half - 7.0 - FULL * full, 0.0, 1.5, 0.0])
 
 fn hose(s: inout ink.Sheet, x: F64, y0: F64, y1: F64, r: F64, to: F64, much: F64):
   s.shape!(shapes.A_HOSE, x - r, y0, x + r, y1, [x, y0, y1, r, to, much, 0.0])
 
-fn fitting(s: inout ink.Sheet, x: F64, r: F64, pinch: F64, much: F64):
-  piece(s!, x, SHELF, r, pinch, much)
 fn piece(s: inout ink.Sheet, x: F64, y: F64, r: F64, pinch: F64, much: F64):
   s.shape!(shapes.A_FITTING, x - r * 1.3, y - HALF, x + r * 1.3, y + HALF, [x, y, r, HALF, pinch, much, 0.0])

@@ -673,48 +673,45 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
   st.first = () => on.proof(cur.proof);
 }
 
-// The plumbing. In each round one piece is missing, in the picture and in the code: a tap, a key or a finger puts it where it belongs, and
-// takes it out again. plumbing.water knows the same places
+// The plumbing. The water runs through the calls until a capability is missing. A tap, a key or a finger puts a piece into its gap, in the
+// picture and in the code, and takes it out again. plumbing.water knows the same places
 {
   const box = $("#plumbing"),
-    knob = $("button", box),
-    [FS, NET, SHELF, HINT] = $$(".tag", box),
-    // The pieces: where each belongs, what it is, and its lines in the code. The first round has none
+    knobs = $$("button", box),
+    [MAIN, ONE, TWO, HINT, FS, NET] = $$(".tag", box),
+    SAVE = [0.26, 180],
+    CHARGE = [0.75, 348],
+    // The pieces: in which round, where they belong, where they wait on the shelf, what they are, and their lines in the code
     PIECE = [
-      { x: 0.25 },
-      { x: 0.25, name: "the tube", says: "fs: cap Fs", line: /fs: cap Fs,/ },
-      { x: 0.75, name: "the narrow tube", says: "net.limit", line: /net\.limit/ },
-      { x: 0.25, name: "the closed tube", says: "mock fs", line: /mock fs|write\(_/ },
-    ],
-    // Where they wait, and how high the shelf is
-    REST = [0.51, 58],
-    SHELFY = 158,
-    is = [true, false, false, false],
-    at = { x: 0, y: 0 },
+      { round: 0, home: SAVE, rest: [0.52, 56], name: "the tube for files", says: "fs: cap Fs", line: /^  fs: cap Fs,/ },
+      { round: 0, home: CHARGE, rest: [0.81, 56], name: "the tube for the network", says: "net: cap Net", line: /^  net: cap Net,/ },
+      { round: 1, home: CHARGE, rest: [0.66, 56], name: "the narrow tube", says: "net.limit", line: /net\.limit/ },
+      { round: 2, home: SAVE, rest: [0.66, 56], name: "the closed tube", says: "mock fs", line: /mock fs|write\(_/ },
+    ].map((p) => ({ ...p, is: false, at: { x: 0, y: 0 }, near: 0, gaps: [] })),
     // How far the water has come, how full the glasses are, and how much runs over
-    water = { left: 0, right: 0, save: 0, charge: 0, flood: 0 };
+    water = { come: 0, save: 0, on: 0, charge: 0, flood: 0 };
   let hold = null,
     touched = false,
-    seen = 0,
-    near = 0;
-  const i = () => cur.plumb ?? 0,
+    seen = 0;
+  const round = () => cur.plumb ?? 0,
+    ours = () => PIECE.filter((p) => p.round == round()),
     place = ([x, y]) => ({ x: x * box.clientWidth, y }),
-    far = (p) => Math.hypot(at.x - p.x, at.y - p.y);
+    far = (p) => Math.hypot(p.at.x - place(p.home).x, p.at.y - p.home[1]);
   // Each line of a piece can be empty
-  const gaps = PIECE.map(() => []);
   for (const e of $$(".plumb .src")) {
     e.innerHTML = e.innerHTML
       .split("\n")
-      .map((l) => {
+      // With its line break, so that one that isn't there leaves no hole
+      .map((l, n, all) => {
         const text = l.replace(/<[^>]*>/g, ""),
-          k = PIECE.findIndex((p) => p.line?.test(text));
-        return k < 0 ? `<span class="line">${l}</span>` : `<span class="gap" data-k="${k}" style="--in:${text.search(/\S/)}ch">${l}</span>`;
+          k = PIECE.findIndex((p) => p.line.test(text));
+        return `<span>${k < 0 ? `<span class="line">${l}</span>` : `<span class="gap" data-k="${k}" style="--in:${text.search(/\S/)}ch">${l}</span>`}${n < all.length - 1 ? "\n" : ""}</span>`;
       })
-      .join("\n");
+      .join("");
   }
-  for (const e of $$(".gap")) gaps[e.dataset.k].push(e);
-  // The lines that run while the water of the first round comes down, and the one where it arrives
-  const RUNS = [/^  checkout\(/, /^  store\(/, /^  save\(/, /^fn save\(/].map((find) => $$(".plumb .line").find((e) => find.test(e.textContent)));
+  for (const e of $$(".gap")) PIECE[e.dataset.k].gaps.push(e);
+  // Where the water is in the code: on its way to the first gap, there, on its way to the second one, and there
+  const RUNS = [/^  store\(/, /^fn save\(/, /^  pay\(/, /^fn charge\(/].map((find) => $$(".plumb .line").find((e) => find.test(e.textContent)));
   let runs = null;
   const light = (e) => {
     if (e == runs) return;
@@ -722,85 +719,100 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     e?.classList.add("runs");
     runs = e;
   };
-  const next = (k) => `<button data-next="${k}">${["", "next: main has no files", "next: too much water", "next: a full disk"][k]}</button>`,
-    out = '<button data-out>take it out</button>',
-    [missing, denied, untested, tested] = ERR.order;
+  const next = (k) => `<button data-next="${k}">${["", "next: too much water", "next: a full disk"][k]}</button>`,
+    [dry, half, denied, untested, tested] = ERR.order;
   const SAY = [
-    "",
-    `<p class="say">${stamp("compiles")}<code>checkout</code>, <code>store</code> and <code>pay</code> never mention it. ${next(1)}</p>`,
-    `<pre class="err">${errhtml(missing)}</pre>`,
-    `<p class="say">${stamp("compiles")}one line in <code>main</code>, and nothing else had to change. ${next(2)}</p>`,
-    `<p class="say">${stamp("too much")}this compiles, but both can reach every server there is.</p>`,
-    `<p class="say">${stamp("enough")}the bank and the post, nothing else. a try for <code>ads:443</code> gives <code>${esc(denied.match(/NetError\.\w+/)[0])}</code>. ${next(3)}</p>`,
+    `<pre class="err">${errhtml(dry)}</pre>`,
+    `<pre class="err">${errhtml(half)}</pre>`,
+    `<p class="say">${stamp("compiles")}<code>checkout</code>, <code>store</code> and <code>pay</code> never mention files or a network. ${next(1)}</p>`,
+    `<p class="say">${stamp("too much")}this compiles, but <code>charge</code> can reach every server there is.</p>`,
+    `<p class="say">${stamp("enough")}the bank, and nothing else. a try for <code>ads:443</code> gives <code>${esc(denied.match(/NetError\.\w+/)[0])}</code>. ${next(2)}</p>`,
     `<pre class="err">${errhtml(untested)}</pre>`,
-    `<p class="say">${stamp("ok")}${esc(tested.split("\n")[0].slice(2).trim())}. <code>save</code> gets the disk of the test, three calls below. ${out}</p>`,
+    `<p class="say">${stamp("ok")}${esc(tested.split("\n")[0].slice(2).trim())}. <code>save</code> gets the disk of the test, three calls below. <button data-out>take it out</button></p>`,
   ];
   $("#plumbsay").innerHTML = SAY.map((s) => `<div>${s}</div>`).join("");
   const show = () => {
-    const k = i(),
-      there = is[k];
-    [...$("#plumbsay").children].forEach((e, n) => (e.hidden = n != 2 * k + there));
-    // Before its round a piece leaves no hole: the first is in its place, and the limit isn't there yet
-    gaps.forEach((list, n) => list.forEach((e) => (e.classList.toggle("gone", k > 0 && n >= k && !is[n]), (e.style.display = n == 2 && k < 2 ? "none" : ""))));
-    knob.hidden = !k;
-    knob.setAttribute("aria-label", (there ? "take out " : "put in ") + PIECE[k].name);
-    SHELF.textContent = k == 3 ? "test" : "main";
-    FS.textContent = k == 3 ? "fake" : "Fs";
-    NET.textContent = k == 3 ? "fake" : "Net";
+    const k = round(),
+      mine = ours(),
+      // The compiler tells about the first gap first, whatever is in the second one
+      said = k ? 2 * k + 1 + mine[0].is : mine[0].is ? 1 + mine[1].is : 0;
+    [...$("#plumbsay").children].forEach((e, n) => (e.hidden = n != said));
+    // Before its round, the limit isn't there
+    for (const p of PIECE)
+      for (const e of p.gaps) {
+        e.classList.toggle("now", p.round == k);
+        e.classList.toggle("gone", p.round == k && !p.is);
+        e.parentNode.style.display = p.round > k ? "none" : "";
+      }
+    [ONE, TWO].forEach((e, n) => {
+      const p = mine[n];
+      knobs[n].hidden = !p;
+      e.hidden = !p || p.is;
+      if (!p) return;
+      e.textContent = p.says;
+      e.style.left = p.rest[0] * 100 + "%";
+      knobs[n].setAttribute("aria-label", (p.is ? "take out " : "put in ") + p.name);
+      knobs[n].setAttribute("aria-pressed", p.is);
+    });
+    HINT.hidden = mine.every((p) => p.is);
+    MAIN.textContent = k == 2 ? "test" : "main";
+    FS.textContent = k == 2 ? (mine[0].is ? "full" : "fake") : "Fs";
+    NET.textContent = k == 2 ? "fake" : "Net";
+    FS.classList.toggle("empty", !k && !mine[0].is);
+    NET.classList.toggle("empty", !k && !mine[1].is);
     box.parentNode.dataset.round = k;
-    HINT.innerHTML = `<b>${PIECE[k].says}</b><br>tap<span class="wide"> or drag</span>`;
-    HINT.hidden = there;
     touch();
   };
-  const put = (there) => {
-    if (is[i()] == there) return;
-    is[i()] = there;
+  const put = (p, there) => {
+    if (p.is == there) return;
+    p.is = there;
     show();
   };
-  // Toward `to`, as much as `speed` allows in a second
+  // Toward `to`, as much as `up` and `down` allow in a second
   const go = (name, to, up, down, dt) => {
     const v = water[name];
     water[name] = calm.matches ? to : v < to ? Math.min(to, v + up * dt) : Math.max(to, v - down * dt);
   };
   const numbers = (dt) => {
-    const k = i(),
-      p = PIECE[k],
-      there = is[k],
-      home = place([p.x, SHELFY]),
-      rest = place(REST);
-    if (!hold) {
-      // It looks to where it belongs now and then, and goes there by itself when nobody does anything for a while
-      seen += dt;
-      if (!touched && k == 1 && !there && seen > 9) put(true);
-      const look = there || touched || calm.matches ? 0 : 0.2 * Math.max(0, Math.sin(seen * 2.1)) ** 6,
-        want = is[k] ? home : { x: mix(rest.x, home.x, look), y: mix(rest.y, home.y, look) },
-        s = calm.matches ? 1 : 1 - Math.exp(-dt * 13);
-      at.x = mix(at.x, want.x, s);
-      at.y = mix(at.y, want.y, s);
-    }
-    const fits = is[k] && (!hold || !hold.moved) && far(home) < 4;
-    if (fits) Object.assign(at, home);
-    near = mix(near, hold?.moved && far(home) < 90 ? 1 : 0, calm.matches ? 1 : 1 - Math.exp(-dt * 12));
-    knob.style.transform = `translate(${at.x}px,${at.y}px)`;
-    const stops = k == 3 && fits,
-      fs = !stops && (k != 1 || fits),
-      slow = k ? 1.5 : 0.3;
-    go("left", fs ? 1 : 0, slow, 4, dt);
-    go("right", stops ? 0 : 1, slow, 4, dt);
-    go("save", fs && water.left == 1 ? 0.8 : fs ? water.save : 0, 0.55, 1.1, dt);
-    go("charge", stops ? 0 : water.right < 1 ? water.charge : k != 2 || fits ? 0.62 : 1, 0.4, stops ? 1 : 0.3, dt);
+    const k = round(),
+      mine = ours();
+    seen += dt;
+    const fits = mine.map((p, n) => {
+      const home = place(p.home),
+        rest = place(p.rest),
+        held = hold?.p == p;
+      if (!held) {
+        // The one that is needed looks to its gap now and then
+        const look = p.is || touched || calm.matches || (n && !mine[0].is) ? 0 : 0.12 * Math.max(0, Math.sin(seen * 2.1)) ** 6,
+          s = calm.matches ? 1 : 1 - Math.exp(-dt * 13);
+        p.at.x = mix(p.at.x, p.is ? home.x : mix(rest.x, home.x, look), s);
+        p.at.y = mix(p.at.y, p.is ? home.y : mix(rest.y, home.y, look), s);
+      }
+      const fits = p.is && !(held && hold.moved) && far(p) < 4;
+      if (fits) Object.assign(p.at, home);
+      p.near = mix(p.near, held && hold.moved && far(p) < 90 ? 1 : 0, calm.matches ? 1 : 1 - Math.exp(-dt * 12));
+      knobs[n].style.transform = `translate(${p.at.x}px,${p.at.y}px)`;
+      return fits;
+    });
+    const fs = k ? !(k == 2 && fits[0]) : fits[0],
+      net = k ? true : fits[1];
+    go("come", 1, 1.6, 4, dt);
+    go("save", fs && water.come == 1 ? 0.8 : 0, 0.75, 1.3, dt);
+    go("on", water.save == 0.8 ? 1 : 0, 0.9, 3, dt);
+    go("charge", net && water.on == 1 ? (k == 1 && !fits[0] ? 1 : 0.62) : 0, 0.55, water.on == 1 && net ? 0.3 : 1.1, dt);
     go("flood", water.charge == 1 ? 1 : 0, 0.8, 1.6, dt);
-    light(k || calm.matches ? null : RUNS[Math.floor(water.left * 3)]);
-    return [k, at.x, at.y, fits, water.left, water.right, water.save, water.charge, water.flood, near];
+    light(k ? null : RUNS[water.come < 1 ? 0 : water.save < 0.8 ? 1 : water.on < 1 ? 2 : 3]);
+    const of = (n) => (mine[n] ? [mine[n].at.x, mine[n].at.y, fits[n], mine[n].near] : [0, 0, false, 0]);
+    return [k, ...of(0), ...of(1), water.come, water.save, water.on, water.charge, water.flood];
   };
-  film($("canvas", box), "plumbing", numbers, 1400);
+  film($("canvas", box), "plumbing", numbers, 1400).first = () => on.plumb(round());
   on.plumb = (k) => {
-    // In the first round it begins to run, and in the third the glasses are nearly empty
-    const on = k == 0 ? 0 : 1,
-      fs = k == 1 && !is[1] ? 0 : on;
-    Object.assign(water, { left: fs, right: on, save: 0.8 * fs, charge: k == 2 && !is[2] ? 0.06 : 0.62 * on, flood: 0 });
-    if (k == 3 && is[3]) Object.assign(water, { left: 0, right: 0, save: 0, charge: 0 });
-    Object.assign(at, place(k && is[k] ? [PIECE[k].x, SHELFY] : REST));
+    const mine = ours(),
+      fs = k ? !(k == 2 && mine[0].is) : mine[0].is,
+      net = fs && (k > 0 || mine[1].is);
+    // The first round begins with the pipe filling up, and the second with a glass that is nearly empty
+    Object.assign(water, { come: k ? 1 : 0, save: k && fs ? 0.8 : 0, on: k && fs ? 1 : 0, charge: k && net ? (k == 1 && !mine[0].is ? 0.06 : 0.62) : 0, flood: 0 });
+    for (const p of mine) Object.assign(p.at, place(p.is ? p.home : p.rest));
     hold = null;
     show();
   };
@@ -809,45 +821,51 @@ for (const e of $$("[data-said]")) e.innerHTML = errhtml(REC.guards[e.dataset.sa
     return { x: e.clientX - r.left, y: e.clientY - r.top };
   };
   let dragged = false;
-  knob.onpointerdown = (e) => {
-    if (e.button) return;
-    touched = true;
-    dragged = false;
-    const p = spot(e);
-    hold = { dx: at.x - p.x, dy: at.y - p.y, x: p.x, y: p.y, moved: false };
-    knob.setPointerCapture(e.pointerId);
-  };
-  knob.onpointermove = (e) => {
-    if (!hold) return;
-    const p = spot(e);
-    if (!hold.moved && Math.hypot(p.x - hold.x, p.y - hold.y) < 6) return;
-    hold.moved = dragged = true;
-    at.x = clamp(p.x + hold.dx, 20, box.clientWidth - 20);
-    at.y = clamp(p.y + hold.dy, 20, box.clientHeight - 20);
-    if (is[i()] && far(place([PIECE[i()].x, SHELFY])) > 30) put(false);
-    touch();
-  };
-  const drop = (e) => {
-    if (!hold) return;
-    if (hold.moved) put(e.type == "pointerup" && far(place([PIECE[i()].x, SHELFY])) < 90);
-    hold = null;
-    touch();
-  };
-  knob.onpointerup = knob.onpointercancel = drop;
-  // Also what a key does. After it was moved, the click is only the end of that
-  knob.onclick = () => {
-    touched = true;
-    if (!dragged) put(!is[i()]);
-    dragged = false;
-  };
+  knobs.forEach((knob, n) => {
+    knob.onpointerdown = (e) => {
+      if (e.button) return;
+      touched = true;
+      dragged = false;
+      const p = ours()[n],
+        s = spot(e);
+      hold = { p, dx: p.at.x - s.x, dy: p.at.y - s.y, x: s.x, y: s.y, moved: false };
+      knob.setPointerCapture(e.pointerId);
+    };
+    knob.onpointermove = (e) => {
+      if (!hold) return;
+      const s = spot(e),
+        { p } = hold;
+      if (!hold.moved && Math.hypot(s.x - hold.x, s.y - hold.y) < 6) return;
+      hold.moved = dragged = true;
+      p.at.x = clamp(s.x + hold.dx, 20, box.clientWidth - 20);
+      p.at.y = clamp(s.y + hold.dy, 20, box.clientHeight - 20);
+      if (p.is && far(p) > 30) put(p, false);
+      touch();
+    };
+    knob.onpointerup = knob.onpointercancel = (e) => {
+      if (!hold) return;
+      const { p, moved } = hold;
+      if (moved) put(p, e.type == "pointerup" && far(p) < 90);
+      hold = null;
+      touch();
+    };
+    // Also what a key does. After it was moved, the click is only the end of that
+    knob.onclick = () => {
+      const p = ours()[n];
+      touched = true;
+      if (!dragged) put(p, !p.is);
+      dragged = false;
+    };
+  });
   $("#plumbsay").onclick = (e) => {
     const b = e.target.closest("button");
     if (!b) return;
     touched = true;
     if (b.dataset.next) $("[data-tabs=plumb]").pick(+b.dataset.next);
-    else put(false);
-    knob.focus({ preventScroll: true });
+    else put(ours()[0], false);
+    knobs[0].focus({ preventScroll: true });
   };
+  on.plumb(0);
 }
 
 // How many stars the repository has. GitHub answers without a key, and the browser keeps the number for an hour. Without an answer there is
@@ -973,66 +991,98 @@ addEventListener("load", async () => {
   cv.onkeyup = free;
 }
 
-// Memory. In the first five tabs a bubble is a value, which goes from one place to the next as the program does with it (`water ir` shows
-// that). In the others it is a letter
+// Memory. A bubble shows a value, and below it is the name of its variable. In the first five tabs it goes where the program takes it
+// (`water ir` shows what is copied and what isn't), and in the others there is a bubble for each letter
 {
-  // Each stop is when it is there, and x and y as parts of the picture. A value ends at `end`. `lines` says when which line of the code runs
+  // In lines that are short enough for a bubble
+  const wrap = (text) =>
+      text.split(" ").reduce((all, w) => {
+        const last = all.split("\n").at(-1);
+        return all + (!all ? "" : last.length + w.length < 8 ? " " : "\n") + w;
+      }, ""),
+    [HELLO, LOUD, LETTER, , COUNTED] = REC.memory,
+    TEXT = wrap(LETTER.slice(4)),
+    [LETTERS, WORDS] = COUNTED.match(/\d+/g);
+  // Each stop in `at` is when the value is there, x and y as parts of the picture, and how far it is below that, counted in radii. `name`
+  // is there from `since` until `till`, and at `end` it is freed. `part` is its size, and `high` puts the text at its top, because another
+  // value will be inside. `calls` says when the function on the right runs, and `lines` when which line of the code does
   const SCENES = [
     {
       rooms: [0.66, 0.72],
-      tags: [["greeting", 0.33, 0], ["caller", 0.86, 0]],
-      lines: [[0.2, 1], [1, 2], [1.8, 3]],
+      title: "greeting",
+      calls: [[-1, 99, "caller"]],
+      lines: [[0.2, 1], [1.4, 2], [2.6, 3]],
       all: [
-        { name: "parts", at: [[0.2, 0.14, 0.54]], end: 4.3 },
-        { name: "line", at: [[1, 0.33, 0.54]], end: 3.7 },
-        { name: "result", at: [[1.8, 0.52, 0.54], [2.6, 0.52, 0.54], [3.3, 0.86, 0.54]], end: 6.4 },
+        { is: `["hello",\n"ocean"]`, name: "parts", part: 1.2, at: [[0.2, 0.125, 0.5]], end: 5.4 },
+        { is: HELLO.slice(0, -1).replace(" ", "\n"), name: "line", at: [[1.4, 0.335, 0.5]], end: 4.8 },
+        { is: HELLO.replace(" ", "\n"), at: [[2.6, 0.535, 0.5], [3.6, 0.535, 0.5], [4.5, 0.86, 0.5]] },
       ],
-      long: 7.6,
+      long: 8.4,
     },
     {
-      rooms: [0.44, 0.52],
-      tags: [["invite", 0.22, 0], ["text", 0.22, 1, 6.2], ["count", 0.65, 1], ["shout", 0.87, 1]],
-      lines: [[0.2, 1], [1.2, 2], [3.3, 3], [5.4, 4]],
-      look: [[0.22, 0.65, 1.2, 3.1], [0.22, 0.87, 3.3, 5.2]],
-      all: [{ name: "text", at: [[0.2, 0.22, 0.46]], end: 6.2 }],
-      long: 7.6,
-    },
-    {
-      rooms: [0.66, 0.72],
-      tags: [["invite", 0.33, 0], ["text", 0.17, 1, 1.6], ["letter", 0.48, 1, 3.6], ["caller", 0.86, 0]],
-      lines: [[0.2, 5], [1.6, 6]],
-      all: [{ name: "text", at: [[0.2, 0.17, 0.46], [1.6, 0.17, 0.46], [2.6, 0.48, 0.46], [3.6, 0.48, 0.46], [4.6, 0.86, 0.46]], end: 6.6 }],
-      long: 7.8,
-    },
-    {
-      rooms: [0.58, 0.64],
-      tags: [["invite", 0.29, 0], ["text", 0.11, 1, 3.4], ["for Ada", 0.29, 1, 5.4], ["for Bo", 0.47, 1, 5.4], ["caller", 0.82, 0]],
-      lines: [[0.2, 5], [1.4, 6], [3.4, 7], [5.4, 8]],
+      rooms: [0.6, 0.66],
+      title: "invite",
+      calls: [[1.3, 4.4, "count"], [4.9, 8, "shout"], [8.8, 99, "caller"]],
+      lines: [[0.2, 1], [1.4, 2], [2.4, 7], [3.4, 2], [5, 3], [6, 9], [7, 3], [8.3, 4]],
+      lent: [0.16, 0.335, [[1.7, 3.8], [5.3, 7.4]]],
       all: [
-        { name: "text", at: [[0.2, 0.11, 0.46], [3.4, 0.11, 0.46], [4.4, 0.47, 0.46], [5.4, 0.47, 0.46], [6.4, 0.9, 0.46]], end: 8.2 },
-        { name: "copy", part: 0.8, born: true, at: [[1.4, 0.11, 0.46], [2.4, 0.29, 0.46], [5.4, 0.29, 0.46], [6.4, 0.73, 0.46]], end: 8.2 },
+        { is: TEXT, name: "text", at: [[0.2, 0.16, 0.335], [1.4, 0.16, 0.335], [2.3, 0.83, 0.335], [3.4, 0.83, 0.335], [4.3, 0.16, 0.335], [5, 0.16, 0.335], [5.9, 0.83, 0.335], [7, 0.83, 0.335], [7.9, 0.16, 0.335]], end: 11.3 },
+        { is: LOUD.split(" ")[0], name: "words", size: 1.5, part: 0.8, since: 4.2, at: [[2.7, 0.83, 0.74], [3.4, 0.83, 0.74], [4.3, 0.44, 0.335]], end: 11 },
+        { is: wrap(LOUD.split(": ")[1]), name: "loud", since: 7.8, at: [[6.3, 0.83, 0.74], [7, 0.83, 0.74], [7.9, 0.16, 0.74]], end: 10.7 },
+        { is: wrap(LOUD), part: 1.15, at: [[8.5, 0.44, 0.74], [9.5, 0.44, 0.74], [10.4, 0.83, 0.5]] },
       ],
-      long: 9.6,
+      long: 14.2,
     },
     {
-      rooms: [0.3, 0.7],
-      tags: [["letters", 0.15, 0], ["words", 0.85, 0], ["", 0.5, 1]],
-      lines: [[0.2, 1], [1.1, 3], [1.7, 4], [2.8, 5]],
+      rooms: [0.6, 0.66],
+      title: "invite",
+      calls: [[-1, 99, "caller"]],
+      lines: [[0.2, 5], [1.8, 6]],
       all: [
-        { name: "text", at: [[0.2, 0.5, 0.46]], end: 5.6 },
-        { name: "", part: 0.42, born: true, at: [[1.1, 0.5, 0.46], [1.8, 0.15, 0.54]], end: 3.6 },
-        { name: "", part: 0.42, born: true, at: [[1.7, 0.5, 0.46], [2.4, 0.85, 0.54]], end: 4.6 },
+        { is: LETTER.slice(0, 2), name: "Letter", part: 1.45, high: true, at: [[1.8, 0.43, 0.5], [4.2, 0.43, 0.5], [5.2, 0.83, 0.5]] },
+        { is: TEXT, name: "text", till: 2.2, at: [[0.2, 0.14, 0.5], [2.2, 0.14, 0.5], [3.2, 0.43, 0.5, 0.22], [4.2, 0.43, 0.5, 0.22], [5.2, 0.83, 0.5, 0.22]] },
+      ],
+      long: 8.6,
+    },
+    {
+      rooms: [0.6, 0.66],
+      title: "invite",
+      calls: [[-1, 99, "caller"]],
+      lines: [[0.2, 5], [1.6, 6], [3.8, 7], [5.9, 8]],
+      // `[first, second]`: when it is there, its middle, and half of the way between the two
+      list: [[5.9, 0.3, 0.69, 0.13, 0], [7.1, 0.3, 0.69, 0.13, 0], [8.2, 0.83, 0.545, 0, 0.19]],
+      all: [
+        { is: "Ada", name: "first", till: 7.1, part: 1.45, high: true, at: [[1.6, 0.17, 0.69], [7.1, 0.17, 0.69], [8.2, 0.83, 0.355]] },
+        { is: LETTER.slice(0, 2), name: "second", till: 7.1, part: 1.45, high: true, at: [[3.8, 0.43, 0.69], [7.1, 0.43, 0.69], [8.2, 0.83, 0.735]] },
+        { is: TEXT, name: "text", till: 4.2, at: [[0.2, 0.3, 0.265], [4.2, 0.3, 0.265], [5.2, 0.43, 0.69, 0.22], [7.1, 0.43, 0.69, 0.22], [8.2, 0.83, 0.735, 0.22]] },
+        { is: TEXT, name: "a copy", since: 2.3, till: 3, at: [[1.9, 0.3, 0.265], [2.2, 0.3, 0.265], [3.2, 0.17, 0.69, 0.22], [7.1, 0.17, 0.69, 0.22], [8.2, 0.83, 0.355, 0.22]] },
+      ],
+      long: 11.8,
+    },
+    {
+      rooms: [0.27, 0.73],
+      title: "letters",
+      calls: [[-1, 99, "words"]],
+      lines: [[0.2, 1], [1.3, 3], [2.2, 4], [3.4, 5]],
+      all: [
+        { is: "still\nwaters\nrun deep", name: "shared", at: [[0.2, 0.5, 0.32]], end: 8.4 },
+        { is: "", part: 0.45, at: [[1.3, 0.5, 0.32], [2.1, 0.135, 0.5]], end: 4.2 },
+        { is: "", part: 0.45, at: [[2.2, 0.5, 0.32], [3, 0.865, 0.5]], end: 5.6 },
+        { is: LETTERS, name: "letters", part: 0.56, since: 4.9, at: [[4.2, 0.135, 0.5], [4.4, 0.135, 0.5], [5.2, 0.35, 0.72]], end: 8 },
+        { is: WORDS, name: "words", part: 0.56, since: 6.3, at: [[5.6, 0.865, 0.5], [5.8, 0.865, 0.5], [6.6, 0.65, 0.72]], end: 8 },
+        { is: wrap(COUNTED), part: 1.05, at: [[7, 0.5, 0.75]] },
       ],
       // How many handles there are, since when
-      count: [[0.4, 1], [1.1, 2], [1.7, 3], [3.6, 2], [4.6, 1], [5.6, 0]],
-      long: 7,
+      count: [[0.4, 1], [1.3, 2], [2.2, 3], [4.2, 2], [5.6, 1], [8.4, 0]],
+      long: 11,
     },
   ];
   const TX = Object.keys(REC.longest);
   let k = 0,
     at = now(),
     line = -1,
-    letters = [];
+    letters = [],
+    titles = [];
   // The lines of the code in each tab
   const code = SCENES.concat(0, 0).map((_, n) => {
     const e = $(`#lifetimes [data-mem="${n}"] .src`);
@@ -1051,66 +1101,86 @@ addEventListener("load", async () => {
   const box = $("#bub");
   let st,
     hand = null;
+  const put = (sort, text) => {
+    const e = document.createElement(sort == "tag" ? "span" : "i");
+    e.className = sort;
+    e.textContent = text;
+    box.append(e);
+    return e;
+  };
+  const title = (text, x) => {
+    const e = put("tag", text);
+    e.style.cssText = `left:${x * 100}%;top:16px`;
+    return e;
+  };
+  // The rooms of an arena, and of the one who asked for the number
+  const PLACE = [0.76, 0.81];
   const lay = () => {
-    $$("i", box).forEach((e) => e.remove());
+    $$("i, .tag", box).forEach((e) => e.remove());
     letters = [];
     if (!st) return;
-    const scene = SCENES[cur.mem];
-    $$(".tag", box).forEach((e) => e.remove());
+    const scene = SCENES[cur.mem],
+      W = box.clientWidth,
+      H = box.clientHeight,
+      big = Math.min(38, W * 0.083);
     if (scene) {
-      const W = box.clientWidth,
-        H = box.clientHeight,
-        big = Math.min(38, W * 0.084);
-      for (const [name, x, low, till] of scene.tags) {
-        const e = document.createElement("span");
-        e.className = "tag";
-        e.textContent = name;
-        e.style.cssText = `left:${x * 100}%;${low ? "bottom" : "top"}:16px`;
-        if (till) e.dataset.till = till;
-        box.append(e);
-      }
+      title(scene.title, scene.rooms[0] / 2);
+      titles = scene.calls.map(([since, till, name]) => ({ since, till, e: title(name, (scene.rooms[1] + 1) / 2) }));
+      if (scene.count) titles.count = title("", 0.5);
+      if (scene.lent) (titles.lent = put("under", "lent")).style.cssText = `left:${scene.lent[0] * W}px;top:${scene.lent[1] * H + big + 6}px;transform:translateX(-50%)`;
       letters = scene.all.map((v, n) => {
-        const e = document.createElement("i");
-        e.className = "name";
-        e.textContent = v.name;
-        box.append(e);
-        return { ...v, n, e, r: big * (v.part ?? 1), W, H };
+        const e = put("value", v.is),
+          r = big * (v.part ?? 1);
+        e.style.fontSize = Math.max(10.7, big * 0.33) * (v.size ?? 1) + "px";
+        return { ...v, n, e, r, big, W, H, under: v.name && put("under", v.name) };
       });
       return;
     }
+    title("scratch", PLACE[0] / 2);
+    title("caller", (PLACE[1] + 1) / 2);
     const words = TX[k].split(" "),
-      W = box.clientWidth,
-      H = box.clientHeight,
-      two = W < 620,
-      rows = two
-        ? words.reduce(
-            (a, w) => {
-              const l = a.at(-1);
-              if (l.join("").length + w.length > 9) a.push([w]);
-              else l.push(w);
-              return a;
-            },
-            [[]],
-          )
-        : [words];
+      wide = W * PLACE[0],
+      low = 58,
+      rows =
+        W < 620
+          ? words.reduce(
+              (a, w) => {
+                const l = a.at(-1);
+                if (l.join("").length + w.length > 7) a.push([w]);
+                else l.push(w);
+                return a;
+              },
+              [[]],
+            )
+          : [words];
     const lens = rows.map((r) => r.join("").length + (r.length - 1) * 0.9),
-      r = Math.min(27, (W - 40) / Math.max(...lens) / 2.12, (H - 24) / rows.length / 2.3);
+      r = Math.min(27, (wide - 34) / Math.max(...lens) / 2.12, (H - 40 - low) / rows.length / 2.35);
     let n = 0;
     rows.forEach((row, j) => {
-      let x = (W - lens[j] * r * 2.12) / 2 + r,
-        y = H / 2 + (j - (rows.length - 1) / 2) * r * 2.35;
+      let x = (wide - lens[j] * r * 2.12) / 2 + r,
+        y = (H + 34 - low) / 2 + (j - (rows.length - 1) / 2) * r * 2.35;
       row.forEach((w) => {
         for (const c of w) {
-          const e = document.createElement("i");
-          e.textContent = c;
-          box.append(e);
-          letters.push({ x, y, r, e, n: n++ });
+          letters.push({ x, y, r, e: put("letter", c), n: n++ });
           x += r * 2.12;
         }
         x += r * 2.12 * 0.9;
       });
     });
+    letters.under = put("under", "words");
+    letters.under.style.cssText = `left:${wide / 2}px;top:${letters.at(-1).y + r + 9}px;transform:translateX(-50%)`;
+    // What `fold` finds goes to the caller
+    if (cur.mem == 5) letters.found = { e: put("letter", REC.longest[TX[k]]), from: [wide / 2, H - 40], to: [((PLACE[1] + 1) / 2) * W, H / 2], r: Math.min(26, big * 0.9) };
   };
+  // Where something with stops is, `when` seconds after the start
+  const spot = (stops, when) => {
+    const k = Math.max(0, stops.findLastIndex(([t]) => t <= when)),
+      from = stops[k],
+      to = stops[k + 1] ?? from,
+      part = to == from ? 0 : step(0, 1, (when - from[0]) / (to[0] - from[0]));
+    return { part, all: from.map((v, n) => mix(v, to[n] ?? 0, part)), moves: to.some((v, n) => n && v != from[n]) };
+  };
+  const shown = (since, till, when) => step(since, since + 0.3, when) * (1 - step(till, till + 0.3, when));
   // The pointer pushes bubbles away, and they come back
   box.onpointermove = (e) => {
     const r = box.getBoundingClientRect();
@@ -1123,47 +1193,64 @@ addEventListener("load", async () => {
     (dt) => {
       const esc = cur.mem == 6,
         scene = SCENES[cur.mem],
-        a = calm.matches ? 1.5 : now() - at,
+        a = calm.matches ? 1.8 : now() - at,
         t = calm.matches ? 2 : now(),
-        T = 3.4,
-        soft = 1 - Math.exp(-7.7 * dt);
+        T = 4,
+        soft = 1 - Math.exp(-7.7 * dt),
+        W = box.clientWidth,
+        H = box.clientHeight;
       // Then it starts again
-      if (a > (scene?.long ?? T + 2.2) && !esc && !calm.matches) at = now();
+      if (a > (scene?.long ?? T + 4) && !esc && !calm.matches) at = now();
       if (scene) {
         // Without motion: what there is before anything ends
-        const when = calm.matches ? scene.all.at(-1).at.at(-1)[0] : now() - at;
-        if (scene.count) $(".tag:last-of-type", box).textContent = ((n) => n + (n == 1 ? " handle" : " handles"))(scene.count.findLast(([t]) => t <= when)?.[1] ?? 0);
+        const when = calm.matches ? Math.min(...scene.all.map((v) => v.end ?? scene.long)) - 0.1 : now() - at;
+        if (titles.count) titles.count.textContent = ((n) => n + (n == 1 ? " handle" : " handles"))(scene.count.findLast(([t]) => t <= when)?.[1] ?? 0);
         light(scene.lines, when);
-        // A place that its value has left
-        for (const e of $$("[data-till]", box)) e.classList.toggle("empty", when > +e.dataset.till);
-        const W = box.clientWidth,
-          [from, to, since, till] = scene.look?.findLast(([, , t]) => t <= when) ?? [0, 0, 0, 0];
+        // The room on the right is there while its function runs
+        let open = 0;
+        for (const c of titles) {
+          const k = shown(c.since, c.till, when);
+          c.e.style.opacity = k;
+          open = Math.max(open, k);
+        }
+        const [x, y, loans] = scene.lent ?? [0, 0, []],
+          lent = Math.max(0, ...loans.map(([from, to]) => shown(from, to, when)));
+        if (titles.lent) titles.lent.style.opacity = lent;
+        let list = [0, 0, 0, 0];
+        if (scene.list && when >= scene.list[0][0]) {
+          const [, x, y, across, down] = spot(scene.list, when).all,
+            r = letters[0].r + 5;
+          list = [x * W, y * H, across * W + r, down * H + r];
+        }
         return [
-          ...scene.rooms.map((x) => x * W),
-          from * W,
-          to * W,
-          calm.matches ? 0 : step(since, since + 0.3, when) * (1 - step(till - 0.3, till, when)),
+          scene.rooms[0] * W,
+          mix(1, scene.rooms[1], open) * W,
+          x * W,
+          y * H,
+          letters[0].big,
+          lent,
+          ...list,
           ...letters.flatMap((l) => {
-            const up = l.born ? +(when >= l.at[0][0]) : clamp((when - l.at[0][0]) / 0.5),
-              pop = clamp((when - l.end) / 0.6),
-              k = Math.max(0, l.at.findLastIndex(([t]) => t <= when)),
-              from = l.at[k],
-              to = l.at[k + 1] ?? from,
-              part = to == from ? 0 : step(0, 1, (when - from[0]) / (to[0] - from[0])),
-              x = mix(from[1], to[1], part) * l.W + Math.sin(t * 0.9 + l.n * 2.1) * 1.6,
-              y = mix(from[2], to[2], part) * l.H + (1 - step(0, 1, up)) * 60 - Math.sin(part * Math.PI) * 16 * Math.sign(Math.abs(to[1] - from[1])) + Math.sin(t * 1.6 + l.n) * 2.4;
-            l.e.style.left = x + "px";
-            l.e.style.top = y + "px";
-            l.e.style.opacity = pop > 0 || up <= 0 ? 0 : up;
-            return up <= 0 ? [] : [x, y, l.r, pop];
+            const up = clamp((when - l.at[0][0]) / 0.35),
+              pop = clamp((when - (l.end ?? 99)) / 0.6),
+              { part, all, moves } = spot(l.at, when),
+              // A list keeps its values in order
+              sway = scene.list && when > scene.list[0][0] ? 0 : 1,
+              x = all[1] * W + sway * Math.sin(t * 0.9 + l.n * 2.1) * 1.2,
+              y = all[2] * H + (all[3] ?? 0) * l.big - (moves ? sway * Math.sin(part * Math.PI) * 14 : 0) + sway * Math.sin(t * 1.6 + l.n) * 1.6;
+            l.e.style.transform = `translate(${x}px,${y - (l.high ? l.r * 0.72 : 0)}px) translate(-50%,-50%)`;
+            l.e.style.opacity = pop > 0 || up < 0.6 ? 0 : 1;
+            if (l.under) {
+              l.under.style.transform = `translate(${x}px,${y + l.r + 6}px) translateX(-50%)`;
+              l.under.style.opacity = pop > 0 ? 0 : shown(l.since ?? l.at[0][0], l.till ?? 99, when);
+            }
+            return up <= 0 ? [] : [x, y, l.r * step(0, 1, up), pop];
           }),
         ];
       }
-      light([[0, 1], [0.3, 2], [2, 3]], now() - at);
-      return [
-        ...[1, 1, 0, 0].map((x) => x * box.clientWidth),
-        0,
-        ...letters.flatMap((l) => {
+      light([[0, 1], [0.3, 2], [2.2, 3]], now() - at);
+      const f = letters.found,
+        all = letters.flatMap((l) => {
           const up = clamp((a - l.n * 0.035) / 0.5),
             pop = esc || calm.matches ? 0 : clamp((a - T - 0.25 * ((l.n * 0.618) % 1)) / 0.6),
             dx = l.x - (hand?.x ?? 1e4),
@@ -1174,12 +1261,20 @@ addEventListener("load", async () => {
           l.py = mix(l.py ?? 0, (dy / far) * push, soft);
           const x = l.x + l.px + Math.sin(t * 0.9 + l.n * 2.1) * 1.6,
             y = l.y + l.py + (1 - step(0, 1, up)) * 70 + Math.sin(t * 1.6 + l.n) * 2.8;
-          l.e.style.left = x + "px";
-          l.e.style.top = y + "px";
+          l.e.style.transform = `translate(${x}px,${y}px) translate(-50%,-50%)`;
           l.e.style.opacity = pop > 0 || up <= 0 ? 0 : up;
           return up <= 0 ? [] : [x, y, l.r, pop];
-        }),
-      ];
+        });
+      letters.under.style.opacity = shown(0.6, esc || calm.matches ? 99 : T, a);
+      if (f && a > 2.4) {
+        const part = step(3, 3.9, a),
+          x = mix(f.from[0], f.to[0], part),
+          y = mix(f.from[1], f.to[1], part) + Math.sin(t * 1.6) * 1.6;
+        f.e.style.transform = `translate(${x}px,${y}px) translate(-50%,-50%)`;
+        all.push(x, y, f.r * step(2.4, 2.75, a), 0);
+      }
+      if (f) f.e.style.opacity = +(a > 2.6);
+      return [PLACE[0] * W, PLACE[1] * W, 0, 0, 0, 0, 0, 0, 0, 0, ...all];
     },
     2400,
   );
@@ -1187,8 +1282,8 @@ addEventListener("load", async () => {
   $("#buberr").innerHTML = errhtml(ERR.arena_bad);
   const long = async () => stamp("returns " + ((await live("longest", [TX[k]])) ?? REC.longest[TX[k]])) + "the number leaves. the words are freed together.",
     SAY = [
-      stamp(`returns "${REC.memory[0]}"`) + "the result goes to the caller. <code>line</code> and <code>parts</code> are freed at the end of the function.",
-      stamp("no copy") + "a call borrows, and you write nothing for it. <code>count</code> and <code>shout</code> look at the text where it is, however long it is.",
+      stamp(`returns "${HELLO}"`) + "the result goes to the caller. <code>line</code> and <code>parts</code> are freed at the end of the function.",
+      stamp("no copy") + "a call borrows, and you write nothing for it. <code>count</code> and <code>shout</code> read the text, and it still belongs to <code>invite</code>.",
       stamp("no copy") + "this is the last use of <code>text</code>, so the letter takes it. the text stays where it is in memory, and has another owner.",
       stamp("one copy") + "Ada's letter is stored while <code>text</code> is still needed, so it gets a copy. Bo's is the last use and takes it. editors show the <code>copy</code>, too.",
       stamp("one text, three handles") + "tasks share no variables, but they can read what is in an <code>Arc</code>. the last handle frees it.",

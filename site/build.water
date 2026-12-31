@@ -406,30 +406,39 @@ fn messages(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> json.Json |
     ..proofs(set)?
   ])
 
-# order.water with an empty line in the place of a piece, as the page shows it: without the file, without the limit, and without the full disk. The
-# last one is a try for another server than the limit allows.
+# order.water with an empty line in the place of a piece, as the page shows it: without both capabilities, without the network, without the
+# limit, and without the full disk
 fn plumbing(set: Setup, fs: cap Fs, proc: cap Proc) -> [Str] | common.Fail:
   let whole = fs.read("{set.programs}/order.water")?
   let file = "  fs: cap Fs,\n"
-  let limit = "  with net = net.limit(connect: [\"bank:443\", \"post:25\"])\n"
+  let net = "  net: cap Net,\n"
+  let limit = "  with net = net.limit(connect: \"bank:443\")\n"
   let fake = "  mock fs = Fs:\n    write(_, _) -> FsError.Other(path: \"\", msg: \"full\")\n"
-  for piece in [file, limit, fake]:
+  for piece in [file, net, limit, fake]:
     assert whole.contains(piece)
-  let wide = whole.replace(limit, "\n")
+  # In the first round the limit isn't there yet
+  let free = whole.replace(limit, "")
+  let half = free.replace(net, "\n")
   # Only the test and what it uses, so that the lines are counted from there
   let test = "import std.test\n\ntype Fail = FsError | NetError\n\n# @test\n{region(set, "order", "test")?}\n\n{region(set, "order", "between")?}\n\n{region(set, "order", "save")?}\n".replace(fake, "\n\n")
   let ads = whole.replace("\"bank\", 443,", "\"ads\", 443,")
   for it in [
-    Given(path: "dry", text: wide.replace(file, "\n")),
-    Given(path: "wide", text: wide),
+    Given(path: "dry", text: half.replace(file, "\n")),
+    Given(path: "half", text: half),
+    Given(path: "free", text: free),
+    Given(path: "wide", text: whole.replace(limit, "\n")),
     Given(path: "real", text: test),
     Given(path: "ads", text: ads)
   ]:
     fs.write("{set.programs}/order_{it.path}.water", it.text)?
-  assert says(set, "check", "order_wide", "")? == "" and says(set, "check", "order", "")? == ""
+  for name in ["order", "order_free", "order_wide"]:
+    assert says(set, "check", name, "")? == ""
+  let dry = says(set, "check", "order_dry", "order")?
+  let missing = says(set, "check", "order_half", "order")?
+  assert dry.contains("`Fs`, which `save` needs") and missing.contains("`Net`, which `charge` needs")
   let denied = says(set, "run", "order_ads", "order")?
   assert denied.contains("NetError.Denied")
-  [says(set, "check", "order_dry", "order")?, denied, says(set, "test", "order_real", "order")?, says(set, "test", "order", "")?]
+  [dry, missing, denied, says(set, "test", "order_real", "order")?, says(set, "test", "order", "")?]
 
 # What `water test` says about the search and the wrong one, from sorted.txt and sorted_bad.txt. With Z3 it looks if that is still so, and if the
 # other proofs of the page hold.
