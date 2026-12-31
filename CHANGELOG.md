@@ -32,6 +32,8 @@ fixes things.
 * `xs[x.id % 2].push!(x)` and `m.set!(x.id, x)` move `x` if nothing uses it afterwards. They copied it, because the index or the key mentions it.
 * `enum When:` with `Auto`, `Never` and `Always` on lines of their own is a type for one of a few names. `match` has to cover all of them, and plain numbers do
   not fit in. See [docs/syntax.md](docs/syntax.md#enums). With `@json` before it, a value is its name as text in JSON.
+* `water lint` and the editor warn when a function takes a bundle of capabilities and uses only one of them, or takes a capability and uses nothing of it. The editor
+  can narrow the signature and everything that has to change with it.
 * `s[a..]` is the part of a text or a list from `a` to the end.
 * A line of `command` in `std.cli` can say more: `"--name"` for other or several names of a flag, `no` for the opposite such as `--no-color`, and `by size` for a function of yours that reads the value.
   `on name:` runs code for a flag that is no field, `var` is a field that only this code changes, and `Bool?` tells a flag that was not given from one that is off. `cli.UsageErr` says what is wrong

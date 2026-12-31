@@ -260,6 +260,7 @@ fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys:
       answer(id, in_debugger(st, file, p))
       return
     "textDocument/codeAction":
+      refresh(&st, file)
       answer(id, actions(st, file, p))
       return
     _ -> ()
@@ -1341,7 +1342,7 @@ const LIBRARY = "bytes cli http io json mem path random"
 
 # ---- repairs for warnings
 
-fn actions(st: State, file: Str, p: Json) -> Json:
+fn actions(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
   let uri = st.docs[file].uri
   let lines = st.docs[file].text.split("\n")
   var out = []
@@ -1360,10 +1361,25 @@ fn actions(st: State, file: Str, p: Json) -> Json:
         if k is Int:
           let u = units(l, look.width(l[0..k]) + 1)
           out.push!(action("Change `var` to `let`", uri, obj([m("start", point(row, u)), m("end", point(row, u + 3))]), "let", d))
+      "W005" if st.views.has(file):
+        let v = st.views[file]
+        for w in look.warnings(v.x, v.i, 1):
+          if w.code == code and w.pos.line == row + 1 and units(l, w.pos.col) == int_at(d, "range.start.character") and not w.fix.is_empty():
+            out.push!(repair(if w.faded then "Remove this parameter" else "Ask for `{w.fix[0].new.split("cap ")[1]}` only", edits_of(st, v, w.fix), d))
       _ -> ()
   list(out)
 fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
-  obj([m("title", s(title)), m("kind", s("quickfix")), m("isPreferred", b(true)), m("diagnostics", list([d])), m("edit", obj([m("changes", obj([m(uri, list([obj([m("range", where), m("newText", s(new))])]))]))]))])
+  repair(title, [m(uri, list([obj([m("range", where), m("newText", s(new))])]))], d)
+# `changes` has a list of edits for each file.
+fn repair(title: Str, changes: [json.Member], d: Json) -> Json:
+  obj([m("title", s(title)), m("kind", s("quickfix")), m("isPreferred", b(true)), m("diagnostics", list([d])), m("edit", obj([m("changes", obj(changes))]))])
+fn edits_of(st: State, v: View, edits: [look.Edit], sys: cap driver.System) -> [json.Member]:
+  var out = []
+  for k in 0..v.x.l.sources.len():
+    let own = edits.filter(e => e.pos.file == k)
+    if not own.is_empty():
+      out.push!(m(uri_in(st, v, k), list(own.map(e => obj([m("range", range(v.i, e.pos, e.len)), m("newText", s(e.new))])))))
+  out
 
 # ---- `water lint`
 
@@ -1381,5 +1397,7 @@ fn lint(file: Str, flags: [Str], limit: Int, io: cap Stdio, sys: cap driver.Syst
   if i.lines.len() > 1:
     for w in look.warnings(x, i, 1):
       io.print(x.l.show_as("warning", reader.fail(w.code, w.pos, w.msg)))
+      if not w.fix.is_empty():
+        io.print("  fix: " + look.edited(i.line(w.pos), w.pos, w.fix).trim())
       count += 1
   count

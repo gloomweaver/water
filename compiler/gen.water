@@ -4310,7 +4310,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
         no_handler_changes(&g, walk.changed_arg(args[slots[k]].value))?
     for k in 0..slots.len():
       if slots[k] < 0:
-        vs[skip + k] = thread(&g, p, want[skip + k].t, fun.name.s, pos)?
+        vs[skip + k] = thread(&g, p, want[skip + k].t, ps[skip + k].name.pos, fun.name.s, pos)?
   let in_map = f.own >= 0 and g.ts.is_map(f.own)
   for i in 0..want.len():
     let t = want[i].t
@@ -4320,6 +4320,10 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
       if not g.ts.settle!(p, vs[i].t, t, where)?:
         return fail("E100", where, "expected `" + g.ts.show(t) + "`, found `" + g.ts.show(vs[i].t) + "`")
     else:
+      if at >= 0 and g.notes.on and g.notes.types_count and g.ts.is_cap(t):
+        let n = args[at].value.kind
+        if n is Name:
+          g.notes.handed.set!(notes.key(n.pos), notes.Pass(name: n, needs: g.ts.caps(t), to: notes.key(ps[i].name.pos)))
       vs[i] = g.conv!(p, vs[i], t, where)?
       if want[i].mode == ast.SINK:
         if i < skip:
@@ -4845,7 +4849,8 @@ fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
 # Makes the value for a capability parameter that the caller left out, from the `with` handlers and capability parameters around
 # the call. Each capability comes from the innermost block that has it. A block with one binding for everything still missing gives
 # that one; otherwise its bindings give one capability each. Like a name, a binding is seen only by calls with the same hygiene mark.
-fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
+# `to` is where the parameter is declared, if the callee is known.
+fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | Error:
   let need = g.ts.caps(t)
   var from: [Name?] = []
   for _ in need:
@@ -4893,6 +4898,10 @@ fn thread(g: inout Gen, p: Prog, t: Int, callee: Str, pos: Pos) -> V | Error:
   let names = from.map(n => n.expect("a binding"))
   if g.notes.on and g.notes.types_count:
     let k = notes.key(g.call_at)
+    if not g.notes.passes.has(k):
+      g.notes.passes.set!(k, [])
+    for i in 0..names.len():
+      g.notes.passes[k].push!(notes.Pass(name: names[i], needs: [need[i]], to: notes.key(to)))
     let before = g.notes.given.get(k) ?? notes.Given(pos: g.call_at, names: [], types: [])
     if not before.types.contains(t):
       var now = before
@@ -4970,7 +4979,7 @@ fn indirect_args(g: inout Gen, p: Prog, args: [ast.Arg], modes: [Int], ts: [Int]
     if modes[i] == ast.SINK:
       vs[i] = consume(&g, vs[i], args[i].value)?
   for i in args.len()..ts.len():
-    vs.push!(thread(&g, p, ts[i], what, pos)?)
+    vs.push!(thread(&g, p, ts[i], Pos(), what, pos)?)
   for i in 0..args.len():
     if modes[i] == ast.INOUT:
       vs[i] = make_own(&g, p, vs[i])?
@@ -6383,7 +6392,7 @@ fn c_call(g: inout Gen, p: Prog, name: Str, f: prog.CFun, given: [ast.Arg], mem:
   if token >= 0:
     args = given[0..given.len() - 1]
   else:
-    thread(&g, p, ffi, name, pos)?
+    thread(&g, p, ffi, Pos(), name, pos)?
   if args.len() < n or args.len() > n and not f.variadic:
     return fail("E118", pos, "`" + name + "` takes " + (if f.variadic then "at least " else "") + str(n) + " argument(s), and then `ffi`")
   if token >= 0 and g.ts.source([token], ffi) < 0:
@@ -6572,7 +6581,7 @@ fn callback(g: inout Gen, p: Prog, v: V, sig: prog.CTy, home: Str, pos: Pos) -> 
   let skip = if parts.len() > 1 and g.is_id(parts[parts.len() - 2], prog.FFI_ID) then 1 else 0
   # What C calls gets no more than the function has that calls C.
   if skip == 1 and g.c_token < 0:
-    thread(&g, p, parts[parts.len() - 2], "a function that C calls", pos)?
+    thread(&g, p, parts[parts.len() - 2], Pos(), "a function that C calls", pos)?
   else if skip == 1 and g.ts.source([g.c_token], parts[parts.len() - 2]) < 0:
     return fail("E134", pos, "this function takes `{g.ts.show(parts[parts.len() - 2])}`, and the call of C has only `{g.ts.show(g.c_token)}`")
   # An `Int` can hold every C integer up to 32 bits.

@@ -603,6 +603,7 @@ fn send_event(url: Str, event: Str, svc: cap Service) -> () | NetErr:
 * **Composition:** A member may be another bundle, whose members then belong to this one directly (`svc.clock`, never `svc.infra.clock`). A bundle that contains itself, or that gets the same capability twice, is an error.
 * **Members with limits:** `cap Input = Fs.limit(read: "in/**")` is a name for one capability with limits, and also the name of the member in a bundle: `cap Job = Input + Log` has `job.input`.
 * **Slicing:** Where `cap Clock` or a smaller bundle is expected, a bundle that has those members can be passed.
+* **Too wide:** `water lint` and the editor warn (`W005`) if a function uses only one member of a bundle, or nothing of what it asks for: `` `build` takes `System` (Env + Fs + Proc), but only uses `Fs` ``. What it passes on counts as used if the other function needs it. `main`, tests, handlers, functions of an `impl` and functions that are used as values are left out, and so is a parameter with `_` in front of its name.
 * **Representation:** A bundle is a list of capability pointers on the stack. It follows the escape rules of a single capability and never uses the heap.
 
 The members are plain paths, so a capability with type parameters, such as `Store<T>`, cannot be in a bundle.

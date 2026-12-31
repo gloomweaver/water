@@ -92,3 +92,64 @@ fn main(io: cap Stdio):
   f(1)
   nope()
 --- E129 1:21, E118 4:3, E101 5:3
+=== more capabilities than a function uses
+cap System = Fs + Env + Proc
+fn load(name: Str, sys: cap System) -> Str:
+  sys.fs.read(name) ?? ""
+fn build(sys: cap System) -> Str:
+  load("a") + load("b", sys)
+fn deep(n: Int, sys: cap System) -> Str:
+  if n > 0 then deep(n - 1) + (sys.fs.read("a") ?? "") else ""
+fn handled(sys: cap System) -> Str:
+  with fs = Fs:
+    fn read(path: Str) -> Str | FsError:
+      sys.fs.read(path)
+  fs.read("b") ?? ""
+struct Box:
+  n: Int
+  fn show(self, sys: cap System) -> Str:
+    sys.env.get("A") ?? "{self.n}"
+fn main(sys: cap System, io: cap Stdio):
+  io.print(build() + deep(1) + handled() + Box(n: 1).show())
+--- W005 2:20, W005 4:10, W005 6:17, W005 8:12, W005 15:17
+=== a capability that nothing uses, also if it is only passed on
+fn last(n: Int, io: cap Stdio) -> Int:
+  n
+fn again(n: Int, io: cap Stdio) -> Int:
+  if n > 0 then again(n - 1) else last(n, io)
+fn main(io: cap Stdio):
+  io.print("{again(1)}")
+--- W005 1:17, W005 3:18
+=== two of several are no reason to complain
+cap System = Fs + Env + Proc
+fn two(sys: cap System) -> Str:
+  sys.fs.read("x") ?? sys.env.get("A") ?? ""
+fn passes(sys: cap System) -> Str:
+  two()
+fn whole(sys: cap System) -> Str:
+  with s = sys
+  two(s)
+fn main(sys: cap System, io: cap Stdio):
+  io.print(passes() + whole())
+--- ok
+=== signatures that others decide
+cap Say:
+  fn say(s: Str)
+cap Loud:
+  fn go(n: Int, fs: cap Fs)
+struct Quiet:
+  n: Int
+impl Loud for Quiet:
+  fn go(self, n: Int, fs: cap Fs):
+    ()
+fn given(n: Int, io: cap Stdio) -> Int:
+  n
+fn run(f: fn(Int, cap Stdio) -> Int, io: cap Stdio) -> Int:
+  f(1, io)
+fn meant(_io: cap Stdio) -> Int:
+  1
+test "alone" (fs: cap Fs):
+  assert true
+fn main(io: cap Stdio, fs: cap Fs):
+  io.print("{run(given)} {meant()}")
+--- ok

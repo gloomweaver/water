@@ -57,6 +57,15 @@ struct Warning:
   len: Int
   msg: Str
   faded: Bool  # nothing would be lost without it
+  fix: [Edit] = []
+
+# A parameter with capabilities, and what its function does with them. They are named by their places in the type.
+struct Asked:
+  t: Int
+  open: Bool  # whether the signature is the function's own choice
+  parent: Int
+  uses: [Int] = []
+  passes: [notes.Pass] = []
 
 struct Bound:
   name: Str
@@ -75,6 +84,10 @@ struct Index:
   found: Bool = false
   scope: [Int] = []
   # While walking
+  asked: Map<Int, Asked> = Map<Int, Asked>()  # by the place in `defs`
+  values: [Int] = []  # functions that are used as values
+  free: Bool = false  # whether the function that comes next may have any signature
+  called: Int = 0  # the name that is being called
   bound: [Bound] = []
   module: Int = 0
   parent: Int = -1
@@ -262,6 +275,34 @@ struct Index:
       prog.FUN -> self.def_of(param_pos(p.funs[d.at], label))
       _ -> -1
 
+  # ---- which capabilities a function uses
+
+  # `n` stands in the code, with `.member` behind it or an empty one.
+  fn asks(self: inout Self, x: Look, n: Name, member: Str):
+    let l = self.local(n)
+    if l < 0:
+      if member == "":
+        self.as_value!(n.pos, self.global(x.l.p, n.s, n.mark))
+      return
+    let a = self.asked.get(l) else:
+      return
+    let i = x.g.ts.member(a.t, member)
+    let q = x.g.notes.handed.get(notes.key(n.pos))
+    if i >= 0:
+      self.asked[l].uses.push!(i)
+    else if member == "" and q is notes.Pass:
+      self.passes!(l, q)
+    else:
+      for k in all_of(x, a.t):
+        self.asked[l].uses.push!(k)
+  fn passes(self: inout Self, def: Int, q: notes.Pass):
+    if self.asked.has(def):
+      self.asked[def].passes.push!(q)
+  # A function that is not called here, but given to something else, needs the type that is asked for there.
+  fn as_value(self: inout Self, pos: Pos, def: Int):
+    if def >= 0 and notes.key(pos) != self.called and (self.defs[def].kind == FUN or self.defs[def].kind == METHOD):
+      self.values.push!(def)
+
   # ---- walking
 
   fn exprs(self: inout Self, x: Look, es: [Expr]):
@@ -273,7 +314,9 @@ struct Index:
 
   fn expr(self: inout Self, x: Look, e: Expr):
     match e.kind:
-      n: Name -> self.name!(x.l.p, n, false)
+      n: Name:
+        self.asks!(x, n, "")
+        self.name!(x.l.p, n, false)
       l: ast.ListOf -> self.exprs!(x, l.items)
       j: ast.Joined -> self.exprs!(x, j.parts)
       v: ast.Env -> self.exprs!(x, v.args.map(a => a.value))
@@ -284,8 +327,15 @@ struct Index:
           self.changed!(x, walk.root(u.of[0]))
         self.expr!(x, u.of[0])
       m: ast.Member:
-        self.refer!(m.at, m.name, walk.head_mark(e), self.member(x, m), false)
-        self.expr!(x, m.of[0])
+        let to = self.member(x, m)
+        self.refer!(m.at, m.name, walk.head_mark(e), to, false)
+        self.as_value!(m.at, to)
+        let n = m.of[0].kind
+        if n is Name:
+          self.asks!(x, n, m.name)
+          self.name!(x.l.p, n, false)
+        else:
+          self.expr!(x, m.of[0])
       i: ast.Inst:
         self.expr!(x, i.of[0])
         for t in i.types:
@@ -304,6 +354,10 @@ struct Index:
         for a in c.args:
           if a.label != "":
             self.refer!(a.at, a.label, 0, self.labelled(x, c.of[0], a.label), false)
+        let place = call_place(c.of[0])
+        for q in x.g.notes.passes.get(place) ?? []:
+          self.passes!(self.local(q.name), q)
+        self.called = place
         self.expr!(x, c.of[0])
         for a in c.args:
           self.expr!(x, a.value)
@@ -361,11 +415,15 @@ struct Index:
 
   fn fun(self: inout Self, x: Look, f: ast.Fun, short: Bool):
     let k = self.bound.len()
+    let open = replace(&self.free, false) and f.name.s != "main"
     for n in f.generics:
       self.bind!(n, Def(name: "", kind: TYPE, pos: n.pos))
     for y in f.params:
       self.ty_if!(x, y.ty)
       self.bind!(y.name, Def(name: "", kind: PARAM, pos: y.name.pos, typed: not short))
+      let t = x.g.notes.types.get(notes.key(y.name.pos))
+      if t is Int and x.g.ts.is_cap(t) and y.name.mark == 0 and y.name.s != "_":
+        self.asked.set!(self.bound[self.bound.len() - 1].def, Asked(t: t, open: open and not y.name.s.starts_with("_"), parent: self.parent))
     self.ty!(x, f.ret)
     self.block!(x, f.body)
     self.leave!(k)
@@ -534,6 +592,7 @@ struct Index:
       match it.kind:
         f: ast.Fun:
           self.parent = self.def_of(f.name.pos)
+          self.free = true
           self.fun!(x, f, false)
         f: ast.MacroDecl:
           self.parent = self.def_of(f.name.pos)
@@ -567,6 +626,7 @@ struct Index:
                   self.field_uses!(x, f)
               f: ast.Fun:
                 self.parent = self.def_of(f.name.pos)
+                self.free = true
                 self.fun!(x, f, false)
               _ -> ()
         i: ast.Impl:
@@ -717,6 +777,173 @@ fn index(x: Look, want: Pos) -> Index:
               out.defs[i].reads += 1
   out
 
+# ---- capabilities that a function asks for and does not use
+
+fn all_of(x: Look, t: Int) -> [Int]:
+  var out = []
+  for i in 0..x.g.ts.caps(t).len():
+    out.push!(i)
+  out
+# The place of the name in a call
+fn call_place(e: Expr) -> Int:
+  match e.kind:
+    i: ast.Inst -> call_place(i.of[0])
+    m: ast.Member -> notes.key(m.at)
+    _ -> notes.key(e.pos)
+
+# A parameter, by its place in `defs`, and the only one of its capabilities that is used, or -1
+struct Wide:
+  def: Int
+  only: Int
+
+# The parameters whose functions use none of their capabilities, or one of several. What a function passes on counts as used if the
+# other function would still ask for it once its own signature is as narrow as it can be.
+fn wide(x: Look, i: Index) -> [Wide]:
+  var used = Map<Int, [Int]>()
+  for e in i.asked.entries:
+    used.set!(e.key, if is_open(x, i, e.key, e.value) then e.value.uses else all_of(x, e.value.t))
+  var again = true
+  while again:
+    again = false
+    for e in i.asked.entries:
+      let have = x.g.ts.caps(e.value.t)
+      for q in e.value.passes:
+        for c in still_needed(x, i, used, q):
+          let k = x.g.ts.source(have, c)
+          if k >= 0 and not used[e.key].contains(k):
+            used[e.key].push!(k)
+            again = true
+  var out = []
+  for e in i.asked.entries:
+    let left = narrowed(used[e.key])
+    if left < -1 or left >= 0 and x.g.ts.caps(e.value.t).len() == 1:
+      continue
+    out.push!(Wide(def: e.key, only: left))
+  out
+# The module of a file, or -1
+fn module_at(x: Look, file: Int) -> Int:
+  for m in 0..min(x.l.homes.len(), x.l.p.mods.len()):
+    return m if x.l.homes[m] == file
+  -1
+# The only one in a list, -1 for an empty one, and -2 if there are more
+fn narrowed(used: [Int]) -> Int:
+  return -1 if used.is_empty()
+  if used.all(k => k == used[0]) then used[0] else -2
+fn still_needed(x: Look, i: Index, used: Map<Int, [Int]>, q: notes.Pass) -> [Int]:
+  let to = i.def_at.get(q.to) ?? -1
+  let a = i.asked.get(to) else:
+    return q.needs
+  match narrowed(used[to]):
+    -2 -> q.needs
+    -1 -> []
+    k: _:
+      let c = x.g.ts.caps(a.t)[k]
+      q.needs.filter(n => x.g.ts.same(n, c))
+fn is_open(x: Look, i: Index, def: Int, a: Asked) -> Bool:
+  let d = i.defs[def]
+  let own = module_at(x, d.pos.file)
+  return false if not a.open or i.values.contains(a.parent) or not i.def_at.has(notes.key(d.pos)) or own < 0
+  # Other people's signatures stay as they are.
+  return false if d.pos.file != 1 and (own == 0 or x.l.p.mods[own].lib != "" or x.l.p.mods[own].name.starts_with("std."))
+  # Without all of the code nobody knows.
+  let from = first_line(i.lines[d.pos.file], d.pos.line)
+  let to = last_line(i.lines[d.pos.file], from)
+  let inside = fn(q: Pos) -> Bool:
+    q.file == d.pos.file and q.line >= from and q.line <= to
+  not x.g.notes.errors.any(e => inside(e.pos)) and not x.g.notes.never.any(q => inside(q))
+
+struct Edit:
+  pos: Pos
+  len: Int
+  new: Str
+
+# What makes the parameter as narrow as its use, together with those that it is passed on to; `None` if that is not clear
+fn narrower(x: Look, i: Index, all: [Wide], w: Wide) -> [Edit]?:
+  var out = []
+  var seen = []
+  narrow_into(x, i, all, w, &seen, &out)?
+  out
+fn narrow_into(x: Look, i: Index, all: [Wide], w: Wide, seen: inout [Int], out: inout [Edit]) -> ()?:
+  return () if seen.contains(w.def)
+  seen.push!(w.def)
+  let d = i.defs[w.def]
+  let a = i.asked[w.def]
+  let refs = i.refs.filter(r => r.def == w.def)
+  # A macro has the name too.
+  return None if refs.len() != d.reads + d.writes
+  let line = i.line(d.pos)
+  let from = byte_at(line, d.pos.col)
+  let to = param_end(line, from)
+  if w.only < 0:
+    # Whoever names it in a call has to stop that.
+    return None if not refs.is_empty() or x.g.notes.handed.values().any(q => q.to == notes.key(d.pos))
+    let first = not line[0..from].trim().ends_with(",")
+    var start = from
+    var end = to
+    if first:
+      while end < line.len() and (line[end] == 44 or line[end] == 32):
+        end += 1
+    else:
+      while line[start - 1] == 44 or line[start - 1] == 32:
+        start -= 1
+    out.push!(Edit(pos: Pos(file: d.pos.file, line: d.pos.line, col: width(line[0..start]) + 1), len: width(line[start..end]), new: ""))
+  else:
+    let name = member_name(x, a.t, w.only)
+    let ty = cap_name(x, i, d.pos.file, x.g.ts.caps(a.t)[w.only])?
+    return None if name != d.name and i.defs.any(o => o.parent == d.parent and o.name == name)
+    out.push!(Edit(pos: d.pos, len: width(line[from..to]), new: "{name}: cap {ty}"))
+    for r in refs:
+      let s = i.line(r.pos)
+      let at = byte_at(s, r.pos.col)
+      let long = d.name + "." + name
+      let has = s[at..].starts_with(long) and (at + long.len() == s.len() or not reader.id_char(s[at + long.len()]))
+      out.push!(Edit(pos: r.pos, len: width(if has then long else d.name), new: name))
+  for q in a.passes:
+    for o in all:
+      if notes.key(i.defs[o.def].pos) == q.to:
+        narrow_into(x, i, all, o, &seen, &out)?
+  ()
+# Where `name: Type` ends in its line
+fn param_end(s: Str, from: Int) -> Int:
+  var depth = 0
+  var quoted = false
+  for k in from..s.len():
+    if s[k] == 34 and s[k - 1] != 92:
+      quoted = not quoted
+    continue if quoted
+    if s[k] == 40 or s[k] == 60 or s[k] == 91:
+      depth += 1
+    else if s[k] == 41 or s[k] == 62 or s[k] == 93 or s[k] == 44:
+      return k if depth == 0
+      depth -= Int(s[k] != 44)
+  s.len()
+fn member_name(x: Look, t: Int, k: Int) -> Str:
+  let ns = x.g.ts.all[t].names
+  if ns.is_empty() then x.g.ts.all[x.g.ts.caps(t)[k]].name else ns[k]
+fn cap_text(x: Look, t: Int) -> Str:
+  let s = x.g.ts.show(t)
+  if s.starts_with("cap ") then s[4..] else s
+# How a file writes the type of a capability, if it can
+fn cap_name(x: Look, i: Index, file: Int, t: Int) -> Str?:
+  let c = x.g.ts.all[t]
+  return None if not c.parts.is_empty()
+  let s = cap_text(x, t)
+  let m = module_at(x, file)
+  return s if c.module == 0 or c.module == m
+  for e in x.l.p.mods[m].imports.entries:
+    return e.key + "." + s if e.value == c.module
+  None
+# Changes a line of the program as in `edits`.
+fn edited(s: Str, line: Pos, edits: [Edit]) -> Str:
+  var out = s
+  var es = edits.filter(e => e.pos.file == line.file and e.pos.line == line.line)
+  es.sort_by((a, b) => a.pos.col > b.pos.col)
+  for e in es:
+    let k = byte_at(out, e.pos.col)
+    let end = byte_at(out, e.pos.col + e.len)
+    out = out[0..k] + e.new + out[end..]
+  out
+
 # ---- warnings
 
 fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
@@ -754,6 +981,16 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     let s = i.line(q)
     if q.file == file and not s.trim().is_empty() and not reader.any(calls, l => l == q.line):
       out.push!(Warning(code: "W004", pos: q, len: max(width(s) - q.col + 1, 1), msg: "this never runs", faded: true))
+  let all = wide(x, i)
+  for w in all:
+    let d = i.defs[w.def]
+    continue if d.pos.file != file
+    let f = i.defs[i.asked[w.def].parent].name
+    let t = i.asked[w.def].t
+    let caps = x.g.ts.caps(t).map(c => cap_text(x, c))
+    let what = "`{f}` takes `{cap_text(x, t)}`" + (if caps.len() > 1 then " ({caps.join(" + ")})" else "")
+    let msg = what + (if w.only < 0 then " and uses nothing of it; `_` in front of `{d.name}` says that this is meant" else ", but only uses `{caps[w.only]}`")
+    out.push!(Warning(code: "W005", pos: d.pos, len: width(d.name), msg: msg, faded: w.only < 0, fix: narrower(x, i, all, w) ?? []))
   out.sort_by((a, b) => a.pos.line < b.pos.line or a.pos.line == b.pos.line and a.pos.col < b.pos.col)
 # Where the item around a line begins
 fn first_line(lines: [Str], line: Int) -> Int:
