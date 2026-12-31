@@ -325,7 +325,7 @@ primary   = NAME | literal | text | 'true' | 'false' | '(' ')' | '(' expr ')' | 
           | if | match | lambda | short | quote | macrovalue | catch
 text      = 'text' of {STRING | '{' expr '}'}
 short     = NAME '=>' expr | '(' {NAME} ')' '=>' expr
-arg       = [LABEL ':'] expr
+arg       = [LABEL ':'] (expr | ['&'] '_')
 call      = expr '(' {arg} ')' [BLOCK(stmt) | later | short] | path (BLOCK(stmt) | later | short)
 path      = NAME | expr '.' NAME | path '<' {type} '>'
 later     = call | macrovalue | catch
@@ -389,6 +389,25 @@ scope.spawn:
 
 `catch` looks the same and is part of the language, because `return` and `?` in its `Block` leave the function around it. In a function that runs later, they cannot.
 
+#### Open arguments
+
+A call with `_` in place of an argument is a function that waits for it:
+
+```water
+let add_one = add(1, _)  # x => add(1, x)
+let sums = xs.map(add(1, _))
+let dashed = text.replace(_, "-")
+let row = Row(id: 7, text: _)
+```
+
+* **What it is:** a function value like any other, `fn(Int) -> Int` for `add_one`. Each `_` is a parameter, from left to right: `add(_, _)` has two. A `_` can have a label.
+* **Types:** the called function says what `_` is, so a `let` needs no type. If that depends on a type parameter, the other arguments or the place where the function goes can say it. Otherwise it is an error (`E113`), as in `let f = first(_)`.
+* **The other arguments** run once, from left to right, when the function is made, and a value in front of a method too: `add(next(), _)` calls `next` once, however often the function runs. A `?` in them leaves the function around it. The function keeps copies, so a variable that changes later does not matter.
+* **What it cannot do** is the same as for other function values. It gets no capabilities from outside (`E105`, `E108`) and changes nothing there, so `xs.push!(_)` and `f(&x, _)` are errors (`E104`). For an `inout` parameter, write `f(&_, 1)`. A parameter that is `sink` gets a copy.
+* **Only whole arguments:** `f(_ + 1)` is an error (`E101`). To do something with the value, name it: `x => f(x + 1)`. The `_` belongs to the call whose parentheses it stands in: `f(g(_))` gives `f` a function.
+* **In a pipe,** the `_` in the parentheses of a step is the place of the value: `x |> add(1, _)` is `add(1, x)`. Calls inside of these have open arguments: `xs |> .map(add(1, _))`.
+* **No other way:** without the `_`, a missing argument stays an error (`E118`).
+
 #### `all` and `any`
 
 `all x in xs: x > 0` is `true` if the condition holds for every item, and `any x in xs: x > 0` if it does for at least one:
@@ -432,7 +451,7 @@ let note = req.body
 
 * **The value runs first,** and once, wherever its place is. There is no function value and no other cost, and everything else is as in the call: types, labels, `sink`, and capabilities that are left out. A value that may be an error is one for the next step too, so it usually needs its `?`.
 * **Methods** have a dot in front, and parentheses or a function: `text |> .trim() |> .split(",")` is `text.trim().split(",")`. A name without a dot is never a method, so a new function cannot change what a step calls. `[choice]`
-* **`_`** is one whole argument. Inside of an argument, as in `f(g(_))`, it is an error (`E101`), and so is a second one (`G017`).
+* **`_`** is one whole argument. A second one is an error (`G017`), and so is a part of one, as in `f(_ + 1)` (`E101`). In a call inside of an argument, it is an [open argument](#open-arguments) of that call: `x |> f(g(_))` is `f(x, y => g(y))`.
 * **A step ends with its call** and any `?`. An operator, a member, an index or another call after it is an error (`G017`), because `x |> f + 1` could be read in two ways. Parentheses go on with the value: `(x |> f) + 1`. In front of the first `|>`, everything belongs to the value: `a ?? b |> f` is `f(a ?? b)`, and `catch f() |> g` is `g(catch f())`. In `if c then a else b |> f`, the pipe belongs to `b`.
 * **A function without parentheses** goes up to the next `|>`: `xs |> .map x => x + 1 |> .filter x => x > 2` is `xs.map(x => x + 1).filter(x => x > 2)`. A pipe that belongs to the function needs parentheses, as in `xs.map(x => x |> f)`. The method in front of it needs none.
 * A step is a function, and no macro, function literal or method with `!`. `&x |> f` is an error (`G017`): a pipe passes a value on.
@@ -1427,6 +1446,7 @@ Grammar test tree notation:
 | `(call f a (block (=> (x ...) (do e))))` | Call with a short function behind it, without parentheses |
 | `(\|> x f a _)`, `(\|> x f)` | Pipe, with the place of `x` unless it is the first |
 | `(=> (x ...) (do e))` | Short function |
+| `(call f a _)`, `(call f (& _))` | Call with an open argument, which is a function |
 | `(text "a" e ...)` | Text with values |
 | `(inst F T ...)` | Type application |
 | `(error NAME [(generics T ...)] member ...)` | Error type |

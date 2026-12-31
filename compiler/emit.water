@@ -349,6 +349,24 @@ struct Fx:
   title: Str = ""  # what a debugger calls it
   sym: Str = ""
 
+# An argument of `f(a, _)`: the type that `f` wants for it, or ANY, and how it is passed. `of` is empty for `_`, which has the type `t`.
+struct Ask:
+  of: [ast.Expr]
+  want: Int = ANY
+  mode: Int = ast.LET
+  t: Int = ANY
+
+# How much the compiler has noted about capabilities, so that it can forget what comes after that
+struct Noted:
+  wants: Int
+  missed: Int
+  edges: Int
+  calls: Int
+  said: Int
+  reached: Int
+  handed: Int
+  crossed: Int
+
 # `return`, `break` or `continue` in a `catch`, which the code around it carries out, and the first place of it
 struct Way:
   code: Int
@@ -506,6 +524,7 @@ struct Start:
   multi: Int = 0
   depth: Int = 0
   opens: Int = 0
+  open_calls: Int = 0
   busy: Int = 0
   mark: Int = 0
   moved: [Moved] = []
@@ -617,6 +636,8 @@ struct Gen:
   # its result.
   hint_modes: [Int] = []
   hint: [Int] = []
+  # For each `f(a, _)` around the current code of which nobody knows yet what its `_` is: its arguments
+  open_calls: [[Ask]] = []
   # Whether the next function literal is what `Scope.spawn` gets, and what the last one used.
   task: Bool = false
   task_uses: [TaskUse] = []
@@ -760,7 +781,18 @@ struct Gen:
   fn start(self) -> Start:
     let f = self.top
     return Start() if f < 0
-    Start(top: f, locals: self.fs[f].locals.len(), cleanups: self.fs[f].cleanups.len(), loops: self.fs[f].loops.len(), blocks: self.fs[f].blocks.len(), uses: self.fs[f].uses.len(), pins: self.fs[f].pins.len(), multi: self.fs[f].multi.len(), depth: self.fs[f].depth, opens: self.opens.len(), busy: self.busy.len(), mark: self.call_mark, moved: self.fs[f].moved)
+    Start(top: f, locals: self.fs[f].locals.len(), cleanups: self.fs[f].cleanups.len(), loops: self.fs[f].loops.len(), blocks: self.fs[f].blocks.len(), uses: self.fs[f].uses.len(), pins: self.fs[f].pins.len(), multi: self.fs[f].multi.len(), depth: self.fs[f].depth, opens: self.opens.len(), open_calls: self.open_calls.len(), busy: self.busy.len(), mark: self.call_mark, moved: self.fs[f].moved)
+  fn noted(self) -> Noted:
+    Noted(wants: self.wants.len(), missed: self.missed.len(), edges: self.edges.len(), calls: self.calls.len(), said: self.said.len(), reached: self.reached.len(), handed: self.handed.len(), crossed: self.crossed.len())
+  fn back_to(self: inout Self, n: Noted):
+    cut(&self.wants, n.wants)
+    cut(&self.missed, n.missed)
+    cut(&self.edges, n.edges)
+    cut(&self.calls, n.calls)
+    cut(&self.said, n.said)
+    cut(&self.reached, n.reached)
+    cut(&self.handed, n.handed)
+    cut(&self.crossed, n.crossed)
   # Notes an error and forgets everything since `s`. Gives the error back if the first one has to end the work.
   fn go_on(self: inout Self, p: Prog, e: Error, s: Start) -> () | Error:
     return e if not self.notes.on
@@ -768,6 +800,7 @@ struct Gen:
     cut(&self.fs, s.top + 1)
     self.top = s.top
     cut(&self.opens, s.opens)
+    cut(&self.open_calls, s.open_calls)
     cut(&self.busy, s.busy)
     self.call_mark = s.mark
     self.hint = []

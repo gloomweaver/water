@@ -961,7 +961,34 @@ struct Prover:
       return k if self.now.vars[k].name == name
       k -= 1
     -1
+  # `f(a, _)` as the function `x => f(a, x)`, where `a` is what it is now. The arguments are at `end`.
+  fn open(self: inout Self, ns: [Ast], i: inout Int, end: Int) -> Val:
+    var vars = self.now.vars
+    var names: [Ast] = []
+    var args: [Ast] = []
+    for g in ns[end].groups():
+      let row = parts(g)
+      let name = Ast.ident(self.fresh!("open"))
+      let from = if row.len() > 2 and is_word(row, 1, ":") then 2 else 0
+      if is_word(row, from, "&"):
+        no(row[from], "a call with `_` that changes something")
+      if row.len() == from + 1 and is_word(row, from, "_"):
+        names.push!(Ast.group([name]))
+      else:
+        let v = self.value!(row[from..], None)
+        vars.push!(Var(name: name.text(), v: if v.t.kind == FUN then v else self.keep!(v)))
+      args.push!(Ast.group([..row[0..from], name]))
+    let code = [Ast.parens(names), self.nothing, ..ns[i..end], Ast.parens(args)]
+    i = end + 1
+    Val(t: KIND_FUN, code: code, around: vars)
   fn postfix(self: inout Self, ns: [Ast], i: inout Int, want: Type?) -> Val:
+    let end = if self.piped.is_empty() then open_end(ns, i) else -1
+    if end >= 0:
+      let f = self.open!(ns, &i, end)
+      return f if not is_kind(ns, i, "parens")
+      i += 1
+      let args = self.args!(ns[i - 1])
+      return self.apply!(f, args.map(a => a.v), ns[i - 1])
     let n = ns[i]
     let k = n.kind()
     var place = Place(at: -1)
@@ -2221,6 +2248,16 @@ fn written(ns: [Ast]) -> Str:
 # Whether `all x in` or `any x in` is at `i`
 fn is_each(ns: [Ast], i: Int) -> Bool:
   (is_word(ns, i, "all") or is_word(ns, i, "any")) and i + 2 < ns.len() and ns[i + 1].kind() == "ident" and is_word(ns, i + 2, "in")
+# Where the arguments of a call are if one of them is `_`, as in `f(a, _)` or `x.f(_)`, or -1
+fn open_end(ns: [Ast], from: Int) -> Int:
+  var i = from + 1
+  return -1 if ns[from].kind() != "ident"
+  while is_word(ns, i, ".") and i + 1 < ns.len() and ns[i + 1].kind() == "ident":
+    i += 2
+  if is_kind(ns, i, "angles"):
+    i += 1
+  return -1 if not is_kind(ns, i, "parens")
+  if ns[i].groups().any(g => word(parts(g)[parts(g).len() - 1]) == "_" and (parts(g).len() == 1 or parts(g).len() == 3 and is_word(parts(g), 1, ":"))) then i else -1
 # `f(a) x => b |> g` as `f(a, x => b) |> g`
 fn with_brackets(ns: [Ast]) -> [Ast]:
   var row = ns

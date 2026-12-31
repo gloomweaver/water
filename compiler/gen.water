@@ -158,7 +158,7 @@ fn bind_as(g: inout Gen, l: sink Local, arg: Int):
 
 # Binds a borrowed or simple value to a name that never changes.
 fn bind_value(g: inout Gen, n: Name, v: V):
-  return if n.s == "_"
+  return if n.s == "_" and not ast.is_hole(n)
   g.notes.type_at!(n.pos, n.mark, v.t)
   let s = g.spill!(v.t, v.r)
   let id = g.id!()
@@ -1713,7 +1713,7 @@ fn value_of(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
       V(t: STR, r: r)
     j: ast.Joined -> joined(&g, p, j.parts)
     ast.MacroUse -> panic("the parser expands macros")
-    n: Name -> name(&g, p, n, e)
+    n: Name -> if n.mark == prog.OPEN then asked(&g, p, n, ast.LET, w) else name(&g, p, n, e)
     m: ast.Member -> member(&g, p, m, e)
     i: ast.Index:
       match i.sides[1].kind:
@@ -2426,6 +2426,7 @@ fn no_name(s: Str) -> Str:
     "sync" -> "Sync"
     _ -> ""
   let hint = if of == "" then "" else "; for the capability, add `{s}: cap {of}` to the parameters"
+  return "`_` stands for a whole argument of a call, as in `f(a, _)`; to use the value inside of one, give it a name: `x => ...`" if s == "_"
   "no variable or function named `{s}`" + hint
 
 # An error without fields and a name of an `enum` are written like a constant.
@@ -4016,7 +4017,122 @@ fn expected(g: inout Gen, f: ast.Fun, w: Int) -> Expected | Error:
     ps.push!(Param(name: f.params[i].name, mode: modes[i], t: parts[i]))
   Expected(params: ps, ret: parts[n])
 
+# `f(a, _)`, a function that calls `f`. Only the called function says what `_` is and what `a` has to be, so the call is compiled twice: first to
+# find that out, and then in the function, where the other arguments are variables from outside.
+fn open_call(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
+  let f = l.fun[0]
+  let pos = f.name.pos
+  let e = f.body[0].kind
+  let c = match if e is Expr then e.kind else ():
+    c: ast.Call -> c
+    _:
+      return unit()
+  let borrows = replace(&g.borrows, false)
+  var modes = replace(&g.hint_modes, [])
+  var parts = replace(&g.hint, [])
+  if parts.is_empty() and w >= 0:
+    let known = g.ts.members(w).filter(m => g.ts.kind(m) == FN)
+    if not known.is_empty():
+      modes = g.ts.all[known[0]].modes
+      parts = g.ts.all[known[0]].parts
+  if parts.len() > 0 and parts.len() != f.params.len() + 1:
+    return fail("E118", pos, "a function with {parts.len() - 1} parameter(s) is expected here, and this call has {f.params.len()} `_`")
+  if c.changes or c.args.any(a => is_change(a.value) and not is_open_arg(a.value)):
+    return fail("E104", pos, "a call with `_` is a function that runs later, and a function value cannot change a variable from outside")
+  var asks: [emit.Ask] = []
+  var first = c
+  var of: [Int] = []  # the number in `asks`, or -1
+  for i in 0..c.args.len():
+    let a = c.args[i].value
+    let hole = is_open_arg(a)
+    of.push!(if c.args[i].label != "in" and (hole or not is_fast(a)) then asks.len() else -1)
+    continue if of[i] < 0
+    let name = Expr(pos: a.pos, kind: Name(s: str(asks.len()), mark: prog.OPEN, pos: a.pos))
+    first.args[i].value = if hole and is_change(a) then Expr(pos: a.pos, kind: ast.Un(op: "&", of: [name])) else name
+    let k = asks.filter(x => x.of.is_empty()).len()
+    asks.push!(emit.Ask(of: if hole then [] else [a], t: if hole and not parts.is_empty() then parts[k] else ANY))
+  let ret = if parts.is_empty() then ANY else parts[parts.len() - 1]
+  g.open_calls.push!(asks)
+  let before = g.fs[g.top]
+  let noted = g.noted()
+  let tried = value_of(&g, p, Expr(pos: pos, kind: first), ret)
+  g.fs[g.top] = before
+  asks = g.open_calls.pop!() ?? []
+  let _ = tried?
+  g.back_to!(noted)
+  let mark = g.fs[g.top].locals.len()
+  var call = c
+  call.of = [apart(&g, p, c.of[0])?]
+  for i in 0..c.args.len():
+    if of[i] >= 0 and not asks[of[i]].of.is_empty():
+      let a = c.args[i].value
+      let want = asks[of[i]].want
+      let v = if want >= 0 then expr_ty(&g, p, a, want)? else expr(&g, p, a, ANY)?
+      return v if g.fs[g.top].dead
+      call.args[i].value = kept_as(&g, v, a.pos)
+  if parts.is_empty():
+    for x in asks:
+      if x.of.is_empty():
+        # Something that was opened is only passed on.
+        modes.push!(if x.mode == ast.SINK and not g.ts.closes(x.t) then ast.LET else x.mode)
+        parts.push!(x.t)
+    parts.push!(ANY)
+  g.hint_modes = modes
+  g.hint = parts
+  g.borrows = borrows
+  let fun = ast.Fun(name: f.name, params: f.params, body: [Stmt(pos: pos, kind: Expr(pos: pos, kind: call))])
+  let out = lambda(&g, p, ast.Lambda(fun: [fun], short: true, at: l.at), ANY)?
+  emit.cut(&g.fs[g.top].locals, mark)
+  out
+# A variable for a value that was computed before
+fn kept_as(g: inout Gen, v: V, pos: Pos) -> Expr:
+  let n = Name(s: "given {g.id!()}", mark: -1, pos: pos)
+  bind_value(&g, n, v)
+  Expr(pos: pos, kind: n)
+# What is called, with a variable for a value in front of a method that has to be computed
+fn apart(g: inout Gen, p: Prog, e: Expr) -> Expr | Error:
+  match e.kind:
+    Name -> e
+    i: ast.Inst -> Expr(pos: e.pos, kind: ast.Inst(of: [apart(&g, p, i.of[0])?], types: i.types))
+    m: ast.Member:
+      return e if is_path(m.of[0])
+      Expr(pos: e.pos, kind: ast.Member(of: [kept_as(&g, expr(&g, p, m.of[0], ANY)?, e.pos)], name: m.name, at: m.at))
+    _ -> kept_as(&g, expr(&g, p, e, ANY)?, e.pos)
+fn is_change(e: Expr) -> Bool:
+  let u = e.kind
+  u is ast.Un and u.op == "&"
+fn is_open_arg(e: Expr) -> Bool:
+  let u = e.kind
+  let n = if u is ast.Un and u.op == "&" then u.of[0].kind else u
+  n is Name and ast.is_hole(n)
+# Whether it can stand in the function itself: nobody can tell how often it runs.
+fn is_fast(e: Expr) -> Bool:
+  match e.kind:
+    Name | ast.Num | ast.Text | ast.Chr | Bool | () -> true
+    l: ast.Lambda -> not l.open
+    _ -> false
+
+# An argument of `f(a, _)` whose type is still open, in the first of the two rounds
+fn open_name(a: Expr, mode: Int) -> Name?:
+  let u = a.kind
+  let n = if u is ast.Un and u.op == "&" and mode == ast.INOUT then u.of[0].kind else u
+  if n is Name and n.mark == prog.OPEN and (mode != ast.INOUT or u is ast.Un) then n else None
+fn asked(g: inout Gen, p: Prog, n: Name, mode: Int, w: Int) -> V | Error:
+  let k = g.open_calls.len() - 1
+  let i = n.s.parse_int() ?? 0
+  let x = g.open_calls[k][i]
+  g.open_calls[k][i].want = w
+  g.open_calls[k][i].mode = mode
+  if x.of.is_empty():
+    let t = if x.t >= 0 then x.t else w
+    return fail("E113", n.pos, "nothing here says what `_` is; write a function with a type: `fn(x: Type):` and a block") if t < 0
+    g.open_calls[k][i].t = t
+    return g.val(t, "%open", 0)
+  return argument(&g, p, x.of[0], mode, w) if mode != ast.LET
+  if w >= 0 then expr_ty(&g, p, x.of[0], w) else expr(&g, p, x.of[0], ANY)
+
 fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
+  return open_call(&g, p, l, w) if l.open
   let f = l.fun[0]
   let env = g.env()
   let task = replace(&g.task, false)
@@ -4652,7 +4768,7 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
   var order = []
   for late in [false, true]:
     for i in 0..args.len():
-      if (labelled and is_short(args[i].value)) == late:
+      if (labelled and is_short(args[i].value) or is_asked(g, args[i].value)) == late:
         order.push!(i)
   for i in order:
     let k = to[i]
@@ -4759,6 +4875,8 @@ fn hint(g: inout Gen, p: Prog, a: Expr, ty: ast.Ty, vars: Vars, f: emit.FnRef) -
       var parts = []
       for q in x.params:
         if vars.unknown(q.ty):
+          let l = a.kind
+          return () if l is ast.Lambda and l.open
           return fail("E113", a.pos, "cannot tell what this function gets; write `fn(name: Type)` and a block")
         modes.push!(max(q.mode, ast.LET))
         parts.push!(g.ts.ty_in!(p, q.ty, env, a.pos)?)
@@ -4768,6 +4886,10 @@ fn hint(g: inout Gen, p: Prog, a: Expr, ty: ast.Ty, vars: Vars, f: emit.FnRef) -
     _ -> ()
   ()
 
+# Whether it is the `_` of a call, which the other arguments may say more about
+fn is_asked(g: Gen, e: Expr) -> Bool:
+  let n = open_name(if is_change(e) then e else Expr(pos: e.pos, kind: ast.Un(op: "&", of: [e])), ast.INOUT) ?? Name(s: "")
+  n.mark == prog.OPEN and g.open_calls[g.open_calls.len() - 1][n.s.parse_int() ?? 0].of.is_empty()
 fn is_short(e: Expr) -> Bool:
   match e.kind:
     l: ast.Lambda -> l.short
@@ -4829,6 +4951,8 @@ fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
 
 # One argument. For `inout`, the value's `r` is the address of the variable. `want` is a type or ANY.
 fn argument(g: inout Gen, p: Prog, a: Expr, mode: Int, want: Int) -> V | Error:
+  let n = open_name(a, mode)
+  return asked(&g, p, n, mode, want) if n is Name
   match a.kind:
     u: ast.Un:
       if u.op == "&":

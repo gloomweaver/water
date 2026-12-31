@@ -1556,11 +1556,19 @@ struct Parser:
     if t.kind == reader.PARENS:
       at.p += 1
       let changes = at.p > 1 and gs[at.i].kids[at.p - 2].is_op("!")
+      let open = t.kids.any(k => is_open(k.kids))
       var args = self.args!(t.kids)?
       if not at.head and is_kind(gs, at, reader.BLOCK):
         let f = Fun(name: Name(s: BLOCK, pos: pos), body: self.body!(gs, &at)?)
         args.push!(ast.Arg(value: Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true)), block: true))
-      return self.postfix!(gs, &at, Expr(pos: pos, kind: ast.Call(of: [a], args: args, changes: changes, at: t.pos)))
+      let c = Expr(pos: pos, kind: ast.Call(of: [a], args: args, changes: changes, at: t.pos))
+      if open:
+        let last = if more(at) then self.late!(gs, &at, c) else c
+        return match last:
+          x: Error -> x
+          x: Expr -> self.postfix!(gs, &at, opened(x, t.pos))
+          None -> self.postfix!(gs, &at, opened(c, t.pos))
+      return self.postfix!(gs, &at, c)
     if t.kind == reader.BRACKETS:
       return wrong(gs, at, "G007", "an index is one expression") if t.kids.len() != 1
       at.p += 1
@@ -1845,6 +1853,30 @@ struct Parser:
       done(inner, q)?
       fields.push!(ast.FieldPat(name: f, pat: pat))
     ast.Pat(kind: ast.Apart(name: n, ty: ty, fields: fields))
+
+# `_` or `&_`, maybe with a label, as an argument
+fn is_open(ks: [Node]) -> Bool:
+  ks.len() > 0 and ks[ks.len() - 1].kind == reader.ID and ks[ks.len() - 1].text == "_" and (ks.len() == 1 or ks[ks.len() - 2].is_op("&") or ks[ks.len() - 2].is_op(":") and ks.len() == 3)
+# `f(a, _)` as a function that calls `f` with what it gets for `_`
+fn opened(e: Expr, at: Pos) -> Expr:
+  let c = match e.kind:
+    c: ast.Call -> c
+    _:
+      return e
+  var call = c
+  var holes: [ast.Param] = []
+  for i in 0..c.args.len():
+    let u = c.args[i].value.kind
+    let n = if u is ast.Un and u.op == "&" then u.of[0].kind else u
+    if n is Name and n.s == "_":
+      let name = Name(s: "_", mark: ast.HOLE - holes.len(), pos: n.pos)
+      let value = Expr(pos: n.pos, kind: name)
+      call.args[i].value = if u is ast.Un then Expr(pos: c.args[i].value.pos, kind: ast.Un(op: "&", of: [value])) else value
+      holes.push!(ast.Param(name: name))
+  # `a & _` is no such argument.
+  return e if holes.is_empty()
+  let f = Fun(name: Name(s: "fn", pos: e.pos), params: holes, body: [Stmt(pos: e.pos, kind: Expr(pos: e.pos, kind: call))])
+  Expr(pos: e.pos, kind: ast.Lambda(fun: [f], short: true, at: at, open: true))
 
 # Whether an expression is a call, or a part of what one gives
 fn runs(e: Expr) -> Bool:
