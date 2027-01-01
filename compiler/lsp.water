@@ -160,21 +160,17 @@ fn serve(still: Bool, sys: cap driver.System) -> Int | IoError:
   var st = State(still: still)
   st.cache = driver.cache() ?? ""
   with to = Editor:
-    fn send(message: Str):
+    fn send(message):
       # If nobody listens any more, the end of the input comes next.
       let _ = sys.fs.write_part(output, message)
   with scope = Scope.default()
-  scope.spawn(fn():
-    read_all(input, ch)
-  )
+  scope.spawn read_all(input, ch)
   while not st.ended:
     var batch: [Str | driver.Judged] = []
     if st.pending.is_empty():
       let job = next_proofs(st!)
       if job is Job:
-        scope.spawn(fn():
-          prove(job, ch)
-        )
+        scope.spawn prove(job, ch)
       let first = ch.recv() else:
         break
       batch.push!(first)
@@ -236,7 +232,7 @@ fn next_proofs(st: inout State) -> Job?:
     continue if st.asked.contains(file) or not st.views.has(file)
     st.asked.push!(file)
     let v = st.views[file]
-    let wants = v.x.l.host.links.filter(q => q.how == driver.WAITS and is_shown(q) and q.key != "").map(q => q.key)
+    let wants = v.x.l.host.links.filter(q => q.how == driver.WAITS and is_shown(q) and q.key != "").map q => q.key
     continue if v.tick != st.tick or wants.is_empty() or v.x.l.p.unproved
     st.proving = file
     return Job(file: file, root: v.x.l.root, flags: st.flags, open: texts(st), judged: st.judged, wants: wants, turn: st.tick, now: st.now)
@@ -307,7 +303,7 @@ fn notice(st: inout State, method: Str, p: Json):
     "textDocument/didClose":
       st.docs.remove!(file)
       st.views.remove!(file)
-      st.pending = st.pending.filter(x => x != file)
+      st.pending = st.pending.filter x => x != file
       tell("textDocument/publishDiagnostics", obj([m("uri", s(uri)), m("diagnostics", list([]))]))
       st.changed!("")
     "workspace/didChangeWatchedFiles":
@@ -318,7 +314,7 @@ fn notice(st: inout State, method: Str, p: Json):
     "workspace/didChangeWorkspaceFolders":
       for f in at(p, "event.removed").items():
         let gone = path_of(text_at(f, "uri"))
-        st.folders = st.folders.filter(x => x != gone)
+        st.folders = st.folders.filter x => x != gone
       for f in at(p, "event.added").items():
         st.folders.push!(path_of(text_at(f, "uri")))
     "exit":
@@ -327,7 +323,7 @@ fn notice(st: inout State, method: Str, p: Json):
 fn options(st: inout State, o: Json):
   let f = o.get("flags")
   if f is Json:
-    st.flags = f.items().map(x => x.text() ?? "")
+    st.flags = f.items().map x => x.text() ?? ""
   st.hints_types = at(o, "hints.types").bool() ?? st.hints_types
   st.hints_given = at(o, "hints.capabilities").bool() ?? st.hints_given
   st.hints_copies = at(o, "hints.copies").bool() ?? st.hints_copies
@@ -526,11 +522,11 @@ fn publish(st: inout State, file: Str):
   let d = st.docs[file]
   let v = st.views[file]
   var out = []
-  let stopped = v.x.l.host.errors.filter(e => e.code == driver.NOT_RUN)
+  let stopped = v.x.l.host.errors.filter e => e.code == driver.NOT_RUN
   if not stopped.is_empty():
     # What is missing would look like many errors, so only those from reading the file count. An attribute that is not known may be for
     # a macro around it.
-    let here = stopped.filter(e => e.pos.file == 1)
+    let here = stopped.filter e => e.pos.file == 1
     let first = if not here.is_empty() then here[0] else reader.fail(driver.NOT_RUN, Pos(file: 1, line: 1, col: 1), "this file imports one with macros or C, which did not run, because this folder is not trusted. So only errors in the syntax are shown here")
     out.push!(problem(v.i, first.pos, token_len(v.i, first.pos), 3, first.code, first.msg, false))
     for e in v.x.l.host.errors:
@@ -1609,7 +1605,7 @@ fn highlights(v: View, p: Pos) -> Json:
   let t = target(v.i, p) else:
     return Json()
   return Json() if t.def < 0
-  list(spots(v, t.def, 1, true).map(r => obj([m("range", range(v.i, r.pos, t.len)), m("kind", n(if r.change then 3 else 2))])))
+  list(spots(v, t.def, 1, true).map r => obj([m("range", range(v.i, r.pos, t.len)), m("kind", n(if r.change then 3 else 2))]))
 
 # Everything in the workspace that means the same declaration. Each program shows its own files, so files that one program has
 # are not looked at again.
@@ -1722,7 +1718,7 @@ fn in_debugger(st: State, file: Str, p: Json) -> Json:
   let paths = at(p, "paths").bool() ?? false
   let found = completion(st, file, row, line.len(), lines.join("\n"), paths)
   match found.value:
-    all: [Json] -> list(all.filter(e => can_look(e)))
+    all: [Json] -> list(all.filter e => can_look(e))
     _ -> list([])
 fn can_look(e: Json) -> Bool:
   let name = text_at(e, "label")
@@ -1775,12 +1771,12 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   if from > 0 and l[from - 1] == 46:
     return list([]) if from > 1 and l[from - 2] == 46
     if from > 1 and reader.is_digit(l[from - 2]) and not named_before(l, from - 1):
-      return list(known.names(known.UNITS).map(u => known_entry(known.row(known.UNITS, u), 11, "0")))
+      return list(known.names(known.UNITS).map u => known_entry(known.row(known.UNITS, u), 11, "0"))
     let owner = v.x.g.notes.owners.get(notes.key(at))
     if owner is Int:
       members(v, owner, out!)
       # Only a call can follow there, and no field.
-      return list(out.filter(e => int_at(e, "kind") != 5)) if piped
+      return list(out.filter e => int_at(e, "kind") != 5) if piped
     else:
       statics(v, before[0..from - 1], l[from..end], want == help.CAP, out!)
     return list(out)
@@ -1828,7 +1824,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     out.push!(entry(prog.FFI, 8, "cap " + prog.FFI, comment(v.i, cap_place(v, prog.FFI)), "3"))
     out.push!(entry(prog.SANDBOX, 8, "cap " + prog.SANDBOX, comment(v.i, cap_place(v, prog.SANDBOX)), "3"))
   if want == help.ATTRIBUTE:
-    out.append!(known.names(known.ATTRIBUTES).map(name => known_entry(known.row(known.ATTRIBUTES, name), 3, "3")))
+    out.append!(known.names(known.ATTRIBUTES).map name => known_entry(known.row(known.ATTRIBUTES, name), 3, "3"))
   return list(out) if want == help.CAP or want == help.ATTRIBUTE
   if want == help.VALUE and call is help.Open:
     # Nothing but its own names and rules can stand in a limit.
@@ -2084,7 +2080,7 @@ fn actions(st: State, file: Str, p: Json) -> Json:
           continue
         let edits = from_0_6.mark_at(f, f.top, f.starts[row] + look.byte_at(l, col_at(l, int_at(d, "range.start.character"))))
         if not edits.is_empty():
-          out.push!(repair("Mark the argument with `!`", [m(uri, list(edits.map(e => obj([m("range", obj([m("start", spot(f, e.from)), m("end", spot(f, e.to))])), m("newText", s(e.new))]))))], d))
+          out.push!(repair("Mark the argument with `!`", [m(uri, list(edits.map e => obj([m("range", obj([m("start", spot(f, e.from)), m("end", spot(f, e.to))])), m("newText", s(e.new))])))], d))
       "E108" if st.views.has(file):
         let v = st.views[file]
         let edit = look.opening(v.x, lines, Pos(file: 1, line: row + 1, col: col_at(l, int_at(d, "range.start.character")))) else:
@@ -2109,9 +2105,9 @@ fn repair(title: Str, changes: [json.Member], d: Json) -> Json:
 fn edits_of(st: State, v: View, edits: [look.Edit]) -> [json.Member]:
   var out = []
   for k in 0..v.x.l.sources.len():
-    let own = edits.filter(e => e.pos.file == k)
+    let own = edits.filter e => e.pos.file == k
     if not own.is_empty():
-      out.push!(m(uri_in(st, v, k), list(own.map(e => obj([m("range", if e.len == look.WHOLE then obj([m("start", point(e.pos.line - 1, 0)), m("end", point(e.pos.line, 0))]) else range(v.i, e.pos, e.len)), m("newText", s(e.new))])))))
+      out.push!(m(uri_in(st, v, k), list(own.map e => obj([m("range", if e.len == look.WHOLE then obj([m("start", point(e.pos.line - 1, 0)), m("end", point(e.pos.line, 0))]) else range(v.i, e.pos, e.len)), m("newText", s(e.new))]))))
   out
 
 # ---- `water lint`
@@ -2131,7 +2127,7 @@ fn lint(file: Str, flags: [Str], limit: Duration, io: cap Stdio, sys: cap driver
     for w in look.warnings(x, i, 1):
       io.print(x.l.show_as("warning", reader.fail(w.code, w.pos, w.msg)))
       # Some also change other lines.
-      if not w.fix.is_empty() and w.fix.all(e => e.len != look.WHOLE and e.pos.line == w.pos.line):
+      if not w.fix.is_empty() and w.fix.all e => e.len != look.WHOLE and e.pos.line == w.pos.line:
         io.print("  fix: " + look.edited(i.line(w.pos), w.pos, w.fix).trim())
       count += 1
   count
