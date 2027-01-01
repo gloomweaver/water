@@ -26,6 +26,7 @@ use rt::*;
 use search::Search;
 use std::time::Instant;
 use wstd::bytes;
+use wstd::path as paths;
 
 const PIECE: usize = 16; // how many files of a folder are given away together
 const ENOUGH: Int = 64 * KB; // how much output is collected
@@ -56,12 +57,14 @@ struct Worker {
     out: Output,
     chain: walk::Chain,
     stats: Stats,
+    folder: Option<File>, // where the next files are, if it is open
 }
 fn worker(alone: bool) -> Worker {
     Worker {
         out: Output::new(alone),
         chain: walk::Chain::default(),
         stats: Stats::default(),
+        folder: None,
     }
 }
 
@@ -200,16 +203,31 @@ fn folder(
     if v.failed {
         sh.failed.store(1);
     }
+    let mut at = entered(p, job, &v);
     for i in &v.items {
         if i.is_dir {
             folder(p, o, sh, me, w, buf, &walk::deeper(o, job, &v.marks, i));
         } else {
+            me.folder = at;
             one(p, sh, me, w, buf, &i.shown, false);
+            at = me.folder.take();
         }
         if sh.stop.load() == 1 {
             return;
         }
     }
+}
+// Opens the folder itself if it has enough files, because the system finds them more quickly from there. Each level keeps one open, so not at all levels.
+fn entered(p: &Plan, job: &walk::Job, v: &walk::Visit) -> Option<File> {
+    if v.items.len() < 8 || job.depth > 16 || p.map || p.mode == args::LIST_FILES {
+        return None;
+    }
+    fs::open(if job.shown.is_empty() {
+        b"."
+    } else {
+        &job.shown
+    })
+    .ok()
 }
 
 struct Dated {
@@ -366,6 +384,7 @@ fn work(p: &Plan, o: &walk::Options, sh: &Shared, mine: Vec<Batch>) {
                     }
                 }
                 // Those that nobody else has time for are done here.
+                me.folder = entered(p, job, &v);
                 let mut files: Vec<Str> = vec![];
                 for i in v.items {
                     if i.is_dir {
@@ -391,6 +410,7 @@ fn work(p: &Plan, o: &walk::Options, sh: &Shared, mine: Vec<Batch>) {
                 for path in &files {
                     one(p, sh, &mut me, &mut w, &mut buf, path, false);
                 }
+                me.folder = None;
             }
         }
         if sh.pending.sub(1) == 1 {
@@ -582,7 +602,11 @@ fn opened(
         let text = fs::map(path)?;
         return Ok(mapped(p, sh, me, w, &text, named));
     }
-    let f = fs::open(path)?;
+    // A link, or a mistake: then the whole path decides.
+    let f = match &me.folder {
+        Some(folder) => fs::open_in(folder, paths::name(path)).or_else(|_| fs::open(path)),
+        None => fs::open(path),
+    }?;
     file(
         p,
         sh,

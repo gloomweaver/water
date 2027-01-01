@@ -30,9 +30,9 @@ const GIT_FILE: Int = 16;
 const JJ: Int = 32;
 
 pub struct Job {
-    shown: Str, // the path to print. Empty for the current folder if nobody named it
-    full: Str,  // from the root
-    depth: Int,
+    pub shown: Str, // the path to print. Empty for the current folder if nobody named it
+    full: Str,      // from the root
+    pub depth: Int,
     above: Int,      // how many of the folders of `full` are above the one that was given
     marks: Vec<Int>, // for each folder of `full`, which ignore files it has
     ids: Vec<Int>, // device and inode of each folder since the one that was given, if links are followed

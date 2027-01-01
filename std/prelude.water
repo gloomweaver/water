@@ -156,8 +156,11 @@ cap Fs:
   fn map(path: Str) -> Str | FsError
   # Makes a file with this content, or replaces what it had.
   fn write(path: Str, data: Str) -> () | FsError
-  # Opens a file for `read_part`, `read_next` and `read_at`.
+  # Opens a file for `read_part`, `read_next` and `read_at`, or a folder for `open_in`.
   fn open(path: Str) -> File | FsError
+  # Opens a file in an open folder, which is quicker than `open` for many files of one folder. `name` is a name and no path, and a link is
+  # an error.
+  fn open_in(folder: File, name: Str) -> File | FsError
   # Starts with an empty file, also if there was one before.
   fn create(path: Str) -> File | FsError
   # Writes go to the end of the file.
@@ -784,6 +787,12 @@ fn native_Env_get(name: Str) -> Str | EnvError:
 fn native_Fs_open(path: Str) -> File | FsError:
   fs_open(path, 0)
 
+fn native_Fs_open_in(folder: File, name: Str) -> File | FsError:
+  let path = in_folder(folder, name)?
+  let id = __file_in<Int>(folder.id, name, path)
+  fs_error(path)?
+  File(id: id, path: path)
+
 fn native_Fs_create(path: Str) -> File | FsError:
   fs_open(path, 1)
 
@@ -855,6 +864,12 @@ fn fs_open(path: Str, how: Int) -> File | FsError:
   let id = __file_open<Int>(path, how)
   fs_error(path)?
   File(id: id, path: path)
+
+# The path of a name in a folder, if it is only a name
+fn in_folder(folder: File, name: Str) -> Str | FsError:
+  let path = folder.path + (if folder.path.ends_with("/") then "" else "/") + name
+  return path if name != "" and name != "." and name != ".." and not name.contains("/") and not name.contains("\0")
+  FsError.Other(path: path, msg: path + ": this is not a name in a folder")
 
 fn native_Stdio_print(text: Str):
   __io_print<()>(text)
@@ -1070,6 +1085,11 @@ impl Fs for FsLimit:
   fn open(self, path: Str) -> File | FsError:
     let e = limit_enter(path, self.reads, "", false, self.inner)?
     path |> rule_clean |> self.inner.open |> limit_left(e, _)
+  # The folder is open already and a name cannot leave it, so only the rules count.
+  fn open_in(self, folder: File, name: Str) -> File | FsError:
+    let path = in_folder(folder, name)?
+    return self.inner.open_in(folder, name) if limit_find(RULE_PATH, self.reads, limit_full(path)) != ""
+    FsError.Denied(path: path, msg: path + ": the limit of this capability does not allow it")
   fn create(self, path: Str) -> File | FsError:
     let e = limit_enter(path, self.writes, "", false, self.inner)?
     path |> rule_clean |> self.inner.create |> limit_left(e, _)

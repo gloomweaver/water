@@ -68,8 +68,8 @@
       (a, b) => files.put(files.path(a()), b(true).slice()),
       (a, b, how) => {  // 0 read, 1 create, 2 append
         const p = files.path(a()), have = files.get(p);
-        if (how === 0 ? typeof have === "number" : have === -ERR.IS_DIR) return have;
-        if (how === 1 || typeof have === "number") { const r = files.put(p, new Uint8Array(0)); if (r < 0) return r; }
+        if (how === 0 ? typeof have === "number" && have !== -ERR.IS_DIR : have === -ERR.IS_DIR) return have;
+        if (how === 1 || how === 2 && typeof have === "number") { const r = files.put(p, new Uint8Array(0)); if (r < 0) return r; }
         return files.begin({ p, how, at: 0 });
       },
       (a, b, n) => {

@@ -2672,6 +2672,16 @@ int64_t rt_file_open(Str *path, int64_t how) {
   if (own >= 0 && fd < 0) last_errno = errno;
   return fd < 0 ? 0 : sock_add(fd, 0, FILE_);
 }
+// A file in the open folder `id`, for reading. The name is one part of a path, and no link is followed, so this never leaves the folder.
+int64_t rt_file_in(int64_t id, Str *name, Str *path) {
+  (void)path; last_errno = 0; last_msg = 0;
+  Sock s = sock_get(id, FILE_);
+  if (s.fd < 0) { fail_with(EBADF, "the folder is closed"); return 0; }
+  char *c = cstr(name); int fd = openat(s.fd, c, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) { if (errno == ELOOP) fail_with(ELOOP, "this is a link"); else last_errno = errno; }
+  free(c); sock_put(id);
+  return fd < 0 ? 0 : sock_add(fd, 0, FILE_);
+}
 void rt_file_read(Str *o, int64_t id, int64_t max) {
   *o = (Str){"", 0, 0}; last_errno = 0; last_msg = 0;
   if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return; }

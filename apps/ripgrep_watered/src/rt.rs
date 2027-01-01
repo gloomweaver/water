@@ -510,7 +510,7 @@ pub struct FsError {
 pub mod fs {
     use super::*;
     use std::ffi::{CStr, OsStr};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
 
@@ -586,6 +586,29 @@ pub mod fs {
         Ok(File {
             file: std::fs::File::open(os(path)).map_err(|e| error(path, e))?,
             path: path.to_vec(),
+        })
+    }
+    // A file in an open folder. The name is one part of a path, and no link is followed.
+    pub fn open_in(folder: &File, name: &[u8]) -> Result<File, FsError> {
+        let path = text!(
+            folder.path,
+            if folder.path.ends_with(b"/") { "" } else { "/" },
+            name
+        );
+        let c = std::ffi::CString::new(name).map_err(|e| error(&path, e.into()))?;
+        let fd = unsafe {
+            libc::openat(
+                folder.file.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            )
+        };
+        if fd < 0 {
+            return Err(error(&path, std::io::Error::last_os_error()));
+        }
+        Ok(File {
+            file: unsafe { std::fs::File::from_raw_fd(fd) },
+            path,
         })
     }
     // Drops the first `keep` bytes of the text, and adds up to `max` bytes of the file. Its memory is used again.

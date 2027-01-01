@@ -1,0 +1,34 @@
+# `fs.open_in`: files in an open folder
+fn why(r: File | FsError) -> Str:
+  match r:
+    f: File -> "opened " + f.path
+    e: FsError -> e.msg
+
+fn main(fs: cap Fs, io: cap Stdio, proc: cap Proc, rand: cap Rand) -> () | FsError | ProcError:
+  let at = "/tmp/water-open-in-{rand.bits()}"
+  fs.make_dir(at)?
+  fs.make_dir("{at}/in")?
+  fs.write("{at}/in/a", "first")?
+  fs.write("{at}/in/é b", "second")?
+  fs.write("{at}/secret", "secret")?
+  proc.run(["ln", "-s", "../secret", "{at}/in/link"])?
+  let folder = fs.open("{at}/in")?
+  for name in ["a", "é b"]:
+    let f = fs.open_in(folder, name)?
+    io.print("{f.path[at.len()..]}: {fs.read_part(f, 100)?}")
+    fs.close(f)
+  for name in ["", ".", "..", "../secret", "/etc/passwd", "a/", "a\0", "link", "nothing"]:
+    io.print(why(fs.open_in(folder, name)).replace(at, "").replace("\0", "0"))
+  let a = fs.open_in(folder, "a")?
+  io.print(why(fs.open_in(a, "x")).replace(at, ""))
+  fs.close(a)
+  # The folder stays the same one, whatever its name is.
+  fs.rename("{at}/in", "{at}/moved")?
+  let f = fs.open_in(folder, "a")?
+  io.print(fs.read_part(f, 100)?)
+  fs.close(f)
+  fs.close(folder)
+  io.print(why(fs.open_in(folder, "a")).replace(at, ""))
+  io.print(why(fs.open_in(fs.open("/")?, "nothing")))
+  for name in ["moved/a", "moved/é b", "moved/link", "moved", "secret", ""]:
+    fs.remove("{at}/{name}")?
