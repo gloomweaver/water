@@ -773,6 +773,16 @@ int64_t rt_str_cmp(Str *a, Str *b) {
 static void list_set(List *l, char *p, int64_t cap) { l->p = p; l->cap = cap * 2 + !current; }
 static void list_free(List *l) { if (!(l->cap & 1)) return; if (moving()) l->p = moved(l->p); else mem_free(l->p); }
 void rt_list_drop(List *l) { list_free(l); }
+// Empties a list whose items own nothing. It keeps its memory for the next items, but gives a large block back.
+#if defined(__SANITIZE_ADDRESS__)
+enum { KEEP_LIST = 0 };  // reused memory would hide mistakes from the checker
+#else
+enum { KEEP_LIST = 4096 };  // bytes
+#endif
+void rt_list_clear(List *l, int64_t size) {
+  if (!(l->cap & 1) || (l->cap >> 1) * size <= KEEP_LIST) { l->n = 0; return; }
+  list_free(l); *l = (List){0};
+}
 void rt_list_new(List *l, int64_t n, int64_t size) { l->n = n; if (n) list_set(l, rt_alloc(n * size), n); else { l->p = 0; l->cap = 0; } }
 void rt_list_dup(List *o, List *l, int64_t size) { COPIED(l->n * size); List r; rt_list_new(&r, l->n, size); if (l->n) memcpy(r.p, l->p, l->n * size); *o = r; }
 // Room for `n` items, and for more of them later

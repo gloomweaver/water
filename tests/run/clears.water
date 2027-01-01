@@ -1,0 +1,169 @@
+# `clear` keeps the memory of a small list for what comes next, and gives that of a large one back. Nothing of what was there may show.
+# The memory tests run this with a leak checker.
+struct Point:
+  x: Int
+  y: U8 = 7
+struct Pair:
+  a: [Int]
+  b: [Int]
+struct Named:
+  name: Str
+  n: Int
+
+# Here the type of the items comes after `clear`.
+fn open() -> Str:
+  var xs = []
+  xs.clear!()
+  xs.push!(1)
+  var ys = []
+  ys.clear!()
+  ys.push!("text {1}")
+  "{xs} {ys}"
+
+fn rounds() -> [Int]:
+  var xs: [Int] = []
+  xs.clear!()
+  for r in 0..5:
+    for i in 0..r * 3:
+      xs.push!(r * 100 + i)
+    if r < 4:
+      xs.clear!()
+  xs
+
+# What was taken from the list before is a value of its own.
+fn before() -> Str:
+  var xs = [1, 2, 3]
+  let old = xs
+  let part = xs[1..]
+  xs.clear!()
+  xs.push!(9)
+  xs.push!(8)
+  "{old} {part} {xs}"
+
+# The items own memory, so each of them is freed.
+fn owned() -> Str:
+  var xs = ["one {1}", "two {2}"]
+  xs.clear!()
+  xs.push!("three {3}")
+  var lists = [[1, 2], [3]]
+  lists.clear!()
+  lists.push!([4])
+  var named = [Named(name: "four {4}", n: 4)]
+  named.clear!()
+  named.push!(Named(name: "five {5}", n: 5))
+  "{xs} {lists} {named}"
+
+fn columns() -> Str:
+  var ps = SoA<Point>.new()
+  var out = ""
+  for r in 1..4:
+    for i in 0..r * 5:
+      ps.push!(Point(x: i * r))
+    out += "{ps.len()} {ps[ps.len() - 1].x} {ps[0].y}, "
+    ps.clear!()
+  var ns = SoA<Named>.new()
+  ns.push!(Named(name: "six {6}", n: 6))
+  ns.clear!()
+  ns.push!(Named(name: "seven {7}", n: 7))
+  "{out}{ns[0].name}"
+
+# A constant belongs to the program, and is the same the next time.
+const FIRST = [1, 2, 3]
+fn constant() -> [Int]:
+  var xs = FIRST
+  xs.clear!()
+  xs.push!(4)
+  xs.append!(FIRST)
+  xs
+
+fn refill(xs: inout [Int], n: Int):
+  xs.clear!()
+  for i in 0..n:
+    xs.push!(i * n)
+
+fn arena() -> Int:
+  with a = Arena.new()
+  var xs: [Int] = []
+  xs.push!(1, in: a)
+  for r in 1..40:
+    xs.clear!()
+    for i in 0..r:
+      xs.push!(i, in: a)
+  var sum = 0
+  for x in xs:
+    sum += x
+  # A function that knows nothing about the arena
+  refill(xs!, 3)
+  refill(xs!, 50)
+  xs.clear!()
+  refill(xs!, 5)
+  for x in xs:
+    sum += x
+  sum
+
+fn in_part() -> Str:
+  var p = Pair(a: [1, 2], b: [3])
+  p.a.clear!()
+  p.b.push!(4)
+  p.a.push!(5)
+  var all = [p, Pair(a: [6], b: [7])]
+  all[1].b.clear!()
+  all[0].a.clear!()
+  all[1].b.push!(8)
+  "{p.a} {p.b} {all[0].a} {all[1].a} {all[1].b}"
+
+# Lists of 1 MB, all of which stay. Together they would be far over the limit if they kept their memory.
+fn large() -> Int:
+  var all: [[Int]] = []
+  for r in 0..40:
+    var xs: [Int] = []
+    for i in 0..100_000:
+      xs.push!(i)
+    xs.clear!()
+    xs.push!(r)
+    all.push!(xs)
+  all.len() + all[39][0]
+
+# The list goes to another task after it was cleared, and comes back.
+fn work(from: Chan<[Int]>, to: Chan<[Int]>) -> () | ClosedErr:
+  while true:
+    let xs = from.recv() else:
+      break
+    var mine = xs
+    mine.clear!()
+    for i in 0..4:
+      mine.push!(i * 2)
+    to.send(mine)?
+  ()
+
+fn tasks(scope: cap Scope) -> Int | ClosedErr:
+  let there = Chan.new<[Int]>(4)
+  let back = Chan.new<[Int]>(4)
+  for _ in 0..3:
+    scope.spawn work(there, back)
+  var sum = 0
+  for r in 0..200:
+    var xs = [r, r, r]
+    xs.clear!()
+    xs.push!(r)
+    there.send(xs)?
+    for x in back.recv()?:
+      sum += x
+  there.close()
+  sum
+
+fn main(io: cap Stdio):
+  io.print("{rounds()}")
+  io.print(open())
+  io.print(before())
+  io.print(owned())
+  io.print(columns())
+  io.print("{constant()} {constant()}")
+  io.print("{arena()}")
+  io.print(in_part())
+  let n = catch.limit(max_bytes: 8.mb) large() else(crash):
+    io.print(crash.msg)
+    return
+  io.print("{n}")
+  with scope = Scope.default()
+  io.print("{tasks()}")
