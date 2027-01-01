@@ -5,7 +5,6 @@ breaks none.
 
 ## Unreleased
 
-* `from_json` and `json.read_list` are about twice as fast. Where a text has several mistakes, the error can be about another one than before.
 * `water fmt` leaves a call alone whose function has a `then` or `else` without an `if`. Before, formatting such a mistake a second time changed it again.
 
 ## 0.7.1
