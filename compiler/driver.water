@@ -1824,6 +1824,8 @@ fn loader(flags: [Str], limit: Duration) -> Loader:
 const TIMEOUT = "--timeout="
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
+fn is_link_flag(a: Str) -> Bool:
+  is_c_flag(a) or a.starts_with(clibs.FRAMEWORK)
 
 # What an editor wants to know about a program: the checker with its notes, and all errors.
 struct Look:
@@ -2048,6 +2050,7 @@ fn fetch(unlocked: Bool, io: cap Stdio) -> Int | IoError:
 # What happened, in one or more lines
 fn fetch_one(x: manifest.CLib, dir: Str, unlocked: Bool) -> Str | IoError:
   let all = cache()?
+  return "is not for this system" if x.kind is None
   if x.kind is manifest.From.System:
     let its = clibs.installed(x)?
     return if its.version == "" then "is installed" else "{its.version} is installed"
@@ -2104,6 +2107,8 @@ fn link_flags(l: Loader) -> [Str] | IoError:
     if not out.is_empty():
       # They can need each other in any order, and the linker looks into each only once.
       out = joined(["-L" + path.join(cache()?, "c")], joined(out, out[0..out.len() - 1]))
+    for x in l.project.c_libs:
+      out.append!(clibs.system_flags(x))
   joined(out, l.flags)
 fn joined(a: [Str], b: [Str]) -> [Str]:
   var out = a
@@ -2282,7 +2287,7 @@ fn helper(env: cap Env) -> Str:
 # libraries in `flags`
 fn shared_library(code: Str, flags: [Str], sys: cap System) -> Str | IoError:
   let c = ir.c_part(code) + ir.c_ways_back(code)
-  let own = flags.filter(is_c_flag)
+  let own = flags.filter(is_link_flag)
   return "" if c == "" and not own.any(x => x.starts_with("-l"))
   let mac = sys.env.platform().starts_with("mac")
   let dir = cache()?
@@ -2480,7 +2485,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info:
   if info != Info.Debug:
     objects.push!(if sys.env.platform().starts_with("macos") then "-Wl,-dead_strip" else "-Wl,--gc-sections")
   # `flags` may come from outside, so only the harmless ones count.
-  objects.append!(flags.filter(is_c_flag))
+  objects.append!(flags.filter(is_link_flag))
   if lazy:
     objects.push!(if sys.env.platform().starts_with("macos") then "-Wl,-undefined,dynamic_lookup" else "-Wl,--unresolved-symbols=ignore-all")
   if tls:

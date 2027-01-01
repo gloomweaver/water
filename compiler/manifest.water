@@ -33,6 +33,8 @@ struct CLib:
   include: [Str] = []
   defines: [Str] = []
   flags: [Str] = []
+  needs: [Str] = []  # libraries of the system
+  frameworks: [Str] = []  # only for macOS
   headers: [Str] = []  # of an installed one
 enum From:
   Url
@@ -132,7 +134,7 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value]) -> Project | 
           return bad(x.name.pos, "a name is followed by `:` and an indented block with `url`, `git`, `path` or `system`") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
           return bad(x.name.pos, "the name of a C library has no dots and no `-`") if x.more.len() > 0
           return bad(x.name.pos, "`{x.name.text}` stands here twice") if out.c_libs.map(y => y.name).contains(x.name.text)
-          out.c_libs.push!(c_lib(x.name, lines(x.value[0], false)?)?)
+          out.c_libs.push!(c_lib(x.name, lines(x.value[0], true)?)?)
       "fmt":
         return bad(pos, "`fmt` stands here twice") if out.prefs.has_value()
         out.prefs = style(section(g, false)?)?
@@ -267,92 +269,143 @@ fn entry(name: Str, pos: Pos, all: [Line], kind: Str, values: [Value]) -> Entry 
         return bad(x.name.pos, "`{name}` has " + (if kind == "libs" then "`version` and `caps`" else if kind == "bins" then "`main` and `caps`" else "`caps`") + ", not `{x.name.text}`")
   out
 
-fn c_lib(name: Node, all: [Line]) -> CLib | Error:
-  var out = CLib(name: name.text, pos: name.pos)
-  var pinned = ""
+# What the blocks in an entry of `c_libs` can be for
+const SYSTEMS = ["macos-arm64", "macos-x86-64", "linux-arm64", "linux-x86-64"]
+# An entry for the system that this compiler runs on. A mistake in a block for another one is an error here too. `kind` is None if the entry only
+# says for others where the library comes from.
+fn c_lib(name: Node, all: [Line], env: cap Env) -> CLib | Error:
+  var found = false
+  for s in SYSTEMS:
+    let one = c_lib_for(s, name, all)?
+    found = found or one.kind.has_value()
+  return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if not found
+  c_lib_for(env.platform().replace("aarch64", "arm64").replace("x86_64", "x86-64"), name, all)
+# The entry while it is read. `pinned` is the line with the pin.
+struct Draft:
+  lib: CLib
+  system: Str
+  pinned: Str = ""
+  left: Pos = Pos()  # of the first `sources` with a `!`
+fn c_lib_for(system: Str, name: Node, all: [Line]) -> CLib | Error:
+  var d = Draft(lib: CLib(name: name.text, pos: name.pos), system: system)
+  add_lines(d!, all, true)?
+  finished(d, name)
+fn add_lines(d: inout Draft, all: [Line], top: Bool) -> () | Error:
   var names: [Str] = []
   for x in all:
-    let key = x.name.text
-    let pos = x.name.pos
-    return bad(pos, "`{key}` stands here twice") if names.contains(key)
+    let key = dotted(x)
+    return bad(x.name.pos, "`{key}` stands here twice") if names.contains(key)
     names.push!(key)
-    match key:
-      "url" | "git" | "path" | "system":
-        return bad(pos, "a C library comes from one place: `url`, `git`, `path` or `system`") if out.kind.has_value()
-        out.from = text_of(x)?
-        out.kind = match key:
-          "url" -> From.Url
-          "git" -> From.Git
-          "path" -> From.Path
-          _ -> From.System
-        let why = match key:
-          "url" | "git" -> bad_address(out.from)
-          "path" -> bad_path(out.from, false)
-          _ -> bad_name(out.from)
+    if top and (key == "macos" or key == "linux" or SYSTEMS.contains(key)):
+      return bad(x.name.pos, "`{key}:` needs an indented block with lines for that system") if x.value.len() != 1 or x.value[0].kind != reader.BLOCK
+      let inner = lines(x.value[0], true)?
+      if d.system == key or d.system.starts_with(key + "-"):
+        add_lines(d!, inner, false)?
+    else:
+      add_line(d!, x, key)?
+  ()
+fn add_line(d: inout Draft, x: Line, key: Str) -> () | Error:
+  let pos = x.name.pos
+  match key:
+    "url" | "git" | "path" | "system":
+      return bad(pos, "a C library comes from one place: `url`, `git`, `path` or `system`") if d.lib.kind.has_value()
+      d.lib.from = text_of(x)?
+      d.lib.kind = match key:
+        "url" -> From.Url
+        "git" -> From.Git
+        "path" -> From.Path
+        _ -> From.System
+      let why = match key:
+        "url" | "git" -> bad_address(d.lib.from)
+        "path" -> bad_path(d.lib.from, false)
+        _ -> bad_name(d.lib.from)
+      return bad(pos, why) if why != ""
+    "sha256" | "rev" | "version":
+      return bad(pos, "a C library has only one of `sha256`, `rev` and `version`") if d.pinned != ""
+      d.pinned = key
+      d.lib.pin = text_of(x)?
+      if key != "version":
+        d.lib.pin = d.lib.pin.lower()
+        return bad(pos, "`sha256` needs the 64 digits of a SHA-256 checksum") if key == "sha256" and not is_hex(d.lib.pin, 64)
+        return bad(pos, "`rev` needs a whole commit with 40 digits; tags, branches and short commits can change") if key == "rev" and not is_hex(d.lib.pin, 40)
+    "sources" | "include":
+      var list: [Str] = []
+      for t in texts_of(x)?:
+        let not_this = key == "sources" and t.starts_with("!")
+        let s = if not_this then t[1..] else t
+        let why = bad_path(s, key == "sources")
         return bad(pos, why) if why != ""
-      "sha256" | "rev" | "version":
-        pinned = key
-        out.pin = text_of(x)?
-        if key != "version":
-          out.pin = out.pin.lower()
-          return bad(pos, "`sha256` needs the 64 digits of a SHA-256 checksum") if key == "sha256" and not is_hex(out.pin, 64)
-          return bad(pos, "`rev` needs a whole commit with 40 digits; tags, branches and short commits can change") if key == "rev" and not is_hex(out.pin, 40)
-      "sources" | "include":
-        var list: [Str] = []
-        for t in texts_of(x)?:
-          let not_this = key == "sources" and t.starts_with("!")
-          let s = if not_this then t[1..] else t
-          let why = bad_path(s, key == "sources")
-          return bad(pos, why) if why != ""
-          if not_this:
-            out.leave_out.push!(s)
-          else:
-            list.push!(s)
-          if key == "sources":
-            return bad(pos, "`{s}` is not a C file; `sources` takes names that end in `.c`, `.s` or `.S`") if not (s.ends_with(".c") or s.ends_with(".s") or s.ends_with(".S"))
-        if key == "sources":
-          return bad(pos, "`sources` only says what to leave out") if list.is_empty()
-          out.sources = list
+        if not_this:
+          d.lib.leave_out.push!(s)
+          d.left = pos
         else:
-          out.include = list
-      "headers":
-        out.headers = texts_of(x)?
-        for s in out.headers:
-          let why = bad_path(s, true)
-          return bad(pos, why) if why != ""
-      "copies":
-        for s in texts_of(x)?:
-          let parts = s.split(" -> ").map p => p.trim()
-          return bad(pos, "`{s}` is not `FILE -> NEW NAME`") if parts.len() != 2 or parts.contains("")
-          for p in parts:
-            let why = bad_path(p, false)
-            return bad(pos, if why.contains("`*`") then "`*` is not possible in `copies`" else why) if why != ""
-          let to = path.clean(parts[1])
-          return bad(pos, "`{parts[1]}` is not the name of a file") if to == "." or parts[1].ends_with("/")
-          return bad(pos, "two copies have the name `{to}`") if out.copies.map(c => c.to).contains(to)
-          out.copies.push!(Copy(from: path.clean(parts[0]), to: to))
-      "defines":
-        out.defines = texts_of(x)?
-        for s in out.defines:
-          let n = s[0..s.find("=") ?? s.len()]
-          return bad(pos, "`{s}` is not `NAME` or `NAME=value`") if not is_name(n) or n.contains("-") or n[0] >= 48 and n[0] <= 57 or has_control(s)
-      "flags":
-        out.flags = texts_of(x)?
-        for s in out.flags:
-          return bad(pos, "`{s}` is not possible here; `flags` takes `-O...`, `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`") if not is_flag(s)
-      _:
-        return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines` and `flags`, not `{key}`")
-  let k = out.kind
-  return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if k is None
-  let fits = pinned == "" or pinned == "sha256" and k is From.Url or pinned == "rev" and k is From.Git or pinned == "version" and k is From.System
-  return bad(name.pos, "`sha256` belongs to `url`, `rev` to `git`, and `version` to `system`") if not fits or names.filter(n => n == "sha256" or n == "rev" or n == "version").len() > 1
-  return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k is From.Git and pinned == ""
+          list.push!(s)
+        if key == "sources":
+          return bad(pos, "`{s}` is Objective-C, which needs macOS, so it belongs into the block `macos:`") if s.ends_with(".m") and not d.system.starts_with("macos")
+          return bad(pos, "`{s}` is not a C file; `sources` takes names that end in `.c`, `.s`, `.S` or `.m`") if not [".c", ".s", ".S", ".m"].any(e => s.ends_with(e))
+      if key == "sources":
+        d.lib.sources.append!(list)
+      else:
+        d.lib.include.append!(list)
+    "headers":
+      let list = texts_of(x)?
+      d.lib.headers.append!(list)
+      for s in list:
+        let why = bad_path(s, true)
+        return bad(pos, why) if why != ""
+    "copies":
+      for s in texts_of(x)?:
+        let parts = s.split(" -> ").map p => p.trim()
+        return bad(pos, "`{s}` is not `FILE -> NEW NAME`") if parts.len() != 2 or parts.contains("")
+        for p in parts:
+          let why = bad_path(p, false)
+          return bad(pos, if why.contains("`*`") then "`*` is not possible in `copies`" else why) if why != ""
+        let to = path.clean(parts[1])
+        return bad(pos, "`{parts[1]}` is not the name of a file") if to == "." or parts[1].ends_with("/")
+        return bad(pos, "two copies have the name `{to}`") if d.lib.copies.map(c => c.to).contains(to)
+        d.lib.copies.push!(Copy(from: path.clean(parts[0]), to: to))
+    "defines":
+      let list = texts_of(x)?
+      d.lib.defines.append!(list)
+      for s in list:
+        let n = s[0..s.find("=") ?? s.len()]
+        return bad(pos, "`{s}` is not `NAME` or `NAME=value`") if not is_name(n) or n.contains("-") or n[0] >= 48 and n[0] <= 57 or has_control(s)
+    "flags":
+      let list = texts_of(x)?
+      d.lib.flags.append!(list)
+      for s in list:
+        return bad(pos, "`{s}` is not possible here; `flags` takes `-O...`, `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`") if not is_flag(s)
+    "needs":
+      let list = texts_of(x)?
+      d.lib.needs.append!(list)
+      for s in list:
+        let why = bad_name(s)
+        return bad(pos, why) if why != ""
+    "frameworks":
+      let list = texts_of(x)?
+      d.lib.frameworks.append!(list)
+      for s in list:
+        return bad(pos, "`{s}` is not the name of a framework") if not is_name(s) or s.contains("-")
+    _:
+      return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines`, `flags`, `needs` and `frameworks`, and blocks such as `macos:` and `linux:`, not `{key}`")
+  ()
+# What the lines have to have together
+fn finished(d: Draft, name: Node) -> CLib | Error:
+  var out = d.lib
+  # Another system has it.
+  let k = out.kind else:
+    return out
+  let fits = d.pinned == "" or d.pinned == "sha256" and k is From.Url or d.pinned == "rev" and k is From.Git or d.pinned == "version" and k is From.System
+  return bad(name.pos, "`sha256` belongs to `url`, `rev` to `git`, and `version` to `system`") if not fits
+  return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k is From.Git and d.pinned == ""
   if k is From.System:
-    return bad(name.pos, "an installed library has only `system`, `version` and `headers`") if names.len() > 1 + Int(pinned != "") + Int(not out.headers.is_empty())
+    let more = [out.sources, out.leave_out, out.include, out.defines, out.flags, out.needs, out.frameworks, out.copies.map(c => c.to)]
+    return bad(name.pos, "an installed library has only `system`, `version` and `headers`") if more.any(l => not l.is_empty())
     if out.headers.is_empty():
       out.headers = [out.from + ".h"]
   else:
     return bad(name.pos, "`headers` belongs to `system`; the headers of other libraries are those in their folders") if not out.headers.is_empty()
+    return bad(d.left, "`sources` only says what to leave out") if out.sources.is_empty() and not out.leave_out.is_empty()
     return bad(name.pos, "`{name.text}` has no `sources`, the C files to compile, and no `include`, the folders with its headers") if out.sources.is_empty() and out.include.is_empty()
     if out.include.is_empty():
       out.include = ["."]
@@ -402,7 +455,7 @@ fn bad_name(s: Str) -> Str:
   for i in 0..s.len():
     let c = s[i]
     return "`{s}` is not the name of a library" if not (reader.id_char(c) or c == U8('.') or c == U8('+') or c == U8('-') and i > 0)
-  if s == "" then "`system` needs the name of a library" else ""
+  if s == "" then "the name of a library is missing" else ""
 # Whether a flag for the C compiler can neither load nor start anything, and takes no other word with it
 fn is_flag(s: Str) -> Bool:
   for i in 0..s.len():

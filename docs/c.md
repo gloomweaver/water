@@ -91,6 +91,34 @@ The first three are compiled from `sources`. `*` stands for any part of a name, 
 * **`defines`** are `NAME` or `NAME=value`, as after `-D`. They count for the C files, and for every header that the program imports. If two libraries define the same
   name, a header gets the value of the library that it belongs to, and a header of your own the last one.
 * **`flags`** takes `-O...` (`-O2` without it), `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`. Other flags could load or start something.
+* **`needs`** names libraries of the system that this one is linked with, as `-l` does: `["X11"]`. **`frameworks`** does the same for frameworks of macOS, such as
+  `["Cocoa"]`, and means nothing on Linux.
+
+#### Lines for one system
+
+What differs between systems stands in a block in the entry. `macos:` and `linux:` are for all processors, and `macos-arm64:`, `macos-x86-64:`, `linux-arm64:` and
+`linux-x86-64:` for one:
+
+```water
+c_libs:
+  raylib:
+    git: "https://github.com/raysan5/raylib"
+    rev: "02566453880e06bec97f5b8160fa6fe1e98397ca"  # 6.2
+    sources: ["src/r*.c"]
+    include: ["src", "src/external/glfw/include"]
+    defines: ["PLATFORM_DESKTOP_GLFW", "GRAPHICS_API_OPENGL_33"]
+    linux:
+      defines: ["_GLFW_X11"]
+      needs: ["X11"]
+    macos:
+      sources: ["!src/rglfw.c", "src/rglfw.m"]
+      copies: ["src/rglfw.c -> src/rglfw.m"]  # so that it is compiled as Objective-C
+      frameworks: ["Cocoa", "IOKit", "CoreVideo", "OpenGL"]
+```
+
+* Lists are added to those outside of the blocks. Everything else can only stand in one place.
+* A block can also say where the library comes from, such as `system:` in `macos:` and `git:` in `linux:`. Then the entry needs no such line outside.
+* `sources` in `macos:` takes Objective-C too, in files that end in `.m`.
 
 The first build compiles the library and keeps the result, until its lines, its files or the C compiler change. A program that imports no header needs none
 of the libraries. A `libs/` library can have `c_libs:` for working on it by itself, but in a project only the project's own file counts. If something is

@@ -15,6 +15,8 @@ fixes things.
 * `std.regex` looks for lists of words such as `foo|bar|baz` in one pass, 16 bytes at once and in either case, so searches where they are rare take a fraction of the time. `wgrep` does the same.
 * **Commands say what they did:** `water build` ends with a line such as `built ./app  82 KiB, release (LLVM), 0.7 s`, and `check`, `lint` and `fmt` have one too. Before something that can take long, such
   as compiling a C library for the first time, they say what it is. This shows only in a terminal. See [docs/details.md](docs/details.md#releases).
+* **C libraries that differ between systems:** an entry in `c_libs:` can have blocks such as `macos:` and `linux:`. `needs: ["X11"]` names libraries of the system, `frameworks: ["Cocoa"]` those of
+  macOS, and `sources` takes Objective-C there. See [docs/c.md](docs/c.md#lines-for-one-system).
 
 **Fixed:**
 

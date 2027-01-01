@@ -1664,6 +1664,125 @@ c_libs:
     sources: ["!a.c"]
 --- check src/main.water
 project.water:4:5: error[E136]: `sources` only says what to leave out
+=== a C library with lines for each system
+#import "sum.h" as c
+fn main(io: cap Stdio, ffi: cap Ffi.Unsafe):
+  io.print("{c.sum(3)} {c.length("four")}")
+--- file c/sum.h
+int sum(int n);
+int length(const char *text);
+--- file c/sum.c
+#include "sum.h"
+int sum(int n) { return n + MORE; }
+--- file c/linux.c
+#include <math.h>
+#include <string.h>
+#include "sum.h"
+int length(const char *text) { volatile double n = strlen(text); return (int)(sqrt(n) * sqrt(n)); }
+--- file c/mac.m
+#import <Foundation/Foundation.h>
+#include "sum.h"
+int length(const char *text) { @autoreleasepool { return (int)[[NSString stringWithUTF8String:text] length]; } }
+--- file project.water
+project:
+  main: "src/main.water"
+c_libs:
+  sum:
+    path: "c"
+    sources: ["*.c"]
+    linux:
+      defines: ["MORE=1"]
+      needs: ["m"]
+    macos:
+      sources: ["!linux.c", "mac.m"]
+      defines: ["MORE=1"]
+      frameworks: ["Foundation"]
+--- run
+4 4
+=== a C library from a place of its own for each system
+#import "one.h" as c
+fn main(io: cap Stdio):
+  io.print("{c.ONE}")
+--- file mac/one.h
+#define ONE 1
+--- file linux/one.h
+#define ONE 1
+--- file project.water
+project:
+  main: "src/main.water"
+c_libs:
+  one:
+    include: ["."]
+    macos-arm64:
+      path: "mac"
+    macos-x86-64:
+      path: "mac"
+    linux-arm64:
+      path: "linux"
+    linux-x86-64:
+      path: "linux"
+--- run
+1
+=== a mistake in the block for a system
+fn main():
+  ()
+--- file project.water
+c_libs:
+  x:
+    path: "x"
+    include: ["."]
+    linux-arm64:
+      defines: ["1"]
+    macos-x86-64:
+      defines: ["2"]
+--- check src/main.water
+project.water:8:7: error[E136]: `2` is not `NAME` or `NAME=value`
+=== Objective-C outside of macOS
+fn main():
+  ()
+--- file project.water
+c_libs:
+  x:
+    path: "x"
+    sources: ["x.m"]
+--- check src/main.water
+project.water:4:5: error[E136]: `x.m` is Objective-C, which needs macOS, so it belongs into the block `macos:`
+=== a name that is no framework
+fn main():
+  ()
+--- file project.water
+c_libs:
+  x:
+    path: "x"
+    include: ["."]
+    frameworks: ["Cocoa,-o"]
+--- check src/main.water
+project.water:5:5: error[E136]: `Cocoa,-o` is not the name of a framework
+=== two places, one of them in a block
+fn main():
+  ()
+--- file project.water
+c_libs:
+  x:
+    path: "x"
+    include: ["."]
+    macos:
+      path: "y"
+--- check src/main.water
+project.water:6:7: error[E136]: a C library comes from one place: `url`, `git`, `path` or `system`
+=== a block for a system in a block
+fn main():
+  ()
+--- file project.water
+c_libs:
+  x:
+    path: "x"
+    include: ["."]
+    linux:
+      linux-arm64:
+        defines: ["A"]
+--- check src/main.water
+project.water:6:7: error[E136]: a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines`, `flags`, `needs` and `frameworks`, and blocks such as `macos:` and `linux:`, not `linux-arm64`
 === programs with a dash in their names
 fn main(io: cap Stdio):
   io.print("main")
@@ -1714,7 +1833,7 @@ c_libs:
   x:
     path-to: "x"
 --- check src/main.water
-project.water:3:5: error[E136]: expected `name: value`
+project.water:3:5: error[E136]: a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines`, `flags`, `needs` and `frameworks`, and blocks such as `macos:` and `linux:`, not `path-to`
 === a function that formats blocks and never ends
 @fmt(with: slow)
 macro m(block):
