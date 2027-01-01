@@ -97,12 +97,23 @@ fn fits(place: Int, before: Bool, after: Bool) -> Bool:
 
 # ---- from the tree. Each part is made after what follows it, so that it knows where to go.
 
+# What a large set of characters became: its first state and the one behind its last, the same for its steps, where it starts, and where it leads
+struct Made:
+  set: [ranges.Range]
+  state: Int
+  states: Int
+  step: Int
+  steps: Int
+  start: Int
+  next: Int
+
 struct Builder:
   nfa: Nfa = Nfa()
   most: Int
   back: Bool = false  # reads the text from its end
   work: Int = 0
   shared: Map<Str, Int> = Map()
+  made: [Made] = []  # the first copy of each large set
 
   fn part(self: inout Self, n: syntax.Node, next: Int) -> Int | TooBig:
     # The second one is for a lot of nothing: `((){{9999}}){{9999}}`.
@@ -172,11 +183,31 @@ struct Builder:
     self.shared.set!(key, id)
     id
   fn characters(self: inout Self, set: [ranges.Range], next: Int) -> Int:
+    for i in 0..self.made.len():
+      return self.again!(i, next) if self.made[i].set == set
+    let states = self.nfa.states.len()
+    let steps = self.nfa.steps.len()
     var all: [[Step]] = []
     for r in set:
       sequences(r.lo, r.hi, all!)
-    return self.chains!(all, next) if self.back
-    self.level!(all, 0, all.len(), 0, next)
+    let start = if self.back then self.chains!(all, next) else self.level!(all, 0, all.len(), 0, next)
+    # It can be copied if it has nothing in common with what was there before.
+    if set.len() > 8 and start >= states and self.nfa.steps[steps..].all s => s.to == next or s.to >= states:
+      self.made.push!(Made(set: set, state: states, states: self.nfa.states.len(), step: steps, steps: self.nfa.steps.len(), start: start, next: next))
+    start
+  # The same set once more, as in `\w{5}`. Only where it leads is different, so this copies what is there.
+  fn again(self: inout Self, i: Int, next: Int) -> Int:
+    let m = self.made[i]
+    return m.start if m.next == next
+    let states = self.nfa.states.len() - m.state
+    let steps = self.nfa.steps.len() - m.step
+    for k in m.step..m.steps:
+      let s = self.nfa.steps[k]
+      self.nfa.steps.push!(Step(lo: s.lo, hi: s.hi, to: if s.to == m.next then next else s.to + states))
+    for k in m.state..m.states:
+      let s = self.nfa.states[k]
+      let _ = self.nfa.add!(if s.kind == STEP then State(kind: STEP, first: s.first + steps, count: s.count) else State(kind: s.kind, first: s.first + states, count: s.count + states))
+    m.start + states
   # Backwards the sequences do not share what comes first, so each is a way of its own.
   fn chains(self: inout Self, all: [[Step]], next: Int) -> Int:
     var single: [Step] = []
