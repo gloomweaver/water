@@ -114,6 +114,7 @@ struct Host:
   loose: Bool = false
   errors: [Error] = []
   broken: [Str] = []
+  missing: Bool = false  # whether a module or a C header could not be imported
   # Texts that an editor has not saved yet, by path
   open: Map<Str, Str> = Map()
   inside: Bool = false  # as in `Loader`
@@ -512,7 +513,9 @@ fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str) -> 
     if done is Error:
       return done if not l.host.skip!(done, g)
       let last = if g.kids[g.kids.len() - 1].kind == reader.BLOCK then g.kids.len() - 2 else g.kids.len() - 1
-      l.host.broken.push!(g.kids[last].text)
+      l.host.missing = true
+      let name = g.kids[last]
+      l.host.broken.push!(if name.kind == reader.STR then path_stem(reader.unescape(name.text)) else name.text)
   # A function of this file hides an imported macro, so an import cannot change what a call means.
   for g in top.kids:
     if g.kids.len() > 1 and g.kids[0].text == "fn":
@@ -663,7 +666,10 @@ fn c_import(l: inout Loader, header: Str, dir: Str, pos: Pos, sys: cap System) -
   let key = "#{dir} {header}"
   return l.done[key] if l.done.has(key)
   return fail(NOT_RUN, pos, "the C compiler did not read this header, because the folder is not trusted. So only errors in the syntax are shown here") if l.host.still
-  find_c_libs(l!)?
+  let found = find_c_libs(l!)
+  # An editor shows the errors of this file, and not those of project.water.
+  found else(e):
+    return if l.host.loose then fail(e.code, pos, "{l.project.path}: {e.msg}") else e
   let k = l.p.mods.len()
   let home = "#{header}#" + str(k)
   var flags = l.flags

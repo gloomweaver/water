@@ -12,6 +12,11 @@ fixes things.
   [docs/details.md](docs/details.md#rules-the-syntax-specification-does-not-cover).
 * **Colors in VS Code:** the name of a call without parentheses looks like that of other calls: `spawn` in `scope.spawn load(url)` and in `scope.spawn:` with a block.
 
+**Fixed:**
+
+* Where an editor cannot read a C header or import a module, the only error is at the import, and it says what to do. Before, each use of a type such as `rl.Color` was an error too,
+  and one in the `c_libs:` of `project.water`, such as a library that is not downloaded, showed nowhere in the file.
+
 ## 0.7.0
 
 Some code for 0.6.0 has to change. `water migrate 0.6` shows it, and `water migrate 0.6 --write` rewrites a project. Everybody who runs a server should update, because of `web.failed`,
