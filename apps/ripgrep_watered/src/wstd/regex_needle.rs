@@ -238,14 +238,8 @@ impl Needle {
             // More at once, as long as nothing is there. The rarer byte alone is enough while it really is rare.
             if self.rare && i > from && tries <= (i - from) / 768 {
                 tries += 1;
-                if x < FOLD {
-                    while k + 128 <= n && !one(ta.cut(k, k + 128), want_a) {
-                        k += 128;
-                    }
-                } else {
-                    while k + 128 <= n && !one_fold(ta.cut(k, k + 128), want_a, fold_a) {
-                        k += 128;
-                    }
+                while k + 128 <= n && !one_fold(ta.cut(k, k + 128), want_a, fold_a) {
+                    k += 128;
                 }
             }
             let stop = if self.rare && tries <= (i + k - from) / 768 {
