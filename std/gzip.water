@@ -201,7 +201,7 @@ struct Check:
 
   fn new(format: Format) -> Check:
     var check = Check(format: format, sum: start(format))
-    if format == Format.Gzip:
+    if format == Format.Gzip and __crc32<Int>(0, "") < 0:
       check.table = zeros_4096()
       fill(check.table[0]!)
     check
@@ -211,6 +211,8 @@ struct Check:
   fn after<T>(self, s: T) -> U32:
     if self.format == Format.Gzip then self.crc(s) else if self.format == Format.Zlib then self.adler(s) else 0
   fn crc<T>(self, s: T) -> U32:
+    let hw = __crc32<Int>(Int(self.sum), s)
+    return U32.wrap(hw) if hw >= 0
     crc_after(self.table[0], self.sum, s)
   fn adler<T>(self, s: T) -> U32:
     var a = Int(self.sum & 65535)
@@ -382,7 +384,7 @@ struct Unpacker:
     let end = self.given
     self.out[from..end].text()
   fn give(self: inout Self, out: inout Str):
-    out += self.out[self.given..self.at].text()
+    __str_append_bytes<()>(out!, self.out[self.given..self.at])
     self.given = self.at
 
   # Unpacks `data` from `at` on until `out` is full, `data` is used up, or all is done. What it leaves behind `at` it wants to see again,
@@ -768,46 +770,59 @@ struct Unpacker:
   # The same while there are 16 bytes of data and room, which needs fewer checks. True at the end of the block.
   fn quick(self: inout Self, data: Str, at: inout Int) -> Bool | GzipError:
     let s = data[0..]
+    var out = replace(self.out!, [])
     var i = at
     var to = self.at
     var bits = self.bits
     var n = self.n
     var over = false
-    while i + 16 <= s.len() and to <= ROOM - 288:
+    let limit = ROOM - 288
+    var err = ""
+    while i + 16 <= s.len() and to <= limit:
       # Fills up to at least 56 bits. Bits above `n` are already right, so setting them again changes nothing.
-      bits = bits | left(number(s, i), n)
+      let p0 = s[i..i + 8]
+      let w0 = U64(p0[0]) | U64(p0[1]) << 8 | U64(p0[2]) << 16 | U64(p0[3]) << 24 | U64(p0[4]) << 32 | U64(p0[5]) << 40 | U64(p0[6]) << 48 | U64(p0[7]) << 56
+      bits = bits | left(w0, n)
       i +%= 63 - n >> 3
       n = n | 56
       var e = self.long[Int(bits & 2047)]
       if e >= BYTE:
-        self.out[to] = U8.wrap(e >> 16)
+        out[to] = U8.wrap(e >> 16)
         to +%= 1
         bits = right(bits, Int(e & 255))
         n -%= Int(e & 255)
         e = self.long[Int(bits & 2047)]
         if e >= BYTE:
-          self.out[to] = U8.wrap(e >> 16)
+          out[to] = U8.wrap(e >> 16)
           to +%= 1
           bits = right(bits, Int(e & 255))
           n -%= Int(e & 255)
           e = self.long[Int(bits & 2047)]
           if e >= BYTE:
-            self.out[to] = U8.wrap(e >> 16)
+            out[to] = U8.wrap(e >> 16)
             to +%= 1
             bits = right(bits, Int(e & 255))
             n -%= Int(e & 255)
-            continue
+            e = self.long[Int(bits & 2047)]
+            if e >= BYTE:
+              out[to] = U8.wrap(e >> 16)
+              to +%= 1
+              bits = right(bits, Int(e & 255))
+              n -%= Int(e & 255)
+              continue
       if e & ODD != 0:
         if e & SECOND != 0:
           e = self.long[Int(e >> 16) + Int(bits >> 11 & low(Int(e & 255)))]
           if e >= BYTE:
-            self.out[to] = U8.wrap(e >> 16)
+            out[to] = U8.wrap(e >> 16)
             to +%= 1
             bits = right(bits, Int(e & 255))
             n -%= Int(e & 255)
             continue
         if e & ODD != 0:
-          return damaged("a code that does not exist") if e & END == 0
+          if e & END == 0:
+            err = "a code that does not exist"
+            break
           bits = right(bits, Int(e & 255))
           n -%= Int(e & 255)
           over = true
@@ -816,30 +831,38 @@ struct Unpacker:
       bits = right(bits, Int(e & 255))
       n -%= Int(e & 255)
       if n < 28:
-        bits = bits | left(number(s, i), n)
+        let p1 = s[i..i + 8]
+        let w1 = U64(p1[0]) | U64(p1[1]) << 8 | U64(p1[2]) << 16 | U64(p1[3]) << 24 | U64(p1[4]) << 32 | U64(p1[5]) << 40 | U64(p1[6]) << 48 | U64(p1[7]) << 56
+        bits = bits | left(w1, n)
         i +%= 63 - n >> 3
         n = n | 56
       var f = self.far[Int(bits & 255)]
       if f & ODD != 0:
         if f & SECOND != 0:
           f = self.far[Int(f >> 16) + Int(bits >> 8 & low(Int(f & 255)))]
-        return damaged("a code that does not exist") if f & ODD != 0
+        if f & ODD != 0:
+          err = "a code that does not exist"
+          break
       let far = value(f, bits)
       bits = right(bits, Int(f & 255))
       n -%= Int(f & 255)
-      return damaged("it repeats what was never there") if far > to - self.begin
+      if far > to - self.begin:
+        err = "it repeats what was never there"
+        break
       if far >= 16:
         # Most are short. What is written too much is written over.
-        var v = Simd.load<U8, 16>(self.out, at: to - far)
-        v.store(self.out!, at: to)
+        var v = Simd.load<U8, 16>(out, at: to - far)
+        v.store(out!, at: to)
         var k = 16
         while k < len:
-          v = Simd.load<U8, 16>(self.out, at: to - far + k)
-          v.store(self.out!, at: to + k)
+          v = Simd.load<U8, 16>(out, at: to - far + k)
+          v.store(out!, at: to + k)
           k += 16
       else:
-        repeat(self.out!, to, far, len)
+        repeat(out!, to, far, len)
       to +%= len
+    self.out = out
+    return damaged(err) if err != ""
     self.at = to
     self.bits = bits & low(n)
     self.n = n
