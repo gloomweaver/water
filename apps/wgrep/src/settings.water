@@ -3,6 +3,7 @@ import args
 import pcre
 import plan
 import programs
+import std.test
 import walk
 
 const NEEDS_PATTERN = "wgrep requires at least one pattern to execute a search"
@@ -118,3 +119,79 @@ fn read_input(io: cap Stdio) -> Str:
     break if part == ""
     text += part
   text
+
+# The plan for these arguments. Whether the output is a terminal, and what is typed, is up to `io`.
+fn plan_for(words: [Str], io: cap Stdio, fs: cap Fs) -> plan.Plan | args.Wrong:
+  mock proc = Proc:
+    stop(_) -> 0
+  with c: pcre.Pcre = pcre.Missing()
+  let env = test.FakeEnv.new(words)
+  settle(read_args(io, fs, env)?, io, fs, env, proc)
+fn piped(words: [Str]) -> plan.Plan | args.Wrong:
+  plan_for(words, test.FakeStdio.new(""))
+fn in_terminal(words: [Str]) -> plan.Plan | args.Wrong:
+  mock io = Stdio:
+    stream(_) -> Stream(is_terminal: true)
+  plan_for(words, io)
+
+test "what depends on the output":
+  with fs: Fs = test.fs
+  test.fs.put("f", "")
+  let p = piped(["foo", "f"])?
+  assert p.one and not p.numbers and not p.heading and not p.color and not p.names
+  let t = in_terminal(["foo", "f"])?
+  assert t.numbers and t.heading and not t.names
+  # What somebody asks for wins.
+  let q = in_terminal(["-N", "--no-heading", "-H", "foo", "f"])?
+  assert not q.numbers and not q.heading and q.names
+  assert piped(["-n", "foo", "f"])?.numbers and piped(["foo", "f", "g"])?.names
+
+test "what is searched":
+  with fs: Fs = test.fs
+  let input = piped(["foo"])?
+  assert input.paths == ["-"] and input.bare and input.one
+  let here = in_terminal(["foo"])?
+  assert here.paths == ["./"] and here.bare and not here.one
+  let two = piped(["-e", "foo", "a", "b"])?
+  assert two.paths == ["a", "b"] and not two.bare
+  # Here the first word is a path, too.
+  assert piped(["--files", "a"])?.paths == ["a"]
+
+test "flags that change what others mean":
+  with fs: Fs = test.fs
+  assert piped(["-c", "-o", "foo"])?.mode == args.COUNT_MATCHES
+  assert piped(["--count-matches", "-v", "foo"])?.mode == args.COUNT
+  # `-A` and `-B` win over `-C`, wherever they stand.
+  let p = piped(["-A1", "-C3", "foo"])?
+  assert p.before == 3 and p.after == 1
+  let all = piped(["-C3", "--passthru", "foo"])?
+  assert all.before == 0 and all.after == 0
+  assert piped(["-C1", "foo"])?.between == "--" and piped(["foo"])?.between is None
+  assert not piped(["-m0", "foo"])?.possible
+  assert piped(["-q", "foo"])?.quit_early and not piped(["-q", "--stats", "foo"])?.quit_early
+
+test "patterns from files":
+  with fs: Fs = test.fs
+  test.fs.put("some", "foo\nbar\nfoo\n")
+  test.fs.put("none", "")
+  assert piped(["-f", "some", "x"])?.paths == ["x"]
+  assert not piped(["-f", "none", "x"])?.possible and piped(["-v", "-f", "none", "x"])?.possible
+  assert plan_for(["-f", "-", "x"], test.FakeStdio.new("foo\n"))?.possible
+  for words in [["-f", "-", "-f", "-", "x"], ["-f", "-", "-"], ["-f", "nope", "x"], ["-n"]]:
+    assert piped(words) is args.Wrong
+
+test "flags from a file":
+  with fs: Fs = test.fs
+  test.fs.put("conf", "# a comment\n\n  -n\n--max-count=3\n")
+  let io = test.FakeStdio.new("")
+  let env = test.FakeEnv.new(["-m5", "foo"])
+  env.set("RIPGREP_CONFIG_PATH", "conf")
+  let a = read_args(io, fs, env)?
+  # Those of the command line come later, so they win.
+  assert a.line_number == true and a.max_count == 5
+  env.set_args(["--no-config", "foo"])
+  assert read_args(io, fs, env)?.line_number is None
+  env.set_args(["foo"])
+  env.set("RIPGREP_CONFIG_PATH", "nope")
+  assert read_args(io, fs, env)?.line_number is None
+  assert io.err().contains("RIPGREP_CONFIG_PATH")

@@ -1,10 +1,13 @@
 # The search in one file: finds the lines, and those around them, and hands them to the output.
 import std.bytes
 import args
+import generate
 import output
 import pcre
 import plan
 import regex
+import settings
+import std.test
 
 # What is known at one moment of the search. Positions are in the text at hand, which starts at `base` in the file.
 struct Search:
@@ -357,3 +360,131 @@ fn finish(p: plan.Plan, out: inout output.Output, s: Search) -> Bool:
           out.line_for!(p, -1)
       _ -> ()
   if p.mode == args.FILES_WITHOUT then out.count == 0 else out.count > 0
+
+# ---- tests
+
+fn plan_of(words: [Str]) -> plan.Plan | args.Wrong:
+  mock proc = Proc:
+    stop(_) -> 0
+  with c: pcre.Pcre = pcre.Missing()
+  settings.settle(args.parse(words)?, test.FakeStdio.new(""), test.MemFs.new(), test.FakeEnv.new([]), proc)
+# What is printed for a file with this text, which is searched at once
+fn whole_text(p: plan.Plan, text: Str) -> Str:
+  with c: pcre.Pcre = pcre.Missing()
+  var out = output.Output(alone: true, path: "f")
+  var w = p.re.work()
+  let hit = all_of(p, w!, out!, text, true)
+  "{hit}\n{out.text}"
+# The same when the text comes line by line
+fn line_by_line(p: plan.Plan, text: Str) -> Str:
+  with c: pcre.Pcre = pcre.Missing()
+  var out = output.Output(alone: true, path: "f")
+  var w = p.re.work()
+  var s = start(p, true)
+  var from = 0
+  var to = 0
+  while to < text.len():
+    to = output.line_end(p, text, to)
+    break if not s.step!(p, w!, out!, text[from..to])
+    from += s.roll!(p, text[from..to])
+  let hit = finish(p, out!, s)
+  "{hit}\n{out.text}"
+
+fn printed(words: [Str], text: Str) -> Str | args.Wrong:
+  whole_text(plan_of([..words, "f"])?, text)
+
+test "lines and those around them":
+  let text = "a\nfoo 1\nb\nc\nd\nfoo 2\nfoo 3\ne\n"
+  assert printed(["foo"], text)? == "true\nfoo 1\nfoo 2\nfoo 3\n"
+  assert printed(["nope"], text)? == "false\n"
+  assert printed(["-n", "-A1", "foo"], text)? == "true\n2:foo 1\n3-b\n--\n6:foo 2\n7:foo 3\n8-e\n"
+  assert printed(["-n", "-B1", "foo"], text)? == "true\n1-a\n2:foo 1\n--\n5-d\n6:foo 2\n7:foo 3\n"
+  # Groups that touch have nothing between them.
+  assert printed(["-C2", "foo"], text)? == "true\n" + text
+  assert printed(["--passthru", "-n", "foo"], text)? == "true\n1-a\n2:foo 1\n3-b\n4-c\n5-d\n6:foo 2\n7:foo 3\n8-e\n"
+  assert printed(["-v", "-n", "foo"], text)? == "true\n1:a\n3:b\n4:c\n5:d\n8:e\n"
+  assert printed(["-c", "foo"], text)? == "true\n3\n"
+  assert printed(["-c", "-v", "foo"], text)? == "true\n5\n"
+  assert printed(["-o", "-b", "foo ."], text)? == "true\n2:foo 1\n14:foo 2\n20:foo 3\n"
+
+test "where a search ends":
+  let text = "foo 1\nfoo 2\na\nfoo 3\n"
+  assert printed(["-m1", "foo"], text)? == "true\nfoo 1\n"
+  # A match after the last one that counts is only a line around it, but looks like a match.
+  assert printed(["-m1", "-A2", "-n", "foo"], text)? == "true\n1:foo 1\n2:foo 2\n3-a\n"
+  assert printed(["--stop-on-nonmatch", "foo"], text)? == "true\nfoo 1\nfoo 2\n"
+  assert printed(["-q", "foo"], text)? == "true\n"
+
+test "matches over several lines":
+  let text = "a\nfoo\nbar\nb\nfoo\nbar\n"
+  assert printed(["-U", "-n", "foo\\nbar"], text)? == "true\n2:foo\n3:bar\n5:foo\n6:bar\n"
+  assert printed(["-U", "-v", "foo\\nbar"], text)? == "true\na\nb\n"
+  assert printed(["-U", "-c", "foo\\nbar"], text)? == "true\n2\n"
+
+test "binary files":
+  let text = "foo 1\nfoo \0\nfoo 3\n"
+  let end = "binary file matches (found \"\\0\" byte around offset 10)\n"
+  # A zero near the start is known before the first line is printed.
+  assert printed(["foo"], text)? == "true\n" + end
+  assert printed(["-c", "foo"], text)? == "true\n3\n"
+  assert printed(["-a", "foo"], text)? == "true\n" + text
+  let far = "foo 1\n" + "x\n".repeat(PART) + "foo \0\n"
+  assert printed(["foo"], far)?.starts_with("true\nfoo 1\nbinary file matches")
+  # Nobody named this file, so the zero ends the search.
+  let p = plan_of(["foo"])?
+  with c: pcre.Pcre = pcre.Missing()
+  var out = output.Output(alone: true, path: "f")
+  var w = p.re.work()
+  assert all_of(p, w!, out!, far, false)
+  assert out.text.starts_with("foo 1\nWARNING: stopped searching binary file after match")
+
+# Texts for the two tests below: matches next to each other and far apart, at both ends, in long lines, and without a line end
+fn samples() -> [Str]:
+  ["", "foo", "foo\n", "\n\nfoo\n\n", "a\nb\nc\nfoo foo\nd\ne\nf\ng\nfoo\nFoo\n  h foo\ni\nj", "foo\na foo \n\n\nfoo\r\n\tfoo bar\r\nb\n" + "x".repeat(200) + "foo\n"]
+
+test "line by line gives the same as all at once":
+  let around: [[Str]] = [[], ["-A1"], ["-B1"], ["-C2"], ["-B3", "-A1"], ["--passthru"]]
+  let others: [[Str]] = [[], ["-n"], ["-v"], ["-m2"], ["-b", "-o"], ["-c"], ["-l"], ["--stats"], ["--json"], ["--stop-on-nonmatch"], ["-v", "-m3"], ["--crlf"]]
+  for a in around:
+    for b in others:
+      let p = plan_of([..a.copy(), ..b, "foo", "f"])?
+      for text in samples():
+        let want = whole_text(p, text)
+        assert line_by_line(p, text) == want
+
+# One flag, with a value if it needs one
+fn example(f: generate.Flag) -> [Str]:
+  let value = match f.name:
+    "hyperlink-format" -> "vscode"
+    "encoding" -> "utf-8"
+    "colors" -> "match:fg:blue"
+    "type" | "type-not" | "type-clear" -> "rust"
+    "type-add" -> "x:*.x"
+    "regex-size-limit" -> "9M"
+    _ -> if f.choices != "" then f.choices.split(" ").last() ?? "" else if f.takes == "" and f.value.starts_with("NUM") then "3" else "x"
+  if f.switch then ["--{f.name}"] else ["--{f.name}={value}"]
+
+# `settings` chooses a quicker way where no flag needs more. A new flag that it forgets there would have no effect, and nobody would know. So this
+# tries all flags of the help, and takes each of the quick ways away.
+test "the quick ways print the same":
+  let others: [[Str]] = [[], ["-n"], ["-c"], ["--color=always"], ["-H"]]
+  for f in generate.flags():
+    for more in others:
+      let words = [..example(f), ..more.copy(), "-e", "foo", "f"]
+      let p = plan_of(words) else(e):
+        # These need a file, a kind or PCRE2. Any other flag needs a value above that it can take.
+        let why = if ["file", "generate", "pcre2"].contains(f.name) then "" else "{words}: {e.msg}"
+        assert why == ""
+        continue
+      continue if p.mode >= args.LIST_FILES
+      var ways = [p].repeat(4)
+      ways[0].simple = false
+      ways[1].simple = false
+      # With `--max-columns`, the message about a long line says more then.
+      ways[1].spans = p.spans or p.a.max_columns == 0
+      ways[2].tally = false
+      ways[3].slow = true
+      for text in samples():
+        let want = "{words} {whole_text(p, text)}"
+        for way in ways:
+          assert "{words} {whole_text(way, text)}" == want
