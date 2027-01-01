@@ -163,20 +163,21 @@ struct Capture:
   from: Local
   off: Int
 
-# Something to free or to end when a scope does: `kind` is one of the following. Ids grow along the list.
+# Something to free or to end when a scope does. Ids grow along the list.
 struct Cleanup:
   id: Int
-  kind: Int
+  kind: Ends
   addr: Str = ""
   t: Int = 0
   pool: Int = 0
-const IN_ARENA = 0
-# The tasks and cleanups of a `Scope`, at `addr`
-const IN_SCOPE = 1
-# Something of type `t` at an address, that owns heap memory
-const VALUE = 2
-# Copies of strings that C code received. `Fx.pools[pool]` is their slot, or empty as long as there are none.
-const TEXTS = 3
+enum Ends:
+  Arena
+  # The tasks and cleanups of a `Scope`, at `addr`
+  Scope
+  # Something of type `t` at an address, that owns heap memory
+  Value
+  # Copies of strings that C code received. `Fx.pools[pool]` is their slot, or empty as long as there are none.
+  CTexts
 
 # A variable that was passed to `sink`, and where.
 struct Moved:
@@ -921,7 +922,7 @@ struct Gen:
 
   # ---- owners
 
-  fn hold(self: inout Self, kind: Int, t: Int, addr: Str) -> Int:
+  fn hold(self: inout Self, kind: Ends, t: Int, addr: Str) -> Int:
     let id = self.id!()
     self.fs[self.top].cleanups.push!(Cleanup(id: id, kind: kind, t: t, addr: addr))
     id
@@ -930,15 +931,15 @@ struct Gen:
       return if w.code == code
     self.fs[self.top].ways.push!(Way(code: code, pos: pos))
   fn hold_value(self: inout Self, t: Int, addr: Str) -> Int:
-    self.hold!(VALUE, t, addr)
+    self.hold!(Ends.Value, t, addr)
   fn hold_texts(self: inout Self):
     let id = self.id!()
     let n = self.fs[self.top].pools.len()
     self.fs[self.top].pools.push!("")
-    self.fs[self.top].cleanups.push!(Cleanup(id: id, kind: TEXTS, pool: n))
+    self.fs[self.top].cleanups.push!(Cleanup(id: id, kind: Ends.CTexts, pool: n))
   # The slot for copies of strings that end with the innermost block that has one
   fn text_pool(self: inout Self) -> Str:
-    let cs = self.fs[self.top].cleanups.filter c => c.kind == TEXTS
+    let cs = self.fs[self.top].cleanups.filter c => c.kind is Ends.CTexts
     let n = cs[cs.len() - 1].pool
     if self.fs[self.top].pools[n] == "":
       let s = self.whole_slot!(8)
@@ -963,7 +964,7 @@ struct Gen:
   fn rehold(self: inout Self, id: Int, t: Int, addr: Str):
     let i = self.cleanup_at(id)
     if i >= 0:
-      self.fs[self.top].cleanups[i].kind = VALUE
+      self.fs[self.top].cleanups[i].kind = Ends.Value
       self.fs[self.top].cleanups[i].t = t
       self.fs[self.top].cleanups[i].addr = addr
   # Registers a new value as a temporary, which is freed at the end of the statement unless something takes it.
@@ -973,7 +974,7 @@ struct Gen:
     x.whole = self.ts.heap(x.t)
     x.life = 0
     if x.whole:
-      x.life = self.hold!(VALUE, x.t, x.r)
+      x.life = self.hold!(Ends.Value, x.t, x.r)
     x
   # The caller of this now has to free the value.
   fn take(self: inout Self, v: V):
@@ -1078,7 +1079,7 @@ struct Gen:
       cut(self.fs[self.top].cleanups!, from)
       return v
     let first = self.fs[self.top].cleanups[from].id
-    let in_arena = reader.any(self.fs[self.top].cleanups[from..self.fs[self.top].cleanups.len()]) c => c.kind == IN_ARENA
+    let in_arena = reader.any(self.fs[self.top].cleanups[from..self.fs[self.top].cleanups.len()]) c => c.kind is Ends.Arena
     if v.near >= first or in_arena and self.ts.agg(v.t) and not self.ts.heap(v.t):
       var x = v
       x.r = self.slot_for!(v.t)
@@ -1109,15 +1110,15 @@ struct Gen:
       let c = cs[i]
       i -= 1
       match c.kind:
-        IN_ARENA:
+        Ends.Arena:
           let p = self.l!("loadl " + c.addr)
           self.o!("call $rt_arena_free(l {p})")
-        IN_SCOPE:
+        Ends.Scope:
           self.o!("call $rt_scope_end(l {c.addr})")
-        VALUE:
+        Ends.Value:
           if c.id != skip:
             self.drop_at!(c.t, c.addr)
-        _:
+        Ends.CTexts:
           let s = self.fs[self.top].pools[c.pool]
           if s != "":
             self.o!("call $rt_c_free(l {s})")
