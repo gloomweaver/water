@@ -3,11 +3,6 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
-## Unreleased
-
-* Errors say what to write where a unit stands after a variable (`n.ms`: `n * 1.ms`), for the number of a time (`t.ms()`: `t / 1.ms`), and for a number that does not fit (`I32.wrap(...)`).
-* [docs/syntax.md](docs/syntax.md) lists all functions of `Ast`.
-
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.
