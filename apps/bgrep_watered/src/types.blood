@@ -1,0 +1,145 @@
+// File types, such as `rust` for `*.rs`. The list in `types.txt` is the one of ripgrep. `src/types.water`
+namespace types
+
+struct Type {
+    name: Vec<u8>,
+    globs: Vec<Vec<u8>>,
+}
+
+struct Pick {
+    glob: glob.Glob,
+    keep: bool,
+}
+
+pub struct Types {
+    all: Vec<Type>,
+    picks: Vec<Pick>,
+    keeps: bool, // whether files of no type at all are left out
+}
+pub fn none() -> Types { Types { all: [], picks: [], keeps: false } }
+pub fn Types.has_picks(me: Types) -> bool {
+    !me.picks.is_empty()
+}
+fn Types.find(me: Types, name: [u8]) -> Option<u64> {
+    me.all.find_index({ t => same(t.name, name) })
+}
+fn Types.add(mut me: Types, name: [u8], move globs: Vec<Vec<u8>>) {
+    if me.find(name) is .None {
+        me.all.push(Type {
+            name: owned(name),
+            globs: [],
+        })
+    }
+    let .Some(i) = me.find(name) else {
+        return
+    }
+    me.all[i].globs.append_move(move globs)
+}
+fn Types.pick(mut me: Types, name: [u8], keep: bool) fails { args.Wrong } {
+    let globs: Vec<Vec<u8>> = []
+    if same(name, b"all") {
+        for t in me.all {
+            globs.append_cloned(t.globs)
+        }
+    } else {
+        let .Some(i) = me.find(name) else {
+            fail args.wrong(cat([b"unrecognized file type: ", name]))
+        }
+        globs = me.all[i].globs.clone()
+    }
+    for g in globs {
+        let made = match try glob.new(g, false, true, false) {
+            .Ok(x) => x,
+            .Err(e) => fail args.wrong(cat([b"error parsing glob '", g, b"': ", e.msg])),
+        }
+        me.picks.push(Pick { glob: move made, keep })
+    }
+    me.keeps = me.keeps || keep
+}
+fn bad() -> args.Wrong { args.wrong(owned(b"invalid definition (format is type:glob, e.g., html:*.html)")) }
+// `name:*.x` or `name:include:other,types`
+fn Types.define(mut me: Types, text: [u8]) fails { args.Wrong } {
+    let parts = split_by(text, b":")
+
+    if parts.any({ p => p.is_empty() }) || same(parts[0], b"all") || !letters(parts[0]) {
+        fail bad()
+    }
+    if parts.len() == 2 {
+        me.add(parts[0], [owned(parts[1])])
+        return
+    }
+    if parts.len() != 3 || !same(parts[1], b"include") {
+        fail bad()
+    }
+    let globs: Vec<Vec<u8>> = []
+    for other in split_by(parts[2], b",") {
+        let .Some(i) = me.find(other) else {
+            fail bad()
+        }
+        globs.append_cloned(me.all[i].globs)
+    }
+    me.add(parts[0], move globs)
+}
+
+pub fn Types.decide(me: Types, name: [u8]) -> glob.Answer {
+    let i = me.picks.len()
+    while i > 0 {
+        i -= 1
+        if me.picks[i].glob.fits(name) {
+            return if me.picks[i].keep {
+                glob.Answer.Keep
+            } else {
+                glob.Answer.Ignore
+            }
+        }
+    }
+    if me.keeps {
+        glob.Answer.Ignore
+    } else {
+        glob.Answer.None
+    }
+}
+
+pub fn Types.show(me: Types) -> Vec<u8> {
+    let all: Vec<Type> = me.all.clone()
+    all.sort_by({ a, b => a.name.cmp(b.name) })
+    let out: Vec<u8> = []
+    for t in all {
+        let globs = t.globs.clone()
+        globs.sort()
+        out.push_bytes(cat([t.name, b": "]))
+        for i in 0..globs.len() {
+            if i > 0 { out.push_bytes(b", ") }
+            out.push_bytes(globs[i])
+        }
+        out.push_bytes(b"\n")
+    }
+    out
+}
+
+fn letters(s: [u8]) -> bool {
+    s.all({ c => c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c > 127 })
+}
+
+pub fn new(changes: [args.Change]) -> Types fails { args.Wrong } {
+    let t = defaults()
+    for c in changes {
+        match c.how {
+            args.How.Clear => t.all.retain({ x => !same(x.name, c.text) }),
+            args.How.Add => t.define(c.text)?,
+            args.How.Select => t.pick(c.text, true)?,
+            args.How.Negate => t.pick(c.text, false)?,
+        }
+    }
+    t
+}
+fn defaults() -> Types {
+    let t = none()
+    for line in lines(DEFAULT) {
+        let words = split_by(line, b" ")
+        let globs: Vec<Vec<u8>> = []
+        for w in words[1..] { globs.push(owned(w)) }
+        t.all.push(Type { name: owned(words[0]), globs: move globs })
+    }
+    t
+}

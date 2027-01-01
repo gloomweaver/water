@@ -1,0 +1,710 @@
+// `wgrep`, translated from Water to Blood function by function. See README.md. `src/main.water`
+namespace app
+
+const PIECE: u64 = 16; // how many files of a folder are given away together
+const ENOUGH: i64 = 64 * KB; // how much output is collected
+
+// What all tasks share
+struct Shared {
+    threads: i64
+    jobs: view std.sync.Channel<Batch>
+    pending: std.sync.Atomic<i64> // batches that are not finished
+    idle: std.sync.Atomic<i64>    // tasks that wait for a batch
+    stop: std.sync.Atomic<i64>
+    matched: std.sync.Atomic<i64>
+    searched: std.sync.Atomic<i64>
+    failed: std.sync.Atomic<i64>
+    turn: view std.sync.Channel<i64> // Who has its number may print. 1: something was printed already.
+    stats: view std.sync.Channel<output.Stats>
+}
+fn now(a: std.sync.Atomic<i64>) -> i64 { a.load(.SeqCst) }
+fn set(a: std.sync.Atomic<i64>, x: i64) { a.store(x, .SeqCst) }
+// These two return what it was before.
+fn up(a: std.sync.Atomic<i64>, by: i64) -> i64 { a.fetch_add(by, .SeqCst) }
+fn down(a: std.sync.Atomic<i64>, by: i64) -> i64 { a.fetch_sub(by, .SeqCst) }
+
+// A folder, or some files from one
+struct Batch { folder: Vec<walk.Job>, files: Vec<Vec<u8>> }
+
+// What one task keeps
+struct Worker { out: output.Output, chain: walk.Chain, stats: output.Stats }
+fn worker(alone: bool) -> Worker { Worker { out: output.Output.new(alone), chain: walk.Chain.new(), stats: output.none() } }
+
+pub fn main() -> u8 {
+    provide { fs.Fs, std.sys.SystemEnv, std.tasks.PoolTasks } {
+        match try run() {
+            .Ok(code) => code,
+            .Err(e) => {
+                io.eprint(cat([b"wgrep: ", e.msg]))
+                2
+            }
+        }
+    }
+}
+
+fn run() -> u8 needs { fs.Fs, std.sys.Env, std.tasks.Tasks } fails { args.Wrong } {
+    let start = clock()
+    let given = settings.read_args()?
+    if given.mode == args.VERSION { return say(b"wgrep 0.1\n") }
+    if given.mode == args.LIST_TYPES { return say(types.new(given.types)?.show()) }
+    let p = settings.settle(move given)?
+    let o = walk.options(p.a, p.cwd, fs.stream(1))?
+    if !p.possible { return 1 }
+    let threads = if p.a.threads > 0 { p.a.threads } else { min(env.cores(), 12) }
+    let tasks = if !p.a.sort.is_empty() || p.one { 1 } else { threads }
+    let jobs: std.sync.Channel<Batch> = std.sync.Channel.new(256)
+    defer std.sync.Channel.release(move jobs)
+    let turn: std.sync.Channel<i64> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move turn)
+    let stats: std.sync.Channel<output.Stats> = std.sync.Channel.new((tasks + 1).to_u64())
+    defer std.sync.Channel.release(move stats)
+    let sh = Shared {
+        threads,
+        jobs,
+        pending: std.sync.Atomic.new(0),
+        idle: std.sync.Atomic.new(0),
+        stop: std.sync.Atomic.new(0),
+        matched: std.sync.Atomic.new(0),
+        searched: std.sync.Atomic.new(0),
+        failed: std.sync.Atomic.new(0),
+        turn,
+        stats,
+    }
+    let _ = sh.turn.send(0)
+    if !p.a.sort.is_empty() && (!same(p.a.sort, b"path") || p.a.reverse) {
+        sorted(p, o, sh)
+    } else if tasks == 1 {
+        let me = worker(true)
+        let w = p.re.work()
+        let buf: Vec<u8> = []; // what is read from the files, one after the other
+        in_order(p, o, sh, mut me, mut w, mut buf)
+        finish(p, sh, mut me)
+    } else {
+        at_once(p, o, sh, tasks)
+    }
+    if p.bare && p.mode < args.LIST_FILES && now(sh.searched) == 0 {
+        set(sh.failed, 1)
+        if !p.a.no_messages {
+            io.eprint(b"wgrep: No files were searched, which means wgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
+        }
+    }
+    if p.stats() {
+        let all = output.none()
+        while sh.stats.try_recv() is .Ok(s) { all.add(s) }
+        let _ = say(summary(all, clock() - start))
+    }
+    let matched = now(sh.matched) == 1
+    if matched && (p.a.quiet || now(sh.failed) == 0) {
+        0
+    } else if now(sh.failed) == 1 {
+        2
+    } else {
+        1
+    }
+}
+
+fn say(text: [u8]) -> u8 needs { fs.Fs } {
+    let _ = try io.write(text)
+    0
+}
+// In nanoseconds
+fn clock() -> i64 needs { fs.Fs } { std.sys.Clock.now().to_i64() }
+fn warn(p: plan.Plan, msg: [u8]) needs { fs.Fs } { if !p.a.no_messages { io.eprint(cat([b"wgrep: ", msg])) } }
+
+// ---- the order
+
+fn in_order(p: plan.Plan, o: walk.Options, sh: Shared, mut me: Worker, mut w: regex.Work, mut buf: Vec<u8>) needs { fs.Fs, std.tasks.Tasks } {
+    for path in p.paths {
+        if begin(p, o, sh, mut me, mut w, mut buf, path) is .Some(job) {
+            folder(p, o, sh, mut me, mut w, mut buf, job)
+        }
+        if now(sh.stop) == 1 { return }
+    }
+}
+fn folder(p: plan.Plan, o: walk.Options, sh: Shared, mut me: Worker, mut w: regex.Work, mut buf: Vec<u8>, job: walk.Job) needs { fs.Fs, std.tasks.Tasks } {
+    let all = walk.open(o, job)
+    if !all.entries.is_empty() { me.chain.go(o, job, all.marks, true) }
+    let v = walk.choose(o, me.chain, job, all)
+    if v.failed { set(sh.failed, 1) }
+    for i in v.items {
+        if i.is_dir {
+            folder(p, o, sh, mut me, mut w, mut buf, walk.deeper(o, job, v.marks, i))
+        } else {
+            one(p, sh, mut me, mut w, mut buf, i.shown, false)
+        }
+        if now(sh.stop) == 1 { return }
+    }
+}
+
+struct Dated { path: Vec<u8>, named: bool, key: Vec<u8> }
+// All files have to be known before the first is searched.
+fn sorted(p: plan.Plan, o: walk.Options, sh: Shared) needs { fs.Fs, std.tasks.Tasks } {
+    let chain = walk.Chain.new()
+    let all: Vec<Dated> = []
+    for path in p.paths {
+        let info = try fs.info(path)
+        let is_dir = if info is .Ok(i) { i.is_dir } else { false }
+        if !is_dir {
+            all.push(Dated { path: path.clone(), named: true, key: key(o.a.sort, path) })
+            continue
+        }
+        let .Ok(there) = info else { continue }
+        let left: Vec<walk.Job> = [walk.root(o, if p.bare { "" } else { path[..] }, there)]
+        while left.try_pop() is .Some(job) {
+            let seen = walk.open(o, job)
+            chain.go(o, job, seen.marks, true)
+            let v = walk.choose(o, chain, job, seen)
+            if v.failed { set(sh.failed, 1) }
+            for i in v.items {
+                if i.is_dir {
+                    left.push(walk.deeper(o, job, v.marks, i))
+                } else {
+                    all.push(Dated { key: key(o.a.sort, i.shown), path: i.shown.clone(), named: false })
+                }
+            }
+        }
+    }
+    let reverse = o.a.reverse
+    all.sort_by({ x, y => if reverse { y.key.cmp(x.key) } else { x.key.cmp(y.key) } })
+    let me = worker(true)
+    let w = p.re.work()
+    let buf: Vec<u8> = []; // what is read from the files, one after the other
+    for d in all {
+        one(p, sh, mut me, mut w, mut buf, d.path, d.named)
+        if now(sh.stop) == 1 { break }
+    }
+    finish(p, sh, mut me)
+}
+fn key(by: [u8], path: [u8]) -> Vec<u8> needs { fs.Fs } {
+    if same(by, b"path") { return replaced(path, b"/", b"\x00") }
+    let .Ok(i) = try fs.info(path) else { return [] }
+    let n = num(if same(by, b"modified") {
+        i.modified
+    } else if same(by, b"accessed") {
+        i.accessed
+    } else {
+        i.created
+    })
+    cat([repeated(b"0", 20 - len(n)), n])
+}
+
+fn at_once(p: plan.Plan, o: walk.Options, sh: Shared, tasks: i64) needs { fs.Fs, std.tasks.Tasks } {
+    let me = worker(false)
+    let w = p.re.work()
+    let buf: Vec<u8> = []; // what is read from the files, one after the other
+    let first: Vec<Batch> = []
+    for path in p.paths {
+        if begin(p, o, sh, mut me, mut w, mut buf, path) is .Some(job) { first.push(Batch { folder: [job.clone()], files: [] }) }
+        if now(sh.stop) == 1 { break }
+    }
+    finish(p, sh, mut me)
+    if first.is_empty() || now(sh.stop) == 1 { return }
+    set(sh.pending, len(first))
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        for i in 0..tasks {
+            // The first task gets them all.
+            running.push_linear(fork { work(p, o, sh, if i == 0 { first.clone() } else { [] }) })
+        }
+        running.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+}
+
+// One of the tasks: does what is in its own list, and gives away from it while others have nothing to do.
+fn work(p: plan.Plan, o: walk.Options, sh: Shared, move mine: Vec<Batch>) needs { fs.Fs, std.tasks.Tasks } {
+    let me = worker(false)
+    let w = p.re.work()
+    let buf: Vec<u8> = []; // what is read from the files, one after the other
+    let list = move mine
+    while true {
+        while list.len() > 1 && now(sh.idle) > 0 {
+            // The first one is the largest, because it is nearest to the top.
+            let b = list.swap_remove(0) ?? break
+            if give_away(sh, move b) is .Some(back) {
+                list.push(back.clone())
+                list.swap(0, list.len() - 1)
+                break
+            }
+        }
+        let next: Batch = list.try_pop() ?? (wait(sh) ?? break)
+        if now(sh.stop) == 0 {
+            for path in next.files { one(p, sh, mut me, mut w, mut buf, path, false) }
+            for job in next.folder {
+                let all = walk.open(o, job)
+                if !all.entries.is_empty() { me.chain.go(o, job, all.marks, true) }
+                let v = walk.choose(o, me.chain, job, all)
+                if v.failed { set(sh.failed, 1) }
+                for i in v.items {
+                    if i.is_dir { give(sh, mut list, Batch { folder: [walk.deeper(o, job, v.marks, i)], files: [] }) }
+                }
+                // Those that nobody else has time for are done here.
+                let files: Vec<Vec<u8>> = []
+                for i in v.items {
+                    if i.is_dir { continue }
+                    if now(sh.idle) == 0 {
+                        one(p, sh, mut me, mut w, mut buf, i.shown, false)
+                        continue
+                    }
+                    files.push(i.shown.clone())
+                    if files.len() == PIECE {
+                        give(sh, mut list, Batch { folder: [], files: move files })
+                        files = []
+                    }
+                }
+                for path in files { one(p, sh, mut me, mut w, mut buf, path, false) }
+            }
+        }
+        if down(sh.pending, 1) == 1 { sh.jobs.close() }
+    }
+    finish(p, sh, mut me)
+}
+// Returns the batch if there is no room for it.
+fn give_away(sh: Shared, move b: Batch) -> Option<Batch> {
+    match sh.jobs.try_send(move b) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) => .Some(item),
+        .Err(.Closed { item }) => .Some(item),
+    }
+}
+fn give(sh: Shared, mut list: Vec<Batch>, move b: Batch) {
+    let _ = up(sh.pending, 1)
+    if now(sh.idle) == 0 {
+        list.push(move b)
+        return
+    }
+    match give_away(sh, move b) {
+        .Some(back) => list.push(move back),
+        .None => (),
+    }
+}
+fn wait(sh: Shared) -> Option<Batch> {
+    let _ = up(sh.idle, 1)
+    let next = (try sh.jobs.recv()).ok()
+    let _ = down(sh.idle, 1)
+    next
+}
+// Writes only once, because every write takes the value away from the other tasks.
+fn mark(flag: std.sync.Atomic<i64>) { if now(flag) == 0 { set(flag, 1) } }
+
+// ---- files
+
+// Searches a path from the command line, or returns the folder it is.
+fn begin(p: plan.Plan, o: walk.Options, sh: Shared, mut me: Worker, mut w: regex.Work, mut buf: Vec<u8>, path: [u8]) -> Option<walk.Job> needs { fs.Fs, std.tasks.Tasks } {
+    if !same(path, b"-") {
+        let info = match try fs.info(path) {
+            .Ok(i) => i,
+            .Err(e) => {
+                set(sh.failed, 1)
+                warn(p, e.msg)
+                return .None
+            }
+        }
+        if info.is_dir { return .Some(walk.root(o, if p.bare { "" } else { path }, info)) }
+    }
+    one(p, sh, mut me, mut w, mut buf, path, true)
+    .None
+}
+
+fn one(p: plan.Plan, sh: Shared, mut me: Worker, mut w: regex.Work, mut buf: Vec<u8>, path: [u8], named: bool) needs { fs.Fs, std.tasks.Tasks } {
+    let shown = if same(path, b"-") {
+        owned(b"<stdin>")
+    } else if !p.a.path_separator.is_empty() {
+        replaced(path, b"/", p.a.path_separator)
+    } else {
+        owned(path)
+    }
+    if p.mode == args.LIST_FILES {
+        mark(sh.matched)
+        if p.a.quiet {
+            set(sh.stop, 1)
+            return
+        }
+        me.out.begin(move shown)
+        me.out.line_for(p, -1)
+        if len(me.out.text) > ENOUGH { me.stats.printed += flush(p, sh, mut me.out) }
+        return
+    }
+    mark(sh.searched)
+    let start = if p.stats() { clock() } else { 0 }
+    me.out.begin(move shown)
+    let found = match try opened(p, sh, mut me, mut w, mut buf, path, named) {
+        .Ok(x) => x,
+        .Err(e) => {
+            set(sh.failed, 1)
+            warn(p, e.msg)
+            return
+        }
+    }
+    if found {
+        mark(sh.matched)
+        if p.quit_early { set(sh.stop, 1) }
+    }
+    if p.stats() {
+        me.out.stats.time = clock() - start
+        me.stats.add(me.out.stats)
+    }
+    if len(me.out.text) > ENOUGH || p.a.line_buffered || p.heading { me.stats.printed += flush(p, sh, mut me.out) }
+}
+
+fn opened(p: plan.Plan, sh: Shared, mut me: Worker, mut w: regex.Work, mut buf: Vec<u8>, path: [u8], named: bool) -> bool needs { fs.Fs, std.tasks.Tasks } fails { fs.FsError } {
+    let input = same(path, b"-")
+    if p.map && !input && !(p.split && sh.threads > 1 && fs.info(path)?.size >= SPLIT) {
+        let text: std.ReadMap = fs.map(path)?
+        defer std.ReadMap.close(move text) ?? ()
+        return mapped(p, sh, mut me, mut w, text.view_of(), named)
+    }
+    let f = if input { Source.Input } else { Source.Open(fs.open(path)?) }
+    defer Source.close(move f)
+    file(p, sh, mut me, mut w, mut buf, f, named)?
+}
+fn mapped(p: plan.Plan, sh: Shared, mut me: Worker, mut w: regex.Work, text: [u8], named: bool) -> bool needs { fs.Fs } {
+    if encodings.is_coded(p.a.encoding, text) { return search.all_of(p, mut w, mut me.out, encodings.decoded(p.a.encoding, text), named) }
+    if p.multi { return search.all_of(p, mut w, mut me.out, text, named) }
+    let s = search.start(p, named)
+    let zero = s.zero_in(mut me.out, cut(text, 0, min(search.PART, len(text))), 0)
+    go_on(p, sh, mut me, mut w, mut s, text, if zero is .Some(_) && s.quit { len(text) } else { 0 })
+}
+// Searches what follows `from`, in steps, so that what was found can be printed in between.
+fn go_on(p: plan.Plan, sh: Shared, mut me: Worker, mut w: regex.Work, mut s: search.Search, text: [u8], from: i64) -> bool needs { fs.Fs } {
+    let end = from
+    while end < len(text) {
+        end = next_end(p, text, end)
+        if !s.step(p, mut w, mut me.out, cut(text, 0, end)) { break }
+        if me.out.alone && len(me.out.text) > ENOUGH {
+            print_part(p, sh, mut me)
+            if now(sh.stop) == 1 { break }
+        }
+    }
+    search.finish(p, mut me.out, s)
+}
+// These lines are at three places in Water.
+fn print_part(p: plan.Plan, sh: Shared, mut me: Worker) needs { fs.Fs } {
+    me.out.gone += len(me.out.text) - me.out.start
+    me.stats.printed += flush(p, sh, mut me.out)
+    me.out.start = 0
+}
+fn next_end(p: plan.Plan, text: [u8], from: i64) -> i64 {
+    let next = min(len(text), from + WHOLE)
+    if bytes.find(tail(text, next), p.term) is .Some(more) { next + more + 1 } else { len(text) }
+}
+
+// ---- one file for several tasks, with `--split-files`
+
+const SPLIT: i64 = 4 * MB; // Smaller files are not worth it.
+
+const STEP: i64 = 960 * KB; // how far apart the parts begin
+const READ: i64 = MB; // Mostly enough for a part with the rest of its last line.
+
+// The lines of a file that begin in one of its steps, `n` is which
+struct Done { n: i64, lines: Result<Lines, fs.FsError>, s: search.Search, out: output.Output, more: bool }
+// Where they are in the text that was read, which begins at `base`
+@derive(Copy)
+struct Lines { base: i64 = 0, from: i64 = 0, to: i64 = 0 }
+
+// Searches a large file with several tasks. None if that is not possible, and then nothing has happened.
+fn in_parts(p: plan.Plan, sh: Shared, mut me: Worker, mut w: regex.Work, f: fs.File, start: [u8], named: bool) -> Option<bool> needs { fs.Fs, std.tasks.Tasks } fails { fs.FsError } {
+    let info = fs.info(f.path)?
+    if !info.is_file || info.size < SPLIT { return .None }
+    let s = search.start(p, named)
+    if bytes.find(start, 0) is .Some(_) && !p.a.as_text { return .None }
+    // With a zero, it matters how the file is read.
+    if !p.map && !p.a.as_text && has_zero(sh, f, info.size)? { return .None }
+    let end = split(p, sh, mut me, mut s, f, info.size, named)?
+    if end == info.size { return .Some(search.finish(p, mut me.out, s)) }
+    // After a zero, the rest is for one task.
+    let text: std.ReadMap = fs.map(f.path)?
+    defer std.ReadMap.close(move text) ?? ()
+    .Some(go_on(p, sh, mut me, mut w, mut s, text.view_of(), end))
+}
+// Whether a file may have one more task, when it has `n`. In a folder, the others have files of their own until they are idle, and each of those
+// helps with one file only, until `give_back`.
+fn one_more(sh: Shared, n: i64) -> bool {
+    if now(sh.pending) == 0 || n == 0 { return n < sh.threads }
+    if down(sh.idle, 1) > 0 { return true }
+    let _ = up(sh.idle, 1)
+    false
+}
+fn give_back(sh: Shared, n: i64) { if now(sh.pending) > 0 && n > 1 { let _ = up(sh.idle, n - 1) } }
+
+fn has_zero(sh: Shared, f: fs.File, size: i64) -> bool needs { fs.Fs, std.tasks.Tasks } fails { fs.FsError } {
+    let (raw, path) = (f.raw(), f.path[..]); // Only a task may close a file, so the others get its number.
+    let next: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    let n: i64 = 0
+    while n * READ < size && one_more(sh, n) { n += 1 }
+    let all = std.tasks.run_workers(n.to_u64(), { _ => try zero_in(raw, path, size, next) })
+    give_back(sh, n)
+    let found = false
+    for r in all {
+        match r {
+            .Ok(x) => found = found || x,
+            .Err(e) => fail e.clone(),
+        }
+    }
+    found
+}
+fn zero_in(raw: i32, path: [u8], size: i64, next: std.sync.Atomic<i64>) -> bool needs { fs.Fs } fails { fs.FsError } {
+    let text: Vec<u8> = []
+    while true {
+        let at = up(next, READ)
+        if at >= size || fs.read_at(raw, path, mut text, at, READ)? == 0 { return false }
+        if bytes.find(text, 0) is .Some(_) {
+            set(next, size)
+            return true
+        }
+    }
+    false
+}
+
+// Searches a file from its start with several tasks, and puts together what they find. Returns how far it got, which is the whole size if nothing is left to do.
+fn split(p: plan.Plan, sh: Shared, mut me: Worker, mut s: search.Search, f: fs.File, size: i64, named: bool) -> i64 needs { fs.Fs, std.tasks.Tasks } fails { fs.FsError } {
+    let ahead = 2 * sh.threads; // how many parts there are at a time, so that not all of the output is in memory
+    let parts: std.sync.Channel<i64> = std.sync.Channel.new(ahead.to_u64())
+    defer std.sync.Channel.release(move parts)
+    let done: std.sync.Channel<Done> = std.sync.Channel.new(ahead.to_u64())
+    defer std.sync.Channel.release(move done)
+    let (raw, path) = (f.raw(), f.path[..])
+    let shown = me.out.path.clone()
+    let over: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+    let count = (size + STEP - 1) / STEP
+    let early: Vec<Done> = []; // parts for which one before is missing
+    // The number of a part's first line comes from the task that has the part before. In Water, each part has the channel for it and for the next one.
+    let numbers: Vec<std.sync.Channel<i64>> = Vec.new_linear()
+    for _ in 0..count + 1 { numbers.push_linear(std.sync.Channel.new(1)) }
+    defer numbers.drain_with({ move x => std.sync.Channel.release(move x) })
+    let _ = numbers[0].send(1)
+    let given: i64 = 0
+    let taken: i64 = 0
+    let end: i64 = 0
+    let tasks: i64 = 0
+    let failed: Option<fs.FsError> = .None
+    scope {
+        let running: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear()
+        while true {
+            while tasks < count && one_more(sh, tasks) {
+                running.push_linear(fork { search_parts(p, raw, path, size, shown, named, parts, done, numbers, over) })
+                tasks += 1
+            }
+            while given < min(count, taken + ahead) && now(over) == 0 {
+                let _ = parts.send(given)
+                given += 1
+            }
+            if taken == given { break }
+            let new = done.recv() ?? break
+            early.push(move new)
+            while true {
+                let at = early.find_index({ d => d.n == taken }) ?? break
+                let d = early.swap_remove(at) ?? break
+                taken += 1
+                if now(over) == 1 { continue }
+                let l = match d.lines {
+                    .Ok(x) => x,
+                    .Err(e) => {
+                        failed = .Some(e.clone())
+                        set(over, 1)
+                        continue
+                    }
+                }
+                // None begin there if a line is that long.
+                if l.from == l.to { continue }
+                me.out.join(p, d.out)
+                s.join(d.s, l.base + l.from)
+                end = if d.more { l.base + l.to } else { size }
+                if me.out.alone && len(me.out.text) > ENOUGH { print_part(p, sh, mut me) }
+                if !d.more || s.zero >= 0 || now(sh.stop) == 1 { set(over, 1) }
+            }
+        }
+        parts.close()
+        running.drain_with({ move t => std.tasks.Task.join_ok(move t) })
+    }
+    give_back(sh, tasks)
+    if failed is .Some(e) { fail e.clone() }
+    // Without a zero, nothing is left, also if the file became shorter in the meantime.
+    if s.zero >= 0 && now(sh.stop) == 0 { end } else { size }
+}
+fn search_parts(p: plan.Plan, raw: i32, path: [u8], size: i64, shown: [u8], named: bool, parts: std.sync.Channel<i64>, done: std.sync.Channel<Done>, numbers: [std.sync.Channel<i64>], over: std.sync.Atomic<i64>) needs { fs.Fs } {
+    let w = p.re.work()
+    let text: Vec<u8> = []; // Its memory is used for one part after the other.
+    while (try parts.recv()) is .Ok(n) {
+        let lines: Result<Lines, fs.FsError> = if now(over) == 0 { try read_lines(p, raw, path, size, n * STEP, mut text) } else { .Ok(Lines {}) }
+        let l = if lines is .Ok(x) { x } else { Lines {} }
+        let piece = cut(text, l.from, l.to)
+        let s = search.start(p, named)
+        let next: i64 = 1
+        if p.numbers {
+            let more = bytes.count(piece, p.term)
+            s.number = numbers[n.to_u64()].recv() ?? 1
+            next = s.number + more
+            let _ = numbers[(n + 1).to_u64()].send(next)
+        }
+        s.base = l.base + l.from
+        let out = output.Output.new(false)
+        out.path = owned(shown)
+        out.fresh = false
+        let more = piece.is_empty() || now(over) == 0 && s.step(p, mut w, mut out, piece)
+        s.number = next
+        let _ = done.send(Done { n, lines: move lines, s: move s, out: move out, more })
+    }
+}
+// Reads the lines that begin in the step at `at`, the last one to its end.
+fn read_lines(p: plan.Plan, raw: i32, path: [u8], size: i64, at: i64, mut text: Vec<u8>) -> Lines needs { fs.Fs } fails { fs.FsError } {
+    let base = max(0, at - 1); // A line begins at `at` if one ends right before it.
+    let to = min(size, at + STEP)
+    let _ = fs.read_at(raw, path, mut text, base, READ)?
+    let from = if at == 0 { 0 } else { line_after(p, text, 0) ?? len(text) }
+    if from >= to - base { return Lines {} }
+    if to == size { return Lines { base, from, to: min(size - base, len(text)) } }
+    let looked = min(len(text), to - base - 1)
+    while true {
+        if line_after(p, text, looked) is .Some(end) { return Lines { base, from, to: end } }
+        looked = len(text)
+        let more: Vec<u8> = []
+        if looked >= size - base || fs.read_at(raw, path, mut more, base + looked, READ)? == 0 { break }
+        text.push_bytes(more)
+    }
+    Lines { base, from, to: looked }
+}
+// Where the line begins that follows the first line end from `at` on
+fn line_after(p: plan.Plan, text: [u8], at: i64) -> Option<i64> {
+    if bytes.find(tail(text, at), p.term) is .Some(i) { .Some(at + i + 1) } else { .None }
+}
+
+// Searches a file, or the input, usually part by part.
+fn file(p: plan.Plan, sh: Shared, mut me: Worker, mut w: regex.Work, mut text: Vec<u8>, f: Source, named: bool) -> bool needs { fs.Fs, std.tasks.Tasks } fails { fs.FsError } {
+    let rest: Vec<u8> = []; // what was read already
+    let all = len(text)
+    let last = more(mut text, f, all, search.PART)? == 0
+    let coded = encodings.is_coded(p.a.encoding, text)
+    if p.multi || coded {
+        while !last { last = more(mut text, f, 0, MB)? == 0 }
+        if !coded { return search.all_of(p, mut w, mut me.out, text, named) }
+        return search.all_of(p, mut w, mut me.out, encodings.decoded(p.a.encoding, text), named)
+    }
+    if f is .Open(large) {
+        if p.split && sh.threads > 1 && len(text) == search.PART {
+            if in_parts(p, sh, mut me, mut w, large, text, named)? is .Some(hit) { return hit }
+        }
+        // A small file is searched as a whole.
+        if !last && len(text) < search.PART {
+            let most = search.PART - len(text)
+            last = more(mut text, f, 0, most)? == 0
+        }
+    }
+    let s = search.start(p, named)
+    let zero: Option<i64> = if s.quit || s.convert { bytes.find(cut(text, 0, min(search.PART, len(text))), 0) } else { .None }
+    let known = len(text); // up to where zeros were looked for
+    if f is .Open(_)
+        && !last
+        && s.parts
+        && p.before + p.after == 0
+        && !p.quit_early
+        && p.mode != args.FILES_WITH
+        && p.mode != args.FILES_WITHOUT
+        && zero is .None
+    {
+        // Also a larger one, as long as there is no zero in it: where that is found depends on the parts, as do the lines
+        // between two groups with context.
+        let n = len(text)
+        while !last && len(text) < WHOLE {
+            let most = WHOLE - len(text)
+            last = more(mut text, f, 0, most)? == 0
+        }
+        if s.quit || s.convert {
+            if bytes.find(tail(text, n), 0) is .Some(_) {
+                rest = owned(tail(text, n))
+                text.truncate(n.to_u64())
+                last = false
+            }
+        }
+        known = len(text)
+    }
+    if s.parts && len(text) > 3 && zero is .Some(_) && bytes.find(cut(text, 0, 3), 0) is .None {
+        // `rg` reads the first three bytes alone, because they could be the mark of an encoding. So it finds what is in them before a zero.
+        if bytes.rfind(cut(text, 0, 3), p.term) is .Some(i) {
+            if !s.step(p, mut w, mut me.out, cut(text, 0, i + 1)) { return search.finish(p, mut me.out, s) }
+        }
+    }
+    if zero is .Some(z) { let _ = s.zero_in(mut me.out, cut(text, 0, z + 1), 0) }
+    let new: i64 = 0; // where the part that was just read starts
+    let size = search.PART
+    while true {
+        let end = len(text)
+        let here: Option<i64> = if s.parts && end > known { s.zero_in(mut me.out, cut(text, new, end), new) } else { zero }
+        known = 0
+        if here is .Some(_) && s.quit { break }
+        if s.parts && s.convert && s.zero >= 0 { text = replaced(text, b"\x00", b"\n") }
+        if !last { end = new + 1 + (bytes.rfind(cut(text, new, end), p.term) ?? -1 - new) }
+        let keep: i64 = 0
+        if end > 0 {
+            if !s.step(p, mut w, mut me.out, cut(text, 0, end)) || last { break }
+            keep = s.roll(p, cut(text, 0, end))
+            if me.out.alone && len(me.out.text) > ENOUGH {
+                print_part(p, sh, mut me)
+                if now(sh.stop) == 1 { break }
+            }
+        } else if last {
+            break
+        }
+        new = len(text) - keep
+        while new >= size { size *= 2 }
+        if !rest.is_empty() {
+            let n = min(len(rest), size - new)
+            text = cat([tail(text, keep), cut(rest, 0, n)])
+            rest = owned(tail(rest, n))
+        } else {
+            last = more(mut text, f, keep, size - new)? == 0
+        }
+    }
+    search.finish(p, mut me.out, s)
+}
+// How much of a file is read before the search begins
+const WHOLE: i64 = MB
+// An open file, or the input
+linear enum Source { Input, Open(fs.File) }
+fn Source.close(move s: Source) needs { fs.Fs } {
+    match move s {
+        Source.Input => (),
+        Source.Open(f) => fs.File.close(move f),
+    }
+}
+// Keeps the text from `keep` on, and reads up to `most` bytes more.
+fn more(mut text: Vec<u8>, f: Source, keep: i64, most: i64) -> i64 needs { fs.Fs } fails { fs.FsError } {
+    if f is .Open(open) { return fs.read_next(open, mut text, keep, most)? }
+    let new = io.read(most)?
+    text = cat([tail(text, keep), new])
+    len(new)
+}
+
+// Returns how much it printed between this text and an earlier one.
+fn flush(p: plan.Plan, sh: Shared, mut out: output.Output) -> i64 needs { fs.Fs } {
+    if out.text.is_empty() { return 0 }
+    let before = sh.turn.recv() ?? return 0
+    let sep: Vec<u8> = []
+    if before == 1 && out.leads && p.between is .Some(between) { sep = cat([between, p.eol]) }
+    let r = try io.write(cat([sep, out.text]))
+    let _ = sh.turn.send(1)
+    out.text = []
+    out.leads = false
+    // Nobody reads the output any more: this is no mistake.
+    if r is .Err(_) { set(sh.stop, 1) }
+    if out.alone { len(sep) } else { 0 }
+}
+fn finish(p: plan.Plan, sh: Shared, mut me: Worker) needs { fs.Fs } {
+    me.stats.printed += flush(p, sh, mut me.out)
+    if p.stats() && me.stats.files > 0 {
+        let _ = sh.stats.try_send(me.stats)
+        me.stats = output.none()
+    }
+}
+
+fn summary(s: output.Stats, total: i64) -> Vec<u8> {
+    cat([
+        b"\n", num(s.matches), b" matches\n",
+        num(s.lines), b" matched lines\n",
+        num(s.found), b" files contained matches\n",
+        num(s.files), b" files searched\n",
+        num(s.printed), b" bytes printed\n",
+        num(s.searched), b" bytes searched\n",
+        output.seconds(s.time), b" seconds spent searching\n",
+        output.seconds(total), b" seconds total\n",
+    ])
+}

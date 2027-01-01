@@ -1,0 +1,588 @@
+// The search in one file: finds the lines, and those around them, and hands them to the output. `src/search.water`
+namespace search
+
+// What is known at one moment of the search. Positions are in the text at hand, which starts at `base` in the file.
+pub struct Search {
+    base: i64,
+    at: i64,
+    number: i64, // the number of the line at `counted`
+    counted: i64,
+    seen: i64,   // everything before was printed or passed over
+    left: i64,   // how many lines of context are still to come
+    shown: bool, // whether anything was
+    hole: bool,  // whether lines between `seen` and the start of the text were passed over
+    matched: bool,
+    count: i64,
+    quit: bool,    // a zero ends the search
+    convert: bool, // after a zero, one more match is enough
+    parts: bool,   // the file is searched as if it was read in parts
+    zero: i64,
+}
+fn Search.full(me: Search, p: plan.Plan) -> bool {
+    p.a.max_count >= 0 && me.count >= p.a.max_count
+}
+
+fn Search.count_lines(mut me: Search, p: plan.Plan, text: [u8], to: i64) {
+    if p.numbers && me.counted < to {
+        me.number += bytes.count(cut(text, me.counted, to), p.term)
+        me.counted = to
+    }
+}
+
+// Looks for a zero in what is about to be printed. True ends the search.
+fn Search.is_binary(mut me: Search, mut out: output.Output, text: [u8], from: i64, to: i64) -> bool {
+    if me.zero >= 0 {
+        return me.quit
+    }
+    if (me.quit || me.convert) && !me.parts {
+        if bytes.find(cut(text, from, to), 0) is .Some(i) {
+            me.zero = me.base + from + i
+            out.zero = me.zero
+            return me.quit
+        }
+    }
+    false
+}
+
+// These four return whether to go on.
+fn Search.found(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], from: i64, to: i64) -> bool {
+    if me.is_binary(mut out, text, from, to) {
+        return false
+    }
+    me.gap(p, mut out, from)
+    me.count_lines(p, text, from)
+    me.seen = to
+    me.left = p.after
+    me.shown = true
+    match p.mode {
+        args.STANDARD if !p.a.quiet => {
+            out.count += 1
+            out.find(p, mut w, text, from, to)
+            if p.stats() {
+                out.stats.matches += len(out.found) / 2
+                out.stats.lines += lines_in(p, cut(text, from, to))
+            }
+
+            if me.convert && out.zero >= 0 {
+                return false
+            }
+            out.show(p, cut(text, from, to), me.base + from, me.number, false)
+            true
+        }
+        _ => {
+            let n: i64 = 1
+            if p.multi || p.stats() || p.mode == args.COUNT_MATCHES {
+                out.find(p, mut w, text, from, to)
+                n = max(1, len(out.found) / 2)
+            }
+            out.count += if p.multi { n } else { 1 }
+            out.stats.matches += n
+            out.stats.lines += if p.stats() {
+                lines_in(p, cut(text, from, to))
+            } else {
+                0
+            }
+            p.stats() || !p.a.quiet && (p.mode == args.COUNT || p.mode == args.COUNT_MATCHES)
+        }
+    }
+}
+
+fn Search.around(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], from: i64, to: i64) -> bool {
+    if me.is_binary(mut out, text, from, to) {
+        return false
+    }
+    me.count_lines(p, text, from)
+    me.seen = to
+    me.shown = true
+    if p.a.quiet || p.mode != args.STANDARD {
+        return true
+    }
+    if p.a.invert {
+        // Here, the line is all there is.
+        let at = w.base
+        p.re.begin(mut w, 0)
+        out.find(p, mut w, cut(text, from, to), 0, to - from)
+        w.base = at
+    } else {
+        out.found = []
+        out.put = []
+    }
+
+    if me.convert && out.zero >= 0 {
+        return false
+    }
+    out.show(p, cut(text, from, to), me.base + from, me.number, true)
+    true
+}
+
+fn Search.gap(me: Search, p: plan.Plan, mut out: output.Output, from: i64) {
+    if p.before == 0 && p.after == 0
+        || !me.shown
+        || me.seen >= from && !(me.hole && from == 0)
+        || p.mode != args.STANDARD
+        || p.a.quiet
+    {
+        return
+    }
+    if p.a.separator is .Some(separator) {
+        out.text.push_bytes(separator)
+        out.text.push_bytes(p.eol)
+    }
+}
+
+fn Search.lines_before(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], to: i64) -> bool {
+    if p.before == 0 || me.seen >= to {
+        return true
+    }
+    let from = to
+    for _ in 0..p.before {
+        if from <= me.seen {
+            break
+        }
+        let i = bytes.rfind(cut(text, me.seen, from - 1), p.term)
+        from = if i is .Some(i) {
+            me.seen + i + 1
+        } else {
+            me.seen
+        }
+    }
+    while from < to {
+        let end = output.line_end(p, text, from)
+        if me.is_binary(mut out, text, from, end) {
+            return false
+        }
+        me.gap(p, mut out, from)
+        if !me.around(p, mut w, mut out, text, from, end) {
+            return false
+        }
+        from = end
+    }
+    true
+}
+fn Search.lines_after(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], to: i64) -> bool {
+    if me.left == 0 {
+        return true
+    }
+    let full = me.full(p)
+    let from = me.seen
+    while from < to {
+        let end = output.line_end(p, text, from)
+        let left = me.left
+        if full && p.re.hit(mut w, text, from, bare(p, text, from, end)) != p.a.invert {
+            me.at = end
+            if !me.found(p, mut w, mut out, text, from, end) {
+                return false
+            }
+        } else if !me.around(p, mut w, mut out, text, from, end) {
+            return false
+        }
+        me.left = left - 1
+        if me.left == 0 {
+            break
+        }
+        from = end
+    }
+    true
+}
+fn Search.lines_other(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], to: i64) -> bool {
+    let from = me.seen
+    while from < to {
+        let end = output.line_end(p, text, from)
+        if !me.around(p, mut w, mut out, text, from, end) {
+            return false
+        }
+        from = end
+    }
+    true
+}
+
+// Line by line
+fn Search.slowly(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8]) -> bool {
+    while me.at < len(text) {
+        if me.full(p) && !p.a.all_lines && me.left == 0 {
+            return false
+        }
+        let from = me.at
+        let end = output.line_end(p, text, from)
+        let hit = !me.full(p) && p.re.hit(mut w, text, from, bare(p, text, from, end))
+        me.at = end
+        let good = hit != p.a.invert
+        if good {
+            me.matched = true
+            me.count += 1
+            if !me.lines_before(p, mut w, mut out, text, from) {
+                return false
+            }
+            if !me.found(p, mut w, mut out, text, from, end) {
+                return false
+            }
+        } else if me.left > 0 {
+            if !me.around(p, mut w, mut out, text, from, end) {
+                return false
+            }
+            me.left -= 1
+        } else if p.a.all_lines && !me.around(p, mut w, mut out, text, from, end) {
+            return false
+        }
+        if p.a.stop_on_nonmatch && !good && me.matched {
+            return false
+        }
+    }
+    true
+}
+
+// Only the number of lines, if nothing else is asked for
+fn Search.tally(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8]) {
+    let n = p.re.count(mut w, text, me.at)
+    me.at = len(text)
+    me.seen = len(text)
+    me.count += n
+    me.matched = me.matched || n > 0
+    out.count += n
+}
+
+// From one match to the next. False ends the search.
+fn Search.quickly(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8]) -> bool {
+    if p.tally && (!me.quit || me.parts && me.zero < 0) {
+        me.tally(p, mut w, mut out, text)
+        return true
+    }
+    while me.at < len(text) {
+        if p.a.stop_on_nonmatch && me.matched {
+            return me.slowly(p, mut w, mut out, text)
+        }
+        if me.full(p) {
+            break
+        }
+        let l = p.re.line(mut w, text, me.at)
+        let from = if l is .Some(m) { m.from } else { len(text) }
+        let end = if l is .Some(m) {
+            min(m.to + 1, len(text))
+        } else {
+            len(text)
+        }
+        if p.a.invert {
+            let start = me.at
+            me.at = end
+            if start == from {
+                continue
+            }
+            me.matched = true
+            // Here, a no does not end the search: `rg` looks at the next part of the file.
+            if !me.lines_after(p, mut w, mut out, text, start) {
+                break
+            }
+            if !me.lines_before(p, mut w, mut out, text, start) {
+                break
+            }
+            let a = start
+            while a < from {
+                let b = output.line_end(p, text, a)
+                me.count += 1
+                if !me.found(p, mut w, mut out, text, a, b) {
+                    break
+                }
+                a = b
+                if me.full(p) {
+                    break
+                }
+            }
+            if a < from {
+                break
+            }
+        } else {
+            if l is .None {
+                break
+            }
+            me.matched = true
+            me.count += 1
+            if p.before > 0 || p.after > 0 {
+                if !me.lines_after(p, mut w, mut out, text, from) {
+                    return false
+                }
+                if !me.lines_before(p, mut w, mut out, text, from) {
+                    return false
+                }
+            }
+            me.at = end
+            if !me.found(p, mut w, mut out, text, from, end) {
+                return false
+            }
+        }
+    }
+    if !me.lines_after(p, mut w, mut out, text, len(text)) {
+        return false
+    }
+    if me.full(p) && me.left == 0 {
+        return false
+    }
+    me.at = len(text)
+    true
+}
+
+// Looks for the first zero in a new part of the file.
+pub fn Search.zero_in(mut me: Search, mut out: output.Output, part: [u8], from: i64) -> Option<i64> {
+    if me.zero >= 0 || !me.quit && !me.convert {
+        return .None
+    }
+    let i = bytes.find(part, 0)
+    if i is .Some(i) {
+        me.zero = me.base + from + i
+        out.zero = me.zero
+    }
+    i
+}
+// Takes up the text for the next step, and returns where that starts: some lines may still be printed before a match.
+pub fn Search.roll(mut me: Search, p: plan.Plan, text: [u8]) -> i64 {
+    let split = len(text)
+    let keep = max(p.before, p.after)
+    if keep > 0 {
+        for _ in 0..keep {
+            if split <= me.seen {
+                break
+            }
+            let i = bytes.rfind(cut(text, me.seen, split - 1), p.term)
+            split = if i is .Some(i) {
+                me.seen + i + 1
+            } else {
+                me.seen
+            }
+        }
+    }
+    me.count_lines(p, text, split)
+    me.base += split
+    me.at = len(text) - split
+    me.counted = 0
+    me.hole = me.seen < split || me.hole && me.seen == 0
+    me.seen = 0
+    split
+}
+
+// Takes over what another search found in the lines from `from` on.
+pub fn Search.join(mut me: Search, s: Search, from: i64) {
+    me.at = from + s.at
+    me.seen = me.at
+    me.counted = me.at
+    me.number = s.number
+    me.matched = me.matched || s.matched
+    me.count += s.count
+    me.zero = s.zero
+}
+
+// Searches whole lines. Returns whether to go on with the next ones.
+pub fn Search.step(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8]) -> bool {
+    p.re.begin(mut w, min(me.seen, me.at))
+    if p.multi {
+        me.over_lines(p, mut w, mut out, text)
+        return true
+    }
+    if p.slow {
+        me.slowly(p, mut w, mut out, text)
+    } else {
+        me.quickly(p, mut w, mut out, text)
+    }
+}
+
+// Matches can go over several lines.
+fn Search.over_lines(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8]) {
+    let last: Option<regex.Span> = .None
+    while me.at < len(text) {
+        // As in `rg`, the text begins again after each match, which `^` and `\b` can see.
+        let g: Vec<i64> = if me.full(p) {
+            []
+        } else {
+            p.re.after(mut w, text, me.at)
+        }
+        if !g.is_empty() {
+            me.count += 1
+        }
+        if p.a.invert {
+            let from = me.at
+            let to = len(text)
+            if g.is_empty() {
+                me.at = to
+            } else {
+                let l = whole(p, text, g[0], g[1])
+                to = l.from
+                me.at = if l.to == l.from && l.to < len(text) {
+                    l.to + 1
+                } else {
+                    l.to
+                }
+            }
+            if from >= to {
+                continue
+            }
+            if !me.context(p, mut w, mut out, text, from) {
+                return
+            }
+            while from < to {
+                let b = output.line_end(p, text, from)
+                if !me.found(p, mut w, mut out, text, from, b) {
+                    return
+                }
+                from = b
+            }
+            continue
+        }
+        if g.is_empty() {
+            me.at = len(text)
+            break
+        }
+        me.at = if g[0] == g[1] && g[1] < len(text) {
+            g[1] + 1
+        } else {
+            g[1]
+        }
+        let l = whole(p, text, g[0], g[1])
+        if last is .Some(prev) {
+            if prev.to >= l.from {
+                last = .Some(regex.Span {
+                    from: prev.from,
+                    to: l.to,
+                })
+                continue
+            }
+            if !me.context(p, mut w, mut out, text, prev.from) {
+                return
+            }
+            if prev.from == prev.to || !me.found(p, mut w, mut out, text, prev.from, prev.to) {
+                return
+            }
+        }
+        last = .Some(l)
+    }
+    if last is .Some(rest) {
+        if me.context(p, mut w, mut out, text, rest.from) && rest.from < rest.to {
+            me.found(p, mut w, mut out, text, rest.from, rest.to)
+        }
+    }
+    if p.a.all_lines {
+        me.lines_other(p, mut w, mut out, text, len(text))
+    } else {
+        me.lines_after(p, mut w, mut out, text, len(text))
+    }
+    return
+}
+fn Search.context(mut me: Search, p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], to: i64) -> bool {
+    if p.a.all_lines {
+        return me.lines_other(p, mut w, mut out, text, to)
+    }
+    if !me.lines_after(p, mut w, mut out, text, to) {
+        return false
+    }
+    me.lines_before(p, mut w, mut out, text, to)
+}
+
+fn whole(p: plan.Plan, text: [u8], from: i64, to: i64) -> regex.Span {
+    let a = bytes.rfind(cut(text, 0, from), p.term)
+    let start = if a is .Some(x) { x + 1 } else { 0 }
+    regex.Span {
+        from: start,
+        to: if to > from && text[(to - 1).to_u64()] == p.term {
+            to
+        } else {
+            output.line_end(p, text, to)
+        },
+    }
+}
+// Where a line ends for the pattern. With `--crlf`, `\n` alone belongs to the line.
+fn bare(p: plan.Plan, text: [u8], from: i64, to: i64) -> i64 {
+    if p.a.crlf && (to - from < 2 || text[(to - 2).to_u64()] != 13) {
+        to
+    } else {
+        output.trimmed(p, text, from, to)
+    }
+}
+fn lines_in(p: plan.Plan, text: [u8]) -> i64 {
+    bytes.count(text, p.term) + (if !text.is_empty() && text[text.len() - 1] != p.term { 1 } else { 0 })
+}
+
+pub fn start(p: plan.Plan, named: bool) -> Search {
+    let binary = !p.a.as_text && !p.a.null_data
+    let convert = binary && (named || p.a.binary)
+    Search {
+        base: 0,
+        at: 0,
+        number: 1,
+        counted: 0,
+        seen: 0,
+        left: 0,
+        shown: false,
+        hole: false,
+        matched: false,
+        count: 0,
+        quit: binary && !convert,
+        convert,
+        parts: !p.mapped,
+        zero: -1,
+    }
+}
+
+// Searches a text that is there as a whole. `file` in app.blood does the others.
+pub fn all_of(p: plan.Plan, mut w: regex.Work, mut out: output.Output, text: [u8], named: bool) -> bool {
+    let s = start(p, named)
+    s.parts = false
+    let zero = s.zero_in(mut out, cut(text, 0, min(PART, len(text))), 0)
+    if zero is .None || !s.quit {
+        s.step(p, mut w, mut out, text)
+    }
+    finish(p, mut out, s)
+}
+
+// How much `rg` reads at once. Whether something is found before a zero depends on it.
+pub const PART: i64 = 64 * KB
+
+pub fn finish(p: plan.Plan, mut out: output.Output, s: Search) -> bool {
+    let standard = p.mode == args.STANDARD && !p.a.quiet
+    if standard && out.zero >= 0 {
+        out.binary(p, s.quit)
+    }
+    if p.stats() {
+        out.stats.files = 1
+        out.stats.found = if out.count > 0 { 1 } else { 0 }
+        out.stats.searched = if !s.parts && s.zero >= 0 && s.zero < s.base + s.at {
+            s.zero
+        } else {
+            s.base + s.at
+        }
+        out.stats.printed = out.gone + len(out.text) - out.start - out.marks
+    }
+    if standard  {
+        return out.count > 0
+    }
+    if out.zero >= 0 && s.quit {
+        // Nobody knows what else is in the file.
+        return p.mode == args.FILES_WITHOUT
+    }
+    if !p.a.quiet {
+        match p.mode {
+            args.COUNT => {
+                if out.count > 0 || p.a.include_zero {
+                    out.line_for(p, out.count)
+                }
+            }
+            args.COUNT_MATCHES => {
+                if out.count > 0 || p.a.include_zero {
+                    out.line_for(p, out.stats.matches)
+                }
+            }
+            args.FILES_WITH => {
+                if out.count > 0 {
+                    out.line_for(p, -1)
+                }
+            }
+            args.FILES_WITHOUT => {
+                if out.count == 0 {
+                    out.line_for(p, -1)
+                }
+            }
+            _ => (),
+        }
+    }
+    if p.mode == args.FILES_WITHOUT {
+        out.count == 0
+    } else {
+        out.count > 0
+    }
+}

@@ -1,0 +1,622 @@
+// The command line. The flags are the ones of `rg`, and so are their meanings. `src/args.water`
+namespace args
+
+pub const STANDARD: i64 = 0
+pub const FILES_WITH: i64 = 1
+pub const FILES_WITHOUT: i64 = 2
+pub const COUNT: i64 = 3
+pub const COUNT_MATCHES: i64 = 4
+pub const LIST_FILES: i64 = 6
+pub const LIST_TYPES: i64 = 7
+pub const VERSION: i64 = 11
+
+@derive(Copy, Eq)
+pub enum Case {
+    Exact,
+    Ignore,
+    Smart,
+}
+
+@derive(Copy, Eq)
+pub enum When {
+    Auto,
+    Never,
+    Always,
+}
+
+const NO_SORT: str = ""
+
+pub struct Wrong {
+    msg: Vec<u8>,
+}
+pub fn wrong(move msg: Vec<u8>) -> Wrong {
+    Wrong { msg }
+}
+
+pub struct Change {
+    how: How,
+    text: Vec<u8>,
+}
+// What happens to a file type
+@derive(Copy)
+pub enum How {
+    Clear,
+    Add,
+    Select,
+    Negate,
+}
+
+// `file` is set for a pattern from `-f`.
+pub struct Source {
+    text: Vec<u8>,
+    file: bool,
+}
+
+pub struct Args {
+    rest: Vec<Vec<u8>>,
+    patterns: Vec<Source>,
+    // What the program does
+    mode: i64,
+    // Lines around a match
+    after: Option<i64>,
+    before: Option<i64>,
+    around: i64, // -C, which -A and -B override
+    all_lines: bool,
+    // The pattern
+    case: Case,
+    fixed: bool,
+    invert: bool,
+    unicode: bool,
+    dot_all: bool,
+    whole_line: bool,
+    whole_word: bool,
+    multiline: bool,
+    stop_on_nonmatch: bool,
+    crlf: bool,
+    null_data: bool,
+    size_limit: i64,
+    // The files
+    binary: bool,
+    as_text: bool,
+    encoding: Vec<u8>,
+    follow: bool,
+    globs: Vec<Vec<u8>>,
+    iglobs: Vec<Vec<u8>>,
+    globs_no_case: bool,
+    hidden: bool,
+    ignore_files: Vec<Vec<u8>>,
+    ignore_no_case: bool,
+    max_depth: i64,
+    max_filesize: i64,
+    mmap: When, // files as a whole or in parts, which changes where zeros are looked for
+    no_dot: bool,
+    no_exclude: bool,
+    no_files: bool,
+    no_global: bool,
+    no_parent: bool,
+    no_vcs: bool,
+    no_git: bool,
+    unrestricted: i64,
+    one_file_system: bool,
+    types: Vec<Change>,
+    // The output
+    byte_offset: bool,
+    color: When,
+    colors: Vec<Vec<u8>>,
+    column: Option<bool>,
+    separator: Option<Vec<u8>>,
+    field_context: Vec<u8>,
+    field_match: Vec<u8>,
+    heading: Option<bool>,
+    include_zero: bool,
+    line_buffered: bool,
+    line_number: Option<bool>,
+    max_columns: i64,
+    max_columns_preview: bool,
+    max_count: i64,
+    null: bool,
+    only_matching: bool,
+    path_separator: Vec<u8>,
+    quiet: bool,
+    replace: Option<Vec<u8>>,
+    sort: Vec<u8>,
+    reverse: bool,
+    stats: bool,
+    trim: bool,
+    vimgrep: bool,
+    with_filename: Option<bool>,
+    // The program itself
+    no_config: bool,
+    no_ignore_messages: bool,
+    no_messages: bool,
+    threads: i64,
+    split_files: bool, // not in `rg`
+}
+fn Args.new() -> Args {
+    Args {
+        rest: [],
+        patterns: [],
+        mode: STANDARD,
+        after: .None,
+        before: .None,
+        around: -1,
+        all_lines: false,
+        case: Case.Exact,
+        fixed: false,
+        invert: false,
+        unicode: true,
+        dot_all: false,
+        whole_line: false,
+        whole_word: false,
+        multiline: false,
+        stop_on_nonmatch: false,
+        crlf: false,
+        null_data: false,
+        size_limit: -1,
+        binary: false,
+        as_text: false,
+        encoding: owned(b"auto"),
+        follow: false,
+        globs: [],
+        iglobs: [],
+        globs_no_case: false,
+        hidden: false,
+        ignore_files: [],
+        ignore_no_case: false,
+        max_depth: -1,
+        max_filesize: -1,
+        mmap: When.Auto,
+        no_dot: false,
+        no_exclude: false,
+        no_files: false,
+        no_global: false,
+        no_parent: false,
+        no_vcs: false,
+        no_git: false,
+        unrestricted: 0,
+        one_file_system: false,
+        types: [],
+        byte_offset: false,
+        color: When.Auto,
+        colors: [],
+        column: .None,
+        separator: .Some(owned(b"--")),
+        field_context: owned(b"-"),
+        field_match: owned(b":"),
+        heading: .None,
+        include_zero: false,
+        line_buffered: false,
+        line_number: .None,
+        max_columns: 0,
+        max_columns_preview: false,
+        max_count: -1,
+        null: false,
+        only_matching: false,
+        path_separator: [],
+        quiet: false,
+        replace: .None,
+        sort: owned(NO_SORT),
+        reverse: false,
+        stats: false,
+        trim: false,
+        vimgrep: false,
+        with_filename: .None,
+        no_config: false,
+        no_ignore_messages: false,
+        no_messages: false,
+        threads: 0,
+        split_files: false,
+    }
+}
+
+// The lines of `command Args:`. In Water, a macro makes the code that reads them from the same table.
+pub enum Read {
+    Does(fn(mut Args, cli.Given)),
+    May(fn(mut Args, cli.Given) -> Result<(), cli.UsageErr>),
+}
+// `names` is `-p --port`, or nothing for the rest. `off` turns it off again. A `value` is followed by one.
+pub struct Spec { names: str, off: str, value: bool, read: Read }
+
+fn switch(move names: str, move off: str, read: fn(mut Args, cli.Given)) -> Spec { Spec { names, off, value: false, read: Read.Does(read) } }
+fn on(move names: str, read: fn(mut Args, cli.Given)) -> Spec { Spec { names, off: "", value: false, read: Read.Does(read) } }
+fn try_on(move names: str, read: fn(mut Args, cli.Given) -> Result<(), cli.UsageErr>) -> Spec { Spec { names, off: "", value: false, read: Read.May(read) } }
+fn value(move names: str, read: fn(mut Args, cli.Given)) -> Spec { Spec { names, off: "", value: true, read: Read.Does(read) } }
+fn try_value(move names: str, read: fn(mut Args, cli.Given) -> Result<(), cli.UsageErr>) -> Spec { Spec { names, off: "", value: true, read: Read.May(read) } }
+// What `wgrep` has and this translation does not
+fn left_out(move names: str) -> Spec { try_on(names, { _, _ => .Err(cli.mistaken(owned(b"this translation does not have it"))) }) }
+fn left_out_value(move names: str) -> Spec { try_value(names, { _, _ => .Err(cli.mistaken(owned(b"this translation does not have it"))) }) }
+
+fn specs() -> Vec<Spec> {
+    [
+        value("", { s, g => s.rest.push(owned(g.value)) }),
+        value("-e --regexp", { s, g =>
+            s.patterns.push(Source {
+                text: owned(g.value),
+                file: false
+            })
+        }),
+        value("-f --file", { s, g =>
+            s.patterns.push(Source {
+                text: owned(g.value),
+                file: true
+            })
+        }),
+        // What the program does
+        on("-c --count", { s, _ => set_mode(mut s, COUNT) }),
+        on("--count-matches", { s, _ => set_mode(mut s, COUNT_MATCHES) }),
+        on("--files", { s, _ => set_mode(mut s, LIST_FILES) }),
+        on("-l --files-with-matches", { s, _ => set_mode(mut s, FILES_WITH) }),
+        on("--files-without-match", { s, _ => set_mode(mut s, FILES_WITHOUT) }),
+        left_out("--json"),
+        on("--no-json", { _, _ => () }),
+        on("--type-list", { s, _ => set_mode(mut s, LIST_TYPES) }),
+        left_out("-h"),
+        left_out("--help"),
+        on("-V --version", { s, _ => set_mode(mut s, VERSION) }),
+        left_out("--pcre2-version"),
+        left_out_value("--generate"),
+        // Lines around a match
+        try_value("-A --after-context", { s, g => try {
+            let n = number(g.value)?
+            s.all_lines = false
+            s.after = .Some(n)
+        } }),
+        try_value("-B --before-context", { s, g => try {
+            let n = number(g.value)?
+            s.all_lines = false
+            s.before = .Some(n)
+        } }),
+        try_value("-C --context", { s, g => try {
+            let n = number(g.value)?
+            s.all_lines = false
+            s.around = n
+        } }),
+        on("--passthru --passthrough", { s, _ =>
+            s.all_lines = true
+            s.after = .None
+            s.before = .None
+            s.around = -1
+        }),
+        // The pattern
+        on("-s --case-sensitive", { s, _ => s.case = Case.Exact }),
+        on("-i --ignore-case", { s, _ => s.case = Case.Ignore }),
+        on("-S --smart-case", { s, _ => s.case = Case.Smart }),
+        switch("-F --fixed-strings", "--no-fixed-strings", { s, g => s.fixed = !g.off }),
+        switch("-v --invert-match", "--no-invert-match", { s, g => s.invert = !g.off }),
+        switch("--unicode --pcre2-unicode", "--no-unicode --no-pcre2-unicode", { s, g => s.unicode = !g.off }),
+        switch("--multiline-dotall", "--no-multiline-dotall", { s, g => s.dot_all = !g.off }),
+        on("-x --line-regexp", { s, _ =>
+            s.whole_line = true
+            s.whole_word = false
+        }),
+        on("-w --word-regexp", { s, _ =>
+            s.whole_word = true
+            s.whole_line = false
+        }),
+        on("-U --multiline", { s, _ =>
+            s.multiline = true
+            s.stop_on_nonmatch = false
+        }),
+        on("--no-multiline", { s, _ => s.multiline = false }),
+        on("--stop-on-nonmatch", { s, _ =>
+            s.stop_on_nonmatch = true
+            s.multiline = false
+        }),
+        on("--crlf", { s, _ =>
+            s.crlf = true
+            s.null_data = false
+        }),
+        on("--no-crlf", { s, _ => s.crlf = false }),
+        on("--null-data", { s, _ =>
+            s.null_data = true
+            s.crlf = false
+        }),
+        try_value("--engine", { _, g => try { engine_of(g.value)? } }),
+        left_out("-P --pcre2"),
+        left_out("--auto-hybrid-regex"),
+        on("--no-pcre2 --no-auto-hybrid-regex", { _, _ => () }),
+        try_value("--regex-size-limit", { s, g => try { s.size_limit = size(g.value)? } }),
+        try_value("--dfa-size-limit", { _, g => try { let _ = size(g.value)? } }),
+        // The files
+        on("--binary", { s, _ =>
+            s.binary = true
+            s.as_text = false
+        }),
+        on("-a --text", { s, _ =>
+            s.as_text = true
+            s.binary = false
+        }),
+        on("--no-binary --no-text", { s, _ =>
+            s.as_text = false
+            s.binary = false
+        }),
+        Spec {
+            names: "-E --encoding",
+            off: "--no-encoding",
+            value: true,
+            read: Read.May({ s, g => try { s.encoding = if g.off { owned(b"auto") } else { encoding_of(g.value)? } } }),
+        },
+        switch("-L --follow", "--no-follow", { s, g => s.follow = !g.off }),
+        value("-g --glob", { s, g => s.globs.push(owned(g.value)) }),
+        value("--iglob", { s, g => s.iglobs.push(owned(g.value)) }),
+        switch("--glob-case-insensitive", "--no-glob-case-insensitive", { s, g => s.globs_no_case = !g.off }),
+        switch("-. --hidden", "--no-hidden", { s, g => s.hidden = !g.off }),
+        value("--ignore-file", { s, g => s.ignore_files.push(owned(g.value)) }),
+        switch("--ignore-file-case-insensitive", "--no-ignore-file-case-insensitive", { s, g => s.ignore_no_case = !g.off }),
+        try_value("-d --max-depth --maxdepth", { s, g => try { s.max_depth = number(g.value)? } }),
+        try_value("--max-filesize", { s, g => try { s.max_filesize = size(g.value)? } }),
+        on("--mmap", { s, _ => s.mmap = When.Always }),
+        on("--no-mmap", { s, _ => s.mmap = When.Never }),
+        switch("--no-ignore-dot", "--ignore-dot", { s, g => s.no_dot = !g.off }),
+        switch("--no-ignore-exclude", "--ignore-exclude", { s, g => s.no_exclude = !g.off }),
+        switch("--no-ignore-files", "--ignore-files", { s, g => s.no_files = !g.off }),
+        switch("--no-ignore-global", "--ignore-global", { s, g => s.no_global = !g.off }),
+        switch("--no-ignore-parent", "--ignore-parent", { s, g => s.no_parent = !g.off }),
+        switch("--no-ignore-vcs", "--ignore-vcs", { s, g => s.no_vcs = !g.off }),
+        switch("--no-require-git", "--require-git", { s, g => s.no_git = !g.off }),
+        on("--no-ignore", { s, _ => no_ignore(mut s, true) }),
+        on("--ignore", { s, _ => no_ignore(mut s, false) }),
+        try_on("-u --unrestricted", { s, _ => try {
+            s.unrestricted += 1
+            match s.unrestricted {
+                1 => no_ignore(mut s, true),
+                2 => s.hidden = true,
+                3 => {
+                    s.binary = true
+                    s.as_text = false
+                }
+                _ => fail cli.mistaken(owned(b"flag can only be repeated up to 3 times")),
+            }
+        } }),
+        switch("--one-file-system", "--no-one-file-system", { s, g => s.one_file_system = !g.off }),
+        value("-t --type", { s, g =>
+            s.types.push(Change {
+                how: How.Select,
+                text: owned(g.value)
+            })
+        }),
+        value("-T --type-not", { s, g =>
+            s.types.push(Change {
+                how: How.Negate,
+                text: owned(g.value)
+            })
+        }),
+        value("--type-add", { s, g =>
+            s.types.push(Change {
+                how: How.Add,
+                text: owned(g.value)
+            })
+        }),
+        value("--type-clear", { s, g =>
+            s.types.push(Change {
+                how: How.Clear,
+                text: owned(g.value)
+            })
+        }),
+        left_out_value("--pre"),
+        on("--no-pre", { _, _ => () }),
+        left_out("-z --search-zip"),
+        on("--no-search-zip", { _, _ => () }),
+        left_out_value("--pre-glob"),
+        // The output
+        switch("-b --byte-offset", "--no-byte-offset", { s, g => s.byte_offset = !g.off }),
+        try_value("--color", { s, g => try { s.color = when(g.value)? } }),
+        value("--colors", { s, g => s.colors.push(owned(g.value)) }),
+        switch("--column", "--no-column", { s, g => s.column = .Some(!g.off) }),
+        value("--context-separator", { s, g => s.separator = .Some(unescape(g.value)) }),
+        on("--no-context-separator", { s, _ => s.separator = .None }),
+        value("--field-context-separator", { s, g => s.field_context = unescape(g.value) }),
+        value("--field-match-separator", { s, g => s.field_match = unescape(g.value) }),
+        switch("--heading", "--no-heading", { s, g => s.heading = .Some(!g.off) }),
+        left_out_value("--hostname-bin"),
+        left_out_value("--hyperlink-format"),
+        switch("--include-zero", "--no-include-zero", { s, g => s.include_zero = !g.off }),
+        switch("--line-buffered", "--no-line-buffered --block-buffered --no-block-buffered", { s, g => s.line_buffered = !g.off }),
+        switch("-n --line-number", "-N --no-line-number", { s, g => s.line_number = .Some(!g.off) }),
+        try_value("-M --max-columns", { s, g => try { s.max_columns = number(g.value)? } }),
+        switch("--max-columns-preview", "--no-max-columns-preview", { s, g => s.max_columns_preview = !g.off }),
+        try_value("-m --max-count", { s, g => try { s.max_count = number(g.value)? } }),
+        switch("-0 --null", "", { s, g => s.null = !g.off }),
+        switch("-o --only-matching", "", { s, g => s.only_matching = !g.off }),
+        try_value("--path-separator", { s, g => try { s.path_separator = one_byte(g.value)? } }),
+        on("-p --pretty", { s, _ =>
+            s.color = When.Always
+            s.heading = .Some(true)
+            s.line_number = .Some(true)
+        }),
+        switch("-q --quiet", "", { s, g => s.quiet = !g.off }),
+        value("-r --replace", { s, g => s.replace = .Some(owned(g.value)) }),
+        try_value("--sort", { s, g => try {
+            s.sort = order_of(g.value)?
+            s.reverse = false
+        } }),
+        try_value("--sortr", { s, g => try {
+            s.sort = order_of(g.value)?
+            s.reverse = true
+        } }),
+        on("--sort-files", { s, _ =>
+            s.sort = owned(b"path")
+            s.reverse = false
+        }),
+        on("--no-sort-files", { s, _ => s.sort = owned(NO_SORT) }),
+        switch("--stats", "--no-stats", { s, g => s.stats = !g.off }),
+        switch("--trim", "--no-trim", { s, g => s.trim = !g.off }),
+        switch("--vimgrep", "", { s, g => s.vimgrep = !g.off }),
+        switch("-H --with-filename", "-I --no-filename", { s, g => s.with_filename = .Some(!g.off) }),
+        // The program itself
+        switch("--no-config", "", { s, g => s.no_config = !g.off }),
+        switch("--no-ignore-messages", "--ignore-messages", { s, g => s.no_ignore_messages = !g.off }),
+        switch("--no-messages", "--messages", { s, g => s.no_messages = !g.off }),
+        try_value("-j --threads", { s, g => try { s.threads = number(g.value)? } }),
+        switch("--split-files", "--no-split-files", { s, g => s.split_files = !g.off }),
+        on("--debug --trace", { _, _ => () }),
+    ]
+}
+
+fn read(given: [Vec<u8>]) -> Args fails { cli.UsageErr } {
+    let all: Vec<Spec> = specs()
+    let scanned: cli.Scanned = cli.scan(all, given)
+    let out: Args = Args.new()
+    for one in scanned.given {
+        match all[one.spec.to_u64()].read {
+            Read.Does(f) => f(mut out, one),
+            Read.May(f) => match f(mut out, one) {
+                .Ok(_) => (),
+                .Err(e) => fail cli.explained(e, one),
+            },
+        }
+    }
+    if scanned.stop is .Some(stop) { fail stop.clone() }
+    out
+}
+pub fn parse(given: [Vec<u8>]) -> Args fails { Wrong } {
+    match try read(given) {
+        .Ok(a) => a,
+        .Err(e) => fail wrong(match e.kind {
+            cli.Fault.Unknown => cat([b"unrecognized flag ", e.flag]),
+            cli.Fault.NoValue => cat([b"missing value for flag ", e.flag, b": missing argument for option '", e.flag, b"'"]),
+            cli.Fault.ExtraValue => {
+                let shown = replaced(replaced(e.value, b"\\", b"\\\\"), b"\"", b"\\\"")
+                cat([b"invalid CLI arguments: unexpected argument for option '", e.flag, b"': \"", shown, b"\""])
+            }
+            cli.Fault.BadValue => cat([b"error parsing flag ", e.flag, b": ", e.reason]),
+        }),
+    }
+}
+
+// The last one counts, but nothing replaces the version.
+fn set_mode(mut a: Args, m: i64) {
+    if m >= VERSION || a.mode < VERSION {
+        a.mode = m
+    }
+}
+
+fn no_ignore(mut a: Args, on: bool) {
+    a.no_dot = on
+    a.no_exclude = on
+    a.no_global = on
+    a.no_parent = on
+    a.no_vcs = on
+}
+
+fn number(s: [u8]) -> i64 fails { cli.UsageErr } {
+    if s.is_empty() {
+        fail cli.mistaken(owned(b"value is not a valid number: cannot parse integer from empty string"))
+    }
+    let n = parse_int(s) ?? -1
+    if n < 0 {
+        fail cli.mistaken(owned(b"value is not a valid number: invalid digit found in string"))
+    }
+    n
+}
+// A number of bytes, such as `10K`
+fn size(s: [u8]) -> i64 fails { cli.UsageErr } {
+    let by = match (if s.is_empty() { 0 } else { s[s.len() - 1] }) {
+        75 => KB,
+        77 => MB,
+        71 => GB,
+        _ => 1,
+    }
+    let n = parse_int(if by > 1 { cut(s, 0, len(s) - 1) } else { s }) ?? -1
+    if n < 0 {
+        fail cli.mistaken(cat([b"invalid size: invalid format for size '", s, b"', which should be a non-empty sequence of digits followed by an optional 'K', 'M' or 'G' suffix"]))
+    }
+    if n > std.i64.MAX / by {
+        fail cli.mistaken(cat([b"size '", s, b"' is too large"]))
+    }
+    n * by
+}
+
+fn no_choice(s: [u8]) -> cli.UsageErr {
+    cli.mistaken(cat([b"choice '", s, b"' is unrecognized"]))
+}
+fn when(s: [u8]) -> When fails { cli.UsageErr } {
+    if same(s, b"never") {
+        When.Never
+    } else if same(s, b"auto") {
+        When.Auto
+    } else if same(s, b"always") || same(s, b"ansi") {
+        When.Always
+    } else {
+        fail no_choice(s)
+    }
+}
+fn order_of(s: [u8]) -> Vec<u8> fails { cli.UsageErr } {
+    if same(s, b"none") { return owned(NO_SORT) }
+    for one in ["path", "modified", "accessed", "created"] { if same(s, one) { return owned(s) } }
+    fail no_choice(s)
+}
+// The other engines need PCRE2.
+fn engine_of(s: [u8]) fails { cli.UsageErr } {
+    if same(s, b"pcre2") || same(s, b"auto") { fail cli.mistaken(owned(b"this translation does not have it")) }
+    if !same(s, b"default") { fail cli.mistaken(cat([b"unrecognized regex engine '", s, b"'"])) }
+}
+fn encoding_of(s: [u8]) -> Vec<u8> fails { cli.UsageErr } {
+    encodings.known(s) ?? fail cli.mistaken(cat([b"grep config error: unknown encoding: ", s]))
+}
+fn one_byte(s: [u8]) -> Vec<u8> fails { cli.UsageErr } {
+    let out = unescape(s)
+    if out.len() > 1 {
+        fail cli.mistaken(cat([b"A path separator must be exactly one byte, but the given separator is ", num(len(out)), b" bytes: ", s, b"\nIn some shells on Windows '/' is automatically expanded. Use '//' instead."]))
+    }
+    out
+}
+// `\\t`, `\\x00` and the like
+fn unescape(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        i += 1
+        if c != 92 || i >= s.len() {
+            out.push(c)
+            continue
+        }
+        let e = s[i]
+        i += 1
+        match e {
+            110 => out.push(10),
+            114 => out.push(13),
+            116 => out.push(9),
+            48 => out.push(0),
+            92 => out.push(92),
+            120 => {
+                let n = if i + 2 <= s.len() {
+                    hex(s[i..i + 2])
+                } else {
+                    -1
+                }
+                if n < 0 {
+                    out.push(92)
+                    out.push(120)
+                } else {
+                    out.push(n.to_u8())
+                    i += 2
+                }
+            }
+            _ => {
+                out.push(92)
+                out.push(e)
+            }
+        }
+    }
+    out
+}
+pub fn hex(s: [u8]) -> i64 {
+    let n: i64 = 0
+    for b in s {
+        let c = b.to_i64() | 32
+        let d = if c >= 48 && c <= 57 {
+            c - 48
+        } else if c >= 97 && c <= 102 {
+            c - 87
+        } else {
+            -1
+        }
+        if d < 0 {
+            return -1
+        }
+        n = n * 16 + d
+    }
+    n
+}

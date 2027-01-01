@@ -1,0 +1,213 @@
+// Sets of characters or bytes, as sorted ranges that neither touch nor overlap, and the tables of Unicode. `std/regex_sets.water`
+namespace regex_sets
+
+@derive(Copy, Eq)
+pub struct Range {
+    lo: i64,
+    hi: i64,
+}
+
+pub const MAX: i64 = 0x10ffff
+
+pub fn one(c: i64) -> Vec<Range> {
+    [Range { lo: c, hi: c }]
+}
+
+pub fn tidy(move xs: Vec<Range>) -> Vec<Range> {
+    let out: Vec<Range> = []
+    xs.sort_by { a, b => a.lo.cmp(b.lo) }
+    for r in xs {
+        let n = out.len()
+        if n > 0 && r.lo <= out[n - 1].hi + 1 {
+            out[n - 1].hi = max(out[n - 1].hi, r.hi)
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+// Everything up to `most` that is not in the set
+pub fn negate(xs: [Range], most: i64) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let from: i64 = 0
+    for r in xs {
+        if r.lo > from {
+            out.push(Range {
+                lo: from,
+                hi: r.lo - 1,
+            })
+        }
+        from = r.hi + 1
+    }
+    if from <= most {
+        out.push(Range { lo: from, hi: most })
+    }
+    out
+}
+
+pub fn both(a: [Range], b: [Range]) -> Vec<Range> {
+    let out: Vec<Range> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < a.len() && k < b.len() {
+        let lo = max(a[i].lo, b[k].lo)
+        let hi = min(a[i].hi, b[k].hi)
+        if lo <= hi {
+            out.push(Range { lo, hi })
+        }
+        if a[i].hi < b[k].hi {
+            i += 1
+        } else {
+            k += 1
+        }
+    }
+    out
+}
+
+pub fn without(a: [Range], b: [Range]) -> Vec<Range> {
+    both(a, negate(b, MAX))
+}
+
+pub fn has(xs: [Range], c: i64) -> bool {
+    let lo: u64 = 0
+    let hi = xs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if xs[mid].hi < c {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < xs.len() && xs[lo].lo <= c
+}
+
+// ---- the tables. A line is a name, a colon, and `gap,length` for each range, in base 36. `=name` is another name for one.
+
+// Where that line is, because a view of a constant cannot be returned.
+fn line_of(name: [u8]) -> Option<(i64, i64)> {
+    let all: [u8] = TABLES
+    let start = if starts(all, cat([name, b":"])) { 0 } else { find(all, cat([b"\n", name, b":"]))? + 1 }
+    let from = start + len(name) + 1
+    let to = from + find(tail(all, from), b"\n")?
+    if byte_at(all, from) == '=' { line_of(cut(all, from + 1, to)) } else { .Some((from, to)) }
+}
+
+fn digit(c: u8) -> i64 {
+    c.to_i64() - if c >= 97 { 87 } else { 48 }
+}
+
+// The set with this name, such as `gc=letter`
+pub fn table(name: [u8]) -> Option<Vec<Range>> {
+    let (from, to) = line_of(name)?
+    let line: [u8] = cut(TABLES, from, to)
+    let out: Vec<Range> = []
+    let at: i64 = 0
+    let lo: i64 = 0
+    let n: i64 = 0
+    for i in 0..line.len() + 1 {
+        let c = if i < line.len() { line[i] } else { 32 }
+        if c == 44 {
+            lo = at + n
+            n = 0
+        } else if c == 32 {
+            out.push(Range { lo, hi: lo + n })
+            at = lo + n
+            n = 0
+        } else {
+            n = n * 36 + digit(c)
+        }
+    }
+    .Some(out)
+}
+
+// The set and everything that differs from something in it only by case
+pub fn fold(xs: [Range], unicode: bool) -> Vec<Range> {
+    let out = xs.to_vec()
+    for r in both(xs, [Range { lo: 65, hi: 90 }]) {
+        out.push(Range {
+            lo: r.lo + 32,
+            hi: r.hi + 32,
+        })
+    }
+    for r in both(xs, [Range { lo: 97, hi: 122 }]) {
+        out.push(Range {
+            lo: r.lo - 32,
+            hi: r.hi - 32,
+        })
+    }
+    if !unicode {
+        return tidy(out)
+    }
+    // Only K, S and their relatives lead out of ASCII.
+    if xs.is_empty() || xs[xs.len() - 1].hi < 128 {
+        let sorted = out.clone()
+        sorted.sort_by { a, b => a.lo.cmp(b.lo) }
+        if has(sorted, 107) {
+            out.push(Range {
+                lo: 0x212a,
+                hi: 0x212a,
+            })
+        }
+        if has(xs, 115) || has(xs, 83) {
+            out.push(Range {
+                lo: 0x17f,
+                hi: 0x17f,
+            })
+        }
+        return tidy(out)
+    }
+    let (from, to) = line_of(b"fold") ?? (0, 0)
+    let line: [u8] = cut(TABLES, from, to)
+    let group: Vec<i64> = []
+    let n: i64 = 0
+    for i in 0..line.len() + 1 {
+        let c = if i < line.len() { line[i] } else { 32 }
+        if c != 44 && c != 32 {
+            n = n * 36 + digit(c)
+            continue
+        }
+        group.push(n)
+        n = 0
+        if c == 44 {
+            continue
+        }
+        if group.any({ x => has(xs, x) }) {
+            for x in group {
+                out.push(Range { lo: x, hi: x })
+            }
+        }
+        group.clear()
+    }
+    tidy(out)
+}
+
+// The set for `\p{name}`
+pub fn property(name: [u8]) -> Option<Vec<Range>> {
+    let low = lower(name)
+    let key: Vec<u8> = []
+    let value: Vec<u8> = []
+    for i in 0..low.len() {
+        let c = low[i]
+        if c == 61 || c == 58 {
+            key = move value
+            value = []
+        } else if c != 32 && c != 95 && c != 45 {
+            value.push(c)
+        }
+    }
+    if same(key, b"gc") || same(key, b"generalcategory") { return table(cat([b"gc=", value])) }
+    if same(key, b"sc") || same(key, b"script") { return table(cat([b"sc=", value])) }
+    if same(key, b"scx") || same(key, b"scriptextensions") { return table(cat([b"scx=", value])) }
+    if key.len() > 0 { return .None }
+    if same(value, b"any") { return .Some([Range { lo: 0, hi: MAX }]) }
+    if same(value, b"ascii") { return .Some([Range { lo: 0, hi: 127 }]) }
+    if same(value, b"assigned") { return .Some(negate(table(b"gc=unassigned")?, MAX)) }
+    let category = table(cat([b"gc=", value]))
+    // These three are categories here, although properties have the same short names.
+    if same(value, b"cf") || same(value, b"sc") || same(value, b"lc") || category is .Some(_) { return category }
+    let property = table(cat([b"p=", value]))
+    if property is .Some(_) { return property }
+    table(cat([b"sc=", value]))
+}

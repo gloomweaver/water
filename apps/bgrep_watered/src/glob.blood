@@ -1,0 +1,502 @@
+// File name patterns: `*.rs`, `src/**/*.[ch]`, `{a,b}?`. `src/glob.water`
+namespace glob
+
+const BYTE: i64 = 0
+const ONE: i64 = 1; // `?`: any byte but `/`
+const STAR: i64 = 2; // any number of them
+const DIRS_BEFORE: i64 = 3; // `**/` at the start
+const DIRS_BETWEEN: i64 = 4; // `/**/`
+const DIRS_AFTER: i64 = 5; // `/**` at the end
+const CLASS: i64 = 6
+const CHOICE: i64 = 7
+
+struct Token {
+    kind: i64,
+    c: i64,
+    pairs: Vec<i64>, // from, to, from, to
+    not: bool,
+    options: Vec<Vec<Token>>,
+}
+fn token(kind: i64) -> Token {
+    Token { kind, c: 0, pairs: [], not: false, options: [] }
+}
+fn byte(c: i64) -> Token {
+    Token { kind: BYTE, c, pairs: [], not: false, options: [] }
+}
+
+pub struct BadGlob {
+    msg: Vec<u8>,
+}
+fn bad(move msg: Vec<u8>) -> BadGlob {
+    BadGlob { msg }
+}
+
+// How to compare, the quick ways first
+const NAME: i64 = 0; // the whole text
+const ENDING: i64 = 1; // what the name ends with
+const PART: i64 = 2; // what the name has somewhere
+const TOKENS: i64 = 3
+
+pub struct Glob {
+    how: i64,
+    text: Vec<u8>, // for TOKENS, what it starts with
+    tokens: Vec<Token>,
+    case: bool,
+    slash: bool, // whether `*` and `?` may be a `/`
+}
+pub fn Glob.fits(me: Glob, s: [u8]) -> bool {
+    let low: Vec<u8> = if me.case { lower(s) } else { [] }
+    let t: [u8] = if me.case { low } else { s }
+    match me.how {
+        NAME => same(t, me.text),
+        ENDING => ends(t, me.text),
+        PART => has(t, me.text),
+        _ => {
+            starts(t, me.text)
+                && fit(me.tokens, len(me.text), t, len(me.text), me.slash)
+        }
+    }
+}
+
+fn fit(ts: [Token], from: i64, s: [u8], at: i64, slash: bool) -> bool {
+    let t = from
+    let i = at
+    while t < len(ts) {
+        let x = ts[t.to_u64()]
+        let more = i < len(s)
+        match x.kind {
+            BYTE => {
+                if !more || s[i.to_u64()].to_i64() != x.c {
+                    return false
+                }
+                i += 1
+            }
+            ONE => {
+                if !more || s[i.to_u64()] == 47 && !slash {
+                    return false
+                }
+                i += 1
+            }
+            CLASS => {
+                if !more || s[i.to_u64()] == 47 && !slash {
+                    return false
+                }
+                let c = s[i.to_u64()].to_i64()
+                let hit = false
+                for k in 0..x.pairs.len() / 2 {
+                    hit = hit || x.pairs[k * 2] <= c && c <= x.pairs[k * 2 + 1]
+                }
+                if hit == x.not {
+                    return false
+                }
+                i += 1
+            }
+            STAR => {
+                while true {
+                if fit(ts, t + 1, s, i, slash) {
+                    return true
+                }
+                if i >= len(s) || s[i.to_u64()] == 47 && !slash {
+                    return false
+                }
+                i += 1
+            }
+            }
+            DIRS_BEFORE => {
+                if fit(ts, t + 1, s, i, slash) {
+                    return true
+                }
+                while i < len(s) {
+                    i += 1
+                    if s[(i - 1).to_u64()] == 47 && fit(ts, t + 1, s, i, slash) {
+                        return true
+                    }
+                }
+                return false
+            }
+            DIRS_BETWEEN => {
+                if !more || s[i.to_u64()] != 47 {
+                    return false
+                }
+                while i < len(s) {
+                    i += 1
+                    if s[(i - 1).to_u64()] == 47 && fit(ts, t + 1, s, i, slash) {
+                        return true
+                    }
+                }
+                return false
+            }
+            DIRS_AFTER => return more && s[i.to_u64()] == 47,
+            _ => {
+                for o in x.options {
+                    let all = o.clone()
+                    for k in t + 1..len(ts) {
+                        all.push(ts[k.to_u64()].clone())
+                    }
+                    if fit(all, 0, s, i, slash) {
+                        return true
+                    }
+                }
+                return false
+            }
+        }
+        t += 1
+    }
+    i == len(s)
+}
+
+struct Reader {
+    s: Vec<u8>,
+    i: i64,
+    loose: bool, // whether a `[` without its `]` stands for itself
+}
+fn Reader.peek(me: Reader) -> i64 {
+    if me.i < len(me.s) {
+        me.s[me.i.to_u64()].to_i64()
+    } else {
+        -1
+    }
+}
+// Until the end, or `,` or a closing brace inside of `{ }`
+fn Reader.tokens(mut me: Reader, depth: i64) -> Vec<Token> fails { BadGlob } {
+    let out: Vec<Token> = []
+    while true {
+        let c = me.peek()
+        if c < 0 || depth > 0 && (c == 44 || c == 125) {
+            break
+        }
+        let start = me.i
+        me.i += 1
+        match c {
+            63 => out.push(token(ONE)),
+            42 => me.star(mut out, start, depth),
+            91 => {
+                let x = me.class()?
+                out.push(move x)
+            }
+            123 => out.push(me.choice(depth)?),
+            125 => {
+                fail bad(owned(b"unopened alternate group; missing '{' (maybe escape '}' with '[}]'?)"))
+            }
+            92 => {
+                if me.peek() < 0 {
+                    fail bad(owned(b"dangling '\\'"))
+                }
+                out.push(byte(me.peek()))
+                me.i += 1
+            }
+            _ => out.push(byte(c)),
+        }
+    }
+    out
+}
+fn Reader.star(mut me: Reader, mut out: Vec<Token>, start: i64, depth: i64) {
+    if me.peek() != 42 {
+        out.push(token(STAR))
+        return
+    }
+    me.i += 1
+    let next = me.peek()
+    let at_end = next < 0 || depth > 0 && (next == 44 || next == 125)
+    if out.is_empty() {
+        if next < 0 || next == 47 {
+            if next == 47 { me.i += 1 }
+            out.push(token(DIRS_BEFORE))
+            return
+        }
+    } else if me.s[(start - 1).to_u64()] == 47 && (at_end || next == 47) {
+        let last = out[out.len() - 1].kind
+        if next == 47 { me.i += 1 }
+        if last == DIRS_BEFORE || last == DIRS_BETWEEN && next == 47 {
+            return
+        }
+        let _ = out.try_pop()
+        out.push(token(if at_end { DIRS_AFTER } else { DIRS_BETWEEN }))
+        return
+    }
+    out.push(token(STAR))
+}
+fn Reader.class(mut me: Reader) -> Token fails { BadGlob } {
+    let start = me.i
+    let x = token(CLASS)
+    if me.peek() == 33 || me.peek() == 94 {
+        x.not = true
+        me.i += 1
+    }
+    let first = true
+    let open = false
+    while true {
+        let c = me.peek()
+        if c < 0 {
+            if me.loose {
+                me.i = start
+                return byte(91)
+            }
+            fail bad(owned(b"unclosed character class; missing ']'"))
+        }
+        me.i += 1
+        let n = x.pairs.len()
+        if c == 93 && !first {
+            break
+        } else if c == 45 && !first && !open {
+            open = true
+        } else if open {
+            if c < x.pairs[n - 2] {
+                fail bad(cat([b"invalid range; '", byte_text(x.pairs[n - 2]), b"' > '", byte_text(c), b"'"]))
+            }
+            x.pairs[n - 1] = c
+            open = false
+        } else {
+            x.pairs.push(c)
+            x.pairs.push(c)
+        }
+        first = false
+    }
+    if open {
+        x.pairs.push(45)
+        x.pairs.push(45)
+    }
+    x
+}
+fn Reader.choice(mut me: Reader, depth: i64) -> Token fails { BadGlob } {
+    let x = token(CHOICE)
+    while true {
+        x.options.push(me.tokens(depth + 1)?)
+        let c = me.peek()
+        if c < 0 {
+            fail bad(owned(b"unclosed alternate group; missing '}' (maybe escape '{' with '[{]'?)"))
+        }
+        me.i += 1
+        if c == 125 {
+            break
+        }
+    }
+    x
+}
+
+fn byte_text(c: i64) -> Vec<u8> {
+    [c.to_u8()]
+}
+fn plain(ts: [Token]) -> Option<Vec<u8>> {
+    let b: Vec<u8> = []
+    for t in ts {
+        if t.kind != BYTE {
+            return .None
+        }
+        b.push(t.c.to_u8())
+    }
+    .Some(b)
+}
+
+pub fn new(pattern: [u8], case: bool, slash: bool, loose: bool) -> Glob fails { BadGlob } {
+    let p: Vec<u8> = if case {
+        lower(pattern)
+    } else {
+        owned(pattern)
+    }
+    let r = Reader { s: move p, i: 0, loose }
+    let ts = r.tokens(0)?
+    if plain(ts) is .Some(all) {
+        return Glob {
+            how: NAME,
+            text: move all,
+            tokens: [],
+            case,
+            slash: false,
+        }
+    }
+    if ts[0].kind == STAR && slash {
+        if plain(ts[1..]) is .Some(rest) {
+            return Glob {
+                how: ENDING,
+                text: move rest,
+                tokens: [],
+                case,
+                slash: false,
+            }
+        }
+        let middle: Option<Vec<u8>> = if ts[ts.len() - 1].kind == STAR && ts.len() > 2 {
+            plain(ts[1..ts.len() - 1])
+        } else {
+            .None
+        }
+        if middle is .Some(part) {
+            return Glob {
+                how: PART,
+                text: move part,
+                tokens: [],
+                case,
+                slash: false,
+            }
+        }
+    }
+    let n: u64 = 0
+    while ts[n].kind == BYTE {
+        n += 1
+    }
+    Glob {
+        how: TOKENS,
+        text: plain(ts[0..n]) ?? [],
+        tokens: move ts,
+        case,
+        slash,
+    }
+}
+
+// ---- a list of globs as in `.gitignore`, where the last one that fits decides
+
+@derive(Copy, Eq)
+pub enum Answer {
+    None, // no glob fits
+    Ignore,
+    Keep,
+}
+
+struct Rule {
+    glob: Glob,
+    keep: bool, // it began with `!`
+    only_dirs: bool,
+    name: bool, // it is only about the last part of a path
+}
+
+pub struct Rules {
+    all: Vec<Rule>,
+    keeps: i64,
+    // Which rules are about texts with a certain last byte, and the others. So a name is only compared with a few.
+    by_last: Vec<Vec<i64>>,
+    others: Vec<i64>,
+}
+pub fn Rules.new() -> Rules { Rules { all: [], keeps: 0, by_last: [], others: [] } }
+pub fn Rules.is_empty(me: Rules) -> bool {
+    me.all.is_empty()
+}
+pub fn Rules.add(mut me: Rules, text: [u8], case: bool, loose: bool) fails { BadGlob } {
+    if starts(text, b"#") {
+        return
+    }
+    let line: [u8] = if ends(text, b"\\ ") {
+        text
+    } else {
+        trim_end(text)
+    }
+    if line.is_empty() {
+        return
+    }
+    let keep = false
+    let whole = false
+    if starts(line, b"\\!") || starts(line, b"\\#") {
+        line = tail(line, 1)
+    } else {
+        if starts(line, b"!") {
+            keep = true
+            line = tail(line, 1)
+        }
+        if starts(line, b"/") {
+            line = tail(line, 1)
+            whole = true
+        }
+    }
+    let dirs = ends(line, b"/")
+    if dirs {
+        line = cut(line, 0, len(line) - 1)
+        if ends(line, b"\\") {
+            line = cut(line, 0, len(line) - 1)
+        }
+    }
+    let name = !whole && !has(line, b"/")
+    let line: Vec<u8> = owned(line)
+    if ends(line, b"/**") || name && same(line, b"**") {
+        line.push_bytes(b"/*")
+    }
+    let g = new(line, case, name, loose)?
+    let n = g.text.len()
+    if n > 0 && !case && (g.how == NAME || g.how == ENDING) {
+        if me.by_last.is_empty() {
+            for _ in 0..256 {
+                me.by_last.push([])
+            }
+        }
+        me.by_last[g.text[n - 1].to_u64()].push(len(me.all))
+    } else {
+        me.others.push(len(me.all))
+    }
+    me.all.push(Rule {
+        glob: move g,
+        keep,
+        only_dirs: dirs,
+        name: name && !has(line, b"/"),
+    })
+    if keep { me.keeps += 1 }
+}
+// `path` is relative to the root.
+pub fn Rules.decide(me: Rules, path: [u8], name: [u8], is_dir: bool) -> Answer {
+    let best: i64 = -1
+    if !name.is_empty() && !me.by_last.is_empty() {
+        best = me.last_fit(
+            me.by_last[name[name.len() - 1].to_u64()],
+            -1,
+            path,
+            name,
+            is_dir,
+        )
+    }
+    best = me.last_fit(me.others, best, path, name, is_dir)
+    if best < 0 {
+        Answer.None
+    } else if me.all[best.to_u64()].keep {
+        Answer.Keep
+    } else {
+        Answer.Ignore
+    }
+}
+// The last of these rules that fits, if it comes after `best`
+fn Rules.last_fit(me: Rules, rules: [i64], best: i64, path: [u8], name: [u8], is_dir: bool) -> i64 {
+    let k = rules.len()
+    while k > 0 {
+        k -= 1
+        let i = rules[k]
+        if i <= best {
+            break
+        }
+        let r = me.all[i.to_u64()]
+        if (is_dir || !r.only_dirs) && r.glob.fits(if r.name { name } else { path }) {
+            return i
+        }
+    }
+    best
+}
+
+// The other way round, as for `-g`: `x` is what to take, and `!x` what not. Of files, only what fits is left.
+pub fn Rules.choose(me: Rules, cwd: [u8], shown: [u8], name: [u8], is_dir: bool) -> Answer {
+    match me.decide(relative(cwd, shown), name, is_dir) {
+        Answer.Keep => Answer.Ignore,
+        Answer.Ignore => Answer.Keep,
+        Answer.None => {
+            if len(me.all) > me.keeps && !is_dir {
+                Answer.Ignore
+            } else {
+                Answer.None
+            }
+        }
+    }
+}
+
+pub fn relative(cwd: [u8], shown: [u8]) -> [u8] {
+    if starts(shown, b"./") {
+        return tail(shown, 2)
+    }
+    let n = len(cwd)
+    if starts(shown, b"/") && starts(shown, cwd) && len(shown) > n && shown[n.to_u64()] == 47 {
+        tail(shown, n + 1)
+    } else {
+        shown
+    }
+}
+
+fn trim_end(s: [u8]) -> [u8] {
+    let n = s.len()
+    while n > 0 && (s[n - 1] == 32 || s[n - 1] >= 9 && s[n - 1] <= 13) {
+        n -= 1
+    }
+    s[0..n]
+}
