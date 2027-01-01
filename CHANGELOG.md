@@ -3,10 +3,6 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
-## Unreleased
-
-* `crypto.sha512` and `hmac_sha512` take a fraction of the time on ARM processors that have instructions for SHA-512, such as all of Apple.
-
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.
