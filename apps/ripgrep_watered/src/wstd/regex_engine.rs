@@ -153,12 +153,25 @@ fn fits(place: Int, before: bool, after: bool) -> bool {
 
 // ---- from the tree. Each part is made after what follows it, so that it knows where to go.
 
+// What a large set of characters became: its first state and the one behind its last, the same for its steps, where it starts, and where it leads
+#[derive(Clone)]
+struct Made {
+    set: Vec<Range>,
+    state: Int,
+    states: Int,
+    step: Int,
+    steps: Int,
+    start: Int,
+    next: Int,
+}
+
 struct Builder {
     nfa: Nfa,
     most: Int,
     back: bool, // reads the text from its end
     work: Int,
     shared: HashMap<Str, Int>,
+    made: Vec<Made>, // the first copy of each large set
 }
 impl Builder {
     fn new(most: Int, back: bool) -> Builder {
@@ -178,6 +191,7 @@ impl Builder {
             back,
             work: 0,
             shared: HashMap::new(),
+            made: vec![],
         }
     }
     fn part(&mut self, n: &Node, next: Int) -> Result<Int, TooBig> {
@@ -318,14 +332,74 @@ impl Builder {
         id
     }
     fn characters(&mut self, set: &[Range], next: Int) -> Int {
+        for i in 0..self.made.n() {
+            if self.made[u(i)].set == set {
+                return self.again(i, next);
+            }
+        }
+        let states = self.nfa.states.n();
+        let steps = self.nfa.steps.n();
         let mut all: Vec<Vec<Step>> = vec![];
         for r in set {
             sequences(r.lo, r.hi, &mut all);
         }
-        if self.back {
-            return self.chains(&all, next);
+        let start = if self.back {
+            self.chains(&all, next)
+        } else {
+            self.level(&all, 0, all.n(), 0, next)
+        };
+        // It can be copied if it has nothing in common with what was there before.
+        if set.len() > 8
+            && start >= states
+            && self.nfa.steps[u(steps)..]
+                .iter()
+                .all(|s| s.to == next || s.to >= states)
+        {
+            self.made.push(Made {
+                set: set.to_vec(),
+                state: states,
+                states: self.nfa.states.n(),
+                step: steps,
+                steps: self.nfa.steps.n(),
+                start,
+                next,
+            });
         }
-        self.level(&all, 0, all.n(), 0, next)
+        start
+    }
+    // The same set once more, as in `\w{5}`. Only where it leads is different, so this copies what is there.
+    fn again(&mut self, i: Int, next: Int) -> Int {
+        let m = self.made[u(i)].clone();
+        if m.next == next {
+            return m.start;
+        }
+        let states = self.nfa.states.n() - m.state;
+        let steps = self.nfa.steps.n() - m.step;
+        for k in m.step..m.steps {
+            let s = self.nfa.steps[u(k)];
+            self.nfa.steps.push(Step {
+                lo: s.lo,
+                hi: s.hi,
+                to: if s.to == m.next { next } else { s.to + states },
+            });
+        }
+        for k in m.state..m.states {
+            let s = self.nfa.states[u(k)];
+            self.nfa.add(if s.kind == STEP {
+                State {
+                    kind: STEP,
+                    first: s.first + steps,
+                    count: s.count,
+                }
+            } else {
+                State {
+                    kind: s.kind,
+                    first: s.first + states,
+                    count: s.count + states,
+                }
+            });
+        }
+        m.start + states
     }
     // Backwards the sequences do not share what comes first, so each is a way of its own.
     fn chains(&mut self, all: &[Vec<Step>], next: Int) -> Int {
