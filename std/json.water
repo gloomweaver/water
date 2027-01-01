@@ -654,28 +654,50 @@ macro json(item):
       let whole = Ast.group(ty)
       let value = read_code(ty, "`" + key + "`")
       let optional = is_op(ty[ty.len() - 1], "?")
-      if in_type and not optional:
+      let init = if in_type and not optional then zero_value(ty) else None
+      if in_type and not optional and init is Ast:
+        let has = Ast.ident("has_{field.text()}")
+        starts.push!(quote:
+          var $field: $whole = $init
+        )
+        starts.push!(quote:
+          var $has = false
+        )
+        let missing = "`" + key + "` is missing"
+        ends.push!(quote:
+          return error_at(text, start, $missing) if not $has
+        )
+        arms.push!(quote:
+          $key:
+            $field = $value
+            $has = true
+        )
+      else if in_type and not optional:
         starts.push!(quote:
           var $field: $whole? = None
         )
         let missing = "`" + key + "` is missing"
         ends.push!(quote:
           let $field: $whole = $field else:
-            return error_at(text, t.start, $missing)
+            return error_at(text, start, $missing)
+        )
+        arms.push!(quote:
+          $key:
+            $field = $value
         )
       else:
-        let start = if in_type:
+        let start_val = if in_type:
           quote:
             None
         else:
           Ast.group(default)
         starts.push!(quote:
-          var $field: $whole = $start
+          var $field: $whole = $start_val
         )
-      arms.push!(quote:
-        $key:
-          $field = $value
-      )
+        arms.push!(quote:
+          $key:
+            $field = $value
+        )
       values.push!(quote:
         $field: $field
       )
@@ -686,24 +708,43 @@ macro json(item):
   let read = quote:
     # A text with one object, and nothing after it.
     fn from_json(text: Str) -> Self | JsonErr:
-      var r = Reader()
-      let t = r.next!(text)?
-      let value = $name.read_json(t, r!, text)?
-      r.next!(text)?
+      var pos = skip_ws(text, 0)
+      let value = $name.read_json(text, pos!, 0)?
+      end_doc(text, pos)?
       value
-    # The object that starts with the token `t`.
-    fn read_json(t: Token, r: inout Reader, text: Str) -> Self | JsonErr:
-      return error_at(text, t.start, "expected an object") if t.kind != '\x7b'
-      return error_at(text, t.start, "nested too deeply") if r.open.len() > MAX_DEPTH
+    # The object that starts at `pos`.
+    fn read_json(text: Str, pos: inout Int, depth: Int) -> Self | JsonErr:
+      let start = pos
+      return error_at(text, start, "the text ends too early") if start >= text.len()
+      return error_at(text, start, "expected an object") if text[start] != 123
+      return error_at(text, start, "nested too deeply") if depth >= MAX_DEPTH
+      pos = skip_ws(text, start + 1)
       $..starts
-      while true:
-        let k = r.next!(text)?
-        break if k.kind == '\x7d'
-        let v = r.next!(text)?
-        match unescape(text[k.start..k.end]):
-          $..arms
-          _:
-            pass_over(v, r!, text)?
+      return error_at(text, pos, "the text ends too early") if pos >= text.len()
+      if text[pos] != 125:
+        while true:
+          let ks = pos + 1
+          let ke = scan_plain_key(text, pos!)
+          if ke >= 0:
+            match text[ks..ke]:
+              $..arms
+              _:
+                scan_skip(text, pos!, depth + 1)?
+          else:
+            let k = scan_key(text, pos!)?
+            match k:
+              $..arms
+              _:
+                scan_skip(text, pos!, depth + 1)?
+          pos = skip_ws(text, pos)
+          return error_at(text, pos, "the text ends too early") if pos >= text.len()
+          if text[pos] == 44:
+            pos = skip_ws(text, pos + 1)
+          else if text[pos] == 125:
+            break
+          else:
+            return error_at(text, pos, "expected `,` or the end of this array or object")
+      pos += 1
       $..ends
       $name($..values)
   writer.text!("\x7d")
@@ -754,16 +795,16 @@ fn names_json(item: Ast) -> Ast:
       fn write_json(self, out: inout Str):
         out += self.to_json()
       fn from_json(text: Str) -> Self | JsonErr:
-        var r = Reader()
-        let t = r.next!(text)?
-        let value = $name.read_json(t, r!, text)?
-        r.next!(text)?
+        var pos = skip_ws(text, 0)
+        let value = $name.read_json(text, pos!, 0)?
+        end_doc(text, pos)?
         value
-      fn read_json(t: Token, r: inout Reader, text: Str) -> Self | JsonErr:
-        return error_at(text, t.start, $wrong) if t.kind != 's'
-        match unescape(text[t.start..t.end]):
+      fn read_json(text: Str, pos: inout Int, depth: Int) -> Self | JsonErr:
+        let start = pos
+        let s = scan_enum(text, pos!, $wrong)?
+        match s:
           $..arms
-          _ -> error_at(text, t.start, $wrong)
+          _ -> error_at(text, start + 1, $wrong)
 
 # For `type X = new T`, whose values are written as those of `T`
 fn new_json(item: Ast) -> Ast:
@@ -797,12 +838,13 @@ fn new_json(item: Ast) -> Ast:
       fn write_json(self, out: inout Str):
         $..puts
       fn from_json(text: Str) -> Self | JsonErr:
-        var r = Reader()
-        let t = r.next!(text)?
-        let value = $name.read_json(t, r!, text)?
-        r.next!(text)?
+        var pos = skip_ws(text, 0)
+        let value = $name.read_json(text, pos!, 0)?
+        end_doc(text, pos)?
         value
-      fn read_json(v: Token, r: inout Reader, text: Str) -> Self | JsonErr:
+      fn read_json(text: Str, pos: inout Int, depth: Int) -> Self | JsonErr:
+        # `read_code` is for what stands inside of an object, and here is none.
+        let depth = depth - 1
         $name($read)
 
 fn is_op(x: Ast, s: Str) -> Bool:
@@ -981,18 +1023,34 @@ fn one_text(p: [Ast]) -> Ast:
   quote:
     "{$a}{$b}{$c}{$d}{$e}{$f}{$g}{$h}"
 
-# The value of the type `ty` that starts with the token `v`. `what` is its name in errors.
+# The value of the type `ty` that starts at `pos`, inside of the object or list with the number `depth`. `what` is its name in errors.
 fn read_code(ty: [Ast], what: Str) -> Ast:
   if is_op(ty[ty.len() - 1], "?"):
     let some = read_code(inner(ty), what)
     return quote:
-      if v.kind == '0' then None else $some
+      if scan_null(text, pos!) then None else $some
   let first = ty[0]
   if ty.len() == 1 and first.kind() == "brackets" and first.len() == 1:
-    let of = Ast.group(inner(ty))
-    let one = read_code(inner(ty), "what stands in " + what)
+    let elem = inner(ty)
+    let of = Ast.group(elem)
+    if elem.len() == 1 and elem[0].kind() == "ident":
+      match elem[0].text():
+        "Str":
+          return quote:
+            scan_str_list(text, pos!, depth + 1, $what)?
+        "Int":
+          return quote:
+            scan_int_list(text, pos!, depth + 1, $what)?
+        "Bool" | "F64" | "Duration" | "Json" -> ()
+        _:
+          return quote:
+            scan_struct_list<$of>(text, pos!, depth + 1, $what)?
+    if elem.len() == 3 and elem[0].kind() == "ident" and is_op(elem[1], ".") and elem[2].kind() == "ident":
+      return quote:
+        scan_struct_list<$of>(text, pos!, depth + 1, $what)?
+    let one = read_code(elem, "what stands in " + what)
     return quote:
-      read_items<$of>(v, r!, text, $what, fn(v: Token, r: inout Reader, text: Str) -> $of | JsonErr:
+      scan_items<$of>(text, pos!, depth + 1, $what, fn(text: Str, pos: inout Int, depth: Int) -> $of | JsonErr:
         $one
       )?
   let values = in_map(ty)
@@ -1000,32 +1058,32 @@ fn read_code(ty: [Ast], what: Str) -> Ast:
     let of = Ast.group(values)
     let one = read_code(values, "what stands in " + what)
     return quote:
-      read_map<$of>(v, r!, text, $what, fn(v: Token, r: inout Reader, text: Str) -> $of | JsonErr:
+      scan_map<$of>(text, pos!, depth + 1, $what, fn(text: Str, pos: inout Int, depth: Int) -> $of | JsonErr:
         $one
       )?
   match type_name(ty):
     "Str":
       quote:
-        read_text(v, text, $what)?
+        scan_str(text, pos!, $what)?
     "Bool":
       quote:
-        read_bool(v, text, $what)?
+        scan_bool(text, pos!, $what)?
     "Int":
       quote:
-        read_int(v, text, $what)?
+        scan_int(text, pos!, $what)?
     "Duration":
       quote:
-        read_duration(v, text, $what)?
+        scan_duration(text, pos!, $what)?
     "F64":
       quote:
-        read_float(v, text, $what)?
+        scan_float(text, pos!, $what)?
     "Json":
       quote:
-        build(r!, text, v, r.open.len())?
+        scan_json(text, pos!, depth)?
     _:
       let struct_ = Ast.group(ty)
       quote:
-        $struct_.read_json(v, r!, text)?
+        $struct_.read_json(text, pos!, depth + 1)?
 
 # The type `T` of `Map<Str, T>`, or nothing for other types
 fn in_map(ty: [Ast]) -> [Ast]:
@@ -1040,6 +1098,29 @@ fn in_map(ty: [Ast]) -> [Ast]:
     out.push!(value.at(i))
   out
 
+# A cheap placeholder value for required fields of primitive/list types, avoiding wrapping them in `T?`
+fn zero_value(ty: [Ast]) -> Ast?:
+  let first = ty[0]
+  if ty.len() == 1 and first.kind() == "brackets" and first.len() == 1:
+    return quote:
+      []
+  if ty.len() == 1 and first.kind() == "ident":
+    match first.text():
+      "Str":
+        return quote:
+          ""
+      "Int":
+        return quote:
+          0
+      "Bool":
+        return quote:
+          false
+      "F64":
+        return quote:
+          0.0
+      _ -> ()
+  None
+
 # The name of a type that is not a list, not a map and not optional
 fn type_name(ty: [Ast]) -> Str:
   let last = ty[ty.len() - 1]
@@ -1048,9 +1129,315 @@ fn type_name(ty: [Ast]) -> Str:
     Ast.error(ty[0], "`@json` knows `Str`, `Bool`, `Int`, `F64`, `Duration`, `Json`, structs, `enum`s and `new` types with `@json`, and `[T]`, `T?` and `Map<Str, T>` of these")
   last.text()
 
-fn read_text(t: Token, text: Str, what: Str) -> Str | JsonErr:
-  return error_at(text, t.start, what + " must be a text") if t.kind != 's'
-  unescape(text[t.start..t.end])
+fn skip_ws(text: Str, from: Int) -> Int:
+  let n = text.len()
+  var i = from
+  while i < n:
+    let c = text[i]
+    break if c > 32 or c != 32 and c != 10 and c != 13 and c != 9
+    i += 1
+  i
+
+fn end_doc(text: Str, pos: Int) -> () | JsonErr:
+  let i = skip_ws(text, pos)
+  return error_at(text, i, "text after the end of the document") if i < text.len()
+  ()
+
+# Fast path for an unescaped object key followed by `:`. Returns the end byte offset of the key (inside quotes) and advances `pos` past `:` and whitespace, or returns -1 if escaped or malformed.
+fn scan_plain_key(text: Str, pos: inout Int) -> Int:
+  let n = text.len()
+  return -1 if pos >= n or text[pos] != 34
+  var i = pos + 1
+  while i < n:
+    let c = text[i]
+    if c == 34:
+      let end = i
+      i += 1
+      if i < n and text[i] == 58:
+        pos = skip_ws(text, i + 1)
+        return end
+      let colon = skip_ws(text, i)
+      return -1 if colon >= n or text[colon] != 58
+      pos = skip_ws(text, colon + 1)
+      return end
+    return -1 if c == 92 or c < 32
+    i += 1
+  -1
+
+fn scan_key(text: Str, pos: inout Int) -> Str | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  if text[pos] != 34:
+    let c = Char(text[pos])
+    return error_at(text, pos, "unexpected `" + str(c) + "`") if c == '}' or c == ']'
+    return error_at(text, pos, "expected a key in quotes")
+  var i = pos + 1
+  let start = i
+  while i < n:
+    let c = text[i]
+    if c == 34:
+      let key = text[start..i]
+      i += 1
+      if i < n and text[i] == 58:
+        pos = skip_ws(text, i + 1)
+        return key
+      let colon = skip_ws(text, i)
+      return error_at(text, colon, "expected `:` after the key") if colon >= n or text[colon] != 58
+      pos = skip_ws(text, colon + 1)
+      return key
+    break if c == 92 or c < 32
+    i += 1
+  let end = string_end(text, pos)?
+  let colon = skip_ws(text, end)
+  return error_at(text, colon, "expected `:` after the key") if colon >= n or text[colon] != 58
+  pos = skip_ws(text, colon + 1)
+  unescape(text[start..end - 1])
+
+fn scan_str(text: Str, pos: inout Int, what: Str) -> Str | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  if text[pos] != 34:
+    let c = Char(text[pos])
+    return error_at(text, pos, "unexpected `" + str(c) + "`") if c == '}' or c == ']'
+    return error_at(text, pos, what + " must be a text")
+  var i = pos + 1
+  let start = i
+  while i < n:
+    let c = text[i]
+    if c == 34:
+      pos = i + 1
+      return text[start..i]
+    break if c == 92 or c < 32
+    i += 1
+  let end = string_end(text, pos)?
+  pos = end
+  unescape(text[start..end - 1])
+
+fn scan_enum(text: Str, pos: inout Int, wrong: Str) -> Str | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, wrong) if text[pos] != 34
+  var i = pos + 1
+  let start = i
+  while i < n:
+    let c = text[i]
+    if c == 34:
+      pos = i + 1
+      return text[start..i]
+    break if c == 92 or c < 32
+    i += 1
+  let end = string_end(text, pos)?
+  pos = end
+  unescape(text[start..end - 1])
+
+fn scan_bool(text: Str, pos: inout Int, what: Str) -> Bool | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  let i = pos
+  if text[i] == 116 and i + 4 <= n and text[i + 1] == 114 and text[i + 2] == 117 and text[i + 3] == 101:
+    pos = i + 4
+    return true
+  if text[i] == 102 and i + 5 <= n and text[i + 1] == 97 and text[i + 2] == 108 and text[i + 3] == 115 and text[i + 4] == 101:
+    pos = i + 5
+    return false
+  var r = Reader(pos: i)
+  let t = r.next!(text)?
+  pos = r.pos
+  read_bool(t, text, what)
+
+fn scan_null(text: Str, pos: inout Int) -> Bool:
+  let i = pos
+  if i + 4 <= text.len() and text[i] == 110 and text[i + 1] == 117 and text[i + 2] == 108 and text[i + 3] == 108:
+    pos = i + 4
+    return true
+  false
+
+fn scan_int(text: Str, pos: inout Int, what: Str) -> Int | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  let start = pos
+  var i = start
+  let neg = text[i] == 45
+  if neg:
+    i += 1
+  if i < n and text[i] >= 48 and text[i] <= 57:
+    let first = Int(text[i]) - 48
+    if first == 0:
+      i += 1
+      if i >= n or text[i] != 46 and text[i] != 101 and text[i] != 69 and (text[i] < 48 or text[i] > 57):
+        pos = i
+        return 0
+    else:
+      var acc = first
+      i += 1
+      var ok = true
+      while i < n:
+        let c = text[i]
+        break if c < 48 or c > 57
+        # Below 0 it is the smallest number, which has no more digits.
+        if acc < 0 or acc > 922337203685477580:
+          ok = false
+        else:
+          let d = Int(c) - 48
+          if acc == 922337203685477580 and d > 7 + Int(neg):
+            ok = false
+          else:
+            acc = acc *% 10 +% d
+        i += 1
+      if ok and (i >= n or text[i] != 46 and text[i] != 101 and text[i] != 69):
+        pos = i
+        return if neg then 0 -% acc else acc
+  var r = Reader(pos: start)
+  let t = r.next!(text)?
+  pos = r.pos
+  read_int(t, text, what)
+
+fn scan_duration(text: Str, pos: inout Int, what: Str) -> Duration | JsonErr:
+  let bad = what + " must be a time such as \"1h 30m\" or \"250ms\""
+  let start = pos
+  let s = scan_enum(text, pos!, bad)?
+  s.parse_duration() else:
+    return error_at(text, start + 1, bad)
+
+fn scan_float(text: Str, pos: inout Int, what: Str) -> F64 | JsonErr:
+  var r = Reader(pos: pos)
+  let t = r.next!(text)?
+  pos = r.pos
+  read_float(t, text, what)
+
+fn scan_json(text: Str, pos: inout Int, depth: Int) -> Json | JsonErr:
+  var r = Reader(pos: pos)
+  let t = r.next!(text)?
+  let v = build(r!, text, t, depth + 1 + r.open.len())?
+  pos = r.pos
+  v
+
+fn scan_skip(text: Str, pos: inout Int, depth: Int) -> () | JsonErr:
+  var r = Reader(pos: pos)
+  let t = r.next!(text)?
+  if t.kind == '{' or t.kind == '[':
+    while not r.open.is_empty():
+      r.next!(text)?
+  pos = r.pos
+  ()
+
+fn scan_str_list(text: Str, pos: inout Int, depth: Int, what: Str) -> [Str] | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, what + " must be a list") if text[pos] != 91
+  return error_at(text, pos, "nested too deeply") if depth >= MAX_DEPTH
+  pos = skip_ws(text, pos + 1)
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  var out: [Str] = []
+  if text[pos] != 93:
+    while true:
+      out.push!(scan_str(text, pos!, "what stands in " + what)?)
+      pos = skip_ws(text, pos)
+      return error_at(text, pos, "the text ends too early") if pos >= n
+      if text[pos] == 44:
+        pos = skip_ws(text, pos + 1)
+      else if text[pos] == 93:
+        break
+      else:
+        return error_at(text, pos, "expected `,` or the end of this array or object")
+  pos += 1
+  out
+
+fn scan_int_list(text: Str, pos: inout Int, depth: Int, what: Str) -> [Int] | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, what + " must be a list") if text[pos] != 91
+  return error_at(text, pos, "nested too deeply") if depth >= MAX_DEPTH
+  pos = skip_ws(text, pos + 1)
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  var out: [Int] = []
+  if text[pos] != 93:
+    while true:
+      out.push!(scan_int(text, pos!, "what stands in " + what)?)
+      pos = skip_ws(text, pos)
+      return error_at(text, pos, "the text ends too early") if pos >= n
+      if text[pos] == 44:
+        pos = skip_ws(text, pos + 1)
+      else if text[pos] == 93:
+        break
+      else:
+        return error_at(text, pos, "expected `,` or the end of this array or object")
+  pos += 1
+  out
+
+fn scan_struct_list<T>(text: Str, pos: inout Int, depth: Int, what: Str) -> [T] | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, what + " must be a list") if text[pos] != 91
+  return error_at(text, pos, "nested too deeply") if depth >= MAX_DEPTH
+  pos = skip_ws(text, pos + 1)
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  var out: [T] = []
+  if text[pos] != 93:
+    while true:
+      out.push!(T.read_json(text, pos!, depth + 1)?)
+      pos = skip_ws(text, pos)
+      return error_at(text, pos, "the text ends too early") if pos >= n
+      if text[pos] == 44:
+        pos = skip_ws(text, pos + 1)
+      else if text[pos] == 93:
+        break
+      else:
+        return error_at(text, pos, "expected `,` or the end of this array or object")
+  pos += 1
+  out
+
+fn scan_items<T>(text: Str, pos: inout Int, depth: Int, what: Str, f: fn(Str, inout Int, Int) -> T | JsonErr) -> [T] | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, what + " must be a list") if text[pos] != 91
+  return error_at(text, pos, "nested too deeply") if depth >= MAX_DEPTH
+  pos = skip_ws(text, pos + 1)
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  var out: [T] = []
+  if text[pos] != 93:
+    while true:
+      match f(text, pos!, depth):
+        e: JsonErr:
+          return e
+        x: T -> out.push!(x)
+      pos = skip_ws(text, pos)
+      return error_at(text, pos, "the text ends too early") if pos >= n
+      if text[pos] == 44:
+        pos = skip_ws(text, pos + 1)
+      else if text[pos] == 93:
+        break
+      else:
+        return error_at(text, pos, "expected `,` or the end of this array or object")
+  pos += 1
+  out
+
+fn scan_map<T>(text: Str, pos: inout Int, depth: Int, what: Str, f: fn(Str, inout Int, Int) -> T | JsonErr) -> Map<Str, T> | JsonErr:
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, what + " must be an object") if text[pos] != 123
+  return error_at(text, pos, "nested too deeply") if depth >= MAX_DEPTH
+  pos = skip_ws(text, pos + 1)
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  var out = Map<Str, T>()
+  if text[pos] != 125:
+    while true:
+      let k = scan_key(text, pos!)?
+      match f(text, pos!, depth):
+        e: JsonErr:
+          return e
+        x: T -> out.set!(k, x)
+      pos = skip_ws(text, pos)
+      return error_at(text, pos, "the text ends too early") if pos >= n
+      if text[pos] == 44:
+        pos = skip_ws(text, pos + 1)
+      else if text[pos] == 125:
+        break
+      else:
+        return error_at(text, pos, "expected `,` or the end of this array or object")
+  pos += 1
+  out
+
 fn read_bool(t: Token, text: Str, what: Str) -> Bool | JsonErr:
   return error_at(text, t.start, what + " must be true or false") if t.kind != 't' and t.kind != 'x'
   t.kind == 't'
@@ -1058,49 +1445,10 @@ fn read_int(t: Token, text: Str, what: Str) -> Int | JsonErr:
   return error_at(text, t.start, what + " must be a whole number") if t.kind != 'i'
   text[t.start..t.end].parse_int() else:
     return error_at(text, t.start, what + " is too large")
-fn read_duration(t: Token, text: Str, what: Str) -> Duration | JsonErr:
-  let bad = what + " must be a time such as \"1h 30m\" or \"250ms\""
-  return error_at(text, t.start, bad) if t.kind != 's'
-  unescape(text[t.start..t.end]).parse_duration() else:
-    return error_at(text, t.start, bad)
 fn read_float(t: Token, text: Str, what: Str) -> F64 | JsonErr:
   return error_at(text, t.start, what + " must be a number") if t.kind != 'i' and t.kind != 'f'
   finite(text[t.start..t.end]) else:
     return error_at(text, t.start, what + " is too large")
-fn read_items<T>(t: Token, r: inout Reader, text: Str, what: Str, f: fn(Token, inout Reader, Str) -> T | JsonErr) -> [T] | JsonErr:
-  return error_at(text, t.start, what + " must be a list") if t.kind != '['
-  return error_at(text, t.start, "nested too deeply") if r.open.len() > MAX_DEPTH
-  var out = []
-  while true:
-    let v = r.next!(text)?
-    break if v.kind == ']'
-    # Not `?`, which would also return at a None in the list.
-    match f(v, r!, text):
-      e: JsonErr:
-        return e
-      x: T -> out.push!(x)
-  out
-
-fn read_map<T>(t: Token, r: inout Reader, text: Str, what: Str, f: fn(Token, inout Reader, Str) -> T | JsonErr) -> Map<Str, T> | JsonErr:
-  return error_at(text, t.start, what + " must be an object") if t.kind != '\x7b'
-  return error_at(text, t.start, "nested too deeply") if r.open.len() > MAX_DEPTH
-  var out = Map<Str, T>()
-  while true:
-    let k = r.next!(text)?
-    break if k.kind == '\x7d'
-    let v = r.next!(text)?
-    match f(v, r!, text):
-      e: JsonErr:
-        return e
-      x: T -> out.set!(unescape(text[k.start..k.end]), x)
-  out
-
-# Skips the value that starts with the token `t`.
-fn pass_over(t: Token, r: inout Reader, text: Str) -> () | JsonErr:
-  return () if t.kind != '\x7b' and t.kind != '['
-  let depth = r.open.len()
-  while r.open.len() >= depth:
-    r.next!(text)?
 
 # A list of structs with `@json` as JSON, and back.
 fn list<T>(xs: [T]) -> Str:
@@ -1111,10 +1459,24 @@ fn list<T>(xs: [T]) -> Str:
     xs[i].write_json(out!)
   out + "]"
 fn read_list<T>(text: Str) -> [T] | JsonErr:
-  var r = Reader()
-  let t = r.next!(text)?
-  let out = read_items<T>(t, r!, text, "the text", fn(v: Token, r: inout Reader, text: Str) -> T | JsonErr:
-    T.read_json(v, r!, text)
-  )?
-  r.next!(text)?
+  var pos = skip_ws(text, 0)
+  let n = text.len()
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  return error_at(text, pos, "the text must be a list") if text[pos] != 91
+  pos = skip_ws(text, pos + 1)
+  return error_at(text, pos, "the text ends too early") if pos >= n
+  var out: [T] = []
+  if text[pos] != 93:
+    while true:
+      out.push!(T.read_json(text, pos!, 1)?)
+      pos = skip_ws(text, pos)
+      return error_at(text, pos, "the text ends too early") if pos >= n
+      if text[pos] == 44:
+        pos = skip_ws(text, pos + 1)
+      else if text[pos] == 93:
+        break
+      else:
+        return error_at(text, pos, "expected `,` or the end of this array or object")
+  pos += 1
+  end_doc(text, pos)?
   out
