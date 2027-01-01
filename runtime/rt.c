@@ -977,9 +977,17 @@ static void show_float(double v, int is32) {
   if (v < 0 || (v == 0 && signbit(v))) { put("-", 1); v = -v; }
   if (v == 0) { put("0.0", 3); return; }
   if (isinf(v)) { put("inf", 3); return; }
+  // Mostly a whole number with a few digits, divided by a power of ten. Both are exact, so the quotient is rounded just as `strtod` does it.
+  if (!is32 && v >= 1e-3) for (int64_t one = 1; v * one < 1e15; one *= 10) {
+    int64_t m = v * one + 0.5;
+    if ((double)m / one == v) { show_part(m, one, m % one ? "" : ".0"); return; }
+  }
+  // If any text with up to 15 digits gives the number back (6 for 32 bits), the one with 15 is the same with zeros behind it. Very small
+  // numbers are less precise, so they start with one digit.
   char b[40], d[20]; int n = 0, e;
-  for (int p = 0; p < 17; p++) { snprintf(b, sizeof b, "%.*e", p, v); if (is32 ? strtof(b, 0) == (float)v : strtod(b, 0) == v) break; }
+  for (int p = v < (is32 ? __FLT_MIN__ : __DBL_MIN__) ? 0 : is32 ? 5 : 14; p < 17; p++) { snprintf(b, sizeof b, "%.*e", p, v); if (is32 ? strtof(b, 0) == (float)v : strtod(b, 0) == v) break; }
   for (char *p = b; *p != 'e'; p++) if (*p != '.') d[n++] = *p;
+  while (n > 1 && d[n - 1] == '0') n--;
   e = atoi(strchr(b, 'e') + 1);
   if (e < -5 || e > 16) { put(d, 1); put(".", 1); if (n > 1) put(d + 1, n - 1); else put("0", 1); put(b, snprintf(b, sizeof b, "e%d", e)); return; }
   if (e < 0) { put("0.", 2); for (int i = -1; i > e; i--) put("0", 1); put(d, n); return; }
