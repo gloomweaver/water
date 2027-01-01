@@ -59,7 +59,53 @@ water build -lsqlite3 --release main.water -o notes
 </tr>
 </tbody></table>
 <p>What the C library itself needs, such as <code>math.h</code>, is always linked. <code>test</code> takes the same options.</p>
-<h3 id="libraries-of-a-project"><a href="#libraries-of-a-project">Libraries of a project</a></h3><p><code>c_libs:</code> in <code>project.water</code> takes the place of these options:</p>
+<h3 id="libraries-of-a-project"><a href="#libraries-of-a-project">Libraries of a project</a></h3><p><code>water fetch</code> with the address of a library adds it to your project:</p>
+<pre><code>$ water fetch https://github.com/madler/zlib
+zlib: the newest release is v1.4
+zlib: downloaded commit 99623ef70973 from github.com
+zlib: 15 C files, and they compile
+project.water: added
+
+  zlib:
+    git: &quot;https://github.com/madler/zlib&quot;
+    rev: &quot;99623ef7097352da7993ba614161fd6a311e046e&quot;  # v1.4
+    sources: [&quot;*.c&quot;]
+    defines: [&quot;HAVE_UNISTD_H&quot;]
+
+Use it with
+
+  #import &quot;zlib.h&quot; as zlib
+</code></pre>
+<p>It changes nothing but this entry. If there is no <code>project.water</code>, but one file with a <code>main</code>, it makes one. <a href="c#how-water-fetch-finds-the-c-files">Below</a> is how it finds the files.</p>
+<table>
+<thead>
+<tr>
+<th>Command</th>
+<th>Adds</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>water fetch https://github.com/madler/zlib</code></td>
+<td>the newest release, or the newest commit if there are no releases</td>
+</tr>
+<tr>
+<td><code>water fetch https://github.com/madler/zlib v1.3.1</code></td>
+<td>this release, or a whole commit</td>
+</tr>
+<tr>
+<td><code>water fetch https://example.com/zlib-1.4.tar.gz</code></td>
+<td>this archive</td>
+</tr>
+<tr>
+<td><code>water fetch raylib</code></td>
+<td>a library that Water knows, because its settings cannot be guessed: <code>pcre2</code>, <code>raylib</code> or <code>sqlite</code>. Their addresses give the same</td>
+</tr>
+<tr>
+<td><code>water fetch</code></td>
+<td>nothing. It downloads what <code>project.water</code> names, for example on another machine</td>
+</tr>
+</tbody></table>
+<p>You can also write <code>c_libs:</code> by hand:</p>
 <pre><code>project:
   name: <span class="s">&quot;packer&quot;</span>
   version: <span class="s">&quot;0.1.0&quot;</span>
@@ -115,6 +161,8 @@ $ water run
 <td><code>version:</code>, if you want: the installed one has to begin with it. <code>headers:</code> for <a href="c#only-one-library">the limit to one library</a></td>
 </tr>
 </tbody></table>
+<p><strong>A program with a library from <code>system:</code> needs it on every machine where it runs,</strong> because only the other three become a part of the program. On macOS it otherwise ends with
+<code>Library not loaded</code>. So a program for others takes the C files or <a href="c#libraries-that-are-already-compiled">a static library</a>, for example with <code>water fetch raylib</code>.</p>
 <p>The first three are compiled from <code>sources</code>. <code>*</code> stands for any part of a name, and an entry with <code>!</code> leaves out what the others have:
 <code>[&quot;src/*.c&quot;, &quot;!src/*_test.c&quot;]</code>. Without <code>sources</code>, a library has only headers.</p>
 <ul>
@@ -124,11 +172,61 @@ find the new name as if it were in the library. The library itself stays as it i
 <li><strong><code>defines</code></strong> are <code>NAME</code> or <code>NAME=value</code>, as after <code>-D</code>. They count for the C files, and for every header that the program imports. If two libraries define the same
 name, a header gets the value of the library that it belongs to, and a header of your own the last one.</li>
 <li><strong><code>flags</code></strong> takes <code>-O...</code> (<code>-O2</code> without it), <code>-std=...</code>, <code>-fno-...</code> and features of the processor, such as <code>-mavx2</code>. Other flags could load or start something.</li>
+<li><strong><code>link</code></strong> names static libraries in it that are already compiled, such as <code>[&quot;lib/libraylib.a&quot;]</code>, in place of <code>sources</code> or next to them. See <a href="c#libraries-that-are-already-compiled">below</a>.</li>
+<li><strong><code>needs</code></strong> names libraries of the system that this one is linked with, as <code>-l</code> does: <code>[&quot;X11&quot;]</code>. <strong><code>frameworks</code></strong> does the same for frameworks of macOS, such as
+<code>[&quot;Cocoa&quot;]</code>, and means nothing on Linux.</li>
+</ul>
+<h4 id="lines-for-one-system"><a href="#lines-for-one-system">Lines for one system</a></h4><p>What differs between systems stands in a block in the entry. <code>macos:</code> and <code>linux:</code> are for all processors, and <code>macos-arm64:</code>, <code>macos-x86-64:</code>, <code>linux-arm64:</code> and
+<code>linux-x86-64:</code> for one:</p>
+<pre><code>c_libs:
+  raylib:
+    git: <span class="s">&quot;https://github.com/raysan5/raylib&quot;</span>
+    rev: <span class="s">&quot;02566453880e06bec97f5b8160fa6fe1e98397ca&quot;</span>  <span class="c"># 6.2</span>
+    sources: [<span class="s">&quot;src/r*.c&quot;</span>]
+    include: [<span class="s">&quot;src&quot;</span>, <span class="s">&quot;src/external/glfw/include&quot;</span>]
+    defines: [<span class="s">&quot;PLATFORM_DESKTOP_GLFW&quot;</span>, <span class="s">&quot;GRAPHICS_API_OPENGL_33&quot;</span>]
+    linux:
+      defines: [<span class="s">&quot;_GLFW_X11&quot;</span>]
+      needs: [<span class="s">&quot;X11&quot;</span>]
+    macos:
+      sources: [<span class="s">&quot;!src/rglfw.c&quot;</span>, <span class="s">&quot;src/rglfw.m&quot;</span>]
+      copies: [<span class="s">&quot;src/rglfw.c -&gt; src/rglfw.m&quot;</span>]  <span class="c"># so that it is compiled as Objective-C</span>
+      frameworks: [<span class="s">&quot;Cocoa&quot;</span>, <span class="s">&quot;IOKit&quot;</span>, <span class="s">&quot;CoreVideo&quot;</span>, <span class="s">&quot;QuartzCore&quot;</span>, <span class="s">&quot;OpenGL&quot;</span>]
+</code></pre>
+<ul>
+<li>Lists are added to those outside of the blocks. Everything else can only stand in one place.</li>
+<li>A block can also say where the library comes from, such as <code>system:</code> in <code>macos:</code> and <code>git:</code> in <code>linux:</code>. Then the entry needs no such line outside.</li>
+<li><code>sources</code> in <code>macos:</code> takes Objective-C too, in files that end in <code>.m</code>.</li>
+</ul>
+<h4 id="libraries-that-are-already-compiled"><a href="#libraries-that-are-already-compiled">Libraries that are already compiled</a></h4><p>Some libraries have archives with a compiled version for each system. <code>water fetch</code> with the address of one writes this:</p>
+<pre><code>c_libs:
+  raylib:
+    include: [<span class="s">&quot;include&quot;</span>]
+    link: [<span class="s">&quot;lib/libraylib.a&quot;</span>]
+    linux-x86-<span class="s">64</span>:
+      url: <span class="s">&quot;https://github.com/raysan5/raylib/releases/download/6.2/raylib-6.2_linux_amd64.tar.gz&quot;</span>
+      sha256: <span class="s">&quot;586bbc32f3596d439382b1c5dbc6c1c573eb7e1d00fe92be7d4deb116883720d&quot;</span>
+      needs: [<span class="s">&quot;X11&quot;</span>]
+</code></pre>
+<p>On another system, <code>water fetch</code> with the address of the archive for that one adds its block to the entry.</p>
+<ul>
+<li><strong>Nobody can read what such a library does.</strong> The checksum only makes sure that it stays the same. So take the C files if there are some.</li>
+<li>Only static libraries work, which end in <code>.a</code>. With a <code>.so</code> or <code>.dylib</code>, the finished program would only run where that file is. Use <code>system:</code> for those.</li>
+<li><code>water fetch</code> tries a few libraries and frameworks that others often need. If a function is still missing, it says so, and you name the library in <code>needs</code> or <code>frameworks</code>.</li>
 </ul>
 <p>The first build compiles the library and keeps the result, until its lines, its files or the C compiler change. A program that imports no header needs none
 of the libraries. A <code>libs/</code> library can have <code>c_libs:</code> for working on it by itself, but in a project only the project&#39;s own file counts. If something is
 missing there, the error shows the lines.</p>
 <p>Water runs no <code>configure</code>, <code>make</code> or <code>cmake</code>. A library that needs them, such as OpenSSL, has to be installed.</p>
+<h4 id="how-water-fetch-finds-the-c-files"><a href="#how-water-fetch-finds-the-c-files">How <code>water fetch</code> finds the C files</a></h4><ul>
+<li><strong>A release</strong> is a tag with a version, such as <code>v1.4</code> or <code>pcre2-10.50</code>. The highest one counts, without betas and release candidates.</li>
+<li>It takes the C files in <code>src</code>, <code>lib</code> or <code>source</code>, or else those in the top folder. Folders for tests, examples, tools and documentation do not count, nor do files with a <code>main</code> and files
+that others include.</li>
+<li>Then it compiles them in the same sandbox as a build, adds folders with headers to <code>include</code> where one is missing and the definition <code>HAVE_UNISTD_H</code> where the library asks for it, and checks that all parts fit together: no function is missing, and none is
+there twice.</li>
+</ul>
+<p>This works for libraries that need no settings. If something does not fit, <code>water fetch</code> adds nothing, says what is wrong, and prints the start of an entry for you to complete. It tries
+the files on your system only. Another one can need other files, see <a href="c#lines-for-one-system">above</a>.</p>
 <h4 id="downloads"><a href="#downloads">Downloads</a></h4><p><strong>Only <code>water fetch</code> downloads.</strong> It needs <code>curl</code>, or <code>git</code> for a repository. The files go to <code>~/.cache/water/c/</code>, or below <code>XDG_CACHE_HOME</code>, in a folder with
 the name of the checksum or commit. Projects share it, and the project itself does not change. If you delete it, <code>water fetch</code> brings it back.</p>
 <p>Nobody has to trust an archive for unpacking and compiling it:</p>
@@ -357,6 +455,7 @@ leave out those that only compute for a moment.</li>
 <code>Fs</code> with <code>read</code> and <code>write</code> for it.</p>
 <ul>
 <li>The system opens <strong>folders</strong>, not files. So C could read all of <code>/etc</code> in this example, and only Water code is held to the one file.</li>
+<li>A window on Linux needs the socket of the display and the file with its key, so <code>Net</code> and <code>Fs</code> for that file, or <code>--no-lockdown</code>.</li>
 <li>Of <code>Net</code>, only the port binds C code, and not the name of the host. <code>Env</code>, <code>Clock</code>, <code>Rand</code> and <code>Stdio</code> do not bind it at all.</li>
 <li>C code can do anything to the memory of the program, so it can also change what Water code does. The system still holds it.</li>
 <li><code>water build --no-lockdown</code> turns this off.</li>
@@ -450,8 +549,8 @@ test <a href="tests#your-own">binds another one</a>:</p>
 <td>add <code>ffi: cap Ffi.Unsafe</code> to the function, and to those that call it</td>
 </tr>
 <tr>
-<td><code>cannot read C header: ... No such file or directory</code></td>
-<td>the library&#39;s headers are not installed (<code>libsqlite3-dev</code> on Ubuntu), or <code>-I</code> is missing</td>
+<td><code>cannot read C header: there is no `x.h`</code></td>
+<td>the library is not in <code>c_libs:</code>, its headers are not installed (<code>libsqlite3-dev</code> on Ubuntu), or <code>-I</code> is missing. An editor does not know <code>-I</code></td>
 </tr>
 <tr>
 <td><code>no library has the C function `shape_area`</code></td>
@@ -482,8 +581,8 @@ test <a href="tests#your-own">binds another one</a>:</p>
 <td><code>main</code> does not take <code>Fs</code>, or its limit is too narrow</td>
 </tr>
 </tbody></table>
-<p><a href="https://github.com/gloomweaver/water/blob/v0.7.0/examples/sqlite.water">examples/sqlite.water</a> is a whole program with a C library.</p>
+<p><a href="https://github.com/gloomweaver/water/blob/v0.7.1/examples/sqlite.water">examples/sqlite.water</a> is a whole program with a C library.</p>
 </main>
 <nav><p>before: <a href="tests">Tests</a> · next: <a href="library">The library</a></p></nav>
-<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.1. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.1/docs">docs in the repository</a>.</p></footer>
 </body></html>
