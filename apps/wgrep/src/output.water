@@ -23,6 +23,12 @@ struct Stats:
     self.searched += o.searched
     self.time += o.time
 
+# What has to come next in front of a line, after its path, number or column
+enum Due:
+  Nothing
+  Separator
+  Zero
+
 struct Output:
   alone: Bool = false  # whether files come one after the other
   leads: Bool = false  # whether something has to stand between this text and an earlier one
@@ -58,7 +64,7 @@ struct Output:
   # Adds what was found in a later part of the same file.
   fn join(self: inout Self, p: plan.Plan, o: Output):
     if o.text != "":
-      if p.mode == args.JSON:
+      if p.mode == args.Mode.Json:
         self.json_begin!()
       else:
         self.first!(p)
@@ -200,30 +206,32 @@ struct Output:
     let linked = self.url != "" and (p.link_line or not p.heading) and (p.names and not p.heading or p.numbers or p.column or p.a.byte_offset)
     if linked:
       self.link!(p, n, column)
-    var sep = 0  # 1: a separator is due, 2: a zero
+    var due = Due.Nothing
     if p.names and not p.heading:
       self.name!(p)
-      sep = if p.a.null then 2 else 1
+      due = if p.a.null then Due.Zero else Due.Separator
     if p.numbers:
-      self.due!(p, sep, context)
+      self.between!(p, due, context)
       self.field!(p.color, p.line_color, n)
-      sep = 1
+      due = Due.Separator
     if p.column and column >= 0:
-      self.due!(p, sep, context)
+      self.between!(p, due, context)
       self.field!(p.color, p.column_color, column)
-      sep = 1
+      due = Due.Separator
     if p.a.byte_offset:
-      self.due!(p, sep, context)
+      self.between!(p, due, context)
       self.field!(p.color, p.column_color, offset)
-      sep = 1
+      due = Due.Separator
     if linked:
       self.unlink!()
-    self.due!(p, sep, context)
-  fn due(self: inout Self, p: plan.Plan, sep: Int, context: Bool):
-    if sep == 1:
-      self.text += if context then p.a.field_context else p.a.field_match
-    else if sep == 2:
-      self.text += "\0"
+    self.between!(p, due, context)
+  fn between(self: inout Self, p: plan.Plan, due: Due, context: Bool):
+    match due:
+      Due.Nothing -> ()
+      Due.Separator:
+        self.text += if context then p.a.field_context else p.a.field_match
+      Due.Zero:
+        self.text += "\0"
   fn field(self: inout Self, color: Bool, code: Str, n: Int):
     if color:
       self.painted_text!(code, str(n))
