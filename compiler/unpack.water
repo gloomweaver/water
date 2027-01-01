@@ -120,19 +120,13 @@ struct Archive:
       let path = checked(full)?
       if kind == "5" or full.ends_with("/") and (kind == "0" or kind == "\0"):
         return Bad(msg: "the archive has a folder with content: {shown(full)}") if size != 0
-        if path != "":
-          self.folder!(path)?
+        self.folder!(path)?
       else if kind == "1" or kind == "2":
         return Bad(msg: "the archive has a link with content: {shown(full)}") if size != 0
         self.add!(path, Kind.Link)?
         self.links += 1
       else if kind == "0" or kind == "\0" or kind == "7":
-        let above = path[0..last_slash(path)]
-        if above != "":
-          self.folder!(above)?
-        self.add!(path, Kind.File)?
-        self.files += 1
-        self.total += size
+        self.file!(path, size)?
         let f = fs.create("out/" + path)?
         var left = size
         while left > 0:
@@ -174,8 +168,7 @@ struct Archive:
       return Bad(msg: "the archive has a file with a password: {shown(full)}") if flags & 1 != 0
       if full.ends_with("/") or kind == 4:
         return Bad(msg: "the archive has a folder with content: {shown(full)}") if size != 0
-        if path != "":
-          self.folder!(path)?
+        self.folder!(path)?
         continue
       if kind == 10:
         self.add!(path, Kind.Link)?
@@ -192,25 +185,24 @@ struct Archive:
       return Bad(msg: "the archive has a file that is packed in an unusual way: {shown(full)}") if how != 0 and how != 8
       let text = if how == 0 then body else gzip.Reader(max: size, format: gzip.Format.Deflate).unpack(body)?
       return bad if text.len() != size or Int(gzip.Check.new(gzip.Format.Gzip).crc(text)) != crc
-      let above = path[0..last_slash(path)]
-      if above != "":
-        self.folder!(above)?
-      self.add!(path, Kind.File)?
-      self.files += 1
-      self.total += size
+      self.file!(path, size)?
       fs.write("out/" + path, text)?
     return bad if at != end
     if self.files == 0 then Bad(msg: "the archive has no files") else ()
 
-  # Makes a folder and those above it.
+  fn file(self: inout Self, path: Str, size: Int, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
+    self.folder!(path[0..last_slash(path)])?
+    self.add!(path, Kind.File)?
+    self.files += 1
+    self.total += size
+  # Makes a folder and those above it. The top folder, "", is there already.
   fn folder(self: inout Self, path: Str, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
+    return if path == ""
     let old = self.seen.get(path.lower())
     if old is Seen:
       return if old.kind is Kind.Folder and old.path == path
       return clash(old.path, path)
-    let above = path[0..last_slash(path)]
-    if above != "":
-      self.folder!(above)?
+    self.folder!(path[0..last_slash(path)])?
     self.add!(path, Kind.Folder)?
     fs.make_dir("out/" + path)?
   fn add(self: inout Self, path: Str, kind: Kind) -> () | Fail:
