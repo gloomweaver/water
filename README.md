@@ -264,8 +264,9 @@ world is a program of 73 KiB.
 * [docs/tests.md](docs/tests.md): tests, random values, and stand-ins for the system
 * [docs/c.md](docs/c.md): how to use C libraries
 * [docs/permissions.md](docs/permissions.md): capabilities, limits, `project.water`, the sandbox, and `eval`
-* [docs/details.md](docs/details.md): everything the list above is too short for: limits, options, layout of the source, tests
+* [docs/details.md](docs/details.md): everything the list above is too short for: limits, options, tests
 * [docs/ir.md](docs/ir.md): what the compiler hands to its backends
+* [docs/internals/](docs/internals/README.md): how Water works inside, for people who read or change its code
 
 ## License
 
