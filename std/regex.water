@@ -187,7 +187,7 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   let ahead = if small then table(n, false) else None
   let behind = if ahead is engine.Dfa then table(back, true) else None
   # If a match can only be at the start, the rest of the text says nothing.
-  let need: [[Int]] = if only_first(p.tree) then [] else needle.required(p.tree)
+  let need: [[Int]] = if engine.only_at_start(p.tree) then [] else needle.required(p.tree)
   let only: [Int] = if need.len() == 1 then need[0] else []
   # Several texts, of which every match contains one
   let many = if need.len() > 1 then words.new(need) else ""
@@ -255,23 +255,19 @@ fn table(n: engine.Nfa, back: Bool) -> engine.Dfa?:
 
 # The bytes that each match begins with, as a needle has them
 fn leading(n: syntax.Node) -> [Int]:
-  return leading(n.kids[0]) if n.kind == syntax.GROUP
-  return needle.near(n) if n.kind != syntax.ALL
-  var out: [Int] = []
-  for k in n.kids:
-    let f = needle.near(k)
-    break if f.is_empty()
-    out.append!(f)
-  out
-
-# Whether each match begins where the text does
-fn only_first(n: syntax.Node) -> Bool:
+  var out = needle.near(n)
+  return out if not out.is_empty()
   match n.kind:
-    syntax.LOOK -> n.n == syntax.START
-    syntax.GROUP -> only_first(n.kids[0])
-    syntax.ANY -> n.kids.all(only_first)
-    syntax.ALL -> n.kids.len() > 0 and only_first(n.kids[0])
-    _ -> false
+    syntax.GROUP -> leading(n.kids[0])
+    syntax.REPEAT -> if n.least > 0 then leading(n.kids[0]) else []
+    syntax.ALL:
+      for k in n.kids:
+        let f = needle.near(k)
+        out.append!(if f.is_empty() then leading(k) else f)
+        break if f.is_empty()
+      out
+    _ -> []
+
 # Whether each match begins with one of these
 fn leads(n: syntax.Node, need: [[Int]]) -> Bool:
   match n.kind:

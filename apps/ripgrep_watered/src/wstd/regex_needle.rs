@@ -404,6 +404,15 @@ pub fn fixed(n: &Node) -> Vec<Int> {
             }
             out
         }
+        syntax::REPEAT => {
+            // A few of the same, such as `\d{4}`
+            let f = fixed(&n.kids[0]);
+            if n.least == n.most && n.least * f.len() as Int <= 8 {
+                f.repeat(n.least as usize)
+            } else {
+                vec![]
+            }
+        }
         _ => vec![],
     }
 }
@@ -498,7 +507,10 @@ pub fn required(n: &Node) -> Vec<Vec<Int>> {
         }
         syntax::GROUP => required(&n.kids[0]),
         syntax::REPEAT => {
-            if n.least > 0 {
+            let f = near(n);
+            if !f.is_empty() {
+                vec![f]
+            } else if n.least > 0 {
                 required(&n.kids[0])
             } else {
                 vec![]
@@ -520,8 +532,10 @@ pub fn required(n: &Node) -> Vec<Vec<Int>> {
             let mut run: Vec<Int> = vec![];
             for i in 0..n.kids.len() + 1 {
                 // Of something that repeats, the first one belongs to what is before it, and the last one to what follows.
-                let again =
-                    i < n.kids.len() && n.kids[i].kind == syntax::REPEAT && n.kids[i].least > 0;
+                let again = i < n.kids.len()
+                    && n.kids[i].kind == syntax::REPEAT
+                    && n.kids[i].least > 0
+                    && near(&n.kids[i]).is_empty();
                 let f = if again {
                     near(&n.kids[i].kids[0])
                 } else if i < n.kids.len() {
