@@ -187,14 +187,15 @@ const EMPTY = " area base br col embed hr img input link meta source track wbr "
 const ADDRESSES = " href src action formaction poster cite background data manifest ping xlink:href hx-get hx-post hx-put hx-patch hx-delete "
 
 # Where the text stands
-const CONTENT = 0
-const TAG = 1  # in a tag, where an attribute can begin
-const WHOLE = 2  # after `name=`
-const VALUE = 3  # in quotes
-const BARE = 4  # in a value without quotes
-const AFTER = 5  # after such a value or a closing quote
-const COMMENT = 6
-const DECLARATION = 7
+enum Place:
+  Content
+  Tag  # in a tag, where an attribute can begin
+  Whole  # after `name=`
+  Value  # in quotes
+  Bare  # in a value without quotes
+  After  # after such a value or a closing quote
+  Comment
+  Declaration
 
 # A tag and where it stands
 struct Start:
@@ -203,7 +204,7 @@ struct Start:
   at: Int
 
 struct Page:
-  at: Int = CONTENT
+  at: Place = Place.Content
   open: [Str] = []
   starts: [Start] = []  # the same tags, and the one that is not finished
   tag: Str = ""
@@ -233,14 +234,14 @@ struct Page:
     while i < s.len():
       let from = i
       match self.at:
-        CONTENT:
+        Place.Content:
           i = self.content!(part, s, i)
-        TAG | AFTER:
+        Place.Tag | Place.After:
           i = self.in_tag!(part, s, i)
-        WHOLE:
+        Place.Whole:
           if s[i] == 34 or s[i] == 39:
             self.quote_mark = s[i]
-            self.at = VALUE
+            self.at = Place.Value
             self.value = ""
             i += 1
           else if is_space(s[i]):
@@ -248,26 +249,26 @@ struct Page:
           else:
             if s[i] == 62:
               Ast.error(part, "`{self.name}=` has no value", at: i)
-            self.at = BARE
-        VALUE:
+            self.at = Place.Bare
+        Place.Value:
           if s[i] == self.quote_mark:
-            self.at = AFTER
+            self.at = Place.After
           else:
             self.value += s[i..i + 1]
             if s[i] == 58 and value_kind(self.tag, self.name) == "address" and self.value.contains("{{") and not has_path(self.value):
               Ast.error(part, "the scheme of an address cannot come from a hole", at: i)
           i += 1
-        BARE:
+        Place.Bare:
           if is_space(s[i]) or s[i] == 62:
-            self.at = AFTER
+            self.at = Place.After
           else:
             i += 1
-        COMMENT:
+        Place.Comment:
           let end = s[i..].find("-->")
           i = if end is Int then i + end + 3 else s.len()
-          self.at = if end is Int then CONTENT else COMMENT
+          self.at = if end is Int then Place.Content else Place.Comment
         _:
-          self.at = if s[i] == 62 then CONTENT else self.at
+          self.at = if s[i] == 62 then Place.Content else self.at
           i += 1
       self.text += s[from..i]
 
@@ -285,10 +286,10 @@ struct Page:
     if plain and not (closes and rest[1..].lower().starts_with(inside)):
       return k + 1
     if rest.starts_with("!--"):
-      self.at = COMMENT
+      self.at = Place.Comment
       return k + 4
     if rest.starts_with("!"):
-      self.at = DECLARATION
+      self.at = Place.Declaration
       return k + 2
     let first = if closes then k + 2 else k + 1
     var end = first
@@ -313,21 +314,21 @@ struct Page:
       if last != tag:
         Ast.error(part, "`</{tag}>` stands where `</{last}>` should close `<{last}>`", at: k)
       self.starts.pop!()
-      self.at = DECLARATION
+      self.at = Place.Declaration
       return end
     self.tag = tag
     self.starts.push!(Start(tag: tag, part: part, at: k))
     self.names = []
-    self.at = TAG
+    self.at = Place.Tag
     end
 
   fn in_tag(self: inout Self, part: Ast, s: Str, i: Int) -> Int:
     let c = s[i]
     if is_space(c):
-      self.at = TAG
+      self.at = Place.Tag
       return i + 1
     if c == 62:
-      self.at = CONTENT
+      self.at = Place.Content
       if not EMPTY.contains(" {self.tag} "):
         let tag = self.tag
         self.open.push!(tag)
@@ -340,10 +341,10 @@ struct Page:
       let foreign = self.open.contains("svg") or self.open.contains("math")
       if not foreign and not EMPTY.contains(" {self.tag} "):
         Ast.error(part, "`/>` does not close a tag in HTML; write `></{self.tag}>`", at: i)
-      self.at = CONTENT
+      self.at = Place.Content
       self.starts.pop!()
       return i + 2
-    if self.at == AFTER:
+    if self.at is Place.After:
       Ast.error(part, "a space is missing before the next attribute", at: i)
     var end = i
     while end < s.len() and not is_space(s[end]) and s[end] != 61 and s[end] != 62 and s[end] != 47:
@@ -363,7 +364,7 @@ struct Page:
     while end < s.len() and s[end] == 32:
       end += 1
     if end < s.len() and s[end] == 61:
-      self.at = WHOLE
+      self.at = Place.Whole
       return end + 1
     # What was skipped were spaces.
     end
@@ -371,14 +372,14 @@ struct Page:
   fn hole(self: inout Self, part: Ast):
     let groups = part.groups()
     match self.at:
-      CONTENT:
+      Place.Content:
         let kind = match self.inside():
           "script" -> "code"
           "style" -> "style"
           "title" | "textarea" -> "words"
           _ -> "show"
         self.fill!(groups, kind)
-      WHOLE:
+      Place.Whole:
         # The attribute can be left out, so it is not in the text.
         let s = self.text
         let from = if self.start > 0 and is_space(s[self.start - 1]) then self.start - 1 else self.start
@@ -392,8 +393,8 @@ struct Page:
           self.text += s[from..from + 1].trim() + " {name}=\""
           self.once!(part, groups, kind)
           self.text += "\""
-        self.at = AFTER
-      VALUE:
+        self.at = Place.After
+      Place.Value:
         let kind = value_kind(self.tag, self.name)
         if kind != "address":
           self.fill!(groups, kind)
@@ -404,9 +405,9 @@ struct Page:
         else:
           self.fill!(groups, "code value")
         self.value += "{{"
-      TAG | AFTER -> Ast.error(part, "a tag takes attributes such as `name={{value}}` here; `true` and `false` switch one on and off")
-      BARE -> Ast.error(part, "put quotes around the value of `{self.name}`")
-      COMMENT -> Ast.error(part, "a comment cannot have a hole")
+      Place.Tag | Place.After -> Ast.error(part, "a tag takes attributes such as `name={{value}}` here; `true` and `false` switch one on and off")
+      Place.Bare -> Ast.error(part, "put quotes around the value of `{self.name}`")
+      Place.Comment -> Ast.error(part, "a comment cannot have a hole")
       _ -> Ast.error(part, "a hole cannot stand here")
 
   fn once(self: inout Self, part: Ast, groups: [Ast], kind: Str):
@@ -570,11 +571,11 @@ fn lines_of(text: Ast) -> [Ast]:
     else:
       page.hole!(part)
   let last = page.starts.pop!() else:
-    if page.at != CONTENT:
+    if page.at != Place.Content:
       Ast.error(text, "the last tag or comment has no end")
     page.flush!()
     return page.lines
-  if page.at != CONTENT:
+  if page.at != Place.Content:
     Ast.error(last.part, "`<{last.tag}` has no `>`", at: last.at)
   Ast.error(last.part, "`<{last.tag}>` is never closed", at: last.at)
 

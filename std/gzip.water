@@ -64,14 +64,14 @@ struct Writer:
       self.buf += text[from..from + n]
       from += n
       if self.buf.len() - self.at == CHUNK:
-        self.send!(MORE, to)?
+        self.send!(How.More, to)?
     ()
   # Sends everything so far in a form that the other side can unpack at once. That makes the result longer.
   fn flush(self: inout Self, to: cap io.Sink) -> () | IoError:
-    self.send!(FLUSH, to)
+    self.send!(How.Flush, to)
   # Writes the end. After it, `write` starts anew, also if `to` failed.
   fn finish(self: inout Self, to: cap io.Sink) -> () | IoError:
-    let sent = self.send!(LAST, to)
+    let sent = self.send!(How.Last, to)
     self.buf = ""
     self.at = 0
     self.work = []
@@ -80,13 +80,13 @@ struct Writer:
   fn pack(self, text: Str) -> Str:
     var out = ""
     var work = [Packer.new(self.level, self.format, text.len())]
-    work[0].put!(text, 0, LAST, out!)
+    work[0].put!(text, 0, How.Last, out!)
     out
 
-  fn send(self: inout Self, how: Int, to: cap io.Sink) -> () | IoError:
+  fn send(self: inout Self, how: How, to: cap io.Sink) -> () | IoError:
     var work = replace(self.work!, [])
     if work.is_empty():
-      work.push!(Packer.new(self.level, self.format, if how == LAST then self.buf.len() else CHUNK))
+      work.push!(Packer.new(self.level, self.format, if how is How.Last then self.buf.len() else CHUNK))
     var out = ""
     work[0].put!(self.buf, self.at, how, out!)
     self.work = work
@@ -117,9 +117,9 @@ struct Reader:
       return s if not s.is_empty() or most < 1
       let done = self.step!()?
       continue if self.work[0].ready() > 0
-      if done == DONE:
+      if done is Why.Done:
         return ""
-      if done == STARVED:
+      if done is Why.Starved:
         let more = from.read(self.size)?
         self.end = more.is_empty()
         self.buf = self.buf[self.at..] + more
@@ -129,13 +129,13 @@ struct Reader:
     var work = [Unpacker.new(self.format)]
     var out = ""
     var at = 0
-    while work[0].step!(data, at!, true, self.max)? != DONE:
+    while work[0].step!(data, at!, true, self.max)? != Why.Done:
       work[0].give!(out!)
     work[0].give!(out!)
     return damaged("something follows the end") if at < data.len()
     out
 
-  fn step(self: inout Self) -> Int | GzipError:
+  fn step(self: inout Self) -> Why | GzipError:
     var work = replace(self.work!, [])
     var at = self.at
     let done = work[0].step!(self.buf, at!, self.end, self.max)
@@ -315,9 +315,10 @@ const LONG_BITS = 11
 const FAR_BITS = 8
 
 # What the tables are for
-const LENGTHS = 0
-const LONG = 1
-const FAR = 2
+enum Table:
+  Lengths
+  Long
+  Far
 
 # States of an `Unpacker`: the parts of the header of gzip, each of which can be cut anywhere, and of a block
 const HEAD = 0
@@ -335,11 +336,11 @@ const NEXT = 11
 const OVER = 12
 
 # Why `step` came back
-const STARVED = 0
-const FULL = 1
-const DONE = 2
-# The same for `codes`, when the block is over
-const BLOCK_END = 3
+enum Why:
+  Starved
+  Full
+  Done
+  BlockEnd  # only inside: the next part of the format can come
 
 fn damaged(msg: Str) -> GzipError.Damaged:
   GzipError.Damaged(msg: "damaged data: " + msg)
@@ -386,7 +387,7 @@ struct Unpacker:
 
   # Unpacks `data` from `at` on until `out` is full, `data` is used up, or all is done. What it leaves behind `at` it wants to see again,
   # with more behind it. `end` says that there is no more.
-  fn step(self: inout Self, data: Str, at: inout Int, end: Bool, max: Int) -> Int | GzipError:
+  fn step(self: inout Self, data: Str, at: inout Int, end: Bool, max: Int) -> Why | GzipError:
     if self.at > WINDOW and self.given == self.at:
       self.slide!()
     while true:
@@ -399,12 +400,12 @@ struct Unpacker:
         self.total += made
         if self.total > max:
           return GzipError.TooLarge(msg: "the result is longer than {max} bytes; `max` can allow more")
-      return why if why == FULL or why == DONE
-      if why == STARVED:
+      return why if why is Why.Full or why is Why.Done
+      if why is Why.Starved:
         if end:
-          return DONE if self.state == NEXT and at == data.len()
+          return Why.Done if self.state == NEXT and at == data.len()
           return damaged("the end is missing")
-        return STARVED
+        return Why.Starved
 
   # Keeps what repetitions can refer to.
   fn slide(self: inout Self):
@@ -419,7 +420,7 @@ struct Unpacker:
     self.given = WINDOW
 
   # One part of the format. `BLOCK_END` means that the next one can come.
-  fn part(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+  fn part(self: inout Self, data: Str, at: inout Int) -> Why | GzipError:
     match self.state:
       BLOCK -> self.block!(data, at!)
       STORED:
@@ -428,7 +429,7 @@ struct Unpacker:
         self.drop!(skip)
         if not self.fill!(data, at!, 32):
           # The bits that were skipped are gone, so the next time there is nothing to skip.
-          return STARVED
+          return Why.Starved
         let n = Int(self.bits & 65535)
         if n != Int(self.bits >> 16 & 65535 ^ 65535):
           return damaged("the length of a block is wrong")
@@ -436,22 +437,22 @@ struct Unpacker:
         self.back!(at!)
         self.left = n
         self.state = COPY
-        BLOCK_END
+        Why.BlockEnd
       COPY -> self.copy!(data, at!)
       CODES:
         let why = self.codes!(data, at!)?
-        if why == BLOCK_END:
+        if why is Why.BlockEnd:
           self.state = if self.last then TAIL else BLOCK
         why
       TAIL -> self.tail!(data, at!)
       NEXT:
-        return STARVED if at >= data.len()
+        return Why.Starved if at >= data.len()
         self.begin = self.at
         self.size = 0
         self.check.reset!()
         self.state = HEAD
-        BLOCK_END
-      OVER -> DONE
+        Why.BlockEnd
+      OVER -> Why.Done
       _ -> self.header!(data, at!)
 
   # Reads bytes until there are at least `want` bits. If they are not there, it puts all whole bytes back.
@@ -471,13 +472,13 @@ struct Unpacker:
     self.bits = right(self.bits, n)
     self.n -= n
 
-  fn header(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+  fn header(self: inout Self, data: Str, at: inout Int) -> Why | GzipError:
     let from = at
     let rest = data.len() - at
     match self.state:
       HEAD:
         if self.format == Format.Zlib:
-          return STARVED if rest < 2
+          return Why.Starved if rest < 2
           let a = Int(data[at])
           let b = Int(data[at + 1])
           if a & 15 != 8 or a >> 4 > 7 or (a * 256 + b) % 31 != 0:
@@ -485,18 +486,18 @@ struct Unpacker:
           return damaged("it needs a dictionary") if b & 32 != 0
           at += 2
           self.state = BLOCK
-          return BLOCK_END
+          return Why.BlockEnd
         # Says early that it is something else.
         if rest > 0 and data[at] != 31 or rest > 1 and data[at + 1] != 139:
           return damaged("it does not start like gzip")
-        return STARVED if rest < 10
+        return Why.Starved if rest < 10
         self.flags = Int(data[at + 3])
         return damaged("the header has unknown parts") if data[at + 2] != 8 or self.flags > 31
         at += 10
         self.state = EXTRA
       EXTRA:
         if self.flags & 4 != 0:
-          return STARVED if rest < 2
+          return Why.Starved if rest < 2
           self.left = Int(data[at]) | Int(data[at + 1]) << 8
           at += 2
         self.state = SKIP
@@ -515,51 +516,51 @@ struct Unpacker:
           self.state += 1
       _:
         if self.flags & 2 != 0:
-          return STARVED if rest < 2
+          return Why.Starved if rest < 2
           if Int(data[at]) | Int(data[at + 1]) << 8 != Int(self.check.sum & 65535):
             return damaged("the checksum of the header is wrong")
           at += 2
         self.check.reset!()
         self.state = BLOCK
-        return BLOCK_END
+        return Why.BlockEnd
     self.check.sum = self.check.after(data[from..at])
-    if at == data.len() and (self.state == SKIP or self.state == NAME or self.state == COMMENT) then STARVED else BLOCK_END
+    if at == data.len() and (self.state == SKIP or self.state == NAME or self.state == COMMENT) then Why.Starved else Why.BlockEnd
 
   # The checksum, and with gzip the length
-  fn tail(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+  fn tail(self: inout Self, data: Str, at: inout Int) -> Why | GzipError:
     self.bits = 0
     self.n = 0
     if self.format == Format.Deflate:
       self.state = OVER
-      return DONE
+      return Why.Done
     if self.format == Format.Zlib:
-      return STARVED if data.len() - at < 4
+      return Why.Starved if data.len() - at < 4
       let p = data[at..at + 4]
       at += 4
       if U32(p[0]) << 24 | U32(p[1]) << 16 | U32(p[2]) << 8 | U32(p[3]) != self.check.sum:
         return damaged("the checksum is wrong")
       self.state = OVER
-      return DONE
-    return STARVED if data.len() - at < 8
+      return Why.Done
+    return Why.Starved if data.len() - at < 8
     if four(data, at) != self.check.sum or four(data, at + 4) != U32.wrap(self.size):
       return damaged("the checksum is wrong")
     at += 8
     self.state = NEXT
-    BLOCK_END
+    Why.BlockEnd
 
   # The start of a block
-  fn block(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+  fn block(self: inout Self, data: Str, at: inout Int) -> Why | GzipError:
     let bits = self.bits
     let n = self.n
     let from = at
-    return STARVED if not self.fill!(data, at!, 3)
+    return Why.Starved if not self.fill!(data, at!, 3)
     self.last = self.bits & 1 == 1
     let kind = Int(self.bits >> 1 & 3)
     self.drop!(3)
     if kind == 0:
       self.back!(at!)
       self.state = STORED
-      return BLOCK_END
+      return Why.BlockEnd
     return damaged("a block of an unknown kind") if kind == 3
     if kind == 2:
       if not self.lengths!(data, at!)?:
@@ -567,17 +568,17 @@ struct Unpacker:
         self.bits = bits
         self.n = n
         at = from
-        return STARVED
+        return Why.Starved
       self.fixed = false
     else if not self.fixed:
       for i in 0..320:
         self.lens[i] = if i < 144 then 8 else if i < 256 then 9 else if i < 280 then 7 else if i < 288 then 8 else 5
-      self.build!(LONG, 0, 288)
-      self.build!(FAR, 288, 32)
+      self.build!(Table.Long, 0, 288)
+      self.build!(Table.Far, 288, 32)
       self.fixed = true
     self.back!(at!)
     self.state = CODES
-    BLOCK_END
+    Why.BlockEnd
 
   # The lengths of all codes of a block, and the tables. False if `data` ends before.
   fn lengths(self: inout Self, data: Str, at: inout Int) -> Bool | GzipError:
@@ -594,7 +595,7 @@ struct Unpacker:
         n = Int(self.bits & 7)
         self.drop!(3)
       self.lens[ORDER[i]] = U8(n)
-    return damaged("the codes of a block do not fit together") if not self.build!(LENGTHS, 0, 19)
+    return damaged("the codes of a block do not fit together") if not self.build!(Table.Lengths, 0, 19)
     var i = 0
     while i < longs + fars:
       # The code and up to 7 bits behind it. There may be fewer at the end of the data.
@@ -620,14 +621,14 @@ struct Unpacker:
           i += 1
           times -= 1
     return damaged("a block without an end") if self.lens[256] == 0
-    let good = self.build!(FAR, longs, fars)
-    if not good or not self.build!(LONG, 0, longs):
+    let good = self.build!(Table.Far, longs, fars)
+    if not good or not self.build!(Table.Long, 0, longs):
       return damaged("the codes of a block do not fit together")
     true
 
   # Makes a table from `n` lengths of codes in `lens`. False if they are not a complete set. The only code there is may have one bit, and there
   # may be none for distances.
-  fn build(self: inout Self, what: Int, from: Int, n: Int) -> Bool:
+  fn build(self: inout Self, what: Table, from: Int, n: Int) -> Bool:
     var count = Array<Int, 16>.new(0)
     for i in from..from + n:
       count[Int(self.lens[i])] += 1
@@ -641,7 +642,7 @@ struct Unpacker:
       first[k + 1] = first[k] + count[k]
       if count[k] > 0:
         longest = k
-    return false if left > 0 and (longest > 1 or what == LENGTHS or what == LONG and longest == 0)
+    return false if left > 0 and (longest > 1 or what is Table.Lengths or what is Table.Long and longest == 0)
     # The symbols in the order of their codes
     var sorted = Array<U16, 288>.new(0)
     for i in 0..n:
@@ -649,7 +650,7 @@ struct Unpacker:
       if k > 0:
         sorted[first[k]] = U16(i)
         first[k] += 1
-    let root = if what == LONG then LONG_BITS else if what == FAR then FAR_BITS else 7
+    let root = if what is Table.Long then LONG_BITS else if what is Table.Far then FAR_BITS else 7
     let size = 1 << root
     if left > 0:
       for i in 0..size:
@@ -692,14 +693,14 @@ struct Unpacker:
           bit = bit >> 1
         code = if bit == 0 then 0 else code & bit - 1 | bit
     true
-  fn set(self: inout Self, what: Int, i: Int, e: U32):
-    if what == LONG:
+  fn set(self: inout Self, what: Table, i: Int, e: U32):
+    if what is Table.Long:
       self.long[i] = e
     else:
       self.far[i] = e
 
   # Copies a part of a stored block.
-  fn copy(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+  fn copy(self: inout Self, data: Str, at: inout Int) -> Why | GzipError:
     let n = min(self.left, min(data.len() - at, ROOM - self.at))
     let from = data[at..at + n]
     var i = 0
@@ -714,15 +715,15 @@ struct Unpacker:
     self.left -= n
     if self.left == 0:
       self.state = if self.last then TAIL else BLOCK
-      return BLOCK_END
-    if self.at == ROOM then FULL else STARVED
+      return Why.BlockEnd
+    if self.at == ROOM then Why.Full else Why.Starved
 
   # Unpacks until the block ends, `data` ends, or there is no room for one more repetition.
-  fn codes(self: inout Self, data: Str, at: inout Int) -> Int | GzipError:
+  fn codes(self: inout Self, data: Str, at: inout Int) -> Why | GzipError:
     while true:
-      return FULL if self.at > ROOM - 288
+      return Why.Full if self.at > ROOM - 288
       if data.len() - at >= 16:
-        return BLOCK_END if self.quick!(data, at!)?
+        return Why.BlockEnd if self.quick!(data, at!)?
         continue
       # Near the end of the data, one at a time, and only if all of it is there
       let _ = self.fill!(data, at!, 0)
@@ -730,7 +731,7 @@ struct Unpacker:
       let n = Int(e & 255)
       if n > self.n:
         self.back!(at!)
-        return STARVED
+        return Why.Starved
       if e >= BYTE:
         self.out[self.at] = U8.wrap(e >> 16)
         self.at += 1
@@ -738,7 +739,7 @@ struct Unpacker:
       else if e & END != 0:
         self.drop!(n)
         self.back!(at!)
-        return BLOCK_END
+        return Why.BlockEnd
       else if e & ODD != 0:
         return damaged("a code that does not exist")
       else:
@@ -746,7 +747,7 @@ struct Unpacker:
         let m = Int(f & 255)
         if n + m > self.n:
           self.back!(at!)
-          return STARVED
+          return Why.Starved
         return damaged("a code that does not exist") if f & ODD != 0
         let len = value(e, self.bits)
         let far = value(f, right(self.bits, n))
@@ -866,11 +867,11 @@ fn repeat(out: inout [U8], to: Int, far: Int, len: Int):
     i += 16
 
 # The entry for a symbol, whose code has `k` bits
-fn entry(what: Int, symbol: Int, k: Int) -> U32:
+fn entry(what: Table, symbol: Int, k: Int) -> U32:
   let code = U32(k << 8 | k)
-  if what == LENGTHS:
+  if what is Table.Lengths:
     return code | U32(symbol << 16)
-  if what == LONG:
+  if what is Table.Long:
     return code | U32(symbol << 16) | BYTE if symbol < 256
     return code | ODD | END if symbol == 256
     return code | ODD if symbol > 285
@@ -892,9 +893,10 @@ fn far_base(c: Int) -> Int:
 # ------------------------------------------------------------- packing
 
 # What comes behind the data that `put` gets
-const MORE = 0
-const FLUSH = 1
-const LAST = 2
+enum How:
+  More
+  Flush
+  Last
 
 # How many bytes and repetitions make one block
 const TOKENS = 16384
@@ -943,7 +945,7 @@ struct Packer:
     Packer(format: format, level: level, check: Check.new(format), head: zeros_32768(), before: if most > SHORT then zeros_32768() else [], short: if most > SHORT then [] else zeros_short(), tokens: zeros_u32(min(TOKENS, most)), longs: Array<U32, 288>.new(0), fars: Array<U32, 32>.new(0), long: Array<U32, 288>.new(0), far: Array<U32, 32>.new(0), out: zeros_u8(min(ROOM, most + 1024)))
 
   # Packs what follows `from`, and adds the result to `out`. Repetitions can refer to the part before it.
-  fn put(self: inout Self, data: Str, from: Int, how: Int, out: inout Str):
+  fn put(self: inout Self, data: Str, from: Int, how: How, out: inout Str):
     if not self.started:
       self.started = true
       if self.format == Format.Gzip:
@@ -963,11 +965,11 @@ struct Packer:
     while i < data.len():
       let start = i
       i = if self.level == Level.Fast then self.find_fast!(data, i, head[0]!) else if before.is_empty() then self.find!(data, i, head[0]!, short[0]!) else self.find!(data, i, head[0]!, before[0]!)
-      self.block!(data[start..i], how == LAST and i == data.len(), out!)
+      self.block!(data[start..i], how is How.Last and i == data.len(), out!)
     self.head = head
     self.before = before
     self.short = short
-    if how == LAST:
+    if how is How.Last:
       if from == data.len():
         self.block!("", true, out!)
       self.align!()
@@ -977,7 +979,7 @@ struct Packer:
       else if self.format == Format.Zlib:
         for k in 0..4:
           self.write!(U64(self.check.sum >> U32(24 - 8 * k) & 255), 8)
-    else if how == FLUSH:
+    else if how is How.Flush:
       # An empty block that ends with a whole byte
       self.write!(0, 3)
       self.align!()

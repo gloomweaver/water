@@ -69,22 +69,23 @@ macro proof(..about, f: Typed, proc: cap Proc):
   if last is Ast:
     # Every question holds if a called function leaves out all inputs.
     p.asks.push!(Ask(node: last, what: "", shown: [], loops: false, at: p.out.len(), cond: "true", possible: true))
-  solve(p, f, proc)
+  solve(p, f)
 
 # ------------------------------------------------------------- types
 
-const INT = 0
-const BOOL = 1
-const NIL = 2  # `None`, `()` and a name of an `enum`, which `names` has
-const LIST = 3
-const STRUCT = 4
-const UNION = 5
-const FUN = 6
-const TEXT = 7  # a list of `U8` with its own methods
+enum Kind:
+  Int
+  Bool
+  Nil  # `None`, `()` and a name of an `enum`, which `names` has
+  List
+  Struct
+  Union
+  Fun
+  Text  # a list of `U8` with its own methods
 
 # `key` is the same for equal types. `sort` is its name in the questions.
 struct Type:
-  kind: Int
+  kind: Kind
   key: Str
   sort: Str
   parts: [Type] = []
@@ -143,14 +144,14 @@ struct Ask:
   cond: Str  # is it false for some inputs?
   possible: Bool = false  # asks whether any input is left, not whether something is always true
 
-const KIND_INT = Type(kind: INT, key: "Int", sort: "Int", low: "(- 9223372036854775808)", high: "9223372036854775807")
-const KIND_BOOL = Type(kind: BOOL, key: "Bool", sort: "Bool")
-const KIND_NONE = Type(kind: NIL, key: "None", sort: "Nil", fails: true)
-const KIND_UNIT = Type(kind: NIL, key: "()", sort: "Nil")
-const KIND_FUN = Type(kind: FUN, key: "fn", sort: "")
-const KIND_BYTE = Type(kind: INT, key: "U8", sort: "Int", low: "0", high: "255")
-const KIND_CHAR = Type(kind: INT, key: "Char", sort: "Int", low: "0", high: "1114111")
-const KIND_TEXT = Type(kind: TEXT, key: "Str", sort: "T", parts: [KIND_BYTE])
+const KIND_INT = Type(kind: Kind.Int, key: "Int", sort: "Int", low: "(- 9223372036854775808)", high: "9223372036854775807")
+const KIND_BOOL = Type(kind: Kind.Bool, key: "Bool", sort: "Bool")
+const KIND_NONE = Type(kind: Kind.Nil, key: "None", sort: "Nil", fails: true)
+const KIND_UNIT = Type(kind: Kind.Nil, key: "()", sort: "Nil")
+const KIND_FUN = Type(kind: Kind.Fun, key: "fn", sort: "")
+const KIND_BYTE = Type(kind: Kind.Int, key: "U8", sort: "Int", low: "0", high: "255")
+const KIND_CHAR = Type(kind: Kind.Int, key: "Char", sort: "Int", low: "0", high: "1114111")
+const KIND_TEXT = Type(kind: Kind.Text, key: "Str", sort: "T", parts: [KIND_BYTE])
 
 fn int_type(name: Str) -> Type?:
   let low = match name:
@@ -171,7 +172,7 @@ fn int_type(name: Str) -> Type?:
     "U64" -> "18446744073709551615"
     "Char" -> "1114111"
     _ -> ""
-  if low == "" then None else Type(kind: INT, key: name, sort: "Int", low: low, high: high)
+  if low == "" then None else Type(kind: Kind.Int, key: name, sort: "Int", low: low, high: high)
 
 # What `10.s` and `16.mb` count, or 0 for another word
 fn unit_size(name: Str) -> Int:
@@ -307,7 +308,7 @@ fn index_in(t: Type, key: Str) -> Int:
     return i if t.parts[i].key == key
   -1
 fn has_items(t: Type) -> Bool:
-  t.kind == LIST or t.kind == TEXT
+  t.kind is Kind.List or t.kind is Kind.Text
 # Up to this many bytes are compared one by one, which is easier for the solver than a condition for all numbers.
 const MANY = 64
 # Whether the bytes of `s` stand in `v` from `at` on
@@ -330,14 +331,14 @@ fn inside(s: Str, n: Str) -> Str:
 # What is true for each value of a type. For the items of a list, this is said when one is read.
 fn well(v: Val) -> Str:
   match v.t.kind:
-    INT -> between(v.t.low, v.s, v.t.high)
-    LIST | TEXT -> between("0", len_of(v), KIND_INT.high)
-    STRUCT:
+    Kind.Int -> between(v.t.low, v.s, v.t.high)
+    Kind.List | Kind.Text -> between("0", len_of(v), KIND_INT.high)
+    Kind.Struct:
       var out = "true"
       for i in 0..v.t.parts.len():
         out = and_(out, well(field_of(v, i)))
       out
-    UNION:
+    Kind.Union:
       var out = "true"
       for i in 0..v.t.parts.len():
         out = and_(out, implies(is_member(v, i), well(member_of(v, i))))
@@ -346,23 +347,23 @@ fn well(v: Val) -> Str:
 # For a first try: numbers and lists that are pleasant to read
 fn small(v: Val) -> Str:
   match v.t.kind:
-    INT -> "(and (<= (- 9) {v.s}) (<= {v.s} 9))"
-    LIST:
+    Kind.Int -> "(and (<= (- 9) {v.s}) (<= {v.s} 9))"
+    Kind.List:
       var out = "(<= {len_of(v)} 4)"
       for i in 0..4:
         out = and_(out, small(item_of(v, "{i}")))
       out
-    TEXT:
+    Kind.Text:
       var out = "(<= {len_of(v)} 6)"
       for i in 0..6:
         out = and_(out, "(readable {item_of(v, "{i}").s})")
       out
-    STRUCT:
+    Kind.Struct:
       var out = "true"
       for i in 0..v.t.parts.len():
         out = and_(out, small(field_of(v, i)))
       out
-    UNION:
+    Kind.Union:
       var out = "true"
       for i in 0..v.t.parts.len():
         out = and_(out, implies(is_member(v, i), small(member_of(v, i))))
@@ -429,11 +430,11 @@ struct Prover:
     let now = self.now
     self.now = self.meet!(s, now, n)
   fn keep(self: inout Self, v: Val) -> Val:
-    return v if v.t.kind == FUN
+    return v if v.t.kind is Kind.Fun
     let s = self.named!(v.t.sort, v.s)
     Val(t: v.t, s: s)
   fn unknown(self: inout Self, t: Type, n: Ast) -> Val:
-    if t.kind == FUN:
+    if t.kind is Kind.Fun:
       no(n, "a function value that changes")
     if not self.bounds.is_empty():
       Ast.error(n, "a loop cannot run inside a condition for all items or numbers")
@@ -476,13 +477,13 @@ struct Prover:
     return known if known is Type
     let s = self.fresh!("L")
     self.out.push!("(declare-datatypes (({s} 0)) ((({s}_ ({s}_at (Array Int {of.sort})) ({s}_len Int)))))")
-    let t = Type(kind: LIST, key: key, sort: s, parts: [of])
+    let t = Type(kind: Kind.List, key: key, sort: s, parts: [of])
     self.sorts.set!(key, t)
     t
   fn union_type(self: inout Self, all: [Type]) -> Type:
     var flat: [Type] = []
     for t in all:
-      for x in if t.kind == UNION then t.parts else [t]:
+      for x in if t.kind is Kind.Union then t.parts else [t]:
         if not flat.any(y => y.key == x.key):
           flat.push!(x)
     return flat[0] if flat.len() == 1
@@ -500,7 +501,7 @@ struct Prover:
     for i in 0..sorted.len():
       cases += "({s}_m{i} ({s}_v{i} {sorted[i].sort}))"
     self.out.push!("(declare-datatypes (({s} 0)) (({cases})))")
-    let t = Type(kind: UNION, key: key, sort: s, parts: sorted)
+    let t = Type(kind: Kind.Union, key: key, sort: s, parts: sorted)
     self.sorts.set!(key, t)
     t
   # A type as it is written. `n` is where to say what is wrong.
@@ -600,7 +601,7 @@ struct Prover:
     if self.making.contains(key):
       no(n, "`{name}`, which can hold itself,")
     self.making.push!(key)
-    var t = Type(kind: STRUCT, key: key, sort: "", item: [item], given: given, fails: what == "error")
+    var t = Type(kind: Kind.Struct, key: key, sort: "", item: [item], given: given, fails: what == "error")
     if i < ns.len() and is_block(ns[i]):
       for g in ns[i].groups():
         var fs = parts(g)
@@ -620,7 +621,7 @@ struct Prover:
     t.sort = s
     var fields = ""
     for k in 0..t.parts.len():
-      if t.parts[k].kind == FUN:
+      if t.parts[k].kind is Kind.Fun:
         self.type_error(n, name)
       fields += " ({s}_{k} {t.parts[k].sort})"
     self.out.push!("(declare-datatypes (({s} 0)) ((({s}_{fields}))))")
@@ -635,14 +636,14 @@ struct Prover:
 
   # The same value as another type: a member of a union as the union, and the other way round where the program has tested it
   fn as_type(self: inout Self, v: Val, t: Type, n: Ast) -> Val:
-    return v if v.t.key == t.key or v.t.kind == FUN or t.kind == FUN
-    if t.kind == UNION and v.t.kind != UNION:
+    return v if v.t.key == t.key or v.t.kind is Kind.Fun or t.kind is Kind.Fun
+    if t.kind is Kind.Union and v.t.kind != Kind.Union:
       let i = index_in(t, v.t.key)
       return Val(t: t, s: "({t.sort}_m{i} {v.s})") if i >= 0
-    if v.t.kind == UNION and t.kind != UNION:
+    if v.t.kind is Kind.Union and t.kind != Kind.Union:
       let i = index_in(v.t, t.key)
       return member_of(v, i) if i >= 0
-    if v.t.kind == UNION and t.kind == UNION:
+    if v.t.kind is Kind.Union and t.kind is Kind.Union:
       let one = self.keep!(v)
       var s = ""
       for i in 0..v.t.parts.len():
@@ -656,33 +657,33 @@ struct Prover:
   fn join(self: inout Self, a: Val, b: Val) -> Type:
     if a.t.key == b.t.key then a.t else self.union_type!([a.t, b.t])
   fn either(self: inout Self, c: Str, a: Val, b: Val, n: Ast) -> Val:
-    return a if a.t.kind == FUN
+    return a if a.t.kind is Kind.Fun
     let t = self.join!(a, b)
     let x = self.as_type!(a, t, n)
     let y = self.as_type!(b, t, n)
     Val(t: t, s: ite(c, x.s, y.s))
   fn is_failure(self, v: Val) -> Str:
-    return if v.t.fails then "true" else "false" if v.t.kind != UNION
+    return if v.t.fails then "true" else "false" if v.t.kind != Kind.Union
     var s = "false"
     for i in 0..v.t.parts.len():
       if v.t.parts[i].fails:
         s = or_(s, is_member(v, i))
     s
   fn without_failures(self: inout Self, v: Val, n: Ast) -> Val:
-    return v if v.t.kind != UNION
+    return v if v.t.kind != Kind.Union
     let left = v.t.parts.filter x => not x.fails
     return unit() if left.is_empty()
     let t = self.union_type!(left)
     self.as_type!(v, t, n)
   fn only_failures(self: inout Self, v: Val, n: Ast) -> Val:
-    return v if v.t.kind != UNION
+    return v if v.t.kind != Kind.Union
     let left = v.t.parts.filter x => x.fails
     return unit() if left.is_empty()
     let t = self.union_type!(left)
     self.as_type!(v, t, n)
   fn equal(self: inout Self, a: Val, b: Val) -> Str:
     match a.t.kind:
-      LIST | TEXT:
+      Kind.List | Kind.Text:
         let x = self.keep!(a)
         let y = self.keep!(b)
         let n = self.numbers_of.get(x.s)
@@ -706,22 +707,22 @@ struct Prover:
         let _ = self.bounds.pop!()
         let every = "(and (= {len_of(x)} {len_of(y)}) (forall (({q} Int)) (=> {inside(q, len_of(x))} {same})))"
         # With `=` for a part of a text, the solver would find no examples.
-        return every if a.t.kind == TEXT
+        return every if a.t.kind is Kind.Text
         # The first half says nothing new, but the solver finds examples with it.
         "(or (= {x.s} {y.s}) {every})"
-      STRUCT:
+      Kind.Struct:
         var s = "true"
         for i in 0..a.t.parts.len():
           let same = self.equal!(field_of(a, i), field_of(b, i))
           s = and_(s, same)
         s
-      UNION:
+      Kind.Union:
         var s = "false"
         for i in 0..a.t.parts.len():
           let same = self.equal!(member_of(a, i), member_of(b, i))
           s = or_(s, and_(and_(is_member(a, i), is_member(b, i)), same))
         s
-      NIL -> "true"
+      Kind.Nil -> "true"
       _ -> "(= {a.s} {b.s})"
   # An item that is read has all that its type says.
   fn read(self: inout Self, v: Val, i: Str) -> Val:
@@ -814,7 +815,7 @@ struct Prover:
       let to = self.expr!(ns, i!, 5, from.t)
       cond = "(and (<= {from.s} {q}) ({below} {q} {to.s}))"
     else:
-      if from.t.kind != LIST:
+      if from.t.kind != Kind.List:
         no(name, "`all` and `any` over a `{short(from.t)}`")
       let list = self.keep!(from)
       cond = inside(q, len_of(list))
@@ -874,7 +875,7 @@ struct Prover:
         self.now.live = and_(live, bad)
         let b = self.expr!(ns, i!, l, want)
         self.now.live = live
-        a = if v.t.kind == UNION then self.either!(bad, b, good, o) else if v.t.fails then b else v
+        a = if v.t.kind is Kind.Union then self.either!(bad, b, good, o) else if v.t.fails then b else v
         continue
       let b = self.expr!(ns, i!, l + 1, a.t)
       a = if l == 3 then self.compared!(ns, i!, o, a, b) else self.operator!(o, w, a, b)
@@ -894,10 +895,10 @@ struct Prover:
     self.now.live = live
     boolean(and_(left, rest.s))
   fn is_type(self, v: Val, t: Type) -> Str:
-    return if index_in(t, v.t.key) >= 0 or v.t.key == t.key then "true" else "false" if v.t.kind != UNION
+    return if index_in(t, v.t.key) >= 0 or v.t.key == t.key then "true" else "false" if v.t.kind != Kind.Union
     var s = "false"
     for i in 0..v.t.parts.len():
-      if v.t.parts[i].key == t.key or t.kind == UNION and index_in(t, v.t.parts[i].key) >= 0:
+      if v.t.parts[i].key == t.key or t.kind is Kind.Union and index_in(t, v.t.parts[i].key) >= 0:
         s = or_(s, is_member(v, i))
     s
   fn operator(self: inout Self, o: Ast, w: Str, a: Val, b: Val) -> Val:
@@ -909,7 +910,7 @@ struct Prover:
       let two = self.keep!(y)
       let same = self.equal!(one, two)
       return boolean(if w == "==" then same else not_(same))
-    return self.joined!(a, b) if w == "+" and a.t.kind == TEXT and b.t.kind == TEXT
+    return self.joined!(a, b) if w == "+" and a.t.kind is Kind.Text and b.t.kind is Kind.Text
     if wraps(a.t) or wraps(b.t):
       let v = self.operator!(o, w, bare(a), bare(b))
       return v if level(w) == 3 or w == "/" and wraps(b.t)
@@ -919,7 +920,7 @@ struct Prover:
     # `2 * 10.s`, `t * n` and `t / n` are times, and `t / 1.ms` is a number.
     let times = a.t.key == "Duration" or b.t.key == "Duration"
     let scales = times and a.t.key != b.t.key and (w == "*" or w == "/")
-    if a.t.kind != INT or b.t.kind != INT or b.t.key != a.t.key and not compares and not scales:
+    if a.t.kind != Kind.Int or b.t.kind != Kind.Int or b.t.key != a.t.key and not compares and not scales:
       no(o, "`{w}` with these values")
     let t = if scales and w == "*" and b.t.key == "Duration" then b.t else if times and not scales and w == "/" then KIND_INT else a.t
     let x = a.s
@@ -951,10 +952,10 @@ struct Prover:
     var t = self.told!(n) ?? want ?? KIND_INT
     if t.key == "Duration":
       t = KIND_INT
-    if t.kind == UNION:
-      let ints = t.parts.filter x => x.kind == INT
+    if t.kind is Kind.Union:
+      let ints = t.parts.filter x => x.kind is Kind.Int
       t = if ints.len() == 1 then ints[0] else KIND_INT
-    Val(t: if t.kind == INT then t else KIND_INT, s: decimal(s))
+    Val(t: if t.kind is Kind.Int then t else KIND_INT, s: decimal(s))
   fn local(self, name: Str) -> Int:
     var k = self.now.vars.len() - 1
     while k >= 0:
@@ -976,7 +977,7 @@ struct Prover:
         names.push!(Ast.group([name]))
       else:
         let v = self.value!(row[from..], None)
-        vars.push!(Var(name: name.text(), v: if v.t.kind == FUN then v else self.keep!(v)))
+        vars.push!(Var(name: name.text(), v: if v.t.kind is Kind.Fun then v else self.keep!(v)))
       args.push!(Ast.group([..row[0..from], name]))
     let code = [Ast.parens(names), self.nothing, ..ns[i..end], Ast.parens(args)]
     i = end + 1
@@ -1031,7 +1032,7 @@ struct Prover:
         i += 1
         place.at = at
         v = self.now.vars[at].v
-        let t = if v.t.kind == FUN then None else self.told!(n)
+        let t = if v.t.kind is Kind.Fun then None else self.told!(n)
         if t is Type and is_reachable(v.t, t):
           v = self.as_type!(v, t, n)
       else:
@@ -1083,7 +1084,7 @@ struct Prover:
     var of: Type? = None
     let told = self.told!(n)
     for t in [told, want]:
-      if t is Type and t.kind == LIST and of is None:
+      if t is Type and t.kind is Kind.List and of is None:
         of = t.parts[0]
     var items = []
     for g in n.groups():
@@ -1153,8 +1154,8 @@ struct Prover:
       if t is Type:
         i += 1
         let args = self.args!(call)
-        return Val(t: t, s: ite(args[0].v.s, "1", "0")) if args.len() == 1 and args[0].v.t.kind == BOOL
-        if args.len() != 1 or args[0].v.t.kind != INT:
+        return Val(t: t, s: ite(args[0].v.s, "1", "0")) if args.len() == 1 and args[0].v.t.kind is Kind.Bool
+        if args.len() != 1 or args[0].v.t.kind != Kind.Int:
           no(n, "this conversion")
         return self.fitting!(n, t, args[0].v.s, "the number can be too large or too small for `{name}`")
       if name == "dbg":
@@ -1180,7 +1181,7 @@ struct Prover:
       let args = self.args!(ns[i + 2])
       i += 3
       let t = int_type(name) ?? KIND_INT
-      if args.len() != 1 or args[0].v.t.kind != INT:
+      if args.len() != 1 or args[0].v.t.kind != Kind.Int:
         no(n, "this conversion")
       return self.wrapped!(t, args[0].v.s)
     var path = [n]
@@ -1236,7 +1237,7 @@ struct Prover:
       _ -> no(n, "`{name}`")
   fn build(self: inout Self, item: Ast, args: [Arg], given: [Type], want: Type?, n: Ast) -> Val:
     var types = given
-    if types.is_empty() and want is Type and want.kind == STRUCT and want.item[0] == item:
+    if types.is_empty() and want is Type and want.kind is Kind.Struct and want.item[0] == item:
       types = want.given
     if types.is_empty() and is_kind(parts(item), 2, "angles"):
       # The type parameters come from the fields.
@@ -1250,7 +1251,7 @@ struct Prover:
           if (is_word(fs, 0, a.label) or a.label == "") and is_word(fs, 1, ":"):
             learn(binds!, fs[2..], a.v.t)
       types = binds.map b => b.t
-      if types.any(t => t.kind == FUN):
+      if types.any(t => t.kind is Kind.Fun):
         no(n, "a value whose type parameters nothing shows")
     let t = self.declared!(item, types, n)
     var s = ""
@@ -1281,7 +1282,7 @@ struct Prover:
   # What comes now is about each number `q` that fits `cond`, and about `x`, which depends on it.
   fn quantify(self: inout Self, q: Str, cond: Str, x: Val):
     self.bounds.push!(Bound(name: q, cond: cond))
-    if x.t.kind != INT or x.s != q:
+    if x.t.kind != Kind.Int or x.s != q:
       self.fact!(well(x))
   # Whether `v` is true for all of them, or for one
   fn quantified(self: inout Self, all: Bool, v: Val) -> Val:
@@ -1329,13 +1330,13 @@ struct Prover:
   fn indexed(self: inout Self, n: Ast, v: Val, place: inout Place) -> Val:
     if not has_items(v.t):
       no(n, "an index into a `{short(v.t)}`")
-    let what = if v.t.kind == TEXT then "text" else "list"
+    let what = if v.t.kind is Kind.Text then "text" else "list"
     let ns = parts(n.groups()[0])
     let list = self.keep!(v)
     let size = len_of(list)
     if find_word(ns, 0, "..") < 0 and find_word(ns, 0, "..=") < 0:
       let k = self.value!(ns, None)
-      if k.t.kind != INT:
+      if k.t.kind != Kind.Int:
         no(n, "this index")
       let i = self.keep!(k)
       self.check!(n, inside(i.s, size), "the index can be outside of the {what}")
@@ -1375,7 +1376,7 @@ struct Prover:
     self.now.vars[p.at].v = kept
   # The value with one part of it replaced
   fn with_part(self: inout Self, v: Val, steps: [Step], new: Val, n: Ast) -> Val:
-    return new if steps.is_empty() and v.t.kind == FUN
+    return new if steps.is_empty() and v.t.kind is Kind.Fun
     return self.as_type!(new, v.t, n) if steps.is_empty()
     let x = steps[0]
     let one = self.keep!(v)
@@ -1395,14 +1396,14 @@ struct Prover:
   fn method(self: inout Self, name: Ast, v: Val, place: Place, args: [Arg], change: Bool) -> Val:
     let m = name.text()
     # Values are independent of each other, so a copy is the value itself.
-    return v if m == "copy" and args.is_empty() and v.t.kind != FUN
-    if v.t.kind == LIST:
+    return v if m == "copy" and args.is_empty() and v.t.kind != Kind.Fun
+    if v.t.kind is Kind.List:
       return self.list_method!(name, m, self.keep!(v), place, args)
-    if v.t.kind == TEXT:
+    if v.t.kind is Kind.Text:
       return self.text_method!(name, m, self.keep!(v), args)
-    if v.t.kind == INT and args.len() == 1 and ["add", "sub", "mul"].contains(m):
+    if v.t.kind is Kind.Int and args.len() == 1 and ["add", "sub", "mul"].contains(m):
       no(name, "`{m}`")
-    if v.t.kind == UNION:
+    if v.t.kind is Kind.Union:
       let one = self.keep!(v)
       let bad = self.named!("Bool", self.is_failure(one))
       match m:
@@ -1414,7 +1415,7 @@ struct Prover:
           let good = self.without_failures!(one, name)
           self.either!(bad, args[0].v, good, name)
         _ -> no(name, "`{m}` of a union")
-    else if v.t.kind == STRUCT:
+    else if v.t.kind is Kind.Struct:
       let of = parts(v.t.item[0])
       let body = of[of.len() - 1]
       if is_block(body):
@@ -1520,15 +1521,15 @@ struct Prover:
   # A value as `str` and a hole write it
   fn shown_as(self: inout Self, v: Val, n: Ast) -> Val:
     match v.t.kind:
-      TEXT -> v
-      BOOL:
+      Kind.Text -> v
+      Kind.Bool:
         let yes = self.literal!("true")
         let no = self.literal!("false")
         self.keep!(Val(t: KIND_TEXT, s: ite(v.s, yes.s, no.s)))
-      INT if v.t.key == "Char":
+      Kind.Int if v.t.key == "Char":
         let x = self.keep!(v)
         self.keep!(Val(t: KIND_TEXT, s: "(utf8 {x.s})"))
-      INT:
+      Kind.Int:
         let x = self.keep!(v)
         let s = "(digits {x.s})"
         let out = self.keep!(Val(t: KIND_TEXT, s: s))
@@ -1725,7 +1726,7 @@ struct Prover:
       let colon = find_word(ps, 0, ":")
       if colon >= 0:
         learn(binds!, type_part(ps[colon + 1..]), args[at].v.t)
-    names.append!(binds.filter b => b.t.kind != FUN)
+    names.append!(binds.filter b => b.t.kind != Kind.Fun)
     let before = self.names
     self.names = names
     var vars = []
@@ -1735,7 +1736,7 @@ struct Prover:
       let a = args[from[k]]
       let who = ps[if colon > 0 then colon - 1 else ps.len() - 1].text()
       var v = a.v
-      if colon >= 0 and v.t.kind != FUN and who != "self":
+      if colon >= 0 and v.t.kind != Kind.Fun and who != "self":
         let t = self.type_from!(type_part(ps[colon + 1..]), n)
         v = self.as_type!(v, t, n)
       vars.push!(Var(name: who, v: self.keep!(v)))
@@ -1750,9 +1751,9 @@ struct Prover:
     self.used.push!(id)
     self.depth += 1
     self.now.vars = vars
-    let end = self.block!(ns[ns.len() - 1], gives.kind != NIL or gives.fails)
+    let end = self.block!(ns[ns.len() - 1], gives.kind != Kind.Nil or gives.fails)
     if self.now.live != "false":
-      let v = if gives.kind == NIL then unit() else self.as_type!(end, gives, n)
+      let v = if gives.kind is Kind.Nil then unit() else self.as_type!(end, gives, n)
       self.exits.push!(Exit(state: self.now, v: Val(t: gives, s: v.s)))
     self.depth -= 1
     self.calls.pop!()
@@ -1788,7 +1789,7 @@ struct Prover:
       let a = args[from[k]]
       if find_word(parts(params[k]), 0, "inout") >= 0 and not state.vars.is_empty():
         self.put!(a.place, state.vars[k].v, n)
-    if gives.kind == NIL then Val(t: gives, s: "nil") else self.keep!(v)
+    if gives.kind is Kind.Nil then Val(t: gives, s: "nil") else self.keep!(v)
   fn default(self: inout Self, t: Type) -> Str:
     let s = self.fresh!("x")
     self.out.push!("(declare-const {s} {t.sort})")
@@ -1797,7 +1798,7 @@ struct Prover:
     if self.now.live != "false":
       if self.depth > 0:
         let t = self.gives
-        let x = if t.kind == NIL then Val(t: t, s: "nil") else self.as_type!(v, t, n)
+        let x = if t.kind is Kind.Nil then Val(t: t, s: "nil") else self.as_type!(v, t, n)
         let kept = self.keep!(x)
         self.now.live = self.live!()
         self.exits.push!(Exit(state: self.now, v: kept))
@@ -1855,7 +1856,7 @@ struct Prover:
           self.now.live = and_(live, c)
         if w == "return":
           let what = ns[1..if at > 0 then at else ns.len()]
-          let want: Type? = if self.depth > 0 and self.gives.kind != NIL then self.gives else None
+          let want: Type? = if self.depth > 0 and self.gives.kind != Kind.Nil then self.gives else None
           let v = if what.is_empty() then unit() else self.value!(what, want)
           self.leave!(v, n)
         else:
@@ -1928,7 +1929,7 @@ struct Prover:
     let written = if is_word(ns, 2, ":") then self.type_from!(ns[3..eq], name) else None
     let known = written ?? self.told!(name)
     if to < 0:
-      let v = self.right_side!(ns[eq + 1..], if known is Type and known.kind == FUN then None else known)
+      let v = self.right_side!(ns[eq + 1..], if known is Type and known.kind is Kind.Fun then None else known)
       let kept = self.keep!(v)
       self.bind!(name.text(), kept)
       return
@@ -1948,7 +1949,7 @@ struct Prover:
     self.bind!(name.text(), good)
   fn bind(self: inout Self, name: Str, v: Val):
     self.now.vars.push!(Var(name: name, v: v))
-    if self.depth == 0 and self.bounds.is_empty() and v.t.kind != FUN and name != "_":
+    if self.depth == 0 and self.bounds.is_empty() and v.t.kind != Kind.Fun and name != "_":
       self.shown.push!(Var(name: name, v: v))
   fn assign(self: inout Self, ns: [Ast], at: Int):
     let w = word(ns[at])
@@ -1975,7 +1976,7 @@ struct Prover:
     for i in 0..a.vars.len():
       let x = a.vars[i].v
       let y = b.vars[i].v
-      if x.t.kind == FUN or x.s == y.s and x.t.key == y.t.key:
+      if x.t.kind is Kind.Fun or x.s == y.s and x.t.key == y.t.key:
         out.vars.push!(a.vars[i])
       else:
         let v = self.either!(c, x, y, n)
@@ -2091,7 +2092,7 @@ struct Prover:
     var from = 0
     for i in 0..ns.len() + 1:
       if i == ns.len() or is_word(ns, i, "|"):
-        let x = self.value!(ns[from..i], if v.t.kind == INT then v.t else None)
+        let x = self.value!(ns[from..i], if v.t.kind is Kind.Int then v.t else None)
         let one = self.operator!(n, "==", v, x)
         c = or_(c, one.s)
         from = i + 1
@@ -2136,7 +2137,7 @@ struct Prover:
     let closed = find_word(head, 0, "..=")
     if open < 0 and closed < 0:
       let got = self.value!(head, None)
-      if got.t.kind != LIST:
+      if got.t.kind != Kind.List:
         no(ns[3], "a loop over a `{short(got.t)}`")
       let list = self.keep!(got)
       self.steps!(n, block, code, rules, [], name, "0", len_of(list), list)
@@ -2175,7 +2176,7 @@ struct Prover:
   fn steps(self: inout Self, n: Ast, block: Ast, code: [Ast], rules: [Ast], cond: [Ast], name: Str, from: Str, to: Str, over: Val?):
     let k = self.around.len() - 1
     let base = self.now.vars.len()
-    let counts = over is Val and over.t.kind == INT
+    let counts = over is Val and over.t.kind is Kind.Int
     if counts:
       self.now.vars.push!(Var(name: name, v: Val(t: over.expect("a number").t, s: from)))
     self.rules!(rules, "when the loop starts")
@@ -2300,9 +2301,9 @@ fn field_named(t: Type, name: Str) -> Int:
   -1
 # Whether a value of the type `a` can be seen as `b`
 fn is_reachable(a: Type, b: Type) -> Bool:
-  return a.parts.any(x => index_in(b, x.key) >= 0) if a.kind == UNION and b.kind == UNION
-  return index_in(a, b.key) >= 0 if a.kind == UNION
-  b.kind == UNION and index_in(b, a.key) >= 0
+  return a.parts.any(x => index_in(b, x.key) >= 0) if a.kind is Kind.Union and b.kind is Kind.Union
+  return index_in(a, b.key) >= 0 if a.kind is Kind.Union
+  b.kind is Kind.Union and index_in(b, a.key) >= 0
 # Whether a declaration is a `type X = new T`
 fn is_new(item: Ast) -> Bool:
   let ns = parts(item)
@@ -2324,7 +2325,7 @@ fn opened(found: Ast?) -> Ast?:
   Ast.group([ns[eq + 1], ..ns[1..eq], Ast.block(lines)])
 # Whether a type is made with `new`
 fn wraps(t: Type) -> Bool:
-  t.kind == STRUCT and is_word(parts(t.item[0]), 0, "new")
+  t.kind is Kind.Struct and is_word(parts(t.item[0]), 0, "new")
 # What such a value is made from
 fn bare(v: Val) -> Val:
   if wraps(v.t) then bare(field_of(v, 0)) else v
@@ -2339,28 +2340,28 @@ fn type_part(ns: [Ast]) -> [Ast]:
   if is_word(ns, 0, "inout") or is_word(ns, 0, "sink") then ns[1..] else ns
 # Finds type parameters by comparing a written type with a real one.
 fn learn(binds: inout [Bind], ns: [Ast], t: Type):
-  return if ns.is_empty() or t.kind == FUN
+  return if ns.is_empty() or t.kind is Kind.Fun
   let n = ns[0]
   if ns.len() == 1 and n.kind() == "ident":
     for i in 0..binds.len():
-      if binds[i].name == n.text() and binds[i].t.kind == FUN:
+      if binds[i].name == n.text() and binds[i].t.kind is Kind.Fun:
         binds[i].t = t
-  else if ns.len() == 1 and n.kind() == "brackets" and t.kind == LIST:
+  else if ns.len() == 1 and n.kind() == "brackets" and t.kind is Kind.List:
     learn(binds!, parts(n.groups()[0]), t.parts[0])
   else if ns.len() == 2 and is_word(ns, 1, "?") and t.key != "None":
-    let left = if t.kind == UNION then t.parts.filter(x => x.key != "None") else [t]
+    let left = if t.kind is Kind.Union then t.parts.filter(x => x.key != "None") else [t]
     if left.len() == 1:
       learn(binds!, ns[0..1], left[0])
 # One name of an `enum`. Two with the same name in different modules differ in their text.
 fn name_type(item: Ast, of: Str, name: Str) -> Type:
-  Type(kind: NIL, key: "{of}.{name} {item}", sort: "Nil", names: ["{of}.{name}"])
+  Type(kind: Kind.Nil, key: "{of}.{name} {item}", sort: "Nil", names: ["{of}.{name}"])
 # The name of a type for people
 fn short(t: Type) -> Str:
   match t.kind:
-    NIL -> t.names.get(0) ?? t.key
-    LIST -> "[{short(t.parts[0])}]"
-    UNION -> t.parts.map(x => short(x)).join(" | ")
-    STRUCT -> parts(t.item[0])[1].text()
+    Kind.Nil -> t.names.get(0) ?? t.key
+    Kind.List -> "[{short(t.parts[0])}]"
+    Kind.Union -> t.parts.map(x => short(x)).join(" | ")
+    Kind.Struct -> parts(t.item[0])[1].text()
     _ -> t.key
 # A number as the solver reads it: `0xff` and `1_000` become plain
 fn decimal(s: Str) -> Str:
@@ -2416,7 +2417,7 @@ fn prove(p: inout Prover, f: Ast):
     if find_word(ps, 0, "cap") >= 0 or find_word(ps, 0, "inout") >= 0:
       Ast.error(g, "a proof takes plain values, no capabilities and nothing that it changes")
     let t = p.type_from!(type_part(ps[2..]), ps[0])
-    if t.kind == FUN:
+    if t.kind is Kind.Fun:
       no(ps[0], "functions as inputs")
     let v = p.unknown!(t, ps[0])
     p.bind!(ps[0].text(), v)
@@ -2431,32 +2432,32 @@ fn letters(depth: Int) -> Int:
 # The terms that show a value. `read_back` reads the answers in the same order.
 fn looks(v: Val, depth: Int, out: inout [Str]):
   match v.t.kind:
-    INT | BOOL -> out.push!(v.s)
-    LIST:
+    Kind.Int | Kind.Bool -> out.push!(v.s)
+    Kind.List:
       out.push!(len_of(v))
       if depth > 0:
         for i in 0..6:
           looks(item_of(v, "{i}"), depth - 1, out!)
-    TEXT:
+    Kind.Text:
       out.push!(len_of(v))
       for i in 0..letters(depth):
         out.push!(item_of(v, "{i}").s)
-    STRUCT:
+    Kind.Struct:
       for i in 0..v.t.parts.len():
         looks(field_of(v, i), depth, out!)
-    UNION:
+    Kind.Union:
       for i in 0..v.t.parts.len():
         out.push!(is_member(v, i))
         looks(member_of(v, i), depth, out!)
     _ -> ()
 fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
   match t.kind:
-    INT | BOOL:
+    Kind.Int | Kind.Bool:
       i += 1
       let n = shown_number(from.get(i - 1) ?? "?")
       let ns = if t.key == "Duration" then n.parse_int() else None
       if ns is Int then str(ns * 1.ns) else n
-    LIST:
+    Kind.List:
       i += 1
       let n = number_in(from.get(i - 1) ?? "") ?? 99
       var items = []
@@ -2469,7 +2470,7 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
         items.push!("..")
       let more = if n > 6 and n < 99 then " with {n} items" else ""
       "[{items.join(", ")}]{more}"
-    TEXT:
+    Kind.Text:
       let n = number_in(from.get(i) ?? "") ?? 99
       var bytes = []
       for k in 0..min(n, letters(depth)):
@@ -2477,14 +2478,14 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
       i += 1 + letters(depth)
       let more = if n <= letters(depth) then "" else if n == 99 then " and more" else " and more, {n} bytes"
       shown_text(bytes) + more
-    STRUCT:
+    Kind.Struct:
       var fields = []
       for k in 0..t.parts.len():
         let x = read_back(t.parts[k], depth, from, i!)
         return x if wraps(t)
         fields.push!("{t.names[k]}: {x}")
       if fields.is_empty() then short(t) else "{short(t)}({fields.join(", ")})"
-    UNION:
+    Kind.Union:
       var out = "?"
       for k in 0..t.parts.len():
         i += 1
@@ -2497,10 +2498,10 @@ fn read_back(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
 # The same as words, from which the compiler makes the value again. A `?` stands for what is not known.
 fn exact(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
   match t.kind:
-    INT | BOOL:
+    Kind.Int | Kind.Bool:
       i += 1
       "{shown_number(from.get(i - 1) ?? "?")} "
-    LIST:
+    Kind.List:
       i += 1
       let n = number_in(from.get(i - 1) ?? "") ?? 99
       var out = if n > 6 or depth == 0 and n > 0 then "? " else "{n} "
@@ -2510,19 +2511,19 @@ fn exact(t: Type, depth: Int, from: [Str], i: inout Int) -> Str:
           if k < n:
             out += x
       out
-    TEXT:
+    Kind.Text:
       let n = number_in(from.get(i) ?? "") ?? 99
       var out = if n > letters(depth) then "? " else "{n} "
       for k in 0..min(n, letters(depth)):
         out += (from.get(i + 1 + k) ?? "?") + " "
       i += 1 + letters(depth)
       out
-    STRUCT:
+    Kind.Struct:
       var out = ""
       for x in t.parts:
         out += exact(x, depth, from, i!)
       out
-    UNION:
+    Kind.Union:
       var out = "? "
       for x in t.parts:
         i += 1
@@ -2652,7 +2653,7 @@ fn sized() -> Str:
   out
 
 # Asks one question, and says what its answer is and which values belong to it. With `easy`, only inputs count that are pleasant to read.
-fn ask_one(p: Prover, k: Int, easy: Bool, f: Ast, proc: cap Proc) -> Answer:
+fn ask_one(p: Prover, k: Int, easy: Bool, f: Ast) -> Answer:
   let ask = p.asks[k]
   var terms = []
   var only = ""
@@ -2662,7 +2663,7 @@ fn ask_one(p: Prover, k: Int, easy: Bool, f: Ast, proc: cap Proc) -> Answer:
   let values = if terms.is_empty() then "" else "(get-value ({terms.join(" ")}))"
   let text = "{p.out[0..ask.at].join("\n")}\n(assert {ask.cond}){if easy then only else ""}\n(check-sat){values}"
   # All of it has to fit into the 10 seconds that a macro has.
-  let out = if easy then run(min(p.wait * 1000, 1500), 2, text, f, proc) else run(p.wait * 1000, p.wait + 1, text, f, proc)
+  let out = if easy then run(min(p.wait * 1000, 1500), 2, text, f) else run(p.wait * 1000, p.wait + 1, text, f)
   let end = out.find("\n") ?? out.len()
   Answer(said: out[0..end], values: out[end..])
 struct Answer:
@@ -2678,7 +2679,7 @@ fn run(wait: Int, all: Int, text: Str, f: Ast, proc: cap Proc) -> Str:
 
 const QUICK = 2
 # First, all questions get a second each. Most proofs end with that. The first one with another answer gets all the time and an example.
-fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
+fn solve(p: Prover, f: Ast) -> Ast:
   let nothing = Ast.block([])
   var from = 0
   while from < p.asks.len():
@@ -2693,7 +2694,7 @@ fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
         let ms = if ask.possible then 300 else 1000
         text += "\n(set-option :timeout {ms})(push)(assert {ask.cond})(echo \"#\")(check-sat)(pop)\n"
     # If the time for all of them ends between two questions, `timeout` stands below the last answer.
-    let answers = run(1000, QUICK, text, f, proc).split("#").map x => x.trim().split("\n")[0]
+    let answers = run(1000, QUICK, text, f).split("#").map x => x.trim().split("\n")[0]
     var k = from
     # The time may have ended before the last questions. They get another run, without those before them.
     while k < p.asks.len() and k - from + 1 < answers.len() and (answers[k - from + 1] == "unsat") != p.asks[k].possible and answers[k - from + 1] != "timeout":
@@ -2712,8 +2713,8 @@ fn solve(p: Prover, f: Ast, proc: cap Proc) -> Ast:
     let first = if late then "unknown" else answers[k - from + 1]
     if first != "sat" and first != "unknown":
       Ast.error(ask.node, "the solver does not understand this: {first}")
-    let easy = ask_one(p, k, true, f, proc)
-    let any = if easy.said == "sat" then easy else ask_one(p, k, false, f, proc)
+    let easy = ask_one(p, k, true, f)
+    let any = if easy.said == "sat" then easy else ask_one(p, k, false, f)
     if any.said == "unsat":
       from = k + 1
       continue
