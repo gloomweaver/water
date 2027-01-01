@@ -116,11 +116,11 @@ cap Editor:
 fn send(j: Json, to: cap Editor):
   let body = j.write()
   to.send("Content-Length: {body.len()}\r\n\r\n{body}")
-fn answer(id: Json, result: Json, to: cap Editor):
+fn answer(id: Json, result: Json):
   send(obj([m("jsonrpc", s("2.0")), m("id", id), m("result", result)]))
-fn refuse(id: Json, code: Int, msg: Str, to: cap Editor):
+fn refuse(id: Json, code: Int, msg: Str):
   send(obj([m("jsonrpc", s("2.0")), m("id", id), m("error", obj([m("code", n(code)), m("message", s(msg))]))]))
-fn tell(method: Str, params: Json, to: cap Editor):
+fn tell(method: Str, params: Json):
   send(obj([m("jsonrpc", s("2.0")), m("method", s(method)), m("params", params)]))
 
 # Takes messages apart until the input ends or says `exit`.
@@ -250,7 +250,7 @@ fn prove(j: Job, out: Inbox, sys: cap driver.System):
     driver.prove(driver.Host(loose: true, open: j.open, later_proofs: true, judged: j.judged, main: j.file, wants: j.wants, turn: j.turn, now: j.now, out: out), j.root, j.flags, PROOF_LIMIT)
   # An answer about no proof says that this is the end.
   let _ = out.send(driver.Judged(key: "", turn: j.turn))
-fn learned(st: inout State, j: driver.Judged, to: cap Editor):
+fn learned(st: inout State, j: driver.Judged):
   if j.key == "":
     let file = replace(st.proving!, "")
     if j.turn == st.tick and st.docs.has(file):
@@ -267,7 +267,7 @@ fn learned(st: inout State, j: driver.Judged, to: cap Editor):
       # The next check finds the answer and its place.
       st.views[file].tick = -1
       st.wait_for!(file)
-fn show_marks(st: State, file: Str, to: cap Editor):
+fn show_marks(st: State, file: Str):
   if st.marks and st.views[file].x.l.host.links.any(q => is_shown(q)):
     send(obj([m("jsonrpc", s("2.0")), m("id", s("marks")), m("method", s("workspace/codeLens/refresh"))]))
 fn is_running(st: State, file: Str, q: driver.Link) -> Bool:
@@ -293,7 +293,7 @@ fn stale(all: [Json], k: Int, method: Str) -> Bool:
     return true if text_at(all[i], "method") == "textDocument/didChange" and text_at(all[i], "params.textDocument.uri") == uri
   false
 
-fn notice(st: inout State, method: Str, p: Json, to: cap Editor):
+fn notice(st: inout State, method: Str, p: Json):
   let uri = text_at(p, "textDocument.uri")
   let file = path_of(uri)
   match method:
@@ -334,7 +334,7 @@ fn options(st: inout State, o: Json):
   st.proofs = at(o, "proofs.background").bool() ?? st.proofs
   st.links = at(o, "links").bool() ?? st.links
 
-fn request(st: inout State, id: Json, method: Str, p: Json, to: cap Editor, sys: cap driver.System):
+fn request(st: inout State, id: Json, method: Str, p: Json, sys: cap driver.System):
   if method == "initialize":
     for f in at(p, "workspaceFolders").items():
       st.folders.push!(path_of(text_at(f, "uri")))
@@ -484,7 +484,7 @@ fn after(p: Pos, len: Int) -> Pos:
 
 # ---- programs
 
-fn analyse(st: State, main: Str, text: Str, want: Pos, sys: cap driver.System) -> View:
+fn analyse(st: State, main: Str, text: Str, want: Pos) -> View:
   var open = texts(st)
   open.set!(main, text)
   let x = driver.look(main, root_of(main, text, open), st.flags, LIMIT, open, st.still, st.judged)
@@ -497,7 +497,7 @@ fn texts(st: State) -> Map<Str, Str>:
     out.set!(k, st.docs[k].text)
   out
 # Imports start at the folder of the program's main file, which can be any folder around this file.
-fn root_of(main: Str, text: Str, open: Map<Str, Str>, sys: cap driver.System) -> Str:
+fn root_of(main: Str, text: Str, open: Map<Str, Str>) -> Str:
   let own = driver.folder(main)
   let around = driver.project_of(own, open)
   if around is manifest.Project:
@@ -513,14 +513,14 @@ fn root_of(main: Str, text: Str, open: Map<Str, Str>, sys: cap driver.System) ->
       break if dir == "" or dir == "/"
       dir = driver.folder(dir[0..dir.len() - 1])
   own
-fn refresh(st: inout State, file: Str, sys: cap driver.System):
+fn refresh(st: inout State, file: Str):
   if st.views.has(file):
     return if st.views[file].tick == st.tick
   st.views.set!(file, analyse(st, file, st.docs[file].text, Pos()))
 
 # ---- errors and warnings
 
-fn publish(st: inout State, file: Str, to: cap Editor, sys: cap driver.System):
+fn publish(st: inout State, file: Str):
   return if not st.docs.has(file)
   refresh(st!, file)
   let d = st.docs[file]
@@ -574,7 +574,7 @@ fn located(st: State, v: View, e: reader.Error, sys: cap driver.System) -> Json:
   var ms = []
   for f in ways:
     let text = "{f.name}: {v.i.line(f.pos).trim()}" + (if f.note == "" then "" else "  ({f.note})")
-    ms.push!(obj([m("location", location(st, v, f.pos, 1, sys.fs)), m("message", s(text))]))
+    ms.push!(obj([m("location", location(st, v, f.pos, 1)), m("message", s(text))]))
   obj([m("range", range(v.i, e.pos, len)), m("severity", n(1)), m("code", s(e.code)), m("source", s("water")), m("message", s(e.msg)), m("relatedInformation", list(ms))])
 # How much of the line belongs to the thing at a place
 fn token_len(i: look.Index, p: Pos) -> Int:
@@ -592,7 +592,7 @@ fn token_len(i: look.Index, p: Pos) -> Int:
 
 # ---- formatting
 
-fn formatted(st: State, file: Str, sys: cap driver.System) -> Json:
+fn formatted(st: State, file: Str) -> Json:
   let old = st.docs[file].text
   # Text stays as it is after an error in it, which is on the screen already, or in `fmt:` of project.water.
   let prefs = driver.prefs(file, texts(st)) else:
@@ -796,7 +796,7 @@ fn described(v: View, def: Int, at: Pos) -> Str:
       "# " + v.i.defs[d.parent].name + "\n" + h
 
 # The macro call around a place, and what it stands for
-fn expanded(v: View, p: Pos, sys: cap driver.System) -> Json:
+fn expanded(v: View, p: Pos) -> Json:
   let c = expand.call_at(v.x.l.last.top, v.x.l.last.macros, p) else:
     return Json()
   let code = expand.code(v.x.l, c, true) ?? ""
@@ -804,7 +804,7 @@ fn expanded(v: View, p: Pos, sys: cap driver.System) -> Json:
 # The same below the description of a macro, if the cursor is on its name. It shows what the last check has seen, so that no macro
 # has to run for it.
 const SHOWN = 16  # lines
-fn preview(st: State, v: View, p: Pos, sys: cap driver.System) -> Str?:
+fn preview(st: State, v: View, p: Pos) -> Str?:
   let c = expand.call_at(v.x.l.last.top, v.x.l.last.macros, p)?
   let at = c.name.pos
   return None if at.line != p.line or p.col < at.col or p.col > at.col + c.name.text.len()
@@ -855,7 +855,7 @@ fn c_lines(v: View, c: look.FromC, at: prog.Place, fs: cap Fs) -> [Str]:
   let file = v.x.l.p.mods[c.module].files.get(at.file) ?? "<"
   return [] if file.starts_with("<")
   cshow.lines_of(fs.read(file) ?? "")
-fn c_hover(v: View, c: look.FromC, fs: cap Fs) -> Str:
+fn c_hover(v: View, c: look.FromC) -> Str:
   var out = "```water\n{c_shown(v, c)}\n```"
   let p = v.x.l.p
   let d = p.mods[c.module].decls.get(c.name)
@@ -874,7 +874,7 @@ fn c_hover(v: View, c: look.FromC, fs: cap Fs) -> Str:
 # The C compiler names a header as it was found, such as `include/../a.h`.
 fn whole_path(file: Str, fs: cap Fs) -> Str | FsError:
   if file.starts_with("/") and not file.contains("/../") then file else fs.real_path(file)
-fn c_location(v: View, c: look.FromC, fs: cap Fs) -> Json:
+fn c_location(v: View, c: look.FromC) -> Json:
   let at = c_place(v, c) else:
     return Json()
   let lines = c_lines(v, c, at)
@@ -890,7 +890,7 @@ fn c_location(v: View, c: look.FromC, fs: cap Fs) -> Json:
   obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(line, units(l, look.width(l[0..k]) + 1))), m("end", point(line, units(l, look.width(l[0..end]) + 1)))]))])
 # What an imported header has. What stands in its own folder comes before what it includes from elsewhere, and names that C reserves for
 # the system come last, or not at all if they begin with `__` and nobody asks for them.
-fn c_names(v: View, module: Int, typed: Str, out: inout [Json], fs: cap Fs):
+fn c_names(v: View, module: Int, typed: Str, out: inout [Json]):
   let p = v.x.l.p
   let mod = p.mods[module]
   let home = driver.folder(c_file(mod))
@@ -981,7 +981,7 @@ fn colored(v: View, g: reader.Node, out: inout [reader.Node]):
   for k in g.kids:
     colored(v, k, out!)
 
-fn hover(st: State, v: View, p: Pos, sys: cap driver.System) -> Json:
+fn hover(st: State, v: View, p: Pos) -> Json:
   let more = preview(st, v, p)
   let t = target(v.i, p) else:
     return if more is Str then obj([m("contents", obj([m("kind", s("markdown")), m("value", s(more))]))]) else Json()
@@ -1171,9 +1171,9 @@ fn uri_in(st: State, v: View, file: Int, fs: cap Fs) -> Str:
     path.make_dirs(path.parent(p)) ?? ()
     fs.write(p, source.text) ?? ()
   uri_of(p)
-fn location(st: State, v: View, p: Pos, len: Int, fs: cap Fs) -> Json:
+fn location(st: State, v: View, p: Pos, len: Int) -> Json:
   obj([m("uri", s(uri_in(st, v, p.file))), m("range", range(v.i, p, len))])
-fn definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
+fn definition(st: State, v: View, p: Pos) -> Json:
   let t = target(v.i, p) else:
     return Json()
   let c = c_at(v, p)
@@ -1187,7 +1187,7 @@ fn definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
     let home = if d.at >= 0 then v.x.l.homes[d.at] else -1
     return location(st, v, Pos(file: home, line: 1, col: 1), 0) if home >= 0
   location(st, v, d.pos, look.width(d.name))
-fn type_definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
+fn type_definition(st: State, v: View, p: Pos) -> Json:
   let t = target(v.i, p) else:
     return Json()
   let ty = v.x.g.notes.types.get(notes.key(t.pos)) ?? -1
@@ -1195,7 +1195,7 @@ fn type_definition(st: State, v: View, p: Pos, fs: cap Fs) -> Json:
   var out = []
   add_types(st, v, ty, out!)
   list(out)
-fn add_types(st: State, v: View, t: Int, out: inout [Json], fs: cap Fs):
+fn add_types(st: State, v: View, t: Int, out: inout [Json]):
   let i = v.x.g.ts.all[t]
   match i.kind:
     types.STRUCT if v.x.l.p.mods[i.module].is_c():
@@ -1260,7 +1260,7 @@ fn symbol(v: View, k: Int) -> Json:
 fn brief(t: Str) -> Str:
   if t.len() > 40 then cut_text(t, 37) + "..." else t
 # Above a proof whether it holds, and above a function that it names also the way to it
-fn lenses(st: State, file: Str, v: View, fs: cap Fs) -> Json:
+fn lenses(st: State, file: Str, v: View) -> Json:
   var out = []
   for q in v.x.l.host.links:
     if q.by.file == 1:
@@ -1353,7 +1353,7 @@ fn shape_of(st: Str, what: Str) -> Shape:
   Shape(label: st, what: what, params: help.params(st).map(x => help.param(x, "")))
 
 # The document as it is, or with the brackets closed that are open at the cursor
-fn view_for_call(st: inout State, file: Str, row: Int, character: Int, sys: cap driver.System) -> View:
+fn view_for_call(st: inout State, file: Str, row: Int, character: Int) -> View:
   let lines = st.docs[file].text.split("\n")
   if row < lines.len():
     let to = help.mended(help.filled(lines, row, look.byte_at(lines[row], col_at(lines[row], character))), row, look.byte_at(lines[row], col_at(lines[row], character)))
@@ -1361,7 +1361,7 @@ fn view_for_call(st: inout State, file: Str, row: Int, character: Int, sys: cap 
   refresh(st!, file)
   st.views[file]
 
-fn signature(v: View, offsets: Bool, p: Pos, fs: cap Fs) -> Json:
+fn signature(v: View, offsets: Bool, p: Pos) -> Json:
   let lines = v.i.lines[1]
   let row = p.line - 1
   return Json() if row >= lines.len()
@@ -1407,7 +1407,7 @@ fn open_params(x: Shape, call: help.Open) -> [Int]:
       out.push!(k)
   out
 
-fn shape(v: View, call: help.Open, fs: cap Fs) -> Shape?:
+fn shape(v: View, call: help.Open) -> Shape?:
   let l = v.i.lines[1][call.line]
   let end = help.name_end(l, call.at)
   let t = target(v.i, Pos(file: 1, line: call.line + 1, col: look.width(l[0..end]) + 1))?
@@ -1417,7 +1417,7 @@ fn shape(v: View, call: help.Open, fs: cap Fs) -> Shape?:
   if before.ends_with("|>") and not l[0..end].contains("|> .") and not has_hole(l[call.at + 1..]):
     out.skip = 1
   out
-fn called_at(v: View, t: Target, l: Str, end: Int, fs: cap Fs) -> Shape?:
+fn called_at(v: View, t: Target, l: Str, end: Int) -> Shape?:
   let p = v.x.l.p
   let c = c_at(v, t.pos)
   if c is look.FromC:
@@ -1529,7 +1529,7 @@ fn code_of(l: Str) -> Str:
 
 # What can stand for an argument: the names of the parameters that are still open, and the values of a type that has only a few. Says whether this is
 # all that can stand there, and then nothing else is in the list.
-fn arguments(v: View, call: help.Open, out: inout [Json], fs: cap Fs) -> Bool:
+fn arguments(v: View, call: help.Open, out: inout [Json]) -> Bool:
   let x = shape(v, call) else:
     return false
   let limit = x.label.starts_with("fn limit(")
@@ -1638,7 +1638,7 @@ fn everywhere(st: State, v: View, def: Int, whole: Bool, sys: cap driver.System)
         if e is Int:
           collect(st, w, e, whole, seen!, out!)
   out
-fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>, out: inout [Found], fs: cap Fs):
+fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>, out: inout [Found]):
   for k in 0..v.x.l.sources.len():
     let p = v.x.l.sources[k].path
     continue if seen.has(p)
@@ -1646,7 +1646,7 @@ fn collect(st: State, v: View, def: Int, whole: Bool, seen: inout Map<Str, Bool>
     let found = spots(v, def, k, whole)
     if not found.is_empty():
       out.push!(Found(uri: uri_in(st, v, k), i: v.i, spots: found))
-fn references(st: State, v: View, p: Pos, whole: Bool, sys: cap driver.System) -> Json:
+fn references(st: State, v: View, p: Pos, whole: Bool) -> Json:
   let t = target(v.i, p) else:
     return Json()
   return Json() if t.def < 0
@@ -1669,7 +1669,7 @@ fn renamed(st: State, v: View, p: Pos) -> Target | Str:
     return "this is the name of a file; `import ... as name` gives it another one here"
   return "a macro made this name" if not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
   t
-fn rename(st: State, v: View, p: Pos, new: Str, sys: cap driver.System) -> Json | Str:
+fn rename(st: State, v: View, p: Pos, new: Str) -> Json | Str:
   let t = match renamed(st, v, p):
     x: Target -> x
     why: Str:
@@ -1709,7 +1709,7 @@ fn entry(label: Str, kind: Int, detail: Str, doc: Str, order: Str) -> Json:
 
 # For an expression in a debugger that stands before a line: what `text` can go on with at its end. The debugger looks at a program without
 # changing it, and gives no capabilities. An editor that does not know the text yet asks for `paths`, such as `user.name`, in full.
-fn in_debugger(st: State, file: Str, p: Json, sys: cap driver.System) -> Json:
+fn in_debugger(st: State, file: Str, p: Json) -> Json:
   var lines = st.docs[file].text.split("\n")
   let row = int_at(p, "line")
   return list([]) if row >= lines.len()
@@ -1747,7 +1747,7 @@ fn paths_of(v: View, name: Str, t: Int, deep: Int, out: inout [Json]):
       if has_type(v, f.ty):
         paths_of(v, name + "." + f.name, f.ty, deep - 1, out!)
 
-fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: Bool, sys: cap driver.System) -> Json:
+fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: Bool) -> Json:
   var lines = text.split("\n")
   return Json() if row >= lines.len()
   let l = lines[row]
@@ -1976,7 +1976,7 @@ fn add_fun(v: View, f: Int, order: Str, out: inout [Json]):
   if d >= 0:
     out.push!(declared(v, v.i.defs[d], order))
 # What a module or a type has behind its `.`
-fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json], fs: cap Fs):
+fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json]):
   var k = before.len()
   # `Map<Int, Str>.`
   if k > 0 and before[k - 1] == 62:
@@ -2059,7 +2059,7 @@ fn imports(root: Str, before: Str, fs: cap Fs) -> Json:
 
 # ---- repairs for warnings
 
-fn actions(st: State, file: Str, p: Json, fs: cap Fs) -> Json:
+fn actions(st: State, file: Str, p: Json) -> Json:
   let uri = st.docs[file].uri
   let lines = st.docs[file].text.split("\n")
   var out = []
@@ -2106,7 +2106,7 @@ fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
 # `changes` has a list of edits for each file.
 fn repair(title: Str, changes: [json.Member], d: Json) -> Json:
   obj([m("title", s(title)), m("kind", s("quickfix")), m("isPreferred", b(true)), m("diagnostics", list([d])), m("edit", obj([m("changes", obj(changes))]))])
-fn edits_of(st: State, v: View, edits: [look.Edit], fs: cap Fs) -> [json.Member]:
+fn edits_of(st: State, v: View, edits: [look.Edit]) -> [json.Member]:
   var out = []
   for k in 0..v.x.l.sources.len():
     let own = edits.filter(e => e.pos.file == k)

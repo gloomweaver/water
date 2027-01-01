@@ -41,7 +41,7 @@ cap Expansion:
   fn skip(e: Error, part: Node) -> Bool
 
 # Without `expands`, macro calls stay in the tree.
-fn parse(top: Node, macros: sink Map<Str, Macro>, expands: Bool, out: cap Expansion) -> [Item] | Error:
+fn parse(top: Node, macros: sink Map<Str, Macro>, expands: Bool) -> [Item] | Error:
   var p = Parser(macros: macros, expands: expands)
   var items = []
   p.items!(top.kids, items!)?
@@ -59,7 +59,7 @@ fn old_form(ns: [Node], i: Int, pos: Pos) -> Error:
   reader.fail("G014", pos, "an argument that the call changes has a `!` behind it: `{new}!`; `water migrate 0.6` rewrites the old form")
 
 # `Ast.expand`: the tree with all macro calls expanded, from the outside in. `depth` counts the expansions around it.
-fn expand_tree(n: Node, macros: sink Map<Str, Macro>, depth: Int, out: cap Expansion) -> Node | Error:
+fn expand_tree(n: Node, macros: sink Map<Str, Macro>, depth: Int) -> Node | Error:
   var p = Parser(macros: macros, expands: true, depth: depth)
   return p.expand_node!(n) if n.kind != reader.GROUP
   let list = p.expand_groups!([n])?
@@ -527,7 +527,7 @@ struct Parser:
       i += 1
 
   # Adds the item at `i`. False if that took all groups after it as well.
-  fn add_item(self: inout Self, gs: [Node], i: Int, into: inout [Item], out: cap Expansion) -> Bool | Error:
+  fn add_item(self: inout Self, gs: [Node], i: Int, into: inout [Item]) -> Bool | Error:
     if gs[i].kids[0].is_op("@"):
       let a = attribute(gs, i)?
       if self.expands and fmt.is_rule(gs, i):
@@ -600,7 +600,7 @@ struct Parser:
       list.push!(g)
     list
 
-  fn stmts(self: inout Self, gs: [Node], out: cap Expansion) -> [Stmt] | Error:
+  fn stmts(self: inout Self, gs: [Node]) -> [Stmt] | Error:
     var into = []
     self.add_stmts!(gs, into!)?
     into
@@ -621,7 +621,7 @@ struct Parser:
       i = next
 
   # Adds the statement at `i`, and gives the place of the next one.
-  fn add_stmt(self: inout Self, gs: [Node], i: Int, into: inout [Stmt], out: cap Expansion) -> Int | Error:
+  fn add_stmt(self: inout Self, gs: [Node], i: Int, into: inout [Stmt]) -> Int | Error:
     let is_macro = self.macros.has(gs[i].kids[0].text) or not is_call_shaped(gs[i].kids)
     if self.expands and is_macro and is_macro_shaped(gs[i].kids):
       let b = self.expand_block_call!(gs[i])?
@@ -635,7 +635,7 @@ struct Parser:
   # ---- expansion
 
   # Expands `name header: block`. The caller parses the result and then lowers `depth`.
-  fn expand_block_call(self: inout Self, g: Node, out: cap Expansion) -> Node | Error:
+  fn expand_block_call(self: inout Self, g: Node) -> Node | Error:
     let name = g.kids[0]
     if not self.macros.has(name.text):
       if name.text == "arena" and g.kids.len() == 3 and g.kids[1].kind == reader.ID:
@@ -695,7 +695,7 @@ struct Parser:
 
   # Expands the macro call at the cursor, if there is one, to statements: `name(args)`, `name: block`, `name(args): block` and the
   # same with raw text.
-  fn macro_value(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr? | Error:
+  fn macro_value(self: inout Self, gs: [Node], at: inout At) -> Expr? | Error:
     return None if not is_kind(gs, at, reader.ID)
     let n = gs[at.i].kids[at.p]
     return None if is_reserved(n.text)
@@ -721,21 +721,21 @@ struct Parser:
     let b = self.expand!(n, whole_.kids[1].kids)?
     self.value_of!(n, b.kids)
   # What a macro gave, as one value
-  fn value_of(self: inout Self, n: Node, gs: [Node], out: cap Expansion) -> Expr | Error:
+  fn value_of(self: inout Self, n: Node, gs: [Node]) -> Expr | Error:
     let body = self.stmts!(gs)?
     self.depth -= 1
     Expr(pos: n.pos, kind: ast.Do(body: body))
 
   # ---- `Ast.expand`
 
-  fn expand_node(self: inout Self, n: Node, out: cap Expansion) -> Node | Error:
+  fn expand_node(self: inout Self, n: Node) -> Node | Error:
     return n if n.is_atom()
     var x = n
     x.kids = []
     x.kids = if n.kind == reader.GROUP then self.expand_line!(n.kids)? else self.expand_groups!(n.kids)?
     x
   # Lines, or the groups in brackets
-  fn expand_groups(self: inout Self, gs: [Node], out: cap Expansion) -> [Node] | Error:
+  fn expand_groups(self: inout Self, gs: [Node]) -> [Node] | Error:
     var list = []
     for i in 0..gs.len():
       let ks = gs[i].kids
@@ -758,7 +758,7 @@ struct Parser:
         break
     list
   # The nodes of one group
-  fn expand_line(self: inout Self, ns: [Node], out: cap Expansion) -> [Node] | Error:
+  fn expand_line(self: inout Self, ns: [Node]) -> [Node] | Error:
     var list = []
     var head = false
     var arms = false
@@ -815,11 +815,11 @@ struct Parser:
 
   # ---- items
 
-  fn body(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Stmt] | Error:
+  fn body(self: inout Self, gs: [Node], at: inout At) -> [Stmt] | Error:
     block(gs, at!)?
     self.stmts!(gs[at.i].kids[at.p - 1].kids)
 
-  fn params(self: inout Self, gs: [Node], at: inout At, bare: Bool, out: cap Expansion) -> [ast.Param] | Error:
+  fn params(self: inout Self, gs: [Node], at: inout At, bare: Bool) -> [ast.Param] | Error:
     return wrong(gs, at, "G007", "expected a parameter list") if not is_kind(gs, at, reader.PARENS)
     let inner = gs[at.i].kids[at.p].kids
     at.p += 1
@@ -839,7 +839,7 @@ struct Parser:
       ps.push!(ast.Param(name: n, mode: t.mode, ty: t.ty))
     ps
 
-  fn moded(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.ParamType | Error:
+  fn moded(self: inout Self, gs: [Node], at: inout At) -> ast.ParamType | Error:
     var mode = ast.UNSAID
     if eat(gs, at!, "let"):
       mode = ast.LET
@@ -849,11 +849,11 @@ struct Parser:
       mode = ast.SINK
     ast.ParamType(mode: mode, ty: self.ty!(gs, at!)?)
 
-  fn result(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+  fn result(self: inout Self, gs: [Node], at: inout At) -> Ty | Error:
     return self.ty!(gs, at!) if eat(gs, at!, "->")
     Ty(kind: ())
 
-  fn fun(self: inout Self, gs: [Node], at: inout At, bare: Bool, out: cap Expansion) -> Fun | Error:
+  fn fun(self: inout Self, gs: [Node], at: inout At, bare: Bool) -> Fun | Error:
     let n = name(gs, at!)?
     let g = generics(gs, at!)?
     let ps = self.params!(gs, at!, bare)?
@@ -862,7 +862,7 @@ struct Parser:
     done(gs, at)?
     Fun(name: n, generics: g, params: ps, ret: ret, body: body)
 
-  fn item(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Item | Error:
+  fn item(self: inout Self, gs: [Node], at: inout At) -> Item | Error:
     let t = gs[at.i].kids[0]
     if t.kind == reader.DIR:
       if t.text != "#import":
@@ -939,7 +939,7 @@ struct Parser:
     done(gs, at)?
     it
 
-  fn struct_decl(self: inout Self, gs: [Node], at: inout At, fails: Bool, out: cap Expansion) -> ast.StructDecl | Error:
+  fn struct_decl(self: inout Self, gs: [Node], at: inout At, fails: Bool) -> ast.StructDecl | Error:
     let n = name(gs, at!)?
     let g = generics(gs, at!)?
     return ast.StructDecl(name: n, generics: g, members: [], fails: true) if fails and not more(at)
@@ -953,7 +953,7 @@ struct Parser:
     return false if not is_at(gs, at, 0, "new") or self.macros.has("new")
     [reader.ID, reader.PARENS, reader.BRACKETS].any(k => kind_at(gs, at, 1, k))
   # `new T` after the `=` of a `type`, and perhaps a block with functions
-  fn new_type(self: inout Self, gs: [Node], at: inout At, n: Name, g: [Name], out: cap Expansion) -> ast.StructDecl | Error:
+  fn new_type(self: inout Self, gs: [Node], at: inout At, n: Name, g: [Name]) -> ast.StructDecl | Error:
     let pos = gs[at.i].kids[at.p].pos
     at.p += 1
     let of = ast.Field(name: Name(s: "value", mark: 0, pos: pos), ty: self.ty!(gs, at!)?)
@@ -967,7 +967,7 @@ struct Parser:
           return reader.fail("G007", m.name.pos, "a type made with `new` holds one value, so only functions can stand here")
     ast.StructDecl(name: n, generics: g, members: [of, ..ms], wraps: true)
   # `enum When:` with a name on each line. Only a macro of the library, such as `@json`, can add functions.
-  fn enum_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.StructDecl | Error:
+  fn enum_decl(self: inout Self, gs: [Node], at: inout At) -> ast.StructDecl | Error:
     let n = name(gs, at!)?
     block(gs, at!)?
     let inner = gs[at.i].kids[at.p - 1].kids
@@ -990,7 +990,7 @@ struct Parser:
         self.depth = depth
         continue
       return if not more
-  fn add_member(self: inout Self, gs: [Node], i: Int, fails: Bool, into: inout [ast.Field | Fun | ast.Attribute | ast.Case], out: cap Expansion) -> Bool | Error:
+  fn add_member(self: inout Self, gs: [Node], i: Int, fails: Bool, into: inout [ast.Field | Fun | ast.Attribute | ast.Case]) -> Bool | Error:
     var q = at_group(gs, i)
     if gs[i].kids[0].is_op("@"):
       let a = attribute(gs, i)?
@@ -1017,7 +1017,7 @@ struct Parser:
       into.push!(self.field!(gs, q!)?)
     true
 
-  fn field(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Field | Error:
+  fn field(self: inout Self, gs: [Node], at: inout At) -> ast.Field | Error:
     let private = is_at(gs, at, 0, "private") and kind_at(gs, at, 1, reader.ID)
     at.p += Int(private)
     not_reserved(gs, at)?
@@ -1030,7 +1030,7 @@ struct Parser:
     done(gs, at)?
     ast.Field(name: n, ty: t, default: default, private: private)
 
-  fn cap_funs(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Fun] | Error:
+  fn cap_funs(self: inout Self, gs: [Node], at: inout At) -> [Fun] | Error:
     block(gs, at!)?
     let inner = gs[at.i].kids[at.p - 1].kids
     var fs = []
@@ -1043,7 +1043,7 @@ struct Parser:
       done(inner, q)?
     fs
 
-  fn macro_decl(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.MacroDecl | Error:
+  fn macro_decl(self: inout Self, gs: [Node], at: inout At) -> ast.MacroDecl | Error:
     let n = name(gs, at!)?
     return wrong(gs, at, "G007", "expected macro parameters") if not is_kind(gs, at, reader.PARENS)
     let inner = gs[at.i].kids[at.p].kids
@@ -1071,24 +1071,24 @@ struct Parser:
     ast.MacroDecl(name: n, params: ps, caps: caps, many: many, typed: typed, body: self.body!(gs, at!)?)
 
   # `name: Type = value`
-  fn decl(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
+  fn decl(self: inout Self, gs: [Node], at: inout At, changes: Bool) -> ast.Let | Error:
     let n = name(gs, at!)?
     var t: Ty? = if eat(gs, at!, ":") then self.ty!(gs, at!)? else None
     return wrong(gs, at, "G002", "expected `=` and a value") if not eat(gs, at!, "=")
     ast.Let(changes: changes, name: n, ty: t, value: self.expr!(gs, at!, 0)?)
   # The same, perhaps with `else(err): ...`
-  fn decl_else(self: inout Self, gs: [Node], at: inout At, changes: Bool, out: cap Expansion) -> ast.Let | Error:
+  fn decl_else(self: inout Self, gs: [Node], at: inout At, changes: Bool) -> ast.Let | Error:
     let d = self.decl!(gs, at!, changes)?
     self.otherwise!(gs, at!, d)
   # `else:` or `else(err):` after a value that may be a failure
-  fn otherwise(self: inout Self, gs: [Node], at: inout At, let_: sink ast.Let, out: cap Expansion) -> ast.Let | Error:
+  fn otherwise(self: inout Self, gs: [Node], at: inout At, let_: sink ast.Let) -> ast.Let | Error:
     var d = let_
     let pos = here(gs, at)
     return d if not eat(gs, at!, "else")
     d.other = [self.other!(gs, at!, pos)?]
     d
   # What stands after `else`
-  fn other(self: inout Self, gs: [Node], at: inout At, pos: Pos, out: cap Expansion) -> ast.Else | Error:
+  fn other(self: inout Self, gs: [Node], at: inout At, pos: Pos) -> ast.Else | Error:
     var why: Name? = None
     if is_kind(gs, at, reader.PARENS):
       let inner = gs[at.i].kids[at.p].kids
@@ -1102,13 +1102,13 @@ struct Parser:
   # ---- types
 
   # Group `i` as a whole
-  fn ty_of(self: inout Self, gs: [Node], i: Int, out: cap Expansion) -> Ty | Error:
+  fn ty_of(self: inout Self, gs: [Node], i: Int) -> Ty | Error:
     var at = at_group(gs, i)
     let t = self.ty!(gs, at!)?
     done(gs, at)?
     t
 
-  fn ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+  fn ty(self: inout Self, gs: [Node], at: inout At) -> Ty | Error:
     var ts = []
     self.member_ty!(gs, at!, ts!)?
     while eat(gs, at!, "|"):
@@ -1116,13 +1116,13 @@ struct Parser:
     if ts.len() == 1 then ts[0] else Ty(kind: ast.Union(members: ts))
 
   # A type that is not a union, or `T?`
-  fn member_ty(self: inout Self, gs: [Node], at: inout At, into: inout [Ty], out: cap Expansion) -> () | Error:
+  fn member_ty(self: inout Self, gs: [Node], at: inout At, into: inout [Ty]) -> () | Error:
     into.push!(self.one_ty!(gs, at!)?)
     let pos = here(gs, at)
     if eat(gs, at!, "?"):
       into.push!(Ty(kind: ast.Path(pos: pos, name: "None", args: [], mark: 0)))
     ()
-  fn one_ty(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Ty | Error:
+  fn one_ty(self: inout Self, gs: [Node], at: inout At) -> Ty | Error:
     return wrong(gs, at, "G003", "expected a type") if not more(at)
     let t = gs[at.i].kids[at.p]
     if t.kind == reader.PARENS:
@@ -1158,17 +1158,17 @@ struct Parser:
     ty
 
   # A name and its type arguments
-  fn path(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Path | Error:
+  fn path(self: inout Self, gs: [Node], at: inout At) -> ast.Path | Error:
     let n = dotted(gs, at!)?
     ast.Path(pos: n.pos, name: n.s, args: self.ty_args!(gs, at!)?, mark: n.mark)
 
   # The name of a capability, maybe with limits: `Fs.limit(read: "data/**")` or `Stdio.stdout()`
-  fn cap_path(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Path | Error:
+  fn cap_path(self: inout Self, gs: [Node], at: inout At) -> ast.Path | Error:
     let p = self.path!(gs, at!)?
     if p.args.is_empty() then with_limits(gs, at!, p) else p
 
   # Empty if there are none
-  fn ty_args(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [Ty] | Error:
+  fn ty_args(self: inout Self, gs: [Node], at: inout At) -> [Ty] | Error:
     var ts = []
     if is_kind(gs, at, reader.ANGLES):
       let inner = gs[at.i].kids[at.p].kids
@@ -1183,7 +1183,7 @@ struct Parser:
 
   # ---- statements
 
-  fn stmt(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Stmt | Error:
+  fn stmt(self: inout Self, gs: [Node], at: inout At) -> Stmt | Error:
     let t = gs[at.i].kids[0]
     return Stmt(pos: t.pos, kind: whole(gs[at.i])) if is_macro_shaped(gs[at.i].kids) and not self.expands
     at.p = 1
@@ -1254,7 +1254,7 @@ struct Parser:
     s
 
   # `return x if condition` is short for an `if` with `return x` as its block.
-  fn exit(self: inout Self, gs: [Node], at: inout At, s: Stmt, out: cap Expansion) -> Stmt | Error:
+  fn exit(self: inout Self, gs: [Node], at: inout At, s: Stmt) -> Stmt | Error:
     let from = here(gs, at)
     return s if not eat(gs, at!, "if")
     let cond = self.expr!(gs, at!, 0)?
@@ -1276,7 +1276,7 @@ struct Parser:
     k + 1 == at.end
 
   # With `bare`, a function can leave out all its types.
-  fn handler_funs(self: inout Self, gs: [Node], at: inout At, bare: Bool, out: cap Expansion) -> [Fun] | Error:
+  fn handler_funs(self: inout Self, gs: [Node], at: inout At, bare: Bool) -> [Fun] | Error:
     block(gs, at!)?
     let inner = gs[at.i].kids[at.p - 1].kids
     var fs = []
@@ -1294,14 +1294,14 @@ struct Parser:
   # ---- expressions
 
   # Group `i` as a whole
-  fn expr_of(self: inout Self, gs: [Node], i: Int, out: cap Expansion) -> Expr | Error:
+  fn expr_of(self: inout Self, gs: [Node], i: Int) -> Expr | Error:
     var at = at_group(gs, i)
     let e = self.expr!(gs, at!, 0)?
     done(gs, at)?
     e
 
   # An item of a list, or `..xs` for all items of `xs`
-  fn part(self: inout Self, gs: [Node], i: Int, out: cap Expansion) -> Expr | Error:
+  fn part(self: inout Self, gs: [Node], i: Int) -> Expr | Error:
     var at = at_group(gs, i)
     let pos = gs[i].kids[0].pos
     return self.expr_of!(gs, i) if not eat(gs, at!, "..")
@@ -1310,7 +1310,7 @@ struct Parser:
     Expr(pos: pos, kind: ast.Un(op: "..", of: [of]))
 
   # What stands in the brackets of an index. `a..` is only a range there.
-  fn index(self: inout Self, gs: [Node], out: cap Expansion) -> Expr | Error:
+  fn index(self: inout Self, gs: [Node]) -> Expr | Error:
     var at = at_group(gs, 0)
     let last = gs[0].kids[at.end - 1]
     return self.expr_of!(gs, 0) if not last.is_op("..") or at.end == 1
@@ -1320,7 +1320,7 @@ struct Parser:
     Expr(pos: last.pos, kind: ast.Un(op: "..", of: [from]))
 
   # An expression before a block that is not its own
-  fn header(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+  fn header(self: inout Self, gs: [Node], at: inout At) -> Expr | Error:
     let was = replace(at.head!, true)
     let e = self.expr!(gs, at!, 0)?
     at.head = was
@@ -1343,12 +1343,12 @@ struct Parser:
     ps
 
   # Operators of level `lv` and above. Level 0 has the pipes, too.
-  fn expr(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
+  fn expr(self: inout Self, gs: [Node], at: inout At, lv: Int) -> Expr | Error:
     let pos = here(gs, at)
     let e = self.operators!(gs, at!, lv)?
     return e if lv > 0 or at.stops or not sees(gs, at, "|>")
     self.steps!(gs, at!, e, pos)
-  fn operators(self: inout Self, gs: [Node], at: inout At, lv: Int, out: cap Expansion) -> Expr | Error:
+  fn operators(self: inout Self, gs: [Node], at: inout At, lv: Int) -> Expr | Error:
     if lv == 0:
       let pos = here(gs, at)
       match self.short_params(gs, at!):
@@ -1365,13 +1365,13 @@ struct Parser:
     self.binary!(gs, at!, lv, PREFIX, self.prefix!(gs, at!)?)
 
   # `value` after `x =>`
-  fn short(self: inout Self, gs: [Node], at: inout At, ps: [ast.Param], pos: Pos, out: cap Expansion) -> Expr | Error:
+  fn short(self: inout Self, gs: [Node], at: inout At, ps: [ast.Param], pos: Pos) -> Expr | Error:
     let arrow = gs[at.i].kids[at.p - 1].pos
     let e = self.expr!(gs, at!, 0)?
     let f = Fun(name: Name(s: "fn", pos: pos), params: ps, body: [Stmt(pos: e.pos, kind: e)])
     Expr(pos: pos, kind: ast.Lambda(fun: [f], short: true, at: arrow))
   # `x => value` as the last argument of the call in front of it. It ends in front of a `|>`.
-  fn short_arg(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> [ast.Arg] | Error:
+  fn short_arg(self: inout Self, gs: [Node], at: inout At) -> [ast.Arg] | Error:
     let pos = here(gs, at)
     let ns = gs[at.i].kids
     let from = at.p
@@ -1390,11 +1390,11 @@ struct Parser:
         [ast.Arg(value: e, block: true)]
 
   # `all x in items: condition`, or `any`, also with several names. The condition takes everything to its right.
-  fn each(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+  fn each(self: inout Self, gs: [Node], at: inout At) -> Expr | Error:
     let word = gs[at.i].kids[at.p]
     at.p += 1
     self.each_name!(gs, at!, word)
-  fn each_name(self: inout Self, gs: [Node], at: inout At, word: Node, out: cap Expansion) -> Expr | Error:
+  fn each_name(self: inout Self, gs: [Node], at: inout At, word: Node) -> Expr | Error:
     let how = "`{word.text}` is written `{word.text} x in items: condition`, in one line"
     let n = name(gs, at!)?
     return wrong(gs, at, "G005", how) if not eat(gs, at!, "in")
@@ -1419,7 +1419,7 @@ struct Parser:
         return wrong(gs, at, "G017", "a step of a pipe ends here; to go on with its value, put the pipe in parentheses: `(x |> f) + 1`")
     e
   # `f`, `a.f`, `f<T>` or one of them with arguments, or `.f(b)`, and then any `?`
-  fn step(self: inout Self, gs: [Node], at: inout At, a: sink Expr, pipe: Pos, out: cap Expansion) -> Expr | Error:
+  fn step(self: inout Self, gs: [Node], at: inout At, a: sink Expr, pipe: Pos) -> Expr | Error:
     if eat(gs, at!, "."):
       let e = self.dot_step!(gs, at!, a)?
       return tried(gs, at!, e)
@@ -1454,7 +1454,7 @@ struct Parser:
     c.args.append!(self.short_arg!(gs, at!)?)
     tried(gs, at!, Expr(pos: first.pos, kind: c))
   # `.f(b)`, a method of `a`. The dot is behind the cursor.
-  fn dot_step(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:
+  fn dot_step(self: inout Self, gs: [Node], at: inout At, a: sink Expr) -> Expr | Error:
     return wrong(gs, at, "G012", "expected a member name") if not is_kind(gs, at, reader.ID)
     let m = gs[at.i].kids[at.p]
     at.p += 1
@@ -1475,7 +1475,7 @@ struct Parser:
     Expr(pos: m.pos, kind: c)
 
   # Goes on after `a`, which is an operand of level `have`, while there are operators of level `lv` and above.
-  fn binary(self: inout Self, gs: [Node], at: inout At, lv: Int, have: Int, a: sink Expr, out: cap Expansion) -> Expr | Error:
+  fn binary(self: inout Self, gs: [Node], at: inout At, lv: Int, have: Int, a: sink Expr) -> Expr | Error:
     return a if not more(at)
     let o = gs[at.i].kids[at.p]
     let l = level(o)
@@ -1501,14 +1501,14 @@ struct Parser:
     self.binary!(gs, at!, lv, l, Expr(pos: o.pos, kind: ast.Bin(op: o.text, sides: [a, b])))
 
   # One more comparison after `a < b`
-  fn link(self: inout Self, gs: [Node], at: inout At, lv: Int, chain: sink ast.Chain, pos: Pos, out: cap Expansion) -> Expr | Error:
+  fn link(self: inout Self, gs: [Node], at: inout At, lv: Int, chain: sink ast.Chain, pos: Pos) -> Expr | Error:
     var c = chain
     c.ops.push!(gs[at.i].kids[at.p].text)
     at.p += 1
     c.sides.push!(self.expr!(gs, at!, COMPARE + 1)?)
     self.binary!(gs, at!, lv, COMPARE, Expr(pos: pos, kind: c))
 
-  fn prefix(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+  fn prefix(self: inout Self, gs: [Node], at: inout At) -> Expr | Error:
     let pos = here(gs, at)
     var op = ""
     if eat(gs, at!, "-"):
@@ -1528,7 +1528,7 @@ struct Parser:
     self.postfix!(gs, at!, self.primary!(gs, at!)?)
 
   # After `catch`. An `else` in the group after a block belongs to it, and moves the cursor there.
-  fn caught(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Catch | Error:
+  fn caught(self: inout Self, gs: [Node], at: inout At) -> ast.Catch | Error:
     var limit = []
     if eat(gs, at!, "."):
       let how = "a `catch` with a limit is written `catch.limit(max_bytes: 16.mb) f()`, or with a block"
@@ -1554,7 +1554,7 @@ struct Parser:
     ast.Catch(body: body, limit: limit, block: true, other: other)
 
   # Calls, indexes, members and `?` after `a`
-  fn postfix(self: inout Self, gs: [Node], at: inout At, a: sink Expr, out: cap Expansion) -> Expr | Error:
+  fn postfix(self: inout Self, gs: [Node], at: inout At, a: sink Expr) -> Expr | Error:
     return a if not more(at)
     let t = gs[at.i].kids[at.p]
     let pos = a.pos
@@ -1603,7 +1603,7 @@ struct Parser:
     a
 
   # `f x => value`, `f g(x)` and `f(a) g(x)`, where `f` gets `() => g(x)` as its last argument, and `f:` with a block. This is how far `catch` reaches, too.
-  fn late(self: inout Self, gs: [Node], at: inout At, f: Expr, out: cap Expansion) -> Expr? | Error:
+  fn late(self: inout Self, gs: [Node], at: inout At, f: Expr) -> Expr? | Error:
     let called = f.kind is ast.Call
     return None if not (called or f.kind is Name or f.kind is ast.Member or f.kind is ast.Inst)
     # Not `(f) g(x)`
@@ -1633,7 +1633,7 @@ struct Parser:
       return Expr(pos: f.pos, kind: ast.Call(of: c.of, args: [..c.args, ..args], changes: c.changes, at: c.at))
     Expr(pos: f.pos, kind: ast.Call(of: [f], args: args, at: f.pos))
 
-  fn args(self: inout Self, gs: [Node], out: cap Expansion) -> [ast.Arg] | Error:
+  fn args(self: inout Self, gs: [Node]) -> [ast.Arg] | Error:
     var out_ = []
     for i in 0..gs.len():
       var at = at_group(gs, i)
@@ -1658,7 +1658,7 @@ struct Parser:
       done(gs, at)?
     out_
 
-  fn primary(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> Expr | Error:
+  fn primary(self: inout Self, gs: [Node], at: inout At) -> Expr | Error:
     return wrong(gs, at, "G002", "expected an expression") if not more(at)
     let t = gs[at.i].kids[at.p]
     return wrong(gs, at, "G009", "`$` only works inside `quote:`") if t.is_op("$")
@@ -1683,7 +1683,7 @@ struct Parser:
       return Expr(pos: t.pos, kind: ast.ListOf(items: items))
     literal(t)
 
-  fn text_parts(self: inout Self, gs: [Node], out: cap Expansion) -> [Expr] | Error:
+  fn text_parts(self: inout Self, gs: [Node]) -> [Expr] | Error:
     var parts = []
     for i in 0..gs.len():
       let n = gs[i].kids[0]
@@ -1708,7 +1708,7 @@ struct Parser:
     parts
 
   # A name, or an expression that starts with a reserved word. The cursor is behind the word.
-  fn word(self: inout Self, gs: [Node], at: inout At, t: Node, out: cap Expansion) -> Expr | Error:
+  fn word(self: inout Self, gs: [Node], at: inout At, t: Node) -> Expr | Error:
     return Expr(pos: t.pos, kind: Name(s: t.text, mark: t.mark, pos: t.pos)) if not is_reserved(t.text)
     Expr(pos: t.pos, kind: match t.text:
       "true" -> true
@@ -1738,7 +1738,7 @@ struct Parser:
     )
 
   # Parses the `$` expressions of a quote. `hole_at` finds them again in the same order.
-  fn holes(self: inout Self, ns: [Node], into: inout [ast.Hole], out: cap Expansion) -> () | Error:
+  fn holes(self: inout Self, ns: [Node], into: inout [ast.Hole]) -> () | Error:
     var i = 0
     while i < ns.len():
       if not ns[i].is_op("$"):
@@ -1757,7 +1757,7 @@ struct Parser:
       i += h.used
 
   # After `if`. An `else` in the next group belongs to it, and moves the cursor there.
-  fn if_else(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.If | Error:
+  fn if_else(self: inout Self, gs: [Node], at: inout At) -> ast.If | Error:
     let cond = self.header!(gs, at!)?
     if eat(gs, at!, "then"):
       let yes = self.expr!(gs, at!, 0)?
@@ -1798,7 +1798,7 @@ struct Parser:
       as_.push!(ast.Arm(pos: gs[0].pos, pat: ast.Pat(kind: ()), guard: None, body: nameless(gs[0].pos), block: false, role: ast.BROKEN))
     as_
 
-  fn arm(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Arm | Error:
+  fn arm(self: inout Self, gs: [Node], at: inout At) -> ast.Arm | Error:
     let g = gs[at.i]
     let last = g.kids.len() - 1
     var arrow = 0
@@ -1822,7 +1822,7 @@ struct Parser:
     done(gs, at)?
     ast.Arm(pos: g.pos, pat: pat, guard: guard, body: Expr(pos: g.pos, kind: ast.Do(body: body)), block: true)
 
-  fn pattern(self: inout Self, gs: [Node], at: inout At, out: cap Expansion) -> ast.Pat | Error:
+  fn pattern(self: inout Self, gs: [Node], at: inout At) -> ast.Pat | Error:
     return ast.Pat(kind: ()) if eat(gs, at!, "_")
     if has_literal(gs, at):
       var ls = []
@@ -1855,7 +1855,7 @@ struct Parser:
     if kind_at(gs, at, k, reader.ANGLES):
       k += 1
     kind_at(gs, at, k, reader.PARENS)
-  fn apart(self: inout Self, gs: [Node], at: inout At, n: Name, out: cap Expansion) -> ast.Pat | Error:
+  fn apart(self: inout Self, gs: [Node], at: inout At, n: Name) -> ast.Pat | Error:
     let ty = Ty(kind: self.path!(gs, at!)?)
     let inner = gs[at.i].kids[at.p].kids
     at.p += 1

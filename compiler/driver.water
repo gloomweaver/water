@@ -227,7 +227,7 @@ fn folder(p: Str) -> Str:
   p[0..path.last(p)]
 
 # Reads `main` and everything it imports. The prelude is first and the main module is last.
-fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
+fn load(l: inout Loader, main: Str) -> () | Error:
   prelude(l!)?
   let s = read_open(l.host.open, main) else(e):
     add_source(l!, main, "")
@@ -241,7 +241,7 @@ fn load(l: inout Loader, main: Str, sys: cap System) -> () | Error:
     l.root = l.project.home(l.own) ?? l.own
   module(l!, "main", "", file, main, s)?
   typed(l!)
-fn prelude(l: inout Loader, sys: cap System) -> () | Error:
+fn prelude(l: inout Loader) -> () | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(l!, "std/prelude.water", core)
   let _ = module(l!, "", "", first, "std/prelude.water", core)?
@@ -253,7 +253,7 @@ fn hold(l: inout Loader) -> () | Error:
       allow(l!, x)?
 # What all inputs of a session of `water i` have in common. Gives the parameters of their `main`. The session is no program of the project, so
 # what project.water allows those doesn't matter here.
-fn load_session(l: inout Loader, sys: cap System) -> Str | Error:
+fn load_session(l: inout Loader) -> Str | Error:
   prelude(l!)?
   hold(l!)?
   load_project(l!, "", "")?
@@ -279,11 +279,11 @@ fn load_session(l: inout Loader, sys: cap System) -> Str | Error:
 
 const PROJECT = "project.water"
 # The folder of the project around a folder, looking upwards, or None. The top folder of a git repository is the last one.
-fn project_dir(from: Str, fs: cap Fs) -> Str?:
+fn project_dir(from: Str) -> Str?:
   var dir = from
   for _ in 0..40:
-    return dir if exists(dir + PROJECT, fs)
-    return None if dir == "/" or exists(dir + ".git", fs)
+    return dir if exists(dir + PROJECT)
+    return None if dir == "/" or exists(dir + ".git")
     dir = if dir == "" or dir.ends_with("../") then dir + "../" else folder(dir[0..dir.len() - 1])
   None
 # `main` is the file to compile, if there is one: another program of the project can have `caps` of its own.
@@ -298,7 +298,7 @@ fn load_project(l: inout Loader, from: Str, main: Str, sys: cap System) -> () | 
   if exists(dir + "project.local.water", sys.fs):
     let s = read_open(l.host.open, dir + "project.local.water") ?? ""
     let file = add_source(l!, dir + "project.local.water", s)
-    values = manifest.local(s, file, sys.env)?
+    values = manifest.local(s, file)?
   l.project = read_project(l!, dir, values)?
   l.p.dir = dir
   l.p.c_libs = l.project.c_libs.map(x => x.name)
@@ -328,7 +328,7 @@ fn read_project(l: inout Loader, dir: Str, values: [manifest.Value], sys: cap Sy
     let file = add_source(l!, dir + PROJECT, "")
     return fail("E136", Pos(file: file, line: 1, col: 1), e.msg)
   let file = add_source(l!, dir + PROJECT, s)
-  manifest.read(dir + PROJECT, dir, s, file, values, sys.env)
+  manifest.read(dir + PROJECT, dir, s, file, values)
 fn add_module(l: inout Loader, m: sink prog.Module, items: sink [ast.Item], file: Int, own: sink Macros):
   l.p.mods.push!(m)
   if l.host.loose:
@@ -341,7 +341,7 @@ fn project_of(from: Str, open: Map<Str, Str>, sys: cap System) -> manifest.Proje
   let dir = project_dir(from) else:
     return None
   let s = read_open(open, dir + PROJECT) ?? ""
-  match manifest.read(dir + PROJECT, dir, s, 0, [], sys.env):
+  match manifest.read(dir + PROJECT, dir, s, 0, []):
     x: manifest.Project -> x
     Error -> None
 # How the project around a file wants it to look
@@ -360,7 +360,7 @@ struct Main:
   file: Str
   out: Str
 # All files of the project around this folder that have tests. Libraries have their own.
-fn tests_in(fs: cap Fs) -> [Str] | IoError:
+fn tests_in() -> [Str] | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "name a file; there is no {PROJECT} here or above")
   var all: [Str] = []
@@ -373,7 +373,7 @@ fn tests_in(fs: cap Fs) -> [Str] | IoError:
         out.push!(f)
   out
 # All Water files of the project around this folder, with those of its libraries
-fn sources_in(fs: cap Fs) -> [Str] | IoError:
+fn sources_in() -> [Str] | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "name a file; there is no {PROJECT} here or above")
   var all: [Str] = []
@@ -393,10 +393,10 @@ fn add_files(dir: Str, depth: Int, out: inout [Str], fs: cap Fs):
           add_files(p, depth + 1, out!)
     return if out.len() > 5000
 
-fn in_project(fs: cap Fs) -> Bool:
+fn in_project() -> Bool:
   project_dir("").has_value()
 # `bin` is the name of another program of the project than the main one, or empty.
-fn main_file(bin: Str, sys: cap System) -> Main | IoError:
+fn main_file(bin: Str) -> Main | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "name a file; there is no {PROJECT} here or above")
   var l = Loader(flags: [], limit: 0.s)
@@ -420,12 +420,12 @@ fn tests_of(main: Str, flags: [Str], limit: Duration, sys: cap System) -> [Str] 
   let used = l.sources.map(x => path.clean(x.path))
   tests_in()?.filter(f => used.contains(path.clean(f)))
 # What `water config` prints: the project as this build sees it, with the environment, `project.local.water` and `WATER_DENY`
-fn config(sys: cap System) -> json.Json | IoError:
+fn config() -> json.Json | IoError:
   var l = Loader(flags: [], limit: 0.s)
   let done = config_of(l!) else(e):
     return IoError(msg: l.show(e))
   json.Json(value: done)
-fn config_of(l: inout Loader, sys: cap System) -> [json.Member] | Error:
+fn config_of(l: inout Loader) -> [json.Member] | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(l!, "std/prelude.water", core)
   module(l!, "", "", first, "std/prelude.water", core)?
@@ -497,7 +497,7 @@ struct Begun:
   m: prog.Module
   macros: Macros
   own: Macros
-fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys: cap System) -> Begun | Error:
+fn begin(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str) -> Begun | Error:
   var top = Node(kind: reader.TOP, pos: Pos())
   if l.host.loose:
     let r = repair.read(s, file)
@@ -545,7 +545,7 @@ fn missing_tidy(gs: [Node]) -> Error?:
       return fail("E101", gs[i].kids[2].kids[0].kids[2].pos, "there is no function `{r.with_}` in this module")
   None
 
-fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str, sys: cap System) -> Int | Error:
+fn module(l: inout Loader, name: Str, lib: Str, file: Int, path: Str, s: Str) -> Int | Error:
   let b = begin(l!, name, lib, file, path, s)?
   let top = b.top
   let macros = b.macros
@@ -625,12 +625,12 @@ fn has_value(e: ast.Expr) -> Bool:
     i: ast.If -> not i.other.is_empty() and has_value(i.other[0])
     _ -> true
 
-fn import_group(l: inout Loader, g: Node, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
+fn import_group(l: inout Loader, g: Node, path: Str, m: inout prog.Module, macros: inout Macros) -> () | Error:
   for it in parser.parse_plain(Node(kind: reader.TOP, pos: g.pos, kids: [g]))?:
     let i = it.kind
     if i is ast.Import:
       add_import(l!, i, path, m!, macros!)?
-fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, macros: inout Macros, sys: cap System) -> () | Error:
+fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, macros: inout Macros) -> () | Error:
   var k = 0
   var name = i.path
   if i.c:
@@ -892,7 +892,7 @@ fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
 # ------------------------------------------------------------- macros
 
 # Parses a module. Each macro that runs code becomes a program that stays alive to answer calls.
-fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap System) -> [ast.Item] | Error:
+fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros) -> [ast.Item] | Error:
   # The handler has these to itself while it is there.
   let loose = l.host.loose
   var host = replace(l.host!, Host(loose: loose, still: l.host.still))
@@ -905,7 +905,7 @@ fn expand(l: inout Loader, top: Node, me: prog.Module, macros: Macros, sys: cap 
 struct Made:
   items: [ast.Item] = []
   tree: [Node] = []
-fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Duration, part: Node?, depth: Int, sys: cap System) -> Made | Error:
+fn expand_with(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Duration, part: Node?, depth: Int) -> Made | Error:
   let whole = part is None
   with out = parser.Expansion:
     fn mark() -> Int:
@@ -1035,7 +1035,7 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
 # A proof that held once holds until its text, what it asked about, the library or the solver changes. The file for it has the lines of
 # `Host.asked`. Its name comes from the rest.
 const PROOFS = "std.proof"
-fn proof_file(about: Known, x: Later, sys: cap System) -> Str:
+fn proof_file(about: Known, x: Later) -> Str:
   let dir = cache() ?? ""
   return "" if dir == ""
   let of = x.args[0].kids.map(n => plain(n)).join(" ")
@@ -1055,7 +1055,7 @@ fn proof_of(p: Prog, about: Known, name: Node) -> Node | Error:
   if item.kids[0].text == "fn" then item else fail("E101", name.pos, "`{text}` is no function")
 # Lets `std.proof` ask the solver. The block that it gives is empty if the proof holds. Otherwise it has the code that it is about, what is wrong,
 # values for a test, whether they have to be wrong, and whether the solver has decided it at all.
-fn run_proof(l: inout Loader, about: Known, x: Later, sys: cap System) -> Node | Error:
+fn run_proof(l: inout Loader, about: Known, x: Later) -> Node | Error:
   var host = replace(l.host!, Host())
   var p = replace(l.p!, Prog())
   let made = run_typed(host!, p!, about, x, l.limit)
@@ -1074,7 +1074,7 @@ fn is_late(h: Host) -> Bool:
   let now = h.now
   now is AtomicInt and now.load() != h.turn
 # Runs a proof for an editor, and tells it the answer.
-fn judge(l: inout Loader, about: Known, x: Later, file: Str, sys: cap System):
+fn judge(l: inout Loader, about: Known, x: Later, file: Str):
   let made = run_proof(l!, about, x)
   # An answer that came because it was stopped is none.
   return if is_late(l.host)
@@ -1121,7 +1121,7 @@ fn place_at(n: Node, way: [Int]) -> Pos:
     at = at.kids[i]
   at.pos
 # Asks the solver about a test. What it cannot prove runs as a test anyway, so only a wrong name is an error.
-fn prove_test(l: inout Loader, about: Known, x: Later, file: Str, sys: cap System) -> prog.Proof | Error:
+fn prove_test(l: inout Loader, about: Known, x: Later, file: Str) -> prog.Proof | Error:
   return prog.Proof(why: "`--no-proofs` leaves them out") if l.p.unproved
   return prog.Proof(why: "the solver Z3 is not installed") if solver() == ""
   let made = run_proof(l!, about, x)
@@ -1135,7 +1135,7 @@ fn prove_test(l: inout Loader, about: Known, x: Later, file: Str, sys: cap Syste
   prog.Proof(why: "{emit.place_of(l.p, tree.kids[0].pos)}: {said(tree, 1)}", values: said(tree, 2), sure: tree.kids[3].kids[0].text == "true")
 fn is_at(a: Pos, b: Pos) -> Bool:
   a.file == b.file and a.line == b.line and a.col == b.col
-fn is_proved(p: Prog, about: Known, file: Str, fs: cap Fs) -> Bool:
+fn is_proved(p: Prog, about: Known, file: Str) -> Bool:
   let text = read(file) else:
     return false
   is_same_code(p, about, text.lines())
@@ -1150,7 +1150,7 @@ fn asked_item(p: Prog, about: Known, line: Str) -> Node?:
   let part = line.split(" ")
   let module = reader.last(p.mods, m => "{m.name}." == part[0])
   if module < 0 then None else thing_named(p, about, module, part[1], 0)
-fn keep_proof(file: Str, text: Str, sys: cap System) -> () | IoError:
+fn keep_proof(file: Str, text: Str) -> () | IoError:
   let new = "{file}-{unique()}"
   write(new, text)?
   rename(new, file)
@@ -1166,7 +1166,7 @@ fn is_in(item: Node, p: Pos) -> Bool:
 fn last_line(n: Node) -> Int:
   n.kids.fold(n.pos.line, (l, k) => max(l, last_line(k)))
 # Runs one of them, and adds what it gives to the module.
-fn add_typed(l: inout Loader, about: Known, x: Later, sys: cap System) -> () | Error:
+fn add_typed(l: inout Loader, about: Known, x: Later) -> () | Error:
   var host = replace(l.host!, Host())
   var p = replace(l.p!, Prog())
   let made = typed_items(host!, p!, about, x, l.limit)
@@ -1189,12 +1189,12 @@ struct Known:
   tops: [Node]
   homes: [Int]
   typed_at: Map<Int, Bool>
-fn run_typed(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Duration, sys: cap System) -> Node | Error:
+fn run_typed(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Duration) -> Node | Error:
   host.marks += 1
   let mark = host.marks
   note_call(host!, p!, mark, x.name.pos, x.name.text, x.m)
   run_macro(host!, p!, x.from.top, x.from.me, x.from.macros, limit, x.name, x.m, x.args, mark, 1, about)
-fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Duration, sys: cap System) -> [ast.Item] | Error:
+fn typed_items(host: inout Host, p: inout Prog, about: Known, x: Later, limit: Duration) -> [ast.Item] | Error:
   let tree = run_typed(host!, p!, about, x, limit)?
   host.keep!(x.name, x.args, tree)
   let made = expand_with(host!, p!, Node(kind: reader.TOP, pos: x.name.pos, kids: tree.kids), x.from.me, x.from.macros, limit, None, 1)?
@@ -1408,7 +1408,7 @@ struct Tidier:
   l: Loader
   of: Begun
   call: Node
-fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Duration, sys: cap System) -> Tidier | Error:
+fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Duration) -> Tidier | Error:
   var macro_ = "fmt_" + name
   while home.text.contains(macro_):
     macro_ += "_"
@@ -1425,7 +1425,7 @@ fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Duration, sys: cap 
   l.root = l.project.home(l.own) ?? (if home.root == "" then l.own else home.root)
   let b = begin(l!, "main", "", file, home.path, text)?
   Tidier(l: l, of: b, call: Node(kind: reader.ID, pos: Pos(file: file, line: 1, col: 1), text: macro_))
-fn tidy(t: inout Tidier, block: Str, sys: cap System) -> Str | Error:
+fn tidy(t: inout Tidier, block: Str) -> Str | Error:
   let arg = Node(kind: reader.STR, pos: t.call.pos, text: reader.piece(t.call.pos, doubled(block), true).kids[0].text)
   let given = Node(kind: reader.GROUP, pos: t.call.pos, kids: [arg])
   let of = t.of
@@ -1446,7 +1446,7 @@ fn stop_tidier(t: Tidier, proc: cap Proc):
   for r in t.l.host.running.values():
     proc.stop(r.child)
 
-fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro, sys: cap System) -> Running | Error:
+fn start_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, call: Node, m: parser.Macro) -> Running | Error:
   return fail(NOT_RUN, call.pos, "`{call.text}` did not run, because this folder is not trusted. So only errors in the syntax are shown here") if host.still
   return fail("E130", call.pos, "code for `eval` cannot use `{call.text}`, because that macro runs code itself") if host.inside
   let before = sizes(p)
@@ -1527,7 +1527,7 @@ struct Style:
   rules: fmt.Rules = Map<Str, fmt.Rule>()
   homes: [Home] = []
 # The rules of the macros that `path` imports. What cannot be found or read has none.
-fn known_rules(path_: Str, text: Str, open: Map<Str, Str>, fs: cap Fs) -> Style:
+fn known_rules(path_: Str, text: Str, open: Map<Str, Str>) -> Style:
   var out = Style()
   for g in groups(text):
     continue if g.kids[0].text != "import" or g.kids.len() < 2
@@ -1661,10 +1661,10 @@ struct Compiled:
   code: Str
   from: Loader
 # The program, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Duration, sys: cap System) -> Compiled | IoError:
+fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Duration) -> Compiled | IoError:
   compile_with(loader(flags, limit), main, entry, release, info)
 # `allowed` is what stood behind `--allow`, or None for `--allow-all`.
-fn compile_in_memory(main: Str, flags: [Str], limit: Duration, allowed: [Str]?, sys: cap System) -> Compiled | IoError:
+fn compile_in_memory(main: Str, flags: [Str], limit: Duration, allowed: [Str]?) -> Compiled | IoError:
   var l = loader(flags, limit)
   l.host.in_memory = true
   l.held = allowed
@@ -1713,7 +1713,7 @@ struct Asked:
 struct Answer:
   exe: Str
   vars: [Asked]
-fn probe(l: inout Loader, main: Str, q: Question, entry: Int, sys: cap System) -> Answer | Error | IoError:
+fn probe(l: inout Loader, main: Str, q: Question, entry: Int) -> Answer | Error | IoError:
   load(l!, main)?
   return IoError(msg: "the source has changed since this program was built; start it again") if q.build != stamp(l)
   # Its module decides what the names mean.
@@ -1825,7 +1825,7 @@ struct Look:
   l: Loader
   g: emit.Gen
 # `root` is the folder that imports start from, or empty for the one of `main`. With `still`, nothing starts.
-fn look(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?, sys: cap System) -> Look:
+fn look(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?) -> Look:
   look_at(main, root, flags, limit, open, still, judged, false)
 # With `values`, the notes also have the type of every value.
 fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, Str>, still: Bool, judged: Map<Str, Judged>?, values: Bool, sys: cap System) -> Look:
@@ -1942,7 +1942,7 @@ fn prove(host: Host, root: Str, flags: [Str], limit: Duration, sys: cap System):
     sys.proc.stop(r.child)
 
 # Reads a `project.water` by itself, as an editor shows it.
-fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
+fn check_project(l: inout Loader, dir: Str) -> () | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(l!, "std/prelude.water", core)
   module(l!, "", "", first, "std/prelude.water", core)?
@@ -1950,7 +1950,7 @@ fn check_project(l: inout Loader, dir: Str, sys: cap System) -> () | Error:
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   gen.check_grants(g!, l.p)
 
-fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Str | Error:
+fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int) -> Str | Error:
   l.tests = entry == gen.TESTS
   l.fakes = entry != gen.MAIN
   load(l!, main)?
@@ -1993,13 +1993,13 @@ fn run_sites(l: Loader, first: gen.Output, sys: cap System) -> Map<Str, emit.Res
   failed?
   results
 # Writes the script for LLDB to the cache, and gives its path.
-fn lldb_script(sys: cap System) -> Str | IoError:
+fn lldb_script() -> Str | IoError:
   let out = path.join(cache()?, "water_lldb.py")
   if read(out).value_or("") != files.LLDB:
     write(out, files.LLDB)?
   out
 # Writes the files of the library that the program uses to the cache, so that an editor can show them. Gives the folder.
-fn library_copy(p: prog.Prog, sys: cap System) -> Str | IoError:
+fn library_copy(p: prog.Prog) -> Str | IoError:
   let dir = cache()?
   for f in p.files:
     if f.starts_with("std/"):
@@ -2010,7 +2010,7 @@ fn library_copy(p: prog.Prog, sys: cap System) -> Str | IoError:
       if read(copy).value_or("") != s ?? "":
         write(copy, s ?? "")?
   dir
-fn compute(r: inout Running, sites: [emit.Site], limit: Duration, results: inout Map<Str, emit.Result>, sys: cap System) -> () | Error:
+fn compute(r: inout Running, sites: [emit.Site], limit: Duration, results: inout Map<Str, emit.Result>) -> () | Error:
   for s in sites:
     let b = ask(r!, "", limit, limit, Host()) else(e):
       return fail("E130", s.pos, "this code " + e.msg)
@@ -2021,7 +2021,7 @@ fn compute(r: inout Running, sites: [emit.Site], limit: Duration, results: inout
 # ------------------------------------------------------------- C libraries
 
 # `water fetch`: downloads the C libraries of the project around this folder, and says which others are there. Gives the exit code.
-fn fetch(unlocked: Bool, io: cap Stdio, sys: cap System) -> Int | IoError:
+fn fetch(unlocked: Bool, io: cap Stdio) -> Int | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "there is no {PROJECT} here or above")
   var l = Loader(flags: [], limit: 0.s)
@@ -2041,7 +2041,7 @@ fn fetch(unlocked: Bool, io: cap Stdio, sys: cap System) -> Int | IoError:
         code = 1
   code
 # What happened, in one or more lines
-fn fetch_one(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
+fn fetch_one(x: manifest.CLib, dir: Str, unlocked: Bool) -> Str | IoError:
   let all = cache()?
   if x.kind == manifest.C_SYSTEM:
     let its = clibs.installed(x)?
@@ -2090,7 +2090,7 @@ fn megabytes(n: Int) -> Str:
   "{tenths / 10}.{tenths % 10} MiB"
 
 # What the linker needs for the C libraries of a program. Those that come as C files are compiled first, or found in the cache.
-fn link_flags(l: Loader, sys: cap System) -> [Str] | IoError:
+fn link_flags(l: Loader) -> [Str] | IoError:
   var out: [Str] = []
   if l.c_ready:
     for x in l.project.c_libs:
@@ -2132,7 +2132,7 @@ fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str
     rename(path.join(work, "out/all.a"), out)?
     clibs.remove_all(work)
   name[3..]
-fn compile_c(work: Str, real: Str, commands: [Str], unlocked: Bool, sys: cap System) -> () | IoError:
+fn compile_c(work: Str, real: Str, commands: [Str], unlocked: Bool) -> () | IoError:
   let exe = helper_program("locked", files.LOCKED, unlocked)?
   tool(["ln", "-s", real, path.join(work, "src")])?
   var pack = ["env", "TMPDIR=out", "ar", "rcs", "out/all.a"]
@@ -2148,7 +2148,7 @@ fn start_in(dir: Str, command: [Str], input: Str, proc: cap Proc) -> Output | Io
     return IoError(msg: e.msg)
   out
 # Builds one of the compiler's own programs, or finds it in the cache. It belongs to no project.
-fn helper_program(name: Str, source: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
+fn helper_program(name: Str, source: Str, unlocked: Bool) -> Str | IoError:
   var l = loader(if unlocked then ["--no-lockdown"] else [], 10.s)
   let made = helper_code(l!, name + ".water", source) else(e):
     return IoError(msg: l.show(e))
@@ -2158,7 +2158,7 @@ fn helper_program(name: Str, source: Str, unlocked: Bool, sys: cap System) -> St
     let _ = build(made, own, [], quick(), NO_INFO, false)?
     rename(own, exe)?
   exe
-fn helper_code(l: inout Loader, file: Str, source: Str, sys: cap System) -> Str | Error:
+fn helper_code(l: inout Loader, file: Str, source: Str) -> Str | Error:
   let core = files.library("").expect("the prelude")
   let first = add_source(l!, "std/prelude.water", core)
   module(l!, "", "", first, "std/prelude.water", core)?
@@ -2210,7 +2210,7 @@ fn read(path: Str, fs: cap Fs) -> Str | IoError:
   let s = fs.read(path) else(e):
     return IoError(msg: e.msg)
   s
-fn read_open(open: Map<Str, Str>, path: Str, fs: cap Fs) -> Str | IoError:
+fn read_open(open: Map<Str, Str>, path: Str) -> Str | IoError:
   if open.has(path) then open[path] else read(path)
 fn write(path: Str, text: Str, fs: cap Fs) -> () | IoError:
   let done = fs.write(path, text) else(e):
@@ -2361,10 +2361,10 @@ fn quick(sys: cap System) -> Int:
   if exists(helper(sys.env), sys.fs) then CRANELIFT else QBE
 
 # The backend for programs that are built to run fast
-fn thorough(sys: cap System) -> Int:
+fn thorough() -> Int:
   return LLVM if installed("clang")
-  if installed("qbe") then QBE else quick(sys)
-fn installed(tool: Str, env: cap Env, fs: cap Fs) -> Bool:
+  if installed("qbe") then QBE else quick()
+fn installed(tool: Str, env: cap Env) -> Bool:
   for dir in (env.get("PATH") ?? "").split(":"):
     return true if dir != "" and exists(path.join(dir, tool))
   false
@@ -2620,7 +2620,7 @@ fn compile_parts(dir: Str, texts: [Str], lto: Bool, sys: cap System) -> Ready | 
       rename(path.join(dir, name), path.join(keep, name))?
   out.push!(rt + ".o")
   Ready(files: out, compiled: not todo.is_empty())
-fn run_all(jobs: Chan<[Str]>, failed: Chan<Str>, workers: Int, proc: cap Proc):
+fn run_all(jobs: Chan<[Str]>, failed: Chan<Str>, workers: Int):
   with scope = Scope.default()
   for _ in 0..workers:
     scope.spawn(fn():
@@ -2660,7 +2660,7 @@ fn word_after(line: Str, before: Str) -> Str:
   if name.ends_with(":") then name[0..name.len() - 1] else name
 
 # Compiles C, or finds the result in the cache.
-fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str, sys: cap System) -> Str | IoError:
+fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str) -> Str | IoError:
   let out = path.join(cache()?, name + "-" + fnv(APART.join(" ") + " " + options.join(" ")) + ".o")
   if not exists(out):
     let source = path.join(dir, name + ".c")

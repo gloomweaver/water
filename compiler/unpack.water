@@ -35,7 +35,7 @@ fn run(want: Str, out: cap Stdio, fs: cap Fs.limit(read: ["archive", "out/**"], 
   if want == "tar" or start.len() > 1 and start[0] == 0x1f and start[1] == 0x8b:
     let again = fs.open("archive")?
     with raw: io.Source = io.FileSource(file: again, fs: fs)
-    all.unpack!(raw)?
+    all.unpack!()?
   else if start.starts_with("PK"):
     all.unzip!(fs.read("archive")?)?
   else:
@@ -75,16 +75,16 @@ struct Archive:
     let s = self.buf[self.at..end]
     self.at = end
     s
-  fn exact(self: inout Self, n: Int, raw: cap io.Source) -> Str | Fail:
-    let s = self.take!(n, raw)?
+  fn exact(self: inout Self, n: Int) -> Str | Fail:
+    let s = self.take!(n)?
     if s.len() == n then s else Bad(msg: "the archive ends in the middle of a file")
 
-  fn unpack(self: inout Self, raw: cap io.Source, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
+  fn unpack(self: inout Self, fs: cap Fs.limit(read: ["archive", "out/**"], write: "out/**")) -> () | Fail:
     # What the headers before a file say about it
     var name = ""
     var length = -1
     while true:
-      let h = self.take!(BLOCK, raw)?
+      let h = self.take!(BLOCK)?
       # Two empty blocks are the end. Some archives have none.
       break if h == "" or h == "\0".repeat(BLOCK)
       return Bad(msg: "this is not a tar archive") if h.len() < BLOCK or not is_header(h)
@@ -97,8 +97,8 @@ struct Archive:
       if kind == "L" or kind == "K" or kind == "x" or kind == "g":
         let own = number(h[124..136])?
         return Bad(msg: "the archive has a header that is too long") if own > 1.mb
-        let text = self.exact!(own, raw)?
-        self.exact!((BLOCK - own % BLOCK) % BLOCK, raw)?
+        let text = self.exact!(own)?
+        self.exact!((BLOCK - own % BLOCK) % BLOCK)?
         if kind == "L":
           name = until_zero(text)
         else if kind == "x":
@@ -135,11 +135,11 @@ struct Archive:
         let f = fs.create("out/" + path)?
         var left = size
         while left > 0:
-          let s = self.exact!(min(left, 64.kb), raw)?
+          let s = self.exact!(min(left, 64.kb))?
           fs.write_part(f, s)?
           left -= s.len()
         fs.close(f)
-        self.exact!(pad, raw)?
+        self.exact!(pad)?
       else:
         return Bad(msg: "the archive has something that is neither a file nor a folder: {shown(full)}")
     if self.files == 0 then Bad(msg: "the archive has no files") else ()
