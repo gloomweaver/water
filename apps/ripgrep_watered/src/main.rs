@@ -1005,7 +1005,7 @@ fn file(
     if f.file.is_some()
         && !last
         && s.parts
-        && p.before + p.after == 0
+        && max(p.before, p.after) == 0
         && !p.quit_early
         && p.mode != args::FILES_WITH
         && p.mode != args::FILES_WITHOUT

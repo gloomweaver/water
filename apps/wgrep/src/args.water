@@ -317,9 +317,16 @@ fn no_ignore(a: inout Args, on: Bool):
 
 fn number(s: Str) -> Int | cli.UsageErr:
   return cli.UsageErr(msg: "value is not a valid number: cannot parse integer from empty string") if s == ""
-  let n = s.parse_int() ?? -1
-  return cli.UsageErr(msg: "value is not a valid number: invalid digit found in string") if n < 0
-  n
+  var digits = if s.starts_with("+") and s.len() > 1 then s[1..] else s
+  let n = digits.parse_int()
+  return n if n is Int and n >= 0
+  for i in 0..digits.len():
+    return cli.UsageErr(msg: "value is not a valid number: invalid digit found in string") if digits[i] < 48 or digits[i] > 57
+  # Nothing has so many lines, so the largest number is as good as what `rg` also takes.
+  while digits.starts_with("0"):
+    digits = digits[1..]
+  return 9223372036854775807 if digits.len() < 20 or digits.len() == 20 and digits <= "18446744073709551615"
+  cli.UsageErr(msg: "value is not a valid number: number too large to fit in target type")
 # A number of bytes, such as `10K`
 fn size(s: Str) -> Int | cli.UsageErr:
   let by = match if s == "" then U8(0) else s[s.len() - 1]:
@@ -410,7 +417,8 @@ test "flags":
   assert parse(["--files", "-c"])?.mode == COUNT
   assert parse(["-V", "--files"])?.mode == VERSION
   assert parse(["-A5", "--passthru", "-C2"])?.after is None
-  assert parse(["-A", "9223372036854775807"])?.after == 9223372036854775807
+  for n in ["9223372036854775807", "9223372036854775808", "0018446744073709551615"]:
+    assert parse(["-A", n])?.after == 9223372036854775807
   assert unescape("a\\t\\x41\\q") == "a\tA\\q"
 
 fn mistake(args: [Str]) -> Str:
@@ -427,6 +435,11 @@ test "messages":
   assert mistake(["--no-stats=\\x"]) == "invalid CLI arguments: unexpected argument for option '--no-stats': \"\\\\x\""
   assert mistake(["-m", "-1", "--nope"]) == "error parsing flag -m: value is not a valid number: invalid digit found in string"
   assert mistake(["--maxdepth="]) == "error parsing flag --maxdepth: value is not a valid number: cannot parse integer from empty string"
+  assert parse(["-A+7"])?.after == 7
+  assert mistake(["-A+"]) == mistake(["-Ax"])
+  for n in ["18446744073709551616", "99999999999999999999999"]:
+    assert mistake(["-A", n]) == "error parsing flag -A: value is not a valid number: number too large to fit in target type"
+  assert mistake(["-A", "9223372036854775808x"]) == "error parsing flag -A: value is not a valid number: invalid digit found in string"
   assert mistake(["-Ex"]) == "error parsing flag -E: grep config error: unknown encoding: x"
   assert mistake(["--max-filesize=-1"]).starts_with("error parsing flag --max-filesize: invalid size: invalid format for size '-1'")
   assert mistake(["-uuuu"]) == "error parsing flag -u: flag can only be repeated up to 3 times"
