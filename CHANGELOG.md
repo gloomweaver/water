@@ -3,6 +3,10 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
+## Unreleased
+
+* `from_json` and `json.read_list` are about twice as fast. Where a text has several mistakes, the error can be about another one than before.
+
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.

@@ -843,6 +843,8 @@ fn new_json(item: Ast) -> Ast:
         end_doc(text, pos)?
         value
       fn read_json(text: Str, pos: inout Int, depth: Int) -> Self | JsonErr:
+        # `read_code` is for what stands inside of an object, and here is none.
+        let depth = depth - 1
         $name($read)
 
 fn is_op(x: Ast, s: Str) -> Bool:
@@ -1021,7 +1023,7 @@ fn one_text(p: [Ast]) -> Ast:
   quote:
     "{$a}{$b}{$c}{$d}{$e}{$f}{$g}{$h}"
 
-# The value of the type `ty` that starts at `pos`. `what` is its name in errors.
+# The value of the type `ty` that starts at `pos`, inside of the object or list with the number `depth`. `what` is its name in errors.
 fn read_code(ty: [Ast], what: Str) -> Ast:
   if is_op(ty[ty.len() - 1], "?"):
     let some = read_code(inner(ty), what)
@@ -1272,7 +1274,8 @@ fn scan_int(text: Str, pos: inout Int, what: Str) -> Int | JsonErr:
       while i < n:
         let c = text[i]
         break if c < 48 or c > 57
-        if acc > 922337203685477580:
+        # Below 0 it is the smallest number, which has no more digits.
+        if acc < 0 or acc > 922337203685477580:
           ok = false
         else:
           let d = Int(c) - 48
@@ -1305,7 +1308,7 @@ fn scan_float(text: Str, pos: inout Int, what: Str) -> F64 | JsonErr:
 fn scan_json(text: Str, pos: inout Int, depth: Int) -> Json | JsonErr:
   var r = Reader(pos: pos)
   let t = r.next!(text)?
-  let v = build(r!, text, t, depth + 1)?
+  let v = build(r!, text, t, depth + 1 + r.open.len())?
   pos = r.pos
   v
 
@@ -1394,7 +1397,7 @@ fn scan_items<T>(text: Str, pos: inout Int, depth: Int, what: Str, f: fn(Str, in
   var out: [T] = []
   if text[pos] != 93:
     while true:
-      match f(text, pos!, depth + 1):
+      match f(text, pos!, depth):
         e: JsonErr:
           return e
         x: T -> out.push!(x)
@@ -1420,7 +1423,7 @@ fn scan_map<T>(text: Str, pos: inout Int, depth: Int, what: Str, f: fn(Str, inou
   if text[pos] != 125:
     while true:
       let k = scan_key(text, pos!)?
-      match f(text, pos!, depth + 1):
+      match f(text, pos!, depth):
         e: JsonErr:
           return e
         x: T -> out.set!(k, x)
