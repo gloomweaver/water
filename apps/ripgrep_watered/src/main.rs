@@ -228,7 +228,9 @@ fn sorted(p: &Plan, o: &walk::Options, sh: &Shared) {
                 let mut left = vec![walk::root(o, if p.bare { b"" } else { path }, &info)];
                 while let Some(job) = left.pop() {
                     let v = walk::open(o, &job);
-                    chain.go(o, &job, &v.marks, true);
+                    if !v.entries.is_empty() {
+                        chain.go(o, &job, &v.marks, true);
+                    }
                     let v = walk::choose(o, &chain, &job, v);
                     if v.failed {
                         sh.failed.store(1);
