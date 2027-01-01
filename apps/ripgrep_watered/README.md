@@ -42,7 +42,6 @@ Some things are different:
 
 * Memory comes from `malloc`, and not from Water's own heap.
 * There is no lockdown by the operating system. In Water it comes from the capabilities of `main`.
-* `--sort modified` and `--sort accessed` compare times to the nanosecond.
 
 ## Left out
 
