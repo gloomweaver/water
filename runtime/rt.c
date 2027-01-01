@@ -4239,8 +4239,31 @@ __attribute__((target("sha3"))) static void sha512_blocks(uint64_t *h, const uin
 #include <immintrin.h>
 static int sha512_known(void) { return 0; }
 static void sha512_blocks(uint64_t *h, const uint8_t *p, int64_t n, const uint64_t *k) { (void)h; (void)p; (void)n; (void)k; }
-static int crc32_known(void) { return 0; }
-static uint32_t crc32_hw(uint32_t sum, const uint8_t *p, int64_t n) { (void)sum; (void)p; (void)n; return 0; }
+static int crc32_known(void) { unsigned a, b, c, d; return __get_cpuid(1, &a, &b, &c, &d) && c >> 1 & 1 && c >> 19 & 1; }  // PCLMULQDQ and SSE4.1
+// What `x` becomes when the 16 bytes `next` follow it. `k` says how many bytes that leaps over.
+__attribute__((target("pclmul,sse4.1"))) static inline __m128i crc32_fold(__m128i x, __m128i k, __m128i next) {
+  return _mm_xor_si128(_mm_xor_si128(_mm_clmulepi64_si128(x, k, 0), _mm_clmulepi64_si128(x, k, 17)), next);
+}
+// As in "Fast CRC Computation for Generic Polynomials Using PCLMULQDQ Instruction" by Intel: four rows of 16 bytes at once, which become one
+// row, and then a sum of 32 bits. Fewer than 16 bytes are left for the end.
+__attribute__((target("pclmul,sse4.1"))) static uint32_t crc32_hw(uint32_t sum, const uint8_t *p, int64_t n) {
+  uint32_t c = ~sum;
+  if (n >= 64) {
+#define AT(i) _mm_loadu_si128((const __m128i *)(p + 16 * (i)))
+    __m128i x[4] = {_mm_xor_si128(AT(0), _mm_cvtsi32_si128(c)), AT(1), AT(2), AT(3)}, low = _mm_setr_epi32(-1, 0, -1, 0);
+    __m128i far = _mm_set_epi64x(0x1c6e41596, 0x154442bd4), near = _mm_set_epi64x(0xccaa009e, 0x1751997d0), poly = _mm_set_epi64x(0x1f7011641, 0x1db710641);
+    for (p += 64, n -= 64; n >= 64; p += 64, n -= 64) for (int i = 0; i < 4; i++) x[i] = crc32_fold(x[i], far, AT(i));
+    __m128i y = crc32_fold(crc32_fold(crc32_fold(x[0], near, x[1]), near, x[2]), near, x[3]);
+    for (; n >= 16; p += 16, n -= 16) y = crc32_fold(y, near, AT(0));
+#undef AT
+    y = _mm_xor_si128(_mm_srli_si128(y, 8), _mm_clmulepi64_si128(y, near, 16));
+    y = _mm_xor_si128(_mm_srli_si128(y, 4), _mm_clmulepi64_si128(_mm_and_si128(y, low), _mm_cvtsi64_si128(0x163cd6124), 0));
+    __m128i z = _mm_clmulepi64_si128(_mm_and_si128(y, low), poly, 16);
+    c = _mm_extract_epi32(_mm_xor_si128(y, _mm_clmulepi64_si128(_mm_and_si128(z, low), poly, 0)), 1);
+  }
+  while (n--) { c ^= *p++; for (int i = 0; i < 8; i++) c = c >> 1 ^ (c & 1 ? 0xedb88320 : 0); }
+  return ~c;
+}
 static int sha256_known(void) {
   unsigned a, b, c, d;
   if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 9 & 1) || !(c >> 19 & 1)) return 0;  // SSSE3 and SSE4.1
