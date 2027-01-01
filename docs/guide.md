@@ -532,6 +532,7 @@ This makes one file, `minutes`, which runs without Water. `water fmt main.water`
 
 ## Where to go from here
 
+* [style.md](style.md): rules for code that is clear and fast
 * [tests.md](tests.md): tests with random values, and stand-ins for the network and the clock
 * [library.md](library.md): JSON, HTTP, command lines and the rest
 * [examples/](../examples): a config reader, a web server, checked HTML, and SQLite

@@ -261,6 +261,7 @@ world is a program of 73 KiB.
 * [docs/guide.md](docs/guide.md): learn the language, up to a small program with tests
 * [docs/syntax.md](docs/syntax.md): the language, in full
 * [docs/library.md](docs/library.md): what the library has
+* [docs/style.md](docs/style.md): rules for code that is clear and fast
 * [docs/tests.md](docs/tests.md): tests, random values, and stand-ins for the system
 * [docs/c.md](docs/c.md): how to use C libraries
 * [docs/permissions.md](docs/permissions.md): capabilities, limits, `project.water`, the sandbox, and `eval`
