@@ -640,14 +640,14 @@ struct Dfa:
       let first = self.start!(n, if at == 0 then FIRST else NEWLINE, false) * width
       let other = self.start!(n, NEWLINE, false) * width
       var states = [first, other, other, other]
-      var i = 0
+      var done = [0, 0, 0, 0]
       if ends.len() == 4:
         let len = min(min(ends[0] - at, ends[1] - ends[0]), min(ends[2] - ends[1], ends[3] - ends[2]))
-        i = self.four!(n, text[at..at + len], text[ends[0]..ends[0] + len], text[ends[1]..ends[1] + len], text[ends[2]..ends[2] + len], states!)
+        done = self.four!(n, text[at..at + len], text[ends[0]..ends[0] + len], text[ends[1]..ends[1] + len], text[ends[2]..ends[2] + len], states!)
       # The rest of each, in order
       for k in 0..ends.len():
         let start = if k == 0 then at else ends[k - 1]
-        let v = self.quiet!(n, text, start + i, ends[k], states[k])
+        let v = self.quiet!(n, text, start + done[k], ends[k], states[k])
         continue if v >= 0
         return self.stop if v <= MATCHED
         return UNSURE if v == QUIT
@@ -659,35 +659,44 @@ struct Dfa:
       let d = line_after(text, c)
       ends = [b, c, d, line_after(text, d)]
     self.find!(n, text, at, true, false)
-  # Reads four texts of the same length up to the first byte at which something else happens than going to the next state, and returns its number.
-  fn four(self: inout Self, n: Nfa, a: Str, b: Str, c: Str, d: Str, states: inout [Int]) -> Int:
+  # Reads four texts of the same length up to the first byte at which something else happens than going to the next state. Returns how far it
+  # is in each.
+  fn four(self: inout Self, n: Nfa, a: Str, b: Str, c: Str, d: Str, states: inout [Int]) -> [Int]:
     var u = states[0]
     var v = states[1]
     var w = states[2]
     var x = states[3]
     var i = 0
+    var more = 0
+    # One pair after the other, so that the processor has room for all of this in its registers.
     while i < a.len():
       let iu = u +% Int(self.classes[Int(a[i])])
       let iv = v +% Int(self.classes[Int(b[i])])
+      u = Int(self.table[iu])
+      v = Int(self.table[iv])
+      if u | v < 0:
+        u = self.next!(n, iu)
+        v = self.next!(n, iv)
+        if u | v < 0:
+          # The states before this byte are where the rows of the table begin.
+          u = iu - iu % self.width
+          v = iv - iv % self.width
+          break
       let iw = w +% Int(self.classes[Int(c[i])])
       let ix = x +% Int(self.classes[Int(d[i])])
-      var nu = Int(self.table[iu])
-      var nv = Int(self.table[iv])
-      var nw = Int(self.table[iw])
-      var nx = Int(self.table[ix])
-      if nu | nv | nw | nx < 0:
-        nu = self.next!(n, iu)
-        nv = self.next!(n, iv)
-        nw = self.next!(n, iw)
-        nx = self.next!(n, ix)
-        break if nu | nv | nw | nx < 0
-      u = nu
-      v = nv
-      w = nw
-      x = nx
+      w = Int(self.table[iw])
+      x = Int(self.table[ix])
+      if w | x < 0:
+        w = self.next!(n, iw)
+        x = self.next!(n, ix)
+        if w | x < 0:
+          w = iw - iw % self.width
+          x = ix - ix % self.width
+          more = 1
+          break
       i += 1
     states = [u, v, w, x]
-    i
+    [i + more, i + more, i, i]
   # The same for one text. Returns what happened, or 0 at the end. `stop` says where.
   fn quiet(self: inout Self, n: Nfa, text: Str, from: Int, to: Int, state: Int) -> Int:
     var s = state

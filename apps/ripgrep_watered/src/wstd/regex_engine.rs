@@ -1072,13 +1072,13 @@ impl Dfa {
             let first = self.start(n, if at == 0 { FIRST } else { NEWLINE }, false) * width;
             let other = self.start(n, NEWLINE, false) * width;
             let mut states = vec![first, other, other, other];
-            let mut i = 0;
+            let mut done = [0; 4];
             if ends.len() == 4 {
                 let len = min(
                     min(ends[0] - at, ends[1] - ends[0]),
                     min(ends[2] - ends[1], ends[3] - ends[2]),
                 );
-                i = self.four(
+                done = self.four(
                     n,
                     text.cut(at, at + len),
                     text.cut(ends[0], ends[0] + len),
@@ -1090,7 +1090,7 @@ impl Dfa {
             // The rest of each, in order
             for k in 0..ends.len() {
                 let start = if k == 0 { at } else { ends[k - 1] };
-                let v = self.quiet(n, text, start + i, ends[k], states[k]);
+                let v = self.quiet(n, text, start + done[k], ends[k], states[k]);
                 if v >= 0 {
                     continue;
                 }
@@ -1121,7 +1121,8 @@ impl Dfa {
         }
         self.find(n, text, at, true, false)
     }
-    // Reads four texts of the same length up to the first byte at which something else happens than going to the next state, and returns its number.
+    // Reads four texts of the same length up to the first byte at which something else happens than going to the next state. Returns how far it
+    // is in each.
     fn four(
         &mut self,
         n: &Nfa,
@@ -1130,38 +1131,47 @@ impl Dfa {
         c: &[u8],
         d: &[u8],
         states: &mut Vec<Int>,
-    ) -> Int {
+    ) -> [Int; 4] {
         let mut u_ = states[0];
         let mut v = states[1];
         let mut w = states[2];
         let mut x = states[3];
         let mut i = 0;
+        let mut more = 0;
+        // One pair after the other, so that the processor has room for all of this in its registers.
         while i < a.n() {
             let iu = u_.wrapping_add(self.classes[a[u(i)] as usize] as Int);
             let iv = v.wrapping_add(self.classes[b[u(i)] as usize] as Int);
-            let iw = w.wrapping_add(self.classes[c[u(i)] as usize] as Int);
-            let ix = x.wrapping_add(self.classes[d[u(i)] as usize] as Int);
-            let mut nu = self.table[u(iu)] as Int;
-            let mut nv = self.table[u(iv)] as Int;
-            let mut nw = self.table[u(iw)] as Int;
-            let mut nx = self.table[u(ix)] as Int;
-            if nu | nv | nw | nx < 0 {
-                nu = self.next(n, iu);
-                nv = self.next(n, iv);
-                nw = self.next(n, iw);
-                nx = self.next(n, ix);
-                if nu | nv | nw | nx < 0 {
+            u_ = self.table[u(iu)] as Int;
+            v = self.table[u(iv)] as Int;
+            if u_ | v < 0 {
+                u_ = self.next(n, iu);
+                v = self.next(n, iv);
+                if u_ | v < 0 {
+                    // The states before this byte are where the rows of the table begin.
+                    u_ = iu - iu % self.width;
+                    v = iv - iv % self.width;
                     break;
                 }
             }
-            u_ = nu;
-            v = nv;
-            w = nw;
-            x = nx;
+            let iw = w.wrapping_add(self.classes[c[u(i)] as usize] as Int);
+            let ix = x.wrapping_add(self.classes[d[u(i)] as usize] as Int);
+            w = self.table[u(iw)] as Int;
+            x = self.table[u(ix)] as Int;
+            if w | x < 0 {
+                w = self.next(n, iw);
+                x = self.next(n, ix);
+                if w | x < 0 {
+                    w = iw - iw % self.width;
+                    x = ix - ix % self.width;
+                    more = 1;
+                    break;
+                }
+            }
             i += 1;
         }
         *states = vec![u_, v, w, x];
-        i
+        [i + more, i + more, i, i]
     }
     // The same for one text. Returns what happened, or 0 at the end. `stop` says where.
     fn quiet(&mut self, n: &Nfa, text: &[u8], from: Int, to: Int, state: Int) -> Int {
@@ -1180,6 +1190,7 @@ impl Dfa {
         0
     }
     // What the entry at this place of the table is, once it is known. If there are too many states, it stays unknown.
+    #[cold]
     fn next(&mut self, n: &Nfa, i: Int) -> Int {
         let v = self.table[u(i)] as Int;
         if v == UNKNOWN && !self.is_full() {
