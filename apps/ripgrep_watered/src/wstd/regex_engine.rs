@@ -46,7 +46,7 @@ impl Nfa {
     }
 
     // Whether the place `n` is at `i`
-    fn holds(&self, n: Int, text: &[u8], i: Int) -> bool {
+    pub fn holds(&self, n: Int, text: &[u8], i: Int) -> bool {
         match n {
             syntax::START => i == 0,
             syntax::END => i == text.n(),
