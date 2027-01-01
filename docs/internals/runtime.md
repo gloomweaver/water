@@ -304,7 +304,7 @@ Processes that have to do something else are started before it, because afterwar
 2. The next program compiles the new `rt.c` and keeps the result in the cache. The name has a checksum of the text, so an old one is never used by mistake.
 3. Run the parts `programs`, `memory` and `heap` of the tests. `memory` runs the programs with AddressSanitizer. Then blocks come from `malloc`, so that it can see each one, and `heap` tests our own heap alone.
 
-A new function needs no list and no declaration: write `rt_name` in C, and call `__name<T>(...)` in `std/`. Nothing checks that both agree on the arguments, so compare them yourself.
+A new function needs no list and no declaration: write `rt_name` in C, and call `__name<T>(...)` in the prelude. For another file of `std/`, add the name to the [list of those that may](std.md#how-a-module-gets-into-a-program). Nothing checks that both agree on the arguments, so compare them yourself.
 
 If C code waits for something, it must not hold up the thread: park the task, or use `block_begin` and `block_end`.
 
