@@ -1086,7 +1086,7 @@ void rt_io_read(Str *o, int64_t max) {
 }
 void rt_io_write(Str *s) {
   last_errno = 0; last_msg = 0;
-  if (fwrite(s->p, 1, s->n, stdout) < (size_t)s->n) last_errno = errno;
+  if (s->n ? fwrite(s->p, 1, s->n, stdout) < (size_t)s->n : fflush(stdout)) last_errno = errno;  // nothing to write: what waits has to go
 }
 void rt_exit(int64_t code) { fflush(stdout); exit((int)code); }
 void rt_panic_at(Str *at, Str *s) { rt_panic(cstr(at), s); }

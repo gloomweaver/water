@@ -40,6 +40,7 @@ struct Shared {
     matched: AtomicInt,
     searched: AtomicInt,
     failed: AtomicInt,
+    lost: AtomicInt, // The output goes nowhere.
     turn: Chan<Int>, // Who has its number may print. 1: something was printed already.
     stats: Chan<Stats>,
 }
@@ -85,12 +86,12 @@ fn run() -> Result<i32, Wrong> {
         args::GENERATE => return Ok(say(&generate::made(&a.generate))),
         args::PCRE2_VERSION => {
             let known = pcre::version();
-            say(&if known.is_empty() {
+            let code = say(&if known.is_empty() {
                 text!("PCRE2 is not available in this build of wgrep.\n")
             } else {
                 text!(known, "\n")
             });
-            return Ok(known.is_empty() as i32);
+            return Ok(code.max(known.is_empty() as i32));
         }
         args::VERSION => return Ok(say(&text!(generate::NAME, " ", generate::VERSION, "\n"))),
         args::LIST_TYPES => return Ok(say(&types::new(&a.types)?.show())),
@@ -121,6 +122,7 @@ fn run() -> Result<i32, Wrong> {
         matched: AtomicInt::new(0),
         searched: AtomicInt::new(0),
         failed: AtomicInt::new(0),
+        lost: AtomicInt::new(0),
         turn: Chan::new(1),
         stats: Chan::new(tasks + 1),
     };
@@ -142,12 +144,16 @@ fn run() -> Result<i32, Wrong> {
             io::eprint(b"wgrep: No files were searched, which means wgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.");
         }
     }
+    let mut end = vec![];
     if p.stats() {
         let mut all = Stats::default();
         while let Some(s) = sh.stats.try_recv() {
             all.add(&s);
         }
-        say(&summary(&p, &all, start.elapsed().as_nanos() as Int));
+        end = summary(&p, &all, start.elapsed().as_nanos() as Int);
+    }
+    if sh.lost.load() == 0 && say(&end) != 0 {
+        sh.failed.store(1);
     }
     let matched = sh.matched.load() == 1;
     Ok(if matched && (a.quiet || sh.failed.load() == 0) {
@@ -160,8 +166,10 @@ fn run() -> Result<i32, Wrong> {
 }
 
 fn say(text: &[u8]) -> i32 {
-    let _ = io::write(text);
-    0
+    match io::write(text) {
+        Err(e) if lost(&e) => 2,
+        _ => 0,
+    }
 }
 
 // ---- the order
@@ -1129,18 +1137,31 @@ fn flush(p: &Plan, sh: &Shared, out: &mut Output) -> Int {
         _ => vec![],
     };
     let r = io::write(&text!(sep, out.text));
-    let _ = sh.turn.send(1);
     out.text = vec![];
     out.leads = false;
-    if r.is_err() {
-        // Nobody reads the output any more: this is no mistake.
+    if let Err(e) = r {
         sh.stop.store(1);
+        sh.lost.store(1);
+        if lost(&e) {
+            sh.failed.store(1);
+        }
+        sh.turn.close(); // Nobody else tries.
+    } else {
+        let _ = sh.turn.send(1);
     }
     if out.alone {
         sep.n()
     } else {
         0
     }
+}
+// Says why the output could not be written, unless nobody reads it any more, which is no mistake.
+fn lost(e: &FsError) -> bool {
+    if e.msg.ends_with(b"Broken pipe") {
+        return false;
+    }
+    io::eprint(&text!("wgrep: ", e.msg));
+    true
 }
 fn finish(p: &Plan, sh: &Shared, me: &mut Worker) {
     me.stats.printed += flush(p, sh, &mut me.out);
