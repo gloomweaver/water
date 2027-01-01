@@ -609,13 +609,27 @@ fn number(s: &[u8]) -> Result<Int, UsageErr> {
             "value is not a valid number: cannot parse integer from empty string"
         )));
     }
-    let n = s.parse_int().unwrap_or(-1);
-    if n < 0 {
+    let digits = match s {
+        [b'+', rest @ ..] if !rest.is_empty() => rest,
+        _ => s,
+    };
+    match digits.parse_int() {
+        Some(n) if n >= 0 => return Ok(n),
+        _ => (),
+    }
+    if digits.iter().any(|c| !c.is_ascii_digit()) {
         return Err(usage(text!(
             "value is not a valid number: invalid digit found in string"
         )));
     }
-    Ok(n)
+    // Nothing has so many lines, so the largest number is as good as what `rg` also takes.
+    let digits = digits.rest(digits.iter().take_while(|c| **c == b'0').count() as Int);
+    if digits.n() < 20 || digits.n() == 20 && digits <= &b"18446744073709551615"[..] {
+        return Ok(Int::MAX);
+    }
+    Err(usage(text!(
+        "value is not a valid number: number too large to fit in target type"
+    )))
 }
 // A number of bytes, such as `10K`
 fn size(s: &[u8]) -> Result<Int, UsageErr> {

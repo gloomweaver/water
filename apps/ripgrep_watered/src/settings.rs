@@ -198,7 +198,7 @@ pub fn settle(mut a: Args) -> Result<Plan, Wrong> {
             || p.a.quiet
             || p.a.invert
             || p.a.stop_on_nonmatch
-            || p.before + p.after > 0
+            || max(p.before, p.after) > 0
             || p.a.max_count >= 0);
     p.possible = !searches || p.a.max_count != 0 && (!patterns.is_empty() || p.a.invert);
     p.quit_early = p.a.quiet && !p.stats();
@@ -207,7 +207,7 @@ pub fn settle(mut a: Args) -> Result<Plan, Wrong> {
         && !(p.multi
             || p.a.null_data
             || pcre
-            || p.before + p.after > 0
+            || max(p.before, p.after) > 0
             || p.a.max_count >= 0
             || p.a.stop_on_nonmatch);
     Ok(p)
