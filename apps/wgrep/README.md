@@ -69,7 +69,7 @@ read and write files and start programs, but has no network.
 |---|---|
 | `main`, `args`, `settings`, `plan` | the flags, and what they mean together |
 | `walk`, `glob`, `types` | which files to search |
-| `search`, `output`, `encodings` | one file: reading, finding lines and printing them |
+| `read`, `search`, `output`, `encodings` | one file: reading, finding lines and printing them |
 | `programs` | other programs that unpack a file or turn it into text |
 | `generate` | the help, the manual and the completions, from `docs/` |
 | `regex` | picks the quickest way that gives the right answer, from what `std.regex` is made of |

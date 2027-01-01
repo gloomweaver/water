@@ -1,0 +1,97 @@
+# Reads a file, or the input, part by part. How much is read at once matters: where a zero byte is found depends on it, and the output with that.
+import std.bytes
+import search
+import std.test
+
+# How much of a file is read before the search begins
+const WHOLE = 1.mb
+
+# An open file, a text that is there already, or the input
+struct Reader:
+  file: File? = None
+  text: Str? = None
+  at: Int = 0  # how much of `text` was used
+  last: Bool = false  # whether nothing comes after what was read
+  later: Str = ""  # was read already, but comes as a part of its own
+  size: Int = search.PART  # how long the text becomes with the next part. Grows when a line does not fit.
+
+  # Keeps the text from `keep` on, and reads up to `max` bytes more.
+  fn more(self: inout Self, text: inout Str, keep: Int, max: Int, io: cap Stdio, fs: cap Fs) -> () | FsError | IoError:
+    let file = self.file
+    if file is File:
+      self.last = fs.read_next(file, text!, keep, max)? == 0
+      return
+    let all = self.text
+    let new = if all is Str then all[self.at..min(all.len(), self.at + max)] else io.read(max)?
+    self.at += new.len()
+    text = text[keep..] + new
+    self.last = new == ""
+
+  # The first part, in place of what is in `text`. Of a file, this is all if it is smaller than a part.
+  fn first(self: inout Self, text: inout Str) -> () | FsError | IoError:
+    self.more!(text!, text.len(), search.PART)?
+  fn fill(self: inout Self, text: inout Str) -> () | FsError | IoError:
+    if self.file is File and not self.last and text.len() < search.PART:
+      self.more!(text!, 0, search.PART - text.len())?
+  # Everything up to the end
+  fn all(self: inout Self, text: inout Str) -> () | FsError | IoError:
+    while not self.last:
+      self.more!(text!, 0, 1.mb)?
+
+  # After the first part of a file: reads on, so that files up to `WHOLE` are searched at once. With `zeros`, what has a zero comes later.
+  fn ahead(self: inout Self, text: inout Str, zeros: Bool) -> () | FsError | IoError:
+    return if not (self.file is File)
+    let n = text.len()
+    while not self.last and text.len() < WHOLE:
+      self.more!(text!, 0, WHOLE - text.len())?
+    if zeros and bytes.find(text[n..], 0) is Int:
+      self.later = text[n..]
+      text = text[0..n]
+      self.last = false
+
+  # The next part, behind the text from `keep` on
+  fn next(self: inout Self, text: inout Str, keep: Int) -> () | FsError | IoError:
+    let kept = text.len() - keep
+    while kept >= self.size:
+      self.size *= 2
+    return self.more!(text!, keep, self.size - kept)? if self.later == ""
+    let n = min(self.later.len(), self.size - kept)
+    text = text[keep..] + self.later[0..n]
+    self.later = self.later[n..]
+
+# All parts of a file, each of them without anything before it
+fn parts(zeros: Bool, fs: cap Fs) -> [Str] | FsError | IoError:
+  with io: Stdio = test.FakeStdio.new("")
+  var r = Reader(file: fs.open("f")?)
+  var text = "what was there before"
+  r.first!(text!)?
+  r.fill!(text!)?
+  r.ahead!(text!, zeros)?
+  var out = [text]
+  while not r.last:
+    r.next!(text!, text.len())?
+    out.push!(text.copy())
+  out
+
+test "parts of a file":
+  for n in [0, 1, search.PART - 1, search.PART, search.PART + 1, WHOLE - 1, WHOLE, WHOLE + 1, WHOLE + 3 * search.PART]:
+    let text = "0123456789\n".repeat(n / 11 + 1)[0..n]
+    test.fs.put("f", text)
+    let all = parts(true, test.fs)?
+    assert all[0].len() == min(n, WHOLE) and all.join("") == text
+  # A zero behind the first part: that is searched alone, and the others are as large.
+  let text = "x".repeat(search.PART + 10) + "\0" + "y".repeat(2 * search.PART)
+  test.fs.put("f", text)
+  let all = parts(true, test.fs)?
+  assert all.join("") == text and all[0].len() == search.PART and all[1].len() == search.PART
+  assert parts(false, test.fs)?[0] == text
+
+test "a line that does not fit":
+  with fs: Fs = test.fs
+  with io: Stdio = test.FakeStdio.new("x".repeat(5 * search.PART))
+  var r = Reader()
+  var text = ""
+  r.first!(text!)?
+  while not r.last:
+    r.next!(text!, 0)?
+  assert text.len() == 5 * search.PART and r.size == 8 * search.PART

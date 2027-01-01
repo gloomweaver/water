@@ -6,6 +6,7 @@ import output
 import pcre
 import plan
 import programs
+import read
 import regex
 import search
 import settings
@@ -312,13 +313,13 @@ fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: ino
     me.stats.printed += flush(p, sh, me.out!)
 
 fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, named: Bool, fs: cap Fs) -> Bool | FsError | IoError:
-  var input = Source()
+  var input = read.Reader()
   return file(p, sh, me!, w!, buf!, input!, named) if path == "-"
   if p.a.search_zip or p.a.pre != "":
     match programs.text_of(p, path):
       r: Output:
         let had = me.out.text.len()
-        var from = Source(text: r.out)
+        var from = read.Reader(text: r.out)
         let hit = file(p, sh, me!, w!, buf!, from!, named)?
         # Nobody would know of a mistake that comes after all that was wanted.
         return hit if r.code == 0 or from.at < r.out.len()
@@ -352,14 +353,10 @@ fn go_on(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, s: ino
   while end < text.len():
     end = next_end(p, text, end)
     break if not s.step!(p, w!, me.out!, text[0..end])
-    if me.out.alone and me.out.text.len() > ENOUGH:
-      me.out.gone += me.out.text.len() - me.out.start
-      me.stats.printed += flush(p, sh, me.out!)
-      me.out.start = 0
-      break if sh.stop.load() == 1
+    break if not print_some(p, sh, me!)
   search.finish(p, me.out!, s)
 fn next_end(p: plan.Plan, text: Str, from: Int) -> Int:
-  let next = min(text.len(), from + WHOLE)
+  let next = min(text.len(), from + read.WHOLE)
   let more = bytes.find(text[next..], p.term)
   if more is Int then next + more + 1 else text.len()
 
@@ -483,10 +480,7 @@ fn split(p: plan.Plan, sh: Shared, me: inout Worker, s: inout search.Search, f: 
       me.out.join!(p, d.out)
       s.join!(d.s, l.base + l.from)
       end = if d.more then l.base + l.to else size
-      if me.out.alone and me.out.text.len() > ENOUGH:
-        me.out.gone += me.out.text.len() - me.out.start
-        me.stats.printed += flush(p, sh, me.out!)
-        me.out.start = 0
+      let _ = print_some(p, sh, me!)
       if not d.more or s.zero >= 0 or sh.stop.load() == 1:
         over.store(1)
   parts.close()
@@ -537,16 +531,14 @@ fn line_after(p: plan.Plan, text: Str, at: Int) -> Int?:
   if i is Int then at + i + 1 else None
 
 # Searches a file, or the input, usually part by part.
-fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: inout Str, f: inout Source, named: Bool) -> Bool | FsError | IoError:
-  var rest = ""  # what was read already
-  var last = more(text!, f!, text.len(), search.PART)? == 0
+fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: inout Str, r: inout read.Reader, named: Bool) -> Bool | FsError | IoError:
+  r.first!(text!)?
   let coded = encodings.is_coded(p.a.encoding, text)
   if p.multi or coded:
-    while not last:
-      last = more(text!, f!, 0, 1.mb)? == 0
+    r.all!(text!)?
     return search.all_of(p, w!, me.out!, text, named) if not coded
     return search.all_of(p, w!, me.out!, encodings.decoded(p.a.encoding, text), named)
-  let large = f.file
+  let large = r.file
   if p.split and sh.threads > 1 and large is File and text.len() == search.PART:
     match in_parts(p, sh, me!, w!, large, text, named):
       hit: Bool:
@@ -554,79 +546,59 @@ fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: i
       None -> ()
       e: FsError:
         return e
-  # A small file is searched as a whole.
-  if f.file is File and not last and text.len() < search.PART:
-    last = more(text!, f!, 0, search.PART - text.len())? == 0
+  r.fill!(text!)?
   var s = search.start(p, named)
-  let zero = if s.on_zero != search.OnZero.Nothing then bytes.find(text[0..min(search.PART, text.len())], 0) else None
-  var known = text.len()  # up to where zeros were looked for
-  if f.file is File and not last and s.parts and p.before + p.after == 0 and not p.quit_early and p.mode != args.Mode.FilesWith and p.mode != args.Mode.FilesWithout and zero is None:
-    # Also a larger one, as long as there is no zero in it: where that is found depends on the parts, as do the lines
-    # between two groups with context.
-    let n = text.len()
-    while not last and text.len() < WHOLE:
-      last = more(text!, f!, 0, WHOLE - text.len())? == 0
-    if s.on_zero != search.OnZero.Nothing:
-      if bytes.find(text[n..], 0) is Int:
-        rest = text[n..]
-        text = text[0..n]
-        last = false
-    known = text.len()
-  if s.parts and text.len() > 3:
+  let zeros = s.on_zero != search.OnZero.Nothing
+  let zero = if zeros then bytes.find(text, 0) else None
+  if zero is Int:
+    return search.finish(p, me.out!, s) if not at_zero(p, me!, w!, s!, text, zero)
+  else if may_read_ahead(p, s):
+    r.ahead!(text!, zeros)?
+  part_by_part(p, sh, me!, w!, s!, text!, r!)?
+  search.finish(p, me.out!, s)
+
+# Whether the output is the same when more than one part is searched at once. Where a zero is found depends on the parts, as do the lines between two
+# groups with context. And where one match is enough, more would be read than needed.
+fn may_read_ahead(p: plan.Plan, s: search.Search) -> Bool:
+  s.parts and p.before + p.after == 0 and not p.quit_early and p.mode != args.Mode.FilesWith and p.mode != args.Mode.FilesWithout
+
+# Takes note of a zero in the first part. Returns whether to search that.
+fn at_zero(p: plan.Plan, me: inout Worker, w: inout regex.Work, s: inout search.Search, text: Str, zero: Int) -> Bool:
+  if s.parts and zero >= 3:
     # `rg` reads the first three bytes alone, because they could be the mark of an encoding. So it finds what is in them before a zero.
     let i = bytes.rfind(text[0..3], p.term)
-    if i is Int and zero is Int and bytes.find(text[0..3], 0) is None:
-      return search.finish(p, me.out!, s) if not s.step!(p, w!, me.out!, text[0..i + 1])
-  if zero is Int:
-    let _ = s.zero_in!(me.out!, text[0..zero + 1], 0)
+    if i is Int:
+      return false if not s.step!(p, w!, me.out!, text[0..i + 1])
+  let _ = s.zero_in!(me.out!, text[0..zero + 1], 0)
+  s.on_zero != search.OnZero.Stop
+
+# Searches the text, and then what the reader still has. Each time up to the last line end, and the rest stays for the next time.
+fn part_by_part(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, s: inout search.Search, text: inout Str, r: inout read.Reader) -> () | FsError | IoError:
   var new = 0  # where the part that was just read starts
-  var size = search.PART
   while true:
-    var end = text.len()
-    let zero = if s.parts and end > known then s.zero_in!(me.out!, text[new..end], new) else zero
-    known = 0
-    break if zero is Int and s.on_zero == search.OnZero.Stop
     if s.parts and s.on_zero == search.OnZero.OneMore and s.zero >= 0:
       text = text.replace("\0", "\n")
-    if not last:
-      end = new + 1 + (bytes.rfind(text[new..end], p.term) ?? -1 - new)
+    let line = if r.last then None else bytes.rfind(text[new..], p.term)
+    let end = if r.last then text.len() else if line is Int then new + line + 1 else 0
     var keep = 0
     if end > 0:
-      break if not s.step!(p, w!, me.out!, text[0..end]) or last
+      return if not s.step!(p, w!, me.out!, text[0..end])
+      return if r.last
       keep = s.roll!(p, text[0..end])
-      if me.out.alone and me.out.text.len() > ENOUGH:
-        me.out.gone += me.out.text.len() - me.out.start
-        me.stats.printed += flush(p, sh, me.out!)
-        me.out.start = 0
-        break if sh.stop.load() == 1
-    else if last:
-      break
+      return if not print_some(p, sh, me!)
+    return if r.last
     new = text.len() - keep
-    while new >= size:
-      size *= 2
-    if rest != "":
-      let n = min(rest.len(), size - new)
-      text = text[keep..] + rest[0..n]
-      rest = rest[n..]
-    else:
-      last = more(text!, f!, keep, size - new)? == 0
-  search.finish(p, me.out!, s)
-# How much of a file is read before the search begins
-const WHOLE = 1.mb
-# Keeps the text from `keep` on, and reads up to `max` bytes more.
-# An open file, a text that is there already, or the input
-struct Source:
-  file: File? = None
-  text: Str? = None
-  at: Int = 0  # how much of the text was used
-fn more(text: inout Str, f: inout Source, keep: Int, max: Int, io: cap Stdio, fs: cap Fs) -> Int | FsError | IoError:
-  let file = f.file
-  return fs.read_next(file, text!, keep, max)? if file is File
-  let all = f.text
-  let new = if all is Str then all[f.at..min(all.len(), f.at + max)] else io.read(max)?
-  f.at += new.len()
-  text = text[keep..] + new
-  new.len()
+    r.next!(text!, keep)?
+    let zero = if s.parts then s.zero_in!(me.out!, text[new..], new) else None
+    return if zero is Int and s.on_zero == search.OnZero.Stop
+
+# Prints what a file has so far, if that is much and no other file comes in between. Returns whether anybody wants to see more.
+fn print_some(p: plan.Plan, sh: Shared, me: inout Worker) -> Bool:
+  return true if not me.out.alone or me.out.text.len() <= ENOUGH
+  me.out.gone += me.out.text.len() - me.out.start
+  me.stats.printed += flush(p, sh, me.out!)
+  me.out.start = 0
+  sh.stop.load() == 0
 
 # Returns how much it printed between this text and an earlier one.
 fn flush(p: plan.Plan, sh: Shared, out: inout output.Output, io: cap Stdio) -> Int:
