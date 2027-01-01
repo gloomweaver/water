@@ -34,6 +34,10 @@ struct Work:
   dense: Bool = false
   dfa: engine.Dfa
   matcher: engine.Matcher
+  # The pattern from its end to its start, for going back from where a match ends. Empty until there were many matches.
+  back: engine.Nfa = engine.Nfa()
+  behind: [engine.Dfa] = []
+  slow: Int = 0  # how many matches there were before that
   # For PCRE2: where the text begins for it, what it works with, and what went wrong
   base: Int = 0
   room: pcre.Room = pcre.Room()
@@ -51,6 +55,7 @@ struct Regex:
   letter: Bool = false  # there is one needle, and it is only the first byte of a letter outside of ASCII
   unicode: Bool = false  # and words can have other letters than those of ASCII
   tree: syntax.Node
+  size: Int  # how many states an automaton may have
   pcre: pcre.Pattern? = None  # Then PCRE2 does all of the work, and the rest means nothing.
 
   fn from_tree(tree: syntax.Node, names: [Str], size: Int) -> Regex | engine.TooBig:
@@ -68,7 +73,7 @@ struct Regex:
     let cost = r.fold(0) (n, x) => n + if x.any(b => b & needle.FOLD != 0) then 2 else 1
     let many = if cost > 5 and r.all(x => x.len() > 2) then words.new(r) else ""
     let letter = r.len() == 1 and r[0].len() == 1 and needle.low(r[0][0]) > 127
-    Regex(nfa: n, names: names, letter: letter, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
+    Regex(nfa: n, names: names, letter: letter, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree, size: size)
   fn work(self, c: cap pcre.Pcre) -> Work:
     let p = self.pcre
     Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa), room: if p is pcre.Pattern then c.work(p) else pcre.Room())
@@ -199,10 +204,17 @@ struct Regex:
 
   # Where the first match from `from` on and its groups start and end. Empty if there is none.
   fn groups(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
+    self.found(w!, text, from, self.names.len())
+  # Only where it starts and ends
+  fn span(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
+    self.found(w!, text, from, 1)
+  # The first `n` groups, of which the first one is the match itself
+  fn found(self, w: inout Work, text: Str, from: Int, n: Int, c: cap pcre.Pcre) -> [Int]:
     let p = self.pcre
     if p is pcre.Pattern:
       let base = w.base
-      return self.ask(w!, p, text, base, from, self.names.len())
+      let g = self.ask(w!, p, text, base, from, self.names.len())
+      return if g.is_empty() then g else g[0..n * 2]
     if self.exact:
       let i = self.needle[0].find(text, from)
       return if i < 0 then [] else [i, i + self.needle[0].bytes.len()]
@@ -214,13 +226,27 @@ struct Regex:
       return [i, i + self.needle[0].bytes.len()] if c == YES
       break if c == MAYBE
       at = i + 1
-    return [] if w.dfa.find!(self.nfa, text, from, true, false) == engine.NONE
-    w.matcher.find!(self.nfa, text, from, text.len(), false)
+    # One automaton finds the end, and the other one goes back from there. Only the groups inside need the slow way.
+    let end = w.dfa.find!(self.nfa, text, from, false, false)
+    return [] if end == engine.NONE
+    let start = if end >= 0 then self.start(w!, text, end, from) else engine.UNSURE
+    return [start, end] if n == 1 and start >= 0
+    let g = if start >= 0 then w.matcher.find!(self.nfa, text, start, end, true) else w.matcher.find!(self.nfa, text, from, text.len(), false)
+    if g.is_empty() then g else g[0..n * 2]
 
-  # Only where it starts and ends
-  fn span(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
-    let g = self.groups(w!, text, from)
-    if g.is_empty() then g else [g[0], g[1]]
+  # Where the match that ends at `end` starts, but not before `least`. UNSURE if only the matcher can tell.
+  fn start(self, w: inout Work, text: Str, end: Int, least: Int) -> Int:
+    if w.behind.is_empty():
+      # For `\w` and its like the automaton is large, and making it takes as long as the matcher needs for this many matches.
+      w.slow += 1
+      return engine.UNSURE if w.slow * 2 < self.nfa.states.len()
+      w.back = engine.build_back(self.tree, self.size) ?? engine.Nfa()
+      w.behind.push!(engine.Dfa.new(w.back, true))
+    return engine.UNSURE if w.back.states.is_empty()
+    let back = replace(w.back!, engine.Nfa())
+    let start = w.behind[0].find_back!(back, text, end, least)
+    w.back = back
+    start
 
 # The line with position `i`, which starts at `least` or later
 fn line_around(text: Str, i: Int, least: Int) -> Span:
@@ -317,3 +343,19 @@ test "lines of a long text" (places: [Int], kind: Int):
   var w = re.work(pcre.Missing())
   let want = ls.filter l => lines(pattern, l + "\n") != "" or l == "" and pattern == "^$"
   assert lines(pattern, ls.join("\n")) == want.join("|")
+# The first matches go the slow way, which finds all groups, and the later ones have a second automaton for where they start.
+test "where many matches are":
+  let text = "abab fooé xéé 12 foo_ab\n".repeat(12)
+  for pattern in ["a?(b|é)+", "[a-z]+", "(a|ab)(b|a)*?", "(?-u:\\b)foo|[a-z0-9]+2", "x*", "(?m)^a|é$", "o+(?-u:\\b)"]:
+    let re = build(pattern, Options())?
+    var w = re.work(pcre.Missing())
+    var at = 0
+    while at <= text.len():
+      let g = re.span(w!, text, at, pcre.Missing())
+      var new = re.work(pcre.Missing())
+      assert re.span(new!, text, at, pcre.Missing()) == g
+      assert g == first(re.groups(w!, text, at, pcre.Missing()))
+      at = if g.is_empty() then text.len() + 1 else max(g[1], g[0] + 1)
+    assert w.behind.len() == 1
+fn first(g: [Int]) -> [Int]:
+  if g.is_empty() then g else g[0..2]
