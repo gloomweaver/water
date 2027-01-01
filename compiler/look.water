@@ -81,14 +81,15 @@ struct Asked:
 
 # `with a, b`, the same with a block, or `with a = b.limit(...)`, and the statements that it is for
 struct Opens:
-  how: Int
+  how: Opening
   names: [Name]
   rest: [ast.Stmt]
   top: Bool  # whether it stands in the block of `main` itself
   root: Str = ""  # for a value, the variable that it is made from
-const LINE = 0
-const WITH_BLOCK = 1
-const VALUE = 2
+enum Opening:
+  Line
+  Block
+  Value
 
 struct Bound:
   name: Str
@@ -544,7 +545,7 @@ struct Index:
     for k in 0..b.len():
       match b[k].kind:
         w: ast.Open if not self.opens.any(o => o.names[0].pos == w.names[0].pos):
-          self.opens.push!(Opens(how: LINE, names: w.names, rest: b[k + 1..], top: top))
+          self.opens.push!(Opens(how: Opening.Line, names: w.names, rest: b[k + 1..], top: top))
         w: ast.WithValue:
           let c = w.value.kind
           if w.of is None and (c is Name or c is ast.Call):
@@ -553,13 +554,13 @@ struct Index:
               _ -> w.value
             )
             if root is Name:
-              self.opens.push!(Opens(how: VALUE, names: [w.name], rest: b[k + 1..], top: top, root: root.s))
+              self.opens.push!(Opens(how: Opening.Value, names: [w.name], rest: b[k + 1..], top: top, root: root.s))
         e: Expr:
           let d = e.kind
           if d is ast.Do:
             let first = d.body[0].kind
             if first is ast.Open and d.body[0].pos == e.pos:
-              self.opens.push!(Opens(how: WITH_BLOCK, names: first.names, rest: d.body[1..], top: false))
+              self.opens.push!(Opens(how: Opening.Block, names: first.names, rest: d.body[1..], top: false))
         _ -> ()
   fn stmt(self: inout Self, x: Look, s: ast.Stmt):
     match s.kind:
@@ -1357,7 +1358,7 @@ fn too_open(x: Look, i: Index, file: Int) -> [Warning]:
   for o in i.opens:
     continue if o.names[0].pos.file != file or not o.names.all(n => n.mark == 0 and i.stands(n.pos, n.s)) or not in_order(o)
     let found = of_one(x, i, o)
-    if o.how != VALUE and o.names.len() > 1 and not found.any(w => w.code != "W008" or w.faded):
+    if o.how != Opening.Value and o.names.len() > 1 and not found.any(w => w.code != "W008" or w.faded):
       lists.push!(o)
     out.append!(found)
   out.append!(bundles(x, lists))
@@ -1383,13 +1384,13 @@ fn of_one(x: Look, i: Index, o: Opens) -> [Warning]:
   for k in 0..o.names.len():
     if not live.contains(k):
       let n = o.names[k]
-      let msg = if o.how == VALUE then "nothing below uses `{n.s}`" else "no function further down needs `{n.s}`; those that `main` calls itself get it without `with`"
+      let msg = if o.how is Opening.Value then "nothing below uses `{n.s}`" else "no function further down needs `{n.s}`; those that `main` calls itself get it without `with`"
       out.push!(Warning(code: "W008", pos: n.pos, len: width(n.s), msg: msg, faded: true, fix: without(o, live), title: "Take out `{n.s}`"))
   return out if live.is_empty()
   let long = too_long(x, o, lines, needs)
   if long is Warning:
     out.push!(long)
-  if o.how != VALUE:
+  if o.how != Opening.Value:
     for k in live:
       let wide = wider_than_needed(x, i, o, k, lines)
       if wide is Warning:
@@ -1399,10 +1400,10 @@ fn call_in(o: Opens, k: Int, at: Pos) -> Bool:
   let from = o.rest[k].pos
   at.file == from.file and at.line >= from.line and (k + 1 == o.rest.len() or at.line < o.rest[k + 1].pos.line)
 fn is_needed(x: Look, o: Opens, n: Name, k: Int) -> Bool:
-  return true if x.g.takes.any(t => t.of == n.pos and (t.deep or o.how == VALUE) and call_in(o, k, t.call))
+  return true if x.g.takes.any(t => t.of == n.pos and (t.deep or o.how is Opening.Value) and call_in(o, k, t.call))
   let s = o.rest[k].kind
   # `with fs = fs.limit(...)` opens a part of it.
-  if o.how == VALUE then mentions(o.rest[k..k + 1], n.s) else s is ast.WithValue and mentions(o.rest[k..k + 1], n.s)
+  if o.how is Opening.Value then mentions(o.rest[k..k + 1], n.s) else s is ast.WithValue and mentions(o.rest[k..k + 1], n.s)
 fn mentions(b: [ast.Stmt], name: Str) -> Bool:
   walk.of_block(b).any(u => u.name.s == name)
 # Takes the names out that are not in `live`.
@@ -1410,7 +1411,7 @@ fn without(o: Opens, live: [Int]) -> [Edit]:
   let first = o.names[0].pos
   let last = o.names[o.names.len() - 1]
   return [Edit(pos: first, len: last.pos.col + width(last.s) - first.col, new: live.map(k => o.names[k].s).join(", "))] if not live.is_empty()
-  if o.how == WITH_BLOCK then [] else [Edit(pos: first, len: WHOLE, new: "")]
+  if o.how is Opening.Block then [] else [Edit(pos: first, len: WHOLE, new: "")]
 fn up_to(n: Int) -> [Int]:
   var out = []
   for i in 0..n:
@@ -1422,9 +1423,9 @@ fn binds(s: ast.Stmt) -> Bool:
 # A line that stays open for statements that do not need it, if a block can go around those that do
 fn too_long(x: Look, o: Opens, lines: [Str], needs: [[Bool]]) -> Warning?:
   let work = up_to(o.rest.len()).filter k => not binds(o.rest[k])
-  return None if not o.top or o.how == WITH_BLOCK or work.len() < 2
+  return None if not o.top or o.how is Opening.Block or work.len() < 2
   # The block has the name of what it opens.
-  return None if o.how == VALUE and o.root != o.names[0].s
+  return None if o.how is Opening.Value and o.root != o.names[0].s
   let need = up_to(o.rest.len()).filter k => needs.any(n => n[k])
   let first = need[0]
   let last = need[need.len() - 1]
@@ -1450,9 +1451,9 @@ fn too_long(x: Look, o: Opens, lines: [Str], needs: [[Bool]]) -> Warning?:
     end -= 1
   let names = o.names.map(n => n.s).join(", ")
   var fix = []
-  if o.how == LINE or first == 0:
+  if o.how is Opening.Line or first == 0:
     fix.push!(Edit(pos: from, len: WHOLE, new: ""))
-    let own = if o.how == VALUE then "  " + lines[from.line - 1] + "\n" else ""
+    let own = if o.how is Opening.Value then "  " + lines[from.line - 1] + "\n" else ""
     for n in top..end + 1:
       let head = if n == top then "{space}with {names}:\n{own}" else ""
       if lines[n - 1].trim() != "":
@@ -1471,7 +1472,7 @@ fn wider_than_needed(x: Look, i: Index, o: Opens, k: Int, lines: [Str]) -> Warni
   let t = x.g.notes.types[notes.key(n.pos)]
   let takes = x.g.takes.filter t => t.of == n.pos and t.deep
   # Where something else uses the name, less of it could be too little.
-  let others = x.g.takes.any(t => t.of == n.pos and not t.deep) or walk.of_block(o.rest).any(u => u.name.s == n.s and not i.opens.any(p => p.how != VALUE and p.names.any(m => m.pos == u.name.pos)))
+  let others = x.g.takes.any(t => t.of == n.pos and not t.deep) or walk.of_block(o.rest).any(u => u.name.s == n.s and not i.opens.any(p => p.how != Opening.Value and p.names.any(m => m.pos == u.name.pos)))
   return None if takes.is_empty() or others
   let caps = x.g.ts.caps(t)
   var new = ""
@@ -1482,16 +1483,16 @@ fn wider_than_needed(x: Look, i: Index, o: Opens, k: Int, lines: [Str]) -> Warni
     let parts = used.map c => member_name(x, t, c)
     new = "{parts[0]} = {n.s}.{parts[0]}"
     msg = "the calls below only need {used.map(c => "`{cap_text(x, caps[c])}`").join(" and ")} of `{n.s}`; " + parts.map(p => "`with {p} = {n.s}.{p}`").join(" and ") + " opens no more"
-    return Warning(code: "W005", pos: n.pos, len: width(n.s), msg: msg, faded: false, fix: if parts.len() == 1 and o.how == LINE and o.names.len() == 1 then [Edit(pos: n.pos, len: width(n.s), new: new)] else [], title: "Write `with {new}`")
+    return Warning(code: "W005", pos: n.pos, len: width(n.s), msg: msg, faded: false, fix: if parts.len() == 1 and o.how is Opening.Line and o.names.len() == 1 then [Edit(pos: n.pos, len: width(n.s), new: new)] else [], title: "Write `with {new}`")
   let text = reach.certain_of(reach.under(x.g, takes, x.g.ts.all[t].id), x.g.ts, t)
   # If all of `main` needs no more than that, the warning is at its parameter.
   return None if text == "" or x.g.owned.any(p => p.name == n.s and x.l.p.funs[p.fun].name.s == "main" and reach.certain(x.g, p.fun, p.t) != "")
   let limit = text[text.find(".") ?? 0..]
   new = "{n.s} = {n.s}{limit}"
   var fix = []
-  if o.how == LINE and o.names.len() == 1:
+  if o.how is Opening.Line and o.names.len() == 1:
     fix = [Edit(pos: n.pos, len: width(n.s), new: new)]
-  else if o.how == WITH_BLOCK:
+  else if o.how is Opening.Block:
     let line = o.rest[0].pos.line
     fix = [Edit(pos: Pos(file: n.pos.file, line: line, col: 1), len: 0, new: " ".repeat(indent(lines[line - 1])) + "with {new}\n")]
   Warning(code: "W005", pos: n.pos, len: width(n.s), msg: "`with` opens all of `{n.s}`, but the calls below only need `{text}`; `with {new}` opens no more", faded: false, fix: fix, title: "Write `with {new}`")

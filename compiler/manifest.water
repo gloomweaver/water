@@ -23,7 +23,7 @@ struct Entry:
 struct CLib:
   name: Str
   pos: Pos
-  kind: Int = 0
+  kind: From? = None
   from: Str = ""  # the address, the folder, or the name on this machine
   # The checksum of a download, the commit of a repository, or the version that an installed one has to begin with
   pin: Str = ""
@@ -34,10 +34,11 @@ struct CLib:
   defines: [Str] = []
   flags: [Str] = []
   headers: [Str] = []  # of an installed one
-const C_URL = 1
-const C_GIT = 2
-const C_PATH = 3
-const C_SYSTEM = 4
+enum From:
+  Url
+  Git
+  Path
+  System
 # A file of a library that also gets another name
 struct Copy:
   from: Str
@@ -277,10 +278,17 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
     names.push!(key)
     match key:
       "url" | "git" | "path" | "system":
-        return bad(pos, "a C library comes from one place: `url`, `git`, `path` or `system`") if out.kind != 0
+        return bad(pos, "a C library comes from one place: `url`, `git`, `path` or `system`") if out.kind.has_value()
         out.from = text_of(x)?
-        out.kind = if key == "url" then C_URL else if key == "git" then C_GIT else if key == "path" then C_PATH else C_SYSTEM
-        let why = if out.kind < C_PATH then bad_address(out.from) else if out.kind == C_PATH then bad_path(out.from, false) else bad_name(out.from)
+        out.kind = match key:
+          "url" -> From.Url
+          "git" -> From.Git
+          "path" -> From.Path
+          _ -> From.System
+        let why = match key:
+          "url" | "git" -> bad_address(out.from)
+          "path" -> bad_path(out.from, false)
+          _ -> bad_name(out.from)
         return bad(pos, why) if why != ""
       "sha256" | "rev" | "version":
         pinned = key
@@ -335,11 +343,11 @@ fn c_lib(name: Node, all: [Line]) -> CLib | Error:
       _:
         return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines` and `flags`, not `{key}`")
   let k = out.kind
-  return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if k == 0
-  let fits = pinned == "" or pinned == "sha256" and k == C_URL or pinned == "rev" and k == C_GIT or pinned == "version" and k == C_SYSTEM
+  return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if k is None
+  let fits = pinned == "" or pinned == "sha256" and k is From.Url or pinned == "rev" and k is From.Git or pinned == "version" and k is From.System
   return bad(name.pos, "`sha256` belongs to `url`, `rev` to `git`, and `version` to `system`") if not fits or names.filter(n => n == "sha256" or n == "rev" or n == "version").len() > 1
-  return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k == C_GIT and pinned == ""
-  if k == C_SYSTEM:
+  return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k is From.Git and pinned == ""
+  if k is From.System:
     return bad(name.pos, "an installed library has only `system`, `version` and `headers`") if names.len() > 1 + Int(pinned != "") + Int(not out.headers.is_empty())
     if out.headers.is_empty():
       out.headers = [out.from + ".h"]

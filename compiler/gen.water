@@ -8585,10 +8585,11 @@ fn native_of(g: inout Gen, p: Prog, t: Int, pos: Pos, whom: Str) -> Str | Error:
   g.out += "data {d} = align 8 {{ {list} }}\n"
   d
 
-const MAIN = 0
-const TESTS = 1
-const CHECK = 2
-const EVAL = 3
+enum Entry:
+  Main
+  Tests
+  Check
+  Eval
 
 # The IR of a program, and the constants in it that still have no value. With such ones, the program is one that computes them.
 struct Output:
@@ -8599,19 +8600,19 @@ struct Output:
   lost: [prog.Var] = []
   modules: [Str] = []
 
-fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
-  g.at_once = g.at_once or entry == EVAL
+fn program(g: inout Gen, p: Prog, entry: Entry) -> Output | Error:
+  g.at_once = g.at_once or entry is Entry.Eval
   g.watches = g.notes.on
   # The first origin lives longer than all others: the program itself, which gives capabilities to functions that take none.
   let _ = g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: false))
-  g.testing = entry == TESTS
+  g.testing = entry is Entry.Tests
   let settled = check_grants(g!, p)
   if settled is Error:
     return settled if not g.notes.on
     g.notes.error!(settled)
   check_all(g!, p)?
   let m = p.mods.len() - 1
-  if entry != MAIN:
+  if entry != Entry.Main:
     let tests = p.mods[m].tests
     var table = ""
     var held = []
@@ -8642,7 +8643,7 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
       let proof = proof_data(g!, p, tests[i], m)
       table += "l {d}, l {sym}, l {kind}, l {proof}, l {fakes}, l {prog.time_of(p, tests[i]) / 1.ns}, "
     drain(g!, p)?
-    if entry == TESTS:
+    if entry is Entry.Tests:
       let n = str(tests.len())
       g.out += "data $tests = align 8 {{ {table}l 0 }}\n"
       let none = lock_text(g!, p, [], "test")?
@@ -8653,9 +8654,9 @@ fn program(g: inout Gen, p: Prog, entry: Int) -> Output | Error:
       serve(g!, "", "call {run}(l $tests, l {n}, l {live}, l {none}, l {some})")
       return output(g!, p)
   let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
-  return output(g!, p) if at < 0 and entry == CHECK
+  return output(g!, p) if at < 0 and entry is Entry.Check
   return fail("E121", Pos(file: 1, line: 1, col: 1), "there is no `fn main`") if at < 0
-  if entry == EVAL:
+  if entry is Entry.Eval:
     eval_program(g!, p, emit.FnRef(module: m, fun: at))?
     drain(g!, p)?
     return output(g!, p)

@@ -34,9 +34,10 @@ cap System = Fs + Env + Proc + Rand + Clock
 struct Source:
   path: Str
   text: Str
-const NEVER = 0
-const FIRST = 1
-const ONLY = 2
+enum Replay:
+  Never
+  First
+  Only
 const NOT_RUN = "not run"  # and for one that must not run, or a C header that must not be read
 const NOT_SEEN = "not seen"  # the code of the error for a macro that would have to run
 fn is_same(a: Node, b: Node) -> Bool:
@@ -76,23 +77,24 @@ struct Link:
   proven: Bool = false  # for exactly this code
   waits: Str = ""  # the file that is there once `water test` has proven it
   key: Str = ""  # changes with the code of the proof, as `Judged.key`
-  how: Int = WAITS
+  how: Proof = Proof.Waits
   msg: Str = ""
   at: Pos = Pos()  # what `msg` is about
 # What is known about a proof
-const WAITS = 0
-const HOLDS = 1
-const WRONG = 2  # there are values for which it is false
-const UNSURE = 3  # the same, but a loop came before, about which an `invariant` may say too little
-const OPEN = 4  # the solver could not decide it
-const UNREAD = 5  # it uses something that proofs cannot
-const MISSING = 6  # there is no solver
+enum Proof:
+  Waits
+  Holds
+  Wrong  # there are values for which it is false
+  Unsure  # the same, but a loop came before, about which an `invariant` may say too little
+  Open  # the solver could not decide it
+  Unread  # it uses something that proofs cannot
+  Missing  # there is no solver
 # What the solver said about a proof, for an editor. It counts as long as the code is the same, which `asked` tells as in the file of a proof.
 struct Judged:
   key: Str
   main: Str = ""  # the file that is open in the editor
   turn: Int = 0
-  how: Int = WAITS
+  how: Proof = Proof.Waits
   msg: Str = ""
   asked: [Str] = []
   # What `msg` is about: a place in the proof if `item` is -1, or in the answer to that question of `asked`. `way` leads there from its first word.
@@ -121,7 +123,7 @@ struct Host:
   in_memory: Bool = false
   # The calls in the text that is open in the editor, and whether to answer from them, only from them, or not at all
   kept: [Kept] = []
-  replay: Int = NEVER
+  replay: Replay = Replay.Never
   # For an editor: proofs do not run while it waits. `judged` has what is known about them by `Judged.key`, and another task finds out the rest.
   # There, `wants` has the keys of those that it asks about, `out` gets the answers, and it ends when `now` is not `turn` any more.
   later_proofs: Bool = false
@@ -139,7 +141,7 @@ struct Host:
     if self.loose and name.pos.file == 1:
       self.kept.push!(Kept(name: name, args: args, tree: tree))
   fn known(self, name: Node, args: [Node]) -> Node | Error | None:
-    return None if self.replay == NEVER
+    return None if self.replay is Replay.Never
     for k in self.kept:
       continue if not is_same(k.name, name) or k.args.len() != args.len()
       var same = true
@@ -693,7 +695,7 @@ fn find_c_libs(l: inout Loader, sys: cap System) -> () | Error:
     let more = clibs.options(x, l.project.dir, dir, copies, unique()) else(e):
       return fail("E136", x.pos, e.msg)
     l.flags.append!(more)
-    l.owners.push!(cimport.Owner(lib: x.name, dirs: if x.kind == manifest.C_SYSTEM then [] else [home, copies], headers: x.headers))
+    l.owners.push!(cimport.Owner(lib: x.name, dirs: if x.kind is manifest.From.System then [] else [home, copies], headers: x.headers))
   l.c_ready = true
 
 fn import_module(l: inout Loader, given: Str, from: Str, pos: Pos, sys: cap System) -> Int | Error:
@@ -950,7 +952,7 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
     tops.push!(if file < 0 then empty else if tops.len() == l.homes.len() - 1 and not l.top.is_empty() then l.top[0] else reader.read(l.sources[file].text, file).value_or(empty))
   while not l.host.later.is_empty():
     let waiting = replace(l.host.later!, [])
-    let made = checked(l!, gen.CHECK, false, true)
+    let made = checked(l!, gen.Entry.Check, false, true)
     let done = made.done
     var g = made.g
     if done is Error:
@@ -985,14 +987,14 @@ fn typed(l: inout Loader, sys: cap System) -> () | Error:
         link.proven = is_proved(l.p, about, proof)
         if l.host.later_proofs:
           link.key = proof
-          link.how = if link.proven then HOLDS else if l.p.unproved then WAITS else if solver() == "" then MISSING else WAITS
-          if link.how == WAITS and l.host.wants.contains(proof):
+          link.how = if link.proven then Proof.Holds else if l.p.unproved then Proof.Waits else if solver() == "" then Proof.Missing else Proof.Waits
+          if link.how is Proof.Waits and l.host.wants.contains(proof):
             return () if is_late(l.host)
             judge(l!, about, x, proof)
           let known = l.host.judged.get(proof)
-          if link.how == WAITS and known is Judged and is_same_code(l.p, about, known.asked):
+          if link.how is Proof.Waits and known is Judged and is_same_code(l.p, about, known.asked):
             link.how = known.how
-            link.proven = known.how == HOLDS
+            link.proven = known.how is Proof.Holds
             link.msg = known.msg
             link.at = place_at(if known.item < 0 then item else asked_item(l.p, about, known.asked[known.item]) ?? item, known.way)
           link.waits = if link.proven or exists(proof) then "" else proof
@@ -1083,15 +1085,15 @@ fn judge(l: inout Loader, about: Known, x: Later, file: Str):
   var at = item.kids[1].pos
   match made:
     e: Error:
-      out.how = UNREAD
+      out.how = Proof.Unread
       out.msg = e.msg
       at = if is_at(e.pos, x.name.pos) then at else e.pos
     tree: Node:
       if tree.kids.is_empty():
-        out.how = HOLDS
+        out.how = Proof.Holds
         let kept = keep_proof(file, l.host.asked.join("\n"))
       else:
-        out.how = if tree.kids[4].kids[0].text != "true" then OPEN else if tree.kids[3].kids[0].text != "true" then UNSURE else WRONG
+        out.how = if tree.kids[4].kids[0].text != "true" then Proof.Open else if tree.kids[3].kids[0].text != "true" then Proof.Unsure else Proof.Wrong
         out.msg = said(tree, 1)
         at = tree.kids[0].pos
   for i in -1..out.asked.len():
@@ -1340,7 +1342,7 @@ fn read_type(s: Str) -> [Node]:
 # For an editor: these lines of the main module with all macro calls expanded. Without `runs`, macros that the last check has not
 # seen do not start.
 fn expansion(l: Loader, groups: [Node], runs: Bool, sys: cap System) -> [Node] | Error:
-  var host = Host(still: l.host.still, replay: if runs then FIRST else ONLY, kept: l.host.kept, marks: l.host.marks)
+  var host = Host(still: l.host.still, replay: if runs then Replay.First else Replay.Only, kept: l.host.kept, marks: l.host.marks)
   var p = l.p
   let part = Node(kind: reader.BLOCK, pos: groups[0].pos, kids: groups)
   let made = expand_with(host!, p!, l.last.top, l.last.me, l.last.macros, l.limit, part, 0)
@@ -1356,7 +1358,7 @@ fn expanded_once(l: Loader, name: Node) -> [Node]?:
 
 fn run_macro(host: inout Host, p: inout Prog, top: Node, me: prog.Module, macros: Macros, limit: Duration, call: Node, m: parser.Macro, args: [Node], mark: Int, depth: Int, about: Known?, sys: cap System) -> Node | Error:
   # A module is parsed once, so its macros keep their meaning for the whole compilation.
-  return fail(NOT_SEEN, call.pos, "") if host.replay == ONLY
+  return fail(NOT_SEEN, call.pos, "") if host.replay is Replay.Only
   let key = str(m.module) + " " + call.text
   if not host.running.has(key):
     let r = start_macro(host!, p!, top, me, macros, call, m)?
@@ -1600,7 +1602,7 @@ fn start(code: Str, in_memory: Bool, group: Bool, sys: cap System) -> Running | 
     prune(dir)
     let tmp = path.join(dir, "ct-new-" + unique())
     # Constants cannot call C, but the rest of the program may mention C libraries.
-    let _ = build(code, tmp, [], quick(), NO_INFO, true)?
+    let _ = build(code, tmp, [], quick(), Info.No, true)?
     rename(tmp, exe)?
   let child = sys.proc.start([..env, exe]) else(e):
     return IoError(msg: e.msg)
@@ -1661,15 +1663,15 @@ struct Compiled:
   code: Str
   from: Loader
 # The program, or a printed error. `flags` are `-I` options for C headers. `entry` is one of `gen.MAIN` and so on.
-fn compile(main: Str, entry: Int, release: Bool, info: Int, flags: [Str], limit: Duration) -> Compiled | IoError:
+fn compile(main: Str, entry: gen.Entry, release: Bool, info: Info, flags: [Str], limit: Duration) -> Compiled | IoError:
   compile_with(loader(flags, limit), main, entry, release, info)
 # `allowed` is what stood behind `--allow`, or None for `--allow-all`.
 fn compile_in_memory(main: Str, flags: [Str], limit: Duration, allowed: [Str]?) -> Compiled | IoError:
   var l = loader(flags, limit)
   l.host.in_memory = true
   l.held = allowed
-  compile_with(l, main, gen.MAIN, false, NO_INFO)
-fn compile_with(from: sink Loader, main: Str, entry: Int, release: Bool, info: Int, sys: cap System) -> Compiled | IoError:
+  compile_with(l, main, gen.Entry.Main, false, Info.No)
+fn compile_with(from: sink Loader, main: Str, entry: gen.Entry, release: Bool, info: Info, sys: cap System) -> Compiled | IoError:
   var l = from
   let code = generate(l!, main, entry, release, info)
   for r in l.host.running.values():
@@ -1689,10 +1691,10 @@ struct Question:
   kind: Str  # `condition`, `text` or `value`
   build: Str  # what `stamp` said when the program was built
 # A program that answers it, and the variables that it needs, as JSON for the script in LLDB. `water_lldb.py` starts it.
-fn answer_in(main: Str, q: Question, entry: Int, flags: [Str], limit: Duration, sys: cap System) -> json.Json:
+fn answer_in(main: Str, q: Question, entry: gen.Entry, flags: [Str], limit: Duration, sys: cap System) -> json.Json:
   var l = loader(flags, limit)
   # The same sources as in `generate`, or the program counts as an older one.
-  l.fakes = entry != gen.MAIN
+  l.fakes = entry != gen.Entry.Main
   let made = probe(l!, main, q, entry)
   for r in l.host.running.values():
     sys.proc.stop(r.child)
@@ -1713,7 +1715,7 @@ struct Asked:
 struct Answer:
   exe: Str
   vars: [Asked]
-fn probe(l: inout Loader, main: Str, q: Question, entry: Int) -> Answer | Error | IoError:
+fn probe(l: inout Loader, main: Str, q: Question, entry: gen.Entry) -> Answer | Error | IoError:
   load(l!, main)?
   return IoError(msg: "the source has changed since this program was built; start it again") if q.build != stamp(l)
   # Its module decides what the names mean.
@@ -1778,7 +1780,7 @@ fn probe(l: inout Loader, main: Str, q: Question, entry: Int) -> Answer | Error 
       let exe = path.join(cache()?, "run-probe-" + fnv(files.PROBE + files.RUNTIME + made.ir))
       if not exists(exe):
         let own = exe + "-" + unique()
-        let _ = build(made.ir, own, link_flags(l)?, quick(), NO_INFO, true)?
+        let _ = build(made.ir, own, link_flags(l)?, quick(), Info.No, true)?
         rename(own, exe)?
       return Answer(exe: exe, vars: probe.vars.map(c => Asked(name: c.from.name, of: ts.show(c.from.t))))
   IoError(msg: "no answer")
@@ -1852,7 +1854,7 @@ fn look_at(main: Str, root: Str, flags: [Str], limit: Duration, open: Map<Str, S
   l.host.running = Map()
   if l.p.mods.is_empty() or settings:
     return Look(l: l, g: fresh(l, types.new(), false, false))
-  let made = checked(l!, gen.CHECK, false, false)
+  let made = checked(l!, gen.Entry.Check, false, false)
   let done = made.done
   var g = made.g
   if not l.p.settled:
@@ -1883,7 +1885,7 @@ struct Checked:
   g: emit.Gen
   done: gen.Output | Error
 # With `typed`, for macros that want to know types, mistakes are only noted.
-fn checked(l: inout Loader, entry: Int, release: Bool, typed: Bool) -> Checked:
+fn checked(l: inout Loader, entry: gen.Entry, release: Bool, typed: Bool) -> Checked:
   var g = fresh(l, types.new(), release, typed)
   let guessed = needs.guess(l.p!, g!)
   var done = gen.program(g!, l.p, entry)
@@ -1950,14 +1952,14 @@ fn check_project(l: inout Loader, dir: Str) -> () | Error:
   var g = emit.new(types.new(), Map<Str, emit.Result>(), false)
   gen.check_grants(g!, l.p)
 
-fn generate(l: inout Loader, main: Str, entry: Int, release: Bool, info: Int) -> Str | Error:
-  l.tests = entry == gen.TESTS
-  l.fakes = entry != gen.MAIN
+fn generate(l: inout Loader, main: Str, entry: gen.Entry, release: Bool, info: Info) -> Str | Error:
+  l.tests = entry is gen.Entry.Tests
+  l.fakes = entry != gen.Entry.Main
   load(l!, main)?
   let code = loaded(l!, entry, release, info)?.ir
-  if info == DEBUG then code + built_with(l) else code
+  if info is Info.Debug then code + built_with(l) else code
 # The code of the modules in `l`
-fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System) -> gen.Output | Error:
+fn loaded(l: inout Loader, entry: gen.Entry, release: Bool, info: Info, sys: cap System) -> gen.Output | Error:
   let made = checked(l!, entry, release, false)
   var g = made.g
   let first = made.done?
@@ -1966,7 +1968,7 @@ fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System
     l.needs = needs.list(l.p, g!)
   if not l.parts.is_empty():
     l.found = record.found(l.p, g!, l.parts, lines_of(l), record.before(l.project))
-  return first if first.sites.is_empty() and info == NO_INFO
+  return first if first.sites.is_empty() and info is Info.No
   # Compute the constants, then compile again with their values as data. Only then is there debug info.
   var results = Map()
   if not first.sites.is_empty():
@@ -1974,8 +1976,8 @@ fn loaded(l: inout Loader, entry: Int, release: Bool, info: Int, sys: cap System
   var ts = replace(g.ts!, types.Types())
   ts.restart!()
   var again = emit.new(ts, results, release)
-  if info != NO_INFO:
-    again.debug = emit.Debug(on: true, places: info == PROFILE, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
+  if info != Info.No:
+    again.debug = emit.Debug(on: true, places: info is Info.Profile, dir: sys.env.get("PWD") ?? "", std: library_copy(l.p) ?? "")
   again.modules = l.modules
   gen.program(again!, l.p, entry)
 # How this program is built and from what, so that a debugger can ask the same compiler about it
@@ -2043,11 +2045,11 @@ fn fetch(unlocked: Bool, io: cap Stdio) -> Int | IoError:
 # What happened, in one or more lines
 fn fetch_one(x: manifest.CLib, dir: Str, unlocked: Bool) -> Str | IoError:
   let all = cache()?
-  if x.kind == manifest.C_SYSTEM:
+  if x.kind is manifest.From.System:
     let its = clibs.installed(x)?
     return if its.version == "" then "is installed" else "{its.version} is installed"
   let home = clibs.home(x, dir, all)
-  if x.kind == manifest.C_PATH:
+  if x.kind is manifest.From.Path:
     return if exists(home) then "is in {home}" else IoError(msg: "`{x.name}`: there is no folder {home}")
   return "already here" if x.pin != "" and exists(home)
   let work = clibs.workshop(all, unique())?
@@ -2059,7 +2061,7 @@ fn fetch_into(work: Str, x: manifest.CLib, home: Str, unlocked: Bool, sys: cap S
   clibs.download(x, archive)?
   let size = sys.fs.info(archive) else(e):
     return IoError(msg: e.msg)
-  let git = x.kind == manifest.C_GIT
+  let git = x.kind is manifest.From.Git
   let exe = helper_program("unpack", files.UNPACK, unlocked)?
   let out = start_in(work, [exe, if git then "tar" else if x.pin == "" then "-" else x.pin], "")?
   let lines = out.out.lines()
@@ -2094,7 +2096,7 @@ fn link_flags(l: Loader) -> [Str] | IoError:
   var out: [Str] = []
   if l.c_ready:
     for x in l.project.c_libs:
-      if x.kind != manifest.C_SYSTEM and not x.sources.is_empty():
+      if x.kind != manifest.From.System and not x.sources.is_empty():
         out.push!("-l" + c_library(x, l.project.dir, l.p.unboxed)?)
     if not out.is_empty():
       # They can need each other in any order, and the linker looks into each only once.
@@ -2116,7 +2118,7 @@ fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str
     return IoError(msg: "{dir}{PROJECT}: {e.msg}")
   let commands = clibs.commands(x, files_, cc)
   let texts = clibs.copy_texts(x, home)?
-  let own = x.kind == manifest.C_PATH
+  let own = x.kind is manifest.From.Path
   let key = fnv([real, if own then clibs.state(home, 0) else x.pin, version.out, commands.join("\n"), str(x.copies), files.LOCKED].join("\n"))
   let name = (if own then clibs.OWN else clibs.MADE) + x.name + "-" + key
   let out = path.join(cache()?, "c/" + name + ".a")
@@ -2155,7 +2157,7 @@ fn helper_program(name: Str, source: Str, unlocked: Bool) -> Str | IoError:
   let exe = path.join(cache()?, "run-{name}-" + fnv(made) + "-" + fnv(files.RUNTIME))
   if not exists(exe):
     let own = exe + "-" + unique()
-    let _ = build(made, own, [], quick(), NO_INFO, false)?
+    let _ = build(made, own, [], quick(), Info.No, false)?
     rename(own, exe)?
   exe
 fn helper_code(l: inout Loader, file: Str, source: Str) -> Str | Error:
@@ -2164,7 +2166,7 @@ fn helper_code(l: inout Loader, file: Str, source: Str) -> Str | Error:
   module(l!, "", "", first, "std/prelude.water", core)?
   let at = add_source(l!, file, source)
   module(l!, "main", "", at, file, source)?
-  let made = checked(l!, gen.MAIN, false, false).done?
+  let made = checked(l!, gen.Entry.Main, false, false).done?
   let code = made.ir
   code
 
@@ -2244,16 +2246,16 @@ fn tool(command: [Str], proc: cap Proc) -> () | IoError:
   ()
 
 # What turns the IR into machine code. Programs behave the same with each of them.
-const QBE = 0
-const CRANELIFT = 1
-const LLVM = 2
-# -1 if there is no such backend
-fn backend(name: Str) -> Int:
+enum Backend:
+  Qbe
+  Cranelift
+  Llvm
+fn backend(name: Str) -> Backend?:
   match name:
-    "qbe" -> QBE
-    "cranelift" -> CRANELIFT
-    "llvm" -> LLVM
-    _ -> -1
+    "qbe" -> Backend.Qbe
+    "cranelift" -> Backend.Cranelift
+    "llvm" -> Backend.Llvm
+    _ -> None
 # The Cranelift backend is a program of its own, next to the compiler. Without it, QBE does the work.
 fn helper(env: cap Env) -> Str:
   let p = env.get("WATER_CRANELIFT")
@@ -2355,24 +2357,23 @@ fn allow(l: inout Loader, text: Str) -> () | Error:
   ()
 
 # The backend for programs that run while the compiler works
-fn quick(sys: cap System) -> Int:
-  let named = backend(sys.env.get("WATER_BACKEND").value_or(""))
-  return named if named >= 0
-  if exists(helper(sys.env), sys.fs) then CRANELIFT else QBE
+fn quick(sys: cap System) -> Backend:
+  backend(sys.env.get("WATER_BACKEND") ?? "") ?? if exists(helper(sys.env), sys.fs) then Backend.Cranelift else Backend.Qbe
 
 # The backend for programs that are built to run fast
-fn thorough() -> Int:
-  return LLVM if installed("clang")
-  if installed("qbe") then QBE else quick()
+fn thorough() -> Backend:
+  return Backend.Llvm if installed("clang")
+  if installed("qbe") then Backend.Qbe else quick()
 fn installed(tool: Str, env: cap Env) -> Bool:
   for dir in (env.get("PATH") ?? "").split(":"):
     return true if dir != "" and exists(path.join(dir, tool))
   false
 
 # What a program knows about its source
-const NO_INFO = 0
-const DEBUG = 1  # everything, and it runs as it is written
-const PROFILE = 2  # lines, in a fast program that notes where its time goes
+enum Info:
+  No
+  Debug  # everything, and it runs as it is written
+  Profile  # lines, in a fast program that notes where its time goes
 
 # One section for each function and variable, so that the linker can leave out what a program does not use
 const APART = ["-ffunction-sections", "-fdata-sections"]
@@ -2380,7 +2381,7 @@ const APART = ["-ffunction-sections", "-fdata-sections"]
 # `flags` go to the linker.
 # `lazy` lets the program mention C functions that no library has.
 # The result is empty, or something about this build that the user should know.
-fn build(code: Str, exe: Str, flags: [Str], backend: Int, info: Int, lazy: Bool, sys: cap System) -> Str | IoError:
+fn build(code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: Bool, sys: cap System) -> Str | IoError:
   if sys.env.get("WATER_VERIFY").has_value():
     ir.verify(code)?
   let dir = path.join(cache()?, "build-" + unique())
@@ -2392,19 +2393,19 @@ fn build(code: Str, exe: Str, flags: [Str], backend: Int, info: Int, lazy: Bool,
       remove(path.join(dir, name))?
     remove(dir)?
   done
-fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int, lazy: Bool, sys: cap System) -> Str | IoError:
+fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: Bool, sys: cap System) -> Str | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   # The runtime is compiled again only when it changes.
   # LLVM gets it as part of the program, and can then improve both together.
-  let whole = backend == LLVM and info != DEBUG
-  let frames = if info == PROFILE then ["-fno-omit-frame-pointer", "-DPROFILE"] else ["-fomit-frame-pointer"]
-  let translated = if whole then llvm.translate(code, info == PROFILE)? else ""
+  let whole = backend is Backend.Llvm and info != Info.Debug
+  let frames = if info is Info.Profile then ["-fno-omit-frame-pointer", "-DPROFILE"] else ["-fomit-frame-pointer"]
+  let translated = if whole then llvm.translate(code, info is Info.Profile)? else ""
   # A large program is compiled in parts, so that the next build compiles only what changed.
   var in_parts: [Str] = []
   var thin = Thin()
   # WATER_PART is for tests: with a small number, small programs are in parts too.
   let part = (sys.env.get("WATER_PART") ?? "").parse_int() ?? parts.PART
-  if whole and info != PROFILE and translated.lines().len() > part:
+  if whole and info != Info.Profile and translated.lines().len() > part:
     thin = thin_link(dir)?
     in_parts = parts.split(translated, part, thin.link.is_empty())
     if in_parts.len() == 1:
@@ -2417,7 +2418,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     objects.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"], cc)?)
   let source = path.join(dir, "out.ir")
   let made = path.join(dir, "out.o")
-  if backend == QBE:
+  if backend is Backend.Qbe:
     let assembly = path.join(dir, "out.s")
     write(source, ir.qbe(code, sys.env.platform()))?
     tool(["qbe", "-o", assembly, source])?
@@ -2427,13 +2428,13 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
       write(assembly, fixed)?
     # A step of its own, because the linker would write a random name into the program.
     tool([cc, "-c", "-o", made, assembly])?
-  else if info == DEBUG:
+  else if info is Info.Debug:
     let text = path.join(dir, "out.ll")
     write(text, llvm.translate(code, false)?)?
     tool(["clang", "-O0", "-Wno-override-module", "-c", "-o", made, text])?
-  else if backend == LLVM and not in_parts.is_empty():
+  else if backend is Backend.Llvm and not in_parts.is_empty():
     ()  # further down, since it depends on the linker
-  else if backend == LLVM:
+  else if backend is Backend.Llvm:
     let text = path.join(dir, "out.ll")
     write(text, translated)?
     var command = ["clang", "-O2"]
@@ -2443,7 +2444,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
   else:
     write(source, code)?
     tool([helper(), source, made])?
-  if info == PROFILE:
+  if info is Info.Profile:
     objects.push!(object(dir, "profile-" + fnv(files.PROFILER), files.PROFILER, ["-O2", "-fno-omit-frame-pointer"], cc)?)
   if code.contains("call $rt_probe_serve("):
     objects.push!(object(dir, "probe-" + fnv(files.PROBE), files.PROBE, ["-O2"], cc)?)
@@ -2459,7 +2460,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
   if not whole:
     objects.push!(rt)
   # A debugger can call any function of the runtime, so there it stays whole.
-  if info != DEBUG:
+  if info != Info.Debug:
     objects.push!(if sys.env.platform().starts_with("macos") then "-Wl,-dead_strip" else "-Wl,--gc-sections")
   # `flags` may come from outside, so only the harmless ones count.
   objects.append!(flags.filter(is_c_flag))
@@ -2497,7 +2498,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Int, info: Int
     let missing = not_linked(linked.err)
     return IoError(msg: missing.join("\n")) if not missing.is_empty()
     return bug(cc, linked.err)
-  if info != NO_INFO and sys.env.platform().starts_with("mac"):
+  if info != Info.No and sys.env.platform().starts_with("mac"):
     # There the program only says in which object files its debug info is, and those are gone soon.
     tool(["dsymutil", "-o", exe + ".dSYM", exe])?
   note

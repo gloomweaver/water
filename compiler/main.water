@@ -80,22 +80,23 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
   if command == "build" or command == "check" or command == "ir":
     a = options_first(a)
   let entry = match command:
-    "test" -> gen.TESTS
-    "check" | "lint" -> gen.CHECK
-    "build" if tests -> gen.TESTS
-    "build" | "run" | "ir" | "i" -> gen.MAIN
+    "test" -> gen.Entry.Tests
+    "check" | "lint" -> gen.Entry.Check
+    "build" if tests -> gen.Entry.Tests
+    "build" | "run" | "ir" | "i" -> gen.Entry.Main
     _:
       return bad(USAGE)
   # Options for the C compiler go before the file name, so that `run` can pass on everything after it.
   var flags = []
   var limit = 10
-  var backend = match sys.env.get("WATER_BACKEND"):
+  let named = match sys.env.get("WATER_BACKEND"):
     b: Str -> driver.backend(b)
     _ -> if release then driver.thorough() else driver.quick()
-  return bad("WATER_BACKEND must be `qbe`, `cranelift` or `llvm`") if backend < 0
+  var backend = named else:
+    return bad("WATER_BACKEND must be `qbe`, `cranelift` or `llvm`")
   if debug:
     return bad("--debug needs clang") if not driver.installed("clang")
-    backend = driver.LLVM
+    backend = driver.Backend.Llvm
   var bin = ""
   var allowed = []  # for `water i`
   var all_caps = false
@@ -127,10 +128,10 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     else if a[i] == "--profile" and command == "run":
       profiled = true
     else if a[i].starts_with("--backend=") and command != "i":
-      backend = driver.backend(a[i][10..a[i].len()])
-      if backend < 0:
+      let other = driver.backend(a[i][10..]) else:
         return bad("--backend must be `qbe`, `cranelift` or `llvm`")
-      return bad("--debug works only with the LLVM backend") if debug and backend != driver.LLVM
+      backend = other
+      return bad("--debug works only with the LLVM backend") if debug and backend != driver.Backend.Llvm
     else if driver.is_c_flag(a[i]) or a[i] == "--no-lockdown" or a[i] == "--no-handrails" or a[i] == "--needs" and command == "check" or a[i] == "--no-sandbox" or a[i] == "--no-proofs" or a[i] == "--internal" or (a[i] == "--live" or a[i] == "--require-proofs") and (command == "test" or tests):
       flags.push!(a[i])
     else:
@@ -178,8 +179,8 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     return bad("--profile needs clang") if not driver.installed("clang")
     # Better now than after the program has run
     return bad(profile.MISSING) if command == "run" and not profile.finds_places().has_value()
-    backend = driver.LLVM
-  let info = if debug then driver.DEBUG else if profiled then driver.PROFILE else driver.NO_INFO
+    backend = driver.Backend.Llvm
+  let info = if debug then driver.Info.Debug else if profiled then driver.Info.Profile else driver.Info.No
   let program = driver.compile(file, entry, release, info, flags, limit * 1.s)?
   let code = program.code
   if program.from.changed != "":
@@ -235,7 +236,7 @@ fn options_first(a: [Str]) -> [Str]:
 fn profile_run(code: Str, flags: [Str], args: [Str], to: Str, sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())
   let samples = exe + ".samples"
-  let _ = driver.build(code, exe, flags, driver.LLVM, driver.PROFILE, false)?
+  let _ = driver.build(code, exe, flags, driver.Backend.Llvm, driver.Info.Profile, false)?
   var words = ["env", "WATER_PROFILE=" + samples, exe]
   words.append!(args)
   let status = sys.proc.run(words)
@@ -247,16 +248,16 @@ fn profile_run(code: Str, flags: [Str], args: [Str], to: Str, sys: cap driver.Sy
     return bad(e.msg)
   n
 # Runs a program that is only needed once. `vars` are for its environment.
-fn start(code: Str, flags: [Str], backend: Int, vars: [Str], args: [Str], sys: cap driver.System) -> Int | IoError:
+fn start(code: Str, flags: [Str], backend: driver.Backend, vars: [Str], args: [Str], sys: cap driver.System) -> Int | IoError:
   let exe = path.join(driver.cache()?, "run-" + driver.unique())
-  let _ = driver.build(code, exe, flags, backend, driver.NO_INFO, false)?
+  let _ = driver.build(code, exe, flags, backend, driver.Info.No, false)?
   let words = ["env", "WATER_RUN=", ..(if vars.is_empty() then [] else ["env"]), ..vars, exe, ..args]
   let status = sys.proc.run(words)
   driver.remove(exe)?
   let code = status else(e):
     return bad(e.msg)
   code
-fn run_tests(plan: again.Plan, flags: [Str], backend: Int) -> Int | IoError:
+fn run_tests(plan: again.Plan, flags: [Str], backend: driver.Backend) -> Int | IoError:
   let ended = path.join(driver.cache()?, "run-{driver.unique()}.ended")
   let code = start(plan.code, flags, backend, ["WATER_ENDED={ended}"], [])?
   let how = driver.read(ended) else:
@@ -265,13 +266,13 @@ fn run_tests(plan: again.Plan, flags: [Str], backend: Int) -> Int | IoError:
   again.save(plan, how)?
   code
 # Runs the tests of several files, one after the other. With `changed`, a file where nothing runs again is not named.
-fn test_all(all: [Str], flags: [Str], limit: Duration, backend: Int, changed: Bool, io: cap Stdio) -> Int | IoError:
+fn test_all(all: [Str], flags: [Str], limit: Duration, backend: driver.Backend, changed: Bool, io: cap Stdio) -> Int | IoError:
   var bad: [Str] = []
   var same = 0
   for f in all:
     if not changed:
       io.print("== {f}")
-    match driver.compile(f, gen.TESTS, false, driver.NO_INFO, flags, limit):
+    match driver.compile(f, gen.Entry.Tests, false, driver.Info.No, flags, limit):
       c: driver.Compiled:
         if c.from.changed != "":
           io.print(c.from.changed)

@@ -13,11 +13,12 @@ const COPIED = 100
 const LARGE = 400
 const HOPS = 100
 
-const FUN = 0
-const DATA = 1
-const PLACE = 2  # where a crash can happen, as in "main.water:12:3". It changes with each line that somebody puts before it
+enum Kind:
+  Fun
+  Data
+  Place  # where a crash can happen, as in "main.water:12:3". It changes with each line that somebody puts before it
 struct Item:
-  kind: Int
+  kind: Kind
   # `text[0]`, then what `uses[0]` is called, then `text[1]`, and so on
   text: [Str]
   uses: [Int]
@@ -52,7 +53,7 @@ fn cut(it: inout Item, s: Str, by: Map<Str, Int>):
   var now = ""
   var from = 0
   var i = 0
-  var line = it.kind == FUN
+  var line = it.kind is Kind.Fun
   while i < s.len():
     let c = s[i]
     if c == 34:
@@ -73,7 +74,7 @@ fn cut(it: inout Item, s: Str, by: Map<Str, Int>):
       else if not it.others.contains(name):
         it.others.push!(name)
       i = end
-    else if it.kind == FUN and (c == 37 or line and c == 97):
+    else if it.kind is Kind.Fun and (c == 37 or line and c == 97):
       let end = word_end(s, i + 1)
       let start = if c == 37 then i + 1 else i
       let name = s[start..end]
@@ -117,23 +118,23 @@ fn read(code: Str) -> Split:
       let from = (l.find("@") ?? 0) + 1
       let name = l[from..word_end(l, from)]
       var text = l + "\n"
-      var kind = if is_place(l) then PLACE else DATA
+      var kind = if is_place(l) then Kind.Place else Kind.Data
       var n = 1
       if l.starts_with("define "):
-        kind = FUN
+        kind = Kind.Fun
         while lines[i] != "}}":
           i += 1
           n += 1
           text += lines[i] + "\n"
       by.set!(name, out.items.len())
-      out.items.push!(Item(kind: kind, text: [], uses: [], others: [], name: name, plain: kind == FUN and not l.starts_with("define internal "), lines: n, inline: kind == FUN and l.ends_with(" alwaysinline {{")))
+      out.items.push!(Item(kind: kind, text: [], uses: [], others: [], name: name, plain: kind is Kind.Fun and not l.starts_with("define internal "), lines: n, inline: kind is Kind.Fun and l.ends_with(" alwaysinline {{")))
       texts.push!(text)
     else if l != "":
       out.ending.push!(l)
     i += 1
   for k in 0..texts.len():
     cut(out.items[k]!, texts[k], by)
-    if out.items[k].kind == FUN:
+    if out.items[k].kind is Kind.Fun:
       out.items[k].in_loops = in_loops(texts[k], by)
   out
 
@@ -218,16 +219,16 @@ fn user_of(items: [Item], users: [[Int]], i: Int) -> Int:
   for _ in 0..8:
     return -1 if users[k].is_empty()
     k = users[k][0]
-    return k if items[k].kind == FUN
+    return k if items[k].kind is Kind.Fun
   -1
 fn name_data(n: inout Naming, items: [Item], i: Int):
   return if n.names[i] != ""
   let it = items[i]
-  if it.kind == PLACE and not n.users[i].is_empty():
+  if it.kind is Kind.Place and not n.users[i].is_empty():
     n.names[i] = number(n!, "at." + n.names[n.users[i][0]])
     return
   for u in it.uses:
-    if u != i and items[u].kind != FUN:
+    if u != i and items[u].kind != Kind.Fun:
       name_data(n!, items, u)
   n.names[i] = "d"
   n.names[i] = "d.{emit.fnv(shown(it, n.names))}"
@@ -252,7 +253,7 @@ fn root_of(up: [Int], i: Int) -> Int:
 fn is_hot(items: [Item], users: [[Int]], i: Int) -> Bool:
   var k = i
   for _ in 0..HOPS:
-    return false if users[k].len() != 1 or items[users[k][0]].kind != FUN
+    return false if users[k].len() != 1 or items[users[k][0]].kind != Kind.Fun
     let user = users[k][0]
     return true if items[user].in_loops.contains(k)
     k = user
@@ -270,7 +271,7 @@ fn groups(items: [Item], names: [Str], users: [[Int]], n: Int) -> [[Int]]:
     up.push!(i)
   for i in 0..items.len():
     let it = items[i]
-    if it.kind == FUN and not it.plain and users[i].len() == 1 and items[users[i][0]].kind == FUN and (it.lines <= TOGETHER or is_hot(items, users, i)):
+    if it.kind is Kind.Fun and not it.plain and users[i].len() == 1 and items[users[i][0]].kind is Kind.Fun and (it.lines <= TOGETHER or is_hot(items, users, i)):
       let r = root_of(up, users[i][0])
       if r != i:
         up[i] = r
@@ -278,7 +279,7 @@ fn groups(items: [Item], names: [Str], users: [[Int]], n: Int) -> [[Int]]:
   var all: [Group] = []
   var total = 0
   for i in 0..items.len():
-    if items[i].kind == FUN:
+    if items[i].kind is Kind.Fun:
       let r = root_of(up, i)
       if not at.has(r):
         at.set!(r, all.len())
@@ -318,15 +319,15 @@ fn split(code: Str, part: Int, copies: Bool) -> [Str]:
   var none: [Str] = []
   var lines = 0
   for it in items:
-    bases.push!(if it.plain then it.name else if it.kind == FUN then without_digits(it.name) else "")
+    bases.push!(if it.plain then it.name else if it.kind is Kind.Fun then without_digits(it.name) else "")
     none.push!("")
-    lines += if it.kind == FUN then it.lines else 0
+    lines += if it.kind is Kind.Fun then it.lines else 0
   var naming = Naming(names: none, bases: bases, users: users, count: Map())
   for i in 0..items.len():
-    if items[i].kind == FUN:
+    if items[i].kind is Kind.Fun:
       name_function(naming!, items, i)
   for i in 0..items.len():
-    if items[i].kind != FUN:
+    if items[i].kind != Kind.Fun:
       name_data(naming!, items, i)
   let names = naming.names
   let n = min(lines / part + 1, MOST_PARTS)
@@ -356,12 +357,12 @@ fn split(code: Str, part: Int, copies: Bool) -> [Str]:
       for u in items[i].uses:
         if not have.has(u):
           have.set!(u, true)
-          if items[u].kind != FUN:
+          if items[u].kind != Kind.Fun:
             seen.push!(u)
             todo.push!(u)
           else:
             shared[u] = true
-            if copies and items[i].kind == FUN and (items[u].lines <= COPIED or items[u].inline):
+            if copies and items[i].kind is Kind.Fun and (items[u].lines <= COPIED or items[u].inline):
               short.push!(u)
               todo.push!(u)
             else:
@@ -385,7 +386,7 @@ fn split(code: Str, part: Int, copies: Bool) -> [Str]:
       if names[i] != last:
         last = names[i]
         let t = shown(items[i], names)
-        if items[i].kind == FUN:
+        if items[i].kind is Kind.Fun:
           text += declared(t)
         else if n > 1 and is_apart(items[i]):
           text += elsewhere(t)
@@ -416,7 +417,7 @@ fn add_all(to: inout [Str], xs: [Str]):
 fn other_start(t: Str, old: Str, new: Str) -> Str:
   new + t[old.len()..t.len()]
 fn is_apart(it: Item) -> Bool:
-  it.kind == PLACE or it.kind == DATA and it.uses.len() == 1 and it.text[1].len() > LARGE
+  it.kind is Kind.Place or it.kind is Kind.Data and it.uses.len() == 1 and it.text[1].len() > LARGE
 fn declared(t: Str) -> Str:
   let first = t.lines()[0]
   let start = if first.starts_with("define internal ") then "define internal ".len() else "define ".len()

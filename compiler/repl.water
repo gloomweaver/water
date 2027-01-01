@@ -129,7 +129,7 @@ fn compile(s: Session, defs: [Def], vars: [prog.Var], rest: [Node], first: Bool,
 fn finish(l: inout driver.Loader, file: Int) -> gen.Output | Error:
   driver.module(l!, "main", "", file, "", "")?
   driver.typed(l!)?
-  driver.loaded(l!, gen.MAIN, false, driver.NO_INFO)
+  driver.loaded(l!, gen.Entry.Main, false, driver.Info.No)
 
 # Starts the process for the code. The compiler ran `sh` to get here, so that numbers 3 and 4 are the real input and output.
 fn begin(flags: [Str], limit: Duration, allowed: [Str]?, sys: cap driver.System) -> Session | IoError:
@@ -258,22 +258,23 @@ struct Lines:
   history: [Str] = []
   ahead: Str? = None
 
-const LINE = 0
-const STOPPED = 1  # with Ctrl+C
-const OVER = 2
+enum End:
+  Line
+  Stopped  # with Ctrl+C
+  Over
 
 struct Got:
-  end: Int
+  end: End
   text: Str = ""
 
 fn next(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
   if not l.terminal:
     let had = l.ahead
     l.ahead = None
-    return Got(end: LINE, text: had) if had is Str
+    return Got(end: End.Line, text: had) if had is Str
     let line = io.read_line() else:
-      return Got(end: OVER)
-    return Got(end: LINE, text: line)
+      return Got(end: End.Over)
+    return Got(end: End.Line, text: line)
   let _ = proc.run(["stty", "-icanon", "-echo", "-isig", "min", "1", "time", "0"])
   let got = edit(l!, prompt)
   let _ = proc.run(["stty", l.normal])
@@ -331,7 +332,7 @@ fn edit(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
     while key_len(l.typed) == 0:
       let more = io.read(4.kb) ?? ""
       if more == "":
-        return Got(end: OVER)
+        return Got(end: End.Over)
       l.typed += more
     let n = key_len(l.typed)
     let key = l.typed[0..n]
@@ -341,13 +342,13 @@ fn edit(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
       let _ = io.write("\n")
       if s.trim() != "" and (l.history.is_empty() or l.history[l.history.len() - 1] != s):
         l.history.push!(s)
-      return Got(end: LINE, text: s)
+      return Got(end: End.Line, text: s)
     else if code == 3:
       let _ = io.write("^C\n")
-      return Got(end: STOPPED)
+      return Got(end: End.Stopped)
     else if code == 4 and s == "":
       let _ = io.write("\n")
-      return Got(end: OVER)
+      return Got(end: End.Over)
     else if code == 127 or code == 8:
       let k = left_of(s, at)
       s = s[0..k] + s[at..]
@@ -395,24 +396,24 @@ fn edit(l: inout Lines, prompt: Str, io: cap Stdio, proc: cap Proc) -> Got:
     else if n > 1 and Int(key[0]) != 27 or code >= 32:
       s = s[0..at] + key + s[at..]
       at += n
-  Got(end: OVER)
+  Got(end: End.Over)
 
 # One input, which can have several lines
 fn input(l: inout Lines, io: cap Stdio, proc: cap Proc) -> Got:
   var text = ""
   while true:
     let got = next(l!, if text == "" then "> " else ". ")
-    if got.end == STOPPED:
+    if got.end is End.Stopped:
       return got
-    if got.end == OVER:
-      return if text == "" then got else Got(end: LINE, text: text)
+    if got.end is End.Over:
+      return if text == "" then got else Got(end: End.Line, text: text)
     # In a file, no empty line has to end a block.
     if not l.terminal and text != "" and got.text != "" and not got.text.starts_with(" ") and ends_before(text, got.text):
       l.ahead = got.text
-      return Got(end: LINE, text: text)
+      return Got(end: End.Line, text: text)
     text += got.text + "\n"
-    return Got(end: LINE, text: text) if not goes_on(text)
-  Got(end: OVER)
+    return Got(end: End.Line, text: text) if not goes_on(text)
+  Got(end: End.Over)
 fn ends_before(text: Str, line: Str) -> Bool:
   let ls = text.trim().lines()
   return false if reader.read(text, 0) is Error or ls[ls.len() - 1].starts_with("@")
@@ -431,9 +432,9 @@ fn session(flags: [Str], limit: Duration, allowed: [Str]?, version: Str, io: cap
   var code = 0
   while true:
     let got = input(l!)
-    if got.end == OVER:
+    if got.end is End.Over:
       break
-    if got.end == STOPPED:
+    if got.end is End.Stopped:
       continue
     match got.text.trim():
       ":quit" | ":q":
