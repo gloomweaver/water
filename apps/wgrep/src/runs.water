@@ -1,0 +1,69 @@
+# SPDX-License-Identifier: MIT-0
+
+# A quick search for patterns such as `[0-9a-f]{40}`, whose matches have many characters of one class in a row. Text rarely has so many, so
+# looking at some of the places is enough.
+import std.regex_sets as ranges
+import std.regex_syntax as syntax
+
+const LANES = 16
+# With fewer in a row, too many places have to be looked at.
+const LEAST = 20
+
+struct Run:
+  least: Int  # how many bytes are in a row
+  tables: Str  # for the lower half of a byte, one bit for each upper half that it is in the class with, and for the upper half its bit
+  other: Int  # 128 if the class has characters outside of ASCII. Then all of their bytes fit.
+
+  # A place in the first such row from `from` on, or -1. A few rows are only candidates.
+  fn find(self, text: Str, from: Int) -> Int:
+    let low = Simd.load<U8, 16>(self.tables, at: 0)
+    let high = Simd.load<U8, 16>(self.tables, at: LANES)
+    let other = Simd.splat<U8, 16>(U8(self.other))
+    let none = Simd.splat<U8, 16>(U8(0))
+    # Wherever a row begins, one of these places has 16 bytes of it.
+    let step = self.least - LANES + 1
+    var i = from
+    while i + LANES <= text.len():
+      let v = Simd.load<U8, 16>(text, at: i)
+      return i if not (low.at(v & Simd.splat<U8, 16>(U8(15))) & high.at(v >> 4) | v & other).eq(none).any()
+      i += step
+    -1
+
+# What each match has in a row, if that is long enough
+fn of(n: syntax.Node) -> Run?:
+  let r = longest(n)
+  return None if r.least < LEAST
+  let set = r.kids[0]
+  var low = [U8(0)].repeat(LANES)
+  # A line has no end inside.
+  for b in 0..128:
+    if b != 10 and set.set.any x => x.lo <= b and b <= x.hi:
+      low[b & 15] |= U8(1) << U8(b >> 4)
+  let high = [U8(1), U8(2), U8(4), U8(8), U8(16), U8(32), U8(64), U8(128), ..[U8(0)].repeat(8)]
+  Run(least: r.least, tables: [..low, ..high].text(), other: if set.set.any(x => x.hi > 127) then 128 else 0)
+
+# The part that repeats one character most often
+fn longest(n: syntax.Node) -> syntax.Node:
+  match n.kind:
+    syntax.REPEAT if n.kids[0].kind == syntax.SET -> n
+    syntax.GROUP -> longest(n.kids[0])
+    syntax.ALL:
+      var best = syntax.Node(kind: syntax.EMPTY)
+      for k in n.kids:
+        let r = longest(k)
+        if r.least > best.least:
+          best = r
+      best
+    _ -> syntax.Node(kind: syntax.EMPTY)
+
+test "rows" (least: Int, before: Int, short: Int):
+  let n = 20 + (least % 50 + 50) % 50
+  let at = (before % 100 + 100) % 100
+  let less = (short % LANES + LANES) % LANES  # too short
+  let text = "-".repeat(at) + "a".repeat(less) + "\n" + "Zé".repeat(n) + " "
+  let set = syntax.Node(kind: syntax.SET, set: [ranges.Range(lo: 65, hi: 90), ranges.Range(lo: 97, hi: 122), ranges.Range(lo: 0xe9, hi: 0xe9)])
+  let r = of(syntax.Node(kind: syntax.REPEAT, kids: [set], least: n, most: n)) ?? Run(least: LANES, tables: " ".repeat(32), other: 0)
+  assert r.least == n
+  let i = r.find(text, 0)
+  assert i > at + less and i <= text.len() - LANES
+  assert r.find(text[0..at + less], 0) == -1

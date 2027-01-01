@@ -11,6 +11,7 @@ import std.regex_needle as needle
 import std.regex_syntax as syntax
 import std.regex_words as words
 import pcre
+import runs
 
 # With more needles than this, one look at each byte is quicker.
 const MANY = 12
@@ -30,7 +31,7 @@ struct Span:
 struct Work:
   next: [Int] = []  # where each needle is next in the text that `line` goes through. Empty for a new text.
   crowded: Bool = false  # The search for all needles at once gave up in this text.
-  looks: Int = 0  # how many lines had a needle that is only the start of a letter, and whether those were too many
+  looks: Int = 0  # how many lines had a needle that is only the start of a letter, or a run, and whether those were too many
   dense: Bool = false
   dfa: engine.Dfa
   matcher: engine.Matcher
@@ -49,13 +50,17 @@ struct Regex:
   sure: Bool = false  # a needle is always a match
   whole: Bool = false  # there is one needle, which must be a word of its own
   letter: Bool = false  # there is one needle, and it is only the first byte of a letter outside of ASCII
+  run: runs.Run? = None  # There is no needle, but a line with a match has many characters of one class in a row.
   unicode: Bool = false  # and words can have other letters than those of ASCII
   tree: syntax.Node
   pcre: pcre.Pattern? = None  # Then PCRE2 does all of the work, and the rest means nothing.
 
   fn from_tree(tree: syntax.Node, names: [Str], size: Int) -> Regex | engine.TooBig:
     let n = engine.build(tree, names.len(), size)?
-    let r = needle.required(tree)
+    let run = runs.of(tree)
+    # A text in it is the better one only if it is rare.
+    let texts = needle.required(tree)
+    let r: [[Int]] = if run is runs.Run and needle.cost(texts) > 300 then [] else texts
     let found: [needle.Needle] = if r.len() <= MANY then r.map(x => needle.Needle.new(x)) else []
     let exact = tree.kind == syntax.TEXT or r.len() == 1 and names.len() == 1 and needle.fixed(tree) == r[0]
     let sure = exact or tree.kind == syntax.ANY and tree.kids.all k => not needle.fixed(k).is_empty()
@@ -68,7 +73,7 @@ struct Regex:
     let cost = r.fold(0) (n, x) => n + if x.any(b => b & needle.FOLD != 0) then 2 else 1
     let many = if cost > 5 and r.all(x => x.len() > 2) then words.new(r) else ""
     let letter = r.len() == 1 and r[0].len() == 1 and needle.low(r[0][0]) > 127
-    Regex(nfa: n, names: names, letter: letter, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
+    Regex(nfa: n, names: names, letter: letter, run: if r.is_empty() then run else None, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
   fn work(self, c: cap pcre.Pcre) -> Work:
     let p = self.pcre
     Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa), room: if p is pcre.Pattern then c.work(p) else pcre.Room())
@@ -93,17 +98,18 @@ struct Regex:
     var at = from
     return self.word_line(w!, text, from) if self.whole
     let many = self.many != "" and not w.crowded
-    if (self.needle.len() > 0 or many) and not w.dense:
+    let run = self.run
+    if (self.needle.len() > 0 or many or run is runs.Run) and not w.dense:
       while at < text.len():
-        let i = if self.needle.len() == 1 then self.needle[0].find(text, at) else if many then words.find(self.many, text, at) else self.first(w!, text, at)
+        let i = if run is runs.Run then run.find(text, at) else if self.needle.len() == 1 then self.needle[0].find(text, at) else if many then words.find(self.many, text, at) else self.first(w!, text, at)
         if i == words.CROWDED:
           w.crowded = true
           return self.line(w!, text, at)
         return None if i < 0
         let l = line_around(text, i, at)
         return l if self.sure
-        if self.letter:
-          # In a text that is full of such letters, one look at each byte is quicker.
+        if self.letter or run is runs.Run:
+          # In a text that is full of them, one look at each byte is quicker.
           w.looks += 1
           w.dense = w.looks * 256 > l.to - w.base + 16.kb
         return l if self.matches(w!, text[l.from..self.bare(text, l)])
@@ -294,6 +300,17 @@ test "lines with letters of another alphabet":
   for some in ["abc\n", "abc\n".repeat(500) + "жλx\n", "жλ\nλx\nжx\n", "ж\n"]:
     let ls = (some.repeat(40_000 / some.len()) + "ὠx").split("\n")
     assert lines("\\p{{Greek}}", ls.join("\n")) == ls.filter(l => l.contains("λ") or l.contains("ὠ")).join("|")
+test "lines with many of a kind":
+  for p in ["[a-z]{{20}}", "x[A-Za-z]{{20,}}", "\\b[0-9a-f]{{32}}\\b", "(?i)[a-k]{{21}}", "\\w{{25}}"]:
+    assert build(p, Options())?.run is runs.Run
+  let row = "abcdef0123456789"
+  # Alone, and where so many lines have one that looking for them is no help
+  for n in [1, 3000]:
+    let text = "{row}{row}\n{row} {row}\n-{row}{row}-\nx{row}{row}\n".repeat(n)
+    assert lines("\\b[0-9a-f]{{32}}\\b", text) + "|" == "{row}{row}|-{row}{row}-|".repeat(n)
+  # A text that repeats is looked for as more than one.
+  assert build("w{{30}}", Options())?.needle[0].bytes.len() == 16
+  assert lines("(?:ha){{3}}", "haha\nhahaha\nahahaha") == "hahaha|ahahaha"
 test "lines with a letter" (places: [Int]):
   var text = ""
   for p in places:
