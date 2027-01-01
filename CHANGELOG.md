@@ -7,6 +7,7 @@ fixes things.
 
 * **Lookups in `Simd`:** `table.at(indexes)` on a `Simd<U8, 16>` picks 16 bytes by their place at once, and `v >> 4` shifts all lanes of integers. See
   [docs/details.md](docs/details.md#rules-the-syntax-specification-does-not-cover).
+* **Colors in VS Code:** the name of a call without parentheses looks like that of other calls: `spawn` in `scope.spawn load(url)` and in `scope.spawn:` with a block.
 
 ## 0.7.0
 

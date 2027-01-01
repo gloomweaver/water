@@ -9,6 +9,8 @@ const file = path.join(__dirname, '../syntaxes/water.tmLanguage.json')
 // A stand-in for the HTML grammar, with the part that matters: texts in quotes
 const html = { scopeName: 'text.html.basic', patterns: [{ name: 'string.html', begin: '"', end: '"' }, { name: 'tag.html', match: '</?[a-z]+' }] }
 
+const CALL = 'entity.name.function.call'
+
 const lines = [
   // code, then pieces of it with a scope that each must have
   ['fn area(self, by: Int) -> Int:', { fn: 'storage.type.function', area: 'entity.name.function.water', by: 'variable.parameter', Int: 'support.type' }],
@@ -51,7 +53,24 @@ const lines = [
   ['  let enum = When.Auto', { enum: 'variable.other.definition', When: 'type' }],
   ['  req.body |> notes.add |> twice |> .show() |> f(_)', { '|>': 'keyword.operator.arrow', notes: 'variable.other', add: 'entity.name.function.call', twice: 'entity.name.function.call', show: 'entity.name.function.call', f: 'entity.name.function.call' }],
   ['  let b = xs.map x => x + 1 |> .filter (y) => y > 2', { map: 'entity.name.function.call', x: 'variable.other', filter: 'entity.name.function.call', '=>': 'keyword.operator.arrow' }],
-  ['  let c = if ok then x => x else y => y', { then: 'keyword.control', else: 'keyword.control' }]
+  ['  let c = if ok then x => x else y => y', { then: 'keyword.control', else: 'keyword.control' }],
+  ['  let a = scope.spawn load(url)', { scope: 'variable.other.water', spawn: CALL, load: CALL, url: 'variable.other.water' }],
+  ['  scope.spawn done.send(fill("bath", 900))', { scope: 'variable.other.water', spawn: CALL, done: 'variable.other.water', send: CALL, fill: CALL }],
+  ['  later f.g<Int>(1)', { later: CALL, f: 'variable.other.water', g: CALL, Int: 'support.type' }],
+  ['  f(a) g(x)', { f: CALL, a: 'variable.other.water', g: CALL }],
+  ['  scope.spawn grow!(3)', { spawn: CALL, grow: CALL, '!': 'keyword.operator.mutate' }],
+  ['  scope.spawn catch run(2)', { spawn: CALL, catch: 'keyword.control', run: CALL }],
+  ['  scope.spawn:', { scope: 'variable.other.water', spawn: CALL }],
+  ['  let c = scope.on_exit:  # Last', { c: 'variable.other.definition', on_exit: CALL, Last: 'comment' }],
+  ['  words.fold(0) (best, word) => max(best, word)', { fold: CALL, best: 'variable.other.water', max: CALL }],
+  ['  Simd.load<U8, 16>(text, at: a < b)', { load: CALL, U8: 'support.type', text: 'variable.other.water', b: 'variable.other.water' }],
+  ['  $..head:', { head: 'variable.other.property' }],
+  ['  if a.b:', { if: 'keyword.control', b: 'variable.other.property' }],
+  ['    x -> for y in a.b:  # all', { b: 'variable.other.property', all: 'comment' }],
+  ['  while not done.ready:', { ready: 'variable.other.property' }],
+  ['  assert load(1) == 2', { assert: 'variable.other.water', load: CALL }],
+  ['  let y = a if b(1) else c(2)', { a: 'variable.other.water', b: CALL, c: CALL }],
+  ['  return a and f(x) or b not in g(x)', { a: 'variable.other.water', f: CALL, g: CALL }]
 ]
 
 async function main() {
