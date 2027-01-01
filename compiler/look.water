@@ -1529,6 +1529,32 @@ fn opening(x: Look, lines: [Str], at: Pos) -> Edit?:
   while line > 1 and lines[line - 2].starts_with(space + "#"):
     line -= 1
   Edit(pos: Pos(file: at.file, line: line, col: 1), len: 0, new: "{space}with {x.g.missed[m].shut}\n")
+# Replaces a capability of `main` that asks for more than `project.water` allows with what it allows.
+fn limited(x: Look, lines: [Str], at: Pos) -> Edit?:
+  let marker = "project.water allows only `"
+  let found = x.g.notes.errors.position(e => e.code == "E135" and e.pos == at and e.msg.contains(marker)) else:
+    return None
+  let msg = x.g.notes.errors[found].msg
+  let start = (msg.find(marker) ?? 0) + marker.len()
+  let end = msg[start..].find("`") else:
+    return None
+  let allowed = msg[start..start + end]
+  let base = if allowed.starts_with(prog.FFI + ".") then prog.FFI else if allowed.starts_with(prog.SANDBOX + ".") then prog.SANDBOX else allowed[0..allowed.find(".") ?? allowed.len()]
+  for f in x.l.p.funs:
+    continue if f.name.s != "main" or f.name.pos.file != at.file
+    for p in f.params:
+      continue if p.name.pos != at
+      let ty = p.ty else:
+        return None
+      let k = ty.kind
+      if k is ast.CapOf and k.path.name == base:
+        let s = lines[k.path.pos.line - 1]
+        let from = byte_at(s, k.path.pos.col)
+        let old = s[from..param_end(s, from)]
+        # It can go on in the next line, or a comment can stand behind it.
+        return None if not (if k.path.limited then old.ends_with(")") else old == base)
+        return Edit(pos: k.path.pos, len: width(old), new: allowed)
+  None
 # Where the item around a line begins
 fn first_line(lines: [Str], line: Int) -> Int:
   var n = line
