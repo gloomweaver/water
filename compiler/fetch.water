@@ -1,0 +1,348 @@
+# `water fetch`: downloads the C libraries of a project, and adds new ones to it. Nothing else in the compiler goes to the network.
+import std.path
+import clibs
+import driver
+import files
+import guess
+import manifest
+import reader
+
+type CLib = manifest.CLib
+
+fn bad(msg: Str) -> IoError:
+  IoError(msg: msg)
+
+# The words behind `water fetch`. Gives the exit code.
+fn run(args: [Str]) -> Int | IoError:
+  var unlocked = false
+  var words: [Str] = []
+  for a in args:
+    if a == "--no-sandbox":
+      unlocked = true
+    else if a.starts_with("-"):
+      return bad("`water fetch` has no option `{a}`. It takes the address of a library, and `--no-sandbox`")
+    else:
+      words.push!(a)
+  return bad("`water fetch` takes one address, and a version behind it. `{words[2]}` is too much") if words.len() > 2
+  if words.is_empty() then fetch_all(unlocked) else add(words[0], words.get(1) ?? "", unlocked)
+
+# Downloads what `project.water` around this folder names, and says which others are there.
+fn fetch_all(unlocked: Bool, io: cap Stdio) -> Int | IoError:
+  let dir = driver.project_dir("") else:
+    return bad("there is no {driver.PROJECT} here or above")
+  var l = driver.Loader(flags: [], limit: 0.s)
+  let its = driver.read_project(l!, dir, []) else(e):
+    return bad(l.show(e))
+  if its.c_libs.is_empty():
+    io.print("{its.path} has no `c_libs`, so there is nothing to download. `water fetch ADDRESS` adds one")
+  var code = 0
+  for x in its.c_libs:
+    match fetch_one(x, dir, unlocked):
+      s: Str:
+        for line in s.lines():
+          io.print("{x.name}: {line}")
+      e: IoError:
+        io.eprint(l.show(driver.fail("E136", x.pos, e.msg)))
+        code = 1
+  code
+# What happened, in one or more lines
+fn fetch_one(x: CLib, dir: Str, unlocked: Bool) -> Str | IoError:
+  return "is not for this system" if x.kind is None
+  if x.kind is manifest.From.System:
+    let its = clibs.installed(x)?
+    return if its.version == "" then "is installed" else "{its.version} is installed"
+  let home = clibs.home(x, dir, driver.cache()?)
+  if x.kind is manifest.From.Path:
+    return if driver.exists(home) then "is in {home}" else bad("`{x.name}`: there is no folder {home}")
+  return "already here" if x.pin != "" and driver.exists(home)
+  let got = download(x, false, unlocked)?
+  got.what + "\nunpacked " + got.size
+
+# A download that is in the cache now
+struct Got:
+  pin: Str
+  what: Str
+  size: Str  # how many files it has
+# With `new`, nobody knows the checksum yet, so the one that it has is right.
+fn download(x: CLib, new: Bool, unlocked: Bool) -> Got | IoError:
+  let work = clibs.workshop(driver.cache()?, driver.unique())?
+  let done = download_into(work, x, new, unlocked)
+  clibs.remove_all(work)
+  done
+fn download_into(work: Str, x: CLib, new: Bool, unlocked: Bool, sys: cap driver.System) -> Got | IoError:
+  let archive = path.join(work, "archive")
+  clibs.download(x, archive)?
+  let size = sys.fs.info(archive) else(e):
+    return bad(e.msg)
+  let git = x.kind is manifest.From.Git
+  let exe = driver.helper_program("unpack", files.UNPACK, unlocked)?
+  var out = driver.start_in(work, [exe, if git then "tar" else if x.pin == "" then "-" else x.pin], "")?
+  var pin = x.pin
+  if not git:
+    let sum = (out.out.lines().get(0) ?? "").replace("sum ", "")
+    if manifest.is_hex(sum, 64) and pin == "":
+      return bad("`{x.name}` has no checksum. If you trust this download, add\n    sha256: \"{sum}\"") if not new
+      pin = sum
+      out = driver.start_in(work, [exe, pin], "")?
+    return bad("`{x.name}` has another checksum than {driver.PROJECT} says, so it was not unpacked\n    expected {pin}\n    got      {sum}") if manifest.is_hex(sum, 64) and sum != pin
+  return bad("cannot unpack `{x.name}`: " + out.err.trim()) if out.code != 0
+  let counts = (out.out.lines().last() ?? "").split(" ")
+  return bad("cannot unpack `{x.name}`") if counts.len() != 3 or counts[0] != "done"
+  # Most archives have everything in one folder.
+  var top = path.join(work, "out")
+  let inside = sys.fs.entries(top) else(e):
+    return bad(e.msg)
+  if inside.len() == 1 and inside[0].is_dir and not git:
+    top = path.join(top, inside[0].name)
+  var pinned = x
+  pinned.pin = pin
+  let home = clibs.home(pinned, "", driver.cache()?)
+  let moved = driver.rename(top, home)
+  if moved is IoError:
+    # Another `water fetch` can have been quicker.
+    return moved if not driver.exists(home)
+  let host = x.from[8..].split("/")[0]
+  let what = if git then "downloaded commit {pin[0..12]} from {host}" else "downloaded {megabytes(size.size)} from {host}" + (if new then "" else ", the checksum is right")
+  Got(pin: pin, what: what, size: counted(counts[1], "file") + (if counts[2] == "0" then "" else ", left out " + counted(counts[2], "link")))
+fn counted(n: Str, what: Str) -> Str:
+  "{n} {what}" + (if n == "1" then "" else "s")
+fn megabytes(n: Int) -> Str:
+  return "{(n + 1023) / 1.kb} KiB" if n < 1.mb
+  let tenths = (n * 10 + 512.kb) / 1.mb
+  "{tenths / 10}.{tenths % 10} MiB"
+
+# ------------------------------------------------------------- a new library
+
+# Adds the library at an address to `project.water`.
+fn add(address: Str, version: Str, unlocked: Bool, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  var x = library_at(address)?
+  let its = project()?
+  for y in its.at.c_libs:
+    return known_already(y, x, version) if same_place(x, y)
+    return bad("`{x.name}` is already another library in {its.at.path}. Nothing was changed") if x.name == y.name
+  var note = ""
+  if x.kind is manifest.From.Git:
+    let all = tags(clibs.commits(x.from)?)
+    let one = chosen(all, x, version)?
+    x.pin = one.commit
+    if one.name == "":
+      io.print("{x.name}: it has no releases, so this is " + if version == "" then "the newest commit" else "that commit")
+    else:
+      note = "  # {one.name}"
+      io.print("{x.name}: the " + (if version == "" then "newest release is" else "release is") + " {one.name}")
+  else:
+    return bad("an archive has only one version, so `{version}` is too much") if version != ""
+  let home = clibs.home(x, "", driver.cache()?)
+  if x.pin != "" and driver.exists(home):
+    io.print("{x.name}: already downloaded")
+  else:
+    let got = download(x, true, unlocked)?
+    x.pin = got.pin
+    io.print("{x.name}: {got.what}")
+  let pin = if x.kind is manifest.From.Git then "git: \"{x.from}\"\n    rev: \"{x.pin}\"{note}" else "url: \"{x.from}\"\n    sha256: \"{x.pin}\""
+  match look(x, unlocked)?:
+    u: guess.Unclear:
+      io.eprint("{x.name}: I cannot tell how to build this: {u.why}")
+      io.eprint("Nothing was added. Start with this below `c_libs:` in {driver.PROJECT}, and fill in `sources`:\n\n  {x.name}:\n    {pin}\n    sources: []" + listed("include", u.include))
+      1
+    f: guess.Found:
+      io.print("{x.name}: " + if f.count == 0 then "no C files, only headers" else if f.count == 1 then "1 C file, and it compiles" else "{f.count} C files, and they compile")
+      write_entry(its, x.name, "    {pin}" + listed("sources", f.sources) + listed("include", if f.include == ["."] and f.count > 0 then [] else f.include))?
+      say_use(x.name, f.header, f.include, its.at)
+      0
+fn look(x: CLib, unlocked: Bool) -> guess.Found | guess.Unclear | IoError:
+  let all = driver.cache()?
+  let work = clibs.workshop(all, driver.unique())?
+  let done = guess.find(x.name, clibs.home(x, "", all), work, unlocked)
+  clibs.remove_all(work)
+  done
+fn listed(key: Str, all: [Str]) -> Str:
+  if all.is_empty() then "" else "\n    {key}: {all}"
+fn say_use(name: Str, header: Str, include: [Str], its: manifest.Project, io: cap Stdio):
+  let alias = if header == "" then name else name.lower()
+  io.print("\nUse it with\n\n  #import \"{if header == "" then "..." else header}\" as {alias}")
+  if header == "":
+    io.print("\nIts headers are in " + include.map(d => if d == "." then "its top folder" else "`{d}`").join(" and "))
+  let app = its.app
+  if app is manifest.Entry and app.listed and not app.caps.any(c => c.name.starts_with("Ffi")):
+    io.print("\nIt is C code, so `caps` of `app` in {its.path} also needs `Ffi.Unsafe`")
+
+# The project around this folder, or the one that will be made for the program here
+struct Around:
+  at: manifest.Project
+  new: Str = ""  # what the file will begin with
+fn project(sys: cap driver.System) -> Around | IoError:
+  let dir = driver.project_dir("")
+  if dir is Str:
+    var l = driver.Loader(flags: [], limit: 0.s)
+    let its = driver.read_project(l!, dir, []) else(e):
+      return bad(l.show(e))
+    return Around(at: its)
+  var mains: [Str] = []
+  for n in sys.fs.list(".") ?? []:
+    if n.ends_with(".water") and sys.fs.read(n).value_or("").lines().any(l => l.starts_with("fn main(")):
+      mains.push!(n)
+  return bad("there is no {driver.PROJECT} here or above; `water init .` makes one") if mains.len() != 1
+  Around(at: manifest.Project(path: driver.PROJECT), new: "project:\n  name: \"{driver.project_name(".")}\"\n  version: \"0.1.0\"\n  main: \"{mains[0]}\"\n")
+
+# Puts an entry behind the others in `c_libs:`, and changes nothing else in the file.
+fn write_entry(its: Around, name: Str, lines: Str, io: cap Stdio, sys: cap driver.System) -> () | IoError:
+  let to = its.at.path
+  let old = if its.new != "" then its.new else driver.read(to)?
+  let new = with_entry(old, "  {name}:\n{lines}")
+  let read = manifest.read(to, "", new, 0, [])
+  return bad("I cannot find the place for it in {to}. Add this below `c_libs:`:\n\n  {name}:\n{lines}") if not (read is manifest.Project) or not read.c_libs.any(x => x.name == name)
+  driver.write(to, new)?
+  io.print((if its.new != "" then "made {to}" else "{to}: added") + "\n\n  {name}:\n{lines}")
+fn with_entry(old: Str, entry: Str) -> Str:
+  var all = old.lines()
+  let start = all.position l => l.starts_with("c_libs:")
+  while not all.is_empty() and all[all.len() - 1].trim() == "":
+    all.pop!()
+  let at = start else:
+    return all.join("\n") + "\n\nc_libs:\n{entry}\n"
+  # The last line that is further to the right belongs to the section, and the next one at the left is another.
+  var end = at + 1
+  for i in at + 1..all.len():
+    if all[i].starts_with(" ") and all[i].trim() != "":
+      end = i + 1
+    else if all[i] != "" and not all[i].starts_with(" ") and not all[i].starts_with("#"):
+      break
+  # As far to the right as the others
+  let first = all[at + 1..end].position(l => l.trim() != "" and not l.trim().starts_with("#"))
+  let indent = if first is Int then indent_of(all[at + 1 + first]) else 2
+  let moved = entry.lines().map l => " ".repeat(indent_of(l) / 2 * indent) + l.trim()
+  [..all[0..end], ..moved, ..all[end..]].join("\n") + "\n"
+
+fn indent_of(line: Str) -> Int:
+  var n = 0
+  while n < line.len() and line[n] == U8(' '):
+    n += 1
+  n
+
+# ------------------------------------------------------------- addresses
+
+# The library that an address leads to, without its commit or checksum
+fn library_at(given: Str) -> CLib | IoError:
+  return bad("`{given}` is no address of a library. It begins with `https://`") if not given.contains("://")
+  var s = given
+  while s.ends_with("/"):
+    s = s[0..s.len() - 1]
+  let why = manifest.bad_address(s)
+  return bad(why) if why != ""
+  let parts = s.split("/")[3..]
+  let plain = (parts.last() ?? "").split("?")[0]
+  let end = ARCHIVES.position e => plain.lower().ends_with(e)
+  let host = s.split("/")[2].lower()
+  # On these, every repository is at `OWNER/NAME`.
+  let site = ["github.com", "codeberg.org"].contains(host)
+  if end is Int:
+    let stem = plain[0..plain.len() - ARCHIVES[end].len()]
+    # GitHub calls its archives `v1.4`.
+    let name = if site and parts.len() > 2 and parts[2] == "archive" then parts[1] else without_version(stem)
+    return CLib(name: lib_name(name), pos: reader.Pos(), kind: manifest.From.Url, from: s)
+  return bad("`{s}` names no library") if plain == ""
+  return bad("{s} is not the address of a repository" + if parts.len() < 2 then "" else ". That is https://{host}/{parts[0]}/{parts[1]}") if site and parts.len() != 2
+  CLib(name: lib_name(if plain.ends_with(".git") then plain[0..plain.len() - 4] else plain), pos: reader.Pos(), kind: manifest.From.Git, from: s)
+const ARCHIVES = [".tar.gz", ".tgz", ".zip", ".tar.xz", ".tar.bz2", ".txz", ".tbz2", ".tar.zst", ".7z"]
+# `zlib` of `zlib-1.4` and `raylib` of `raylib-6.2_macos`
+fn without_version(s: Str) -> Str:
+  for i in 1..s.len():
+    if s[i] == U8('-') or s[i] == U8('_'):
+      let next = if s[i + 1..].starts_with("v") then i + 2 else i + 1
+      return s[0..i] if next < s.len() and is_digit(s[next])
+  s
+fn is_digit(c: U8) -> Bool:
+  c >= U8('0') and c <= U8('9')
+# A name for `project.water`, which has only letters, digits and `_`
+fn lib_name(s: Str) -> Str:
+  var out = ""
+  for i in 0..s.len():
+    out += if guess.is_letter(s[i]) then s[i..i + 1] else "_"
+  if out == "" or is_digit(out[0]) then "lib" + out else out
+fn same_place(a: CLib, b: CLib) -> Bool:
+  a.kind == b.kind and bare(a.from) == bare(b.from)
+fn bare(address: Str) -> Str:
+  let s = address.lower()
+  if s.ends_with(".git") then s[0..s.len() - 4] else if s.ends_with("/") then s[0..s.len() - 1] else s
+# The project has it. If the version is another one, this says how to change to that.
+fn known_already(has: CLib, x: CLib, version: Str, io: cap Stdio) -> Int | IoError:
+  if not (x.kind is manifest.From.Git):
+    io.print("`{has.name}` is already in {driver.PROJECT}")
+    return 0
+  let all = tags(clibs.commits(x.from)?)
+  let now = all.position t => t.commit == has.pin and t.name != ""
+  let other = chosen(all, x, version)?
+  io.print("`{has.name}` is already in {driver.PROJECT}" + if now is Int then ", with {all[now].name}" else "")
+  if other.commit != has.pin and (other.name != "" or version != ""):
+    let note = if other.name == "" then "" else "  # {other.name}"
+    io.print((if version == "" then "The newest is {other.name}. To" else "To") + " change to it, write\n\n    rev: \"{other.commit}\"{note}")
+  0
+
+# ------------------------------------------------------------- versions
+
+struct Tag:
+  name: Str  # empty for a commit without one
+  commit: Str
+# The tags of a repository, from what `clibs.commits` gives. The first is its newest commit.
+fn tags(all: [[Str]]) -> [Tag]:
+  var out: [Tag] = []
+  var at: Map<Str, Int> = Map()
+  for x in all:
+    let name = x[1].replace("refs/tags/", "")
+    let real = if name.ends_with("^{{}}") then name[0..name.len() - 3] else name
+    continue if real.len() > 100 or real.contains("..") or not is_tag(real)
+    # A tag with a text of its own has the commit in a second line.
+    let old = at.get(real)
+    if old is Int:
+      out[old].commit = x[0]
+    else:
+      at.set!(real, out.len())
+      out.push!(Tag(name: if x[1] == "HEAD" then "" else real, commit: x[0]))
+  out
+fn is_tag(s: Str) -> Bool:
+  for i in 0..s.len():
+    return false if not guess.is_letter(s[i]) and not [U8('.'), U8('-'), U8('+'), U8('/')].contains(s[i])
+  s != ""
+# The tag to take. `version` is what stands behind the address.
+fn chosen(all: [Tag], x: CLib, version: Str) -> Tag | IoError:
+  if version == "":
+    let newest = newest_of(all, x.name)
+    return newest if newest is Tag
+    let head = all.position t => t.name == ""
+    return if head is Int then all[head] else bad("{x.from} has no commits")
+  return Tag(name: "", commit: version.lower()) if manifest.is_hex(version.lower(), 40)
+  let want = numbers(version, x.name)
+  let i = all.position(t => t.name == version) ?? all.position(t => not want.is_empty() and numbers(t.name, x.name) == want) else:
+    var newest = all.filter t => not numbers(t.name, x.name).is_empty()
+    newest = newest.sort_by (a, b) => is_later(numbers(a.name, x.name), numbers(b.name, x.name))
+    return bad("{x.name} has no release `{version}`" + if newest.is_empty() then ", and no other" else ". The newest are " + newest[0..min(3, newest.len())].map(t => t.name).join(", "))
+  all[i]
+fn newest_of(all: [Tag], name: Str) -> Tag?:
+  var best: Tag? = None
+  var most: [Int] = []
+  for t in all:
+    let n = numbers(t.name, name)
+    if is_later(n, most):
+      best = t
+      most = n
+  best
+fn is_later(a: [Int], b: [Int]) -> Bool:
+  for i in 0..min(a.len(), b.len()):
+    return a[i] > b[i] if a[i] != b[i]
+  a.len() > b.len()
+# The numbers in a tag such as `v1.4`, `pcre2-10.50` or `release_2_8`. Empty for everything else, such as `v2.0-rc1`.
+fn numbers(tag: Str, name: Str) -> [Int]:
+  var s = tag.lower()
+  for start in [name.lower(), "release", "version", "ver", "r", "v"]:
+    if s.starts_with(start):
+      let rest = s[start.len()..]
+      let next = if rest != "" and ["-", "_", "/", "."].contains(rest[0..1]) then rest[1..] else rest
+      # `r131` is a count and not a version.
+      if start != "r" or next != rest:
+        s = next
+  var out: [Int] = []
+  for part in s.replace("_", ".").replace("-", ".").split("."):
+    return [] if part == "" or part.len() > 9 or not is_digit(part[0])
+    out.push!(part.parse_int() ?? -1)
+  if out.contains(-1) then [] else out

@@ -253,20 +253,32 @@ fn with_curl(x: CLib, to: Str, proc: cap Proc) -> () | IoError:
   if out.code != 0 then bad("cannot download {x.from}: " + last_line(out.err)) else ()
 
 # Nothing is checked out. So no hook and no filter runs, no submodule is loaded, and what comes is an archive like any other.
-fn with_git(x: CLib, to: Str, proc: cap Proc) -> () | IoError:
+fn with_git(x: CLib, to: Str) -> () | IoError:
   let repo = to + ".git"
+  for step in [["init", "--quiet", "--bare", "--template=", repo], ["--git-dir=" + repo, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", x.from, x.pin], ["--git-dir=" + repo, "archive", "--format=tar", "--output=" + to, x.pin + "^{{commit}}"]]:
+    let out = git(step)?
+    return bad("cannot get commit {x.pin} of {x.from}: " + last_line(out.err)) if out.code != 0
+  ()
+# Runs git without the settings of this machine, and only over `https:`.
+fn git(words: [Str], proc: cap Proc) -> Output | IoError:
   var clean = ["env"]
   for v in ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_COMMON_DIR", "GIT_NAMESPACE", "GIT_TEMPLATE_DIR", "GIT_ALLOW_PROTOCOL", "GIT_EXEC_PATH", "GIT_EXTERNAL_DIFF"]:
     clean.push!("-u")
     clean.push!(v)
   clean.append!(["GIT_CONFIG_GLOBAL=/dev/null", "GIT_CONFIG_NOSYSTEM=1", "GIT_ATTR_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "git", "-c", "protocol.allow=never", "-c", "protocol.https.allow=always", "-c", "core.hooksPath=/dev/null", "-c", "core.attributesFile=/dev/null", "-c", "credential.helper="])
-  for step in [["init", "--quiet", "--bare", "--template=", repo], ["--git-dir=" + repo, "fetch", "--quiet", "--depth=1", "--no-tags", "--no-recurse-submodules", "--", x.from, x.pin], ["--git-dir=" + repo, "archive", "--format=tar", "--output=" + to, x.pin + "^{{commit}}"]]:
-    var command = clean
-    command.append!(step)
-    let out = proc.capture(command, "") else:
-      return bad("`water fetch` needs `git`")
-    return bad("cannot get commit {x.pin} of {x.from}: " + last_line(out.err)) if out.code != 0
-  ()
+  clean.append!(words)
+  let out = proc.capture(clean, "") else:
+    return bad("`water fetch` needs `git`")
+  out
+# The commits that a repository gives names to, as `COMMIT NAME`: its newest one as `HEAD`, and those of its tags
+fn commits(address: Str) -> [[Str]] | IoError:
+  let out = git(["ls-remote", "--", address, "HEAD", "refs/tags/*"])?
+  # Without a password, GitHub does not say whether there is one that only some may see.
+  return bad("there is no repository at {address} that everybody can read") if out.code != 0 and out.err.contains("could not read Username")
+  # Advice follows behind the reason.
+  let why = out.err.lines().filter(l => l.starts_with("fatal: ")).get(0) ?? out.err
+  return bad("cannot read {address} as a repository: {last_line(why)}") if out.code != 0
+  out.out.lines().map(l => l.split("\t")).filter w => w.len() == 2 and manifest.is_hex(w[0], 40)
 # What a server sends can be part of a message, so nothing in it may move the cursor.
 fn last_line(s: Str) -> Str:
   let all = s.trim().lines()

@@ -308,6 +308,7 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "archive" -> fetched(j, set)
     "zip" -> fetched(j, set)
     "c library" -> with_c(set)
+    "new c library" -> with_address(set)
     "old" -> old_system(j, set)
     "inside" -> inside(j, set)
     "stop" -> stopped(j, set)
@@ -1423,13 +1424,16 @@ fn c_libs(jobs: inout [Job]):
   ]:
     jobs.push!(Job(kind: "zip", name: c[0], src: c[1], want: c[2]))
   jobs.push!(Job(kind: "c library", name: "from its download to a program"))
+  jobs.push!(Job(kind: "new c library", name: "from its address to a program"))
 
-# In place of `curl`: a program that gives out files of the folder `$SERVED`
+# In place of `curl`: a program that gives out files of the folder `$SERVED`. And a `git` that finds `https://example.com/` in its folder `repos`.
 fn downloads(set: Setup, sys: cap System) -> () | Fail:
   path.make_dirs(set.dir + "/bin")?
   let curl = set.dir + "/bin/curl"
   sys.fs.write(curl, "#!/bin/sh\nwhile [ $# -gt 0 ]; do\n  case $1 in --output) to=$2 ;; --url) url=$2 ;; esac\n  shift\ndone\n[ -f \"$SERVED/${{url##*/}}\" ] || {{ echo 'curl: (22) 404' >&2; exit 22; }}\ncp \"$SERVED/${{url##*/}}\" \"$to\"\n")?
-  return IoError(msg: "cannot make {curl} a program") if sys.proc.run(["chmod", "+x", curl])? != 0
+  let git = set.dir + "/bin/git"
+  sys.fs.write(git, "#!/bin/sh\nPATH=${{PATH#*:}}\nexec git -c protocol.file.allow=always -c \"url.file://$PWD/repos/.insteadOf=https://example.com/\" \"$@\"\n")?
+  return IoError(msg: "cannot make {curl} a program") if sys.proc.run(["chmod", "+x", curl, git])? != 0
 # Runs the compiler in the folder of a project, with a cache of its own: the one of the memory tests has a runtime made by another C compiler.
 fn water_in(dir: Str, set: Setup, args: [Str], sys: cap System) -> Output | Fail:
   let env = ["PATH={set.dir}/bin:{sys.env.get("PATH") ?? ""}", "SERVED=.", "XDG_CACHE_HOME={set.dir}/c-cache"]
@@ -1543,6 +1547,74 @@ fn with_c(set: Setup, sys: cap System) -> Str | Fail:
   let out = water_in(dir, set, ["run"])?
   return "  a copy of a file from outside: {out.out}{out.err}" if not out.err.contains("`lib`: `a.h.in` in `copies` leads out of the library")
   ""
+
+# `water fetch ADDRESS`, with repositories made here
+fn with_address(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/with-address"
+  let calc = [
+    ["src/calc.c", "#include \"limits_calc.h\"\n#include \"part.c\"\nint twice(int n);\nint calc(int n) {{ return part(twice(n)) + LIMIT; }}\n"],
+    ["src/twice.c", "int twice(int n) {{ return 2 * n; }}\n"],
+    ["src/third.c", "int third(int n) {{ return n / 3; }}\n"],
+    ["src/part.c", "static int part(int n) {{ return n + 1; }}\n"],
+    ["src/main.c", "int calc(int n);\nint main(void) {{ return calc(1); }}\n"],
+    ["src/inner/limits_calc.h", "#define LIMIT 100\n"],
+    ["tests/more.c", "#error this is a test\n"],
+    ["include/calc.h", "int calc(int n);\n"]
+  ]
+  for repo in [
+    ["calc", "v1.2 v1.10 v2.0-rc1"],
+    ["unfinished", ""],
+    ["double", ""]
+  ]:
+    let at = "{dir}/repos/{repo[0]}"
+    let all = match repo[0]:
+      "calc" -> calc
+      "double" -> [["a.c", "int same(void) {{ return 1; }}\n"], ["b.c", "int same(void) {{ return 2; }}\n"]]
+      _ -> [["a.c", "int nowhere(void);\nint a(void) {{ return nowhere(); }}\n"], ["a.h", "int a(void);\n"]]
+    for f in all:
+      path.make_dirs(path.parent("{at}/{f[0]}"))?
+      sys.fs.write("{at}/{f[0]}", f[1])?
+    let made = sys.proc.capture(["sh", "-c", "cd \"$0\" && git init -q && git add . && git -c user.name=a -c user.email=a@example.com commit -qm one && for t in $1; do git -c user.name=a -c user.email=a@example.com commit -q --allow-empty -m $t; git -c user.name=a -c user.email=a@example.com tag -am $t $t; done", at, repo[1]], "")?
+    return "  cannot make a repository: {made.err}" if made.code != 0
+  path.make_dirs(dir + "/.git")?
+  let program = "#import \"calc.h\" as calc\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print(str(calc.calc(10)))\n"
+  sys.fs.write(dir + "/calc-1.3.tar.gz", gzip.pack(file("calc-1.3/calc.c", "int calc(int n) {{ return n; }}\n") + file("calc-1.3/calc.h", "int calc(int n);\n") + "\0".repeat(1024)))?
+  let entry = "    sources: [\"src/*.c\", \"!src/main.c\", \"!src/part.c\"]\n    include: [\"include\", \"src/inner\"]\n"
+  for step in [
+    ["fetch https://example.com/calc", "there is no project.water here or above; `water init .` makes one"],
+    ["write main.water", program],
+    ["fetch --force", "`water fetch` has no option `--force`"],
+    ["fetch calc", "`calc` is no address of a library. It begins with `https://`"],
+    ["fetch http://example.com/calc", "only addresses with `https://` are possible"],
+    ["fetch https://github.com/a/b/releases", "is not the address of a repository. That is https://github.com/a/b\n"],
+    ["fetch https://example.com/calc 1.2 x", "`x` is too much"],
+    ["fetch https://example.com/calc 3", "calc has no release `3`. The newest are v1.10, v1.2"],
+    ["fetch https://example.com/none", "cannot read https://example.com/none as a repository: fatal: "],
+    ["fetch https://example.com/unfinished", "no file here has the function `nowhere`\nNothing was added."],
+    ["fetch https://example.com/double", "`same` is in a.c and in b.c\nNothing was added."],
+    ["run main.water", "there is no `calc.h`"],
+    ["fetch https://example.com/calc", "calc: the newest release is v1.10\n"],
+    ["read", "project:\n  name: \"with-address\"\n  version: \"0.1.0\"\n  main: \"main.water\"\n\nc_libs:\n  calc:\n    git: \"https://example.com/calc\"\n    rev: \""],
+    ["read", "\"  # v1.10\n{entry}"],
+    ["run", "121\n"],
+    ["fetch https://example.com/calc", "`calc` is already in project.water, with v1.10\n"],
+    ["fetch https://example.com/calc/ v1.2", "To change to it, write\n\n    rev: \""],
+    ["fetch https://example.com/calc-1.3.tar.gz", "`calc` is already another library in project.water"],
+    ["write project.water", "project:\n  main: \"main.water\"\napp:\n  caps: [Stdio]\nc_libs:\n    m:\n        system: \"m\"\n\n# The end\ntests:\n    timeout: 5.s\n"],
+    ["fetch https://example.com/calc-1.3.tar.gz", "also needs `Ffi.Unsafe`"],
+    ["read", "        system: \"m\"\n    calc:\n        url: \"https://example.com/calc-1.3.tar.gz\"\n        sha256: \""],
+    ["read", "\"\n        sources: [\"calc.c\"]\n\n# The end\ntests:\n"],
+    ["fetch", "calc: already here"]
+  ]:
+    let words = step[0].split(" ")
+    if words[0] == "write":
+      sys.fs.write("{dir}/{words[1]}", step[1])?
+      continue
+    let got = if words[0] == "read" then sys.fs.read(dir + "/project.water")? else all_of(water_in(dir, set, words)?)
+    return "  {step[0]}: want {step[1]}\n  got {got}" if not got.contains(step[1])
+  ""
+fn all_of(o: Output) -> Str:
+  o.out + o.err
 
 # ------------------------------------------------------------- editors
 

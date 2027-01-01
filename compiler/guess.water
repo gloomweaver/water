@@ -1,0 +1,313 @@
+# Finds out which C files of a library belong together, by looking at their names and then compiling them in the sandbox. It never runs a
+# script of the library. What does not work out is no guess but an `Unclear`.
+import std.path
+import clibs
+import driver
+import files
+
+struct Found:
+  sources: [Str] = []
+  include: [Str] = []
+  header: Str = ""  # to import, or empty if several could be meant
+  count: Int = 0  # of the C files
+struct Unclear:
+  why: Str
+  include: [Str] = []
+
+const MAX_FILES = 1500
+# How often a folder with missing headers can be added
+const ROUNDS = 12
+
+# A file to compile
+struct Part:
+  file: Str
+  taken: Bool  # whether it belongs to the library as far as the names say. Others only come in if something is missing.
+  done: Bool = false
+  why: Str = ""  # the error
+  defines: [Str] = []
+  weak: [Str] = []  # what others may define, too
+  wants: [Str] = []
+  has_main: Bool = false
+
+# `home` has the files of the library, and `work` is an empty workshop.
+fn find(name: Str, home: Str, work: Str, unlocked: Bool, sys: cap driver.System) -> Found | Unclear | IoError:
+  var all: [Str] = []
+  add_files(home, "", 0, all!)
+  let headers = all.filter f => f.ends_with(".h")
+  let inner = included(home, all)
+  # Those with all others in one, such as `onelua.c`
+  let whole = inner.filter(x => x.names.len() > 8).map x => x.file
+  let pieces = inner.filter x => x.names.len() <= 8
+  let usual = all.filter f => f.ends_with(".c") and not pieces.any(x => x.names.contains(path.name(f))) and not whole.contains(f)
+  let top = main_folder(usual, headers)
+  var include = if headers.any(h => h.starts_with("include/")) then ["include"] else [top]
+  let here = all.filter f => top != "." and f.starts_with(top + "/") or top == "." and not f.contains("/")
+  var parts: [Part] = []
+  for f in here:
+    if f.ends_with(".c") and not whole.contains(f):
+      parts.push!(Part(file: f, taken: usual.contains(f)))
+    else if f.ends_with(".S") or f.ends_with(".s"):
+      parts.push!(Part(file: f, taken: false))
+  if parts.is_empty():
+    return Found(include: include, header: header(name, home, include)) if not headers.is_empty()
+    return Unclear(why: if has_cpp(home) then "it has no C files. Water cannot use C++" else "it has no C files")
+  return Unclear(why: "it has {parts.len()} C files, which is too many to try", include: include) if parts.len() > MAX_FILES
+  let exe = driver.helper_program("locked", files.LOCKED, unlocked)?
+  let real = sys.fs.real_path(home) else(e):
+    return IoError(msg: e.msg)
+  driver.tool(["ln", "-s", real, path.join(work, "src")])?
+  for _ in 0..ROUNDS:
+    compile(parts!, include, work, exe)?
+    let n = include.len()
+    for p in parts:
+      let h = missing_header(p.why)
+      if h != "" and p.taken:
+        add_folder(include!, h, headers)
+    break if include.len() == n
+  judged(parts!, include, name, home, work, exe)
+
+# Takes what belongs together, and links it.
+fn judged(parts: inout [Part], include: [Str], name: Str, home: Str, work: Str, exe: Str) -> Found | Unclear | IoError:
+  for i in 0..parts.len():
+    if parts[i].has_main:
+      parts[i].taken = false
+  let taken = parts.filter p => p.taken
+  let broken = taken.filter p => not p.done
+  if not broken.is_empty():
+    let first = broken[0]
+    return Unclear(why: "{broken.len()} of {taken.len()} files do not compile here, such as {first.file}: {first.why}", include: include)
+  return Unclear(why: "each of its C files is a program of its own", include: include) if taken.is_empty()
+  var has: Map<Str, Str> = Map()
+  for p in taken:
+    for s in p.defines:
+      let other = has.get(s)
+      return Unclear(why: "`{s}` is in {other} and in {p.file}", include: include) if other is Str
+      has.set!(s, p.file)
+  # A part in assembler is empty where the processor does not fit. Another C file only comes in if something in it is missing.
+  var more = true
+  while more:
+    more = false
+    for i in 0..parts.len():
+      let p = parts[i]
+      continue if p.taken or not p.done or p.has_main or p.defines.any(s => has.has(s))
+      if not p.file.ends_with(".c") or p.defines.any(s => parts.any(q => q.taken and q.wants.contains(s))):
+        parts[i].taken = true
+        more = true
+        for s in p.defines:
+          has.set!(s, p.file)
+  let all = parts.filter p => p.taken
+  let missing = linked(parts, has, work, exe)?
+  return Unclear(why: missing, include: include) if missing != ""
+  let chosen = all.map p => p.file
+  Found(sources: patterns(home, chosen), include: include, header: header(name, home, include), count: all.len())
+
+# ------------------------------------------------------------- names
+
+# The files below a folder that may belong to the library. Strange names are left out.
+fn add_files(home: Str, at: Str, depth: Int, out: inout [Str], fs: cap Fs):
+  let inside = (fs.entries(path.join(home, at)) ?? []).sort_by (a, b) => a.name < b.name
+  for x in inside:
+    continue if not is_plain(x.name)
+    let p = if at == "" then x.name else at + "/" + x.name
+    if x.is_dir:
+      if depth < 8 and not is_aside(x.name):
+        add_files(home, p, depth + 1, out!)
+    else if x.is_file and [".c", ".h", ".s", ".S"].any(e => x.name.ends_with(e)):
+      out.push!(p)
+fn is_plain(name: Str) -> Bool:
+  for i in 0..name.len():
+    let c = name[i]
+    return false if not (c < 128 and is_letter(c) or c == U8('-') or c == U8('+') or c == U8('.') and i > 0)
+  true
+fn is_letter(c: U8) -> Bool:
+  c == U8('_') or c >= U8('a') and c <= U8('z') or c >= U8('A') and c <= U8('Z') or c >= U8('0') and c <= U8('9')
+# Whether the name of a folder says that it is not the library itself
+fn is_aside(name: Str) -> Bool:
+  let n = name.lower()
+  for end in ["test", "tests", "testing", "example", "examples", "port", "ports"]:
+    return true if n.ends_with(end)
+  for start in ["bench", "build", "doc", "demo", "sample", "visual", "fuzz", "msvc", "win32"]:
+    return true if n.starts_with(start)
+  ["contrib", "tool", "tools", "program", "programs", "cmd", "script", "scripts", "projects", "old", "cmake", "ext", "external", "deps", "third_party", "thirdparty", "3rdparty", "vendor", "extra", "extras", "tutorial", "tutorials", "games", "resources", "compat", "amiga", "os400", "msdos", "watcom", "nintendods", "qnx"].contains(n)
+fn has_cpp(home: Str, fs: cap Fs) -> Bool:
+  for d in ["", "src", "include", "lib", "source"]:
+    for n in fs.list(path.join(home, d)) ?? []:
+      return true if [".cpp", ".cc", ".cxx", ".hpp"].any(e => n.ends_with(e))
+  false
+
+# The C files that a file includes
+fn includes(text: Str) -> [Str]:
+  var out: [Str] = []
+  for line in text.lines():
+    let s = line.trim()
+    continue if not s.starts_with("#")
+    let t = s[1..].trim()
+    continue if not t.starts_with("include")
+    let rest = t[7..].trim()
+    continue if rest == "" or rest[0] != U8('"') and rest[0] != U8('<')
+    let end = rest[1..].find(if rest[0] == U8('"') then "\"" else ">") else:
+      continue
+    let name = rest[1..end + 1]
+    if name.ends_with(".c"):
+      out.push!(name)
+  out
+# The names of the C files that each file includes
+struct Includes:
+  file: Str
+  names: [Str]
+fn included(home: Str, all: [Str], fs: cap Fs) -> [Includes]:
+  var out: [Includes] = []
+  for f in all:
+    let names = includes(fs.read(path.join(home, f)).value_or("")).map n => path.name(n)
+    if not names.is_empty():
+      out.push!(Includes(file: f, names: names))
+  out
+# The folder with the library: a usual one, or that of most files
+fn main_folder(usual: [Str], headers: [Str]) -> Str:
+  let all = if usual.is_empty() then headers else usual
+  for d in ["src", "lib", "source"]:
+    return d if all.any(f => f.starts_with(d + "/"))
+  return "." if all.is_empty() or all.any(f => not f.contains("/"))
+  var best = ""
+  var most = 0
+  for f in all:
+    let d = f.split("/")[0]
+    let n = all.filter(g => g.starts_with(d + "/")).len()
+    if n > most:
+      best = d
+      most = n
+  best
+
+# The header that a program imports. Libraries often call it by their own name.
+fn header(name: Str, home: Str, include: [Str], fs: cap Fs) -> Str:
+  let want = plain(name)
+  var all: [Str] = []
+  for d in include:
+    for x in fs.entries(path.join(home, d)) ?? []:
+      if x.name.ends_with(".h"):
+        all.push!(x.name)
+      else if x.is_dir and plain(x.name) == want:
+        all.append!((fs.list(path.join(home, path.join(d, x.name))) ?? []).filter(n => n.ends_with(".h")).map n => x.name + "/" + n)
+  for h in all:
+    return h if plain(path.stem(h)) == want
+  if all.len() == 1 then all[0] else ""
+# `libFoo-2` and `foo2` mean the same.
+fn plain(name: Str) -> Str:
+  let s = name.lower().replace("-", "").replace("_", "").replace(".", "")
+  if s.starts_with("lib") then s[3..] else s
+
+# The shortest `sources` for these files
+fn patterns(home: Str, chosen: [Str], fs: cap Fs) -> [Str]:
+  var out: [Str] = []
+  var not_these: [Str] = []
+  var seen: [Str] = []
+  for f in chosen:
+    let dir = path.parent(f)
+    if not f.ends_with(".c"):
+      out.push!(f)
+      continue
+    continue if seen.contains(dir)
+    seen.push!(dir)
+    let mine = chosen.filter g => path.parent(g) == dir and g.ends_with(".c")
+    let its = (fs.list(path.join(home, dir)) ?? []).filter(n => n.ends_with(".c") and not n.starts_with(".")).map n => path.clean(path.join(dir, n))
+    let others = its.filter g => not mine.contains(g)
+    if others.len() < mine.len() and others.all(g => is_plain(path.name(g))) and mine.len() > 1:
+      out.push!(path.clean(path.join(dir, "*.c")))
+      not_these.append!(others.map g => "!" + g)
+    else:
+      out.append!(mine)
+  [..out, ..not_these]
+
+# ------------------------------------------------------------- compiling
+
+# Tries what does not compile yet. `sh` keeps the errors and the names in each result, so that one failure does not stop the rest.
+fn compile(parts: inout [Part], include: [Str], work: Str, exe: Str, sys: cap driver.System) -> () | IoError:
+  let cc = sys.env.get("CC") ?? "cc"
+  var todo: [Str] = []
+  for i in 0..parts.len():
+    continue if parts[i].done
+    var words = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "\"$@\" 2>out/{i}.err && nm out/{i}.o >out/{i}.names 2>/dev/null; :", "sh", cc, "-O0", "-w"]
+    words.append!(include.map d => "-I" + path.clean(path.join("src", d)))
+    words.append!(["-c", "src/" + parts[i].file, "-o", clibs.object(i)])
+    todo.push!(words.join("\t"))
+  return if todo.is_empty()
+  let out = driver.start_in(work, [exe], todo.join("\n") + "\n")?
+  return IoError(msg: out.err.trim()) if out.code != 0
+  for i in 0..parts.len():
+    continue if parts[i].done
+    let names = sys.fs.read(path.join(work, "out/{i}.names"))
+    if names is Str and driver.exists(path.join(work, clibs.object(i)), sys.fs):
+      parts[i].done = true
+      parts[i].why = ""
+      add_names(parts[i]!, names)
+    else:
+      parts[i].why = first_error(sys.fs.read(path.join(work, "out/{i}.err")).value_or(""))
+  ()
+# What `nm` says: an address if there is one, a letter and a name
+fn add_names(p: inout Part, text: Str):
+  for line in text.lines():
+    let words = line.split(" ").filter w => w != ""
+    continue if words.len() < 2
+    let kind = words[words.len() - 2]
+    let name = words[words.len() - 1]
+    match kind:
+      "T" | "D" | "B" | "R" | "S" | "G" | "A":
+        p.defines.push!(name)
+        if name == "main" or name == "_main":
+          p.has_main = true
+      "U" -> p.wants.push!(name)
+      "W" | "V" | "C" | "u" | "i" -> p.weak.push!(name)
+      _ -> ()
+# The message of the first error, without where it is
+fn first_error(err: Str) -> Str:
+  for line in err.lines():
+    let i = line.find("error: ") else:
+      continue
+    return clibs.last_line(line[i + 7..])
+  clibs.last_line(err)
+# The header that the C compiler did not find, or nothing
+fn missing_header(why: Str) -> Str:
+  if why.ends_with(": No such file or directory"):
+    return why[0..why.len() - 27]
+  let end = why.find("' file not found") else:
+    return ""
+  let start = why.find("'") ?? 0
+  if start < end then why[start + 1..end] else ""
+# Adds the folder in which this header is, the nearest one if there are several.
+fn add_folder(include: inout [Str], header: Str, headers: [Str]):
+  var best = ""
+  for h in headers:
+    if (h == header or h.ends_with("/" + header)) and (best == "" or h.len() < best.len()):
+      best = h
+  return if best == ""
+  let dir = if best == header then "." else best[0..best.len() - header.len() - 1]
+  if not include.contains(dir):
+    include.push!(dir)
+
+# Links everything into a program that does nothing, and says what is wrong.
+fn linked(parts: [Part], has: Map<Str, Str>, work: Str, exe: Str, sys: cap driver.System) -> Str | IoError:
+  let cc = sys.env.get("CC") ?? "cc"
+  driver.write(path.join(work, "out/main.c"), "int main(void) {{ return 0; }}\n")?
+  var words = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "\"$@\" 2>out/link.err && : >out/link.done; :", "sh", cc, "-o", "out/all", "out/main.c"]
+  for i in 0..parts.len():
+    if parts[i].taken:
+      words.push!(clibs.object(i))
+  words.append!(["-lpthread", "-lm"])
+  let out = driver.start_in(work, [exe], words.join("\t") + "\n")?
+  return IoError(msg: out.err.trim()) if out.code != 0
+  return "" if driver.exists(path.join(work, "out/link.done"), sys.fs)
+  let err = sys.fs.read(path.join(work, "out/link.err")).value_or("")
+  let weak = parts.filter(p => p.taken).map p => p.weak
+  var missing: [Str] = []
+  for p in parts:
+    continue if not p.taken
+    for s in p.wants:
+      if not has.has(s) and not missing.contains(s) and not weak.any(w => w.contains(s)) and is_named(err, s):
+        missing.push!(s)
+  return "they do not link: {first_error(err)}" if missing.is_empty()
+  # macOS puts a `_` in front of each.
+  let first = if sys.env.platform().starts_with("macos") and missing[0].starts_with("_") then missing[0][1..] else missing[0]
+  if missing.len() == 1 then "no file here has the function `{first}`" else "no file here has {missing.len()} functions that they need, such as `{first}`"
+# Whether the linker complains about this name
+fn is_named(err: Str, name: Str) -> Bool:
+  ["`{name}'", "'{name}'", "\"{name}\"", "symbol: {name}\n"].any q => err.contains(q)

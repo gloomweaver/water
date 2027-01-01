@@ -75,7 +75,7 @@ In a project with a `project.water`, which `water init` writes, `build`, `run`, 
 | `water fmt file.water` | format the file |
 | `water lint file.water` | report all errors, and what is unused or never runs |
 | `water migrate 0.6` | show what this version changes in code of an older one; add `--write` to change it |
-| `water fetch` | download the C libraries that `project.water` names |
+| `water fetch [address]` | download the C libraries that `project.water` names, or add one |
 | `water config` | print what the project and the environment allow |
 
 There is an [extension for VS Code](editors/vscode/README.md) with each release, which also debugs programs. Other editors can use `water lsp`.

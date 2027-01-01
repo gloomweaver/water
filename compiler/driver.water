@@ -347,6 +347,10 @@ fn project_of(from: Str, open: Map<Str, Str>, sys: cap System) -> manifest.Proje
   match manifest.read(dir + PROJECT, dir, s, 0, []):
     x: manifest.Project -> x
     Error -> None
+# What a project in a folder is called, unless it says something else
+fn project_name(dir: Str, env: cap Env) -> Str:
+  let folder = path.name(if dir == "." then env.get("PWD").value_or("") else dir)
+  if manifest.is_name(folder) then folder else "app"
 # How the project around a file wants it to look
 fn prefs(file: Str, open: Map<Str, Str>, sys: cap System) -> fmt.Prefs | IoError:
   let dir = project_dir(folder(file)) else:
@@ -2026,76 +2030,6 @@ fn compute(r: inout Running, sites: [emit.Site], limit: Duration, results: inout
     results.set!(s.key, emit.Result(ty: s.ty, bytes: b))
 
 # ------------------------------------------------------------- C libraries
-
-# `water fetch`: downloads the C libraries of the project around this folder, and says which others are there. Gives the exit code.
-fn fetch(unlocked: Bool, io: cap Stdio) -> Int | IoError:
-  let dir = project_dir("") else:
-    return IoError(msg: "there is no {PROJECT} here or above")
-  var l = Loader(flags: [], limit: 0.s)
-  let its = read_project(l!, dir, []) else(e):
-    return IoError(msg: l.show(e))
-  if its.c_libs.is_empty():
-    io.print("{its.path} has no `c_libs`, so there is nothing to download")
-  var code = 0
-  for x in its.c_libs:
-    let done = fetch_one(x, dir, unlocked)
-    match done:
-      s: Str:
-        for line in s.lines():
-          io.print("{x.name}: {line}")
-      e: IoError:
-        io.eprint(l.show(fail("E136", x.pos, e.msg)))
-        code = 1
-  code
-# What happened, in one or more lines
-fn fetch_one(x: manifest.CLib, dir: Str, unlocked: Bool) -> Str | IoError:
-  let all = cache()?
-  return "is not for this system" if x.kind is None
-  if x.kind is manifest.From.System:
-    let its = clibs.installed(x)?
-    return if its.version == "" then "is installed" else "{its.version} is installed"
-  let home = clibs.home(x, dir, all)
-  if x.kind is manifest.From.Path:
-    return if exists(home) then "is in {home}" else IoError(msg: "`{x.name}`: there is no folder {home}")
-  return "already here" if x.pin != "" and exists(home)
-  let work = clibs.workshop(all, unique())?
-  let done = fetch_into(work, x, home, unlocked)
-  clibs.remove_all(work)
-  done
-fn fetch_into(work: Str, x: manifest.CLib, home: Str, unlocked: Bool, sys: cap System) -> Str | IoError:
-  let archive = path.join(work, "archive")
-  clibs.download(x, archive)?
-  let size = sys.fs.info(archive) else(e):
-    return IoError(msg: e.msg)
-  let git = x.kind is manifest.From.Git
-  let exe = helper_program("unpack", files.UNPACK, unlocked)?
-  let out = start_in(work, [exe, if git then "tar" else if x.pin == "" then "-" else x.pin], "")?
-  let lines = out.out.lines()
-  if not git:
-    let sum = (lines.get(0) ?? "").replace("sum ", "")
-    if manifest.is_hex(sum, 64) and x.pin == "":
-      return IoError(msg: "`{x.name}` has no checksum. If you trust this download, add\n    sha256: \"{sum}\"")
-    return IoError(msg: "`{x.name}` has another checksum than {PROJECT} says, so it was not unpacked\n    expected {x.pin}\n    got      {sum}") if manifest.is_hex(sum, 64) and sum != x.pin
-  return IoError(msg: "cannot unpack `{x.name}`: " + out.err.trim()) if out.code != 0
-  let counts = (lines.get(lines.len() - 1) ?? "").split(" ")
-  return IoError(msg: "cannot unpack `{x.name}`") if counts.len() != 3 or counts[0] != "done"
-  # Most archives have everything in one folder.
-  var top = path.join(work, "out")
-  let inside = sys.fs.entries(top) else(e):
-    return IoError(msg: e.msg)
-  if inside.len() == 1 and inside[0].is_dir and not git:
-    top = path.join(top, inside[0].name)
-  let moved = rename(top, home)
-  if moved is IoError:
-    # Another `water fetch` can have been quicker.
-    return moved if not exists(home)
-  let host = x.from[8..].split("/")[0]
-  let what = if git then "downloaded commit {x.pin[0..12]} from {host}" else "downloaded {megabytes(size.size)} from {host}, the checksum is right"
-  what + "\nunpacked {counts[1]} file" + (if counts[1] == "1" then "" else "s") + (if counts[2] == "0" then "" else ", left out {counts[2]} link" + (if counts[2] == "1" then "" else "s"))
-fn megabytes(n: Int) -> Str:
-  return "{(n + 1023) / 1.kb} KiB" if n < 1.mb
-  let tenths = (n * 10 + 512.kb) / 1.mb
-  "{tenths / 10}.{tenths % 10} MiB"
 
 # What the linker needs for the C libraries of a program. Those that come as C files are compiled first, or found in the cache.
 fn link_flags(l: Loader) -> [Str] | IoError:

@@ -42,7 +42,35 @@ What the C library itself needs, such as `math.h`, is always linked. `test` take
 
 ### Libraries of a project
 
-`c_libs:` in `project.water` takes the place of these options:
+`water fetch` with the address of a library adds it to your project:
+
+```
+$ water fetch https://github.com/madler/zlib
+zlib: the newest release is v1.4
+zlib: downloaded commit 99623ef70973 from github.com
+zlib: 15 C files, and they compile
+project.water: added
+
+  zlib:
+    git: "https://github.com/madler/zlib"
+    rev: "99623ef7097352da7993ba614161fd6a311e046e"  # v1.4
+    sources: ["*.c"]
+
+Use it with
+
+  #import "zlib.h" as zlib
+```
+
+It changes nothing but this entry. If there is no `project.water`, but one file with a `main`, it makes one. [Below](#how-water-fetch-finds-the-c-files) is how it finds the files.
+
+| Command | Adds |
+| --- | --- |
+| `water fetch https://github.com/madler/zlib` | the newest release, or the newest commit if there are no releases |
+| `water fetch https://github.com/madler/zlib v1.3.1` | this release, or a whole commit |
+| `water fetch https://example.com/zlib-1.4.tar.gz` | this archive |
+| `water fetch` | nothing. It downloads what `project.water` names, for example on another machine |
+
+You can also write `c_libs:` by hand:
 
 ```water
 project:
@@ -125,6 +153,17 @@ of the libraries. A `libs/` library can have `c_libs:` for working on it by itse
 missing there, the error shows the lines.
 
 Water runs no `configure`, `make` or `cmake`. A library that needs them, such as OpenSSL, has to be installed.
+
+#### How `water fetch` finds the C files
+
+* **A release** is a tag with a version, such as `v1.4` or `pcre2-10.50`. The highest one counts, without betas and release candidates.
+* It takes the C files in `src`, `lib` or `source`, or else those in the top folder. Folders for tests, examples, tools and documentation do not count, nor do files with a `main` and files
+  that others include.
+* Then it compiles them in the same sandbox as a build, adds folders with headers to `include` where one is missing, and checks that all parts fit together: no function is missing, and none is
+  there twice.
+
+This works for libraries that need no settings. If something does not fit, `water fetch` adds nothing, says what is wrong, and prints the start of an entry for you to complete. It tries
+the files on your system only. Another one can need other files, see [above](#lines-for-one-system).
 
 #### Downloads
 
