@@ -54,7 +54,7 @@ struct Needle:
       if i != a and i != b and (c == a or weight(bytes[i]) < weight(bytes[c])):
         c = i
     let plain = bytes.all b => b < FOLD
-    let word = if plain then bytes.map(b => syntax.byte(b)).join("") else ""
+    let word = if plain then bytes.map(syntax.byte).join("") else ""
     Needle(bytes: bytes, word: word, padded: word + "\0".repeat(16), mask: (1 << min(16, word.len())) - 1, a: a, b: b, c: c, rare: bytes[a] < WIDE and weight(bytes[a]) <= 120)
 
   fn at(self, text: Str, i: Int) -> Bool:
@@ -224,15 +224,15 @@ fn wide_pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>, f: Simd<U8, 16>,
 # The bytes of something that is always the same, apart from its case. Empty if it is not.
 fn fixed(n: syntax.Node) -> [Int]:
   match n.kind:
-    syntax.TEXT -> bytes_of(n.text)
-    syntax.SET:
+    syntax.Kind.Text -> bytes_of(n.text)
+    syntax.Kind.Set:
       let s = n.set
       return bytes_of(if n.bytes then syntax.byte(s[0].lo) else syntax.utf8(s[0].lo)) if s.len() == 1 and s[0].lo == s[0].hi
       return [s[0].lo + (s[0].hi - s[0].lo) * WIDE] if s.len() == 1 and s[0].hi < 128
       let pair = s.len() == 2 and s[0].lo == s[0].hi and s[1].lo == s[1].hi and s[0].lo + 32 == s[1].lo and s[1].lo < 128
       if pair and s[0].lo & 32 == 0 then [s[1].lo + FOLD] else []
-    syntax.GROUP -> fixed(n.kids[0])
-    syntax.ALL:
+    syntax.Kind.Group -> fixed(n.kids[0])
+    syntax.Kind.All:
       var out: [Int] = []
       for k in n.kids:
         let f = fixed(k)
@@ -249,7 +249,7 @@ fn bytes_of(s: Str) -> [Int]:
 # Like `fixed`, but it may fit more than that: other letters than English in either case, where both take two bytes, such as `ж` and `Ж`
 fn near(n: syntax.Node) -> [Int]:
   match n.kind:
-    syntax.SET:
+    syntax.Kind.Set:
       let f = fixed(n)
       let s = n.set
       return f if not f.is_empty() or n.bytes or s.len() > 2 or s.is_empty()
@@ -262,8 +262,8 @@ fn near(n: syntax.Node) -> [Int]:
       let first = b[0] - a[0]
       return [a[0], a[1] + WIDE] if first == 0 and b[1] == a[1] + 1
       if first <= 1 and a[1] ^ b[1] == 32 then [a[0] + first * WIDE, (a[1] | 32) + FOLD] else []
-    syntax.GROUP -> near(n.kids[0])
-    syntax.ALL:
+    syntax.Kind.Group -> near(n.kids[0])
+    syntax.Kind.All:
       var out: [Int] = []
       for k in n.kids:
         let f = near(k)
@@ -283,7 +283,7 @@ fn cost(all: [[Int]]) -> Int:
 # Texts of which every match contains at least one. Empty if there are none.
 fn required(n: syntax.Node) -> [[Int]]:
   match n.kind:
-    syntax.TEXT | syntax.SET:
+    syntax.Kind.Text | syntax.Kind.Set:
       let f = near(n)
       return [f] if not f.is_empty()
       # Letters such as `\\p{Greek}` begin with a byte that is nowhere in most files.
@@ -291,21 +291,21 @@ fn required(n: syntax.Node) -> [[Int]]:
       return [] if s.is_empty() or n.bytes or s[0].lo < 128
       let first = bytes_of(syntax.utf8(s[0].lo))[0]
       [[first + (bytes_of(syntax.utf8(s[s.len() - 1].hi))[0] - first) * WIDE]]
-    syntax.GROUP -> required(n.kids[0])
-    syntax.REPEAT -> if n.least > 0 then required(n.kids[0]) else []
-    syntax.ANY:
+    syntax.Kind.Group -> required(n.kids[0])
+    syntax.Kind.Repeat -> if n.least > 0 then required(n.kids[0]) else []
+    syntax.Kind.Any:
       var out: [[Int]] = []
       for k in n.kids:
         let r = required(k)
         return [] if r.is_empty() or out.len() + r.len() > 64
         out.append!(r)
       out
-    syntax.ALL:
+    syntax.Kind.All:
       var best: [[Int]] = []
       var run: [Int] = []
       for i in 0..n.kids.len() + 1:
         # Of something that repeats, the first one belongs to what is before it, and the last one to what follows.
-        let again = i < n.kids.len() and n.kids[i].kind == syntax.REPEAT and n.kids[i].least > 0
+        let again = i < n.kids.len() and n.kids[i].kind is syntax.Kind.Repeat and n.kids[i].least > 0
         let f: [Int] = if again then near(n.kids[i].kids[0]) else if i < n.kids.len() then near(n.kids[i]) else []
         run.append!(f)
         continue if not f.is_empty() and not again

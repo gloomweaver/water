@@ -15,10 +15,6 @@ import pcre
 # With more needles than this, one look at each byte is quicker.
 const MANY = 12
 
-const NO = 0
-const YES = 1
-const MAYBE = 2
-
 struct Options:
   flags: syntax.Flags = syntax.Flags(lines: true, wide: true)
   size: Int = 200000
@@ -57,12 +53,12 @@ struct Regex:
     let n = engine.build(tree, names.len(), size)?
     let r = needle.required(tree)
     let found: [needle.Needle] = if r.len() <= MANY then r.map(x => needle.Needle.new(x)) else []
-    let exact = tree.kind == syntax.TEXT or r.len() == 1 and names.len() == 1 and needle.fixed(tree) == r[0]
-    let sure = exact or tree.kind == syntax.ANY and tree.kids.all k => not needle.fixed(k).is_empty()
+    let exact = tree.kind is syntax.Kind.Text or r.len() == 1 and names.len() == 1 and needle.fixed(tree) == r[0]
+    let sure = exact or tree.kind is syntax.Kind.Any and tree.kids.all k => not needle.fixed(k).is_empty()
     let k = tree.kids
     let last = k.len() - 1
     let unicode = last > 1 and k[0].n == syntax.WORD_START_HALF + syntax.UNICODE
-    let edges = last > 1 and k[0].kind == syntax.LOOK and k[last].kind == syntax.LOOK and (unicode or k[0].n == syntax.WORD_START_HALF) and k[last].n == k[0].n + 1
+    let edges = last > 1 and k[0].kind is syntax.Kind.Look and k[last].kind is syntax.Kind.Look and (unicode or k[0].n == syntax.WORD_START_HALF) and k[last].n == k[0].n + 1
     let whole = edges and found.len() == 1 and names.len() == 1 and needle.fixed(syntax.all_of(k[1..last])) == r[0]
     # Few texts are found sooner one after the other, and one in either case costs about as much as two others. Two bytes alone are in too many places.
     let cost = r.fold(0) (n, x) => n + if x.any(b => b & needle.FOLD != 0) then 2 else 1
@@ -145,19 +141,19 @@ struct Regex:
       return None if i < 0
       let c = self.alone(text, i)
       at = i + 1
-      continue if c == NO
+      continue if c == false
       let l = line_around(text, i, start)
-      return l if c == YES or self.matches(w!, text[l.from..self.bare(text, l)])
+      return l if c ?? self.matches(w!, text[l.from..self.bare(text, l)])
       start = l.to + 1
       at = start
     None
-  # Whether the needle at `i` is a word of its own. Letters outside of ASCII are for others to decide.
-  fn alone(self, text: Str, i: Int) -> Int:
+  # Whether the needle at `i` is a word of its own. None if letters outside of ASCII are next to it: then others decide.
+  fn alone(self, text: Str, i: Int) -> Bool?:
     let end = i + self.needle[0].bytes.len()
     let before = if i > 0 then Int(text[i - 1]) else 10
     let after = if end < text.len() then Int(text[end]) else 10
-    return NO if engine.is_word(before) or engine.is_word(after)
-    if self.unicode and (before > 127 or after > 127) then MAYBE else YES
+    return false if engine.is_word(before) or engine.is_word(after)
+    if self.unicode and (before > 127 or after > 127) then None else true
 
   # Where a line ends for the pattern: `\r` can belong to its end.
   fn bare(self, text: Str, l: Span) -> Int:
@@ -191,14 +187,14 @@ struct Regex:
       return found
     self.matches(w!, text[from..to])
   # The first match in what comes after `at`, as if the text began there
-  fn after(self, w: inout Work, text: Str, at: Int, c: cap pcre.Pcre) -> [Int]:
+  fn after(self, w: inout Work, text: Str, at: Int) -> [Int]:
     let p = self.pcre
     return self.ask(w!, p, text, at, at, 1) if p is pcre.Pattern
     let g = self.span(w!, text[at..], 0)
     if g.is_empty() then g else [g[0] + at, g[1] + at]
 
   # Where the first match from `from` on and its groups start and end. Empty if there is none.
-  fn groups(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
+  fn groups(self, w: inout Work, text: Str, from: Int) -> [Int]:
     let p = self.pcre
     if p is pcre.Pattern:
       let base = w.base
@@ -211,14 +207,14 @@ struct Regex:
       let i = self.needle[0].find(text, at)
       return [] if i < 0
       let c = self.alone(text, i)
-      return [i, i + self.needle[0].bytes.len()] if c == YES
-      break if c == MAYBE
+      return [i, i + self.needle[0].bytes.len()] if c == true
+      break if c is None
       at = i + 1
     return [] if w.dfa.find!(self.nfa, text, from, true, false) == engine.NONE
     w.matcher.find!(self.nfa, text, from, text.len(), false)
 
   # Only where it starts and ends
-  fn span(self, w: inout Work, text: Str, from: Int, c: cap pcre.Pcre) -> [Int]:
+  fn span(self, w: inout Work, text: Str, from: Int) -> [Int]:
     let g = self.groups(w!, text, from)
     if g.is_empty() then g else [g[0], g[1]]
 
@@ -314,6 +310,5 @@ test "lines of a long text" (places: [Int], kind: Int):
   let pattern = ["[xé][x9]", "\\b[z9]$", "^$", "\\w[z9]\\b"][(kind % 4 + 4) % 4]
   let re = build(pattern, Options())?
   assert re.needle.is_empty()
-  var w = re.work(pcre.Missing())
   let want = ls.filter l => lines(pattern, l + "\n") != "" or l == "" and pattern == "^$"
   assert lines(pattern, ls.join("\n")) == want.join("|")

@@ -54,36 +54,31 @@ struct Nfa:
         let before = self.before(text, i)
         let after = self.after(text, i)
         # Between the bytes of a character, or next to what is not UTF-8, there is no such place.
-        return false if k == syntax.NOT_WORD and (before == BROKEN or after == BROKEN)
-        return false if k == syntax.WORD_START_HALF and before == BROKEN or k == syntax.WORD_END_HALF and after == BROKEN
-        fits(k, before == YES, after == YES)
+        return false if k == syntax.NOT_WORD and (before is None or after is None)
+        return false if k == syntax.WORD_START_HALF and before is None or k == syntax.WORD_END_HALF and after is None
+        fits(k, before ?? false, after ?? false)
 
-  # Whether a word's character comes next
-  fn after(self, text: Str, i: Int) -> Int:
-    return NO if i >= text.len()
+  # Whether a word's character comes next, or None if what comes is not UTF-8
+  fn after(self, text: Str, i: Int) -> Bool?:
+    return false if i >= text.len()
     let c = Int(text[i])
-    return yes(is_word(c)) if c < 128
+    return is_word(c) if c < 128
     let n = if c >= 0xf0 then 4 else if c >= 0xe0 then 3 else 2
     let cs = syntax.chars(text[i..min(i + n, text.len())]) else:
-      return BROKEN
-    yes(ranges.has(self.words, cs[0]))
+      return None
+    ranges.has(self.words, cs[0])
   # Whether one is before `i`
-  fn before(self, text: Str, i: Int) -> Int:
-    return NO if i == 0
+  fn before(self, text: Str, i: Int) -> Bool?:
+    return false if i == 0
     let c = Int(text[i - 1])
-    return yes(is_word(c)) if c < 128
+    return is_word(c) if c < 128
     var from = i - 1
     while from > 0 and from > i - 4 and Int(text[from]) & 0xc0 == 0x80:
       from -= 1
     let cs = syntax.chars(text[from..i]) else:
-      return BROKEN
-    yes(ranges.has(self.words, cs[cs.len() - 1]))
+      return None
+    ranges.has(self.words, cs[cs.len() - 1])
 
-const NO = 0
-const YES = 1
-const BROKEN = 2
-fn yes(b: Bool) -> Int:
-  if b then YES else NO
 fn is_word(c: Int) -> Bool:
   c >= 97 and c <= 122 or c >= 65 and c <= 90 or c >= 48 and c <= 57 or c == 95
 fn fits(place: Int, before: Bool, after: Bool) -> Bool:
@@ -109,33 +104,33 @@ struct Builder:
     self.work += 1
     return TooBig() if self.nfa.states.len() > self.most or self.work > self.most * 20 or self.nfa.steps.len() > self.most * 3
     match n.kind:
-      syntax.EMPTY -> next
-      syntax.TEXT:
+      syntax.Kind.Empty -> next
+      syntax.Kind.Text:
         var to = next
         let last = n.text.len() - 1
         for i in 0..last + 1:
           let c = Int(n.text[if self.back then i else last - i])
           to = self.step!([Step(lo: c, hi: c, to: to)])
         to
-      syntax.SET -> if n.bytes then self.step!(n.set.map r => Step(lo: r.lo, hi: r.hi, to: next)) else self.characters!(n.set, next)
-      syntax.LOOK:
+      syntax.Kind.Set -> if n.bytes then self.step!(n.set.map r => Step(lo: r.lo, hi: r.hi, to: next)) else self.characters!(n.set, next)
+      syntax.Kind.Look:
         self.nfa.places = true
         if n.n >= syntax.WORD + syntax.UNICODE:
           self.nfa.unicode_words = true
         self.nfa.add!(State(kind: PLACE, first: next, count: n.n))
-      syntax.GROUP:
+      syntax.Kind.Group:
         return self.part!(n.kids[0], next) if self.back
         let end = self.nfa.add!(State(kind: SAVE, first: next, count: n.n * 2 + 1))
         let inner = self.part!(n.kids[0], end)?
         self.nfa.add!(State(kind: SAVE, first: inner, count: n.n * 2))
-      syntax.ALL:
+      syntax.Kind.All:
         var to = next
         let last = n.kids.len() - 1
         for i in 0..last + 1:
           let k = if self.back then i else last - i
           to = self.part!(n.kids[k], to)?
         to
-      syntax.ANY:
+      syntax.Kind.Any:
         var to = self.part!(n.kids[n.kids.len() - 1], next)?
         for i in 1..n.kids.len():
           let one = self.part!(n.kids[n.kids.len() - 1 - i], next)?
@@ -189,8 +184,7 @@ struct Builder:
       for x in s:
         to = self.step!([Step(lo: x.lo, hi: x.hi, to: to)])
       out = if out < 0 then to else self.nfa.add!(State(kind: SPLIT, first: to, count: out))
-    if out >= 0 and single.is_empty():
-      return out
+    return out if out >= 0 and single.is_empty()
     let one = self.step!(single)
     if out < 0 then one else self.nfa.add!(State(kind: SPLIT, first: one, count: out))
   # The sequences from `from` to `to`, which have the same bytes before `at`
@@ -213,19 +207,19 @@ struct Builder:
 
 fn may_be_empty(n: syntax.Node) -> Bool:
   match n.kind:
-    syntax.TEXT | syntax.SET -> false
-    syntax.ALL -> n.kids.all k => may_be_empty(k)
-    syntax.ANY -> n.kids.any k => may_be_empty(k)
-    syntax.GROUP -> may_be_empty(n.kids[0])
-    syntax.REPEAT -> n.least == 0 or may_be_empty(n.kids[0])
+    syntax.Kind.Text | syntax.Kind.Set -> false
+    syntax.Kind.All -> n.kids.all(may_be_empty)
+    syntax.Kind.Any -> n.kids.any(may_be_empty)
+    syntax.Kind.Group -> may_be_empty(n.kids[0])
+    syntax.Kind.Repeat -> n.least == 0 or may_be_empty(n.kids[0])
     _ -> true
 # Whether every match begins at the start of the text. Then a search need not look further, however long the text is.
 fn only_at_start(n: syntax.Node) -> Bool:
   match n.kind:
-    syntax.LOOK -> n.n == syntax.START
-    syntax.ALL -> n.kids.len() > 0 and only_at_start(n.kids[0])
-    syntax.ANY -> n.kids.len() > 0 and n.kids.all k => only_at_start(k)
-    syntax.GROUP -> only_at_start(n.kids[0])
+    syntax.Kind.Look -> n.n == syntax.START
+    syntax.Kind.All -> n.kids.len() > 0 and only_at_start(n.kids[0])
+    syntax.Kind.Any -> n.kids.len() > 0 and n.kids.all(only_at_start)
+    syntax.Kind.Group -> only_at_start(n.kids[0])
     _ -> false
 fn choice(body: Int, next: Int, greedy: Bool) -> State:
   if greedy then State(kind: SPLIT, first: body, count: next) else State(kind: SPLIT, first: next, count: body)
@@ -279,9 +273,6 @@ fn build(tree: syntax.Node, groups: Int, most: Int) -> Nfa | TooBig:
   # Each state has room for the places of all groups while `Matcher` runs.
   return TooBig() if nfa.states.len() * groups > most * 50
   nfa
-
-fn word_range(lo: Int, hi: Int) -> ranges.Range:
-  ranges.Range(lo: lo, hi: hi)
 
 # The same pattern for a search that begins at the end of a match and looks for its start
 fn build_back(tree: syntax.Node, most: Int) -> Nfa | TooBig:
@@ -439,9 +430,7 @@ struct Dfa:
   near: Bool = false  # whether `find_line` found the last match soon
 
   fn new(n: Nfa, back: Bool) -> Dfa:
-    var edge: [Bool] = []
-    for _ in 0..257:
-      edge.push!(false)
+    var edge = [false].repeat(257)
     for s in n.steps:
       edge[s.lo] = true
       edge[s.hi + 1] = true
@@ -773,13 +762,7 @@ struct Threads:
   slots: [Int]
 
   fn new(states: Int, width: Int) -> Threads:
-    var place: [Int] = []
-    var slots: [Int] = []
-    for _ in 0..states:
-      place.push!(0)
-    for _ in 0..states * width:
-      slots.push!(-1)
-    Threads(place: place, slots: slots)
+    Threads(place: [0].repeat(states), slots: [-1].repeat(states * width))
   fn has(self, s: Int) -> Bool:
     let p = self.place[s]
     p < self.order.len() and self.order[p] == s

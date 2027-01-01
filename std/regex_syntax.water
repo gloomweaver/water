@@ -3,14 +3,15 @@
 # Reads a pattern into a tree, for `std.regex`.
 import std.regex_sets as ranges
 
-const EMPTY = 0
-const TEXT = 1  # `text`
-const SET = 2  # one character of `set`, or one byte if `bytes`
-const LOOK = 3  # nothing, but only at certain places: `n` says which
-const REPEAT = 4  # `kids[0]`, from `least` to `most` times. `most` is -1 if there is no limit.
-const GROUP = 5  # `kids[0]`, remembered as group `n`
-const ALL = 6  # one after the other
-const ANY = 7  # one of them, the first that fits
+enum Kind:
+  Empty
+  Text  # `text`
+  Set  # one character of `set`, or one byte if `bytes`
+  Look  # nothing, but only at certain places: `n` says which
+  Repeat  # `kids[0]`, from `least` to `most` times. `most` is -1 if there is no limit.
+  Group  # `kids[0]`, remembered as group `n`
+  All  # one after the other
+  Any  # one of them, the first that fits
 
 const START = 0
 const END = 1
@@ -28,7 +29,7 @@ const WORD_END_HALF = 11
 const UNICODE = 8
 
 struct Node:
-  kind: Int
+  kind: Kind
   text: Str = ""
   set: [ranges.Range] = []
   bytes: Bool = false
@@ -115,22 +116,22 @@ fn all_of(kids: [Node]) -> Node:
   var out: [Node] = []
   for k in kids:
     let n = out.len()
-    if k.kind == TEXT and n > 0 and out[n - 1].kind == TEXT:
+    if k.kind is Kind.Text and n > 0 and out[n - 1].kind is Kind.Text:
       out[n - 1].text += k.text
-    else if k.kind == ALL:
+    else if k.kind is Kind.All:
       out.append!(k.kids)
-    else if k.kind != EMPTY:
+    else if k.kind != Kind.Empty:
       out.push!(k)
-  return Node(kind: EMPTY) if out.is_empty()
-  if out.len() == 1 then out[0] else Node(kind: ALL, kids: out)
+  return Node(kind: Kind.Empty) if out.is_empty()
+  if out.len() == 1 then out[0] else Node(kind: Kind.All, kids: out)
 fn any_of(kids: [Node]) -> Node:
-  if kids.len() == 1 then kids[0] else Node(kind: ANY, kids: kids)
+  if kids.len() == 1 then kids[0] else Node(kind: Kind.Any, kids: kids)
 fn text(s: Str) -> Node:
-  Node(kind: TEXT, text: s)
+  Node(kind: Kind.Text, text: s)
 fn set(rs: [ranges.Range], bytes: Bool) -> Node:
-  Node(kind: SET, set: rs, bytes: bytes)
+  Node(kind: Kind.Set, set: rs, bytes: bytes)
 fn look(n: Int) -> Node:
-  Node(kind: LOOK, n: n)
+  Node(kind: Kind.Look, n: n)
 
 const NEST = 250
 
@@ -205,7 +206,7 @@ struct Reader:
           return self.too_deep() if self.depth > NEST
         else:
           self.tall = 0
-          let one = self.repeats!(Node(kind: EMPTY))?
+          let one = self.repeats!(Node(kind: Kind.Empty))?
           cur.add!(one, self.tall)
       else if c == END_OF_TEXT or c == 41:
         cur.end_way!()
@@ -218,7 +219,7 @@ struct Reader:
         self.depth -= 1
         self.tall = cur.tall + 1
         return self.too_deep() if self.tall > NEST
-        let one = if cur.n < 0 then inner else Node(kind: GROUP, n: cur.n, kids: [inner])
+        let one = if cur.n < 0 then inner else Node(kind: Kind.Group, n: cur.n, kids: [inner])
         let item = self.repeats!(one)?
         cur = outer
         cur.add!(item, self.tall)
@@ -229,7 +230,6 @@ struct Reader:
         self.tall = 0
         let item = self.repeats!(one)?
         cur.add!(item, self.tall)
-    Node(kind: EMPTY)
   fn too_deep(self) -> Bad:
     Bad(msg: "exceeds the nest limit of 250", at: self.at)
 
@@ -252,22 +252,18 @@ struct Reader:
       else if c == 123:
         self.at += 1
         self.blanks!()
-        if self.here() == END_OF_TEXT:
-          return Bad(msg: "unclosed counted repetition", at: from)
+        return Bad(msg: "unclosed counted repetition", at: from) if self.here() == END_OF_TEXT
         let a = self.number!()
         self.blanks!()
-        if a == -1:
-          return Bad(msg: "repetition quantifier expects a valid decimal", at: self.at)
+        return Bad(msg: "repetition quantifier expects a valid decimal", at: self.at) if a == -1
         least = a
         most = a
         if self.eat!(","):
           self.blanks!()
           most = self.number!()
           self.blanks!()
-        if not self.eat!("}}"):
-          return Bad(msg: "unclosed counted repetition", at: from)
-        if most != -1 and most < least:
-          return Bad(msg: "invalid repetition count range, the start must be <= the end", at: from)
+        return Bad(msg: "unclosed counted repetition", at: from) if not self.eat!("}}")
+        return Bad(msg: "invalid repetition count range, the start must be <= the end", at: from) if most != -1 and most < least
         if least > 100000 or most > 100000:
           return Bad(msg: "the repetition count is too large", at: from)
       else:
@@ -276,7 +272,7 @@ struct Reader:
       let lazy = self.eat!("?")
       self.tall += 1
       return self.too_deep() if self.tall > NEST
-      it = Node(kind: REPEAT, least: least, most: most, greedy: lazy == self.flags.swap, kids: [it])
+      it = Node(kind: Kind.Repeat, least: least, most: most, greedy: lazy == self.flags.swap, kids: [it])
     it
   fn number(self: inout Self) -> Int:
     return -1 if not is_digit(self.here())
@@ -308,8 +304,7 @@ struct Reader:
     if self.flags.case:
       let s = ranges.fold(ranges.one(c), self.flags.unicode)
       # `Š` and `š` are next to each other, so they are one range.
-      if s.len() > 1 or s[0].lo != s[0].hi:
-        return set(s, not self.flags.unicode)
+      return set(s, not self.flags.unicode) if s.len() > 1 or s[0].lo != s[0].hi
     text(utf8(c))
 
   # After the `(` of a group. False if it only changes flags, as in `(?i)`.
@@ -321,8 +316,7 @@ struct Reader:
       return true
     let a = self.here()
     let b = self.peek(1)
-    if a == 61 or a == 33 or a == 60 and (b == 61 or b == 33):
-      return Bad(msg: "look-around, including look-ahead and look-behind, is not supported", at: from)
+    return Bad(msg: "look-around, including look-ahead and look-behind, is not supported", at: from) if a == 61 or a == 33 or a == 60 and (b == 61 or b == 33)
     if a == 60 or a == 80 and b == 60:
       self.at += if a == 80 then 2 else 1
       let name = self.name!()?
@@ -353,7 +347,8 @@ struct Reader:
       let c = self.next!()
       count += 1
       match c:
-        105 -> self.set_case!(on)
+        105:
+          self.flags.case = on
         109:
           self.flags.lines = on
         115:
@@ -380,14 +375,11 @@ struct Reader:
           return Bad(msg: "unclosed group", at: from)
         _:
           return Bad(msg: "unrecognized flag", at: at)
-  fn set_case(self: inout Self, on: Bool):
-    self.flags.case = on
 
   # After a backslash
   fn escape(self: inout Self, from: Int) -> Node | Bad:
     let c = self.here()
-    if c == END_OF_TEXT:
-      return Bad(msg: "incomplete escape sequence, reached end of pattern prematurely", at: from)
+    return Bad(msg: "incomplete escape sequence, reached end of pattern prematurely", at: from) if c == END_OF_TEXT
     let more = if self.flags.wide then UNICODE else 0
     self.at += 1
     match c:
@@ -404,8 +396,7 @@ struct Reader:
         let s = self.class_escape!(c, from)?
         return set(s.set, not self.flags.unicode) if s.found
         let x = self.char_escape!(c, from)?
-        if x.byte and not self.flags.unicode and x.c > 127:
-          return text(byte(x.c))
+        return text(byte(x.c)) if x.byte and not self.flags.unicode and x.c > 127
         self.letter(x.c, from)?
   # `\\d` and others that stand for a set, if `c` is one of them
   fn class_escape(self: inout Self, c: Int, from: Int) -> Escaped | Bad:
@@ -417,8 +408,7 @@ struct Reader:
       else:
         s = named_class(if low == 100 then "digit" else if low == 115 then "space" else "word") ?? []
     else if low == 112:
-      if not self.flags.unicode:
-        return Bad(msg: "Unicode not allowed here", at: from)
+      return Bad(msg: "Unicode not allowed here", at: from) if not self.flags.unicode
       var not_ = false
       var name = ""
       if self.eat!("{{"):
@@ -511,8 +501,7 @@ struct Reader:
       var lo = Letter(c: c)
       if c == 92:
         let e = self.here()
-        if e == END_OF_TEXT:
-          return Bad(msg: "unclosed character class", at: from)
+        return Bad(msg: "unclosed character class", at: from) if e == END_OF_TEXT
         self.at += 1
         let s = self.class_escape!(e, at)?
         if s.found:
@@ -532,8 +521,7 @@ struct Reader:
           let e = self.next!()
           hi = self.char_escape!(e, at2)?
         return Bad(msg: "invalid character class range, the start must be <= the end", at: at) if hi.c < lo.c
-      if not self.flags.unicode and hi.c > 127 and not hi.byte:
-        return Bad(msg: "Unicode not allowed here", at: at)
+      return Bad(msg: "Unicode not allowed here", at: at) if not self.flags.unicode and hi.c > 127 and not hi.byte
       let r = [ranges.Range(lo: lo.c, hi: hi.c)]
       sum.append!(if self.flags.case then ranges.fold(r, self.flags.unicode) else r)
     self.depth -= 1
@@ -563,8 +551,7 @@ struct Letter:
   byte: Bool = false
 
 fn scalar(n: Int, byte: Bool, from: Int) -> Letter | Bad:
-  if n > ranges.MAX or n >= 0xd800 and n < 0xe000:
-    return Bad(msg: "hexadecimal literal is not a Unicode scalar value", at: from)
+  return Bad(msg: "hexadecimal literal is not a Unicode scalar value", at: from) if n > ranges.MAX or n >= 0xd800 and n < 0xe000
   Letter(c: n, byte: byte)
 
 fn combine(left: [ranges.Range], right: [ranges.Range], op: Int) -> [ranges.Range]:
@@ -613,10 +600,10 @@ fn read(pattern: Str, flags: Flags) -> Pattern | Bad:
 # The tree without the byte or character `c`: sets lose it, and a text with it is an error.
 fn never(n: Node, c: Int) -> Node | Bad:
   var out = n
-  if n.kind == TEXT and n.text.contains(byte(c)):
+  if n.kind is Kind.Text and n.text.contains(byte(c)):
     let name = if c == 10 then "\\n" else if c == 13 then "\\r" else "\\0"
     return Bad(msg: "the literal \"{name}\" is not allowed in a regex", at: -1)
-  if n.kind == SET and ranges.has(n.set, c):
+  if n.kind is Kind.Set and ranges.has(n.set, c):
     out.set = ranges.without(n.set, ranges.one(c))
   for i in 0..n.kids.len():
     out.kids[i] = never(n.kids[i], c)?

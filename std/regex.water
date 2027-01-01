@@ -27,6 +27,7 @@
 
 import std.regex_engine as engine
 import std.regex_needle as needle
+import std.regex_sets as ranges
 import std.regex_syntax as syntax
 import std.regex_words as words
 
@@ -187,7 +188,7 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   let ahead = if small then table(n, false) else None
   let behind = if ahead is engine.Dfa then table(back, true) else None
   # If a match can only be at the start, the rest of the text says nothing.
-  let need: [[Int]] = if only_first(p.tree) then [] else needle.required(p.tree)
+  let need: [[Int]] = if engine.only_at_start(p.tree) then [] else needle.required(p.tree)
   let only: [Int] = if need.len() == 1 then need[0] else []
   # Several texts, of which every match contains one
   let many = if need.len() > 1 then words.new(need) else ""
@@ -223,15 +224,13 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
     if p.names.len() > 1:
       put_nfa(out!, head!, n)
   else:
-    for _ in 0..16:
-      head.push!(0)
+    head.append!([0].repeat(16))
     put_nfa(out!, head!, n)
     put_nfa(out!, head!, back)
     for r in n.words:
       put(out!, r.lo, 4)
       put(out!, r.hi, 4)
-  while head.len() < WORD_RANGES:
-    head.push!(0)
+  head.append!([0].repeat(WORD_RANGES - head.len()))
   head.push!(n.words.len())
   head.push!(many.len())
   var start: [U8] = []
@@ -255,8 +254,8 @@ fn table(n: engine.Nfa, back: Bool) -> engine.Dfa?:
 
 # The bytes that each match begins with, as a needle has them
 fn leading(n: syntax.Node) -> [Int]:
-  return leading(n.kids[0]) if n.kind == syntax.GROUP
-  return needle.near(n) if n.kind != syntax.ALL
+  return leading(n.kids[0]) if n.kind is syntax.Kind.Group
+  return needle.near(n) if n.kind != syntax.Kind.All
   var out: [Int] = []
   for k in n.kids:
     let f = needle.near(k)
@@ -264,26 +263,18 @@ fn leading(n: syntax.Node) -> [Int]:
     out.append!(f)
   out
 
-# Whether each match begins where the text does
-fn only_first(n: syntax.Node) -> Bool:
-  match n.kind:
-    syntax.LOOK -> n.n == syntax.START
-    syntax.GROUP -> only_first(n.kids[0])
-    syntax.ANY -> n.kids.all(only_first)
-    syntax.ALL -> n.kids.len() > 0 and only_first(n.kids[0])
-    _ -> false
 # Whether each match begins with one of these
 fn leads(n: syntax.Node, need: [[Int]]) -> Bool:
   match n.kind:
-    syntax.GROUP -> leads(n.kids[0], need)
-    syntax.ANY -> n.kids.all k => leads(k, need)
+    syntax.Kind.Group -> leads(n.kids[0], need)
+    syntax.Kind.Any -> n.kids.all k => leads(k, need)
     _:
       let first = leading(n)
       return true if need.any x => first.len() >= x.len() and first[0..x.len()] == x
-      if n.kind == syntax.ALL and n.kids.len() > 0:
+      if n.kind is syntax.Kind.All and n.kids.len() > 0:
         # What only looks at the place before it takes nothing.
         for k in n.kids:
-          return leads(k, need) if k.kind != syntax.LOOK
+          return leads(k, need) if k.kind != syntax.Kind.Look
       false
 
 fn put(out: inout [U8], n: Int, bytes: Int):
@@ -565,7 +556,7 @@ fn plan(code: Str, groups: Bool, len: Int) -> Plan:
     p.back = automaton(code, 24, next)
     let words = next + p.back.states.len() * 5 + p.back.steps.len() * 4
     for i in 0..get4(code, WORD_RANGES * 4):
-      p.nfa.words.push!(engine.word_range(get4(code, words + i * 8), get4(code, words + i * 8 + 4)))
+      p.nfa.words.push!(ranges.Range(lo: get4(code, words + i * 8), hi: get4(code, words + i * 8 + 4)))
   p
 
 fn automaton(code: Str, head: Int, from: Int) -> engine.Nfa:
@@ -742,8 +733,8 @@ fn bytes_before(s: Str, chars: Int) -> Int:
 # Whether each match has the group
 fn always(n: syntax.Node, group: Int) -> Bool:
   match n.kind:
-    syntax.GROUP -> n.n == group or always(n.kids[0], group)
-    syntax.ALL -> n.kids.any k => always(k, group)
-    syntax.ANY -> n.kids.all k => always(k, group)
-    syntax.REPEAT -> n.least > 0 and always(n.kids[0], group)
+    syntax.Kind.Group -> n.n == group or always(n.kids[0], group)
+    syntax.Kind.All -> n.kids.any k => always(k, group)
+    syntax.Kind.Any -> n.kids.all k => always(k, group)
+    syntax.Kind.Repeat -> n.least > 0 and always(n.kids[0], group)
     _ -> false
