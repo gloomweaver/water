@@ -5,6 +5,8 @@ breaks none.
 
 ## Unreleased
 
+* **Editors repair `E135` in `main`:** where a capability asks for more than `project.water` allows, `Limit to ...` writes what it allows.
+
 **Fixed:**
 
 * Editors know the names of `project.water`: `project.` suggests its capabilities, which also show their text and lead to their line there, and `import` suggests `project`.
