@@ -4173,7 +4173,7 @@ void *rt_cb_find(int64_t site, const char *pos) {
   rt_fail(pos, m, strlen(m)); return 0;
 }
 void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is null", 22); }
-// ---- SHA-256 with the instructions of the processor
+// ---- SHA-256 and SHA-512 with the instructions of the processor
 
 #if defined(__aarch64__) && defined(__clang__)
 #include <arm_neon.h>
@@ -4256,6 +4256,7 @@ int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) {
   if (x == 1 || s->n < 64) return 0;
   sha256_block(h, (const uint8_t *)s->p, k); return 1;
 }
+// The same for SHA-512, but for all whole blocks of 128 bytes in `s`. Gives how many bytes that was.
 int64_t rt_sha512(uint64_t *h, Str *s, uint64_t *k) {
   static _Atomic int known;  // 1 no, 2 yes
   int x = atomic_load_explicit(&known, memory_order_relaxed);
