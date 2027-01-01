@@ -5623,172 +5623,207 @@ fn giver(g: Gen, s: [Giver], need: [Int], callee: Str, pos: Pos) -> Int | Error:
 # that one; otherwise its bindings give one capability each. Like a name, a binding is seen only by calls with the same hygiene mark.
 # `to` is where the parameter is declared, if the callee is known.
 fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | Error:
-  let asks = replace(g.asks!, false)
-  let deep = replace(g.deep!, false)
-  let to_fun = replace(g.for_call!, -1)
   let need = g.ts.caps(t)
   var from: [Name?] = []
   for _ in need:
     from.push!(None)
-  var hidden: [Str] = []
-  var level = g.top
-  var sealed = false
-  while true:
-    var end = g.fs[level].locals.len()
-    var b = g.fs[level].blocks.len()
-    while b >= 0:
-      b -= 1
-      let start = if b < 0 then 0 else g.fs[level].blocks[b]
-      var s: [Giver] = []
-      var i = end - 1
-      while i >= start:
-        if g.fs[level].locals[i].mark == g.call_mark and not hidden.contains(g.fs[level].locals[i].name):
-          let l = g.fs[level].locals[i]
-          hidden.push!(l.name)
-          if l.gives and not (deep and l.shut) and (not l.name.starts_with("$") or p.settled or need.any(n => g.ts.wider(l.t, n))):
-            s.push!(Giver(name: Name(s: l.name, mark: l.mark, pos: pos), t: l.t))
-        i -= 1
-      end = start
-      let left = still_missing(need, from)
-      if not left.is_empty() and not s.is_empty():
-        let whole = giver(g, s, left, callee, pos)?
-        for k in 0..need.len():
-          if not from[k].has_value():
-            var at = whole
-            if at < 0:
-              at = giver(g, s, [need[k]], callee, pos)?
-            if at >= 0:
-              from[k] = s[at].name
-    let outer = g.fs[level].outer
-    if outer is emit.Outer.No or outer is emit.Outer.ByVal:
-      sealed = outer is emit.Outer.ByVal
-      break
-    level -= 1
-  var none = still_missing(need, from)
+  let fun = replace(g.for_call!, -1)
+  let asks = replace(g.asks!, false)
+  let deep = replace(g.deep!, false)
+  var s = Search(need: need, from: from, callee: callee, fun: fun, asks: asks, deep: deep, pos: pos)
+  look_around(g!, p, s!)?
+  var none = s.missing()
   if not none.is_empty():
-    for l in g.fs[g.top].locals:
-      let more = if l.gives then g.ts.too_much(l.t, none[0]) else ""
-      if more != "" and to_fun >= 0:
-        g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: none[0], from: l.at, name: l.name, have: l.t))
-      return fail("E134", pos, "`{callee}` cannot use `{l.name}`" + (if l.at.line > 0 then " from {spot(p, l.at)}" else "") + ": " + more) if more != ""
+    too_narrow(g!, p, s, none[0])?
     if is_open(g, p, g.fs[g.top].env.module) and not none.any(x => not is_root(g, x)):
       for x in none:
         let why = refused(g!, p, "app", x)?
         return fail("E135", pos, "this program may not use `{g.ts.show(x)}`; {why}") if why != ""
       none = []
-  if not none.is_empty() and not sealed and in_test(g) and p.marks.has(prog.FAKES):
-    var ready = true
-    for i in 0..need.len():
-      if not from[i].has_value():
-        let k = prog.STANDS.position(x => x.of == g.ts.all[need[i]].id) else:
-          continue
-        ready = has_fake(g!, k, callee) and ready
-        from[i] = given_fake(k)
-    none = still_missing(need, from)
+  if not none.is_empty() and not s.sealed and in_test(g) and p.marks.has(prog.FAKES):
+    let ready = stand_ins(g!, s!)
+    none = s.missing()
     if none.is_empty() and not ready:
       # Only for the types: this code is thrown away.
-      let s = g.slot!(8 * need.len())
-      g.origin.set!(s, need.map(x => [0]))
-      return if g.ts.kind(t) == CAP then V(t: t, r: s) else g.val(t, s, 0)
-  if not none.is_empty() and asks and not sealed and not none.any(x => g.is_id(x, "::Scope")) and g.call_mark == 0 and g.fs[level].fun >= 0:
-    for k in level..g.top + 1:
-      for l in g.fs[k].locals:
-        for x in none:
-          continue if not l.gives or l.name.starts_with("$")
-          let more = g.ts.too_much(l.t, x)
-          if more != "":
-            g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: x, from: l.at, name: l.name, have: l.t))
-          return fail("E134", pos, "`{callee}` cannot use `{l.name}` from {spot(p, l.at)}: " + more) if more != ""
-          return fail("E108", pos, "`{callee}` needs `{g.ts.show(x)}`, and `{l.name}` from {spot(p, l.at)} is hidden here by another `{l.name}`") if g.ts.covers(l.t, x)
-    for x in none:
-      g.wants.push!(emit.Want(fun: g.fs[level].fun, t: x, to: to_fun, pos: pos))
-    # This round is thrown away, so any value will do.
-    g.origin.set!("0", need.map(_ => [0]))
-    return V(t: t, r: "0")
-  if not none.is_empty() and to_fun >= 0 and not sealed:
-    let by = g.fs[level].owner
-    let fixed = by >= 0 and g.fs[level].fun < 0 and p.funs[by].name.s != "main"
+      let room = g.slot!(8 * need.len())
+      g.origin.set!(room, need.map(x => [0]))
+      return if g.ts.kind(t) == CAP then V(t: t, r: room) else g.val(t, room, 0)
+  if not none.is_empty():
+    if s.asks and not s.sealed and not none.any(x => g.is_id(x, "::Scope")) and g.call_mark == 0 and g.fs[s.level].fun >= 0:
+      ask_callers(g!, p, s, none)?
+      # This round is thrown away, so any value will do.
+      g.origin.set!("0", need.map(_ => [0]))
+      return V(t: t, r: "0")
+    return not_given(g!, p, s, none)
+  let of_system = s.missing()
+  if of_system.is_empty():
+    note_given(g!, s, t, to)
+  else if of_system.len() == need.len():
+    return from_system(g!, p, t, pos)
+  if g.ts.kind(t) == CAP:
+    let v = variable(g!, p, s.from[0].expect("a binding"))?
+    return g.project!(p, v, t)
+  put_together(g!, p, t, s)
+
+# The search for what a call leaves out
+struct Search:
+  need: [Int]  # the capabilities
+  from: [Name?]  # the binding that gives each, as far as one was found
+  callee: Str
+  fun: Int  # the function that is called, or -1 if nobody knows which
+  asks: Bool  # whether the function around the call may ask its own callers
+  deep: Bool  # whether it is for a function further down
+  pos: Pos
+  level: Int = 0  # the outermost function in `Gen.fs` that the call can take something from
+  sealed: Bool = false  # whether that one is a function value, which gets nothing from outside
+
+  fn missing(self) -> [Int]:
+    var out = []
+    for i in 0..self.need.len():
+      if not self.from[i].has_value():
+        out.push!(self.need[i])
+    out
+
+# Looks for bindings from the inside out, block by block.
+fn look_around(g: inout Gen, p: Prog, s: inout Search) -> () | Error:
+  var hidden: [Str] = []
+  s.level = g.top
+  while true:
+    var end = g.fs[s.level].locals.len()
+    var b = g.fs[s.level].blocks.len()
+    while b >= 0:
+      b -= 1
+      let start = if b < 0 then 0 else g.fs[s.level].blocks[b]
+      var givers: [Giver] = []
+      var i = end - 1
+      while i >= start:
+        if g.fs[s.level].locals[i].mark == g.call_mark and not hidden.contains(g.fs[s.level].locals[i].name):
+          let l = g.fs[s.level].locals[i]
+          hidden.push!(l.name)
+          if l.gives and not (s.deep and l.shut) and (not l.name.starts_with("$") or p.settled or s.need.any(n => g.ts.wider(l.t, n))):
+            givers.push!(Giver(name: Name(s: l.name, mark: l.mark, pos: s.pos), t: l.t))
+        i -= 1
+      end = start
+      let left = s.missing()
+      if not left.is_empty() and not givers.is_empty():
+        let whole = giver(g, givers, left, s.callee, s.pos)?
+        for k in 0..s.need.len():
+          if not s.from[k].has_value():
+            let at = if whole >= 0 then whole else giver(g, givers, [s.need[k]], s.callee, s.pos)?
+            if at >= 0:
+              s.from[k] = givers[at].name
+    let outer = g.fs[s.level].outer
+    if outer is emit.Outer.No or outer is emit.Outer.ByVal:
+      s.sealed = outer is emit.Outer.ByVal
+      return ()
+    s.level -= 1
+
+# An error if a binding of this function has the capability `x`, but with a limit that is too narrow
+fn too_narrow(g: inout Gen, p: Prog, s: Search, x: Int) -> () | Error:
+  for l in g.fs[g.top].locals:
+    let more = if l.gives then g.ts.too_much(l.t, x) else ""
+    if more != "" and s.fun >= 0:
+      g.missed.push!(emit.Missed(pos: s.pos, to: s.fun, t: x, from: l.at, name: l.name, have: l.t))
+    return fail("E134", s.pos, "`{s.callee}` cannot use `{l.name}`" + (if l.at.line > 0 then " from {spot(p, l.at)}" else "") + ": " + more) if more != ""
+  ()
+
+# In a test, `test.fs` and the like stand in for what is missing. False if one of them is not there yet.
+fn stand_ins(g: inout Gen, s: inout Search) -> Bool:
+  var ready = true
+  for i in 0..s.need.len():
+    if not s.from[i].has_value():
+      let k = prog.STANDS.position(x => x.of == g.ts.all[s.need[i]].id) else:
+        continue
+      ready = has_fake(g!, k, s.callee) and ready
+      s.from[i] = given_fake(k)
+  ready
+
+# Makes the function around the call ask its callers for the capabilities in `none`. An error if it has one of them that the call can't see.
+fn ask_callers(g: inout Gen, p: Prog, s: Search, none: [Int]) -> () | Error:
+  for k in s.level..g.top + 1:
+    for l in g.fs[k].locals:
+      for x in none:
+        continue if not l.gives or l.name.starts_with("$")
+        let more = g.ts.too_much(l.t, x)
+        if more != "":
+          g.missed.push!(emit.Missed(pos: s.pos, to: s.fun, t: x, from: l.at, name: l.name, have: l.t))
+        return fail("E134", s.pos, "`{s.callee}` cannot use `{l.name}` from {spot(p, l.at)}: " + more) if more != ""
+        return fail("E108", s.pos, "`{s.callee}` needs `{g.ts.show(x)}`, and `{l.name}` from {spot(p, l.at)} is hidden here by another `{l.name}`") if g.ts.covers(l.t, x)
+  for x in none:
+    g.wants.push!(emit.Want(fun: g.fs[s.level].fun, t: x, to: s.fun, pos: s.pos))
+  ()
+
+# The error for capabilities that nothing around the call gives
+fn not_given(g: inout Gen, p: Prog, s: Search, none: [Int]) -> Error:
+  if s.fun >= 0 and not s.sealed:
+    let by = g.fs[s.level].owner
+    let fixed = by >= 0 and g.fs[s.level].fun < 0 and p.funs[by].name.s != "main"
     var shut = ""
-    for k in level..g.top + 1:
+    for k in s.level..g.top + 1:
       for l in g.fs[k].locals:
         if l.shut and l.mark == g.call_mark and g.ts.covers(l.t, none[0]):
           shut = l.name
-    g.missed.push!(emit.Missed(pos: pos, to: to_fun, t: none[0], written: g.call_mark != 0, fixed: fixed, shut: shut))
-    return fail("E108", pos, "`{callee}` needs `{g.ts.show(none[0])}` for a function further down, and `{shut}` of `main` is not open; put `with {shut}` in front of the call") if shut != ""
-  if not none.is_empty():
-    return fail("E108", pos, "`{callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if sealed then "; a function value cannot use capabilities from outside" else ""))
-  let taken = still_missing(need, from)
-  if not taken.is_empty():
-    if taken.len() == need.len():
-      let d = native_cap(g!, p, t, pos, "app")?
-      g.origin.set!(d, need.map(x => [0]))
-      return V(t: t, r: d)
-    var origins = []
-    let s = g.slot!(8 * need.len())
-    for i in 0..need.len():
-      match from[i]:
-        n: Name:
-          let whole = variable(g!, p, n)?
-          let v = g.project!(p, whole, need[i])
-          g.store_int!(v.r, g.add!(s, 8 * i))
-          origins.append!(g.origin_of!(need[i], v.r))
-        None:
-          origins.push!([0])
-          let d = native_cap(g!, p, need[i], pos, "app")?
-          g.store_int!(d, g.add!(s, 8 * i))
-    g.origin.set!(s, origins)
-    return g.val(t, s, 0)
-  let names = from.map n => n.expect("a binding")
+    g.missed.push!(emit.Missed(pos: s.pos, to: s.fun, t: none[0], written: g.call_mark != 0, fixed: fixed, shut: shut))
+    return fail("E108", s.pos, "`{s.callee}` needs `{g.ts.show(none[0])}` for a function further down, and `{shut}` of `main` is not open; put `with {shut}` in front of the call") if shut != ""
+  fail("E108", s.pos, "`{s.callee}` needs " + g.list_of(none) + ", and nothing here gives it" + (if s.sealed then "; a function value cannot use capabilities from outside" else ""))
+
+# Notes which bindings the call uses, for the rules about capabilities and for the editor.
+fn note_given(g: inout Gen, s: Search, t: Int, to: Pos):
+  let names = s.from.map n => n.expect("a binding")
   for i in 0..names.len():
-    var k = level
+    let id = g.ts.all[s.need[i]].id
     var of = Pos()
-    while k <= g.top:
+    for k in s.level..g.top + 1:
       for l in g.fs[k].locals:
         if l.gives and l.name == names[i].s and l.mark == names[i].mark:
-          g.gave = g.gave.filter x => x.t != need[i]
+          g.gave = g.gave.filter x => x.t != s.need[i]
           of = l.opened
-          g.gave.push!(emit.Edge(by: -1, to: -1, t: need[i], name: l.name, at: l.at, param: false))
-          if to_fun < 0:
+          g.gave.push!(emit.Edge(by: -1, to: -1, t: s.need[i], name: l.name, at: l.at, param: false))
+          if s.fun < 0:
             # A function value, or a handler's own capability: nobody knows what it does.
-            g.reached.push!(emit.Used(fun: owner_of(g), id: g.ts.all[need[i]].id, key: "*", text: ""))
-      k += 1
+            g.reached.push!(emit.Used(fun: owner_of(g), id: id, key: "*", text: ""))
     if g.notes.on and of.line > 0:
-      g.takes.push!(emit.Taken(of: of, id: g.ts.all[need[i]].id, call: pos, to: to_fun, deep: deep))
-  if g.notes.on and g.notes.types_count:
-    let k = notes.key(g.call_at)
-    if not g.notes.passes.has(k):
-      g.notes.passes.set!(k, [])
-    for i in 0..names.len():
-      g.notes.passes[k].push!(notes.Pass(name: names[i], needs: [need[i]], to: notes.key(to)))
-    let before = g.notes.given.get(k) ?? notes.Given(pos: g.call_at, names: [], types: [])
-    if not before.types.contains(t):
-      var now = before
-      # One binding can give several members of a bundle.
-      var sources = []
-      for n in names:
-        if not sources.contains(n.s):
-          sources.push!(n.s)
-      now.names.push!(sources.join(" + "))
-      now.types.push!(t)
-      g.notes.given.set!(k, now)
-  if g.ts.kind(t) == CAP:
-    let v = variable(g!, p, names[0])?
-    return g.project!(p, v, t)
-  let s = g.slot!(8 * names.len())
-  var origins = []
+      g.takes.push!(emit.Taken(of: of, id: id, call: s.pos, to: s.fun, deep: s.deep))
+  return if not g.notes.on or not g.notes.types_count
+  let k = notes.key(g.call_at)
+  if not g.notes.passes.has(k):
+    g.notes.passes.set!(k, [])
   for i in 0..names.len():
-    let whole = variable(g!, p, names[i])?
-    let v = g.project!(p, whole, need[i])
-    g.store_int!(v.r, g.add!(s, 8 * i))
-    origins.append!(g.origin_of!(need[i], v.r))
-  g.origin.set!(s, origins)
-  g.val(t, s, 0)
-fn still_missing(need: [Int], from: [Name?]) -> [Int]:
-  var out = []
-  for i in 0..need.len():
-    if not from[i].has_value():
-      out.push!(need[i])
-  out
+    g.notes.passes[k].push!(notes.Pass(name: names[i], needs: [s.need[i]], to: notes.key(to)))
+  var now = g.notes.given.get(k) ?? notes.Given(pos: g.call_at, names: [], types: [])
+  return if now.types.contains(t)
+  # One binding can give several members of a bundle.
+  var sources = []
+  for n in names:
+    if not sources.contains(n.s):
+      sources.push!(n.s)
+  now.names.push!(sources.join(" + "))
+  now.types.push!(t)
+  g.notes.given.set!(k, now)
+
+# The system's own capability, for `main` and with `--no-handrails`
+fn from_system(g: inout Gen, p: Prog, t: Int, pos: Pos) -> V | Error:
+  let d = native_cap(g!, p, t, pos, "app")?
+  g.origin.set!(d, g.ts.caps(t).map(x => [0]))
+  V(t: t, r: d)
+
+# A bundle from the capabilities that were found. The system gives the others.
+fn put_together(g: inout Gen, p: Prog, t: Int, s: Search) -> V | Error:
+  var origins = []
+  let room = g.slot!(8 * s.need.len())
+  for i in 0..s.need.len():
+    match s.from[i]:
+      n: Name:
+        let whole = variable(g!, p, n)?
+        let v = g.project!(p, whole, s.need[i])
+        g.store_int!(v.r, g.add!(room, 8 * i))
+        origins.append!(g.origin_of!(s.need[i], v.r))
+      None:
+        origins.push!([0])
+        let d = native_cap(g!, p, s.need[i], s.pos, "app")?
+        g.store_int!(d, g.add!(room, 8 * i))
+  g.origin.set!(room, origins)
+  g.val(t, room, 0)
 
 # Records that memory from an arena may end up in a place.
 fn join_place(g: inout Gen, p: Prog, e: Expr, reg: Int, pos: Pos) -> () | Error:
