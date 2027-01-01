@@ -372,11 +372,8 @@ bundles and auto-threading, tasks with
   errors and `None` are failures, wherever they stand. `other` is computed in any case.
 - One expression cannot both change a variable and use it elsewhere: `f(x!, x)` is an error. `f(x!, x.len())` is allowed; [syntax.md](syntax.md) 2.5 has the rule.
 - `cap Stdio` has `print`, `eprint` and `read_line`, and `write` and `read` for exact bytes. They take a `Str`; `"{a} {b}"` and `str(a, b)` make one from any values.
-- An `Ast` has `kind()`, `text()`, `len()`, `at(i)`, `groups()` and `block()`. `Ast.block`, `Ast.group`, `Ast.parens`,
-  `Ast.brackets` and `Ast.braces` build one from a list. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text`
-  node are its parts: a `string` or `braces` each. The braces hold one group, or several for an `if` with an `else`. With
-  `let body = Ast.block(hole.groups())`, the line `let value = $body` in a quote takes both. `examples/html.water` is a macro that checks HTML.
-- Importing a module makes its macros available by their plain names.
+- An `Ast` has `kind()`, `text()`, `type()` (for `Typed` macros), `len()`, `at(i)`, `groups()` and `block()`. `Ast.ident(name)` (or `Ast.ident(name, ctx: call_site)`), `Ast.expand(tree)`, `Ast.resolve(name)` (for `Typed` macros), `Ast.error(tree, msg)` (with optional `at: n`), `Ast.block`, `Ast.group`, `Ast.parens`, `Ast.brackets` and `Ast.braces` build or transform trees and report errors. `$` also accepts an `Int`, `Bool` or `Str`. The groups of a `text` node are its parts: a `string` or `braces` each. The braces hold one group, or several for an `if` with an `else`. With `let body = Ast.block(hole.groups())`, the line `let value = $body` in a quote takes both. `examples/html.water` is a macro that checks HTML.
+- Importing a module makes its macros available by their plain names and through the module name, as in `html.html:`.
 - Code for macros and `eval` computes the constants that it uses itself, each time it uses them.
 - A C function takes the `cap Ffi.Unsafe` token last, and like any capability it can be left out: `c.strlen("abc")`. No handler can stand in for `Ffi`.
 - C pointers are `CPtr`. A pointer parameter also accepts `None`, a `Str`, `x!` for a number, and a list of numbers (with

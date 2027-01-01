@@ -366,7 +366,13 @@ fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
     # The value stands behind the number that says which member it is.
     return field_place(g!, b.part(one, g.add!(b.addr, 8)), name, pos)
   let k = if kind == STRUCT then g.ts.field(b.t, name) else -1
-  return fail("E101", pos, "`" + g.ts.show(b.t) + "` has no field `{name}`") if k < 0
+  if k < 0:
+    var more = ""
+    if g.ts.is_int(b.t) and ["kb", "mb", "gb", "ns", "us", "ms", "s", "m", "h"].contains(name):
+      more = "; units work only after a literal number; write `n * 1.{name}`"
+    else if b.t == DURATION and ["ns", "us", "ms", "s", "m", "h"].contains(name):
+      more = "; divide by `1.{name}`, as in `t / 1.{name}`"
+    return fail("E101", pos, "`" + g.ts.show(b.t) + "` has no field `{name}`{more}")
   let x = g.ts.all[b.t].fields[k]
   in_reach(g, b.t, k, pos)?
   if b.row != "":
@@ -3355,7 +3361,8 @@ fn resized(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
   let to = g.ts.all[t]
   if not v.r.starts_with("%"):
     return V(t: t, r: v.r) if holds(g, t, int_of(g, v.t, v.r))
-    return fail("E115", pos, shown_int(g, v.t, v.r) + " does not fit in `" + g.ts.show(t) + "`")
+    let wrap = if t == CHAR then "" else "; `" + g.ts.show(t) + ".wrap(...)` keeps the lowest bits"
+    return fail("E115", pos, shown_int(g, v.t, v.r) + " does not fit in `" + g.ts.show(t) + "`" + wrap)
   let signed = from.kind == INTEGER and from.flag
   let size = if v.t == BOOL then 1 else if v.t == CHAR then 21 else from.n
   if size <= 32:
@@ -5887,7 +5894,8 @@ fn run(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, a
   after_call(g!, r, x.ret, mem)
 
 fn no_function(g: Gen, t: Int, m: Str, pos: Pos) -> Error:
-  fail("E101", pos, "`{g.ts.show(t)}` has no function `{m}`" + g.value_hint(t))
+  let unit = if t == DURATION and ["ns", "us", "ms", "s", "m", "h"].contains(m) then "; divide by `1.{m}`, as in `t / 1.{m}`" else ""
+  fail("E101", pos, "`{g.ts.show(t)}` has no function `{m}`" + g.value_hint(t) + unit)
 # A function in the prelude, or nothing
 fn std_fn(p: Prog, name: Str) -> emit.FnRef?:
   if p.mods[0].decls.has(name):
