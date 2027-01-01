@@ -632,7 +632,8 @@ struct Dfa:
     e
   fn find_far(self: inout Self, n: Nfa, text: Str, from: Int) -> Int:
     var at = from
-    var ends = [line_after(text, at)]
+    # First a little at one place, for texts with matches everywhere
+    var ends = [line_after(text, at, min(lane(text, at), 256))]
     while ends[ends.len() - 1] >= 0:
       if self.is_full():
         self.reset!()
@@ -654,10 +655,11 @@ struct Dfa:
         let before = bytes.rfind(text[start..self.stop], 10)
         return self.find!(n, text, if before is Int then start + before + 1 else start, true, false)
       at = ends[ends.len() - 1]
-      let b = line_after(text, at)
-      let c = line_after(text, b)
-      let d = line_after(text, c)
-      ends = [b, c, d, line_after(text, d)]
+      let size = lane(text, at)
+      let b = line_after(text, at, size)
+      let c = line_after(text, b, size)
+      let d = line_after(text, c, size)
+      ends = [b, c, d, line_after(text, d, size)]
     self.find!(n, text, at, true, false)
   # Reads four texts of the same length up to the first byte at which something else happens than going to the next state. Returns how far it
   # is in each.
@@ -666,6 +668,8 @@ struct Dfa:
     var v = states[1]
     var w = states[2]
     var x = states[3]
+    # This also tells LLVM that one check of `i` is enough, and that leaves a register for a state.
+    return [0, 0, 0, 0] if a.len() == 0
     var i = 0
     var more = 0
     # One pair after the other, so that the processor has room for all of this in its registers.
@@ -740,12 +744,17 @@ struct Dfa:
       i -= 1
     last
 
-const LANE = 1024  # how much `find_line` reads at each of its places
-# Where the first line starts after the next `LANE` bytes, or -1 if that is not near
-fn line_after(text: Str, i: Int) -> Int:
-  let from = i + LANE
-  return -1 if i < 0 or from >= text.len()
-  let k = bytes.find(text[from..min(text.len(), from + 4 * LANE)], 10)
+const LANE = 1024  # how much `find_line` reads at each of its places, except near the end of the text
+# This much near the place `i`: less than what is left for each of five, so that four fit. Short texts and the end of each are most of what
+# there is in a folder. 0 if it is not worth it.
+fn lane(text: Str, i: Int) -> Int:
+  let n = (text.len() - i) / 5
+  if n < 96 then 0 else min(n, LANE)
+# Where the first line starts after the next `size` bytes, or -1 if that is not near
+fn line_after(text: Str, i: Int, size: Int) -> Int:
+  let from = i + size
+  return -1 if i < 0 or size == 0 or from >= text.len()
+  let k = bytes.find(text[from..min(text.len(), from + 4 * size)], 10)
   if k is Int then from + k + 1 else -1
 
 fn kind_of(c: Int) -> Int:

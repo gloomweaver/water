@@ -1063,7 +1063,8 @@ impl Dfa {
     }
     fn find_far(&mut self, n: &Nfa, text: &[u8], from: Int) -> Int {
         let mut at = from;
-        let mut ends = vec![line_after(text, at)];
+        // First a little at one place, for texts with matches everywhere
+        let mut ends = vec![line_after(text, at, min(lane(text, at), 256))];
         while ends[ends.len() - 1] >= 0 {
             if self.is_full() {
                 self.reset();
@@ -1114,10 +1115,11 @@ impl Dfa {
                 );
             }
             at = ends[ends.len() - 1];
-            let b = line_after(text, at);
-            let c = line_after(text, b);
-            let d = line_after(text, c);
-            ends = vec![b, c, d, line_after(text, d)];
+            let size = lane(text, at);
+            let b = line_after(text, at, size);
+            let c = line_after(text, b, size);
+            let d = line_after(text, c, size);
+            ends = vec![b, c, d, line_after(text, d, size)];
         }
         self.find(n, text, at, true, false)
     }
@@ -1201,19 +1203,28 @@ impl Dfa {
     }
 }
 
-const LANE: Int = 1024; // how much `find_line` reads at each of its places
+const LANE: Int = 1024; // how much `find_line` reads at each of its places, except near the end of the text
 
-// Where the first line starts after the next `LANE` bytes, or -1 if that is not near
-fn line_after(text: &[u8], i: Int) -> Int {
-    let from = i + LANE;
-    if i < 0 || from >= text.n() {
+// This much near the place `i`: less than what is left for each of five, so that four fit. Short texts and the end of each are most of what
+// there is in a folder. 0 if it is not worth it.
+fn lane(text: &[u8], i: Int) -> Int {
+    let n = (text.n() - i) / 5;
+    if n < 96 {
+        0
+    } else {
+        min(n, LANE)
+    }
+}
+// Where the first line starts after the next `size` bytes, or -1 if that is not near
+fn line_after(text: &[u8], i: Int, size: Int) -> Int {
+    let from = i + size;
+    if i < 0 || size == 0 || from >= text.n() {
         return -1;
     }
-    let k = bytes::find(text.cut(from, min(text.n(), from + 4 * LANE)), 10);
-    if let Some(k) = k {
-        from + k + 1
-    } else {
-        -1
+    let end = min(text.n(), from + 4 * size);
+    match bytes::find(text.cut(from, end), 10) {
+        Some(k) => from + k + 1,
+        None => -1,
     }
 }
 
