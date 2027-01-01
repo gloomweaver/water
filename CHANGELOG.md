@@ -6,6 +6,7 @@ breaks none.
 ## Unreleased
 
 * `crypto.sha512` and `hmac_sha512` take a fraction of the time on ARM processors that have instructions for SHA-512, such as all of Apple.
+* `gzip.unpack` is faster, most of all on ARM processors, which now compute the checksum with their own instructions.
 
 ## 0.7.1
 
