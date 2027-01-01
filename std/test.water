@@ -121,6 +121,7 @@ fn opened(s: inout MemFiles, name: Str, at: Int) -> File:
 fn part(s: inout MemFiles, f: File, max: Int) -> Str | FsError:
   let h = s.open.get(f.number()) else:
     return other(f.path, "the file is closed")
+  return other(f.path, "Is a directory") if is_dir(s, h.path)
   let data = (s.all.get(h.path) ?? MemNode()).data
   let from = min(h.at, data.len())
   let to = min(from + max, data.len())
@@ -130,6 +131,7 @@ fn part_at(s: MemFiles, f: File, at: Int, max: Int) -> Str | FsError:
   let h = s.open.get(f.number()) else:
     return other(f.path, "the file is closed")
   return other(f.path, "a position in a file must be at least 0") if at < 0
+  return other(f.path, "Is a directory") if is_dir(s, h.path)
   let data = (s.all.get(h.path) ?? MemNode()).data
   let from = min(at, data.len())
   data[from..min(from + max, data.len())]
@@ -178,9 +180,15 @@ impl Fs for MemFs:
     self.state.use s => write_all(s!, name, data)
   fn open(self, name: Str) -> File | FsError:
     self.state.use(fn(s: inout MemFiles) -> File | FsError:
-      let _ = read_all(s, name)?
+      if not is_dir(s, allowed(s, name)?):
+        let _ = read_all(s, name)?
       opened(s!, name, 0)
     )
+  fn open_in(self, folder: File, name: Str) -> File | FsError:
+    return other(path.join(folder.path, name), "this is not a name in a folder") if name == "" or name == "." or name == ".." or name.contains("/")
+    let dir = self.state.use(s => s.open.get(folder.number())) else:
+      return other(folder.path, "the folder is closed")
+    self.open(path.join(dir.path, name))
   fn create(self, name: Str) -> File | FsError:
     self.state.use(fn(s: inout MemFiles) -> File | FsError:
       write_all(s!, name, "")?

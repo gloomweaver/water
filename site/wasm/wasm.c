@@ -81,6 +81,7 @@ void rt_fs_read(Str *o, Str *path) { ask_text(o, READ, path, 0); }
 void rt_fs_map(Str *o, Str *path) { rt_fs_read(o, path); }
 void rt_fs_write(Str *path, Str *data) { ask(WRITE, path, data, 0); }
 int64_t rt_file_open(Str *path, int64_t how) { int64_t r = ask(OPEN, path, 0, how); return r < 0 ? 0 : r; }
+int64_t rt_file_in(int64_t id, Str *name, Str *path) { (void)id; (void)name; return rt_file_open(path, 0); }  // there are no links
 void rt_file_read(Str *o, int64_t id, int64_t max) { if (!bad_max(o, max) && ask_text(o, READ_PART, 0, id << 24 | (max > 1 << 20 ? 1 << 20 : max)) == -BAD_FILE) last_msg = "the file is closed"; }
 int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {  // keeps the end of `s` from `keep` on, and adds what is next
   if (max < 1) { fail_with(INVALID, "the size of a read must be at least 1"); return 0; }

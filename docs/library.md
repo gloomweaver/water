@@ -82,6 +82,7 @@ Everything here can fail with an `FsError`, except `close`.
 | `read(path)`, `write(path, data)` | a whole file |
 | `map(path, in: scratch)` | a whole file as a part of the memory, without a copy of it, until the [arena](#arenas) ends |
 | `open(path)`, `create(path)`, `append(path)` | give a `File` for the functions below |
+| `open_in(folder, name)` | the same for a file in a folder that `open` gave. Quicker for many files of one folder. `name` is a name and no path, and a link is an error |
 | `read_part(file, max)` | the next bytes. An empty text means the end |
 | `read_next(file, text!, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
 | `read_at(file, text!, at, max)` | replaces the text with the bytes from position `at` on, and returns how many there were. Several tasks can share one file this way. A pipe has no positions, which is an `FsError` |
