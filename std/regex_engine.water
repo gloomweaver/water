@@ -588,11 +588,19 @@ struct Dfa:
       self.dead = all_dead(n, text)
     self.dead.forget!()
     while true:
-      let stop = if self.remember and last >= 0 then min(len, if i == asked then i + self.dead.apart else self.dead.next(i)) else len
+      var stop = if self.remember and last >= 0 then min(len, if i == asked then i + self.dead.apart else self.dead.next(i)) else len
       while i < stop:
         let v = Int(self.table[s + Int(self.classes[Int(text[i])])])
-        break if v < 0
-        s = v
+        if v >= 0:
+          s = v
+        else:
+          break if v >= MATCHED or early
+          # A match that may become longer, as after each letter for `\w+`
+          last = i
+          s = (MATCHED - v) * width
+          if self.remember:
+            self.dead.forget!()
+            stop = min(len, self.dead.next(i + 1))
         i += 1
       if i == stop and i < len:
         asked = i
@@ -709,25 +717,36 @@ struct Dfa:
   fn find_back(self: inout Self, n: Nfa, text: Str, end: Int, least: Int) -> Int:
     if self.is_full():
       self.reset!()
-    var id = self.start!(n, if end == text.len() then FIRST else kind_of(Int(text[end])), true)
+    let width = self.width
+    var s = self.start!(n, if end == text.len() then FIRST else kind_of(Int(text[end])), true) * width
     var last = NONE
     var i = end
     while true:
-      let class = if i > 0 then Int(self.classes[Int(text[i - 1])]) else self.width - 1
-      var v = Int(self.table[id * self.width + class])
+      while i > least:
+        let v = Int(self.table[s + Int(self.classes[Int(text[i - 1])])])
+        if v > 0:
+          s = v
+        else:
+          break if v >= MATCHED
+          last = i
+          s = (MATCHED - v) * width
+        i -= 1
+      let class = if i > 0 then Int(self.classes[Int(text[i - 1])]) else width - 1
+      var v = Int(self.table[s + class])
       if v == UNKNOWN:
         if self.is_full():
+          let id = s / width
           let set = self.sets[id]
           let before = self.before[id]
           self.reset!()
-          id = self.state!(set, before)
-        v = self.entry!(n, id, class)
+          s = self.state!(set, before) * width
+        v = self.entry!(n, s / width, class)
       return UNSURE if v == QUIT
       if v <= MATCHED:
         last = i
-        v = (MATCHED - v) * self.width
+        v = (MATCHED - v) * width
       break if v <= 0 or i <= least
-      id = v / self.width
+      s = v
       i -= 1
     last
 

@@ -999,7 +999,7 @@ impl Dfa {
         }
         self.dead.forget();
         loop {
-            let stop = if self.remember && last >= 0 {
+            let mut stop = if self.remember && last >= 0 {
                 min(
                     len,
                     if i == asked {
@@ -1013,10 +1013,20 @@ impl Dfa {
             };
             while i < stop {
                 let v = self.table[u(s + self.classes[text[u(i)] as usize] as Int)] as Int;
-                if v < 0 {
-                    break;
+                if v >= 0 {
+                    s = v;
+                } else {
+                    if v >= MATCHED || early {
+                        break;
+                    }
+                    // A match that may become longer, as after each letter for `\w+`
+                    last = i;
+                    s = (MATCHED - v) * width;
+                    if self.remember {
+                        self.dead.forget();
+                        stop = min(len, self.dead.next(i + 1));
+                    }
                 }
-                s = v;
                 i += 1;
             }
             if i == stop && i < len {
@@ -1210,7 +1220,8 @@ impl Dfa {
         if self.is_full() {
             self.reset();
         }
-        let mut id = self.start(
+        let width = self.width;
+        let mut s = self.start(
             n,
             if end == text.n() {
                 FIRST
@@ -1218,36 +1229,50 @@ impl Dfa {
                 kind_of(text[u(end)] as Int)
             },
             true,
-        );
+        ) * width;
         let mut last = NONE;
         let mut i = end;
         loop {
+            while i > least {
+                let v = self.table[u(s + self.classes[text[u(i - 1)] as usize] as Int)] as Int;
+                if v > 0 {
+                    s = v;
+                } else {
+                    if v >= MATCHED {
+                        break;
+                    }
+                    last = i;
+                    s = (MATCHED - v) * width;
+                }
+                i -= 1;
+            }
             let class = if i > 0 {
                 self.classes[text[u(i - 1)] as usize] as Int
             } else {
-                self.width - 1
+                width - 1
             };
-            let mut v = self.table[u(id * self.width + class)] as Int;
+            let mut v = self.table[u(s + class)] as Int;
             if v == UNKNOWN {
                 if self.is_full() {
+                    let id = s / width;
                     let set = self.sets[u(id)].clone();
                     let before = self.before[u(id)];
                     self.reset();
-                    id = self.state(set, before);
+                    s = self.state(set, before) * width;
                 }
-                v = self.entry(n, id, class);
+                v = self.entry(n, s / width, class);
             }
             if v == QUIT {
                 return UNSURE;
             }
             if v <= MATCHED {
                 last = i;
-                v = (MATCHED - v) * self.width;
+                v = (MATCHED - v) * width;
             }
             if v <= 0 || i <= least {
                 break;
             }
-            id = v / self.width;
+            s = v;
             i -= 1;
         }
         last
