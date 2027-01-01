@@ -297,7 +297,7 @@ box(width: 4, height: 5) has an area of 20
 | a struct | a struct with the same fields: `c.box(width: 3, height: 4)` |
 | a function pointer | a function, see [callbacks](#callbacks) |
 
-The fields of a struct are not converted. If they come from an `Int`, write `c.box(width: I32(w), height: I32(h))`. That stops the program if the number does not fit.
+The fields of a struct are not converted. If they come from an `Int`, write `c.box(width: I32(w), height: I32(h))`. That stops the program if the number does not fit; `I32.wrap(w)` keeps the lowest bits instead.
 
 ### Text
 
