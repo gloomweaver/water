@@ -36,15 +36,10 @@ fn sum(of: Numbers) -> Sum | http.HttpErr:
     sum = more
   Sum(sum: sum)
 
-fn answer(req: http.Request) -> http.Response:
-  match app(req):
-    res: http.Response -> res
-    e: http.HttpErr -> web.failed(e)
-
-fn main(io: cap Stdio, net: cap Net, clock: cap Clock) -> () | NetError:
+fn main(io: cap Stdio, net: cap Net.limit(listen: "127.0.0.1:8080"), clock: cap Clock) -> () | NetError:
   with inner = http.App:
     fn handle(req):
-      answer(req)
+      app(req)
   with to: log.Log = log.text(log.INFO)
   with app: http.App = web.Logged.new(inner, to, clock)
   let l = net.listen("127.0.0.1", 8080)?
@@ -52,9 +47,11 @@ fn main(io: cap Stdio, net: cap Net, clock: cap Clock) -> () | NetError:
   http.serve(l, http.Limits(), app)
 
 test "adds numbers":
-  let res = http.Request(method: "POST", url: "/sum", body: Numbers(numbers: [1, 2, 3]).to_json()) |> answer
+  let res = http.Request(method: "POST", url: "/sum", body: Numbers(numbers: [1, 2, 3]).to_json()) |> app?
   assert Sum.from_json(res.body)?.sum == 6
 
 test "says what is wrong":
-  assert answer(http.Request(method: "POST", url: "/sum", body: "[]")).status == 400
-  assert answer(http.Request(url: "/sum")).status == 405
+  let unread = app(http.Request(method: "POST", url: "/sum", body: "[]"))
+  assert unread is http.HttpErr and unread.status == 400
+  let unknown = app(http.Request(url: "/sum"))
+  assert unknown is http.HttpErr and unknown.status == 405
