@@ -27,7 +27,7 @@ What ignore files such as `.gitignore` name, hidden files and binary files are l
 `wgrep -h` has a short list, and `wgrep --help` a long one. What ripgrep's guide says about them is true here as well.
 
 * **`--generate`** prints the manual, or completions for bash, fish, zsh and PowerShell: `wgrep --generate man | man -l -`.
-* **`--split-files`** is not in ripgrep: several threads search one large file, with the same output. It is faster, but uses more processor time.
+* **`--split-files`** is not in ripgrep: several threads search one large file, with the same output. It is faster and needs about a megabyte of memory for each thread, but uses more processor time.
 * **Without effect:** `--debug`, `--trace` and `--dfa-size-limit`.
 * **`-z` and `--pre`:** What the other program prints is in memory as a whole before it is searched. The path of a file that begins with `-` gets a `./` in front.
 

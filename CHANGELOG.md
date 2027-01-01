@@ -7,6 +7,7 @@ fixes things.
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.
   See [docs/library.md](docs/library.md).
+* `wgrep --split-files` takes a few megabytes of memory, and no longer more than the size of the file. It also no longer stops when a file becomes shorter while it is searched.
 * **Lookups in `Simd`:** `table.at(indexes)` on a `Simd<U8, 16>` picks 16 bytes by their place at once, and `v >> 4` shifts all lanes of integers. See
   [docs/details.md](docs/details.md#rules-the-syntax-specification-does-not-cover).
 * **Colors in VS Code:** the name of a call without parentheses looks like that of other calls: `spawn` in `scope.spawn load(url)` and in `scope.spawn:` with a block.
