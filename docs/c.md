@@ -55,6 +55,7 @@ project.water: added
     git: "https://github.com/madler/zlib"
     rev: "99623ef7097352da7993ba614161fd6a311e046e"  # v1.4
     sources: ["*.c"]
+    defines: ["HAVE_UNISTD_H"]
 
 Use it with
 
