@@ -28,6 +28,7 @@ fn bad(msg: Str) -> IoError:
   IoError(msg: msg)
 
 fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  let begun = sys.clock.now()
   # Hidden command for water_lldb.py: a question about a program, followed by how that was built
   let asks = given.len() > 9 and given[0] == "probe"
   let all = if asks then given[8..] else given
@@ -164,8 +165,11 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     rest = a[(if a.get(i) == "--" then i + 1 else i)..]
   if command == "lint":
     var count = 0
-    for f in if i < a.len() then a[i..] else [file]:
+    let files = if i < a.len() then a[i..] else [file]
+    for f in files:
       count += lsp.lint(f, flags, limit * 1.s)
+    if count == 0:
+      driver.tell("no errors or warnings in {driver.count(files.len(), "file")}, {since(begun)}")
     return min(count, 1)
   if asks:
     let at = reader.Pos(line: given[3].parse_int() ?? 0, col: given[4].parse_int() ?? 0)
@@ -195,6 +199,8 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
     "check":
       if flags.contains("--needs"):
         io.print(program.from.needs.trim())
+      let own = program.from.p.files.filter f => not f.starts_with("std/")
+      driver.tell("no errors in {driver.count(own.len(), "file")}, {since(begun)}")
       0
     "ir":
       io.print(code[0..max(code.len() - 1, 0)])
@@ -209,9 +215,17 @@ fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
       let note = driver.build(code, out, driver.link_flags(program.from)?, backend, info, false)?
       if note != "":
         io.eprint(note)
+      let size = sys.fs.info(out) else(e):
+        return bad(e.msg)
+      let how = if debug then "debug" else if profiled then "profile" else if release then "release" else "quick build"
+      driver.tell("built {if out.contains("/") then out else "./" + out}  {driver.megabytes(size.size)}, {how} ({driver.named(backend)}), {since(begun)}")
       0
     _ if profiled -> profile_run(code, driver.link_flags(program.from)?, rest, path.stem(file) + ".pprof")?
     _ -> start(code, driver.link_flags(program.from)?, backend, [], rest)?
+# The time since then, such as `0.7 s`
+fn since(start: Duration, clock: cap Clock) -> Str:
+  let n = (clock.now() - start) / 10.ms
+  if n < 100 then "0.{n / 10}{n % 10} s" else "{n / 100}.{n / 10 % 10} s"
 # `build file.water --debug -o out` as `build --debug file.water -o out`. The words behind the file of `run` and `test` are not options.
 fn options_first(a: [Str]) -> [Str]:
   var options = [a[0]]
@@ -340,22 +354,25 @@ fn format(a: [Str], io: cap Stdio) -> Int | IoError:
   let files = a[(if check then 1 else 0)..]
   var code = 0
   var last = ""
+  var changed = 0
   return bad(USAGE) if files.is_empty()
   for f in files:
     return bad(USAGE) if f.starts_with("--")
   for f in files:
     match format_file(f, check):
-      true -> ()
-      false:
-        code = 1
+      same: Bool:
+        changed += Int(not same)
       e: IoError:
         # An error in project.water holds for all files.
         if e.msg != last:
           io.eprint(e.msg)
         last = e.msg
         code = 1
-  code
-# Whether the file is as it should be now
+  if code == 0 and not files.contains("-"):
+    let all = driver.count(files.len(), "file")
+    driver.tell(if changed == 0 then "{all} already formatted" else if check then "{changed} of {all} not formatted" else "formatted {changed} of {all}")
+  if check and changed > 0 then 1 else code
+# Whether the file was as it should be
 fn format_file(f: Str, check: Bool, io: cap Stdio) -> Bool | IoError:
   let old = driver.read(if f == "-" then "/dev/stdin" else f)?
   let prefs = driver.prefs(f, Map<Str, Str>())?
@@ -373,7 +390,7 @@ fn format_file(f: Str, check: Bool, io: cap Stdio) -> Bool | IoError:
       io.print(new[0..new.len() - 1])
   else if new != old:
     driver.write(f, new)?
-  true
+  new == old
 
 # Hidden command for tests/syntax/check.water: sources in, one outcome per line out
 fn outcomes(layer: Str, io: cap Stdio) -> Int | IoError:

@@ -1128,6 +1128,7 @@ fn place_at(n: Node, way: [Int]) -> Pos:
 fn prove_test(l: inout Loader, about: Known, x: Later, file: Str) -> prog.Proof | Error:
   return prog.Proof(why: "`--no-proofs` leaves them out") if l.p.unproved
   return prog.Proof(why: "the solver Z3 is not installed") if solver() == ""
+  tell("asking Z3 for the proof at {emit.place_of(l.p, x.name.pos)}")
   let made = run_proof(l!, about, x)
   let tree = made else(e):
     return e if x.args[0].kids.any(n => is_at(n.pos, e.pos))
@@ -2125,6 +2126,7 @@ fn c_library(x: manifest.CLib, dir: Str, unlocked: Bool, sys: cap System) -> Str
   let name = (if own then clibs.OWN else clibs.MADE) + x.name + "-" + key
   let out = path.join(cache()?, "c/" + name + ".a")
   if not exists(out):
+    tell("compiling the C library `{x.name}`, {count(files_.len(), "file")}, which stays in the cache")
     let work = clibs.workshop(cache()?, unique())?
     clibs.write_copies(x, texts, path.join(work, clibs.COPIES))?
     let done = compile_c(work, real, commands, unlocked)
@@ -2173,6 +2175,14 @@ fn helper_code(l: inout Loader, file: Str, source: Str) -> Str | Error:
   code
 
 # ------------------------------------------------------------- tools
+
+# What the compiler does or has done, for somebody who watches. Scripts, editors and logs never see it.
+fn tell(text: Str, io: cap Stdio):
+  if io.stream(2).is_terminal:
+    io.eprint(text)
+# `1 file`, `2 files`
+fn count(n: Int, what: Str) -> Str:
+  "{n} {what}{if n == 1 then "" else "s"}"
 
 # FNV-1a, in hexadecimal digits
 fn fnv(s: Str) -> Str:
@@ -2258,6 +2268,11 @@ fn backend(name: Str) -> Backend?:
     "cranelift" -> Backend.Cranelift
     "llvm" -> Backend.Llvm
     _ -> None
+fn named(b: Backend) -> Str:
+  match b:
+    Backend.Qbe -> "QBE"
+    Backend.Cranelift -> "Cranelift"
+    Backend.Llvm -> "LLVM"
 # The Cranelift backend is a program of its own, next to the compiler. Without it, QBE does the work.
 fn helper(env: cap Env) -> Str:
   let p = env.get("WATER_CRANELIFT")
@@ -2580,6 +2595,7 @@ fn compile_parts(dir: Str, texts: [Str], lto: Bool, sys: cap System) -> Ready | 
   let key = if lto then "lto-" + fnv(base + tools_key(["clang"])) else base
   let rt = path.join(keep, "rt-parts-" + base)
   if not exists(rt + ".bc") or not exists(rt + ".o"):
+    tell(FIRST_TIME)
     let source = path.join(dir, "rt.c")
     let text = path.join(dir, "rt.ll")
     write(source, files.RUNTIME)?
@@ -2605,6 +2621,7 @@ fn compile_parts(dir: Str, texts: [Str], lto: Bool, sys: cap System) -> Ready | 
         todo.push!(name)
   if not todo.is_empty():
     prune(keep)
+    tell("compiling {if todo.len() == out.len() then "" else "{todo.len()} of "}{count(out.len(), "part")} with LLVM")
     let jobs = Chan.new<[Str]>(todo.len())
     let failed = Chan.new<Str>(todo.len())
     for name in todo:
@@ -2661,10 +2678,13 @@ fn word_after(line: Str, before: Str) -> Str:
   let name = line[from..to]
   if name.ends_with(":") then name[0..name.len() - 1] else name
 
+const FIRST_TIME = "compiling the runtime of Water, which stays in the cache"
 # Compiles C, or finds the result in the cache.
 fn object(dir: Str, name: Str, c: Str, options: [Str], cc: Str) -> Str | IoError:
   let out = path.join(cache()?, name + "-" + fnv(APART.join(" ") + " " + options.join(" ")) + ".o")
   if not exists(out):
+    if name.starts_with("rt-"):
+      tell(FIRST_TIME)
     let source = path.join(dir, name + ".c")
     let made = path.join(dir, name + ".o")
     write(source, c)?

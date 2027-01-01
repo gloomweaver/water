@@ -285,6 +285,7 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "i" -> interpreted(j, set)
     "session" -> typed_in(j, set)
     "terminal" -> terminal(set)
+    "told" -> told(set)
     "small" -> small(j, set)
     "page" -> page()
     "colors" -> colors(set)
@@ -576,6 +577,7 @@ fn options(jobs: inout [Job], set: Setup):
     for name in ["sum", "and", "if", "brackets", "calls", "functions", "blocks", "else if"]:
       jobs.push!(Job(kind: "deep", name: command, src: name))
   jobs.push!(Job(kind: "init", name: "water init"))
+  jobs.push!(Job(kind: "told", name: "what commands say on a terminal"))
   jobs.push!(Job(kind: "size", name: "programs without `eval`"))
   jobs.push!(Job(kind: "free", name: "a type made with `new` costs nothing"))
   for b in set.backends:
@@ -599,7 +601,7 @@ fn usage(set: Setup, sys: cap System) -> Str | Fail:
   sys.fs.write(file, "fn main(io: cap Stdio):\n  io.print(\"built\")\n")?
   for words in [["--release", file, "-o", file + ".exe"], [file, "-o", file + ".exe", "--no-lockdown"], ["-o", file + ".exe", file, "--backend=cranelift"]]:
     let built = water(set, [], ["build", ..words], "")?
-    return "  {words}: {built.err}" if built.code != 0
+    return "  {words}: {built.out}{built.err}" if built.code != 0 or built.out + built.err != ""
     let ran = sys.proc.capture([file + ".exe"], "")?
     return "  {words}: {ran.out}{ran.err}" if ran.out != "built\n"
     sys.fs.remove(file + ".exe")?
@@ -774,6 +776,31 @@ fn small(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   return "  {names.err}" if names.code != 0
   if j.src == "llvm" and names.out.contains("runner_main") then "  has the scheduler" else ""
 # Starts projects in a new folder and in one with files, and looks at what they got.
+# What commands that print nothing else say to somebody who watches. The other tests have no terminal, and see none of it.
+fn told(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/told"
+  path.make_dirs(dir + "/lib")?
+  sys.fs.write(dir + "/project.water", "project:\n  name: \"app\"\n  main: \"main.water\"\nc_libs:\n  lib:\n    path: \"lib\"\n    sources: [\"a.c\"]\n")?
+  sys.fs.write(dir + "/lib/a.h", "int a(void);\n")?
+  sys.fs.write(dir + "/lib/a.c", "int a(void) {{ return 7; }}\n")?
+  sys.fs.write(dir + "/main.water", "#import \"a.h\" as c\n\nfn main(io: cap Stdio, ffi: cap Ffi.Unsafe):\n  io.print( \"{{c.a()}}\" )\n")?
+  let water = path.join(sys.env.get("PWD") ?? "", set.water)
+  let py = path.join(sys.env.get("PWD") ?? "", "tests/session/told.py")
+  let built = "built ./app  # KiB, quick build (Cranelift), # s\n"
+  let first = "compiling the C library `lib`, # file, which stays in the cache\ncompiling the runtime of Water, which stays in the cache\n"
+  for step in [
+    ["fmt --check main.water", "main.water\n# of # file not formatted\n"],
+    ["fmt main.water", "formatted # of # file\n"],
+    ["fmt --check main.water", "# file already formatted\n"],
+    ["check", "no errors in # files, # s\n"],
+    ["lint main.water", "no errors or warnings in # file, # s\n"],
+    ["build --backend=cranelift", first + built],
+    ["build --backend=cranelift", built],
+    ["run --backend=cranelift", "#\n"]
+  ]:
+    let o = sys.proc.execute(Command(words: ["python3", py, water, ..step[0].split(" ")], dir: dir, env: ["XDG_CACHE_HOME={dir}/cache"]))?
+    return "  {step[0]}\n{differs(step[1], o.out, o.err)}" if o.out != step[1]
+  ""
 fn init(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/new/my app"
   let file = dir + "/main.water"

@@ -42,6 +42,9 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | `water profile file.samples` | say where a program from `water build --profile` spent its time |
 | `water lldb` | print where the script is with which LLDB shows Water values |
 
+When `build`, `check`, `lint` or `fmt` has worked, one line says so, such as `built ./app  82 KiB, release (LLVM), 0.7 s`. What can take long is named before it starts: a C library or the
+runtime that is compiled for the first time, a large program with LLVM, and proofs. All of it goes to the error output, and only if that is a terminal. So scripts, editors and logs see nothing.
+
 ### Code of an older version
 
 `water migrate 0.6` shows what this version changes in the code of a project that was written for 0.6, and changes nothing. With `--write` it writes the files.
