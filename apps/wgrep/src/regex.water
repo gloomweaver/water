@@ -30,6 +30,8 @@ struct Span:
 struct Work:
   next: [Int] = []  # where each needle is next in the text that `line` goes through. Empty for a new text.
   crowded: Bool = false  # The search for all needles at once gave up in this text.
+  looks: Int = 0  # how many lines had a needle that is only the start of a letter, and whether those were too many
+  dense: Bool = false
   dfa: engine.Dfa
   matcher: engine.Matcher
   # For PCRE2: where the text begins for it, what it works with, and what went wrong
@@ -46,6 +48,7 @@ struct Regex:
   exact: Bool = false  # there is one needle, and it is all there is
   sure: Bool = false  # a needle is always a match
   whole: Bool = false  # there is one needle, which must be a word of its own
+  letter: Bool = false  # there is one needle, and it is only the first byte of a letter outside of ASCII
   unicode: Bool = false  # and words can have other letters than those of ASCII
   tree: syntax.Node
   pcre: pcre.Pattern? = None  # Then PCRE2 does all of the work, and the rest means nothing.
@@ -64,7 +67,8 @@ struct Regex:
     # Few texts are found sooner one after the other, and one in either case costs about as much as two others. Two bytes alone are in too many places.
     let cost = r.fold(0) (n, x) => n + if x.any(b => b & needle.FOLD != 0) then 2 else 1
     let many = if cost > 5 and r.all(x => x.len() > 2) then words.new(r) else ""
-    Regex(nfa: n, names: names, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
+    let letter = r.len() == 1 and r[0].len() == 1 and needle.low(r[0][0]) > 127
+    Regex(nfa: n, names: names, letter: letter, needle: found, many: many, exact: exact, sure: sure, whole: whole, unicode: unicode, tree: tree)
   fn work(self, c: cap pcre.Pcre) -> Work:
     let p = self.pcre
     Work(dfa: engine.Dfa.new(self.nfa, false), matcher: engine.Matcher.new(self.nfa), room: if p is pcre.Pattern then c.work(p) else pcre.Room())
@@ -73,6 +77,8 @@ struct Regex:
   fn begin(self, w: inout Work, from: Int):
     w.next.clear!()
     w.crowded = false
+    w.looks = 0
+    w.dense = false
     w.base = from
   # Searches from `at` on in the text that begins at `from`. All of the results count from the start of the text.
   fn ask(self, w: inout Work, p: pcre.Pattern, text: Str, from: Int, at: Int, n: Int, c: cap pcre.Pcre) -> [Int]:
@@ -87,7 +93,7 @@ struct Regex:
     var at = from
     return self.word_line(w!, text, from) if self.whole
     let many = self.many != "" and not w.crowded
-    if self.needle.len() > 0 or many:
+    if (self.needle.len() > 0 or many) and not w.dense:
       while at < text.len():
         let i = if self.needle.len() == 1 then self.needle[0].find(text, at) else if many then words.find(self.many, text, at) else self.first(w!, text, at)
         if i == words.CROWDED:
@@ -95,8 +101,14 @@ struct Regex:
           return self.line(w!, text, at)
         return None if i < 0
         let l = line_around(text, i, at)
-        return l if self.sure or self.matches(w!, text[l.from..self.bare(text, l)])
+        return l if self.sure
+        if self.letter:
+          # In a text that is full of such letters, one look at each byte is quicker.
+          w.looks += 1
+          w.dense = w.looks * 256 > l.to - w.base + 16.kb
+        return l if self.matches(w!, text[l.from..self.bare(text, l)])
         at = l.to + 1
+        return self.line(w!, text, at) if w.dense
       return None
     while at < text.len():
       var e = w.dfa.find_line!(self.nfa, text, at)
@@ -275,6 +287,13 @@ test "lines":
   assert lines("two|ee|four", text) == "one two|three|four one"
   assert lines("(tw|fi)\\w+$|r.e", text) == "one two|three"
   assert lines("", "a\n\nb\n") == "a||b"
+test "lines with letters of another alphabet":
+  let re = build("\\p{{Greek}}", Options())?
+  assert re.letter
+  # Nowhere, in few lines, and in so many that looking for their first byte is no help. Cyrillic ones begin with bytes between those.
+  for some in ["abc\n", "abc\n".repeat(500) + "жλx\n", "жλ\nλx\nжx\n", "ж\n"]:
+    let ls = (some.repeat(40_000 / some.len()) + "ὠx").split("\n")
+    assert lines("\\p{{Greek}}", ls.join("\n")) == ls.filter(l => l.contains("λ") or l.contains("ὠ")).join("|")
 test "lines with a letter" (places: [Int]):
   var text = ""
   for p in places:
