@@ -578,6 +578,9 @@ fn opened(
             return Err(programs::failure(p, path, &r));
         }
     }
+    if p.map && !named && read_whole(path, buf)? {
+        return Ok(mapped(p, sh, me, w, buf, named));
+    }
     if p.map && !(p.split && sh.threads > 1 && fs::info(path)?.size >= SPLIT) {
         let text = fs::map(path)?;
         return Ok(mapped(p, sh, me, w, &text, named));
@@ -596,6 +599,16 @@ fn opened(
         },
         named,
     )
+}
+// Reads a file of a folder if it is not large, and returns whether that is all of it. Giving a file to the memory and taking it away again takes
+// longer than reading it, above all with several tasks, which have to wait for each other there.
+fn read_whole(path: &[u8], buf: &mut Str) -> Result<bool, FsError> {
+    let f = fs::open(path)?;
+    let mut n = fs::read_next(&f, buf, buf.n(), READ)?;
+    while n != 0 && buf.n() < WHOLE {
+        n = fs::read_next(&f, buf, 0, buf.n())?;
+    }
+    Ok(n == 0)
 }
 fn mapped(p: &Plan, sh: &Shared, me: &mut Worker, w: &mut Work, text: &[u8], named: bool) -> bool {
     if encodings::is_coded(&p.a.encoding, text) {
