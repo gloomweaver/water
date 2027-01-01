@@ -92,36 +92,24 @@ struct Regex:
     if self.edges.len() > 0:
       let i = self.place(text, from)
       return if i < 0 then None else line_around(text, i, from)
-    let many = self.many != "" and not w.crowded
-    if (self.needle.len() > 0 or many) and not w.dense:
-      while at < text.len():
-        let i = if self.needle.len() == 1 then self.needle[0].find(text, at) else if many then words.find(self.many, text, at) else self.first(w!, text, at)
-        if i == words.CROWDED:
-          w.crowded = true
-          return self.line(w!, text, at)
-        return None if i < 0
-        let l = line_around(text, i, at)
-        return l if self.sure
-        if self.letter:
-          # In a text that is full of such letters, one look at each byte is quicker.
-          w.looks += 1
-          w.dense = w.looks * 256 > l.to - w.base + 16.kb
-        return l if self.matches(w!, text[l.from..self.bare(text, l)])
-        at = l.to + 1
-        return self.line(w!, text, at) if w.dense
-      return None
-    while at < text.len():
-      var e = w.dfa.find_line!(self.nfa, text, at)
-      return None if e == engine.NONE
-      let sure = e != engine.UNSURE
-      if not sure:
-        e = w.dfa.stop
-      # After the last newline there is no line.
-      return None if e == text.len() and text[e - 1] == U8(10)
-      let l = line_around(text, e, at)
-      return l if sure or self.matches(w!, text[l.from..self.bare(text, l)])
+    while at < text.len() and not w.dense and (self.needle.len() > 0 or self.many != "" and not w.crowded):
+      let i = if self.needle.len() == 1 then self.needle[0].find(text, at) else if self.many != "" and not w.crowded then words.find(self.many, text, at) else self.first(w!, text, at)
+      if i == words.CROWDED:
+        w.crowded = true
+        continue
+      return None if i < 0
+      let l = line_around(text, i, at)
+      return l if self.sure
+      if self.letter:
+        # In a text that is full of such letters, one look at each byte is quicker.
+        w.looks += 1
+        w.dense = w.looks * 256 > l.to - w.base + 16.kb
+      return l if self.matches(w!, text[l.from..self.bare(text, l)])
       at = l.to + 1
-    None
+    return None if at >= text.len()
+    let e = w.dfa.find_line!(self.nfa, text, at)
+    # After the last newline there is no line.
+    if e == engine.NONE or e == text.len() and text[e - 1] == U8(10) then None else line_around(text, e, at)
 
   # How many lines from `from` on, which is the start of a line, have a match
   fn count(self, w: inout Work, text: Str, from: Int) -> Int:
@@ -160,9 +148,7 @@ struct Regex:
     if best == text.len() then -1 else best
 
   fn matches(self, w: inout Work, text: Str) -> Bool:
-    let e = w.dfa.find!(self.nfa, text, 0, true, false)
-    return e != engine.NONE if e != engine.UNSURE
-    w.matcher.find!(self.nfa, text, 0, text.len(), false).len() > 0
+    w.dfa.find!(self.nfa, text, 0, true, false) != engine.NONE
 
   # `matches` for the text between `from` and `to`
   fn hit(self, w: inout Work, text: Str, from: Int, to: Int, c: cap pcre.Pcre) -> Bool:
@@ -201,20 +187,20 @@ struct Regex:
     # One automaton finds the end, and the other one goes back from there.
     let end = w.dfa.find!(self.nfa, text, from, false, false)
     return None if end == engine.NONE
-    let start = if end >= 0 then self.start(w!, text, end, from) else engine.UNSURE
+    let start = self.start(w!, text, end, from)
     return Span(from: start, to: end) if start >= 0
     let g = w.matcher.find!(self.nfa, text, from, text.len(), false)
     span_of(g)
 
-  # Where the match that ends at `end` starts, but not before `least`. UNSURE if only the matcher can tell.
+  # Where the match that ends at `end` starts, but not before `least`. NONE if the matcher is the better way to find out.
   fn start(self, w: inout Work, text: Str, end: Int, least: Int) -> Int:
     if w.behind.is_empty():
       # For `\w` and its like the automaton is large, and making it takes as long as the matcher needs for this many matches.
       w.slow += 1
-      return engine.UNSURE if w.slow * 2 < self.nfa.states.len()
+      return engine.NONE if w.slow * 2 < self.nfa.states.len()
       w.back = engine.build_back(self.tree, self.size) ?? engine.Nfa()
       w.behind.push!(engine.Dfa.new(w.back, true))
-    return engine.UNSURE if w.back.states.is_empty()
+    return engine.NONE if w.back.states.is_empty()
     let back = replace(w.back!, engine.Nfa())
     let start = w.behind[0].find_back!(back, text, end, least)
     w.back = back

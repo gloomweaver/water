@@ -183,7 +183,7 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   let n = engine.build(p.tree, p.names.len(), STATES)?
   # Without this one, `Matcher` looks for the start, which is slower.
   let back = engine.build_back(p.tree, STATES) ?? engine.Nfa()
-  let small = n.states.len() <= TABLED and back.states.len() <= TABLED and back.states.len() > 0 and not n.unicode_words
+  let small = n.states.len() <= TABLED and back.states.len() <= TABLED and back.states.len() > 0 and n.words.is_empty()
   let ahead = if small then table(n, false) else None
   let behind = if ahead is engine.Dfa then table(back, true) else None
   # If a match can only be at the start, the rest of the text says nothing.
@@ -376,20 +376,17 @@ struct Plan:
       w.from = starts(code, self.behind, text, end, from)
     else:
       w.prepare!(self)
-      let end = if from < w.unsure then engine.UNSURE else w.ahead[0].find!(self.nfa, text, from, false, false)
+      let end = w.ahead[0].find!(self.nfa, text, from, false, false)
       return false if end == engine.NONE
-      if end == engine.UNSURE and from >= w.unsure:
-        w.unsure = max(w.unsure, w.ahead[0].stop)
-      let begin = if end >= 0 and self.back.states.len() > 0 then w.behind[0].find_back!(self.back, text, end, from) else engine.UNSURE
-      # Only following all ways at once can tell where words of all alphabets begin and end.
-      if begin < 0:
+      # The automaton for the way back can be too large.
+      if self.back.states.is_empty():
         w.with_matcher!(self)
         w.slots = w.matcher[0].find!(self.nfa, text, from, text.len(), false)
         return false if w.slots.is_empty()
         w.from = w.slots[0]
         w.to = w.slots[1]
         return true
-      w.from = begin
+      w.from = w.behind[0].find_back!(self.back, text, end, from)
       w.to = end
     return true if self.groups == 1
     if self.ahead.width > 0:
@@ -495,10 +492,7 @@ struct Plan:
         from = max(0, w.needle - Int(code[self.many + words.BEFORE]))
     return ends(code, self.ahead, w!, text, from, true) >= 0 if self.ahead.width > 0
     w.prepare!(self)
-    let end = w.ahead[0].find!(self.nfa, text, from, true, false)
-    return end >= 0 if end != engine.UNSURE
-    w.with_matcher!(self)
-    not w.matcher[0].find!(self.nfa, text, from, text.len(), false).is_empty()
+    w.ahead[0].find!(self.nfa, text, from, true, false) != engine.NONE
 
   # What `next` found
   fn found(self, code: Str, w: Work, text: Str) -> Match:
@@ -515,7 +509,6 @@ struct Work:
   passed: Int = 0
   crowded: Bool = false  # and they are too near to each other for that
   remember: Bool = false  # for more than one match, see `engine.Dead`
-  unsure: Int = 0  # up to here, only following all ways at once tells where a match ends
   dead: Map<Int, Bool> = Map()
   nfa: engine.Nfa = engine.Nfa()  # for `matcher`, if there are tables
   # One or none
@@ -566,6 +559,7 @@ fn plan(code: Str, groups: Bool, len: Int) -> Plan:
     let words = next + p.back.states.len() * 5 + p.back.steps.len() * 4
     for i in 0..get4(code, WORD_RANGES * 4):
       p.nfa.words.push!(engine.word_range(get4(code, words + i * 8), get4(code, words + i * 8 + 4)))
+    p.back.words = p.nfa.words
   p
 
 fn automaton(code: Str, head: Int, from: Int) -> engine.Nfa:

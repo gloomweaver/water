@@ -171,62 +171,47 @@ impl Regex {
                 Some(line_around(text, i, from))
             };
         }
-        let many = !self.many.is_empty() && !w.crowded;
-        if (!self.needle.is_empty() || many) && !w.dense {
-            while at < text.n() {
-                let i = if self.needle.len() == 1 {
-                    self.needle[0].find(text, at)
-                } else if many {
-                    words::find(&self.many, text, at)
-                } else {
-                    self.first(w, text, at)
-                };
-                if i == words::CROWDED {
-                    w.crowded = true;
-                    return self.line(w, text, at);
-                }
-                if i < 0 {
-                    return None;
-                }
-                let l = line_around(text, i, at);
-                if self.sure {
-                    return Some(l);
-                }
-                if self.letter {
-                    // In a text that is full of such letters, one look at each byte is quicker.
-                    w.looks += 1;
-                    w.dense = w.looks * 256 > l.to - w.base + 16 * KB;
-                }
-                if self.matches(w, text.cut(l.from, self.bare(text, l))) {
-                    return Some(l);
-                }
-                at = l.to + 1;
-                if w.dense {
-                    return self.line(w, text, at);
-                }
+        while at < text.n()
+            && !w.dense
+            && (!self.needle.is_empty() || !self.many.is_empty() && !w.crowded)
+        {
+            let i = if self.needle.n() == 1 {
+                self.needle[0].find(text, at)
+            } else if !self.many.is_empty() && !w.crowded {
+                words::find(&self.many, text, at)
+            } else {
+                self.first(w, text, at)
+            };
+            if i == words::CROWDED {
+                w.crowded = true;
+                continue;
             }
-            return None;
-        }
-        while at < text.n() {
-            let mut e = w.dfa.find_line(&self.nfa, text, at);
-            if e == engine::NONE {
+            if i < 0 {
                 return None;
             }
-            let sure = e != engine::UNSURE;
-            if !sure {
-                e = w.dfa.stop;
+            let l = line_around(text, i, at);
+            if self.sure {
+                return Some(l);
             }
-            // After the last newline there is no line.
-            if e == text.n() && text[u(e - 1)] == 10 {
-                return None;
+            if self.letter {
+                // In a text that is full of such letters, one look at each byte is quicker.
+                w.looks += 1;
+                w.dense = w.looks * 256 > l.to - w.base + 16 * KB;
             }
-            let l = line_around(text, e, at);
-            if sure || self.matches(w, text.cut(l.from, self.bare(text, l))) {
+            if self.matches(w, text.cut(l.from, self.bare(text, l))) {
                 return Some(l);
             }
             at = l.to + 1;
         }
-        None
+        if at >= text.n() {
+            return None;
+        }
+        let e = w.dfa.find_line(&self.nfa, text, at);
+        // After the last newline there is no line.
+        if e == engine::NONE || e == text.n() && text[u(e - 1)] == 10 {
+            return None;
+        }
+        Some(line_around(text, e, at))
     }
 
     // How many lines from `from` on, which is the start of a line, have a match
@@ -295,13 +280,7 @@ impl Regex {
     }
 
     fn matches(&self, w: &mut Work, text: &[u8]) -> bool {
-        let e = w.dfa.find(&self.nfa, text, 0, true, false);
-        if e != engine::UNSURE {
-            return e != engine::NONE;
-        }
-        !w.matcher
-            .find(&self.nfa, text, 0, text.n(), false)
-            .is_empty()
+        w.dfa.find(&self.nfa, text, 0, true, false) != engine::NONE
     }
 
     // `matches` for the text between `from` and `to`
@@ -367,11 +346,7 @@ impl Regex {
         if end == engine::NONE {
             return None;
         }
-        let start = if end >= 0 {
-            self.start(w, text, end, from)
-        } else {
-            engine::UNSURE
-        };
+        let start = self.start(w, text, end, from);
         if start >= 0 {
             return Some(Span {
                 from: start,
@@ -381,7 +356,7 @@ impl Regex {
         span_of(&w.matcher.find(&self.nfa, text, from, text.n(), false))
     }
 
-    // Where the match that ends at `end` starts, but not before `least`. UNSURE if only the matcher can tell.
+    // Where the match that ends at `end` starts, but not before `least`. NONE if the matcher is the better way to find out.
     fn start(&self, w: &mut Work, text: &[u8], end: Int, least: Int) -> Int {
         let Some((back, behind)) = &mut w.behind else {
             // For `\w` and its like the automaton is large, and making it takes as long as the matcher needs for this many matches.
@@ -392,10 +367,10 @@ impl Regex {
                 w.behind = Some((back, behind));
                 return self.start(w, text, end, least);
             }
-            return engine::UNSURE;
+            return engine::NONE;
         };
         if back.states.is_empty() {
-            return engine::UNSURE;
+            return engine::NONE;
         }
         behind.find_back(back, text, end, least)
     }
