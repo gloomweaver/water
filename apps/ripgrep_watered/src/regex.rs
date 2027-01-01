@@ -28,6 +28,9 @@ pub struct Work {
     dense: bool,
     dfa: engine::Dfa,
     matcher: engine::Matcher,
+    // The pattern from its end to its start, for going back from where a match ends. None until there were many matches.
+    behind: Option<(engine::Nfa, engine::Dfa)>,
+    slow: Int, // how many matches there were before that
     // For PCRE2: where the text begins for it, what it works with, and what went wrong
     pub base: Int,
     room: pcre::Room,
@@ -45,6 +48,8 @@ pub struct Regex {
     whole: bool, // there is one needle, which must be a word of its own
     letter: bool, // there is one needle, and it is only the first byte of a letter outside of ASCII
     unicode: bool, // and words can have other letters than those of ASCII
+    tree: syntax::Node,
+    size: Int,                       // how many states an automaton may have
     pub pcre: Option<pcre::Pattern>, // Then PCRE2 does all of the work, and the rest means nothing.
 }
 
@@ -102,6 +107,8 @@ impl Regex {
             sure,
             whole,
             unicode,
+            tree: tree.clone(),
+            size,
             pcre: None,
         })
     }
@@ -113,6 +120,8 @@ impl Regex {
             dense: false,
             dfa: engine::Dfa::new(&self.nfa, false),
             matcher: engine::Matcher::new(&self.nfa),
+            behind: None,
+            slow: 0,
             base: 0,
             room: if let Some(p) = &self.pcre {
                 pcre::work(p)
@@ -353,9 +362,19 @@ impl Regex {
 
     // Where the first match from `from` on and its groups start and end. Empty if there is none.
     pub fn groups(&self, w: &mut Work, text: &[u8], from: Int) -> Vec<Int> {
+        self.found(w, text, from, self.names.n())
+    }
+    // Only where it starts and ends
+    pub fn span(&self, w: &mut Work, text: &[u8], from: Int) -> Vec<Int> {
+        self.found(w, text, from, 1)
+    }
+    // The first `n` groups, of which the first one is the match itself
+    fn found(&self, w: &mut Work, text: &[u8], from: Int, n: Int) -> Vec<Int> {
         if let Some(p) = &self.pcre {
             let base = w.base;
-            return self.ask(w, p, text, base, from, self.names.n());
+            let mut g = self.ask(w, p, text, base, from, self.names.n());
+            g.truncate(u(n * 2));
+            return g;
         }
         if self.exact {
             let i = self.needle[0].find(text, from);
@@ -380,20 +399,44 @@ impl Regex {
             }
             at = i + 1;
         }
-        if w.dfa.find(&self.nfa, text, from, true, false) == engine::NONE {
+        // One automaton finds the end, and the other one goes back from there. Only the groups inside need the slow way.
+        let end = w.dfa.find(&self.nfa, text, from, false, false);
+        if end == engine::NONE {
             return vec![];
         }
-        w.matcher.find(&self.nfa, text, from, text.n(), false)
-    }
-
-    // Only where it starts and ends
-    pub fn span(&self, w: &mut Work, text: &[u8], from: Int) -> Vec<Int> {
-        let g = self.groups(w, text, from);
-        if g.is_empty() {
-            g
+        let start = if end >= 0 {
+            self.start(w, text, end, from)
         } else {
-            vec![g[0], g[1]]
+            engine::UNSURE
+        };
+        if n == 1 && start >= 0 {
+            return vec![start, end];
         }
+        let mut g = if start >= 0 {
+            w.matcher.find(&self.nfa, text, start, end, true)
+        } else {
+            w.matcher.find(&self.nfa, text, from, text.n(), false)
+        };
+        g.truncate(u(n * 2));
+        g
+    }
+    // Where the match that ends at `end` starts, but not before `least`. UNSURE if only the matcher can tell.
+    fn start(&self, w: &mut Work, text: &[u8], end: Int, least: Int) -> Int {
+        let Some((back, behind)) = &mut w.behind else {
+            // For `\w` and its like the automaton is large, and making it takes as long as the matcher needs for this many matches.
+            w.slow += 1;
+            if w.slow * 2 >= self.nfa.states.n() {
+                let back = engine::build_back(&self.tree, self.size).unwrap_or_default();
+                let behind = engine::Dfa::new(&back, true);
+                w.behind = Some((back, behind));
+                return self.start(w, text, end, least);
+            }
+            return engine::UNSURE;
+        };
+        if back.states.is_empty() {
+            return engine::UNSURE;
+        }
+        behind.find_back(back, text, end, least)
     }
 }
 
