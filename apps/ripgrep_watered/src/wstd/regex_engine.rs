@@ -1132,58 +1132,59 @@ impl Dfa {
         d: &[u8],
         states: &mut Vec<Int>,
     ) -> [Int; 4] {
-        let mut u_ = states[0];
-        let mut v = states[1];
-        let mut w = states[2];
-        let mut x = states[3];
+        let mut state_a = states[0];
+        let mut state_b = states[1];
+        let mut state_c = states[2];
+        let mut state_d = states[3];
         let mut i = 0;
+        // 1 if it stopped between the two pairs: `a` and `b` are one byte further then.
         let mut more = 0;
         // One pair after the other, so that the processor has room for all of this in its registers.
         while i < a.n() {
-            let iu = u_.wrapping_add(self.classes[a[u(i)] as usize] as Int);
-            let iv = v.wrapping_add(self.classes[b[u(i)] as usize] as Int);
-            u_ = self.table[u(iu)] as Int;
-            v = self.table[u(iv)] as Int;
-            if u_ | v < 0 {
-                u_ = self.next(n, iu);
-                v = self.next(n, iv);
-                if u_ | v < 0 {
+            let entry_a = state_a.wrapping_add(self.classes[a[u(i)] as usize] as Int);
+            let entry_b = state_b.wrapping_add(self.classes[b[u(i)] as usize] as Int);
+            state_a = self.table[u(entry_a)] as Int;
+            state_b = self.table[u(entry_b)] as Int;
+            if state_a | state_b < 0 {
+                state_a = self.next(n, entry_a);
+                state_b = self.next(n, entry_b);
+                if state_a | state_b < 0 {
                     // The states before this byte are where the rows of the table begin.
-                    u_ = iu - iu % self.width;
-                    v = iv - iv % self.width;
+                    state_a = entry_a - entry_a % self.width;
+                    state_b = entry_b - entry_b % self.width;
                     break;
                 }
             }
-            let iw = w.wrapping_add(self.classes[c[u(i)] as usize] as Int);
-            let ix = x.wrapping_add(self.classes[d[u(i)] as usize] as Int);
-            w = self.table[u(iw)] as Int;
-            x = self.table[u(ix)] as Int;
-            if w | x < 0 {
-                w = self.next(n, iw);
-                x = self.next(n, ix);
-                if w | x < 0 {
-                    w = iw - iw % self.width;
-                    x = ix - ix % self.width;
+            let entry_c = state_c.wrapping_add(self.classes[c[u(i)] as usize] as Int);
+            let entry_d = state_d.wrapping_add(self.classes[d[u(i)] as usize] as Int);
+            state_c = self.table[u(entry_c)] as Int;
+            state_d = self.table[u(entry_d)] as Int;
+            if state_c | state_d < 0 {
+                state_c = self.next(n, entry_c);
+                state_d = self.next(n, entry_d);
+                if state_c | state_d < 0 {
+                    state_c = entry_c - entry_c % self.width;
+                    state_d = entry_d - entry_d % self.width;
                     more = 1;
                     break;
                 }
             }
             i += 1;
         }
-        *states = vec![u_, v, w, x];
+        *states = vec![state_a, state_b, state_c, state_d];
         [i + more, i + more, i, i]
     }
     // The same for one text. Returns what happened, or 0 at the end. `stop` says where.
-    fn quiet(&mut self, n: &Nfa, text: &[u8], from: Int, to: Int, state: Int) -> Int {
-        let mut s = state;
+    fn quiet(&mut self, n: &Nfa, text: &[u8], from: Int, to: Int, start: Int) -> Int {
+        let mut state = start;
         for i in from..to {
-            let k = s.wrapping_add(self.classes[text[u(i)] as usize] as Int);
-            s = self.table[u(k)] as Int;
-            if s < 0 {
-                s = self.next(n, k);
-                if s < 0 {
+            let entry = state.wrapping_add(self.classes[text[u(i)] as usize] as Int);
+            state = self.table[u(entry)] as Int;
+            if state < 0 {
+                state = self.next(n, entry);
+                if state < 0 {
                     self.stop = i;
-                    return s;
+                    return state;
                 }
             }
         }
