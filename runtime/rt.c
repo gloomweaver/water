@@ -4176,13 +4176,33 @@ void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is
 // ---- SHA-256 with the instructions of the processor
 
 #if defined(__aarch64__) && defined(__clang__)
+#include <arm_acle.h>
 #include <arm_neon.h>
 #ifdef __linux__
 #include <sys/auxv.h>
 static int sha256_known(void) { return getauxval(AT_HWCAP) >> 6 & 1; }
+static int crc32_known(void) { return getauxval(AT_HWCAP) >> 7 & 1; }
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+static int sha256_known(void) { return 1; }
+static int crc32_known(void) { int v = 0; size_t n = sizeof v; return sysctlbyname("hw.optional.armv8_crc32", &v, &n, 0, 0) == 0 && v != 0; }
 #else
 static int sha256_known(void) { return 1; }
+static int crc32_known(void) { return 0; }
 #endif
+__attribute__((target("crc"))) static uint32_t crc32_hw(uint32_t sum, const uint8_t *p, int64_t n) {
+  uint32_t c = ~sum;
+  while (n >= 32) {
+    uint64_t a, b, d, e;
+    memcpy(&a, p, 8); memcpy(&b, p + 8, 8); memcpy(&d, p + 16, 8); memcpy(&e, p + 24, 8);
+    c = __crc32d(c, a); c = __crc32d(c, b); c = __crc32d(c, d); c = __crc32d(c, e);
+    p += 32; n -= 32;
+  }
+  while (n >= 8) { uint64_t v; memcpy(&v, p, 8); c = __crc32d(c, v); p += 8; n -= 8; }
+  while (n >= 4) { uint32_t v; memcpy(&v, p, 4); c = __crc32w(c, v); p += 4; n -= 4; }
+  while (n--) c = __crc32b(c, *p++);
+  return ~c;
+}
 __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {
   uint32x4_t a = vld1q_u32(h), e = vld1q_u32(h + 4), a0 = a, e0 = e, w[4];
   for (int i = 0; i < 4; i++) w[i] = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(p + 16 * i)));
@@ -4195,6 +4215,8 @@ __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint
 }
 #elif defined(__x86_64__)
 #include <immintrin.h>
+static int crc32_known(void) { return 0; }
+static uint32_t crc32_hw(uint32_t sum, const uint8_t *p, int64_t n) { (void)sum; (void)p; (void)n; return 0; }
 static int sha256_known(void) {
   unsigned a, b, c, d;
   if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 9 & 1) || !(c >> 19 & 1)) return 0;  // SSSE3 and SSE4.1
@@ -4217,6 +4239,8 @@ __attribute__((target("sha,sse4.1"))) static void sha256_block(uint32_t *h, cons
 #else
 static int sha256_known(void) { return 0; }
 static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {}
+static int crc32_known(void) { return 0; }
+static uint32_t crc32_hw(uint32_t sum, const uint8_t *p, int64_t n) { (void)sum; (void)p; (void)n; return 0; }
 #endif
 // Adds the first 64 bytes of `s` to the hash. 0 if this processor has no instructions for it, or if there are fewer bytes; then `std.crypto`
 // computes it, or stops the program.
@@ -4226,6 +4250,20 @@ int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) {
   if (!x) atomic_store_explicit(&known, x = 1 + sha256_known(), memory_order_relaxed);
   if (x == 1 || s->n < 64) return 0;
   sha256_block(h, (const uint8_t *)s->p, k); return 1;
+}
+// Updates an IEEE CRC-32 with the bytes of `s` (a `Str` or `[U8]`). -1 if the processor has no instructions for it.
+int64_t rt_crc32(int64_t sum, void *s) {
+  static _Atomic int known;  // 1 no, 2 yes
+  int x = atomic_load_explicit(&known, memory_order_relaxed);
+  if (!x) atomic_store_explicit(&known, x = 1 + crc32_known(), memory_order_relaxed);
+  if (x == 1) return -1;
+  struct { char *p; int64_t n; } *v = s;
+  return (int64_t)crc32_hw((uint32_t)sum, (const uint8_t *)v->p, v->n);
+}
+void rt_str_append_bytes(Str *s, List *l) {
+  if (!l->n) return;
+  Piece a = {l->p, l->n};
+  rt_str_add(s, &a, 1);
 }
 void rt_bytes_text(Str *o, List *l) { Str s = {l->p, l->n, 0}; rt_str_copy(o, &s); }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
