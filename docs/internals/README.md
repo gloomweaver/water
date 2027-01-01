@@ -11,6 +11,7 @@ The other pages:
 * [The runtime, part by part](runtime.md): memory, tasks, channels, files, network and the lockdown
 * [The regex engine, step by step](regex.md): from a pattern to a table, and the quick ways around it
 * [`wgrep`, from the command to the printed line](wgrep.md): flags, folders, tasks, lines and output
+* [The library, module by module](std.md): the prelude, macros such as `@json`, HTTP, gzip, proofs, and what is unusual in each file
 
 ## The way of a program
 
