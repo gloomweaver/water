@@ -8,6 +8,7 @@ run and test it.
 The other pages:
 
 * [The compiler, step by step](compiler.md): what each step makes of the same few lines, and where to start reading
+* [The runtime, part by part](runtime.md): memory, tasks, channels, files, network and the lockdown
 
 ## The way of a program
 
