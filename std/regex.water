@@ -173,7 +173,8 @@ const LEADS = 2  # each match begins with a needle
 const ODD = 4  # it may match nothing between the bytes of a character
 const WORD_RANGES = 27
 const MANY = 28
-const HEADER = 29  # numbers at the start
+const LEAD = 29
+const HEADER = 30  # numbers at the start
 
 # In a table, an entry is 0 if no match can follow, and else where the next state's row begins, plus HIT if a match ends (or starts)
 # before this byte.
@@ -189,6 +190,9 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   # If a match can only be at the start, the rest of the text says nothing.
   let need: [[Int]] = if engine.only_at_start(p.tree) then [] else needle.required(p.tree)
   let only: [Int] = if need.len() == 1 then need[0] else []
+  # What each match begins with, if the needle is further behind, as in `user_\\d+@example\\.com`. A single letter or digit is everywhere.
+  let start: [Int] = if only.is_empty() or leads(p.tree, need) then [] else leading(p.tree)
+  let lead: [Int] = if start.len() > 1 then start else []
   # Several texts, of which every match contains one
   let many = if need.len() > 1 then words.new(need) else ""
   var flags = 0
@@ -204,7 +208,7 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
 
   var head = [p.names.len(), flags, names.len(), only.len()]
   var out: [U8] = []
-  for x in only:
+  for x in [..only, ..lead]:
     put(out!, x, 4)
   for i in 0..many.len():
     out.push!(many[i])
@@ -234,10 +238,11 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
     head.push!(0)
   head.push!(n.words.len())
   head.push!(many.len())
-  var start: [U8] = []
+  head.push!(lead.len())
+  var numbers: [U8] = []
   for x in head:
-    put(start!, x, 4)
-  start.text() + names + out.text()
+    put(numbers!, x, 4)
+  numbers.text() + names + out.text()
 
 # The whole table, or None if it is too large
 fn table(n: engine.Nfa, back: Bool) -> engine.Dfa?:
@@ -326,6 +331,7 @@ struct Plan:
   ahead: Table
   behind: Table
   needle: [needle.Needle] = []  # one or none
+  lead: [needle.Needle] = []  # the same for what each match begins with, if that is something else
   many: Int = 0  # where in `code` the words for `words.find` begin and end. 0 without them.
   many_end: Int = 0
   states: Int = 0  # of the automaton for groups, which begins at `at`, if there are tables
@@ -361,6 +367,9 @@ struct Plan:
         return true
       if self.flags & LEADS != 0:
         from = w.needle
+      if self.lead.len() > 0:
+        from = self.lead[0].find(text, from)
+        return false if from < 0
     else if self.many > 0 and not w.crowded:
       return false if not self.has_words(code, w!, text, from)
       if self.flags & LEADS != 0 and not w.crowded:
@@ -535,20 +544,26 @@ const SMALL = 16384
 # In a short text, looking for a needle first takes longer than it saves.
 const SHORT = 256
 
+fn needle_at(code: Str, at: Int, len: Int) -> needle.Needle:
+  var units: [Int] = []
+  for i in 0..len:
+    units.push!(get4(code, at + i * 4))
+  needle.Needle.new(units)
+
 fn plan(code: Str, groups: Bool, len: Int) -> Plan:
   let names = get4(code, 8)
   let needles = get4(code, 12)
   let tabled = get4(code, 16) > 0
+  let lead = get4(code, LEAD * 4)
   let many = get4(code, MANY * 4)
-  let first = HEADER * 4 + names + needles * 4 + many
+  let first = HEADER * 4 + names + (needles + lead) * 4 + many
   let ahead = table_at(code, 4, first)
   let behind = table_at(code, 12, first + 256 + ahead.size * 2)
   var p = Plan(groups: if groups then get4(code, 0) else 1, flags: get4(code, 4), names: names, ahead: ahead, behind: behind)
   if len >= SHORT and needles > 0:
-    var units: [Int] = []
-    for i in 0..needles:
-      units.push!(get4(code, HEADER * 4 + names + i * 4))
-    p.needle.push!(needle.Needle.new(units))
+    p.needle.push!(needle_at(code, HEADER * 4 + names, needles))
+    if lead > 0:
+      p.lead.push!(needle_at(code, HEADER * 4 + names + needles * 4, lead))
   if len >= SHORT and many > 0:
     p.many = first - many
     p.many_end = first
