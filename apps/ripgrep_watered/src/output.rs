@@ -1,7 +1,7 @@
 // What is printed for the lines that were found. One `Output` belongs to one task, and holds the text for some files. `src/output.water`
 use crate::args;
 use crate::plan::Plan;
-use crate::regex::Work;
+use crate::regex::{self, Work};
 use crate::rt::*;
 use crate::wstd::bytes;
 
@@ -102,9 +102,9 @@ impl Output {
 
     // Finds the matches that start between `from` and `to`. They are remembered from `from` on.
     pub fn find(&mut self, p: &Plan, w: &mut Work, text: &[u8], from: Int, to: Int) {
-        self.found = vec![];
+        self.found.clear(); // which keeps the memory for the next line
         self.new = vec![];
-        self.put = vec![];
+        self.put.clear();
         if !p.spans {
             return;
         }
@@ -121,25 +121,32 @@ impl Output {
             let g = if with_groups {
                 p.re.groups(w, text.cut(0, end), at)
             } else {
-                p.re.span(w, text.cut(0, end), at)
+                vec![]
             };
-            if g.is_empty() || g[0] >= to && !(g[0] == from && from == to) {
+            let Some(m) = (if with_groups {
+                regex::span_of(&g)
+            } else {
+                p.re.span(w, text.cut(0, end), at)
+            }) else {
+                break;
+            };
+            if m.from >= to && !(m.from == from && from == to) {
                 break;
             }
-            at = if g[0] == g[1] { g[1] + 1 } else { g[1] };
-            if g[0] == g[1] && g[1] == last {
+            at = if m.from == m.to { m.to + 1 } else { m.to };
+            if m.from == m.to && m.to == last {
                 continue;
             }
-            last = g[1];
-            self.found.push(g[0] - from);
-            self.found.push(g[1] - from);
+            last = m.to;
+            self.found.push(m.from - from);
+            self.found.push(m.to - from);
             if with_groups {
-                add!(self.new, text.cut(copied, g[0]));
+                add!(self.new, text.cut(copied, m.from));
                 let a = self.new.n();
                 self.replace(p, text, &g);
                 self.put.push(a);
                 self.put.push(self.new.n());
-                copied = g[1];
+                copied = m.to;
             }
         }
         if with_groups && !self.found.is_empty() {
@@ -270,9 +277,20 @@ impl Output {
             return self.several_found(p, text, &ms, offset, n);
         }
         if p.a.only_matching {
+            // What stands before the first match of a line also stands before the others, unless it says where they are.
+            let same = !(p.color || p.column || p.a.byte_offset || !self.url.is_empty());
+            let mut head = vec![];
             for k in 0..ms.n() / 2 {
                 let (a, b) = (ms[u(k * 2)], ms[u(k * 2 + 1)]);
-                self.before(p, offset + a, n, a + 1, context);
+                if k > 0 && same {
+                    add!(self.text, head);
+                } else {
+                    let from = self.text.len();
+                    self.before(p, offset + a, n, a + 1, context);
+                    if same {
+                        head = self.text[from..].to_vec();
+                    }
+                }
                 self.marked(p, text.cut(a, b), &[0, b - a], context);
             }
         } else if p.a.vimgrep {
