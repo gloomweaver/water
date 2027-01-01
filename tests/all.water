@@ -336,8 +336,8 @@ fn differs(want: Str, got: Str, err: Str) -> Str:
   if want == got then "" else "  want {want}\n  got  {got}\n{err}"
 
 # The compiler with these variables set
-fn water(set: Setup, vars: [Str], args: [Str], input: Str, sys: cap System) -> Output | Fail:
-  sys.proc.execute(Command(words: [set.water, ..args], input: input, env: ["WATER_VERIFY=1", ..vars]))
+fn water(set: Setup, vars: [Str], args: [Str], input: Str, proc: cap Proc) -> Output | Fail:
+  proc.execute(Command(words: [set.water, ..args], input: input, env: ["WATER_VERIFY=1", ..vars]))
 
 # ------------------------------------------------------------- programs
 
@@ -352,11 +352,11 @@ fn build_c(set: Setup, sys: cap System) -> () | Fail:
   sys.fs.write(cc, "#!/bin/sh\nexec cc -fsanitize=address -g \"$@\"\n")?
   return IoError(msg: "cannot make {cc} a program") if sys.proc.run(["chmod", "+x", cc])? != 0
 
-fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
+fn programs(jobs: inout [Job], set: Setup, fs: cap Fs) -> () | Fail:
   for f in tests_in("tests/run", ".water")?:
     let expected = f.replace(".water", ".out")
-    if sys.fs.info(expected).has_value():
-      let want = sys.fs.read(expected)?
+    if fs.info(expected).has_value():
+      let want = fs.read(expected)?
       for b in set.backends:
         jobs.push!(Job(kind: "program", name: f, src: b, want: want))
   if set.mac:
@@ -364,7 +364,7 @@ fn programs(jobs: inout [Job], set: Setup, sys: cap System) -> () | Fail:
       jobs.push!(Job(kind: "inside", name: "a program inside another sandbox " + options, src: options, want: ""))
   else:
     for old in ["1", "2", "3", "landlock", "rule", "restrict", "privs", "seccomp"]:
-      jobs.push!(Job(kind: "old", name: "the lockdown on a system with OLD=" + old, src: old, want: sys.fs.read("tests/run/lockdown/old.out")?))
+      jobs.push!(Job(kind: "old", name: "the lockdown on a system with OLD=" + old, src: old, want: fs.read("tests/run/lockdown/old.out")?))
 
 # Whether a file is for `water test`
 fn is_tests(f: Str) -> Bool:
@@ -377,26 +377,26 @@ fn program(j: Job, set: Setup) -> Str | Fail:
   differs(j.want, o.out, "with {j.src}\n{o.err}")
 
 # `water i` with files, and as a session
-fn in_memory(jobs: inout [Job], sys: cap System) -> () | Fail:
+fn in_memory(jobs: inout [Job], fs: cap Fs) -> () | Fail:
   for f in tests_in("tests/run", ".water")?:
     let expected = f.replace(".water", ".out")
     # These start themselves again, and the program that they find is the one that runs all code in memory.
-    if not is_tests(f) and not ["eprint", "limits_all", "mapped", "overflow", "caps", "slices"].contains(path.stem(f)) and sys.fs.info(expected).has_value():
-      jobs.push!(Job(kind: "i", name: "water i " + f, src: f, want: sys.fs.read(expected)?))
-  for c in cases(sys.fs.read("tests/session/cases.txt")?):
+    if not is_tests(f) and not ["eprint", "limits_all", "mapped", "overflow", "caps", "slices"].contains(path.stem(f)) and fs.info(expected).has_value():
+      jobs.push!(Job(kind: "i", name: "water i " + f, src: f, want: fs.read(expected)?))
+  for c in cases(fs.read("tests/session/cases.txt")?):
     jobs.push!(Job(kind: "session", name: "water i: " + c.name, src: c.src, want: c.want))
   jobs.push!(Job(kind: "terminal", name: "water i on a terminal"))
 fn interpreted(j: Job, set: Setup) -> Str | Fail:
   let o = water(set, [], ["i", "--allow-all", "-L" + set.dir, "-lcalls", j.src], "")?
   if o.code != 0 then "  code {o.code}\n{o.err}{o.out[max(0, o.out.len() - 1500)..]}" else differs(j.want, o.out, o.err)
 # Options stand behind ` $ ` in the name of the case, with `|` between them.
-fn typed_in(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn typed_in(j: Job, set: Setup, proc: cap Proc) -> Str | Fail:
   let at = j.name.find(" $ ") ?? -1
   let flags: [Str] = if at < 0 then [] else j.name[at + 3..].split("|")
-  let o = sys.proc.execute(Command(words: ["sh", "-c", "exec \"$0\" i \"$@\" 2>&1", set.water, ..flags, "-L" + set.dir, "-lcalls"], input: j.src + "\n", env: ["WATER_VERIFY=1"]))?
+  let o = proc.execute(Command(words: ["sh", "-c", "exec \"$0\" i \"$@\" 2>&1", set.water, ..flags, "-L" + set.dir, "-lcalls"], input: j.src + "\n", env: ["WATER_VERIFY=1"]))?
   differs(j.want, o.out.trim(), "code {o.code}")
-fn terminal(set: Setup, sys: cap System) -> Str | Fail:
-  let o = sys.proc.execute(Command(words: ["python3", "tests/session/terminal.py", set.water]))?
+fn terminal(set: Setup, proc: cap Proc) -> Str | Fail:
+  let o = proc.execute(Command(words: ["python3", "tests/session/terminal.py", set.water]))?
   if o.out == "fine\n" then "" else "  {o.out}{o.err}"
 
 # An older system has the same lockdown for files. One that cannot do it runs nothing of the program, and says why.
@@ -406,12 +406,12 @@ fn old_system(j: Job, set: Setup) -> Str | Fail:
   if o.code == 1 and o.out == "" and o.err.contains("this system cannot hold the program to its capabilities: ") then "" else "  code {o.code}\n{o.out}{o.err}"
 
 # macOS does not put a sandbox into another one. The program says so, and goes on.
-fn inside(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn inside(j: Job, set: Setup, proc: cap Proc) -> Str | Fail:
   let exe = "{set.dir}/inside{j.src}"
   let built = water(set, [], ["build", ..if j.src == "" then [] else [j.src], "tests/run/basics.water", "-o", exe], "")?
   return built.err if built.code != 0
-  let alone = sys.proc.capture([exe], "")?
-  let o = sys.proc.capture(["sandbox-exec", "-p", "(version 1)(allow default)", exe], "")?
+  let alone = proc.capture([exe], "")?
+  let o = proc.capture(["sandbox-exec", "-p", "(version 1)(allow default)", exe], "")?
   let warned = o.err.starts_with("warning: this program already runs inside another sandbox") and o.err.split("\n").len() == 2
   let good = o.code == 0 and o.out == alone.out and alone.err == "" and (if j.src == "" then warned else o.err == "")
   if good then "" else "  code {o.code}\n{o.out}{o.err}{alone.err}"
@@ -491,19 +491,19 @@ fn check(j: Job, set: Setup, w: Int) -> Str | Fail:
 fn example(j: Job, set: Setup) -> Str | Fail:
   water(set, [], ["check", j.name], "")?.err
 # Writes the source of a case and its modules, and gives the path of the main file.
-fn placed(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
+fn placed(j: Job, set: Setup, w: Int, fs: cap Fs) -> Str | Fail:
   var file = "{set.dir}/t{w}.water"
   let parts = j.src.split(MODULE)
   if parts.len() > 1:
     # Workers must not see each other's modules.
     let dir = "{set.dir}/m{w}"
-    if not sys.fs.info(dir).has_value():
-      sys.fs.make_dir(dir)?
+    if not fs.info(dir).has_value():
+      fs.make_dir(dir)?
     file = dir + "/main.water"
     for m in parts[1..parts.len()]:
       let line = m.find("\n") ?? m.len()
-      sys.fs.write("{dir}/{m[0..line]}.water", m[min(line + 1, m.len())..m.len()])?
-  sys.fs.write(file, parts[0])?
+      fs.write("{dir}/{m[0..line]}.water", m[min(line + 1, m.len())..m.len()])?
+  fs.write(file, parts[0])?
   file
 # `error E100 1:2`, from the first line of what the compiler says
 fn verdict(o: Output) -> Str:
@@ -859,12 +859,12 @@ fn symbolizer(sys: cap System) -> Bool:
   false
 # Most of the time went to the line that says so.
 # A program in C that uses the heap of the runtime without the rest
-fn heap(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn heap(j: Job, set: Setup, proc: cap Proc) -> Str | Fail:
   let exe = set.dir + "/heap" + j.src
   let flag = if j.src == "" then "-O2" else j.src
-  let built = sys.proc.capture(["cc", "-g", flag, "-o", exe, "tests/heap/heap.c", "-lpthread", "-lm"], "")?
+  let built = proc.capture(["cc", "-g", flag, "-o", exe, "tests/heap/heap.c", "-lpthread", "-lm"], "")?
   return "  {built.err}" if built.code != 0
-  let o = sys.proc.capture([exe], "")?
+  let o = proc.capture([exe], "")?
   differs("ok\n", o.out, o.err)
 
 fn profiled(j: Job, set: Setup, sys: cap System) -> Str | Fail:
@@ -913,7 +913,7 @@ fn debugged(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   let o = sys.proc.capture([exe], "")?
   return "  code {o.code}\n{o.err}" if o.code != 0
   differs(want, o.out, o.err)
-fn named(set: Setup, sys: cap System) -> Str | Fail:
+fn named(set: Setup, proc: cap Proc) -> Str | Fail:
   let one = water(set, [], ["test", VALUES, "adds"], "")?
   return "  {one.out}{one.err}" if one.code != 0 or one.out != "ok    adds\n1 passed, 0 failed\n"
   let no = water(set, [], ["test", VALUES, "subtracts"], "")?
@@ -921,7 +921,7 @@ fn named(set: Setup, sys: cap System) -> Str | Fail:
   let exe = set.dir + "/named"
   let built = water(set, [], ["build", "--debug", "--test", VALUES, "-o", exe], "")?
   return "  {built.err}" if built.code != 0
-  let o = sys.proc.capture([exe, "fails"], "")?
+  let o = proc.capture([exe, "fails"], "")?
   if o.code == 1 and o.out.starts_with("FAIL  fails\n") then "" else "  code {o.code}\n{o.out}{o.err}"
 # Newest first, or the one that WATER_LLDB names
 fn lldb(sys: cap System) -> Str?:
@@ -933,7 +933,7 @@ fn lldb(sys: cap System) -> Str?:
     return l if o.code == 0
   None
 # Builds a program, and gives these commands to LLDB.
-fn session(j: Job, set: Setup, file: Str, commands: [Str], sys: cap System) -> Str | Fail:
+fn session(j: Job, set: Setup, file: Str, commands: [Str], proc: cap Proc) -> Str | Fail:
   let exe = set.dir + "/" + path.stem(file)
   let built = water(set, [], ["build", "--debug", file, "-o", exe], "")?
   return built.err if built.code != 0
@@ -943,7 +943,7 @@ fn session(j: Job, set: Setup, file: Str, commands: [Str], sys: cap System) -> S
     args.push!("-o")
     args.push!(c)
   args.push!(exe)
-  let o = sys.proc.capture(args, "")?
+  let o = proc.capture(args, "")?
   o.out + o.err
 fn stops_in(file: Str, fs: cap Fs) -> [Int] | Fail:
   let lines = fs.read(file)?.split("\n")
@@ -1102,12 +1102,12 @@ fn kept(set: Setup, sys: cap System) -> Str | Fail:
   let left = sys.fs.read(results)?
   if left == "" then "" else "  after a run that was stopped, these are still there: {left}"
 fn touch(file: Str, proc: cap Proc) -> () | Fail:
-  let done = proc.run(["touch", file])?
+  let _ = proc.run(["touch", file])?
 
 # A proof is kept until something that it is about changes.
 # Tests with `@proof`. Without a solver, they only try their 200 inputs.
-fn proofs(j: Job, set: Setup, sys: cap System) -> Str | Fail:
-  let strict: [Str] = if sys.proc.capture(["z3", "--version"], "") is Output then ["--require-proofs"] else []
+fn proofs(j: Job, set: Setup, proc: cap Proc) -> Str | Fail:
+  let strict: [Str] = if proc.capture(["z3", "--version"], "") is Output then ["--require-proofs"] else []
   let o = water(set, [], ["test", "--macro-timeout=60", ..strict, j.name], "")?
   if o.code == 0 then "" else "  code {o.code}\n{o.out}{o.err}"
 
@@ -1185,7 +1185,6 @@ struct Talk:
       return "" if want.all w => all.contains("\"title\":\"{w}\"")
       return "  want {want}\n  got  {all}" if sys.clock.now() > end
       sys.clock.sleep(10.ms)
-    ""
   # Waits until the server has said this.
   fn said(self: inout Self, want: Str, sys: cap System) -> Str | Fail:
     let end = sys.clock.now() + 20.s
@@ -1209,7 +1208,7 @@ fn live(set: Setup, sys: cap System) -> Str | Fail:
   let mark = set.dir + "/only-here"
   var t = talk(set, "live", ["env", "PATH={mark}:{sys.env.get("PATH") ?? ""}"], [], "")?
   let why = live_steps(t!, mark, set.mac)
-  let code = sys.proc.stop(t.child)
+  let _ = sys.proc.stop(t.child)
   why
 fn live_steps(t: inout Talk, mark: Str, mac: Bool) -> Str | Fail:
   t.write!(LIVE)?
@@ -1263,17 +1262,17 @@ fn quiet(set: Setup, sys: cap System) -> Str | Fail:
     # Longer than the pause after which a proof would start
     sys.clock.sleep(600.ms)
     let bad = first + t.above!([c[3]])?
-    let code = sys.proc.stop(t.child)
+    let _ = sys.proc.stop(t.child)
     return "  {c[0]}\n{bad}" if bad != ""
   ""
 
 # The tests of a program in `apps/`, and one search with it
-fn app(j: Job, set: Setup, sys: cap System) -> Str | Fail:
+fn app(j: Job, set: Setup, proc: cap Proc) -> Str | Fail:
   let program = set.dir + "/" + path.name(j.name)
   for words in [["test"], ["build", "-o", program]]:
-    let o = sys.proc.execute(Command(words: [set.water, ..words], dir: j.name))?
+    let o = proc.execute(Command(words: [set.water, ..words], dir: j.name))?
     return "{o.out}{o.err}" if o.code != 0
-  let found = sys.proc.capture([program, "--no-config", "-n", "-w", "NAME", j.name + "/project.water", "-i"], "")?
+  let found = proc.capture([program, "--no-config", "-n", "-w", "NAME", j.name + "/project.water", "-i"], "")?
   differs("2:  name: \"wgrep\"\n", found.out, found.err)
 
 # ------------------------------------------------------------- C libraries
@@ -1397,10 +1396,10 @@ fn downloads(set: Setup, sys: cap System) -> () | Fail:
 fn water_in(dir: Str, set: Setup, args: [Str], sys: cap System) -> Output | Fail:
   let env = ["PATH={set.dir}/bin:{sys.env.get("PATH") ?? ""}", "SERVED=.", "XDG_CACHE_HOME={set.dir}/c-cache"]
   sys.proc.execute(Command(words: [set.water, ..args], dir: dir, env: env))
-fn c_project(dir: Str, packed: Str, lines: Str, sys: cap System) -> () | Fail:
+fn c_project(dir: Str, packed: Str, lines: Str, fs: cap Fs) -> () | Fail:
   path.make_dirs(dir + "/.git")?
-  sys.fs.write(dir + "/download", packed)?
-  sys.fs.write(dir + "/project.water", "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    url: \"https://example.com/download\"\n    sources: [\"*.c\"]\n{lines}")?
+  fs.write(dir + "/download", packed)?
+  fs.write(dir + "/project.water", "project:\n  main: \"main.water\"\nc_libs:\n  lib:\n    url: \"https://example.com/download\"\n    sources: [\"*.c\"]\n{lines}")?
 fn sum_line(packed: Str) -> Str:
   "    sha256: \"{encoding.hex(crypto.sha256(packed))}\"\n"
 fn fetched(j: Job, set: Setup, sys: cap System) -> Str | Fail:
@@ -1848,8 +1847,8 @@ const STYLES = [
 ]
 const FULL = 4  # the one with the forms of old code
 # Formats a text in a folder, which may have a project.water.
-fn styled(set: Setup, dir: Str, text: Str, sys: cap System) -> Output | Fail:
-  sys.proc.execute(Command(words: [set.water, "fmt", "-"], input: text, dir: dir, env: ["WATER_VERIFY=1"]))
+fn styled(set: Setup, dir: Str, text: Str, proc: cap Proc) -> Output | Fail:
+  proc.execute(Command(words: [set.water, "fmt", "-"], input: text, dir: dir, env: ["WATER_VERIFY=1"]))
 fn as_styled(j: Job, set: Setup) -> Str | Fail:
   let o = styled(set, "{set.dir}/style{j.name}", j.src)?
   differs(j.want, o.out, o.err)
@@ -1906,15 +1905,15 @@ fn indented(set: Setup, w: Int, sys: cap System) -> Str | Fail:
       return "  want {want}\n  got  {o.out}" if not o.out.contains(want)
   ""
 
-fn damaged(jobs: inout [Job], sys: cap System) -> () | Fail:
+fn damaged(jobs: inout [Job], fs: cap Fs) -> () | Fail:
   var all = []
   for f in tests_in("tests/syntax", ".txt")?:
-    for c in cases(sys.fs.read(f)?):
+    for c in cases(fs.read(f)?):
       all.push!(c.src + "\n")
   for f in tests_in("tests/run", ".water")?:
-    all.push!(sys.fs.read(f)?)
+    all.push!(fs.read(f)?)
   for f in tests_in("tests/fmt", ".in")?:
-    all.push!(sys.fs.read(f)?)
+    all.push!(fs.read(f)?)
   let bits = ["", " ", "\n", "\n  ", "\n      ", ":", ":\n", "(", ")", "[", "]", ",", "<", ">", "$", "-", "&", ".", "..", "?", "|", "x", "1", " # c\n", "# c", "\n\n\n", "->", "if", "=", "'a'", "\"s\"", "{{", "}}", "\"{{x}}\"", "!:\n    ", "=>", "@", "!", "then"]
   var r = random.Rng(state: 7)
   for k in 0..12_000:
