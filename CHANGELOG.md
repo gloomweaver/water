@@ -3,6 +3,11 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
+## Unreleased
+
+* `water run` says so if one of its options stands where it goes to the program, as in `water run app.water --no-lockdown`.
+* A wrong name after `--bin` gets a suggestion: `project.water has no program `wroker`; did you mean `worker`?`
+
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.
