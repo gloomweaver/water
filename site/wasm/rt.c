@@ -501,6 +501,7 @@ void rt_chan_close(Chan **a) {
 
 // No instructions for it here, so `std.crypto` computes it.
 int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) { (void)h; (void)s; (void)k; return 0; }
+int64_t rt_sha512(uint64_t *h, Str *s, uint64_t *k) { (void)h; (void)s; (void)k; return 0; }
 int64_t rt_crc32(int64_t sum, void *s) { (void)sum; (void)s; return -1; }
 void rt_str_append_bytes(Str *s, List *l) { if (!l->n) return; Piece a = {l->p, l->n}; rt_str_add(s, &a, 1); }
 
