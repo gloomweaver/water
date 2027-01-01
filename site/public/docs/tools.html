@@ -23,7 +23,7 @@ the current compiler, which then builds itself, so the result does not depend on
 <p>The first compiler was written in Rust, and is only in the history now (tag <code>rust-compiler</code>).</p>
 <p>Building programs needs a C compiler, <code>clang</code> on the PATH for LLVM, and <code>qbe</code> for QBE.</p>
 <h3 id="releases"><a href="#releases">Releases</a></h3><ul>
-<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.6.0/CHANGELOG.md">CHANGELOG.md</a> says how. <code>water migrate</code> then has a step for it: a module such as
+<li>Versions are <code>0.MINOR.PATCH</code>. A new minor version may break programs, and <a href="https://github.com/gloomweaver/water/blob/v0.7.0/CHANGELOG.md">CHANGELOG.md</a> says how. <code>water migrate</code> then has a step for it: a module such as
 <code>compiler/from_0_4.water</code> and cases in <code>tests/migrate/</code>. The start of <code>compiler/migrate.water</code> says how to add one, and a test fails without it. A new patch version only fixes things.</li>
 <li>The version is in <code>compiler/main.water</code>. A tag with the same version, such as <code>v0.1.0</code>, starts <code>.github/workflows/release.yml</code>. It builds and tests on
 every platform, and publishes the archives and the VS Code extension with their checksums if all of that works. <code>editors/vscode/package.json</code> has the same version.</li>
@@ -58,8 +58,8 @@ every platform, and publishes the archives and the VS Code extension with their 
 <td>run, and then say where the time went. <code>water build --profile</code> makes a program that takes notes itself, see below</td>
 </tr>
 <tr>
-<td><code>water check file.water</code></td>
-<td>report errors only</td>
+<td><code>water check [--needs] file.water</code></td>
+<td>report errors only. <code>--needs</code> also prints what each function needs through the ones it calls, see <a href="permissions#from-the-scope">Limits and permissions</a></td>
 </tr>
 <tr>
 <td><code>water test file.water [name...]</code></td>
@@ -70,12 +70,16 @@ every platform, and publishes the archives and the VS Code extension with their 
 <td>format files, or name those that are not formatted</td>
 </tr>
 <tr>
-<td><code>water migrate 0.4 [--write] [file.water...]</code></td>
+<td><code>water migrate 0.6 [--write] [file.water...]</code></td>
 <td>show what this version changes in code of an older one, or change it, see <a href="tools#code-of-an-older-version">below</a></td>
 </tr>
 <tr>
+<td><code>water migrate scope [--write] [file.water...]</code></td>
+<td>take capabilities out of functions that only pass them on, see <a href="tools#capabilities-that-are-only-passed-on">below</a></td>
+</tr>
+<tr>
 <td><code>water lint file.water...</code></td>
-<td>report every error instead of the first, and warnings: unused variables and imports, a <code>var</code> that never changes, code that never runs, a function that asks for <a href="capabilities#capability-bundles">more capabilities than it uses</a></td>
+<td>report every error instead of the first, and warnings: unused variables and imports, a <code>var</code> that never changes, code that never runs, a function that asks for <a href="capabilities#capability-bundles">more capabilities than it uses</a>, a loop that <a href="tools#copies">copies the same list each time</a>, an <code>inout</code> that changes nothing</td>
 </tr>
 <tr>
 <td><code>--bin NAME</code></td>
@@ -98,8 +102,8 @@ every platform, and publishes the archives and the VS Code extension with their 
 <td>print where the script is with which LLDB shows Water values</td>
 </tr>
 </tbody></table>
-<h3 id="code-of-an-older-version"><a href="#code-of-an-older-version">Code of an older version</a></h3><p><code>water migrate 0.4</code> shows what this version changes in the code of a project that was written for 0.4, and changes nothing. With <code>--write</code> it writes the files.
-It takes all files of the project around the current folder with those in <code>libs/</code>, or those that you name. For code of 0.5, <code>water migrate 0.5</code> changes nothing and lists the places that do something else now.</p>
+<h3 id="code-of-an-older-version"><a href="#code-of-an-older-version">Code of an older version</a></h3><p><code>water migrate 0.6</code> shows what this version changes in the code of a project that was written for 0.6, and changes nothing. With <code>--write</code> it writes the files.
+It takes all files of the project around the current folder with those in <code>libs/</code>, or those that you name. For older code, name that version: <code>water migrate 0.5</code> changes nothing and lists the places that do something else now.</p>
 <pre><code>$ water migrate 0.4
 src/main.water
    7 -   with fake: Fs:
@@ -114,6 +118,48 @@ Look at these places yourself:
 
 1 file would change; `--write` changes them
 </code></pre>
+<table>
+<thead>
+<tr>
+<th>In 0.6</th>
+<th>Becomes</th>
+</tr>
+</thead>
+<tbody><tr>
+<td><code>grow(&amp;name)</code>, <code>fill(x: &amp;user.tags)</code></td>
+<td><code>grow(name!)</code>, <code>fill(x: user.tags!)</code></td>
+</tr>
+<tr>
+<td><code>clock.sleep(5000000)</code>, <code>timeout: 0</code></td>
+<td><code>clock.sleep(5.ms)</code>, <code>timeout: 0.s</code></td>
+</tr>
+<tr>
+<td><code>clock.sleep(n)</code> of an <code>Int</code></td>
+<td><code>clock.sleep(n * 1.ns)</code></td>
+</tr>
+<tr>
+<td>a time where a number has to be, such as <code>let n: Int = 5.s</code></td>
+<td><code>5.s / 1.ns</code></td>
+</tr>
+<tr>
+<td><code>(end - start) / 1_000_000</code></td>
+<td><code>(end - start) / 1.ms</code></td>
+</tr>
+<tr>
+<td><code>&quot;{clock.now()}&quot;</code></td>
+<td><code>&quot;{clock.now() / 1.ns}&quot;</code>, which prints the same as before</td>
+</tr>
+<tr>
+<td><code>fn sleep(ns: Int):</code> of a stand-in</td>
+<td><code>fn sleep(ns: Duration):</code></td>
+</tr>
+<tr>
+<td><code>max_age: 3600</code> of a cookie</td>
+<td><code>max_age: 3600.s</code></td>
+</tr>
+</tbody></table>
+<p>Each change keeps the value. Often a <code>Duration</code> in the signature of your own function is nicer than <code>/ 1.ns</code> at each call. Times in a list print as <code>1.5s</code> now, and the command names such
+places. It does not see what a macro of yours makes.</p>
 <table>
 <thead>
 <tr>
@@ -156,8 +202,21 @@ Look at these places yourself:
 <li><strong>What it does not see:</strong> a <code>cli.UsageErr</code> that becomes text without a type next to it, and code in texts, such as for <code>eval</code>.</li>
 <li><strong>Errors:</strong> It checks the new code, and prints the errors that are left, such as a <code>match</code> that does not cover a new member of <code>NetError</code>. The exit code is then 1.</li>
 <li>Comments, blank lines and line breaks stay as they are. A second run changes nothing. The lines in the list are those of the files as they are after the command.</li>
-<li>It changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, <code>with a: B:</code> changes, too. So look at the changes before <code>--write</code>.</li>
+<li>For 0.4, and for <code>&amp;name</code> of 0.6, it changes the text by its tree and not by its types. In the block of a macro with a syntax of its own, <code>with a: B:</code> changes, too. So look at the changes before <code>--write</code>.</li>
 </ul>
+<h3 id="capabilities-that-are-only-passed-on"><a href="#capabilities-that-are-only-passed-on">Capabilities that are only passed on</a></h3><p>A function that only passes a capability on does not have to list it, see <a href="permissions#from-the-scope">Limits and permissions</a>. <code>water migrate scope</code> rewrites code that does:</p>
+<pre><code>$ water migrate scope
+src/main.water
+   4 - fn handle(n: Note, fs: cap Fs) -&gt; () | FsError:
+   5 -   save(n, fs)
+     + fn handle(n: Note) -&gt; () | FsError:
+     +   save(n)
+
+1 file would change; `--write` changes them
+</code></pre>
+<p>It also writes <code>with fs</code> into <code>main</code> where a call needs <code>fs</code> further down now, and so does every other <code>water migrate</code>.</p>
+<p>Nobody has to do that. It leaves a parameter alone if its function uses it, has another source of the same capability or is used as a value, if a call names one that it would not get by itself, and if the
+parameter has a limit. In a library, it also changes functions that programs call from outside, and a program that names the capability in such a call has to stop that. So look at those yourself.</p>
 <h3 id="a-session"><a href="#a-session">A session</a></h3><p><code>water i</code> waits for code and runs each input at once. The value of the last line is shown with its type:</p>
 <pre><code>$ water i
 &gt; let prices = [3, 14, 15]
@@ -184,6 +243,42 @@ the session says so.</li>
 </ul>
 <p>With a file, <code>water i main.water</code> compiles into memory and runs that. It saves the time for making a program: with small programs that is about half of what <code>water run</code> takes, and with large ones almost nothing. The machine
 code is the same. A program that starts itself again through <code>env.program()</code> finds <code>water-cranelift</code> there.</p>
+<h3 id="copies"><a href="#copies">Copies</a></h3><p>A value has one owner. Reading it, and passing it to a function, lends it and copies nothing. If something keeps the value, such as a field, a list or a
+<code>sink</code> parameter, it moves there if nobody needs it any more, and is copied otherwise:</p>
+<pre><code><span class="k">struct</span> Letter:
+  text: Str
+
+<span class="k">fn</span> <span class="f">letters</span>(name: Str) -&gt; [Letter]:
+  <span class="k">let</span> text = <span class="s">&quot;Dear &quot;</span> + name
+  <span class="k">let</span> first = <span class="f">Letter</span>(text: text)
+  <span class="k">let</span> second = <span class="f">Letter</span>(text: text)
+  [first, second]
+</code></pre>
+<p><code>first</code> gets a copy, because <code>text</code> is used again in the next line. <code>second</code> gets <code>text</code> itself, and the list gets both letters without a copy.</p>
+<ul>
+<li><strong>In an editor,</strong> <code>copy</code> stands behind each value that is copied although nobody wrote <code>.copy()</code>. When you point at it, it says why: <code>This is a copy of the `Str`, because `text` is used again on line 7.</code> The setting <code>hints.copies</code> turns this off.</li>
+<li><strong>In a loop,</strong> <code>water lint</code> and the editor warn (<code>W006</code>) if each round copies the same value with a list in it, because that takes longer and longer as the list grows:</li>
+</ul>
+<pre><code><span class="k">fn</span> <span class="f">count</span>(words: [Str]) -&gt; Int:
+  <span class="k">var</span> log: [Str] = []
+  <span class="k">var</span> seen = <span class="s">0</span>
+  <span class="k">for</span> w <span class="k">in</span> words:
+    <span class="k">let</span> old = log
+    log.<span class="f">push!</span>(w)
+    seen += old.<span class="f">len</span>()
+  seen
+</code></pre>
+<pre><code>count.water:5:15: warning[W006]: each round of this loop copies `log`, because `log` is used again on line 6; `.copy()` says that this is meant
+</code></pre>
+<p>Here <code>let old = log.len()</code> is enough. If the copy is meant, <code>log.copy()</code> says so, and the warning and the hint are gone. It costs the same. For a large value that many keep and nobody
+changes, an <a href="concurrency#snapshots"><code>Arc</code></a> copies only a handle.</p>
+<ul>
+<li><strong>Without a copy:</strong> <code>rest = rest[5..]</code> of a text only moves its start. <code>rows[i].count += 1</code> and <code>m[key].push!(x)</code> change the value where it is, while <code>var r = rows[i]</code>, a change and
+<code>rows[i] = r</code> copy the row each time.</li>
+<li><strong>Still a copy:</strong> an item of a list, as in <code>Letter(text: names[0])</code>, because the list stays whole. A part of a parameter that is not <code>sink</code>, because it belongs to the caller.
+<code>xs = xs[1..]</code> of a list.</li>
+<li><strong>How much:</strong> a <a href="tools#where-the-time-goes">profile</a> has the bytes that each line copied.</li>
+</ul>
 <h3 id="where-the-time-goes"><a href="#where-the-time-goes">Where the time goes</a></h3><p><code>water run --profile</code> runs a program at almost full speed and then lists its functions and lines, the most expensive first:</p>
 <pre><code>$ water run --profile hot.water
 303 ms of work in 305 ms
@@ -201,6 +296,13 @@ code is the same. A program that starts itself again through <code>env.program()
 <li><code>own</code> is the time in the function or line itself, and <code>all</code> includes what it calls. A line&#39;s own time includes the library and the runtime,
 because no line in your files is closer to them.</li>
 <li>The first number adds up all threads. Time in which a thread waits does not count.</li>
+<li>If the program copied 1 MB or more, a third list has the lines that <a href="tools#copies">copied</a> the most, and how much. Small copies are counted by samples, so their numbers are close, not exact:</li>
+</ul>
+<pre><code>    copied        line
+  381.4 MB  87%  hot.water:6              let old = log
+   59.2 MB  13%  hot.water:15             out.push!(name)
+</code></pre>
+<ul>
 <li><code>switching tasks</code> is the time in which threads look for the next task. Much of it means that tasks wait for each other more than they work.</li>
 <li>The whole profile goes to <code>hot.pprof</code> in the current folder. <code>go tool pprof</code> and <a href="https://speedscope.app">speedscope.app</a> open such files.</li>
 <li>The program looks at each running thread every millisecond, which makes it up to 5% slower. What takes less than a few milliseconds in total
@@ -242,10 +344,10 @@ The compiler finds out by itself what works, and tries again when one of the too
 that it uses from others. The program does the same, but some large ones are slower, and a line on standard error says why and what helps:</p>
 <pre><code>info: this build does not use ThinLTO, which makes some large programs faster: neither `lld` nor GNU ld with the plugin of LLVM can link what this clang writes. `sudo apt install lld-21` installs a linker that can.
 </code></pre>
-<p>If there is no <code>clang</code>, <code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.6.0/docs/ir.md">ir.md</a>, and the
+<p>If there is no <code>clang</code>, <code>build --release</code> uses QBE, and if there is no <code>qbe</code> either, Cranelift. All three read the language in <a href="https://github.com/gloomweaver/water/blob/v0.7.0/docs/ir.md">ir.md</a>, and the
 test suite, which needs all of them, runs every program with each.</p>
 <p><code>--macro-timeout=SECONDS</code>, before the file name, changes how long one macro call or one constant may take. The
-default is 10 seconds.</p>
+default is 10 seconds. For the time of a test, see <a href="tests#time-limit">Tests</a>.</p>
 <p>Options for C libraries go before the file: <code>water run -lsqlite3 examples/sqlite.water</code> (also <code>-L</code> and <code>-I</code>; that example
 needs the SQLite headers, <code>libsqlite3-dev</code> on Ubuntu).</p>
 <h2 id="water-for-vs-code"><a href="#water-for-vs-code">Water for VS Code</a></h2><p>Everything except the colors comes from the compiler itself, which the extension starts as <code>water lsp</code>.</p>
@@ -253,8 +355,10 @@ needs the SQLite headers, <code>libsqlite3-dev</code> on Ubuntu).</p>
 <li>Errors and warnings while you type, with repairs for some of them</li>
 <li>Go to definition, also into the standard library; references and rename</li>
 <li>The type of every variable that does not say it, and the capabilities that a call gets by itself: <code>total(items, log)</code></li>
-<li>Hover, completion, the parameters of a call, the outline. All but the outline also work for the names of C headers</li>
-<li>Above a function that a proof of <code>std.proof</code> names, a way to that proof, and whether it held for exactly this code</li>
+<li><code>copy</code> behind each value that is <a href="tools#copies">copied</a> although nobody wrote <code>.copy()</code>, with the reason. The setting <code>water.hints.copies</code> switches this off</li>
+<li>Hover, completion, the parameters of a call with their explanation, the outline. All but the outline also work for the names of C headers</li>
+<li>Proofs of <code>std.proof</code> run while you edit, after a short pause and only if their code has changed. Each says above it whether it holds, and so does the function that it is about, with a
+way to it. A wrong one is an error with values for which it fails. The setting <code>water.proofs.background</code> switches this off</li>
 <li>What a macro stands for: &quot;Water: Expand Macro&quot; shows the code of the call at the cursor beside it, and hovering over the call shows the start</li>
 <li>&quot;Water: Switch Handrails Off&quot; for code that uses capabilities <a href="permissions#--no-handrails-without-declaring-anything">without declaring them</a>. It counts for this folder on this computer, for errors, completion, Run, Debug and
 Profile. The status bar shows it, and a click there switches them back on</li>
@@ -263,7 +367,7 @@ Profile. The status bar shows it, and a click there switches them back on</li>
 <li>Syntax highlighting</li>
 </ul>
 <h3 id="install"><a href="#install">Install</a></h3><ol>
-<li><a href="start">Install Water</a>, 0.6.0 or newer.</li>
+<li><a href="start">Install Water</a>, 0.7.0 or newer.</li>
 <li>Download <a href="https://github.com/gloomweaver/water/releases/latest/download/water.vsix">water.vsix</a> from the latest release.</li>
 <li><code>code --install-extension water.vsix</code>, or &quot;Extensions: Install from VSIX...&quot; in the command palette (⇧⌘P or Ctrl+Shift+P).</li>
 </ol>
@@ -299,7 +403,7 @@ what it reads. If a condition cannot be decided, because of a mistake in it or a
 <li>&quot;Capabilities&quot; in the Variables view lists what a function may do: where each capability comes from, and its limits.</li>
 <li>In the debug console, a line that starts with a backtick is a command for LLDB.</li>
 </ul>
-<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.6.0/SECURITY.md">SECURITY.md</a>). So in a folder that you do
+<h3 id="safety"><a href="#safety">Safety</a></h3><p>Checking a program runs its macros, in a sandbox that is still new (<a href="https://github.com/gloomweaver/water/blob/v0.7.0/SECURITY.md">SECURITY.md</a>). So in a folder that you do
 not trust, the extension starts it with <code>--no-macros</code>. Then it starts no other program: macros that compute do not run, and the C compiler reads no
 headers. Files that need neither show all errors, and formatting and definitions work. The others show errors in the syntax, and a note says what did not
 run. There is no &quot;Run&quot;, &quot;Debug&quot; and &quot;Profile&quot;, and the folder&#39;s settings cannot say which compiler or debugger to use. Compilers up to 0.3.0 do not know
@@ -309,5 +413,5 @@ use <code>water lsp --no-macros</code>. The request <code>water/expandMacro</cod
 <code>{ textDocument, position }</code> and answers <code>{ name, expansion }</code>, or <code>null</code> where no macro is called.</p>
 </main>
 <nav><p>before: <a href="library">The library</a> · next: <a href="status">What works, and what does not</a></p></nav>
-<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

@@ -14,7 +14,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </style></head><body>
 <nav><a href="/">Water</a> / <a href="./">docs</a></nav>
 <h1>Tests</h1>
-<nav aria-label="On this page"><ul><li><a href="#random-values">Random values</a></li><li><a href="#without-the-system">Without the system</a></li><li><a href="#tasks">Tasks</a></li><li><a href="#live-tests">Live tests</a></li></ul></nav>
+<nav aria-label="On this page"><ul><li><a href="#after-a-change">After a change</a></li><li><a href="#random-values">Random values</a></li><li><a href="#without-the-system">Without the system</a></li><li><a href="#tasks">Tasks</a></li><li><a href="#live-tests">Live tests</a></li></ul></nav>
 <main>
 <p>A test stands next to the code it is about, in the same file.</p>
 <pre><code><span class="k">fn</span> <span class="f">average</span>(xs: [Int]) -&gt; Int:
@@ -55,6 +55,14 @@ FAIL  rounds down
 <td>also the <a href="tests#live-tests">live tests</a></td>
 </tr>
 <tr>
+<td><code>water test --changed</code></td>
+<td>only the tests that <a href="tests#after-a-change">a change reaches</a>, and those that did not pass the last time</td>
+</tr>
+<tr>
+<td><code>water test --timeout=60</code></td>
+<td>the same tests, each for at most 60 seconds instead of 10. See <a href="tests#time-limit">below</a></td>
+</tr>
+<tr>
 <td><code>water test --require-proofs</code></td>
 <td>the same tests, but one with <a href="library#a-test-that-is-also-a-proof"><code>@proof</code></a> fails if it is not proven</td>
 </tr>
@@ -65,8 +73,67 @@ FAIL  rounds down
 <li><code>?</code> works in a test: an error makes the test fail, and the message shows the error. So <code>assert load(fs)? == &quot;dark mode&quot;</code> needs no <code>match</code>. This also holds for a task that the test starts itself.</li>
 <li>Everything else that stops a program makes a test fail too, such as an index out of range. The other tests go on.</li>
 <li><code>assert catch average([]) is Crash</code> says that something has to crash.</li>
-<li>Nothing stops a test that never ends.</li>
+<li>A test that takes longer than 10 seconds is <a href="tests#time-limit">stopped</a> and has failed.</li>
 <li><code>dbg(x)</code> prints a value and its place. <code>build --release</code> refuses a program with a <code>dbg</code> in it.</li>
+</ul>
+<h3 id="time-limit"><a href="#time-limit">Time limit</a></h3><p>A test may take 10 seconds. Then it is stopped, whatever it does: a loop that never ends, a task or a thread that hangs, C code. The other tests go on.</p>
+<pre><code><span class="k">fn</span> <span class="f">half</span>(n: Int) -&gt; Int:
+  <span class="k">var</span> x = n
+  <span class="k">while</span> x != <span class="s">1</span>:
+    x = x / <span class="s">2</span> + <span class="s">1</span>
+  x
+
+<span class="k">test</span> <span class="s">&quot;halves until one is left&quot;</span>:
+  assert <span class="f">half</span>(<span class="s">9</span>) == <span class="s">1</span>
+
+<span class="k">test</span> <span class="s">&quot;doubles&quot;</span>:
+  assert <span class="s">2</span> * <span class="s">2</span> == <span class="s">4</span>
+</code></pre>
+<pre><code>FAIL  halves until one is left
+      try.water:3:3: stopped after 10 s
+ok    doubles
+1 passed, 1 failed
+</code></pre>
+<ul>
+<li><p><strong>The place</strong> is the last loop or call that the test came to, outside of the standard library. If several threads run, it can be in any of them.</p>
+</li>
+<li><p><strong>For all tests of a project</strong>, <code>project.water</code> says how long, such as <code>10.s</code> or <code>500.ms</code>:</p>
+<pre><code>tests:
+  timeout: <span class="s">60</span>.s
+</code></pre>
+<p><code>water test --timeout=60</code> replaces this for one run, in whole seconds.</p>
+</li>
+<li><p><strong>For one test</strong>, <code>@timeout</code> stands above it:</p>
+<pre><code><span class="f">@timeout</span>(<span class="s">60</span>.s)
+<span class="k">test</span> <span class="s">&quot;a very long text&quot;</span> (parts: [Str]):
+  assert <span class="f">unpack</span>(<span class="f">pack</span>(parts.<span class="f">join</span>(<span class="s">&quot;&quot;</span>))) == parts.<span class="f">join</span>(<span class="s">&quot;&quot;</span>)
+</code></pre>
+<p>It counts instead of the time in <code>project.water</code>, whether it is longer or shorter. If <code>--timeout</code> is there too, the longer of the two counts, so a quick run with <code>--timeout=2</code> does not stop a
+test that is known to be slow.</p>
+</li>
+<li><p><strong>All inputs</strong> of a test with <a href="tests#random-values">random values</a> share the time, and the values with which it was stopped stand in the report. If the time ends while Water looks for smaller values
+that fail, it shows the smallest ones so far.</p>
+</li>
+<li><p><strong>It is real time</strong>, also with a <code>FakeClock</code>. A proof has the limit of its solver instead, and nothing is stopped under a debugger.</p>
+</li>
+</ul>
+<h2 id="after-a-change"><a href="#after-a-change">After a change</a></h2><p><code>water test --changed</code> leaves out a test if it has passed the last time and nothing that it uses is different now. With the file from above, where
+<code>rounds down</code> still fails:</p>
+<pre><code>FAIL  rounds down
+      try.water:8:3: assertion failed: 1 == 2
+0 passed, 1 failed, 1 not run again
+</code></pre>
+<p>What a test uses comes from the compiled program: every function and constant that it reaches, also through other files, generic functions with the types it needs,
+functions as values, stand-ins, and what macros made, for example from a file that they read. You list nothing, and nothing has to run in the background.</p>
+<ul>
+<li><strong>A comment or a new line</strong> changes nothing, although it moves the lines below. Only a test that uses <code>catch</code> or <code>orders</code> runs again then, if the lines that it reaches have
+moved, because such a test can read the place of a crash.</li>
+<li><strong>These always run:</strong> a test that failed or was <a href="tests#time-limit">stopped</a>, <a href="tests#live-tests">live tests</a>, and all tests with <code>--no-handrails</code>.</li>
+<li><strong>Everything runs once</strong> with another compiler, backend or C compiler, with <code>--no-lockdown</code>, or when the results are gone. Another time limit is no reason, and neither is another <code>@timeout</code>. <code>water</code> keeps the results in its cache folder, <code>~/.cache/water</code>, for each file,
+also those of <code>water test</code> without <code>--changed</code>.</li>
+<li><strong>Without a file</strong>, it goes through all files of the project, and names only those where something runs.</li>
+<li><strong>It saves the time of the tests, not of the compiler,</strong> which still has to look at each file. If all tests of a file are left out, it makes no program for it.</li>
+<li><strong>Tasks</strong> can run in another order each time. A mistake that shows only now and then may hide in a test that is left out. So run all tests before a commit and in CI.</li>
 </ul>
 <h2 id="random-values"><a href="#random-values">Random values</a></h2><p>A test with parameters is a <em>property test</em>. It says what is true for all values, and Water makes up the values:</p>
 <pre><code><span class="c"># &quot;aaab&quot; becomes &quot;3a1b&quot;</span>
@@ -120,6 +187,10 @@ by chance. <code>any row</code> makes such texts on purpose. So it is worth thin
 <tbody><tr>
 <td><code>Int</code></td>
 <td>small ones often, and also some with all 64 bits. Negative ones too</td>
+</tr>
+<tr>
+<td><code>Duration</code></td>
+<td>the same as nanoseconds</td>
 </tr>
 <tr>
 <td>smaller integers</td>
@@ -204,9 +275,9 @@ code or the parameters of the test change. It also means that running a test twi
 <span class="k">test</span> <span class="s">&quot;ten has two digits&quot;</span>:
   assert <span class="f">digits</span>(<span class="s">10</span>) == <span class="s">2</span>
 </code></pre>
-<h2 id="without-the-system"><a href="#without-the-system">Without the system</a></h2><p>A test without capabilities cannot reach files, the network or the clock. The operating system holds it to that, C code included. A function that needs a
-capability gets a stand-in from the test.</p>
-<h3 id="stand-ins-of-the-library"><a href="#stand-ins-of-the-library">Stand-ins of the library</a></h3><pre><code><span class="k">import</span> std.test
+<h2 id="without-the-system"><a href="#without-the-system">Without the system</a></h2><p>A test cannot reach files, the network or the clock. The operating system holds it to that, C code included. When its code needs one of them, it gets a <em>fake</em> from
+<code>std.test</code>, which only exists in memory:</p>
+<pre><code><span class="k">import</span> std.test
 
 <span class="k">fn</span> <span class="f">greet</span>(name_file: Str, io: <span class="k">cap</span> Stdio, fs: <span class="k">cap</span> Fs) -&gt; () | FsError:
   io.<span class="f">print</span>(<span class="s">&quot;Hello, </span>{fs.<span class="f">read</span>(name_file)?.<span class="f">trim</span>()}<span class="s">!&quot;</span>)
@@ -215,27 +286,42 @@ capability gets a stand-in from the test.</p>
   clock.<span class="f">sleep</span>(<span class="s">2</span>.s)
 
 <span class="k">test</span> <span class="s">&quot;greets&quot;</span>:
-  <span class="k">let</span> io = test.FakeStdio.<span class="f">new</span>(<span class="s">&quot;&quot;</span>)
-  <span class="k">let</span> fs = test.MemFs.<span class="f">new</span>()
-  fs.<span class="f">put</span>(<span class="s">&quot;name.txt&quot;</span>, <span class="s">&quot;Ada\n&quot;</span>)
-  <span class="f">greet</span>(<span class="s">&quot;name.txt&quot;</span>, io, fs)?
-  assert io.<span class="f">out</span>() == <span class="s">&quot;Hello, Ada!\n&quot;</span>
+  test.fs.<span class="f">put</span>(<span class="s">&quot;name.txt&quot;</span>, <span class="s">&quot;Ada\n&quot;</span>)
+  <span class="f">greet</span>(<span class="s">&quot;name.txt&quot;</span>)?
+  assert test.io.<span class="f">out</span>() == <span class="s">&quot;Hello, Ada!\n&quot;</span>
 
 <span class="k">test</span> <span class="s">&quot;says what is missing&quot;</span>:
-  <span class="k">let</span> io = test.FakeStdio.<span class="f">new</span>(<span class="s">&quot;&quot;</span>)
-  assert <span class="f">greet</span>(<span class="s">&quot;name.txt&quot;</span>, io, test.MemFs.<span class="f">new</span>()) <span class="k">is</span> FsError.NotFound
+  assert <span class="f">greet</span>(<span class="s">&quot;name.txt&quot;</span>) <span class="k">is</span> FsError.NotFound
 
 <span class="k">test</span> <span class="s">&quot;waits two seconds&quot;</span>:
-  <span class="k">let</span> clock = test.FakeClock.<span class="f">new</span>(<span class="s">0</span>)
-  <span class="f">wait</span>(clock)
-  assert clock.<span class="f">now</span>() == <span class="s">2</span>.s
+  <span class="f">wait</span>()
+  assert test.clock.<span class="f">now</span>() == <span class="s">2</span>.s
+
+<span class="k">test</span> <span class="s">&quot;greets everybody&quot;</span>:
+  <span class="f">greet</span>(<span class="s">&quot;names.txt&quot;</span>)?
 </code></pre>
 <pre><code>ok    greets
 ok    says what is missing
 ok    waits two seconds
-3 passed, 0 failed
+FAIL  greets everybody
+      try.water:22:3: error: FsError.NotFound(msg: &quot;names.txt: No such file or directory&quot;, path: &quot;names.txt&quot;)
+      fakes: greet (io, fs)
+3 passed, 1 failed
 </code></pre>
-<p>The last test takes no time, because the clock only moves when somebody sleeps or calls <code>advance</code>. How tasks share it is <a href="tests#time">below</a>.</p>
+<ul>
+<li><strong>The calls name no capability</strong>, as in the program itself. The fake has the name <code>test.fs</code>, <code>test.net</code>, <code>test.clock</code>, <code>test.io</code>, <code>test.env</code>, <code>test.rand</code> or <code>test.log</code>. This needs
+<code>import std.test</code>; a test that only needs a fake and does not look into it works without.</li>
+<li><strong>Each test starts with new ones</strong>, and so does each input of a test with parameters: no files, nobody in the network, the time 0, nothing to read from the terminal, no
+arguments or variables, and the same random numbers.</li>
+<li><strong>A test that fails</strong> says which functions got fakes, and shows the last lines that were printed or logged. If a function stands there that should not need files, that is worth a look.</li>
+<li><strong>What the test binds itself comes first:</strong> a parameter, <code>with fs = ...</code> or <code>mock fs = Fs:</code>, for this capability only.</li>
+<li><strong>For the real ones,</strong> a test takes them as parameters: <code>test &quot;reads notes&quot; (fs: cap Fs)</code>. It is a <a href="tests#live-tests">live test</a> then, and gets fakes for the rest.</li>
+<li><code>Proc</code>, <code>Eval</code> and C code have no fake. A test whose code needs one of them does not compile until it binds it or takes it as a parameter.</li>
+<li>With <a href="permissions#--no-handrails-without-declaring-anything"><code>--no-handrails</code></a>, tests get the real ones, as all other code does.</li>
+<li><code>test.fs</code> works in the test itself, and in the functions without a name inside of it. Another function can take it as a parameter: <code>fn prepare(fs: test.MemFs)</code>.</li>
+</ul>
+<p>The clock only moves when somebody sleeps or calls <code>advance</code>, so the third test takes no time. How tasks share it is <a href="tests#time">below</a>.</p>
+<h3 id="stand-ins-of-the-library"><a href="#stand-ins-of-the-library">Stand-ins of the library</a></h3><p>What a test can do with its fakes. <code>new</code> makes one more, for two folders that know nothing of each other or a clock that starts at another time:</p>
 <table>
 <thead>
 <tr>
@@ -257,7 +343,7 @@ ok    waits two seconds
 <tr>
 <td><code>FakeStdio</code></td>
 <td><code>new(input)</code></td>
-<td><code>out()</code> and <code>err()</code>, all that was printed</td>
+<td><code>input(text)</code> is what somebody types next, <code>out()</code> and <code>err()</code> give all that was printed</td>
 </tr>
 <tr>
 <td><code>FakeLog</code></td>
@@ -266,13 +352,13 @@ ok    waits two seconds
 </tr>
 <tr>
 <td><code>FakeClock</code></td>
-<td><code>new(ns)</code></td>
-<td><code>advance(ns)</code></td>
+<td><code>new(now)</code></td>
+<td><code>advance(time)</code></td>
 </tr>
 <tr>
 <td><code>FakeEnv</code></td>
 <td><code>new(args)</code></td>
-<td><code>set(name, value)</code></td>
+<td><code>set(name, value)</code>, <code>set_args(args)</code></td>
 </tr>
 <tr>
 <td><code>FakeRand</code></td>
@@ -280,7 +366,7 @@ ok    waits two seconds
 <td>gives the same numbers for the same seed</td>
 </tr>
 </tbody></table>
-<p>They have to stand in the call, as in <code>greet(&quot;name.txt&quot;, io, fs)</code>, because a variable made with <code>let</code> is not passed on by itself.</p>
+<p>One made with <code>new</code> has to stand in the call, as in <code>greet(&quot;name.txt&quot;, io, fs)</code>, because a variable made with <code>let</code> is not passed on by itself.</p>
 <h3 id="mocks"><a href="#mocks">Mocks</a></h3><p><code>mock</code> makes a stand-in for any capability, from the calls that a test expects:</p>
 <pre><code><span class="k">import</span> std.test
 
@@ -326,10 +412,57 @@ FAIL  writes to somebody else
 <li><strong><code>never</code>:</strong> such a call makes the test fail at once, also if a line below would fit.</li>
 <li><strong>Without a number</strong>, a line answers any number of calls, also none.</li>
 <li><strong>A call that no line fits</strong> makes the test fail, and so does a function that no line names.</li>
+<li><strong><code>_ -&gt; other</code></strong> as the last line gives all other calls to <code>other</code>, also those of functions that no line names. See <a href="tests#only-some-calls">below</a>.</li>
 <li><strong><code>calls(mail)</code></strong> gives all calls so far as text, such as <code>[&quot;send(\&quot;Ada\&quot;, \&quot;Hello\&quot;)&quot;]</code>. <strong><code>next_call(mail)</code></strong> gives the next one, and waits for it if a <a href="tests#tasks">task</a> still has to make it.</li>
-<li>What a mock is for can also be a capability of the system, of a library or a generic one: <code>mock store = Store&lt;Int&gt;:</code>. A function with an <code>inout</code> parameter needs a stand-in <a href="tests#your-own">of your own</a>.</li>
+<li><strong><code>reset(mail)</code></strong> forgets all calls, for a test with several parts: <code>calls(mail)</code> is empty, and each line counts from 0 again. If a line was not used often enough until then, the
+test fails there.</li>
+<li>What a mock is for can also be a capability of the system, of a library or a generic one: <code>mock store = Store&lt;Int&gt;:</code>. A line for a function with an <code>inout</code> parameter is not possible, only a stand-in <a href="tests#your-own">of your own</a>.</li>
 <li>Like everything that <code>with</code> binds, a mock is passed on by itself, and lasts until the end of the block.</li>
 </ul>
+<h4 id="only-some-calls"><a href="#only-some-calls">Only some calls</a></h4><p>Often only one call has to go wrong, and the rest should work. <code>_ -&gt;</code> names the stand-in for the rest, such as the fake of the test:</p>
+<pre><code><span class="k">import</span> std.test
+
+<span class="k">fn</span> <span class="f">save</span>(name: Str, text: Str, fs: <span class="k">cap</span> Fs) -&gt; () | FsError:
+  fs.<span class="f">write</span>(name + <span class="s">&quot;.new&quot;</span>, text)?
+  fs.<span class="f">rename</span>(name + <span class="s">&quot;.new&quot;</span>, name)
+
+<span class="k">test</span> <span class="s">&quot;keeps the old file when the disk is full&quot;</span>:
+  test.fs.<span class="f">put</span>(<span class="s">&quot;notes.txt&quot;</span>, <span class="s">&quot;old&quot;</span>)
+  <span class="k">mock</span> fs = Fs:
+    <span class="f">write</span>(_, _) once -&gt; FsError.<span class="f">Other</span>(msg: <span class="s">&quot;no space left&quot;</span>, path: <span class="s">&quot;notes.txt.new&quot;</span>)
+    _                -&gt; test.fs
+  assert <span class="f">save</span>(<span class="s">&quot;notes.txt&quot;</span>, <span class="s">&quot;new&quot;</span>) <span class="k">is</span> FsError
+  assert test.fs.<span class="f">text</span>(<span class="s">&quot;notes.txt&quot;</span>) == <span class="s">&quot;old&quot;</span>
+  <span class="f">save</span>(<span class="s">&quot;notes.txt&quot;</span>, <span class="s">&quot;new&quot;</span>)?
+  assert test.fs.<span class="f">text</span>(<span class="s">&quot;notes.txt&quot;</span>) == <span class="s">&quot;new&quot;</span>
+  assert <span class="f">calls</span>(fs).<span class="f">len</span>() == <span class="s">3</span>
+</code></pre>
+<pre><code>ok    keeps the old file when the disk is full
+1 passed, 0 failed
+</code></pre>
+<p>It can also be the mock from before. So a mock changes in the middle of a test:</p>
+<pre><code><span class="k">import</span> std.test
+
+<span class="k">cap</span> Mail:
+  <span class="k">fn</span> <span class="f">send</span>(to: Str) -&gt; Bool
+
+<span class="k">fn</span> <span class="f">tell</span>(name: Str, mail: <span class="k">cap</span> Mail) -&gt; Bool:
+  mail.<span class="f">send</span>(name)
+
+<span class="k">test</span> <span class="s">&quot;the mail stops working for Bo&quot;</span>:
+  <span class="k">mock</span> mail = Mail:
+    <span class="f">send</span>(_) -&gt; <span class="k">true</span>
+  assert <span class="f">tell</span>(<span class="s">&quot;Bo&quot;</span>)
+  <span class="k">mock</span> mail = Mail:
+    <span class="f">send</span>(<span class="s">&quot;Bo&quot;</span>) -&gt; <span class="k">false</span>
+    _          -&gt; mail
+  assert <span class="k">not</span> <span class="f">tell</span>(<span class="s">&quot;Bo&quot;</span>)
+  assert <span class="f">tell</span>(<span class="s">&quot;Ada&quot;</span>)
+</code></pre>
+<pre><code>ok    the mail stops working for Bo
+1 passed, 0 failed
+</code></pre>
+<p><code>calls(mail)</code> has all calls of the new mock, with those that it gave on. A real capability is possible, too, if the test takes it as a parameter.</p>
 <h3 id="your-own"><a href="#your-own">Your own</a></h3><p><code>with</code> makes a stand-in on the spot, for capabilities of the system and for your own. It can use the variables of the test:</p>
 <pre><code><span class="k">cap</span> Mail:
   <span class="k">fn</span> <span class="f">send</span>(to: Str, text: Str)
@@ -341,7 +474,7 @@ FAIL  writes to somebody else
 <span class="k">test</span> <span class="s">&quot;one mail for each&quot;</span>:
   <span class="k">var</span> sent = []
   <span class="k">with</span> mail = Mail:
-    <span class="k">fn</span> <span class="f">send</span>(to: Str, text: Str):
+    <span class="k">fn</span> <span class="f">send</span>(to, text):
       sent.<span class="f">push!</span>(to)
   <span class="f">remind</span>([<span class="s">&quot;Ada&quot;</span>, <span class="s">&quot;Bo&quot;</span>])
   assert sent == [<span class="s">&quot;Ada&quot;</span>, <span class="s">&quot;Bo&quot;</span>]
@@ -407,7 +540,7 @@ belongs to the same order.</li>
 
 <span class="k">test</span> <span class="s">&quot;at most two at once&quot;</span>:
   <span class="k">orders</span> <span class="s">100</span>:
-    <span class="k">let</span> clock = test.FakeClock.<span class="f">new</span>(<span class="s">0</span>)
+    <span class="k">let</span> clock = test.FakeClock.<span class="f">new</span>(<span class="s">0</span>.s)
     <span class="f">load_all</span>([<span class="s">&quot;a&quot;</span>, <span class="s">&quot;b&quot;</span>, <span class="s">&quot;c&quot;</span>, <span class="s">&quot;d&quot;</span>, <span class="s">&quot;e&quot;</span>, <span class="s">&quot;f&quot;</span>], clock)
     assert clock.<span class="f">now</span>() == <span class="s">3</span>.s
 </code></pre>
@@ -427,5 +560,5 @@ and can have random values, too.</p>
 <a href="permissions#tests">Limits and permissions</a>.</p>
 </main>
 <nav><p>before: <a href="concurrency">Concurrency</a> · next: <a href="c">C libraries</a></p></nav>
-<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

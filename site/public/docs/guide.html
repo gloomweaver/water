@@ -208,6 +208,22 @@ Item(name: &quot;tea&quot;, cents: 250, count: 3)
 <li>A method has <code>self</code> first. One that changes the struct says <code>self: inout Self</code>, and is called with <code>!</code>.</li>
 <li>Every struct can be printed and compared with <code>==</code>.</li>
 </ul>
+<p>Two numbers that mean different things can have types of their own, so that nobody mixes them up:</p>
+<pre><code><span class="k">type</span> UserId = <span class="k">new</span> Int
+<span class="k">type</span> OrderId = <span class="k">new</span> Int
+
+<span class="k">fn</span> <span class="f">load</span>(id: UserId) -&gt; Str:
+  <span class="s">&quot;user </span>{id.value}<span class="s">&quot;</span>
+
+<span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio):
+  io.<span class="f">print</span>(<span class="f">load</span>(<span class="f">UserId</span>(<span class="s">7</span>)))
+</code></pre>
+<pre><code>user 7
+</code></pre>
+<ul>
+<li><code>load(7)</code> and <code>load(OrderId(7))</code> are errors. <code>id.value</code> is the number inside.</li>
+<li>It costs nothing when the program runs. <a href="language#types-of-your-own-from-others">The language</a> says what works with such a type.</li>
+</ul>
 <h2 id="copies"><a href="#copies">Copies</a></h2><p>A variable has its value for itself. Nothing else can change it, also not through another variable:</p>
 <pre><code><span class="k">fn</span> <span class="f">add_all</span>(xs: <span class="k">inout</span> [Int], more: [Int]):
   <span class="k">for</span> x <span class="k">in</span> more:
@@ -219,14 +235,14 @@ Item(name: &quot;tea&quot;, cents: 250, count: 3)
   b.<span class="f">push!</span>(<span class="s">2</span>)
   io.<span class="f">print</span>(<span class="s">&quot;</span>{a}<span class="s"> </span>{b}<span class="s">&quot;</span>)
 
-  <span class="f">add_all</span>(&amp;a, b)
+  <span class="f">add_all</span>(a!, b)
   io.<span class="f">print</span>(<span class="s">&quot;</span>{a}<span class="s">&quot;</span>)
 </code></pre>
 <pre><code>[1] [1, 2]
 [1, 1, 2]
 </code></pre>
 <ul>
-<li>A parameter can only be read. With <code>inout</code>, the function changes the variable of its caller, and the call shows that with <code>&amp;</code>.</li>
+<li>A parameter can only be read. With <code>inout</code>, the function changes the variable of its caller, and the call shows that with <code>!</code>.</li>
 <li>A function that wants to keep a value takes it with <code>sink</code>. Then nothing has to be copied, and the caller cannot use the variable any more:</li>
 </ul>
 <pre><code><span class="k">fn</span> <span class="f">finish</span>(words: <span class="k">sink</span> [Str]) -&gt; Str:
@@ -243,7 +259,8 @@ Item(name: &quot;tea&quot;, cents: 250, count: 3)
     io.print(&quot;{words}&quot;)
                ^
 </code></pre>
-<p>You rarely need <code>sink</code>. It is for making large values without copies.</p>
+<p>You rarely need <code>sink</code>. It is for making large values without copies. An editor shows <code>copy</code> where Water copies a value, and
+<a href="tools#copies">Tools and debugging</a> says when it does.</p>
 <p>Memory is freed when the variable that has it goes away. There is nothing to free by hand, and no garbage collector.</p>
 <h2 id="values-that-can-be-missing"><a href="#values-that-can-be-missing">Values that can be missing</a></h2><p>There is no null. <code>Str?</code> is a <code>Str</code> or <code>None</code>, and the compiler makes you look before you use it.</p>
 <pre><code><span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio):
@@ -349,8 +366,7 @@ reading 15
 <span class="k">import</span> sheet
 
 <span class="k">fn</span> <span class="f">load</span>(path: Str, fs: <span class="k">cap</span> Fs) -&gt; [sheet.Entry] | FsError | sheet.BadLine:
-  <span class="k">let</span> text = fs.<span class="f">read</span>(path)?
-  sheet.<span class="f">parse</span>(text)
+  fs.<span class="f">read</span>(path)? |&gt; sheet.parse
 
 <span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio, fs: <span class="k">cap</span> Fs) -&gt; () | FsError | sheet.BadLine:
   <span class="k">let</span> entries = <span class="f">load</span>(<span class="s">&quot;minutes.txt&quot;</span>)?
@@ -359,6 +375,7 @@ reading 15
 </code></pre>
 <ul>
 <li><code>import sheet</code> loads <code>sheet.water</code> from the same folder. Its names are used with <code>sheet.</code> in front. Modules of the library are imported as <code>std.json</code>.</li>
+<li><code>x |&gt; f</code> is the same as <code>f(x)</code>, so calls stand in the order in which they run: <code>load</code> reads the file and gives its text to <code>sheet.parse</code>.</li>
 <li><code>()</code> is the type for &quot;nothing&quot;. If <code>main</code> returns an error, the program prints it and ends with the code 1.</li>
 </ul>
 <h2 id="capabilities"><a href="#capabilities">Capabilities</a></h2><p><code>water run</code> does not accept that yet:</p>
@@ -387,14 +404,13 @@ running: 25
 <pre><code>error: FsError.Denied(msg: &quot;/etc/passwd: the limit of this capability does not allow it&quot;, path: &quot;/etc/passwd&quot;)
 </code></pre>
 <p><a href="permissions">Limits and permissions</a> has the other capabilities and their limits.</p>
-<h2 id="a-test-without-files"><a href="#a-test-without-files">A test without files</a></h2><p>A test can give <code>load</code> a stand-in for the file system. Add this to <code>main.water</code>:</p>
+<h2 id="a-test-without-files"><a href="#a-test-without-files">A test without files</a></h2><p>In a test, <code>load</code> gets a file system that only exists in memory, and <code>test.fs</code> is its name. Add this to <code>main.water</code>:</p>
 <pre><code><span class="k">import</span> std.test
 
 <span class="k">test</span> <span class="s">&quot;reads a file&quot;</span>:
-  <span class="k">let</span> fs = test.MemFs.<span class="f">new</span>()
-  fs.<span class="f">put</span>(<span class="s">&quot;day.txt&quot;</span>, <span class="s">&quot;reading 40&quot;</span>)
-  assert <span class="f">load</span>(<span class="s">&quot;day.txt&quot;</span>, fs)? == [sheet.<span class="f">Entry</span>(what: <span class="s">&quot;reading&quot;</span>, minutes: <span class="s">40</span>)]
-  assert <span class="f">load</span>(<span class="s">&quot;night.txt&quot;</span>, fs) <span class="k">is</span> FsError.NotFound
+  test.fs.<span class="f">put</span>(<span class="s">&quot;day.txt&quot;</span>, <span class="s">&quot;reading 40&quot;</span>)
+  assert <span class="f">load</span>(<span class="s">&quot;day.txt&quot;</span>)? == [sheet.<span class="f">Entry</span>(what: <span class="s">&quot;reading&quot;</span>, minutes: <span class="s">40</span>)]
+  assert <span class="f">load</span>(<span class="s">&quot;night.txt&quot;</span>) <span class="k">is</span> FsError.NotFound
 </code></pre>
 <p><code>water test</code> runs the tests of all files:</p>
 <pre><code>== main.water
@@ -414,10 +430,10 @@ ok    says which line is wrong
 <h2 id="where-to-go-from-here"><a href="#where-to-go-from-here">Where to go from here</a></h2><ul>
 <li><a href="tests">Tests</a>: tests with random values, and stand-ins for the network and the clock</li>
 <li><a href="library">The library</a>: JSON, HTTP, command lines and the rest</li>
-<li><a href="https://github.com/gloomweaver/water/blob/v0.6.0/examples">examples/</a>: a config reader, a web server, checked HTML, and SQLite</li>
+<li><a href="https://github.com/gloomweaver/water/blob/v0.7.0/examples">examples/</a>: a config reader, a web server, checked HTML, and SQLite</li>
 <li><a href="language">The language</a>: tasks, macros, and everything above in full</li>
 </ul>
 </main>
 <nav><p>next: <a href="start">Getting started</a></p></nav>
-<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

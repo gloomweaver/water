@@ -129,6 +129,42 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li>Bundles (<code>+</code>), auto-threading and <code>with</code> handlers work with limits too. Two limits of one capability are two members of a bundle, so they need names.</li>
 <li><code>get</code> and the like are functions of <code>std.http</code> on top of <code>Net</code>.</li>
 </ul>
+<h3 id="from-the-scope"><a href="#from-the-scope">From the scope</a></h3><blockquote>
+<p>One with to rule them all,<br>One scope to find them,<br>One main to bring them all,<br>And in the water bind them.</p>
+</blockquote>
+<p>A function lists the capabilities that its own code uses. One that only calls it lists nothing:</p>
+<pre><code><span class="k">fn</span> <span class="f">save</span>(n: Note, fs: <span class="k">cap</span> Fs) -&gt; () | FsError:
+  fs.<span class="f">write</span>(<span class="s">&quot;</span>{n.name}<span class="s">.txt&quot;</span>, n.text)
+
+<span class="k">fn</span> <span class="f">handle</span>(n: Note) -&gt; () | FsError:
+  <span class="f">save</span>(n)
+
+<span class="k">fn</span> <span class="f">main</span>(fs: <span class="k">cap</span> Fs):
+  <span class="k">with</span> fs:
+    <span class="k">let</span> _ = <span class="f">handle</span>(<span class="f">Note</span>(name: <span class="s">&quot;a&quot;</span>, text: <span class="s">&quot;drip&quot;</span>))
+</code></pre>
+<ul>
+<li><strong>Where it comes from:</strong> the innermost place that has one, which is a <code>with</code>, then a parameter, then whoever called the function. If nobody has one, it is an error when compiling (<code>E108</code>) that shows every call on the way to the use.</li>
+<li><strong><code>main</code></strong> lists everything the program needs, and says with <code>with</code> what goes deeper. Without it, a capability gets no further than to functions that <code>main</code> calls itself and that list it, so <code>save(note)</code> would do, and <code>handle(note)</code> is the error <code>E108</code>: <code>`main` does not open `Fs`, which `save` needs</code>. Editors can add the line.<ul>
+<li><code>with fs:</code> opens it for the lines below, and after them it is closed again. <code>with fs</code> without a block opens it for the rest of the block that it stands in.</li>
+<li><code>with fs, net:</code> opens two. The same ones in several places can have one name, a bundle: <code>cap Shop = Fs + Net.limit(connect: &quot;bank:443&quot;)</code>, <code>fn main(shop: cap Shop)</code> and <code>with shop:</code>.</li>
+<li><code>with net = net.limit(connect: &quot;{host}:443&quot;)</code> opens less than <code>main</code> has, and so do stand-ins such as <code>with log = Log:</code>.</li>
+<li>All other functions, tests and the inputs of <code>water i</code> need no such line: what they list is there for all that they call. So a function that lists less than <code>main</code> has can never get the rest to the ones below it.</li>
+</ul>
+</li>
+<li><strong>What a function needs through others</strong> is shown by editors at the end of its signature, <code>needs Fs (through save)</code>, and printed by <code>water check --needs</code>.</li>
+<li><strong>As narrow as the code:</strong> <code>http.get(&quot;https://api.stripe.com/v1/{id}&quot;)</code> needs <code>Net.limit(connect: &quot;api.stripe.com:443&quot;)</code>. Texts, constants and parameters count, also through several calls. What only the running program knows is any address or any path.</li>
+<li><strong>What cannot ask its callers:</strong> a function of an <code>impl</code>, a function used as a value and a constant, because their signatures say all that anybody knows of them. A test has no callers and gets <a href="tests">fakes</a> for what its functions need, also through others. <code>cap Scope</code>, <code>Ffi</code> and <code>Eval</code> are always written down, and so is a limit such as <code>cap Fs.limit(read: &quot;data/**&quot;)</code>, which makes less of what the callers have.</li>
+<li><strong>To choose another one</strong> for a single call, name it in the call if the function lists it, or bind it in front with <code>with</code>.</li>
+<li><strong><code>main</code> with too much:</strong> <code>water lint</code> and editors warn (<code>W005</code>) if <code>main</code> takes all of <code>Net</code>, <code>Fs</code> or <code>Proc</code> and the program can only use a certain part, and offer the narrow line. A limit that allows everything, such as <code>read: &quot;**&quot;</code>, counts as all.</li>
+<li><strong><code>with</code> with too much:</strong> They also warn about a <code>with</code> in <code>main</code><ul>
+<li>that stays open to the end though only some lines need it, or that nothing further down needs (<code>W008</code>). Editors put the block around these lines.</li>
+<li>that opens all of <code>Net</code>, <code>Fs</code> or <code>Proc</code>, or a whole bundle, though the calls below need a certain part (<code>W005</code>).</li>
+<li>that lists three names or more, the same names as another one, or exactly the members of a bundle in this file (<code>W009</code>). One name for them, such as <code>cap Shop = Fs + Net</code>, is easier to read.</li>
+</ul>
+</li>
+<li><strong>Older code</strong> that passes capabilities on by hand stays valid. <code>water migrate scope</code> <a href="tools#capabilities-that-are-only-passed-on">takes that out</a>.</li>
+</ul>
 <h3 id="passing"><a href="#passing">Passing</a></h3><p>When a capability with the limit H is passed to a parameter with the limit W:</p>
 <ul>
 <li>W has no limit: allowed. The function takes whatever it gets, and H stays in force.</li>
@@ -222,6 +258,9 @@ macros:
   embed:
     caps: [Fs.<span class="f">limit</span>(read: <span class="s">&quot;</span>{assets}<span class="s">/**&quot;</span>)]
 
+tests:
+  timeout: <span class="s">60</span>.s
+
 fmt:
   indent: <span class="s">4</span>
 </code></pre>
@@ -230,9 +269,11 @@ fmt:
 <li><strong><code>app</code>:</strong> what the program may do. Without it, <code>main</code> gets what it asks for. With it, everything <code>main</code> asks for has to be in the list, and gets the limits from there.</li>
 <li><strong><code>bins</code>:</strong> more programs of the project. <code>water run --bin worker</code> starts this one, and <code>build</code>, <code>check</code>, <code>test</code> and <code>ir</code> take <code>--bin</code> too. Each has a <code>main</code> and <code>caps</code> of its own; without <code>caps</code>, those of <code>app</code> hold. They belong to the file, so <code>water run src/worker.water</code> has them as well. The program gets the name of its entry, which can have <code>-</code> in it, as in <code>shop-worker</code>. What stands after <code>--</code> goes to the program: <code>water run --bin worker -- --verbose</code>.</li>
 <li><strong><code>libs</code>:</strong> A library is a folder <code>libs/NAME/</code> with a <code>project.water</code> of its own; nothing is downloaded. Its version has to begin with the one that is written here. <code>import stripe</code> loads its <code>main</code>, and <code>import stripe.schema</code> the file <code>schema.water</code> next to that. The libraries of a library are in <code>libs/</code> of the project too.</li>
-<li><strong>Ceiling of a library:</strong> No function of it that the program uses may ask for more than <code>caps</code>, whatever the caller holds. A plain <code>cap Net</code> asks for all of <code>Net</code>. Without <code>caps</code> the library is pure. The error names the function, what it asks for and the line to add. Only the project&#39;s own file decides, also for a library that a library uses. <code>std</code>, and capabilities that programs declare themselves, need no entry.</li>
+<li><strong>Ceiling of a library:</strong> No function of it that the program uses may ask for more than <code>caps</code>, whatever the caller holds. What it asks for is as narrow as its code, so a function that only calls one address needs only that one. It gets no more than that, also while the program runs. Without <code>caps</code> the library is pure. The error names the function, what it asks for and the line to add. Only the project&#39;s own file decides, also for a library that a library uses. <code>std</code>, and capabilities that programs declare themselves, need no entry.</li>
+<li><strong><code>project.needs.water</code></strong> is written by the compiler and belongs into git: what each function of a library that the program calls needs. If an update of a library needs more, the compiler says so and shows the way to the use. That is a note and never an error. Every change of the file gives a note, so on a build server it says that somebody forgot to commit it. <code>git diff --exit-code project.needs.water</code> behind the build makes that an error. A project without libraries has no such file. <code>caps</code> stays the limit.</li>
 <li><strong><code>c_libs</code>:</strong> The C libraries of the project, see <a href="c#libraries-of-a-project">C libraries</a>. Only the project&#39;s own file counts here too: what a library in <code>libs/</code> needs has to stand in it.</li>
 <li><strong><code>macros</code>:</strong> A macro asks for a capability at the end of its parameters, <code>macro sql_check(query, fs: cap Fs):</code>, and gets it with the limits from here. A macro of a library is <code>stripe.schema:</code>. Only <code>Fs</code> with <code>read</code>, and <code>Proc</code> with <code>exec</code>, are possible, and no rule can lead out of the project&#39;s folder, where its paths start. <code>std.embed</code> has macros that put files into the program.</li>
+<li><strong><code>tests</code>:</strong> <code>timeout</code> is how long one test may take, 10 seconds without it. See <a href="tests#time-limit">Tests</a>.</li>
 <li><strong><code>fmt</code>:</strong> how <code>water fmt</code> and editors format the files of the project, see <a href="status">What works, and what does not</a>.</li>
 <li><strong><code>env(&quot;NAME&quot;, default: &quot;text&quot;)</code></strong> is read when building, and its value is plain text in a rule. <code>..</code> and absolute paths are errors.</li>
 <li><code>project.local.water</code>, which git should ignore, may replace <code>let</code> lines. <code>WATER_DENY=&quot;Proc, Fs.write&quot;</code> takes away for one build. <code>water config</code> prints the result as JSON.</li>
@@ -324,7 +365,7 @@ error has the option to add. The lockdown has the same rules.</li>
 <tr>
 <td><code>timeout</code></td>
 <td>1 s</td>
-<td>time on the clock in nanoseconds, for compiling and for running, each on its own</td>
+<td>time on the clock, for compiling and for running, each on its own</td>
 </tr>
 </tbody></table>
 <p>A limit that is reached gives <code>EvalError.OutOfFuel</code>, <code>OutOfMemory</code> or <code>TimedOut</code>. <code>Invalid</code> has <code>msg</code> and <code>line</code> for code that does not compile or has another type, and <code>Crashed</code> a <code>msg</code> for a failed assertion, an index out of range and the like.</p>
@@ -343,8 +384,8 @@ error has the option to add. The lockdown has the same rules.</li>
 </ul>
 <h2 id="tests"><a href="#tests">Tests</a></h2><ul>
 <li><strong>Pure:</strong> A <code>test</code> without <code>cap</code> parameters. <code>water test</code> runs these, several at once, and the same way each time. Other parameters make it a property test, as before.</li>
-<li><strong>Fakes</strong> in <code>std.test</code> stand in for the roots, in memory: <code>MemFs</code>, <code>FakeNet</code>, <code>FakeClock</code>, <code>FakeRand</code>, <code>FakeEnv</code> and <code>FakeStdio</code>. Each is a handle, like a channel, so <code>let net = test.FakeNet.new()</code> and <code>net.on(...)</code> work after it has been passed on. They can be passed where the root capability is wanted, limits included. Only <code>std.test</code> has such structs; <code>with fs: Fs:</code> makes any other stand-in.</li>
-<li><strong>Live:</strong> A <code>test</code> with a <code>cap</code> parameter, and with no others. <code>water test</code> counts it as skipped, and <code>water test --live</code> runs it, one after the other and after the pure ones. <code>test &quot;live github&quot;(net: cap Net.limit(connect: &quot;api.github.com:443&quot;)):</code>. It does not have to fit into the <code>caps</code> of <code>app</code>, because it is not part of the program, but <code>WATER_DENY</code> holds for it.</li>
+<li><strong>Fakes</strong> in <code>std.test</code> stand in for the roots, in memory: <code>MemFs</code>, <code>FakeNet</code>, <code>FakeClock</code>, <code>FakeRand</code>, <code>FakeEnv</code>, <code>FakeStdio</code>, and <code>FakeLog</code> for <code>std.log</code>. Each is a handle, like a channel, so <code>let net = test.FakeNet.new()</code> and <code>net.on(...)</code> work after it has been passed on. They can be passed where the root capability is wanted, limits included. Only <code>std.test</code> has such structs; <code>with fs: Fs:</code> makes any other stand-in. A test gets a new fake for each root that its code needs and that it neither takes nor binds, see <a href="tests#without-the-system">Tests</a>. <code>Proc</code>, <code>Eval</code> and <code>Ffi.Unsafe</code> have none (<code>E108</code>).</li>
+<li><strong>Live:</strong> A <code>test</code> with a <code>cap</code> parameter, and with no others. It gets the real one, and fakes for what else its code needs. <code>water test</code> counts it as skipped, and <code>water test --live</code> runs it, one after the other and after the pure ones. <code>test &quot;live github&quot;(net: cap Net.limit(connect: &quot;api.github.com:443&quot;)):</code>. It does not have to fit into the <code>caps</code> of <code>app</code>, because it is not part of the program, but <code>WATER_DENY</code> holds for it.</li>
 <li><strong>Lockdown:</strong> Pure tests run with nothing allowed, and live ones with what the live tests of the file take together.</li>
 <li><strong>A test that crashes</strong> or ends its process has failed, and the others go on.</li>
 <li><code>?</code> in a test makes it fail with the error. <code>assert COND</code> may leave out the parentheses.</li>
@@ -356,9 +397,9 @@ error has the option to add. The lockdown has the same rules.</li>
 your variables on purpose, with <code>Ast.ident</code>, can. Look at the macros of a library before you use them.</li>
 <li><strong>Speed as a signal:</strong> Code in <code>eval</code> can take longer or shorter, and whoever measures that learns something about its values.</li>
 <li><strong>Names of hosts:</strong> Whoever controls the DNS of an allowed name decides which machine it is.</li>
-<li><strong>Mistakes</strong> in the compiler, the runtime or the sandbox. See <a href="https://github.com/gloomweaver/water/blob/v0.6.0/SECURITY.md">SECURITY.md</a>.</li>
+<li><strong>Mistakes</strong> in the compiler, the runtime or the sandbox. See <a href="https://github.com/gloomweaver/water/blob/v0.7.0/SECURITY.md">SECURITY.md</a>.</li>
 </ul>
 </main>
 <nav><p>before: <a href="capabilities">Capabilities</a> · next: <a href="macros">Macros</a></p></nav>
-<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

@@ -29,7 +29,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <p>Capabilities come after the other parameters: <code>fn f(self, n: Int, clock: cap Clock)</code>. Another order is an error (<code>E129</code>). It applies to functions, methods, function literals and the functions of a <code>cap</code>. Calls to C functions follow it too.</p>
 <p>For debugging there is <code>dbg(x)</code>. It writes <code>x</code> with its source position to standard error and returns <code>x</code>. It needs no capability, so a release build rejects it.</p>
 <pre><code><span class="k">fn</span> <span class="f">expire_sessions</span>(store: <span class="k">inout</span> Store, clock: <span class="k">cap</span> Clock, log: <span class="k">cap</span> Log) -&gt; Int:
-  <span class="k">let</span> cutoff = clock.<span class="f">now</span>() - <span class="s">24</span> * <span class="s">3600</span>.s
+  <span class="k">let</span> cutoff = clock.<span class="f">now</span>() - <span class="s">24</span>.h
   <span class="k">let</span> removed = store.<span class="f">purge_before!</span>(cutoff)
   log.<span class="f">info</span>(<span class="s">&quot;purged expired sessions&quot;</span>)
   removed
@@ -125,7 +125,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li><strong>Composition:</strong> A member may be another bundle, whose members then belong to this one directly (<code>svc.clock</code>, never <code>svc.infra.clock</code>). A bundle that contains itself, or that gets the same capability twice, is an error.</li>
 <li><strong>Members with limits:</strong> <code>cap Input = Fs.limit(read: &quot;in/**&quot;)</code> is a name for one capability with limits, and also the name of the member in a bundle: <code>cap Job = Input + Log</code> has <code>job.input</code>.</li>
 <li><strong>Slicing:</strong> Where <code>cap Clock</code> or a smaller bundle is expected, a bundle that has those members can be passed.</li>
-<li><strong>Too wide:</strong> <code>water lint</code> and the editor warn (<code>W005</code>) if a function uses only one member of a bundle, or nothing of what it asks for: <code>`build` takes `System` (Env + Fs + Proc), but only uses `Fs`</code>. What it passes on counts as used if the other function needs it. <code>main</code>, tests, handlers, functions of an <code>impl</code> and functions that are used as values are left out, and so is a parameter with <code>_</code> in front of its name.</li>
+<li><strong>Too wide:</strong> <code>water lint</code> and the editor warn (<code>W005</code>) if a function uses only one member of a bundle, or nothing of what it asks for: <code>`build` takes `System` (Env + Fs + Proc), but only uses `Fs`</code>. What it passes on counts as used if the other function needs it. Tests, handlers, functions of an <code>impl</code> and functions that are used as values are left out, and so is a parameter with <code>_</code> in front of its name. For <code>main</code>, the warning is about all of <code>Net</code>, <code>Fs</code> or <code>Proc</code> where the program can only use a certain part.</li>
 <li><strong>Representation:</strong> A bundle is a list of capability pointers on the stack. It follows the escape rules of a single capability and never uses the heap.</li>
 </ul>
 <p>The members are plain paths, so a capability with type parameters, such as <code>Store&lt;T&gt;</code>, cannot be in a bundle.</p>
@@ -140,22 +140,22 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li><strong>Bundle parameters:</strong> If one source has every member still missing, it gives them all. Otherwise the block&#39;s sources give single members, and the search goes on outwards for the rest. So a <code>with clk = Clock:</code> inside a function that has <code>svc: cap Service</code> replaces the clock, and <code>svc</code> still gives the rest.</li>
 <li><strong>Explicit arguments:</strong> An argument that is written always wins. With labels, any of the trailing capabilities can be given and the others left out.</li>
 <li><strong>Ambiguity:</strong> If two sources in the deciding block fit, the call is an error and must name one.</li>
-<li><strong>Missing capability:</strong> If no source fits, the error names the missing capability.</li>
+<li><strong>Missing capability:</strong> If no source fits and no caller has one either, the error names the missing capability and every call on the way to its use.</li>
 <li><strong>Hygiene:</strong> Sources follow the rules for names in macros (<a href="macros">Macros</a>). A handler that a macro&#39;s template binds is not a source for the caller&#39;s code, and the caller&#39;s capabilities are not sources for calls in the template.</li>
 </ul>
-<p>Auto-threading only fills in arguments. The callee&#39;s signature still shows every capability, and so does the caller&#39;s, because the capability must come from there or from a <code>with</code> in its body.</p>
+<p>If the function has no source, it asks its own callers in the same way, without listing the capability. <code>main</code> lists all of them, and opens them with <code>with fs</code>. See <a href="permissions#from-the-scope">Limits and permissions</a>.</p>
 <h2 id="lexical-handlers"><a href="#lexical-handlers">Lexical Handlers</a></h2><p><code>with</code> is a binding statement, like <code>let</code>. It binds a capability handler for the rest of the enclosing block, and its own <code>Block</code> holds the handler&#39;s functions. The handler cannot escape the enclosing block (enforced by the same escape analysis used for <a href="library#arenas">arenas</a>):</p>
 <pre><code><span class="k">test</span> <span class="s">&quot;expires old sessions&quot;</span>:
   <span class="k">var</span> store = Store.<span class="f">with_sample_data</span>()
   <span class="k">with</span> clk = Clock:
-    <span class="k">fn</span> <span class="f">now</span>() -&gt; Timestamp:
+    <span class="k">fn</span> <span class="f">now</span>():
       Timestamp.<span class="f">from_unix</span>(<span class="s">1_700_000_000</span>)
   <span class="k">with</span> log = Log:
     <span class="k">fn</span> <span class="f">info</span>(msg: Str):
       ()
     <span class="k">fn</span> <span class="f">warn</span>(msg: Str):
       ()
-  <span class="k">let</span> n = <span class="f">expire_sessions</span>(&amp;store, clk, log)
+  <span class="k">let</span> n = <span class="f">expire_sessions</span>(store!, clk, log)
   <span class="f">assert</span>(n == <span class="s">2</span>)
 </code></pre>
 <p>A handler for a capability of the system (<code>Fs</code>, <code>Net</code> and so on) can leave functions out. Calling one of them stops the program. In a test, a handler for any capability can. Every other handler needs all functions of its capability.</p>
@@ -168,10 +168,13 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li><strong>All or none:</strong> <code>fn handle(req: http.Request):</code> and <code>fn handle(req) -&gt; http.Response:</code> are errors. <code>fn now():</code> has no types to write, so its result is the one of the capability.</li>
 <li><strong>What stays written:</strong> A function with an <code>inout</code> parameter or a capability as a parameter needs its types (<code>E105</code>), because these say what else it can change or reach.</li>
 <li><strong>Only here:</strong> Functions of an <code>impl</code> and all others have their types.</li>
+<li><strong>Less than the capability says:</strong> A function of a handler or an <code>impl</code> that writes its result can return a part of the capability&#39;s union. Where the capability has <code>-&gt; Response | HttpErr</code>, <code>-&gt; Response</code> is
+enough, and so is <code>-&gt; Int</code> for <code>-&gt; Int?</code>. Whoever calls it through the capability still has to expect all of it. The parameters are the same, and a function as a value needs exactly its type.</li>
 <li><strong>One form:</strong> <code>water fmt</code> leaves the types out, or writes them if the project <a href="status">wants that</a>.</li>
 </ul>
 <p>A handler for a generic capability names its type arguments: <code>with s = Store&lt;Int&gt;:</code>.</p>
-<p><code>with NAME = value</code> binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. With a type, <code>with NAME: Cap = value</code>, it becomes that capability. A struct needs the type, because it can implement several: <code>with mailer: Mailer = FakeMailer.new()</code>. The value may be a parameter, a bundle&#39;s member (<code>with clock = svc.clock</code>), or <code>Scope.default()</code> (<a href="concurrency">Concurrency</a>).</p>
+<p><code>with NAME = value</code> binds a capability that already exists, for the rest of the block, and makes it a source for auto-threading. With a type, <code>with NAME: Cap = value</code>, it becomes that capability. A struct needs the type, because it can implement several: <code>with mailer: Mailer = FakeMailer.new()</code>. What <code>limit</code> gives does not: <code>with out = fs.limit(write: &quot;out/**&quot;)</code>. The value may be a parameter, a bundle&#39;s member (<code>with clock = svc.clock</code>), or <code>Scope.default()</code> (<a href="concurrency">Concurrency</a>).</p>
+<p><code>with fs, net</code> binds the same capabilities under the same names once more. In <code>main</code>, that opens them for functions further down, <a href="permissions#from-the-scope">which do not get them otherwise</a>. With a <code>Block</code>, <code>with fs, net:</code>, it holds for that block, whose last line is its value; <code>return</code>, <code>break</code> and <code>?</code> work as in every block. The forms with <code>=</code> have no such block, because the one of <code>with log = Log:</code> holds functions.</p>
 <h2 id="guarantees-provided"><a href="#guarantees-provided">Guarantees Provided</a></h2><ul>
 <li><strong>Explicit effect boundaries:</strong> Looking at a function signature tells you every external effect it can trigger.</li>
 <li><strong>Non-escaping handlers:</strong> Because a handler, and a struct that holds it, cannot leave the block that binds it, a handler&#39;s captured state is always stack-allocated and safe without GC or lifetimes.</li>
@@ -179,5 +182,5 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </ul>
 </main>
 <nav><p>before: <a href="errors">Errors and optional values</a> · next: <a href="permissions">Limits and permissions</a></p></nav>
-<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
 </body></html>

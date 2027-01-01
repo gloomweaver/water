@@ -76,9 +76,8 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 
   <span class="k">fn</span> <span class="f">open</span>(path: Str, ffi: <span class="k">cap</span> Ffi.Unsafe, scope: <span class="k">cap</span> Scope) -&gt; Db | DbError:
     <span class="k">let</span> raw = <span class="f">connect</span>(path)?
-    <span class="k">let</span> cleanup = scope.<span class="f">on_exit</span>(<span class="k">fn</span>():
+    <span class="k">let</span> cleanup = scope.on_exit:
       <span class="k">let</span> _ = c.<span class="f">sqlite3_close</span>(raw, ffi)
-    )
     <span class="f">Db</span>(raw: raw, ffi: ffi, cleanup: cleanup)
 
   <span class="k">fn</span> <span class="f">close</span>(self: <span class="k">sink</span> Self) -&gt; () | DbError:
@@ -138,7 +137,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li><strong>Order:</strong> Values come out in the order in which they went in.</li>
 <li><strong>Closing:</strong> Closing again does nothing. After it, <code>send</code> and <code>try_send</code> return <code>ClosedErr</code>, also in tasks that are already waiting. <code>recv</code> and <code>try_recv</code> first hand out the values still in the buffer, then return <code>ClosedErr</code>.</li>
 <li><strong>Ownership:</strong> <code>send</code> takes its value like a <code>sink</code> parameter, and drops it if the channel is closed. <code>recv</code> gives the value to the receiver. <code>try_send</code> leaves the variable with the caller, so that it can be sent again after <code>FullErr</code>.</li>
-<li><strong>Shared handles:</strong> Water&#39;s variables are otherwise independent of each other, but a <code>Chan&lt;T&gt;</code> is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no <code>&amp;</code>.</li>
+<li><strong>Shared handles:</strong> Water&#39;s variables are otherwise independent of each other, but a <code>Chan&lt;T&gt;</code> is a handle: a copy refers to the same channel. That is why tasks can capture one, and why its operations need no <code>!</code>.</li>
 <li><strong>Memory:</strong> The channel is freed with its last handle, together with the values nobody received. A circle is never freed: a channel with a message that holds the same channel, two channels that hold each other, or one with a function that captured it. The same goes for a <code>Mutex</code> or <code>RwLock</code> whose value holds the lock itself. Taking the value out, or <code>sync.set</code> with another one, breaks the circle.</li>
 <li><strong>Element types:</strong> <code>T</code> cannot be <code>ClosedErr</code> or <code>EmptyErr</code>, or a union with one of them, because the result of <code>recv</code> would be ambiguous. Such an error can be sent inside a struct, such as <code>Some&lt;T&gt;</code>. Capabilities and arenas cannot be sent.</li>
 </ul>
@@ -168,9 +167,8 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <span class="k">fn</span> <span class="f">fill</span>(issues: RwLock&lt;[Issue]&gt;, sync: <span class="k">cap</span> Sync):
   <span class="k">with</span> scope = Scope.<span class="f">default</span>()
   <span class="k">for</span> n <span class="k">in</span> <span class="s">0</span>..<span class="s">10</span>:
-    scope.<span class="f">spawn</span>(<span class="k">fn</span>():
+    scope.spawn:
       <span class="k">let</span> _ = <span class="f">add</span>(issues, <span class="s">&quot;Issue </span>{n}<span class="s">&quot;</span>)
-    )
 </code></pre>
 <table>
 <thead>
@@ -250,7 +248,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </code></pre>
 <ul>
 <li><strong>A value like others:</strong> Copying an <code>Arc</code> copies a handle, whatever is in it. It still behaves like every other value in Water: whoever changes theirs changes nobody else&#39;s. So it needs no <code>Sync</code> and no lock, and tasks, channels and structs can have one.</li>
-<li><strong>Changing it:</strong> <code>a.value</code> is a place like a field, so <code>a.value.issues[1].title = &quot;new&quot;</code>, <code>a.value.issues.push!(x)</code> and <code>f(&amp;a.value)</code> work if <code>a</code> is a <code>var</code> or <code>inout</code>. If others have the value, too, it is copied first, and only then. An <code>Arc</code> in a <code>let</code> cannot change (<code>E104</code>).</li>
+<li><strong>Changing it:</strong> <code>a.value</code> is a place like a field, so <code>a.value.issues[1].title = &quot;new&quot;</code>, <code>a.value.issues.push!(x)</code> and <code>f(a.value!)</code> work if <code>a</code> is a <code>var</code> or <code>inout</code>. If others have the value, too, it is copied first, and only then. An <code>Arc</code> in a <code>let</code> cannot change (<code>E104</code>).</li>
 <li><strong>One <code>Arc</code> for each part, not for each item:</strong> A change copies the part that it is in, if a snapshot has it, and the list of the handles. So a list with 50,000 issues in one <code>Arc</code> is slow to change, and so is a list of 50,000 <code>Arc</code>s with one issue each. Put what belongs together into one, such as a project with its issues, or a few hundred items.</li>
 <li><strong>What a copy costs:</strong> <code>let old = a</code> in front of a change makes that change copy. Leave out copies that you do not need.</li>
 <li><strong>Comparing:</strong> <code>a.is_same(b)</code> tells whether two are handles of one value, without looking at it. To compare what is in them, write <code>a.value == b.value</code>.</li>
@@ -258,7 +256,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </ul>
 <h2 id="waiting-and-cancellation"><a href="#waiting-and-cancellation">Waiting and Cancellation</a></h2><p>Leaving a scope waits for its tasks. <code>scope.cancel()</code> ends them, when their results are not needed any more:</p>
 <pre><code><span class="c"># The page, or None if it takes too long</span>
-<span class="k">fn</span> <span class="f">quick_page</span>(url: Str, limit: Int, net: <span class="k">cap</span> Net, clock: <span class="k">cap</span> Clock) -&gt; Str?:
+<span class="k">fn</span> <span class="f">quick_page</span>(url: Str, limit: Duration, net: <span class="k">cap</span> Net, clock: <span class="k">cap</span> Clock) -&gt; Str?:
   <span class="k">let</span> found = Chan.<span class="f">new</span>&lt;Str?&gt;(<span class="s">2</span>)
   <span class="k">with</span> scope = Scope.<span class="f">default</span>()
   scope.spawn:
@@ -289,8 +287,8 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <pre><code><span class="k">fn</span> <span class="f">main</span>(io: <span class="k">cap</span> Stdio, net: <span class="k">cap</span> Net) -&gt; () | NetError:
   <span class="k">let</span> db = <span class="f">open_db</span>()
   <span class="k">with</span> scope = Scope.<span class="f">default</span>()
-  scope.<span class="f">on_exit</span>(() =&gt; db.<span class="f">close</span>())
-  http.<span class="f">serve</span>(net.<span class="f">listen</span>(<span class="s">&quot;0.0.0.0&quot;</span>, <span class="s">8080</span>)?, http.<span class="f">Limits</span>(finish: <span class="s">20</span>.s), app, net)?
+  scope.on_exit db.<span class="f">close</span>()
+  http.<span class="f">serve</span>(net.<span class="f">listen</span>(<span class="s">&quot;0.0.0.0&quot;</span>, <span class="s">8080</span>)?, http.<span class="f">Limits</span>(finish: <span class="s">20</span>.s))?
   io.<span class="f">print</span>(<span class="s">&quot;all answers are out&quot;</span>)
 </code></pre>
 <ul>
@@ -316,7 +314,7 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 <li><strong>How far it reaches:</strong> <code>catch</code> in front of an expression covers all of it, also the arguments and every call in <code>a.b(c()).d()</code>. It binds like the sign in <code>-x</code>, so <code>catch f(x) ?? 0</code> is <code>(catch f(x)) ?? 0</code>, and in <code>catch f(x)?</code> the <code>?</code> sees only the errors of <code>f</code>. <code>(catch f(x))?</code> passes on a <code>Crash</code>, too.</li>
 <li><strong>Two kinds of <code>else</code>:</strong> On the line of the expression, it is the <code>else</code> of <a href="language">The language</a>, whose <code>Block</code> has to leave. After the <code>Block</code> of a <code>catch</code>, it is the other branch, as after an <code>if</code>: it can go on, and its last line is the value.</li>
 <li><strong><code>return</code>, <code>break</code>, <code>continue</code> and <code>?</code></strong> in the <code>Block</code> leave it as they leave any other. That is no crash, and what they return is not caught.</li>
-<li><strong>Variables from outside</strong> can be read inside, but not changed: no assignment, no <code>&amp;x</code> and no <code>x.f!()</code>. A crash could leave them half changed. The value of the <code>Block</code> is the way out. A <code>sink</code> parameter gets a copy, so <code>job</code> is still there after <code>catch run(job)</code>. For capabilities the same rule holds as in tasks: a handler that changes a variable from outside is rejected.</li>
+<li><strong>Variables from outside</strong> can be read inside, but not changed: no assignment, no <code>f(x!)</code> and no <code>x.f!()</code>. A crash could leave them half changed. The value of the <code>Block</code> is the way out. A <code>sink</code> parameter gets a copy, so <code>job</code> is still there after <code>catch run(job)</code>. For capabilities the same rule holds as in tasks: a handler that changes a variable from outside is rejected.</li>
 <li><strong>Tasks</strong> that were started inside belong to the <code>catch</code>. If one of them crashes, everything inside ends. The other tasks end at the next place where they may wait, such as a channel, a connection or the clock. One that computes goes on until then, and one that waits for a file or for C code until that is done. <code>catch</code> goes on after all of them have ended. A task that was started in a scope from outside is not inside.</li>
 <li><strong>Cleanups:</strong> Once the tasks of a scope have ended, its cleanups run, the last one that was registered first. If one of them crashes, the others still run, and the first crash is the result.</li>
 <li><strong>Nested:</strong> A crash ends the innermost <code>catch</code> around it.</li>
@@ -331,5 +329,5 @@ nav ul{padding-left:1.2em}footer{margin-top:4rem;border-top:1px solid light-dark
 </ul>
 </main>
 <nav><p>before: <a href="macros">Macros</a> · next: <a href="tests">Tests</a></p></nav>
-<footer><p>Water 0.6.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.6.0/docs">docs in the repository</a>.</p></footer>
+<footer><p>Water 0.7.0. Made from the <a href="https://github.com/gloomweaver/water/tree/v0.7.0/docs">docs in the repository</a>.</p></footer>
 </body></html>
