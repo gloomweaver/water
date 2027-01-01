@@ -418,6 +418,7 @@ addresses, so one comparison tells where a block is from. Memory that a C librar
   and that thread looks into the list when it runs out of blocks. When a thread ends, also one that C started, the next new thread takes over its pages.
 * **Sizes that change:** When no page of the right size has room, a block that is up to a quarter larger will do, before a new page is taken. Otherwise a program whose usual sizes change would keep many pages with
   a few blocks in each. Some of that stays: a page is free only when its last block is.
+* **Lists:** `clear!()` keeps the block of a list for the next items if it has at most 4 KiB, and gives a larger one back. If the items own memory themselves, as texts do, it always gives the block back.
 * **Back to the system:** Pages without blocks are kept for any size, up to 16 MiB in the whole program and 512 KiB in each thread. What is above goes back at once, and a part of the rest when nobody has needed it for a
   while: within a few seconds in a program with tasks, and in others as they go on freeing.
 * **Tools:** Under AddressSanitizer, and in the processes of `eval`, all blocks come from `malloc`. Other tools that watch `malloc`, such as Valgrind, do not see the small blocks. Valgrind also needs `--leak-check=no`, or it searches the whole room of the heap at the end, which takes a minute.
