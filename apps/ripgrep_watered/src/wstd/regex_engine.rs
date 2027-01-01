@@ -1095,7 +1095,8 @@ impl Dfa {
     }
     fn find_far(&mut self, n: &Nfa, text: &[u8], from: Int) -> Int {
         let mut at = from;
-        let mut ends = vec![line_after(text, at)];
+        // First a little at one place, for texts with matches everywhere
+        let mut ends = vec![line_after(text, at, min(lane(text, at), 256))];
         while ends[ends.len() - 1] >= 0 {
             if self.is_full() {
                 self.reset();
@@ -1104,13 +1105,13 @@ impl Dfa {
             let first = self.start(n, if at == 0 { FIRST } else { NEWLINE }, false) * width;
             let other = self.start(n, NEWLINE, false) * width;
             let mut states = vec![first, other, other, other];
-            let mut i = 0;
+            let mut done = [0; 4];
             if ends.len() == 4 {
                 let len = min(
                     min(ends[0] - at, ends[1] - ends[0]),
                     min(ends[2] - ends[1], ends[3] - ends[2]),
                 );
-                i = self.four(
+                done = self.four(
                     n,
                     text.cut(at, at + len),
                     text.cut(ends[0], ends[0] + len),
@@ -1122,7 +1123,7 @@ impl Dfa {
             // The rest of each, in order
             for k in 0..ends.len() {
                 let start = if k == 0 { at } else { ends[k - 1] };
-                let v = self.quiet(n, text, start + i, ends[k], states[k]);
+                let v = self.quiet(n, text, start + done[k], ends[k], states[k]);
                 if v >= 0 {
                     continue;
                 }
@@ -1146,14 +1147,16 @@ impl Dfa {
                 );
             }
             at = ends[ends.len() - 1];
-            let b = line_after(text, at);
-            let c = line_after(text, b);
-            let d = line_after(text, c);
-            ends = vec![b, c, d, line_after(text, d)];
+            let size = lane(text, at);
+            let b = line_after(text, at, size);
+            let c = line_after(text, b, size);
+            let d = line_after(text, c, size);
+            ends = vec![b, c, d, line_after(text, d, size)];
         }
         self.find(n, text, at, true, false)
     }
-    // Reads four texts of the same length up to the first byte at which something else happens than going to the next state, and returns its number.
+    // Reads four texts of the same length up to the first byte at which something else happens than going to the next state. Returns how far it
+    // is in each.
     fn four(
         &mut self,
         n: &Nfa,
@@ -1162,56 +1165,67 @@ impl Dfa {
         c: &[u8],
         d: &[u8],
         states: &mut Vec<Int>,
-    ) -> Int {
-        let mut u_ = states[0];
-        let mut v = states[1];
-        let mut w = states[2];
-        let mut x = states[3];
+    ) -> [Int; 4] {
+        let mut state_a = states[0];
+        let mut state_b = states[1];
+        let mut state_c = states[2];
+        let mut state_d = states[3];
         let mut i = 0;
+        // 1 if it stopped between the two pairs: `a` and `b` are one byte further then.
+        let mut more = 0;
+        // One pair after the other, so that the processor has room for all of this in its registers.
         while i < a.n() {
-            let iu = u_.wrapping_add(self.classes[a[u(i)] as usize] as Int);
-            let iv = v.wrapping_add(self.classes[b[u(i)] as usize] as Int);
-            let iw = w.wrapping_add(self.classes[c[u(i)] as usize] as Int);
-            let ix = x.wrapping_add(self.classes[d[u(i)] as usize] as Int);
-            let mut nu = self.table[u(iu)] as Int;
-            let mut nv = self.table[u(iv)] as Int;
-            let mut nw = self.table[u(iw)] as Int;
-            let mut nx = self.table[u(ix)] as Int;
-            if nu | nv | nw | nx < 0 {
-                nu = self.next(n, iu);
-                nv = self.next(n, iv);
-                nw = self.next(n, iw);
-                nx = self.next(n, ix);
-                if nu | nv | nw | nx < 0 {
+            let entry_a = state_a.wrapping_add(self.classes[a[u(i)] as usize] as Int);
+            let entry_b = state_b.wrapping_add(self.classes[b[u(i)] as usize] as Int);
+            state_a = self.table[u(entry_a)] as Int;
+            state_b = self.table[u(entry_b)] as Int;
+            if state_a | state_b < 0 {
+                state_a = self.next(n, entry_a);
+                state_b = self.next(n, entry_b);
+                if state_a | state_b < 0 {
+                    // The states before this byte are where the rows of the table begin.
+                    state_a = entry_a - entry_a % self.width;
+                    state_b = entry_b - entry_b % self.width;
                     break;
                 }
             }
-            u_ = nu;
-            v = nv;
-            w = nw;
-            x = nx;
+            let entry_c = state_c.wrapping_add(self.classes[c[u(i)] as usize] as Int);
+            let entry_d = state_d.wrapping_add(self.classes[d[u(i)] as usize] as Int);
+            state_c = self.table[u(entry_c)] as Int;
+            state_d = self.table[u(entry_d)] as Int;
+            if state_c | state_d < 0 {
+                state_c = self.next(n, entry_c);
+                state_d = self.next(n, entry_d);
+                if state_c | state_d < 0 {
+                    state_c = entry_c - entry_c % self.width;
+                    state_d = entry_d - entry_d % self.width;
+                    more = 1;
+                    break;
+                }
+            }
             i += 1;
         }
-        *states = vec![u_, v, w, x];
-        i
+        *states = vec![state_a, state_b, state_c, state_d];
+        [i + more, i + more, i, i]
     }
     // The same for one text. Returns what happened, or 0 at the end. `stop` says where.
-    fn quiet(&mut self, n: &Nfa, text: &[u8], from: Int, to: Int, state: Int) -> Int {
-        let mut s = state;
+    fn quiet(&mut self, n: &Nfa, text: &[u8], from: Int, to: Int, start: Int) -> Int {
+        let mut state = start;
         for i in from..to {
-            let k = s.wrapping_add(self.classes[text[u(i)] as usize] as Int);
-            s = self.table[u(k)] as Int;
-            if s < 0 {
-                s = self.next(n, k);
-                if s < 0 {
+            let entry = state.wrapping_add(self.classes[text[u(i)] as usize] as Int);
+            state = self.table[u(entry)] as Int;
+            if state < 0 {
+                state = self.next(n, entry);
+                if state < 0 {
                     self.stop = i;
-                    return s;
+                    return state;
                 }
             }
         }
         0
     }
     // What the entry at this place of the table is, once it is known. If there are too many states, it stays unknown.
+    #[cold]
     fn next(&mut self, n: &Nfa, i: Int) -> Int {
         let v = self.table[u(i)] as Int;
         if v == UNKNOWN && !self.is_full() {
@@ -1275,19 +1289,28 @@ impl Dfa {
     }
 }
 
-const LANE: Int = 1024; // how much `find_line` reads at each of its places
+const LANE: Int = 1024; // how much `find_line` reads at each of its places, except near the end of the text
 
-// Where the first line starts after the next `LANE` bytes, or -1 if that is not near
-fn line_after(text: &[u8], i: Int) -> Int {
-    let from = i + LANE;
-    if i < 0 || from >= text.n() {
+// This much near the place `i`: less than what is left for each of five, so that four fit. Short texts and the end of each are most of what
+// there is in a folder. 0 if it is not worth it.
+fn lane(text: &[u8], i: Int) -> Int {
+    let n = (text.n() - i) / 5;
+    if n < 96 {
+        0
+    } else {
+        min(n, LANE)
+    }
+}
+// Where the first line starts after the next `size` bytes, or -1 if that is not near
+fn line_after(text: &[u8], i: Int, size: Int) -> Int {
+    let from = i + size;
+    if i < 0 || size == 0 || from >= text.n() {
         return -1;
     }
-    let k = bytes::find(text.cut(from, min(text.n(), from + 4 * LANE)), 10);
-    if let Some(k) = k {
-        from + k + 1
-    } else {
-        -1
+    let end = min(text.n(), from + 4 * size);
+    match bytes::find(text.cut(from, end), 10) {
+        Some(k) => from + k + 1,
+        None => -1,
     }
 }
 
