@@ -57,6 +57,7 @@ fn main(sys: cap System, local: cap Net.limit(connect: "127.0.0.1:*", listen: "1
   sources(set)?
   let compiler = compiler_of_the_editor(set)?
   let modules = built(set, compiler)?
+  with sys
   let html = page(set, record(set)?, messages(set)?, modules)?
 
   fresh_folder(PUBLIC)?
@@ -78,7 +79,7 @@ fn main(sys: cap System, local: cap Net.limit(connect: "127.0.0.1:*", listen: "1
 
 fn exists(file: Str, fs: cap Fs) -> Bool:
   fs.info(file) is FileInfo
-fn fresh_folder(dir: Str, fs: cap Fs) -> () | FsError:
+fn fresh_folder(dir: Str) -> () | FsError:
   if exists(dir):
     path.remove_all(dir)?
   path.make_dirs(dir)
@@ -94,7 +95,7 @@ fn sources(set: Setup, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
   if exists(page):
     path.remove_all(page)?
   let _ = proc.output(["cp", "-R", "site/page", page])?
-  for name in fs.list(page)?.filter(n => n.ends_with(".water")):
+  for name in fs.list(page)?.filter n => n.ends_with(".water"):
     in_old_words("{page}/{name}")?
   for f in path.walk("site/programs")?:
     copy(f, set.programs)?
@@ -117,7 +118,7 @@ fn compiler_of_the_editor(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | commo
   let _ = proc.output(Command(words: [set.water, "run", "compiler/embed.water"], dir: all))?
   let dir = "{all}/compiler"
   copy("site/editor/live.water", dir)?
-  for name in fs.list(dir)?.filter(n => n.ends_with(".water")):
+  for name in fs.list(dir)?.filter n => n.ends_with(".water"):
     let file = "{dir}/{name}"
     if name == "files.water":
       fs.write(file, re"(?m)^const (RUNTIME|EVAL|TLS|PROBE|UNPACK|LOCKED|LLDB) = \x22.*\x22$".replace_with(fs.read(file)?, m => "const {common.group(m, 1)} = \"\""))?
@@ -142,12 +143,12 @@ fn module_of(set: Setup, name: Str) -> Str:
 # Makes all of them at the same time. Gives the modules of the page: what is in them, by name.
 fn built(set: Setup, compiler: Str, sys: cap System) -> [json.Member] | common.Fail:
   let live = LIVE.split(" ")
-  var work = live.map(n => Work(source: "{set.programs}/{n}.water", runtime: "site/wasm/wasm.c", options: ["-Oz"]))
+  var work = live.map n => Work(source: "{set.programs}/{n}.water", runtime: "site/wasm/wasm.c", options: ["-Oz"])
   work.push!(Work(source: "{set.out}/page/art.water", runtime: "site/page/art.c", options: ["-O3", "--asyncify", "--pass-arg=asyncify-imports@water.next", "-O3"]))
-  let shown = work.map(w => path.stem(w.source))
+  let shown = work.map w => path.stem(w.source)
   work.push!(Work(source: "{compiler}/live.water", runtime: "site/wasm/wasm.c", options: ["-O2"], stack: 8))
   work.push!(Work(source: "site/wasm/alone.c"))
-  work.append!(live.map(n => Work(source: "{set.programs}/{n}.water")))
+  work.append!(live.map n => Work(source: "{set.programs}/{n}.water"))
   for n in ["tasks", "waves", "uploads", "guard_d", "litres", "visit", "owner", "lent", "given", "copied", "shared"]:
     work.push!(Work(source: "{set.programs}/{n}.water"))
   path.make_dirs("{set.out}/bin")?
@@ -161,7 +162,7 @@ fn built(set: Setup, compiler: Str, sys: cap System) -> [json.Member] | common.F
   for n in shown:
     out.push!(module_of(set, n) |> sys.fs.read? |> encoding.base64 |> common.member(n, _))
   out
-fn make(set: Setup, w: Work, sys: cap System) -> () | common.Fail:
+fn make(set: Setup, w: Work) -> () | common.Fail:
   if w.source.ends_with(".c"):
     alone(set, w.source)
   else if w.runtime == "":
@@ -187,11 +188,11 @@ fn wasm(set: Setup, w: Work, sys: cap System) -> () | common.Fail:
   clang(set, ["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", "{d}/rt.bc", "-c", "-o", "{d}/p.o", text])?
   link(set, ["-z", "stack-size={w.stack * 1.mb}", "-o", "{d}/p.wasm", "{d}/p.o"])?
   optimize(set, "{d}/p.wasm", w.options, "{d}/out.wasm")
-fn llvm_text(dir: Str, fs: cap Fs) -> Str | FsError:
+fn llvm_text(dir: Str) -> Str | FsError:
   path.walk(dir)?.filter(f => path.name(f) == "out.ll").get(0) ?? ""
 
 # The runtime alone, for programs that the compiler in the page makes
-fn alone(set: Setup, source: Str, fs: cap Fs, proc: cap Proc) -> () | common.Fail:
+fn alone(set: Setup, source: Str, proc: cap Proc) -> () | common.Fail:
   let d = "{set.out}/wasm/alone"
   fresh_folder(d)?
   clang(set, ["-ffreestanding", "-Wall", "-Wno-unused-function", "-c", source, "-o", "{d}/a.o"])?
@@ -202,11 +203,11 @@ fn alone(set: Setup, source: Str, fs: cap Fs, proc: cap Proc) -> () | common.Fai
   link(set, [..options, "-o", "{d}/a.wasm", "{d}/a.o"])?
   optimize(set, "{d}/a.wasm", ["-O2"], "{d}/out.wasm")
 
-fn clang(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
+fn clang(set: Setup, options: [Str]) -> () | common.Fail:
   tool(set.clang, TARGET, options)
-fn link(set: Setup, options: [Str], proc: cap Proc) -> () | common.Fail:
+fn link(set: Setup, options: [Str]) -> () | common.Fail:
   tool(set.wasm_ld, LINK, options)
-fn optimize(set: Setup, from: Str, options: [Str], to: Str, proc: cap Proc) -> () | common.Fail:
+fn optimize(set: Setup, from: Str, options: [Str], to: Str) -> () | common.Fail:
   tool(set.wasm_opt, FEATURES, [from, ..options, "-o", to])
 fn tool(name: Str, usual: Str, options: [Str], proc: cap Proc) -> () | common.Fail:
   let _ = proc.output([name, ..usual.split(" "), ..options])?
@@ -230,7 +231,7 @@ fn run(set: Setup, name: Str, args: [Str], files: [Given], fs: cap Fs, proc: cap
 fn photo(name: Str, width: Int, height: Int, pixels: Int) -> Given:
   Given(path: "uploads/{name}.pgm", text: "P5 {width} {height} 255\n" + "~".repeat(pixels))
 
-fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
+fn record(set: Setup, fs: cap Fs) -> json.Json | common.Fail:
   let drinks = [["tap", "0"], ["<fizz>", "3"], ["rain & ice", "2"]]
   var letters: [Str] = []
   for i in 0..TEXT.len():
@@ -288,11 +289,11 @@ fn record(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
     common.member("notes_test", "$ water test notes.water\n" + says(set, "test", "notes", "")?),
     common.member("notes_crash", crash)
   ])
-fn numbers(set: Setup, name: Str, args: Str, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
+fn numbers(set: Setup, name: Str, args: Str) -> json.Json | common.Fail:
   common.list(re"\s+".split(run(set, name, args.split(" "), [])?))
 # Three programs that want a key, although they may only read notes. The compiler stops the first, the library the second, and
 # the system the third, whose C code asks neither of them
-fn guards(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
+fn guards(set: Setup, proc: cap Proc) -> [json.Member] | common.Fail:
   let _ = proc.output([set.clang, "-c", "{set.programs}/words.c", "-o", "{set.out}/words.o"])?
   let _ = proc.output(["ar", "rcs", "{set.out}/libwords.a", "{set.out}/words.o"])?
   native(set, "guard_b", [])?
@@ -304,7 +305,7 @@ fn guards(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail
   assert re"the key: (Permission denied|Operation not permitted)".matches(c)
   [common.member("a", says(set, "check", "guard_a", "guard")?), common.member("b", b), common.member("c", c), common.member("d", run(set, "guard_d", [], [])?)]
 
-fn shaders(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail:
+fn shaders(set: Setup) -> [json.Member] | common.Fail:
   let both = run(set, "waves", [], [])?.split("\n\n")
   [common.member("webgpu", lines_of(both[1])), common.member("webgl", lines_of(both[0])), common.member("cpu", waves(set)?)]
 # The same text, with a line for each statement
@@ -316,7 +317,7 @@ fn waves(set: Setup, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
   let all = fs.read(llvm_text("{set.out}/wasm/art")?)?
   let define = re"define internal (double) @w_(wave|runs)_\d+\((.*?)\) #0"
   assert define.all(all).len() == 2
-  let apart = define.replace_with(all, m => "define double @{common.group(m, 2)}({common.group(m, 3)}) noinline")
+  let apart = define.replace_with(all) m => "define double @{common.group(m, 2)}({common.group(m, 3)}) noinline"
   let d = "{set.out}/waves"
   path.make_dirs(d)?
   fs.write("{d}/waves.ll", re"@w_(wave|runs)_\d+\(".replace_with(apart, m => "@{common.group(m, 1)}("))?
@@ -387,7 +388,7 @@ fn says(set: Setup, command: Str, name: Str, shown: Str, fs: cap Fs, proc: cap P
     if common.group(m, 1) == name then "{shown}.water:{line - skip}" else m.text
   )
 
-fn messages(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> json.Json | common.Fail:
+fn messages(set: Setup, fs: cap Fs, proc: cap Proc) -> json.Json | common.Fail:
   let ugly = "{set.out}/ugly.water"
   fs.write("{set.programs}/middle_fixed.water", fs.read("site/programs/middle.water")?.replace("(a + b) / 2", "a + (b - a) / 2"))?
   fs.write(ugly, region(set, "ugly", "ugly")? + "\n")?
@@ -408,7 +409,7 @@ fn messages(set: Setup, fs: cap Fs, proc: cap Proc, env: cap Env) -> json.Json |
 
 # order.water with an empty line in the place of a piece, as the page shows it: without both `with`, without the one for the network, and
 # without the full disk. `with net` and the limit are never there together
-fn plumbing(set: Setup, fs: cap Fs, proc: cap Proc) -> [Str] | common.Fail:
+fn plumbing(set: Setup, fs: cap Fs) -> [Str] | common.Fail:
   let whole = fs.read("{set.programs}/order.water")?
   let file = "  with fs\n"
   let net = "  with net\n"
@@ -458,7 +459,7 @@ fn proofs(set: Setup, fs: cap Fs, proc: cap Proc) -> [json.Member] | common.Fail
     if found.contains(re"\n +x = ".replace(re"xs = .*\n +x = \S+".find(bad).expect("has values").text, ", x = ")):
       same("sorted_bad.txt", bad, tested(set, "sorted_bad")?)?
   [common.member("sorted", good), common.member("sorted_bad", bad)]
-fn tested(set: Setup, name: Str, fs: cap Fs, proc: cap Proc) -> Str | common.Fail:
+fn tested(set: Setup, name: Str) -> Str | common.Fail:
   "$ water test search.water\n{says(set, "test", name, "search")?}"
 fn same(file: Str, old: Str, new: Str) -> () | common.Fail:
   return common.Failed(msg: "{file} has changed:\n{new}") if new != old
@@ -520,17 +521,17 @@ fn region(set: Setup, name: Str, part: Str, fs: cap Fs) -> Str | common.Fail:
     let rest = text[shader + 1..]
     return rest[0..rest.find("\n\n") ?? rest.len()]
   let lines = text.split("\n")
-  let from = lines.position(l => is_mark(l, part)) else:
+  let from = lines.position l => is_mark(l, part) else:
     return common.Failed(msg: "{name} has no part {part}")
   let after = lines[from + 1..]
   let some = after[0..after.position(l => is_mark(l, "end")) ?? after.len()]
-  let depth = some.filter(l => l.trim() != "").map(l => l.len() - "{l}.".trim().len() + 1).fold(1000, (a, b) => min(a, b))
+  let depth = some.filter(l => l.trim() != "").map(l => l.len() - "{l}.".trim().len() + 1).fold(1000) (a, b) => min(a, b)
   some.map(l => if l.trim() == "" then "" else l[depth..]).join("\n").trim()
 fn is_mark(line: Str, part: Str) -> Bool:
   line.trim() == "# @{part}" or line.trim() == "// @{part}"
 
 # `%%code:program:part:id=..|mark=..|note=..%%`
-fn code(set: Setup, what: Str, fs: cap Fs) -> Str | common.Fail:
+fn code(set: Setup, what: Str) -> Str | common.Fail:
   let parts = what.split(":")
   var out = "<pre class=\"src\" data-code tabindex=\"0\""
   if parts.len() > 2:
