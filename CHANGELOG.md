@@ -26,6 +26,7 @@ fixes things.
 
 * Where an editor cannot read a C header or import a module, the only error is at the import, and it says what to do. Before, each use of a type such as `rl.Color` was an error too,
   and one in the `c_libs:` of `project.water`, such as a library that is not downloaded, showed nowhere in the file.
+* `water fmt` wrote a name in `bins:` such as `my-tool:` as `my - tool:`, which is an error in `project.water`.
 
 ## 0.7.0
 
