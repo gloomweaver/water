@@ -41,10 +41,11 @@ const READS = 1
 const CHANGES = 2
 
 # How a function reaches the variables around it.
-const NO_OUTER = 0
-const BY_REF = 1
-const BY_VAL = 2
-const TASK = 3
+enum Outer:
+  No
+  ByRef
+  ByVal
+  Task
 
 # What surrounds a value when it is not a type: nothing in particular, or nobody who wants it.
 const ANY = -1
@@ -367,7 +368,7 @@ struct Fx:
   ret: Int
   dead: Bool = false
   depth: Int = 0
-  outer: Int
+  outer: Outer
   captures: [Capture] = []
   cap_size: Int = 0
   env: Env
@@ -455,7 +456,7 @@ struct Result:
 # Where a capability comes from. Every parameter, handler and scope has a number, and the numbers grow inwards: of two that are
 # visible at the same place, the one with the smaller number lives longer.
 struct Origin:
-  kind: Int
+  kind: From
   scope: Bool  # whether it is a `Scope`
   # Member `at` of the capabilities that the function `name` takes. The name is empty if not every call can be seen.
   # Or the name of a handler, with the capabilities it uses, and a changing variable that it uses.
@@ -464,9 +465,10 @@ struct Origin:
   uses: [Int] = []
   changing: Str = ""
   brief: Bool = false  # whether it ends with its statement
-const FROM_PARAM = 0
-const FROM_HANDLER = 1
-const FROM_SCOPE = 2
+enum From:
+  Param
+  Handler
+  Scope
 
 # Capabilities passed in one direct call: for each member, where it may come from.
 struct Passed:
@@ -1192,9 +1194,9 @@ struct Gen:
     var out = []
     for c in self.ts.caps(t):
       let scope = self.is_scope(c)
-      out.push!([self.new_origin!(Origin(kind: FROM_PARAM, scope: scope, at: -1))])
+      out.push!([self.new_origin!(Origin(kind: From.Param, scope: scope, at: -1))])
     if out.is_empty():
-      out.push!([self.new_origin!(Origin(kind: FROM_PARAM, scope: false, at: -1))])
+      out.push!([self.new_origin!(Origin(kind: From.Param, scope: false, at: -1))])
     out
   fn is_scope(self, t: Int) -> Bool:
     self.is_id(t, "::Scope")
@@ -1288,7 +1290,7 @@ struct Gen:
       var o = origins[i]
       if not self.ts.all[c].limits.is_empty() and not limits.is_c(self.ts.all[c].id) and not self.ts.same(have[i], c):
         r = self.limit!(p, c, r)
-        o = [self.new_origin!(Origin(kind: FROM_HANDLER, scope: false, name: self.ts.show(c), uses: o))]
+        o = [self.new_origin!(Origin(kind: From.Handler, scope: false, name: self.ts.show(c), uses: o))]
       from.push!(o)
       cells.push!(r)
     if self.ts.kind(t) == CAP:
@@ -1599,11 +1601,11 @@ struct Gen:
 
   # ---- functions
 
-  fn fx(self, ret: Int, env: Env, outer: Int) -> Fx:
-    Fx(ret: ret, env: env, outer: outer, cap_size: if outer == BY_VAL or outer == TASK then 16 else 0)
+  fn fx(self, ret: Int, env: Env, outer: Outer) -> Fx:
+    Fx(ret: ret, env: env, outer: outer, cap_size: if outer is Outer.ByVal or outer is Outer.Task then 16 else 0)
   # Starts a function without type parameters that only the compiler calls.
   fn begin(self: inout Self):
-    let f = self.fx(UNIT, Env(), NO_OUTER)
+    let f = self.fx(UNIT, Env(), Outer.No)
     self.push_fx!(f)
   fn finish(self: inout Self, sym: Str, sig: Str, ret: Int) -> Fx:
     let f = self.pop_fx!()

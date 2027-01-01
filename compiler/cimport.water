@@ -14,13 +14,14 @@ type CTy = prog.CTy
 
 # ------------------------------------------------------------- tokens
 
-const ID = 0
-const NUM = 1
-const STR = 2
-const CHR = 3
-const OP = 4
+enum Kind:
+  Id
+  Num
+  Text
+  Chr
+  Op
 struct Tok:
-  kind: Int
+  kind: Kind
   s: Str
   row: Int = 0  # the line of the text that it stands in, from 0
 
@@ -44,16 +45,16 @@ fn lex(s: Str) -> [Tok]:
       let hex = s[i..min(i + 2, n)] == "0x"
       while i < n and (is_word(s[i]) and s[i] < 128 or s[i] == 46 or (s[i] == 43 or s[i] == 45) and is_exponent(s[i - 1]) and not hex):
         i += 1
-      out.push!(Tok(kind: NUM, s: s[from..i], row: row))
+      out.push!(Tok(kind: Kind.Num, s: s[from..i], row: row))
     else if is_word(c):
       while i < n and is_word(s[i]):
         i += 1
-      out.push!(Tok(kind: ID, s: s[from..i], row: row))
+      out.push!(Tok(kind: Kind.Id, s: s[from..i], row: row))
     else if c == 34 or c == 39:
       i += 1
       while i < n and s[i] != c:
         i += if s[i] == 92 then 2 else 1
-      out.push!(Tok(kind: if c == 34 then STR else CHR, s: s[from + 1..min(i, n)], row: row))
+      out.push!(Tok(kind: if c == 34 then Kind.Text else Kind.Chr, s: s[from + 1..min(i, n)], row: row))
       i += 1
     else:
       let len = match s[i..min(i + 2, n)]:
@@ -61,7 +62,7 @@ fn lex(s: Str) -> [Tok]:
         ".." -> if s[i..min(i + 3, n)] == "..." then 3 else 1
         _ -> 1
       i += len
-      out.push!(Tok(kind: OP, s: s[from..i], row: row))
+      out.push!(Tok(kind: Kind.Op, s: s[from..i], row: row))
   out
 
 # The bytes of a C string or character literal
@@ -221,7 +222,7 @@ struct Parser:
 
   fn is_at(self, s: Str, k: Int) -> Bool:
     let i = self.p + k
-    i < self.t.len() and self.t[i].s == s and (self.t[i].kind == OP or self.t[i].kind == ID)
+    i < self.t.len() and self.t[i].s == s and (self.t[i].kind is Kind.Op or self.t[i].kind is Kind.Id)
   fn sees(self, s: Str) -> Bool:
     self.is_at(s, 0)
   fn eat(self: inout Self, s: Str) -> Bool:
@@ -231,7 +232,7 @@ struct Parser:
     yes
   # The name at the cursor, or nothing
   fn id(self) -> Str:
-    return self.t[self.p].s if self.p < self.t.len() and self.t[self.p].kind == ID
+    return self.t[self.p].s if self.p < self.t.len() and self.t[self.p].kind is Kind.Id
     ""
   # Notes that `key` is declared by the token `at`, in something that begins at the token `from`. The first place counts, because later ones
   # only repeat it.
@@ -244,7 +245,7 @@ struct Parser:
   fn skip_group(self: inout Self):
     var depth = 0
     while self.p < self.t.len():
-      if self.t[self.p].kind == OP:
+      if self.t[self.p].kind is Kind.Op:
         match self.t[self.p].s:
           "(" | "[" | "{{":
             depth += 1
@@ -270,7 +271,7 @@ struct Parser:
           self.skip_optional_group!()
           sym = ""
           for i in from..self.p:
-            if self.t[i].kind == STR:
+            if self.t[i].kind is Kind.Text:
               sym += self.t[i].s
         "__extension__" | "__restrict" | "__restrict__" | "restrict":
           self.p += 1
@@ -305,7 +306,7 @@ struct Parser:
         "typeof" | "__typeof__" | "__typeof" | "_Atomic":
           self.p += 1
           self.skip_optional_group!()
-          ty = CTy(kind: prog.C_OTHER, name: w)
+          ty = CTy(kind: prog.CKind.Other, name: w)
           continue
         _:
           if is_type_word(w):
@@ -315,7 +316,7 @@ struct Parser:
           else if self.types.has(w):
             ty = self.types[w]
           else if w.starts_with("__builtin") or w.starts_with("_Float") or w.starts_with("__SV") or w.starts_with("__ev"):
-            ty = CTy(kind: prog.C_OTHER, name: w)
+            ty = CTy(kind: prog.CKind.Other, name: w)
           else:
             return Unread()
       self.p += 1
@@ -344,12 +345,12 @@ struct Parser:
       else if self.packed or self.odd(from):
         r.why = ", which has an unusual layout"
       self.structs.set!(key, r)
-    CTy(kind: prog.C_STRUCT, name: key)
+    CTy(kind: prog.CKind.Struct, name: key)
   # Whether an attribute between `from` and the cursor changes the layout
   fn odd(self, from: Int) -> Bool:
     for i in from..self.p:
       let t = self.t[i]
-      if t.kind == ID and (t.s.contains("packed") or t.s.contains("align") or t.s.contains("Align") or t.s.contains("vector_size")):
+      if t.kind is Kind.Id and (t.s.contains("packed") or t.s.contains("align") or t.s.contains("Align") or t.s.contains("vector_size")):
         return true
     false
   # The members between `{` and `}`
@@ -387,7 +388,7 @@ struct Parser:
     self.extras!()
     if self.id() != "":
       self.p += 1
-    var t = CTy(kind: prog.C_INT, bits: 32, flag: true)
+    var t = CTy(kind: prog.CKind.Int, bits: 32, flag: true)
     if self.eat!(":"):
       let of = self.specs!()?
       t = of.ty
@@ -430,7 +431,7 @@ struct Parser:
           ty = pointer(ty, fixed)
           fixed = false
         "^":
-          ty = CTy(kind: prog.C_OTHER, name: "block")
+          ty = CTy(kind: prog.CKind.Other, name: "block")
         "const" | "__const":
           fixed = true
         "volatile" | "_Nullable" | "_Nonnull" | "_Null_unspecified" | "__volatile__" -> ()
@@ -454,16 +455,16 @@ struct Parser:
     d
   # The operator or name at the cursor
   fn word(self) -> Str:
-    return self.t[self.p].s if self.p < self.t.len() and (self.t[self.p].kind == OP or self.t[self.p].kind == ID)
+    return self.t[self.p].s if self.p < self.t.len() and (self.t[self.p].kind is Kind.Op or self.t[self.p].kind is Kind.Id)
     ""
   # Whether a `(` starts a nested declarator, and not parameters
   fn is_nested(self) -> Bool:
     return false if not self.sees("(") or self.p + 1 >= self.t.len()
     let t = self.t[self.p + 1]
-    return t.s == "*" or t.s == "(" or t.s == "^" if t.kind == OP
+    return t.s == "*" or t.s == "(" or t.s == "^" if t.kind is Kind.Op
     match t.s:
       "const" | "struct" | "union" | "enum" | "volatile" | "register" -> false
-      _ -> t.kind == ID and not self.types.has(t.s) and not is_type_word(t.s)
+      _ -> t.kind is Kind.Id and not self.types.has(t.s) and not is_type_word(t.s)
 
   fn suffix(self: inout Self, ty: CTy, constant: Bool, depth: Int) -> CTy | Unread:
     if self.sees("["):
@@ -485,13 +486,13 @@ struct Parser:
       let s = self.specs!()?
       let d = self.declarator!(s.ty, s.constant, depth + 1)?
       self.extras!()
-      if d.ty.kind == prog.C_FN then all.push!(pointer(d.ty, false)) else all.push!(d.ty)
+      if d.ty.kind is prog.CKind.Fn then all.push!(pointer(d.ty, false)) else all.push!(d.ty)
       if self.keep:
         names.push!(d.name)
       continue if self.sees(")")
       return Unread() if not self.eat!(",")
     self.names = names
-    CTy(kind: prog.C_FN, flag: variadic, inner: all)
+    CTy(kind: prog.CKind.Fn, flag: variadic, inner: all)
 
   fn declaration(self: inout Self, mac: Bool) -> () | Unread:
     return Unread() if self.sees("_Static_assert") or self.sees("static_assert")
@@ -503,14 +504,14 @@ struct Parser:
       let d = self.declarator!(base.ty, base.constant, 0)?
       if self.keep and d.name != "":
         var at = start
-        while at < self.p and (self.t[at].kind != ID or self.t[at].s != d.name):
+        while at < self.p and (self.t[at].kind != Kind.Id or self.t[at].s != d.name):
           at += 1
         self.place!(d.name, at, self.from)
       var sym = self.extras!()
       return Unread() if d.name == ""
       if base.typedef:
         self.types.set!(d.name, d.ty)
-      else if d.ty.kind == prog.C_FN:
+      else if d.ty.kind is prog.CKind.Fn:
         # An `asm` name is the linker's name, which has an extra `_` on macOS. The backend adds that one itself.
         if sym == "":
           sym = d.name
@@ -568,7 +569,7 @@ struct Parser:
     return None if depth > 60
     return self.unary(t, i!, depth) if lv == 10
     var a = self.binary(t, i!, lv + 1, depth)?
-    while i < t.len() and t[i].kind == OP and level(t[i].s) == lv:
+    while i < t.len() and t[i].kind is Kind.Op and level(t[i].s) == lv:
       let op = t[i].s
       i += 1
       let b = self.binary(t, i!, lv + 1, depth)?
@@ -579,16 +580,16 @@ struct Parser:
     let x = t[i]
     i += 1
     match x.kind:
-      NUM -> whole(x.s)
-      CHR:
+      Kind.Num -> whole(x.s)
+      Kind.Chr:
         let b = c_bytes(x.s)
         return None if b.len() != 1
         num(if b[0] < 128 then Int(b[0]) else Int(b[0]) - 256)
-      ID:
+      Kind.Id:
         return self.consts[x.s] if self.consts.has(x.s)
         return self.eval(self.defines[x.s], depth + 1) if self.defines.has(x.s)
         None
-      OP:
+      Kind.Op:
         match x.s:
           "-" -> minus(self.unary(t, i!, depth + 1)?)
           "+" -> self.unary(t, i!, depth + 1)
@@ -598,7 +599,7 @@ struct Parser:
           "(":
             let v = self.binary(t, i!, 0, depth + 1)?
             i += 1
-            return v if i <= t.len() and t[i - 1].kind == OP and t[i - 1].s == ")"
+            return v if i <= t.len() and t[i - 1].kind is Kind.Op and t[i - 1].s == ")"
             None
           _ -> None
       _ -> None
@@ -609,21 +610,21 @@ struct Parser:
     let v = self.eval(t, 0)
     return integer(v) if v is Num
     let n = t.len()
-    if n == 1 and t[0].kind == ID:
+    if n == 1 and t[0].kind is Kind.Id:
       return None if not self.defines.has(t[0].s)
       return self.constant(self.defines[t[0].s], depth + 1)
-    if n > 1 and t[0].kind == OP and t[0].s == "(" and t[n - 1].kind == OP and t[n - 1].s == ")":
+    if n > 1 and t[0].kind is Kind.Op and t[0].s == "(" and t[n - 1].kind is Kind.Op and t[n - 1].s == ")":
       return self.constant(t[1..n - 1], depth + 1)
-    if n == 2 and t[0].kind == OP and t[0].s == "-" and t[1].kind == NUM:
+    if n == 2 and t[0].kind is Kind.Op and t[0].s == "-" and t[1].kind is Kind.Num:
       let v = self.constant(t[1..2], depth)?
       return Value(ty: v.ty, kind: ast.Un(op: "neg", of: [Expr(pos: Pos(), kind: v.kind)]))
-    return decimal(t[0].s) if n == 1 and t[0].kind == NUM and not t[0].s.starts_with("0x")
+    return decimal(t[0].s) if n == 1 and t[0].kind is Kind.Num and not t[0].s.starts_with("0x")
     var b = []
     for x in t:
       match x.kind:
-        STR:
+        Kind.Text:
           b.append!(c_bytes(x.s))
-        ID:
+        Kind.Id:
           return None if not self.defines.has(x.s)
           match self.constant(self.defines[x.s], depth + 1)?.kind:
             s: ast.Text:
@@ -642,7 +643,7 @@ struct Value:
   kind: ast.Num | ast.Text | ast.Un
 
 fn pointer(to: CTy, constant: Bool) -> CTy:
-  CTy(kind: prog.C_PTR, flag: constant, inner: [to])
+  CTy(kind: prog.CKind.Ptr, flag: constant, inner: [to])
 fn is_type_word(w: Str) -> Bool:
   match w:
     "void" | "char" | "short" | "int" | "long" | "signed" | "__signed__" | "__signed" | "unsigned" | "float" | "double" -> true
@@ -651,11 +652,11 @@ fn is_type_word(w: Str) -> Bool:
 fn from_words(ws: [Str]) -> CTy:
   let plus = not ws.contains("unsigned")
   if ws.contains("_Complex") or ws.contains("__int128") or ws.contains("double") and ws.contains("long"):
-    return CTy(kind: prog.C_OTHER, name: ws.join(" "))
-  return CTy(kind: prog.C_VOID) if ws.contains("void")
-  return CTy(kind: prog.C_BOOL) if ws.contains("_Bool") or ws.contains("bool")
-  return CTy(kind: prog.C_F32) if ws.contains("float")
-  return CTy(kind: prog.C_F64) if ws.contains("double")
+    return CTy(kind: prog.CKind.Other, name: ws.join(" "))
+  return CTy(kind: prog.CKind.Void) if ws.contains("void")
+  return CTy(kind: prog.CKind.Bool) if ws.contains("_Bool") or ws.contains("bool")
+  return CTy(kind: prog.CKind.F32) if ws.contains("float")
+  return CTy(kind: prog.CKind.F64) if ws.contains("double")
   var bits = 32
   # Plain `char` counts as signed, which matters only when it is returned.
   if ws.contains("char"):
@@ -664,7 +665,7 @@ fn from_words(ws: [Str]) -> CTy:
     bits = 16
   else if ws.contains("long"):
     bits = 64
-  CTy(kind: prog.C_INT, bits: bits, flag: plus)
+  CTy(kind: prog.CKind.Int, bits: bits, flag: plus)
 
 fn strip(s: Str, ends: Str) -> Str:
   var n = s.len()
@@ -743,12 +744,12 @@ struct Names:
 
   fn fix(self, t: CTy) -> CTy:
     var out = t
-    if t.kind == prog.C_STRUCT:
+    if t.kind is prog.CKind.Struct:
       let why = self.problem(t.name, 0)
       if why == "":
         out.name = self.names[t.name]
       else:
-        out.kind = prog.C_OTHER
+        out.kind = prog.CKind.Other
         out.name = if t.name.contains("#") then "struct" else t.name
         out.why = why
     for i in 0..out.inner.len():
@@ -759,22 +760,22 @@ struct Names:
     let r = self.structs[key]
     return r.why if r.why != ""
     for m in r.members:
-      let bad = if m.ty.kind == prog.C_STRUCT and depth < 50 then self.problem(m.ty.name, depth + 1) != "" else scalar(m.ty) == ""
+      let bad = if m.ty.kind is prog.CKind.Struct and depth < 50 then self.problem(m.ty.name, depth + 1) != "" else scalar(m.ty) == ""
       return ", whose member `{m.name}` has no Water type" if bad
     if self.names.has(key) then "" else ", which has no name"
   # The Water name of a type, or nothing
   fn water(self, t: CTy) -> Str:
     let x = self.fix(t)
-    if x.kind == prog.C_STRUCT then x.name else scalar(x)
+    if x.kind is prog.CKind.Struct then x.name else scalar(x)
 
 # The Water name for a scalar C type, or nothing
 fn scalar(t: CTy) -> Str:
   match t.kind:
-    prog.C_BOOL -> "Bool"
-    prog.C_F32 -> "F32"
-    prog.C_F64 -> "F64"
-    prog.C_PTR -> "CPtr"
-    prog.C_INT:
+    prog.CKind.Bool -> "Bool"
+    prog.CKind.F32 -> "F32"
+    prog.CKind.F64 -> "F64"
+    prog.CKind.Ptr -> "CPtr"
+    prog.CKind.Int:
       if t.bits == 64:
         return if t.flag then "Int" else "U64"
       (if t.flag then "I" else "U") + str(t.bits)
@@ -883,13 +884,13 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
   let types = c.types.keys().sort()
   let names = Names(structs: c.structs, names: name_structs(c, types))
   for e in c.structs.entries:
-    let t = names.fix(CTy(kind: prog.C_STRUCT, name: e.key))
-    if t.kind == prog.C_STRUCT:
+    let t = names.fix(CTy(kind: prog.CKind.Struct, name: e.key))
+    if t.kind is prog.CKind.Struct:
       let fields = e.value.members.map(fn(m: Member) -> ast.Field:
         ast.Field(name: ast.Name(s: m.name, mark: 0, pos: pos), ty: named(names.water(m.ty), pos))
       )
       p.structs.push!(prog.Struct(generics: [], fields: fields, funs: Map()))
-      out.set!(t.name, prog.Decl(kind: prog.STRUCT, at: p.structs.len() - 1))
+      out.set!(t.name, prog.Decl(kind: prog.Kind.Struct, at: p.structs.len() - 1))
       if c.keep:
         # `typedef struct { ... } name;` has its name at the end.
         copy_place(c, if e.key.contains("#") then t.name else e.key, t.name, places!)
@@ -899,7 +900,7 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
     let to = names.water(c.types[n])
     if to != "" and to != n:
       p.aliases.push!(ast.Alias(name: ast.Name(s: n, mark: 0, pos: pos), generics: [], ty: named(to, pos)))
-      out.set!(n, prog.Decl(kind: prog.ALIAS, at: p.aliases.len() - 1))
+      out.set!(n, prog.Decl(kind: prog.Kind.Alias, at: p.aliases.len() - 1))
       copy_place(c, n, n, places!)
   for e in c.consts.entries:
     let v = integer(e.value)
@@ -915,7 +916,7 @@ fn add_all(p: inout prog.Prog, c: Parser, order: [Str], home: Str, pos: Pos) -> 
           add_const(p!, out!, n, v, pos)
           copy_place(c, "#" + n, n, places!)
         None:
-          if d.len() == 1 and d[0].kind == ID and c.funs.has(d[0].s):
+          if d.len() == 1 and d[0].kind is Kind.Id and c.funs.has(d[0].s):
             add_fun(p!, out!, n, c.funs[d[0].s], names, home)
             copy_place(c, "#" + n, n, places!)
   for e in c.funs.entries:
@@ -931,7 +932,7 @@ fn name_structs(c: Parser, types: [Str]) -> Map<Str, Str>:
   var out = Map<Str, Str>()
   for key in c.structs.keys():
     let tag = key.split(" ")[1]
-    let own = CTy(kind: prog.C_STRUCT, name: key)
+    let own = CTy(kind: prog.CKind.Struct, name: key)
     if tag.starts_with("#"):
       # `typedef struct { ... } name;` gives an anonymous struct its name.
       for n in types:
@@ -947,8 +948,8 @@ fn named(n: Str, pos: Pos) -> ast.Ty:
 fn add_const(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, v: Value, pos: Pos):
   let ty: ast.Ty? = if v.ty != "" then named(v.ty, pos) else None
   p.consts.push!(ast.Const(name: ast.Name(s: n, mark: 0, pos: pos), ty: ty, value: Expr(pos: pos, kind: v.kind)))
-  out.set!(n, prog.Decl(kind: prog.CONST, at: p.consts.len() - 1))
+  out.set!(n, prog.Decl(kind: prog.Kind.Const, at: p.consts.len() - 1))
 fn add_fun(p: inout prog.Prog, out: inout Map<Str, prog.Decl>, n: Str, f: prog.CFun, names: Names, home: Str):
   let params = f.params.map t => names.fix(t)
   p.c_funs.push!(prog.CFun(home: home, sym: f.sym, params: params, ret: names.fix(f.ret), variadic: f.variadic, lib: f.lib, names: f.names))
-  out.set!(n, prog.Decl(kind: prog.C_FUN, at: p.c_funs.len() - 1))
+  out.set!(n, prog.Decl(kind: prog.Kind.CFun, at: p.c_funs.len() - 1))

@@ -65,15 +65,15 @@ fn lookup(g: inout Gen, level: Int, name: Str, mark: Int) -> Local | Error:
   for k in 0..g.fs[level].captures.len():
     return g.fs[level].captures[k].local if g.fs[level].captures[k].local.named(name, mark)
   let outer = g.fs[level].outer
-  return Local() if outer == emit.NO_OUTER
+  return Local() if outer is emit.Outer.No
   let from = lookup(g!, level - 1, name, mark)?
   return Local() if not from.found()
   still_here(g, level - 1, from, Pos())?
-  let by_ref = outer == emit.BY_REF
+  let by_ref = outer is emit.Outer.ByRef
   let cap_type = g.ts.holds(from.t)
   if by_ref:
     lend(g!, level - 1, name, mark, emit.READS)
-  let in_task = outer == emit.TASK and (cap_type or from.task)
+  let in_task = outer is emit.Outer.Task and (cap_type or from.task)
   if not by_ref and not in_task and (cap_type or g.ts.scoped(from.t) or from.task):
     return hidden(name, Pos()) if from.task
     return fail("E105", Pos(), "a function value cannot use `" + name + "`: its type would not show that it needs `" + g.ts.show(from.t) + "`")
@@ -637,7 +637,7 @@ fn probe(g: inout Gen, p: Prog, pos: Pos) -> () | Error:
   for i in 0..outside:
     g.fs[level].captures[i].local.mutable = false
   let sym = "$probe" + str(g.id!())
-  var fx = g.fx(STR, g.env(), emit.BY_REF)
+  var fx = g.fx(STR, g.env(), emit.Outer.ByRef)
   fx.closed = "an expression"
   g.push_fx!(fx)
   let body = g.probe.body
@@ -721,8 +721,8 @@ fn stays(g: Gen, v: V, first: Int, pos: Pos) -> () | Error:
   for os in from:
     for o in os:
       let x = g.origins[o]
-      return unseen if x.kind == emit.FROM_PARAM and x.at < 0
-      return fail("E105", pos, "this `" + g.ts.show(v.t) + "` holds `{x.name}`, which ends here") if x.kind != emit.FROM_PARAM and o >= first
+      return unseen if x.kind is emit.From.Param and x.at < 0
+      return fail("E105", pos, "this `" + g.ts.show(v.t) + "` holds `{x.name}`, which ends here") if x.kind != emit.From.Param and o >= first
   ()
 # A variable lasts longer than its statement, so it cannot hold a value that is freed there.
 fn lasts(g: Gen, v: V, pos: Pos) -> () | Error:
@@ -1537,7 +1537,7 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
           g.passed.set!(syms[k], [])
         g.passed[syms[k]].push!(emit.Passed(caps: [uses], pos: pos))
   let brief = v.shared == OWN and v.life > 0
-  let o = g.new_origin!(emit.Origin(kind: emit.FROM_HANDLER, scope: false, name: g.ts.show(v.t), uses: uses, brief: brief))
+  let o = g.new_origin!(emit.Origin(kind: emit.From.Handler, scope: false, name: g.ts.show(v.t), uses: uses, brief: brief))
   g.origin.set!(rec, [[o]])
   g.val(t, rec, v.reg)
 fn limit_fn(name: Str, op: Str) -> Str:
@@ -2054,7 +2054,7 @@ fn still_const(g: inout Gen, p: Prog, n: Name) -> Still?:
   let x = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
     return None
   let key = "const " + str(x.decl.at)
-  return None if x.decl.kind != prog.CONST or g.busy.contains(key) or not is_still(p.consts[x.decl.at].value)
+  return None if x.decl.kind != prog.Kind.Const or g.busy.contains(key) or not is_still(p.consts[x.decl.at].value)
   let c = p.consts[x.decl.at]
   g.busy.push!(key)
   let around = aside(g!, x.module)
@@ -2078,7 +2078,7 @@ fn still_struct(g: inout Gen, p: Prog, c: ast.Call) -> Still?:
       return None
   let d = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
     return None
-  return None if d.decl.kind != prog.STRUCT
+  return None if d.decl.kind != prog.Kind.Struct
   let s = p.structs[d.decl.at]
   return None if not s.generics.is_empty()
   let inside = d.module == g.fs[g.top].env.module
@@ -2514,10 +2514,10 @@ fn name(g: inout Gen, p: Prog, n: Name, e: Expr) -> V | Error:
     # An editor has a name without letters where something could not be read.
     return fail(if n.s == "" then "" else "E101", n.pos, no_name(n.s))
   match x.decl.kind:
-    prog.CONST -> const_value(g!, p, x.module, x.decl.at)
-    prog.FUN -> fun_value(g!, p, x.module, x.decl.at, n.s, n.pos)
-    prog.C_FUN -> fail("E132", n.pos, "the C function `{n.s}` can only be called, not used as a value")
-    prog.STRUCT -> bare_error(g!, p, x.module, x.decl.at, x.name, n.pos)
+    prog.Kind.Const -> const_value(g!, p, x.module, x.decl.at)
+    prog.Kind.Fun -> fun_value(g!, p, x.module, x.decl.at, n.s, n.pos)
+    prog.Kind.CFun -> fail("E132", n.pos, "the C function `{n.s}` can only be called, not used as a value")
+    prog.Kind.Struct -> bare_error(g!, p, x.module, x.decl.at, x.name, n.pos)
     _ -> fail("E101", n.pos, "`{n.s}` is a type, not a value")
 
 fn no_name(s: Str) -> Str:
@@ -2580,10 +2580,10 @@ fn member(g: inout Gen, p: Prog, m: ast.Member, e: Expr) -> V | Error:
     return g.read!(l)
   if p.mods[k].decls.has(m.name):
     let d = p.mods[k].decls[m.name]
-    return const_value(g!, p, k, d.at) if d.kind == prog.CONST
-    if d.kind == prog.FUN and (k != 0 or not m.name.starts_with("native_")):
+    return const_value(g!, p, k, d.at) if d.kind is prog.Kind.Const
+    if d.kind is prog.Kind.Fun and (k != 0 or not m.name.starts_with("native_")):
       return fun_value(g!, p, k, d.at, m.name, e.pos)
-    return bare_error(g!, p, k, d.at, m.name, e.pos) if d.kind == prog.STRUCT
+    return bare_error(g!, p, k, d.at, m.name, e.pos) if d.kind is prog.Kind.Struct
   fail("E101", e.pos, "no value named `{m.name}` in that module")
 
 # The function `at` of module `m` as a value.
@@ -2628,7 +2628,7 @@ fn constant(g: inout Gen, p: Prog, m: Int, ty: ast.Ty?, e: Expr, want: Int, key:
 struct Aside:
   env: Env
   locals: [Local]
-  outer: Int
+  outer: emit.Outer
   blocks: [Int]
   firsts: [Int]
   uses: [emit.Uses]
@@ -2637,7 +2637,7 @@ struct Aside:
 fn aside(g: inout Gen, m: Int) -> Aside:
   let top = g.top
   let env = replace(g.fs[top].env!, Env(module: m))
-  let outer = replace(g.fs[top].outer!, emit.NO_OUTER)
+  let outer = replace(g.fs[top].outer!, emit.Outer.No)
   let locals = replace(g.fs[top].locals!, [])
   let blocks = replace(g.fs[top].blocks!, [])
   let firsts = replace(g.fs[top].firsts!, [])
@@ -2692,7 +2692,7 @@ fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
   g.busy.push!(key)
   let sym = "$const_{at}_{g.id!()}"
   let from = g.out.len()
-  var fx = g.fx(UNIT, Env(module: m), emit.NO_OUTER)
+  var fx = g.fx(UNIT, Env(module: m), emit.Outer.No)
   fx.closed = "a constant"
   g.push_fx!(fx)
   let v = constant_in(g!, p, c.ty, c.value, -1)?
@@ -2712,7 +2712,7 @@ fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
   return fail("E131", c.value.pos, "a function computes this constant when the program is compiled, so it cannot hold a `" + g.ts.show(made) + "`") if not g.can_dump(made)
   let n = max(g.ts.size(made), 8)
   if not g.sites.any(s => s.key == key):
-    let fx = g.fx(UNIT, Env(module: m), emit.NO_OUTER)
+    let fx = g.fx(UNIT, Env(module: m), emit.Outer.No)
     g.push_fx!(fx)
     let s = g.slot!(n)
     g.o!("call {sym}(l {s})")
@@ -3376,7 +3376,7 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   let ret = g.fs[g.top].ret
   let rest = g.union!(p, fails)
   # A task that a test starts itself. If it crashes, a `catch` around it takes that, such as the one of `orders`.
-  let task = g.fs[g.top].closed == "" and g.fs[g.top].outer == emit.TASK and ret == UNIT and g.fs.any(f => f.closed == "a test")
+  let task = g.fs[g.top].closed == "" and g.fs[g.top].outer is emit.Outer.Task and ret == UNIT and g.fs.any(f => f.closed == "a test")
   if g.fs[g.top].closed == "a test" or g.fs[g.top].closed == INPUT or task:
     # An error makes the test or the input fail.
     let tag = g.l!("loadl " + v.r)
@@ -3438,7 +3438,7 @@ fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> V | 
   let sym = "$catch" + str(g.id!())
   let to = "%to" + str(g.id!())
   let back = "%back" + str(g.id!())
-  var fx = g.fx(ret, g.fs[g.top].env, emit.BY_REF)
+  var fx = g.fx(ret, g.fs[g.top].env, emit.Outer.ByRef)
   fx.closed = g.fs[g.top].closed
   fx.back = back
   g.push_fx!(fx)
@@ -3851,7 +3851,7 @@ fn constants(g: inout Gen, p: Prog, ty: ast.Ty) -> [Value] | Error:
   out
 fn is_const(p: Prog, module: Int, x: ast.Path) -> Bool:
   match p.find(module, x.name, x.mark):
-    d: prog.Found -> d.decl.kind == prog.CONST
+    d: prog.Found -> d.decl.kind is prog.Kind.Const
     None -> false
 
 # A literal, or the literal that a constant stands for.
@@ -3887,7 +3887,7 @@ fn pattern_value(g: inout Gen, p: Prog, e: Expr) -> Value | Error:
     if name.s != "":
       let d = p.find(at, name.s, name.mark) else:
         return if i == 0 then fail("E101", e.pos, "no constant named `" + name.s + "`") else refused
-      return refused if d.decl.kind != prog.CONST
+      return refused if d.decl.kind != prog.Kind.Const
       let c = p.consts[d.decl.at]
       let ty = c.ty
       if ty is ast.Ty and t < 0:
@@ -4043,7 +4043,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
   let task = replace(g.task_ok!, false)
   var at = 0
   var sig = []
-  if is_open(g, p, g.fs[g.top].env.module) and g.fs[g.top].outer != emit.BY_REF and g.fs[g.top].outer != emit.TASK:
+  if is_open(g, p, g.fs[g.top].env.module) and g.fs[g.top].outer != emit.Outer.ByRef and g.fs[g.top].outer != emit.Outer.Task:
     bind_roots(g!, p)?
   for x in ps:
     var l = Local(name: x.name.s, mark: x.name.mark, addr: "0", t: x.t)
@@ -4099,7 +4099,7 @@ fn fun_body(g: inout Gen, p: Prog, ps: [Param], ret: Int, body: [Stmt], with_env
   sig.join(", ")
 fn param_origin(g: inout Gen, frame: Str, at: Int, c: Int) -> Int:
   let scope = g.is_scope(c)
-  g.new_origin!(emit.Origin(kind: emit.FROM_PARAM, scope: scope, name: frame, at: at))
+  g.new_origin!(emit.Origin(kind: emit.From.Param, scope: scope, name: frame, at: at))
 
 # The parameters of a short function literal, and its result or -1. They come from `Gen.hint` or from `w`, the type that is wanted.
 struct Expected:
@@ -4261,7 +4261,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
     ps = param_types(g!, p, f, env)?
     ret = ret_type(g!, p, f, env)?
   let sym = "$lambda" + str(g.id!())
-  var fresh = g.fx(ret, env, if task then emit.TASK else emit.BY_VAL)
+  var fresh = g.fx(ret, env, if task then emit.Outer.Task else emit.Outer.ByVal)
   if ret < 0:
     fresh.closed = if f.name.s == parser.LATE then "a call that runs later (write `(f g(x))?` if it belongs to `f`)" else "a function without a known result type"
   g.push_fx!(fresh)
@@ -4443,7 +4443,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
       return fail("E100", x.funs[at].name.pos, "`" + op.name + "` must have the type `" + g.ts.show(want) + "`" + less(g, ret, op.ret))
     let does = if absent and rest >= 0 then passed_on(g, t, op, x.funs[rest]) else if absent then stops("this handler for `{g.ts.show(t)}` has no `fn {op.name}`", pos) else x.funs[at].body
     let sym = "$handler" + str(g.id!())
-    var fx = g.fx(ret, env, emit.BY_REF)
+    var fx = g.fx(ret, env, emit.Outer.ByRef)
     # The handler's functions share one environment, so later ones reuse earlier captures.
     for c in captures:
       let a = c.local.addr[0..c.local.addr.len() - 1]
@@ -4483,7 +4483,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
   if scope:
     let state = scope_state(g!, "0")
     g.store_int!(state, g.add!(rec, 8 + 8 * ops.len()))
-  let o = g.new_origin!(emit.Origin(kind: emit.FROM_HANDLER, scope: scope, name: x.name.s, uses: uses, changing: changing))
+  let o = g.new_origin!(emit.Origin(kind: emit.From.Handler, scope: scope, name: x.name.s, uses: uses, changing: changing))
   g.origin.set!(rec, [[o]])
   let v = g.val(t, rec, 0)
   bind_value(g!, x.name, v)
@@ -4565,7 +4565,7 @@ fn scheduled(g: inout Gen, p: Prog, b: [Stmt], x: ast.WithValue) -> V | Error:
   panic("no scheduler")
 fn is_system_cap(g: Gen, p: Prog, n: Name) -> Bool:
   match p.find(g.fs[g.top].env.module, n.s, n.mark):
-    d: prog.Found -> d.module == 0 and d.decl.kind == prog.CAP
+    d: prog.Found -> d.module == 0 and d.decl.kind is prog.Kind.Cap
     None -> false
 
 const SPAWN = "function $scope_spawn(l %env, l %task) {{\n@start\n\tcall $rt_spawn(l %env, l $task_run, l %task)\n\tret\n}}\n"
@@ -4603,7 +4603,7 @@ fn new_scope(g: inout Gen, p: Prog, name: Str, make: Str) -> V:
   # Scopes in std are never canceled themselves.
   if not p.mods[g.fs[g.top].env.module].name.starts_with("std."):
     g.o!("call $rt_scope_group(l {state})")
-  g.origin.set!(rec, [[g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: true, name: name))]])
+  g.origin.set!(rec, [[g.new_origin!(emit.Origin(kind: emit.From.Scope, scope: true, name: name))]])
   let t = g.ts.cap_of!(p, 0, "Scope", [])
   g.val(t, rec, 0)
 
@@ -4852,9 +4852,9 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
     to.push!(k)
   if g.call_mark == 0:
     var k = g.top
-    while k > 0 and g.fs[k].outer != emit.NO_OUTER and g.fs[k].outer != emit.BY_VAL:
+    while k > 0 and g.fs[k].outer != emit.Outer.No and g.fs[k].outer != emit.Outer.ByVal:
       k -= 1
-    if g.fs[k].fun >= 0 and g.fs[k].outer != emit.BY_VAL:
+    if g.fs[k].fun >= 0 and g.fs[k].outer != emit.Outer.ByVal:
       var have = []
       for i in k..g.top + 1:
         for l in g.fs[i].locals:
@@ -5650,8 +5650,8 @@ fn thread(g: inout Gen, p: Prog, t: Int, to: Pos, callee: Str, pos: Pos) -> V | 
             if at >= 0:
               from[k] = s[at].name
     let outer = g.fs[level].outer
-    if outer == emit.NO_OUTER or outer == emit.BY_VAL:
-      sealed = outer == emit.BY_VAL
+    if outer is emit.Outer.No or outer is emit.Outer.ByVal:
+      sealed = outer is emit.Outer.ByVal
       break
     level -= 1
   var none = still_missing(need, from)
@@ -5856,13 +5856,13 @@ fn through(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
   if n is Name and module_of(g!, p, m.of[0])? >= 0:
     let whole = n.s + "." + m.name
     let d = p.find(g.fs[g.top].env.module, whole, n.mark)
-    if d is prog.Found and (d.decl.kind == prog.STRUCT or d.decl.kind == prog.ALIAS):
+    if d is prog.Found and (d.decl.kind is prog.Kind.Struct or d.decl.kind is prog.Kind.Alias):
       return Name(s: whole, mark: n.mark, pos: n.pos)
   Name(s: "None", mark: 0, pos: Pos())
 fn named_type(g: inout Gen, p: Prog, n: Name, args: [ast.Ty]) -> Int | Error:
   return -1 if is_local(g!, n)? or n.s == "None"
   let d = p.find(g.fs[g.top].env.module, n.s, n.mark)
-  return -1 if d is prog.Found and d.decl.kind == prog.CONST
+  return -1 if d is prog.Found and d.decl.kind is prog.Kind.Const
   let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: args, mark: n.mark)), n.pos) else(e):
     # `fs.read(x)` without `fs`. Types start with a capital letter.
     return fail("E101", n.pos, no_name(n.s)) if d is None and n.s != "" and n.s[0..1] == n.s[0..1].lower() and e.code == "E101"
@@ -5882,7 +5882,7 @@ fn no_function(g: Gen, t: Int, m: Str, pos: Pos) -> Error:
 fn std_fn(p: Prog, name: Str) -> emit.FnRef?:
   if p.mods[0].decls.has(name):
     let d = p.mods[0].decls[name]
-    return emit.FnRef(module: 0, fun: d.at) if d.kind == prog.FUN
+    return emit.FnRef(module: 0, fun: d.at) if d.kind is prog.Kind.Fun
   None
 
 fn static_call(g: inout Gen, p: Prog, t: Int, m: Str, types: [Int], args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
@@ -6561,7 +6561,7 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
   let d = p.find(module, n.s, n.mark)
   if d is prog.Found:
     match d.decl.kind:
-      prog.FUN:
+      prog.Kind.Fun:
         if d.module == 0 and n.s == "eval":
           let mark = g.fs[g.top].locals.len()
           let c = eval_args(g!, p, types, args, want, pos)?
@@ -6570,12 +6570,12 @@ fn global(g: inout Gen, p: Prog, module: Int, n: Name, types: [Int], args: [ast.
           return v
         unshared(g!, false, NO_EXPR, args)?
         return run(g!, p, emit.FnRef(module: d.module, fun: d.decl.at), types, None, NO_EXPR, args, mem, pos)
-      prog.C_FUN:
+      prog.Kind.CFun:
         return c_call(g!, p, n.s, p.c_funs[d.decl.at], args, mem, pos)
-      prog.STRUCT:
+      prog.Kind.Struct:
         return fail("E118", pos, "`{n.s}` is a value already, so leave out the parentheses") if p.structs[d.decl.at].whole >= 0
         return construct(g!, p, d.module, d.decl.at, d.name, types, args, want, pos)
-      prog.ALIAS:
+      prog.Kind.Alias:
         let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: n.pos, name: n.s, args: [], mark: n.mark)), n.pos)?
         return fail("E100", pos, "`" + g.ts.show(t) + "` cannot be built with a call") if g.ts.kind(t) != STRUCT
         return construct_type(g!, p, t, args, want, pos)
@@ -7382,17 +7382,17 @@ fn mask_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
 # Whether a C function takes and returns single values only, few enough for registers. Other calls go through the C compiler.
 fn c_direct(params: [prog.CTy], ret: prog.CTy, variadic: Bool) -> Bool:
   for c in params:
-    return false if c.kind == prog.C_STRUCT
-  not variadic and params.len() <= 6 and ret.kind != prog.C_STRUCT
+    return false if c.kind is prog.CKind.Struct
+  not variadic and params.len() <= 6 and ret.kind != prog.CKind.Struct
 
 # The Water type of a scalar in C, or -1
 fn c_scalar(c: prog.CTy) -> Int:
   match c.kind:
-    prog.C_BOOL -> BOOL
-    prog.C_F32 -> SINGLE
-    prog.C_F64 -> DOUBLE
-    prog.C_PTR -> PTR
-    prog.C_INT:
+    prog.CKind.Bool -> BOOL
+    prog.CKind.F32 -> SINGLE
+    prog.CKind.F64 -> DOUBLE
+    prog.CKind.Ptr -> PTR
+    prog.CKind.Int:
       match c.bits:
         8 -> if c.flag then INT8 else UINT8
         16 -> if c.flag then INT16 else UINT16
@@ -7409,8 +7409,8 @@ fn c_struct(g: inout Gen, p: Prog, name: Str, home: Str) -> Int:
 # The Water type of something in a C signature, or -1
 fn c_type(g: inout Gen, p: Prog, c: prog.CTy, home: Str) -> Int:
   match c.kind:
-    prog.C_VOID -> UNIT
-    prog.C_STRUCT -> c_struct(g!, p, c.name, home)
+    prog.CKind.Void -> UNIT
+    prog.CKind.Struct -> c_struct(g!, p, c.name, home)
     _ -> c_scalar(c)
 
 # An argument of a C call, with its class
@@ -7419,7 +7419,7 @@ struct CArg:
   r: Str
 
 fn c_known(c: prog.CTy, name: Str, what: Str, pos: Pos) -> () | Error:
-  if c.kind == prog.C_OTHER:
+  if c.kind is prog.CKind.Other:
     return fail("E132", pos, "`{name}` cannot be called from Water: {what} is a `{c.name}`{c.why}")
   ()
 
@@ -7515,13 +7515,13 @@ fn call_direct(g: inout Gen, f: prog.CFun, xs: [CArg]) -> V:
   let args = xs.map(x => x.class + " " + x.r).join(", ")
   let call = "call ${f.sym}({args})"
   match f.ret.kind:
-    prog.C_VOID:
+    prog.CKind.Void:
       g.o!(call)
       unit()
-    prog.C_BOOL:
+    prog.CKind.Bool:
       let r = g.l!("extub " + g.op!("w", call))
       V(t: BOOL, r: r)
-    prog.C_INT:
+    prog.CKind.Int:
       if f.ret.bits == 64:
         let r = g.l!(call)
         return V(t: c_scalar(f.ret), r: r)
@@ -7730,7 +7730,7 @@ fn close_export(g: inout Gen, head: Str):
 
 # An argument for the `...` part of a C function
 fn c_extra(g: inout Gen, p: Prog, e: Expr, home: Str) -> CArg | Error:
-  let any = prog.CTy(kind: prog.C_PTR, flag: true, inner: [prog.CTy(kind: prog.C_VOID)])
+  let any = prog.CTy(kind: prog.CKind.Ptr, flag: true, inner: [prog.CTy(kind: prog.CKind.Void)])
   let u = e.kind
   return c_arg(g!, p, e, any, home) if u is ast.Un and u.op == "!"
   let v = expr(g!, p, e, ANY)?
@@ -7743,7 +7743,7 @@ fn c_extra(g: inout Gen, p: Prog, e: Expr, home: Str) -> CArg | Error:
 # An argument for a parameter of the type `t`. A struct is an address here.
 fn c_arg(g: inout Gen, p: Prog, e: Expr, t: prog.CTy, home: Str) -> CArg | Error:
   match t.kind:
-    prog.C_PTR:
+    prog.CKind.Ptr:
       let to = t.inner[0]
       match e.kind:
         u: ast.Un:
@@ -7757,7 +7757,7 @@ fn c_arg(g: inout Gen, p: Prog, e: Expr, t: prog.CTy, home: Str) -> CArg | Error
             return CArg(class: "l", r: r)
         # C can only call a function that captures something during this call, so it may use capabilities from outside.
         ast.Lambda:
-          g.task = to.kind == prog.C_FN
+          g.task = to.kind is prog.CKind.Fn
         _ -> ()
       match e.kind:
         call: ast.Call:
@@ -7766,19 +7766,19 @@ fn c_arg(g: inout Gen, p: Prog, e: Expr, t: prog.CTy, home: Str) -> CArg | Error
             # The address of the text itself, which nothing else can get
             return fail("E118", e.pos, "write `ffi.view(text)`") if call.args.len() != 1
             return fail("E104", e.pos, "this C function may change the text, so it needs a copy") if not t.flag
-            return fail("E100", e.pos, "this C pointer needs " + c_wants(g, to) + ", not a text") if not (to.kind == prog.C_VOID or to.kind == prog.C_INT and to.bits == 8)
+            return fail("E100", e.pos, "this C pointer needs " + c_wants(g, to) + ", not a text") if not (to.kind is prog.CKind.Void or to.kind is prog.CKind.Int and to.bits == 8)
             let v = expr_ty(g!, p, call.args[0].value, STR)?
             return CArg(class: "l", r: g.l!("loadl " + v.r))
         _ -> ()
       let v = expr(g!, p, e, ANY)?
-      return callback(g!, p, v, to, home, e.pos) if g.ts.kind(v.t) == FN and to.kind == prog.C_FN
+      return callback(g!, p, v, to, home, e.pos) if g.ts.kind(v.t) == FN and to.kind is prog.CKind.Fn
       c_pointer(g!, p, v, e, to, t.flag, home)
-    prog.C_INT:
+    prog.CKind.Int:
       let to = c_scalar(t)
       let v = expr(g!, p, e, if walk.is_lit(e) then to else ANY)?
       let class = c_int(g!, p, v, to, e.pos)?
       CArg(class: class, r: v.r)
-    prog.C_STRUCT:
+    prog.CKind.Struct:
       let to = c_struct(g!, p, t.name, home)
       let v = expr(g!, p, e, ANY)?
       if not c_twin(g, v.t, to):
@@ -7795,7 +7795,7 @@ fn c_pointer(g: inout Gen, p: Prog, v: V, e: Expr, to: prog.CTy, fixed: Bool, ho
   let kind = g.ts.kind(v.t)
   return CArg(class: "l", r: v.r) if v.t == PTR
   return CArg(class: "l", r: "0") if v.t == NONE
-  if v.t == STR and (to.kind == prog.C_VOID or to.kind == prog.C_INT and to.bits == 8):
+  if v.t == STR and (to.kind is prog.CKind.Void or to.kind is prog.CKind.Int and to.bits == 8):
     let s = e.kind
     if s is ast.Text:
       let text = reader.unescape(s.text)
@@ -7818,12 +7818,12 @@ fn c_pointer(g: inout Gen, p: Prog, v: V, e: Expr, to: prog.CTy, fixed: Bool, ho
 # Whether `t` has the memory layout of what a C pointer points to.
 fn c_same(g: inout Gen, p: Prog, t: Int, to: prog.CTy, home: Str) -> Bool:
   let kind = g.ts.kind(t)
-  if kind == STRUCT and to.kind == prog.C_STRUCT:
+  if kind == STRUCT and to.kind is prog.CKind.Struct:
     let other = c_struct(g!, p, to.name, home)
     return c_twin(g, t, other)
-  return to.kind == prog.C_VOID and g.ts.all[t].id.starts_with("#") if kind == STRUCT
-  return g.ts.all[t].n == 8 if kind == INTEGER and to.kind == prog.C_INT and to.bits == 8
-  return kind == INTEGER or g.float(t) or t == BOOL or t == PTR if to.kind == prog.C_VOID
+  return to.kind is prog.CKind.Void and g.ts.all[t].id.starts_with("#") if kind == STRUCT
+  return g.ts.all[t].n == 8 if kind == INTEGER and to.kind is prog.CKind.Int and to.bits == 8
+  return kind == INTEGER or g.float(t) or t == BOOL or t == PTR if to.kind is prog.CKind.Void
   c_scalar(to) == t
 # The same struct, perhaps from another header that includes the same declaration.
 fn c_twin(g: Gen, a: Int, b: Int) -> Bool:
@@ -7838,13 +7838,13 @@ fn c_twin(g: Gen, a: Int, b: Int) -> Bool:
 fn c_wants(g: Gen, to: prog.CTy) -> Str:
   var name = to.name
   match to.kind:
-    prog.C_VOID:
+    prog.CKind.Void:
       return "a `CPtr`, `None`, a `Str`, or `x!` for a number or list of numbers"
-    prog.C_FN:
+    prog.CKind.Fn:
       return "a function, a `CPtr` or `None`"
-    prog.C_STRUCT -> ()
+    prog.CKind.Struct -> ()
     _:
-      return "a `CPtr`, `None`, a `Str`, or `x!` for a list of bytes" if to.kind == prog.C_INT and to.bits == 8
+      return "a `CPtr`, `None`, a `Str`, or `x!` for a list of bytes" if to.kind is prog.CKind.Int and to.bits == 8
       let t = c_scalar(to)
       return "a `CPtr` or `None`" if t < 0
       name = g.ts.show(t)
@@ -7900,7 +7900,7 @@ fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
     match t:
       j: emit.Job -> top_fun(g!, p, j)?
       c: ConstUse:
-        let fx = g.fx(UNIT, Env(module: c.module), emit.NO_OUTER)
+        let fx = g.fx(UNIT, Env(module: c.module), emit.Outer.No)
         g.push_fx!(fx)
         expr(g!, p, Expr(pos: Pos(), kind: c.name), ANY)?
         g.end_unit!(sym, "")
@@ -7936,11 +7936,11 @@ fn said_of(g: Gen, p: Prog, e: Expr) -> Str:
               return reach.hole(j) if ps[j].name.pos == l.at and ps[j].mode != ast.INOUT
             return reach.OPEN
           i -= 1
-        break if k == 0 or g.fs[k].outer == emit.NO_OUTER
+        break if k == 0 or g.fs[k].outer is emit.Outer.No
         k -= 1
       let d = p.find(g.fs[g.top].env.module, n.s, n.mark) else:
         return reach.OPEN
-      return reach.OPEN if d.decl.kind != prog.CONST
+      return reach.OPEN if d.decl.kind != prog.Kind.Const
       match p.consts[d.decl.at].value.kind:
         x: ast.Text -> reader.unescape(x.text)
         x: ast.Num -> x.text
@@ -7973,7 +7973,7 @@ fn where_from(g: Gen, n: Name) -> Pos:
     while i >= 0:
       return g.fs[k].locals[i].at if g.fs[k].locals[i].named(n.s, n.mark)
       i -= 1
-    return Pos() if k == 0 or g.fs[k].outer == emit.NO_OUTER
+    return Pos() if k == 0 or g.fs[k].outer is emit.Outer.No
     k -= 1
   Pos()
 # Whether the capability `t` that `e` names is the only one around that a call can get by itself
@@ -7988,7 +7988,7 @@ fn is_alone(g: Gen, e: Expr, t: Int) -> Bool:
       if l.gives and g.ts.caps(l.t).any(c => ids.contains(g.ts.all[c].id)):
         return false if not l.named(n.s, n.mark)
         some = true
-    return some if k == 0 or g.fs[k].outer == emit.NO_OUTER or g.fs[k].outer == emit.BY_VAL
+    return some if k == 0 or g.fs[k].outer is emit.Outer.No or g.fs[k].outer is emit.Outer.ByVal
     k -= 1
   some
 # Whether a call goes into a library from outside of it
@@ -8043,7 +8043,7 @@ fn pass_on(g: inout Gen, p: Prog, f: emit.FnRef, args: [ast.Arg], slots: [Int], 
     g.crossed.push!(emit.Crossed(to: f.fun, module: f.module, own: own, caps: all))
 fn owner_of(g: Gen) -> Int:
   var k = g.top
-  while k > 0 and g.fs[k].outer != emit.NO_OUTER and g.fs[k].outer != emit.BY_VAL:
+  while k > 0 and g.fs[k].outer != emit.Outer.No and g.fs[k].outer != emit.Outer.ByVal:
     k -= 1
   g.fs[k].owner
 # Whether callers of a function can give it capabilities that its signature does not list
@@ -8065,7 +8065,7 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   return fail("E135", f.name.pos, why) if why != ""
   let ps = param_types(g!, p, f, env)?
   let ret = ret_type(g!, p, f, env)?
-  var fx = g.fx(ret, env, emit.NO_OUTER)
+  var fx = g.fx(ret, env, emit.Outer.No)
   if p.session and f.name.s == "main" and j.f.module == p.mods.len() - 1:
     fx.closed = INPUT
   fx.owner = j.f.fun
@@ -8087,7 +8087,7 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
 fn top_test(g: inout Gen, p: Prog, test: ast.Test, module: Int, sym: Str) -> () | Error:
   var t = test
   t.body = with_fakes(g, test.body)
-  var fx = g.fx(UNIT, Env(module: module), emit.NO_OUTER)
+  var fx = g.fx(UNIT, Env(module: module), emit.Outer.No)
   fx.closed = "a test"
   g.push_fx!(fx)
   if is_live(g!, p, t, module)?:
@@ -8106,7 +8106,7 @@ fn top_test(g: inout Gen, p: Prog, test: ast.Test, module: Int, sym: Str) -> () 
     debug.begin(g!, p, sym + "_sync", "test \"" + reader.unescape(t.name) + "\"", t.pos)
     let sig = fun_body(g!, p, whole, UNIT, t.body, false, sym)?
     g.finish!(sym + "_sync", sig, UNIT)
-    var outer = g.fx(UNIT, Env(module: module), emit.NO_OUTER)
+    var outer = g.fx(UNIT, Env(module: module), emit.Outer.No)
     outer.closed = "a test"
     g.push_fx!(outer)
   debug.begin(g!, p, sym, "test \"" + reader.unescape(t.name) + "\"", t.pos)
@@ -8301,9 +8301,9 @@ fn check_all(g: inout Gen, p: Prog) -> () | Error:
   drain(g!, p)
 # Asks for generic code with types that stand for its type parameters.
 fn views(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl):
-  if d.kind == prog.FUN:
+  if d.kind is prog.Kind.Fun:
     view(g!, p, emit.FnRef(module: m, fun: d.at))
-  if d.kind == prog.STRUCT and n != "None":
+  if d.kind is prog.Kind.Struct and n != "None":
     let s = p.structs[d.at]
     var ts = []
     for x in s.generics:
@@ -8333,13 +8333,13 @@ fn check_impl(g: inout Gen, p: Prog, t: Int, x: prog.Impl, pos: Pos) -> () | Err
   ()
 fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error:
   match d.kind:
-    prog.FUN:
+    prog.Kind.Fun:
       if p.funs[d.at].generics.is_empty():
         let f = emit.FnRef(module: m, fun: d.at)
         # A library may offer more than this project lets it use.
         if over_ceiling(g!, p, f, Env(module: m))? == "":
           g.instance!(p, f)
-    prog.STRUCT:
+    prog.Kind.Struct:
       let s = p.structs[d.at]
       if s.generics.is_empty() and n != "None":
         let t = g.ts.struct_of!(p, m, n, [])
@@ -8358,7 +8358,7 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
             let env = g.ts.env_of(p, t)
             if over_ceiling(g!, p, r, env)? == "":
               g.instance!(p, r)
-    prog.CONST:
+    prog.Kind.Const:
       let sym = "$const" + str(g.id!())
       var name = Name(s: n, mark: 0, pos: Pos())
       let i = n.find("'")
@@ -8366,11 +8366,11 @@ fn check_decl(g: inout Gen, p: Prog, m: Int, n: Str, d: prog.Decl) -> () | Error
         name.s = n[0..i]
         name.mark = n[i + 1..].parse_int() ?? 0
       attempt(g!, p, ConstUse(module: m, name: name), sym)?
-    prog.BUNDLE:
+    prog.Kind.Bundle:
       var open = []
       var out = []
       g.ts.bundle!(p, m, n, open!, out!)?
-    prog.CAP:
+    prog.Kind.Cap:
       if p.caps[d.at].generics.is_empty():
         let t = g.ts.cap_of!(p, m, n, [])
         cap_ops(g!, p, t)?
@@ -8604,7 +8604,7 @@ fn program(g: inout Gen, p: Prog, entry: Entry) -> Output | Error:
   g.at_once = g.at_once or entry is Entry.Eval
   g.watches = g.notes.on
   # The first origin lives longer than all others: the program itself, which gives capabilities to functions that take none.
-  let _ = g.new_origin!(emit.Origin(kind: emit.FROM_SCOPE, scope: false))
+  let _ = g.new_origin!(emit.Origin(kind: emit.From.Scope, scope: false))
   g.testing = entry is Entry.Tests
   let settled = check_grants(g!, p)
   if settled is Error:
@@ -8653,7 +8653,7 @@ fn program(g: inout Gen, p: Prog, entry: Entry) -> Output | Error:
       let run = if g.debug.on then "$rt_debug_tests" else "$rt_run_tests"
       serve(g!, "", "call {run}(l $tests, l {n}, l {live}, l {none}, l {some})")
       return output(g!, p)
-  let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind == prog.FUN then p.mods[m].decls["main"].at else -1
+  let at = if p.mods[m].decls.has("main") and p.mods[m].decls["main"].kind is prog.Kind.Fun then p.mods[m].decls["main"].at else -1
   return output(g!, p) if at < 0 and entry is Entry.Check
   return fail("E121", Pos(file: 1, line: 1, col: 1), "there is no `fn main`") if at < 0
   if entry is Entry.Eval:

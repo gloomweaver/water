@@ -19,26 +19,27 @@ type Expr = ast.Expr
 type Name = ast.Name
 type Look = driver.Look
 
-const FUN = 0
-const METHOD = 1
-const STRUCT = 2
-const FIELD = 3
-const CAP = 4
-const OP = 5
-const BUNDLE = 6
-const ALIAS = 7
-const CONST = 8
-const MACRO = 9
-const LOCAL = 10
-const PARAM = 11
-const TYPE = 12  # a type parameter
-const MODULE = 13
-const TEST = 14
-const GIVEN = 15  # a capability from `with`
+enum Kind:
+  Fun
+  Method
+  Struct
+  Field
+  Cap
+  Op
+  Bundle
+  Alias
+  Const
+  Macro
+  Local
+  Param
+  Type  # a type parameter
+  Module
+  Test
+  Given  # a capability from `with`
 
 struct Def:
   name: Str
-  kind: Int
+  kind: Kind
   pos: Pos
   at: Int = -1  # the place in the table of `Prog` for this kind, or the module that an import stands for
   parent: Int = -1
@@ -139,7 +140,7 @@ struct Index:
       self.def_at.set!(k, n)
     else:
       self.defs[n].made = true
-      if d.at >= 0 and (d.kind == METHOD or d.kind == FUN):
+      if d.at >= 0 and (d.kind is Kind.Method or d.kind is Kind.Fun):
         self.made.set!(d.at, n)
     n
   fn refer(self: inout Self, pos: Pos, name: Str, mark: Int, def: Int, change: Bool):
@@ -187,7 +188,7 @@ struct Index:
   # What comes from a C header has the place of its `#import`, which declares only the name of the header.
   fn item_of(self, pos: Pos?) -> Int:
     let i = self.def_of(pos)
-    if i >= 0 and self.defs[i].kind == MODULE then -1 else i
+    if i >= 0 and self.defs[i].kind is Kind.Module then -1 else i
   # Notes that the name at `pos` comes from a C header.
   fn c_name(self: inout Self, p: prog.Prog, pos: Pos, mark: Int, c: FromC):
     if mark == 0 and p.mods[c.module].is_c() and self.stands(pos, if c.field == "" then c.name else c.field):
@@ -214,7 +215,7 @@ struct Index:
     let q = f else:
       return -1
     let i = self.item_of(self.place(p, q))
-    if i < 0 and q.decl.kind == prog.FUN then self.made.get(q.decl.at) ?? -1 else i
+    if i < 0 and q.decl.kind is prog.Kind.Fun then self.made.get(q.decl.at) ?? -1 else i
   # The function at `at` in `Prog.funs`
   fn fun_def(self, p: prog.Prog, at: Int?) -> Int:
     let f = at else:
@@ -223,9 +224,9 @@ struct Index:
     if i >= 0 then i else self.made.get(f) ?? -1
   fn place(self, p: prog.Prog, f: prog.Found) -> Pos?:
     match f.decl.kind:
-      prog.FUN -> p.funs[f.decl.at].name.pos
-      prog.ALIAS -> p.aliases[f.decl.at].name.pos
-      prog.CONST -> p.consts[f.decl.at].name.pos
+      prog.Kind.Fun -> p.funs[f.decl.at].name.pos
+      prog.Kind.Alias -> p.aliases[f.decl.at].name.pos
+      prog.Kind.Const -> p.consts[f.decl.at].name.pos
       _ -> self.heads.get(str(f.module) + " " + f.name)
 
   fn name(self: inout Self, p: prog.Prog, n: Name, change: Bool):
@@ -323,33 +324,35 @@ struct Index:
     let f = self.static(x.l.p, m.of[0])
     if f is prog.Found:
       let i = self.item_of(part_pos(x.l.p, f.decl, m.name))
-      return if i < 0 and f.decl.kind == prog.STRUCT then self.fun_def(x.l.p, x.l.p.structs[f.decl.at].funs.get(m.name)) else i
+      return if i < 0 and f.decl.kind is prog.Kind.Struct then self.fun_def(x.l.p, x.l.p.structs[f.decl.at].funs.get(m.name)) else i
     let n = self.dotted(m.of[0])
     return -1 if n.s == ""
     # The functions of an `enum`
     let e = x.l.p.find(self.module, n.s, n.mark)
-    if e is prog.Found and e.decl.kind == prog.ALIAS:
+    if e is prog.Found and e.decl.kind is prog.Kind.Alias:
       let k = self.fun_def(x.l.p, x.l.p.aliases[e.decl.at].funs.get(m.name))
       return k if k >= 0
     self.global(x.l.p, n.s + "." + m.name, n.mark)
   # Where the parameter or field `label` of what is called is declared
   fn labelled(self, x: Look, called: Expr, label: Str) -> Int:
     let p = x.l.p
-    var d = prog.Decl(kind: -1, at: -1)
+    var found: prog.Decl? = None
     let f = self.static(p, called)
     if f is prog.Found:
-      d = f.decl
+      found = f.decl
     else:
       let m = called.kind
       if m is ast.Member:
         let i = self.member(x, m)
         if i >= 0:
-          return self.def_of(op_param(p, self.defs[i], label)) if self.defs[i].kind == OP
-          return -1 if self.defs[i].kind != METHOD and self.defs[i].kind != FUN
-          d = prog.Decl(kind: prog.FUN, at: self.defs[i].at)
+          return self.def_of(op_param(p, self.defs[i], label)) if self.defs[i].kind is Kind.Op
+          return -1 if self.defs[i].kind != Kind.Method and self.defs[i].kind != Kind.Fun
+          found = prog.Decl(kind: prog.Kind.Fun, at: self.defs[i].at)
+    let d = found else:
+      return -1
     match d.kind:
-      prog.STRUCT -> self.item_of(part_pos(p, d, label))
-      prog.FUN -> self.def_of(param_pos(p.funs[d.at], label))
+      prog.Kind.Struct -> self.item_of(part_pos(p, d, label))
+      prog.Kind.Fun -> self.def_of(param_pos(p.funs[d.at], label))
       _ -> -1
 
   # ---- which capabilities a function uses
@@ -377,7 +380,7 @@ struct Index:
       self.asked[def].passes.push!(q)
   # A function that is not called here, but given to something else, needs the type that is asked for there.
   fn as_value(self: inout Self, pos: Pos, def: Int):
-    if def >= 0 and notes.key(pos) != self.called and (self.defs[def].kind == FUN or self.defs[def].kind == METHOD):
+    if def >= 0 and notes.key(pos) != self.called and (self.defs[def].kind is Kind.Fun or self.defs[def].kind is Kind.Method):
       self.values.push!(def)
 
   # ---- walking
@@ -402,7 +405,7 @@ struct Index:
       q: ast.Each:
         self.expr!(x, q.items[0])
         let k = self.bound.len()
-        self.bind!(q.name, Def(name: "", kind: LOCAL, pos: q.name.pos))
+        self.bind!(q.name, Def(name: "", kind: Kind.Local, pos: q.name.pos))
         self.expr!(x, q.cond[0])
         self.leave!(k)
       i: ast.Index -> self.exprs!(x, i.sides)
@@ -441,7 +444,7 @@ struct Index:
           if a.label != "":
             self.refer!(a.at, a.label, 0, self.labelled(x, c.of[0], a.label), false)
             let f = self.static(x.l.p, c.of[0])
-            if f is prog.Found and f.decl.kind == prog.STRUCT:
+            if f is prog.Found and f.decl.kind is prog.Kind.Struct:
               self.c_name!(x.l.p, a.at, 0, FromC(module: f.module, name: f.name, field: a.label))
         let place = call_place(c.of[0])
         for q in x.g.notes.passes.get(place) ?? []:
@@ -484,11 +487,11 @@ struct Index:
       l: ast.Lits -> self.exprs!(x, l.items)
       b: ast.Bind:
         self.ty_if!(x, b.ty)
-        self.bind!(b.name, Def(name: "", kind: LOCAL, pos: b.name.pos, typed: b.ty.has_value()))
+        self.bind!(b.name, Def(name: "", kind: Kind.Local, pos: b.name.pos, typed: b.ty.has_value()))
       i: ast.Is -> self.ty!(x, i.ty)
       a: ast.Apart:
         self.ty!(x, a.ty)
-        self.bind!(a.name, Def(name: "", kind: LOCAL, pos: a.name.pos, typed: true))
+        self.bind!(a.name, Def(name: "", kind: Kind.Local, pos: a.name.pos, typed: true))
         for f in a.fields:
           let owner = x.g.notes.owners.get(notes.key(f.name.pos))
           let field = if owner is Int then self.item_of(member_pos(x, owner, f.name.s)) else -1
@@ -496,7 +499,7 @@ struct Index:
           if owner is Int and field < 0:
             self.c_field!(x, f.name.pos, f.name.mark, owner, f.name.s)
           if f.pat.is_empty():
-            self.bind!(f.name, Def(name: "", kind: LOCAL, pos: f.name.pos))
+            self.bind!(f.name, Def(name: "", kind: Kind.Local, pos: f.name.pos))
             let r = self.ref_at.get(notes.key(f.name.pos))
             if r is Int:
               self.refs[r].both = self.local(f.name)
@@ -508,10 +511,10 @@ struct Index:
     let k = self.bound.len()
     let open = replace(self.free!, false) and f.name.s != "main"
     for n in f.generics:
-      self.bind!(n, Def(name: "", kind: TYPE, pos: n.pos))
+      self.bind!(n, Def(name: "", kind: Kind.Type, pos: n.pos))
     for y in f.params:
       self.ty_if!(x, y.ty)
-      self.bind!(y.name, Def(name: "", kind: PARAM, pos: y.name.pos, typed: not short and not f.bare.has_value()))
+      self.bind!(y.name, Def(name: "", kind: Kind.Param, pos: y.name.pos, typed: not short and not f.bare.has_value()))
       let t = x.g.notes.types.get(notes.key(y.name.pos))
       if y.mode == ast.INOUT and y.name.mark == 0 and not y.name.s.starts_with("_"):
         self.inouts.set!(self.bound[self.bound.len() - 1].def, Asked(t: t ?? -1, open: open, parent: self.parent))
@@ -529,7 +532,7 @@ struct Index:
       let k = self.bound.len()
       let n = e.name
       if n is Name:
-        self.bind!(n, Def(name: "", kind: LOCAL, pos: n.pos))
+        self.bind!(n, Def(name: "", kind: Kind.Local, pos: n.pos))
       self.block!(x, e.body)
       self.leave!(k)
   fn block(self: inout Self, x: Look, b: [ast.Stmt]):
@@ -568,7 +571,7 @@ struct Index:
         self.ty_if!(x, l.ty)
         self.expr!(x, l.value)
         self.others!(x, l.other)
-        self.bind!(l.name, Def(name: "", kind: LOCAL, pos: l.name.pos, changes: l.changes, typed: l.ty.has_value(), plain: self.is_plain(x.l.p, l.value)))
+        self.bind!(l.name, Def(name: "", kind: Kind.Local, pos: l.name.pos, changes: l.changes, typed: l.ty.has_value(), plain: self.is_plain(x.l.p, l.value)))
       a: ast.Assign:
         let n = walk.root(a.target)
         self.changed!(x, n)
@@ -585,7 +588,7 @@ struct Index:
       f: ast.For:
         self.expr!(x, f.items)
         let k = self.bound.len()
-        self.bind!(f.name, Def(name: "", kind: LOCAL, pos: f.name.pos))
+        self.bind!(f.name, Def(name: "", kind: Kind.Local, pos: f.name.pos))
         self.block!(x, f.body)
         self.leave!(k)
       w: ast.WithValue:
@@ -593,7 +596,7 @@ struct Index:
           c: ast.Path -> self.path_with!(x, c)
           None -> ()
         self.expr!(x, w.value)
-        self.bind!(w.name, Def(name: "", kind: GIVEN, pos: w.name.pos, typed: true))
+        self.bind!(w.name, Def(name: "", kind: Kind.Given, pos: w.name.pos, typed: true))
       w: ast.With:
         self.path_with!(x, w.of)
         let c = follow(x.l.p, x.l.p.find(self.module, w.of.name, w.of.mark))
@@ -601,7 +604,7 @@ struct Index:
           if c is prog.Found:
             self.refer!(f.name.pos, f.name.s, f.name.mark, self.def_of(part_pos(x.l.p, c.decl, f.name.s)), false)
           self.fun!(x, f, false)
-        self.bind!(w.name, Def(name: "", kind: GIVEN, pos: w.name.pos, typed: true))
+        self.bind!(w.name, Def(name: "", kind: Kind.Given, pos: w.name.pos, typed: true))
       w: ast.Open:
         for n in w.names:
           self.expr!(x, Expr(pos: n.pos, kind: n))
@@ -626,7 +629,7 @@ struct Index:
       ast.Num | ast.Text | ast.Joined | ast.Chr | Bool -> true
       c: ast.Call:
         let f = self.static(p, c.of[0])
-        f is prog.Found and f.decl.kind == prog.STRUCT
+        f is prog.Found and f.decl.kind is prog.Kind.Struct
       _ -> false
 
   # ---- items
@@ -658,21 +661,21 @@ struct Index:
               n.s = alias
               n.pos.col = width(s[0..(s.find(i.path) ?? 0) + (i.path.find(alias + ".h\"") ?? i.path.find(alias) ?? 0)]) + 1
           self.heads.set!("import {m} {alias}", n.pos)
-          self.add!(Def(name: n.s, kind: MODULE, pos: n.pos, at: p.mods[m].imports.get(alias) ?? -1), n.mark)
-        f: ast.Fun -> self.add!(Def(name: f.name.s, kind: FUN, pos: f.name.pos, at: fun_at(p, m, f.name)), f.name.mark)
-        f: ast.MacroDecl -> self.add!(Def(name: f.name.s, kind: MACRO, pos: f.name.pos), f.name.mark)
-        a: ast.Alias -> self.add!(Def(name: a.name.s, kind: ALIAS, pos: a.name.pos), a.name.mark)
-        c: ast.Const -> self.add!(Def(name: c.name.s, kind: CONST, pos: c.name.pos, typed: c.ty.has_value()), c.name.mark)
-        b: ast.Bundle -> self.head!(p, m, b.name, BUNDLE)
+          self.add!(Def(name: n.s, kind: Kind.Module, pos: n.pos, at: p.mods[m].imports.get(alias) ?? -1), n.mark)
+        f: ast.Fun -> self.add!(Def(name: f.name.s, kind: Kind.Fun, pos: f.name.pos, at: fun_at(p, m, f.name)), f.name.mark)
+        f: ast.MacroDecl -> self.add!(Def(name: f.name.s, kind: Kind.Macro, pos: f.name.pos), f.name.mark)
+        a: ast.Alias -> self.add!(Def(name: a.name.s, kind: Kind.Alias, pos: a.name.pos), a.name.mark)
+        c: ast.Const -> self.add!(Def(name: c.name.s, kind: Kind.Const, pos: c.name.pos, typed: c.ty.has_value()), c.name.mark)
+        b: ast.Bundle -> self.head!(p, m, b.name, Kind.Bundle)
         c: ast.CapDecl:
           var name = c.name
           if m == 0:
             name.s = prog.dotted(name.s)
-          let own = self.head!(p, m, name, CAP)
+          let own = self.head!(p, m, name, Kind.Cap)
           for f in c.funs:
-            self.add!(Def(name: f.name.s, kind: OP, pos: f.name.pos, at: self.defs[own].at, parent: own), f.name.mark)
+            self.add!(Def(name: f.name.s, kind: Kind.Op, pos: f.name.pos, at: self.defs[own].at, parent: own), f.name.mark)
         s: ast.StructDecl if reader.any(s.members, y => y is ast.Case):
-          let own = self.add!(Def(name: s.name.s, kind: ALIAS, pos: s.name.pos), s.name.mark)
+          let own = self.add!(Def(name: s.name.s, kind: Kind.Alias, pos: s.name.pos), s.name.mark)
           for y in s.members:
             match y:
               f: ast.Field -> self.field!(f, own)
@@ -680,17 +683,17 @@ struct Index:
                 let key = prog.marked(s.name.s + "." + c.name.s, s.name.mark)
                 self.heads.set!(str(m) + " " + key, c.name.pos)
                 let d = p.mods[m].decls.get(key)
-                let k = self.add!(Def(name: c.name.s, kind: STRUCT, pos: c.name.pos, at: if d is prog.Decl then d.at else -1, parent: own), c.name.mark)
+                let k = self.add!(Def(name: c.name.s, kind: Kind.Struct, pos: c.name.pos, at: if d is prog.Decl then d.at else -1, parent: own), c.name.mark)
                 for f in c.fields:
                   self.field!(f, k)
               # Only a macro gives an `enum` functions.
               f: ast.Fun:
                 let d = p.mods[m].decls.get(prog.marked(s.name.s, s.name.mark))
-                let k = if d is prog.Decl and d.kind == prog.ALIAS then p.aliases[d.at].funs.get(f.name.s) ?? -1 else -1
-                self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k, parent: own), f.name.mark)
+                let k = if d is prog.Decl and d.kind is prog.Kind.Alias then p.aliases[d.at].funs.get(f.name.s) ?? -1 else -1
+                self.add!(Def(name: f.name.s, kind: Kind.Method, pos: f.name.pos, at: k, parent: own), f.name.mark)
               _ -> ()
         s: ast.StructDecl:
-          let own = self.head!(p, m, s.name, STRUCT)
+          let own = self.head!(p, m, s.name, Kind.Struct)
           let at = self.defs[own].at
           for y in s.members:
             match y:
@@ -700,24 +703,24 @@ struct Index:
                   self.field!(f, own)
               f: ast.Fun:
                 let k = if at < 0 then -1 else p.structs[at].funs.get(f.name.s) ?? -1
-                self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k, parent: own), f.name.mark)
+                self.add!(Def(name: f.name.s, kind: Kind.Method, pos: f.name.pos, at: k, parent: own), f.name.mark)
               _ -> ()
         i: ast.Impl:
           # The functions belong to the struct, which may stand below.
           let d = p.mods[m].decls.get(prog.marked(i.name.s, i.name.mark))
           for f in i.funs:
-            let k = if d is prog.Decl and d.kind == prog.STRUCT then p.structs[d.at].funs.get(f.name.s) ?? -1 else -1
-            self.add!(Def(name: f.name.s, kind: METHOD, pos: f.name.pos, at: k), f.name.mark)
-        t: ast.Test -> self.add!(Def(name: t.name, kind: TEST, pos: t.pos), 0)
+            let k = if d is prog.Decl and d.kind is prog.Kind.Struct then p.structs[d.at].funs.get(f.name.s) ?? -1 else -1
+            self.add!(Def(name: f.name.s, kind: Kind.Method, pos: f.name.pos, at: k), f.name.mark)
+        t: ast.Test -> self.add!(Def(name: t.name, kind: Kind.Test, pos: t.pos), 0)
         _ -> ()
   fn field(self: inout Self, f: ast.Field, own: Int):
-    self.add!(Def(name: f.name.s, kind: FIELD, pos: f.name.pos, parent: own, typed: true), f.name.mark)
+    self.add!(Def(name: f.name.s, kind: Kind.Field, pos: f.name.pos, parent: own, typed: true), f.name.mark)
   fn field_uses(self: inout Self, x: Look, f: ast.Field):
     self.ty!(x, f.ty)
     let e = f.default
     if e is Expr:
       self.expr!(x, e)
-  fn head(self: inout Self, p: prog.Prog, m: Int, n: Name, kind: Int) -> Int:
+  fn head(self: inout Self, p: prog.Prog, m: Int, n: Name, kind: Kind) -> Int:
     let key = prog.marked(n.s, n.mark)
     self.heads.set!(str(m) + " " + key, n.pos)
     let d = p.mods[m].decls.get(key)
@@ -736,9 +739,9 @@ struct Index:
         f: ast.MacroDecl:
           self.parent = self.def_of(f.name.pos)
           for n in f.params:
-            self.bind!(n, Def(name: "", kind: PARAM, pos: n.pos, typed: true))
+            self.bind!(n, Def(name: "", kind: Kind.Param, pos: n.pos, typed: true))
           for c in f.caps:
-            self.bind!(c.name, Def(name: "", kind: PARAM, pos: c.name.pos, typed: true))
+            self.bind!(c.name, Def(name: "", kind: Kind.Param, pos: c.name.pos, typed: true))
             self.ty_if!(x, c.ty)
           self.block!(x, f.body)
         a: ast.Alias:
@@ -779,7 +782,7 @@ struct Index:
         _ -> ()
   fn generics(self: inout Self, ns: [Name]):
     for n in ns:
-      self.bind!(n, Def(name: "", kind: TYPE, pos: n.pos))
+      self.bind!(n, Def(name: "", kind: Kind.Type, pos: n.pos))
 
 fn fun_at(p: prog.Prog, m: Int, n: Name) -> Int:
   let d = p.mods[m].decls.get(prog.marked(n.s, n.mark))
@@ -792,7 +795,7 @@ fn follow(p: prog.Prog, f: prog.Found?) -> prog.Found?:
   for _ in 0..8:
     let y = x else:
       return None
-    return y if y.decl.kind != prog.ALIAS
+    return y if y.decl.kind != prog.Kind.Alias
     let t = p.aliases[y.decl.at].ty.kind
     x = None
     if t is ast.Path:
@@ -812,12 +815,12 @@ fn op_param(p: prog.Prog, d: Def, s: Str) -> Pos?:
   None
 fn part_pos(p: prog.Prog, d: prog.Decl, s: Str) -> Pos?:
   match d.kind:
-    prog.STRUCT:
+    prog.Kind.Struct:
       let x = p.structs[d.at]
       let f = x.funs.get(s)
       return p.funs[f].name.pos if f is Int
       if x.wraps then None else named(x.fields.map(y => y.name), s)
-    prog.CAP -> named(p.caps[d.at].funs.map(y => y.name), s)
+    prog.Kind.Cap -> named(p.caps[d.at].funs.map(y => y.name), s)
     _ -> None
 # The functions that a struct or an `enum` declares, with their places in `Prog.funs`
 fn funs_of(x: Look, t: Int) -> Map<Str, Int>:
@@ -871,8 +874,8 @@ fn member_pos(x: Look, t: Int, s: Str) -> Pos?:
   match i.kind:
     types.STRUCT:
       return None if i.decl < 0 or t == types.NONE
-      part_pos(x.l.p, prog.Decl(kind: prog.STRUCT, at: i.decl), s)
-    types.CAP -> part_pos(x.l.p, prog.Decl(kind: prog.CAP, at: i.decl), s)
+      part_pos(x.l.p, prog.Decl(kind: prog.Kind.Struct, at: i.decl), s)
+    types.CAP -> part_pos(x.l.p, prog.Decl(kind: prog.Kind.Cap, at: i.decl), s)
     types.CAPS:
       for y in i.parts:
         let found = member_pos(x, y, s)
@@ -953,7 +956,7 @@ fn index(x: Look, want: Pos) -> Index:
       let all = if q.names[k].is_atom() then [q.names[k]] else q.names[k].kids
       let last = all[all.len() - 1]
       let own = out.def_of(q.of[k])
-      if own >= 0 and out.defs[own].kind == METHOD:
+      if own >= 0 and out.defs[own].kind is Kind.Method:
         out.path!(x.l.p, all[0..all.len() - 2].map(a => a.text).join(""), all[0].mark, all[0].pos)
         out.refer!(last.pos, last.text, last.mark, own, false)
       else:
@@ -1096,7 +1099,7 @@ fn has_other(x: Look, i: Index, def: Int, caps: [Int]) -> Bool:
   let d = i.defs[def]
   for k in 0..i.defs.len():
     let o = i.defs[k]
-    continue if k == def or o.pos.file != d.pos.file or o.parent != d.parent or o.kind != GIVEN and not i.asked.has(k)
+    continue if k == def or o.pos.file != d.pos.file or o.parent != d.parent or o.kind != Kind.Given and not i.asked.has(k)
     let t = x.g.notes.types.get(notes.key(o.pos)) else:
       return true
     return true if x.g.ts.caps(t).any(c => caps.any(b => x.g.ts.all[c].id == x.g.ts.all[b].id))
@@ -1204,12 +1207,12 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
       calls.push!(c.call.line)
   for d in i.defs:
     continue if d.pos.file != file or not i.def_at.has(notes.key(d.pos)) or d.name.starts_with("_")
-    if d.kind == MODULE:
+    if d.kind is Kind.Module:
       # A file with errors may not have come to the use.
       if d.reads == 0 and wrong.is_empty():
         out.push!(Warning(code: "W002", pos: d.pos, len: width(d.name), msg: "`{d.name}` is imported and never used", faded: true))
       continue
-    continue if d.kind != LOCAL
+    continue if d.kind != Kind.Local
     let from = first_line(lines, d.pos.line)
     let to = last_line(lines, from)
     continue if reader.any(wrong) l => l >= from and l <= to
@@ -1522,7 +1525,7 @@ fn bundle_of(x: Look, file: Int, key: Str) -> Str:
   let m = module_at(x, file)
   return "" if m < 0
   for d in x.l.p.mods[m].decls.entries:
-    if d.value.kind == prog.BUNDLE:
+    if d.value.kind is prog.Kind.Bundle:
       return d.key if x.l.p.bundles[d.value.at].map(path_text).sort().join(" + ") == key
   ""
 fn path_text(c: ast.Path) -> Str:

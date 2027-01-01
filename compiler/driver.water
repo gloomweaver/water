@@ -642,7 +642,7 @@ fn add_import(l: inout Loader, i: ast.Import, path: Str, m: inout prog.Module, m
     for x in i.blocking:
       let d = l.p.mods[k].decls.get(x.s) else:
         return fail("E101", x.pos, "`{header}` has no function `{x.s}`")
-      return fail("E101", x.pos, "`{x.s}` in `{header}` is no function") if d.kind != prog.C_FUN
+      return fail("E101", x.pos, "`{x.s}` in `{header}` is no function") if d.kind != prog.Kind.CFun
       let sym = l.p.c_funs[d.at].sym
       l.p.waits.set!(sym, true)
   else:
@@ -763,7 +763,7 @@ fn add_impl(p: inout Prog, m: prog.Module, i: sink ast.Impl) -> () | Error:
   let name = spelling(i.name)
   let d = m.decls.get(name) else:
     return fail("E101", i.name.pos, "this module declares no struct `{i.name.s}`")
-  return fail("E100", i.name.pos, "`{i.name.s}` is not a struct") if d.kind != prog.STRUCT
+  return fail("E100", i.name.pos, "`{i.name.s}` is not a struct") if d.kind != prog.Kind.Struct
   for f in i.funs:
     return fail("E122", f.name.pos, "function `{f.name.s}` is declared twice") if p.structs[d.at].funs.has(f.name.s)
     p.funs.push!(f)
@@ -797,11 +797,11 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: sink ast.Item) -> () | Erro
       let key = "macro!" + x.name.s
       return fail("E122", x.name.pos, "macro `{x.name.s}` is declared twice") if m.decls.has(key)
       p.funs.push!(ast.Fun(name: x.name, params: params, ret: tree, body: body))
-      m.decls.set!(key, prog.Decl(kind: prog.FUN, at: p.funs.len() - 1))
+      m.decls.set!(key, prog.Decl(kind: prog.Kind.Fun, at: p.funs.len() - 1))
     x: ast.Fun:
       let k = p.funs.len()
       p.funs.push!(x)
-      declare(m!, p.funs[k].name, prog.FUN, k)?
+      declare(m!, p.funs[k].name, prog.Kind.Fun, k)?
       # Last, so that an editor knows the function anyway
       return prog.in_order(p.funs[k])
     c: ast.CapDecl:
@@ -809,18 +809,18 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: sink ast.Item) -> () | Erro
       var n = c.name
       if m.name == "":
         n.s = prog.dotted(n.s)
-      declare(m!, n, prog.CAP, p.caps.len() - 1)?
+      declare(m!, n, prog.Kind.Cap, p.caps.len() - 1)?
       for f in c.funs:
         prog.in_order(f)?
     b: ast.Bundle:
       p.bundles.push!(b.members)
-      return declare(m!, b.name, prog.BUNDLE, p.bundles.len() - 1)
+      return declare(m!, b.name, prog.Kind.Bundle, p.bundles.len() - 1)
     a: ast.Alias:
       p.aliases.push!(a)
-      return declare(m!, a.name, prog.ALIAS, p.aliases.len() - 1)
+      return declare(m!, a.name, prog.Kind.Alias, p.aliases.len() - 1)
     c: ast.Const:
       p.consts.push!(c)
-      return declare(m!, c.name, prog.CONST, p.consts.len() - 1)
+      return declare(m!, c.name, prog.Kind.Const, p.consts.len() - 1)
     s: ast.StructDecl:
       for x in s.members:
         return add_errors(p!, m!, s) if x is ast.Case
@@ -838,7 +838,7 @@ fn add_item(p: inout Prog, m: inout prog.Module, it: sink ast.Item) -> () | Erro
             return fail("E091", y.call.pos, "no such macro")
           ast.Case -> ()
       p.structs.push!(prog.Struct(generics: s.generics.map(spelling), fields: fields, funs: funs, fails: s.fails, wraps: s.wraps))
-      declare(m!, s.name, prog.STRUCT, p.structs.len() - 1)?
+      declare(m!, s.name, prog.Kind.Struct, p.structs.len() - 1)?
       for x in s.members:
         if x is ast.Fun:
           prog.in_order(x)?
@@ -868,11 +868,11 @@ fn add_errors(p: inout Prog, m: inout prog.Module, s: ast.StructDecl) -> () | Er
         add_field(fields!, f)?
       let name = s.name.s + "." + x.name.s
       p.structs.push!(prog.Struct(generics: [], fields: fields, funs: Map(), fails: s.fails, group: count, whole: if s.names then p.aliases.len() else -1))
-      declare(m!, ast.Name(s: name, mark: s.name.mark, pos: x.name.pos), prog.STRUCT, p.structs.len() - 1)?
+      declare(m!, ast.Name(s: name, mark: s.name.mark, pos: x.name.pos), prog.Kind.Struct, p.structs.len() - 1)?
       all.push!(ast.Ty(kind: ast.Path(pos: x.name.pos, name: name, args: [], mark: s.name.mark)))
   let ty = if all.len() == 1 then all[0] else ast.Ty(kind: ast.Union(members: all))
   p.aliases.push!(ast.Alias(name: s.name, generics: [], ty: ty, funs: funs))
-  declare(m!, s.name, prog.ALIAS, p.aliases.len() - 1)
+  declare(m!, s.name, prog.Kind.Alias, p.aliases.len() - 1)
 fn add_field(fields: inout [ast.Field], y: ast.Field) -> () | Error:
   for z in fields:
     return fail("E122", y.name.pos, "field `{y.name.s}` is declared twice") if z.name.s == y.name.s
@@ -883,7 +883,7 @@ fn is_built_in(n: Str) -> Bool:
   match n:
     "print" | "dbg" | "str" | "fields_of" | "assert" | "panic" | "SoA" | "Chan" | "Array" | "Simd" | "Mask" | "Self" -> true
     _ -> types.prim(n) >= 0
-fn declare(m: inout prog.Module, n: ast.Name, kind: Int, at: Int) -> () | Error:
+fn declare(m: inout prog.Module, n: ast.Name, kind: prog.Kind, at: Int) -> () | Error:
   return fail("E122", n.pos, "`{n.s}` is built in") if is_built_in(n.s)
   # A name that a macro introduced is visible only to code from the same expansion.
   let key = prog.marked(n.s, n.mark)
@@ -1053,7 +1053,7 @@ fn proof_of(p: Prog, about: Known, name: Node) -> Node | Error:
   let text = plain(name)
   let item = item_of(p, about, name) else:
     let known = p.find(module_of(p, about, name.kids[0]), text, name.kids[0].mark)
-    return fail("E101", name.pos, if known is prog.Found and known.decl.kind == prog.FUN then "another macro makes or changes `{text}`, so there is no proof about it" else "there is no function `{text}`")
+    return fail("E101", name.pos, if known is prog.Found and known.decl.kind is prog.Kind.Fun then "another macro makes or changes `{text}`, so there is no proof about it" else "there is no function `{text}`")
   if item.kids[0].text == "fn" then item else fail("E101", name.pos, "`{text}` is no function")
 # Lets `std.proof` ask the solver. The block that it gives is empty if the proof holds. Otherwise it has the code that it is about, what is wrong,
 # values for a test, whether they have to be wrong, and whether the solver has decided it at all.
@@ -1265,7 +1265,7 @@ fn item_named(p: Prog, about: Known, module: Int, name: Str, mark: Int) -> Node?
   let found = p.find(module, name, mark)?
   let top = about.tops.get(found.module)?
   # `When.Auto` gives the whole `enum`.
-  let of = if found.decl.kind == prog.STRUCT then p.structs[found.decl.at].whole else -1
+  let of = if found.decl.kind is prog.Kind.Struct then p.structs[found.decl.at].whole else -1
   let whole = if of >= 0 then p.aliases[of].name.s else found.name
   var same = true
   for item in top.kids:

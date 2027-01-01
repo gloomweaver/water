@@ -26,20 +26,22 @@ fn takes_operand(w: Str) -> Bool:
     _ -> false
 
 # The last thing on the output line, as far as spacing depends on it
-const TIGHT = 0  # nothing, an opening bracket, `.`, `$` or a prefix operator: no space follows
-const NUM_DOT = 1  # `1.`, which a digit would turn into another number
-const LOOSE = 2  # a binary operator, `:`, a comma or a reserved word: a space follows
-const NAME = 3  # a name, or a word like `fn` that a bracket follows directly
-const CLOSER = 4  # a closing bracket or `?`
-const TEXT = 5
-const NUMBER = 6
+enum Last:
+  Tight  # nothing, an opening bracket, `.`, `$` or a prefix operator: no space follows
+  NumDot  # `1.`, which a digit would turn into another number
+  Loose  # a binary operator, `:`, a comma or a reserved word: a space follows
+  Name  # a name, or a word like `fn` that a bracket follows directly
+  Closer  # a closing bracket or `?`
+  Text
+  Number
 
 # What is open around the cursor
-const BLOCK = 0
-const GROUP = 1
-const BRACKET = 2
+enum Around:
+  Block
+  Group
+  Bracket
 struct Frame:
-  kind: Int
+  kind: Around
   indent: Int = 0
   thens: Int = 0  # how many wait for their `else`
   arms: Bool = false  # of a group: whether it is a `match`, and of a block: whether its arrows are lined up because the project wants it
@@ -276,7 +278,7 @@ struct Out:
   indent: Int = 0
   ended: Int = 0  # the indentation of the last group that ended
   line: Int = 0  # in the source
-  last: Int = TIGHT
+  last: Last = Last.Tight
   opener: Bool = true  # whether a block or bracket has just begun
   dot: Bool = false  # whether the last token was `.`
   op: Str = ""  # the last token, if it was an operator
@@ -296,7 +298,7 @@ struct Out:
 
   fn around(self, k: Int) -> Frame:
     let n = self.stack.len() - k
-    return Frame(kind: -1) if n < 0
+    return Frame(kind: Around.Block) if n < 0
     self.stack[n]
 
   fn event(self: inout Self, pos: Pos, e: reader.Event):
@@ -307,7 +309,7 @@ struct Out:
         let rule = replace(self.rule!, Rule())
         let arms = rule.align == "" and (f.arms or rule.plain) and self.prefs.arrows
         let align = if arms then "->" else rule.align
-        self.stack.push!(Frame(kind: BLOCK, col: b.col, indent: if f.kind == GROUP then f.indent + self.prefs.indent else 0, align: align, arms: arms, code: arms and not f.arms))
+        self.stack.push!(Frame(kind: Around.Block, col: b.col, indent: if f.kind is Around.Group then f.indent + self.prefs.indent else 0, align: align, arms: arms, code: arms and not f.arms))
         if rule.raw or rule.with_ != "":
           self.skips = 1
           self.colon = self.line
@@ -318,10 +320,10 @@ struct Out:
       m: reader.Mark -> self.mark!(pos, m.what)
       p: reader.Piece:
         if p.first:
-          let it = not p.tight and self.last != TIGHT
+          let it = not p.tight and self.last != Last.Tight
           self.inner!(pos, it)
         self.text += p.text
-        self.last = if p.last then TEXT else TIGHT
+        self.last = if p.last then Last.Text else Last.Tight
       l: reader.RawLine:
         self.line = pos.line
         self.text += "\n"
@@ -329,7 +331,7 @@ struct Out:
           self.indent = self.around(1).text + self.prefs.indent + l.indent
           self.text += " ".repeat(self.indent)
           self.opener = false
-        self.last = TIGHT
+        self.last = Last.Tight
       c: reader.Comment:
         let c = trim_end(c.text)
         if pos.line == self.line:
@@ -337,7 +339,7 @@ struct Out:
             self.tails.push!(self.text.len())
           self.text += "  " + c
           return ()
-        let blocks = self.stack.filter f => f.kind == BLOCK
+        let blocks = self.stack.filter f => f.kind is Around.Block
         self.comments.push!(Comment(pos: pos, text: c, blocks: blocks))
       c: reader.Close:
         let f = (self.stack.pop!()).expect("an open bracket")
@@ -351,22 +353,22 @@ struct Out:
         if c.kind == reader.BRACES and is_count(self.text):
           self.text = self.text[0..self.text.len() - 1]
         self.text += bracket(c.kind, ")]}}>")
-        self.last = CLOSER
+        self.last = Last.Closer
       o: reader.Open:
         let t = bracket(o.kind, "([{{<")
         let space = match self.last:
           # `{ {` must not become `{{`, which stands for a brace in a text.
-          TIGHT -> self.opener and t == "{{" and self.text.ends_with("{{")
-          NAME | CLOSER | NUM_DOT -> self.names.has(place(pos.line, pos.col))
-          TEXT -> t != "[" and t != "<"
+          Last.Tight -> self.opener and t == "{{" and self.text.ends_with("{{")
+          Last.Name | Last.Closer | Last.NumDot -> self.names.has(place(pos.line, pos.col))
+          Last.Text -> t != "[" and t != "<"
           _ -> t != "<"
         self.inner!(pos, space)
         self.text += t
         let indent2 = self.indent
         let hole = self.around(1).raw
         let base = self.base
-        self.stack.push!(Frame(kind: BRACKET, indent: indent2, base: base, raw: hole))
-        self.last = TIGHT
+        self.stack.push!(Frame(kind: Around.Bracket, indent: indent2, base: base, raw: hole))
+        self.last = Last.Tight
         self.opener = true
       a: reader.Atom -> self.atom!(pos, a)
 
@@ -397,7 +399,7 @@ struct Out:
     while self.end > self.colon and self.lines[self.end - 1].trim() == "":
       self.end -= 1
     self.line = self.end
-    self.last = CLOSER
+    self.last = Last.Closer
     self.opener = false
 
   # Adds spaces, so that all marks of a run are in one column.
@@ -446,7 +448,7 @@ struct Out:
   # Remembers a token that a rule lines up. It has just been written.
   fn note(self: inout Self, t: Str):
     let n = self.stack.len()
-    return if n < 2 or self.stack[n - 2].align != t or self.stack[n - 1].kind != GROUP
+    return if n < 2 or self.stack[n - 2].align != t or self.stack[n - 1].kind != Around.Group
     return if self.stack[n - 2].code and self.stack[n - 1].fun
     let at = self.text.len() - t.len()
     let start = line_start(self.text, at)
@@ -466,15 +468,15 @@ struct Out:
 
   fn mark(self: inout Self, pos: Pos, what: Str):
     match what:
-      "group" -> self.stack.push!(Frame(kind: GROUP))
+      "group" -> self.stack.push!(Frame(kind: Around.Group))
       "else":
         let to = self.ended
-        self.stack.push!(Frame(kind: GROUP, indent: to, other: true))
+        self.stack.push!(Frame(kind: Around.Group, indent: to, other: true))
       ",":
         let f = self.around(1)
         self.token!(pos, false, f.indent, false)
         self.text += ","
-        self.last = LOOSE
+        self.last = Last.Loose
       ":" | "!:":
         # `! :` must not become `!:`.
         let apart = what == ":" and self.op == "!"
@@ -483,7 +485,7 @@ struct Out:
         if what == "!:":
           # Blocks in its holes have to be deeper than this line, also if it continues another one.
           self.stack[self.stack.len() - 1].text = max(self.around(1).indent, self.indent)
-        self.last = LOOSE
+        self.last = Last.Loose
         self.opener = true
         if what == ":" and self.lines.len() > 0:
           self.rule = self.rules.get(place(pos.line, pos.col)).value_or(Rule())
@@ -504,8 +506,8 @@ struct Out:
     return self.operator!(pos, t) if a.kind == reader.OP
     let member = self.dot
     let space = match self.last:
-      TIGHT -> false
-      NUM_DOT -> a.kind == reader.NUM
+      Last.Tight -> false
+      Last.NumDot -> a.kind == reader.NUM
       _ -> true
     self.inner!(pos, space)
     self.text += t
@@ -529,29 +531,29 @@ struct Out:
       word = self.stack[n].thens > 0
       self.stack[n].thens -= Int(word)
     self.last = match a.kind:
-      reader.ID -> if word then LOOSE else NAME
-      reader.NUM -> NUMBER
-      reader.DIR -> LOOSE
-      _ -> TEXT
+      reader.ID -> if word then Last.Loose else Last.Name
+      reader.NUM -> Last.Number
+      reader.DIR -> Last.Loose
+      _ -> Last.Text
   fn operator(self: inout Self, pos: Pos, t: Str):
     let before = self.last
-    let after = before != TIGHT and before != LOOSE and before != NUM_DOT
+    let after = before != Last.Tight and before != Last.Loose and before != Last.NumDot
     # `last` is about the line above when an operator continues a group on a new line.
     let f = self.around(1)
-    let operand = after and f.kind == GROUP and f.begun
+    let operand = after and f.kind is Around.Group and f.begun
     let prefix = t == "$" or t == "!" or t == "@" or not operand and (t == "-" or t == "&" or t == "~")
     let tight = t == "." and self.op != "|>" or t == "?" or t == ":" or t == "," or operand and (t == "!" or t == ".." or t == "..=")
     # `.. =` must not become `..=`.
     let joins = self.op != "" and reader.operator(self.op + t, 0) > self.op.len()
-    self.inner!(pos, joins or before != TIGHT and before != NUM_DOT and not tight)
+    self.inner!(pos, joins or before != Last.Tight and before != Last.NumDot and not tight)
     self.text += t
     self.note!(t)
-    if t == "." and operand and before == NUMBER:
-      self.last = NUM_DOT
+    if t == "." and operand and before is Last.Number:
+      self.last = Last.NumDot
     else if prefix or t == "." or t == ".." or t == "..=":
-      self.last = TIGHT
+      self.last = Last.Tight
     else:
-      self.last = if t == "?" then CLOSER else LOOSE
+      self.last = if t == "?" then Last.Closer else Last.Loose
     self.dot = t == "."
     self.op = t
 
@@ -564,10 +566,10 @@ struct Out:
     if f.other and not f.begun:
       indent = f.indent
     else if not f.begun:
-      indent = around.indent + (if around.kind == BRACKET then self.prefs.indent else 0)
+      indent = around.indent + (if around.kind is Around.Bracket then self.prefs.indent else 0)
     self.token!(pos, false, indent, space)
     if not f.begun:
-      self.stack[n] = Frame(kind: GROUP, indent: self.indent, begun: true, base: self.base)
+      self.stack[n] = Frame(kind: Around.Group, indent: self.indent, begun: true, base: self.base)
   fn token(self: inout Self, pos: Pos, closer: Bool, indent: Int, space: Bool):
     if pos.line > self.line:
       let to = if self.most < 0 then indent else min(indent, self.most)
@@ -594,7 +596,7 @@ struct Out:
   # block that ends there.
   fn flush(self: inout Self, more: Bool, col: Int, indent: Int, closer: Bool):
     return if self.comments.is_empty()
-    let open = self.stack.filter(f => f.kind == BLOCK).len()
+    let open = self.stack.filter(f => f.kind is Around.Block).len()
     for c in replace(self.comments!, []):
       var to = if closer then indent + self.prefs.indent else indent
       for b in c.blocks[min(open, c.blocks.len())..]:

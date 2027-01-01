@@ -717,7 +717,7 @@ fn of_the_cap(i: look.Index, p: Pos, own: Int) -> Str:
   return "" if n == 0 or not lines[n - 1].trim().starts_with("impl ")
   let name = lines[n - 1].trim()[5..].split(" ")[0].split(".")
   for k in 0..i.defs.len():
-    if i.defs[k].kind == look.CAP and i.defs[k].name == name[name.len() - 1]:
+    if i.defs[k].kind is look.Kind.Cap and i.defs[k].name == name[name.len() - 1]:
       for d in i.defs:
         return comment(i, d.pos) if d.parent == k and d.pos != p and t[3..].split("(")[0] == d.name
   ""
@@ -734,14 +734,14 @@ fn has_type(v: View, t: Int) -> Bool:
 
 # `list_map` in the prelude is called as `map`.
 fn head_of(v: View, d: look.Def) -> Str:
-  return look.signature(v.x.l.p.funs[d.at]) if d.made and d.at >= 0 and (d.kind == look.METHOD or d.kind == look.FUN)
+  return look.signature(v.x.l.p.funs[d.at]) if d.made and d.at >= 0 and (d.kind is look.Kind.Method or d.kind is look.Kind.Fun)
   let h = head(v.i, d.pos)
   for x in ["list_", "str_", "union_", "chan_"]:
     return h.replace("fn " + x, "fn ") if d.pos.file == 0 and d.name.starts_with(x)
   h
 # What the comment of a declaration says. What a macro has made stands where the macro is named.
 fn said(v: View, d: look.Def) -> Str:
-  return comment(v.i, d.pos) if not d.made or d.kind != look.METHOD and d.kind != look.FUN
+  return comment(v.i, d.pos) if not d.made or d.kind != look.Kind.Method and d.kind != look.Kind.Fun
   let t = word_at(v.i, d.pos) else:
     return ""
   let l = v.i.line(t.pos)
@@ -750,26 +750,26 @@ fn said(v: View, d: look.Def) -> Str:
 # How a method reads in a call, without the value in front of the dot
 fn call_of(v: View, d: look.Def) -> Str:
   let how = head_of(v, d)
-  return how if d.kind != look.METHOD and not (d.pos.file == 0 and is_method(d.name))
+  return how if d.kind != look.Kind.Method and not (d.pos.file == 0 and is_method(d.name))
   let ps = help.params(how)
-  if d.kind == look.METHOD and not (not ps.is_empty() and (ps[0] == "self" or ps[0].starts_with("self:"))) then how else help.called(how)
+  if d.kind is look.Kind.Method and not (not ps.is_empty() and (ps[0] == "self" or ps[0].starts_with("self:"))) then how else help.called(how)
 # How a declaration reads, for the name at `at`
 fn described(v: View, def: Int, at: Pos) -> Str:
   let d = v.i.defs[def]
   match d.kind:
-    look.LOCAL | look.PARAM | look.GIVEN:
+    look.Kind.Local | look.Kind.Param | look.Kind.Given:
       let line = v.i.line(d.pos).trim()
       let word = match d.kind:
-        look.LOCAL -> if d.changes then "var " else "let "
-        look.GIVEN -> "with "
+        look.Kind.Local -> if d.changes then "var " else "let "
+        look.Kind.Given -> "with "
         _ -> ""
       let t = v.x.g.notes.types.get(notes.key(at)) ?? v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
       return word + d.name + ": " + shown(v, t) if has_type(v, t)
       word + d.name
-    look.TYPE -> "type parameter " + d.name
-    look.MODULE:
+    look.Kind.Type -> "type parameter " + d.name
+    look.Kind.Module:
       if d.at >= 0 then "import " + v.x.l.p.mods[d.at].name else head(v.i, d.pos)
-    look.STRUCT:
+    look.Kind.Struct:
       # With its fields
       let lines = v.i.lines[d.pos.file]
       var out = lines[d.pos.line - 1].trim()
@@ -779,7 +779,7 @@ fn described(v: View, def: Int, at: Pos) -> Str:
         if t != "" and not is_comment(t):
           out += "\n" + l
       out
-    look.CAP:
+    look.Kind.Cap:
       let lines = v.i.lines[d.pos.file]
       lines[d.pos.line - 1..look.last_line(lines, d.pos.line)].filter(l => l.trim() != "" and not is_comment(l.trim())).join("\n")
     _:
@@ -833,10 +833,10 @@ fn c_shown(v: View, c: look.FromC) -> Str:
   let d = p.mods[c.module].decls.get(c.name) else:
     return ""
   match d.kind:
-    prog.C_FUN -> cshow.function(c.name, p.c_funs[d.at])
-    prog.CONST -> cshow.constant(p.consts[d.at])
-    prog.ALIAS -> "type " + c.name + " = " + cshow.type_name(p.aliases[d.at].ty)
-    prog.STRUCT:
+    prog.Kind.CFun -> cshow.function(c.name, p.c_funs[d.at])
+    prog.Kind.Const -> cshow.constant(p.consts[d.at])
+    prog.Kind.Alias -> "type " + c.name + " = " + cshow.type_name(p.aliases[d.at].ty)
+    prog.Kind.Struct:
       let fields = p.structs[d.at].fields
       for f in fields:
         return cshow.field(f) if f.name.s == c.field
@@ -855,14 +855,14 @@ fn c_hover(v: View, c: look.FromC) -> Str:
   var out = "```water\n{c_shown(v, c)}\n```"
   let p = v.x.l.p
   let d = p.mods[c.module].decls.get(c.name)
-  if d is prog.Decl and d.kind == prog.C_FUN:
+  if d is prog.Decl and d.kind is prog.Kind.CFun:
     let why = cshow.trouble(p.c_funs[d.at])
     if why != "":
       out += "\n\nThis function cannot be called from Water: {why}."
   let at = c_place(v, c) else:
     return out
   let lines = c_lines(v, c, at)
-  let how = if d is prog.Decl and d.kind == prog.C_FUN then cshow.declaration(lines, at, c.name) else ""
+  let how = if d is prog.Decl and d.kind is prog.Kind.CFun then cshow.declaration(lines, at, c.name) else ""
   if how != "":
     out += "\n\n```c\n{how}\n```"
   let what = cshow.comment(lines, at, c_word(c))
@@ -895,7 +895,7 @@ fn c_names(v: View, module: Int, typed: Str, out: inout [Json]):
     let name = e.key
     let d = e.value
     continue if name.starts_with("__") and not typed.starts_with("__")
-    continue if d.kind == prog.C_FUN and cshow.trouble(p.c_funs[d.at]) != ""
+    continue if d.kind is prog.Kind.CFun and cshow.trouble(p.c_funs[d.at]) != ""
     let c = look.FromC(module: module, name: name)
     var what = ""
     var order = "1"
@@ -904,7 +904,7 @@ fn c_names(v: View, module: Int, typed: Str, out: inout [Json]):
       let file = mod.files.get(at.file) ?? "<"
       # What the compiler itself defines, such as `linux`
       continue if file.starts_with("<")
-      if home != "" and file.starts_with(home) and (d.kind == prog.C_FUN or driver.folder(file) == home):
+      if home != "" and file.starts_with(home) and (d.kind is prog.Kind.CFun or driver.folder(file) == home):
         order = "0"
       if not files.has(at.file):
         files.set!(at.file, c_lines(v, c, at))
@@ -912,11 +912,11 @@ fn c_names(v: View, module: Int, typed: Str, out: inout [Json]):
     if name.starts_with("_"):
       order = "2"
     let kind = match d.kind:
-      prog.C_FUN -> 3
-      prog.STRUCT -> 22
-      prog.CONST -> 21
+      prog.Kind.CFun -> 3
+      prog.Kind.Struct -> 22
+      prog.Kind.Const -> 21
       _ -> 7
-    out.push!(entry(name, kind, if d.kind == prog.STRUCT then "struct " + name else cut_doc(c_shown(v, c)), what, order))
+    out.push!(entry(name, kind, if d.kind is prog.Kind.Struct then "struct " + name else cut_doc(c_shown(v, c)), what, order))
 fn cut_doc(t: Str) -> Str:
   if t.len() > 300 then cut_text(t, 297) + "..." else t
 # The header that the program names, or nothing if it is not known where it is
@@ -1001,8 +1001,8 @@ fn hover(st: State, v: View, p: Pos) -> Json:
     how = described(v, t.def, t.pos)
     let d = v.i.defs[t.def]
     match d.kind:
-      look.LOCAL | look.PARAM | look.GIVEN | look.TYPE -> ()
-      look.MODULE:
+      look.Kind.Local | look.Kind.Param | look.Kind.Given | look.Kind.Type -> ()
+      look.Kind.Module:
         what = opening(v, d.at)
       _:
         what = "{said(v, d)}{proofs_of(v, d.pos)}".trim()
@@ -1100,7 +1100,7 @@ fn inner_value(v: View, t: Int) -> known.Known:
   known.Known(of: "", name: "value", how: "value: " + shown(v, v.x.g.ts.all[t].fields[0].ty), what: "What is inside.")
 # The prelude has some of them as functions with other parameters, which the compiler fills in.
 fn instead(v: View, d: look.Def) -> known.Known?:
-  if d.kind == look.FUN and d.pos.file == 0 then known.find("", d.name) else None
+  if d.kind is look.Kind.Fun and d.pos.file == 0 then known.find("", d.name) else None
 # A word, a type or a unit of the language
 fn word_of(v: View, t: Target, name: Str) -> known.Known?:
   let l = v.i.line(t.pos)
@@ -1137,7 +1137,7 @@ fn named_cap(v: View, name: Str) -> Str:
   return "::" + name if name == prog.FFI or name == prog.SANDBOX
   let p = v.x.l.p
   let f = p.find(p.mods.len() - 1, name, 0)
-  if f is prog.Found and f.module == 0 and f.decl.kind == prog.CAP and not limits.slots("::" + f.name).is_empty() then "::" + f.name else ""
+  if f is prog.Found and f.module == 0 and f.decl.kind is prog.Kind.Cap and not limits.slots("::" + f.name).is_empty() then "::" + f.name else ""
 
 # The first column of `known.TABLE` for a type
 fn family(v: View, t: Int) -> Str:
@@ -1176,7 +1176,7 @@ fn definition(st: State, v: View, p: Pos) -> Json:
   return c_location(v, c) if c is look.FromC
   return Json() if t.def < 0
   let d = v.i.defs[t.def]
-  if d.kind == look.MODULE:
+  if d.kind is look.Kind.Module:
     if d.at >= 0 and v.x.l.p.mods[d.at].is_c():
       let file = whole_path(c_file(v.x.l.p.mods[d.at]))
       return obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(0, 0)), m("end", point(0, 0))]))]) if file is Str
@@ -1219,7 +1219,7 @@ fn outline(v: View) -> Json:
   var top = []
   for k in 0..v.i.defs.len():
     let d = v.i.defs[k]
-    if d.pos.file == 1 and d.parent < 0 and d.kind != look.MODULE and (d.kind == look.TEST or v.i.def_at.has(notes.key(d.pos))):
+    if d.pos.file == 1 and d.parent < 0 and d.kind != look.Kind.Module and (d.kind is look.Kind.Test or v.i.def_at.has(notes.key(d.pos))):
       top.push!(symbol(v, k))
   list(top)
 fn symbol(v: View, k: Int) -> Json:
@@ -1227,25 +1227,25 @@ fn symbol(v: View, k: Int) -> Json:
   let lines = v.i.lines[1]
   let end = look.last_line(lines, d.pos.line)
   let kind = match d.kind:
-    look.FUN | look.MACRO -> 12
-    look.METHOD | look.OP -> 6
-    look.STRUCT -> 23
-    look.FIELD -> 8
-    look.CAP | look.BUNDLE -> 11
-    look.CONST -> 14
-    look.ALIAS -> 5
+    look.Kind.Fun | look.Kind.Macro -> 12
+    look.Kind.Method | look.Kind.Op -> 6
+    look.Kind.Struct -> 23
+    look.Kind.Field -> 8
+    look.Kind.Cap | look.Kind.Bundle -> 11
+    look.Kind.Const -> 14
+    look.Kind.Alias -> 5
     _ -> 12
   let start = Pos(file: 1, line: d.pos.line, col: 1)
   let last = lines[end - 1]
   var kids = []
-  if d.kind == look.STRUCT or d.kind == look.CAP or d.kind == look.ALIAS:
+  if d.kind is look.Kind.Struct or d.kind is look.Kind.Cap or d.kind is look.Kind.Alias:
     for c in 0..v.i.defs.len():
       let x = v.i.defs[c]
-      if x.parent == k and x.kind != look.TYPE and x.pos.file == 1:
+      if x.parent == k and x.kind != look.Kind.Type and x.pos.file == 1:
         kids.push!(symbol(v, c))
-  let len = if d.kind == look.TEST then 4 else look.width(d.name)
+  let len = if d.kind is look.Kind.Test then 4 else look.width(d.name)
   obj([
-    m("name", s(if d.kind == look.TEST then "test " + d.name.replace("\"", "") else (if d.name == "" then "?" else d.name))),
+    m("name", s(if d.kind is look.Kind.Test then "test " + d.name.replace("\"", "") else (if d.name == "" then "?" else d.name))),
     m("kind", n(kind)),
     m("range", obj([m("start", place(v.i, start)), m("end", point(end - 1, units(last, 1 << 40)))])),
     m("selectionRange", range(v.i, d.pos, len)),
@@ -1281,7 +1281,7 @@ fn hints(st: State, v: View, r: Json) -> Json:
   if st.hints_types:
     for d in v.i.defs:
       continue if d.pos.file != 1 or d.pos.line < from or d.pos.line > to or d.typed or d.plain
-      continue if d.kind != look.LOCAL and d.kind != look.PARAM and d.kind != look.CONST
+      continue if d.kind != look.Kind.Local and d.kind != look.Kind.Param and d.kind != look.Kind.Const
       continue if d.name == "self" or not v.i.def_at.has(notes.key(d.pos))
       let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
       continue if not has_type(v, t)
@@ -1419,11 +1419,11 @@ fn called_at(v: View, t: Target, l: Str, end: Int) -> Shape?:
   if c is look.FromC:
     let decls = p.mods[c.module].decls
     var d = decls[c.name]
-    if d.kind == prog.ALIAS:
+    if d.kind is prog.Kind.Alias:
       d = decls.get(cshow.type_name(p.aliases[d.at].ty)) ?? d
     let how = match d.kind:
-      prog.C_FUN -> c_shown(v, c)
-      prog.STRUCT -> c.name + "(" + p.structs[d.at].fields.map(cshow.field).join(", ") + ")"
+      prog.Kind.CFun -> c_shown(v, c)
+      prog.Kind.Struct -> c.name + "(" + p.structs[d.at].fields.map(cshow.field).join(", ") + ")"
       _:
         return None
     let at = c_place(v, c)
@@ -1446,9 +1446,9 @@ fn called_at(v: View, t: Target, l: Str, end: Int) -> Shape?:
     let whole = help.path_before(l, end)
     if whole.contains("."):
       let f = p.find(p.mods.len() - 1, whole, 0)
-      let k = if f is prog.Found and f.decl.kind == prog.FUN then v.i.fun_def(p, f.decl.at) else -1
+      let k = if f is prog.Found and f.decl.kind is prog.Kind.Fun then v.i.fun_def(p, f.decl.at) else -1
       return if k < 0 then value_shape(v, name, v.x.g.notes.types.get(notes.key(t.pos)) ?? -1) else called_at(v, Target(pos: t.pos, len: t.len, def: k), l, end)
-    let m = v.i.defs.position(d => d.kind == look.MACRO and d.name == name)
+    let m = v.i.defs.position(d => d.kind is look.Kind.Macro and d.name == name)
     return shape_of(head_of(v, v.i.defs[m]), comment(v.i, v.i.defs[m].pos)) if m is Int
     # A field with a function
     return value_shape(v, name, v.x.g.notes.types.get(notes.key(t.pos)) ?? -1)
@@ -1457,9 +1457,9 @@ fn called_at(v: View, t: Target, l: Str, end: Int) -> Shape?:
   return shape_of(own.how, own.what) if own is known.Known
   let what = said(v, d)
   match d.kind:
-    look.LOCAL | look.PARAM:
+    look.Kind.Local | look.Kind.Param:
       value_shape(v, d.name, v.x.g.notes.types.get(notes.key(t.pos)) ?? v.x.g.notes.types.get(notes.key(d.pos)) ?? -1)
-    look.FUN | look.METHOD | look.OP | look.MACRO:
+    look.Kind.Fun | look.Kind.Method | look.Kind.Op | look.Kind.Macro:
       var out = shape_of(call_of(v, d), what)
       out.module = module_of(v, d.pos.file)
       # A parameter on a line of its own can have an explanation there.
@@ -1469,10 +1469,10 @@ fn called_at(v: View, t: Target, l: Str, end: Int) -> Shape?:
             if out.params[i].name == x.name.s:
               out.params[i].what = comment(v.i, x.name.pos)
       out
-    look.STRUCT -> struct_shape(v, d, d.name, what)
-    look.ALIAS:
+    look.Kind.Struct -> struct_shape(v, d, d.name, what)
+    look.Kind.Alias:
       let f = look.follow(p, p.find(p.mods.len() - 1, help.path_before(l, end), 0))?
-      return None if f.decl.kind != prog.STRUCT
+      return None if f.decl.kind != prog.Kind.Struct
       let q = v.i.heads.get(str(f.module) + " " + f.name)?
       let k = v.i.def_of(q)
       return None if k < 0
@@ -1508,8 +1508,8 @@ fn params_of(v: View, d: look.Def) -> [ast.Param]:
   let p = v.x.l.p
   return [] if d.at < 0
   match d.kind:
-    look.FUN | look.METHOD -> p.funs[d.at].params
-    look.OP:
+    look.Kind.Fun | look.Kind.Method -> p.funs[d.at].params
+    look.Kind.Op:
       for f in p.caps[d.at].funs:
         return f.params if f.name.s == d.name
       []
@@ -1566,7 +1566,7 @@ fn values(v: View, module: Int, of: Str, out: inout [Json]):
     return
   let names = p.names_in(f)
   # A group of errors is no choice.
-  let q = v.i.heads.get(str(f.module) + " " + f.name) ?? (if f.decl.kind == prog.ALIAS then p.aliases[f.decl.at].name.pos else Pos())
+  let q = v.i.heads.get(str(f.module) + " " + f.name) ?? (if f.decl.kind is prog.Kind.Alias then p.aliases[f.decl.at].name.pos else Pos())
   return if names.is_empty() or not v.i.line(q).trim().starts_with("enum ")
   let me = p.mods.len() - 1
   var of = f.name
@@ -1599,7 +1599,7 @@ fn spots(v: View, def: Int, file: Int, whole: Bool) -> [look.Ref]:
       out.push!(r)
   out
 fn is_inner(d: look.Def) -> Bool:
-  d.kind == look.LOCAL or d.kind == look.PARAM or d.kind == look.GIVEN or d.kind == look.TYPE or d.kind == look.MODULE
+  d.kind is look.Kind.Local or d.kind is look.Kind.Param or d.kind is look.Kind.Given or d.kind is look.Kind.Type or d.kind is look.Kind.Module
 
 fn highlights(v: View, p: Pos) -> Json:
   let t = target(v.i, p) else:
@@ -1661,9 +1661,9 @@ fn renamed(st: State, v: View, p: Pos) -> Target | Str:
   let home = v.x.l.sources[d.pos.file].path
   return "`{d.name}` belongs to the standard library" if not home.starts_with("/") or is_std(st, home)
   return "`self` cannot have another name" if d.name == "self"
-  if d.kind == look.MODULE and not v.i.line(d.pos).contains(" as "):
+  if d.kind is look.Kind.Module and not v.i.line(d.pos).contains(" as "):
     return "this is the name of a file; `import ... as name` gives it another one here"
-  return "a macro made this name" if not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
+  return "a macro made this name" if not v.i.def_at.has(notes.key(d.pos)) or d.kind is look.Kind.Test
   t
 fn rename(st: State, v: View, p: Pos, new: Str) -> Json | Str:
   let t = match renamed(st, v, p):
@@ -1687,7 +1687,7 @@ fn rename(st: State, v: View, p: Pos, new: Str) -> Json | Str:
       continue if done.has(k)
       done.set!(k, true)
       # `User(name)` in a pattern is the field and the variable in one.
-      let is_field = r.both >= 0 and f.i.defs[r.def].kind == look.FIELD
+      let is_field = r.both >= 0 and f.i.defs[r.def].kind is look.Kind.Field
       let to = if r.both < 0 then new else (if is_field then new + ": " + old else old + ": " + new)
       edits.push!(obj([m("range", range(f.i, r.pos, t.len)), m("newText", s(to))]))
     out.push!(m(f.uri, list(edits)))
@@ -1796,28 +1796,28 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
     let first = look.first_line(v.i.lines[1], at.line)
     for d in 0..v.i.defs.len():
       let x = v.i.defs[d]
-      if x.pos.file == 1 and x.pos.line >= first and x.pos.line < at.line and is_inner(x) and not x.made and x.kind != look.MODULE:
+      if x.pos.file == 1 and x.pos.line >= first and x.pos.line < at.line and is_inner(x) and not x.made and x.kind != look.Kind.Module:
         scope.push!(d)
   for i in 0..scope.len():
     let d = v.i.defs[scope[scope.len() - 1 - i]]
     continue if seen.has(d.name)
     seen.set!(d.name, true)
     let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
-    continue if want != help.Wanted.Value and (want != help.Wanted.Type or d.kind != look.TYPE) or opens and not (t >= 0 and v.x.g.ts.is_cap(t))
-    out.push!(entry(d.name, if d.kind == look.TYPE then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
-    if paths and d.kind != look.TYPE and has_type(v, t):
+    continue if want != help.Wanted.Value and (want != help.Wanted.Type or d.kind != look.Kind.Type) or opens and not (t >= 0 and v.x.g.ts.is_cap(t))
+    out.push!(entry(d.name, if d.kind is look.Kind.Type then 25 else 6, if has_type(v, t) then shown(v, t) else "", "", "0"))
+    if paths and d.kind != look.Kind.Type and has_type(v, t):
       paths_of(v, d.name, t, 1, out!)
   return list(out) if opens
   for d in v.i.defs:
-    continue if d.pos.file > 1 or d.parent >= 0 or is_inner(d) and d.kind != look.MODULE or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind == look.TEST
-    continue if d.kind == look.TYPE or d.pos.file == 0 and (d.kind == look.CONST or is_helper(d.name))
+    continue if d.pos.file > 1 or d.parent >= 0 or is_inner(d) and d.kind != look.Kind.Module or seen.has(d.name) or not v.i.def_at.has(notes.key(d.pos)) or d.kind is look.Kind.Test
+    continue if d.kind is look.Kind.Type or d.pos.file == 0 and (d.kind is look.Kind.Const or is_helper(d.name))
     continue if not belongs(d, want) or d.pos.file == 0 and d.name.starts_with("Ffi")
     seen.set!(d.name, true)
     let own = instead(v, d)
     out.push!(if own is known.Known then known_entry(own, 3, "3") else declared(v, d, if d.pos.file == 1 then "1" else "3"))
   # Macros of imported modules go by their plain names.
   for d in v.i.defs:
-    if d.kind == look.MACRO and d.pos.file > 1 and not seen.has(d.name) and belongs(d, want):
+    if d.kind is look.Kind.Macro and d.pos.file > 1 and not seen.has(d.name) and belongs(d, want):
       seen.set!(d.name, true)
       out.push!(declared(v, d, "2"))
   if want is help.Wanted.Cap:
@@ -1851,9 +1851,9 @@ fn known_entry(k: known.Known?, kind: Int, order: Str) -> Json:
 # Whether a declaration can stand where a type, a capability or an attribute is wanted. A module leads to all of them.
 fn belongs(d: look.Def, want: help.Wanted) -> Bool:
   match want:
-    help.Wanted.Cap -> d.kind == look.CAP or d.kind == look.BUNDLE or d.kind == look.MODULE
-    help.Wanted.Type -> d.kind == look.STRUCT or d.kind == look.ALIAS or d.kind == look.MODULE
-    help.Wanted.Attribute -> d.kind == look.MACRO
+    help.Wanted.Cap -> d.kind is look.Kind.Cap or d.kind is look.Kind.Bundle or d.kind is look.Kind.Module
+    help.Wanted.Type -> d.kind is look.Kind.Struct or d.kind is look.Kind.Alias or d.kind is look.Kind.Module
+    help.Wanted.Attribute -> d.kind is look.Kind.Macro
     _ -> true
 fn in_comment(t: Str) -> Bool:
   t.trim().starts_with("# ") or t.trim() == "#" or t.contains("  # ")
@@ -1874,18 +1874,18 @@ fn is_helper(name: Str) -> Bool:
 
 fn declared(v: View, d: look.Def, order: Str) -> Json:
   let kind = match d.kind:
-    look.FUN | look.MACRO -> 3
-    look.METHOD | look.OP -> 2
-    look.STRUCT -> 22
-    look.FIELD -> 5
-    look.CAP | look.BUNDLE -> 8
-    look.CONST -> 21
-    look.MODULE -> 9
+    look.Kind.Fun | look.Kind.Macro -> 3
+    look.Kind.Method | look.Kind.Op -> 2
+    look.Kind.Struct -> 22
+    look.Kind.Field -> 5
+    look.Kind.Cap | look.Kind.Bundle -> 8
+    look.Kind.Const -> 21
+    look.Kind.Module -> 9
     _ -> 7
-  entry(d.name + (if changes(v, d) then "!" else ""), kind, call_of(v, d), if d.kind == look.MODULE then opening(v, d.at) else said(v, d), order)
+  entry(d.name + (if changes(v, d) then "!" else ""), kind, call_of(v, d), if d.kind is look.Kind.Module then opening(v, d.at) else said(v, d), order)
 # Whether a call needs a `!`
 fn changes(v: View, d: look.Def) -> Bool:
-  return false if d.kind != look.METHOD or d.at < 0
+  return false if d.kind != look.Kind.Method or d.at < 0
   let ps = v.x.l.p.funs[d.at].params
   not ps.is_empty() and ps[0].name.s == "self" and ps[0].mode == ast.INOUT
 fn members(v: View, t: Int, out: inout [Json]):
@@ -1938,7 +1938,7 @@ fn members(v: View, t: Int, out: inout [Json]):
         for name in p.mods[0].decls.keys():
           let d = p.mods[0].decls[name]
           # What takes no value is no method.
-          if name.starts_with(head) and not (d.kind == prog.FUN and p.funs[d.at].params.is_empty()):
+          if name.starts_with(head) and not (d.kind is prog.Kind.Fun and p.funs[d.at].params.is_empty()):
             let how = look.member_pos(v.x, t, name[head.len()..])
             if how is Pos:
               out.push!(entry(name[head.len()..], 2, method_head(v, how), comment(v.i, how), "1"))
@@ -2001,12 +2001,12 @@ fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json]):
     let has_fakes = p.mods[m].name == "std.test" and p.marks.has(prog.FAKES)
     if has_fakes and not caps:
       for x in prog.STANDS:
-        let k = v.i.defs.position(d => d.name == x.fake and d.kind == look.STRUCT)
+        let k = v.i.defs.position(d => d.name == x.fake and d.kind is look.Kind.Struct)
         let what = if k is Int then "\n\n" + comment(v.i, v.i.defs[k].pos) else ""
         out.push!(entry(x.name, 5, x.name + ": " + x.fake, "What this test gets for `cap {x.path}`." + what, "0"))
     for d in v.i.defs:
       continue if has_fakes and prog.STANDS.any(x => d.name == "new_" + x.name)
-      if d.pos.file == v.x.l.homes[m] and d.parent < 0 and d.kind != look.MODULE and d.kind != look.TEST and d.kind != look.MACRO and (not caps or d.kind == look.CAP or d.kind == look.BUNDLE):
+      if d.pos.file == v.x.l.homes[m] and d.parent < 0 and d.kind != look.Kind.Module and d.kind != look.Kind.Test and d.kind != look.Kind.Macro and (not caps or d.kind is look.Kind.Cap or d.kind is look.Kind.Bundle):
         # What a module of the library does not explain is mostly for itself.
         let own = p.mods[m].name.starts_with("std.") and comment(v.i, d.pos) == ""
         out.push!(declared(v, d, if own then "2" else "0"))
@@ -2014,13 +2014,13 @@ fn statics(v: View, before: Str, typed: Str, caps: Bool, out: inout [Json]):
   let named = p.find(me, name, 0)
   let f = look.follow(p, named)
   if f is prog.Found:
-    if f.decl.kind == prog.STRUCT:
+    if f.decl.kind is prog.Kind.Struct:
       for g in p.structs[f.decl.at].funs.values():
         let x = p.funs[g]
         if x.params.is_empty() or x.params[0].name.s != "self":
           add_fun(v, g, "0", out!)
   if named is prog.Found:
-    if named.decl.kind == prog.ALIAS:
+    if named.decl.kind is prog.Kind.Alias:
       for g in p.aliases[named.decl.at].funs.values():
         let ps = p.funs[g].params
         if ps.is_empty() or ps[0].name.s != "self":

@@ -28,30 +28,31 @@ const CALL = "main.main(screen_view)"
 const CANVAS = "canvas::Canvas"
 const NO_CANVAS = "the system has no `cap Canvas` to give to `main`; bind it with `with`"
 fn main(io: cap Stdio, fs: cap Fs, env: cap Env, inner: cap Proc, rand: cap Rand, clock: cap Clock) -> Int:
+  with fs
   # The compiler builds and starts the programs of macros with the tools of a computer. Here the backend for pages takes their place, and the
   # worker around this program runs the result, which reaches nothing but its input and output.
   with proc = Proc:
-    fn capture(command: [Str], input: Str) -> Output | ProcError:
-      match make(command, fs):
+    fn capture(command, input):
+      match make(command):
         e: IoError -> Output(code: 1, out: "", err: e.msg)
         _ -> Output(code: 0, out: "", err: "")
-    fn run(command: [Str]) -> Int | ProcError:
+    fn run(command):
       inner.run(command)
-    fn start(command: [Str]) -> Child | ProcError:
+    fn start(command):
       inner.start(command)
-    fn send(c: Child, data: Str) -> () | ProcError:
+    fn send(c, data):
       inner.send(c, data)
-    fn receive(c: Child, max: Int, ns: Duration) -> Str? | ProcError:
+    fn receive(c, max, ns):
       inner.receive(c, max, ns)
-    fn stop(c: Child) -> Int:
+    fn stop(c):
       inner.stop(c)
-    fn exit(code: Int) -> Never:
+    fn exit(code):
       inner.exit(code)
   run()
 
 # What `driver.build` asks for: `ir SOURCE OBJECT` for the program, `cc -c -o OBJECT SOURCE` for the runtime, which is in the page already, and
 # `cc -o PROGRAM OBJECT ...` at the end.
-fn make(command: [Str], fs: cap Fs) -> () | IoError:
+fn make(command: [Str]) -> () | IoError:
   if command[0] == "ir":
     return driver.write(command[2], wasm.translate(driver.read(command[1])?)?.text())
   let made = command[max(command.len() - 2, 0)]
@@ -72,7 +73,7 @@ fn run(io: cap Stdio, sys: cap driver.System) -> Int:
   var g = x.g
   let ts = asked(g!, x.l.p)
   let draws = ts is [Asked] and not ts.filter(a => g.ts.all[a.t].id == CANVAS).is_empty()
-  let errors = x.g.notes.errors.filter(e => not (draws and e.msg == NO_CANVAS))
+  let errors = x.g.notes.errors.filter e => not (draws and e.msg == NO_CANVAS)
   var said = ""
   for e in errors:
     said += x.l.show(e) + "\n"
@@ -91,10 +92,10 @@ fn run(io: cap Stdio, sys: cap driver.System) -> Int:
   var out = [lsp.m("said", lsp.s(said))]
   # A text with errors may not say what `main` takes. Then the page keeps what it knew.
   if ts is [Asked]:
-    out.push!(lsp.m("caps", lsp.list(ts.map(a => lsp.list([lsp.s(a.name), lsp.s(g.ts.show(a.t))])))))
-    let nets = ts.filter(a => g.ts.all[a.t].id == "::Net").map(a => g.ts.all[a.t].limits)
+    out.push!(lsp.m("caps", lsp.list(ts.map a => lsp.list([lsp.s(a.name), lsp.s(g.ts.show(a.t))]))))
+    let nets = ts.filter(a => g.ts.all[a.t].id == "::Net").map a => g.ts.all[a.t].limits
     out.push!(lsp.m("listens", lsp.b(may(nets, "listen", []))))
-    out.push!(lsp.m("refused", lsp.list(args[1..].filter(a => not reaches(nets, a)).map(a => lsp.s(a)))))
+    out.push!(lsp.m("refused", lsp.list(args[1..].filter(a => not reaches(nets, a)).map a => lsp.s(a))))
   io.print(lsp.obj(out).write())
   0
 
@@ -110,7 +111,7 @@ fn reaches(nets: [[limits.Limit]], address: Str) -> Bool:
   return may(nets, "connect", [host[0..at], host[at + 1..]]) if at >= 0
   may(nets, "connect", [host, "443"]) or may(nets, "connect", [host, "80"])
 
-fn answer(st: lsp.State, what: Str, row: Int, unit: Int, sys: cap driver.System) -> json.Json:
+fn answer(st: lsp.State, what: Str, row: Int, unit: Int) -> json.Json:
   let text = st.docs[MAIN].text
   return lsp.completion(st, MAIN, row, unit, text, false) if what == "complete"
   if what == "sign":
@@ -124,7 +125,7 @@ fn answer(st: lsp.State, what: Str, row: Int, unit: Int, sys: cap driver.System)
   lsp.hover(st, v, lsp.pos_in(v.i, 1, lsp.point(row, unit)))
 
 fn translate(root: Str, sys: cap driver.System) -> () | IoError:
-  let code = driver.compile(root, gen.MAIN, true, driver.NO_INFO, [], 1.s)?.code
+  let code = driver.compile(root, gen.Entry.Main, true, driver.Info.No, [], 1.s)?.code
   let _ = sys.fs.write(PROGRAM, wasm.translate(code)?.text())
   ()
 # For `main(a: cap Stdio, view: cap canvas.Canvas) -> Int`, that `main` takes the network and `a`, and returns the same.
@@ -145,7 +146,7 @@ fn screened(g: inout emit.Gen, p: prog.Prog, sys: cap driver.System) -> () | IoE
     let parts = g.ts.caps(t)
     given.push!("p{i}")
     if g.ts.kind(t) == types.CAPS:
-      let names = parts.map(c => g.ts.show(c)[4..g.ts.show(c).len()])
+      let names = parts.map c => g.ts.show(c)[4..g.ts.show(c).len()]
       return IoError(msg: "here, `main` takes the canvas by itself and not in a bundle") if parts.map(c => g.ts.all[c].id).contains(CANVAS)
       bundles += "cap P{i} = {names.join(" + ")}\n"
       params.push!("p{i}: cap P{i}")
@@ -172,7 +173,7 @@ struct Asked:
   t: Int
 fn asked(g: inout emit.Gen, p: prog.Prog) -> [Asked]?:
   let m = p.mods.len() - 1
-  return None if m < 0 or not p.mods[m].decls.has("main") or p.mods[m].decls["main"].kind != prog.FUN
+  return None if m < 0 or not p.mods[m].decls.has("main") or p.mods[m].decls["main"].kind != prog.Kind.Fun
   let f = p.funs[p.mods[m].decls["main"].at]
   let ps = gen.param_types(g!, p, f, types.Env(module: m)) else(_):
     return None

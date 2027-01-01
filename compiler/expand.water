@@ -158,16 +158,18 @@ fn plain(n: Node) -> Node:
 
 # Two variables can have the same name if one of them comes from a macro. Only the expansion knows them apart, so the one from the
 # macro gets a number here.
-const NONE = 0  # a word of the language, a member or a label
-const USE = 1
-const BIND = 2
+enum Role:
+  No  # a word of the language, a member or a label
+  Use
+  Bind
 
 # Where a group stands
-const PLAIN = 0
-const PARAMS = 1
-const PATTERN = 2  # each name in it is a new variable
-const ARGS = 3
-const LINE = 4
+enum Where:
+  Plain
+  Params
+  Pattern  # each name in it is a new variable
+  Args
+  Line
 
 struct Seen:
   text: Str
@@ -194,7 +196,7 @@ fn renamed(ns: [Node]) -> [Node]:
 fn numbered(ns: [Node]) -> [Node]:
   var seen: [Seen] = []
   for n in ns:
-    look(n, LINE, seen!)
+    look(n, Where.Line, seen!)
   var new = Map<Str, Str>()
   var taken = Map<Str, Bool>()
   for s in seen:
@@ -212,22 +214,22 @@ fn numbered(ns: [Node]) -> [Node]:
     new.set!(key, "{s.text}_{k}")
     taken.set!("{s.text}_{k}", true)
   return ns if new.is_empty()
-  ns.map n => rename(n, LINE, new)
-fn look(n: Node, where: Int, into: inout [Seen]):
+  ns.map n => rename(n, Where.Line, new)
+fn look(n: Node, where: Where, into: inout [Seen]):
   for i in 0..n.kids.len():
     let k = n.kids[i]
     if k.kind == reader.ID:
       let r = role(n.kids, i, where)
-      if r != NONE:
-        into.push!(Seen(text: k.text, mark: k.mark, binds: r == BIND))
+      if r != Role.No:
+        into.push!(Seen(text: k.text, mark: k.mark, binds: r is Role.Bind))
     else if not k.is_atom():
       look(k, if n.kind == reader.GROUP then inside(n.kids, i, where) else where, into!)
-fn rename(n: Node, where: Int, new: Map<Str, Str>) -> Node:
+fn rename(n: Node, where: Where, new: Map<Str, Str>) -> Node:
   var out = n
   for i in 0..n.kids.len():
     let k = n.kids[i]
     if k.kind == reader.ID:
-      if role(n.kids, i, where) != NONE:
+      if role(n.kids, i, where) != Role.No:
         out.kids[i].text = new.get("{k.text} {k.mark}") ?? k.text
     else if not k.is_atom():
       out.kids[i] = rename(k, if n.kind == reader.GROUP then inside(n.kids, i, where) else where, new)
@@ -236,32 +238,32 @@ fn is_word(ns: [Node], i: Int, text: Str) -> Bool:
   i >= 0 and i < ns.len() and ns[i].text == text
 fn arrow(ns: [Node]) -> Int:
   reader.last(ns) n => n.is_op("->")
-fn role(ns: [Node], i: Int, where: Int) -> Int:
-  return NONE if parser.is_reserved(ns[i].text) or is_word(ns, i - 1, ".")
+fn role(ns: [Node], i: Int, where: Where) -> Role:
+  return Role.No if parser.is_reserved(ns[i].text) or is_word(ns, i - 1, ".")
   let labels = i == 0 and is_word(ns, 1, ":")
-  return BIND if where == PATTERN or where == PARAMS and (labels or i == ns.len() - 1 and i < 2) or is_word(ns, i + 1, "=>")
-  return NONE if where == ARGS and labels
-  if where == LINE and labels:
+  return Role.Bind if where is Where.Pattern or where is Where.Params and (labels or i == ns.len() - 1 and i < 2) or is_word(ns, i + 1, "=>")
+  return Role.No if where is Where.Args and labels
+  if where is Where.Line and labels:
     # `n: Int -> ...` in a `match`, and otherwise a field
-    return if arrow(ns) > 0 or ns[ns.len() - 1].kind == reader.BLOCK then BIND else NONE
+    return if arrow(ns) > 0 or ns[ns.len() - 1].kind == reader.BLOCK then Role.Bind else Role.No
   match ns[max(i - 1, 0)].text:
-    "let" | "var" | "for" -> if i > 0 then BIND else USE
+    "let" | "var" | "for" -> if i > 0 then Role.Bind else Role.Use
     # `with a, b` opens what is there.
-    "with" -> if i > 0 and (is_word(ns, i + 1, "=") or is_word(ns, i + 1, ":")) then BIND else USE
-    "fn" | "struct" | "cap" -> if i > 0 then NONE else USE
-    _ -> USE
+    "with" -> if i > 0 and (is_word(ns, i + 1, "=") or is_word(ns, i + 1, ":")) then Role.Bind else Role.Use
+    "fn" | "struct" | "cap" -> if i > 0 then Role.No else Role.Use
+    _ -> Role.Use
 # Where the groups of node `i` stand
-fn inside(ns: [Node], i: Int, where: Int) -> Int:
+fn inside(ns: [Node], i: Int, where: Where) -> Where:
   match ns[i].kind:
-    reader.BLOCK | reader.GROUP -> LINE
+    reader.BLOCK | reader.GROUP -> Where.Line
     reader.PARENS:
-      return PARAMS if is_word(ns, i - 1, "fn") or is_word(ns, i - 2, "fn") or is_word(ns, i - 2, "macro") or is_word(ns, i + 1, "=>")
-      return PATTERN if is_word(ns, i - 1, "else") and i + 1 < ns.len() and ns[i + 1].kind == reader.BLOCK
-      return PATTERN if is_word(ns, i - 1, "let") or is_word(ns, i - 1, "var") or is_word(ns, i - 1, "for")
+      return Where.Params if is_word(ns, i - 1, "fn") or is_word(ns, i - 2, "fn") or is_word(ns, i - 2, "macro") or is_word(ns, i + 1, "=>")
+      return Where.Pattern if is_word(ns, i - 1, "else") and i + 1 < ns.len() and ns[i + 1].kind == reader.BLOCK
+      return Where.Pattern if is_word(ns, i - 1, "let") or is_word(ns, i - 1, "var") or is_word(ns, i - 1, "for")
       # `Html(text) -> ...`
-      return PATTERN if where == LINE and i < arrow(ns) and ns[0].kind == reader.ID and not parser.is_reserved(ns[0].text)
-      ARGS
-    _ -> PLAIN
+      return Where.Pattern if where is Where.Line and i < arrow(ns) and ns[0].kind == reader.ID and not parser.is_reserved(ns[0].text)
+      Where.Args
+    _ -> Where.Plain
 
 # ---- code
 
