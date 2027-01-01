@@ -1,0 +1,88 @@
+# The search for many texts at once in `std.regex`, against the plain way, with texts of every length and at every place
+import std.random
+import std.regex
+import std.regex_needle as needle
+import std.regex_words as words
+
+# Where the first of the texts begins, or -1
+fn plain(texts: [[Int]], s: Str, from: Int) -> Int:
+  for i in from..s.len():
+    for t in texts:
+      var k = 0
+      while k < t.len() and i + t.len() <= s.len() and words.fits(t[k], Int(s[i + k])):
+        k += 1
+      return i if k == t.len()
+  -1
+
+# Letters of `size` bytes each
+fn letters(r: inout random.Rng, n: Int, of: Str, size: Int) -> Str:
+  var out = ""
+  for _ in 0..n:
+    let i = size * r.below!(of.len() / size)
+    out += of[i..i + size]
+  out
+
+fn main(io: cap Stdio) -> () | regex.RegexError:
+  var r = random.Rng(state: 7)
+  var searches = 0
+  var found = 0
+  var crowded = 0
+  var refused = 0
+  for round in 0..3000:
+    # Units with one byte, with both cases, and with a range, and letters with two bytes, whose keys are not next to each other
+    let wide = round % 4 == 3
+    let kind = if wide then 0 else [0, needle.FOLD, 3 * needle.WIDE][r.below!(3)]
+    let all = if wide then "жшщфцэюъыё" else "qjzxkvbwpy"
+    let size = if wide then 2 else 1
+    let shortest = 1 + r.below!(4)
+    var texts: [[Int]] = []
+    var shown: [Str] = []
+    for _ in 0..2 + r.below!(if round % 4 == 0 then 60 else 6):
+      let extra = shortest + r.below!(5)
+      let t = letters(r!, extra, all, size)
+      shown.push!(t)
+      var units: [Int] = []
+      for i in 0..t.len():
+        units.push!(Int(t[i]) + kind)
+      texts.push!(units)
+    let w = words.new(texts)
+    if w == "":
+      refused += 1
+      continue
+    let before = Int(w[words.BEFORE])
+    # Few letters of the texts, or many, so that some are there by half
+    let rest = [if wide then "аеиотн" else " etao", if wide then "аеиотнжш" else " etaoinqj", all][r.below!(3)]
+    let long = r.below!(if round % 16 == 0 then 9000 else 300)
+    var s = letters(r!, long, rest, size)
+    if r.below!(3) > 0:
+      let end = r.below!(40)
+      s += shown[r.below!(shown.len())]
+      s += letters(r!, end, rest, size)
+    if kind == needle.FOLD:
+      s = s.upper()
+    var from = r.below!(20)
+    for _ in 0..5:
+      break if from > s.len()
+      let i = words.find(w, s, from)
+      let want = plain(texts, s, from)
+      searches += 1
+      if i == words.CROWDED:
+        crowded += 1
+        break
+      assert(i < 0) == (want < 0)
+      break if i < 0
+      found += 1
+      # The first one begins there or up to `before` bytes earlier, and none before that.
+      assert want <= i and i - before <= want
+      from = i + 1
+  io.print("{searches} searches, {found} found, {crowded} given up, {refused} lists refused")
+
+  # In a pattern, with everything around the words that can move the start of a match
+  let s = "-".repeat(300) + "Alpha7 bravo charlie8 " + ".".repeat(5000) + "xbravo9 alpha1"
+  for p in ["alpha|bravo|charlie", "(?i)(alpha|bravo|charlie)\\d", "\\b(?:alpha|bravo|charlie)\\d", "\\w(?:alpha|bravo|charlie)", "(?:alpha|bravo|charlie)$", "zulu|yankee|x-ray"]:
+    let re = regex.compile(p)?
+    io.print("{p}: {re.matches(s)} {re.all(s).map(m => "{m.from} {m.text}")}")
+  let t = "-".repeat(300) + "Шмель и " + ".".repeat(5000) + "шмель, жук, ЖУК"
+  for p in ["шмель|жук|муха", "(?u)(?i)(?:шмель|жук|муха)\\b"]:
+    let re = regex.compile(p)?
+    io.print("{p}: {re.all(t).map(m => "{m.from} {m.text}")}")

@@ -28,6 +28,7 @@
 import std.regex_engine as engine
 import std.regex_needle as needle
 import std.regex_syntax as syntax
+import std.regex_words as words
 
 # `at` counts the characters of the pattern before the mistake.
 error RegexError:
@@ -168,9 +169,11 @@ fn built(p: syntax.Pattern) -> Regex | RegexError:
   Regex(code: code)
 
 const EXACT = 1  # the needle is the whole pattern
-const LEADS = 2  # each match begins with the needle
+const LEADS = 2  # each match begins with a needle
 const ODD = 4  # it may match nothing between the bytes of a character
-const HEADER = 28  # numbers at the start
+const WORD_RANGES = 27
+const MANY = 28
+const HEADER = 29  # numbers at the start
 
 # In a table, an entry is 0 if no match can follow, and else where the next state's row begins, plus HIT if a match ends (or starts)
 # before this byte.
@@ -183,13 +186,15 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   let small = n.states.len() <= TABLED and back.states.len() <= TABLED and back.states.len() > 0 and not n.unicode_words
   let ahead = if small then table(n, false) else None
   let behind = if ahead is engine.Dfa then table(back, true) else None
-  let need = needle.required(p.tree)
+  # If a match can only be at the start, the rest of the text says nothing.
+  let need: [[Int]] = if only_first(p.tree) then [] else needle.required(p.tree)
   let only: [Int] = if need.len() == 1 then need[0] else []
-  let lead = leading(p.tree)
+  # Several texts, of which every match contains one
+  let many = if need.len() > 1 then words.new(need) else ""
   var flags = 0
   if p.names.len() == 1 and only.len() > 0 and needle.fixed(p.tree) == only:
     flags |= EXACT
-  if only.len() > 0 and lead.len() >= only.len() and lead[0..only.len()] == only:
+  if need.len() > 0 and leads(p.tree, need):
     flags |= LEADS
   if n.places and engine.may_be_empty(p.tree):
     flags |= ODD
@@ -201,6 +206,8 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
   var out: [U8] = []
   for x in only:
     put(out!, x, 4)
+  for i in 0..many.len():
+    out.push!(many[i])
   if ahead is engine.Dfa and behind is engine.Dfa:
     for d in [ahead, behind]:
       head.push!(d.width)
@@ -223,9 +230,10 @@ fn write(p: syntax.Pattern) -> Str | engine.TooBig:
     for r in n.words:
       put(out!, r.lo, 4)
       put(out!, r.hi, 4)
-  while head.len() < HEADER - 1:
+  while head.len() < WORD_RANGES:
     head.push!(0)
   head.push!(n.words.len())
+  head.push!(many.len())
   var start: [U8] = []
   for x in head:
     put(start!, x, 4)
@@ -255,6 +263,28 @@ fn leading(n: syntax.Node) -> [Int]:
     break if f.is_empty()
     out.append!(f)
   out
+
+# Whether each match begins where the text does
+fn only_first(n: syntax.Node) -> Bool:
+  match n.kind:
+    syntax.LOOK -> n.n == syntax.START
+    syntax.GROUP -> only_first(n.kids[0])
+    syntax.ANY -> n.kids.all(only_first)
+    syntax.ALL -> n.kids.len() > 0 and only_first(n.kids[0])
+    _ -> false
+# Whether each match begins with one of these
+fn leads(n: syntax.Node, need: [[Int]]) -> Bool:
+  match n.kind:
+    syntax.GROUP -> leads(n.kids[0], need)
+    syntax.ANY -> n.kids.all k => leads(k, need)
+    _:
+      let first = leading(n)
+      return true if need.any x => first.len() >= x.len() and first[0..x.len()] == x
+      if n.kind == syntax.ALL and n.kids.len() > 0:
+        # What only looks at the place before it takes nothing.
+        for k in n.kids:
+          return leads(k, need) if k.kind != syntax.LOOK
+      false
 
 fn put(out: inout [U8], n: Int, bytes: Int):
   for k in 0..bytes:
@@ -300,6 +330,8 @@ struct Plan:
   ahead: Table
   behind: Table
   needle: [needle.Needle] = []  # one or none
+  many: Int = 0  # where in `code` the words for `words.find` begin and end. 0 without them.
+  many_end: Int = 0
   states: Int = 0  # of the automaton for groups, which begins at `at`, if there are tables
   at: Int = 0
   nfa: engine.Nfa = engine.Nfa()
@@ -333,6 +365,10 @@ struct Plan:
         return true
       if self.flags & LEADS != 0:
         from = w.needle
+    else if self.many > 0 and not w.crowded:
+      return false if not self.has_words(code, w!, text, from)
+      if self.flags & LEADS != 0 and not w.crowded:
+        from = max(from, w.needle - Int(code[self.many + words.BEFORE]))
     if self.ahead.width > 0:
       let end = ends(code, self.ahead, w!, text, from, false)
       return false if end < 0
@@ -433,13 +469,30 @@ struct Plan:
       w.needle = if i < 0 then text.len() + 1 else i
     w.needle <= text.len()
 
+  # The same for several texts. `needle` is then a place in the first one.
+  fn has_words(self, code: Str, w: inout Work, text: Str, from: Int) -> Bool:
+    if w.needle < from:
+      let i = words.find(code[self.many..self.many_end], text, from)
+      w.needle = if i < 0 then text.len() + 1 else i
+      # If they are everywhere, the search for them only takes time.
+      w.tries += 1
+      w.passed += w.needle - from
+      # Where a match does not begin with one of them, finding one saves nothing.
+      let gap = if self.flags & LEADS != 0 then 64 else 4096
+      w.crowded = i == words.CROWDED or w.tries > 8 and w.passed < w.tries * gap
+    w.crowded or w.needle <= text.len()
+
   # Whether there is a match
   fn any(self, code: Str, w: inout Work, text: Str) -> Bool:
     return self.next(code, w!, text, 0) if self.flags & ODD != 0
     if self.needle.len() > 0:
       return false if not self.has_needle(w!, text, 0)
       return true if self.flags & EXACT != 0
-    let from = if self.flags & LEADS != 0 and self.needle.len() > 0 then w.needle else 0
+    var from = if self.flags & LEADS != 0 and self.needle.len() > 0 then w.needle else 0
+    if self.many > 0:
+      return false if not self.has_words(code, w!, text, 0)
+      if self.flags & LEADS != 0 and not w.crowded:
+        from = max(0, w.needle - Int(code[self.many + words.BEFORE]))
     return ends(code, self.ahead, w!, text, from, true) >= 0 if self.ahead.width > 0
     w.prepare!(self)
     let end = w.ahead[0].find!(self.nfa, text, from, true, false)
@@ -458,6 +511,9 @@ struct Work:
   to: Int = -1
   slots: [Int] = []
   needle: Int = -1  # where it is next, or behind the text
+  tries: Int = 0  # how often one of several words was looked for, and how far away it was
+  passed: Int = 0
+  crowded: Bool = false  # and they are too near to each other for that
   remember: Bool = false  # for more than one match, see `engine.Dead`
   unsure: Int = 0  # up to here, only following all ways at once tells where a match ends
   dead: Map<Int, Bool> = Map()
@@ -487,7 +543,8 @@ fn plan(code: Str, groups: Bool, len: Int) -> Plan:
   let names = get4(code, 8)
   let needles = get4(code, 12)
   let tabled = get4(code, 16) > 0
-  let first = HEADER * 4 + names + needles * 4
+  let many = get4(code, MANY * 4)
+  let first = HEADER * 4 + names + needles * 4 + many
   let ahead = table_at(code, 4, first)
   let behind = table_at(code, 12, first + 256 + ahead.size * 2)
   var p = Plan(groups: if groups then get4(code, 0) else 1, flags: get4(code, 4), names: names, ahead: ahead, behind: behind)
@@ -496,6 +553,9 @@ fn plan(code: Str, groups: Bool, len: Int) -> Plan:
     for i in 0..needles:
       units.push!(get4(code, HEADER * 4 + names + i * 4))
     p.needle.push!(needle.Needle.new(units))
+  if len >= SHORT and many > 0:
+    p.many = first - many
+    p.many_end = first
   if tabled:
     p.states = get4(code, 20 * 4)
     p.at = behind.classes + 256 + behind.size * 2
@@ -504,7 +564,7 @@ fn plan(code: Str, groups: Bool, len: Int) -> Plan:
     let next = first + p.nfa.states.len() * 5 + p.nfa.steps.len() * 4
     p.back = automaton(code, 24, next)
     let words = next + p.back.states.len() * 5 + p.back.steps.len() * 4
-    for i in 0..get4(code, HEADER * 4 - 4):
+    for i in 0..get4(code, WORD_RANGES * 4):
       p.nfa.words.push!(engine.word_range(get4(code, words + i * 8), get4(code, words + i * 8 + 4)))
   p
 

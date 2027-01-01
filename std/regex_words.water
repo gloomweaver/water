@@ -1,0 +1,214 @@
+# SPDX-License-Identifier: MIT-0
+
+# For `std.regex`: a quick search for many texts at once, which others call Teddy.
+#
+# Three bytes of each text tell it from most other places. Each text belongs to one of 8 groups, and for each of the three bytes there are two
+# tables, for the lower and the upper half of a byte, with one bit for each group. `Simd` looks up 16 places at once. Where a bit is left
+# after all six, a text of its group may be, so those are compared.
+import std.regex_needle as needle
+
+const KEYS = 3
+const GROUPS = 8
+# In what `new` makes: the tables of 16 bytes, how many keys tell something, how many bytes are before the keys at most, how far each key is
+# behind the one before it, and where the texts of each group begin and end. A text is the place of its keys, its
+# length and its units, all of them with two bytes.
+const USED = 96
+const BEFORE = 97
+const STEP = 98
+const STARTS = 99
+
+const PART = 4096
+
+const NONE = -1
+# There are so many places to compare that another way is quicker.
+const CROWDED = -2
+
+struct Group:
+  halves: [Int] = [0].repeat(2 * KEYS)
+  code: [U8] = []
+
+  # How many different keys fit, more or less
+  fn room(self, more: [Int]) -> Int:
+    var all = 1
+    for i in 0..2 * KEYS:
+      all *= (self.halves[i] | more[i]).count_ones()
+    all
+
+# The texts, as `find` wants them. Empty if too many places would have to be compared. They are lists of units, as in `regex_needle`.
+fn new(texts: [[Int]]) -> Str:
+  let shortest = texts.fold(1000) (n, t) => min(n, t.len())
+  return "" if shortest == 0
+  let used = min(KEYS, shortest)
+  # In other alphabets every second byte is one of very few, so the keys are those between them.
+  let step = if shortest > 4 and texts.any(t => t.any x => needle.low(x) > 127) then 2 else 1
+  var groups = [Group()].repeat(GROUPS)
+  var before = 0
+  for t in texts:
+    let at = best_key(t, used, step)
+    let halves = halves_of(t, at, used, step)
+    before = max(before, at)
+    # Where it adds the least
+    var best = 0
+    var least = -1
+    for g in 0..GROUPS:
+      let more = groups[g].room(halves) - groups[g].room(groups[g].halves)
+      if least < 0 or more < least:
+        best = g
+        least = more
+    for i in 0..2 * KEYS:
+      groups[best].halves[i] |= halves[i]
+    for x in [at, t.len(), ..t]:
+      put(groups[best].code!, x)
+  return "" if hits(groups, used) > MILLION / 150
+  var out: [U8] = []
+  for i in 0..2 * KEYS:
+    for half in 0..16:
+      var bits = U8(0)
+      for g in 0..GROUPS:
+        bits |= U8(groups[g].halves[i] >> half & 1) << U8(g)
+      out.push!(bits)
+  for x in [used, before, step]:
+    out.push!(U8(x))
+  var at = STARTS + 2 * (GROUPS + 1)
+  for g in groups:
+    put(out!, at)
+    at += g.code.len()
+  put(out!, at)
+  for g in groups:
+    out.append!(g.code)
+  if at > 0xffff then "" else out.text()
+
+fn put(out: inout [U8], n: Int):
+  out.push!(U8(n & 255))
+  out.push!(U8(n >> 8))
+fn get(s: Str, at: Int) -> Int:
+  let two = s[at..at + 2]
+  Int(two[0]) | Int(two[1]) << 8
+
+# Whether a unit fits a byte
+fn fits(unit: Int, b: Int) -> Bool:
+  (b | unit >> 3 & 32) - (unit & 255) & 255 <= unit >> 9
+
+# Where the keys of a text are that are the rarest together
+fn best_key(t: [Int], used: Int, step: Int) -> Int:
+  var best = 0
+  var least = -1
+  for at in 0..min(t.len() - step * (used - 1), 200):
+    var all = 1
+    for k in 0..used:
+      all *= needle.weight(t[at + step * k])
+    if least < 0 or all < least:
+      best = at
+      least = all
+  best
+# For each key the lower halves of the bytes that fit, and then the upper ones, with one bit for each
+fn halves_of(t: [Int], at: Int, used: Int, step: Int) -> [Int]:
+  var out = [0xffff].repeat(2 * KEYS)
+  for k in 0..used:
+    out[2 * k] = 0
+    out[2 * k + 1] = 0
+    for b in 0..256:
+      if fits(t[at + step * k], b):
+        out[2 * k] |= 1 << (b & 15)
+        out[2 * k + 1] |= 1 << (b >> 4)
+  out
+
+const MILLION = 1000000
+# At how many of a million places in text these keys of a group fit, if one byte says nothing about the next
+fn hits(groups: [Group], used: Int) -> Int:
+  var sum = 0
+  for b in 0..128:
+    sum += needle.commonness(b)
+  var n = 0
+  for g in groups:
+    var all = MILLION
+    for k in 0..used:
+      var fit = 0
+      for b in 0..256:
+        if (g.halves[2 * k] >> (b & 15) & g.halves[2 * k + 1] >> (b >> 4) & 1) == 1:
+          # In another alphabet, every second byte begins a letter, and is one of two or so. Those of capital letters are rare after it.
+          fit += if b < 128 then needle.commonness(b) * MILLION / sum else if b >= 0xc0 then 500000 else if b >= 0x90 and b < 0xb0 then 3000 else 30000
+      all = all * min(fit, MILLION) / MILLION
+    n += all
+  n
+
+# Where the keys of the first text are that begins at `from` or later, or NONE or CROWDED. The text begins at most `words[BEFORE]` bytes before
+# that place, and so does no other one.
+fn find(words: Str, text: Str, from: Int) -> Int:
+  let table = words[0..STARTS]
+  let low_a = Simd.load<U8, 16>(table, at: 0)
+  let high_a = Simd.load<U8, 16>(table, at: 16)
+  let low_b = Simd.load<U8, 16>(table, at: 32)
+  let high_b = Simd.load<U8, 16>(table, at: 48)
+  let low_c = Simd.load<U8, 16>(table, at: 64)
+  let high_c = Simd.load<U8, 16>(table, at: 80)
+  let step = Int(words[STEP])
+  let last = text.len() - (KEYS - 1) * step  # behind the last place with all keys
+  var i = from
+  var wrong = 0
+  var near = min(last, from + 512)  # Where matches are close to each other, it is there already.
+  while i + 16 <= last:
+    if i >= near:
+      # Fetches the next part of the text from memory. Some processors do not ask for enough of it ahead by themselves.
+      near = min(last, i + PART)
+      # The result only counts so that the reading is not left out.
+      wrong -= Int(touch(text[i..near]) == 0)
+    while i + 64 <= near and not some(text[i..i + 64], text[i + step..i + step + 64], text[i + 2 * step..i + 2 * step + 64], low_a, high_a, low_b, high_b, low_c, high_c):
+      i += 64
+    let end = min(last, i + 64)
+    while i + 16 <= end:
+      let m = key(text, i, low_a, high_a) & key(text, i + step, low_b, high_b) & key(text, i + 2 * step, low_c, high_c)
+      var bits = m.ne(Simd.splat<U8, 16>(0)).bits()
+      while bits != 0:
+        let p = i + bits.trailing_zeros()
+        return p if is_at(words, text, p, from)
+        wrong += 1
+        bits &= bits - 1
+      i += 16
+    return CROWDED if wrong > 256 + (i - from) / 32
+  while i + (Int(words[USED]) - 1) * step < text.len():
+    return i if is_at(words, text, i, from)
+    i += 1
+  NONE
+
+# The groups that have this byte as one of their keys, for 16 places
+fn key(text: Str, at: Int, low: Simd<U8, 16>, high: Simd<U8, 16>) -> Simd<U8, 16>:
+  let v = Simd.load<U8, 16>(text, at: at)
+  low.at(v) & high.at(v >> 4)
+# Whether a group has its keys somewhere in 64 places. Each of the three texts is where one of them would be.
+fn some(a: Str, b: Str, c: Str, low_a: Simd<U8, 16>, high_a: Simd<U8, 16>, low_b: Simd<U8, 16>, high_b: Simd<U8, 16>, low_c: Simd<U8, 16>, high_c: Simd<U8, 16>) -> Bool:
+  let m = key(a, 0, low_a, high_a) & key(b, 0, low_b, high_b) & key(c, 0, low_c, high_c) | key(a, 16, low_a, high_a) & key(b, 16, low_b, high_b) & key(c, 16, low_c, high_c)
+  let n = key(a, 32, low_a, high_a) & key(b, 32, low_b, high_b) & key(c, 32, low_c, high_c) | key(a, 48, low_a, high_a) & key(b, 48, low_b, high_b) & key(c, 48, low_c, high_c)
+  (m | n).ne(Simd.splat<U8, 16>(0)).any()
+
+# Reads one byte of each 64
+fn touch(text: Str) -> U8:
+  var i = 0
+  var all = U8(0)
+  while i < text.len():
+    all |= text[i]
+    i += 64
+  all
+
+# Whether the keys at this place belong to a text that begins at `from` or later
+fn is_at(words: Str, text: Str, p: Int, from: Int) -> Bool:
+  let step = Int(words[STEP])
+  var bits = 255
+  for k in 0..Int(words[USED]):
+    let b = Int(text[p + k * step])
+    bits &= Int(words[32 * k + (b & 15)] & words[32 * k + 16 + (b >> 4)])
+  while bits != 0:
+    let g = STARTS + 2 * bits.trailing_zeros()
+    var at = get(words, g)
+    let end = get(words, g + 2)
+    while at < end:
+      let start = p - get(words, at)
+      let len = get(words, at + 2)
+      if start >= from and start + len <= text.len():
+        var k = 0
+        while k < len and fits(get(words, at + 4 + 2 * k), Int(text[start + k])):
+          k += 1
+        return true if k == len
+      at += 4 + 2 * len
+    bits &= bits - 1
+  false
