@@ -733,6 +733,15 @@ static int within(Str *s, Piece *a, int64_t k) {
   for (int64_t i = 0; i < k; i++) if (a[i].n > 0 && a[i].p >= s->p && a[i].p < s->p + s->n) return 1;
   return 0;
 }
+static const char PAIRS[] =
+  "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849"
+  "5051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899";
+// Writes a number so that it ends before `end`, two digits at a time. The result is where it starts.
+static inline char *digits(char *end, uint64_t v) {
+  for (; v > 99; v /= 100) { end -= 2; memcpy(end, PAIRS + v % 100 * 2, 2); }
+  if (v > 9) { end -= 2; memcpy(end, PAIRS + v * 2, 2); } else *--end = '0' + v;
+  return end;
+}
 // Adds texts and numbers at the end of `s`. They may be parts of `s`.
 void rt_str_add(Str *s, Piece *a, int64_t k) {
   size_t need = s->n; char *old = 0, *p = s->own;
@@ -749,10 +758,10 @@ void rt_str_add(Str *s, Piece *a, int64_t k) {
   char *w = p + s->n;
   for (int64_t i = 0; i < k; i++) {
     if (a[i].n >= 0) { w = put_piece(w, a[i].p, a[i].n); continue; }
-    char b[20], *d = b + 20; int64_t v = a[i].i; uint64_t u = v < 0 ? -(uint64_t)v : (uint64_t)v;
-    do *--d = '0' + u % 10; while (u /= 10);
+    // There is room for 20 characters, so that many are copied, whatever the number has.
+    char b[40]; int64_t v = a[i].i; char *d = digits(b + 20, v < 0 ? -(uint64_t)v : (uint64_t)v);
     if (v < 0) *--d = '-';
-    w = put_piece(w, d, b + 20 - d);
+    memcpy(w, d, 20); w += b + 20 - d;
   }
   if (p != s->p) s->p = s->own = p;
   s->n = w - p; mem_free(old);
@@ -944,8 +953,7 @@ void rt_show_begin(void) { sn = 0; }
 void rt_show_lit(const char *s) { put(s, strlen(s)); }
 void rt_show_str(Str *s) { put(s->p, s->n); }
 static void show_number(uint64_t v, int minus) {
-  char b[24], *p = b + sizeof b;
-  do *--p = '0' + v % 10; while (v /= 10);
+  char b[24], *p = digits(b + sizeof b, v);
   if (minus) *--p = '-';
   put(p, b + sizeof b - p);
 }

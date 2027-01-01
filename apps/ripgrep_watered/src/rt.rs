@@ -122,18 +122,32 @@ pub trait Show {
     // At most how long it is
     fn size(&self) -> usize;
 }
+// `00` to `99`, for two digits at a time
+static PAIRS: [[u8; 2]; 100] = {
+    let mut all = [[0; 2]; 100];
+    let mut i = 0;
+    while i < 100 {
+        all[i] = [b'0' + i as u8 / 10, b'0' + i as u8 % 10];
+        i += 1;
+    }
+    all
+};
 impl Show for Int {
     fn show(&self, out: &mut Str) {
         let mut b = [0u8; 20];
         let mut d = 20;
         let mut n = self.unsigned_abs();
-        loop {
+        while n > 99 {
+            d -= 2;
+            b[d..d + 2].copy_from_slice(&PAIRS[(n % 100) as usize]);
+            n /= 100;
+        }
+        if n > 9 {
+            d -= 2;
+            b[d..d + 2].copy_from_slice(&PAIRS[n as usize]);
+        } else {
             d -= 1;
-            b[d] = b'0' + (n % 10) as u8;
-            n /= 10;
-            if n == 0 {
-                break;
-            }
+            b[d] = b'0' + n as u8;
         }
         if *self < 0 {
             d -= 1;
