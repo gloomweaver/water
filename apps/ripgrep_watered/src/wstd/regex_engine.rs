@@ -552,7 +552,7 @@ pub fn build_back(tree: &Node, most: Int) -> Result<Nfa, TooBig> {
 const UNKNOWN: Int = -1;
 const DEAD: Int = -2;
 const QUIT: Int = -3; // only `groups` can decide here, because Unicode's words are more than bytes
-const MATCHED: Int = -4; // a match ended before this byte. The next state is `MATCHED - entry`.
+const MATCHED: Int = -4; // a match ended before this byte. The next state's row begins at `MATCHED - entry`.
 
 // The byte before, or behind for a search that goes backwards
 const FIRST: Int = 0;
@@ -736,7 +736,7 @@ pub struct Dfa {
     classes: [u8; 256], // of each byte. Bytes of a class do the same everywhere.
     samples: Vec<Int>,  // one byte of each class, and -1 for the end of the text
     width: Int,
-    table: Vec<i32>,
+    table: Vec<i32>, // a row of `width` entries for each state: where the row of the next state begins, or one of the negative numbers above
     sets: Vec<Vec<Int>>,
     before: Vec<Int>,
     ids: HashMap<Str, Int>,
@@ -959,7 +959,7 @@ impl Dfa {
             self.settled(n, out, kind_of(next))
         };
         let v = if matched {
-            MATCHED - to
+            MATCHED - to * self.width
         } else if to == 0 {
             DEAD
         } else {
@@ -974,6 +974,23 @@ impl Dfa {
         self.sets.n() > self.most || self.held > 1000000
     }
 
+    // What follows the state whose row begins at `row`, for a byte of this class
+    fn look_up(&mut self, n: &Nfa, row: Int, class: Int) -> Int {
+        let known = self.table[u(row + class)] as Int;
+        if known != UNKNOWN {
+            return known;
+        }
+        let mut id = row / self.width;
+        if self.is_full() {
+            // Too many states: start again with an empty table that only has this one.
+            let set = self.sets[u(id)].clone();
+            let before = self.before[u(id)];
+            self.reset();
+            id = self.state(set, before);
+        }
+        self.entry(n, id, class)
+    }
+
     // Where the first match from `from` on ends: the shortest one if `early`, and the one that `groups` would find otherwise. NONE if there
     // is none, and UNSURE if only `groups` can tell: then `stop` says how far it is certain that nothing matched.
     pub fn find(&mut self, n: &Nfa, text: &[u8], from: Int, early: bool, anchored: bool) -> Int {
@@ -981,7 +998,7 @@ impl Dfa {
             self.reset();
         }
         let width = self.width;
-        let mut s = self.start(
+        let mut state = self.start(
             n,
             if from == 0 {
                 FIRST
@@ -999,7 +1016,7 @@ impl Dfa {
         }
         self.dead.forget();
         loop {
-            let stop = if self.remember && last >= 0 {
+            let mut stop = if self.remember && last >= 0 {
                 min(
                     len,
                     if i == asked {
@@ -1012,16 +1029,26 @@ impl Dfa {
                 len
             };
             while i < stop {
-                let v = self.table[u(s + self.classes[text[u(i)] as usize] as Int)] as Int;
-                if v < 0 {
-                    break;
+                let next = self.table[u(state + self.classes[text[u(i)] as usize] as Int)] as Int;
+                if next >= 0 {
+                    state = next;
+                } else {
+                    if next >= MATCHED || early {
+                        break;
+                    }
+                    // A match that may become longer, as after each letter for `\w+`
+                    last = i;
+                    state = MATCHED - next;
+                    if self.remember {
+                        self.dead.forget();
+                        stop = min(len, self.dead.next(i + 1));
+                    }
                 }
-                s = v;
                 i += 1;
             }
             if i == stop && i < len {
                 asked = i;
-                let set = &self.sets[u(s / width)];
+                let set = &self.sets[u(state / width)];
                 if self.dead.has(i, set, n.states.n()) {
                     break;
                 }
@@ -1030,36 +1057,25 @@ impl Dfa {
             let class = if i < len {
                 self.classes[text[u(i)] as usize] as Int
             } else {
-                self.width - 1
+                width - 1
             };
-            let mut v = self.table[u(s + class)] as Int;
-            if v == UNKNOWN {
-                if self.is_full() {
-                    // Too many states: start again with an empty table, at the same place.
-                    let id = s / self.width;
-                    let set = self.sets[u(id)].clone();
-                    let before = self.before[u(id)];
-                    self.reset();
-                    s = self.state(set, before) * width;
-                }
-                v = self.entry(n, s / self.width, class);
-            }
-            if v == QUIT {
+            let next = self.look_up(n, state, class);
+            if next == QUIT {
                 self.stop = i;
                 return UNSURE;
             }
-            if v <= MATCHED {
+            state = next;
+            if next <= MATCHED {
                 last = i;
                 if early {
                     return i;
                 }
                 self.dead.forget();
-                v = (MATCHED - v) * self.width;
+                state = MATCHED - next;
             }
-            if v == 0 || v == DEAD || i >= len {
+            if state <= 0 || i >= len {
                 break;
             }
-            s = v;
             i += 1;
         }
         self.dead.keep();
@@ -1210,7 +1226,8 @@ impl Dfa {
         if self.is_full() {
             self.reset();
         }
-        let mut id = self.start(
+        let width = self.width;
+        let mut state = self.start(
             n,
             if end == text.n() {
                 FIRST
@@ -1218,36 +1235,40 @@ impl Dfa {
                 kind_of(text[u(end)] as Int)
             },
             true,
-        );
+        ) * width;
         let mut last = NONE;
         let mut i = end;
         loop {
+            while i > least {
+                let next = self.table[u(state + self.classes[text[u(i - 1)] as usize] as Int)] as Int;
+                if next > 0 {
+                    state = next;
+                } else {
+                    if next >= MATCHED {
+                        break;
+                    }
+                    last = i;
+                    state = MATCHED - next;
+                }
+                i -= 1;
+            }
             let class = if i > 0 {
                 self.classes[text[u(i - 1)] as usize] as Int
             } else {
-                self.width - 1
+                width - 1
             };
-            let mut v = self.table[u(id * self.width + class)] as Int;
-            if v == UNKNOWN {
-                if self.is_full() {
-                    let set = self.sets[u(id)].clone();
-                    let before = self.before[u(id)];
-                    self.reset();
-                    id = self.state(set, before);
-                }
-                v = self.entry(n, id, class);
-            }
-            if v == QUIT {
+            let next = self.look_up(n, state, class);
+            if next == QUIT {
                 return UNSURE;
             }
-            if v <= MATCHED {
+            state = next;
+            if next <= MATCHED {
                 last = i;
-                v = (MATCHED - v) * self.width;
+                state = MATCHED - next;
             }
-            if v <= 0 || i <= least {
+            if state <= 0 || i <= least {
                 break;
             }
-            id = v / self.width;
             i -= 1;
         }
         last
