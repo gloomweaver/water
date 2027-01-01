@@ -9,6 +9,7 @@ import manifest
 struct Found:
   sources: [Str] = []
   include: [Str] = []
+  defines: [Str] = []
   header: Str = ""  # to import, or empty if several could be meant
   count: Int = 0  # of the C files
   link: [Str] = []  # a compiled library, if there are no C files
@@ -62,15 +63,29 @@ fn find(name: Str, home: Str, work: Str, unlocked: Bool, sys: cap driver.System)
   return Unclear(why: "it has {parts.len()} C files, which is too many to try", include: include) if parts.len() > MAX_FILES
   let exe = driver.helper_program("locked", files.LOCKED, unlocked)?
   show(home, work)?
+  var defines: [Str] = []
   for _ in 0..ROUNDS:
-    compile(parts!, include, work, exe)?
+    compile(parts!, include, defines, work, exe)?
+    # A `configure` script would find out that `unistd.h` is there, which has functions such as `read`. All systems of Water have it.
+    if defines.is_empty() and parts.any(p => p.taken and is_undeclared(p.why)) and is_mentioned(UNISTD, home, all):
+      defines = [UNISTD]
+      parts = parts.map p => Part(file: p.file, taken: p.taken)
+      continue
     let n = include.len()
     for p in parts:
       let h = missing_header(p.why)
       if h != "" and p.taken:
         add_folder(include!, h, headers)
     break if include.len() == n
-  judged(parts!, include, name, home, work, exe)
+  judged(parts!, include, defines, name, home, work, exe)
+const UNISTD = "HAVE_UNISTD_H"
+# Whether a function has no declaration. Some C compilers only warn about that.
+fn is_undeclared(why: Str) -> Bool:
+  why.contains("undeclared function") or why.contains("implicit declaration of function")
+fn is_mentioned(name: Str, home: Str, all: [Str], fs: cap Fs) -> Bool:
+  for f in all:
+    return true if not f.ends_with(".a") and fs.read(path.join(home, f)).value_or("").contains(name)
+  false
 
 # Makes the library visible for the programs in the sandbox.
 fn show(home: Str, work: Str, sys: cap driver.System) -> () | IoError:
@@ -100,7 +115,7 @@ fn compiled(name: Str, home: Str, work: Str, all: [Str], headers: [Str], unlocke
   Found(include: [top], header: header(name, home, [top]), link: mine, system: system, needs: done.needs, frameworks: done.frameworks, missing: done.why)
 
 # Takes what belongs together, and links it.
-fn judged(parts: inout [Part], include: [Str], name: Str, home: Str, work: Str, exe: Str) -> Found | Unclear | IoError:
+fn judged(parts: inout [Part], include: [Str], defines: [Str], name: Str, home: Str, work: Str, exe: Str) -> Found | Unclear | IoError:
   for i in 0..parts.len():
     if parts[i].has_main:
       parts[i].taken = false
@@ -114,7 +129,7 @@ fn judged(parts: inout [Part], include: [Str], name: Str, home: Str, work: Str, 
   for p in taken:
     for s in p.defines:
       let other = has.get(s)
-      return Unclear(why: "`{s}` is in {other} and in {p.file}", include: include) if other is Str
+      return Unclear(why: "`{in_c(s)}` is in {other} and in {p.file}", include: include) if other is Str
       has.set!(s, p.file)
   # A part in assembler is empty where the processor does not fit. Another C file only comes in if something in it is missing.
   var more = true
@@ -136,7 +151,7 @@ fn judged(parts: inout [Part], include: [Str], name: Str, home: Str, work: Str, 
   let done = link(all, objects, work, exe)?
   return Unclear(why: done.why, include: include) if done.why != ""
   let chosen = all.map p => p.file
-  Found(sources: patterns(home, chosen), include: include, header: header(name, home, include), count: all.len(), system: if done.needs.is_empty() and done.frameworks.is_empty() then "" else if manifest.this_system().starts_with("macos") then "macos" else "linux", needs: done.needs, frameworks: done.frameworks)
+  Found(sources: patterns(home, chosen), include: include, defines: defines, header: header(name, home, include), count: all.len(), system: if done.needs.is_empty() and done.frameworks.is_empty() then "" else if manifest.this_system().starts_with("macos") then "macos" else "linux", needs: done.needs, frameworks: done.frameworks)
 
 # ------------------------------------------------------------- names
 
@@ -258,12 +273,13 @@ fn patterns(home: Str, chosen: [Str], fs: cap Fs) -> [Str]:
 # ------------------------------------------------------------- compiling
 
 # Tries what does not compile yet. `sh` keeps the errors and the names in each result, so that one failure does not stop the rest.
-fn compile(parts: inout [Part], include: [Str], work: Str, exe: Str, sys: cap driver.System) -> () | IoError:
+fn compile(parts: inout [Part], include: [Str], defines: [Str], work: Str, exe: Str, sys: cap driver.System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   var todo: [Str] = []
   for i in 0..parts.len():
     continue if parts[i].done
-    var words = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "\"$@\" 2>out/{i}.err && nm out/{i}.o >out/{i}.names 2>/dev/null; :", "sh", cc, "-O0", "-w"]
+    var words = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "\"$@\" 2>out/{i}.err && nm out/{i}.o >out/{i}.names 2>/dev/null; :", "sh", cc, "-O0", "-Werror=implicit-function-declaration"]
+    words.append!(defines.map d => "-D" + d)
     words.append!(include.map d => "-I" + path.clean(path.join("src", d)))
     words.append!(["-c", "src/" + parts[i].file, "-o", clibs.object(i)])
     todo.push!(words.join("\t"))
@@ -295,13 +311,18 @@ fn add_names(p: inout Part, text: Str):
       "U" -> p.wants.push!(name)
       "W" | "V" | "C" | "u" | "i" -> p.weak.push!(name)
       _ -> ()
-# The message of the first error, without where it is
+# The message of the first error, without where it is. The tools of macOS can complain about other things before it, such as `xcrun: error: ...`.
 fn first_error(err: Str) -> Str:
-  for line in err.lines():
-    let i = line.find("error: ") else:
-      continue
-    return clibs.last_line(line[i + 7..])
-  clibs.last_line(err)
+  let all = err.lines().filter l => l.contains("error: ") and not l.starts_with("xcrun: ")
+  let line = all.get(all.position(has_place) ?? 0) ?? err
+  let i = line.find("error: ")
+  clibs.last_line(if i is Int then line[i + 7..] else line)
+# Whether a line of the C compiler starts with `file.c:12:3: `
+fn has_place(line: Str) -> Bool:
+  let i = line.find("error: ") ?? 0
+  let before = line[0..i].split(": ")[0].split(":")
+  before.len() > 1 and before[before.len() - 1].parse_int() is Int
+
 # The header that the C compiler did not find, or nothing
 fn missing_header(why: Str) -> Str:
   if why.ends_with(": No such file or directory"):
@@ -370,10 +391,12 @@ fn try_link(objects: [Str], wants: [Str], work: Str, exe: Str, sys: cap driver.S
   let err = sys.fs.read(path.join(work, "out/link.err")).value_or("")
   let missing = wants.filter s => is_named(err, s)
   return Linked(why: "it does not link: {first_error(err)}") if missing.is_empty()
-  # macOS puts a `_` in front of each.
-  let first = if sys.env.platform().starts_with("macos") and missing[0].starts_with("_") then missing[0][1..] else missing[0]
+  let first = in_c(missing[0])
   let why = if missing.len() == 1 then "no file here has the function `{first}`" else "no file here has {missing.len()} functions that it needs, such as `{first}`"
   Linked(why: why, missing: missing)
+# A name as C has it. macOS puts a `_` in front of each.
+fn in_c(name: Str, env: cap Env) -> Str:
+  if env.platform().starts_with("macos") and name.starts_with("_") then name[1..] else name
 # Whether the linker complains about this name
 fn is_named(err: Str, name: Str) -> Bool:
   ["`{name}'", "'{name}'", "\"{name}\"", "symbol: {name}\n"].any q => err.contains(q)

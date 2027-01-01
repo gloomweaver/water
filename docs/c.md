@@ -111,6 +111,9 @@ Each library comes from one place:
 | `path:` | a folder of the project | |
 | `system:` | installed on the machine. `pkg-config` finds it, or else the linker | `version:`, if you want: the installed one has to begin with it. `headers:` for [the limit to one library](#only-one-library) |
 
+**A program with a library from `system:` needs it on every machine where it runs,** because only the other three become a part of the program. On macOS it otherwise ends with
+`Library not loaded`. So a program for others takes the C files or [a static library](#libraries-that-are-already-compiled), for example with `water fetch raylib`.
+
 The first three are compiled from `sources`. `*` stands for any part of a name, and an entry with `!` leaves out what the others have:
 `["src/*.c", "!src/*_test.c"]`. Without `sources`, a library has only headers.
 
@@ -143,7 +146,7 @@ c_libs:
     macos:
       sources: ["!src/rglfw.c", "src/rglfw.m"]
       copies: ["src/rglfw.c -> src/rglfw.m"]  # so that it is compiled as Objective-C
-      frameworks: ["Cocoa", "IOKit", "CoreVideo", "OpenGL"]
+      frameworks: ["Cocoa", "IOKit", "CoreVideo", "QuartzCore", "OpenGL"]
 ```
 
 * Lists are added to those outside of the blocks. Everything else can only stand in one place.
@@ -182,7 +185,7 @@ Water runs no `configure`, `make` or `cmake`. A library that needs them, such as
 * **A release** is a tag with a version, such as `v1.4` or `pcre2-10.50`. The highest one counts, without betas and release candidates.
 * It takes the C files in `src`, `lib` or `source`, or else those in the top folder. Folders for tests, examples, tools and documentation do not count, nor do files with a `main` and files
   that others include.
-* Then it compiles them in the same sandbox as a build, adds folders with headers to `include` where one is missing, and checks that all parts fit together: no function is missing, and none is
+* Then it compiles them in the same sandbox as a build, adds folders with headers to `include` where one is missing and the definition `HAVE_UNISTD_H` where the library asks for it, and checks that all parts fit together: no function is missing, and none is
   there twice.
 
 This works for libraries that need no settings. If something does not fit, `water fetch` adds nothing, says what is wrong, and prints the start of an entry for you to complete. It tries
