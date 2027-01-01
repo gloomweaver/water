@@ -40,7 +40,7 @@ A `Str` is a row of bytes, usually UTF-8. `s[i]` is a byte, `s[a..b]` a part of 
 
 ```water
 fn first_long(names: [Str], n: Int) -> Str?:
-  let i = names.position(name => name.len() > n) else:
+  let i = names.position name => name.len() > n else:
     return None
   names[i]
 ```
@@ -61,7 +61,7 @@ and the end of the block frees all of it at once:
 fn longest_words(text: Str) -> [Str]:
   with scratch = Arena.new()
   let words = text.split(" ", in: scratch)
-  let longest = words.fold(0, (best, word) => max(best, word.len()))
+  let longest = words.fold(0) (best, word) => max(best, word.len())
   let found = words.filter(word => word.len() == longest, in: scratch)
   found.copy()
 ```
@@ -93,7 +93,7 @@ Everything here can fail with an `FsError`, except `close`.
 
 ```water
 fn folders(path: Str, fs: cap Fs) -> [Str] | FsError:
-  fs.entries(path)?.filter(e => e.is_dir).map(e => e.name)
+  fs.entries(path)?.filter(e => e.is_dir).map e => e.name
 ```
 
 `map` is quicker than `read` for a large file, because nothing is copied and the system only loads what the program looks at. The text stays until the

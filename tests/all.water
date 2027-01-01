@@ -80,13 +80,12 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       jobs.push!(Job(kind: "fmt", name: f, src: sys.fs.read(f)?, want: want))
       jobs.push!(Job(kind: "fmt", name: f + ", a second time", src: want, want: want))
     # The repository's own code is formatted.
-    let stay = ["compiler", "site", "apps", "examples"]
     for d in ["std", "examples", "tests", "compiler", "backend", "bench", "apps", "site", "editors/vscode/test/work"]:
       for f in tests_in(d, ".water")?:
         # The page shows what `water fmt` makes of this one.
         if f != "site/programs/ugly.water":
           let text = sys.fs.read(f)?
-          jobs.push!(Job(kind: if stay.contains(d) then "fmt, forms stay" else "fmt", name: f, src: text, want: text))
+          jobs.push!(Job(kind: "fmt", name: f, src: text, want: text))
     # So is the code in the documentation.
     var docs = tests_in("docs", ".md")?
     docs.push!("README.md")
@@ -94,7 +93,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       let parts = sys.fs.read(f)?.split("\n```water\n")
       for n in 1..parts.len():
         let text = parts[n].split("\n```")[0] + "\n"
-        jobs.push!(Job(kind: "fmt, forms stay", name: f + ", example {n}", src: text, want: text))
+        jobs.push!(Job(kind: "fmt", name: f + ", example {n}", src: text, want: text))
     for i in 0..STYLES.len():
       let from = if STYLES[i].contains("max_line") then "long" else "all"
       jobs.push!(Job(kind: "styled", name: str(i), src: sys.fs.read("tests/styles/{from}.in")?, want: sys.fs.read("tests/styles/{i}.out")?))
@@ -104,7 +103,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
     for d in ["std", "examples", "tests", "compiler", "apps"]:
       for f in tests_in(d, ".water")?:
         jobs.push!(Job(kind: "there and back", name: f, src: sys.fs.read(f)?))
-  if wanted(parts, "fmt") or wanted(parts, "damaged"):
+  if wanted(parts, "fmt") or wanted(parts, "damaged") or wanted(parts, "migrate"):
     for i in 0..STYLES.len():
       path.make_dirs("{set.dir}/style{i}/.git")?
       sys.fs.write("{set.dir}/style{i}/project.water", "fmt:\n  {STYLES[i]}\n")?
@@ -322,8 +321,7 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "table" -> table(set)
     "app" -> app(j, set)
     "example" -> example(j, set)
-    "fmt" -> formatted(j, set, [])
-    "fmt, forms stay" -> formatted(j, set, KEEP)
+    "fmt" -> formatted(j, set)
     "forms" -> in_form(j, set)
     "damaged" -> stable(j, set)
     "not on disk" -> not_on_disk(j, set)
@@ -536,9 +534,9 @@ fn migrated(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
   if not fails:
     let checked = water(set, [], ["check", file], "")?
     return checked.err if checked.code != 0
-    let tidy = water(set, KEEP, ["fmt", "--check", file], "")?
+    let tidy = styled(set, "{set.dir}/style{FULL}", want + "\n")?
     # The formatter writes no CR.
-    return "  the new code is not formatted" if tidy.code != 0 and not want.contains("\r")
+    return "  the new code is not formatted" if tidy.out.trim() != want and not want.contains("\r")
   let again = sys.proc.execute(run)?
   if sys.fs.read(file)?.trim() == want then "" else "  a second time:\n{again.out}"
 # An error in a file that two programs import is one error, also if the file has another number in each.
@@ -1823,11 +1821,8 @@ fn tokens(s: Str) -> [Str]:
 
 # ------------------------------------------------------------- the formatter
 
-# The last release builds the compiler and the site, and people run the examples and apps with it. So they wait with newer forms, and the
-# documentation has both. The tests for `water migrate` do, too.
-const KEEP = ["WATER_FORMS=keep"]
-fn formatted(j: Job, set: Setup, vars: [Str]) -> Str | Fail:
-  let o = water(set, vars, ["fmt", "-"], j.src)?
+fn formatted(j: Job, set: Setup) -> Str | Fail:
+  let o = water(set, [], ["fmt", "-"], j.src)?
   return o.err if o.code != 0
   if o.out == j.want then "" else "  run `water fmt {j.name}`"
 
@@ -1851,6 +1846,7 @@ const STYLES = [
   "handlers: \"full\"\n  calls: \"full\"",
   "max_line: 60\n  align: [\"->\"]",
 ]
+const FULL = 4  # the one with the forms of old code
 # Formats a text in a folder, which may have a project.water.
 fn styled(set: Setup, dir: Str, text: Str, sys: cap System) -> Output | Fail:
   sys.proc.execute(Command(words: [set.water, "fmt", "-"], input: text, dir: dir, env: ["WATER_VERIFY=1"]))
@@ -1861,7 +1857,7 @@ fn as_styled(j: Job, set: Setup) -> Str | Fail:
 fn in_form(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let dir = "{set.dir}/{j.name}"
   path.make_dirs(dir + "/.git")?
-  sys.fs.write(dir + "/project.water", if j.name == "full" then "fmt:\n  handlers: \"full\"\n  calls: \"full\"\n" else "")?
+  sys.fs.write(dir + "/project.water", if j.name == "full" then "fmt:\n  {STYLES[FULL]}\n" else "")?
   sys.fs.write(dir + "/shapes.water", sys.fs.read("tests/forms/shapes.water")?)?
   let want = sys.fs.read("tests/forms/{j.name}.out")?
   let printed = sys.fs.read("tests/forms/printed.out")?

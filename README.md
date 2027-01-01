@@ -152,7 +152,7 @@ fn numbers() -> [Int]:
 fn longest(text: Str) -> Int:
   with scratch = Arena.new()
   let lines = text.split("\n", in: scratch)
-  lines.fold(0, (best, line) => max(best, line.len()))
+  lines.fold(0) (best, line) => max(best, line.len())
 ```
 
 **Tasks.** They belong to a scope, and the scope waits for all of them.

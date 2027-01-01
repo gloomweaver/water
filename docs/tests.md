@@ -181,11 +181,11 @@ If a value makes no sense for a test, the test can leave it out with an `if`:
 
 ```water
 fn largest(xs: [Int]) -> Int:
-  xs.fold(xs[0], (a, b) => max(a, b))
+  xs.fold(xs[0]) (a, b) => max(a, b)
 
 test "nothing is larger" (xs: [Int]):
   if not xs.is_empty():
-    assert xs.all(x => x <= largest(xs))
+    assert xs.all x => x <= largest(xs)
 ```
 
 ```

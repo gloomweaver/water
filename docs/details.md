@@ -551,8 +551,6 @@ fmt:
 * A type that nobody writes any more may leave an `import` without a use, which `water lint` reports.
 * After an error in `fmt:`, no file is changed. Errors elsewhere in `project.water` do not matter here.
 
-The last release builds the compiler and the site, and has to run what is in `apps/` and `examples/`, so their code cannot use forms that are newer. With `WATER_FORMS=keep` in the environment, `water fmt` leaves both forms as they are: use that for these folders and for the documentation. The tests check it in the same way.
-
 ## Tests
 
 `water run tests/all.water` tests `target/bootstrap/water`, or the compiler that `WATER_BIN` names. Words after it pick parts, such as `check fmt`. The tests are `tests/syntax` (specification), `tests/check` (programs that must be rejected), `tests/migrate` (code of older versions) and

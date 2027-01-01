@@ -1266,8 +1266,8 @@ struct Project:
 
 # Takes a handle under the lock, and searches outside of it. No change waits for the search.
 fn search(id: Int, word: Str, projects: RwLock<[Arc<Project>]>, sync: cap Sync) -> [Int]:
-  let p = sync.read(projects, all => all[id])
-  p.value.issues.filter(x => x.title.contains(word)).map(x => x.id)
+  let p = sync.read(projects) all => all[id]
+  p.value.issues.filter(x => x.title.contains(word)).map x => x.id
 
 # If a search still has this project, this copies the project, and the search goes on with the old one.
 fn rename(id: Int, at: Int, title: Str, projects: RwLock<[Arc<Project>]>, sync: cap Sync):
@@ -1278,7 +1278,7 @@ fn rename(id: Int, at: Int, title: Str, projects: RwLock<[Arc<Project>]>, sync: 
 fn main(io: cap Stdio, sync: cap Sync):
   let site = Project(issues: [Issue(id: 1, title: "slow search"), Issue(id: 2, title: "wrong color")])
   let projects = RwLock.new([Arc.new(site)])
-  let before = sync.read(projects, all => all[0])
+  let before = sync.read(projects) all => all[0]
   rename(0, 1, "slow color", projects)
   io.print("{search(0, "slow", projects)}")  # [1, 2]
   io.print(before.value.issues[1].title)  # wrong color
