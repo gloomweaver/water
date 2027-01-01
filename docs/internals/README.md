@@ -5,6 +5,10 @@ These pages are for people who read or change the code of Water itself. To learn
 This page is the map: what happens between a source file and a running program, what is in which folder, how the compiler builds itself, and how to
 run and test it.
 
+The other pages:
+
+* [The compiler, step by step](compiler.md): what each step makes of the same few lines, and where to start reading
+
 ## The way of a program
 
 `water run hello.water` does all of this:
