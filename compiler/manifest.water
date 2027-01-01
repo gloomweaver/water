@@ -33,6 +33,7 @@ struct CLib:
   include: [Str] = []
   defines: [Str] = []
   flags: [Str] = []
+  link: [Str] = []  # static libraries in it that are already compiled
   needs: [Str] = []  # libraries of the system
   frameworks: [Str] = []  # only for macOS
   headers: [Str] = []  # of an installed one
@@ -279,7 +280,9 @@ fn c_lib(name: Node, all: [Line], env: cap Env) -> CLib | Error:
     let one = c_lib_for(s, name, all)?
     found = found or one.kind.has_value()
   return bad(name.pos, "`{name.text}` does not say where it comes from: `url`, `git`, `path` or `system`") if not found
-  c_lib_for(env.platform().replace("aarch64", "arm64").replace("x86_64", "x86-64"), name, all)
+  c_lib_for(this_system(), name, all)
+fn this_system(env: cap Env) -> Str:
+  env.platform().replace("aarch64", "arm64").replace("x86_64", "x86-64")
 # The entry while it is read. `pinned` is the line with the pin.
 struct Draft:
   lib: CLib
@@ -375,6 +378,14 @@ fn add_line(d: inout Draft, x: Line, key: Str) -> () | Error:
       d.lib.flags.append!(list)
       for s in list:
         return bad(pos, "`{s}` is not possible here; `flags` takes `-O...`, `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`") if not is_flag(s)
+    "link":
+      let list = texts_of(x)?
+      d.lib.link.append!(list)
+      for s in list:
+        let why = bad_path(s, false)
+        return bad(pos, if why.contains("`*`") then "`*` is not possible in `link`" else why) if why != ""
+        return bad(pos, "`{s}` would have to be there wherever the program runs. `link` takes static libraries, which end in `.a`; `system` is for installed ones") if [".so", ".dylib"].any(e => s.ends_with(e) or s.contains(e + "."))
+        return bad(pos, "`{s}` is not a static library, which ends in `.a`") if not s.ends_with(".a")
     "needs":
       let list = texts_of(x)?
       d.lib.needs.append!(list)
@@ -387,7 +398,7 @@ fn add_line(d: inout Draft, x: Line, key: Str) -> () | Error:
       for s in list:
         return bad(pos, "`{s}` is not the name of a framework") if not is_name(s) or s.contains("-")
     _:
-      return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines`, `flags`, `needs` and `frameworks`, and blocks such as `macos:` and `linux:`, not `{key}`")
+      return bad(pos, "a C library has `url` with `sha256`, `git` with `rev`, `path`, or `system` with `version` and `headers`, and `sources`, `include`, `copies`, `defines`, `flags`, `link`, `needs` and `frameworks`, and blocks such as `macos:` and `linux:`, not `{key}`")
   ()
 # What the lines have to have together
 fn finished(d: Draft, name: Node) -> CLib | Error:
@@ -399,14 +410,14 @@ fn finished(d: Draft, name: Node) -> CLib | Error:
   return bad(name.pos, "`sha256` belongs to `url`, `rev` to `git`, and `version` to `system`") if not fits
   return bad(name.pos, "`{name.text}` has no `rev`, the whole commit to take") if k is From.Git and d.pinned == ""
   if k is From.System:
-    let more = [out.sources, out.leave_out, out.include, out.defines, out.flags, out.needs, out.frameworks, out.copies.map(c => c.to)]
+    let more = [out.sources, out.leave_out, out.include, out.defines, out.flags, out.link, out.needs, out.frameworks, out.copies.map(c => c.to)]
     return bad(name.pos, "an installed library has only `system`, `version` and `headers`") if more.any(l => not l.is_empty())
     if out.headers.is_empty():
       out.headers = [out.from + ".h"]
   else:
     return bad(name.pos, "`headers` belongs to `system`; the headers of other libraries are those in their folders") if not out.headers.is_empty()
     return bad(d.left, "`sources` only says what to leave out") if out.sources.is_empty() and not out.leave_out.is_empty()
-    return bad(name.pos, "`{name.text}` has no `sources`, the C files to compile, and no `include`, the folders with its headers") if out.sources.is_empty() and out.include.is_empty()
+    return bad(name.pos, "`{name.text}` has no `sources`, the C files to compile, no `link`, the compiled library, and no `include`, the folders with its headers") if out.sources.is_empty() and out.include.is_empty() and out.link.is_empty()
     if out.include.is_empty():
       out.include = ["."]
   out

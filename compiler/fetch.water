@@ -118,7 +118,12 @@ fn add(address: Str, version: Str, unlocked: Bool, io: cap Stdio, sys: cap drive
   let entry = KNOWN.position k => k.name == address.lower() or bare(k.home) == bare(address)
   var x = if entry is Int then KNOWN[entry].lib()? else library_at(address)?
   let its = project()?
+  # The entry of a compiled library that says nothing for this system yet
+  var other: CLib? = None
   for y in its.at.c_libs:
+    if y.name == x.name and y.kind is None and not y.link.is_empty():
+      other = y
+      continue
     return known_already(y, x, version) if same_place(x, y)
     return bad("`{x.name}` is already another library in {its.at.path}. Nothing was changed") if x.name == y.name
   return add_known(KNOWN[entry], x, version, its, unlocked) if entry is Int
@@ -147,9 +152,21 @@ fn add(address: Str, version: Str, unlocked: Bool, io: cap Stdio, sys: cap drive
       io.eprint("{x.name}: I cannot tell how to build this: {u.why}")
       io.eprint("Nothing was added. Start with this below `c_libs:` in {driver.PROJECT}, and fill in `sources`:\n\n  {x.name}:\n    {pin}\n    sources: []" + listed("include", u.include))
       1
+    f: guess.Found if not f.link.is_empty():
+      io.print("{x.name}: this has no C files, only the compiled library {f.link[0]}. `sha256` makes sure that it stays the same, but nobody can read what it does")
+      if f.missing != "":
+        io.print("{x.name}: {f.missing}. Name the libraries of the system with them in `needs`")
+      let block = in_block(f.system, pin.replace("\n    ", "\n") + listed("needs", f.needs).replace("    ", "") + listed("frameworks", f.frameworks).replace("    ", ""))
+      if other is CLib:
+        return bad("the entry of `{x.name}` in {its.at.path} has another `link` or `include` than this archive, so nothing was added. This is for the archive:\n{listed("include", f.include)}{listed("link", f.link)}{block}") if other.link != f.link or other.include != f.include
+        add_block(its, other, block)?
+      else:
+        write_entry(its, x.name, (listed("include", f.include) + listed("link", f.link))[1..] + block)?
+        say_use(x.name, f.header, f.include, its.at)
+      0
     f: guess.Found:
       io.print("{x.name}: " + if f.count == 0 then "no C files, only headers" else if f.count == 1 then "1 C file, and it compiles" else "{f.count} C files, and they compile")
-      write_entry(its, x.name, "    {pin}" + listed("sources", f.sources) + listed("include", if f.include == ["."] and f.count > 0 then [] else f.include))?
+      write_entry(its, x.name, "    {pin}" + listed("sources", f.sources) + listed("include", if f.include == ["."] and f.count > 0 then [] else f.include) + (if f.system == "" then "" else in_block(f.system, (listed("needs", f.needs) + listed("frameworks", f.frameworks)).replace("    ", "")[1..])))?
       say_use(x.name, f.header, f.include, its.at)
       0
 fn look(x: CLib, unlocked: Bool) -> guess.Found | guess.Unclear | IoError:
@@ -160,6 +177,9 @@ fn look(x: CLib, unlocked: Bool) -> guess.Found | guess.Unclear | IoError:
   done
 fn listed(key: Str, all: [Str]) -> Str:
   if all.is_empty() then "" else "\n    {key}: {all}"
+# Lines for one system, below the others of an entry
+fn in_block(system: Str, lines: Str) -> Str:
+  "\n    {system}:\n" + lines.lines().map(l => "      " + l).join("\n")
 fn say_use(name: Str, header: Str, include: [Str], its: manifest.Project, io: cap Stdio):
   let alias = if header == "" then name else name.lower()
   io.print("\nUse it with\n\n  #import \"{if header == "" then "..." else header}\" as {alias}")
@@ -236,6 +256,20 @@ fn write_entry(its: Around, name: Str, lines: Str, io: cap Stdio, sys: cap drive
   return bad("I cannot find the place for it in {to}. Add this below `c_libs:`:\n\n  {name}:\n{lines}") if not (read is manifest.Project) or not read.c_libs.any(x => x.name == name)
   driver.write(to, new)?
   io.print((if its.new != "" then "made {to}" else "{to}: added") + "\n\n  {name}:\n{lines}")
+# Puts lines for this system at the end of an entry.
+fn add_block(its: Around, x: CLib, block: Str, io: cap Stdio) -> () | IoError:
+  let to = its.at.path
+  let old = driver.read(to)?
+  let all = old.lines()
+  let end = x.pos.line - 1 + manifest.block_at(old, x.pos).lines().len()
+  let new = [..all[0..end], ..indented(block[1..].lines(), x.pos.col - 1), ..all[end..]].join("\n") + "\n"
+  let read = manifest.read(to, "", new, 0, [])
+  return bad("I cannot find the place for it in {to}. Add this to `{x.name}`:\n{block}") if not (read is manifest.Project) or not read.c_libs.any(y => y.name == x.name and y.kind.has_value())
+  driver.write(to, new)?
+  io.print("{to}: added to `{x.name}`\n{block}")
+# Two spaces for each step become `indent`.
+fn indented(lines: [Str], indent: Int) -> [Str]:
+  lines.map l => " ".repeat(indent_of(l) / 2 * indent) + l.trim()
 fn with_entry(old: Str, entry: Str) -> Str:
   var all = old.lines()
   let start = all.position l => l.starts_with("c_libs:")
@@ -253,8 +287,7 @@ fn with_entry(old: Str, entry: Str) -> Str:
   # As far to the right as the others
   let first = all[at + 1..end].position(l => l.trim() != "" and not l.trim().starts_with("#"))
   let indent = if first is Int then indent_of(all[at + 1 + first]) else 2
-  let moved = entry.lines().map l => " ".repeat(indent_of(l) / 2 * indent) + l.trim()
-  [..all[0..end], ..moved, ..all[end..]].join("\n") + "\n"
+  [..all[0..end], ..indented(entry.lines(), indent), ..all[end..]].join("\n") + "\n"
 
 fn indent_of(line: Str) -> Int:
   var n = 0

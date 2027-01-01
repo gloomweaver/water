@@ -120,6 +120,7 @@ The first three are compiled from `sources`. `*` stands for any part of a name, 
 * **`defines`** are `NAME` or `NAME=value`, as after `-D`. They count for the C files, and for every header that the program imports. If two libraries define the same
   name, a header gets the value of the library that it belongs to, and a header of your own the last one.
 * **`flags`** takes `-O...` (`-O2` without it), `-std=...`, `-fno-...` and features of the processor, such as `-mavx2`. Other flags could load or start something.
+* **`link`** names static libraries in it that are already compiled, such as `["lib/libraylib.a"]`, in place of `sources` or next to them. See [below](#libraries-that-are-already-compiled).
 * **`needs`** names libraries of the system that this one is linked with, as `-l` does: `["X11"]`. **`frameworks`** does the same for frameworks of macOS, such as
   `["Cocoa"]`, and means nothing on Linux.
 
@@ -148,6 +149,27 @@ c_libs:
 * Lists are added to those outside of the blocks. Everything else can only stand in one place.
 * A block can also say where the library comes from, such as `system:` in `macos:` and `git:` in `linux:`. Then the entry needs no such line outside.
 * `sources` in `macos:` takes Objective-C too, in files that end in `.m`.
+
+#### Libraries that are already compiled
+
+Some libraries have archives with a compiled version for each system. `water fetch` with the address of one writes this:
+
+```water
+c_libs:
+  raylib:
+    include: ["include"]
+    link: ["lib/libraylib.a"]
+    linux-x86-64:
+      url: "https://github.com/raysan5/raylib/releases/download/6.2/raylib-6.2_linux_amd64.tar.gz"
+      sha256: "586bbc32f3596d439382b1c5dbc6c1c573eb7e1d00fe92be7d4deb116883720d"
+      needs: ["X11"]
+```
+
+On another system, `water fetch` with the address of the archive for that one adds its block to the entry.
+
+* **Nobody can read what such a library does.** The checksum only makes sure that it stays the same. So take the C files if there are some.
+* Only static libraries work, which end in `.a`. With a `.so` or `.dylib`, the finished program would only run where that file is. Use `system:` for those.
+* `water fetch` tries a few libraries and frameworks that others often need. If a function is still missing, it says so, and you name the library in `needs` or `frameworks`.
 
 The first build compiles the library and keeps the result, until its lines, its files or the C compiler change. A program that imports no header needs none
 of the libraries. A `libs/` library can have `c_libs:` for working on it by itself, but in a project only the project's own file counts. If something is

@@ -1829,7 +1829,7 @@ const TIMEOUT = "--timeout="
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
 fn is_link_flag(a: Str) -> Bool:
-  is_c_flag(a) or a.starts_with(clibs.FRAMEWORK)
+  is_c_flag(a) or a.starts_with(clibs.FRAMEWORK) or clibs.is_archive(a)
 
 # What an editor wants to know about a program: the checker with its notes, and all errors.
 struct Look:
@@ -2042,6 +2042,12 @@ fn link_flags(l: Loader) -> [Str] | IoError:
       # They can need each other in any order, and the linker looks into each only once.
       out = joined(["-L" + path.join(cache()?, "c")], joined(out, out[0..out.len() - 1]))
     for x in l.project.c_libs:
+      if x.kind != manifest.From.System:
+        let all = clibs.linked(x, clibs.home(x, l.project.dir, cache()?)) else(e):
+          return IoError(msg: "{l.project.dir}{PROJECT}: {e.msg}")
+        # Twice, because they can need each other
+        out.append!(joined(all, if all.len() > 1 then all else []))
+    for x in l.project.c_libs:
       out.append!(clibs.system_flags(x))
   joined(out, l.flags)
 fn joined(a: [Str], b: [Str]) -> [Str]:
@@ -2222,7 +2228,7 @@ fn helper(env: cap Env) -> Str:
 fn shared_library(code: Str, flags: [Str], sys: cap System) -> Str | IoError:
   let c = ir.c_part(code) + ir.c_ways_back(code)
   let own = flags.filter(is_link_flag)
-  return "" if c == "" and not own.any(x => x.starts_with("-l"))
+  return "" if c == "" and not own.any(x => not x.starts_with("-L") and not x.starts_with("-I"))
   let mac = sys.env.platform().starts_with("mac")
   let dir = cache()?
   let cc = sys.env.get("CC") ?? "cc"

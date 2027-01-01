@@ -4,12 +4,18 @@ import std.path
 import clibs
 import driver
 import files
+import manifest
 
 struct Found:
   sources: [Str] = []
   include: [Str] = []
   header: Str = ""  # to import, or empty if several could be meant
   count: Int = 0  # of the C files
+  link: [Str] = []  # a compiled library, if there are no C files
+  system: Str = ""  # the block of `project.water` that this library is for
+  needs: [Str] = []
+  frameworks: [Str] = []
+  missing: Str = ""  # what it needs besides them, and nobody knows where that is
 struct Unclear:
   why: Str
   include: [Str] = []
@@ -48,14 +54,14 @@ fn find(name: Str, home: Str, work: Str, unlocked: Bool, sys: cap driver.System)
       parts.push!(Part(file: f, taken: usual.contains(f)))
     else if f.ends_with(".S") or f.ends_with(".s"):
       parts.push!(Part(file: f, taken: false))
+  let ready = all.filter f => f.ends_with(".a")
+  return compiled(name, home, work, ready, headers, unlocked) if parts.is_empty() and not ready.is_empty()
   if parts.is_empty():
     return Found(include: include, header: header(name, home, include)) if not headers.is_empty()
     return Unclear(why: if has_cpp(home) then "it has no C files. Water cannot use C++" else "it has no C files")
   return Unclear(why: "it has {parts.len()} C files, which is too many to try", include: include) if parts.len() > MAX_FILES
   let exe = driver.helper_program("locked", files.LOCKED, unlocked)?
-  let real = sys.fs.real_path(home) else(e):
-    return IoError(msg: e.msg)
-  driver.tool(["ln", "-s", real, path.join(work, "src")])?
+  show(home, work)?
   for _ in 0..ROUNDS:
     compile(parts!, include, work, exe)?
     let n = include.len()
@@ -65,6 +71,33 @@ fn find(name: Str, home: Str, work: Str, unlocked: Bool, sys: cap driver.System)
         add_folder(include!, h, headers)
     break if include.len() == n
   judged(parts!, include, name, home, work, exe)
+
+# Makes the library visible for the programs in the sandbox.
+fn show(home: Str, work: Str, sys: cap driver.System) -> () | IoError:
+  let real = sys.fs.real_path(home) else(e):
+    return IoError(msg: e.msg)
+  driver.tool(["ln", "-s", real, path.join(work, "src")])
+
+# A library without C files that is already compiled
+fn compiled(name: Str, home: Str, work: Str, all: [Str], headers: [Str], unlocked: Bool, sys: cap driver.System) -> Found | Unclear | IoError:
+  let top = if headers.any(h => h.starts_with("include/")) then "include" else main_folder([], headers)
+  let mine = if all.len() == 1 then all else all.filter(f => plain(path.stem(f)) == plain(name))
+  return Unclear(why: "it has no C files, but several compiled libraries: {all.join(", ")}", include: [top]) if mine.len() != 1
+  let exe = driver.helper_program("locked", files.LOCKED, unlocked)?
+  show(home, work)?
+  let file = "src/" + mine[0]
+  let mac = sys.env.platform().starts_with("macos")
+  let ask = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "nm \"$1\" >out/0.names 2>/dev/null; lipo -archs \"$1\" >out/archs 2>/dev/null; :", "sh", file]
+  let out = driver.start_in(work, [exe], ask.join("\t") + "\n")?
+  return IoError(msg: out.err.trim()) if out.code != 0
+  var part = Part(file: mine[0], taken: true, done: true)
+  add_names(part!, sys.fs.read(path.join(work, "out/0.names")).value_or(""))
+  let whole = if mac then ["-Wl,-force_load," + file] else ["-Wl,--whole-archive", file, "-Wl,--no-whole-archive"]
+  let done = link([part], whole, work, exe)?
+  return IoError(msg: "{name}: {mine[0]} does not fit this system, which is {manifest.this_system()}. Nothing was added") if done.why != "" and done.missing.is_empty()
+  let archs = sys.fs.read(path.join(work, "out/archs")).value_or("")
+  let system = if archs.contains("x86_64") and archs.contains("arm64") then "macos" else manifest.this_system()
+  Found(include: [top], header: header(name, home, [top]), link: mine, system: system, needs: done.needs, frameworks: done.frameworks, missing: done.why)
 
 # Takes what belongs together, and links it.
 fn judged(parts: inout [Part], include: [Str], name: Str, home: Str, work: Str, exe: Str) -> Found | Unclear | IoError:
@@ -96,10 +129,14 @@ fn judged(parts: inout [Part], include: [Str], name: Str, home: Str, work: Str, 
         for s in p.defines:
           has.set!(s, p.file)
   let all = parts.filter p => p.taken
-  let missing = linked(parts, has, work, exe)?
-  return Unclear(why: missing, include: include) if missing != ""
+  var objects: [Str] = []
+  for i in 0..parts.len():
+    if parts[i].taken:
+      objects.push!(clibs.object(i))
+  let done = link(all, objects, work, exe)?
+  return Unclear(why: done.why, include: include) if done.why != ""
   let chosen = all.map p => p.file
-  Found(sources: patterns(home, chosen), include: include, header: header(name, home, include), count: all.len())
+  Found(sources: patterns(home, chosen), include: include, header: header(name, home, include), count: all.len(), system: if done.needs.is_empty() and done.frameworks.is_empty() then "" else if manifest.this_system().starts_with("macos") then "macos" else "linux", needs: done.needs, frameworks: done.frameworks)
 
 # ------------------------------------------------------------- names
 
@@ -112,7 +149,7 @@ fn add_files(home: Str, at: Str, depth: Int, out: inout [Str], fs: cap Fs):
     if x.is_dir:
       if depth < 8 and not is_aside(x.name):
         add_files(home, p, depth + 1, out!)
-    else if x.is_file and [".c", ".h", ".s", ".S"].any(e => x.name.ends_with(e)):
+    else if x.is_file and [".c", ".h", ".s", ".S", ".a"].any(e => x.name.ends_with(e)):
       out.push!(p)
 fn is_plain(name: Str) -> Bool:
   for i in 0..name.len():
@@ -284,30 +321,59 @@ fn add_folder(include: inout [Str], header: Str, headers: [Str]):
   if not include.contains(dir):
     include.push!(dir)
 
-# Links everything into a program that does nothing, and says what is wrong.
-fn linked(parts: [Part], has: Map<Str, Str>, work: Str, exe: Str, sys: cap driver.System) -> Str | IoError:
-  let cc = sys.env.get("CC") ?? "cc"
+# What linking gave. `why` is empty if nothing is missing.
+struct Linked:
+  why: Str = ""
+  missing: [Str] = []
+  needs: [Str] = []
+  frameworks: [Str] = []
+# Libraries of the system that others often need. They are only tried if something is missing.
+const LINUX = ["X11", "GL", "asound", "z", "stdc++"]
+const MAC = ["z", "c++", "objc"]
+const FRAMEWORKS = ["Cocoa", "IOKit", "CoreVideo", "OpenGL", "Metal", "QuartzCore", "CoreAudio", "AudioToolbox", "Security"]
+
+# Links everything into a program that does nothing, and looks for what is missing in the libraries of the system.
+fn link(parts: [Part], objects: [Str], work: Str, exe: Str, sys: cap driver.System) -> Linked | IoError:
   driver.write(path.join(work, "out/main.c"), "int main(void) {{ return 0; }}\n")?
-  var words = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "\"$@\" 2>out/link.err && : >out/link.done; :", "sh", cc, "-o", "out/all", "out/main.c"]
-  for i in 0..parts.len():
-    if parts[i].taken:
-      words.push!(clibs.object(i))
-  words.append!(["-lpthread", "-lm"])
+  let mac = sys.env.platform().starts_with("macos")
+  var has: Map<Str, Bool> = Map()
+  for p in parts:
+    for s in [..p.defines, ..p.weak]:
+      has.set!(s, true)
+  var wants: [Str] = []
+  for p in parts:
+    for s in p.wants:
+      if not has.has(s):
+        has.set!(s, false)
+        wants.push!(s)
+  var best = try_link(objects, wants, work, exe)?
+  for n in [..(if mac then FRAMEWORKS.map(f => clibs.FRAMEWORK + f) else []), ..(if mac then MAC else LINUX).map(l => "-l" + l)]:
+    break if best.missing.is_empty()
+    var flags = best.needs.map l => "-l" + l
+    flags.append!(best.frameworks.map f => clibs.FRAMEWORK + f)
+    let next = try_link([..objects.copy(), ..flags, n], wants, work, exe)?
+    if next.why == "" or not next.missing.is_empty() and next.missing.len() < best.missing.len():
+      best.why = next.why
+      best.missing = next.missing
+      if n.starts_with("-l"):
+        best.needs.push!(n[2..])
+      else:
+        best.frameworks.push!(n[clibs.FRAMEWORK.len()..])
+  best
+fn try_link(objects: [Str], wants: [Str], work: Str, exe: Str, sys: cap driver.System) -> Linked | IoError:
+  let done = path.join(work, "out/link.done")
+  let _ = sys.fs.remove(done)
+  let words = ["env", "TMPDIR=out", "LC_ALL=C", "sh", "-c", "\"$@\" 2>out/link.err && : >out/link.done; :", "sh", sys.env.get("CC") ?? "cc", "-o", "out/all", "out/main.c", ..objects, "-lpthread", "-lm"]
   let out = driver.start_in(work, [exe], words.join("\t") + "\n")?
   return IoError(msg: out.err.trim()) if out.code != 0
-  return "" if driver.exists(path.join(work, "out/link.done"), sys.fs)
+  return Linked() if driver.exists(done, sys.fs)
   let err = sys.fs.read(path.join(work, "out/link.err")).value_or("")
-  let weak = parts.filter(p => p.taken).map p => p.weak
-  var missing: [Str] = []
-  for p in parts:
-    continue if not p.taken
-    for s in p.wants:
-      if not has.has(s) and not missing.contains(s) and not weak.any(w => w.contains(s)) and is_named(err, s):
-        missing.push!(s)
-  return "they do not link: {first_error(err)}" if missing.is_empty()
+  let missing = wants.filter s => is_named(err, s)
+  return Linked(why: "it does not link: {first_error(err)}") if missing.is_empty()
   # macOS puts a `_` in front of each.
   let first = if sys.env.platform().starts_with("macos") and missing[0].starts_with("_") then missing[0][1..] else missing[0]
-  if missing.len() == 1 then "no file here has the function `{first}`" else "no file here has {missing.len()} functions that they need, such as `{first}`"
+  let why = if missing.len() == 1 then "no file here has the function `{first}`" else "no file here has {missing.len()} functions that it needs, such as `{first}`"
+  Linked(why: why, missing: missing)
 # Whether the linker complains about this name
 fn is_named(err: Str, name: Str) -> Bool:
   ["`{name}'", "'{name}'", "\"{name}\"", "symbol: {name}\n"].any q => err.contains(q)

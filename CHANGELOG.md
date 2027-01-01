@@ -19,6 +19,8 @@ fixes things.
   `.tar.gz` or `.zip`. `water fetch raylib`, `pcre2` and `sqlite` also work by name, with the settings that they need. Wrong arguments get an error that says what is wrong. See [docs/c.md](docs/c.md#libraries-of-a-project).
 * **C libraries that differ between systems:** an entry in `c_libs:` can have blocks such as `macos:` and `linux:`. `needs: ["X11"]` names libraries of the system, `frameworks: ["Cocoa"]` those of
   macOS, and `sources` takes Objective-C there. See [docs/c.md](docs/c.md#lines-for-one-system).
+* **C libraries that are already compiled:** `link: ["lib/libraylib.a"]` takes a static library from an archive, which can be another one for each system. `water fetch` with the address of such an archive
+  writes the entry. See [docs/c.md](docs/c.md#libraries-that-are-already-compiled).
 
 **Fixed:**
 
