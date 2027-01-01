@@ -3,12 +3,6 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
-## Unreleased
-
-**Fixed:**
-
-* Editors know the names of `project.water`: `project.` suggests its capabilities, which also show their text and lead to their line there, and `import` suggests `project`.
-
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.
