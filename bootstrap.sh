@@ -5,11 +5,11 @@
 #
 #   --backend   builds what is in Rust with cargo, even if the release has it from the same source
 set -eu
-version=0.7.0
+version=0.7.1
 sums="
-00cadc8b2b778859efc1ddbfb98d48496127f40d62b63b11f01ed81e9988a1cc  linux-arm64
-723a153f569329737cbec8d41b9d222633f83ca6b9d9300afa757dd2f1696b22  linux-x86-64
-bb6213828f8bab9e0355e4b01a5f8572e222beaca1e60dd8cdb9442b4fcbc865  macos-arm64
+f339501f000b7214a7f46d98b2fafa08b83e718fcc56cfc701f781d23fc0a4d2  linux-arm64
+b817c2e14081cb7de9a523b0728046f14d18e556a791fa1a27eb2917fb395463  linux-x86-64
+815464cb38551f600d768f0b8734ad1749e8ef388d67503f9b512884e84cb104  macos-arm64
 "
 cd "$(dirname "$0")"
 backend=
