@@ -72,9 +72,9 @@ struct Output:
 
   # Finds the matches that start between `from` and `to`. They are remembered from `from` on.
   fn find(self: inout Self, p: plan.Plan, w: inout regex.Work, text: Str, from: Int, to: Int):
-    self.found = []
+    self.found.clear!()  # which keeps the memory for the next line
     self.new = ""
-    self.put = []
+    self.put.clear!()
     return if not p.spans
     let end = if p.multi then min(text.len(), to + 128) else trimmed(p, text, from, to)
     let with_groups = p.a.replace is Str
@@ -82,20 +82,22 @@ struct Output:
     var last = -1  # where the last match ended
     var copied = from
     while at <= end:
-      let g = if with_groups then p.re.groups(w!, text[0..end], at) else p.re.span(w!, text[0..end], at)
-      break if g.is_empty() or g[0] >= to and not (g[0] == from and from == to)
-      at = if g[0] == g[1] then g[1] + 1 else g[1]
-      continue if g[0] == g[1] and g[1] == last
-      last = g[1]
-      self.found.push!(g[0] - from)
-      self.found.push!(g[1] - from)
+      let g: [Int] = if with_groups then p.re.groups(w!, text[0..end], at) else []
+      let m = (if with_groups then regex.span_of(g) else p.re.span(w!, text[0..end], at)) else:
+        break
+      break if m.from >= to and not (m.from == from and from == to)
+      at = if m.from == m.to then m.to + 1 else m.to
+      continue if m.from == m.to and m.to == last
+      last = m.to
+      self.found.push!(m.from - from)
+      self.found.push!(m.to - from)
       if with_groups:
-        self.new += text[copied..g[0]]
+        self.new += text[copied..m.from]
         let a = self.new.len()
         self.replace!(p, text, g)
         self.put.push!(a)
         self.put.push!(self.new.len())
-        copied = g[1]
+        copied = m.to
     if with_groups and self.found.len() > 0:
       let rest = if copied > to then end else min(end, to)
       if rest > copied:
@@ -184,9 +186,22 @@ struct Output:
     let ms = if new then self.put else self.found
     return self.several_found!(p, text, ms, offset, n) if p.multi and not context
     if p.a.only_matching:
+      # What stands before the first match of a line also stands before the others, unless it says where they are.
+      let same = not (p.color or p.column or p.a.byte_offset or self.url != "")
+      var head = ""
+      var all = [0, 0]  # the match in its own text
       for k in 0..ms.len() / 2:
-        self.before!(p, offset + ms[k * 2], n, ms[k * 2] + 1, context)
-        self.marked!(p, text[ms[k * 2]..ms[k * 2 + 1]], [0, ms[k * 2 + 1] - ms[k * 2]], context)
+        let a = ms[k * 2]
+        let b = ms[k * 2 + 1]
+        if k > 0 and same:
+          self.text += head
+        else:
+          let from = self.text.len()
+          self.before!(p, offset + a, n, a + 1, context)
+          if same:
+            head = self.text[from..].copy()
+        all[1] = b - a
+        self.marked!(p, text[a..b], all, context)
     else if p.a.vimgrep:
       for k in 0..ms.len() / 2:
         self.before!(p, offset + ms[k * 2], n, ms[k * 2] + 1, context)
