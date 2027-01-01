@@ -3,6 +3,10 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
+## Unreleased
+
+* `water fmt` leaves a call alone whose function has a `then` or `else` without an `if`. Before, formatting such a mistake a second time changed it again.
+
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.
