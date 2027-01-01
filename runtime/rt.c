@@ -4021,7 +4021,8 @@ Ast *rt_ast_type(Ast *a) {
 }
 void rt_ast_kind(Str *o, Ast *a) {
   static char *const names[] = {"ident", "number", "string", "char", "operator", "directive", "parens", "brackets", "braces", "angles", "block", "group", "top", "text"};
-  o->p = names[one(a)->kind]; o->n = strlen(o->p); o->own = 0;
+  while (a->kind == GROUP && a->n == 1) a = a->kids[0];
+  o->p = names[a->kind]; o->n = strlen(o->p); o->own = 0;
 }
 static uint32_t hexval(const char **p, int max) { uint32_t v = 0; for (int i = 0; i < max; i++) { char c = **p; int d = c >= '0' && c <= '9' ? c - '0' : (c | 32) >= 'a' && (c | 32) <= 'f' ? (c | 32) - 'a' + 10 : -1; if (d < 0) break; v = v * 16 + d; ++*p; } return v; }
 void rt_ast_text(Str *o, const char *pos, Ast *a) {

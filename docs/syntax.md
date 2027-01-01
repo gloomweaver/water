@@ -973,7 +973,24 @@ Macros are **hygienic by default** using lexical scope sets (Racket-style):
 * Identifiers introduced inside `quote:` resolve in the macro's definition scope and cannot capture, or be captured by, identifiers at the call site.
 * To intentionally introduce a binding visible to the caller (e.g., an anaphoric macro or DSL variable), a macro constructs an identifier with the caller's lexical context via `Ast.ident(name, ctx: call_site)`. `call_site` is the only context there is; it cannot be a node.
 
-#### Inspecting & Transforming Reader Trees (`std.ast`)
+#### Inspecting & Transforming Reader Trees (`Ast`)
+
+Every macro argument and `quote:` result is an `Ast`:
+
+| Function | Result |
+| --- | --- |
+| `node.kind()` | `"ident"`, `"number"`, `"string"`, `"char"`, `"operator"`, `"directive"`, `"parens"`, `"brackets"`, `"braces"`, `"angles"`, `"block"`, `"group"`, `"top"` or `"text"` |
+| `node.text()` | the text of an atom (name, number, string, character or operator) |
+| `node.len()`, `node.at(i)` | the number of children and the child at index `i` |
+| `node.groups()` | the children of a block, brackets or `text` node as `[Ast]` |
+| `node.block()` | the block itself, or the block at the end of a line |
+| `node.type()` | the type of a value as `Ast?` (only in `Typed` macros) |
+| `Ast.ident(name)` | a fresh hygienic identifier; `Ast.ident(name, ctx: call_site)` is visible to the caller |
+| `Ast.expand(tree)` | the tree after all macro calls in it are expanded |
+| `Ast.resolve(name)` | the declaration `name` refers to as `Ast?` (only in `Typed` macros) |
+| `Ast.error(tree, msg)` | reports a compile error at `tree` (optional `at: n` points to byte `n` of `tree.text()`) |
+| `Ast.block(parts)`, `Ast.group(parts)` | builds a block or line from `[Ast]` |
+| `Ast.parens(parts)`, `Ast.brackets(parts)`, `Ast.braces(parts)` | builds `( ... )`, `[ ... ]` or `{ ... }` from `[Ast]` |
 
 Macros are ordinary Water functions. Without an entry in `project.water` they have no capabilities, so they cannot touch `Fs` or `Net`, and a macro that finishes always gives the same result:
 
