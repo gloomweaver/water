@@ -324,7 +324,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
     _ -> ()
   let v = value(g!, p, e, ANY)?
   if g.notes.all_values:
-    g.notes.value_at!(ends_at(e), v.t)
+    g.notes.value_at!(copies.ends_at(e), v.t)
   let addr = g.at_home!(v.t, v.r)
   Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
 
@@ -1194,7 +1194,7 @@ fn assign(g: inout Gen, p: Prog, a: ast.Assign, pos: Pos) -> () | Error:
   let text = a.value.kind
   # From left to right: the indexes of the target and then the value, which may move the target or change its size
   let ixs = settled_indexes(g!, p, a.target, a.value)?
-  if a.op == "+=" and t == STR and text is ast.Joined and is_path(a.target):
+  if a.op == "+=" and t == STR and text is ast.Joined and walk.is_fixed(a.target):
     # The parts go straight to the end of the text.
     let vs = parts_of(g!, p, text.parts)?
     return () if vs.len() < text.parts.len()
@@ -1481,21 +1481,12 @@ fn expr(g: inout Gen, p: Prog, e: Expr, w: Int) -> V | Error:
   return never() if g.fs[g.top].dead
   return unsettled(g, v.t, e.pos) if g.ts.kind(v.t) == LATER
   if g.notes.all_values and not is_made(e):
-    g.notes.value_at!(ends_at(e), v.t)
+    g.notes.value_at!(copies.ends_at(e), v.t)
   v
 # Whether this is a name that only the compiler uses, such as the one for the value in `let x = f() else:`
 fn is_made(e: Expr) -> Bool:
   let n = e.kind
   n is Name and n.mark == -1
-# The place of the node that only this value ends with
-fn ends_at(e: Expr) -> Pos:
-  match e.kind:
-    c: ast.Call -> c.at
-    i: ast.Index -> i.at
-    t: ast.Try -> t.at
-    m: ast.Member -> m.at
-    l: ast.Lambda -> if l.at.line > 0 then l.at else e.pos
-    _ -> e.pos
 # For uses that need to know a type that later code settles
 fn unsettled(g: Gen, t: Int, pos: Pos) -> Error:
   fail("E113", pos, "nothing before this says what `" + g.ts.show(t) + "` holds; give the variable a type")
@@ -1859,12 +1850,6 @@ fn parts_of(g: inout Gen, p: Prog, parts: [Expr]) -> [V] | Error:
     vs.push!(v)
   g.leave_call!()
   vs
-# A variable or a field of one: finding it runs no code.
-fn is_path(e: Expr) -> Bool:
-  match e.kind:
-    Name -> true
-    m: ast.Member -> is_path(m.of[0])
-    _ -> false
 # The parts of a text, each as `str` shows it.
 fn joined(g: inout Gen, p: Prog, parts: [Expr]) -> V | Error:
   let vs = parts_of(g!, p, parts)?
@@ -4218,7 +4203,7 @@ fn apart(g: inout Gen, p: Prog, e: Expr) -> Expr | Error:
     Name -> e
     i: ast.Inst -> Expr(pos: e.pos, kind: ast.Inst(of: [apart(g!, p, i.of[0])?], types: i.types))
     m: ast.Member:
-      return e if is_path(m.of[0])
+      return e if walk.is_fixed(m.of[0])
       Expr(pos: e.pos, kind: ast.Member(of: [kept_as(g!, expr(g!, p, m.of[0], ANY)?, e.pos)], name: m.name, at: m.at))
     _ -> kept_as(g!, expr(g!, p, e, ANY)?, e.pos)
 fn is_change(e: Expr) -> Bool:
