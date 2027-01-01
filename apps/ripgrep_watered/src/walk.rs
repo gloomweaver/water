@@ -389,7 +389,7 @@ pub fn root(o: &Options, shown: &[u8], info: &FileInfo) -> Job {
         marks: vec![],
         ids: vec![],
     };
-    if o.a.follow {
+    if o.a.follow || o.a.one_file_system {
         job.ids = vec![info.device, info.inode];
     }
     // The folders above it
