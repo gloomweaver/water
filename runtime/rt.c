@@ -2687,7 +2687,8 @@ void rt_file_read(Str *o, int64_t id, int64_t max) {
   sock_put(id);
 }
 // Drops the first `keep` bytes of the text, and adds up to `max` bytes of the file. Its memory is used again.
-int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {
+// With `at`, they come from that position, and the position of the file stays. -1 is for the next ones.
+static int64_t file_onto(Str *s, int64_t id, int64_t keep, int64_t max, int64_t at) {
   last_errno = 0; last_msg = 0;
   if (max < 1) { fail_with(EINVAL, "the size of a read must be at least 1"); return 0; }
   if (keep < 0 || keep > s->n) { fail_with(EINVAL, "there is nothing to keep at that position"); return 0; }
@@ -2699,10 +2700,15 @@ int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {
   else { Str r = new_str_loose(left + max); memcpy(r.p, s->p + keep, left); rt_str_drop(s); *s = r; }
   s->n = left;
   ssize_t n;
-  do n = read(f.fd, s->p + left, max); while (n < 0 && errno == EINTR);
-  if (n < 0) { last_errno = errno; n = 0; }
+  do n = at < 0 ? read(f.fd, s->p + left, max) : pread(f.fd, s->p + left, max, at); while (n < 0 && errno == EINTR);
+  if (n < 0) { if (at >= 0 && errno == ESPIPE) fail_with(ESPIPE, "this is no file with positions"); else last_errno = errno; n = 0; }
   s->n += n; sock_put(id);
   return n;
+}
+int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) { return file_onto(s, id, keep, max, -1); }
+int64_t rt_file_at(Str *s, int64_t id, int64_t at, int64_t max) {
+  if (at < 0) { last_errno = 0; last_msg = 0; fail_with(EINVAL, "a position in a file must be at least 0"); return 0; }
+  return file_onto(s, id, s->n, max, at);
 }
 // A pipe that nobody reads any more is an error here, and does not stop the program.
 static ssize_t write_quiet(int fd, const char *p, size_t n) {

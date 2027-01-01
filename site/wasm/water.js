@@ -75,7 +75,7 @@
       (a, b, n) => {
         const f = files.open.get(Math.floor(n / 2 ** 24)); if (!f || f.how) return -ERR.BAD_FILE;
         const r = files.get(f.p); if (typeof r === "number") return r;
-        const part = r.slice(f.at, f.at + n % 2 ** 24); f.at += part.length; return give(part);
+        const at = a(), from = at ? Number(at) : f.at, part = r.slice(from, from + n % 2 ** 24); if (!at) f.at += part.length; return give(part);
       },
       (a, b, n) => { const f = files.open.get(n); return f && f.how ? files.put(f.p, join(files.files.get(f.p) ?? new Uint8Array(0), a(true))) : -ERR.BAD_FILE; },
       (a, b, n) => files.open.delete(n) ? 0 : -ERR.BAD_FILE,

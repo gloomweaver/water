@@ -88,6 +88,14 @@ int64_t rt_file_next(Str *s, int64_t id, int64_t keep, int64_t max) {  // keeps 
   Str more, all, rest = {s->p + keep, s->n - keep, 0}; rt_file_read(&more, id, max); if (last_errno) return 0;
   int64_t n = more.n; rt_str_concat(&all, &rest, &more); rt_str_drop(&more); rt_str_drop(s); *s = all; return n;
 }
+int64_t rt_file_at(Str *s, int64_t id, int64_t at, int64_t max) {  // the same from a position, as a text for the host
+  if (at < 0) { fail_with(INVALID, "a position in a file must be at least 0"); return 0; }
+  Str o; if (bad_max(&o, max)) return 0;
+  char place[24]; snprintf(place, sizeof place, "%lld", (long long)at); Str a = {place, (int64_t)strlen(place), 0};
+  if (ask_text(&o, READ_PART, &a, id << 24 | (max > 1 << 20 ? 1 << 20 : max)) == -BAD_FILE) last_msg = "the file is closed";
+  if (last_errno) return 0;
+  rt_str_drop(s); *s = o; return o.n;
+}
 void rt_file_write(int64_t id, Str *data) { if (ask(WRITE_PART, data, 0, id) == -BAD_FILE) last_msg = "the file is closed"; }
 enum { FILE_ = 2 };
 void rt_net_close(int64_t id, int64_t kind) { ask(kind == FILE_ ? CLOSE : HANG_UP, 0, 0, id); }

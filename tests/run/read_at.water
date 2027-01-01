@@ -1,0 +1,62 @@
+# `fs.read_at`: a file at any position, also for several tasks at once
+import std.path
+
+fn why(r: Int | FsError) -> Str:
+  match r:
+    n: Int -> str(n)
+    e: FsError -> path.name(e.msg)
+
+# The sum of every second part
+fn sum(f: File, from: Int, fs: cap Fs) -> Int | FsError:
+  var text = ""
+  var all = 0
+  var at = from
+  while fs.read_at(f, text!, at, 1000)? > 0:
+    for i in 0..text.len():
+      all += Int(text[i])
+    at += 2000
+  all
+
+fn files(dir: Str, io: cap Stdio, fs: cap Fs, proc: cap Proc) -> () | FsError | ProcError:
+  fs.make_dir(dir)?
+  let a = path.join(dir, "a")
+  let data = "0123456789".repeat(12_345)
+  fs.write(a, data)?
+  let f = fs.open(a)?
+  var text = "old"
+  for at in [7, 123_447, 123_450, 999_999, 0]:
+    let n = fs.read_at(f, text!, at, 6)?
+    io.print("{at}: {n} {text}")
+  io.print("next: {fs.read_part(f, 6)?}")
+  # At most 1 MB at a time, as in `read_next`
+  io.print("all: {fs.read_at(f, text!, 0, 5.mb)?}")
+  io.print("the same: {text == data}")
+
+  var total = 0
+  with scope: Scope = Scope.threads()
+  let one = scope.spawn sum(f, 0)
+  let two = scope.spawn sum(f, 1000)
+  io.print("two tasks: {one.join()? + two.join()?}")
+
+  # A file that is shorter than it was
+  fs.write(a, "abc")?
+  for at in [1, 5000]:
+    io.print("shorter: {fs.read_at(f, text!, at, 10)?}")
+  io.print(why(fs.read_at(f, text!, -1, 1)))
+  io.print(why(fs.read_at(f, text!, 0, 0)))
+  fs.close(f)
+  io.print(why(fs.read_at(f, text!, 0, 1)))
+
+  let p = path.join(dir, "pipe")
+  proc.run(["mkfifo", p])?
+  let writer = scope.spawn fs.append(p)
+  let r = fs.open(p)?
+  io.print(why(fs.read_at(r, text!, 0, 1)))
+  fs.close(r)
+  fs.close(writer.join()?)
+  for x in fs.list(dir)?:
+    fs.remove(path.join(dir, x))?
+  fs.remove(dir)?
+
+fn main(io: cap Stdio, fs: cap Fs, rand: cap Rand, proc: cap Proc) -> () | FsError | ProcError:
+  files("/tmp/water-read-at-{rand.bits()}")

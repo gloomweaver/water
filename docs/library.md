@@ -84,6 +84,7 @@ Everything here can fail with an `FsError`, except `close`.
 | `open(path)`, `create(path)`, `append(path)` | give a `File` for the functions below |
 | `read_part(file, max)` | the next bytes. An empty text means the end |
 | `read_next(file, text!, keep, max)` | the same, but onto the end of a text that is there already, of which it keeps what follows `keep`. Returns the number of bytes. Quicker for large files |
+| `read_at(file, text!, at, max)` | replaces the text with the bytes from position `at` on, and returns how many there were. Several tasks can share one file this way. A pipe has no positions, which is an `FsError` |
 | `write_part(file, data)`, `close(file)` | |
 | `list(path)` | the names in a folder, sorted |
 | `entries(path)` | the names and what each one is, in no order. Quicker than `list` and `info` |
