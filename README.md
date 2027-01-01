@@ -47,8 +47,8 @@ There are programs for Linux (arm64 and x86-64, with glibc 2.39 or newer) and ma
 `xcode-select --install` on macOS. With `clang`, `--release` makes faster programs.
 
 ```sh
-name=water-0.7.0-linux-arm64    # or water-0.7.0-linux-x86-64, or water-0.7.0-macos-arm64
-curl -LO https://github.com/gloomweaver/water/releases/download/v0.7.0/$name.tar.gz
+name=water-0.7.1-linux-arm64    # or water-0.7.1-linux-x86-64, or water-0.7.1-macos-arm64
+curl -LO https://github.com/gloomweaver/water/releases/download/v0.7.1/$name.tar.gz
 tar -xzf $name.tar.gz
 export PATH="$PWD/$name:$PATH"
 ```
