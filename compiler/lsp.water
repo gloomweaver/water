@@ -575,16 +575,16 @@ fn located(st: State, v: View, e: reader.Error, sys: cap driver.System) -> Json:
 # How much of the line belongs to the thing at a place
 fn token_len(i: look.Index, p: Pos) -> Int:
   let t = i.line(p)
-  let from = look.byte_at(t, p.col)
+  let from = reader.byte_at(t, p.col)
   var k = from
   if k < t.len() and t[k] == 34:
     k += 1
     while k < t.len() and t[k] != 34:
       k += 1
-    return look.width(t[from..min(k + 1, t.len())])
+    return reader.width(t[from..min(k + 1, t.len())])
   while k < t.len() and reader.id_char(t[k]):
     k += 1
-  max(look.width(t[from..k]), 1)
+  max(reader.width(t[from..k]), 1)
 
 # ---- formatting
 
@@ -631,14 +631,14 @@ struct Target:
 # Where the name around a place begins, or nothing if there is no name
 fn word_at(i: look.Index, p: Pos) -> Target?:
   let t = i.line(p)
-  var k = look.byte_at(t, p.col)
+  var k = reader.byte_at(t, p.col)
   while k > 0 and reader.id_char(t[k - 1]):
     k -= 1
   var end = k
   while end < t.len() and reader.id_char(t[end]):
     end += 1
   return None if end == k
-  Target(pos: Pos(file: p.file, line: p.line, col: look.width(t[0..k]) + 1), len: look.width(t[k..end]), def: -1)
+  Target(pos: Pos(file: p.file, line: p.line, col: reader.width(t[0..k]) + 1), len: reader.width(t[k..end]), def: -1)
 fn target(i: look.Index, p: Pos) -> Target?:
   let w = word_at(i, p) else:
     return None
@@ -654,7 +654,7 @@ fn target(i: look.Index, p: Pos) -> Target?:
 
 fn word(i: look.Index, t: Target) -> Str:
   let l = i.line(t.pos)
-  l[look.byte_at(l, t.pos.col)..look.byte_at(l, t.pos.col + t.len)]
+  l[reader.byte_at(l, t.pos.col)..reader.byte_at(l, t.pos.col + t.len)]
 
 # The lines of a declaration up to its body
 fn head(i: look.Index, p: Pos) -> Str:
@@ -686,19 +686,19 @@ fn code_end(t: Str) -> Int:
 fn comment(i: look.Index, p: Pos) -> Str:
   let lines = i.lines[p.file]
   return "" if p.line < 1 or p.line > lines.len()
-  let own = look.indent(lines[p.line - 1])
+  let own = reader.indent(lines[p.line - 1])
   var from = p.line - 1
   while from > 0:
     var k = from - 1
     if lines[k].trim() == ")":
       # The attribute can have several lines.
-      while k > 0 and (lines[k - 1].trim() == "" or look.indent(lines[k - 1]) > own):
+      while k > 0 and (lines[k - 1].trim() == "" or reader.indent(lines[k - 1]) > own):
         k -= 1
       k -= 1
-    break if k < 0 or look.indent(lines[k]) != own or not lines[k].trim().starts_with("@")
+    break if k < 0 or reader.indent(lines[k]) != own or not lines[k].trim().starts_with("@")
     from = k
   let end = from
-  while from > 0 and look.indent(lines[from - 1]) == own and is_comment(lines[from - 1].trim()):
+  while from > 0 and reader.indent(lines[from - 1]) == own and is_comment(lines[from - 1].trim()):
     from -= 1
   var out = lines[from..end].filter(l => is_comment(l.trim())).map(bare)
   let t = lines[p.line - 1]
@@ -712,7 +712,7 @@ fn of_the_cap(i: look.Index, p: Pos, own: Int) -> Str:
   let t = lines[p.line - 1].trim()
   return "" if own == 0 or not t.starts_with("fn ")
   var n = p.line - 1
-  while n > 0 and (lines[n - 1].trim() == "" or look.indent(lines[n - 1]) >= own):
+  while n > 0 and (lines[n - 1].trim() == "" or reader.indent(lines[n - 1]) >= own):
     n -= 1
   return "" if n == 0 or not lines[n - 1].trim().starts_with("impl ")
   let name = lines[n - 1].trim()[5..].split(" ")[0].split(".")
@@ -745,7 +745,7 @@ fn said(v: View, d: look.Def) -> Str:
   let t = word_at(v.i, d.pos) else:
     return ""
   let l = v.i.line(t.pos)
-  let from = look.byte_at(l, t.pos.col)
+  let from = reader.byte_at(l, t.pos.col)
   "Made by `{if from > 0 and l[from - 1] == 64 then "@" else ""}{word(v.i, t)}`."
 # How a method reads in a call, without the value in front of the dot
 fn call_of(v: View, d: look.Def) -> Str:
@@ -883,7 +883,7 @@ fn c_location(v: View, c: look.FromC) -> Json:
   let k = from ?? 0
   let end = if from is Int then k + c_word(c).len() else 0
   let line = at.line - 1
-  obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(line, units(l, look.width(l[0..k]) + 1))), m("end", point(line, units(l, look.width(l[0..end]) + 1)))]))])
+  obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(line, units(l, reader.width(l[0..k]) + 1))), m("end", point(line, units(l, reader.width(l[0..end]) + 1)))]))])
 # What an imported header has. What stands in its own folder comes before what it includes from elsewhere, and names that C reserves for
 # the system come last, or not at all if they begin with `__` and nobody asks for them.
 fn c_names(v: View, module: Int, typed: Str, out: inout [Json]):
@@ -1079,7 +1079,7 @@ fn built_in(v: View, t: Target, name: Str) -> known.Known?:
     return known.find("any", name) if name == "copy"
     return known.find(of, name + "!")
   let l = v.i.line(t.pos)
-  let from = look.byte_at(l, t.pos.col)
+  let from = reader.byte_at(l, t.pos.col)
   if from > 0 and l[from - 1] == 46:
     var k = from - 1
     # `Chan.new`, and `Array<Int, 3>.new` with types in between
@@ -1104,7 +1104,7 @@ fn instead(v: View, d: look.Def) -> known.Known?:
 # A word, a type or a unit of the language
 fn word_of(v: View, t: Target, name: Str) -> known.Known?:
   let l = v.i.line(t.pos)
-  let from = look.byte_at(l, t.pos.col)
+  let from = reader.byte_at(l, t.pos.col)
   if from > 1 and l[from - 1] == 46:
     return if reader.is_digit(l[from - 2]) and not named_before(l, from - 1) then known.row(known.UNITS, name) else None
   # A label or a field with such a name
@@ -1182,7 +1182,7 @@ fn definition(st: State, v: View, p: Pos) -> Json:
       return obj([m("uri", s(uri_of(file))), m("range", obj([m("start", point(0, 0)), m("end", point(0, 0))]))]) if file is Str
     let home = if d.at >= 0 then v.x.l.homes[d.at] else -1
     return location(st, v, Pos(file: home, line: 1, col: 1), 0) if home >= 0
-  location(st, v, d.pos, look.width(d.name))
+  location(st, v, d.pos, reader.width(d.name))
 fn type_definition(st: State, v: View, p: Pos) -> Json:
   let t = target(v.i, p) else:
     return Json()
@@ -1243,7 +1243,7 @@ fn symbol(v: View, k: Int) -> Json:
       let x = v.i.defs[c]
       if x.parent == k and x.kind != look.Kind.Type and x.pos.file == 1:
         kids.push!(symbol(v, c))
-  let len = if d.kind is look.Kind.Test then 4 else look.width(d.name)
+  let len = if d.kind is look.Kind.Test then 4 else reader.width(d.name)
   obj([
     m("name", s(if d.kind is look.Kind.Test then "test " + d.name.replace("\"", "") else (if d.name == "" then "?" else d.name))),
     m("kind", n(kind)),
@@ -1286,7 +1286,7 @@ fn hints(st: State, v: View, r: Json) -> Json:
       let t = v.x.g.notes.types.get(notes.key(d.pos)) ?? -1
       continue if not has_type(v, t)
       let whole = shown(v, t)
-      out.push!(obj([m("position", place(v.i, after(d.pos, look.width(d.name)))), m("label", s(": " + brief(whole))), m("kind", n(1)), m("tooltip", s(whole))]))
+      out.push!(obj([m("position", place(v.i, after(d.pos, reader.width(d.name)))), m("label", s(": " + brief(whole))), m("kind", n(1)), m("tooltip", s(whole))]))
     for e in v.x.g.notes.results.entries:
       let r = e.value
       continue if r.pos.file != 1 or r.pos.line < from or r.pos.line > to or not has_type(v, r.t)
@@ -1304,7 +1304,7 @@ fn hints(st: State, v: View, r: Json) -> Json:
     while last < ls.len() and not ls[last - 1].trim().ends_with(":"):
       last += 1
     let ways = ways_of(v, f)
-    let at_end = Pos(file: 1, line: last, col: look.width(ls[last - 1]) + 1)
+    let at_end = Pos(file: 1, line: last, col: reader.width(ls[last - 1]) + 1)
     out.push!(obj([m("position", place(v.i, at_end)), m("label", s("  " + needs.needs_text(v.x.l.p, all.ts, f, its))), m("tooltip", obj([m("kind", s("markdown")), m("value", s(ways))]))]))
   if st.hints_copies:
     for c in look.copied(v.x, 1):
@@ -1320,14 +1320,14 @@ fn hints(st: State, v: View, r: Json) -> Json:
       continue if g.pos.file != 1 or g.pos.line < from or g.pos.line > to or given_names(v, g, false) == ""
       let l = v.i.line(g.pos)
       # Capabilities come last, so this stands where the argument would.
-      var k = look.byte_at(l, g.pos.col)
+      var k = reader.byte_at(l, g.pos.col)
       while k < l.len() and l[k] != 40:
         k += 1
       continue if k == l.len()
       let end = look.last_argument(v.i.lines[1], g.pos.line, k)
       let c = v.i.lines[1][end.line - 1][end.at]
       let label = (if c == 40 then "" else if c == 44 then " " else ", ") + given_names(v, g, false)
-      let at = Pos(file: 1, line: end.line, col: look.width(v.i.lines[1][end.line - 1][0..end.at + 1]) + 1)
+      let at = Pos(file: 1, line: end.line, col: reader.width(v.i.lines[1][end.line - 1][0..end.at + 1]) + 1)
       out.push!(obj([m("position", place(v.i, at)), m("label", s(label)), m("kind", n(2)), m("tooltip", obj([m("kind", s("markdown")), m("value", s("This call gets " + given_names(v, g, true) + " without naming it."))]))]))
   list(out)
 fn cut_text(t: Str, most: Int) -> Str:
@@ -1352,7 +1352,7 @@ fn shape_of(st: Str, what: Str) -> Shape:
 fn view_for_call(st: inout State, file: Str, row: Int, character: Int) -> View:
   let lines = st.docs[file].text.split("\n")
   if row < lines.len():
-    let to = help.mended(help.filled(lines, row, look.byte_at(lines[row], col_at(lines[row], character))), row, look.byte_at(lines[row], col_at(lines[row], character)))
+    let to = help.mended(help.filled(lines, row, reader.byte_at(lines[row], col_at(lines[row], character))), row, reader.byte_at(lines[row], col_at(lines[row], character)))
     return analyse(st, file, to.join("\n"), Pos()) if to != lines
   refresh(st!, file)
   st.views[file]
@@ -1361,7 +1361,7 @@ fn signature(v: View, offsets: Bool, p: Pos) -> Json:
   let lines = v.i.lines[1]
   let row = p.line - 1
   return Json() if row >= lines.len()
-  let call = help.call_in(help.open_at(lines, row, look.byte_at(lines[row], p.col)), lines) else:
+  let call = help.call_in(help.open_at(lines, row, reader.byte_at(lines[row], p.col)), lines) else:
     return Json()
   let x = shape(v, call) else:
     return Json()
@@ -1371,7 +1371,7 @@ fn signature(v: View, offsets: Bool, p: Pos) -> Json:
     # Its place, because the same text can stand elsewhere in the line
     let k = from + (x.label[from..].find(y.text) ?? 0)
     from = k + y.text.len()
-    let where = if offsets then list([n(units(x.label, 1 + look.width(x.label[0..k]))), n(units(x.label, 1 + look.width(x.label[0..from])))]) else s(y.text)
+    let where = if offsets then list([n(units(x.label, 1 + reader.width(x.label[0..k]))), n(units(x.label, 1 + reader.width(x.label[0..from])))]) else s(y.text)
     var ms = [m("label", where)]
     if y.what != "":
       ms.push!(m("documentation", markdown(y.what)))
@@ -1406,7 +1406,7 @@ fn open_params(x: Shape, call: help.Open) -> [Int]:
 fn shape(v: View, call: help.Open) -> Shape?:
   let l = v.i.lines[1][call.line]
   let end = help.name_end(l, call.at)
-  let t = target(v.i, Pos(file: 1, line: call.line + 1, col: look.width(l[0..end]) + 1))?
+  let t = target(v.i, Pos(file: 1, line: call.line + 1, col: reader.width(l[0..end]) + 1))?
   var out = called_at(v, t, l, end)?
   # `x |> f(` has the first argument already, unless `_` says where it goes.
   let before = l[0..end - help.path_before(l, end).len()].trim()
@@ -1485,7 +1485,7 @@ fn struct_shape(v: View, d: look.Def, name: Str, what: Str) -> Shape?:
   for f in v.x.l.p.structs[d.at].fields:
     if v.x.l.p.structs[d.at].wraps:
       # The type stands behind the word `new`, where the field has its place.
-      let l = code_of(v.i.line(f.name.pos)[look.byte_at(v.i.line(f.name.pos), f.name.pos.col)..])
+      let l = code_of(v.i.line(f.name.pos)[reader.byte_at(v.i.line(f.name.pos), f.name.pos.col)..])
       let of = (if l.ends_with(":") then l[0..l.len() - 1] else l)[3..].trim()
       ps.push!(help.Param(text: of, name: "", of: of, what: ""))
       break
@@ -1747,7 +1747,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   var lines = text.split("\n")
   return Json() if row >= lines.len()
   let l = lines[row]
-  let end = look.byte_at(l, col_at(l, character))
+  let end = reader.byte_at(l, col_at(l, character))
   var from = end
   while from > 0 and reader.id_char(l[from - 1]):
     from -= 1
@@ -1765,7 +1765,7 @@ fn completion(st: State, file: Str, row: Int, character: Int, text: Str, paths: 
   let call = help.call_in(open, lines)
   lines[row] = l[0..end] + (if step then "zz_()" else "zz_") + l[end..]
   lines = help.mended(lines, row, end + 3 + 2 * Int(step))
-  let at = Pos(file: 1, line: row + 1, col: look.width(before) + 1)
+  let at = Pos(file: 1, line: row + 1, col: reader.width(before) + 1)
   let v = analyse(st, file, lines.join("\n"), at)
   var out = []
   if from > 0 and l[from - 1] == 46:
@@ -2051,6 +2051,8 @@ fn imports(root: Str, before: Str, fs: cap Fs) -> Json:
       out.push!(entry(name, 19, "", "", "1"))
   if typed == "":
     out.push!(entry("std", 9, "the standard library", "", "0"))
+    if not out.any(e => text_at(e, "label") == "project") and driver.project_dir(root).has_value():
+      out.push!(entry("project", 9, "project.water", "", "0"))
   list(out)
 
 # ---- repairs for warnings
@@ -2072,13 +2074,13 @@ fn actions(st: State, file: Str, p: Json) -> Json:
       "W003":
         let k = l.find("var ")
         if k is Int:
-          let u = units(l, look.width(l[0..k]) + 1)
+          let u = units(l, reader.width(l[0..k]) + 1)
           out.push!(action("Change `var` to `let`", uri, obj([m("start", point(row, u)), m("end", point(row, u + 3))]), "let", d))
       # `f(&x)` or `f(x)` for `f(x!)`
       "G014" | "E104":
         let f = change.open("", st.docs[file].text, []) else:
           continue
-        let edits = from_0_6.mark_at(f, f.top, f.starts[row] + look.byte_at(l, col_at(l, int_at(d, "range.start.character"))))
+        let edits = from_0_6.mark_at(f, f.top, f.starts[row] + reader.byte_at(l, col_at(l, int_at(d, "range.start.character"))))
         if not edits.is_empty():
           out.push!(repair("Mark the argument with `!`", [m(uri, list(edits.map e => obj([m("range", obj([m("start", spot(f, e.from)), m("end", spot(f, e.to))])), m("newText", s(e.new))])))], d))
       "E108" if st.views.has(file):
@@ -2086,6 +2088,11 @@ fn actions(st: State, file: Str, p: Json) -> Json:
         let edit = look.opening(v.x, lines, Pos(file: 1, line: row + 1, col: col_at(l, int_at(d, "range.start.character")))) else:
           continue
         out.push!(repair("Add `{edit.new.trim()}`", edits_of(st, v, [edit]), d))
+      "E135" if st.views.has(file):
+        let v = st.views[file]
+        let edit = look.limited(v.x, lines, Pos(file: 1, line: row + 1, col: col_at(l, int_at(d, "range.start.character")))) else:
+          continue
+        out.push!(repair("Limit to `{edit.new}`", edits_of(st, v, [edit]), d))
       "W005" | "W006" | "W008" if st.views.has(file):
         let v = st.views[file]
         for w in look.warnings(v.x, v.i, 1):
@@ -2096,7 +2103,7 @@ fn actions(st: State, file: Str, p: Json) -> Json:
 # A place in the text of a file
 fn spot(f: change.File, at: Int) -> Json:
   let row = f.line_at(at) - 1
-  point(row, units(f.line(row + 1), look.width(f.text[f.starts[row]..at]) + 1))
+  point(row, units(f.line(row + 1), reader.width(f.text[f.starts[row]..at]) + 1))
 fn action(title: Str, uri: Str, where: Json, new: Str, d: Json) -> Json:
   repair(title, [m(uri, list([obj([m("range", where), m("newText", s(new))])]))], d)
 # `changes` has a list of edits for each file.
