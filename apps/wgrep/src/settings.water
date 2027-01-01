@@ -13,7 +13,7 @@ fn read_args(io: cap Stdio, fs: cap Fs, env: cap Env) -> args.Args | args.Wrong:
   let given = env.args()
   let a = args.parse(given)?
   let file = env.get("RIPGREP_CONFIG_PATH").value_or("")
-  return a if a.no_config or file == "" or a.mode >= args.HELP
+  return a if a.no_config or file == "" or args.ends_at_once(a.mode)
   let text = fs.read(file) else(e):
     if not a.no_messages:
       io.eprint("wgrep: failed to read the file specified in RIPGREP_CONFIG_PATH: {e.msg}")
@@ -24,11 +24,11 @@ fn read_args(io: cap Stdio, fs: cap Fs, env: cap Env) -> args.Args | args.Wrong:
 
 fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env, proc: cap Proc) -> plan.Plan | args.Wrong:
   var a = a_
-  if a.mode == args.COUNT_MATCHES and a.invert:
-    a.mode = args.COUNT
-  else if a.mode == args.COUNT and a.only_matching:
-    a.mode = args.COUNT_MATCHES
-  let searches = a.mode < args.LIST_FILES
+  if a.mode == args.Mode.CountMatches and a.invert:
+    a.mode = args.Mode.Count
+  else if a.mode == args.Mode.Count and a.only_matching:
+    a.mode = args.Mode.CountMatches
+  let searches = args.searches(a.mode)
   var patterns: [Str] = []
   var used_input = false
   if searches:
@@ -69,7 +69,7 @@ fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env, proc: cap Proc
   p.heading = not a.vimgrep and (a.heading ?? out.is_terminal)
   p.column = a.column ?? a.vimgrep
   p.names = a.with_filename ?? (a.vimgrep or not p.one)
-  p.numbers = a.line_number ?? (not a.quiet and (a.mode == args.JSON or a.mode == args.STANDARD and (out.is_terminal and p.paths != ["-"] or p.column or a.vimgrep)))
+  p.numbers = a.line_number ?? (not a.quiet and (a.mode == args.Mode.Json or a.mode == args.Mode.Standard and (out.is_terminal and p.paths != ["-"] or p.column or a.vimgrep)))
   let term = env.get("TERM").value_or("dumb")
   p.color = a.color == args.When.Always or a.color == args.When.Auto and out.is_terminal and term != "dumb" and env.get("NO_COLOR") is EnvError
   plan.set_colors(p!, a.colors)?
@@ -77,12 +77,12 @@ fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env, proc: cap Proc
   if link != "" and p.color:
     p.link = link.replace("{{host}}", if link.contains("{{host}}") then host(a.hostname_bin, fs, env, proc) else "").replace("{{wslprefix}}", "")
     p.link_line = link.contains("{{line}}")
-  if a.mode == args.STANDARD:
+  if a.mode == args.Mode.Standard:
     p.between = if p.heading then "" else if p.before > 0 or p.after > 0 then a.separator else None
   p.term = if a.null_data then 0 else 10
   p.eol = if a.null_data then "\0" else if a.crlf then "\r\n" else "\n"
   p.slow = made.re.pcre is pcre.Pattern or a.all_lines or a.null_data
-  p.spans = p.match_color != "" or p.column or a.only_matching or a.vimgrep or a.replace is Str or p.stats() or a.mode == args.COUNT_MATCHES or p.multi and a.mode == args.COUNT
+  p.spans = p.match_color != "" or p.column or a.only_matching or a.vimgrep or a.replace is Str or p.stats() or a.mode == args.Mode.CountMatches or p.multi and a.mode == args.Mode.Count
   p.simple = not (p.spans or p.multi or p.color or a.null or a.byte_offset or a.trim or a.max_columns > 0)
   p.map = not env.platform().starts_with("macos") and (a.mmap == args.When.Always or a.mmap == args.When.Auto and p.paths.len() <= 10 and p.paths.all f => f != "-")
   if a.mmap == args.When.Auto and p.map:
@@ -90,7 +90,7 @@ fn settle(a_: args.Args, io: cap Stdio, fs: cap Fs, env: cap Env, proc: cap Proc
       p.map = p.map and is_file(f, fs)
   p.map = p.map and p.paths.all f => programs.command(p, f).is_empty()
   p.mapped = p.multi or p.map
-  p.tally = a.mode == args.COUNT and not (p.multi or p.stats() or a.quiet or a.invert or a.stop_on_nonmatch or p.before + p.after > 0 or a.max_count >= 0)
+  p.tally = a.mode == args.Mode.Count and not (p.multi or p.stats() or a.quiet or a.invert or a.stop_on_nonmatch or p.before + p.after > 0 or a.max_count >= 0)
   p.possible = not searches or a.max_count != 0 and (patterns.len() > 0 or a.invert)
   p.quit_early = a.quiet and not p.stats()
   # What depends on the lines before is left to one task, and so is PCRE2, which can fail.
@@ -159,8 +159,8 @@ test "what is searched":
 
 test "flags that change what others mean":
   with fs: Fs = test.fs
-  assert piped(["-c", "-o", "foo"])?.mode == args.COUNT_MATCHES
-  assert piped(["--count-matches", "-v", "foo"])?.mode == args.COUNT
+  assert piped(["-c", "-o", "foo"])?.mode == args.Mode.CountMatches
+  assert piped(["--count-matches", "-v", "foo"])?.mode == args.Mode.Count
   # `-A` and `-B` win over `-C`, wherever they stand.
   let p = piped(["-A1", "-C3", "foo"])?
   assert p.before == 3 and p.after == 1

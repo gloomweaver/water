@@ -61,19 +61,19 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
   # From here on, only these can be started.
   with proc: Proc = all.limit(exec: ["gzip", "bzip2", "xz", "lz4", "brotli", "zstd", "uncompress", "{a.pre}", "{a.hostname_bin}"])
   match a.mode:
-    args.HELP:
+    args.Mode.Help:
       return say(generate.short_help(), io)
-    args.LONG_HELP:
+    args.Mode.LongHelp:
       return say(generate.long_help(), io)
-    args.GENERATE:
+    args.Mode.Generate:
       return say(generate.made(a.generate), io)
-    args.PCRE2_VERSION:
+    args.Mode.Pcre2Version:
       let known = c.version()
       let _ = say(if known == "" then "PCRE2 is not available in this build of wgrep.\n" else known + "\n", io)
       return Int(known == "")
-    args.VERSION:
+    args.Mode.Version:
       return say("{generate.NAME} {generate.VERSION}\n", io)
-    args.LIST_TYPES:
+    args.Mode.ListTypes:
       let all = types.new(a.types)?
       return say(all.show(), io)
     _ -> ()
@@ -94,7 +94,7 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
     finish(p, sh, me!)
   else:
     at_once(p, o, sh, tasks)
-  if p.bare and a.mode < args.LIST_FILES and sh.searched.load() == 0:
+  if p.bare and args.searches(a.mode) and sh.searched.load() == 0:
     sh.failed.store(1)
     if not a.no_messages:
       io.eprint("wgrep: No files were searched, which means wgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
@@ -274,7 +274,7 @@ fn begin(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout r
 fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, named: Bool, sys: cap Search):
   let shown = if path == "-" then "<stdin>" else if p.a.path_separator != "" then path.replace("/", p.a.path_separator) else path
   let url = if p.link == "" or path == "-" then "" else p.link.replace("{{path}}", encoded(sys.fs.real_path(path).value_or("")))
-  if p.mode == args.LIST_FILES:
+  if p.mode == args.Mode.ListFiles:
     mark(sh.matched)
     if p.a.quiet:
       sh.stop.store(1)
@@ -305,7 +305,7 @@ fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: ino
       sh.stop.store(1)
   if p.stats():
     me.out.stats.time = sys.clock.monotonic() - start
-    if p.mode == args.JSON and not p.a.quiet:
+    if p.mode == args.Mode.Json and not p.a.quiet:
       me.out.json_end!(me.out.zero)
     me.stats.add!(me.out.stats)
   if me.out.text.len() > ENOUGH or p.a.line_buffered or p.heading:
@@ -322,7 +322,7 @@ fn opened(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: 
         let hit = file(p, sh, me!, w!, buf!, from!, named)?
         # Nobody would know of a mistake that comes after all that was wanted.
         return hit if r.code == 0 or from.at < r.out.len()
-        if p.mode != args.STANDARD and p.mode != args.JSON:
+        if p.mode != args.Mode.Standard and p.mode != args.Mode.Json:
           me.out.text = me.out.text[0..had]  # a number that is wrong
         return programs.failure(p, path, r)
       None -> ()
@@ -560,7 +560,7 @@ fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: i
   var s = search.start(p, named)
   let zero = if s.quit or s.convert then bytes.find(text[0..min(search.PART, text.len())], 0) else None
   var known = text.len()  # up to where zeros were looked for
-  if f.file is File and not last and s.parts and p.before + p.after == 0 and not p.quit_early and p.mode != args.FILES_WITH and p.mode != args.FILES_WITHOUT and zero is None:
+  if f.file is File and not last and s.parts and p.before + p.after == 0 and not p.quit_early and p.mode != args.Mode.FilesWith and p.mode != args.Mode.FilesWithout and zero is None:
     # Also a larger one, as long as there is no zero in it: where that is found depends on the parts, as do the lines
     # between two groups with context.
     let n = text.len()
@@ -661,7 +661,7 @@ const HEX = "0123456789ABCDEF"
 
 fn summary(p: plan.Plan, s: output.Stats, total: Duration) -> Str:
   let t = output.seconds(s.time)
-  if p.mode == args.JSON:
+  if p.mode == args.Mode.Json:
     return "{{\"data\":{{\"elapsed_total\":{{\"human\":\"{output.seconds(total)}s\",\"nanos\":{total % 1.s / 1.ns},\"secs\":{total / 1.s}}},\"stats\":{{\"bytes_printed\":{s.printed},\"bytes_searched\":{s.searched},\"elapsed\":{{\"human\":\"{t}s\",\"nanos\":{s.time % 1.s / 1.ns},\"secs\":{s.time / 1.s}}},\"matched_lines\":{s.lines},\"matches\":{s.matches},\"searches\":{s.files},\"searches_with_match\":{s.found}}}}},\"type\":\"summary\"}}\n"
   "\n{s.matches} matches\n{s.lines} matched lines\n{s.found} files contained matches\n{s.files} files searched\n{s.printed} bytes printed\n{s.searched} bytes searched\n{t} seconds spent searching\n{output.seconds(total)} seconds total\n"
 
