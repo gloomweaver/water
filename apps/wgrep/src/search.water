@@ -9,6 +9,12 @@ import regex
 import settings
 import std.test
 
+# What a zero byte means for the search. Files with text have none.
+enum OnZero:
+  Nothing  # It is a byte like any other.
+  Stop  # It ends the search.
+  OneMore  # One more match is enough, and its line is not printed.
+
 # What is known at one moment of the search. Positions are in the text at hand, which starts at `base` in the file.
 struct Search:
   base: Int = 0
@@ -21,8 +27,7 @@ struct Search:
   hole: Bool = false  # whether lines between `seen` and the start of the text were passed over
   matched: Bool = false
   count: Int = 0
-  quit: Bool = false  # a zero ends the search
-  convert: Bool = false  # after a zero, one more match is enough
+  on_zero: OnZero = OnZero.Nothing
   parts: Bool = false  # the file is searched as if it was read in parts
   zero: Int = -1
 
@@ -36,13 +41,13 @@ struct Search:
 
   # Looks for a zero in what is about to be printed. True ends the search.
   fn is_binary(self: inout Self, out: inout output.Output, text: Str, from: Int, to: Int) -> Bool:
-    return self.quit if self.zero >= 0
-    if (self.quit or self.convert) and not self.parts:
+    return self.on_zero == OnZero.Stop if self.zero >= 0
+    if self.on_zero != OnZero.Nothing and not self.parts:
       let i = bytes.find(text[from..to], 0)
       if i is Int:
         self.zero = self.base + from + i
         out.zero = self.zero
-        return self.quit
+        return self.on_zero == OnZero.Stop
     false
 
   # These four return whether to go on.
@@ -63,7 +68,7 @@ struct Search:
         if p.mode == args.Mode.Json:
           out.json_line!(p, text[from..to], self.base + from, self.number, false)
           return true
-        return false if self.convert and out.zero >= 0
+        return false if self.on_zero == OnZero.OneMore and out.zero >= 0
         out.show!(p, text[from..to], self.base + from, self.number, false)
         true
       _:
@@ -94,7 +99,7 @@ struct Search:
     if p.mode == args.Mode.Json:
       out.json_line!(p, text[from..to], self.base + from, self.number, true)
       return true
-    return false if self.convert and out.zero >= 0
+    return false if self.on_zero == OnZero.OneMore and out.zero >= 0
     out.show!(p, text[from..to], self.base + from, self.number, true)
     true
 
@@ -175,7 +180,7 @@ struct Search:
 
   # From one match to the next. False ends the search.
   fn quickly(self: inout Self, p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str) -> Bool:
-    if p.tally and (not self.quit or self.parts and self.zero < 0):
+    if p.tally and (self.on_zero != OnZero.Stop or self.parts and self.zero < 0):
       self.tally!(p, w!, out!, text)
       return true
     while self.at < text.len():
@@ -216,7 +221,7 @@ struct Search:
 
   # Looks for the first zero in a new part of the file.
   fn zero_in(self: inout Self, out: inout output.Output, part: Str, from: Int) -> Int?:
-    return None if self.zero >= 0 or not self.quit and not self.convert
+    return None if self.zero >= 0 or self.on_zero == OnZero.Nothing
     let i = bytes.find(part, 0)
     if i is Int:
       self.zero = self.base + from + i
@@ -315,16 +320,15 @@ fn lines_in(p: plan.Plan, text: Str) -> Int:
   bytes.count(text, p.term) + Int(text.len() > 0 and text[text.len() - 1] != p.term)
 
 fn start(p: plan.Plan, named: Bool) -> Search:
-  let binary = not p.a.as_text and not p.a.null_data
-  let convert = binary and (named or p.a.binary)
-  Search(convert: convert, quit: binary and not convert, parts: not p.mapped)
+  let on_zero = if p.a.as_text or p.a.null_data then OnZero.Nothing else if named or p.a.binary then OnZero.OneMore else OnZero.Stop
+  Search(on_zero: on_zero, parts: not p.mapped)
 
 # Searches a text that is there as a whole. `file` in main.water does the others.
 fn all_of(p: plan.Plan, w: inout regex.Work, out: inout output.Output, text: Str, named: Bool) -> Bool:
   var s = start(p, named)
   s.parts = false
   let zero = s.zero_in!(out!, text[0..min(PART, text.len())], 0)
-  if zero is None or not s.quit:
+  if zero is None or s.on_zero != OnZero.Stop:
     let _ = s.step!(p, w!, out!, text)
   finish(p, out!, s)
 
@@ -334,14 +338,14 @@ const PART = 64.kb
 fn finish(p: plan.Plan, out: inout output.Output, s: Search) -> Bool:
   let standard = p.mode == args.Mode.Standard and not p.a.quiet
   if standard and out.zero >= 0:
-    out.binary!(p, s.quit)
+    out.binary!(p, s.on_zero == OnZero.Stop)
   if p.stats():
     out.stats.files = 1
     out.stats.found = Int(out.count > 0)
     out.stats.searched = if not s.parts and s.zero >= 0 and s.zero < s.base + s.at then s.zero else s.base + s.at
     out.stats.printed = out.gone + out.text.len() - out.start - out.marks
   return out.count > 0 if standard or p.mode == args.Mode.Json and not p.a.quiet
-  if out.zero >= 0 and s.quit:
+  if out.zero >= 0 and s.on_zero == OnZero.Stop:
     # Nobody knows what else is in the file.
     return p.mode == args.Mode.FilesWithout
   if not p.a.quiet:
