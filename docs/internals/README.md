@@ -9,6 +9,7 @@ The other pages:
 
 * [The compiler, step by step](compiler.md): what each step makes of the same few lines, and where to start reading
 * [The runtime, part by part](runtime.md): memory, tasks, channels, files, network and the lockdown
+* [The regex engine, step by step](regex.md): from a pattern to a table, and the quick ways around it
 
 ## The way of a program
 
