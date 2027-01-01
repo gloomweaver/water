@@ -4173,15 +4173,21 @@ void *rt_cb_find(int64_t site, const char *pos) {
   rt_fail(pos, m, strlen(m)); return 0;
 }
 void rt_null(const char *pos, void *p) { if (!p) rt_fail(pos, "this C pointer is null", 22); }
-// ---- SHA-256 with the instructions of the processor
+// ---- SHA-256 and SHA-512 with the instructions of the processor
 
 #if defined(__aarch64__) && defined(__clang__)
 #include <arm_neon.h>
 #ifdef __linux__
 #include <sys/auxv.h>
 static int sha256_known(void) { return getauxval(AT_HWCAP) >> 6 & 1; }
+static int sha512_known(void) { return getauxval(AT_HWCAP) >> 21 & 1; }
+#elif defined(__APPLE__)
+#include <sys/sysctl.h>
+static int sha256_known(void) { return 1; }
+static int sha512_known(void) { int v = 0; size_t n = sizeof v; return sysctlbyname("hw.optional.arm.FEAT_SHA512", &v, &n, 0, 0) == 0 && v != 0; }
 #else
 static int sha256_known(void) { return 1; }
+static int sha512_known(void) { return 0; }
 #endif
 __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {
   uint32x4_t a = vld1q_u32(h), e = vld1q_u32(h + 4), a0 = a, e0 = e, w[4];
@@ -4193,8 +4199,29 @@ __attribute__((target("sha2"))) static void sha256_block(uint32_t *h, const uint
   }
   vst1q_u32(h, vaddq_u32(a, a0)); vst1q_u32(h + 4, vaddq_u32(e, e0));
 }
+__attribute__((target("sha3"))) static void sha512_blocks(uint64_t *h, const uint8_t *p, int64_t n, const uint64_t *k) {
+  uint64x2_t ab = vld1q_u64(h), cd = vld1q_u64(h + 2), ef = vld1q_u64(h + 4), gh = vld1q_u64(h + 6);
+  for (; n >= 128; n -= 128, p += 128) {
+    uint64x2_t ab0 = ab, cd0 = cd, ef0 = ef, gh0 = gh, w[8];
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 8; i++) w[i] = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(p + 16 * i)));
+#pragma clang loop unroll(full)
+    for (int i = 0; i < 40; i++) {
+      int j = i & 7;
+      uint64x2_t wk = vaddq_u64(w[j], vld1q_u64(k + 2 * i));
+      if (i < 32) w[j] = vsha512su1q_u64(vsha512su0q_u64(w[j], w[(j + 1) & 7]), w[(j + 7) & 7], vextq_u64(w[(j + 4) & 7], w[(j + 5) & 7], 1));
+      uint64x2_t t1 = vsha512hq_u64(vaddq_u64(gh, vextq_u64(wk, wk, 1)), vextq_u64(ef, gh, 1), vextq_u64(cd, ef, 1));
+      uint64x2_t a1 = vsha512h2q_u64(t1, cd, ab);
+      gh = ef; ef = vaddq_u64(cd, t1); cd = ab; ab = a1;
+    }
+    ab = vaddq_u64(ab, ab0); cd = vaddq_u64(cd, cd0); ef = vaddq_u64(ef, ef0); gh = vaddq_u64(gh, gh0);
+  }
+  vst1q_u64(h, ab); vst1q_u64(h + 2, cd); vst1q_u64(h + 4, ef); vst1q_u64(h + 6, gh);
+}
 #elif defined(__x86_64__)
 #include <immintrin.h>
+static int sha512_known(void) { return 0; }
+static void sha512_blocks(uint64_t *h, const uint8_t *p, int64_t n, const uint64_t *k) { (void)h; (void)p; (void)n; (void)k; }
 static int sha256_known(void) {
   unsigned a, b, c, d;
   if (!__get_cpuid(1, &a, &b, &c, &d) || !(c >> 9 & 1) || !(c >> 19 & 1)) return 0;  // SSSE3 and SSE4.1
@@ -4217,6 +4244,8 @@ __attribute__((target("sha,sse4.1"))) static void sha256_block(uint32_t *h, cons
 #else
 static int sha256_known(void) { return 0; }
 static void sha256_block(uint32_t *h, const uint8_t *p, const uint32_t *k) {}
+static int sha512_known(void) { return 0; }
+static void sha512_blocks(uint64_t *h, const uint8_t *p, int64_t n, const uint64_t *k) {}
 #endif
 // Adds the first 64 bytes of `s` to the hash. 0 if this processor has no instructions for it, or if there are fewer bytes; then `std.crypto`
 // computes it, or stops the program.
@@ -4226,6 +4255,15 @@ int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) {
   if (!x) atomic_store_explicit(&known, x = 1 + sha256_known(), memory_order_relaxed);
   if (x == 1 || s->n < 64) return 0;
   sha256_block(h, (const uint8_t *)s->p, k); return 1;
+}
+// The same for SHA-512, but for all whole blocks of 128 bytes in `s`. Gives how many bytes that was.
+int64_t rt_sha512(uint64_t *h, Str *s, uint64_t *k) {
+  static _Atomic int known;  // 1 no, 2 yes
+  int x = atomic_load_explicit(&known, memory_order_relaxed);
+  if (!x) atomic_store_explicit(&known, x = 1 + sha512_known(), memory_order_relaxed);
+  if (x == 1 || s->n < 128) return 0;
+  int64_t used = s->n & ~(int64_t)127;
+  sha512_blocks(h, (const uint8_t *)s->p, used, k); return used;
 }
 void rt_bytes_text(Str *o, List *l) { Str s = {l->p, l->n, 0}; rt_str_copy(o, &s); }
 void rt_ffi_text(char *p, Str *o) { Str s = {p, strlen(p), 0}; rt_str_copy(o, &s); }
