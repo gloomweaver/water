@@ -1,0 +1,529 @@
+// Which files are searched: those in the folders that were given, without what ignore files, globs and types leave out. `src/walk.water`
+namespace walk
+
+pub struct Options {
+    a: args.Args,
+    cwd: Vec<u8>,
+    globs: glob.Rules, // -g
+    types: types.Types,
+    user: glob.Rules, // the file with ignore rules for all of somebody's repositories
+    more: Vec<glob.Rules>, // --ignore-file
+    out: fs.Stream,       // where the output goes, which is not searched
+}
+
+// The ignore files of a folder
+struct Level {
+    dir: Vec<u8>,                // from the root, without a `/` at the end
+    above: bool,             // above the folder that was given
+    top: bool,               // the top of a repository
+    lists: Vec<glob.Rules>, // as in LISTS, and then `.git/info/exclude`
+}
+
+const LISTS: [str; 3] = [".rgignore", ".ignore", ".gitignore"]
+const DOT_GIT: i64 = 8
+const GIT_FILE: i64 = 16
+const JJ: i64 = 32
+
+pub struct Job {
+    shown: Vec<u8>, // the path to print. Empty for the current folder if nobody named it
+    full: Vec<u8>,  // from the root
+    depth: i64,
+    above: i64,      // how many of the folders of `full` are above the one that was given
+    marks: Vec<i64>, // for each folder of `full`, which ignore files it has
+    ids: Vec<i64>, // device and inode of each folder since the one that was given, if links are followed
+}
+
+pub struct Item {
+    shown: Vec<u8>,
+    full: Vec<u8>, // only for a folder
+    is_dir: bool,
+    device: i64,
+    inode: i64,
+}
+
+// ---- options
+
+pub fn options(a: args.Args, cwd: [u8], out: fs.Stream) -> Options needs { fs.Fs, std.sys.Env } fails { args.Wrong } {
+    let globs = chosen(a.globs, a.globs_no_case)?
+    for g in a.iglobs {
+        add_glob(mut globs, g, true)?
+    }
+    let more: Vec<glob.Rules> = []
+    if !a.no_files {
+        for f in a.ignore_files {
+            more.push(read_rules(f, a, true, true))
+        }
+    }
+    let user = if a.no_vcs || a.no_global {
+        glob.Rules.new()
+    } else {
+        read_rules(user_file(), a, true, false)
+    }
+    Options {
+        a: a.clone(),
+        cwd: owned(cwd),
+        globs,
+        types: if a.types.is_empty() { types.none() } else { types.new(a.types)? },
+        user,
+        more,
+        out,
+    }
+}
+
+pub fn chosen(all: [Vec<u8>], no_case: bool) -> glob.Rules fails { args.Wrong } {
+    let globs = glob.Rules.new()
+    for g in all {
+        add_glob(mut globs, g, no_case)?
+    }
+    globs
+}
+fn add_glob(mut rs: glob.Rules, g: [u8], no_case: bool) fails { args.Wrong } {
+    match try rs.add(g, no_case, false) {
+        .Err(r) => fail args.wrong(cat([b"error parsing glob '", g, b"': ", r.msg])),
+        .Ok(_) => (),
+    }
+}
+
+// Where git's settings say that the rules for all repositories are
+fn user_file() -> Vec<u8> needs { fs.Fs, std.sys.Env } {
+    let home = env.get("HOME") ?? []
+    let xdg = env.get("XDG_CONFIG_HOME") ?? []
+    let config: Vec<u8> = if !xdg.is_empty() {
+        move xdg
+    } else {
+        cat([home, b"/.config"])
+    }
+    for file in [cat([home, b"/.gitconfig"]), cat([config, b"/git/config"])] {
+        let .Ok(text) = try fs.read(file) else {
+            continue
+        }
+        if excludes_file(text) is .Some(named) {
+            return if same(named, b"~") || starts(named, b"~/") {
+                cat([home, tail(named, 1)])
+            } else {
+                move named
+            }
+        }
+    }
+    cat([config, b"/git/ignore"])
+}
+fn excludes_file(text: [u8]) -> Option<Vec<u8>> {
+    for line in lines(text) {
+        let .Some(eq) = find(line, b"=") else {
+            continue
+        }
+        if !same(lower(trimmed(cut(line, 0, eq))), b"excludesfile") {
+            continue
+        }
+        let v = trimmed(tail(line, eq + 1))
+        if starts(v, b"\"") {
+            v = trimmed(tail(v, 1))
+        }
+        if ends(v, b"\"") {
+            v = trimmed(cut(v, 0, len(v) - 1))
+        }
+        if !v.is_empty() && !has(v, b" ") {
+            return .Some(owned(v))
+        }
+    }
+    .None
+}
+
+fn read_rules(file: [u8], a: args.Args, tell: bool, must: bool) -> glob.Rules needs { fs.Fs } {
+    let rs = glob.Rules.new()
+    let say = tell && !a.no_ignore_messages && !a.no_messages
+    let text = match try fs.read(file) {
+        .Ok(x) => x,
+        .Err(e) => {
+            if must && say {
+                io.eprint(cat([b"wgrep: ", e.msg]))
+            }
+            return rs
+        }
+    }
+    let n: i64 = 0
+    for line in lines(if starts(text, b"\xef\xbb\xbf") { tail(text, 3) } else { text[..] }) {
+        n += 1
+        if (try rs.add(line, a.ignore_no_case, true)) is .Err(r) {
+            if say {
+                io.eprint(cat([b"wgrep: ", file, b": line ", num(n), b": error parsing glob '", line, b"': ", r.msg]))
+            }
+        }
+    }
+    rs
+}
+
+// ---- ignore files
+
+// One of the `lists` of a level
+@derive(Copy)
+struct Used {
+    level: u64,
+    list: u64,
+}
+
+pub struct Chain {
+    levels: Vec<Level>,
+    used: Vec<Used>, // the lists with rules, in the order in which they are asked
+    git: bool,       // whether we are in a repository
+}
+// Makes the levels fit a folder. Only what changed since the last one is read.
+pub fn Chain.new() -> Chain { Chain { levels: [], used: [], git: false } }
+pub fn Chain.go(mut me: Chain, o: Options, job: Job, marks: [i64], tell: bool) needs { fs.Fs } {
+    let ends: Vec<i64> = [0]
+    for i in 1..len(job.full) {
+        if job.full[i.to_u64()] == 47 {
+            ends.push(i)
+        }
+    }
+    if !job.full.is_empty() {
+        ends.push(len(job.full))
+    }
+    let old: u64 = 0
+    while old < me.levels.len()
+        && old < ends.len()
+        && same(me.levels[old].dir, cut(job.full, 0, ends[old]))
+        && me.levels[old].above == (old.to_i64() < job.above)
+    {
+        old += 1
+    }
+    me.levels.truncate(old)
+    for i in old..ends.len() {
+        me.levels.push(level(o,
+            cut(job.full, 0, ends[i]),
+            marks[i],
+            (i.to_i64()) < job.above,
+            tell && i == ends.len() - 1,
+        ))
+    }
+    me.git = o.a.no_git || me.levels.any({ l => l.top })
+    me.used.clear()
+    for k: u64 in 0..(if me.git { 4 } else { 2 }) {
+        let i = me.levels.len()
+        while i > 0 {
+            i -= 1
+            if me.levels[i].above && o.a.no_parent {
+                break
+            }
+            if !me.levels[i].lists[k].is_empty() {
+                me.used.push(Used { level: i, list: k })
+            }
+            if k >= 2 && me.levels[i].top {
+                break
+            }
+        }
+    }
+}
+
+fn level(o: Options, dir: [u8], marks: i64, above: bool, tell: bool) -> Level needs { fs.Fs } {
+    let l = Level {
+        dir: owned(dir),
+        above,
+        top: marks & (DOT_GIT | GIT_FILE | JJ) != 0,
+        lists: [],
+    }
+    for k: u64 in 0..3 {
+        let wanted = marks >> k.to_i64() & 1 == 1 && !(if k < 2 { o.a.no_dot } else { o.a.no_vcs })
+        l.lists.push(if wanted {
+            read_rules(cat([dir, b"/", LISTS[k]]), o.a, tell, false)
+        } else {
+            glob.Rules.new()
+        })
+    }
+    let git: Vec<u8> = if marks & DOT_GIT != 0 {
+        cat([dir, b"/.git"])
+    } else if marks & GIT_FILE != 0 {
+        common_dir(cat([dir, b"/.git"]))
+    } else {
+        []
+    }
+    l.lists.push(if git.is_empty() || o.a.no_vcs || o.a.no_exclude {
+            glob.Rules.new()
+        } else {
+            read_rules(cat([git, b"/info/exclude"]), o.a, tell, false)
+        })
+    l
+}
+// `.git` is a file in a worktree, which says where the rest is.
+fn common_dir(file: [u8]) -> Vec<u8> needs { fs.Fs } {
+    let text = fs.read(file) ?? []
+    if !starts(text, b"gitdir: ") {
+        return []
+    }
+    let dir = tail(lines(text)[0], 8)
+    let common = fs.read(cat([dir, b"/commondir"])) ?? []
+    if common.is_empty() {
+        return []
+    }
+    let name = lines(common)[0]
+    if starts(name, b".") {
+        cat([dir, b"/", name])
+    } else {
+        owned(name)
+    }
+}
+
+fn mark_of(name: [u8], is_dir: bool) -> i64 {
+    if same(name, b".rgignore") {
+        1
+    } else if same(name, b".ignore") {
+        2
+    } else if same(name, b".gitignore") {
+        4
+    } else if same(name, b".git") {
+        if is_dir { DOT_GIT } else { GIT_FILE }
+    } else if same(name, b".jj") {
+        JJ
+    } else {
+        0
+    }
+}
+
+// `dir` is the folder from the root.
+fn decide(o: Options, c: Chain, dir: [u8], shown: [u8], name: [u8], is_dir: bool) -> glob.Answer {
+    if !o.globs.is_empty() {
+        let d = o.globs.choose(o.cwd, shown, name, is_dir)
+        if d != glob.Answer.None {
+            return d
+        }
+    }
+    let by_file = by_files(o, c, dir, shown, name, is_dir)
+    if by_file == glob.Answer.Ignore || is_dir || !o.types.has_picks() {
+        return by_file
+    }
+    let by_type = o.types.decide(name)
+    if by_type == glob.Answer.None {
+        by_file
+    } else {
+        by_type
+    }
+}
+
+fn by_files(o: Options, c: Chain, dir: [u8], shown: [u8], name: [u8], is_dir: bool) -> glob.Answer {
+    for used in c.used {
+        let top = len(c.levels[used.level].dir)
+        // The path that is relative to that folder. Below the folder that was given, it is the end of what is shown.
+        let n = len(dir) + len(name) - top
+        let rules = c.levels[used.level].lists[used.list]
+        let d = if c.levels[used.level].above {
+            rules.decide(
+                cut(cat([dir, b"/", name]), top + 1, top + 1 + n),
+                name,
+                is_dir,
+            )
+        } else {
+            rules.decide(tail(shown, len(shown) - n), name, is_dir)
+        }
+        if d != glob.Answer.None {
+            return d
+        }
+    }
+    if c.git && !o.user.is_empty() {
+        let d = o.user.decide(glob.relative(o.cwd, shown), name, is_dir)
+        if d != glob.Answer.None {
+            return d
+        }
+    }
+    let i = o.more.len()
+    while i > 0 {
+        i -= 1
+        let d = o.more[i].decide(glob.relative(o.cwd, shown), name, is_dir)
+        if d != glob.Answer.None {
+            return d
+        }
+    }
+    glob.Answer.None
+}
+
+// ---- folders
+
+fn below(dir: [u8], name: [u8]) -> Vec<u8> {
+    if dir.is_empty() {
+        owned(name)
+    } else if ends(dir, b"/") {
+        cat([dir, name])
+    } else {
+        cat([dir, b"/", name])
+    }
+}
+
+// A folder to begin with
+pub fn root(o: Options, shown: [u8], info: fs.FileInfo) -> Job needs { fs.Fs } {
+    let real = fs.real_path(if shown.is_empty() { "." } else { shown }) ?? owned(b"/")
+    let job = Job {
+        shown: owned(shown),
+        full: if same(real, b"/") { [] } else { move real },
+        depth: 0,
+        above: 0,
+        marks: [],
+        ids: [],
+    }
+    if o.a.follow {
+        job.ids = [info.device, info.inode]
+    }
+    // The folders above it
+    let dir: Vec<u8> = []
+    let parts = split_by(job.full, b"/")
+    if !job.full.is_empty() {
+        for i in 0..parts.len() - 1 {
+            if i > 0 {
+                dir.push_bytes(cat([b"/", parts[i]]))
+            }
+            let marks: i64 = 0
+            for name in [".rgignore", ".ignore", ".gitignore", ".git", ".jj"] {
+                if (try fs.info(cat([dir, b"/", name]))) is .Ok(there) {
+                    marks |= mark_of(name, there.is_dir)
+                }
+            }
+            job.marks.push(marks)
+        }
+    }
+    job.above = len(job.marks)
+    job
+}
+
+pub struct Visit {
+    entries: Vec<fs.DirEntry>,
+    items: Vec<Item>,
+    marks: Vec<i64>, // for `deeper`
+    failed: bool,
+}
+
+// What is in a folder: first `open`, then `chain.go`, and then `choose` leaves out what is not wanted.
+pub fn open(o: Options, job: Job) -> Visit needs { fs.Fs } {
+    let out = Visit { entries: [], items: [], marks: [], failed: false }
+    if o.a.max_depth >= 0 && job.depth >= o.a.max_depth {
+        return out
+    }
+    let entries = match try fs.entries(if job.shown.is_empty() { "." } else { job.shown[..] }) {
+        .Ok(x) => x,
+        .Err(e) => {
+            if !o.a.no_messages {
+                io.eprint(cat([b"wgrep: ", e.msg]))
+            }
+            out.failed = true
+            return out
+        }
+    }
+    if same(o.a.sort, b"path") {
+        entries.sort_by({ a, b => a.name.cmp(b.name) })
+    }
+    let marks: i64 = 0
+    for e in entries {
+        if starts(e.name, b".") {
+            marks |= mark_of(e.name, e.is_dir)
+        }
+    }
+    out.marks = job.marks.clone()
+    out.marks.push(marks)
+    out.entries = move entries
+    out
+}
+pub fn choose(o: Options, chain: Chain, job: Job, v: Visit) -> Visit needs { fs.Fs } {
+    let out = Visit { entries: [], items: [], marks: v.marks.clone(), failed: v.failed }
+    for e in v.entries {
+        let shown = below(job.shown, e.name)
+        let is_dir = e.is_dir
+        let is_file = e.is_file
+        let device: i64 = 0
+        let inode: i64 = 0
+        if e.is_link {
+            if !o.a.follow {
+                continue
+            }
+            let to = match try fs.info(shown) {
+                .Ok(t) => t,
+                .Err(x) => {
+                    if !o.a.no_messages {
+                        io.eprint(cat([b"wgrep: ", x.msg]))
+                    }
+                    out.failed = true
+                    continue
+                }
+            }
+            is_dir = to.is_dir
+            is_file = to.is_file
+            device = to.device
+            inode = to.inode
+        }
+        let d = decide(o, chain, job.full, shown, e.name, is_dir)
+        if d == glob.Answer.Ignore || d == glob.Answer.None && !o.a.hidden && starts(e.name, b".") {
+            continue
+        }
+        if is_dir {
+            if o.a.follow && e.is_link {
+                let up = above(job.ids, device, inode)
+                if up >= 0 {
+                    if !o.a.no_messages {
+                        io.eprint(cat([b"wgrep: File system loop found: ", shown, b" points to an ancestor ", ancestor(job, up)]))
+                    }
+                    out.failed = true
+                    continue
+                }
+            }
+            if (o.a.follow || o.a.one_file_system) && inode == 0 {
+                let .Ok(i) = try fs.info(shown) else {
+                    continue
+                }
+                device = i.device
+                inode = i.inode
+            }
+            if o.a.one_file_system && device != job.ids[0] {
+                continue
+            }
+            out.items.push(Item {
+                shown: move shown,
+                full: cat([job.full, b"/", e.name]),
+                is_dir: true,
+                device,
+                inode,
+            })
+        } else if is_file {
+            if o.a.max_filesize >= 0 || o.out.is_file {
+                let .Ok(i) = try fs.info(shown) else {
+                    continue
+                }
+                if o.a.max_filesize >= 0 && i.size > o.a.max_filesize
+                    || o.out.is_file && i.device == o.out.device && i.inode == o.out.inode
+                {
+                    continue
+                }
+            }
+            out.items.push(Item { shown: move shown, full: [], is_dir: false, device: 0, inode: 0 })
+        }
+    }
+    out
+}
+
+fn above(ids: [i64], device: i64, inode: i64) -> i64 {
+    for i in 0..ids.len() / 2 {
+        if ids[i * 2] == device && ids[i * 2 + 1] == inode {
+            return i.to_i64()
+        }
+    }
+    -1
+}
+fn ancestor(job: Job, up: i64) -> [u8] {
+    let p: [u8] = job.shown
+    for _ in 0..len(job.ids) / 2 - 1 - up {
+        p = path.parent(p)
+    }
+    p
+}
+
+// The job for a folder that `choose` found
+pub fn deeper(o: Options, job: Job, marks: [i64], item: Item) -> Job {
+    let ids = job.ids.clone()
+    if o.a.follow {
+        ids.push(item.device)
+        ids.push(item.inode)
+    }
+    Job {
+        shown: item.shown.clone(),
+        full: item.full.clone(),
+        depth: job.depth + 1,
+        above: job.above,
+        marks: marks.to_vec(),
+        ids: move ids,
+    }
+}

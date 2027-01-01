@@ -1,0 +1,161 @@
+// What Water has by itself: its texts, vectors of 16 bytes, channels, and the capabilities for files and the terminal. The rest of this program is a
+// translation, function by function, and this is what it stands on. It uses the standard library of Blood where that does the same.
+
+pub const KB: i64 = 1024
+pub const MB: i64 = 1_048_576
+pub const GB: i64 = 1_073_741_824
+
+@inline(always)
+pub fn min(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+@inline(always)
+pub fn max(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+// An index is an `i64`, as in Water. As a `u64` a negative one becomes too large, so the one check of Blood covers both ends.
+@inline(always)
+pub fn len<T: ?Discard>(s: [T]) -> i64 { s.len().to_i64() }
+@inline(always)
+pub fn byte_at(s: [u8], i: i64) -> u8 { s[i.to_u64()] }
+// s[a..b]
+@inline(always)
+pub fn cut<T: ?Discard>(s: [T], a: i64, b: i64) -> [T] { s[a.to_u64()..b.to_u64()] }
+// s[a..]
+@inline(always)
+pub fn tail<T: ?Discard>(s: [T], a: i64) -> [T] { s[a.to_u64()..] }
+
+// ---- texts
+
+pub fn owned(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len())
+    out.push_bytes(s)
+    out
+}
+// `text += "{a}{b}"`: asks for memory once, and then copies each part.
+@inline
+pub fn add(mut to: Vec<u8>, parts: [[u8]]) {
+    let size: u64 = 0
+    for p in parts { size += p.len() }
+    to.reserve_u8(size)
+    for p in parts { to.push_bytes(p) }
+}
+// `"{a}{b}"`
+pub fn cat(parts: [[u8]]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    add(mut out, parts)
+    out
+}
+pub fn repeated(s: [u8], times: i64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..times { out.push_bytes(s) }
+    out
+}
+pub fn num(i: i64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(20)
+    out.push_i64(i)
+    out
+}
+pub fn same(a: [u8], b: [u8]) -> bool { std.bytes.eq(a, b) }
+pub fn starts(s: [u8], part: [u8]) -> bool { std.bytes.starts_with(s, part) }
+pub fn ends(s: [u8], part: [u8]) -> bool { std.bytes.ends_with(s, part) }
+pub fn find(s: [u8], part: [u8]) -> Option<i64> {
+    let i: u64 = std.bytes.find(s, 0, s.len(), part)
+    if i == s.len() && part.len() > 0 { .None } else { .Some(i.to_i64()) }
+}
+pub fn has(s: [u8], part: [u8]) -> bool { find(s, part) is .Some(_) }
+pub fn lower(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity_u8(s.len())
+    for c in s { out.push_byte(if c >= 65 && c <= 90 { c | 32 } else { c }) }
+    out
+}
+fn is_space(c: u8) -> bool { c == 32 || c >= 9 && c <= 13 }
+pub fn trimmed(s: [u8]) -> [u8] {
+    let a: u64 = 0
+    while a < s.len() && is_space(s[a]) { a += 1 }
+    let b: u64 = s.len()
+    while b > a && is_space(s[b - 1]) { b -= 1 }
+    s[a..b]
+}
+pub fn lines(s: [u8]) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    let from: u64 = 0
+    while from < s.len() {
+        let end: u64 = std.bytes.find_byte(s, from, s.len(), 10)
+        let to: u64 = if end > from && s[end - 1] == 13 { end - 1 } else { end }
+        out.push(s[from..to])
+        from = end + 1
+    }
+    out
+}
+pub fn split_by(s: [u8], sep: [u8]) -> Vec<[u8]> {
+    let out: Vec<[u8]> = []
+    let from: u64 = 0
+    loop {
+        let i: u64 = std.bytes.find(s, from, s.len(), sep)
+        out.push(s[from..i])
+        if i == s.len() { break }
+        from = i + sep.len()
+    }
+    out
+}
+pub fn join(parts: [[u8]], sep: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..parts.len() {
+        if i > 0 { out.push_bytes(sep) }
+        out.push_bytes(parts[i])
+    }
+    out
+}
+pub fn replaced(s: [u8], part: [u8], new: [u8]) -> Vec<u8> {
+    let parts: Vec<[u8]> = split_by(s, part)
+    join(parts, new)
+}
+pub fn parse_int(s: [u8]) -> Option<i64> {
+    let minus: bool = s.len() > 0 && s[0] == '-'
+    let i: u64 = if minus { 1 } else { 0 }
+    if i == s.len() { return .None }
+    let out: i64 = 0
+    while i < s.len() {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        let d: i64 = (s[i] - 48).to_i64()
+        if out > (std.i64.MAX - d) / 10 { return .None }
+        out = out * 10 + d
+        i += 1
+    }
+    .Some(if minus { 0 - out } else { out })
+}
+
+// ---- Simd<U8, 16>, which is `simd<u8, 16>` here. `+` and `-` wrap, as in Water.
+
+@inline(always)
+pub fn load(s: [u8], at: i64) -> simd<u8, 16> { std.simd.u8x16.load(s, at.to_u64()) }
+@inline(always)
+pub fn splat(b: u8) -> simd<u8, 16> { std.simd.u8x16.splat(b) }
+// For each of the 16 bytes of an index, the byte of `table` at the place in its lowest 4 bits
+@inline(always)
+pub fn look(table: simd<u8, 16>, i: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.swizzle(table, i & splat(15)) }
+@inline(always)
+pub fn plus(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_add(a, b) }
+@inline(always)
+pub fn minus(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.wrapping_sub(a, b) }
+@inline(always)
+pub fn smaller(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.min(a, b) }
+@inline(always)
+pub fn pick(m: simd<bool, 16>, a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { std.simd.u8x16.select(m, a, b) }
+@inline(always)
+pub fn bits(m: simd<bool, 16>) -> i64 { std.simd.boolx16.bitmask(m).to_i64() }
+@inline(always)
+pub fn any(m: simd<bool, 16>) -> bool { std.simd.boolx16.any(m) }
+// Blood has no sum of bytes that does not wrap, so this is a sum of four times four.
+@inline(always)
+pub fn sum_of(v: simd<u8, 16>) -> i64 {
+    std.simd.u32x4.reduce_add(std.simd.u8x16.udot(std.simd.u32x4.splat(0), v, splat(1))).to_i64()
+}
+// `v >> 4`
+@inline(always)
+pub fn high(v: simd<u8, 16>) -> simd<u8, 16> { v >> splat(4) }
+
+@inline(always)
+pub fn first_bit(b: i64) -> i64 { b.to_u64().trailing_zeros().to_i64() }
+@inline(always)
+pub fn last_bit(b: i64) -> i64 { 63 - b.to_u64().leading_zeros().to_i64() }
+@inline(always)
+pub fn count_bits(b: i64) -> i64 { b.to_u64().popcount().to_i64() }

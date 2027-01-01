@@ -1,0 +1,531 @@
+// Texts that every match has to contain, and a quick search for one of them. A text is a list of units, one for each byte. `std/regex_needle.water`
+namespace regex_needle
+
+// A unit is the byte that fits, plus FOLD where either case fits, plus WIDE for each byte after it that fits, too.
+pub const FOLD: i64 = 256
+pub const WIDE: i64 = 512
+
+// How often each of the most common bytes is in text and code. The others are rare.
+const COMMON: [u8; 97] = b" etaoinsrhldcumfpgwybv_.,()\"k-;:=/'0x1*{}2>#S\n<jTAIECqz[]R3P4NDLM5OF6BU8G79H+W&|!VK@Y$X%J?Q^Z\\~`\t"
+pub fn commonness(b: i64) -> i64 {
+    for i in 0..len(COMMON) {
+        if COMMON[i.to_u64()].to_i64() == b {
+            return 200000 / ((i + 8) * (i + 8))
+        }
+    }
+    if b == 0 {
+        return 1000
+    }
+    if b < 128 {
+        return 5
+    }
+    // In a text with other letters than English, each begins with one of a few bytes. Of the bytes that follow, those of capital letters are
+    // rarer, in Greek and in Cyrillic.
+    if b >= 0xc0 {
+        4000
+    } else if b >= 0x90 && b < 0xb0 {
+        100
+    } else {
+        400
+    }
+}
+
+pub fn low(b: i64) -> i64 {
+    b & 255
+}
+pub fn weight(b: i64) -> i64 {
+    let c = low(b)
+    let sum = commonness(c)
+    for k in 1..b / WIDE + 1 {
+        sum += commonness(c + k)
+    }
+    if b & FOLD != 0 {
+        sum + commonness(c - 32)
+    } else {
+        sum
+    }
+}
+
+pub struct Needle {
+    bytes: Vec<i64>,
+    word: Vec<u8>,   // the same as a text, if each unit is only a byte
+    padded: Vec<u8>, // with zeros at the end, so that there are always 16 bytes
+    mask: i64,   // one bit for each byte of a word up to 16 bytes
+    a: i64,      // the two places to look at first
+    b: i64,
+    c: i64,     // and one more to look at before the rest
+    rare: bool, // whether the first byte alone says much
+}
+pub fn Needle.new(bytes: [i64]) -> Needle {
+    let a: i64 = 0
+    for i in 1..len(bytes) {
+        if weight(bytes[i.to_u64()]) < weight(bytes[a.to_u64()]) {
+            a = i
+        }
+    }
+    let b = a
+    let least: i64 = 0
+    for i in 0..len(bytes) {
+        // Neighbours often come together: where there is a `k`, a `c` before it says little.
+        let w = weight(bytes[i.to_u64()]) * (if i - a == 1 || a - i == 1 { 4 } else { 1 })
+        if i != a && (b == a || w < least) {
+            b = i
+            least = w
+        }
+    }
+    let c = a
+    for i in 0..len(bytes) {
+        if i != a && i != b && (c == a || weight(bytes[i.to_u64()]) < weight(bytes[c.to_u64()])) {
+            c = i
+        }
+    }
+    let word: Vec<u8> = []
+    if std.slice.all(bytes, { b => b < FOLD }) { for b in bytes { word.push(b.to_u8()) } }
+    let padded = word.clone()
+    padded.resize_u8(word.len() + 16, 0)
+    let mask = (1 << min(16, len(word))) - 1
+    let rare = bytes[a.to_u64()] < WIDE && weight(bytes[a.to_u64()]) <= 120
+    Needle {
+        bytes: bytes.to_vec(),
+        word,
+        padded,
+        mask,
+        a,
+        b,
+        c,
+        rare,
+    }
+}
+
+fn Needle.at(me: Needle, text: [u8], i: i64) -> bool {
+    for k in 0..len(me.bytes) {
+        let b = me.bytes[k.to_u64()]
+        if (text[(i + k).to_u64()].to_i64() | b >> 3 & 32) - low(b) & 255 > b >> 9 {
+            return false
+        }
+    }
+    true
+}
+
+// `find` for a plain word
+fn Needle.find_word(me: Needle, text: [u8], from: i64) -> i64 {
+    let last = len(text) - len(me.word); // the last place where it can start
+    let n = last + 1 - from
+    if n <= 0 {
+        return -1
+    }
+    if last < 63 {
+        return me.slowly(text, from)
+    }
+    // What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
+    let ta = cut(text, from + me.a, from + me.a + n)
+    let tb = cut(text, from + me.b, from + me.b + n)
+    let want_a = splat(me.word[me.a.to_u64()])
+    let want_b = splat(me.word[me.b.to_u64()])
+    let k: i64 = 0
+    let tries: i64 = 0
+    while k + 64 <= n {
+        // The rarer byte alone is enough while it really is rare.
+        if me.rare && k > 0 && tries <= k / 768 {
+            tries += 1
+            while k + 128 <= n && !one(cut(ta, k, k + 128), want_a) {
+                k += 128
+            }
+        }
+        let stop = if me.rare && tries <= k / 768 {
+            min(n, k + if k > 0 { 128 } else { 256 })
+        } else {
+            n
+        }
+        let pa = cut(ta, k, stop)
+        let pb = cut(tb, k, stop)
+        let j: i64 = 0
+        while j + 64 <= len(pa) {
+            if pairs(cut(pa, j, j + 64), cut(pb, j, j + 64), want_a, want_b) {
+                let p = me.in_block(text, from + k + j, want_a, want_b)
+                if p >= 0 {
+                    return p
+                }
+            }
+            j += 64
+        }
+        if j == 0 {
+            break
+        }
+        k += j
+    }
+    if k == n {
+        return -1
+    }
+    // The last places, together with some before them that were looked at already or do not count
+    let p = me.in_block(text, last - 63, want_a, want_b)
+    if p < 0 {
+        -1
+    } else {
+        me.slowly(text, max(p, from + k))
+    }
+}
+
+// Where it starts among the 64 places from `i` on, or -1
+fn Needle.in_block(me: Needle, text: [u8], i: i64, want_a: simd<u8, 16>, want_b: simd<u8, 16>) -> i64 {
+    let ta = cut(text, i + me.a, i + me.a + 64)
+    let tb = cut(text, i + me.b, i + me.b + 64)
+    // One bit for each place where both bytes fit
+    let found = both(ta, tb, 0, want_a, want_b)
+        | both(ta, tb, 16, want_a, want_b) << 16
+        | both(ta, tb, 32, want_a, want_b) << 32
+        | both(ta, tb, 48, want_a, want_b) << 48
+    while found != 0 {
+        let p = i + first_bit(found)
+        if me.is_at(text, p) {
+            return p
+        }
+        found &= found.wrapping_sub(1)
+    }
+    -1
+}
+// Whether the word is at this place
+fn Needle.is_at(me: Needle, text: [u8], p: i64) -> bool {
+    if len(me.word) <= 16 && p + 16 <= len(text) {
+        return bits(load(text, p) == load(me.padded, 0)) & me.mask == me.mask
+    }
+    same(cut(text, p, p + len(me.word)), me.word)
+}
+// One place after the other
+fn Needle.slowly(me: Needle, text: [u8], from: i64) -> i64 {
+    for i in from..len(text) - len(me.bytes) + 1 {
+        if me.at(text, i) {
+            return i
+        }
+    }
+    -1
+}
+
+// Where it is first, from `from` on, or -1
+pub fn Needle.find(me: Needle, text: [u8], from: i64) -> i64 {
+    if !me.word.is_empty() {
+        return me.find_word(text, from)
+    }
+    let x = me.bytes[me.a.to_u64()]
+    let y = me.bytes[me.b.to_u64()]
+    let z = me.bytes[me.c.to_u64()]
+    let want_a = splat(low(x).to_u8())
+    let want_b = splat(low(y).to_u8())
+    let want_c = splat(low(z).to_u8())
+    let fold_a = splat((x >> 3 & 32).to_u8())
+    let fold_b = splat((y >> 3 & 32).to_u8())
+    let fold_c = splat((z >> 3 & 32).to_u8())
+    let wide_a = splat((x >> 9).to_u8())
+    let wide_b = splat((y >> 9).to_u8())
+    let wide_c = splat((z >> 9).to_u8())
+    let last = len(text) - len(me.bytes); // the last place where it can start
+    let narrow = x < WIDE && y < WIDE
+    let i = from
+    let tries: i64 = 0
+    while i + 15 <= last {
+        // What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
+        let n = last + 1 - i
+        let ta = cut(text, i + me.a, i + me.a + n)
+        let tb = cut(text, i + me.b, i + me.b + n)
+        let tc = cut(text, i + me.c, i + me.c + n)
+        let k: i64 = 0
+        // More at once, as long as nothing is there. The rarer byte alone is enough while it really is rare.
+        if me.rare && i > from && tries <= (i - from) / 768 {
+            tries += 1
+            if x < FOLD {
+                while k + 128 <= n && !one(cut(ta, k, k + 128), want_a) {
+                    k += 128
+                }
+            } else {
+                while k + 128 <= n && !one_fold(cut(ta, k, k + 128), want_a, fold_a) {
+                    k += 128
+                }
+            }
+        }
+        let stop = if me.rare && tries <= (i + k - from) / 768 {
+            min(n, k + if i > from { 128 } else { 256 })
+        } else {
+            n
+        }
+        let pa = cut(ta, k, stop)
+        let pb = cut(tb, k, stop)
+        let j: i64 = 0
+        if narrow {
+            while j + 64 <= len(pa)
+                && !fold_pairs(
+                    cut(pa, j, j + 64),
+                    cut(pb, j, j + 64),
+                    want_a,
+                    want_b,
+                    fold_a,
+                    fold_b,
+                )
+            {
+                j += 64
+            }
+        } else {
+            while j + 64 <= len(pa)
+                && !wide_pairs(
+                    cut(pa, j, j + 64),
+                    cut(pb, j, j + 64),
+                    want_a,
+                    want_b,
+                    fold_a,
+                    fold_b,
+                    wide_a,
+                    wide_b,
+                )
+            {
+                j += 64
+            }
+        }
+        k += j
+        if stop < n && k + 64 > stop {
+            i += k
+            continue
+        }
+        let end = min(n, k + 64)
+        while k + 16 <= end {
+            let m = (minus(load(ta, k) | fold_a, want_a) <= wide_a) & (minus(load(tb, k) | fold_b, want_b) <= wide_b)
+            if any(m) {
+                let found = bits(m & (minus(load(tc, k) | fold_c, want_c) <= wide_c))
+                while found != 0 {
+                    let p = i + k + first_bit(found)
+                    if me.at(text, p) {
+                        return p
+                    }
+                    found &= found.wrapping_sub(1)
+                }
+            }
+            k += 16
+        }
+        i += k
+    }
+    while i <= last {
+        if me.at(text, i) {
+            return i
+        }
+        i += 1
+    }
+    -1
+}
+
+// One bit for each of 16 places where both bytes are
+fn both(x: [u8], y: [u8], at: i64, a: simd<u8, 16>, b: simd<u8, 16>) -> i64 { bits((load(x, at) == a) & (load(y, at) == b)) }
+// Whether a byte is somewhere in 128 bytes
+fn one(x: [u8], a: simd<u8, 16>) -> bool {
+    let k = (load(x, 0) == a) | (load(x, 16) == a)
+    let l = (load(x, 32) == a) | (load(x, 48) == a)
+    let m = (load(x, 64) == a) | (load(x, 80) == a)
+    let n = (load(x, 96) == a) | (load(x, 112) == a)
+    any(k | l | m | n)
+}
+fn one_fold(x: [u8], a: simd<u8, 16>, f: simd<u8, 16>) -> bool {
+    let k = (load(x, 0) | f == a) | (load(x, 16) | f == a)
+    let l = (load(x, 32) | f == a) | (load(x, 48) | f == a)
+    let m = (load(x, 64) | f == a) | (load(x, 80) | f == a)
+    let n = (load(x, 96) | f == a) | (load(x, 112) | f == a)
+    any(k | l | m | n)
+}
+// Whether both bytes are at the same place somewhere in 64 bytes each
+fn pairs(x: [u8], y: [u8], a: simd<u8, 16>, b: simd<u8, 16>) -> bool {
+    let m = (load(x, 0) == a) & (load(y, 0) == b) | (load(x, 16) == a) & (load(y, 16) == b)
+    let n = (load(x, 32) == a) & (load(y, 32) == b) | (load(x, 48) == a) & (load(y, 48) == b)
+    any(m | n)
+}
+// In both cases
+fn fold_pairs(x: [u8], y: [u8], a: simd<u8, 16>, b: simd<u8, 16>, f: simd<u8, 16>, g: simd<u8, 16>) -> bool {
+    let m = (load(x, 0) | f == a) & (load(y, 0) | g == b) | (load(x, 16) | f == a) & (load(y, 16) | g == b)
+    let n = (load(x, 32) | f == a) & (load(y, 32) | g == b) | (load(x, 48) | f == a) & (load(y, 48) | g == b)
+    any(m | n)
+}
+// The same for ranges of bytes
+fn wide_pairs(x: [u8], y: [u8], a: simd<u8, 16>, b: simd<u8, 16>, f: simd<u8, 16>, g: simd<u8, 16>, v: simd<u8, 16>, w: simd<u8, 16>) -> bool {
+    let k = (minus(load(x, 0) | f, a) <= v) & (minus(load(y, 0) | g, b) <= w)
+    let l = (minus(load(x, 16) | f, a) <= v) & (minus(load(y, 16) | g, b) <= w)
+    let m = (minus(load(x, 32) | f, a) <= v) & (minus(load(y, 32) | g, b) <= w)
+    let n = (minus(load(x, 48) | f, a) <= v) & (minus(load(y, 48) | g, b) <= w)
+    any(k | l | m | n)
+}
+
+// ---- from the tree
+
+// The bytes of something that is always the same, apart from its case. Empty if it is not.
+pub fn fixed(n: regex_syntax.Node) -> Vec<i64> {
+    match n.kind {
+        regex_syntax.TEXT => bytes_of(n.text),
+        regex_syntax.SET => {
+            let s: [regex_sets.Range] = n.set
+            if s.len() == 1 && s[0].lo == s[0].hi {
+                return bytes_of(if n.bytes {
+                    regex_syntax.byte(s[0].lo)
+                } else {
+                    regex_syntax.utf8(s[0].lo)
+                })
+            }
+            if s.len() == 1 && s[0].hi < 128 {
+                return [s[0].lo + (s[0].hi - s[0].lo) * WIDE]
+            }
+            let pair = s.len() == 2
+                && s[0].lo == s[0].hi
+                && s[1].lo == s[1].hi
+                && s[0].lo + 32 == s[1].lo
+                && s[1].lo < 128
+            if pair && s[0].lo & 32 == 0 {
+                [s[1].lo + FOLD]
+            } else {
+                []
+            }
+        }
+        regex_syntax.GROUP => fixed(n.kids[0]),
+        regex_syntax.ALL => {
+            let out: Vec<i64> = []
+            for k in n.kids {
+                let f = fixed(k)
+                if f.is_empty() {
+                    return []
+                }
+                out.append_copy(f)
+            }
+            out
+        }
+        _ => [],
+    }
+}
+fn bytes_of(s: [u8]) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for b in s { out.push(b.to_i64()) }
+    out
+}
+
+// Like `fixed`, but it may fit more than that: other letters than English in either case, where both take two bytes, such as `ж` and `Ж`
+fn near(n: regex_syntax.Node) -> Vec<i64> {
+    match n.kind {
+        regex_syntax.SET => {
+            let f = fixed(n)
+            let s: [regex_sets.Range] = n.set
+            if !f.is_empty() || n.bytes || s.len() > 2 || s.is_empty() {
+                return f
+            }
+            // Two letters, in two ranges or next to each other in one
+            let x = s[0].lo
+            let y = s[s.len() - 1].hi
+            if x < 128 || y > 0x7ff || (if s.len() == 1 { y != x + 1 } else { s[0].hi != x || s[1].lo != y }) {
+                return []
+            }
+            let a = bytes_of(regex_syntax.utf8(x))
+            let b = bytes_of(regex_syntax.utf8(y))
+            let first = b[0] - a[0]
+            if first == 0 && b[1] == a[1] + 1 {
+                return [a[0], a[1] + WIDE]
+            }
+            if first <= 1 && a[1] ^ b[1] == 32 {
+                [a[0] + first * WIDE, (a[1] | 32) + FOLD]
+            } else {
+                []
+            }
+        }
+        regex_syntax.GROUP => near(n.kids[0]),
+        regex_syntax.ALL => {
+            let out: Vec<i64> = []
+            for k in n.kids {
+                let f = near(k)
+                if f.is_empty() {
+                    return []
+                }
+                out.append_copy(f)
+            }
+            out
+        }
+        _ => fixed(n),
+    }
+}
+
+// How often a search for one of these stops for nothing: the lower, the better
+fn cost(all: [Vec<i64>]) -> i64 {
+    let sum: i64 = 0
+    for one in all {
+        let n: Needle = Needle.new(one)
+        sum += weight(one[n.a.to_u64()])
+            * (if n.a == n.b { 10000 } else { min(weight(one[n.b.to_u64()]), 10000) })
+            / 1000
+            + 1000 / len(one)
+    }
+    sum
+}
+
+// Texts of which every match contains at least one. Empty if there are none.
+pub fn required(n: regex_syntax.Node) -> Vec<Vec<i64>> {
+    match n.kind {
+        regex_syntax.TEXT | regex_syntax.SET => {
+            let f = near(n)
+            if !f.is_empty() {
+                return [f]
+            }
+            // Letters such as `\p{Greek}` begin with a byte that is nowhere in most files.
+            let s: [regex_sets.Range] = n.set
+            if s.is_empty() || n.bytes || s[0].lo < 128 {
+                return []
+            }
+            let first = bytes_of(regex_syntax.utf8(s[0].lo))[0]
+            [[
+                first + (bytes_of(regex_syntax.utf8(s[s.len() - 1].hi))[0] - first) * WIDE,
+            ]]
+        }
+        regex_syntax.GROUP => required(n.kids[0]),
+        regex_syntax.REPEAT => {
+            if n.least > 0 {
+                required(n.kids[0])
+            } else {
+                []
+            }
+        }
+        regex_syntax.ANY => {
+            let out: Vec<Vec<i64>> = []
+            for k in n.kids {
+                let r = required(k)
+                if r.is_empty() || out.len() + r.len() > 64 {
+                    return []
+                }
+                out.append_move(move r)
+            }
+            out
+        }
+        regex_syntax.ALL => {
+            let best: Vec<Vec<i64>> = []
+            let run: Vec<i64> = []
+            for i in 0..n.kids.len() + 1 {
+                // Of something that repeats, the first one belongs to what is before it, and the last one to what follows.
+                let again =
+                    i < n.kids.len() && n.kids[i].kind == regex_syntax.REPEAT && n.kids[i].least > 0
+                let f = if again {
+                    near(n.kids[i].kids[0])
+                } else if i < n.kids.len() {
+                    near(n.kids[i])
+                } else {
+                    []
+                }
+                run.append_copy(f)
+                if !f.is_empty() && !again {
+                    continue
+                }
+                if !run.is_empty() {
+                    best = better(best, [std.mem.take(mut run)])
+                }
+                run.append_copy(f)
+                if i < n.kids.len() {
+                    best = better(best, required(n.kids[i]))
+                }
+            }
+            best
+        }
+        _ => [],
+    }
+}
+fn better(move a: Vec<Vec<i64>>, move b: Vec<Vec<i64>>) -> Vec<Vec<i64>> {
+    if a.is_empty() || !b.is_empty() && cost(b) < cost(a) {
+        b
+    } else {
+        a
+    }
+}
