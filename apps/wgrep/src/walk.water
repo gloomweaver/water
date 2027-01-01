@@ -46,15 +46,15 @@ struct Item:
 
 # ---- options
 
-fn options(a: args.Args, cwd: Str, out: Stream, fs: cap Fs, env: cap Env, io: cap Stdio) -> Options | args.Wrong:
+fn options(a: args.Args, cwd: Str, out: Stream) -> Options | args.Wrong:
   var globs = chosen(a.globs, a.globs_no_case)?
   for g in a.iglobs:
     add_glob(globs!, g, true)?
   var more: [glob.Rules] = []
   if not a.no_files:
     for f in a.ignore_files:
-      more.push!(read_rules(f, a, true, true, fs, io))
-  let user = if a.no_vcs or a.no_global then glob.Rules() else read_rules(user_file(fs, env), a, true, false, fs, io)
+      more.push!(read_rules(f, a, true, true))
+  let user = if a.no_vcs or a.no_global then glob.Rules() else read_rules(user_file(), a, true, false)
   Options(a: a, cwd: cwd, globs: globs, types: if a.types.is_empty() then types.Types() else types.new(a.types)?, user: user, more: more, out: out)
 
 fn chosen(all: [Str], no_case: Bool) -> glob.Rules | args.Wrong:
@@ -120,7 +120,7 @@ struct Chain:
   git: Bool = false  # whether we are in a repository
 
   # Makes the levels fit a folder. Only what changed since the last one is read.
-  fn go(self: inout Self, o: Options, job: Job, marks: [Int], tell: Bool, fs: cap Fs, io: cap Stdio):
+  fn go(self: inout Self, o: Options, job: Job, marks: [Int], tell: Bool):
     var ends = [0]
     for i in 1..job.full.len():
       if job.full[i] == U8(47):
@@ -133,8 +133,8 @@ struct Chain:
     while self.levels.len() > same:
       self.levels.pop!()
     for i in same..ends.len():
-      self.levels.push!(level(o, job.full[0..ends[i]], marks[i], i < job.above, tell and i == ends.len() - 1, fs, io))
-    self.git = o.a.no_git or self.levels.any(l => l.top)
+      self.levels.push!(level(o, job.full[0..ends[i]], marks[i], i < job.above, tell and i == ends.len() - 1))
+    self.git = o.a.no_git or self.levels.any l => l.top
     self.used.clear!()
     for k in 0..if self.git then 4 else 2:
       var i = self.levels.len()
@@ -145,13 +145,13 @@ struct Chain:
           self.used.push!(Used(level: i, list: k))
         break if k >= 2 and self.levels[i].top
 
-fn level(o: Options, dir: Str, marks: Int, above: Bool, tell: Bool, fs: cap Fs, io: cap Stdio) -> Level:
+fn level(o: Options, dir: Str, marks: Int, above: Bool, tell: Bool) -> Level:
   var l = Level(dir: dir, above: above, top: marks & (DOT_GIT | GIT_FILE | JJ) != 0, lists: [])
   for k in 0..3:
     let wanted = marks >> k & 1 == 1 and not (if k < 2 then o.a.no_dot else o.a.no_vcs)
-    l.lists.push!(if wanted then read_rules(dir + "/" + LISTS[k], o.a, tell, false, fs, io) else glob.Rules())
-  let git = if marks & DOT_GIT != 0 then dir + "/.git" else if marks & GIT_FILE != 0 then common_dir(dir + "/.git", fs) else ""
-  l.lists.push!(if git == "" or o.a.no_vcs or o.a.no_exclude then glob.Rules() else read_rules(git + "/info/exclude", o.a, tell, false, fs, io))
+    l.lists.push!(if wanted then read_rules(dir + "/" + LISTS[k], o.a, tell, false) else glob.Rules())
+  let git = if marks & DOT_GIT != 0 then dir + "/.git" else if marks & GIT_FILE != 0 then common_dir(dir + "/.git") else ""
+  l.lists.push!(if git == "" or o.a.no_vcs or o.a.no_exclude then glob.Rules() else read_rules(git + "/info/exclude", o.a, tell, false))
   l
 # `.git` is a file in a worktree, which says where the rest is.
 fn common_dir(file: Str, fs: cap Fs) -> Str:
@@ -244,7 +244,7 @@ fn open(o: Options, job: Job, fs: cap Fs, io: cap Stdio) -> Visit:
     out.failed = true
     return out
   if o.a.sort == "path":
-    entries = entries.sort_by((a, b) => a.name < b.name)
+    entries = entries.sort_by (a, b) => a.name < b.name
   var marks = 0
   for e in entries:
     if e.name.starts_with("."):
