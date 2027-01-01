@@ -606,6 +606,18 @@ fn usage(set: Setup, sys: cap System) -> Str | Fail:
     let ran = sys.proc.capture([file + ".exe"], "")?
     return "  {words}: {ran.out}{ran.err}" if ran.out != "built\n"
     sys.fs.remove(file + ".exe")?
+  # `run` takes options before the file, and gives the rest to the program.
+  let dir = set.dir + "/bins"
+  path.make_dirs(dir)?
+  sys.fs.write(dir + "/project.water", "project:\n  name: \"bins\"\nbins:\n  args:\n    main: \"args.water\"\n  watched:\n    main: \"watched.water\"\n")?
+  sys.fs.write(dir + "/args.water", "fn main(io: cap Stdio, env: cap Env):\n  io.print(env.args().join(\" \"))\n")?
+  sys.fs.write(dir + "/watched.water", "fn main():\n  let _ = dbg(1)\n")?
+  for x in [["--bin args --release --no-lockdown", ""], ["--release --bin args -- --release x", "--release x"], ["--no-lockdown --release args.water --release", "--release"]]:
+    let ran = water_in(dir, set, ["run", ..x[0].split(" ")])?
+    return "  run {x[0]}: {ran.out}{ran.err}" if ran.out != x[1] + "\n"
+  # A release build takes no `dbg`.
+  let ran = water_in(dir, set, ["run", "--bin", "watched", "--release"])?
+  return "  run --bin watched --release: {ran.out}{ran.err}" if ran.code != 1 or not ran.err.contains("dbg")
   ""
 
 # Only one arm of a `match` runs, so 100 of them need no more of the stack than one. A task has 1 MiB, which is enough for 200 calls then.
@@ -776,7 +788,6 @@ fn small(j: Job, set: Setup, sys: cap System) -> Str | Fail:
   let names = sys.proc.capture(["nm", exe], "")?
   return "  {names.err}" if names.code != 0
   if j.src == "llvm" and names.out.contains("runner_main") then "  has the scheduler" else ""
-# Starts projects in a new folder and in one with files, and looks at what they got.
 # What commands that print nothing else say to somebody who watches. The other tests have no terminal, and see none of it.
 fn told(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/told"
@@ -802,6 +813,7 @@ fn told(set: Setup, sys: cap System) -> Str | Fail:
     let o = sys.proc.execute(Command(words: ["python3", py, water, ..step[0].split(" ")], dir: dir, env: ["XDG_CACHE_HOME={dir}/cache"]))?
     return "  {step[0]}\n{differs(step[1], o.out, o.err)}" if o.out != step[1]
   ""
+# Starts projects in a new folder and in one with files, and looks at what they got.
 fn init(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/new/my app"
   let file = dir + "/main.water"

@@ -27,7 +27,7 @@ Building programs needs a C compiler, `clang` on the PATH for LLVM, and `qbe` fo
 | --- | --- |
 | `water init folder` | start a project with a `project.water`, a `main.water` and a `.gitignore`; `.` is the current folder. It never changes a file that is there |
 | `water build file.water [-o out]` | compile to a native program; `--release` uses LLVM and rejects `dbg`. `--debug` is for a debugger, see below. `--test` makes a program that runs the file's tests |
-| `water run file.water [args...]` | compile and run |
+| `water run file.water [args...]` | compile and run. Options such as `--release` go before the file, and everything behind it goes to the program |
 | `water i [--allow CAPABILITY] [file.water] [args...]` | without a file, start [a session](#a-session). With one, run it without making a program |
 | `water run --profile file.water [args...]` | run, and then say where the time went. `water build --profile` makes a program that takes notes itself, see below |
 | `water check [--needs] file.water` | report errors only. `--needs` also prints what each function needs through the ones it calls, see [permissions.md](permissions.md#from-the-scope) |
