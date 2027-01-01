@@ -490,30 +490,7 @@ comes from a heap that belongs to it, and the end of the `catch`, with or withou
 
 ## Layout
 
-`compiler/` is the compiler, in Water:
-
-| File | Does |
-| --- | --- |
-| `reader`, `parser` | text to tree, tree to grammar and macros |
-| `ast`, `prog`, `types` | what they make, declarations, types |
-| `walk`, `tasks` | which variables code uses, and what tasks may use |
-| `gen`, `emit`, `builtin` | expressions and calls, memory and IR, operations of the language |
-| `ir`, `llvm` | the IR for QBE and its checks, and the LLVM backend |
-| `cimport` | C headers |
-| `driver`, `main` | modules, programs that run at compile time, linking, the command line |
-| `fmt`, `tidy`, `forms`, `wrap` | the formatter, blocks that a function of the project formats, code that has a short and a full form, lines that are too long |
-| `migrate`, `change`, `from_0_4`, `from_0_5`, `to_scope` | `water migrate`, edits that keep the rest of a text, what 0.5 and 0.6 changed, and `water migrate scope` |
-| `needs`, `reach`, `record` | what functions need through others, how much of it their code can reach, and `project.needs.water` |
-| `lsp`, `look`, `notes` | the language server, names and warnings, what the checker writes down for them |
-| `cshow` | how an editor shows what comes from a C header |
-| `repair`, `known` | reading unfinished text, a list of the built-in names |
-| `embed` | writes the library and the runtime into the compiler |
-
-`docs/ir.md` describes the language between the compiler and its backends, `backend/cranelift` is the Cranelift backend, in Rust,
-`backend/run` puts the backend, the runtime and `runtime/run.c` together as the `water-cranelift` that comes with Water. It makes object files, and runs code in memory for `water i`, also what its macros and constants need. For a session, `compiler/repl.water`
-makes one program of all definitions and the new input, and `runtime/run.c` runs it in a copy of the process, which goes on if the input ends well.
-`backend/jit` makes machine code in memory for `eval`, `compiler/worker.water` and `runtime/worker.c` are the process that runs it and
-`runtime/eval.c` its other end, `runtime/box.c` runs C code for `Ffi.Sandbox`, `runtime/rt.c` the C runtime, `runtime/profile.c` what takes notes for `--profile`, and `std/prelude.water` has the built-in names written in Water.
+[internals/](internals/README.md) explains how the compiler, the runtime and the library work inside, with a map of all files.
 
 ## How `water fmt` formats
 
