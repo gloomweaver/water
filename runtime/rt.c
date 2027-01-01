@@ -2743,14 +2743,30 @@ typedef struct { char *p; size_t n, cap; } Buf;
 static void buf_room(Buf *b, size_t n) {
   if (b->cap - b->n < n) { b->cap = (b->cap + n) * 2; b->p = realloc(b->p, b->cap); if (!b->p) die_oom(); }
 }
-// Adds the name of an entry to `b`, and with `kinds` a letter for its kind before it.
+// Whether the files of this folder are on a disk or in memory, where only the end of a file makes a read shorter. That is not so for what the
+// system makes up, such as /proc, and nobody knows about the others.
+#ifdef __linux__
+#include <sys/vfs.h>
+#endif
+static int steady(int fd) {
+#ifdef __linux__
+  struct statfs s; if (fstatfs(fd, &s)) return 0;
+  switch ((uint32_t)s.f_type) {
+    case 0xEF53: case 0x9123683E: case 0x58465342: case 0xF2F52010: case 0x2FC12FC1: case 0x01021994: case 0x794C7630: return 1;  // ext, btrfs, XFS, F2FS, ZFS, tmpfs, overlay
+  }
+#else
+  (void)fd;
+#endif
+  return 0;
+}
+// Adds the name of an entry to `b`, and with `kinds` a letter for its kind before it. With 2, files are steady.
 static void dir_entry(Buf *b, int fd, const char *name, int type, int kinds) {
   if (name[0] == '.' && (!name[1] || (name[1] == '.' && !name[2]))) return;
   size_t k = strlen(name) + 1;
   buf_room(b, k + 1);
   if (kinds) {
     struct stat st;
-    b->p[b->n++] = type == DT_DIR ? 'd' : type == DT_REG ? 'f' : type == DT_LNK ? 'l' : type != DT_UNKNOWN ? 'o'
+    b->p[b->n++] = type == DT_DIR ? 'd' : type == DT_REG ? (kinds > 1 ? 'F' : 'f') : type == DT_LNK ? 'l' : type != DT_UNKNOWN ? 'o'
       : fstatat(fd, name, &st, AT_SYMLINK_NOFOLLOW) ? 'o' : kind_of(st.st_mode);
   }
   memcpy(b->p + b->n, name, k); b->n += k;
@@ -2758,7 +2774,7 @@ static void dir_entry(Buf *b, int fd, const char *name, int type, int kinds) {
 static void dir_read(Str *o, Str *path, int kinds) {
   *o = (Str){"", 0, 0};
   int fd = at_open(path, O_RDONLY | O_DIRECTORY); if (fd < 0) return;
-  Buf b = {0};
+  Buf b = {0}; if (kinds) kinds += steady(fd);
 #ifdef __linux__
   // `readdir` would do the same, but `fdopendir` needs three more calls and 32 KiB from `malloc` for every folder.
   struct { uint64_t ino, off; unsigned short size; unsigned char type; char name[]; } *e;

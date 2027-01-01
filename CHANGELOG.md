@@ -3,6 +3,10 @@
 Versions are `0.MINOR.PATCH`. A new minor version may break programs, and its entry says how. A new patch version
 breaks none.
 
+## Unreleased
+
+* `DirEntry.steady` says whether a file is on a disk or in memory, where a read that gives less than it was asked for has reached the end. `wgrep` reads small files once instead of twice there.
+
 ## 0.7.1
 
 * `fs.read_at(file, text!, at, max)` reads from any position of an open file into a text that is there already, without new memory, so several tasks can share one file.

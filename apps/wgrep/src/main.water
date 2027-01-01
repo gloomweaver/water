@@ -36,10 +36,11 @@ struct Shared:
 # A folder, or some files from one
 struct Batch:
   folder: [walk.Job] = []
-  files: [Str] = []
+  files: [walk.Item] = []
 
 # What one task keeps
 struct Worker:
+  steady: Bool = false  # whether a short read is the end of the file it has
   out: output.Output = output.Output()
   chain: walk.Chain = walk.Chain()
   stats: output.Stats = output.Stats()
@@ -132,7 +133,7 @@ fn folder(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout 
     if i.is_dir:
       folder(p, o, sh, me!, w!, buf!, walk.deeper(o, job, v.marks, i))
     else:
-      one(p, sh, me!, w!, buf!, i.shown, false)
+      listed(p, sh, me!, w!, buf!, i)
     return if sh.stop.load() == 1
 
 struct Dated:
@@ -213,8 +214,8 @@ fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: sink [Batch]):
     let next = list.pop!() ?? wait(sh) else:
       break
     if sh.stop.load() == 0:
-      for path in next.files:
-        one(p, sh, me!, w!, buf!, path, false)
+      for i in next.files:
+        listed(p, sh, me!, w!, buf!, i)
       for job in next.folder:
         with here = Arena.new()
         let all = walk.open(o, job, in: here)
@@ -227,18 +228,18 @@ fn work(p: plan.Plan, o: walk.Options, sh: Shared, mine: sink [Batch]):
           if i.is_dir:
             give(sh, list!, Batch(folder: [walk.deeper(o, job, v.marks, i)]))
         # Those that nobody else has time for are done here.
-        var files: [Str] = []
+        var files: [walk.Item] = []
         for i in v.items:
           continue if i.is_dir
           if sh.idle.load() == 0:
-            one(p, sh, me!, w!, buf!, i.shown, false)
+            listed(p, sh, me!, w!, buf!, i)
             continue
-          files.push!(i.shown)
+          files.push!(i)
           if files.len() == PIECE:
             give(sh, list!, Batch(files: files))
             files = []
-        for path in files:
-          one(p, sh, me!, w!, buf!, path, false)
+        for i in files:
+          listed(p, sh, me!, w!, buf!, i)
     if sh.pending.sub(1) == 1:
       sh.jobs.close()
   finish(p, sh, me!)
@@ -270,6 +271,12 @@ fn begin(p: plan.Plan, o: walk.Options, sh: Shared, me: inout Worker, w: inout r
     return walk.root(o, if p.bare then "" else path, info) if info.is_dir
   one(p, sh, me!, w!, buf!, path, true)
   None
+
+# A file that was found in a folder
+fn listed(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, i: walk.Item, sys: cap Search):
+  me.steady = i.steady
+  one(p, sh, me!, w!, buf!, i.shown, false)
+  me.steady = false
 
 fn one(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, buf: inout Str, path: Str, named: Bool, sys: cap Search):
   let shown = if path == "-" then "<stdin>" else if p.a.path_separator != "" then path.replace("/", p.a.path_separator) else path
@@ -556,7 +563,8 @@ fn file(p: plan.Plan, sh: Shared, me: inout Worker, w: inout regex.Work, text: i
         return e
   # A small file is searched as a whole.
   if f.file is File and not last and text.len() < search.PART:
-    last = more(text!, f!, 0, search.PART - text.len())? == 0
+    # Mostly the first read has all of it.
+    last = me.steady or more(text!, f!, 0, search.PART - text.len())? == 0
   var s = search.start(p, named)
   let zero = if s.quit or s.convert then bytes.find(text[0..min(search.PART, text.len())], 0) else None
   var known = text.len()  # up to where zeros were looked for
