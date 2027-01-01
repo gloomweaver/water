@@ -16,7 +16,7 @@ fixes things.
 * **Commands say what they did:** `water build` ends with a line such as `built ./app  82 KiB, release (LLVM), 0.7 s`, and `check`, `lint` and `fmt` have one too. Before something that can take long, such
   as compiling a C library for the first time, they say what it is. This shows only in a terminal. See [docs/details.md](docs/details.md#releases).
 * **`water fetch https://github.com/madler/zlib`** adds a C library to `project.water`: its newest release, with the C files that belong to it. A version can follow the address, and the address can be that of a
-  `.tar.gz` or `.zip`. Wrong arguments get an error that says what is wrong. See [docs/c.md](docs/c.md#libraries-of-a-project).
+  `.tar.gz` or `.zip`. `water fetch raylib`, `pcre2` and `sqlite` also work by name, with the settings that they need. Wrong arguments get an error that says what is wrong. See [docs/c.md](docs/c.md#libraries-of-a-project).
 * **C libraries that differ between systems:** an entry in `c_libs:` can have blocks such as `macos:` and `linux:`. `needs: ["X11"]` names libraries of the system, `frameworks: ["Cocoa"]` those of
   macOS, and `sources` takes Objective-C there. See [docs/c.md](docs/c.md#lines-for-one-system).
 

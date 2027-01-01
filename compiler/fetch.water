@@ -115,11 +115,13 @@ fn megabytes(n: Int) -> Str:
 
 # Adds the library at an address to `project.water`.
 fn add(address: Str, version: Str, unlocked: Bool, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
-  var x = library_at(address)?
+  let entry = KNOWN.position k => k.name == address.lower() or bare(k.home) == bare(address)
+  var x = if entry is Int then KNOWN[entry].lib()? else library_at(address)?
   let its = project()?
   for y in its.at.c_libs:
     return known_already(y, x, version) if same_place(x, y)
     return bad("`{x.name}` is already another library in {its.at.path}. Nothing was changed") if x.name == y.name
+  return add_known(KNOWN[entry], x, version, its, unlocked) if entry is Int
   var note = ""
   if x.kind is manifest.From.Git:
     let all = tags(clibs.commits(x.from)?)
@@ -166,6 +168,46 @@ fn say_use(name: Str, header: Str, include: [Str], its: manifest.Project, io: ca
   let app = its.app
   if app is manifest.Entry and app.listed and not app.caps.any(c => c.name.starts_with("Ffi")):
     io.print("\nIt is C code, so `caps` of `app` in {its.path} also needs `Ffi.Unsafe`")
+
+# ------------------------------------------------------------- libraries with settings
+
+# A library that needs more than its C files. What `guess` finds alone does not belong here.
+struct Known:
+  name: Str
+  home: Str  # the address of its repository
+  version: Str  # the tag that `lines` is for
+  header: Str
+  lines: Str
+
+  fn lib(self) -> CLib | IoError:
+    let its = manifest.read("", "", "c_libs:\n  {self.name}:\n{self.lines}\n", 0, []) else(e):
+      return bad("the entry for {self.name}: {e.msg}")
+    its.c_libs[0]
+const KNOWN = [
+  Known(name: "pcre2", home: "https://github.com/PCRE2Project/pcre2", version: "pcre2-10.50", header: "pcre2.h", lines: PCRE2),
+  Known(name: "raylib", home: "https://github.com/raysan5/raylib", version: "6.2", header: "raylib.h", lines: RAYLIB),
+  Known(name: "sqlite", home: "https://github.com/sqlite/sqlite", version: "3.55.0", header: "sqlite3.h", lines: SQLITE)
+]
+const PCRE2 = "    git: \"https://github.com/PCRE2Project/pcre2\"\n    rev: \"0553d50c83f3862d5100518110f83ff7f7fe3e49\"  # pcre2-10.50\n    sources: [\"src/pcre2_*.c\", \"!src/pcre2_dftables.c\", \"!src/pcre2_fuzzsupport.c\", \"!src/pcre2_jit_test.c\"]\n    include: [\"src\"]\n    copies: [\"src/pcre2.h.generic -> src/pcre2.h\", \"src/config.h.generic -> src/config.h\", \"src/pcre2_chartables.c.dist -> src/pcre2_chartables.c\"]\n    defines: [\"PCRE2_CODE_UNIT_WIDTH=8\", \"HAVE_CONFIG_H\", \"SUPPORT_UNICODE\"]"
+const RAYLIB = "    git: \"https://github.com/raysan5/raylib\"\n    rev: \"02566453880e06bec97f5b8160fa6fe1e98397ca\"  # 6.2\n    sources: [\"src/r*.c\"]\n    include: [\"src\", \"src/external/glfw/include\"]\n    defines: [\"PLATFORM_DESKTOP_GLFW\", \"GRAPHICS_API_OPENGL_33\"]\n    linux:\n      defines: [\"_GLFW_X11\"]\n      needs: [\"X11\"]\n    macos:\n      sources: [\"!src/rglfw.c\", \"src/rglfw.m\"]\n      copies: [\"src/rglfw.c -> src/rglfw.m\"]  # so that it is compiled as Objective-C\n      frameworks: [\"Cocoa\", \"IOKit\", \"CoreVideo\", \"OpenGL\"]"
+# The repository makes its C files with scripts. This archive has them ready.
+const SQLITE = "    url: \"https://www.sqlite.org/2026/sqlite-amalgamation-3550000.zip\"\n    sha256: \"c3408626159420e3096ff78825648787eb92e3e1250ecbae1ea096cfeb1fd782\"  # 3.55.0\n    sources: [\"sqlite3.c\"]"
+
+fn add_known(k: Known, given: CLib, version: Str, its: Around, unlocked: Bool, io: cap Stdio) -> Int | IoError:
+  var x = given
+  var lines = k.lines
+  let same = version == "" or numbers(version, k.name) == numbers(k.version, k.name)
+  io.print("{k.name}: Water has an entry for this library, which was tried with {k.version}")
+  if not same:
+    return bad("the archive of {k.name} has only one version, so `{version}` is too much") if not (x.kind is manifest.From.Git)
+    let one = chosen(tags(clibs.commits(x.from)?), x, version)?
+    lines = lines.replace("{x.pin}\"  # {k.version}", "{one.commit}\"" + if one.name == "" then "" else "  # {one.name}")
+    x.pin = one.commit
+    io.print("{k.name}: it may need changes for `{version}`")
+  io.print("{k.name}: " + if driver.exists(clibs.home(x, "", driver.cache()?)) then "already downloaded" else download(x, false, unlocked)?.what)
+  write_entry(its, k.name, lines)?
+  say_use(k.name, k.header, x.include, its.at)
+  0
 
 # The project around this folder, or the one that will be made for the program here
 struct Around:
@@ -224,7 +266,7 @@ fn indent_of(line: Str) -> Int:
 
 # The library that an address leads to, without its commit or checksum
 fn library_at(given: Str) -> CLib | IoError:
-  return bad("`{given}` is no address of a library. It begins with `https://`") if not given.contains("://")
+  return bad("`{given}` is no address, and no library that Water knows. Known are {KNOWN.map(k => k.name).join(", ")}. An address begins with `https://`") if not given.contains("://")
   var s = given
   while s.ends_with("/"):
     s = s[0..s.len() - 1]

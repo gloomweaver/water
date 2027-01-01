@@ -68,6 +68,7 @@ It changes nothing but this entry. If there is no `project.water`, but one file 
 | `water fetch https://github.com/madler/zlib` | the newest release, or the newest commit if there are no releases |
 | `water fetch https://github.com/madler/zlib v1.3.1` | this release, or a whole commit |
 | `water fetch https://example.com/zlib-1.4.tar.gz` | this archive |
+| `water fetch raylib` | a library that Water knows, because its settings cannot be guessed: `pcre2`, `raylib` or `sqlite`. Their addresses give the same |
 | `water fetch` | nothing. It downloads what `project.water` names, for example on another machine |
 
 You can also write `c_libs:` by hand:
@@ -440,6 +441,7 @@ With `fs: cap Fs.limit(read: "/etc/hostname")` in `main`, it can. `main` does no
 `Fs` with `read` and `write` for it.
 
 * The system opens **folders**, not files. So C could read all of `/etc` in this example, and only Water code is held to the one file.
+* A window on Linux needs the socket of the display and the file with its key, so `Net` and `Fs` for that file, or `--no-lockdown`.
 * Of `Net`, only the port binds C code, and not the name of the host. `Env`, `Clock`, `Rand` and `Stdio` do not bind it at all.
 * C code can do anything to the memory of the program, so it can also change what Water code does. The system still holds it.
 * `water build --no-lockdown` turns this off.
