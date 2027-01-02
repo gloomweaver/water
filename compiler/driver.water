@@ -1609,7 +1609,7 @@ fn start(code: Str, in_memory: Bool, group: Bool, sys: cap System) -> Running | 
     prune(dir)
     let tmp = path.join(dir, "ct-new-" + unique())
     # Constants cannot call C, but the rest of the program may mention C libraries.
-    let _ = build(code, tmp, [], quick(), Info.No, true)?
+    build(code, tmp, [], quick(), Info.No, true)?
     rename(tmp, exe)?
   let child = sys.proc.start([..env, exe]) else(e):
     return IoError(msg: e.msg)
@@ -1787,7 +1787,7 @@ fn probe(l: inout Loader, main: Str, q: Question, entry: gen.Entry) -> Answer | 
       let exe = path.join(cache()?, "run-probe-" + fnv(files.PROBE + files.RUNTIME + made.ir))
       if not exists(exe):
         let own = exe + "-" + unique()
-        let _ = build(made.ir, own, link_flags(l)?, quick(), Info.No, true)?
+        build(made.ir, own, link_flags(l)?, quick(), Info.No, true)?
         rename(own, exe)?
       return Answer(exe: exe, vars: probe.vars.map(c => Asked(name: c.from.name, of: ts.show(c.from.t))))
   IoError(msg: "no answer")
@@ -2106,7 +2106,7 @@ fn helper_program(name: Str, source: Str, unlocked: Bool) -> Str | IoError:
   let exe = path.join(cache()?, "run-{name}-" + fnv(made) + "-" + fnv(files.RUNTIME))
   if not exists(exe):
     let own = exe + "-" + unique()
-    let _ = build(made, own, [], quick(), Info.No, false)?
+    build(made, own, [], quick(), Info.No, false)?
     rename(own, exe)?
   exe
 fn helper_code(l: inout Loader, file: Str, source: Str) -> Str | Error:
@@ -2189,7 +2189,7 @@ fn prune(dir: Str, sys: cap System):
   let week = 7 * 86400.s
   let now = sys.clock.now()
   for name in sys.fs.list(dir).value_or([]):
-    if name.starts_with("ct-") or name.starts_with("run-") or name.starts_with("part-") or name.starts_with("lto-") or name.starts_with("proof-") or name.starts_with("tests-"):
+    if name.starts_with("ct-") or name.starts_with("run-") or name.starts_with("part-") or name.starts_with("proof-") or name.starts_with("tests-"):
       let file = path.join(dir, name)
       let i = sys.fs.info(file)
       if i is FileInfo and now - i.modified > week:
@@ -2342,8 +2342,7 @@ const APART = ["-ffunction-sections", "-fdata-sections"]
 
 # `flags` go to the linker.
 # `lazy` lets the program mention C functions that no library has.
-# The result is empty, or something about this build that the user should know.
-fn build(code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: Bool, sys: cap System) -> Str | IoError:
+fn build(code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: Bool, sys: cap System) -> () | IoError:
   if sys.env.get("WATER_VERIFY").has_value():
     ir.verify(code)?
   let dir = path.join(cache()?, "build-" + unique())
@@ -2355,7 +2354,7 @@ fn build(code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: 
       remove(path.join(dir, name))?
     remove(dir)?
   done
-fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: Bool, sys: cap System) -> Str | IoError:
+fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info: Info, lazy: Bool, sys: cap System) -> () | IoError:
   let cc = sys.env.get("CC") ?? "cc"
   # The runtime is compiled again only when it changes.
   # LLVM gets it as part of the program, and can then improve both together.
@@ -2364,12 +2363,10 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info:
   let translated = if whole then llvm.translate(code, info is Info.Profile)? else ""
   # A large program is compiled in parts, so that the next build compiles only what changed.
   var in_parts: [Str] = []
-  var thin = Thin()
   # WATER_PART is for tests: with a small number, small programs are in parts too.
   let part = (sys.env.get("WATER_PART") ?? "").parse_int() ?? parts.PART
   if whole and info != Info.Profile and translated.lines().len() > part:
-    thin = thin_link(dir)?
-    in_parts = parts.split(translated, part, thin.link.is_empty())
+    in_parts = parts.split(translated, part)
     if in_parts.len() == 1:
       in_parts = []
   let rt = if whole then object(dir, "rt-llvm-" + fnv(frames.join(" ") + files.RUNTIME), files.RUNTIME, ["-O2", "-emit-llvm", ..frames], "clang")? else object(dir, "rt-" + fnv(files.RUNTIME), files.RUNTIME, ["-O2"], cc)?
@@ -2380,6 +2377,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info:
     objects.push!(object(dir, "ct-c-" + fnv(cc + "\n" + c), c, ["-O2", "-w", "-fno-strict-aliasing", "-fno-builtin"], cc)?)
   let source = path.join(dir, "out.ir")
   let made = path.join(dir, "out.o")
+  var first = [made]
   if backend is Backend.Qbe:
     let assembly = path.join(dir, "out.s")
     write(source, ir.qbe(code, sys.env.platform()))?
@@ -2395,7 +2393,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info:
     write(text, llvm.translate(code, false)?)?
     tool(["clang", "-O0", "-Wno-override-module", "-c", "-o", made, text])?
   else if backend is Backend.Llvm and not in_parts.is_empty():
-    ()  # further down, since it depends on the linker
+    first = compile_parts(dir, in_parts)?
   else if backend is Backend.Llvm:
     let text = path.join(dir, "out.ll")
     write(text, translated)?
@@ -2433,27 +2431,6 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info:
     objects.push!("-ldl")
   objects.push!("-lpthread")
   objects.push!("-lm")
-  var first = [made]
-  var note = ""
-  if not in_parts.is_empty():
-    var compiled = false
-    if not thin.link.is_empty():
-      # A linker that cannot read the parts is no reason to fail. They are compiled without ThinLTO then.
-      let ready = compile_parts(dir, in_parts, true)?
-      let out = sys.proc.capture([..thin.link, "-o", exe, ..ready.files, ..objects], "") else(e):
-        return IoError(msg: "cannot run " + e.msg)
-      return "" if out.code == 0
-      let missing = not_linked(out.err)
-      return IoError(msg: missing.join("\n")) if not missing.is_empty()
-      compiled = ready.compiled
-      let version = clang_version()
-      let same = thin.link.contains("-fuse-ld=lld") or sys.env.platform().starts_with("macos")
-      thin.why = "clang and the linker do not fit together. The linker said `{out.err.lines().get(0) ?? ""}`. " + if same then "Both have to be of the same version of LLVM" else fitting_linker(version)
-      in_parts = parts.split(translated, part, true)
-    let ready = compile_parts(dir, in_parts, false)?
-    first = ready.files
-    if compiled or ready.compiled:
-      note = "info: this build does not use ThinLTO, which makes some large programs faster: {thin.why}."
   let linked = sys.proc.capture([cc, "-o", exe, ..first, ..objects], "") else(e):
     return IoError(msg: "cannot run " + e.msg)
   if linked.code != 0:
@@ -2463,62 +2440,7 @@ fn build_in(dir: Str, code: Str, exe: Str, flags: [Str], backend: Backend, info:
   if info != Info.No and sys.env.platform().starts_with("mac"):
     # There the program only says in which object files its debug info is, and those are gone soon.
     tool(["dsymutil", "-o", exe + ".dSYM", exe])?
-  note
-# How to link a program in parts with ThinLTO, which puts functions of other parts in place. If clang and the linker here cannot do that
-# together, `link` is empty, and `why` says what is wrong and what helps.
-struct Thin:
-  link: [Str] = []
-  why: Str = ""
-# A small program shows what works. The answer stays in the cache for a week, or until one of the tools changes.
-fn thin_link(dir: Str, sys: cap System) -> Thin | IoError:
-  let keep = cache()?
-  let cc = sys.env.get("CC") ?? "clang"
-  let known = path.join(keep, "lto-" + tools_key(["clang", cc, "ld", "ld.lld"]))
-  let before = read(known)
-  if before is Str:
-    let lines = before.lines()
-    return if lines.len() > 1 then Thin(link: lines) else Thin(why: before)
-  let made = try_thin(dir, cc, path.join(keep, "thin"))?
-  let text = path.join(dir, "lto.txt")
-  write(text, if made.link.is_empty() then made.why else made.link.join("\n"))?
-  rename(text, known)?
-  made
-fn try_thin(dir: Str, cc: Str, saved: Str, sys: cap System) -> Thin | IoError:
-  var made: [Str] = []
-  for c in ["int water_two(void); int main(void) {{ return water_two() - 2; }}\n", "int water_two(void) {{ return 2; }}\n"]:
-    let file = path.join(dir, "lto{made.len()}")
-    write(file + ".c", c)?
-    made.push!(file + ".o")
-    if not works(["clang", "-O2", "-flto=thin", ..APART, "-c", "-o", file + ".o", file + ".c"]):
-      return Thin(why: "`clang` does not accept `-flto=thin`. Put one that does first on the PATH")
-  let mac = sys.env.platform().starts_with("macos")
-  # GNU ld and gold do it with a plugin that comes with LLVM.
-  let ways = if mac then [["-Xlinker", "-cache_path_lto", "-Xlinker", saved]] else [["-fuse-ld=lld", "-Xlinker", "--thinlto-cache-dir=" + saved], ["-Xlinker", "-plugin-opt=cache-dir=" + saved]]
-  for way in ways:
-    let link = [cc, "-O2", "-flto=thin", ..APART, ..way]
-    let exe = path.join(dir, "lto")
-    return Thin(link: link) if works([..link, "-o", exe, ..made]) and works([exe])
-  let its = sys.proc.capture([cc, "--version"], "")
-  if cc != "clang" and not (its is Output and its.out.contains("clang")):
-    return Thin(why: "`CC` is `{cc}`, and only clang can link with it. Leave `CC` unset, or set it to `clang`")
-  if mac:
-    return Thin(why: "the linker cannot read what this clang writes. Use a clang and a linker that come together, such as Apple's")
-  Thin(why: "neither `lld` nor GNU ld with the plugin of LLVM can link what this clang writes. " + fitting_linker(clang_version()))
-fn clang_version(proc: cap Proc) -> Str:
-  let out = proc.capture(["clang", "--version"], "") else:
-    return ""
-  out.out.lines().get(0) ?? ""
-# What to install, for the clang with this version
-fn fitting_linker(version: Str) -> Str:
-  let number = word_after(version, "version ").split(".")[0]
-  # Only there it is sure what the package is called.
-  if version.starts_with("Ubuntu ") or version.starts_with("Debian "):
-    return "`sudo apt install lld-{number}` installs a linker that can"
-  "What is missing is `lld` of the same version as clang" + if number == "" then "" else ", which is LLVM {number}"
-fn works(command: [Str], proc: cap Proc) -> Bool:
-  let out = proc.capture(command, "") else:
-    return false
-  out.code == 0
+  ()
 # Changes when one of these programs does
 # The time is a number here, because the key becomes part of names in the program, and the compiler that `bootstrap.sh` builds first has no `Duration`.
 fn tools_key(names: [Str], env: cap Env, fs: cap Fs) -> Str:
@@ -2529,16 +2451,11 @@ fn tools_key(names: [Str], env: cap Env, fs: cap Fs) -> Str:
       if i is FileInfo and not i.is_dir:
         all += "{dir} {name} {i.size} {i.modified / 1.ns}\n"
   fnv(all)
-# The object files of a program in parts, and of the runtime. Those that are in the cache are not compiled again. With `lto`, the parts are for ThinLTO.
-struct Ready:
-  files: [Str]
-  compiled: Bool  # whether one of the parts was not in the cache
-fn compile_parts(dir: Str, texts: [Str], lto: Bool, sys: cap System) -> Ready | IoError:
+# The object files of a program in parts, and of the runtime. Those that are in the cache are not compiled again.
+fn compile_parts(dir: Str, texts: [Str], sys: cap System) -> [Str] | IoError:
   let keep = cache()?
-  let base = fnv(APART.join(" ") + files.RUNTIME)
-  # Another clang may write something that this linker cannot read.
-  let key = if lto then "lto-" + fnv(base + tools_key(["clang"])) else base
-  let rt = path.join(keep, "rt-parts-" + base)
+  let key = fnv(APART.join(" ") + files.RUNTIME)
+  let rt = path.join(keep, "rt-parts-" + key)
   if not exists(rt + ".bc") or not exists(rt + ".o"):
     tell(FIRST_TIME)
     let source = path.join(dir, "rt.c")
@@ -2573,8 +2490,6 @@ fn compile_parts(dir: Str, texts: [Str], lto: Bool, sys: cap System) -> Ready | 
       let made = path.join(dir, name)
       var command = ["clang", "-O2"]
       command.append!(APART)
-      if lto:
-        command.push!("-flto=thin")
       command.append!(["-Wno-override-module", "-Xclang", "-mlink-bitcode-file", "-Xclang", rt + ".bc", "-c", "-o", made, made + ".ll"])
       jobs.send(command).expect("an open channel")
     jobs.close()
@@ -2584,7 +2499,7 @@ fn compile_parts(dir: Str, texts: [Str], lto: Bool, sys: cap System) -> Ready | 
     for name in todo:
       rename(path.join(dir, name), path.join(keep, name))?
   out.push!(rt + ".o")
-  Ready(files: out, compiled: not todo.is_empty())
+  out
 fn run_all(jobs: Chan<[Str]>, failed: Chan<Str>, workers: Int):
   with scope = Scope.default()
   for _ in 0..workers:

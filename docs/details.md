@@ -266,18 +266,11 @@ limits and where it comes from, such as `Fs, read "config/**"` or `Log, handler 
 `--backend=cranelift`, `--backend=llvm` or `--backend=qbe`, before the file name, chooses what makes the machine code; `WATER_BACKEND` does the same for all
 commands. Cranelift is the default except for `build --release`, because it is the quickest at building. It uses all instructions of the processor
 that it runs on, so such a program may not run on an older one. With `--release` it runs on every processor of its kind. LLVM makes the fastest programs
-and is the default for `build --release`. It optimizes the C runtime together with the program. A program of more than about 6,000 lines of LLVM's
-IR is split into up to 16 parts, which are compiled at the same time and stay in `~/.cache/water` for a week. So after a small change only the parts with it are
-compiled again. The parts are linked with ThinLTO of LLVM, which puts functions of other parts in place, so the program is as fast as one that was compiled whole.
-Clang and the linker have to do that together. Apple's tools can. On Linux it takes `lld`, or GNU ld or gold with the plugin of LLVM, which comes with clang on Ubuntu.
-The compiler finds out by itself what works, and tries again when one of the tools changes. Where it does not work, each part gets copies of the short functions
-that it uses from others. The program does the same, but some large ones are slower, and a line on standard error says why and what helps:
-
-```
-info: this build does not use ThinLTO, which makes some large programs faster: neither `lld` nor GNU ld with the plugin of LLVM can link what this clang writes. `sudo apt install lld-21` installs a linker that can.
-```
-
-If there is no `clang`, `build --release` uses QBE, and if there is no `qbe` either, Cranelift. All three read the language in [ir.md](ir.md), and the
+and is the default for `build --release`. It optimizes the C runtime together with the program. A program of more than about 3,000 lines of LLVM's
+IR is split into up to 32 parts, which are compiled at the same time and stay in `~/.cache/water` for a week. So after a small change only the parts with it are
+compiled again. A function that only one other calls is in the same part, at least if a loop calls it, and each part has copies of functions of up to 400 lines that it uses
+from others, so the program is about as fast as one that was compiled whole. If there is no `clang`,
+`build --release` uses QBE, and if there is no `qbe` either, Cranelift. All three read the language in [ir.md](ir.md), and the
 test suite, which needs all of them, runs every program with each.
 
 `--macro-timeout=SECONDS`, before the file name, changes how long one macro call or one constant may take. The

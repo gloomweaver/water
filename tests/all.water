@@ -280,7 +280,6 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "size" -> size(set, w)
     "free" -> free(set)
     "parts" -> in_parts(set)
-    "thin" -> thin(j, set)
     "constants" -> constants(set)
     "i" -> interpreted(j, set)
     "session" -> typed_in(j, set)
@@ -586,8 +585,6 @@ fn options(jobs: inout [Job], set: Setup):
   jobs.push!(Job(kind: "constants", name: "a constant is not computed again after a change elsewhere"))
   if set.backends.contains("llvm"):
     jobs.push!(Job(kind: "parts", name: "a release build after a small change"))
-    for c in [["here", "a release build with ThinLTO"], ["never", "a clang without ThinLTO"], ["linker", "no linker for ThinLTO"], ["apt", "no linker for ThinLTO on Ubuntu"], ["cc", "CC is not clang"], ["late", "a clang and a linker that do not fit together"]]:
-      jobs.push!(Job(kind: "thin", name: c[1], src: c[0]))
   jobs.push!(Job(kind: "usage", name: "water without a command"))
   for b in set.backends:
     jobs.push!(Job(kind: "missing", name: "a C library that is missing", src: b))
@@ -687,58 +684,6 @@ fn in_parts(set: Setup, sys: cap System) -> Str | Fail:
     made.push!(n)
   let few = made[0] > 5 and made[1] == made[0] and made[2] - made[1] <= 1 and made[3] - made[2] <= 2
   if few then "" else "  parts in the cache after each build: {made}"
-# A program in parts is linked with ThinLTO if clang and the linker can do that together. If not, the build works too and says why, but only if it
-# compiled something. A `clang` that writes down what it is asked for stands before the real one, and refuses what `j.src` says.
-fn thin(j: Job, set: Setup, sys: cap System) -> Str | Fail:
-  let dir = "{set.dir}/thin-{j.src}"
-  path.make_dirs(dir + "/bin")?
-  let real = sys.proc.capture(["sh", "-c", "command -v clang"], "")?.out.trim()
-  let refuse = "echo no >&2; exit 1"
-  let version = "case $1 in --version) echo 'Some clang version 77.1.0'; exit ;; esac\n"
-  let rule = match j.src:
-    "never" -> "case \"$*\" in *-flto*) {refuse} ;; esac\n"
-    "linker" -> version + "case \"$*\" in *' -c '*) ;; *-flto*) {refuse} ;; esac\n"
-    "apt" -> version.replace("Some", "Ubuntu") + "case \"$*\" in *' -c '*) ;; *-flto*) {refuse} ;; esac\n"
-    # As if the linker could read the small program that is tried first, but not the parts
-    "late" -> version + "case \"$*\" in *' -c '*) ;; *-fuse-ld*) {refuse} ;; *-flto*/part-*) {refuse} ;; esac\n"
-    _ -> ""
-  let linux = "neither `lld` nor GNU ld with the plugin of LLVM can link what this clang writes. "
-  let mac = "the linker cannot read what this clang writes. Use a clang and a linker that come together, such as Apple's"
-  let lld = "What is missing is `lld` of the same version as clang, which is LLVM 77"
-  let why = match j.src:
-    "never" -> "`clang` does not accept `-flto=thin`. Put one that does first on the PATH"
-    "linker" -> if set.mac then mac else linux + lld
-    "apt" -> if set.mac then mac else linux + "`sudo apt install lld-77` installs a linker that can"
-    "cc" -> "`CC` is `{dir}/bin/other`, and only clang can link with it. Leave `CC` unset, or set it to `clang`"
-    "late" -> "clang and the linker do not fit together. The linker said `no`. " + if set.mac then "Both have to be of the same version of LLVM" else lld
-    _ -> ""
-  let note = if why == "" then "" else "info: this build does not use ThinLTO, which makes some large programs faster: {why}.\n"
-  # A C compiler that is no clang
-  let other = "#!/bin/sh\ncase \"$*\" in *-flto*|*--version*) echo no; exit 1 ;; esac\nexec cc \"$@\"\n"
-  for tool in [["clang", "#!/bin/sh\necho \"$*\" >> '{dir}/log'\n{rule}exec '{real}' \"$@\"\n"], ["other", other]]:
-    sys.fs.write("{dir}/bin/{tool[0]}", tool[1])?
-    return "  cannot make {tool[0]} a program" if sys.proc.run(["chmod", "+x", "{dir}/bin/{tool[0]}"])? != 0
-  var vars = ["WATER_PART=30", "PATH={dir}/bin:{sys.env.get("PATH") ?? ""}", "XDG_CACHE_HOME={dir}/cache"]
-  if j.src == "cc":
-    vars.push!("CC={dir}/bin/other")
-  let file = dir + "/a.water"
-  let code = "fn far(xs: [Str]) -> Int:\n  xs.map(x => x.len()).sort()[0]\nfn main(io: cap Stdio):\n  let xs = [\"abc\", \"de\"]\n  io.print(str(far(xs), xs.map(x => x.upper()).sort()))\n"
-  # The second time, nothing is compiled. The third time, one function is.
-  for c in [[code, note, "2"], [code, "", "2"], [code.replace("sort()[0]", "sort()[1]"), note, "3"]]:
-    sys.fs.write(file, c[0])?
-    let o = water(set, vars, ["build", "--release", file, "-o", dir + "/a"], "")?
-    return "  want {c[1]}\n  got {o.code}: {o.out}{o.err}" if o.code != 0 or o.out != "" or o.err != c[1]
-    let got = sys.proc.capture([dir + "/a"], "")?
-    let want = "{c[2]} [\"ABC\", \"DE\"]\n"
-    return differs(want, got.out, got.err) if got.out != want
-  let asked = sys.fs.read(dir + "/log")?.lines()
-  let tried = asked.filter(l => l.contains("-flto=thin") and l.contains("/part-") and not l.contains(" -c ")).len()
-  let plain = asked.filter(l => l.contains(" -c ") and l.contains("/part-") and not l.contains("-flto=thin")).len()
-  let fits = if why == "" then tried == 3 and plain == 0 else plain > 2 and tried == if j.src == "late" then 3 else 0
-  return "  linked with ThinLTO {tried} times, {plain} parts compiled without it" if not fits
-  # A missing library is what the linker complains about, with ThinLTO too.
-  let o = water(set, vars, ["build", "--release", "-lfar-away", file, "-o", dir + "/b"], "")?
-  if o.code == 1 and o.err.starts_with("there is no C library `far-away` where the linker looks. ") then "" else "  a missing library: {o.err}"
 # The program that computes constants has only what they need. So a change in the rest of the code makes no new one.
 fn constants(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/constants"
