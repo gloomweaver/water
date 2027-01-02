@@ -4785,36 +4785,68 @@ fn takes_cap(g: inout Gen, p: Prog, x: ast.Param, env: Env) -> Bool:
 # there is one.
 fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Expr, args: [ast.Arg], pos: Pos) -> Ready | Error:
   let fun = p.funs[f.fun]
-  let names = fun.generics.map n => n.s
+  var vars = type_arguments(fun, f, types, pos)?
+  let fit = fit_arguments(g!, p, f, vars, if recv is V then 1 else 0, args, pos)?
+  note_call(g!, f, pos)
+  let threads = fit.slots.contains(-1)
+  if threads:
+    only_caps_left_out(g!, p, fun, fit, vars.env(f.module, f.own), pos)?
+  var vs = argument_values(g!, p, f, fit, recv, args, vars!, pos)?
+  if vars.missing() != "":
+    return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
+  for i in 0..vars.types.len():
+    return unsettled(g, vars.types[i], pos) if g.ts.open(vars.types[i])
+    vars.types[i] = g.ts.real(vars.types[i])
+  let env = vars.env(f.module, f.own)
+  let want = at_call(param_types(g!, p, fun, env), pos)?
+  let ret = at_call(ret_type(g!, p, fun, env), pos)?
+  var taken: [emit.Edge] = []  # what the call gets without naming it
+  if threads:
+    taken = left_out(g!, p, f, fit, re, args, want, vs!, pos)?
+  if not g.for_macro:
+    pass_on(g!, p, f, args, fit.slots, fit.skip, want, taken, pos)
+    if p.settled and crosses(g, p, f):
+      library_may(g!, p, f, pos)?
+  convert_values(g!, p, f, fit, re, args, want, vs!, pos)?
+  let sym = g.instance!(p, emit.FnRef(module: f.module, own: f.own, names: vars.names, types: vars.types, fun: f.fun))
+  note_caps(g!, sym, want, vs, pos)
+  var out = []
+  for i in 0..want.len():
+    out.push!(emit.Pass(t: if want[i].mode == ast.INOUT then ARENA else vs[i].t, r: vs[i].r))
+  Ready(sym: sym, args: out, ret: ret)
+
+# The type parameters of `f`: those of the type it belongs to, and its own. -1 for what the arguments have to say.
+fn type_arguments(fun: ast.Fun, f: emit.FnRef, types: [Int], pos: Pos) -> Vars | Error:
   let own = Vars(names: f.names, types: f.types)
-  var vars = Vars(names: f.names, types: f.types)
-  for n in names:
-    let k = own.at(n)
-    vars.names.push!(n)
-    vars.types.push!(-1)
-    if k >= 0:
-      vars.types[vars.types.len() - 1] = own.types[k]
-  if not types.is_empty():
-    if types.len() != names.len():
-      return fail("E111", pos, "`" + fun.name.s + "` takes " + str(names.len()) + " type argument(s)")
-    for i in 0..types.len():
-      vars.types[f.names.len() + i] = types[i]
+  var vars = own
+  for n in fun.generics:
+    let k = own.at(n.s)
+    vars.names.push!(n.s)
+    vars.types.push!(if k >= 0 then own.types[k] else -1)
+  return vars if types.is_empty()
+  if types.len() != fun.generics.len():
+    return fail("E111", pos, "`" + fun.name.s + "` takes " + str(fun.generics.len()) + " type argument(s)")
+  for i in 0..types.len():
+    vars.types[f.names.len() + i] = types[i]
+  vars
+
+# Which argument goes to which parameter. Slot `k` is for the parameter `skip + k`.
+struct Fit:
+  skip: Int  # 1 if the first parameter is the receiver, otherwise 0
+  slots: [Int] = []  # the argument for each slot, or -1 if the call leaves it out
+  to: [Int] = []  # the slot of each argument
+  labelled: Bool = false
+fn fit_arguments(g: inout Gen, p: Prog, f: emit.FnRef, vars: Vars, skip: Int, args: [ast.Arg], pos: Pos) -> Fit | Error:
+  let fun = p.funs[f.fun]
   let ps = fun.params
-  let skip = match recv:
-    V -> 1
-    None -> 0
-  # Put labelled arguments in parameter order.
-  var slots = []
+  var fit = Fit(skip: skip)
   for _ in skip..ps.len():
-    slots.push!(-1)
-  # The parameter of each argument
-  var to = []
-  var labelled = false
+    fit.slots.push!(-1)
   for i in 0..args.len():
     let at = args[i].value.pos
     var k = i
     if args[i].label != "":
-      labelled = true
+      fit.labelled = true
       k = -1
       for j in skip..ps.len():
         if k < 0 and ps[j].name.s == args[i].label:
@@ -4830,121 +4862,128 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
       k = last - skip
       if k < 0:
         return fail("E118", at, "`" + fun.name.s + "` takes no " + (if is_block(args[i].value) then "block" else "function"))
-    else if labelled:
+    else if fit.labelled:
       return fail("E118", at, "an argument without a label cannot follow one with a label")
-    return fail("E118", at, "`" + fun.name.s + "` takes " + str(slots.len()) + " argument(s)") if k >= slots.len()
-    return fail("E118", at, "this argument is given twice") if slots[k] >= 0
-    slots[k] = i
-    to.push!(k)
-  if g.call_mark == 0:
-    var k = g.top
-    while k > 0 and g.fs[k].outer != emit.Outer.No and g.fs[k].outer != emit.Outer.ByVal:
-      k -= 1
-    if g.fs[k].fun >= 0 and g.fs[k].outer != emit.Outer.ByVal:
-      var have = []
-      for i in k..g.top + 1:
-        for l in g.fs[i].locals:
-          if l.gives and not l.name.starts_with("$"):
-            have.push!(l.t)
-      g.calls.push!(emit.Call(by: g.fs[k].fun, to: f.fun, have: have, pos: pos))
-  # Capabilities at the end of the parameter list may be left out.
-  let given = vars.env(f.module, f.own)
-  let threads = slots.contains(-1)
-  var taken: [emit.Edge] = []  # what the call gets without naming it
-  if threads:
-    var ends = ps.len()
-    while ends > 0 and takes_cap(g!, p, ps[ends - 1], given):
-      ends -= 1
-    for k in 0..slots.len():
-      return fail("E118", pos, "missing argument `" + ps[skip + k].name.s + "`") if slots[k] < 0 and skip + k < ends
+    return fail("E118", at, "`" + fun.name.s + "` takes " + str(fit.slots.len()) + " argument(s)") if k >= fit.slots.len()
+    return fail("E118", at, "this argument is given twice") if fit.slots[k] >= 0
+    fit.slots[k] = i
+    fit.to.push!(k)
+  fit
+
+# Notes that the function around this calls `f`, and which capabilities it has there.
+fn note_call(g: inout Gen, f: emit.FnRef, pos: Pos):
+  return if g.call_mark != 0
+  var k = g.top
+  while k > 0 and g.fs[k].outer != emit.Outer.No and g.fs[k].outer != emit.Outer.ByVal:
+    k -= 1
+  return if g.fs[k].fun < 0 or g.fs[k].outer == emit.Outer.ByVal
+  var have = []
+  for i in k..g.top + 1:
+    for l in g.fs[i].locals:
+      if l.gives and not l.name.starts_with("$"):
+        have.push!(l.t)
+  g.calls.push!(emit.Call(by: g.fs[k].fun, to: f.fun, have: have, pos: pos))
+
+# Capabilities at the end of the parameter list may be left out, and nothing else.
+fn only_caps_left_out(g: inout Gen, p: Prog, fun: ast.Fun, fit: Fit, env: Env, pos: Pos) -> () | Error:
+  let ps = fun.params
+  var ends = ps.len()
+  while ends > 0 and takes_cap(g!, p, ps[ends - 1], env):
+    ends -= 1
+  for k in 0..fit.slots.len():
+    return fail("E118", pos, "missing argument `" + ps[fit.skip + k].name.s + "`") if fit.slots[k] < 0 and fit.skip + k < ends
+  ()
+
+# The values for all parameters, with `()` where an argument is left out. They also say what the type parameters in `vars` are.
+fn argument_values(g: inout Gen, p: Prog, f: emit.FnRef, fit: Fit, recv: V?, args: [ast.Arg], vars: inout Vars, pos: Pos) -> [V] | Error:
+  let fun = p.funs[f.fun]
+  let ps = fun.params
   var vs = []
   if recv is V:
     let t = ps[0].ty
     if t is ast.Ty:
       unify(g!, p, t, recv.t, vars!, f.module)
     vs.push!(recv)
-  for _ in slots:
+  for _ in fit.slots:
     vs.push!(unit())
   # In the order in which they are written. Short functions with labels come last, because the others say what they get.
   var order = []
   for late in [false, true]:
     for i in 0..args.len():
-      if (labelled and is_short(args[i].value) or is_asked(g, args[i].value)) == late:
+      if (fit.labelled and is_short(args[i].value) or is_asked(g, args[i].value)) == late:
         order.push!(i)
   for i in order:
-    let k = to[i]
-    let x = ps[skip + k]
+    let k = fit.skip + fit.to[i]
     let a = args[i].value
-    let ty = x.ty else:
+    let ty = ps[k].ty else:
       return fail("E118", a.pos, "call `" + fun.name.s + "` as a method")
     var want = ANY
     if vars.missing() == "" or not vars.unknown(ty):
       want = g.ts.ty_in!(p, ty, vars.env(f.module, f.own), a.pos)?
     else:
       hint(g!, p, a, ty, vars, f)?
-    let v = argument(g!, p, a, x.mode, want)?
+    let v = argument(g!, p, a, ps[k].mode, want)?
     unify(g!, p, ty, v.t, vars!, f.module)
-    vs[skip + k] = v
-  if vars.missing() != "":
-    return fail("E113", pos, "cannot tell what `" + vars.missing() + "` is; write `" + fun.name.s + "<...>(...)`")
-  for i in 0..vars.types.len():
-    return unsettled(g, vars.types[i], pos) if g.ts.open(vars.types[i])
-    vars.types[i] = g.ts.real(vars.types[i])
-  let env = vars.env(f.module, f.own)
-  let want = at_call(param_types(g!, p, fun, env), pos)?
-  let ret = at_call(ret_type(g!, p, fun, env), pos)?
-  if threads:
-    if skip == 1 and want[0].mode == ast.INOUT:
-      no_handler_changes(g!, walk.root(re))?
-    for k in 0..slots.len():
-      if slots[k] >= 0 and want[skip + k].mode == ast.INOUT:
-        no_handler_changes(g!, walk.changed_arg(args[slots[k]].value))?
-    for k in 0..slots.len():
-      if slots[k] < 0:
-        # What the language itself needs, such as `eval`, is a use.
-        g.asks = f.module != 0
-        g.deep = ps[skip + k].name.s.starts_with("$")
-        g.for_call = f.fun
-        vs[skip + k] = thread(g!, p, want[skip + k].t, ps[skip + k].name.pos, fun.name.s, pos)?
-        for x in replace(g.gave!, []):
-          taken.push!(x)
-          g.edges.push!(emit.Edge(by: owner_of(g), to: f.fun, t: x.t, name: x.name, at: x.at, param: x.param))
-  if not g.for_macro:
-    pass_on(g!, p, f, args, slots, skip, want, taken, pos)
-    if p.settled and crosses(g, p, f):
-      for c in g.crossed[g.crossed.len() - 1].caps:
-        let t = reach.narrow(g!, f.fun, c)
-        let why = refused(g!, p, "lib " + p.mods[f.module].lib, t)?
-        if why != "":
-          var more = t
-          for h in granted(g!, p, "lib " + p.mods[f.module].lib)?.caps:
-            if g.ts.all[h].id == g.ts.all[t].id:
-              let have = g.ts.all[h].limits
-              more = reach.beyond(g!, t, have)
-          g.missed.push!(emit.Missed(pos: pos, to: f.fun, t: more))
-          return fail("E135", pos, "the library `{p.mods[f.module].lib}` may not use `{g.ts.show(t)[4..]}`, which `{fun.name.s}` needs; {why}")
+    vs[k] = v
+  vs
+
+# Fills in the capabilities that the call leaves out, and says where they come from.
+fn left_out(g: inout Gen, p: Prog, f: emit.FnRef, fit: Fit, re: Expr, args: [ast.Arg], want: [Param], vs: inout [V], pos: Pos) -> [emit.Edge] | Error:
+  let fun = p.funs[f.fun]
+  if fit.skip == 1 and want[0].mode == ast.INOUT:
+    no_handler_changes(g!, walk.root(re))?
+  for k in 0..fit.slots.len():
+    if fit.slots[k] >= 0 and want[fit.skip + k].mode == ast.INOUT:
+      no_handler_changes(g!, walk.changed_arg(args[fit.slots[k]].value))?
+  var taken: [emit.Edge] = []
+  for k in 0..fit.slots.len():
+    if fit.slots[k] < 0:
+      let x = fun.params[fit.skip + k]
+      # What the language itself needs, such as `eval`, is a use.
+      g.asks = f.module != 0
+      g.deep = x.name.s.starts_with("$")
+      g.for_call = f.fun
+      vs[fit.skip + k] = thread(g!, p, want[fit.skip + k].t, x.name.pos, fun.name.s, pos)?
+      for e in replace(g.gave!, []):
+        taken.push!(e)
+        g.edges.push!(emit.Edge(by: owner_of(g), to: f.fun, t: e.t, name: e.name, at: e.at, param: e.param))
+  taken
+
+# An error if the function `f` of a library needs more than the project allows that library
+fn library_may(g: inout Gen, p: Prog, f: emit.FnRef, pos: Pos) -> () | Error:
+  let lib = p.mods[f.module].lib
+  for c in g.crossed[g.crossed.len() - 1].caps:
+    let t = reach.narrow(g!, f.fun, c)
+    let why = refused(g!, p, "lib " + lib, t)?
+    if why != "":
+      var more = t
+      for h in granted(g!, p, "lib " + lib)?.caps:
+        if g.ts.all[h].id == g.ts.all[t].id:
+          let have = g.ts.all[h].limits
+          more = reach.beyond(g!, t, have)
+      g.missed.push!(emit.Missed(pos: pos, to: f.fun, t: more))
+      return fail("E135", pos, "the library `{lib}` may not use `{g.ts.show(t)[4..]}`, which `{p.funs[f.fun].name.s}` needs; {why}")
+  ()
+
+# Turns the values into what the parameters take, and gives away those for `sink`.
+fn convert_values(g: inout Gen, p: Prog, f: emit.FnRef, fit: Fit, re: Expr, args: [ast.Arg], want: [Param], vs: inout [V], pos: Pos) -> () | Error:
   let in_map = f.own >= 0 and g.ts.is_map(f.own)
   for i in 0..want.len():
     let t = want[i].t
-    let at = if i >= skip then slots[i - skip] else -1
+    let at = if i >= fit.skip then fit.slots[i - fit.skip] else -1
     let where = if at >= 0 then args[at].value.pos else pos
     if want[i].mode == ast.INOUT:
       if not g.ts.settle!(p, vs[i].t, t, where)?:
         return fail("E100", where, "expected `" + g.ts.show(t) + "`, found `" + g.ts.show(vs[i].t) + "`")
-    else:
-      if at >= 0 and g.notes.on and g.notes.types_count and g.ts.is_cap(t):
-        let n = args[at].value.kind
-        let root = walk.root(args[at].value)
-        let from = if root is Name then notes.key(where_from(g, root)) else 0
-        g.notes.named.push!(notes.Named(at: args[at].value.pos, call: pos, to: notes.key(ps[i].name.pos), from: from, alone: is_alone(g, args[at].value, t)))
-        if n is Name:
-          g.notes.handed.set!(notes.key(n.pos), notes.Pass(name: n, needs: g.ts.caps(t), to: notes.key(ps[i].name.pos)))
-      vs[i] = g.conv!(p, vs[i], t, where)?
-      if want[i].mode == ast.SINK:
-        if i < skip:
-          vs[i] = sink_arg(g!, vs[i], re, in_map)?
-        else if at >= 0:
-          vs[i] = sink_arg(g!, vs[i], args[at].value, in_map)?
+      continue
+    if at >= 0 and g.notes.on and g.notes.types_count and g.ts.is_cap(t):
+      note_named(g!, args[at].value, t, p.funs[f.fun].params[i].name.pos, pos)
+    vs[i] = g.conv!(p, vs[i], t, where)?
+    if want[i].mode == ast.SINK:
+      if i < fit.skip:
+        vs[i] = sink_arg(g!, vs[i], re, in_map)?
+      else if at >= 0:
+        vs[i] = sink_arg(g!, vs[i], args[at].value, in_map)?
   for i in 0..want.len():
     if want[i].mode == ast.INOUT:
       vs[i] = make_own(g!, p, vs[i])?
@@ -4952,21 +4991,30 @@ fn prepare(g: inout Gen, p: Prog, f: emit.FnRef, types: [Int], recv: V?, re: Exp
   for i in 0..want.len():
     if want[i].mode == ast.SINK:
       g.take!(vs[i])
-  let sym = g.instance!(p, emit.FnRef(module: f.module, own: f.own, names: vars.names, types: vars.types, fun: f.fun))
+  ()
+
+# Notes for the editor that the argument `e` names a capability of the type `t`, for the parameter at `to`.
+fn note_named(g: inout Gen, e: Expr, t: Int, to: Pos, call: Pos):
+  let root = walk.root(e)
+  let from = if root is Name then notes.key(where_from(g, root)) else 0
+  g.notes.named.push!(notes.Named(at: e.pos, call: call, to: notes.key(to), from: from, alone: is_alone(g, e, t)))
+  let n = e.kind
+  if n is Name:
+    g.notes.handed.set!(notes.key(n.pos), notes.Pass(name: n, needs: g.ts.caps(t), to: notes.key(to)))
+
+# Notes which capabilities the function `sym` gets from this call.
+fn note_caps(g: inout Gen, sym: Str, want: [Param], vs: [V], pos: Pos):
   var caps = []
-  var out = []
   for i in 0..want.len():
     if g.ts.is_cap(want[i].t):
       caps.append!(g.origin_of!(want[i].t, vs[i].r))
     else if g.ts.holds(want[i].t):
       let all = g.sources!(want[i].t, vs[i].r)
       caps.push!(all)
-    out.push!(emit.Pass(t: if want[i].mode == ast.INOUT then ARENA else vs[i].t, r: vs[i].r))
-  if not caps.is_empty():
-    if not g.passed.has(sym):
-      g.passed.set!(sym, [])
-    g.passed[sym].push!(emit.Passed(caps: caps, pos: pos))
-  Ready(sym: sym, args: out, ret: ret)
+  return if caps.is_empty()
+  if not g.passed.has(sym):
+    g.passed.set!(sym, [])
+  g.passed[sym].push!(emit.Passed(caps: caps, pos: pos))
 
 # Says what a short function literal for a parameter of type `ty` gets, when some type parameters are not known yet.
 fn hint(g: inout Gen, p: Prog, a: Expr, ty: ast.Ty, vars: Vars, f: emit.FnRef) -> () | Error:
