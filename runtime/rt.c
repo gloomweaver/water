@@ -1355,7 +1355,15 @@ void rt_env_platform(Str *o) {
 }
 int64_t rt_env_has(Str *k) { char *c = cstr(k); int64_t r = getenv(c) != 0; free(c); return r; }
 void rt_env_get(Str *o, Str *k) { char *c = cstr(k), *v = getenv(c); free(c); Str s = {v ? v : "", v ? strlen(v) : 0, 0}; rt_str_copy(o, &s); }
-double rt_parse_f64(Str *s) { char *c = cstr(s), *e; double d = strtod(c, &e); last_errno = (*e || e == c) ? EINVAL : 0; free(c); return d; }
+// Up to 2^53, a whole number is exact, and so is a power of ten up to 10^22. One division of the two then gives the nearest number.
+// `strtod` takes all others.
+double rt_parse_f64(Str *s) {
+  const char *p = s->p, *end = p + s->n, *dot = 0; int minus = p < end && *p == '-'; uint64_t u = 0; double one = 1;
+  const char *from = p += minus;
+  for (; p < end && ((*p == '.' && !dot) || (*p >= '0' && *p <= '9')); p++) { if (*p == '.') dot = p; else { u = u * 10 + (*p - '0'); if (dot) one *= 10; } }
+  if (p == end && p - from > !!dot && p - from < 20 && u <= 1ull << 53) { last_errno = 0; return (minus ? -(double)u : (double)u) / one; }
+  char *c = cstr(s), *e; double d = strtod(c, &e); last_errno = e == c || e < c + s->n ? EINVAL : 0; free(c); return d;
+}
 int64_t rt_failed(void) { return last_errno != 0; }
 /* What went wrong, in the order of `KINDS` in the prelude */
 int64_t rt_error_kind(void) {
