@@ -75,22 +75,25 @@ fn guess(p: inout Prog, g: inout emit.Gen) -> Bool:
   for f in 0..p.funs.len():
     var its = []
     if home[f] > 0:
-      for x in p.funs[f].params:
-        let ty = x.ty else:
+      let ps = p.funs[f].params
+      for i in 0..ps.len():
+        let ty = ps[i].ty else:
           continue
         let k = ty.kind
         if k is ast.CapOf:
-          let t = g.ts.ty_in!(p, ty, types.Env(module: home[f]), x.name.pos)
+          let t = g.ts.ty_in!(p, ty, types.Env(module: home[f]), ps[i].name.pos)
           if t is Int and t >= 0:
             its.append!(g.ts.caps(t))
+            # What stands in front of the dot is `self`, and no argument.
+            let at = if ps[0].name.s == "self" then i - 1 else i
+            for c in g.ts.caps(t):
+              if g.ts.all[c].id != "::Scope" and g.ts.all[c].parts.is_empty():
+                todo.push!(emit.Want(fun: f, t: c, at: at, pos: p.funs[f].name.pos))
     have.push!(its)
-    for t in its:
-      if g.ts.all[t].id != "::Scope" and g.ts.all[t].parts.is_empty():
-        todo.push!(emit.Want(fun: f, t: t, pos: p.funs[f].name.pos))
   return false if todo.is_empty()
   var some = false
   var callers = Map<Int, [emit.Call]>()
-  var given = Map<Int, [Str]>()
+  var calls = Map<Int, walk.Called>()
   for f in 0..p.funs.len():
     continue if home[f] <= 0 or fixed[f]
     for c in walk.calls_in(p.funs[f]):
@@ -99,13 +102,14 @@ fn guess(p: inout Prog, g: inout emit.Gen) -> Bool:
       if not callers.has(to):
         callers.set!(to, [])
       callers[to].push!(emit.Call(by: f, to: to, have: have[f], pos: c.pos))
-      given.set!(notes.key(c.pos), c.given)
+      calls.set!(notes.key(c.pos), c)
   while not todo.is_empty():
     let w = (todo.pop!()).expect("one more")
     let name = types.short(g.ts.all[w.t].id)
     for c in callers.get(w.fun) ?? []:
-      let around = given.get(notes.key(c.pos)) ?? []
-      continue if around.contains("?") or around.contains(name)
+      let call = calls[notes.key(c.pos)]
+      # An argument gives it, or a `with` around the call.
+      continue if w.at >= 0 and w.at < call.args or call.given.contains("?") or call.given.contains(name)
       continue if c.have.any(h => g.ts.covers(h, w.t) or g.ts.too_much(h, w.t) != "")
       let up = emit.Want(fun: c.by, t: w.t, to: w.fun, pos: c.pos)
       p.why.push!(prog.Why(fun: c.by, t: w.t, to: w.fun, pos: c.pos))
