@@ -472,7 +472,10 @@ impl Output {
                 };
                 let mut more = 0;
                 for k in 0..all.n() / 2 {
-                    more += (all[u(k * 2)] >= end && all[u(k * 2)] < to) as Int;
+                    if all[u(k * 2)] >= to {
+                        break;
+                    }
+                    more += (all[u(k * 2)] >= end) as Int;
                 }
                 add!(
                     self.text,
@@ -578,14 +581,19 @@ impl Output {
                 }
             }
         } else {
+            let mut k = 0;
             while a < text.n() {
+                // What ended in the lines before means nothing here.
+                while k + 2 < ms.len() && ms[k + 1] <= a {
+                    k += 2;
+                }
                 let b = line_end(p, text, a);
                 self.before(p, offset + a, n + i, ms[0] + 1, false);
                 let from = indent(p, text.cut(0, b), a);
                 if p.a.max_columns > 0 && b - from > p.a.max_columns {
-                    self.long(p, text, from, b, ms, false);
+                    self.long(p, text, from, b, &ms[k..], false);
                 } else {
-                    self.painted(p, text, from, b, ms, false);
+                    self.painted(p, text, from, b, &ms[k..], false);
                     add!(self.text, p.eol);
                 }
                 a = b;

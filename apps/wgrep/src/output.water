@@ -309,10 +309,7 @@ struct Output:
         self.text += " [... omitted end of long line]"
       else:
         # With `--vimgrep`, `ms` is only one of them.
-        let all = if not p.a.vimgrep then ms else if self.put.len() > 0 then self.put else self.found
-        var more = 0
-        for k in 0..all.len() / 2:
-          more += Int(all[k * 2] >= end and all[k * 2] < to)
+        let more = if not p.a.vimgrep then starts(ms, end, to) else if self.put.len() > 0 then starts(self.put, end, to) else starts(self.found, end, to)
         self.text += " [... {more} more {if more == 1 then "match" else "matches"}]"
     else if self.found.is_empty() or p.a.only_matching:
       self.text += if context then "[Omitted long context line]" else "[Omitted long matching line]"
@@ -381,14 +378,18 @@ struct Output:
             self.text += p.eol
           break
     else:
+      var k = 0
       while a < text.len():
+        # What ended in the lines before means nothing here.
+        while k + 2 < ms.len() and ms[k + 1] <= a:
+          k += 2
         let b = line_end(p, text, a)
         self.before!(p, offset + a, n + i, ms[0] + 1, false)
         let from = indent(p, text[0..b], a)
         if p.a.max_columns > 0 and b - from > p.a.max_columns:
-          self.long!(p, text, from, b, ms, false)
+          self.long!(p, text, from, b, ms[k..], false)
         else:
-          self.painted!(p, text, from, b, ms, false)
+          self.painted!(p, text, from, b, ms[k..], false)
           self.text += p.eol
         a = b
         i += 1
@@ -441,6 +442,14 @@ struct Output:
     self.text += "{{\"type\":\"end\",\"data\":{{\"path\":{data(self.path)},\"binary_offset\":{if zero < 0 then "null" else str(zero)},\"stats\":{{\"elapsed\":{{\"secs\":{s.time / 1.s},\"nanos\":{s.time % 1.s / 1.ns},\"human\":\"{seconds(s.time)}s\"}},\"searches\":{s.files},\"searches_with_match\":{s.found},\"bytes_searched\":{s.searched},\"bytes_printed\":{s.printed},\"matched_lines\":{s.lines},\"matches\":{s.matches}}}}}}}\n"
 
 const RESET = "\x1b[0m"
+
+# How many matches start between `from` and `to`
+fn starts(ms: [Int], from: Int, to: Int) -> Int:
+  var n = 0
+  for k in 0..ms.len() / 2:
+    break if ms[k * 2] >= to
+    n += Int(ms[k * 2] >= from)
+  n
 
 fn is_name(c: U8) -> Bool:
   c >= U8('0') and c <= U8('9') or c == U8('_') or (c | U8(32)) >= U8('a') and (c | U8(32)) <= U8('z')
