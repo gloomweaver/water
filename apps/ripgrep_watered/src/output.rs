@@ -554,10 +554,9 @@ impl Output {
                 i += 1;
             }
         } else if p.a.vimgrep {
+            // The matches are in order, so the line of the next one isn't before this one.
             for k in 0..ms.n() / 2 {
                 let one = [ms[u(k * 2)], ms[u(k * 2 + 1)]];
-                a = 0;
-                i = 0;
                 while a < text.n() && a < one[1] {
                     let b = line_end(p, text, a);
                     if b <= one[0] {
