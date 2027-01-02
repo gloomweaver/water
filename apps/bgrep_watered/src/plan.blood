@@ -1,0 +1,414 @@
+// Everything that is decided before the search: what the flags mean together, the pattern and colors. `src/plan.water`
+namespace plan
+
+pub struct Plan {
+    a: args.Args,
+    mode: i64,
+    paths: Vec<Vec<u8>>,
+    bare: bool, // nobody named a path, so they are printed without `./`
+    one: bool,  // one file
+    re: regex.Regex,
+    possible: bool, // whether anything can match at all
+    before: i64,
+    after: i64,
+    heading: bool,
+    column: bool,
+    numbers: bool,
+    names: bool, // whether to print paths
+    color: bool,
+    // Before the text of a kind. Empty means no color.
+    path_color: Vec<u8>,
+    line_color: Vec<u8>,
+    column_color: Vec<u8>,
+    match_color: Vec<u8>,
+    highlight: Vec<u8>,
+    between: Option<Vec<u8>>, // what stands between two files
+    term: u8,             // what ends a line
+    eol: str,    // what the output has there
+    multi: bool,          // a match can go over several lines
+    slow: bool,           // each line has to be looked at
+    spans: bool,          // whether it matters where in a line the matches are
+    simple: bool,         // a line is printed as it is, behind the path and its number
+    tally: bool,          // only the number of lines is wanted
+    map: bool,            // files become a part of the memory
+    mapped: bool, // files are searched as a whole, which changes where zeros are looked for
+    quit_early: bool,
+    split: bool, // several tasks may search one file
+    cwd: Vec<u8>,
+}
+pub fn Plan.new(move a: args.Args, move re: regex.Regex, multi: bool, move cwd: Vec<u8>) -> Plan {
+    let mode = a.mode
+    let paths = a.rest.clone()
+    Plan {
+        mode,
+        paths,
+        a: move a,
+        bare: false,
+        one: false,
+        re,
+        possible: true,
+        before: 0,
+        after: 0,
+        heading: false,
+        column: false,
+        numbers: false,
+        names: false,
+        color: false,
+        path_color: [],
+        line_color: [],
+        column_color: [],
+        match_color: [],
+        highlight: [],
+        between: .None,
+        term: 10,
+        eol: "\n",
+        multi,
+        slow: false,
+        spans: false,
+        simple: false,
+        tally: false,
+        map: false,
+        mapped: false,
+        quit_early: false,
+        split: false,
+        cwd,
+    }
+}
+pub fn Plan.stats(me: Plan) -> bool {
+    me.a.stats && me.mode < args.LIST_FILES
+}
+
+fn escape(p: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..len(p) {
+        if regex_syntax.is_mark(p[i.to_u64()].to_i64()) {
+            out.push_bytes(b"\\")
+        }
+        out.push_bytes(cut(p, i, i + 1))
+    }
+    out
+}
+
+fn joined(all: Vec<Vec<u8>>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..all.len() {
+        if i > 0 { out.push(124) }
+        out.push_bytes(all[i])
+    }
+    out
+}
+
+// Whether `-S` ignores the case: a pattern has something that stands for itself, but no capital letter does.
+fn is_small(p: [u8]) -> bool {
+    let all = regex_syntax.chars(p) ?? []
+    let capitals = regex_sets.property("uppercase") ?? []
+    let i: u64 = 0
+    let some = false
+    while i < all.len() {
+        let c = all[i]
+        i += 1
+        if c == 92 && i < all.len() {
+            let e = all[i]
+            i += 1
+            if (e == 112 || e == 80) && i < all.len() {
+                if all[i] == 123 {
+                    while i < all.len() && all[i] != 125 {
+                        i += 1
+                    }
+                }
+                i += 1
+            } else if regex_syntax.is_mark(e) || has(b"aftnrv", byte(e)) {
+                some = true
+            } else if e == 120 || e == 117 || e == 85 {
+                let n: i64 = 0
+                let braces = i < all.len() && all[i] == 123
+                if braces { i += 1 }
+                while i < all.len() && regex_syntax.hex_digit(all[i]) >= 0 {
+                    n = n * 16 + regex_syntax.hex_digit(all[i])
+                    i += 1
+                }
+                if regex_sets.has(capitals, n) {
+                    return false
+                }
+                some = true
+            }
+        } else if c == 40 && i < all.len() && all[i] == 63 {
+            while i < all.len() && all[i] != 58 && all[i] != 41 && all[i] != 62 {
+                i += 1
+            }
+        } else if c == 123 {
+            while i < all.len() && all[i] != 125 {
+                i += 1
+            }
+        } else if regex_sets.has(capitals, c) {
+            return false
+        } else if !has(b".[]()*+?|^$}", byte(c)) {
+            some = true
+        }
+    }
+    some
+}
+
+fn byte(c: i64) -> Vec<u8> {
+    if c < 128 {
+        [c.to_u8()]
+    } else {
+        owned(b"~")
+    }
+}
+
+fn has_zero(n: regex_syntax.Node) -> bool {
+    match n.kind {
+        regex_syntax.TEXT => has(n.text, b"\x00"),
+        regex_syntax.SET => n.set.len() == 1 && n.set[0].lo == 0 && n.set[0].hi == 0,
+        _ => n.kids.any({ k => has_zero(k) }),
+    }
+}
+fn may_have(n: regex_syntax.Node, c: i64) -> bool {
+    match n.kind {
+        regex_syntax.TEXT => has(n.text, [c.to_u8()]),
+        regex_syntax.SET => regex_sets.has(n.set, c),
+        _ => n.kids.any({ k => may_have(k, c) }),
+    }
+}
+
+// Whether it asks for the start or the end of a line or of the text, which depends on what is around
+fn has_edge(n: regex_syntax.Node) -> bool {
+    n.kind == regex_syntax.LOOK && n.n <= regex_syntax.CRLF_END || n.kids.any({ k => has_edge(k) })
+}
+
+// Where each line is a text of its own, its start is the start of the text.
+fn by_line(n: regex_syntax.Node, start: i64) -> regex_syntax.Node {
+    let out = n.clone()
+    if n.kind == regex_syntax.LOOK && (n.n == regex_syntax.START || n.n == regex_syntax.END) {
+        out.n = start + n.n
+    }
+    let kids: Vec<regex_syntax.Node> = []
+    for k in n.kids { kids.push(by_line(k, start)) }
+    out.kids = move kids
+    out
+}
+
+pub struct Made {
+    re: regex.Regex,
+    multi: bool,
+}
+
+pub fn pattern(a: args.Args, patterns: [Vec<u8>]) -> Made fails { args.Wrong } {
+    let all: Vec<Vec<u8>> = []
+    for p in patterns { all.push(if a.fixed { escape(p) } else { p.clone() }) }
+    let smart = a.case == args.Case.Smart && is_small(joined(all))
+    let flags = regex_syntax.Flags {
+        case: a.case == args.Case.Ignore || smart,
+        lines: true,
+        dot_all: a.multiline && a.dot_all,
+        unicode: a.unicode,
+        wide: a.unicode,
+        crlf: a.crlf,
+        ..regex_syntax.Flags {}
+    }
+    let tree = regex_syntax.set([], false)
+    let names: Vec<Vec<u8>> = [[]]
+    if !patterns.is_empty() {
+        for p in mut all { p = cat([b"(?:", p, b")"]) }
+        let one = joined(all)
+        let p = match try regex_syntax.read(one, flags) {
+            .Ok(x) => x,
+            .Err(e) => {
+                fail args.wrong(cat([b"regex parse error:\n    ", one, b"\n    ", repeated(b" ", e.at), b"^\nerror: ", e.msg]))
+            }
+        }
+        tree = move p.tree
+        names = move p.names
+    }
+    if !a.as_text && !a.null_data && has_zero(tree) {
+        fail args.wrong(owned(b"pattern contains \"\\0\" but it is impossible to match\n\nConsider enabling text mode with the --text flag (or -a for short). Otherwise,\nbinary detection is enabled and matching a NUL byte is impossible."))
+    }
+    let multi = false
+    if !a.multiline {
+        tree = by_line(
+            tree,
+            if a.crlf {
+                regex_syntax.CRLF_START
+            } else {
+                regex_syntax.LINE_START
+            },
+        )
+    }
+    if a.multiline {
+        multi = if a.null_data {
+            may_have(tree, 0)
+        } else {
+            may_have(tree, 10) || has_edge(tree)
+        }
+    } else {
+        let ends: Vec<i64> = if a.null_data {
+            [0]
+        } else if a.crlf {
+            [13, 10]
+        } else {
+            [10]
+        }
+        for c in ends {
+            tree = match try regex_syntax.never(tree, c) {
+                .Ok(rest) => rest,
+                .Err(e) => fail args.wrong(cat([e.msg, b"\n\nConsider enabling multiline mode with the --multiline flag (or -U for short).\nWhen multiline mode is enabled, new line characters can be matched."])),
+            }
+        }
+    }
+    if a.whole_line {
+        let k = if a.crlf {
+            regex_syntax.CRLF_START
+        } else {
+            regex_syntax.LINE_START
+        }
+        tree = regex_syntax.all_of([regex_syntax.look(k), tree, regex_syntax.look(k + 1)])
+    } else if a.whole_word {
+        let k = if a.unicode { regex_syntax.UNICODE } else { 0 }
+        tree = regex_syntax.all_of([
+            regex_syntax.look(regex_syntax.WORD_START_HALF + k),
+            tree,
+            regex_syntax.look(regex_syntax.WORD_END_HALF + k),
+        ])
+    }
+    let re = regex.Regex.from_tree(tree, move names, if a.size_limit < 0 { 2000000 } else { a.size_limit / 50 })
+        ?? fail args.wrong(cat([b"compiled regex exceeds size limit of ", num(if a.size_limit < 0 { 100 * MB } else { a.size_limit })]))
+    re.crlf = a.crlf
+    Made { re: move re, multi }
+}
+
+// ---- colors
+
+struct Color {
+    fg: Vec<u8> = [],
+    bg: Vec<u8> = [],
+    bold: bool = false,
+    intense: bool = false,
+    underline: bool = false,
+    italic: bool = false,
+}
+fn Color.code(me: Color) -> Vec<u8> {
+    if me.fg.is_empty() && me.bg.is_empty() && !me.bold && !me.underline && !me.italic
+    {
+        return []
+    }
+    let s = owned(b"\x1b[0m")
+    if me.bold {
+        s.push_bytes(b"\x1b[1m")
+    }
+    if me.italic {
+        s.push_bytes(b"\x1b[3m")
+    }
+    if me.underline {
+        s.push_bytes(b"\x1b[4m")
+    }
+    cat([s, paint(me.fg, 3, me.intense), paint(me.bg, 4, me.intense)])
+}
+fn paint(c: [u8], kind: i64, intense: bool) -> Vec<u8> {
+    if c.is_empty() {
+        return []
+    }
+    if starts(c, b"#") {
+        return cat([b"\x1b[", num(kind), b"8;2;", tail(c, 1), b"m"])
+    }
+    if starts(c, b"=") {
+        return cat([b"\x1b[", num(kind), b"8;5;", tail(c, 1), b"m"])
+    }
+    if intense {
+        cat([b"\x1b[", num(kind), b"8;5;", num((parse_int(c) ?? 0) + 8), b"m"])
+    } else {
+        cat([b"\x1b[", num(kind), c, b"m"])
+    }
+}
+
+fn number(s: [u8]) -> i64 {
+    let n = if starts(s, b"0x") {
+        args.hex(tail(s, 2))
+    } else {
+        parse_int(s) ?? -1
+    }
+    if n > 255 {
+        -1
+    } else {
+        n
+    }
+}
+fn color(s: [u8]) -> Vec<u8> fails { args.Wrong } {
+    let known = place(["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"], s)
+    if known >= 0 { return num(known) }
+    let parts: Vec<i64> = []
+    for x in split_by(s, b",") { parts.push(number(x)) }
+    if parts.any({ n => n < 0 }) || parts.len() != 1 && parts.len() != 3 {
+        let plain = !has(s, b",") && parse_int(s) is .None && !starts(s, b"0x")
+        fail args.wrong(if plain {
+            cat([b"unrecognized color name '", s, b"'. Choose from: black, blue, green, red, cyan, magenta, yellow, white"])
+        } else if parts.len() == 1 {
+            cat([b"unrecognized ansi256 color number, should be '[0-255]' (or a hex number), but is '", s, b"'"])
+        } else {
+            cat([b"unrecognized RGB color triple, should be '[0-255],[0-255],[0-255]' (or a hex triple), but is '", s, b"'"])
+        })
+    }
+    if parts.len() == 1 {
+        cat([b"=", num(parts[0])])
+    } else {
+        cat([b"#", num(parts[0]), b";", num(parts[1]), b";", num(parts[2])])
+    }
+}
+
+// Which of these it is in any case, or -1
+fn place(names: [str], s: [u8]) -> i64 {
+    let small = lower(s)
+    for i in 0..names.len() { if same(names[i], small) { return i.to_i64() } }
+    -1
+}
+pub fn set_colors(mut p: Plan, specs: [Vec<u8>]) fails { args.Wrong } {
+    let all: Vec<Color> = [
+        Color { fg: owned(b"5") },
+        Color { fg: owned(b"2") },
+        Color {},
+        Color { bold: true, fg: owned(b"1") },
+        Color {},
+    ]
+    for s in specs {
+        let parts = split_by(s, b":")
+        let bad = args.wrong(cat([b"error parsing flag --colors: invalid color spec format: '", s, b"'. Valid format is '(path|line|column|match|highlight):(fg|bg|style):(value)'."]))
+        if parts.len() < 2 || parts.len() > 3 {
+            fail bad
+        }
+        let k = place(["path", "line", "column", "match", "highlight"], parts[0])
+        if k < 0 {
+            fail args.wrong(cat([b"error parsing flag --colors: unrecognized output type '", parts[0], b"'. Choose from: path, line, column, match, highlight."]))
+        }
+        let sort = lower(parts[1])
+        if same(sort, b"none") {
+            all[k.to_u64()] = Color {}
+        } else if same(sort, b"fg") || same(sort, b"bg") {
+            if parts.len() < 3 { fail bad }
+            let c = match try color(parts[2]) {
+                .Ok(x) => x,
+                .Err(e) => fail args.wrong(cat([b"error parsing flag --colors: ", e.msg])),
+            }
+            if same(sort, b"fg") { all[k.to_u64()].fg = move c } else { all[k.to_u64()].bg = move c }
+        } else if same(sort, b"style") {
+            if parts.len() < 3 { fail bad }
+            let style = lower(parts[2])
+            let on = !starts(style, b"no")
+            match place(["bold", "intense", "underline", "italic"], if on { style } else { owned(tail(style, 2)) }) {
+                0 => all[k.to_u64()].bold = on,
+                1 => all[k.to_u64()].intense = on,
+                2 => all[k.to_u64()].underline = on,
+                3 => all[k.to_u64()].italic = on,
+                _ => fail args.wrong(cat([b"error parsing flag --colors: unrecognized style attribute '", parts[2], b"'. Choose from: nobold, bold, nointense, intense, nounderline, underline, noitalic, italic."])),
+            }
+        } else {
+            fail args.wrong(cat([b"error parsing flag --colors: unrecognized spec type '", parts[1], b"'. Choose from: fg, bg, style, none."]))
+        }
+    }
+    if p.color {
+        p.path_color = all[0].code()
+        p.line_color = all[1].code()
+        p.column_color = all[2].code()
+        p.match_color = all[3].code()
+        p.highlight = all[4].code()
+    }
+}

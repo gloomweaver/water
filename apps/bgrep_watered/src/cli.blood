@@ -1,0 +1,137 @@
+// The part of `std/cli.water` that runs in the program. Its macro makes the rest, which is written out in `args.blood`.
+namespace cli
+
+@derive(Copy, Eq)
+pub enum Fault {
+    BadValue,
+    Unknown,
+    NoValue,    // nothing follows a flag that takes a value
+    ExtraValue, // `--verbose=1`
+}
+
+pub struct UsageErr {
+    msg: Vec<u8>,
+    kind: Fault,
+    flag: Vec<u8>, // as it was given
+    value: Vec<u8>,
+    reason: Vec<u8>, // what is wrong with the value
+}
+pub fn mistaken(move msg: Vec<u8>) -> UsageErr {
+    UsageErr {
+        msg,
+        kind: Fault.BadValue,
+        flag: [],
+        value: [],
+        reason: [],
+    }
+}
+
+pub struct Given {
+    spec: i64,
+    flag: Vec<u8>,
+    value: Vec<u8>,
+    off: bool,
+}
+
+pub struct Scanned {
+    given: Vec<Given>,
+    stop: Option<UsageErr>,
+}
+
+fn mistake(kind: Fault, flag: [u8], value: [u8], move msg: Vec<u8>) -> UsageErr {
+    UsageErr { msg, kind, flag: owned(flag), value: owned(value), reason: [] }
+}
+pub fn scan(specs: [args.Spec], words: [Vec<u8>]) -> Scanned {
+    let out = Scanned { given: [], stop: .None }
+    let digits = specs.any({ s => split_by(cat([s.names, b" ", s.off]), b" ").any({ x => x.len() == 2 && is_digit(x[1]) }) })
+    let flags = true
+    let i: i64 = 0
+    while i < len(words) {
+        let a = words[i.to_u64()]
+        i += 1
+        if flags && same(a, b"--") {
+            flags = false
+        } else if flags && a.len() > 1 && a[0] == 45 && (digits || !is_digit(a[1])) {
+            let long = a[1] == 45
+            let at: i64 = 1
+            while at < len(a) {
+                let end = if long {
+                    find(a, b"=") ?? len(a)
+                } else {
+                    at + 1
+                }
+                while !long && end < len(a) && a[end.to_u64()] >= 128 && a[end.to_u64()] < 192 {
+                    end += 1
+                }
+                let flag = if long {
+                    owned(cut(a, 0, end))
+                } else {
+                    cat([b"-", cut(a, at, end)])
+                }
+                at = end
+                let .Some(k) = position(specs, flag) else {
+                    out.stop = .Some(mistake(Fault.Unknown, flag, b"", cat([b"there is no `", flag, b"`"])))
+                    return out
+                }
+                let off = !has(specs[k].names, flag)
+                let given = Given {
+                    spec: k.to_i64(),
+                    flag: flag.clone(),
+                    value: [],
+                    off,
+                }
+                if off || !specs[k].value {
+                    if at < len(a) && a[at.to_u64()] == 61 {
+                        out.stop = .Some(mistake(Fault.ExtraValue, flag, tail(a, at + 1), cat([b"`", flag, b"` takes no value"])))
+                        return out
+                    }
+                } else if at < len(a) {
+                    given.value = owned(tail(a, if a[at.to_u64()] == 61 { at + 1 } else { at }))
+                    at = len(a)
+                } else if i < len(words) {
+                    given.value = words[i.to_u64()].clone()
+                    i += 1
+                } else {
+                    out.stop = .Some(mistake(Fault.NoValue, flag, b"", cat([b"`", flag, b"` needs a value"])))
+                    return out
+                }
+                out.given.push(move given)
+            }
+        } else {
+            let k = position(specs, b"") ?? 0
+            out.given.push(Given {
+                spec: k.to_i64(),
+                flag: [],
+                value: a.clone(),
+                off: false,
+            })
+        }
+    }
+    out
+}
+
+fn has(names: str, flag: [u8]) -> bool {
+    split_by(names, b" ").any({ x => same(x, flag) })
+}
+
+// The one with this name. The one without a name is a list for the rest.
+fn position(specs: [args.Spec], flag: [u8]) -> Option<u64> {
+    for i in 0..specs.len() {
+        if flag.is_empty() && specs[i].names.is_empty() || !flag.is_empty() && (has(specs[i].names, flag) || has(specs[i].off, flag)) { return .Some(i) }
+    }
+    .None
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+pub fn explained(e: UsageErr, given: Given) -> UsageErr {
+    UsageErr {
+        msg: cat([b"`", given.flag, b"`: ", e.msg]),
+        kind: Fault.BadValue,
+        flag: given.flag.clone(),
+        value: given.value.clone(),
+        reason: e.msg.clone(),
+    }
+}

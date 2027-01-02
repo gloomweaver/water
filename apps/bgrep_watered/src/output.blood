@@ -1,0 +1,617 @@
+// What is printed for the lines that were found. One `Output` belongs to one task, and holds the text for some files. `src/output.water`
+namespace output
+
+@derive(Copy)
+pub struct Stats {
+    matches: i64,
+    lines: i64,
+    found: i64, // files with a match
+    files: i64,
+    printed: i64,
+    searched: i64,
+    time: i64, // in nanoseconds
+}
+pub fn Stats.add(mut me: Stats, o: Stats) {
+    me.matches += o.matches
+    me.lines += o.lines
+    me.found += o.found
+    me.files += o.files
+    me.printed += o.printed
+    me.searched += o.searched
+    me.time += o.time
+}
+
+pub fn none() -> Stats { Stats { matches: 0, lines: 0, found: 0, files: 0, printed: 0, searched: 0, time: 0 } }
+
+pub struct Output {
+    alone: bool, // whether files come one after the other
+    leads: bool, // whether something has to stand between this text and an earlier one
+    text: Vec<u8>,
+    start: i64,  // where the text for this file starts
+    fresh: bool, // nothing was printed for this file
+    gone: i64,   // how much of its text was printed already
+    path: Vec<u8>,
+    marks: i64, // how many bytes of the text are only for colors and links
+    count: i64,
+    zero: i64,    // where a zero was found that makes this a binary file
+    stats: Stats, // of this file
+    // The matches in the current line, each with where it starts and ends
+    found: Vec<i64>,
+    // With `--replace`: the line afterwards, and what was put in
+    new: Vec<u8>,
+    put: Vec<i64>,
+}
+
+pub fn Output.new(alone: bool) -> Output {
+    Output {
+        alone,
+        leads: false,
+        text: [],
+        start: 0,
+        fresh: true,
+        gone: 0,
+        path: [],
+        marks: 0,
+        count: 0,
+        zero: -1,
+        stats: none(),
+        found: [],
+        new: [],
+        put: [],
+    }
+}
+pub fn Output.begin(mut me: Output, move path: Vec<u8>) {
+    me.start = len(me.text)
+    me.fresh = true
+    me.gone = 0
+    me.path = move path
+    me.count = 0
+    me.marks = 0
+    me.zero = -1
+    me.stats = none()
+}
+
+// Adds what was found in a later part of the same file.
+pub fn Output.join(mut me: Output, p: plan.Plan, o: Output) {
+    if !o.text.is_empty() {
+        me.first(p)
+    }
+    me.text.push_bytes(o.text)
+    me.marks += o.marks
+    me.count += o.count
+    me.zero = o.zero
+    me.stats.add(o.stats)
+}
+
+// ---- matches
+
+// Finds the matches that start between `from` and `to`. They are remembered from `from` on.
+pub fn Output.find(mut me: Output, p: plan.Plan, mut w: regex.Work, text: [u8], from: i64, to: i64) {
+    me.found = []
+    me.new = []
+    me.put = []
+    if !p.spans {
+        return
+    }
+    let end = if p.multi {
+        min(len(text), to + 128)
+    } else {
+        trimmed(p, text, from, to)
+    }
+    let with_groups = p.a.replace is .Some(_)
+    let at = from
+    let last: i64 = -1; // where the last match ended
+    let copied = from
+    while at <= end {
+        let g: Vec<i64> = if with_groups {
+            p.re.groups(mut w, cut(text, 0, end), at)
+        } else {
+            p.re.span(mut w, cut(text, 0, end), at)
+        }
+        if g.is_empty() || g[0] >= to && !(g[0] == from && from == to) {
+            break
+        }
+        at = if g[0] == g[1] { g[1] + 1 } else { g[1] }
+        if g[0] == g[1] && g[1] == last {
+            continue
+        }
+        last = g[1]
+        me.found.push(g[0] - from)
+        me.found.push(g[1] - from)
+        if with_groups {
+            me.new.push_bytes(cut(text, copied, g[0]))
+            let a = len(me.new)
+            me.replace(p, text, g)
+            me.put.push(a)
+            me.put.push(len(me.new))
+            copied = g[1]
+        }
+    }
+    if with_groups && !me.found.is_empty() {
+        let rest = if copied > to { end } else { min(end, to) }
+        if rest > copied {
+            me.new.push_bytes(cut(text, copied, rest))
+        }
+        if !p.multi {
+            me.new.push_bytes(cut(text, end, to))
+        }
+    }
+}
+
+// `$1`, `${name}` and `$$` in the replacement
+fn Output.replace(mut me: Output, p: plan.Plan, text: [u8], g: [i64]) {
+    let .Some(r) = p.a.replace else { return }
+    let i: i64 = 0
+    while i < len(r) {
+        let c = r[i.to_u64()]
+        if c != 36 || i + 1 >= len(r) {
+            me.new.push_bytes(cut(r, i, i + 1))
+            i += 1
+            continue
+        }
+        if r[(i + 1).to_u64()] == 36 {
+            me.new.push_bytes(b"$")
+            i += 2
+            continue
+        }
+        let a = i + 1
+        let b = a
+        let next: i64 = 0
+        if r[a.to_u64()] == 123 {
+            a += 1
+            let close = bytes.find(tail(r, a), 125)
+            b = if close is .Some(c) {
+                a + c
+            } else {
+                a
+            }
+            next = b + 1
+        } else {
+            while b < len(r) && is_name(r[b.to_u64()]) {
+                b += 1
+            }
+            next = b
+        }
+        if b == a {
+            me.new.push_bytes(b"$")
+            i += 1
+            continue
+        }
+        let n = group_number(p.re.names, cut(r, a, b))
+        if n >= 0 && n * 2 + 1 < len(g) && g[(n * 2).to_u64()] >= 0 {
+            me.new.push_bytes(cut(text, g[(n * 2).to_u64()], g[(n * 2 + 1).to_u64()]))
+        }
+        i = next
+    }
+}
+
+// ---- lines
+
+// What comes before the first line of a file
+fn Output.first(mut me: Output, p: plan.Plan) {
+    if !me.fresh {
+        return
+    }
+    me.fresh = false
+    if me.start == 0 {
+        me.leads = true
+    } else if p.between is .Some(text) {
+        me.text.push_bytes(text)
+        me.text.push_bytes(p.eol)
+        if !me.alone {
+            me.marks += len(me.text) - me.start
+        }
+    }
+    if p.heading && p.names {
+        me.name(p)
+        me.text.push_bytes(if p.a.null { ZERO } else { p.eol })
+    }
+}
+
+// `line` is a whole line, or several if matches can be that long. `offset` is where it starts and `n` its number.
+pub fn Output.show(mut me: Output, p: plan.Plan, line: [u8], offset: i64, n: i64, context: bool) {
+    me.first(p)
+    if p.simple {
+        let sep: [u8] = if context { p.a.field_context } else { p.a.field_match }
+        if !p.names || p.heading {
+            if p.numbers {
+                add(mut me.text, [num(n), sep, line])
+            } else {
+                me.text.push_bytes(line)
+            }
+        } else if p.numbers {
+            add(mut me.text, [me.path, sep, num(n), sep, line])
+        } else {
+            add(mut me.text, [me.path, sep, line])
+        }
+        if line.is_empty() || line[line.len() - 1] != p.term {
+            me.text.push_bytes(p.eol)
+        }
+        return
+    }
+    if me.found.is_empty() {
+        if p.multi && !context {
+            me.several(p, line, offset, n)
+            return
+        }
+        me.before(p, offset, n, -1, context)
+        me.plain(p, line, [], context)
+        return
+    }
+    // Without a replacement these are the line and its matches again. As in Water, they are copies, because `me` changes meanwhile.
+    let new = !me.put.is_empty()
+    let copy: Vec<u8> = if new { me.new.clone() } else { [] }
+    let text: [u8] = if new { copy } else { line }
+    let ms = if new {
+        me.put.clone()
+    } else {
+        me.found.clone()
+    }
+    if p.multi && !context {
+        me.several_found(p, text, ms, offset, n)
+        return
+    }
+    if p.a.only_matching {
+        for k in 0..len(ms) / 2 {
+            let (a, b) = (ms[(k * 2).to_u64()], ms[(k * 2 + 1).to_u64()])
+            me.before(p, offset + a, n, a + 1, context)
+            me.marked(p, cut(text, a, b), [0, b - a], context)
+        }
+    } else if p.a.vimgrep {
+        for k in 0..len(ms) / 2 {
+            let (a, b) = (ms[(k * 2).to_u64()], ms[(k * 2 + 1).to_u64()])
+            me.before(p, offset + a, n, a + 1, context)
+            me.marked(p, text, [a, b], context)
+        }
+    } else {
+        me.before(p, offset, n, ms[0] + 1, context)
+        me.marked(p, text, ms, context)
+    }
+}
+
+// The path, the number of the line, the column and the offset
+fn Output.before(mut me: Output, p: plan.Plan, offset: i64, n: i64, column: i64, context: bool) {
+    let sep: i64 = 0; // 1: a separator is due, 2: a zero
+    if p.names && !p.heading {
+        me.name(p)
+        sep = if p.a.null { 2 } else { 1 }
+    }
+    if p.numbers {
+        me.due(p, sep, context)
+        me.field(p.color, p.line_color, n)
+        sep = 1
+    }
+    if p.column && column >= 0 {
+        me.due(p, sep, context)
+        me.field(p.color, p.column_color, column)
+        sep = 1
+    }
+    if p.a.byte_offset {
+        me.due(p, sep, context)
+        me.field(p.color, p.column_color, offset)
+        sep = 1
+    }
+
+    me.due(p, sep, context)
+}
+fn Output.due(mut me: Output, p: plan.Plan, sep: i64, context: bool) {
+    if sep == 1 {
+        me.text.push_bytes(if context { p.a.field_context } else { p.a.field_match })
+    } else if sep == 2 {
+        me.text.push_bytes(ZERO)
+    }
+}
+fn Output.field(mut me: Output, color: bool, code: [u8], n: i64) {
+    if color {
+        me.painted_text(code, num(n))
+    } else {
+        me.text.push_bytes(num(n))
+    }
+}
+
+// What only changes how the text looks
+fn Output.mark(mut me: Output, s: [u8]) {
+    me.text.push_bytes(s)
+    me.marks += len(s)
+}
+fn Output.painted_text(mut me: Output, code: [u8], s: [u8]) {
+    if code.is_empty() { me.mark(RESET) } else { me.mark(code) }
+    me.text.push_bytes(s)
+    me.mark(RESET)
+}
+fn Output.name(mut me: Output, p: plan.Plan) {
+    if p.color {
+        let path = me.path.clone()
+        me.painted_text(p.path_color, path)
+    } else {
+        me.text.push_bytes(me.path)
+    }
+}
+
+fn Output.plain(mut me: Output, p: plan.Plan, line: [u8], ms: [i64], context: bool) {
+    let a = indent(p, line, 0)
+    if p.a.max_columns > 0 && len(line) - a > p.a.max_columns {
+        me.long(p, line, a, len(line), ms, context)
+        return
+    }
+    me.text.push_bytes(tail(line, a))
+    if len(line) == a || line[line.len() - 1] != p.term {
+        me.text.push_bytes(p.eol)
+    }
+}
+fn Output.marked(mut me: Output, p: plan.Plan, line: [u8], ms: [i64], context: bool) {
+    if p.match_color.is_empty() {
+        me.plain(p, line, ms, context)
+        return
+    }
+    let a = indent(p, line, 0)
+    if p.a.max_columns > 0 && len(line) > p.a.max_columns {
+        me.long(p, line, a, len(line), ms, context)
+        return
+    }
+    me.painted(p, line, a, len(line), ms, context)
+    me.text.push_bytes(p.eol)
+}
+// A part of a line with its matches in color
+fn Output.painted(mut me: Output, p: plan.Plan, line: [u8], from: i64, to: i64, ms: [i64], context: bool) {
+    let to = trimmed(p, line, from, to)
+    let high = !p.highlight.is_empty() && !context
+    if p.match_color.is_empty() || ms.is_empty() {
+        me.text.push_bytes(cut(line, from, max(from, to)))
+        return
+    }
+    if high {
+        me.mark(p.highlight)
+    }
+    let at = from
+    let on = false
+    let k: i64 = 0
+    while at < to {
+        while k < len(ms) && ms[(k + 1).to_u64()] <= at {
+            k += 2
+        }
+        let inside = k < len(ms) && ms[k.to_u64()] <= at
+        let end = if inside {
+            min(to, ms[(k + 1).to_u64()])
+        } else if k < len(ms) {
+            min(to, ms[k.to_u64()])
+        } else {
+            to
+        }
+        if inside != on {
+            if inside {
+                me.mark(p.match_color)
+            } else {
+                if high { me.mark(p.highlight) } else { me.mark(RESET) }
+            }
+            on = inside
+        }
+        me.text.push_bytes(cut(line, at, end))
+        at = end
+    }
+    if on {
+        if high { me.mark(p.highlight) } else { me.mark(RESET) }
+    }
+    if high {
+        me.mark(RESET)
+    }
+}
+
+// A line that is longer than `--max-columns`
+fn Output.long(mut me: Output, p: plan.Plan, line: [u8], from: i64, to: i64, ms: [i64], context: bool) {
+    let to = trimmed(p, line, from, to)
+    if p.a.max_columns_preview {
+        let end = from
+        let n: i64 = 0
+        while end < to && n < p.a.max_columns {
+            end += 1
+            while end < to && line[end.to_u64()] >= 128 && line[end.to_u64()] < 192 {
+                end += 1
+            }
+            n += 1
+        }
+        me.painted(p, line, from, end, ms, context)
+        if ms.is_empty() {
+            me.text.push_bytes(b" [... omitted end of long line]")
+        } else {
+            // With `--vimgrep`, `ms` is only one of them.
+            let all: [i64] = if !p.a.vimgrep {
+                ms
+            } else if !me.put.is_empty() {
+                me.put
+            } else {
+                me.found
+            }
+            let more: i64 = 0
+            for k in 0..len(all) / 2 {
+                if all[(k * 2).to_u64()] >= end && all[(k * 2).to_u64()] < to { more += 1 }
+            }
+            add(mut me.text, [b" [... ", num(more), b" more ", if more == 1 { "match" } else { "matches" }, b"]"])
+        }
+    } else if me.found.is_empty() || p.a.only_matching {
+        me.text.push_bytes(if context {
+                "[Omitted long context line]"
+            } else {
+                "[Omitted long matching line]"
+            })
+    } else {
+        add(mut me.text, [b"[Omitted long line with ", num(len(me.found) / 2), b" matches]"])
+    }
+    me.text.push_bytes(p.eol)
+}
+
+// ---- matches over several lines
+
+fn Output.several(mut me: Output, p: plan.Plan, text: [u8], offset: i64, n: i64) {
+    let a: i64 = 0
+    let i: i64 = 0
+    while a < len(text) {
+        let b = line_end(p, text, a)
+        me.before(p, offset + a, n + i, -1, false)
+        me.plain(p, cut(text, a, b), [], false)
+        a = b
+        i += 1
+    }
+}
+fn Output.several_found(mut me: Output, p: plan.Plan, text: [u8], ms: [i64], offset: i64, n: i64) {
+    let a: i64 = 0
+    let i: i64 = 0
+    if p.a.only_matching {
+        let k: i64 = 0
+        while a < len(text) {
+            let next = line_end(p, text, a)
+            let b = trimmed(p, text, a, next)
+            let at = indent(p, cut(text, 0, b), a)
+            while at < b {
+                while k + 2 < len(ms) && ms[(k + 1).to_u64()] <= at {
+                    k += 2
+                }
+                if ms[(k + 1).to_u64()] <= at {
+                    break
+                }
+                if at < ms[k.to_u64()] {
+                    at = min(b, ms[k.to_u64()])
+                } else {
+                    let to = min(b, ms[(k + 1).to_u64()])
+                    me.before(p, offset + ms[k.to_u64()], n + i, ms[k.to_u64()] + 1, false)
+                    if p.a.max_columns > 0 && to - at > p.a.max_columns {
+                        me.long(p, text, at, to, ms, false)
+                    } else {
+                        if p.color {
+                            me.painted_text(p.match_color, cut(text, at, to))
+                        } else {
+                            me.text.push_bytes(cut(text, at, to))
+                        }
+                        me.text.push_bytes(p.eol)
+                    }
+                    at = to
+                }
+            }
+            a = next
+            i += 1
+        }
+    } else if p.a.vimgrep {
+        for k in 0..len(ms) / 2 {
+            let one: [i64; 2] = [ms[(k * 2).to_u64()], ms[(k * 2 + 1).to_u64()]]
+            a = 0
+            i = 0
+            while a < len(text) && a < one[1] {
+                let b = line_end(p, text, a)
+                if b <= one[0] {
+                    a = b
+                    i += 1
+                    continue
+                }
+                me.before(p, offset + a, n + i, max(0, one[0] - a) + 1, false)
+                let from = indent(p, cut(text, 0, b), a)
+                let to = trimmed(p, text, a, b)
+                if p.a.max_columns > 0 && to - from > p.a.max_columns {
+                    me.long(p, text, from, to, one, false)
+                } else {
+                    me.painted(p, text, from, to, one, false)
+                    me.text.push_bytes(p.eol)
+                }
+                break
+            }
+        }
+    } else {
+        while a < len(text) {
+            let b = line_end(p, text, a)
+            me.before(p, offset + a, n + i, ms[0] + 1, false)
+            let from = indent(p, cut(text, 0, b), a)
+            if p.a.max_columns > 0 && b - from > p.a.max_columns {
+                me.long(p, text, from, b, ms, false)
+            } else {
+                me.painted(p, text, from, b, ms, false)
+                me.text.push_bytes(p.eol)
+            }
+            a = b
+            i += 1
+        }
+    }
+}
+
+// ---- the end of a file, and files as a whole
+
+pub fn Output.binary(mut me: Output, p: plan.Plan, quit: bool) {
+    if me.count == 0 {
+        return
+    }
+    if me.fresh && me.text.is_empty() {
+        me.leads = !me.alone
+    }
+    if p.names {
+        me.name(p)
+        me.text.push_bytes(b": ")
+    }
+    add(mut me.text, [if quit {
+            "WARNING: stopped searching binary file after match"
+        } else {
+            "binary file matches"
+        }, b" (found \"\\0\" byte around offset ", num(me.zero), b")\n"])
+}
+// The path and, unless it is negative, a number
+pub fn Output.line_for(mut me: Output, p: plan.Plan, n: i64) {
+    if p.names || n < 0 {
+        me.name(p)
+        me.text.push_bytes(if p.a.null { ZERO } else if n < 0 { p.eol } else { ":" })
+    }
+    if n >= 0 {
+        me.text.push_bytes(num(n))
+        me.text.push_bytes(p.eol)
+    }
+}
+
+const RESET: str = "\x1b[0m"
+const ZERO: str = "\x00"
+pub const SECOND: i64 = 1_000_000_000
+
+pub fn is_name(c: u8) -> bool {
+    c >= 48 && c <= 57 || c == 95 || (c | 32) >= 97 && (c | 32) <= 122
+}
+fn group_number(names: [Vec<u8>], name: [u8]) -> i64 {
+    if parse_int(name) is .Some(n) {
+        return n
+    }
+    for i in 0..names.len() { if same(names[i], name) { return i.to_i64() } }
+    -1
+}
+
+// Where a line ends without what ends it
+pub fn trimmed(p: plan.Plan, text: [u8], from: i64, to: i64) -> i64 {
+    if to <= from || text[(to - 1).to_u64()] != p.term {
+        return to
+    }
+    if p.a.crlf && to - 1 > from && text[(to - 2).to_u64()] == 13 {
+        to - 2
+    } else {
+        to - 1
+    }
+}
+pub fn line_end(p: plan.Plan, text: [u8], from: i64) -> i64 {
+    match bytes.find(tail(text, from), p.term) {
+        .Some(i) => from + i + 1,
+        .None => len(text),
+    }
+}
+fn indent(p: plan.Plan, text: [u8], from: i64) -> i64 {
+    if !p.a.trim {
+        return from
+    }
+    let a = from
+    while a < len(text)
+        && (text[a.to_u64()] == 32 || text[a.to_u64()] >= 9 && text[a.to_u64()] <= 13)
+        && text[a.to_u64()] != p.term
+        && !(p.a.crlf && text[a.to_u64()] == 13)
+    {
+        a += 1
+    }
+    a
+}
+
+// Six digits after the point
+pub fn seconds(t: i64) -> Vec<u8> {
+    let us = (t + 500) / 1000
+    let part = num(us % 1000000)
+    cat([num(us / 1000000), b".", repeated(b"0", 6 - len(part)), part])
+}

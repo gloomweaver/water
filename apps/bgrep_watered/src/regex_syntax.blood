@@ -1,0 +1,951 @@
+// Reads a pattern into a tree. `std/regex_syntax.water`
+namespace regex_syntax
+
+pub const EMPTY: i64 = 0
+pub const TEXT: i64 = 1; // `text`
+pub const SET: i64 = 2; // one character of `set`, or one byte if `bytes`
+pub const LOOK: i64 = 3; // nothing, but only at certain places: `n` says which
+pub const REPEAT: i64 = 4; // `kids[0]`, from `least` to `most` times. `most` is -1 if there is no limit.
+pub const GROUP: i64 = 5; // `kids[0]`, remembered as group `n`
+pub const ALL: i64 = 6; // one after the other
+pub const ANY: i64 = 7; // one of them, the first that fits
+
+pub const START: i64 = 0
+pub const END: i64 = 1
+pub const LINE_START: i64 = 2
+pub const LINE_END: i64 = 3
+pub const CRLF_START: i64 = 4
+pub const CRLF_END: i64 = 5
+// These are for ASCII, and 8 more is the same for Unicode.
+pub const WORD: i64 = 6
+pub const NOT_WORD: i64 = 7
+pub const WORD_START: i64 = 8
+pub const WORD_END: i64 = 9
+pub const WORD_START_HALF: i64 = 10
+pub const WORD_END_HALF: i64 = 11
+pub const UNICODE: i64 = 8
+
+pub struct Node {
+    kind: i64,
+    text: Vec<u8>,
+    set: Vec<regex_sets.Range>,
+    bytes: bool,
+    n: i64,
+    least: i64,
+    most: i64,
+    greedy: bool,
+    kids: Vec<Node>,
+}
+fn node(kind: i64) -> Node {
+    Node {
+        kind,
+        text: [],
+        set: [],
+        bytes: false,
+        n: 0,
+        least: 0,
+        most: -1,
+        greedy: true,
+        kids: [],
+    }
+}
+
+// `at` counts characters.
+pub struct Bad {
+    msg: str,
+    at: i64,
+}
+fn bad(msg: str, at: i64) -> Bad { Bad { msg: msg.clone(), at } }
+
+@derive(Copy)
+pub struct Flags {
+    case: bool = false
+    lines: bool = false
+    dot_all: bool = false
+    swap: bool = false
+    unicode: bool = true // whether the pattern is about characters, and not bytes
+    wide: bool = false // whether `\w`, `\d`, `\s` and `\b` mean all of Unicode
+    spaced: bool = false
+    crlf: bool = false
+}
+
+pub struct Pattern {
+    tree: Node,
+    names: Vec<Vec<u8>>, // of the groups. The first is the whole match, and those without a name have "".
+}
+
+const END_OF_TEXT: i64 = -1
+
+fn is_digit(c: i64) -> bool {
+    c >= 48 && c <= 57
+}
+fn is_letter(c: i64) -> bool {
+    c | 32 >= 97 && c | 32 <= 122
+}
+pub fn hex_digit(c: i64) -> i64 {
+    if is_digit(c) {
+        return c - 48
+    }
+    if c | 32 >= 97 && c | 32 <= 102 {
+        return (c | 32) - 87
+    }
+    -1
+}
+// Punctuation, which may have a backslash whether or not it means something
+pub fn is_mark(c: i64) -> bool {
+    c >= 33 && c < 127 && !is_digit(c) && !is_letter(c) && c != 60 && c != 62
+}
+
+// The characters of a text, or .None if it is not UTF-8
+pub fn chars(s: [u8]) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    let i: i64 = 0
+    while i < len(s) {
+        let c = s[i.to_u64()].to_i64()
+        let n: i64 = if c < 0x80 {
+            1
+        } else if c >= 0xc2 && c < 0xe0 {
+            2
+        } else if c >= 0xe0 && c < 0xf0 {
+            3
+        } else if c >= 0xf0 && c < 0xf5 {
+            4
+        } else {
+            0
+        }
+        if n == 0 || i + n > len(s) {
+            return .None
+        }
+        let x = if n == 1 { c } else { c & (0x7f >> n) }
+        for k in 1..n {
+            let d = s[(i + k).to_u64()].to_i64()
+            if d & 0xc0 != 0x80 {
+                return .None
+            }
+            x = x << 6 | d & 0x3f
+        }
+        if n == 3 && (x < 0x800 || x >= 0xd800 && x < 0xe000)
+            || n == 4 && (x < 0x10000 || x > regex_sets.MAX)
+        {
+            return .None
+        }
+        out.push(x)
+        i += n
+    }
+    .Some(out)
+}
+
+pub fn utf8(c: i64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    if c < 0x80 {
+        b.push(c.to_u8())
+    } else if c < 0x800 {
+        b.push((0xc0 | c >> 6).to_u8())
+        b.push((0x80 | c & 0x3f).to_u8())
+    } else if c < 0x10000 {
+        b.push((0xe0 | c >> 12).to_u8())
+        b.push((0x80 | c >> 6 & 0x3f).to_u8())
+        b.push((0x80 | c & 0x3f).to_u8())
+    } else {
+        b.push((0xf0 | c >> 18).to_u8())
+        b.push((0x80 | c >> 12 & 0x3f).to_u8())
+        b.push((0x80 | c >> 6 & 0x3f).to_u8())
+        b.push((0x80 | c & 0x3f).to_u8())
+    }
+    b
+}
+pub fn byte(c: i64) -> Vec<u8> {
+    [c.to_u8()]
+}
+
+pub fn all_of(move kids: Vec<Node>) -> Node {
+    if kids.len() == 1 {
+        return kids.pop() ?? node(EMPTY)
+    }
+    // Neighbouring texts become one.
+    let out: Vec<Node> = []
+    for k in move kids {
+        let n = out.len()
+        if k.kind == TEXT && n > 0 && out[n - 1].kind == TEXT {
+            out[n - 1].text.push_bytes(k.text)
+        } else if k.kind == ALL {
+            let inner = k.kids.clone()
+            out.append_move(move inner)
+        } else if k.kind != EMPTY {
+            out.push(k)
+        }
+    }
+    if out.is_empty() {
+        return node(EMPTY)
+    }
+    if out.len() == 1 {
+        out.pop() ?? node(EMPTY)
+    } else {
+        Node {
+            kids: out,
+            ..node(ALL)
+        }
+    }
+}
+fn any_of(move kids: Vec<Node>) -> Node {
+    if kids.len() == 1 {
+        kids.pop() ?? node(EMPTY)
+    } else {
+        Node { kids, ..node(ANY) }
+    }
+}
+fn text(move s: Vec<u8>) -> Node {
+    Node {
+        text: s,
+        ..node(TEXT)
+    }
+}
+pub fn set(move rs: Vec<regex_sets.Range>, bytes: bool) -> Node {
+    Node {
+        set: rs,
+        bytes,
+        ..node(SET)
+    }
+}
+pub fn look(n: i64) -> Node {
+    Node { n, ..node(LOOK) }
+}
+
+const NEST: i64 = 250
+
+// A group that is not closed yet
+struct Open {
+    from: i64,
+    n: i64,           // its number, if it has one
+    flags: Flags,     // those before it
+    ways: Vec<Node>,  // what stood before each `|`
+    items: Vec<Node>, // after the last `|`
+    tall: i64,
+}
+fn Open.new(from: i64, flags: Flags) -> Open {
+    Open {
+        from,
+        n: -1,
+        flags,
+        ways: [],
+        items: [],
+        tall: 0,
+    }
+}
+fn Open.add(mut me: Open, move one: Node, tall: i64) {
+    me.items.push(one)
+    me.tall = max(me.tall, tall)
+}
+fn Open.end_way(mut me: Open) {
+    me.ways.push(all_of(std.mem.take(mut me.items)))
+}
+
+struct Reader {
+    src: Vec<i64>,
+    at: i64,
+    flags: Flags,
+    names: Vec<Vec<u8>>,
+    depth: i64,
+    tall: i64, // how deeply the last item is nested
+}
+fn Reader.peek(me: Reader, k: i64) -> i64 {
+    if me.at + k < len(me.src) {
+        me.src[(me.at + k).to_u64()]
+    } else {
+        END_OF_TEXT
+    }
+}
+fn Reader.here(me: Reader) -> i64 {
+    me.peek(0)
+}
+fn Reader.next(mut me: Reader) -> i64 {
+    let c = me.here()
+    me.at += 1
+    c
+}
+// Takes `s` if it is next.
+fn Reader.eat(mut me: Reader, s: [u8]) -> bool {
+    for i in 0..len(s) {
+        if me.peek(i) != s[i.to_u64()].to_i64() {
+            return false
+        }
+    }
+    me.at += len(s)
+    true
+}
+fn Reader.blanks(mut me: Reader) {
+    while me.flags.spaced {
+        let c = me.here()
+        if c == 35 {
+            while me.here() != 10 && me.here() != END_OF_TEXT {
+                me.at += 1
+            }
+        } else if c == 32
+            || c >= 9 && c <= 13
+            || c == 0x85
+            || c == 0x200e
+            || c == 0x200f
+            || c == 0x2028
+            || c == 0x2029
+        {
+            me.at += 1
+        } else {
+            break
+        }
+    }
+}
+
+// The whole pattern. The groups that are still open are in a list, and not in calls, because the stack of a task is small.
+fn Reader.choices(mut me: Reader) -> Node fails { Bad } {
+    let open: Vec<Open> = []
+    let cur = Open.new(0, me.flags)
+    me.depth += 1
+    loop {
+        me.blanks()
+        let c = me.here()
+        let from = me.at
+        if c == 124 {
+            me.at += 1
+            cur.end_way()
+        } else if c == 40 {
+            me.at += 1
+            let inner = Open.new(from, me.flags)
+            if me.group(mut inner)? {
+                open.push(cur)
+                cur = inner
+                me.depth += 1
+                if me.depth > NEST {
+                    fail me.too_deep()
+                }
+            } else {
+                me.tall = 0
+                let one = me.repeats(node(EMPTY))?
+                cur.add(one, me.tall)
+            }
+        } else if c == END_OF_TEXT || c == 41 {
+            cur.end_way()
+            let inner = any_of(cur.ways)
+            let .Some(outer) = open.try_pop() else { return inner }
+            if c == END_OF_TEXT {
+                fail bad("unclosed group", cur.from)
+            }
+            me.at += 1
+            me.flags = cur.flags
+            me.depth -= 1
+            me.tall = cur.tall + 1
+            if me.tall > NEST {
+                fail me.too_deep()
+            }
+            let one = if cur.n < 0 {
+                inner
+            } else {
+                Node {
+                    n: cur.n,
+                    kids: [inner],
+                    ..node(GROUP)
+                }
+            }
+            let item = me.repeats(one)?
+            cur = outer
+            cur.add(item, me.tall)
+        } else if c == 42 || c == 43 || c == 63 || c == 123 {
+            fail bad("repetition operator missing expression", me.at)
+        } else {
+            let one = me.atom()?
+            me.tall = 0
+            let item = me.repeats(one)?
+            cur.add(item, me.tall)
+        }
+    }
+}
+fn Reader.too_deep(me: Reader) -> Bad { bad("exceeds the nest limit of 250", me.at) }
+
+fn Reader.repeats(mut me: Reader, move one: Node) -> Node fails { Bad } {
+    let it = one
+    loop {
+        me.blanks()
+        let from = me.at
+        let c = me.here()
+        let least: i64 = 0
+        let most: i64 = -1
+        if c == 42 {
+            me.at += 1
+        } else if c == 43 {
+            me.at += 1
+            least = 1
+        } else if c == 63 {
+            me.at += 1
+            most = 1
+        } else if c == 123 {
+            me.at += 1
+            me.blanks()
+            if me.here() == END_OF_TEXT {
+                fail bad("unclosed counted repetition", from)
+            }
+            let a = me.number()
+            me.blanks()
+            if a == -1 {
+                fail bad("repetition quantifier expects a valid decimal", me.at)
+            }
+            least = a
+            most = a
+            if me.eat(b",") {
+                me.blanks()
+                most = me.number()
+                me.blanks()
+            }
+            if !me.eat(b"}") {
+                fail bad("unclosed counted repetition", from)
+            }
+            if most != -1 && most < least {
+                fail bad(
+                    "invalid repetition count range, the start must be <= the end",
+                    from,
+                )
+            }
+            if least > 100000 || most > 100000 {
+                fail bad("the repetition count is too large", from)
+            }
+        } else {
+            break
+        }
+        me.blanks()
+        let lazy = me.eat(b"?")
+        me.tall += 1
+        if me.tall > NEST {
+            fail me.too_deep()
+        }
+        it = Node {
+            least,
+            most,
+            greedy: lazy == me.flags.swap,
+            kids: [it],
+            ..node(REPEAT)
+        }
+    }
+    it
+}
+fn Reader.number(mut me: Reader) -> i64 {
+    if !is_digit(me.here()) {
+        return -1
+    }
+    let n: i64 = 0
+    while is_digit(me.here()) {
+        n = min(n * 10 + me.next() - 48, 1000000000)
+    }
+    n
+}
+
+// One item. Flags such as `(?i)`, which only change what follows, are an empty one.
+fn Reader.atom(mut me: Reader) -> Node fails { Bad } {
+    let from = me.at
+    let c = me.next()
+    match c {
+        46 => {
+            let f = me.flags
+            let not_ = if f.dot_all { [] } else { regex_sets.one(10) }
+            if f.crlf && !f.dot_all {
+                not_.push(regex_sets.Range { lo: 13, hi: 13 })
+            }
+            set(
+                regex_sets.negate(not_, if f.unicode { regex_sets.MAX } else { 255 }),
+                !f.unicode,
+            )
+        }
+        94 => look(if !me.flags.lines {
+            START
+        } else if me.flags.crlf {
+            CRLF_START
+        } else {
+            LINE_START
+        }),
+        36 => look(if !me.flags.lines {
+            END
+        } else if me.flags.crlf {
+            CRLF_END
+        } else {
+            LINE_END
+        }),
+        91 => {
+            let s = me.class(from)?
+            set(s, !me.flags.unicode)
+        }
+        92 => me.escape(from)?,
+        _ => me.letter(c),
+    }
+}
+// A character that stands for itself
+fn Reader.letter(me: Reader, c: i64) -> Node {
+    if me.flags.case {
+        let s = regex_sets.fold(regex_sets.one(c), me.flags.unicode)
+        // `Š` and `š` are next to each other, so they are one range.
+        if s.len() > 1 || s[0].lo != s[0].hi {
+            return set(s, !me.flags.unicode)
+        }
+    }
+    text(utf8(c))
+}
+
+// After the `(` of a group. False if it only changes flags, as in `(?i)`.
+fn Reader.group(mut me: Reader, mut g: Open) -> bool fails { Bad } {
+    let from = g.from
+    g.n = len(me.names)
+    if !me.eat(b"?") {
+        me.names.push([])
+        return true
+    }
+    let a = me.here()
+    let b = me.peek(1)
+    if a == 61 || a == 33 || a == 60 && (b == 61 || b == 33) {
+        fail bad(
+            "look-around, including look-ahead and look-behind, is not supported",
+            from,
+        )
+    }
+    if a == 60 || a == 80 && b == 60 {
+        me.at += if a == 80 { 2 } else { 1 }
+        let name = me.name()?
+        me.names.push(name)
+        return true
+    }
+    g.n = -1
+    !me.change_flags(from)?
+}
+fn Reader.name(mut me: Reader) -> Vec<u8> fails { Bad } {
+    let name: Vec<u8> = []
+    let from = me.at
+    while me.here() != 62 {
+        let c = me.here()
+        if c == END_OF_TEXT {
+            fail bad("unclosed capture group name", from)
+        }
+        let good = is_letter(c)
+            || c == 95
+            || c > 127
+            || !name.is_empty() && (is_digit(c) || c == 46 || c == 91 || c == 93)
+        if !good {
+            fail bad("invalid capture group character", me.at)
+        }
+        name.push_bytes(utf8(c))
+        me.at += 1
+    }
+    me.at += 1
+    if name.is_empty() {
+        fail bad("empty capture group name", from)
+    }
+    if me.names.contains(name) {
+        fail bad("duplicate capture group name", from)
+    }
+    name
+}
+// Whether that was all, as in `(?i)`, and not `(?i:`
+fn Reader.change_flags(mut me: Reader, from: i64) -> bool fails { Bad } {
+    let on = true
+    let count: i64 = 0
+    loop {
+        let at = me.at
+        let c = me.next()
+        count += 1
+        match c {
+            105 => me.flags.case = on,
+            109 => me.flags.lines = on,
+            115 => me.flags.dot_all = on,
+            85 => me.flags.swap = on,
+            117 => {
+                me.flags.unicode = on
+                me.flags.wide = on
+            }
+            120 => me.flags.spaced = on,
+            82 => me.flags.crlf = on,
+            45 => {
+                if !on {
+                    fail bad("flag negation operator repeated", at)
+                }
+                if me.here() == 41 || me.here() == 58 {
+                    fail bad("dangling flag negation operator", at)
+                }
+                on = false
+            }
+            41 => {
+                if count == 1 {
+                    fail bad("repetition operator missing expression", from)
+                }
+                return true
+            }
+            58 => return false,
+            END_OF_TEXT => fail bad("unclosed group", from),
+            _ => fail bad("unrecognized flag", at),
+        }
+    }
+}
+
+// After a backslash
+fn Reader.escape(mut me: Reader, from: i64) -> Node fails { Bad } {
+    let c = me.here()
+    if c == END_OF_TEXT {
+        fail bad(
+            "incomplete escape sequence, reached end of pattern prematurely",
+            from,
+        )
+    }
+    let more = if me.flags.wide { UNICODE } else { 0 }
+    me.at += 1
+    match c {
+        65 => look(START),
+        122 => look(END),
+        66 => look(NOT_WORD + more),
+        60 => look(WORD_START + more),
+        62 => look(WORD_END + more),
+        98 => {
+            let n = if me.eat(b"{start}") {
+                WORD_START
+            } else if me.eat(b"{end}") {
+                WORD_END
+            } else if me.eat(b"{start-half}") {
+                WORD_START_HALF
+            } else if me.eat(b"{end-half}") {
+                WORD_END_HALF
+            } else {
+                WORD
+            }
+            if n == WORD && me.here() == 123 && is_letter(me.peek(1)) {
+                fail bad("special word boundary assertion is either unclosed or contains an invalid character", from)
+            }
+            look(n + more)
+        }
+        _ => {
+            let s = me.class_escape(c, from)?
+            if s is .Some(s) {
+                return set(s, !me.flags.unicode)
+            }
+            let x = me.char_escape(c, from)?
+            if x.byte && !me.flags.unicode && x.c > 127 {
+                return text(byte(x.c))
+            }
+            me.letter(x.c)
+        }
+    }
+}
+// `\d` and others that stand for a set, if `c` is one of them
+fn Reader.class_escape(mut me: Reader, c: i64, from: i64) -> Option<Vec<regex_sets.Range>> fails { Bad } {
+    let low = c | 32
+    let s: Vec<regex_sets.Range> = []
+    if low == 100 || low == 115 || low == 119 {
+        s = if me.flags.wide {
+            regex_sets.table(if low == 100 { "gc=decimalnumber" } else if low == 115 { "p=whitespace" } else { "word" }) ?? []
+        } else {
+            named_class(if low == 100 { "digit" } else if low == 115 { "space" } else { "word" })
+        }
+    } else if low == 112 {
+        if !me.flags.unicode { fail bad("Unicode not allowed here", from) }
+        let not_ = false
+        let name: Vec<u8> = []
+        if me.eat(b"{") {
+            not_ = me.eat(b"^")
+            while me.here() != 125 {
+                if me.here() == END_OF_TEXT { fail bad("unclosed Unicode class", from) }
+                name.push_bytes(utf8(me.next()))
+            }
+            me.at += 1
+            if find(name, b"!=") is .Some(k) {
+                not_ = !not_
+                let _ = name.try_remove(k.to_u64())
+            }
+        } else {
+            if me.here() == END_OF_TEXT { fail bad("invalid Unicode character class", from) }
+            name = utf8(me.next())
+        }
+        let .Some(found) = regex_sets.property(name) else { fail bad("Unicode property not found", from) }
+        s = if me.flags.case { regex_sets.fold(found, true) } else { found }
+        if not_ { s = regex_sets.negate(s, regex_sets.MAX) }
+    } else {
+        return .None
+    }
+    .Some(if c == low { s } else { regex_sets.negate(s, me.most()) })
+}
+fn Reader.most(me: Reader) -> i64 {
+    if me.flags.unicode {
+        regex_sets.MAX
+    } else {
+        255
+    }
+}
+
+// An escape for one character. The backslash and `c` are behind us.
+fn Reader.char_escape(mut me: Reader, c: i64, from: i64) -> Letter fails { Bad } {
+    match c {
+        110 => plain(10),
+        114 => plain(13),
+        116 => plain(9),
+        97 => plain(7),
+        102 => plain(12),
+        118 => plain(11),
+        120 | 117 | 85 => {
+            if me.eat(b"{") {
+                let n: i64 = 0
+                let at = me.at
+                while me.here() != 125 {
+                    let d = hex_digit(me.here())
+                    if d < 0 {
+                        fail me.no_hex()
+                    }
+                    n = min(n * 16 + d, regex_sets.MAX + 1)
+                    me.at += 1
+                }
+                if me.at == at {
+                    fail bad("hexadecimal literal empty", at)
+                }
+                me.at += 1
+                return scalar(n, false, from)?
+            }
+            let digits: i64 = if c == 120 {
+                2
+            } else if c == 117 {
+                4
+            } else {
+                8
+            }
+            let n: i64 = 0
+            for _ in 0..digits {
+                let d = hex_digit(me.here())
+                if d < 0 {
+                    fail me.no_hex()
+                }
+                n = n * 16 + d
+                me.at += 1
+            }
+            return scalar(n, c == 120, from)?
+        }
+        _ => {
+            if is_digit(c) {
+                fail bad("backreferences are not supported", from)
+            }
+            if !is_mark(c) && !(c == 32 && me.flags.spaced) && c != 32 {
+                fail bad("unrecognized escape sequence", from)
+            }
+            plain(c)
+        }
+    }
+}
+fn Reader.no_hex(me: Reader) -> Bad {
+    bad(if me.here() == END_OF_TEXT { "incomplete escape sequence, reached end of pattern prematurely" } else { "invalid hexadecimal digit" }, me.at)
+}
+
+// After `[`
+fn Reader.class(mut me: Reader, from: i64) -> Vec<regex_sets.Range> fails { Bad } {
+    me.depth += 1
+    if me.depth > NEST {
+        fail me.too_deep()
+    }
+    let not_ = me.eat(b"^")
+    let sum: Vec<regex_sets.Range> = []
+    let left: Vec<regex_sets.Range> = []; // what stands before `op`
+    let op: i64 = 0
+    let first = true
+    loop {
+        me.blanks()
+        let c = me.here()
+        if c == END_OF_TEXT {
+            fail bad("unclosed character class", from)
+        }
+        if c == 93 && !first {
+            me.at += 1
+            break
+        }
+        first = false
+        if c == me.peek(1) && (c == 38 || c == 45 && me.peek(2) != 93 || c == 126) {
+            left = combine(left, sum, op)
+            sum = []
+            op = c
+            me.at += 2
+            continue
+        }
+        let at = me.at
+        me.at += 1
+        if c == 91 {
+            let named = me.named()?
+            sum.append_copy(if named is .Some(s) { s } else { me.class(at)? })
+            continue
+        }
+        let lo = plain(c)
+        if c == 92 {
+            let e = me.here()
+            if e == END_OF_TEXT {
+                fail bad("unclosed character class", from)
+            }
+            me.at += 1
+            if me.class_escape(e, at)? is .Some(s) {
+                sum.append_copy(s)
+                continue
+            }
+            lo = me.char_escape(e, at)?
+        }
+        me.blanks()
+        let hi = lo
+        if me.here() == 45 && me.peek(1) != 93 && me.peek(1) != 45 {
+            me.at += 1
+            me.blanks()
+            let at2 = me.at
+            let d = me.next()
+            if d == END_OF_TEXT {
+                fail bad("unclosed character class", from)
+            }
+            hi = plain(d)
+            if d == 92 {
+                let e = me.next()
+                hi = me.char_escape(e, at2)?
+            }
+            if hi.c < lo.c {
+                fail bad(
+                    "invalid character class range, the start must be <= the end",
+                    at,
+                )
+            }
+        }
+        if !me.flags.unicode && hi.c > 127 && !hi.byte {
+            fail bad("Unicode not allowed here", at)
+        }
+        let r: Vec<regex_sets.Range> = [regex_sets.Range { lo: lo.c, hi: hi.c }]
+        sum.append_copy(if me.flags.case { regex_sets.fold(r, me.flags.unicode) } else { r })
+    }
+    me.depth -= 1
+    let all = combine(left, sum, op)
+    if not_ {
+        regex_sets.negate(all, me.most())
+    } else {
+        all
+    }
+}
+// `[:alpha:]`, after its first `[`
+fn Reader.named(mut me: Reader) -> Option<Vec<regex_sets.Range>> fails { Bad } {
+    let from = me.at
+    if !me.eat(b":") {
+        return .None
+    }
+    let not_ = me.eat(b"^")
+    let name: Vec<u8> = []
+    while is_letter(me.here()) {
+        name.push_bytes(byte(me.next()))
+    }
+    let s = if me.eat(b":]") {
+        named_class(std.bytes.to_str(name) ?? "")
+    } else {
+        []
+    }
+    if s.is_empty() {
+        me.at = from
+        return .None
+    }
+    let all = if me.flags.case {
+        regex_sets.fold(s, me.flags.unicode)
+    } else {
+        s
+    }
+    .Some(if not_ {
+        regex_sets.negate(all, me.most())
+    } else {
+        all
+    })
+}
+
+// `byte` is set for `\xNN`, which stands for one byte where Unicode is off.
+@derive(Copy)
+struct Letter {
+    c: i64,
+    byte: bool,
+}
+fn plain(c: i64) -> Letter {
+    Letter { c, byte: false }
+}
+
+fn scalar(n: i64, byte: bool, from: i64) -> Letter fails { Bad } {
+    if n > regex_sets.MAX || n >= 0xd800 && n < 0xe000 {
+        fail bad("hexadecimal literal is not a Unicode scalar value", from)
+    }
+    Letter { c: n, byte }
+}
+
+fn combine(move left: Vec<regex_sets.Range>, move right: Vec<regex_sets.Range>, op: i64) -> Vec<regex_sets.Range> {
+    let r = regex_sets.tidy(right)
+    match op {
+        38 => regex_sets.both(left, r),
+        45 => regex_sets.without(left, r),
+        126 => {
+            let shared = regex_sets.both(left, r)
+            let all = left
+            all.append_copy(r)
+            regex_sets.without(regex_sets.tidy(all), shared)
+        }
+        _ => r,
+    }
+}
+
+fn named_class(name: str) -> Vec<regex_sets.Range> {
+    let pairs: str = match name {
+        "alnum" => "09AZaz",
+        "alpha" => "AZaz",
+        "ascii" => "\0\u{7f}",
+        "blank" => "\t\t  ",
+        "cntrl" => "\0\u{1f}\u{7f}\u{7f}",
+        "digit" => "09",
+        "graph" => "!~",
+        "lower" => "az",
+        "print" => " ~",
+        "punct" => "!/:@[`{~",
+        "space" => "\t\r  ",
+        "upper" => "AZ",
+        "word" => "09AZ__az",
+        "xdigit" => "09AFaf",
+        _ => "",
+    }
+    let out: Vec<regex_sets.Range> = []
+    for i in 0..pairs.len() / 2 { out.push(regex_sets.Range { lo: pairs.byte(i * 2).to_i64(), hi: pairs.byte(i * 2 + 1).to_i64() }) }
+    out
+}
+
+pub fn read(pattern: [u8], flags: Flags) -> Pattern fails { Bad } {
+    let .Some(src) = chars(pattern) else {
+        fail bad("the pattern is not valid UTF-8", 0)
+    }
+    let r = Reader {
+        src,
+        at: 0,
+        flags,
+        names: [[]],
+        depth: 0,
+        tall: 0,
+    }
+    let tree = r.choices()?
+    if r.at < len(r.src) {
+        fail bad("unopened group", r.at)
+    }
+    Pattern {
+        tree,
+        names: r.names,
+    }
+}
+
+// The tree without the byte or character `c`: sets lose it, and a text with it is an error.
+pub fn never(n: Node, c: i64) -> Node fails { Bad } {
+    let out = n.clone()
+    if n.kind == TEXT && has(n.text, byte(c)) {
+        let name = if c == 10 {
+            "\\n"
+        } else if c == 13 {
+            "\\r"
+        } else {
+            "\\0"
+        }
+        fail bad(
+            "the literal \"${name}\" is not allowed in a regex",
+            -1,
+        )
+    }
+    if n.kind == SET && regex_sets.has(n.set, c) {
+        out.set = regex_sets.without(n.set, regex_sets.one(c))
+    }
+    for i in 0..n.kids.len() {
+        out.kids[i] = never(n.kids[i], c)?
+    }
+    out
+}

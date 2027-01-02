@@ -1,0 +1,135 @@
+// Searches for single bytes, 16 at a time. `std/bytes.water`
+namespace bytes
+
+// Whether it is somewhere in 64 bytes
+fn within(s: [u8], want: simd<u8, 16>) -> bool {
+    let a = (load(s, 0) == want) | (load(s, 16) == want)
+    let b = (load(s, 32) == want) | (load(s, 48) == want)
+    any(a | b)
+}
+fn within_both(s: [u8], want: simd<u8, 16>) -> bool {
+    let a = (load(s, 0) == want) | (load(s, 16) == want)
+    let b = (load(s, 32) == want) | (load(s, 48) == want)
+    let c = (load(s, 64) == want) | (load(s, 80) == want)
+    let d = (load(s, 96) == want) | (load(s, 112) == want)
+    any(a | b | c | d)
+}
+// The smallest of each 16 bytes that stand below each other in 128 bytes
+fn smallest(s: [u8]) -> simd<u8, 16> {
+    let a = smaller(load(s, 0), load(s, 16))
+    let b = smaller(load(s, 32), load(s, 48))
+    let c = smaller(load(s, 64), load(s, 80))
+    let d = smaller(load(s, 96), load(s, 112))
+    smaller(smaller(a, b), smaller(c, d))
+}
+pub fn find(s: [u8], b: u8) -> Option<i64> {
+    let want = splat(b)
+    let size: i64 = len(s)
+    let i: i64 = 0
+    // It is often near.
+    while i + 16 <= size && i < 64 {
+        let found: i64 = bits(load(s, i) == want)
+        if found != 0 { return .Some(i + first_bit(found)) }
+        i += 16
+    }
+    if b == 0 {
+        // There is one where the smallest byte is one, which takes fewer comparisons.
+        while i + 256 <= size {
+            let t: [u8] = cut(s, i, i + 256)
+            if any(smaller(smallest(cut(t, 0, 128)), smallest(cut(t, 128, 256))) == want) { break }
+            i += 256
+        }
+    }
+    // Eight or four vectors at once, and one test for all of them.
+    while i + 128 <= size {
+        if within_both(cut(s, i, i + 128), want) { break }
+        i += 128
+    }
+    while i + 64 <= size {
+        if within(cut(s, i, i + 64), want) { break }
+        i += 64
+    }
+    while i + 16 <= size {
+        let found: i64 = bits(load(s, i) == want)
+        if found != 0 { return .Some(i + first_bit(found)) }
+        i += 16
+    }
+    // The last 16 bytes again, without those that were looked at
+    if size >= 16 {
+        let found: i64 = bits(load(s, size - 16) == want) >> (16 - (size - i))
+        return if found != 0 { .Some(i + first_bit(found)) } else { .None }
+    }
+    while i < size {
+        if byte_at(s, i) == b { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+pub fn rfind(s: [u8], b: u8) -> Option<i64> {
+    let want = splat(b)
+    let i: i64 = len(s)
+    while i >= 16 {
+        let found: i64 = bits(load(s, i - 16) == want)
+        if found != 0 { return .Some(i - 16 + last_bit(found)) }
+        i -= 16
+    }
+    while i > 0 {
+        i -= 1
+        if byte_at(s, i) == b { return .Some(i) }
+    }
+    .None
+}
+
+// How many of 64 bytes, for each of the 16 lanes. One check of the slice stands for those of all four parts.
+fn hits(s: [u8], want: simd<u8, 16>, one: simd<u8, 16>, zero: simd<u8, 16>) -> simd<u8, 16> {
+    let a = plus(hit(s, 0, want, one, zero), hit(s, 16, want, one, zero))
+    let b = plus(hit(s, 32, want, one, zero), hit(s, 48, want, one, zero))
+    plus(a, b)
+}
+fn hit(s: [u8], at: i64, want: simd<u8, 16>, one: simd<u8, 16>, zero: simd<u8, 16>) -> simd<u8, 16> { pick(load(s, at) == want, one, zero) }
+pub fn count(s: [u8], b: u8) -> i64 {
+    let want = splat(b)
+    let size: i64 = len(s)
+    let i: i64 = 0
+    let c: i64 = 0
+    let zero = splat(0)
+    let one = splat(1)
+    // Each lane counts for itself, up to 252, and then they are added.
+    while i + 64 <= size {
+        let part: [u8] = cut(s, i, min(size, i + 4032))
+        // Four sums, because an addition that waits for the one before it takes longer than the rest of the loop.
+        let sum_a = zero
+        let sum_b = zero
+        let sum_c = zero
+        let sum_d = zero
+        let k: i64 = 0
+        while k + 128 <= len(part) {
+            let x: [u8] = cut(part, k, k + 128)
+            sum_a = plus(plus(sum_a, hit(x, 0, want, one, zero)), hit(x, 64, want, one, zero))
+            sum_b = plus(plus(sum_b, hit(x, 16, want, one, zero)), hit(x, 80, want, one, zero))
+            sum_c = plus(plus(sum_c, hit(x, 32, want, one, zero)), hit(x, 96, want, one, zero))
+            sum_d = plus(plus(sum_d, hit(x, 48, want, one, zero)), hit(x, 112, want, one, zero))
+            k += 128
+        }
+        sum_a = plus(plus(sum_a, sum_b), plus(sum_c, sum_d))
+        if k + 64 <= len(part) {
+            sum_a = plus(sum_a, hits(cut(part, k, k + 64), want, one, zero))
+            k += 64
+        }
+        c += sum_of(sum_a)
+        i += k
+    }
+    let left = zero
+    while i + 16 <= size {
+        left = plus(left, hit(s, i, want, one, zero))
+        i += 16
+    }
+    c += sum_of(left)
+    if size >= 16 { return c + count_bits(bits(load(s, size - 16) == want) >> (16 - (size - i))) }
+    while i < size {
+        if byte_at(s, i) == b { c += 1 }
+        i += 1
+    }
+    c
+}

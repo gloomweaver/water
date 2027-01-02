@@ -1,0 +1,378 @@
+// Searches for a pattern, with the quickest way that gives the right answer. The pattern itself is the work of `regex_engine`, whose parts this uses
+namespace regex
+// because it looks for lines, and not for matches. `src/regex.water`
+
+// With more needles than this, one look at each byte is quicker.
+const MANY: u64 = 12
+
+const NO: i64 = 0
+const YES: i64 = 1
+const MAYBE: i64 = 2
+
+@derive(Copy)
+pub struct Span {
+    from: i64,
+    to: i64,
+}
+
+pub struct Work {
+    next: Vec<i64>, // where each needle is next in the text that `line` goes through. Empty for a new text.
+    crowded: bool,  // The search for all needles at once gave up in this text.
+    looks: i64, // how many lines had a needle that is only the start of a letter, and whether those were too many
+    dense: bool,
+    dfa: regex_engine.Dfa,
+    matcher: regex_engine.Matcher,
+    base: i64,      // where the text begins for `dense`
+}
+
+pub struct Regex {
+    nfa: regex_engine.Nfa,
+    crlf: bool,
+    names: Vec<Vec<u8>>,
+    needle: Vec<regex_needle.Needle>, // a line with a match has one of them
+    many: Vec<u8>, // all of several needles, for `regex_words.find`. Empty if that is not worth it.
+    exact: bool, // there is one needle, and it is all there is
+    sure: bool, // a needle is always a match
+    whole: bool, // there is one needle, which must be a word of its own
+    letter: bool, // there is one needle, and it is only the first byte of a letter outside of ASCII
+    unicode: bool, // and words can have other letters than those of ASCII
+}
+
+pub fn Regex.from_tree(tree: regex_syntax.Node, move names: Vec<Vec<u8>>, size: i64) -> Regex fails { regex_engine.TooBig } {
+    let n = regex_engine.build(tree, len(names), size)?
+    let r = regex_needle.required(tree)
+    let found: Vec<regex_needle.Needle> = []
+    if r.len() <= MANY { for x in r { found.push(regex_needle.Needle.new(x)) } }
+    let exact = tree.kind == regex_syntax.TEXT
+        || r.len() == 1 && names.len() == 1 && regex_needle.fixed(tree) == r[0]
+    let sure = exact
+        || tree.kind == regex_syntax.ANY && tree.kids.all({ k => !regex_needle.fixed(k).is_empty() })
+    let k = tree.kids
+    let last = len(k) - 1
+    let unicode = last > 1 && k[0].n == regex_syntax.WORD_START_HALF + regex_syntax.UNICODE
+    let edges = last > 1
+        && k[0].kind == regex_syntax.LOOK
+        && k[last.to_u64()].kind == regex_syntax.LOOK
+        && (unicode || k[0].n == regex_syntax.WORD_START_HALF)
+        && k[last.to_u64()].n == k[0].n + 1
+    let whole = edges
+        && found.len() == 1
+        && names.len() == 1
+        && regex_needle.fixed(regex_syntax.all_of(cut(k, 1, last).to_vec())) == r[0]
+    // Few texts are found sooner one after the other, and one in either case costs about as much as two others. Two bytes alone are in too many places.
+    let cost: i64 = 0
+    for x in r { cost += if x.any({ b => b & regex_needle.FOLD != 0 }) { 2 } else { 1 } }
+    let many: Vec<u8> = if cost > 5 && r.all({ x => x.len() > 2 }) {
+        regex_words.new(r)
+    } else {
+        []
+    }
+    let letter = r.len() == 1 && r[0].len() == 1 && regex_needle.low(r[0][0]) > 127
+    Regex {
+        nfa: n,
+        crlf: false,
+        names,
+        letter,
+        needle: found,
+        many,
+        exact,
+        sure,
+        whole,
+        unicode,
+    }
+}
+pub fn Regex.work(me: Regex) -> Work {
+    Work {
+        next: [],
+        crowded: false,
+        looks: 0,
+        dense: false,
+        dfa: regex_engine.Dfa.new(me.nfa, false),
+        matcher: regex_engine.Matcher.new(me.nfa),
+        base: 0,
+    }
+}
+
+// Has to be called for each new text. Nobody will ask for what is before `from`.
+pub fn Regex.begin(me: Regex, mut w: Work, from: i64) {
+    w.next.clear()
+    w.crowded = false
+    w.looks = 0
+    w.dense = false
+    w.base = from
+}
+
+// The first line from `from` on, which is the start of a line, that has a match. It has no newline at its end.
+pub fn Regex.line(me: Regex, mut w: Work, text: [u8], from: i64) -> Option<Span> {
+    let at = from
+    if me.whole {
+        return me.word_line(mut w, text, from)
+    }
+    let many = !me.many.is_empty() && !w.crowded
+    if (!me.needle.is_empty() || many) && !w.dense {
+        while at < len(text) {
+            let i = if me.needle.len() == 1 {
+                me.needle[0].find(text, at)
+            } else if many {
+                regex_words.find(me.many, text, at)
+            } else {
+                me.first(mut w, text, at)
+            }
+            if i == regex_words.CROWDED {
+                w.crowded = true
+                return me.line(mut w, text, at)
+            }
+            if i < 0 {
+                return .None
+            }
+            let l = line_around(text, i, at)
+            if me.sure {
+                return .Some(l)
+            }
+            if me.letter {
+                // In a text that is full of such letters, one look at each byte is quicker.
+                w.looks += 1
+                w.dense = w.looks * 256 > l.to - w.base + 16 * KB
+            }
+            if me.matches(mut w, cut(text, l.from, me.bare(text, l))) {
+                return .Some(l)
+            }
+            at = l.to + 1
+            if w.dense {
+                return me.line(mut w, text, at)
+            }
+        }
+        return .None
+    }
+    while at < len(text) {
+        let e = w.dfa.find_line(me.nfa, text, at)
+        if e == regex_engine.NONE {
+            return .None
+        }
+        let sure = e != regex_engine.UNSURE
+        if !sure {
+            e = w.dfa.stop
+        }
+        // After the last newline there is no line.
+        if e == len(text) && text[(e - 1).to_u64()] == 10 {
+            return .None
+        }
+        let l = line_around(text, e, at)
+        if sure || me.matches(mut w, cut(text, l.from, me.bare(text, l))) {
+            return .Some(l)
+        }
+        at = l.to + 1
+    }
+    .None
+}
+
+// How many lines from `from` on, which is the start of a line, have a match
+pub fn Regex.count(me: Regex, mut w: Work, text: [u8], from: i64) -> i64 {
+    if me.sure
+        && me.needle.len() == 1
+        && me.needle[0].bytes.len() == 1
+        && me.needle[0].bytes[0] < regex_needle.WIDE
+    {
+        return lines_with(tail(text, from), me.needle[0].bytes[0])
+    }
+    let at = from
+    let n: i64 = 0
+    while at < len(text) {
+        let .Some(l) = me.line(mut w, text, at) else {
+            break
+        }
+        n += 1
+        at = l.to + 1
+    }
+    n
+}
+
+// `line` for a needle that must be a word of its own
+fn Regex.word_line(me: Regex, mut w: Work, text: [u8], from: i64) -> Option<Span> {
+    let start = from; // of a line
+    let at = from
+    while at < len(text) {
+        let i = me.needle[0].find(text, at)
+        if i < 0 {
+            return .None
+        }
+        let c = me.alone(text, i)
+        at = i + 1
+        if c == NO {
+            continue
+        }
+        let l = line_around(text, i, start)
+        if c == YES || me.matches(mut w, cut(text, l.from, me.bare(text, l))) {
+            return .Some(l)
+        }
+        start = l.to + 1
+        at = start
+    }
+    .None
+}
+// Whether the needle at `i` is a word of its own. Letters outside of ASCII are for others to decide.
+fn Regex.alone(me: Regex, text: [u8], i: i64) -> i64 {
+    let end = i + len(me.needle[0].bytes)
+    let before = if i > 0 { text[(i - 1).to_u64()].to_i64() } else { 10 }
+    let after = if end < len(text) {
+        text[end.to_u64()].to_i64()
+    } else {
+        10
+    }
+    if regex_engine.is_word(before) || regex_engine.is_word(after) {
+        return NO
+    }
+    if me.unicode && (before > 127 || after > 127) {
+        MAYBE
+    } else {
+        YES
+    }
+}
+
+// Where a line ends for the pattern: `\r` can belong to its end.
+fn Regex.bare(me: Regex, text: [u8], l: Span) -> i64 {
+    if me.crlf && l.to > l.from && l.to < len(text) && text[(l.to - 1).to_u64()] == 13 {
+        l.to - 1
+    } else {
+        l.to
+    }
+}
+
+// Where the first of several needles is. Each goes through the text only once.
+fn Regex.first(me: Regex, mut w: Work, text: [u8], from: i64) -> i64 {
+    let best = len(text)
+    for k in 0..me.needle.len() {
+        if k == w.next.len() {
+            w.next.push(-1)
+        }
+        if w.next[k] < from {
+            let i = me.needle[k].find(text, from)
+            w.next[k] = if i < 0 { len(text) } else { i }
+        }
+        best = min(best, w.next[k])
+    }
+    if best == len(text) {
+        -1
+    } else {
+        best
+    }
+}
+
+fn Regex.matches(me: Regex, mut w: Work, text: [u8]) -> bool {
+    let e = w.dfa.find(me.nfa, text, 0, true, false)
+    if e != regex_engine.UNSURE {
+        return e != regex_engine.NONE
+    }
+    !w.matcher.find(me.nfa, text, 0, len(text), false).is_empty()
+}
+
+// `matches` for the text between `from` and `to`
+pub fn Regex.hit(me: Regex, mut w: Work, text: [u8], from: i64, to: i64) -> bool {
+    me.matches(mut w, cut(text, from, to))
+}
+// The first match in what comes after `at`, as if the text began there
+pub fn Regex.after(me: Regex, mut w: Work, text: [u8], at: i64) -> Vec<i64> {
+    let g = me.span(mut w, tail(text, at), 0)
+    if g.is_empty() {
+        g
+    } else {
+        [g[0] + at, g[1] + at]
+    }
+}
+
+// Where the first match from `from` on and its groups start and end. Empty if there is none.
+pub fn Regex.groups(me: Regex, mut w: Work, text: [u8], from: i64) -> Vec<i64> {
+    if me.exact {
+        let i = me.needle[0].find(text, from)
+        return if i < 0 {
+            []
+        } else {
+            [i, i + len(me.needle[0].bytes)]
+        }
+    }
+    let at = from
+    while me.whole {
+        let i = me.needle[0].find(text, at)
+        if i < 0 {
+            return []
+        }
+        let c = me.alone(text, i)
+        if c == YES {
+            return [i, i + len(me.needle[0].bytes)]
+        }
+        if c == MAYBE {
+            break
+        }
+        at = i + 1
+    }
+    if w.dfa.find(me.nfa, text, from, true, false) == regex_engine.NONE {
+        return []
+    }
+    w.matcher.find(me.nfa, text, from, len(text), false)
+}
+
+// Only where it starts and ends
+pub fn Regex.span(me: Regex, mut w: Work, text: [u8], from: i64) -> Vec<i64> {
+    let g = me.groups(mut w, text, from)
+    if g.is_empty() {
+        g
+    } else {
+        [g[0], g[1]]
+    }
+}
+
+// The line with position `i`, which starts at `least` or later
+fn line_around(text: [u8], i: i64, least: i64) -> Span {
+    let before = bytes.rfind(cut(text, least, i), 10)
+    let after = bytes.find(tail(text, i), 10)
+    Span {
+        from: if before is .Some(b) {
+            least + b + 1
+        } else {
+            least
+        },
+        to: if after is .Some(a) {
+            i + a
+        } else {
+            len(text)
+        },
+    }
+}
+
+// How many lines have a byte like `b`, which is one unit of a needle, in them. Lines end with `\n`.
+fn lines_with(text: [u8], b: i64) -> i64 {
+    let want = splat(regex_needle.low(b).to_u8())
+    let fold = splat((b >> 3 & 32).to_u8())
+    let end = splat(10)
+    let last = len(text) / 64 * 64
+    let rest = owned(tail(text, last))
+    rest.resize_u8(rest.len() + 64, 10)
+    let n: i64 = 0
+    let first: u64 = 1; // whether a line starts with the block
+    let k: i64 = 0
+    while k <= last {
+        let part = if k < last {
+            cut(text, k, k + 64)
+        } else {
+            cut(rest, 0, 64)
+        }
+        let hits = marks(part, want, fold)
+        let ends = marks(part, end, splat(0))
+        let both = hits | ends
+        // A one is added where each line starts. It moves through everything that is neither, and stops at the first hit or end.
+        let gaps = both ^ 0xffffffffffffffff
+        let sum = gaps.wrapping_add(ends << 1 | first)
+        n += (sum & hits & both).popcount().to_i64()
+        first = ends >> 63 | (if sum < gaps { 1 } else { 0 })
+        k += 64
+    }
+    n
+}
+// One bit for each of 64 bytes
+fn marks(x: [u8], want: simd<u8, 16>, fold: simd<u8, 16>) -> u64 {
+    let a = bits(load(x, 0) | fold == want).to_u64()
+    let b = bits(load(x, 16) | fold == want).to_u64()
+    let c = bits(load(x, 32) | fold == want).to_u64()
+    let d = bits(load(x, 48) | fold == want).to_u64()
+    a | b << 16 | c << 32 | d << 48
+}

@@ -1,0 +1,1373 @@
+// What the search runs on: a pattern's tree becomes an automaton that reads bytes (`Nfa`). `Dfa` finds where a match ends or
+namespace regex_engine
+// starts with one table lookup for each byte, and `Matcher` finds its groups. `std/regex_engine.water`
+
+pub const STEP: i64 = 0; // by one byte: `count` of the steps from `first`
+const SPLIT: i64 = 1; // to `first`, or else to `count`
+const PLACE: i64 = 2; // to `first` if the place `count` is here
+const SAVE: i64 = 3; // to `first`, and remember this position as number `count`
+const MATCH: i64 = 4; // of the pattern `first`
+
+pub struct TooBig {}
+
+@derive(Copy)
+struct State {
+    kind: i64,
+    first: i64,
+    count: i64,
+}
+@derive(Copy)
+struct Step {
+    lo: i64,
+    hi: i64,
+    to: i64,
+}
+
+pub struct Nfa {
+    states: Vec<State>,
+    steps: Vec<Step>,
+    start: i64,
+    loop_: i64, // the start of a search that may skip bytes first
+    groups: i64,
+    places: bool,
+    unicode_words: bool,
+    words: Vec<regex_sets.Range>,
+}
+fn Nfa.add(mut me: Nfa, s: State) -> i64 {
+    me.states.push(s)
+    len(me.states) - 1
+}
+
+// Whether the place `n` is at `i`
+fn Nfa.holds(me: Nfa, n: i64, text: [u8], i: i64) -> bool {
+    match n {
+        regex_syntax.START => i == 0,
+        regex_syntax.END => i == len(text),
+        regex_syntax.LINE_START => i == 0 || text[(i - 1).to_u64()] == 10,
+        regex_syntax.LINE_END => i == len(text) || text[i.to_u64()] == 10,
+        regex_syntax.CRLF_START => {
+            i == 0
+                || text[(i - 1).to_u64()] == 10
+                || text[(i - 1).to_u64()] == 13 && (i == len(text) || text[i.to_u64()] != 10)
+        }
+        regex_syntax.CRLF_END => {
+            i == len(text)
+                || text[i.to_u64()] == 13
+                || text[i.to_u64()] == 10 && (i == 0 || text[(i - 1).to_u64()] != 13)
+        }
+        _ => {
+            if n < regex_syntax.WORD + regex_syntax.UNICODE {
+                return fits(
+                    n,
+                    i > 0 && is_word(text[(i - 1).to_u64()].to_i64()),
+                    i < len(text) && is_word(text[i.to_u64()].to_i64()),
+                )
+            }
+            let k = n - regex_syntax.UNICODE
+            let before = me.before(text, i)
+            let after = me.after(text, i)
+            // Between the bytes of a character, or next to what is not UTF-8, there is no such place.
+            if k == regex_syntax.NOT_WORD && (before == BROKEN || after == BROKEN) {
+                return false
+            }
+            if k == regex_syntax.WORD_START_HALF && before == BROKEN
+                || k == regex_syntax.WORD_END_HALF && after == BROKEN
+            {
+                return false
+            }
+            fits(k, before == YES, after == YES)
+        }
+    }
+}
+
+// Whether a word's character comes next
+fn Nfa.after(me: Nfa, text: [u8], i: i64) -> i64 {
+    if i >= len(text) {
+        return NO
+    }
+    let c = text[i.to_u64()].to_i64()
+    if c < 128 {
+        return yes(is_word(c))
+    }
+    let n = if c >= 0xf0 {
+        4
+    } else if c >= 0xe0 {
+        3
+    } else {
+        2
+    }
+    let .Some(cs) = regex_syntax.chars(cut(text, i, min(i + n, len(text)))) else {
+        return BROKEN
+    }
+    yes(regex_sets.has(me.words, cs[0]))
+}
+// Whether one is before `i`
+fn Nfa.before(me: Nfa, text: [u8], i: i64) -> i64 {
+    if i == 0 {
+        return NO
+    }
+    let c = text[(i - 1).to_u64()].to_i64()
+    if c < 128 {
+        return yes(is_word(c))
+    }
+    let from = i - 1
+    while from > 0 && from > i - 4 && text[from.to_u64()].to_i64() & 0xc0 == 0x80 {
+        from -= 1
+    }
+    let .Some(cs) = regex_syntax.chars(cut(text, from, i)) else {
+        return BROKEN
+    }
+    yes(regex_sets.has(me.words, cs[cs.len() - 1]))
+}
+
+const NO: i64 = 0
+const YES: i64 = 1
+const BROKEN: i64 = 2
+fn yes(b: bool) -> i64 {
+    if b {
+        YES
+    } else {
+        NO
+    }
+}
+pub fn is_word(c: i64) -> bool {
+    c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95
+}
+fn fits(place: i64, before: bool, after: bool) -> bool {
+    match place {
+        regex_syntax.WORD => before != after,
+        regex_syntax.NOT_WORD => before == after,
+        regex_syntax.WORD_START => !before && after,
+        regex_syntax.WORD_END => before && !after,
+        regex_syntax.WORD_START_HALF => !before,
+        _ => !after,
+    }
+}
+
+// ---- from the tree. Each part is made after what follows it, so that it knows where to go.
+
+struct Builder {
+    nfa: Nfa,
+    most: i64,
+    back: bool, // reads the text from its end
+    work: i64,
+    shared: Map<Vec<u8>, i64>,
+}
+fn Builder.new(most: i64, back: bool) -> Builder {
+    let nfa = Nfa {
+        states: [],
+        steps: [],
+        start: 0,
+        loop_: 0,
+        groups: 1,
+        places: false,
+        unicode_words: false,
+        words: [],
+    }
+    Builder {
+        nfa,
+        most,
+        back,
+        work: 0,
+        shared: Map.new(),
+    }
+}
+fn Builder.part(mut me: Builder, n: regex_syntax.Node, next: i64) -> i64 fails { TooBig } {
+    // The second one is for a lot of nothing: `((){9999}){9999}`.
+    me.work += 1
+    if len(me.nfa.states) > me.most
+        || me.work > me.most * 20
+        || len(me.nfa.steps) > me.most * 3
+    {
+        fail TooBig {}
+    }
+    match n.kind {
+        regex_syntax.EMPTY => next,
+        regex_syntax.TEXT => {
+            let to = next
+            let last = len(n.text) - 1
+            for i in 0..last + 1 {
+                let c = n.text[(if me.back { i } else { last - i }).to_u64()].to_i64()
+                to = me.step([Step { lo: c, hi: c, to }])
+            }
+            to
+        }
+        regex_syntax.SET => {
+            if n.bytes {
+                let all: Vec<Step> = []
+                for r in n.set { all.push(Step { lo: r.lo, hi: r.hi, to: next }) }
+                me.step(all)
+            } else {
+                me.characters(n.set, next)
+            }
+        }
+        regex_syntax.LOOK => {
+            me.nfa.places = true
+            if n.n >= regex_syntax.WORD + regex_syntax.UNICODE {
+                me.nfa.unicode_words = true
+            }
+            me.nfa.add(State {
+                kind: PLACE,
+                first: next,
+                count: n.n,
+            })
+        }
+        regex_syntax.GROUP => {
+            if me.back {
+                return me.part(n.kids[0], next)?
+            }
+            let end = me.nfa.add(State {
+                kind: SAVE,
+                first: next,
+                count: n.n * 2 + 1,
+            })
+            let inner = me.part(n.kids[0], end)?
+            me.nfa.add(State {
+                kind: SAVE,
+                first: inner,
+                count: n.n * 2,
+            })
+        }
+        regex_syntax.ALL => {
+            let to = next
+            let last = len(n.kids) - 1
+            for i in 0..last + 1 {
+                let k = if me.back { i } else { last - i }
+                to = me.part(n.kids[k.to_u64()], to)?
+            }
+            to
+        }
+        regex_syntax.ANY => {
+            let to = me.part(n.kids[n.kids.len() - 1], next)?
+            for i in 1..n.kids.len() {
+                let one = me.part(n.kids[n.kids.len() - 1 - i], next)?
+                to = me.nfa.add(State {
+                    kind: SPLIT,
+                    first: one,
+                    count: to,
+                })
+            }
+            to
+        }
+        _ => me.repeat(n, next)?,
+    }
+}
+fn Builder.repeat(mut me: Builder, n: regex_syntax.Node, next: i64) -> i64 fails { TooBig } {
+    let kid = n.kids[0]
+    let to = next
+    if n.most < 0 {
+        let split = me.nfa.add(State {
+            kind: SPLIT,
+            first: 0,
+            count: 0,
+        })
+        let body = me.part(kid, split)?
+        me.nfa.states[split.to_u64()] = choice(body, next, n.greedy)
+        // Of `x+`, the first round is the loop itself. What may be empty needs one round to remember its groups: `(x+)?`.
+        to = if n.least > 0 {
+            body
+        } else if !may_be_empty(kid) {
+            split
+        } else {
+            me.nfa.add(choice(body, next, n.greedy))
+        }
+    } else {
+        for _ in n.least..n.most {
+            let body = me.part(kid, to)?
+            to = me.nfa.add(choice(body, next, n.greedy))
+        }
+    }
+    for _ in 0..(if n.most < 0 { n.least - 1 } else { n.least }) {
+        to = me.part(kid, to)?
+    }
+    to
+}
+
+// Equal states become one, which keeps large sets of characters small.
+fn Builder.step(mut me: Builder, steps: [Step]) -> i64 {
+    let key: Vec<u8> = []
+    for s in steps {
+        add(mut key, [num(s.lo), b",", num(s.hi), b",", num(s.to), b" "])
+    }
+    if me.shared.lookup(key) is .Some(old) {
+        return old
+    }
+    let first = len(me.nfa.steps)
+    for s in steps { me.nfa.steps.push(s) }
+    let id = me.nfa.add(State {
+        kind: STEP,
+        first,
+        count: len(steps),
+    })
+    me.shared.put(move key, id)
+    id
+}
+fn Builder.characters(mut me: Builder, set: [regex_sets.Range], next: i64) -> i64 {
+    let all: Vec<Vec<Step>> = []
+    for r in set {
+        sequences(r.lo, r.hi, mut all)
+    }
+    if me.back {
+        return me.chains(all, next)
+    }
+    me.level(all, 0, len(all), 0, next)
+}
+// Backwards the sequences do not share what comes first, so each is a way of its own.
+fn Builder.chains(mut me: Builder, all: [Vec<Step>], next: i64) -> i64 {
+    let single: Vec<Step> = []
+    let out: i64 = -1
+    for s in all {
+        if s.len() == 1 {
+            single.push(Step {
+                lo: s[0].lo,
+                hi: s[0].hi,
+                to: next,
+            })
+            continue
+        }
+        let to = next
+        for x in s {
+            to = me.step([Step {
+                lo: x.lo,
+                hi: x.hi,
+                to,
+            }])
+        }
+        out = if out < 0 {
+            to
+        } else {
+            me.nfa.add(State {
+                kind: SPLIT,
+                first: to,
+                count: out,
+            })
+        }
+    }
+    if out >= 0 && single.is_empty() {
+        return out
+    }
+    let one = me.step(single)
+    if out < 0 {
+        one
+    } else {
+        me.nfa.add(State {
+            kind: SPLIT,
+            first: one,
+            count: out,
+        })
+    }
+}
+// The sequences from `from` to `to`, which have the same bytes before `at`
+fn Builder.level(mut me: Builder, all: [Vec<Step>], from: i64, to: i64, at: i64, next: i64) -> i64 {
+    let out: Vec<Step> = []
+    let i = from
+    while i < to {
+        let s = all[i.to_u64()][at.to_u64()]
+        let end: i64 = i + 1
+        while end < to && all[end.to_u64()][at.to_u64()].lo == s.lo {
+            end += 1
+        }
+        let after = if at + 1 == len(all[i.to_u64()]) {
+            next
+        } else {
+            me.level(all, i, end, at + 1, next)
+        }
+        let n = out.len()
+        if n > 0 && out[n - 1].to == after && out[n - 1].hi + 1 == s.lo {
+            out[n - 1].hi = s.hi
+        } else {
+            out.push(Step {
+                lo: s.lo,
+                hi: s.hi,
+                to: after,
+            })
+        }
+        i = end
+    }
+    me.step(out)
+}
+
+fn may_be_empty(n: regex_syntax.Node) -> bool {
+    match n.kind {
+        regex_syntax.TEXT | regex_syntax.SET => false,
+        regex_syntax.ALL => n.kids.all({ k => may_be_empty(k) }),
+        regex_syntax.ANY => n.kids.any({ k => may_be_empty(k) }),
+        regex_syntax.GROUP => may_be_empty(n.kids[0]),
+        regex_syntax.REPEAT => n.least == 0 || may_be_empty(n.kids[0]),
+        _ => true,
+    }
+}
+// Whether every match begins at the start of the text. Then a search need not look further, however long the text is.
+fn only_at_start(n: regex_syntax.Node) -> bool {
+    match n.kind {
+        regex_syntax.LOOK => n.n == regex_syntax.START,
+        regex_syntax.ALL => !n.kids.is_empty() && only_at_start(n.kids[0]),
+        regex_syntax.ANY => !n.kids.is_empty() && n.kids.all({ k => only_at_start(k) }),
+        regex_syntax.GROUP => only_at_start(n.kids[0]),
+        _ => false,
+    }
+}
+fn choice(body: i64, next: i64, greedy: bool) -> State {
+    if greedy {
+        State {
+            kind: SPLIT,
+            first: body,
+            count: next,
+        }
+    } else {
+        State {
+            kind: SPLIT,
+            first: next,
+            count: body,
+        }
+    }
+}
+
+// The characters from `lo` to `hi` in UTF-8, as sequences of ranges of bytes
+fn sequences(lo: i64, hi: i64, mut out: Vec<Vec<Step>>) {
+    if lo > hi {
+        return
+    }
+    // What is a surrogate has no UTF-8.
+    if lo < 0xe000 && hi >= 0xd800 {
+        sequences(lo, 0xd7ff, mut out)
+        sequences(0xe000, hi, mut out)
+        return
+    }
+    for most in [0x7fi64, 0x7ff, 0xffff] {
+        if lo <= most && hi > most {
+            sequences(lo, most, mut out)
+            sequences(most + 1, hi, mut out)
+            return
+        }
+    }
+    if hi > 0x7f {
+        for k: i64 in 1..4 {
+            let low: i64 = (1 << 6 * k) - 1
+            if lo >> 6 * k != hi >> 6 * k {
+                if lo & low != 0 {
+                    sequences(lo, lo | low, mut out)
+                    sequences((lo | low) + 1, hi, mut out)
+                    return
+                }
+                if hi & low != low {
+                    sequences(lo, (hi >> 6 * k << 6 * k) - 1, mut out)
+                    sequences(hi >> 6 * k << 6 * k, hi, mut out)
+                    return
+                }
+            }
+        }
+    }
+    let a = regex_syntax.utf8(lo)
+    let b = regex_syntax.utf8(hi)
+    let s: Vec<Step> = []
+    for i in 0..a.len() {
+        s.push(Step {
+            lo: a[i].to_i64(),
+            hi: b[i].to_i64(),
+            to: 0,
+        })
+    }
+    out.push(move s)
+}
+
+pub fn build(tree: regex_syntax.Node, groups: i64, most: i64) -> Nfa fails { TooBig } {
+    let b = Builder.new(most, false)
+    let end = b.nfa.add(State {
+        kind: MATCH,
+        first: 0,
+        count: 0,
+    })
+    let last = b.nfa.add(State {
+        kind: SAVE,
+        first: end,
+        count: 1,
+    })
+    let body = b.part(tree, last)?
+    let start = b.nfa.add(State {
+        kind: SAVE,
+        first: body,
+        count: 0,
+    })
+    let loop_ = b.nfa.add(State {
+        kind: SPLIT,
+        first: start,
+        count: 0,
+    })
+    b.nfa.states[loop_.to_u64()].count = b.step([Step {
+        lo: 0,
+        hi: 255,
+        to: loop_,
+    }])
+    let nfa = move b.nfa
+    nfa.start = start
+    nfa.loop_ = if only_at_start(tree) { start } else { loop_ }
+    nfa.groups = groups
+    if nfa.unicode_words {
+        nfa.words = regex_sets.table("word") ?? []
+    }
+    // Each state has room for the places of all groups while `Matcher` runs.
+    if len(nfa.states) * groups > most * 50 {
+        fail TooBig {}
+    }
+    nfa
+}
+
+// ---- where a match ends or starts, with one table lookup for each byte. The table is made while searching, one entry when it is
+// first needed.
+
+// What an entry of the table says, besides the next state
+const UNKNOWN: i64 = -1
+const DEAD: i64 = -2
+const QUIT: i64 = -3; // only `groups` can decide here, because Unicode's words are more than bytes
+const MATCHED: i64 = -4; // a match ended before this byte. The next state is `MATCHED - entry`.
+
+// The byte before, or behind for a search that goes backwards
+const FIRST: i64 = 0
+const NEWLINE: i64 = 1
+const RETURN: i64 = 2
+const WORD: i64 = 3
+const OTHER: i64 = 4
+const FOREIGN: i64 = 5; // not ASCII
+const OPEN: i64 = 8; // is added in a state that is not followed up yet, see `settled`
+
+pub const NONE: i64 = -1
+pub const UNSURE: i64 = -2
+
+// Places in a text, all multiples of `apart`, and the states of the automaton from which no match ends behind them. A search that found
+// a match goes on for a longer one, and often in vain: for `.*;|a`, each `a` would take it through all of `aaaa`. Here it can stop where
+// another search was before.
+struct Dead {
+    apart: i64, // a power of two
+    width: i64, // one bit for each state, in so many numbers
+    rows: Map<i64, i64>,
+    bits: Vec<i64>,
+    all: bool, // there is a row for each place, from the end of the text on, and it says all
+    // Where this search went by. That counts only when it ends without another match.
+    at: Vec<i64>,
+    new: Vec<i64>,
+}
+fn Dead.new() -> Dead {
+    Dead {
+        apart: 64,
+        width: 0,
+        rows: Map.new(),
+        bits: [],
+        all: false,
+        at: [],
+        new: [],
+    }
+}
+// The first of the places that is not before `i`
+fn Dead.next(me: Dead, i: i64) -> i64 {
+    (i - 1 | me.apart - 1) + 1
+}
+// Whether no match can follow for any of `set`. If that is not known, they are noted.
+fn Dead.has(mut me: Dead, at: i64, set: [i64], states: i64) -> bool {
+    me.width = states / 64 + 1
+    let row = if me.all {
+        len(me.bits) - at / me.apart * me.width
+    } else {
+        me.rows.lookup(at) ?? -1
+    }
+    if row >= 0 && set.all({ s => me.bits[(row + s / 64).to_u64()] >> (s & 63) & 1 != 0 }) {
+        return true
+    }
+    if me.all {
+        return false
+    }
+    let first = len(me.new)
+    me.at.push(at)
+    for _ in 0..me.width {
+        me.new.push(0)
+    }
+    for s in set {
+        me.new[(first + s / 64).to_u64()] |= 1 << (s & 63)
+    }
+    false
+}
+fn Dead.forget(mut me: Dead) {
+    if !me.at.is_empty() {
+        me.at.clear()
+        me.new.clear()
+    }
+}
+fn Dead.keep(mut me: Dead) {
+    for k in 0..len(me.at) {
+        let at = me.at[k.to_u64()]
+        let row = me.rows.lookup(at) ?? -1
+        if row < 0 {
+            row = len(me.bits)
+            me.rows.put(at, row)
+            for _ in 0..me.width {
+                me.bits.push(0)
+            }
+        }
+        for i in 0..me.width {
+            me.bits[(row + i).to_u64()] |= me.new[(k * me.width + i).to_u64()]
+        }
+    }
+    me.forget()
+}
+
+// Finds out everything about a text at once, from its end to its start. For patterns with so many states that asking for one after the
+// other takes too long, this keeps the time at text x pattern.
+fn all_dead(n: Nfa, text: [u8]) -> Dead {
+    let count = len(n.states)
+    let d = Dead.new()
+    d.all = true
+    d.width = count / 64 + 1
+    // Up to 32 MB
+    while len(text) / d.apart * d.width > 4000000 {
+        d.apart *= 2
+    }
+    // What leads to a state: `-1 - s` for the state `s` that needs no byte for it, or a step
+    let from: Vec<Vec<i64>> = Vec.filled(n.states.len(), [])
+    let owner: Vec<i64> = Vec.filled(n.steps.len(), 0)
+    for s in 0..count {
+        let x = n.states[s.to_u64()]
+        match x.kind {
+            STEP => {
+                for k in x.first..x.first + x.count {
+                    owner[k.to_u64()] = s
+                    from[(n.steps[k.to_u64()].to).to_u64()].push(k)
+                }
+            }
+            SPLIT => {
+                from[x.first.to_u64()].push(-1 - s)
+                from[x.count.to_u64()].push(-1 - s)
+            }
+            MATCH => (),
+            _ => from[x.first.to_u64()].push(-1 - s),
+        }
+    }
+    let alive: Vec<i64> = Vec.filled(n.states.len(), -1) // the last place where a match can follow
+    let later: Vec<i64> = []; // the states that are alive at the next place
+    let i = len(text)
+    while i > 0 {
+        // The state 0 is the match.
+        let now: Vec<i64> = [0]
+        alive[0] = i
+        if i < len(text) {
+            let c = text[i.to_u64()].to_i64()
+            for t in later {
+                for k in from[t.to_u64()] {
+                    if k >= 0
+                        && n.steps[k.to_u64()].lo <= c
+                        && c <= n.steps[k.to_u64()].hi
+                        && alive[(owner[k.to_u64()]).to_u64()] != i
+                    {
+                        alive[(owner[k.to_u64()]).to_u64()] = i
+                        now.push(owner[k.to_u64()])
+                    }
+                }
+            }
+        }
+        let k: u64 = 0
+        while k < now.len() {
+            for e in from[(now[k]).to_u64()] {
+                let s = -1 - e
+                if s >= 0
+                    && alive[s.to_u64()] != i
+                    && (n.states[s.to_u64()].kind != PLACE || n.holds(n.states[s.to_u64()].count, text, i))
+                {
+                    alive[s.to_u64()] = i
+                    now.push(s)
+                }
+            }
+            k += 1
+        }
+        if i % d.apart == 0 {
+            let row = len(d.bits)
+            for _ in 0..d.width {
+                d.bits.push(-1)
+            }
+            for s in now {
+                d.bits[(row + s / 64).to_u64()] ^= 1 << (s & 63)
+            }
+        }
+        later = move now
+        i -= 1
+    }
+    d
+}
+
+pub struct Dfa {
+    classes: [u8; 256], // of each byte. Bytes of a class do the same everywhere.
+    samples: Vec<i64>,  // one byte of each class, and -1 for the end of the text
+    width: i64,
+    table: Vec<i32>,
+    sets: Vec<Vec<i64>>,
+    before: Vec<i64>,
+    ids: Map<Vec<u8>, i64>,
+    starts: Vec<i64>,
+    seen: Vec<i64>, // by state of the `Nfa`: the round in which it was added
+    round: i64,
+    foreign: bool, // whether `follow` came to a place that depends on a character outside of ASCII
+    most: i64,
+    held: i64, // how many numbers are in `sets`
+    resets: i64,
+    back: bool,     // goes backwards, and looks for the longest match
+    remember: bool, // for many searches in one text
+    dead: Dead,
+    stop: i64, // the byte at which `find` gave up
+    near: bool,    // whether `find_line` found the last match soon
+}
+pub fn Dfa.new(n: Nfa, back: bool) -> Dfa {
+    let edge: Vec<bool> = []
+    for _ in 0..257 {
+        edge.push(false)
+    }
+    for s in n.steps {
+        edge[s.lo.to_u64()] = true
+        edge[(s.hi + 1).to_u64()] = true
+    }
+    if n.places {
+        for c in [10u64, 11, 13, 14, 48, 58, 65, 91, 95, 96, 97, 123, 128] {
+            edge[c] = true
+        }
+    }
+    let classes: [u8; 256] = [0; 256]
+    let samples: Vec<i64> = [0]
+    for c in 0..256 {
+        if c > 0 && edge[c] {
+            samples.push(c.to_i64())
+        }
+        classes[c] = (samples.len() - 1).to_u8()
+    }
+    samples.push(-1)
+    let width = len(samples)
+    let d = Dfa {
+        classes,
+        samples,
+        width,
+        table: [],
+        sets: [],
+        before: [],
+        ids: Map.new(),
+        starts: [-1, -1, -1, -1, -1, -1],
+        seen: Vec.filled(n.states.len(), 0),
+        round: 0,
+        foreign: false,
+        most: 4000,
+        held: 0,
+        resets: -1,
+        back,
+        remember: false,
+        dead: Dead.new(),
+        stop: -1,
+        near: false,
+    }
+    d.reset()
+    d
+}
+
+fn Dfa.reset(mut me: Dfa) {
+    me.table.clear()
+    me.sets.clear()
+    me.held = 0
+    me.resets += 1
+    me.before.clear()
+    me.ids = Map.new()
+    for i in 0..6 {
+        me.starts[i] = -1
+    }
+    // The state 0 is the one that leads nowhere.
+    let none: Vec<i64> = []
+    me.state(move none, OTHER)
+    for i in 0..me.width {
+        me.table[i.to_u64()] = DEAD.to_i32()
+    }
+}
+
+fn Dfa.state(mut me: Dfa, move set: Vec<i64>, before: i64) -> i64 {
+    let key: Vec<u8> = [before.to_u8()]
+    for s in set {
+        key.push((s & 255).to_u8())
+        key.push((s >> 8 & 255).to_u8())
+        key.push((s >> 16).to_u8())
+    }
+    if me.ids.lookup(key) is .Some(old) {
+        return old
+    }
+    let id = len(me.sets)
+    me.held += len(set)
+    me.sets.push(move set)
+    me.before.push(before)
+    for _ in 0..me.width {
+        me.table.push(UNKNOWN.to_i32())
+    }
+    me.ids.put(move key, id)
+    id
+}
+
+// Adds what `from` leads to without a byte. Places stay in the list, or are decided now if `decide`.
+fn Dfa.follow(mut me: Dfa, n: Nfa, from: i64, mut out: Vec<i64>, decide: bool, before: i64, next: i64) {
+    let todo: Vec<i64> = [from]
+    while todo.try_pop() is .Some(top) {
+        let s = top
+        while me.seen[s.to_u64()] != me.round {
+            me.seen[s.to_u64()] = me.round
+            let x = n.states[s.to_u64()]
+            match x.kind {
+                SPLIT => {
+                    todo.push(x.count)
+                    s = x.first
+                }
+                SAVE => s = x.first,
+                PLACE => {
+                    if !decide {
+                        out.push(s)
+                        break
+                    }
+                    if x.count >= regex_syntax.WORD + regex_syntax.UNICODE
+                        && (next > 127 || before == FOREIGN)
+                    {
+                        me.foreign = true
+                    }
+                    let here = if me.back {
+                        holds_back(x.count, before, next)
+                    } else {
+                        holds(x.count, before, next)
+                    }
+                    if !here {
+                        break
+                    }
+                    s = x.first
+                }
+                _ => {
+                    out.push(s)
+                    break
+                }
+            }
+        }
+    }
+}
+
+fn Dfa.start(mut me: Dfa, n: Nfa, before: i64, anchored: bool) -> i64 {
+    if me.starts[before.to_u64()] >= 0 {
+        return me.starts[before.to_u64()]
+    }
+    let todo: Vec<i64> = [if anchored { n.start } else { n.loop_ }]
+    let id = me.settled(n, move todo, before)
+    me.starts[before.to_u64()] = id
+    id
+}
+// The state for `todo`, where a search is after the byte `before`. If a place comes next, the state is `todo` itself: what follows is
+// looked up when the next byte is known, all in one go, because the order says which match comes first.
+fn Dfa.settled(mut me: Dfa, n: Nfa, move todo: Vec<i64>, before: i64) -> i64 {
+    let set: Vec<i64> = []
+    me.round += 1
+    for s in todo {
+        me.follow(n, s, mut set, false, 0, 0)
+    }
+    if n.places && set.any({ s => n.states[s.to_u64()].kind == PLACE }) {
+        return me.state(move todo, before + OPEN)
+    }
+    me.state(move set, OTHER)
+}
+
+// Finds out what one entry is.
+fn Dfa.entry(mut me: Dfa, n: Nfa, id: i64, class: i64) -> i64 {
+    let next = me.samples[class.to_u64()]
+    let before = me.before[id.to_u64()]
+    let set = me.sets[id.to_u64()].clone()
+    if before >= OPEN {
+        me.foreign = false
+        let decided: Vec<i64> = []
+        me.round += 1
+        for s in set {
+            me.follow(n, s, mut decided, true, before - OPEN, next)
+        }
+        if me.foreign {
+            me.table[(id * me.width + class).to_u64()] = QUIT.to_i32()
+            return QUIT
+        }
+        set = move decided
+    }
+    let out: Vec<i64> = []
+    let matched = false
+    me.round += 1
+    for s in set {
+        let x = n.states[s.to_u64()]
+        if x.kind == MATCH {
+            matched = true
+            if !me.back {
+                break
+            }
+            continue
+        }
+        for k in x.first..x.first + x.count {
+            let step = n.steps[k.to_u64()]
+            if step.lo <= next && next <= step.hi {
+                if me.seen[step.to.to_u64()] != me.round {
+                    me.seen[step.to.to_u64()] = me.round
+                    out.push(step.to)
+                }
+                break
+            }
+        }
+    }
+    let to = if out.is_empty() {
+        0
+    } else {
+        me.settled(n, move out, kind_of(next))
+    }
+    let v = if matched {
+        MATCHED - to
+    } else if to == 0 {
+        DEAD
+    } else {
+        to * me.width
+    }
+    me.table[(id * me.width + class).to_u64()] = v.to_i32()
+    v
+}
+
+// A few states can be as large as many small ones.
+fn Dfa.is_full(me: Dfa) -> bool {
+    len(me.sets) > me.most || me.held > 1000000
+}
+
+// Where the first match from `from` on ends: the shortest one if `early`, and the one that `groups` would find otherwise. NONE if there
+// is none, and UNSURE if only `groups` can tell: then `stop` says how far it is certain that nothing matched.
+pub fn Dfa.find(mut me: Dfa, n: Nfa, text: [u8], from: i64, early: bool, anchored: bool) -> i64 {
+    if me.is_full() {
+        me.reset()
+    }
+    let width = me.width
+    let s = me.start(n, if from == 0 { FIRST } else { kind_of(text[(from - 1).to_u64()].to_i64()) }, anchored) * width
+    let last = NONE
+    let asked: i64 = -1; // the last place for which it looked into `dead`
+    let i = from
+    let size = len(text)
+    if me.remember && me.resets > 0 && !me.dead.all {
+        me.dead = all_dead(n, text)
+    }
+    me.dead.forget()
+    while true {
+        let stop = if me.remember && last >= 0 {
+            min(size, if i == asked { i + me.dead.apart } else { me.dead.next(i) })
+        } else {
+            size
+        }
+        while i < stop {
+            let v = me.table[(s + me.classes[text[i.to_u64()].to_u64()].to_i64()).to_u64()].to_i64()
+            if v < 0 {
+                break
+            }
+            s = v
+            i += 1
+        }
+        if i == stop && i < size {
+            asked = i
+            if me.dead.has(i, me.sets[(s / width).to_u64()], len(n.states)) {
+                break
+            }
+            continue
+        }
+        let class = if i < size {
+            me.classes[text[i.to_u64()].to_u64()].to_i64()
+        } else {
+            me.width - 1
+        }
+        let v = me.table[(s + class).to_u64()].to_i64()
+        if v == UNKNOWN {
+            if me.is_full() {
+                // Too many states: start again with an empty table, at the same place.
+                let id = s / me.width
+                let set = me.sets[id.to_u64()].clone()
+                let before = me.before[id.to_u64()]
+                me.reset()
+                s = me.state(move set, before) * width
+            }
+            v = me.entry(n, s / me.width, class)
+        }
+        if v == QUIT {
+            me.stop = i
+            return UNSURE
+        }
+        if v <= MATCHED {
+            last = i
+            if early {
+                return i
+            }
+            me.dead.forget()
+            v = (MATCHED - v) * me.width
+        }
+        if v == 0 || v == DEAD || i >= size {
+            break
+        }
+        s = v
+        i += 1
+    }
+    me.dead.keep()
+    last
+}
+
+// `find` with `early`, for a pattern that never matches a newline and a `from` where a line starts. Where matches are rare, it reads four places
+// at once, because each step has to wait for the one before.
+pub fn Dfa.find_line(mut me: Dfa, n: Nfa, text: [u8], from: i64) -> i64 {
+    let e = if me.near {
+        me.find(n, text, from, true, false)
+    } else {
+        me.find_far(n, text, from)
+    }
+    me.near = e != NONE && (if e == UNSURE { me.stop } else { e }) - from < LANE
+    e
+}
+fn Dfa.find_far(mut me: Dfa, n: Nfa, text: [u8], from: i64) -> i64 {
+    let at = from
+    let ends: Vec<i64> = [line_after(text, at)]
+    while ends[ends.len() - 1] >= 0 {
+        if me.is_full() {
+            me.reset()
+        }
+        let width = me.width
+        let first = me.start(n, if at == 0 { FIRST } else { NEWLINE }, false) * width
+        let other = me.start(n, NEWLINE, false) * width
+        let states: [i64; 4] = [first, other, other, other]
+        let i: i64 = 0
+        if ends.len() == 4 {
+            let size = min(
+                min(ends[0] - at, ends[1] - ends[0]),
+                min(ends[2] - ends[1], ends[3] - ends[2]),
+            )
+            i = me.four(
+                n,
+                cut(text, at, at + size),
+                cut(text, ends[0], ends[0] + size),
+                cut(text, ends[1], ends[1] + size),
+                cut(text, ends[2], ends[2] + size),
+                mut states,
+            )
+        }
+        // The rest of each, in order
+        for k in 0..ends.len() {
+            let start = if k == 0 { at } else { ends[k - 1] }
+            let v = me.quiet(n, text, start + i, ends[k], states[k])
+            if v >= 0 {
+                continue
+            }
+            if v <= MATCHED {
+                return me.stop
+            }
+            if v == QUIT {
+                return UNSURE
+            }
+            let before = bytes.rfind(cut(text, start, me.stop), 10)
+            return me.find(n, text, if before is .Some(b) { start + b + 1 } else { start }, true, false)
+        }
+        at = ends[ends.len() - 1]
+        let b = line_after(text, at)
+        let c = line_after(text, b)
+        let d = line_after(text, c)
+        ends = [b, c, d, line_after(text, d)]
+    }
+    me.find(n, text, at, true, false)
+}
+// Reads four texts of the same length up to the first byte at which something else happens than going to the next state, and returns its number.
+fn Dfa.four(mut me: Dfa, n: Nfa, a: [u8], b: [u8], c: [u8], d: [u8], mut states: [i64; 4]) -> i64 {
+    let u_ = states[0]
+    let v = states[1]
+    let w = states[2]
+    let x = states[3]
+    let i: i64 = 0
+    while i < len(a) {
+        let iu = u_.wrapping_add(me.classes[a[i.to_u64()].to_u64()].to_i64())
+        let iv = v.wrapping_add(me.classes[b[i.to_u64()].to_u64()].to_i64())
+        let iw = w.wrapping_add(me.classes[c[i.to_u64()].to_u64()].to_i64())
+        let ix = x.wrapping_add(me.classes[d[i.to_u64()].to_u64()].to_i64())
+        let nu = me.table[iu.to_u64()].to_i64()
+        let nv = me.table[iv.to_u64()].to_i64()
+        let nw = me.table[iw.to_u64()].to_i64()
+        let nx = me.table[ix.to_u64()].to_i64()
+        if nu | nv | nw | nx < 0 {
+            nu = me.next(n, iu)
+            nv = me.next(n, iv)
+            nw = me.next(n, iw)
+            nx = me.next(n, ix)
+            if nu | nv | nw | nx < 0 {
+                break
+            }
+        }
+        u_ = nu
+        v = nv
+        w = nw
+        x = nx
+        i += 1
+    }
+    states[0] = u_
+    states[1] = v
+    states[2] = w
+    states[3] = x
+    i
+}
+// The same for one text. Returns what happened, or 0 at the end. `stop` says where.
+fn Dfa.quiet(mut me: Dfa, n: Nfa, text: [u8], from: i64, to: i64, state: i64) -> i64 {
+    let s = state
+    for i in from..to {
+        let k = s.wrapping_add(me.classes[text[i.to_u64()].to_u64()].to_i64())
+        s = me.table[k.to_u64()].to_i64()
+        if s < 0 {
+            s = me.next(n, k)
+            if s < 0 {
+                me.stop = i
+                return s
+            }
+        }
+    }
+    0
+}
+// What the entry at this place of the table is, once it is known. If there are too many states, it stays unknown.
+fn Dfa.next(mut me: Dfa, n: Nfa, i: i64) -> i64 {
+    let v = me.table[i.to_u64()].to_i64()
+    if v == UNKNOWN && !me.is_full() {
+        me.entry(n, i / me.width, i % me.width)
+    } else {
+        v
+    }
+}
+
+const LANE: i64 = 1024; // how much `find_line` reads at each of its places
+
+// Where the first line starts after the next `LANE` bytes, or -1 if that is not near
+fn line_after(text: [u8], i: i64) -> i64 {
+    let from = i + LANE
+    if i < 0 || from >= len(text) {
+        return -1
+    }
+    let k = bytes.find(cut(text, from, min(len(text), from + 4 * LANE)), 10)
+    if k is .Some(x) {
+        from + x + 1
+    } else {
+        -1
+    }
+}
+
+fn kind_of(c: i64) -> i64 {
+    if c == 10 {
+        NEWLINE
+    } else if c == 13 {
+        RETURN
+    } else if c > 127 {
+        FOREIGN
+    } else if is_word(c) {
+        WORD
+    } else {
+        OTHER
+    }
+}
+
+// Whether a place is between these two. `next` is a byte, or -1 at the end.
+fn holds(place: i64, before: i64, next: i64) -> bool {
+    match place {
+        regex_syntax.START => before == FIRST,
+        regex_syntax.END => next < 0,
+        regex_syntax.LINE_START => before == FIRST || before == NEWLINE,
+        regex_syntax.LINE_END => next < 0 || next == 10,
+        regex_syntax.CRLF_START => {
+            before == FIRST || before == NEWLINE || before == RETURN && next != 10
+        }
+        regex_syntax.CRLF_END => next < 0 || next == 13 || next == 10 && before != RETURN,
+        _ => fits(
+            if place >= regex_syntax.WORD + regex_syntax.UNICODE {
+                place - regex_syntax.UNICODE
+            } else {
+                place
+            },
+            before == WORD,
+            next >= 0 && is_word(next),
+        ),
+    }
+}
+
+// The same for a search that goes backwards: `after` is what `before` is there, and `next` is the byte in front.
+fn holds_back(place: i64, after: i64, next: i64) -> bool {
+    match place {
+        regex_syntax.START => next < 0,
+        regex_syntax.END => after == FIRST,
+        regex_syntax.LINE_START => next < 0 || next == 10,
+        regex_syntax.LINE_END => after == FIRST || after == NEWLINE,
+        regex_syntax.CRLF_START => next < 0 || next == 10 || next == 13 && after != NEWLINE,
+        regex_syntax.CRLF_END => after == FIRST || after == RETURN || after == NEWLINE && next != 13,
+        _ => fits(
+            if place >= regex_syntax.WORD + regex_syntax.UNICODE {
+                place - regex_syntax.UNICODE
+            } else {
+                place
+            },
+            next >= 0 && is_word(next),
+            after == WORD,
+        ),
+    }
+}
+
+// ---- a match with all its groups. This follows every way through the automaton at once, which takes long but never blows up.
+
+// The threads at one position, the ones that come first in the pattern first. `slots` has `width` numbers for each state.
+struct Threads {
+    order: Vec<i64>,
+    place: Vec<i64>, // of each state in `order`
+    slots: Vec<i64>,
+}
+fn Threads.new(states: i64, width: i64) -> Threads {
+    Threads {
+        order: [],
+        place: Vec.filled(states.to_u64(), 0),
+        slots: Vec.filled((states * width).to_u64(), -1),
+    }
+}
+fn Threads.has(me: Threads, s: i64) -> bool {
+    let p = me.place[s.to_u64()]
+    p < len(me.order) && me.order[p.to_u64()] == s
+}
+fn Threads.add(mut me: Threads, s: i64) {
+    me.place[s.to_u64()] = len(me.order)
+    me.order.push(s)
+}
+
+pub struct Matcher {
+    now: Threads,
+    next: Threads,
+    width: i64,
+    slots: Vec<i64>,
+    remember: bool, // as in `Dfa`
+    dead: Dead,
+    behind: i64,    // how many bytes it went on after matches
+    todo: Vec<i64>, // states to visit, or pairs that put a slot back: its old value and then -1 - its number
+}
+pub fn Matcher.new(n: Nfa) -> Matcher {
+    let width = n.groups * 2
+    Matcher {
+        now: Threads.new(len(n.states), width),
+        next: Threads.new(len(n.states), width),
+        width,
+        slots: [],
+        remember: false,
+        dead: Dead.new(),
+        behind: 0,
+        todo: [],
+    }
+}
+
+// The slots of the first match from `from` on that ends at `end` or before: where each group starts and ends, or -1. Empty if there is
+// no match.
+pub fn Matcher.find(mut me: Matcher, n: Nfa, text: [u8], from: i64, end: i64, anchored: bool) -> Vec<i64> {
+    let found: Vec<i64> = []
+    if me.remember && me.behind > 10000 && !me.dead.all {
+        me.dead = all_dead(n, text)
+    }
+    me.dead.forget()
+    let width = me.width
+    me.now.order.clear()
+    let i = from
+    while true {
+        if me.now.order.is_empty() && (!found.is_empty() || anchored && i > from) {
+            break
+        }
+        if me.remember && !found.is_empty() {
+            me.behind += 1
+            if i % me.dead.apart == 0 && me.dead.has(i, me.now.order, len(n.states)) {
+                break
+            }
+        }
+        if found.is_empty() && (!anchored || i == from) {
+            me.slots.clear()
+            for _ in 0..width {
+                me.slots.push(-1)
+            }
+            me.follow(n, text, i, n.start, false)
+        }
+        me.next.order.clear()
+        for q in 0..me.now.order.len() {
+            let s = me.now.order[q]
+            let state = n.states[s.to_u64()]
+            if state.kind == MATCH {
+                found.clear()
+                for k in 0..width {
+                    found.push(me.now.slots[(s * width + k).to_u64()])
+                }
+                me.dead.forget()
+                break
+            }
+            if state.kind != STEP || i >= end {
+                continue
+            }
+            let c = text[i.to_u64()].to_i64()
+            for k in state.first..state.first + state.count {
+                let step = n.steps[k.to_u64()]
+                if step.lo <= c && c <= step.hi {
+                    me.slots.clear()
+                    for x in 0..width {
+                        me.slots.push(me.now.slots[(s * width + x).to_u64()])
+                    }
+                    me.follow(n, text, i + 1, step.to, true)
+                    break
+                }
+            }
+        }
+        if i >= end {
+            break
+        }
+        std.mem.swap(mut me.now, mut me.next)
+        i += 1
+    }
+    me.dead.keep()
+    found
+}
+
+// Adds what can be reached from `start` without a byte, with the slots that are in `me.slots`.
+fn Matcher.follow(mut me: Matcher, n: Nfa, text: [u8], i: i64, start: i64, later: bool) {
+    me.todo.clear()
+    me.todo.push(start)
+    while me.todo.try_pop() is .Some(top) {
+        let s = top
+        if s < 0 {
+            me.slots[(-1 - s).to_u64()] = me.todo.pop() ?? -1
+            continue
+        }
+        while true {
+            if (if later { me.next.has(s) } else { me.now.has(s) }) {
+                break
+            }
+            if later {
+                me.next.add(s)
+            } else {
+                me.now.add(s)
+            }
+            let state = n.states[s.to_u64()]
+            match state.kind {
+                SPLIT => {
+                    me.todo.push(state.count)
+                    s = state.first
+                }
+                PLACE => {
+                    if !n.holds(state.count, text, i) {
+                        break
+                    }
+                    s = state.first
+                }
+                SAVE => {
+                    if state.count < me.width {
+                        me.todo.push(me.slots[state.count.to_u64()])
+                        me.todo.push(-1 - state.count)
+                        me.slots[state.count.to_u64()] = i
+                    }
+                    s = state.first
+                }
+                _ => {
+                    for k in 0..me.width {
+                        let x = me.slots[k.to_u64()]
+                        if later {
+                            me.next.slots[(s * me.width + k).to_u64()] = x
+                        } else {
+                            me.now.slots[(s * me.width + k).to_u64()] = x
+                        }
+                    }
+                    break
+                }
+            }
+        }
+    }
+}
