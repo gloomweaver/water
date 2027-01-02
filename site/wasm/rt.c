@@ -515,6 +515,7 @@ void rt_chan_close(Chan **a) {
 
 // No instructions for it here, so `std.crypto` computes it.
 int64_t rt_sha256(uint32_t *h, Str *s, uint32_t *k) { (void)h; (void)s; (void)k; return 0; }
+int64_t rt_sha512(uint64_t *h, Str *s, uint64_t *k) { (void)h; (void)s; (void)k; return 0; }
 
 // ---- locks: a channel with one slot, which has the value. Only one task runs at a time and none waits with a lock, so every lock is free. A crash ends
 // the program, so none is ever broken.
