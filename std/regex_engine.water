@@ -300,7 +300,7 @@ fn build_back(tree: syntax.Node, most: Int) -> Nfa | TooBig:
 const UNKNOWN = -1
 const DEAD = -2
 const QUIT = -3  # only `groups` can decide here, because Unicode's words are more than bytes
-const MATCHED = -4  # a match ended before this byte. The next state is `MATCHED - entry`.
+const MATCHED = -4  # a match ended before this byte. The next state's row begins at `MATCHED - entry`.
 
 # The byte before, or behind for a search that goes backwards
 const FIRST = 0
@@ -421,7 +421,7 @@ struct Dfa:
   classes: Array<U8, 256>  # of each byte. Bytes of a class do the same everywhere.
   samples: [Int]  # one byte of each class, and -1 for the end of the text
   width: Int
-  table: [I32] = []
+  table: [I32] = []  # a row of `width` entries for each state: where the row of the next state begins, or one of the negative numbers above
   sets: [[Int]] = []
   before: [Int] = []
   ids: Map<Str, Int> = Map()
@@ -565,7 +565,7 @@ struct Dfa:
             out.push!(step.to)
           break
     let to = if out.is_empty() then 0 else self.settled!(n, out, kind_of(next))
-    let v = if matched then MATCHED - to else if to == 0 then DEAD else to * self.width
+    let v = if matched then MATCHED - to * self.width else if to == 0 then DEAD else to * self.width
     self.table[id * self.width + class] = I32(v)
     v
 
@@ -573,13 +573,26 @@ struct Dfa:
   fn is_full(self) -> Bool:
     self.sets.len() > self.most or self.held > 1000000
 
+  # What follows the state whose row begins at `row`, for a byte of this class
+  fn look_up(self: inout Self, n: Nfa, row: Int, class: Int) -> Int:
+    let known = Int(self.table[row + class])
+    return known if known != UNKNOWN
+    var id = row / self.width
+    if self.is_full():
+      # Too many states: start again with an empty table that only has this one.
+      let set = self.sets[id]
+      let before = self.before[id]
+      self.reset!()
+      id = self.state!(set, before)
+    self.entry!(n, id, class)
+
   # Where the first match from `from` on ends: the shortest one if `early`, and the one that `groups` would find otherwise. NONE if there
   # is none, and UNSURE if only `groups` can tell: then `stop` says how far it is certain that nothing matched.
   fn find(self: inout Self, n: Nfa, text: Str, from: Int, early: Bool, anchored: Bool) -> Int:
     if self.is_full():
       self.reset!()
     let width = self.width
-    var s = self.start!(n, if from == 0 then FIRST else kind_of(Int(text[from - 1])), anchored) * width
+    var state = self.start!(n, if from == 0 then FIRST else kind_of(Int(text[from - 1])), anchored) * width
     var last = NONE
     var asked = -1  # the last place for which it looked into `dead`
     var i = from
@@ -588,38 +601,36 @@ struct Dfa:
       self.dead = all_dead(n, text)
     self.dead.forget!()
     while true:
-      let stop = if self.remember and last >= 0 then min(len, if i == asked then i + self.dead.apart else self.dead.next(i)) else len
+      var stop = if self.remember and last >= 0 then min(len, if i == asked then i + self.dead.apart else self.dead.next(i)) else len
       while i < stop:
-        let v = Int(self.table[s + Int(self.classes[Int(text[i])])])
-        break if v < 0
-        s = v
+        let next = Int(self.table[state + Int(self.classes[Int(text[i])])])
+        if next >= 0:
+          state = next
+        else:
+          break if next >= MATCHED or early
+          # A match that may become longer, as after each letter for `\w+`
+          last = i
+          state = MATCHED - next
+          if self.remember:
+            self.dead.forget!()
+            stop = min(len, self.dead.next(i + 1))
         i += 1
       if i == stop and i < len:
         asked = i
-        let set = self.sets[s / width]
+        let set = self.sets[state / width]
         break if self.dead.has!(i, set, n.states.len())
         continue
-      let class = if i < len then Int(self.classes[Int(text[i])]) else self.width - 1
-      var v = Int(self.table[s + class])
-      if v == UNKNOWN:
-        if self.is_full():
-          # Too many states: start again with an empty table, at the same place.
-          let id = s / self.width
-          let set = self.sets[id]
-          let before = self.before[id]
-          self.reset!()
-          s = self.state!(set, before) * width
-        v = self.entry!(n, s / self.width, class)
-      if v == QUIT:
+      let next = self.look_up!(n, state, if i < len then Int(self.classes[Int(text[i])]) else width - 1)
+      if next == QUIT:
         self.stop = i
         return UNSURE
-      if v <= MATCHED:
+      state = next
+      if next <= MATCHED:
         last = i
         return i if early
         self.dead.forget!()
-        v = (MATCHED - v) * self.width
-      break if v == 0 or v == DEAD or i >= len
-      s = v
+        state = MATCHED - next
+      break if state <= 0 or i >= len
       i += 1
     self.dead.keep!()
     last
@@ -722,25 +733,27 @@ struct Dfa:
   fn find_back(self: inout Self, n: Nfa, text: Str, end: Int, least: Int) -> Int:
     if self.is_full():
       self.reset!()
-    var id = self.start!(n, if end == text.len() then FIRST else kind_of(Int(text[end])), true)
+    let width = self.width
+    var state = self.start!(n, if end == text.len() then FIRST else kind_of(Int(text[end])), true) * width
     var last = NONE
     var i = end
     while true:
-      let class = if i > 0 then Int(self.classes[Int(text[i - 1])]) else self.width - 1
-      var v = Int(self.table[id * self.width + class])
-      if v == UNKNOWN:
-        if self.is_full():
-          let set = self.sets[id]
-          let before = self.before[id]
-          self.reset!()
-          id = self.state!(set, before)
-        v = self.entry!(n, id, class)
-      return UNSURE if v == QUIT
-      if v <= MATCHED:
+      while i > least:
+        let next = Int(self.table[state + Int(self.classes[Int(text[i - 1])])])
+        if next > 0:
+          state = next
+        else:
+          break if next >= MATCHED
+          last = i
+          state = MATCHED - next
+        i -= 1
+      let next = self.look_up!(n, state, if i > 0 then Int(self.classes[Int(text[i - 1])]) else width - 1)
+      return UNSURE if next == QUIT
+      state = next
+      if next <= MATCHED:
         last = i
-        v = (MATCHED - v) * self.width
-      break if v <= 0 or i <= least
-      id = v / self.width
+        state = MATCHED - next
+      break if state <= 0 or i <= least
       i -= 1
     last
 
