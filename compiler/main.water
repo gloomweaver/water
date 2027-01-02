@@ -28,210 +28,249 @@ fn bad(msg: Str) -> IoError:
   IoError(msg: msg)
 
 fn run(given: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
-  let begun = sys.clock.now()
   # Hidden command for water_lldb.py: a question about a program, followed by how that was built
   let asks = given.len() > 9 and given[0] == "probe"
   let all = if asks then given[8..] else given
   let command = all.get(0) ?? ""
-  if command == "--version":
-    io.print("water " + VERSION)
-    return 0
-  return format(all[1..]) if command == "fmt"
-  return outcomes(all.get(1).value_or("")) if command == "syntax-outcomes"
-  if command == "migrate":
-    return migrate.run(all[1..], VERSION, 10.s)
-  if command == "init":
-    return if all.len() == 2 and all[1] != "" and not all[1].starts_with("-") then init(all[1]) else bad(USAGE)
-  if command == "config":
-    return bad(USAGE) if all.len() > 2 or all.len() == 2 and all[1] != "--json"
-    io.print(driver.config()?.pretty())
-    return 0
-  if command == "fetch":
-    return fetch.run(all[1..])
-  if command == "profile":
-    if all.len() == 3 and all[1] == "--json":
-      profile.read(all[2])? |> profile.as_json |> io.print
-      return 0
-    return bad(USAGE) if all.len() != 2 or all[1].starts_with("-")
-    let to = path.stem(all[1]) + ".pprof"
-    profile.report(all[1], to)?
-    return 0
-  if command == "lldb":
-    io.print(driver.lldb_script()?)
-    return 0
-  if command == "lsp":
+  let rest = all[min(1, all.len())..]
+  match command:
+    "--version":
+      io.print("water " + VERSION)
+      0
+    "fmt" -> format(rest)
+    "syntax-outcomes" -> outcomes(rest.get(0) ?? "")
+    "migrate" -> migrate.run(rest, VERSION, 10.s)
+    "init" -> if rest.len() == 1 and rest[0] != "" and not rest[0].starts_with("-") then init(rest[0]) else bad(USAGE)
+    "config":
+      return bad(USAGE) if rest.len() > 1 or rest.len() == 1 and rest[0] != "--json"
+      io.print(driver.config()?.pretty())
+      0
+    "fetch" -> fetch.run(rest)
+    "profile" -> show_profile(rest)
+    "lldb":
+      io.print(driver.lldb_script()?)
+      0
     # Editors add options of their own, such as `--stdio`.
-    return lsp.serve(all.contains("--no-macros"))
-  var a = all
-  var release = false
-  if command == "build" or command == "check":
-    a = all.filter x => x != "--release"
-    release = a.len() < all.len()
-  var debug = false
-  var profiled = false
-  var tests = false
-  if command == "build":
-    debug = a.contains("--debug")
-    tests = a.contains("--test")
-    profiled = a.contains("--profile")
-    a = a.filter x => x != "--debug" and x != "--test" and x != "--profile"
-    return bad("--debug and --profile exclude each other") if debug and profiled
-    return bad("--debug and --release exclude each other") if debug and release
-  if command == "build" or command == "check" or command == "ir":
-    a = options_first(a)
-  let entry = match command:
-    "test" -> gen.Entry.Tests
-    "check" | "lint" -> gen.Entry.Check
-    "build" if tests -> gen.Entry.Tests
-    "build" | "run" | "ir" | "i" -> gen.Entry.Main
-    _:
-      return bad(USAGE)
-  # Options for the C compiler go before the file name, so that `run` can pass on everything after it.
-  var flags = []
-  var limit = 10
-  let named = match sys.env.get("WATER_BACKEND"):
-    b: Str -> driver.backend(b)
-    _ -> if release then driver.thorough() else driver.quick()
-  var backend = named else:
-    return bad("WATER_BACKEND must be `qbe`, `cranelift` or `llvm`")
-  if debug:
-    return bad("--debug needs clang") if not driver.installed("clang")
-    backend = driver.Backend.Llvm
-  var bin = ""
-  var allowed = []  # for `water i`
-  var all_caps = false
-  var changed = false
-  var chosen = sys.env.get("WATER_BACKEND").has_value()
-  var i = 1
-  while i < a.len():
-    if a[i] == "--bin" and command != "lint":
-      i += 1
-      return bad("--bin needs the name of one of the `bins` in project.water") if i == a.len() or a[i] == "" or a[i].starts_with("-")
-      return bad("--bin stands here twice") if bin != ""
-      bin = a[i]
-    else if a[i].starts_with("--macro-timeout="):
-      limit = a[i][16..a[i].len()].parse_int().value_or(0)
-      if limit < 1 or limit > 0xffffffff:
-        return bad("--macro-timeout needs a whole number of seconds, such as --macro-timeout=30")
-    else if a[i].starts_with(driver.TIMEOUT) and (command == "test" or tests):
-      let n = a[i][driver.TIMEOUT.len()..].parse_int().value_or(0)
-      if n < 1 or n > 0xffffffff:
-        return bad("--timeout needs a whole number of seconds, such as --timeout=60")
-      flags.push!(a[i])
-    else if a[i] == "--allow" and command == "i":
-      i += 1
-      return bad("--allow needs capabilities, such as `--allow Net` or `--allow 'Fs.limit(read: \"data/**\")'`") if i == a.len()
-      allowed.push!(a[i])
-    else if a[i] == "--allow-all" and command == "i":
-      all_caps = true
-    else if a[i] == "--changed" and command == "test":
-      changed = true
-    else if a[i] == "--profile" and command == "run":
-      profiled = true
-    else if a[i] == "--release" and command == "run":
-      release = true
-    else if a[i].starts_with("--backend=") and command != "i":
-      let other = driver.backend(a[i][10..]) else:
-        return bad("--backend must be `qbe`, `cranelift` or `llvm`")
-      backend = other
-      chosen = true
-      return bad("--debug works only with the LLVM backend") if debug and backend != driver.Backend.Llvm
-    else if driver.is_c_flag(a[i]) or a[i] == "--no-lockdown" or a[i] == "--no-handrails" or a[i] == "--needs" and command == "check" or a[i] == "--no-sandbox" or a[i] == "--no-proofs" or a[i] == "--internal" or (a[i] == "--live" or a[i] == "--require-proofs") and (command == "test" or tests):
-      flags.push!(a[i])
-    else:
-      break
-    i += 1
-  if release and not chosen:
-    backend = driver.thorough()
-  return bad("--require-proofs and --no-proofs exclude each other") if flags.contains("--require-proofs") and flags.contains("--no-proofs")
-  if command == "test" and i == a.len():
-    let all = if bin == "" then driver.tests_in()? else driver.tests_of(driver.main_file(bin)?.file, flags, limit * 1.s)?
-    return test_all(all, flags, limit * 1.s, backend, changed)
-  return bad("--allow-all already gives what --allow names") if all_caps and not allowed.is_empty()
-  return bad("--no-handrails already gives what --allow names") if flags.contains("--no-handrails") and not allowed.is_empty()
-  all_caps = all_caps or flags.contains("--no-handrails")
-  if command == "i" and i == a.len() and bin == "":
-    if sys.env.get("WATER_SESSION").value_or("") == "":
-      # The process that runs the inputs needs the real input and output, but its usual ones are for talking to it. So they get numbers of their own.
-      var words = ["env", "WATER_SESSION=1", "sh", "-c", "exec \"$0\" \"$@\" 3<&0 4>&1", sys.env.program() ?? "water"]
-      words.append!(all)
-      let code = sys.proc.run(words) else(e):
-        return bad(e.msg)
-      return code
-    return repl.session(flags, limit * 1.s, if all_caps then None else allowed, VERSION)
-  var file = a.get(i) ?? ""
-  var rest = a[min(i + 1, a.len())..]
-  var made = file[0..file.len() - path.name(file).len()] + path.stem(file)
-  let from_project = bin != "" or not file.ends_with(".water") and (file == "" or driver.in_project())
-  var separated = false
-  if from_project:
-    # A program of the project. What stands there belongs to it or is `-o`.
-    let its = driver.main_file(bin)?
-    file = its.file
-    made = its.out
-    separated = a.get(i) == "--"
-    rest = a[(if separated then i + 1 else i)..]
-  if command == "run" and not separated:
-    hint_run_args(rest, from_project)
-  if command == "lint":
-    var count = 0
-    let files = if i < a.len() then a[i..] else [file]
-    for f in files:
-      count += lsp.lint(f, flags, limit * 1.s)
-    if count == 0:
-      driver.tell("no errors or warnings in {driver.count(files.len(), "file")}, {since(begun)}")
-    return min(count, 1)
-  if asks:
-    let at = reader.Pos(line: given[3].parse_int() ?? 0, col: given[4].parse_int() ?? 0)
-    let q = driver.Question(sym: "$" + given[1], file: given[2], at: at, kind: given[5], build: given[6], text: given[7])
-    io.print(driver.answer_in(file, q, entry, flags, limit * 1.s).write())
+    "lsp" -> lsp.serve(all.contains("--no-macros"))
+    "test" | "check" | "lint" | "build" | "run" | "ir" | "i" -> with_program(command, all, if asks then given[1..8] else [])
+    _ -> bad(USAGE)
+# `water profile`
+fn show_profile(args: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  if args.len() == 2 and args[0] == "--json":
+    profile.read(args[1])? |> profile.as_json |> io.print
     return 0
+  return bad(USAGE) if args.len() != 1 or args[0].starts_with("-")
+  profile.report(args[0], path.stem(args[0]) + ".pprof")?
+  0
+
+# The options of a command that compiles something
+struct Options:
+  command: Str
+  words: [Str]  # the command, its options, and then the file and what follows it
+  next: Int = 1  # where the options in `words` end
+  release: Bool = false
+  debug: Bool = false
+  profiled: Bool = false
+  tests: Bool  # whether the tests of a file are its program
+  changed: Bool = false
+  all_caps: Bool = false
+  allowed: [Str] = []  # for `water i`
+  bin: Str = ""
+  limit: Int = 10  # for macros, in seconds
+  flags: [Str] = []  # what the driver and the C compiler get
+  backend: driver.Backend
+  chosen: Bool  # whether somebody asked for this backend
+
+  # What `water i` lets the program use
+  fn caps(self) -> [Str]?:
+    if self.all_caps then None else self.allowed
+  fn timeout(self) -> Duration:
+    self.limit * 1.s
+fn options(command: Str, all: [Str], sys: cap driver.System) -> Options | IoError:
+  let build = command == "build"
+  let named = sys.env.get("WATER_BACKEND")
+  let backend = driver.backend(named ?? "") ?? driver.quick()
+  var o = Options(command: command, words: all, tests: command == "test", backend: backend, chosen: named.has_value())
+  if build or command == "check":
+    o.release = all.contains("--release")
+    o.words = all.filter x => x != "--release"
+  if build:
+    o.debug = all.contains("--debug")
+    o.tests = all.contains("--test")
+    o.profiled = all.contains("--profile")
+    o.words = o.words.filter x => x != "--debug" and x != "--test" and x != "--profile"
+    return bad("--debug and --profile exclude each other") if o.debug and o.profiled
+    return bad("--debug and --release exclude each other") if o.debug and o.release
+  if build or command == "check" or command == "ir":
+    o.words = options_first(o.words)
+  return bad("WATER_BACKEND must be `qbe`, `cranelift` or `llvm`") if named is Str and not driver.backend(named).has_value()
+  if o.debug:
+    return bad("--debug needs clang") if not driver.installed("clang")
+    o.backend = driver.Backend.Llvm
+  before_file(o!)?
+  if o.release and not o.chosen:
+    o.backend = driver.thorough()
+  return bad("--require-proofs and --no-proofs exclude each other") if o.flags.contains("--require-proofs") and o.flags.contains("--no-proofs")
+  o
+# Reads the options before the file name. What stands after it belongs to the program.
+fn before_file(o: inout Options) -> () | IoError:
+  let command = o.command
+  let a = o.words
+  while o.next < a.len():
+    let word = a[o.next]
+    if word == "--bin" and command != "lint":
+      o.next += 1
+      let name = a.get(o.next) ?? ""
+      return bad("--bin needs the name of one of the `bins` in project.water") if name == "" or name.starts_with("-")
+      return bad("--bin stands here twice") if o.bin != ""
+      o.bin = name
+    else if word.starts_with("--macro-timeout="):
+      let limit = seconds(word, "--macro-timeout=") else:
+        return bad("--macro-timeout needs a whole number of seconds, such as --macro-timeout=30")
+      o.limit = limit
+    else if word.starts_with(driver.TIMEOUT) and o.tests:
+      return bad("--timeout needs a whole number of seconds, such as --timeout=60") if not seconds(word, driver.TIMEOUT).has_value()
+      o.flags.push!(word)
+    else if word == "--allow" and command == "i":
+      o.next += 1
+      return bad("--allow needs capabilities, such as `--allow Net` or `--allow 'Fs.limit(read: \"data/**\")'`") if o.next == a.len()
+      let caps = a[o.next]
+      o.allowed.push!(caps)
+    else if word == "--allow-all" and command == "i":
+      o.all_caps = true
+    else if word == "--changed" and command == "test":
+      o.changed = true
+    else if word == "--profile" and command == "run":
+      o.profiled = true
+    else if word == "--release" and command == "run":
+      o.release = true
+    else if word.starts_with("--backend=") and command != "i":
+      let backend = driver.backend(word[10..]) else:
+        return bad("--backend must be `qbe`, `cranelift` or `llvm`")
+      o.backend = backend
+      o.chosen = true
+      return bad("--debug works only with the LLVM backend") if o.debug and o.backend != driver.Backend.Llvm
+    else if is_for_driver(o, word):
+      o.flags.push!(word)
+    else:
+      return ()
+    o.next += 1
+# The number in an option such as `--timeout=60`
+fn seconds(word: Str, option: Str) -> Int?:
+  let n = word[option.len()..].parse_int() ?? 0
+  if n < 1 or n > 0xffffffff then None else n
+fn is_for_driver(o: Options, word: Str) -> Bool:
+  match word:
+    "--no-lockdown" | "--no-handrails" | "--no-sandbox" | "--no-proofs" | "--internal" -> true
+    "--needs" -> o.command == "check"
+    "--live" | "--require-proofs" -> o.tests
+    _ -> driver.is_c_flag(word)
+
+# The file that a command is about
+struct Source:
+  file: Str
+  made: Str  # the program that `water build` makes from it
+  rest: [Str]  # what stands after it
+fn source(o: Options) -> Source | IoError:
+  let file = o.words.get(o.next) ?? ""
+  let from_project = o.bin != "" or not file.ends_with(".water") and (file == "" or driver.in_project())
+  let after = o.words[min(o.next + 1, o.words.len())..]
+  if not from_project:
+    if o.command == "run":
+      hint_run_args(after, false)
+    return Source(file: file, made: file[0..file.len() - path.name(file).len()] + path.stem(file), rest: after)
+  # A program of the project. What stands there belongs to it or is `-o`.
+  let its = driver.main_file(o.bin)?
+  let rest = if file == "--" then after else o.words[o.next..]
+  if o.command == "run" and file != "--":
+    hint_run_args(rest, true)
+  Source(file: its.file, made: its.out, rest: rest)
+
+# The commands that compile a program. `question` is what stood after `probe`.
+fn with_program(command: Str, all: [Str], question: [Str], io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  let begun = sys.clock.now()
+  var o = options(command, all)?
+  let no_file = o.next == o.words.len()
+  if command == "test" and no_file:
+    let files = if o.bin == "" then driver.tests_in()? else driver.tests_of(driver.main_file(o.bin)?.file, o.flags, o.timeout())?
+    return test_all(files, o.flags, o.timeout(), o.backend, o.changed)
+  return bad("--allow-all already gives what --allow names") if o.all_caps and not o.allowed.is_empty()
+  return bad("--no-handrails already gives what --allow names") if o.flags.contains("--no-handrails") and not o.allowed.is_empty()
+  o.all_caps = o.all_caps or o.flags.contains("--no-handrails")
+  return session(o, all) if command == "i" and no_file and o.bin == ""
+  let src = source(o)?
+  return lint(if no_file then [src.file] else o.words[o.next..], o, begun) if command == "lint"
+  return answer(question, src, o) if not question.is_empty()
   if command == "i":
-    let program = driver.compile_in_memory(file, flags, limit * 1.s, if all_caps then None else allowed)?
-    return driver.run_in_memory(program.code, program.from, file, rest)
-  if profiled:
+    let program = driver.compile_in_memory(src.file, o.flags, o.timeout(), o.caps())?
+    return driver.run_in_memory(program.code, program.from, src.file, src.rest)
+  if o.profiled:
     return bad("--profile needs clang") if not driver.installed("clang")
     # Better now than after the program has run
     return bad(profile.MISSING) if command == "run" and not profile.finds_places().has_value()
-    backend = driver.Backend.Llvm
-  let info = if debug then driver.Info.Debug else if profiled then driver.Info.Profile else driver.Info.No
-  let program = driver.compile(file, entry, release, info, flags, limit * 1.s)?
-  let code = program.code
+    o.backend = driver.Backend.Llvm
+  let info = if o.debug then driver.Info.Debug else if o.profiled then driver.Info.Profile else driver.Info.No
+  let program = driver.compile(src.file, entry(o), o.release, info, o.flags, o.timeout())?
   if program.from.changed != "":
     io.eprint(program.from.changed)
-  if command == "test":
-    let plan = again.plan(program, backend, rest, changed)?
-    if plan.is_empty():
-      io.print(plan.summary())
-      return 0
-    return run_tests(plan, driver.link_flags(program.from)?, backend)
   match command:
+    "test":
+      let plan = again.plan(program, o.backend, src.rest, o.changed)?
+      if plan.is_empty():
+        io.print(plan.summary())
+        return 0
+      run_tests(plan, driver.link_flags(program.from)?, o.backend)
     "check":
-      if flags.contains("--needs"):
+      if o.flags.contains("--needs"):
         io.print(program.from.needs.trim())
       let own = program.from.p.files.filter f => not f.starts_with("std/")
       driver.tell("no errors in {driver.count(own.len(), "file")}, {since(begun)}")
       0
     "ir":
-      io.print(code[0..max(code.len() - 1, 0)])
+      io.print(program.code[0..max(program.code.len() - 1, 0)])
       0
-    "build":
-      var out = made
-      if rest.len() == 2 and rest[0] == "-o":
-        out = rest[1]
-      else if not rest.is_empty():
-        return bad(USAGE)
-      return bad("the output would overwrite the source; use -o") if out == file
-      let note = driver.build(code, out, driver.link_flags(program.from)?, backend, info, false)?
-      if note != "":
-        io.eprint(note)
-      let size = sys.fs.info(out) else(e):
-        return bad(e.msg)
-      let how = if debug then "debug" else if profiled then "profile" else if release then "release" else "quick build"
-      driver.tell("built {if out.contains("/") then out else "./" + out}  {fetch.megabytes(size.size)}, {how} ({driver.named(backend)}), {since(begun)}")
-      0
-    _ if profiled -> profile_run(code, driver.link_flags(program.from)?, rest, path.stem(file) + ".pprof")?
-    _ -> start(code, driver.link_flags(program.from)?, backend, [], rest)?
+    "build" -> build(program, src, o, info, begun)
+    _ if o.profiled -> profile_run(program.code, driver.link_flags(program.from)?, src.rest, path.stem(src.file) + ".pprof")
+    _ -> start(program.code, driver.link_flags(program.from)?, o.backend, [], src.rest)
+# What the program starts with
+fn entry(o: Options) -> gen.Entry:
+  if o.tests then gen.Entry.Tests else if o.command == "check" then gen.Entry.Check else gen.Entry.Main
+# `water i` without a file
+fn session(o: Options, all: [Str], sys: cap driver.System) -> Int | IoError:
+  if sys.env.get("WATER_SESSION").value_or("") != "":
+    return repl.session(o.flags, o.timeout(), o.caps(), VERSION)
+  # The process that runs the inputs needs the real input and output, but its usual ones are for talking to it. So they get numbers of their own.
+  var words = ["env", "WATER_SESSION=1", "sh", "-c", "exec \"$0\" \"$@\" 3<&0 4>&1", sys.env.program() ?? "water"]
+  words.append!(all)
+  let code = sys.proc.run(words) else(e):
+    return bad(e.msg)
+  code
+fn lint(files: [Str], o: Options, begun: Duration, sys: cap driver.System) -> Int | IoError:
+  var count = 0
+  for f in files:
+    count += lsp.lint(f, o.flags, o.timeout())
+  if count == 0:
+    driver.tell("no errors or warnings in {driver.count(files.len(), "file")}, {since(begun)}")
+  min(count, 1)
+# Answers a question of the debugger: a function, its file, a line and a column, the kind of question, the build, and the text.
+fn answer(question: [Str], src: Source, o: Options, io: cap Stdio) -> Int | IoError:
+  let at = reader.Pos(line: question[2].parse_int() ?? 0, col: question[3].parse_int() ?? 0)
+  let q = driver.Question(sym: "$" + question[0], file: question[1], at: at, kind: question[4], build: question[5], text: question[6])
+  io.print(driver.answer_in(src.file, q, entry(o), o.flags, o.timeout()).write())
+  0
+fn build(program: driver.Compiled, src: Source, o: Options, info: driver.Info, begun: Duration, io: cap Stdio, sys: cap driver.System) -> Int | IoError:
+  let named = src.rest.len() == 2 and src.rest[0] == "-o"
+  return bad(USAGE) if not named and not src.rest.is_empty()
+  let out = if named then src.rest[1] else src.made
+  return bad("the output would overwrite the source; use -o") if out == src.file
+  let note = driver.build(program.code, out, driver.link_flags(program.from)?, o.backend, info, false)?
+  if note != "":
+    io.eprint(note)
+  let size = sys.fs.info(out) else(e):
+    return bad(e.msg)
+  let how = if o.debug then "debug" else if o.profiled then "profile" else if o.release then "release" else "quick build"
+  driver.tell("built {if out.contains("/") then out else "./" + out}  {fetch.megabytes(size.size)}, {how} ({driver.named(o.backend)}), {since(begun)}")
+  0
 # Says so if an option of `water run` stands where it goes to the program.
 fn hint_run_args(args: [Str], from_project: Bool, io: cap Stdio):
   for arg in args:
