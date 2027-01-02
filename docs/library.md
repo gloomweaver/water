@@ -529,7 +529,7 @@ fn hide(text: Str) -> Str:
   re"(\w)\w*@(\S+)".replace_with(text, m => "{m.group(1) ?? ""}***@{m.group(2) ?? ""}")
 
 fn count(pattern: Str, text: Str) -> Int | regex.RegexError:
-  regex.compile(pattern)?.all(text).len()
+  regex.compile(pattern)?.count(text)
 
 test "times and mails":
   assert Time.all("09:30 CET, then 14:05").map(t => t.hour) == ["09", "14"]
@@ -549,6 +549,7 @@ test "times and mails":
 | `matches(text)` | whether there is a match somewhere in the text. For the whole text, write `^...$` |
 | `find(text)` | the first match, or `None` |
 | `all(text)` | a list of all matches, which do not overlap |
+| `count(text)` | how many `all` would find, without a list |
 | `replace(text, new)`, `replace_with(text, m => ...)` | the text with something else in place of each match. `new` is plain text, without a meaning for `$1` |
 | `split(text)` | the parts between the matches |
 
