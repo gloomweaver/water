@@ -6,8 +6,8 @@
 #   and before anything changes or frees the owner.
 # * The owner frees only memory that is marked as heap memory at run time (see rt.c), so text in the program and memory in
 #   arenas need no special care here.
-# * A value's `reg` (region) says what else it may point to: n + 1 is the arena at nesting depth n, and 1 is an arena outside
-#   the handler being compiled. Values from an arena cannot leave it (E103).
+# * A value's `arena` says which arena it may point into: 0 is none, 1 is one from outside the handler being compiled, and n + 1 is the
+#   one at nesting depth n. Values from an arena cannot leave it (E103).
 import reader
 import ast
 import prog
@@ -64,7 +64,7 @@ const THE_CALLER = -2
 struct V:
   t: Int
   r: Str
-  reg: Int = 0
+  arena: Int = 0  # the innermost arena that it may point into, as above
   shared: Int = OWN
   life: Int = 0
   whole: Bool = false
@@ -85,7 +85,7 @@ struct Local:
   t: Int = -1
   mutable: Bool = false
   root: Root = Root()
-  reg: Int = 0
+  arena: Int = 0
   life: Int = 0
   whole: Bool = false
   own: Bool = false
@@ -137,7 +137,7 @@ struct Shared:
 struct Loc:
   t: Int
   addr: Str = ""
-  reg: Int = 0
+  arena: Int = 0
   root: Root = Root()
   mutable: Bool = false
   share: Int = OWN
@@ -151,7 +151,7 @@ struct Loc:
   counted: Bool = false  # whether it is in an `Arc`, whose value others may have as well
 
   fn part(self, t: Int, addr: Str) -> Loc:
-    Loc(t: t, addr: addr, reg: self.reg, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent, loose: self.loose, counted: self.counted)
+    Loc(t: t, addr: addr, arena: self.arena, root: self.root, mutable: self.mutable, share: max(self.share, FIXED), life: self.life, lent: self.lent, loose: self.loose, counted: self.counted)
   fn in_row(self, t: Int, row: Str, at: Str) -> Loc:
     var l = self.part(t, "")
     l.row = row
@@ -654,8 +654,8 @@ struct Gen:
   limit_job: Int = 0  # the next one to write functions for
   making: Bool = false  # whether the next struct is one of the prelude's limits, whose fields are private
   busy: [Str] = []  # constants being computed
-  vregs: [Int] = []
-  vnext: Int = 0
+  var_arenas: [Int] = []  # by the number of a variable: the innermost arena that something in it points into
+  next_var: Int = 0
   changed: Bool = false
   # The hygiene mark of the call being compiled.
   call_mark: Int = 0
@@ -906,12 +906,12 @@ struct Gen:
 
   # ---- values
 
-  fn val(self, t: Int, r: Str, reg: Int) -> V:
-    return V(t: t, r: r, reg: reg) if self.ts.ptr(t)
+  fn val(self, t: Int, r: Str, arena: Int) -> V:
+    return V(t: t, r: r, arena: arena) if self.ts.ptr(t)
     V(t: t, r: r)
   # A value that uses memory of something else.
-  fn lent(self, t: Int, r: Str, reg: Int, shared: Int, life: Int, whole: Bool) -> V:
-    var v = self.val(t, r, reg)
+  fn lent(self, t: Int, r: Str, arena: Int, shared: Int, life: Int, whole: Bool) -> V:
+    var v = self.val(t, r, arena)
     if self.ts.heap(t):
       v.shared = shared
       v.life = life
@@ -985,14 +985,14 @@ struct Gen:
     return v if v.shared == OWN
     self.temp!(self.copy!(v))
   fn copy(self: inout Self, v: V) -> V:
-    return V(t: v.t, r: v.r, reg: v.reg) if not self.ts.heap(v.t)
+    return V(t: v.t, r: v.r, arena: v.arena) if not self.ts.heap(v.t)
     let s = self.slot_for!(v.t)
     if v.still == v.t:
       self.o!("call $rt_list_dup(l {s}, l {v.r}, l {self.ts.size(self.ts.part(v.t, 0))})")
       return V(t: v.t, r: s)
     self.copy_part!(v.t, s, v.r)
     self.inherit!(v.t, s, v.t, v.r)
-    V(t: v.t, r: s, reg: v.reg)
+    V(t: v.t, r: s, arena: v.arena)
   fn last_use(self, name: Str, mark: Int, v: V, path: Str) -> Bool:
     let i = self.find_local(name, mark)
     return false if i < 0
@@ -1381,7 +1381,7 @@ struct Gen:
         self.store!(f.ty, x, self.add!(r, f.off))
     else:
       r = self.load!(l.t, l.addr)
-    var v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
+    var v = self.lent(l.t, r, l.arena, l.share, l.life, l.whole)
     v.still = l.still
     if l.row == "" and v.life > 0 and not v.whole and not l.counted and self.ts.agg(v.t):
       self.parts.set!(r, Part(addr: r, t: l.t, loose: l.loose))

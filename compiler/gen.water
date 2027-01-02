@@ -98,7 +98,7 @@ fn lookup(g: inout Gen, level: Int, name: Str, mark: Int) -> Local | Error:
   local.addr = addr
   local.mutable = by_ref and from.mutable
   local.root = Root(id: emit.THE_CALLER)
-  local.reg = if from.t == ARENA then 1 else 0
+  local.arena = if from.t == ARENA then 1 else 0
   local.life = 0
   local.whole = false
   local.own = false
@@ -153,7 +153,7 @@ fn bind(g: inout Gen, l: sink Local):
 fn bind_as(g: inout Gen, l: sink Local, arg: Int):
   var x = l
   if not g.ts.ptr(x.t):
-    x.reg = 0
+    x.arena = 0
   debug.variable(g!, x, arg)
   g.fs[g.top].locals.push!(x)
 
@@ -163,7 +163,7 @@ fn bind_value(g: inout Gen, n: Name, v: V):
   g.notes.type_at!(n.pos, n.mark, v.t)
   let s = g.spill!(v.t, v.r)
   let id = g.id!()
-  bind(g!, Local(name: n.s, mark: n.mark, addr: s, t: v.t, reg: v.reg, id: id, life: v.tied(), whole: v.whole, still: v.still))
+  bind(g!, Local(name: n.s, mark: n.mark, addr: s, t: v.t, arena: v.arena, id: id, life: v.tied(), whole: v.whole, still: v.still))
 # The same for all of `v`, or for one member of it. If `loose`, nothing but this name can use the memory of `v`, so the name can give its
 # value away.
 fn bind_part(g: inout Gen, n: Name, v: V, loose: Bool):
@@ -210,20 +210,20 @@ fn declare(g: inout Gen, n: Name, value: sink V, from: Int, changes: Bool):
     addr = g.spill!(v.t, v.r)
   let own = g.ts.heap(v.t) and (changes or v.life > 0)
   let life = if own then g.hold_value!(v.t, addr) else 0
-  var l = Local(name: n.s, mark: n.mark, addr: addr, t: v.t, mutable: changes, reg: v.reg, life: life, whole: own, own: own)
+  var l = Local(name: n.s, mark: n.mark, addr: addr, t: v.t, mutable: changes, arena: v.arena, life: life, whole: own, own: own)
   if changes:
-    let id = new_var(g!, v.reg)
+    let id = new_var(g!, v.arena)
     l.root = Root(id: id, depth: g.fs[g.top].depth)
-    l.reg = 0
+    l.arena = 0
   l.id = g.id!()
   bind(g!, l)
 
-fn new_var(g: inout Gen, reg: Int) -> Int:
-  let id = g.vnext
-  g.vnext += 1
-  if g.vregs.len() <= id:
-    g.vregs.push!(0)
-  g.vregs[id] = max(g.vregs[id], reg)
+fn new_var(g: inout Gen, arena: Int) -> Int:
+  let id = g.next_var
+  g.next_var += 1
+  if g.var_arenas.len() <= id:
+    g.var_arenas.push!(0)
+  g.var_arenas[id] = max(g.var_arenas[id], arena)
   id
 
 # The module that an expression names, or -1
@@ -295,10 +295,10 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
         if l.task:
           return hidden(n.s, n.pos) if not g.task_ok
           g.task_ok = false
-        var reg = l.reg
+        var arena = l.arena
         if l.root.id >= 0:
-          reg = if g.ts.ptr(l.t) then g.vregs[l.root.id] else 0
-        return Loc(t: l.t, addr: l.addr, reg: reg, root: l.root, mutable: l.mutable, share: if l.mutable then VAR else FIXED, life: l.life, whole: l.whole, lent: l.lent, still: l.still)
+          arena = if g.ts.ptr(l.t) then g.var_arenas[l.root.id] else 0
+        return Loc(t: l.t, addr: l.addr, arena: arena, root: l.root, mutable: l.mutable, share: if l.mutable then VAR else FIXED, life: l.life, whole: l.whole, lent: l.lent, still: l.still)
     m: ast.Member:
       let fake = fake_of(g!, p, m)?
       return loc_at(g!, p, fake, [], next!) if not fake.kind is ()
@@ -326,7 +326,7 @@ fn loc_at(g: inout Gen, p: Prog, e: Expr, ixs: [V], next: inout Int) -> Loc | Er
   if g.notes.all_values:
     g.notes.value_at!(copies.ends_at(e), v.t)
   let addr = g.at_home!(v.t, v.r)
-  Loc(t: v.t, addr: addr, reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
+  Loc(t: v.t, addr: addr, arena: v.arena, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.shared == OWN and v.whole and v.life > 0)
 
 # A part of a variable, such as `(if c then xs else ys)`, that `next` runs after. It becomes a copy if `next` changes the variable.
 fn kept(g: inout Gen, l: Loc, e: Expr, next: Expr) -> Loc:
@@ -335,7 +335,7 @@ fn kept(g: inout Gen, l: Loc, e: Expr, next: Expr) -> Loc:
     let r = g.read!(l)
     copies.note(g!, r, e)
     let v = g.own!(r)
-    return Loc(t: v.t, addr: g.at_home!(v.t, v.r), reg: v.reg, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.whole and v.life > 0)
+    return Loc(t: v.t, addr: g.at_home!(v.t, v.r), arena: v.arena, share: v.shared, life: v.tied(), whole: v.whole, still: v.still, loose: v.whole and v.life > 0)
   l
 
 fn field_place(g: inout Gen, b: Loc, name: Str, pos: Pos) -> Loc | Error:
@@ -505,32 +505,32 @@ fn place_type(g: inout Gen, p: Prog, e: Expr) -> Int | Error:
       fail("E100", e.pos, "cannot assign to an element of `" + g.ts.show(t) + "`")
     _ -> fail("G013", e.pos, "this cannot be assigned to")
 
-# Checks that memory in `reg` may be stored under `root`, and records it there.
-fn join(g: inout Gen, root: Root, reg: Int, pos: Pos) -> () | Error:
+# Checks that memory in `arena` may be stored under `root`, and records it there.
+fn join(g: inout Gen, root: Root, arena: Int, pos: Pos) -> () | Error:
   if root.id >= 0:
-    if reg >= 2 and reg - 1 > root.depth:
-      return in_arena(g, reg, pos, "the variable it is stored in")
-    if reg > g.vregs[root.id]:
-      g.vregs[root.id] = reg
+    if arena >= 2 and arena - 1 > root.depth:
+      return in_arena(g, arena, pos, "the variable it is stored in")
+    if arena > g.var_arenas[root.id]:
+      g.var_arenas[root.id] = arena
       g.changed = true
     return ()
-  return in_arena(g, reg, pos, "what the caller has") if reg >= 2
+  return in_arena(g, arena, pos, "what the caller has") if arena >= 2
   ()
-# The error for a value in the arena of region `reg` that goes somewhere else
-fn in_arena(g: Gen, reg: Int, pos: Pos, what: Str) -> Error:
+# The error for a value in an arena that goes somewhere else
+fn in_arena(g: Gen, arena: Int, pos: Pos, what: Str) -> Error:
   var name = ""
   for l in g.fs[g.top].locals:
-    if l.t == ARENA and l.reg == reg:
+    if l.t == ARENA and l.arena == arena:
       name = l.name
   fail("E103", pos, "this value lives in the arena `{name}`, which ends before {what}. Make it without `in: {name}`, or take a `.copy()` of it")
 
 # Makes a value safe to hand to the caller, who will have to free it.
 fn outlive(g: inout Gen, v: sink V, pos: Pos, what: Str) -> V | Error:
-  return in_arena(g, v.reg, pos, what) if v.reg >= 2
+  return in_arena(g, v.arena, pos, what) if v.arena >= 2
   # Memory in an arena outside a handler is copied even if this value is its only user.
-  if v.reg == 1:
+  if v.arena == 1:
     var c = g.copy!(v)
-    c.reg = 0
+    c.arena = 0
     return c
   v
 
@@ -579,20 +579,20 @@ fn leaving_part(g: inout Gen, v: sink V, e: Expr, first: Int) -> V:
   return v if g.cleanup_at(v.life) < first or v.life == 0
   if v.whole or not gives_away(g, v, e) then v else own_of(g!, v, e)
 
-# Prepares a value for storage inside a variable: checks regions and makes it own its memory. The caller has to store it right
+# Prepares a value for storage inside a variable: checks arenas and makes it own its memory. The caller has to store it right
 # away.
 fn keep(g: inout Gen, value: sink V, root: Root, e: Expr) -> V | Error:
   var v = value
   if root.id == emit.THE_CALLER:
     v = outlive(g!, v, e.pos, "the caller's variable does")?
-  join(g!, root, v.reg, e.pos)?
+  join(g!, root, v.arena, e.pos)?
   let x = own_of(g!, v, e)
   g.take!(x)
   x
 
 fn write(g: inout Gen, p: Prog, l: Loc, value: sink V, e: Expr) -> () | Error:
   let c = g.conv!(p, value, l.t, e.pos)?
-  if l.t == STR and l.row == "" and c.shared != OWN and c.reg == 0 and not gives_away(g, c, e):
+  if l.t == STR and l.row == "" and c.shared != OWN and c.arena == 0 and not gives_away(g, c, e):
     copies.note(g!, c, e)
     g.o!("call $rt_str_set(l {l.addr}, l {c.r})")
     return ()
@@ -710,8 +710,8 @@ fn block(g: inout Gen, p: Prog, b: [Stmt], w: Int) -> V | Error:
         return fail("E105", b[b.len() - 1].pos, "`" + g.ts.show(v.t) + "` cannot leave a block that binds a handler")
   stays(g, v, first, b[b.len() - 1].pos)?
   # Values from the arenas of this block end with it.
-  if v.reg > depth + 1 and v.t != NEVER:
-    return in_arena(g, v.reg, b[b.len() - 1].pos, "the block does")
+  if v.arena > depth + 1 and v.t != NEVER:
+    return in_arena(g, v.arena, b[b.len() - 1].pos, "the block does")
   g.fs[g.top].depth = depth
   let out = g.close!(from, v)
   debug.close(g!)
@@ -1031,7 +1031,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
         g.hold!(emit.Ends.Arena, ARENA, slot)
         g.fs[g.top].depth += 1
         g.notes.type_at!(x.name.pos, x.name.mark, ARENA)
-        bind(g!, Local(name: x.name.s, mark: x.name.mark, addr: slot, t: ARENA, reg: g.fs[g.top].depth + 1))
+        bind(g!, Local(name: x.name.s, mark: x.name.mark, addr: slot, t: ARENA, arena: g.fs[g.top].depth + 1))
         return unit()
       var t = match x.of:
         c: ast.Path -> g.ty!(p, ast.Ty(kind: ast.CapOf(path: c)), x.name.pos)?
@@ -1068,7 +1068,7 @@ fn stmt(g: inout Gen, p: Prog, b: [Stmt], k: Int, w: Int) -> V | Error:
           declare(g!, Name(s: "with", mark: -1, pos: x.name.pos), given, from, false)
           let l = g.fs[g.top].locals[g.fs[g.top].locals.len() - 1]
           let there = if g.ts.agg(l.t) then l.addr else g.load!(l.t, l.addr)
-          given = g.lent(l.t, there, l.reg, FIXED, l.life, false)
+          given = g.lent(l.t, there, l.arena, FIXED, l.life, false)
           v = implemented(g!, p, given, t, x.value.pos)?
         else:
           if t >= 0:
@@ -1535,7 +1535,7 @@ fn implemented(g: inout Gen, p: Prog, v: V, t: Int, pos: Pos) -> V | Error:
   let brief = v.shared == OWN and v.life > 0
   let o = g.new_origin!(emit.Origin(kind: emit.From.Handler, scope: false, name: g.ts.show(v.t), uses: uses, brief: brief))
   g.origin.set!(rec, [[o]])
-  g.val(t, rec, v.reg)
+  g.val(t, rec, v.arena)
 fn limit_fn(name: Str, op: Str) -> Str:
   "$limit_{name}_{op}"
 # `Fs` for the prelude's struct `FsLimit`, and an empty text for other types
@@ -1949,9 +1949,9 @@ fn list(g: inout Gen, p: Prog, xs: [Expr], w: Int, pos: Pos) -> V | Error:
   let l = g.slot!(24)
   g.o!("call $rt_list_new(l " + l + ", l " + str(xs.len()) + ", l " + str(size) + ")")
   let q = g.l!("loadl " + l)
-  let reg = place_all(g!, vs, et, q, size)
+  let arena = place_all(g!, vs, et, q, size)
   g.leave_call!()
-  let v = g.val(t, l, reg)
+  let v = g.val(t, l, arena)
   g.temp!(v)
 
 fn is_all_of(e: Expr) -> Bool:
@@ -2160,14 +2160,14 @@ fn list_for(g: Gen, lists: [Int], t: Int) -> Int:
   return -1 if lists.is_empty()
   lists[0]
 
-# Stores values one after the other, and gives their region.
+# Stores values one after the other, and gives the innermost arena that they point into.
 fn place_all(g: inout Gen, vs: [V], t: Int, at: Str, size: Int) -> Int:
-  var reg = 0
+  var arena = 0
   for i in 0..vs.len():
     g.take!(vs[i])
     g.store!(t, vs[i].r, g.add!(at, i * size))
-    reg = max(reg, vs[i].reg)
-  reg
+    arena = max(arena, vs[i].arena)
+  arena
 
 # `[a, b]` where an array is expected.
 fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> V | Error:
@@ -2183,9 +2183,9 @@ fn array(g: inout Gen, p: Prog, t: Int, xs: [Expr], pos: Pos) -> V | Error:
     vs.push!(own_of(g!, v, x))
   let s = g.slot_for!(t)
   let size = g.ts.size(e)
-  let reg = place_all(g!, vs, e, s, size)
+  let arena = place_all(g!, vs, e, s, size)
   g.leave_call!()
-  let v = g.val(t, s, reg)
+  let v = g.val(t, s, arena)
   g.temp!(v)
 
 # ---- branches: alternatives that end at the same point, and whose values are merged
@@ -2255,7 +2255,7 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
   g.fs[g.top].slots = x.slots
   let slot = if not empty then g.slot_for!(t) else "0"
   g.fs[g.top].body = x.pre
-  var reg = 0
+  var arena = 0
   # Only one branch runs, so they can share their places on the stack, unless the result has an address of one.
   let share = empty or not g.ts.on_stack(t)
   for i in 0..x.done.len():
@@ -2269,7 +2269,7 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
       var v = g.conv!(p, d.v, t, pos)?
       var borrows = false
       if fresh and v.shared != OWN:
-        if x.mix >= 0 and t == STR and v.shared == FIXED and v.reg == 0 and (v.life == 0 or g.cleanup_at(v.life) < x.mix):
+        if x.mix >= 0 and t == STR and v.shared == FIXED and v.arena == 0 and (v.life == 0 or g.cleanup_at(v.life) < x.mix):
           borrows = true
           g.fs[g.top].mixed.on = true
           if v.life > 0:
@@ -2278,7 +2278,7 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
           if i < x.of.len():
             copies.note(g!, v, x.of[i])
           v = g.copy!(v)
-      reg = max(reg, v.reg)
+      arena = max(arena, v.arena)
       g.store!(t, v.r, slot)
       if borrows:
         g.store_int!("0", g.add!(slot, 16))
@@ -2297,9 +2297,9 @@ fn merge(g: inout Gen, p: Prog, x: sink Fork, end: Str, w: Int, pos: Pos) -> V |
   return never() if all_dead
   let r = if t != UNIT then g.load!(t, slot) else "0"
   if fresh:
-    let v = g.val(t, r, reg)
+    let v = g.val(t, r, arena)
     return g.temp!(v)
-  g.lent(t, r, reg, shared, life, false)
+  g.lent(t, r, arena, shared, life, false)
 
 # Says where the use of these places on the stack begins or ends.
 fn marks(g: inout Gen, what: Str, slots: [Str]):
@@ -2954,7 +2954,7 @@ fn slice(g: inout Gen, p: Prog, of: Expr, op: Str, bounds: [Expr], pos: Pos) -> 
   let len = g.l!("sub {hi.r}, {lo.r}")
   let s = g.slot!(24)
   g.list_head!(s, q, len)
-  let v = g.lent(l.t, s, l.reg, max(l.share, FIXED), l.life, false)
+  let v = g.lent(l.t, s, l.arena, max(l.share, FIXED), l.life, false)
   return g.own!(v) if l.lent == CHANGES
   v
 
@@ -3418,9 +3418,9 @@ fn try_value(g: inout Gen, p: Prog, a: Expr, pos: Pos) -> V | Error:
   else:
     why = payload(g!, v, rest)
   # `fs.read(path, in: scratch)?` may build its error in the arena, so `?` copies the error out.
-  if why.reg >= 2:
+  if why.arena >= 2:
     why = g.copy!(why)
-    why.reg = 0
+    why.arena = 0
   let cleanups = g.fs[g.top].cleanups
   give_back(g!, p, why, pos)?
   g.fs[g.top].cleanups = cleanups
@@ -3547,7 +3547,7 @@ fn kept_part(g: inout Gen, v: V, ts: [Int], kept: Int) -> V:
   let q = g.add!(v.r, 8)
   let r = g.load!(kept, q)
   g.inherit!(kept, r, v.t, v.r)
-  let out = g.lent(kept, r, v.reg, v.shared, v.tied(), v.whole)
+  let out = g.lent(kept, r, v.arena, v.shared, v.tied(), v.whole)
   if v.shared == OWN and v.life > 0:
     # From here on, the temporary is the payload.
     if g.ts.heap(out.t) then g.rehold!(v.life, out.t, q) else g.take!(v)
@@ -3572,7 +3572,7 @@ fn has_tag(g: inout Gen, tag: Str, ts: [Int]) -> Str:
 fn payload(g: inout Gen, v: V, t: Int) -> V:
   let r = g.load!(t, g.add!(v.r, 8))
   g.inherit!(t, r, v.t, v.r)
-  g.lent(t, r, v.reg, v.shared, v.tied(), v.whole)
+  g.lent(t, r, v.arena, v.shared, v.tied(), v.whole)
 
 # Whether an arm may pass on what its pattern takes out of the value, so that it pays to move the value. If an arm gives the value itself,
 # the others have to leave: a borrow of one arm would become a copy next to a value of its own.
@@ -3640,10 +3640,10 @@ fn match_value(g: inout Gen, p: Prog, m: ast.Match, w: Int, pos: Pos) -> V | Err
     let first = g.origins.len()
     debug.open(g!)
     var of = v
-    if a.role == ast.LEAVES and v.reg >= 2:
+    if a.role == ast.LEAVES and v.arena >= 2:
       # As with `?`, an error can leave the block of its arena.
       of = g.copy!(v)
-      of.reg = 0
+      of.arena = 0
       of = g.temp!(of)
     let start = g.fs[g.top].locals.len()
     test_pattern(g!, p, a.pat, pats[i], of, tag, ms, nexts[i], loose and of.life == v.life)?
@@ -3952,7 +3952,7 @@ fn test_pattern(g: inout Gen, p: Prog, pat: ast.Pat, x: Tested, v: V, tag: Str, 
         let off = g.ts.all[t].fields[at].off
         let r = g.load!(part, g.add!(base, off))
         g.inherit!(part, r, t, base)
-        let y = g.lent(part, r, whole.reg, max(whole.shared, FIXED), whole.tied(), false)
+        let y = g.lent(part, r, whole.arena, max(whole.shared, FIXED), whole.tied(), false)
         if x.fields[i].inner.is_empty():
           bind_value(g!, a.fields[i].name, y)
         else:
@@ -4322,11 +4322,11 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
     g.store_int!("0", g.add!(q, 8))
   else:
     q = g.l!("call $rt_env_new(l {sym}t, l {size})")
-  var reg = 0
+  var arena = 0
   for i in 0..vs.len():
     if not borrows:
       g.take!(vs[i])
-    reg = max(reg, vs[i].reg)
+    arena = max(arena, vs[i].arena)
     let a = g.add!(q, fx.captures[i].off)
     if g.ts.kind(vs[i].t) == CAPS:
       let len = 8 * g.ts.all[vs[i].t].parts.len()
@@ -4340,8 +4340,8 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
       if g.ts.holds(c.from.t):
         uses.push!(emit.TaskUse(name: c.from.name, from: g.origin_of!(c.from.t, c.from.addr)))
     g.task_uses = uses
-  return g.lent(t, s, reg, FIXED, 0, false) if borrows
-  let v = g.val(t, s, reg)
+  return g.lent(t, s, arena, FIXED, 0, false) if borrows
+  let v = g.val(t, s, arena)
   g.temp!(v)
 
 # A body that only stops the program
@@ -4655,7 +4655,7 @@ fn after_call(g: inout Gen, r: Str, ret: Int, mem: Local) -> V:
     g.o!("hlt")
     g.die!()
     return never()
-  let v = g.val(ret, r, mem.reg)
+  let v = g.val(ret, r, mem.arena)
   g.temp!(v)
 # Makes the callee allocate in the arena of `in:`, if there is one. The result is what was there before.
 fn arena_on(g: inout Gen, a: Local) -> Str:
@@ -5023,9 +5023,9 @@ fn detach(g: inout Gen, v: sink V) -> V:
     g.store!(x.t, x.r, s)
     x.r = s
     return x
-  return v if v.reg == 0
+  return v if v.arena == 0
   var c = g.copy!(v)
-  c.reg = 0
+  c.arena = 0
   g.temp!(c)
 fn give(g: inout Gen, v: sink V, e: Expr) -> V | Error:
   match e.kind:
@@ -5377,7 +5377,7 @@ fn call(g: inout Gen, p: Prog, c: ast.Call, amp: Bool, w: Int, pos: Pos) -> V | 
   for x in rest:
     let u = x.value.kind
     if u is ast.Un and u.op == "!":
-      join_place(g!, p, u.of[0], mem.reg, x.value.pos)?
+      join_place(g!, p, u.of[0], mem.arena, x.value.pos)?
   call_in(g!, p, c.of[0], rest, mem, amp, w, pos)
 
 fn no_amp(amp: Bool, pos: Pos) -> () | Error:
@@ -5773,13 +5773,13 @@ fn still_missing(need: [Int], from: [Name?]) -> [Int]:
   out
 
 # Records that memory from an arena may end up in a place.
-fn join_place(g: inout Gen, p: Prog, e: Expr, reg: Int, pos: Pos) -> () | Error:
+fn join_place(g: inout Gen, p: Prog, e: Expr, arena: Int, pos: Pos) -> () | Error:
   let n = walk.root(e) else:
     return ()
   let t = place_type(g!, p, e)?
   let l = local_of(g!, n)?
   if l.found() and g.ts.ptr(t):
-    join(g!, l.root, reg, pos)?
+    join(g!, l.root, arena, pos)?
   ()
 
 fn call_value(g: inout Gen, p: Prog, v: V, args: [ast.Arg], mem: Local, pos: Pos) -> V | Error:
@@ -6024,7 +6024,7 @@ fn struct_method(g: inout Gen, p: Prog, f: emit.FnRef, l: Loc, b: Expr, m: Str, 
   else if changes:
     let x = place_to_pass(g!, p, b)?
     if mem.found() and g.ts.ptr(x.t):
-      join(g!, x.root, mem.reg, pos)?
+      join(g!, x.root, mem.arena, pos)?
     recv = g.val(x.t, x.addr, 0)
     done_with_place(g!, b)
   else:
@@ -6245,7 +6245,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     if g.ts.agg(t) and not g.ts.heap(t):
       c.r = g.slot_for!(t)
       g.store!(t, v.r, c.r)
-    c.reg = mem.reg
+    c.arena = mem.arena
     return g.temp!(c)
   if t == PTR and m == "add" and args.len() == 1:
     marked(m, false, amp, pos)?
@@ -6307,7 +6307,7 @@ fn builtin_method(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg
     let old = arena_on(g!, mem)
     g.copy_part!(lt, s, from)
     arena_off(g!, old)
-    let v = g.val(lt, s, mem.reg)
+    let v = g.val(lt, s, mem.arena)
     return g.temp!(v)
   return NO_METHOD if t != STR and i.kind != LIST and i.kind != SOA
   if m == "len":
@@ -6372,8 +6372,8 @@ fn push(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos) -
   let l = place_at(g!, p, b, ixs)?
   let old = arena_on(g!, mem)
   let v = keep(g!, given, l.root, a)?
-  if mem.reg > 0:
-    join(g!, l.root, mem.reg, pos)?
+  if mem.arena > 0:
+    join(g!, l.root, mem.arena, pos)?
   if rows:
     let d = g.data!()
     let sizes = g.ts.all[e].fields.map x => "l " + str(g.ts.size(x.ty))
@@ -6412,8 +6412,8 @@ fn append(g: inout Gen, p: Prog, b: Expr, t: Int, a: Expr, mem: Local, pos: Pos)
   let free = gives_away(g, given, a)
   let moves = free or given.shared == OWN or g.ts.heap(e) or g.ts.holds(e)
   let v = if moves then keep(g!, given, l.root, a)? else given
-  if mem.reg > 0:
-    join(g!, l.root, mem.reg, pos)?
+  if mem.arena > 0:
+    join(g!, l.root, mem.arena, pos)?
   g.o!("call $rt_list_append(l {l.addr}, l {v.r}, l {g.ts.size(e)}, l {Int(moves)})")
   arena_off(g!, old)
 
@@ -6459,7 +6459,7 @@ fn pop_or_get(g: inout Gen, p: Prog, l: Loc, b: Expr, m: Str, args: [ast.Arg], p
       g.store!(e, r, s)
       r = s
     g.bring_home!(e, r, x.root)
-    let made = g.val(e, r, x.reg)
+    let made = g.val(e, r, x.arena)
     v = g.temp!(made)
   else:
     v = g.read!(x.part(e, addr))
@@ -6636,7 +6636,7 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
   g.ts.check!(p, t, pos)?
   g.ts.finish!(p)
   let slot = if s.wraps and not g.ts.agg(t) then "" else g.slot_for!(t)
-  var reg = 0
+  var arena = 0
   var held = []
   for k in 0..s.fields.len():
     let x = g.ts.all[t].fields[k]
@@ -6655,14 +6655,14 @@ fn construct(g: inout Gen, p: Prog, m: Int, at: Int, name: Str, types: [Int], ar
     v = g.conv!(p, v, x.ty, pos)?
     v = g.own!(v)
     g.take!(v)
-    reg = max(reg, v.reg)
+    arena = max(arena, v.arena)
     # It stays in its register.
-    return g.val(t, v.r, reg) if s.wraps and not g.ts.agg(t)
+    return g.val(t, v.r, arena) if s.wraps and not g.ts.agg(t)
     held.append!(g.sources!(x.ty, v.r))
     g.store!(x.ty, v.r, g.add!(slot, x.off))
   if g.ts.holds(t):
     g.origin.set!(slot, [held])
-  let v = g.val(t, slot, reg)
+  let v = g.val(t, slot, arena)
   g.temp!(v)
 
 # Functions of the runtime, which the prelude calls as `__name<Result>(...)`.
@@ -7121,7 +7121,7 @@ fn builtin_call(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], mem: Local, pos
       let old = arena_on(g!, mem)
       g.o!("call $rt_show_end(l {s})")
       arena_off(g!, old)
-      let v = g.val(STR, s, mem.reg)
+      let v = g.val(STR, s, mem.arena)
       g.temp!(v)
     # The one hole in "no `cap` means pure", so it must not reach a release build.
     "dbg":
@@ -7888,12 +7888,12 @@ type Top = emit.Job | ConstUse | TestCase
 
 # Compiles one top-level function. Repeats it while variables turn out to hold shorter-lived memory than an earlier read assumed.
 fn top(g: inout Gen, p: Prog, t: Top, sym: Str) -> () | Error:
-  g.vregs = []
+  g.var_arenas = []
   let cut = g.out.len()
   let sites = g.sites.len()
   let written = g.written.len()
   while true:
-    g.vnext = 0
+    g.next_var = 0
     g.changed = false
     g.probe.seen = 0
     match t:
