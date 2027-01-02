@@ -36,7 +36,6 @@ pub struct Nfa {
     loop_: Int, // the start of a search that may skip bytes first
     groups: Int,
     places: bool,
-    unicode_words: bool,
     words: Vec<Range>,
 }
 impl Nfa {
@@ -70,19 +69,7 @@ impl Nfa {
                         i < text.n() && is_word(text[u(i)] as Int),
                     );
                 }
-                let k = n - syntax::UNICODE;
-                let before = self.before(text, i);
-                let after = self.after(text, i);
-                // Between the bytes of a character, or next to what is not UTF-8, there is no such place.
-                if k == syntax::NOT_WORD && (before == BROKEN || after == BROKEN) {
-                    return false;
-                }
-                if k == syntax::WORD_START_HALF && before == BROKEN
-                    || k == syntax::WORD_END_HALF && after == BROKEN
-                {
-                    return false;
-                }
-                fits(k, before == YES, after == YES)
+                fits_between(n, self.before(text, i), self.after(text, i))
             }
         }
     }
@@ -96,17 +83,12 @@ impl Nfa {
         if c < 128 {
             return yes(is_word(c));
         }
-        let n = if c >= 0xf0 {
-            4
-        } else if c >= 0xe0 {
-            3
+        let x = syntax::char_at(text, i);
+        if x < 0 {
+            BROKEN
         } else {
-            2
-        };
-        let Some(cs) = syntax::chars(text.cut(i, min(i + n, text.n()))) else {
-            return BROKEN;
-        };
-        yes(ranges::has(&self.words, cs[0]))
+            yes(ranges::has(&self.words, x))
+        }
     }
     // Whether one is before `i`
     fn before(&self, text: &[u8], i: Int) -> Int {
@@ -121,10 +103,12 @@ impl Nfa {
         while from > 0 && from > i - 4 && text[u(from)] as Int & 0xc0 == 0x80 {
             from -= 1;
         }
-        let Some(cs) = syntax::chars(text.cut(from, i)) else {
-            return BROKEN;
-        };
-        yes(ranges::has(&self.words, cs[cs.len() - 1]))
+        let x = syntax::char_at(text, from);
+        if x < 0 || from + syntax::size_of(x) != i {
+            BROKEN
+        } else {
+            yes(ranges::has(&self.words, x))
+        }
     }
 }
 
@@ -140,6 +124,19 @@ fn yes(b: bool) -> Int {
 }
 pub fn is_word(c: Int) -> bool {
     c >= 97 && c <= 122 || c >= 65 && c <= 90 || c >= 48 && c <= 57 || c == 95
+}
+// For the words of all alphabets. Between the bytes of a character, or next to what is not UTF-8, there is no such place.
+fn fits_between(place: Int, before: Int, after: Int) -> bool {
+    let k = place - syntax::UNICODE;
+    if k == syntax::NOT_WORD && (before == BROKEN || after == BROKEN) {
+        return false;
+    }
+    if k == syntax::WORD_START_HALF && before == BROKEN
+        || k == syntax::WORD_END_HALF && after == BROKEN
+    {
+        return false;
+    }
+    fits(k, before == YES, after == YES)
 }
 fn fits(place: Int, before: bool, after: bool) -> bool {
     match place {
@@ -170,7 +167,6 @@ impl Builder {
             loop_: 0,
             groups: 1,
             places: false,
-            unicode_words: false,
             words: vec![],
         };
         Builder {
@@ -220,7 +216,7 @@ impl Builder {
             syntax::LOOK => {
                 self.nfa.places = true;
                 if n.n >= syntax::WORD + syntax::UNICODE {
-                    self.nfa.unicode_words = true;
+                    self.nfa.words = ranges::table(b"word").unwrap_or_default();
                 }
                 self.nfa.add(State {
                     kind: PLACE,
@@ -520,9 +516,6 @@ pub fn build(tree: &Node, groups: Int, most: Int) -> Result<Nfa, TooBig> {
     nfa.start = start;
     nfa.loop_ = if only_at_start(tree) { start } else { loop_ };
     nfa.groups = groups;
-    if nfa.unicode_words {
-        nfa.words = ranges::table(b"word").unwrap_or_default();
-    }
     // Each state has room for the places of all groups while `Matcher` runs.
     if nfa.states.n() * groups > most * 50 {
         return Err(TooBig);
@@ -551,7 +544,7 @@ pub fn build_back(tree: &Node, most: Int) -> Result<Nfa, TooBig> {
 // What an entry of the table says, besides the next state
 const UNKNOWN: Int = -1;
 const DEAD: Int = -2;
-const QUIT: Int = -3; // only `groups` can decide here, because Unicode's words are more than bytes
+const ASK: Int = -3; // depends on the characters around this place, and not only on two bytes: see `look_up`
 const MATCHED: Int = -4; // a match ended before this byte. The next state's row begins at `MATCHED - entry`.
 
 // The byte before, or behind for a search that goes backwards
@@ -564,7 +557,6 @@ const FOREIGN: Int = 5; // not ASCII
 const OPEN: Int = 8; // is added in a state that is not followed up yet, see `settled`
 
 pub const NONE: Int = -1;
-pub const UNSURE: Int = -2;
 
 // Places in a text, all multiples of `apart`, and the states of the automaton from which no match ends behind them. A search that found
 // a match goes on for a longer one, and often in vain: for `.*;|a`, each `a` would take it through all of `aaaa`. Here it can stop where
@@ -743,14 +735,16 @@ pub struct Dfa {
     starts: Vec<Int>,
     seen: Vec<Int>, // by state of the `Nfa`: the round in which it was added
     round: Int,
-    foreign: bool, // whether `follow` came to a place that depends on a character outside of ASCII
+    asks: bool, // whether `follow` came to a place that depends on a character outside of ASCII
+    around: Int, // what is around that place, once it is known: `before` and `after` of the `Nfa` in one number
+    answers: HashMap<Int, Int>, // the entry for each number of an ASK and what was around it
     most: Int,
     held: Int, // how many numbers are in `sets`
     resets: Int,
     back: bool,     // goes backwards, and looks for the longest match
     remember: bool, // for many searches in one text
     dead: Dead,
-    pub stop: Int, // the byte at which `find` gave up
+    pub stop: Int, // the byte at which `quiet` ended
     near: bool,    // whether `find_line` found the last match soon
 }
 impl Dfa {
@@ -789,7 +783,9 @@ impl Dfa {
             starts: vec![-1, -1, -1, -1, -1, -1],
             seen: vec![0; n.states.len()],
             round: 0,
-            foreign: false,
+            asks: false,
+            around: -1,
+            answers: HashMap::new(),
             most: 4000,
             held: 0,
             resets: -1,
@@ -810,6 +806,7 @@ impl Dfa {
         self.resets += 1;
         self.before.clear();
         self.ids = HashMap::new();
+        self.answers.clear();
         for i in 0..6 {
             self.starts[i] = -1;
         }
@@ -867,12 +864,12 @@ impl Dfa {
                             out.push(s);
                             break;
                         }
-                        if x.count >= syntax::WORD + syntax::UNICODE
-                            && (next > 127 || before == FOREIGN)
-                        {
-                            self.foreign = true;
-                        }
-                        if !if self.back {
+                        let asks = x.count >= syntax::WORD + syntax::UNICODE
+                            && (next > 127 || before == FOREIGN);
+                        self.asks |= asks;
+                        if !if asks {
+                            fits_between(x.count, self.around / 3, self.around % 3)
+                        } else if self.back {
                             holds_back(x.count, before, next)
                         } else {
                             holds(x.count, before, next)
@@ -918,15 +915,15 @@ impl Dfa {
         let before = self.before[u(id)];
         let mut set = self.sets[u(id)].clone();
         if before >= OPEN {
-            self.foreign = false;
+            self.asks = false;
             let mut decided = vec![];
             self.round += 1;
             for s in &set {
                 self.follow(n, *s, &mut decided, true, before - OPEN, next);
             }
-            if self.foreign {
-                self.table[u(id * self.width + class)] = QUIT as i32;
-                return QUIT;
+            if self.asks && self.around < 0 {
+                self.table[u(id * self.width + class)] = ASK as i32;
+                return ASK;
             }
             set = decided;
         }
@@ -965,7 +962,9 @@ impl Dfa {
         } else {
             to * self.width
         };
-        self.table[u(id * self.width + class)] = i32::try_from(v).unwrap();
+        if self.around < 0 {
+            self.table[u(id * self.width + class)] = i32::try_from(v).unwrap();
+        }
         v
     }
 
@@ -974,25 +973,37 @@ impl Dfa {
         self.sets.n() > self.most || self.held > 1000000
     }
 
-    // What follows the state whose row begins at `row`, for a byte of this class
-    fn look_up(&mut self, n: &Nfa, row: Int, class: Int) -> Int {
-        let known = self.table[u(row + class)] as Int;
-        if known != UNKNOWN {
-            return known;
-        }
+    // What follows the state whose row begins at `row`, for a byte of this class. `i` is where that state is in the text.
+    fn look_up(&mut self, n: &Nfa, row: Int, class: Int, text: &[u8], i: Int) -> Int {
         let mut id = row / self.width;
-        if self.is_full() {
-            // Too many states: start again with an empty table that only has this one.
-            let set = self.sets[u(id)].clone();
-            let before = self.before[u(id)];
-            self.reset();
-            id = self.state(set, before);
+        let mut v = self.table[u(row + class)] as Int;
+        if v == UNKNOWN {
+            if self.is_full() {
+                // Too many states: start again with an empty table that only has this one.
+                let set = self.sets[u(id)].clone();
+                let before = self.before[u(id)];
+                self.reset();
+                id = self.state(set, before);
+            }
+            v = self.entry(n, id, class);
         }
-        self.entry(n, id, class)
+        if v != ASK {
+            return v;
+        }
+        let around = n.before(text, i) * 3 + n.after(text, i);
+        let key = (id * self.width + class) * 9 + around;
+        if let Some(known) = self.answers.get(&key) {
+            return *known;
+        }
+        self.around = around;
+        v = self.entry(n, id, class);
+        self.around = -1;
+        self.answers.insert(key, v);
+        v
     }
 
     // Where the first match from `from` on ends: the shortest one if `early`, and the one that `groups` would find otherwise. NONE if there
-    // is none, and UNSURE if only `groups` can tell: then `stop` says how far it is certain that nothing matched.
+    // is none.
     pub fn find(&mut self, n: &Nfa, text: &[u8], from: Int, early: bool, anchored: bool) -> Int {
         if self.is_full() {
             self.reset();
@@ -1059,11 +1070,7 @@ impl Dfa {
             } else {
                 width - 1
             };
-            let next = self.look_up(n, state, class);
-            if next == QUIT {
-                self.stop = i;
-                return UNSURE;
-            }
+            let next = self.look_up(n, state, class, text, i);
             state = next;
             if next <= MATCHED {
                 last = i;
@@ -1090,7 +1097,7 @@ impl Dfa {
         } else {
             self.find_far(n, text, from)
         };
-        self.near = e != NONE && if e == UNSURE { self.stop } else { e } - from < LANE;
+        self.near = e != NONE && e - from < LANE;
         e
     }
     fn find_far(&mut self, n: &Nfa, text: &[u8], from: Int) -> Int {
@@ -1129,9 +1136,6 @@ impl Dfa {
                 }
                 if v <= MATCHED {
                     return self.stop;
-                }
-                if v == QUIT {
-                    return UNSURE;
                 }
                 let before = bytes::rfind(text.cut(start, self.stop), 10);
                 return self.find(
@@ -1179,10 +1183,10 @@ impl Dfa {
             let entry_b = state_b.wrapping_add(self.classes[b[u(i)] as usize] as Int);
             state_a = self.table[u(entry_a)] as Int;
             state_b = self.table[u(entry_b)] as Int;
-            if state_a | state_b < 0 {
+            if state_a < 0 || state_b < 0 {
                 state_a = self.next(n, entry_a);
                 state_b = self.next(n, entry_b);
-                if state_a | state_b < 0 {
+                if state_a < 0 || state_b < 0 {
                     // The states before this byte are where the rows of the table begin.
                     state_a = entry_a - entry_a % self.width;
                     state_b = entry_b - entry_b % self.width;
@@ -1193,10 +1197,10 @@ impl Dfa {
             let entry_d = state_d.wrapping_add(self.classes[d[u(i)] as usize] as Int);
             state_c = self.table[u(entry_c)] as Int;
             state_d = self.table[u(entry_d)] as Int;
-            if state_c | state_d < 0 {
+            if state_c < 0 || state_d < 0 {
                 state_c = self.next(n, entry_c);
                 state_d = self.next(n, entry_d);
-                if state_c | state_d < 0 {
+                if state_c < 0 || state_d < 0 {
                     state_c = entry_c - entry_c % self.width;
                     state_d = entry_d - entry_d % self.width;
                     more = 1;
@@ -1235,7 +1239,7 @@ impl Dfa {
         }
     }
 
-    // Where the longest match that ends at `end` starts, but not before `least`. NONE and UNSURE are as for `find`.
+    // Where the longest match that ends at `end` starts, but not before `least`. NONE is as for `find`.
     pub fn find_back(&mut self, n: &Nfa, text: &[u8], end: Int, least: Int) -> Int {
         if self.is_full() {
             self.reset();
@@ -1254,7 +1258,8 @@ impl Dfa {
         let mut i = end;
         loop {
             while i > least {
-                let next = self.table[u(state + self.classes[text[u(i - 1)] as usize] as Int)] as Int;
+                let next =
+                    self.table[u(state + self.classes[text[u(i - 1)] as usize] as Int)] as Int;
                 if next > 0 {
                     state = next;
                 } else {
@@ -1271,10 +1276,7 @@ impl Dfa {
             } else {
                 width - 1
             };
-            let next = self.look_up(n, state, class);
-            if next == QUIT {
-                return UNSURE;
-            }
+            let next = self.look_up(n, state, class, text, i);
             state = next;
             if next <= MATCHED {
                 last = i;

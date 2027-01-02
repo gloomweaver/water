@@ -123,38 +123,57 @@ pub fn chars(s: &[u8]) -> Option<Vec<Int>> {
     let mut out = vec![];
     let mut i = 0;
     while i < s.n() {
-        let c = s[u(i)] as Int;
-        let n = if c < 0x80 {
-            1
-        } else if c >= 0xc2 && c < 0xe0 {
-            2
-        } else if c >= 0xe0 && c < 0xf0 {
-            3
-        } else if c >= 0xf0 && c < 0xf5 {
-            4
-        } else {
-            0
-        };
-        if n == 0 || i + n > s.n() {
+        let c = char_at(s, i);
+        if c < 0 {
             return None;
         }
-        let mut x = if n == 1 { c } else { c & (0x7f >> n) };
-        for k in 1..n {
-            let d = s[u(i + k)] as Int;
-            if d & 0xc0 != 0x80 {
-                return None;
-            }
-            x = x << 6 | d & 0x3f;
-        }
-        if n == 3 && (x < 0x800 || x >= 0xd800 && x < 0xe000)
-            || n == 4 && (x < 0x10000 || x > ranges::MAX)
-        {
-            return None;
-        }
-        out.push(x);
-        i += n;
+        out.push(c);
+        i += size_of(c);
     }
     Some(out)
+}
+// The character that begins at `i`, or -1 if none does
+pub fn char_at(s: &[u8], i: Int) -> Int {
+    let c = s[u(i)] as Int;
+    let n = if c < 0x80 {
+        1
+    } else if c >= 0xc2 && c < 0xe0 {
+        2
+    } else if c >= 0xe0 && c < 0xf0 {
+        3
+    } else if c >= 0xf0 && c < 0xf5 {
+        4
+    } else {
+        0
+    };
+    if n == 0 || i + n > s.n() {
+        return -1;
+    }
+    let mut x = if n == 1 { c } else { c & (0x7f >> n) };
+    for k in 1..n {
+        let d = s[u(i + k)] as Int;
+        if d & 0xc0 != 0x80 {
+            return -1;
+        }
+        x = x << 6 | d & 0x3f;
+    }
+    if n != size_of(x) || x >= 0xd800 && x < 0xe000 || x > ranges::MAX {
+        -1
+    } else {
+        x
+    }
+}
+// How many bytes it has
+pub fn size_of(c: Int) -> Int {
+    if c < 0x80 {
+        1
+    } else if c < 0x800 {
+        2
+    } else if c < 0x10000 {
+        3
+    } else {
+        4
+    }
 }
 
 pub fn utf8(c: Int) -> Str {
