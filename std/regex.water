@@ -420,31 +420,28 @@ struct Plan:
       w.slots = w.matcher[0].find!(self.nfa, text, w.from, w.to, true)
     true
 
-  # The groups of a short match, one way after the other. No state is visited twice at the same place. This reads the automaton where it
-  # is, in `code`, and so is several times faster than `Matcher` for a single match.
+  # The groups of a short match, one way after the other. No fork is visited twice at the same place, so each way ends. This reads the
+  # automaton where it is, in `code`, and so is several times faster than `Matcher` for a single match.
   fn follow(self, code: Str, w: inout Work, text: Str):
     let steps = self.at + self.states * 5
     let from = w.from
     let end = w.to
-    var seen: [Int] = []
+    w.seen.clear!()
     for _ in 0..self.states * (end - from + 1) / 64 + 1:
-      seen.push!(0)
-    var slots: [Int] = []
+      w.seen.push!(0)
+    w.slots.clear!()
     for _ in 0..self.groups * 2:
-      slots.push!(-1)
-    # What is still to try: a state and its place in one number, or a slot to put back, as its old value and then -1 - its number
-    var todo = [from << 16 | get4(code, 22 * 4)]
-    while todo.len() > 0:
-      let next = todo.pop!() ?? 0
+      w.slots.push!(-1)
+    w.todo.clear!()
+    w.todo.push!(from << 16 | get4(code, 22 * 4))
+    while w.todo.len() > 0:
+      let next = w.todo.pop!() ?? 0
       if next < 0:
-        slots[-1 - next] = todo.pop!() ?? -1
+        w.slots[-1 - next] = w.todo.pop!() ?? -1
         continue
       var s = next & 0xffff
       var i = next >> 16
       while true:
-        let bit = s * (end - from + 1) + i - from
-        break if seen[bit / 64] >> (bit & 63) & 1 != 0
-        seen[bit / 64] |= 1 << (bit & 63)
         let at = self.at + s * 5
         let state = code[at..at + 5]
         let first = get2(state, 1)
@@ -461,18 +458,20 @@ struct Plan:
             s = get2(code, k + 2)
             i += 1
           engine.SPLIT:
-            todo.push!(i << 16 | count)
+            let bit = s * (end - from + 1) + i - from
+            break if w.seen[bit / 64] >> (bit & 63) & 1 != 0
+            w.seen[bit / 64] |= 1 << (bit & 63)
+            w.todo.push!(i << 16 | count)
             s = first
           engine.PLACE:
             break if not self.nfa.holds(count, text, i)
             s = first
           engine.SAVE:
-            todo.push!(slots[count])
-            todo.push!(-1 - count)
-            slots[count] = i
+            w.todo.push!(w.slots[count])
+            w.todo.push!(-1 - count)
+            w.slots[count] = i
             s = first
           _:
-            w.slots = slots
             return
 
   # Whether the text that each match contains comes from `from` on. It is looked for only once.
@@ -523,6 +522,10 @@ struct Work:
   from: Int = -1  # the match
   to: Int = -1
   slots: [Int] = []
+  # For `follow`: a bit for each state and place that it has seen, and what is still to try. That is a state and its place in one number,
+  # or a slot to put back, as its old value and then -1 - its number.
+  seen: [Int] = []
+  todo: [Int] = []
   needle: Int = -1  # where it is next, or behind the text
   tries: Int = 0  # how often one of several words was looked for, and how far away it was
   passed: Int = 0
