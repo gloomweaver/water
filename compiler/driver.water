@@ -191,6 +191,7 @@ struct Loader:
   modules: [Str] = []
   values: Bool = false  # whether an editor asks for the types of all values
   lists_needs: Bool = false  # for `check --needs`
+  any_water: Bool = false  # whether a project for another version of Water is fine
   needs: Str = ""
   changed: Str = ""  # what libraries need now and did not before
   found: [record.Lib] = []  # what the functions of libraries need
@@ -331,6 +332,8 @@ fn read_project(l: inout Loader, dir: Str, values: [manifest.Value], sys: cap Sy
     let file = add_source(l!, dir + PROJECT, "")
     return fail("E136", Pos(file: file, line: 1, col: 1), e.msg)
   let file = add_source(l!, dir + PROJECT, s)
+  if not l.any_water:
+    manifest.check_water(s, file, files.VERSION)?
   manifest.read(dir + PROJECT, dir, s, file, values)
 fn add_module(l: inout Loader, m: sink prog.Module, items: sink [ast.Item], file: Int, own: sink Macros):
   l.p.mods.push!(m)
@@ -366,6 +369,10 @@ struct Main:
 fn tests_in() -> [Str] | IoError:
   let dir = project_dir("") else:
     return IoError(msg: "name a file; there is no {PROJECT} here or above")
+  # An error in it holds for all of them.
+  var l = Loader(flags: [], limit: 0.s)
+  let _ = read_project(l!, dir, []) else(e):
+    return IoError(msg: l.show(e))
   var all: [Str] = []
   add_files(dir, 0, all!)
   var out: [Str] = []
@@ -449,7 +456,7 @@ fn config_of(l: inout Loader) -> [json.Member] | Error:
   var macros: [json.Member] = []
   for x in its.macros:
     macros.push!(json.Member(key: x.name, value: texts(gen.allowed(g!, l.p, "macro " + x.name)?)))
-  var out = [member("path", its.path), member("name", its.name), member("version", its.version), member("main", its.main)]
+  var out = [member("path", its.path), member("name", its.name), member("version", its.version), member("water", its.water), member("main", its.main)]
   out.push!(json.Member(key: "values", value: json.Json(value: its.values.map v => member(v.name, v.text))))
   out.push!(json.Member(key: "deny", value: texts(l.p.deny)))
   out.push!(json.Member(key: "app", value: app))
@@ -1422,7 +1429,7 @@ fn tidier(home: Home, name: Str, open: Map<Str, Str>, limit: Duration) -> Tidier
   while home.text.contains(macro_):
     macro_ += "_"
   let text = home.text + "\n\nmacro {macro_}(block):\n  let text: Str = {name}(block.text())\n  quote:\n    $text\n"
-  var l = loader([], limit)
+  var l = loader([ANY_WATER], limit)
   l.host.open = open
   l.host.open.set!(home.path, text)
   let core = files.library("").expect("the prelude")
@@ -1814,6 +1821,7 @@ fn loader(flags: [Str], limit: Duration) -> Loader:
   l.p.open = flags.contains("--no-handrails")
   l.p.unlocked = l.p.unlocked or l.p.open
   l.lists_needs = flags.contains("--needs")
+  l.any_water = flags.contains(ANY_WATER)
   l.p.live = flags.contains("--live")
   l.p.unproved = flags.contains("--no-proofs")
   l.p.strict = flags.contains("--require-proofs")
@@ -1826,6 +1834,8 @@ fn loader(flags: [Str], limit: Duration) -> Loader:
   l
 # How long one test may take, in seconds
 const TIMEOUT = "--timeout="
+# What `water migrate` and `water fmt` ask for. Nobody can give it on the command line.
+const ANY_WATER = "--any-water"
 fn is_c_flag(a: Str) -> Bool:
   a.starts_with("-l") or a.starts_with("-L") or a.starts_with("-I")
 fn is_link_flag(a: Str) -> Bool:

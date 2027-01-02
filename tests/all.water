@@ -61,6 +61,7 @@ fn all(set: Setup, sys: cap System) -> Int | Fail:
       for c in cases(sys.fs.read(f)?):
         jobs.push!(Job(kind: "migrate", name: "{path.name(f)}: {c.name}", src: c.src.replace("␍", "\r"), want: c.want.replace("␍", "\r")))
     jobs.push!(Job(kind: "steps from old versions", name: "`water migrate` knows the version before this one"))
+    jobs.push!(Job(kind: "another water", name: "a project for another version of Water"))
     jobs.push!(Job(kind: "a file of two programs", name: "`water migrate` repairs it once"))
   if wanted(parts, "session"):
     in_memory(jobs!)?
@@ -271,6 +272,7 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
     "check" -> check(j, set, w)
     "migrate" -> migrated(j, set, w)
     "steps from old versions" -> knows_last(set)
+    "another water" -> another_water(set)
     "a file of two programs" -> of_two(set)
     "lint" -> lint(j, set, w)
     "init" -> init(set)
@@ -339,6 +341,9 @@ fn run(j: Job, set: Setup, w: Int) -> Str:
 fn differs(want: Str, got: Str, err: Str) -> Str:
   if want == got then "" else "  want {want}\n  got  {got}\n{err}"
 
+# The version of the compiler, such as `0.7.1`
+fn version(set: Setup, proc: cap Proc) -> Str | Fail:
+  water(set, [], ["--version"], "")?.out.trim().split(" ")[1]
 # The compiler with these variables set
 fn water(set: Setup, vars: [Str], args: [Str], input: Str, proc: cap Proc) -> Output | Fail:
   proc.execute(Command(words: [set.water, ..args], input: input, env: ["WATER_VERIFY=1", ..vars]))
@@ -547,6 +552,8 @@ fn migrated(j: Job, set: Setup, w: Int, sys: cap System) -> Str | Fail:
 fn of_two(set: Setup, sys: cap System) -> Str | Fail:
   let dir = set.dir + "/two"
   path.make_dirs(dir + "/.git")?
+  # A project for an older Water is what it is for.
+  sys.fs.write(dir + "/project.water", "project:\n  water: \"0.6.0\"\n")?
   let took = "fn took(clock: cap Clock) -> Int:\n  clock.monotonic()"
   sys.fs.write(dir + "/took.water", took + "\n")?
   sys.fs.write(dir + "/more.water", "const N = 1\n")?
@@ -554,9 +561,51 @@ fn of_two(set: Setup, sys: cap System) -> Str | Fail:
   sys.fs.write(dir + "/b.water", "import more\nimport took\n\nfn main(io: cap Stdio, clock: cap Clock):\n  io.print(str(took.took() + more.N))\n")?
   let o = sys.proc.execute(Command(words: [set.water, "migrate", "0.6", "--write", "a.water", "b.water", "took.water"], dir: dir))?
   differs(took + " / 1.ns\n", sys.fs.read(dir + "/took.water")?, o.err + o.out)
+# `water` of project.water: this version, and older and newer ones, for the program and for a library
+fn another_water(set: Setup, sys: cap System) -> Str | Fail:
+  let dir = set.dir + "/another"
+  path.make_dirs(dir + "/.git")?
+  path.make_dirs(dir + "/libs/words")?
+  let now = version(set)?
+  let n = now.split(".")
+  let old = "{n[0]}.6.0"
+  let newer = "{n[0]}.{n[1]}.{(n[2].parse_int() ?? 0) + 1}"
+  let hint = "`water migrate {n[0]}.6` shows what to change in the code; then write `\"{now}\"` here"
+  let needs_old = "project.water:2:3: error[E136]: this needs Water {old} or a later {n[0]}.6.x, and you have {now}. {hint}\n"
+  let needs_newer = "project.water:2:3: error[E136]: this needs Water {newer} or a later {n[0]}.{n[1]}.x, and you have {now}\n"
+  let code = "import words\n\nfn grow(s: inout Str):\n  s += words.more()\n\nfn main(io: cap Stdio):\n  var s = \"a\"\n  grow(s!)\n  io.print(s)\n"
+  sys.fs.write(dir + "/main.water", code + "\ntest \"grows\":\n  assert(words.more() == \"b\")\n")?
+  sys.fs.write(dir + "/more.water", "test \"another file\":\n  ()\n")?
+  sys.fs.write(dir + "/libs/words/words.water", "fn more() -> Str:\n  \"b\"\n")?
+  # The version of the program, that of the library, more lines, the command, and what it says
+  for c in [
+    [now, now, "", "run", "ab\n"],
+    [old, now, "", "run", needs_old],
+    [old, now, "", "check main.water", needs_old],
+    [old, now, "", "lint project.water", needs_old],
+    [old, now, "", "test", needs_old],
+    [old, now, "", "fetch", needs_old],
+    [newer, now, "", "build", needs_newer],
+    # Before anything else that is wrong in the file
+    [newer, now, "  color: 1\nthings:\n  a: 1\n", "check", needs_newer],
+    [now, old, "", "run", "libs/words/" + needs_old],
+    # The way out, and what does not compile the project
+    [old, old, "", "migrate {n[0]}.6", "nothing to change in 3 files\n"],
+    [old, old, "", "fmt --check main.water", ""],
+    [old, old, "", "--version", "water {now}\n"]
+  ]:
+    sys.fs.write(dir + "/project.water", "project:\n  water: \"{c[0]}\"\n  main: \"main.water\"\n{c[2]}libs:\n  words:\n    version: \"1\"\n")?
+    sys.fs.write(dir + "/libs/words/project.water", "project:\n  water: \"{c[1]}\"\n  version: \"1\"\n  main: \"words.water\"\n")?
+    let o = water_in(dir, set, c[3].split(" "))?
+    # It also notes that it wrote down what the library needs.
+    let got = if o.code == 0 then o.out else o.out + o.err
+    # Behind an error stands its line.
+    let same = if c[4].contains("error[") then got.starts_with(c[4]) and got.split("error[").len() == 2 and o.code != 0 else got == c[4] and o.code == 0
+    return "  {c[3]}, for {c[0]} with a library for {c[1]}: code {o.code}\n  want {c[4]}\n  got  {got}" if not same
+  ""
 # Each version that can break programs says what to change, also if that is nothing. See compiler/migrate.water.
 fn knows_last(set: Setup, sys: cap System) -> Str | Fail:
-  let now = water(set, [], ["--version"], "")?.out.trim().split(" ")[1].split(".")
+  let now = version(set)?.split(".")
   let last = "{now[0]}.{(now[1].parse_int() ?? 0) - 1}"
   let file = set.dir + "/last.water"
   sys.fs.write(file, "fn main():\n  ()\n")?
@@ -1623,7 +1672,7 @@ fn with_address(set: Setup, sys: cap System) -> Str | Fail:
     ["fetch https://example.com/wrong", "broken on purpose"],
     ["run main.water", "there is no `calc.h`"],
     ["fetch https://example.com/calc", "calc: the newest release is v1.10\n"],
-    ["read", "project:\n  name: \"with-address\"\n  version: \"0.1.0\"\n  main: \"main.water\"\n\nc_libs:\n  calc:\n    git: \"https://example.com/calc\"\n    rev: \""],
+    ["read", "project:\n  name: \"with-address\"\n  version: \"0.1.0\"\n  water: \"{version(set)?}\"\n  main: \"main.water\"\n\nc_libs:\n  calc:\n    git: \"https://example.com/calc\"\n    rev: \""],
     ["read", "\"  # v1.10\n{entry}"],
     ["run", "121\n"],
     ["fetch https://example.com/calc", "`calc` is already in project.water, with v1.10\n"],

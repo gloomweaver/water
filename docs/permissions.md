@@ -171,6 +171,7 @@ impl Mailer for SmtpMailer:
 project:
   name: "my_app"
   version: "0.1.0"
+  water: "0.7.1"
   main: "src/main.water"
 
 let assets = env("ASSETS_DIR", default: "assets")
@@ -210,6 +211,7 @@ fmt:
 
 The file is optional, stands in the project's top folder, and **is data that never runs**. Anything but the above is an error. The compiler looks for it from the main file upwards.
 
+* **`water`:** the version of Water that the project is written for. This one and later ones with the same minor version can compile it: `"0.7.1"` allows all 0.7.x from 0.7.1 on, but not 0.8.0, because a new minor version may break code. With any other, `build`, `run`, `check` and the like stop with an error that names both versions. If yours is newer, [`water migrate`](details.md#code-of-an-older-version) shows what to change; then write the new version here. `water migrate` and `water fmt` work with every version. The line is optional, and `water init` writes it. A library can have one too, which counts in the same way.
 * **`app`:** what the program may do. Without it, `main` gets what it asks for. With it, everything `main` asks for has to be in the list, and gets the limits from there.
 * **`bins`:** more programs of the project. `water run --bin worker` starts this one, and `build`, `check`, `test` and `ir` take `--bin` too. Each has a `main` and `caps` of its own; without `caps`, those of `app` hold. They belong to the file, so `water run src/worker.water` has them as well. The program gets the name of its entry, which can have `-` in it, as in `shop-worker`. What stands after `--` goes to the program: `water run --bin worker -- --verbose`.
 * **`libs`:** A library is a folder `libs/NAME/` with a `project.water` of its own; nothing is downloaded. Its version has to begin with the one that is written here. `import stripe` loads its `main`, and `import stripe.schema` the file `schema.water` next to that. The libraries of a library are in `libs/` of the project too.

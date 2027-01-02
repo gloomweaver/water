@@ -5,6 +5,8 @@ breaks none.
 
 ## Unreleased
 
+* **`water: "0.7.1"` in `project:` of `project.water`** says which Water the project is written for: this version or a later one with the same minor version. Any other stops with an error that names both, and
+  points to `water migrate` if yours is newer. The line is optional, and `water init` writes it. Water 0.7.1 and older ones do not know it. See [docs/permissions.md](docs/permissions.md#projectwater).
 * `water fmt` leaves a call alone whose function has a `then` or `else` without an `if`. Before, formatting such a mistake a second time changed it again.
 
 ## 0.7.1

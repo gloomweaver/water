@@ -55,6 +55,7 @@ struct Project:
   dir: Str = ""  # its folder, with a slash at the end unless it is empty
   name: Str = ""
   version: Str = ""
+  water: Str = ""  # the version of Water that it needs, or empty
   main: Str = ""
   values: [Value] = []
   names: [ast.Bundle] = []
@@ -109,10 +110,13 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value]) -> Project | 
               out.name = s
             "version":
               out.version = s
+            "water":
+              return bad(x.name.pos, "`water` needs the whole version that the project is written for, such as `\"0.7.1\"`") if release(s) is None
+              out.water = s
             "main":
               out.main = s
             _:
-              return bad(x.name.pos, "a project has `name`, `version` and `main`, not `{x.name.text}`")
+              return bad(x.name.pos, "a project has `name`, `version`, `water` and `main`, not `{x.name.text}`")
       "app":
         return bad(pos, "`app` stands here twice") if out.app.has_value()
         out.app = entry("app", pos, section(g, false)?, "app", out.values)?
@@ -147,6 +151,38 @@ fn read(path: Str, dir: Str, text: Str, file: Int, local: [Value]) -> Project | 
       _:
         return bad(pos, "this file has `project:`, `app:`, `bins:`, `libs:`, `c_libs:`, `macros:`, `tests:`, `fmt:`, `let` and `cap`, not `{ks[0].text}`")
   distinct(out)?
+  out
+
+# Whether the project works with the version `have` of Water. This looks at nothing else, because a file for another version can have
+# things that are not known here.
+fn check_water(text: Str, file: Int, have: Str) -> () | Error:
+  for g in reader.read(text, file)?.kids:
+    continue if g.kids[0].text != "project" or g.kids.len() != 2
+    for x in g.kids[1].kids:
+      if x.kids.len() == 3 and x.kids[0].text == "water" and x.kids[2].kind == reader.STR:
+        let why = other_water(reader.unescape(x.kids[2].text), have)
+        return bad(x.kids[0].pos, why) if why != ""
+  ()
+# Why a project that needs the version `want` does not work with `have`, or an empty text. Only a new minor version can break code.
+fn other_water(want: Str, have: Str) -> Str:
+  let w = release(want) else:
+    return ""  # `read` says what is wrong with it
+  let h = release(have).expect("a version")
+  return "" if w[0] == h[0] and w[1] == h[1] and w[2] <= h[2]
+  let minor = "{w[0]}.{w[1]}"
+  let newer = h[0] > w[0] or h[0] == w[0] and h[1] > w[1]
+  let hint = if newer then ". `water migrate {minor}` shows what to change in the code; then write `\"{have}\"` here" else ""
+  "this needs Water {want} or a later {minor}.x, and you have {have}{hint}"
+# The three numbers of a version such as `0.7.1`
+fn release(s: Str) -> [Int]?:
+  let parts = s.split(".")
+  return None if parts.len() != 3
+  var out: [Int] = []
+  for p in parts:
+    let n = p.parse_int() else:
+      return None
+    return None if str(n) != p or n < 0
+    out.push!(n)
   out
 
 # Only `fmt:`, so that `water fmt` also works while something else in the file is wrong
@@ -527,3 +563,15 @@ fn is_name(s: Str) -> Bool:
 # Whether the version of a library is the one that the project wants, or a later one with the same beginning
 fn is_version(have: Str, want: Str) -> Bool:
   want == "" or have == want or have.starts_with(want + ".")
+
+test "which Water a project works with":
+  for have in ["0.7.1", "0.7.2", "0.7.10"]:
+    assert(other_water("0.7.1", have) == "")
+  for have in ["0.7.0", "0.6.9"]:
+    assert(other_water("0.7.1", have) == "this needs Water 0.7.1 or a later 0.7.x, and you have {have}")
+  for have in ["0.8.0", "0.10.0", "1.0.0", "1.7.1"]:
+    assert(other_water("0.7.1", have).contains("`water migrate 0.7`"))
+test "what is a version":
+  assert(release("0.7.10") == [0, 7, 10])
+  for s in ["", "0.7", "0.7.1.2", "v0.7.1", "0.7.x", "0.7.-1", "0.07.1", "0.7.1 ", "0..1"]:
+    assert(release(s) is None)
