@@ -274,6 +274,14 @@ int rt_macro_serve(void **fns) {
 }
 void rt_ct_begin(void) { sn = 0; w32(0); }
 void rt_ct_end(void) { ct_send(); }
+// As in runtime/rt.c
+typedef struct Kept { struct Kept *next; int64_t at; } Kept;
+void *rt_ct_value(int64_t at, void (*compute)(void *), int64_t size) {
+  static Kept *all;
+  for (Kept *k = all; k; k = k->next) if (k->at == at) return k + 1;
+  Arena *arena = rt_arena_set(0); Kept *k = malloc(sizeof *k + size); if (!k) die_oom();
+  compute(k + 1); rt_arena_set(arena); k->at = at; k->next = all; all = k; return k + 1;
+}
 int rt_consts_serve(void (**fns)(void), int64_t n) {
   ct_start();
   for (int64_t i = 0; i < n; i++) { call_line = i; fns[i](); }
