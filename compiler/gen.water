@@ -2680,8 +2680,8 @@ fn calls(e: Expr) -> Bool:
       let n = c.of[0].kind
       not (n is Name and is_big(n.s)) or c.args.any(a => calls(a.value))
     _ -> true
-# The value of a constant that takes functions of Water to compute, or None for one without them. The first time, it becomes a function of its own,
-# and the output is a program that runs it. The second time, the result is known.
+# The value of a constant that takes functions of Water to compute, or None for one without them. It becomes a function of its own, and the output is a
+# program that runs it. Code that uses the value finds it at `$value_` with the number of the constant, where `with_constants` puts it.
 fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
   let key = "const " + str(at)
   if g.results.has(key):
@@ -2720,12 +2720,11 @@ fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
     g.dump_part!(made, s)
     g.o!("call $rt_ct_end()")
     g.end_unit!(sym + "s", "")
+    # Another constant may need this one before its value is there, see `ir.computing`.
+    g.out += "function l $value_{at}() {{\n@start\n\t%r =l call $rt_ct_value(l {at}, l {sym}, l {n})\n\tret %r\n}}\n"
     g.sites.push!(emit.Site(key: key, ty: made, pos: c.value.pos, sym: sym))
-  # Another constant may need this one, so this computes the value as well.
-  let s = g.slot!(n)
-  g.o!("call {sym}(l {s})")
-  let r = g.load!(made, s)
-  g.temp!(V(t: made, r: r))
+  let r = g.load!(made, g.l!("copy $value_{at}"))
+  g.lent(made, r, 0, FIXED, 0, false)
 
 # ---- compile time
 
@@ -8831,22 +8830,35 @@ fn main_program(g: inout Gen, p: Prog, f: emit.FnRef) -> () | Error:
 fn output(g: inout Gen, p: Prog) -> Output | Error:
   tasks.check(g!)?
   return Output(ir: "", sites: []) if g.notes.on
-  if not g.sites.is_empty():
-    # One that needs itself through a function would never end.
-    for s in g.sites:
-      if ir.reaches(g.out, s.sym, "$const_" + s.key[6..]):
-        return fail("E116", s.pos, "this constant depends on itself: a function that computes it uses it")
-    # Swap the entry point for one that computes the constants. Without `export`, `reachable` leaves out the old one and all that only it uses.
-    g.out = g.out.replace("export function w $water_main()", "function w $unused_main()")
-    var list = ""
-    for s in g.sites:
-      list += "l {s.sym}s, "
-    let n = str(g.sites.len())
-    g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
-    let locked = lock(g!, p, [], "macro ")?
-    serve(g!, locked, "call $rt_consts_serve(l $sites, l {n})")
-  if g.sites.is_empty() and g.probe.step == emit.BUILDS:
-    probe_program(g!, p)?
+  if g.sites.is_empty():
+    if g.probe.step == emit.BUILDS:
+      probe_program(g!, p)?
+    return complete(g!)
+  # A program that computes the constants: the same code with another entry point
+  let whole = g.out
+  var list = ""
+  for s in g.sites:
+    list += "l {s.sym}s, "
+  let n = str(g.sites.len())
+  g.out += "data $sites = align 8 {{ {list}l 0 }}\n"
+  let locked = lock(g!, p, [], "macro ")?
+  serve(g!, locked, "call $rt_consts_serve(l $sites, l {n})")
+  var out = complete(g!)
+  g.out = whole
+  # One that needs itself through a function would never end.
+  for s in g.sites:
+    if ir.reaches(out.ir, s.sym, "$const_" + s.key[6..]):
+      return fail("E116", s.pos, "this constant depends on itself: a function that computes it uses it")
+  out.ir = ir.computing(out.ir)
+  out
+# The program itself, when its constants are known
+fn with_constants(g: inout Gen, results: Map<Str, emit.Result>) -> Output:
+  for s in g.sites:
+    let at = g.static_data!(s.ty, results[s.key].bytes)
+    g.out += "data $value_{s.key[6..]} = align 8 {{ {at}b 0 }}\n"
+  g.sites = []
+  complete(g!)
+fn complete(g: inout Gen) -> Output:
   let seen = debug.lines(g!)
   var code = seen + ir.reachable(g.cdefs + g.out)
   var first = ""

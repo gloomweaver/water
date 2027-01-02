@@ -4273,6 +4273,17 @@ void rt_take_list(List *l, int64_t size) {
 void rt_take_up(void) { here()->took_depth_--; }
 void rt_ct_begin(void) { sn = 0; w32(0); }
 void rt_ct_end(void) { ct_send(); }
+// The value of a constant that another one uses. It is computed once, outside of every arena and `catch`, because it stays.
+typedef struct Kept { struct Kept *next; int64_t at; } Kept;
+void *rt_ct_value(int64_t at, void (*compute)(void *), int64_t size) {
+  static _Atomic(Kept *) all;
+  for (Kept *k = all; k; k = k->next) if (k->at == at) return k + 1;
+  Arena *arena = rt_arena_set(0); Side side = side_to(0);
+  Kept *k = malloc(sizeof *k + size); if (!k) die_oom();
+  compute(k + 1); side_back(side); rt_arena_set(arena);
+  k->at = at; k->next = all; while (!atomic_compare_exchange_weak(&all, &k->next, k));
+  return k + 1;
+}
 int rt_consts_serve(void (**fns)(void), int64_t n) {
   ct_start();
   for (int64_t i = 0; i < n; i++) { call_line = i; fns[i](); }
