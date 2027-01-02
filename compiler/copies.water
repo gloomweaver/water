@@ -12,17 +12,17 @@ type Expr = ast.Expr
 type Name = ast.Name
 type Pos = ast.Pos
 type Gen = emit.Gen
-type V = emit.V
+type Value = emit.Value
 
 # `v` is the value of `e`, which something is about to keep, and nothing can give it away.
-fn note(g: inout Gen, v: V, e: Expr):
-  if g.watches and v.shared != emit.OWN and g.ts.heap(v.t) and not is_handle(g, v.t):
+fn note(g: inout Gen, v: Value, e: Expr):
+  if g.watches and v.shared != emit.OWN and g.ts.heap(v.ty) and not is_handle(g, v.ty):
     note_in(g!, v, e)
 # A copy of a channel or a lock is only one more handle, and so is one of an `Arc`.
 fn is_handle(g: Gen, t: Int) -> Bool:
   g.ts.kind(t) == types.CHAN or g.ts.kind(t) == types.STRUCT and g.ts.all[t].id == "::Arc"
 
-fn note_in(g: inout Gen, v: V, e: Expr):
+fn note_in(g: inout Gen, v: Value, e: Expr):
   match e.kind:
     # The branch that gives the value says more.
     b: ast.Bin if b.op == "??" -> note_in(g!, v, b.sides[0])
@@ -42,7 +42,7 @@ fn note_in(g: inout Gen, v: V, e: Expr):
         add(g!, v, e, n, false)
     # What stands in the program itself
     _ -> ()
-fn last(g: inout Gen, v: V, b: [ast.Stmt]):
+fn last(g: inout Gen, v: Value, b: [ast.Stmt]):
   if not b.is_empty():
     let e = b[b.len() - 1].kind
     if e is Expr:
@@ -60,13 +60,13 @@ fn owner(e: Expr) -> Name?:
     t: ast.Try -> owner(t.of[0])
     _ -> None
 
-fn add(g: inout Gen, v: V, e: Expr, n: Name, kept: Bool):
+fn add(g: inout Gen, v: Value, e: Expr, n: Name, kept: Bool):
   # What a macro made has no place of its own.
   return if n.mark != 0 or e.pos.line < 1 or n.pos.line < 1
   let k = g.fs[g.top].loops.len()
   let same = g.fs[g.top].loops.map l => repeats(g, e, l)
   let grows = g.fs[g.top].loops.any(l => walk.changes_place(l.body, e))
-  g.copied.push!(emit.Copied(pos: e.pos, end: ends_at(e), what: text(e), why: why(g, e, n), t: v.t, loops: k, same: same, grows: grows, kept: kept))
+  g.copied.push!(emit.Copied(pos: e.pos, end: ends_at(e), what: text(e), why: why(g, e, n), t: v.ty, loops: k, same: same, grows: grows, kept: kept))
 # The place of the node that only this value ends with
 fn ends_at(e: Expr) -> Pos:
   match e.kind:
@@ -96,8 +96,8 @@ fn is_range(e: Expr) -> Bool:
     _ -> false
 
 # The function at `pos` keeps the variable `from`, and nothing in it says so. The variable's name inside of the function is where it is used.
-fn capture(g: inout Gen, v: V, from: emit.Local, pos: Pos):
-  return if not g.watches or v.shared == emit.OWN or not g.ts.heap(v.t) or is_handle(g, v.t) or from.mark != 0
+fn capture(g: inout Gen, v: Value, from: emit.Local, pos: Pos):
+  return if not g.watches or v.shared == emit.OWN or not g.ts.heap(v.ty) or is_handle(g, v.ty) or from.mark != 0
   let n = Name(s: from.name, mark: from.mark, pos: pos)
   add(g!, v, Expr(pos: pos, kind: n), n, true)
 

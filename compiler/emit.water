@@ -1,8 +1,8 @@
 # What the checker in gen.water works with: the state of a compilation, functions that write IR, and the rules for memory.
 #
-# * Every block of heap memory has one owner: a variable, a part of one, or a temporary. `Fx.cleanups` lists the owners of the
+# * Every block of heap memory has one owner: a variable, a part of one, or a temporary. `Function.cleanups` lists the owners of the
 #   function being compiled, and every way out of a scope frees what the scope owns.
-# * Reading a variable borrows its memory (`V.shared`). Storing a borrowed value copies it. A borrow ends before its owner does,
+# * Reading a variable borrows its memory (`Value.shared`). Storing a borrowed value copies it. A borrow ends before its owner does,
 #   and before anything changes or frees the owner.
 # * The owner frees only memory that is marked as heap memory at run time (see rt.c), so text in the program and memory in
 #   arenas need no special care here.
@@ -61,9 +61,9 @@ const THE_CALLER = -2
 # A value. `r` is a register or constant, or the address of the value when its type is held in memory. `life` is the cleanup that
 # frees its memory, or 0 if that is none of this function's business. `whole` is set when this value is all that the cleanup
 # would free, so that skipping the cleanup moves the value.
-struct V:
-  t: Int
-  r: Str
+struct Value:
+  ty: Int
+  register: Str
   reg: Int = 0
   shared: Int = OWN
   life: Int = 0
@@ -75,7 +75,7 @@ struct V:
   fn tied(self) -> Int:
     max(self.life, self.near)
 
-# `life` and `whole` are as in `V`. `own` is set when the variable itself is the owner, and `gives` when it is a capability that
+# `life` and `whole` are as in `Value`. `own` is set when the variable itself is the owner, and `gives` when it is a capability that
 # calls may use without naming it. `task` marks what a handler for `Scope` was asked to run. A type of -1 means that there is no
 # such variable.
 struct Local:
@@ -98,7 +98,7 @@ struct Local:
   said: Int = -1  # where `Gen.said` has the text of a `let`, as in `reach`
   task: Bool = false
   mixed: Bool = false  # see `Mixed`
-  still: Int = -1  # as in `V`
+  still: Int = -1  # as in `Value`
 
   fn named(self, name: Str, mark: Int) -> Bool:
     self.mark == mark and self.name == name
@@ -131,7 +131,7 @@ struct Shared:
   top: Int
   addr: Str
   place: ast.Expr
-  ixs: [V]
+  ixs: [Value]
 
 # A place in memory. A whole element of an SoA has no single address, but a list and an index: `row` and `at`.
 struct Loc:
@@ -146,7 +146,7 @@ struct Loc:
   life: Int = 0
   whole: Bool = false
   lent: Int = NOTHING
-  still: Int = -1  # as in `V`
+  still: Int = -1  # as in `Value`
   loose: Bool = false  # whether it is in a temporary, which nothing else can reach
   counted: Bool = false  # whether it is in an `Arc`, whose value others may have as well
 
@@ -175,7 +175,7 @@ const IN_ARENA = 0
 const IN_SCOPE = 1
 # Something of type `t` at an address, that owns heap memory
 const VALUE = 2
-# Copies of strings that C code received. `Fx.pools[pool]` is their slot, or empty as long as there are none.
+# Copies of strings that C code received. `Function.pools[pool]` is their slot, or empty as long as there are none.
 const TEXTS = 3
 
 # A variable that was passed to `sink`, and where.
@@ -354,7 +354,7 @@ struct Fake:
   by: [Str] = []
 
 # A function being compiled.
-struct Fx:
+struct Function:
   owner: Int = -1
   fun: Int = -1  # its number in the program, if it can ask its callers for capabilities
   shut: Bool = false  # as in `Local`, for its parameters
@@ -625,7 +625,7 @@ struct Gen:
   results: Map<Str, Result>
   release: Bool
   out: Str = ""
-  fs: [Fx] = []
+  fs: [Function] = []
   top: Int = -1  # the last one in `fs`
   # Whether the place that is being looked for is about to change. The value of an `Arc` on the way to it must have no other owner then.
   change: Bool = false
@@ -727,11 +727,11 @@ struct Gen:
 
   # ---- writing IR
 
-  fn push_fx(self: inout Self, fx: sink Fx):
+  fn push_fx(self: inout Self, fx: sink Function):
     self.fs.push!(fx)
     self.top += 1
     self.fs[self.top].first = self.origins.len()
-  fn pop_fx(self: inout Self) -> Fx:
+  fn pop_fx(self: inout Self) -> Function:
     self.top -= 1
     self.fs.pop!() ?? panic("a function")
   fn id(self: inout Self) -> Int:
@@ -905,11 +905,11 @@ struct Gen:
 
   # ---- values
 
-  fn val(self, t: Int, r: Str, reg: Int) -> V:
-    return V(t: t, r: r, reg: reg) if self.ts.ptr(t)
-    V(t: t, r: r)
+  fn val(self, t: Int, r: Str, reg: Int) -> Value:
+    return Value(ty: t, register: r, reg: reg) if self.ts.ptr(t)
+    Value(ty: t, register: r)
   # A value that uses memory of something else.
-  fn lent(self, t: Int, r: Str, reg: Int, shared: Int, life: Int, whole: Bool) -> V:
+  fn lent(self, t: Int, r: Str, reg: Int, shared: Int, life: Int, whole: Bool) -> Value:
     var v = self.val(t, r, reg)
     if self.ts.heap(t):
       v.shared = shared
@@ -967,32 +967,32 @@ struct Gen:
       self.fs[self.top].cleanups[i].t = t
       self.fs[self.top].cleanups[i].addr = addr
   # Registers a new value as a temporary, which is freed at the end of the statement unless something takes it.
-  fn temp(self: inout Self, v: sink V) -> V:
+  fn temp(self: inout Self, v: sink Value) -> Value:
     var x = v
     x.shared = OWN
-    x.whole = self.ts.heap(x.t)
+    x.whole = self.ts.heap(x.ty)
     x.life = 0
     if x.whole:
-      x.life = self.hold!(VALUE, x.t, x.r)
+      x.life = self.hold!(VALUE, x.ty, x.register)
     x
   # The caller of this now has to free the value.
-  fn take(self: inout Self, v: V):
+  fn take(self: inout Self, v: Value):
     if v.shared == OWN and v.life > 0:
       self.forget!(v.life)
   # Makes a value own its memory, so that it can be stored.
-  fn own(self: inout Self, v: sink V) -> V:
+  fn own(self: inout Self, v: sink Value) -> Value:
     return v if v.shared == OWN
     self.temp!(self.copy!(v))
-  fn copy(self: inout Self, v: V) -> V:
-    return V(t: v.t, r: v.r, reg: v.reg) if not self.ts.heap(v.t)
-    let s = self.slot_for!(v.t)
-    if v.still == v.t:
-      self.o!("call $rt_list_dup(l {s}, l {v.r}, l {self.ts.size(self.ts.part(v.t, 0))})")
-      return V(t: v.t, r: s)
-    self.copy_part!(v.t, s, v.r)
-    self.inherit!(v.t, s, v.t, v.r)
-    V(t: v.t, r: s, reg: v.reg)
-  fn last_use(self, name: Str, mark: Int, v: V, path: Str) -> Bool:
+  fn copy(self: inout Self, v: Value) -> Value:
+    return Value(ty: v.ty, register: v.register, reg: v.reg) if not self.ts.heap(v.ty)
+    let s = self.slot_for!(v.ty)
+    if v.still == v.ty:
+      self.o!("call $rt_list_dup(l {s}, l {v.register}, l {self.ts.size(self.ts.part(v.ty, 0))})")
+      return Value(ty: v.ty, register: s)
+    self.copy_part!(v.ty, s, v.register)
+    self.inherit!(v.ty, s, v.ty, v.register)
+    Value(ty: v.ty, register: s, reg: v.reg)
+  fn last_use(self, name: Str, mark: Int, v: Value, path: Str) -> Bool:
     let i = self.find_local(name, mark)
     return false if i < 0
     let k = self.top
@@ -1035,20 +1035,20 @@ struct Gen:
       i -= 1
     -1
   # Takes the value out of its home. That is a part of something whose cleanup still runs, and must find nothing to free there.
-  fn move_part(self: inout Self, v: sink V) -> V:
-    let s = self.slot_for!(v.t)
-    self.store!(v.t, v.r, s)
-    let home = self.parts[v.r]
+  fn move_part(self: inout Self, v: sink Value) -> Value:
+    let s = self.slot_for!(v.ty)
+    self.store!(v.ty, v.register, s)
+    let home = self.parts[v.register]
     let n = self.ts.size(home.t)
     self.o!("call $memset(l {home.addr}, w 0, l {n})")
     var x = v
-    x.r = s
+    x.register = s
     self.temp!(x)
   # Takes the value out of a variable. Its cleanup still runs, and must find nothing to free.
-  fn move_out(self: inout Self, v: sink V, name: Str, mark: Int) -> V:
+  fn move_out(self: inout Self, v: sink Value, name: Str, mark: Int) -> Value:
     let i = self.find_local(name, mark)
-    let s = self.slot_for!(v.t)
-    self.store!(v.t, v.r, s)
+    let s = self.slot_for!(v.ty)
+    self.store!(v.ty, v.register, s)
     let l = self.fs[self.top].locals[i]
     let addr = self.homes.get(l.addr) ?? l.addr
     let n = self.ts.size(l.t)
@@ -1058,7 +1058,7 @@ struct Gen:
     if l.mixed:
       self.o!("call $rt_str_leave(l {s})")
     var x = v
-    x.r = s
+    x.register = s
     self.temp!(x)
   fn drop_at(self: inout Self, t: Int, addr: Str):
     return if not self.ts.heap(t)
@@ -1072,18 +1072,18 @@ struct Gen:
     return "$rt_fn_drop" if self.ts.kind(t) == FN
     self.helper!("drop", t)
   # Leaves the cleanups from index `from` on. `v` is a value that must outlive them.
-  fn close(self: inout Self, from: Int, value: sink V) -> V:
+  fn close(self: inout Self, from: Int, value: sink Value) -> Value:
     var v = value
     if self.fs[self.top].dead or self.fs[self.top].cleanups.len() <= from:
       cut(self.fs[self.top].cleanups!, from)
       return v
     let first = self.fs[self.top].cleanups[from].id
     let in_arena = reader.any(self.fs[self.top].cleanups[from..self.fs[self.top].cleanups.len()]) c => c.kind == IN_ARENA
-    if v.near >= first or in_arena and self.ts.agg(v.t) and not self.ts.heap(v.t):
+    if v.near >= first or in_arena and self.ts.agg(v.ty) and not self.ts.heap(v.ty):
       var x = v
-      x.r = self.slot_for!(v.t)
-      self.store!(v.t, v.r, x.r)
-      self.inherit!(v.t, x.r, v.t, v.r)
+      x.register = self.slot_for!(v.ty)
+      self.store!(v.ty, v.register, x.register)
+      self.inherit!(v.ty, x.register, v.ty, v.register)
       x.near = 0
       v = x
     let inside = v.life >= first
@@ -1100,7 +1100,7 @@ struct Gen:
     cut(self.fs[self.top].cleanups!, from)
     self.temp!(c)
   fn close_all(self: inout Self, from: Int):
-    self.close!(from, V(t: UNIT, r: "0"))
+    self.close!(from, Value(ty: UNIT, register: "0"))
   # Frees what the cleanups from index `from` on own, except for `skip`.
   fn cleanup(self: inout Self, from: Int, skip: Int):
     let cs = self.fs[self.top].cleanups
@@ -1218,49 +1218,49 @@ struct Gen:
     self.fs[self.top].last.pop!()
 
   # Converts to a wider union, or checks that the types agree.
-  fn conv(self: inout Self, p: Prog, v: sink V, t: Int, pos: Pos) -> V | Error:
+  fn conv(self: inout Self, p: Prog, v: sink Value, t: Int, pos: Pos) -> Value | Error:
     var x = v
-    if x.t == NEVER or self.ts.same(x.t, t) or t == NEVER and self.notes.on:
-      x.t = self.ts.real(t)
+    if x.ty == NEVER or self.ts.same(x.ty, t) or t == NEVER and self.notes.on:
+      x.ty = self.ts.real(t)
       return x
-    if self.ts.open(x.t) or self.ts.open(t):
+    if self.ts.open(x.ty) or self.ts.open(t):
       for m in self.ts.members(t):
-        if self.ts.kind(m) == self.ts.kind(x.t) or self.ts.kind(m) == LATER or self.ts.kind(x.t) == LATER:
-          return self.conv!(p, x, t, pos) if self.ts.settle!(p, x.t, m, pos)?
-    return self.project!(p, x, t) if self.ts.is_cap(x.t) and self.ts.covers(x.t, t)
-    let more = self.ts.too_much(x.t, t)
+        if self.ts.kind(m) == self.ts.kind(x.ty) or self.ts.kind(m) == LATER or self.ts.kind(x.ty) == LATER:
+          return self.conv!(p, x, t, pos) if self.ts.settle!(p, x.ty, m, pos)?
+    return self.project!(p, x, t) if self.ts.is_cap(x.ty) and self.ts.covers(x.ty, t)
+    let more = self.ts.too_much(x.ty, t)
     return reader.fail("E134", pos, more) if more != ""
-    if self.ts.kind(t) == UNION and self.fits_in(x.t, t):
+    if self.ts.kind(t) == UNION and self.fits_in(x.ty, t):
       let s = self.slot_for!(t)
-      if self.ts.kind(x.t) == UNION:
-        self.store!(x.t, x.r, s)
+      if self.ts.kind(x.ty) == UNION:
+        self.store!(x.ty, x.register, s)
       else:
-        self.store_int!(self.tag!(x.t), s)
-        self.store!(x.t, x.r, self.add!(s, 8))
+        self.store_int!(self.tag!(x.ty), s)
+        self.store!(x.ty, x.register, self.add!(s, 8))
       if x.shared == OWN and x.life > 0:
         self.rehold!(x.life, t, s)
-      let part = self.parts.get(x.r)
+      let part = self.parts.get(x.register)
       if part is Part:
         self.parts.set!(s, part)
       # A member without capabilities brings none.
-      self.inherit!(t, s, x.t, x.r)
-      x.t = t
-      x.r = s
+      self.inherit!(t, s, x.ty, x.register)
+      x.ty = t
+      x.register = s
       return x
     let hint = match t:
-      types.DURATION if x.t == types.INT -> "; " + types.TO_TIME
-      types.INT if x.t == types.DURATION -> "; " + types.TO_NUMBER
+      types.DURATION if x.ty == types.INT -> "; " + types.TO_TIME
+      types.INT if x.ty == types.DURATION -> "; " + types.TO_NUMBER
       _ -> self.new_hint(x, t)
-    reader.fail("E100", pos, "expected `" + self.ts.show(t) + "`, found `" + self.ts.show(x.t) + "`" + hint)
+    reader.fail("E100", pos, "expected `" + self.ts.show(t) + "`, found `" + self.ts.show(x.ty) + "`" + hint)
   # What to write where `v` is not a `t`, but one of them is a type made with `new` from the other
-  fn new_hint(self, v: V, t: Int) -> Str:
+  fn new_hint(self, v: Value, t: Int) -> Str:
     for m in self.ts.members(t):
       let i = self.ts.all[m]
-      if i.wraps and not i.fields.is_empty() and self.fits_in(v.t, i.fields[0].ty):
-        let sample = if self.ts.is_int(v.t) and v.r.parse_int() is Int then v.r else "..."
+      if i.wraps and not i.fields.is_empty() and self.fits_in(v.ty, i.fields[0].ty):
+        let sample = if self.ts.is_int(v.ty) and v.register.parse_int() is Int then v.register else "..."
         return "; write `{self.ts.show(m)}({sample})`"
-    let i = self.ts.all[v.t]
-    if i.wraps and not i.fields.is_empty() and self.fits_in(i.fields[0].ty, t) then self.value_hint(v.t) else ""
+    let i = self.ts.all[v.ty]
+    if i.wraps and not i.fields.is_empty() and self.fits_in(i.fields[0].ty, t) then self.value_hint(v.ty) else ""
   # For an error about a type made with `new`, where the type that it is made from may work
   fn value_hint(self, t: Int) -> Str:
     if self.ts.all[t].wraps then "; use its `.value`" else ""
@@ -1269,24 +1269,24 @@ struct Gen:
     let bs = self.ts.members(b)
     not reader.any(self.ts.members(a)) m => not self.ts.any_same(bs, m)
   # `w` is a type, ANY or DROP.
-  fn as_want(self: inout Self, p: Prog, v: sink V, w: Int, pos: Pos) -> V | Error:
+  fn as_want(self: inout Self, p: Prog, v: sink Value, w: Int, pos: Pos) -> Value | Error:
     return self.conv!(p, v, w, pos) if w >= 0
-    return V(t: UNIT, r: "0") if w == DROP and v.t != NEVER
+    return Value(ty: UNIT, register: "0") if w == DROP and v.ty != NEVER
     v
   # Takes capabilities out of a capability or bundle that has them. A bundle is the address of a list of its members, which is on
   # the stack.
-  fn project(self: inout Self, p: Prog, v: V, t: Int) -> V:
+  fn project(self: inout Self, p: Prog, v: Value, t: Int) -> Value:
     var x = v
-    if self.ts.same(v.t, t):
-      x.t = t
+    if self.ts.same(v.ty, t):
+      x.ty = t
       return x
     var cells = []
     var from = []
-    let origins = self.origin_of!(v.t, v.r)
-    let have = self.ts.caps(v.t)
+    let origins = self.origin_of!(v.ty, v.register)
+    let have = self.ts.caps(v.ty)
     for c in self.ts.caps(t):
       let i = self.ts.source(have, c)
-      var r = if self.ts.kind(v.t) == CAPS then self.cell!(v.r, 8 * i) else v.r
+      var r = if self.ts.kind(v.ty) == CAPS then self.cell!(v.register, 8 * i) else v.register
       var o = origins[i]
       if not self.ts.all[c].limits.is_empty() and not limits.is_c(self.ts.all[c].id) and not self.ts.same(have[i], c):
         r = self.limit!(p, c, r)
@@ -1369,7 +1369,7 @@ struct Gen:
     self.jmp!(e.top)
     self.place!(e.end)
 
-  fn read(self: inout Self, l: Loc) -> V:
+  fn read(self: inout Self, l: Loc) -> Value:
     var r = ""
     if l.row != "":
       r = self.slot_for!(l.t)
@@ -1382,14 +1382,14 @@ struct Gen:
       r = self.load!(l.t, l.addr)
     var v = self.lent(l.t, r, l.reg, l.share, l.life, l.whole)
     v.still = l.still
-    if l.row == "" and v.life > 0 and not v.whole and not l.counted and self.ts.agg(v.t):
+    if l.row == "" and v.life > 0 and not v.whole and not l.counted and self.ts.agg(v.ty):
       self.parts.set!(r, Part(addr: r, t: l.t, loose: l.loose))
     # Any call may run a handler that changes this variable, so a borrow could end at any time.
     if l.lent == CHANGES:
-      return self.own!(v) if self.ts.heap(v.t) or not self.ts.agg(v.t)
-      let s = self.slot_for!(v.t)
-      self.store!(v.t, v.r, s)
-      v.r = s
+      return self.own!(v) if self.ts.heap(v.ty) or not self.ts.agg(v.ty)
+      let s = self.slot_for!(v.ty)
+      self.store!(v.ty, v.register, s)
+      v.register = s
     v
   # The address of each field of an element of an SoA.
   fn row_cells(self: inout Self, l: Loc) -> [Str]:
@@ -1406,7 +1406,7 @@ struct Gen:
       out.push!(self.l!("add {a}, {k}"))
     out
   fn row(self: inout Self, t: Int, l: Str, i: Str) -> Str:
-    (self.read!(Loc(t: t, row: l, at: i))).r
+    (self.read!(Loc(t: t, row: l, at: i))).register
 
   # ---- parts of helpers
 
@@ -1562,7 +1562,7 @@ struct Gen:
   # The value of a vector as a register, and a register as a value.
   fn vec(self: inout Self, r: Str) -> Str:
     self.op!("v", "loadv " + r)
-  fn vec_value(self: inout Self, t: Int, r: Str) -> V:
+  fn vec_value(self: inout Self, t: Int, r: Str) -> Value:
     let s = self.slot!(16)
     self.o!("storev {r}, {s}")
     self.val(t, s, 0)
@@ -1601,13 +1601,13 @@ struct Gen:
 
   # ---- functions
 
-  fn fx(self, ret: Int, env: Env, outer: Outer) -> Fx:
-    Fx(ret: ret, env: env, outer: outer, cap_size: if outer is Outer.ByVal or outer is Outer.Task then 16 else 0)
+  fn fx(self, ret: Int, env: Env, outer: Outer) -> Function:
+    Function(ret: ret, env: env, outer: outer, cap_size: if outer is Outer.ByVal or outer is Outer.Task then 16 else 0)
   # Starts a function without type parameters that only the compiler calls.
   fn begin(self: inout Self):
     let f = self.fx(UNIT, Env(), Outer.No)
     self.push_fx!(f)
-  fn finish(self: inout Self, sym: Str, sig: Str, ret: Int) -> Fx:
+  fn finish(self: inout Self, sym: Str, sig: Str, ret: Int) -> Function:
     let f = self.pop_fx!()
     if self.probe.step == FINDS and sym == self.probe.sym:
       self.probe.uses = f.captures.map c => c.from
@@ -2258,7 +2258,7 @@ struct Gen:
   # ---- values from compile time
 
   # Turns the bytes that a `dump` helper wrote into static data.
-  fn materialize(self: inout Self, t: Int, bytes: Str, key: Str) -> V:
+  fn materialize(self: inout Self, t: Int, bytes: Str, key: Str) -> Value:
     if not self.made.has(key):
       var cells = ""
       var at = 0
