@@ -30,6 +30,7 @@ struct Shared:
   matched: AtomicInt = AtomicInt.new(0)
   searched: AtomicInt = AtomicInt.new(0)
   failed: AtomicInt = AtomicInt.new(0)
+  lost: AtomicInt = AtomicInt.new(0)  # The output goes nowhere.
   turn: Chan<Int>  # Who has its number may print. 1: something was printed already.
   stats: Chan<output.Stats>
 
@@ -69,8 +70,8 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
       return say(generate.made(a.generate), io)
     args.PCRE2_VERSION:
       let known = c.version()
-      let _ = say(if known == "" then "PCRE2 is not available in this build of wgrep.\n" else known + "\n", io)
-      return Int(known == "")
+      let code = say(if known == "" then "PCRE2 is not available in this build of wgrep.\n" else known + "\n", io)
+      return max(code, Int(known == ""))
     args.VERSION:
       return say("{generate.NAME} {generate.VERSION}\n", io)
     args.LIST_TYPES:
@@ -98,19 +99,24 @@ fn run(io: cap Stdio, fs: cap Fs, env: cap Env, clock: cap Clock, all: cap Proc,
     sh.failed.store(1)
     if not a.no_messages:
       io.eprint("wgrep: No files were searched, which means wgrep probably applied a filter you didn't expect.\nRunning with --debug will show why files are being skipped.")
+  var end = ""
   if p.stats():
     var all = output.Stats()
     while true:
       let s = sh.stats.try_recv() else:
         break
       all.add!(s)
-    say(summary(p, all, clock.monotonic() - start), io)
+    end = summary(p, all, clock.monotonic() - start)
+  if sh.lost.load() == 0 and say(end, io) != 0:
+    sh.failed.store(1)
   let matched = sh.matched.load() == 1
   if matched and (a.quiet or sh.failed.load() == 0) then 0 else if sh.failed.load() == 1 then 2 else 1
 
 fn say(text: Str, io: cap Stdio) -> Int:
-  let _ = io.write(text)
-  0
+  var r = io.write(text)
+  if r is ():
+    r = io.write("")  # so that it is known whether all of it arrived
+  if r is IoError and lost(r) then 2 else 0
 
 # ---- the order
 
@@ -636,13 +642,22 @@ fn flush(p: plan.Plan, sh: Shared, out: inout output.Output, io: cap Stdio) -> I
     return 0
   let sep = if before == 1 and out.leads and p.between is Str then (p.between ?? "") + p.eol else ""
   let r = io.write(sep + out.text)
-  let _ = sh.turn.send(1)
   out.text = ""
   out.leads = false
   if r is IoError:
-    # Nobody reads the output any more: this is no mistake.
     sh.stop.store(1)
+    sh.lost.store(1)
+    if lost(r):
+      sh.failed.store(1)
+    sh.turn.close()  # Nobody else tries.
+  else:
+    let _ = sh.turn.send(1)
   if out.alone then sep.len() else 0
+# Says why the output could not be written, unless nobody reads it any more, which is no mistake.
+fn lost(e: IoError, io: cap Stdio) -> Bool:
+  return false if e.msg.ends_with("Broken pipe")
+  io.eprint("wgrep: {e.msg}")
+  true
 fn finish(p: plan.Plan, sh: Shared, me: inout Worker):
   me.stats.printed += flush(p, sh, me.out!)
   if p.stats() and me.stats.files > 0:
@@ -743,3 +758,19 @@ test "a file that becomes shorter while several tasks read it":
     info(_) -> FileInfo(size: 3 * text.len(), is_dir: false, modified: 0.s)
     _       -> test.fs
   assert printed(["-j3", "--split-files", "-n", "foo", "f"], fs)? == printed(["-n", "foo", "f"], test.fs)?
+
+test "an output that fails":
+  for i in 0..40:
+    test.fs.put("d/{i}", "foo\n".repeat(20_000))
+  for why in ["No space left on device", "Broken pipe"]:
+    let wrong = why != "Broken pipe"
+    for words in [["foo", "d/1"], ["-j3", "foo", "d"], ["-c", "foo", "d/1"], ["--files", "d"], ["--version"], ["--type-list"], ["--stats", "nothing", "d/1"]]:
+      let said = test.FakeStdio.new("")
+      mock io = Stdio:
+        write(_) -> IoError(msg: "standard output: " + why)
+        _        -> said
+      mock proc = Proc:
+        stop(_) -> 0
+      let code = run(io, test.fs, test.FakeEnv.new(words), test.FakeClock.new(0.s), proc, pcre.Missing())?
+      assert code == if wrong then 2 else Int(words.contains("nothing"))
+      assert said.err() == if wrong then "wgrep: standard output: {why}\n" else ""
