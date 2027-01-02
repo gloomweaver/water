@@ -4,7 +4,6 @@
 # to is a matter of types, so that comes from the checker's notes.
 import reader
 import ast
-import change
 import prog
 import types
 import limits
@@ -128,7 +127,7 @@ struct Index:
   # Whether the text really has this name there. What a macro made can carry other places.
   fn stands(self, pos: Pos, name: Str) -> Bool:
     let s = self.line(pos)
-    let i = byte_at(s, pos.col)
+    let i = reader.byte_at(s, pos.col)
     name != "" and i + name.len() <= s.len() and s[i..i + name.len()] == name
 
   fn add(self: inout Self, d: Def, mark: Int) -> Int:
@@ -269,7 +268,7 @@ struct Index:
       self.refer!(at, part, mark, def, false)
       if def < 0 and whole == name and whole != part:
         self.c_path!(p, name, mark, at)
-      at.col += width(part) + 1
+      at.col += reader.width(part) + 1
       whole += "."
   fn imports(self, p: prog.Prog, name: Str, mark: Int) -> Bool:
     p.mods[p.home(self.module, mark)].imports.has(name)
@@ -650,7 +649,7 @@ struct Index:
             n.s = last[last.len() - 1]
             let at = s.find(i.path)
             if at is Int:
-              n.pos.col = width(s[0..at + i.path.len() - n.s.len()]) + 1
+              n.pos.col = reader.width(s[0..at + i.path.len() - n.s.len()]) + 1
           var alias = n.s
           if i.c:
             alias = driver.path_stem(i.path.replace("\"", ""))
@@ -659,7 +658,7 @@ struct Index:
             else:
               # The name stands inside of the quotes, as in `"sys/stat.h"`.
               n.s = alias
-              n.pos.col = width(s[0..(s.find(i.path) ?? 0) + (i.path.find(alias + ".h\"") ?? i.path.find(alias) ?? 0)]) + 1
+              n.pos.col = reader.width(s[0..(s.find(i.path) ?? 0) + (i.path.find(alias + ".h\"") ?? i.path.find(alias) ?? 0)]) + 1
           self.heads.set!("import {m} {alias}", n.pos)
           self.add!(Def(name: n.s, kind: Kind.Module, pos: n.pos, at: p.mods[m].imports.get(alias) ?? -1), n.mark)
         f: ast.Fun -> self.add!(Def(name: f.name.s, kind: Kind.Fun, pos: f.name.pos, at: fun_at(p, m, f.name)), f.name.mark)
@@ -892,37 +891,17 @@ fn member_pos(x: Look, t: Int, s: Str) -> Pos?:
 
 # ---- text
 
-fn width(s: Str) -> Int:
-  var n = 0
-  for i in 0..s.len():
-    n += Int(s[i] < 128 or s[i] >= 192)
-  n
-# Columns count characters from 1.
-fn byte_at(s: Str, col: Int) -> Int:
-  var n = 1
-  var i = 0
-  while i < s.len():
-    if s[i] < 128 or s[i] >= 192:
-      return i if n == col
-      n += 1
-    i += 1
-  i
-fn indent(s: Str) -> Int:
-  var i = 0
-  while i < s.len() and s[i] == 32:
-    i += 1
-  i
 # The last line of what begins at `line`: everything below it that is indented deeper. Lines count from 1.
 fn last_line(lines: [Str], line: Int) -> Int:
   return line if line < 1 or line > lines.len()
-  let own = indent(lines[line - 1])
+  let own = reader.indent(lines[line - 1])
   var end = line
   var i = line + 1
   while i <= lines.len():
     let s = lines[i - 1]
     if s.trim() != "":
       # A closing bracket belongs to what it closes.
-      break if indent(s) < own or indent(s) == own and not reader.closes(s[own])
+      break if reader.indent(s) < own or reader.indent(s) == own and not reader.closes(s[own])
       end = i
     i += 1
   end
@@ -1041,15 +1020,15 @@ fn head(lines: [Str], line: Int) -> Int:
   var n = line
   while n > 1:
     let s = lines[n - 1].trim()
-    break if (s.starts_with("fn ") or s.starts_with("private fn ")) and (n == line or change.indent(lines[n - 1]) < change.indent(lines[line - 1]))
+    break if (s.starts_with("fn ") or s.starts_with("private fn ")) and (n == line or reader.indent(lines[n - 1]) < reader.indent(lines[line - 1]))
     n -= 1
   n
 fn foot(lines: [Str], from: Int) -> Int:
-  let col = change.indent(lines[from - 1])
+  let col = reader.indent(lines[from - 1])
   var n = from
   while n < lines.len():
     let s = lines[n].trim()
-    break if s != "" and change.indent(lines[n]) <= col and not s.starts_with(")")
+    break if s != "" and reader.indent(lines[n]) <= col and not s.starts_with(")")
     n += 1
   n
 fn is_open(x: Look, i: Index, def: Int, a: Asked) -> Bool:
@@ -1090,7 +1069,7 @@ fn drilled(x: Look, i: Index) -> Drilled:
 # Whether the name is that of a parameter in a call, as in `f(fs: fs)`
 fn is_label(i: Index, pos: Pos) -> Bool:
   let line = i.line(pos)
-  var k = byte_at(line, pos.col)
+  var k = reader.byte_at(line, pos.col)
   while k < line.len() and reader.id_char(line[k]):
     k += 1
   k < line.len() and line[k] == U8(':')
@@ -1120,7 +1099,7 @@ fn narrow_into(x: Look, i: Index, all: [Wide], w: Wide, seen: inout [Int], out: 
   # A macro has the name too.
   return None if refs.len() != d.reads + d.writes
   let line = i.line(d.pos)
-  let from = byte_at(line, d.pos.col)
+  let from = reader.byte_at(line, d.pos.col)
   let to = param_end(line, from)
   if w.only < 0:
     # Whoever names it in a call has to stop that.
@@ -1134,18 +1113,18 @@ fn narrow_into(x: Look, i: Index, all: [Wide], w: Wide, seen: inout [Int], out: 
     else:
       while line[start - 1] == 44 or line[start - 1] == 32:
         start -= 1
-    out.push!(Edit(pos: Pos(file: d.pos.file, line: d.pos.line, col: width(line[0..start]) + 1), len: width(line[start..end]), new: ""))
+    out.push!(Edit(pos: Pos(file: d.pos.file, line: d.pos.line, col: reader.width(line[0..start]) + 1), len: reader.width(line[start..end]), new: ""))
   else:
     let name = member_name(x, a.t, w.only)
     let ty = cap_name(x, d.pos.file, x.g.ts.caps(a.t)[w.only])?
     return None if name != d.name and i.defs.any(o => o.parent == d.parent and o.name == name)
-    out.push!(Edit(pos: d.pos, len: width(line[from..to]), new: "{name}: cap {ty}"))
+    out.push!(Edit(pos: d.pos, len: reader.width(line[from..to]), new: "{name}: cap {ty}"))
     for r in refs:
       let s = i.line(r.pos)
-      let at = byte_at(s, r.pos.col)
+      let at = reader.byte_at(s, r.pos.col)
       let long = d.name + "." + name
       let has = s[at..].starts_with(long) and (at + long.len() == s.len() or not reader.id_char(s[at + long.len()]))
-      out.push!(Edit(pos: r.pos, len: width(if has then long else d.name), new: name))
+      out.push!(Edit(pos: r.pos, len: reader.width(if has then long else d.name), new: name))
   for q in a.passes:
     for o in all:
       if notes.key(i.defs[o.def].pos) == q.to:
@@ -1187,8 +1166,8 @@ fn edited(s: Str, line: Pos, edits: [Edit]) -> Str:
   let es = edits.filter e => e.pos.file == line.file and e.pos.line == line.line
   es.sort_by (a, b) => a.pos.col > b.pos.col
   for e in es:
-    let k = byte_at(out, e.pos.col)
-    let end = byte_at(out, e.pos.col + e.len)
+    let k = reader.byte_at(out, e.pos.col)
+    let end = reader.byte_at(out, e.pos.col + e.len)
     out = out[0..k] + e.new + out[end..]
   out
 
@@ -1212,7 +1191,7 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     if d.kind is Kind.Module:
       # A file with errors may not have come to the use.
       if d.reads == 0 and wrong.is_empty():
-        out.push!(Warning(code: "W002", pos: d.pos, len: width(d.name), msg: "`{d.name}` is imported and never used", faded: true))
+        out.push!(Warning(code: "W002", pos: d.pos, len: reader.width(d.name), msg: "`{d.name}` is imported and never used", faded: true))
       continue
     continue if d.kind != Kind.Local
     let from = first_line(lines, d.pos.line)
@@ -1222,20 +1201,20 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
       # Code that a macro took apart can mention it as well.
       continue if elsewhere(i, d, to)
       if d.writes > 0:
-        out.push!(Warning(code: "W001", pos: d.pos, len: width(d.name), msg: "`{d.name}` gets values and is never read", faded: true))
+        out.push!(Warning(code: "W001", pos: d.pos, len: reader.width(d.name), msg: "`{d.name}` gets values and is never read", faded: true))
       else:
-        out.push!(Warning(code: "W001", pos: d.pos, len: width(d.name), msg: "`{d.name}` is never used; `_` says that this is meant", faded: true))
+        out.push!(Warning(code: "W001", pos: d.pos, len: reader.width(d.name), msg: "`{d.name}` is never used; `_` says that this is meant", faded: true))
     else if d.changes and d.writes == 0 and not reader.any(calls) l => l >= from and l <= to:
-      out.push!(Warning(code: "W003", pos: d.pos, len: width(d.name), msg: "`{d.name}` never changes, so it can be a `let`", faded: false))
+      out.push!(Warning(code: "W003", pos: d.pos, len: reader.width(d.name), msg: "`{d.name}` never changes, so it can be a `let`", faded: false))
   for q in x.g.notes.never:
     let s = i.line(q)
     if q.file == file and not s.trim().is_empty() and not reader.any(calls) l => l == q.line:
-      out.push!(Warning(code: "W004", pos: q, len: max(width(s) - q.col + 1, 1), msg: "this never runs", faded: true))
+      out.push!(Warning(code: "W004", pos: q, len: max(reader.width(s) - q.col + 1, 1), msg: "this never runs", faded: true))
   for c in copied(x, file):
     # Most texts are short, such as a name that goes into many structs. One that grows is not.
     if c.again() and (x.g.ts.is_long(c.t) or c.grows and c.t == types.STR):
       let more = if c.grows then "" else ", and an `Arc` would share it"
-      out.push!(Warning(code: "W006", pos: c.pos, len: width(c.what), msg: "each round of this loop copies `{c.what}`, because {c.why}; `.copy()` says that this is meant{more}", faded: false, fix: if c.kept then [] else [Edit(pos: behind(i, c), len: 0, new: ".copy()")]))
+      out.push!(Warning(code: "W006", pos: c.pos, len: reader.width(c.what), msg: "each round of this loop copies `{c.what}`, because {c.why}; `.copy()` says that this is meant{more}", faded: false, fix: if c.kept then [] else [Edit(pos: behind(i, c), len: 0, new: ".copy()")]))
   for e in i.inouts.entries:
     let d = i.defs[e.key]
     # What a macro does with it stands in no reference.
@@ -1243,7 +1222,7 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     let from = head(lines, d.pos.line)
     let to = foot(lines, from)
     continue if reader.any(calls) l => l >= from and l <= to
-    out.push!(Warning(code: "W007", pos: d.pos, len: width(d.name), msg: "`{d.name}` never changes, so it needs no `inout`, and calls need no `!`", faded: false))
+    out.push!(Warning(code: "W007", pos: d.pos, len: reader.width(d.name), msg: "`{d.name}` never changes, so it needs no `inout`, and calls need no `!`", faded: false))
   let all = wide(x, i)
   for w in all:
     let d = i.defs[w.def]
@@ -1253,7 +1232,7 @@ fn warnings(x: Look, i: Index, file: Int) -> [Warning]:
     let caps = x.g.ts.caps(t).map c => cap_text(x, c)
     let what = "`{f}` takes `{cap_text(x, t)}`" + (if caps.len() > 1 then " ({caps.join(" + ")})" else "")
     let msg = what + (if w.only < 0 then " and uses nothing of it; `_` in front of `{d.name}` says that this is meant" else ", but only uses `{caps[w.only]}`")
-    out.push!(Warning(code: "W005", pos: d.pos, len: width(d.name), msg: msg, faded: w.only < 0, fix: narrower(x, i, all, w) ?? []))
+    out.push!(Warning(code: "W005", pos: d.pos, len: reader.width(d.name), msg: msg, faded: w.only < 0, fix: narrower(x, i, all, w) ?? []))
   if x.g.notes.errors.is_empty():
     out.append!(too_wide(x, lines, file))
     out.append!(too_open(x, i, file))
@@ -1315,7 +1294,7 @@ fn last_argument(lines: [Str], line: Int, from: Int) -> Spot:
 # Where the value ends that is copied: the place behind it
 fn behind(i: Index, c: emit.Copied) -> Pos:
   let l = i.line(c.end)
-  let at = byte_at(l, c.end.col)
+  let at = reader.byte_at(l, c.end.col)
   if at < l.len() and (l[at] == U8('(') or l[at] == U8('[')):
     let ls = i.lines[c.end.file]
     let end = last_argument(ls, c.end.line, at)
@@ -1324,14 +1303,14 @@ fn behind(i: Index, c: emit.Copied) -> Pos:
     while n <= ls.len():
       let row = ls[n - 1]
       while k < row.len():
-        return Pos(file: c.end.file, line: n, col: width(row[0..k]) + 2) if row[k] == U8(')') or row[k] == U8(']')
+        return Pos(file: c.end.file, line: n, col: reader.width(row[0..k]) + 2) if row[k] == U8(')') or row[k] == U8(']')
         k += 1
       n += 1
       k = 0
   var k = at
   while k < l.len() and (reader.id_char(l[k]) or l[k] == U8('?')):
     k += 1
-  Pos(file: c.end.file, line: c.end.line, col: width(l[0..k]) + 1)
+  Pos(file: c.end.file, line: c.end.line, col: reader.width(l[0..k]) + 1)
 # Where `main` in this file asks for more than the program can use
 fn too_wide(x: Look, lines: [Str], file: Int) -> [Warning]:
   var out = []
@@ -1347,9 +1326,9 @@ fn too_wide(x: Look, lines: [Str], file: Int) -> [Warning]:
       if p.name.s == o.name and k is ast.CapOf:
         # With its limit, if it has one
         let s = lines[k.path.pos.line - 1]
-        let from = byte_at(s, k.path.pos.col)
-        let edit = Edit(pos: k.path.pos, len: width(s[from..param_end(s, from)]), new: text)
-        out.push!(Warning(code: "W005", pos: p.name.pos, len: width(o.name), msg: "`main` takes {if k.path.limited then "" else "all of "}`{s[from..param_end(s, from)]}`, but the program only uses `{text}`", faded: false, fix: [edit]))
+        let from = reader.byte_at(s, k.path.pos.col)
+        let edit = Edit(pos: k.path.pos, len: reader.width(s[from..param_end(s, from)]), new: text)
+        out.push!(Warning(code: "W005", pos: p.name.pos, len: reader.width(o.name), msg: "`main` takes {if k.path.limited then "" else "all of "}`{s[from..param_end(s, from)]}`, but the program only uses `{text}`", faded: false, fix: [edit]))
   out
 # ---- what `with` opens in `main`
 
@@ -1390,7 +1369,7 @@ fn of_one(x: Look, i: Index, o: Opens) -> [Warning]:
     if not live.contains(k):
       let n = o.names[k]
       let msg = if o.how is Opening.Value then "nothing below uses `{n.s}`" else "no function further down needs `{n.s}`; those that `main` calls itself get it without `with`"
-      out.push!(Warning(code: "W008", pos: n.pos, len: width(n.s), msg: msg, faded: true, fix: without(o, live), title: "Take out `{n.s}`"))
+      out.push!(Warning(code: "W008", pos: n.pos, len: reader.width(n.s), msg: msg, faded: true, fix: without(o, live), title: "Take out `{n.s}`"))
   return out if live.is_empty()
   let long = too_long(x, o, lines, needs)
   if long is Warning:
@@ -1415,7 +1394,7 @@ fn mentions(b: [ast.Stmt], name: Str) -> Bool:
 fn without(o: Opens, live: [Int]) -> [Edit]:
   let first = o.names[0].pos
   let last = o.names[o.names.len() - 1]
-  return [Edit(pos: first, len: last.pos.col + width(last.s) - first.col, new: live.map(k => o.names[k].s).join(", "))] if not live.is_empty()
+  return [Edit(pos: first, len: last.pos.col + reader.width(last.s) - first.col, new: live.map(k => o.names[k].s).join(", "))] if not live.is_empty()
   if o.how is Opening.Block then [] else [Edit(pos: first, len: WHOLE, new: "")]
 fn up_to(n: Int) -> [Int]:
   var out = []
@@ -1447,7 +1426,7 @@ fn too_long(x: Look, o: Opens, lines: [Str], needs: [[Bool]]) -> Warning?:
         continue
     return None if mentions(after, name.s) or not after.is_empty() and x.g.takes.any(t => t.of == name.pos and t.call.line >= after[0].pos.line)
   let from = o.names[0].pos
-  let space = " ".repeat(indent(lines[from.line - 1]))
+  let space = " ".repeat(reader.indent(lines[from.line - 1]))
   var top = o.rest[first].pos.line
   while top - 1 > from.line and lines[top - 2].starts_with(space + "#"):
     top -= 1
@@ -1464,7 +1443,7 @@ fn too_long(x: Look, o: Opens, lines: [Str], needs: [[Bool]]) -> Warning?:
       if lines[n - 1].trim() != "":
         fix.push!(Edit(pos: Pos(file: from.file, line: n, col: 1), len: 0, new: head + "  "))
   let where = if top == end then "line {top}" else "the lines {top} to {end}"
-  Warning(code: "W008", pos: from, len: width(names), msg: "`{names}` stays open to the end of `main`, but only {where} need{if top == end then "s" else ""} it; a block `with {names}:` around {if top == end then "it" else "them"} closes it again", faded: false, fix: fix, title: "Give `with {names}:` a block")
+  Warning(code: "W008", pos: from, len: reader.width(names), msg: "`{names}` stays open to the end of `main`, but only {where} need{if top == end then "s" else ""} it; a block `with {names}:` around {if top == end then "it" else "them"} closes it again", faded: false, fix: fix, title: "Give `with {names}:` a block")
 fn last_line_of(lines: [Str], from: Int, space: Str) -> Int:
   var n = from
   while n < lines.len() and (lines[n].trim() == "" or lines[n].starts_with(space)):
@@ -1488,7 +1467,7 @@ fn wider_than_needed(x: Look, i: Index, o: Opens, k: Int, lines: [Str]) -> Warni
     let parts = used.map c => member_name(x, t, c)
     new = "{parts[0]} = {n.s}.{parts[0]}"
     msg = "the calls below only need {used.map(c => "`{cap_text(x, caps[c])}`").join(" and ")} of `{n.s}`; " + parts.map(p => "`with {p} = {n.s}.{p}`").join(" and ") + " opens no more"
-    return Warning(code: "W005", pos: n.pos, len: width(n.s), msg: msg, faded: false, fix: if parts.len() == 1 and o.how is Opening.Line and o.names.len() == 1 then [Edit(pos: n.pos, len: width(n.s), new: new)] else [], title: "Write `with {new}`")
+    return Warning(code: "W005", pos: n.pos, len: reader.width(n.s), msg: msg, faded: false, fix: if parts.len() == 1 and o.how is Opening.Line and o.names.len() == 1 then [Edit(pos: n.pos, len: reader.width(n.s), new: new)] else [], title: "Write `with {new}`")
   let text = reach.certain_of(reach.under(x.g, takes, x.g.ts.all[t].id), x.g.ts, t)
   # If all of `main` needs no more than that, the warning is at its parameter.
   return None if text == "" or x.g.owned.any(p => p.name == n.s and x.l.p.funs[p.fun].name.s == "main" and reach.certain(x.g, p.fun, p.t) != "")
@@ -1496,11 +1475,11 @@ fn wider_than_needed(x: Look, i: Index, o: Opens, k: Int, lines: [Str]) -> Warni
   new = "{n.s} = {n.s}{limit}"
   var fix = []
   if o.how is Opening.Line and o.names.len() == 1:
-    fix = [Edit(pos: n.pos, len: width(n.s), new: new)]
+    fix = [Edit(pos: n.pos, len: reader.width(n.s), new: new)]
   else if o.how is Opening.Block:
     let line = o.rest[0].pos.line
-    fix = [Edit(pos: Pos(file: n.pos.file, line: line, col: 1), len: 0, new: " ".repeat(indent(lines[line - 1])) + "with {new}\n")]
-  Warning(code: "W005", pos: n.pos, len: width(n.s), msg: "`with` opens all of `{n.s}`, but the calls below only need `{text}`; `with {new}` opens no more", faded: false, fix: fix, title: "Write `with {new}`")
+    fix = [Edit(pos: Pos(file: n.pos.file, line: line, col: 1), len: 0, new: " ".repeat(reader.indent(lines[line - 1])) + "with {new}\n")]
+  Warning(code: "W005", pos: n.pos, len: reader.width(n.s), msg: "`with` opens all of `{n.s}`, but the calls below only need `{text}`; `with {new}` opens no more", faded: false, fix: fix, title: "Write `with {new}`")
 
 # Lists of names that a bundle could have one name for: long ones, those that come again, and those that have a bundle already
 fn bundles(x: Look, lists: [Opens]) -> [Warning]:
@@ -1520,7 +1499,7 @@ fn bundles(x: Look, lists: [Opens]) -> [Warning]:
     told.push!(keys[k])
     let names = ns.map(n => "`{n.s}`").join(", ")
     let msg = if known != "" then "{names} together are `{known}`: with `all: cap {known}` in `main`, this is `with all`" else "{names} can have one name, a bundle: `cap All = {keys[k]}`, `all: cap All` in `main`, and `with all` here"
-    out.push!(Warning(code: "W009", pos: ns[0].pos, len: width(ns.map(n => n.s).join(", ")), msg: msg, faded: false))
+    out.push!(Warning(code: "W009", pos: ns[0].pos, len: reader.width(ns.map(n => n.s).join(", ")), msg: msg, faded: false))
   out
 # The bundle of this file with exactly these members
 fn bundle_of(x: Look, file: Int, key: Str) -> Str:
@@ -1544,7 +1523,7 @@ fn opening(x: Look, lines: [Str], at: Pos) -> Edit?:
         if s.pos.file == at.file and s.pos.line <= at.line:
           line = max(line, s.pos.line)
   return None if line == 0
-  let space = " ".repeat(indent(lines[line - 1]))
+  let space = " ".repeat(reader.indent(lines[line - 1]))
   # Comments stay with what they are about.
   while line > 1 and lines[line - 2].starts_with(space + "#"):
     line -= 1
@@ -1569,16 +1548,16 @@ fn limited(x: Look, lines: [Str], at: Pos) -> Edit?:
       let k = ty.kind
       if k is ast.CapOf and k.path.name == base:
         let s = lines[k.path.pos.line - 1]
-        let from = byte_at(s, k.path.pos.col)
+        let from = reader.byte_at(s, k.path.pos.col)
         let old = s[from..param_end(s, from)]
         # It can go on in the next line, or a comment can stand behind it.
         return None if not (if k.path.limited then old.ends_with(")") else old == base)
-        return Edit(pos: k.path.pos, len: width(old), new: allowed)
+        return Edit(pos: k.path.pos, len: reader.width(old), new: allowed)
   None
 # Where the item around a line begins
 fn first_line(lines: [Str], line: Int) -> Int:
   var n = line
-  while n > 1 and (lines[n - 1].trim() == "" or indent(lines[n - 1]) > 0 or reader.closes(lines[n - 1][0])):
+  while n > 1 and (lines[n - 1].trim() == "" or reader.indent(lines[n - 1]) > 0 or reader.closes(lines[n - 1][0])):
     n -= 1
   n
 # Whether the name stands somewhere below its declaration where nobody knows what it means
@@ -1590,7 +1569,7 @@ fn elsewhere(i: Index, d: Def, to: Int) -> Bool:
       if s[k] == d.name[0] and s[k..k + d.name.len()] == d.name:
         let end = k + d.name.len()
         let alone = (k == 0 or not reader.id_char(s[k - 1])) and (end == s.len() or not reader.id_char(s[end]))
-        let key = notes.key(Pos(file: d.pos.file, line: l, col: width(s[0..k]) + 1))
+        let key = notes.key(Pos(file: d.pos.file, line: l, col: reader.width(s[0..k]) + 1))
         let comment = s[0..k].find("# ")
         return true if alone and comment is None and not i.def_at.has(key) and not i.ref_at.has(key)
       k += 1
