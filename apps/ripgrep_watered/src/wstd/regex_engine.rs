@@ -16,7 +16,7 @@ const MATCH: Int = 4; // of the pattern `first`
 pub struct TooBig;
 
 #[derive(Clone, Copy)]
-struct State {
+pub struct State {
     kind: Int,
     first: Int,
     count: Int,
@@ -28,8 +28,9 @@ struct Step {
     to: Int,
 }
 
+#[derive(Default)]
 pub struct Nfa {
-    states: Vec<State>,
+    pub states: Vec<State>,
     steps: Vec<Step>,
     start: Int,
     loop_: Int, // the start of a search that may skip bytes first
@@ -526,6 +527,21 @@ pub fn build(tree: &Node, groups: Int, most: Int) -> Result<Nfa, TooBig> {
     if nfa.states.n() * groups > most * 50 {
         return Err(TooBig);
     }
+    Ok(nfa)
+}
+
+// The same pattern for a search that begins at the end of a match and looks for its start
+pub fn build_back(tree: &Node, most: Int) -> Result<Nfa, TooBig> {
+    let mut b = Builder::new(most, true);
+    let end = b.nfa.add(State {
+        kind: MATCH,
+        first: 0,
+        count: 0,
+    });
+    let start = b.part(tree, end)?;
+    let mut nfa = b.nfa;
+    nfa.start = start;
+    nfa.loop_ = start;
     Ok(nfa)
 }
 
@@ -1201,6 +1217,54 @@ impl Dfa {
         } else {
             v
         }
+    }
+
+    // Where the longest match that ends at `end` starts, but not before `least`. NONE and UNSURE are as for `find`.
+    pub fn find_back(&mut self, n: &Nfa, text: &[u8], end: Int, least: Int) -> Int {
+        if self.is_full() {
+            self.reset();
+        }
+        let mut id = self.start(
+            n,
+            if end == text.n() {
+                FIRST
+            } else {
+                kind_of(text[u(end)] as Int)
+            },
+            true,
+        );
+        let mut last = NONE;
+        let mut i = end;
+        loop {
+            let class = if i > 0 {
+                self.classes[text[u(i - 1)] as usize] as Int
+            } else {
+                self.width - 1
+            };
+            let mut v = self.table[u(id * self.width + class)] as Int;
+            if v == UNKNOWN {
+                if self.is_full() {
+                    let set = self.sets[u(id)].clone();
+                    let before = self.before[u(id)];
+                    self.reset();
+                    id = self.state(set, before);
+                }
+                v = self.entry(n, id, class);
+            }
+            if v == QUIT {
+                return UNSURE;
+            }
+            if v <= MATCHED {
+                last = i;
+                v = (MATCHED - v) * self.width;
+            }
+            if v <= 0 || i <= least {
+                break;
+            }
+            id = v / self.width;
+            i -= 1;
+        }
+        last
     }
 }
 
