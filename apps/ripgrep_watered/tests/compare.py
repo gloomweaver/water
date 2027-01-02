@@ -4,7 +4,7 @@
   compare.py WGREP TRANSLATION [--seconds 60] [--seed 1] [--jobs 4] [--folder DIR]
 
 First come some fixed searches, then random patterns, flags and files until the time is over. It prints the differences, keeps the files of each
-in the folder, and ends with 1 if there is one. `--sort modified`, `--sort accessed` and `--one-file-system` are not compared.
+in the folder, and ends with 1 if there is one. `--sort accessed` is not compared.
 """
 
 import argparse, os, random, re, shutil, subprocess, sys, tempfile, time
@@ -198,6 +198,9 @@ WALK = [
     ["--files"],
     ["--sort", "path"],
     ["--sortr", "path"],
+    ["--one-file-system"],
+    ["--sort", "modified"],
+    ["--sortr", "modified"],
     ["-g", "sub/**"],
     ["-g", "[a"],
     ["--ignore-file-case-insensitive"],

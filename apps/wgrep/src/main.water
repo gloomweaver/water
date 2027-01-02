@@ -151,7 +151,8 @@ fn sorted(p: plan.Plan, o: walk.Options, sh: Shared, sys: cap Search):
         let job = left.pop!() else:
           break
         let v_ = walk.open(o, job)
-        chain.go!(o, job, v_.marks, true)
+        if not v_.entries.is_empty():
+          chain.go!(o, job, v_.marks, true)
         let v = walk.choose(o, chain, job, v_)
         if v.failed:
           sh.failed.store(1)
@@ -174,7 +175,7 @@ fn key(by: Str, path: Str, fs: cap Fs) -> Str:
   return path.replace("/", "\0") if by == "path"
   let i = fs.info(path) else:
     return ""
-  let n = str(if by == "modified" then i.modified else if by == "accessed" then i.accessed else i.created)
+  let n = str((if by == "modified" then i.modified else if by == "accessed" then i.accessed else i.created) / 1.ns)
   "0".repeat(20 - n.len()) + n
 
 fn at_once(p: plan.Plan, o: walk.Options, sh: Shared, tasks: Int):
@@ -673,6 +674,36 @@ fn printed(words: [Str], fs: cap Fs) -> Str | args.Wrong:
     stop(_) -> 0
   let _ = run(io, fs, env, test.FakeClock.new(0.s), proc, pcre.Missing())?
   io.out()
+
+test "files in the order of their times":
+  for f in ["a", "b", "c", "d"]:
+    test.fs.put(f, "foo\n")
+  mock fs = Fs:
+    # As texts, `277777h 46m 47s` comes after `277777h 49m`.
+    info("a") -> FileInfo(size: 4, is_dir: false, modified: 277777.h + 49.m)
+    info("b") -> FileInfo(size: 4, is_dir: false, modified: 277777.h)
+    info("c") -> FileInfo(size: 4, is_dir: false, modified: 277777.h + 46.m + 47.s)
+    info("d") -> FileInfo(size: 4, is_dir: false, modified: 1.ns)
+    _         -> test.fs
+  assert printed(["--sort", "modified", "--files", "a", "b", "c", "d"], fs)? == "d\nb\nc\na\n"
+  assert printed(["--sortr", "modified", "--files", "a", "b", "c", "d"], fs)? == "a\nc\nb\nd\n"
+
+test "one file system":
+  for f in ["top/a", "top/in/b", "top/other/c"]:
+    test.fs.put(f, "foo\n")
+  mock fs = Fs:
+    info("top/other") -> FileInfo(size: 0, is_dir: true, modified: 0.s, device: 7)
+    _                 -> test.fs
+  assert printed(["--files", "--sort", "path", "top"], fs)? == "top/a\ntop/in/b\ntop/other/c\n"
+  assert printed(["--files", "--sort", "path", "--one-file-system", "top"], fs)? == "top/a\ntop/in/b\n"
+  assert printed(["--files", "--sort", "path", "--one-file-system", "-L", "top"], fs)? == "top/a\ntop/in/b\n"
+
+test "an order and a depth":
+  for f in ["top/a", "top/in/b", "top/in/deep/c"]:
+    test.fs.put(f, "foo\n")
+  assert printed(["--files", "--sortr", "path", "-d1", "top"], test.fs)? == "top/a\n"
+  assert printed(["--files", "--sortr", "path", "-d2", "top"], test.fs)? == "top/in/b\ntop/a\n"
+  assert printed(["--files", "--sort", "modified", "-d0", "top"], test.fs)? == ""
 
 test "statistics of files and folders":
   for i in 0..40:
