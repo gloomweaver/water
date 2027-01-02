@@ -1,0 +1,95 @@
+# `Simd.Max` gives the same as the plain way, with 16 and with 32 bytes
+fn bits_of(text: Str, want: U8) -> Int:
+  let all = Simd.Max.splat(want)
+  var bits = 0
+  var i = 0
+  while i < 64:
+    bits |= same(text, i, all).bits() << i
+    i += all.len()
+  bits
+fn same(text: Str, at: Int, want: Simd.Max<U8>) -> Mask.Max<U8>:
+  Simd.Max.load(text, at: at).eq(want)
+
+fn looked_up(table: Str, text: Str) -> [U8]:
+  let all = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 0))
+  var out = [U8(0)].repeat(text.len())
+  var i = 0
+  while i + all.len() <= text.len():
+    let v = Simd.Max.load(text, at: i)
+    (all.at(v) ^ all.at(v >> 4)).store(out!, at: i)
+    i += v.len()
+  out
+
+# The sum of the lanes, in a closure and through a generic function
+fn total<T>(xs: [T], n: Int, zero: T) -> Int:
+  var all = Simd.Max.splat(zero)
+  var i = 0
+  while i < n:
+    all = all + Simd.Max.load(xs, at: i)
+    i += all.len()
+  all.sum()
+fn in_closure(xs: [U16], by: U16) -> Int:
+  let more = Simd.Max.splat(by)
+  let f: fn(Int) -> Int = at => Simd.Max.load(xs, at: at).min(more).sum()
+  var sum = 0
+  var i = 0
+  while i < xs.len():
+    sum += f(i)
+    i += more.len()
+  sum
+fn floats(xs: [F32]) -> [F32]:
+  var out = [F32(0.0)].repeat(xs.len())
+  var i = 0
+  while i < xs.len():
+    let v = Simd.Max.load(xs, at: i)
+    pick_if(v.sqrt() * v, v).store(out!, at: i)
+    i += v.len()
+  out
+fn pick_if(a: Simd.Max<F32>, b: Simd.Max<F32>) -> Simd.Max<F32>:
+  b.gt(Simd.Max.splat<F32>(4.0)).pick(a, b)
+# Without the type written anywhere
+fn turned<T>(v: T) -> T:
+  v.at(v)
+fn reversed(xs: [U8]) -> Int:
+  var sum = 0
+  var i = 0
+  while i < xs.len():
+    let v = turned(Simd.Max.load(xs, at: i))
+    sum += Int(v[1]) * 100 + Int(v[v.len() - 1])
+    i += 32
+  sum
+# Goes on with itself, with the same width
+fn halves(xs: [Int], v: Simd.Max<Int>, n: Int) -> Int:
+  if n == 0 then v.sum() else halves(xs, v + Simd.Max.load(xs, at: 0), n - 1)
+fn twice(xs: [Int]) -> Int:
+  let v = Simd.Max.splat<Int>(0)
+  halves(xs, v, 3) * 8 / v.len()
+
+fn first(n: Int) -> [Int]:
+  var out: [Int] = []
+  for i in 0..n:
+    out.push!(i)
+  out
+
+fn main(io: cap Stdio):
+  var text = ""
+  for i in 0..256:
+    text += [U8.wrap(i * 7 + i / 9)].text()
+  var bad = 0
+  for from in 0..193:
+    for b in 0..8:
+      let want = text[from + b * 9]
+      var bits = 0
+      for k in 0..64:
+        if text[from + k] == want:
+          bits |= 1 << k
+      bad += Int(bits_of(text[from..], want) != bits)
+  let table = "\x07QwertyUiop*-/+z"
+  let out = looked_up(table, text)
+  for i in 0..256:
+    bad += Int(out[i] != table[Int(text[i]) & 15] ^ table[Int(text[i]) >> 4])
+  let small = first(32).map i => U8(i)
+  io.print("{bad} {total(small, 32, U8(0))} {total(first(32).map(i => U16(i * 100)), 32, U16(0))} {total(first(32).map(i => I32(i - 20)), 32, I32(0))}")
+  io.print("{in_closure(first(32).map(i => U16(i * 1000)), 9999)} {twice([1, 1, 1, 1, 1, 1, 1, 1])}")
+  io.print(str(floats(first(16).map i => F32(i))))
+  io.print(str(reversed(first(64).map i => U8(i * 7 + 3 & 15))))

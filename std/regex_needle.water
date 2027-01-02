@@ -76,8 +76,8 @@ struct Needle:
     # What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
     let ta = text[from + self.a..from + self.a + n]
     let tb = text[from + self.b..from + self.b + n]
-    let want_a = Simd.splat<U8, 16>(self.word[self.a])
-    let want_b = Simd.splat<U8, 16>(self.word[self.b])
+    let want_a = Simd.Max.splat(self.word[self.a])
+    let want_b = Simd.Max.splat(self.word[self.b])
     var k = 0
     var tries = 0
     while k + 64 <= n:
@@ -103,11 +103,15 @@ struct Needle:
     if p < 0 then -1 else self.slowly(text, max(p, from + k))
 
   # Where it starts among the 64 places from `i` on, or -1
-  fn in_block(self, text: Str, i: Int, want_a: Simd<U8, 16>, want_b: Simd<U8, 16>) -> Int:
+  fn in_block(self, text: Str, i: Int, want_a: Simd.Max<U8>, want_b: Simd.Max<U8>) -> Int:
     let ta = text[i + self.a..i + self.a + 64]
     let tb = text[i + self.b..i + self.b + 64]
     # One bit for each place where both bytes fit
-    var bits = both(ta, tb, 0, want_a, want_b) | both(ta, tb, 16, want_a, want_b) << 16 | both(ta, tb, 32, want_a, want_b) << 32 | both(ta, tb, 48, want_a, want_b) << 48
+    var bits = 0
+    var k = 0
+    while k < 64:
+      bits |= both(ta, tb, k, want_a, want_b).bits() << k
+      k += want_a.len()
     while bits != 0:
       let p = i + bits.trailing_zeros()
       return p if self.is_at(text, p)
@@ -130,20 +134,20 @@ struct Needle:
     let x = self.bytes[self.a]
     let y = self.bytes[self.b]
     let z = self.bytes[self.c]
-    let want_a = Simd.splat<U8, 16>(U8(low(x)))
-    let want_b = Simd.splat<U8, 16>(U8(low(y)))
-    let want_c = Simd.splat<U8, 16>(U8(low(z)))
-    let fold_a = Simd.splat<U8, 16>(U8(x >> 3 & 32))
-    let fold_b = Simd.splat<U8, 16>(U8(y >> 3 & 32))
-    let fold_c = Simd.splat<U8, 16>(U8(z >> 3 & 32))
-    let wide_a = Simd.splat<U8, 16>(U8(x >> 9))
-    let wide_b = Simd.splat<U8, 16>(U8(y >> 9))
-    let wide_c = Simd.splat<U8, 16>(U8(z >> 9))
+    let want_a = Simd.Max.splat(U8(low(x)))
+    let want_b = Simd.Max.splat(U8(low(y)))
+    let want_c = Simd.Max.splat(U8(low(z)))
+    let fold_a = Simd.Max.splat(U8(x >> 3 & 32))
+    let fold_b = Simd.Max.splat(U8(y >> 3 & 32))
+    let fold_c = Simd.Max.splat(U8(z >> 3 & 32))
+    let wide_a = Simd.Max.splat(U8(x >> 9))
+    let wide_b = Simd.Max.splat(U8(y >> 9))
+    let wide_c = Simd.Max.splat(U8(z >> 9))
     let last = text.len() - self.bytes.len()  # the last place where it can start
     let narrow = x < WIDE and y < WIDE
     var i = from
     var tries = 0
-    while i + 15 <= last:
+    while i + want_a.len() <= last + 1:
       # What follows, from each of the three places on. All have the same length, so one check of an index is enough for them.
       let n = last + 1 - i
       let ta = text[i + self.a..i + self.a + n]
@@ -170,54 +174,65 @@ struct Needle:
         i += k
         continue
       let end = min(n, k + 64)
-      while k + 16 <= end:
-        let m = ((Simd.load<U8, 16>(ta, at: k) | fold_a) - want_a).le(wide_a) & ((Simd.load<U8, 16>(tb, at: k) | fold_b) - want_b).le(wide_b)
+      while k + want_a.len() <= end:
+        let m = in_range(ta, k, want_a, fold_a, wide_a) & in_range(tb, k, want_b, fold_b, wide_b)
         if m.any():
-          var bits = (m & ((Simd.load<U8, 16>(tc, at: k) | fold_c) - want_c).le(wide_c)).bits()
+          var bits = (m & in_range(tc, k, want_c, fold_c, wide_c)).bits()
           while bits != 0:
             let p = i + k + bits.trailing_zeros()
             return p if self.at(text, p)
             bits &= bits -% 1
-        k += 16
+        k += want_a.len()
       i += k
     while i <= last:
       return i if self.at(text, i)
       i += 1
     -1
 
-# One bit for each of 16 places where both bytes are
-fn both(x: Str, y: Str, at: Int, a: Simd<U8, 16>, b: Simd<U8, 16>) -> Int:
-  (Simd.load<U8, 16>(x, at: at).eq(a) & Simd.load<U8, 16>(y, at: at).eq(b)).bits()
 # Whether a byte is somewhere in 128 bytes
-fn one(x: Str, a: Simd<U8, 16>) -> Bool:
-  let k = Simd.load<U8, 16>(x, at: 0).eq(a) | Simd.load<U8, 16>(x, at: 16).eq(a)
-  let l = Simd.load<U8, 16>(x, at: 32).eq(a) | Simd.load<U8, 16>(x, at: 48).eq(a)
-  let m = Simd.load<U8, 16>(x, at: 64).eq(a) | Simd.load<U8, 16>(x, at: 80).eq(a)
-  let n = Simd.load<U8, 16>(x, at: 96).eq(a) | Simd.load<U8, 16>(x, at: 112).eq(a)
-  (k | l | m | n).any()
-fn one_fold(x: Str, a: Simd<U8, 16>, f: Simd<U8, 16>) -> Bool:
-  let k = (Simd.load<U8, 16>(x, at: 0) | f).eq(a) | (Simd.load<U8, 16>(x, at: 16) | f).eq(a)
-  let l = (Simd.load<U8, 16>(x, at: 32) | f).eq(a) | (Simd.load<U8, 16>(x, at: 48) | f).eq(a)
-  let m = (Simd.load<U8, 16>(x, at: 64) | f).eq(a) | (Simd.load<U8, 16>(x, at: 80) | f).eq(a)
-  let n = (Simd.load<U8, 16>(x, at: 96) | f).eq(a) | (Simd.load<U8, 16>(x, at: 112) | f).eq(a)
-  (k | l | m | n).any()
-# Whether both bytes are at the same place somewhere in 64 bytes each
-fn pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>) -> Bool:
-  let m = Simd.load<U8, 16>(x, at: 0).eq(a) & Simd.load<U8, 16>(y, at: 0).eq(b) | Simd.load<U8, 16>(x, at: 16).eq(a) & Simd.load<U8, 16>(y, at: 16).eq(b)
-  let n = Simd.load<U8, 16>(x, at: 32).eq(a) & Simd.load<U8, 16>(y, at: 32).eq(b) | Simd.load<U8, 16>(x, at: 48).eq(a) & Simd.load<U8, 16>(y, at: 48).eq(b)
-  (m | n).any()
+fn one(x: Str, a: Simd.Max<U8>) -> Bool:
+  var all = Simd.Max.load(x, at: 0).eq(a)
+  var i = a.len()
+  while i < 128:
+    all = all | Simd.Max.load(x, at: i).eq(a)
+    i += a.len()
+  all.any()
+fn one_fold(x: Str, a: Simd.Max<U8>, f: Simd.Max<U8>) -> Bool:
+  var all = (Simd.Max.load(x, at: 0) | f).eq(a)
+  var i = a.len()
+  while i < 128:
+    all = all | (Simd.Max.load(x, at: i) | f).eq(a)
+    i += a.len()
+  all.any()
+# The lanes where both bytes are at the same place
+fn both(x: Str, y: Str, i: Int, a: Simd.Max<U8>, b: Simd.Max<U8>) -> Mask.Max<U8>:
+  Simd.Max.load(x, at: i).eq(a) & Simd.Max.load(y, at: i).eq(b)
+# Whether that is so somewhere in 64 bytes each
+fn pairs(x: Str, y: Str, a: Simd.Max<U8>, b: Simd.Max<U8>) -> Bool:
+  var all = both(x, y, 0, a, b)
+  var i = a.len()
+  while i < 64:
+    all = all | both(x, y, i, a, b)
+    i += a.len()
+  all.any()
 # In both cases
-fn fold_pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>, f: Simd<U8, 16>, g: Simd<U8, 16>) -> Bool:
-  let m = (Simd.load<U8, 16>(x, at: 0) | f).eq(a) & (Simd.load<U8, 16>(y, at: 0) | g).eq(b) | (Simd.load<U8, 16>(x, at: 16) | f).eq(a) & (Simd.load<U8, 16>(y, at: 16) | g).eq(b)
-  let n = (Simd.load<U8, 16>(x, at: 32) | f).eq(a) & (Simd.load<U8, 16>(y, at: 32) | g).eq(b) | (Simd.load<U8, 16>(x, at: 48) | f).eq(a) & (Simd.load<U8, 16>(y, at: 48) | g).eq(b)
-  (m | n).any()
+fn fold_pairs(x: Str, y: Str, a: Simd.Max<U8>, b: Simd.Max<U8>, f: Simd.Max<U8>, g: Simd.Max<U8>) -> Bool:
+  var all = (Simd.Max.load(x, at: 0) | f).eq(a) & (Simd.Max.load(y, at: 0) | g).eq(b)
+  var i = a.len()
+  while i < 64:
+    all = all | (Simd.Max.load(x, at: i) | f).eq(a) & (Simd.Max.load(y, at: i) | g).eq(b)
+    i += a.len()
+  all.any()
 # The same for ranges of bytes
-fn wide_pairs(x: Str, y: Str, a: Simd<U8, 16>, b: Simd<U8, 16>, f: Simd<U8, 16>, g: Simd<U8, 16>, v: Simd<U8, 16>, w: Simd<U8, 16>) -> Bool:
-  let k = ((Simd.load<U8, 16>(x, at: 0) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 0) | g) - b).le(w)
-  let l = ((Simd.load<U8, 16>(x, at: 16) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 16) | g) - b).le(w)
-  let m = ((Simd.load<U8, 16>(x, at: 32) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 32) | g) - b).le(w)
-  let n = ((Simd.load<U8, 16>(x, at: 48) | f) - a).le(v) & ((Simd.load<U8, 16>(y, at: 48) | g) - b).le(w)
-  (k | l | m | n).any()
+fn in_range(x: Str, i: Int, a: Simd.Max<U8>, f: Simd.Max<U8>, v: Simd.Max<U8>) -> Mask.Max<U8>:
+  ((Simd.Max.load(x, at: i) | f) - a).le(v)
+fn wide_pairs(x: Str, y: Str, a: Simd.Max<U8>, b: Simd.Max<U8>, f: Simd.Max<U8>, g: Simd.Max<U8>, v: Simd.Max<U8>, w: Simd.Max<U8>) -> Bool:
+  var all = in_range(x, 0, a, f, v) & in_range(y, 0, b, g, w)
+  var i = a.len()
+  while i < 64:
+    all = all | in_range(x, i, a, f, v) & in_range(y, i, b, g, w)
+    i += a.len()
+  all.any()
 
 # ---- from the tree
 

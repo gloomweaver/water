@@ -329,7 +329,7 @@ struct Line:
     wrong(self.n, "expected `{w}`")
   fn class(self: inout Self) -> Str | IoError:
     let c = self.next!()
-    return c if c.len() == 1 and "wlsdv".contains(c)
+    return c if c.len() == 1 and "wlsdvy".contains(c)
     wrong(self.n, "`{c}` is not a class")
   # A name with this mark in front
   fn name(self: inout Self, mark: Str) -> Str | IoError:
@@ -516,6 +516,7 @@ fn shape(op: Str) -> Shape?:
     "vand" | "vor" | "vxor" | "vat" -> Shape(args: "vv", gives: "v")
     "vnot" -> Shape(args: "v", gives: "v")
     "vany" -> Shape(args: "v", gives: "w")
+    "vrep" -> Shape(args: "v", gives: "y")
     _ -> shape_of_lanes(op)
 fn shape_of_lanes(op: Str) -> Shape?:
   return None if op.len() < 4
@@ -627,16 +628,21 @@ fn verify_ins(fun: Fun, i: Ins, block: Int, now: Map<Str, Bool>, classes: Map<St
   var want = ""
   if i.op == "call":
     want = "l" + i.classes
-    if want.contains("v") or i.class == "v":
+    if want.contains("v") or want.contains("y") or i.class == "v" or i.class == "y":
       return wrong(i.line, "a vector never crosses a call")
   else if i.op == "ret":
     want = fun.ret
   else:
     let s = shape(i.op) else:
       return wrong(i.line, "unknown instruction `{i.op}`")
-    if (i.to == "") != (s.gives == "") or not s.gives.contains(i.class):
+    # A `y` is a vector of 32 bytes, with the same operations.
+    let wide = i.op != "vrep" and (i.class == "y" or i.args.len() > 0 and classes.get(i.args[0]) == "y")
+    let gives = if wide then s.gives.replace("v", "y") else s.gives
+    if (i.to == "") != (gives == "") or not gives.contains(i.class):
       return wrong(i.line, "`{i.op}` cannot give a `{i.class}`")
     want = s.args.replace("=", i.class)
+    if wide:
+      want = want.replace("v", "y")
     return wrong(i.line, "`alloc8` belongs in the first block") if i.op == "alloc8" and block > 0
   return wrong(i.line, other_count(i.op)) if want.len() != i.args.len()
   for k in 0..i.args.len():
@@ -651,7 +657,7 @@ fn verify_ins(fun: Fun, i: Ins, block: Int, now: Map<Str, Bool>, classes: Map<St
     else if a.starts_with("$"):
       if c != "l":
         return wrong(i.line, a + " is an `l`")
-    else if a.starts_with("@") != (c == "@") or c == "v":
+    else if a.starts_with("@") != (c == "@") or c == "v" or c == "y":
       return wrong(i.line, "`{a}` cannot be here")
   return verify_call(i, signatures!) if i.op == "call" and i.args[0].starts_with("$")
   ()

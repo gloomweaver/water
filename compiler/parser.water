@@ -513,6 +513,7 @@ struct Parser:
   expands: Bool
   depth: Int = 0
   timeout: Duration? = None  # for the test that comes next
+  wide: Bool = false  # whether the function being read uses `Simd.Max`
 
   fn items(self: inout Self, gs: [Node], into: inout [Item], out: cap Expansion) -> () | Error:
     var i = 0
@@ -855,12 +856,14 @@ struct Parser:
 
   fn fun(self: inout Self, gs: [Node], at: inout At, bare: Bool) -> Fun | Error:
     let n = name(gs, at!)?
+    let before = replace(self.wide!, false)
     let g = generics(gs, at!)?
     let ps = self.params!(gs, at!, bare)?
     let ret = self.result!(gs, at!)?
     let body = self.body!(gs, at!)?
     done(gs, at)?
-    Fun(name: n, generics: g, params: ps, ret: ret, body: body)
+    let wide = replace(self.wide!, before)
+    Fun(name: n, generics: g, params: ps, ret: ret, body: body, wide: wide)
 
   fn item(self: inout Self, gs: [Node], at: inout At) -> Item | Error:
     let t = gs[at.i].kids[0]
@@ -1160,6 +1163,7 @@ struct Parser:
   # A name and its type arguments
   fn path(self: inout Self, gs: [Node], at: inout At) -> ast.Path | Error:
     let n = dotted(gs, at!)?
+    self.wide = self.wide or ast.is_max(n.s)
     ast.Path(pos: n.pos, name: n.s, args: self.ty_args!(gs, at!)?, mark: n.mark)
 
   # The name of a capability, maybe with limits: `Fs.limit(read: "data/**")` or `Stdio.stdout()`
@@ -1597,6 +1601,7 @@ struct Parser:
       let marked = eat(gs, at!, "!")
       if marked and (not is_kind(gs, at, reader.PARENS) or is_at(gs, at, 1, "=>")):
         return wrong(gs, at, "G007", "`!` stands before the arguments of a call that changes its receiver, `x.name!(...)`, or at the end of an argument that a call changes, `f(x.name!)`")
+      self.wide = self.wide or n is Name and ast.is_max(n.s + "." + member.text)
       return self.postfix!(gs, at!, Expr(pos: pos, kind: ast.Member(of: [a], name: member.text, at: member.pos)))
     a
 

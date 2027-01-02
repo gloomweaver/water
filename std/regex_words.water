@@ -3,7 +3,7 @@
 # For `std.regex`: a quick search for many texts at once, which others call Teddy.
 #
 # Three bytes of each text tell it from most other places. Each text belongs to one of 8 groups, and for each of the three bytes there are two
-# tables, for the lower and the upper half of a byte, with one bit for each group. `Simd` looks up 16 places at once. Where a bit is left
+# tables, for the lower and the upper half of a byte, with one bit for each group. `Simd` looks up 16 or 32 places at once. Where a bit is left
 # after all six, a text of its group may be, so those are compared.
 import std.regex_needle as needle
 
@@ -136,18 +136,18 @@ fn hits(groups: [Group], used: Int) -> Int:
 # that place, and so does no other one.
 fn find(words: Str, text: Str, from: Int) -> Int:
   let table = words[0..STARTS]
-  let low_a = Simd.load<U8, 16>(table, at: 0)
-  let high_a = Simd.load<U8, 16>(table, at: 16)
-  let low_b = Simd.load<U8, 16>(table, at: 32)
-  let high_b = Simd.load<U8, 16>(table, at: 48)
-  let low_c = Simd.load<U8, 16>(table, at: 64)
-  let high_c = Simd.load<U8, 16>(table, at: 80)
+  let low_a = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 0))
+  let high_a = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 16))
+  let low_b = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 32))
+  let high_b = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 48))
+  let low_c = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 64))
+  let high_c = Simd.Max.repeat(Simd.load<U8, 16>(table, at: 80))
   let step = Int(words[STEP])
   let last = text.len() - (KEYS - 1) * step  # behind the last place with all keys
   var i = from
   var wrong = 0
   var near = min(last, from + 512)  # Where matches are close to each other, it is there already.
-  while i + 16 <= last:
+  while i + low_a.len() <= last:
     if i >= near:
       # Fetches the next part of the text from memory. Some processors do not ask for enough of it ahead by themselves.
       near = min(last, i + PART)
@@ -156,30 +156,33 @@ fn find(words: Str, text: Str, from: Int) -> Int:
     while i + 64 <= near and not some(text[i..i + 64], text[i + step..i + step + 64], text[i + 2 * step..i + 2 * step + 64], low_a, high_a, low_b, high_b, low_c, high_c):
       i += 64
     let end = min(last, i + 64)
-    while i + 16 <= end:
+    while i + low_a.len() <= end:
       let m = key(text, i, low_a, high_a) & key(text, i + step, low_b, high_b) & key(text, i + 2 * step, low_c, high_c)
-      var bits = m.ne(Simd.splat<U8, 16>(0)).bits()
+      var bits = m.ne(Simd.Max.splat<U8>(0)).bits()
       while bits != 0:
         let p = i + bits.trailing_zeros()
         return p if is_at(words, text, p, from)
         wrong += 1
         bits &= bits - 1
-      i += 16
+      i += low_a.len()
     return CROWDED if wrong > 256 + (i - from) / 32
   while i + (Int(words[USED]) - 1) * step < text.len():
     return i if is_at(words, text, i, from)
     i += 1
   NONE
 
-# The groups that have this byte as one of their keys, for 16 places
-fn key(text: Str, at: Int, low: Simd<U8, 16>, high: Simd<U8, 16>) -> Simd<U8, 16>:
-  let v = Simd.load<U8, 16>(text, at: at)
+# The groups that have this byte as one of their keys, for as many places as a vector has lanes
+fn key(text: Str, at: Int, low: Simd.Max<U8>, high: Simd.Max<U8>) -> Simd.Max<U8>:
+  let v = Simd.Max.load(text, at: at)
   low.at(v) & high.at(v >> 4)
 # Whether a group has its keys somewhere in 64 places. Each of the three texts is where one of them would be.
-fn some(a: Str, b: Str, c: Str, low_a: Simd<U8, 16>, high_a: Simd<U8, 16>, low_b: Simd<U8, 16>, high_b: Simd<U8, 16>, low_c: Simd<U8, 16>, high_c: Simd<U8, 16>) -> Bool:
-  let m = key(a, 0, low_a, high_a) & key(b, 0, low_b, high_b) & key(c, 0, low_c, high_c) | key(a, 16, low_a, high_a) & key(b, 16, low_b, high_b) & key(c, 16, low_c, high_c)
-  let n = key(a, 32, low_a, high_a) & key(b, 32, low_b, high_b) & key(c, 32, low_c, high_c) | key(a, 48, low_a, high_a) & key(b, 48, low_b, high_b) & key(c, 48, low_c, high_c)
-  (m | n).ne(Simd.splat<U8, 16>(0)).any()
+fn some(a: Str, b: Str, c: Str, low_a: Simd.Max<U8>, high_a: Simd.Max<U8>, low_b: Simd.Max<U8>, high_b: Simd.Max<U8>, low_c: Simd.Max<U8>, high_c: Simd.Max<U8>) -> Bool:
+  var all = key(a, 0, low_a, high_a) & key(b, 0, low_b, high_b) & key(c, 0, low_c, high_c)
+  var i = low_a.len()
+  while i < 64:
+    all = all | key(a, i, low_a, high_a) & key(b, i, low_b, high_b) & key(c, i, low_c, high_c)
+    i += low_a.len()
+  all.ne(Simd.Max.splat<U8>(0)).any()
 
 # Reads one byte of each 64
 fn touch(text: Str) -> U8:

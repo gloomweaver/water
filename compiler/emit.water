@@ -437,6 +437,7 @@ struct Job:
   sym: Str
   f: FnRef
   by_address: Bool
+  wide: Bool = false  # the version for 32 bytes of a function with `Simd.Max`
   view: Bool = false  # generic code as it stands, for an editor
 struct HelperJob:
   sym: Str
@@ -634,6 +635,7 @@ struct Gen:
   shared: [Shared] = []
   n: Int = 0
   insts: Map<Str, Str> = Map()
+  wide: Bool = false  # whether functions with `Simd.Max` get a second version
   jobs: [Job] = []
   job: Int = 0  # the next one to do
   helpers: Map<Str, Str> = Map()
@@ -1152,7 +1154,7 @@ struct Gen:
     let t = self.ts.bare(of)
     return if t == UNIT or t == NEVER
     if self.ts.kind(t) == SIMD:
-      let v = self.op!("v", "loadv " + r)
+      let v = self.vec!(t, r)
       self.o!("storev {v}, {addr}")
       return ()
     if self.ts.agg(t):
@@ -1564,18 +1566,21 @@ struct Gen:
   # ---- vectors
 
   # The value of a vector as a register, and a register as a value.
-  fn vec(self: inout Self, r: Str) -> Str:
-    self.op!("v", "loadv " + r)
+  fn vec(self: inout Self, t: Int, r: Str) -> Str:
+    self.vop!(t, "loadv " + r)
+  # An operation that gives a vector of type `t`
+  fn vop(self: inout Self, t: Int, rest: Str) -> Str:
+    self.op!(if self.ts.size(t) > 16 then "y" else "v", rest)
   fn vec_value(self: inout Self, t: Int, r: Str) -> V:
-    let s = self.slot!(16)
+    let s = self.slot!(self.ts.size(t))
     self.o!("storev {r}, {s}")
     self.val(t, s, 0)
   # Compares two vectors of type `t` lane by lane.
   fn lanes(self: inout Self, t: Int, o: Str, x: Str, y: Str) -> Str:
     let k = self.ts.lane(t)
     let e = self.ts.part(t, 0)
-    var a = self.vec!(x)
-    var b = self.vec!(y)
+    var a = self.vec!(t, x)
+    var b = self.vec!(t, y)
     if o == "gt" or o == "ge":
       let c = a
       a = b
@@ -1583,30 +1588,33 @@ struct Gen:
     let float = self.float(e)
     let lt = (if float then "vclt." else (if self.ts.all[e].flag then "vcslt." else "vcult.")) + k + " "
     match o:
-      "eq" -> self.op!("v", "vceq.{k} {a}, {b}")
+      "eq" -> self.vop!(t, "vceq.{k} {a}, {b}")
       "ne":
-        self.op!("v", "vnot " + self.op!("v", "vceq.{k} {a}, {b}"))
-      "lt" | "gt" -> self.op!("v", "{lt}{a}, {b}")
+        self.vop!(t, "vnot " + self.vop!(t, "vceq.{k} {a}, {b}"))
+      "lt" | "gt" -> self.vop!(t, "{lt}{a}, {b}")
       _:
-        return self.op!("v", "vcle.{k} {a}, {b}") if float
-        self.op!("v", "vnot " + self.op!("v", "{lt}{b}, {a}"))
+        return self.vop!(t, "vcle.{k} {a}, {b}") if float
+        self.vop!(t, "vnot " + self.vop!(t, "{lt}{b}, {a}"))
   # 1 if every lane of two vectors is equal.
   fn all_equal(self: inout Self, t: Int, x: Str, y: Str) -> Str:
     let r = self.op!("w", "vany " + self.lanes!(t, "ne", x, y))
     self.flag!("ceqw {r}, 0")
   # Lanes of `a` where the mask in the register `c` is set, and of `b` elsewhere.
-  fn pick(self: inout Self, c: Str, a: Str, b: Str) -> Str:
-    let va = self.vec!(a)
-    let vb = self.vec!(b)
-    let x = self.op!("v", "vand {va}, {c}")
-    let n = self.op!("v", "vnot " + c)
-    let y = self.op!("v", "vand {vb}, {n}")
-    self.op!("v", "vor {x}, {y}")
+  fn pick(self: inout Self, t: Int, c: Str, a: Str, b: Str) -> Str:
+    let va = self.vec!(t, a)
+    let vb = self.vec!(t, b)
+    let x = self.vop!(t, "vand {va}, {c}")
+    let n = self.vop!(t, "vnot " + c)
+    let y = self.vop!(t, "vand {vb}, {n}")
+    self.vop!(t, "vor {x}, {y}")
 
   # ---- functions
 
   fn fx(self, ret: Int, env: Env, outer: Outer) -> Fx:
     Fx(ret: ret, env: env, outer: outer, cap_size: if outer is Outer.ByVal or outer is Outer.Task then 16 else 0)
+  # A new name. The backend may use instructions for 32 bytes in functions that end in `_wide`.
+  fn sym(self: inout Self, name: Str, wide: Bool) -> Str:
+    name + str(self.id!()) + (if wide then "_wide" else "")
   # Starts a function without type parameters that only the compiler calls.
   fn begin(self: inout Self):
     let f = self.fx(UNIT, Env(), Outer.No)
@@ -1625,16 +1633,18 @@ struct Gen:
     self.o!("ret")
     self.finish!(sym, sig, UNIT)
 
+  # A function with `Simd.Max` calls others like it with the same width.
   fn version(self: inout Self, p: Prog, f: FnRef, by_address: Bool) -> Str:
-    var key = (if by_address then "v" else "f") + str(f.fun)
+    let wide = self.ts.wide and (p.funs[f.fun].wide or reader.any(f.types) t => self.ts.has_max(t))
+    var key = (if by_address then "v" else "f") + (if wide then "w" else "") + str(f.fun)
     if f.own >= 0:
       key += " " + str(self.ts.canon(f.own))
     for t in f.types:
       key += "," + str(self.ts.canon(t))
     return self.insts[key] if self.insts.has(key)
-    let s = "$w_" + p.funs[f.fun].name.s + "_" + str(self.id!())
+    let s = self.sym!("$w_" + p.funs[f.fun].name.s + "_", wide)
     self.insts.set!(key, s)
-    self.jobs.push!(Job(sym: s, f: f, by_address: by_address))
+    self.jobs.push!(Job(sym: s, f: f, by_address: by_address, wide: wide))
     s
   fn instance(self: inout Self, p: Prog, f: FnRef) -> Str:
     self.version!(p, f, false)

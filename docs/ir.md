@@ -39,6 +39,7 @@ its IEEE 754 bits**: `%x =d copy 4607182418800017408` is 1.0. So no backend has 
 | `s` | 32-bit float |
 | `d` | 64-bit float |
 | `v` | 128 bits, as described under "Vectors" |
+| `y` | 256 bits, only for LLVM on x86-64, in functions whose name ends in `_wide` |
 
 Integers have no sign; the operation decides. A register gets its value in exactly one place, and that place comes before every use on
 every way through the function. An operand of class `w` may also be an `l` register, which gives its lower half. All other classes must match.
@@ -153,4 +154,7 @@ or `.s` and `.d` for floats. Lane 0 is at the lowest address. Each lane follows 
 - `%n =l vsum.b V`: the sum of all lanes, as numbers without a sign. For `.b`, `.h`, `.w` and `.l`.
 - `%m =w vany V`: 1 if any bit is set, otherwise 0.
 
-A `v` never crosses a call; the compiler passes the address of 16 bytes instead. QBE has no vectors, so its programs call functions of the runtime for them, with the same results.
+A `y` has twice as many lanes, and the same operations. `vat` looks up each 16 bytes in the half of the table next to them. `%y =y vrep V` has a `v` in both
+halves.
+
+A `v` or `y` never crosses a call; the compiler passes its address instead. QBE has no vectors, so its programs call functions of the runtime for them, with the same results.

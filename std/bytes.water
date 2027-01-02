@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: MIT-0
 
-# Searches for single bytes, 16 at a time.
+# Searches for single bytes, 16 or 32 at a time.
 #
 #   bytes.find(text, 10)            the first newline, or None
 #   bytes.rfind(text, 10)           the last one
@@ -9,24 +9,33 @@
 #
 # To go on after a match, pass the rest: `bytes.find(text[i..], 10)`.
 
-# Whether it is somewhere in 64 bytes
-fn within(s: Str, want: Simd<U8, 16>) -> Bool:
-  let a = Simd.load<U8, 16>(s, at: 0).eq(want) | Simd.load<U8, 16>(s, at: 16).eq(want)
-  let b = Simd.load<U8, 16>(s, at: 32).eq(want) | Simd.load<U8, 16>(s, at: 48).eq(want)
-  (a | b).any()
-fn within_both(s: Str, want: Simd<U8, 16>) -> Bool:
-  let a = Simd.load<U8, 16>(s, at: 0).eq(want) | Simd.load<U8, 16>(s, at: 16).eq(want)
-  let b = Simd.load<U8, 16>(s, at: 32).eq(want) | Simd.load<U8, 16>(s, at: 48).eq(want)
-  let c = Simd.load<U8, 16>(s, at: 64).eq(want) | Simd.load<U8, 16>(s, at: 80).eq(want)
-  let d = Simd.load<U8, 16>(s, at: 96).eq(want) | Simd.load<U8, 16>(s, at: 112).eq(want)
-  (a | b | c | d).any()
-# The smallest of each 16 bytes that stand below each other in 128 bytes
-fn least(s: Str) -> Simd<U8, 16>:
-  let a = Simd.load<U8, 16>(s, at: 0).min(Simd.load<U8, 16>(s, at: 16))
-  let b = Simd.load<U8, 16>(s, at: 32).min(Simd.load<U8, 16>(s, at: 48))
-  let c = Simd.load<U8, 16>(s, at: 64).min(Simd.load<U8, 16>(s, at: 80))
-  let d = Simd.load<U8, 16>(s, at: 96).min(Simd.load<U8, 16>(s, at: 112))
-  a.min(b).min(c.min(d))
+# Whether it is somewhere in 128 bytes
+fn within(s: Str, want: Simd.Max<U8>) -> Bool:
+  var all = Simd.Max.load(s, at: 0).eq(want)
+  var i = want.len()
+  while i < 128:
+    all = all | Simd.Max.load(s, at: i).eq(want)
+    i += want.len()
+  all.any()
+# The smallest byte of 256, among others
+fn least(s: Str) -> Simd.Max<U8>:
+  var all = Simd.Max.load(s, at: 0)
+  var i = all.len()
+  while i < 256:
+    all = all.min(Simd.Max.load(s, at: i))
+    i += all.len()
+  all
+# A place from `from` on with nothing before it, and with the byte or the end less than 256 bytes after it
+fn skip(s: Str, b: U8, from: Int) -> Int:
+  let want = Simd.Max.splat(b)
+  var i = from
+  if b == 0:
+    # There is one where the smallest byte is one, which takes fewer comparisons.
+    while i + 256 <= s.len() and not least(s[i..i + 256]).eq(want).any():
+      i += 256
+  while i + 128 <= s.len() and not within(s[i..i + 128], want):
+    i += 128
+  i
 fn find(s: Str, b: U8) -> Int?:
   let want = Simd.splat<U8, 16>(b)
   let n = s.len()
@@ -36,19 +45,8 @@ fn find(s: Str, b: U8) -> Int?:
     let bits = Simd.load<U8, 16>(s, at: i).eq(want).bits()
     return i + bits.trailing_zeros() if bits != 0
     i += 16
-  if b == 0:
-    # There is one where the smallest byte is one, which takes fewer comparisons.
-    while i + 256 <= n:
-      let t = s[i..i + 256]
-      break if least(t[0..128]).min(least(t[128..256])).eq(want).any()
-      i += 256
-  # Eight or four vectors at once, and one test for all of them.
-  while i + 128 <= n:
-    break if within_both(s[i..i + 128], want)
-    i += 128
-  while i + 64 <= n:
-    break if within(s[i..i + 64], want)
-    i += 64
+  if i + 128 <= n:
+    i = skip(s, b, i)
   while i + 16 <= n:
     let bits = Simd.load<U8, 16>(s, at: i).eq(want).bits()
     return i + bits.trailing_zeros() if bits != 0
@@ -74,47 +72,44 @@ fn rfind(s: Str, b: U8) -> Int?:
     return i if s[i] == b
   None
 
-# How many of 64 bytes, for each of the 16 lanes. One check of the slice stands for those of all four parts.
-fn hits(s: Str, want: Simd<U8, 16>, one: Simd<U8, 16>, zero: Simd<U8, 16>) -> Simd<U8, 16>:
-  let a = Simd.load<U8, 16>(s, at: 0).eq(want).pick(one, zero) + Simd.load<U8, 16>(s, at: 16).eq(want).pick(one, zero)
-  let b = Simd.load<U8, 16>(s, at: 32).eq(want).pick(one, zero) + Simd.load<U8, 16>(s, at: 48).eq(want).pick(one, zero)
-  a + b
-fn hit(s: Str, at: Int, want: Simd<U8, 16>, one: Simd<U8, 16>, zero: Simd<U8, 16>) -> Simd<U8, 16>:
-  Simd.load<U8, 16>(s, at: at).eq(want).pick(one, zero)
-fn count(s: Str, b: U8) -> Int:
-  let want = Simd.splat<U8, 16>(b)
-  let n = s.len()
-  var i = 0
+# How many of the first bytes, up to the last 255
+fn many(s: Str, b: U8) -> Int:
+  let want = Simd.Max.splat(b)
+  let zero = Simd.Max.splat<U8>(0)
+  let one = Simd.Max.splat<U8>(1)
+  let n = want.len()
+  let end = s.len() / 256 * 256
   var c = 0
-  let zero = Simd.splat<U8, 16>(0)
-  let one = Simd.splat<U8, 16>(1)
-  # Each lane counts for itself, up to 252, and then they are added.
-  while i + 64 <= n:
-    let part = s[i..min(n, i + 4032)]
+  var i = 0
+  while i < end:
+    # Each lane counts for itself, up to 240, and then they are added.
+    let part = s[i..min(end, i + 3840)]
     # Four sums, because an addition that waits for the one before it takes longer than the rest of the loop.
     var sum = zero
     var sum_b = zero
     var sum_c = zero
     var sum_d = zero
     var k = 0
-    while k + 128 <= part.len():
-      let x = part[k..k + 128]
-      sum = sum + hit(x, 0, want, one, zero) + hit(x, 64, want, one, zero)
-      sum_b = sum_b + hit(x, 16, want, one, zero) + hit(x, 80, want, one, zero)
-      sum_c = sum_c + hit(x, 32, want, one, zero) + hit(x, 96, want, one, zero)
-      sum_d = sum_d + hit(x, 48, want, one, zero) + hit(x, 112, want, one, zero)
-      k += 128
-    sum = sum + sum_b + (sum_c + sum_d)
-    if k + 64 <= part.len():
-      sum = sum + hits(part[k..k + 64], want, one, zero)
-      k += 64
-    c += sum.sum()
+    while k + 4 * n <= part.len():
+      let x = part[k..k + 4 * n]
+      sum = sum + hit(x, 0, want, one, zero)
+      sum_b = sum_b + hit(x, n, want, one, zero)
+      sum_c = sum_c + hit(x, 2 * n, want, one, zero)
+      sum_d = sum_d + hit(x, 3 * n, want, one, zero)
+      k += 4 * n
+    c += (sum + sum_b + (sum_c + sum_d)).sum()
     i += k
-  var sum = zero
+  c
+fn hit(s: Str, at: Int, want: Simd.Max<U8>, one: Simd.Max<U8>, zero: Simd.Max<U8>) -> Simd.Max<U8>:
+  Simd.Max.load(s, at: at).eq(want).pick(one, zero)
+fn count(s: Str, b: U8) -> Int:
+  let want = Simd.splat<U8, 16>(b)
+  let n = s.len()
+  var c = if n >= 256 then many(s, b) else 0
+  var i = n / 256 * 256
   while i + 16 <= n:
-    sum = sum + Simd.load<U8, 16>(s, at: i).eq(want).pick(one, zero)
+    c += Simd.load<U8, 16>(s, at: i).eq(want).count()
     i += 16
-  c += sum.sum()
   if n >= 16:
     return c + (Simd.load<U8, 16>(s, at: n - 16).eq(want).bits() >> 16 - (n - i)).count_ones()
   while i < n:

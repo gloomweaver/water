@@ -352,6 +352,13 @@ bundles and auto-threading, tasks with
   `& | ^`, `not()` and `pick(a, b)`. `sum()` adds the lanes of integers up to an `Int`. `table.at(indexes)`,
   both `Simd<U8, 16>`, looks up 16 bytes at once: lane k is `table[indexes[k] & 15]`, so only the lowest 4 bits of an index count. `==` is one `Bool` for the whole vector. Every backend and CPU gives the same results. With QBE each
   operation is a call into the runtime, which is slow, so use it for correctness only.
+- `Simd.Max<T>` is a vector that is as wide as the processor allows: 32 bytes on x86-64 with AVX2, and 16 bytes elsewhere. `v.len()` says how
+  many values that are, and loops count with it. `Simd.Max.splat(b)` and `Simd.Max.load(text, at: i)` take the type from their argument; a
+  written number needs it, as in `Simd.Max.splat<U8>(10)`. The methods are those of `Simd`, and comparisons give a `Mask.Max<T>`.
+  `Simd.Max.repeat(table)` has a `Simd<U8, 16>` in each half, because `at` looks up each 16 bytes in the half of the table next to them.
+  A release build has two versions of each function that uses `Simd.Max`, and the program takes the one for its processor. Other builds only have
+  the one for 16 bytes. Such a vector can be a parameter, a result and a variable, but not in a field, in the operation of a capability or in a
+  constant that a function computes, and a type alias cannot stand for it.
 - Floats have `sqrt`, `floor`, `ceil`, `trunc` and `abs`, and so do vectors of floats, for each lane. The square root of a number below 0 is NaN.
 - `Int` and `U64` have `count_ones`, `trailing_zeros` and `leading_zeros`. For 0 the last two give 64.
 - `Array<T, N>` holds N values in place. `N` is a written number, and an array takes at most 65,536 bytes, because it lives on

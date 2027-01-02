@@ -891,8 +891,15 @@ typedef uint8_t Bytes __attribute__((vector_size(16)));
 #include <arm_neon.h>
 #elif defined(__x86_64__)
 #include <cpuid.h>
-int rt_has_pshufb;
-__attribute__((constructor)) static void look_at_processor(void) { unsigned a, b, c, d; rt_has_pshufb = __get_cpuid(1, &a, &b, &c, &d) && c >> 9 & 1; }
+int rt_has_pshufb, rt_has_avx2;
+__attribute__((constructor)) static void look_at_processor(void) {
+  unsigned a, b, c, d;
+  rt_has_pshufb = __get_cpuid(1, &a, &b, &c, &d) && c >> 9 & 1;
+  __builtin_cpu_init();
+  rt_has_avx2 = __builtin_cpu_supports("avx2") != 0;  // also asks whether the system saves the wide registers
+}
+// Whether to take the version for 32 bytes of a function with `Simd.Max`
+int rt_wide(void) { return rt_has_avx2; }
 __attribute__((noinline, cold)) static Bytes table_slowly(Bytes t, Bytes i) { Bytes r; for (int k = 0; k < 16; k++) r[k] = t[i[k]]; return r; }
 #endif
 __attribute__((always_inline)) inline Bytes rt_table(Bytes t, Bytes i) {

@@ -218,9 +218,9 @@ fn line_around(text: Str, i: Int, least: Int) -> Span:
 
 # How many lines have a byte like `b`, which is one unit of a needle, in them. Lines end with `\n`.
 fn lines_with(text: Str, b: Int) -> Int:
-  let want = Simd.splat<U8, 16>(U8(needle.low(b)))
-  let fold = Simd.splat<U8, 16>(U8(b >> 3 & 32))
-  let end = Simd.splat<U8, 16>(10)
+  let want = Simd.Max.splat(U8(needle.low(b)))
+  let fold = Simd.Max.splat(U8(b >> 3 & 32))
+  let end = Simd.Max.splat<U8>(10)
   let last = text.len() / 64 * 64
   let rest = text[last..] + "\n".repeat(64)
   var n = 0
@@ -229,7 +229,7 @@ fn lines_with(text: Str, b: Int) -> Int:
   while k <= last:
     let part = if k < last then text[k..k + 64] else rest[0..64]
     let hits = U64.wrap(marks(part, want, fold))
-    let ends = U64.wrap(marks(part, end, Simd.splat<U8, 16>(0)))
+    let ends = U64.wrap(marks(part, end, Simd.Max.splat<U8>(0)))
     let any = hits | ends
     # A one is added where each line starts. It moves through everything that is neither, and stops at the first hit or end.
     let gaps = any ^ U64.wrap(-1)
@@ -239,12 +239,13 @@ fn lines_with(text: Str, b: Int) -> Int:
     k += 64
   n
 # One bit for each of 64 bytes
-fn marks(x: Str, want: Simd<U8, 16>, fold: Simd<U8, 16>) -> Int:
-  let a = (Simd.load<U8, 16>(x, at: 0) | fold).eq(want).bits()
-  let b = (Simd.load<U8, 16>(x, at: 16) | fold).eq(want).bits()
-  let c = (Simd.load<U8, 16>(x, at: 32) | fold).eq(want).bits()
-  let d = (Simd.load<U8, 16>(x, at: 48) | fold).eq(want).bits()
-  a | b << 16 | c << 32 | d << 48
+fn marks(x: Str, want: Simd.Max<U8>, fold: Simd.Max<U8>) -> Int:
+  var bits = 0
+  var i = 0
+  while i < 64:
+    bits |= (Simd.Max.load(x, at: i) | fold).eq(want).bits() << i
+    i += want.len()
+  bits
 
 fn build(pattern: Str, o: Options) -> Regex | syntax.Bad | engine.TooBig:
   let p = syntax.read(pattern, o.flags)?

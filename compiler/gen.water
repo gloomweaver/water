@@ -2703,7 +2703,7 @@ fn computed(g: inout Gen, p: Prog, m: Int, at: Int) -> V | None | Error:
   g.finish!(sym, "l %out", UNIT)
   g.busy.pop!()
   return None if not g.out[from..].contains("call $w_") or g.ts.holds_chan(made)
-  return fail("E131", c.value.pos, "a function computes this constant when the program is compiled, so it cannot hold a `" + g.ts.show(made) + "`") if not g.can_dump(made)
+  return fail("E131", c.value.pos, "a function computes this constant when the program is compiled, so it cannot hold a `" + g.ts.show(made) + "`") if not g.can_dump(made) or g.ts.has_max(made)
   let n = max(g.ts.size(made), 8)
   if not g.sites.any(s => s.key == key):
     let fx = g.fx(UNIT, Env(module: m), emit.Outer.No)
@@ -3145,8 +3145,8 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     # The same count for each lane
     let e = g.ts.part(x.t, 0)
     can_shift(g!, p, e, y.r, pos)?
-    let v = g.vec!(x.r)
-    return g.vec_value!(x.t, g.op!("v", (if g.ts.all[e].flag then "vsar." else "vshr.") + g.ts.lane(x.t) + " {v}, {y.r}"))
+    let v = g.vec!(x.t, x.r)
+    return g.vec_value!(x.t, g.vop!(x.t, (if g.ts.all[e].flag then "vsar." else "vshr.") + g.ts.lane(x.t) + " {v}, {y.r}"))
   if not g.ts.same(x.t, y.t):
     return fail("E100", pos, "`{o}` needs two values of one type, not `" + g.ts.show(x.t) + "` and `" + g.ts.show(y.t) + "`")
   let t = x.t
@@ -3175,9 +3175,9 @@ fn arith(g: inout Gen, p: Prog, o: Str, x: V, y: V, pos: Pos) -> V | Error:
     return refused if op == ""
     if op.ends_with("."):
       op += g.ts.lane(t)
-    let a = g.vec!(x.r)
-    let b = g.vec!(y.r)
-    return g.vec_value!(t, g.op!("v", "{op} {a}, {b}"))
+    let a = g.vec!(x.t, x.r)
+    let b = g.vec!(y.t, y.r)
+    return g.vec_value!(t, g.vop!(t, "{op} {a}, {b}"))
   let wraps = o == "+%" or o == "-%" or o == "*%"
   let op = match o:
     "+" | "+%" -> "add"
@@ -3439,7 +3439,7 @@ fn catch_value(g: inout Gen, p: Prog, c: ast.Catch, want: Int, pos: Pos) -> V | 
         w = g.union!(p, ms)
   let ret = g.fs[g.top].ret
   let lent = g.fs[g.top].locals.map l => l.lent
-  let sym = "$catch" + str(g.id!())
+  let sym = g.sym!("$catch", g.ts.wide)
   let to = "%to" + str(g.id!())
   let back = "%back" + str(g.id!())
   var fx = g.fx(ret, g.fs[g.top].env, emit.Outer.ByRef)
@@ -4264,7 +4264,7 @@ fn lambda(g: inout Gen, p: Prog, l: ast.Lambda, w: Int) -> V | Error:
     prog.in_order(f)?
     ps = param_types(g!, p, f, env)?
     ret = ret_type(g!, p, f, env)?
-  let sym = "$lambda" + str(g.id!())
+  let sym = g.sym!("$lambda", g.ts.wide)
   var fresh = g.fx(ret, env, if task then emit.Outer.Task else emit.Outer.ByVal)
   if ret < 0:
     fresh.closed = if f.name.s == parser.LATE then "a call that runs later (write `(f g(x))?` if it belongs to `f`)" else "a function without a known result type"
@@ -4371,8 +4371,10 @@ fn cap_ops(g: inout Gen, p: Prog, t: Int) -> [Op] | Error:
   let env = Env(module: g.ts.all[t].module, names: c.generics, types: g.ts.all[t].parts)
   var out = []
   for f in c.funs:
+    let maxed = replace(g.ts.maxed!, false)
     let ps = param_types(g!, p, f, env)?
     let ret = ret_type(g!, p, f, env)?
+    return fail("E105", f.name.pos, "a capability cannot pass a `Simd.Max`, whose size is only known inside of a function") if replace(g.ts.maxed!, maxed)
     out.push!(Op(name: f.name.s, params: ps, ret: ret))
   out
 
@@ -4446,7 +4448,7 @@ fn handler(g: inout Gen, p: Prog, x: ast.With) -> () | Error:
     if not equal and not part:
       return fail("E100", x.funs[at].name.pos, "`" + op.name + "` must have the type `" + g.ts.show(want) + "`" + less(g, ret, op.ret))
     let does = if absent and rest >= 0 then passed_on(g, t, op, x.funs[rest]) else if absent then stops("this handler for `{g.ts.show(t)}` has no `fn {op.name}`", pos) else x.funs[at].body
-    let sym = "$handler" + str(g.id!())
+    let sym = g.sym!("$handler", g.ts.wide)
     var fx = g.fx(ret, env, emit.Outer.ByRef)
     # The handler's functions share one environment, so later ones reuse earlier captures.
     for c in captures:
@@ -5433,16 +5435,27 @@ fn call_in(g: inout Gen, p: Prog, f: Expr, args: [ast.Arg], mem: Local, amp: Boo
       let m = i.of[0].kind
       if m is ast.Member:
         let n = m.of[0].kind
-        if n is Name:
-          if n.s == "Simd" and not is_local(g!, n)?:
-            let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: f.pos, name: n.s, args: i.types, mark: n.mark)), f.pos)?
+        let name = if n is Name then n else if n is ast.Member then through(g!, p, n)? else Name(s: "", mark: 0, pos: f.pos)
+        if name.s == "Simd" or name.s == "Simd.Max":
+          if not is_local(g!, name)?:
+            let t = g.ty!(p, ast.Ty(kind: ast.Path(pos: f.pos, name: name.s, args: i.types, mark: name.mark)), f.pos)?
             no_amp(amp, pos)?
             return simd_static(g!, p, t, m.name, args, pos)
       var ts = []
       for t in i.types:
         ts.push!(g.ty!(p, t, f.pos)?)
       call_base(g!, p, f, i.of[0], ts, args, mem, amp, w, pos)
+    m: ast.Member if on_max(m) and not is_local(g!, Name(s: "Simd", mark: walk.head_mark(f), pos: f.pos))?:
+      no_amp(amp, pos)?
+      simd_static(g!, p, -1, m.name, args, pos)
     _ -> call_base(g!, p, f, f, [], args, mem, amp, w, pos)
+# Whether this is `Simd.Max.load` or another name there
+fn on_max(m: ast.Member) -> Bool:
+  let n = m.of[0].kind
+  if n is ast.Member and n.name == "Max":
+    let first = n.of[0].kind
+    return first is Name and first.s == "Simd"
+  false
 
 fn call_base(g: inout Gen, p: Prog, f: Expr, base: Expr, types: [Int], args: [ast.Arg], mem: Local, amp: Bool, w: Int, pos: Pos) -> V | Error:
   let module = g.fs[g.top].env.module
@@ -5922,6 +5935,8 @@ fn type_name(g: inout Gen, p: Prog, b: Expr) -> Int | Error:
 # The type `module.Name` as one name, or `None`, which is never a type with functions
 fn through(g: inout Gen, p: Prog, m: ast.Member) -> Name | Error:
   let n = m.of[0].kind
+  if n is Name and ast.is_max(n.s + "." + m.name) and not is_local(g!, n)?:
+    return Name(s: n.s + "." + m.name, mark: n.mark, pos: n.pos)
   if n is Name and module_of(g!, p, m.of[0])? >= 0:
     let whole = n.s + "." + m.name
     let d = p.find(g.fs[g.top].env.module, whole, n.mark)
@@ -7327,25 +7342,44 @@ fn cast(g: inout Gen, p: Prog, n: Name, args: [ast.Arg], pos: Pos) -> V | Error:
 
 # ------------------------------------------------------------- vectors
 
-# `Simd.splat` and `Simd.load`
+# `Simd.splat` and `Simd.load`. For `Simd.Max`, `t` may be -1, and then the argument says what the lanes are.
 fn simd_static(g: inout Gen, p: Prog, t: Int, m: Str, args: [ast.Arg], pos: Pos) -> V | Error:
-  let e = g.ts.part(t, 0)
-  let k = g.ts.lane(t)
+  let e = if t < 0 then ANY else g.ts.part(t, 0)
   if m == "splat" and args.len() == 1:
-    let x = expr_ty(g!, p, args[0].value, e)?
-    return g.vec_value!(t, g.op!("v", "splat.{k} {x.r}"))
+    let value = args[0].value
+    return fail("E101", pos, "nothing here says which type the lanes have. Write it, as in `Simd.Max.splat<U8>(10)`") if t < 0 and is_number(value)
+    let x = if t < 0 then expr(g!, p, value, ANY)? else expr_ty(g!, p, value, e)?
+    let v = if t < 0 then max_of(g!, x.t, pos)? else t
+    return g.vec_value!(v, g.vop!(v, "splat.{g.ts.lane(v)} {x.r}"))
   if m == "load" and args.len() == 2 and (args[1].label == "" or args[1].label == "at"):
-    let written = args[0].value.kind is ast.ListOf
-    let list = g.ts.list!(e)
-    let xs = expr(g!, p, args[0].value, if written then list else ANY)?
-    let bytes = e == types.UINT8
-    if not (xs.t == STR and bytes or g.ts.kind(xs.t) == LIST and g.ts.same(g.ts.part(xs.t, 0), e)):
-      return fail("E100", pos, "`" + g.ts.show(t) + "` loads from `[" + g.ts.show(e) + "]`" + (if bytes then " or `Str`" else "") + ", not from `" + g.ts.show(xs.t) + "`")
+    let written = args[0].value.kind is ast.ListOf and t >= 0
+    let list = if written then g.ts.list!(e) else ANY
+    let xs = expr(g!, p, args[0].value, list)?
+    let of = if xs.t == STR then types.UINT8 else if g.ts.kind(xs.t) == LIST then g.ts.part(xs.t, 0) else -1
+    return fail("E100", pos, "`Simd.Max.load` needs a list or a `Str`, not `{g.ts.show(xs.t)}`") if t < 0 and of < 0
+    let v = if t < 0 then max_of(g!, of, pos)? else t
+    if of < 0 or not g.ts.same(of, g.ts.part(v, 0)):
+      return fail("E100", pos, "`" + g.ts.show(v) + "` loads from `[" + g.ts.show(e) + "]`" + (if e == types.UINT8 then " or `Str`" else "") + ", not from `" + g.ts.show(xs.t) + "`")
     let i = expr_ty(g!, p, args[1].value, INT)?
-    let q = lanes_at(g!, p, xs.r, i.r, t, pos)
-    return g.vec_value!(t, g.op!("v", "loadv " + q))
-  let name = g.ts.show(t)
+    return g.vec_value!(v, g.vec!(v, lanes_at(g!, p, xs.r, i.r, v, pos)))
+  if m == "repeat" and args.len() == 1 and (t < 0 or g.ts.all[t].n > 0):
+    # The same 16 bytes in each half, such as a table for `at`
+    let x = if t < 0 then expr(g!, p, args[0].value, ANY)? else expr_ty(g!, p, args[0].value, g.ts.simd!(e, false))?
+    let info = g.ts.all[x.t]
+    return fail("E100", pos, "`Simd.Max.repeat` needs a `Simd<T, N>`, not `{g.ts.show(x.t)}`") if info.kind != SIMD or info.flag or info.n > 0
+    let v = g.ts.simd_max!(g.ts.part(x.t, 0), false)
+    let half = g.vec!(x.t, x.r)
+    return g.vec_value!(v, if g.ts.size(v) > 16 then g.vop!(v, "vrep " + half) else half)
+  let name = if t < 0 then "Simd.Max" else g.ts.show(t)
   fail("E101", pos, "write `{name}.splat(x)` or `{name}.load(list, at: i)`")
+# `Simd.Max` with lanes of this type
+fn max_of(g: inout Gen, e: Int, pos: Pos) -> Int | Error:
+  g.ts.lanes_of(ast.Path(pos: pos, name: "Simd.Max", args: [], mark: 0), e)?
+  g.ts.simd_max!(e, false)
+fn is_number(e: Expr) -> Bool:
+  match e.kind:
+    u: ast.Un -> u.op == "neg" and is_number(u.of[0])
+    _ -> e.kind is ast.Num
 
 # The address of a vector's items in a list from `i` on, after a check that the list has them.
 fn lanes_at(g: inout Gen, p: Prog, list: Str, i: Str, t: Int, pos: Pos) -> Str:
@@ -7367,25 +7401,25 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
   let mask = g.ts.all[t].flag
   if m == "not" and (mask or g.ts.is_int(e)):
     takes(0, args, m, pos)?
-    let v = g.vec!(x.r)
-    return g.vec_value!(t, g.op!("v", "vnot " + v))
+    let v = g.vec!(x.t, x.r)
+    return g.vec_value!(t, g.vop!(t, "vnot " + v))
   return mask_method(g!, p, x, m, args, pos) if mask
   match m:
     "eq" | "ne" | "lt" | "le" | "gt" | "ge":
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
       let r = g.lanes!(t, m, x.r, y.r)
-      g.vec_value!(g.ts.simd!(e, true), r)
+      g.vec_value!(g.ts.simd_like!(t, true), r)
     "min" | "max":
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
-      g.vec_value!(t, g.pick!(g.lanes!(t, if m == "min" then "lt" else "gt", y.r, x.r), y.r, x.r))
+      g.vec_value!(t, g.pick!(t, g.lanes!(t, if m == "min" then "lt" else "gt", y.r, x.r), y.r, x.r))
     "at" if e == types.UINT8:
       takes(1, args, m, pos)?
       let y = expr_ty(g!, p, args[0].value, t)?
-      let table = g.vec!(x.r)
-      let v = g.vec!(y.r)
-      g.vec_value!(t, g.op!("v", "vat {table}, {v}"))
+      let table = g.vec!(x.t, x.r)
+      let v = g.vec!(y.t, y.r)
+      g.vec_value!(t, g.vop!(t, "vat {table}, {v}"))
     "sum" if g.ts.is_int(e):
       takes(0, args, m, pos)?
       let k = g.ts.lane(t)
@@ -7395,16 +7429,16 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
         "h" -> 32768
         "w" -> 2147483648
         _ -> 0
-      var v = g.vec!(x.r)
+      var v = g.vec!(x.t, x.r)
       let signed = half > 0 and g.ts.all[e].flag
       if signed:
-        v = g.op!("v", "vxor {v}, " + g.op!("v", "splat.{k} {half}"))
+        v = g.vop!(t, "vxor {v}, " + g.vop!(t, "splat.{k} {half}"))
       let r = g.l!("vsum.{k} {v}")
       V(t: INT, r: if signed then g.l!("sub {r}, {half * g.ts.lanes(t)}") else r)
     "sqrt" | "floor" | "ceil" | "trunc" | "abs" if not g.ts.is_int(e):
       takes(0, args, m, pos)?
-      let v = g.vec!(x.r)
-      g.vec_value!(t, g.op!("v", "v{m}.{g.ts.lane(t)} {v}"))
+      let v = g.vec!(x.t, x.r)
+      g.vec_value!(t, g.vop!(t, "v{m}.{g.ts.lane(t)} {v}"))
     "store":
       takes(2, args, m, pos)?
       return fail("E118", pos, "write `v.store(list!, at: i)`") if args[1].label != "" and args[1].label != "at"
@@ -7413,7 +7447,7 @@ fn simd_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
       if g.ts.kind(l.t) != LIST or not g.ts.same(g.ts.part(l.t, 0), e):
         return fail("E100", args[0].value.pos, "`" + g.ts.show(t) + "` stores into `[" + g.ts.show(e) + "]`, not into `" + g.ts.show(l.t) + "`")
       let q = lanes_at(g!, p, l.r, i.r, t, pos)
-      let r = g.vec!(x.r)
+      let r = g.vec!(x.t, x.r)
       g.o!("storev {r}, {q}")
       unit()
     "list":
@@ -7434,24 +7468,23 @@ fn mask_method(g: inout Gen, p: Prog, x: V, m: Str, args: [ast.Arg], pos: Pos) -
   match m:
     "pick":
       takes(2, args, m, pos)?
-      let e = g.ts.part(x.t, 0)
-      let vt = g.ts.simd!(e, false)
+      let vt = g.ts.simd_like!(x.t, false)
       let a = expr_ty(g!, p, args[0].value, vt)?
       let b = expr_ty(g!, p, args[1].value, vt)?
-      g.vec_value!(vt, g.pick!(g.vec!(x.r), a.r, b.r))
+      g.vec_value!(vt, g.pick!(vt, g.vec!(x.t, x.r), a.r, b.r))
     "any":
       takes(0, args, m, pos)?
-      let r = g.flag!("vany " + g.vec!(x.r))
+      let r = g.flag!("vany " + g.vec!(x.t, x.r))
       V(t: BOOL, r: r)
     "all":
       takes(0, args, m, pos)?
-      let v = g.vec!(x.r)
-      let a = g.op!("w", "vany " + g.op!("v", "vnot " + v))
+      let v = g.vec!(x.t, x.r)
+      let a = g.op!("w", "vany " + g.vop!(x.t, "vnot " + v))
       let r = g.flag!("ceqw {a}, 0")
       V(t: BOOL, r: r)
     "bits" | "count":
       takes(0, args, m, pos)?
-      let v = g.vec!(x.r)
+      let v = g.vec!(x.t, x.r)
       let k = match g.ts.lane(x.t):
         "s" -> "w"
         "d" -> "l"
@@ -8145,8 +8178,12 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
   # What only its own library calls is a part of the functions that others call, and those know more about its arguments.
   let why = if g.known_inside.has(j.f.fun) then "" else over_ceiling(g!, p, j.f, env)?
   return fail("E135", f.name.pos, why) if why != ""
+  g.ts.wide = j.wide
+  g.ts.maxed = false
   let ps = param_types(g!, p, f, env)?
   let ret = ret_type(g!, p, f, env)?
+  # Only what gets and gives no `Simd.Max` can be called from outside with either width.
+  let picks = g.wide and f.wide and not j.wide and not g.ts.maxed and not reader.any(j.f.types) t => g.ts.has_max(t)
   var fx = g.fx(ret, env, emit.Outer.No)
   if p.session and f.name.s == "main" and j.f.module == p.mods.len() - 1:
     fx.closed = INPUT
@@ -8164,8 +8201,31 @@ fn top_fun(g: inout Gen, p: Prog, j: emit.Job) -> () | Error:
     let inner = j.f.types[j.f.types.len() - f.generics.len()..].map(t => g.ts.show(t)).join(", ")
     debug.begin(g!, p, j.sym, own + f.name.s + (if inner == "" then "" else "<" + inner + ">"), f.name.pos)
   let sig = fun_body(g!, p, ps, ret, f.body, j.by_address, j.sym)?
+  if picks:
+    pick_width(g!, p, j, sig, ret)
   g.finish!(j.sym, sig, ret)
+  g.ts.wide = false
   ()
+# Lets a function with `Simd.Max` begin with a call of its version for 32 bytes, if the processor has vectors of that size.
+fn pick_width(g: inout Gen, p: Prog, j: emit.Job, sig: Str, ret: Int):
+  g.ts.wide = true
+  let other = g.version!(p, j.f, j.by_address)
+  let narrow = replace(g.fs[g.top].body!, "")
+  let yes = g.label!()
+  let no = g.label!()
+  # A parameter may say how many bytes there are at its address.
+  let args = sig.split(", ").map(x => x.split(" ")[0..min(2, x.split(" ").len())].join(" ")).join(", ")
+  g.o!("%wide =w call $rt_wide()")
+  g.jnz!("%wide", yes, no)
+  g.place!(yes)
+  if ret == UNIT or ret == NEVER or g.ts.agg(ret):
+    g.o!("call {other}({args})")
+    g.o!("ret")
+  else:
+    g.o!("%all ={g.class(ret)} call {other}({args})")
+    g.o!("ret %all")
+  g.place!(no)
+  g.fs[g.top].body += narrow
 fn top_test(g: inout Gen, p: Prog, test: ast.Test, module: Int, sym: Str) -> () | Error:
   var t = test
   t.body = with_fakes(g, test.body)
